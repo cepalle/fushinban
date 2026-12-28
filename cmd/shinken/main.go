@@ -77,6 +77,8 @@ func main() {
 		err = runCheckConfig(args)
 	case "migrate-config":
 		err = runMigrateConfig(args)
+	case "import-legacy-data":
+		err = runImportLegacyData(args, logger)
 	case "discover":
 		err = runDiscover(args)
 	case "packs":
@@ -115,6 +117,7 @@ Subcommands:
   broker         Run Broker daemon (brok persistence, SSE stream, HTTP API, TCP Livestatus)
   check-config   Validate Nagios/Shinken configuration directory and print summary
   migrate-config Auto-convert legacy Shinken 2.x / Nagios 3/4 .cfg directory into canonical Shinken-Go config
+  import-legacy-data Import legacy retention.dat/status.dat, nagios.log archives, and perfdata logs into PostgreSQL
   discover       Scan network targets for open services and generate Nagios/Shinken .cfg
   packs          List or install built-in monitoring packs into a config directory
   migrate        Apply embedded PostgreSQL schema migrations
@@ -700,6 +703,77 @@ func runMigrateConfig(args []string) error {
 		fmt.Printf("\nMigrated %d canonical .cfg files to %s (ready for `shinken all-in-one --config-dir %s`).\n", len(report.Files), *toDir, *toDir)
 	} else {
 		fmt.Println("\nDry-run complete (pass --to <dir> to write the converted Shinken-Go configuration).")
+	}
+	return nil
+}
+
+func runImportLegacyData(args []string, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("import-legacy-data", flag.ExitOnError)
+	dbURL := fs.String("database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string (required unless --dry-run)")
+	retFile := fs.String("retention-file", "", "path to legacy Nagios/Shinken retention.dat or status.dat")
+	logFiles := fs.String("log-files", "", "comma-separated Nagios/Shinken log files or archive directories (nagios.log, archives/)")
+	perfFiles := fs.String("perfdata-files", "", "comma-separated Nagios/Shinken perfdata spool files or directories")
+	dryRun := fs.Bool("dry-run", false, "parse inputs and print zero-loss counts without modifying PostgreSQL")
+	rollups := fs.Bool("run-rollups", true, "trigger hourly perfdata rollups after importing metrics")
+	jsonOut := fs.Bool("json", false, "output structured JSON import report")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*retFile) == "" && strings.TrimSpace(*logFiles) == "" && strings.TrimSpace(*perfFiles) == "" {
+		return fmt.Errorf("specify at least one of --retention-file, --log-files, or --perfdata-files")
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	var st store.Store
+	if !*dryRun {
+		if strings.TrimSpace(*dbURL) == "" {
+			return fmt.Errorf("--database-url or SHINKEN_DATABASE_URL is required unless --dry-run is set")
+		}
+		opened, err := openStore(ctx, *dbURL, logger)
+		if err != nil {
+			return err
+		}
+		defer opened.Close()
+		st = opened
+	}
+
+	rep, err := config.ImportLegacyData(ctx, st, config.LegacyDataImportOptions{
+		RetentionFile: *retFile,
+		LogFiles:      splitCSV(*logFiles),
+		PerfdataFiles: splitCSV(*perfFiles),
+		DryRun:        *dryRun,
+		RunRollups:    *rollups,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+
+	mode := "IMPORTED"
+	if rep.DryRun {
+		mode = "DRY-RUN"
+	}
+	fmt.Printf("Legacy Data Import (%s)\n", mode)
+	fmt.Printf("  Hosts:             %d\n", rep.HostsImported)
+	fmt.Printf("  Services:          %d\n", rep.ServicesImported)
+	fmt.Printf("  Acknowledgements:  %d\n", rep.Acknowledgements)
+	fmt.Printf("  Host/Svc Downtimes:%d\n", rep.Downtimes)
+	fmt.Printf("  Contact Downtimes: %d\n", rep.ContactDowntimes)
+	fmt.Printf("  Comments:          %d\n", rep.Comments)
+	fmt.Printf("  State History:     %d\n", rep.StateHistory)
+	fmt.Printf("  Notifications:     %d\n", rep.Notifications)
+	fmt.Printf("  Perfdata Points:   %d\n", rep.PerfdataPoints)
+	if rep.RollupsCreated > 0 {
+		fmt.Printf("  Hourly Rollups:    %d\n", rep.RollupsCreated)
+	}
+	for _, w := range rep.Warnings {
+		fmt.Printf("  WARNING: %s\n", w)
 	}
 	return nil
 }

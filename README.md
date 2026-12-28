@@ -111,6 +111,14 @@ shinken migrate-config --from /path/to/legacy-client-config --dry-run
 
 # Convert, write canonical Shinken-Go files, and validate output
 shinken migrate-config --from /path/to/legacy-client-config --to /path/to/shinken-go-config --convert-plugins=true
+
+# Zero-loss import of legacy runtime state, acks, downtimes, comments, logs & perfdata into PostgreSQL 16
+shinken import-legacy-data \
+  --database-url "${SHINKEN_DATABASE_URL}" \
+  --retention-file /path/to/retention.dat \
+  --log-files /path/to/nagios.log,/path/to/archives \
+  --perfdata-files /path/to/perfdata \
+  --run-rollups=true
 ```
 
 You can also upload or paste legacy `.cfg` files directly in the **Web Console → Config & Validator → Legacy Auto-Converter & Importer** (backed by `POST /api/v1/config/migrate`) to preview conversions, download the converted `.cfg`, or **hot-import directly into the running Arbiter** with revision history & 1-click rollback.
@@ -125,6 +133,22 @@ You can also upload or paste legacy `.cfg` files directly in the **Web Console �
 | `define module { module_type livestatus / webui2 / nsca / pickle-retention / named-pipe / graphite / ldap }` | Mapped cleanly in report to built-in Shinken-Go capabilities |
 | `interval_length=60` + `normal_check_interval` / `retry_check_interval` | Normalized to explicit Go durations (`5m`, `1m`, `30m`) on `check_interval` / `retry_interval` |
 | `criticity` / `check_command bp_rule!...` | Rewritten to canonical `business_impact` and `bp_rule` |
+
+---
+
+## Built-In AI Agent Plugin & Skills
+
+This repository ships a ready-to-use **Antigravity Plugin** at [`.agents/plugins/shinken-go/`](./.agents/plugins/shinken-go/plugin.json) (automatically discovered when opening this repository, or shareable into any client infrastructure repository via `.agents/plugins.json`):
+
+| Skill | Purpose |
+| --- | --- |
+| `shinken-configure` | Author, structure, validate, hot-reload, and roll back `.cfg` objects (templates, `bp_rule`, 4 modulations, `notificationway`, `extinfo`, realms, timeperiods) |
+| `shinken-customize` | Write safe declarative triggers, custom Monitoring Packs, pure-Go or confined external plugins, Reactionner event handlers, and Network Discovery rules |
+| `shinken-migrate-legacy` | **Zero-loss migration** from legacy Shinken 2.x / Nagios 3/4: immutable SHA-256 backup of original configs, `shinken migrate-config` parity audit, and `shinken import-legacy-data` (`retention.dat`/`status.dat`, `nagios.log` archives, `perfdata.log` → PostgreSQL 16) with Bash & PowerShell automation scripts |
+| `shinken-ha-operations` | Operate 6-daemon HA clusters (Arbiter & Scheduler failover, Multi-Broker `LISTEN/NOTIFY`, NSCA v3 `:5667`, raw Nagios commands, Contact Downtimes, Livestatus, PG rollups/TTL) |
+| `shinken-deploy-security` | Deploy on Docker Compose & Kubernetes (Helm v3), harden TLS/mTLS & API HTTPS, configure OIDC/OAuth2 SSO, RBAC, and Prometheus `/metrics` |
+
+Bundled operational invariants live in [`.agents/plugins/shinken-go/rules/AGENTS.md`](./.agents/plugins/shinken-go/rules/AGENTS.md).
 
 ---
 
@@ -242,7 +266,8 @@ GitHub Actions CI (`.github/workflows/ci.yml`) runs **4 parallel jobs** on every
 ## Project Layout
 
 ```text
-cmd/shinken/             Single CLI binary (all-in-one, 6 daemon roles, check-config, migrate-config, discover, packs, migrate)
+.agents/plugins/shinken-go/ Bundled AI Agent plugin (plugin.json, rules/AGENTS.md, 5 operational & migration skills + helper scripts)
+cmd/shinken/             Single CLI binary (all-in-one, 6 daemon roles, check-config, migrate-config, import-legacy-data, discover, packs, migrate)
 configs/demo/            Self-contained demo topology (HA storefront, root-cause outage, bp_rules, modulations, triggers, notificationways, extinfo)
 configs/cluster/         12-container HA cluster config (arbiter primary+spare, scheduler primary+spare, 2 pollers, 2 brokers, reactionner, receiver)
 configs/packs/           6 built-in Monitoring Packs (linux, http, postgresql, redis, kubernetes, snmp-network)

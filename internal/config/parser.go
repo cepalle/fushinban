@@ -245,6 +245,7 @@ func loadObjectFile(path string, rc *RawConfig, visited map[string]bool) error {
 }
 
 func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
+	content = strings.TrimPrefix(content, "\uFEFF")
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	rawLines := strings.Split(content, "\n")
 

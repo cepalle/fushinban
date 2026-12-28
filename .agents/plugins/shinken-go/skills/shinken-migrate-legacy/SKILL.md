@@ -1,0 +1,162 @@
+---
+name: shinken-migrate-legacy
+description: >-
+  Perform a zero-loss migration from a legacy Shinken 2.x (Python) or Nagios 3/4 installation
+  to Shinken-Go while preserving 100% of the original configuration untouched and importing all
+  runtime state, active acknowledgements, downtimes, comments, alert/notification history, and
+  performance metrics into PostgreSQL 16. Use whenever the user asks to migrate an old Shinken
+  or Nagios instance, convert legacy .cfg files, or import legacy retention/history/perfdata
+  without losing any data or configuration.
+---
+
+# Zero-Loss Legacy Shinken / Nagios Migration
+
+Follow this strict 6-phase runbook to migrate an existing **Shinken 2.x** or **Nagios 3/4** installation to **Shinken-Go** with **zero data loss** and **100% preservation of the original configuration**.
+
+## Helper Scripts & Mapping Reference
+
+- Bash automation script (Linux/macOS): [scripts/zero-loss-migrate.sh](./scripts/zero-loss-migrate.sh)
+- PowerShell automation script (Windows): [scripts/zero-loss-migrate.ps1](./scripts/zero-loss-migrate.ps1)
+- Detailed directive/module/plugin/state mapping: [references/legacy-mapping-guide.md](./references/legacy-mapping-guide.md)
+
+## Non-Negotiable Safety Invariants
+
+1. **NEVER modify or delete the client's original legacy configuration directory in place.**
+2. **ALWAYS create a timestamped read-only backup + SHA-256 manifest** of BOTH config (`/etc/shinken` or `/etc/nagios`) AND state/history (`/var/lib/shinken`, `/var/log/shinken`) before converting or importing anything.
+3. **ALWAYS verify object-count parity** (hosts, services, contacts, commands, groups, dependencies) between the legacy config and the migrated Shinken-Go config before cutover.
+4. **ALWAYS dry-run the data import** (`shinken import-legacy-data --dry-run`) before writing to PostgreSQL 16.
+
+---
+
+## Phase 1 — Immutable Backup (Preserve 100% of Legacy Config & Data)
+
+Archive the entire legacy installation into a timestamped backup folder and record SHA-256 checksums:
+
+```bash
+TS=$(date -u +%Y%m%dT%H%M%SZ)
+BACKUP_DIR="/var/backups/shinken-migration-${TS}"
+mkdir -p "${BACKUP_DIR}"
+
+# Preserve original configuration untouched
+cp -a /etc/shinken "${BACKUP_DIR}/legacy-config-original"
+# Preserve runtime state, retention, logs & perfdata
+cp -a /var/lib/shinken "${BACKUP_DIR}/legacy-state-original"
+cp -a /var/log/shinken "${BACKUP_DIR}/legacy-logs-original"
+# Preserve custom plugins (if present)
+[ -d /usr/lib/nagios/plugins ] && cp -a /usr/lib/nagios/plugins "${BACKUP_DIR}/legacy-plugins-original"
+
+# Generate tamper-evident checksum manifest
+(cd "${BACKUP_DIR}" && find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+```
+
+*(Or run `[scripts/zero-loss-migrate.sh](./scripts/zero-loss-migrate.sh)` / `[scripts/zero-loss-migrate.ps1](./scripts/zero-loss-migrate.ps1)` which executes Phases 1–5 automatically with parity checks.)*
+
+---
+
+## Phase 2 — Baseline Validation & Drop-In Parity Check
+
+Validate the untouched legacy copy **directly** using Shinken-Go's native legacy parser (supports `shinken.cfg`, `nagios.cfg`, `interval_length=60`, host-template service inheritance, `duplicate_foreach`, `check_command bp_rule!...`, `criticity`, `normal_check_interval`, `\` continuations, Nagios holiday calendars):
+
+```bash
+shinken check-config --config-dir "${BACKUP_DIR}/legacy-config-original"
+```
+
+Record the exact baseline object counts (`hosts`, `services`, `commands`, `contacts`, `realms`, `service_deps`).
+
+---
+
+## Phase 3 — Automatic Config Conversion & Parity Audit
+
+Run `shinken migrate-config` into a **brand-new output directory** (the original legacy folder stays 100% untouched as a permanent reference):
+
+```bash
+# 1. Inspect full JSON conversion & warning report first
+shinken migrate-config \
+  --from "${BACKUP_DIR}/legacy-config-original" \
+  --convert-plugins=true \
+  --target-mode=all-in-one \
+  --dry-run --json > "${BACKUP_DIR}/migration-report.json"
+
+# 2. Generate canonical Shinken-Go config directory (validated automatically)
+shinken migrate-config \
+  --from "${BACKUP_DIR}/legacy-config-original" \
+  --to "/etc/shinken-go" \
+  --convert-plugins=true \
+  --target-mode=all-in-one
+```
+
+*(Pass `--target-mode=cluster` to retain distributed Arbiter/Scheduler/Poller/Reactionner/Receiver/Broker blocks.)*
+
+Verify **100% object-count parity**:
+
+```bash
+shinken check-config --config-dir /etc/shinken-go
+```
+
+Confirm:
+- `hosts` count in `/etc/shinken-go` == baseline `hosts` count.
+- `services` count in `/etc/shinken-go` == baseline `services` count.
+- `contacts` count in `/etc/shinken-go` == baseline `contacts` count.
+- Review every item in `warnings` from `migration-report.json`:
+  - **Custom external plugins** (e.g. `check_custom_oracle.sh`): preserved untouched; copy them to `/opt/shinken-go/plugins` and run Poll/All-in-One with `--allow-external-plugins --plugin-dir /opt/shinken-go/plugins`.
+  - **Legacy Python `.trig` triggers**: rewrite into safe declarative `define trigger { ... }` blocks in `/etc/shinken-go/advanced.cfg` (see `shinken-customize`).
+  - **Legacy `poller_tag` / `reactionner_tag`**: map to `define realm` + `realm` on hosts/satellites if network segmentation is required.
+  - **Legacy `define module`**: verify each mapped native replacement (Livestatus `:6557`, NSCA `:5667`, PostgreSQL retention, React WebUI, OIDC SSO).
+
+*(Tip: For smaller incremental imports into a live cluster, admins can also use **WebUI → Config & Validator → Legacy Auto-Converter & Importer** or `POST /api/v1/config/migrate` with `apply: true`.)*
+
+---
+
+## Phase 4 — Zero-Loss Runtime State, History & Perfdata Import
+
+Import **every** runtime object and historical record into PostgreSQL 16 BEFORE starting the new Schedulers so Schedulers hydrate 100% of existing state, silences, and acknowledgements on first boot!
+
+1. **Apply PostgreSQL 16 schema migrations**:
+   ```bash
+   shinken migrate --database-url "${SHINKEN_DATABASE_URL}"
+   ```
+2. **If legacy Shinken used Python `pickle-retention-file` (`retention.dat` pickle)**:
+   Export it to standard Nagios flat `retention.dat` / `status.dat` format while the old instance is still readable (e.g. via Livestatus dump or `status.dat`), or point directly at Nagios/Shinken `retention.dat` / `status.dat`.
+3. **Dry-run first (verify exact counts without writing)**:
+   ```bash
+   shinken import-legacy-data \
+     --retention-file "${BACKUP_DIR}/legacy-state-original/retention.dat" \
+     --log-files "${BACKUP_DIR}/legacy-logs-original/nagios.log,${BACKUP_DIR}/legacy-logs-original/archives" \
+     --perfdata-files "${BACKUP_DIR}/legacy-state-original/perfdata" \
+     --dry-run
+   ```
+4. **Execute idempotent zero-loss import + hourly rollups**:
+   ```bash
+   shinken import-legacy-data \
+     --database-url "${SHINKEN_DATABASE_URL}" \
+     --retention-file "${BACKUP_DIR}/legacy-state-original/retention.dat" \
+     --log-files "${BACKUP_DIR}/legacy-logs-original/nagios.log,${BACKUP_DIR}/legacy-logs-original/archives" \
+     --perfdata-files "${BACKUP_DIR}/legacy-state-original/perfdata" \
+     --run-rollups=true
+   ```
+
+What is guaranteed preserved with zero loss:
+- Host & service states (`UP`/`DOWN`/`UNREACHABLE`, `OK`/`WARN`/`CRIT`/`UNKNOWN`), outputs, last check timestamps, `active_checks_enabled`, and `notifications_enabled` flags.
+- Active **acknowledgements** (sticky & persistent), **host/service downtimes**, **contact downtimes**, and **operator comments**.
+- Full **alert history** (`HOST ALERT` / `SERVICE ALERT` → `state_history`) and **notification history** (`HOST NOTIFICATION` / `SERVICE NOTIFICATION` → `notifications`).
+- Historical **performance metrics** (`perfdata_points`) plus automatic **hourly rollups** (`perfdata_hourly`).
+
+---
+
+## Phase 5 — Parallel Shadow Validation (Zero-Downtime Verification)
+
+1. Start Shinken-Go pointing at `/etc/shinken-go` and the migrated PostgreSQL 16 database (with notifications temporarily disabled or pointed to `builtin://notify_log` during shadow verification if old Shinken is still alerting).
+2. Confirm Schedulers logged `hydrated runtime state from broker retention` with non-zero hosts/services/acks/downtimes/comments.
+3. Verify parity via API:
+   - `GET /api/v1/overview` → `total_hosts` & `total_services` match legacy counts.
+   - `GET /api/v1/problems` → existing acknowledged/downtimed problems retain `acknowledged: true` / `in_downtime: true`.
+   - `GET /api/v1/contact-downtimes` → active contact silences preserved.
+   - `GET /api/v1/history?type=state` and `?type=notification` → historical logs queryable.
+   - `GET /api/v1/admin/maintenance/stats` → `perfdata_rows` & `hourly_rollup_rows` populated.
+
+---
+
+## Phase 6 — Cutover & Instant Rollback Plan
+
+- **Cutover**: Enable real notifications (`SHINKEN_SMTP_*` / webhooks), switch NSCA (`:5667`), Livestatus (`:6557`), and WebUI DNS/load-balancer to Shinken-Go, then stop the legacy Shinken/Nagios daemons (keep their archived configs & volumes intact for at least 30 days).
+- **Instant Rollback**: Because `/etc/shinken` and `/var/lib/shinken` were never modified (and archived in `${BACKUP_DIR}`), simply stop Shinken-Go and restart the original legacy service if any unexpected regression occurs.
