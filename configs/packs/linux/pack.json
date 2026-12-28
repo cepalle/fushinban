@@ -1,0 +1,7 @@
+{
+  "name": "linux",
+  "version": "1.0.0",
+  "description": "Linux server monitoring pack with ICMP reachability, SSH TCP probe, NRPE CPU/memory/disk checks, and SSH discovery rule.",
+  "category": "os",
+  "tags": ["linux", "os", "ssh", "nrpe", "cpu", "memory", "disk"]
+}

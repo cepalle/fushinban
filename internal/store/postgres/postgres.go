@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,6 +22,11 @@ import (
 // Store implements store.Store backed by PostgreSQL 16 via pgxpool.
 type Store struct {
 	pool *pgxpool.Pool
+
+	retMu           sync.RWMutex
+	lastRunAt       *time.Time
+	prunedLastRun   int64
+	rolledUpLastRun int64
 }
 
 var _ store.Store = (*Store)(nil)
@@ -63,6 +69,7 @@ INSERT INTO host_states (
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
 	check_command, event_handler, event_handler_enabled, active_modulations,
+	notes, notes_url, action_url, icon_image, icon_image_alt, coords_2d,
 	scheduler_name, custom_vars, updated_at
 ) VALUES (
 	$1,$2,$3,$4,$5,$6,
@@ -77,7 +84,8 @@ INSERT INTO host_states (
 	$34,$35,
 	$36,$37,$38,$39,
 	$40,$41,$42,$43,
-	$44,$45,$46
+	$44,$45,$46,$47,$48,$49,
+	$50,$51,$52
 )
 ON CONFLICT (name) DO UPDATE SET
 	alias=EXCLUDED.alias, address=EXCLUDED.address, realm=EXCLUDED.realm,
@@ -106,6 +114,12 @@ ON CONFLICT (name) DO UPDATE SET
 	event_handler=EXCLUDED.event_handler,
 	event_handler_enabled=EXCLUDED.event_handler_enabled,
 	active_modulations=EXCLUDED.active_modulations,
+	notes=EXCLUDED.notes,
+	notes_url=EXCLUDED.notes_url,
+	action_url=EXCLUDED.action_url,
+	icon_image=EXCLUDED.icon_image,
+	icon_image_alt=EXCLUDED.icon_image_alt,
+	coords_2d=EXCLUDED.coords_2d,
 	scheduler_name=EXCLUDED.scheduler_name,
 	custom_vars=EXCLUDED.custom_vars, updated_at=EXCLUDED.updated_at
 `
@@ -124,6 +138,7 @@ INSERT INTO service_states (
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
 	bp_rule, bp_explanation, check_command, event_handler, event_handler_enabled, active_modulations,
+	notes, notes_url, action_url, icon_image, icon_image_alt, coords_2d,
 	scheduler_name, custom_vars, updated_at
 ) VALUES (
 	$1,$2,$3,$4,$5,
@@ -138,7 +153,8 @@ INSERT INTO service_states (
 	$33,$34,
 	$35,$36,$37,$38,
 	$39,$40,$41,$42,$43,$44,
-	$45,$46,$47
+	$45,$46,$47,$48,$49,$50,
+	$51,$52,$53
 )
 ON CONFLICT (host_name, description) DO UPDATE SET
 	display_name=EXCLUDED.display_name, realm=EXCLUDED.realm,
@@ -168,6 +184,12 @@ ON CONFLICT (host_name, description) DO UPDATE SET
 	event_handler=EXCLUDED.event_handler,
 	event_handler_enabled=EXCLUDED.event_handler_enabled,
 	active_modulations=EXCLUDED.active_modulations,
+	notes=EXCLUDED.notes,
+	notes_url=EXCLUDED.notes_url,
+	action_url=EXCLUDED.action_url,
+	icon_image=EXCLUDED.icon_image,
+	icon_image_alt=EXCLUDED.icon_image_alt,
+	coords_2d=EXCLUDED.coords_2d,
 	scheduler_name=EXCLUDED.scheduler_name,
 	custom_vars=EXCLUDED.custom_vars, updated_at=EXCLUDED.updated_at
 `
@@ -197,6 +219,7 @@ func (s *Store) upsertHostTx(ctx context.Context, execFn func(context.Context, s
 		int(h.BusinessImpact), int(h.EffectiveBusinessImpact),
 		h.IsProblem, h.IsImpact, mustJSON(h.SourceProblems, "[]"), mustJSON(h.Impacts, "[]"),
 		h.CheckCommand, h.EventHandler, h.EventHandlerEnabled, mustJSON(h.ActiveModulations, "[]"),
+		h.Notes, h.NotesURL, h.ActionURL, h.IconImage, h.IconImageAlt, h.Coords2D,
 		h.SchedulerName, mustJSON(h.CustomVars, "{}"), updated,
 	)
 }
@@ -219,6 +242,7 @@ func (s *Store) upsertServiceTx(ctx context.Context, execFn func(context.Context
 		int(svc.BusinessImpact), int(svc.EffectiveBusinessImpact),
 		svc.IsProblem, svc.IsImpact, mustJSON(svc.SourceProblems, "[]"), mustJSON(svc.Impacts, "[]"),
 		svc.BPRule, svc.BPExplanation, svc.CheckCommand, svc.EventHandler, svc.EventHandlerEnabled, mustJSON(svc.ActiveModulations, "[]"),
+		svc.Notes, svc.NotesURL, svc.ActionURL, svc.IconImage, svc.IconImageAlt, svc.Coords2D,
 		svc.SchedulerName, mustJSON(svc.CustomVars, "{}"), updated,
 	)
 }
@@ -293,6 +317,7 @@ const hostSelectCols = `
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
 	check_command, event_handler, event_handler_enabled, active_modulations,
+	notes, notes_url, action_url, icon_image, icon_image_alt, coords_2d,
 	scheduler_name, custom_vars, updated_at
 `
 
@@ -313,6 +338,7 @@ func scanHost(row pgx.Row) (domain.HostStatus, error) {
 		&bi, &effBI,
 		&h.IsProblem, &h.IsImpact, &sources, &impacts,
 		&h.CheckCommand, &h.EventHandler, &h.EventHandlerEnabled, &activeMods,
+		&h.Notes, &h.NotesURL, &h.ActionURL, &h.IconImage, &h.IconImageAlt, &h.Coords2D,
 		&h.SchedulerName, &cv, &h.UpdatedAt,
 	)
 	if err != nil {
@@ -347,6 +373,7 @@ const serviceSelectCols = `
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
 	bp_rule, bp_explanation, check_command, event_handler, event_handler_enabled, active_modulations,
+	notes, notes_url, action_url, icon_image, icon_image_alt, coords_2d,
 	scheduler_name, custom_vars, updated_at
 `
 
@@ -367,6 +394,7 @@ func scanService(row pgx.Row) (domain.ServiceStatus, error) {
 		&bi, &effBI,
 		&svc.IsProblem, &svc.IsImpact, &sources, &impacts,
 		&svc.BPRule, &svc.BPExplanation, &svc.CheckCommand, &svc.EventHandler, &svc.EventHandlerEnabled, &activeMods,
+		&svc.Notes, &svc.NotesURL, &svc.ActionURL, &svc.IconImage, &svc.IconImageAlt, &svc.Coords2D,
 		&svc.SchedulerName, &cv, &svc.UpdatedAt,
 	)
 	if err != nil {
@@ -869,6 +897,15 @@ func (s *Store) QueryPerfdata(ctx context.Context, q store.PerfdataQuery) ([]dom
 	if from.IsZero() {
 		from = to.Add(-1 * time.Hour)
 	}
+	if to.Sub(from) > 24*time.Hour {
+		hourly, err := s.queryPerfdataHourly(ctx, q.HostName, q.ServiceDesc, q.Metric, from, to, maxPts)
+		if err != nil {
+			return nil, err
+		}
+		if len(hourly) > 0 {
+			return hourly, nil
+		}
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT time, host_name, service_desc, metric, value, uom, warn, crit, min_val, max_val
 		FROM perfdata_points
@@ -892,10 +929,37 @@ func (s *Store) QueryPerfdata(ctx context.Context, q store.PerfdataQuery) ([]dom
 	return out, rows.Err()
 }
 
+func (s *Store) queryPerfdataHourly(ctx context.Context, hostName, serviceDesc, metric string, from, to time.Time, maxPts int) ([]domain.PerfdataPoint, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT bucket, host_name, service_desc, metric, avg_val, uom, warn, crit, min_val, max_val
+		FROM perfdata_hourly
+		WHERE host_name = $1 AND service_desc = $2 AND metric = $3 AND bucket >= date_trunc('hour', $4::timestamptz) AND bucket <= $5
+		ORDER BY bucket ASC
+		LIMIT $6
+	`, hostName, serviceDesc, metric, from, to, maxPts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.PerfdataPoint
+	for rows.Next() {
+		var p domain.PerfdataPoint
+		if err := rows.Scan(&p.Time, &p.HostName, &p.ServiceDesc, &p.Metric, &p.Value, &p.UOM, &p.Warn, &p.Crit, &p.Min, &p.Max); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListPerfdataMetrics(ctx context.Context, hostName, serviceDesc string) ([]string, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT metric FROM perfdata_points
-		WHERE host_name = $1 AND service_desc = $2
+		SELECT DISTINCT metric FROM (
+			SELECT metric FROM perfdata_points WHERE host_name = $1 AND service_desc = $2
+			UNION
+			SELECT metric FROM perfdata_hourly WHERE host_name = $1 AND service_desc = $2
+		) metrics
 		ORDER BY metric ASC
 	`, hostName, serviceDesc)
 	if err != nil {
@@ -1451,7 +1515,164 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 	}
 	rows.Close()
 
+	// 6. Active/unexpired contact downtimes (global across contacts).
+	rows, err = s.pool.Query(ctx, `
+		SELECT id, contact_name, author, comment, start_time, end_time, active, cancelled, created_at
+		FROM contact_downtimes
+		WHERE cancelled = FALSE AND end_time > NOW()
+		ORDER BY start_time DESC
+	`)
+	if err != nil {
+		return snap, err
+	}
+	for rows.Next() {
+		var cd domain.ContactDowntime
+		if scanErr := rows.Scan(&cd.ID, &cd.ContactName, &cd.Author, &cd.Comment, &cd.StartTime, &cd.EndTime, &cd.Active, &cd.Cancelled, &cd.CreatedAt); scanErr != nil {
+			rows.Close()
+			return snap, scanErr
+		}
+		snap.ContactDowntimes = append(snap.ContactDowntimes, cd)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return snap, err
+	}
+	rows.Close()
+
 	return snap, nil
+}
+
+func (s *Store) UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error {
+	created := d.CreatedAt
+	if created.IsZero() {
+		created = time.Now().UTC()
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO contact_downtimes (id, contact_name, author, comment, start_time, end_time, active, cancelled, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (id) DO UPDATE SET
+			contact_name=EXCLUDED.contact_name,
+			author=EXCLUDED.author,
+			comment=EXCLUDED.comment,
+			start_time=EXCLUDED.start_time,
+			end_time=EXCLUDED.end_time,
+			active=EXCLUDED.active,
+			cancelled=EXCLUDED.cancelled
+	`, d.ID, d.ContactName, d.Author, d.Comment, d.StartTime, d.EndTime, d.Active, d.Cancelled, created)
+	return err
+}
+
+func (s *Store) ListContactDowntimes(ctx context.Context, contactName string, activeOnly bool) ([]domain.ContactDowntime, error) {
+	var conds []string
+	var args []any
+	arg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if contactName != "" {
+		conds = append(conds, "contact_name = "+arg(contactName))
+	}
+	if activeOnly {
+		conds = append(conds, "cancelled = FALSE AND end_time > NOW()")
+	}
+	sql := "SELECT id, contact_name, author, comment, start_time, end_time, active, cancelled, created_at FROM contact_downtimes"
+	if len(conds) > 0 {
+		sql += " WHERE " + strings.Join(conds, " AND ")
+	}
+	sql += " ORDER BY start_time DESC"
+
+	rows, err := s.pool.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.ContactDowntime
+	for rows.Next() {
+		var d domain.ContactDowntime
+		if err := rows.Scan(&d.ID, &d.ContactName, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SaveConfigRevision(ctx context.Context, rev domain.ConfigRevision) (*domain.ConfigRevision, error) {
+	created := rev.CreatedAt
+	if created.IsZero() {
+		created = time.Now().UTC()
+	}
+	var out domain.ConfigRevision
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO config_revisions (path, content, previous_content, author, message, sha256, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		RETURNING id, path, content, previous_content, author, message, sha256, created_at
+	`, rev.Path, rev.Content, rev.PreviousContent, rev.Author, rev.Message, rev.SHA256, created).Scan(
+		&out.ID, &out.Path, &out.Content, &out.PreviousContent, &out.Author, &out.Message, &out.SHA256, &out.CreatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int) ([]domain.ConfigRevision, error) {
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 500 {
+		limit = 500
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if path != "" {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, path, content, previous_content, author, message, sha256, created_at
+			FROM config_revisions
+			WHERE path = $1
+			ORDER BY created_at DESC, id DESC
+			LIMIT $2
+		`, path, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, path, content, previous_content, author, message, sha256, created_at
+			FROM config_revisions
+			ORDER BY created_at DESC, id DESC
+			LIMIT $1
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []domain.ConfigRevision
+	for rows.Next() {
+		var rev domain.ConfigRevision
+		if err := rows.Scan(&rev.ID, &rev.Path, &rev.Content, &rev.PreviousContent, &rev.Author, &rev.Message, &rev.SHA256, &rev.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetConfigRevision(ctx context.Context, id int64) (*domain.ConfigRevision, error) {
+	var rev domain.ConfigRevision
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, path, content, previous_content, author, message, sha256, created_at
+		FROM config_revisions
+		WHERE id = $1
+	`, id).Scan(&rev.ID, &rev.Path, &rev.Content, &rev.PreviousContent, &rev.Author, &rev.Message, &rev.SHA256, &rev.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return &rev, nil
 }
 
 func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
@@ -1479,7 +1700,18 @@ func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
 				return err
 			}
 		}
+		for _, cd := range p.ContactDowntimes {
+			if err := s.UpsertContactDowntime(ctx, cd); err != nil {
+				return err
+			}
+		}
 		return nil
+	case domain.BrokContactDowntime:
+		var cd domain.ContactDowntime
+		if err := json.Unmarshal(b.Payload, &cd); err != nil {
+			return err
+		}
+		return s.UpsertContactDowntime(ctx, cd)
 	case domain.BrokHostStatus:
 		var h domain.HostStatus
 		if err := json.Unmarshal(b.Payload, &h); err != nil {

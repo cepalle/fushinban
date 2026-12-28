@@ -1,0 +1,7 @@
+{
+  "name": "snmp-network",
+  "version": "1.0.0",
+  "description": "SNMPv2c network equipment monitoring pack for routers and switches using pure-Go builtin://check_snmp, ICMP reachability, and SNMP discovery rule.",
+  "category": "network",
+  "tags": ["snmp", "network", "router", "switch", "icmp"]
+}

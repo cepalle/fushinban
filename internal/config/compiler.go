@@ -14,30 +14,32 @@ import (
 
 // CompiledConfig is the immutable, validated object graph produced by the compiler.
 type CompiledConfig struct {
-	Source         string
-	Hash           string
-	DefaultRealm   string
-	UserMacros     map[string]string
-	Hosts          map[string]domain.Host
-	Services       map[domain.ServiceKey]domain.Service
-	Commands       map[string]domain.Command
-	Contacts       map[string]domain.Contact
-	ContactGrp     map[string]domain.ContactGroup
-	HostGrp        map[string]domain.HostGroup
-	ServiceGrp     map[string]domain.ServiceGroup
-	TimePeriod     map[string]domain.TimePeriod
-	Realms         map[string]domain.Realm
-	HostDeps       []domain.HostDependency
-	ServiceDeps    []domain.ServiceDependency
-	HostEscs       []domain.HostEscalation
-	ServiceEscs    []domain.ServiceEscalation
-	Satellites     []domain.SatelliteConfig
-	CheckMods      map[string]domain.CheckModulation
-	ResultMods     map[string]domain.ResultModulation
-	BIMods         map[string]domain.BusinessImpactModulation
-	MacroMods      map[string]domain.MacroModulation
-	DiscoveryRules []domain.DiscoveryRule
-	HostTemplates  map[string]bool
+	Source           string
+	Hash             string
+	DefaultRealm     string
+	UserMacros       map[string]string
+	Hosts            map[string]domain.Host
+	Services         map[domain.ServiceKey]domain.Service
+	Commands         map[string]domain.Command
+	Contacts         map[string]domain.Contact
+	NotificationWays map[string]domain.NotificationWay
+	ContactGrp       map[string]domain.ContactGroup
+	HostGrp          map[string]domain.HostGroup
+	ServiceGrp       map[string]domain.ServiceGroup
+	TimePeriod       map[string]domain.TimePeriod
+	Realms           map[string]domain.Realm
+	HostDeps         []domain.HostDependency
+	ServiceDeps      []domain.ServiceDependency
+	HostEscs         []domain.HostEscalation
+	ServiceEscs      []domain.ServiceEscalation
+	Satellites       []domain.SatelliteConfig
+	CheckMods        map[string]domain.CheckModulation
+	ResultMods       map[string]domain.ResultModulation
+	BIMods           map[string]domain.BusinessImpactModulation
+	MacroMods        map[string]domain.MacroModulation
+	Triggers         map[string]domain.Trigger
+	DiscoveryRules   []domain.DiscoveryRule
+	HostTemplates    map[string]bool
 }
 
 // Counts returns object counts for UI/CLI summaries.
@@ -61,6 +63,8 @@ func (c *CompiledConfig) Counts() map[string]int {
 		"result_modulations":          len(c.ResultMods),
 		"business_impact_modulations": len(c.BIMods),
 		"macro_modulations":           len(c.MacroMods),
+		"notification_ways":           len(c.NotificationWays),
+		"triggers":                    len(c.Triggers),
 		"discovery_rules":             len(c.DiscoveryRules),
 	}
 }
@@ -148,6 +152,8 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	resultMods := sortedResultMods(c.ResultMods)
 	biMods := sortedBIMods(c.BIMods)
 	macroMods := sortedMacroMods(c.MacroMods)
+	notifWays := sortedNotificationWays(c.NotificationWays)
+	triggers := sortedTriggers(c.Triggers)
 	discRules := append([]domain.DiscoveryRule(nil), c.DiscoveryRules...)
 
 	for _, s := range allSchedulers {
@@ -165,6 +171,8 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 			ResultModulations: resultMods,
 			BIModulations:     biMods,
 			MacroModulations:  macroMods,
+			NotificationWays:  notifWays,
+			Triggers:          triggers,
 			DiscoveryRules:    discRules,
 			UserMacros:        copyMap(c.UserMacros),
 		}
@@ -267,18 +275,20 @@ func selectSchedulersForRealm(
 
 func computeConfigHash(c *CompiledConfig) string {
 	type canonical struct {
-		Hosts          []domain.Host
-		Services       []domain.Service
-		Commands       []domain.Command
-		Contacts       []domain.Contact
-		TimePeriods    []domain.TimePeriod
-		Realms         []domain.Realm
-		CheckMods      []domain.CheckModulation
-		ResultMods     []domain.ResultModulation
-		BIMods         []domain.BusinessImpactModulation
-		MacroMods      []domain.MacroModulation
-		DiscoveryRules []domain.DiscoveryRule
-		UserMacros     map[string]string
+		Hosts            []domain.Host
+		Services         []domain.Service
+		Commands         []domain.Command
+		Contacts         []domain.Contact
+		NotificationWays []domain.NotificationWay
+		TimePeriods      []domain.TimePeriod
+		Realms           []domain.Realm
+		CheckMods        []domain.CheckModulation
+		ResultMods       []domain.ResultModulation
+		BIMods           []domain.BusinessImpactModulation
+		MacroMods        []domain.MacroModulation
+		Triggers         []domain.Trigger
+		DiscoveryRules   []domain.DiscoveryRule
+		UserMacros       map[string]string
 	}
 	hNames := make([]string, 0, len(c.Hosts))
 	for k := range c.Hosts {
@@ -311,18 +321,20 @@ func computeConfigHash(c *CompiledConfig) string {
 	}
 
 	payload, _ := json.Marshal(canonical{
-		Hosts:          hosts,
-		Services:       svcs,
-		Commands:       sortedCommands(c.Commands),
-		Contacts:       sortedContacts(c.Contacts),
-		TimePeriods:    sortedTimePeriods(c.TimePeriod),
-		Realms:         realms,
-		CheckMods:      sortedCheckMods(c.CheckMods),
-		ResultMods:     sortedResultMods(c.ResultMods),
-		BIMods:         sortedBIMods(c.BIMods),
-		MacroMods:      sortedMacroMods(c.MacroMods),
-		DiscoveryRules: c.DiscoveryRules,
-		UserMacros:     c.UserMacros,
+		Hosts:            hosts,
+		Services:         svcs,
+		Commands:         sortedCommands(c.Commands),
+		Contacts:         sortedContacts(c.Contacts),
+		NotificationWays: sortedNotificationWays(c.NotificationWays),
+		TimePeriods:      sortedTimePeriods(c.TimePeriod),
+		Realms:           realms,
+		CheckMods:        sortedCheckMods(c.CheckMods),
+		ResultMods:       sortedResultMods(c.ResultMods),
+		BIMods:           sortedBIMods(c.BIMods),
+		MacroMods:        sortedMacroMods(c.MacroMods),
+		Triggers:         sortedTriggers(c.Triggers),
+		DiscoveryRules:   c.DiscoveryRules,
+		UserMacros:       c.UserMacros,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])[:16]
@@ -452,6 +464,32 @@ func sortedMacroMods(m map[string]domain.MacroModulation) []domain.MacroModulati
 	}
 	sort.Strings(keys)
 	out := make([]domain.MacroModulation, len(keys))
+	for i, k := range keys {
+		out[i] = m[k]
+	}
+	return out
+}
+
+func sortedNotificationWays(m map[string]domain.NotificationWay) []domain.NotificationWay {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]domain.NotificationWay, len(keys))
+	for i, k := range keys {
+		out[i] = m[k]
+	}
+	return out
+}
+
+func sortedTriggers(m map[string]domain.Trigger) []domain.Trigger {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]domain.Trigger, len(keys))
 	for i, k := range keys {
 		out[i] = m[k]
 	}

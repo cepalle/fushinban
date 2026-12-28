@@ -1,0 +1,7 @@
+{
+  "name": "http",
+  "version": "1.0.0",
+  "description": "HTTP/HTTPS web service monitoring pack with TLS certificate expiry checks, high-latency declarative trigger, and web discovery rule.",
+  "category": "web",
+  "tags": ["http", "https", "tls", "web", "latency", "trigger"]
+}

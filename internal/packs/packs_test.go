@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package packs
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/cepalle/shinken-go/internal/config"
+)
+
+func TestListAndGet(t *testing.T) {
+	list := List()
+	wantNames := []string{"http", "kubernetes", "linux", "postgresql", "redis", "snmp-network"}
+	if len(list) != len(wantNames) {
+		t.Fatalf("expected %d packs, got %d", len(wantNames), len(list))
+	}
+
+	for i, want := range wantNames {
+		if list[i].Name != want {
+			t.Fatalf("List()[%d].Name = %q, want %q", i, list[i].Name, want)
+		}
+		if list[i].Version == "" || list[i].Description == "" || list[i].Category == "" {
+			t.Fatalf("pack %q missing required metadata: %+v", want, list[i])
+		}
+		if len(list[i].Tags) == 0 || len(list[i].Files) == 0 {
+			t.Fatalf("pack %q missing tags or files: %+v", want, list[i])
+		}
+
+		got, ok := Get(strings.ToUpper(want))
+		if !ok || got.Name != want {
+			t.Fatalf("Get(%q) failed: ok=%v got=%+v", want, ok, got)
+		}
+	}
+
+	if _, ok := Get("does-not-exist"); ok {
+		t.Fatal("expected Get(does-not-exist) to return false")
+	}
+
+	if _, _, ok := RenderPackFile("does-not-exist"); ok {
+		t.Fatal("expected RenderPackFile(does-not-exist) to return false")
+	}
+
+	// Ensure returned manifests are deep copies and mutating them does not corrupt registry.
+	m, _ := Get("linux")
+	m.Tags[0] = "mutated"
+	m.Files["commands.cfg"] = "mutated"
+	m2, _ := Get("linux")
+	if m2.Tags[0] == "mutated" || m2.Files["commands.cfg"] == "mutated" {
+		t.Fatal("registry was mutated through returned PackManifest copy")
+	}
+}
+
+func TestEveryPack_ParseTextAndCompileStandalone(t *testing.T) {
+	for _, p := range List() {
+		t.Run(p.Name, func(t *testing.T) {
+			filename, content, ok := RenderPackFile(p.Name)
+			if !ok {
+				t.Fatalf("RenderPackFile(%q) returned ok=false", p.Name)
+			}
+			if filename != fmt.Sprintf("pack-%s.cfg", p.Name) {
+				t.Fatalf("unexpected filename %q", filename)
+			}
+			if !strings.Contains(content, "define command") || !strings.Contains(content, "define discoveryrule") {
+				t.Fatalf("rendered pack %q missing expected command/discoveryrule blocks", p.Name)
+			}
+
+			raw, err := config.ParseText(filename, content)
+			if err != nil {
+				t.Fatalf("ParseText(%s) error: %v", filename, err)
+			}
+			cfg, res, err := config.Compile(raw)
+			if err != nil || !res.Valid {
+				t.Fatalf("Compile(%s) failed: err=%v errors=%+v", filename, err, res.Errors)
+			}
+			if len(cfg.Commands) == 0 {
+				t.Fatalf("pack %q compiled 0 commands", p.Name)
+			}
+			if len(cfg.DiscoveryRules) == 0 {
+				t.Fatalf("pack %q compiled 0 discovery rules", p.Name)
+			}
+			if p.Name == "http" && len(cfg.Triggers) == 0 {
+				t.Fatal("http pack must define at least one high-latency trigger")
+			}
+			if p.Name == "snmp-network" && !strings.Contains(content, "builtin://check_snmp") {
+				t.Fatal("snmp-network pack must use builtin://check_snmp")
+			}
+		})
+	}
+}
+
+func TestEveryPack_InstallIntoDemoConfigCompilesCleanly(t *testing.T) {
+	demoDir := filepath.Join("..", "..", "configs", "demo")
+	if _, err := os.Stat(demoDir); err != nil {
+		t.Fatalf("configs/demo not found at %s: %v", demoDir, err)
+	}
+
+	// Test installing each pack individually into configs/demo.
+	for _, p := range List() {
+		t.Run("single_"+p.Name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			copyDemoConfig(t, demoDir, tmpDir)
+
+			filename, content, ok := RenderPackFile(p.Name)
+			if !ok {
+				t.Fatalf("RenderPackFile(%q) failed", p.Name)
+			}
+			installPackIntoDir(t, tmpDir, filename, content)
+
+			cfg, res, err := config.LoadDirectory(tmpDir)
+			if err != nil || !res.Valid {
+				t.Fatalf("LoadDirectory after installing %q failed: err=%v errors=%+v", p.Name, err, res.Errors)
+			}
+			if len(cfg.Hosts) == 0 {
+				t.Fatalf("expected demo hosts after installing %q", p.Name)
+			}
+		})
+	}
+
+	// Test installing ALL 6 packs simultaneously into configs/demo + instantiating hosts/services from every pack template!
+	t.Run("all_packs_together_with_concrete_objects", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		copyDemoConfig(t, demoDir, tmpDir)
+
+		for _, p := range List() {
+			filename, content, ok := RenderPackFile(p.Name)
+			if !ok {
+				t.Fatalf("RenderPackFile(%q) failed", p.Name)
+			}
+			installPackIntoDir(t, tmpDir, filename, content)
+		}
+
+		// Instantiate concrete hosts & services using templates from all 6 packs.
+		usageCfg := `
+define host {
+	use       pack-linux-host
+	host_name pack-test-linux
+	address   10.99.0.1
+}
+define service {
+	use                 pack-linux-cpu-service
+	host_name           pack-test-linux
+	service_description Pack Linux CPU
+}
+define host {
+	use       pack-http-host
+	host_name pack-test-http
+	address   10.99.0.2
+}
+define service {
+	use                 pack-http-service
+	host_name           pack-test-http
+	service_description Pack HTTP
+}
+define service {
+	use                 pack-http-tls-service
+	host_name           pack-test-http
+	service_description Pack TLS
+}
+define host {
+	use       pack-postgresql-host
+	host_name pack-test-pg
+	address   10.99.0.3
+}
+define service {
+	use                 pack-postgresql-conn-service
+	host_name           pack-test-pg
+	service_description Pack PG Conns
+}
+define host {
+	use       pack-redis-host
+	host_name pack-test-redis
+	address   10.99.0.4
+}
+define service {
+	use                 pack-redis-mem-service
+	host_name           pack-test-redis
+	service_description Pack Redis Mem
+}
+define host {
+	use       pack-kubernetes-host
+	host_name pack-test-k8s
+	address   10.99.0.5
+}
+define service {
+	use                 pack-kubernetes-readyz-service
+	host_name           pack-test-k8s
+	service_description Pack K8s Readyz
+}
+define host {
+	use       pack-snmp-router
+	host_name pack-test-router
+	address   10.99.0.6
+}
+define service {
+	use                 pack-snmp-ifoper-service
+	host_name           pack-test-router
+	service_description Pack SNMP IfOper
+}
+`
+		installPackIntoDir(t, tmpDir, "pack-test-usage.cfg", usageCfg)
+
+		cfg, res, err := config.LoadDirectory(tmpDir)
+		if err != nil || !res.Valid {
+			t.Fatalf("LoadDirectory with all 6 packs + concrete objects failed: err=%v errors=%+v", err, res.Errors)
+		}
+		if len(cfg.Triggers) < 2 {
+			t.Fatalf("expected http pack triggers compiled, got %d", len(cfg.Triggers))
+		}
+		if len(cfg.DiscoveryRules) < 9 {
+			t.Fatalf("expected demo + 6 pack discovery rules, got %d", len(cfg.DiscoveryRules))
+		}
+	})
+}
+
+func TestEmbeddedPacksMirrorConfigsPacksDirectory(t *testing.T) {
+	diskRoot := filepath.Join("..", "..", "configs", "packs")
+	err := fs.WalkDir(embeddedFS, "data", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		rel := strings.TrimPrefix(p, "data/")
+		embBytes, err := embeddedFS.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		diskPath := filepath.Join(diskRoot, filepath.FromSlash(rel))
+		diskBytes, err := os.ReadFile(diskPath)
+		if err != nil {
+			t.Errorf("mirrored file missing at %s: %v", diskPath, err)
+			return nil
+		}
+		embNorm := strings.ReplaceAll(string(embBytes), "\r\n", "\n")
+		diskNorm := strings.ReplaceAll(string(diskBytes), "\r\n", "\n")
+		if embNorm != diskNorm {
+			t.Errorf("embedded file %s differs from mirrored file %s", p, diskPath)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("WalkDir embedded packs failed: %v", err)
+	}
+}
+
+func copyDemoConfig(t *testing.T, srcDir, dstDir string) {
+	t.Helper()
+	err := filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		dst := filepath.Join(dstDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dst, 0o755)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		return os.WriteFile(dst, data, 0o600)
+	})
+	if err != nil {
+		t.Fatalf("copyDemoConfig %s -> %s: %v", srcDir, dstDir, err)
+	}
+}
+
+func installPackIntoDir(t *testing.T, dir, filename, content string) {
+	t.Helper()
+	packsDir := filepath.Join(dir, "packs")
+	if info, err := os.Stat(packsDir); err == nil && info.IsDir() {
+		if err := os.WriteFile(filepath.Join(packsDir, filename), []byte(content), 0o600); err != nil {
+			t.Fatalf("WriteFile packs/%s: %v", filename, err)
+		}
+		return
+	}
+	if err := os.WriteFile(filepath.Join(dir, filename), []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile %s: %v", filename, err)
+	}
+	mainPath := filepath.Join(dir, "shinken.cfg")
+	mainBytes, err := os.ReadFile(mainPath)
+	if err != nil {
+		t.Fatalf("ReadFile shinken.cfg: %v", err)
+	}
+	updated := strings.TrimRight(string(mainBytes), "\r\n") + "\ncfg_file=" + filename + "\n"
+	if err := os.WriteFile(mainPath, []byte(updated), 0o600); err != nil {
+		t.Fatalf("WriteFile shinken.cfg: %v", err)
+	}
+}

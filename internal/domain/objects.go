@@ -64,8 +64,22 @@ type Contact struct {
 	ServiceNotificationCommands []string          `json:"service_notification_commands,omitempty"`
 	HostNotificationsEnabled    bool              `json:"host_notifications_enabled"`
 	ServiceNotificationsEnabled bool              `json:"service_notifications_enabled"`
+	NotificationWays            []string          `json:"notification_ways,omitempty"`
 	ContactGroups               []string          `json:"contact_groups,omitempty"`
 	CustomVars                  map[string]string `json:"custom_vars,omitempty"`
+}
+
+// NotificationWay defines a Shinken per-channel notification routing policy for contacts.
+type NotificationWay struct {
+	Name                        string         `json:"name"`
+	Alias                       string         `json:"alias,omitempty"`
+	HostNotificationPeriod      string         `json:"host_notification_period,omitempty"`
+	ServiceNotificationPeriod   string         `json:"service_notification_period,omitempty"`
+	HostNotificationOptions     []string       `json:"host_notification_options,omitempty"`
+	ServiceNotificationOptions  []string       `json:"service_notification_options,omitempty"`
+	HostNotificationCommands    []string       `json:"host_notification_commands,omitempty"`
+	ServiceNotificationCommands []string       `json:"service_notification_commands,omitempty"`
+	MinBusinessImpact           BusinessImpact `json:"min_business_impact"`
 }
 
 // ContactGroup groups contacts together.
@@ -122,9 +136,14 @@ type Host struct {
 	ResultModulations    []string          `json:"result_modulations,omitempty"`
 	BIModulations        []string          `json:"business_impact_modulations,omitempty"`
 	MacroModulations     []string          `json:"macro_modulations,omitempty"`
+	Triggers             []string          `json:"triggers,omitempty"`
 	Notes                string            `json:"notes,omitempty"`
 	NotesURL             string            `json:"notes_url,omitempty"`
 	ActionURL            string            `json:"action_url,omitempty"`
+	IconImage            string            `json:"icon_image,omitempty"`
+	IconImageAlt         string            `json:"icon_image_alt,omitempty"`
+	StatusMapImage       string            `json:"statusmap_image,omitempty"`
+	Coords2D             string            `json:"coords_2d,omitempty"`
 	CustomVars           map[string]string `json:"custom_vars,omitempty"`
 }
 
@@ -162,9 +181,14 @@ type Service struct {
 	ResultModulations    []string          `json:"result_modulations,omitempty"`
 	BIModulations        []string          `json:"business_impact_modulations,omitempty"`
 	MacroModulations     []string          `json:"macro_modulations,omitempty"`
+	Triggers             []string          `json:"triggers,omitempty"`
 	Notes                string            `json:"notes,omitempty"`
 	NotesURL             string            `json:"notes_url,omitempty"`
 	ActionURL            string            `json:"action_url,omitempty"`
+	IconImage            string            `json:"icon_image,omitempty"`
+	IconImageAlt         string            `json:"icon_image_alt,omitempty"`
+	StatusMapImage       string            `json:"statusmap_image,omitempty"`
+	Coords2D             string            `json:"coords_2d,omitempty"`
 	CustomVars           map[string]string `json:"custom_vars,omitempty"`
 }
 
@@ -300,4 +324,46 @@ type DiscoveryRun struct {
 	HostsFound   int                   `json:"hosts_found"`
 	Results      []DiscoveryHostResult `json:"results"`
 	GeneratedCfg string                `json:"generated_cfg"`
+}
+
+// Trigger defines a safe declarative Shinken trigger evaluated on check results.
+type Trigger struct {
+	Name      string `json:"name"`
+	Condition string `json:"condition"` // e.g. `state == CRITICAL && metric("http_ms") > 300`
+	Action    string `json:"action"`    // set_exit_code | set_output | add_metric | set_business_impact
+	Target    string `json:"target,omitempty"`
+	Value     string `json:"value"`
+	Enabled   bool   `json:"enabled"`
+}
+
+// PackManifest describes an installable Shinken monitoring pack.
+type PackManifest struct {
+	Name        string            `json:"name"`
+	Version     string            `json:"version"`
+	Description string            `json:"description"`
+	Category    string            `json:"category"`
+	Tags        []string          `json:"tags,omitempty"`
+	Files       map[string]string `json:"files,omitempty"`
+	Installed   bool              `json:"installed"`
+}
+
+// ConfigFileEntry represents an editable .cfg file inside the Arbiter config directory.
+type ConfigFileEntry struct {
+	Path      string    `json:"path"`
+	Content   string    `json:"content,omitempty"`
+	SHA256    string    `json:"sha256"`
+	Size      int64     `json:"size"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// ConfigRevision records a historical edit of a .cfg file for diff & rollback.
+type ConfigRevision struct {
+	ID              int64     `json:"id"`
+	Path            string    `json:"path"`
+	Content         string    `json:"content"`
+	PreviousContent string    `json:"previous_content"`
+	Author          string    `json:"author"`
+	Message         string    `json:"message"`
+	SHA256          string    `json:"sha256"`
+	CreatedAt       time.Time `json:"created_at"`
 }

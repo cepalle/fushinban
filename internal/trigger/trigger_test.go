@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package trigger
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+)
+
+func TestParseCondition_SyntaxErrors(t *testing.T) {
+	badExprs := []struct {
+		expr    string
+		wantSub string
+	}{
+		{"", "empty"},
+		{"   ", "empty"},
+		{"unknown_field == 1", "unknown field"},
+		{"state = CRITICAL", "unexpected '='"},
+		{"state ==", "expected value"},
+		{"state == \"unterminated", "unterminated string"},
+		{"(state == CRITICAL", "expected ')'"},
+		{"state == CRITICAL)", "unexpected token"},
+		{"metric() > 10", "expected metric label"},
+		{"metric(\"\") > 10", "cannot be empty"},
+		{"metric(\"http_ms\" > 10", "expected ')'"},
+		{"metric(\"http_ms\") > \"fast\"", "expected numeric literal"},
+		{"exit_code ~ \"2\"", "regex operator"},
+		{"output ~ \"[invalid(\"", "invalid regex"},
+		{"state == OK &&", "unexpected end"},
+		{"state == OK @", "unexpected character"},
+	}
+
+	for _, tc := range badExprs {
+		t.Run(tc.expr, func(t *testing.T) {
+			_, err := ParseCondition(tc.expr)
+			if err == nil {
+				t.Fatalf("expected error for %q, got nil", tc.expr)
+			}
+			if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q for %q, got %v", tc.wantSub, tc.expr, err)
+			}
+		})
+	}
+}
+
+func TestParseCondition_BooleanPrecedenceAndOperators(t *testing.T) {
+	in := EvalInput{
+		ObjectType:     domain.ObjectService,
+		HostName:       "web-01",
+		ServiceDesc:    "HTTP",
+		State:          "WARNING",
+		ExitCode:       1,
+		Output:         "HTTP WARNING - slow response 420ms (timeout approaching)",
+		BusinessImpact: domain.ImpactTop,
+		Perfdata: []domain.PerfMetric{
+			{Label: "http_ms", Value: 420, UOM: "ms"},
+			{Label: "errors", Value: 0},
+		},
+	}
+
+	cases := []struct {
+		expr string
+		want bool
+	}{
+		// Precedence: && binds tighter than ||
+		{`state == CRITICAL || state == WARNING && metric("http_ms") > 300`, true},
+		{`state == CRITICAL || state == WARNING && metric("http_ms") > 500`, false},
+		{`(state == CRITICAL || state == WARNING) && metric("http_ms") > 300`, true},
+		{`(state == CRITICAL || state == OK) && metric("http_ms") > 300`, false},
+
+		// Single-char aliases & and |
+		{`state == WARNING & metric("http_ms") >= 420`, true},
+		{`state == OK | host == web-01`, true},
+
+		// Negation and parentheses
+		{`!(state == OK)`, true},
+		{`!(state == WARNING)`, false},
+		{`!state == CRITICAL && !output ~ "fatal"`, true},
+		{`!!(exit_code == 1)`, true},
+
+		// Numeric comparisons
+		{`exit_code == 1 && exit_code != 0`, true},
+		{`exit_code < 2 && exit_code <= 1 && exit_code > 0 && exit_code >= 1`, true},
+		{`business_impact == 4 && business_impact >= 3 && business_impact < 5`, true},
+		{`metric("http_ms") > 300 && metric("http_ms") <= 420`, true},
+		{`metric("errors") == 0 && metric("errors") > -1`, true},
+
+		// Missing metric evaluates to false cleanly (never panics)
+		{`metric("nonexistent") > 0`, false},
+		{`metric("nonexistent") != 1`, false},
+
+		// Regex match & non-match
+		{`output ~ "slow response \\d+ms"`, true},
+		{`output ~ "slow response \d+ms"`, true},
+		{`output !~ "connection refused"`, true},
+		{`output ~ "connection refused"`, false},
+		{`host ~ "^web-\\d+$" && service == "HTTP"`, true},
+
+		// Case-insensitive state literal matching (bare & quoted)
+		{`state == warning`, true},
+		{`state == "WARNING"`, true},
+		{`state != "CRITICAL"`, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.expr, func(t *testing.T) {
+			cond, err := ParseCondition(tc.expr)
+			if err != nil {
+				t.Fatalf("ParseCondition(%q) unexpected error: %v", tc.expr, err)
+			}
+			got := cond.Eval(in)
+			if got != tc.want {
+				t.Fatalf("Eval(%q) = %v, want %v (ast=%s)", tc.expr, got, tc.want, cond.String())
+			}
+		})
+	}
+}
+
+func TestEvaluate_AllActionsAndChaining(t *testing.T) {
+	origPerf := []domain.PerfMetric{
+		{Label: "http_ms", Value: 450, UOM: "ms"},
+	}
+	in := EvalInput{
+		ObjectType:     domain.ObjectService,
+		HostName:       "web-01",
+		ServiceDesc:    "HTTP",
+		State:          "OK",
+		ExitCode:       0,
+		Output:         "HTTP OK - 200 OK in 450ms",
+		Perfdata:       origPerf,
+		BusinessImpact: domain.ImpactMedium,
+	}
+
+	triggers := []domain.Trigger{
+		{
+			Name:      "disabled-trigger",
+			Condition: `state == OK`,
+			Action:    ActionSetExitCode,
+			Value:     "3",
+			Enabled:   false,
+		},
+		{
+			Name:      "high-latency-escalate",
+			Condition: `state == OK && metric("http_ms") > 300`,
+			Action:    ActionSetExitCode,
+			Value:     "2",
+			Enabled:   true,
+		},
+		{
+			Name:      "annotate-output",
+			Condition: `state == CRITICAL && host == "web-01"`,
+			Action:    ActionSetOutput,
+			Value:     "SLA BREACH: $OUTPUT$ [triggered]",
+			Enabled:   true,
+		},
+		{
+			Name:      "record-breach-metric",
+			Condition: `output ~ "SLA BREACH"`,
+			Action:    ActionAddMetric,
+			Value:     "sla_breach=1;;;0",
+			Enabled:   true,
+		},
+		{
+			Name:      "record-target-metric",
+			Condition: `metric("sla_breach") == 1`,
+			Action:    ActionAddMetric,
+			Target:    "penalty_score",
+			Value:     "10",
+			Enabled:   true,
+		},
+		{
+			Name:      "raise-business-impact",
+			Condition: `exit_code == 2 && metric("penalty_score") >= 10`,
+			Action:    ActionSetBusinessImpact,
+			Value:     "5",
+			Enabled:   true,
+		},
+		{
+			Name:      "unmatched-trigger",
+			Condition: `host == "db-primary"`,
+			Action:    ActionSetOutput,
+			Value:     "SHOULD NOT APPLY",
+			Enabled:   true,
+		},
+	}
+
+	out := Evaluate(triggers, in)
+
+	if out.ExitCode != 2 {
+		t.Fatalf("expected ExitCode=2, got %d", out.ExitCode)
+	}
+	wantOutput := "SLA BREACH: HTTP OK - 200 OK in 450ms [triggered]"
+	if out.Output != wantOutput {
+		t.Fatalf("expected Output=%q, got %q", wantOutput, out.Output)
+	}
+	if out.BusinessImpact != domain.ImpactCritical {
+		t.Fatalf("expected BusinessImpact=5, got %d", out.BusinessImpact)
+	}
+	if len(out.Perfdata) != 3 {
+		t.Fatalf("expected 3 metrics, got %+v", out.Perfdata)
+	}
+	if out.Perfdata[1].Label != "sla_breach" || out.Perfdata[1].Value != 1 {
+		t.Fatalf("unexpected added metric[1]: %+v", out.Perfdata[1])
+	}
+	if out.Perfdata[2].Label != "penalty_score" || out.Perfdata[2].Value != 10 {
+		t.Fatalf("unexpected added metric[2]: %+v", out.Perfdata[2])
+	}
+
+	wantMatched := []string{
+		"high-latency-escalate",
+		"annotate-output",
+		"record-breach-metric",
+		"record-target-metric",
+		"raise-business-impact",
+	}
+	if len(out.MatchedTriggers) != len(wantMatched) {
+		t.Fatalf("expected %v matched triggers, got %v", wantMatched, out.MatchedTriggers)
+	}
+	for i, name := range wantMatched {
+		if out.MatchedTriggers[i] != name {
+			t.Fatalf("MatchedTriggers[%d] = %q, want %q", i, out.MatchedTriggers[i], name)
+		}
+	}
+
+	// Ensure caller's input perfdata slice was not mutated.
+	if len(origPerf) != 1 || origPerf[0].Label != "http_ms" {
+		t.Fatalf("caller Perfdata slice was mutated: %+v", origPerf)
+	}
+}
+
+func TestEvaluate_HostStateDerivation(t *testing.T) {
+	in := EvalInput{
+		ObjectType: domain.ObjectHost,
+		HostName:   "core-router-eu",
+		ExitCode:   1,
+		Output:     "PING CRITICAL - 100% packet loss",
+	}
+	triggers := []domain.Trigger{
+		{
+			Name:      "host-down-tag",
+			Condition: `state == DOWN && exit_code == 1`,
+			Action:    ActionSetOutput,
+			Value:     "[CORE] $OUTPUT$",
+			Enabled:   true,
+		},
+	}
+
+	out := Evaluate(triggers, in)
+	if len(out.MatchedTriggers) != 1 || out.MatchedTriggers[0] != "host-down-tag" {
+		t.Fatalf("expected host-down-tag match, got %v", out.MatchedTriggers)
+	}
+	if out.Output != "[CORE] PING CRITICAL - 100% packet loss" {
+		t.Fatalf("unexpected output: %q", out.Output)
+	}
+}
+
+func TestValidateTrigger(t *testing.T) {
+	valid := []domain.Trigger{
+		{Name: "t1", Condition: `state == CRITICAL`, Action: ActionSetExitCode, Value: "1", Enabled: true},
+		{Name: "t2", Condition: `output ~ "err"`, Action: ActionSetOutput, Value: "WARN: $OUTPUT$", Enabled: true},
+		{Name: "t3", Condition: `metric("rta") > 50`, Action: ActionAddMetric, Value: "slow=1", Enabled: true},
+		{Name: "t4", Condition: `host == "db-01"`, Action: ActionSetBusinessImpact, Value: "5", Enabled: true},
+	}
+	for _, tr := range valid {
+		if err := ValidateTrigger(tr); err != nil {
+			t.Fatalf("expected valid trigger %+v, got error: %v", tr, err)
+		}
+	}
+
+	invalid := []domain.Trigger{
+		{Name: "bad_cond", Condition: `state ==`, Action: ActionSetExitCode, Value: "1"},
+		{Name: "bad_action", Condition: `state == OK`, Action: "exec_shell", Value: "rm -rf /"},
+		{Name: "bad_exit", Condition: `state == OK`, Action: ActionSetExitCode, Value: "9"},
+		{Name: "bad_output", Condition: `state == OK`, Action: ActionSetOutput, Value: "   "},
+		{Name: "bad_metric", Condition: `state == OK`, Action: ActionAddMetric, Value: "not_perfdata"},
+		{Name: "bad_bi", Condition: `state == OK`, Action: ActionSetBusinessImpact, Value: "6"},
+	}
+	for _, tr := range invalid {
+		if err := ValidateTrigger(tr); err == nil {
+			t.Fatalf("expected validation error for trigger %+v, got nil", tr)
+		}
+	}
+}

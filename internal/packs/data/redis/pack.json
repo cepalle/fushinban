@@ -1,0 +1,7 @@
+{
+  "name": "redis",
+  "version": "1.0.0",
+  "description": "Redis cache monitoring pack with TCP latency checks, memory and client utilization checks, and port 6379 discovery rule.",
+  "category": "cache",
+  "tags": ["redis", "cache", "in-memory", "nosql"]
+}

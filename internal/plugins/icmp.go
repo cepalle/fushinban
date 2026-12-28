@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package plugins
+
+import (
+	"context"
+	"encoding/binary"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	icmpMaxCount       = 10
+	icmpDefaultCount   = 3
+	icmpTypeEchoReqV4  = 8
+	icmpTypeEchoRepV4  = 0
+	icmpTypeEchoReqV6  = 128
+	icmpTypeEchoRepV6  = 129
+	icmpFallbackPort80 = 80
+	icmpFallbackPort43 = 443
+)
+
+var icmpSeqSeed atomic.Uint32
+
+type icmpThreshold struct {
+	rtaMs float64
+	plPct float64
+}
+
+func parseICMPThreshold(raw string) (icmpThreshold, error) {
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	if len(parts) != 2 {
+		return icmpThreshold{}, fmt.Errorf("expected <rta_ms>,<pl%%>, got %q", raw)
+	}
+	rta, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+	if err != nil || math.IsNaN(rta) || math.IsInf(rta, 0) || rta < 0 {
+		return icmpThreshold{}, fmt.Errorf("invalid RTA threshold %q", parts[0])
+	}
+	plStr := strings.TrimSuffix(strings.TrimSpace(parts[1]), "%")
+	pl, err := strconv.ParseFloat(plStr, 64)
+	if err != nil || math.IsNaN(pl) || math.IsInf(pl, 0) || pl < 0 || pl > 100 {
+		return icmpThreshold{}, fmt.Errorf("invalid packet loss threshold %q", parts[1])
+	}
+	return icmpThreshold{rtaMs: rta, plPct: pl}, nil
+}
+
+func checkICMP(ctx context.Context, args []string) (int, string) {
+	fs := flag.NewFlagSet("check_icmp", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	host := fs.String("H", "", "target hostname or IP")
+	count := fs.Int("n", icmpDefaultCount, "number of probes (1..10)")
+	port := fs.Int("p", 0, "TCP port for connect RTT probe (0 = try ICMP then TCP fallback)")
+	tcpFallback := fs.Bool("tcp-fallback", true, "fall back to TCP port 80/443 connect probe if raw ICMP requires privileges")
+	warnRaw := fs.String("w", "200,20%", "warning threshold <rta_ms>,<pl%>")
+	critRaw := fs.String("c", "500,60%", "critical threshold <rta_ms>,<pl%>")
+	probeTimeoutSec := fs.Float64("t", 2.0, "per-probe timeout in seconds")
+	if err := fs.Parse(args); err != nil {
+		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid args: %v", err)
+	}
+
+	target := strings.TrimSpace(*host)
+	if target == "" {
+		return 3, "ICMP UNKNOWN - check_icmp requires -H <host>"
+	}
+	if *count < 1 {
+		return 3, "ICMP UNKNOWN - probe count -n must be >= 1"
+	}
+	if *count > icmpMaxCount {
+		*count = icmpMaxCount
+	}
+	if *port < 0 || *port > 65535 {
+		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid port %d", *port)
+	}
+
+	warnThr, err := parseICMPThreshold(*warnRaw)
+	if err != nil {
+		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -w threshold: %v", err)
+	}
+	critThr, err := parseICMPThreshold(*critRaw)
+	if err != nil {
+		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -c threshold: %v", err)
+	}
+
+	perProbe := time.Duration(*probeTimeoutSec * float64(time.Second))
+	if perProbe <= 0 {
+		perProbe = 2 * time.Second
+	}
+
+	var (
+		received int
+		totalMs  float64
+		mode     string
+	)
+
+	if *port > 0 {
+		mode = fmt.Sprintf("tcp:%d", *port)
+		received, totalMs = probeTCPConnect(ctx, target, *port, *count, perProbe)
+	} else {
+		ip, resolveErr := resolveTargetIP(ctx, target)
+		if resolveErr != nil {
+			return 2, fmt.Sprintf("ICMP CRITICAL - %s resolve failed: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
+				target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
+		}
+
+		icmpRecv, icmpTotalMs, icmpErr := probeRawICMP(ctx, ip, *count, perProbe)
+		if icmpErr == nil {
+			mode = "icmp"
+			received = icmpRecv
+			totalMs = icmpTotalMs
+		} else if *tcpFallback {
+			fallbackPort := selectFallbackTCPPort(ctx, ip.String(), perProbe)
+			mode = fmt.Sprintf("tcp-fallback:%d", fallbackPort)
+			received, totalMs = probeTCPConnect(ctx, ip.String(), fallbackPort, *count, perProbe)
+		} else {
+			return 3, fmt.Sprintf("ICMP UNKNOWN - raw ICMP unavailable (%v); pass -p <port> or enable --tcp-fallback", icmpErr)
+		}
+	}
+
+	rtaMs := 0.0
+	if received > 0 {
+		rtaMs = totalMs / float64(received)
+	}
+	plPct := float64(*count-received) / float64(*count) * 100.0
+	perf := fmt.Sprintf("rta=%.3fms;%g;%g;0 pl=%.0f%%;%g;%g;0;100",
+		rtaMs, warnThr.rtaMs, critThr.rtaMs, plPct, warnThr.plPct, critThr.plPct)
+
+	if received == 0 || plPct >= critThr.plPct || (critThr.rtaMs > 0 && rtaMs >= critThr.rtaMs) {
+		return 2, fmt.Sprintf("ICMP CRITICAL - %s (%s): rta %.3fms, lost %.0f%% (%d/%d) | %s",
+			target, mode, rtaMs, plPct, received, *count, perf)
+	}
+	if plPct >= warnThr.plPct || (warnThr.rtaMs > 0 && rtaMs >= warnThr.rtaMs) {
+		return 1, fmt.Sprintf("ICMP WARNING - %s (%s): rta %.3fms, lost %.0f%% (%d/%d) | %s",
+			target, mode, rtaMs, plPct, received, *count, perf)
+	}
+	return 0, fmt.Sprintf("ICMP OK - %s (%s): rta %.3fms, lost %.0f%% (%d/%d) | %s",
+		target, mode, rtaMs, plPct, received, *count, perf)
+}
+
+func resolveTargetIP(ctx context.Context, host string) (net.IP, error) {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip, nil
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no IP addresses for %s", host)
+	}
+	for _, a := range addrs {
+		if v4 := a.IP.To4(); v4 != nil {
+			return v4, nil
+		}
+	}
+	return addrs[0].IP, nil
+}
+
+func selectFallbackTCPPort(ctx context.Context, host string, timeout time.Duration) int {
+	for _, p := range []int{icmpFallbackPort80, icmpFallbackPort43} {
+		probeCtx, cancel := context.WithTimeout(ctx, timeout)
+		d := &net.Dialer{}
+		conn, err := d.DialContext(probeCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(p)))
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			return p
+		}
+	}
+	return icmpFallbackPort80
+}
+
+func probeTCPConnect(ctx context.Context, host string, port, count int, perProbe time.Duration) (received int, totalMs float64) {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	dialer := &net.Dialer{}
+	for i := 0; i < count; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		probeCtx, cancel := context.WithTimeout(ctx, perProbe)
+		start := time.Now()
+		conn, err := dialer.DialContext(probeCtx, "tcp", addr)
+		elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			received++
+			totalMs += elapsedMs
+		}
+	}
+	return received, totalMs
+}
+
+func probeRawICMP(ctx context.Context, ip net.IP, count int, perProbe time.Duration) (received int, totalMs float64, openErr error) {
+	isV4 := ip.To4() != nil
+	network := "ip4:icmp"
+	reqType := byte(icmpTypeEchoReqV4)
+	repType := byte(icmpTypeEchoRepV4)
+	if !isV4 {
+		network = "ip6:ipv6-icmp"
+		reqType = icmpTypeEchoReqV6
+		repType = icmpTypeEchoRepV6
+	}
+
+	dialer := &net.Dialer{}
+	conn, err := dialer.DialContext(ctx, network, ip.String())
+	if err != nil {
+		return 0, 0, err
+	}
+	defer conn.Close()
+
+	id := uint16((os.Getpid() + int(icmpSeqSeed.Add(1))) & 0xffff)
+	payload := []byte("shinken-go-icmp-probe")
+	readBuf := make([]byte, 1500)
+
+	for seq := uint16(1); seq <= uint16(count); seq++ {
+		if ctx.Err() != nil {
+			break
+		}
+		pkt := buildICMPEchoPacket(reqType, id, seq, payload)
+		deadline := time.Now().Add(perProbe)
+		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		_ = conn.SetDeadline(deadline)
+
+		start := time.Now()
+		if _, err := conn.Write(pkt); err != nil {
+			continue
+		}
+
+		for {
+			n, err := conn.Read(readBuf)
+			if err != nil {
+				break
+			}
+			msg := readBuf[:n]
+			if isV4 && len(msg) >= 20 && (msg[0]>>4) == 4 {
+				ihl := int(msg[0]&0x0f) * 4
+				if ihl < 20 || ihl > len(msg) {
+					continue
+				}
+				msg = msg[ihl:]
+			}
+			if len(msg) < 8 {
+				continue
+			}
+			if msg[0] != repType || msg[1] != 0 {
+				continue
+			}
+			gotID := binary.BigEndian.Uint16(msg[4:6])
+			gotSeq := binary.BigEndian.Uint16(msg[6:8])
+			if gotID == id && gotSeq == seq {
+				elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+				received++
+				totalMs += elapsedMs
+				break
+			}
+		}
+	}
+	return received, totalMs, nil
+}
+
+func buildICMPEchoPacket(msgType byte, id, seq uint16, payload []byte) []byte {
+	pkt := make([]byte, 8+len(payload))
+	pkt[0] = msgType
+	pkt[1] = 0
+	binary.BigEndian.PutUint16(pkt[4:6], id)
+	binary.BigEndian.PutUint16(pkt[6:8], seq)
+	copy(pkt[8:], payload)
+	cs := icmpChecksum(pkt)
+	binary.BigEndian.PutUint16(pkt[2:4], cs)
+	return pkt
+}
+
+// icmpChecksum computes the RFC 1071 16-bit one's complement checksum.
+func icmpChecksum(b []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(b[i : i+2]))
+	}
+	if len(b)%2 == 1 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
+	for (sum >> 16) != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}

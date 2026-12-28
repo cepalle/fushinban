@@ -1,0 +1,7 @@
+{
+  "name": "kubernetes",
+  "version": "1.0.0",
+  "description": "Kubernetes API server monitoring pack with /healthz, /readyz, /livez HTTPS probes, API TLS certificate check, and port 6443 discovery rule.",
+  "category": "cloud",
+  "tags": ["kubernetes", "k8s", "containers", "api", "tls"]
+}

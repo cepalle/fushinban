@@ -5,11 +5,19 @@ package plugins
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -397,5 +405,477 @@ func TestMultiNotifier_ExternalSecurityAndPathEscapeRejection(t *testing.T) {
 	})
 	if !resOK.Success || !strings.Contains(resOK.Output, "TestMultiNotifier_Webhook") {
 		t.Fatalf("expected confined binary execution to succeed, got %+v", resOK)
+	}
+}
+
+func TestCheckICMP_TCPFallbackAndThresholds(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		for {
+			c, errAcc := ln.Accept()
+			if errAcc != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	runner := NewHybridRunner()
+	ctx := context.Background()
+
+	// Successful check_icmp via TCP fallback port.
+	res := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_icmp -H %s -p %s -n 4 -w 200,20%% -c 500,60%%", host, port),
+		Timeout:     5 * time.Second,
+	})
+	if res.ExitCode != 0 {
+		t.Fatalf("expected check_icmp exit 0, got %+v", res)
+	}
+	if !strings.Contains(res.Output, "ICMP OK") {
+		t.Fatalf("expected ICMP OK output, got %q", res.Output)
+	}
+	if !strings.Contains(res.PerfdataRaw, "pl=0%") || !strings.Contains(res.PerfdataRaw, "rta=") {
+		t.Fatalf("expected rta and pl=0%% in perfdata, got %q", res.PerfdataRaw)
+	}
+	if len(res.Perfdata) != 2 || res.Perfdata[0].Label != "rta" || res.Perfdata[0].UOM != "ms" ||
+		res.Perfdata[1].Label != "pl" || res.Perfdata[1].Value != 0 || res.Perfdata[1].UOM != "%" {
+		t.Fatalf("unexpected parsed perfdata: %+v", res.Perfdata)
+	}
+
+	// check_ping alias works identically.
+	resPing := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_ping -H %s -p %s -n 2", host, port),
+		Timeout:     5 * time.Second,
+	})
+	if resPing.ExitCode != 0 || !strings.Contains(resPing.PerfdataRaw, "pl=0%") {
+		t.Fatalf("check_ping alias failed: %+v", resPing)
+	}
+
+	// Closed loopback port triggers 100% packet loss -> CRITICAL.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen temp: %v", err)
+	}
+	_, closedPort, _ := net.SplitHostPort(closedLn.Addr().String())
+	_ = closedLn.Close()
+
+	resCrit := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_icmp -H 127.0.0.1 -p %s -n 2 -t 0.5", closedPort),
+		Timeout:     5 * time.Second,
+	})
+	if resCrit.ExitCode != 2 || !strings.Contains(resCrit.PerfdataRaw, "pl=100%") {
+		t.Fatalf("expected CRITICAL with pl=100%% for closed port, got %+v", resCrit)
+	}
+
+	// Invalid arguments -> UNKNOWN.
+	resBad := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: "builtin://check_icmp -H 127.0.0.1 -w invalid",
+		Timeout:     3 * time.Second,
+	})
+	if resBad.ExitCode != 3 {
+		t.Fatalf("expected exit 3 for invalid threshold, got %+v", resBad)
+	}
+}
+
+func encodeTestBERUint(tag byte, v uint64) []byte {
+	var raw [9]byte
+	binary.BigEndian.PutUint64(raw[1:], v)
+	start := 1
+	for start < 8 && raw[start] == 0x00 {
+		start++
+	}
+	if raw[start]&0x80 != 0 {
+		start--
+		raw[start] = 0x00
+	}
+	return encodeBERTLV(tag, raw[start:])
+}
+
+func startMockSNMPv2cAgent(t *testing.T, community string, mib map[string][]byte) (host, port string) {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("udp listen: %v", err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, remoteAddr, errRead := pc.ReadFrom(buf)
+			if errRead != nil {
+				return
+			}
+			// Decode incoming GetRequest-PDU.
+			tag, msgBody, _, err := decodeBERTLV(buf[:n])
+			if err != nil || tag != asn1Sequence {
+				continue
+			}
+			tag, verBytes, rest, err := decodeBERTLV(msgBody)
+			if err != nil || tag != asn1Integer {
+				continue
+			}
+			ver, err := decodeBERInt(verBytes)
+			if err != nil || ver != snmpVersion2c {
+				continue
+			}
+			tag, commBytes, rest, err := decodeBERTLV(rest)
+			if err != nil || tag != asn1OctetString || string(commBytes) != community {
+				continue
+			}
+			tag, pduBody, _, err := decodeBERTLV(rest)
+			if err != nil || tag != snmpPDUGetRequest {
+				continue
+			}
+			tag, reqIDBytes, pduRest, err := decodeBERTLV(pduBody)
+			if err != nil || tag != asn1Integer {
+				continue
+			}
+			reqID, err := decodeBERInt(reqIDBytes)
+			if err != nil {
+				continue
+			}
+			// Skip error-status and error-index.
+			_, _, pduRest, err = decodeBERTLV(pduRest)
+			if err != nil {
+				continue
+			}
+			_, _, pduRest, err = decodeBERTLV(pduRest)
+			if err != nil {
+				continue
+			}
+			tag, vbList, _, err := decodeBERTLV(pduRest)
+			if err != nil || tag != asn1Sequence {
+				continue
+			}
+			tag, vbEntry, _, err := decodeBERTLV(vbList)
+			if err != nil || tag != asn1Sequence {
+				continue
+			}
+			tag, oidBytes, _, err := decodeBERTLV(vbEntry)
+			if err != nil || tag != asn1ObjectID {
+				continue
+			}
+			reqOID, err := decodeBEROID(oidBytes)
+			if err != nil {
+				continue
+			}
+
+			valTLV, ok := mib[reqOID]
+			if !ok {
+				valTLV = encodeBERTLV(asn1NoSuchObject, nil)
+			}
+			oidTLV, _ := encodeBEROID(reqOID)
+			vbResp := encodeBERTLV(asn1Sequence, append(oidTLV, valTLV...))
+			vbRespList := encodeBERTLV(asn1Sequence, vbResp)
+
+			var respPDUBody []byte
+			respPDUBody = append(respPDUBody, encodeBERInt(reqID)...)
+			respPDUBody = append(respPDUBody, encodeBERInt(0)...)
+			respPDUBody = append(respPDUBody, encodeBERInt(0)...)
+			respPDUBody = append(respPDUBody, vbRespList...)
+			respPDU := encodeBERTLV(snmpPDUGetResponse, respPDUBody)
+
+			var respMsgBody []byte
+			respMsgBody = append(respMsgBody, encodeBERInt(snmpVersion2c)...)
+			respMsgBody = append(respMsgBody, encodeBERTLV(asn1OctetString, []byte(community))...)
+			respMsgBody = append(respMsgBody, respPDU...)
+			respPacket := encodeBERTLV(asn1Sequence, respMsgBody)
+
+			_, _ = pc.WriteTo(respPacket, remoteAddr)
+		}
+	}()
+
+	h, p, _ := net.SplitHostPort(pc.LocalAddr().String())
+	return h, p
+}
+
+func TestCheckSNMP_RealUDPMockAgent(t *testing.T) {
+	refOID, err := encodeBEROID("1.3.6.1.4.1.8072.3.2.10")
+	if err != nil {
+		t.Fatalf("encodeBEROID: %v", err)
+	}
+	mib := map[string][]byte{
+		"1.3.6.1.4.1.9999.1.0":   encodeBERInt(72),
+		"1.3.6.1.2.1.1.1.0":      encodeBERTLV(asn1OctetString, []byte("Linux core-router-01 6.8.0-generic")),
+		"1.3.6.1.2.1.1.3.0":      encodeTestBERUint(asn1TimeTicks, 123456),
+		"1.3.6.1.2.1.2.2.1.10.1": encodeTestBERUint(asn1Gauge32, 85),
+		"1.3.6.1.2.1.31.1.1.1.6": encodeTestBERUint(asn1Counter64, 9876543210123),
+		"1.3.6.1.4.1.9999.2.0":   refOID,
+		"1.3.6.1.4.1.9999.3.0":   encodeBERTLV(asn1Null, nil),
+		"1.3.6.1.4.1.9999.4.0":   encodeBERTLV(asn1NoSuchInstance, nil),
+	}
+
+	host, port := startMockSNMPv2cAgent(t, "secret-ro", mib)
+	runner := NewHybridRunner()
+	ctx := context.Background()
+
+	// 1. INTEGER OK, WARNING, CRITICAL thresholds + perfdata.
+	resOK := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.4.1.9999.1.0 -w 80 -c 90 -l cpu_pct", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resOK.ExitCode != 0 || len(resOK.Perfdata) != 1 || resOK.Perfdata[0].Label != "cpu_pct" || resOK.Perfdata[0].Value != 72 {
+		t.Fatalf("SNMP INTEGER OK unexpected: %+v", resOK)
+	}
+
+	resWarn := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.4.1.9999.1.0 -w 70 -c 90 -l cpu_pct", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resWarn.ExitCode != 1 || !strings.Contains(resWarn.Output, "SNMP WARNING") {
+		t.Fatalf("SNMP INTEGER WARNING unexpected: %+v", resWarn)
+	}
+
+	resCrit := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.4.1.9999.1.0 -w 50 -c 70 -l cpu_pct", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resCrit.ExitCode != 2 || !strings.Contains(resCrit.Output, "SNMP CRITICAL") {
+		t.Fatalf("SNMP INTEGER CRITICAL unexpected: %+v", resCrit)
+	}
+
+	// 2. OCTET STRING with leading-dot OID + substring match & mismatch.
+	resStrOK := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o .1.3.6.1.2.1.1.1.0 -s core-router-01 -l sysDescr", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resStrOK.ExitCode != 0 || !strings.Contains(resStrOK.Output, "core-router-01") {
+		t.Fatalf("SNMP OCTET STRING OK unexpected: %+v", resStrOK)
+	}
+
+	resStrCrit := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o .1.3.6.1.2.1.1.1.0 -s nonexistent-kernel -l sysDescr", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resStrCrit.ExitCode != 2 || !strings.Contains(resStrCrit.Output, "expected substring") {
+		t.Fatalf("SNMP OCTET STRING mismatch unexpected: %+v", resStrCrit)
+	}
+
+	// 3. Gauge32 warning threshold + TimeTicks + Counter64 + OID + NULL.
+	resGauge := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.2.1.2.2.1.10.1 -w 80 -c 95 -l if_util", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resGauge.ExitCode != 1 || len(resGauge.Perfdata) != 1 || resGauge.Perfdata[0].Value != 85 {
+		t.Fatalf("SNMP Gauge32 unexpected: %+v", resGauge)
+	}
+
+	resTicks := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.2.1.1.3.0 -l uptime", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resTicks.ExitCode != 0 || len(resTicks.Perfdata) != 1 || resTicks.Perfdata[0].Value != 123456 {
+		t.Fatalf("SNMP TimeTicks unexpected: %+v", resTicks)
+	}
+
+	resC64 := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.2.1.31.1.1.1.6 -l ifHCInOctets", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resC64.ExitCode != 0 || !strings.Contains(resC64.Output, "9876543210123") {
+		t.Fatalf("SNMP Counter64 unexpected: %+v", resC64)
+	}
+
+	resOID := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.4.1.9999.2.0 -l sysObjectID", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resOID.ExitCode != 0 || !strings.Contains(resOID.Output, "1.3.6.1.4.1.8072.3.2.10") {
+		t.Fatalf("SNMP OID value unexpected: %+v", resOID)
+	}
+
+	resNull := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.4.1.9999.3.0", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resNull.ExitCode != 0 || !strings.Contains(resNull.Output, "NULL") {
+		t.Fatalf("SNMP NULL value unexpected: %+v", resNull)
+	}
+
+	// 4. Unknown OID (NoSuchObject) and NoSuchInstance -> UNKNOWN (3).
+	resUnknown := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.4.1.9999.99.0", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resUnknown.ExitCode != 3 || !strings.Contains(resUnknown.Output, "NoSuchObject") {
+		t.Fatalf("SNMP NoSuchObject unexpected: %+v", resUnknown)
+	}
+
+	resNoInst := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C secret-ro -o 1.3.6.1.4.1.9999.4.0", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if resNoInst.ExitCode != 3 || !strings.Contains(resNoInst.Output, "NoSuchInstance") {
+		t.Fatalf("SNMP NoSuchInstance unexpected: %+v", resNoInst)
+	}
+}
+
+func generateSelfSignedCert(t *testing.T) tls.Certificate {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	return tls.Certificate{
+		Certificate: [][]byte{der},
+		PrivateKey:  priv,
+	}
+}
+
+func startMockNRPEv2Server(t *testing.T, useTLS bool) (host, port string) {
+	t.Helper()
+	var (
+		ln  net.Listener
+		err error
+	)
+	if useTLS {
+		cert := generateSelfSignedCert(t)
+		ln, err = tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}})
+	} else {
+		ln, err = net.Listen("tcp", "127.0.0.1:0")
+	}
+	if err != nil {
+		t.Fatalf("nrpe listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	go func() {
+		for {
+			conn, errAcc := ln.Accept()
+			if errAcc != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				var reqRaw [nrpePacketSizeV2]byte
+				if _, err := io.ReadFull(c, reqRaw[:]); err != nil {
+					return
+				}
+				reqPkt, err := decodeNRPEv2Packet(reqRaw)
+				if err != nil || reqPkt.Version != nrpePacketVersion2 || reqPkt.Type != nrpePacketQuery {
+					return
+				}
+
+				resp := nrpePacketV2{
+					Version: nrpePacketVersion2,
+					Type:    nrpePacketResponse,
+				}
+				corruptCRC := false
+				switch reqPkt.Buffer {
+				case "_NRPE_CHECK":
+					resp.ResultCode = 0
+					resp.Buffer = "NRPE v2.15"
+				case "check_load!1,2,3":
+					resp.ResultCode = 1
+					resp.Buffer = "WARNING - load average: 2.10, 1.80, 1.50 | load1=2.10;1.5;3.0;0;"
+				case "check_disk":
+					resp.ResultCode = 2
+					resp.Buffer = "DISK CRITICAL - free space: / 4% | /=96%;80;90;0;100"
+				case "bad_crc":
+					resp.ResultCode = 0
+					resp.Buffer = "NRPE OK - tampered"
+					corruptCRC = true
+				default:
+					resp.ResultCode = 3
+					resp.Buffer = fmt.Sprintf("NRPE: Command '%s' not defined", reqPkt.Buffer)
+				}
+
+				respRaw, err := encodeNRPEv2Packet(resp)
+				if err != nil {
+					return
+				}
+				if corruptCRC {
+					respRaw[4] ^= 0xff
+				}
+				_, _ = c.Write(respRaw[:])
+			}(conn)
+		}
+	}()
+
+	h, p, _ := net.SplitHostPort(ln.Addr().String())
+	return h, p
+}
+
+func TestCheckNRPE_RealTCPAndTLSMockServer(t *testing.T) {
+	plainHost, plainPort := startMockNRPEv2Server(t, false)
+	tlsHost, tlsPort := startMockNRPEv2Server(t, true)
+	runner := NewHybridRunner()
+	ctx := context.Background()
+
+	// 1. Plain TCP: default _NRPE_CHECK -> exit 0.
+	resOK := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_nrpe -H %s -p %s -n", plainHost, plainPort),
+		Timeout:     5 * time.Second,
+	})
+	if resOK.ExitCode != 0 || resOK.Output != "NRPE v2.15" {
+		t.Fatalf("NRPE plain TCP OK unexpected: %+v", resOK)
+	}
+
+	// 2. Plain TCP: exit 1 with args & perfdata forwarding.
+	resWarn := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_nrpe -H %s -p %s -n -c check_load -a 1,2,3", plainHost, plainPort),
+		Timeout:     5 * time.Second,
+	})
+	if resWarn.ExitCode != 1 || !strings.Contains(resWarn.Output, "load average") ||
+		len(resWarn.Perfdata) != 1 || resWarn.Perfdata[0].Label != "load1" || resWarn.Perfdata[0].Value != 2.10 {
+		t.Fatalf("NRPE plain TCP WARNING unexpected: %+v", resWarn)
+	}
+
+	// 3. Plain TCP: exit 2 with perfdata forwarding.
+	resCrit := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_nrpe -H %s -p %s -n -c check_disk", plainHost, plainPort),
+		Timeout:     5 * time.Second,
+	})
+	if resCrit.ExitCode != 2 || !strings.Contains(resCrit.Output, "DISK CRITICAL") ||
+		len(resCrit.Perfdata) != 1 || resCrit.Perfdata[0].Label != "/" || resCrit.Perfdata[0].Value != 96 {
+		t.Fatalf("NRPE plain TCP CRITICAL unexpected: %+v", resCrit)
+	}
+
+	// 4. Plain TCP: corrupted CRC32 response rejected.
+	resBadCRC := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_nrpe -H %s -p %s -n -c bad_crc", plainHost, plainPort),
+		Timeout:     5 * time.Second,
+	})
+	if resBadCRC.ExitCode != 3 || !strings.Contains(resBadCRC.Output, "CRC32") {
+		t.Fatalf("NRPE bad CRC should return exit 3 with CRC32 error, got: %+v", resBadCRC)
+	}
+
+	// 5. TLS (-S -k): exit 0 and exit 2 over real TLS handshake.
+	resTLSOK := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_nrpe -H %s -p %s -S -k -c _NRPE_CHECK", tlsHost, tlsPort),
+		Timeout:     5 * time.Second,
+	})
+	if resTLSOK.ExitCode != 0 || resTLSOK.Output != "NRPE v2.15" {
+		t.Fatalf("NRPE TLS OK unexpected: %+v", resTLSOK)
+	}
+
+	resTLSCrit := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_nrpe -H %s -p %s -k -c check_disk", tlsHost, tlsPort),
+		Timeout:     5 * time.Second,
+	})
+	if resTLSCrit.ExitCode != 2 || len(resTLSCrit.Perfdata) != 1 || resTLSCrit.Perfdata[0].Value != 96 {
+		t.Fatalf("NRPE TLS CRITICAL unexpected: %+v", resTLSCrit)
 	}
 }

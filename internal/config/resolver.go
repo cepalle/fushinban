@@ -13,6 +13,11 @@ import (
 	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
 
+func init() {
+	additiveKeys["notificationways"] = true
+	additiveKeys["triggers"] = true
+}
+
 // ValidationIssue describes a configuration error or warning with source metadata.
 type ValidationIssue struct {
 	Severity string `json:"severity"` // "error" | "warning"
@@ -33,22 +38,24 @@ type ValidationResult struct {
 
 func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []ValidationIssue) {
 	cfg := &CompiledConfig{
-		Source:        raw.Source,
-		UserMacros:    copyMap(raw.UserMacros),
-		Commands:      make(map[string]domain.Command),
-		Contacts:      make(map[string]domain.Contact),
-		ContactGrp:    make(map[string]domain.ContactGroup),
-		HostGrp:       make(map[string]domain.HostGroup),
-		ServiceGrp:    make(map[string]domain.ServiceGroup),
-		TimePeriod:    make(map[string]domain.TimePeriod),
-		Realms:        make(map[string]domain.Realm),
-		Hosts:         make(map[string]domain.Host),
-		Services:      make(map[domain.ServiceKey]domain.Service),
-		CheckMods:     make(map[string]domain.CheckModulation),
-		ResultMods:    make(map[string]domain.ResultModulation),
-		BIMods:        make(map[string]domain.BusinessImpactModulation),
-		MacroMods:     make(map[string]domain.MacroModulation),
-		HostTemplates: make(map[string]bool),
+		Source:           raw.Source,
+		UserMacros:       copyMap(raw.UserMacros),
+		Commands:         make(map[string]domain.Command),
+		Contacts:         make(map[string]domain.Contact),
+		NotificationWays: make(map[string]domain.NotificationWay),
+		ContactGrp:       make(map[string]domain.ContactGroup),
+		HostGrp:          make(map[string]domain.HostGroup),
+		ServiceGrp:       make(map[string]domain.ServiceGroup),
+		TimePeriod:       make(map[string]domain.TimePeriod),
+		Realms:           make(map[string]domain.Realm),
+		Hosts:            make(map[string]domain.Host),
+		Services:         make(map[domain.ServiceKey]domain.Service),
+		CheckMods:        make(map[string]domain.CheckModulation),
+		ResultMods:       make(map[string]domain.ResultModulation),
+		BIMods:           make(map[string]domain.BusinessImpactModulation),
+		MacroMods:        make(map[string]domain.MacroModulation),
+		Triggers:         make(map[string]domain.Trigger),
+		HostTemplates:    make(map[string]bool),
 	}
 	var issues []ValidationIssue
 
@@ -67,9 +74,9 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 		})
 	}
 
-	// Pass 1: Realms, Commands, TimePeriods, Contacts, Groups, Satellites, Modulations, DiscoveryRules.
+	// Pass 1: Realms, Commands, TimePeriods, Contacts, NotificationWays, Groups, Satellites, Modulations, Triggers, DiscoveryRules.
 	seenDiscoveryRules := make(map[string]bool)
-	var hostBlocks, svcBlocks, hdepBlocks, sdepBlocks, hescBlocks, sescBlocks []*RawBlock
+	var hostBlocks, svcBlocks, hdepBlocks, sdepBlocks, hescBlocks, sescBlocks, hostExtBlocks, svcExtBlocks []*RawBlock
 	for _, b := range blocks {
 		switch b.Type {
 		case "realm":
@@ -119,8 +126,59 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				ServiceNotificationCommands: getList(b, "service_notification_commands"),
 				HostNotificationsEnabled:    getBool(b, "host_notifications_enabled", true),
 				ServiceNotificationsEnabled: getBool(b, "service_notifications_enabled", true),
+				NotificationWays:            getList(b, "notificationways"),
 				ContactGroups:               getList(b, "contactgroups"),
 				CustomVars:                  getCustomVars(b),
+			}
+
+		case "notificationway":
+			name := getStr(b, "notificationway_name")
+			if name == "" {
+				addErr("notificationway", b, "missing notificationway_name")
+				continue
+			}
+			if _, dup := cfg.NotificationWays[name]; dup {
+				addErr("notificationway:"+name, b, fmt.Sprintf("duplicate notificationway %q", name))
+				continue
+			}
+			minBI := domain.ImpactMinimal
+			if rawBI := getStr(b, "min_business_impact"); rawBI != "" {
+				biVal, err := strconv.Atoi(rawBI)
+				if err != nil || biVal < int(domain.ImpactMinimal) || biVal > int(domain.ImpactCritical) {
+					addErr("notificationway:"+name, b, fmt.Sprintf("min_business_impact %q must be an integer between 0 and 5", rawBI))
+					continue
+				}
+				minBI = domain.BusinessImpact(biVal)
+			}
+			cfg.NotificationWays[name] = domain.NotificationWay{
+				Name:                        name,
+				Alias:                       defaultStr(getStr(b, "alias"), name),
+				HostNotificationPeriod:      getStr(b, "host_notification_period"),
+				ServiceNotificationPeriod:   getStr(b, "service_notification_period"),
+				HostNotificationOptions:     getList(b, "host_notification_options"),
+				ServiceNotificationOptions:  getList(b, "service_notification_options"),
+				HostNotificationCommands:    getList(b, "host_notification_commands"),
+				ServiceNotificationCommands: getList(b, "service_notification_commands"),
+				MinBusinessImpact:           minBI,
+			}
+
+		case "trigger":
+			name := getStr(b, "trigger_name")
+			if name == "" {
+				addErr("trigger", b, "missing trigger_name")
+				continue
+			}
+			if _, dup := cfg.Triggers[name]; dup {
+				addErr("trigger:"+name, b, fmt.Sprintf("duplicate trigger %q", name))
+				continue
+			}
+			cfg.Triggers[name] = domain.Trigger{
+				Name:      name,
+				Condition: getStr(b, "condition"),
+				Action:    getStr(b, "action"),
+				Target:    getStr(b, "target"),
+				Value:     getStr(b, "value"),
+				Enabled:   getBool(b, "enabled", true),
 			}
 
 		case "contactgroup":
@@ -329,6 +387,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			hescBlocks = append(hescBlocks, b)
 		case "serviceescalation":
 			sescBlocks = append(sescBlocks, b)
+		case "hostextinfo":
+			hostExtBlocks = append(hostExtBlocks, b)
+		case "serviceextinfo":
+			svcExtBlocks = append(svcExtBlocks, b)
 		}
 	}
 
@@ -389,9 +451,14 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			ResultModulations:    getList(b, "result_modulations"),
 			BIModulations:        getList(b, "business_impact_modulations"),
 			MacroModulations:     getList(b, "macro_modulations"),
+			Triggers:             getList(b, "triggers"),
 			Notes:                getStr(b, "notes"),
 			NotesURL:             getStr(b, "notes_url"),
 			ActionURL:            getStr(b, "action_url"),
+			IconImage:            getStr(b, "icon_image"),
+			IconImageAlt:         getStr(b, "icon_image_alt"),
+			StatusMapImage:       getStr(b, "statusmap_image"),
+			Coords2D:             getStr(b, "2d_coords"),
 			CustomVars:           getCustomVars(b),
 		}
 		cfg.Hosts[name] = h
@@ -491,9 +558,14 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				ResultModulations:    getList(b, "result_modulations"),
 				BIModulations:        getList(b, "business_impact_modulations"),
 				MacroModulations:     getList(b, "macro_modulations"),
+				Triggers:             getList(b, "triggers"),
 				Notes:                getStr(b, "notes"),
 				NotesURL:             getStr(b, "notes_url"),
 				ActionURL:            getStr(b, "action_url"),
+				IconImage:            getStr(b, "icon_image"),
+				IconImageAlt:         getStr(b, "icon_image_alt"),
+				StatusMapImage:       getStr(b, "statusmap_image"),
+				Coords2D:             getStr(b, "2d_coords"),
 				CustomVars:           getCustomVars(b),
 			}
 			cfg.Services[key] = svc
@@ -506,6 +578,115 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				sg.Members = appendUniqueServiceKey(sg.Members, key)
 				cfg.ServiceGrp[sgName] = sg
 			}
+		}
+	}
+
+	// Pass 3.5: Merge hostextinfo and serviceextinfo without overwriting explicit host/service fields.
+	for _, b := range hostExtBlocks {
+		targets := expandHostTargets(getList(b, "host_name"), getList(b, "hostgroup_name"), cfg)
+		if len(targets) == 0 {
+			addErr("hostextinfo", b, "hostextinfo matches no hosts")
+			continue
+		}
+		notes := getStr(b, "notes")
+		notesURL := getStr(b, "notes_url")
+		actionURL := getStr(b, "action_url")
+		iconImg := getStr(b, "icon_image")
+		iconAlt := getStr(b, "icon_image_alt")
+		statusMapImg := getStr(b, "statusmap_image")
+		coords2D := getStr(b, "2d_coords")
+
+		for _, hostName := range targets {
+			h := cfg.Hosts[hostName]
+			if h.Notes == "" && notes != "" {
+				h.Notes = notes
+			}
+			if h.NotesURL == "" && notesURL != "" {
+				h.NotesURL = notesURL
+			}
+			if h.ActionURL == "" && actionURL != "" {
+				h.ActionURL = actionURL
+			}
+			if h.IconImage == "" && iconImg != "" {
+				h.IconImage = iconImg
+			}
+			if h.IconImageAlt == "" && iconAlt != "" {
+				h.IconImageAlt = iconAlt
+			}
+			if h.StatusMapImage == "" && statusMapImg != "" {
+				h.StatusMapImage = statusMapImg
+			}
+			if h.Coords2D == "" && coords2D != "" {
+				h.Coords2D = coords2D
+			}
+			cfg.Hosts[hostName] = h
+		}
+	}
+
+	for _, b := range svcExtBlocks {
+		desc := getStr(b, "service_description")
+		if desc == "" {
+			addErr("serviceextinfo", b, "missing service_description")
+			continue
+		}
+		targets := expandHostTargets(getList(b, "host_name"), getList(b, "hostgroup_name"), cfg)
+		if len(targets) == 0 {
+			addErr("serviceextinfo:"+desc, b, "serviceextinfo matches no hosts")
+			continue
+		}
+		notes := getStr(b, "notes")
+		notesURL := getStr(b, "notes_url")
+		actionURL := getStr(b, "action_url")
+		iconImg := getStr(b, "icon_image")
+		iconAlt := getStr(b, "icon_image_alt")
+		statusMapImg := getStr(b, "statusmap_image")
+		coords2D := getStr(b, "2d_coords")
+
+		applySvcExt := func(key domain.ServiceKey) {
+			svc := cfg.Services[key]
+			if svc.Notes == "" && notes != "" {
+				svc.Notes = notes
+			}
+			if svc.NotesURL == "" && notesURL != "" {
+				svc.NotesURL = notesURL
+			}
+			if svc.ActionURL == "" && actionURL != "" {
+				svc.ActionURL = actionURL
+			}
+			if svc.IconImage == "" && iconImg != "" {
+				svc.IconImage = iconImg
+			}
+			if svc.IconImageAlt == "" && iconAlt != "" {
+				svc.IconImageAlt = iconAlt
+			}
+			if svc.StatusMapImage == "" && statusMapImg != "" {
+				svc.StatusMapImage = statusMapImg
+			}
+			if svc.Coords2D == "" && coords2D != "" {
+				svc.Coords2D = coords2D
+			}
+			cfg.Services[key] = svc
+		}
+
+		matched := 0
+		for _, hostName := range targets {
+			if desc == "*" {
+				for key := range cfg.Services {
+					if key.HostName == hostName {
+						applySvcExt(key)
+						matched++
+					}
+				}
+				continue
+			}
+			key := domain.ServiceKey{HostName: hostName, Description: desc}
+			if _, ok := cfg.Services[key]; ok {
+				applySvcExt(key)
+				matched++
+			}
+		}
+		if matched == 0 {
+			addErr("serviceextinfo:"+desc, b, fmt.Sprintf("serviceextinfo %q matches no services", desc))
 		}
 	}
 

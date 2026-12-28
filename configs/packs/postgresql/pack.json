@@ -1,0 +1,7 @@
+{
+  "name": "postgresql",
+  "version": "1.0.0",
+  "description": "PostgreSQL database monitoring pack with TCP port reachability, connection and replication lag checks, and port 5432 discovery rule.",
+  "category": "database",
+  "tags": ["postgresql", "postgres", "database", "sql"]
+}

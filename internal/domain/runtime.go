@@ -65,6 +65,12 @@ type HostStatus struct {
 	EventHandler            string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled     bool              `json:"event_handler_enabled"`
 	ActiveModulations       []string          `json:"active_modulations,omitempty"`
+	Notes                   string            `json:"notes,omitempty"`
+	NotesURL                string            `json:"notes_url,omitempty"`
+	ActionURL               string            `json:"action_url,omitempty"`
+	IconImage               string            `json:"icon_image,omitempty"`
+	IconImageAlt            string            `json:"icon_image_alt,omitempty"`
+	Coords2D                string            `json:"coords_2d,omitempty"`
 	SchedulerName           string            `json:"scheduler_name,omitempty"`
 	CustomVars              map[string]string `json:"custom_vars,omitempty"`
 	UpdatedAt               time.Time         `json:"updated_at"`
@@ -138,6 +144,12 @@ type ServiceStatus struct {
 	EventHandler            string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled     bool              `json:"event_handler_enabled"`
 	ActiveModulations       []string          `json:"active_modulations,omitempty"`
+	Notes                   string            `json:"notes,omitempty"`
+	NotesURL                string            `json:"notes_url,omitempty"`
+	ActionURL               string            `json:"action_url,omitempty"`
+	IconImage               string            `json:"icon_image,omitempty"`
+	IconImageAlt            string            `json:"icon_image_alt,omitempty"`
+	Coords2D                string            `json:"coords_2d,omitempty"`
 	SchedulerName           string            `json:"scheduler_name,omitempty"`
 	CustomVars              map[string]string `json:"custom_vars,omitempty"`
 	UpdatedAt               time.Time         `json:"updated_at"`
@@ -241,6 +253,31 @@ type NotificationResult struct {
 	Error            string     `json:"error,omitempty"`
 }
 
+// ContactDowntime silences notifications for a specific contact during a window.
+type ContactDowntime struct {
+	ID          string    `json:"id"`
+	ContactName string    `json:"contact_name"`
+	Author      string    `json:"author"`
+	Comment     string    `json:"comment"`
+	StartTime   time.Time `json:"start_time"`
+	EndTime     time.Time `json:"end_time"`
+	Active      bool      `json:"active"`
+	Cancelled   bool      `json:"cancelled"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// RetentionStats summarizes PostgreSQL storage counts and retention maintenance runs.
+type RetentionStats struct {
+	PerfdataRows     int64      `json:"perfdata_rows"`
+	HourlyRollupRows int64      `json:"hourly_rollup_rows"`
+	HistoryRows      int64      `json:"history_rows"`
+	NotificationRows int64      `json:"notification_rows"`
+	AuditRows        int64      `json:"audit_rows"`
+	PrunedLastRun    int64      `json:"pruned_last_run"`
+	RolledUpLastRun  int64      `json:"rolled_up_last_run"`
+	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
+}
+
 // Downtime models scheduled maintenance silencing notifications.
 type Downtime struct {
 	ID          string     `json:"id"`
@@ -325,18 +362,20 @@ type AuditEntry struct {
 type ExternalCommandKind string
 
 const (
-	CmdForceCheck           ExternalCommandKind = "FORCE_CHECK"
-	CmdAcknowledge          ExternalCommandKind = "ACKNOWLEDGE"
-	CmdRemoveAck            ExternalCommandKind = "REMOVE_ACK"
-	CmdScheduleDowntime     ExternalCommandKind = "SCHEDULE_DOWNTIME"
-	CmdCancelDowntime       ExternalCommandKind = "CANCEL_DOWNTIME"
-	CmdAddComment           ExternalCommandKind = "ADD_COMMENT"
-	CmdDeleteComment        ExternalCommandKind = "DELETE_COMMENT"
-	CmdEnableChecks         ExternalCommandKind = "ENABLE_CHECKS"
-	CmdDisableChecks        ExternalCommandKind = "DISABLE_CHECKS"
-	CmdEnableNotifications  ExternalCommandKind = "ENABLE_NOTIFICATIONS"
-	CmdDisableNotifications ExternalCommandKind = "DISABLE_NOTIFICATIONS"
-	CmdPassiveCheckResult   ExternalCommandKind = "PASSIVE_CHECK_RESULT"
+	CmdForceCheck              ExternalCommandKind = "FORCE_CHECK"
+	CmdAcknowledge             ExternalCommandKind = "ACKNOWLEDGE"
+	CmdRemoveAck               ExternalCommandKind = "REMOVE_ACK"
+	CmdScheduleDowntime        ExternalCommandKind = "SCHEDULE_DOWNTIME"
+	CmdCancelDowntime          ExternalCommandKind = "CANCEL_DOWNTIME"
+	CmdAddComment              ExternalCommandKind = "ADD_COMMENT"
+	CmdDeleteComment           ExternalCommandKind = "DELETE_COMMENT"
+	CmdEnableChecks            ExternalCommandKind = "ENABLE_CHECKS"
+	CmdDisableChecks           ExternalCommandKind = "DISABLE_CHECKS"
+	CmdEnableNotifications     ExternalCommandKind = "ENABLE_NOTIFICATIONS"
+	CmdDisableNotifications    ExternalCommandKind = "DISABLE_NOTIFICATIONS"
+	CmdPassiveCheckResult      ExternalCommandKind = "PASSIVE_CHECK_RESULT"
+	CmdScheduleContactDowntime ExternalCommandKind = "SCHEDULE_CONTACT_DOWNTIME"
+	CmdCancelContactDowntime   ExternalCommandKind = "CANCEL_CONTACT_DOWNTIME"
 )
 
 // ExternalCommand carries an operator or receiver command to a Scheduler.
@@ -345,6 +384,7 @@ type ExternalCommand struct {
 	ObjectType  ObjectType          `json:"object_type"`
 	HostName    string              `json:"host_name"`
 	ServiceDesc string              `json:"service_desc,omitempty"`
+	ContactName string              `json:"contact_name,omitempty"`
 	Author      string              `json:"author"`
 	Comment     string              `json:"comment,omitempty"`
 	Sticky      bool                `json:"sticky,omitempty"`
@@ -375,6 +415,7 @@ const (
 	BrokNotification    BrokType = "notification"
 	BrokDaemonStatus    BrokType = "daemon_status"
 	BrokConfigSnapshot  BrokType = "config_snapshot"
+	BrokContactDowntime BrokType = "contact_downtime"
 )
 
 // Brok is the typed event envelope transported from Schedulers to Brokers.
@@ -394,6 +435,7 @@ type InitialSyncPayload struct {
 	Downtimes        []Downtime        `json:"downtimes"`
 	Acknowledgements []Acknowledgement `json:"acknowledgements"`
 	Comments         []Comment         `json:"comments"`
+	ContactDowntimes []ContactDowntime `json:"contact_downtimes,omitempty"`
 }
 
 // PerfdataBatchPayload carries time-series samples from a check result.

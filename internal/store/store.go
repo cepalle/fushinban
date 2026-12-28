@@ -186,6 +186,51 @@ type DiscoveryStore interface {
 	ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.DiscoveryRun, error)
 }
 
+// RetentionPolicy configures PostgreSQL rollup and TTL pruning windows.
+type RetentionPolicy struct {
+	PerfdataDays     int
+	HourlyRollupDays int
+	HistoryDays      int
+	NotificationDays int
+	AuditDays        int
+}
+
+// DefaultRetentionPolicy returns sensible production defaults.
+func DefaultRetentionPolicy() RetentionPolicy {
+	return RetentionPolicy{
+		PerfdataDays:     7,
+		HourlyRollupDays: 90,
+		HistoryDays:      90,
+		NotificationDays: 90,
+		AuditDays:        365,
+	}
+}
+
+// ContactDowntimeStore persists contact-level maintenance/vacation windows.
+type ContactDowntimeStore interface {
+	UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error
+	ListContactDowntimes(ctx context.Context, contactName string, activeOnly bool) ([]domain.ContactDowntime, error)
+}
+
+// ConfigRevisionStore tracks historical .cfg edits for diff and rollback.
+type ConfigRevisionStore interface {
+	SaveConfigRevision(ctx context.Context, rev domain.ConfigRevision) (*domain.ConfigRevision, error)
+	ListConfigRevisions(ctx context.Context, path string, limit int) ([]domain.ConfigRevision, error)
+	GetConfigRevision(ctx context.Context, id int64) (*domain.ConfigRevision, error)
+}
+
+// MaintenanceStore manages hourly perfdata rollups and TTL pruning.
+type MaintenanceStore interface {
+	RunRetentionMaintenance(ctx context.Context, policy RetentionPolicy) (domain.RetentionStats, error)
+	GetRetentionStats(ctx context.Context) (domain.RetentionStats, error)
+}
+
+// EventBus enables multi-Broker active-active SSE synchronization via PostgreSQL LISTEN/NOTIFY.
+type EventBus interface {
+	PublishEvent(ctx context.Context, payload []byte) error
+	SubscribeEvents(ctx context.Context, handler func(payload []byte)) error
+}
+
 // RetentionStore hydrates Scheduler state after cold restarts or HA spare failover.
 type RetentionStore interface {
 	LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error)
@@ -202,6 +247,10 @@ type Store interface {
 	AuthStore
 	DiscoveryStore
 	RetentionStore
+	ContactDowntimeStore
+	ConfigRevisionStore
+	MaintenanceStore
+	EventBus
 	ApplyBrok(ctx context.Context, b domain.Brok) error
 	Ping(ctx context.Context) error
 	Close()

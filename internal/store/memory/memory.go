@@ -14,36 +14,71 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
+type hourlyKey struct {
+	bucket      time.Time
+	hostName    string
+	serviceDesc string
+	metric      string
+}
+
+type hourlyBucket struct {
+	bucket      time.Time
+	hostName    string
+	serviceDesc string
+	metric      string
+	avgVal      float64
+	minVal      float64
+	maxVal      float64
+	samples     int
+	uom         string
+	warn        *float64
+	crit        *float64
+}
+
 // Store is a thread-safe in-memory implementation of store.Store for fast unit tests.
 type Store struct {
-	mu            sync.RWMutex
-	hosts         map[string]domain.HostStatus
-	services      map[domain.ServiceKey]domain.ServiceStatus
-	history       []domain.StateHistoryEntry
-	perfdata      []domain.PerfdataPoint
-	downtimes     map[string]domain.Downtime
-	acks          map[string]domain.Acknowledgement
-	comments      map[string]domain.Comment
-	notifications []store.NotificationLogEntry
-	audit         []domain.AuditEntry
-	daemons       map[string]domain.DaemonInfo
-	snapshots     []domain.ConfigSnapshot
-	users         map[string]store.User
-	discoveryRuns []domain.DiscoveryRun
-	nextID        int64
+	mu               sync.RWMutex
+	hosts            map[string]domain.HostStatus
+	services         map[domain.ServiceKey]domain.ServiceStatus
+	history          []domain.StateHistoryEntry
+	perfdata         []domain.PerfdataPoint
+	perfdataHourly   map[hourlyKey]hourlyBucket
+	downtimes        map[string]domain.Downtime
+	contactDowntimes map[string]domain.ContactDowntime
+	acks             map[string]domain.Acknowledgement
+	comments         map[string]domain.Comment
+	notifications    []store.NotificationLogEntry
+	audit            []domain.AuditEntry
+	daemons          map[string]domain.DaemonInfo
+	snapshots        []domain.ConfigSnapshot
+	configRevisions  []domain.ConfigRevision
+	users            map[string]store.User
+	discoveryRuns    []domain.DiscoveryRun
+	nextID           int64
+
+	lastRunAt       *time.Time
+	prunedLastRun   int64
+	rolledUpLastRun int64
+
+	eventMu   sync.RWMutex
+	eventSubs map[uint64]chan []byte
+	nextSubID uint64
 }
 
 var _ store.Store = (*Store)(nil)
 
 func New() *Store {
 	return &Store{
-		hosts:     make(map[string]domain.HostStatus),
-		services:  make(map[domain.ServiceKey]domain.ServiceStatus),
-		downtimes: make(map[string]domain.Downtime),
-		acks:      make(map[string]domain.Acknowledgement),
-		comments:  make(map[string]domain.Comment),
-		daemons:   make(map[string]domain.DaemonInfo),
-		users:     make(map[string]store.User),
+		hosts:            make(map[string]domain.HostStatus),
+		services:         make(map[domain.ServiceKey]domain.ServiceStatus),
+		perfdataHourly:   make(map[hourlyKey]hourlyBucket),
+		downtimes:        make(map[string]domain.Downtime),
+		contactDowntimes: make(map[string]domain.ContactDowntime),
+		acks:             make(map[string]domain.Acknowledgement),
+		comments:         make(map[string]domain.Comment),
+		daemons:          make(map[string]domain.DaemonInfo),
+		users:            make(map[string]store.User),
+		eventSubs:        make(map[uint64]chan []byte),
 	}
 }
 
@@ -408,6 +443,51 @@ func (s *Store) InsertPerfdata(_ context.Context, points []domain.PerfdataPoint)
 func (s *Store) QueryPerfdata(_ context.Context, q store.PerfdataQuery) ([]domain.PerfdataPoint, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+
+	maxPts := q.MaxPoints
+	if maxPts <= 0 || maxPts > 1000 {
+		maxPts = 240
+	}
+	if !q.From.IsZero() {
+		to := q.To
+		if to.IsZero() {
+			to = time.Now().UTC()
+		}
+		if to.Sub(q.From) > 24*time.Hour && len(s.perfdataHourly) > 0 {
+			fromBucket := q.From.UTC().Truncate(time.Hour)
+			var hourly []domain.PerfdataPoint
+			for _, b := range s.perfdataHourly {
+				if b.hostName != q.HostName || b.serviceDesc != q.ServiceDesc || b.metric != q.Metric {
+					continue
+				}
+				if b.bucket.Before(fromBucket) || b.bucket.After(to) {
+					continue
+				}
+				minV := b.minVal
+				maxV := b.maxVal
+				hourly = append(hourly, domain.PerfdataPoint{
+					Time:        b.bucket,
+					HostName:    b.hostName,
+					ServiceDesc: b.serviceDesc,
+					Metric:      b.metric,
+					Value:       b.avgVal,
+					UOM:         b.uom,
+					Warn:        cloneFloatPtr(b.warn),
+					Crit:        cloneFloatPtr(b.crit),
+					Min:         &minV,
+					Max:         &maxV,
+				})
+			}
+			if len(hourly) > 0 {
+				sort.Slice(hourly, func(i, j int) bool { return hourly[i].Time.Before(hourly[j].Time) })
+				if len(hourly) > maxPts {
+					hourly = hourly[:maxPts]
+				}
+				return hourly, nil
+			}
+		}
+	}
+
 	var out []domain.PerfdataPoint
 	for _, p := range s.perfdata {
 		if p.HostName != q.HostName || p.ServiceDesc != q.ServiceDesc || p.Metric != q.Metric {
@@ -421,6 +501,10 @@ func (s *Store) QueryPerfdata(_ context.Context, q store.PerfdataQuery) ([]domai
 		}
 		out = append(out, p)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
+	if len(out) > maxPts {
+		out = out[:maxPts]
+	}
 	return out, nil
 }
 
@@ -433,6 +517,12 @@ func (s *Store) ListPerfdataMetrics(_ context.Context, hostName, serviceDesc str
 		if p.HostName == hostName && p.ServiceDesc == serviceDesc && !seen[p.Metric] {
 			seen[p.Metric] = true
 			out = append(out, p.Metric)
+		}
+	}
+	for _, b := range s.perfdataHourly {
+		if b.hostName == hostName && b.serviceDesc == serviceDesc && !seen[b.metric] {
+			seen[b.metric] = true
+			out = append(out, b.metric)
 		}
 	}
 	sort.Strings(out)
@@ -758,7 +848,336 @@ func (s *Store) LoadRetention(_ context.Context, hostNames []string) (domain.Ret
 	}
 	sort.Slice(snap.Comments, func(i, j int) bool { return snap.Comments[i].CreatedAt.After(snap.Comments[j].CreatedAt) })
 
+	for _, cd := range s.contactDowntimes {
+		if !cd.Cancelled && cd.EndTime.After(now) {
+			snap.ContactDowntimes = append(snap.ContactDowntimes, cd)
+		}
+	}
+	sort.Slice(snap.ContactDowntimes, func(i, j int) bool {
+		return snap.ContactDowntimes[i].StartTime.After(snap.ContactDowntimes[j].StartTime)
+	})
+
 	return snap, nil
+}
+
+func (s *Store) UpsertContactDowntime(_ context.Context, d domain.ContactDowntime) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d.CreatedAt.IsZero() {
+		d.CreatedAt = time.Now().UTC()
+	}
+	s.contactDowntimes[d.ID] = d
+	return nil
+}
+
+func (s *Store) ListContactDowntimes(_ context.Context, contactName string, activeOnly bool) ([]domain.ContactDowntime, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().UTC()
+	var out []domain.ContactDowntime
+	for _, d := range s.contactDowntimes {
+		if contactName != "" && d.ContactName != contactName {
+			continue
+		}
+		if activeOnly && (d.Cancelled || !d.EndTime.After(now)) {
+			continue
+		}
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartTime.After(out[j].StartTime) })
+	return out, nil
+}
+
+func (s *Store) SaveConfigRevision(_ context.Context, rev domain.ConfigRevision) (*domain.ConfigRevision, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextID++
+	rev.ID = s.nextID
+	if rev.CreatedAt.IsZero() {
+		rev.CreatedAt = time.Now().UTC()
+	}
+	s.configRevisions = append(s.configRevisions, rev)
+	cp := rev
+	return &cp, nil
+}
+
+func (s *Store) ListConfigRevisions(_ context.Context, path string, limit int) ([]domain.ConfigRevision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 500 {
+		limit = 500
+	}
+	var out []domain.ConfigRevision
+	for _, rev := range s.configRevisions {
+		if path != "" && rev.Path != path {
+			continue
+		}
+		out = append(out, rev)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *Store) GetConfigRevision(_ context.Context, id int64) (*domain.ConfigRevision, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, rev := range s.configRevisions {
+		if rev.ID == id {
+			cp := rev
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+func normalizeRetentionPolicy(policy store.RetentionPolicy) store.RetentionPolicy {
+	def := store.DefaultRetentionPolicy()
+	if policy.PerfdataDays <= 0 {
+		policy.PerfdataDays = def.PerfdataDays
+	}
+	if policy.HourlyRollupDays <= 0 {
+		policy.HourlyRollupDays = def.HourlyRollupDays
+	}
+	if policy.HistoryDays <= 0 {
+		policy.HistoryDays = def.HistoryDays
+	}
+	if policy.NotificationDays <= 0 {
+		policy.NotificationDays = def.NotificationDays
+	}
+	if policy.AuditDays <= 0 {
+		policy.AuditDays = def.AuditDays
+	}
+	return policy
+}
+
+func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
+	policy = normalizeRetentionPolicy(policy)
+	now := time.Now().UTC()
+
+	perfdataCutoff := now.Add(-time.Duration(policy.PerfdataDays) * 24 * time.Hour)
+	hourlyCutoff := now.Add(-time.Duration(policy.HourlyRollupDays) * 24 * time.Hour)
+	historyCutoff := now.Add(-time.Duration(policy.HistoryDays) * 24 * time.Hour)
+	notifCutoff := now.Add(-time.Duration(policy.NotificationDays) * 24 * time.Hour)
+	auditCutoff := now.Add(-time.Duration(policy.AuditDays) * 24 * time.Hour)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Step 1: Roll up perfdata points within hourlyCutoff into hourly buckets.
+	type agg struct {
+		sum     float64
+		minVal  float64
+		maxVal  float64
+		samples int
+		uom     string
+		warn    *float64
+		crit    *float64
+	}
+	groups := make(map[hourlyKey]*agg)
+	for _, p := range s.perfdata {
+		if p.Time.Before(hourlyCutoff) {
+			continue
+		}
+		k := hourlyKey{
+			bucket:      p.Time.UTC().Truncate(time.Hour),
+			hostName:    p.HostName,
+			serviceDesc: p.ServiceDesc,
+			metric:      p.Metric,
+		}
+		g, ok := groups[k]
+		if !ok {
+			groups[k] = &agg{
+				sum:     p.Value,
+				minVal:  p.Value,
+				maxVal:  p.Value,
+				samples: 1,
+				uom:     p.UOM,
+				warn:    cloneFloatPtr(p.Warn),
+				crit:    cloneFloatPtr(p.Crit),
+			}
+			continue
+		}
+		g.sum += p.Value
+		if p.Value < g.minVal {
+			g.minVal = p.Value
+		}
+		if p.Value > g.maxVal {
+			g.maxVal = p.Value
+		}
+		g.samples++
+		if p.UOM > g.uom {
+			g.uom = p.UOM
+		}
+		if p.Warn != nil && (g.warn == nil || *p.Warn > *g.warn) {
+			g.warn = cloneFloatPtr(p.Warn)
+		}
+		if p.Crit != nil && (g.crit == nil || *p.Crit > *g.crit) {
+			g.crit = cloneFloatPtr(p.Crit)
+		}
+	}
+	var rolledUp int64
+	for k, g := range groups {
+		s.perfdataHourly[k] = hourlyBucket{
+			bucket:      k.bucket,
+			hostName:    k.hostName,
+			serviceDesc: k.serviceDesc,
+			metric:      k.metric,
+			avgVal:      g.sum / float64(g.samples),
+			minVal:      g.minVal,
+			maxVal:      g.maxVal,
+			samples:     g.samples,
+			uom:         g.uom,
+			warn:        g.warn,
+			crit:        g.crit,
+		}
+		rolledUp++
+	}
+
+	// Step 2: Prune rows older than configured TTL cutoffs.
+	var pruned int64
+
+	keptPerf := s.perfdata[:0]
+	for _, p := range s.perfdata {
+		if p.Time.Before(perfdataCutoff) {
+			pruned++
+			continue
+		}
+		keptPerf = append(keptPerf, p)
+	}
+	s.perfdata = keptPerf
+
+	for k := range s.perfdataHourly {
+		if k.bucket.Before(hourlyCutoff) {
+			delete(s.perfdataHourly, k)
+			pruned++
+		}
+	}
+
+	keptHist := s.history[:0]
+	for _, e := range s.history {
+		if e.OccurredAt.Before(historyCutoff) {
+			pruned++
+			continue
+		}
+		keptHist = append(keptHist, e)
+	}
+	s.history = keptHist
+
+	keptNotif := s.notifications[:0]
+	for _, n := range s.notifications {
+		if n.OccurredAt.Before(notifCutoff) {
+			pruned++
+			continue
+		}
+		keptNotif = append(keptNotif, n)
+	}
+	s.notifications = keptNotif
+
+	keptAudit := s.audit[:0]
+	for _, a := range s.audit {
+		if a.OccurredAt.Before(auditCutoff) {
+			pruned++
+			continue
+		}
+		keptAudit = append(keptAudit, a)
+	}
+	s.audit = keptAudit
+
+	runAt := time.Now().UTC()
+	s.lastRunAt = &runAt
+	s.prunedLastRun = pruned
+	s.rolledUpLastRun = rolledUp
+
+	return s.retentionStatsLocked(), nil
+}
+
+func (s *Store) GetRetentionStats(_ context.Context) (domain.RetentionStats, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.retentionStatsLocked(), nil
+}
+
+func (s *Store) retentionStatsLocked() domain.RetentionStats {
+	stats := domain.RetentionStats{
+		PerfdataRows:     int64(len(s.perfdata)),
+		HourlyRollupRows: int64(len(s.perfdataHourly)),
+		HistoryRows:      int64(len(s.history)),
+		NotificationRows: int64(len(s.notifications)),
+		AuditRows:        int64(len(s.audit)),
+		PrunedLastRun:    s.prunedLastRun,
+		RolledUpLastRun:  s.rolledUpLastRun,
+	}
+	if s.lastRunAt != nil {
+		t := *s.lastRunAt
+		stats.LastRunAt = &t
+	}
+	return stats
+}
+
+func (s *Store) PublishEvent(ctx context.Context, payload []byte) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if len(payload) == 0 {
+		return nil
+	}
+	s.eventMu.RLock()
+	for _, ch := range s.eventSubs {
+		cp := append([]byte(nil), payload...)
+		select {
+		case ch <- cp:
+		default:
+		}
+	}
+	s.eventMu.RUnlock()
+	return nil
+}
+
+func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte)) error {
+	ch := make(chan []byte, 64)
+	s.eventMu.Lock()
+	s.nextSubID++
+	id := s.nextSubID
+	if s.eventSubs == nil {
+		s.eventSubs = make(map[uint64]chan []byte)
+	}
+	s.eventSubs[id] = ch
+	s.eventMu.Unlock()
+
+	defer func() {
+		s.eventMu.Lock()
+		delete(s.eventSubs, id)
+		s.eventMu.Unlock()
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case payload := <-ch:
+			if handler != nil {
+				handler(payload)
+			}
+		}
+	}
+}
+
+func cloneFloatPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	cp := *v
+	return &cp
 }
 
 func cloneDiscoveryRun(in domain.DiscoveryRun) domain.DiscoveryRun {
@@ -805,6 +1224,15 @@ func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
 		for _, c := range p.Comments {
 			_ = s.UpsertComment(ctx, c)
 		}
+		for _, cd := range p.ContactDowntimes {
+			_ = s.UpsertContactDowntime(ctx, cd)
+		}
+	case domain.BrokContactDowntime:
+		var cd domain.ContactDowntime
+		if err := json.Unmarshal(b.Payload, &cd); err != nil {
+			return err
+		}
+		return s.UpsertContactDowntime(ctx, cd)
 	case domain.BrokHostStatus:
 		var h domain.HostStatus
 		if err := json.Unmarshal(b.Payload, &h); err != nil {

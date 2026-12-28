@@ -72,6 +72,8 @@ type RealmConfigSlice struct {
 	BIModulations       []BusinessImpactModulation `json:"business_impact_modulations,omitempty"`
 	MacroModulations    []MacroModulation          `json:"macro_modulations,omitempty"`
 	DiscoveryRules      []DiscoveryRule            `json:"discovery_rules,omitempty"`
+	NotificationWays    []NotificationWay          `json:"notification_ways,omitempty"`
+	Triggers            []Trigger                  `json:"triggers,omitempty"`
 	UserMacros          map[string]string          `json:"user_macros,omitempty"`
 }
 
@@ -83,4 +85,5 @@ type RetentionSnapshot struct {
 	Downtimes        []Downtime        `json:"downtimes"`
 	Acknowledgements []Acknowledgement `json:"acknowledgements"`
 	Comments         []Comment         `json:"comments"`
+	ContactDowntimes []ContactDowntime `json:"contact_downtimes,omitempty"`
 }

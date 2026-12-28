@@ -1,0 +1,703 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package plugins
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	snmpVersion2c = 1
+
+	asn1Integer        = 0x02
+	asn1OctetString    = 0x04
+	asn1Null           = 0x05
+	asn1ObjectID       = 0x06
+	asn1Sequence       = 0x30
+	asn1IPAddress      = 0x40
+	asn1Counter32      = 0x41
+	asn1Gauge32        = 0x42
+	asn1TimeTicks      = 0x43
+	asn1Counter64      = 0x46
+	asn1NoSuchObject   = 0x80
+	asn1NoSuchInstance = 0x81
+	asn1EndOfMibView   = 0x82
+
+	snmpPDUGetRequest  = 0xA0
+	snmpPDUGetResponse = 0xA2
+)
+
+type snmpValue struct {
+	TypeName  string
+	IsNumeric bool
+	NumValue  float64
+	StrValue  string
+	Missing   bool
+}
+
+type snmpVarBind struct {
+	OID   string
+	Value snmpValue
+}
+
+type snmpResponse struct {
+	Version     int64
+	Community   string
+	RequestID   int64
+	ErrorStatus int64
+	ErrorIndex  int64
+	VarBinds    []snmpVarBind
+}
+
+func checkSNMP(ctx context.Context, args []string) (int, string) {
+	fs := flag.NewFlagSet("check_snmp", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	host := fs.String("H", "", "SNMP agent host")
+	port := fs.Int("p", 161, "SNMP UDP port")
+	community := fs.String("C", "public", "SNMPv2c community string")
+	oid := fs.String("o", "", "OID to query (e.g. 1.3.6.1.2.1.1.3.0)")
+	warnRaw := fs.String("w", "", "numeric warning threshold")
+	critRaw := fs.String("c", "", "numeric critical threshold")
+	substring := fs.String("s", "", "expected substring match")
+	label := fs.String("l", "snmp", "metric label")
+	if err := fs.Parse(args); err != nil {
+		return 3, fmt.Sprintf("SNMP UNKNOWN - invalid args: %v", err)
+	}
+
+	targetHost := strings.TrimSpace(*host)
+	targetOID := strings.TrimSpace(*oid)
+	if targetHost == "" || targetOID == "" {
+		return 3, "SNMP UNKNOWN - check_snmp requires -H <host> and -o <oid>"
+	}
+	if *port <= 0 || *port > 65535 {
+		return 3, fmt.Sprintf("SNMP UNKNOWN - invalid port %d", *port)
+	}
+
+	var (
+		hasWarn, hasCrit   bool
+		warnVal, critVal   float64
+		warnPerf, critPerf string
+	)
+	if s := strings.TrimSpace(*warnRaw); s != "" {
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 3, fmt.Sprintf("SNMP UNKNOWN - invalid -w threshold %q", s)
+		}
+		hasWarn = true
+		warnVal = v
+		warnPerf = s
+	}
+	if s := strings.TrimSpace(*critRaw); s != "" {
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return 3, fmt.Sprintf("SNMP UNKNOWN - invalid -c threshold %q", s)
+		}
+		hasCrit = true
+		critVal = v
+		critPerf = s
+	}
+
+	reqID := randomSNMPRequestID()
+	reqPacket, err := encodeSNMPv2cGetRequest(*community, reqID, targetOID)
+	if err != nil {
+		return 3, fmt.Sprintf("SNMP UNKNOWN - encode request failed: %v", err)
+	}
+
+	addr := net.JoinHostPort(targetHost, strconv.Itoa(*port))
+	dialer := &net.Dialer{}
+	conn, err := dialer.DialContext(ctx, "udp", addr)
+	if err != nil {
+		return 2, fmt.Sprintf("SNMP CRITICAL - dial %s failed: %v", addr, err)
+	}
+	defer conn.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	if dl, ok := ctx.Deadline(); ok {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
+
+	if _, err := conn.Write(reqPacket); err != nil {
+		return 2, fmt.Sprintf("SNMP CRITICAL - send to %s failed: %v", addr, err)
+	}
+
+	buf := make([]byte, 65535)
+	var resp snmpResponse
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return 2, fmt.Sprintf("SNMP CRITICAL - no response from %s: %v", addr, err)
+		}
+		decoded, decErr := decodeSNMPv2cResponse(buf[:n])
+		if decErr != nil {
+			return 3, fmt.Sprintf("SNMP UNKNOWN - decode response failed: %v", decErr)
+		}
+		if decoded.RequestID != int64(reqID) {
+			continue
+		}
+		if decoded.Version != snmpVersion2c {
+			return 3, fmt.Sprintf("SNMP UNKNOWN - unexpected response version %d", decoded.Version)
+		}
+		if decoded.Community != *community {
+			return 3, fmt.Sprintf("SNMP UNKNOWN - response community mismatch (got %q)", decoded.Community)
+		}
+		resp = decoded
+		break
+	}
+
+	if resp.ErrorStatus != 0 {
+		return 3, fmt.Sprintf("SNMP UNKNOWN - agent error %s(%d) at index %d for OID %s",
+			snmpErrorStatusName(resp.ErrorStatus), resp.ErrorStatus, resp.ErrorIndex, targetOID)
+	}
+	if len(resp.VarBinds) == 0 {
+		return 3, fmt.Sprintf("SNMP UNKNOWN - empty varbind list for OID %s", targetOID)
+	}
+
+	vb := resp.VarBinds[0]
+	val := vb.Value
+	if val.Missing {
+		return 3, fmt.Sprintf("SNMP UNKNOWN - OID %s: %s", vb.OID, val.TypeName)
+	}
+
+	metricLabel := strings.TrimSpace(*label)
+	if metricLabel == "" {
+		metricLabel = "snmp"
+	}
+
+	isNum := val.IsNumeric
+	numVal := val.NumValue
+	if !isNum && (hasWarn || hasCrit) {
+		if parsed, parseErr := strconv.ParseFloat(strings.TrimSpace(val.StrValue), 64); parseErr == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+			isNum = true
+			numVal = parsed
+		} else {
+			return 3, fmt.Sprintf("SNMP UNKNOWN - %s=%q is not numeric for threshold comparison", metricLabel, val.StrValue)
+		}
+	}
+
+	perf := ""
+	if isNum {
+		perf = fmt.Sprintf("%s=%s;%s;%s;;", formatPerfLabel(metricLabel), val.StrValue, warnPerf, critPerf)
+	}
+	withPerf := func(msg string) string {
+		if perf != "" {
+			return msg + " | " + perf
+		}
+		return msg
+	}
+
+	if *substring != "" && !strings.Contains(val.StrValue, *substring) {
+		return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%q (expected substring %q)", metricLabel, val.StrValue, *substring))
+	}
+	if isNum {
+		if hasCrit && numVal >= critVal {
+			return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%s (threshold >= %s)", metricLabel, val.StrValue, critPerf))
+		}
+		if hasWarn && numVal >= warnVal {
+			return 1, withPerf(fmt.Sprintf("SNMP WARNING - %s=%s (threshold >= %s)", metricLabel, val.StrValue, warnPerf))
+		}
+	}
+	return 0, withPerf(fmt.Sprintf("SNMP OK - %s=%s", metricLabel, val.StrValue))
+}
+
+func formatPerfLabel(label string) string {
+	if strings.ContainsAny(label, " \t='") {
+		return "'" + strings.ReplaceAll(label, "'", "''") + "'"
+	}
+	return label
+}
+
+func randomSNMPRequestID() int32 {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return int32(time.Now().UnixNano() & 0x7fffffff)
+	}
+	id := int32(binary.BigEndian.Uint32(b[:]) & 0x7fffffff)
+	if id == 0 {
+		id = 1
+	}
+	return id
+}
+
+func snmpErrorStatusName(code int64) string {
+	switch code {
+	case 0:
+		return "noError"
+	case 1:
+		return "tooBig"
+	case 2:
+		return "noSuchName"
+	case 3:
+		return "badValue"
+	case 4:
+		return "readOnly"
+	case 5:
+		return "genErr"
+	case 6:
+		return "noAccess"
+	case 7:
+		return "wrongType"
+	case 8:
+		return "wrongLength"
+	case 9:
+		return "wrongEncoding"
+	case 10:
+		return "wrongValue"
+	case 11:
+		return "noCreation"
+	case 12:
+		return "inconsistentValue"
+	case 13:
+		return "resourceUnavailable"
+	case 14:
+		return "commitFailed"
+	case 15:
+		return "undoFailed"
+	case 16:
+		return "authorizationError"
+	default:
+		return "unknownError"
+	}
+}
+
+// --- Pure-Go ASN.1 / BER SNMPv2c Encoder & Decoder ---
+
+func encodeBERTLV(tag byte, value []byte) []byte {
+	lenBytes := encodeBERLength(len(value))
+	out := make([]byte, 0, 1+len(lenBytes)+len(value))
+	out = append(out, tag)
+	out = append(out, lenBytes...)
+	out = append(out, value...)
+	return out
+}
+
+func encodeBERLength(n int) []byte {
+	if n < 0x80 {
+		return []byte{byte(n)}
+	}
+	var tmp [4]byte
+	i := 4
+	v := n
+	for v > 0 {
+		i--
+		tmp[i] = byte(v & 0xff)
+		v >>= 8
+	}
+	count := 4 - i
+	out := make([]byte, 1+count)
+	out[0] = byte(0x80 | count)
+	copy(out[1:], tmp[i:])
+	return out
+}
+
+func decodeBERTLV(data []byte) (tag byte, value, rest []byte, err error) {
+	if len(data) < 2 {
+		return 0, nil, nil, errors.New("truncated BER TLV")
+	}
+	tag = data[0]
+	lenByte := data[1]
+	pos := 2
+	var length int
+	if lenByte&0x80 == 0 {
+		length = int(lenByte)
+	} else {
+		numOctets := int(lenByte & 0x7f)
+		if numOctets == 0 {
+			return 0, nil, nil, errors.New("indefinite BER length unsupported")
+		}
+		if numOctets > 4 || pos+numOctets > len(data) {
+			return 0, nil, nil, errors.New("invalid BER long length")
+		}
+		for i := 0; i < numOctets; i++ {
+			length = (length << 8) | int(data[pos+i])
+		}
+		pos += numOctets
+	}
+	if length < 0 || pos+length > len(data) {
+		return 0, nil, nil, fmt.Errorf("BER value length %d exceeds buffer (%d)", length, len(data)-pos)
+	}
+	return tag, data[pos : pos+length], data[pos+length:], nil
+}
+
+func encodeBERInt(v int64) []byte {
+	var raw [8]byte
+	binary.BigEndian.PutUint64(raw[:], uint64(v))
+	start := 0
+	if v >= 0 {
+		for start < 7 && raw[start] == 0x00 && raw[start+1]&0x80 == 0 {
+			start++
+		}
+	} else {
+		for start < 7 && raw[start] == 0xff && raw[start+1]&0x80 != 0 {
+			start++
+		}
+	}
+	return encodeBERTLV(asn1Integer, raw[start:])
+}
+
+func decodeBERInt(b []byte) (int64, error) {
+	if len(b) == 0 || len(b) > 8 {
+		return 0, fmt.Errorf("invalid BER integer length %d", len(b))
+	}
+	var val int64
+	if b[0]&0x80 != 0 {
+		val = -1
+	}
+	for _, octet := range b {
+		val = (val << 8) | int64(octet)
+	}
+	return val, nil
+}
+
+func decodeBERUint(b []byte) (uint64, error) {
+	if len(b) == 0 || len(b) > 9 {
+		return 0, fmt.Errorf("invalid BER unsigned integer length %d", len(b))
+	}
+	if len(b) == 9 {
+		if b[0] != 0x00 {
+			return 0, errors.New("BER unsigned integer overflows uint64")
+		}
+		b = b[1:]
+	}
+	var val uint64
+	for _, octet := range b {
+		val = (val << 8) | uint64(octet)
+	}
+	return val, nil
+}
+
+func encodeBEROID(oid string) ([]byte, error) {
+	trimmed := strings.TrimPrefix(strings.TrimSpace(oid), ".")
+	if trimmed == "" {
+		return nil, errors.New("empty OID")
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) < 2 {
+		return nil, fmt.Errorf("OID %q must have at least 2 arcs", oid)
+	}
+	arcs := make([]uint64, len(parts))
+	for i, p := range parts {
+		n, err := strconv.ParseUint(p, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid OID arc %q in %q", p, oid)
+		}
+		arcs[i] = n
+	}
+	if arcs[0] > 2 {
+		return nil, fmt.Errorf("invalid first OID arc %d in %q", arcs[0], oid)
+	}
+	if arcs[0] < 2 && arcs[1] >= 40 {
+		return nil, fmt.Errorf("invalid second OID arc %d in %q", arcs[1], oid)
+	}
+
+	var body []byte
+	body = appendBase128(body, arcs[0]*40+arcs[1])
+	for _, arc := range arcs[2:] {
+		body = appendBase128(body, arc)
+	}
+	return encodeBERTLV(asn1ObjectID, body), nil
+}
+
+func appendBase128(dst []byte, v uint64) []byte {
+	var tmp [10]byte
+	n := 0
+	for {
+		tmp[n] = byte(v & 0x7f)
+		n++
+		v >>= 7
+		if v == 0 {
+			break
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		b := tmp[i]
+		if i > 0 {
+			b |= 0x80
+		}
+		dst = append(dst, b)
+	}
+	return dst
+}
+
+func decodeBEROID(b []byte) (string, error) {
+	if len(b) == 0 {
+		return "", errors.New("empty BER OID")
+	}
+	pos := 0
+	first, nextPos, err := readBase128(b, pos)
+	if err != nil {
+		return "", err
+	}
+	pos = nextPos
+
+	var arcs []uint64
+	switch {
+	case first < 40:
+		arcs = append(arcs, 0, first)
+	case first < 80:
+		arcs = append(arcs, 1, first-40)
+	default:
+		arcs = append(arcs, 2, first-80)
+	}
+
+	for pos < len(b) {
+		arc, np, err := readBase128(b, pos)
+		if err != nil {
+			return "", err
+		}
+		arcs = append(arcs, arc)
+		pos = np
+	}
+
+	var sb strings.Builder
+	for i, arc := range arcs {
+		if i > 0 {
+			sb.WriteByte('.')
+		}
+		sb.WriteString(strconv.FormatUint(arc, 10))
+	}
+	return sb.String(), nil
+}
+
+func readBase128(b []byte, pos int) (uint64, int, error) {
+	var val uint64
+	for i := 0; i < 10; i++ {
+		if pos >= len(b) {
+			return 0, pos, errors.New("truncated base-128 OID arc")
+		}
+		octet := b[pos]
+		pos++
+		if val > (math.MaxUint64 >> 7) {
+			return 0, pos, errors.New("OID arc overflow")
+		}
+		val = (val << 7) | uint64(octet&0x7f)
+		if octet&0x80 == 0 {
+			return val, pos, nil
+		}
+	}
+	return 0, pos, errors.New("OID arc exceeds 10 bytes")
+}
+
+func encodeSNMPv2cGetRequest(community string, reqID int32, oid string) ([]byte, error) {
+	oidTLV, err := encodeBEROID(oid)
+	if err != nil {
+		return nil, err
+	}
+	nullTLV := encodeBERTLV(asn1Null, nil)
+	varBind := encodeBERTLV(asn1Sequence, append(oidTLV, nullTLV...))
+	varBindList := encodeBERTLV(asn1Sequence, varBind)
+
+	var pduBody []byte
+	pduBody = append(pduBody, encodeBERInt(int64(reqID))...)
+	pduBody = append(pduBody, encodeBERInt(0)...)
+	pduBody = append(pduBody, encodeBERInt(0)...)
+	pduBody = append(pduBody, varBindList...)
+	pdu := encodeBERTLV(snmpPDUGetRequest, pduBody)
+
+	var msgBody []byte
+	msgBody = append(msgBody, encodeBERInt(snmpVersion2c)...)
+	msgBody = append(msgBody, encodeBERTLV(asn1OctetString, []byte(community))...)
+	msgBody = append(msgBody, pdu...)
+	return encodeBERTLV(asn1Sequence, msgBody), nil
+}
+
+func decodeSNMPv2cResponse(data []byte) (snmpResponse, error) {
+	var resp snmpResponse
+	tag, msgBody, _, err := decodeBERTLV(data)
+	if err != nil {
+		return resp, err
+	}
+	if tag != asn1Sequence {
+		return resp, fmt.Errorf("expected outer SEQUENCE (0x30), got 0x%02x", tag)
+	}
+
+	tag, verBytes, rest, err := decodeBERTLV(msgBody)
+	if err != nil || tag != asn1Integer {
+		return resp, fmt.Errorf("invalid SNMP version TLV (tag=0x%02x, err=%v)", tag, err)
+	}
+	resp.Version, err = decodeBERInt(verBytes)
+	if err != nil {
+		return resp, err
+	}
+
+	tag, commBytes, rest, err := decodeBERTLV(rest)
+	if err != nil || tag != asn1OctetString {
+		return resp, fmt.Errorf("invalid SNMP community TLV (tag=0x%02x, err=%v)", tag, err)
+	}
+	resp.Community = string(commBytes)
+
+	tag, pduBody, _, err := decodeBERTLV(rest)
+	if err != nil {
+		return resp, err
+	}
+	if tag != snmpPDUGetResponse {
+		return resp, fmt.Errorf("expected GetResponse-PDU (0xA2), got 0x%02x", tag)
+	}
+
+	tag, reqIDBytes, pduRest, err := decodeBERTLV(pduBody)
+	if err != nil || tag != asn1Integer {
+		return resp, fmt.Errorf("invalid request-id TLV (tag=0x%02x, err=%v)", tag, err)
+	}
+	resp.RequestID, err = decodeBERInt(reqIDBytes)
+	if err != nil {
+		return resp, err
+	}
+
+	tag, errStatusBytes, pduRest, err := decodeBERTLV(pduRest)
+	if err != nil || tag != asn1Integer {
+		return resp, fmt.Errorf("invalid error-status TLV (tag=0x%02x, err=%v)", tag, err)
+	}
+	resp.ErrorStatus, err = decodeBERInt(errStatusBytes)
+	if err != nil {
+		return resp, err
+	}
+
+	tag, errIdxBytes, pduRest, err := decodeBERTLV(pduRest)
+	if err != nil || tag != asn1Integer {
+		return resp, fmt.Errorf("invalid error-index TLV (tag=0x%02x, err=%v)", tag, err)
+	}
+	resp.ErrorIndex, err = decodeBERInt(errIdxBytes)
+	if err != nil {
+		return resp, err
+	}
+
+	tag, vbListBytes, _, err := decodeBERTLV(pduRest)
+	if err != nil || tag != asn1Sequence {
+		return resp, fmt.Errorf("invalid varbind list TLV (tag=0x%02x, err=%v)", tag, err)
+	}
+
+	for len(vbListBytes) > 0 {
+		var vbBody []byte
+		tag, vbBody, vbListBytes, err = decodeBERTLV(vbListBytes)
+		if err != nil || tag != asn1Sequence {
+			return resp, fmt.Errorf("invalid varbind entry TLV (tag=0x%02x, err=%v)", tag, err)
+		}
+		var oidBytes, valRest []byte
+		tag, oidBytes, valRest, err = decodeBERTLV(vbBody)
+		if err != nil || tag != asn1ObjectID {
+			return resp, fmt.Errorf("invalid varbind OID TLV (tag=0x%02x, err=%v)", tag, err)
+		}
+		oidStr, err := decodeBEROID(oidBytes)
+		if err != nil {
+			return resp, err
+		}
+		var valTag byte
+		var valBytes []byte
+		valTag, valBytes, _, err = decodeBERTLV(valRest)
+		if err != nil {
+			return resp, err
+		}
+		sv, err := decodeSNMPValue(valTag, valBytes)
+		if err != nil {
+			return resp, err
+		}
+		resp.VarBinds = append(resp.VarBinds, snmpVarBind{OID: oidStr, Value: sv})
+	}
+	return resp, nil
+}
+
+func decodeSNMPValue(tag byte, raw []byte) (snmpValue, error) {
+	switch tag {
+	case asn1Integer:
+		v, err := decodeBERInt(raw)
+		if err != nil {
+			return snmpValue{}, err
+		}
+		return snmpValue{
+			TypeName:  "INTEGER",
+			IsNumeric: true,
+			NumValue:  float64(v),
+			StrValue:  strconv.FormatInt(v, 10),
+		}, nil
+	case asn1OctetString:
+		return snmpValue{
+			TypeName: "OCTET STRING",
+			StrValue: formatSNMPOctetString(raw),
+		}, nil
+	case asn1Null:
+		return snmpValue{
+			TypeName: "NULL",
+			StrValue: "NULL",
+		}, nil
+	case asn1ObjectID:
+		oidStr, err := decodeBEROID(raw)
+		if err != nil {
+			return snmpValue{}, err
+		}
+		return snmpValue{
+			TypeName: "OID",
+			StrValue: oidStr,
+		}, nil
+	case asn1IPAddress:
+		if len(raw) != 4 {
+			return snmpValue{}, fmt.Errorf("invalid IpAddress length %d", len(raw))
+		}
+		return snmpValue{
+			TypeName: "IpAddress",
+			StrValue: net.IP(raw).String(),
+		}, nil
+	case asn1Counter32, asn1Gauge32, asn1TimeTicks, asn1Counter64:
+		v, err := decodeBERUint(raw)
+		if err != nil {
+			return snmpValue{}, err
+		}
+		name := "Counter32"
+		switch tag {
+		case asn1Gauge32:
+			name = "Gauge32"
+		case asn1TimeTicks:
+			name = "TimeTicks"
+		case asn1Counter64:
+			name = "Counter64"
+		}
+		return snmpValue{
+			TypeName:  name,
+			IsNumeric: true,
+			NumValue:  float64(v),
+			StrValue:  strconv.FormatUint(v, 10),
+		}, nil
+	case asn1NoSuchObject:
+		return snmpValue{TypeName: "NoSuchObject", StrValue: "NoSuchObject", Missing: true}, nil
+	case asn1NoSuchInstance:
+		return snmpValue{TypeName: "NoSuchInstance", StrValue: "NoSuchInstance", Missing: true}, nil
+	case asn1EndOfMibView:
+		return snmpValue{TypeName: "EndOfMibView", StrValue: "EndOfMibView", Missing: true}, nil
+	default:
+		return snmpValue{}, fmt.Errorf("unsupported SNMP BER tag 0x%02x", tag)
+	}
+}
+
+func formatSNMPOctetString(raw []byte) string {
+	if utf8.Valid(raw) {
+		printable := true
+		for _, r := range string(raw) {
+			if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+				printable = false
+				break
+			}
+			if r == 0x7f {
+				printable = false
+				break
+			}
+		}
+		if printable {
+			s := strings.ReplaceAll(string(raw), "\r\n", " ")
+			s = strings.ReplaceAll(s, "\n", " ")
+			return strings.TrimSpace(s)
+		}
+	}
+	return "0x" + hex.EncodeToString(raw)
+}

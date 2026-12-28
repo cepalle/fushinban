@@ -9,6 +9,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/shinken-go/internal/trigger"
 )
 
 // Validate checks cross-object references, circular host parents, bp_rule syntax,
@@ -89,6 +90,11 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr("host:"+name, fmt.Sprintf("unknown macro_modulation %q", mm))
 			}
 		}
+		for _, tr := range h.Triggers {
+			if _, ok := cfg.Triggers[tr]; !ok {
+				addErr("host:"+name, fmt.Sprintf("unknown trigger %q", tr))
+			}
+		}
 	}
 
 	// Detect circular host parent chains.
@@ -163,6 +169,11 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr(obj, fmt.Sprintf("unknown macro_modulation %q", mm))
 			}
 		}
+		for _, tr := range s.Triggers {
+			if _, ok := cfg.Triggers[tr]; !ok {
+				addErr(obj, fmt.Sprintf("unknown trigger %q", tr))
+			}
+		}
 	}
 
 	// Validate contacts notification commands.
@@ -178,6 +189,49 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 			if _, ok := cfg.Commands[cmdName]; !ok {
 				addErr("contact:"+cname, fmt.Sprintf("unknown service_notification_command %q", cmdName))
 			}
+		}
+		for _, nw := range c.NotificationWays {
+			if _, ok := cfg.NotificationWays[nw]; !ok {
+				addErr("contact:"+cname, fmt.Sprintf("unknown notificationway %q", nw))
+			}
+		}
+	}
+
+	// Validate notificationways.
+	for name, nw := range cfg.NotificationWays {
+		obj := "notificationway:" + name
+		if nw.HostNotificationPeriod != "" {
+			if _, ok := cfg.TimePeriod[nw.HostNotificationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown host_notification_period %q", nw.HostNotificationPeriod))
+			}
+		}
+		if nw.ServiceNotificationPeriod != "" {
+			if _, ok := cfg.TimePeriod[nw.ServiceNotificationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown service_notification_period %q", nw.ServiceNotificationPeriod))
+			}
+		}
+		for _, cmd := range nw.HostNotificationCommands {
+			cmdName, _ := macro.SplitCommandCall(cmd)
+			if _, ok := cfg.Commands[cmdName]; !ok {
+				addErr(obj, fmt.Sprintf("unknown host_notification_command %q", cmdName))
+			}
+		}
+		for _, cmd := range nw.ServiceNotificationCommands {
+			cmdName, _ := macro.SplitCommandCall(cmd)
+			if _, ok := cfg.Commands[cmdName]; !ok {
+				addErr(obj, fmt.Sprintf("unknown service_notification_command %q", cmdName))
+			}
+		}
+		if nw.MinBusinessImpact < domain.ImpactMinimal || nw.MinBusinessImpact > domain.ImpactCritical {
+			addErr(obj, fmt.Sprintf("min_business_impact %d out of range (0..5)", nw.MinBusinessImpact))
+		}
+	}
+
+	// Validate triggers.
+	for name, tr := range cfg.Triggers {
+		obj := "trigger:" + name
+		if err := trigger.ValidateTrigger(tr); err != nil {
+			addErr(obj, err.Error())
 		}
 	}
 

@@ -3,9 +3,11 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"reflect"
 	"regexp"
@@ -31,9 +33,15 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 		if len(placeholders) != expected {
 			t.Fatalf("%s upsert has %d placeholders, want %d", name, len(placeholders), expected)
 		}
-		for _, wantCol := range []string{"event_handler", "event_handler_enabled", "active_modulations"} {
+		for _, wantCol := range []string{
+			"event_handler", "event_handler_enabled", "active_modulations",
+			"notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d",
+		} {
 			if !strings.Contains(sql, wantCol) {
 				t.Fatalf("%s upsert missing %s", name, wantCol)
+			}
+			if !strings.Contains(sql, wantCol+"=EXCLUDED."+wantCol) {
+				t.Fatalf("%s upsert ON CONFLICT missing %s=EXCLUDED.%s", name, wantCol, wantCol)
 			}
 			if !strings.Contains(selectCols, wantCol) {
 				t.Fatalf("%s selectCols missing %s", name, wantCol)
@@ -41,14 +49,20 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 		}
 	}
 
-	checkUpsert("host", hostUpsertSQL, hostSelectCols, 46)
-	checkUpsert("service", serviceUpsertSQL, serviceSelectCols, 47)
+	checkUpsert("host", hostUpsertSQL, hostSelectCols, 52)
+	checkUpsert("service", serviceUpsertSQL, serviceSelectCols, 53)
 }
 
 func TestMemoryStore_V2Methods(t *testing.T) {
 	st := memory.New()
 	defer st.Close()
 	runV2StoreContractSuite(t, st, "mem-test-")
+}
+
+func TestMemoryStore_V3Methods(t *testing.T) {
+	st := memory.New()
+	defer st.Close()
+	runV3StoreContractSuite(t, st, "mem-v3-")
 }
 
 func TestPostgresStore_Integration(t *testing.T) {
@@ -63,7 +77,7 @@ func TestPostgresStore_Integration(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Re-run migrate to prove idempotency (including 0002_v2_features.sql).
+	// Re-run migrate to prove idempotency (including 0002_v2_features.sql and 0003_v3_complete.sql).
 	if err := Migrate(ctx, st.pool); err != nil {
 		t.Fatalf("idempotent Migrate: %v", err)
 	}
@@ -75,11 +89,16 @@ func TestPostgresStore_Integration(t *testing.T) {
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM service_states WHERE host_name LIKE $1 OR scheduler_name = 'pg-test-sched'", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM host_states WHERE name LIKE $1 OR scheduler_name = 'pg-test-sched'", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM perfdata_points WHERE host_name LIKE $1", prefix+"%")
-		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM audit_log WHERE actor = 'tester'")
+		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM perfdata_hourly WHERE host_name LIKE $1", prefix+"%")
+		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM state_history WHERE host_name LIKE $1", prefix+"%")
+		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM notifications WHERE host_name LIKE $1", prefix+"%")
+		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM audit_log WHERE actor = 'tester' OR target LIKE $1", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM downtimes WHERE id LIKE $1", prefix+"%")
+		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM contact_downtimes WHERE id LIKE $1", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM acknowledgements WHERE id LIKE $1", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM comments WHERE id LIKE $1", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM discovery_runs WHERE id LIKE $1", prefix+"%")
+		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM config_revisions WHERE path LIKE $1", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM users WHERE username LIKE $1", prefix+"%")
 	})
 
@@ -165,6 +184,70 @@ func TestPostgresStore_Integration(t *testing.T) {
 	}
 
 	runV2StoreContractSuite(t, st, prefix)
+	runV3StoreContractSuite(t, st, prefix)
+
+	// Verify audit_log TTL pruning on real PostgreSQL by backdating one test row.
+	if err := st.AppendAudit(ctx, "tester", "OLD_AUDIT_TEST", prefix+"old-audit", json.RawMessage(`{"old":true}`)); err != nil {
+		t.Fatalf("AppendAudit old: %v", err)
+	}
+	if _, err := st.pool.Exec(ctx, "UPDATE audit_log SET occurred_at = $1 WHERE target = $2", now.Add(-400*24*time.Hour), prefix+"old-audit"); err != nil {
+		t.Fatalf("backdate audit_log: %v", err)
+	}
+	auditStats, err := st.RunRetentionMaintenance(ctx, store.DefaultRetentionPolicy())
+	if err != nil {
+		t.Fatalf("RunRetentionMaintenance default policy: %v", err)
+	}
+	if auditStats.PrunedLastRun < 1 {
+		t.Fatalf("expected backdated audit_log row to be pruned, got PrunedLastRun=%d", auditStats.PrunedLastRun)
+	}
+
+	// Verify real cross-connection PostgreSQL LISTEN/NOTIFY across two independent Store pools.
+	publisher, err := Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Open publisher store: %v", err)
+	}
+	defer publisher.Close()
+
+	subCtx, cancelSub := context.WithCancel(ctx)
+	defer cancelSub()
+	received := make(chan []byte, 4)
+	subDone := make(chan error, 1)
+	go func() {
+		subDone <- st.SubscribeEvents(subCtx, func(payload []byte) {
+			received <- append([]byte(nil), payload...)
+		})
+	}()
+
+	wantPayload := []byte(`{"type":"host_status","host":"` + prefix + `cross-conn"}`)
+	deadline := time.Now().Add(5 * time.Second)
+	var gotPayload []byte
+	for time.Now().Before(deadline) {
+		if err := publisher.PublishEvent(ctx, wantPayload); err != nil {
+			t.Fatalf("cross-conn PublishEvent: %v", err)
+		}
+		select {
+		case p := <-received:
+			if bytes.Equal(p, wantPayload) {
+				gotPayload = p
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+		if gotPayload != nil {
+			break
+		}
+	}
+	if !bytes.Equal(gotPayload, wantPayload) {
+		t.Fatalf("cross-connection LISTEN/NOTIFY did not receive %q within deadline", string(wantPayload))
+	}
+	cancelSub()
+	select {
+	case err := <-subDone:
+		if err != nil {
+			t.Fatalf("SubscribeEvents returned unexpected error on cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SubscribeEvents did not exit cleanly after context cancel")
+	}
 }
 
 func runV2StoreContractSuite(t *testing.T, st store.Store, prefix string) {
@@ -401,5 +484,408 @@ func runV2StoreContractSuite(t *testing.T, st store.Store, prefix string) {
 	}
 	if !seenDT[prefix+"dt-active"] || !seenDT[prefix+"dt-other"] || seenDT[prefix+"dt-expired"] || seenDT[prefix+"dt-cancelled"] {
 		t.Fatalf("LoadRetention(all) downtimes filter mismatch: %+v", seenDT)
+	}
+}
+
+func runV3StoreContractSuite(t *testing.T, st store.Store, prefix string) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// 1. ExtInfo fields roundtrip on host_states and service_states (Upsert, Get, LoadRetention).
+	extHost := prefix + "ext-host"
+	if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name:         extHost,
+		Alias:        "ExtInfo Host",
+		Address:      "10.20.0.1",
+		Realm:        "All",
+		State:        domain.HostUp,
+		StateType:    domain.StateHard,
+		Notes:        "Core edge router",
+		NotesURL:     "https://wiki.example.local/edge-router",
+		ActionURL:    "https://grafana.example.local/d/edge",
+		IconImage:    "router.svg",
+		IconImageAlt: "Edge Router",
+		Coords2D:     "120,240",
+		UpdatedAt:    now,
+	}); err != nil {
+		t.Fatalf("UpsertHostStatus extHost: %v", err)
+	}
+	gotHost, err := st.GetHost(ctx, extHost)
+	if err != nil {
+		t.Fatalf("GetHost extHost: %v", err)
+	}
+	if gotHost.Notes != "Core edge router" ||
+		gotHost.NotesURL != "https://wiki.example.local/edge-router" ||
+		gotHost.ActionURL != "https://grafana.example.local/d/edge" ||
+		gotHost.IconImage != "router.svg" ||
+		gotHost.IconImageAlt != "Edge Router" ||
+		gotHost.Coords2D != "120,240" {
+		t.Fatalf("host ExtInfo mismatch: %+v", gotHost)
+	}
+
+	if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName:     extHost,
+		Description:  "HTTPS",
+		DisplayName:  "HTTPS",
+		Realm:        "All",
+		State:        domain.ServiceOK,
+		StateType:    domain.StateHard,
+		Notes:        "Public TLS endpoint",
+		NotesURL:     "https://wiki.example.local/https",
+		ActionURL:    "https://grafana.example.local/d/https",
+		IconImage:    "tls.svg",
+		IconImageAlt: "TLS",
+		Coords2D:     "140,260",
+		UpdatedAt:    now,
+	}); err != nil {
+		t.Fatalf("UpsertServiceStatus extHost/HTTPS: %v", err)
+	}
+	gotSvc, err := st.GetService(ctx, extHost, "HTTPS")
+	if err != nil {
+		t.Fatalf("GetService extHost/HTTPS: %v", err)
+	}
+	if gotSvc.Notes != "Public TLS endpoint" ||
+		gotSvc.NotesURL != "https://wiki.example.local/https" ||
+		gotSvc.ActionURL != "https://grafana.example.local/d/https" ||
+		gotSvc.IconImage != "tls.svg" ||
+		gotSvc.IconImageAlt != "TLS" ||
+		gotSvc.Coords2D != "140,260" {
+		t.Fatalf("service ExtInfo mismatch: %+v", gotSvc)
+	}
+
+	// 2. ContactDowntimeStore CRUD + ApplyBrok + LoadRetention inclusion.
+	alice := prefix + "contact-alice"
+	bob := prefix + "contact-bob"
+	for _, cd := range []domain.ContactDowntime{
+		{ID: prefix + "cd-alice-active", ContactName: alice, Author: "ops", Comment: "vacation", StartTime: now.Add(-time.Minute), EndTime: now.Add(2 * time.Hour), Active: true, CreatedAt: now},
+		{ID: prefix + "cd-alice-expired", ContactName: alice, Author: "ops", Comment: "past", StartTime: now.Add(-3 * time.Hour), EndTime: now.Add(-time.Hour), Active: false, CreatedAt: now},
+		{ID: prefix + "cd-alice-cancelled", ContactName: alice, Author: "ops", Comment: "cancelled", StartTime: now.Add(-time.Minute), EndTime: now.Add(2 * time.Hour), Active: false, Cancelled: true, CreatedAt: now},
+		{ID: prefix + "cd-bob-active", ContactName: bob, Author: "ops", Comment: "on-call off", StartTime: now.Add(-time.Minute), EndTime: now.Add(time.Hour), Active: true, CreatedAt: now},
+	} {
+		if err := st.UpsertContactDowntime(ctx, cd); err != nil {
+			t.Fatalf("UpsertContactDowntime %s: %v", cd.ID, err)
+		}
+	}
+
+	aliceActive, err := st.ListContactDowntimes(ctx, alice, true)
+	if err != nil {
+		t.Fatalf("ListContactDowntimes(alice, active): %v", err)
+	}
+	if len(aliceActive) != 1 || aliceActive[0].ID != prefix+"cd-alice-active" {
+		t.Fatalf("expected 1 active contact downtime for alice, got %+v", aliceActive)
+	}
+	aliceAll, err := st.ListContactDowntimes(ctx, alice, false)
+	if err != nil {
+		t.Fatalf("ListContactDowntimes(alice, all): %v", err)
+	}
+	if len(aliceAll) != 3 {
+		t.Fatalf("expected 3 total contact downtimes for alice, got %d", len(aliceAll))
+	}
+
+	// BrokContactDowntime via ApplyBrok.
+	brokCD := domain.ContactDowntime{
+		ID:          prefix + "cd-brok",
+		ContactName: bob,
+		Author:      "scheduler-1",
+		Comment:     "via brok",
+		StartTime:   now.Add(-time.Minute),
+		EndTime:     now.Add(3 * time.Hour),
+		Active:      true,
+		CreatedAt:   now,
+	}
+	brokPayload, err := json.Marshal(brokCD)
+	if err != nil {
+		t.Fatalf("marshal brokCD: %v", err)
+	}
+	if err := st.ApplyBrok(ctx, domain.Brok{Type: domain.BrokContactDowntime, Payload: brokPayload}); err != nil {
+		t.Fatalf("ApplyBrok(BrokContactDowntime): %v", err)
+	}
+
+	// BrokInitialSync with ContactDowntimes.
+	initCD := domain.ContactDowntime{
+		ID:          prefix + "cd-init",
+		ContactName: alice,
+		Author:      "scheduler-1",
+		Comment:     "via initial sync",
+		StartTime:   now.Add(-time.Minute),
+		EndTime:     now.Add(4 * time.Hour),
+		Active:      true,
+		CreatedAt:   now,
+	}
+	initPayload, err := json.Marshal(domain.InitialSyncPayload{
+		SchedulerName:    prefix + "sched-sync",
+		Hosts:            []domain.HostStatus{*gotHost},
+		Services:         []domain.ServiceStatus{*gotSvc},
+		ContactDowntimes: []domain.ContactDowntime{initCD},
+	})
+	if err != nil {
+		t.Fatalf("marshal InitialSyncPayload: %v", err)
+	}
+	if err := st.ApplyBrok(ctx, domain.Brok{Type: domain.BrokInitialSync, Payload: initPayload}); err != nil {
+		t.Fatalf("ApplyBrok(BrokInitialSync): %v", err)
+	}
+
+	retSnap, err := st.LoadRetention(ctx, []string{extHost})
+	if err != nil {
+		t.Fatalf("LoadRetention(extHost): %v", err)
+	}
+	if len(retSnap.Hosts) != 1 || retSnap.Hosts[0].Notes != "Core edge router" || retSnap.Hosts[0].Coords2D != "120,240" {
+		t.Fatalf("LoadRetention host ExtInfo mismatch: %+v", retSnap.Hosts)
+	}
+	if len(retSnap.Services) != 1 || retSnap.Services[0].ActionURL != "https://grafana.example.local/d/https" {
+		t.Fatalf("LoadRetention service ExtInfo mismatch: %+v", retSnap.Services)
+	}
+	seenCD := map[string]bool{}
+	for _, cd := range retSnap.ContactDowntimes {
+		seenCD[cd.ID] = true
+	}
+	for _, wantID := range []string{prefix + "cd-alice-active", prefix + "cd-bob-active", prefix + "cd-brok", prefix + "cd-init"} {
+		if !seenCD[wantID] {
+			t.Fatalf("LoadRetention missing active contact downtime %s (got %+v)", wantID, seenCD)
+		}
+	}
+	for _, rejectID := range []string{prefix + "cd-alice-expired", prefix + "cd-alice-cancelled"} {
+		if seenCD[rejectID] {
+			t.Fatalf("LoadRetention unexpectedly included inactive contact downtime %s", rejectID)
+		}
+	}
+
+	// 3. ConfigRevisionStore save/list/get.
+	pathA := prefix + "hosts/web.cfg"
+	pathB := prefix + "services/http.cfg"
+	rev1, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{
+		Path:            pathA,
+		Content:         "define host { host_name web-1 }\n",
+		PreviousContent: "",
+		Author:          "admin",
+		Message:         "initial web-1",
+		SHA256:          "sha-1",
+		CreatedAt:       now.Add(-2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("SaveConfigRevision rev1: %v", err)
+	}
+	rev2, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{
+		Path:            pathA,
+		Content:         "define host { host_name web-1\n alias Web 1 }\n",
+		PreviousContent: rev1.Content,
+		Author:          "operator",
+		Message:         "add alias",
+		SHA256:          "sha-2",
+		CreatedAt:       now.Add(-time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("SaveConfigRevision rev2: %v", err)
+	}
+	rev3, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{
+		Path:            pathB,
+		Content:         "define service { service_description HTTP }\n",
+		PreviousContent: "",
+		Author:          "admin",
+		Message:         "add http service",
+		SHA256:          "sha-3",
+		CreatedAt:       now.Add(-30 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("SaveConfigRevision rev3: %v", err)
+	}
+
+	pathARevs, err := st.ListConfigRevisions(ctx, pathA, 10)
+	if err != nil {
+		t.Fatalf("ListConfigRevisions(pathA): %v", err)
+	}
+	if len(pathARevs) != 2 || pathARevs[0].ID != rev2.ID || pathARevs[1].ID != rev1.ID {
+		t.Fatalf("ListConfigRevisions(pathA) order/count mismatch: %+v", pathARevs)
+	}
+	if pathARevs[0].PreviousContent != rev1.Content || pathARevs[0].SHA256 != "sha-2" {
+		t.Fatalf("ListConfigRevisions(pathA) content mismatch: %+v", pathARevs[0])
+	}
+
+	allRevs, err := st.ListConfigRevisions(ctx, "", 50)
+	if err != nil {
+		t.Fatalf("ListConfigRevisions(all): %v", err)
+	}
+	idxRev3, idxRev2 := -1, -1
+	for i, r := range allRevs {
+		switch r.ID {
+		case rev3.ID:
+			idxRev3 = i
+		case rev2.ID:
+			idxRev2 = i
+		}
+	}
+	if idxRev3 == -1 || idxRev2 == -1 || idxRev3 > idxRev2 {
+		t.Fatalf("expected rev3 before rev2 in unfiltered ListConfigRevisions: idxRev3=%d idxRev2=%d", idxRev3, idxRev2)
+	}
+
+	gotRev1, err := st.GetConfigRevision(ctx, rev1.ID)
+	if err != nil {
+		t.Fatalf("GetConfigRevision(rev1): %v", err)
+	}
+	if gotRev1.Path != pathA || gotRev1.Message != "initial web-1" || gotRev1.Content != rev1.Content {
+		t.Fatalf("GetConfigRevision(rev1) mismatch: %+v", gotRev1)
+	}
+	if _, err := st.GetConfigRevision(ctx, 999999999); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetConfigRevision(missing) expected ErrNotFound, got %v", err)
+	}
+
+	// 4. Retention maintenance: >24h fallback to raw, hourly rollup, TTL pruning, and >24h hourly query.
+	perfHost := prefix + "perf-host"
+	fallbackTime := now.Add(-30 * time.Minute)
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: fallbackTime, HostName: perfHost, ServiceDesc: "CPU", Metric: "fallback_metric", Value: 42.5, UOM: "%"},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata fallback: %v", err)
+	}
+	fallbackPts, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName:    perfHost,
+		ServiceDesc: "CPU",
+		Metric:      "fallback_metric",
+		From:        now.Add(-48 * time.Hour),
+		To:          now,
+	})
+	if err != nil || len(fallbackPts) != 1 || fallbackPts[0].Value != 42.5 {
+		t.Fatalf("QueryPerfdata >24h raw fallback failed: pts=%+v err=%v", fallbackPts, err)
+	}
+
+	baseHour := now.UTC().Truncate(time.Hour).Add(-48 * time.Hour)
+	warnVal := 50.0
+	critVal := 80.0
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: baseHour.Add(10 * time.Minute), HostName: perfHost, ServiceDesc: "HTTP", Metric: "latency", Value: 10.0, UOM: "ms", Warn: &warnVal, Crit: &critVal},
+		{Time: baseHour.Add(20 * time.Minute), HostName: perfHost, ServiceDesc: "HTTP", Metric: "latency", Value: 30.0, UOM: "ms", Warn: &warnVal, Crit: &critVal},
+		{Time: now.Add(-15 * time.Minute), HostName: perfHost, ServiceDesc: "HTTP", Metric: "latency", Value: 5.0, UOM: "ms", Warn: &warnVal, Crit: &critVal},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata rollup samples: %v", err)
+	}
+
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: perfHost, State: "DOWN", StateType: domain.StateHard, Attempt: 3, Output: "expired history",
+		OccurredAt: now.Add(-45 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("AppendStateHistory old: %v", err)
+	}
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: perfHost, State: "UP", StateType: domain.StateHard, Attempt: 1, Output: "fresh history",
+		OccurredAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("AppendStateHistory fresh: %v", err)
+	}
+	if err := st.AppendNotification(ctx, store.NotificationLogEntry{
+		ObjectType: domain.ObjectHost, HostName: perfHost, NotificationType: "PROBLEM", State: "DOWN", ContactName: alice, Output: "expired notif", Success: true,
+		OccurredAt: now.Add(-45 * 24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("AppendNotification old: %v", err)
+	}
+
+	retStats, err := st.RunRetentionMaintenance(ctx, store.RetentionPolicy{
+		PerfdataDays:     1,
+		HourlyRollupDays: 30,
+		HistoryDays:      30,
+		NotificationDays: 30,
+		AuditDays:        365,
+	})
+	if err != nil {
+		t.Fatalf("RunRetentionMaintenance: %v", err)
+	}
+	if retStats.LastRunAt == nil {
+		t.Fatal("expected LastRunAt to be set after RunRetentionMaintenance")
+	}
+	if retStats.RolledUpLastRun < 2 {
+		t.Fatalf("expected RolledUpLastRun >= 2, got %d", retStats.RolledUpLastRun)
+	}
+	if retStats.PrunedLastRun < 4 {
+		t.Fatalf("expected PrunedLastRun >= 4 (2 raw perfdata + 1 history + 1 notification), got %d", retStats.PrunedLastRun)
+	}
+	if retStats.HourlyRollupRows < 2 {
+		t.Fatalf("expected HourlyRollupRows >= 2, got %d", retStats.HourlyRollupRows)
+	}
+
+	gotStats, err := st.GetRetentionStats(ctx)
+	if err != nil {
+		t.Fatalf("GetRetentionStats: %v", err)
+	}
+	if gotStats.LastRunAt == nil || gotStats.RolledUpLastRun != retStats.RolledUpLastRun || gotStats.PrunedLastRun != retStats.PrunedLastRun {
+		t.Fatalf("GetRetentionStats mismatch: got=%+v want=%+v", gotStats, retStats)
+	}
+
+	// QueryPerfdata over >24h window should return the rolled-up hourly average (20.0) from perfdata_hourly
+	// even though the 48h-old raw perfdata_points were pruned!
+	hourlyPts, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName:    perfHost,
+		ServiceDesc: "HTTP",
+		Metric:      "latency",
+		From:        baseHour.Add(-time.Hour),
+		To:          now,
+	})
+	if err != nil {
+		t.Fatalf("QueryPerfdata >24h hourly: %v", err)
+	}
+	var foundBucket *domain.PerfdataPoint
+	for i := range hourlyPts {
+		if hourlyPts[i].Time.UTC().Equal(baseHour) {
+			foundBucket = &hourlyPts[i]
+			break
+		}
+	}
+	if foundBucket == nil {
+		t.Fatalf("expected hourly bucket %v in QueryPerfdata(>24h), got %+v", baseHour, hourlyPts)
+	}
+	if math.Abs(foundBucket.Value-20.0) > 1e-6 {
+		t.Fatalf("expected hourly avg_val=20.0, got %v", foundBucket.Value)
+	}
+	if foundBucket.Min == nil || math.Abs(*foundBucket.Min-10.0) > 1e-6 || foundBucket.Max == nil || math.Abs(*foundBucket.Max-30.0) > 1e-6 {
+		t.Fatalf("expected hourly min=10 max=30, got min=%v max=%v", foundBucket.Min, foundBucket.Max)
+	}
+	if foundBucket.UOM != "ms" {
+		t.Fatalf("expected hourly UOM=ms, got %q", foundBucket.UOM)
+	}
+
+	// 5. EventBus: SubscribeEvents + PublishEvent + oversized payload guard + clean cancel.
+	if err := st.PublishEvent(ctx, bytes.Repeat([]byte("x"), 8000)); err != nil {
+		t.Fatalf("PublishEvent oversized payload should skip safely, got err=%v", err)
+	}
+
+	subCtx, cancelSub := context.WithCancel(ctx)
+	defer cancelSub()
+	gotCh := make(chan []byte, 4)
+	subErrCh := make(chan error, 1)
+	go func() {
+		subErrCh <- st.SubscribeEvents(subCtx, func(payload []byte) {
+			gotCh <- append([]byte(nil), payload...)
+		})
+	}()
+
+	wantEvt := []byte(`{"event":"brok","prefix":"` + prefix + `"}`)
+	deadline := time.Now().Add(4 * time.Second)
+	var receivedEvt []byte
+	for time.Now().Before(deadline) {
+		if err := st.PublishEvent(ctx, wantEvt); err != nil {
+			t.Fatalf("PublishEvent: %v", err)
+		}
+		select {
+		case p := <-gotCh:
+			if bytes.Equal(p, wantEvt) {
+				receivedEvt = p
+			}
+		case <-time.After(50 * time.Millisecond):
+		}
+		if receivedEvt != nil {
+			break
+		}
+	}
+	if !bytes.Equal(receivedEvt, wantEvt) {
+		t.Fatalf("SubscribeEvents did not receive published payload %q", string(wantEvt))
+	}
+
+	cancelSub()
+	select {
+	case err := <-subErrCh:
+		if err != nil {
+			t.Fatalf("SubscribeEvents returned unexpected error after cancel: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("SubscribeEvents did not exit cleanly after context cancellation")
 	}
 }
