@@ -69,6 +69,7 @@ services:
     command: ["arbiter", "--name", "arbiter-1", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter", "--port", "7770"]
     environment:
       SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
+      SHINKEN_ALLOW_INSECURE_COOKIES: ${SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES:-true}
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
       SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
     volumes:
@@ -83,6 +84,7 @@ services:
     command: ["arbiter", "--name", "arbiter-spare", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter-spare", "--port", "7770", "--spare", "--peer-arbiter", "http://arbiter:7770"]
     environment:
       SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
+      SHINKEN_ALLOW_INSECURE_COOKIES: ${SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES:-true}
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
       SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
     volumes:
@@ -145,6 +147,7 @@ services:
       - "127.0.0.1:6558:6557"
     environment:
       SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
+      SHINKEN_ALLOW_INSECURE_COOKIES: ${SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES:-true}
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
       SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
       SHINKEN_JWT_SECRET: ${SHINKEN_CLUSTER_JWT_SECRET:-shinken-cluster-jwt-9c4b7e2f5a8d1c6e3b0f4a7d9e2c5b8a}
@@ -169,6 +172,7 @@ services:
       - "127.0.0.1:8092:8090"
     environment:
       SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
+      SHINKEN_ALLOW_INSECURE_COOKIES: ${SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES:-true}
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
       SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
       SHINKEN_JWT_SECRET: ${SHINKEN_CLUSTER_JWT_SECRET:-shinken-cluster-jwt-9c4b7e2f5a8d1c6e3b0f4a7d9e2c5b8a}

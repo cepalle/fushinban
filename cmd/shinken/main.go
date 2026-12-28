@@ -345,6 +345,7 @@ type apiFlags struct {
 	OIDCDisplayName       string
 	OIDCAllowInsecureHTTP bool
 	PacksDir              string
+	DiscoveryAllowedCIDRs string
 }
 
 func addAPIFlags(fs *flag.FlagSet) *apiFlags {
@@ -373,6 +374,7 @@ func addAPIFlags(fs *flag.FlagSet) *apiFlags {
 	fs.StringVar(&cfg.OIDCDisplayName, "oidc-display-name", envStr("SHINKEN_OIDC_DISPLAY_NAME", ""), "OIDC provider display name in login UI")
 	fs.BoolVar(&cfg.OIDCAllowInsecureHTTP, "oidc-allow-insecure-http", envBool("SHINKEN_OIDC_ALLOW_INSECURE_HTTP", false), "allow http:// OIDC provider endpoints (development only)")
 	fs.StringVar(&cfg.PacksDir, "packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs overlaid onto built-in packs")
+	fs.StringVar(&cfg.DiscoveryAllowedCIDRs, "discovery-allowed-cidrs", envStr("SHINKEN_DISCOVERY_ALLOWED_CIDRS", ""), "comma-separated CIDRs permitted for API network discovery scans")
 	return cfg
 }
 
@@ -422,6 +424,22 @@ func (c *apiFlags) validateAndPrepare(logger *slog.Logger) ([]netip.Prefix, *tls
 }
 
 func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, logger *slog.Logger) *api.Server {
+	var discoveryPolicy *netguard.Policy
+	if strings.TrimSpace(c.DiscoveryAllowedCIDRs) != "" {
+		if cidrs, err := netguard.ParseCIDRs(c.DiscoveryAllowedCIDRs); err == nil {
+			p := netguard.DefaultStrictPolicy()
+			p.AllowedCIDRs = cidrs
+			discoveryPolicy = &p
+		} else {
+			logger.Warn("invalid SHINKEN_DISCOVERY_ALLOWED_CIDRS ignored", "err", err)
+		}
+	} else if c.DevMode {
+		p := netguard.DefaultStrictPolicy()
+		p.AllowLoopback = true
+		p.AllowPrivate = true
+		discoveryPolicy = &p
+	}
+
 	return api.NewServer(api.Options{
 		Broker:               brk,
 		Store:                st,
@@ -429,6 +447,7 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 		JWTSecret:            c.JWTSecret,
 		CORSOrigins:          splitCSV(c.CORSOrigins),
 		TrustedProxies:       trustedProxies,
+		DiscoveryPolicy:      discoveryPolicy,
 		MetricsToken:         c.MetricsToken,
 		ProtectMetrics:       c.ProtectMetrics,
 		AllowInsecureCookies: c.effectiveAllowInsecureCookies(),

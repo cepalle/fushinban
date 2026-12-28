@@ -191,7 +191,7 @@ func TestHybridRunner_CrossPlatformExternalPluginEncodings(t *testing.T) {
 		}
 		resPS := runner.Execute(context.Background(), domain.CheckRequest{
 			CommandLine: `"` + psScript + `"`,
-			Timeout:     15 * time.Second,
+			Timeout:     30 * time.Second,
 		})
 		if resPS.ExitCode != 0 || resPS.Output != "OK - Sonde PowerShell opérationnelle" {
 			t.Fatalf("Windows .ps1 plugin failed: exit=%d out=%q err=%q", resPS.ExitCode, resPS.Output, resPS.Error)

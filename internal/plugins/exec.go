@@ -64,6 +64,7 @@ var allowedBaseEnvKeys = map[string]struct{}{
 	"APPDATA":      {},
 	"COMSPEC":      {},
 	"PATHEXT":      {},
+	"PSMODULEPATH": {},
 	"WINDIR":       {},
 	"USERPROFILE":  {},
 }
@@ -242,8 +243,8 @@ func validateExternalArgs(execPath string, args []string) error {
 // unless allowPowerShellBypass is explicitly opted in).
 func buildExternalCommand(ctx context.Context, execPath string, args []string, allowPowerShellBypass bool) *exec.Cmd {
 	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(execPath), ".ps1") {
-		psArgs := make([]string, 0, len(args)+5)
-		psArgs = append(psArgs, "-NoProfile", "-NonInteractive")
+		psArgs := make([]string, 0, len(args)+7)
+		psArgs = append(psArgs, "-NoProfile", "-NonInteractive", "-InputFormat", "None")
 		if allowPowerShellBypass {
 			psArgs = append(psArgs, "-ExecutionPolicy", "Bypass")
 		}

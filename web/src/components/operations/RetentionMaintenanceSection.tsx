@@ -20,6 +20,7 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
   } = useQuery({
     queryKey: ['maintenance-stats'],
     queryFn: api.maintenanceStats,
+    enabled: isAdmin,
     retry: false,
     refetchInterval,
   });

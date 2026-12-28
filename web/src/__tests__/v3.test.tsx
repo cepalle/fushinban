@@ -290,20 +290,21 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
     });
   });
 
-  it('restricts mutating controls for viewer users while showing retention stats read-only', async () => {
+  it('restricts mutating controls and admin maintenance stats for viewer users', async () => {
     vi.spyOn(api, 'listContactDowntimes').mockResolvedValue([]);
     vi.spyOn(api, 'configObjects').mockResolvedValue({
       hash: 'h1',
       source: 'demo',
       loaded_at: '2026-12-28T10:00:00Z',
     });
-    vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
+    const statsSpy = vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
 
     renderWithProviders(<OperationsPage user={viewerUser} />);
 
     await waitFor(() => {
-      expect(screen.getByText('perfdata_points')).toBeInTheDocument();
+      expect(screen.getByText(/Admin role required to run rollup/i)).toBeInTheDocument();
     });
+    expect(statsSpy).not.toHaveBeenCalled();
     expect(screen.getByRole('button', { name: 'Schedule Contact Downtime' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Execute Command' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: /Run Rollup & Prune Now/i })).not.toBeInTheDocument();

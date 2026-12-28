@@ -102,6 +102,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   } = useQuery({
     queryKey: ['config-files'],
     queryFn: api.listConfigFiles,
+    enabled: isAdmin,
     retry: false,
   });
 
@@ -135,6 +136,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const { data: revisions = [], isLoading: loadingRevisions } = useQuery({
     queryKey: ['config-revisions', revFilterPath ?? '__all__'],
     queryFn: () => api.listConfigRevisions(revFilterPath),
+    enabled: isAdmin,
     retry: false,
   });
 
