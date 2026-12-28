@@ -29,6 +29,7 @@ services:
       SHINKEN_ADMIN_PASSWORD: ${SHINKEN_ADMIN_PASSWORD:-shinken-admin}
     ports:
       - "8090:8090"
+      - "6557:6557"
     depends_on:
       postgres:
         condition: service_healthy
@@ -103,7 +104,9 @@ services:
   broker-1:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
-    command: ["broker", "--name", "broker-1", "--realm", "All", "--listen", ":7772", "--api-addr", ":8090", "--advertise", "broker-1", "--port", "7772", "--arbiter-url", "http://arbiter:7770"]
+    command: ["broker", "--name", "broker-1", "--realm", "All", "--listen", ":7772", "--api-addr", ":8090", "--livestatus-addr", ":6557", "--advertise", "broker-1", "--port", "7772", "--arbiter-url", "http://arbiter:7770"]
+    ports:
+      - "6558:6557"
     environment:
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
       SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}

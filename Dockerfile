@@ -14,6 +14,6 @@ WORKDIR /app
 COPY --from=builder /out/shinken /app/shinken
 COPY configs /app/configs
 USER shinken
-EXPOSE 8090 7768 7769 7770 7771 7772 7773
+EXPOSE 8090 6557 7768 7769 7770 7771 7772 7773
 ENTRYPOINT ["/app/shinken"]
 CMD ["all-in-one", "--config-dir", "/app/configs/demo", "--api-addr", ":8090"]
