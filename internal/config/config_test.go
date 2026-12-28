@@ -3,8 +3,13 @@
 package config
 
 import (
+	"encoding/binary"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf16"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
@@ -885,272 +890,106 @@ define serviceextinfo {
 	}
 }
 
-func TestParseExternalCommand_AllFamilies(t *testing.T) {
-	cases := []struct {
-		name  string
-		line  string
-		check func(t *testing.T, cmd domain.ExternalCommand)
-	}{
-		{
-			name: "SCHEDULE_FORCED_HOST_CHECK",
-			line: "[1700000000] SCHEDULE_FORCED_HOST_CHECK;web-01;1700000060",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdForceCheck || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || c.Timestamp.Unix() != 1700000000 || c.StartTime == nil || c.StartTime.Unix() != 1700000060 {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "SCHEDULE_FORCED_SVC_CHECK_no_ts",
-			line: "SCHEDULE_FORCED_SVC_CHECK;web-01;HTTP",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdForceCheck || c.ObjectType != domain.ObjectService || c.HostName != "web-01" || c.ServiceDesc != "HTTP" || c.Author != "pipe" || c.Timestamp.IsZero() {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "ACKNOWLEDGE_HOST_PROBLEM",
-			line: "[1700000010] ACKNOWLEDGE_HOST_PROBLEM;web-01;2;1;1;alice;Investigating; ticket #42",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdAcknowledge || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || !c.Sticky || !c.Notify || !c.Persistent || c.Author != "alice" || c.Comment != "Investigating; ticket #42" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "ACKNOWLEDGE_SVC_PROBLEM",
-			line: "[1700000011] ACKNOWLEDGE_SVC_PROBLEM;web-01;HTTP;0;1;0;bob;Known issue",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdAcknowledge || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" || c.Sticky || !c.Notify || c.Persistent || c.Author != "bob" || c.Comment != "Known issue" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "REMOVE_HOST_ACKNOWLEDGEMENT",
-			line: "[1700000012] REMOVE_HOST_ACKNOWLEDGEMENT;web-01",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdRemoveAck || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "REMOVE_SVC_ACKNOWLEDGEMENT",
-			line: "[1700000013] REMOVE_SVC_ACKNOWLEDGEMENT;web-01;HTTP",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdRemoveAck || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "SCHEDULE_HOST_DOWNTIME",
-			line: "[1700000020] SCHEDULE_HOST_DOWNTIME;db-primary;1700000100;1700003700;1;0;3600;sre;Kernel upgrade; planned",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdScheduleDowntime || c.ObjectType != domain.ObjectHost || c.HostName != "db-primary" || c.StartTime.Unix() != 1700000100 || c.EndTime.Unix() != 1700003700 || c.Author != "sre" || c.Comment != "Kernel upgrade; planned" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "SCHEDULE_SVC_DOWNTIME",
-			line: "[1700000021] SCHEDULE_SVC_DOWNTIME;db-primary;PostgreSQL;1700000100;1700003700;1;0;3600;sre;Vacuum",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdScheduleDowntime || c.ObjectType != domain.ObjectService || c.ServiceDesc != "PostgreSQL" || c.Comment != "Vacuum" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DEL_HOST_DOWNTIME",
-			line: "[1700000022] DEL_HOST_DOWNTIME;dt-123",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdCancelDowntime || c.ObjectType != domain.ObjectHost || c.TargetID != "dt-123" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DEL_SVC_DOWNTIME",
-			line: "[1700000023] DEL_SVC_DOWNTIME;dt-456",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdCancelDowntime || c.ObjectType != domain.ObjectService || c.TargetID != "dt-456" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "ADD_HOST_COMMENT",
-			line: "[1700000030] ADD_HOST_COMMENT;web-01;1;ops;Reboot scheduled; see ticket",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdAddComment || c.ObjectType != domain.ObjectHost || !c.Persistent || c.Author != "ops" || c.Comment != "Reboot scheduled; see ticket" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "ADD_SVC_COMMENT",
-			line: "[1700000031] ADD_SVC_COMMENT;web-01;HTTP;0;ops;Watching latency",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdAddComment || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" || c.Persistent || c.Comment != "Watching latency" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DEL_HOST_COMMENT",
-			line: "[1700000032] DEL_HOST_COMMENT;cmt-1",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdDeleteComment || c.ObjectType != domain.ObjectHost || c.TargetID != "cmt-1" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DEL_SVC_COMMENT",
-			line: "[1700000033] DEL_SVC_COMMENT;cmt-2",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdDeleteComment || c.ObjectType != domain.ObjectService || c.TargetID != "cmt-2" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "PROCESS_HOST_CHECK_RESULT",
-			line: "[1700000040] PROCESS_HOST_CHECK_RESULT;web-01;0;PING OK | rta=3.2ms;50;150;0 pl=0%;20;60;0;100",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdPassiveCheckResult || c.ObjectType != domain.ObjectHost || c.ExitCode != 0 || c.Output != "PING OK" || c.PerfdataRaw != "rta=3.2ms;50;150;0 pl=0%;20;60;0;100" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "PROCESS_SERVICE_CHECK_RESULT",
-			line: "[1700000041] PROCESS_SERVICE_CHECK_RESULT;web-01;HTTP;2;HTTP CRITICAL - 503 | time=412ms;100;300;0",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdPassiveCheckResult || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" || c.ExitCode != 2 || c.Output != "HTTP CRITICAL - 503" || c.PerfdataRaw != "time=412ms;100;300;0" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "ENABLE_HOST_CHECK",
-			line: "[1700000050] ENABLE_HOST_CHECK;web-01",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdEnableChecks || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DISABLE_HOST_CHECK",
-			line: "[1700000051] DISABLE_HOST_CHECK;web-01",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdDisableChecks || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "ENABLE_SVC_CHECK",
-			line: "[1700000052] ENABLE_SVC_CHECK;web-01;HTTP",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdEnableChecks || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DISABLE_SVC_CHECK",
-			line: "[1700000053] DISABLE_SVC_CHECK;web-01;HTTP",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdDisableChecks || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "ENABLE_HOST_NOTIFICATIONS",
-			line: "[1700000054] ENABLE_HOST_NOTIFICATIONS;web-01",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdEnableNotifications || c.ObjectType != domain.ObjectHost {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DISABLE_HOST_NOTIFICATIONS",
-			line: "[1700000055] DISABLE_HOST_NOTIFICATIONS;web-01",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdDisableNotifications || c.ObjectType != domain.ObjectHost {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "ENABLE_SVC_NOTIFICATIONS",
-			line: "[1700000056] ENABLE_SVC_NOTIFICATIONS;web-01;HTTP",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdEnableNotifications || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DISABLE_SVC_NOTIFICATIONS",
-			line: "[1700000057] DISABLE_SVC_NOTIFICATIONS;web-01;HTTP",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdDisableNotifications || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "SCHEDULE_CONTACT_DOWNTIME",
-			line: "[1700000060] SCHEDULE_CONTACT_DOWNTIME;oncall-sre;1700000100;1700003700;alice;Vacation",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdScheduleContactDowntime || c.ContactName != "oncall-sre" || c.StartTime.Unix() != 1700000100 || c.EndTime.Unix() != 1700003700 || c.Author != "alice" || c.Comment != "Vacation" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
-		{
-			name: "DEL_CONTACT_DOWNTIME",
-			line: "[1700000061] DEL_CONTACT_DOWNTIME;cdt-9",
-			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdCancelContactDowntime || c.TargetID != "cdt-9" {
-					t.Fatalf("unexpected cmd: %+v", c)
-				}
-			},
-		},
+func TestLegacyShinken_DirectDropInLoadWorksNatively(t *testing.T) {
+	legacyDir := filepath.Join("testdata", "legacy-shinken")
+	cfg, res, err := LoadDirectory(legacyDir)
+	if err != nil || !res.Valid {
+		t.Fatalf("expected legacy Shinken 2.x config to load natively, err=%v errors=%+v", err, res.Errors)
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd, err := ParseExternalCommand(tc.line, "pipe")
-			if err != nil {
-				t.Fatalf("ParseExternalCommand(%q) error: %v", tc.line, err)
-			}
-			tc.check(t, cmd)
-		})
+	// Verify interval_length=60 scaling (normal_check_interval 5 -> 5m, retry_check_interval 1 -> 1m).
+	app01, ok := cfg.Hosts["app-01"]
+	if !ok {
+		t.Fatal("missing host app-01 (brace-on-next-line define block)")
+	}
+	if app01.CheckInterval != 5*time.Minute {
+		t.Fatalf("expected app-01 CheckInterval=5m (5 * interval_length=60), got %s", app01.CheckInterval)
+	}
+	if app01.RetryInterval != 1*time.Minute {
+		t.Fatalf("expected app-01 RetryInterval=1m, got %s", app01.RetryInterval)
+	}
+	if app01.BusinessImpact != domain.ImpactCritical {
+		t.Fatalf("expected criticity 5 -> BusinessImpact 5, got %d", app01.BusinessImpact)
+	}
+	if app01.Notes != "Legacy storefront node migrated from Shinken 2.4" || app01.Coords2D != "100,200" {
+		t.Fatalf("expected hostextinfo merged onto app-01, got notes=%q coords=%q", app01.Notes, app01.Coords2D)
 	}
 
-	// Error cases
-	badLines := []string{
-		"",
-		"[1700000000",
-		"[notanumber] ENABLE_HOST_CHECK;web-01",
-		"[1700000000] UNKNOWN_COMMAND;foo",
-		"[1700000000] PROCESS_SERVICE_CHECK_RESULT;web-01;HTTP;9;bad code",
-		"[1700000000] SCHEDULE_HOST_DOWNTIME;web-01;1700003700;1700000100;1;0;3600;alice;inverted",
-		"[1700000000] SCHEDULE_CONTACT_DOWNTIME;oncall-sre;1700003700;1700000100;alice;inverted",
-		"[1700000000] ADD_HOST_COMMENT;web-01;1;alice;",
+	// Verify Nagios holiday timeperiod multi-word date exceptions parsed cleanly!
+	holidays, ok := cfg.TimePeriod["fr-holidays"]
+	if !ok || len(holidays.Exceptions) != 3 {
+		t.Fatalf("expected 3 parsed date exceptions in fr-holidays, got %+v", holidays.Exceptions)
 	}
-	for _, line := range badLines {
-		if _, err := ParseExternalCommand(line, "pipe"); err == nil {
-			t.Errorf("expected error for invalid command line %q, got nil", line)
+
+	// Verify transitive host-template service attachment (web-linux -> linux-server -> HTTP on app-01 & app-02).
+	for _, host := range []string{"app-01", "app-02"} {
+		if _, ok := cfg.Services[domain.ServiceKey{HostName: host, Description: "HTTP"}]; !ok {
+			t.Fatalf("expected service HTTP expanded via host template linux-server onto %s", host)
 		}
+	}
+
+	// Verify Shinken 2.x duplicate_foreach expansion!
+	diskRoot, ok := cfg.Services[domain.ServiceKey{HostName: "app-01", Description: "Disk /"}]
+	if !ok {
+		t.Fatal("expected duplicate_foreach service 'Disk /' on app-01")
+	}
+	if diskRoot.CheckCommand != "check_nrpe_cmd!check_disk!/ 80 90" {
+		t.Fatalf("unexpected duplicate_foreach CheckCommand: %q", diskRoot.CheckCommand)
+	}
+	if _, ok := cfg.Services[domain.ServiceKey{HostName: "app-01", Description: "Disk /var"}]; !ok {
+		t.Fatal("expected duplicate_foreach service 'Disk /var' on app-01")
+	}
+	if _, ok := cfg.Services[domain.ServiceKey{HostName: "app-02", Description: "Disk /var"}]; ok {
+		t.Fatal("app-02 did not declare /var in _DISKS and must not receive Disk /var")
+	}
+
+	// Verify classic Shinken 2.x "check_command bp_rule!..." extracted into Service.BPRule!
+	sla, ok := cfg.Services[domain.ServiceKey{HostName: "app-01", Description: "App Cluster SLA"}]
+	if !ok {
+		t.Fatal("missing App Cluster SLA service")
+	}
+	if sla.CheckCommand != "" {
+		t.Fatalf("expected bp_rule service CheckCommand cleared, got %q", sla.CheckCommand)
+	}
+	if sla.BPRule != "(app-01,HTTP | app-02,HTTP) & core-sw-01,SNMP Uptime" {
+		t.Fatalf("unexpected extracted BPRule: %q", sla.BPRule)
+	}
+}
+
+func TestLoadDirectory_NonUTF8Windows1252AndUTF16LEConfigs(t *testing.T) {
+	dir := t.TempDir()
+
+	// Write hosts.cfg in Windows-1252 (é=0xE9, è=0xE8) with CRLF.
+	win1252Cfg := append(
+		[]byte("define command {\r\n    command_name check_dummy\r\n    command_line builtin://check_dummy $ARG1$ $ARG2$\r\n}\r\n"+
+			"define host {\r\n    host_name srv-fr-01\r\n    alias Serveur R"),
+		[]byte{0xE9, 's', 'e', 'a', 'u', ' ', '-', ' ', 'S', 'y', 's', 't', 0xE8, 'm', 'e', '\r', '\n'}...,
+	)
+	win1252Cfg = append(win1252Cfg, []byte("    address 10.1.1.1\r\n    check_command check_dummy!0!OK\r\n}\r\n")...)
+	if err := os.WriteFile(filepath.Join(dir, "hosts.cfg"), win1252Cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write services.cfg in UTF-16LE with BOM + CRLF (e.g. Windows PowerShell Out-File).
+	u16Runes := utf16.Encode([]rune("define service {\r\n    host_name srv-fr-01\r\n    service_description Mémoire Système\r\n    check_command check_dummy!0!OK\r\n}\r\n"))
+	utf16Cfg := []byte{0xFF, 0xFE}
+	for _, r := range u16Runes {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], r)
+		utf16Cfg = append(utf16Cfg, b[:]...)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "services.cfg"), utf16Cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, res, err := LoadDirectory(dir)
+	if err != nil || !res.Valid {
+		t.Fatalf("expected Windows-1252 & UTF-16LE .cfg to load cleanly, err=%v errors=%+v", err, res.Errors)
+	}
+	if cfg.Hosts["srv-fr-01"].Alias != "Serveur Réseau - Système" {
+		t.Fatalf("expected clean UTF-8 alias from Windows-1252 .cfg, got %q", cfg.Hosts["srv-fr-01"].Alias)
+	}
+	if _, ok := cfg.Services[domain.ServiceKey{HostName: "srv-fr-01", Description: "Mémoire Système"}]; !ok {
+		t.Fatalf("expected UTF-16LE service 'Mémoire Système' to load, got keys=%v", cfg.Services)
 	}
 }

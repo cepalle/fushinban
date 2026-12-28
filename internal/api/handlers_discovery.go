@@ -107,7 +107,7 @@ func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 	run.Ports = nonNilSlice(run.Ports)
 	run.Results = nonNilSlice(run.Results)
 
-	if err := s.store.SaveDiscoveryRun(r.Context(), run); err != nil {
+	if err := s.discoveryStore.SaveDiscoveryRun(r.Context(), run); err != nil {
 		s.writeInternalError(w, r, "save discovery run failed", err)
 		return
 	}
@@ -120,7 +120,7 @@ func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListDiscoveryRuns(w http.ResponseWriter, r *http.Request) {
-	runs, err := s.store.ListDiscoveryRuns(r.Context(), 50)
+	runs, err := s.discoveryStore.ListDiscoveryRuns(r.Context(), 50)
 	if err != nil {
 		s.writeInternalError(w, r, "list discovery runs failed", err)
 		return

@@ -469,10 +469,10 @@ func TestReceiver_AtomicSpoolAndPartialFailureRetry(t *testing.T) {
 	const tok = "spool-tok"
 
 	var (
-		mu          sync.Mutex
-		schedACmds  []domain.ExternalCommand
-		schedBCmds  []domain.ExternalCommand
-		schedBDown  atomic.Bool
+		mu         sync.Mutex
+		schedACmds []domain.ExternalCommand
+		schedBCmds []domain.ExternalCommand
+		schedBDown atomic.Bool
 	)
 	schedBDown.Store(true)
 

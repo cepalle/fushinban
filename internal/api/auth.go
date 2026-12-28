@@ -114,7 +114,7 @@ func NewAuthManager(secret string, ttl time.Duration) *AuthManager {
 	return &AuthManager{secret: secretBytes, ttl: ttl}
 }
 
-func (a *AuthManager) SeedDefaultAdmin(ctx context.Context, st store.Store, username, password string) error {
+func (a *AuthManager) SeedDefaultAdmin(ctx context.Context, st store.AuthStore, username, password string) error {
 	count, err := st.CountUsers(ctx)
 	if err != nil {
 		return err
@@ -320,10 +320,10 @@ func (s *Server) verifyCookieCSRF(r *http.Request) error {
 }
 
 func (s *Server) verifyTokenVersion(ctx context.Context, claims *Claims) error {
-	if s.store == nil || claims == nil {
+	if s.authStore == nil || claims == nil {
 		return nil
 	}
-	tvr, ok := s.store.(TokenVersionReader)
+	tvr, ok := s.authStore.(TokenVersionReader)
 	if !ok {
 		return nil
 	}
@@ -342,8 +342,8 @@ func (s *Server) verifyTokenVersion(ctx context.Context, claims *Claims) error {
 
 func (s *Server) issueSessionToken(ctx context.Context, u *store.User) (string, time.Time, error) {
 	var ver int64
-	if s.store != nil {
-		if tvr, ok := s.store.(TokenVersionReader); ok {
+	if s.authStore != nil {
+		if tvr, ok := s.authStore.(TokenVersionReader); ok {
 			if v, err := tvr.GetUserTokenVersion(ctx, u.ID); err == nil {
 				ver = v
 			}
@@ -462,7 +462,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, err := s.store.GetUserByUsername(r.Context(), username)
+	u, err := s.authStore.GetUserByUsername(r.Context(), username)
 	if err != nil {
 		s.loginBackoff.RecordFailure(username)
 		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
@@ -532,7 +532,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
-	users, err := s.store.ListUsers(r.Context())
+	users, err := s.authStore.ListUsers(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "list users failed", err)
 		return
@@ -588,7 +588,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		s.writeInternalError(w, r, "bcrypt hash failed", err)
 		return
 	}
-	u, err := s.store.CreateUser(r.Context(), store.User{
+	u, err := s.authStore.CreateUser(r.Context(), store.User{
 		Username:     req.Username,
 		PasswordHash: string(hash),
 		Role:         req.Role,
@@ -623,7 +623,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := s.store.GetUserByID(r.Context(), id)
+	target, err := s.authStore.GetUserByID(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
@@ -674,7 +674,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	updated, err := s.store.UpdateUser(r.Context(), id, newRole, newDisplayName, passwordHash)
+	updated, err := s.authStore.UpdateUser(r.Context(), id, newRole, newDisplayName, passwordHash)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
@@ -705,7 +705,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target, err := s.store.GetUserByID(r.Context(), id)
+	target, err := s.authStore.GetUserByID(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
@@ -726,7 +726,7 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.store.DeleteUser(r.Context(), id); err != nil {
+	if err := s.authStore.DeleteUser(r.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
 			return
@@ -746,7 +746,7 @@ func isValidRole(role string) bool {
 }
 
 func (s *Server) countAdmins(ctx context.Context) (int, error) {
-	users, err := s.store.ListUsers(ctx)
+	users, err := s.authStore.ListUsers(ctx)
 	if err != nil {
 		return 0, err
 	}

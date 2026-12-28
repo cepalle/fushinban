@@ -16,6 +16,8 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/extcmd"
+	"github.com/cepalle/shinken-go/internal/migration"
 	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -112,7 +114,7 @@ func (s *Server) handleListContactDowntimes(w http.ResponseWriter, r *http.Reque
 	activeParam := strings.ToLower(strings.TrimSpace(q.Get("active")))
 	activeOnly := activeParam == "true" || activeParam == "1"
 
-	items, err := s.store.ListContactDowntimes(r.Context(), contact, activeOnly)
+	items, err := s.contactDTStore.ListContactDowntimes(r.Context(), contact, activeOnly)
 	if err != nil {
 		s.writeInternalError(w, r, "list contact downtimes failed", err)
 		return
@@ -201,7 +203,7 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 		return
 	}
 	actor := currentActor(r)
-	cmd, err := config.ParseExternalCommand(req.Command, actor)
+	cmd, err := extcmd.ParseExternalCommand(req.Command, actor)
 	if err != nil {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_command", err.Error())
 		return
@@ -397,7 +399,7 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		savedPath = req.Path
 	}
 	now := time.Now().UTC()
-	if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         req.Content,
 		PreviousContent: resp.PreviousContent,
@@ -458,7 +460,7 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 
 	actor := currentActor(r)
 	if prevContent != "" {
-		if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+		if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 			Path:            relPath,
 			Content:         "",
 			PreviousContent: prevContent,
@@ -482,7 +484,7 @@ func (s *Server) handleListConfigRevisions(w http.ResponseWriter, r *http.Reques
 			limit = parsed
 		}
 	}
-	revs, err := s.store.ListConfigRevisions(r.Context(), relPath, limit)
+	revs, err := s.configRevStore.ListConfigRevisions(r.Context(), relPath, limit)
 	if err != nil {
 		s.writeInternalError(w, r, "list config revisions failed", err)
 		return
@@ -501,7 +503,7 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id")
 		return
 	}
-	rev, err := s.store.GetConfigRevision(r.Context(), id)
+	rev, err := s.configRevStore.GetConfigRevision(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config revision not found")
@@ -539,7 +541,7 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 	if savedPath == "" {
 		savedPath = rev.Path
 	}
-	if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         targetContent,
 		PreviousContent: resp.PreviousContent,
@@ -597,18 +599,18 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 	if targetMode == "" {
 		targetMode = "all-in-one"
 	}
-	opts := config.MigrateOptions{
+	opts := migration.MigrateOptions{
 		ConvertPlugins:    convertPlugins,
 		IncludeSatellites: targetMode == "cluster",
 		TargetMode:        targetMode,
 	}
 
 	var (
-		report *config.MigrationReport
+		report *migration.MigrationReport
 		err    error
 	)
 	if len(req.Files) > 0 {
-		report, err = config.MigrateLegacyFiles(req.Files, opts)
+		report, err = migration.MigrateLegacyFiles(req.Files, opts)
 	} else {
 		if strings.TrimSpace(req.Content) == "" {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "either content or files map is required")
@@ -618,7 +620,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		if fname == "" {
 			fname = "legacy.cfg"
 		}
-		report, err = config.MigrateLegacyText(fname, req.Content, opts)
+		report, err = migration.MigrateLegacyText(fname, req.Content, opts)
 	}
 	if err != nil {
 		writeValidationProblem(w, r, err.Error(), []config.ValidationIssue{{
@@ -670,7 +672,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 	if savedPath == "" {
 		savedPath = targetPath
 	}
-	if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         report.CombinedCfg,
 		PreviousContent: resp.PreviousContent,
@@ -700,7 +702,12 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 // --- Monitoring Packs ---
 
 func (s *Server) handleListPacks(w http.ResponseWriter, r *http.Request) {
-	list := packs.List()
+	var list []domain.PackManifest
+	if s.packs != nil {
+		list = s.packs.List()
+	} else {
+		list = packs.List()
+	}
 	if cf := s.configFileClient(); cf != nil {
 		if files, err := cf.ListConfigFiles(r.Context()); err == nil {
 			for i := range list {
@@ -726,7 +733,16 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
-	filename, content, ok := packs.RenderPackFile(name)
+	var (
+		filename string
+		content  string
+		ok       bool
+	)
+	if s.packs != nil {
+		filename, content, ok = s.packs.RenderPackFile(name)
+	} else {
+		filename, content, ok = packs.RenderPackFile(name)
+	}
 	if !ok {
 		writeProblemReq(w, r, http.StatusNotFound, "not_found", fmt.Sprintf("monitoring pack %q not found", name))
 		return
@@ -751,7 +767,7 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 	if savedPath == "" {
 		savedPath = relPath
 	}
-	if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         content,
 		PreviousContent: resp.PreviousContent,
@@ -779,7 +795,7 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 // --- Storage Retention & Maintenance ---
 
 func (s *Server) handleMaintenanceStats(w http.ResponseWriter, r *http.Request) {
-	stats, err := s.store.GetRetentionStats(r.Context())
+	stats, err := s.maintStore.GetRetentionStats(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "get retention stats failed", err)
 		return
@@ -819,7 +835,7 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 		policy.AuditDays = req.AuditDays
 	}
 
-	stats, err := s.store.RunRetentionMaintenance(r.Context(), policy)
+	stats, err := s.maintStore.RunRetentionMaintenance(r.Context(), policy)
 	if err != nil {
 		s.writeInternalError(w, r, "run retention maintenance failed", err)
 		return

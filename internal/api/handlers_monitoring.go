@@ -36,7 +36,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		Query:     q.Get("q"),
 		Sort:      q.Get("sort"),
 	}
-	if ps, ok := s.store.(store.PaginatedStateStore); ok {
+	if ps, ok := s.stateStore.(store.PaginatedStateStore); ok {
 		limit, offset, err := parsePaginationParams(r, defaultPageLimit)
 		if err != nil {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
@@ -52,7 +52,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		writePrePaginatedJSON(w, r, items, total, limit, offset)
 		return
 	}
-	hosts, err := s.store.ListHosts(r.Context(), filter)
+	hosts, err := s.stateStore.ListHosts(r.Context(), filter)
 	if err != nil {
 		s.writeInternalError(w, r, "list hosts failed", err)
 		return
@@ -62,7 +62,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	host, err := s.store.GetHost(r.Context(), name)
+	host, err := s.stateStore.GetHost(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "host not found")
@@ -83,32 +83,32 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 	g, gCtx := errgroup.WithContext(r.Context())
 	g.Go(func() error {
 		var qErr error
-		services, qErr = s.store.ListServices(gCtx, store.ServiceFilter{HostName: name})
+		services, qErr = s.stateStore.ListServices(gCtx, store.ServiceFilter{HostName: name})
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		downtimes, qErr = s.store.ListDowntimes(gCtx, name, "", false)
+		downtimes, qErr = s.opStore.ListDowntimes(gCtx, name, "", false)
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		acks, qErr = s.store.ListAcknowledgements(gCtx, name, "", true)
+		acks, qErr = s.opStore.ListAcknowledgements(gCtx, name, "", true)
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		comments, qErr = s.store.ListComments(gCtx, name, "")
+		comments, qErr = s.opStore.ListComments(gCtx, name, "")
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		history, qErr = s.store.ListStateHistory(gCtx, store.HistoryFilter{HostName: name, Limit: 30})
+		history, qErr = s.historyStore.ListStateHistory(gCtx, store.HistoryFilter{HostName: name, Limit: 30})
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		metrics, qErr = s.store.ListPerfdataMetrics(gCtx, name, "")
+		metrics, qErr = s.perfdataStore.ListPerfdataMetrics(gCtx, name, "")
 		return qErr
 	})
 	if err := g.Wait(); err != nil {
@@ -140,7 +140,7 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		Query:        q.Get("q"),
 		Sort:         q.Get("sort"),
 	}
-	if ps, ok := s.store.(store.PaginatedStateStore); ok {
+	if ps, ok := s.stateStore.(store.PaginatedStateStore); ok {
 		limit, offset, err := parsePaginationParams(r, defaultPageLimit)
 		if err != nil {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
@@ -156,7 +156,7 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		writePrePaginatedJSON(w, r, items, total, limit, offset)
 		return
 	}
-	svcs, err := s.store.ListServices(r.Context(), filter)
+	svcs, err := s.stateStore.ListServices(r.Context(), filter)
 	if err != nil {
 		s.writeInternalError(w, r, "list services failed", err)
 		return
@@ -167,7 +167,7 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 	hostName := r.PathValue("host")
 	desc := r.PathValue("service")
-	svc, err := s.store.GetService(r.Context(), hostName, desc)
+	svc, err := s.stateStore.GetService(r.Context(), hostName, desc)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "service not found")
@@ -187,27 +187,27 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 	g, gCtx := errgroup.WithContext(r.Context())
 	g.Go(func() error {
 		var qErr error
-		downtimes, qErr = s.store.ListDowntimes(gCtx, hostName, desc, false)
+		downtimes, qErr = s.opStore.ListDowntimes(gCtx, hostName, desc, false)
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		acks, qErr = s.store.ListAcknowledgements(gCtx, hostName, desc, true)
+		acks, qErr = s.opStore.ListAcknowledgements(gCtx, hostName, desc, true)
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		comments, qErr = s.store.ListComments(gCtx, hostName, desc)
+		comments, qErr = s.opStore.ListComments(gCtx, hostName, desc)
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		history, qErr = s.store.ListStateHistory(gCtx, store.HistoryFilter{HostName: hostName, ServiceDesc: desc, Limit: 30})
+		history, qErr = s.historyStore.ListStateHistory(gCtx, store.HistoryFilter{HostName: hostName, ServiceDesc: desc, Limit: 30})
 		return qErr
 	})
 	g.Go(func() error {
 		var qErr error
-		metrics, qErr = s.store.ListPerfdataMetrics(gCtx, hostName, desc)
+		metrics, qErr = s.perfdataStore.ListPerfdataMetrics(gCtx, hostName, desc)
 		return qErr
 	})
 	if err := g.Wait(); err != nil {
@@ -226,7 +226,7 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleProblems(w http.ResponseWriter, r *http.Request) {
-	probs, err := s.store.ListRootProblems(r.Context())
+	probs, err := s.stateStore.ListRootProblems(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "list root problems failed", err)
 		return
@@ -249,7 +249,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 	)
 	if metric == "" {
 		var err error
-		metrics, err = s.store.ListPerfdataMetrics(r.Context(), host, svc)
+		metrics, err = s.perfdataStore.ListPerfdataMetrics(r.Context(), host, svc)
 		if err != nil {
 			s.writeInternalError(w, r, "list perfdata metrics failed", err)
 			return
@@ -277,7 +277,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	maxPts, _ := strconv.Atoi(q.Get("points"))
-	pts, err := s.store.QueryPerfdata(r.Context(), store.PerfdataQuery{
+	pts, err := s.perfdataStore.QueryPerfdata(r.Context(), store.PerfdataQuery{
 		HostName:    host,
 		ServiceDesc: svc,
 		Metric:      metric,
@@ -291,7 +291,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 	}
 	if !haveMetrics {
 		var mErr error
-		metrics, mErr = s.store.ListPerfdataMetrics(r.Context(), host, svc)
+		metrics, mErr = s.perfdataStore.ListPerfdataMetrics(r.Context(), host, svc)
 		if mErr != nil {
 			s.writeInternalError(w, r, "list perfdata metrics failed", mErr)
 			return
@@ -320,21 +320,21 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	switch strings.ToLower(q.Get("type")) {
 	case "notification", "notifications":
-		items, err := s.store.ListNotifications(r.Context(), filter)
+		items, err := s.historyStore.ListNotifications(r.Context(), filter)
 		if err != nil {
 			s.writeInternalError(w, r, "list notifications failed", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, nonNilSlice(items))
 	case "audit":
-		items, err := s.store.ListAudit(r.Context(), filter)
+		items, err := s.historyStore.ListAudit(r.Context(), filter)
 		if err != nil {
 			s.writeInternalError(w, r, "list audit log failed", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, nonNilSlice(items))
 	default:
-		items, err := s.store.ListStateHistory(r.Context(), filter)
+		items, err := s.historyStore.ListStateHistory(r.Context(), filter)
 		if err != nil {
 			s.writeInternalError(w, r, "list state history failed", err)
 			return

@@ -24,8 +24,8 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/shinken-go/internal/clock"
-	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/extcmd"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -339,7 +339,7 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		cmd, err := config.ParseExternalCommand(line, "cmdfile")
+		cmd, err := extcmd.ParseExternalCommand(line, "cmdfile")
 		if err != nil {
 			d.errors.Add(1)
 			d.logger.Warn("invalid command pipe line", "line", line, "err", err)
@@ -377,7 +377,7 @@ func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		cmd, err := config.ParseExternalCommand(line, "cmdfile")
+		cmd, err := extcmd.ParseExternalCommand(line, "cmdfile")
 		if err != nil {
 			d.errors.Add(1)
 			d.logger.Warn("invalid command file line", "path", procPath, "line", line, "err", err)
@@ -883,7 +883,7 @@ func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		cmd, err := config.ParseExternalCommand(line, "receiver")
+		cmd, err := extcmd.ParseExternalCommand(line, "receiver")
 		if err != nil {
 			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return

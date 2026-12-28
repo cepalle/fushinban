@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-package config
+package extcmd
 
 import (
 	"fmt"
@@ -462,6 +462,13 @@ func ParseExternalCommandWithTime(line string, defaultAuthor string, now time.Ti
 	default:
 		return domain.ExternalCommand{}, fmt.Errorf("unsupported external command %q", cmdName)
 	}
+}
+
+func defaultStr(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
 }
 
 func parseUnixTime(raw, field string) (time.Time, error) {

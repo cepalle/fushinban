@@ -18,6 +18,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/discovery"
 	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -35,6 +36,8 @@ type Options struct {
 	GlobalCommands       GlobalCommandRouter
 	Readiness            BrokerReadiness
 	Store                store.Store
+	AuthStore            store.AuthStore
+	Packs                *packs.Registry
 	JWTSecret            string
 	CORSOrigins          []string
 	TrustedProxies       []netip.Prefix
@@ -63,6 +66,16 @@ type Server struct {
 	readyChecker   BrokerReadiness
 
 	store                store.Store
+	authStore            store.AuthStore
+	stateStore           store.StateStore
+	historyStore         store.HistoryStore
+	perfdataStore        store.PerfdataStore
+	opStore              store.OperationStore
+	discoveryStore       store.DiscoveryStore
+	contactDTStore       store.ContactDowntimeStore
+	configRevStore       store.ConfigRevisionStore
+	maintStore           store.MaintenanceStore
+	packs                *packs.Registry
 	auth                 *AuthManager
 	oidc                 *OIDCProvider
 	loginLimiter         *RateLimiter
@@ -90,7 +103,7 @@ type Server struct {
 // scrapes into a single SQL aggregation query without serving stale reads.
 func (s *Server) getOverviewSingleflight(ctx context.Context) (store.OverviewStats, error) {
 	v, err, _ := s.overviewSF.Do("overview", func() (any, error) {
-		return s.store.GetOverview(ctx)
+		return s.stateStore.GetOverview(ctx)
 	})
 	if err != nil {
 		return store.OverviewStats{}, err
@@ -154,10 +167,29 @@ func NewServer(opts Options) *Server {
 		})
 	}
 
+	var st store.Store
+	if !isNilInterface(opts.Store) {
+		st = opts.Store
+	}
+	authSt := opts.AuthStore
+	if isNilInterface(authSt) {
+		authSt = st
+	}
+	packReg := opts.Packs
+	if packReg == nil {
+		if embedded, err := packs.NewEmbeddedRegistry(); err == nil {
+			packReg = embedded
+		} else {
+			opts.Logger.Warn("failed to initialize embedded monitoring packs registry", "err", err)
+		}
+	}
+
 	s := &Server{
-		store:                opts.Store,
+		store:                st,
+		authStore:            authSt,
+		packs:                packReg,
 		auth:                 authMgr,
-		oidc:                 NewOIDCProvider(oidcCfg, opts.Store, authMgr, opts.Logger),
+		oidc:                 NewOIDCProvider(oidcCfg, authSt, authMgr, opts.Logger),
 		loginLimiter:         loginLimiter,
 		oidcLimiter:          oidcLimiter,
 		discoveryLimiter:     discoveryLimiter,
@@ -175,6 +207,16 @@ func NewServer(opts Options) *Server {
 		allowInsecureCookies: opts.AllowInsecureCookies,
 		logger:               opts.Logger,
 		mux:                  http.NewServeMux(),
+	}
+	if st != nil {
+		s.stateStore = st
+		s.historyStore = st
+		s.perfdataStore = st
+		s.opStore = st
+		s.discoveryStore = st
+		s.contactDTStore = st
+		s.configRevStore = st
+		s.maintStore = st
 	}
 
 	if !isNilInterface(opts.Broker) {

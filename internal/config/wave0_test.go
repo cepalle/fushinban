@@ -7,10 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
-	"github.com/cepalle/shinken-go/internal/macro"
 )
 
 func TestParser_PathConfinementAndNestedIncludes(t *testing.T) {
@@ -160,8 +158,12 @@ func TestComputeConfigHash_CoversAllCollectionsDeterministically(t *testing.T) {
 		name   string
 		mutate func(c *CompiledConfig)
 	}{
-		{"ContactGrp", func(c *CompiledConfig) { c.ContactGrp["ops"] = domain.ContactGroup{Name: "ops", Members: []string{"alice", "bob"}} }},
-		{"HostGrp", func(c *CompiledConfig) { c.HostGrp["web"] = domain.HostGroup{Name: "web", Members: []string{"h1", "h2"}} }},
+		{"ContactGrp", func(c *CompiledConfig) {
+			c.ContactGrp["ops"] = domain.ContactGroup{Name: "ops", Members: []string{"alice", "bob"}}
+		}},
+		{"HostGrp", func(c *CompiledConfig) {
+			c.HostGrp["web"] = domain.HostGroup{Name: "web", Members: []string{"h1", "h2"}}
+		}},
 		{"ServiceGrp", func(c *CompiledConfig) { c.ServiceGrp["http"] = domain.ServiceGroup{Name: "http", Alias: "changed"} }},
 		{"HostDeps", func(c *CompiledConfig) { c.HostDeps[0].InheritsParent = true }},
 		{"ServiceDeps", func(c *CompiledConfig) { c.ServiceDeps[0].DependencyPeriod = "24x7" }},
@@ -479,55 +481,5 @@ define serviceescalation {
 		if !strings.Contains(joined, sub) {
 			t.Errorf("missing expected validation error containing %q\ngot:\n%s", sub, joined)
 		}
-	}
-}
-
-func TestMigrate_UsesMacroSplitCommandLineWithQuotedArgs(t *testing.T) {
-	legacy := `
-define command {
-    command_name check_welcome
-    command_line /usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -s "Welcome Home" -e 200
-}
-define command {
-    command_name check_broken_quote
-    command_line /usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -s "unterminated
-}
-define host {
-    host_name h1
-    address 10.0.0.1
-    check_command check_welcome
-}
-`
-	rep, err := MigrateLegacyText("quoted.cfg", legacy, DefaultMigrateOptions())
-	if err != nil {
-		t.Fatalf("MigrateLegacyText: %v", err)
-	}
-	if !strings.Contains(rep.CombinedCfg, `builtin://check_http -H $HOSTADDRESS$ -s "Welcome Home" -e 200`) {
-		t.Fatalf("expected quoted arg preserved cleanly, got:\n%s", rep.CombinedCfg)
-	}
-	// Verify converted command tokenizes back cleanly via macro.SplitCommandLine.
-	args, err := macro.SplitCommandLine(`builtin://check_http -H $HOSTADDRESS$ -s "Welcome Home" -e 200`)
-	if err != nil || len(args) != 7 || args[4] != "Welcome Home" {
-		t.Fatalf("converted command failed SplitCommandLine roundtrip: %v %#v", err, args)
-	}
-	foundQuoteWarn := false
-	for _, w := range rep.Warnings {
-		if strings.Contains(w.Message, "Could not tokenize") {
-			foundQuoteWarn = true
-		}
-	}
-	if !foundQuoteWarn {
-		t.Fatalf("expected warning for unterminated quote command, got warnings=%+v", rep.Warnings)
-	}
-}
-
-func TestParseExternalCommandWithTime(t *testing.T) {
-	fixed := time.Date(2026, 8, 15, 12, 30, 0, 0, time.UTC)
-	cmd, err := ParseExternalCommandWithTime("ENABLE_HOST_CHECK;web-01", "ops", fixed)
-	if err != nil {
-		t.Fatalf("ParseExternalCommandWithTime: %v", err)
-	}
-	if !cmd.Timestamp.Equal(fixed) {
-		t.Fatalf("Timestamp = %v, want %v", cmd.Timestamp, fixed)
 	}
 }

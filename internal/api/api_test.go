@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -24,6 +26,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -1613,5 +1616,118 @@ define host {
 	}
 	if !foundMigAudit {
 		t.Fatalf("expected MIGRATE_LEGACY_CONFIG audit entry, got %+v", audits)
+	}
+}
+
+func TestAPI_MonitoringPacksCustomRegistryOverlay(t *testing.T) {
+	overlayDir := t.TempDir()
+	packDir := filepath.Join(overlayDir, "custom-redis")
+	if err := os.MkdirAll(packDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "pack.json"), []byte(`{
+		"name": "custom-redis",
+		"version": "1.2.0",
+		"description": "Custom Redis overlay pack",
+		"category": "database",
+		"tags": ["redis", "overlay"]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "commands.cfg"), []byte(`
+define command {
+	command_name check_custom_redis
+	command_line builtin://check_tcp -H $HOSTADDRESS$ -p 6379
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := packs.NewEmbeddedRegistry()
+	if err != nil {
+		t.Fatalf("NewEmbeddedRegistry: %v", err)
+	}
+	if err := reg.LoadDir(overlayDir); err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+
+	st := memory.New()
+	srv := NewServer(Options{
+		Store:          st,
+		Packs:          reg,
+		JWTSecret:      "test-secret",
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	mockCF := newMockConfigFileBroker(map[string]string{
+		"shinken.cfg": "define realm { realm_name All }",
+	})
+	srv.configFiles = mockCF
+	adminTok, _, viewerTok := seedTestUsers(t, srv, st)
+	handler := srv.Handler()
+
+	// GET /api/v1/packs includes custom-redis alongside the 6 built-in packs.
+	rec := doAPIReq(handler, http.MethodGet, "/api/v1/packs", viewerTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/packs failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var packList []domain.PackManifest
+	if err := json.Unmarshal(rec.Body.Bytes(), &packList); err != nil {
+		t.Fatalf("decode packs: %v", err)
+	}
+	foundCustom := false
+	for _, p := range packList {
+		if p.Name == "custom-redis" && p.Version == "1.2.0" {
+			foundCustom = true
+			break
+		}
+	}
+	if !foundCustom {
+		t.Fatalf("expected custom-redis pack in GET /api/v1/packs, got %+v", packList)
+	}
+
+	// Admin installs custom-redis via POST /api/v1/packs/custom-redis/install.
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/packs/custom-redis/install", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("install custom-redis failed: %d %s", rec.Code, rec.Body.String())
+	}
+	saved, err := mockCF.GetConfigFile(context.Background(), "packs/pack-custom-redis.cfg")
+	if err != nil || !strings.Contains(saved.Content, "check_custom_redis") {
+		t.Fatalf("expected installed custom-redis config file, got entry=%+v err=%v", saved, err)
+	}
+}
+
+type authStoreOnly struct {
+	store.AuthStore
+}
+
+func TestAuth_NarrowAuthStoreInterface(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.New()
+	narrow := authStoreOnly{AuthStore: mem}
+
+	authMgr := NewAuthManager("test-secret", time.Hour)
+	if err := authMgr.SeedDefaultAdmin(ctx, narrow, "admin", "secret123"); err != nil {
+		t.Fatalf("SeedDefaultAdmin with AuthStore-only: %v", err)
+	}
+	u, err := narrow.GetUserByUsername(ctx, "admin")
+	if err != nil || u == nil || u.Role != "admin" {
+		t.Fatalf("expected seeded admin via AuthStore-only, got user=%+v err=%v", u, err)
+	}
+
+	provider := NewOIDCProvider(OIDCConfig{
+		IssuerURL:   "https://idp.example.com",
+		ClientID:    "client-1",
+		RedirectURL: "https://shinken.example.com/api/v1/auth/oidc/callback",
+	}, narrow, authMgr, nil)
+	if !provider.Enabled() {
+		t.Fatal("expected OIDCProvider enabled with AuthStore-only")
+	}
+	if provider.audit != nil {
+		t.Fatal("expected nil audit appender for AuthStore-only implementation")
+	}
+	provisioned, err := provider.provisionOrUpdateUser(ctx, "https://idp.example.com", "sub-1", "oidc-alice", "Alice", "operator")
+	if err != nil || provisioned == nil || provisioned.Role != "operator" {
+		t.Fatalf("provisionOrUpdateUser with AuthStore-only failed: user=%+v err=%v", provisioned, err)
 	}
 }

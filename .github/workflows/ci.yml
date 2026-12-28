@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   backend:
     runs-on: ubuntu-latest
@@ -36,15 +43,44 @@ jobs:
         uses: golangci/golangci-lint-action@v10
         with:
           version: v2.16.0
+      - name: Vulnerability scan (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
       - name: Validate configs & packs
         run: |
           go run ./cmd/shinken check-config --config-dir ./configs/demo
           go run ./cmd/shinken check-config --config-dir ./configs/cluster
+          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
           go run ./cmd/shinken packs list
-      - name: Run tests with race detector
+      - name: Run tests with race detector (including PG16 integration)
         env:
           SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
         run: go test -race -count=1 ./...
+      - name: Fuzz smoke pass (parser packages)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ran=0
+          for pkg in \
+            ./internal/config \
+            ./internal/extcmd \
+            ./internal/bprule \
+            ./internal/trigger \
+            ./internal/livestatus \
+            ./internal/nsca \
+            ./internal/plugins \
+            ./internal/perfdata; do
+            targets="$(go test -list '^Fuzz' "${pkg}" | grep '^Fuzz' || true)"
+            if [[ -z "${targets}" ]]; then
+              echo "ERROR: no Fuzz* targets found in ${pkg}" >&2
+              exit 1
+            fi
+            for target in ${targets}; do
+              echo "==> Fuzzing ${pkg} (${target})"
+              go test -run='^$' -fuzz="^${target}$" -fuzztime=2s "${pkg}"
+              ran=$((ran + 1))
+            done
+          done
+          echo "Completed ${ran} fuzz smoke target(s) cleanly."
 
   backend-windows:
     runs-on: windows-latest
@@ -76,21 +112,86 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - run: npx tsc --noEmit
-      - run: npm test -- --run
-      - run: npm run build
+      - name: Install dependencies
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Production build
+        run: npm run build
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
 
   helm:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
-      - name: Lint & render Helm chart
+      - name: Install kubeconform
+        shell: bash
         run: |
+          set -euo pipefail
+          KUBECONFORM_VERSION="v0.6.7"
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /tmp kubeconform
+          sudo install -m 0755 /tmp/kubeconform /usr/local/bin/kubeconform
+          kubeconform -v
+      - name: Lint & render Helm chart (default + strict production profiles)
+        shell: bash
+        run: |
+          set -euo pipefail
           helm lint --strict deploy/helm/shinken-go
-          helm template shinken-ci deploy/helm/shinken-go > /tmp/rendered.yaml
-          test -s /tmp/rendered.yaml
+
+          # 1. Default profile
+          helm template shinken-ci deploy/helm/shinken-go > /tmp/rendered-default.yaml
+          test -s /tmp/rendered-default.yaml
+
+          # 2. Strict production profile (all core K8s resources, mTLS, OIDC, Ingress, NetworkPolicy, NSCA)
+          helm template shinken-prod deploy/helm/shinken-go \
+            --set security.strictSecrets=true \
+            --set security.rpcToken=prod-rpc-token-9f8e7d6c5b4a32109f8e7d6c5b4a3210 \
+            --set security.jwtSecret=prod-jwt-secret-1a2b3c4d5e6f78901a2b3c4d5e6f7890 \
+            --set security.adminPassword=prod-admin-pass-strong-123456 \
+            --set postgresql.auth.password=prod-pg-pass-strong-123456 \
+            --set ingress.enabled=true \
+            --set oidc.enabled=true \
+            --set oidc.issuerURL=https://idp.example.com \
+            --set oidc.clientID=shinken-web \
+            --set oidc.clientSecret=prod-oidc-secret-strong-123456 \
+            --set oidc.redirectURL=https://shinken.example.com/api/v1/auth/oidc/callback \
+            --set rpcTLS.enabled=true \
+            --set networkPolicy.enabled=true \
+            --set receiver.nsca.enabled=true \
+            --set receiver.nsca.password=prod-nsca-pass-strong-123456 \
+            > /tmp/rendered-strict-prod.yaml
+          test -s /tmp/rendered-strict-prod.yaml
+
+          # 3. Strict external-secret + Prometheus ServiceMonitor profile
+          helm template shinken-prod-ext deploy/helm/shinken-go \
+            --set security.strictSecrets=true \
+            --set security.existingSecret=shinken-external-secrets \
+            --set postgresql.enabled=false \
+            --set postgresql.externalSecretRef.name=shinken-pg-secret \
+            --set serviceMonitor.enabled=true \
+            --set networkPolicy.enabled=true \
+            > /tmp/rendered-strict-ext.yaml
+          test -s /tmp/rendered-strict-ext.yaml
+
+          # 4. Negative guard: strictSecrets=true must reject default placeholder secrets
+          if helm template shinken-fail deploy/helm/shinken-go --set security.strictSecrets=true >/dev/null 2>&1; then
+            echo "ERROR: strictSecrets=true unexpectedly succeeded with default placeholder secrets" >&2
+            exit 1
+          fi
+      - name: Validate manifests with kubeconform
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubeconform -strict -summary /tmp/rendered-default.yaml
+          kubeconform -strict -summary /tmp/rendered-strict-prod.yaml
+          kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered-strict-ext.yaml
 
   e2e-playwright:
     runs-on: ubuntu-latest
@@ -101,28 +202,104 @@ jobs:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Start full stack (PostgreSQL + Shinken-Go + Nginx WebUI)
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build backend image (Buildx GHA cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          tags: shinken-ci-backend:e2e
+          load: true
+          cache-from: type=gha,scope=e2e-backend
+          cache-to: type=gha,mode=max,scope=e2e-backend
+      - name: Build web image (Buildx GHA cache)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.web
+          tags: shinken-ci-web:e2e
+          load: true
+          cache-from: type=gha,scope=e2e-web
+          cache-to: type=gha,mode=max,scope=e2e-web
+      - name: Start full stack & poll readiness (PostgreSQL + Shinken-Go + Nginx WebUI)
+        shell: bash
         run: |
-          docker compose up -d --build postgres shinken web
-          for i in $(seq 1 40); do
-            if curl -fsS http://127.0.0.1:8090/readyz >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8085/ >/dev/null 2>&1; then
+          set -euo pipefail
+          cat > /tmp/compose.e2e-images.yml <<'EOF'
+          services:
+            shinken:
+              image: shinken-ci-backend:e2e
+            web:
+              image: shinken-ci-web:e2e
+          EOF
+
+          docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml up -d --no-build postgres shinken web
+
+          # 1. Poll backend /readyz, Nginx /nginx-health, and proxied /readyz through :8085
+          ready=0
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:8090/readyz >/dev/null 2>&1 \
+              && curl -fsS http://127.0.0.1:8085/nginx-health >/dev/null 2>&1 \
+              && curl -fsS http://127.0.0.1:8085/readyz >/dev/null 2>&1; then
+              ready=1
               break
             fi
             sleep 2
           done
+          if [[ "${ready}" -ne 1 ]]; then
+            echo "ERROR: stack did not become ready within 90s" >&2
+            docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml ps || true
+            exit 1
+          fi
           curl -fsS http://127.0.0.1:8090/readyz
-          # Wait briefly for initial checks to populate state and perfdata
-          sleep 6
+          curl -fsS http://127.0.0.1:8085/nginx-health
+
+          # 2. Authenticate once and poll until initial demo checks & perfdata are populated
+          COOKIE_JAR="$(mktemp)"
+          trap 'rm -f "${COOKIE_JAR}"' EXIT
+          curl -fsS -c "${COOKIE_JAR}" \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"admin","password":"shinken-admin"}' \
+            http://127.0.0.1:8085/api/v1/auth/login >/dev/null
+
+          populated=0
+          for i in $(seq 1 30); do
+            if curl -fsS -b "${COOKIE_JAR}" http://127.0.0.1:8085/api/v1/overview \
+                 | jq -e '.total_hosts >= 11 and .total_services >= 21 and .root_problems >= 1' >/dev/null 2>&1 \
+              && curl -fsS -b "${COOKIE_JAR}" http://127.0.0.1:8085/api/v1/hosts/web-01 \
+                 | jq -e '(.metrics | length) > 0' >/dev/null 2>&1; then
+              populated=1
+              break
+            fi
+            sleep 1
+          done
+          if [[ "${populated}" -ne 1 ]]; then
+            echo "ERROR: initial demo check state/perfdata did not populate within 30s" >&2
+            curl -sS -b "${COOKIE_JAR}" http://127.0.0.1:8085/api/v1/overview || true
+            exit 1
+          fi
       - name: Install Playwright & run E2E suite
         working-directory: web
         env:
           PLAYWRIGHT_BASE_URL: http://127.0.0.1:8085
+          PLAYWRIGHT_HTML_OPEN: never
         run: |
           npm ci
           npx playwright install --with-deps chromium
-          npm run test:e2e
+          npm run test:e2e -- --reporter=list,html
+      - name: Upload Playwright failure traces, screenshots & HTML report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-failure-artifacts
+          path: |
+            web/test-results/
+            web/playwright-report/
+          if-no-files-found: warn
+          retention-days: 14
       - name: Tear down stack
         if: always()
         run: |
-          docker compose logs --tail=60 shinken || true
-          docker compose down -v
+          docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml logs --tail=80 shinken web || true
+          docker compose -f docker-compose.yml -f /tmp/compose.e2e-images.yml down -v

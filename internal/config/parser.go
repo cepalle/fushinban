@@ -43,6 +43,12 @@ type RawConfig struct {
 	Files          []string
 }
 
+// ParseBytes decodes arbitrary byte encodings (UTF-8, UTF-16 BOM, Windows-1252)
+// and parses Nagios/Shinken object configuration blocks.
+func ParseBytes(filename string, data []byte) (*RawConfig, error) {
+	return ParseText(filename, textenc.DecodeBytes(data))
+}
+
 // ParseText parses Nagios/Shinken object configuration text (used by the API validator sandbox).
 func ParseText(filename, content string) (*RawConfig, error) {
 	rc := &RawConfig{
@@ -660,7 +666,7 @@ func splitTimePeriodDirective(line string) (string, string, bool) {
 		if first == "timeperiod_name" || first == "alias" || first == "use" || first == "name" || first == "register" || first == "exclude" {
 			return first, rest, true
 		}
-		if len(rest) > 0 && strings.Contains(strings.Fields(rest)[0], ":") {
+		if restFields := strings.Fields(rest); len(restFields) > 0 && strings.Contains(restFields[0], ":") {
 			return first, rest, true
 		}
 	}

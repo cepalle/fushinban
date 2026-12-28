@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -19,7 +20,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store/memory"
 )
 
 func TestRun_VersionAndHelpAndUnknownAndStrayArgs(t *testing.T) {
@@ -814,5 +817,73 @@ func TestHelmEnvVarsExistInGoSource(t *testing.T) {
 	sort.Strings(missing)
 	if len(missing) > 0 {
 		t.Fatalf("Helm templates reference SHINKEN_* env vars missing from Go source code:\n  - %s", strings.Join(missing, "\n  - "))
+	}
+}
+
+func TestAPIFlags_PacksDirOverlayWiredToServer(t *testing.T) {
+	overlayDir := t.TempDir()
+	packDir := filepath.Join(overlayDir, "cli-overlay")
+	if err := os.MkdirAll(packDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "pack.json"), []byte(`{
+		"name": "cli-overlay",
+		"version": "2.0.0",
+		"description": "Overlay pack from --packs-dir",
+		"category": "custom"
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "commands.cfg"), []byte("define command {\n\tcommand_name check_cli_overlay\n\tcommand_line builtin://check_dummy 0 OK\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := newFlagSet("test-packs-wire", &bytes.Buffer{})
+	apiCfg := addAPIFlags(fs)
+	if err := fs.Parse([]string{"--dev-mode", "--packs-dir", overlayDir}); err != nil {
+		t.Fatalf("parse flags: %v", err)
+	}
+	proxies, _, packReg, err := apiCfg.validateAndPrepare(nil)
+	if err != nil {
+		t.Fatalf("validateAndPrepare: %v", err)
+	}
+	if packReg == nil {
+		t.Fatal("expected non-nil packReg when --packs-dir is set")
+	}
+
+	st := memory.New()
+	srv := apiCfg.buildServer(nil, st, proxies, packReg, nil)
+	if err := srv.Auth().SeedDefaultAdmin(context.Background(), st, "admin", "secret123"); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+	u, err := st.GetUserByUsername(context.Background(), "admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := srv.Auth().IssueTokenWithVersion(u, u.TokenVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/packs", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/packs failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var listed []domain.PackManifest
+	if err := json.Unmarshal(rec.Body.Bytes(), &listed); err != nil {
+		t.Fatalf("unmarshal packs: %v", err)
+	}
+	found := false
+	for _, p := range listed {
+		if p.Name == "cli-overlay" && p.Version == "2.0.0" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected cli-overlay pack from --packs-dir in GET /api/v1/packs, got %+v", listed)
 	}
 }

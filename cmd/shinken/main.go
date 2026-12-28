@@ -36,6 +36,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/discovery"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/shinken-go/internal/migration"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/packs"
@@ -420,10 +421,11 @@ func (c *apiFlags) validateAndPrepare(logger *slog.Logger) ([]netip.Prefix, *tls
 	return trustedProxies, apiTLS, packReg, nil
 }
 
-func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, logger *slog.Logger) *api.Server {
+func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, logger *slog.Logger) *api.Server {
 	return api.NewServer(api.Options{
 		Broker:               brk,
 		Store:                st,
+		Packs:                packReg,
 		JWTSecret:            c.JWTSecret,
 		CORSOrigins:          splitCSV(c.CORSOrigins),
 		TrustedProxies:       trustedProxies,
@@ -435,7 +437,7 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 	})
 }
 
-func (c *apiFlags) seedAdmin(ctx context.Context, srv *api.Server, st store.Store, logger *slog.Logger) error {
+func (c *apiFlags) seedAdmin(ctx context.Context, srv *api.Server, st store.AuthStore, logger *slog.Logger) error {
 	if err := srv.Auth().SeedDefaultAdmin(ctx, st, c.AdminUser, c.AdminPassword); err != nil {
 		return fmt.Errorf("seed default admin: %w", err)
 	}
@@ -893,7 +895,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	}
 	slog.SetDefault(logger)
 
-	trustedProxies, apiTLS, _, err := apiCfg.validateAndPrepare(logger)
+	trustedProxies, apiTLS, packReg, err := apiCfg.validateAndPrepare(logger)
 	if err != nil {
 		return err
 	}
@@ -947,7 +949,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return err
 	}
 
-	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, logger)
+	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, packReg, logger)
 	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
 		return err
 	}
@@ -1402,7 +1404,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	trustedProxies, apiTLS, _, err := apiCfg.validateAndPrepare(logger)
+	trustedProxies, apiTLS, packReg, err := apiCfg.validateAndPrepare(logger)
 	if err != nil {
 		return err
 	}
@@ -1452,7 +1454,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		return err
 	}
 
-	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, logger)
+	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, logger)
 	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
 		return err
 	}
@@ -1624,18 +1626,18 @@ func runMigrateConfig(args []string, stdout, stderr io.Writer) error {
 		return newUsageError("--from <legacy-dir> is required")
 	}
 
-	opts := config.MigrateOptions{
+	opts := migration.MigrateOptions{
 		ConvertPlugins:    *convertPlugins,
 		IncludeSatellites: *targetMode == "cluster",
 		TargetMode:        *targetMode,
 	}
-	report, err := config.MigrateLegacyDirectory(*fromDir, opts)
+	report, err := migration.MigrateLegacyDirectory(*fromDir, opts)
 	if err != nil {
 		return err
 	}
 
 	if *toDir != "" && !*dryRun {
-		val, writeErr := config.WriteMigratedDirectory(*toDir, report)
+		val, writeErr := migration.WriteMigratedDirectory(*toDir, report)
 		report.Validation = val
 		if writeErr != nil {
 			return fmt.Errorf("wrote migrated files to %s, but validation reported errors: %w", *toDir, writeErr)
@@ -1724,7 +1726,7 @@ func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.
 		st = opened
 	}
 
-	rep, err := config.ImportLegacyData(ctx, st, config.LegacyDataImportOptions{
+	rep, err := migration.ImportLegacyData(ctx, st, migration.LegacyDataImportOptions{
 		RetentionFile: *retFile,
 		LogFiles:      splitCSV(*logFiles),
 		PerfdataFiles: splitCSV(*perfFiles),

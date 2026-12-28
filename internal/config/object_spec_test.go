@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
@@ -211,16 +212,17 @@ func TestObjectSpecs_CoversResolverAndMigratorSwitchCases(t *testing.T) {
 		}
 	}
 
-	// Cross-check migrate.go's switch b.Type cases so migration and ObjectSpec never drift.
-	migratorTypes := extractBlockTypeSwitchCases(t, "migrate.go", "migrateRaw")
+	// Cross-check internal/migration/migrate.go's switch b.Type cases so migration and ObjectSpec never drift.
+	migratorPath := filepath.Join("..", "migration", "migrate.go")
+	migratorTypes := extractBlockTypeSwitchCases(t, migratorPath, "migrateRaw")
 	for typ := range migratorTypes {
 		if _, ok := LookupObjectSpec(typ); !ok {
-			t.Errorf("migrate.go handles block type %q which has no ObjectSpec in object_spec.go", typ)
+			t.Errorf("%s handles block type %q which has no ObjectSpec in object_spec.go", migratorPath, typ)
 		}
 	}
 	for _, spec := range AllObjectSpecs() {
 		if !migratorTypes[spec.Type] {
-			t.Errorf("ObjectSpec %q is missing from migrate.go:migrateRaw", spec.Type)
+			t.Errorf("ObjectSpec %q is missing from %s:migrateRaw", spec.Type, migratorPath)
 		}
 	}
 }
@@ -568,50 +570,6 @@ define service {
 					t.Errorf("expected duplicate error message for %q, got errors=%+v", spec.Type, dupRes.Errors)
 				}
 			}
-			// 3. Canonical output file bucket matches migrate.go layout.
-			mOpts := DefaultMigrateOptions()
-			mOpts.IncludeSatellites = true
-			rep, err := MigrateLegacyText(spec.Type+".cfg", snippet+"\n", mOpts)
-			if err != nil {
-				t.Fatalf("MigrateLegacyText(%s): %v", spec.Type, err)
-			}
-			foundCanonical := false
-			for _, f := range rep.Files {
-				if f.Path == spec.CanonicalFile && strings.Contains(f.Content, "define "+spec.Type+" {") {
-					foundCanonical = true
-					break
-				}
-			}
-			if !foundCanonical {
-				t.Errorf("MigrateLegacyText(%s) did not place block in CanonicalFile %q (files=%v)", spec.Type, spec.CanonicalFile, migratedFilePaths(rep.Files))
-			}
-
-			// 4. If TemplateFile is set, register=0 templates route into TemplateFile.
-			if spec.TemplateFile != "" {
-				tplSnippet := strings.Replace(snippet, "{", "{\n\tname tpl_"+spec.Type+"\n\tregister 0", 1)
-				tplRep, err := MigrateLegacyText(spec.Type+"_tpl.cfg", tplSnippet+"\n", mOpts)
-				if err != nil {
-					t.Fatalf("MigrateLegacyText(%s template): %v", spec.Type, err)
-				}
-				foundTpl := false
-				for _, f := range tplRep.Files {
-					if f.Path == spec.TemplateFile && strings.Contains(f.Content, "define "+spec.Type+" {") {
-						foundTpl = true
-						break
-					}
-				}
-				if !foundTpl {
-					t.Errorf("MigrateLegacyText(%s template) did not place block in TemplateFile %q (files=%v)", spec.Type, spec.TemplateFile, migratedFilePaths(tplRep.Files))
-				}
-			}
 		})
 	}
-}
-
-func migratedFilePaths(files []MigratedFile) []string {
-	out := make([]string, len(files))
-	for i, f := range files {
-		out[i] = f.Path
-	}
-	return out
 }

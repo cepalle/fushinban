@@ -133,10 +133,10 @@ func (s *Server) writeBadGatewayError(w http.ResponseWriter, r *http.Request, ms
 }
 
 func (s *Server) audit(ctx context.Context, actor, action, target string, details json.RawMessage) {
-	if s.store == nil {
+	if s.historyStore == nil {
 		return
 	}
-	if err := s.store.AppendAudit(ctx, actor, action, target, details); err != nil {
+	if err := s.historyStore.AppendAudit(ctx, actor, action, target, details); err != nil {
 		s.logger.Warn("audit log append failed",
 			"request_id", RequestIDFromContext(ctx),
 			"actor", actor,

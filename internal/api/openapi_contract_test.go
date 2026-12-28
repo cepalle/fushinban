@@ -18,6 +18,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/shinken-go/internal/migration"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 )
@@ -331,9 +332,9 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 	assertSchemaMatchesStruct("ReloadResponse", rpc.ReloadResponse{})
 	assertSchemaMatchesStruct("PassiveCheckRequest", rpc.PassiveCheckRequest{})
 	assertSchemaMatchesStruct("LivestatusResult", livestatus.Result{})
-	assertSchemaMatchesStruct("MigrationReport", config.MigrationReport{})
-	assertSchemaMatchesStruct("MigrationItem", config.MigrationItem{})
-	assertSchemaMatchesStruct("MigratedFile", config.MigratedFile{})
+	assertSchemaMatchesStruct("MigrationReport", migration.MigrationReport{})
+	assertSchemaMatchesStruct("MigrationItem", migration.MigrationItem{})
+	assertSchemaMatchesStruct("MigratedFile", migration.MigratedFile{})
 	assertSchemaMatchesStruct("Realm", domain.Realm{})
 	assertSchemaMatchesStruct("DaemonInfo", domain.DaemonInfo{})
 	assertSchemaMatchesStruct("DaemonStats", domain.DaemonStats{})

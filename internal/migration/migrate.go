@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-package config
+package migration
 
 import (
 	"fmt"
@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/macro"
 )
 
@@ -47,22 +48,22 @@ type MigratedFile struct {
 
 // MigrationReport summarizes an automated legacy Shinken/Nagios migration run.
 type MigrationReport struct {
-	SourceFormat   string           `json:"source_format"` // "shinken-2.x" | "nagios" | "shinken-go"
-	IntervalLength int              `json:"interval_length"`
-	FilesRead      int              `json:"files_read"`
-	BlocksRead     int              `json:"blocks_read"`
-	Conversions    []MigrationItem  `json:"conversions"`
-	Warnings       []MigrationItem  `json:"warnings"`
-	Files          []MigratedFile   `json:"files"`
-	CombinedCfg    string           `json:"combined_cfg"`
-	Validation     ValidationResult `json:"validation"`
-	ObjectCounts   map[string]int   `json:"object_counts"`
+	SourceFormat   string                  `json:"source_format"` // "shinken-2.x" | "nagios" | "shinken-go"
+	IntervalLength int                     `json:"interval_length"`
+	FilesRead      int                     `json:"files_read"`
+	BlocksRead     int                     `json:"blocks_read"`
+	Conversions    []MigrationItem         `json:"conversions"`
+	Warnings       []MigrationItem         `json:"warnings"`
+	Files          []MigratedFile          `json:"files"`
+	CombinedCfg    string                  `json:"combined_cfg"`
+	Validation     config.ValidationResult `json:"validation"`
+	ObjectCounts   map[string]int          `json:"object_counts"`
 }
 
 // MigrateLegacyDirectory loads a legacy Shinken 2.x / Nagios 3/4 directory and
 // produces canonical Shinken-Go .cfg files plus a structured migration report.
 func MigrateLegacyDirectory(dir string, opts MigrateOptions) (*MigrationReport, error) {
-	raw, err := LoadRawDirectory(dir)
+	raw, err := config.LoadRawDirectory(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -74,7 +75,7 @@ func MigrateLegacyText(filename, content string, opts MigrateOptions) (*Migratio
 	if strings.TrimSpace(filename) == "" {
 		filename = "legacy.cfg"
 	}
-	raw, err := ParseText(filename, content)
+	raw, err := config.ParseText(filename, content)
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +87,7 @@ func MigrateLegacyFiles(files map[string]string, opts MigrateOptions) (*Migratio
 	if len(files) == 0 {
 		return nil, fmt.Errorf("at least one .cfg file is required")
 	}
-	raw, err := ParseFiles(files)
+	raw, err := config.ParseFiles(files)
 	if err != nil {
 		return nil, err
 	}
@@ -94,32 +95,32 @@ func MigrateLegacyFiles(files map[string]string, opts MigrateOptions) (*Migratio
 }
 
 // WriteMigratedDirectory writes all generated canonical .cfg files from report into outDir
-// and verifies the written directory via LoadDirectory.
-func WriteMigratedDirectory(outDir string, report *MigrationReport) (ValidationResult, error) {
+// and verifies the written directory via config.LoadDirectory.
+func WriteMigratedDirectory(outDir string, report *MigrationReport) (config.ValidationResult, error) {
 	if report == nil || len(report.Files) == 0 {
-		return ValidationResult{}, fmt.Errorf("migration report contains no output files")
+		return config.ValidationResult{}, fmt.Errorf("migration report contains no output files")
 	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return ValidationResult{}, fmt.Errorf("create output directory %s: %w", outDir, err)
+		return config.ValidationResult{}, fmt.Errorf("create output directory %s: %w", outDir, err)
 	}
 	for _, f := range report.Files {
 		target := filepath.Join(outDir, filepath.FromSlash(f.Path))
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return ValidationResult{}, fmt.Errorf("create directory for %s: %w", f.Path, err)
+			return config.ValidationResult{}, fmt.Errorf("create directory for %s: %w", f.Path, err)
 		}
 		if err := os.WriteFile(target, []byte(f.Content), 0o600); err != nil {
-			return ValidationResult{}, fmt.Errorf("write %s: %w", f.Path, err)
+			return config.ValidationResult{}, fmt.Errorf("write %s: %w", f.Path, err)
 		}
 	}
 	// Ensure empty packs/ directory exists so cfg_dir=packs loads cleanly.
 	if err := os.MkdirAll(filepath.Join(outDir, "packs"), 0o755); err != nil {
-		return ValidationResult{}, fmt.Errorf("create packs directory: %w", err)
+		return config.ValidationResult{}, fmt.Errorf("create packs directory: %w", err)
 	}
-	_, val, err := LoadDirectory(outDir)
+	_, val, err := config.LoadDirectory(outDir)
 	return val, err
 }
 
-func migrateRaw(raw *RawConfig, opts MigrateOptions) *MigrationReport {
+func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 	if strings.TrimSpace(opts.TargetMode) == "" {
 		opts.TargetMode = "all-in-one"
 	}
@@ -345,21 +346,21 @@ define timeperiod {
 	for _, f := range outFiles {
 		valMap[f.Path] = f.Content
 	}
-	parsedOut, parseErr := ParseFiles(valMap)
+	parsedOut, parseErr := config.ParseFiles(valMap)
 	if parseErr != nil {
-		report.Validation = ValidationResult{
+		report.Validation = config.ValidationResult{
 			Valid:  false,
-			Errors: []ValidationIssue{{Severity: "error", Object: "migrator", Message: parseErr.Error()}},
+			Errors: []config.ValidationIssue{{Severity: "error", Object: "migrator", Message: parseErr.Error()}},
 		}
 	} else {
-		_, valRes, _ := Compile(parsedOut)
+		_, valRes, _ := config.Compile(parsedOut)
 		report.Validation = valRes
 		report.ObjectCounts = valRes.Counts
 	}
 	return report
 }
 
-func detectSourceFormat(raw *RawConfig) string {
+func detectSourceFormat(raw *config.RawConfig) string {
 	hasShinkenMarker := false
 	hasBuiltin := false
 	hasLegacyMarker := raw.IntervalLength > 1
@@ -415,7 +416,7 @@ func detectSourceFormat(raw *RawConfig) string {
 	return "nagios"
 }
 
-func handleLegacyModule(b *RawBlock, report *MigrationReport) {
+func handleLegacyModule(b *config.RawBlock, report *MigrationReport) {
 	name := defaultStr(getStr(b, "module_name"), "unnamed-module")
 	modType := strings.ToLower(defaultStr(getStr(b, "module_type"), name))
 	lowerName := strings.ToLower(name)
@@ -493,7 +494,7 @@ var legacyNoopDirectives = map[string]bool{
 }
 
 func renderNormalizedBlock(
-	b *RawBlock,
+	b *config.RawBlock,
 	intervalScale int,
 	opts MigrateOptions,
 	report *MigrationReport,
@@ -519,7 +520,7 @@ func renderNormalizedBlock(
 
 	orderedDirs := b.Ordered
 	if len(orderedDirs) == 0 && len(b.Directives) > 0 {
-		orderedDirs = make([]Directive, 0, len(b.Directives))
+		orderedDirs = make([]config.Directive, 0, len(b.Directives))
 		for _, d := range b.Directives {
 			orderedDirs = append(orderedDirs, d)
 		}
@@ -726,7 +727,7 @@ func scaleIntervalValue(val string, intervalScale int) string {
 	return fmt.Sprintf("%ds", totalSecs)
 }
 
-func blockLabel(b *RawBlock) string {
+func blockLabel(b *config.RawBlock) string {
 	for _, key := range []string{
 		"host_name", "service_description", "command_name", "contact_name",
 		"timeperiod_name", "hostgroup_name", "servicegroup_name", "contactgroup_name",
@@ -1053,4 +1054,36 @@ func formatCommandArgs(args []string) string {
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+func getStr(b *config.RawBlock, key string) string {
+	d, ok := b.Directives[key]
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(d.Value)
+}
+
+func defaultStr(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+
+func isTemplate(b *config.RawBlock) bool {
+	reg, ok := b.Directives["register"]
+	if !ok {
+		return false
+	}
+	v := strings.TrimSpace(reg.Value)
+	return v == "0" || strings.EqualFold(v, "false")
+}
+
+func copyMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }

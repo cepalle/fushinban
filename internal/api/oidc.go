@@ -66,6 +66,11 @@ type OIDCUserStore interface {
 	CreateOIDCUser(ctx context.Context, u store.User, issuer, subject string) (*store.User, error)
 }
 
+// AuditAppender is an optional store interface for recording OIDC login audit entries.
+type AuditAppender interface {
+	AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error
+}
+
 // OIDCConfig configures OpenID Connect / OAuth2 single sign-on.
 type OIDCConfig struct {
 	IssuerURL            string
@@ -246,7 +251,8 @@ type oidcAuthState struct {
 // using only the Go standard library and netguard SSRF protection.
 type OIDCProvider struct {
 	cfg          OIDCConfig
-	store        store.Store
+	store        store.AuthStore
+	audit        AuditAppender
 	auth         *AuthManager
 	logger       *slog.Logger
 	httpClient   *http.Client
@@ -267,11 +273,14 @@ type OIDCProvider struct {
 	states  map[string]oidcAuthState
 }
 
-// NewOIDCProvider constructs an OIDCProvider wired to the Shinken-Go store, AuthManager,
+// NewOIDCProvider constructs an OIDCProvider wired to the Shinken-Go AuthStore, AuthManager,
 // and an SSRF-safe netguard HTTP client by default.
-func NewOIDCProvider(cfg OIDCConfig, st store.Store, auth *AuthManager, logger *slog.Logger) *OIDCProvider {
+func NewOIDCProvider(cfg OIDCConfig, st store.AuthStore, auth *AuthManager, logger *slog.Logger) *OIDCProvider {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if isNilInterface(st) {
+		st = nil
 	}
 	norm := cfg.normalized()
 	client := norm.HTTPClient
@@ -286,9 +295,16 @@ func NewOIDCProvider(cfg OIDCConfig, st store.Store, auth *AuthManager, logger *
 			stateSt = ss
 		}
 	}
+	var auditSt AuditAppender
+	if st != nil {
+		if a, ok := st.(AuditAppender); ok {
+			auditSt = a
+		}
+	}
 	return &OIDCProvider{
 		cfg:          norm,
 		store:        st,
+		audit:        auditSt,
 		auth:         auth,
 		logger:       logger,
 		httpClient:   client,
@@ -553,13 +569,15 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if auditErr := p.store.AppendAudit(r.Context(), user.Username, "OIDC_LOGIN", user.Username, mustJSON(map[string]any{
-		"provider": p.cfg.DisplayName,
-		"role":     user.Role,
-		"groups":   nonNilSlice([]string(groups)),
-		"sub":      claims.Sub,
-	})); auditErr != nil {
-		p.logger.Warn("oidc audit log append failed", "request_id", RequestIDFromContext(r.Context()), "username", user.Username, "err", auditErr)
+	if p.audit != nil {
+		if auditErr := p.audit.AppendAudit(r.Context(), user.Username, "OIDC_LOGIN", user.Username, mustJSON(map[string]any{
+			"provider": p.cfg.DisplayName,
+			"role":     user.Role,
+			"groups":   nonNilSlice([]string(groups)),
+			"sub":      claims.Sub,
+		})); auditErr != nil {
+			p.logger.Warn("oidc audit log append failed", "request_id", RequestIDFromContext(r.Context()), "username", user.Username, "err", auditErr)
+		}
 	}
 
 	// Deliver session via HttpOnly cookie rather than URL fragment.
