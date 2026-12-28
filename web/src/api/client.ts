@@ -5,6 +5,10 @@ import type {
   AuditEntry,
   AuthUser,
   Comment,
+  ConfigObjectsResponse,
+  CreateUserRequest,
+  DiscoveryRun,
+  DiscoveryScanRequest,
   Downtime,
   HostStatus,
   ImpactGraphData,
@@ -17,6 +21,7 @@ import type {
   ServiceStatus,
   StateHistoryEntry,
   TopologySnapshot,
+  UpdateUserRequest,
   ValidationResult,
 } from './types';
 
@@ -89,6 +94,27 @@ export const api = {
       body: JSON.stringify({ username, password }),
     }),
   me: () => apiRequest<AuthUser>('/api/v1/auth/me'),
+  listUsers: () => apiRequest<AuthUser[]>('/api/v1/users'),
+  createUser: (payload: CreateUserRequest) =>
+    apiRequest<AuthUser>('/api/v1/users', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateUser: (id: number, payload: UpdateUserRequest) =>
+    apiRequest<AuthUser>(`/api/v1/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteUser: (id: number) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/users/${id}`, {
+      method: 'DELETE',
+    }),
+  runDiscovery: (payload: DiscoveryScanRequest) =>
+    apiRequest<DiscoveryRun>('/api/v1/discovery/scan', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listDiscoveryRuns: () => apiRequest<DiscoveryRun[]>('/api/v1/discovery/runs'),
   overview: () => apiRequest<OverviewStats>('/api/v1/overview'),
   hosts: (params = '') => apiRequest<HostStatus[]>(`/api/v1/hosts${params ? `?${params}` : ''}`),
   hostDetail: (name: string) =>
@@ -124,7 +150,7 @@ export const api = {
   },
   topology: () => apiRequest<TopologySnapshot>('/api/v1/topology'),
   impactGraph: () => apiRequest<ImpactGraphData>('/api/v1/impact-graph'),
-  configObjects: () => apiRequest<Record<string, unknown>>('/api/v1/config'),
+  configObjects: () => apiRequest<ConfigObjectsResponse>('/api/v1/config'),
   validateConfig: (content: string, filename = 'sandbox.cfg') =>
     apiRequest<ValidationResult>('/api/v1/config/validate', {
       method: 'POST',

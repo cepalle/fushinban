@@ -8,6 +8,48 @@ export interface AuthUser {
   username: string;
   role: UserRole;
   display_name: string;
+  created_at?: string;
+}
+
+export interface CreateUserRequest {
+  username: string;
+  password: string;
+  role: UserRole;
+  display_name: string;
+}
+
+export interface UpdateUserRequest {
+  role: UserRole;
+  display_name: string;
+  password?: string;
+}
+
+export interface DiscoveryHostResult {
+  address: string;
+  hostname: string;
+  open_ports: number[];
+  http_title?: string;
+  matched_rules?: string[];
+  host_template?: string;
+  suggested_groups?: string[];
+  suggested_services?: string[];
+}
+
+export interface DiscoveryRun {
+  id: string;
+  targets: string;
+  ports: number[];
+  triggered_by: string;
+  started_at: string;
+  completed_at: string;
+  hosts_found: number;
+  results: DiscoveryHostResult[];
+  generated_cfg: string;
+}
+
+export interface DiscoveryScanRequest {
+  targets: string;
+  ports?: number[];
 }
 
 export interface PerfMetric {
@@ -55,6 +97,9 @@ export interface HostStatus {
   source_problems?: string[];
   impacts?: string[];
   check_command?: string;
+  event_handler?: string;
+  event_handler_enabled?: boolean;
+  active_modulations?: string[];
   scheduler_name?: string;
   custom_vars?: Record<string, string>;
   updated_at: string;
@@ -96,6 +141,9 @@ export interface ServiceStatus {
   bp_rule?: string;
   bp_explanation?: string;
   check_command?: string;
+  event_handler?: string;
+  event_handler_enabled?: boolean;
+  active_modulations?: string[];
   scheduler_name?: string;
   custom_vars?: Record<string, string>;
   updated_at: string;
@@ -215,6 +263,7 @@ export interface Downtime {
   end_time: string;
   active: boolean;
   cancelled: boolean;
+  created_at?: string;
 }
 
 export interface Acknowledgement {
@@ -223,7 +272,10 @@ export interface Acknowledgement {
   comment: string;
   sticky: boolean;
   persistent: boolean;
+  notify?: boolean;
+  active?: boolean;
   created_at: string;
+  expires_at?: string;
 }
 
 export interface Comment {
@@ -289,6 +341,201 @@ export interface StreamEvent {
   source: string;
   timestamp: string;
   data: Record<string, unknown>;
+}
+
+export interface ConfigTimeRange {
+  start_min: number;
+  end_min: number;
+}
+
+export interface ConfigDateException {
+  kind: string;
+  year?: number;
+  month?: number;
+  day?: number;
+  weekday?: number;
+  nth?: number;
+  ranges?: ConfigTimeRange[];
+  raw?: string;
+}
+
+export interface ConfigTimePeriod {
+  name: string;
+  alias?: string;
+  weekdays?: Record<string, ConfigTimeRange[]>;
+  exceptions?: ConfigDateException[];
+  exclude?: string[];
+}
+
+export interface ConfigCommand {
+  name: string;
+  command_line: string;
+}
+
+export interface ConfigContact {
+  name: string;
+  alias?: string;
+  email?: string;
+  host_notification_period?: string;
+  service_notification_period?: string;
+  host_notification_options?: string[];
+  service_notification_options?: string[];
+  host_notification_commands?: string[];
+  service_notification_commands?: string[];
+  host_notifications_enabled?: boolean;
+  service_notifications_enabled?: boolean;
+  contact_groups?: string[];
+  custom_vars?: Record<string, string>;
+}
+
+export interface ConfigHost {
+  name: string;
+  alias?: string;
+  address: string;
+  parents?: string[];
+  host_groups?: string[];
+  check_command?: string;
+  check_period?: string;
+  check_interval?: number;
+  retry_interval?: number;
+  max_check_attempts?: number;
+  active_checks_enabled?: boolean;
+  passive_checks_enabled?: boolean;
+  notifications_enabled?: boolean;
+  notification_period?: string;
+  contacts?: string[];
+  contact_groups?: string[];
+  business_impact?: number;
+  realm?: string;
+  event_handler?: string;
+  event_handler_enabled?: boolean;
+  check_modulations?: string[];
+  result_modulations?: string[];
+  business_impact_modulations?: string[];
+  macro_modulations?: string[];
+  custom_vars?: Record<string, string>;
+}
+
+export interface ConfigService {
+  host_name: string;
+  description: string;
+  display_name?: string;
+  service_groups?: string[];
+  check_command?: string;
+  bp_rule?: string;
+  check_period?: string;
+  check_interval?: number;
+  retry_interval?: number;
+  max_check_attempts?: number;
+  active_checks_enabled?: boolean;
+  passive_checks_enabled?: boolean;
+  notifications_enabled?: boolean;
+  notification_period?: string;
+  contacts?: string[];
+  contact_groups?: string[];
+  business_impact?: number;
+  realm?: string;
+  event_handler?: string;
+  event_handler_enabled?: boolean;
+  check_modulations?: string[];
+  result_modulations?: string[];
+  business_impact_modulations?: string[];
+  macro_modulations?: string[];
+  custom_vars?: Record<string, string>;
+}
+
+export interface ConfigRealm {
+  name: string;
+  default: boolean;
+  realm_members?: string[];
+}
+
+export interface ConfigHostDependency {
+  host_name: string;
+  dependent_host_name: string;
+  execution_failure_criteria?: string[];
+  notification_failure_criteria?: string[];
+  dependency_period?: string;
+  inherits_parent?: boolean;
+}
+
+export interface ConfigServiceDependency {
+  host_name: string;
+  service_description: string;
+  dependent_host_name: string;
+  dependent_service_description: string;
+  execution_failure_criteria?: string[];
+  notification_failure_criteria?: string[];
+  dependency_period?: string;
+  inherits_parent?: boolean;
+}
+
+export interface ConfigServiceEscalation {
+  host_name: string;
+  service_description: string;
+  first_notification: number;
+  last_notification: number;
+  notification_interval?: number;
+  escalation_period?: string;
+  escalation_options?: string[];
+  contacts?: string[];
+  contact_groups?: string[];
+}
+
+export interface CheckModulation {
+  name: string;
+  check_command: string;
+  check_period: string;
+}
+
+export interface ResultModulation {
+  name: string;
+  exit_codes_match: number[];
+  exit_code_modulation: number;
+  modulation_period: string;
+}
+
+export interface BusinessImpactModulation {
+  name: string;
+  business_impact: number;
+  modulation_period: string;
+}
+
+export interface MacroModulation {
+  name: string;
+  modulation_period: string;
+  macros: Record<string, string>;
+}
+
+export interface DiscoveryRule {
+  name: string;
+  matches_ports?: number[];
+  matches_banner?: string;
+  host_template?: string;
+  add_host_groups?: string[];
+  add_services?: string[];
+  realm?: string;
+}
+
+export interface ConfigObjectsResponse {
+  hash: string;
+  source: string;
+  loaded_at: string;
+  counts?: Record<string, number>;
+  hosts?: ConfigHost[];
+  services?: ConfigService[];
+  commands?: ConfigCommand[];
+  contacts?: ConfigContact[];
+  time_periods?: ConfigTimePeriod[];
+  realms?: ConfigRealm[];
+  host_dependencies?: ConfigHostDependency[];
+  service_dependencies?: ConfigServiceDependency[];
+  service_escalations?: ConfigServiceEscalation[];
+  check_modulations?: CheckModulation[];
+  result_modulations?: ResultModulation[];
+  business_impact_modulations?: BusinessImpactModulation[];
+  macro_modulations?: MacroModulation[];
+  discovery_rules?: DiscoveryRule[];
 }
 
 export function hostStateName(state: number): string {

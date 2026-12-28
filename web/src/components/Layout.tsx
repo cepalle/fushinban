@@ -13,9 +13,11 @@ import {
   LogOut,
   Moon,
   Network,
+  Radar,
   Server,
   Sun,
   Terminal,
+  Users,
 } from 'lucide-react';
 import type { AuthUser, StreamEvent } from '../api/types';
 import { clearAuth } from '../api/client';
@@ -34,6 +36,7 @@ const navItems = [
   { to: '/hosts', label: 'Hosts', icon: Server },
   { to: '/services', label: 'Services', icon: Activity },
   { to: '/topology', label: 'Topology & Graph', icon: Network },
+  { to: '/discovery', label: 'Discovery', icon: Radar },
   { to: '/history', label: 'History & Audit', icon: History },
   { to: '/config', label: 'Config & Validator', icon: FileCode2 },
   { to: '/livestatus', label: 'Livestatus', icon: Terminal },
@@ -67,7 +70,10 @@ export const Layout: React.FC<Props> = ({ user, streamStatus, onLogout }) => {
         </div>
 
         <nav className="flex-1 space-y-1 p-3 overflow-y-auto">
-          {navItems.map(({ to, label, icon: Icon, end }) => (
+          {[
+            ...navItems,
+            ...(user.role === 'admin' ? [{ to: '/users', label: 'Users & RBAC', icon: Users, end: false }] : []),
+          ].map(({ to, label, icon: Icon, end }) => (
             <NavLink
               key={to}
               to={to}

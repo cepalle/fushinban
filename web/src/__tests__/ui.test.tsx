@@ -1,26 +1,49 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { PerfdataChart } from '../components/PerfdataChart';
+import { LivestatusPage } from '../pages/LivestatusPage';
+import { ApiError, api, apiRequest, clearAuth, getStoredToken, getStoredUser, saveAuth } from '../api/client';
 import { hostStateName, serviceStateName } from '../api/types';
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  clearAuth();
+});
 
 describe('StateBadge & monitoring primitives', () => {
   it('renders state names, soft/hard pills, and root-cause tags', () => {
     render(
       <div>
+        <StateBadge state={hostStateName(0)} />
         <StateBadge state={hostStateName(1)} />
+        <StateBadge state={hostStateName(2)} />
+        <StateBadge state={hostStateName(3)} />
+        <StateBadge state={serviceStateName(0)} />
+        <StateBadge state={serviceStateName(1)} />
         <StateBadge state={serviceStateName(2)} />
+        <StateBadge state={serviceStateName(3)} />
         <StateTypePill stateType={0} />
+        <StateTypePill stateType={1} />
         <ImpactTag isProblem isBP />
+        <ImpactTag isImpact />
         <BusinessImpactBar value={5} base={3} />
       </div>,
     );
+    expect(screen.getByText('UP')).toBeInTheDocument();
     expect(screen.getByText('DOWN')).toBeInTheDocument();
+    expect(screen.getByText('UNREACHABLE')).toBeInTheDocument();
+    expect(screen.getByText('PENDING')).toBeInTheDocument();
+    expect(screen.getByText('OK')).toBeInTheDocument();
+    expect(screen.getByText('WARNING')).toBeInTheDocument();
     expect(screen.getByText('CRITICAL')).toBeInTheDocument();
+    expect(screen.getByText('UNKNOWN')).toBeInTheDocument();
     expect(screen.getByText('SOFT')).toBeInTheDocument();
+    expect(screen.getByText('HARD')).toBeInTheDocument();
     expect(screen.getByText('ROOT CAUSE')).toBeInTheDocument();
+    expect(screen.getByText('IMPACT')).toBeInTheDocument();
     expect(screen.getByText('BP RULE')).toBeInTheDocument();
     expect(screen.getByText('5↑')).toBeInTheDocument();
   });
@@ -43,5 +66,136 @@ describe('StateBadge & monitoring primitives', () => {
   it('shows waiting message when perfdata points are empty', () => {
     render(<PerfdataChart metric="load_1m" points={[]} />);
     expect(screen.getByText(/Waiting for perfdata samples/i)).toBeInTheDocument();
+  });
+});
+
+describe('LivestatusPage', () => {
+  it('executes preset queries, renders table & JSON views, and surfaces errors', async () => {
+    const spy = vi.spyOn(api, 'livestatus').mockResolvedValueOnce({
+      columns: ['name', 'state_name', 'output'],
+      rows: [['core-router-01', 'DOWN', 'PING CRITICAL']],
+      count: 1,
+      duration_ms: 1.42,
+    });
+
+    render(<LivestatusPage />);
+    fireEvent.click(screen.getByRole('button', { name: 'Execute Query' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('core-router-01')).toBeInTheDocument();
+    });
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/1 row\(s\) in 1\.42ms/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'JSON view' }));
+    expect(screen.getByText(/"core-router-01"/)).toBeInTheDocument();
+
+    spy.mockRejectedValueOnce(new ApiError(400, 'invalid livestatus syntax'));
+    fireEvent.click(screen.getByRole('button', { name: 'Cluster Status' }));
+    await waitFor(() => {
+      expect(screen.getByText('invalid livestatus syntax')).toBeInTheDocument();
+    });
+  });
+});
+
+describe('api client & error handling', () => {
+  it('attaches bearer token, parses RFC 7807 detail errors, and clears auth on 401', async () => {
+    saveAuth('tok-123', { id: 1, username: 'admin', role: 'admin', display_name: 'Admin' });
+    expect(getStoredToken()).toBe('tok-123');
+    expect(getStoredUser()?.username).toBe('admin');
+
+    const unauthEvents: Event[] = [];
+    const listener = (e: Event) => unauthEvents.push(e);
+    window.addEventListener('shinken:unauthorized', listener);
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ detail: 'token expired' }), {
+        status: 401,
+        statusText: 'Unauthorized',
+        headers: { 'Content-Type': 'application/problem+json' },
+      }),
+    );
+
+    await expect(apiRequest('/api/v1/hosts')).rejects.toMatchObject({
+      status: 401,
+      message: 'token expired',
+    });
+
+    const [calledPath, calledInit] = fetchMock.mock.calls[0];
+    expect(calledPath).toBe('/api/v1/hosts');
+    expect((calledInit?.headers as Headers).get('Authorization')).toBe('Bearer tok-123');
+    expect(getStoredToken()).toBeNull();
+    expect(unauthEvents).toHaveLength(1);
+
+    window.removeEventListener('shinken:unauthorized', listener);
+  });
+
+  it('falls back to statusText when error body is non-JSON and supports v2 endpoints', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+    fetchMock.mockResolvedValueOnce(new Response('gateway error', { status: 502, statusText: 'Bad Gateway' }));
+
+    await expect(api.listUsers()).rejects.toThrowError(ApiError);
+    fetchMock.mockResolvedValueOnce(new Response('gateway error', { status: 502, statusText: 'Bad Gateway' }));
+    await expect(api.listUsers()).rejects.toMatchObject({ status: 502, message: 'Bad Gateway' });
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 2, username: 'ops', role: 'operator', display_name: 'Ops' }), { status: 201 }),
+    );
+    const created = await api.createUser({ username: 'ops', password: 'secret', role: 'operator', display_name: 'Ops' });
+    expect(created.username).toBe('ops');
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/users');
+    expect(fetchMock.mock.calls[2][1]?.method).toBe('POST');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 2, username: 'ops', role: 'admin', display_name: 'Ops Admin' }), { status: 200 }),
+    );
+    await api.updateUser(2, { role: 'admin', display_name: 'Ops Admin' });
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/users/2');
+    expect(fetchMock.mock.calls[3][1]?.method).toBe('PUT');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await api.deleteUser(2);
+    expect(fetchMock.mock.calls[4][0]).toBe('/api/v1/users/2');
+    expect(fetchMock.mock.calls[4][1]?.method).toBe('DELETE');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          id: 'run-1',
+          targets: '127.0.0.1',
+          ports: [80, 8090],
+          triggered_by: 'admin',
+          started_at: '2026-12-28T10:00:00Z',
+          completed_at: '2026-12-28T10:00:01Z',
+          hosts_found: 1,
+          results: [],
+          generated_cfg: '',
+        }),
+        { status: 200 },
+      ),
+    );
+    const run = await api.runDiscovery({ targets: '127.0.0.1', ports: [80, 8090] });
+    expect(run.id).toBe('run-1');
+    expect(fetchMock.mock.calls[5][0]).toBe('/api/v1/discovery/scan');
+    expect(fetchMock.mock.calls[5][1]?.method).toBe('POST');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([run]), { status: 200 }));
+    const runs = await api.listDiscoveryRuns();
+    expect(runs).toHaveLength(1);
+    expect(fetchMock.mock.calls[6][0]).toBe('/api/v1/discovery/runs');
+
+    // Login 401 should surface error without dispatching global unauthorized event
+    saveAuth('keep-me', { id: 1, username: 'admin', role: 'admin', display_name: 'Admin' });
+    const unauthEvents: Event[] = [];
+    const listener = (e: Event) => unauthEvents.push(e);
+    window.addEventListener('shinken:unauthorized', listener);
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: 'invalid credentials' }), { status: 401, statusText: 'Unauthorized' }),
+    );
+    await expect(api.login('admin', 'wrong')).rejects.toMatchObject({ status: 401, message: 'invalid credentials' });
+    expect(getStoredToken()).toBe('keep-me');
+    expect(unauthEvents).toHaveLength(0);
+    window.removeEventListener('shinken:unauthorized', listener);
   });
 });
