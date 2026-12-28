@@ -151,6 +151,9 @@ export function patchCacheFromStreamEvent(
         if (svcDesc) {
           keys.push(['service', hostName, svcDesc]);
         }
+      } else {
+        // BrokCommentDelete carries only comment ID; refresh any mounted detail view.
+        keys.push(['host'], ['service']);
       }
       return keys;
     }

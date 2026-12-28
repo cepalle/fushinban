@@ -236,6 +236,8 @@ export const api = {
       method: 'POST',
     }),
   oidcConfig: () => apiRequest<OIDCConfigResponse>('/api/v1/auth/oidc/config'),
+  session: () =>
+    apiRequest<{ authenticated: boolean; user: AuthUser | null }>('/api/v1/auth/session'),
   me: () => apiRequest<AuthUser>('/api/v1/auth/me'),
   createStreamTicket: () =>
     apiRequest<StreamTicketResponse>('/api/v1/stream/ticket', {

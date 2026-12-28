@@ -964,6 +964,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		Workers:              *workers,
 		AllowExternalPlugins: *allowExt,
 		AllowedPluginDir:     *pluginDir,
+		AllowLoopbackProbes:  apiCfg.DevMode,
 		SuppressImpactAlerts: true,
 		Store:                st,
 		Logger:               logger,

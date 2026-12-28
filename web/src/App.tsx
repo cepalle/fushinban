@@ -205,13 +205,19 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    // Restore HttpOnly cookie session cleanly via GET /api/v1/auth/me on boot/reload.
+    // Restore HttpOnly cookie session cleanly via GET /api/v1/auth/session on boot/reload
+    // without triggering browser 401 console errors on unauthenticated /login visits.
     void api
-      .me()
-      .then((me) => {
+      .session()
+      .then((res) => {
         if (cancelled) return;
-        setSession(me);
-        setUser(me);
+        if (res.authenticated && res.user) {
+          setSession(res.user);
+          setUser(res.user);
+        } else {
+          clearSession();
+          setUser(null);
+        }
       })
       .catch(() => {
         if (cancelled) return;

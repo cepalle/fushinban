@@ -16,9 +16,10 @@ import (
 
 // MigrateOptions controls automatic legacy Shinken 2.x / Nagios 3/4 conversion.
 type MigrateOptions struct {
-	ConvertPlugins    bool   // Rewrite known Nagios plugins to pure-Go builtin:// equivalents.
-	IncludeSatellites bool   // Preserve arbiter/scheduler/poller/reactionner/broker/receiver blocks.
-	TargetMode        string // "all-in-one" (default) or "cluster".
+	ConvertPlugins        bool   // Rewrite known Nagios plugins to pure-Go builtin:// equivalents.
+	IncludeSatellites     bool   // Preserve arbiter/scheduler/poller/reactionner/broker/receiver blocks.
+	SkipDefaultTimePeriod bool   // Do not synthesize a default 24x7 timeperiod (e.g. when importing into a live Arbiter).
+	TargetMode            string // "all-in-one" (default) or "cluster".
 }
 
 // DefaultMigrateOptions returns recommended defaults for migrating legacy configs.
@@ -250,7 +251,7 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 		}
 	}
 
-	if !has24x7 && len(buckets["timeperiods.cfg"]) == 0 && (len(buckets["hosts.cfg"]) > 0 || len(buckets["services.cfg"]) > 0) {
+	if !has24x7 && !opts.SkipDefaultTimePeriod && len(buckets["timeperiods.cfg"]) == 0 && (len(buckets["hosts.cfg"]) > 0 || len(buckets["services.cfg"]) > 0) {
 		buckets["timeperiods.cfg"] = append(buckets["timeperiods.cfg"], strings.TrimSpace(`
 define timeperiod {
     timeperiod_name 24x7

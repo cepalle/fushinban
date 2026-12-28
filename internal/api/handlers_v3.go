@@ -600,9 +600,10 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		targetMode = "all-in-one"
 	}
 	opts := migration.MigrateOptions{
-		ConvertPlugins:    convertPlugins,
-		IncludeSatellites: targetMode == "cluster",
-		TargetMode:        targetMode,
+		ConvertPlugins:        convertPlugins,
+		IncludeSatellites:     targetMode == "cluster",
+		SkipDefaultTimePeriod: req.Apply,
+		TargetMode:            targetMode,
 	}
 
 	var (

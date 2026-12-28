@@ -523,6 +523,35 @@ func (s *Server) handleCreateStreamTicket(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// handleAuthSession returns the current session status without emitting HTTP 401
+// on unauthenticated visits, keeping browser console logs clean on /login and logout.
+func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	tok, _ := extractAuthToken(r)
+	if tok == "" {
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "user": nil})
+		return
+	}
+	claims, err := s.auth.VerifyToken(tok)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "user": nil})
+		return
+	}
+	if err := s.verifyTokenVersion(r.Context(), claims); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "user": nil})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
+		"user": map[string]any{
+			"id":           claims.Sub,
+			"username":     claims.Username,
+			"role":         claims.Role,
+			"display_name": claims.DisplayName,
+		},
+	})
+}
+
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	claims := currentClaims(r)
 	writeJSON(w, http.StatusOK, map[string]any{

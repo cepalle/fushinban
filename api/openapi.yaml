@@ -301,6 +301,29 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/auth/session:
+    get:
+      tags:
+        - Auth
+      summary: Check current authentication session status (never returns 401)
+      operationId: getAuthSession
+      security: []
+      responses:
+        "200":
+          description: Session status with optional authenticated user summary
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authenticated]
+                properties:
+                  authenticated:
+                    type: boolean
+                  user:
+                    oneOf:
+                      - $ref: "#/components/schemas/UserSummary"
+                      - type: "null"
+
   /api/v1/auth/me:
     get:
       tags:

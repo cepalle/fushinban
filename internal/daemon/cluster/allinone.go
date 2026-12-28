@@ -21,6 +21,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -44,6 +45,7 @@ type AllInOneOptions struct {
 	Workers              int
 	AllowExternalPlugins bool
 	AllowedPluginDir     string
+	AllowLoopbackProbes  bool
 	SuppressImpactAlerts bool
 	Store                store.Store
 	Logger               *slog.Logger
@@ -189,6 +191,11 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	runnerOpts := []plugins.Option{plugins.WithAllowExternal(opts.AllowExternalPlugins)}
 	if opts.AllowedPluginDir != "" {
 		runnerOpts = append(runnerOpts, plugins.WithAllowedPluginDir(opts.AllowedPluginDir))
+	}
+	if opts.AllowLoopbackProbes {
+		p := netguard.MonitoringPolicy()
+		p.AllowLoopback = true
+		runnerOpts = append(runnerOpts, plugins.WithNetPolicy(p))
 	}
 	notifierOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(opts.AllowExternalPlugins)}
 	if opts.AllowedPluginDir != "" {
