@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+FROM golang:1.26-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/shinken ./cmd/shinken
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates tzdata && adduser -D -H -s /sbin/nologin shinken
+WORKDIR /app
+COPY --from=builder /out/shinken /app/shinken
+COPY configs /app/configs
+USER shinken
+EXPOSE 8090 7768 7769 7770 7771 7772 7773
+ENTRYPOINT ["/app/shinken"]
+CMD ["all-in-one", "--config-dir", "/app/configs/demo", "--api-addr", ":8090"]

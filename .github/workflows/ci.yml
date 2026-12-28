@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: shinken
+          POSTGRES_PASSWORD: shinken
+          POSTGRES_DB: shinken
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U shinken -d shinken"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: Check formatting
+        run: test -z "$(gofmt -s -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Validate configs
+        run: |
+          go run ./cmd/shinken check-config --config-dir ./configs/demo
+          go run ./cmd/shinken check-config --config-dir ./configs/cluster
+      - name: Run tests with race detector
+        env:
+          SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
+        run: go test -race -count=1 ./...
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm test -- --run
+      - run: npm run build
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build backend image
+        run: docker build -t shinken-go:ci -f Dockerfile .
+      - name: Build frontend image
+        run: docker build -t shinken-go-web:ci -f Dockerfile.web .
