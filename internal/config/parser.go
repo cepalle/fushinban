@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 // Directive holds a single key-value entry with source location metadata.
@@ -152,7 +154,7 @@ func loadMainFile(path string, rc *RawConfig, visited map[string]bool) error {
 
 	baseDir := filepath.Dir(abs)
 	var includes []string
-	if err := parseContent(abs, string(data), rc, func(k, v string) {
+	if err := parseContent(abs, textenc.DecodeBytes(data), rc, func(k, v string) {
 		recordGlobalSetting(rc, k, v)
 		switch strings.ToLower(k) {
 		case "cfg_file", "cfg_dir", "resource_file":
@@ -201,7 +203,7 @@ func loadResourceFile(path string, rc *RawConfig, visited map[string]bool) error
 		return fmt.Errorf("read resource file %s: %w", abs, err)
 	}
 	rc.Files = append(rc.Files, abs)
-	return parseContent(abs, string(data), rc, nil)
+	return parseContent(abs, textenc.DecodeBytes(data), rc, nil)
 }
 
 func loadDirRecursive(dir string, rc *RawConfig, visited map[string]bool) error {
@@ -241,11 +243,11 @@ func loadObjectFile(path string, rc *RawConfig, visited map[string]bool) error {
 		return fmt.Errorf("read %s: %w", abs, err)
 	}
 	rc.Files = append(rc.Files, abs)
-	return parseContent(abs, string(data), rc, nil)
+	return parseContent(abs, textenc.DecodeBytes(data), rc, nil)
 }
 
 func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
-	content = strings.TrimPrefix(content, "\uFEFF")
+	content = textenc.SanitizeUTF8(content)
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	rawLines := strings.Split(content, "\n")
 

@@ -46,6 +46,24 @@ jobs:
           SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
         run: go test -race -count=1 ./...
 
+  backend-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: Vet on Windows
+        run: go vet ./...
+      - name: Validate configs & packs on Windows
+        run: |
+          go run ./cmd/shinken check-config --config-dir ./configs/demo
+          go run ./cmd/shinken check-config --config-dir ./configs/cluster
+          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
+          go run ./cmd/shinken packs list
+      - name: Run tests with race detector on Windows
+        run: go test -race -count=1 ./...
+
   frontend:
     runs-on: ubuntu-latest
     defaults:

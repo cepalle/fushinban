@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -137,9 +138,14 @@ func flattenBlock(b *RawBlock, pool map[string]*RawBlock, visiting map[*RawBlock
 		}
 	}
 
+	keys := make([]string, 0, len(out))
+	for k := range out {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	ordered := make([]Directive, 0, len(out))
-	for _, d := range out {
-		ordered = append(ordered, d)
+	for _, k := range keys {
+		ordered = append(ordered, out[k])
 	}
 	return &RawBlock{
 		Type:               b.Type,

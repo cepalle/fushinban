@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 func registerBuiltins(r *HybridRunner) {
@@ -93,11 +95,12 @@ func checkHTTP(ctx context.Context, args []string) (int, string) {
 		return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", err)
 	}
 
+	decodedBody := textenc.DecodeHTTPBody(body, resp.Header.Get("Content-Type"))
 	perf := fmt.Sprintf("time=%.2fms;%.0f;%.0f;0 size=%dB;;;", elapsedMs, *warnSec*1000, *critSec*1000, len(body))
 	if resp.StatusCode != *expected {
 		return 2, fmt.Sprintf("HTTP CRITICAL - %d (expected %d) in %.1fms | %s", resp.StatusCode, *expected, elapsedMs, perf)
 	}
-	if *substring != "" && !strings.Contains(string(body), *substring) {
+	if *substring != "" && !strings.Contains(decodedBody, *substring) {
 		return 2, fmt.Sprintf("HTTP CRITICAL - substring %q not found | %s", *substring, perf)
 	}
 	elapsedSec := elapsed.Seconds()

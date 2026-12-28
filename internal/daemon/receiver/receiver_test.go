@@ -5,6 +5,7 @@ package receiver
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/nsca"
@@ -359,9 +361,29 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 		t.Fatalf("expected 400 for malformed /command/raw, got %d", resp.StatusCode)
 	}
 
-	// 5. CommandFile watcher picks up Nagios external command and forwards it.
-	if err := os.WriteFile(cmdFile, []byte("[1700000003] DISABLE_HOST_NOTIFICATIONS;host-b\n"), 0o600); err != nil {
+	// 5. CommandFile watcher picks up Nagios external command (including UTF-16LE BOM + CRLF from Windows PowerShell) and forwards it.
+	u16Cmd := utf16.Encode([]rune("[1700000003] DISABLE_HOST_NOTIFICATIONS;host-b\r\n"))
+	utf16Buf := []byte{0xFF, 0xFE}
+	for _, r := range u16Cmd {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], r)
+		utf16Buf = append(utf16Buf, b[:]...)
+	}
+	if err := os.WriteFile(cmdFile, utf16Buf, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	// 6. POST /command/raw with Windows-1252 body (accented French comment).
+	win1252Cmd := []byte{'[', '1', '7', '0', '0', '0', '0', '0', '0', '0', '4', ']', ' ', 'A', 'D', 'D', '_', 'H', 'O', 'S', 'T', '_', 'C', 'O', 'M', 'M', 'E', 'N', 'T', ';', 'h', 'o', 's', 't', '-', 'a', ';', '1', ';', 'o', 'p', 's', ';', 'V', 0xE9, 'r', 'i', 'f', 'i', 0xE9, ' ', '1', '0', 0x80, '\r', '\n'}
+	req, _ = http.NewRequest(http.MethodPost, recvSrv.URL+"/command/raw", bytes.NewReader(win1252Cmd))
+	req.Header.Set("Content-Type", "text/plain; charset=windows-1252")
+	req.Header.Set(rpc.TokenHeader, tok)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /command/raw win1252: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for win1252 /command/raw, got %d", resp.StatusCode)
 	}
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
@@ -375,7 +397,8 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 	}
 
 	mu.Lock()
-	if len(schedACmd) != 2 || schedACmd[0].Kind != domain.CmdAcknowledge || schedACmd[1].Kind != domain.CmdForceCheck {
+	if len(schedACmd) != 3 || schedACmd[0].Kind != domain.CmdAcknowledge || schedACmd[1].Kind != domain.CmdForceCheck ||
+		schedACmd[2].Kind != domain.CmdAddComment || schedACmd[2].Comment != "Vérifié 10€" {
 		t.Fatalf("unexpected sched-a raw commands: %+v", schedACmd)
 	}
 	if len(schedBCmd) != 2 || schedBCmd[0].Kind != domain.CmdPassiveCheckResult ||

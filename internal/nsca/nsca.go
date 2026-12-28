@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 const (
@@ -440,5 +442,5 @@ func readNullTerminated(src []byte) string {
 	if nul := bytes.IndexByte(src, 0); nul >= 0 {
 		src = src[:nul]
 	}
-	return string(src)
+	return textenc.DecodeBytes(src)
 }

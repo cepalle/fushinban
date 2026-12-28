@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
 	"github.com/cepalle/shinken-go/internal/perfdata"
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 // Runner executes check requests and produces Nagios/Shinken CheckResults.
@@ -115,7 +117,7 @@ func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) dom
 	if fn, ok := r.builtins[lookup]; ok {
 		code, stdout := fn(checkCtx, args)
 		res.ExitCode = code
-		out, longOut, perfRaw, metrics := perfdata.SplitOutput(stdout)
+		out, longOut, perfRaw, metrics := perfdata.SplitOutput(textenc.SanitizeUTF8(stdout))
 		res.Output = out
 		res.LongOutput = longOut
 		res.PerfdataRaw = perfRaw
@@ -133,35 +135,17 @@ func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) dom
 
 	execPath := cmdName
 	if r.allowedDir != "" {
-		absDir, errDir := filepath.Abs(r.allowedDir)
-		if errDir != nil {
+		confined, errConfine := confineToDir(r.allowedDir, cmdName)
+		if errConfine != nil {
 			res.ExitCode = 3
-			res.Output = fmt.Sprintf("UNKNOWN - invalid plugin dir: %v", errDir)
+			res.Output = fmt.Sprintf("UNKNOWN - %v", errConfine)
 			res.Error = res.Output
 			return res
 		}
-		candidate := execPath
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(absDir, filepath.Base(execPath))
-		}
-		absCand, errCand := filepath.Abs(candidate)
-		if errCand != nil {
-			res.ExitCode = 3
-			res.Output = fmt.Sprintf("UNKNOWN - invalid plugin path: %v", errCand)
-			res.Error = res.Output
-			return res
-		}
-		rel, errRel := filepath.Rel(absDir, absCand)
-		if errRel != nil || strings.HasPrefix(rel, "..") {
-			res.ExitCode = 3
-			res.Output = fmt.Sprintf("UNKNOWN - plugin path %q escapes allowed directory", cmdName)
-			res.Error = res.Output
-			return res
-		}
-		execPath = absCand
+		execPath = confined
 	}
 
-	cmd := exec.CommandContext(checkCtx, execPath, args...)
+	cmd := buildExternalCommand(checkCtx, execPath, args)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -188,9 +172,9 @@ func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) dom
 		}
 	}
 
-	rawOut := stdout.String()
+	rawOut := textenc.DecodeBytes(stdout.Bytes())
 	if strings.TrimSpace(rawOut) == "" && stderr.Len() > 0 {
-		rawOut = stderr.String()
+		rawOut = textenc.DecodeBytes(stderr.Bytes())
 	}
 	res.ExitCode = exitCode
 	out, longOut, perfRaw, metrics := perfdata.SplitOutput(rawOut)
@@ -199,4 +183,17 @@ func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) dom
 	res.PerfdataRaw = perfRaw
 	res.Perfdata = metrics
 	return res
+}
+
+// buildExternalCommand constructs an OS-appropriate exec.Cmd without invoking a shell.
+// On Windows, .ps1 scripts are executed directly via powershell.exe -File so PowerShell
+// monitoring probes work seamlessly alongside .exe/.bat/.cmd binaries.
+func buildExternalCommand(ctx context.Context, execPath string, args []string) *exec.Cmd {
+	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(execPath), ".ps1") {
+		psArgs := make([]string, 0, len(args)+5)
+		psArgs = append(psArgs, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", execPath)
+		psArgs = append(psArgs, args...)
+		return exec.CommandContext(ctx, "powershell.exe", psArgs...)
+	}
+	return exec.CommandContext(ctx, execPath, args...)
 }

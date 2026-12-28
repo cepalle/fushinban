@@ -16,7 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 const (
@@ -681,23 +682,8 @@ func decodeSNMPValue(tag byte, raw []byte) (snmpValue, error) {
 }
 
 func formatSNMPOctetString(raw []byte) string {
-	if utf8.Valid(raw) {
-		printable := true
-		for _, r := range string(raw) {
-			if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
-				printable = false
-				break
-			}
-			if r == 0x7f {
-				printable = false
-				break
-			}
-		}
-		if printable {
-			s := strings.ReplaceAll(string(raw), "\r\n", " ")
-			s = strings.ReplaceAll(s, "\n", " ")
-			return strings.TrimSpace(s)
-		}
+	if s, ok := textenc.DecodeSNMPOctetString(raw); ok {
+		return s
 	}
 	return "0x" + hex.EncodeToString(raw)
 }

@@ -72,4 +72,21 @@ func TestSplitCommandLine(t *testing.T) {
 	if _, err := SplitCommandLine(`check_http -s "unterminated`); err == nil {
 		t.Fatal("expected error for unterminated quote")
 	}
+
+	// Cross-platform Windows drive paths, UNC paths & quoted Windows paths.
+	winArgs, err := SplitCommandLine(`"C:\Program Files\Shinken\check_disk.exe" -p C:\ --dir "C:\Program Files\" --share \\filesrv\ops\ -a "drive=C:\" --quote "hello \"world\""`)
+	if err != nil {
+		t.Fatalf("SplitCommandLine Windows paths failed: %v", err)
+	}
+	wantWin := []string{
+		`C:\Program Files\Shinken\check_disk.exe`,
+		`-p`, `C:\`,
+		`--dir`, `C:\Program Files\`,
+		`--share`, `\\filesrv\ops\`,
+		`-a`, `drive=C:\`,
+		`--quote`, `hello "world"`,
+	}
+	if !reflect.DeepEqual(winArgs, wantWin) {
+		t.Fatalf("Windows SplitCommandLine mismatch:\n got: %#v\nwant: %#v", winArgs, wantWin)
+	}
 }

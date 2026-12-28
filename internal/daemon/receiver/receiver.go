@@ -27,6 +27,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 // Options configures a Receiver daemon.
@@ -206,7 +207,8 @@ func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
 		return
 	}
 
-	scanner := bufio.NewScanner(bytes.NewReader(data))
+	decoded := textenc.DecodeBytes(data)
+	scanner := bufio.NewScanner(strings.NewReader(decoded))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -417,7 +419,8 @@ func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
 			lines = append(lines, strings.Split(strings.ReplaceAll(c, "\r\n", "\n"), "\n")...)
 		}
 	} else {
-		lines = strings.Split(strings.ReplaceAll(string(rawBody), "\r\n", "\n"), "\n")
+		decodedBody := textenc.DecodeHTTPBody(rawBody, r.Header.Get("Content-Type"))
+		lines = strings.Split(strings.ReplaceAll(decodedBody, "\r\n", "\n"), "\n")
 	}
 
 	var cmds []domain.ExternalCommand

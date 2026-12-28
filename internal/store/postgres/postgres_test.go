@@ -186,6 +186,64 @@ func TestPostgresStore_Integration(t *testing.T) {
 	runV2StoreContractSuite(t, st, prefix)
 	runV3StoreContractSuite(t, st, prefix)
 
+	// Verify PostgreSQL UTF-8 / NUL-byte defense-in-depth across host, service, history, perfdata, comment, contact downtime & revision tables.
+	rawWin1252WithNul := string([]byte{'O', 'K', ' ', '-', ' ', 'D', 'i', 's', 'q', 'u', 'e', ' ', 'C', ':', '\\', ' ', 'u', 't', 'i', 'l', 'i', 's', 0xE9, 0x00, ' ', '1', '0', 0x80})
+	encHost := prefix + "enc-host"
+	if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name:      encHost,
+		Alias:     rawWin1252WithNul,
+		Address:   "10.99.0.1",
+		Realm:     "All",
+		State:     domain.HostUp,
+		StateType: domain.StateHard,
+		Output:    rawWin1252WithNul,
+		Notes:     "Note\x00avec\x00NUL",
+		CustomVars: map[string]string{
+			"DESC": rawWin1252WithNul,
+		},
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertHostStatus non-UTF8/NUL failed: %v", err)
+	}
+	gotEncHost, err := st.GetHost(ctx, encHost)
+	if err != nil {
+		t.Fatalf("GetHost encHost: %v", err)
+	}
+	if gotEncHost.Output != `OK - Disque C:\ utilisé 10€` || gotEncHost.Notes != "NoteavecNUL" {
+		t.Fatalf("unexpected sanitized PG host fields: out=%q notes=%q", gotEncHost.Output, gotEncHost.Notes)
+	}
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: encHost, State: "UP", StateType: domain.StateHard, Attempt: 1,
+		Output: rawWin1252WithNul, OccurredAt: now,
+	}); err != nil {
+		t.Fatalf("AppendStateHistory non-UTF8/NUL failed: %v", err)
+	}
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: now, HostName: encHost, ServiceDesc: "", Metric: string([]byte{'u', 't', 'i', 'l', 'i', 's', 0xE9, 0x00}), Value: 55.5, UOM: "%"},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata non-UTF8/NUL failed: %v", err)
+	}
+	if err := st.UpsertComment(ctx, domain.Comment{
+		ID: prefix + "cmt-enc", ObjectType: domain.ObjectHost, HostName: encHost, Author: "ops",
+		Content: rawWin1252WithNul, Persistent: true, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertComment non-UTF8/NUL failed: %v", err)
+	}
+	if err := st.UpsertContactDowntime(ctx, domain.ContactDowntime{
+		ID: prefix + "cd-enc", ContactName: "alice", Author: "ops", Comment: rawWin1252WithNul,
+		StartTime: now, EndTime: now.Add(time.Hour), Active: true, CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertContactDowntime non-UTF8/NUL failed: %v", err)
+	}
+	if _, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{
+		Path: prefix + "enc.cfg", Content: rawWin1252WithNul, Author: "ops", Message: rawWin1252WithNul, SHA256: "enc-sha", CreatedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveConfigRevision non-UTF8/NUL failed: %v", err)
+	}
+	if err := st.AppendAudit(ctx, "tester", "ENC_TEST", encHost, json.RawMessage(`{"msg":"ok\u0000clean"}`)); err != nil {
+		t.Fatalf("AppendAudit JSONB NUL escape failed: %v", err)
+	}
+
 	// Verify audit_log TTL pruning on real PostgreSQL by backdating one test row.
 	if err := st.AppendAudit(ctx, "tester", "OLD_AUDIT_TEST", prefix+"old-audit", json.RawMessage(`{"old":true}`)); err != nil {
 		t.Fatalf("AppendAudit old: %v", err)

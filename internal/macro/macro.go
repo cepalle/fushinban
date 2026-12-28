@@ -219,39 +219,92 @@ func lookupCaseInsensitive(m map[string]string, key string) (string, bool) {
 	return "", false
 }
 
-// SplitCommandLine tokenizes a command line respecting single/double quotes and backslash escapes,
+// SplitCommandLine tokenizes a command line respecting single/double quotes and
+// POSIX backslash escapes while preserving Windows drive/UNC backslashes
+// (e.g., C:\plugins\check_disk.exe, "C:\Program Files\check.exe", drive=C:\),
 // avoiding shell invocation completely.
 func SplitCommandLine(cmd string) ([]string, error) {
+	runes := []rune(cmd)
 	var args []string
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
-	escaped := false
 	hasToken := false
 
-	for _, r := range cmd {
-		if escaped {
-			cur.WriteRune(r)
-			escaped = false
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if inSingle {
+			if r == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteRune(r)
+			}
 			hasToken = true
 			continue
 		}
-		if r == '\\' && !inSingle {
-			escaped = true
+		if inDouble {
+			if r == '\\' && i+1 < len(runes) {
+				next := runes[i+1]
+				if next == '"' {
+					// Keep trailing Windows drive/dir backslash literal when closing a token
+					// such as "C:\", "drive=C:\", "C:\Program Files\", or "\\server\share\".
+					isWinTrailingSlash := looksLikeWindowsPath(cur.String()) &&
+						(i+2 >= len(runes) || runes[i+2] == ' ' || runes[i+2] == '\t' || runes[i+2] == '\r' || runes[i+2] == '\n')
+					if isWinTrailingSlash {
+						cur.WriteRune(r)
+						hasToken = true
+						continue
+					}
+					cur.WriteRune('"')
+					i++
+					hasToken = true
+					continue
+				}
+				if next == '\\' && i+2 < len(runes) && runes[i+2] == '"' {
+					cur.WriteRune('\\')
+					i++
+					hasToken = true
+					continue
+				}
+			}
+			if r == '"' {
+				inDouble = false
+			} else {
+				cur.WriteRune(r)
+			}
 			hasToken = true
 			continue
 		}
-		if r == '\'' && !inDouble {
-			inSingle = !inSingle
+
+		// Outside quotes: backslash escapes whitespace or single/double quotes,
+		// EXCEPT when it is a trailing Windows drive/UNC path separator (e.g.
+		// C:\, drive=C:\, C:\Logs\, \\filesrv\ops\) followed by whitespace.
+		if r == '\\' && i+1 < len(runes) {
+			next := runes[i+1]
+			if next == '\'' || next == '"' {
+				cur.WriteRune(next)
+				i++
+				hasToken = true
+				continue
+			}
+			if (next == ' ' || next == '\t') && !looksLikeWindowsPath(cur.String()) {
+				cur.WriteRune(next)
+				i++
+				hasToken = true
+				continue
+			}
+		}
+		if r == '\'' {
+			inSingle = true
 			hasToken = true
 			continue
 		}
-		if r == '"' && !inSingle {
-			inDouble = !inDouble
+		if r == '"' {
+			inDouble = true
 			hasToken = true
 			continue
 		}
-		if (r == ' ' || r == '\t' || r == '\n' || r == '\r') && !inSingle && !inDouble {
+		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
 			if hasToken {
 				args = append(args, cur.String())
 				cur.Reset()
@@ -263,9 +316,6 @@ func SplitCommandLine(cmd string) ([]string, error) {
 		hasToken = true
 	}
 
-	if escaped {
-		return nil, fmt.Errorf("dangling escape at end of command line")
-	}
 	if inSingle || inDouble {
 		return nil, fmt.Errorf("unterminated quote in command line")
 	}
@@ -273,4 +323,23 @@ func SplitCommandLine(cmd string) ([]string, error) {
 		args = append(args, cur.String())
 	}
 	return args, nil
+}
+
+// looksLikeWindowsPath reports whether a partially-built command-line token
+// represents a Windows drive path (C:, drive=C:, C:\Dir) or UNC share (\\host\share).
+func looksLikeWindowsPath(tok string) bool {
+	if strings.HasPrefix(tok, `\\`) {
+		return true
+	}
+	for i := 0; i+1 < len(tok); i++ {
+		if tok[i+1] == ':' && ((tok[i] >= 'A' && tok[i] <= 'Z') || (tok[i] >= 'a' && tok[i] <= 'z')) {
+			if i == 0 || tok[i-1] == '=' || tok[i-1] == ':' {
+				// Either at end of token ("C:", "drive=C:") or followed by backslash ("C:\Program Files")
+				if i+2 == len(tok) || tok[i+2] == '\\' {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

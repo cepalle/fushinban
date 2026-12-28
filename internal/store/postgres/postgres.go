@@ -17,6 +17,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 // Store implements store.Store backed by PostgreSQL 16 via pgxpool.
@@ -206,10 +207,11 @@ func (s *Store) upsertHostTx(ctx context.Context, execFn func(context.Context, s
 	if updated.IsZero() {
 		updated = time.Now().UTC()
 	}
+	pg := textenc.SanitizeUTF8
 	return execFn(ctx, hostUpsertSQL,
-		h.Name, h.Alias, h.Address, h.Realm, mustJSON(h.HostGroups, "[]"), mustJSON(h.Parents, "[]"),
+		pg(h.Name), pg(h.Alias), pg(h.Address), pg(h.Realm), mustJSON(h.HostGroups, "[]"), mustJSON(h.Parents, "[]"),
 		int(h.State), int(h.StateType), h.Attempt, h.MaxAttempts,
-		h.Output, h.LongOutput, mustJSON(h.Perfdata, "[]"), h.PerfdataRaw,
+		pg(h.Output), pg(h.LongOutput), mustJSON(h.Perfdata, "[]"), pg(h.PerfdataRaw),
 		h.LatencyMs, h.ExecutionTimeMs,
 		h.LastCheck, h.NextCheck, h.LastStateChange, h.LastHardStateChange,
 		int(h.LastHardState), h.LastNotification, h.NotificationNumber, h.ProblemStartedAt,
@@ -218,9 +220,9 @@ func (s *Store) upsertHostTx(ctx context.Context, execFn func(context.Context, s
 		h.ActiveChecksEnabled, h.PassiveChecksEnabled, h.NotificationsEnabled,
 		int(h.BusinessImpact), int(h.EffectiveBusinessImpact),
 		h.IsProblem, h.IsImpact, mustJSON(h.SourceProblems, "[]"), mustJSON(h.Impacts, "[]"),
-		h.CheckCommand, h.EventHandler, h.EventHandlerEnabled, mustJSON(h.ActiveModulations, "[]"),
-		h.Notes, h.NotesURL, h.ActionURL, h.IconImage, h.IconImageAlt, h.Coords2D,
-		h.SchedulerName, mustJSON(h.CustomVars, "{}"), updated,
+		pg(h.CheckCommand), pg(h.EventHandler), h.EventHandlerEnabled, mustJSON(h.ActiveModulations, "[]"),
+		pg(h.Notes), pg(h.NotesURL), pg(h.ActionURL), pg(h.IconImage), pg(h.IconImageAlt), pg(h.Coords2D),
+		pg(h.SchedulerName), mustJSON(h.CustomVars, "{}"), updated,
 	)
 }
 
@@ -229,10 +231,11 @@ func (s *Store) upsertServiceTx(ctx context.Context, execFn func(context.Context
 	if updated.IsZero() {
 		updated = time.Now().UTC()
 	}
+	pg := textenc.SanitizeUTF8
 	return execFn(ctx, serviceUpsertSQL,
-		svc.HostName, svc.Description, svc.DisplayName, svc.Realm, mustJSON(svc.ServiceGroups, "[]"),
+		pg(svc.HostName), pg(svc.Description), pg(svc.DisplayName), pg(svc.Realm), mustJSON(svc.ServiceGroups, "[]"),
 		int(svc.State), int(svc.StateType), svc.Attempt, svc.MaxAttempts,
-		svc.Output, svc.LongOutput, mustJSON(svc.Perfdata, "[]"), svc.PerfdataRaw,
+		pg(svc.Output), pg(svc.LongOutput), mustJSON(svc.Perfdata, "[]"), pg(svc.PerfdataRaw),
 		svc.LatencyMs, svc.ExecutionTimeMs,
 		svc.LastCheck, svc.NextCheck, svc.LastStateChange, svc.LastHardStateChange,
 		int(svc.LastHardState), svc.LastNotification, svc.NotificationNumber, svc.ProblemStartedAt,
@@ -241,9 +244,9 @@ func (s *Store) upsertServiceTx(ctx context.Context, execFn func(context.Context
 		svc.ActiveChecksEnabled, svc.PassiveChecksEnabled, svc.NotificationsEnabled,
 		int(svc.BusinessImpact), int(svc.EffectiveBusinessImpact),
 		svc.IsProblem, svc.IsImpact, mustJSON(svc.SourceProblems, "[]"), mustJSON(svc.Impacts, "[]"),
-		svc.BPRule, svc.BPExplanation, svc.CheckCommand, svc.EventHandler, svc.EventHandlerEnabled, mustJSON(svc.ActiveModulations, "[]"),
-		svc.Notes, svc.NotesURL, svc.ActionURL, svc.IconImage, svc.IconImageAlt, svc.Coords2D,
-		svc.SchedulerName, mustJSON(svc.CustomVars, "{}"), updated,
+		pg(svc.BPRule), pg(svc.BPExplanation), pg(svc.CheckCommand), pg(svc.EventHandler), svc.EventHandlerEnabled, mustJSON(svc.ActiveModulations, "[]"),
+		pg(svc.Notes), pg(svc.NotesURL), pg(svc.ActionURL), pg(svc.IconImage), pg(svc.IconImageAlt), pg(svc.Coords2D),
+		pg(svc.SchedulerName), mustJSON(svc.CustomVars, "{}"), updated,
 	)
 }
 
@@ -698,10 +701,11 @@ func (s *Store) AppendStateHistory(ctx context.Context, entry domain.StateHistor
 	if occ.IsZero() {
 		occ = time.Now().UTC()
 	}
+	pg := textenc.SanitizeUTF8
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO state_history (object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-	`, string(entry.ObjectType), entry.HostName, entry.ServiceDesc, entry.State, int(entry.StateType), entry.Attempt, entry.Output, occ)
+	`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, pg(entry.Output), occ)
 	return err
 }
 
@@ -758,10 +762,11 @@ func (s *Store) AppendNotification(ctx context.Context, entry store.Notification
 	if occ.IsZero() {
 		occ = time.Now().UTC()
 	}
+	pg := textenc.SanitizeUTF8
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO notifications (object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-	`, string(entry.ObjectType), entry.HostName, entry.ServiceDesc, entry.NotificationType, entry.State, entry.ContactName, entry.CommandName, entry.Output, entry.Success, occ)
+	`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.NotificationType), pg(entry.State), pg(entry.ContactName), pg(entry.CommandName), pg(entry.Output), entry.Success, occ)
 	return err
 }
 
@@ -815,9 +820,11 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 	if len(details) == 0 {
 		details = json.RawMessage(`{}`)
 	}
+	pg := textenc.SanitizeUTF8
+	cleanDetails := strings.ReplaceAll(pg(string(details)), `\u0000`, "")
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO audit_log (actor, action, target, details) VALUES ($1,$2,$3,$4)
-	`, actor, action, target, details)
+	`, pg(actor), pg(action), pg(target), json.RawMessage(cleanDetails))
 	return err
 }
 
@@ -863,6 +870,7 @@ func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoin
 	if len(points) == 0 {
 		return nil
 	}
+	pg := textenc.SanitizeUTF8
 	batch := &pgx.Batch{}
 	for _, p := range points {
 		ts := p.Time
@@ -872,7 +880,7 @@ func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoin
 		batch.Queue(`
 			INSERT INTO perfdata_points (time, host_name, service_desc, metric, value, uom, warn, crit, min_val, max_val)
 			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-		`, ts, p.HostName, p.ServiceDesc, p.Metric, p.Value, p.UOM, p.Warn, p.Crit, p.Min, p.Max)
+		`, ts, pg(p.HostName), pg(p.ServiceDesc), pg(p.Metric), p.Value, pg(p.UOM), p.Warn, p.Crit, p.Min, p.Max)
 	}
 	br := s.pool.SendBatch(ctx, batch)
 	defer br.Close()
@@ -978,13 +986,14 @@ func (s *Store) ListPerfdataMetrics(ctx context.Context, hostName, serviceDesc s
 }
 
 func (s *Store) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
+	pg := textenc.SanitizeUTF8
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO downtimes (id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		ON CONFLICT (id) DO UPDATE SET
 			active=EXCLUDED.active, cancelled=EXCLUDED.cancelled,
 			start_time=EXCLUDED.start_time, end_time=EXCLUDED.end_time, comment=EXCLUDED.comment
-	`, d.ID, string(d.ObjectType), d.HostName, d.ServiceDesc, d.Author, d.Comment, d.StartTime, d.EndTime, d.Active, d.Cancelled, d.CreatedAt)
+	`, pg(d.ID), string(d.ObjectType), pg(d.HostName), pg(d.ServiceDesc), pg(d.Author), pg(d.Comment), d.StartTime, d.EndTime, d.Active, d.Cancelled, d.CreatedAt)
 	return err
 }
 
@@ -1029,11 +1038,12 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 }
 
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
+	pg := textenc.SanitizeUTF8
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO acknowledgements (id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (id) DO UPDATE SET active=EXCLUDED.active, comment=EXCLUDED.comment, expires_at=EXCLUDED.expires_at
-	`, a.ID, string(a.ObjectType), a.HostName, a.ServiceDesc, a.Author, a.Comment, a.Sticky, a.Persistent, a.Notify, a.Active, a.CreatedAt, a.ExpiresAt)
+	`, pg(a.ID), string(a.ObjectType), pg(a.HostName), pg(a.ServiceDesc), pg(a.Author), pg(a.Comment), a.Sticky, a.Persistent, a.Notify, a.Active, a.CreatedAt, a.ExpiresAt)
 	return err
 }
 
@@ -1078,11 +1088,12 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 }
 
 func (s *Store) UpsertComment(ctx context.Context, c domain.Comment) error {
+	pg := textenc.SanitizeUTF8
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO comments (id, object_type, host_name, service_desc, author, content, persistent, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 		ON CONFLICT (id) DO UPDATE SET content=EXCLUDED.content, persistent=EXCLUDED.persistent
-	`, c.ID, string(c.ObjectType), c.HostName, c.ServiceDesc, c.Author, c.Content, c.Persistent, c.CreatedAt)
+	`, pg(c.ID), string(c.ObjectType), pg(c.HostName), pg(c.ServiceDesc), pg(c.Author), pg(c.Content), c.Persistent, c.CreatedAt)
 	return err
 }
 
@@ -1312,6 +1323,7 @@ func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) e
 	if completed.IsZero() {
 		completed = started
 	}
+	pg := textenc.SanitizeUTF8
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO discovery_runs (id, targets, ports, triggered_by, started_at, completed_at, hosts_found, results, generated_cfg)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -1324,7 +1336,7 @@ func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) e
 			hosts_found=EXCLUDED.hosts_found,
 			results=EXCLUDED.results,
 			generated_cfg=EXCLUDED.generated_cfg
-	`, run.ID, run.Targets, mustJSON(run.Ports, "[]"), run.TriggeredBy, started, completed, run.HostsFound, mustJSON(run.Results, "[]"), run.GeneratedCfg)
+	`, pg(run.ID), pg(run.Targets), mustJSON(run.Ports, "[]"), pg(run.TriggeredBy), started, completed, run.HostsFound, mustJSON(run.Results, "[]"), pg(run.GeneratedCfg))
 	return err
 }
 
@@ -1547,6 +1559,7 @@ func (s *Store) UpsertContactDowntime(ctx context.Context, d domain.ContactDownt
 	if created.IsZero() {
 		created = time.Now().UTC()
 	}
+	pg := textenc.SanitizeUTF8
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO contact_downtimes (id, contact_name, author, comment, start_time, end_time, active, cancelled, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
@@ -1558,7 +1571,7 @@ func (s *Store) UpsertContactDowntime(ctx context.Context, d domain.ContactDownt
 			end_time=EXCLUDED.end_time,
 			active=EXCLUDED.active,
 			cancelled=EXCLUDED.cancelled
-	`, d.ID, d.ContactName, d.Author, d.Comment, d.StartTime, d.EndTime, d.Active, d.Cancelled, created)
+	`, pg(d.ID), pg(d.ContactName), pg(d.Author), pg(d.Comment), d.StartTime, d.EndTime, d.Active, d.Cancelled, created)
 	return err
 }
 
@@ -1603,12 +1616,13 @@ func (s *Store) SaveConfigRevision(ctx context.Context, rev domain.ConfigRevisio
 	if created.IsZero() {
 		created = time.Now().UTC()
 	}
+	pg := textenc.SanitizeUTF8
 	var out domain.ConfigRevision
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO config_revisions (path, content, previous_content, author, message, sha256, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING id, path, content, previous_content, author, message, sha256, created_at
-	`, rev.Path, rev.Content, rev.PreviousContent, rev.Author, rev.Message, rev.SHA256, created).Scan(
+	`, pg(rev.Path), pg(rev.Content), pg(rev.PreviousContent), pg(rev.Author), pg(rev.Message), pg(rev.SHA256), created).Scan(
 		&out.ID, &out.Path, &out.Content, &out.PreviousContent, &out.Author, &out.Message, &out.SHA256, &out.CreatedAt,
 	)
 	if err != nil {
@@ -1790,5 +1804,5 @@ func mustJSON(v any, empty string) string {
 	if err != nil || string(b) == "null" {
 		return empty
 	}
-	return string(b)
+	return strings.ReplaceAll(string(b), `\u0000`, "")
 }

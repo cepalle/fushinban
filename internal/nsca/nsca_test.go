@@ -302,6 +302,25 @@ func TestNSCA_WrongPassword_Rejected(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for valid packet")
 	}
+
+	// Send a Windows-1252 encoded French output (simulating Windows send_nsca.exe) and verify valid UTF-8 decoding.
+	win1252Out := string([]byte{'O', 'K', ' ', '-', ' ', 'D', 'i', 's', 'q', 'u', 'e', ' ', 'C', ':', '\\', ' ', 'u', 't', 'i', 'l', 'i', 's', 0xE9, ' ', '8', '0', '%'})
+	if err := Send(ctx, addr, "correct-nsca-password", EncryptXOR, Packet{
+		HostName:     "win-srv-01",
+		ServiceDesc:  string([]byte{'M', 0xE9, 'm', 'o', 'i', 'r', 'e'}),
+		ReturnCode:   0,
+		PluginOutput: win1252Out,
+	}); err != nil {
+		t.Fatalf("Send Windows-1252 packet failed: %v", err)
+	}
+	select {
+	case got := <-called:
+		if got.ServiceDesc != "Mémoire" || got.PluginOutput != `OK - Disque C:\ utilisé 80%` {
+			t.Fatalf("expected clean UTF-8 decoded NSCA packet, got svc=%q out=%q", got.ServiceDesc, got.PluginOutput)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Windows-1252 NSCA packet")
+	}
 }
 
 func TestNSCA_StaleTimestamp_Rejected(t *testing.T) {

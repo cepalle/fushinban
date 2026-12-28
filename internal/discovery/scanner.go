@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 const (
@@ -422,13 +423,14 @@ func fetchHTTPMetadata(ctx context.Context, host string, port int, timeout time.
 	}
 	defer resp.Body.Close()
 
-	server = sanitizeCfgValue(resp.Header.Get("Server"), 120)
+	server = sanitizeCfgValue(textenc.SanitizeUTF8(resp.Header.Get("Server")), 120)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
 	if err != nil && len(body) == 0 {
 		return "", server, true
 	}
-	if m := titleTagRe.FindSubmatch(body); len(m) == 2 {
-		rawTitle := html.UnescapeString(string(m[1]))
+	decodedBody := textenc.DecodeHTTPBody(body, resp.Header.Get("Content-Type"))
+	if m := titleTagRe.FindStringSubmatch(decodedBody); len(m) == 2 {
+		rawTitle := html.UnescapeString(m[1])
 		title = sanitizeCfgValue(rawTitle, 120)
 	}
 	return title, server, true

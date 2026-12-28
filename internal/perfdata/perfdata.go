@@ -8,12 +8,15 @@ import (
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 // SplitOutput splits Nagios/Shinken plugin stdout into single-line output,
 // long multiline output, raw perfdata string, and parsed metrics.
 func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []domain.PerfMetric) {
+	stdout = textenc.SanitizeUTF8(stdout)
 	stdout = strings.ReplaceAll(stdout, "\r\n", "\n")
+	stdout = strings.ReplaceAll(stdout, "\r", "\n")
 	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
 	if len(lines) == 0 {
 		return "", "", "", nil
@@ -80,17 +83,18 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 			break
 		}
 
-		// Parse label (optionally single-quoted with spaces).
+		// Parse label (optionally single- or double-quoted for spaces/Windows paths).
 		var label string
-		if raw[i] == '\'' {
+		if raw[i] == '\'' || raw[i] == '"' {
+			quote := raw[i]
 			i++
 			start := i
 			var b strings.Builder
 			closed := false
 			for i < n {
-				if raw[i] == '\'' {
-					if i+1 < n && raw[i+1] == '\'' {
-						b.WriteByte('\'')
+				if raw[i] == quote {
+					if i+1 < n && raw[i+1] == quote {
+						b.WriteByte(quote)
 						i += 2
 						continue
 					}
@@ -138,7 +142,7 @@ func parseMetricBody(label, body string) (domain.PerfMetric, error) {
 	if valStr == "" {
 		return domain.PerfMetric{}, fmt.Errorf("empty value for metric %q", label)
 	}
-	val, err := strconv.ParseFloat(valStr, 64)
+	val, err := parseLocaleFloat(valStr)
 	if err != nil {
 		return domain.PerfMetric{}, fmt.Errorf("invalid value %q for metric %q: %w", valStr, label, err)
 	}
@@ -156,16 +160,27 @@ func parseMetricBody(label, body string) (domain.PerfMetric, error) {
 		m.Crit = parseThresholdNumber(parts[2])
 	}
 	if len(parts) > 3 && parts[3] != "" {
-		if v, err := strconv.ParseFloat(parts[3], 64); err == nil {
+		if v, err := parseLocaleFloat(parts[3]); err == nil {
 			m.Min = &v
 		}
 	}
 	if len(parts) > 4 && parts[4] != "" {
-		if v, err := strconv.ParseFloat(parts[4], 64); err == nil {
+		if v, err := parseLocaleFloat(parts[4]); err == nil {
 			m.Max = &v
 		}
 	}
 	return m, nil
+}
+
+func parseLocaleFloat(s string) (float64, error) {
+	s = strings.TrimSpace(s)
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
+		return v, nil
+	}
+	if strings.Count(s, ",") == 1 && !strings.Contains(s, ".") {
+		return strconv.ParseFloat(strings.Replace(s, ",", ".", 1), 64)
+	}
+	return strconv.ParseFloat(s, 64)
 }
 
 func splitValueAndUOM(s string) (val, uom string) {
@@ -181,6 +196,11 @@ func splitValueAndUOM(s string) (val, uom string) {
 			idx++
 			continue
 		}
+		// Support French/European decimal comma between digits (e.g. "42,5ms").
+		if ch == ',' && idx > 0 && idx+1 < len(s) && s[idx-1] >= '0' && s[idx-1] <= '9' && s[idx+1] >= '0' && s[idx+1] <= '9' {
+			idx++
+			continue
+		}
 		break
 	}
 	return s[:idx], s[idx:]
@@ -190,18 +210,18 @@ func splitValueAndUOM(s string) (val, uom string) {
 // threshold expression such as "80", "10:20", "~:10", or "@10:20".
 func parseThresholdNumber(raw string) *float64 {
 	s := strings.TrimPrefix(strings.TrimSpace(raw), "@")
-	if v, err := strconv.ParseFloat(s, 64); err == nil {
+	if v, err := parseLocaleFloat(s); err == nil {
 		return &v
 	}
 	if strings.Contains(s, ":") {
 		halves := strings.SplitN(s, ":", 2)
 		if halves[1] != "" {
-			if v, err := strconv.ParseFloat(halves[1], 64); err == nil {
+			if v, err := parseLocaleFloat(halves[1]); err == nil {
 				return &v
 			}
 		}
 		if halves[0] != "" && halves[0] != "~" {
-			if v, err := strconv.ParseFloat(halves[0], 64); err == nil {
+			if v, err := parseLocaleFloat(halves[0]); err == nil {
 				return &v
 			}
 		}

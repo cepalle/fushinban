@@ -11,18 +11,20 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"net/smtp"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 // Notifier dispatches alerts and event-handler remediations on behalf of a Reactionner daemon.
@@ -326,7 +328,7 @@ func (n *MultiNotifier) sendSMTP(ctx context.Context, args []string, req domain.
 	var msg bytes.Buffer
 	fmt.Fprintf(&msg, "From: %s\r\n", from)
 	fmt.Fprintf(&msg, "To: %s\r\n", strings.Join(recipients, ", "))
-	fmt.Fprintf(&msg, "Subject: %s\r\n", subject)
+	fmt.Fprintf(&msg, "Subject: %s\r\n", mime.QEncoding.Encode("UTF-8", textenc.SanitizeUTF8(subject)))
 	fmt.Fprintf(&msg, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
 	fmt.Fprintf(&msg, "MIME-Version: 1.0\r\n")
 	fmt.Fprintf(&msg, "Content-Type: text/plain; charset=UTF-8\r\n")
@@ -470,7 +472,7 @@ func (n *MultiNotifier) execExternal(ctx context.Context, cmdName string, args [
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(execCtx, execPath, args...)
+	cmd := buildExternalCommand(execCtx, execPath, args)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -483,8 +485,8 @@ func (n *MultiNotifier) execExternal(ctx context.Context, cmdName string, args [
 		return res
 	}
 
-	out := strings.TrimSpace(stdout.String())
-	errOut := strings.TrimSpace(stderr.String())
+	out := strings.TrimSpace(textenc.DecodeBytes(stdout.Bytes()))
+	errOut := strings.TrimSpace(textenc.DecodeBytes(stderr.Bytes()))
 	if out == "" {
 		out = errOut
 	} else if errOut != "" && runErr != nil {
@@ -541,7 +543,13 @@ func confineToDir(allowedDir, cmdName string) (string, error) {
 }
 
 func isWithinDir(baseDir, targetPath string) bool {
-	rel, err := filepath.Rel(baseDir, targetPath)
+	b := filepath.Clean(baseDir)
+	t := filepath.Clean(targetPath)
+	if runtime.GOOS == "windows" {
+		b = strings.ToLower(b)
+		t = strings.ToLower(t)
+	}
+	rel, err := filepath.Rel(b, t)
 	if err != nil {
 		return false
 	}

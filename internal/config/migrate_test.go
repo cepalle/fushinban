@@ -3,11 +3,13 @@
 package config
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
@@ -209,5 +211,43 @@ func TestMigrateLegacyDirectory_FullShinken2ConversionAndWrite(t *testing.T) {
 	}
 	if reloaded.Services[domain.ServiceKey{HostName: "app-01", Description: "App Cluster SLA"}].BPRule == "" {
 		t.Fatal("expected migrated bp_rule preserved after disk round-trip")
+	}
+}
+
+func TestLoadDirectory_NonUTF8Windows1252AndUTF16LEConfigs(t *testing.T) {
+	dir := t.TempDir()
+
+	// Write hosts.cfg in Windows-1252 (é=0xE9, è=0xE8) with CRLF.
+	win1252Cfg := append(
+		[]byte("define command {\r\n    command_name check_dummy\r\n    command_line builtin://check_dummy $ARG1$ $ARG2$\r\n}\r\n"+
+			"define host {\r\n    host_name srv-fr-01\r\n    alias Serveur R"),
+		[]byte{0xE9, 's', 'e', 'a', 'u', ' ', '-', ' ', 'S', 'y', 's', 't', 0xE8, 'm', 'e', '\r', '\n'}...,
+	)
+	win1252Cfg = append(win1252Cfg, []byte("    address 10.1.1.1\r\n    check_command check_dummy!0!OK\r\n}\r\n")...)
+	if err := os.WriteFile(filepath.Join(dir, "hosts.cfg"), win1252Cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write services.cfg in UTF-16LE with BOM + CRLF (e.g. Windows PowerShell Out-File).
+	u16Runes := utf16.Encode([]rune("define service {\r\n    host_name srv-fr-01\r\n    service_description Mémoire Système\r\n    check_command check_dummy!0!OK\r\n}\r\n"))
+	utf16Cfg := []byte{0xFF, 0xFE}
+	for _, r := range u16Runes {
+		var b [2]byte
+		binary.LittleEndian.PutUint16(b[:], r)
+		utf16Cfg = append(utf16Cfg, b[:]...)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "services.cfg"), utf16Cfg, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, res, err := LoadDirectory(dir)
+	if err != nil || !res.Valid {
+		t.Fatalf("expected Windows-1252 & UTF-16LE .cfg to load cleanly, err=%v errors=%+v", err, res.Errors)
+	}
+	if cfg.Hosts["srv-fr-01"].Alias != "Serveur Réseau - Système" {
+		t.Fatalf("expected clean UTF-8 alias from Windows-1252 .cfg, got %q", cfg.Hosts["srv-fr-01"].Alias)
+	}
+	if _, ok := cfg.Services[domain.ServiceKey{HostName: "srv-fr-01", Description: "Mémoire Système"}]; !ok {
+		t.Fatalf("expected UTF-16LE service 'Mémoire Système' to load, got keys=%v", cfg.Services)
 	}
 }

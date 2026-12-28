@@ -252,3 +252,34 @@ func TestScan_HTTPServerHeaderFallback(t *testing.T) {
 		t.Fatalf("expected edge-proxy rule matched, got %v", run.Results[0].MatchedRules)
 	}
 }
+
+func TestScan_HTTPTitleWindows1252Decoding(t *testing.T) {
+	// Serve Windows-1252 HTML title: "Portail Métiers 10€" (é=0xE9, €=0x80)
+	win1252HTML := append(
+		[]byte("<html><head><title>Portail M"),
+		append([]byte{0xE9}, []byte("tiers 10")...)...,
+	)
+	win1252HTML = append(win1252HTML, 0x80)
+	win1252HTML = append(win1252HTML, []byte("</title></head><body>ok</body></html>")...)
+
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=windows-1252")
+		_, _ = w.Write(win1252HTML)
+	}))
+	defer httpSrv.Close()
+
+	u, _ := url.Parse(httpSrv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	run, err := Scan(context.Background(), ScanRequest{
+		Targets: "127.0.0.1",
+		Ports:   []int{port},
+		Timeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(run.Results) != 1 || run.Results[0].HTTPTitle != "Portail Métiers 10€" {
+		t.Fatalf("expected decoded Windows-1252 HTTP title, got %+v", run.Results)
+	}
+}

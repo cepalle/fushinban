@@ -29,6 +29,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 var (
@@ -1024,7 +1025,7 @@ func (d *Daemon) GetConfigFile(relPath string) (*domain.ConfigFileEntry, error) 
 	}
 	return &domain.ConfigFileEntry{
 		Path:      cleaned,
-		Content:   string(data),
+		Content:   textenc.DecodeBytes(data),
 		SHA256:    sha256Hex(data),
 		Size:      info.Size(),
 		UpdatedAt: info.ModTime().UTC(),
@@ -1044,7 +1045,7 @@ func (d *Daemon) SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileReque
 
 	var previousContent string
 	if prevBytes, readErr := os.ReadFile(absTarget); readErr == nil {
-		previousContent = string(prevBytes)
+		previousContent = textenc.DecodeBytes(prevBytes)
 	} else if !errors.Is(readErr, os.ErrNotExist) {
 		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: readErr.Error()}, readErr
 	}
@@ -1262,7 +1263,7 @@ func rewriteStagingExternalIncludes(absBaseDir, stagingDir string) error {
 		}
 		return err
 	}
-	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	lines := strings.Split(textenc.DecodeBytes(data), "\n")
 	changed := false
 	for i, raw := range lines {
 		trimmed := strings.TrimSpace(raw)

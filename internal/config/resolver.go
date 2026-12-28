@@ -500,8 +500,14 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 		}
 	}
 
-	// Expand HostGroup members bidirectionally onto Host.HostGroups.
-	for hgName, hg := range cfg.HostGrp {
+	// Expand HostGroup members bidirectionally onto Host.HostGroups in deterministic order.
+	hgNames := make([]string, 0, len(cfg.HostGrp))
+	for hgName := range cfg.HostGrp {
+		hgNames = append(hgNames, hgName)
+	}
+	sort.Strings(hgNames)
+	for _, hgName := range hgNames {
+		hg := cfg.HostGrp[hgName]
 		for _, member := range hg.Members {
 			if h, ok := cfg.Hosts[member]; ok {
 				h.HostGroups = mergeUniqueLists(h.HostGroups, []string{hgName})
@@ -510,8 +516,14 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 		}
 	}
 
-	// Expand ContactGroup members bidirectionally.
-	for cname, c := range cfg.Contacts {
+	// Expand ContactGroup members bidirectionally in deterministic order.
+	cNames := make([]string, 0, len(cfg.Contacts))
+	for cname := range cfg.Contacts {
+		cNames = append(cNames, cname)
+	}
+	sort.Strings(cNames)
+	for _, cname := range cNames {
+		c := cfg.Contacts[cname]
 		for _, cgName := range c.ContactGroups {
 			cg := cfg.ContactGrp[cgName]
 			if cg.Name == "" {

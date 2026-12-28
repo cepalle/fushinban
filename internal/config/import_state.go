@@ -18,6 +18,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 // LegacyDataImportOptions specifies legacy Nagios/Shinken runtime and history inputs.
@@ -136,25 +137,19 @@ type datBlock struct {
 }
 
 func parseRetentionDatFile(path string) ([]datBlock, error) {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("open retention file %s: %w", path, err)
 	}
-	defer func() { _ = f.Close() }()
+	decoded := textenc.DecodeBytes(data)
 
 	var blocks []datBlock
 	var cur *datBlock
 
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(strings.NewReader(decoded))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	firstLine := true
 	for sc.Scan() {
-		raw := sc.Text()
-		if firstLine {
-			raw = strings.TrimPrefix(raw, "\uFEFF")
-			firstLine = false
-		}
-		line := strings.TrimSpace(raw)
+		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -437,22 +432,16 @@ func importRetentionDat(ctx context.Context, st store.Store, path string, dryRun
 }
 
 func importNagiosLog(ctx context.Context, st store.Store, path string, dryRun bool, report *LegacyDataImportReport) error {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("open log file %s: %w", path, err)
 	}
-	defer func() { _ = f.Close() }()
+	decoded := textenc.DecodeBytes(data)
 
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(strings.NewReader(decoded))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	firstLine := true
 	for sc.Scan() {
-		raw := sc.Text()
-		if firstLine {
-			raw = strings.TrimPrefix(raw, "\uFEFF")
-			firstLine = false
-		}
-		line := strings.TrimSpace(raw)
+		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "[") {
 			continue
 		}
@@ -573,11 +562,11 @@ func importNagiosLog(ctx context.Context, st store.Store, path string, dryRun bo
 }
 
 func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun bool, report *LegacyDataImportReport) error {
-	f, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("open perfdata file %s: %w", path, err)
 	}
-	defer func() { _ = f.Close() }()
+	decoded := textenc.DecodeBytes(data)
 
 	var batch []domain.PerfdataPoint
 	flush := func() error {
@@ -594,16 +583,10 @@ func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun 
 		return nil
 	}
 
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(strings.NewReader(decoded))
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	firstLine := true
 	for sc.Scan() {
-		raw := sc.Text()
-		if firstLine {
-			raw = strings.TrimPrefix(raw, "\uFEFF")
-			firstLine = false
-		}
-		line := strings.TrimSpace(raw)
+		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}

@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 const (
@@ -70,7 +72,7 @@ func decodeNRPEv2Packet(raw [nrpePacketSizeV2]byte) (nrpePacketV2, error) {
 	if nul := bytes.IndexByte(bufSlice, 0); nul >= 0 {
 		bufSlice = bufSlice[:nul]
 	}
-	pkt.Buffer = strings.TrimRight(string(bufSlice), "\r\n")
+	pkt.Buffer = strings.TrimRight(textenc.DecodeBytes(bufSlice), "\r\n")
 	return pkt, nil
 }
 
