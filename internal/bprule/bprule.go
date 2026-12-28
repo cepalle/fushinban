@@ -465,7 +465,8 @@ func (p *parser) parseThresholdBody(minOK int) (Node, error) {
 		}
 		var item Node
 		var err error
-		if p.src[p.pos] == '(' {
+		switch p.src[p.pos] {
+		case '(':
 			p.pos++
 			item, err = p.parseOr()
 			if err != nil {
@@ -475,14 +476,14 @@ func (p *parser) parseThresholdBody(minOK int) (Node, error) {
 				return nil, fmt.Errorf("missing closing ')' in threshold item at position %d", p.pos)
 			}
 			p.pos++
-		} else if p.src[p.pos] == '!' {
+		case '!':
 			p.pos++
 			inner, err2 := p.parseThresholdItem()
 			if err2 != nil {
 				return nil, err2
 			}
 			item = NotNode{Inner: inner}
-		} else {
+		default:
 			item, err = p.parseThresholdItem()
 			if err != nil {
 				return nil, err

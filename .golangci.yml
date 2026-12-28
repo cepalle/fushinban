@@ -17,8 +17,6 @@ linters:
   settings:
     errcheck:
       check-blank: false
-    misspell:
-      locale: US
 
   exclusions:
     generated: lax

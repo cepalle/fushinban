@@ -655,8 +655,6 @@ func expandHostTargets(hostNames, hostGroups []string, cfg *CompiledConfig) []st
 			} else {
 				included[name] = true
 			}
-		} else if !neg {
-			// Preserve unresolved names so validator reports clearly? Or skip empty.
 		}
 	}
 

@@ -93,13 +93,9 @@ func Compile(raw *RawConfig) (*CompiledConfig, ValidationResult, error) {
 	cfg, objIssues := buildObjects(raw, resolvedBlocks)
 	valErrs, valWarns := Validate(cfg)
 
-	var errs []ValidationIssue
-	for _, iss := range inhIssues {
-		errs = append(errs, iss)
-	}
-	for _, iss := range objIssues {
-		errs = append(errs, iss)
-	}
+	errs := make([]ValidationIssue, 0, len(inhIssues)+len(objIssues)+len(valErrs))
+	errs = append(errs, inhIssues...)
+	errs = append(errs, objIssues...)
 	errs = append(errs, valErrs...)
 
 	hash := computeConfigHash(cfg)

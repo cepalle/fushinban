@@ -228,9 +228,10 @@ func inspectRawHints(raw string) (fixed16 bool, keepAlive bool) {
 		val := strings.ToLower(strings.TrimSpace(line[sep+1:]))
 		switch key {
 		case "responseheader":
-			if val == "off" {
+			switch val {
+			case "off":
 				fixed16 = false
-			} else if val == "fixed16" {
+			case "fixed16":
 				fixed16 = true
 			}
 		case "keepalive":
