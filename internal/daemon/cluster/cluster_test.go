@@ -377,3 +377,80 @@ define host {
 		t.Fatal("AllInOne mTLS shutdown timed out")
 	}
 }
+
+func TestAllInOne_PhasedShutdownClosesSSEAndCancelsCleanly(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := `
+define timeperiod {
+	timeperiod_name 24x7
+	sunday 00:00-24:00
+	monday 00:00-24:00
+	tuesday 00:00-24:00
+	wednesday 00:00-24:00
+	thursday 00:00-24:00
+	friday 00:00-24:00
+	saturday 00:00-24:00
+}
+define command {
+	command_name chk_ok
+	command_line builtin://check_dummy 0 OK
+}
+define host {
+	host_name shut-host
+	address 127.0.0.1
+	check_command chk_ok
+	check_interval 30
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+}
+`
+	if err := os.WriteFile(filepath.Join(tmp, "shut.cfg"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := memory.New()
+	aio, err := NewAllInOne(AllInOneOptions{
+		ConfigDir: tmp,
+		Token:     "shut-tok",
+		Workers:   2,
+		Store:     st,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewAllInOne: %v", err)
+	}
+
+	// Open an SSE subscription that is never manually cancelled — phased shutdown must close it!
+	sseCh, _ := aio.Broker.Subscribe()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- aio.Run(ctx) }()
+
+	// Cancel quickly (testing context-cancellable startup & clean phased shutdown).
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("AllInOne phased shutdown error: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("AllInOne phased shutdown timed out")
+	}
+
+	// Verify SSE channel was closed by Broker shutdown without hanging.
+	drainDeadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, open := <-sseCh:
+			if !open {
+				return
+			}
+		case <-drainDeadline:
+			t.Fatal("expected SSE subscriber channel to be closed on AllInOne shutdown")
+		}
+	}
+}

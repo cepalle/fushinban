@@ -11,8 +11,14 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
-// ErrNotFound is returned when a requested record does not exist.
-var ErrNotFound = errors.New("record not found")
+// Sentinel persistence errors aligned with domain sentinels.
+var (
+	ErrNotFound     = domain.ErrNotFound
+	ErrConflict     = domain.ErrConflict
+	ErrValidation   = domain.ErrValidation
+	ErrStaleEpoch   = errors.New("stale scheduler epoch")
+	ErrLeaseNotHeld = errors.New("lease not held")
+)
 
 // User represents an authenticated console/API user.
 type User struct {
@@ -21,7 +27,12 @@ type User struct {
 	PasswordHash string    `json:"-"`
 	Role         string    `json:"role"` // "admin" | "operator" | "viewer"
 	DisplayName  string    `json:"display_name"`
+	AuthSource   string    `json:"auth_source,omitempty"` // "local" | "oidc"
+	OIDCIssuer   string    `json:"oidc_issuer,omitempty"`
+	OIDCSubject  string    `json:"oidc_subject,omitempty"`
+	TokenVersion int64     `json:"-"`
 	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
 }
 
 // HostFilter filters host listings.
@@ -33,6 +44,8 @@ type HostFilter struct {
 	Unhandled bool
 	Query     string
 	Sort      string
+	Limit     int
+	Offset    int
 }
 
 // ServiceFilter filters service listings.
@@ -46,6 +59,8 @@ type ServiceFilter struct {
 	Unhandled    bool
 	Query        string
 	Sort         string
+	Limit        int
+	Offset       int
 }
 
 // HistoryFilter queries state/notification/audit logs.
@@ -79,6 +94,7 @@ type OverviewStats struct {
 	BPRuleServices    int              `json:"bp_rule_services"`
 	DaemonsTotal      int              `json:"daemons_total"`
 	DaemonsHealthy    int              `json:"daemons_healthy"`
+	StorageBackend    string           `json:"storage_backend,omitempty"`
 	TopImpacts        []ProblemSummary `json:"top_impacts"`
 }
 
@@ -101,20 +117,8 @@ type ProblemSummary struct {
 	Realm                   string                `json:"realm"`
 }
 
-// NotificationLogEntry records a dispatched alert.
-type NotificationLogEntry struct {
-	ID               int64             `json:"id"`
-	ObjectType       domain.ObjectType `json:"object_type"`
-	HostName         string            `json:"host_name"`
-	ServiceDesc      string            `json:"service_desc,omitempty"`
-	NotificationType string            `json:"notification_type"`
-	State            string            `json:"state"`
-	ContactName      string            `json:"contact_name"`
-	CommandName      string            `json:"command_name"`
-	Output           string            `json:"output"`
-	Success          bool              `json:"success"`
-	OccurredAt       time.Time         `json:"occurred_at"`
-}
+// NotificationLogEntry aliases domain.NotificationLogEntry so daemons do not need to import store.
+type NotificationLogEntry = domain.NotificationLogEntry
 
 // StateStore reads and writes live host and service status rows.
 type StateStore interface {
@@ -234,6 +238,111 @@ type EventBus interface {
 // RetentionStore hydrates Scheduler state after cold restarts or HA spare failover.
 type RetentionStore interface {
 	LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error)
+}
+
+// Lease represents a distributed HA ownership lease with a monotonic fencing epoch.
+type Lease struct {
+	Key       string    `json:"key"`
+	Holder    string    `json:"holder"`
+	Epoch     int64     `json:"epoch"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// LeaseStore coordinates single-leader Arbiter election and single-ingestor Broker ownership.
+type LeaseStore interface {
+	AcquireOrRenewLease(ctx context.Context, key, holder string, ttl time.Duration) (Lease, bool, error)
+	ReleaseLease(ctx context.Context, key, holder string) error
+	GetLease(ctx context.Context, key string) (*Lease, error)
+}
+
+// BrokCursor tracks durable per-scheduler ingestion progress across Broker restarts and failovers.
+type BrokCursor struct {
+	SchedulerName  string    `json:"scheduler_name"`
+	SchedulerEpoch int64     `json:"scheduler_epoch"`
+	LastSeq        int64     `json:"last_seq"`
+	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// BrokCursorStore persists per-scheduler ingestion cursors.
+type BrokCursorStore interface {
+	GetBrokCursor(ctx context.Context, schedulerName string) (*BrokCursor, error)
+	SaveBrokCursor(ctx context.Context, cursor BrokCursor) error
+}
+
+// BrokBatchStore provides transactional bulk brok ingestion with optional cursor advancement.
+type BrokBatchStore interface {
+	ApplyBroksBatch(ctx context.Context, broks []domain.Brok) error
+	ApplyBroksBatchWithCursor(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok, lastSeq int64) error
+}
+
+// FencedStateStore supports epoch-guarded state synchronization to prevent split-brain regression.
+type FencedStateStore interface {
+	SyncSchedulerStateFenced(ctx context.Context, schedulerName string, epoch int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error
+}
+
+// PaginatedStateStore executes SQL/store-side paginated listing + exact total counts without full-table materialization.
+type PaginatedStateStore interface {
+	ListHostsPage(ctx context.Context, f HostFilter) (items []domain.HostStatus, total int, err error)
+	ListServicesPage(ctx context.Context, f ServiceFilter) (items []domain.ServiceStatus, total int, err error)
+}
+
+// CanonicalConfigFile stores a versioned canonical .cfg file shared across HA Arbiters.
+type CanonicalConfigFile struct {
+	Path      string    `json:"path"`
+	Content   string    `json:"content"`
+	SHA256    string    `json:"sha256"`
+	Version   int64     `json:"version"`
+	UpdatedBy string    `json:"updated_by"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// CanonicalConfigStore persists canonical .cfg files for active/spare Arbiter consistency.
+type CanonicalConfigStore interface {
+	ListCanonicalConfigFiles(ctx context.Context) ([]CanonicalConfigFile, error)
+	GetCanonicalConfigFile(ctx context.Context, path string) (*CanonicalConfigFile, error)
+	PutCanonicalConfigFile(ctx context.Context, file CanonicalConfigFile, expectedSHA256 string) (*CanonicalConfigFile, error)
+	DeleteCanonicalConfigFile(ctx context.Context, path string) error
+}
+
+// OIDCState holds serializable OIDC authorization flow state for HA multi-Broker SSO.
+type OIDCState struct {
+	CodeVerifier  string
+	Nonce         string
+	CookieBinding string
+	ExpiresAt     time.Time
+}
+
+// AuthSecurityStore extends AuthStore with token revocation, immutable OIDC subject binding, and HA OIDC state.
+type AuthSecurityStore interface {
+	GetUserTokenVersion(ctx context.Context, userID int64) (int64, error)
+	BumpUserTokenVersion(ctx context.Context, userID int64) error
+	GetUserByOIDC(ctx context.Context, issuer, subject string) (*User, error)
+	CreateOIDCUser(ctx context.Context, u User, issuer, subject string) (*User, error)
+	SaveOIDCState(ctx context.Context, state string, data OIDCState) error
+	ConsumeOIDCState(ctx context.Context, state string) (OIDCState, bool, error)
+}
+
+// OutboxEntry persists a pending notification for crash-safe, bounded-retry delivery.
+type OutboxEntry struct {
+	ID             string                     `json:"id"`
+	IdempotencyKey string                     `json:"idempotency_key"`
+	SchedulerName  string                     `json:"scheduler_name"`
+	Request        domain.NotificationRequest `json:"request"`
+	Attempts       int                        `json:"attempts"`
+	MaxAttempts    int                        `json:"max_attempts"`
+	NextAttemptAt  time.Time                  `json:"next_attempt_at"`
+	Status         string                     `json:"status"` // "pending" | "delivered" | "dead_letter"
+	LastError      string                     `json:"last_error,omitempty"`
+	CreatedAt      time.Time                  `json:"created_at"`
+	UpdatedAt      time.Time                  `json:"updated_at"`
+}
+
+// NotificationOutboxStore manages durable alert delivery state.
+type NotificationOutboxStore interface {
+	EnqueueOutbox(ctx context.Context, entry OutboxEntry) error
+	MarkOutboxDelivered(ctx context.Context, id string) error
+	MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error
+	LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]OutboxEntry, error)
 }
 
 // Store aggregates all persistence capabilities required by Broker and API.

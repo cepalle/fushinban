@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React from 'react';
+import type React from 'react';
 import { ExternalLink, FileText, Image, MapPin, Wrench } from 'lucide-react';
 
 export interface ExtInfoMetadata {
@@ -12,7 +12,7 @@ export interface ExtInfoMetadata {
   coords_2d?: string;
 }
 
-export function isSafeHttpUrl(raw?: string): boolean {
+function isSafeHttpUrl(raw?: string): boolean {
   if (!raw) return false;
   const trimmed = raw.trim();
   if (!trimmed) return false;
@@ -35,8 +35,8 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
     return null;
   }
 
-  const safeNotesUrl = isSafeHttpUrl(info.notes_url) ? info.notes_url!.trim() : null;
-  const safeActionUrl = isSafeHttpUrl(info.action_url) ? info.action_url!.trim() : null;
+  const safeNotesUrl = isSafeHttpUrl(info.notes_url) ? (info.notes_url ?? '').trim() : null;
+  const safeActionUrl = isSafeHttpUrl(info.action_url) ? (info.action_url ?? '').trim() : null;
 
   return (
     <div

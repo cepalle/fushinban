@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React from 'react';
+import type React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { ApiError, api, clearAuth, getStoredToken, getStoredUser } from '../api/client';
+import { ApiError, api, clearSession, getSessionUser } from '../api/client';
 import type {
   AuthUser,
   ConfigObjectsResponse,
@@ -51,7 +51,7 @@ function renderWithProviders(ui: React.ReactElement, initialEntries: string[] = 
 
 afterEach(() => {
   vi.restoreAllMocks();
-  clearAuth();
+  clearSession();
   window.history.replaceState(null, '', '/');
 });
 
@@ -83,14 +83,17 @@ describe('LoginPage OIDC SSO', () => {
     expect(screen.queryByRole('link', { name: /Sign in with/i })).not.toBeInTheDocument();
   });
 
-  it('extracts oidc_token from URL hash, fetches /auth/me, saves auth, clears hash, and navigates home', async () => {
-    window.history.replaceState(null, '', '/login#oidc_token=eyJ.mock.jwt');
+  it('renders empty credential inputs by default and authenticates via HttpOnly cookie without localStorage JWT persistence', async () => {
     vi.spyOn(api, 'oidcConfig').mockResolvedValue({
-      enabled: true,
-      provider_name: 'Okta',
+      enabled: false,
+      provider_name: 'SSO',
       login_url: '/api/v1/auth/oidc/login',
     });
-    const meSpy = vi.spyOn(api, 'me').mockResolvedValue(adminUser);
+    const loginSpy = vi.spyOn(api, 'login').mockResolvedValue({
+      token: 'cookie-backed-jwt',
+      expires_at: '2026-12-29T12:00:00Z',
+      user: adminUser,
+    });
     const onLogin = vi.fn();
 
     renderWithProviders(
@@ -101,14 +104,23 @@ describe('LoginPage OIDC SSO', () => {
       ['/login'],
     );
 
+    const usernameInput = screen.getByLabelText('Username');
+    const passwordInput = screen.getByLabelText('Password');
+    expect(usernameInput).toHaveValue('');
+    expect(passwordInput).toHaveValue('');
+
+    fireEvent.change(usernameInput, { target: { value: 'admin' } });
+    fireEvent.change(passwordInput, { target: { value: 's3cr3t-pass' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
     await waitFor(() => {
       expect(screen.getByText('Dashboard Home')).toBeInTheDocument();
     });
-    expect(meSpy).toHaveBeenCalledTimes(1);
+    expect(loginSpy).toHaveBeenCalledWith('admin', 's3cr3t-pass');
     expect(onLogin).toHaveBeenCalledWith(adminUser);
-    expect(getStoredToken()).toBe('eyJ.mock.jwt');
-    expect(getStoredUser()?.username).toBe('admin');
-    expect(window.location.hash).toBe('');
+    expect(getSessionUser()?.username).toBe('admin');
+    expect(localStorage.getItem('shinken_token')).toBeNull();
+    expect(localStorage.getItem('shinken_user')).toBeNull();
   });
 });
 
@@ -138,11 +150,13 @@ describe('PacksPage (Monitoring Packs)', () => {
   ];
 
   it('renders pack cards, previews .cfg files, and installs a pack with SHA-256 banner', async () => {
+    const httpPack = samplePacks[0]!;
+    const pgPack = samplePacks[1]!;
     vi.spyOn(api, 'listPacks')
       .mockResolvedValueOnce(samplePacks)
       .mockResolvedValueOnce([
-        { ...samplePacks[0], installed: true },
-        samplePacks[1],
+        { ...httpPack, installed: true },
+        pgPack,
       ]);
     const installSpy = vi.spyOn(api, 'installPack').mockResolvedValue({
       ok: true,
@@ -548,9 +562,23 @@ describe('ExtInfo rendering on HostDetailPage & ServiceDetailPage', () => {
 
 describe('Layout v3 navigation links', () => {
   it('exposes Monitoring Packs and Operations links in sidebar', () => {
+    vi.spyOn(api, 'overview').mockResolvedValue({
+      hosts_by_state: {},
+      services_by_state: {},
+      total_hosts: 0,
+      total_services: 0,
+      unhandled_problems: 0,
+      root_problems: 0,
+      impacted_nodes: 0,
+      bp_rule_services: 0,
+      daemons_total: 0,
+      daemons_healthy: 0,
+      storage_backend: 'PostgreSQL 16',
+      top_impacts: [],
+    });
     renderWithProviders(
       <Routes>
-        <Route element={<Layout user={adminUser} streamStatus="live" events={[]} onLogout={() => undefined} />}>
+        <Route element={<Layout user={adminUser} streamStatus="live" onLogout={() => undefined} />}>
           <Route index element={<div>Home</div>} />
         </Route>
       </Routes>,

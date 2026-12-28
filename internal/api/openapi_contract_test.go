@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package api
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+func loadOpenAPISpec(t *testing.T) map[string]any {
+	t.Helper()
+	specPath := filepath.Join("..", "..", "api", "openapi.yaml")
+	raw, err := os.ReadFile(specPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", specPath, err)
+	}
+	doc, err := parseYAMLDocument(string(raw))
+	if err != nil {
+		t.Fatalf("parse %s: %v", specPath, err)
+	}
+	return doc
+}
+
+func TestOpenAPI_ParsesAndValidatesOpenAPI31(t *testing.T) {
+	doc := loadOpenAPISpec(t)
+
+	if got, _ := doc["openapi"].(string); got != "3.1.0" {
+		t.Fatalf("expected openapi: 3.1.0, got %q", got)
+	}
+
+	info, ok := doc["info"].(map[string]any)
+	if !ok {
+		t.Fatal("missing top-level info object")
+	}
+	if s, _ := info["title"].(string); strings.TrimSpace(s) == "" {
+		t.Fatal("info.title must be non-empty")
+	}
+	if s, _ := info["version"].(string); strings.TrimSpace(s) == "" {
+		t.Fatal("info.version must be non-empty")
+	}
+
+	components, ok := doc["components"].(map[string]any)
+	if !ok {
+		t.Fatal("missing top-level components object")
+	}
+
+	// Verify required security schemes.
+	secSchemes, ok := components["securitySchemes"].(map[string]any)
+	if !ok {
+		t.Fatal("missing components.securitySchemes")
+	}
+	for _, wantScheme := range []string{"bearerAuth", "sessionCookie", "streamTicket", "metricsToken"} {
+		if _, exists := secSchemes[wantScheme]; !exists {
+			t.Fatalf("missing security scheme %q", wantScheme)
+		}
+	}
+	if sc, _ := secSchemes["sessionCookie"].(map[string]any); sc["name"] != SessionCookieName || sc["in"] != "cookie" {
+		t.Fatalf("sessionCookie scheme mismatch: %#v", sc)
+	}
+	if ba, _ := secSchemes["bearerAuth"].(map[string]any); ba["type"] != "http" || ba["scheme"] != "bearer" {
+		t.Fatalf("bearerAuth scheme mismatch: %#v", ba)
+	}
+
+	// Validate every $ref and security scheme reference recursively across the entire document.
+	var walk func(path string, v any)
+	walk = func(path string, v any) {
+		switch node := v.(type) {
+		case map[string]any:
+			if refRaw, hasRef := node["$ref"]; hasRef {
+				ref, ok := refRaw.(string)
+				if !ok || !strings.HasPrefix(ref, "#/components/") {
+					t.Errorf("%s: invalid $ref %#v", path, refRaw)
+				} else {
+					parts := strings.Split(strings.TrimPrefix(ref, "#/components/"), "/")
+					if len(parts) != 2 {
+						t.Errorf("%s: unsupported $ref path %q", path, ref)
+					} else {
+						sec, _ := components[parts[0]].(map[string]any)
+						if sec == nil || sec[parts[1]] == nil {
+							t.Errorf("%s: unresolved $ref %q", path, ref)
+						}
+					}
+				}
+			}
+			if secRaw, hasSec := node["security"]; hasSec {
+				if arr, ok := secRaw.([]any); ok {
+					for i, item := range arr {
+						req, ok := item.(map[string]any)
+						if !ok {
+							t.Errorf("%s.security[%d]: expected map, got %T", path, i, item)
+							continue
+						}
+						for schemeName := range req {
+							if _, exists := secSchemes[schemeName]; !exists {
+								t.Errorf("%s.security[%d]: unknown security scheme %q", path, i, schemeName)
+							}
+						}
+					}
+				}
+			}
+			for k, child := range node {
+				walk(path+"."+k, child)
+			}
+		case []any:
+			for i, item := range node {
+				walk(fmt.Sprintf("%s[%d]", path, i), item)
+			}
+		}
+	}
+	walk("$", doc)
+}
+
+func TestOpenAPI_CoversAllRouterEndpoints(t *testing.T) {
+	doc := loadOpenAPISpec(t)
+
+	// Extract every route registered in router.go via Go AST parsing.
+	routerRoutes := extractRouterEndpoints(t, "router.go")
+	if len(routerRoutes) == 0 {
+		t.Fatal("failed to extract any routes from router.go")
+	}
+
+	pathsObj, ok := doc["paths"].(map[string]any)
+	if !ok {
+		t.Fatal("missing top-level paths object in openapi.yaml")
+	}
+
+	httpMethods := map[string]bool{
+		"get": true, "post": true, "put": true, "patch": true, "delete": true, "head": true, "options": true,
+	}
+
+	specRoutes := make(map[string]map[string]any)
+	opIDs := make(map[string]string)
+
+	for pathStr, rawItem := range pathsObj {
+		pathItem, ok := rawItem.(map[string]any)
+		if !ok {
+			t.Fatalf("path %q must be a mapping", pathStr)
+		}
+		for method, rawOp := range pathItem {
+			mLower := strings.ToLower(method)
+			if !httpMethods[mLower] {
+				continue
+			}
+			op, ok := rawOp.(map[string]any)
+			if !ok {
+				t.Fatalf("%s %s operation must be a mapping", strings.ToUpper(mLower), pathStr)
+			}
+			key := strings.ToUpper(mLower) + " " + pathStr
+			specRoutes[key] = op
+
+			if summary, _ := op["summary"].(string); strings.TrimSpace(summary) == "" {
+				t.Errorf("%s: missing summary", key)
+			}
+			opID, _ := op["operationId"].(string)
+			if strings.TrimSpace(opID) == "" {
+				t.Errorf("%s: missing operationId", key)
+			} else if prev, dup := opIDs[opID]; dup {
+				t.Errorf("duplicate operationId %q used by both %s and %s", opID, prev, key)
+			} else {
+				opIDs[opID] = key
+			}
+			if tags, _ := op["tags"].([]any); len(tags) == 0 {
+				t.Errorf("%s: missing tags", key)
+			}
+			if resps, _ := op["responses"].(map[string]any); len(resps) == 0 {
+				t.Errorf("%s: missing responses", key)
+			}
+		}
+	}
+
+	// Bidirectional route parity: router.go <-> api/openapi.yaml.
+	var missingFromSpec []string
+	for route := range routerRoutes {
+		if _, exists := specRoutes[route]; !exists {
+			missingFromSpec = append(missingFromSpec, route)
+		}
+	}
+	sort.Strings(missingFromSpec)
+	if len(missingFromSpec) > 0 {
+		t.Errorf("routes registered in router.go but missing from api/openapi.yaml:\n  %s", strings.Join(missingFromSpec, "\n  "))
+	}
+
+	var extraInSpec []string
+	for route := range specRoutes {
+		if !routerRoutes[route] {
+			extraInSpec = append(extraInSpec, route)
+		}
+	}
+	sort.Strings(extraInSpec)
+	if len(extraInSpec) > 0 {
+		t.Errorf("routes documented in api/openapi.yaml but not registered in router.go:\n  %s", strings.Join(extraInSpec, "\n  "))
+	}
+
+	// Verify critical query/header parameters on key endpoints.
+	components := doc["components"].(map[string]any)
+	paramComponents := components["parameters"].(map[string]any)
+
+	resolveOpParams := func(route string) map[string]string {
+		op := specRoutes[route]
+		if op == nil {
+			return nil
+		}
+		out := make(map[string]string)
+		rawParams, _ := op["parameters"].([]any)
+		for _, p := range rawParams {
+			pm, _ := p.(map[string]any)
+			if pm == nil {
+				continue
+			}
+			if ref, ok := pm["$ref"].(string); ok {
+				name := strings.TrimPrefix(ref, "#/components/parameters/")
+				pm, _ = paramComponents[name].(map[string]any)
+			}
+			if pm != nil {
+				name, _ := pm["name"].(string)
+				in, _ := pm["in"].(string)
+				if name != "" {
+					out[name] = in
+				}
+			}
+		}
+		return out
+	}
+
+	for _, paginatedRoute := range []string{"GET /api/v1/hosts", "GET /api/v1/services", "GET /api/v1/problems"} {
+		params := resolveOpParams(paginatedRoute)
+		for _, want := range []string{"limit", "cursor", "envelope"} {
+			if params[want] != "query" {
+				t.Errorf("%s: missing query parameter %q", paginatedRoute, want)
+			}
+		}
+	}
+
+	impactParams := resolveOpParams("GET /api/v1/impact-graph")
+	for _, want := range []string{"root", "radius", "max_nodes"} {
+		if impactParams[want] != "query" {
+			t.Errorf("GET /api/v1/impact-graph: missing query parameter %q", want)
+		}
+	}
+
+	saveCfgParams := resolveOpParams("PUT /api/v1/config/file")
+	if saveCfgParams["If-Match"] != "header" {
+		t.Errorf("PUT /api/v1/config/file: missing header parameter If-Match")
+	}
+
+	streamParams := resolveOpParams("GET /api/v1/stream")
+	if streamParams["Last-Event-ID"] != "header" || streamParams["ticket"] != "query" || streamParams["include_perfdata"] != "query" {
+		t.Errorf("GET /api/v1/stream: missing expected stream params, got %v", streamParams)
+	}
+}
+
+func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
+	doc := loadOpenAPISpec(t)
+	components := doc["components"].(map[string]any)
+	schemas, ok := components["schemas"].(map[string]any)
+	if !ok {
+		t.Fatal("missing components.schemas")
+	}
+
+	assertSchemaMatchesStruct := func(schemaName string, sample any) {
+		t.Helper()
+		rawSchema, exists := schemas[schemaName]
+		if !exists {
+			t.Errorf("missing component schema %q", schemaName)
+			return
+		}
+		schemaObj, ok := rawSchema.(map[string]any)
+		if !ok {
+			t.Errorf("schema %q is not an object", schemaName)
+			return
+		}
+		props, ok := schemaObj["properties"].(map[string]any)
+		if !ok {
+			t.Errorf("schema %q missing properties", schemaName)
+			return
+		}
+
+		goFields := structJSONFields(reflect.TypeOf(sample))
+		for field := range goFields {
+			if _, ok := props[field]; !ok {
+				t.Errorf("schema %q missing Go struct JSON field %q", schemaName, field)
+			}
+		}
+		for prop := range props {
+			if !goFields[prop] {
+				t.Errorf("schema %q has extra property %q not present on Go struct %T", schemaName, prop, sample)
+			}
+		}
+	}
+
+	assertSchemaMatchesStruct("HostStatus", domain.HostStatus{})
+	assertSchemaMatchesStruct("ServiceStatus", domain.ServiceStatus{})
+	assertSchemaMatchesStruct("PerfMetric", domain.PerfMetric{})
+	assertSchemaMatchesStruct("PerfdataPoint", domain.PerfdataPoint{})
+	assertSchemaMatchesStruct("OverviewStats", store.OverviewStats{})
+	assertSchemaMatchesStruct("ProblemSummary", store.ProblemSummary{})
+	assertSchemaMatchesStruct("ProblemDetails", ProblemDetails{})
+	assertSchemaMatchesStruct("ValidationIssue", config.ValidationIssue{})
+	assertSchemaMatchesStruct("ValidationResult", config.ValidationResult{})
+	assertSchemaMatchesStruct("ConfigFileEntry", domain.ConfigFileEntry{})
+	assertSchemaMatchesStruct("ConfigRevision", domain.ConfigRevision{})
+	assertSchemaMatchesStruct("User", store.User{})
+	assertSchemaMatchesStruct("StreamEvent", domain.StreamEvent{})
+	assertSchemaMatchesStruct("RetentionStats", domain.RetentionStats{})
+	assertSchemaMatchesStruct("DiscoveryRun", domain.DiscoveryRun{})
+	assertSchemaMatchesStruct("DiscoveryHostResult", domain.DiscoveryHostResult{})
+	assertSchemaMatchesStruct("PackManifest", domain.PackManifest{})
+	assertSchemaMatchesStruct("Downtime", domain.Downtime{})
+	assertSchemaMatchesStruct("ContactDowntime", domain.ContactDowntime{})
+	assertSchemaMatchesStruct("Acknowledgement", domain.Acknowledgement{})
+	assertSchemaMatchesStruct("Comment", domain.Comment{})
+	assertSchemaMatchesStruct("StateHistoryEntry", domain.StateHistoryEntry{})
+	assertSchemaMatchesStruct("NotificationLogEntry", domain.NotificationLogEntry{})
+	assertSchemaMatchesStruct("AuditEntry", domain.AuditEntry{})
+	assertSchemaMatchesStruct("TopologySnapshot", rpc.TopologySnapshot{})
+	assertSchemaMatchesStruct("ReloadResponse", rpc.ReloadResponse{})
+	assertSchemaMatchesStruct("PassiveCheckRequest", rpc.PassiveCheckRequest{})
+	assertSchemaMatchesStruct("LivestatusResult", livestatus.Result{})
+	assertSchemaMatchesStruct("MigrationReport", config.MigrationReport{})
+	assertSchemaMatchesStruct("MigrationItem", config.MigrationItem{})
+	assertSchemaMatchesStruct("MigratedFile", config.MigratedFile{})
+	assertSchemaMatchesStruct("Realm", domain.Realm{})
+	assertSchemaMatchesStruct("DaemonInfo", domain.DaemonInfo{})
+	assertSchemaMatchesStruct("DaemonStats", domain.DaemonStats{})
+
+	// Verify PaginatedResponse & SaveConfigFileRequest critical contract fields.
+	for schemaName, wantFields := range map[string][]string{
+		"PaginatedResponse":     {"items", "total", "limit", "next_cursor"},
+		"SaveConfigFileRequest": {"path", "content", "message", "expected_sha256"},
+		"PerfdataPoint":         {"time", "host_name", "metric", "value", "min", "max"},
+		"OverviewStats":         {"storage_backend", "top_impacts", "hosts_by_state", "services_by_state"},
+		"ProblemDetails":        {"type", "title", "status", "detail", "code", "request_id", "errors"},
+	} {
+		schemaObj, _ := schemas[schemaName].(map[string]any)
+		props, _ := schemaObj["properties"].(map[string]any)
+		for _, f := range wantFields {
+			if props[f] == nil {
+				t.Errorf("schema %q missing required contract property %q", schemaName, f)
+			}
+		}
+	}
+}
+
+func structJSONFields(rt reflect.Type) map[string]bool {
+	for rt.Kind() == reflect.Pointer {
+		rt = rt.Elem()
+	}
+	out := make(map[string]bool)
+	for i := range rt.NumField() {
+		f := rt.Field(i)
+		if !f.IsExported() {
+			continue
+		}
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if f.Anonymous && name == "" {
+			for k := range structJSONFields(f.Type) {
+				out[k] = true
+			}
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		out[name] = true
+	}
+	return out
+}
+
+func extractRouterEndpoints(t *testing.T, routerFile string) map[string]bool {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, routerFile, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", routerFile, err)
+	}
+
+	routes := make(map[string]bool)
+	ast.Inspect(file, func(n ast.Node) bool {
+		fn, ok := n.(*ast.FuncDecl)
+		if !ok || fn.Name == nil || fn.Name.Name != "routes" {
+			return true
+		}
+		ast.Inspect(fn.Body, func(inner ast.Node) bool {
+			call, ok := inner.(*ast.CallExpr)
+			if !ok || len(call.Args) < 2 {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "HandleFunc" {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			pattern, err := strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Fatalf("unquote route pattern %s: %v", lit.Value, err)
+			}
+			parts := strings.Fields(pattern)
+			if len(parts) != 2 {
+				t.Fatalf("unexpected route pattern %q (expected 'METHOD /path')", pattern)
+			}
+			routes[strings.ToUpper(parts[0])+" "+parts[1]] = true
+			return true
+		})
+		return false
+	})
+	return routes
+}
+
+// --- Self-contained strict YAML 1.2 subset parser (zero external dependencies) ---
+
+type yamlLine struct {
+	num     int
+	indent  int
+	content string
+}
+
+type yamlParser struct {
+	lines []yamlLine
+	pos   int
+}
+
+func parseYAMLDocument(src string) (map[string]any, error) {
+	rawLines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	lines := make([]yamlLine, 0, len(rawLines))
+	for i, raw := range rawLines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || trimmed == "---" || trimmed == "..." {
+			continue
+		}
+		indent := 0
+		for indent < len(raw) {
+			if raw[indent] == ' ' {
+				indent++
+			} else if raw[indent] == '\t' {
+				return nil, fmt.Errorf("line %d: tabs are not allowed in YAML indentation", i+1)
+			} else {
+				break
+			}
+		}
+		content := stripYAMLComment(raw[indent:])
+		content = strings.TrimRight(content, " ")
+		if content == "" {
+			continue
+		}
+		lines = append(lines, yamlLine{num: i + 1, indent: indent, content: content})
+	}
+	if len(lines) == 0 {
+		return nil, fmt.Errorf("empty YAML document")
+	}
+	p := &yamlParser{lines: lines}
+	val, err := p.parseBlock(lines[0].indent)
+	if err != nil {
+		return nil, err
+	}
+	if p.pos < len(p.lines) {
+		return nil, fmt.Errorf("line %d: unexpected trailing content %q", p.lines[p.pos].num, p.lines[p.pos].content)
+	}
+	root, ok := val.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("YAML root must be a mapping, got %T", val)
+	}
+	return root, nil
+}
+
+func stripYAMLComment(s string) string {
+	var quote byte
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if quote == '"' && c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+func (p *yamlParser) parseBlock(indent int) (any, error) {
+	if p.pos >= len(p.lines) {
+		return nil, nil
+	}
+	ln := p.lines[p.pos]
+	if ln.indent < indent {
+		return nil, nil
+	}
+	if isYAMLSeqLine(ln.content) {
+		return p.parseSequence(ln.indent)
+	}
+	return p.parseMapping(ln.indent)
+}
+
+func isYAMLSeqLine(s string) bool {
+	return s == "-" || strings.HasPrefix(s, "- ")
+}
+
+func (p *yamlParser) parseSequence(indent int) ([]any, error) {
+	var out []any
+	for p.pos < len(p.lines) {
+		ln := p.lines[p.pos]
+		if ln.indent < indent {
+			break
+		}
+		if ln.indent > indent {
+			return nil, fmt.Errorf("line %d: unexpected sequence indentation %d (want %d)", ln.num, ln.indent, indent)
+		}
+		if !isYAMLSeqLine(ln.content) {
+			break
+		}
+		p.pos++
+		rest := ""
+		if len(ln.content) > 1 {
+			rest = strings.TrimSpace(ln.content[2:])
+		}
+		if rest == "" {
+			if p.pos < len(p.lines) && p.lines[p.pos].indent > indent {
+				child, err := p.parseBlock(p.lines[p.pos].indent)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, child)
+			} else {
+				out = append(out, nil)
+			}
+			continue
+		}
+		// Inline mapping item starting on the same line as "- key: val".
+		if key, valStr, ok := splitYAMLMapping(rest); ok {
+			itemMap := make(map[string]any)
+			val, err := p.parseMappingValue(ln.num, indent+2, valStr)
+			if err != nil {
+				return nil, err
+			}
+			itemMap[key] = val
+			if p.pos < len(p.lines) && p.lines[p.pos].indent > indent {
+				subIndent := p.lines[p.pos].indent
+				if subIndent < indent+2 {
+					return nil, fmt.Errorf("line %d: invalid nested mapping indent under sequence", p.lines[p.pos].num)
+				}
+				extra, err := p.parseMapping(subIndent)
+				if err != nil {
+					return nil, err
+				}
+				for k, v := range extra {
+					if _, dup := itemMap[k]; dup {
+						return nil, fmt.Errorf("line %d: duplicate mapping key %q", ln.num, k)
+					}
+					itemMap[k] = v
+				}
+			}
+			out = append(out, itemMap)
+			continue
+		}
+		scalar, err := parseYAMLScalar(rest)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", ln.num, err)
+		}
+		out = append(out, scalar)
+	}
+	return out, nil
+}
+
+func (p *yamlParser) parseMapping(indent int) (map[string]any, error) {
+	out := make(map[string]any)
+	for p.pos < len(p.lines) {
+		ln := p.lines[p.pos]
+		if ln.indent < indent {
+			break
+		}
+		if ln.indent > indent {
+			return nil, fmt.Errorf("line %d: unexpected mapping indentation %d (want %d)", ln.num, ln.indent, indent)
+		}
+		if isYAMLSeqLine(ln.content) {
+			break
+		}
+		key, valStr, ok := splitYAMLMapping(ln.content)
+		if !ok {
+			return nil, fmt.Errorf("line %d: expected 'key: value', got %q", ln.num, ln.content)
+		}
+		if _, dup := out[key]; dup {
+			return nil, fmt.Errorf("line %d: duplicate key %q", ln.num, key)
+		}
+		p.pos++
+		val, err := p.parseMappingValue(ln.num, indent, valStr)
+		if err != nil {
+			return nil, err
+		}
+		out[key] = val
+	}
+	return out, nil
+}
+
+func (p *yamlParser) parseMappingValue(lineNum, parentIndent int, valStr string) (any, error) {
+	if valStr == "" {
+		if p.pos < len(p.lines) && p.lines[p.pos].indent > parentIndent {
+			return p.parseBlock(p.lines[p.pos].indent)
+		}
+		return nil, nil
+	}
+	if valStr == ">" || valStr == ">-" || valStr == "|" || valStr == "|-" {
+		var parts []string
+		for p.pos < len(p.lines) && p.lines[p.pos].indent > parentIndent {
+			parts = append(parts, p.lines[p.pos].content)
+			p.pos++
+		}
+		sep := "\n"
+		if strings.HasPrefix(valStr, ">") {
+			sep = " "
+		}
+		return strings.Join(parts, sep), nil
+	}
+	scalar, err := parseYAMLScalar(valStr)
+	if err != nil {
+		return nil, fmt.Errorf("line %d: %w", lineNum, err)
+	}
+	return scalar, nil
+}
+
+func splitYAMLMapping(s string) (key, val string, ok bool) {
+	var quote byte
+	escaped := false
+	colonIdx := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if quote == '"' && c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == ':' && (i+1 == len(s) || s[i+1] == ' ') {
+			colonIdx = i
+			break
+		}
+	}
+	if colonIdx <= 0 {
+		return "", "", false
+	}
+	rawKey := strings.TrimSpace(s[:colonIdx])
+	k, err := unquoteYAMLString(rawKey)
+	if err != nil {
+		return "", "", false
+	}
+	val = strings.TrimSpace(s[colonIdx+1:])
+	return k, val, true
+}
+
+func parseYAMLScalar(s string) (any, error) {
+	s = strings.TrimSpace(s)
+	switch s {
+	case "{}":
+		return map[string]any{}, nil
+	case "[]":
+		return []any{}, nil
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	case "null", "~":
+		return nil, nil
+	}
+	if strings.HasPrefix(s, "\"") || strings.HasPrefix(s, "'") {
+		return unquoteYAMLString(s)
+	}
+	if strings.Contains(s, ": ") || strings.HasSuffix(s, ":") {
+		return nil, fmt.Errorf("unquoted plain scalar %q contains ':' mapping indicator (must be quoted)", s)
+	}
+	if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return i, nil
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return f, nil
+	}
+	return s, nil
+}
+
+func unquoteYAMLString(s string) (string, error) {
+	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
+		return strconv.Unquote(s)
+	}
+	if len(s) >= 2 && s[0] == '\'' && s[len(s)-1] == '\'' {
+		return strings.ReplaceAll(s[1:len(s)-1], "''", "'"), nil
+	}
+	return s, nil
+}

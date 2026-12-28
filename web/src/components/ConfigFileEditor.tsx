@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React, { useEffect, useMemo, useState } from 'react';
+import type React from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -31,7 +32,6 @@ function computeLineDiff(before: string, after: string): DiffLine[] {
   if (a.length === 0) return b.map((text) => ({ kind: 'add', text }));
   if (b.length === 0) return a.map((text) => ({ kind: 'del', text }));
 
-  // Bound DP matrix size for huge files.
   if (a.length * b.length > 250_000) {
     return [
       ...a.map((text) => ({ kind: 'del' as const, text })),
@@ -42,12 +42,15 @@ function computeLineDiff(before: string, after: string): DiffLine[] {
   const m = a.length;
   const n = b.length;
   const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
+  for (let i = m - 1; i >= 0; i -= 1) {
+    const row = dp[i];
+    const nextRow = dp[i + 1];
+    if (!row || !nextRow) continue;
+    for (let j = n - 1; j >= 0; j -= 1) {
       if (a[i] === b[j]) {
-        dp[i][j] = dp[i + 1][j + 1] + 1;
+        row[j] = (nextRow[j + 1] ?? 0) + 1;
       } else {
-        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+        row[j] = Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
       }
     }
   }
@@ -56,23 +59,27 @@ function computeLineDiff(before: string, after: string): DiffLine[] {
   let i = 0;
   let j = 0;
   while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      out.push({ kind: 'same', text: a[i] });
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      out.push({ kind: 'del', text: a[i] });
-      i++;
+    const ai = a[i] ?? '';
+    const bj = b[j] ?? '';
+    if (ai === bj) {
+      out.push({ kind: 'same', text: ai });
+      i += 1;
+      j += 1;
+    } else if ((dp[i + 1]?.[j] ?? 0) >= (dp[i]?.[j + 1] ?? 0)) {
+      out.push({ kind: 'del', text: ai });
+      i += 1;
     } else {
-      out.push({ kind: 'add', text: b[j] });
-      j++;
+      out.push({ kind: 'add', text: bj });
+      j += 1;
     }
   }
   while (i < m) {
-    out.push({ kind: 'del', text: a[i++] });
+    out.push({ kind: 'del', text: a[i] ?? '' });
+    i += 1;
   }
   while (j < n) {
-    out.push({ kind: 'add', text: b[j++] });
+    out.push({ kind: 'add', text: b[j] ?? '' });
+    j += 1;
   }
   return out;
 }
@@ -113,6 +120,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState('');
   const [saveError, setSaveError] = useState('');
+  const [saveErrorCode, setSaveErrorCode] = useState('');
   const [saveIssues, setSaveIssues] = useState<ValidationIssue[]>([]);
 
   const [filterRevsBySelected, setFilterRevsBySelected] = useState(false);
@@ -121,22 +129,21 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [rollbackBanner, setRollbackBanner] = useState('');
   const [rollbackError, setRollbackError] = useState('');
 
-  const revFilterPath = filterRevsBySelected && selectedPath && !creatingNew ? selectedPath : undefined;
+  const revFilterPath =
+    filterRevsBySelected && selectedPath && !creatingNew ? selectedPath : undefined;
 
-  const {
-    data: revisions = [],
-    isLoading: loadingRevisions,
-  } = useQuery({
+  const { data: revisions = [], isLoading: loadingRevisions } = useQuery({
     queryKey: ['config-revisions', revFilterPath ?? '__all__'],
     queryFn: () => api.listConfigRevisions(revFilterPath),
     retry: false,
   });
 
-  const loadFile = async (path: string) => {
+  const loadFile = useCallback(async (path: string) => {
     setSelectedPath(path);
     setCreatingNew(false);
     setConfirmDelete(false);
     setSaveError('');
+    setSaveErrorCode('');
     setSaveIssues([]);
     setLoadingFile(true);
     try {
@@ -149,14 +156,14 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     } finally {
       setLoadingFile(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (!creatingNew && !selectedPath && files.length > 0) {
-      void loadFile(files[0].path);
+    const firstFile = files[0];
+    if (!creatingNew && !selectedPath && firstFile) {
+      void loadFile(firstFile.path);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [files, creatingNew, selectedPath]);
+  }, [files, creatingNew, selectedPath, loadFile]);
 
   const startNewFile = () => {
     setCreatingNew(true);
@@ -169,6 +176,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     setConfirmDelete(false);
     setSaveSuccess('');
     setSaveError('');
+    setSaveErrorCode('');
     setSaveIssues([]);
   };
 
@@ -188,12 +196,16 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     setSaving(true);
     setSaveSuccess('');
     setSaveError('');
+    setSaveErrorCode('');
     setSaveIssues([]);
     try {
       const res = await api.saveConfigFile({
         path: targetPath,
         content: editorContent,
-        message: commitMessage.trim() || (creatingNew ? `Create ${targetPath}` : `Update ${targetPath}`),
+        message:
+          commitMessage.trim() || (creatingNew ? `Create ${targetPath}` : `Update ${targetPath}`),
+        // Optimistic concurrency lock when updating an existing file.
+        ...(!creatingNew && loadedSha ? { expected_sha256: loadedSha } : {}),
       });
       setCreatingNew(false);
       setSelectedPath(res.path || targetPath);
@@ -214,6 +226,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     } catch (err) {
       if (err instanceof ApiError) {
         setSaveError(err.message);
+        setSaveErrorCode(err.code ?? '');
         setSaveIssues(err.errors ?? []);
       } else {
         setSaveError(err instanceof Error ? err.message : 'Failed to save configuration file');
@@ -227,6 +240,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     if (!isAdmin || !selectedPath || creatingNew) return;
     setDeleting(true);
     setSaveError('');
+    setSaveErrorCode('');
     setSaveSuccess('');
     try {
       await api.deleteConfigFile(selectedPath);
@@ -270,7 +284,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         await loadFile(rev.path);
       }
     } catch (err) {
-      setRollbackError(err instanceof Error ? err.message : `Rollback failed for revision #${rev.id}`);
+      setRollbackError(
+        err instanceof Error ? err.message : `Rollback failed for revision #${rev.id}`,
+      );
     } finally {
       setRollingBackId(null);
     }
@@ -285,11 +301,12 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     >
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
         <div className="flex items-center gap-2.5">
-          <FileCode2 className="h-4 w-4 text-sky-500" />
+          <FileCode2 className="h-4 w-4 text-sky-500" aria-hidden="true" />
           <div>
             <h2 className="text-base font-semibold">Config File Editor &amp; Revisions</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Edit live Arbiter .cfg files with atomic validation, hot reload, line-diff history, and 1-click rollback.
+              Edit live Arbiter .cfg files with optimistic locking, atomic validation, hot reload,
+              line-diff history, and 1-click rollback.
             </p>
           </div>
         </div>
@@ -303,7 +320,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
-            <RefreshCw className="h-3.5 w-3.5" /> Refresh Files
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh Files
           </button>
           {isAdmin && (
             <button
@@ -311,7 +328,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               onClick={startNewFile}
               className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
             >
-              <FilePlus2 className="h-3.5 w-3.5" /> New .cfg File
+              <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" /> New .cfg File
             </button>
           )}
         </div>
@@ -334,7 +351,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                   : 'Unable to load config files.'}
             </div>
           ) : files.length === 0 ? (
-            <div className="py-6 text-center text-xs text-slate-500">No editable .cfg files found.</div>
+            <div className="py-6 text-center text-xs text-slate-500">
+              No editable .cfg files found.
+            </div>
           ) : (
             <div className="space-y-1 max-h-[420px] overflow-y-auto pr-1">
               {files.map((f) => {
@@ -367,7 +386,10 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <div className="flex flex-wrap items-center justify-between gap-2">
             {creatingNew ? (
               <div className="flex-1 min-w-[220px]">
-                <label htmlFor="new-cfg-path" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                <label
+                  htmlFor="new-cfg-path"
+                  className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+                >
                   New .cfg File Path
                 </label>
                 <input
@@ -403,7 +425,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                       onClick={() => void handleDelete()}
                       className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       {deleting ? 'Deleting…' : 'Confirm Delete'}
                     </button>
                     <button
@@ -420,7 +442,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                     onClick={() => setConfirmDelete(true)}
                     className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20"
                   >
-                    <Trash2 className="h-3.5 w-3.5" /> Delete File
+                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Delete File
                   </button>
                 )}
               </div>
@@ -434,13 +456,20 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             onChange={(e) => setEditorContent(e.target.value)}
             readOnly={!isAdmin}
             disabled={loadingFile || (!creatingNew && !selectedPath)}
-            placeholder={loadingFile ? 'Loading file content…' : 'Select a file on the left or click New .cfg File.'}
+            placeholder={
+              loadingFile
+                ? 'Loading file content…'
+                : 'Select a file on the left or click New .cfg File.'
+            }
             className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none disabled:opacity-60"
           />
 
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[220px]">
-              <label htmlFor="cfg-commit-message" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+              <label
+                htmlFor="cfg-commit-message"
+                className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+              >
                 Commit Message
               </label>
               <input
@@ -459,7 +488,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                 disabled={saving || loadingFile || !activeTargetPath.trim()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <Save className="h-3.5 w-3.5" />
+                <Save className="h-3.5 w-3.5" aria-hidden="true" />
                 {saving ? 'Validating & Reloading…' : 'Save & Hot Reload'}
               </button>
             ) : (
@@ -472,7 +501,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               role="status"
               className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-700 dark:text-emerald-300"
             >
-              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
               <span>{saveSuccess}</span>
             </div>
           )}
@@ -482,9 +511,25 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               role="alert"
               className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 space-y-2 text-xs text-rose-700 dark:text-rose-300"
             >
-              <div className="flex items-center gap-2 font-semibold">
-                <XCircle className="h-4 w-4 shrink-0" />
-                <span>Arbiter rejected configuration change</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                <div className="flex items-center gap-2">
+                  <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    {saveErrorCode === 'sha256_mismatch' || saveErrorCode === 'precondition_failed'
+                      ? 'Concurrent modification conflict detected'
+                      : 'Arbiter rejected configuration change'}
+                  </span>
+                </div>
+                {(saveErrorCode === 'sha256_mismatch' || saveErrorCode === 'precondition_failed') &&
+                  selectedPath && (
+                    <button
+                      type="button"
+                      onClick={() => void loadFile(selectedPath)}
+                      className="rounded-md border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/30"
+                    >
+                      Reload Latest Version
+                    </button>
+                  )}
               </div>
               {saveError && (
                 <div className="whitespace-pre-wrap font-mono text-[11px]">{saveError}</div>
@@ -514,7 +559,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
       <div className="border-t border-slate-200 dark:border-slate-800 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            <History className="h-4 w-4 text-indigo-500" />
+            <History className="h-4 w-4 text-indigo-500" aria-hidden="true" />
             <h3 className="text-sm font-semibold">Revision History ({revisions.length})</h3>
           </div>
           {selectedPath && !creatingNew && (
@@ -546,13 +591,16 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             role="status"
             className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-700 dark:text-emerald-300"
           >
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{rollbackBanner}</span>
           </div>
         )}
 
         {rollbackError && (
-          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300"
+          >
             {rollbackError}
           </div>
         )}
@@ -561,7 +609,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <div className="py-6 text-center text-xs text-slate-400">Loading revision history…</div>
         ) : revisions.length === 0 ? (
           <div className="py-6 text-center text-xs text-slate-500">
-            No configuration revisions recorded yet. Save an edit above to create the first revision.
+            No configuration revisions recorded yet. Save an edit above to create the first
+            revision.
           </div>
         ) : (
           <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
@@ -579,20 +628,30 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
                         #{rev.id}
                       </span>
-                      <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">{rev.path}</span>
-                      <span className="text-slate-700 dark:text-slate-200">{rev.message || 'Config edit'}</span>
+                      <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
+                        {rev.path}
+                      </span>
+                      <span className="text-slate-700 dark:text-slate-200">
+                        {rev.message || 'Config edit'}
+                      </span>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-[11px] text-slate-500">
-                        by {rev.author} · {rev.sha256.slice(0, 8)} · {new Date(rev.created_at).toLocaleString()}
+                        by {rev.author} · {rev.sha256.slice(0, 8)} ·{' '}
+                        {new Date(rev.created_at).toLocaleString()}
                       </span>
                       <button
                         type="button"
+                        aria-expanded={isDiffOpen}
                         onClick={() => setExpandedDiffId(isDiffOpen ? null : rev.id)}
                         className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-medium hover:bg-slate-200/70 dark:hover:bg-slate-800"
                       >
-                        {isDiffOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                        {isDiffOpen ? (
+                          <ChevronDown className="h-3 w-3" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" aria-hidden="true" />
+                        )}
                         Diff
                       </button>
                       {isAdmin && (
@@ -602,7 +661,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                           onClick={() => void handleRollback(rev)}
                           className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                         >
-                          <RotateCcw className="h-3 w-3" />
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
                           {rollingBackId === rev.id ? 'Rolling back…' : 'Rollback'}
                         </button>
                       )}

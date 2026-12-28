@@ -1077,7 +1077,11 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 
 	// 6. Stream terminates cleanly with event: session_expired when JWT exp elapses.
 	shortAuth := NewAuthManager(string(srv.auth.secret), time.Second)
-	shortTok, _, err := shortAuth.IssueToken(&store.User{ID: 1, Username: "shortuser", Role: "viewer"})
+	shortVer, err := st.GetUserTokenVersion(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	shortTok, _, err := shortAuth.IssueTokenWithVersion(&store.User{ID: 1, Username: "shortuser", Role: "viewer"}, shortVer)
 	if err != nil {
 		t.Fatal(err)
 	}

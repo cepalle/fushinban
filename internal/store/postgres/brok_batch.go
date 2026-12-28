@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sort"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/textenc"
+)
+
+// ApplyBrok decodes and persists a single domain.Brok via the shared store.ApplyBrokTo
+// dispatcher. BrokInitialSync runs atomically inside a single PostgreSQL transaction,
+// and broks carrying (Source, Seq > 0) automatically get epoch/seq fencing and idempotency.
+func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
+	if b.Type == domain.BrokInitialSync {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		target := &txBrokTarget{tx: tx, epoch: 0, brokSource: b.Source, brokSeq: int64(b.Seq), brokTime: b.Timestamp}
+		if err := store.ApplyBrokTo(ctx, target, b); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if b.Source != "" && b.Seq > 0 {
+		return s.ApplyBroksBatch(ctx, []domain.Brok{b})
+	}
+	return store.ApplyBrokTo(ctx, s, b)
+}
+
+// ApplyInitialSync implements store.InitialSyncApplier so BrokInitialSync persists
+// hosts, services, downtimes, acknowledgements, comments, and contact downtimes in one tx.
+func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayload) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := applyInitialSyncTx(ctx, tx, p, 0); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func applyInitialSyncTx(ctx context.Context, tx pgx.Tx, p domain.InitialSyncPayload, epoch int64) error {
+	if err := syncSchedulerStateTx(ctx, tx, p.SchedulerName, epoch, p.Hosts, p.Services); err != nil {
+		return err
+	}
+	for _, d := range p.Downtimes {
+		if err := upsertDowntimeExec(ctx, tx.Exec, d); err != nil {
+			return err
+		}
+	}
+	for _, a := range p.Acknowledgements {
+		if err := upsertAcknowledgementExec(ctx, tx.Exec, a); err != nil {
+			return err
+		}
+	}
+	for _, c := range p.Comments {
+		if err := upsertCommentExec(ctx, tx.Exec, c); err != nil {
+			return err
+		}
+	}
+	for _, cd := range p.ContactDowntimes {
+		if err := upsertContactDowntimeExec(ctx, tx.Exec, cd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ApplyBroksBatch persists a batch of broks atomically in a single PostgreSQL transaction,
+// coalescing redundant host/service status updates while preserving causal ordering and
+// idempotent ON CONFLICT DO NOTHING inserts for append-only tables.
+func (s *Store) ApplyBroksBatch(ctx context.Context, broks []domain.Brok) error {
+	if len(broks) == 0 {
+		return nil
+	}
+	return s.applyBroksBatchTx(ctx, "", 0, broks, 0, false)
+}
+
+// ApplyBroksBatchWithCursor atomically applies a batch of broks and advances the
+// per-scheduler brok_cursors watermark inside ONE PostgreSQL transaction, guarded
+// against stale scheduler epochs (store.ErrStaleEpoch).
+func (s *Store) ApplyBroksBatchWithCursor(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok, lastSeq int64) error {
+	return s.applyBroksBatchTx(ctx, schedulerName, epoch, broks, lastSeq, schedulerName != "")
+}
+
+type fencedHost struct {
+	status domain.HostStatus
+	seq    int64
+}
+
+type fencedService struct {
+	status domain.ServiceStatus
+	seq    int64
+}
+
+type idempPerfPoint struct {
+	point   domain.PerfdataPoint
+	source  *string
+	epoch   int64
+	seq     int64
+	itemIdx int
+}
+
+func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok, lastSeq int64, updateCursor bool) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if updateCursor {
+		var existingEpoch int64
+		err := tx.QueryRow(ctx, "SELECT scheduler_epoch FROM brok_cursors WHERE scheduler_name = $1 FOR UPDATE", schedulerName).Scan(&existingEpoch)
+		if err == nil && existingEpoch > epoch {
+			return store.ErrStaleEpoch
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+	}
+
+	hosts := make(map[string]fencedHost)
+	svcs := make(map[domain.ServiceKey]fencedService)
+	var perfRows []idempPerfPoint
+	var other []domain.Brok
+
+	flushSegment := func() error {
+		if len(hosts) > 0 || len(svcs) > 0 {
+			const batchChunk = 500
+			if len(hosts) > 0 {
+				hNames := make([]string, 0, len(hosts))
+				for name := range hosts {
+					hNames = append(hNames, name)
+				}
+				sort.Strings(hNames)
+				for start := 0; start < len(hNames); start += batchChunk {
+					end := min(start+batchChunk, len(hNames))
+					batch := &pgx.Batch{}
+					for i := start; i < end; i++ {
+						fh := hosts[hNames[i]]
+						batch.Queue(hostUpsertSQL, hostArgs(fh.status, epoch, fh.seq)...)
+					}
+					br := tx.SendBatch(ctx, batch)
+					for i := start; i < end; i++ {
+						if _, execErr := br.Exec(); execErr != nil {
+							_ = br.Close()
+							return execErr
+						}
+					}
+					if err := br.Close(); err != nil {
+						return err
+					}
+				}
+			}
+			if len(svcs) > 0 {
+				sKeys := make([]domain.ServiceKey, 0, len(svcs))
+				for k := range svcs {
+					sKeys = append(sKeys, k)
+				}
+				sort.Slice(sKeys, func(i, j int) bool {
+					if sKeys[i].HostName != sKeys[j].HostName {
+						return sKeys[i].HostName < sKeys[j].HostName
+					}
+					return sKeys[i].Description < sKeys[j].Description
+				})
+				for start := 0; start < len(sKeys); start += batchChunk {
+					end := min(start+batchChunk, len(sKeys))
+					batch := &pgx.Batch{}
+					for i := start; i < end; i++ {
+						fs := svcs[sKeys[i]]
+						batch.Queue(serviceUpsertSQL, serviceArgs(fs.status, epoch, fs.seq)...)
+					}
+					br := tx.SendBatch(ctx, batch)
+					for i := start; i < end; i++ {
+						if _, execErr := br.Exec(); execErr != nil {
+							_ = br.Close()
+							return execErr
+						}
+					}
+					if err := br.Close(); err != nil {
+						return err
+					}
+				}
+			}
+			clear(hosts)
+			clear(svcs)
+		}
+
+		if len(perfRows) > 0 {
+			if err := insertIdempPerfdataTx(ctx, tx, perfRows); err != nil {
+				return err
+			}
+			perfRows = perfRows[:0]
+		}
+
+		for _, b := range other {
+			src := b.Source
+			if src == "" {
+				src = schedulerName
+			}
+			target := &txBrokTarget{
+				tx:         tx,
+				epoch:      epoch,
+				brokSource: src,
+				brokSeq:    int64(b.Seq),
+				brokTime:   b.Timestamp,
+			}
+			if err := store.ApplyBrokTo(ctx, target, b); err != nil {
+				return err
+			}
+		}
+		other = other[:0]
+		return nil
+	}
+
+	now := time.Now().UTC()
+	for _, b := range broks {
+		src := b.Source
+		if src == "" {
+			src = schedulerName
+		}
+		seq := int64(b.Seq)
+
+		switch b.Type {
+		case domain.BrokInitialSync:
+			if err := flushSegment(); err != nil {
+				return err
+			}
+			var p domain.InitialSyncPayload
+			if err := json.Unmarshal(b.Payload, &p); err != nil {
+				return err
+			}
+			if err := applyInitialSyncTx(ctx, tx, p, epoch); err != nil {
+				return err
+			}
+		case domain.BrokHostStatus:
+			var h domain.HostStatus
+			if err := json.Unmarshal(b.Payload, &h); err != nil {
+				return err
+			}
+			if prev, exists := hosts[h.Name]; !exists || seq == 0 || seq >= prev.seq {
+				hosts[h.Name] = fencedHost{status: h, seq: seq}
+			}
+		case domain.BrokServiceStatus:
+			var svc domain.ServiceStatus
+			if err := json.Unmarshal(b.Payload, &svc); err != nil {
+				return err
+			}
+			k := svc.Key()
+			if prev, exists := svcs[k]; !exists || seq == 0 || seq >= prev.seq {
+				svcs[k] = fencedService{status: svc, seq: seq}
+			}
+		case domain.BrokPerfdata:
+			var p domain.PerfdataBatchPayload
+			if err := json.Unmarshal(b.Payload, &p); err != nil {
+				return err
+			}
+			var srcPtr *string
+			if src != "" && seq > 0 {
+				v := src
+				srcPtr = &v
+			}
+			for idx, pt := range p.Points {
+				if pt.Time.IsZero() {
+					if !b.Timestamp.IsZero() {
+						pt.Time = b.Timestamp
+					} else {
+						pt.Time = now
+					}
+				}
+				perfRows = append(perfRows, idempPerfPoint{
+					point:   pt,
+					source:  srcPtr,
+					epoch:   epoch,
+					seq:     seq,
+					itemIdx: idx,
+				})
+			}
+		default:
+			other = append(other, b)
+		}
+	}
+
+	if err := flushSegment(); err != nil {
+		return err
+	}
+
+	if updateCursor {
+		tag, err := tx.Exec(ctx, `
+			INSERT INTO brok_cursors (scheduler_name, scheduler_epoch, last_seq, updated_at)
+			VALUES ($1, $2, $3, NOW())
+			ON CONFLICT (scheduler_name) DO UPDATE SET
+				scheduler_epoch = EXCLUDED.scheduler_epoch,
+				last_seq = CASE
+					WHEN EXCLUDED.scheduler_epoch > brok_cursors.scheduler_epoch THEN EXCLUDED.last_seq
+					ELSE GREATEST(brok_cursors.last_seq, EXCLUDED.last_seq)
+				END,
+				updated_at = NOW()
+			WHERE EXCLUDED.scheduler_epoch >= brok_cursors.scheduler_epoch
+		`, schedulerName, epoch, lastSeq)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return store.ErrStaleEpoch
+		}
+	}
+
+	return tx.Commit(ctx)
+}
+
+func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	pg := textenc.SanitizeUTF8
+	now := time.Now().UTC()
+
+	// Separate idempotent brok-tagged points from untagged points.
+	// Untagged points can use binary CopyFrom for >= 8 rows; brok-tagged points use single-roundtrip
+	// UNNEST INSERT ... ON CONFLICT DO NOTHING so replays never abort the batch or create duplicates.
+	var (
+		hasIdemp bool
+		rawPts   []domain.PerfdataPoint
+	)
+	for _, r := range rows {
+		if r.source != nil {
+			hasIdemp = true
+		}
+		rawPts = append(rawPts, r.point)
+	}
+	if !hasIdemp {
+		return insertPerfdataTx(ctx, tx, rawPts)
+	}
+
+	n := len(rows)
+	times := make([]time.Time, n)
+	hosts := make([]string, n)
+	svcs := make([]string, n)
+	metrics := make([]string, n)
+	vals := make([]float64, n)
+	uoms := make([]string, n)
+	warns := make([]*float64, n)
+	crits := make([]*float64, n)
+	mins := make([]*float64, n)
+	maxs := make([]*float64, n)
+	sources := make([]*string, n)
+	epochs := make([]*int64, n)
+	seqs := make([]*int64, n)
+	itemIdxs := make([]*int32, n)
+
+	for i, r := range rows {
+		ts := r.point.Time
+		if ts.IsZero() {
+			ts = now
+		}
+		times[i] = ts
+		hosts[i] = pg(r.point.HostName)
+		svcs[i] = pg(r.point.ServiceDesc)
+		metrics[i] = pg(r.point.Metric)
+		vals[i] = r.point.Value
+		uoms[i] = pg(r.point.UOM)
+		warns[i] = r.point.Warn
+		crits[i] = r.point.Crit
+		mins[i] = r.point.Min
+		maxs[i] = r.point.Max
+		if r.source != nil {
+			s := pg(*r.source)
+			e := r.epoch
+			q := r.seq
+			idx := int32(r.itemIdx)
+			sources[i] = &s
+			epochs[i] = &e
+			seqs[i] = &q
+			itemIdxs[i] = &idx
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO perfdata_points (
+			time, host_name, service_desc, metric, value, uom, warn, crit, min_val, max_val,
+			brok_source, scheduler_epoch, brok_seq, brok_item_idx
+		)
+		SELECT * FROM UNNEST(
+			$1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::double precision[],
+			$6::text[], $7::double precision[], $8::double precision[], $9::double precision[], $10::double precision[],
+			$11::text[], $12::bigint[], $13::bigint[], $14::int[]
+		)
+		ON CONFLICT (time, brok_source, scheduler_epoch, brok_seq, brok_item_idx) WHERE brok_source IS NOT NULL DO NOTHING
+	`, times, hosts, svcs, metrics, vals, uoms, warns, crits, mins, maxs, sources, epochs, seqs, itemIdxs); err != nil {
+		return err
+	}
+
+	return upsertMetricCatalogTx(ctx, tx, rawPts, now)
+}
+
+// txBrokTarget implements store.BrokTarget and store.InitialSyncApplier scoped to an active pgx.Tx.
+type txBrokTarget struct {
+	tx         pgx.Tx
+	epoch      int64
+	brokSource string
+	brokSeq    int64
+	brokTime   time.Time
+}
+
+func (t *txBrokTarget) idempSource() *string {
+	if t.brokSource != "" && t.brokSeq > 0 {
+		s := t.brokSource
+		return &s
+	}
+	return nil
+}
+
+func (t *txBrokTarget) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayload) error {
+	return applyInitialSyncTx(ctx, t.tx, p, t.epoch)
+}
+
+func (t *txBrokTarget) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {
+	_, err := t.tx.Exec(ctx, hostUpsertSQL, hostArgs(h, t.epoch, t.brokSeq)...)
+	return err
+}
+
+func (t *txBrokTarget) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatus) error {
+	_, err := t.tx.Exec(ctx, serviceUpsertSQL, serviceArgs(svc, t.epoch, t.brokSeq)...)
+	return err
+}
+
+func (t *txBrokTarget) SyncSchedulerState(ctx context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
+	return syncSchedulerStateTx(ctx, t.tx, schedulerName, t.epoch, hosts, services)
+}
+
+func (t *txBrokTarget) AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error {
+	return appendStateHistoryExec(ctx, t.tx.Exec, entry, t.idempSource(), t.epoch, t.brokSeq, 0)
+}
+
+func (t *txBrokTarget) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoint) error {
+	if len(points) == 0 {
+		return nil
+	}
+	src := t.idempSource()
+	if src == nil {
+		return insertPerfdataTx(ctx, t.tx, points)
+	}
+	rows := make([]idempPerfPoint, len(points))
+	for i, pt := range points {
+		if pt.Time.IsZero() && !t.brokTime.IsZero() {
+			pt.Time = t.brokTime
+		}
+		rows[i] = idempPerfPoint{
+			point:   pt,
+			source:  src,
+			epoch:   t.epoch,
+			seq:     t.brokSeq,
+			itemIdx: i,
+		}
+	}
+	return insertIdempPerfdataTx(ctx, t.tx, rows)
+}
+
+func (t *txBrokTarget) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
+	return upsertDowntimeExec(ctx, t.tx.Exec, d)
+}
+
+func (t *txBrokTarget) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
+	return upsertAcknowledgementExec(ctx, t.tx.Exec, a)
+}
+
+func (t *txBrokTarget) UpsertComment(ctx context.Context, c domain.Comment) error {
+	return upsertCommentExec(ctx, t.tx.Exec, c)
+}
+
+func (t *txBrokTarget) DeleteComment(ctx context.Context, id string) error {
+	_, err := t.tx.Exec(ctx, "DELETE FROM comments WHERE id = $1", id)
+	return err
+}
+
+func (t *txBrokTarget) AppendNotification(ctx context.Context, entry store.NotificationLogEntry) error {
+	return appendNotificationExec(ctx, t.tx.Exec, entry, t.idempSource(), t.epoch, t.brokSeq, 0)
+}
+
+func (t *txBrokTarget) UpsertDaemon(ctx context.Context, d domain.DaemonInfo) error {
+	return upsertDaemonExec(ctx, t.tx.Exec, d)
+}
+
+func (t *txBrokTarget) SaveConfigSnapshot(ctx context.Context, snap domain.ConfigSnapshot) error {
+	return saveConfigSnapshotExec(ctx, t.tx.Exec, snap)
+}
+
+func (t *txBrokTarget) UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error {
+	return upsertContactDowntimeExec(ctx, t.tx.Exec, d)
+}

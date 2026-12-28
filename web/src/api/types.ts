@@ -8,7 +8,42 @@ export interface AuthUser {
   username: string;
   role: UserRole;
   display_name: string;
+  auth_source?: string;
   created_at?: string;
+  updated_at?: string;
+}
+
+export interface LoginResponse {
+  token?: string;
+  expires_at?: string;
+  user: AuthUser;
+}
+
+export interface StreamTicketResponse {
+  ticket: string;
+  expires_at?: string;
+  expires_in?: number;
+}
+
+export interface CommandOkResponse {
+  ok: boolean;
+}
+
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  limit: number;
+  next_cursor?: string;
+}
+
+export interface ProblemDetails {
+  type?: string;
+  title?: string;
+  status: number;
+  detail: string;
+  code?: string;
+  request_id?: string;
+  errors?: ValidationIssue[];
 }
 
 export interface CreateUserRequest {
@@ -50,6 +85,7 @@ export interface DiscoveryRun {
 export interface DiscoveryScanRequest {
   targets: string;
   ports?: number[];
+  timeout_ms?: number;
 }
 
 export interface PerfMetric {
@@ -60,6 +96,8 @@ export interface PerfMetric {
   crit?: number;
   min?: number;
   max?: number;
+  warn_raw?: string;
+  crit_raw?: string;
 }
 
 export interface HostStatus {
@@ -82,11 +120,17 @@ export interface HostStatus {
   last_check?: string;
   next_check?: string;
   last_state_change?: string;
+  last_hard_state_change?: string;
+  last_hard_state?: number;
+  last_notification?: string;
+  notification_number?: number;
   problem_started_at?: string;
   flapping: boolean;
   percent_state_change: number;
+  state_history?: number[];
   acknowledged: boolean;
   in_downtime: boolean;
+  downtime_depth?: number;
   active_checks_enabled: boolean;
   passive_checks_enabled: boolean;
   notifications_enabled: boolean;
@@ -130,11 +174,17 @@ export interface ServiceStatus {
   last_check?: string;
   next_check?: string;
   last_state_change?: string;
+  last_hard_state_change?: string;
+  last_hard_state?: number;
+  last_notification?: string;
+  notification_number?: number;
   problem_started_at?: string;
   flapping: boolean;
   percent_state_change: number;
+  state_history?: number[];
   acknowledged: boolean;
   in_downtime: boolean;
+  downtime_depth?: number;
   active_checks_enabled: boolean;
   passive_checks_enabled: boolean;
   notifications_enabled: boolean;
@@ -190,6 +240,7 @@ export interface OverviewStats {
   bp_rule_services: number;
   daemons_total: number;
   daemons_healthy: number;
+  storage_backend?: string;
   top_impacts: ProblemSummary[] | null;
 }
 
@@ -231,26 +282,32 @@ export interface TopologySnapshot {
   counts?: Record<string, number>;
 }
 
+export interface ImpactGraphNode {
+  id: string;
+  object_type: ObjectType;
+  host_name: string;
+  service_desc?: string;
+  label: string;
+  state: string;
+  is_problem: boolean;
+  is_impact: boolean;
+  is_bp_rule: boolean;
+  business_impact: number;
+  effective_business_impact: number;
+  realm: string;
+}
+
+export interface ImpactGraphEdge {
+  from: string;
+  to: string;
+  kind: string;
+}
+
 export interface ImpactGraphData {
-  nodes: Array<{
-    id: string;
-    object_type: ObjectType;
-    host_name: string;
-    service_desc?: string;
-    label: string;
-    state: string;
-    is_problem: boolean;
-    is_impact: boolean;
-    is_bp_rule: boolean;
-    business_impact: number;
-    effective_business_impact: number;
-    realm: string;
-  }>;
-  edges: Array<{
-    from: string;
-    to: string;
-    kind: string;
-  }>;
+  nodes: ImpactGraphNode[];
+  edges: ImpactGraphEdge[];
+  truncated?: boolean;
+  total_nodes?: number;
 }
 
 export interface PerfdataPoint {
@@ -262,6 +319,8 @@ export interface PerfdataPoint {
   uom?: string;
   warn?: number;
   crit?: number;
+  min?: number;
+  max?: number;
 }
 
 export interface Downtime {
@@ -280,6 +339,9 @@ export interface Downtime {
 
 export interface Acknowledgement {
   id: string;
+  object_type?: ObjectType;
+  host_name?: string;
+  service_desc?: string;
   author: string;
   comment: string;
   sticky: boolean;
@@ -292,6 +354,9 @@ export interface Acknowledgement {
 
 export interface Comment {
   id: string;
+  object_type?: ObjectType;
+  host_name?: string;
+  service_desc?: string;
   author: string;
   content: string;
   persistent: boolean;
@@ -395,6 +460,7 @@ export interface SaveConfigFileRequest {
   path: string;
   content: string;
   message: string;
+  expected_sha256?: string;
 }
 
 export interface SaveConfigFileResponse {
@@ -507,9 +573,16 @@ export interface RetentionPruneRequest {
   audit_days?: number;
 }
 
+export type LivestatusCell =
+  | string
+  | number
+  | boolean
+  | null
+  | Array<string | number | boolean | null>;
+
 export interface LivestatusResult {
   columns: string[];
-  rows: Array<Array<string | number | null>>;
+  rows: LivestatusCell[][];
   count: number;
   duration_ms: number;
 }
@@ -596,15 +669,27 @@ export interface ConfigHost {
   host_groups?: string[];
   check_command?: string;
   check_period?: string;
+  /** Go time.Duration serialized in nanoseconds. */
   check_interval?: number;
+  /** Go time.Duration serialized in nanoseconds. */
   retry_interval?: number;
   max_check_attempts?: number;
+  /** Go time.Duration serialized in nanoseconds. */
+  check_timeout?: number;
   active_checks_enabled?: boolean;
   passive_checks_enabled?: boolean;
   notifications_enabled?: boolean;
+  /** Go time.Duration serialized in nanoseconds. */
+  notification_interval?: number;
   notification_period?: string;
+  notification_options?: string[];
+  /** Go time.Duration serialized in nanoseconds. */
+  first_notification_delay?: number;
   contacts?: string[];
   contact_groups?: string[];
+  flap_detection_enabled?: boolean;
+  low_flap_threshold?: number;
+  high_flap_threshold?: number;
   business_impact?: number;
   realm?: string;
   event_handler?: string;
@@ -619,6 +704,7 @@ export interface ConfigHost {
   action_url?: string;
   icon_image?: string;
   icon_image_alt?: string;
+  statusmap_image?: string;
   coords_2d?: string;
   custom_vars?: Record<string, string>;
 }
@@ -631,15 +717,28 @@ export interface ConfigService {
   check_command?: string;
   bp_rule?: string;
   check_period?: string;
+  /** Go time.Duration serialized in nanoseconds. */
   check_interval?: number;
+  /** Go time.Duration serialized in nanoseconds. */
   retry_interval?: number;
   max_check_attempts?: number;
+  /** Go time.Duration serialized in nanoseconds. */
+  check_timeout?: number;
   active_checks_enabled?: boolean;
   passive_checks_enabled?: boolean;
+  is_volatile?: boolean;
   notifications_enabled?: boolean;
+  /** Go time.Duration serialized in nanoseconds. */
+  notification_interval?: number;
   notification_period?: string;
+  notification_options?: string[];
+  /** Go time.Duration serialized in nanoseconds. */
+  first_notification_delay?: number;
   contacts?: string[];
   contact_groups?: string[];
+  flap_detection_enabled?: boolean;
+  low_flap_threshold?: number;
+  high_flap_threshold?: number;
   business_impact?: number;
   realm?: string;
   event_handler?: string;
@@ -654,6 +753,7 @@ export interface ConfigService {
   action_url?: string;
   icon_image?: string;
   icon_image_alt?: string;
+  statusmap_image?: string;
   coords_2d?: string;
   custom_vars?: Record<string, string>;
 }
@@ -689,6 +789,7 @@ export interface ConfigServiceEscalation {
   service_description: string;
   first_notification: number;
   last_notification: number;
+  /** Go time.Duration serialized in nanoseconds. */
   notification_interval?: number;
   escalation_period?: string;
   escalation_options?: string[];
@@ -780,4 +881,29 @@ export function serviceStateName(state: number): string {
     default:
       return 'PENDING';
   }
+}
+
+/**
+ * Formats a Go time.Duration integer (nanoseconds) into a human-readable string (e.g. "1m", "30s", "500ms").
+ */
+export function formatGoDuration(ns?: number): string {
+  if (ns === undefined || ns === null || !Number.isFinite(ns) || ns <= 0) {
+    return '—';
+  }
+  const ms = ns / 1_000_000;
+  if (ms < 1000) {
+    return `${Math.round(ms)}ms`;
+  }
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) {
+    return `${totalSec}s`;
+  }
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours}h`);
+  if (mins > 0) parts.push(`${mins}m`);
+  if (secs > 0) parts.push(`${secs}s`);
+  return parts.join('') || '0s';
 }

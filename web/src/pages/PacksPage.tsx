@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React, { useMemo, useState } from 'react';
+import type React from 'react';
+import { useMemo, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -278,6 +279,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <div className="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-2.5">
                     <button
                       type="button"
+                      aria-expanded={isExpanded}
                       onClick={() => toggleExpand(pack)}
                       className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-600 dark:text-sky-400 hover:underline"
                     >

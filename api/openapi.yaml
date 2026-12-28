@@ -1,0 +1,4082 @@
+openapi: 3.1.0
+info:
+  title: Shinken-Go HTTP API
+  version: 1.0.0
+  summary: Distributed Shinken-compatible monitoring REST, Livestatus, and SSE API
+  description: >-
+    Complete OpenAPI 3.1.0 contract for the Shinken-Go public HTTP server
+    covering operational probes, Prometheus metrics, local & OIDC authentication,
+    RBAC user administration, live host/service/problem/perfdata/history queries,
+    Livestatus over HTTP, Server-Sent Events (SSE) with single-use tickets and
+    Last-Event-ID replay, cluster topology and root-cause impact graphs,
+    configuration validation/migration/editing/revisions/rollback, monitoring
+    packs, storage retention maintenance, operator commands, passive checks,
+    and network discovery.
+  license:
+    name: AGPL-3.0-or-later
+    identifier: AGPL-3.0-or-later
+
+servers:
+  - url: http://localhost:8080
+    description: Local all-in-one or Broker HTTP API server
+
+tags:
+  - name: Operations
+    description: Liveness, readiness, and Prometheus metrics endpoints
+  - name: Auth
+    description: Local JWT/cookie authentication, OIDC SSO, and session identity
+  - name: Users
+    description: Admin-only RBAC user management
+  - name: Monitoring
+    description: Tactical overview, hosts, services, root problems, perfdata, history, contact downtimes, and Livestatus
+  - name: Streaming
+    description: Real-time Server-Sent Events (SSE) stream and single-use stream tickets
+  - name: Topology
+    description: Cluster daemon topology and root-cause impact dependency graph
+  - name: Config
+    description: Compiled config inspection, validation, legacy migration, reload, file editing, and revision rollback
+  - name: Packs
+    description: Monitoring pack catalog and installation
+  - name: Maintenance
+    description: Storage retention statistics and rollup/pruning maintenance
+  - name: Commands
+    description: Operator commands and passive check submission
+  - name: Discovery
+    description: Active network discovery scans and run history
+
+security:
+  - bearerAuth: []
+  - sessionCookie: []
+
+paths:
+  /healthz:
+    get:
+      tags:
+        - Operations
+      summary: Liveness probe
+      operationId: getHealthz
+      security: []
+      responses:
+        "200":
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /readyz:
+    get:
+      tags:
+        - Operations
+      summary: Readiness probe
+      description: Verifies backing store connectivity and Broker readiness.
+      operationId: getReadyz
+      security: []
+      responses:
+        "200":
+          description: Server is ready to serve traffic
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+        "503":
+          description: Backing store or broker is not ready
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReadyResponse"
+
+  /metrics:
+    get:
+      tags:
+        - Operations
+      summary: Prometheus scrape metrics
+      description: >-
+        Exports monitoring state counts, root problems, impacted nodes, and
+        daemon health gauges in Prometheus exposition format 0.0.4. Protected by
+        SHINKEN_METRICS_TOKEN (Bearer or X-Metrics-Token) or user authentication
+        when SHINKEN_PROTECT_METRICS is enabled.
+      operationId: getMetrics
+      security:
+        - {}
+        - bearerAuth: []
+        - metricsToken: []
+        - sessionCookie: []
+      responses:
+        "200":
+          description: Prometheus text exposition payload
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/auth/login:
+    post:
+      tags:
+        - Auth
+      summary: Authenticate with local username and password
+      description: >-
+        Issues a signed HS256 JWT in the response body and sets the HttpOnly
+        `shinken_session` cookie. Enforces IP rate limiting and per-account
+        exponential backoff on repeated failures.
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authenticated session established
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/auth/logout:
+    post:
+      tags:
+        - Auth
+      summary: Clear session cookie
+      description: >-
+        Clears the HttpOnly `shinken_session` cookie. Enforces CSRF checks when
+        invoked with cookie authentication.
+      operationId: logout
+      security:
+        - {}
+        - bearerAuth: []
+        - sessionCookie: []
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/auth/oidc/config:
+    get:
+      tags:
+        - Auth
+      summary: Get public OIDC SSO configuration
+      operationId: getOIDCConfig
+      security: []
+      responses:
+        "200":
+          description: OIDC availability and login URL metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OIDCConfigResponse"
+
+  /api/v1/auth/oidc/login:
+    get:
+      tags:
+        - Auth
+      summary: Initiate OIDC Authorization Code + PKCE (S256) login
+      description: >-
+        Generates state, nonce, PKCE S256 verifier, and a browser-bound
+        `shinken_oidc_state` cookie, then redirects to the IdP authorization
+        endpoint.
+      operationId: oidcLogin
+      security: []
+      responses:
+        "302":
+          description: Redirect to OIDC identity provider authorization URL
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/auth/oidc/callback:
+    get:
+      tags:
+        - Auth
+      summary: OIDC redirect callback (query response mode)
+      description: >-
+        Validates browser-bound state cookie, exchanges authorization code with
+        PKCE, verifies the ID token signature and claims, provisions/updates the
+        OIDC user, sets the `shinken_session` HttpOnly cookie, and redirects to
+        `/` (or returns JSON when `Accept: application/json`).
+      operationId: oidcCallbackGet
+      security: []
+      parameters:
+        - name: code
+          in: query
+          required: false
+          description: OAuth2 authorization code
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: false
+          description: Anti-CSRF state token
+          schema:
+            type: string
+        - name: error
+          in: query
+          required: false
+          description: OIDC provider error code
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Session JSON returned when Accept includes application/json
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "302":
+          description: Redirect to `/` with `shinken_session` cookie set
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      tags:
+        - Auth
+      summary: OIDC redirect callback (form_post response mode)
+      operationId: oidcCallbackPost
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                code:
+                  type: string
+                state:
+                  type: string
+                error:
+                  type: string
+      responses:
+        "200":
+          description: Session JSON returned when Accept includes application/json
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "302":
+          description: Redirect to `/` with `shinken_session` cookie set
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          description: Callback form body exceeds 64 KiB limit
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/auth/me:
+    get:
+      tags:
+        - Auth
+      summary: Get currently authenticated user identity
+      operationId: getCurrentUser
+      responses:
+        "200":
+          description: Authenticated user profile
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UserSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/users:
+    get:
+      tags:
+        - Users
+      summary: List all console/API users (admin)
+      operationId: listUsers
+      responses:
+        "200":
+          description: List of users (password hashes omitted)
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/User"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      tags:
+        - Users
+      summary: Create a local user account (admin)
+      operationId: createUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateUserRequest"
+      responses:
+        "201":
+          description: Created user account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/users/{id}:
+    put:
+      tags:
+        - Users
+      summary: Update a user account (admin)
+      description: >-
+        Updates role, display_name, and/or password. Prevents demoting the last
+        remaining admin account.
+      operationId: putUser
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserRequest"
+      responses:
+        "200":
+          description: Updated user account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      tags:
+        - Users
+      summary: Partially update a user account (admin)
+      operationId: patchUser
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateUserRequest"
+      responses:
+        "200":
+          description: Updated user account
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/User"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      tags:
+        - Users
+      summary: Delete a user account (admin)
+      description: Prevents self-deletion and deletion of the last admin user.
+      operationId: deleteUser
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/overview:
+    get:
+      tags:
+        - Monitoring
+      summary: Get tactical monitoring overview statistics
+      operationId: getOverview
+      responses:
+        "200":
+          description: Aggregated host, service, problem, daemon, and storage summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OverviewStats"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/hosts:
+    get:
+      tags:
+        - Monitoring
+      summary: List monitored hosts with filtering and pagination
+      operationId: listHosts
+      parameters:
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum:
+              - UP
+              - DOWN
+              - UNREACHABLE
+              - PENDING
+        - name: realm
+          in: query
+          schema:
+            type: string
+        - name: hostgroup
+          in: query
+          schema:
+            type: string
+        - name: problem
+          in: query
+          schema:
+            type: boolean
+        - name: unhandled
+          in: query
+          schema:
+            type: boolean
+        - name: q
+          in: query
+          description: Free-text search filter across host name, alias, address, and output
+          schema:
+            type: string
+        - name: sort
+          in: query
+          schema:
+            type: string
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/OffsetParam"
+        - $ref: "#/components/parameters/EnvelopeParam"
+      responses:
+        "200":
+          description: Array of hosts (or PaginatedResponse when envelope=true)
+          headers:
+            X-Total-Count:
+              $ref: "#/components/headers/XTotalCount"
+            X-Next-Cursor:
+              $ref: "#/components/headers/XNextCursor"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/HostStatus"
+                  - $ref: "#/components/schemas/PaginatedHostsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/hosts/{name}:
+    get:
+      tags:
+        - Monitoring
+      summary: Get full host detail including services, downtimes, acks, comments, history, and metrics
+      operationId: getHost
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Host status and related operational records
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HostDetailResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/services:
+    get:
+      tags:
+        - Monitoring
+      summary: List monitored services with filtering and pagination
+      operationId: listServices
+      parameters:
+        - name: state
+          in: query
+          schema:
+            type: string
+            enum:
+              - OK
+              - WARNING
+              - CRITICAL
+              - UNKNOWN
+              - PENDING
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: realm
+          in: query
+          schema:
+            type: string
+        - name: servicegroup
+          in: query
+          schema:
+            type: string
+        - name: bp_only
+          in: query
+          schema:
+            type: boolean
+        - name: problem
+          in: query
+          schema:
+            type: boolean
+        - name: unhandled
+          in: query
+          schema:
+            type: boolean
+        - name: q
+          in: query
+          description: Free-text search filter across host, description, and output
+          schema:
+            type: string
+        - name: sort
+          in: query
+          schema:
+            type: string
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/OffsetParam"
+        - $ref: "#/components/parameters/EnvelopeParam"
+      responses:
+        "200":
+          description: Array of services (or PaginatedResponse when envelope=true)
+          headers:
+            X-Total-Count:
+              $ref: "#/components/headers/XTotalCount"
+            X-Next-Cursor:
+              $ref: "#/components/headers/XNextCursor"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/ServiceStatus"
+                  - $ref: "#/components/schemas/PaginatedServicesResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/services/{host}/{service}:
+    get:
+      tags:
+        - Monitoring
+      summary: Get full service detail including downtimes, acks, comments, history, and metrics
+      operationId: getService
+      parameters:
+        - name: host
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: service
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Service status and related operational records
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceDetailResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/problems:
+    get:
+      tags:
+        - Monitoring
+      summary: List root problems ranked by effective business impact
+      operationId: listProblems
+      parameters:
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/OffsetParam"
+        - $ref: "#/components/parameters/EnvelopeParam"
+      responses:
+        "200":
+          description: Array of root problems (or PaginatedResponse when envelope=true)
+          headers:
+            X-Total-Count:
+              $ref: "#/components/headers/XTotalCount"
+            X-Next-Cursor:
+              $ref: "#/components/headers/XNextCursor"
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/ProblemSummary"
+                  - $ref: "#/components/schemas/PaginatedProblemsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/perfdata:
+    get:
+      tags:
+        - Monitoring
+      summary: Query time-series performance data points
+      operationId: queryPerfdata
+      parameters:
+        - name: host
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: service
+          in: query
+          schema:
+            type: string
+        - name: metric
+          in: query
+          description: Metric label; defaults to the first available metric for the host/service
+          schema:
+            type: string
+        - name: from
+          in: query
+          description: RFC3339 timestamp or relative duration (e.g. 1h, 24h, 7d, 2w)
+          schema:
+            type: string
+        - name: to
+          in: query
+          description: RFC3339 timestamp (defaults to current UTC time)
+          schema:
+            type: string
+            format: date-time
+        - name: points
+          in: query
+          description: Maximum downsampled points to return
+          schema:
+            type: integer
+            minimum: 1
+      responses:
+        "200":
+          description: Selected metric name, available metrics, and time-series samples
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PerfdataResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/history:
+    get:
+      tags:
+        - Monitoring
+      summary: Query state transition, notification, or audit history
+      operationId: listHistory
+      parameters:
+        - name: type
+          in: query
+          description: History stream to query (defaults to state transitions)
+          schema:
+            type: string
+            enum:
+              - state
+              - notification
+              - notifications
+              - audit
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: service
+          in: query
+          schema:
+            type: string
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+      responses:
+        "200":
+          description: History entries matching the selected type
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/StateHistoryEntry"
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/NotificationLogEntry"
+                  - type: array
+                    items:
+                      $ref: "#/components/schemas/AuditEntry"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/contact-downtimes:
+    get:
+      tags:
+        - Monitoring
+      summary: List contact-level downtimes
+      operationId: listContactDowntimes
+      parameters:
+        - name: contact
+          in: query
+          schema:
+            type: string
+        - name: active
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: List of contact downtimes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ContactDowntime"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/livestatus:
+    post:
+      tags:
+        - Monitoring
+      summary: Execute a Livestatus LQL query over HTTP
+      operationId: executeLivestatus
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LivestatusRequest"
+      responses:
+        "200":
+          description: Tabular Livestatus query result
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LivestatusResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/stream/ticket:
+    post:
+      tags:
+        - Streaming
+      summary: Issue a single-use short-lived SSE stream ticket
+      description: >-
+        Issues a 30-second single-use ticket for authenticating `GET /api/v1/stream?ticket=...`
+        in browser EventSource clients without exposing JWTs in URLs.
+      operationId: createStreamTicket
+      responses:
+        "200":
+          description: Single-use SSE ticket
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StreamTicketResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/stream:
+    get:
+      tags:
+        - Streaming
+      summary: Subscribe to live Server-Sent Events (SSE) monitoring stream
+      description: >-
+        Streams real-time `StreamEvent` frames (`event: update`) with monotonic
+        IDs, bounded replay via `Last-Event-ID` or `?last_event_id=`, overflow
+        signaling via `event: resync`, periodic keepalive pings, and graceful
+        `event: session_expired` termination when the user's JWT expires.
+      operationId: subscribeStream
+      security:
+        - bearerAuth: []
+        - sessionCookie: []
+        - streamTicket: []
+      parameters:
+        - name: ticket
+          in: query
+          description: Single-use ticket from POST /api/v1/stream/ticket
+          schema:
+            type: string
+        - name: include_perfdata
+          in: query
+          description: Include raw perfdata stream events (default false)
+          schema:
+            type: boolean
+            default: false
+        - name: last_event_id
+          in: query
+          description: Replay events strictly after this monotonic event ID (fallback when Last-Event-ID header cannot be set)
+          schema:
+            type: string
+        - $ref: "#/components/parameters/LastEventIDParam"
+      responses:
+        "200":
+          description: Active SSE stream carrying StreamEvent JSON payloads
+          content:
+            text/event-stream:
+              schema:
+                $ref: "#/components/schemas/StreamEvent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/topology:
+    get:
+      tags:
+        - Topology
+      summary: Get live cluster daemon topology snapshot
+      operationId: getTopology
+      responses:
+        "200":
+          description: Active cluster realms, daemons, config hash, and object counts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TopologySnapshot"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/impact-graph:
+    get:
+      tags:
+        - Topology
+      summary: Get root-cause & business impact dependency graph
+      description: >-
+        Returns dependency graph nodes and directed causal edges. Supports
+        BFS ego-network slicing via `root` and `radius`, and bounded truncation
+        via `max_nodes` prioritizing active problems and impacted nodes.
+      operationId: getImpactGraph
+      parameters:
+        - $ref: "#/components/parameters/ImpactRootParam"
+        - $ref: "#/components/parameters/ImpactRadiusParam"
+        - $ref: "#/components/parameters/ImpactMaxNodesParam"
+      responses:
+        "200":
+          description: Dependency graph nodes and edges
+          headers:
+            X-Total-Count:
+              $ref: "#/components/headers/XTotalCount"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImpactGraphResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/config:
+    get:
+      tags:
+        - Config
+      summary: Inspect compiled configuration objects
+      description: >-
+        Returns compiled Shinken objects grouped by type. Secret flags,
+        passwords, tokens, and `user_macros` are automatically redacted for
+        non-admin users.
+      operationId: getConfig
+      responses:
+        "200":
+          description: Compiled configuration object map
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/config/validate:
+    post:
+      tags:
+        - Config
+      summary: Validate inline Shinken/Nagios configuration text
+      operationId: validateConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ValidateConfigRequest"
+      responses:
+        "200":
+          description: Structured validation result with errors, warnings, counts, and hash
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/config/migrate:
+    post:
+      tags:
+        - Config
+      summary: Convert legacy Shinken 2.x / Nagios 3/4 configuration
+      description: >-
+        Dry-runs conversion for any authenticated user. Setting `apply: true`
+        requires admin role and writes the migrated configuration into the live
+        Arbiter with revision tracking.
+      operationId: migrateConfig
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MigrateConfigRequest"
+      responses:
+        "200":
+          description: Migration report and optional live-apply metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MigrateConfigResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/config/reload:
+    post:
+      tags:
+        - Config
+      summary: Trigger live Arbiter configuration reload (admin)
+      operationId: reloadConfig
+      responses:
+        "200":
+          description: Reload succeeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReloadResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/config/files:
+    get:
+      tags:
+        - Config
+      summary: List editable .cfg files managed by the Arbiter (admin)
+      operationId: listConfigFiles
+      responses:
+        "200":
+          description: List of config file metadata entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfigFilesResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/config/file:
+    get:
+      tags:
+        - Config
+      summary: Read a single .cfg file with its SHA-256 ETag (admin)
+      operationId: getConfigFile
+      parameters:
+        - $ref: "#/components/parameters/ConfigPathParam"
+      responses:
+        "200":
+          description: File content and metadata
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConfigFileEntry"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    put:
+      tags:
+        - Config
+      summary: Validate, save, and live-reload a .cfg file (admin)
+      description: >-
+        Supports optimistic concurrency via the `If-Match` header (returns 412
+        Precondition Failed on mismatch) or `expected_sha256` request body field
+        (returns 409 Conflict on mismatch). Automatically records a config
+        revision on success and rolls back on reload failure.
+      operationId: saveConfigFile
+      parameters:
+        - $ref: "#/components/parameters/IfMatchParam"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SaveConfigFileRequest"
+      responses:
+        "200":
+          description: File saved and Arbiter reloaded
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SaveConfigFileResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      tags:
+        - Config
+      summary: Delete a .cfg file and reload the Arbiter (admin)
+      operationId: deleteConfigFile
+      parameters:
+        - $ref: "#/components/parameters/ConfigPathParam"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/config/revisions:
+    get:
+      tags:
+        - Config
+      summary: List configuration edit revisions (admin)
+      operationId: listConfigRevisions
+      parameters:
+        - name: path
+          in: query
+          description: Optional relative .cfg path filter
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            default: 50
+      responses:
+        "200":
+          description: Configuration revisions newest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ConfigRevision"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/config/revisions/{id}/rollback:
+    post:
+      tags:
+        - Config
+      summary: Roll back a .cfg file to a prior revision (admin)
+      operationId: rollbackConfigRevision
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+      responses:
+        "200":
+          description: Config file rolled back and Arbiter reloaded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RollbackConfigResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/packs:
+    get:
+      tags:
+        - Packs
+      summary: List available monitoring packs and installation status
+      operationId: listPacks
+      responses:
+        "200":
+          description: Catalog of monitoring packs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/PackManifest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/packs/{name}/install:
+    post:
+      tags:
+        - Packs
+      summary: Install a monitoring pack into the Arbiter config directory (admin)
+      operationId: installPack
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Pack installed and Arbiter reloaded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InstallPackResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ValidationError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/admin/maintenance/stats:
+    get:
+      tags:
+        - Maintenance
+      summary: Get storage retention and row-count statistics (admin)
+      operationId: getMaintenanceStats
+      responses:
+        "200":
+          description: Current storage row counts and last pruning summary
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetentionStats"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/admin/maintenance/prune:
+    post:
+      tags:
+        - Maintenance
+      summary: Trigger perfdata rollup and TTL retention pruning (admin)
+      operationId: pruneMaintenance
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaintenancePruneRequest"
+      responses:
+        "200":
+          description: Updated retention statistics after pruning
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RetentionStats"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/v1/commands/force-check:
+    post:
+      tags:
+        - Commands
+      summary: Force an immediate active check on a host or service (operator+)
+      operationId: forceCheck
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TargetRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/commands/acknowledge:
+    post:
+      tags:
+        - Commands
+      summary: Acknowledge a host or service problem (operator+)
+      operationId: acknowledgeProblem
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AcknowledgeRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/commands/remove-ack:
+    post:
+      tags:
+        - Commands
+      summary: Remove an active acknowledgement from a host or service (operator+)
+      operationId: removeAcknowledgement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TargetRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/commands/downtime:
+    post:
+      tags:
+        - Commands
+      summary: Schedule maintenance downtime for a host or service (operator+)
+      operationId: scheduleDowntime
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScheduleDowntimeRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/commands/downtime/{id}:
+    delete:
+      tags:
+        - Commands
+      summary: Cancel a scheduled host or service downtime (operator+)
+      operationId: cancelDowntime
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: host
+          in: query
+          description: Optional host name hint to route directly to the owning Scheduler
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/commands/contact-downtime:
+    post:
+      tags:
+        - Commands
+      summary: Schedule contact-level downtime across all Schedulers (operator+)
+      operationId: scheduleContactDowntime
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScheduleContactDowntimeRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /api/v1/commands/contact-downtime/{id}:
+    delete:
+      tags:
+        - Commands
+      summary: Cancel a contact-level downtime (operator+)
+      operationId: cancelContactDowntime
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /api/v1/commands/comment:
+    post:
+      tags:
+        - Commands
+      summary: Add an operator comment to a host or service (operator+)
+      operationId: addComment
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AddCommentRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/commands/comment/{id}:
+    delete:
+      tags:
+        - Commands
+      summary: Delete a comment from a host or service (operator+)
+      operationId: deleteComment
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: host
+          in: query
+          description: Optional host name hint for Scheduler routing
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/commands/toggle:
+    post:
+      tags:
+        - Commands
+      summary: Enable or disable active checks or notifications on a host or service (operator+)
+      operationId: toggleFeature
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ToggleFeatureRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/commands/raw:
+    post:
+      tags:
+        - Commands
+      summary: Submit a classic Nagios/Shinken external command line (operator+)
+      description: >-
+        Parses classic `[timestamp] COMMAND;arg1;arg2` external command syntax.
+        Author is always overridden with the authenticated caller's username.
+      operationId: submitRawCommand
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RawExternalCommandRequest"
+      responses:
+        "200":
+          description: Command parsed and dispatched
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RawExternalCommandResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/passive:
+    post:
+      tags:
+        - Commands
+      summary: Submit a passive host or service check result (operator+)
+      operationId: submitPassiveCheck
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PassiveCheckRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/OkAck"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/discovery/scan:
+    post:
+      tags:
+        - Discovery
+      summary: Execute an active network discovery scan (admin)
+      description: >-
+        Performs SSRF-guarded TCP/HTTP network discovery, applies compiled
+        discovery rules, generates Shinken `.cfg` output, and persists the run.
+        Rate-limited and concurrency-bounded.
+      operationId: runDiscoveryScan
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DiscoveryScanRequest"
+      responses:
+        "200":
+          description: Completed discovery scan run with generated configuration
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DiscoveryRun"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "504":
+          $ref: "#/components/responses/GatewayTimeout"
+
+  /api/v1/discovery/runs:
+    get:
+      tags:
+        - Discovery
+      summary: List recent network discovery scan runs
+      operationId: listDiscoveryRuns
+      responses:
+        "200":
+          description: Up to 50 most recent discovery runs
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/DiscoveryRun"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "Signed HS256 JWT passed via `Authorization: Bearer <token>` header."
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: shinken_session
+      description: HttpOnly SameSite=Lax session cookie issued on login or OIDC callback. Unsafe methods require matching Origin/Referer or Sec-Fetch-Site.
+    streamTicket:
+      type: apiKey
+      in: query
+      name: ticket
+      description: Single-use 30-second SSE stream ticket issued by `POST /api/v1/stream/ticket`.
+    metricsToken:
+      type: apiKey
+      in: header
+      name: X-Metrics-Token
+      description: Static scrape token for `/metrics` when `SHINKEN_METRICS_TOKEN` is configured.
+
+  parameters:
+    LimitParam:
+      name: limit
+      in: query
+      description: Maximum items per page (1..5000, default 1000)
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 5000
+        default: 1000
+    CursorParam:
+      name: cursor
+      in: query
+      description: Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor`
+      schema:
+        type: string
+    OffsetParam:
+      name: offset
+      in: query
+      description: Zero-based row offset (ignored when `cursor` is provided)
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    EnvelopeParam:
+      name: envelope
+      in: query
+      description: When `true` or `1`, wraps the JSON array in a `PaginatedResponse` object
+      schema:
+        type: boolean
+        default: false
+    ImpactRootParam:
+      name: root
+      in: query
+      description: Optional focal node ID (`host:<name>`, `service:<host>/<desc>`, or bare host name) for ego-subgraph BFS
+      schema:
+        type: string
+    ImpactRadiusParam:
+      name: radius
+      in: query
+      description: BFS hop radius around `root` (0..10, default 2)
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 10
+        default: 2
+    ImpactMaxNodesParam:
+      name: max_nodes
+      in: query
+      description: Maximum graph nodes returned (1..5000, default 500)
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 5000
+        default: 500
+    ConfigPathParam:
+      name: path
+      in: query
+      required: true
+      description: Relative `.cfg` path confined inside the Arbiter configuration directory
+      schema:
+        type: string
+    IfMatchParam:
+      name: If-Match
+      in: header
+      required: false
+      description: Quoted or unquoted SHA-256 ETag for optimistic concurrency (returns 412 Precondition Failed on mismatch)
+      schema:
+        type: string
+    LastEventIDParam:
+      name: Last-Event-ID
+      in: header
+      required: false
+      description: Monotonic SSE event ID to resume from without missed updates
+      schema:
+        type: string
+
+  headers:
+    XRequestID:
+      description: Request correlation UUID echoed from `X-Request-ID` or generated server-side
+      schema:
+        type: string
+    XTotalCount:
+      description: Total matching items before pagination or truncation
+      schema:
+        type: integer
+    XNextCursor:
+      description: Opaque pagination cursor for the next page, omitted on the final page
+      schema:
+        type: string
+    ETag:
+      description: Quoted SHA-256 content hash of the configuration file
+      schema:
+        type: string
+    RetryAfter:
+      description: Recommended seconds to wait before retrying
+      schema:
+        type: integer
+
+  responses:
+    OkAck:
+      description: Operation accepted and completed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/OkResponse"
+    BadRequest:
+      description: Invalid JSON or request parameter
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    Unauthorized:
+      description: Missing, expired, revoked, or invalid authentication
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    Forbidden:
+      description: Insufficient role permissions or CSRF check failed
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    NotFound:
+      description: Requested resource was not found
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    Conflict:
+      description: Resource conflict or optimistic `expected_sha256` mismatch
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    PreconditionFailed:
+      description: Optimistic concurrency `If-Match` ETag mismatch
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    ValidationError:
+      description: Configuration validation or reload failed
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    TooManyRequests:
+      description: Rate limit, login backoff, SSE limit, or scan concurrency limit exceeded
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    BadGateway:
+      description: Upstream cluster daemon or OIDC identity provider unavailable
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    ServiceUnavailable:
+      description: Required Broker, Arbiter, or OIDC capability is not configured or ready
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    GatewayTimeout:
+      description: Upstream operation or network discovery scan timed out
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    InternalError:
+      description: Unexpected internal server error
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+
+  schemas:
+    ProblemDetails:
+      type: object
+      description: RFC 7807 Problem Details error payload
+      required:
+        - type
+        - title
+        - status
+        - detail
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+        detail:
+          type: string
+        code:
+          type: string
+        request_id:
+          type: string
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationIssue"
+
+    ValidationIssue:
+      type: object
+      required:
+        - severity
+        - object
+        - message
+      properties:
+        severity:
+          type: string
+          enum:
+            - error
+            - warning
+        object:
+          type: string
+        file:
+          type: string
+        line:
+          type: integer
+        message:
+          type: string
+
+    ValidationResult:
+      type: object
+      required:
+        - valid
+        - errors
+        - warnings
+        - counts
+      properties:
+        valid:
+          type: boolean
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationIssue"
+        warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationIssue"
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+        hash:
+          type: string
+
+    OkResponse:
+      type: object
+      required:
+        - ok
+      properties:
+        ok:
+          type: boolean
+
+    HealthResponse:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+
+    ReadyResponse:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - ready
+            - unready
+        reason:
+          type: string
+
+    PaginatedResponse:
+      type: object
+      description: Cursor/offset paginated response envelope returned when `?envelope=true`
+      required:
+        - items
+        - total
+        - limit
+      properties:
+        items:
+          type: array
+          items: {}
+        total:
+          type: integer
+        limit:
+          type: integer
+        next_cursor:
+          type: string
+
+    PaginatedHostsResponse:
+      allOf:
+        - $ref: "#/components/schemas/PaginatedResponse"
+        - type: object
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/HostStatus"
+
+    PaginatedServicesResponse:
+      allOf:
+        - $ref: "#/components/schemas/PaginatedResponse"
+        - type: object
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/ServiceStatus"
+
+    PaginatedProblemsResponse:
+      allOf:
+        - $ref: "#/components/schemas/PaginatedResponse"
+        - type: object
+          properties:
+            items:
+              type: array
+              items:
+                $ref: "#/components/schemas/ProblemSummary"
+
+    HostState:
+      type: integer
+      description: "0=UP, 1=DOWN, 2=UNREACHABLE, 3=PENDING"
+      enum:
+        - 0
+        - 1
+        - 2
+        - 3
+
+    ServiceState:
+      type: integer
+      description: "0=OK, 1=WARNING, 2=CRITICAL, 3=UNKNOWN, 4=PENDING"
+      enum:
+        - 0
+        - 1
+        - 2
+        - 3
+        - 4
+
+    StateType:
+      type: integer
+      description: "0=SOFT, 1=HARD"
+      enum:
+        - 0
+        - 1
+
+    BusinessImpact:
+      type: integer
+      description: "Shinken business impact level: 0=Minimal .. 5=Critical"
+      minimum: 0
+      maximum: 5
+
+    ObjectType:
+      type: string
+      enum:
+        - host
+        - service
+
+    DaemonRole:
+      type: string
+      enum:
+        - arbiter
+        - scheduler
+        - poller
+        - reactionner
+        - broker
+        - receiver
+
+    PerfMetric:
+      type: object
+      required:
+        - label
+        - value
+      properties:
+        label:
+          type: string
+        value:
+          type: number
+        uom:
+          type: string
+        warn:
+          type:
+            - number
+            - "null"
+        crit:
+          type:
+            - number
+            - "null"
+        min:
+          type:
+            - number
+            - "null"
+        max:
+          type:
+            - number
+            - "null"
+        warn_raw:
+          type: string
+        crit_raw:
+          type: string
+
+    HostStatus:
+      type: object
+      required:
+        - name
+        - alias
+        - address
+        - realm
+        - state
+        - state_type
+        - attempt
+        - max_attempts
+        - output
+        - latency_ms
+        - execution_time_ms
+        - last_hard_state
+        - notification_number
+        - flapping
+        - percent_state_change
+        - acknowledged
+        - in_downtime
+        - downtime_depth
+        - active_checks_enabled
+        - passive_checks_enabled
+        - notifications_enabled
+        - business_impact
+        - effective_business_impact
+        - is_problem
+        - is_impact
+        - event_handler_enabled
+        - updated_at
+      properties:
+        name:
+          type: string
+        alias:
+          type: string
+        address:
+          type: string
+        realm:
+          type: string
+        host_groups:
+          type: array
+          items:
+            type: string
+        parents:
+          type: array
+          items:
+            type: string
+        state:
+          $ref: "#/components/schemas/HostState"
+        state_type:
+          $ref: "#/components/schemas/StateType"
+        attempt:
+          type: integer
+        max_attempts:
+          type: integer
+        output:
+          type: string
+        long_output:
+          type: string
+        perfdata:
+          type: array
+          items:
+            $ref: "#/components/schemas/PerfMetric"
+        perfdata_raw:
+          type: string
+        latency_ms:
+          type: number
+        execution_time_ms:
+          type: number
+        last_check:
+          type:
+            - string
+            - "null"
+          format: date-time
+        next_check:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_state_change:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_hard_state_change:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_hard_state:
+          $ref: "#/components/schemas/HostState"
+        last_notification:
+          type:
+            - string
+            - "null"
+          format: date-time
+        notification_number:
+          type: integer
+        problem_started_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        flapping:
+          type: boolean
+        percent_state_change:
+          type: number
+        state_history:
+          type: array
+          items:
+            type: integer
+        acknowledged:
+          type: boolean
+        in_downtime:
+          type: boolean
+        downtime_depth:
+          type: integer
+        active_checks_enabled:
+          type: boolean
+        passive_checks_enabled:
+          type: boolean
+        notifications_enabled:
+          type: boolean
+        business_impact:
+          $ref: "#/components/schemas/BusinessImpact"
+        effective_business_impact:
+          $ref: "#/components/schemas/BusinessImpact"
+        is_problem:
+          type: boolean
+        is_impact:
+          type: boolean
+        source_problems:
+          type: array
+          items:
+            type: string
+        impacts:
+          type: array
+          items:
+            type: string
+        check_command:
+          type: string
+        event_handler:
+          type: string
+        event_handler_enabled:
+          type: boolean
+        active_modulations:
+          type: array
+          items:
+            type: string
+        notes:
+          type: string
+        notes_url:
+          type: string
+        action_url:
+          type: string
+        icon_image:
+          type: string
+        icon_image_alt:
+          type: string
+        coords_2d:
+          type: string
+        scheduler_name:
+          type: string
+        custom_vars:
+          type: object
+          additionalProperties:
+            type: string
+        updated_at:
+          type: string
+          format: date-time
+
+    ServiceStatus:
+      type: object
+      required:
+        - host_name
+        - description
+        - display_name
+        - realm
+        - state
+        - state_type
+        - attempt
+        - max_attempts
+        - output
+        - latency_ms
+        - execution_time_ms
+        - last_hard_state
+        - notification_number
+        - flapping
+        - percent_state_change
+        - acknowledged
+        - in_downtime
+        - downtime_depth
+        - active_checks_enabled
+        - passive_checks_enabled
+        - notifications_enabled
+        - business_impact
+        - effective_business_impact
+        - is_problem
+        - is_impact
+        - event_handler_enabled
+        - updated_at
+      properties:
+        host_name:
+          type: string
+        description:
+          type: string
+        display_name:
+          type: string
+        realm:
+          type: string
+        service_groups:
+          type: array
+          items:
+            type: string
+        state:
+          $ref: "#/components/schemas/ServiceState"
+        state_type:
+          $ref: "#/components/schemas/StateType"
+        attempt:
+          type: integer
+        max_attempts:
+          type: integer
+        output:
+          type: string
+        long_output:
+          type: string
+        perfdata:
+          type: array
+          items:
+            $ref: "#/components/schemas/PerfMetric"
+        perfdata_raw:
+          type: string
+        latency_ms:
+          type: number
+        execution_time_ms:
+          type: number
+        last_check:
+          type:
+            - string
+            - "null"
+          format: date-time
+        next_check:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_state_change:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_hard_state_change:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_hard_state:
+          $ref: "#/components/schemas/ServiceState"
+        last_notification:
+          type:
+            - string
+            - "null"
+          format: date-time
+        notification_number:
+          type: integer
+        problem_started_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        flapping:
+          type: boolean
+        percent_state_change:
+          type: number
+        state_history:
+          type: array
+          items:
+            type: integer
+        acknowledged:
+          type: boolean
+        in_downtime:
+          type: boolean
+        downtime_depth:
+          type: integer
+        active_checks_enabled:
+          type: boolean
+        passive_checks_enabled:
+          type: boolean
+        notifications_enabled:
+          type: boolean
+        business_impact:
+          $ref: "#/components/schemas/BusinessImpact"
+        effective_business_impact:
+          $ref: "#/components/schemas/BusinessImpact"
+        is_problem:
+          type: boolean
+        is_impact:
+          type: boolean
+        source_problems:
+          type: array
+          items:
+            type: string
+        impacts:
+          type: array
+          items:
+            type: string
+        bp_rule:
+          type: string
+        bp_explanation:
+          type: string
+        check_command:
+          type: string
+        event_handler:
+          type: string
+        event_handler_enabled:
+          type: boolean
+        active_modulations:
+          type: array
+          items:
+            type: string
+        notes:
+          type: string
+        notes_url:
+          type: string
+        action_url:
+          type: string
+        icon_image:
+          type: string
+        icon_image_alt:
+          type: string
+        coords_2d:
+          type: string
+        scheduler_name:
+          type: string
+        custom_vars:
+          type: object
+          additionalProperties:
+            type: string
+        updated_at:
+          type: string
+          format: date-time
+
+    HostDetailResponse:
+      type: object
+      required:
+        - host
+        - services
+        - downtimes
+        - acknowledgements
+        - comments
+        - history
+        - metrics
+      properties:
+        host:
+          $ref: "#/components/schemas/HostStatus"
+        services:
+          type: array
+          items:
+            $ref: "#/components/schemas/ServiceStatus"
+        downtimes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Downtime"
+        acknowledgements:
+          type: array
+          items:
+            $ref: "#/components/schemas/Acknowledgement"
+        comments:
+          type: array
+          items:
+            $ref: "#/components/schemas/Comment"
+        history:
+          type: array
+          items:
+            $ref: "#/components/schemas/StateHistoryEntry"
+        metrics:
+          type: array
+          items:
+            type: string
+
+    ServiceDetailResponse:
+      type: object
+      required:
+        - service
+        - downtimes
+        - acknowledgements
+        - comments
+        - history
+        - metrics
+      properties:
+        service:
+          $ref: "#/components/schemas/ServiceStatus"
+        downtimes:
+          type: array
+          items:
+            $ref: "#/components/schemas/Downtime"
+        acknowledgements:
+          type: array
+          items:
+            $ref: "#/components/schemas/Acknowledgement"
+        comments:
+          type: array
+          items:
+            $ref: "#/components/schemas/Comment"
+        history:
+          type: array
+          items:
+            $ref: "#/components/schemas/StateHistoryEntry"
+        metrics:
+          type: array
+          items:
+            type: string
+
+    OverviewStats:
+      type: object
+      required:
+        - hosts_by_state
+        - services_by_state
+        - total_hosts
+        - total_services
+        - unhandled_problems
+        - root_problems
+        - impacted_nodes
+        - bp_rule_services
+        - daemons_total
+        - daemons_healthy
+        - top_impacts
+      properties:
+        hosts_by_state:
+          type: object
+          additionalProperties:
+            type: integer
+        services_by_state:
+          type: object
+          additionalProperties:
+            type: integer
+        total_hosts:
+          type: integer
+        total_services:
+          type: integer
+        unhandled_problems:
+          type: integer
+        root_problems:
+          type: integer
+        impacted_nodes:
+          type: integer
+        bp_rule_services:
+          type: integer
+        daemons_total:
+          type: integer
+        daemons_healthy:
+          type: integer
+        storage_backend:
+          type: string
+          description: Active persistence backend identifier (e.g. "postgres" or "memory")
+        top_impacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/ProblemSummary"
+
+    ProblemSummary:
+      type: object
+      required:
+        - object_type
+        - host_name
+        - state
+        - state_type
+        - output
+        - business_impact
+        - effective_business_impact
+        - acknowledged
+        - in_downtime
+        - flapping
+        - realm
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        state:
+          type: string
+        state_type:
+          $ref: "#/components/schemas/StateType"
+        output:
+          type: string
+        business_impact:
+          $ref: "#/components/schemas/BusinessImpact"
+        effective_business_impact:
+          $ref: "#/components/schemas/BusinessImpact"
+        acknowledged:
+          type: boolean
+        in_downtime:
+          type: boolean
+        flapping:
+          type: boolean
+        impacts:
+          type: array
+          items:
+            type: string
+        problem_started_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        last_check:
+          type:
+            - string
+            - "null"
+          format: date-time
+        realm:
+          type: string
+
+    PerfdataPoint:
+      type: object
+      required:
+        - time
+        - host_name
+        - metric
+        - value
+      properties:
+        time:
+          type: string
+          format: date-time
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        metric:
+          type: string
+        value:
+          type: number
+        uom:
+          type: string
+        warn:
+          type:
+            - number
+            - "null"
+        crit:
+          type:
+            - number
+            - "null"
+        min:
+          type:
+            - number
+            - "null"
+        max:
+          type:
+            - number
+            - "null"
+
+    PerfdataResponse:
+      type: object
+      required:
+        - metrics
+        - points
+      properties:
+        metric:
+          type: string
+        metrics:
+          type: array
+          items:
+            type: string
+        points:
+          type: array
+          items:
+            $ref: "#/components/schemas/PerfdataPoint"
+
+    Downtime:
+      type: object
+      required:
+        - id
+        - object_type
+        - host_name
+        - author
+        - comment
+        - start_time
+        - end_time
+        - active
+        - cancelled
+        - created_at
+      properties:
+        id:
+          type: string
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        author:
+          type: string
+        comment:
+          type: string
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        active:
+          type: boolean
+        cancelled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    ContactDowntime:
+      type: object
+      required:
+        - id
+        - contact_name
+        - author
+        - comment
+        - start_time
+        - end_time
+        - active
+        - cancelled
+        - created_at
+      properties:
+        id:
+          type: string
+        contact_name:
+          type: string
+        author:
+          type: string
+        comment:
+          type: string
+        start_time:
+          type: string
+          format: date-time
+        end_time:
+          type: string
+          format: date-time
+        active:
+          type: boolean
+        cancelled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    Acknowledgement:
+      type: object
+      required:
+        - id
+        - object_type
+        - host_name
+        - author
+        - comment
+        - sticky
+        - persistent
+        - notify
+        - active
+        - created_at
+      properties:
+        id:
+          type: string
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        author:
+          type: string
+        comment:
+          type: string
+        sticky:
+          type: boolean
+        persistent:
+          type: boolean
+        notify:
+          type: boolean
+        active:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    Comment:
+      type: object
+      required:
+        - id
+        - object_type
+        - host_name
+        - author
+        - content
+        - persistent
+        - created_at
+      properties:
+        id:
+          type: string
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        author:
+          type: string
+        content:
+          type: string
+        persistent:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+
+    StateHistoryEntry:
+      type: object
+      required:
+        - id
+        - object_type
+        - host_name
+        - state
+        - state_type
+        - attempt
+        - output
+        - occurred_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        state:
+          type: string
+        state_type:
+          $ref: "#/components/schemas/StateType"
+        attempt:
+          type: integer
+        output:
+          type: string
+        occurred_at:
+          type: string
+          format: date-time
+
+    NotificationLogEntry:
+      type: object
+      required:
+        - id
+        - object_type
+        - host_name
+        - notification_type
+        - state
+        - contact_name
+        - command_name
+        - output
+        - success
+        - occurred_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        notification_type:
+          type: string
+        state:
+          type: string
+        contact_name:
+          type: string
+        command_name:
+          type: string
+        output:
+          type: string
+        success:
+          type: boolean
+        occurred_at:
+          type: string
+          format: date-time
+
+    AuditEntry:
+      type: object
+      required:
+        - id
+        - actor
+        - action
+        - target
+        - occurred_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        actor:
+          type: string
+        action:
+          type: string
+        target:
+          type: string
+        details:
+          description: Arbitrary JSON details payload
+        occurred_at:
+          type: string
+          format: date-time
+
+    LivestatusRequest:
+      type: object
+      required:
+        - query
+      properties:
+        query:
+          type: string
+          description: "Multiline Livestatus query (e.g. `GET hosts\\nColumns: name state`)"
+
+    LivestatusResult:
+      type: object
+      required:
+        - columns
+        - rows
+        - count
+        - duration_ms
+      properties:
+        columns:
+          type: array
+          items:
+            type: string
+        rows:
+          type: array
+          items:
+            type: array
+            items: {}
+        count:
+          type: integer
+        duration_ms:
+          type: number
+
+    StreamEvent:
+      type: object
+      required:
+        - type
+        - source
+        - timestamp
+        - data
+      properties:
+        type:
+          type: string
+        source:
+          type: string
+        timestamp:
+          type: string
+          format: date-time
+        data:
+          description: Event-specific JSON payload
+
+    StreamTicketResponse:
+      type: object
+      required:
+        - ticket
+        - expires_at
+      properties:
+        ticket:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+
+    User:
+      type: object
+      required:
+        - id
+        - username
+        - role
+        - display_name
+        - created_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        username:
+          type: string
+        role:
+          type: string
+          enum:
+            - admin
+            - operator
+            - viewer
+        display_name:
+          type: string
+        auth_source:
+          type: string
+          enum:
+            - local
+            - oidc
+        oidc_issuer:
+          type: string
+        oidc_subject:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    UserSummary:
+      type: object
+      required:
+        - id
+        - username
+        - role
+        - display_name
+      properties:
+        id:
+          type: integer
+          format: int64
+        username:
+          type: string
+        role:
+          type: string
+          enum:
+            - admin
+            - operator
+            - viewer
+        display_name:
+          type: string
+
+    LoginRequest:
+      type: object
+      required:
+        - username
+        - password
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+
+    LoginResponse:
+      type: object
+      required:
+        - token
+        - expires_at
+        - user
+      properties:
+        token:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        user:
+          $ref: "#/components/schemas/UserSummary"
+
+    CreateUserRequest:
+      type: object
+      required:
+        - username
+        - password
+        - role
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+          format: password
+          minLength: 6
+        role:
+          type: string
+          enum:
+            - admin
+            - operator
+            - viewer
+        display_name:
+          type: string
+
+    UpdateUserRequest:
+      type: object
+      properties:
+        role:
+          type: string
+          enum:
+            - admin
+            - operator
+            - viewer
+        display_name:
+          type: string
+        password:
+          type: string
+          format: password
+          minLength: 6
+
+    OIDCConfigResponse:
+      type: object
+      required:
+        - enabled
+        - provider_name
+        - login_url
+      properties:
+        enabled:
+          type: boolean
+        provider_name:
+          type: string
+        login_url:
+          type: string
+
+    Realm:
+      type: object
+      required:
+        - name
+        - default
+      properties:
+        name:
+          type: string
+        default:
+          type: boolean
+        realm_members:
+          type: array
+          items:
+            type: string
+
+    DaemonStats:
+      type: object
+      properties:
+        checks_scheduled:
+          type: integer
+          format: int64
+        checks_executed:
+          type: integer
+          format: int64
+        checks_in_flight:
+          type: integer
+          format: int64
+        actions_queued:
+          type: integer
+          format: int64
+        actions_sent:
+          type: integer
+          format: int64
+        passive_received:
+          type: integer
+          format: int64
+        broks_emitted:
+          type: integer
+          format: int64
+        broks_processed:
+          type: integer
+          format: int64
+        host_count:
+          type: integer
+        service_count:
+          type: integer
+        avg_exec_ms:
+          type: number
+        errors:
+          type: integer
+          format: int64
+        missed_heartbeats:
+          type: integer
+
+    DaemonInfo:
+      type: object
+      required:
+        - name
+        - role
+        - realm
+        - address
+        - port
+        - spare
+        - active
+        - healthy
+        - config_hash
+        - version
+        - last_heartbeat
+        - started_at
+        - stats
+      properties:
+        name:
+          type: string
+        role:
+          $ref: "#/components/schemas/DaemonRole"
+        realm:
+          type: string
+        address:
+          type: string
+        port:
+          type: integer
+        spare:
+          type: boolean
+        active:
+          type: boolean
+        healthy:
+          type: boolean
+        config_hash:
+          type: string
+        version:
+          type: string
+        last_heartbeat:
+          type: string
+          format: date-time
+        started_at:
+          type: string
+          format: date-time
+        stats:
+          $ref: "#/components/schemas/DaemonStats"
+
+    TopologySnapshot:
+      type: object
+      required:
+        - config_hash
+        - source
+        - realms
+        - daemons
+      properties:
+        config_hash:
+          type: string
+        source:
+          type: string
+        realms:
+          type: array
+          items:
+            $ref: "#/components/schemas/Realm"
+        daemons:
+          type: array
+          items:
+            $ref: "#/components/schemas/DaemonInfo"
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+        leader_epoch:
+          type: integer
+          format: int64
+
+    ImpactGraphNode:
+      type: object
+      required:
+        - id
+        - object_type
+        - host_name
+        - label
+        - state
+        - is_problem
+        - is_impact
+        - is_bp_rule
+        - business_impact
+        - effective_business_impact
+        - realm
+      properties:
+        id:
+          type: string
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        label:
+          type: string
+        state:
+          type: string
+        is_problem:
+          type: boolean
+        is_impact:
+          type: boolean
+        is_bp_rule:
+          type: boolean
+        business_impact:
+          $ref: "#/components/schemas/BusinessImpact"
+        effective_business_impact:
+          $ref: "#/components/schemas/BusinessImpact"
+        realm:
+          type: string
+
+    ImpactGraphEdge:
+      type: object
+      required:
+        - from
+        - to
+        - kind
+      properties:
+        from:
+          type: string
+        to:
+          type: string
+        kind:
+          type: string
+          enum:
+            - parent
+            - host_service
+            - host_dependency
+            - service_dependency
+            - bp_rule
+
+    ImpactGraphResponse:
+      type: object
+      required:
+        - nodes
+        - edges
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImpactGraphNode"
+        edges:
+          type: array
+          items:
+            $ref: "#/components/schemas/ImpactGraphEdge"
+        truncated:
+          type: boolean
+        total_nodes:
+          type: integer
+
+    ValidateConfigRequest:
+      type: object
+      required:
+        - content
+      properties:
+        filename:
+          type: string
+          default: sandbox.cfg
+        content:
+          type: string
+
+    MigrateConfigRequest:
+      type: object
+      properties:
+        filename:
+          type: string
+          default: legacy.cfg
+        content:
+          type: string
+        files:
+          type: object
+          additionalProperties:
+            type: string
+        convert_plugins:
+          type: boolean
+          default: true
+        target_mode:
+          type: string
+          enum:
+            - all-in-one
+            - cluster
+          default: all-in-one
+        apply:
+          type: boolean
+          default: false
+        target_path:
+          type: string
+          default: packs/imported-legacy.cfg
+        message:
+          type: string
+
+    MigrationItem:
+      type: object
+      required:
+        - severity
+        - category
+        - object
+        - message
+      properties:
+        severity:
+          type: string
+          enum:
+            - converted
+            - mapped
+            - warning
+            - dropped
+        category:
+          type: string
+        object:
+          type: string
+        before:
+          type: string
+        after:
+          type: string
+        message:
+          type: string
+
+    MigratedFile:
+      type: object
+      required:
+        - path
+        - content
+      properties:
+        path:
+          type: string
+        content:
+          type: string
+
+    MigrationReport:
+      type: object
+      required:
+        - source_format
+        - interval_length
+        - files_read
+        - blocks_read
+        - conversions
+        - warnings
+        - files
+        - combined_cfg
+        - validation
+        - object_counts
+      properties:
+        source_format:
+          type: string
+        interval_length:
+          type: integer
+        files_read:
+          type: integer
+        blocks_read:
+          type: integer
+        conversions:
+          type: array
+          items:
+            $ref: "#/components/schemas/MigrationItem"
+        warnings:
+          type: array
+          items:
+            $ref: "#/components/schemas/MigrationItem"
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/MigratedFile"
+        combined_cfg:
+          type: string
+        validation:
+          $ref: "#/components/schemas/ValidationResult"
+        object_counts:
+          type: object
+          additionalProperties:
+            type: integer
+
+    MigrateConfigResponse:
+      type: object
+      required:
+        - ok
+        - applied
+        - report
+      properties:
+        ok:
+          type: boolean
+        applied:
+          type: boolean
+        path:
+          type: string
+        config_hash:
+          type: string
+        message:
+          type: string
+        report:
+          $ref: "#/components/schemas/MigrationReport"
+
+    ReloadResponse:
+      type: object
+      required:
+        - ok
+      properties:
+        ok:
+          type: boolean
+        config_hash:
+          type: string
+        message:
+          type: string
+
+    ConfigFileEntry:
+      type: object
+      required:
+        - path
+        - sha256
+        - size
+        - updated_at
+      properties:
+        path:
+          type: string
+        content:
+          type: string
+        sha256:
+          type: string
+        size:
+          type: integer
+          format: int64
+        updated_at:
+          type: string
+          format: date-time
+
+    ConfigFilesResponse:
+      type: object
+      required:
+        - files
+      properties:
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConfigFileEntry"
+
+    SaveConfigFileRequest:
+      type: object
+      required:
+        - path
+        - content
+      properties:
+        path:
+          type: string
+        content:
+          type: string
+        message:
+          type: string
+        expected_sha256:
+          type: string
+          description: Expected SHA-256 of existing file for optimistic concurrency (returns 409 Conflict on mismatch)
+
+    SaveConfigFileResponse:
+      type: object
+      required:
+        - ok
+        - path
+        - sha256
+      properties:
+        ok:
+          type: boolean
+        path:
+          type: string
+        sha256:
+          type: string
+        config_hash:
+          type: string
+        message:
+          type: string
+
+    ConfigRevision:
+      type: object
+      required:
+        - id
+        - path
+        - content
+        - previous_content
+        - author
+        - message
+        - sha256
+        - created_at
+      properties:
+        id:
+          type: integer
+          format: int64
+        path:
+          type: string
+        content:
+          type: string
+        previous_content:
+          type: string
+        author:
+          type: string
+        message:
+          type: string
+        sha256:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+
+    RollbackConfigResponse:
+      type: object
+      required:
+        - ok
+        - path
+      properties:
+        ok:
+          type: boolean
+        path:
+          type: string
+        config_hash:
+          type: string
+        message:
+          type: string
+
+    PackManifest:
+      type: object
+      required:
+        - name
+        - version
+        - description
+        - category
+        - installed
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        description:
+          type: string
+        category:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        files:
+          type: object
+          additionalProperties:
+            type: string
+        installed:
+          type: boolean
+
+    InstallPackResponse:
+      type: object
+      required:
+        - ok
+        - pack
+        - path
+      properties:
+        ok:
+          type: boolean
+        pack:
+          type: string
+        path:
+          type: string
+        config_hash:
+          type: string
+        message:
+          type: string
+
+    RetentionStats:
+      type: object
+      required:
+        - perfdata_rows
+        - hourly_rollup_rows
+        - history_rows
+        - notification_rows
+        - audit_rows
+        - pruned_last_run
+        - rolled_up_last_run
+      properties:
+        perfdata_rows:
+          type: integer
+          format: int64
+        hourly_rollup_rows:
+          type: integer
+          format: int64
+        history_rows:
+          type: integer
+          format: int64
+        notification_rows:
+          type: integer
+          format: int64
+        audit_rows:
+          type: integer
+          format: int64
+        pruned_last_run:
+          type: integer
+          format: int64
+        rolled_up_last_run:
+          type: integer
+          format: int64
+        last_run_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    MaintenancePruneRequest:
+      type: object
+      properties:
+        perfdata_days:
+          type: integer
+          minimum: 1
+        hourly_rollup_days:
+          type: integer
+          minimum: 1
+        history_days:
+          type: integer
+          minimum: 1
+        notification_days:
+          type: integer
+          minimum: 1
+        audit_days:
+          type: integer
+          minimum: 1
+
+    TargetRequest:
+      type: object
+      required:
+        - host_name
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+
+    AcknowledgeRequest:
+      type: object
+      required:
+        - host_name
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        comment:
+          type: string
+        sticky:
+          type: boolean
+        persistent:
+          type: boolean
+        notify:
+          type: boolean
+
+    ScheduleDowntimeRequest:
+      type: object
+      required:
+        - host_name
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        comment:
+          type: string
+        start_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+        end_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    ScheduleContactDowntimeRequest:
+      type: object
+      required:
+        - contact_name
+      properties:
+        contact_name:
+          type: string
+        comment:
+          type: string
+        start_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+        end_time:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    AddCommentRequest:
+      type: object
+      required:
+        - host_name
+        - content
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        content:
+          type: string
+        persistent:
+          type: boolean
+
+    ToggleFeatureRequest:
+      type: object
+      required:
+        - host_name
+        - feature
+        - enabled
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        feature:
+          type: string
+          enum:
+            - checks
+            - notifications
+        enabled:
+          type: boolean
+
+    RawExternalCommandRequest:
+      type: object
+      required:
+        - command
+      properties:
+        command:
+          type: string
+          description: Classic Nagios/Shinken external command line
+
+    RawExternalCommandResponse:
+      type: object
+      required:
+        - ok
+        - parsed_kind
+      properties:
+        ok:
+          type: boolean
+        parsed_kind:
+          type: string
+
+    PassiveCheckRequest:
+      type: object
+      required:
+        - host_name
+        - exit_code
+        - output
+      properties:
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        exit_code:
+          type: integer
+        output:
+          type: string
+        perfdata_raw:
+          type: string
+        author:
+          type: string
+        leader_epoch:
+          type: integer
+          format: int64
+        scheduler_epoch:
+          type: integer
+          format: int64
+
+    DiscoveryScanRequest:
+      type: object
+      required:
+        - targets
+      properties:
+        targets:
+          type: string
+          maxLength: 2048
+          description: Comma/whitespace-separated hostnames, IP addresses, or CIDRs
+        ports:
+          type: array
+          items:
+            type: integer
+            minimum: 1
+            maximum: 65535
+        timeout_ms:
+          type: integer
+          minimum: 0
+          maximum: 5000
+
+    DiscoveryHostResult:
+      type: object
+      required:
+        - address
+        - hostname
+        - open_ports
+      properties:
+        address:
+          type: string
+        hostname:
+          type: string
+        open_ports:
+          type: array
+          items:
+            type: integer
+        http_title:
+          type: string
+        matched_rules:
+          type: array
+          items:
+            type: string
+        host_template:
+          type: string
+        suggested_groups:
+          type: array
+          items:
+            type: string
+        suggested_services:
+          type: array
+          items:
+            type: string
+
+    DiscoveryRun:
+      type: object
+      required:
+        - id
+        - targets
+        - ports
+        - triggered_by
+        - started_at
+        - completed_at
+        - hosts_found
+        - results
+        - generated_cfg
+      properties:
+        id:
+          type: string
+        targets:
+          type: string
+        ports:
+          type: array
+          items:
+            type: integer
+        triggered_by:
+          type: string
+        started_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: string
+          format: date-time
+        hosts_found:
+          type: integer
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/DiscoveryHostResult"
+        generated_cfg:
+          type: string

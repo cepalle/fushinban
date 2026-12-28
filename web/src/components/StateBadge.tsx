@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React from 'react';
+import type React from 'react';
 
 const stateStyles: Record<string, string> = {
   UP: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
@@ -15,7 +15,7 @@ const stateStyles: Record<string, string> = {
 
 export const StateBadge: React.FC<{ state: string; className?: string }> = ({ state, className = '' }) => {
   const key = state.toUpperCase();
-  const style = stateStyles[key] ?? stateStyles.PENDING;
+  const style = stateStyles[key] ?? stateStyles.PENDING ?? '';
   return (
     <span className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold tracking-wide ${style} ${className}`}>
       {key}
@@ -61,7 +61,7 @@ export const ImpactTag: React.FC<{ isProblem?: boolean; isImpact?: boolean; isBP
 
 export const BusinessImpactBar: React.FC<{ value: number; base?: number }> = ({ value, base }) => {
   const colors = ['bg-slate-500', 'bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-orange-500', 'bg-rose-500'];
-  const activeColor = colors[Math.min(Math.max(value, 0), 5)];
+  const activeColor = colors[Math.min(Math.max(value, 0), 5)] ?? 'bg-slate-500';
   const escalated = base !== undefined && value > base;
   return (
     <div className="inline-flex items-center gap-1.5" title={escalated ? `Effective BI ${value} (escalated from ${base})` : `Business Impact ${value}/5`}>

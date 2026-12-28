@@ -14,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,21 +32,27 @@ import (
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
+const (
+	defaultMaxConcurrentForwards = 64
+	fifoIdleRetryDelay           = 50 * time.Millisecond
+)
+
 // Options configures a Receiver daemon.
 type Options struct {
-	Name           string
-	Realm          string
-	Address        string
-	Port           int
-	Token          string
-	TLS            rpc.TLSConfig
-	Version        string
-	NSCAAddr       string
-	NSCAPassword   string
-	NSCAEncryption int
-	CommandFile    string
-	Clock          clock.Clock
-	Logger         *slog.Logger
+	Name                  string
+	Realm                 string
+	Address               string
+	Port                  int
+	Token                 string
+	TLS                   rpc.TLSConfig
+	Version               string
+	NSCAAddr              string
+	NSCAPassword          string
+	NSCAEncryption        int
+	CommandFile           string
+	MaxConcurrentForwards int
+	Clock                 clock.Clock
+	Logger                *slog.Logger
 }
 
 type routingSnapshot struct {
@@ -62,6 +70,7 @@ type Daemon struct {
 	logger    *slog.Logger
 	client    *rpc.Client
 	startedAt time.Time
+	batchSem  chan struct{}
 
 	mu            sync.RWMutex
 	active        bool
@@ -70,12 +79,14 @@ type Daemon struct {
 	hostRoutes    map[string]string
 	nscaBoundAddr string
 	routes        atomic.Pointer[routingSnapshot]
+	nscaSrv       atomic.Pointer[nsca.Server]
 
+	spoolSeq atomic.Uint64
 	received atomic.Int64
 	errors   atomic.Int64
 }
 
-func New(opts Options) *Daemon {
+func New(opts Options) (*Daemon, error) {
 	if opts.Clock == nil {
 		opts.Clock = clock.RealClock{}
 	}
@@ -88,23 +99,27 @@ func New(opts Options) *Daemon {
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
 	}
-	logger := opts.Logger.With("daemon", opts.Name, "role", "receiver")
-	client := rpc.NewClient(opts.Token, 10*time.Second)
-	if opts.TLS.Enabled() {
-		if c, err := rpc.NewClientWithTLS(opts.Token, 10*time.Second, opts.TLS); err != nil {
-			logger.Error("failed to initialize RPC TLS client, falling back to plain client", "err", err)
-		} else {
-			client = c
-		}
+	if opts.MaxConcurrentForwards <= 0 {
+		opts.MaxConcurrentForwards = defaultMaxConcurrentForwards
 	}
+	logger := opts.Logger.With("daemon", opts.Name, "role", "receiver")
+
+	// Fail closed when TLS is configured but cannot be initialized.
+	client, err := rpc.NewClientWithTLS(opts.Token, 10*time.Second, opts.TLS)
+	if err != nil {
+		return nil, fmt.Errorf("receiver rpc tls client: %w", err)
+	}
+	client.SetRole("receiver")
+
 	return &Daemon{
 		opts:       opts,
 		clk:        opts.Clock,
 		logger:     logger,
 		client:     client,
 		startedAt:  opts.Clock.Now(),
+		batchSem:   make(chan struct{}, opts.MaxConcurrentForwards),
 		hostRoutes: make(map[string]string),
-	}
+	}, nil
 }
 
 func (d *Daemon) Handler() http.Handler {
@@ -126,9 +141,21 @@ func (d *Daemon) NSCAAddr() string {
 	return d.nscaBoundAddr
 }
 
+// NSCAStats returns the live NSCA v3 server counters and true when an NSCA
+// server has been started on this Receiver daemon.
+func (d *Daemon) NSCAStats() (nsca.Stats, bool) {
+	srv := d.nscaSrv.Load()
+	if srv == nil {
+		return nsca.Stats{}, false
+	}
+	return srv.Stats(), true
+}
+
 // Run starts optional background ingestion listeners (NSCA v3 TCP server and/or
-// Nagios command-file polling watcher) until ctx is canceled.
+// Nagios command-file polling/FIFO watcher) until ctx is canceled.
 func (d *Daemon) Run(ctx context.Context) error {
+	defer d.client.CloseIdleConnections()
+
 	if d.opts.NSCAAddr == "" && d.opts.CommandFile == "" {
 		<-ctx.Done()
 		return nil
@@ -163,6 +190,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 				})
 			},
 		}
+		d.nscaSrv.Store(nscaSrv)
 		g.Go(func() error {
 			return nscaSrv.Serve(gCtx, ln)
 		})
@@ -182,6 +210,9 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 
+	// Process immediately on startup (handles existing FIFO or leftover .processing files).
+	d.pollCommandFile(ctx, filePath)
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -193,30 +224,154 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
 }
 
 func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	// POSIX FIFOs always report Size() == 0 and must be streamed continuously,
+	// never gated on Size() == 0 or renamed.
+	if info, err := os.Stat(filePath); err == nil && !info.IsDir() && info.Mode()&os.ModeNamedPipe != 0 {
+		d.streamCommandFIFO(ctx, filePath)
+		return
+	}
+
+	// 1. Pick up and retry any leftover .processing spool files from prior failed attempts or crashes.
+	for _, procPath := range findProcessingFiles(filePath) {
+		if ctx.Err() != nil {
+			return
+		}
+		d.processSpoolFile(ctx, procPath)
+	}
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	// 2. Atomically claim the current regular spool file by renaming it to a .processing file.
 	info, err := os.Stat(filePath)
+	if err != nil || info.IsDir() {
+		return
+	}
+	if info.Mode()&os.ModeNamedPipe != 0 {
+		d.streamCommandFIFO(ctx, filePath)
+		return
+	}
+	if info.Size() == 0 {
+		return
+	}
+
+	procPath := d.nextProcessingPath(filePath)
+	if err := os.Rename(filePath, procPath); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			d.logger.Debug("command file rename deferred", "path", filePath, "err", err)
+		}
+		return
+	}
+	d.processSpoolFile(ctx, procPath)
+}
+
+func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
+	for ctx.Err() == nil {
+		info, err := os.Stat(filePath)
+		if err != nil || info.IsDir() || info.Mode()&os.ModeNamedPipe == 0 {
+			return
+		}
+		f, err := openFIFOForRead(filePath)
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(fifoIdleRetryDelay):
+			}
+			continue
+		}
+
+		var closeOnce sync.Once
+		closeFile := func() {
+			closeOnce.Do(func() {
+				_ = f.SetReadDeadline(time.Now())
+				_ = f.Close()
+			})
+		}
+
+		readDone := make(chan struct{})
+		bridgeDone := make(chan struct{})
+		go func() {
+			defer close(bridgeDone)
+			select {
+			case <-ctx.Done():
+				closeFile()
+			case <-readDone:
+			}
+		}()
+
+		readAny, scanErr := d.consumeCommandStream(ctx, f)
+		close(readDone)
+		<-bridgeDone
+		closeFile()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if scanErr != nil {
+			d.logger.Warn("command FIFO read error", "path", filePath, "err", scanErr)
+		}
+		if !readAny || scanErr != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(fifoIdleRetryDelay):
+			}
+		}
+	}
+}
+
+func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	readAny := false
+	for scanner.Scan() {
+		readAny = true
+		if ctx.Err() != nil {
+			return readAny, nil
+		}
+		line := strings.TrimSpace(textenc.DecodeBytes(scanner.Bytes()))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		cmd, err := config.ParseExternalCommand(line, "cmdfile")
+		if err != nil {
+			d.errors.Add(1)
+			d.logger.Warn("invalid command pipe line", "line", line, "err", err)
+			continue
+		}
+		if err := d.ForwardCommand(ctx, cmd); err != nil && ctx.Err() == nil {
+			d.logger.Warn("forward command pipe entry failed", "kind", cmd.Kind, "err", err)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if ctx.Err() != nil {
+			return readAny, nil
+		}
+		return readAny, err
+	}
+	return readAny, nil
+}
+
+func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
+	data, err := os.ReadFile(procPath)
 	if err != nil {
-		return
-	}
-	if info.IsDir() || info.Size() == 0 {
-		return
-	}
-	f, err := os.OpenFile(filePath, os.O_RDWR, 0)
-	if err != nil {
-		return
-	}
-	data, readErr := io.ReadAll(io.LimitReader(f, 4<<20))
-	if readErr == nil && len(data) > 0 {
-		_ = f.Truncate(0)
-		_, _ = f.Seek(0, 0)
-	}
-	_ = f.Close()
-	if readErr != nil || len(data) == 0 {
+		if !errors.Is(err, os.ErrNotExist) {
+			d.logger.Warn("read command spool file failed", "path", procPath, "err", err)
+		}
 		return
 	}
 
 	decoded := textenc.DecodeBytes(data)
 	scanner := bufio.NewScanner(strings.NewReader(decoded))
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	var failedLines []string
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -225,36 +380,167 @@ func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
 		cmd, err := config.ParseExternalCommand(line, "cmdfile")
 		if err != nil {
 			d.errors.Add(1)
-			d.logger.Warn("invalid command file line", "line", line, "err", err)
+			d.logger.Warn("invalid command file line", "path", procPath, "line", line, "err", err)
+			continue
+		}
+		if ctx.Err() != nil {
+			failedLines = append(failedLines, line)
 			continue
 		}
 		if err := d.ForwardCommand(ctx, cmd); err != nil {
-			d.logger.Warn("forward command file entry failed", "kind", cmd.Kind, "err", err)
+			d.logger.Warn("forward command file entry failed, retaining for retry",
+				"path", procPath, "kind", cmd.Kind, "err", err)
+			failedLines = append(failedLines, line)
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		d.errors.Add(1)
-		d.logger.Warn("command file scan error", "err", err)
+		d.logger.Warn("command file scan error", "path", procPath, "err", err)
+		return
+	}
+
+	if len(failedLines) == 0 {
+		if err := os.Remove(procPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			d.logger.Warn("failed to remove processed command file", "path", procPath, "err", err)
+		}
+		return
+	}
+
+	payload := []byte(strings.Join(failedLines, "\n") + "\n")
+	if err := atomicWriteFile(procPath, payload, 0o600); err != nil {
+		d.errors.Add(1)
+		d.logger.Warn("failed to rewrite failed command file entries",
+			"path", procPath, "remaining", len(failedLines), "err", err)
 	}
 }
 
+func (d *Daemon) nextProcessingPath(filePath string) string {
+	base := filePath + ".processing"
+	if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {
+		return base
+	}
+	seq := d.spoolSeq.Add(1)
+	return fmt.Sprintf("%s.%020d.%06d", base, d.clk.Now().UnixNano(), seq)
+}
+
+func findProcessingFiles(filePath string) []string {
+	dir := filepath.Dir(filePath)
+	base := filepath.Base(filePath)
+	exact := base + ".processing"
+	prefix := exact + "."
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == exact || strings.HasPrefix(name, prefix) {
+			files = append(files, filepath.Join(dir, name))
+		}
+	}
+	sort.Strings(files)
+	return files
+}
+
+func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".shinken-spool-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmpPath, perm)
+	if err := os.Rename(tmpPath, target); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func isMisdirectedErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "HTTP 421")
+}
+
+func isInvalidStatusErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 400") || strings.Contains(msg, "HTTP 422")
+}
+
+func validatePassiveCheck(req rpc.PassiveCheckRequest) error {
+	if strings.TrimSpace(req.HostName) == "" {
+		return errors.New("host_name is required")
+	}
+	if req.ExitCode < 0 || req.ExitCode > 3 {
+		return fmt.Errorf("exit_code %d out of range [0..3]", req.ExitCode)
+	}
+	return nil
+}
+
 // SubmitPassive routes a passive check to the Scheduler owning req.HostName.
+// On HTTP 421 Misdirected Request, the stale cached host route is evicted and
+// remaining active Schedulers are probed so checks are never silently lost.
 func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest) error {
 	url, err := d.routeHost(req.HostName)
 	if err != nil {
 		d.errors.Add(1)
 		return err
 	}
-	if err := d.client.SubmitPassive(ctx, url, req); err != nil {
+	err = d.client.SubmitPassive(ctx, url, req)
+	if err == nil {
+		d.received.Add(1)
+		return nil
+	}
+	if !isMisdirectedErr(err) {
 		d.errors.Add(1)
 		return err
 	}
-	d.received.Add(1)
-	return nil
+
+	d.evictHostRoute(req.HostName, url)
+	lastErr := err
+	for _, alt := range d.activeSchedulerURLs() {
+		if alt == "" || alt == url {
+			continue
+		}
+		if altErr := d.client.SubmitPassive(ctx, alt, req); altErr == nil {
+			d.updateHostRoute(req.HostName, alt)
+			d.received.Add(1)
+			return nil
+		} else {
+			lastErr = altErr
+		}
+	}
+	d.errors.Add(1)
+	return lastErr
 }
 
 // ForwardCommand routes an ExternalCommand to the Scheduler owning cmd.HostName,
 // or concurrently to all active Schedulers for global commands such as contact downtimes.
+// On HTTP 421 Misdirected Request, the stale host route is evicted and remaining active
+// Schedulers are probed.
 func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand) error {
 	if cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdCancelContactDowntime {
 		urls := d.activeSchedulerURLs()
@@ -289,14 +575,36 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 		d.errors.Add(1)
 		return err
 	}
-	if err := d.client.SendCommand(ctx, url, cmd); err != nil {
+	err = d.client.SendCommand(ctx, url, cmd)
+	if err == nil {
+		if cmd.Kind == domain.CmdPassiveCheckResult {
+			d.received.Add(1)
+		}
+		return nil
+	}
+	if !isMisdirectedErr(err) {
 		d.errors.Add(1)
 		return err
 	}
-	if cmd.Kind == domain.CmdPassiveCheckResult {
-		d.received.Add(1)
+
+	d.evictHostRoute(cmd.HostName, url)
+	lastErr := err
+	for _, alt := range d.activeSchedulerURLs() {
+		if alt == "" || alt == url {
+			continue
+		}
+		if altErr := d.client.SendCommand(ctx, alt, cmd); altErr == nil {
+			d.updateHostRoute(cmd.HostName, alt)
+			if cmd.Kind == domain.CmdPassiveCheckResult {
+				d.received.Add(1)
+			}
+			return nil
+		} else {
+			lastErr = altErr
+		}
 	}
-	return nil
+	d.errors.Add(1)
+	return lastErr
 }
 
 func (d *Daemon) activeSchedulerURLs() []string {
@@ -318,46 +626,35 @@ func (d *Daemon) routeHost(hostName string) (string, error) {
 	return "", fmt.Errorf("no active scheduler available for host %q", hostName)
 }
 
-func (d *Daemon) Info() domain.DaemonInfo {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	return domain.DaemonInfo{
-		Name:          d.opts.Name,
-		Role:          domain.RoleReceiver,
-		Realm:         d.opts.Realm,
-		Address:       d.opts.Address,
-		Port:          d.opts.Port,
-		Active:        d.active,
-		Healthy:       true,
-		ConfigHash:    d.configHash,
-		Version:       d.opts.Version,
-		LastHeartbeat: d.clk.Now(),
-		StartedAt:     d.startedAt,
-		Stats: domain.DaemonStats{
-			PassiveReceived: d.received.Load(),
-			Errors:          d.errors.Load(),
-		},
-	}
-}
-
-func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
-	info := d.Info()
-	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{Info: info, ConfigHash: info.ConfigHash, Stats: info.Stats})
-}
-
-func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
-	var req rpc.PushConfigRequest
-	if err := rpc.DecodeJSON(r, &req); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+func (d *Daemon) evictHostRoute(hostName, staleURL string) {
+	if hostName == "" {
 		return
 	}
 	d.mu.Lock()
-	d.active = req.Active
-	d.configHash = req.ConfigHash
-	d.schedulers = req.Peers.Schedulers
-	if req.Peers.HostRoutes != nil {
-		d.hostRoutes = req.Peers.HostRoutes
+	defer d.mu.Unlock()
+	if cur, ok := d.hostRoutes[hostName]; ok && (staleURL == "" || cur == staleURL) {
+		delete(d.hostRoutes, hostName)
+		d.rebuildRoutingSnapshotLocked()
 	}
+}
+
+func (d *Daemon) updateHostRoute(hostName, schedURL string) {
+	if hostName == "" || schedURL == "" {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.hostRoutes == nil {
+		d.hostRoutes = make(map[string]string)
+	}
+	if d.hostRoutes[hostName] == schedURL {
+		return
+	}
+	d.hostRoutes[hostName] = schedURL
+	d.rebuildRoutingSnapshotLocked()
+}
+
+func (d *Daemon) rebuildRoutingSnapshotLocked() {
 	routesCopy := make(map[string]string, len(d.hostRoutes))
 	for k, v := range d.hostRoutes {
 		routesCopy[k] = v
@@ -384,6 +681,59 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		snap.fallbackSched = activeURLs[0]
 	}
 	d.routes.Store(snap)
+}
+
+func (d *Daemon) Info() domain.DaemonInfo {
+	d.mu.RLock()
+	active := d.active
+	configHash := d.configHash
+	d.mu.RUnlock()
+
+	errs := d.errors.Load()
+	if ns, ok := d.NSCAStats(); ok {
+		// Wire protocol-level NSCA rejection counters into DaemonStats.Errors
+		// without double-counting OnCheck errors (which already increment d.errors).
+		errs += int64(ns.BadCRC + ns.StaleTimestamp + ns.Replayed + ns.TLSErrors)
+	}
+
+	return domain.DaemonInfo{
+		Name:          d.opts.Name,
+		Role:          domain.RoleReceiver,
+		Realm:         d.opts.Realm,
+		Address:       d.opts.Address,
+		Port:          d.opts.Port,
+		Active:        active,
+		Healthy:       true,
+		ConfigHash:    configHash,
+		Version:       d.opts.Version,
+		LastHeartbeat: d.clk.Now(),
+		StartedAt:     d.startedAt,
+		Stats: domain.DaemonStats{
+			PassiveReceived: d.received.Load(),
+			Errors:          errs,
+		},
+	}
+}
+
+func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
+	info := d.Info()
+	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{Info: info, ConfigHash: info.ConfigHash, Stats: info.Stats})
+}
+
+func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
+	var req rpc.PushConfigRequest
+	if err := rpc.DecodeJSON(r, &req); err != nil {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	d.mu.Lock()
+	d.active = req.Active
+	d.configHash = req.ConfigHash
+	d.schedulers = req.Peers.Schedulers
+	if req.Peers.HostRoutes != nil {
+		d.hostRoutes = req.Peers.HostRoutes
+	}
+	d.rebuildRoutingSnapshotLocked()
 	d.mu.Unlock()
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -407,31 +757,80 @@ func (d *Daemon) handlePassiveBatch(w http.ResponseWriter, r *http.Request) {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if len(reqs) <= 2 {
-		accepted := 0
-		for _, req := range reqs {
-			if err := d.SubmitPassive(r.Context(), req); err == nil {
-				accepted++
-			}
-		}
-		rpc.WriteJSON(w, http.StatusOK, map[string]int{"accepted": accepted, "total": len(reqs)})
+	if len(reqs) == 0 {
+		rpc.WriteJSON(w, http.StatusOK, map[string]int{"accepted": 0, "total": 0})
 		return
 	}
 
-	var accepted atomic.Int64
-	var g errgroup.Group
-	g.SetLimit(16)
-	for _, req := range reqs {
-		item := req
-		g.Go(func() error {
-			if err := d.SubmitPassive(r.Context(), item); err == nil {
-				accepted.Add(1)
-			}
-			return nil
-		})
+	var (
+		accepted  atomic.Int64
+		invalid   atomic.Int64
+		lastErrMu sync.Mutex
+		lastErr   error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		lastErrMu.Lock()
+		if lastErr == nil {
+			lastErr = err
+		}
+		lastErrMu.Unlock()
 	}
-	_ = g.Wait()
-	rpc.WriteJSON(w, http.StatusOK, map[string]int{"accepted": int(accepted.Load()), "total": len(reqs)})
+
+	var wg sync.WaitGroup
+batchLoop:
+	for _, req := range reqs {
+		if err := validatePassiveCheck(req); err != nil {
+			d.errors.Add(1)
+			invalid.Add(1)
+			recordErr(err)
+			continue
+		}
+		// Acquire global semaphore slot BEFORE spawning goroutine so concurrent
+		// /passive/batch requests can never spawn unbounded forward goroutines.
+		select {
+		case d.batchSem <- struct{}{}:
+		case <-r.Context().Done():
+			recordErr(r.Context().Err())
+			break batchLoop
+		}
+		item := req
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-d.batchSem }()
+			if err := d.SubmitPassive(r.Context(), item); err != nil {
+				if isInvalidStatusErr(err) {
+					invalid.Add(1)
+				}
+				recordErr(err)
+				return
+			}
+			accepted.Add(1)
+		}()
+	}
+	wg.Wait()
+
+	acc := int(accepted.Load())
+	if acc == 0 {
+		status := http.StatusBadGateway
+		if int(invalid.Load()) == len(reqs) {
+			status = http.StatusUnprocessableEntity
+		}
+		errMsg := "all passive checks failed"
+		if lastErr != nil {
+			errMsg = lastErr.Error()
+		}
+		rpc.WriteJSON(w, status, map[string]any{
+			"accepted": 0,
+			"total":    len(reqs),
+			"error":    errMsg,
+		})
+		return
+	}
+	rpc.WriteJSON(w, http.StatusOK, map[string]int{"accepted": acc, "total": len(reqs)})
 }
 
 func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {

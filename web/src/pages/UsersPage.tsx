@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React, { useState } from 'react';
+import type React from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Pencil, Shield, ShieldAlert, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { AuthUser, UserRole } from '../api/types';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 const roleBadgeStyles: Record<UserRole, string> = {
   admin: 'border-violet-500/35 bg-violet-500/15 text-violet-700 dark:text-violet-300',
@@ -57,6 +59,18 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const [busy, setBusy] = useState(false);
   const [modalError, setModalError] = useState('');
+
+  const createModalRef = useRef<HTMLDivElement | null>(null);
+  const editModalRef = useRef<HTMLDivElement | null>(null);
+  const deleteModalRef = useRef<HTMLDivElement | null>(null);
+
+  const closeCreate = useCallback(() => setCreateOpen(false), []);
+  const closeEdit = useCallback(() => setEditing(null), []);
+  const closeDelete = useCallback(() => setDeleting(null), []);
+
+  useFocusTrap(createModalRef, createOpen, closeCreate);
+  useFocusTrap(editModalRef, Boolean(editing), closeEdit);
+  useFocusTrap(deleteModalRef, Boolean(deleting), closeDelete);
 
   const openCreate = () => {
     setNewUsername('');
@@ -291,7 +305,10 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           aria-labelledby="create-user-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
         >
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl">
+          <div
+            ref={createModalRef}
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl"
+          >
             <div className="mb-4 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Users className="h-4 w-4 text-sky-500" />
@@ -405,7 +422,10 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           aria-labelledby="edit-user-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
         >
-          <div className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl">
+          <div
+            ref={editModalRef}
+            className="w-full max-w-md rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl"
+          >
             <div className="mb-4 flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Shield className="h-4 w-4 text-sky-500" />
@@ -505,7 +525,10 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           aria-labelledby="delete-user-title"
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
         >
-          <div className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4">
+          <div
+            ref={deleteModalRef}
+            className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-5 shadow-2xl space-y-4"
+          >
             <div className="flex items-center justify-between">
               <h3 id="delete-user-title" className="text-base font-semibold text-rose-600 dark:text-rose-400">
                 Delete User

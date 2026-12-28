@@ -7,31 +7,36 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"math"
 	"os"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/shinken-go/internal/store/storetest"
 )
 
 func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 	placeholderRe := regexp.MustCompile(`\$\d+`)
 
-	checkUpsert := func(name, sql, selectCols string, expected int) {
+	checkUpsert := func(name, sql, selectCols string, expectedSelect, expectedUpsert int) {
 		t.Helper()
 		cols := strings.Split(selectCols, ",")
-		if len(cols) != expected {
-			t.Fatalf("%s selectCols has %d columns, want %d", name, len(cols), expected)
+		if len(cols) != expectedSelect {
+			t.Fatalf("%s selectCols has %d columns, want %d", name, len(cols), expectedSelect)
 		}
 		placeholders := placeholderRe.FindAllString(sql, -1)
-		if len(placeholders) != expected {
-			t.Fatalf("%s upsert has %d placeholders, want %d", name, len(placeholders), expected)
+		if len(placeholders) != expectedUpsert {
+			t.Fatalf("%s upsert has %d placeholders, want %d", name, len(placeholders), expectedUpsert)
 		}
 		for _, wantCol := range []string{
 			"event_handler", "event_handler_enabled", "active_modulations",
@@ -40,17 +45,43 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 			if !strings.Contains(sql, wantCol) {
 				t.Fatalf("%s upsert missing %s", name, wantCol)
 			}
-			if !strings.Contains(sql, wantCol+"=EXCLUDED."+wantCol) {
-				t.Fatalf("%s upsert ON CONFLICT missing %s=EXCLUDED.%s", name, wantCol, wantCol)
+			if !strings.Contains(sql, "EXCLUDED."+wantCol) {
+				t.Fatalf("%s upsert ON CONFLICT missing EXCLUDED.%s", name, wantCol)
 			}
 			if !strings.Contains(selectCols, wantCol) {
 				t.Fatalf("%s selectCols missing %s", name, wantCol)
 			}
 		}
+		for _, fenceCol := range []string{"scheduler_epoch", "brok_seq"} {
+			if !strings.Contains(sql, fenceCol) {
+				t.Fatalf("%s upsert missing fencing column %s", name, fenceCol)
+			}
+		}
+		if !strings.Contains(sql, "WHERE EXCLUDED.scheduler_epoch >") {
+			t.Fatalf("%s upsert missing monotonic fencing WHERE guard", name)
+		}
 	}
 
-	checkUpsert("host", hostUpsertSQL, hostSelectCols, 52)
-	checkUpsert("service", serviceUpsertSQL, serviceSelectCols, 53)
+	checkUpsert("host", hostUpsertSQL, hostSelectCols, 52, 54)
+	checkUpsert("service", serviceUpsertSQL, serviceSelectCols, 53, 55)
+}
+
+func TestDSNHasParam(t *testing.T) {
+	cases := []struct {
+		dsn  string
+		key  string
+		want bool
+	}{
+		{"postgres://u:p@127.0.0.1:5432/db?pool_max_conns=8&sslmode=disable", "pool_max_conns", true},
+		{"postgres://u:p@127.0.0.1:5432/db?sslmode=disable", "pool_max_conns", false},
+		{"host=127.0.0.1 port=5432 dbname=shinken pool_max_conns=12", "pool_max_conns", true},
+		{"host=127.0.0.1 port=5432 dbname=shinken", "pool_max_conns", false},
+	}
+	for _, tc := range cases {
+		if got := dsnHasParam(tc.dsn, tc.key); got != tc.want {
+			t.Fatalf("dsnHasParam(%q, %q) = %v, want %v", tc.dsn, tc.key, got, tc.want)
+		}
+	}
 }
 
 func TestMemoryStore_V2Methods(t *testing.T) {
@@ -841,12 +872,13 @@ func runV3StoreContractSuite(t *testing.T, st store.Store, prefix string) {
 	}
 
 	baseHour := now.UTC().Truncate(time.Hour).Add(-48 * time.Hour)
+	prevClosedHour := now.UTC().Truncate(time.Hour).Add(-2 * time.Hour)
 	warnVal := 50.0
 	critVal := 80.0
 	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
 		{Time: baseHour.Add(10 * time.Minute), HostName: perfHost, ServiceDesc: "HTTP", Metric: "latency", Value: 10.0, UOM: "ms", Warn: &warnVal, Crit: &critVal},
 		{Time: baseHour.Add(20 * time.Minute), HostName: perfHost, ServiceDesc: "HTTP", Metric: "latency", Value: 30.0, UOM: "ms", Warn: &warnVal, Crit: &critVal},
-		{Time: now.Add(-15 * time.Minute), HostName: perfHost, ServiceDesc: "HTTP", Metric: "latency", Value: 5.0, UOM: "ms", Warn: &warnVal, Crit: &critVal},
+		{Time: prevClosedHour.Add(15 * time.Minute), HostName: perfHost, ServiceDesc: "HTTP", Metric: "latency", Value: 5.0, UOM: "ms", Warn: &warnVal, Crit: &critVal},
 	}); err != nil {
 		t.Fatalf("InsertPerfdata rollup samples: %v", err)
 	}
@@ -978,5 +1010,144 @@ func runV3StoreContractSuite(t *testing.T, st store.Store, prefix string) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("SubscribeEvents did not exit cleanly after context cancellation")
+	}
+}
+
+func TestPostgresStore_ContractSuite(t *testing.T) {
+	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	st, err := Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	storetest.RunContractSuite(t, func(t *testing.T) storetest.FullStore {
+		t.Helper()
+		// Clean tables between subtests for strict isolation.
+		tables := []string{
+			"service_states", "host_states", "perfdata_points", "perfdata_hourly",
+			"perfdata_metric_catalog", "state_history", "notifications", "audit_log",
+			"downtimes", "contact_downtimes", "acknowledgements", "comments",
+			"discovery_runs", "config_revisions", "config_snapshots", "daemons",
+			"ha_leases", "brok_cursors", "canonical_config_files", "oidc_states",
+			"notification_outbox", "maintenance_runs", "users",
+		}
+		for _, tbl := range tables {
+			if _, err := st.pool.Exec(ctx, "TRUNCATE TABLE "+tbl+" RESTART IDENTITY CASCADE"); err != nil {
+				t.Fatalf("truncate %s: %v", tbl, err)
+			}
+		}
+		return st
+	})
+}
+
+func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
+	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+
+	// Create an isolated schema inside the test database so we can test 0001->0004->seed->0005 upgrade + no-tx + checksum mismatch safely.
+	basePool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer basePool.Close()
+
+	schema := "shinken_mig_test"
+	if _, err := basePool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("prepare schema: %v", err)
+	}
+	defer func() {
+		_, _ = basePool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+	}()
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	scopedDSN := dsn + sep + "search_path=" + schema
+
+	stNoAuto, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: false})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(AutoMigrate=false): %v", err)
+	}
+	defer stNoAuto.Close()
+
+	// Apply only 0001..0004 first (simulating pre-Wave-1 live database).
+	preFS := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("ReadDir migrations: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "0005_") {
+			continue
+		}
+		b, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", e.Name(), err)
+		}
+		preFS["migrations/"+e.Name()] = &fstest.MapFile{Data: b}
+	}
+	if err := migrateFromFS(ctx, stNoAuto.pool, preFS, "migrations"); err != nil {
+		t.Fatalf("migrate 0001..0004: %v", err)
+	}
+
+	// Seed pre-existing live perfdata rows before upgrading to partitioned 0005.
+	now := time.Now().UTC().Truncate(time.Second)
+	if _, err := stNoAuto.pool.Exec(ctx,
+		`INSERT INTO perfdata_points (time, host_name, service_desc, metric, value, uom) VALUES ($1, 'legacy-host', 'HTTP', 'rta', 42.5, 'ms')`,
+		now,
+	); err != nil {
+		t.Fatalf("seed legacy perfdata: %v", err)
+	}
+
+	// Now upgrade through full embedded migrations (including 0005 partitioned perfdata_points!).
+	if err := stNoAuto.Migrate(ctx); err != nil {
+		t.Fatalf("upgrade 0005: %v", err)
+	}
+
+	// Verify legacy row survived partitioning migration intact!
+	var val float64
+	if err := stNoAuto.pool.QueryRow(ctx, `SELECT value FROM perfdata_points WHERE host_name = 'legacy-host' AND metric = 'rta'`).Scan(&val); err != nil {
+		t.Fatalf("verify migrated perfdata row: %v", err)
+	}
+	if math.Abs(val-42.5) > 1e-6 {
+		t.Fatalf("migrated value = %v, want 42.5", val)
+	}
+
+	// Verify perfdata_points is genuinely partitioned (relkind = 'p').
+	var relkind string
+	if err := stNoAuto.pool.QueryRow(ctx, `SELECT c.relkind::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'perfdata_points'`, schema).Scan(&relkind); err != nil {
+		t.Fatalf("check relkind: %v", err)
+	}
+	if relkind != "p" {
+		t.Fatalf("expected perfdata_points relkind='p' (partitioned), got %q", relkind)
+	}
+
+	// Verify -- shinken:no-transaction supports CREATE INDEX CONCURRENTLY!
+	noTxFS := fstest.MapFS{
+		"migrations/9999_concurrent_idx.sql": &fstest.MapFile{
+			Data: []byte("-- shinken:no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS idx_daemons_role_conc ON daemons (role);\n"),
+		},
+	}
+	if err := migrateFromFS(ctx, stNoAuto.pool, noTxFS, "migrations"); err != nil {
+		t.Fatalf("no-tx CONCURRENTLY migration failed: %v", err)
+	}
+
+	// Verify tampered migration checksum is rejected.
+	tamperedFS := fstest.MapFS{
+		"migrations/9999_concurrent_idx.sql": &fstest.MapFile{
+			Data: []byte("-- shinken:no-transaction\n-- tampered\n"),
+		},
+	}
+	if err := migrateFromFS(ctx, stNoAuto.pool, tamperedFS, "migrations"); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("expected checksum mismatch error, got %v", err)
 	}
 }

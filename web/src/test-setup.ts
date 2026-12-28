@@ -30,3 +30,35 @@ if (typeof globalThis.localStorage === 'undefined' || typeof globalThis.localSto
     writable: true,
   });
 }
+
+if (typeof HTMLCanvasElement !== 'undefined') {
+  const noop = () => undefined;
+  const mockCtx2D = {
+    save: noop,
+    restore: noop,
+    scale: noop,
+    translate: noop,
+    fillRect: noop,
+    beginPath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    quadraticCurveTo: noop,
+    bezierCurveTo: noop,
+    arc: noop,
+    closePath: noop,
+    fill: noop,
+    stroke: noop,
+    setLineDash: noop,
+    fillText: noop,
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    globalAlpha: 1,
+    font: '',
+  };
+  Object.defineProperty(HTMLCanvasElement.prototype, 'getContext', {
+    value: () => mockCtx2D,
+    configurable: true,
+    writable: true,
+  });
+}

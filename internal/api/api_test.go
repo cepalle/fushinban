@@ -81,7 +81,10 @@ func TestAPI_AuthRBACLivestatusAndValidator(t *testing.T) {
 		Output: "CRITICAL", LastCheck: &now, UpdatedAt: now,
 	})
 
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	srv := NewServer(Options{Broker: brk, Store: st, JWTSecret: "test-secret"})
 	if err := srv.Auth().SeedDefaultAdmin(ctx, st, "admin", "secret123"); err != nil {
 		t.Fatal(err)
@@ -157,7 +160,10 @@ func TestAPI_AuthRBACLivestatusAndValidator(t *testing.T) {
 func TestAPI_UsersCRUDAndAdminProtection(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	srv := NewServer(Options{
 		Broker:         brk,
 		Store:          st,
@@ -290,9 +296,15 @@ func TestAPI_UsersCRUDAndAdminProtection(t *testing.T) {
 	}
 
 	// Even a different admin token (Sub != adminUser.ID) must be blocked from deleting the last remaining admin.
-	otherAdminTok, _, err := srv.Auth().IssueToken(&store.User{
-		ID: 9999, Username: "ghost-admin", Role: "admin", DisplayName: "Ghost Admin",
+	ghostUser, err := st.CreateUser(ctx, store.User{
+		Username: "ghost-viewer", PasswordHash: "x", Role: "viewer", DisplayName: "Ghost Viewer",
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAdminTok, _, err := srv.Auth().IssueTokenWithVersion(&store.User{
+		ID: ghostUser.ID, Username: "ghost-admin", Role: "admin", DisplayName: "Ghost Admin",
+	}, ghostUser.TokenVersion)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +331,10 @@ func TestAPI_UsersCRUDAndAdminProtection(t *testing.T) {
 func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	loopbackPolicy := netguard.DefaultStrictPolicy()
 	loopbackPolicy.AllowLoopback = true
 	srv := NewServer(Options{
@@ -467,7 +482,10 @@ func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 func TestAPI_LoginRateLimiting(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 
 	// Verify default login rate limiter when LoginRateLimit is omitted.
 	defaultSrv := NewServer(Options{Broker: brk, Store: st, JWTSecret: "test-secret"})
@@ -564,7 +582,10 @@ func TestAPI_LivestatusSharedEngine(t *testing.T) {
 		Version: "2.0.0", LastHeartbeat: now, StartedAt: now,
 	})
 
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	srv := NewServer(Options{Broker: brk, Store: st, JWTSecret: "test-secret"})
 	if err := srv.Auth().SeedDefaultAdmin(ctx, st, "admin", "secret123"); err != nil {
 		t.Fatal(err)
@@ -764,7 +785,10 @@ func seedTestUsers(t *testing.T, srv *Server, st store.Store) (adminTok, opTok, 
 
 func TestAPI_OIDCConfigDisabledAndEnabled(t *testing.T) {
 	st := memory.New()
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 
 	// 1. Explicitly disabled OIDC config.
 	disabledSrv := NewServer(Options{
@@ -841,7 +865,10 @@ func TestAPI_OIDCConfigDisabledAndEnabled(t *testing.T) {
 func TestAPI_ContactDowntimesAndRBAC(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	srv := NewServer(Options{
 		Broker:         brk,
 		Store:          st,
@@ -976,7 +1003,10 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 	defer schedSrv.Close()
 
 	schedAddr := schedSrv.Listener.Addr().(*net.TCPAddr)
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	pushPayload, _ := json.Marshal(rpc.PushConfigRequest{
 		ConfigHash: "h1",
 		Active:     true,
@@ -1474,7 +1504,10 @@ func TestAPI_RetentionMaintenanceStatsAndPrune(t *testing.T) {
 func TestAPI_MigrateLegacyConfigPreviewAndApply(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
-	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	srv := NewServer(Options{
 		Broker:         brk,
 		Store:          st,

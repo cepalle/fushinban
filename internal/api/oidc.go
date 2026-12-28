@@ -49,13 +49,8 @@ const (
 
 var errOIDCAccountConflict = errors.New("cannot link OIDC identity to existing local password account")
 
-// OIDCAuthStateData holds serializable OIDC login flow state for HA state stores.
-type OIDCAuthStateData struct {
-	CodeVerifier  string
-	Nonce         string
-	CookieBinding string
-	ExpiresAt     time.Time
-}
+// OIDCAuthStateData aliases store.OIDCState so Store implementations directly satisfy OIDCStateStore.
+type OIDCAuthStateData = store.OIDCState
 
 // OIDCStateStore is an optional persistence interface (e.g., PostgreSQL-backed in Wave 1)
 // enabling active-active multi-Broker OIDC flows without sticky sessions.

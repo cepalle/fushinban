@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type React from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ApiError, api, clearSession } from '../api/client';
+import { computeBackoffMs, liveStreamStore, patchCacheFromStreamEvent } from '../api/sse';
+import type { AuthUser, HostStatus, ImpactGraphData, PaginatedResponse, ServiceStatus } from '../api/types';
+import { ErrorBoundary } from '../components/ErrorBoundary';
+import { ProblemsPage } from '../pages/ProblemsPage';
+import { HostsPage } from '../pages/HostsPage';
+import { ImpactGraph } from '../components/ImpactGraph';
+import { TopologyPage } from '../pages/TopologyPage';
+import { ConfigFileEditor } from '../components/ConfigFileEditor';
+import { LoginPage } from '../pages/LoginPage';
+import { PerfdataChart } from '../components/PerfdataChart';
+import { HostDetailPage } from '../pages/HostDetailPage';
+import { CommandModal } from '../components/CommandModals';
+import { Layout } from '../components/Layout';
+
+const adminUser: AuthUser = {
+  id: 1,
+  username: 'admin',
+  role: 'admin',
+  display_name: 'Cluster Admin',
+};
+
+function renderWithProviders(
+  ui: React.ReactElement,
+  initialEntries: string[] = ['/'],
+  qc?: QueryClient,
+) {
+  const client =
+    qc ??
+    new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+      },
+    });
+  return {
+    qc: client,
+    ...render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={initialEntries}>{ui}</MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  };
+}
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+  url: string;
+  withCredentials: boolean;
+  closed = false;
+  onerror: ((ev: Event) => void) | null = null;
+  private listeners = new Map<string, Set<(ev: Event) => void>>();
+
+  constructor(url: string, init?: EventSourceInit) {
+    this.url = url;
+    this.withCredentials = Boolean(init?.withCredentials);
+    MockEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, cb: (ev: Event) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(cb);
+  }
+
+  emit(type: string, data: string, lastEventId = ''): void {
+    const ev = new MessageEvent(type, { data, lastEventId });
+    const set = this.listeners.get(type);
+    if (set) {
+      for (const cb of set) cb(ev);
+    }
+  }
+
+  triggerError(): void {
+    this.onerror?.(new Event('error'));
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+function makeHost(i: number, overrides: Partial<HostStatus> = {}): HostStatus {
+  return {
+    name: `host-${String(i).padStart(4, '0')}`,
+    alias: `Host ${i}`,
+    address: `10.0.${Math.floor(i / 250)}.${(i % 250) + 1}`,
+    realm: 'EU',
+    state: 0,
+    state_type: 1,
+    attempt: 1,
+    max_attempts: 3,
+    output: 'PING OK',
+    latency_ms: 0.5,
+    execution_time_ms: 2.3,
+    flapping: false,
+    percent_state_change: 0,
+    acknowledged: false,
+    in_downtime: false,
+    active_checks_enabled: true,
+    passive_checks_enabled: true,
+    notifications_enabled: true,
+    business_impact: 3,
+    effective_business_impact: 3,
+    is_problem: false,
+    is_impact: false,
+    updated_at: '2026-12-28T12:00:00Z',
+    ...overrides,
+  };
+}
+
+function makeService(host: string, desc: string, overrides: Partial<ServiceStatus> = {}): ServiceStatus {
+  return {
+    host_name: host,
+    description: desc,
+    display_name: desc,
+    realm: 'EU',
+    state: 0,
+    state_type: 1,
+    attempt: 1,
+    max_attempts: 3,
+    output: 'HTTP OK',
+    latency_ms: 0.4,
+    execution_time_ms: 5.1,
+    flapping: false,
+    percent_state_change: 0,
+    acknowledged: false,
+    in_downtime: false,
+    active_checks_enabled: true,
+    passive_checks_enabled: true,
+    notifications_enabled: true,
+    business_impact: 3,
+    effective_business_impact: 3,
+    is_problem: false,
+    is_impact: false,
+    updated_at: '2026-12-28T12:00:00Z',
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  MockEventSource.instances = [];
+  liveStreamStore.resetForTests();
+});
+
+afterEach(() => {
+  liveStreamStore.resetForTests();
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  clearSession();
+});
+
+describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => {
+  it('computes exponential backoff with jitter bounded between 1s and 30s', () => {
+    expect(computeBackoffMs(0, () => 0.5)).toBe(1000);
+    expect(computeBackoffMs(1, () => 0.5)).toBe(2000);
+    expect(computeBackoffMs(2, () => 0.5)).toBe(4000);
+    expect(computeBackoffMs(6, () => 0.5)).toBe(30_000);
+    expect(computeBackoffMs(10, () => 1)).toBe(30_000);
+    expect(computeBackoffMs(0, () => 0)).toBeGreaterThanOrEqual(1000);
+  });
+
+  it('patches host_status and service_status in place without invalidating /hosts, /services, or /impact-graph', () => {
+    const qc = new QueryClient();
+    const hostPage: PaginatedResponse<HostStatus> = {
+      items: [makeHost(1, { name: 'web-01', state: 0, output: 'PING OK' })],
+      total: 1,
+      limit: 100,
+    };
+    const svcPage: PaginatedResponse<ServiceStatus> = {
+      items: [makeService('web-01', 'HTTP', { state: 0, output: 'HTTP 200' })],
+      total: 1,
+      limit: 100,
+    };
+    qc.setQueryData(['hosts', { limit: 100 }], hostPage);
+    qc.setQueryData(['services', { limit: 100 }], svcPage);
+
+    const hostKeys = patchCacheFromStreamEvent(qc, {
+      type: 'host_status',
+      source: 'sched-1',
+      timestamp: '2026-12-28T12:01:00Z',
+      data: { name: 'web-01', state: 1, output: 'PING CRITICAL', is_problem: true },
+    });
+    expect(hostKeys).toEqual([['overview'], ['problems']]);
+
+    const updatedHosts = qc.getQueryData<PaginatedResponse<HostStatus>>(['hosts', { limit: 100 }]);
+    expect(updatedHosts?.items[0]?.state).toBe(1);
+    expect(updatedHosts?.items[0]?.output).toBe('PING CRITICAL');
+    expect(updatedHosts?.items[0]?.is_problem).toBe(true);
+
+    const svcKeys = patchCacheFromStreamEvent(qc, {
+      type: 'service_status',
+      source: 'sched-1',
+      timestamp: '2026-12-28T12:01:05Z',
+      data: { host_name: 'web-01', description: 'HTTP', state: 2, output: 'HTTP 503' },
+    });
+    expect(svcKeys).toEqual([['overview'], ['problems']]);
+
+    const updatedSvcs = qc.getQueryData<PaginatedResponse<ServiceStatus>>(['services', { limit: 100 }]);
+    expect(updatedSvcs?.items[0]?.state).toBe(2);
+    expect(updatedSvcs?.items[0]?.output).toBe('HTTP 503');
+  });
+
+  it('connects using single-use ticket (never ?token=), tracks Last-Event-ID, coalesces overview/problems at 1500ms, and stops on 401/session_expired', async () => {
+    vi.useFakeTimers();
+    const origES = globalThis.EventSource;
+    Object.defineProperty(globalThis, 'EventSource', {
+      value: MockEventSource,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const qc = new QueryClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
+      const ticketSpy = vi.spyOn(api, 'createStreamTicket').mockResolvedValue({
+        ticket: 'single-use-xyz',
+        expires_at: '2026-12-28T12:00:30Z',
+      });
+
+      liveStreamStore.start(qc);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(ticketSpy).toHaveBeenCalledTimes(1);
+      expect(MockEventSource.instances).toHaveLength(1);
+      const es = MockEventSource.instances[0]!;
+      expect(es.url).toBe('/api/v1/stream?ticket=single-use-xyz');
+      expect(es.url).not.toContain('token=');
+      expect(es.withCredentials).toBe(true);
+
+      es.emit('connected', '{"status":"live"}');
+      expect(liveStreamStore.getStatus()).toBe('live');
+
+      // Burst of two updates should coalesce via trailing 1500ms debounce
+      es.emit(
+        'update',
+        JSON.stringify({
+          type: 'host_status',
+          source: 'sched-1',
+          timestamp: '2026-12-28T12:01:00Z',
+          data: { name: 'web-01', state: 1 },
+        }),
+        '42',
+      );
+      expect(liveStreamStore.getLastEventId()).toBe('42');
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(600);
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'], refetchType: 'active' });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['problems'], refetchType: 'active' });
+      expect(invalidateSpy).not.toHaveBeenCalledWith(expect.objectContaining({ queryKey: ['hosts'] }));
+      expect(invalidateSpy).not.toHaveBeenCalledWith(expect.objectContaining({ queryKey: ['impact-graph'] }));
+
+      // session_expired terminates cleanly and fires shinken:unauthorized without reconnecting
+      const unauthHandler = vi.fn();
+      window.addEventListener('shinken:unauthorized', unauthHandler);
+      es.emit('session_expired', '{"reason":"token_expired"}');
+      expect(es.closed).toBe(true);
+      expect(liveStreamStore.getStatus()).toBe('unauthorized');
+      expect(unauthHandler).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(MockEventSource.instances).toHaveLength(1);
+
+      // Fresh start when ticket endpoint returns HTTP 401 stops immediately (no infinite reconnect loop)
+      liveStreamStore.resetForTests();
+      MockEventSource.instances = [];
+      ticketSpy.mockRejectedValueOnce(new ApiError(401, 'unauthorized'));
+      liveStreamStore.start(qc);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(liveStreamStore.getStatus()).toBe('unauthorized');
+      expect(MockEventSource.instances).toHaveLength(0);
+      expect(unauthHandler).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(ticketSpy).toHaveBeenCalledTimes(2);
+
+      window.removeEventListener('shinken:unauthorized', unauthHandler);
+    } finally {
+      Object.defineProperty(globalThis, 'EventSource', {
+        value: origES,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+});
+
+describe('ErrorBoundary & ProblemsPage HTTP 500 non-false-green guard', () => {
+  it('catches render errors in ErrorBoundary and recovers when Try Again is clicked', () => {
+    let shouldThrow = true;
+    const Bomb: React.FC = () => {
+      if (shouldThrow) throw new Error('Simulated render crash');
+      return <div>Recovered view</div>;
+    };
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    render(
+      <ErrorBoundary title="Route Crashed">
+        <Bomb />
+      </ErrorBoundary>,
+    );
+
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByText('Route Crashed')).toBeInTheDocument();
+    expect(screen.getByText('Simulated render crash')).toBeInTheDocument();
+
+    shouldThrow = false;
+    fireEvent.click(screen.getByRole('button', { name: /Try Again/i }));
+    expect(screen.getByText('Recovered view')).toBeInTheDocument();
+    errSpy.mockRestore();
+  });
+
+  it('shows a prominent error alert on HTTP 500 instead of false-green "Zero root problems detected"', async () => {
+    vi.spyOn(api, 'problemsPage').mockRejectedValue(
+      new ApiError(500, 'database connection refused', undefined, {
+        status: 500,
+        detail: 'database connection refused',
+        code: 'internal_error',
+        request_id: 'req-500-abc',
+      }),
+    );
+
+    renderWithProviders(<ProblemsPage user={adminUser} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('query-error-banner')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/database connection refused/i)).toBeInTheDocument();
+    expect(screen.getByText(/req=req-500-abc/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Zero root problems detected/i)).not.toBeInTheDocument();
+  });
+});
+
+describe('HostsPage pagination, virtualization & 250ms debounced search', () => {
+  it('paginates via envelope, virtualizes large lists, and debounces search queries', async () => {
+    const page1Hosts = Array.from({ length: 120 }, (_, i) => makeHost(i + 1));
+    const page2Hosts = [makeHost(121), makeHost(122)];
+
+    const hostsSpy = vi.spyOn(api, 'hostsPage').mockImplementation(async (params) => {
+      if (params?.cursor === 'cur-page-2') {
+        return { items: page2Hosts, total: 122, limit: 100 };
+      }
+      if (params?.q === 'web-edge') {
+        return { items: [makeHost(1, { name: 'web-edge-01' })], total: 1, limit: 100 };
+      }
+      return { items: page1Hosts, total: 122, limit: 100, next_cursor: 'cur-page-2' };
+    });
+
+    renderWithProviders(<HostsPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('122 total')).toBeInTheDocument();
+    });
+
+    // Virtualization: 120 items loaded, only visible window (~15-30 rows) mounted in DOM
+    const renderedDataRows = document.querySelectorAll('tbody tr[data-index]');
+    expect(renderedDataRows.length).toBeGreaterThan(5);
+    expect(renderedDataRows.length).toBeLessThan(60);
+
+    // Cursor pagination Next -> Prev
+    fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+    await waitFor(() => {
+      expect(screen.getByText('host-0121')).toBeInTheDocument();
+    });
+    expect(hostsSpy).toHaveBeenCalledWith(expect.objectContaining({ cursor: 'cur-page-2' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Previous page' }));
+    await waitFor(() => {
+      expect(screen.getByText('host-0001')).toBeInTheDocument();
+    });
+
+    // 250ms debounced search: rapid keystrokes only trigger one debounced request
+    const callsBeforeSearch = hostsSpy.mock.calls.length;
+    const searchInput = screen.getByLabelText('Filter hosts');
+    fireEvent.change(searchInput, { target: { value: 'w' } });
+    fireEvent.change(searchInput, { target: { value: 'web' } });
+    fireEvent.change(searchInput, { target: { value: 'web-edge' } });
+
+    // Immediately after typing, no search call has fired yet
+    expect(hostsSpy.mock.calls.length).toBe(callsBeforeSearch);
+
+    await waitFor(
+      () => {
+        expect(screen.getByText('web-edge-01')).toBeInTheDocument();
+      },
+      { timeout: 1500 },
+    );
+    expect(hostsSpy.mock.calls.length).toBe(callsBeforeSearch + 1);
+    expect(hostsSpy).toHaveBeenLastCalledWith(expect.objectContaining({ q: 'web-edge' }));
+  });
+});
+
+describe('ImpactGraph canvas renderer & TopologyPage conditional query', () => {
+  const sampleGraph: ImpactGraphData = {
+    nodes: [
+      {
+        id: 'host:core-gw',
+        object_type: 'host',
+        host_name: 'core-gw',
+        label: 'core-gw',
+        state: 'DOWN',
+        is_problem: true,
+        is_impact: false,
+        is_bp_rule: false,
+        business_impact: 5,
+        effective_business_impact: 5,
+        realm: 'All',
+      },
+      {
+        id: 'host:web-01',
+        object_type: 'host',
+        host_name: 'web-01',
+        label: 'web-01',
+        state: 'UNREACHABLE',
+        is_problem: false,
+        is_impact: true,
+        is_bp_rule: false,
+        business_impact: 4,
+        effective_business_impact: 4,
+        realm: 'EU',
+      },
+    ],
+    edges: [{ from: 'host:core-gw', to: 'host:web-01', kind: 'parent' }],
+    truncated: true,
+    total_nodes: 840,
+  };
+
+  it('renders HTML5 canvas, truncation banner, zoom controls, and accessible keyboard-navigable node list', () => {
+    const onFilterChange = vi.fn();
+    renderWithProviders(
+      <ImpactGraph
+        data={sampleGraph}
+        filter={{ root: '', radius: 2, maxNodes: 250 }}
+        onFilterChange={onFilterChange}
+      />,
+    );
+
+    const canvas = screen.getByTestId('impact-graph-canvas');
+    expect(canvas.tagName).toBe('CANVAS');
+    expect(screen.getByTestId('impact-graph-truncated')).toHaveTextContent('840');
+
+    // Zoom control updates zoom readout
+    fireEvent.click(screen.getByRole('button', { name: 'Zoom in' }));
+    expect(screen.getByText('115%')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Reset graph view' }));
+    expect(screen.getByText('100%')).toBeInTheDocument();
+
+    // Accessible node list fallback toggle exposes keyboard-focusable links
+    fireEvent.click(screen.getByRole('button', { name: /Accessible Node List/i }));
+    const listRegion = screen.getByTestId('impact-graph-accessible-list');
+    expect(within(listRegion).getByRole('link', { name: /core-gw/i })).toHaveAttribute(
+      'href',
+      '/hosts/core-gw',
+    );
+    expect(within(listRegion).getByRole('link', { name: /web-01/i })).toHaveAttribute(
+      'href',
+      '/hosts/web-01',
+    );
+  });
+
+  it('gates TopologyPage impactGraph fetch strictly on Impact DAG tab', async () => {
+    vi.spyOn(api, 'topology').mockResolvedValue({
+      config_hash: 'abc123',
+      source: 'demo',
+      realms: [{ name: 'All', default: true }],
+      daemons: [],
+    });
+    const graphSpy = vi.spyOn(api, 'impactGraph').mockResolvedValue(sampleGraph);
+
+    renderWithProviders(<TopologyPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText('abc123')).toBeInTheDocument();
+    });
+    // Viewing 6 Daemons tab must NOT fetch impact-graph!
+    expect(graphSpy).not.toHaveBeenCalled();
+
+    // Switching to Impact DAG tab fetches with default max_nodes=250
+    fireEvent.click(screen.getByRole('tab', { name: /Impact DAG/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('impact-graph-canvas')).toBeInTheDocument();
+    });
+    expect(graphSpy).toHaveBeenCalledWith(expect.objectContaining({ radius: 2, max_nodes: 250 }));
+  });
+});
+
+describe('ConfigFileEditor RFC 7807 422 ProblemDetails & optimistic locking', () => {
+  it('parses real RFC 7807 422 errors[] and sends expected_sha256 for optimistic locking', async () => {
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({
+      files: [{ path: 'hosts.cfg', sha256: 'sha-orig-12345678', size: 32, updated_at: '2026-12-28T12:00:00Z' }],
+    });
+    vi.spyOn(api, 'getConfigFile').mockResolvedValue({
+      path: 'hosts.cfg',
+      content: 'define host {\n  host_name web-01\n}',
+      sha256: 'sha-orig-12345678',
+      size: 32,
+      updated_at: '2026-12-28T12:00:00Z',
+    });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          type: 'https://shinken.dev/problems/validation_failed',
+          title: 'Unprocessable Entity',
+          status: 422,
+          detail: 'invalid host directive',
+          code: 'validation_failed',
+          request_id: 'req-422-1',
+          errors: [
+            { severity: 'error', object: 'host:web-01', file: 'hosts.cfg', line: 2, message: 'missing address' },
+          ],
+        }),
+        { status: 422, headers: { 'Content-Type': 'application/problem+json' } },
+      ),
+    );
+
+    renderWithProviders(<ConfigFileEditor user={adminUser} />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText('Config file content')).toHaveValue('define host {\n  host_name web-01\n}');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Save & Hot Reload' }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/invalid host directive/i)).toBeInTheDocument();
+      expect(screen.getByText(/\[host:web-01\] hosts\.cfg:2: missing address/i)).toBeInTheDocument();
+    });
+
+    const saveCall = fetchMock.mock.calls.find(([url, init]) => url === '/api/v1/config/file' && init?.method === 'PUT');
+    expect(saveCall).toBeDefined();
+    const sentBody = JSON.parse(String(saveCall?.[1]?.body)) as { expected_sha256?: string };
+    expect(sentBody.expected_sha256).toBe('sha-orig-12345678');
+  });
+});
+
+describe('PerfdataChart useId + rollup bands, LoginPage, CommandModals a11y, HostDetail ranges, Layout storage_backend', () => {
+  it('renders PerfdataChart with special-char metric name using safe gradient ID and hourly min/max band', () => {
+    const { container } = render(
+      <PerfdataChart
+        metric="cpu / load % (1m)"
+        points={[
+          { time: '2026-12-28T00:00:00Z', host_name: 'web-01', metric: 'cpu / load % (1m)', value: 45, min: 30, max: 62, uom: '%' },
+          { time: '2026-12-28T01:00:00Z', host_name: 'web-01', metric: 'cpu / load % (1m)', value: 52, min: 40, max: 78, uom: '%' },
+        ]}
+      />,
+    );
+    const grad = container.querySelector('linearGradient');
+    expect(grad).not.toBeNull();
+    expect(grad?.id).toMatch(/^perfgrad-[a-zA-Z0-9_-]+$/);
+    expect(grad?.id).not.toContain('/');
+    expect(grad?.id).not.toContain('%');
+    expect(screen.getByTestId('perfdata-minmax-band')).toBeInTheDocument();
+  });
+
+  it('LoginPage never pre-fills credentials by default', async () => {
+    const oidcSpy = vi
+      .spyOn(api, 'oidcConfig')
+      .mockResolvedValue({ enabled: false, provider_name: 'SSO', login_url: '' });
+    renderWithProviders(<LoginPage onLogin={vi.fn()} />, ['/login']);
+    expect(screen.getByLabelText('Username')).toHaveValue('');
+    expect(screen.getByLabelText('Password')).toHaveValue('');
+    await waitFor(() => {
+      expect(oidcSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('CommandModal exposes accessible dialog attributes and closes on Escape', () => {
+    const onClose = vi.fn();
+    renderWithProviders(
+      <CommandModal
+        kind="comment"
+        objectType="host"
+        hostName="web-01"
+        onClose={onClose}
+        onSuccess={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(dialog).toHaveAttribute('aria-labelledby');
+    expect(screen.getByRole('button', { name: 'Close modal' })).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('HostDetailPage exposes 7d/30d/90d rollup ranges and Layout displays overview.storage_backend', async () => {
+    vi.spyOn(api, 'overview').mockResolvedValue({
+      hosts_by_state: { UP: 1 },
+      services_by_state: { OK: 1 },
+      total_hosts: 1,
+      total_services: 1,
+      unhandled_problems: 0,
+      root_problems: 0,
+      impacted_nodes: 0,
+      bp_rule_services: 0,
+      daemons_total: 6,
+      daemons_healthy: 6,
+      storage_backend: 'In-Memory Store',
+      top_impacts: [],
+    });
+    vi.spyOn(api, 'hostDetail').mockResolvedValue({
+      host: makeHost(1, { name: 'web-01' }),
+      services: [],
+      acknowledgements: [],
+      downtimes: [],
+      comments: [],
+      history: [],
+      metrics: ['rta'],
+    });
+    const perfSpy = vi.spyOn(api, 'perfdata').mockResolvedValue({
+      metric: 'rta',
+      metrics: ['rta'],
+      points: [{ time: '2026-12-28T10:00:00Z', host_name: 'web-01', metric: 'rta', value: 1.2, uom: 'ms' }],
+    });
+
+    renderWithProviders(
+      <Routes>
+        <Route element={<Layout user={adminUser} streamStatus="live" onLogout={vi.fn()} />}>
+          <Route path="/hosts/:name" element={<HostDetailPage user={adminUser} />} />
+        </Route>
+      </Routes>,
+      ['/hosts/web-01'],
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('storage-backend-label')).toHaveTextContent('In-Memory Store');
+    });
+
+    for (const r of ['15m', '1h', '6h', '24h', '7d', '30d', '90d']) {
+      expect(screen.getByRole('button', { name: r })).toBeInTheDocument();
+    }
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '30d' }));
+    });
+    await waitFor(() => {
+      expect(perfSpy).toHaveBeenCalledWith('web-01', '', 'rta', '30d');
+    });
+  });
+
+  it('HostDetailPage resets selectedMetric when route param name changes', async () => {
+    const { Link } = await import('react-router-dom');
+    vi.spyOn(api, 'hostDetail').mockImplementation(async (name) => ({
+      host: makeHost(1, { name }),
+      services: [],
+      acknowledgements: [],
+      downtimes: [],
+      comments: [],
+      history: [],
+      metrics: name === 'web-01' ? ['rta', 'cpu_pct'] : ['pg_conn'],
+    }));
+    const perfSpy = vi.spyOn(api, 'perfdata').mockResolvedValue({
+      metric: 'rta',
+      metrics: ['rta'],
+      points: [{ time: '2026-12-28T10:00:00Z', host_name: 'web-01', metric: 'rta', value: 1.2, uom: 'ms' }],
+    });
+
+    renderWithProviders(
+      <>
+        <Link to="/hosts/db-01">Switch to db-01</Link>
+        <Routes>
+          <Route path="/hosts/:name" element={<HostDetailPage user={adminUser} />} />
+        </Routes>
+      </>,
+      ['/hosts/web-01'],
+    );
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'cpu_pct' })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'cpu_pct' }));
+    await waitFor(() => {
+      expect(perfSpy).toHaveBeenCalledWith('web-01', '', 'cpu_pct', '1h');
+    });
+
+    // Navigate while HostDetailPage remains mounted: selectedMetric must reset to pg_conn
+    fireEvent.click(screen.getByRole('link', { name: 'Switch to db-01' }));
+    await waitFor(() => {
+      expect(perfSpy).toHaveBeenCalledWith('db-01', '', 'pg_conn', '1h');
+    });
+  });
+});

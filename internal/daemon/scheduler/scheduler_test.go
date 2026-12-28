@@ -23,9 +23,12 @@ import (
 func TestScheduler_LeaseFSMBPRuleAndCommands(t *testing.T) {
 	base := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	clk := clock.NewFake(base)
-	s := New(Options{Name: "sched-1", Realm: "All", Clock: clk, SuppressImpactAlerts: true})
+	s, err := New(Options{Name: "sched-1", Realm: "All", Clock: clk, SuppressImpactAlerts: true})
+	if err != nil {
+		t.Fatalf("New scheduler: %v", err)
+	}
 
-	s.ApplyConfig(rpc.PushConfigRequest{
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h1",
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
@@ -45,7 +48,9 @@ func TestScheduler_LeaseFSMBPRuleAndCommands(t *testing.T) {
 				{Name: "oncall", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}, ServiceNotificationCommands: []string{"notify"}},
 			},
 		},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
 
 	// Advance past startup spread so all checks are due.
 	clk.Advance(5 * time.Second)
@@ -174,23 +179,29 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 		Author: "bob", Content: "replacing NIC", Persistent: true, CreatedAt: now.Add(-2 * time.Minute),
 	})
 
-	brk := broker.New(broker.Options{
+	brk, err := broker.New(broker.Options{
 		Name:   "broker-1",
 		Token:  tok,
 		Store:  st,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	brkSrv := httptest.NewServer(brk.Handler())
 	defer brkSrv.Close()
 
 	clk := clock.NewFake(now)
-	sched := New(Options{
+	sched, err := New(Options{
 		Name:   "sched-spare",
 		Realm:  "All",
 		Token:  tok,
 		Clock:  clk,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		t.Fatalf("scheduler.New: %v", err)
+	}
 
 	slice := &domain.RealmConfigSlice{
 		Realm: "All",
@@ -211,12 +222,14 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 		Commands: []domain.Command{{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"}},
 	}
 
-	sched.ApplyConfig(rpc.PushConfigRequest{
+	if err := sched.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h-hydrate",
 		Active:     true,
 		Slice:      slice,
 		Peers:      rpc.PeerDirectory{BrokerURL: brkSrv.URL},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig hydrate: %v", err)
+	}
 
 	h := sched.hosts["web-01"]
 	if h == nil {
@@ -267,21 +280,27 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 		t.Fatalf("unexpected initial_sync payload after hydration: %+v", syncPayload)
 	}
 
-	// Unavailable Broker must degrade gracefully and start fresh.
+	// Unavailable Broker must FAIL CLOSED (return ErrHydrationFailed / HTTP 503) rather than
+	// wiping PostgreSQL state to PENDING.
 	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer deadSrv.Close()
 
-	freshSched := New(Options{Name: "sched-fresh", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	freshSched.ApplyConfig(rpc.PushConfigRequest{
+	freshSched, err := New(Options{Name: "sched-fresh", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New freshSched: %v", err)
+	}
+	if err := freshSched.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h-fresh",
 		Active:     true,
 		Slice:      slice,
 		Peers:      rpc.PeerDirectory{BrokerURL: deadSrv.URL},
-	})
-	if freshSched.hosts["web-01"].State != domain.HostPending {
-		t.Fatalf("expected fresh PENDING host when broker fails, got %s", freshSched.hosts["web-01"].State)
+	}); err == nil {
+		t.Fatal("expected ApplyConfig to fail closed when all configured brokers fail retention hydration")
+	}
+	if len(freshSched.hosts) != 0 {
+		t.Fatalf("expected failed hydration not to populate PENDING hosts, got %d", len(freshSched.hosts))
 	}
 }
 
@@ -292,9 +311,12 @@ func TestScheduler_AllFourModulationsLive(t *testing.T) {
 	sunMaint := time.Date(2026, 7, 5, 3, 0, 0, 0, time.UTC)
 
 	clk := clock.NewFake(wedWork)
-	s := New(Options{Name: "sched-mod", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	s, err := New(Options{Name: "sched-mod", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New sched-mod: %v", err)
+	}
 
-	s.ApplyConfig(rpc.PushConfigRequest{
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h-mod",
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
@@ -372,7 +394,9 @@ func TestScheduler_AllFourModulationsLive(t *testing.T) {
 				},
 			},
 		},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
 
 	forceAndLease := func(host, svc string) domain.CheckRequest {
 		t.Helper()
@@ -463,9 +487,12 @@ func TestScheduler_AllFourModulationsLive(t *testing.T) {
 func TestScheduler_EventHandlerQueueing(t *testing.T) {
 	base := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	clk := clock.NewFake(base)
-	s := New(Options{Name: "sched-eh", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	s, err := New(Options{Name: "sched-eh", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New sched-eh: %v", err)
+	}
 
-	s.ApplyConfig(rpc.PushConfigRequest{
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h-eh",
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
@@ -486,7 +513,9 @@ func TestScheduler_EventHandlerQueueing(t *testing.T) {
 				},
 			},
 		},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
 
 	svcKey := domain.ServiceKey{HostName: "web-01", Description: "HTTP"}
 	if !s.svcs[svcKey].EventHandlerEnabled || s.svcs[svcKey].EventHandler == "" {
@@ -494,9 +523,25 @@ func TestScheduler_EventHandlerQueueing(t *testing.T) {
 	}
 
 	submit := func(code int, out string) {
+		t.Helper()
 		clk.Advance(time.Minute)
+		if err := s.ExecuteCommand(domain.ExternalCommand{
+			Kind: domain.CmdForceCheck, ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+		}); err != nil {
+			t.Fatalf("force check: %v", err)
+		}
+		var reqID string
+		for _, c := range s.LeaseChecks("poller-1", 10) {
+			if c.ObjectType == domain.ObjectService && c.HostName == "web-01" && c.ServiceDesc == "HTTP" {
+				reqID = c.ID
+				break
+			}
+		}
+		if reqID == "" {
+			t.Fatal("failed to lease web-01/HTTP check")
+		}
 		s.SubmitResults([]domain.CheckResult{{
-			ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+			RequestID: reqID, ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
 			ExitCode: code, Output: out, CheckTime: clk.Now(),
 		}})
 	}
@@ -536,12 +581,13 @@ func TestScheduler_EventHandlerQueueing(t *testing.T) {
 	}
 
 	// SubmitActionResults emits BrokNotification for the event handler.
+	cursor := s.FetchBroks(0, 10).LastSeq
 	s.SubmitActionResults([]domain.NotificationResult{{
 		RequestID: acts[0].ID, Kind: "event_handler", ObjectType: domain.ObjectService,
 		HostName: "web-01", ServiceDesc: "HTTP", NotificationType: "EVENT_HANDLER",
 		State: "OK", CommandName: "remediate_svc", Output: "remediated web-01/HTTP (OK)", Success: true, SentAt: clk.Now(),
 	}})
-	broks := s.FetchBroks(0, 500)
+	broks := s.FetchBroks(cursor, 500)
 	var sawEHBrok bool
 	for _, b := range broks.Broks {
 		if b.Type == domain.BrokNotification && strings.Contains(string(b.Payload), "EVENT_HANDLER") {
@@ -559,7 +605,10 @@ func TestScheduler_FetchBroksResetAfterRestartAndStandbyRepromotion(t *testing.T
 	now := time.Now().UTC().Truncate(time.Second)
 
 	// 1. Fresh scheduler before ApplyConfig: cursor ahead of brokSeq=0 returns Reset=true, LastSeq=0.
-	fresh := New(Options{Name: "sched-fresh", Clock: clock.NewFake(now), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	fresh, err := New(Options{Name: "sched-fresh", Clock: clock.NewFake(now), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New fresh: %v", err)
+	}
 	emptyReset := fresh.FetchBroks(500, 100)
 	if !emptyReset.Reset || emptyReset.LastSeq != 0 || len(emptyReset.Broks) != 0 {
 		t.Fatalf("expected empty Reset=true LastSeq=0 before config, got %+v", emptyReset)
@@ -571,19 +620,27 @@ func TestScheduler_FetchBroksResetAfterRestartAndStandbyRepromotion(t *testing.T
 		Name: "web-01", State: domain.HostDown, StateType: domain.StateHard,
 		Output: "DOWN-1", Acknowledged: false, ActiveChecksEnabled: true, NotificationsEnabled: true, UpdatedAt: now,
 	})
-	brk := broker.New(broker.Options{Name: "broker-1", Token: tok, Store: st, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	brk, err := broker.New(broker.Options{Name: "broker-1", Token: tok, Store: st, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	brkSrv := httptest.NewServer(brk.Handler())
 	defer brkSrv.Close()
 
-	sched := New(Options{Name: "sched-spare", Token: tok, Clock: clock.NewFake(now), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	sched, err := New(Options{Name: "sched-spare", Token: tok, Clock: clock.NewFake(now), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New sched-spare: %v", err)
+	}
 	slice := &domain.RealmConfigSlice{
 		Realm:    "All",
 		Hosts:    []domain.Host{{Name: "web-01", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Realm: "All"}},
 		Commands: []domain.Command{{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"}},
 	}
-	sched.ApplyConfig(rpc.PushConfigRequest{
+	if err := sched.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h1", Active: true, Slice: slice, Peers: rpc.PeerDirectory{BrokerURL: brkSrv.URL},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
 
 	aheadReset := sched.FetchBroks(500, 100)
 	if !aheadReset.Reset || len(aheadReset.Broks) != 1 || aheadReset.Broks[0].Type != domain.BrokInitialSync || aheadReset.LastSeq != aheadReset.Broks[0].Seq {
@@ -594,7 +651,9 @@ func TestScheduler_FetchBroksResetAfterRestartAndStandbyRepromotion(t *testing.T
 	}
 
 	// 3. Demote spare to standby (Active=false), update DB while primary owns it, then re-promote spare (Active=true).
-	sched.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h1", Active: false})
+	if err := sched.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h1", Active: false}); err != nil {
+		t.Fatalf("ApplyConfig demote: %v", err)
+	}
 	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
 		Name: "web-01", State: domain.HostDown, StateType: domain.StateHard,
 		Output: "DOWN-2", Acknowledged: true, ActiveChecksEnabled: true, NotificationsEnabled: true, UpdatedAt: now.Add(time.Minute),
@@ -604,9 +663,11 @@ func TestScheduler_FetchBroksResetAfterRestartAndStandbyRepromotion(t *testing.T
 		Author: "admin", Comment: "repromoted-ack", Sticky: true, Persistent: true, Active: true, CreatedAt: now.Add(time.Minute),
 	})
 
-	sched.ApplyConfig(rpc.PushConfigRequest{
+	if err := sched.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h1", Active: true, Slice: slice, Peers: rpc.PeerDirectory{BrokerURL: brkSrv.URL},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig repromote: %v", err)
+	}
 	if !sched.hosts["web-01"].Acknowledged || sched.hosts["web-01"].Output != "DOWN-2" {
 		t.Fatalf("expected standby->active re-promotion to re-hydrate updated retention, got %+v", sched.hosts["web-01"])
 	}
@@ -618,9 +679,12 @@ func TestScheduler_FetchBroksResetAfterRestartAndStandbyRepromotion(t *testing.T
 func TestScheduler_TriggersAndExtInfo(t *testing.T) {
 	base := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	clk := clock.NewFake(base)
-	s := New(Options{Name: "sched-trig", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	s, err := New(Options{Name: "sched-trig", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New sched-trig: %v", err)
+	}
 
-	s.ApplyConfig(rpc.PushConfigRequest{
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h-trig",
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
@@ -664,7 +728,9 @@ func TestScheduler_TriggersAndExtInfo(t *testing.T) {
 				},
 			},
 		},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
 
 	// Verify ExtInfo fields copied onto HostStatus and ServiceStatus.
 	hSt := s.hosts["web-01"]
@@ -683,8 +749,22 @@ func TestScheduler_TriggersAndExtInfo(t *testing.T) {
 
 	// Submit service check with ExitCode=0 and http_ms=220 -> triggers must elevate to WARNING,
 	// annotate output, append latency_alert=1 metric, and raise BusinessImpact to 5.
+	clk.Advance(5 * time.Second)
+	leased := s.LeaseChecks("poller-1", 10)
+	var svcReqID, hostReqID string
+	for _, c := range leased {
+		if c.ObjectType == domain.ObjectService && c.ServiceDesc == "HTTP Latency" {
+			svcReqID = c.ID
+		} else if c.ObjectType == domain.ObjectHost && c.HostName == "web-01" {
+			hostReqID = c.ID
+		}
+	}
+	if svcReqID == "" || hostReqID == "" {
+		t.Fatalf("expected leased host & service checks, got %+v", leased)
+	}
 	s.SubmitResults([]domain.CheckResult{
 		{
+			RequestID:   svcReqID,
 			ObjectType:  domain.ObjectService,
 			HostName:    "web-01",
 			ServiceDesc: "HTTP Latency",
@@ -694,6 +774,7 @@ func TestScheduler_TriggersAndExtInfo(t *testing.T) {
 			CheckTime:   clk.Now(),
 		},
 		{
+			RequestID:  hostReqID,
 			ObjectType: domain.ObjectHost,
 			HostName:   "web-01",
 			ExitCode:   2,
@@ -733,9 +814,12 @@ func TestScheduler_NotificationWaysRouting(t *testing.T) {
 	wedNight := time.Date(2026, 7, 1, 22, 0, 0, 0, time.UTC)
 
 	clk := clock.NewFake(wedWork)
-	s := New(Options{Name: "sched-nw", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	s, err := New(Options{Name: "sched-nw", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New sched-nw: %v", err)
+	}
 
-	s.ApplyConfig(rpc.PushConfigRequest{
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h-nw",
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
@@ -822,12 +906,14 @@ func TestScheduler_NotificationWaysRouting(t *testing.T) {
 				},
 			},
 		},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
 
 	// 1. Workhours, LowBI WARNING (BI=2): oncall-sre matches email-workhours ONLY; fallback-ops uses direct command.
 	s.SubmitResults([]domain.CheckResult{{
 		ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "LowBI",
-		ExitCode: 1, Output: "WARN", CheckTime: clk.Now(),
+		ExitCode: 1, Output: "WARN", CheckTime: clk.Now(), Passive: true,
 	}})
 	acts := s.LeaseActions("react-1", 10)
 	if len(acts) != 2 {
@@ -846,7 +932,7 @@ func TestScheduler_NotificationWaysRouting(t *testing.T) {
 	clk.Set(wedNight)
 	s.SubmitResults([]domain.CheckResult{{
 		ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HighBI",
-		ExitCode: 1, Output: "WARN at night", CheckTime: clk.Now(),
+		ExitCode: 1, Output: "WARN at night", CheckTime: clk.Now(), Passive: true,
 	}})
 	if acts := s.LeaseActions("react-1", 10); len(acts) != 0 {
 		t.Fatalf("expected 0 notifications for WARNING at night, got %+v", acts)
@@ -856,7 +942,7 @@ func TestScheduler_NotificationWaysRouting(t *testing.T) {
 	clk.Advance(time.Minute)
 	s.SubmitResults([]domain.CheckResult{{
 		ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HighBI",
-		ExitCode: 2, Output: "CRIT at night", CheckTime: clk.Now(),
+		ExitCode: 2, Output: "CRIT at night", CheckTime: clk.Now(), Passive: true,
 	}})
 	acts = s.LeaseActions("react-1", 10)
 	if len(acts) != 1 || acts[0].ContactName != "oncall-sre" || acts[0].CommandName != "notify-pager" {
@@ -869,7 +955,10 @@ func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
 	const tok = "cdt-secret"
 	now := time.Now().UTC().Truncate(time.Second)
 	clk := clock.NewFake(now)
-	s := New(Options{Name: "sched-cdt", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	s, err := New(Options{Name: "sched-cdt", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New sched-cdt: %v", err)
+	}
 
 	slice := &domain.RealmConfigSlice{
 		Realm: "All",
@@ -889,7 +978,10 @@ func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
 			{HostName: "app-01", Description: "DB", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
 		},
 	}
-	s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h-cdt", Active: true, Slice: slice})
+	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h-cdt", Active: true, Slice: slice}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+	cursor := s.FetchBroks(0, 10).LastSeq
 
 	// Schedule active contact downtime for alice.
 	dtStart := now.Add(-time.Minute)
@@ -905,15 +997,15 @@ func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
 	// Trigger API CRITICAL -> alice suppressed, bob notified!
 	s.SubmitResults([]domain.CheckResult{{
 		ObjectType: domain.ObjectService, HostName: "app-01", ServiceDesc: "API",
-		ExitCode: 2, Output: "CRIT", CheckTime: clk.Now(),
+		ExitCode: 2, Output: "CRIT", CheckTime: clk.Now(), Passive: true,
 	}})
 	acts := s.LeaseActions("react-1", 10)
 	if len(acts) != 1 || acts[0].ContactName != "bob" {
 		t.Fatalf("expected only bob notified while alice in contact downtime, got %+v", acts)
 	}
 
-	// Verify BrokContactDowntime was emitted.
-	batch := s.FetchBroks(0, 100)
+	// Verify BrokContactDowntime was emitted incrementally after cursor.
+	batch := s.FetchBroks(cursor, 100)
 	var sawCDTBrok bool
 	for _, b := range batch.Broks {
 		if b.Type == domain.BrokContactDowntime && strings.Contains(string(b.Payload), `"id":"cdt-1"`) {
@@ -932,7 +1024,7 @@ func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
 	}
 	s.SubmitResults([]domain.CheckResult{{
 		ObjectType: domain.ObjectService, HostName: "app-01", ServiceDesc: "DB",
-		ExitCode: 2, Output: "CRIT", CheckTime: clk.Now(),
+		ExitCode: 2, Output: "CRIT", CheckTime: clk.Now(), Passive: true,
 	}})
 	acts = s.LeaseActions("react-1", 10)
 	if len(acts) != 2 {
@@ -969,17 +1061,25 @@ func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
 		ID: "cdt-hyd-1", ContactName: "alice", Author: "ops", Comment: "hydrated vacation",
 		StartTime: now.Add(-5 * time.Minute), EndTime: now.Add(2 * time.Hour), Active: true, CreatedAt: now.Add(-5 * time.Minute),
 	})
-	brk := broker.New(broker.Options{Name: "broker-cdt", Token: tok, Store: st, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	brk, err := broker.New(broker.Options{Name: "broker-cdt", Token: tok, Store: st, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
 	brkSrv := httptest.NewServer(brk.Handler())
 	defer brkSrv.Close()
 
-	hydSched := New(Options{Name: "sched-cdt-hyd", Token: tok, Clock: clock.NewFake(now), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	hydSched.ApplyConfig(rpc.PushConfigRequest{
+	hydSched, err := New(Options{Name: "sched-cdt-hyd", Token: tok, Clock: clock.NewFake(now), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New sched-cdt-hyd: %v", err)
+	}
+	if err := hydSched.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "h-cdt-hyd",
 		Active:     true,
 		Slice:      slice,
 		Peers:      rpc.PeerDirectory{BrokerURL: brkSrv.URL},
-	})
+	}); err != nil {
+		t.Fatalf("ApplyConfig hydSched: %v", err)
+	}
 	if _, ok := hydSched.contactDowntimes["cdt-hyd-1"]; !ok {
 		t.Fatalf("expected cdt-hyd-1 hydrated from broker retention")
 	}
@@ -994,7 +1094,7 @@ func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
 	// Verify hydrated contact downtime immediately suppresses notifications to alice.
 	hydSched.SubmitResults([]domain.CheckResult{{
 		ObjectType: domain.ObjectHost, HostName: "app-01",
-		ExitCode: 2, Output: "DOWN", CheckTime: now,
+		ExitCode: 2, Output: "DOWN", CheckTime: now, Passive: true,
 	}})
 	acts = hydSched.LeaseActions("react-1", 10)
 	if len(acts) != 1 || acts[0].ContactName != "bob" {

@@ -20,6 +20,15 @@ import (
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
 
+func mustNew(t *testing.T, opts Options) *Daemon {
+	t.Helper()
+	d, err := New(opts)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return d
+}
+
 func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {
 	t.Helper()
 	h, p, err := net.SplitHostPort(srv.Listener.Addr().String())
@@ -85,7 +94,7 @@ func TestBroker_BrokPollingPersistenceAndSSEFanout(t *testing.T) {
 	defer schedSrv.Close()
 
 	st := memory.New()
-	brk := New(Options{
+	brk := mustNew(t, Options{
 		Name:   "broker-1",
 		Token:  tok,
 		Store:  st,
@@ -186,7 +195,7 @@ func TestBroker_RetentionRPC(t *testing.T) {
 		Content: "note", Persistent: true, CreatedAt: now,
 	})
 
-	brk := New(Options{
+	brk := mustNew(t, Options{
 		Name:   "broker-1",
 		Token:  tok,
 		Store:  st,
@@ -282,7 +291,7 @@ func TestBroker_CommandAndPassiveForwarding(t *testing.T) {
 	})))
 	defer recvSrv.Close()
 
-	brk := New(Options{
+	brk := mustNew(t, Options{
 		Name:   "broker-1",
 		Token:  tok,
 		Store:  memory.New(),
@@ -389,7 +398,7 @@ func TestBroker_TopologyFallbackAndDiscoveryRules(t *testing.T) {
 	})))
 
 	st := memory.New()
-	brk := New(Options{
+	brk := mustNew(t, Options{
 		Name:       "broker-1",
 		Token:      tok,
 		ArbiterURL: arbSrv.URL,
@@ -422,7 +431,7 @@ func TestBroker_TopologyFallbackAndDiscoveryRules(t *testing.T) {
 	}
 
 	// Empty ArbiterURL returns nil, nil for GetDiscoveryRules.
-	brkNoArb := New(Options{Name: "broker-no-arb", Store: memory.New(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	brkNoArb := mustNew(t, Options{Name: "broker-no-arb", Store: memory.New(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	emptyRules, err := brkNoArb.GetDiscoveryRules(ctx)
 	if err != nil || emptyRules != nil {
 		t.Fatalf("expected nil, nil when arbiter URL empty, got %v, %v", emptyRules, err)
@@ -488,7 +497,7 @@ func TestBroker_BrokCursorResetsAfterSchedulerRestart(t *testing.T) {
 	defer schedSrv.Close()
 
 	st := memory.New()
-	brk := New(Options{
+	brk := mustNew(t, Options{
 		Name:   "broker-1",
 		Token:  tok,
 		Store:  st,
@@ -560,8 +569,8 @@ func TestBroker_MultiBrokerEventBusSSEFanout(t *testing.T) {
 	// Shared store acts as the PostgreSQL LISTEN/NOTIFY EventBus between broker-1 and broker-2.
 	st := memory.New()
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
-	brk1 := New(Options{Name: "broker-1", Token: tok, Store: st, RetentionInterval: -1, Logger: discard})
-	brk2 := New(Options{Name: "broker-2", Token: tok, Store: st, RetentionInterval: -1, Logger: discard})
+	brk1 := mustNew(t, Options{Name: "broker-1", Token: tok, Store: st, RetentionInterval: -1, Logger: discard})
+	brk2 := mustNew(t, Options{Name: "broker-2", Token: tok, Store: st, RetentionInterval: -1, Logger: discard})
 
 	brk1Srv := httptest.NewServer(brk1.Handler())
 	defer brk1Srv.Close()
@@ -696,7 +705,7 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 	sched2 := makeSched()
 	defer sched2.Close()
 
-	brk := New(Options{
+	brk := mustNew(t, Options{
 		Name:        "broker-ha",
 		Token:       tok,
 		ArbiterURL:  arbPrimary.URL,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React from 'react';
+import type React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
@@ -697,9 +697,23 @@ describe('HostDetailPage & ServiceDetailPage v2 upgrades', () => {
 
 describe('Layout navigation RBAC', () => {
   it('shows Discovery to all users and Users & RBAC only to admins', () => {
+    vi.spyOn(api, 'overview').mockResolvedValue({
+      hosts_by_state: {},
+      services_by_state: {},
+      total_hosts: 0,
+      total_services: 0,
+      unhandled_problems: 0,
+      root_problems: 0,
+      impacted_nodes: 0,
+      bp_rule_services: 0,
+      daemons_total: 0,
+      daemons_healthy: 0,
+      storage_backend: 'PostgreSQL 16',
+      top_impacts: [],
+    });
     const { unmount } = renderWithProviders(
       <Routes>
-        <Route element={<Layout user={viewerUser} streamStatus="live" events={[]} onLogout={() => undefined} />}>
+        <Route element={<Layout user={viewerUser} streamStatus="live" onLogout={() => undefined} />}>
           <Route index element={<div>Home</div>} />
         </Route>
       </Routes>,
@@ -710,7 +724,7 @@ describe('Layout navigation RBAC', () => {
 
     renderWithProviders(
       <Routes>
-        <Route element={<Layout user={adminUser} streamStatus="live" events={[]} onLogout={() => undefined} />}>
+        <Route element={<Layout user={adminUser} streamStatus="live" onLogout={() => undefined} />}>
           <Route index element={<div>Home</div>} />
         </Route>
       </Routes>,

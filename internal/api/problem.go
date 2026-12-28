@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/config"
 )
@@ -170,66 +171,51 @@ func decodeCursor(raw string) (int, error) {
 	return n, nil
 }
 
-// writePaginatedJSON applies optional ?limit=, ?cursor=/offset=, and ?envelope=true
-// pagination while preserving default JSON array responses for existing clients.
-func writePaginatedJSON[T any](w http.ResponseWriter, r *http.Request, items []T, defaultLim int) {
+func parsePaginationParams(r *http.Request, defaultLim int) (limit, offset int, err error) {
 	if defaultLim <= 0 {
 		defaultLim = defaultPageLimit
 	}
 	q := r.URL.Query()
-	limit := defaultLim
+	limit = defaultLim
 	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
-		parsed, err := strconv.Atoi(rawLim)
-		if err != nil || parsed <= 0 {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "limit must be a positive integer")
-			return
+		parsed, pErr := strconv.Atoi(rawLim)
+		if pErr != nil || parsed <= 0 {
+			return 0, 0, errors.New("limit must be a positive integer")
 		}
 		if parsed > maxPageLimit {
 			parsed = maxPageLimit
 		}
 		limit = parsed
 	}
-
-	offset := 0
 	if rawCursor := strings.TrimSpace(q.Get("cursor")); rawCursor != "" {
-		parsed, err := decodeCursor(rawCursor)
-		if err != nil {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
-			return
+		parsed, cErr := decodeCursor(rawCursor)
+		if cErr != nil {
+			return 0, 0, errors.New("invalid cursor parameter")
 		}
 		offset = parsed
 	} else if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
-		parsed, err := strconv.Atoi(rawOffset)
-		if err != nil || parsed < 0 {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "offset must be a non-negative integer")
-			return
+		parsed, oErr := strconv.Atoi(rawOffset)
+		if oErr != nil || parsed < 0 {
+			return 0, 0, errors.New("offset must be a non-negative integer")
 		}
 		offset = parsed
 	}
+	return limit, offset, nil
+}
 
-	total := len(items)
-	var page []T
-	var nextCursor string
-	if offset < total {
-		end := offset + limit
-		if end > total {
-			end = total
-		}
-		page = items[offset:end]
-		if end < total {
-			nextCursor = encodeCursor(end)
-		}
-	}
+func writePrePaginatedJSON[T any](w http.ResponseWriter, r *http.Request, page []T, total, limit, offset int) {
 	if page == nil {
 		page = []T{}
 	}
-
+	var nextCursor string
+	if offset+len(page) < total {
+		nextCursor = encodeCursor(offset + len(page))
+	}
 	w.Header().Set("X-Total-Count", strconv.Itoa(total))
 	if nextCursor != "" {
 		w.Header().Set("X-Next-Cursor", nextCursor)
 	}
-
-	envParam := strings.ToLower(strings.TrimSpace(q.Get("envelope")))
+	envParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("envelope")))
 	if envParam == "true" || envParam == "1" {
 		resp := map[string]any{
 			"items": page,
@@ -243,4 +229,44 @@ func writePaginatedJSON[T any](w http.ResponseWriter, r *http.Request, items []T
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+// parseRelativeDuration parses standard Go durations plus day/week suffixes ("7d", "30d", "90d", "2w").
+func parseRelativeDuration(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	if strings.HasSuffix(s, "d") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+		if err != nil || n <= 0 {
+			return 0, errors.New("invalid day duration")
+		}
+		return time.Duration(n) * 24 * time.Hour, nil
+	}
+	if strings.HasSuffix(s, "w") {
+		n, err := strconv.Atoi(strings.TrimSuffix(s, "w"))
+		if err != nil || n <= 0 {
+			return 0, errors.New("invalid week duration")
+		}
+		return time.Duration(n) * 7 * 24 * time.Hour, nil
+	}
+	return time.ParseDuration(s)
+}
+
+// writePaginatedJSON applies optional ?limit=, ?cursor=/offset=, and ?envelope=true
+// pagination while preserving default JSON array responses for existing clients.
+func writePaginatedJSON[T any](w http.ResponseWriter, r *http.Request, items []T, defaultLim int) {
+	limit, offset, err := parsePaginationParams(r, defaultLim)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	total := len(items)
+	var page []T
+	if offset < total {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		page = items[offset:end]
+	}
+	writePrePaginatedJSON(w, r, page, total, limit, offset)
 }

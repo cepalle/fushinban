@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,6 +32,28 @@ func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {
 		t.Fatalf("Atoi port: %v", err)
 	}
 	return h, port
+}
+
+func TestPoller_FailClosedTLS(t *testing.T) {
+	_, err := New(Options{
+		Name:   "poller-tls-fail",
+		Token:  "tok",
+		TLS:    rpc.TLSConfig{CertFile: "/nonexistent/cert.pem", KeyFile: "/nonexistent/key.pem"},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err == nil {
+		t.Fatal("expected poller.New to fail closed with invalid TLS config, got nil error")
+	}
+
+	_, err = New(Options{
+		Name:   "poller-tls-ca-fail",
+		Token:  "tok",
+		TLS:    rpc.TLSConfig{CAFile: "/nonexistent/ca.pem"},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err == nil {
+		t.Fatal("expected poller.New to fail closed with missing CA file, got nil error")
+	}
 }
 
 func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
@@ -64,9 +87,13 @@ func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
 		mu        sync.Mutex
 		submitted = make(map[string]domain.CheckResult)
 		wrongHits int
+		seenRoles []string
 	)
 
 	schedEU := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenRoles = append(seenRoles, r.Header.Get(rpc.RoleHeader))
+		mu.Unlock()
 		switch r.URL.Path {
 		case "/rpc/checks/lease":
 			var req rpc.LeaseChecksRequest
@@ -106,7 +133,7 @@ func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
 	})))
 	defer schedUS.Close()
 
-	p := New(Options{
+	p, err := New(Options{
 		Name:    "poller-eu",
 		Realm:   "Europe",
 		Address: "127.0.0.1",
@@ -116,6 +143,9 @@ func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
 		Runner:  plugins.NewHybridRunner(),
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
 	pollerSrv := httptest.NewServer(p.Handler())
 	defer pollerSrv.Close()
 
@@ -166,6 +196,14 @@ func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
 	if wrongHits != 0 {
 		t.Fatalf("expected Europe poller to skip US scheduler, got %d requests", wrongHits)
 	}
+	if len(seenRoles) == 0 {
+		t.Fatal("expected at least one RPC call to sched-eu")
+	}
+	for _, role := range seenRoles {
+		if role != "poller" {
+			t.Fatalf("expected X-Shinken-Role=poller, got %q", role)
+		}
+	}
 	r1, ok1 := submitted["chk-1"]
 	if !ok1 || r1.ExitCode != 0 || r1.PollerName != "poller-eu" || len(r1.Perfdata) != 1 || r1.Perfdata[0].Label != "rtt" {
 		t.Fatalf("unexpected chk-1 result: %+v ok=%v", r1, ok1)
@@ -181,5 +219,572 @@ func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
 	}
 	if ping.ConfigHash != "hash-eu" || ping.Stats.ChecksExecuted != 2 || ping.Stats.ChecksInFlight != 0 || ping.Stats.Errors != 0 {
 		t.Fatalf("unexpected poller ping/stats: %+v", ping)
+	}
+}
+
+func TestPoller_PerSchedulerFlushIsolation(t *testing.T) {
+	const tok = "poller-iso-tok"
+
+	releaseSlow := make(chan struct{})
+	slowHit := make(chan struct{}, 1)
+	fastGot := make(chan domain.CheckResult, 4)
+
+	var (
+		mu          sync.Mutex
+		slowLeased  bool
+		fastLeased  bool
+	)
+
+	schedSlow := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/checks/lease":
+			mu.Lock()
+			var out []domain.CheckRequest
+			if !slowLeased {
+				slowLeased = true
+				out = []domain.CheckRequest{{
+					ID:          "slow-1",
+					ObjectType:  domain.ObjectHost,
+					HostName:    "slow-host",
+					CommandLine: "builtin://check_dummy 0 OK",
+					Timeout:     2 * time.Second,
+				}}
+			}
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, rpc.LeaseChecksResponse{Checks: out})
+		case "/rpc/checks/results":
+			select {
+			case slowHit <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseSlow:
+			case <-r.Context().Done():
+			}
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+	})))
+	defer schedSlow.Close()
+
+	schedFast := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/checks/lease":
+			mu.Lock()
+			var out []domain.CheckRequest
+			if !fastLeased {
+				fastLeased = true
+				out = []domain.CheckRequest{{
+					ID:          "fast-1",
+					ObjectType:  domain.ObjectHost,
+					HostName:    "fast-host",
+					CommandLine: "builtin://check_dummy 0 OK - fast",
+					Timeout:     2 * time.Second,
+				}}
+			}
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, rpc.LeaseChecksResponse{Checks: out})
+		case "/rpc/checks/results":
+			var req rpc.SubmitResultsRequest
+			if err := rpc.DecodeJSON(r, &req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			for _, res := range req.Results {
+				fastGot <- res
+			}
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+	})))
+	defer schedFast.Close()
+
+	p, err := New(Options{
+		Name:         "poller-iso",
+		Token:        tok,
+		Workers:      4,
+		DrainTimeout: 300 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	pollerSrv := httptest.NewServer(p.Handler())
+	defer pollerSrv.Close()
+
+	sh, sp := hostPortOf(t, schedSlow)
+	fh, fp := hostPortOf(t, schedFast)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), pollerSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "iso-1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-slow", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp, Active: true},
+				{Name: "sched-fast", Role: domain.RoleScheduler, Realm: "All", Address: fh, Port: fp, Active: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx) }()
+
+	// Wait for slow scheduler's flusher to block on /rpc/checks/results.
+	select {
+	case <-slowHit:
+	case <-time.After(3 * time.Second):
+		cancel()
+		close(releaseSlow)
+		t.Fatal("slow scheduler never received SubmitResults")
+	}
+
+	// Healthy fast scheduler MUST still receive its results promptly while schedSlow is blocked.
+	select {
+	case res := <-fastGot:
+		if res.RequestID != "fast-1" || res.ExitCode != 0 {
+			t.Fatalf("unexpected fast result: %+v", res)
+		}
+	case <-time.After(1 * time.Second):
+		cancel()
+		close(releaseSlow)
+		t.Fatal("healthy scheduler was head-of-line blocked by slow scheduler")
+	}
+
+	// Cancel Run while schedSlow is still blocked and verify shutdown returns cleanly within flush grace.
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("poller Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		close(releaseSlow)
+		t.Fatal("poller shutdown hung on slow scheduler")
+	}
+	close(releaseSlow)
+}
+
+type blockingRunner struct {
+	started    chan string
+	release    chan struct{}
+	abortCode  int
+	execCalls  atomic.Int64
+}
+
+func (r *blockingRunner) Execute(ctx context.Context, req domain.CheckRequest) domain.CheckResult {
+	r.execCalls.Add(1)
+	if r.started != nil {
+		select {
+		case r.started <- req.ID:
+		default:
+		}
+	}
+	select {
+	case <-r.release:
+		return domain.CheckResult{
+			RequestID:  req.ID,
+			ObjectType: req.ObjectType,
+			HostName:   req.HostName,
+			ExitCode:   0,
+			Output:     "OK - completed before drain",
+			CheckTime:  time.Now().UTC(),
+		}
+	case <-ctx.Done():
+		return domain.CheckResult{
+			RequestID:  req.ID,
+			ObjectType: req.ObjectType,
+			HostName:   req.HostName,
+			ExitCode:   r.abortCode,
+			Output:     "CRITICAL - aborted by context cancel",
+			Error:      ctx.Err().Error(),
+			CheckTime:  time.Now().UTC(),
+		}
+	}
+}
+
+func TestPoller_GracefulDrain_CompletesInFlightAndDiscardsQueued(t *testing.T) {
+	const tok = "poller-drain-ok"
+
+	var (
+		mu        sync.Mutex
+		submitted []domain.CheckResult
+		leased    bool
+	)
+
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/checks/lease":
+			mu.Lock()
+			var out []domain.CheckRequest
+			if !leased {
+				leased = true
+				// 1 worker -> chk-1 runs immediately, chk-2 sits queued in jobs.
+				out = []domain.CheckRequest{
+					{ID: "chk-1", ObjectType: domain.ObjectHost, HostName: "h1", CommandLine: "dummy", Timeout: 5 * time.Second},
+					{ID: "chk-2", ObjectType: domain.ObjectHost, HostName: "h2", CommandLine: "dummy", Timeout: 5 * time.Second},
+				}
+			}
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, rpc.LeaseChecksResponse{Checks: out})
+		case "/rpc/checks/results":
+			var req rpc.SubmitResultsRequest
+			_ = rpc.DecodeJSON(r, &req)
+			mu.Lock()
+			submitted = append(submitted, req.Results...)
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+	})))
+	defer sched.Close()
+
+	runner := &blockingRunner{
+		started:   make(chan string, 4),
+		release:   make(chan struct{}),
+		abortCode: 2,
+	}
+	p, err := New(Options{
+		Name:         "poller-drain",
+		Token:        tok,
+		Workers:      1,
+		DrainTimeout: 2 * time.Second,
+		Runner:       runner,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	pollerSrv := httptest.NewServer(p.Handler())
+	defer pollerSrv.Close()
+
+	sh, sp := hostPortOf(t, sched)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), pollerSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "drain-1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp, Active: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx) }()
+
+	// Wait until chk-1 is in-flight.
+	select {
+	case id := <-runner.started:
+		if id != "chk-1" {
+			t.Fatalf("expected chk-1 to start first, got %q", id)
+		}
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for chk-1 to start")
+	}
+
+	// Trigger SIGTERM shutdown while chk-1 is running and chk-2 is queued in jobs.
+	cancel()
+	time.Sleep(60 * time.Millisecond)
+	// Allow chk-1 to complete cleanly within DrainTimeout.
+	close(runner.release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("poller Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("poller drain timed out")
+	}
+
+	if got := runner.execCalls.Load(); got != 1 {
+		t.Fatalf("expected queued chk-2 to be discarded without executing; got %d executions", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(submitted) != 1 || submitted[0].RequestID != "chk-1" || submitted[0].ExitCode != 0 {
+		t.Fatalf("expected only cleanly-finished chk-1 submitted, got %+v", submitted)
+	}
+}
+
+func TestPoller_GracefulDrain_NeverSubmitsAbortedProbeOnTimeout(t *testing.T) {
+	const tok = "poller-drain-abort"
+
+	var (
+		mu        sync.Mutex
+		submitted []domain.CheckResult
+		leased    bool
+	)
+
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/checks/lease":
+			mu.Lock()
+			var out []domain.CheckRequest
+			if !leased {
+				leased = true
+				out = []domain.CheckRequest{
+					{ID: "stuck-1", ObjectType: domain.ObjectHost, HostName: "stuck-host", CommandLine: "dummy", Timeout: 10 * time.Second},
+				}
+			}
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, rpc.LeaseChecksResponse{Checks: out})
+		case "/rpc/checks/results":
+			var req rpc.SubmitResultsRequest
+			_ = rpc.DecodeJSON(r, &req)
+			mu.Lock()
+			submitted = append(submitted, req.Results...)
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+	})))
+	defer sched.Close()
+
+	runner := &blockingRunner{
+		started:   make(chan string, 2),
+		release:   make(chan struct{}), // never released; aborted only by execCancel
+		abortCode: 2,                   // would be a fake CRITICAL if submitted!
+	}
+	p, err := New(Options{
+		Name:         "poller-abort",
+		Token:        tok,
+		Workers:      2,
+		DrainTimeout: 120 * time.Millisecond,
+		Runner:       runner,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	pollerSrv := httptest.NewServer(p.Handler())
+	defer pollerSrv.Close()
+
+	sh, sp := hostPortOf(t, sched)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), pollerSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "abort-1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp, Active: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- p.Run(ctx) }()
+
+	select {
+	case <-runner.started:
+	case <-time.After(3 * time.Second):
+		cancel()
+		t.Fatal("timed out waiting for stuck-1 to start")
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("poller Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("poller abort drain timed out")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(submitted) != 0 {
+		t.Fatalf("expected ZERO results submitted for shutdown-aborted probe (no fake CRITICALs), got %+v", submitted)
+	}
+	info := p.Info()
+	if info.Stats.ChecksInFlight != 0 || info.Stats.ChecksExecuted != 0 {
+		t.Fatalf("unexpected stats after aborted drain: %+v", info.Stats)
+	}
+}
+
+func TestPoller_FairRotatingSlotDivision(t *testing.T) {
+	// Unit verification of distributeSlots invariant across edge cases.
+	for _, tc := range []struct {
+		freeSlots, workers, n int
+	}{
+		{freeSlots: 1, workers: 8, n: 4},
+		{freeSlots: 2, workers: 8, n: 5},
+		{freeSlots: 7, workers: 8, n: 3},
+		{freeSlots: 100, workers: 16, n: 2},
+	} {
+		totals := make([]int, tc.n)
+		for tick := uint64(0); tick < uint64(tc.n); tick++ {
+			q := distributeSlots(tc.freeSlots, tc.workers, tc.n, tick)
+			sum := 0
+			for i, v := range q {
+				if v < 0 || v > tc.workers {
+					t.Fatalf("invalid quota %d for %+v", v, tc)
+				}
+				sum += v
+				totals[i] += v
+			}
+			if sum > tc.freeSlots {
+				t.Fatalf("over-leased: sum=%d > freeSlots=%d for %+v (quotas=%v)", sum, tc.freeSlots, tc, q)
+			}
+		}
+		// Over exactly n ticks, every scheduler must receive identical total capacity.
+		for i := 1; i < tc.n; i++ {
+			if totals[i] != totals[0] {
+				t.Fatalf("unfair rotation across %d ticks for %+v: totals=%v", tc.n, tc, totals)
+			}
+		}
+	}
+
+	// End-to-end pollOnce verification across 3 schedulers with freeSlots=2 (< len(targets)).
+	const tok = "poller-slot-tok"
+	var (
+		mu        sync.Mutex
+		tickSum   int
+		hitCounts = make([]int, 3)
+	)
+	servers := make([]*httptest.Server, 3)
+	endpoints := make([]rpc.PeerEndpoint, 3)
+	for i := range servers {
+		idx := i
+		servers[i] = httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req rpc.LeaseChecksRequest
+			_ = rpc.DecodeJSON(r, &req)
+			mu.Lock()
+			tickSum += req.Max
+			hitCounts[idx] += req.Max
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, rpc.LeaseChecksResponse{})
+		})))
+		defer servers[i].Close()
+		h, p := hostPortOf(t, servers[i])
+		endpoints[i] = rpc.PeerEndpoint{
+			Name: "sched-" + strconv.Itoa(i), Role: domain.RoleScheduler, Realm: "All", Address: h, Port: p, Active: true,
+		}
+	}
+
+	d, err := New(Options{
+		Name:    "poller-slots",
+		Token:   tok,
+		Workers: 4,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	d.mu.Lock()
+	d.active = true
+	d.schedulers = endpoints
+	d.mu.Unlock()
+
+	// Channel capacity 4 with 2 occupied -> freeSlots == 2 across 3 schedulers.
+	jobs := make(chan job, 4)
+	jobs <- job{schedURL: "dummy"}
+	jobs <- job{schedURL: "dummy"}
+
+	for tick := 0; tick < 3; tick++ {
+		mu.Lock()
+		tickSum = 0
+		mu.Unlock()
+		d.pollOnce(context.Background(), jobs)
+		mu.Lock()
+		if tickSum != 2 {
+			mu.Unlock()
+			t.Fatalf("tick %d: expected total leased max == 2 (<= freeSlots), got %d", tick, tickSum)
+		}
+		mu.Unlock()
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for _, c := range hitCounts {
+		if c != 2 {
+			t.Fatalf("expected fair rotation (each scheduler gets 2 total across 3 ticks), got %v", hitCounts)
+		}
+	}
+}
+
+type spyArgsRunner struct {
+	mu           sync.Mutex
+	executeCalls int
+	argsCalls    int
+	lastArgv     []string
+	lastTimeout  time.Duration
+}
+
+func (s *spyArgsRunner) Execute(_ context.Context, req domain.CheckRequest) domain.CheckResult {
+	s.mu.Lock()
+	s.executeCalls++
+	s.mu.Unlock()
+	return domain.CheckResult{RequestID: req.ID, ExitCode: 0, Output: "via Execute"}
+}
+
+func (s *spyArgsRunner) ExecuteArgs(_ context.Context, argv []string, timeout time.Duration) domain.CheckResult {
+	s.mu.Lock()
+	s.argsCalls++
+	s.lastArgv = append([]string(nil), argv...)
+	s.lastTimeout = timeout
+	s.mu.Unlock()
+	return domain.CheckResult{
+		ExitCode: 0,
+		Output:   "via ExecuteArgs: " + strings.Join(argv, "|"),
+	}
+}
+
+func TestPoller_CommandArgsWired(t *testing.T) {
+	spy := &spyArgsRunner{}
+	d, err := New(Options{
+		Name:   "poller-args-spy",
+		Runner: spy,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+
+	schedAt := time.Now().Add(-25 * time.Millisecond)
+	req := domain.CheckRequest{
+		ID:          "argv-1",
+		ObjectType:  domain.ObjectService,
+		HostName:    "db-01",
+		ServiceDesc: "Replication",
+		CommandLine: "",
+		CommandArgs: []string{"builtin://check_dummy", "0", "OK - arg with spaces"},
+		Timeout:     7 * time.Second,
+		ScheduledAt: schedAt,
+	}
+	res := d.runCheck(context.Background(), req)
+	if spy.argsCalls != 1 || spy.executeCalls != 0 {
+		t.Fatalf("expected ExecuteArgs called once and Execute 0 times, got args=%d exec=%d", spy.argsCalls, spy.executeCalls)
+	}
+	if len(spy.lastArgv) != 3 || spy.lastArgv[2] != "OK - arg with spaces" || spy.lastTimeout != 7*time.Second {
+		t.Fatalf("unexpected argv/timeout passed to ExecuteArgs: argv=%q timeout=%v", spy.lastArgv, spy.lastTimeout)
+	}
+	if res.RequestID != "argv-1" || res.ObjectType != domain.ObjectService || res.HostName != "db-01" || res.ServiceDesc != "Replication" {
+		t.Fatalf("missing request metadata on ExecuteArgs result: %+v", res)
+	}
+	if res.LatencyMs <= 0 {
+		t.Fatalf("expected LatencyMs populated from ScheduledAt, got %v", res.LatencyMs)
+	}
+
+	// Verify real *plugins.HybridRunner works end-to-end with CommandArgs and empty CommandLine.
+	dReal, err := New(Options{
+		Name:   "poller-args-hybrid",
+		Runner: plugins.NewHybridRunner(),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New hybrid: %v", err)
+	}
+	resReal := dReal.runCheck(context.Background(), req)
+	if resReal.RequestID != "argv-1" || resReal.HostName != "db-01" || resReal.ServiceDesc != "Replication" ||
+		resReal.ExitCode != 0 || !strings.Contains(resReal.Output, "OK - arg with spaces") || resReal.LatencyMs <= 0 {
+		t.Fatalf("unexpected HybridRunner ExecuteArgs result: %+v", resReal)
 	}
 }

@@ -1,0 +1,752 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package config
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/timeperiod"
+)
+
+// buildCoreObjects runs Pass 1: constructs standalone core objects (realms,
+// commands, timeperiods, contacts, notificationways, triggers, groups,
+// satellites, modulations, discovery rules) and stages downstream blocks.
+func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
+	for _, blk := range blocks {
+		switch blk.Type {
+		case "realm":
+			b.buildRealm(blk)
+		case "command":
+			b.buildCommand(blk)
+		case "timeperiod":
+			b.buildTimePeriod(blk)
+		case "contact":
+			b.buildContact(blk)
+		case "notificationway":
+			b.buildNotificationWay(blk)
+		case "trigger":
+			b.buildTrigger(blk)
+		case "contactgroup":
+			b.buildContactGroup(blk)
+		case "hostgroup":
+			b.buildHostGroup(blk)
+		case "servicegroup":
+			b.buildServiceGroup(blk)
+		case "arbiter", "scheduler", "poller", "reactionner", "broker", "receiver":
+			b.buildSatellite(blk)
+		case "checkmodulation":
+			b.buildCheckModulation(blk)
+		case "resultmodulation":
+			b.buildResultModulation(blk)
+		case "businessimpactmodulation":
+			b.buildBusinessImpactModulation(blk)
+		case "macromodulation":
+			b.buildMacroModulation(blk)
+		case "discoveryrule":
+			b.buildDiscoveryRule(blk)
+		case "host":
+			b.hostBlocks = append(b.hostBlocks, blk)
+		case "service":
+			b.svcBlocks = append(b.svcBlocks, blk)
+		case "hostdependency":
+			b.hdepBlocks = append(b.hdepBlocks, blk)
+		case "servicedependency":
+			b.sdepBlocks = append(b.sdepBlocks, blk)
+		case "hostescalation":
+			b.hescBlocks = append(b.hescBlocks, blk)
+		case "serviceescalation":
+			b.sescBlocks = append(b.sescBlocks, blk)
+		case "hostextinfo":
+			b.hostExtBlocks = append(b.hostExtBlocks, blk)
+		case "serviceextinfo":
+			b.svcExtBlocks = append(b.svcExtBlocks, blk)
+		}
+	}
+}
+
+func (b *objectBuilder) buildRealm(blk *RawBlock) {
+	name := getStr(blk, "realm_name")
+	if name == "" {
+		b.addErr("realm", blk, "missing realm_name")
+		return
+	}
+	if _, dup := b.cfg.Realms[name]; dup {
+		b.addErr("realm:"+name, blk, fmt.Sprintf("duplicate realm %q", name))
+		return
+	}
+	b.cfg.Realms[name] = domain.Realm{
+		Name:         name,
+		Default:      getBool(blk, "default", false),
+		RealmMembers: getList(blk, "realm_members"),
+	}
+}
+
+func (b *objectBuilder) buildCommand(blk *RawBlock) {
+	name := getStr(blk, "command_name")
+	cmdLine := getStr(blk, "command_line")
+	if name == "" || cmdLine == "" {
+		b.addErr("command:"+name, blk, "command requires command_name and command_line")
+		return
+	}
+	if _, dup := b.cfg.Commands[name]; dup {
+		b.addErr("command:"+name, blk, fmt.Sprintf("duplicate command %q", name))
+		return
+	}
+	b.cfg.Commands[name] = domain.Command{Name: name, CommandLine: cmdLine}
+}
+
+func (b *objectBuilder) buildTimePeriod(blk *RawBlock) {
+	tp, tpWarns, err := parseTimePeriodBlock(blk)
+	if err != nil {
+		b.addErr("timeperiod:"+getStr(blk, "timeperiod_name"), blk, err.Error())
+		return
+	}
+	if _, dup := b.cfg.TimePeriod[tp.Name]; dup {
+		b.addErr("timeperiod:"+tp.Name, blk, fmt.Sprintf("duplicate timeperiod %q", tp.Name))
+		return
+	}
+	for _, w := range tpWarns {
+		b.addWarn("timeperiod:"+tp.Name, blk, w)
+	}
+	b.cfg.TimePeriod[tp.Name] = tp
+}
+
+func (b *objectBuilder) buildContact(blk *RawBlock) {
+	name := getStr(blk, "contact_name")
+	if name == "" {
+		b.addErr("contact", blk, "missing contact_name")
+		return
+	}
+	if _, dup := b.cfg.Contacts[name]; dup {
+		b.addErr("contact:"+name, blk, fmt.Sprintf("duplicate contact %q", name))
+		return
+	}
+	b.cfg.Contacts[name] = domain.Contact{
+		Name:                        name,
+		Alias:                       defaultStr(getStr(blk, "alias"), name),
+		Email:                       getStr(blk, "email"),
+		HostNotificationPeriod:      getStr(blk, "host_notification_period"),
+		ServiceNotificationPeriod:   getStr(blk, "service_notification_period"),
+		HostNotificationOptions:     getList(blk, "host_notification_options"),
+		ServiceNotificationOptions:  getList(blk, "service_notification_options"),
+		HostNotificationCommands:    getList(blk, "host_notification_commands"),
+		ServiceNotificationCommands: getList(blk, "service_notification_commands"),
+		HostNotificationsEnabled:    getBool(blk, "host_notifications_enabled", true),
+		ServiceNotificationsEnabled: getBool(blk, "service_notifications_enabled", true),
+		NotificationWays:            getList(blk, "notificationways"),
+		ContactGroups:               mergeUniqueLists(getList(blk, "contactgroups"), getList(blk, "contact_groups")),
+		CustomVars:                  getCustomVars(blk),
+	}
+}
+
+func (b *objectBuilder) buildNotificationWay(blk *RawBlock) {
+	name := getStr(blk, "notificationway_name")
+	if name == "" {
+		b.addErr("notificationway", blk, "missing notificationway_name")
+		return
+	}
+	if _, dup := b.cfg.NotificationWays[name]; dup {
+		b.addErr("notificationway:"+name, blk, fmt.Sprintf("duplicate notificationway %q", name))
+		return
+	}
+	minBI := domain.ImpactMinimal
+	if rawBI := getStr(blk, "min_business_impact"); rawBI != "" {
+		biVal, err := strconv.Atoi(rawBI)
+		if err != nil || biVal < int(domain.ImpactMinimal) || biVal > int(domain.ImpactCritical) {
+			b.addErr("notificationway:"+name, blk, fmt.Sprintf("min_business_impact %q must be an integer between 0 and 5", rawBI))
+			return
+		}
+		minBI = domain.BusinessImpact(biVal)
+	}
+	b.cfg.NotificationWays[name] = domain.NotificationWay{
+		Name:                        name,
+		Alias:                       defaultStr(getStr(blk, "alias"), name),
+		HostNotificationPeriod:      getStr(blk, "host_notification_period"),
+		ServiceNotificationPeriod:   getStr(blk, "service_notification_period"),
+		HostNotificationOptions:     getList(blk, "host_notification_options"),
+		ServiceNotificationOptions:  getList(blk, "service_notification_options"),
+		HostNotificationCommands:    getList(blk, "host_notification_commands"),
+		ServiceNotificationCommands: getList(blk, "service_notification_commands"),
+		MinBusinessImpact:           minBI,
+	}
+}
+
+func (b *objectBuilder) buildTrigger(blk *RawBlock) {
+	name := getStr(blk, "trigger_name")
+	if name == "" {
+		b.addErr("trigger", blk, "missing trigger_name")
+		return
+	}
+	if _, dup := b.cfg.Triggers[name]; dup {
+		b.addErr("trigger:"+name, blk, fmt.Sprintf("duplicate trigger %q", name))
+		return
+	}
+	b.cfg.Triggers[name] = domain.Trigger{
+		Name:      name,
+		Condition: getStr(blk, "condition"),
+		Action:    getStr(blk, "action"),
+		Target:    getStr(blk, "target"),
+		Value:     getStr(blk, "value"),
+		Enabled:   getBool(blk, "enabled", true),
+	}
+}
+
+func (b *objectBuilder) buildContactGroup(blk *RawBlock) {
+	name := getStr(blk, "contactgroup_name")
+	if name == "" {
+		b.addErr("contactgroup", blk, "missing contactgroup_name")
+		return
+	}
+	if _, dup := b.cfg.ContactGrp[name]; dup {
+		b.addErr("contactgroup:"+name, blk, fmt.Sprintf("duplicate contactgroup %q", name))
+		return
+	}
+	b.cfg.ContactGrp[name] = domain.ContactGroup{
+		Name:    name,
+		Alias:   defaultStr(getStr(blk, "alias"), name),
+		Members: getList(blk, "members"),
+	}
+}
+
+func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
+	name := getStr(blk, "hostgroup_name")
+	if name == "" {
+		b.addErr("hostgroup", blk, "missing hostgroup_name")
+		return
+	}
+	if _, dup := b.cfg.HostGrp[name]; dup {
+		b.addErr("hostgroup:"+name, blk, fmt.Sprintf("duplicate hostgroup %q", name))
+		return
+	}
+	b.cfg.HostGrp[name] = domain.HostGroup{
+		Name:    name,
+		Alias:   defaultStr(getStr(blk, "alias"), name),
+		Members: getList(blk, "members"),
+	}
+}
+
+func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
+	name := getStr(blk, "servicegroup_name")
+	if name == "" {
+		b.addErr("servicegroup", blk, "missing servicegroup_name")
+		return
+	}
+	if _, dup := b.cfg.ServiceGrp[name]; dup {
+		b.addErr("servicegroup:"+name, blk, fmt.Sprintf("duplicate servicegroup %q", name))
+		return
+	}
+	membersRaw := getList(blk, "members")
+	var members []domain.ServiceKey
+	for i := 0; i+1 < len(membersRaw); i += 2 {
+		members = append(members, domain.ServiceKey{HostName: membersRaw[i], Description: membersRaw[i+1]})
+	}
+	b.cfg.ServiceGrp[name] = domain.ServiceGroup{
+		Name:    name,
+		Alias:   defaultStr(getStr(blk, "alias"), name),
+		Members: members,
+	}
+}
+
+func (b *objectBuilder) buildSatellite(blk *RawBlock) {
+	sat, err := parseSatelliteBlock(blk)
+	if err != nil {
+		b.addErr(blk.Type, blk, err.Error())
+		return
+	}
+	b.cfg.Satellites = append(b.cfg.Satellites, sat)
+}
+
+func (b *objectBuilder) buildCheckModulation(blk *RawBlock) {
+	name := getStr(blk, "checkmodulation_name")
+	if name == "" {
+		b.addErr("checkmodulation", blk, "missing checkmodulation_name")
+		return
+	}
+	if _, dup := b.cfg.CheckMods[name]; dup {
+		b.addErr("checkmodulation:"+name, blk, fmt.Sprintf("duplicate checkmodulation %q", name))
+		return
+	}
+	checkCmd := getStr(blk, "check_command")
+	if checkCmd == "" {
+		b.addErr("checkmodulation:"+name, blk, "missing check_command")
+		return
+	}
+	b.cfg.CheckMods[name] = domain.CheckModulation{
+		Name:         name,
+		CheckCommand: checkCmd,
+		CheckPeriod:  getStr(blk, "check_period"),
+	}
+}
+
+func (b *objectBuilder) buildResultModulation(blk *RawBlock) {
+	name := getStr(blk, "resultmodulation_name")
+	if name == "" {
+		b.addErr("resultmodulation", blk, "missing resultmodulation_name")
+		return
+	}
+	if _, dup := b.cfg.ResultMods[name]; dup {
+		b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("duplicate resultmodulation %q", name))
+		return
+	}
+	rawMatch := getStr(blk, "exit_codes_match")
+	if rawMatch == "" {
+		b.addErr("resultmodulation:"+name, blk, "missing exit_codes_match")
+		return
+	}
+	matchCodes, err := parseIntList(rawMatch)
+	if err != nil || len(matchCodes) == 0 {
+		b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid exit_codes_match %q: %v", rawMatch, err))
+		return
+	}
+	rawMod := getStr(blk, "exit_code_modulation")
+	if rawMod == "" {
+		b.addErr("resultmodulation:"+name, blk, "missing exit_code_modulation")
+		return
+	}
+	modCode, err := strconv.Atoi(rawMod)
+	if err != nil {
+		b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid exit_code_modulation %q: %v", rawMod, err))
+		return
+	}
+	b.cfg.ResultMods[name] = domain.ResultModulation{
+		Name:               name,
+		ExitCodesMatch:     matchCodes,
+		ExitCodeModulation: modCode,
+		ModulationPeriod:   getStr(blk, "modulation_period"),
+	}
+}
+
+func (b *objectBuilder) buildBusinessImpactModulation(blk *RawBlock) {
+	name := getStr(blk, "businessimpactmodulation_name")
+	if name == "" {
+		b.addErr("businessimpactmodulation", blk, "missing businessimpactmodulation_name")
+		return
+	}
+	if _, dup := b.cfg.BIMods[name]; dup {
+		b.addErr("businessimpactmodulation:"+name, blk, fmt.Sprintf("duplicate businessimpactmodulation %q", name))
+		return
+	}
+	rawBI := getStr(blk, "business_impact")
+	if rawBI == "" {
+		b.addErr("businessimpactmodulation:"+name, blk, "missing business_impact")
+		return
+	}
+	biVal, err := strconv.Atoi(rawBI)
+	if err != nil || biVal < int(domain.ImpactMinimal) || biVal > int(domain.ImpactCritical) {
+		b.addErr("businessimpactmodulation:"+name, blk, fmt.Sprintf("business_impact %q must be an integer between 0 and 5", rawBI))
+		return
+	}
+	b.cfg.BIMods[name] = domain.BusinessImpactModulation{
+		Name:             name,
+		BusinessImpact:   domain.BusinessImpact(biVal),
+		ModulationPeriod: getStr(blk, "modulation_period"),
+	}
+}
+
+func (b *objectBuilder) buildMacroModulation(blk *RawBlock) {
+	name := getStr(blk, "macromodulation_name")
+	if name == "" {
+		b.addErr("macromodulation", blk, "missing macromodulation_name")
+		return
+	}
+	if _, dup := b.cfg.MacroMods[name]; dup {
+		b.addErr("macromodulation:"+name, blk, fmt.Sprintf("duplicate macromodulation %q", name))
+		return
+	}
+	macros := getCustomVars(blk)
+	if macros == nil {
+		macros = make(map[string]string)
+	}
+	b.cfg.MacroMods[name] = domain.MacroModulation{
+		Name:             name,
+		ModulationPeriod: getStr(blk, "modulation_period"),
+		Macros:           macros,
+	}
+}
+
+func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
+	name := getStr(blk, "discoveryrule_name")
+	if name == "" {
+		b.addErr("discoveryrule", blk, "missing discoveryrule_name")
+		return
+	}
+	if b.seenDiscoveryRules[name] {
+		b.addErr("discoveryrule:"+name, blk, fmt.Sprintf("duplicate discoveryrule %q", name))
+		return
+	}
+	var ports []int
+	if rawPorts := getStr(blk, "matches_ports"); rawPorts != "" {
+		parsedPorts, err := parseIntList(rawPorts)
+		if err != nil {
+			b.addErr("discoveryrule:"+name, blk, fmt.Sprintf("invalid matches_ports %q: %v", rawPorts, err))
+			return
+		}
+		for _, p := range parsedPorts {
+			if p < 1 || p > 65535 {
+				b.addErr("discoveryrule:"+name, blk, fmt.Sprintf("port %d out of valid range 1..65535", p))
+				return
+			}
+		}
+		ports = parsedPorts
+	}
+	b.seenDiscoveryRules[name] = true
+	b.cfg.DiscoveryRules = append(b.cfg.DiscoveryRules, domain.DiscoveryRule{
+		Name:          name,
+		MatchesPorts:  ports,
+		MatchesBanner: getStr(blk, "matches_banner"),
+		HostTemplate:  getStr(blk, "host_template"),
+		AddHostGroups: getList(blk, "add_host_groups"),
+		AddServices:   getList(blk, "add_services"),
+		Realm:         getStr(blk, "realm"),
+	})
+}
+
+// selectDefaultRealm deterministically chooses the default realm, creating "All"
+// if none is marked default=1, and reporting an error when multiple realms claim default=1.
+func (b *objectBuilder) selectDefaultRealm() {
+	realmNames := make([]string, 0, len(b.cfg.Realms))
+	for rn := range b.cfg.Realms {
+		realmNames = append(realmNames, rn)
+	}
+	sort.Strings(realmNames)
+	var defaultRealms []string
+	for _, rn := range realmNames {
+		if b.cfg.Realms[rn].Default {
+			defaultRealms = append(defaultRealms, rn)
+		}
+	}
+	defaultRealm := "All"
+	switch len(defaultRealms) {
+	case 0:
+		if _, ok := b.cfg.Realms[defaultRealm]; !ok {
+			b.cfg.Realms[defaultRealm] = domain.Realm{Name: defaultRealm, Default: true}
+		}
+	case 1:
+		defaultRealm = defaultRealms[0]
+	default:
+		defaultRealm = defaultRealms[0]
+		b.issues = append(b.issues, ValidationIssue{
+			Severity: "error",
+			Object:   "realms",
+			Message:  fmt.Sprintf("multiple realms marked default=1: %s", strings.Join(defaultRealms, ", ")),
+		})
+	}
+	b.cfg.DefaultRealm = defaultRealm
+}
+
+// buildHosts runs Pass 2: constructs hosts, expands HostGroup and ContactGroup
+// memberships bidirectionally in deterministic order, and resolves inherited host realms.
+func (b *objectBuilder) buildHosts() {
+	if _, ok := b.cfg.TimePeriod["24x7"]; ok {
+		b.defaultTP = "24x7"
+	}
+
+	// Pre-populate O(1) dedupe sets for HostGroup/Host.HostGroups to avoid O(H^2) rebuilds.
+	hgMemberSets := make(map[string]map[string]struct{}, len(b.cfg.HostGrp)+8)
+	for hgName, g := range b.cfg.HostGrp {
+		set := make(map[string]struct{}, len(g.Members)+8)
+		for _, m := range g.Members {
+			set[m] = struct{}{}
+		}
+		hgMemberSets[hgName] = set
+	}
+	hostGroupSets := make(map[string]map[string]struct{}, len(b.hostBlocks))
+
+	for _, blk := range b.hostBlocks {
+		b.buildHost(blk, hgMemberSets, hostGroupSets)
+	}
+
+	b.linkHostGroupMembers(hostGroupSets)
+	b.linkContactGroupMembers()
+
+	// Inherit host realms from parents in O(H + E) via deterministic multi-source BFS.
+	resolveHostRealms(b.cfg)
+}
+
+func (b *objectBuilder) buildHost(
+	blk *RawBlock,
+	hgMemberSets map[string]map[string]struct{},
+	hostGroupSets map[string]map[string]struct{},
+) {
+	name := getStr(blk, "host_name")
+	if name == "" {
+		b.addErr("host", blk, "missing host_name")
+		return
+	}
+	if _, dup := b.cfg.Hosts[name]; dup {
+		b.addErr("host:"+name, blk, fmt.Sprintf("duplicate host %q", name))
+		return
+	}
+	hostObj := "host:" + name
+	hostErr := func(msg string) { b.addErr(hostObj, blk, msg) }
+	eventHandler := getStr(blk, "event_handler")
+	biVal := parseIntDirAny(blk, []string{"business_impact", "criticity"}, int(domain.ImpactMedium), hostErr)
+	h := domain.Host{
+		Name:                 name,
+		Alias:                defaultStr(getStr(blk, "alias"), name),
+		Address:              defaultStr(getStr(blk, "address"), name),
+		Parents:              getList(blk, "parents"),
+		HostGroups:           mergeUniqueLists(getList(blk, "hostgroups"), getList(blk, "hostgroup_name")),
+		CheckCommand:         getStr(blk, "check_command"),
+		CheckPeriod:          defaultStr(getStr(blk, "check_period"), b.defaultTP),
+		CheckInterval:        parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 60*time.Second, b.intervalUnit, hostErr),
+		RetryInterval:        parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, hostErr),
+		MaxCheckAttempts:     parseIntDir(blk, "max_check_attempts", 3, hostErr),
+		CheckTimeout:         parseDurationSecDir(blk, "check_timeout", 10*time.Second, hostErr),
+		ActiveChecksEnabled:  getBool(blk, "active_checks_enabled", true),
+		PassiveChecksEnabled: getBool(blk, "passive_checks_enabled", true),
+		NotificationsEnabled: getBool(blk, "notifications_enabled", true),
+		NotificationInterval: parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, hostErr),
+		NotificationPeriod:   defaultStr(getStr(blk, "notification_period"), b.defaultTP),
+		NotificationOptions:  defaultSlice(getList(blk, "notification_options"), []string{"d", "u", "r"}),
+		FirstNotifDelay:      parseDurationDirAny(blk, []string{"first_notification_delay"}, 0, b.intervalUnit, hostErr),
+		Contacts:             getList(blk, "contacts"),
+		ContactGroups:        mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
+		FlapDetectionEnabled: getBool(blk, "flap_detection_enabled", true),
+		LowFlapThreshold:     parseFloatDir(blk, "low_flap_threshold", 5, hostErr),
+		HighFlapThreshold:    parseFloatDir(blk, "high_flap_threshold", 20, hostErr),
+		BusinessImpact:       domain.BusinessImpact(biVal).Clamp(),
+		Realm:                getStr(blk, "realm"),
+		EventHandler:         eventHandler,
+		EventHandlerEnabled:  getBool(blk, "event_handler_enabled", eventHandler != ""),
+		CheckModulations:     getList(blk, "check_modulations"),
+		ResultModulations:    getList(blk, "result_modulations"),
+		BIModulations:        mergeUniqueLists(getList(blk, "business_impact_modulations"), getList(blk, "criticity_modulations")),
+		MacroModulations:     getList(blk, "macro_modulations"),
+		Triggers:             getList(blk, "triggers"),
+		Notes:                getStr(blk, "notes"),
+		NotesURL:             getStr(blk, "notes_url"),
+		ActionURL:            getStr(blk, "action_url"),
+		IconImage:            getStr(blk, "icon_image"),
+		IconImageAlt:         getStr(blk, "icon_image_alt"),
+		StatusMapImage:       getStr(blk, "statusmap_image"),
+		Coords2D:             getStr(blk, "2d_coords"),
+		CustomVars:           getCustomVars(blk),
+	}
+	b.cfg.Hosts[name] = h
+	if len(h.HostGroups) > 0 {
+		set := make(map[string]struct{}, len(h.HostGroups))
+		for _, hg := range h.HostGroups {
+			set[hg] = struct{}{}
+		}
+		hostGroupSets[name] = set
+	}
+	if len(blk.InheritedTemplates) > 0 {
+		tplSet := make(map[string]bool, len(blk.InheritedTemplates))
+		for tn := range blk.InheritedTemplates {
+			tplSet[tn] = true
+		}
+		b.cfg.HostInheritedTemplates[name] = tplSet
+	}
+	for _, hg := range h.HostGroups {
+		g := b.cfg.HostGrp[hg]
+		if g.Name == "" {
+			g.Name = hg
+			g.Alias = hg
+		}
+		set := hgMemberSets[hg]
+		if set == nil {
+			set = make(map[string]struct{}, 8)
+			hgMemberSets[hg] = set
+		}
+		if _, exists := set[h.Name]; !exists {
+			set[h.Name] = struct{}{}
+			g.Members = append(g.Members, h.Name)
+			b.cfg.HostGrp[hg] = g
+		}
+	}
+}
+
+// linkHostGroupMembers expands HostGroup.Members bidirectionally onto Host.HostGroups
+// in deterministic sorted HostGroup order in O(H*G) time.
+func (b *objectBuilder) linkHostGroupMembers(hostGroupSets map[string]map[string]struct{}) {
+	hgNames := make([]string, 0, len(b.cfg.HostGrp))
+	for hgName := range b.cfg.HostGrp {
+		hgNames = append(hgNames, hgName)
+	}
+	sort.Strings(hgNames)
+	for _, hgName := range hgNames {
+		hg := b.cfg.HostGrp[hgName]
+		for _, member := range hg.Members {
+			if h, ok := b.cfg.Hosts[member]; ok {
+				set := hostGroupSets[member]
+				if set == nil {
+					set = make(map[string]struct{}, 4)
+					hostGroupSets[member] = set
+				}
+				if _, exists := set[hgName]; !exists {
+					set[hgName] = struct{}{}
+					h.HostGroups = append(h.HostGroups, hgName)
+					b.cfg.Hosts[member] = h
+				}
+			}
+		}
+	}
+}
+
+// linkContactGroupMembers expands Contact.ContactGroups bidirectionally onto
+// ContactGroup.Members in deterministic sorted Contact order in O(C*CG) time.
+func (b *objectBuilder) linkContactGroupMembers() {
+	cgMemberSets := make(map[string]map[string]struct{}, len(b.cfg.ContactGrp)+4)
+	for cgName, cg := range b.cfg.ContactGrp {
+		set := make(map[string]struct{}, len(cg.Members)+4)
+		for _, m := range cg.Members {
+			set[m] = struct{}{}
+		}
+		cgMemberSets[cgName] = set
+	}
+	cNames := make([]string, 0, len(b.cfg.Contacts))
+	for cname := range b.cfg.Contacts {
+		cNames = append(cNames, cname)
+	}
+	sort.Strings(cNames)
+	for _, cname := range cNames {
+		c := b.cfg.Contacts[cname]
+		for _, cgName := range c.ContactGroups {
+			cg := b.cfg.ContactGrp[cgName]
+			if cg.Name == "" {
+				cg.Name = cgName
+				cg.Alias = cgName
+			}
+			set := cgMemberSets[cgName]
+			if set == nil {
+				set = make(map[string]struct{}, 4)
+				cgMemberSets[cgName] = set
+			}
+			if _, exists := set[cname]; !exists {
+				set[cname] = struct{}{}
+				cg.Members = append(cg.Members, cname)
+				b.cfg.ContactGrp[cgName] = cg
+			}
+		}
+	}
+}
+
+// resolveHostRealms propagates explicit host realms down the parent graph in O(H + E)
+// using a deterministic multi-source BFS.
+func resolveHostRealms(cfg *CompiledConfig) {
+	if len(cfg.Hosts) == 0 {
+		return
+	}
+	names := make([]string, 0, len(cfg.Hosts))
+	for name := range cfg.Hosts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	children := make(map[string][]string, len(cfg.Hosts))
+	queue := make([]string, 0, len(cfg.Hosts))
+	for _, name := range names {
+		h := cfg.Hosts[name]
+		if h.Realm != "" {
+			queue = append(queue, name)
+		}
+		for _, p := range h.Parents {
+			if _, ok := cfg.Hosts[p]; ok {
+				children[p] = append(children[p], name)
+			}
+		}
+	}
+
+	for head := 0; head < len(queue); head++ {
+		cur := queue[head]
+		curRealm := cfg.Hosts[cur].Realm
+		for _, childName := range children[cur] {
+			child := cfg.Hosts[childName]
+			if child.Realm != "" {
+				continue
+			}
+			child.Realm = curRealm
+			cfg.Hosts[childName] = child
+			queue = append(queue, childName)
+		}
+	}
+
+	for _, name := range names {
+		h := cfg.Hosts[name]
+		if h.Realm == "" {
+			h.Realm = cfg.DefaultRealm
+			cfg.Hosts[name] = h
+		}
+	}
+}
+
+func parseTimePeriodBlock(b *RawBlock) (domain.TimePeriod, []string, error) {
+	name := getStr(b, "timeperiod_name")
+	if name == "" {
+		return domain.TimePeriod{}, nil, fmt.Errorf("missing timeperiod_name")
+	}
+	tp := domain.TimePeriod{
+		Name:     name,
+		Alias:    defaultStr(getStr(b, "alias"), name),
+		Weekdays: make(map[time.Weekday][]domain.TimeRange),
+	}
+	var warns []string
+	for _, d := range b.Ordered {
+		lk := strings.ToLower(d.Key)
+		if lk == "timeperiod_name" || lk == "alias" || lk == "register" || lk == "name" || lk == "use" {
+			continue
+		}
+		if lk == "exclude" {
+			tp.Exclude = mergeUniqueLists(tp.Exclude, splitList(d.Value))
+			continue
+		}
+		if wd, ok := timeperiod.IsWeekdayDirective(lk); ok {
+			ranges, err := timeperiod.ParseRanges(d.Value)
+			if err != nil {
+				return domain.TimePeriod{}, nil, fmt.Errorf("%s:%d: %w", d.File, d.Line, err)
+			}
+			tp.Weekdays[wd] = ranges
+			continue
+		}
+		exc, err := timeperiod.ParseException(d.Key, d.Value)
+		if err != nil {
+			warns = append(warns, fmt.Sprintf("skipped legacy timeperiod exception %q (%v)", d.Key+" "+d.Value, err))
+			continue
+		}
+		tp.Exceptions = append(tp.Exceptions, exc)
+	}
+	return tp, warns, nil
+}
+
+func parseSatelliteBlock(b *RawBlock) (domain.SatelliteConfig, error) {
+	name := getStr(b, b.Type+"_name")
+	if name == "" {
+		return domain.SatelliteConfig{}, fmt.Errorf("missing %s_name", b.Type)
+	}
+	defaultPort := 7770
+	switch domain.DaemonRole(b.Type) {
+	case domain.RoleScheduler:
+		defaultPort = 7768
+	case domain.RolePoller:
+		defaultPort = 7771
+	case domain.RoleReactionner:
+		defaultPort = 7769
+	case domain.RoleBroker:
+		defaultPort = 7772
+	case domain.RoleReceiver:
+		defaultPort = 7773
+	}
+	port := defaultPort
+	if rawPort := getStr(b, "port"); rawPort != "" {
+		n, err := strconv.Atoi(rawPort)
+		if err != nil || n < 1 || n > 65535 {
+			return domain.SatelliteConfig{}, fmt.Errorf("invalid port %q (must be 1..65535)", rawPort)
+		}
+		port = n
+	}
+	return domain.SatelliteConfig{
+		Name:    name,
+		Role:    domain.DaemonRole(b.Type),
+		Address: defaultStr(getStr(b, "address"), "127.0.0.1"),
+		Port:    port,
+		Realm:   defaultStr(getStr(b, "realm"), "All"),
+		Spare:   getBool(b, "spare", false),
+		Modules: getList(b, "modules"),
+	}, nil
+}

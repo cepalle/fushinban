@@ -5,12 +5,21 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { PerfdataChart } from '../components/PerfdataChart';
 import { LivestatusPage } from '../pages/LivestatusPage';
-import { ApiError, api, apiRequest, clearAuth, getStoredToken, getStoredUser, saveAuth } from '../api/client';
-import { hostStateName, serviceStateName } from '../api/types';
+import {
+  ApiError,
+  api,
+  apiRequest,
+  clearSession,
+  getBearerToken,
+  getSessionUser,
+  setBearerToken,
+  setSession,
+} from '../api/client';
+import { formatGoDuration, hostStateName, serviceStateName } from '../api/types';
 
 afterEach(() => {
   vi.restoreAllMocks();
-  clearAuth();
+  clearSession();
 });
 
 describe('StateBadge & monitoring primitives', () => {
@@ -99,10 +108,13 @@ describe('LivestatusPage', () => {
 });
 
 describe('api client & error handling', () => {
-  it('attaches bearer token, parses RFC 7807 detail errors, and clears auth on 401', async () => {
-    saveAuth('tok-123', { id: 1, username: 'admin', role: 'admin', display_name: 'Admin' });
-    expect(getStoredToken()).toBe('tok-123');
-    expect(getStoredUser()?.username).toBe('admin');
+  it('sends credentials: include, supports in-memory bearer fallback without localStorage, parses RFC 7807 errors, and clears session on 401', async () => {
+    setSession({ id: 1, username: 'admin', role: 'admin', display_name: 'Admin' }, '2026-12-29T00:00:00Z');
+    setBearerToken('tok-123');
+    expect(getBearerToken()).toBe('tok-123');
+    expect(getSessionUser()?.username).toBe('admin');
+    expect(localStorage.getItem('shinken_token')).toBeNull();
+    expect(localStorage.getItem('shinken_user')).toBeNull();
 
     const unauthEvents: Event[] = [];
     const listener = (e: Event) => unauthEvents.push(e);
@@ -110,22 +122,36 @@ describe('api client & error handling', () => {
 
     const fetchMock = vi.spyOn(globalThis, 'fetch');
     fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ detail: 'token expired' }), {
-        status: 401,
-        statusText: 'Unauthorized',
-        headers: { 'Content-Type': 'application/problem+json' },
-      }),
+      new Response(
+        JSON.stringify({
+          type: 'https://shinken.dev/problems/token_expired',
+          title: 'Unauthorized',
+          status: 401,
+          detail: 'token expired',
+          code: 'token_expired',
+          request_id: 'req-401',
+        }),
+        {
+          status: 401,
+          statusText: 'Unauthorized',
+          headers: { 'Content-Type': 'application/problem+json' },
+        },
+      ),
     );
 
     await expect(apiRequest('/api/v1/hosts')).rejects.toMatchObject({
       status: 401,
       message: 'token expired',
+      code: 'token_expired',
+      requestId: 'req-401',
     });
 
-    const [calledPath, calledInit] = fetchMock.mock.calls[0];
-    expect(calledPath).toBe('/api/v1/hosts');
-    expect((calledInit?.headers as Headers).get('Authorization')).toBe('Bearer tok-123');
-    expect(getStoredToken()).toBeNull();
+    const firstCall = fetchMock.mock.calls[0];
+    expect(firstCall?.[0]).toBe('/api/v1/hosts');
+    expect(firstCall?.[1]?.credentials).toBe('include');
+    expect((firstCall?.[1]?.headers as Headers).get('Authorization')).toBe('Bearer tok-123');
+    expect(getBearerToken()).toBeNull();
+    expect(getSessionUser()).toBeNull();
     expect(unauthEvents).toHaveLength(1);
 
     window.removeEventListener('shinken:unauthorized', listener);
@@ -144,20 +170,20 @@ describe('api client & error handling', () => {
     );
     const created = await api.createUser({ username: 'ops', password: 'secret', role: 'operator', display_name: 'Ops' });
     expect(created.username).toBe('ops');
-    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/users');
-    expect(fetchMock.mock.calls[2][1]?.method).toBe('POST');
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/v1/users');
+    expect(fetchMock.mock.calls[2]?.[1]?.method).toBe('POST');
 
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ id: 2, username: 'ops', role: 'admin', display_name: 'Ops Admin' }), { status: 200 }),
     );
     await api.updateUser(2, { role: 'admin', display_name: 'Ops Admin' });
-    expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/users/2');
-    expect(fetchMock.mock.calls[3][1]?.method).toBe('PUT');
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/v1/users/2');
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('PUT');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     await api.deleteUser(2);
-    expect(fetchMock.mock.calls[4][0]).toBe('/api/v1/users/2');
-    expect(fetchMock.mock.calls[4][1]?.method).toBe('DELETE');
+    expect(fetchMock.mock.calls[4]?.[0]).toBe('/api/v1/users/2');
+    expect(fetchMock.mock.calls[4]?.[1]?.method).toBe('DELETE');
 
     fetchMock.mockResolvedValueOnce(
       new Response(
@@ -175,18 +201,18 @@ describe('api client & error handling', () => {
         { status: 200 },
       ),
     );
-    const run = await api.runDiscovery({ targets: '127.0.0.1', ports: [80, 8090] });
+    const run = await api.runDiscovery({ targets: '127.0.0.1', ports: [80, 8090], timeout_ms: 1500 });
     expect(run.id).toBe('run-1');
-    expect(fetchMock.mock.calls[5][0]).toBe('/api/v1/discovery/scan');
-    expect(fetchMock.mock.calls[5][1]?.method).toBe('POST');
+    expect(fetchMock.mock.calls[5]?.[0]).toBe('/api/v1/discovery/scan');
+    expect(fetchMock.mock.calls[5]?.[1]?.method).toBe('POST');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([run]), { status: 200 }));
     const runs = await api.listDiscoveryRuns();
     expect(runs).toHaveLength(1);
-    expect(fetchMock.mock.calls[6][0]).toBe('/api/v1/discovery/runs');
+    expect(fetchMock.mock.calls[6]?.[0]).toBe('/api/v1/discovery/runs');
 
     // Login 401 should surface error without dispatching global unauthorized event
-    saveAuth('keep-me', { id: 1, username: 'admin', role: 'admin', display_name: 'Admin' });
+    setSession({ id: 1, username: 'admin', role: 'admin', display_name: 'Admin' });
     const unauthEvents: Event[] = [];
     const listener = (e: Event) => unauthEvents.push(e);
     window.addEventListener('shinken:unauthorized', listener);
@@ -194,9 +220,14 @@ describe('api client & error handling', () => {
       new Response(JSON.stringify({ error: 'invalid credentials' }), { status: 401, statusText: 'Unauthorized' }),
     );
     await expect(api.login('admin', 'wrong')).rejects.toMatchObject({ status: 401, message: 'invalid credentials' });
-    expect(getStoredToken()).toBe('keep-me');
+    expect(getSessionUser()?.username).toBe('admin');
     expect(unauthEvents).toHaveLength(0);
     window.removeEventListener('shinken:unauthorized', listener);
+
+    expect(formatGoDuration(60_000_000_000)).toBe('1m');
+    expect(formatGoDuration(30_000_000_000)).toBe('30s');
+    expect(formatGoDuration(500_000_000)).toBe('500ms');
+    expect(formatGoDuration(undefined)).toBe('—');
   });
 
   it('supports v3 OIDC, contact downtimes, raw command, config editor/revisions, packs, and maintenance endpoints', async () => {
@@ -209,11 +240,11 @@ describe('api client & error handling', () => {
     );
     const oidc = await api.oidcConfig();
     expect(oidc.enabled).toBe(true);
-    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/auth/oidc/config');
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/v1/auth/oidc/config');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }));
     expect(await api.listContactDowntimes()).toEqual([]);
-    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/contact-downtimes');
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('/api/v1/contact-downtimes');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     await api.scheduleContactDowntime({
@@ -222,23 +253,23 @@ describe('api client & error handling', () => {
       start_time: '2026-12-28T10:00:00Z',
       end_time: '2026-12-28T12:00:00Z',
     });
-    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/commands/contact-downtime');
+    expect(fetchMock.mock.calls[2]?.[0]).toBe('/api/v1/commands/contact-downtime');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     await api.cancelContactDowntime('cdt-9');
-    expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/commands/contact-downtime/cdt-9');
-    expect(fetchMock.mock.calls[3][1]?.method).toBe('DELETE');
+    expect(fetchMock.mock.calls[3]?.[0]).toBe('/api/v1/commands/contact-downtime/cdt-9');
+    expect(fetchMock.mock.calls[3]?.[1]?.method).toBe('DELETE');
 
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ ok: true, parsed_kind: 'ADD_COMMENT' }), { status: 200 }),
     );
     const rawRes = await api.sendRawCommand('[1700000000] ADD_HOST_COMMENT;web-01;1;admin;Note');
     expect(rawRes.parsed_kind).toBe('ADD_COMMENT');
-    expect(fetchMock.mock.calls[4][0]).toBe('/api/v1/commands/raw');
+    expect(fetchMock.mock.calls[4]?.[0]).toBe('/api/v1/commands/raw');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ files: [] }), { status: 200 }));
     await api.listConfigFiles();
-    expect(fetchMock.mock.calls[5][0]).toBe('/api/v1/config/files');
+    expect(fetchMock.mock.calls[5]?.[0]).toBe('/api/v1/config/files');
 
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ path: 'hosts.cfg', content: '', sha256: 'abc', size: 0, updated_at: '' }), {
@@ -246,38 +277,38 @@ describe('api client & error handling', () => {
       }),
     );
     await api.getConfigFile('hosts.cfg');
-    expect(fetchMock.mock.calls[6][0]).toBe('/api/v1/config/file?path=hosts.cfg');
+    expect(fetchMock.mock.calls[6]?.[0]).toBe('/api/v1/config/file?path=hosts.cfg');
 
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ ok: true, path: 'hosts.cfg', sha256: 'def' }), { status: 200 }),
     );
-    await api.saveConfigFile({ path: 'hosts.cfg', content: '# ok', message: 'update' });
-    expect(fetchMock.mock.calls[7][0]).toBe('/api/v1/config/file');
-    expect(fetchMock.mock.calls[7][1]?.method).toBe('PUT');
+    await api.saveConfigFile({ path: 'hosts.cfg', content: '# ok', message: 'update', expected_sha256: 'abc' });
+    expect(fetchMock.mock.calls[7]?.[0]).toBe('/api/v1/config/file');
+    expect(fetchMock.mock.calls[7]?.[1]?.method).toBe('PUT');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
     await api.deleteConfigFile('custom.cfg');
-    expect(fetchMock.mock.calls[8][0]).toBe('/api/v1/config/file?path=custom.cfg');
-    expect(fetchMock.mock.calls[8][1]?.method).toBe('DELETE');
+    expect(fetchMock.mock.calls[8]?.[0]).toBe('/api/v1/config/file?path=custom.cfg');
+    expect(fetchMock.mock.calls[8]?.[1]?.method).toBe('DELETE');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }));
     await api.listConfigRevisions('hosts.cfg');
-    expect(fetchMock.mock.calls[9][0]).toBe('/api/v1/config/revisions?path=hosts.cfg');
+    expect(fetchMock.mock.calls[9]?.[0]).toBe('/api/v1/config/revisions?path=hosts.cfg');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, path: 'hosts.cfg' }), { status: 200 }));
     await api.rollbackConfigRevision(7);
-    expect(fetchMock.mock.calls[10][0]).toBe('/api/v1/config/revisions/7/rollback');
-    expect(fetchMock.mock.calls[10][1]?.method).toBe('POST');
+    expect(fetchMock.mock.calls[10]?.[0]).toBe('/api/v1/config/revisions/7/rollback');
+    expect(fetchMock.mock.calls[10]?.[1]?.method).toBe('POST');
 
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }));
     await api.listPacks();
-    expect(fetchMock.mock.calls[11][0]).toBe('/api/v1/packs');
+    expect(fetchMock.mock.calls[11]?.[0]).toBe('/api/v1/packs');
 
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify({ ok: true, pack: 'http', path: 'packs/pack-http.cfg' }), { status: 200 }),
     );
     await api.installPack('http');
-    expect(fetchMock.mock.calls[12][0]).toBe('/api/v1/packs/http/install');
+    expect(fetchMock.mock.calls[12]?.[0]).toBe('/api/v1/packs/http/install');
 
     fetchMock.mockResolvedValueOnce(
       new Response(
@@ -295,7 +326,7 @@ describe('api client & error handling', () => {
     );
     const stats = await api.maintenanceStats();
     expect(stats.perfdata_rows).toBe(10);
-    expect(fetchMock.mock.calls[13][0]).toBe('/api/v1/admin/maintenance/stats');
+    expect(fetchMock.mock.calls[13]?.[0]).toBe('/api/v1/admin/maintenance/stats');
 
     fetchMock.mockResolvedValueOnce(
       new Response(
@@ -313,6 +344,6 @@ describe('api client & error handling', () => {
     );
     const pruned = await api.runMaintenancePrune({ perfdata_days: 7 });
     expect(pruned.pruned_last_run).toBe(2);
-    expect(fetchMock.mock.calls[14][0]).toBe('/api/v1/admin/maintenance/prune');
+    expect(fetchMock.mock.calls[14]?.[0]).toBe('/api/v1/admin/maintenance/prune');
   });
 });

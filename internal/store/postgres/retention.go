@@ -4,8 +4,12 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -31,12 +35,145 @@ func normalizeRetentionPolicy(policy store.RetentionPolicy) store.RetentionPolic
 	return policy
 }
 
-const retentionAdvisoryLockID int64 = 776877707779
+const (
+	retentionAdvisoryLockID int64  = 776877707779
+	retentionJobName        string = "retention"
+)
 
-// RunRetentionMaintenance aggregates raw perfdata_points into perfdata_hourly
-// and prunes expired rows across time-series, history, notification, and audit tables.
-// Guarded by a PostgreSQL advisory lock so active-active Brokers and manual prune calls
-// never collide or deadlock, and uses an incremental 2h rollup watermark on steady-state runs.
+var dailyPerfdataPartitionRe = regexp.MustCompile(`^perfdata_points_(\d{8})$`)
+
+// EnsurePerfdataPartitions pre-creates daily UTC RANGE partitions on perfdata_points
+// for today through now + daysAhead. Any rows that already landed in perfdata_points_default
+// for a newly created day are transparently migrated into the new partition.
+func (s *Store) EnsurePerfdataPartitions(ctx context.Context, now time.Time, daysAhead int) error {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if daysAhead < 0 {
+		daysAhead = 0
+	}
+	baseDay := time.Date(now.UTC().Year(), now.UTC().Month(), now.UTC().Day(), 0, 0, 0, 0, time.UTC)
+
+	// Confirm perfdata_points is declaratively partitioned (relkind = 'p').
+	var relkind string
+	err := s.pool.QueryRow(ctx, `
+		SELECT c.relkind::TEXT
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = 'perfdata_points'
+	`).Scan(&relkind)
+	if err != nil {
+		return fmt.Errorf("check perfdata_points relkind: %w", err)
+	}
+	if relkind != "p" {
+		return nil
+	}
+
+	for offset := 0; offset <= daysAhead; offset++ {
+		dayStart := baseDay.AddDate(0, 0, offset)
+		dayEnd := dayStart.AddDate(0, 0, 1)
+		partName := "perfdata_points_" + dayStart.Format("20060102")
+
+		var exists bool
+		if err := s.pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_class c
+				JOIN pg_namespace n ON n.oid = c.relnamespace
+				WHERE n.nspname = current_schema() AND c.relname = $1
+			)
+		`, partName).Scan(&exists); err != nil {
+			return fmt.Errorf("check partition %s: %w", partName, err)
+		}
+		if exists {
+			continue
+		}
+
+		if err := s.createDailyPerfdataPartition(ctx, partName, dayStart, dayEnd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Store) createDailyPerfdataPartition(ctx context.Context, partName string, dayStart, dayEnd time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin create partition %s: %w", partName, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "SET LOCAL lock_timeout = '10s'"); err != nil {
+		return err
+	}
+
+	// Re-check inside tx in case another Broker created it concurrently.
+	var exists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = current_schema() AND c.relname = $1
+		)
+	`, partName).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return tx.Commit(ctx)
+	}
+
+	// If rows for this day previously fell into perfdata_points_default, move them aside
+	// before attaching the new partition so PostgreSQL default-partition validation succeeds.
+	var hasDefaultRows bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM perfdata_points_default
+			WHERE time >= $1 AND time < $2
+		)
+	`, dayStart, dayEnd).Scan(&hasDefaultRows); err != nil {
+		return fmt.Errorf("check default partition rows for %s: %w", partName, err)
+	}
+
+	if hasDefaultRows {
+		if _, err := tx.Exec(ctx, `
+			CREATE TEMP TABLE tmp_perfdata_part_move (LIKE perfdata_points) ON COMMIT DROP
+		`); err != nil {
+			return fmt.Errorf("create temp move table for %s: %w", partName, err)
+		}
+		if _, err := tx.Exec(ctx, `
+			WITH moved AS (
+				DELETE FROM perfdata_points_default
+				WHERE time >= $1 AND time < $2
+				RETURNING *
+			)
+			INSERT INTO tmp_perfdata_part_move SELECT * FROM moved
+		`, dayStart, dayEnd); err != nil {
+			return fmt.Errorf("stage default partition rows for %s: %w", partName, err)
+		}
+	}
+
+	ident := pgx.Identifier{partName}.Sanitize()
+	createSQL := fmt.Sprintf(
+		"CREATE TABLE IF NOT EXISTS %s PARTITION OF perfdata_points FOR VALUES FROM ('%s') TO ('%s')",
+		ident,
+		dayStart.UTC().Format(time.RFC3339),
+		dayEnd.UTC().Format(time.RFC3339),
+	)
+	if _, err := tx.Exec(ctx, createSQL); err != nil {
+		return fmt.Errorf("create partition %s: %w", partName, err)
+	}
+
+	if hasDefaultRows {
+		if _, err := tx.Exec(ctx, "INSERT INTO perfdata_points SELECT * FROM tmp_perfdata_part_move"); err != nil {
+			return fmt.Errorf("restore staged rows into %s: %w", partName, err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// RunRetentionMaintenance aggregates ONLY complete closed hours of perfdata_points into
+// perfdata_hourly, persists the rollup watermark in maintenance_runs, drops expired daily
+// perfdata partitions in O(1), and prunes expired rows across history, notification, audit,
+// operational, OIDC state, and outbox tables.
 func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
 	policy = normalizeRetentionPolicy(policy)
 	now := time.Now().UTC()
@@ -60,58 +197,87 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		cancel()
 	}()
 
+	// Ensure upcoming daily partitions exist ahead of ingestion.
+	if err := s.EnsurePerfdataPartitions(ctx, now, 7); err != nil {
+		return domain.RetentionStats{}, fmt.Errorf("ensure perfdata partitions: %w", err)
+	}
+
 	perfdataCutoff := now.Add(-time.Duration(policy.PerfdataDays) * 24 * time.Hour)
 	hourlyCutoff := now.Add(-time.Duration(policy.HourlyRollupDays) * 24 * time.Hour)
 	historyCutoff := now.Add(-time.Duration(policy.HistoryDays) * 24 * time.Hour)
 	notifCutoff := now.Add(-time.Duration(policy.NotificationDays) * 24 * time.Hour)
 	auditCutoff := now.Add(-time.Duration(policy.AuditDays) * 24 * time.Hour)
 
-	// Step 1: Roll up perfdata_points incrementally since last run (or hourlyCutoff on cold start).
-	// On steady-state hourly ticks this scans only the last ~2 hours instead of 50M rows over 7-90 days.
-	rollupFrom := hourlyCutoff
-	s.retMu.RLock()
-	if s.lastRunAt != nil {
-		incFrom := s.lastRunAt.Add(-2 * time.Hour)
+	currentHour := now.Truncate(time.Hour)
+	// Safe lower bound for updating existing closed hours: strictly after the partially-pruned boundary hour.
+	safeUpdateBoundary := perfdataCutoff.Truncate(time.Hour).Add(time.Hour)
+
+	// Read persisted last_rollup_hour from maintenance_runs so restarts and peer Brokers
+	// share one durable incremental watermark.
+	var lastRollupHour *time.Time
+	err = s.pool.QueryRow(ctx, `
+		SELECT last_rollup_hour FROM maintenance_runs WHERE job_name = $1
+	`, retentionJobName).Scan(&lastRollupHour)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return domain.RetentionStats{}, fmt.Errorf("read maintenance_runs watermark: %w", err)
+	}
+
+	rollupFrom := hourlyCutoff.Truncate(time.Hour)
+	if lastRollupHour != nil {
+		incFrom := lastRollupHour.UTC().Truncate(time.Hour)
 		if incFrom.After(rollupFrom) {
 			rollupFrom = incFrom
 		}
 	}
-	s.retMu.RUnlock()
 
-	rollupTag, err := s.pool.Exec(ctx, `
-		INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
-		SELECT
-			date_trunc('hour', time) AS bucket,
-			host_name,
-			service_desc,
-			metric,
-			AVG(value) AS avg_val,
-			MIN(value) AS min_val,
-			MAX(value) AS max_val,
-			COUNT(*)::INT AS samples,
-			MAX(uom) AS uom,
-			MAX(warn) AS warn,
-			MAX(crit) AS crit
-		FROM perfdata_points
-		WHERE time >= $1
-		GROUP BY date_trunc('hour', time), host_name, service_desc, metric
-		ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
-			avg_val = EXCLUDED.avg_val,
-			min_val = EXCLUDED.min_val,
-			max_val = EXCLUDED.max_val,
-			samples = EXCLUDED.samples,
-			uom = EXCLUDED.uom,
-			warn = EXCLUDED.warn,
-			crit = EXCLUDED.crit
-		WHERE perfdata_hourly.samples IS DISTINCT FROM EXCLUDED.samples
-		   OR perfdata_hourly.avg_val IS DISTINCT FROM EXCLUDED.avg_val
-	`, rollupFrom)
-	if err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("rollup perfdata_hourly: %w", err)
+	// Step 1: Roll up ONLY complete closed hours (time < currentHour) BEFORE pruning raw partitions/rows.
+	// Never overwrite already-rolled-up closed hours older than perfdataCutoff + 1h.
+	var rolledUp int64
+	if rollupFrom.Before(currentHour) {
+		rollupTag, err := s.pool.Exec(ctx, `
+			INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
+			SELECT
+				date_trunc('hour', time) AS bucket,
+				host_name,
+				service_desc,
+				metric,
+				AVG(value) AS avg_val,
+				MIN(value) AS min_val,
+				MAX(value) AS max_val,
+				COUNT(*)::INT AS samples,
+				MAX(uom) AS uom,
+				MAX(warn) AS warn,
+				MAX(crit) AS crit
+			FROM perfdata_points
+			WHERE time >= $1 AND time < $2
+			GROUP BY date_trunc('hour', time), host_name, service_desc, metric
+			ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
+				avg_val = EXCLUDED.avg_val,
+				min_val = EXCLUDED.min_val,
+				max_val = EXCLUDED.max_val,
+				samples = EXCLUDED.samples,
+				uom = EXCLUDED.uom,
+				warn = EXCLUDED.warn,
+				crit = EXCLUDED.crit
+			WHERE perfdata_hourly.bucket >= $3
+			  AND (perfdata_hourly.samples IS DISTINCT FROM EXCLUDED.samples
+			       OR perfdata_hourly.avg_val IS DISTINCT FROM EXCLUDED.avg_val)
+		`, rollupFrom, currentHour, safeUpdateBoundary)
+		if err != nil {
+			return domain.RetentionStats{}, fmt.Errorf("rollup perfdata_hourly: %w", err)
+		}
+		rolledUp = rollupTag.RowsAffected()
 	}
-	rolledUp := rollupTag.RowsAffected()
 
-	// Step 2: Prune rows older than their configured TTL cutoffs (including expired downtimes/acks).
+	// Step 2: O(1) DROP TABLE for fully-expired daily perfdata partitions.
+	var pruned int64
+	droppedRows, err := s.dropExpiredPerfdataPartitions(ctx, perfdataCutoff)
+	if err != nil {
+		return domain.RetentionStats{}, fmt.Errorf("drop expired perfdata partitions: %w", err)
+	}
+	pruned += droppedRows
+
+	// Step 3: Prune remaining expired rows in straddling partition, default partition, and other tables.
 	type pruneStep struct {
 		name   string
 		sql    string
@@ -126,9 +292,10 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		{name: "downtimes", sql: "DELETE FROM downtimes WHERE end_time < $1 AND (cancelled = TRUE OR active = FALSE)", cutoff: historyCutoff},
 		{name: "contact_downtimes", sql: "DELETE FROM contact_downtimes WHERE end_time < $1 AND (cancelled = TRUE OR active = FALSE)", cutoff: historyCutoff},
 		{name: "acknowledgements", sql: "DELETE FROM acknowledgements WHERE active = FALSE AND created_at < $1", cutoff: historyCutoff},
+		{name: "oidc_states", sql: "DELETE FROM oidc_states WHERE expires_at < $1", cutoff: now},
+		{name: "notification_outbox", sql: "DELETE FROM notification_outbox WHERE status IN ('delivered', 'dead_letter') AND updated_at < $1", cutoff: notifCutoff},
 	}
 
-	var pruned int64
 	for _, stp := range steps {
 		tag, err := s.pool.Exec(ctx, stp.sql, stp.cutoff)
 		if err != nil {
@@ -137,7 +304,25 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		pruned += tag.RowsAffected()
 	}
 
+	// Refresh planner/catalog statistics after rollup & pruning so pg_class.reltuples is immediately fresh.
+	for _, tbl := range []string{"perfdata_points", "perfdata_hourly", "state_history", "notifications", "audit_log"} {
+		_, _ = s.pool.Exec(ctx, "ANALYZE "+tbl)
+	}
+
 	runAt := time.Now().UTC()
+	if _, err := s.pool.Exec(ctx, `
+		INSERT INTO maintenance_runs (job_name, last_run_at, last_rollup_hour, pruned_last_run, rolled_up_last_run, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $2)
+		ON CONFLICT (job_name) DO UPDATE SET
+			last_run_at        = EXCLUDED.last_run_at,
+			last_rollup_hour   = GREATEST(COALESCE(maintenance_runs.last_rollup_hour, EXCLUDED.last_rollup_hour), EXCLUDED.last_rollup_hour),
+			pruned_last_run    = EXCLUDED.pruned_last_run,
+			rolled_up_last_run = EXCLUDED.rolled_up_last_run,
+			updated_at         = EXCLUDED.updated_at
+	`, retentionJobName, runAt, currentHour, pruned, rolledUp); err != nil {
+		return domain.RetentionStats{}, fmt.Errorf("persist maintenance_runs: %w", err)
+	}
+
 	s.retMu.Lock()
 	s.lastRunAt = &runAt
 	s.prunedLastRun = pruned
@@ -147,25 +332,157 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	return s.GetRetentionStats(ctx)
 }
 
-// GetRetentionStats returns current row counts across retained tables and last maintenance metadata.
+func (s *Store) dropExpiredPerfdataPartitions(ctx context.Context, perfdataCutoff time.Time) (int64, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT c.relname, c.reltuples
+		FROM pg_inherits i
+		JOIN pg_class p ON p.oid = i.inhparent
+		JOIN pg_class c ON c.oid = i.inhrelid
+		JOIN pg_namespace n ON n.oid = p.relnamespace
+		WHERE n.nspname = current_schema()
+		  AND p.relname = 'perfdata_points'
+		  AND c.relname ~ '^perfdata_points_[0-9]{8}$'
+		ORDER BY c.relname ASC
+	`)
+	if err != nil {
+		return 0, err
+	}
+	type partInfo struct {
+		name      string
+		reltuples float64
+	}
+	var candidates []partInfo
+	for rows.Next() {
+		var pi partInfo
+		if err := rows.Scan(&pi.name, &pi.reltuples); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		candidates = append(candidates, pi)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	var droppedRows int64
+	for _, pi := range candidates {
+		m := dailyPerfdataPartitionRe.FindStringSubmatch(pi.name)
+		if len(m) != 2 {
+			continue
+		}
+		dayStart, parseErr := time.Parse("20060102", m[1])
+		if parseErr != nil {
+			continue
+		}
+		dayEnd := dayStart.UTC().AddDate(0, 0, 1)
+		if dayEnd.After(perfdataCutoff) {
+			continue
+		}
+		ident := pgx.Identifier{pi.name}.Sanitize()
+		var partCount int64
+		if pi.reltuples >= 10000 {
+			partCount = int64(pi.reltuples)
+		} else {
+			_ = s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM "+ident).Scan(&partCount)
+		}
+		if _, err := s.pool.Exec(ctx, "DROP TABLE IF EXISTS "+ident); err != nil {
+			return droppedRows, fmt.Errorf("drop partition %s: %w", pi.name, err)
+		}
+		droppedRows += partCount
+	}
+	return droppedRows, nil
+}
+
+// GetRetentionStats returns instant O(1) pg_class.reltuples estimates (summed across partitions
+// for partitioned tables, with pg_stat_user_tables fallback before first ANALYZE) and reads
+// last_run_at / pruned_last_run / rolled_up_last_run from maintenance_runs so all peer Brokers
+// report consistent maintenance statistics.
 func (s *Store) GetRetentionStats(ctx context.Context) (domain.RetentionStats, error) {
 	var stats domain.RetentionStats
-	err := s.pool.QueryRow(ctx, `
+
+	rows, err := s.pool.Query(ctx, `
+		WITH targets(tbl) AS (
+			VALUES ('perfdata_points'), ('perfdata_hourly'), ('state_history'), ('notifications'), ('audit_log')
+		),
+		rels AS (
+			SELECT t.tbl, c.oid, c.relkind, c.reltuples
+			FROM targets t
+			JOIN pg_class c ON c.relname = t.tbl
+			JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = current_schema()
+		),
+		leaves AS (
+			SELECT r.tbl, r.oid, r.reltuples
+			FROM rels r
+			WHERE r.relkind <> 'p'
+			UNION ALL
+			SELECT r.tbl, child.oid, child.reltuples
+			FROM rels r
+			JOIN pg_inherits i ON i.inhparent = r.oid
+			JOIN pg_class child ON child.oid = i.inhrelid
+			WHERE r.relkind = 'p'
+		)
 		SELECT
-			(SELECT COUNT(*) FROM perfdata_points),
-			(SELECT COUNT(*) FROM perfdata_hourly),
-			(SELECT COUNT(*) FROM state_history),
-			(SELECT COUNT(*) FROM notifications),
-			(SELECT COUNT(*) FROM audit_log)
-	`).Scan(
-		&stats.PerfdataRows,
-		&stats.HourlyRollupRows,
-		&stats.HistoryRows,
-		&stats.NotificationRows,
-		&stats.AuditRows,
-	)
+			l.tbl,
+			COALESCE(SUM(
+				CASE
+					WHEN l.reltuples >= 0 THEN l.reltuples::BIGINT
+					ELSE GREATEST(COALESCE(st.n_live_tup, 0), 0)
+				END
+			), 0)::BIGINT
+		FROM leaves l
+		LEFT JOIN pg_stat_user_tables st ON st.relid = l.oid
+		GROUP BY l.tbl
+	`)
 	if err != nil {
 		return stats, fmt.Errorf("query retention stats: %w", err)
+	}
+	for rows.Next() {
+		var tbl string
+		var cnt int64
+		if scanErr := rows.Scan(&tbl, &cnt); scanErr != nil {
+			rows.Close()
+			return stats, scanErr
+		}
+		switch tbl {
+		case "perfdata_points":
+			stats.PerfdataRows = cnt
+		case "perfdata_hourly":
+			stats.HourlyRollupRows = cnt
+		case "state_history":
+			stats.HistoryRows = cnt
+		case "notifications":
+			stats.NotificationRows = cnt
+		case "audit_log":
+			stats.AuditRows = cnt
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return stats, err
+	}
+	rows.Close()
+
+	var (
+		lastRun  time.Time
+		pruned   int64
+		rolledUp int64
+	)
+	err = s.pool.QueryRow(ctx, `
+		SELECT last_run_at, pruned_last_run, rolled_up_last_run
+		FROM maintenance_runs
+		WHERE job_name = $1
+	`, retentionJobName).Scan(&lastRun, &pruned, &rolledUp)
+	if err == nil {
+		t := lastRun.UTC()
+		stats.LastRunAt = &t
+		stats.PrunedLastRun = pruned
+		stats.RolledUpLastRun = rolledUp
+		return stats, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return stats, fmt.Errorf("query maintenance_runs: %w", err)
 	}
 
 	s.retMu.RLock()

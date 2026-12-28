@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React, { useState } from 'react';
+import type React from 'react';
+import { useId, useRef, useState } from 'react';
+import { useMutation } from '@tanstack/react-query';
 import { X } from 'lucide-react';
 import type { ObjectType } from '../api/types';
 import { api } from '../api/client';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 export type ModalKind = 'ack' | 'downtime' | 'comment' | 'passive' | null;
 
@@ -16,7 +19,16 @@ interface Props {
   onSuccess: () => void;
 }
 
-export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serviceDesc, onClose, onSuccess }) => {
+export const CommandModal: React.FC<Props> = ({
+  kind,
+  objectType,
+  hostName,
+  serviceDesc,
+  onClose,
+  onSuccess,
+}) => {
+  const titleId = useId();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   const [comment, setComment] = useState('');
   const [sticky, setSticky] = useState(true);
   const [persistent, setPersistent] = useState(false);
@@ -25,48 +37,64 @@ export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serv
   const [exitCode, setExitCode] = useState(0);
   const [output, setOutput] = useState('OK - manual passive result');
   const [perfRaw, setPerfRaw] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState('');
+
+  useFocusTrap(dialogRef, Boolean(kind), onClose);
+
+  const mutation = useMutation({
+    mutationFn: async () => {
+      if (kind === 'ack') {
+        return api.acknowledge({
+          object_type: objectType,
+          host_name: hostName,
+          service_desc: serviceDesc,
+          comment: comment || 'Acknowledged via NOC console',
+          sticky,
+          persistent,
+          notify,
+        });
+      }
+      if (kind === 'downtime') {
+        const start = new Date();
+        const end = new Date(start.getTime() + hours * 3600 * 1000);
+        return api.scheduleDowntime({
+          object_type: objectType,
+          host_name: hostName,
+          service_desc: serviceDesc,
+          comment: comment || 'Scheduled maintenance',
+          start_time: start.toISOString(),
+          end_time: end.toISOString(),
+        });
+      }
+      if (kind === 'comment') {
+        return api.addComment({
+          object_type: objectType,
+          host_name: hostName,
+          service_desc: serviceDesc,
+          content: comment,
+          persistent,
+        });
+      }
+      return api.submitPassive({
+        host_name: hostName,
+        service_desc: serviceDesc,
+        exit_code: exitCode,
+        output,
+        perfdata_raw: perfRaw || undefined,
+      });
+    },
+    onSuccess: () => {
+      onSuccess();
+      onClose();
+    },
+  });
 
   if (!kind) return null;
 
   const target = serviceDesc ? `${hostName} / ${serviceDesc}` : hostName;
 
-  const submit = async (e: React.FormEvent) => {
+  const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    setBusy(true);
-    setErr('');
-    try {
-      if (kind === 'ack') {
-        await api.acknowledge({
-          object_type: objectType, host_name: hostName, service_desc: serviceDesc,
-          comment: comment || 'Acknowledged via NOC console', sticky, persistent, notify,
-        });
-      } else if (kind === 'downtime') {
-        const start = new Date();
-        const end = new Date(start.getTime() + hours * 3600 * 1000);
-        await api.scheduleDowntime({
-          object_type: objectType, host_name: hostName, service_desc: serviceDesc,
-          comment: comment || 'Scheduled maintenance', start_time: start.toISOString(), end_time: end.toISOString(),
-        });
-      } else if (kind === 'comment') {
-        await api.addComment({
-          object_type: objectType, host_name: hostName, service_desc: serviceDesc,
-          content: comment, persistent,
-        });
-      } else if (kind === 'passive') {
-        await api.submitPassive({
-          host_name: hostName, service_desc: serviceDesc,
-          exit_code: exitCode, output, perfdata_raw: perfRaw || undefined,
-        });
-      }
-      onSuccess();
-      onClose();
-    } catch (error) {
-      setErr(error instanceof Error ? error.message : 'Command failed');
-    } finally {
-      setBusy(false);
-    }
+    mutation.mutate();
   };
 
   const titles: Record<NonNullable<ModalKind>, string> = {
@@ -76,15 +104,37 @@ export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serv
     passive: 'Submit Passive Check Result',
   };
 
+  const errMsg =
+    mutation.error instanceof Error
+      ? mutation.error.message
+      : mutation.error
+        ? 'Command failed'
+        : '';
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl text-slate-100">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+    >
+      <div
+        ref={dialogRef}
+        className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl text-slate-100"
+      >
         <div className="mb-4 flex items-center justify-between">
           <div>
-            <h3 className="text-base font-semibold">{titles[kind]}</h3>
+            <h3 id={titleId} className="text-base font-semibold">
+              {titles[kind]}
+            </h3>
             <p className="text-xs font-mono text-slate-400">{target}</p>
           </div>
-          <button onClick={onClose} className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close modal"
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -92,15 +142,18 @@ export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serv
         <form onSubmit={submit} className="space-y-4">
           {kind === 'downtime' && (
             <div className="space-y-2">
-              <label className="text-xs font-medium text-slate-300">Duration</label>
-              <div className="flex gap-2">
+              <span className="block text-xs font-medium text-slate-300">Duration</span>
+              <div className="flex gap-2" role="group" aria-label="Downtime duration">
                 {[0.5, 2, 6, 24].map((h) => (
                   <button
                     key={h}
                     type="button"
+                    aria-pressed={hours === h}
                     onClick={() => setHours(h)}
                     className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                      hours === h ? 'border-sky-500 bg-sky-500/20 text-sky-300' : 'border-slate-700 bg-slate-800 text-slate-300'
+                      hours === h
+                        ? 'border-sky-500 bg-sky-500/20 text-sky-300'
+                        : 'border-slate-700 bg-slate-800 text-slate-300'
                     }`}
                   >
                     {h < 1 ? '30m' : `${h}h`}
@@ -113,8 +166,11 @@ export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serv
           {kind === 'passive' ? (
             <>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Exit State</label>
+                <label htmlFor="cmd-exit-state" className="mb-1 block text-xs font-medium text-slate-300">
+                  Exit State
+                </label>
                 <select
+                  id="cmd-exit-state"
                   value={exitCode}
                   onChange={(e) => setExitCode(Number(e.target.value))}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
@@ -126,8 +182,11 @@ export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serv
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Output</label>
+                <label htmlFor="cmd-passive-output" className="mb-1 block text-xs font-medium text-slate-300">
+                  Output
+                </label>
                 <input
+                  id="cmd-passive-output"
                   value={output}
                   onChange={(e) => setOutput(e.target.value)}
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
@@ -135,8 +194,11 @@ export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serv
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-slate-300">Perfdata (optional)</label>
+                <label htmlFor="cmd-passive-perf" className="mb-1 block text-xs font-medium text-slate-300">
+                  Perfdata (optional)
+                </label>
                 <input
+                  id="cmd-passive-perf"
                   value={perfRaw}
                   onChange={(e) => setPerfRaw(e.target.value)}
                   placeholder="latency=12.4ms;100;200;0"
@@ -146,10 +208,11 @@ export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serv
             </>
           ) : (
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-300">
+              <label htmlFor="cmd-note" className="mb-1 block text-xs font-medium text-slate-300">
                 {kind === 'comment' ? 'Comment' : 'Note'}
               </label>
               <textarea
+                id="cmd-note"
                 rows={3}
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
@@ -162,26 +225,67 @@ export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serv
 
           {kind === 'ack' && (
             <div className="flex flex-wrap gap-4 text-xs text-slate-300">
-              <label className="flex items-center gap-1.5"><input type="checkbox" checked={sticky} onChange={(e) => setSticky(e.target.checked)} /> Sticky</label>
-              <label className="flex items-center gap-1.5"><input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} /> Persistent</label>
-              <label className="flex items-center gap-1.5"><input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} /> Notify contacts</label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={sticky}
+                  onChange={(e) => setSticky(e.target.checked)}
+                />{' '}
+                Sticky
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={persistent}
+                  onChange={(e) => setPersistent(e.target.checked)}
+                />{' '}
+                Persistent
+              </label>
+              <label className="flex items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  checked={notify}
+                  onChange={(e) => setNotify(e.target.checked)}
+                />{' '}
+                Notify contacts
+              </label>
             </div>
           )}
 
           {kind === 'comment' && (
             <label className="flex items-center gap-1.5 text-xs text-slate-300">
-              <input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} /> Persistent
+              <input
+                type="checkbox"
+                checked={persistent}
+                onChange={(e) => setPersistent(e.target.checked)}
+              />{' '}
+              Persistent
             </label>
           )}
 
-          {err && <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">{err}</div>}
+          {errMsg && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+            >
+              {errMsg}
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
-            <button type="button" onClick={onClose} className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800"
+            >
               Cancel
             </button>
-            <button type="submit" disabled={busy} className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50">
-              {busy ? 'Sending…' : 'Submit'}
+            <button
+              type="submit"
+              disabled={mutation.isPending}
+              className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            >
+              {mutation.isPending ? 'Sending…' : 'Submit'}
             </button>
           </div>
         </form>

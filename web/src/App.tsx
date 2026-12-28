@@ -1,27 +1,51 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import React, { useEffect, useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { getStoredToken, getStoredUser } from './api/client';
+import { api, clearSession, getSessionUser, setSession } from './api/client';
 import { useLiveStream } from './api/sse';
 import type { AuthUser } from './api/types';
 import { Layout } from './components/Layout';
-import { LoginPage } from './pages/LoginPage';
-import { TacticalOverviewPage } from './pages/TacticalOverviewPage';
-import { ProblemsPage } from './pages/ProblemsPage';
-import { HostsPage } from './pages/HostsPage';
-import { HostDetailPage } from './pages/HostDetailPage';
-import { ServicesPage } from './pages/ServicesPage';
-import { ServiceDetailPage } from './pages/ServiceDetailPage';
-import { TopologyPage } from './pages/TopologyPage';
-import { HistoryPage } from './pages/HistoryPage';
-import { ConfigPage } from './pages/ConfigPage';
-import { LivestatusPage } from './pages/LivestatusPage';
-import { DiscoveryPage } from './pages/DiscoveryPage';
-import { PacksPage } from './pages/PacksPage';
-import { OperationsPage } from './pages/OperationsPage';
-import { UsersPage } from './pages/UsersPage';
+import { ErrorBoundary } from './components/ErrorBoundary';
+
+const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })));
+const TacticalOverviewPage = lazy(() =>
+  import('./pages/TacticalOverviewPage').then((m) => ({ default: m.TacticalOverviewPage })),
+);
+const ProblemsPage = lazy(() =>
+  import('./pages/ProblemsPage').then((m) => ({ default: m.ProblemsPage })),
+);
+const HostsPage = lazy(() => import('./pages/HostsPage').then((m) => ({ default: m.HostsPage })));
+const HostDetailPage = lazy(() =>
+  import('./pages/HostDetailPage').then((m) => ({ default: m.HostDetailPage })),
+);
+const ServicesPage = lazy(() =>
+  import('./pages/ServicesPage').then((m) => ({ default: m.ServicesPage })),
+);
+const ServiceDetailPage = lazy(() =>
+  import('./pages/ServiceDetailPage').then((m) => ({ default: m.ServiceDetailPage })),
+);
+const TopologyPage = lazy(() =>
+  import('./pages/TopologyPage').then((m) => ({ default: m.TopologyPage })),
+);
+const HistoryPage = lazy(() =>
+  import('./pages/HistoryPage').then((m) => ({ default: m.HistoryPage })),
+);
+const ConfigPage = lazy(() =>
+  import('./pages/ConfigPage').then((m) => ({ default: m.ConfigPage })),
+);
+const LivestatusPage = lazy(() =>
+  import('./pages/LivestatusPage').then((m) => ({ default: m.LivestatusPage })),
+);
+const DiscoveryPage = lazy(() =>
+  import('./pages/DiscoveryPage').then((m) => ({ default: m.DiscoveryPage })),
+);
+const PacksPage = lazy(() => import('./pages/PacksPage').then((m) => ({ default: m.PacksPage })));
+const OperationsPage = lazy(() =>
+  import('./pages/OperationsPage').then((m) => ({ default: m.OperationsPage })),
+);
+const UsersPage = lazy(() => import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -32,25 +56,143 @@ const queryClient = new QueryClient({
   },
 });
 
-const AppShell: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, onLogout }) => {
-  const { status, events } = useLiveStream(true);
+const RouteLoadingFallback: React.FC = () => (
+  <div className="py-16 text-center text-sm text-slate-400" role="status">
+    Loading view…
+  </div>
+);
+
+const RouteGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const location = useLocation();
+  return (
+    <ErrorBoundary resetKey={location.pathname}>
+      <Suspense fallback={<RouteLoadingFallback />}>{children}</Suspense>
+    </ErrorBoundary>
+  );
+};
+
+const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
+  user,
+  onLogout,
+}) => {
+  // Starts external SSE store without holding React state here (zero full-tree re-renders).
+  useLiveStream(true);
+
   return (
     <Routes>
-      <Route element={<Layout user={user} streamStatus={status} events={events} onLogout={onLogout} />}>
-        <Route index element={<TacticalOverviewPage events={events} />} />
-        <Route path="problems" element={<ProblemsPage user={user} />} />
-        <Route path="hosts" element={<HostsPage />} />
-        <Route path="hosts/:name" element={<HostDetailPage user={user} />} />
-        <Route path="services" element={<ServicesPage />} />
-        <Route path="services/:host/:service" element={<ServiceDetailPage user={user} />} />
-        <Route path="topology" element={<TopologyPage />} />
-        <Route path="history" element={<HistoryPage />} />
-        <Route path="config" element={<ConfigPage user={user} />} />
-        <Route path="packs" element={<PacksPage user={user} />} />
-        <Route path="operations" element={<OperationsPage user={user} />} />
-        <Route path="discovery" element={<DiscoveryPage user={user} />} />
-        <Route path="livestatus" element={<LivestatusPage />} />
-        <Route path="users" element={<UsersPage user={user} />} />
+      <Route element={<Layout user={user} onLogout={onLogout} />}>
+        <Route
+          index
+          element={
+            <RouteGuard>
+              <TacticalOverviewPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="problems"
+          element={
+            <RouteGuard>
+              <ProblemsPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="hosts"
+          element={
+            <RouteGuard>
+              <HostsPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="hosts/:name"
+          element={
+            <RouteGuard>
+              <HostDetailPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="services"
+          element={
+            <RouteGuard>
+              <ServicesPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="services/:host/:service"
+          element={
+            <RouteGuard>
+              <ServiceDetailPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="topology"
+          element={
+            <RouteGuard>
+              <TopologyPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="history"
+          element={
+            <RouteGuard>
+              <HistoryPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="config"
+          element={
+            <RouteGuard>
+              <ConfigPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="packs"
+          element={
+            <RouteGuard>
+              <PacksPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="operations"
+          element={
+            <RouteGuard>
+              <OperationsPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="discovery"
+          element={
+            <RouteGuard>
+              <DiscoveryPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="livestatus"
+          element={
+            <RouteGuard>
+              <LivestatusPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="users"
+          element={
+            <RouteGuard>
+              <UsersPage user={user} />
+            </RouteGuard>
+          }
+        />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>
@@ -58,25 +200,86 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, on
 };
 
 export const App: React.FC = () => {
-  const [user, setUser] = useState<AuthUser | null>(() => (getStoredToken() ? getStoredUser() : null));
+  const [user, setUser] = useState<AuthUser | null>(() => getSessionUser());
+  const [checkingSession, setCheckingSession] = useState<boolean>(() => getSessionUser() === null);
 
   useEffect(() => {
-    const onUnauth = () => setUser(null);
+    let cancelled = false;
+    // Restore HttpOnly cookie session cleanly via GET /api/v1/auth/me on boot/reload.
+    void api
+      .me()
+      .then((me) => {
+        if (cancelled) return;
+        setSession(me);
+        setUser(me);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        clearSession();
+        setUser(null);
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setCheckingSession(false);
+        }
+      });
+
+    const onUnauth = () => {
+      clearSession();
+      queryClient.clear();
+      setUser(null);
+    };
     window.addEventListener('shinken:unauthorized', onUnauth);
-    return () => window.removeEventListener('shinken:unauthorized', onUnauth);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('shinken:unauthorized', onUnauth);
+    };
+  }, []);
+
+  const handleLogin = useCallback((loggedInUser: AuthUser) => {
+    setUser(loggedInUser);
+    setCheckingSession(false);
+  }, []);
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.logout();
+    } catch {
+      // Clear local session state even if network request fails.
+    }
+    clearSession();
+    queryClient.clear();
+    setUser(null);
   }, []);
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <Routes>
-          <Route path="/login" element={<LoginPage onLogin={setUser} />} />
-          <Route
-            path="/*"
-            element={user ? <AppShell user={user} onLogout={() => setUser(null)} /> : <Navigate to="/login" replace />}
-          />
-        </Routes>
-      </BrowserRouter>
-    </QueryClientProvider>
+    <ErrorBoundary title="Shinken-Go Console Error">
+      <QueryClientProvider client={queryClient}>
+        <BrowserRouter>
+          <Suspense fallback={<RouteLoadingFallback />}>
+            <Routes>
+              <Route
+                path="/login"
+                element={user ? <Navigate to="/" replace /> : <LoginPage onLogin={handleLogin} />}
+              />
+              <Route
+                path="/*"
+                element={
+                  checkingSession ? (
+                    <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">
+                      Restoring session…
+                    </div>
+                  ) : user ? (
+                    <AppShell user={user} onLogout={handleLogout} />
+                  ) : (
+                    <Navigate to="/login" replace />
+                  )
+                }
+              />
+            </Routes>
+          </Suspense>
+        </BrowserRouter>
+      </QueryClientProvider>
+    </ErrorBoundary>
   );
 };

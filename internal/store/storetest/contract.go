@@ -1,0 +1,909 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package storetest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+// FullStore aggregates store.Store and every Wave 1 persistence contract interface.
+type FullStore interface {
+	store.Store
+	store.BrokBatchStore
+	store.LeaseStore
+	store.BrokCursorStore
+	store.FencedStateStore
+	store.PaginatedStateStore
+	store.CanonicalConfigStore
+	store.AuthSecurityStore
+	store.NotificationOutboxStore
+}
+
+// Factory creates an isolated, clean store instance for a subtest and registers any
+// cleanup via t.Cleanup.
+type Factory func(t *testing.T) FullStore
+
+// RunContractSuite executes the full behavioral parity contract suite against any
+// FullStore implementation (memory.Store, postgres.Store, etc.).
+func RunContractSuite(t *testing.T, factory Factory) {
+	t.Helper()
+
+	t.Run("AuthSecurityAndConflict", func(t *testing.T) {
+		testAuthSecurity(t, factory(t))
+	})
+	t.Run("PaginationSortUnhandledAndLikeEscape", func(t *testing.T) {
+		testPaginationSortUnhandledAndLike(t, factory(t))
+	})
+	t.Run("HistoryOffsetQueryOrderAndLimitClamp", func(t *testing.T) {
+		testHistoryParity(t, factory(t))
+	})
+	t.Run("OperationsOrderingAndAckExpiry", func(t *testing.T) {
+		testOperationsParity(t, factory(t))
+	})
+	t.Run("LeasesAndMonotonicEpoch", func(t *testing.T) {
+		testLeases(t, factory(t))
+	})
+	t.Run("CursorsFencingAndIdempotentBatch", func(t *testing.T) {
+		testCursorsFencingAndBatch(t, factory(t))
+	})
+	t.Run("CanonicalConfigOptimisticLocking", func(t *testing.T) {
+		testCanonicalConfig(t, factory(t))
+	})
+	t.Run("NotificationOutbox", func(t *testing.T) {
+		testNotificationOutbox(t, factory(t))
+	})
+	t.Run("PerfdataDownsamplingCatalogAndRetention", func(t *testing.T) {
+		testPerfdataAndRetention(t, factory(t))
+	})
+}
+
+func testAuthSecurity(t *testing.T, st FullStore) {
+	ctx := context.Background()
+
+	u, err := st.CreateUser(ctx, store.User{
+		Username:     "contract-alice",
+		PasswordHash: "hash-1",
+		Role:         "viewer",
+		DisplayName:  "Alice",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if u.AuthSource != "local" || u.TokenVersion != 1 {
+		t.Fatalf("expected auth_source=local token_version=1, got %+v", u)
+	}
+
+	// Duplicate username -> store.ErrConflict.
+	if _, err := st.CreateUser(ctx, store.User{
+		Username:     "contract-alice",
+		PasswordHash: "hash-dup",
+		Role:         "viewer",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate CreateUser expected ErrConflict, got %v", err)
+	}
+
+	ver, err := st.GetUserTokenVersion(ctx, u.ID)
+	if err != nil || ver != 1 {
+		t.Fatalf("GetUserTokenVersion initial: ver=%d err=%v", ver, err)
+	}
+
+	// Display-name-only update (same role, empty password) keeps token_version unchanged.
+	u, err = st.UpdateUser(ctx, u.ID, "viewer", "Alice Renamed", "")
+	if err != nil {
+		t.Fatalf("UpdateUser display only: %v", err)
+	}
+	if u.TokenVersion != 1 {
+		t.Fatalf("expected token_version=1 after display_name-only update, got %d", u.TokenVersion)
+	}
+
+	// Role change bumps token_version.
+	u, err = st.UpdateUser(ctx, u.ID, "operator", "Alice Op", "")
+	if err != nil {
+		t.Fatalf("UpdateUser role change: %v", err)
+	}
+	if u.TokenVersion != 2 {
+		t.Fatalf("expected token_version=2 after role change, got %d", u.TokenVersion)
+	}
+
+	// Password change bumps token_version.
+	u, err = st.UpdateUser(ctx, u.ID, "operator", "Alice Op", "hash-2")
+	if err != nil {
+		t.Fatalf("UpdateUser password change: %v", err)
+	}
+	if u.TokenVersion != 3 {
+		t.Fatalf("expected token_version=3 after password change, got %d", u.TokenVersion)
+	}
+
+	// Explicit BumpUserTokenVersion.
+	if err := st.BumpUserTokenVersion(ctx, u.ID); err != nil {
+		t.Fatalf("BumpUserTokenVersion: %v", err)
+	}
+	if ver, err := st.GetUserTokenVersion(ctx, u.ID); err != nil || ver != 4 {
+		t.Fatalf("expected token_version=4 after bump, got %d err=%v", ver, err)
+	}
+	if err := st.BumpUserTokenVersion(ctx, 99999999); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("BumpUserTokenVersion missing expected ErrNotFound, got %v", err)
+	}
+
+	// DeleteUser revokes token immediately (GetUserTokenVersion -> ErrNotFound).
+	if err := st.DeleteUser(ctx, u.ID); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	if _, err := st.GetUserTokenVersion(ctx, u.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetUserTokenVersion after DeleteUser expected ErrNotFound, got %v", err)
+	}
+
+	// OIDC user creation and lookup by immutable (issuer, subject).
+	oidcUser, err := st.CreateOIDCUser(ctx, store.User{
+		Username:     "oidc-bob",
+		PasswordHash: "!oidc-disabled!",
+		Role:         "operator",
+		DisplayName:  "Bob SSO",
+	}, "https://idp.example.com", "sub-12345")
+	if err != nil {
+		t.Fatalf("CreateOIDCUser: %v", err)
+	}
+	if oidcUser.AuthSource != "oidc" || oidcUser.OIDCIssuer != "https://idp.example.com" || oidcUser.OIDCSubject != "sub-12345" || oidcUser.TokenVersion != 1 {
+		t.Fatalf("CreateOIDCUser fields mismatch: %+v", oidcUser)
+	}
+	gotOIDC, err := st.GetUserByOIDC(ctx, "https://idp.example.com", "sub-12345")
+	if err != nil || gotOIDC.ID != oidcUser.ID {
+		t.Fatalf("GetUserByOIDC mismatch: %+v err=%v", gotOIDC, err)
+	}
+	if _, err := st.CreateOIDCUser(ctx, store.User{
+		Username:     "oidc-bob-2",
+		PasswordHash: "!oidc-disabled!",
+		Role:         "viewer",
+	}, "https://idp.example.com", "sub-12345"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate OIDC (issuer, subject) expected ErrConflict, got %v", err)
+	}
+	if _, err := st.GetUserByOIDC(ctx, "https://idp.example.com", "unknown-sub"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetUserByOIDC missing expected ErrNotFound, got %v", err)
+	}
+
+	// OIDC state single-use consume & expiry.
+	now := time.Now().UTC()
+	if err := st.SaveOIDCState(ctx, "st-valid", store.OIDCState{
+		CodeVerifier:  "ver-1",
+		Nonce:         "nonce-1",
+		CookieBinding: "bind-1",
+		ExpiresAt:     now.Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveOIDCState valid: %v", err)
+	}
+	gotState, ok, err := st.ConsumeOIDCState(ctx, "st-valid")
+	if err != nil || !ok || gotState.CodeVerifier != "ver-1" || gotState.Nonce != "nonce-1" || gotState.CookieBinding != "bind-1" {
+		t.Fatalf("ConsumeOIDCState first call mismatch: %+v ok=%v err=%v", gotState, ok, err)
+	}
+	if _, ok2, err := st.ConsumeOIDCState(ctx, "st-valid"); err != nil || ok2 {
+		t.Fatalf("ConsumeOIDCState second call must return ok=false, got ok=%v err=%v", ok2, err)
+	}
+
+	if err := st.SaveOIDCState(ctx, "st-expired", store.OIDCState{
+		CodeVerifier:  "ver-exp",
+		Nonce:         "nonce-exp",
+		CookieBinding: "bind-exp",
+		ExpiresAt:     now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveOIDCState expired: %v", err)
+	}
+	if _, okExp, err := st.ConsumeOIDCState(ctx, "st-expired"); err != nil || okExp {
+		t.Fatalf("ConsumeOIDCState expired expected ok=false, got ok=%v err=%v", okExp, err)
+	}
+}
+
+func testPaginationSortUnhandledAndLike(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	hosts := []domain.HostStatus{
+		{Name: "h-root-unhandled", Alias: "100% load", Address: "10.0.0.1", Realm: "All", State: domain.HostDown, StateType: domain.StateHard, IsProblem: true, BusinessImpact: domain.ImpactCritical, EffectiveBusinessImpact: domain.ImpactCritical, Output: `disk C:\full 100%`, UpdatedAt: now},
+		{Name: "h-root-ack", Alias: "1000 ops", Address: "10.0.0.2", Realm: "All", State: domain.HostDown, StateType: domain.StateHard, IsProblem: true, Acknowledged: true, BusinessImpact: domain.ImpactHigh, EffectiveBusinessImpact: domain.ImpactHigh, Output: "acked", UpdatedAt: now},
+		{Name: "h-root-dt", Alias: "web_01", Address: "10.0.0.3", Realm: "All", State: domain.HostUnreachable, StateType: domain.StateHard, IsProblem: true, InDowntime: true, BusinessImpact: domain.ImpactCritical, EffectiveBusinessImpact: domain.ImpactCritical, Output: "downtime", UpdatedAt: now},
+		{Name: "h-impacted", Alias: "webX01", Address: "10.0.0.4", Realm: "All", State: domain.HostUnreachable, StateType: domain.StateHard, IsProblem: false, IsImpact: true, BusinessImpact: domain.ImpactHigh, EffectiveBusinessImpact: domain.ImpactCritical, Output: "impacted child", UpdatedAt: now},
+		{Name: "h-up", Alias: "healthy", Address: "10.0.0.5", Realm: "All", State: domain.HostUp, StateType: domain.StateHard, BusinessImpact: domain.ImpactMedium, EffectiveBusinessImpact: domain.ImpactMedium, Output: "OK", UpdatedAt: now},
+	}
+	for _, h := range hosts {
+		if err := st.UpsertHostStatus(ctx, h); err != nil {
+			t.Fatalf("UpsertHostStatus %s: %v", h.Name, err)
+		}
+	}
+
+	svcs := []domain.ServiceStatus{
+		{HostName: "h-up", Description: "SVC_CRIT_UNHANDLED", Realm: "All", State: domain.ServiceCritical, StateType: domain.StateHard, IsProblem: true, BusinessImpact: domain.ImpactHigh, EffectiveBusinessImpact: domain.ImpactHigh, Output: "crit 100%", UpdatedAt: now},
+		{HostName: "h-up", Description: "SVC_WARN_HIGH", Realm: "All", State: domain.ServiceWarning, StateType: domain.StateHard, IsProblem: true, BusinessImpact: domain.ImpactHigh, EffectiveBusinessImpact: domain.ImpactHigh, Output: "warn", UpdatedAt: now},
+		{HostName: "h-up", Description: "SVC_IMPACTED", Realm: "All", State: domain.ServiceCritical, StateType: domain.StateHard, IsProblem: false, IsImpact: true, BusinessImpact: domain.ImpactHigh, EffectiveBusinessImpact: domain.ImpactHigh, Output: "impacted", UpdatedAt: now},
+		{HostName: "h-up", Description: "SVC_OK", Realm: "All", State: domain.ServiceOK, StateType: domain.StateHard, BusinessImpact: domain.ImpactLow, EffectiveBusinessImpact: domain.ImpactLow, Output: "ok", UpdatedAt: now},
+	}
+	for _, svc := range svcs {
+		if err := st.UpsertServiceStatus(ctx, svc); err != nil {
+			t.Fatalf("UpsertServiceStatus %s: %v", svc.Description, err)
+		}
+	}
+
+	// OverviewStats.StorageBackend + UnhandledProblems exact alignment!
+	ov, err := st.GetOverview(ctx)
+	if err != nil {
+		t.Fatalf("GetOverview: %v", err)
+	}
+	if ov.StorageBackend == "" {
+		t.Fatal("expected OverviewStats.StorageBackend to be populated")
+	}
+	unhandledHosts, err := st.ListHosts(ctx, store.HostFilter{Unhandled: true})
+	if err != nil {
+		t.Fatalf("ListHosts unhandled: %v", err)
+	}
+	unhandledSvcs, err := st.ListServices(ctx, store.ServiceFilter{Unhandled: true})
+	if err != nil {
+		t.Fatalf("ListServices unhandled: %v", err)
+	}
+	if len(unhandledHosts) != 1 || unhandledHosts[0].Name != "h-root-unhandled" {
+		t.Fatalf("ListHosts(Unhandled:true) mismatch: %+v", unhandledHosts)
+	}
+	if len(unhandledSvcs) != 2 {
+		t.Fatalf("ListServices(Unhandled:true) expected 2 (excluding impacted), got %d", len(unhandledSvcs))
+	}
+	if ov.UnhandledProblems != len(unhandledHosts)+len(unhandledSvcs) {
+		t.Fatalf("OverviewStats.UnhandledProblems=%d != ListHosts+ListServices unhandled=%d",
+			ov.UnhandledProblems, len(unhandledHosts)+len(unhandledSvcs))
+	}
+
+	// Pagination exact totals and slices.
+	p1, totalH, err := st.ListHostsPage(ctx, store.HostFilter{Limit: 2, Offset: 0})
+	if err != nil || totalH != 5 || len(p1) != 2 {
+		t.Fatalf("ListHostsPage p1 mismatch: len=%d total=%d err=%v", len(p1), totalH, err)
+	}
+	p2, totalH2, err := st.ListHostsPage(ctx, store.HostFilter{Limit: 2, Offset: 2})
+	if err != nil || totalH2 != 5 || len(p2) != 2 || p1[0].Name == p2[0].Name {
+		t.Fatalf("ListHostsPage p2 mismatch: p2=%+v total=%d err=%v", p2, totalH2, err)
+	}
+	pOut, totalOut, err := st.ListHostsPage(ctx, store.HostFilter{Limit: 2, Offset: 99})
+	if err != nil || totalOut != 5 || len(pOut) != 0 {
+		t.Fatalf("ListHostsPage out-of-range offset mismatch: len=%d total=%d err=%v", len(pOut), totalOut, err)
+	}
+
+	// Service sort parity: Sort=="impact" breaks ties by state DESC; Sort=="state" sorts by state DESC.
+	byImpact, totalS, err := st.ListServicesPage(ctx, store.ServiceFilter{HostName: "h-up", Sort: "impact", Limit: 10})
+	if err != nil || totalS != 4 || len(byImpact) != 4 {
+		t.Fatalf("ListServicesPage impact mismatch: len=%d total=%d err=%v", len(byImpact), totalS, err)
+	}
+	// All top 3 have ImpactHigh; CRITICAL (2) must precede WARNING (1).
+	if byImpact[0].State != domain.ServiceCritical || byImpact[2].State != domain.ServiceWarning {
+		t.Fatalf("ListServices(Sort=impact) secondary state DESC tie-breaker failed: %+v", byImpact)
+	}
+	byState, err := st.ListServices(ctx, store.ServiceFilter{HostName: "h-up", Sort: "state"})
+	if err != nil || len(byState) != 4 || byState[0].State != domain.ServiceCritical || byState[3].State != domain.ServiceOK {
+		t.Fatalf("ListServices(Sort=state) failed: %+v err=%v", byState, err)
+	}
+
+	// SQL LIKE wildcard escaping: %, _, and \ must match literally.
+	pctHosts, err := st.ListHosts(ctx, store.HostFilter{Query: "100%"})
+	if err != nil || len(pctHosts) != 1 || pctHosts[0].Name != "h-root-unhandled" {
+		t.Fatalf("LIKE escape %% failed: got %+v err=%v", pctHosts, err)
+	}
+	underHosts, err := st.ListHosts(ctx, store.HostFilter{Query: "web_01"})
+	if err != nil || len(underHosts) != 1 || underHosts[0].Name != "h-root-dt" {
+		t.Fatalf("LIKE escape _ failed: got %+v err=%v", underHosts, err)
+	}
+	bsHosts, err := st.ListHosts(ctx, store.HostFilter{Query: `C:\full`})
+	if err != nil || len(bsHosts) != 1 || bsHosts[0].Name != "h-root-unhandled" {
+		t.Fatalf("LIKE escape \\ failed: got %+v err=%v", bsHosts, err)
+	}
+}
+
+func testHistoryParity(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	base := time.Now().UTC().Truncate(time.Second)
+
+	// Insert out-of-order timestamps to verify OccurredAt DESC, ID DESC ordering.
+	entries := []domain.StateHistoryEntry{
+		{ObjectType: domain.ObjectHost, HostName: "hist-h1", State: "DOWN", StateType: domain.StateHard, Output: "oldest 100%", OccurredAt: base.Add(-3 * time.Minute)},
+		{ObjectType: domain.ObjectHost, HostName: "hist-h1", State: "UP", StateType: domain.StateHard, Output: "newest 1000", OccurredAt: base.Add(-1 * time.Minute)},
+		{ObjectType: domain.ObjectHost, HostName: "hist-h1", State: "DOWN", StateType: domain.StateSoft, Output: "middle", OccurredAt: base.Add(-2 * time.Minute)},
+	}
+	for _, e := range entries {
+		if err := st.AppendStateHistory(ctx, e); err != nil {
+			t.Fatalf("AppendStateHistory: %v", err)
+		}
+	}
+	histPage, err := st.ListStateHistory(ctx, store.HistoryFilter{HostName: "hist-h1", Limit: 1, Offset: 1})
+	if err != nil || len(histPage) != 1 || histPage[0].Output != "middle" {
+		t.Fatalf("ListStateHistory order+offset mismatch: %+v err=%v", histPage, err)
+	}
+	histPct, err := st.ListStateHistory(ctx, store.HistoryFilter{HostName: "hist-h1", Query: "100%"})
+	if err != nil || len(histPct) != 1 || histPct[0].Output != "oldest 100%" {
+		t.Fatalf("ListStateHistory LIKE escape mismatch: %+v err=%v", histPct, err)
+	}
+
+	// Notifications: ordering, offset, and Query filter.
+	notifs := []store.NotificationLogEntry{
+		{ObjectType: domain.ObjectHost, HostName: "hist-h1", NotificationType: "PROBLEM", State: "DOWN", ContactName: "alice", Output: "first alert", Success: true, OccurredAt: base.Add(-3 * time.Minute)},
+		{ObjectType: domain.ObjectHost, HostName: "hist-h1", NotificationType: "RECOVERY", State: "UP", ContactName: "bob_ops", Output: "third alert", Success: true, OccurredAt: base.Add(-1 * time.Minute)},
+		{ObjectType: domain.ObjectHost, HostName: "hist-h1", NotificationType: "PROBLEM", State: "DOWN", ContactName: "carol", Output: "second alert", Success: true, OccurredAt: base.Add(-2 * time.Minute)},
+	}
+	for _, n := range notifs {
+		if err := st.AppendNotification(ctx, n); err != nil {
+			t.Fatalf("AppendNotification: %v", err)
+		}
+	}
+	notifPage, err := st.ListNotifications(ctx, store.HistoryFilter{HostName: "hist-h1", Limit: 1, Offset: 1})
+	if err != nil || len(notifPage) != 1 || notifPage[0].ContactName != "carol" {
+		t.Fatalf("ListNotifications order+offset mismatch: %+v err=%v", notifPage, err)
+	}
+	notifQuery, err := st.ListNotifications(ctx, store.HistoryFilter{Query: "bob_ops"})
+	if err != nil || len(notifQuery) != 1 || notifQuery[0].ContactName != "bob_ops" {
+		t.Fatalf("ListNotifications Query filter mismatch: %+v err=%v", notifQuery, err)
+	}
+
+	// Audit: offset, query, and limit > 500 clamped to 500 (NOT silently reset to 100!).
+	for i := range 105 {
+		actor := "ops"
+		target := fmt.Sprintf("target-%03d", i)
+		if i == 104 {
+			actor = "sec_admin"
+		}
+		if err := st.AppendAudit(ctx, actor, "ACTION", target, json.RawMessage(`{}`)); err != nil {
+			t.Fatalf("AppendAudit %d: %v", i, err)
+		}
+	}
+	auditClamped, err := st.ListAudit(ctx, store.HistoryFilter{Limit: 600})
+	if err != nil || len(auditClamped) < 105 {
+		t.Fatalf("ListAudit Limit=600 should clamp to 500 (not reset to 100), got len=%d err=%v", len(auditClamped), err)
+	}
+	auditOffset, err := st.ListAudit(ctx, store.HistoryFilter{Limit: 2, Offset: 1})
+	if err != nil || len(auditOffset) != 2 || auditOffset[0].Target == auditClamped[0].Target {
+		t.Fatalf("ListAudit offset mismatch: %+v err=%v", auditOffset, err)
+	}
+	auditQ, err := st.ListAudit(ctx, store.HistoryFilter{Query: "sec_admin"})
+	if err != nil || len(auditQ) != 1 || auditQ[0].Actor != "sec_admin" {
+		t.Fatalf("ListAudit Query mismatch: %+v err=%v", auditQ, err)
+	}
+}
+
+func testOperationsParity(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	past := now.Add(-5 * time.Minute)
+	future := now.Add(time.Hour)
+
+	acks := []domain.Acknowledgement{
+		{ID: "ack-1-active", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", Comment: "valid", Active: true, ExpiresAt: &future, CreatedAt: now.Add(-2 * time.Minute)},
+		{ID: "ack-2-noexp", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", Comment: "perm", Active: true, ExpiresAt: nil, CreatedAt: now.Add(-1 * time.Minute)},
+		{ID: "ack-3-expired", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", Comment: "expired", Active: true, ExpiresAt: &past, CreatedAt: now},
+		{ID: "ack-4-inactive", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", Comment: "cleared", Active: false, ExpiresAt: &future, CreatedAt: now},
+	}
+	for _, a := range acks {
+		if err := st.UpsertAcknowledgement(ctx, a); err != nil {
+			t.Fatalf("UpsertAcknowledgement %s: %v", a.ID, err)
+		}
+	}
+	activeAcks, err := st.ListAcknowledgements(ctx, "op-h1", "", true)
+	if err != nil {
+		t.Fatalf("ListAcknowledgements(activeOnly=true): %v", err)
+	}
+	if len(activeAcks) != 2 || activeAcks[0].ID != "ack-2-noexp" || activeAcks[1].ID != "ack-1-active" {
+		t.Fatalf("ListAcknowledgements(activeOnly=true) expired/order mismatch: %+v", activeAcks)
+	}
+
+	// Deterministic DESC ordering on downtimes and comments.
+	for _, d := range []domain.Downtime{
+		{ID: "dt-old", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", StartTime: now.Add(-2 * time.Minute), EndTime: future, Active: true, CreatedAt: now},
+		{ID: "dt-new", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", StartTime: now.Add(-1 * time.Minute), EndTime: future, Active: true, CreatedAt: now},
+	} {
+		if err := st.UpsertDowntime(ctx, d); err != nil {
+			t.Fatalf("UpsertDowntime %s: %v", d.ID, err)
+		}
+	}
+	dts, err := st.ListDowntimes(ctx, "op-h1", "", true)
+	if err != nil || len(dts) != 2 || dts[0].ID != "dt-new" || dts[1].ID != "dt-old" {
+		t.Fatalf("ListDowntimes order mismatch: %+v err=%v", dts, err)
+	}
+
+	for _, c := range []domain.Comment{
+		{ID: "c-old", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", Content: "first", CreatedAt: now.Add(-2 * time.Minute)},
+		{ID: "c-new", ObjectType: domain.ObjectHost, HostName: "op-h1", Author: "ops", Content: "second", CreatedAt: now.Add(-1 * time.Minute)},
+	} {
+		if err := st.UpsertComment(ctx, c); err != nil {
+			t.Fatalf("UpsertComment %s: %v", c.ID, err)
+		}
+	}
+	cmts, err := st.ListComments(ctx, "op-h1", "")
+	if err != nil || len(cmts) != 2 || cmts[0].ID != "c-new" || cmts[1].ID != "c-old" {
+		t.Fatalf("ListComments order mismatch: %+v err=%v", cmts, err)
+	}
+}
+
+func testLeases(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	key := "arbiter:leader"
+
+	if _, err := st.GetLease(ctx, key); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetLease missing expected ErrNotFound, got %v", err)
+	}
+
+	// Acquire -> epoch 1.
+	l1, ok, err := st.AcquireOrRenewLease(ctx, key, "arbiter-1", 5*time.Second)
+	if err != nil || !ok || l1.Holder != "arbiter-1" || l1.Epoch != 1 {
+		t.Fatalf("initial AcquireOrRenewLease mismatch: %+v ok=%v err=%v", l1, ok, err)
+	}
+
+	// Renew by same holder -> stays epoch 1.
+	lRenew, ok, err := st.AcquireOrRenewLease(ctx, key, "arbiter-1", 5*time.Second)
+	if err != nil || !ok || lRenew.Epoch != 1 {
+		t.Fatalf("renew AcquireOrRenewLease mismatch: %+v ok=%v err=%v", lRenew, ok, err)
+	}
+
+	// Contend by another holder -> rejected, returns current holder & epoch 1.
+	lOther, ok, err := st.AcquireOrRenewLease(ctx, key, "arbiter-2", 5*time.Second)
+	if err != nil || ok || lOther.Holder != "arbiter-1" || lOther.Epoch != 1 {
+		t.Fatalf("contend AcquireOrRenewLease mismatch: %+v ok=%v err=%v", lOther, ok, err)
+	}
+
+	// Release by non-holder -> ErrLeaseNotHeld.
+	if err := st.ReleaseLease(ctx, key, "arbiter-2"); !errors.Is(err, store.ErrLeaseNotHeld) {
+		t.Fatalf("ReleaseLease by non-holder expected ErrLeaseNotHeld, got %v", err)
+	}
+
+	// Release by holder -> GetLease returns ErrNotFound, next acquire gets epoch 2!
+	if err := st.ReleaseLease(ctx, key, "arbiter-1"); err != nil {
+		t.Fatalf("ReleaseLease by holder: %v", err)
+	}
+	if _, err := st.GetLease(ctx, key); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetLease after release expected ErrNotFound, got %v", err)
+	}
+
+	// Takeover after release -> strictly monotonic epoch 2, with short TTL for expiry test.
+	l2, ok, err := st.AcquireOrRenewLease(ctx, key, "arbiter-2", 80*time.Millisecond)
+	if err != nil || !ok || l2.Holder != "arbiter-2" || l2.Epoch != 2 {
+		t.Fatalf("takeover after release mismatch: %+v ok=%v err=%v", l2, ok, err)
+	}
+
+	got, err := st.GetLease(ctx, key)
+	if err != nil || got.Holder != "arbiter-2" || got.Epoch != 2 {
+		t.Fatalf("GetLease active mismatch: %+v err=%v", got, err)
+	}
+
+	// Wait for TTL expiry -> arbiter-1 reclaims with strictly monotonic epoch 3.
+	time.Sleep(150 * time.Millisecond)
+	l3, ok, err := st.AcquireOrRenewLease(ctx, key, "arbiter-1", 5*time.Second)
+	if err != nil || !ok || l3.Holder != "arbiter-1" || l3.Epoch != 3 {
+		t.Fatalf("takeover after TTL expiry mismatch: %+v ok=%v err=%v", l3, ok, err)
+	}
+}
+
+func testCursorsFencingAndBatch(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// BrokCursor CRUD & monotonic epoch guard.
+	if _, err := st.GetBrokCursor(ctx, "sched-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetBrokCursor missing expected ErrNotFound, got %v", err)
+	}
+	if err := st.SaveBrokCursor(ctx, store.BrokCursor{SchedulerName: "sched-1", SchedulerEpoch: 2, LastSeq: 50}); err != nil {
+		t.Fatalf("SaveBrokCursor e2/s50: %v", err)
+	}
+	// Lower seq in same epoch must not regress cursor.
+	if err := st.SaveBrokCursor(ctx, store.BrokCursor{SchedulerName: "sched-1", SchedulerEpoch: 2, LastSeq: 20}); err != nil {
+		t.Fatalf("SaveBrokCursor e2/s20: %v", err)
+	}
+	cur, err := st.GetBrokCursor(ctx, "sched-1")
+	if err != nil || cur.SchedulerEpoch != 2 || cur.LastSeq != 50 {
+		t.Fatalf("GetBrokCursor regressed: %+v err=%v", cur, err)
+	}
+	// Stale epoch must fail with store.ErrStaleEpoch.
+	if err := st.SaveBrokCursor(ctx, store.BrokCursor{SchedulerName: "sched-1", SchedulerEpoch: 1, LastSeq: 999}); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("SaveBrokCursor stale epoch expected ErrStaleEpoch, got %v", err)
+	}
+
+	// SyncSchedulerStateFenced: epoch 5 writes h1 + h2, stale epoch 4 is rejected without touching h1/h2.
+	if err := st.SyncSchedulerStateFenced(ctx, "sched-fenced", 5,
+		[]domain.HostStatus{
+			{Name: "fh-1", Realm: "All", State: domain.HostUp, Output: "epoch-5", UpdatedAt: now},
+			{Name: "fh-2", Realm: "All", State: domain.HostUp, Output: "epoch-5", UpdatedAt: now},
+		},
+		[]domain.ServiceStatus{
+			{HostName: "fh-1", Description: "HTTP", Realm: "All", State: domain.ServiceOK, Output: "epoch-5", UpdatedAt: now},
+		},
+	); err != nil {
+		t.Fatalf("SyncSchedulerStateFenced epoch 5: %v", err)
+	}
+	if err := st.SyncSchedulerStateFenced(ctx, "sched-fenced", 4,
+		[]domain.HostStatus{{Name: "fh-1", Realm: "All", State: domain.HostDown, Output: "stale-epoch-4", UpdatedAt: now}},
+		nil,
+	); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("stale SyncSchedulerStateFenced expected ErrStaleEpoch, got %v", err)
+	}
+	h1, err := st.GetHost(ctx, "fh-1")
+	if err != nil || h1.Output != "epoch-5" {
+		t.Fatalf("stale sync regressed fh-1: %+v err=%v", h1, err)
+	}
+	if _, err := st.GetHost(ctx, "fh-2"); err != nil {
+		t.Fatalf("stale sync deleted fh-2: %v", err)
+	}
+
+	// ApplyBroksBatchWithCursor: transactional, causal, idempotent on replay, and seq-fenced!
+	hUpRaw, _ := json.Marshal(domain.HostStatus{Name: "bh-1", Realm: "All", State: domain.HostDown, Output: "seq-10", SchedulerName: "sched-b", UpdatedAt: now})
+	hSeq12Raw, _ := json.Marshal(domain.HostStatus{Name: "bh-1", Realm: "All", State: domain.HostUp, Output: "seq-12", SchedulerName: "sched-b", UpdatedAt: now})
+	histRaw, _ := json.Marshal(domain.StateHistoryEntry{ObjectType: domain.ObjectHost, HostName: "bh-1", State: "UP", StateType: domain.StateHard, Attempt: 1, Output: "recovered", OccurredAt: now})
+	notifRaw, _ := json.Marshal(store.NotificationLogEntry{ObjectType: domain.ObjectHost, HostName: "bh-1", NotificationType: "RECOVERY", State: "UP", ContactName: "oncall", Output: "recovered", Success: true, OccurredAt: now})
+	perfRaw, _ := json.Marshal(domain.PerfdataBatchPayload{Points: []domain.PerfdataPoint{
+		{Time: now, HostName: "bh-1", Metric: "rtt", Value: 4.2, UOM: "ms"},
+		{Time: now, HostName: "bh-1", Metric: "loss", Value: 0.0, UOM: "%"},
+	}})
+	cmtRaw, _ := json.Marshal(domain.Comment{ID: "cmt-causal", ObjectType: domain.ObjectHost, HostName: "bh-1", Author: "ops", Content: "temp", CreatedAt: now})
+	cmtDelRaw, _ := json.Marshal(map[string]string{"id": "cmt-causal"})
+
+	batch := []domain.Brok{
+		{Seq: 10, Type: domain.BrokHostStatus, Source: "sched-b", Timestamp: now, Payload: hUpRaw},
+		{Seq: 11, Type: domain.BrokStateHistory, Source: "sched-b", Timestamp: now, Payload: histRaw},
+		{Seq: 12, Type: domain.BrokHostStatus, Source: "sched-b", Timestamp: now, Payload: hSeq12Raw},
+		{Seq: 13, Type: domain.BrokNotification, Source: "sched-b", Timestamp: now, Payload: notifRaw},
+		{Seq: 14, Type: domain.BrokPerfdata, Source: "sched-b", Timestamp: now, Payload: perfRaw},
+		{Seq: 15, Type: domain.BrokComment, Source: "sched-b", Timestamp: now, Payload: cmtRaw},
+		{Seq: 16, Type: domain.BrokCommentDelete, Source: "sched-b", Timestamp: now, Payload: cmtDelRaw},
+	}
+
+	if err := st.ApplyBroksBatchWithCursor(ctx, "sched-b", 3, batch, 16); err != nil {
+		t.Fatalf("ApplyBroksBatchWithCursor first pass: %v", err)
+	}
+	// Replay EXACT same batch -> must be 100% idempotent with ZERO duplicate rows!
+	if err := st.ApplyBroksBatchWithCursor(ctx, "sched-b", 3, batch, 16); err != nil {
+		t.Fatalf("ApplyBroksBatchWithCursor replay: %v", err)
+	}
+
+	gotBH, err := st.GetHost(ctx, "bh-1")
+	if err != nil || gotBH.Output != "seq-12" || gotBH.State != domain.HostUp {
+		t.Fatalf("batch host state mismatch: %+v err=%v", gotBH, err)
+	}
+	histRows, err := st.ListStateHistory(ctx, store.HistoryFilter{HostName: "bh-1"})
+	if err != nil || len(histRows) != 1 {
+		t.Fatalf("idempotent state_history expected 1 row, got %d err=%v", len(histRows), err)
+	}
+	notifRows, err := st.ListNotifications(ctx, store.HistoryFilter{HostName: "bh-1"})
+	if err != nil || len(notifRows) != 1 {
+		t.Fatalf("idempotent notifications expected 1 row, got %d err=%v", len(notifRows), err)
+	}
+	perfPts, err := st.QueryPerfdata(ctx, store.PerfdataQuery{HostName: "bh-1", Metric: "rtt", From: now.Add(-time.Minute), To: now.Add(time.Minute)})
+	if err != nil || len(perfPts) != 1 {
+		t.Fatalf("idempotent perfdata expected 1 row, got %d err=%v", len(perfPts), err)
+	}
+	cmts, err := st.ListComments(ctx, "bh-1", "")
+	if err != nil || len(cmts) != 0 {
+		t.Fatalf("causal comment+delete expected 0 comments, got %+v err=%v", cmts, err)
+	}
+	bCur, err := st.GetBrokCursor(ctx, "sched-b")
+	if err != nil || bCur.SchedulerEpoch != 3 || bCur.LastSeq != 16 {
+		t.Fatalf("cursor mismatch after batch: %+v err=%v", bCur, err)
+	}
+
+	// Out-of-order lower brok_seq (seq=10 < 12) in same epoch MUST NOT regress bh-1!
+	if err := st.ApplyBroksBatchWithCursor(ctx, "sched-b", 3, []domain.Brok{
+		{Seq: 10, Type: domain.BrokHostStatus, Source: "sched-b", Timestamp: now, Payload: hUpRaw},
+	}, 16); err != nil {
+		t.Fatalf("out-of-order seq batch: %v", err)
+	}
+	gotBH2, _ := st.GetHost(ctx, "bh-1")
+	if gotBH2.Output != "seq-12" {
+		t.Fatalf("out-of-order seq regressed bh-1 to %q", gotBH2.Output)
+	}
+
+	// Stale epoch batch must fail with ErrStaleEpoch and NOT mutate state.
+	hStaleRaw, _ := json.Marshal(domain.HostStatus{Name: "bh-1", Realm: "All", State: domain.HostDown, Output: "stale-e2", SchedulerName: "sched-b", UpdatedAt: now})
+	if err := st.ApplyBroksBatchWithCursor(ctx, "sched-b", 2, []domain.Brok{
+		{Seq: 99, Type: domain.BrokHostStatus, Source: "sched-b", Timestamp: now, Payload: hStaleRaw},
+	}, 99); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("stale epoch batch expected ErrStaleEpoch, got %v", err)
+	}
+	gotBH3, _ := st.GetHost(ctx, "bh-1")
+	if gotBH3.Output != "seq-12" {
+		t.Fatalf("stale epoch batch regressed bh-1 to %q", gotBH3.Output)
+	}
+
+	// Transaction atomicity: bad JSON in brok #2 must roll back brok #1 and cursor!
+	hAtomRaw, _ := json.Marshal(domain.HostStatus{Name: "bh-atomic-rollback", Realm: "All", State: domain.HostUp, Output: "should-rollback", UpdatedAt: now})
+	err = st.ApplyBroksBatchWithCursor(ctx, "sched-b", 3, []domain.Brok{
+		{Seq: 20, Type: domain.BrokHostStatus, Source: "sched-b", Timestamp: now, Payload: hAtomRaw},
+		{Seq: 21, Type: domain.BrokHostStatus, Source: "sched-b", Timestamp: now, Payload: json.RawMessage(`{invalid-json`)},
+	}, 21)
+	if err == nil {
+		t.Fatal("expected error for malformed brok payload in batch")
+	}
+	if _, err := st.GetHost(ctx, "bh-atomic-rollback"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("failed batch was NOT rolled back atomically: err=%v", err)
+	}
+	bCurAfter, _ := st.GetBrokCursor(ctx, "sched-b")
+	if bCurAfter.LastSeq != 16 {
+		t.Fatalf("failed batch advanced cursor to %d (want 16)", bCurAfter.LastSeq)
+	}
+}
+
+func testCanonicalConfig(t *testing.T, st FullStore) {
+	ctx := context.Background()
+
+	// Creating with non-empty expectedSHA256 when missing -> ErrConflict.
+	if _, err := st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{
+		Path: "hosts/web.cfg", Content: "v1", UpdatedBy: "alice",
+	}, "nonexistent-sha"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("PutCanonicalConfigFile with expectedSHA on missing path expected ErrConflict, got %v", err)
+	}
+
+	// Unconditional create -> version 1 + computed SHA256.
+	v1, err := st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{
+		Path: "hosts/web.cfg", Content: "define host { host_name web-1 }\n", UpdatedBy: "alice",
+	}, "")
+	if err != nil {
+		t.Fatalf("PutCanonicalConfigFile create: %v", err)
+	}
+	if v1.Version != 1 || v1.SHA256 == "" {
+		t.Fatalf("unexpected v1 metadata: %+v", v1)
+	}
+
+	// Optimistic lock mismatch -> ErrConflict.
+	if _, err := st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{
+		Path: "hosts/web.cfg", Content: "define host { host_name web-stale }\n", UpdatedBy: "bob",
+	}, "wrong-sha"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("PutCanonicalConfigFile wrong SHA expected ErrConflict, got %v", err)
+	}
+
+	// Matching expectedSHA256 -> version 2.
+	v2, err := st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{
+		Path: "hosts/web.cfg", Content: "define host { host_name web-2 }\n", UpdatedBy: "bob",
+	}, v1.SHA256)
+	if err != nil {
+		t.Fatalf("PutCanonicalConfigFile optimistic update: %v", err)
+	}
+	if v2.Version != 2 || v2.SHA256 == v1.SHA256 || v2.UpdatedBy != "bob" {
+		t.Fatalf("unexpected v2 metadata: %+v", v2)
+	}
+
+	if _, err := st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{
+		Path: "commands/base.cfg", Content: "define command {}\n", UpdatedBy: "alice",
+	}, ""); err != nil {
+		t.Fatalf("PutCanonicalConfigFile commands: %v", err)
+	}
+
+	list, err := st.ListCanonicalConfigFiles(ctx)
+	if err != nil || len(list) != 2 || list[0].Path != "commands/base.cfg" || list[1].Path != "hosts/web.cfg" {
+		t.Fatalf("ListCanonicalConfigFiles mismatch: %+v err=%v", list, err)
+	}
+
+	got, err := st.GetCanonicalConfigFile(ctx, "hosts/web.cfg")
+	if err != nil || got.Version != 2 || got.Content != v2.Content {
+		t.Fatalf("GetCanonicalConfigFile mismatch: %+v err=%v", got, err)
+	}
+
+	if err := st.DeleteCanonicalConfigFile(ctx, "hosts/web.cfg"); err != nil {
+		t.Fatalf("DeleteCanonicalConfigFile: %v", err)
+	}
+	if err := st.DeleteCanonicalConfigFile(ctx, "hosts/web.cfg"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DeleteCanonicalConfigFile second call expected ErrNotFound, got %v", err)
+	}
+	if _, err := st.GetCanonicalConfigFile(ctx, "hosts/web.cfg"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetCanonicalConfigFile after delete expected ErrNotFound, got %v", err)
+	}
+}
+
+func testNotificationOutbox(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	req := domain.NotificationRequest{
+		ID:               "nreq-1",
+		ObjectType:       domain.ObjectHost,
+		HostName:         "db-1",
+		NotificationType: domain.NotificationProblem,
+		State:            "DOWN",
+		ContactName:      "oncall",
+		CommandName:      "notify-email",
+		CommandArgs:      []string{"/usr/bin/mail", "-s", "Alert"},
+	}
+
+	entry := store.OutboxEntry{
+		ID:             "ob-1",
+		IdempotencyKey: "sched-1:db-1:problem:1",
+		SchedulerName:  "sched-1",
+		Request:        req,
+		MaxAttempts:    2,
+		NextAttemptAt:  now.Add(-time.Second),
+	}
+	if err := st.EnqueueOutbox(ctx, entry); err != nil {
+		t.Fatalf("EnqueueOutbox: %v", err)
+	}
+	// Duplicate idempotency key must succeed idempotently without duplicating.
+	dup := entry
+	dup.ID = "ob-1-dup"
+	if err := st.EnqueueOutbox(ctx, dup); err != nil {
+		t.Fatalf("EnqueueOutbox duplicate idempotency_key: %v", err)
+	}
+
+	// Future entry should not be returned by LoadPendingOutbox yet.
+	if err := st.EnqueueOutbox(ctx, store.OutboxEntry{
+		ID:             "ob-future",
+		IdempotencyKey: "sched-1:db-1:problem:2",
+		SchedulerName:  "sched-1",
+		Request:        req,
+		MaxAttempts:    3,
+		NextAttemptAt:  now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("EnqueueOutbox future: %v", err)
+	}
+
+	pending, err := st.LoadPendingOutbox(ctx, "sched-1", 10)
+	if err != nil || len(pending) != 1 || pending[0].ID != "ob-1" {
+		t.Fatalf("LoadPendingOutbox mismatch: %+v err=%v", pending, err)
+	}
+	if !reflect.DeepEqual(pending[0].Request.CommandArgs, []string{"/usr/bin/mail", "-s", "Alert"}) {
+		t.Fatalf("outbox request CommandArgs round-trip mismatch: %+v", pending[0].Request)
+	}
+
+	// Attempt 1 fails -> still pending, attempts=1.
+	if err := st.MarkOutboxRetry(ctx, "ob-1", "smtp timeout", now.Add(-time.Second), false); err != nil {
+		t.Fatalf("MarkOutboxRetry 1: %v", err)
+	}
+	pending2, err := st.LoadPendingOutbox(ctx, "sched-1", 10)
+	if err != nil || len(pending2) != 1 || pending2[0].Attempts != 1 || pending2[0].LastError != "smtp timeout" {
+		t.Fatalf("LoadPendingOutbox after retry 1 mismatch: %+v err=%v", pending2, err)
+	}
+
+	// Attempt 2 fails -> hits max_attempts=2 -> automatically moves to dead_letter!
+	if err := st.MarkOutboxRetry(ctx, "ob-1", "smtp refused", now.Add(-time.Second), false); err != nil {
+		t.Fatalf("MarkOutboxRetry 2: %v", err)
+	}
+	pending3, err := st.LoadPendingOutbox(ctx, "sched-1", 10)
+	if err != nil || len(pending3) != 0 {
+		t.Fatalf("LoadPendingOutbox expected 0 after dead_letter, got %+v err=%v", pending3, err)
+	}
+
+	// Deliver another entry.
+	if err := st.EnqueueOutbox(ctx, store.OutboxEntry{
+		ID:             "ob-deliver",
+		IdempotencyKey: "sched-1:db-1:recovery:1",
+		SchedulerName:  "sched-1",
+		Request:        req,
+		NextAttemptAt:  now.Add(-time.Second),
+	}); err != nil {
+		t.Fatalf("EnqueueOutbox deliver: %v", err)
+	}
+	if err := st.MarkOutboxDelivered(ctx, "ob-deliver"); err != nil {
+		t.Fatalf("MarkOutboxDelivered: %v", err)
+	}
+	pending4, err := st.LoadPendingOutbox(ctx, "sched-1", 10)
+	if err != nil || len(pending4) != 0 {
+		t.Fatalf("LoadPendingOutbox expected 0 after delivered, got %+v err=%v", pending4, err)
+	}
+	if err := st.MarkOutboxDelivered(ctx, "ob-missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("MarkOutboxDelivered missing expected ErrNotFound, got %v", err)
+	}
+}
+
+func testPerfdataAndRetention(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Metric catalog + 24h raw downsampling (500 points across 24h queried with MaxPoints=50
+	//    MUST span the full 24h range including the newest hour, never silently truncating!).
+	from := now.Add(-24 * time.Hour)
+	pts := make([]domain.PerfdataPoint, 500)
+	for i := range pts {
+		ts := from.Add(time.Duration(i) * (24 * time.Hour / 500))
+		pts[i] = domain.PerfdataPoint{
+			Time:        ts,
+			HostName:    "perf-ds-host",
+			ServiceDesc: "CPU",
+			Metric:      "load",
+			Value:       float64(i),
+			UOM:         "%",
+		}
+	}
+	pts = append(pts, domain.PerfdataPoint{
+		Time: now.Add(-time.Minute), HostName: "perf-ds-host", ServiceDesc: "CPU", Metric: "idle", Value: 88.0, UOM: "%",
+	})
+	if err := st.InsertPerfdata(ctx, pts); err != nil {
+		t.Fatalf("InsertPerfdata 501 points: %v", err)
+	}
+
+	metrics, err := st.ListPerfdataMetrics(ctx, "perf-ds-host", "CPU")
+	if err != nil || !reflect.DeepEqual(metrics, []string{"idle", "load"}) {
+		t.Fatalf("ListPerfdataMetrics catalog mismatch: %+v err=%v", metrics, err)
+	}
+
+	ds, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName:    "perf-ds-host",
+		ServiceDesc: "CPU",
+		Metric:      "load",
+		From:        from,
+		To:          now,
+		MaxPoints:   50,
+	})
+	if err != nil {
+		t.Fatalf("QueryPerfdata downsampled: %v", err)
+	}
+	if len(ds) == 0 || len(ds) > 50 {
+		t.Fatalf("expected 1..50 downsampled points, got %d", len(ds))
+	}
+	// Last downsampled point MUST be near `now` (within 1 hour of `now`), proving newest 20h were NOT truncated!
+	last := ds[len(ds)-1]
+	if now.Sub(last.Time) > time.Hour {
+		t.Fatalf("QueryPerfdata truncated newest range! last.Time=%v now=%v", last.Time, now)
+	}
+	if last.Min == nil || last.Max == nil || *last.Min > last.Value || last.Value > *last.Max {
+		t.Fatalf("downsampled point min/avg/max invariant violated: val=%v min=%v max=%v", last.Value, last.Min, last.Max)
+	}
+
+	// 2. Closed-hour retention rollup & pruning of expired downtimes/contact_downtimes/acks.
+	closedHour := now.Truncate(time.Hour).Add(-48 * time.Hour)
+	openHourSample := now.Truncate(time.Hour).Add(time.Second)
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: closedHour.Add(5 * time.Minute), HostName: "ret-host", ServiceDesc: "PING", Metric: "rta", Value: 10, UOM: "ms"},
+		{Time: closedHour.Add(25 * time.Minute), HostName: "ret-host", ServiceDesc: "PING", Metric: "rta", Value: 30, UOM: "ms"},
+		{Time: openHourSample, HostName: "ret-host", ServiceDesc: "PING", Metric: "rta_open", Value: 99, UOM: "ms"},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata retention samples: %v", err)
+	}
+
+	// Insert expired operational rows older than 30d historyCutoff.
+	oldStart := now.Add(-60 * 24 * time.Hour)
+	oldEnd := now.Add(-59 * 24 * time.Hour)
+	if err := st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-prune-old", ObjectType: domain.ObjectHost, HostName: "ret-host", Author: "ops",
+		StartTime: oldStart, EndTime: oldEnd, Active: false, Cancelled: false, CreatedAt: oldStart,
+	}); err != nil {
+		t.Fatalf("UpsertDowntime old: %v", err)
+	}
+	if err := st.UpsertContactDowntime(ctx, domain.ContactDowntime{
+		ID: "cd-prune-old", ContactName: "alice", Author: "ops",
+		StartTime: oldStart, EndTime: oldEnd, Active: false, Cancelled: false, CreatedAt: oldStart,
+	}); err != nil {
+		t.Fatalf("UpsertContactDowntime old: %v", err)
+	}
+	if err := st.UpsertAcknowledgement(ctx, domain.Acknowledgement{
+		ID: "ack-prune-old", ObjectType: domain.ObjectHost, HostName: "ret-host", Author: "ops",
+		Active: false, CreatedAt: oldStart,
+	}); err != nil {
+		t.Fatalf("UpsertAcknowledgement old: %v", err)
+	}
+
+	stats, err := st.RunRetentionMaintenance(ctx, store.RetentionPolicy{
+		PerfdataDays:     1,
+		HourlyRollupDays: 30,
+		HistoryDays:      30,
+		NotificationDays: 30,
+		AuditDays:        365,
+	})
+	if err != nil {
+		t.Fatalf("RunRetentionMaintenance: %v", err)
+	}
+	if stats.LastRunAt == nil || stats.PrunedLastRun < 5 {
+		t.Fatalf("expected LastRunAt set and PrunedLastRun >= 5 (2 perf + 3 ops), got %+v", stats)
+	}
+
+	// Verify closed hour rolled up to avg=20, min=10, max=30 even after raw rows were pruned!
+	hourly, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "ret-host", ServiceDesc: "PING", Metric: "rta",
+		From: closedHour.Add(-time.Hour), To: now,
+	})
+	if err != nil || len(hourly) != 1 || math.Abs(hourly[0].Value-20.0) > 1e-6 {
+		t.Fatalf("expected rolled-up closed hour avg=20, got %+v err=%v", hourly, err)
+	}
+
+	// Verify expired operational rows were pruned.
+	if dts, err := st.ListDowntimes(ctx, "ret-host", "", false); err != nil || len(dts) != 0 {
+		t.Fatalf("expected old downtime pruned, got %+v err=%v", dts, err)
+	}
+	if cds, err := st.ListContactDowntimes(ctx, "alice", false); err != nil || len(cds) != 0 {
+		t.Fatalf("expected old contact downtime pruned, got %+v err=%v", cds, err)
+	}
+	if acks, err := st.ListAcknowledgements(ctx, "ret-host", "", false); err != nil || len(acks) != 0 {
+		t.Fatalf("expected old inactive ack pruned, got %+v err=%v", acks, err)
+	}
+}

@@ -5,13 +5,13 @@ package cluster
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
-
-	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
@@ -58,6 +58,8 @@ type AllInOne struct {
 	Receiver    *receiver.Daemon
 	Broker      *broker.Daemon
 
+	runner        *plugins.HybridRunner
+	notifier      *plugins.MultiNotifier
 	servers       []*http.Server
 	addrs         []net.Listener
 	livestatusSrv *livestatus.TCPServer
@@ -81,7 +83,8 @@ func (a *AllInOne) NSCAAddr() string {
 	return a.Receiver.NSCAAddr()
 }
 
-// NewAllInOne allocates listeners and wires all six daemons together.
+// NewAllInOne allocates listeners and wires all six daemons together, failing closed on any
+// TLS or daemon initialization error.
 func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -106,18 +109,27 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 
 	listeners := make([]net.Listener, 6)
 	ports := make([]int, 6)
-	closeListeners := func(extra ...net.Listener) {
+	var lsLn net.Listener
+	var runner *plugins.HybridRunner
+	var notifier *plugins.MultiNotifier
+
+	cleanup := func() {
 		for _, ln := range listeners {
 			if ln != nil {
 				_ = ln.Close()
 			}
 		}
-		for _, ln := range extra {
-			if ln != nil {
-				_ = ln.Close()
-			}
+		if lsLn != nil {
+			_ = lsLn.Close()
+		}
+		if runner != nil {
+			runner.Close()
+		}
+		if notifier != nil {
+			notifier.Close()
 		}
 	}
+
 	for i := range 6 {
 		addr := "127.0.0.1:0"
 		if opts.RPCBasePort > 0 {
@@ -125,7 +137,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		}
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			closeListeners()
+			cleanup()
 			return nil, fmt.Errorf("listen %s: %w", addr, err)
 		}
 		listeners[i] = ln
@@ -133,11 +145,10 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	var lsSrv *livestatus.TCPServer
-	var lsLn net.Listener
 	if opts.LivestatusAddr != "" {
 		ln, err := net.Listen("tcp", opts.LivestatusAddr)
 		if err != nil {
-			closeListeners()
+			cleanup()
 			return nil, fmt.Errorf("listen livestatus %s: %w", opts.LivestatusAddr, err)
 		}
 		lsLn = ln
@@ -170,7 +181,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Logger:            opts.Logger,
 	})
 	if err != nil {
-		closeListeners(lsLn)
+		cleanup()
 		return nil, err
 	}
 
@@ -182,8 +193,10 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if opts.AllowedPluginDir != "" {
 		notifierOpts = append(notifierOpts, plugins.WithNotifierAllowedPluginDir(opts.AllowedPluginDir))
 	}
+	runner = plugins.NewHybridRunner(runnerOpts...)
+	notifier = plugins.NewMultiNotifier(opts.Logger, notifierOpts...)
 
-	sched := scheduler.New(scheduler.Options{
+	sched, err := scheduler.New(scheduler.Options{
 		Name:                 "scheduler-1",
 		Realm:                "All",
 		Address:              "127.0.0.1",
@@ -194,7 +207,12 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		SuppressImpactAlerts: opts.SuppressImpactAlerts,
 		Logger:               opts.Logger,
 	})
-	poll := poller.New(poller.Options{
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	poll, err := poller.New(poller.Options{
 		Name:    "poller-1",
 		Realm:   "All",
 		Address: "127.0.0.1",
@@ -203,10 +221,15 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		TLS:     opts.TLS,
 		Version: opts.Version,
 		Workers: opts.Workers,
-		Runner:  plugins.NewHybridRunner(runnerOpts...),
+		Runner:  runner,
 		Logger:  opts.Logger,
 	})
-	react := reactionner.New(reactionner.Options{
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	react, err := reactionner.New(reactionner.Options{
 		Name:     "reactionner-1",
 		Realm:    "All",
 		Address:  "127.0.0.1",
@@ -214,10 +237,15 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Token:    opts.Token,
 		TLS:      opts.TLS,
 		Version:  opts.Version,
-		Notifier: plugins.NewMultiNotifier(opts.Logger, notifierOpts...),
+		Notifier: notifier,
 		Logger:   opts.Logger,
 	})
-	brk := broker.New(broker.Options{
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	brk, err := broker.New(broker.Options{
 		Name:              "broker-1",
 		Realm:             "All",
 		Address:           "127.0.0.1",
@@ -232,7 +260,12 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Store:             opts.Store,
 		Logger:            opts.Logger,
 	})
-	recv := receiver.New(receiver.Options{
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+
+	recv, err := receiver.New(receiver.Options{
 		Name:           "receiver-1",
 		Realm:          "All",
 		Address:        "127.0.0.1",
@@ -246,6 +279,10 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		CommandFile:    opts.CommandFile,
 		Logger:         opts.Logger,
 	})
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
 
 	handlers := []http.Handler{
 		arb.Handler(),
@@ -261,7 +298,13 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		if serverTLS != nil {
 			tlsCopy = serverTLS.Clone()
 		}
-		servers[i] = &http.Server{Handler: h, TLSConfig: tlsCopy, ReadHeaderTimeout: 5 * time.Second}
+		servers[i] = &http.Server{
+			Handler:           h,
+			TLSConfig:         tlsCopy,
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    1 << 20,
+		}
 	}
 
 	return &AllInOne{
@@ -271,6 +314,8 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Reactionner:   react,
 		Receiver:      recv,
 		Broker:        brk,
+		runner:        runner,
+		notifier:      notifier,
 		servers:       servers,
 		addrs:         listeners,
 		livestatusSrv: lsSrv,
@@ -279,46 +324,167 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}, nil
 }
 
-// Run starts all six daemon HTTP servers, optional TCP Livestatus, and background loops,
-// shutting down cleanly on ctx cancellation.
+// Run starts all six daemon HTTP servers, optional TCP Livestatus, and background loops.
+// On ctx cancellation (or fatal daemon error), it executes a phased ordered shutdown:
+//  1. Stop Receiver, Poller, and Reactionner (stop leasing/ingesting new work)
+//  2. Drain in-flight check/action flushes while Scheduler & Broker remain live
+//  3. Drain final Broker broks and close all SSE subscriber streams
+//  4. Stop Scheduler, Arbiter, and TCP Livestatus
+//  5. Shut down all 6 HTTP servers concurrently with srv.Close() fallback
 func (a *AllInOne) Run(ctx context.Context) error {
-	g, gCtx := errgroup.WithContext(ctx)
-	for i := range 6 {
+	defer func() {
+		if a.runner != nil {
+			a.runner.Close()
+		}
+		if a.notifier != nil {
+			a.notifier.Close()
+		}
+	}()
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	edgeCtx, cancelEdge := context.WithCancel(context.Background())
+	brokerCtx, cancelBroker := context.WithCancel(context.Background())
+	coreCtx, cancelCore := context.WithCancel(context.Background())
+	defer func() {
+		cancelEdge()
+		cancelBroker()
+		cancelCore()
+	}()
+
+	var (
+		errMu    sync.Mutex
+		firstErr error
+	)
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		errMu.Unlock()
+		cancelRun()
+	}
+
+	var srvWG sync.WaitGroup
+	for i := range len(a.servers) {
 		srv, ln := a.servers[i], a.addrs[i]
-		g.Go(func() error {
+		srvWG.Add(1)
+		go func() {
+			defer srvWG.Done()
 			var err error
 			if srv.TLSConfig != nil {
 				err = srv.ServeTLS(ln, "", "")
 			} else {
 				err = srv.Serve(ln)
 			}
-			if err != nil && err != http.ErrServerClosed {
-				return err
+			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+				recordErr(err)
 			}
-			return nil
-		})
+		}()
 	}
+
+	var lsWG sync.WaitGroup
 	if a.livestatusSrv != nil && a.livestatusLn != nil {
-		g.Go(func() error { return a.livestatusSrv.Serve(gCtx, a.livestatusLn) })
+		lsWG.Add(1)
+		go func() {
+			defer lsWG.Done()
+			if err := a.livestatusSrv.Serve(coreCtx, a.livestatusLn); err != nil {
+				recordErr(err)
+			}
+		}()
 	}
-	g.Go(func() error { return a.Scheduler.Run(gCtx) })
-	g.Go(func() error { return a.Poller.Run(gCtx) })
-	g.Go(func() error { return a.Reactionner.Run(gCtx) })
-	g.Go(func() error { return a.Receiver.Run(gCtx) })
-	g.Go(func() error { return a.Broker.Run(gCtx) })
-	g.Go(func() error {
-		// Small yield ensures satellite listeners accept immediately.
-		time.Sleep(50 * time.Millisecond)
-		return a.Arbiter.Run(gCtx)
-	})
-	g.Go(func() error {
-		<-gCtx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for _, srv := range a.servers {
-			_ = srv.Shutdown(shutdownCtx)
+
+	var coreWG sync.WaitGroup
+	coreWG.Add(2)
+	go func() {
+		defer coreWG.Done()
+		if err := a.Scheduler.Run(coreCtx); err != nil {
+			recordErr(err)
 		}
-		return nil
-	})
-	return g.Wait()
+	}()
+	go func() {
+		defer coreWG.Done()
+		// Context-aware yield ensures satellite listeners accept immediately without blocking cancellation.
+		select {
+		case <-coreCtx.Done():
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+		if err := a.Arbiter.Run(coreCtx); err != nil {
+			recordErr(err)
+		}
+	}()
+
+	var brokerWG sync.WaitGroup
+	brokerWG.Add(1)
+	go func() {
+		defer brokerWG.Done()
+		if err := a.Broker.Run(brokerCtx); err != nil {
+			recordErr(err)
+		}
+	}()
+
+	var edgeWG sync.WaitGroup
+	edgeWG.Add(3)
+	go func() {
+		defer edgeWG.Done()
+		if err := a.Poller.Run(edgeCtx); err != nil {
+			recordErr(err)
+		}
+	}()
+	go func() {
+		defer edgeWG.Done()
+		if err := a.Reactionner.Run(edgeCtx); err != nil {
+			recordErr(err)
+		}
+	}()
+	go func() {
+		defer edgeWG.Done()
+		if err := a.Receiver.Run(edgeCtx); err != nil {
+			recordErr(err)
+		}
+	}()
+
+	<-runCtx.Done()
+
+	// Phase 1 & 2: Stop Receiver, Poller, Reactionner and wait for in-flight check/action flushes.
+	cancelEdge()
+	edgeWG.Wait()
+
+	// Phase 3: Give Broker a brief final drain window for last broks, then stop Broker & close SSE streams.
+	drainTimer := time.NewTimer(250 * time.Millisecond)
+	<-drainTimer.C
+	drainTimer.Stop()
+	cancelBroker()
+	brokerWG.Wait()
+
+	// Phase 4: Stop Scheduler, Arbiter, and TCP Livestatus.
+	cancelCore()
+	coreWG.Wait()
+	lsWG.Wait()
+
+	// Phase 5: Shut down all 6 HTTP servers concurrently with srv.Close() fallback.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	var stopSrvWG sync.WaitGroup
+	for _, srv := range a.servers {
+		s := srv
+		stopSrvWG.Add(1)
+		go func() {
+			defer stopSrvWG.Done()
+			if err := s.Shutdown(shutdownCtx); err != nil {
+				_ = s.Close()
+			}
+		}()
+	}
+	stopSrvWG.Wait()
+	srvWG.Wait()
+
+	errMu.Lock()
+	defer errMu.Unlock()
+	return firstErr
 }

@@ -27,7 +27,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	hosts, err := s.store.ListHosts(r.Context(), store.HostFilter{
+	filter := store.HostFilter{
 		State:     q.Get("state"),
 		Realm:     q.Get("realm"),
 		HostGroup: q.Get("hostgroup"),
@@ -35,7 +35,24 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		Unhandled: q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
 		Query:     q.Get("q"),
 		Sort:      q.Get("sort"),
-	})
+	}
+	if ps, ok := s.store.(store.PaginatedStateStore); ok {
+		limit, offset, err := parsePaginationParams(r, defaultPageLimit)
+		if err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+			return
+		}
+		filter.Limit = limit
+		filter.Offset = offset
+		items, total, err := ps.ListHostsPage(r.Context(), filter)
+		if err != nil {
+			s.writeInternalError(w, r, "list hosts failed", err)
+			return
+		}
+		writePrePaginatedJSON(w, r, items, total, limit, offset)
+		return
+	}
+	hosts, err := s.store.ListHosts(r.Context(), filter)
 	if err != nil {
 		s.writeInternalError(w, r, "list hosts failed", err)
 		return
@@ -112,7 +129,7 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	svcs, err := s.store.ListServices(r.Context(), store.ServiceFilter{
+	filter := store.ServiceFilter{
 		State:        q.Get("state"),
 		HostName:     q.Get("host"),
 		Realm:        q.Get("realm"),
@@ -122,7 +139,24 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		Unhandled:    q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
 		Query:        q.Get("q"),
 		Sort:         q.Get("sort"),
-	})
+	}
+	if ps, ok := s.store.(store.PaginatedStateStore); ok {
+		limit, offset, err := parsePaginationParams(r, defaultPageLimit)
+		if err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+			return
+		}
+		filter.Limit = limit
+		filter.Offset = offset
+		items, total, err := ps.ListServicesPage(r.Context(), filter)
+		if err != nil {
+			s.writeInternalError(w, r, "list services failed", err)
+			return
+		}
+		writePrePaginatedJSON(w, r, items, total, limit, offset)
+		return
+	}
+	svcs, err := s.store.ListServices(r.Context(), filter)
 	if err != nil {
 		s.writeInternalError(w, r, "list services failed", err)
 		return
@@ -238,7 +272,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 	if v := q.Get("from"); v != "" {
 		if parsed, err := time.Parse(time.RFC3339, v); err == nil {
 			from = parsed.UTC()
-		} else if d, errD := time.ParseDuration(v); errD == nil {
+		} else if d, errD := parseRelativeDuration(v); errD == nil {
 			from = to.Add(-d)
 		}
 	}

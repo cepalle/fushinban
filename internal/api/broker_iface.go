@@ -6,7 +6,6 @@ import (
 	"context"
 	"reflect"
 
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -50,7 +49,7 @@ type DiscoveryRuleProvider interface {
 
 // EventSubscriber exposes live Broker stream events for SSE fan-out.
 type EventSubscriber interface {
-	Subscribe() (<-chan broker.StreamEvent, func())
+	Subscribe() (<-chan domain.StreamEvent, func())
 }
 
 // BrokerReadiness is an optional interface implemented by brokers that expose
@@ -59,8 +58,8 @@ type BrokerReadiness interface {
 	Ready(ctx context.Context) error
 }
 
-// BrokerBackend is the composite consumer-owned broker contract automatically
-// satisfied by *broker.Daemon.
+// BrokerBackend is the composite consumer-owned broker contract satisfied by
+// broker implementations (e.g., *broker.Daemon).
 type BrokerBackend interface {
 	CommandRouter
 	TopologyBroker
@@ -68,16 +67,8 @@ type BrokerBackend interface {
 	EventSubscriber
 }
 
-// Compile-time checks guaranteeing *broker.Daemon satisfies every consumer interface.
-var (
-	_ BrokerBackend         = (*broker.Daemon)(nil)
-	_ GlobalCommandRouter   = (*broker.Daemon)(nil)
-	_ ConfigFileBroker      = (*broker.Daemon)(nil)
-	_ DiscoveryRuleProvider = (*broker.Daemon)(nil)
-)
-
 // isNilInterface safely detects both untyped nil and typed-nil pointers passed
-// through interface options (e.g., Options{Broker: (*broker.Daemon)(nil)}).
+// through interface options (e.g., typed nil pointer assigned to BrokerBackend).
 func isNilInterface(v any) bool {
 	if v == nil {
 		return true

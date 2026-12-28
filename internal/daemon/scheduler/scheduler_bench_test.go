@@ -16,11 +16,14 @@ import (
 
 func BenchmarkScheduler_SubmitResultsSteadyState_5kServices(b *testing.B) {
 	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
-	d := New(Options{
+	d, err := New(Options{
 		Name:   "sched-bench",
 		Clock:  clk,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	const numHosts = 500
 	const svcsPerHost = 10
@@ -48,7 +51,7 @@ func BenchmarkScheduler_SubmitResultsSteadyState_5kServices(b *testing.B) {
 		}
 	}
 
-	d.ApplyConfig(rpc.PushConfigRequest{
+	if err := d.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "bench-hash",
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
@@ -59,7 +62,9 @@ func BenchmarkScheduler_SubmitResultsSteadyState_5kServices(b *testing.B) {
 			Services:      svcs,
 			Commands:      []domain.Command{{Name: "check_dummy", CommandLine: "builtin://check_dummy $ARG1$ $ARG2$"}},
 		},
-	})
+	}); err != nil {
+		b.Fatal(err)
+	}
 
 	// Prime initial PENDING -> OK transition for our benchmark batch.
 	batch := make([]domain.CheckResult, 64)
@@ -71,6 +76,7 @@ func BenchmarkScheduler_SubmitResultsSteadyState_5kServices(b *testing.B) {
 			ExitCode:    0,
 			Output:      "OK - healthy",
 			Perfdata:    []domain.PerfMetric{{Label: "time", Value: 12.5, UOM: "ms"}},
+			Passive:     true,
 		}
 	}
 	d.SubmitResults(batch)
@@ -84,29 +90,29 @@ func BenchmarkScheduler_SubmitResultsSteadyState_5kServices(b *testing.B) {
 
 func BenchmarkScheduler_RingBufferEmitAndFetch(b *testing.B) {
 	clk := clock.NewFake(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
-	d := New(Options{
+	d, err := New(Options{
 		Name:     "sched-ring",
 		MaxBroks: 4096,
 		Clock:    clk,
 		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	d.active = true
+	d.activeAtomic.Store(true)
 	now := clk.Now()
 	sample := domain.HostStatus{Name: "web-01", State: domain.HostUp, Output: "OK", UpdatedAt: now}
 
 	// Pre-fill past capacity so every iteration wraps the ring buffer.
-	d.mu.Lock()
 	for range 5000 {
-		d.emitBrokLocked(domain.BrokHostStatus, now, sample)
+		d.emitDirectBrok(domain.BrokHostStatus, now, sample)
 	}
-	d.mu.Unlock()
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		d.mu.Lock()
-		d.emitBrokLocked(domain.BrokHostStatus, now, sample)
-		seq := d.brokSeq
-		d.mu.Unlock()
+		seq := d.emitDirectBrok(domain.BrokHostStatus, now, sample)
 		resp := d.FetchBroks(seq-1, 16)
 		if len(resp.Broks) != 1 {
 			b.Fatalf("expected 1 brok, got %d", len(resp.Broks))

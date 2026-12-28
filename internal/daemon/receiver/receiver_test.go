@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -39,6 +40,28 @@ func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {
 	return h, port
 }
 
+func TestReceiver_FailClosedTLS(t *testing.T) {
+	_, err := New(Options{
+		Name:   "receiver-tls-fail",
+		Token:  "tok",
+		TLS:    rpc.TLSConfig{CertFile: "/nonexistent/cert.pem", KeyFile: "/nonexistent/key.pem"},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err == nil {
+		t.Fatal("expected receiver.New to fail closed with invalid TLS config, got nil error")
+	}
+
+	_, err = New(Options{
+		Name:   "receiver-tls-ca-fail",
+		Token:  "tok",
+		TLS:    rpc.TLSConfig{CAFile: "/nonexistent/ca.pem"},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err == nil {
+		t.Fatal("expected receiver.New to fail closed with missing CA file, got nil error")
+	}
+}
+
 func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 	const tok = "recv-secret"
 
@@ -46,12 +69,16 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 		mu       sync.Mutex
 		passives []rpc.PassiveCheckRequest
 		commands []domain.ExternalCommand
+		roles    []string
 	}
 	capA := &capture{}
 	capB := &capture{}
 
 	makeSched := func(c *capture) *httptest.Server {
 		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c.mu.Lock()
+			c.roles = append(c.roles, r.Header.Get(rpc.RoleHeader))
+			c.mu.Unlock()
 			switch r.URL.Path {
 			case "/rpc/passive":
 				var req rpc.PassiveCheckRequest
@@ -84,7 +111,7 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 	schedB := makeSched(capB)
 	defer schedB.Close()
 
-	d := New(Options{
+	d, err := New(Options{
 		Name:    "receiver-1",
 		Realm:   "All",
 		Address: "127.0.0.1",
@@ -92,6 +119,13 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 		Token:   tok,
 		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	if _, ok := d.NSCAStats(); ok {
+		t.Fatal("expected NSCAStats() == false when NSCA server is not started")
+	}
+
 	recvSrv := httptest.NewServer(d.Handler())
 	defer recvSrv.Close()
 
@@ -186,11 +220,21 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 	if len(capA.passives) != 2 || capA.passives[0].ServiceDesc != "CPU" || capA.passives[1].ServiceDesc != "Disk" || len(capA.commands) != 0 {
 		t.Fatalf("unexpected sched-a captures: passives=%+v commands=%+v", capA.passives, capA.commands)
 	}
+	for _, role := range capA.roles {
+		if role != "receiver" {
+			t.Fatalf("expected X-Shinken-Role=receiver on sched-a, got %q", role)
+		}
+	}
 	capA.mu.Unlock()
 
 	capB.mu.Lock()
 	if len(capB.passives) != 1 || capB.passives[0].HostName != "host-b" || len(capB.commands) != 1 || capB.commands[0].Kind != domain.CmdAcknowledge {
 		t.Fatalf("unexpected sched-b captures: passives=%+v commands=%+v", capB.passives, capB.commands)
+	}
+	for _, role := range capB.roles {
+		if role != "receiver" {
+			t.Fatalf("expected X-Shinken-Role=receiver on sched-b, got %q", role)
+		}
 	}
 	capB.mu.Unlock()
 
@@ -243,7 +287,7 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 	defer schedB.Close()
 
 	cmdFile := filepath.Join(t.TempDir(), "shinken.cmd")
-	d := New(Options{
+	d, err := New(Options{
 		Name:           "receiver-nsca",
 		Token:          tok,
 		NSCAAddr:       "127.0.0.1:0",
@@ -252,6 +296,9 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 		CommandFile:    cmdFile,
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
 	recvSrv := httptest.NewServer(d.Handler())
 	defer recvSrv.Close()
 
@@ -415,5 +462,609 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("receiver Run shutdown timed out")
+	}
+}
+
+func TestReceiver_AtomicSpoolAndPartialFailureRetry(t *testing.T) {
+	const tok = "spool-tok"
+
+	var (
+		mu          sync.Mutex
+		schedACmds  []domain.ExternalCommand
+		schedBCmds  []domain.ExternalCommand
+		schedBDown  atomic.Bool
+	)
+	schedBDown.Store(true)
+
+	schedA := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var cmd domain.ExternalCommand
+		_ = rpc.DecodeJSON(r, &cmd)
+		mu.Lock()
+		schedACmds = append(schedACmds, cmd)
+		mu.Unlock()
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer schedA.Close()
+
+	schedB := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if schedBDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		var cmd domain.ExternalCommand
+		_ = rpc.DecodeJSON(r, &cmd)
+		mu.Lock()
+		schedBCmds = append(schedBCmds, cmd)
+		mu.Unlock()
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer schedB.Close()
+
+	d, err := New(Options{
+		Name:   "recv-spool",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	ah, ap := hostPortOf(t, schedA)
+	bh, bp := hostPortOf(t, schedB)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "spool-h1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true},
+				{Name: "sched-b", Role: domain.RoleScheduler, Address: bh, Port: bp, Active: true},
+			},
+			HostRoutes: map[string]string{
+				"host-a": schedA.URL,
+				"host-b": schedB.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	dir := t.TempDir()
+	cmdFile := filepath.Join(dir, "shinken.cmd")
+	procFile := cmdFile + ".processing"
+
+	// 1. Leftover .processing file from prior crash must be picked up and removed once forwarded.
+	if err := os.WriteFile(procFile, []byte("[1700000010] SCHEDULE_FORCED_HOST_CHECK;host-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.pollCommandFile(context.Background(), cmdFile)
+	if _, err := os.Stat(procFile); !os.IsNotExist(err) {
+		t.Fatalf("expected leftover %s to be deleted after successful forward, stat err=%v", procFile, err)
+	}
+	mu.Lock()
+	if len(schedACmds) != 1 || schedACmds[0].Kind != domain.CmdForceCheck {
+		t.Fatalf("expected leftover command forwarded to sched-a, got %+v", schedACmds)
+	}
+	mu.Unlock()
+
+	// 2. Partial failure: host-a succeeds while host-b fails (sched-b down).
+	// Spool file must be renamed to .processing, host-a forwarded once, and ONLY host-b retained!
+	content := strings.Join([]string{
+		"[1700000011] ENABLE_HOST_NOTIFICATIONS;host-a",
+		"[1700000012] DISABLE_HOST_NOTIFICATIONS;host-b",
+	}, "\n") + "\n"
+	if err := os.WriteFile(cmdFile, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.pollCommandFile(context.Background(), cmdFile)
+
+	if _, err := os.Stat(cmdFile); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to have been atomically renamed, stat err=%v", cmdFile, err)
+	}
+	remBytes, err := os.ReadFile(procFile)
+	if err != nil {
+		t.Fatalf("expected %s to retain failed host-b line, got err=%v", procFile, err)
+	}
+	remText := strings.TrimSpace(string(remBytes))
+	if !strings.Contains(remText, "DISABLE_HOST_NOTIFICATIONS;host-b") || strings.Contains(remText, "host-a") {
+		t.Fatalf("expected ONLY failed host-b line in .processing, got %q", remText)
+	}
+
+	// 3. Concurrent write to shinken.cmd while .processing holds host-b retry:
+	// healthy host-a command must forward immediately without overwriting or duplicating!
+	if err := os.WriteFile(cmdFile, []byte("[1700000013] ADD_HOST_COMMENT;host-a;1;ops;concurrent\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.pollCommandFile(context.Background(), cmdFile)
+
+	mu.Lock()
+	if len(schedACmds) != 3 || schedACmds[1].Kind != domain.CmdEnableNotifications || schedACmds[2].Kind != domain.CmdAddComment {
+		t.Fatalf("expected 3 non-duplicated commands on sched-a, got %+v", schedACmds)
+	}
+	if len(schedBCmds) != 0 {
+		t.Fatalf("expected 0 commands on down sched-b, got %+v", schedBCmds)
+	}
+	mu.Unlock()
+
+	// 4. Bring sched-b back up -> next poll retries host-b and deletes .processing cleanly.
+	schedBDown.Store(false)
+	d.pollCommandFile(context.Background(), cmdFile)
+	if _, err := os.Stat(procFile); !os.IsNotExist(err) {
+		t.Fatalf("expected %s deleted after retry succeeded, stat err=%v", procFile, err)
+	}
+	mu.Lock()
+	if len(schedBCmds) != 1 || schedBCmds[0].Kind != domain.CmdDisableNotifications || schedBCmds[0].HostName != "host-b" {
+		t.Fatalf("expected retried host-b command on sched-b, got %+v", schedBCmds)
+	}
+	if len(schedACmds) != 3 {
+		t.Fatalf("expected NO replay of host-a commands, got %d", len(schedACmds))
+	}
+	mu.Unlock()
+}
+
+func TestReceiver_CommandStreamPipeContinuousAndCancel(t *testing.T) {
+	const tok = "pipe-tok"
+	got := make(chan domain.ExternalCommand, 8)
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var cmd domain.ExternalCommand
+		_ = rpc.DecodeJSON(r, &cmd)
+		got <- cmd
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer sched.Close()
+
+	d, err := New(Options{
+		Name:   "recv-pipe",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	sh, sp := hostPortOf(t, sched)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "pipe-h1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true},
+			},
+			HostRoutes: map[string]string{"host-a": sched.URL},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.consumeCommandStream(ctx, pr)
+		done <- err
+	}()
+
+	// Write two lines incrementally without closing the pipe: both must stream immediately.
+	if _, err := io.WriteString(pw, "[1700000020] SCHEDULE_FORCED_HOST_CHECK;host-a\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case c := <-got:
+		if c.Kind != domain.CmdForceCheck {
+			t.Fatalf("unexpected first pipe command: %+v", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first streamed pipe command")
+	}
+
+	if _, err := io.WriteString(pw, "[1700000021] DISABLE_HOST_NOTIFICATIONS;host-a\n"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case c := <-got:
+		if c.Kind != domain.CmdDisableNotifications {
+			t.Fatalf("unexpected second pipe command: %+v", c)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for second streamed pipe command")
+	}
+
+	cancel()
+	_ = pw.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("consumeCommandStream returned unexpected error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("consumeCommandStream did not stop cleanly on cancel")
+	}
+}
+
+func TestReceiver_PassiveBatchSemaphoreAndFailureStatuses(t *testing.T) {
+	const tok = "batch-sem-tok"
+	const maxConc = 4
+
+	var (
+		inFlight atomic.Int64
+		peak     atomic.Int64
+		failAll  atomic.Bool
+	)
+
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failAll.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		cur := inFlight.Add(1)
+		for {
+			prev := peak.Load()
+			if cur <= prev || peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(25 * time.Millisecond)
+		inFlight.Add(-1)
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer sched.Close()
+
+	d, err := New(Options{
+		Name:                  "recv-batch-sem",
+		Token:                 tok,
+		MaxConcurrentForwards: maxConc,
+		Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	sh, sp := hostPortOf(t, sched)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "sem-1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true},
+			},
+			HostRoutes: map[string]string{"host-a": sched.URL},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	postBatch := func(items []rpc.PassiveCheckRequest) (int, map[string]any) {
+		raw, _ := json.Marshal(items)
+		req, _ := http.NewRequest(http.MethodPost, recvSrv.URL+"/passive/batch", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(rpc.TokenHeader, tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /passive/batch: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// 1. Concurrent /passive/batch requests must respect global MaxConcurrentForwards=4.
+	var wg sync.WaitGroup
+	var errCh = make(chan string, 8)
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			items := make([]rpc.PassiveCheckRequest, 6)
+			for i := range items {
+				items[i] = rpc.PassiveCheckRequest{HostName: "host-a", ServiceDesc: "S", ExitCode: 0, Output: "OK"}
+			}
+			code, body := postBatch(items)
+			if code != http.StatusOK || body["accepted"] != float64(6) {
+				errCh <- "unexpected batch result"
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+	if p := peak.Load(); p > maxConc {
+		t.Fatalf("global semaphore breached: peak concurrent forwards=%d > max=%d", p, maxConc)
+	}
+
+	// 2. All-invalid batch returns HTTP 422 Unprocessable Entity with accepted=0 and error.
+	code, body := postBatch([]rpc.PassiveCheckRequest{
+		{HostName: "", ExitCode: 0, Output: "missing host"},
+		{HostName: "host-a", ExitCode: 9, Output: "bad exit code"},
+	})
+	if code != http.StatusUnprocessableEntity || body["accepted"] != float64(0) || body["total"] != float64(2) || body["error"] == nil {
+		t.Fatalf("expected 422 for all-invalid batch, got status=%d body=%+v", code, body)
+	}
+
+	// 3. All-failed upstream forwarding returns HTTP 502 Bad Gateway with accepted=0 and error.
+	failAll.Store(true)
+	code, body = postBatch([]rpc.PassiveCheckRequest{
+		{HostName: "host-a", ServiceDesc: "CPU", ExitCode: 0, Output: "OK"},
+		{HostName: "host-a", ServiceDesc: "Mem", ExitCode: 0, Output: "OK"},
+	})
+	if code != http.StatusBadGateway || body["accepted"] != float64(0) || body["total"] != float64(2) || body["error"] == nil {
+		t.Fatalf("expected 502 when accepted==0 due to upstream failure, got status=%d body=%+v", code, body)
+	}
+}
+
+func TestReceiver_Misdirected421EvictionAndRouteUpdate(t *testing.T) {
+	const tok = "misdir-tok"
+
+	var (
+		schedAHits atomic.Int64
+		schedBHits atomic.Int64
+		schedB421  atomic.Bool
+	)
+
+	schedA := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		schedAHits.Add(1)
+		rpc.WriteJSON(w, http.StatusMisdirectedRequest, map[string]string{"error": "host moved to another scheduler"})
+	})))
+	defer schedA.Close()
+
+	schedB := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		schedBHits.Add(1)
+		if schedB421.Load() {
+			rpc.WriteJSON(w, http.StatusMisdirectedRequest, map[string]string{"error": "unknown host"})
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer schedB.Close()
+
+	d, err := New(Options{
+		Name:   "recv-421",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	ah, ap := hostPortOf(t, schedA)
+	bh, bp := hostPortOf(t, schedB)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "h-421",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true},
+				{Name: "sched-b", Role: domain.RoleScheduler, Address: bh, Port: bp, Active: true},
+			},
+			// Stale routes pointing host-a and host-c to sched-a even though sched-b owns them.
+			HostRoutes: map[string]string{
+				"host-a": schedA.URL,
+				"host-c": schedA.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	// 1. SubmitPassive hits stale sched-a (421), evicts route, fails over to sched-b (200), updates cache.
+	if err := d.SubmitPassive(context.Background(), rpc.PassiveCheckRequest{
+		HostName: "host-a", ServiceDesc: "Disk", ExitCode: 0, Output: "OK",
+	}); err != nil {
+		t.Fatalf("expected 421 failover to succeed on sched-b, got err=%v", err)
+	}
+	if schedAHits.Load() != 1 || schedBHits.Load() != 1 {
+		t.Fatalf("expected 1 hit on sched-a and 1 on sched-b, got a=%d b=%d", schedAHits.Load(), schedBHits.Load())
+	}
+
+	// 2. Subsequent SubmitPassive for host-a must go directly to sched-b (zero extra hits on sched-a).
+	if err := d.SubmitPassive(context.Background(), rpc.PassiveCheckRequest{
+		HostName: "host-a", ServiceDesc: "Disk", ExitCode: 0, Output: "OK2",
+	}); err != nil {
+		t.Fatalf("second SubmitPassive failed: %v", err)
+	}
+	if schedAHits.Load() != 1 || schedBHits.Load() != 2 {
+		t.Fatalf("expected updated route to bypass sched-a, got a=%d b=%d", schedAHits.Load(), schedBHits.Load())
+	}
+
+	// 3. ForwardCommand also handles 421, evicts stale host-c route, and caches sched-b.
+	if err := d.ForwardCommand(context.Background(), domain.ExternalCommand{
+		Kind: domain.CmdAcknowledge, ObjectType: domain.ObjectHost, HostName: "host-c", Author: "ops",
+	}); err != nil {
+		t.Fatalf("expected ForwardCommand 421 failover to succeed on sched-b, got err=%v", err)
+	}
+	if err := d.ForwardCommand(context.Background(), domain.ExternalCommand{
+		Kind: domain.CmdAcknowledge, ObjectType: domain.ObjectHost, HostName: "host-c", Author: "ops",
+	}); err != nil {
+		t.Fatalf("second ForwardCommand failed: %v", err)
+	}
+	if schedAHits.Load() != 2 || schedBHits.Load() != 4 {
+		t.Fatalf("expected host-c cached on sched-b after 421, got a=%d b=%d", schedAHits.Load(), schedBHits.Load())
+	}
+	if d.Info().Stats.Errors != 0 {
+		t.Fatalf("expected 0 errors when 421 failover succeeded, got %d", d.Info().Stats.Errors)
+	}
+
+	// 4. If ALL schedulers return 421, SubmitPassive and ForwardCommand MUST return an error (never blackhole).
+	schedB421.Store(true)
+	if err := d.SubmitPassive(context.Background(), rpc.PassiveCheckRequest{
+		HostName: "host-a", ExitCode: 0, Output: "OK",
+	}); err == nil {
+		t.Fatal("expected error when all schedulers return 421 for SubmitPassive")
+	}
+	if err := d.ForwardCommand(context.Background(), domain.ExternalCommand{
+		Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "host-c",
+	}); err == nil {
+		t.Fatal("expected error when all schedulers return 421 for ForwardCommand")
+	}
+	if d.Info().Stats.Errors != 2 {
+		t.Fatalf("expected 2 errors when all schedulers returned 421, got %d", d.Info().Stats.Errors)
+	}
+}
+
+func TestReceiver_NSCAStatsWiredIntoInfoNoDoubleCount(t *testing.T) {
+	const tok = "nsca-stats-tok"
+	const nscaPass = "stats-key"
+
+	var failHost atomic.Bool
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpc.PassiveCheckRequest
+		_ = rpc.DecodeJSON(r, &req)
+		if failHost.Load() && req.HostName == "host-fail" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer sched.Close()
+
+	d, err := New(Options{
+		Name:           "recv-nsca-stats",
+		Token:          tok,
+		NSCAAddr:       "127.0.0.1:0",
+		NSCAPassword:   nscaPass,
+		NSCAEncryption: nsca.EncryptNone,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	sh, sp := hostPortOf(t, sched)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "ns-1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true},
+			},
+			HostRoutes: map[string]string{"host-ok": sched.URL, "host-fail": sched.URL},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && d.NSCAAddr() == "" {
+		time.Sleep(15 * time.Millisecond)
+	}
+	addr := d.NSCAAddr()
+	if addr == "" {
+		cancel()
+		t.Fatal("NSCA listener did not start")
+	}
+
+	// 1. Valid packet.
+	validTS := time.Now().UTC().Truncate(time.Second)
+	validPkt := nsca.Packet{
+		HostName:     "host-ok",
+		ServiceDesc:  "HTTP",
+		ReturnCode:   0,
+		PluginOutput: "OK",
+		Timestamp:    validTS,
+	}
+	if err := nsca.Send(ctx, addr, nscaPass, nsca.EncryptNone, validPkt); err != nil {
+		t.Fatalf("nsca.Send valid: %v", err)
+	}
+
+	// 2. Replay exact same packet (same timestamp + CRC + payload) -> Replayed++.
+	if err := nsca.Send(ctx, addr, nscaPass, nsca.EncryptNone, validPkt); err != nil {
+		t.Fatalf("nsca.Send replay: %v", err)
+	}
+
+	// 3. Stale timestamp packet -> StaleTimestamp++.
+	if err := nsca.Send(ctx, addr, nscaPass, nsca.EncryptNone, nsca.Packet{
+		HostName:     "host-ok",
+		ReturnCode:   0,
+		PluginOutput: "stale",
+		Timestamp:    time.Now().UTC().Add(-10 * time.Minute),
+	}); err != nil {
+		t.Fatalf("nsca.Send stale: %v", err)
+	}
+
+	// 4. Corrupted CRC raw packet -> BadCRC++.
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial nsca: %v", err)
+	}
+	var initPkt [nsca.InitPacketSize]byte
+	if _, err := io.ReadFull(conn, initPkt[:]); err != nil {
+		_ = conn.Close()
+		t.Fatalf("read init: %v", err)
+	}
+	rawPkt, err := nsca.MarshalDataPacket(nsca.Packet{
+		HostName:     "host-ok",
+		ReturnCode:   0,
+		PluginOutput: "bad-crc",
+		Timestamp:    time.Now().UTC(),
+	})
+	if err != nil {
+		_ = conn.Close()
+		t.Fatal(err)
+	}
+	rawPkt[4] ^= 0xFF // corrupt CRC32
+	_, _ = conn.Write(rawPkt[:])
+	_ = conn.Close()
+
+	// 5. Valid NSCA packet whose OnCheck fails upstream (HTTP 500) -> increments d.errors ONCE, must NOT double-count!
+	failHost.Store(true)
+	if err := nsca.Send(ctx, addr, nscaPass, nsca.EncryptNone, nsca.Packet{
+		HostName:     "host-fail",
+		ReturnCode:   2,
+		PluginOutput: "CRIT",
+		Timestamp:    time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("nsca.Send host-fail: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		ns, ok := d.NSCAStats()
+		if ok && ns.Accepted == 1 && ns.Replayed == 1 && ns.StaleTimestamp == 1 && ns.BadCRC == 1 && d.errors.Load() == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	ns, ok := d.NSCAStats()
+	if !ok {
+		t.Fatal("expected NSCAStats() to return ok=true")
+	}
+	if ns.Accepted != 1 || ns.Replayed != 1 || ns.StaleTimestamp != 1 || ns.BadCRC != 1 {
+		t.Fatalf("unexpected NSCA stats: %+v", ns)
+	}
+	info := d.Info()
+	// Expected total errors = 1 (d.errors from OnCheck failure) + 1 (Replayed) + 1 (StaleTimestamp) + 1 (BadCRC) = 4.
+	if info.Stats.PassiveReceived != 1 || info.Stats.Errors != 4 {
+		t.Fatalf("expected PassiveReceived=1 and Errors=4 (no OnCheck double-count), got %+v (nsca=%+v)", info.Stats, ns)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("receiver Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("receiver shutdown timed out")
 	}
 }

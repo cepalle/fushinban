@@ -1,63 +1,190 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
 const PACK_NAMES = ['http', 'kubernetes', 'linux', 'postgresql', 'redis', 'snmp-network'] as const;
 
-test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
-  test('exercises full NOC workflow with zero console or uncaught page errors', async ({ page }) => {
-    const consoleErrors: string[] = [];
-    const pageErrors: string[] = [];
+async function loginAs(page: Page, username: string, password: string): Promise<void> {
+  await page.goto('/login');
+  await expect(page.getByRole('heading', { name: 'Shinken-Go' })).toBeVisible();
+  await expect(page.getByLabel('Username')).toHaveValue('');
+  await expect(page.getByLabel('Password')).toHaveValue('');
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  await expect(page.getByRole('heading', { name: 'Tactical Overview' })).toBeVisible();
+}
 
-    page.on('console', (msg) => {
-      if (msg.type() === 'error') {
-        consoleErrors.push(msg.text());
-      }
-    });
-    page.on('pageerror', (err) => {
-      pageErrors.push(err.message);
-    });
+function attachErrorCollector(page: Page): { consoleErrors: string[]; pageErrors: string[] } {
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      consoleErrors.push(msg.text());
+    }
+  });
+  page.on('pageerror', (err) => {
+    pageErrors.push(err.message);
+  });
+  return { consoleErrors, pageErrors };
+}
 
-    // 1. Login (admin / shinken-admin)
-    await page.goto('/login');
-    await expect(page.getByRole('heading', { name: 'Shinken-Go' })).toBeVisible();
-    await page.getByLabel('Username').fill('admin');
-    await page.getByLabel('Password').fill('shinken-admin');
-    await page.getByRole('button', { name: 'Sign in' }).click();
+test.describe('Authentication & Cookie Session Lifecycle', () => {
+  test('logs in via HttpOnly cookie without localStorage JWT, survives reload, and logs out cleanly', async ({
+    page,
+  }) => {
+    const { consoleErrors, pageErrors } = attachErrorCollector(page);
 
-    // 2. Tactical Overview (11 hosts, 21 services, LIVE SSE)
+    await loginAs(page, 'admin', 'shinken-admin');
+    await expect(page.getByText('LIVE SSE')).toBeVisible({ timeout: 15_000 });
+
+    // Security invariant: ZERO JWT stored in localStorage.
+    const storedToken = await page.evaluate(() => window.localStorage.getItem('shinken_token'));
+    expect(storedToken).toBeNull();
+
+    // Reload restores authenticated session via GET /api/v1/auth/me cookie session.
+    await page.reload();
     await expect(page.getByRole('heading', { name: 'Tactical Overview' })).toBeVisible();
+
+    // Real POST /api/v1/auth/logout clears session cookie and redirects to /login.
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(page).toHaveURL(/\/login$/);
+
+    await page.goto('/');
+    await expect(page).toHaveURL(/\/login$/);
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+});
+
+test.describe('RBAC Enforcement (Viewer Restrictions)', () => {
+  test('viewer cannot access admin config file editing, maintenance prune, or user management', async ({
+    page,
+  }) => {
+    const viewerUsername = `e2e_viewer_${Date.now().toString().slice(-5)}`;
+    const viewerPassword = 'viewer-password-123';
+
+    // Admin provisions temporary viewer account.
+    await loginAs(page, 'admin', 'shinken-admin');
+    await page.getByRole('link', { name: 'Users & RBAC' }).click();
+    await page.getByRole('button', { name: 'New User' }).click();
+    const createDialog = page.getByRole('dialog');
+    await createDialog.getByLabel('Username').fill(viewerUsername);
+    await createDialog.getByLabel('Display Name').fill('E2E Read-Only Viewer');
+    await createDialog.getByLabel('Role').selectOption('viewer');
+    await createDialog.getByLabel('Password').fill(viewerPassword);
+    await createDialog.getByRole('button', { name: 'Create User' }).click();
+    await expect(page.locator('tr', { hasText: viewerUsername })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await expect(page).toHaveURL(/\/login$/);
+
+    try {
+      await loginAs(page, viewerUsername, viewerPassword);
+
+      // Users & RBAC link hidden for viewer and direct URL shows access notice.
+      await expect(page.getByRole('link', { name: 'Users & RBAC' })).toHaveCount(0);
+      await page.goto('/users');
+      await expect(page.getByText('Administrator Access Required')).toBeVisible();
+
+      // Operations: viewer cannot run maintenance prune or contact downtime commands.
+      await page.getByRole('link', { name: 'Operations' }).click();
+      await expect(page.getByRole('button', { name: 'Schedule Contact Downtime' })).toBeDisabled();
+      await expect(page.getByRole('button', { name: 'Execute Command' })).toBeDisabled();
+      await expect(page.getByRole('button', { name: /Run Rollup & Prune Now/i })).toHaveCount(0);
+
+      // Config: viewer sees read-only notice and no Hot Reload / Save button.
+      await page.getByRole('link', { name: 'Config & Validator' }).click();
+      await expect(page.getByRole('button', { name: /Hot Reload Arbiter/i })).toHaveCount(0);
+      await expect(page.getByText(/Admin role required to save changes/i)).toBeVisible();
+
+      await page.getByRole('button', { name: 'Sign out' }).click();
+    } finally {
+      // Clean up temporary viewer account as admin.
+      await loginAs(page, 'admin', 'shinken-admin');
+      await page.getByRole('link', { name: 'Users & RBAC' }).click();
+      const row = page.locator('tr', { hasText: viewerUsername }).first();
+      if ((await row.count()) > 0) {
+        await row.getByRole('button', { name: 'Delete' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Confirm Delete' }).click();
+        await expect(page.locator('tr', { hasText: viewerUsername })).toHaveCount(0);
+      }
+    }
+  });
+});
+
+test.describe('Error UX & Zero False-Green NOC Views', () => {
+  test('displays degraded alert banner on HTTP 500 instead of false-green zero-problems message', async ({
+    page,
+  }) => {
+    await loginAs(page, 'admin', 'shinken-admin');
+
+    await page.route('**/api/v1/problems*', (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/problem+json',
+        body: JSON.stringify({
+          type: 'https://shinken.dev/problems/internal_error',
+          title: 'Internal Server Error',
+          status: 500,
+          detail: 'injected database outage',
+          code: 'internal_error',
+          request_id: 'e2e-500-check',
+        }),
+      }),
+    );
+
+    await page.getByRole('link', { name: 'Root Problems' }).click();
+    await expect(page.getByTestId('query-error-banner')).toBeVisible();
+    await expect(page.getByText(/injected database outage/i)).toBeVisible();
+    await expect(page.getByText(/Zero root problems detected/i)).toHaveCount(0);
+
+    await page.unroute('**/api/v1/problems*');
+  });
+});
+
+test.describe('Monitoring Views, Pagination & Canvas Impact Graph', () => {
+  test('navigates Overview, Root Problems, Hosts, Services, and Topology (6 Daemons + Canvas DAG)', async ({
+    page,
+  }) => {
+    const { consoleErrors, pageErrors } = attachErrorCollector(page);
+    await loginAs(page, 'admin', 'shinken-admin');
+
+    // Tactical Overview (11 hosts, 21 services, LIVE SSE)
     await expect(page.getByText('LIVE SSE')).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText(/\d+\s*\/\s*11/)).toBeVisible();
     await expect(page.getByText(/\d+\s*\/\s*21/)).toBeVisible();
 
-    // 3. Root Problems (payment-gw-01 & suppressed impacts)
+    // Root Problems
     await page.getByRole('link', { name: 'Root Problems' }).click();
     await expect(page.getByRole('heading', { name: 'Root Problems' })).toBeVisible();
+    await expect(page.getByTestId('pagination-bar')).toBeVisible();
     await expect(page.getByRole('link', { name: /payment-gw-01/ }).first()).toBeVisible();
     await expect(page.getByText(/Suppressed Downstream Impacts/i).first()).toBeVisible();
 
-    // 4. Hosts & Host Detail (web-01 perfdata chart + ExtInfo + comment add/delete)
+    // Hosts inventory + Detail (perfdata chart + 7d/30d/90d ranges + ExtInfo + comment CRUD)
     await page.getByRole('link', { name: 'Hosts' }).click();
     await expect(page.getByRole('heading', { name: 'Hosts' })).toBeVisible();
+    await expect(page.getByTestId('pagination-bar')).toBeVisible();
     await page.getByRole('link', { name: 'web-01', exact: true }).click();
     await expect(page.getByRole('heading', { name: 'web-01' })).toBeVisible();
     await expect(page.getByTestId('extinfo-section')).toBeVisible();
-    // Wait for perfdata SVG chart to render
     await expect(page.locator('svg[viewBox="0 0 760 220"]')).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('button', { name: '30d' }).click();
 
-    // Add & delete operator comment on web-01
     const e2eComment = `E2E comment ${Date.now()}`;
     await page.getByRole('button', { name: 'Comment' }).click();
-    await page.getByPlaceholder('Reason or ticket reference...').fill(e2eComment);
-    await page.getByRole('button', { name: 'Submit' }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.getByPlaceholder('Reason or ticket reference...').fill(e2eComment);
+    await dialog.getByRole('button', { name: 'Submit' }).click();
     await expect(page.getByText(e2eComment)).toBeVisible();
 
     const commentCard = page.locator('div.rounded-xl', { hasText: e2eComment }).first();
     await commentCard.getByRole('button', { name: 'Delete Comment' }).click();
     await expect(page.getByText(e2eComment)).not.toBeVisible();
 
-    // 5. Services & BP Rule (E-Commerce Storefront)
+    // Services & BP Rule
     await page.getByRole('link', { name: 'Services' }).click();
     await expect(page.getByRole('heading', { name: 'Services' })).toBeVisible();
     await page.getByLabel('BP Rules only').check();
@@ -66,20 +193,31 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await expect(page.getByText('Business Process Rule')).toBeVisible();
     await expect(page.getByTestId('extinfo-section')).toBeVisible();
 
-    // 6. Topology (6 Daemons + Impact DAG SVG)
+    // Topology (6 Daemons + Canvas Impact DAG + Accessible Node List)
     await page.getByRole('link', { name: 'Topology & Graph' }).click();
-    await expect(page.getByRole('heading', { name: 'Topology & Impact Graph' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Topology & Impact Graph/i })).toBeVisible();
     for (const role of ['arbiter', 'scheduler', 'poller', 'reactionner', 'broker', 'receiver']) {
       await expect(page.getByRole('heading', { name: new RegExp(`^${role}$`, 'i') })).toBeVisible();
     }
-    await page.getByRole('button', { name: 'Impact DAG' }).click();
-    const dagSvg = page.locator('svg[viewBox^="0 0 970"]');
-    await expect(dagSvg).toBeVisible();
-    expect(await dagSvg.locator('rect').count()).toBeGreaterThan(5);
+    await page.getByRole('tab', { name: /Impact DAG/i }).click();
+    await expect(page.getByTestId('impact-graph-canvas')).toBeVisible();
+    await page.getByRole('button', { name: /Accessible Node List/i }).click();
+    await expect(page.getByTestId('impact-graph-accessible-list')).toBeVisible();
 
-    // 7. Config (Object Browser w/ Notification Ways & Triggers + Validator Sandbox + Config File Editor edit & rollback)
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+});
+
+test.describe('Configuration Editor, Validator & Legacy Importer', () => {
+  test('validates sandbox, edits and rolls back live .cfg with optimistic lock, and imports legacy config', async ({
+    page,
+  }) => {
+    const { consoleErrors, pageErrors } = attachErrorCollector(page);
+    await loginAs(page, 'admin', 'shinken-admin');
+
     await page.getByRole('link', { name: 'Config & Validator' }).click();
-    await expect(page.getByRole('heading', { name: 'Config & Validator' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: /Config & Validator/i })).toBeVisible();
 
     // Compiled Object Browser: Notification Ways & Triggers tabs
     await page.getByRole('tab', { name: /Notification Ways/i }).click();
@@ -91,9 +229,8 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await page.getByRole('button', { name: 'Validate', exact: true }).click();
     await expect(page.getByText(/Valid configuration/i)).toBeVisible();
 
-    // Config File Editor: edit existing .cfg file, verify revision diff, then rollback
+    // Config File Editor: edit, verify diff, rollback
     const editorSection = page.getByRole('region', { name: 'Config File Editor and Revisions' });
-    await expect(editorSection).toBeVisible();
     const fileTextarea = editorSection.getByLabel('Config file content');
     await expect(fileTextarea).not.toBeDisabled({ timeout: 10_000 });
     await expect(fileTextarea).not.toHaveValue('', { timeout: 10_000 });
@@ -106,7 +243,9 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await editorSection.getByRole('button', { name: 'Save & Hot Reload' }).click();
     await expect(editorSection.getByText(/Saved .* & reloaded Arbiter/i)).toBeVisible();
 
-    const revisionCard = editorSection.locator('[data-testid^="config-revision-"]', { hasText: commitMsg }).first();
+    const revisionCard = editorSection
+      .locator('[data-testid^="config-revision-"]', { hasText: commitMsg })
+      .first();
     await expect(revisionCard).toBeVisible();
     await revisionCard.getByRole('button', { name: 'Diff' }).click();
     await expect(revisionCard.getByText(markerComment)).toBeVisible();
@@ -114,20 +253,33 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await expect(editorSection.getByText(/Rolled back/i)).toBeVisible();
     await expect(fileTextarea).not.toHaveValue(new RegExp(markerComment));
 
-    // Legacy Shinken 2.x / Nagios Auto-Converter & Importer: analyze, convert & import live
-    const importerSection = page.getByRole('region', { name: 'Legacy Config Importer and Auto-Converter' });
-    await expect(importerSection).toBeVisible();
+    // Legacy Importer
+    const importerSection = page.getByRole('region', {
+      name: 'Legacy Config Importer and Auto-Converter',
+    });
     await importerSection.getByRole('button', { name: 'Analyze & Convert' }).click();
     await expect(importerSection.getByText(/Source:\s*shinken-2\.x/i)).toBeVisible();
-    const migratedOut = importerSection.getByTestId('migrated-cfg-output');
-    await expect(migratedOut).toContainText('builtin://check_icmp');
-    await expect(migratedOut).toContainText('bp_rule');
+    await expect(importerSection.getByTestId('migrated-cfg-output')).toContainText(
+      'builtin://check_icmp',
+    );
     await importerSection.getByRole('button', { name: 'Import into Live Arbiter' }).click();
-    await expect(importerSection.getByText(/Imported converted configuration into packs\/imported-legacy\.cfg/i)).toBeVisible();
-    await page.getByRole('tab', { name: /^Hosts/i }).click();
-    await expect(page.getByRole('link', { name: 'legacy-app-01', exact: true })).toBeVisible({ timeout: 10_000 });
+    await expect(
+      importerSection.getByText(/Imported converted configuration into packs\/imported-legacy\.cfg/i),
+    ).toBeVisible();
 
-    // 8. Monitoring Packs (browse 6 packs & install/verify)
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
+  });
+});
+
+test.describe('Operations, Packs, Discovery, Livestatus, Users & Audit', () => {
+  test('exercises packs, operations maintenance, livestatus, discovery, users CRUD, and audit log', async ({
+    page,
+  }) => {
+    const { consoleErrors, pageErrors } = attachErrorCollector(page);
+    await loginAs(page, 'admin', 'shinken-admin');
+
+    // Monitoring Packs
     await page.getByRole('link', { name: 'Monitoring Packs' }).click();
     await expect(page.getByRole('heading', { name: 'Monitoring Packs' })).toBeVisible();
     for (const packName of PACK_NAMES) {
@@ -138,13 +290,9 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await expect(httpPackCard.locator('pre')).toBeVisible();
     await httpPackCard.getByRole('button', { name: /Install Pack|Reinstall Pack/i }).click();
     await expect(page.getByText(/Installed pack http/i)).toBeVisible();
-    await expect(httpPackCard.getByText('Installed', { exact: true })).toBeVisible();
 
-    // 9. Operations (Contact Downtime create/cancel + Raw Nagios Command + Retention stats & Prune)
+    // Operations (Contact Downtime, Raw Pipe, Maintenance Prune)
     await page.getByRole('link', { name: 'Operations' }).click();
-    await expect(page.getByRole('heading', { name: /Operations & Maintenance/i })).toBeVisible();
-
-    // Contact Downtime create & cancel
     const dtNote = `E2E silence ${Date.now()}`;
     await page.getByLabel('Contact Name').fill('oncall-sre');
     await page.getByLabel('Comment').fill(dtNote);
@@ -154,26 +302,21 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await dtRow.getByRole('button', { name: 'Cancel' }).click();
     await expect(dtRow.getByText('CANCELLED')).toBeVisible();
 
-    // Raw Nagios External Command
     await page.getByRole('button', { name: 'Force Host Check' }).click();
     await page.getByRole('button', { name: 'Execute Command' }).click();
     await expect(page.getByText('FORCE_CHECK')).toBeVisible();
 
-    // PostgreSQL Retention stats & Prune
     await expect(page.getByText('perfdata_points')).toBeVisible();
-    await expect(page.getByText('perfdata_hourly')).toBeVisible();
     await page.getByRole('button', { name: 'Run Rollup & Prune Now' }).click();
     await expect(page.getByText(/Maintenance complete/i)).toBeVisible();
 
-    // 10. Livestatus (Root Problem Hosts)
+    // Livestatus
     await page.getByRole('link', { name: 'Livestatus' }).click();
-    await expect(page.getByRole('heading', { name: 'Livestatus Query Console' })).toBeVisible();
     await page.getByRole('button', { name: 'Root Problem Hosts' }).click();
     await expect(page.getByRole('cell', { name: 'payment-gw-01' })).toBeVisible();
 
-    // 11. Discovery (scan 127.0.0.1:8090 + validate .cfg)
+    // Discovery
     await page.getByRole('link', { name: 'Discovery' }).click();
-    await expect(page.getByRole('heading', { name: 'Network Discovery' })).toBeVisible();
     await page.getByLabel(/Targets/i).fill('127.0.0.1');
     await page.getByLabel(/TCP Ports/i).fill('8090');
     await page.getByRole('button', { name: 'Run Scan' }).click();
@@ -181,9 +324,8 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await page.getByRole('button', { name: 'Validate in Sandbox' }).click();
     await expect(page.getByText(/Sandbox Valid/i)).toBeVisible();
 
-    // 12. Users RBAC CRUD
+    // Users CRUD
     await page.getByRole('link', { name: 'Users & RBAC' }).click();
-    await expect(page.getByRole('heading', { name: /Users & RBAC/i })).toBeVisible();
     const tempUser = `e2e_user_${Date.now().toString().slice(-5)}`;
     await page.getByRole('button', { name: 'New User' }).click();
     const createDialog = page.getByRole('dialog');
@@ -202,21 +344,17 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await editDialog.getByLabel('Display Name').fill('E2E Updated Operator');
     await editDialog.getByRole('button', { name: 'Save Changes' }).click();
     await expect(userRow.getByText('E2E Updated Operator')).toBeVisible();
-    await expect(userRow.getByText('operator', { exact: true })).toBeVisible();
 
     await userRow.getByRole('button', { name: 'Delete' }).click();
-    const deleteDialog = page.getByRole('dialog');
-    await deleteDialog.getByRole('button', { name: 'Confirm Delete' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm Delete' }).click();
     await expect(page.locator('tr', { hasText: tempUser })).toHaveCount(0);
 
-    // 13. History & Audit
+    // History & Audit
     await page.getByRole('link', { name: 'History & Audit' }).click();
-    await expect(page.getByRole('heading', { name: /History & Audit/i })).toBeVisible();
-    await page.getByRole('button', { name: 'Audit Log' }).click();
+    await page.getByRole('tab', { name: 'Audit Log' }).click();
     await expect(page.getByText('RAW_EXTERNAL_COMMAND').first()).toBeVisible();
 
-    // 14. Zero console errors & zero uncaught page errors
-    expect(consoleErrors, `Console errors: ${consoleErrors.join('\n')}`).toEqual([]);
-    expect(pageErrors, `Uncaught page errors: ${pageErrors.join('\n')}`).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
   });
 });

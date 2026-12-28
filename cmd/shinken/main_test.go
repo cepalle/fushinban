@@ -1,0 +1,818 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/rpc"
+)
+
+func TestRun_VersionAndHelpAndUnknownAndStrayArgs(t *testing.T) {
+	// 1. version subcommand
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"version"}, &stdout, &stderr); err != nil {
+		t.Fatalf("version failed: %v", err)
+	}
+	want := "shinken-go " + version + "\n"
+	if stdout.String() != want {
+		t.Fatalf("version output = %q, want %q", stdout.String(), want)
+	}
+
+	// Verify version is a mutable package var (ldflags -X main.version=... compatible).
+	origVer := version
+	version = "2.9.9-test"
+	defer func() { version = origVer }()
+	stdout.Reset()
+	if err := run([]string{"version"}, &stdout, &stderr); err != nil {
+		t.Fatalf("version after injection failed: %v", err)
+	}
+	if stdout.String() != "shinken-go 2.9.9-test\n" {
+		t.Fatalf("injected version output = %q", stdout.String())
+	}
+
+	// 2. missing subcommand -> usageError
+	stdout.Reset()
+	stderr.Reset()
+	err := run(nil, &stdout, &stderr)
+	if err == nil {
+		t.Fatal("expected error for missing subcommand")
+	}
+	var uErr usageError
+	if !errors.As(err, &uErr) {
+		t.Fatalf("expected usageError for missing subcommand, got %T: %v", err, err)
+	}
+
+	// 3. unknown subcommand -> usageError + usage text
+	stdout.Reset()
+	stderr.Reset()
+	err = run([]string{"does-not-exist"}, &stdout, &stderr)
+	if err == nil || !errors.As(err, &uErr) {
+		t.Fatalf("expected usageError for unknown subcommand, got %v", err)
+	}
+	if !strings.Contains(stderr.String(), "unknown subcommand") {
+		t.Fatalf("expected unknown subcommand message in stderr, got %q", stderr.String())
+	}
+
+	// 4. help / -h / --help exit cleanly with nil error
+	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"broker", "-h"}, {"arbiter", "--help"}} {
+		stdout.Reset()
+		stderr.Reset()
+		if err := run(args, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) returned unexpected error: %v", args, err)
+		}
+		if stdout.Len() == 0 && stderr.Len() == 0 {
+			t.Fatalf("run(%v) produced no help output", args)
+		}
+	}
+
+	// 5. Stray positional args rejected across non-positional subcommands
+	strayCases := [][]string{
+		{"version", "stray"},
+		{"help", "stray"},
+		{"check-config", "stray"},
+		{"migrate-config", "stray"},
+		{"import-legacy-data", "stray"},
+		{"discover", "stray"},
+		{"migrate", "stray"},
+		{"packs", "list", "stray"},
+		{"all-in-one", "stray"},
+		{"arbiter", "stray"},
+		{"scheduler", "stray"},
+		{"poller", "stray"},
+		{"reactionner", "stray"},
+		{"receiver", "stray"},
+		{"broker", "stray"},
+	}
+	for _, tc := range strayCases {
+		stdout.Reset()
+		stderr.Reset()
+		err := run(tc, &stdout, &stderr)
+		if err == nil {
+			t.Fatalf("run(%v): expected error for stray positional arg, got nil", tc)
+		}
+		if !errors.As(err, &uErr) {
+			t.Fatalf("run(%v): expected usageError, got %T: %v", tc, err, err)
+		}
+		if !strings.Contains(err.Error(), "unexpected positional") {
+			t.Fatalf("run(%v): expected 'unexpected positional' in error, got %q", tc, err.Error())
+		}
+	}
+}
+
+func TestRun_CheckConfigValidAndInvalid(t *testing.T) {
+	// Valid config directory.
+	validDir := t.TempDir()
+	validCfg := `
+define timeperiod {
+	timeperiod_name 24x7
+	alias           Always
+	monday          00:00-24:00
+}
+define command {
+	command_name check_ok
+	command_line builtin://check_dummy 0 OK
+}
+define host {
+	host_name          web-01
+	address            10.0.0.1
+	check_command      check_ok
+	check_period       24x7
+	max_check_attempts 3
+}
+`
+	if err := os.WriteFile(filepath.Join(validDir, "main.cfg"), []byte(validCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"check-config", "--config-dir", validDir}, &stdout, &stderr); err != nil {
+		t.Fatalf("check-config on valid dir failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "Configuration OK") || !strings.Contains(stdout.String(), "hosts=1") {
+		t.Fatalf("unexpected check-config output:\n%s", stdout.String())
+	}
+
+	// Invalid config directory (host references missing check_command).
+	invalidDir := t.TempDir()
+	invalidCfg := `
+define host {
+	host_name     broken-host
+	address       10.0.0.2
+	check_command does_not_exist
+}
+`
+	if err := os.WriteFile(filepath.Join(invalidDir, "broken.cfg"), []byte(invalidCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"check-config", "--config-dir", invalidDir}, &stdout, &stderr); err == nil {
+		t.Fatalf("expected check-config to fail on invalid config, stdout:\n%s", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "ERROR") {
+		t.Fatalf("expected ERROR line in check-config stdout, got:\n%s", stdout.String())
+	}
+}
+
+func TestRun_PacksListInstallHelpAndFlagParsing(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+
+	// 1. packs list shows built-in monitoring packs
+	if err := run([]string{"packs", "list"}, &stdout, &stderr); err != nil {
+		t.Fatalf("packs list failed: %v", err)
+	}
+	out := stdout.String()
+	for _, want := range []string{"NAME", "linux", "http", "postgresql"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("packs list output missing %q:\n%s", want, out)
+		}
+	}
+
+	// 2. packs install -h / --help works cleanly (exit 0 / nil err) and prints usage
+	for _, args := range [][]string{
+		{"packs", "-h"},
+		{"packs", "install", "-h"},
+		{"packs", "install", "--help"},
+		{"packs", "install", "linux", "-h"},
+	} {
+		stdout.Reset()
+		stderr.Reset()
+		if err := run(args, &stdout, &stderr); err != nil {
+			t.Fatalf("run(%v) failed: %v", args, err)
+		}
+		if !strings.Contains(stderr.String(), "Usage:") {
+			t.Fatalf("run(%v) expected Usage in stderr, got %q", args, stderr.String())
+		}
+	}
+
+	// 3. Install supports BOTH `<name> --config-dir <dir>` AND `--config-dir <dir> <name>`
+	makeBaseCfgDir := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		base := `
+define timeperiod {
+	timeperiod_name 24x7
+	alias           Always
+	sunday          00:00-24:00
+	monday          00:00-24:00
+	tuesday         00:00-24:00
+	wednesday       00:00-24:00
+	thursday        00:00-24:00
+	friday          00:00-24:00
+	saturday        00:00-24:00
+}
+define contactgroup {
+	contactgroup_name ops
+	alias             Ops
+}
+define host {
+	name                   generic-host
+	register               0
+	check_period           24x7
+	notification_period    24x7
+	contact_groups         ops
+	max_check_attempts     3
+}
+define service {
+	name                   generic-service
+	register               0
+	check_period           24x7
+	notification_period    24x7
+	contact_groups         ops
+	max_check_attempts     3
+}
+`
+		if err := os.WriteFile(filepath.Join(dir, "base.cfg"), []byte(base), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	dir1 := makeBaseCfgDir(t)
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"packs", "install", "linux", "--config-dir", dir1}, &stdout, &stderr); err != nil {
+		t.Fatalf("packs install <name> --config-dir failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir1, "packs", "pack-linux.cfg")); err != nil {
+		t.Fatalf("expected pack-linux.cfg installed: %v", err)
+	}
+
+	dir2 := makeBaseCfgDir(t)
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"packs", "install", "--config-dir", dir2, "linux"}, &stdout, &stderr); err != nil {
+		t.Fatalf("packs install --config-dir <name> failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir2, "packs", "pack-linux.cfg")); err != nil {
+		t.Fatalf("expected pack-linux.cfg installed in dir2: %v", err)
+	}
+
+	// 4. Stray extra positional arg on packs install rejected
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"packs", "install", "linux", "--config-dir", dir2, "extra-arg"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error for extra positional arg on packs install")
+	}
+
+	// 5. Custom --packs-dir overlay works in both packs list and packs install
+	customPacksDir := t.TempDir()
+	customPackPath := filepath.Join(customPacksDir, "custom-app")
+	if err := os.MkdirAll(customPackPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customPackPath, "pack.json"), []byte(`{
+		"name": "custom-app",
+		"version": "1.2.3",
+		"category": "custom",
+		"tags": ["app"],
+		"description": "Custom test overlay pack"
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customPackPath, "commands.cfg"), []byte(`
+define command {
+	command_name check_custom_app
+	command_line builtin://check_dummy 0 CustomOK
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"packs", "list", "--packs-dir", customPacksDir}, &stdout, &stderr); err != nil {
+		t.Fatalf("packs list --packs-dir failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "custom-app") || !strings.Contains(stdout.String(), "linux") {
+		t.Fatalf("expected both custom-app and built-in linux in overlay list:\n%s", stdout.String())
+	}
+
+	dir3 := makeBaseCfgDir(t)
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"packs", "install", "--packs-dir", customPacksDir, "--config-dir", dir3, "custom-app"}, &stdout, &stderr); err != nil {
+		t.Fatalf("packs install custom overlay failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir3, "packs", "pack-custom-app.cfg")); err != nil {
+		t.Fatalf("expected pack-custom-app.cfg installed: %v", err)
+	}
+}
+
+func TestFailFast_MissingOrWeakJWTSecret(t *testing.T) {
+	t.Setenv("SHINKEN_JWT_SECRET", "")
+	t.Setenv("SHINKEN_DEV_MODE", "false")
+	t.Setenv("SHINKEN_RPC_TOKEN", "strong-rpc-token-for-test")
+
+	for _, sub := range []string{"all-in-one", "broker"} {
+		var stdout, stderr bytes.Buffer
+		err := run([]string{sub}, &stdout, &stderr)
+		if err == nil {
+			t.Fatalf("%s: expected fail-fast error on empty SHINKEN_JWT_SECRET when --dev-mode=false", sub)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "jwt secret") {
+			t.Fatalf("%s: expected JWT secret error, got: %v", sub, err)
+		}
+
+		// Short (<32 byte) JWT secret also rejected in production mode.
+		stdout.Reset()
+		stderr.Reset()
+		err = run([]string{sub, "--jwt-secret", "too-short-secret"}, &stdout, &stderr)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "jwt secret") {
+			t.Fatalf("%s: expected fail-fast error on short JWT secret, got: %v", sub, err)
+		}
+
+		// Hardcoded weak secret rejected EVEN with --dev-mode=true.
+		stdout.Reset()
+		stderr.Reset()
+		err = run([]string{sub, "--dev-mode", "--jwt-secret", "shinken-go-dev-secret-change-in-production"}, &stdout, &stderr)
+		if err == nil || !strings.Contains(strings.ToLower(err.Error()), "jwt secret") {
+			t.Fatalf("%s: expected fail-fast error on hardcoded weak JWT secret even in dev mode, got: %v", sub, err)
+		}
+	}
+}
+
+func TestFailFast_EmptyRPCTokenOnNonLoopback(t *testing.T) {
+	t.Setenv("SHINKEN_RPC_TOKEN", "")
+	t.Setenv("SHINKEN_ALLOW_INSECURE_RPC", "false")
+	t.Setenv("SHINKEN_DEV_MODE", "false")
+	t.Setenv("SHINKEN_RPC_TLS_CA", "")
+	t.Setenv("SHINKEN_JWT_SECRET", strings.Repeat("s", 32))
+
+	// CLI fail-fast on 0.0.0.0 across all standalone network daemons.
+	for _, sub := range []string{"arbiter", "scheduler", "poller", "reactionner", "receiver", "broker"} {
+		var stdout, stderr bytes.Buffer
+		err := run([]string{sub, "--listen", "0.0.0.0:17777"}, &stdout, &stderr)
+		if err == nil {
+			t.Fatalf("%s: expected fail-fast error on 0.0.0.0 with empty SHINKEN_RPC_TOKEN", sub)
+		}
+		if !strings.Contains(err.Error(), "SHINKEN_RPC_TOKEN") {
+			t.Fatalf("%s: expected SHINKEN_RPC_TOKEN guidance in error, got: %v", sub, err)
+		}
+	}
+
+	// Unit matrix for validateRPCSecurity.
+	cases := []struct {
+		name             string
+		addr             string
+		token            string
+		tlsCfg           rpc.TLSConfig
+		allowInsecureRPC bool
+		devMode          bool
+		wantErr          bool
+	}{
+		{name: "wildcard_empty_rejected", addr: ":7770", wantErr: true},
+		{name: "ipv4_any_empty_rejected", addr: "0.0.0.0:7770", wantErr: true},
+		{name: "ipv6_any_empty_rejected", addr: "[::]:7770", wantErr: true},
+		{name: "lan_ip_empty_rejected", addr: "10.0.0.5:7770", wantErr: true},
+		{name: "loopback_ipv4_allowed", addr: "127.0.0.1:7770", wantErr: false},
+		{name: "loopback_ipv6_allowed", addr: "[::1]:7770", wantErr: false},
+		{name: "localhost_allowed", addr: "localhost:7770", wantErr: false},
+		{name: "token_provided_allowed", addr: "0.0.0.0:7770", token: "secret-tok", wantErr: false},
+		{name: "mtls_ca_provided_allowed", addr: "0.0.0.0:7770", tlsCfg: rpc.TLSConfig{CAFile: "/ca.pem"}, wantErr: false},
+		{name: "allow_insecure_flag_allowed", addr: "0.0.0.0:7770", allowInsecureRPC: true, wantErr: false},
+		{name: "dev_mode_flag_allowed", addr: "0.0.0.0:7770", devMode: true, wantErr: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateRPCSecurity(tc.addr, tc.token, tc.tlsCfg, tc.allowInsecureRPC, tc.devMode, nil)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestAddRetentionFlags_AllEnvVarsAndDefaults(t *testing.T) {
+	// 1. All 5 retention day env vars + interval explicitly set.
+	t.Setenv("SHINKEN_RETENTION_PERFDATA_DAYS", "14")
+	t.Setenv("SHINKEN_RETENTION_ROLLUP_DAYS", "180")
+	t.Setenv("SHINKEN_RETENTION_HISTORY_DAYS", "60")
+	t.Setenv("SHINKEN_RETENTION_NOTIFICATION_DAYS", "45")
+	t.Setenv("SHINKEN_RETENTION_AUDIT_DAYS", "730")
+	t.Setenv("SHINKEN_RETENTION_INTERVAL", "30m")
+
+	fs := newFlagSet("test-ret", &bytes.Buffer{})
+	ret := addRetentionFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	pol := ret.Policy()
+	if pol.PerfdataDays != 14 || pol.HourlyRollupDays != 180 || pol.HistoryDays != 60 || pol.NotificationDays != 45 || pol.AuditDays != 730 {
+		t.Fatalf("unexpected retention policy: %+v", pol)
+	}
+	if ret.Interval != 30*time.Minute {
+		t.Fatalf("retention interval = %v, want 30m", ret.Interval)
+	}
+
+	// 2. When SHINKEN_RETENTION_NOTIFICATION_DAYS is unset, NotificationDays defaults to HistoryDays.
+	t.Setenv("SHINKEN_RETENTION_NOTIFICATION_DAYS", "")
+	t.Setenv("SHINKEN_RETENTION_HISTORY_DAYS", "120")
+
+	fs2 := newFlagSet("test-ret-default-notif", &bytes.Buffer{})
+	ret2 := addRetentionFlags(fs2)
+	if err := fs2.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := ret2.Policy().NotificationDays; got != 120 {
+		t.Fatalf("NotificationDays = %d, want fallback to HistoryDays=120", got)
+	}
+}
+
+func TestAddAPIFlags_EnvVarsAndValidation(t *testing.T) {
+	t.Setenv("SHINKEN_API_ADDR", "127.0.0.1:9090")
+	t.Setenv("SHINKEN_CORS_ORIGINS", "https://ui.example.com, https://ops.example.com")
+	t.Setenv("SHINKEN_TRUSTED_PROXIES", "10.0.0.0/8, 192.168.1.10")
+	t.Setenv("SHINKEN_DEV_MODE", "true")
+	t.Setenv("SHINKEN_ALLOW_INSECURE_RPC", "true")
+	t.Setenv("SHINKEN_ALLOW_INSECURE_COOKIES", "false")
+	t.Setenv("SHINKEN_METRICS_TOKEN", "prom-secret")
+	t.Setenv("SHINKEN_PROTECT_METRICS", "true")
+	t.Setenv("SHINKEN_JWT_SECRET", strings.Repeat("k", 32))
+	t.Setenv("SHINKEN_ADMIN_USER", "superadmin")
+	t.Setenv("SHINKEN_ADMIN_PASSWORD", "supersecret-password")
+	t.Setenv("SHINKEN_OIDC_ISSUER_URL", "https://idp.example.com")
+	t.Setenv("SHINKEN_OIDC_CLIENT_ID", "shinken-web")
+	t.Setenv("SHINKEN_OIDC_CLIENT_SECRET", "oidc-secret")
+	t.Setenv("SHINKEN_OIDC_REDIRECT_URL", "https://ui.example.com/api/v1/auth/oidc/callback")
+	t.Setenv("SHINKEN_OIDC_ADMIN_GROUPS", "sre,platform")
+	t.Setenv("SHINKEN_OIDC_OPERATOR_GROUPS", "ops")
+	t.Setenv("SHINKEN_OIDC_DEFAULT_ROLE", "viewer")
+	t.Setenv("SHINKEN_OIDC_DISPLAY_NAME", "Corp SSO")
+
+	fs := newFlagSet("test-api", &bytes.Buffer{})
+	cfg := addAPIFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+
+	if cfg.Addr != "127.0.0.1:9090" {
+		t.Fatalf("Addr = %q", cfg.Addr)
+	}
+	if origins := splitCSV(cfg.CORSOrigins); len(origins) != 2 || origins[0] != "https://ui.example.com" || origins[1] != "https://ops.example.com" {
+		t.Fatalf("CORSOrigins = %v", origins)
+	}
+	// DevMode auto-enables AllowInsecureCookies even when SHINKEN_ALLOW_INSECURE_COOKIES=false.
+	if !cfg.effectiveAllowInsecureCookies() {
+		t.Fatal("expected effectiveAllowInsecureCookies=true when DevMode=true")
+	}
+	if cfg.MetricsToken != "prom-secret" || !cfg.ProtectMetrics {
+		t.Fatalf("unexpected metrics settings: token=%q protect=%v", cfg.MetricsToken, cfg.ProtectMetrics)
+	}
+	oidc := cfg.oidcConfig()
+	if !oidc.Enabled() || oidc.DisplayName != "Corp SSO" || len(oidc.AdminGroups) != 2 || !oidc.AllowInsecureCookies {
+		t.Fatalf("unexpected OIDC config: %+v", oidc)
+	}
+
+	proxies, apiTLS, _, err := cfg.validateAndPrepare(nil)
+	if err != nil {
+		t.Fatalf("validateAndPrepare failed: %v", err)
+	}
+	if len(proxies) != 2 || apiTLS != nil {
+		t.Fatalf("unexpected proxies=%v apiTLS=%v", proxies, apiTLS)
+	}
+
+	// Invalid CIDR in --trusted-proxies fails fast.
+	cfg.TrustedProxies = "not-a-cidr"
+	if _, _, _, err := cfg.validateAndPrepare(nil); err == nil {
+		t.Fatal("expected error for invalid trusted proxy CIDR")
+	}
+}
+
+func TestAddLivestatusNSCAAndDBFlags(t *testing.T) {
+	// Default livestatus addr is loopback 127.0.0.1:6557.
+	t.Setenv("SHINKEN_LIVESTATUS_ALLOWED_CIDRS", "127.0.0.1/32,10.20.0.0/16")
+	fs := newFlagSet("test-ls", &bytes.Buffer{})
+	ls := addLivestatusFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if ls.Addr != "127.0.0.1:6557" {
+		t.Fatalf("default livestatus addr = %q, want 127.0.0.1:6557", ls.Addr)
+	}
+	cidrs, tlsCfg, err := ls.prepare()
+	if err != nil || len(cidrs) != 2 || tlsCfg != nil {
+		t.Fatalf("livestatus prepare failed: cidrs=%v tls=%v err=%v", cidrs, tlsCfg, err)
+	}
+
+	// Mismatched NSCA TLS cert without key fails closed.
+	nscaFS := newFlagSet("test-nsca", &bytes.Buffer{})
+	nscaCfg := addNSCAFlags(nscaFS)
+	if err := nscaFS.Parse([]string{"--nsca-tls-cert", "/tmp/only-cert.pem"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nscaCfg.prepareTLS(); err == nil {
+		t.Fatal("expected error when only --nsca-tls-cert is provided without --nsca-tls-key")
+	}
+
+	// DB auto-migrate default respects caller default and SHINKEN_AUTO_MIGRATE override.
+	dbFS1 := newFlagSet("test-db-arbiter", &bytes.Buffer{})
+	dbArb := addDBFlags(dbFS1, false)
+	_ = dbFS1.Parse(nil)
+	if dbArb.AutoMigrate {
+		t.Fatal("expected Arbiter AutoMigrate default false")
+	}
+	t.Setenv("SHINKEN_AUTO_MIGRATE", "true")
+	dbFS2 := newFlagSet("test-db-arbiter-env", &bytes.Buffer{})
+	dbArbEnv := addDBFlags(dbFS2, false)
+	_ = dbFS2.Parse(nil)
+	if !dbArbEnv.AutoMigrate {
+		t.Fatal("expected SHINKEN_AUTO_MIGRATE=true to override default")
+	}
+}
+
+func TestBuildLogger_JSONAndTextAndLevels(t *testing.T) {
+	// JSON format at debug level emits structured JSON including debug records.
+	var jsonBuf bytes.Buffer
+	jsonLog, err := buildLogger("json", "debug", &jsonBuf)
+	if err != nil {
+		t.Fatalf("buildLogger(json, debug) failed: %v", err)
+	}
+	jsonLog.Debug("hello json", "k", "v")
+	var parsed map[string]any
+	if err := json.Unmarshal(jsonBuf.Bytes(), &parsed); err != nil {
+		t.Fatalf("expected valid JSON log line, got %q: %v", jsonBuf.String(), err)
+	}
+	if parsed["msg"] != "hello json" || parsed["level"] != "DEBUG" || parsed["k"] != "v" {
+		t.Fatalf("unexpected JSON log payload: %+v", parsed)
+	}
+
+	// Text format at warn level drops info logs and writes key=value text for warn.
+	var textBuf bytes.Buffer
+	textLog, err := buildLogger("text", "warn", &textBuf)
+	if err != nil {
+		t.Fatalf("buildLogger(text, warn) failed: %v", err)
+	}
+	textLog.Info("should be filtered")
+	if textBuf.Len() != 0 {
+		t.Fatalf("expected info message filtered at warn level, got %q", textBuf.String())
+	}
+	textLog.Warn("warning visible", "code", 42)
+	if !strings.Contains(textBuf.String(), "level=WARN") || !strings.Contains(textBuf.String(), "code=42") {
+		t.Fatalf("unexpected text log output: %q", textBuf.String())
+	}
+
+	// Invalid format and level rejected cleanly.
+	if _, err := buildLogger("xml", "info", &bytes.Buffer{}); err == nil {
+		t.Fatal("expected error for invalid log format")
+	}
+	if _, err := buildLogger("text", "verbose", &bytes.Buffer{}); err == nil {
+		t.Fatal("expected error for invalid log level")
+	}
+
+	// Global --log-format/--log-level before subcommand and per-subcommand override both validate.
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"--log-format", "invalid-fmt", "arbiter", "--listen", "127.0.0.1:0"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected invalid global --log-format to fail")
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"arbiter", "--log-level", "invalid-lvl", "--listen", "127.0.0.1:0"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected invalid subcommand --log-level to fail")
+	}
+}
+
+func TestFailClosed_PartialRPCAndAPITLSConfig(t *testing.T) {
+	// Partial RPC TLS (only CA without cert/key) must fail closed.
+	if _, err := prepareServerTLS(rpc.TLSConfig{CAFile: "/nonexistent/ca.pem"}); err == nil {
+		t.Fatal("expected prepareServerTLS to fail closed when CAFile set without CertFile/KeyFile")
+	}
+	// Partial API TLS (only cert without key) must fail closed.
+	if _, err := prepareOptionalServerTLS("/nonexistent/cert.pem", "", "", "api"); err == nil {
+		t.Fatal("expected prepareOptionalServerTLS to fail closed when only cert is set")
+	}
+	// Missing cert/key files on disk must fail closed before binding listeners.
+	if _, err := prepareOptionalServerTLS("/nonexistent/cert.pem", "/nonexistent/key.pem", "", "api"); err == nil {
+		t.Fatal("expected prepareOptionalServerTLS to fail closed for nonexistent files")
+	}
+}
+
+func TestArbiterFlags_EnvFallbacks(t *testing.T) {
+	t.Setenv("SHINKEN_HEARTBEAT_INTERVAL", "7s")
+	t.Setenv("SHINKEN_MAX_MISSED", "5")
+	t.Setenv("SHINKEN_READ_ONLY_CONFIG", "true")
+	t.Setenv("SHINKEN_RPC_TOKEN", "arbiter-token")
+	t.Setenv("SHINKEN_RPC_TLS_CA", "/nonexistent/ca.pem")
+
+	// Verify runArbiter parses all new flags/env vars cleanly and fails closed on invalid TLS (proving parse succeeded).
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"arbiter", "--listen", "0.0.0.0:17779"}, &stdout, &stderr)
+	if err == nil {
+		t.Fatal("expected fail-closed TLS error")
+	}
+	if !strings.Contains(err.Error(), "rpc tls") {
+		t.Fatalf("expected rpc tls fail-closed error, got: %v", err)
+	}
+	if envDuration("SHINKEN_HEARTBEAT_INTERVAL", 3*time.Second) != 7*time.Second {
+		t.Fatal("SHINKEN_HEARTBEAT_INTERVAL fallback not read")
+	}
+	if envInt("SHINKEN_MAX_MISSED", 3) != 5 {
+		t.Fatal("SHINKEN_MAX_MISSED fallback not read")
+	}
+	if !envBool("SHINKEN_READ_ONLY_CONFIG", false) {
+		t.Fatal("SHINKEN_READ_ONLY_CONFIG fallback not read")
+	}
+}
+
+func TestNewHTTPServer_Timeouts(t *testing.T) {
+	h := http.NewServeMux()
+	sseSrv := newHTTPServer(":8090", h, nil, true)
+	if sseSrv.ReadHeaderTimeout != 5*time.Second || sseSrv.ReadTimeout != 30*time.Second ||
+		sseSrv.IdleTimeout != 60*time.Second || sseSrv.MaxHeaderBytes != 1<<20 || sseSrv.WriteTimeout != 0 {
+		t.Fatalf("unexpected SSE server timeouts: %+v", sseSrv)
+	}
+
+	rpcSrv := newHTTPServer(":7770", h, nil, false)
+	if rpcSrv.ReadHeaderTimeout != 5*time.Second || rpcSrv.ReadTimeout != 30*time.Second ||
+		rpcSrv.IdleTimeout != 60*time.Second || rpcSrv.MaxHeaderBytes != 1<<20 || rpcSrv.WriteTimeout != 60*time.Second {
+		t.Fatalf("unexpected RPC server timeouts: %+v", rpcSrv)
+	}
+}
+
+func TestShutdownServersConcurrentlyAndOrderedLifecycle(t *testing.T) {
+	// 1. Two servers with stalled requests shut down concurrently in ~1*timeout (not 2*timeout).
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+
+	started := make(chan struct{}, 2)
+	makeStalledServer := func() (*http.Server, net.Listener) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := newHTTPServer(ln.Addr().String(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started <- struct{}{}
+			select {
+			case <-blockCh:
+			case <-r.Context().Done():
+			}
+		}), nil, true)
+		go func() { _ = srv.Serve(ln) }()
+		return srv, ln
+	}
+
+	s1, l1 := makeStalledServer()
+	s2, l2 := makeStalledServer()
+
+	// Open one in-flight request against each server so Shutdown blocks until timeout fallback Close().
+	go func() { _, _ = http.Get("http://" + l1.Addr().String()) }()
+	go func() { _, _ = http.Get("http://" + l2.Addr().String()) }()
+	<-started
+	<-started
+
+	t0 := time.Now()
+	shutdownServersConcurrently(150*time.Millisecond, s1, s2)
+	elapsed := time.Since(t0)
+	if elapsed >= 280*time.Millisecond {
+		t.Fatalf("expected concurrent shutdown in ~150ms, took %v (sequential starvation?)", elapsed)
+	}
+
+	// 2. runOrderedLifecycle stops listeners strictly BEFORE cancelling daemonCtx.
+	var (
+		mu     sync.Mutex
+		events []string
+	)
+	record := func(ev string) {
+		mu.Lock()
+		events = append(events, ev)
+		mu.Unlock()
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := newHTTPServer(ln.Addr().String(), http.NewServeMux(), nil, false)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	auxStarted := make(chan struct{})
+	daemonStarted := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		done <- runOrderedLifecycle(
+			ctx,
+			[]managedHTTPServer{{srv: srv, ln: ln}},
+			[]managedAuxListener{{
+				run: func(auxCtx context.Context) error {
+					close(auxStarted)
+					<-auxCtx.Done()
+					record("aux_stopped")
+					return nil
+				},
+			}},
+			func(daemonCtx context.Context) error {
+				close(daemonStarted)
+				<-daemonCtx.Done()
+				record("daemon_stopped")
+				return nil
+			},
+			time.Second,
+		)
+	}()
+
+	<-auxStarted
+	<-daemonStarted
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("runOrderedLifecycle returned error: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 2 || events[0] != "aux_stopped" || events[1] != "daemon_stopped" {
+		t.Fatalf("expected ordered shutdown [aux_stopped daemon_stopped], got %v", events)
+	}
+}
+
+func TestHelmEnvVarsExistInGoSource(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	templatesDir := filepath.Join(repoRoot, "deploy", "helm", "shinken-go", "templates")
+	entries, err := os.ReadDir(templatesDir)
+	if err != nil {
+		t.Fatalf("read helm templates dir %s: %v", templatesDir, err)
+	}
+
+	// Extract every `name: SHINKEN_*` env var across all Helm YAML/template files.
+	envRe := regexp.MustCompile(`(?m)^\s*-?\s*name:\s*(SHINKEN_[A-Z0-9_]+)\b`)
+	helmEnvs := make(map[string][]string)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(e.Name()))
+		if ext != ".yaml" && ext != ".yml" && ext != ".tpl" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(templatesDir, e.Name()))
+		if err != nil {
+			t.Fatalf("read template %s: %v", e.Name(), err)
+		}
+		for _, m := range envRe.FindAllStringSubmatch(string(raw), -1) {
+			name := m[1]
+			helmEnvs[name] = append(helmEnvs[name], e.Name())
+		}
+	}
+	if len(helmEnvs) < 20 {
+		t.Fatalf("expected >=20 SHINKEN_* env vars in Helm templates, found only %d: %v", len(helmEnvs), helmEnvs)
+	}
+
+	// Collect all non-test Go source code in cmd/shinken/ and internal/.
+	var goCorpus strings.Builder
+	for _, rel := range []string{"cmd/shinken", "internal"} {
+		root := filepath.Join(repoRoot, rel)
+		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+				return nil
+			}
+			b, readErr := os.ReadFile(p)
+			if readErr != nil {
+				return readErr
+			}
+			goCorpus.Write(b)
+			goCorpus.WriteByte('\n')
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", root, err)
+		}
+	}
+	corpus := goCorpus.String()
+
+	var missing []string
+	for envName := range helmEnvs {
+		if !strings.Contains(corpus, `"`+envName+`"`) {
+			missing = append(missing, envName+" (from "+strings.Join(helmEnvs[envName], ",")+")")
+		}
+	}
+	sort.Strings(missing)
+	if len(missing) > 0 {
+		t.Fatalf("Helm templates reference SHINKEN_* env vars missing from Go source code:\n  - %s", strings.Join(missing, "\n  - "))
+	}
+}

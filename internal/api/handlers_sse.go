@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
+	"github.com/cepalle/shinken-go/internal/domain"
 )
 
 const (
@@ -70,7 +70,7 @@ func isPerfdataEvent(evType string) bool {
 
 // Record stores an event into the bounded replay ring buffer with a monotonic ID
 // and broadcasts it to all active SSE clients without blocking.
-func (h *sseHub) Record(ev broker.StreamEvent) uint64 {
+func (h *sseHub) Record(ev domain.StreamEvent) uint64 {
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return 0

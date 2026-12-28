@@ -10,27 +10,8 @@ import (
 	"sync"
 )
 
-var additiveKeys = map[string]bool{
-	"parents":                     true,
-	"hostgroups":                  true,
-	"hostgroup_name":              true,
-	"servicegroups":               true,
-	"service_groups":              true,
-	"contacts":                    true,
-	"contact_groups":              true,
-	"contactgroups":               true,
-	"members":                     true,
-	"exclude":                     true,
-	"realm_members":               true,
-	"modules":                     true,
-	"check_modulations":           true,
-	"result_modulations":          true,
-	"business_impact_modulations": true,
-	"criticity_modulations":       true,
-	"macro_modulations":           true,
-	"notificationways":            true,
-	"triggers":                    true,
-}
+// Additive "+" inheritance directives are declared in objectSpecs and
+// materialized into additiveKeys at package init (see object_spec.go).
 
 // ResolveInheritance expands Nagios/Shinken templates (register 0 + use t1,t2),
 // additive "+" list directives, "null" directive cancellations, and detects cycles.
