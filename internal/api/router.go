@@ -109,6 +109,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/impact-graph", s.requireAuth(s.handleImpactGraph))
 	m.HandleFunc("GET /api/v1/config", s.requireAuth(s.handleGetConfig))
 	m.HandleFunc("POST /api/v1/config/validate", s.requireAuth(s.handleValidateConfig))
+	m.HandleFunc("POST /api/v1/config/migrate", s.requireAuth(s.handleMigrateConfig))
 	m.HandleFunc("POST /api/v1/config/reload", s.requireRole([]string{"admin"}, s.handleReloadConfig))
 	m.HandleFunc("GET /api/v1/config/files", s.requireAuth(s.handleListConfigFiles))
 	m.HandleFunc("GET /api/v1/config/file", s.requireAuth(s.handleGetConfigFile))

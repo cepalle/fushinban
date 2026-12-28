@@ -18,6 +18,8 @@ import type {
   ImpactGraphData,
   InstallPackResponse,
   LivestatusResult,
+  MigrateConfigRequest,
+  MigrateConfigResponse,
   NotificationLogEntry,
   ObjectType,
   OIDCConfigResponse,
@@ -288,6 +290,11 @@ export const api = {
   rollbackConfigRevision: (id: number) =>
     apiRequest<RollbackRevisionResponse>(`/api/v1/config/revisions/${id}/rollback`, {
       method: 'POST',
+    }),
+  migrateConfig: (payload: MigrateConfigRequest) =>
+    apiRequest<MigrateConfigResponse>('/api/v1/config/migrate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
   // v3: Monitoring Packs
   listPacks: () => apiRequest<PackManifest[]>('/api/v1/packs'),

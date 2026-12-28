@@ -51,7 +51,8 @@ flowchart LR
 ```
 
 ### Complete Feature Set
-- **Full Nagios/Shinken `.cfg` Engine** (`internal/config`): `shinken.cfg` (`cfg_file`, `cfg_dir`, `$USERn$`), multi-template inheritance (`register 0`, `use a,b`), additive `+` lists, `null` cancellations, `_CUSTOM_VARS`, wildcard `*` / `!exclude`, `hostextinfo`/`serviceextinfo` (`notes`, `notes_url`, `action_url`, `icon_image`, `2d_coords`), cycle detection, and SHA-256 config hashing.
+- **Full Nagios/Shinken `.cfg` Engine & Legacy Compatibility** (`internal/config`): `shinken.cfg` / `nagios.cfg` (`cfg_file`, `cfg_dir`, `resource_file`, `$USERn$`, `interval_length`), multi-line `\` continuations, multi-template inheritance (`register 0`, `use a,b`), additive `+` lists, `null` cancellations, `_CUSTOM_VARS`, wildcard `*` / `!exclude`, **Shinken 2.x host-template service attachment**, **`duplicate_foreach`** macro expansion, **`check_command bp_rule!...`**, legacy aliases (`criticity`, `normal_check_interval`, `retry_check_interval`), `hostextinfo`/`serviceextinfo`, cycle detection, and SHA-256 config hashing.
+- **Automatic Legacy Migration Engine (`shinken migrate-config`, `POST /api/v1/config/migrate` & WebUI Importer)**: converts existing client Shinken 2.x / Nagios 3/4 configs into canonical Shinken-Go `.cfg` files (auto-rewriting `check_http`, `check_tcp`, `check_dns`, `check_ping`/`check_icmp`, `check_snmp`, `check_nrpe`, `check_ssl_cert`, `check_dummy`, and shell mail pipelines to pure-Go `builtin://` equivalents, mapping legacy Python `define module` blocks to native Shinken-Go capabilities, normalizing `interval_length=60` intervals, and validating the converted output).
 - **All 4 Shinken Modulations**: `checkmodulation`, `resultmodulation`, `businessimpactmodulation`, and `macromodulation` evaluated dynamically per timeperiod.
 - **Safe Declarative Triggers** (`internal/trigger`): AST-based replacement for legacy Python `eval()` triggers (`state == CRITICAL && metric("http_ms") > 150` → `set_exit_code`, `set_output`, `add_metric`, `set_business_impact`) with zero arbitrary code execution.
 - **Notification Ways & Contact Downtimes**: multi-channel `notificationway` routing per contact (`min_business_impact`, timeperiods, options) and contact-level maintenance/vacation windows persisted across Scheduler failovers.
@@ -110,6 +111,9 @@ go run ./cmd/shinken check-config --config-dir ./configs/demo
 go run ./cmd/shinken check-config --config-dir ./configs/cluster
 go run ./cmd/shinken packs list
 go run ./cmd/shinken packs install redis --config-dir ./configs/demo
+
+# Auto-migrate an existing client Shinken 2.x / Nagios 3/4 configuration directory
+go run ./cmd/shinken migrate-config --from ./internal/config/testdata/legacy-shinken --to ./migrated-out --convert-plugins=true
 
 # Run network discovery scan from CLI
 go run ./cmd/shinken discover --targets 127.0.0.1 --ports 5433,8085,8090 --config-dir ./configs/demo

@@ -20,59 +20,118 @@ type Directive struct {
 
 // RawBlock represents an uncompiled "define <type> { ... }" object block.
 type RawBlock struct {
-	Type       string
-	File       string
-	Line       int
-	Directives map[string]Directive
-	Ordered    []Directive
+	Type               string
+	File               string
+	Line               int
+	Directives         map[string]Directive
+	Ordered            []Directive
+	InheritedTemplates map[string]bool
 }
 
 // RawConfig stores parsed blocks and top-level macros/settings.
 type RawConfig struct {
-	Blocks     []*RawBlock
-	UserMacros map[string]string
-	Source     string
-	Files      []string
+	Blocks         []*RawBlock
+	UserMacros     map[string]string
+	GlobalSettings map[string]string
+	IntervalLength int // 0 means unset (defaults to 1s); Nagios/Shinken legacy sets 60
+	Source         string
+	Files          []string
 }
 
 // ParseText parses Nagios/Shinken object configuration text (used by the API validator sandbox).
 func ParseText(filename, content string) (*RawConfig, error) {
 	rc := &RawConfig{
-		UserMacros: make(map[string]string),
-		Source:     filename,
-		Files:      []string{filename},
+		UserMacros:     make(map[string]string),
+		GlobalSettings: make(map[string]string),
+		Source:         filename,
+		Files:          []string{filename},
 	}
-	if err := parseContent(filename, content, rc, nil); err != nil {
+	if err := parseContent(filename, content, rc, func(k, v string) {
+		recordGlobalSetting(rc, k, v)
+	}); err != nil {
 		return nil, err
 	}
 	return rc, nil
 }
 
-// LoadRawDirectory loads shinken.cfg if present (following cfg_file/cfg_dir/resource_file)
-// or recursively reads all *.cfg files inside dir in deterministic sorted order.
+// ParseFiles parses a virtual set of named .cfg files in deterministic sorted order.
+func ParseFiles(files map[string]string) (*RawConfig, error) {
+	rc := &RawConfig{
+		UserMacros:     make(map[string]string),
+		GlobalSettings: make(map[string]string),
+		Source:         "inline-bundle",
+	}
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		rc.Files = append(rc.Files, name)
+		if err := parseContent(name, files[name], rc, func(k, v string) {
+			recordGlobalSetting(rc, k, v)
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return rc, nil
+}
+
+// LoadRawDirectory loads shinken.cfg (or legacy nagios.cfg) if present (following
+// cfg_file/cfg_dir/resource_file) or recursively reads all *.cfg files inside dir
+// in deterministic sorted order.
 func LoadRawDirectory(dir string) (*RawConfig, error) {
 	absDir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
 	rc := &RawConfig{
-		UserMacros: make(map[string]string),
-		Source:     absDir,
+		UserMacros:     make(map[string]string),
+		GlobalSettings: make(map[string]string),
+		Source:         absDir,
 	}
 	visited := make(map[string]bool)
 
-	mainCfg := filepath.Join(absDir, "shinken.cfg")
-	if info, statErr := os.Stat(mainCfg); statErr == nil && !info.IsDir() {
-		if err := loadMainFile(mainCfg, rc, visited); err != nil {
-			return nil, err
+	for _, candidate := range []string{"shinken.cfg", "nagios.cfg"} {
+		mainCfg := filepath.Join(absDir, candidate)
+		if info, statErr := os.Stat(mainCfg); statErr == nil && !info.IsDir() {
+			if err := loadMainFile(mainCfg, rc, visited); err != nil {
+				return nil, err
+			}
+			return rc, nil
 		}
-		return rc, nil
 	}
 
 	if err := loadDirRecursive(absDir, rc, visited); err != nil {
 		return nil, err
 	}
 	return rc, nil
+}
+
+func recordGlobalSetting(rc *RawConfig, k, v string) {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	val := strings.TrimSpace(v)
+	if lk == "" {
+		return
+	}
+	if rc.GlobalSettings == nil {
+		rc.GlobalSettings = make(map[string]string)
+	}
+	rc.GlobalSettings[lk] = val
+	if lk == "interval_length" {
+		if n, err := parsePositiveInt(val); err == nil && n > 0 {
+			rc.IntervalLength = n
+		}
+	}
+}
+
+func parsePositiveInt(s string) (int, error) {
+	var n int
+	_, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &n)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid positive int %q", s)
+	}
+	return n, nil
 }
 
 func loadMainFile(path string, rc *RawConfig, visited map[string]bool) error {
@@ -94,6 +153,7 @@ func loadMainFile(path string, rc *RawConfig, visited map[string]bool) error {
 	baseDir := filepath.Dir(abs)
 	var includes []string
 	if err := parseContent(abs, string(data), rc, func(k, v string) {
+		recordGlobalSetting(rc, k, v)
 		switch strings.ToLower(k) {
 		case "cfg_file", "cfg_dir", "resource_file":
 			p := v
@@ -186,23 +246,86 @@ func loadObjectFile(path string, rc *RawConfig, visited map[string]bool) error {
 
 func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
 	content = strings.ReplaceAll(content, "\r\n", "\n")
-	lines := strings.Split(content, "\n")
+	rawLines := strings.Split(content, "\n")
+
+	// Join classic Nagios/Shinken backslash line continuations while preserving line numbers.
+	type logicalLine struct {
+		text string
+		line int
+	}
+	lines := make([]logicalLine, 0, len(rawLines))
+	for i := 0; i < len(rawLines); i++ {
+		startLine := i + 1
+		combined := rawLines[i]
+		for strings.HasSuffix(strings.TrimRight(combined, " \t"), `\`) && i+1 < len(rawLines) {
+			trimmedRight := strings.TrimRight(combined, " \t")
+			if strings.HasSuffix(trimmedRight, `\\`) {
+				break
+			}
+			i++
+			combined = strings.TrimSuffix(trimmedRight, `\`) + strings.TrimLeft(rawLines[i], " \t")
+		}
+		lines = append(lines, logicalLine{text: combined, line: startLine})
+	}
 
 	var cur *RawBlock
-	for idx, rawLine := range lines {
-		lineNo := idx + 1
-		line := stripComment(rawLine)
+	var pendingDefineType string
+	var pendingDefineLine int
+
+	for _, entry := range lines {
+		lineNo := entry.line
+		line := stripComment(entry.text)
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
 
+		if cur == nil && pendingDefineType != "" {
+			if strings.HasPrefix(line, "{") {
+				cur = &RawBlock{
+					Type:       pendingDefineType,
+					File:       file,
+					Line:       pendingDefineLine,
+					Directives: make(map[string]Directive),
+				}
+				pendingDefineType = ""
+				after := strings.TrimSpace(line[1:])
+				if after == "}" {
+					rc.Blocks = append(rc.Blocks, cur)
+					cur = nil
+				} else if after != "" {
+					closing := strings.HasSuffix(after, "}")
+					if closing {
+						after = strings.TrimSpace(strings.TrimSuffix(after, "}"))
+					}
+					if after != "" {
+						if err := parseBlockLine(cur, after, file, lineNo, rc); err != nil {
+							return err
+						}
+					}
+					if closing {
+						rc.Blocks = append(rc.Blocks, cur)
+						cur = nil
+					}
+				}
+				continue
+			}
+			return fmt.Errorf("%s:%d: expected '{' after define %q", file, pendingDefineLine, pendingDefineType)
+		}
+
 		if cur == nil {
-			if strings.HasPrefix(strings.ToLower(line), "define ") {
-				rest := strings.TrimSpace(line[len("define "):])
+			if strings.HasPrefix(strings.ToLower(line), "define ") || strings.HasPrefix(strings.ToLower(line), "define\t") {
+				rest := strings.TrimSpace(line[len("define"):])
 				openIdx := strings.IndexByte(rest, '{')
 				if openIdx < 0 {
-					return fmt.Errorf("%s:%d: expected '{' after define %q", file, lineNo, rest)
+					// Support "define host\n{" across two lines.
+					blockType := strings.ToLower(strings.TrimSpace(rest))
+					if blockType == "" {
+						return fmt.Errorf("%s:%d: missing object type in define block", file, lineNo)
+					}
+					pendingDefineType = blockType
+					pendingDefineLine = lineNo
+					continue
 				}
 				blockType := strings.ToLower(strings.TrimSpace(rest[:openIdx]))
 				if blockType == "" {
@@ -219,10 +342,16 @@ func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string
 					rc.Blocks = append(rc.Blocks, cur)
 					cur = nil
 				} else if after != "" {
-					if err := parseBlockLine(cur, after, file, lineNo, rc); err != nil {
-						return err
+					closing := strings.HasSuffix(after, "}")
+					if closing {
+						after = strings.TrimSpace(strings.TrimSuffix(after, "}"))
 					}
-					if strings.HasSuffix(after, "}") {
+					if after != "" {
+						if err := parseBlockLine(cur, after, file, lineNo, rc); err != nil {
+							return err
+						}
+					}
+					if closing {
 						rc.Blocks = append(rc.Blocks, cur)
 						cur = nil
 					}
@@ -230,7 +359,7 @@ func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string
 				continue
 			}
 
-			// Global key=value directive (e.g., cfg_file=..., $USER1$=...).
+			// Global key=value directive (e.g., cfg_file=..., $USER1$=..., interval_length=60).
 			if eq := strings.IndexByte(line, '='); eq > 0 {
 				k := strings.TrimSpace(line[:eq])
 				v := strings.TrimSpace(line[eq+1:])
@@ -238,6 +367,8 @@ func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string
 					rc.UserMacros[strings.ToUpper(k)] = v
 				} else if onGlobal != nil {
 					onGlobal(k, v)
+				} else {
+					recordGlobalSetting(rc, k, v)
 				}
 				continue
 			}
@@ -267,6 +398,9 @@ func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string
 		}
 	}
 
+	if pendingDefineType != "" {
+		return fmt.Errorf("%s:%d: expected '{' after define %q", file, pendingDefineLine, pendingDefineType)
+	}
 	if cur != nil {
 		return fmt.Errorf("%s:%d: unclosed define %s block", cur.File, cur.Line, cur.Type)
 	}
@@ -274,6 +408,14 @@ func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string
 }
 
 func parseBlockLine(block *RawBlock, line, file string, lineNo int, _ *RawConfig) error {
+	if block.Type == "timeperiod" {
+		if k, v, ok := splitTimePeriodDirective(line); ok {
+			d := Directive{Key: k, Value: v, File: file, Line: lineNo}
+			block.Directives[k] = d
+			block.Ordered = append(block.Ordered, d)
+			return nil
+		}
+	}
 	sep := strings.IndexAny(line, " \t")
 	if sep < 0 {
 		return fmt.Errorf("%s:%d: directive %q is missing a value", file, lineNo, line)
@@ -290,6 +432,45 @@ func parseBlockLine(block *RawBlock, line, file string, lineNo int, _ *RawConfig
 	block.Directives[key] = d
 	block.Ordered = append(block.Ordered, d)
 	return nil
+}
+
+// splitTimePeriodDirective splits Nagios/Shinken timeperiod lines including multi-word
+// calendar date exceptions such as "january 1 00:00-24:00" or "monday 1 september 00:00-24:00".
+func splitTimePeriodDirective(line string) (string, string, bool) {
+	sep := strings.IndexAny(line, " \t")
+	if sep < 0 {
+		return "", "", false
+	}
+	first := strings.ToLower(strings.TrimSpace(line[:sep]))
+	switch first {
+	case "timeperiod_name", "alias", "use", "name", "register", "exclude",
+		"sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday":
+		// Note: "monday 1 september 00:00-24:00" starts with a weekday too; detect when
+		// the rest starts with an ordinal integer instead of HH:MM.
+		rest := strings.TrimSpace(line[sep+1:])
+		if first == "timeperiod_name" || first == "alias" || first == "use" || first == "name" || first == "register" || first == "exclude" {
+			return first, rest, true
+		}
+		if len(rest) > 0 && strings.Contains(strings.Fields(rest)[0], ":") {
+			return first, rest, true
+		}
+	}
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return "", "", false
+	}
+	// Locate the first token that looks like a time range (contains ':' and '-').
+	rangeIdx := -1
+	for i := 1; i < len(fields); i++ {
+		if strings.Contains(fields[i], ":") && strings.Contains(fields[i], "-") {
+			rangeIdx = i
+			break
+		}
+	}
+	if rangeIdx <= 0 {
+		return "", "", false
+	}
+	return strings.Join(fields[:rangeIdx], " "), strings.Join(fields[rangeIdx:], " "), true
 }
 
 // stripComment strips '#' full-line comments and unescaped ';' inline comments.

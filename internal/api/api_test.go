@@ -1443,3 +1443,115 @@ func TestAPI_RetentionMaintenanceStatsAndPrune(t *testing.T) {
 		t.Fatalf("expected RUN_RETENTION_MAINTENANCE audit entry, got %+v", audits)
 	}
 }
+
+func TestAPI_MigrateLegacyConfigPreviewAndApply(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	srv := NewServer(Options{
+		Broker:         brk,
+		Store:          st,
+		JWTSecret:      "test-secret",
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	mockCF := newMockConfigFileBroker(map[string]string{})
+	srv.configFiles = mockCF
+	adminTok, opTok, viewerTok := seedTestUsers(t, srv, st)
+	handler := srv.Handler()
+
+	legacySnippet := `
+interval_length=60
+define module {
+    module_name livestatus
+    module_type livestatus
+}
+define command {
+    command_name legacy_ping
+    command_line /usr/lib/nagios/plugins/check_ping -H $HOSTADDRESS$ -w 200,20% -c 500,60% -p 3
+}
+define host {
+    host_name             legacy-node-01
+    address               10.10.0.5
+    check_command         legacy_ping
+    normal_check_interval 5
+    retry_check_interval  1
+    criticity             4
+}
+`
+
+	// Viewer can preview (dry-run), cannot apply (403).
+	rec := doAPIReq(handler, http.MethodPost, "/api/v1/config/migrate", viewerTok, map[string]any{
+		"filename": "client.cfg",
+		"content":  legacySnippet,
+		"apply":    false,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("viewer migrate preview failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var previewResp struct {
+		OK      bool `json:"ok"`
+		Applied bool `json:"applied"`
+		Report  struct {
+			SourceFormat string `json:"source_format"`
+			CombinedCfg  string `json:"combined_cfg"`
+			Validation   struct {
+				Valid bool `json:"valid"`
+			} `json:"validation"`
+			Conversions []any `json:"conversions"`
+		} `json:"report"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &previewResp); err != nil {
+		t.Fatalf("decode preview response: %v", err)
+	}
+	if !previewResp.OK || previewResp.Applied || previewResp.Report.SourceFormat != "shinken-2.x" || !previewResp.Report.Validation.Valid {
+		t.Fatalf("unexpected preview response: %+v", previewResp)
+	}
+	if !strings.Contains(previewResp.Report.CombinedCfg, "builtin://check_icmp") || !strings.Contains(previewResp.Report.CombinedCfg, "business_impact") {
+		t.Fatalf("expected converted directives in CombinedCfg:\n%s", previewResp.Report.CombinedCfg)
+	}
+
+	// Operator blocked from apply=true (403).
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/config/migrate", opTok, map[string]any{
+		"content": legacySnippet,
+		"apply":   true,
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator migrate apply, got %d", rec.Code)
+	}
+
+	// Admin apply=true saves to Arbiter config file, records revision & audit entry.
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/config/migrate", adminTok, map[string]any{
+		"filename":    "client.cfg",
+		"content":     legacySnippet,
+		"apply":       true,
+		"target_path": "packs/imported-client.cfg",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin migrate apply failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var applyResp struct {
+		OK         bool   `json:"ok"`
+		Applied    bool   `json:"applied"`
+		Path       string `json:"path"`
+		ConfigHash string `json:"config_hash"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &applyResp)
+	if !applyResp.OK || !applyResp.Applied || applyResp.Path != "packs/imported-client.cfg" {
+		t.Fatalf("unexpected apply response: %+v", applyResp)
+	}
+	revs, _ := st.ListConfigRevisions(ctx, "packs/imported-client.cfg", 10)
+	if len(revs) != 1 {
+		t.Fatalf("expected 1 revision recorded for imported config, got %d", len(revs))
+	}
+	audits, _ := st.ListAudit(ctx, store.HistoryFilter{Limit: 20})
+	foundMigAudit := false
+	for _, a := range audits {
+		if a.Action == "MIGRATE_LEGACY_CONFIG" && a.Target == "packs/imported-client.cfg" {
+			foundMigAudit = true
+			break
+		}
+	}
+	if !foundMigAudit {
+		t.Fatalf("expected MIGRATE_LEGACY_CONFIG audit entry, got %+v", audits)
+	}
+}

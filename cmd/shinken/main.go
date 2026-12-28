@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -74,6 +75,8 @@ func main() {
 		err = runBroker(args, logger)
 	case "check-config":
 		err = runCheckConfig(args)
+	case "migrate-config":
+		err = runMigrateConfig(args)
 	case "discover":
 		err = runDiscover(args)
 	case "packs":
@@ -111,6 +114,7 @@ Subcommands:
   receiver       Run Receiver daemon (passive check & command ingestion)
   broker         Run Broker daemon (brok persistence, SSE stream, HTTP API, TCP Livestatus)
   check-config   Validate Nagios/Shinken configuration directory and print summary
+  migrate-config Auto-convert legacy Shinken 2.x / Nagios 3/4 .cfg directory into canonical Shinken-Go config
   discover       Scan network targets for open services and generate Nagios/Shinken .cfg
   packs          List or install built-in monitoring packs into a config directory
   migrate        Apply embedded PostgreSQL schema migrations
@@ -630,6 +634,73 @@ func runCheckConfig(args []string) error {
 		return err
 	}
 	fmt.Println("Configuration OK — zero errors.")
+	return nil
+}
+
+func runMigrateConfig(args []string) error {
+	fs := flag.NewFlagSet("migrate-config", flag.ExitOnError)
+	fromDir := fs.String("from", "", "source legacy Shinken 2.x / Nagios 3/4 config directory (required)")
+	toDir := fs.String("to", "", "destination directory to write canonical Shinken-Go .cfg files")
+	convertPlugins := fs.Bool("convert-plugins", true, "auto-convert standard Nagios plugins (check_http/tcp/dns/icmp/ping/snmp/nrpe/ssl_cert/dummy & mail) to pure-Go builtin://")
+	targetMode := fs.String("target-mode", "all-in-one", "target deployment mode: all-in-one | cluster")
+	dryRun := fs.Bool("dry-run", false, "analyze and print migration report without writing files")
+	jsonOut := fs.Bool("json", false, "output structured JSON migration report")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*fromDir) == "" {
+		return fmt.Errorf("--from <legacy-dir> is required")
+	}
+
+	opts := config.MigrateOptions{
+		ConvertPlugins:    *convertPlugins,
+		IncludeSatellites: *targetMode == "cluster",
+		TargetMode:        *targetMode,
+	}
+	report, err := config.MigrateLegacyDirectory(*fromDir, opts)
+	if err != nil {
+		return err
+	}
+
+	if *toDir != "" && !*dryRun {
+		val, writeErr := config.WriteMigratedDirectory(*toDir, report)
+		report.Validation = val
+		if writeErr != nil {
+			return fmt.Errorf("wrote migrated files to %s, but validation reported errors: %w", *toDir, writeErr)
+		}
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+
+	fmt.Printf("Legacy Migration Report (%s -> Shinken-Go)\n", report.SourceFormat)
+	fmt.Printf("  Source directory:  %s (%d files, %d blocks)\n", *fromDir, report.FilesRead, report.BlocksRead)
+	if report.IntervalLength > 0 {
+		fmt.Printf("  Interval length:   %ds (normalized to explicit durations)\n", report.IntervalLength)
+	}
+	fmt.Printf("  Conversions:       %d automatic conversion(s)\n", len(report.Conversions))
+	fmt.Printf("  Warnings:          %d warning(s)\n", len(report.Warnings))
+	fmt.Printf("  Validation:        valid=%v hash=%s\n", report.Validation.Valid, report.Validation.Hash)
+
+	if len(report.Conversions) > 0 {
+		fmt.Println("\nAutomatic conversions:")
+		for _, c := range report.Conversions {
+			fmt.Printf("  [%s/%s] %s: %s\n", c.Severity, c.Category, c.Object, c.Message)
+		}
+	}
+	if len(report.Warnings) > 0 {
+		fmt.Println("\nWarnings / Manual review:")
+		for _, w := range report.Warnings {
+			fmt.Printf("  [%s] %s: %s\n", w.Category, w.Object, w.Message)
+		}
+	}
+	if *toDir != "" && !*dryRun {
+		fmt.Printf("\nMigrated %d canonical .cfg files to %s (ready for `shinken all-in-one --config-dir %s`).\n", len(report.Files), *toDir, *toDir)
+	} else {
+		fmt.Println("\nDry-run complete (pass --to <dir> to write the converted Shinken-Go configuration).")
+	}
 	return nil
 }
 

@@ -8,17 +8,25 @@ import (
 )
 
 var additiveKeys = map[string]bool{
-	"parents":        true,
-	"hostgroups":     true,
-	"hostgroup_name": true,
-	"servicegroups":  true,
-	"contacts":       true,
-	"contact_groups": true,
-	"contactgroups":  true,
-	"members":        true,
-	"exclude":        true,
-	"realm_members":  true,
-	"modules":        true,
+	"parents":                     true,
+	"hostgroups":                  true,
+	"hostgroup_name":              true,
+	"servicegroups":               true,
+	"service_groups":              true,
+	"contacts":                    true,
+	"contact_groups":              true,
+	"contactgroups":               true,
+	"members":                     true,
+	"exclude":                     true,
+	"realm_members":               true,
+	"modules":                     true,
+	"check_modulations":           true,
+	"result_modulations":          true,
+	"business_impact_modulations": true,
+	"criticity_modulations":       true,
+	"macro_modulations":           true,
+	"notificationways":            true,
+	"triggers":                    true,
 }
 
 // ResolveInheritance expands Nagios/Shinken templates (register 0 + use t1,t2),
@@ -28,9 +36,6 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 	var issues []ValidationIssue
 
 	for _, b := range blocks {
-		if b.Type == "timeperiod" {
-			continue
-		}
 		nameDir, hasName := b.Directives["name"]
 		if !hasName || strings.TrimSpace(nameDir.Value) == "" {
 			continue
@@ -91,6 +96,7 @@ func flattenBlock(b *RawBlock, pool map[string]*RawBlock, visiting map[*RawBlock
 	defer delete(visiting, b)
 
 	out := make(map[string]Directive)
+	inherited := make(map[string]bool)
 
 	if useDir, ok := b.Directives["use"]; ok && strings.TrimSpace(useDir.Value) != "" {
 		names := splitList(useDir.Value)
@@ -106,8 +112,15 @@ func flattenBlock(b *RawBlock, pool map[string]*RawBlock, visiting map[*RawBlock
 			if err != nil {
 				return nil, err
 			}
+			inherited[tname] = true
+			for anc := range flatTpl.InheritedTemplates {
+				inherited[anc] = true
+			}
 			mergeDirectives(out, flatTpl.Directives)
 		}
+	}
+	if nameDir, ok := b.Directives["name"]; ok && strings.TrimSpace(nameDir.Value) != "" {
+		inherited[strings.TrimSpace(nameDir.Value)] = true
 	}
 
 	mergeDirectives(out, b.Directives)
@@ -129,11 +142,12 @@ func flattenBlock(b *RawBlock, pool map[string]*RawBlock, visiting map[*RawBlock
 		ordered = append(ordered, d)
 	}
 	return &RawBlock{
-		Type:       b.Type,
-		File:       b.File,
-		Line:       b.Line,
-		Directives: out,
-		Ordered:    ordered,
+		Type:               b.Type,
+		File:               b.File,
+		Line:               b.Line,
+		Directives:         out,
+		Ordered:            ordered,
+		InheritedTemplates: inherited,
 	}, nil
 }
 

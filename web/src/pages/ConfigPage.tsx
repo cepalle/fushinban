@@ -13,6 +13,7 @@ import type {
 } from '../api/types';
 import { BusinessImpactBar } from '../components/StateBadge';
 import { ConfigFileEditor } from '../components/ConfigFileEditor';
+import { LegacyConfigImporter } from '../components/LegacyConfigImporter';
 
 const sampleCfg = `define timeperiod {
     timeperiod_name 24x7
@@ -501,6 +502,9 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       {/* Config File Editor & Revision Rollback */}
       <ConfigFileEditor user={user} />
+
+      {/* Legacy Shinken 2.x / Nagios Auto-Converter & Importer */}
+      <LegacyConfigImporter user={user} />
 
       {/* Compiled Object Browser */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 overflow-hidden">

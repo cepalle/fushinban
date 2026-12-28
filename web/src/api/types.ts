@@ -423,6 +423,53 @@ export interface RollbackRevisionResponse {
   message?: string;
 }
 
+export interface MigrationItem {
+  severity: 'converted' | 'mapped' | 'warning' | 'dropped' | string;
+  category: string;
+  object: string;
+  before?: string;
+  after?: string;
+  message: string;
+}
+
+export interface MigratedFile {
+  path: string;
+  content: string;
+}
+
+export interface MigrationReport {
+  source_format: string;
+  interval_length: number;
+  files_read: number;
+  blocks_read: number;
+  conversions: MigrationItem[];
+  warnings: MigrationItem[];
+  files: MigratedFile[];
+  combined_cfg: string;
+  validation: ValidationResult;
+  object_counts: Record<string, number>;
+}
+
+export interface MigrateConfigRequest {
+  filename?: string;
+  content?: string;
+  files?: Record<string, string>;
+  convert_plugins?: boolean;
+  target_mode?: 'all-in-one' | 'cluster';
+  apply?: boolean;
+  target_path?: string;
+  message?: string;
+}
+
+export interface MigrateConfigResponse {
+  ok: boolean;
+  applied: boolean;
+  path?: string;
+  config_hash?: string;
+  message?: string;
+  report: MigrationReport;
+}
+
 export interface PackManifest {
   name: string;
   version: string;

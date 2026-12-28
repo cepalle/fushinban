@@ -507,6 +507,133 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 	})
 }
 
+// --- Legacy Shinken 2.x / Nagios 3/4 Auto-Migration ---
+
+func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Filename       string            `json:"filename"`
+		Content        string            `json:"content"`
+		Files          map[string]string `json:"files"`
+		ConvertPlugins *bool             `json:"convert_plugins"`
+		TargetMode     string            `json:"target_mode"`
+		Apply          bool              `json:"apply"`
+		TargetPath     string            `json:"target_path"`
+		Message        string            `json:"message"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeProblem(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if req.Apply {
+		claims := currentClaims(r)
+		if claims == nil || claims.Role != "admin" {
+			writeProblem(w, http.StatusForbidden, "admin role required to import migrated configuration into live Arbiter")
+			return
+		}
+	}
+
+	convertPlugins := true
+	if req.ConvertPlugins != nil {
+		convertPlugins = *req.ConvertPlugins
+	}
+	targetMode := strings.TrimSpace(req.TargetMode)
+	if targetMode == "" {
+		targetMode = "all-in-one"
+	}
+	opts := config.MigrateOptions{
+		ConvertPlugins:    convertPlugins,
+		IncludeSatellites: targetMode == "cluster",
+		TargetMode:        targetMode,
+	}
+
+	var (
+		report *config.MigrationReport
+		err    error
+	)
+	if len(req.Files) > 0 {
+		report, err = config.MigrateLegacyFiles(req.Files, opts)
+	} else {
+		if strings.TrimSpace(req.Content) == "" {
+			writeProblem(w, http.StatusBadRequest, "either content or files map is required")
+			return
+		}
+		fname := strings.TrimSpace(req.Filename)
+		if fname == "" {
+			fname = "legacy.cfg"
+		}
+		report, err = config.MigrateLegacyText(fname, req.Content, opts)
+	}
+	if err != nil {
+		writeProblem(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
+
+	if !req.Apply {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"applied": false,
+			"report":  report,
+		})
+		return
+	}
+
+	cf := s.configFileClient()
+	if cf == nil {
+		writeProblem(w, http.StatusServiceUnavailable, "config file editor is not supported by broker")
+		return
+	}
+
+	targetPath := strings.TrimSpace(req.TargetPath)
+	if targetPath == "" {
+		targetPath = "packs/imported-legacy.cfg"
+	}
+	actor := currentActor(r)
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		msg = fmt.Sprintf("Import migrated %s configuration", report.SourceFormat)
+	}
+
+	resp, saveErr := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
+		Path:    targetPath,
+		Content: report.CombinedCfg,
+		Author:  actor,
+		Message: msg,
+	})
+	if saveErr != nil || !resp.OK {
+		writeProblem(w, http.StatusUnprocessableEntity, extractErrorDetail(saveErr, resp.Message))
+		return
+	}
+
+	savedPath := resp.Path
+	if savedPath == "" {
+		savedPath = targetPath
+	}
+	_, _ = s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+		Path:            savedPath,
+		Content:         report.CombinedCfg,
+		PreviousContent: resp.PreviousContent,
+		Author:          actor,
+		Message:         msg,
+		SHA256:          resp.SHA256,
+		CreatedAt:       time.Now().UTC(),
+	})
+	_ = s.store.AppendAudit(r.Context(), actor, "MIGRATE_LEGACY_CONFIG", savedPath, mustJSON(map[string]any{
+		"source_format": report.SourceFormat,
+		"conversions":   len(report.Conversions),
+		"warnings":      len(report.Warnings),
+		"config_hash":   resp.ConfigHash,
+	}))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"applied":     true,
+		"path":        savedPath,
+		"config_hash": resp.ConfigHash,
+		"message":     resp.Message,
+		"report":      report,
+	})
+}
+
 // --- Monitoring Packs ---
 
 func (s *Server) handleListPacks(w http.ResponseWriter, r *http.Request) {

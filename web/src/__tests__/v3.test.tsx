@@ -560,3 +560,90 @@ describe('Layout v3 navigation links', () => {
     expect(screen.getByRole('link', { name: 'Operations' })).toHaveAttribute('href', '/operations');
   });
 });
+
+describe('LegacyConfigImporter on ConfigPage', () => {
+  it('analyzes legacy Shinken 2.x config, renders conversion report, and imports into Arbiter', async () => {
+    vi.spyOn(api, 'configObjects').mockResolvedValue({
+      hash: 'h1',
+      source: '/app/configs/demo',
+      loaded_at: '2026-12-28T12:00:00Z',
+      counts: {},
+      hosts: [],
+      services: [],
+      commands: [],
+      contacts: [],
+      notification_ways: [],
+      triggers: [],
+      time_periods: [],
+      realms: [],
+    });
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({ files: [] });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+
+    const migrateSpy = vi
+      .spyOn(api, 'migrateConfig')
+      .mockResolvedValueOnce({
+        ok: true,
+        applied: false,
+        report: {
+          source_format: 'shinken-2.x',
+          interval_length: 60,
+          files_read: 1,
+          blocks_read: 6,
+          conversions: [
+            {
+              severity: 'converted',
+              category: 'plugin',
+              object: 'command:legacy_check_ping',
+              before: '/usr/lib/nagios/plugins/check_ping -H $HOSTADDRESS$ -p 3',
+              after: 'builtin://check_icmp -H $HOSTADDRESS$ -n 3',
+              message: 'Converted legacy check_ping to pure-Go builtin://check_icmp.',
+            },
+          ],
+          warnings: [],
+          files: [{ path: 'shinken.cfg', content: 'cfg_file=hosts.cfg\n' }],
+          combined_cfg: 'define command {\n    command_name legacy_check_ping\n    command_line builtin://check_icmp -H $HOSTADDRESS$ -n 3\n}\n',
+          validation: { valid: true, hash: 'deadbeef01' },
+          object_counts: { hosts: 1, services: 2 },
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        applied: true,
+        path: 'packs/imported-legacy.cfg',
+        config_hash: 'cafebabe99',
+        report: {
+          source_format: 'shinken-2.x',
+          interval_length: 60,
+          files_read: 1,
+          blocks_read: 6,
+          conversions: [],
+          warnings: [],
+          files: [],
+          combined_cfg: 'define host {\n    host_name legacy-app-01\n}\n',
+          validation: { valid: true, hash: 'deadbeef01' },
+          object_counts: { hosts: 1, services: 2 },
+        },
+      });
+
+    renderWithProviders(<ConfigPage user={adminUser} />);
+
+    const importer = screen.getByRole('region', { name: 'Legacy Config Importer and Auto-Converter' });
+    fireEvent.click(within(importer).getByRole('button', { name: 'Analyze & Convert' }));
+
+    await waitFor(() => {
+      expect(migrateSpy).toHaveBeenCalledWith(expect.objectContaining({ apply: false, convert_plugins: true }));
+      expect(within(importer).getByText(/Source: shinken-2\.x/i)).toBeInTheDocument();
+      expect(within(importer).getByTestId('migrated-cfg-output')).toHaveTextContent('builtin://check_icmp');
+    });
+
+    fireEvent.click(within(importer).getByRole('button', { name: 'Import into Live Arbiter' }));
+
+    await waitFor(() => {
+      expect(migrateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ apply: true, target_path: 'packs/imported-legacy.cfg' }),
+      );
+      expect(within(importer).getByText(/Imported converted configuration into packs\/imported-legacy\.cfg/i)).toBeInTheDocument();
+    });
+  });
+});

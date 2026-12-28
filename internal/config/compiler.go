@@ -14,32 +14,33 @@ import (
 
 // CompiledConfig is the immutable, validated object graph produced by the compiler.
 type CompiledConfig struct {
-	Source           string
-	Hash             string
-	DefaultRealm     string
-	UserMacros       map[string]string
-	Hosts            map[string]domain.Host
-	Services         map[domain.ServiceKey]domain.Service
-	Commands         map[string]domain.Command
-	Contacts         map[string]domain.Contact
-	NotificationWays map[string]domain.NotificationWay
-	ContactGrp       map[string]domain.ContactGroup
-	HostGrp          map[string]domain.HostGroup
-	ServiceGrp       map[string]domain.ServiceGroup
-	TimePeriod       map[string]domain.TimePeriod
-	Realms           map[string]domain.Realm
-	HostDeps         []domain.HostDependency
-	ServiceDeps      []domain.ServiceDependency
-	HostEscs         []domain.HostEscalation
-	ServiceEscs      []domain.ServiceEscalation
-	Satellites       []domain.SatelliteConfig
-	CheckMods        map[string]domain.CheckModulation
-	ResultMods       map[string]domain.ResultModulation
-	BIMods           map[string]domain.BusinessImpactModulation
-	MacroMods        map[string]domain.MacroModulation
-	Triggers         map[string]domain.Trigger
-	DiscoveryRules   []domain.DiscoveryRule
-	HostTemplates    map[string]bool
+	Source                 string
+	Hash                   string
+	DefaultRealm           string
+	UserMacros             map[string]string
+	Hosts                  map[string]domain.Host
+	Services               map[domain.ServiceKey]domain.Service
+	Commands               map[string]domain.Command
+	Contacts               map[string]domain.Contact
+	NotificationWays       map[string]domain.NotificationWay
+	ContactGrp             map[string]domain.ContactGroup
+	HostGrp                map[string]domain.HostGroup
+	ServiceGrp             map[string]domain.ServiceGroup
+	TimePeriod             map[string]domain.TimePeriod
+	Realms                 map[string]domain.Realm
+	HostDeps               []domain.HostDependency
+	ServiceDeps            []domain.ServiceDependency
+	HostEscs               []domain.HostEscalation
+	ServiceEscs            []domain.ServiceEscalation
+	Satellites             []domain.SatelliteConfig
+	CheckMods              map[string]domain.CheckModulation
+	ResultMods             map[string]domain.ResultModulation
+	BIMods                 map[string]domain.BusinessImpactModulation
+	MacroMods              map[string]domain.MacroModulation
+	Triggers               map[string]domain.Trigger
+	DiscoveryRules         []domain.DiscoveryRule
+	HostTemplates          map[string]bool
+	HostInheritedTemplates map[string]map[string]bool
 }
 
 // Counts returns object counts for UI/CLI summaries.
@@ -94,7 +95,7 @@ func ValidateText(filename, content string) ValidationResult {
 // Compile compiles a RawConfig into an immutable CompiledConfig and ValidationResult.
 func Compile(raw *RawConfig) (*CompiledConfig, ValidationResult, error) {
 	resolvedBlocks, inhIssues := ResolveInheritance(raw.Blocks)
-	cfg, objIssues := buildObjects(raw, resolvedBlocks)
+	cfg, objIssues, objWarns := buildObjects(raw, resolvedBlocks)
 	valErrs, valWarns := Validate(cfg)
 
 	errs := make([]ValidationIssue, 0, len(inhIssues)+len(objIssues)+len(valErrs))
@@ -102,13 +103,17 @@ func Compile(raw *RawConfig) (*CompiledConfig, ValidationResult, error) {
 	errs = append(errs, objIssues...)
 	errs = append(errs, valErrs...)
 
+	warns := make([]ValidationIssue, 0, len(objWarns)+len(valWarns))
+	warns = append(warns, objWarns...)
+	warns = append(warns, valWarns...)
+
 	hash := computeConfigHash(cfg)
 	cfg.Hash = hash
 
 	res := ValidationResult{
 		Valid:    len(errs) == 0,
 		Errors:   errs,
-		Warnings: valWarns,
+		Warnings: warns,
 		Counts:   cfg.Counts(),
 		Hash:     hash,
 	}

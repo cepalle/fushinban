@@ -114,6 +114,19 @@ test.describe('Shinken-Go v3 End-to-End Console Suite', () => {
     await expect(editorSection.getByText(/Rolled back/i)).toBeVisible();
     await expect(fileTextarea).not.toHaveValue(new RegExp(markerComment));
 
+    // Legacy Shinken 2.x / Nagios Auto-Converter & Importer: analyze, convert & import live
+    const importerSection = page.getByRole('region', { name: 'Legacy Config Importer and Auto-Converter' });
+    await expect(importerSection).toBeVisible();
+    await importerSection.getByRole('button', { name: 'Analyze & Convert' }).click();
+    await expect(importerSection.getByText(/Source:\s*shinken-2\.x/i)).toBeVisible();
+    const migratedOut = importerSection.getByTestId('migrated-cfg-output');
+    await expect(migratedOut).toContainText('builtin://check_icmp');
+    await expect(migratedOut).toContainText('bp_rule');
+    await importerSection.getByRole('button', { name: 'Import into Live Arbiter' }).click();
+    await expect(importerSection.getByText(/Imported converted configuration into packs\/imported-legacy\.cfg/i)).toBeVisible();
+    await page.getByRole('tab', { name: /^Hosts/i }).click();
+    await expect(page.getByRole('link', { name: 'legacy-app-01', exact: true })).toBeVisible({ timeout: 10_000 });
+
     // 8. Monitoring Packs (browse 6 packs & install/verify)
     await page.getByRole('link', { name: 'Monitoring Packs' }).click();
     await expect(page.getByRole('heading', { name: 'Monitoring Packs' })).toBeVisible();
