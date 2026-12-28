@@ -1,6 +1,12 @@
 # Shinken-Go
 
-A clean-room, production-grade rewrite of the **Shinken** distributed monitoring framework in **Go 1.26**, **React 19 + TypeScript**, and **PostgreSQL 16**.
+[![CI](https://github.com/cepalle/shinken-go/actions/workflows/ci.yml/badge.svg)](https://github.com/cepalle/shinken-go/actions/workflows/ci.yml)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](./LICENSE)
+[![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![PostgreSQL 16](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+
+A clean-room, production-grade rewrite of the **Shinken** distributed monitoring framework in **Go 1.26**, **React 19 + TypeScript**, and **PostgreSQL 16** — with **drop-in compatibility & automatic migration** for existing **Shinken 2.x** and **Nagios 3/4** client configurations.
 
 Licensed under **GNU AGPL v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](./LICENSE).
 
@@ -15,12 +21,13 @@ Licensed under **GNU AGPL v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE
 | Arbitrary `eval()` triggers & untyped dict bags | Safe declarative expression AST (`internal/trigger`), typed `domain` structs, injected `clock.Clock` |
 | Single-node Bottle WebUI with polling | React 19 + strict TypeScript + Tailwind v4 NOC Console with Active-Active multi-Broker SSE (`LISTEN/NOTIFY`) |
 | SQLite / fragile external modules | Advisory-locked PostgreSQL 16 migrations (`pgx/v5`), hourly perfdata rollups, TTL pruning, Scheduler retention |
+| Fragile manual upgrades from Nagios / Shinken 2.x | Native legacy `.cfg` parser compatibility + automated converter (`shinken migrate-config`, REST API, WebUI importer) |
 
 ---
 
 ## Architecture
 
-Shinken-Go implements Shinken's complete **6-daemon distributed HA architecture** — runnable as a 12-container full HA cluster (`--profile cluster`) with **Arbiter Primary↔Spare failover**, **Scheduler Primary↔Spare failover + PostgreSQL retention hydration**, and **Active-Active multi-Broker SSE via PostgreSQL `LISTEN/NOTIFY`**, as well as `all-in-one` mode (all 6 real daemons wired over loopback RPC):
+Shinken-Go implements Shinken's complete **6-daemon distributed HA architecture** — runnable as a **12-container full HA cluster** (`--profile cluster`) with **Arbiter Primary↔Spare failover**, **Scheduler Primary↔Spare failover + PostgreSQL retention hydration**, and **Active-Active multi-Broker SSE via PostgreSQL `LISTEN/NOTIFY`**, as well as `all-in-one` mode (all 6 real daemons wired over loopback RPC):
 
 ```mermaid
 flowchart LR
@@ -51,8 +58,8 @@ flowchart LR
 ```
 
 ### Complete Feature Set
-- **Full Nagios/Shinken `.cfg` Engine & Legacy Compatibility** (`internal/config`): `shinken.cfg` / `nagios.cfg` (`cfg_file`, `cfg_dir`, `resource_file`, `$USERn$`, `interval_length`), multi-line `\` continuations, multi-template inheritance (`register 0`, `use a,b`), additive `+` lists, `null` cancellations, `_CUSTOM_VARS`, wildcard `*` / `!exclude`, **Shinken 2.x host-template service attachment**, **`duplicate_foreach`** macro expansion, **`check_command bp_rule!...`**, legacy aliases (`criticity`, `normal_check_interval`, `retry_check_interval`), `hostextinfo`/`serviceextinfo`, cycle detection, and SHA-256 config hashing.
-- **Automatic Legacy Migration Engine (`shinken migrate-config`, `POST /api/v1/config/migrate` & WebUI Importer)**: converts existing client Shinken 2.x / Nagios 3/4 configs into canonical Shinken-Go `.cfg` files (auto-rewriting `check_http`, `check_tcp`, `check_dns`, `check_ping`/`check_icmp`, `check_snmp`, `check_nrpe`, `check_ssl_cert`, `check_dummy`, and shell mail pipelines to pure-Go `builtin://` equivalents, mapping legacy Python `define module` blocks to native Shinken-Go capabilities, normalizing `interval_length=60` intervals, and validating the converted output).
+- **Full Nagios/Shinken `.cfg` Engine & Native Legacy Compatibility** (`internal/config`): `shinken.cfg` / `nagios.cfg` (`cfg_file`, `cfg_dir`, `resource_file`, `$USERn$`, `interval_length`), multi-line `\` continuations, multi-template inheritance (`register 0`, `use a,b`), additive `+` lists, `null` cancellations, `_CUSTOM_VARS`, wildcard `*` / `!exclude`, **Shinken 2.x host-template service attachment**, **`duplicate_foreach`** macro expansion, **`check_command bp_rule!...`**, legacy aliases (`criticity`, `normal_check_interval`, `retry_check_interval`), `hostextinfo`/`serviceextinfo`, cycle detection, and SHA-256 config hashing.
+- **Automatic Legacy Migration Engine** (`shinken migrate-config`, `POST /api/v1/config/migrate` & WebUI Importer): converts client Shinken 2.x / Nagios 3/4 configs into clean, validated Shinken-Go `.cfg` files with an itemized conversion report.
 - **All 4 Shinken Modulations**: `checkmodulation`, `resultmodulation`, `businessimpactmodulation`, and `macromodulation` evaluated dynamically per timeperiod.
 - **Safe Declarative Triggers** (`internal/trigger`): AST-based replacement for legacy Python `eval()` triggers (`state == CRITICAL && metric("http_ms") > 150` → `set_exit_code`, `set_output`, `add_metric`, `set_business_impact`) with zero arbitrary code execution.
 - **Notification Ways & Contact Downtimes**: multi-channel `notificationway` routing per contact (`min_business_impact`, timeperiods, options) and contact-level maintenance/vacation windows persisted across Scheduler failovers.
@@ -61,8 +68,8 @@ flowchart LR
 - **Pure-Go Native Monitoring Plugins & Protocols** (`internal/plugins`, `internal/nsca`):
   - Active checks: `check_http`, `check_tcp`, `check_dns`, `check_tls`, `check_icmp`/`check_ping`, `check_snmp` (SNMPv2c UDP/BER), `check_nrpe` (binary NRPE v2 TCP/TLS), `check_dummy`, `check_self`, `check_sim`.
   - Passive & command ingestion: HTTP passive checks, **binary NSCA v3 TCP `:5667`** (XOR + CRC32 + replay window), **26 classic Nagios/Shinken external commands** (`POST /api/v1/commands/raw` & optional `--command-file` watcher).
-- **6 Embedded Monitoring Packs** (`internal/packs`, `configs/packs/`): collision-free `linux`, `http`, `postgresql`, `redis`, `kubernetes`, and `snmp-network` packs installable via CLI (`shinken packs install`), API (`POST /api/v1/packs/{name}/install`), or the WebUI Packs Catalog.
-- **Live Config File Editor & Revision Rollback**: staged atomic `.cfg` editing validated via `config.LoadDirectory` before touching disk (rejects invalid configs with HTTP 422), hot reload, diff viewer, and 1-click revision rollback stored in PostgreSQL (`config_revisions`).
+- **6 Embedded Monitoring Packs** (`internal/packs`, `configs/packs/`): collision-free `linux`, `http`, `postgresql`, `redis`, `kubernetes`, and `snmp-network` packs installable via CLI, REST API, or WebUI.
+- **Live Config File Editor & Revision Rollback**: staged atomic `.cfg` editing validated via `config.LoadDirectory` before touching disk (rejects invalid configs with HTTP 422), hot reload, line-diff viewer, and 1-click revision rollback stored in PostgreSQL (`config_revisions`).
 - **PostgreSQL 16 Rollups, Retention & Multi-Broker `LISTEN/NOTIFY`**: hourly `perfdata_hourly` rollups (automatically queried for `>24h` windows), configurable TTL pruning, and real `LISTEN/NOTIFY shinken_broks` cross-Broker SSE fanout.
 - **Dual Livestatus (HTTP + Native TCP `:6557`)** & **Network Discovery** (`internal/livestatus`, `internal/discovery`).
 - **Enterprise Auth & Cloud Delivery**:
@@ -70,6 +77,72 @@ flowchart LR
   - Zero-dependency **OIDC / OAuth2 SSO** (Discovery + PKCE S256 + JWKS RS256/ES256 + HS256 + group→role mapping).
   - Optional TLS/mTLS on inter-daemon RPC (`--rpc-tls-*`) and public API HTTPS (`--api-tls-*`).
   - Production **Kubernetes Helm v3 Chart** (`deploy/helm/shinken-go`) and multi-arch **GHCR Docker + Helm Release Workflow** (`.github/workflows/release.yml`).
+
+---
+
+## Migrating Existing Shinken 2.x & Nagios 3/4 Client Configs
+
+Existing client configurations work in **two ways**:
+
+### 1. Direct Drop-In Loading (Zero Conversion Required)
+
+Point `shinken check-config`, `shinken arbiter`, or `shinken all-in-one` directly at a legacy Shinken 2.x or Nagios 3/4 directory (`shinken.cfg` or `nagios.cfg`):
+
+```bash
+shinken check-config --config-dir /path/to/legacy-client-config
+shinken all-in-one --config-dir /path/to/legacy-client-config --allow-external-plugins --plugin-dir /usr/lib/nagios/plugins
+```
+
+Natively supported legacy idioms:
+- Entrypoints `shinken.cfg`, `nagios.cfg`, `resource.cfg`, `shinken-specific.cfg`, `\` multi-line continuations, and `define host\n{` brace-on-next-line syntax.
+- `interval_length=60` automatic scaling for `check_interval`, `retry_interval`, `notification_interval`, and `first_notification_delay`.
+- **Shinken 2.x host-template service attachment** (`define service { host_name linux-server }` propagates transitively to every host inheriting from `linux-server`).
+- **Shinken 2.x `duplicate_foreach`** macro expansion (`$KEY$`, `$VALUE$`, `$VALUE1$`, `$VALUE2$`).
+- **Classic `check_command bp_rule!...`** automatically extracted into `bp_rule`.
+- Legacy directive aliases (`criticity`, `criticity_modulations`, `normal_check_interval`, `retry_check_interval`, `hostgroups`/`hostgroup_name`, `contactgroups`/`contact_groups`, `service_groups`/`servicegroups`) and multi-word Nagios holiday date exceptions (`january 1`, `monday 1 september`, `2026-12-25`).
+
+### 2. Automatic Conversion (CLI, REST API & WebUI)
+
+Convert a legacy directory into clean, modular, canonical Shinken-Go `.cfg` files with automatic pure-Go plugin rewrites and a structured migration report:
+
+```bash
+# Preview conversions & warnings without writing files
+shinken migrate-config --from /path/to/legacy-client-config --dry-run
+
+# Convert, write canonical Shinken-Go files, and validate output
+shinken migrate-config --from /path/to/legacy-client-config --to /path/to/shinken-go-config --convert-plugins=true
+```
+
+You can also upload or paste legacy `.cfg` files directly in the **Web Console → Config & Validator → Legacy Auto-Converter & Importer** (backed by `POST /api/v1/config/migrate`) to preview conversions, download the converted `.cfg`, or **hot-import directly into the running Arbiter** with revision history & 1-click rollback.
+
+| Legacy Shinken 2.x / Nagios Artifact | Automatic Conversion in Shinken-Go |
+| --- | --- |
+| `check_ping` / `check_icmp` | `builtin://check_icmp` (maps `check_ping -p` → `-n`) |
+| `check_http` / `check_http -C <days>` / `check_ssl_cert` | `builtin://check_http` / `builtin://check_tls` |
+| `check_tcp`, `check_dns`, `check_snmp`, `check_nrpe`, `check_dummy` | `builtin://check_tcp`, `check_dns`, `check_snmp`, `check_nrpe`, `check_dummy` |
+| `printf ... \| /usr/bin/mail ...` | `builtin://notify_smtp` |
+| Custom external plugin scripts (e.g. `check_custom_oracle.sh`) | Preserved unchanged with warning (`--allow-external-plugins --plugin-dir`) |
+| `define module { module_type livestatus / webui2 / nsca / pickle-retention / named-pipe / graphite / ldap }` | Mapped cleanly in report to built-in Shinken-Go capabilities |
+| `interval_length=60` + `normal_check_interval` / `retry_check_interval` | Normalized to explicit Go durations (`5m`, `1m`, `30m`) on `check_interval` / `retry_interval` |
+| `criticity` / `check_command bp_rule!...` | Rewritten to canonical `business_impact` and `bp_rule` |
+
+---
+
+## Built-In Monitoring Packs
+
+| Pack | Category | Included Checks, Triggers & Discovery |
+| --- | --- | --- |
+| `linux` | OS | ICMP reachability, SSH TCP probe, NRPE CPU/memory/disk checks, port 22 discovery rule |
+| `http` | Web | HTTP/HTTPS latency & status probes, TLS certificate expiry, high-latency trigger, port 80/443 discovery |
+| `postgresql` | Database | TCP port 5432 check, connection pool & replication lag checks, port 5432 discovery |
+| `redis` | Cache | TCP latency check, memory & client utilization checks, port 6379 discovery |
+| `kubernetes` | Cloud | `/healthz`, `/readyz`, `/livez` HTTPS probes, API server TLS cert expiry, port 6443 discovery |
+| `snmp-network` | Network | Pure-Go `builtin://check_snmp` (SNMPv2c) uptime/interface/CPU checks, ICMP, port 161 discovery |
+
+```bash
+shinken packs list
+shinken packs install redis --config-dir ./configs/demo
+```
 
 ---
 
@@ -106,14 +179,13 @@ helm install shinken deploy/helm/shinken-go --namespace monitoring --create-name
 ### Option 4 — Local CLI
 
 ```bash
-# Validate configs & browse monitoring packs
+# Validate demo, cluster, or legacy client configs
 go run ./cmd/shinken check-config --config-dir ./configs/demo
 go run ./cmd/shinken check-config --config-dir ./configs/cluster
-go run ./cmd/shinken packs list
-go run ./cmd/shinken packs install redis --config-dir ./configs/demo
+go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
 
-# Auto-migrate an existing client Shinken 2.x / Nagios 3/4 configuration directory
-go run ./cmd/shinken migrate-config --from ./internal/config/testdata/legacy-shinken --to ./migrated-out --convert-plugins=true
+# Auto-migrate a legacy client configuration
+go run ./cmd/shinken migrate-config --from ./internal/config/testdata/legacy-shinken --to ./migrated-out
 
 # Run network discovery scan from CLI
 go run ./cmd/shinken discover --targets 127.0.0.1 --ports 5433,8085,8090 --config-dir ./configs/demo
@@ -124,10 +196,24 @@ go run ./cmd/shinken all-in-one --config-dir ./configs/demo --api-addr :8090 --l
 
 ---
 
+## Key Environment Variables
+
+| Area | Variables |
+| --- | --- |
+| **Core & DB** | `SHINKEN_DATABASE_URL`, `SHINKEN_CONFIG_DIR`, `SHINKEN_RPC_TOKEN`, `SHINKEN_JWT_SECRET`, `SHINKEN_ADMIN_USER`, `SHINKEN_ADMIN_PASSWORD` |
+| **HA & Failover** | `SHINKEN_SPARE`, `SHINKEN_PEER_ARBITER`, `SHINKEN_ARBITER_URLS` (comma-separated primary + spare URLs) |
+| **TLS / mTLS** | `SHINKEN_RPC_TLS_CERT`, `SHINKEN_RPC_TLS_KEY`, `SHINKEN_RPC_TLS_CA`, `SHINKEN_API_TLS_CERT`, `SHINKEN_API_TLS_KEY` |
+| **OIDC / OAuth2 SSO** | `SHINKEN_OIDC_ISSUER_URL`, `SHINKEN_OIDC_CLIENT_ID`, `SHINKEN_OIDC_CLIENT_SECRET`, `SHINKEN_OIDC_REDIRECT_URL`, `SHINKEN_OIDC_ADMIN_GROUPS`, `SHINKEN_OIDC_OPERATOR_GROUPS`, `SHINKEN_OIDC_DISPLAY_NAME` |
+| **NSCA & Commands** | `SHINKEN_NSCA_ADDR`, `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION` (`0`=none, `1`=XOR), `SHINKEN_COMMAND_FILE`, `SHINKEN_LIVESTATUS_ADDR` |
+| **Notifications & Plugins** | `SHINKEN_SMTP_HOST`, `SHINKEN_SMTP_PORT`, `SHINKEN_SMTP_USER`, `SHINKEN_SMTP_PASSWORD`, `SHINKEN_SMTP_FROM`, `SHINKEN_ALLOW_EXTERNAL_PLUGINS`, `SHINKEN_PLUGIN_DIR` |
+| **PG Retention & Rollups** | `SHINKEN_RETENTION_PERFDATA_DAYS` (`7`), `SHINKEN_RETENTION_ROLLUP_DAYS` (`90`), `SHINKEN_RETENTION_HISTORY_DAYS` (`90`), `SHINKEN_RETENTION_AUDIT_DAYS` (`365`) |
+
+---
+
 ## Testing & Verification
 
 ```bash
-# Go static checks, formatting & race-enabled test suite
+# Go formatting, vet & full race-enabled suite
 gofmt -s -l .
 go vet ./...
 go test -race -count=1 ./...
@@ -140,32 +226,38 @@ SHINKEN_TEST_DATABASE_URL="postgres://shinken:shinken@127.0.0.1:5433/shinken?ssl
 # Frontend typecheck, Vitest unit tests & production build
 cd web && npx tsc --noEmit && npm test -- --run && npm run build
 
-# End-to-end Playwright browser tests against live Docker stack
+# End-to-end Playwright browser suite against live Docker stack
 docker compose up -d --build postgres shinken web
 cd web && npm run test:e2e
 ```
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs **4 parallel jobs** on every push/PR:
+1. `backend` — `gofmt`, `go vet`, `golangci-lint v2.16.0`, `check-config` + `packs list`, and `go test -race -count=1 ./...` against PostgreSQL 16.
+2. `frontend` — `tsc --noEmit`, Vitest suite, and Vite production build.
+3. `helm` — `helm lint --strict` and manifest rendering of `deploy/helm/shinken-go`.
+4. `e2e-playwright` — builds and boots the full Docker stack (`postgres` + `shinken` + `web`) and executes `web/e2e/shinken.spec.ts` in headless Chromium.
 
 ---
 
 ## Project Layout
 
 ```text
-cmd/shinken/             Single CLI binary (all-in-one + 6 daemon roles + check-config + discover + packs + migrate)
+cmd/shinken/             Single CLI binary (all-in-one, 6 daemon roles, check-config, migrate-config, discover, packs, migrate)
 configs/demo/            Self-contained demo topology (HA storefront, root-cause outage, bp_rules, modulations, triggers, notificationways, extinfo)
 configs/cluster/         12-container HA cluster config (arbiter primary+spare, scheduler primary+spare, 2 pollers, 2 brokers, reactionner, receiver)
 configs/packs/           6 built-in Monitoring Packs (linux, http, postgresql, redis, kubernetes, snmp-network)
-deploy/helm/shinken-go/  Production Kubernetes Helm v3 chart (Arbiter/Scheduler/Poller/Reactionner/Receiver/Broker/Web/Postgres)
+deploy/helm/shinken-go/  Production Kubernetes Helm v3 chart (Arbiter, Scheduler, Poller, Reactionner, Receiver, Broker, Web, PostgreSQL)
 internal/
   clock/                 Clock interface & thread-safe FakeClock
   domain/                Immutable config structs, runtime status, triggers, notificationways, extinfo, packs, revisions, retention
-  timeperiod/            Weekday/exception/exclusion evaluator
+  timeperiod/            Weekday, calendar date exception & exclusion evaluator
   macro/                 $MACRO$ resolver (with nested $ARGn$ expansion) & shell-free tokenizer
   perfdata/              Nagios perfdata parser
   bprule/                Recursive-descent bp_rule parser & evaluator
   trigger/               Safe declarative trigger expression AST & evaluator
   graph/                 Reachability, Root-Problem/Impact & Business Impact propagation
   fsm/                   Host/Service SOFT/HARD, flapping, downtime, escalation, event handlers & modulations
-  config/                .cfg parser, inheritance, modulations/discovery/extinfo/triggers/notificationways, 26 classic extcmds
+  config/                .cfg parser, inheritance, legacy Shinken 2.x/Nagios compatibility & auto-migrator (migrate.go + testdata/legacy-shinken), 26 classic extcmds
   packs/                 Embedded monitoring pack registry & collision-free renderer
   plugins/               Pure-Go checks (http/tcp/dns/tls/icmp/snmp/nrpe/dummy/self/sim) & SMTP/webhook/log/remediation notifiers
   nsca/                  Binary NSCA v3 TCP server & client (XOR + CRC32 + replay window)
@@ -174,6 +266,6 @@ internal/
   rpc/                   Token & optional mTLS/TLS inter-daemon HTTP RPC protocol & client
   daemon/                arbiter (HA + config CRUD), scheduler, poller, reactionner, receiver (NSCA + raw cmd), broker (multi-Broker PG LISTEN/NOTIFY), cluster
   store/                 Store interfaces, memory store, PostgreSQL 16 + migrations (0001..0003) + hourly rollups + TTL + EventBus
-  api/                   REST API, JWT/RBAC, stdlib OIDC SSO (PKCE/JWKS), Config Editor/Rollback, Packs, Contact Downtimes, Retention, SSE, Livestatus, Metrics
-web/                     React 19 + TypeScript + Tailwind v4 NOC Console + Vitest suite + Playwright E2E suite (web/e2e/shinken.spec.ts)
+  api/                   REST API, JWT/RBAC, stdlib OIDC SSO (PKCE/JWKS), Config Editor/Rollback, Legacy Migrate API, Packs, Contact Downtimes, Retention, SSE, Livestatus, Metrics
+web/                     React 19 + TypeScript + Tailwind v4 NOC Console (incl. Config File Editor, Legacy Auto-Converter, Packs, Operations) + Vitest + Playwright E2E
 ```
