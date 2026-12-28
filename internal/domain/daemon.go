@@ -52,20 +52,35 @@ type DaemonInfo struct {
 
 // RealmConfigSlice holds the immutable configuration slice pushed by the Arbiter to a Scheduler.
 type RealmConfigSlice struct {
-	Realm               string              `json:"realm"`
-	SchedulerName       string              `json:"scheduler_name"`
-	ConfigHash          string              `json:"config_hash"`
-	Hosts               []Host              `json:"hosts"`
-	Services            []Service           `json:"services"`
-	Commands            []Command           `json:"commands"`
-	Contacts            []Contact           `json:"contacts"`
-	ContactGroups       []ContactGroup      `json:"contact_groups"`
-	HostGroups          []HostGroup         `json:"host_groups"`
-	ServiceGroups       []ServiceGroup      `json:"service_groups"`
-	TimePeriods         []TimePeriod        `json:"time_periods"`
-	HostDependencies    []HostDependency    `json:"host_dependencies"`
-	ServiceDependencies []ServiceDependency `json:"service_dependencies"`
-	HostEscalations     []HostEscalation    `json:"host_escalations"`
-	ServiceEscalations  []ServiceEscalation `json:"service_escalations"`
-	UserMacros          map[string]string   `json:"user_macros,omitempty"`
+	Realm               string                     `json:"realm"`
+	SchedulerName       string                     `json:"scheduler_name"`
+	ConfigHash          string                     `json:"config_hash"`
+	Hosts               []Host                     `json:"hosts"`
+	Services            []Service                  `json:"services"`
+	Commands            []Command                  `json:"commands"`
+	Contacts            []Contact                  `json:"contacts"`
+	ContactGroups       []ContactGroup             `json:"contact_groups"`
+	HostGroups          []HostGroup                `json:"host_groups"`
+	ServiceGroups       []ServiceGroup             `json:"service_groups"`
+	TimePeriods         []TimePeriod               `json:"time_periods"`
+	HostDependencies    []HostDependency           `json:"host_dependencies"`
+	ServiceDependencies []ServiceDependency        `json:"service_dependencies"`
+	HostEscalations     []HostEscalation           `json:"host_escalations"`
+	ServiceEscalations  []ServiceEscalation        `json:"service_escalations"`
+	CheckModulations    []CheckModulation          `json:"check_modulations,omitempty"`
+	ResultModulations   []ResultModulation         `json:"result_modulations,omitempty"`
+	BIModulations       []BusinessImpactModulation `json:"business_impact_modulations,omitempty"`
+	MacroModulations    []MacroModulation          `json:"macro_modulations,omitempty"`
+	DiscoveryRules      []DiscoveryRule            `json:"discovery_rules,omitempty"`
+	UserMacros          map[string]string          `json:"user_macros,omitempty"`
+}
+
+// RetentionSnapshot is hydrated by a Scheduler from Broker/PostgreSQL on cold start or failover.
+type RetentionSnapshot struct {
+	SchedulerName    string            `json:"scheduler_name"`
+	Hosts            []HostStatus      `json:"hosts"`
+	Services         []ServiceStatus   `json:"services"`
+	Downtimes        []Downtime        `json:"downtimes"`
+	Acknowledgements []Acknowledgement `json:"acknowledgements"`
+	Comments         []Comment         `json:"comments"`
 }

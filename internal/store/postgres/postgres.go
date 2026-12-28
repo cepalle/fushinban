@@ -23,6 +23,8 @@ type Store struct {
 	pool *pgxpool.Pool
 }
 
+var _ store.Store = (*Store)(nil)
+
 // Open connects to PostgreSQL, verifies connectivity, and runs embedded migrations.
 func Open(ctx context.Context, databaseURL string) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(databaseURL)
@@ -60,7 +62,8 @@ INSERT INTO host_states (
 	active_checks_enabled, passive_checks_enabled, notifications_enabled,
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
-	check_command, scheduler_name, custom_vars, updated_at
+	check_command, event_handler, event_handler_enabled, active_modulations,
+	scheduler_name, custom_vars, updated_at
 ) VALUES (
 	$1,$2,$3,$4,$5,$6,
 	$7,$8,$9,$10,
@@ -73,7 +76,8 @@ INSERT INTO host_states (
 	$31,$32,$33,
 	$34,$35,
 	$36,$37,$38,$39,
-	$40,$41,$42,$43
+	$40,$41,$42,$43,
+	$44,$45,$46
 )
 ON CONFLICT (name) DO UPDATE SET
 	alias=EXCLUDED.alias, address=EXCLUDED.address, realm=EXCLUDED.realm,
@@ -98,7 +102,11 @@ ON CONFLICT (name) DO UPDATE SET
 	effective_business_impact=EXCLUDED.effective_business_impact,
 	is_problem=EXCLUDED.is_problem, is_impact=EXCLUDED.is_impact,
 	source_problems=EXCLUDED.source_problems, impacts=EXCLUDED.impacts,
-	check_command=EXCLUDED.check_command, scheduler_name=EXCLUDED.scheduler_name,
+	check_command=EXCLUDED.check_command,
+	event_handler=EXCLUDED.event_handler,
+	event_handler_enabled=EXCLUDED.event_handler_enabled,
+	active_modulations=EXCLUDED.active_modulations,
+	scheduler_name=EXCLUDED.scheduler_name,
 	custom_vars=EXCLUDED.custom_vars, updated_at=EXCLUDED.updated_at
 `
 
@@ -115,7 +123,8 @@ INSERT INTO service_states (
 	active_checks_enabled, passive_checks_enabled, notifications_enabled,
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
-	bp_rule, bp_explanation, check_command, scheduler_name, custom_vars, updated_at
+	bp_rule, bp_explanation, check_command, event_handler, event_handler_enabled, active_modulations,
+	scheduler_name, custom_vars, updated_at
 ) VALUES (
 	$1,$2,$3,$4,$5,
 	$6,$7,$8,$9,
@@ -128,7 +137,8 @@ INSERT INTO service_states (
 	$30,$31,$32,
 	$33,$34,
 	$35,$36,$37,$38,
-	$39,$40,$41,$42,$43,$44
+	$39,$40,$41,$42,$43,$44,
+	$45,$46,$47
 )
 ON CONFLICT (host_name, description) DO UPDATE SET
 	display_name=EXCLUDED.display_name, realm=EXCLUDED.realm,
@@ -154,7 +164,11 @@ ON CONFLICT (host_name, description) DO UPDATE SET
 	is_problem=EXCLUDED.is_problem, is_impact=EXCLUDED.is_impact,
 	source_problems=EXCLUDED.source_problems, impacts=EXCLUDED.impacts,
 	bp_rule=EXCLUDED.bp_rule, bp_explanation=EXCLUDED.bp_explanation,
-	check_command=EXCLUDED.check_command, scheduler_name=EXCLUDED.scheduler_name,
+	check_command=EXCLUDED.check_command,
+	event_handler=EXCLUDED.event_handler,
+	event_handler_enabled=EXCLUDED.event_handler_enabled,
+	active_modulations=EXCLUDED.active_modulations,
+	scheduler_name=EXCLUDED.scheduler_name,
 	custom_vars=EXCLUDED.custom_vars, updated_at=EXCLUDED.updated_at
 `
 
@@ -182,7 +196,8 @@ func (s *Store) upsertHostTx(ctx context.Context, execFn func(context.Context, s
 		h.ActiveChecksEnabled, h.PassiveChecksEnabled, h.NotificationsEnabled,
 		int(h.BusinessImpact), int(h.EffectiveBusinessImpact),
 		h.IsProblem, h.IsImpact, mustJSON(h.SourceProblems, "[]"), mustJSON(h.Impacts, "[]"),
-		h.CheckCommand, h.SchedulerName, mustJSON(h.CustomVars, "{}"), updated,
+		h.CheckCommand, h.EventHandler, h.EventHandlerEnabled, mustJSON(h.ActiveModulations, "[]"),
+		h.SchedulerName, mustJSON(h.CustomVars, "{}"), updated,
 	)
 }
 
@@ -203,7 +218,8 @@ func (s *Store) upsertServiceTx(ctx context.Context, execFn func(context.Context
 		svc.ActiveChecksEnabled, svc.PassiveChecksEnabled, svc.NotificationsEnabled,
 		int(svc.BusinessImpact), int(svc.EffectiveBusinessImpact),
 		svc.IsProblem, svc.IsImpact, mustJSON(svc.SourceProblems, "[]"), mustJSON(svc.Impacts, "[]"),
-		svc.BPRule, svc.BPExplanation, svc.CheckCommand, svc.SchedulerName, mustJSON(svc.CustomVars, "{}"), updated,
+		svc.BPRule, svc.BPExplanation, svc.CheckCommand, svc.EventHandler, svc.EventHandlerEnabled, mustJSON(svc.ActiveModulations, "[]"),
+		svc.SchedulerName, mustJSON(svc.CustomVars, "{}"), updated,
 	)
 }
 
@@ -276,12 +292,13 @@ const hostSelectCols = `
 	active_checks_enabled, passive_checks_enabled, notifications_enabled,
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
-	check_command, scheduler_name, custom_vars, updated_at
+	check_command, event_handler, event_handler_enabled, active_modulations,
+	scheduler_name, custom_vars, updated_at
 `
 
 func scanHost(row pgx.Row) (domain.HostStatus, error) {
 	var h domain.HostStatus
-	var hgroups, parents, perf, hist, sources, impacts, cv []byte
+	var hgroups, parents, perf, hist, sources, impacts, activeMods, cv []byte
 	var state, stType, lastHard, bi, effBI int
 	err := row.Scan(
 		&h.Name, &h.Alias, &h.Address, &h.Realm, &hgroups, &parents,
@@ -295,7 +312,8 @@ func scanHost(row pgx.Row) (domain.HostStatus, error) {
 		&h.ActiveChecksEnabled, &h.PassiveChecksEnabled, &h.NotificationsEnabled,
 		&bi, &effBI,
 		&h.IsProblem, &h.IsImpact, &sources, &impacts,
-		&h.CheckCommand, &h.SchedulerName, &cv, &h.UpdatedAt,
+		&h.CheckCommand, &h.EventHandler, &h.EventHandlerEnabled, &activeMods,
+		&h.SchedulerName, &cv, &h.UpdatedAt,
 	)
 	if err != nil {
 		return h, err
@@ -311,6 +329,7 @@ func scanHost(row pgx.Row) (domain.HostStatus, error) {
 	_ = json.Unmarshal(hist, &h.StateHistory)
 	_ = json.Unmarshal(sources, &h.SourceProblems)
 	_ = json.Unmarshal(impacts, &h.Impacts)
+	_ = json.Unmarshal(activeMods, &h.ActiveModulations)
 	_ = json.Unmarshal(cv, &h.CustomVars)
 	return h, nil
 }
@@ -327,12 +346,13 @@ const serviceSelectCols = `
 	active_checks_enabled, passive_checks_enabled, notifications_enabled,
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
-	bp_rule, bp_explanation, check_command, scheduler_name, custom_vars, updated_at
+	bp_rule, bp_explanation, check_command, event_handler, event_handler_enabled, active_modulations,
+	scheduler_name, custom_vars, updated_at
 `
 
 func scanService(row pgx.Row) (domain.ServiceStatus, error) {
 	var svc domain.ServiceStatus
-	var sgroups, perf, hist, sources, impacts, cv []byte
+	var sgroups, perf, hist, sources, impacts, activeMods, cv []byte
 	var state, stType, lastHard, bi, effBI int
 	err := row.Scan(
 		&svc.HostName, &svc.Description, &svc.DisplayName, &svc.Realm, &sgroups,
@@ -346,7 +366,8 @@ func scanService(row pgx.Row) (domain.ServiceStatus, error) {
 		&svc.ActiveChecksEnabled, &svc.PassiveChecksEnabled, &svc.NotificationsEnabled,
 		&bi, &effBI,
 		&svc.IsProblem, &svc.IsImpact, &sources, &impacts,
-		&svc.BPRule, &svc.BPExplanation, &svc.CheckCommand, &svc.SchedulerName, &cv, &svc.UpdatedAt,
+		&svc.BPRule, &svc.BPExplanation, &svc.CheckCommand, &svc.EventHandler, &svc.EventHandlerEnabled, &activeMods,
+		&svc.SchedulerName, &cv, &svc.UpdatedAt,
 	)
 	if err != nil {
 		return svc, err
@@ -361,6 +382,7 @@ func scanService(row pgx.Row) (domain.ServiceStatus, error) {
 	_ = json.Unmarshal(hist, &svc.StateHistory)
 	_ = json.Unmarshal(sources, &svc.SourceProblems)
 	_ = json.Unmarshal(impacts, &svc.Impacts)
+	_ = json.Unmarshal(activeMods, &svc.ActiveModulations)
 	_ = json.Unmarshal(cv, &svc.CustomVars)
 	return svc, nil
 }
@@ -1144,6 +1166,62 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (*store.
 	return &out, nil
 }
 
+func (s *Store) GetUserByID(ctx context.Context, id int64) (*store.User, error) {
+	var out store.User
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, username, password_hash, role, display_name, created_at
+		FROM users WHERE id = $1
+	`, id).Scan(&out.ID, &out.Username, &out.PasswordHash, &out.Role, &out.DisplayName, &out.CreatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, passwordHash string) (*store.User, error) {
+	var out store.User
+	var err error
+	if passwordHash != "" {
+		err = s.pool.QueryRow(ctx, `
+			UPDATE users
+			SET role = CASE WHEN $2 <> '' THEN $2 ELSE role END,
+			    display_name = $3,
+			    password_hash = $4
+			WHERE id = $1
+			RETURNING id, username, password_hash, role, display_name, created_at
+		`, id, role, displayName, passwordHash).Scan(&out.ID, &out.Username, &out.PasswordHash, &out.Role, &out.DisplayName, &out.CreatedAt)
+	} else {
+		err = s.pool.QueryRow(ctx, `
+			UPDATE users
+			SET role = CASE WHEN $2 <> '' THEN $2 ELSE role END,
+			    display_name = $3
+			WHERE id = $1
+			RETURNING id, username, password_hash, role, display_name, created_at
+		`, id, role, displayName).Scan(&out.ID, &out.Username, &out.PasswordHash, &out.Role, &out.DisplayName, &out.CreatedAt)
+	}
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) DeleteUser(ctx context.Context, id int64) error {
+	tag, err := s.pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
 func (s *Store) ListUsers(ctx context.Context) ([]store.User, error) {
 	rows, err := s.pool.Query(ctx, "SELECT id, username, role, display_name, created_at FROM users ORDER BY username ASC")
 	if err != nil {
@@ -1159,6 +1237,221 @@ func (s *Store) ListUsers(ctx context.Context) ([]store.User, error) {
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) error {
+	started := run.StartedAt
+	if started.IsZero() {
+		started = time.Now().UTC()
+	}
+	completed := run.CompletedAt
+	if completed.IsZero() {
+		completed = started
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO discovery_runs (id, targets, ports, triggered_by, started_at, completed_at, hosts_found, results, generated_cfg)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (id) DO UPDATE SET
+			targets=EXCLUDED.targets,
+			ports=EXCLUDED.ports,
+			triggered_by=EXCLUDED.triggered_by,
+			started_at=EXCLUDED.started_at,
+			completed_at=EXCLUDED.completed_at,
+			hosts_found=EXCLUDED.hosts_found,
+			results=EXCLUDED.results,
+			generated_cfg=EXCLUDED.generated_cfg
+	`, run.ID, run.Targets, mustJSON(run.Ports, "[]"), run.TriggeredBy, started, completed, run.HostsFound, mustJSON(run.Results, "[]"), run.GeneratedCfg)
+	return err
+}
+
+func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.DiscoveryRun, error) {
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 500 {
+		limit = 500
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, targets, ports, triggered_by, started_at, completed_at, hosts_found, results, generated_cfg
+		FROM discovery_runs
+		ORDER BY started_at DESC, id DESC
+		LIMIT $1
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.DiscoveryRun
+	for rows.Next() {
+		var run domain.DiscoveryRun
+		var portsRaw, resultsRaw []byte
+		if err := rows.Scan(&run.ID, &run.Targets, &portsRaw, &run.TriggeredBy, &run.StartedAt, &run.CompletedAt, &run.HostsFound, &resultsRaw, &run.GeneratedCfg); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal(portsRaw, &run.Ports)
+		_ = json.Unmarshal(resultsRaw, &run.Results)
+		out = append(out, run)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	var snap domain.RetentionSnapshot
+
+	// 1. Hosts.
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if len(hostNames) > 0 {
+		rows, err = s.pool.Query(ctx, "SELECT "+hostSelectCols+" FROM host_states WHERE name = ANY($1) ORDER BY name ASC", hostNames)
+	} else {
+		rows, err = s.pool.Query(ctx, "SELECT "+hostSelectCols+" FROM host_states ORDER BY name ASC")
+	}
+	if err != nil {
+		return snap, err
+	}
+	for rows.Next() {
+		h, scanErr := scanHost(rows)
+		if scanErr != nil {
+			rows.Close()
+			return snap, scanErr
+		}
+		snap.Hosts = append(snap.Hosts, h)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return snap, err
+	}
+	rows.Close()
+
+	// 2. Services.
+	if len(hostNames) > 0 {
+		rows, err = s.pool.Query(ctx, "SELECT "+serviceSelectCols+" FROM service_states WHERE host_name = ANY($1) ORDER BY host_name ASC, description ASC", hostNames)
+	} else {
+		rows, err = s.pool.Query(ctx, "SELECT "+serviceSelectCols+" FROM service_states ORDER BY host_name ASC, description ASC")
+	}
+	if err != nil {
+		return snap, err
+	}
+	for rows.Next() {
+		svc, scanErr := scanService(rows)
+		if scanErr != nil {
+			rows.Close()
+			return snap, scanErr
+		}
+		snap.Services = append(snap.Services, svc)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return snap, err
+	}
+	rows.Close()
+
+	// 3. Active/unexpired downtimes.
+	if len(hostNames) > 0 {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
+			FROM downtimes
+			WHERE cancelled = FALSE AND end_time > NOW() AND host_name = ANY($1)
+			ORDER BY start_time DESC
+		`, hostNames)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
+			FROM downtimes
+			WHERE cancelled = FALSE AND end_time > NOW()
+			ORDER BY start_time DESC
+		`)
+	}
+	if err != nil {
+		return snap, err
+	}
+	for rows.Next() {
+		var d domain.Downtime
+		var obj string
+		if scanErr := rows.Scan(&d.ID, &obj, &d.HostName, &d.ServiceDesc, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt); scanErr != nil {
+			rows.Close()
+			return snap, scanErr
+		}
+		d.ObjectType = domain.ObjectType(obj)
+		snap.Downtimes = append(snap.Downtimes, d)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return snap, err
+	}
+	rows.Close()
+
+	// 4. Active acknowledgements.
+	if len(hostNames) > 0 {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
+			FROM acknowledgements
+			WHERE active = TRUE AND (expires_at IS NULL OR expires_at > NOW()) AND host_name = ANY($1)
+			ORDER BY created_at DESC
+		`, hostNames)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
+			FROM acknowledgements
+			WHERE active = TRUE AND (expires_at IS NULL OR expires_at > NOW())
+			ORDER BY created_at DESC
+		`)
+	}
+	if err != nil {
+		return snap, err
+	}
+	for rows.Next() {
+		var a domain.Acknowledgement
+		var obj string
+		if scanErr := rows.Scan(&a.ID, &obj, &a.HostName, &a.ServiceDesc, &a.Author, &a.Comment, &a.Sticky, &a.Persistent, &a.Notify, &a.Active, &a.CreatedAt, &a.ExpiresAt); scanErr != nil {
+			rows.Close()
+			return snap, scanErr
+		}
+		a.ObjectType = domain.ObjectType(obj)
+		snap.Acknowledgements = append(snap.Acknowledgements, a)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return snap, err
+	}
+	rows.Close()
+
+	// 5. Comments.
+	if len(hostNames) > 0 {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
+			FROM comments
+			WHERE host_name = ANY($1)
+			ORDER BY created_at DESC
+		`, hostNames)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
+			FROM comments
+			ORDER BY created_at DESC
+		`)
+	}
+	if err != nil {
+		return snap, err
+	}
+	for rows.Next() {
+		var c domain.Comment
+		var obj string
+		if scanErr := rows.Scan(&c.ID, &obj, &c.HostName, &c.ServiceDesc, &c.Author, &c.Content, &c.Persistent, &c.CreatedAt); scanErr != nil {
+			rows.Close()
+			return snap, scanErr
+		}
+		c.ObjectType = domain.ObjectType(obj)
+		snap.Comments = append(snap.Comments, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return snap, err
+	}
+	rows.Close()
+
+	return snap, nil
 }
 
 func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {

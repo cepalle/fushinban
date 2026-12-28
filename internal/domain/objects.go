@@ -116,6 +116,12 @@ type Host struct {
 	HighFlapThreshold    float64           `json:"high_flap_threshold"`
 	BusinessImpact       BusinessImpact    `json:"business_impact"`
 	Realm                string            `json:"realm"`
+	EventHandler         string            `json:"event_handler,omitempty"`
+	EventHandlerEnabled  bool              `json:"event_handler_enabled"`
+	CheckModulations     []string          `json:"check_modulations,omitempty"`
+	ResultModulations    []string          `json:"result_modulations,omitempty"`
+	BIModulations        []string          `json:"business_impact_modulations,omitempty"`
+	MacroModulations     []string          `json:"macro_modulations,omitempty"`
 	Notes                string            `json:"notes,omitempty"`
 	NotesURL             string            `json:"notes_url,omitempty"`
 	ActionURL            string            `json:"action_url,omitempty"`
@@ -150,6 +156,12 @@ type Service struct {
 	HighFlapThreshold    float64           `json:"high_flap_threshold"`
 	BusinessImpact       BusinessImpact    `json:"business_impact"`
 	Realm                string            `json:"realm"`
+	EventHandler         string            `json:"event_handler,omitempty"`
+	EventHandlerEnabled  bool              `json:"event_handler_enabled"`
+	CheckModulations     []string          `json:"check_modulations,omitempty"`
+	ResultModulations    []string          `json:"result_modulations,omitempty"`
+	BIModulations        []string          `json:"business_impact_modulations,omitempty"`
+	MacroModulations     []string          `json:"macro_modulations,omitempty"`
 	Notes                string            `json:"notes,omitempty"`
 	NotesURL             string            `json:"notes_url,omitempty"`
 	ActionURL            string            `json:"action_url,omitempty"`
@@ -223,4 +235,69 @@ type SatelliteConfig struct {
 	Realm   string     `json:"realm"`
 	Spare   bool       `json:"spare"`
 	Modules []string   `json:"modules,omitempty"`
+}
+
+// CheckModulation overrides a check_command during a specific timeperiod.
+type CheckModulation struct {
+	Name         string `json:"name"`
+	CheckCommand string `json:"check_command"`
+	CheckPeriod  string `json:"check_period"`
+}
+
+// ResultModulation remaps check exit codes during a specific timeperiod.
+type ResultModulation struct {
+	Name               string `json:"name"`
+	ExitCodesMatch     []int  `json:"exit_codes_match"`
+	ExitCodeModulation int    `json:"exit_code_modulation"`
+	ModulationPeriod   string `json:"modulation_period"`
+}
+
+// BusinessImpactModulation overrides business_impact during a specific timeperiod.
+type BusinessImpactModulation struct {
+	Name             string         `json:"name"`
+	BusinessImpact   BusinessImpact `json:"business_impact"`
+	ModulationPeriod string         `json:"modulation_period"`
+}
+
+// MacroModulation overrides custom _MACRO values during a specific timeperiod.
+type MacroModulation struct {
+	Name             string            `json:"name"`
+	ModulationPeriod string            `json:"modulation_period"`
+	Macros           map[string]string `json:"macros"`
+}
+
+// DiscoveryRule maps observed open ports / HTTP banners to host templates and services.
+type DiscoveryRule struct {
+	Name          string   `json:"name"`
+	MatchesPorts  []int    `json:"matches_ports,omitempty"`
+	MatchesBanner string   `json:"matches_banner,omitempty"`
+	HostTemplate  string   `json:"host_template,omitempty"`
+	AddHostGroups []string `json:"add_host_groups,omitempty"`
+	AddServices   []string `json:"add_services,omitempty"`
+	Realm         string   `json:"realm,omitempty"`
+}
+
+// DiscoveryHostResult captures one discovered network host.
+type DiscoveryHostResult struct {
+	Address          string   `json:"address"`
+	Hostname         string   `json:"hostname"`
+	OpenPorts        []int    `json:"open_ports"`
+	HTTPTitle        string   `json:"http_title,omitempty"`
+	MatchedRules     []string `json:"matched_rules,omitempty"`
+	HostTemplate     string   `json:"host_template,omitempty"`
+	SuggestedGroups  []string `json:"suggested_groups,omitempty"`
+	SuggestedService []string `json:"suggested_services,omitempty"`
+}
+
+// DiscoveryRun persists one network discovery scan execution.
+type DiscoveryRun struct {
+	ID           string                `json:"id"`
+	Targets      string                `json:"targets"`
+	Ports        []int                 `json:"ports"`
+	TriggeredBy  string                `json:"triggered_by"`
+	StartedAt    time.Time             `json:"started_at"`
+	CompletedAt  time.Time             `json:"completed_at"`
+	HostsFound   int                   `json:"hosts_found"`
+	Results      []DiscoveryHostResult `json:"results"`
+	GeneratedCfg string                `json:"generated_cfg"`
 }

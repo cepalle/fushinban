@@ -16,14 +16,22 @@ const TokenHeader = "X-Shinken-Token"
 
 // FormatBaseURL builds a normalized http://host:port URL safe for IPv6 literals.
 func FormatBaseURL(address string, port int) string {
+	return FormatBaseURLWithScheme("http", address, port)
+}
+
+// FormatBaseURLWithScheme builds a normalized scheme://host:port URL safe for IPv6 literals.
+func FormatBaseURLWithScheme(scheme, address string, port int) string {
 	addr := strings.TrimSpace(address)
 	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
 		return strings.TrimRight(addr, "/")
 	}
+	if scheme == "" {
+		scheme = "http"
+	}
 	if addr == "" || addr == "0.0.0.0" || addr == "::" {
 		addr = "127.0.0.1"
 	}
-	return "http://" + net.JoinHostPort(addr, strconv.Itoa(port))
+	return scheme + "://" + net.JoinHostPort(addr, strconv.Itoa(port))
 }
 
 // AuthMiddleware enforces X-Shinken-Token when token is non-empty.

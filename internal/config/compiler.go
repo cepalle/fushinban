@@ -14,43 +14,54 @@ import (
 
 // CompiledConfig is the immutable, validated object graph produced by the compiler.
 type CompiledConfig struct {
-	Source       string
-	Hash         string
-	DefaultRealm string
-	UserMacros   map[string]string
-	Hosts        map[string]domain.Host
-	Services     map[domain.ServiceKey]domain.Service
-	Commands     map[string]domain.Command
-	Contacts     map[string]domain.Contact
-	ContactGrp   map[string]domain.ContactGroup
-	HostGrp      map[string]domain.HostGroup
-	ServiceGrp   map[string]domain.ServiceGroup
-	TimePeriod   map[string]domain.TimePeriod
-	Realms       map[string]domain.Realm
-	HostDeps     []domain.HostDependency
-	ServiceDeps  []domain.ServiceDependency
-	HostEscs     []domain.HostEscalation
-	ServiceEscs  []domain.ServiceEscalation
-	Satellites   []domain.SatelliteConfig
+	Source         string
+	Hash           string
+	DefaultRealm   string
+	UserMacros     map[string]string
+	Hosts          map[string]domain.Host
+	Services       map[domain.ServiceKey]domain.Service
+	Commands       map[string]domain.Command
+	Contacts       map[string]domain.Contact
+	ContactGrp     map[string]domain.ContactGroup
+	HostGrp        map[string]domain.HostGroup
+	ServiceGrp     map[string]domain.ServiceGroup
+	TimePeriod     map[string]domain.TimePeriod
+	Realms         map[string]domain.Realm
+	HostDeps       []domain.HostDependency
+	ServiceDeps    []domain.ServiceDependency
+	HostEscs       []domain.HostEscalation
+	ServiceEscs    []domain.ServiceEscalation
+	Satellites     []domain.SatelliteConfig
+	CheckMods      map[string]domain.CheckModulation
+	ResultMods     map[string]domain.ResultModulation
+	BIMods         map[string]domain.BusinessImpactModulation
+	MacroMods      map[string]domain.MacroModulation
+	DiscoveryRules []domain.DiscoveryRule
+	HostTemplates  map[string]bool
 }
 
 // Counts returns object counts for UI/CLI summaries.
 func (c *CompiledConfig) Counts() map[string]int {
 	return map[string]int{
-		"hosts":             len(c.Hosts),
-		"services":          len(c.Services),
-		"commands":          len(c.Commands),
-		"contacts":          len(c.Contacts),
-		"contact_groups":    len(c.ContactGrp),
-		"host_groups":       len(c.HostGrp),
-		"service_groups":    len(c.ServiceGrp),
-		"time_periods":      len(c.TimePeriod),
-		"realms":            len(c.Realms),
-		"host_dependencies": len(c.HostDeps),
-		"service_deps":      len(c.ServiceDeps),
-		"host_escalations":  len(c.HostEscs),
-		"service_escs":      len(c.ServiceEscs),
-		"satellites":        len(c.Satellites),
+		"hosts":                       len(c.Hosts),
+		"services":                    len(c.Services),
+		"commands":                    len(c.Commands),
+		"contacts":                    len(c.Contacts),
+		"contact_groups":              len(c.ContactGrp),
+		"host_groups":                 len(c.HostGrp),
+		"service_groups":              len(c.ServiceGrp),
+		"time_periods":                len(c.TimePeriod),
+		"realms":                      len(c.Realms),
+		"host_dependencies":           len(c.HostDeps),
+		"service_deps":                len(c.ServiceDeps),
+		"host_escalations":            len(c.HostEscs),
+		"service_escs":                len(c.ServiceEscs),
+		"satellites":                  len(c.Satellites),
+		"check_modulations":           len(c.CheckMods),
+		"result_modulations":          len(c.ResultMods),
+		"business_impact_modulations": len(c.BIMods),
+		"macro_modulations":           len(c.MacroMods),
+		"discovery_rules":             len(c.DiscoveryRules),
 	}
 }
 
@@ -137,19 +148,29 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	hgroups := sortedHostGroups(c.HostGrp)
 	sgroups := sortedServiceGroups(c.ServiceGrp)
 	tperiods := sortedTimePeriods(c.TimePeriod)
+	checkMods := sortedCheckMods(c.CheckMods)
+	resultMods := sortedResultMods(c.ResultMods)
+	biMods := sortedBIMods(c.BIMods)
+	macroMods := sortedMacroMods(c.MacroMods)
+	discRules := append([]domain.DiscoveryRule(nil), c.DiscoveryRules...)
 
 	for _, s := range allSchedulers {
 		plan[s.Name] = domain.RealmConfigSlice{
-			Realm:         s.Realm,
-			SchedulerName: s.Name,
-			ConfigHash:    c.Hash,
-			Commands:      commands,
-			Contacts:      contacts,
-			ContactGroups: cgroups,
-			HostGroups:    hgroups,
-			ServiceGroups: sgroups,
-			TimePeriods:   tperiods,
-			UserMacros:    copyMap(c.UserMacros),
+			Realm:             s.Realm,
+			SchedulerName:     s.Name,
+			ConfigHash:        c.Hash,
+			Commands:          commands,
+			Contacts:          contacts,
+			ContactGroups:     cgroups,
+			HostGroups:        hgroups,
+			ServiceGroups:     sgroups,
+			TimePeriods:       tperiods,
+			CheckModulations:  checkMods,
+			ResultModulations: resultMods,
+			BIModulations:     biMods,
+			MacroModulations:  macroMods,
+			DiscoveryRules:    discRules,
+			UserMacros:        copyMap(c.UserMacros),
 		}
 	}
 
@@ -250,13 +271,18 @@ func selectSchedulersForRealm(
 
 func computeConfigHash(c *CompiledConfig) string {
 	type canonical struct {
-		Hosts       []domain.Host
-		Services    []domain.Service
-		Commands    []domain.Command
-		Contacts    []domain.Contact
-		TimePeriods []domain.TimePeriod
-		Realms      []domain.Realm
-		UserMacros  map[string]string
+		Hosts          []domain.Host
+		Services       []domain.Service
+		Commands       []domain.Command
+		Contacts       []domain.Contact
+		TimePeriods    []domain.TimePeriod
+		Realms         []domain.Realm
+		CheckMods      []domain.CheckModulation
+		ResultMods     []domain.ResultModulation
+		BIMods         []domain.BusinessImpactModulation
+		MacroMods      []domain.MacroModulation
+		DiscoveryRules []domain.DiscoveryRule
+		UserMacros     map[string]string
 	}
 	hNames := make([]string, 0, len(c.Hosts))
 	for k := range c.Hosts {
@@ -289,13 +315,18 @@ func computeConfigHash(c *CompiledConfig) string {
 	}
 
 	payload, _ := json.Marshal(canonical{
-		Hosts:       hosts,
-		Services:    svcs,
-		Commands:    sortedCommands(c.Commands),
-		Contacts:    sortedContacts(c.Contacts),
-		TimePeriods: sortedTimePeriods(c.TimePeriod),
-		Realms:      realms,
-		UserMacros:  c.UserMacros,
+		Hosts:          hosts,
+		Services:       svcs,
+		Commands:       sortedCommands(c.Commands),
+		Contacts:       sortedContacts(c.Contacts),
+		TimePeriods:    sortedTimePeriods(c.TimePeriod),
+		Realms:         realms,
+		CheckMods:      sortedCheckMods(c.CheckMods),
+		ResultMods:     sortedResultMods(c.ResultMods),
+		BIMods:         sortedBIMods(c.BIMods),
+		MacroMods:      sortedMacroMods(c.MacroMods),
+		DiscoveryRules: c.DiscoveryRules,
+		UserMacros:     c.UserMacros,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])[:16]
@@ -373,6 +404,58 @@ func sortedTimePeriods(m map[string]domain.TimePeriod) []domain.TimePeriod {
 	}
 	sort.Strings(keys)
 	out := make([]domain.TimePeriod, len(keys))
+	for i, k := range keys {
+		out[i] = m[k]
+	}
+	return out
+}
+
+func sortedCheckMods(m map[string]domain.CheckModulation) []domain.CheckModulation {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]domain.CheckModulation, len(keys))
+	for i, k := range keys {
+		out[i] = m[k]
+	}
+	return out
+}
+
+func sortedResultMods(m map[string]domain.ResultModulation) []domain.ResultModulation {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]domain.ResultModulation, len(keys))
+	for i, k := range keys {
+		out[i] = m[k]
+	}
+	return out
+}
+
+func sortedBIMods(m map[string]domain.BusinessImpactModulation) []domain.BusinessImpactModulation {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]domain.BusinessImpactModulation, len(keys))
+	for i, k := range keys {
+		out[i] = m[k]
+	}
+	return out
+}
+
+func sortedMacroMods(m map[string]domain.MacroModulation) []domain.MacroModulation {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]domain.MacroModulation, len(keys))
 	for i, k := range keys {
 		out[i] = m[k]
 	}

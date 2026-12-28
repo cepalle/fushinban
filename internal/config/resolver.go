@@ -33,19 +33,33 @@ type ValidationResult struct {
 
 func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []ValidationIssue) {
 	cfg := &CompiledConfig{
-		Source:     raw.Source,
-		UserMacros: copyMap(raw.UserMacros),
-		Commands:   make(map[string]domain.Command),
-		Contacts:   make(map[string]domain.Contact),
-		ContactGrp: make(map[string]domain.ContactGroup),
-		HostGrp:    make(map[string]domain.HostGroup),
-		ServiceGrp: make(map[string]domain.ServiceGroup),
-		TimePeriod: make(map[string]domain.TimePeriod),
-		Realms:     make(map[string]domain.Realm),
-		Hosts:      make(map[string]domain.Host),
-		Services:   make(map[domain.ServiceKey]domain.Service),
+		Source:        raw.Source,
+		UserMacros:    copyMap(raw.UserMacros),
+		Commands:      make(map[string]domain.Command),
+		Contacts:      make(map[string]domain.Contact),
+		ContactGrp:    make(map[string]domain.ContactGroup),
+		HostGrp:       make(map[string]domain.HostGroup),
+		ServiceGrp:    make(map[string]domain.ServiceGroup),
+		TimePeriod:    make(map[string]domain.TimePeriod),
+		Realms:        make(map[string]domain.Realm),
+		Hosts:         make(map[string]domain.Host),
+		Services:      make(map[domain.ServiceKey]domain.Service),
+		CheckMods:     make(map[string]domain.CheckModulation),
+		ResultMods:    make(map[string]domain.ResultModulation),
+		BIMods:        make(map[string]domain.BusinessImpactModulation),
+		MacroMods:     make(map[string]domain.MacroModulation),
+		HostTemplates: make(map[string]bool),
 	}
 	var issues []ValidationIssue
+
+	// Record all declared host template names from raw blocks before template stripping.
+	for _, b := range raw.Blocks {
+		if b.Type == "host" {
+			if tname := getStr(b, "name"); tname != "" {
+				cfg.HostTemplates[tname] = true
+			}
+		}
+	}
 
 	addErr := func(obj string, b *RawBlock, msg string) {
 		issues = append(issues, ValidationIssue{
@@ -53,7 +67,8 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 		})
 	}
 
-	// Pass 1: Realms, Commands, TimePeriods, Contacts, Groups, Satellites.
+	// Pass 1: Realms, Commands, TimePeriods, Contacts, Groups, Satellites, Modulations, DiscoveryRules.
+	seenDiscoveryRules := make(map[string]bool)
 	var hostBlocks, svcBlocks, hdepBlocks, sdepBlocks, hescBlocks, sescBlocks []*RawBlock
 	for _, b := range blocks {
 		switch b.Type {
@@ -157,6 +172,151 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			}
 			cfg.Satellites = append(cfg.Satellites, sat)
 
+		case "checkmodulation":
+			name := getStr(b, "checkmodulation_name")
+			if name == "" {
+				addErr("checkmodulation", b, "missing checkmodulation_name")
+				continue
+			}
+			if _, dup := cfg.CheckMods[name]; dup {
+				addErr("checkmodulation:"+name, b, fmt.Sprintf("duplicate checkmodulation %q", name))
+				continue
+			}
+			checkCmd := getStr(b, "check_command")
+			if checkCmd == "" {
+				addErr("checkmodulation:"+name, b, "missing check_command")
+				continue
+			}
+			cfg.CheckMods[name] = domain.CheckModulation{
+				Name:         name,
+				CheckCommand: checkCmd,
+				CheckPeriod:  getStr(b, "check_period"),
+			}
+
+		case "resultmodulation":
+			name := getStr(b, "resultmodulation_name")
+			if name == "" {
+				addErr("resultmodulation", b, "missing resultmodulation_name")
+				continue
+			}
+			if _, dup := cfg.ResultMods[name]; dup {
+				addErr("resultmodulation:"+name, b, fmt.Sprintf("duplicate resultmodulation %q", name))
+				continue
+			}
+			rawMatch := getStr(b, "exit_codes_match")
+			if rawMatch == "" {
+				addErr("resultmodulation:"+name, b, "missing exit_codes_match")
+				continue
+			}
+			matchCodes, err := parseIntList(rawMatch)
+			if err != nil || len(matchCodes) == 0 {
+				addErr("resultmodulation:"+name, b, fmt.Sprintf("invalid exit_codes_match %q: %v", rawMatch, err))
+				continue
+			}
+			rawMod := getStr(b, "exit_code_modulation")
+			if rawMod == "" {
+				addErr("resultmodulation:"+name, b, "missing exit_code_modulation")
+				continue
+			}
+			modCode, err := strconv.Atoi(rawMod)
+			if err != nil {
+				addErr("resultmodulation:"+name, b, fmt.Sprintf("invalid exit_code_modulation %q: %v", rawMod, err))
+				continue
+			}
+			cfg.ResultMods[name] = domain.ResultModulation{
+				Name:               name,
+				ExitCodesMatch:     matchCodes,
+				ExitCodeModulation: modCode,
+				ModulationPeriod:   getStr(b, "modulation_period"),
+			}
+
+		case "businessimpactmodulation":
+			name := getStr(b, "businessimpactmodulation_name")
+			if name == "" {
+				addErr("businessimpactmodulation", b, "missing businessimpactmodulation_name")
+				continue
+			}
+			if _, dup := cfg.BIMods[name]; dup {
+				addErr("businessimpactmodulation:"+name, b, fmt.Sprintf("duplicate businessimpactmodulation %q", name))
+				continue
+			}
+			rawBI := getStr(b, "business_impact")
+			if rawBI == "" {
+				addErr("businessimpactmodulation:"+name, b, "missing business_impact")
+				continue
+			}
+			biVal, err := strconv.Atoi(rawBI)
+			if err != nil || biVal < int(domain.ImpactMinimal) || biVal > int(domain.ImpactCritical) {
+				addErr("businessimpactmodulation:"+name, b, fmt.Sprintf("business_impact %q must be an integer between 0 and 5", rawBI))
+				continue
+			}
+			cfg.BIMods[name] = domain.BusinessImpactModulation{
+				Name:             name,
+				BusinessImpact:   domain.BusinessImpact(biVal),
+				ModulationPeriod: getStr(b, "modulation_period"),
+			}
+
+		case "macromodulation":
+			name := getStr(b, "macromodulation_name")
+			if name == "" {
+				addErr("macromodulation", b, "missing macromodulation_name")
+				continue
+			}
+			if _, dup := cfg.MacroMods[name]; dup {
+				addErr("macromodulation:"+name, b, fmt.Sprintf("duplicate macromodulation %q", name))
+				continue
+			}
+			macros := getCustomVars(b)
+			if macros == nil {
+				macros = make(map[string]string)
+			}
+			cfg.MacroMods[name] = domain.MacroModulation{
+				Name:             name,
+				ModulationPeriod: getStr(b, "modulation_period"),
+				Macros:           macros,
+			}
+
+		case "discoveryrule":
+			name := getStr(b, "discoveryrule_name")
+			if name == "" {
+				addErr("discoveryrule", b, "missing discoveryrule_name")
+				continue
+			}
+			if seenDiscoveryRules[name] {
+				addErr("discoveryrule:"+name, b, fmt.Sprintf("duplicate discoveryrule %q", name))
+				continue
+			}
+			var ports []int
+			if rawPorts := getStr(b, "matches_ports"); rawPorts != "" {
+				parsedPorts, err := parseIntList(rawPorts)
+				if err != nil {
+					addErr("discoveryrule:"+name, b, fmt.Sprintf("invalid matches_ports %q: %v", rawPorts, err))
+					continue
+				}
+				invalidPort := false
+				for _, p := range parsedPorts {
+					if p < 1 || p > 65535 {
+						addErr("discoveryrule:"+name, b, fmt.Sprintf("port %d out of valid range 1..65535", p))
+						invalidPort = true
+						break
+					}
+				}
+				if invalidPort {
+					continue
+				}
+				ports = parsedPorts
+			}
+			seenDiscoveryRules[name] = true
+			cfg.DiscoveryRules = append(cfg.DiscoveryRules, domain.DiscoveryRule{
+				Name:          name,
+				MatchesPorts:  ports,
+				MatchesBanner: getStr(b, "matches_banner"),
+				HostTemplate:  getStr(b, "host_template"),
+				AddHostGroups: getList(b, "add_host_groups"),
+				AddServices:   getList(b, "add_services"),
+				Realm:         getStr(b, "realm"),
+			})
+
 		case "host":
 			hostBlocks = append(hostBlocks, b)
 		case "service":
@@ -196,6 +356,7 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			addErr("host:"+name, b, fmt.Sprintf("duplicate host %q", name))
 			continue
 		}
+		eventHandler := getStr(b, "event_handler")
 		h := domain.Host{
 			Name:                 name,
 			Alias:                defaultStr(getStr(b, "alias"), name),
@@ -222,6 +383,12 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			HighFlapThreshold:    getFloat(b, "high_flap_threshold", 20),
 			BusinessImpact:       domain.BusinessImpact(getInt(b, "business_impact", int(domain.ImpactMedium))).Clamp(),
 			Realm:                getStr(b, "realm"),
+			EventHandler:         eventHandler,
+			EventHandlerEnabled:  getBool(b, "event_handler_enabled", eventHandler != ""),
+			CheckModulations:     getList(b, "check_modulations"),
+			ResultModulations:    getList(b, "result_modulations"),
+			BIModulations:        getList(b, "business_impact_modulations"),
+			MacroModulations:     getList(b, "macro_modulations"),
 			Notes:                getStr(b, "notes"),
 			NotesURL:             getStr(b, "notes_url"),
 			ActionURL:            getStr(b, "action_url"),
@@ -290,6 +457,7 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				bpRuleExpr = strings.TrimSpace(bpRuleExpr[len("bp_rule "):])
 			}
 			realm := defaultStr(getStr(b, "realm"), host.Realm)
+			eventHandler := getStr(b, "event_handler")
 			svc := domain.Service{
 				HostName:             hostName,
 				Description:          desc,
@@ -317,6 +485,12 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				HighFlapThreshold:    getFloat(b, "high_flap_threshold", 20),
 				BusinessImpact:       domain.BusinessImpact(getInt(b, "business_impact", int(host.BusinessImpact))).Clamp(),
 				Realm:                realm,
+				EventHandler:         eventHandler,
+				EventHandlerEnabled:  getBool(b, "event_handler_enabled", eventHandler != ""),
+				CheckModulations:     getList(b, "check_modulations"),
+				ResultModulations:    getList(b, "result_modulations"),
+				BIModulations:        getList(b, "business_impact_modulations"),
+				MacroModulations:     getList(b, "macro_modulations"),
 				Notes:                getStr(b, "notes"),
 				NotesURL:             getStr(b, "notes_url"),
 				ActionURL:            getStr(b, "action_url"),
@@ -669,4 +843,20 @@ func copyMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+func parseIntList(raw string) ([]int, error) {
+	parts := splitList(raw)
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	out := make([]int, 0, len(parts))
+	for _, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid integer %q", p)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }

@@ -1,0 +1,254 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package discovery
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/domain"
+)
+
+func TestExpandTargets_CIDRAndCaps(t *testing.T) {
+	// Valid mixed list: CIDR /30 (2 usable hosts), single IP, hostname, duplicate ignored.
+	got, err := ExpandTargets("192.168.10.0/30, 127.0.0.1 localhost 127.0.0.1")
+	if err != nil {
+		t.Fatalf("ExpandTargets valid: %v", err)
+	}
+	want := []string{"192.168.10.1", "192.168.10.2", "127.0.0.1", "localhost"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ExpandTargets = %v, want %v", got, want)
+	}
+
+	// /24 produces 254 usable hosts (within 256 cap).
+	hosts24, err := ExpandTargets("10.0.0.0/24")
+	if err != nil {
+		t.Fatalf("ExpandTargets /24: %v", err)
+	}
+	if len(hosts24) != 254 {
+		t.Fatalf("expected 254 usable hosts for /24, got %d", len(hosts24))
+	}
+
+	// /23 exceeds MaxTargets (256) and must be rejected.
+	if _, err := ExpandTargets("10.0.0.0/23"); err == nil {
+		t.Fatal("expected error for /23 exceeding 256 targets")
+	}
+
+	// /24 + 3 extra hosts = 257 > 256 -> must fail.
+	if _, err := ExpandTargets("10.0.0.0/24 10.1.0.1 10.1.0.2 10.1.0.3"); err == nil {
+		t.Fatal("expected error for 257 combined targets")
+	}
+
+	// >32 ports must be rejected by Scan.
+	tooManyPorts := make([]int, 33)
+	for i := range tooManyPorts {
+		tooManyPorts[i] = 1000 + i
+	}
+	if _, err := Scan(context.Background(), ScanRequest{Targets: "127.0.0.1", Ports: tooManyPorts}); err == nil {
+		t.Fatal("expected error when >32 ports requested")
+	}
+}
+
+func TestScan_RealSocketsHTTPTitleRulesAndValidCfg(t *testing.T) {
+	// 1. Real raw TCP listener (immediately closes accepted connections).
+	tcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	defer tcpLn.Close()
+	go func() {
+		for {
+			c, acceptErr := tcpLn.Accept()
+			if acceptErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+	tcpPort := tcpLn.Addr().(*net.TCPAddr).Port
+
+	// 2. Real httptest HTTP server with <title> and Server header.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Server", "Shinken-Test-Web/1.0")
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte("<!doctype html><html><head><title>Shinken Billing Portal</title></head><body>ok</body></html>"))
+	}))
+	defer httpSrv.Close()
+
+	u, err := url.Parse(httpSrv.URL)
+	if err != nil {
+		t.Fatalf("parse httptest URL: %v", err)
+	}
+	httpPort, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("parse httptest port: %v", err)
+	}
+
+	// 3. Find a closed port so we verify closed ports are NOT reported.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen closed port: %v", err)
+	}
+	closedPort := closedLn.Addr().(*net.TCPAddr).Port
+	_ = closedLn.Close()
+
+	rules := []domain.DiscoveryRule{
+		{
+			Name:          "billing-web",
+			MatchesPorts:  []int{httpPort},
+			MatchesBanner: "billing portal",
+			HostTemplate:  "linux-server",
+			AddHostGroups: []string{"web-servers", "payments"},
+			AddServices:   []string{"Billing HTTP"},
+			Realm:         "Europe",
+		},
+		{
+			Name:          "tcp-daemon",
+			MatchesPorts:  []int{tcpPort},
+			AddHostGroups: []string{"core-network"},
+			AddServices:   []string{"Internal RPC"},
+		},
+		{
+			Name:          "non-matching-banner",
+			MatchesPorts:  []int{httpPort},
+			MatchesBanner: "postgres-admin-panel",
+			AddHostGroups: []string{"databases"},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	run, err := Scan(ctx, ScanRequest{
+		Targets:     "127.0.0.1",
+		Ports:       []int{tcpPort, httpPort, closedPort},
+		Timeout:     500 * time.Millisecond,
+		Rules:       rules,
+		TriggeredBy: "admin",
+	})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+
+	if run.ID == "" || run.TriggeredBy != "admin" || run.HostsFound != 1 || len(run.Results) != 1 {
+		t.Fatalf("unexpected DiscoveryRun summary: id=%q hosts=%d len=%d", run.ID, run.HostsFound, len(run.Results))
+	}
+
+	res := run.Results[0]
+	if res.Address != "127.0.0.1" {
+		t.Fatalf("expected address 127.0.0.1, got %q", res.Address)
+	}
+
+	// OpenPorts should contain tcpPort & httpPort (sorted) and NOT closedPort.
+	wantPorts := []int{tcpPort, httpPort}
+	if wantPorts[0] > wantPorts[1] {
+		wantPorts[0], wantPorts[1] = wantPorts[1], wantPorts[0]
+	}
+	if !reflect.DeepEqual(res.OpenPorts, wantPorts) {
+		t.Fatalf("OpenPorts = %v, want %v", res.OpenPorts, wantPorts)
+	}
+
+	if res.HTTPTitle != "Shinken Billing Portal" {
+		t.Fatalf("HTTPTitle = %q, want %q", res.HTTPTitle, "Shinken Billing Portal")
+	}
+	if res.HostTemplate != "linux-server" {
+		t.Fatalf("HostTemplate = %q, want linux-server", res.HostTemplate)
+	}
+	if !reflect.DeepEqual(res.MatchedRules, []string{"billing-web", "tcp-daemon"}) {
+		t.Fatalf("MatchedRules = %v, want [billing-web tcp-daemon]", res.MatchedRules)
+	}
+	if !reflect.DeepEqual(res.SuggestedGroups, []string{"web-servers", "payments", "core-network"}) {
+		t.Fatalf("SuggestedGroups = %v", res.SuggestedGroups)
+	}
+	if !reflect.DeepEqual(res.SuggestedService, []string{"Billing HTTP", "Internal RPC"}) {
+		t.Fatalf("SuggestedService = %v", res.SuggestedService)
+	}
+
+	// Verify GeneratedCfg parses AND compiles cleanly with Shinken-Go's own Nagios/Shinken validator!
+	rawCfg, err := config.ParseText("discovered.cfg", run.GeneratedCfg)
+	if err != nil {
+		t.Fatalf("config.ParseText(GeneratedCfg) failed: %v\n%s", err, run.GeneratedCfg)
+	}
+	valRes := config.ValidateText("discovered.cfg", run.GeneratedCfg)
+	if !valRes.Valid || len(valRes.Errors) > 0 {
+		t.Fatalf("config.ValidateText(GeneratedCfg) invalid: errors=%+v\n%s", valRes.Errors, run.GeneratedCfg)
+	}
+	var hostBlocks, svcBlocks int
+	for _, blk := range rawCfg.Blocks {
+		if blk.Directives["register"].Value == "0" {
+			continue
+		}
+		switch blk.Type {
+		case "host":
+			hostBlocks++
+			if blk.Directives["address"].Value != "127.0.0.1" {
+				t.Fatalf("host block address mismatch: %+v", blk.Directives)
+			}
+			if blk.Directives["use"].Value != "linux-server" {
+				t.Fatalf("host block template mismatch: %+v", blk.Directives)
+			}
+			if blk.Directives["realm"].Value != "Europe" {
+				t.Fatalf("host block realm mismatch: %+v", blk.Directives)
+			}
+			if blk.Directives["hostgroups"].Value != "web-servers,payments,core-network" {
+				t.Fatalf("host block hostgroups mismatch: %+v", blk.Directives)
+			}
+		case "service":
+			svcBlocks++
+		}
+	}
+	if hostBlocks != 1 || svcBlocks != 2 {
+		t.Fatalf("expected 1 host block and 2 service blocks, got hosts=%d services=%d\n%s", hostBlocks, svcBlocks, run.GeneratedCfg)
+	}
+	if !strings.Contains(run.GeneratedCfg, "Billing HTTP") || !strings.Contains(run.GeneratedCfg, "Internal RPC") {
+		t.Fatalf("GeneratedCfg missing expected services:\n%s", run.GeneratedCfg)
+	}
+}
+
+func TestScan_HTTPServerHeaderFallback(t *testing.T) {
+	// Server returns no <title> tag, only Server header.
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Server", "CustomEdgeProxy/2.4")
+		_, _ = w.Write([]byte("plain text response"))
+	}))
+	defer httpSrv.Close()
+
+	u, _ := url.Parse(httpSrv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	run, err := Scan(context.Background(), ScanRequest{
+		Targets: "127.0.0.1",
+		Ports:   []int{port},
+		Timeout: 500 * time.Millisecond,
+		Rules: []domain.DiscoveryRule{
+			{
+				Name:          "edge-proxy",
+				MatchesPorts:  []int{port},
+				MatchesBanner: "customedgeproxy",
+				HostTemplate:  "network-equipment",
+				AddHostGroups: []string{"edge"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(run.Results) != 1 {
+		t.Fatalf("expected 1 discovered host, got %d", len(run.Results))
+	}
+	if run.Results[0].HTTPTitle != "CustomEdgeProxy/2.4" {
+		t.Fatalf("expected Server header fallback, got %q", run.Results[0].HTTPTitle)
+	}
+	if !reflect.DeepEqual(run.Results[0].MatchedRules, []string{"edge-proxy"}) {
+		t.Fatalf("expected edge-proxy rule matched, got %v", run.Results[0].MatchedRules)
+	}
+}

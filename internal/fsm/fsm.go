@@ -17,6 +17,8 @@ type EvalContext struct {
 	Now                  time.Time
 	Periods              *timeperiod.Evaluator
 	SuppressImpactAlerts bool
+	ResultModulations    []domain.ResultModulation
+	BIModulations        []domain.BusinessImpactModulation
 }
 
 // NotificationEvent describes a notification emitted by a state evaluation.
@@ -30,12 +32,25 @@ type NotificationEvent struct {
 	EscInterval time.Duration
 }
 
+// EventHandlerEvent describes an event handler remediation triggered by a check transition.
+type EventHandlerEvent struct {
+	CommandSpec string
+	ObjectType  domain.ObjectType
+	HostName    string
+	ServiceDesc string
+	State       string
+	StateType   domain.StateType
+	Attempt     int
+	Output      string
+}
+
 // TransitionResult summarizes what changed during a check evaluation.
 type TransitionResult struct {
 	StateChanged  bool
 	HardChange    bool
 	HistoryEntry  *domain.StateHistoryEntry
 	Notifications []NotificationEvent
+	EventHandler  *EventHandlerEvent
 	ClearAck      bool
 }
 
@@ -56,6 +71,11 @@ func EvaluateHostCheck(
 	prevState := status.State
 	prevStateType := status.StateType
 	prevHardState := status.LastHardState
+
+	exitCode, bi, activeMods := applyModulations(res.ExitCode, cfg.BusinessImpact, cfg.ResultModulations, cfg.BIModulations, ctx, now)
+	res.ExitCode = exitCode
+	status.BusinessImpact = bi
+	status.ActiveModulations = activeMods
 
 	newState := mapHostExitCode(res.ExitCode)
 	maxAttempts := cfg.MaxCheckAttempts
@@ -178,6 +198,18 @@ func EvaluateHostCheck(
 		}
 	}
 
+	if shouldTriggerEventHandler(cfg.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, out.HardChange, prevHardState.IsProblem()) {
+		out.EventHandler = &EventHandlerEvent{
+			CommandSpec: cfg.EventHandler,
+			ObjectType:  domain.ObjectHost,
+			HostName:    cfg.Name,
+			State:       status.State.String(),
+			StateType:   status.StateType,
+			Attempt:     status.Attempt,
+			Output:      status.Output,
+		}
+	}
+
 	// Notification evaluation.
 	if notif := evalHostNotification(status, cfg, prevHardState, out.HardChange, escalations, ctx, now); notif != nil {
 		out.Notifications = append(out.Notifications, *notif)
@@ -203,6 +235,11 @@ func EvaluateServiceCheck(
 	prevState := status.State
 	prevStateType := status.StateType
 	prevHardState := status.LastHardState
+
+	exitCode, bi, activeMods := applyModulations(res.ExitCode, cfg.BusinessImpact, cfg.ResultModulations, cfg.BIModulations, ctx, now)
+	res.ExitCode = exitCode
+	status.BusinessImpact = bi
+	status.ActiveModulations = activeMods
 
 	newState := mapServiceExitCode(res.ExitCode)
 	maxAttempts := cfg.MaxCheckAttempts
@@ -332,6 +369,19 @@ func EvaluateServiceCheck(
 			Attempt:     status.Attempt,
 			Output:      status.Output,
 			OccurredAt:  now,
+		}
+	}
+
+	if shouldTriggerEventHandler(cfg.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, out.HardChange, prevHardState.IsProblem()) {
+		out.EventHandler = &EventHandlerEvent{
+			CommandSpec: cfg.EventHandler,
+			ObjectType:  domain.ObjectService,
+			HostName:    cfg.HostName,
+			ServiceDesc: cfg.Description,
+			State:       status.State.String(),
+			StateType:   status.StateType,
+			Attempt:     status.Attempt,
+			Output:      status.Output,
 		}
 	}
 
@@ -630,4 +680,102 @@ func matchesEscalation(notifNum, first, last int, period string, options []strin
 		return false
 	}
 	return optionAllowed(options, code)
+}
+
+func applyModulations(
+	exitCode int,
+	baseBI domain.BusinessImpact,
+	allowedResultMods []string,
+	allowedBIMods []string,
+	ctx EvalContext,
+	now time.Time,
+) (int, domain.BusinessImpact, []string) {
+	var activeMods []string
+
+	resultMods := filterResultMods(ctx.ResultModulations, allowedResultMods)
+	for _, m := range resultMods {
+		if ctx.Periods.IsActive(m.ModulationPeriod, now) && intInSlice(exitCode, m.ExitCodesMatch) {
+			exitCode = m.ExitCodeModulation
+			if m.Name != "" {
+				activeMods = appendUniqueString(activeMods, m.Name)
+			}
+			break
+		}
+	}
+
+	bi := baseBI
+	biMods := filterBIMods(ctx.BIModulations, allowedBIMods)
+	for _, m := range biMods {
+		if ctx.Periods.IsActive(m.ModulationPeriod, now) {
+			bi = m.BusinessImpact.Clamp()
+			if m.Name != "" {
+				activeMods = appendUniqueString(activeMods, m.Name)
+			}
+			break
+		}
+	}
+
+	return exitCode, bi, activeMods
+}
+
+func filterResultMods(all []domain.ResultModulation, allowed []string) []domain.ResultModulation {
+	if len(all) == 0 || len(allowed) == 0 {
+		return all
+	}
+	byName := make(map[string]domain.ResultModulation, len(all))
+	for _, m := range all {
+		byName[m.Name] = m
+	}
+	out := make([]domain.ResultModulation, 0, len(allowed))
+	for _, name := range allowed {
+		if m, ok := byName[name]; ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func filterBIMods(all []domain.BusinessImpactModulation, allowed []string) []domain.BusinessImpactModulation {
+	if len(all) == 0 || len(allowed) == 0 {
+		return all
+	}
+	byName := make(map[string]domain.BusinessImpactModulation, len(all))
+	for _, m := range all {
+		byName[m.Name] = m
+	}
+	out := make([]domain.BusinessImpactModulation, 0, len(allowed))
+	for _, name := range allowed {
+		if m, ok := byName[name]; ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func intInSlice(v int, list []int) bool {
+	for _, item := range list {
+		if item == v {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueString(list []string, s string) []string {
+	for _, item := range list {
+		if item == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+func shouldTriggerEventHandler(enabled bool, cmd string, isProblem bool, stateType domain.StateType, hardChange bool, prevHardProblem bool) bool {
+	if !enabled || cmd == "" {
+		return false
+	}
+	softProblem := isProblem && stateType == domain.StateSoft
+	hardProblem := isProblem && stateType == domain.StateHard && hardChange
+	hardRecovery := !isProblem && hardChange && prevHardProblem
+	return softProblem || hardProblem || hardRecovery
 }

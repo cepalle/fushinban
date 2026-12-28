@@ -63,6 +63,32 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		if _, ok := cfg.Realms[h.Realm]; !ok {
 			addErr("host:"+name, fmt.Sprintf("unknown realm %q", h.Realm))
 		}
+		if h.EventHandler != "" {
+			cmdName, _ := macro.SplitCommandCall(h.EventHandler)
+			if _, ok := cfg.Commands[cmdName]; !ok {
+				addErr("host:"+name, fmt.Sprintf("unknown event_handler %q", cmdName))
+			}
+		}
+		for _, cm := range h.CheckModulations {
+			if _, ok := cfg.CheckMods[cm]; !ok {
+				addErr("host:"+name, fmt.Sprintf("unknown check_modulation %q", cm))
+			}
+		}
+		for _, rm := range h.ResultModulations {
+			if _, ok := cfg.ResultMods[rm]; !ok {
+				addErr("host:"+name, fmt.Sprintf("unknown result_modulation %q", rm))
+			}
+		}
+		for _, bm := range h.BIModulations {
+			if _, ok := cfg.BIMods[bm]; !ok {
+				addErr("host:"+name, fmt.Sprintf("unknown business_impact_modulation %q", bm))
+			}
+		}
+		for _, mm := range h.MacroModulations {
+			if _, ok := cfg.MacroMods[mm]; !ok {
+				addErr("host:"+name, fmt.Sprintf("unknown macro_modulation %q", mm))
+			}
+		}
 	}
 
 	// Detect circular host parent chains.
@@ -111,6 +137,32 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		if s.MaxCheckAttempts < 1 {
 			addErr(obj, "max_check_attempts must be >= 1")
 		}
+		if s.EventHandler != "" {
+			cmdName, _ := macro.SplitCommandCall(s.EventHandler)
+			if _, ok := cfg.Commands[cmdName]; !ok {
+				addErr(obj, fmt.Sprintf("unknown event_handler %q", cmdName))
+			}
+		}
+		for _, cm := range s.CheckModulations {
+			if _, ok := cfg.CheckMods[cm]; !ok {
+				addErr(obj, fmt.Sprintf("unknown check_modulation %q", cm))
+			}
+		}
+		for _, rm := range s.ResultModulations {
+			if _, ok := cfg.ResultMods[rm]; !ok {
+				addErr(obj, fmt.Sprintf("unknown result_modulation %q", rm))
+			}
+		}
+		for _, bm := range s.BIModulations {
+			if _, ok := cfg.BIMods[bm]; !ok {
+				addErr(obj, fmt.Sprintf("unknown business_impact_modulation %q", bm))
+			}
+		}
+		for _, mm := range s.MacroModulations {
+			if _, ok := cfg.MacroMods[mm]; !ok {
+				addErr(obj, fmt.Sprintf("unknown macro_modulation %q", mm))
+			}
+		}
 	}
 
 	// Validate contacts notification commands.
@@ -125,6 +177,70 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 			cmdName, _ := macro.SplitCommandCall(cmd)
 			if _, ok := cfg.Commands[cmdName]; !ok {
 				addErr("contact:"+cname, fmt.Sprintf("unknown service_notification_command %q", cmdName))
+			}
+		}
+	}
+
+	// Validate modulations.
+	for name, cm := range cfg.CheckMods {
+		obj := "checkmodulation:" + name
+		if cm.CheckCommand == "" {
+			addErr(obj, "missing check_command")
+		} else {
+			cmdName, _ := macro.SplitCommandCall(cm.CheckCommand)
+			if _, ok := cfg.Commands[cmdName]; !ok {
+				addErr(obj, fmt.Sprintf("unknown check_command %q", cmdName))
+			}
+		}
+		if cm.CheckPeriod != "" {
+			if _, ok := cfg.TimePeriod[cm.CheckPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown check_period %q", cm.CheckPeriod))
+			}
+		}
+	}
+	for name, rm := range cfg.ResultMods {
+		obj := "resultmodulation:" + name
+		if len(rm.ExitCodesMatch) == 0 {
+			addErr(obj, "missing exit_codes_match")
+		}
+		if rm.ModulationPeriod != "" {
+			if _, ok := cfg.TimePeriod[rm.ModulationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown modulation_period %q", rm.ModulationPeriod))
+			}
+		}
+	}
+	for name, bm := range cfg.BIMods {
+		obj := "businessimpactmodulation:" + name
+		if bm.BusinessImpact < domain.ImpactMinimal || bm.BusinessImpact > domain.ImpactCritical {
+			addErr(obj, fmt.Sprintf("business_impact %d out of range (0..5)", bm.BusinessImpact))
+		}
+		if bm.ModulationPeriod != "" {
+			if _, ok := cfg.TimePeriod[bm.ModulationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown modulation_period %q", bm.ModulationPeriod))
+			}
+		}
+	}
+	for name, mm := range cfg.MacroMods {
+		obj := "macromodulation:" + name
+		if mm.ModulationPeriod != "" {
+			if _, ok := cfg.TimePeriod[mm.ModulationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown modulation_period %q", mm.ModulationPeriod))
+			}
+		}
+		if len(mm.Macros) == 0 {
+			addWarn(obj, "macromodulation defines no _MACRO overrides")
+		}
+	}
+
+	// Validate discovery rules.
+	for _, dr := range cfg.DiscoveryRules {
+		obj := "discoveryrule:" + dr.Name
+		if dr.HostTemplate != "" && !cfg.HostTemplates[dr.HostTemplate] {
+			addErr(obj, fmt.Sprintf("unknown host_template %q", dr.HostTemplate))
+		}
+		if dr.Realm != "" {
+			if _, ok := cfg.Realms[dr.Realm]; !ok {
+				addErr(obj, fmt.Sprintf("unknown realm %q", dr.Realm))
 			}
 		}
 	}

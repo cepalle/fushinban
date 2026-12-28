@@ -13,23 +13,31 @@ type PeerEndpoint struct {
 	Realm   string            `json:"realm"`
 	Address string            `json:"address"`
 	Port    int               `json:"port"`
+	Scheme  string            `json:"scheme,omitempty"` // "http" (default) or "https"
 	Spare   bool              `json:"spare"`
 	Active  bool              `json:"active"`
 }
 
 func (p PeerEndpoint) BaseURL() string {
-	return FormatBaseURL(p.Address, p.Port)
+	return FormatBaseURLWithScheme(p.Scheme, p.Address, p.Port)
 }
 
 // PeerDirectory informs satellites of their active peers.
 type PeerDirectory struct {
 	ArbiterURL   string            `json:"arbiter_url,omitempty"`
+	BrokerURL    string            `json:"broker_url,omitempty"`
 	Schedulers   []PeerEndpoint    `json:"schedulers,omitempty"`
 	Pollers      []PeerEndpoint    `json:"pollers,omitempty"`
 	Reactionners []PeerEndpoint    `json:"reactionners,omitempty"`
 	Brokers      []PeerEndpoint    `json:"brokers,omitempty"`
 	Receivers    []PeerEndpoint    `json:"receivers,omitempty"`
 	HostRoutes   map[string]string `json:"host_routes,omitempty"` // hostName -> scheduler base URL
+}
+
+// RetentionRequest asks Broker for persisted state for the given host names.
+type RetentionRequest struct {
+	SchedulerName string   `json:"scheduler_name"`
+	HostNames     []string `json:"host_names"`
 }
 
 // PingResponse reports daemon liveness, config hash, and counters.

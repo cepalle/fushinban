@@ -62,6 +62,9 @@ type HostStatus struct {
 	SourceProblems          []string          `json:"source_problems,omitempty"`
 	Impacts                 []string          `json:"impacts,omitempty"`
 	CheckCommand            string            `json:"check_command,omitempty"`
+	EventHandler            string            `json:"event_handler,omitempty"`
+	EventHandlerEnabled     bool              `json:"event_handler_enabled"`
+	ActiveModulations       []string          `json:"active_modulations,omitempty"`
 	SchedulerName           string            `json:"scheduler_name,omitempty"`
 	CustomVars              map[string]string `json:"custom_vars,omitempty"`
 	UpdatedAt               time.Time         `json:"updated_at"`
@@ -78,6 +81,7 @@ func (h *HostStatus) Clone() *HostStatus {
 	cp.StateHistory = cloneInts(h.StateHistory)
 	cp.SourceProblems = cloneStrings(h.SourceProblems)
 	cp.Impacts = cloneStrings(h.Impacts)
+	cp.ActiveModulations = cloneStrings(h.ActiveModulations)
 	cp.CustomVars = cloneMap(h.CustomVars)
 	cp.LastCheck = cloneTime(h.LastCheck)
 	cp.NextCheck = cloneTime(h.NextCheck)
@@ -131,6 +135,9 @@ type ServiceStatus struct {
 	BPRule                  string            `json:"bp_rule,omitempty"`
 	BPExplanation           string            `json:"bp_explanation,omitempty"`
 	CheckCommand            string            `json:"check_command,omitempty"`
+	EventHandler            string            `json:"event_handler,omitempty"`
+	EventHandlerEnabled     bool              `json:"event_handler_enabled"`
+	ActiveModulations       []string          `json:"active_modulations,omitempty"`
 	SchedulerName           string            `json:"scheduler_name,omitempty"`
 	CustomVars              map[string]string `json:"custom_vars,omitempty"`
 	UpdatedAt               time.Time         `json:"updated_at"`
@@ -150,6 +157,7 @@ func (s *ServiceStatus) Clone() *ServiceStatus {
 	cp.StateHistory = cloneInts(s.StateHistory)
 	cp.SourceProblems = cloneStrings(s.SourceProblems)
 	cp.Impacts = cloneStrings(s.Impacts)
+	cp.ActiveModulations = cloneStrings(s.ActiveModulations)
 	cp.CustomVars = cloneMap(s.CustomVars)
 	cp.LastCheck = cloneTime(s.LastCheck)
 	cp.NextCheck = cloneTime(s.NextCheck)
@@ -193,12 +201,14 @@ type CheckResult struct {
 }
 
 // NotificationRequest is leased by a Reactionner from a Scheduler.
+// Kind is "notification" (default/empty) or "event_handler".
 type NotificationRequest struct {
 	ID               string        `json:"id"`
+	Kind             string        `json:"kind,omitempty"` // "notification" | "event_handler"
 	ObjectType       ObjectType    `json:"object_type"`
 	HostName         string        `json:"host_name"`
 	ServiceDesc      string        `json:"service_desc,omitempty"`
-	NotificationType string        `json:"notification_type"` // PROBLEM, RECOVERY, ACKNOWLEDGEMENT, FLAPPING_START, FLAPPING_STOP, DOWNTIME_START, DOWNTIME_END
+	NotificationType string        `json:"notification_type"` // PROBLEM, RECOVERY, ACKNOWLEDGEMENT, FLAPPING_START, FLAPPING_STOP, DOWNTIME_START, DOWNTIME_END, EVENT_HANDLER
 	State            string        `json:"state"`
 	Output           string        `json:"output"`
 	ContactName      string        `json:"contact_name"`
@@ -216,6 +226,7 @@ type NotificationRequest struct {
 // NotificationResult captures delivery outcome from a Reactionner.
 type NotificationResult struct {
 	RequestID        string     `json:"request_id"`
+	Kind             string     `json:"kind,omitempty"` // "notification" | "event_handler"
 	ObjectType       ObjectType `json:"object_type"`
 	HostName         string     `json:"host_name"`
 	ServiceDesc      string     `json:"service_desc,omitempty"`

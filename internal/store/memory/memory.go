@@ -29,8 +29,11 @@ type Store struct {
 	daemons       map[string]domain.DaemonInfo
 	snapshots     []domain.ConfigSnapshot
 	users         map[string]store.User
+	discoveryRuns []domain.DiscoveryRun
 	nextID        int64
 }
+
+var _ store.Store = (*Store)(nil)
 
 func New() *Store {
 	return &Store{
@@ -592,6 +595,50 @@ func (s *Store) GetUserByUsername(_ context.Context, username string) (*store.Us
 	return &cp, nil
 }
 
+func (s *Store) GetUserByID(_ context.Context, id int64) (*store.User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.users {
+		if u.ID == id {
+			cp := u
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+func (s *Store) UpdateUser(_ context.Context, id int64, role, displayName, passwordHash string) (*store.User, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for uname, u := range s.users {
+		if u.ID == id {
+			if role != "" {
+				u.Role = role
+			}
+			u.DisplayName = displayName
+			if passwordHash != "" {
+				u.PasswordHash = passwordHash
+			}
+			s.users[uname] = u
+			cp := u
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+func (s *Store) DeleteUser(_ context.Context, id int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for uname, u := range s.users {
+		if u.ID == id {
+			delete(s.users, uname)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
 func (s *Store) ListUsers(_ context.Context) ([]store.User, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -602,6 +649,143 @@ func (s *Store) ListUsers(_ context.Context) ([]store.User, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Username < out[j].Username })
 	return out, nil
+}
+
+func (s *Store) SaveDiscoveryRun(_ context.Context, run domain.DiscoveryRun) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if run.StartedAt.IsZero() {
+		run.StartedAt = time.Now().UTC()
+	}
+	if run.CompletedAt.IsZero() {
+		run.CompletedAt = run.StartedAt
+	}
+	cp := cloneDiscoveryRun(run)
+	for i := range s.discoveryRuns {
+		if s.discoveryRuns[i].ID == cp.ID {
+			s.discoveryRuns[i] = cp
+			return nil
+		}
+	}
+	s.discoveryRuns = append(s.discoveryRuns, cp)
+	return nil
+}
+
+func (s *Store) ListDiscoveryRuns(_ context.Context, limit int) ([]domain.DiscoveryRun, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if limit <= 0 {
+		limit = 50
+	} else if limit > 500 {
+		limit = 500
+	}
+	cp := make([]domain.DiscoveryRun, len(s.discoveryRuns))
+	for i, run := range s.discoveryRuns {
+		cp[i] = cloneDiscoveryRun(run)
+	}
+	sort.Slice(cp, func(i, j int) bool {
+		if !cp[i].StartedAt.Equal(cp[j].StartedAt) {
+			return cp[i].StartedAt.After(cp[j].StartedAt)
+		}
+		return cp[i].ID > cp[j].ID
+	})
+	if len(cp) > limit {
+		cp = cp[:limit]
+	}
+	return cp, nil
+}
+
+func (s *Store) LoadRetention(_ context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var wanted map[string]bool
+	if len(hostNames) > 0 {
+		wanted = make(map[string]bool, len(hostNames))
+		for _, name := range hostNames {
+			wanted[name] = true
+		}
+	}
+	matchHost := func(name string) bool {
+		return wanted == nil || wanted[name]
+	}
+	now := time.Now().UTC()
+	var snap domain.RetentionSnapshot
+
+	for _, h := range s.hosts {
+		if matchHost(h.Name) {
+			snap.Hosts = append(snap.Hosts, *h.Clone())
+		}
+	}
+	sort.Slice(snap.Hosts, func(i, j int) bool { return snap.Hosts[i].Name < snap.Hosts[j].Name })
+
+	for _, svc := range s.services {
+		if matchHost(svc.HostName) {
+			snap.Services = append(snap.Services, *svc.Clone())
+		}
+	}
+	sort.Slice(snap.Services, func(i, j int) bool {
+		if snap.Services[i].HostName != snap.Services[j].HostName {
+			return snap.Services[i].HostName < snap.Services[j].HostName
+		}
+		return snap.Services[i].Description < snap.Services[j].Description
+	})
+
+	for _, d := range s.downtimes {
+		if matchHost(d.HostName) && !d.Cancelled && d.EndTime.After(now) {
+			snap.Downtimes = append(snap.Downtimes, d)
+		}
+	}
+	sort.Slice(snap.Downtimes, func(i, j int) bool { return snap.Downtimes[i].StartTime.After(snap.Downtimes[j].StartTime) })
+
+	for _, a := range s.acks {
+		if matchHost(a.HostName) && a.Active && (a.ExpiresAt == nil || a.ExpiresAt.After(now)) {
+			cp := a
+			if a.ExpiresAt != nil {
+				t := *a.ExpiresAt
+				cp.ExpiresAt = &t
+			}
+			snap.Acknowledgements = append(snap.Acknowledgements, cp)
+		}
+	}
+	sort.Slice(snap.Acknowledgements, func(i, j int) bool {
+		return snap.Acknowledgements[i].CreatedAt.After(snap.Acknowledgements[j].CreatedAt)
+	})
+
+	for _, c := range s.comments {
+		if matchHost(c.HostName) {
+			snap.Comments = append(snap.Comments, c)
+		}
+	}
+	sort.Slice(snap.Comments, func(i, j int) bool { return snap.Comments[i].CreatedAt.After(snap.Comments[j].CreatedAt) })
+
+	return snap, nil
+}
+
+func cloneDiscoveryRun(in domain.DiscoveryRun) domain.DiscoveryRun {
+	out := in
+	if len(in.Ports) > 0 {
+		out.Ports = append([]int(nil), in.Ports...)
+	}
+	if len(in.Results) > 0 {
+		out.Results = make([]domain.DiscoveryHostResult, len(in.Results))
+		for i, r := range in.Results {
+			cp := r
+			if len(r.OpenPorts) > 0 {
+				cp.OpenPorts = append([]int(nil), r.OpenPorts...)
+			}
+			if len(r.MatchedRules) > 0 {
+				cp.MatchedRules = append([]string(nil), r.MatchedRules...)
+			}
+			if len(r.SuggestedGroups) > 0 {
+				cp.SuggestedGroups = append([]string(nil), r.SuggestedGroups...)
+			}
+			if len(r.SuggestedService) > 0 {
+				cp.SuggestedService = append([]string(nil), r.SuggestedService...)
+			}
+			out.Results[i] = cp
+		}
+	}
+	return out
 }
 
 func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {

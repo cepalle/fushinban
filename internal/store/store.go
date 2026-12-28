@@ -174,7 +174,21 @@ type AuthStore interface {
 	CountUsers(ctx context.Context) (int, error)
 	CreateUser(ctx context.Context, u User) (*User, error)
 	GetUserByUsername(ctx context.Context, username string) (*User, error)
+	GetUserByID(ctx context.Context, id int64) (*User, error)
+	UpdateUser(ctx context.Context, id int64, role, displayName, passwordHash string) (*User, error)
+	DeleteUser(ctx context.Context, id int64) error
 	ListUsers(ctx context.Context) ([]User, error)
+}
+
+// DiscoveryStore persists network discovery scan runs.
+type DiscoveryStore interface {
+	SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) error
+	ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.DiscoveryRun, error)
+}
+
+// RetentionStore hydrates Scheduler state after cold restarts or HA spare failover.
+type RetentionStore interface {
+	LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error)
 }
 
 // Store aggregates all persistence capabilities required by Broker and API.
@@ -186,6 +200,8 @@ type Store interface {
 	DaemonStore
 	ConfigStore
 	AuthStore
+	DiscoveryStore
+	RetentionStore
 	ApplyBrok(ctx context.Context, b domain.Brok) error
 	Ping(ctx context.Context) error
 	Close()

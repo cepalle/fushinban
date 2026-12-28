@@ -39,6 +39,33 @@ func NewClient(token string, timeout time.Duration) *Client {
 	}
 }
 
+// NewClientWithTLS constructs a pooled RPC Client configured with optional TLS / mTLS.
+func NewClientWithTLS(token string, timeout time.Duration, tlsCfg TLSConfig) (*Client, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	transport := &http.Transport{
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 20,
+		IdleConnTimeout:     60 * time.Second,
+		ForceAttemptHTTP2:   true,
+	}
+	if tlsCfg.Enabled() {
+		tc, err := tlsCfg.ClientTLSConfig()
+		if err != nil {
+			return nil, err
+		}
+		transport.TLSClientConfig = tc
+	}
+	return &Client{
+		token: token,
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+		},
+	}, nil
+}
+
 func (c *Client) Ping(ctx context.Context, baseURL string) (PingResponse, error) {
 	var out PingResponse
 	err := c.doJSON(ctx, http.MethodGet, baseURL+"/rpc/ping", nil, &out)
@@ -93,6 +120,14 @@ func (c *Client) GetTopology(ctx context.Context, baseURL string) (TopologySnaps
 func (c *Client) TriggerReload(ctx context.Context, baseURL string) (ReloadResponse, error) {
 	var out ReloadResponse
 	err := c.doJSON(ctx, http.MethodPost, baseURL+"/rpc/reload", nil, &out)
+	return out, err
+}
+
+// FetchRetention requests persisted state from a Broker for scheduler hydration.
+func (c *Client) FetchRetention(ctx context.Context, brokerURL string, req RetentionRequest) (domain.RetentionSnapshot, error) {
+	var out domain.RetentionSnapshot
+	url := strings.TrimRight(brokerURL, "/") + "/rpc/retention"
+	err := c.doJSON(ctx, http.MethodPost, url, req, &out)
 	return out, err
 }
 
