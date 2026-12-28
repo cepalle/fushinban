@@ -1028,6 +1028,7 @@ func copyDirContents(srcDir, dstDir string) error {
 		if rel == "." {
 			return nil
 		}
+		openRel := rel
 		if isLinkOrReparse(entry.Type()) {
 			isLink := entry.Type()&os.ModeSymlink != 0
 			if !isLink {
@@ -1047,7 +1048,11 @@ func copyDirContents(srcDir, dstDir string) error {
 				if !within {
 					return fmt.Errorf("%w: symlink %s escapes config directory", errInvalidConfigPath, rel)
 				}
-				info, statErr := srcRoot.Stat(rel)
+				targetRel, relErr := filepath.Rel(resolvedSrc, resolved)
+				if relErr != nil || targetRel == ".." || strings.HasPrefix(targetRel, ".."+string(os.PathSeparator)) {
+					return fmt.Errorf("%w: symlink %s escapes config directory", errInvalidConfigPath, rel)
+				}
+				info, statErr := srcRoot.Stat(targetRel)
 				if statErr != nil {
 					return fmt.Errorf("%w: unreadable symlink %s: %w", errInvalidConfigPath, rel, statErr)
 				}
@@ -1059,6 +1064,9 @@ func copyDirContents(srcDir, dstDir string) error {
 				if !info.Mode().IsRegular() {
 					return nil
 				}
+				// Open the resolved intra-root target directly because os.Root rejects
+				// following absolute symlink targets even when they stay inside the root.
+				openRel = targetRel
 			} else if entry.IsDir() {
 				return dstRoot.MkdirAll(rel, 0o750)
 			} else {
@@ -1075,7 +1083,7 @@ func copyDirContents(srcDir, dstDir string) error {
 				return mkErr
 			}
 		}
-		src, openErr := srcRoot.Open(rel)
+		src, openErr := srcRoot.Open(openRel)
 		if openErr != nil {
 			return openErr
 		}

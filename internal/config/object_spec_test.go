@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -212,17 +213,24 @@ func TestObjectSpecs_CoversResolverAndMigratorSwitchCases(t *testing.T) {
 		}
 	}
 
-	// Cross-check internal/migration/migrate.go's switch b.Type cases so migration and ObjectSpec never drift.
+	// Cross-check internal/migration/migrate.go: migrateRaw now routes object types dynamically
+	// through LookupObjectSpec + CanonicalFileFor rather than duplicating a static switch.
+	// Verify every ObjectSpec has a non-empty CanonicalFile (or is explicitly Satellite/LegacyOnly
+	// or handled via LookupObjectSpec), and that migrate.go delegates to LookupObjectSpec/CanonicalFileFor.
 	migratorPath := filepath.Join("..", "migration", "migrate.go")
-	migratorTypes := extractBlockTypeSwitchCases(t, migratorPath, "migrateRaw")
-	for typ := range migratorTypes {
-		if _, ok := LookupObjectSpec(typ); !ok {
-			t.Errorf("%s handles block type %q which has no ObjectSpec in object_spec.go", migratorPath, typ)
-		}
+	migratorSrc, err := os.ReadFile(migratorPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", migratorPath, err)
+	}
+	if !strings.Contains(string(migratorSrc), "config.LookupObjectSpec(") || !strings.Contains(string(migratorSrc), "config.CanonicalFileFor(") {
+		t.Errorf("%s:migrateRaw must delegate object dispatch to config.LookupObjectSpec and config.CanonicalFileFor", migratorPath)
 	}
 	for _, spec := range AllObjectSpecs() {
-		if !migratorTypes[spec.Type] {
-			t.Errorf("ObjectSpec %q is missing from %s:migrateRaw", spec.Type, migratorPath)
+		if spec.Category == ObjectCategorySatellite || spec.LegacyOnly {
+			continue
+		}
+		if bucket, ok := CanonicalFileFor(spec.Type, false); !ok || bucket == "" {
+			t.Errorf("ObjectSpec %q has no canonical output bucket from CanonicalFileFor", spec.Type)
 		}
 	}
 }
