@@ -270,9 +270,7 @@ func (d *Daemon) popActionsForRealmLocked(realm string, max int) []queuedAction 
 			kept = append(kept, item)
 		}
 	}
-	for i, item := range kept {
-		d.actionBuf[i] = item
-	}
+	copy(d.actionBuf, kept)
 	d.actionHead = 0
 	d.actionCount = len(kept)
 	return out

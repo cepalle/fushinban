@@ -103,8 +103,8 @@ func TestObjectIDHelpers(t *testing.T) {
 func TestRetentionSnapshotAliasAndNotificationLogEntryJSON(t *testing.T) {
 	// RetentionSnapshot must be a true type alias for InitialSyncPayload.
 	var snap RetentionSnapshot
-	var initPayload InitialSyncPayload = snap
-	_ = initPayload
+	acceptInitialSync := func(InitialSyncPayload) {}
+	acceptInitialSync(snap)
 
 	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	entry := NotificationLogEntry{

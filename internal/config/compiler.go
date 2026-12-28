@@ -91,7 +91,11 @@ func ValidateText(filename, content string) ValidationResult {
 			Errors: []ValidationIssue{{Severity: "error", Object: "parser", File: filename, Message: err.Error()}},
 		}
 	}
-	_, res, _ := Compile(raw)
+	_, res, err := Compile(raw)
+	if err != nil && len(res.Errors) == 0 {
+		res.Valid = false
+		res.Errors = append(res.Errors, ValidationIssue{Severity: "error", Object: "compiler", File: filename, Message: err.Error()})
+	}
 	return res
 }
 

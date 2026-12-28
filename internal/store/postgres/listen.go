@@ -41,7 +41,10 @@ func compactOversizedEnvelope(payload []byte) string {
 		Type   string `json:"type"`
 		Source string `json:"source"`
 	}
-	_ = json.Unmarshal(payload, &meta)
+	if err := json.Unmarshal(payload, &meta); err != nil {
+		meta.Type = ""
+		meta.Source = ""
+	}
 	if len(meta.Source) > 128 {
 		meta.Source = meta.Source[:128]
 	}
@@ -89,11 +92,11 @@ func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte
 	backoff := initialListenBackoff
 	for {
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // clean unsubscribe on context cancellation
 		}
 		err := s.listenOnce(ctx, handler, &backoff)
 		if ctx.Err() != nil {
-			return nil
+			return nil //nolint:nilerr // clean unsubscribe on context cancellation
 		}
 		if err == nil {
 			continue
@@ -127,7 +130,7 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			if !rawConn.IsClosed() {
-				_, _ = rawConn.Exec(closeCtx, "UNLISTEN "+EventChannel)
+				_, _ = rawConn.Exec(closeCtx, "UNLISTEN "+EventChannel) //nolint:errcheck // best-effort UNLISTEN during connection teardown
 				_ = rawConn.Close(closeCtx)
 			}
 		}

@@ -186,13 +186,22 @@ func openStreamingScanner(path string) (*bufio.Scanner, io.Closer, error) {
 	var r io.Reader = br
 
 	if bom, peekErr := br.Peek(3); peekErr == nil && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF {
-		_, _ = br.Discard(3)
+		if _, err := br.Discard(3); err != nil {
+			_ = f.Close()
+			return nil, nil, err
+		}
 	} else if bom2, peekErr2 := br.Peek(2); peekErr2 == nil {
 		if bom2[0] == 0xFF && bom2[1] == 0xFE {
-			_, _ = br.Discard(2)
+			if _, err := br.Discard(2); err != nil {
+				_ = f.Close()
+				return nil, nil, err
+			}
 			r = &utf16StreamReader{br: br, order: binary.LittleEndian}
 		} else if bom2[0] == 0xFE && bom2[1] == 0xFF {
-			_, _ = br.Discard(2)
+			if _, err := br.Discard(2); err != nil {
+				_ = f.Close()
+				return nil, nil, err
+			}
 			r = &utf16StreamReader{br: br, order: binary.BigEndian}
 		}
 	}

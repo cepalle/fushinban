@@ -562,7 +562,9 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 			return nil
 		})
 	}
-	_ = g.Wait()
+	if err := g.Wait(); err != nil {
+		d.logger.Warn("poll broks wait error", "err", err)
+	}
 }
 
 func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
@@ -1010,7 +1012,11 @@ func (d *Daemon) pollTopology(ctx context.Context) {
 		}
 	}
 	if topo.ConfigHash != "" && topo.ConfigHash != saved {
-		raw, _ := json.Marshal(topo.Counts)
+		raw, marshalErr := json.Marshal(topo.Counts)
+		if marshalErr != nil {
+			d.logger.Warn("marshal topology counts failed", "hash", topo.ConfigHash, "err", marshalErr)
+			raw = json.RawMessage(`{}`)
+		}
 		snap := domain.ConfigSnapshot{
 			Hash:         topo.ConfigHash,
 			Source:       topo.Source,
@@ -1084,7 +1090,9 @@ func (d *Daemon) SendGlobalCommand(ctx context.Context, cmd domain.ExternalComma
 			return nil
 		})
 	}
-	_ = g.Wait()
+	if waitErr := g.Wait(); waitErr != nil {
+		errs = append(errs, waitErr)
+	}
 	return errors.Join(errs...)
 }
 
@@ -1121,7 +1129,10 @@ func (d *Daemon) GetTopology(ctx context.Context) (rpc.TopologySnapshot, error) 
 	if err != nil {
 		return rpc.TopologySnapshot{}, err
 	}
-	snap, _ := d.store.LatestConfigSnapshot(ctx)
+	snap, snapErr := d.store.LatestConfigSnapshot(ctx)
+	if snapErr != nil && !errors.Is(snapErr, store.ErrNotFound) {
+		d.logger.Warn("load latest config snapshot failed during topology fallback", "err", snapErr)
+	}
 	out := rpc.TopologySnapshot{Daemons: daemons}
 	if snap != nil {
 		out.ConfigHash = snap.Hash
@@ -1337,8 +1348,8 @@ func (d *Daemon) activeArbiterURL(ctx context.Context) (string, error) {
 	}
 
 	var (
-		lastErr     error
-		sawStandby  bool
+		lastErr    error
+		sawStandby bool
 	)
 	for _, u := range candidates {
 		resp, err := d.client.Ping(ctx, u)

@@ -200,7 +200,7 @@ func (r *ReloadableTLS) ServerTLSConfig() (*tls.Config, error) {
 func (r *ReloadableTLS) ClientTLSConfig() (*tls.Config, error) {
 	cfg := &tls.Config{
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: r.cfg.InsecureSkipVerify,
+		InsecureSkipVerify: r.cfg.InsecureSkipVerify, // #nosec G402 -- explicit opt-in via TLSConfig.InsecureSkipVerify
 	}
 	if r.cfg.CAFile != "" {
 		cfg.RootCAs = r.getCAPool()

@@ -506,7 +506,7 @@ func expandRef(ref RefNode, lookup StateLookup) []NodeID {
 	var matchedHosts []string
 	if hasWildHost {
 		for _, h := range lookup.Hosts() {
-			if ok, _ := path.Match(ref.HostPattern, h); ok {
+			if ok, err := path.Match(ref.HostPattern, h); err == nil && ok {
 				matchedHosts = append(matchedHosts, h)
 			}
 		}
@@ -525,7 +525,7 @@ func expandRef(ref RefNode, lookup StateLookup) []NodeID {
 			continue
 		}
 		for _, svc := range lookup.Services(h) {
-			if ok, _ := path.Match(ref.ServicePattern, svc); ok {
+			if ok, err := path.Match(ref.ServicePattern, svc); err == nil && ok {
 				out = append(out, NodeID{HostName: h, ServiceDesc: svc})
 			}
 		}

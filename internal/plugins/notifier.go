@@ -576,7 +576,7 @@ func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain
 		httpReq.Header.Set("Content-Type", "application/json")
 		resp, doErr := client.Do(httpReq)
 		if doErr == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				res.Success = true
@@ -800,7 +800,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		res.Output = res.Error
 		return res
 	}
-	_ = client.Quit()
+	_ = client.Quit() //nolint:errcheck // best-effort SMTP QUIT after DATA already succeeded; defer closes connection
 
 	res.Success = true
 	res.Output = fmt.Sprintf("SMTP sent to %s via %s", strings.Join(recipients, ","), addr)

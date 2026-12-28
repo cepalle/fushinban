@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	TokenHeader = "X-Shinken-Token"
+	TokenHeader = "X-Shinken-Token" // #nosec G101 -- HTTP header name constant, not a credential
 
 	// DefaultMaxRPCBodyBytes caps RPC JSON request bodies (128 MiB to support
 	// large compiled PushConfigRequest payloads without unbounded memory growth).
@@ -272,7 +272,7 @@ func matchesAllowedRole(candidate string, allowed map[string]bool) bool {
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(w).Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
 }
 
 // DecodeJSON decodes a bounded JSON request body (supporting optional gzip compression)

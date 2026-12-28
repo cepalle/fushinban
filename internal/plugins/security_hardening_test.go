@@ -285,11 +285,11 @@ func TestExternalExec_ProcessTreeCleanupKillsGrandchildOnTimeout(t *testing.T) {
 		// PowerShell wrapper spawns a separate child powershell.exe process sleeping 30s,
 		// writes grandchild PID to pidFile, and waits on it.
 		scriptPath = filepath.Join(dir, "spawn_tree.ps1")
-		ps := fmt.Sprintf(`param($pidOut)
+		ps := `param($pidOut)
 $child = Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoProfile","-NonInteractive","-Command","Start-Sleep -Seconds 30") -PassThru -WindowStyle Hidden
 Set-Content -Path $pidOut -Value $child.Id -NoNewline
 Start-Sleep -Seconds 30
-`)
+`
 		if err := os.WriteFile(scriptPath, []byte(ps), 0o700); err != nil {
 			t.Fatal(err)
 		}

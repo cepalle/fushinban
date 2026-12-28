@@ -130,12 +130,13 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		}
 	}
 
+	lc := &net.ListenConfig{}
 	for i := range 6 {
 		addr := "127.0.0.1:0"
 		if opts.RPCBasePort > 0 {
 			addr = fmt.Sprintf("127.0.0.1:%d", opts.RPCBasePort+i)
 		}
-		ln, err := net.Listen("tcp", addr)
+		ln, err := lc.Listen(context.Background(), "tcp", addr)
 		if err != nil {
 			cleanup()
 			return nil, fmt.Errorf("listen %s: %w", addr, err)
@@ -146,7 +147,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 
 	var lsSrv *livestatus.TCPServer
 	if opts.LivestatusAddr != "" {
-		ln, err := net.Listen("tcp", opts.LivestatusAddr)
+		ln, err := lc.Listen(context.Background(), "tcp", opts.LivestatusAddr)
 		if err != nil {
 			cleanup()
 			return nil, fmt.Errorf("listen livestatus %s: %w", opts.LivestatusAddr, err)

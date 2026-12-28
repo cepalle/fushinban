@@ -162,8 +162,18 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 	if d.rejectIfInactive(w) {
 		return
 	}
-	after, _ := strconv.ParseUint(strings.TrimSpace(r.URL.Query().Get("after")), 10, 64)
-	limit, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("limit")))
+	var after uint64
+	if rawAfter := strings.TrimSpace(r.URL.Query().Get("after")); rawAfter != "" {
+		if v, err := strconv.ParseUint(rawAfter, 10, 64); err == nil {
+			after = v
+		}
+	}
+	var limit int
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		if v, err := strconv.Atoi(rawLimit); err == nil {
+			limit = v
+		}
+	}
 	rpc.WriteJSON(w, http.StatusOK, d.FetchBroks(after, limit))
 }
 

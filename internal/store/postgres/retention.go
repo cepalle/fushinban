@@ -193,7 +193,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = lockConn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", retentionAdvisoryLockID)
+		_, _ = lockConn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", retentionAdvisoryLockID) //nolint:errcheck // best-effort advisory unlock before releasing connection
 		cancel()
 	}()
 
@@ -306,7 +306,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 
 	// Refresh planner/catalog statistics after rollup & pruning so pg_class.reltuples is immediately fresh.
 	for _, tbl := range []string{"perfdata_points", "perfdata_hourly", "state_history", "notifications", "audit_log"} {
-		_, _ = s.pool.Exec(ctx, "ANALYZE "+tbl)
+		_, _ = s.pool.Exec(ctx, "ANALYZE "+tbl) //nolint:errcheck // best-effort planner statistics refresh
 	}
 
 	runAt := time.Now().UTC()
@@ -384,8 +384,8 @@ func (s *Store) dropExpiredPerfdataPartitions(ctx context.Context, perfdataCutof
 		var partCount int64
 		if pi.reltuples >= 10000 {
 			partCount = int64(pi.reltuples)
-		} else {
-			_ = s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM "+ident).Scan(&partCount)
+		} else if scanErr := s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM "+ident).Scan(&partCount); scanErr != nil {
+			partCount = max(int64(pi.reltuples), 0)
 		}
 		if _, err := s.pool.Exec(ctx, "DROP TABLE IF EXISTS "+ident); err != nil {
 			return droppedRows, fmt.Errorf("drop partition %s: %w", pi.name, err)

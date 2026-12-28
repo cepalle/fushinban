@@ -258,7 +258,9 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 			return nil
 		})
 	}
-	_ = g.Wait()
+	if err := g.Wait(); err != nil {
+		d.logger.Warn("ping peers wait error", "err", err)
+	}
 
 	d.mu.Lock()
 	now := d.clk.Now()
@@ -528,7 +530,9 @@ func (d *Daemon) executePushJobs(ctx context.Context, jobs []pushJob) []bool {
 			return nil
 		})
 	}
-	_ = pg.Wait()
+	if err := pg.Wait(); err != nil {
+		d.logger.Warn("push jobs wait error", "err", err)
+	}
 	return succeeded
 }
 

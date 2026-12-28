@@ -276,7 +276,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 			from = to.Add(-d)
 		}
 	}
-	maxPts, _ := strconv.Atoi(q.Get("points"))
+	maxPts := parseOptionalIntQuery(q.Get("points"))
 	pts, err := s.perfdataStore.QueryPerfdata(r.Context(), store.PerfdataQuery{
 		HostName:    host,
 		ServiceDesc: svc,
@@ -304,10 +304,22 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func parseOptionalIntQuery(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit, _ := strconv.Atoi(q.Get("limit"))
-	offset, _ := strconv.Atoi(q.Get("offset"))
+	limit := parseOptionalIntQuery(q.Get("limit"))
+	offset := parseOptionalIntQuery(q.Get("offset"))
 	if offset < 0 {
 		offset = 0
 	}

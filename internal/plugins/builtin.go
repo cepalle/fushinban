@@ -109,7 +109,7 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 	defer func() {
 		// Drain small remainder (including final EOF) so keep-alive connections are reused cleanly.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainRemainBytes))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainRemainBytes)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
 		_ = resp.Body.Close()
 	}()
 

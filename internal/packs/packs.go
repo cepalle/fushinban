@@ -233,7 +233,7 @@ func (r *Registry) Install(name, destDir string) (string, error) {
 	if strings.ContainsAny(filename, `/\`) || strings.Contains(filename, "..") {
 		return "", fmt.Errorf("unsafe pack filename %q: %w", filename, domain.ErrValidation)
 	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
+	if err := os.MkdirAll(destDir, 0o750); err != nil {
 		return "", fmt.Errorf("create pack destination %s: %w", destDir, err)
 	}
 	target := filepath.Join(destDir, filename)

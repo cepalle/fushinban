@@ -534,7 +534,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 		}
 		if hydrated == nil {
 			d.statErrors.Add(1)
-			return fmt.Errorf("%w: %v", ErrHydrationFailed, lastErr)
+			return fmt.Errorf("%w: %w", ErrHydrationFailed, lastErr)
 		}
 	}
 
@@ -2220,7 +2220,11 @@ func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostS
 				Now:              now,
 			}
 			cmdLine = macro.Resolve(ev.CommandSpec, mctx)
-			cmdArgs, _ = macro.ResolveArgs(ev.CommandSpec, mctx)
+			var resolveErr error
+			cmdArgs, resolveErr = macro.ResolveArgs(ev.CommandSpec, mctx)
+			if resolveErr != nil {
+				d.logger.Warn("resolve event_handler args failed for host", "host", cfg.Name, "command", cmdName, "err", resolveErr)
+			}
 		} else {
 			d.logger.Warn("unknown event_handler command for host", "host", cfg.Name, "command", cmdName)
 			return
@@ -2276,7 +2280,11 @@ func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain
 				Now:              now,
 			}
 			cmdLine = macro.Resolve(ev.CommandSpec, mctx)
-			cmdArgs, _ = macro.ResolveArgs(ev.CommandSpec, mctx)
+			var resolveErr error
+			cmdArgs, resolveErr = macro.ResolveArgs(ev.CommandSpec, mctx)
+			if resolveErr != nil {
+				d.logger.Warn("resolve event_handler args failed for service", "host", cfg.HostName, "service", cfg.Description, "command", cmdName, "err", resolveErr)
+			}
 		} else {
 			d.logger.Warn("unknown event_handler command for service", "host", cfg.HostName, "service", cfg.Description, "command", cmdName)
 			return

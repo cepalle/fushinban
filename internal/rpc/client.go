@@ -288,13 +288,16 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
+		if readErr != nil && len(errBody) == 0 {
+			return fmt.Errorf("rpc %s %s returned HTTP %d (read body: %w)", method, url, resp.StatusCode, readErr)
+		}
 		return fmt.Errorf("rpc %s %s returned HTTP %d: %s", method, url, resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 	if dst == nil {
 		// Drain body so net/http reuses the persistent keep-alive TCP socket.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
 		return nil
 	}
 
@@ -315,6 +318,6 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 		}
 		return fmt.Errorf("decode rpc response from %s: %w", url, err)
 	}
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
 	return nil
 }

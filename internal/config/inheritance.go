@@ -134,9 +134,12 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 	}
 
 	// Pre-flatten all templates referenced (or declared) sequentially before parallel read-only phase.
+	// Broken templates are recorded in tplErr and only reported if inherited by a concrete block.
 	for _, pool := range templates {
 		for _, tpl := range pool {
-			_, _ = flattenTemplate(tpl, pool)
+			if _, err := flattenTemplate(tpl, pool); err != nil && tplErr[tpl] == nil {
+				tplErr[tpl] = err
+			}
 		}
 	}
 

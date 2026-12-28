@@ -7,16 +7,48 @@ run:
 linters:
   default: none
   enable:
+    - bodyclose
     - errcheck
+    - errorlint
+    - gocritic
+    - gosec
     - govet
     - ineffassign
     - misspell
+    - nilerr
+    - noctx
+    - rowserrcheck
+    - sqlclosecheck
     - staticcheck
+    - unconvert
     - unused
 
   settings:
     errcheck:
-      check-blank: false
+      check-blank: true
+      exclude-functions:
+        - (io.Closer).Close
+        - (*os.File).Close
+        - (net.Conn).Close
+        - (net.Listener).Close
+        - (*net/http.Response).Body.Close
+        - (github.com/jackc/pgx/v5.Tx).Rollback
+        - (github.com/jackc/pgx/v5.BatchResults).Close
+        - (net.Conn).SetDeadline
+        - (net.Conn).SetReadDeadline
+        - (net.Conn).SetWriteDeadline
+        - (*os.File).SetReadDeadline
+        - (*net/http.ResponseController).SetWriteDeadline
+    gosec:
+      excludes:
+        - G104 # Covered by errcheck with check-blank: true
+        - G115 # Integer conversions in protocol/metric parsing audited separately
+    gocritic:
+      disabled-checks:
+        - ifElseChain
+        - singleCaseSwitch
+        - appendAssign
+        - commentFormatting
 
   exclusions:
     generated: lax
@@ -24,9 +56,14 @@ linters:
       - common-false-positives
       - std-error-handling
     rules:
-      - path: _test\.go
+      - path: (_test\.go|internal/store/storetest/)
         linters:
           - errcheck
+          - gosec
+          - bodyclose
+          - noctx
+          - gocritic
+          - nilerr
 
 issues:
   max-issues-per-linter: 0

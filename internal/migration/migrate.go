@@ -100,12 +100,12 @@ func WriteMigratedDirectory(outDir string, report *MigrationReport) (config.Vali
 	if report == nil || len(report.Files) == 0 {
 		return config.ValidationResult{}, fmt.Errorf("migration report contains no output files")
 	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
+	if err := os.MkdirAll(outDir, 0o750); err != nil {
 		return config.ValidationResult{}, fmt.Errorf("create output directory %s: %w", outDir, err)
 	}
 	for _, f := range report.Files {
 		target := filepath.Join(outDir, filepath.FromSlash(f.Path))
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			return config.ValidationResult{}, fmt.Errorf("create directory for %s: %w", f.Path, err)
 		}
 		if err := os.WriteFile(target, []byte(f.Content), 0o600); err != nil {
@@ -113,7 +113,7 @@ func WriteMigratedDirectory(outDir string, report *MigrationReport) (config.Vali
 		}
 	}
 	// Ensure empty packs/ directory exists so cfg_dir=packs loads cleanly.
-	if err := os.MkdirAll(filepath.Join(outDir, "packs"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(outDir, "packs"), 0o750); err != nil {
 		return config.ValidationResult{}, fmt.Errorf("create packs directory: %w", err)
 	}
 	_, val, err := config.LoadDirectory(outDir)
@@ -353,7 +353,15 @@ define timeperiod {
 			Errors: []config.ValidationIssue{{Severity: "error", Object: "migrator", Message: parseErr.Error()}},
 		}
 	} else {
-		_, valRes, _ := config.Compile(parsedOut)
+		_, valRes, compileErr := config.Compile(parsedOut)
+		if compileErr != nil && len(valRes.Errors) == 0 {
+			valRes.Valid = false
+			valRes.Errors = append(valRes.Errors, config.ValidationIssue{
+				Severity: "error",
+				Object:   "migrator",
+				Message:  compileErr.Error(),
+			})
+		}
 		report.Validation = valRes
 		report.ObjectCounts = valRes.Counts
 	}

@@ -413,6 +413,7 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies
 	http.SetCookie(w, &http.Cookie{
 		Name:     OIDCStateCookieName,
 		Value:    cookieBinding,
@@ -452,6 +453,7 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Always clear the single-use OIDC state binding cookie on callback.
+	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies
 	http.SetCookie(w, &http.Cookie{
 		Name:     OIDCStateCookieName,
 		Value:    "",

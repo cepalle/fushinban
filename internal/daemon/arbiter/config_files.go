@@ -58,7 +58,7 @@ func (d *Daemon) syncCanonicalConfigOnTakeover(ctx context.Context) error {
 	d.fileMu.Lock()
 	defer d.fileMu.Unlock()
 
-	if err := os.MkdirAll(d.opts.ConfigDir, 0o755); err != nil {
+	if err := os.MkdirAll(d.opts.ConfigDir, 0o750); err != nil {
 		return err
 	}
 	changed, err := materializeCanonicalFiles(d.opts.ConfigDir, files, d.syncedCanonical, d.loadDir)
@@ -125,7 +125,7 @@ func materializeCanonicalFiles(
 			okStage := true
 			for cleaned, f := range canonicalSet {
 				dst := filepath.Join(stageDir, filepath.FromSlash(cleaned))
-				if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 					okStage = false
 					break
 				}
@@ -136,8 +136,12 @@ func materializeCanonicalFiles(
 			}
 			if okStage {
 				if absBase, err := filepath.Abs(baseDir); err == nil {
-					_ = rewriteStagingExternalIncludes(absBase, stageDir)
+					if rwErr := rewriteStagingExternalIncludes(absBase, stageDir); rwErr != nil {
+						okStage = false
+					}
 				}
+			}
+			if okStage {
 				if _, val, loadErr := loadFn(stageDir); loadErr == nil && val.Valid {
 					pruneUntracked = true
 				}
@@ -228,7 +232,7 @@ func listConfigFilesLocked(configDir string, includeContent bool) ([]domain.Conf
 		cleaned, absTarget, err := confineConfigPath(configDir, filepath.ToSlash(rel))
 		if err != nil {
 			// Skip symlinks that escape ConfigDir instead of leaking external files.
-			return nil
+			return nil //nolint:nilerr // intentionally skip escaping/invalid .cfg entries during walk
 		}
 		info, err := os.Stat(absTarget)
 		if err != nil {
@@ -237,7 +241,7 @@ func listConfigFilesLocked(configDir string, includeContent bool) ([]domain.Conf
 		if info.IsDir() {
 			return nil
 		}
-		data, err := os.ReadFile(absTarget)
+		data, err := os.ReadFile(absTarget) // #nosec G122 -- absTarget is symlink-confined inside ConfigDir by confineConfigPath
 		if err != nil {
 			return err
 		}
@@ -269,7 +273,7 @@ func (d *Daemon) GetConfigFile(relPath string) (*domain.ConfigFileEntry, error) 
 	if err != nil {
 		return nil, err
 	}
-	info, err := os.Stat(absTarget)
+	info, err := os.Stat(absTarget) // #nosec G703 -- absTarget is symlink-confined inside ConfigDir by confineConfigPath
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", errConfigFileNotFound, cleaned)
@@ -279,7 +283,7 @@ func (d *Daemon) GetConfigFile(relPath string) (*domain.ConfigFileEntry, error) 
 	if info.IsDir() {
 		return nil, fmt.Errorf("%w: %s is a directory", errInvalidConfigPath, cleaned)
 	}
-	data, err := os.ReadFile(absTarget)
+	data, err := os.ReadFile(absTarget) // #nosec G703 -- absTarget is symlink-confined inside ConfigDir by confineConfigPath
 	if err != nil {
 		return nil, err
 	}
@@ -367,7 +371,7 @@ func (d *Daemon) saveConfigFileLocked(ctx context.Context, cleaned, absTarget st
 	newSHA := sha256Hex(newBytes)
 
 	stagedTarget := filepath.Join(stagingDir, filepath.FromSlash(cleaned))
-	if err := os.MkdirAll(filepath.Dir(stagedTarget), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(stagedTarget), 0o750); err != nil {
 		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
 	}
 	if err := os.WriteFile(stagedTarget, newBytes, 0o600); err != nil {
@@ -410,7 +414,7 @@ func (d *Daemon) saveConfigFileLocked(ctx context.Context, cleaned, absTarget st
 		}
 		if _, putErr := d.canonicalStore.PutCanonicalConfigFile(ctx, cf, storeExpected); putErr != nil {
 			if errors.Is(putErr, store.ErrConflict) {
-				err := fmt.Errorf("%w: %v", errConfigConflict, putErr)
+				err := fmt.Errorf("%w: %w", errConfigConflict, putErr)
 				return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
 			}
 			return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: putErr.Error()}, putErr
@@ -425,15 +429,19 @@ func (d *Daemon) saveConfigFileLocked(ctx context.Context, cleaned, absTarget st
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer rbCancel()
 		if existed {
-			_, _ = d.canonicalStore.PutCanonicalConfigFile(rbCtx, store.CanonicalConfigFile{
+			if _, rbErr := d.canonicalStore.PutCanonicalConfigFile(rbCtx, store.CanonicalConfigFile{
 				Path:      cleaned,
 				Content:   previousContent,
 				SHA256:    prevSHA,
 				UpdatedBy: d.opts.Name,
 				UpdatedAt: d.clk.Now().UTC(),
-			}, "")
+			}, ""); rbErr != nil {
+				d.logger.Error("failed to rollback canonical config file", "path", cleaned, "err", rbErr)
+			}
 		} else {
-			_ = d.canonicalStore.DeleteCanonicalConfigFile(rbCtx, cleaned)
+			if rbErr := d.canonicalStore.DeleteCanonicalConfigFile(rbCtx, cleaned); rbErr != nil && !errors.Is(rbErr, store.ErrNotFound) {
+				d.logger.Error("failed to delete rolled-back canonical config file", "path", cleaned, "err", rbErr)
+			}
 		}
 	}
 
@@ -517,7 +525,7 @@ func (d *Daemon) deleteConfigFileLocked(ctx context.Context, cleaned, absTarget 
 		return rpc.ReloadResponse{OK: false, Message: errNotActiveLeader.Error()}, errNotActiveLeader
 	}
 
-	prevBytes, err := os.ReadFile(absTarget)
+	prevBytes, err := os.ReadFile(absTarget) // #nosec G703 -- absTarget is symlink-confined inside ConfigDir by confineConfigPath
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			notFound := fmt.Errorf("%w: %s", errConfigFileNotFound, cleaned)
@@ -541,7 +549,7 @@ func (d *Daemon) deleteConfigFileLocked(ctx context.Context, cleaned, absTarget 
 	}
 
 	stagedTarget := filepath.Join(stagingDir, filepath.FromSlash(cleaned))
-	if err := os.Remove(stagedTarget); err != nil {
+	if err := os.Remove(stagedTarget); err != nil { // #nosec G703 -- stagedTarget is confined inside ephemeral stagingDir via cleaned relative path
 		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
 	}
 	if err := rewriteStagingExternalIncludes(absBase, stagingDir); err != nil {
@@ -572,23 +580,27 @@ func (d *Daemon) deleteConfigFileLocked(ctx context.Context, cleaned, absTarget 
 		}
 		rbCtx, rbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer rbCancel()
-		_, _ = d.canonicalStore.PutCanonicalConfigFile(rbCtx, store.CanonicalConfigFile{
+		if _, rbErr := d.canonicalStore.PutCanonicalConfigFile(rbCtx, store.CanonicalConfigFile{
 			Path:      cleaned,
 			Content:   textenc.DecodeBytes(prevBytes),
 			SHA256:    sha256Hex(prevBytes),
 			UpdatedBy: d.opts.Name,
 			UpdatedAt: d.clk.Now().UTC(),
-		}, "")
+		}, ""); rbErr != nil {
+			d.logger.Error("failed to restore canonical config file after delete failure", "path", cleaned, "err", rbErr)
+		}
 	}
 
-	if err := os.Remove(absTarget); err != nil {
+	if err := os.Remove(absTarget); err != nil { // #nosec G703 -- absTarget is symlink-confined inside ConfigDir by confineConfigPath
 		rollbackCanonical()
 		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
 	}
 
 	reloadResp, reloadErr := d.reloadLocked(true)
 	if reloadErr != nil {
-		_ = writeFileAtomic(absTarget, prevBytes)
+		if rbErr := writeFileAtomic(absTarget, prevBytes); rbErr != nil {
+			d.logger.Error("failed to restore deleted config file on disk after reload failure", "path", cleaned, "err", rbErr)
+		}
 		rollbackCanonical()
 		return rpc.ReloadResponse{OK: false, Message: reloadErr.Error()}, reloadErr
 	}
@@ -639,13 +651,13 @@ func confineConfigPath(baseDir, rel string) (string, string, error) {
 	// existing ancestor, including dangling symlinks) to prevent escape out of ConfigDir.
 	resolvedBase, err := evalSymlinksWithMissingTail(absBase, 0)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: resolve config directory: %v", errInvalidConfigPath, err)
+		return "", "", fmt.Errorf("%w: resolve config directory: %w", errInvalidConfigPath, err)
 	}
 	resolvedBase = filepath.Clean(resolvedBase)
 
 	resolvedTarget, err := evalSymlinksWithMissingTail(absTarget, 0)
 	if err != nil {
-		return "", "", fmt.Errorf("%w: resolve config target: %v", errInvalidConfigPath, err)
+		return "", "", fmt.Errorf("%w: resolve config target: %w", errInvalidConfigPath, err)
 	}
 
 	relResolved, err := filepath.Rel(resolvedBase, resolvedTarget)
@@ -673,7 +685,7 @@ func evalSymlinksWithMissingTail(target string, depth int) (string, error) {
 	cur := filepath.Clean(target)
 	var tail []string
 	for {
-		if _, err := os.Lstat(cur); err == nil {
+		if _, err := os.Lstat(cur); err == nil { // #nosec G703 -- evalSymlinksWithMissingTail inspects ancestors to enforce symlink confinement
 			break
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return "", err
@@ -699,7 +711,7 @@ func evalSymlinksWithMissingTail(target string, depth int) (string, error) {
 	}
 	for i := len(prefixes) - 1; i >= 0; i-- {
 		p := prefixes[i]
-		fi, err := os.Lstat(p)
+		fi, err := os.Lstat(p) // #nosec G703 -- evalSymlinksWithMissingTail inspects prefix components for symlink/junction escape
 		if err != nil {
 			return "", err
 		}
@@ -773,7 +785,7 @@ func copyDirContents(srcDir, dstDir string) error {
 			if isLink {
 				resolved, rerr := evalSymlinksWithMissingTail(p, 0)
 				if rerr != nil {
-					return fmt.Errorf("%w: invalid symlink %s: %v", errInvalidConfigPath, rel, rerr)
+					return fmt.Errorf("%w: invalid symlink %s: %w", errInvalidConfigPath, rel, rerr)
 				}
 				relCheck, relErr := filepath.Rel(resolvedSrc, resolved)
 				if relErr != nil || relCheck == ".." ||
@@ -783,7 +795,7 @@ func copyDirContents(srcDir, dstDir string) error {
 				}
 				info, statErr := os.Stat(resolved)
 				if statErr != nil {
-					return fmt.Errorf("%w: unreadable symlink %s: %v", errInvalidConfigPath, rel, statErr)
+					return fmt.Errorf("%w: unreadable symlink %s: %w", errInvalidConfigPath, rel, statErr)
 				}
 				if info.IsDir() {
 					return filepath.SkipDir
@@ -793,20 +805,20 @@ func copyDirContents(srcDir, dstDir string) error {
 				}
 				srcFile = resolved
 			} else if entry.IsDir() {
-				return os.MkdirAll(target, 0o755)
+				return os.MkdirAll(target, 0o750)
 			} else {
 				return nil
 			}
 		} else if entry.IsDir() {
-			return os.MkdirAll(target, 0o755)
+			return os.MkdirAll(target, 0o750)
 		} else if !entry.Type().IsRegular() {
 			return nil
 		}
 
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			return err
 		}
-		src, err := os.Open(srcFile)
+		src, err := os.Open(srcFile) // #nosec G122 -- srcFile is symlink-verified inside resolvedSrc before opening
 		if err != nil {
 			return err
 		}
@@ -864,12 +876,12 @@ func rewriteStagingExternalIncludes(absBaseDir, stagingDir string) error {
 	if !changed {
 		return nil
 	}
-	return os.WriteFile(mainCfg, []byte(strings.Join(lines, "\n")), 0o600)
+	return os.WriteFile(mainCfg, []byte(strings.Join(lines, "\n")), 0o600) // #nosec G703 -- mainCfg is fixed shinken.cfg inside ephemeral stagingDir
 }
 
 func writeFileAtomic(dstPath string, data []byte) error {
 	dir := filepath.Dir(dstPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil { // #nosec G703 -- dir is parent of symlink-confined dstPath validated by confineConfigPath
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".shinken-cfg-*")
@@ -880,7 +892,7 @@ func writeFileAtomic(dstPath string, data []byte) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpName)
+			_ = os.Remove(tmpName) // #nosec G703 -- tmpName was created by os.CreateTemp in validated config dir
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
@@ -894,14 +906,14 @@ func writeFileAtomic(dstPath string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, dstPath); err != nil {
+	if err := os.Rename(tmpName, dstPath); err != nil { // #nosec G703 -- dstPath is symlink-confined inside ConfigDir by confineConfigPath
 		return err
 	}
 	cleanup = false
 	// Fsync parent directory for rename durability on POSIX filesystems; ignore
 	// unsupported directory-fsync errors (e.g. Windows).
-	if dirFile, err := os.Open(dir); err == nil {
-		_ = dirFile.Sync()
+	if dirFile, err := os.Open(dir); err == nil { // #nosec G703 -- dir is parent of confined config destination path
+		_ = dirFile.Sync() //nolint:errcheck // best-effort directory fsync (unsupported on Windows)
 		_ = dirFile.Close()
 	}
 	return nil

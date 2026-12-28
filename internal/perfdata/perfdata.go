@@ -26,7 +26,9 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 			output = strings.TrimSpace(trimmedEnd[:idx])
 			perfRaw = strings.TrimSpace(trimmedEnd[idx+1:])
 			if perfRaw != "" {
-				metrics, _ = Parse(perfRaw)
+				if parsed, err := Parse(perfRaw); err == nil || len(parsed) > 0 {
+					metrics = parsed
+				}
 			}
 			return output, "", perfRaw, metrics
 		}
@@ -84,7 +86,9 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 		perfRaw = strings.TrimSpace(strings.Join(perfParts, " "))
 	}
 	if perfRaw != "" {
-		metrics, _ = Parse(perfRaw)
+		if parsed, err := Parse(perfRaw); err == nil || len(parsed) > 0 {
+			metrics = parsed
+		}
 	}
 	return output, longOutput, perfRaw, metrics
 }

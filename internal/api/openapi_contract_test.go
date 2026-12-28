@@ -451,13 +451,15 @@ func parseYAMLDocument(src string) (map[string]any, error) {
 			continue
 		}
 		indent := 0
+	indentLoop:
 		for indent < len(raw) {
-			if raw[indent] == ' ' {
+			switch raw[indent] {
+			case ' ':
 				indent++
-			} else if raw[indent] == '\t' {
+			case '\t':
 				return nil, fmt.Errorf("line %d: tabs are not allowed in YAML indentation", i+1)
-			} else {
-				break
+			default:
+				break indentLoop
 			}
 		}
 		content := stripYAMLComment(raw[indent:])

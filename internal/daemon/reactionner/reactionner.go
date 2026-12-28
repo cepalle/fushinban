@@ -466,7 +466,9 @@ func (d *Daemon) pollOnce(ctx context.Context, jobs chan actionJob) {
 			return nil
 		})
 	}
-	_ = g.Wait()
+	if err := g.Wait(); err != nil {
+		d.logger.Warn("lease actions wait error", "err", err)
+	}
 }
 
 func (d *Daemon) Info() domain.DaemonInfo {

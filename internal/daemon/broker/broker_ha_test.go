@@ -243,7 +243,7 @@ func (s *haStore) SyncSchedulerStateFenced(ctx context.Context, schedulerName st
 	}
 	s.schedEpochs[schedulerName] = epoch
 	s.mu.Unlock()
-	return s.Store.SyncSchedulerState(ctx, schedulerName, hosts, services)
+	return s.SyncSchedulerState(ctx, schedulerName, hosts, services)
 }
 
 // cursorAndFencedOnlyStore embeds store.Store (interface) so it implements ONLY
@@ -299,7 +299,7 @@ func (s *cursorAndFencedOnlyStore) SyncSchedulerStateFenced(ctx context.Context,
 	}
 	s.schedEpochs[schedulerName] = epoch
 	s.mu.Unlock()
-	return s.Store.SyncSchedulerState(ctx, schedulerName, hosts, services)
+	return s.SyncSchedulerState(ctx, schedulerName, hosts, services)
 }
 
 func TestBroker_FailClosedTLSAndRoleHeader(t *testing.T) {
@@ -369,10 +369,10 @@ func TestBroker_SingleIngestorLeaseElectionAndTakeover(t *testing.T) {
 	}
 
 	var (
-		mu          sync.Mutex
-		broks       = []domain.Brok{mkHostBrok(1, "v1"), mkHostBrok(2, "v2")}
-		seenAfters  []uint64
-		pollTotal   int
+		mu         sync.Mutex
+		broks      = []domain.Brok{mkHostBrok(1, "v1"), mkHostBrok(2, "v2")}
+		seenAfters []uint64
+		pollTotal  int
 	)
 	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
@@ -1286,10 +1286,10 @@ func TestBroker_StandbyArbiterGuardAndTopologyErrors(t *testing.T) {
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	var (
-		arb1Active    atomic.Bool
-		arb2Active    atomic.Bool
-		arb1TopoHits  atomic.Int64
-		arb2TopoHits  atomic.Int64
+		arb1Active   atomic.Bool
+		arb2Active   atomic.Bool
+		arb1TopoHits atomic.Int64
+		arb2TopoHits atomic.Int64
 	)
 	// Initially BOTH arbiters are standby (Active == false)!
 	arb1Active.Store(false)

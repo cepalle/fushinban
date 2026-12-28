@@ -73,10 +73,6 @@ func defaultProblemCode(status int) string {
 	}
 }
 
-func writeProblem(w http.ResponseWriter, status int, detail string) {
-	writeProblemWithErrors(w, nil, status, defaultProblemCode(status), detail, nil)
-}
-
 func writeProblemReq(w http.ResponseWriter, r *http.Request, status int, code, detail string) {
 	if code == "" {
 		code = defaultProblemCode(status)
@@ -107,7 +103,7 @@ func writeProblemWithErrors(w http.ResponseWriter, r *http.Request, status int, 
 	}
 	w.Header().Set("Content-Type", "application/problem+json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(p)
+	_ = json.NewEncoder(w).Encode(p) //nolint:errcheck // best-effort HTTP problem response write after status sent
 }
 
 func (s *Server) writeInternalError(w http.ResponseWriter, r *http.Request, msg string, err error) {

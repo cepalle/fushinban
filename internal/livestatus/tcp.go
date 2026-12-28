@@ -169,7 +169,7 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 			logger.Warn("livestatus connection limit reached; rejecting client",
 				"remote", conn.RemoteAddr().String(), "max_connections", maxConns)
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_, _ = conn.Write(FormatError(http.StatusServiceUnavailable, "livestatus connection limit reached", true))
+			_, _ = conn.Write(FormatError(http.StatusServiceUnavailable, "livestatus connection limit reached", true)) //nolint:errcheck // best-effort error response before closing rejected connection
 			_ = conn.Close()
 			continue
 		}
@@ -220,7 +220,7 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.
 		if err != nil {
 			if errors.Is(err, errQueryTooLarge) {
 				_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-				_, _ = conn.Write(FormatError(http.StatusBadRequest, err.Error(), true))
+				_, _ = conn.Write(FormatError(http.StatusBadRequest, err.Error(), true)) //nolint:errcheck // best-effort error response before closing oversized request
 				return
 			}
 			// Idle timeout or client closed cleanly.

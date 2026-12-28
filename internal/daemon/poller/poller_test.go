@@ -230,9 +230,9 @@ func TestPoller_PerSchedulerFlushIsolation(t *testing.T) {
 	fastGot := make(chan domain.CheckResult, 4)
 
 	var (
-		mu          sync.Mutex
-		slowLeased  bool
-		fastLeased  bool
+		mu         sync.Mutex
+		slowLeased bool
+		fastLeased bool
 	)
 
 	schedSlow := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -366,10 +366,10 @@ func TestPoller_PerSchedulerFlushIsolation(t *testing.T) {
 }
 
 type blockingRunner struct {
-	started    chan string
-	release    chan struct{}
-	abortCode  int
-	execCalls  atomic.Int64
+	started   chan string
+	release   chan struct{}
+	abortCode int
+	execCalls atomic.Int64
 }
 
 func (r *blockingRunner) Execute(ctx context.Context, req domain.CheckRequest) domain.CheckResult {

@@ -578,7 +578,7 @@ func fetchHTTPMetadata(ctx context.Context, client *http.Client, policy netguard
 		return "", "", false
 	}
 	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
 		_ = resp.Body.Close()
 	}()
 

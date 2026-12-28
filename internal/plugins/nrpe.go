@@ -137,7 +137,7 @@ func checkNRPE(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		return 2, fmt.Sprintf("NRPE CRITICAL - connect %s failed: %v", addr, err)
 	}
 
-	var conn net.Conn = rawConn
+	conn := rawConn
 	if !*noTLS {
 		tlsConn := tls.Client(rawConn, &tls.Config{
 			ServerName:         targetHost,

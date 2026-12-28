@@ -627,14 +627,13 @@ func TestSecurity_CORSHeadersRequestIDAndMetricsProtection(t *testing.T) {
 // --- Command Safety, Secret Redaction, Optimistic Concurrency, Structured 422 ---
 
 type stubBroker struct {
-	mu          sync.Mutex
-	sentCmds    []domain.ExternalCommand
-	cfgObjs     map[string]any
-	edges       []graph.Edge
-	reloadErr   error
-	readyErr    error
-	subCh       chan broker.StreamEvent
-	configFiles ConfigFileBroker
+	mu        sync.Mutex
+	sentCmds  []domain.ExternalCommand
+	cfgObjs   map[string]any
+	edges     []graph.Edge
+	reloadErr error
+	readyErr  error
+	subCh     chan broker.StreamEvent
 }
 
 func (b *stubBroker) SendCommand(_ context.Context, cmd domain.ExternalCommand) error {

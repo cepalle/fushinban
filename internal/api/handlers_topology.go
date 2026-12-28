@@ -150,7 +150,7 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		edgeList = append(edgeList, edgeDTO{
 			From: edgeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc),
 			To:   edgeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc),
-			Kind: string(e.Kind),
+			Kind: e.Kind,
 		})
 	}
 

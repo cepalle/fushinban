@@ -421,7 +421,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "# TYPE shinken_unhandled_problems gauge\nshinken_unhandled_problems %d\n", ov.UnhandledProblems)
 	fmt.Fprintf(&b, "# TYPE shinken_daemons_healthy gauge\nshinken_daemons_healthy %d\n", ov.DaemonsHealthy)
 	fmt.Fprintf(&b, "# TYPE shinken_daemons_total gauge\nshinken_daemons_total %d\n", ov.DaemonsTotal)
-	_, _ = w.Write([]byte(b.String()))
+	_, _ = w.Write([]byte(b.String())) //nolint:errcheck // best-effort HTTP metrics body write
 }
 
 func (s *Server) isExplicitCORSOrigin(origin string) bool {
@@ -546,11 +546,7 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
-}
-
-func decodeJSON(r *http.Request, dst any) error {
-	return decodeJSONWithWriter(nil, r, dst)
+	_ = json.NewEncoder(w).Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
 }
 
 func decodeJSONWithWriter(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -559,7 +555,10 @@ func decodeJSONWithWriter(w http.ResponseWriter, r *http.Request, dst any) error
 }
 
 func mustJSON(v any) json.RawMessage {
-	b, _ := json.Marshal(v)
+	b, err := json.Marshal(v)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
 	return b
 }
 

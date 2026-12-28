@@ -333,7 +333,7 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 	for scanner.Scan() {
 		readAny = true
 		if ctx.Err() != nil {
-			return readAny, nil
+			return readAny, nil //nolint:nilerr // clean shutdown on context cancellation
 		}
 		line := strings.TrimSpace(textenc.DecodeBytes(scanner.Bytes()))
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -351,7 +351,7 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 	}
 	if err := scanner.Err(); err != nil {
 		if ctx.Err() != nil {
-			return readAny, nil
+			return readAny, nil //nolint:nilerr // scanner interrupted by intentional context cancellation
 		}
 		return readAny, err
 	}
@@ -470,7 +470,9 @@ func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmpPath, perm)
+	if err := os.Chmod(tmpPath, perm); err != nil {
+		return err
+	}
 	if err := os.Rename(tmpPath, target); err != nil {
 		return err
 	}
@@ -566,7 +568,9 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 				return nil
 			})
 		}
-		_ = g.Wait()
+		if waitErr := g.Wait(); waitErr != nil {
+			errs = append(errs, waitErr)
+		}
 		return errors.Join(errs...)
 	}
 

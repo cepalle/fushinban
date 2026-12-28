@@ -142,7 +142,7 @@ func dsnHasParam(dsn, key string) bool {
 }
 
 // Pool exposes the underlying pgxpool.Pool for advanced CLI/migration tooling.
-func (s *Store) Pool() *pgxpool.Pool           { return s.pool }
+func (s *Store) Pool() *pgxpool.Pool            { return s.pool }
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 func (s *Store) Close()                         { s.pool.Close() }
 
@@ -560,6 +560,13 @@ const hostSelectCols = `
 	scheduler_name, custom_vars, updated_at
 `
 
+func unmarshalJSONB(raw []byte, dst any) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	return json.Unmarshal(raw, dst)
+}
+
 func scanHost(row pgx.Row) (domain.HostStatus, error) {
 	var h domain.HostStatus
 	var hgroups, parents, perf, hist, sources, impacts, activeMods, cv []byte
@@ -588,14 +595,30 @@ func scanHost(row pgx.Row) (domain.HostStatus, error) {
 	h.LastHardState = domain.HostState(lastHard)
 	h.BusinessImpact = domain.BusinessImpact(bi)
 	h.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
-	_ = json.Unmarshal(hgroups, &h.HostGroups)
-	_ = json.Unmarshal(parents, &h.Parents)
-	_ = json.Unmarshal(perf, &h.Perfdata)
-	_ = json.Unmarshal(hist, &h.StateHistory)
-	_ = json.Unmarshal(sources, &h.SourceProblems)
-	_ = json.Unmarshal(impacts, &h.Impacts)
-	_ = json.Unmarshal(activeMods, &h.ActiveModulations)
-	_ = json.Unmarshal(cv, &h.CustomVars)
+	if err := unmarshalJSONB(hgroups, &h.HostGroups); err != nil {
+		return h, fmt.Errorf("decode host %s host_groups: %w", h.Name, err)
+	}
+	if err := unmarshalJSONB(parents, &h.Parents); err != nil {
+		return h, fmt.Errorf("decode host %s parents: %w", h.Name, err)
+	}
+	if err := unmarshalJSONB(perf, &h.Perfdata); err != nil {
+		return h, fmt.Errorf("decode host %s perfdata: %w", h.Name, err)
+	}
+	if err := unmarshalJSONB(hist, &h.StateHistory); err != nil {
+		return h, fmt.Errorf("decode host %s state_history: %w", h.Name, err)
+	}
+	if err := unmarshalJSONB(sources, &h.SourceProblems); err != nil {
+		return h, fmt.Errorf("decode host %s source_problems: %w", h.Name, err)
+	}
+	if err := unmarshalJSONB(impacts, &h.Impacts); err != nil {
+		return h, fmt.Errorf("decode host %s impacts: %w", h.Name, err)
+	}
+	if err := unmarshalJSONB(activeMods, &h.ActiveModulations); err != nil {
+		return h, fmt.Errorf("decode host %s active_modulations: %w", h.Name, err)
+	}
+	if err := unmarshalJSONB(cv, &h.CustomVars); err != nil {
+		return h, fmt.Errorf("decode host %s custom_vars: %w", h.Name, err)
+	}
 	return h, nil
 }
 
@@ -644,13 +667,27 @@ func scanService(row pgx.Row) (domain.ServiceStatus, error) {
 	svc.LastHardState = domain.ServiceState(lastHard)
 	svc.BusinessImpact = domain.BusinessImpact(bi)
 	svc.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
-	_ = json.Unmarshal(sgroups, &svc.ServiceGroups)
-	_ = json.Unmarshal(perf, &svc.Perfdata)
-	_ = json.Unmarshal(hist, &svc.StateHistory)
-	_ = json.Unmarshal(sources, &svc.SourceProblems)
-	_ = json.Unmarshal(impacts, &svc.Impacts)
-	_ = json.Unmarshal(activeMods, &svc.ActiveModulations)
-	_ = json.Unmarshal(cv, &svc.CustomVars)
+	if err := unmarshalJSONB(sgroups, &svc.ServiceGroups); err != nil {
+		return svc, fmt.Errorf("decode service %s/%s service_groups: %w", svc.HostName, svc.Description, err)
+	}
+	if err := unmarshalJSONB(perf, &svc.Perfdata); err != nil {
+		return svc, fmt.Errorf("decode service %s/%s perfdata: %w", svc.HostName, svc.Description, err)
+	}
+	if err := unmarshalJSONB(hist, &svc.StateHistory); err != nil {
+		return svc, fmt.Errorf("decode service %s/%s state_history: %w", svc.HostName, svc.Description, err)
+	}
+	if err := unmarshalJSONB(sources, &svc.SourceProblems); err != nil {
+		return svc, fmt.Errorf("decode service %s/%s source_problems: %w", svc.HostName, svc.Description, err)
+	}
+	if err := unmarshalJSONB(impacts, &svc.Impacts); err != nil {
+		return svc, fmt.Errorf("decode service %s/%s impacts: %w", svc.HostName, svc.Description, err)
+	}
+	if err := unmarshalJSONB(activeMods, &svc.ActiveModulations); err != nil {
+		return svc, fmt.Errorf("decode service %s/%s active_modulations: %w", svc.HostName, svc.Description, err)
+	}
+	if err := unmarshalJSONB(cv, &svc.CustomVars); err != nil {
+		return svc, fmt.Errorf("decode service %s/%s custom_vars: %w", svc.HostName, svc.Description, err)
+	}
 	return svc, nil
 }
 
@@ -1006,7 +1043,9 @@ func (s *Store) listRootProblemsLimit(ctx context.Context, limit int) ([]store.P
 		p.StateType = domain.StateType(stateType)
 		p.BusinessImpact = domain.BusinessImpact(bi)
 		p.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
-		_ = json.Unmarshal(impactsRaw, &p.Impacts)
+		if err := unmarshalJSONB(impactsRaw, &p.Impacts); err != nil {
+			return nil, fmt.Errorf("decode root problem impacts: %w", err)
+		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
@@ -1858,7 +1897,9 @@ func (s *Store) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
 			return nil, err
 		}
 		d.Role = domain.DaemonRole(role)
-		_ = json.Unmarshal(statsRaw, &d.Stats)
+		if err := unmarshalJSONB(statsRaw, &d.Stats); err != nil {
+			return nil, fmt.Errorf("decode daemon %s stats: %w", d.Name, err)
+		}
 		out = append(out, d)
 	}
 	return out, rows.Err()
@@ -2189,8 +2230,12 @@ func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.Disc
 		if err := rows.Scan(&run.ID, &run.Targets, &portsRaw, &run.TriggeredBy, &run.StartedAt, &run.CompletedAt, &run.HostsFound, &resultsRaw, &run.GeneratedCfg); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal(portsRaw, &run.Ports)
-		_ = json.Unmarshal(resultsRaw, &run.Results)
+		if err := unmarshalJSONB(portsRaw, &run.Ports); err != nil {
+			return nil, fmt.Errorf("decode discovery run %s ports: %w", run.ID, err)
+		}
+		if err := unmarshalJSONB(resultsRaw, &run.Results); err != nil {
+			return nil, fmt.Errorf("decode discovery run %s results: %w", run.ID, err)
+		}
 		out = append(out, run)
 	}
 	return out, rows.Err()

@@ -831,8 +831,12 @@ func openPostgresWithRetry(ctx context.Context, dbURL string, autoMigrate bool, 
 	return nil, lastErr
 }
 
-func buildTLSNSCAAuxListener(nscaCfg *nscaFlags, nscaTLS *tls.Config, submitPassive func(context.Context, rpc.PassiveCheckRequest) error, logger *slog.Logger) (managedAuxListener, net.Listener, error) {
-	ln, err := net.Listen("tcp", nscaCfg.Addr)
+func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
+	return (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+}
+
+func buildTLSNSCAAuxListener(ctx context.Context, nscaCfg *nscaFlags, nscaTLS *tls.Config, submitPassive func(context.Context, rpc.PassiveCheckRequest) error, logger *slog.Logger) (managedAuxListener, net.Listener, error) {
+	ln, err := listenTCP(ctx, nscaCfg.Addr)
 	if err != nil {
 		return managedAuxListener{}, nil, fmt.Errorf("listen NSCA TLS %s: %w", nscaCfg.Addr, err)
 	}
@@ -954,7 +958,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return err
 	}
 
-	apiLn, err := net.Listen("tcp", apiCfg.Addr)
+	apiLn, err := listenTCP(ctx, apiCfg.Addr)
 	if err != nil {
 		return fmt.Errorf("listen API %s: %w", apiCfg.Addr, err)
 	}
@@ -971,7 +975,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 
 	var auxListeners []managedAuxListener
 	if strings.TrimSpace(lsCfg.Addr) != "" {
-		lsLn, err := net.Listen("tcp", lsCfg.Addr)
+		lsLn, err := listenTCP(ctx, lsCfg.Addr)
 		if err != nil {
 			return fmt.Errorf("listen livestatus %s: %w", lsCfg.Addr, err)
 		}
@@ -991,7 +995,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	}
 
 	if nscaTLS != nil && strings.TrimSpace(nscaCfg.Addr) != "" {
-		nscaAux, nscaLn, err := buildTLSNSCAAuxListener(nscaCfg, nscaTLS, aio.Receiver.SubmitPassive, logger)
+		nscaAux, nscaLn, err := buildTLSNSCAAuxListener(ctx, nscaCfg, nscaTLS, aio.Receiver.SubmitPassive, logger)
 		if err != nil {
 			return err
 		}
@@ -1323,6 +1327,9 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return err
 	}
 
+	ctx, cancel := signalContext()
+	defer cancel()
+
 	var cleanupListeners []net.Listener
 	cleanupOnErr := true
 	defer func() {
@@ -1333,7 +1340,7 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		}
 	}()
 
-	rpcLn, err := net.Listen("tcp", *listen)
+	rpcLn, err := listenTCP(ctx, *listen)
 	if err != nil {
 		return fmt.Errorf("listen receiver RPC %s: %w", *listen, err)
 	}
@@ -1341,7 +1348,7 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 
 	var auxListeners []managedAuxListener
 	if nscaTLS != nil && strings.TrimSpace(nscaCfg.Addr) != "" {
-		aux, nscaLn, err := buildTLSNSCAAuxListener(nscaCfg, nscaTLS, recv.SubmitPassive, logger)
+		aux, nscaLn, err := buildTLSNSCAAuxListener(ctx, nscaCfg, nscaTLS, recv.SubmitPassive, logger)
 		if err != nil {
 			return err
 		}
@@ -1349,8 +1356,6 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		auxListeners = append(auxListeners, aux)
 	}
 
-	ctx, cancel := signalContext()
-	defer cancel()
 	rpcSrv := newHTTPServer(*listen, recv.Handler(), serverTLS, false)
 	cleanupOnErr = false
 	return runOrderedLifecycle(
@@ -1469,13 +1474,13 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		}
 	}()
 
-	rpcLn, err := net.Listen("tcp", *listen)
+	rpcLn, err := listenTCP(ctx, *listen)
 	if err != nil {
 		return fmt.Errorf("listen broker RPC %s: %w", *listen, err)
 	}
 	cleanupListeners = append(cleanupListeners, rpcLn)
 
-	apiLn, err := net.Listen("tcp", apiCfg.Addr)
+	apiLn, err := listenTCP(ctx, apiCfg.Addr)
 	if err != nil {
 		return fmt.Errorf("listen broker API %s: %w", apiCfg.Addr, err)
 	}
@@ -1483,7 +1488,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 
 	var auxListeners []managedAuxListener
 	if strings.TrimSpace(lsCfg.Addr) != "" {
-		lsLn, err := net.Listen("tcp", lsCfg.Addr)
+		lsLn, err := listenTCP(ctx, lsCfg.Addr)
 		if err != nil {
 			return fmt.Errorf("listen livestatus %s: %w", lsCfg.Addr, err)
 		}
@@ -1540,7 +1545,7 @@ func serveDaemonWithContext(
 	logger *slog.Logger,
 	role, name string,
 ) error {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenTCP(ctx, addr)
 	if err != nil {
 		return err
 	}
@@ -1939,7 +1944,7 @@ func runPacks(args []string, stdout, stderr io.Writer) error {
 		}
 
 		destPacksDir := filepath.Join(*cfgDir, "packs")
-		if err := os.MkdirAll(destPacksDir, 0o755); err != nil {
+		if err := os.MkdirAll(destPacksDir, 0o750); err != nil {
 			return fmt.Errorf("create packs directory %s: %w", destPacksDir, err)
 		}
 		targetPath := filepath.Join(destPacksDir, filename)
@@ -1952,9 +1957,11 @@ func runPacks(args []string, stdout, stderr io.Writer) error {
 		_, res, err := config.LoadDirectory(*cfgDir)
 		if err != nil {
 			if existed {
-				_ = os.WriteFile(targetPath, prevBytes, 0o600)
-			} else {
-				_ = os.Remove(targetPath)
+				if rbErr := os.WriteFile(targetPath, prevBytes, 0o600); rbErr != nil { // #nosec G703 -- targetPath is CLI --config-dir/packs/<validated pack filename> rolled back on validation failure
+					return fmt.Errorf("installed pack failed validation (%w) and rollback failed: %w", err, rbErr)
+				}
+			} else if rbErr := os.Remove(targetPath); rbErr != nil && !errors.Is(rbErr, os.ErrNotExist) {
+				return fmt.Errorf("installed pack failed validation (%w) and rollback removal failed: %w", err, rbErr)
 			}
 			return fmt.Errorf("installed pack failed validation (rolled back): %w", err)
 		}

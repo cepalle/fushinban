@@ -476,8 +476,14 @@ func (s *Store) GetService(_ context.Context, hostName, desc string) (*domain.Se
 }
 
 func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
-	hosts, _ := s.ListHosts(ctx, store.HostFilter{Problem: true})
-	services, _ := s.ListServices(ctx, store.ServiceFilter{Problem: true})
+	hosts, err := s.ListHosts(ctx, store.HostFilter{Problem: true})
+	if err != nil {
+		return nil, err
+	}
+	services, err := s.ListServices(ctx, store.ServiceFilter{Problem: true})
+	if err != nil {
+		return nil, err
+	}
 	var out []store.ProblemSummary
 	for _, h := range hosts {
 		if !h.IsProblem {
@@ -558,7 +564,10 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		}
 	}
 	s.mu.RUnlock()
-	probs, _ := s.ListRootProblems(ctx)
+	probs, err := s.ListRootProblems(ctx)
+	if err != nil {
+		return stats, err
+	}
 	if len(probs) > 10 {
 		probs = probs[:10]
 	}
@@ -2102,7 +2111,11 @@ func compactOversizedEnvelope(payload []byte) []byte {
 		Type   string `json:"type"`
 		Source string `json:"source"`
 	}
-	_ = json.Unmarshal(payload, &meta)
+	if err := json.Unmarshal(payload, &meta); err != nil {
+		// Non-JSON or malformed oversized payload; fall back to generic resync envelope.
+		meta.Type = ""
+		meta.Source = ""
+	}
 	if len(meta.Source) > 128 {
 		meta.Source = meta.Source[:128]
 	}

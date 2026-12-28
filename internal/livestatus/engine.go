@@ -735,16 +735,23 @@ func FormatResponse(res Result, format string, fixed16 bool) []byte {
 		var buf bytes.Buffer
 		w := csv.NewWriter(&buf)
 		if res.ColumnHeaders && len(res.Columns) > 0 {
-			_ = w.Write(res.Columns)
+			if err := w.Write(res.Columns); err != nil {
+				return FormatError(http.StatusInternalServerError, err.Error(), fixed16)
+			}
 		}
 		for _, row := range res.Rows {
 			rec := make([]string, len(row))
 			for i, cell := range row {
 				rec[i] = formatCSVCell(cell)
 			}
-			_ = w.Write(rec)
+			if err := w.Write(rec); err != nil {
+				return FormatError(http.StatusInternalServerError, err.Error(), fixed16)
+			}
 		}
 		w.Flush()
+		if err := w.Error(); err != nil {
+			return FormatError(http.StatusInternalServerError, err.Error(), fixed16)
+		}
 		body = buf.Bytes()
 
 	default:

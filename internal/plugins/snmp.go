@@ -429,8 +429,8 @@ func decodeBERTLV(data []byte) (tag byte, value, rest []byte, err error) {
 		if numOctets > 4 || pos+numOctets > len(data) {
 			return 0, nil, nil, errors.New("invalid BER long length")
 		}
-		for i := 0; i < numOctets; i++ {
-			length = (length << 8) | int(data[pos+i])
+		for _, octet := range data[pos : pos+numOctets] {
+			length = (length << 8) | int(octet)
 		}
 		pos += numOctets
 	}
@@ -633,8 +633,11 @@ func decodeSNMPv2cResponse(data []byte) (snmpResponse, error) {
 	}
 
 	tag, verBytes, rest, err := decodeBERTLV(msgBody)
-	if err != nil || tag != asn1Integer {
-		return resp, fmt.Errorf("invalid SNMP version TLV (tag=0x%02x, err=%v)", tag, err)
+	if err != nil {
+		return resp, fmt.Errorf("invalid SNMP version TLV (tag=0x%02x): %w", tag, err)
+	}
+	if tag != asn1Integer {
+		return resp, fmt.Errorf("invalid SNMP version TLV (tag=0x%02x)", tag)
 	}
 	resp.Version, err = decodeBERInt(verBytes)
 	if err != nil {
@@ -642,8 +645,11 @@ func decodeSNMPv2cResponse(data []byte) (snmpResponse, error) {
 	}
 
 	tag, commBytes, rest, err := decodeBERTLV(rest)
-	if err != nil || tag != asn1OctetString {
-		return resp, fmt.Errorf("invalid SNMP community TLV (tag=0x%02x, err=%v)", tag, err)
+	if err != nil {
+		return resp, fmt.Errorf("invalid SNMP community TLV (tag=0x%02x): %w", tag, err)
+	}
+	if tag != asn1OctetString {
+		return resp, fmt.Errorf("invalid SNMP community TLV (tag=0x%02x)", tag)
 	}
 	resp.Community = string(commBytes)
 
@@ -656,8 +662,11 @@ func decodeSNMPv2cResponse(data []byte) (snmpResponse, error) {
 	}
 
 	tag, reqIDBytes, pduRest, err := decodeBERTLV(pduBody)
-	if err != nil || tag != asn1Integer {
-		return resp, fmt.Errorf("invalid request-id TLV (tag=0x%02x, err=%v)", tag, err)
+	if err != nil {
+		return resp, fmt.Errorf("invalid request-id TLV (tag=0x%02x): %w", tag, err)
+	}
+	if tag != asn1Integer {
+		return resp, fmt.Errorf("invalid request-id TLV (tag=0x%02x)", tag)
 	}
 	resp.RequestID, err = decodeBERInt(reqIDBytes)
 	if err != nil {
@@ -665,8 +674,11 @@ func decodeSNMPv2cResponse(data []byte) (snmpResponse, error) {
 	}
 
 	tag, errStatusBytes, pduRest, err := decodeBERTLV(pduRest)
-	if err != nil || tag != asn1Integer {
-		return resp, fmt.Errorf("invalid error-status TLV (tag=0x%02x, err=%v)", tag, err)
+	if err != nil {
+		return resp, fmt.Errorf("invalid error-status TLV (tag=0x%02x): %w", tag, err)
+	}
+	if tag != asn1Integer {
+		return resp, fmt.Errorf("invalid error-status TLV (tag=0x%02x)", tag)
 	}
 	resp.ErrorStatus, err = decodeBERInt(errStatusBytes)
 	if err != nil {
@@ -674,8 +686,11 @@ func decodeSNMPv2cResponse(data []byte) (snmpResponse, error) {
 	}
 
 	tag, errIdxBytes, pduRest, err := decodeBERTLV(pduRest)
-	if err != nil || tag != asn1Integer {
-		return resp, fmt.Errorf("invalid error-index TLV (tag=0x%02x, err=%v)", tag, err)
+	if err != nil {
+		return resp, fmt.Errorf("invalid error-index TLV (tag=0x%02x): %w", tag, err)
+	}
+	if tag != asn1Integer {
+		return resp, fmt.Errorf("invalid error-index TLV (tag=0x%02x)", tag)
 	}
 	resp.ErrorIndex, err = decodeBERInt(errIdxBytes)
 	if err != nil {
@@ -683,20 +698,29 @@ func decodeSNMPv2cResponse(data []byte) (snmpResponse, error) {
 	}
 
 	tag, vbListBytes, _, err := decodeBERTLV(pduRest)
-	if err != nil || tag != asn1Sequence {
-		return resp, fmt.Errorf("invalid varbind list TLV (tag=0x%02x, err=%v)", tag, err)
+	if err != nil {
+		return resp, fmt.Errorf("invalid varbind list TLV (tag=0x%02x): %w", tag, err)
+	}
+	if tag != asn1Sequence {
+		return resp, fmt.Errorf("invalid varbind list TLV (tag=0x%02x)", tag)
 	}
 
 	for len(vbListBytes) > 0 {
 		var vbBody []byte
 		tag, vbBody, vbListBytes, err = decodeBERTLV(vbListBytes)
-		if err != nil || tag != asn1Sequence {
-			return resp, fmt.Errorf("invalid varbind entry TLV (tag=0x%02x, err=%v)", tag, err)
+		if err != nil {
+			return resp, fmt.Errorf("invalid varbind entry TLV (tag=0x%02x): %w", tag, err)
+		}
+		if tag != asn1Sequence {
+			return resp, fmt.Errorf("invalid varbind entry TLV (tag=0x%02x)", tag)
 		}
 		var oidBytes, valRest []byte
 		tag, oidBytes, valRest, err = decodeBERTLV(vbBody)
-		if err != nil || tag != asn1ObjectID {
-			return resp, fmt.Errorf("invalid varbind OID TLV (tag=0x%02x, err=%v)", tag, err)
+		if err != nil {
+			return resp, fmt.Errorf("invalid varbind OID TLV (tag=0x%02x): %w", tag, err)
+		}
+		if tag != asn1ObjectID {
+			return resp, fmt.Errorf("invalid varbind OID TLV (tag=0x%02x)", tag)
 		}
 		oidStr, err := decodeBEROID(oidBytes)
 		if err != nil {

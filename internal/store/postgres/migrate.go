@@ -48,7 +48,7 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 		return fmt.Errorf("acquire advisory lock: %w", err)
 	}
 	defer func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", migrationAdvisoryLockID)
+		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", migrationAdvisoryLockID) //nolint:errcheck // best-effort advisory unlock before releasing connection
 	}()
 
 	if _, err := conn.Exec(ctx, `
@@ -142,7 +142,7 @@ func execNoTxMigration(ctx context.Context, conn *pgxpool.Conn, version, checksu
 		return fmt.Errorf("set lock_timeout for migration %s: %w", version, err)
 	}
 	defer func() {
-		_, _ = conn.Exec(context.Background(), "RESET lock_timeout")
+		_, _ = conn.Exec(context.Background(), "RESET lock_timeout") //nolint:errcheck // best-effort session reset before releasing connection
 	}()
 
 	stmts := splitSQLStatements(sqlText)
@@ -306,7 +306,7 @@ func matchDollarTag(s string) (string, bool) {
 		if ch == '$' {
 			return s[:i+1], true
 		}
-		if !(ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (i > 1 && ch >= '0' && ch <= '9')) {
+		if ch != '_' && (ch < 'a' || ch > 'z') && (ch < 'A' || ch > 'Z') && (i <= 1 || ch < '0' || ch > '9') {
 			return "", false
 		}
 	}

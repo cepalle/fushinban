@@ -88,7 +88,10 @@ type compiledSnapshot struct {
 func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.ValidationResult, loadedAt time.Time) *compiledSnapshot {
 	edges := computeEdges(compiled)
 	counts := compiled.Counts()
-	rawSummary, _ := json.Marshal(counts)
+	rawSummary, err := json.Marshal(counts)
+	if err != nil {
+		rawSummary = json.RawMessage(`{}`)
+	}
 
 	hosts := make([]domain.Host, 0, len(compiled.Hosts))
 	for _, h := range compiled.Hosts {
@@ -413,7 +416,7 @@ func New(opts Options) (*Daemon, error) {
 			logger.Warn("failed to list canonical config files on startup; using local config dir", "err", listErr)
 		} else if len(files) > 0 {
 			if !opts.ReadOnlyConfig {
-				if mkErr := os.MkdirAll(opts.ConfigDir, 0o755); mkErr != nil {
+				if mkErr := os.MkdirAll(opts.ConfigDir, 0o750); mkErr != nil {
 					logger.Warn("failed to ensure config dir for canonical sync", "err", mkErr)
 				}
 			}

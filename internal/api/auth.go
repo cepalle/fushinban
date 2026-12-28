@@ -35,7 +35,7 @@ const (
 	// SessionCookieName is the HttpOnly session cookie carrying the signed JWT.
 	SessionCookieName = "shinken_session"
 
-	deprecatedWeakDevSecret = "shinken-go-dev-secret-change-in-production"
+	deprecatedWeakDevSecret = "shinken-go-dev-secret-change-in-production" // #nosec G101 -- blocklist constant rejecting legacy insecure dev secret
 	minProdSecretBytes      = 32
 	jwtClockSkewSeconds     = 60
 	sseTicketTTL            = 30 * time.Second
@@ -237,6 +237,7 @@ func setSessionCookie(w http.ResponseWriter, token string, exp time.Time, allowI
 	if maxAge < 0 {
 		maxAge = 0
 	}
+	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies/dev-mode
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    token,
@@ -250,6 +251,7 @@ func setSessionCookie(w http.ResponseWriter, token string, exp time.Time, allowI
 }
 
 func clearSessionCookie(w http.ResponseWriter, allowInsecure bool) {
+	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies/dev-mode
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
 		Value:    "",
