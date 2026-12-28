@@ -32,6 +32,13 @@ type AllInOneOptions struct {
 	Token                string
 	TLS                  rpc.TLSConfig
 	LivestatusAddr       string
+	NSCAAddr             string
+	NSCAPassword         string
+	NSCAEncryption       int
+	CommandFile          string
+	ArbiterURLs          []string
+	RetentionPolicy      store.RetentionPolicy
+	RetentionInterval    time.Duration
 	Version              string
 	RPCBasePort          int // 0 selects ephemeral free ports automatically
 	Workers              int
@@ -64,6 +71,14 @@ func (a *AllInOne) LivestatusAddr() string {
 		return ""
 	}
 	return a.livestatusLn.Addr().String()
+}
+
+// NSCAAddr returns the bound TCP address of the Receiver NSCA server, or empty if disabled.
+func (a *AllInOne) NSCAAddr() string {
+	if a.Receiver == nil {
+		return ""
+	}
+	return a.Receiver.NSCAAddr()
 }
 
 // NewAllInOne allocates listeners and wires all six daemons together.
@@ -203,26 +218,33 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Logger:   opts.Logger,
 	})
 	brk := broker.New(broker.Options{
-		Name:       "broker-1",
-		Realm:      "All",
-		Address:    "127.0.0.1",
-		Port:       ports[4],
-		Token:      opts.Token,
-		TLS:        opts.TLS,
-		Version:    opts.Version,
-		ArbiterURL: rpc.FormatBaseURLWithScheme(scheme, "127.0.0.1", ports[0]),
-		Store:      opts.Store,
-		Logger:     opts.Logger,
+		Name:              "broker-1",
+		Realm:             "All",
+		Address:           "127.0.0.1",
+		Port:              ports[4],
+		Token:             opts.Token,
+		TLS:               opts.TLS,
+		Version:           opts.Version,
+		ArbiterURL:        rpc.FormatBaseURLWithScheme(scheme, "127.0.0.1", ports[0]),
+		ArbiterURLs:       opts.ArbiterURLs,
+		RetentionPolicy:   opts.RetentionPolicy,
+		RetentionInterval: opts.RetentionInterval,
+		Store:             opts.Store,
+		Logger:            opts.Logger,
 	})
 	recv := receiver.New(receiver.Options{
-		Name:    "receiver-1",
-		Realm:   "All",
-		Address: "127.0.0.1",
-		Port:    ports[5],
-		Token:   opts.Token,
-		TLS:     opts.TLS,
-		Version: opts.Version,
-		Logger:  opts.Logger,
+		Name:           "receiver-1",
+		Realm:          "All",
+		Address:        "127.0.0.1",
+		Port:           ports[5],
+		Token:          opts.Token,
+		TLS:            opts.TLS,
+		Version:        opts.Version,
+		NSCAAddr:       opts.NSCAAddr,
+		NSCAPassword:   opts.NSCAPassword,
+		NSCAEncryption: opts.NSCAEncryption,
+		CommandFile:    opts.CommandFile,
+		Logger:         opts.Logger,
 	})
 
 	handlers := []http.Handler{
@@ -282,6 +304,7 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	g.Go(func() error { return a.Scheduler.Run(gCtx) })
 	g.Go(func() error { return a.Poller.Run(gCtx) })
 	g.Go(func() error { return a.Reactionner.Run(gCtx) })
+	g.Go(func() error { return a.Receiver.Run(gCtx) })
 	g.Go(func() error { return a.Broker.Run(gCtx) })
 	g.Go(func() error {
 		// Small yield ensures satellite listeners accept immediately.

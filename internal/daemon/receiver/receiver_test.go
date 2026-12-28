@@ -11,12 +11,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
@@ -194,5 +198,199 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 	}
 	if ping.ConfigHash != "hash-recv" || ping.Stats.PassiveReceived != 3 || ping.Stats.Errors != 1 {
 		t.Fatalf("unexpected receiver stats: %+v", ping)
+	}
+}
+
+func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
+	const tok = "nsca-recv-tok"
+	const nscaPass = "shared-nsca-key"
+
+	var (
+		mu        sync.Mutex
+		schedAPas []rpc.PassiveCheckRequest
+		schedACmd []domain.ExternalCommand
+		schedBCmd []domain.ExternalCommand
+	)
+	makeSched := func(pas *[]rpc.PassiveCheckRequest, cmds *[]domain.ExternalCommand) *httptest.Server {
+		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rpc/passive":
+				var req rpc.PassiveCheckRequest
+				_ = rpc.DecodeJSON(r, &req)
+				mu.Lock()
+				*pas = append(*pas, req)
+				mu.Unlock()
+				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			case "/rpc/command":
+				var cmd domain.ExternalCommand
+				_ = rpc.DecodeJSON(r, &cmd)
+				mu.Lock()
+				*cmds = append(*cmds, cmd)
+				mu.Unlock()
+				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})))
+	}
+
+	var dummyBPas []rpc.PassiveCheckRequest
+	schedA := makeSched(&schedAPas, &schedACmd)
+	defer schedA.Close()
+	schedB := makeSched(&dummyBPas, &schedBCmd)
+	defer schedB.Close()
+
+	cmdFile := filepath.Join(t.TempDir(), "shinken.cmd")
+	d := New(Options{
+		Name:           "receiver-nsca",
+		Token:          tok,
+		NSCAAddr:       "127.0.0.1:0",
+		NSCAPassword:   nscaPass,
+		NSCAEncryption: nsca.EncryptXOR,
+		CommandFile:    cmdFile,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	ah, ap := hostPortOf(t, schedA)
+	bh, bp := hostPortOf(t, schedB)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "h-nsca",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true},
+				{Name: "sched-b", Role: domain.RoleScheduler, Address: bh, Port: bp, Active: true},
+			},
+			HostRoutes: map[string]string{
+				"host-a": schedA.URL,
+				"host-b": schedB.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- d.Run(ctx) }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && d.NSCAAddr() == "" {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if d.NSCAAddr() == "" {
+		cancel()
+		t.Fatal("NSCA listener did not start")
+	}
+
+	// 1. Binary NSCA v3 packet (XOR encrypted) -> Receiver -> mock Scheduler /rpc/passive.
+	if err := nsca.Send(ctx, d.NSCAAddr(), nscaPass, nsca.EncryptXOR, nsca.Packet{
+		HostName:     "host-a",
+		ServiceDesc:  "Disk",
+		ReturnCode:   2,
+		PluginOutput: "CRITICAL - /var full | used=98%;80;90",
+	}); err != nil {
+		t.Fatalf("nsca.Send: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(schedAPas)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(schedAPas) != 1 || schedAPas[0].HostName != "host-a" || schedAPas[0].ServiceDesc != "Disk" ||
+		schedAPas[0].ExitCode != 2 || schedAPas[0].Output != "CRITICAL - /var full" ||
+		schedAPas[0].PerfdataRaw != "used=98%;80;90" || schedAPas[0].Author != "nsca" {
+		t.Fatalf("unexpected NSCA passive delivery: %+v", schedAPas)
+	}
+	mu.Unlock()
+
+	// 2. POST /command/raw with JSON payload.
+	jsonBody := `{"command":"[1700000000] ACKNOWLEDGE_HOST_PROBLEM;host-a;1;1;0;ops;ack via json"}`
+	req, _ := http.NewRequest(http.MethodPost, recvSrv.URL+"/command/raw", strings.NewReader(jsonBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(rpc.TokenHeader, tok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /command/raw json: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for JSON /command/raw, got %d", resp.StatusCode)
+	}
+
+	// 3. POST /command/raw with text/plain multi-line Nagios commands routed to both schedulers.
+	plainBody := strings.Join([]string{
+		"# comment line ignored",
+		"[1700000001] SCHEDULE_FORCED_HOST_CHECK;host-a",
+		"[1700000002] PROCESS_SERVICE_CHECK_RESULT;host-b;Queue;2;CRIT - depth=99 | depth=99",
+	}, "\n")
+	req, _ = http.NewRequest(http.MethodPost, recvSrv.URL+"/command/raw", strings.NewReader(plainBody))
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set(rpc.TokenHeader, tok)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /command/raw text/plain: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for text/plain /command/raw, got %d", resp.StatusCode)
+	}
+
+	// 4. Malformed command returns 400.
+	req, _ = http.NewRequest(http.MethodPost, recvSrv.URL+"/command/raw", strings.NewReader("UNKNOWN_NAGIOS_CMD;foo"))
+	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set(rpc.TokenHeader, tok)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /command/raw invalid: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed /command/raw, got %d", resp.StatusCode)
+	}
+
+	// 5. CommandFile watcher picks up Nagios external command and forwards it.
+	if err := os.WriteFile(cmdFile, []byte("[1700000003] DISABLE_HOST_NOTIFICATIONS;host-b\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(schedBCmd)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	mu.Lock()
+	if len(schedACmd) != 2 || schedACmd[0].Kind != domain.CmdAcknowledge || schedACmd[1].Kind != domain.CmdForceCheck {
+		t.Fatalf("unexpected sched-a raw commands: %+v", schedACmd)
+	}
+	if len(schedBCmd) != 2 || schedBCmd[0].Kind != domain.CmdPassiveCheckResult ||
+		schedBCmd[0].PerfdataRaw != "depth=99" || schedBCmd[1].Kind != domain.CmdDisableNotifications {
+		t.Fatalf("unexpected sched-b raw/cmdfile commands: %+v", schedBCmd)
+	}
+	mu.Unlock()
+
+	cancel()
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("receiver Run returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("receiver Run shutdown timed out")
 	}
 }

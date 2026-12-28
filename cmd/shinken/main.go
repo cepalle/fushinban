@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -31,6 +33,8 @@ import (
 	"github.com/cepalle/shinken-go/internal/discovery"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/shinken-go/internal/nsca"
+	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -72,6 +76,8 @@ func main() {
 		err = runCheckConfig(args)
 	case "discover":
 		err = runDiscover(args)
+	case "packs":
+		err = runPacks(args)
 	case "migrate":
 		err = runMigrate(args, logger)
 	case "version":
@@ -106,6 +112,7 @@ Subcommands:
   broker         Run Broker daemon (brok persistence, SSE stream, HTTP API, TCP Livestatus)
   check-config   Validate Nagios/Shinken configuration directory and print summary
   discover       Scan network targets for open services and generate Nagios/Shinken .cfg
+  packs          List or install built-in monitoring packs into a config directory
   migrate        Apply embedded PostgreSQL schema migrations
   version        Print version`)
 }
@@ -159,6 +166,56 @@ func envBool(key string, fallback bool) bool {
 	return fallback
 }
 
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func addRetentionFlags(fs *flag.FlagSet) *store.RetentionPolicy {
+	def := store.DefaultRetentionPolicy()
+	p := &store.RetentionPolicy{}
+	fs.IntVar(&p.PerfdataDays, "retention-perfdata-days", envInt("SHINKEN_RETENTION_PERFDATA_DAYS", def.PerfdataDays), "days to retain raw perfdata samples")
+	fs.IntVar(&p.HourlyRollupDays, "retention-rollup-days", envInt("SHINKEN_RETENTION_ROLLUP_DAYS", def.HourlyRollupDays), "days to retain hourly perfdata rollups")
+	fs.IntVar(&p.HistoryDays, "retention-history-days", envInt("SHINKEN_RETENTION_HISTORY_DAYS", def.HistoryDays), "days to retain state & notification history")
+	fs.IntVar(&p.AuditDays, "retention-audit-days", envInt("SHINKEN_RETENTION_AUDIT_DAYS", def.AuditDays), "days to retain audit logs")
+	return p
+}
+
+func resolveNSCAEncryption(flagVal int, password string) int {
+	if flagVal >= 0 {
+		return flagVal
+	}
+	if password != "" {
+		return nsca.EncryptXOR
+	}
+	return nsca.EncryptNone
+}
+
+func validateAPITLS(certFile, keyFile string) error {
+	if (certFile == "") != (keyFile == "") {
+		return fmt.Errorf("both --api-tls-cert and --api-tls-key must be provided together")
+	}
+	return nil
+}
+
+func serveHTTPAPI(srv *http.Server, certFile, keyFile string) error {
+	var err error
+	if certFile != "" && keyFile != "" {
+		err = srv.ListenAndServeTLS(certFile, keyFile)
+	} else {
+		err = srv.ListenAndServe()
+	}
+	if err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	return nil
+}
+
 func openStore(ctx context.Context, dbURL string, logger *slog.Logger) (store.Store, error) {
 	if dbURL == "" {
 		logger.Warn("SHINKEN_DATABASE_URL is empty; running with ephemeral in-memory store")
@@ -187,10 +244,18 @@ func runAllInOne(args []string, logger *slog.Logger) error {
 	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "config directory")
 	dbURL := fs.String("database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
 	apiAddr := fs.String("api-addr", envStr("SHINKEN_API_ADDR", ":8090"), "HTTP API listen address")
+	apiTLSCert := fs.String("api-tls-cert", envStr("SHINKEN_API_TLS_CERT", ""), "path to public API TLS certificate PEM")
+	apiTLSKey := fs.String("api-tls-key", envStr("SHINKEN_API_TLS_KEY", ""), "path to public API TLS private key PEM")
+	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
 	livestatusAddr := fs.String("livestatus-addr", envStrAllowEmpty("SHINKEN_LIVESTATUS_ADDR", ":6557"), "TCP Livestatus listen address (empty disables)")
+	nscaAddr := fs.String("nsca-addr", envStrAllowEmpty("SHINKEN_NSCA_ADDR", ":5667"), "NSCA v3 TCP listen address (empty disables)")
+	nscaPass := fs.String("nsca-password", envStr("SHINKEN_NSCA_PASSWORD", ""), "NSCA v3 shared password")
+	nscaEnc := fs.Int("nsca-encryption", envInt("SHINKEN_NSCA_ENCRYPTION", -1), "NSCA v3 encryption mode (0=none, 1=XOR; default 1 when password set else 0)")
+	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	rpcBase := fs.Int("rpc-base-port", envInt("SHINKEN_RPC_BASE_PORT", 17770), "base loopback RPC port (0=ephemeral)")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared inter-daemon RPC token")
 	tlsCfg := addTLSFlags(fs)
+	retPolicy := addRetentionFlags(fs)
 	jwtSecret := fs.String("jwt-secret", envStr("SHINKEN_JWT_SECRET", ""), "JWT signing secret")
 	adminUser := fs.String("admin-user", envStr("SHINKEN_ADMIN_USER", "admin"), "initial admin username")
 	adminPass := fs.String("admin-password", envStr("SHINKEN_ADMIN_PASSWORD", "shinken-admin"), "initial admin password")
@@ -199,6 +264,11 @@ func runAllInOne(args []string, logger *slog.Logger) error {
 	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
 	cors := fs.String("cors-origins", envStr("SHINKEN_CORS_ORIGINS", ""), "comma-separated CORS origins")
 	_ = fs.Parse(args)
+
+	if err := validateAPITLS(*apiTLSCert, *apiTLSKey); err != nil {
+		return err
+	}
+	retPolicy.NotificationDays = retPolicy.HistoryDays
 
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -214,6 +284,12 @@ func runAllInOne(args []string, logger *slog.Logger) error {
 		Token:                *token,
 		TLS:                  *tlsCfg,
 		LivestatusAddr:       *livestatusAddr,
+		NSCAAddr:             *nscaAddr,
+		NSCAPassword:         *nscaPass,
+		NSCAEncryption:       resolveNSCAEncryption(*nscaEnc, *nscaPass),
+		CommandFile:          *cmdFile,
+		ArbiterURLs:          splitCSV(*arbURLsRaw),
+		RetentionPolicy:      *retPolicy,
 		Version:              version,
 		RPCBasePort:          *rpcBase,
 		Workers:              *workers,
@@ -227,12 +303,7 @@ func runAllInOne(args []string, logger *slog.Logger) error {
 		return err
 	}
 
-	var corsOrigins []string
-	if *cors != "" {
-		for _, o := range strings.Split(*cors, ",") {
-			corsOrigins = append(corsOrigins, strings.TrimSpace(o))
-		}
-	}
+	corsOrigins := splitCSV(*cors)
 	apiSrv := api.NewServer(api.Options{
 		Broker:      aio.Broker,
 		Store:       st,
@@ -252,11 +323,14 @@ func runAllInOne(args []string, logger *slog.Logger) error {
 	g, gCtx := errgroup.WithContext(ctx)
 	g.Go(func() error { return aio.Run(gCtx) })
 	g.Go(func() error {
-		logger.Info("Shinken all-in-one HTTP API listening", "addr", *apiAddr, "config_dir", *cfgDir, "livestatus_addr", *livestatusAddr)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			return err
-		}
-		return nil
+		logger.Info("Shinken all-in-one HTTP API listening",
+			"addr", *apiAddr,
+			"tls", *apiTLSCert != "",
+			"config_dir", *cfgDir,
+			"livestatus_addr", *livestatusAddr,
+			"nsca_addr", *nscaAddr,
+		)
+		return serveHTTPAPI(httpSrv, *apiTLSCert, *apiTLSKey)
 	})
 	g.Go(func() error {
 		<-gCtx.Done()
@@ -274,6 +348,8 @@ func runArbiter(args []string, logger *slog.Logger) error {
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7770"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "arbiter"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7770), "advertised port")
+	spare := fs.Bool("spare", envBool("SHINKEN_SPARE", false), "run as standby spare arbiter")
+	peerArb := fs.String("peer-arbiter", envStr("SHINKEN_PEER_ARBITER", ""), "primary peer arbiter RPC URL to monitor when running as spare")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
 	tlsCfg := addTLSFlags(fs)
 	hb := fs.Duration("heartbeat-interval", 3*time.Second, "heartbeat interval")
@@ -282,6 +358,7 @@ func runArbiter(args []string, logger *slog.Logger) error {
 
 	arb, err := arbiter.New(arbiter.Options{
 		Name: *name, ConfigDir: *cfgDir, Address: *advAddr, Port: *advPort,
+		Spare: *spare, PeerArbiterURL: *peerArb,
 		Token: *token, TLS: *tlsCfg, Version: version, HeartbeatInterval: *hb, MaxMissed: *maxMissed, Logger: logger,
 	})
 	if err != nil {
@@ -364,15 +441,21 @@ func runReceiver(args []string, logger *slog.Logger) error {
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7773"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "receiver-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7773), "advertised port")
+	nscaAddr := fs.String("nsca-addr", envStrAllowEmpty("SHINKEN_NSCA_ADDR", ":5667"), "NSCA v3 TCP listen address (empty disables)")
+	nscaPass := fs.String("nsca-password", envStr("SHINKEN_NSCA_PASSWORD", ""), "NSCA v3 shared password")
+	nscaEnc := fs.Int("nsca-encryption", envInt("SHINKEN_NSCA_ENCRYPTION", -1), "NSCA v3 encryption mode (0=none, 1=XOR; default 1 when password set else 0)")
+	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
 	tlsCfg := addTLSFlags(fs)
 	_ = fs.Parse(args)
 
 	recv := receiver.New(receiver.Options{
 		Name: *name, Realm: *realm, Address: *advAddr, Port: *advPort,
-		Token: *token, TLS: *tlsCfg, Version: version, Logger: logger,
+		NSCAAddr: *nscaAddr, NSCAPassword: *nscaPass, NSCAEncryption: resolveNSCAEncryption(*nscaEnc, *nscaPass),
+		CommandFile: *cmdFile,
+		Token:       *token, TLS: *tlsCfg, Version: version, Logger: logger,
 	})
-	return serveDaemon(*listen, recv.Handler(), *tlsCfg, func(ctx context.Context) error { <-ctx.Done(); return nil }, logger, "receiver", *name)
+	return serveDaemon(*listen, recv.Handler(), *tlsCfg, recv.Run, logger, "receiver", *name)
 }
 
 func runBroker(args []string, logger *slog.Logger) error {
@@ -381,28 +464,42 @@ func runBroker(args []string, logger *slog.Logger) error {
 	realm := fs.String("realm", envStr("SHINKEN_REALM", "All"), "realm")
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7772"), "RPC listen address")
 	apiAddr := fs.String("api-addr", envStr("SHINKEN_API_ADDR", ":8090"), "public HTTP API address")
+	apiTLSCert := fs.String("api-tls-cert", envStr("SHINKEN_API_TLS_CERT", ""), "path to public API TLS certificate PEM")
+	apiTLSKey := fs.String("api-tls-key", envStr("SHINKEN_API_TLS_KEY", ""), "path to public API TLS private key PEM")
 	livestatusAddr := fs.String("livestatus-addr", envStrAllowEmpty("SHINKEN_LIVESTATUS_ADDR", ":6557"), "TCP Livestatus listen address (empty disables)")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "broker-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7772), "advertised port")
-	arbURL := fs.String("arbiter-url", envStr("SHINKEN_ARBITER_URL", ""), "arbiter RPC URL")
+	arbURL := fs.String("arbiter-url", envStr("SHINKEN_ARBITER_URL", ""), "primary arbiter RPC URL")
+	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
 	dbURL := fs.String("database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
 	tlsCfg := addTLSFlags(fs)
+	retPolicy := addRetentionFlags(fs)
 	jwtSecret := fs.String("jwt-secret", envStr("SHINKEN_JWT_SECRET", ""), "JWT secret")
 	adminUser := fs.String("admin-user", envStr("SHINKEN_ADMIN_USER", "admin"), "initial admin user")
 	adminPass := fs.String("admin-password", envStr("SHINKEN_ADMIN_PASSWORD", "shinken-admin"), "initial admin password")
 	_ = fs.Parse(args)
 
+	if err := validateAPITLS(*apiTLSCert, *apiTLSKey); err != nil {
+		return err
+	}
+	retPolicy.NotificationDays = retPolicy.HistoryDays
+
 	serverTLS, err := prepareServerTLS(*tlsCfg)
 	if err != nil {
 		return err
 	}
+	arbURLs := splitCSV(*arbURLsRaw)
 	if *arbURL == "" {
-		scheme := "http"
-		if tlsCfg.Enabled() {
-			scheme = "https"
+		if len(arbURLs) > 0 {
+			*arbURL = arbURLs[0]
+		} else {
+			scheme := "http"
+			if tlsCfg.Enabled() {
+				scheme = "https"
+			}
+			*arbURL = rpc.FormatBaseURLWithScheme(scheme, "arbiter", 7770)
 		}
-		*arbURL = rpc.FormatBaseURLWithScheme(scheme, "arbiter", 7770)
 	}
 
 	ctx, cancel := signalContext()
@@ -416,7 +513,8 @@ func runBroker(args []string, logger *slog.Logger) error {
 
 	brk := broker.New(broker.Options{
 		Name: *name, Realm: *realm, Address: *advAddr, Port: *advPort,
-		ArbiterURL: *arbURL, Token: *token, TLS: *tlsCfg, Version: version, Store: st, Logger: logger,
+		ArbiterURL: *arbURL, ArbiterURLs: arbURLs, RetentionPolicy: *retPolicy,
+		Token: *token, TLS: *tlsCfg, Version: version, Store: st, Logger: logger,
 	})
 	apiSrv := api.NewServer(api.Options{Broker: brk, Store: st, JWTSecret: *jwtSecret, Logger: logger})
 	if err := apiSrv.Auth().SeedDefaultAdmin(ctx, st, *adminUser, *adminPass); err != nil {
@@ -446,11 +544,8 @@ func runBroker(args []string, logger *slog.Logger) error {
 		return nil
 	})
 	g.Go(func() error {
-		logger.Info("broker HTTP API listening", "addr", *apiAddr)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			return err
-		}
-		return nil
+		logger.Info("broker HTTP API listening", "addr", *apiAddr, "tls", *apiTLSCert != "")
+		return serveHTTPAPI(httpSrv, *apiTLSCert, *apiTLSKey)
 	})
 	if *livestatusAddr != "" {
 		lsSrv := &livestatus.TCPServer{
@@ -520,10 +615,10 @@ func runCheckConfig(args []string) error {
 		fmt.Printf("Objects: hosts=%d services=%d commands=%d contacts=%d realms=%d satellites=%d bp_deps=%d\n",
 			res.Counts["hosts"], res.Counts["services"], res.Counts["commands"],
 			res.Counts["contacts"], res.Counts["realms"], res.Counts["satellites"], res.Counts["service_deps"])
-		fmt.Printf("Modulations: check=%d result=%d bi=%d macro=%d discovery_rules=%d\n",
+		fmt.Printf("Modulations: check=%d result=%d bi=%d macro=%d discovery_rules=%d notification_ways=%d triggers=%d\n",
 			res.Counts["check_modulations"], res.Counts["result_modulations"],
 			res.Counts["business_impact_modulations"], res.Counts["macro_modulations"],
-			res.Counts["discovery_rules"])
+			res.Counts["discovery_rules"], res.Counts["notification_ways"], res.Counts["triggers"])
 	}
 	for _, w := range res.Warnings {
 		fmt.Printf("WARNING [%s] %s\n", w.Object, w.Message)
@@ -610,6 +705,84 @@ func runDiscover(args []string) error {
 	fmt.Println()
 	fmt.Print(run.GeneratedCfg)
 	return nil
+}
+
+func runPacks(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: shinken packs <list|install> [flags]")
+	}
+	switch args[0] {
+	case "list":
+		list := packs.List()
+		tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
+		_, _ = fmt.Fprintln(tw, "NAME\tVERSION\tCATEGORY\tTAGS\tDESCRIPTION")
+		for _, p := range list {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				p.Name, p.Version, p.Category, strings.Join(p.Tags, ","), p.Description)
+		}
+		return tw.Flush()
+
+	case "install":
+		fs := flag.NewFlagSet("packs install", flag.ExitOnError)
+		cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "target config directory")
+		// Support both "packs install <name> --config-dir <dir>" and "packs install --config-dir <dir> <name>".
+		var packName string
+		var flagArgs []string
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if strings.HasPrefix(a, "-") {
+				flagArgs = append(flagArgs, a)
+				if !strings.Contains(a, "=") && i+1 < len(args) {
+					i++
+					flagArgs = append(flagArgs, args[i])
+				}
+			} else if packName == "" {
+				packName = a
+			}
+		}
+		_ = fs.Parse(flagArgs)
+		if packName == "" && fs.NArg() > 0 {
+			packName = fs.Arg(0)
+		}
+		if packName == "" {
+			return fmt.Errorf("usage: shinken packs install <name> --config-dir <dir>")
+		}
+
+		filename, content, ok := packs.RenderPackFile(packName)
+		if !ok {
+			var names []string
+			for _, p := range packs.List() {
+				names = append(names, p.Name)
+			}
+			return fmt.Errorf("unknown monitoring pack %q (available: %s)", packName, strings.Join(names, ", "))
+		}
+
+		packsDir := filepath.Join(*cfgDir, "packs")
+		if err := os.MkdirAll(packsDir, 0o755); err != nil {
+			return fmt.Errorf("create packs directory %s: %w", packsDir, err)
+		}
+		targetPath := filepath.Join(packsDir, filename)
+		prevBytes, prevErr := os.ReadFile(targetPath)
+		existed := prevErr == nil
+		if err := os.WriteFile(targetPath, []byte(content), 0o600); err != nil {
+			return fmt.Errorf("write pack file %s: %w", targetPath, err)
+		}
+
+		_, res, err := config.LoadDirectory(*cfgDir)
+		if err != nil {
+			if existed {
+				_ = os.WriteFile(targetPath, prevBytes, 0o600)
+			} else {
+				_ = os.Remove(targetPath)
+			}
+			return fmt.Errorf("installed pack failed validation (rolled back): %w", err)
+		}
+		fmt.Printf("Installed pack %q to %s (config hash: %s)\n", packName, targetPath, res.Hash)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown packs subcommand %q (expected list or install)", args[0])
+	}
 }
 
 func runMigrate(args []string, logger *slog.Logger) error {

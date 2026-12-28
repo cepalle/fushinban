@@ -136,6 +136,21 @@ func (c *Client) GetJSON(ctx context.Context, url string, dst any) error {
 	return c.doJSON(ctx, http.MethodGet, url, nil, dst)
 }
 
+// PutJSON performs an authenticated PUT request with JSON body and decodes the response into dst.
+func (c *Client) PutJSON(ctx context.Context, url string, body, dst any) error {
+	return c.doJSON(ctx, http.MethodPut, url, body, dst)
+}
+
+// DeleteJSON performs an authenticated DELETE request and decodes the response into dst.
+func (c *Client) DeleteJSON(ctx context.Context, url string, dst any) error {
+	return c.doJSON(ctx, http.MethodDelete, url, nil, dst)
+}
+
+// PostJSON performs an authenticated POST request with JSON body and decodes the response into dst.
+func (c *Client) PostJSON(ctx context.Context, url string, body, dst any) error {
+	return c.doJSON(ctx, http.MethodPost, url, body, dst)
+}
+
 func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst any) error {
 	var reader io.Reader
 	if body != nil {

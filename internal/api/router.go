@@ -22,6 +22,7 @@ type Options struct {
 	CORSOrigins    []string
 	Logger         *slog.Logger
 	LoginRateLimit *RateLimiter
+	OIDC           *OIDCConfig
 }
 
 // Server serves the REST API, SSE event stream, Livestatus endpoint, health checks, and Prometheus metrics.
@@ -29,10 +30,15 @@ type Server struct {
 	broker       *broker.Daemon
 	store        store.Store
 	auth         *AuthManager
+	oidc         *OIDCProvider
 	loginLimiter *RateLimiter
 	cors         []string
 	logger       *slog.Logger
 	mux          *http.ServeMux
+
+	// Optional test hooks overriding broker capability assertions.
+	configFiles configFileBroker
+	globalCmds  globalCommandBroker
 }
 
 func NewServer(opts Options) *Server {
@@ -43,10 +49,18 @@ func NewServer(opts Options) *Server {
 	if loginLimiter == nil {
 		loginLimiter = NewRateLimiter(20, time.Minute)
 	}
+	var oidcCfg OIDCConfig
+	if opts.OIDC != nil {
+		oidcCfg = *opts.OIDC
+	} else {
+		oidcCfg = OIDCConfigFromEnv()
+	}
+	authMgr := NewAuthManager(opts.JWTSecret, 24*time.Hour)
 	s := &Server{
 		broker:       opts.Broker,
 		store:        opts.Store,
-		auth:         NewAuthManager(opts.JWTSecret, 24*time.Hour),
+		auth:         authMgr,
+		oidc:         NewOIDCProvider(oidcCfg, opts.Store, authMgr, opts.Logger),
 		loginLimiter: loginLimiter,
 		cors:         opts.CORSOrigins,
 		logger:       opts.Logger,
@@ -65,8 +79,12 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /readyz", s.handleReadyz)
 	m.HandleFunc("GET /metrics", s.handleMetrics)
 
-	// Auth.
+	// Auth & OIDC SSO.
 	m.HandleFunc("POST /api/v1/auth/login", s.loginLimiter.Middleware(s.handleLogin))
+	m.HandleFunc("GET /api/v1/auth/oidc/config", s.oidc.HandleConfig)
+	m.HandleFunc("GET /api/v1/auth/oidc/login", s.oidc.HandleLogin)
+	m.HandleFunc("GET /api/v1/auth/oidc/callback", s.oidc.HandleCallback)
+	m.HandleFunc("POST /api/v1/auth/oidc/callback", s.oidc.HandleCallback)
 	m.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
 	m.HandleFunc("GET /api/v1/users", s.requireRole([]string{"admin"}, s.handleListUsers))
 	m.HandleFunc("POST /api/v1/users", s.requireRole([]string{"admin"}, s.handleCreateUser))
@@ -82,6 +100,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/problems", s.requireAuth(s.handleProblems))
 	m.HandleFunc("GET /api/v1/perfdata", s.requireAuth(s.handlePerfdata))
 	m.HandleFunc("GET /api/v1/history", s.requireAuth(s.handleHistory))
+	m.HandleFunc("GET /api/v1/contact-downtimes", s.requireAuth(s.handleListContactDowntimes))
 	m.HandleFunc("POST /api/v1/livestatus", s.requireAuth(s.handleLivestatus))
 	m.HandleFunc("GET /api/v1/stream", s.requireAuth(s.handleStream))
 
@@ -91,6 +110,20 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/config", s.requireAuth(s.handleGetConfig))
 	m.HandleFunc("POST /api/v1/config/validate", s.requireAuth(s.handleValidateConfig))
 	m.HandleFunc("POST /api/v1/config/reload", s.requireRole([]string{"admin"}, s.handleReloadConfig))
+	m.HandleFunc("GET /api/v1/config/files", s.requireAuth(s.handleListConfigFiles))
+	m.HandleFunc("GET /api/v1/config/file", s.requireAuth(s.handleGetConfigFile))
+	m.HandleFunc("PUT /api/v1/config/file", s.requireRole([]string{"admin"}, s.handleSaveConfigFile))
+	m.HandleFunc("DELETE /api/v1/config/file", s.requireRole([]string{"admin"}, s.handleDeleteConfigFile))
+	m.HandleFunc("GET /api/v1/config/revisions", s.requireAuth(s.handleListConfigRevisions))
+	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.requireRole([]string{"admin"}, s.handleRollbackConfigRevision))
+
+	// Monitoring packs.
+	m.HandleFunc("GET /api/v1/packs", s.requireAuth(s.handleListPacks))
+	m.HandleFunc("POST /api/v1/packs/{name}/install", s.requireRole([]string{"admin"}, s.handleInstallPack))
+
+	// Storage retention & maintenance.
+	m.HandleFunc("GET /api/v1/admin/maintenance/stats", s.requireAuth(s.handleMaintenanceStats))
+	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.requireRole([]string{"admin"}, s.handleMaintenancePrune))
 
 	// Operator commands (operator+).
 	opRoles := []string{"operator", "admin"}
@@ -99,9 +132,12 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/commands/remove-ack", s.requireRole(opRoles, s.handleRemoveAck))
 	m.HandleFunc("POST /api/v1/commands/downtime", s.requireRole(opRoles, s.handleScheduleDowntime))
 	m.HandleFunc("DELETE /api/v1/commands/downtime/{id}", s.requireRole(opRoles, s.handleCancelDowntime))
+	m.HandleFunc("POST /api/v1/commands/contact-downtime", s.requireRole(opRoles, s.handleScheduleContactDowntime))
+	m.HandleFunc("DELETE /api/v1/commands/contact-downtime/{id}", s.requireRole(opRoles, s.handleCancelContactDowntime))
 	m.HandleFunc("POST /api/v1/commands/comment", s.requireRole(opRoles, s.handleAddComment))
 	m.HandleFunc("DELETE /api/v1/commands/comment/{id}", s.requireRole(opRoles, s.handleDeleteComment))
 	m.HandleFunc("POST /api/v1/commands/toggle", s.requireRole(opRoles, s.handleToggle))
+	m.HandleFunc("POST /api/v1/commands/raw", s.requireRole(opRoles, s.handleRawExternalCommand))
 	m.HandleFunc("POST /api/v1/passive", s.requireRole(opRoles, s.handlePassive))
 
 	// Network discovery.

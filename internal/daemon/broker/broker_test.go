@@ -532,3 +532,245 @@ func TestBroker_BrokCursorResetsAfterSchedulerRestart(t *testing.T) {
 		t.Fatalf("expected web-01 updated to v3-after-reset after scheduler restart, got %+v err=%v", h, err)
 	}
 }
+
+func TestBroker_MultiBrokerEventBusSSEFanout(t *testing.T) {
+	const tok = "eb-secret"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	hostPayload, _ := json.Marshal(domain.HostStatus{
+		Name:      "web-01",
+		State:     domain.HostDown,
+		StateType: domain.StateHard,
+		Output:    "DOWN - cross broker event",
+		UpdatedAt: now,
+	})
+	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+		if after == 0 {
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				Broks:   []domain.Brok{{Seq: 1, Type: domain.BrokHostStatus, Timestamp: now, Source: "sched-1", Payload: hostPayload}},
+				LastSeq: 1,
+			})
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{LastSeq: 1})
+	})))
+	defer schedSrv.Close()
+
+	// Shared store acts as the PostgreSQL LISTEN/NOTIFY EventBus between broker-1 and broker-2.
+	st := memory.New()
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	brk1 := New(Options{Name: "broker-1", Token: tok, Store: st, RetentionInterval: -1, Logger: discard})
+	brk2 := New(Options{Name: "broker-2", Token: tok, Store: st, RetentionInterval: -1, Logger: discard})
+
+	brk1Srv := httptest.NewServer(brk1.Handler())
+	defer brk1Srv.Close()
+	sh, sp := hostPortOf(t, schedSrv)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), brk1Srv.URL, rpc.PushConfigRequest{
+		ConfigHash: "cfg-eb",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	go func() { done1 <- brk1.Run(ctx) }()
+	go func() { done2 <- brk2.Run(ctx) }()
+
+	// Give SubscribeEvents goroutines a moment to register.
+	time.Sleep(50 * time.Millisecond)
+
+	sub1, cancel1 := brk1.Subscribe()
+	defer cancel1()
+	sub2, cancel2 := brk2.Subscribe()
+	defer cancel2()
+
+	brk1.pollBroks(ctx)
+
+	// Broker-1 subscriber must receive the event locally (and NOT a duplicate echo from EventBus).
+	select {
+	case ev := <-sub1:
+		if ev.Type != string(domain.BrokHostStatus) || ev.Source != "sched-1" {
+			t.Fatalf("unexpected broker-1 event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for broker-1 SSE event")
+	}
+
+	// Broker-2 subscriber must receive the exact event fanned out over EventBus!
+	select {
+	case ev := <-sub2:
+		if ev.Type != string(domain.BrokHostStatus) || ev.Source != "sched-1" {
+			t.Fatalf("unexpected broker-2 fanned-out event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cross-broker EventBus SSE event on broker-2")
+	}
+
+	// Confirm broker-1 did NOT echo its own event back to sub1.
+	select {
+	case dup := <-sub1:
+		t.Fatalf("unexpected duplicate self-echo event on broker-1: %+v", dup)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	cancel()
+	<-done1
+	<-done2
+}
+
+func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
+	const tok = "ha-arb-tok"
+	ctx := context.Background()
+
+	makeArb := func(name string, hash string) *httptest.Server {
+		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rpc/ping":
+				rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+					Info:       domain.DaemonInfo{Name: name, Role: domain.RoleArbiter, Active: true, Healthy: true},
+					ConfigHash: hash,
+				})
+			case "/rpc/topology":
+				rpc.WriteJSON(w, http.StatusOK, rpc.TopologySnapshot{
+					ConfigHash: hash,
+					Source:     name,
+					Daemons:    []domain.DaemonInfo{{Name: name, Role: domain.RoleArbiter, Active: true, Healthy: true}},
+				})
+			case "/rpc/files":
+				switch r.Method {
+				case http.MethodGet:
+					if p := r.URL.Query().Get("path"); p != "" {
+						rpc.WriteJSON(w, http.StatusOK, domain.ConfigFileEntry{Path: p, Content: "# from " + name, SHA256: "abc"})
+						return
+					}
+					rpc.WriteJSON(w, http.StatusOK, rpc.ConfigFilesResponse{
+						Files: []domain.ConfigFileEntry{{Path: "hosts.cfg", SHA256: "abc", Size: 12}},
+					})
+				case http.MethodPut:
+					var req rpc.SaveConfigFileRequest
+					_ = rpc.DecodeJSON(r, &req)
+					rpc.WriteJSON(w, http.StatusOK, rpc.SaveConfigFileResponse{
+						OK: true, Path: req.Path, SHA256: "def", PreviousContent: "# old", ConfigHash: hash, Message: "saved on " + name,
+					})
+				case http.MethodDelete:
+					rpc.WriteJSON(w, http.StatusOK, rpc.ReloadResponse{OK: true, ConfigHash: hash, Message: "deleted on " + name})
+				}
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})))
+	}
+
+	arbPrimary := makeArb("arbiter-1", "hash-primary")
+	arbSpare := makeArb("arbiter-spare", "hash-spare")
+	defer arbSpare.Close()
+
+	// Two active schedulers to test SendGlobalCommand fanout.
+	var (
+		mu     sync.Mutex
+		gotIDs []string
+	)
+	makeSched := func() *httptest.Server {
+		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/rpc/command" {
+				var cmd domain.ExternalCommand
+				_ = rpc.DecodeJSON(r, &cmd)
+				mu.Lock()
+				gotIDs = append(gotIDs, cmd.TargetID)
+				mu.Unlock()
+				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		})))
+	}
+	sched1 := makeSched()
+	defer sched1.Close()
+	sched2 := makeSched()
+	defer sched2.Close()
+
+	brk := New(Options{
+		Name:        "broker-ha",
+		Token:       tok,
+		ArbiterURL:  arbPrimary.URL,
+		ArbiterURLs: []string{arbPrimary.URL, arbSpare.URL},
+		Store:       memory.New(),
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	s1h, s1p := hostPortOf(t, sched1)
+	s2h, s2p := hostPortOf(t, sched2)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(ctx, brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "h1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			ArbiterURL: arbPrimary.URL,
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-1", Role: domain.RoleScheduler, Address: s1h, Port: s1p, Active: true},
+				{Name: "sched-2", Role: domain.RoleScheduler, Address: s2h, Port: s2p, Active: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	// 1. Primary healthy -> requests hit arbiter-1.
+	topo, err := brk.GetTopology(ctx)
+	if err != nil || topo.ConfigHash != "hash-primary" {
+		t.Fatalf("expected primary topology, got %+v err=%v", topo, err)
+	}
+	files, err := brk.ListConfigFiles(ctx)
+	if err != nil || len(files) != 1 || files[0].Path != "hosts.cfg" {
+		t.Fatalf("ListConfigFiles: %+v err=%v", files, err)
+	}
+	entry, err := brk.GetConfigFile(ctx, "hosts.cfg")
+	if err != nil || entry.Content != "# from arbiter-1" {
+		t.Fatalf("GetConfigFile: %+v err=%v", entry, err)
+	}
+	saveResp, err := brk.SaveConfigFile(ctx, rpc.SaveConfigFileRequest{Path: "hosts.cfg", Content: "# new"})
+	if err != nil || !saveResp.OK || saveResp.Message != "saved on arbiter-1" {
+		t.Fatalf("SaveConfigFile: %+v err=%v", saveResp, err)
+	}
+	if err := brk.DeleteConfigFile(ctx, "extra.cfg"); err != nil {
+		t.Fatalf("DeleteConfigFile: %v", err)
+	}
+
+	// 2. Stop primary Arbiter -> Broker automatically fails over to arbiter-spare!
+	arbPrimary.Close()
+	topo, err = brk.GetTopology(ctx)
+	if err != nil || topo.ConfigHash != "hash-spare" {
+		t.Fatalf("expected automatic failover to spare arbiter, got %+v err=%v", topo, err)
+	}
+	entry, err = brk.GetConfigFile(ctx, "hosts.cfg")
+	if err != nil || entry.Content != "# from arbiter-spare" {
+		t.Fatalf("expected GetConfigFile served by spare arbiter, got %+v err=%v", entry, err)
+	}
+
+	// 3. SendGlobalCommand broadcasts CmdScheduleContactDowntime to all active schedulers with shared ID.
+	now := time.Now().UTC()
+	end := now.Add(time.Hour)
+	if err := brk.SendGlobalCommand(ctx, domain.ExternalCommand{
+		Kind:        domain.CmdScheduleContactDowntime,
+		ContactName: "oncall-sre",
+		Author:      "admin",
+		StartTime:   &now,
+		EndTime:     &end,
+	}); err != nil {
+		t.Fatalf("SendGlobalCommand: %v", err)
+	}
+	mu.Lock()
+	if len(gotIDs) != 2 || gotIDs[0] == "" || gotIDs[0] != gotIDs[1] {
+		t.Fatalf("expected both active schedulers to receive identical contact downtime ID, got %v", gotIDs)
+	}
+	mu.Unlock()
+}

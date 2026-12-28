@@ -614,3 +614,390 @@ func TestScheduler_FetchBroksResetAfterRestartAndStandbyRepromotion(t *testing.T
 		t.Fatalf("expected ack-repro-1 hydrated on re-promotion")
 	}
 }
+
+func TestScheduler_TriggersAndExtInfo(t *testing.T) {
+	base := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(base)
+	s := New(Options{Name: "sched-trig", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	s.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash: "h-trig",
+		Active:     true,
+		Slice: &domain.RealmConfigSlice{
+			Realm: "All",
+			Commands: []domain.Command{
+				{Name: "chk_ok", CommandLine: "builtin://check_dummy 0 OK"},
+			},
+			Triggers: []domain.Trigger{
+				{Name: "elevate-warn", Condition: `state == OK && metric("http_ms") > 150`, Action: "set_exit_code", Value: "1", Enabled: true},
+				{Name: "annotate-out", Condition: `exit_code >= 1 && metric("http_ms") > 150`, Action: "set_output", Value: "$OUTPUT$ [high-latency]", Enabled: true},
+				{Name: "tag-metric", Condition: `metric("http_ms") > 150`, Action: "add_metric", Target: "latency_alert", Value: "1", Enabled: true},
+				{Name: "raise-bi", Condition: `metric("http_ms") > 150`, Action: "set_business_impact", Value: "5", Enabled: true},
+				{Name: "host-annotate", Condition: `exit_code == 2`, Action: "set_output", Value: "$OUTPUT$ [host-trigger]", Enabled: true},
+			},
+			Hosts: []domain.Host{
+				{
+					Name: "web-01", Address: "10.0.0.1", CheckCommand: "chk_ok",
+					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+					BusinessImpact: domain.ImpactMedium, Realm: "All",
+					Triggers:     []string{"host-annotate"},
+					Notes:        "Frontend web node",
+					NotesURL:     "https://docs.local/web-01",
+					ActionURL:    "https://metrics.local/web-01",
+					IconImage:    "server.svg",
+					IconImageAlt: "Web Server",
+					Coords2D:     "100,200",
+				},
+			},
+			Services: []domain.Service{
+				{
+					HostName: "web-01", Description: "HTTP Latency", CheckCommand: "chk_ok",
+					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+					BusinessImpact: domain.ImpactLow, Realm: "All",
+					Triggers:     []string{"elevate-warn", "annotate-out", "tag-metric", "raise-bi"},
+					Notes:        "HTTP latency probe",
+					NotesURL:     "https://docs.local/http",
+					ActionURL:    "https://metrics.local/http",
+					IconImage:    "http.svg",
+					IconImageAlt: "HTTP",
+					Coords2D:     "120,240",
+				},
+			},
+		},
+	})
+
+	// Verify ExtInfo fields copied onto HostStatus and ServiceStatus.
+	hSt := s.hosts["web-01"]
+	if hSt.Notes != "Frontend web node" || hSt.NotesURL != "https://docs.local/web-01" ||
+		hSt.ActionURL != "https://metrics.local/web-01" || hSt.IconImage != "server.svg" ||
+		hSt.IconImageAlt != "Web Server" || hSt.Coords2D != "100,200" {
+		t.Fatalf("host ExtInfo fields not populated: %+v", hSt)
+	}
+	svcKey := domain.ServiceKey{HostName: "web-01", Description: "HTTP Latency"}
+	sSt := s.svcs[svcKey]
+	if sSt.Notes != "HTTP latency probe" || sSt.NotesURL != "https://docs.local/http" ||
+		sSt.ActionURL != "https://metrics.local/http" || sSt.IconImage != "http.svg" ||
+		sSt.IconImageAlt != "HTTP" || sSt.Coords2D != "120,240" {
+		t.Fatalf("service ExtInfo fields not populated: %+v", sSt)
+	}
+
+	// Submit service check with ExitCode=0 and http_ms=220 -> triggers must elevate to WARNING,
+	// annotate output, append latency_alert=1 metric, and raise BusinessImpact to 5.
+	s.SubmitResults([]domain.CheckResult{
+		{
+			ObjectType:  domain.ObjectService,
+			HostName:    "web-01",
+			ServiceDesc: "HTTP Latency",
+			ExitCode:    0,
+			Output:      "OK - 220ms",
+			Perfdata:    []domain.PerfMetric{{Label: "http_ms", Value: 220, UOM: "ms"}},
+			CheckTime:   clk.Now(),
+		},
+		{
+			ObjectType: domain.ObjectHost,
+			HostName:   "web-01",
+			ExitCode:   2,
+			Output:     "CRITICAL - ping failed",
+			CheckTime:  clk.Now(),
+		},
+	})
+
+	sSt = s.svcs[svcKey]
+	if sSt.State != domain.ServiceWarning {
+		t.Fatalf("expected trigger to elevate service to WARNING, got %s", sSt.State)
+	}
+	if sSt.Output != "OK - 220ms [high-latency]" {
+		t.Fatalf("expected annotated output, got %q", sSt.Output)
+	}
+	if sSt.BusinessImpact != domain.ImpactCritical {
+		t.Fatalf("expected trigger to raise BusinessImpact to 5, got %d", sSt.BusinessImpact)
+	}
+	var foundAdded bool
+	for _, m := range sSt.Perfdata {
+		if m.Label == "latency_alert" && m.Value == 1 {
+			foundAdded = true
+		}
+	}
+	if !foundAdded {
+		t.Fatalf("expected added perfdata metric latency_alert=1, got %+v", sSt.Perfdata)
+	}
+
+	if s.hosts["web-01"].Output != "CRITICAL - ping failed [host-trigger]" {
+		t.Fatalf("expected host trigger annotated output, got %q", s.hosts["web-01"].Output)
+	}
+}
+
+func TestScheduler_NotificationWaysRouting(t *testing.T) {
+	// 2026-07-01 is Wednesday.
+	wedWork := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)
+	wedNight := time.Date(2026, 7, 1, 22, 0, 0, 0, time.UTC)
+
+	clk := clock.NewFake(wedWork)
+	s := New(Options{Name: "sched-nw", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	s.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash: "h-nw",
+		Active:     true,
+		Slice: &domain.RealmConfigSlice{
+			Realm: "All",
+			TimePeriods: []domain.TimePeriod{
+				{
+					Name: "24x7",
+					Weekdays: map[time.Weekday][]domain.TimeRange{
+						time.Wednesday: {{StartMin: 0, EndMin: 1440}},
+					},
+				},
+				{
+					Name: "workhours",
+					Weekdays: map[time.Weekday][]domain.TimeRange{
+						time.Wednesday: {{StartMin: 9 * 60, EndMin: 18 * 60}},
+					},
+				},
+			},
+			Commands: []domain.Command{
+				{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"},
+				{Name: "notify-email", CommandLine: "builtin://notify_log email $CONTACTNAME$"},
+				{Name: "notify-pager", CommandLine: "builtin://notify_log pager $CONTACTNAME$"},
+				{Name: "notify-direct", CommandLine: "builtin://notify_log direct $CONTACTNAME$"},
+			},
+			NotificationWays: []domain.NotificationWay{
+				{
+					Name:                        "email-workhours",
+					HostNotificationPeriod:      "workhours",
+					ServiceNotificationPeriod:   "workhours",
+					HostNotificationOptions:     []string{"d", "u", "r"},
+					ServiceNotificationOptions:  []string{"w", "c", "u", "r"},
+					HostNotificationCommands:    []string{"notify-email"},
+					ServiceNotificationCommands: []string{"notify-email"},
+					MinBusinessImpact:           domain.ImpactLow,
+				},
+				{
+					Name:                        "pager-critical-24x7",
+					HostNotificationPeriod:      "24x7",
+					ServiceNotificationPeriod:   "24x7",
+					HostNotificationOptions:     []string{"d", "r"},
+					ServiceNotificationOptions:  []string{"c", "r"},
+					HostNotificationCommands:    []string{"notify-pager"},
+					ServiceNotificationCommands: []string{"notify-pager"},
+					MinBusinessImpact:           domain.ImpactHigh,
+				},
+			},
+			Contacts: []domain.Contact{
+				{
+					Name:                        "oncall-sre",
+					Email:                       "sre@local",
+					HostNotificationsEnabled:    true,
+					ServiceNotificationsEnabled: true,
+					NotificationWays:            []string{"email-workhours", "pager-critical-24x7"},
+				},
+				{
+					Name:                        "fallback-ops",
+					Email:                       "ops@local",
+					HostNotificationsEnabled:    true,
+					ServiceNotificationsEnabled: true,
+					HostNotificationCommands:    []string{"notify-direct"},
+					ServiceNotificationCommands: []string{"notify-direct"},
+				},
+			},
+			Hosts: []domain.Host{
+				{
+					Name: "web-01", Address: "10.0.0.1", CheckCommand: "chk",
+					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+					NotificationsEnabled: true, NotificationPeriod: "24x7", NotificationOptions: []string{"d", "u", "r"},
+					Contacts: []string{"oncall-sre"}, BusinessImpact: domain.ImpactCritical, Realm: "All",
+				},
+			},
+			Services: []domain.Service{
+				{
+					HostName: "web-01", Description: "LowBI", CheckCommand: "chk",
+					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+					NotificationsEnabled: true, NotificationPeriod: "24x7", NotificationOptions: []string{"w", "c", "u", "r"},
+					Contacts: []string{"oncall-sre", "fallback-ops"}, BusinessImpact: domain.ImpactMedium, Realm: "All",
+				},
+				{
+					HostName: "web-01", Description: "HighBI", CheckCommand: "chk",
+					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+					NotificationsEnabled: true, NotificationPeriod: "24x7", NotificationOptions: []string{"w", "c", "u", "r"},
+					Contacts: []string{"oncall-sre"}, BusinessImpact: domain.ImpactHigh, Realm: "All",
+				},
+			},
+		},
+	})
+
+	// 1. Workhours, LowBI WARNING (BI=2): oncall-sre matches email-workhours ONLY; fallback-ops uses direct command.
+	s.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "LowBI",
+		ExitCode: 1, Output: "WARN", CheckTime: clk.Now(),
+	}})
+	acts := s.LeaseActions("react-1", 10)
+	if len(acts) != 2 {
+		t.Fatalf("expected 2 notifications (email-workhours + fallback-direct), got %+v", acts)
+	}
+	gotByContact := map[string][]string{}
+	for _, a := range acts {
+		gotByContact[a.ContactName] = append(gotByContact[a.ContactName], a.CommandName)
+	}
+	if strings.Join(gotByContact["oncall-sre"], ",") != "notify-email" ||
+		strings.Join(gotByContact["fallback-ops"], ",") != "notify-direct" {
+		t.Fatalf("unexpected workhours notification commands: %+v", gotByContact)
+	}
+
+	// 2. Non-workhours, HighBI WARNING (BI=4): pager-critical-24x7 only allows c,r (not w) -> NO notification!
+	clk.Set(wedNight)
+	s.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HighBI",
+		ExitCode: 1, Output: "WARN at night", CheckTime: clk.Now(),
+	}})
+	if acts := s.LeaseActions("react-1", 10); len(acts) != 0 {
+		t.Fatalf("expected 0 notifications for WARNING at night, got %+v", acts)
+	}
+
+	// 3. Non-workhours, HighBI CRITICAL (BI=4): pager-critical-24x7 matches -> notify-pager!
+	clk.Advance(time.Minute)
+	s.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HighBI",
+		ExitCode: 2, Output: "CRIT at night", CheckTime: clk.Now(),
+	}})
+	acts = s.LeaseActions("react-1", 10)
+	if len(acts) != 1 || acts[0].ContactName != "oncall-sre" || acts[0].CommandName != "notify-pager" {
+		t.Fatalf("expected notify-pager for CRITICAL HighBI at night, got %+v", acts)
+	}
+}
+
+func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
+	ctx := context.Background()
+	const tok = "cdt-secret"
+	now := time.Now().UTC().Truncate(time.Second)
+	clk := clock.NewFake(now)
+	s := New(Options{Name: "sched-cdt", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+
+	slice := &domain.RealmConfigSlice{
+		Realm: "All",
+		Commands: []domain.Command{
+			{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"},
+			{Name: "notify", CommandLine: "builtin://notify_log $CONTACTNAME$"},
+		},
+		Contacts: []domain.Contact{
+			{Name: "alice", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}, ServiceNotificationCommands: []string{"notify"}},
+			{Name: "bob", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}, ServiceNotificationCommands: []string{"notify"}},
+		},
+		Hosts: []domain.Host{
+			{Name: "app-01", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
+		},
+		Services: []domain.Service{
+			{HostName: "app-01", Description: "API", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
+			{HostName: "app-01", Description: "DB", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
+		},
+	}
+	s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h-cdt", Active: true, Slice: slice})
+
+	// Schedule active contact downtime for alice.
+	dtStart := now.Add(-time.Minute)
+	dtEnd := now.Add(time.Hour)
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdScheduleContactDowntime, ContactName: "alice",
+		Author: "admin", Comment: "vacation", TargetID: "cdt-1",
+		StartTime: &dtStart, EndTime: &dtEnd,
+	}); err != nil {
+		t.Fatalf("schedule contact downtime: %v", err)
+	}
+
+	// Trigger API CRITICAL -> alice suppressed, bob notified!
+	s.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectService, HostName: "app-01", ServiceDesc: "API",
+		ExitCode: 2, Output: "CRIT", CheckTime: clk.Now(),
+	}})
+	acts := s.LeaseActions("react-1", 10)
+	if len(acts) != 1 || acts[0].ContactName != "bob" {
+		t.Fatalf("expected only bob notified while alice in contact downtime, got %+v", acts)
+	}
+
+	// Verify BrokContactDowntime was emitted.
+	batch := s.FetchBroks(0, 100)
+	var sawCDTBrok bool
+	for _, b := range batch.Broks {
+		if b.Type == domain.BrokContactDowntime && strings.Contains(string(b.Payload), `"id":"cdt-1"`) {
+			sawCDTBrok = true
+		}
+	}
+	if !sawCDTBrok {
+		t.Fatal("expected BrokContactDowntime to be emitted")
+	}
+
+	// Cancel alice's contact downtime -> DB CRITICAL notifies BOTH alice and bob.
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdCancelContactDowntime, TargetID: "cdt-1",
+	}); err != nil {
+		t.Fatalf("cancel contact downtime: %v", err)
+	}
+	s.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectService, HostName: "app-01", ServiceDesc: "DB",
+		ExitCode: 2, Output: "CRIT", CheckTime: clk.Now(),
+	}})
+	acts = s.LeaseActions("react-1", 10)
+	if len(acts) != 2 {
+		t.Fatalf("expected both alice and bob notified after contact downtime cancelled, got %+v", acts)
+	}
+
+	// Test future contact downtime window activation & expiration in tick().
+	futStart := clk.Now().Add(10 * time.Minute)
+	futEnd := clk.Now().Add(20 * time.Minute)
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdScheduleContactDowntime, ContactName: "bob",
+		Author: "admin", Comment: "planned off-shift", TargetID: "cdt-future",
+		StartTime: &futStart, EndTime: &futEnd,
+	}); err != nil {
+		t.Fatalf("schedule future contact downtime: %v", err)
+	}
+	if s.contactDowntimes["cdt-future"].Active {
+		t.Fatal("expected future contact downtime initially inactive")
+	}
+	clk.Set(futStart.Add(time.Minute))
+	s.tick()
+	if !s.contactDowntimes["cdt-future"].Active {
+		t.Fatal("expected future contact downtime active after tick inside window")
+	}
+	clk.Set(futEnd.Add(time.Minute))
+	s.tick()
+	if s.contactDowntimes["cdt-future"].Active {
+		t.Fatal("expected future contact downtime inactive after tick past end")
+	}
+
+	// Test retention hydration of ContactDowntimes via Broker.
+	st := memory.New()
+	_ = st.UpsertContactDowntime(ctx, domain.ContactDowntime{
+		ID: "cdt-hyd-1", ContactName: "alice", Author: "ops", Comment: "hydrated vacation",
+		StartTime: now.Add(-5 * time.Minute), EndTime: now.Add(2 * time.Hour), Active: true, CreatedAt: now.Add(-5 * time.Minute),
+	})
+	brk := broker.New(broker.Options{Name: "broker-cdt", Token: tok, Store: st, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	hydSched := New(Options{Name: "sched-cdt-hyd", Token: tok, Clock: clock.NewFake(now), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	hydSched.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash: "h-cdt-hyd",
+		Active:     true,
+		Slice:      slice,
+		Peers:      rpc.PeerDirectory{BrokerURL: brkSrv.URL},
+	})
+	if _, ok := hydSched.contactDowntimes["cdt-hyd-1"]; !ok {
+		t.Fatalf("expected cdt-hyd-1 hydrated from broker retention")
+	}
+	hydBatch := hydSched.FetchBroks(0, 10)
+	var initSync domain.InitialSyncPayload
+	if len(hydBatch.Broks) == 0 || json.Unmarshal(hydBatch.Broks[0].Payload, &initSync) != nil {
+		t.Fatalf("failed to decode initial_sync brok: %+v", hydBatch.Broks)
+	}
+	if len(initSync.ContactDowntimes) != 1 || initSync.ContactDowntimes[0].ID != "cdt-hyd-1" {
+		t.Fatalf("expected InitialSyncPayload.ContactDowntimes to include cdt-hyd-1, got %+v", initSync.ContactDowntimes)
+	}
+	// Verify hydrated contact downtime immediately suppresses notifications to alice.
+	hydSched.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectHost, HostName: "app-01",
+		ExitCode: 2, Output: "DOWN", CheckTime: now,
+	}})
+	acts = hydSched.LeaseActions("react-1", 10)
+	if len(acts) != 1 || acts[0].ContactName != "bob" {
+		t.Fatalf("expected hydrated contact downtime to suppress alice, got %+v", acts)
+	}
+}

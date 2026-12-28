@@ -5,12 +5,17 @@ package broker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -21,17 +26,20 @@ import (
 
 // Options configures a Broker daemon.
 type Options struct {
-	Name       string
-	Realm      string
-	Address    string
-	Port       int
-	Token      string
-	TLS        rpc.TLSConfig
-	Version    string
-	ArbiterURL string
-	Store      store.Store
-	Clock      clock.Clock
-	Logger     *slog.Logger
+	Name              string
+	Realm             string
+	Address           string
+	Port              int
+	Token             string
+	TLS               rpc.TLSConfig
+	Version           string
+	ArbiterURL        string
+	ArbiterURLs       []string
+	RetentionPolicy   store.RetentionPolicy
+	RetentionInterval time.Duration
+	Store             store.Store
+	Clock             clock.Clock
+	Logger            *slog.Logger
 }
 
 // StreamEvent is pushed to SSE subscribers in real time.
@@ -42,21 +50,30 @@ type StreamEvent struct {
 	Data      json.RawMessage `json:"data"`
 }
 
+type busEventEnvelope struct {
+	Origin string      `json:"origin"`
+	Event  StreamEvent `json:"event"`
+}
+
 // Daemon implements the Shinken Broker role: consumes Broks from all active
 // Schedulers, persists them into PostgreSQL, tracks topology from Arbiter,
-// fans out live events over SSE, and routes operator commands back to Schedulers.
+// fans out live events over SSE (including multi-Broker EventBus sync), and
+// routes operator commands back to Schedulers.
 type Daemon struct {
-	opts      Options
-	clk       clock.Clock
-	logger    *slog.Logger
-	store     store.Store
-	client    *rpc.Client
-	startedAt time.Time
+	opts            Options
+	instanceID      string
+	retentionPolicy store.RetentionPolicy
+	clk             clock.Clock
+	logger          *slog.Logger
+	store           store.Store
+	client          *rpc.Client
+	startedAt       time.Time
 
 	mu          sync.RWMutex
 	active      bool
 	configHash  string
 	arbiterURL  string
+	arbiterURLs []string
 	schedulers  []rpc.PeerEndpoint
 	receivers   []rpc.PeerEndpoint
 	hostRoutes  map[string]string
@@ -83,6 +100,13 @@ func New(opts Options) *Daemon {
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
 	}
+	if opts.RetentionInterval == 0 {
+		opts.RetentionInterval = time.Hour
+	}
+	retPolicy := opts.RetentionPolicy
+	if retPolicy == (store.RetentionPolicy{}) {
+		retPolicy = store.DefaultRetentionPolicy()
+	}
 	logger := opts.Logger.With("daemon", opts.Name, "role", "broker")
 	client := rpc.NewClient(opts.Token, 10*time.Second)
 	if opts.TLS.Enabled() {
@@ -92,17 +116,27 @@ func New(opts Options) *Daemon {
 			client = c
 		}
 	}
+
+	arbURLs := mergeArbiterURLs(nil, opts.ArbiterURL, opts.ArbiterURLs...)
+	primaryArb := strings.TrimRight(strings.TrimSpace(opts.ArbiterURL), "/")
+	if primaryArb == "" && len(arbURLs) > 0 {
+		primaryArb = arbURLs[0]
+	}
+
 	return &Daemon{
-		opts:        opts,
-		clk:         opts.Clock,
-		logger:      logger,
-		store:       opts.Store,
-		client:      client,
-		startedAt:   opts.Clock.Now(),
-		arbiterURL:  opts.ArbiterURL,
-		hostRoutes:  make(map[string]string),
-		lastSeq:     make(map[string]uint64),
-		subscribers: make(map[chan StreamEvent]struct{}),
+		opts:            opts,
+		instanceID:      uuid.NewString(),
+		retentionPolicy: retPolicy,
+		clk:             opts.Clock,
+		logger:          logger,
+		store:           opts.Store,
+		client:          client,
+		startedAt:       opts.Clock.Now(),
+		arbiterURL:      primaryArb,
+		arbiterURLs:     arbURLs,
+		hostRoutes:      make(map[string]string),
+		lastSeq:         make(map[string]uint64),
+		subscribers:     make(map[chan StreamEvent]struct{}),
 	}
 }
 
@@ -132,7 +166,7 @@ func (d *Daemon) Subscribe() (<-chan StreamEvent, func()) {
 	}
 }
 
-func (d *Daemon) publish(ev StreamEvent) {
+func (d *Daemon) fanoutLocal(ev StreamEvent) {
 	d.subMu.RLock()
 	defer d.subMu.RUnlock()
 	for ch := range d.subscribers {
@@ -144,21 +178,95 @@ func (d *Daemon) publish(ev StreamEvent) {
 	}
 }
 
-// Run polls broks from Schedulers and topology from Arbiter until ctx is cancelled.
+func (d *Daemon) publish(ctx context.Context, ev StreamEvent) {
+	d.fanoutLocal(ev)
+	if d.store == nil {
+		return
+	}
+	raw, err := json.Marshal(busEventEnvelope{
+		Origin: d.instanceID,
+		Event:  ev,
+	})
+	if err != nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := d.store.PublishEvent(ctx, raw); err != nil && ctx.Err() == nil {
+		d.logger.Debug("event bus publish skipped", "type", ev.Type, "err", err)
+	}
+}
+
+// Run polls broks from Schedulers, syncs multi-Broker SSE events via EventBus,
+// polls topology from Arbiter, and runs periodic retention maintenance until ctx cancels.
 func (d *Daemon) Run(ctx context.Context) error {
+	var wg sync.WaitGroup
+	if d.store != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.runEventBusSubscriber(ctx)
+		}()
+	}
+
 	brokTicker := time.NewTicker(300 * time.Millisecond)
 	topoTicker := time.NewTicker(2 * time.Second)
 	defer brokTicker.Stop()
 	defer topoTicker.Stop()
 
+	var retCh <-chan time.Time
+	if d.store != nil && d.opts.RetentionInterval > 0 {
+		retTicker := time.NewTicker(d.opts.RetentionInterval)
+		defer retTicker.Stop()
+		retCh = retTicker.C
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
+			wg.Wait()
 			return nil
 		case <-brokTicker.C:
 			d.pollBroks(ctx)
 		case <-topoTicker.C:
 			d.pollTopology(ctx)
+		case <-retCh:
+			if stats, err := d.store.RunRetentionMaintenance(ctx, d.retentionPolicy); err != nil {
+				if ctx.Err() == nil {
+					d.logger.Warn("retention maintenance failed", "err", err)
+				}
+			} else {
+				d.logger.Info("retention maintenance completed",
+					"rolled_up", stats.RolledUpLastRun,
+					"pruned", stats.PrunedLastRun,
+					"perfdata_rows", stats.PerfdataRows,
+				)
+			}
+		}
+	}
+}
+
+func (d *Daemon) runEventBusSubscriber(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := d.store.SubscribeEvents(ctx, func(payload []byte) {
+			var env busEventEnvelope
+			if unmarshalErr := json.Unmarshal(payload, &env); unmarshalErr != nil {
+				return
+			}
+			if env.Origin == "" || env.Origin == d.instanceID {
+				return
+			}
+			d.fanoutLocal(env.Event)
+		})
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		d.logger.Warn("event bus subscription interrupted; retrying", "err", err)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Second):
 		}
 	}
 }
@@ -205,7 +313,7 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 			if b.Seq > maxSeq {
 				maxSeq = b.Seq
 			}
-			d.publish(StreamEvent{
+			d.publish(ctx, StreamEvent{
 				Type:      string(b.Type),
 				Source:    b.Source,
 				Timestamp: b.Timestamp,
@@ -229,14 +337,19 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 }
 
 func (d *Daemon) pollTopology(ctx context.Context) {
-	d.mu.RLock()
-	arbURL := d.arbiterURL
-	saved := d.savedConfig
-	d.mu.RUnlock()
-	if arbURL == "" {
+	if len(d.arbiterCandidates()) == 0 {
 		return
 	}
-	topo, err := d.client.GetTopology(ctx, arbURL)
+	d.mu.RLock()
+	saved := d.savedConfig
+	d.mu.RUnlock()
+
+	var topo rpc.TopologySnapshot
+	err := d.withArbiter(ctx, func(arbURL string) error {
+		var callErr error
+		topo, callErr = d.client.GetTopology(ctx, arbURL)
+		return callErr
+	})
 	if err != nil {
 		if ctx.Err() == nil {
 			d.errors.Add(1)
@@ -276,6 +389,38 @@ func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) er
 	return d.client.SendCommand(ctx, url, cmd)
 }
 
+// SendGlobalCommand broadcasts a cluster-wide command (such as contact downtimes)
+// to every active Scheduler so all realms enforce the change consistently.
+func (d *Daemon) SendGlobalCommand(ctx context.Context, cmd domain.ExternalCommand) error {
+	if cmd.Kind == domain.CmdScheduleContactDowntime && strings.TrimSpace(cmd.TargetID) == "" {
+		cmd.TargetID = uuid.NewString()
+	}
+	d.mu.RLock()
+	seen := make(map[string]bool)
+	var urls []string
+	for _, s := range d.schedulers {
+		if !s.Active {
+			continue
+		}
+		u := s.BaseURL()
+		if u != "" && !seen[u] {
+			seen[u] = true
+			urls = append(urls, u)
+		}
+	}
+	d.mu.RUnlock()
+	if len(urls) == 0 {
+		return fmt.Errorf("no active scheduler available")
+	}
+	var errs []error
+	for _, u := range urls {
+		if err := d.client.SendCommand(ctx, u, cmd); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // SubmitPassive routes a passive check via a Receiver if available, else directly to Scheduler.
 func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest) error {
 	d.mu.RLock()
@@ -295,11 +440,13 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 
 // GetTopology fetches live cluster topology from Arbiter (falling back to Store).
 func (d *Daemon) GetTopology(ctx context.Context) (rpc.TopologySnapshot, error) {
-	d.mu.RLock()
-	arbURL := d.arbiterURL
-	d.mu.RUnlock()
-	if arbURL != "" {
-		if topo, err := d.client.GetTopology(ctx, arbURL); err == nil {
+	if len(d.arbiterCandidates()) > 0 {
+		var topo rpc.TopologySnapshot
+		if err := d.withArbiter(ctx, func(arbURL string) error {
+			var callErr error
+			topo, callErr = d.client.GetTopology(ctx, arbURL)
+			return callErr
+		}); err == nil {
 			return topo, nil
 		}
 	}
@@ -318,16 +465,15 @@ func (d *Daemon) GetTopology(ctx context.Context) (rpc.TopologySnapshot, error) 
 
 // GetEdges fetches compiled dependency edges from Arbiter.
 func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
-	d.mu.RLock()
-	arbURL := d.arbiterURL
-	d.mu.RUnlock()
-	if arbURL == "" {
+	if len(d.arbiterCandidates()) == 0 {
 		return nil, nil
 	}
 	var body struct {
 		Edges []graph.Edge `json:"edges"`
 	}
-	if err := d.client.GetJSON(ctx, arbURL+"/rpc/impact-graph", &body); err != nil {
+	if err := d.withArbiter(ctx, func(arbURL string) error {
+		return d.client.GetJSON(ctx, arbURL+"/rpc/impact-graph", &body)
+	}); err != nil {
 		return nil, err
 	}
 	return body.Edges, nil
@@ -335,14 +481,13 @@ func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 
 // GetConfigObjects fetches compiled objects from Arbiter for the Config Browser UI.
 func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
-	d.mu.RLock()
-	arbURL := d.arbiterURL
-	d.mu.RUnlock()
-	if arbURL == "" {
+	if len(d.arbiterCandidates()) == 0 {
 		return map[string]any{}, nil
 	}
 	var body map[string]any
-	if err := d.client.GetJSON(ctx, arbURL+"/rpc/config-objects", &body); err != nil {
+	if err := d.withArbiter(ctx, func(arbURL string) error {
+		return d.client.GetJSON(ctx, arbURL+"/rpc/config-objects", &body)
+	}); err != nil {
 		return nil, err
 	}
 	return body, nil
@@ -350,30 +495,166 @@ func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
 
 // GetDiscoveryRules fetches compiled discovery rules from Arbiter.
 func (d *Daemon) GetDiscoveryRules(ctx context.Context) ([]domain.DiscoveryRule, error) {
-	d.mu.RLock()
-	arbURL := d.arbiterURL
-	d.mu.RUnlock()
-	if arbURL == "" {
+	if len(d.arbiterCandidates()) == 0 {
 		return nil, nil
 	}
 	var body struct {
 		Rules []domain.DiscoveryRule `json:"rules"`
 	}
-	if err := d.client.GetJSON(ctx, arbURL+"/rpc/discovery-rules", &body); err != nil {
+	if err := d.withArbiter(ctx, func(arbURL string) error {
+		return d.client.GetJSON(ctx, arbURL+"/rpc/discovery-rules", &body)
+	}); err != nil {
 		return nil, err
 	}
 	return body.Rules, nil
 }
 
-// TriggerReload instructs the Arbiter to hot-reload configuration.
+// TriggerReload instructs the active Arbiter to hot-reload configuration.
 func (d *Daemon) TriggerReload(ctx context.Context) (rpc.ReloadResponse, error) {
-	d.mu.RLock()
-	arbURL := d.arbiterURL
-	d.mu.RUnlock()
-	if arbURL == "" {
+	if len(d.arbiterCandidates()) == 0 {
 		return rpc.ReloadResponse{OK: false, Message: "arbiter URL not configured"}, fmt.Errorf("arbiter URL not configured")
 	}
-	return d.client.TriggerReload(ctx, arbURL)
+	var resp rpc.ReloadResponse
+	err := d.withArbiter(ctx, func(arbURL string) error {
+		var callErr error
+		resp, callErr = d.client.TriggerReload(ctx, arbURL)
+		return callErr
+	})
+	return resp, err
+}
+
+// ListConfigFiles lists editable .cfg files managed by the active Arbiter.
+func (d *Daemon) ListConfigFiles(ctx context.Context) ([]domain.ConfigFileEntry, error) {
+	if len(d.arbiterCandidates()) == 0 {
+		return nil, fmt.Errorf("arbiter URL not configured")
+	}
+	var body rpc.ConfigFilesResponse
+	if err := d.withArbiter(ctx, func(arbURL string) error {
+		return d.client.GetJSON(ctx, arbURL+"/rpc/files", &body)
+	}); err != nil {
+		return nil, err
+	}
+	return body.Files, nil
+}
+
+// GetConfigFile retrieves a single editable .cfg file from the active Arbiter.
+func (d *Daemon) GetConfigFile(ctx context.Context, relPath string) (*domain.ConfigFileEntry, error) {
+	if len(d.arbiterCandidates()) == 0 {
+		return nil, fmt.Errorf("arbiter URL not configured")
+	}
+	var entry domain.ConfigFileEntry
+	if err := d.withArbiter(ctx, func(arbURL string) error {
+		target := arbURL + "/rpc/files?path=" + url.QueryEscape(relPath)
+		return d.client.GetJSON(ctx, target, &entry)
+	}); err != nil {
+		return nil, err
+	}
+	return &entry, nil
+}
+
+// SaveConfigFile validates and atomically writes a .cfg file on the active Arbiter.
+func (d *Daemon) SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error) {
+	if len(d.arbiterCandidates()) == 0 {
+		return rpc.SaveConfigFileResponse{OK: false, Path: req.Path, Message: "arbiter URL not configured"}, fmt.Errorf("arbiter URL not configured")
+	}
+	var resp rpc.SaveConfigFileResponse
+	err := d.withArbiter(ctx, func(arbURL string) error {
+		return d.client.PutJSON(ctx, arbURL+"/rpc/files", req, &resp)
+	})
+	return resp, err
+}
+
+// DeleteConfigFile removes a .cfg file on the active Arbiter after staging validation.
+func (d *Daemon) DeleteConfigFile(ctx context.Context, relPath string) error {
+	if len(d.arbiterCandidates()) == 0 {
+		return fmt.Errorf("arbiter URL not configured")
+	}
+	return d.withArbiter(ctx, func(arbURL string) error {
+		target := arbURL + "/rpc/files?path=" + url.QueryEscape(relPath)
+		return d.client.DeleteJSON(ctx, target, nil)
+	})
+}
+
+func (d *Daemon) arbiterCandidates() []string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return mergeArbiterURLs(nil, d.arbiterURL, d.arbiterURLs...)
+}
+
+func (d *Daemon) activeArbiterURL(ctx context.Context) (string, error) {
+	candidates := d.arbiterCandidates()
+	if len(candidates) == 0 {
+		return "", fmt.Errorf("arbiter URL not configured")
+	}
+
+	var firstHealthy string
+	var lastErr error
+	for _, u := range candidates {
+		resp, err := d.client.Ping(ctx, u)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.Info.Active {
+			d.mu.Lock()
+			d.arbiterURL = u
+			d.mu.Unlock()
+			return u, nil
+		}
+		if firstHealthy == "" {
+			firstHealthy = u
+		}
+	}
+	if firstHealthy != "" {
+		d.mu.Lock()
+		d.arbiterURL = firstHealthy
+		d.mu.Unlock()
+		return firstHealthy, nil
+	}
+	return "", lastErr
+}
+
+func (d *Daemon) withArbiter(ctx context.Context, fn func(arbURL string) error) error {
+	if arbURL, err := d.activeArbiterURL(ctx); err == nil {
+		return fn(arbURL)
+	}
+	candidates := d.arbiterCandidates()
+	if len(candidates) == 0 {
+		return fmt.Errorf("arbiter URL not configured")
+	}
+	var lastErr error
+	for _, u := range candidates {
+		err := fn(u)
+		if err == nil {
+			d.mu.Lock()
+			d.arbiterURL = u
+			d.mu.Unlock()
+			return nil
+		}
+		lastErr = err
+	}
+	return lastErr
+}
+
+func mergeArbiterURLs(existing []string, primary string, extras ...string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(raw string) {
+		u := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if u == "" || seen[u] {
+			return
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	add(primary)
+	for _, u := range existing {
+		add(u)
+	}
+	for _, u := range extras {
+		add(u)
+	}
+	return out
 }
 
 func (d *Daemon) schedulerForHost(hostName string) (string, error) {
@@ -429,7 +710,15 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	d.schedulers = req.Peers.Schedulers
 	d.receivers = req.Peers.Receivers
 	if req.Peers.ArbiterURL != "" {
-		d.arbiterURL = req.Peers.ArbiterURL
+		d.arbiterURL = strings.TrimRight(strings.TrimSpace(req.Peers.ArbiterURL), "/")
+		d.arbiterURLs = mergeArbiterURLs(d.arbiterURLs, d.arbiterURL)
+	}
+	if len(req.Peers.Arbiters) > 0 {
+		var peerArbs []string
+		for _, a := range req.Peers.Arbiters {
+			peerArbs = append(peerArbs, a.BaseURL())
+		}
+		d.arbiterURLs = mergeArbiterURLs(d.arbiterURLs, d.arbiterURL, peerArbs...)
 	}
 	if req.Peers.HostRoutes != nil {
 		d.hostRoutes = req.Peers.HostRoutes

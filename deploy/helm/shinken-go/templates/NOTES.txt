@@ -1,0 +1,42 @@
+Shinken-Go distributed monitoring platform has been deployed!
+
+Release:   {{ .Release.Name }}
+Namespace: {{ .Release.Namespace }}
+Chart:     {{ .Chart.Name }}-{{ .Chart.Version }} (app {{ .Chart.AppVersion }})
+
+1. Access the Shinken-Go Web UI & REST API:
+{{- if .Values.ingress.enabled }}
+{{- range $host := .Values.ingress.hosts }}
+  {{- range .paths }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ $host.host }}{{ .path }}
+  {{- end }}
+{{- end }}
+{{- else }}
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "shinken-go.fullname" . }}-web 8085:{{ .Values.web.service.port }}
+  Then open: http://127.0.0.1:8085
+{{- end }}
+
+2. Initial Admin Account:
+  Username: {{ .Values.security.adminUser }}
+  (Password is stored in Secret "{{ include "shinken-go.secretName" . }}", key "admin-password")
+{{- if .Values.oidc.enabled }}
+
+3. OIDC / OAuth2 SSO:
+  Enabled ({{ .Values.oidc.displayName }}) — Issuer: {{ .Values.oidc.issuerURL }}
+  Callback URL: {{ .Values.oidc.redirectURL }}
+{{- end }}
+
+4. Internal Cluster Endpoints:
+  - Broker HTTP API:      {{ include "shinken-go.fullname" . }}-broker:{{ .Values.broker.apiPort }}
+{{- if .Values.broker.livestatus.enabled }}
+  - Broker TCP Livestatus: {{ include "shinken-go.fullname" . }}-broker:{{ .Values.broker.livestatus.port }}
+{{- end }}
+  - Receiver HTTP Passive: {{ include "shinken-go.fullname" . }}-receiver:{{ .Values.receiver.port }}
+{{- if .Values.receiver.nsca.enabled }}
+  - Receiver NSCA v3 TCP:  {{ include "shinken-go.fullname" . }}-receiver:{{ .Values.receiver.nsca.port }}
+{{- end }}
+  - Inter-Daemon RPC TLS:  {{ if .Values.rpcTLS.enabled }}mTLS enabled (Secret "{{ .Values.rpcTLS.secretName }}"){{ else }}disabled (enable rpcTLS.enabled for production mTLS){{ end }}
+
+5. Security Reminder:
+  Before exposing this deployment in production, replace default passwords in
+  values.yaml (or supply security.existingSecret) and enable rpcTLS + Ingress TLS.

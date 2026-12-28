@@ -1,0 +1,936 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package api
+
+import (
+	"context"
+	"crypto"
+	"crypto/ecdh"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"math/big"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+const (
+	defaultOIDCScopes       = "openid profile email groups"
+	defaultOIDCDisplayName  = "SSO"
+	defaultOIDCRole         = "viewer"
+	defaultOIDCLoginURL     = "/api/v1/auth/oidc/login"
+	defaultOIDCStateTTL     = 10 * time.Minute
+	defaultOIDCDiscoveryTTL = 15 * time.Minute
+	defaultOIDCJWKSTTL      = 15 * time.Minute
+	defaultOIDCMaxStates    = 4096
+	oidcPasswordPlaceholder = "!oidc-managed"
+)
+
+// OIDCConfig configures OpenID Connect / OAuth2 single sign-on.
+type OIDCConfig struct {
+	IssuerURL      string
+	ClientID       string
+	ClientSecret   string
+	RedirectURL    string
+	Scopes         string
+	AdminGroups    []string
+	OperatorGroups []string
+	DefaultRole    string
+	DisplayName    string
+}
+
+// Enabled reports whether the minimum required OIDC configuration is present.
+func (c OIDCConfig) Enabled() bool {
+	return strings.TrimSpace(c.IssuerURL) != "" &&
+		strings.TrimSpace(c.ClientID) != "" &&
+		strings.TrimSpace(c.RedirectURL) != ""
+}
+
+func (c OIDCConfig) normalized() OIDCConfig {
+	out := OIDCConfig{
+		IssuerURL:    strings.TrimRight(strings.TrimSpace(c.IssuerURL), "/"),
+		ClientID:     strings.TrimSpace(c.ClientID),
+		ClientSecret: strings.TrimSpace(c.ClientSecret),
+		RedirectURL:  strings.TrimSpace(c.RedirectURL),
+		Scopes:       strings.TrimSpace(c.Scopes),
+		DefaultRole:  strings.ToLower(strings.TrimSpace(c.DefaultRole)),
+		DisplayName:  strings.TrimSpace(c.DisplayName),
+	}
+	if out.Scopes == "" {
+		out.Scopes = defaultOIDCScopes
+	}
+	if !isValidRole(out.DefaultRole) {
+		out.DefaultRole = defaultOIDCRole
+	}
+	if out.DisplayName == "" {
+		out.DisplayName = defaultOIDCDisplayName
+	}
+	for _, g := range c.AdminGroups {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			out.AdminGroups = append(out.AdminGroups, trimmed)
+		}
+	}
+	for _, g := range c.OperatorGroups {
+		if trimmed := strings.TrimSpace(g); trimmed != "" {
+			out.OperatorGroups = append(out.OperatorGroups, trimmed)
+		}
+	}
+	return out
+}
+
+// OIDCConfigFromEnv builds an OIDCConfig from SHINKEN_OIDC_* environment variables.
+func OIDCConfigFromEnv() OIDCConfig {
+	splitCSV := func(raw string) []string {
+		var out []string
+		for _, part := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return OIDCConfig{
+		IssuerURL:      strings.TrimSpace(os.Getenv("SHINKEN_OIDC_ISSUER_URL")),
+		ClientID:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_ID")),
+		ClientSecret:   strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_SECRET")),
+		RedirectURL:    strings.TrimSpace(os.Getenv("SHINKEN_OIDC_REDIRECT_URL")),
+		Scopes:         strings.TrimSpace(os.Getenv("SHINKEN_OIDC_SCOPES")),
+		AdminGroups:    splitCSV(os.Getenv("SHINKEN_OIDC_ADMIN_GROUPS")),
+		OperatorGroups: splitCSV(os.Getenv("SHINKEN_OIDC_OPERATOR_GROUPS")),
+		DefaultRole:    strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DEFAULT_ROLE")),
+		DisplayName:    strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DISPLAY_NAME")),
+	}.normalized()
+}
+
+type oidcDiscoveryDoc struct {
+	Issuer                string `json:"issuer"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	UserInfoEndpoint      string `json:"userinfo_endpoint"`
+	JWKSURI               string `json:"jwks_uri"`
+}
+
+type oidcJWK struct {
+	Kty string `json:"kty"`
+	Use string `json:"use"`
+	Kid string `json:"kid"`
+	Alg string `json:"alg"`
+	N   string `json:"n"`
+	E   string `json:"e"`
+	Crv string `json:"crv"`
+	X   string `json:"x"`
+	Y   string `json:"y"`
+}
+
+type oidcJWKS struct {
+	Keys []oidcJWK `json:"keys"`
+}
+
+type oidcTokenResponse struct {
+	AccessToken string `json:"access_token"`
+	TokenType   string `json:"token_type"`
+	IDToken     string `json:"id_token"`
+	ExpiresIn   int64  `json:"expires_in"`
+	Error       string `json:"error"`
+	ErrorDesc   string `json:"error_description"`
+}
+
+type oidcJWTHeader struct {
+	Alg string `json:"alg"`
+	Kid string `json:"kid"`
+	Typ string `json:"typ"`
+}
+
+type oidcStringList []string
+
+func (l *oidcStringList) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*l = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []string
+		if err := json.Unmarshal(data, &arr); err != nil {
+			return err
+		}
+		*l = arr
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(data, &single); err != nil {
+		return err
+	}
+	if single != "" {
+		*l = []string{single}
+	}
+	return nil
+}
+
+type oidcIDTokenClaims struct {
+	Iss               string         `json:"iss"`
+	Sub               string         `json:"sub"`
+	Aud               oidcStringList `json:"aud"`
+	Exp               int64          `json:"exp"`
+	Nbf               int64          `json:"nbf"`
+	Iat               int64          `json:"iat"`
+	Nonce             string         `json:"nonce"`
+	PreferredUsername string         `json:"preferred_username"`
+	Email             string         `json:"email"`
+	Name              string         `json:"name"`
+	GivenName         string         `json:"given_name"`
+	FamilyName        string         `json:"family_name"`
+	Groups            oidcStringList `json:"groups"`
+	Roles             oidcStringList `json:"roles"`
+}
+
+type oidcAuthState struct {
+	codeVerifier string
+	nonce        string
+	expiresAt    time.Time
+}
+
+// OIDCProvider implements an OpenID Connect Authorization Code + PKCE (S256) relying party
+// using only the Go standard library.
+type OIDCProvider struct {
+	cfg          OIDCConfig
+	store        store.Store
+	auth         *AuthManager
+	logger       *slog.Logger
+	httpClient   *http.Client
+	discoveryTTL time.Duration
+	jwksTTL      time.Duration
+	stateTTL     time.Duration
+	nowFn        func() time.Time
+
+	cacheMu      sync.RWMutex
+	discovery    *oidcDiscoveryDoc
+	discoveryExp time.Time
+	jwks         *oidcJWKS
+	jwksURI      string
+	jwksExp      time.Time
+
+	stateMu sync.Mutex
+	states  map[string]oidcAuthState
+}
+
+// NewOIDCProvider constructs an OIDCProvider wired to the Shinken-Go store and AuthManager.
+func NewOIDCProvider(cfg OIDCConfig, st store.Store, auth *AuthManager, logger *slog.Logger) *OIDCProvider {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &OIDCProvider{
+		cfg:          cfg.normalized(),
+		store:        st,
+		auth:         auth,
+		logger:       logger,
+		httpClient:   &http.Client{Timeout: 10 * time.Second},
+		discoveryTTL: defaultOIDCDiscoveryTTL,
+		jwksTTL:      defaultOIDCJWKSTTL,
+		stateTTL:     defaultOIDCStateTTL,
+		nowFn:        func() time.Time { return time.Now().UTC() },
+		states:       make(map[string]oidcAuthState),
+	}
+}
+
+// Enabled reports whether OIDC SSO is active on this provider.
+func (p *OIDCProvider) Enabled() bool {
+	return p != nil && p.cfg.Enabled()
+}
+
+// Config returns a copy of the normalized OIDC configuration.
+func (p *OIDCProvider) Config() OIDCConfig {
+	if p == nil {
+		return OIDCConfig{}.normalized()
+	}
+	return p.cfg
+}
+
+// HandleConfig exposes public OIDC configuration metadata for the login UI.
+func (p *OIDCProvider) HandleConfig(w http.ResponseWriter, _ *http.Request) {
+	enabled := p.Enabled()
+	displayName := defaultOIDCDisplayName
+	if p != nil && p.cfg.DisplayName != "" {
+		displayName = p.cfg.DisplayName
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enabled":       enabled,
+		"provider_name": displayName,
+		"login_url":     defaultOIDCLoginURL,
+	})
+}
+
+// HandleLogin initiates the OIDC Authorization Code + PKCE (S256) flow.
+func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
+	if !p.Enabled() {
+		writeProblem(w, http.StatusServiceUnavailable, "OIDC authentication is not configured")
+		return
+	}
+
+	doc, err := p.getDiscovery(r.Context())
+	if err != nil {
+		p.logger.Error("oidc discovery failed", "err", err)
+		writeProblem(w, http.StatusBadGateway, "failed to load OIDC discovery metadata")
+		return
+	}
+
+	state, err := randomURLToken(32)
+	if err != nil {
+		writeProblem(w, http.StatusInternalServerError, "failed to generate OIDC state")
+		return
+	}
+	codeVerifier, err := randomURLToken(32)
+	if err != nil {
+		writeProblem(w, http.StatusInternalServerError, "failed to generate PKCE verifier")
+		return
+	}
+	nonce, err := randomURLToken(16)
+	if err != nil {
+		writeProblem(w, http.StatusInternalServerError, "failed to generate OIDC nonce")
+		return
+	}
+
+	p.storeState(state, oidcAuthState{
+		codeVerifier: codeVerifier,
+		nonce:        nonce,
+		expiresAt:    p.nowFn().Add(p.stateTTL),
+	})
+
+	authURL, err := url.Parse(doc.AuthorizationEndpoint)
+	if err != nil {
+		writeProblem(w, http.StatusBadGateway, "invalid OIDC authorization endpoint")
+		return
+	}
+	q := authURL.Query()
+	q.Set("response_type", "code")
+	q.Set("client_id", p.cfg.ClientID)
+	q.Set("redirect_uri", p.cfg.RedirectURL)
+	q.Set("scope", p.cfg.Scopes)
+	q.Set("state", state)
+	q.Set("nonce", nonce)
+	q.Set("code_challenge", pkceS256Challenge(codeVerifier))
+	q.Set("code_challenge_method", "S256")
+	authURL.RawQuery = q.Encode()
+
+	http.Redirect(w, r, authURL.String(), http.StatusFound)
+}
+
+// HandleCallback validates state, exchanges the authorization code with PKCE, verifies the
+// ID token JWT, auto-provisions/updates the user, audits OIDC_LOGIN, and issues a session JWT.
+func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
+	if !p.Enabled() {
+		writeProblem(w, http.StatusServiceUnavailable, "OIDC authentication is not configured")
+		return
+	}
+	if p.store == nil || p.auth == nil {
+		writeProblem(w, http.StatusInternalServerError, "OIDC provider dependencies not initialized")
+		return
+	}
+
+	params := r.URL.Query()
+	if r.Method == http.MethodPost {
+		if err := r.ParseForm(); err == nil {
+			params = r.Form
+		}
+	}
+
+	if errCode := strings.TrimSpace(params.Get("error")); errCode != "" {
+		desc := strings.TrimSpace(params.Get("error_description"))
+		msg := fmt.Sprintf("OIDC provider error: %s", errCode)
+		if desc != "" {
+			msg = fmt.Sprintf("%s (%s)", msg, desc)
+		}
+		writeProblem(w, http.StatusUnauthorized, msg)
+		return
+	}
+
+	state := strings.TrimSpace(params.Get("state"))
+	code := strings.TrimSpace(params.Get("code"))
+	if state == "" || code == "" {
+		writeProblem(w, http.StatusBadRequest, "missing required OIDC state or code parameter")
+		return
+	}
+
+	stateEntry, ok := p.consumeState(state)
+	if !ok {
+		writeProblem(w, http.StatusBadRequest, "invalid or expired OIDC state")
+		return
+	}
+
+	doc, err := p.getDiscovery(r.Context())
+	if err != nil {
+		p.logger.Error("oidc discovery failed during callback", "err", err)
+		writeProblem(w, http.StatusBadGateway, "failed to load OIDC discovery metadata")
+		return
+	}
+
+	tokResp, err := p.exchangeCode(r.Context(), doc.TokenEndpoint, code, stateEntry.codeVerifier)
+	if err != nil {
+		p.logger.Warn("oidc code exchange failed", "err", err)
+		writeProblem(w, http.StatusUnauthorized, fmt.Sprintf("OIDC token exchange failed: %v", err))
+		return
+	}
+
+	claims, err := p.verifyIDToken(r.Context(), doc, tokResp.IDToken, stateEntry.nonce)
+	if err != nil {
+		p.logger.Warn("oidc id_token verification failed", "err", err)
+		writeProblem(w, http.StatusUnauthorized, fmt.Sprintf("invalid OIDC ID token: %v", err))
+		return
+	}
+
+	username := extractOIDCUsername(claims)
+	if username == "" {
+		writeProblem(w, http.StatusUnauthorized, "OIDC ID token missing user identifier")
+		return
+	}
+	displayName := extractOIDCDisplayName(claims, username)
+	groups := claims.Groups
+	if len(groups) == 0 && len(claims.Roles) > 0 {
+		groups = claims.Roles
+	}
+	role := p.mapGroupsToRole(groups)
+
+	user, err := p.provisionOrUpdateUser(r.Context(), username, displayName, role)
+	if err != nil {
+		p.logger.Error("oidc user provisioning failed", "username", username, "err", err)
+		writeProblem(w, http.StatusInternalServerError, "failed to provision OIDC user")
+		return
+	}
+
+	sessionToken, exp, err := p.auth.IssueToken(user)
+	if err != nil {
+		writeProblem(w, http.StatusInternalServerError, "failed to issue session token")
+		return
+	}
+
+	_ = p.store.AppendAudit(r.Context(), user.Username, "OIDC_LOGIN", user.Username, mustJSON(map[string]any{
+		"provider": p.cfg.DisplayName,
+		"role":     user.Role,
+		"groups":   nonNilSlice([]string(groups)),
+		"sub":      claims.Sub,
+	}))
+
+	if wantsJSONResponse(r) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"token":      sessionToken,
+			"expires_at": exp,
+			"user": map[string]any{
+				"id":           user.ID,
+				"username":     user.Username,
+				"role":         user.Role,
+				"display_name": user.DisplayName,
+			},
+		})
+		return
+	}
+
+	redirectTarget := "/login#oidc_token=" + url.QueryEscape(sessionToken)
+	http.Redirect(w, r, redirectTarget, http.StatusFound)
+}
+
+func (p *OIDCProvider) storeState(state string, entry oidcAuthState) {
+	now := p.nowFn()
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	for k, v := range p.states {
+		if !now.Before(v.expiresAt) {
+			delete(p.states, k)
+		}
+	}
+	if len(p.states) >= defaultOIDCMaxStates {
+		// Evict oldest expiring entry to bound memory under flood.
+		var oldestKey string
+		var oldestExp time.Time
+		for k, v := range p.states {
+			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(p.states, oldestKey)
+		}
+	}
+	p.states[state] = entry
+}
+
+func (p *OIDCProvider) consumeState(state string) (oidcAuthState, bool) {
+	now := p.nowFn()
+	p.stateMu.Lock()
+	defer p.stateMu.Unlock()
+	for k, v := range p.states {
+		if !now.Before(v.expiresAt) {
+			delete(p.states, k)
+		}
+	}
+	entry, ok := p.states[state]
+	if !ok {
+		return oidcAuthState{}, false
+	}
+	delete(p.states, state)
+	if !now.Before(entry.expiresAt) {
+		return oidcAuthState{}, false
+	}
+	return entry, true
+}
+
+func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, error) {
+	now := p.nowFn()
+	p.cacheMu.RLock()
+	if p.discovery != nil && now.Before(p.discoveryExp) {
+		doc := *p.discovery
+		p.cacheMu.RUnlock()
+		return &doc, nil
+	}
+	p.cacheMu.RUnlock()
+
+	discoveryURL := strings.TrimRight(p.cfg.IssuerURL, "/") + "/.well-known/openid-configuration"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discoveryURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build discovery request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch discovery: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("discovery returned HTTP %d", resp.StatusCode)
+	}
+
+	var doc oidcDiscoveryDoc
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
+		return nil, fmt.Errorf("decode discovery document: %w", err)
+	}
+	if doc.Issuer == "" || doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" {
+		return nil, errors.New("discovery document missing required endpoints")
+	}
+
+	p.cacheMu.Lock()
+	p.discovery = &doc
+	p.discoveryExp = now.Add(p.discoveryTTL)
+	p.cacheMu.Unlock()
+
+	cp := doc
+	return &cp, nil
+}
+
+func (p *OIDCProvider) getJWKS(ctx context.Context, jwksURI string, forceRefresh bool) (*oidcJWKS, error) {
+	if strings.TrimSpace(jwksURI) == "" {
+		return nil, errors.New("OIDC discovery document missing jwks_uri")
+	}
+	now := p.nowFn()
+	if !forceRefresh {
+		p.cacheMu.RLock()
+		if p.jwks != nil && p.jwksURI == jwksURI && now.Before(p.jwksExp) {
+			keysCopy := append([]oidcJWK(nil), p.jwks.Keys...)
+			p.cacheMu.RUnlock()
+			return &oidcJWKS{Keys: keysCopy}, nil
+		}
+		p.cacheMu.RUnlock()
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build jwks request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch jwks: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("jwks endpoint returned HTTP %d", resp.StatusCode)
+	}
+
+	var jwks oidcJWKS
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&jwks); err != nil {
+		return nil, fmt.Errorf("decode jwks: %w", err)
+	}
+
+	p.cacheMu.Lock()
+	p.jwks = &oidcJWKS{Keys: append([]oidcJWK(nil), jwks.Keys...)}
+	p.jwksURI = jwksURI
+	p.jwksExp = now.Add(p.jwksTTL)
+	p.cacheMu.Unlock()
+
+	return &jwks, nil
+}
+
+func (p *OIDCProvider) exchangeCode(ctx context.Context, tokenEndpoint, code, codeVerifier string) (*oidcTokenResponse, error) {
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", p.cfg.RedirectURL)
+	form.Set("client_id", p.cfg.ClientID)
+	form.Set("code_verifier", codeVerifier)
+	if p.cfg.ClientSecret != "" {
+		form.Set("client_secret", p.cfg.ClientSecret)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("build token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request token endpoint: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read token response: %w", err)
+	}
+
+	var tokResp oidcTokenResponse
+	if err := json.Unmarshal(body, &tokResp); err != nil {
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
+		}
+		return nil, fmt.Errorf("decode token response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		if tokResp.Error != "" {
+			if tokResp.ErrorDesc != "" {
+				return nil, fmt.Errorf("%s: %s", tokResp.Error, tokResp.ErrorDesc)
+			}
+			return nil, errors.New(tokResp.Error)
+		}
+		return nil, fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
+	}
+	if strings.TrimSpace(tokResp.IDToken) == "" {
+		return nil, errors.New("token response missing id_token")
+	}
+	return &tokResp, nil
+}
+
+func (p *OIDCProvider) verifyIDToken(ctx context.Context, doc *oidcDiscoveryDoc, rawToken, expectedNonce string) (*oidcIDTokenClaims, error) {
+	parts := strings.Split(rawToken, ".")
+	if len(parts) != 3 {
+		return nil, errors.New("malformed JWT")
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return nil, fmt.Errorf("decode JWT header: %w", err)
+	}
+	var hdr oidcJWTHeader
+	if err := json.Unmarshal(headerBytes, &hdr); err != nil {
+		return nil, fmt.Errorf("unmarshal JWT header: %w", err)
+	}
+
+	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil {
+		return nil, fmt.Errorf("decode JWT signature: %w", err)
+	}
+	signingInput := parts[0] + "." + parts[1]
+
+	switch hdr.Alg {
+	case "RS256":
+		if err := p.verifyJWKS(ctx, doc.JWKSURI, "RSA", hdr.Kid, signingInput, sigBytes); err != nil {
+			return nil, err
+		}
+	case "ES256":
+		if err := p.verifyJWKS(ctx, doc.JWKSURI, "EC", hdr.Kid, signingInput, sigBytes); err != nil {
+			return nil, err
+		}
+	case "HS256":
+		if p.cfg.ClientSecret == "" {
+			return nil, errors.New("HS256 id_token requires client_secret")
+		}
+		mac := hmac.New(sha256.New, []byte(p.cfg.ClientSecret))
+		mac.Write([]byte(signingInput))
+		if !hmac.Equal(mac.Sum(nil), sigBytes) {
+			return nil, errors.New("invalid HS256 signature")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported JWT algorithm %q", hdr.Alg)
+	}
+
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, fmt.Errorf("decode JWT payload: %w", err)
+	}
+	var claims oidcIDTokenClaims
+	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
+		return nil, fmt.Errorf("unmarshal JWT claims: %w", err)
+	}
+
+	if err := p.validateClaims(&claims, doc, expectedNonce); err != nil {
+		return nil, err
+	}
+	return &claims, nil
+}
+
+func (p *OIDCProvider) verifyJWKS(ctx context.Context, jwksURI, kty, kid, signingInput string, sigBytes []byte) error {
+	jwks, err := p.getJWKS(ctx, jwksURI, false)
+	if err != nil {
+		return err
+	}
+	candidates := matchJWKs(jwks.Keys, kty, kid)
+	if len(candidates) == 0 {
+		// Retry once with forced JWKS refresh in case the IdP rotated signing keys.
+		jwks, err = p.getJWKS(ctx, jwksURI, true)
+		if err != nil {
+			return err
+		}
+		candidates = matchJWKs(jwks.Keys, kty, kid)
+	}
+	if len(candidates) == 0 {
+		return fmt.Errorf("no matching %s signing key found in JWKS (kid=%q)", kty, kid)
+	}
+
+	digest := sha256.Sum256([]byte(signingInput))
+	var lastErr error
+	for _, jwk := range candidates {
+		switch kty {
+		case "RSA":
+			pub, err := parseRSAPublicKey(jwk)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigBytes); err != nil {
+				lastErr = fmt.Errorf("invalid RS256 signature: %w", err)
+				continue
+			}
+			return nil
+		case "EC":
+			pub, err := parseECP256PublicKey(jwk)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if verifyES256Signature(pub, digest[:], sigBytes) {
+				return nil
+			}
+			lastErr = errors.New("invalid ES256 signature")
+		}
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return errors.New("JWT signature verification failed")
+}
+
+func (p *OIDCProvider) validateClaims(claims *oidcIDTokenClaims, doc *oidcDiscoveryDoc, expectedNonce string) error {
+	nowUnix := p.nowFn().Unix()
+
+	iss := strings.TrimRight(strings.TrimSpace(claims.Iss), "/")
+	expectedDocIss := strings.TrimRight(strings.TrimSpace(doc.Issuer), "/")
+	expectedCfgIss := strings.TrimRight(strings.TrimSpace(p.cfg.IssuerURL), "/")
+	if iss == "" || (iss != expectedDocIss && iss != expectedCfgIss) {
+		return fmt.Errorf("unexpected issuer %q", claims.Iss)
+	}
+
+	audOK := false
+	for _, a := range claims.Aud {
+		if a == p.cfg.ClientID {
+			audOK = true
+			break
+		}
+	}
+	if !audOK {
+		return fmt.Errorf("token audience %v does not contain client_id %q", claims.Aud, p.cfg.ClientID)
+	}
+
+	if claims.Exp <= 0 || nowUnix >= claims.Exp {
+		return errors.New("token expired")
+	}
+	if claims.Nbf > 0 && nowUnix < claims.Nbf {
+		return errors.New("token not yet valid")
+	}
+	if claims.Nonce != "" && expectedNonce != "" && claims.Nonce != expectedNonce {
+		return errors.New("token nonce mismatch")
+	}
+	return nil
+}
+
+func (p *OIDCProvider) mapGroupsToRole(groups []string) string {
+	if hasGroupMatch(groups, p.cfg.AdminGroups) {
+		return "admin"
+	}
+	if hasGroupMatch(groups, p.cfg.OperatorGroups) {
+		return "operator"
+	}
+	return p.cfg.DefaultRole
+}
+
+func (p *OIDCProvider) provisionOrUpdateUser(ctx context.Context, username, displayName, role string) (*store.User, error) {
+	existing, err := p.store.GetUserByUsername(ctx, username)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		return p.store.CreateUser(ctx, store.User{
+			Username:     username,
+			PasswordHash: oidcPasswordPlaceholder,
+			Role:         role,
+			DisplayName:  displayName,
+		})
+	}
+	if existing.Role != role || (displayName != "" && existing.DisplayName != displayName) {
+		return p.store.UpdateUser(ctx, existing.ID, role, displayName, "")
+	}
+	return existing, nil
+}
+
+func matchJWKs(keys []oidcJWK, kty, kid string) []oidcJWK {
+	var out []oidcJWK
+	for _, k := range keys {
+		if k.Kty != kty {
+			continue
+		}
+		if k.Use != "" && k.Use != "sig" {
+			continue
+		}
+		if kid != "" && k.Kid != kid {
+			continue
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+func parseRSAPublicKey(jwk oidcJWK) (*rsa.PublicKey, error) {
+	nBytes, err := base64.RawURLEncoding.DecodeString(jwk.N)
+	if err != nil || len(nBytes) == 0 {
+		return nil, errors.New("invalid RSA JWK modulus")
+	}
+	eBytes, err := base64.RawURLEncoding.DecodeString(jwk.E)
+	if err != nil || len(eBytes) == 0 {
+		return nil, errors.New("invalid RSA JWK exponent")
+	}
+	eBig := new(big.Int).SetBytes(eBytes)
+	if !eBig.IsInt64() {
+		return nil, errors.New("RSA JWK exponent out of range")
+	}
+	eVal := eBig.Int64()
+	if eVal < 3 || eVal > math.MaxInt32 || eVal%2 == 0 {
+		return nil, errors.New("invalid RSA JWK exponent value")
+	}
+	nBig := new(big.Int).SetBytes(nBytes)
+	if nBig.BitLen() < 1024 {
+		return nil, errors.New("RSA JWK modulus too small")
+	}
+	return &rsa.PublicKey{N: nBig, E: int(eVal)}, nil
+}
+
+func parseECP256PublicKey(jwk oidcJWK) (*ecdsa.PublicKey, error) {
+	if jwk.Crv != "P-256" {
+		return nil, fmt.Errorf("unsupported EC curve %q", jwk.Crv)
+	}
+	xBytes, err := base64.RawURLEncoding.DecodeString(jwk.X)
+	if err != nil {
+		return nil, fmt.Errorf("decode EC JWK x: %w", err)
+	}
+	yBytes, err := base64.RawURLEncoding.DecodeString(jwk.Y)
+	if err != nil {
+		return nil, fmt.Errorf("decode EC JWK y: %w", err)
+	}
+	if len(xBytes) == 0 || len(xBytes) > 32 || len(yBytes) == 0 || len(yBytes) > 32 {
+		return nil, errors.New("invalid P-256 coordinate length")
+	}
+	uncompressed := make([]byte, 65)
+	uncompressed[0] = 0x04
+	copy(uncompressed[1+32-len(xBytes):33], xBytes)
+	copy(uncompressed[33+32-len(yBytes):65], yBytes)
+	if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
+		return nil, fmt.Errorf("invalid P-256 public key point: %w", err)
+	}
+	return &ecdsa.PublicKey{
+		Curve: elliptic.P256(),
+		X:     new(big.Int).SetBytes(xBytes),
+		Y:     new(big.Int).SetBytes(yBytes),
+	}, nil
+}
+
+func verifyES256Signature(pub *ecdsa.PublicKey, digest, sigBytes []byte) bool {
+	// RFC 7518 Section 3.4: JWS ES256 signature is 64-byte raw R || S.
+	if len(sigBytes) != 64 {
+		return false
+	}
+	r := new(big.Int).SetBytes(sigBytes[:32])
+	s := new(big.Int).SetBytes(sigBytes[32:])
+	return ecdsa.Verify(pub, digest, r, s)
+}
+
+func extractOIDCUsername(claims *oidcIDTokenClaims) string {
+	for _, candidate := range []string{claims.PreferredUsername, claims.Email, claims.Sub} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func extractOIDCDisplayName(claims *oidcIDTokenClaims, fallback string) string {
+	fullName := strings.TrimSpace(claims.GivenName + " " + claims.FamilyName)
+	for _, candidate := range []string{claims.Name, fullName, claims.Email, fallback} {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return fallback
+}
+
+func hasGroupMatch(userGroups, targetGroups []string) bool {
+	if len(userGroups) == 0 || len(targetGroups) == 0 {
+		return false
+	}
+	for _, ug := range userGroups {
+		ugTrim := strings.TrimSpace(ug)
+		if ugTrim == "" {
+			continue
+		}
+		for _, tg := range targetGroups {
+			if strings.EqualFold(ugTrim, strings.TrimSpace(tg)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func wantsJSONResponse(r *http.Request) bool {
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(accept, "application/json")
+}
+
+func randomURLToken(numBytes int) (string, error) {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func pkceS256Challenge(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}

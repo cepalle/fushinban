@@ -74,6 +74,16 @@ func (a *AuthManager) SeedDefaultAdmin(ctx context.Context, st store.Store, user
 		Role:         "admin",
 		DisplayName:  "Administrator",
 	})
+	if err != nil {
+		// Active-active multi-Broker startup race: a peer Broker may have seeded the
+		// default admin concurrently right after CountUsers() returned 0.
+		if existing, getErr := st.GetUserByUsername(ctx, username); getErr == nil && existing != nil {
+			return nil
+		}
+		if n, countErr := st.CountUsers(ctx); countErr == nil && n > 0 {
+			return nil
+		}
+	}
 	return err
 }
 

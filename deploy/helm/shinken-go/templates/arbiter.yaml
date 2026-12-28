@@ -1,0 +1,196 @@
+{{- $fullname := include "shinken-go.fullname" . -}}
+{{- $labels := include "shinken-go.labels" . -}}
+{{- $cfgChecksum := include (print $.Template.BasePath "/configmap.yaml") . | sha256sum -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-arbiter
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: rpc
+      port: {{ .Values.arbiter.primary.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-arbiter
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
+spec:
+  replicas: {{ .Values.arbiter.primary.replicas }}
+  selector:
+    matchLabels:
+      {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ $cfgChecksum }}
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: arbiter
+          image: {{ include "shinken-go.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - arbiter
+            - --name
+            - arbiter-1
+            - --config-dir
+            - /etc/shinken/config
+            - --listen
+            - {{ printf ":%v" .Values.arbiter.primary.port | quote }}
+            - --advertise
+            - {{ printf "%s-arbiter" $fullname | quote }}
+            - --port
+            - {{ .Values.arbiter.primary.port | quote }}
+            - --heartbeat-interval
+            - {{ .Values.arbiter.primary.heartbeatInterval | quote }}
+            - --max-missed
+            - {{ .Values.arbiter.primary.maxMissed | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.arbiter.primary.port }}
+              protocol: TCP
+          env:
+            {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/shinken/config
+              readOnly: true
+            {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          livenessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.arbiter.primary.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+        {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
+{{- if .Values.arbiter.spare.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-arbiter-spare
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: rpc
+      port: {{ .Values.arbiter.spare.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-arbiter-spare
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
+spec:
+  replicas: {{ .Values.arbiter.spare.replicas }}
+  selector:
+    matchLabels:
+      {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ $cfgChecksum }}
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: arbiter-spare
+          image: {{ include "shinken-go.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - arbiter
+            - --name
+            - arbiter-spare
+            - --config-dir
+            - /etc/shinken/config
+            - --listen
+            - {{ printf ":%v" .Values.arbiter.spare.port | quote }}
+            - --advertise
+            - {{ printf "%s-arbiter-spare" $fullname | quote }}
+            - --port
+            - {{ .Values.arbiter.spare.port | quote }}
+            - --heartbeat-interval
+            - {{ .Values.arbiter.primary.heartbeatInterval | quote }}
+            - --max-missed
+            - {{ .Values.arbiter.primary.maxMissed | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.arbiter.spare.port }}
+              protocol: TCP
+          env:
+            - name: SHINKEN_SPARE
+              value: "true"
+            - name: SHINKEN_PRIMARY_ARBITER_URL
+              value: {{ printf "%s://%s-arbiter:%v" (include "shinken-go.rpcScheme" .) $fullname .Values.arbiter.primary.port | quote }}
+            {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/shinken/config
+              readOnly: true
+            {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          livenessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.arbiter.spare.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-config
+        {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
+{{- end }}

@@ -4,11 +4,20 @@ package arbiter
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
+	"path"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,12 +31,20 @@ import (
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
+var (
+	errInvalidConfigPath  = errors.New("invalid config file path")
+	errConfigFileNotFound = errors.New("config file not found")
+	errConfigValidation   = errors.New("config validation failed")
+)
+
 // Options configures an Arbiter daemon.
 type Options struct {
 	Name              string
 	ConfigDir         string
 	Address           string
 	Port              int
+	Spare             bool
+	PeerArbiterURL    string
 	Token             string
 	TLS               rpc.TLSConfig
 	Version           string
@@ -58,11 +75,17 @@ type Daemon struct {
 	client    *rpc.Client
 	startedAt time.Time
 
+	fileMu      sync.Mutex
 	mu          sync.RWMutex
+	active      bool
+	peerMissed  int
+	peerHealthy bool
+	peerInfo    *domain.DaemonInfo
 	cfg         *config.CompiledConfig
 	lastVal     config.ValidationResult
 	loadedAt    time.Time
 	satellites  map[string]*satState
+	arbiters    map[string]*satState
 	hostRoutes  map[string]string
 	lastDisHash string
 	edges       []graph.Edge
@@ -88,6 +111,7 @@ func New(opts Options) (*Daemon, error) {
 	if opts.MaxMissed <= 0 {
 		opts.MaxMissed = 3
 	}
+	opts.PeerArbiterURL = strings.TrimRight(strings.TrimSpace(opts.PeerArbiterURL), "/")
 
 	compiled, val, err := config.LoadDirectory(opts.ConfigDir)
 	if err != nil {
@@ -110,10 +134,12 @@ func New(opts Options) (*Daemon, error) {
 		logger:     opts.Logger.With("daemon", opts.Name, "role", "arbiter"),
 		client:     client,
 		startedAt:  opts.Clock.Now(),
+		active:     !(opts.Spare && opts.PeerArbiterURL != ""),
 		cfg:        compiled,
 		lastVal:    val,
 		loadedAt:   opts.Clock.Now(),
 		satellites: make(map[string]*satState),
+		arbiters:   make(map[string]*satState),
 		hostRoutes: make(map[string]string),
 	}
 	d.rebuildSatellitesLocked(compiled)
@@ -121,11 +147,42 @@ func New(opts Options) (*Daemon, error) {
 	return d, nil
 }
 
+// Active reports whether this Arbiter is currently the active dispatcher.
+func (d *Daemon) Active() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.active
+}
+
 func (d *Daemon) rebuildSatellitesLocked(compiled *config.CompiledConfig) {
 	sats := optsOrConfigSatellites(d.opts.Satellites, compiled.Satellites)
 	next := make(map[string]*satState, len(sats))
+	nextArbs := make(map[string]*satState)
 	for _, sc := range sats {
 		if sc.Role == domain.RoleArbiter {
+			if sc.Name == d.opts.Name {
+				continue
+			}
+			if prev, ok := d.arbiters[sc.Name]; ok {
+				prev.cfg = sc
+				nextArbs[sc.Name] = prev
+				continue
+			}
+			nextArbs[sc.Name] = &satState{
+				cfg:     sc,
+				active:  !sc.Spare,
+				healthy: false,
+				info: domain.DaemonInfo{
+					Name:    sc.Name,
+					Role:    sc.Role,
+					Realm:   sc.Realm,
+					Address: sc.Address,
+					Port:    sc.Port,
+					Spare:   sc.Spare,
+					Active:  !sc.Spare,
+					Version: d.opts.Version,
+				},
+			}
 			continue
 		}
 		if prev, ok := d.satellites[sc.Name]; ok {
@@ -150,6 +207,7 @@ func (d *Daemon) rebuildSatellitesLocked(compiled *config.CompiledConfig) {
 		}
 	}
 	d.satellites = next
+	d.arbiters = nextArbs
 }
 
 func optsOrConfigSatellites(override, fromCfg []domain.SatelliteConfig) []domain.SatelliteConfig {
@@ -217,6 +275,9 @@ func (d *Daemon) Handler() http.Handler {
 	mux.HandleFunc("GET /rpc/impact-graph", d.handleImpactGraph)
 	mux.HandleFunc("GET /rpc/config-objects", d.handleConfigObjects)
 	mux.HandleFunc("GET /rpc/discovery-rules", d.handleDiscoveryRules)
+	mux.HandleFunc("GET /rpc/files", d.handleGetFiles)
+	mux.HandleFunc("PUT /rpc/files", d.handlePutFile)
+	mux.HandleFunc("DELETE /rpc/files", d.handleDeleteFile)
 	return rpc.AuthMiddleware(d.opts.Token, mux)
 }
 
@@ -239,20 +300,78 @@ func (d *Daemon) Run(ctx context.Context) error {
 // Reconcile pings every configured satellite, applies spare failover on failures,
 // and pushes config slices/peer directories whenever anything changed.
 func (d *Daemon) Reconcile(ctx context.Context) {
+	scheme := d.scheme()
+
+	// Arbiter HA: spare Arbiter monitors primary via PeerArbiterURL and stays standby
+	// while primary responds healthy, promoting after MaxMissed failed pings and
+	// standing down cleanly once primary recovers.
+	if d.opts.Spare && d.opts.PeerArbiterURL != "" {
+		peerResp, peerErr := d.client.Ping(ctx, d.opts.PeerArbiterURL)
+		d.mu.Lock()
+		now := d.clk.Now()
+		if peerErr == nil {
+			d.peerMissed = 0
+			d.peerHealthy = true
+			info := peerResp.Info
+			info.Healthy = true
+			info.LastHeartbeat = now
+			info.Stats = peerResp.Stats
+			info.Stats.MissedHeartbeats = 0
+			d.peerInfo = &info
+			d.updatePeerArbiterStateLocked(scheme, d.opts.PeerArbiterURL, &peerResp, true, now)
+			if d.active {
+				d.logger.Info("primary arbiter recovered; standing down spare arbiter", "peer", d.opts.PeerArbiterURL)
+				d.active = false
+				d.lastDisHash = ""
+				for _, sat := range d.satellites {
+					sat.pushed = false
+				}
+			}
+			d.mu.Unlock()
+			return
+		}
+		d.peerMissed++
+		if d.peerMissed >= d.opts.MaxMissed {
+			d.peerHealthy = false
+			d.updatePeerArbiterStateLocked(scheme, d.opts.PeerArbiterURL, nil, false, now)
+			if !d.active {
+				d.logger.Warn("primary arbiter unreachable; promoting spare arbiter to active", "peer", d.opts.PeerArbiterURL, "missed", d.peerMissed)
+				d.active = true
+				d.lastDisHash = ""
+				for _, sat := range d.satellites {
+					sat.pushed = false
+				}
+			}
+		}
+		isActive := d.active
+		d.mu.Unlock()
+		if !isActive {
+			return
+		}
+	}
+
 	d.mu.RLock()
 	list := make([]*satState, 0, len(d.satellites))
 	for _, s := range d.satellites {
 		list = append(list, s)
 	}
+	peerArbs := make([]*satState, 0, len(d.arbiters))
+	for _, a := range d.arbiters {
+		url := rpc.FormatBaseURLWithScheme(scheme, a.cfg.Address, a.cfg.Port)
+		if d.opts.Spare && d.opts.PeerArbiterURL != "" && url == d.opts.PeerArbiterURL {
+			continue
+		}
+		peerArbs = append(peerArbs, a)
+	}
 	d.mu.RUnlock()
 
 	type pingOutcome struct {
-		name string
-		resp rpc.PingResponse
-		err  error
+		name      string
+		isArbiter bool
+		resp      rpc.PingResponse
+		err       error
 	}
-	scheme := d.scheme()
-	outcomes := make([]pingOutcome, len(list))
+	outcomes := make([]pingOutcome, len(list)+len(peerArbs))
 	g, gCtx := errgroup.WithContext(ctx)
 	for i, sat := range list {
 		i, sat := i, sat
@@ -263,12 +382,55 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 			return nil
 		})
 	}
+	for j, arb := range peerArbs {
+		idx, arb := len(list)+j, arb
+		g.Go(func() error {
+			url := rpc.FormatBaseURLWithScheme(scheme, arb.cfg.Address, arb.cfg.Port)
+			resp, err := d.client.Ping(gCtx, url)
+			outcomes[idx] = pingOutcome{name: arb.cfg.Name, isArbiter: true, resp: resp, err: err}
+			return nil
+		})
+	}
 	_ = g.Wait()
 
 	d.mu.Lock()
 	failoverChanged := false
 	now := d.clk.Now()
 	for _, oc := range outcomes {
+		if oc.isArbiter {
+			arb, ok := d.arbiters[oc.name]
+			if !ok {
+				continue
+			}
+			if oc.err != nil {
+				arb.missed++
+				if arb.missed >= d.opts.MaxMissed {
+					arb.healthy = false
+					arb.active = false
+					arb.info.Healthy = false
+					arb.info.Active = false
+					arb.info.Stats.MissedHeartbeats = arb.missed
+				}
+				continue
+			}
+			arb.missed = 0
+			arb.healthy = true
+			arb.active = oc.resp.Info.Active
+			arb.configHash = oc.resp.ConfigHash
+			info := oc.resp.Info
+			info.Name = arb.cfg.Name
+			info.Role = domain.RoleArbiter
+			info.Realm = arb.cfg.Realm
+			info.Address = arb.cfg.Address
+			info.Port = arb.cfg.Port
+			info.Spare = arb.cfg.Spare
+			info.Healthy = true
+			info.LastHeartbeat = now
+			info.Stats = oc.resp.Stats
+			info.Stats.MissedHeartbeats = 0
+			arb.info = info
+			continue
+		}
 		sat, ok := d.satellites[oc.name]
 		if !ok {
 			continue
@@ -455,6 +617,42 @@ func (d *Daemon) activeSatellitesByRoleLocked(role domain.DaemonRole) []domain.S
 	return out
 }
 
+func (d *Daemon) updatePeerArbiterStateLocked(scheme, peerURL string, resp *rpc.PingResponse, healthy bool, now time.Time) {
+	for _, arb := range d.arbiters {
+		u := rpc.FormatBaseURLWithScheme(scheme, arb.cfg.Address, arb.cfg.Port)
+		if u != peerURL && (arb.cfg.Spare || !d.opts.Spare) {
+			continue
+		}
+		if !healthy {
+			arb.missed = d.peerMissed
+			arb.healthy = false
+			arb.active = false
+			arb.info.Healthy = false
+			arb.info.Active = false
+			arb.info.Stats.MissedHeartbeats = d.peerMissed
+			continue
+		}
+		arb.missed = 0
+		arb.healthy = true
+		if resp != nil {
+			arb.active = resp.Info.Active
+			arb.configHash = resp.ConfigHash
+			info := resp.Info
+			info.Name = arb.cfg.Name
+			info.Role = domain.RoleArbiter
+			info.Realm = arb.cfg.Realm
+			info.Address = arb.cfg.Address
+			info.Port = arb.cfg.Port
+			info.Spare = arb.cfg.Spare
+			info.Healthy = true
+			info.LastHeartbeat = now
+			info.Stats = resp.Stats
+			info.Stats.MissedHeartbeats = 0
+			arb.info = info
+		}
+	}
+}
+
 func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string) rpc.PeerDirectory {
 	scheme := d.scheme()
 	peerScheme := ""
@@ -465,6 +663,45 @@ func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string) rpc.Peer
 		ArbiterURL: rpc.FormatBaseURLWithScheme(scheme, d.opts.Address, d.opts.Port),
 		HostRoutes: hostRoutes,
 	}
+
+	seenArb := map[string]bool{d.opts.Name: true}
+	dir.Arbiters = append(dir.Arbiters, rpc.PeerEndpoint{
+		Name:    d.opts.Name,
+		Role:    domain.RoleArbiter,
+		Realm:   "All",
+		Address: d.opts.Address,
+		Port:    d.opts.Port,
+		Scheme:  peerScheme,
+		Spare:   d.opts.Spare,
+		Active:  d.active,
+	})
+	for _, arb := range d.arbiters {
+		seenArb[arb.cfg.Name] = true
+		dir.Arbiters = append(dir.Arbiters, rpc.PeerEndpoint{
+			Name:    arb.cfg.Name,
+			Role:    domain.RoleArbiter,
+			Realm:   arb.cfg.Realm,
+			Address: arb.cfg.Address,
+			Port:    arb.cfg.Port,
+			Scheme:  peerScheme,
+			Spare:   arb.cfg.Spare,
+			Active:  arb.active && arb.healthy,
+		})
+	}
+	if d.peerInfo != nil && d.peerInfo.Name != "" && !seenArb[d.peerInfo.Name] {
+		dir.Arbiters = append(dir.Arbiters, rpc.PeerEndpoint{
+			Name:    d.peerInfo.Name,
+			Role:    domain.RoleArbiter,
+			Realm:   d.peerInfo.Realm,
+			Address: d.peerInfo.Address,
+			Port:    d.peerInfo.Port,
+			Scheme:  peerScheme,
+			Spare:   d.peerInfo.Spare,
+			Active:  d.peerHealthy && d.peerInfo.Active,
+		})
+	}
+	sort.Slice(dir.Arbiters, func(i, j int) bool { return dir.Arbiters[i].Name < dir.Arbiters[j].Name })
+
 	var activeBrokers []*satState
 	for _, sat := range d.satellites {
 		ep := rpc.PeerEndpoint{
@@ -527,18 +764,21 @@ func (d *Daemon) Reload(ctx context.Context) (rpc.ReloadResponse, error) {
 	}, nil
 }
 
-// Topology returns the full live cluster snapshot including the Arbiter itself.
+// Topology returns the full live cluster snapshot including the Arbiter itself
+// and any configured peer Arbiters.
 func (d *Daemon) Topology() rpc.TopologySnapshot {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	daemons := make([]domain.DaemonInfo, 0, len(d.satellites)+1)
+	daemons := make([]domain.DaemonInfo, 0, len(d.satellites)+len(d.arbiters)+1)
+	seenArb := map[string]bool{d.opts.Name: true}
 	daemons = append(daemons, domain.DaemonInfo{
 		Name:          d.opts.Name,
 		Role:          domain.RoleArbiter,
 		Realm:         "All",
 		Address:       d.opts.Address,
 		Port:          d.opts.Port,
-		Active:        true,
+		Spare:         d.opts.Spare,
+		Active:        d.active,
 		Healthy:       true,
 		ConfigHash:    d.cfg.Hash,
 		Version:       d.opts.Version,
@@ -549,6 +789,19 @@ func (d *Daemon) Topology() rpc.TopologySnapshot {
 			ServiceCount: len(d.cfg.Services),
 		},
 	})
+	for _, arb := range d.arbiters {
+		seenArb[arb.cfg.Name] = true
+		daemons = append(daemons, arb.info)
+	}
+	if d.peerInfo != nil && d.peerInfo.Name != "" && !seenArb[d.peerInfo.Name] {
+		info := *d.peerInfo
+		if !d.peerHealthy {
+			info.Healthy = false
+			info.Active = false
+			info.Stats.MissedHeartbeats = d.peerMissed
+		}
+		daemons = append(daemons, info)
+	}
 	for _, sat := range d.satellites {
 		daemons = append(daemons, sat.info)
 	}
@@ -669,6 +922,18 @@ func (d *Daemon) ConfigObjects() map[string]any {
 	copy(discoveryRules, d.cfg.DiscoveryRules)
 	sort.Slice(discoveryRules, func(i, j int) bool { return discoveryRules[i].Name < discoveryRules[j].Name })
 
+	notificationWays := make([]domain.NotificationWay, 0, len(d.cfg.NotificationWays))
+	for _, nw := range d.cfg.NotificationWays {
+		notificationWays = append(notificationWays, nw)
+	}
+	sort.Slice(notificationWays, func(i, j int) bool { return notificationWays[i].Name < notificationWays[j].Name })
+
+	triggers := make([]domain.Trigger, 0, len(d.cfg.Triggers))
+	for _, tr := range d.cfg.Triggers {
+		triggers = append(triggers, tr)
+	}
+	sort.Slice(triggers, func(i, j int) bool { return triggers[i].Name < triggers[j].Name })
+
 	return map[string]any{
 		"hash":                        d.cfg.Hash,
 		"source":                      d.cfg.Source,
@@ -688,7 +953,384 @@ func (d *Daemon) ConfigObjects() map[string]any {
 		"business_impact_modulations": biMods,
 		"macro_modulations":           macroMods,
 		"discovery_rules":             discoveryRules,
+		"notification_ways":           notificationWays,
+		"triggers":                    triggers,
 	}
+}
+
+// ListConfigFiles lists all .cfg files recursively under ConfigDir sorted by relative forward-slash path.
+func (d *Daemon) ListConfigFiles() ([]domain.ConfigFileEntry, error) {
+	absBase, err := filepath.Abs(d.opts.ConfigDir)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]domain.ConfigFileEntry, 0)
+	err = filepath.WalkDir(absBase, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !strings.EqualFold(filepath.Ext(entry.Name()), ".cfg") {
+			return nil
+		}
+		rel, err := filepath.Rel(absBase, p)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		files = append(files, domain.ConfigFileEntry{
+			Path:      filepath.ToSlash(rel),
+			SHA256:    sha256Hex(data),
+			Size:      info.Size(),
+			UpdatedAt: info.ModTime().UTC(),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, nil
+}
+
+// GetConfigFile reads a single .cfg file confined inside ConfigDir.
+func (d *Daemon) GetConfigFile(relPath string) (*domain.ConfigFileEntry, error) {
+	cleaned, absTarget, err := confineConfigPath(d.opts.ConfigDir, relPath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(absTarget)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: %s", errConfigFileNotFound, cleaned)
+		}
+		return nil, err
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("%w: %s is a directory", errInvalidConfigPath, cleaned)
+	}
+	data, err := os.ReadFile(absTarget)
+	if err != nil {
+		return nil, err
+	}
+	return &domain.ConfigFileEntry{
+		Path:      cleaned,
+		Content:   string(data),
+		SHA256:    sha256Hex(data),
+		Size:      info.Size(),
+		UpdatedAt: info.ModTime().UTC(),
+	}, nil
+}
+
+// SaveConfigFile validates a new/updated .cfg file in an isolated staging copy of
+// ConfigDir before atomically writing to disk and triggering hot reload.
+func (d *Daemon) SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error) {
+	cleaned, absTarget, err := confineConfigPath(d.opts.ConfigDir, req.Path)
+	if err != nil {
+		return rpc.SaveConfigFileResponse{OK: false, Path: req.Path, Message: err.Error()}, err
+	}
+
+	d.fileMu.Lock()
+	defer d.fileMu.Unlock()
+
+	var previousContent string
+	if prevBytes, readErr := os.ReadFile(absTarget); readErr == nil {
+		previousContent = string(prevBytes)
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: readErr.Error()}, readErr
+	}
+
+	stagingDir, err := os.MkdirTemp("", "shinken-cfg-stage-*")
+	if err != nil {
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+
+	absBase, err := filepath.Abs(d.opts.ConfigDir)
+	if err != nil {
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
+	}
+	if err := copyDirContents(absBase, stagingDir); err != nil {
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
+	}
+
+	stagedTarget := filepath.Join(stagingDir, filepath.FromSlash(cleaned))
+	if err := os.MkdirAll(filepath.Dir(stagedTarget), 0o755); err != nil {
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
+	}
+	if err := os.WriteFile(stagedTarget, []byte(req.Content), 0o600); err != nil {
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
+	}
+	if err := rewriteStagingExternalIncludes(absBase, stagingDir); err != nil {
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
+	}
+
+	if _, val, loadErr := config.LoadDirectory(stagingDir); loadErr != nil || !val.Valid {
+		msg := "configuration validation failed"
+		if loadErr != nil {
+			msg = loadErr.Error()
+		} else if len(val.Errors) > 0 {
+			msg = val.Errors[0].Message
+		}
+		return rpc.SaveConfigFileResponse{
+			OK:      false,
+			Path:    cleaned,
+			Message: msg,
+		}, fmt.Errorf("%w: %s", errConfigValidation, msg)
+	}
+
+	if err := writeFileAtomic(absTarget, []byte(req.Content)); err != nil {
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
+	}
+
+	reloadResp, reloadErr := d.Reload(ctx)
+	if reloadErr != nil {
+		return rpc.SaveConfigFileResponse{
+			OK:              false,
+			Path:            cleaned,
+			SHA256:          sha256Hex([]byte(req.Content)),
+			PreviousContent: previousContent,
+			Message:         reloadErr.Error(),
+		}, reloadErr
+	}
+
+	return rpc.SaveConfigFileResponse{
+		OK:              true,
+		Path:            cleaned,
+		SHA256:          sha256Hex([]byte(req.Content)),
+		PreviousContent: previousContent,
+		ConfigHash:      reloadResp.ConfigHash,
+		Message:         reloadResp.Message,
+	}, nil
+}
+
+// DeleteConfigFile validates removing a .cfg file inside an isolated staging copy
+// before deleting from ConfigDir and triggering hot reload.
+func (d *Daemon) DeleteConfigFile(ctx context.Context, relPath string) (rpc.ReloadResponse, error) {
+	cleaned, absTarget, err := confineConfigPath(d.opts.ConfigDir, relPath)
+	if err != nil {
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+	if strings.EqualFold(cleaned, "shinken.cfg") {
+		err := fmt.Errorf("%w: cannot delete shinken.cfg", errInvalidConfigPath)
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+
+	d.fileMu.Lock()
+	defer d.fileMu.Unlock()
+
+	if _, err := os.Stat(absTarget); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			notFound := fmt.Errorf("%w: %s", errConfigFileNotFound, cleaned)
+			return rpc.ReloadResponse{OK: false, Message: notFound.Error()}, notFound
+		}
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+
+	stagingDir, err := os.MkdirTemp("", "shinken-cfg-stage-*")
+	if err != nil {
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+	defer func() { _ = os.RemoveAll(stagingDir) }()
+
+	absBase, err := filepath.Abs(d.opts.ConfigDir)
+	if err != nil {
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+	if err := copyDirContents(absBase, stagingDir); err != nil {
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+
+	stagedTarget := filepath.Join(stagingDir, filepath.FromSlash(cleaned))
+	if err := os.Remove(stagedTarget); err != nil {
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+	if err := rewriteStagingExternalIncludes(absBase, stagingDir); err != nil {
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+
+	if _, val, loadErr := config.LoadDirectory(stagingDir); loadErr != nil || !val.Valid {
+		msg := "configuration validation failed"
+		if loadErr != nil {
+			msg = loadErr.Error()
+		} else if len(val.Errors) > 0 {
+			msg = val.Errors[0].Message
+		}
+		return rpc.ReloadResponse{OK: false, Message: msg}, fmt.Errorf("%w: %s", errConfigValidation, msg)
+	}
+
+	if err := os.Remove(absTarget); err != nil {
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+	return d.Reload(ctx)
+}
+
+func confineConfigPath(baseDir, rel string) (string, string, error) {
+	trimmed := strings.TrimSpace(rel)
+	if trimmed == "" {
+		return "", "", fmt.Errorf("%w: path is required", errInvalidConfigPath)
+	}
+	if filepath.IsAbs(trimmed) || filepath.VolumeName(trimmed) != "" || strings.Contains(trimmed, ":") {
+		return "", "", fmt.Errorf("%w: absolute paths are not allowed", errInvalidConfigPath)
+	}
+	norm := strings.ReplaceAll(trimmed, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return "", "", fmt.Errorf("%w: absolute paths are not allowed", errInvalidConfigPath)
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", "", fmt.Errorf("%w: path traversal is not allowed", errInvalidConfigPath)
+		}
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", "", fmt.Errorf("%w: invalid relative path %q", errInvalidConfigPath, rel)
+	}
+	if !strings.HasSuffix(strings.ToLower(cleaned), ".cfg") {
+		return "", "", fmt.Errorf("%w: only .cfg files are permitted", errInvalidConfigPath)
+	}
+
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", "", err
+	}
+	absTarget := filepath.Join(absBase, filepath.FromSlash(cleaned))
+	relCheck, err := filepath.Rel(absBase, absTarget)
+	if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
+		return "", "", fmt.Errorf("%w: path escapes config directory", errInvalidConfigPath)
+	}
+	return cleaned, absTarget, nil
+}
+
+func copyDirContents(srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(p string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dstDir, rel)
+		if entry.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		src, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = src.Close() }()
+		dst, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		if _, err := io.Copy(dst, src); err != nil {
+			_ = dst.Close()
+			return err
+		}
+		return dst.Close()
+	})
+}
+
+// rewriteStagingExternalIncludes resolves relative "../" cfg_file/cfg_dir/resource_file
+// references in the staged shinken.cfg against absBaseDir so validation works for layouts
+// like configs/cluster referencing ../demo/*.cfg while still reading local files from stagingDir.
+func rewriteStagingExternalIncludes(absBaseDir, stagingDir string) error {
+	mainCfg := filepath.Join(stagingDir, "shinken.cfg")
+	data, err := os.ReadFile(mainCfg)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	changed := false
+	for i, raw := range lines {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		eq := strings.IndexByte(trimmed, '=')
+		if eq <= 0 {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(trimmed[:eq]))
+		if k != "cfg_file" && k != "cfg_dir" && k != "resource_file" {
+			continue
+		}
+		v := strings.TrimSpace(trimmed[eq+1:])
+		if v == "" || filepath.IsAbs(v) {
+			continue
+		}
+		normV := path.Clean(strings.ReplaceAll(v, "\\", "/"))
+		if normV == ".." || strings.HasPrefix(normV, "../") {
+			resolved := filepath.Join(absBaseDir, filepath.FromSlash(v))
+			lines[i] = trimmed[:eq+1] + resolved
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return os.WriteFile(mainCfg, []byte(strings.Join(lines, "\n")), 0o600)
+}
+
+func writeFileAtomic(dstPath string, data []byte) error {
+	dir := filepath.Dir(dstPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".shinken-cfg-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dstPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // DiscoveryRules returns a sorted copy of compiled network discovery rules.
@@ -705,7 +1347,7 @@ func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
 	topo := d.Topology()
 	info := topo.Daemons[0]
 	for _, dm := range topo.Daemons {
-		if dm.Role == domain.RoleArbiter {
+		if dm.Role == domain.RoleArbiter && dm.Name == d.opts.Name {
 			info = dm
 			break
 		}
@@ -736,4 +1378,79 @@ func (d *Daemon) handleConfigObjects(w http.ResponseWriter, _ *http.Request) {
 
 func (d *Daemon) handleDiscoveryRules(w http.ResponseWriter, _ *http.Request) {
 	rpc.WriteJSON(w, http.StatusOK, map[string]any{"rules": d.DiscoveryRules()})
+}
+
+func (d *Daemon) handleGetFiles(w http.ResponseWriter, r *http.Request) {
+	relPath := r.URL.Query().Get("path")
+	if relPath == "" {
+		files, err := d.ListConfigFiles()
+		if err != nil {
+			rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, rpc.ConfigFilesResponse{Files: files})
+		return
+	}
+	entry, err := d.GetConfigFile(relPath)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, errInvalidConfigPath):
+			status = http.StatusBadRequest
+		case errors.Is(err, errConfigFileNotFound):
+			status = http.StatusNotFound
+		}
+		rpc.WriteJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	rpc.WriteJSON(w, http.StatusOK, entry)
+}
+
+func (d *Daemon) handlePutFile(w http.ResponseWriter, r *http.Request) {
+	var req rpc.SaveConfigFileRequest
+	if err := rpc.DecodeJSON(r, &req); err != nil {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	resp, err := d.SaveConfigFile(r.Context(), req)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, errInvalidConfigPath):
+			status = http.StatusBadRequest
+		case errors.Is(err, errConfigValidation):
+			status = http.StatusUnprocessableEntity
+		}
+		rpc.WriteJSON(w, status, map[string]any{
+			"ok":      false,
+			"path":    resp.Path,
+			"error":   resp.Message,
+			"message": resp.Message,
+		})
+		return
+	}
+	rpc.WriteJSON(w, http.StatusOK, resp)
+}
+
+func (d *Daemon) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
+	relPath := r.URL.Query().Get("path")
+	resp, err := d.DeleteConfigFile(r.Context(), relPath)
+	if err != nil {
+		status := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, errInvalidConfigPath):
+			status = http.StatusBadRequest
+		case errors.Is(err, errConfigFileNotFound):
+			status = http.StatusNotFound
+		case errors.Is(err, errConfigValidation):
+			status = http.StatusUnprocessableEntity
+		}
+		rpc.WriteJSON(w, status, map[string]any{
+			"ok":      false,
+			"error":   resp.Message,
+			"message": resp.Message,
+		})
+		return
+	}
+	rpc.WriteJSON(w, http.StatusOK, resp)
 }

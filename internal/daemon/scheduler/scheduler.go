@@ -23,9 +23,11 @@ import (
 	"github.com/cepalle/shinken-go/internal/fsm"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/shinken-go/internal/trigger"
 )
 
 const (
@@ -104,23 +106,25 @@ type Daemon struct {
 	client    *rpc.Client
 	startedAt time.Time
 
-	mu              sync.Mutex
-	active          bool
-	configHash      string
-	userMacros      map[string]string
-	commands        map[string]domain.Command
-	contacts        map[string]domain.Contact
-	contactGrps     map[string]domain.ContactGroup
-	periods         *timeperiod.Evaluator
-	hostDeps        []domain.HostDependency
-	svcDeps         []domain.ServiceDependency
-	hostEscs        map[string][]domain.HostEscalation
-	svcEscs         map[domain.ServiceKey][]domain.ServiceEscalation
-	checkMods       map[string]domain.CheckModulation
-	resultMods      map[string]domain.ResultModulation
-	biMods          map[string]domain.BusinessImpactModulation
-	macroMods       map[string]domain.MacroModulation
-	checkActiveMods map[string][]string
+	mu               sync.Mutex
+	active           bool
+	configHash       string
+	userMacros       map[string]string
+	commands         map[string]domain.Command
+	contacts         map[string]domain.Contact
+	contactGrps      map[string]domain.ContactGroup
+	notificationWays map[string]domain.NotificationWay
+	triggers         map[string]domain.Trigger
+	periods          *timeperiod.Evaluator
+	hostDeps         []domain.HostDependency
+	svcDeps          []domain.ServiceDependency
+	hostEscs         map[string][]domain.HostEscalation
+	svcEscs          map[domain.ServiceKey][]domain.ServiceEscalation
+	checkMods        map[string]domain.CheckModulation
+	resultMods       map[string]domain.ResultModulation
+	biMods           map[string]domain.BusinessImpactModulation
+	macroMods        map[string]domain.MacroModulation
+	checkActiveMods  map[string][]string
 
 	hostCfg  map[string]domain.Host
 	svcCfg   map[domain.ServiceKey]domain.Service
@@ -129,9 +133,10 @@ type Daemon struct {
 	bpASTs   map[domain.ServiceKey]bprule.Node
 	depGraph *graph.DependencyGraph
 
-	downtimes map[string]domain.Downtime
-	acks      map[string]domain.Acknowledgement
-	comments  map[string]domain.Comment
+	downtimes        map[string]domain.Downtime
+	contactDowntimes map[string]domain.ContactDowntime
+	acks             map[string]domain.Acknowledgement
+	comments         map[string]domain.Comment
 
 	heap        checkHeap
 	queuedKeys  map[string]*scheduledItem
@@ -172,32 +177,35 @@ func New(opts Options) *Daemon {
 		}
 	}
 	return &Daemon{
-		opts:            opts,
-		clk:             opts.Clock,
-		logger:          logger,
-		client:          client,
-		startedAt:       opts.Clock.Now(),
-		commands:        make(map[string]domain.Command),
-		contacts:        make(map[string]domain.Contact),
-		contactGrps:     make(map[string]domain.ContactGroup),
-		hostEscs:        make(map[string][]domain.HostEscalation),
-		svcEscs:         make(map[domain.ServiceKey][]domain.ServiceEscalation),
-		checkMods:       make(map[string]domain.CheckModulation),
-		resultMods:      make(map[string]domain.ResultModulation),
-		biMods:          make(map[string]domain.BusinessImpactModulation),
-		macroMods:       make(map[string]domain.MacroModulation),
-		checkActiveMods: make(map[string][]string),
-		hostCfg:         make(map[string]domain.Host),
-		svcCfg:          make(map[domain.ServiceKey]domain.Service),
-		hosts:           make(map[string]*domain.HostStatus),
-		svcs:            make(map[domain.ServiceKey]*domain.ServiceStatus),
-		bpASTs:          make(map[domain.ServiceKey]bprule.Node),
-		downtimes:       make(map[string]domain.Downtime),
-		acks:            make(map[string]domain.Acknowledgement),
-		comments:        make(map[string]domain.Comment),
-		queuedKeys:      make(map[string]*scheduledItem),
-		inflight:        make(map[string]inflightLease),
-		inflightAct:     make(map[string]inflightAction),
+		opts:             opts,
+		clk:              opts.Clock,
+		logger:           logger,
+		client:           client,
+		startedAt:        opts.Clock.Now(),
+		commands:         make(map[string]domain.Command),
+		contacts:         make(map[string]domain.Contact),
+		contactGrps:      make(map[string]domain.ContactGroup),
+		notificationWays: make(map[string]domain.NotificationWay),
+		triggers:         make(map[string]domain.Trigger),
+		hostEscs:         make(map[string][]domain.HostEscalation),
+		svcEscs:          make(map[domain.ServiceKey][]domain.ServiceEscalation),
+		checkMods:        make(map[string]domain.CheckModulation),
+		resultMods:       make(map[string]domain.ResultModulation),
+		biMods:           make(map[string]domain.BusinessImpactModulation),
+		macroMods:        make(map[string]domain.MacroModulation),
+		checkActiveMods:  make(map[string][]string),
+		hostCfg:          make(map[string]domain.Host),
+		svcCfg:           make(map[domain.ServiceKey]domain.Service),
+		hosts:            make(map[string]*domain.HostStatus),
+		svcs:             make(map[domain.ServiceKey]*domain.ServiceStatus),
+		bpASTs:           make(map[domain.ServiceKey]bprule.Node),
+		downtimes:        make(map[string]domain.Downtime),
+		contactDowntimes: make(map[string]domain.ContactDowntime),
+		acks:             make(map[string]domain.Acknowledgement),
+		comments:         make(map[string]domain.Comment),
+		queuedKeys:       make(map[string]*scheduledItem),
+		inflight:         make(map[string]inflightLease),
+		inflightAct:      make(map[string]inflightAction),
 	}
 }
 
@@ -271,6 +279,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 				"hosts", len(snap.Hosts),
 				"services", len(snap.Services),
 				"downtimes", len(snap.Downtimes),
+				"contact_downtimes", len(snap.ContactDowntimes),
 				"acks", len(snap.Acknowledgements),
 				"comments", len(snap.Comments),
 			)
@@ -322,6 +331,14 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 	for _, cg := range slice.ContactGroups {
 		d.contactGrps[cg.Name] = cg
 	}
+	d.notificationWays = make(map[string]domain.NotificationWay, len(slice.NotificationWays))
+	for _, nw := range slice.NotificationWays {
+		d.notificationWays[nw.Name] = nw
+	}
+	d.triggers = make(map[string]domain.Trigger, len(slice.Triggers))
+	for _, tr := range slice.Triggers {
+		d.triggers[tr.Name] = tr
+	}
 	d.periods = timeperiod.NewEvaluator(slice.TimePeriods)
 	d.hostDeps = slice.HostDependencies
 	d.svcDeps = slice.ServiceDependencies
@@ -368,6 +385,12 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 			existing.CheckCommand = h.CheckCommand
 			existing.EventHandler = h.EventHandler
 			existing.EventHandlerEnabled = h.EventHandlerEnabled
+			existing.Notes = h.Notes
+			existing.NotesURL = h.NotesURL
+			existing.ActionURL = h.ActionURL
+			existing.IconImage = h.IconImage
+			existing.IconImageAlt = h.IconImageAlt
+			existing.Coords2D = h.Coords2D
 			existing.CustomVars = h.CustomVars
 			existing.SchedulerName = d.opts.Name
 			existing.UpdatedAt = now
@@ -396,6 +419,12 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 				CheckCommand:            h.CheckCommand,
 				EventHandler:            h.EventHandler,
 				EventHandlerEnabled:     h.EventHandlerEnabled,
+				Notes:                   h.Notes,
+				NotesURL:                h.NotesURL,
+				ActionURL:               h.ActionURL,
+				IconImage:               h.IconImage,
+				IconImageAlt:            h.IconImageAlt,
+				Coords2D:                h.Coords2D,
 				SchedulerName:           d.opts.Name,
 				CustomVars:              h.CustomVars,
 				UpdatedAt:               now,
@@ -428,6 +457,12 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 			existing.CheckCommand = s.CheckCommand
 			existing.EventHandler = s.EventHandler
 			existing.EventHandlerEnabled = s.EventHandlerEnabled
+			existing.Notes = s.Notes
+			existing.NotesURL = s.NotesURL
+			existing.ActionURL = s.ActionURL
+			existing.IconImage = s.IconImage
+			existing.IconImageAlt = s.IconImageAlt
+			existing.Coords2D = s.Coords2D
 			existing.CustomVars = s.CustomVars
 			existing.SchedulerName = d.opts.Name
 			existing.UpdatedAt = now
@@ -456,6 +491,12 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 				CheckCommand:            s.CheckCommand,
 				EventHandler:            s.EventHandler,
 				EventHandlerEnabled:     s.EventHandlerEnabled,
+				Notes:                   s.Notes,
+				NotesURL:                s.NotesURL,
+				ActionURL:               s.ActionURL,
+				IconImage:               s.IconImage,
+				IconImageAlt:            s.IconImageAlt,
+				Coords2D:                s.Coords2D,
 				SchedulerName:           d.opts.Name,
 				CustomVars:              s.CustomVars,
 				UpdatedAt:               now,
@@ -524,6 +565,14 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 				continue
 			}
 			d.comments[c.ID] = c
+		}
+		d.contactDowntimes = make(map[string]domain.ContactDowntime, len(hydrated.ContactDowntimes))
+		for _, cd := range hydrated.ContactDowntimes {
+			if cd.Cancelled {
+				continue
+			}
+			cd.Active = !now.Before(cd.StartTime) && now.Before(cd.EndTime)
+			d.contactDowntimes[cd.ID] = cd
 		}
 	}
 
@@ -761,20 +810,43 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 }
 
 func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, checkMods []string, now time.Time) {
+	if len(res.Perfdata) == 0 && strings.TrimSpace(res.PerfdataRaw) != "" {
+		if parsed, err := perfdata.Parse(res.PerfdataRaw); err == nil {
+			res.Perfdata = parsed
+		}
+	}
+
 	if res.ObjectType == domain.ObjectHost {
 		cfg, okC := d.hostCfg[res.HostName]
 		st, okS := d.hosts[res.HostName]
 		if !okC || !okS {
 			return
 		}
+		evalCfg := cfg
+		if trigs := d.resolveTriggersLocked(cfg.Triggers); len(trigs) > 0 {
+			tout := trigger.Evaluate(trigs, trigger.EvalInput{
+				ObjectType:     domain.ObjectHost,
+				HostName:       cfg.Name,
+				ExitCode:       res.ExitCode,
+				Output:         res.Output,
+				Perfdata:       res.Perfdata,
+				BusinessImpact: cfg.BusinessImpact,
+			})
+			if len(tout.MatchedTriggers) > 0 {
+				res.ExitCode = tout.ExitCode
+				res.Output = tout.Output
+				res.Perfdata = tout.Perfdata
+				evalCfg.BusinessImpact = tout.BusinessImpact.Clamp()
+			}
+		}
 		ctx := fsm.EvalContext{
 			Now:                  now,
 			Periods:              d.periods,
 			SuppressImpactAlerts: d.opts.SuppressImpactAlerts,
-			ResultModulations:    d.resolveResultModsLocked(cfg.ResultModulations),
-			BIModulations:        d.resolveBIModsLocked(cfg.BIModulations),
+			ResultModulations:    d.resolveResultModsLocked(evalCfg.ResultModulations),
+			BIModulations:        d.resolveBIModsLocked(evalCfg.BIModulations),
 		}
-		tr := fsm.EvaluateHostCheck(st, cfg, res, d.hostEscs[cfg.Name], ctx)
+		tr := fsm.EvaluateHostCheck(st, evalCfg, res, d.hostEscs[cfg.Name], ctx)
 		st.EventHandler = cfg.EventHandler
 		st.EventHandlerEnabled = cfg.EventHandlerEnabled
 		st.ActiveModulations = mergeUniqueStrings(checkMods, st.ActiveModulations)
@@ -812,14 +884,32 @@ func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, checkMods []stri
 	if !okC || !okS {
 		return
 	}
+	evalCfg := cfg
+	if trigs := d.resolveTriggersLocked(cfg.Triggers); len(trigs) > 0 {
+		tout := trigger.Evaluate(trigs, trigger.EvalInput{
+			ObjectType:     domain.ObjectService,
+			HostName:       cfg.HostName,
+			ServiceDesc:    cfg.Description,
+			ExitCode:       res.ExitCode,
+			Output:         res.Output,
+			Perfdata:       res.Perfdata,
+			BusinessImpact: cfg.BusinessImpact,
+		})
+		if len(tout.MatchedTriggers) > 0 {
+			res.ExitCode = tout.ExitCode
+			res.Output = tout.Output
+			res.Perfdata = tout.Perfdata
+			evalCfg.BusinessImpact = tout.BusinessImpact.Clamp()
+		}
+	}
 	ctx := fsm.EvalContext{
 		Now:                  now,
 		Periods:              d.periods,
 		SuppressImpactAlerts: d.opts.SuppressImpactAlerts,
-		ResultModulations:    d.resolveResultModsLocked(cfg.ResultModulations),
-		BIModulations:        d.resolveBIModsLocked(cfg.BIModulations),
+		ResultModulations:    d.resolveResultModsLocked(evalCfg.ResultModulations),
+		BIModulations:        d.resolveBIModsLocked(evalCfg.BIModulations),
 	}
-	tr := fsm.EvaluateServiceCheck(st, cfg, res, d.svcEscs[key], ctx)
+	tr := fsm.EvaluateServiceCheck(st, evalCfg, res, d.svcEscs[key], ctx)
 	st.EventHandler = cfg.EventHandler
 	st.EventHandlerEnabled = cfg.EventHandlerEnabled
 	st.ActiveModulations = mergeUniqueStrings(checkMods, st.ActiveModulations)
@@ -1135,6 +1225,49 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 		d.downtimes[dt.ID] = dt
 		d.emitBrokLocked(domain.BrokDowntime, now, dt)
 		d.refreshDowntimesLocked(now)
+
+	case domain.CmdScheduleContactDowntime:
+		contactName := strings.TrimSpace(cmd.ContactName)
+		if contactName == "" {
+			return fmt.Errorf("contact_name is required")
+		}
+		start := now
+		if cmd.StartTime != nil {
+			start = cmd.StartTime.UTC()
+		}
+		end := start.Add(2 * time.Hour)
+		if cmd.EndTime != nil {
+			end = cmd.EndTime.UTC()
+		}
+		if !end.After(start) {
+			return fmt.Errorf("contact downtime end_time must be after start_time")
+		}
+		id := strings.TrimSpace(cmd.TargetID)
+		if id == "" {
+			id = uuid.NewString()
+		}
+		cd := domain.ContactDowntime{
+			ID:          id,
+			ContactName: contactName,
+			Author:      cmd.Author,
+			Comment:     cmd.Comment,
+			StartTime:   start,
+			EndTime:     end,
+			Active:      !now.Before(start) && now.Before(end),
+			CreatedAt:   now,
+		}
+		d.contactDowntimes[cd.ID] = cd
+		d.emitBrokLocked(domain.BrokContactDowntime, now, cd)
+
+	case domain.CmdCancelContactDowntime:
+		cd, ok := d.contactDowntimes[cmd.TargetID]
+		if !ok {
+			return fmt.Errorf("unknown contact downtime %q", cmd.TargetID)
+		}
+		cd.Cancelled = true
+		cd.Active = false
+		d.contactDowntimes[cd.ID] = cd
+		d.emitBrokLocked(domain.BrokContactDowntime, now, cd)
 
 	case domain.CmdAddComment:
 		c := domain.Comment{
@@ -1465,6 +1598,90 @@ func (d *Daemon) resolveBIModsLocked(names []string) []domain.BusinessImpactModu
 	return out
 }
 
+func (d *Daemon) resolveTriggersLocked(names []string) []domain.Trigger {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]domain.Trigger, 0, len(names))
+	for _, name := range names {
+		if tr, ok := d.triggers[name]; ok {
+			out = append(out, tr)
+		}
+	}
+	return out
+}
+
+func (d *Daemon) isContactInDowntimeLocked(contactName string, now time.Time) bool {
+	for _, cd := range d.contactDowntimes {
+		if cd.ContactName != contactName || cd.Cancelled {
+			continue
+		}
+		if !now.Before(cd.StartTime) && now.Before(cd.EndTime) {
+			return true
+		}
+	}
+	return false
+}
+
+func hostNotificationOptionCode(ev fsm.NotificationEvent, st *domain.HostStatus) string {
+	switch strings.ToUpper(strings.TrimSpace(ev.Type)) {
+	case "RECOVERY":
+		return "r"
+	case "PROBLEM":
+		if strings.EqualFold(ev.State, "UNREACHABLE") || (st != nil && st.State == domain.HostUnreachable) {
+			return "u"
+		}
+		return "d"
+	default:
+		return ""
+	}
+}
+
+func serviceNotificationOptionCode(ev fsm.NotificationEvent, st *domain.ServiceStatus) string {
+	switch strings.ToUpper(strings.TrimSpace(ev.Type)) {
+	case "RECOVERY":
+		return "r"
+	case "PROBLEM":
+		switch strings.ToUpper(strings.TrimSpace(ev.State)) {
+		case "CRITICAL":
+			return "c"
+		case "UNKNOWN":
+			return "u"
+		case "WARNING":
+			return "w"
+		}
+		if st != nil {
+			switch st.State {
+			case domain.ServiceCritical:
+				return "c"
+			case domain.ServiceUnknown:
+				return "u"
+			default:
+				return "w"
+			}
+		}
+		return "w"
+	default:
+		return ""
+	}
+}
+
+func notifOptionAllowed(options []string, code string) bool {
+	if len(options) == 0 {
+		return true
+	}
+	for _, o := range options {
+		lo := strings.ToLower(strings.TrimSpace(o))
+		if lo == "n" || lo == "none" {
+			return false
+		}
+		if code == "" || lo == "a" || lo == "all" || lo == code {
+			return true
+		}
+	}
+	return false
+}
+
 func appendUniqueString(list []string, s string) []string {
 	if s == "" {
 		return list
@@ -1530,40 +1747,50 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 	if ev.UseEsc && len(ev.Targets) > 0 {
 		contacts = ev.Targets
 	}
+	effectiveBI := st.EffectiveBusinessImpact
+	if len(st.Impacts) == 0 || st.BusinessImpact > effectiveBI {
+		effectiveBI = st.BusinessImpact
+	}
+	optCode := hostNotificationOptionCode(ev, st)
+
 	for _, cname := range contacts {
 		c, ok := d.contacts[cname]
 		if !ok || !c.HostNotificationsEnabled {
 			continue
 		}
-		cmdSpec := "notify-log"
-		if len(c.HostNotificationCommands) > 0 {
-			cmdSpec = c.HostNotificationCommands[0]
+		if d.isContactInDowntimeLocked(cname, now) {
+			continue
 		}
-		cmdLine, _ := d.resolveCommandLineLocked(cmdSpec, &cfg, st, nil, nil, cname, ev.Type, comment, now)
-		if cmdLine == "" {
-			cmdLine = "builtin://notify_log"
+
+		cmdSpecs := d.selectHostNotificationCommandsLocked(c, effectiveBI, optCode, now)
+		for _, cmdSpec := range cmdSpecs {
+			cmdLine, _ := d.resolveCommandLineLocked(cmdSpec, &cfg, st, nil, nil, cname, ev.Type, comment, now)
+			if cmdLine == "" {
+				cmdLine = "builtin://notify_log"
+			}
+			cmdName, _ := macro.SplitCommandCall(cmdSpec)
+			d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
+				ID:               uuid.NewString(),
+				Kind:             "notification",
+				ObjectType:       domain.ObjectHost,
+				HostName:         cfg.Name,
+				NotificationType: ev.Type,
+				State:            ev.State,
+				Output:           ev.Output,
+				ContactName:      cname,
+				ContactEmail:     c.Email,
+				CommandName:      cmdName,
+				CommandLine:      cmdLine,
+				Author:           author,
+				Comment:          comment,
+				Timeout:          10 * time.Second,
+				CreatedAt:        now,
+				Realm:            cfg.Realm,
+				Scheduler:        d.opts.Name,
+			})
 		}
-		cmdName, _ := macro.SplitCommandCall(cmdSpec)
-		d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
-			ID:               uuid.NewString(),
-			Kind:             "notification",
-			ObjectType:       domain.ObjectHost,
-			HostName:         cfg.Name,
-			NotificationType: ev.Type,
-			State:            ev.State,
-			Output:           ev.Output,
-			ContactName:      cname,
-			ContactEmail:     c.Email,
-			CommandName:      cmdName,
-			CommandLine:      cmdLine,
-			Author:           author,
-			Comment:          comment,
-			Timeout:          10 * time.Second,
-			CreatedAt:        now,
-			Realm:            cfg.Realm,
-			Scheduler:        d.opts.Name,
-		})
 	}
+	d.stats.ActionsQueued = int64(len(d.actionQueue))
 }
 
 func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domain.ServiceStatus, ev fsm.NotificationEvent, author, comment string, now time.Time) {
@@ -1571,6 +1798,12 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 	if ev.UseEsc && len(ev.Targets) > 0 {
 		contacts = ev.Targets
 	}
+	effectiveBI := st.EffectiveBusinessImpact
+	if len(st.Impacts) == 0 || st.BusinessImpact > effectiveBI {
+		effectiveBI = st.BusinessImpact
+	}
+	optCode := serviceNotificationOptionCode(ev, st)
+
 	hCfg := d.hostCfg[cfg.HostName]
 	hSt := d.hosts[cfg.HostName]
 	for _, cname := range contacts {
@@ -1578,36 +1811,138 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 		if !ok || !c.ServiceNotificationsEnabled {
 			continue
 		}
-		cmdSpec := "notify-log"
-		if len(c.ServiceNotificationCommands) > 0 {
-			cmdSpec = c.ServiceNotificationCommands[0]
+		if d.isContactInDowntimeLocked(cname, now) {
+			continue
 		}
-		cmdLine, _ := d.resolveCommandLineLocked(cmdSpec, &hCfg, hSt, &cfg, st, cname, ev.Type, comment, now)
-		if cmdLine == "" {
-			cmdLine = "builtin://notify_log"
+
+		cmdSpecs := d.selectServiceNotificationCommandsLocked(c, effectiveBI, optCode, now)
+		for _, cmdSpec := range cmdSpecs {
+			cmdLine, _ := d.resolveCommandLineLocked(cmdSpec, &hCfg, hSt, &cfg, st, cname, ev.Type, comment, now)
+			if cmdLine == "" {
+				cmdLine = "builtin://notify_log"
+			}
+			cmdName, _ := macro.SplitCommandCall(cmdSpec)
+			d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
+				ID:               uuid.NewString(),
+				Kind:             "notification",
+				ObjectType:       domain.ObjectService,
+				HostName:         cfg.HostName,
+				ServiceDesc:      cfg.Description,
+				NotificationType: ev.Type,
+				State:            ev.State,
+				Output:           ev.Output,
+				ContactName:      cname,
+				ContactEmail:     c.Email,
+				CommandName:      cmdName,
+				CommandLine:      cmdLine,
+				Author:           author,
+				Comment:          comment,
+				Timeout:          10 * time.Second,
+				CreatedAt:        now,
+				Realm:            cfg.Realm,
+				Scheduler:        d.opts.Name,
+			})
 		}
-		cmdName, _ := macro.SplitCommandCall(cmdSpec)
-		d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
-			ID:               uuid.NewString(),
-			Kind:             "notification",
-			ObjectType:       domain.ObjectService,
-			HostName:         cfg.HostName,
-			ServiceDesc:      cfg.Description,
-			NotificationType: ev.Type,
-			State:            ev.State,
-			Output:           ev.Output,
-			ContactName:      cname,
-			ContactEmail:     c.Email,
-			CommandName:      cmdName,
-			CommandLine:      cmdLine,
-			Author:           author,
-			Comment:          comment,
-			Timeout:          10 * time.Second,
-			CreatedAt:        now,
-			Realm:            cfg.Realm,
-			Scheduler:        d.opts.Name,
-		})
 	}
+	d.stats.ActionsQueued = int64(len(d.actionQueue))
+}
+
+func (d *Daemon) selectHostNotificationCommandsLocked(c domain.Contact, effectiveBI domain.BusinessImpact, optCode string, now time.Time) []string {
+	if len(c.NotificationWays) == 0 {
+		if c.HostNotificationPeriod != "" && d.periods != nil && !d.periods.IsActive(c.HostNotificationPeriod, now) {
+			return nil
+		}
+		if !notifOptionAllowed(c.HostNotificationOptions, optCode) {
+			return nil
+		}
+		if len(c.HostNotificationCommands) > 0 {
+			return c.HostNotificationCommands
+		}
+		return []string{"notify-log"}
+	}
+
+	var cmds []string
+	for _, wayName := range c.NotificationWays {
+		way, ok := d.notificationWays[wayName]
+		if !ok {
+			continue
+		}
+		if effectiveBI < way.MinBusinessImpact {
+			continue
+		}
+		period := way.HostNotificationPeriod
+		if period == "" {
+			period = c.HostNotificationPeriod
+		}
+		if period != "" && d.periods != nil && !d.periods.IsActive(period, now) {
+			continue
+		}
+		opts := way.HostNotificationOptions
+		if len(opts) == 0 {
+			opts = c.HostNotificationOptions
+		}
+		if !notifOptionAllowed(opts, optCode) {
+			continue
+		}
+		wayCmds := way.HostNotificationCommands
+		if len(wayCmds) == 0 {
+			wayCmds = c.HostNotificationCommands
+		}
+		if len(wayCmds) == 0 {
+			wayCmds = []string{"notify-log"}
+		}
+		cmds = append(cmds, wayCmds...)
+	}
+	return cmds
+}
+
+func (d *Daemon) selectServiceNotificationCommandsLocked(c domain.Contact, effectiveBI domain.BusinessImpact, optCode string, now time.Time) []string {
+	if len(c.NotificationWays) == 0 {
+		if c.ServiceNotificationPeriod != "" && d.periods != nil && !d.periods.IsActive(c.ServiceNotificationPeriod, now) {
+			return nil
+		}
+		if !notifOptionAllowed(c.ServiceNotificationOptions, optCode) {
+			return nil
+		}
+		if len(c.ServiceNotificationCommands) > 0 {
+			return c.ServiceNotificationCommands
+		}
+		return []string{"notify-log"}
+	}
+
+	var cmds []string
+	for _, wayName := range c.NotificationWays {
+		way, ok := d.notificationWays[wayName]
+		if !ok {
+			continue
+		}
+		if effectiveBI < way.MinBusinessImpact {
+			continue
+		}
+		period := way.ServiceNotificationPeriod
+		if period == "" {
+			period = c.ServiceNotificationPeriod
+		}
+		if period != "" && d.periods != nil && !d.periods.IsActive(period, now) {
+			continue
+		}
+		opts := way.ServiceNotificationOptions
+		if len(opts) == 0 {
+			opts = c.ServiceNotificationOptions
+		}
+		if !notifOptionAllowed(opts, optCode) {
+			continue
+		}
+		wayCmds := way.ServiceNotificationCommands
+		if len(wayCmds) == 0 {
+			wayCmds = c.ServiceNotificationCommands
+		}
+		if len(wayCmds) == 0 {
+			wayCmds = []string{"notify-log"}
+		}
+		cmds = append(cmds, wayCmds...)
+	}
+	return cmds
 }
 
 func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostStatus, ev *fsm.EventHandlerEvent, now time.Time) {
@@ -1788,6 +2123,14 @@ func (d *Daemon) refreshDowntimesLocked(now time.Time) {
 			d.emitBrokLocked(domain.BrokServiceStatus, now, s.Clone())
 		}
 	}
+	for id, cd := range d.contactDowntimes {
+		active := !cd.Cancelled && !now.Before(cd.StartTime) && now.Before(cd.EndTime)
+		if active != cd.Active {
+			cd.Active = active
+			d.contactDowntimes[id] = cd
+			d.emitBrokLocked(domain.BrokContactDowntime, now, cd)
+		}
+	}
 }
 
 func (d *Daemon) emitPerfdataLocked(hostName, svcDesc string, metrics []domain.PerfMetric, ts time.Time) {
@@ -1810,6 +2153,7 @@ func (d *Daemon) emitInitialSyncLocked(now time.Time) {
 		Downtimes:        make([]domain.Downtime, 0, len(d.downtimes)),
 		Acknowledgements: make([]domain.Acknowledgement, 0, len(d.acks)),
 		Comments:         make([]domain.Comment, 0, len(d.comments)),
+		ContactDowntimes: make([]domain.ContactDowntime, 0, len(d.contactDowntimes)),
 	}
 	for _, h := range d.hosts {
 		payload.Hosts = append(payload.Hosts, *h.Clone())
@@ -1825,6 +2169,9 @@ func (d *Daemon) emitInitialSyncLocked(now time.Time) {
 	}
 	for _, c := range d.comments {
 		payload.Comments = append(payload.Comments, c)
+	}
+	for _, cd := range d.contactDowntimes {
+		payload.ContactDowntimes = append(payload.ContactDowntimes, cd)
 	}
 	d.emitBrokLocked(domain.BrokInitialSync, now, payload)
 }

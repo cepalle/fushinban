@@ -1,0 +1,95 @@
+{{- $fullname := include "shinken-go.fullname" . -}}
+{{- $labels := include "shinken-go.labels" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-poller
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: rpc
+      port: {{ .Values.poller.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-poller
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 4 }}
+spec:
+  replicas: {{ .Values.poller.replicas }}
+  selector:
+    matchLabels:
+      {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: poller
+          image: {{ include "shinken-go.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - poller
+            - --name
+            - poller-1
+            - --realm
+            - {{ .Values.poller.realm | quote }}
+            - --listen
+            - {{ printf ":%v" .Values.poller.port | quote }}
+            - --advertise
+            - {{ printf "%s-poller" $fullname | quote }}
+            - --port
+            - {{ .Values.poller.port | quote }}
+            - --workers
+            - {{ .Values.poller.workers | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.poller.port }}
+              protocol: TCP
+          env:
+            - name: SHINKEN_ALLOW_EXTERNAL_PLUGINS
+              value: {{ .Values.poller.allowExternalPlugins | quote }}
+            {{- if .Values.poller.pluginDir }}
+            - name: SHINKEN_PLUGIN_DIR
+              value: {{ .Values.poller.pluginDir | quote }}
+            {{- end }}
+            {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+          {{- if .Values.rpcTLS.enabled }}
+          volumeMounts:
+            {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.poller.resources | nindent 12 }}
+      {{- if .Values.rpcTLS.enabled }}
+      volumes:
+        {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
+      {{- end }}

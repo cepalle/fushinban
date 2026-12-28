@@ -1,0 +1,181 @@
+{{- $fullname := include "shinken-go.fullname" . -}}
+{{- $labels := include "shinken-go.labels" . -}}
+{{- $secretName := include "shinken-go.secretName" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-broker
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 4 }}
+spec:
+  type: {{ .Values.broker.service.type }}
+  ports:
+    - name: rpc
+      port: {{ .Values.broker.rpcPort }}
+      targetPort: rpc
+      protocol: TCP
+    - name: api
+      port: {{ .Values.broker.apiPort }}
+      targetPort: api
+      protocol: TCP
+    {{- if .Values.broker.livestatus.enabled }}
+    - name: livestatus
+      port: {{ .Values.broker.livestatus.port }}
+      targetPort: livestatus
+      protocol: TCP
+    {{- end }}
+  selector:
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-broker
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 4 }}
+spec:
+  replicas: {{ .Values.broker.replicas }}
+  selector:
+    matchLabels:
+      {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: broker
+          image: {{ include "shinken-go.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - broker
+            - --name
+            - broker-1
+            - --realm
+            - {{ .Values.broker.realm | quote }}
+            - --listen
+            - {{ printf ":%v" .Values.broker.rpcPort | quote }}
+            - --api-addr
+            - {{ printf ":%v" .Values.broker.apiPort | quote }}
+            - --livestatus-addr
+            {{- if .Values.broker.livestatus.enabled }}
+            - {{ printf ":%v" .Values.broker.livestatus.port | quote }}
+            {{- else }}
+            - ""
+            {{- end }}
+            - --advertise
+            - {{ printf "%s-broker" $fullname | quote }}
+            - --port
+            - {{ .Values.broker.rpcPort | quote }}
+            - --arbiter-url
+            - {{ printf "%s://%s-arbiter:%v" (include "shinken-go.rpcScheme" .) $fullname .Values.arbiter.primary.port | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.broker.rpcPort }}
+              protocol: TCP
+            - name: api
+              containerPort: {{ .Values.broker.apiPort }}
+              protocol: TCP
+            {{- if .Values.broker.livestatus.enabled }}
+            - name: livestatus
+              containerPort: {{ .Values.broker.livestatus.port }}
+              protocol: TCP
+            {{- end }}
+          env:
+            {{- if .Values.postgresql.enabled }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: postgres-password
+            - name: SHINKEN_DATABASE_URL
+              value: {{ printf "postgres://%s:$(POSTGRES_PASSWORD)@%s-postgres:%v/%s?sslmode=%s" .Values.postgresql.auth.username $fullname .Values.postgresql.port .Values.postgresql.auth.database .Values.postgresql.sslMode | quote }}
+            {{- else if .Values.postgresql.externalUrl }}
+            - name: SHINKEN_DATABASE_URL
+              value: {{ .Values.postgresql.externalUrl | quote }}
+            {{- end }}
+            - name: SHINKEN_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: jwt-secret
+            - name: SHINKEN_ADMIN_USER
+              value: {{ .Values.security.adminUser | quote }}
+            - name: SHINKEN_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: admin-password
+            {{- if .Values.security.corsOrigins }}
+            - name: SHINKEN_CORS_ORIGINS
+              value: {{ .Values.security.corsOrigins | quote }}
+            {{- end }}
+            - name: SHINKEN_RETENTION_PERFDATA_DAYS
+              value: {{ .Values.retention.perfdataDays | quote }}
+            - name: SHINKEN_RETENTION_HOURLY_ROLLUP_DAYS
+              value: {{ .Values.retention.hourlyRollupDays | quote }}
+            - name: SHINKEN_RETENTION_HISTORY_DAYS
+              value: {{ .Values.retention.historyDays | quote }}
+            - name: SHINKEN_RETENTION_NOTIFICATION_DAYS
+              value: {{ .Values.retention.notificationDays | quote }}
+            - name: SHINKEN_RETENTION_AUDIT_DAYS
+              value: {{ .Values.retention.auditDays | quote }}
+            - name: SHINKEN_RETENTION_INTERVAL
+              value: {{ .Values.retention.maintenanceInterval | quote }}
+            {{- if .Values.oidc.enabled }}
+            - name: SHINKEN_OIDC_ISSUER_URL
+              value: {{ .Values.oidc.issuerURL | quote }}
+            - name: SHINKEN_OIDC_CLIENT_ID
+              value: {{ .Values.oidc.clientID | quote }}
+            - name: SHINKEN_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: oidc-client-secret
+            - name: SHINKEN_OIDC_REDIRECT_URL
+              value: {{ .Values.oidc.redirectURL | quote }}
+            - name: SHINKEN_OIDC_SCOPES
+              value: {{ .Values.oidc.scopes | quote }}
+            - name: SHINKEN_OIDC_ADMIN_GROUPS
+              value: {{ join "," .Values.oidc.adminGroups | quote }}
+            - name: SHINKEN_OIDC_OPERATOR_GROUPS
+              value: {{ join "," .Values.oidc.operatorGroups | quote }}
+            - name: SHINKEN_OIDC_DEFAULT_ROLE
+              value: {{ .Values.oidc.defaultRole | quote }}
+            - name: SHINKEN_OIDC_DISPLAY_NAME
+              value: {{ .Values.oidc.displayName | quote }}
+            {{- end }}
+            {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+          {{- if .Values.rpcTLS.enabled }}
+          volumeMounts:
+            {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: api
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: api
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.broker.resources | nindent 12 }}
+      {{- if .Values.rpcTLS.enabled }}
+      volumes:
+        {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,175 @@
+{{- $fullname := include "shinken-go.fullname" . -}}
+{{- $labels := include "shinken-go.labels" . -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-scheduler
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: rpc
+      port: {{ .Values.scheduler.primary.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-scheduler
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
+spec:
+  replicas: {{ .Values.scheduler.primary.replicas }}
+  selector:
+    matchLabels:
+      {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: scheduler
+          image: {{ include "shinken-go.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - scheduler
+            - --name
+            - scheduler-1
+            - --realm
+            - {{ .Values.scheduler.realm | quote }}
+            - --listen
+            - {{ printf ":%v" .Values.scheduler.primary.port | quote }}
+            - --advertise
+            - {{ printf "%s-scheduler" $fullname | quote }}
+            - --port
+            - {{ .Values.scheduler.primary.port | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.scheduler.primary.port }}
+              protocol: TCP
+          env:
+            {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+          {{- if .Values.rpcTLS.enabled }}
+          volumeMounts:
+            {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.scheduler.primary.resources | nindent 12 }}
+      {{- if .Values.rpcTLS.enabled }}
+      volumes:
+        {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
+      {{- end }}
+{{- if .Values.scheduler.spare.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-scheduler-spare
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: rpc
+      port: {{ .Values.scheduler.spare.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-scheduler-spare
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 4 }}
+spec:
+  replicas: {{ .Values.scheduler.spare.replicas }}
+  selector:
+    matchLabels:
+      {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- $labels | nindent 8 }}
+        {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 8 }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: scheduler-spare
+          image: {{ include "shinken-go.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          args:
+            - scheduler
+            - --name
+            - scheduler-spare
+            - --realm
+            - {{ .Values.scheduler.realm | quote }}
+            - --listen
+            - {{ printf ":%v" .Values.scheduler.spare.port | quote }}
+            - --advertise
+            - {{ printf "%s-scheduler-spare" $fullname | quote }}
+            - --port
+            - {{ .Values.scheduler.spare.port | quote }}
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.scheduler.spare.port }}
+              protocol: TCP
+          env:
+            {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+          {{- if .Values.rpcTLS.enabled }}
+          volumeMounts:
+            {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          {{- end }}
+          livenessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: rpc
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.scheduler.spare.resources | nindent 12 }}
+      {{- if .Values.rpcTLS.enabled }}
+      volumes:
+        {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
+      {{- end }}
+{{- end }}

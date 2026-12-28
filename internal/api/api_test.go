@@ -5,19 +5,25 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
@@ -611,5 +617,829 @@ func TestAPI_LivestatusSharedEngine(t *testing.T) {
 	code, _, _ = runLS("GET unknown_table\n")
 	if code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on unknown table, got %d", code)
+	}
+}
+
+type mockGlobalCmdBroker struct {
+	mu   sync.Mutex
+	cmds []domain.ExternalCommand
+}
+
+func (m *mockGlobalCmdBroker) SendGlobalCommand(_ context.Context, cmd domain.ExternalCommand) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.cmds = append(m.cmds, cmd)
+	return nil
+}
+
+func (m *mockGlobalCmdBroker) snapshot() []domain.ExternalCommand {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]domain.ExternalCommand(nil), m.cmds...)
+}
+
+type mockConfigFileBroker struct {
+	mu        sync.Mutex
+	files     map[string]domain.ConfigFileEntry
+	protected map[string]bool
+	version   int
+}
+
+func newMockConfigFileBroker(initial map[string]string) *mockConfigFileBroker {
+	m := &mockConfigFileBroker{
+		files:     make(map[string]domain.ConfigFileEntry, len(initial)),
+		protected: map[string]bool{"shinken.cfg": true},
+	}
+	now := time.Now().UTC()
+	for p, c := range initial {
+		sum := sha256.Sum256([]byte(c))
+		m.files[p] = domain.ConfigFileEntry{
+			Path:      p,
+			Content:   c,
+			SHA256:    hex.EncodeToString(sum[:]),
+			Size:      int64(len(c)),
+			UpdatedAt: now,
+		}
+	}
+	return m
+}
+
+func (m *mockConfigFileBroker) ListConfigFiles(_ context.Context) ([]domain.ConfigFileEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]domain.ConfigFileEntry, 0, len(m.files))
+	for _, f := range m.files {
+		f.Content = ""
+		out = append(out, f)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+func (m *mockConfigFileBroker) GetConfigFile(_ context.Context, relPath string) (*domain.ConfigFileEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.files[relPath]
+	if !ok {
+		return nil, fmt.Errorf("config file %q not found", relPath)
+	}
+	cp := f
+	return &cp, nil
+}
+
+func (m *mockConfigFileBroker) SaveConfigFile(_ context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if strings.Contains(req.Path, "..") || !strings.HasSuffix(req.Path, ".cfg") {
+		return rpc.SaveConfigFileResponse{OK: false, Message: "invalid config path"}, errors.New("invalid config path")
+	}
+	if strings.Contains(req.Content, "INVALID_CONFIG") {
+		return rpc.SaveConfigFileResponse{OK: false, Message: "validation failed: unknown check_command"}, errors.New("validation failed: unknown check_command")
+	}
+	prev := ""
+	if existing, ok := m.files[req.Path]; ok {
+		prev = existing.Content
+	}
+	sum := sha256.Sum256([]byte(req.Content))
+	sha := hex.EncodeToString(sum[:])
+	m.files[req.Path] = domain.ConfigFileEntry{
+		Path:      req.Path,
+		Content:   req.Content,
+		SHA256:    sha,
+		Size:      int64(len(req.Content)),
+		UpdatedAt: time.Now().UTC(),
+	}
+	m.version++
+	return rpc.SaveConfigFileResponse{
+		OK:              true,
+		Path:            req.Path,
+		SHA256:          sha,
+		PreviousContent: prev,
+		ConfigHash:      fmt.Sprintf("hash-v%d", m.version),
+		Message:         "validated and reloaded",
+	}, nil
+}
+
+func (m *mockConfigFileBroker) DeleteConfigFile(_ context.Context, relPath string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.protected[relPath] {
+		return errors.New("cannot delete protected core config file")
+	}
+	if _, ok := m.files[relPath]; !ok {
+		return fmt.Errorf("config file %q not found", relPath)
+	}
+	delete(m.files, relPath)
+	return nil
+}
+
+func seedTestUsers(t *testing.T, srv *Server, st store.Store) (adminTok, opTok, viewerTok string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := srv.Auth().SeedDefaultAdmin(ctx, st, "admin", "adminpass"); err != nil {
+		t.Fatalf("seed admin: %v", err)
+	}
+	handler := srv.Handler()
+	adminTok = loginForToken(t, handler, "admin", "adminpass")
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/users", adminTok, map[string]string{
+		"username": "op1", "password": "op1password", "role": "operator", "display_name": "Operator",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create operator failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/users", adminTok, map[string]string{
+		"username": "viewer1", "password": "viewerpass", "role": "viewer", "display_name": "Viewer",
+	}); rec.Code != http.StatusCreated {
+		t.Fatalf("create viewer failed: %d %s", rec.Code, rec.Body.String())
+	}
+	opTok = loginForToken(t, handler, "op1", "op1password")
+	viewerTok = loginForToken(t, handler, "viewer1", "viewerpass")
+	return adminTok, opTok, viewerTok
+}
+
+func TestAPI_OIDCConfigDisabledAndEnabled(t *testing.T) {
+	st := memory.New()
+	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+
+	// 1. Explicitly disabled OIDC config.
+	disabledSrv := NewServer(Options{
+		Broker:    brk,
+		Store:     st,
+		JWTSecret: "test-secret",
+		OIDC:      &OIDCConfig{},
+	})
+	rec := doAPIReq(disabledSrv.Handler(), http.MethodGet, "/api/v1/auth/oidc/config", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on oidc config (disabled), got %d %s", rec.Code, rec.Body.String())
+	}
+	var cfgResp struct {
+		Enabled      bool   `json:"enabled"`
+		ProviderName string `json:"provider_name"`
+		LoginURL     string `json:"login_url"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatalf("decode oidc config: %v", err)
+	}
+	if cfgResp.Enabled || cfgResp.LoginURL != "/api/v1/auth/oidc/login" {
+		t.Fatalf("unexpected disabled oidc config: %+v", cfgResp)
+	}
+	if recLogin := doAPIReq(disabledSrv.Handler(), http.MethodGet, "/api/v1/auth/oidc/login", "", nil); recLogin.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on oidc login when disabled, got %d", recLogin.Code)
+	}
+
+	// 2. Explicitly enabled OIDC config via Options.OIDC.
+	enabledSrv := NewServer(Options{
+		Broker:    brk,
+		Store:     st,
+		JWTSecret: "test-secret",
+		OIDC: &OIDCConfig{
+			IssuerURL:   "https://idp.example.test",
+			ClientID:    "shinken-web",
+			RedirectURL: "https://shinken.example.test/api/v1/auth/oidc/callback",
+			DisplayName: "Keycloak SSO",
+		},
+	})
+	rec = doAPIReq(enabledSrv.Handler(), http.MethodGet, "/api/v1/auth/oidc/config", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on oidc config (enabled), got %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatalf("decode enabled oidc config: %v", err)
+	}
+	if !cfgResp.Enabled || cfgResp.ProviderName != "Keycloak SSO" || cfgResp.LoginURL != "/api/v1/auth/oidc/login" {
+		t.Fatalf("unexpected enabled oidc config: %+v", cfgResp)
+	}
+
+	// 3. Fallback to OIDCConfigFromEnv when Options.OIDC is nil.
+	t.Setenv("SHINKEN_OIDC_ISSUER_URL", "https://env-idp.example.test")
+	t.Setenv("SHINKEN_OIDC_CLIENT_ID", "env-client")
+	t.Setenv("SHINKEN_OIDC_REDIRECT_URL", "https://shinken.example.test/api/v1/auth/oidc/callback")
+	t.Setenv("SHINKEN_OIDC_DISPLAY_NAME", "Env Okta")
+
+	envSrv := NewServer(Options{
+		Broker:    brk,
+		Store:     st,
+		JWTSecret: "test-secret",
+	})
+	rec = doAPIReq(envSrv.Handler(), http.MethodGet, "/api/v1/auth/oidc/config", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on env oidc config, got %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &cfgResp); err != nil {
+		t.Fatalf("decode env oidc config: %v", err)
+	}
+	if !cfgResp.Enabled || cfgResp.ProviderName != "Env Okta" {
+		t.Fatalf("unexpected env oidc config: %+v", cfgResp)
+	}
+}
+
+func TestAPI_ContactDowntimesAndRBAC(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	srv := NewServer(Options{
+		Broker:         brk,
+		Store:          st,
+		JWTSecret:      "test-secret",
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	mockGlobal := &mockGlobalCmdBroker{}
+	srv.globalCmds = mockGlobal
+	_, opTok, viewerTok := seedTestUsers(t, srv, st)
+	handler := srv.Handler()
+
+	// Empty list returns [] rather than null.
+	rec := doAPIReq(handler, http.MethodGet, "/api/v1/contact-downtimes", viewerTok, nil)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
+		t.Fatalf("expected 200 [], got %d %s", rec.Code, rec.Body.String())
+	}
+
+	now := time.Now().UTC()
+	_ = st.UpsertContactDowntime(ctx, domain.ContactDowntime{
+		ID: "cd-1", ContactName: "alice", Author: "op1", Comment: "PTO",
+		StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(2 * time.Hour), Active: true,
+	})
+	_ = st.UpsertContactDowntime(ctx, domain.ContactDowntime{
+		ID: "cd-2", ContactName: "bob", Author: "op1", Comment: "Old",
+		StartTime: now.Add(-4 * time.Hour), EndTime: now.Add(-2 * time.Hour), Active: false,
+	})
+
+	// Viewer lists all, by contact, and active-only.
+	rec = doAPIReq(handler, http.MethodGet, "/api/v1/contact-downtimes", viewerTok, nil)
+	var list []domain.ContactDowntime
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != http.StatusOK || len(list) != 2 {
+		t.Fatalf("expected 2 contact downtimes, got %d len=%d", rec.Code, len(list))
+	}
+
+	rec = doAPIReq(handler, http.MethodGet, "/api/v1/contact-downtimes?contact=alice&active=true", viewerTok, nil)
+	list = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &list)
+	if rec.Code != http.StatusOK || len(list) != 1 || list[0].ContactName != "alice" {
+		t.Fatalf("expected 1 active downtime for alice, got %d %+v", rec.Code, list)
+	}
+
+	// Viewer blocked from scheduling or canceling contact downtimes.
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/contact-downtime", viewerTok, map[string]any{
+		"contact_name": "alice", "comment": "nope",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer POST contact-downtime, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodDelete, "/api/v1/commands/contact-downtime/cd-1", viewerTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer DELETE contact-downtime, got %d", rec.Code)
+	}
+
+	// Validation errors.
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/contact-downtime", opTok, map[string]any{
+		"contact_name": "   ",
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty contact_name, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/contact-downtime", opTok, map[string]any{
+		"contact_name": "alice",
+		"start_time":   now.Add(2 * time.Hour),
+		"end_time":     now.Add(1 * time.Hour),
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when end_time <= start_time, got %d", rec.Code)
+	}
+
+	// Operator schedules contact downtime (defaults start=now, end=start+2h) and cancels one.
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/commands/contact-downtime", opTok, map[string]any{
+		"contact_name": "alice",
+		"comment":      "On vacation",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("schedule contact downtime failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doAPIReq(handler, http.MethodDelete, "/api/v1/commands/contact-downtime/cd-1", opTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel contact downtime failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	cmds := mockGlobal.snapshot()
+	if len(cmds) != 2 {
+		t.Fatalf("expected 2 global commands dispatched, got %d", len(cmds))
+	}
+	if cmds[0].Kind != domain.CmdScheduleContactDowntime || cmds[0].ContactName != "alice" || cmds[0].Author != "op1" {
+		t.Fatalf("unexpected schedule command: %+v", cmds[0])
+	}
+	if cmds[0].StartTime == nil || cmds[0].EndTime == nil || cmds[0].EndTime.Sub(*cmds[0].StartTime) != 2*time.Hour {
+		t.Fatalf("expected default 2h downtime window, got start=%v end=%v", cmds[0].StartTime, cmds[0].EndTime)
+	}
+	if cmds[1].Kind != domain.CmdCancelContactDowntime || cmds[1].TargetID != "cd-1" || cmds[1].Author != "op1" {
+		t.Fatalf("unexpected cancel command: %+v", cmds[1])
+	}
+
+	audits, _ := st.ListAudit(ctx, store.HistoryFilter{Limit: 20})
+	seen := make(map[string]bool)
+	for _, a := range audits {
+		seen[a.Action] = true
+	}
+	if !seen["SCHEDULE_CONTACT_DOWNTIME"] || !seen["CANCEL_CONTACT_DOWNTIME"] {
+		t.Fatalf("expected contact downtime audit entries, got %+v", audits)
+	}
+}
+
+func TestAPI_RawExternalCommand(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+
+	var mu sync.Mutex
+	var schedCmds []domain.ExternalCommand
+	var passiveReqs []rpc.PassiveCheckRequest
+	schedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/command":
+			var cmd domain.ExternalCommand
+			_ = json.NewDecoder(r.Body).Decode(&cmd)
+			mu.Lock()
+			schedCmds = append(schedCmds, cmd)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case "/rpc/passive":
+			var req rpc.PassiveCheckRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			passiveReqs = append(passiveReqs, req)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer schedSrv.Close()
+
+	schedAddr := schedSrv.Listener.Addr().(*net.TCPAddr)
+	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	pushPayload, _ := json.Marshal(rpc.PushConfigRequest{
+		ConfigHash: "h1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{{
+				Name: "sched-1", Role: domain.RoleScheduler, Realm: "All",
+				Address: schedAddr.IP.String(), Port: schedAddr.Port, Active: true,
+			}},
+		},
+	})
+	pushRec := httptest.NewRecorder()
+	brk.Handler().ServeHTTP(pushRec, httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(pushPayload)))
+	if pushRec.Code != http.StatusOK {
+		t.Fatalf("push broker config failed: %d %s", pushRec.Code, pushRec.Body.String())
+	}
+
+	srv := NewServer(Options{
+		Broker:         brk,
+		Store:          st,
+		JWTSecret:      "test-secret",
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	mockGlobal := &mockGlobalCmdBroker{}
+	srv.globalCmds = mockGlobal
+	_, opTok, viewerTok := seedTestUsers(t, srv, st)
+	handler := srv.Handler()
+
+	// Viewer blocked with 403.
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", viewerTok, map[string]string{
+		"command": "SCHEDULE_FORCED_HOST_CHECK;web-01",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer raw command, got %d", rec.Code)
+	}
+
+	// Invalid raw commands return 400.
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
+		"command": "",
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty raw command, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
+		"command": "[1700000000] UNKNOWN_COMMAND;foo",
+	}); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported raw command, got %d", rec.Code)
+	}
+
+	// Valid host command -> routes to scheduler /rpc/command.
+	rec := doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
+		"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;op1;Working on it",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raw host ack failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var rawResp struct {
+		OK         bool   `json:"ok"`
+		ParsedKind string `json:"parsed_kind"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &rawResp)
+	if !rawResp.OK || rawResp.ParsedKind != string(domain.CmdAcknowledge) {
+		t.Fatalf("unexpected raw ack response: %+v", rawResp)
+	}
+
+	// Valid passive check -> routes to broker.SubmitPassive -> scheduler /rpc/passive.
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
+		"command": "PROCESS_SERVICE_CHECK_RESULT;web-01;HTTP;2;CRITICAL - timeout | latency=420ms",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raw passive check failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &rawResp)
+	if !rawResp.OK || rawResp.ParsedKind != string(domain.CmdPassiveCheckResult) {
+		t.Fatalf("unexpected raw passive response: %+v", rawResp)
+	}
+
+	// Valid contact downtime -> routes to globalCommandBroker.
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
+		"command": "SCHEDULE_CONTACT_DOWNTIME;oncall;1700000000;1700003600;op1;Maintenance",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raw contact downtime failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &rawResp)
+	if !rawResp.OK || rawResp.ParsedKind != string(domain.CmdScheduleContactDowntime) {
+		t.Fatalf("unexpected raw contact downtime response: %+v", rawResp)
+	}
+
+	// Hostless cancel downtime -> routes to globalCommandBroker.
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
+		"command": "DEL_HOST_DOWNTIME;dt-77",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("raw del host downtime failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	gotSched := len(schedCmds)
+	gotPassive := len(passiveReqs)
+	var firstPassive rpc.PassiveCheckRequest
+	if gotPassive > 0 {
+		firstPassive = passiveReqs[0]
+	}
+	mu.Unlock()
+	if gotSched != 1 || gotPassive != 1 {
+		t.Fatalf("expected 1 scheduler cmd & 1 passive check, got sched=%d passive=%d", gotSched, gotPassive)
+	}
+	if firstPassive.HostName != "web-01" || firstPassive.ServiceDesc != "HTTP" || firstPassive.ExitCode != 2 || firstPassive.PerfdataRaw != "latency=420ms" {
+		t.Fatalf("unexpected passive check payload: %+v", firstPassive)
+	}
+	globalCmds := mockGlobal.snapshot()
+	if len(globalCmds) != 2 || globalCmds[0].Kind != domain.CmdScheduleContactDowntime || globalCmds[1].Kind != domain.CmdCancelDowntime {
+		t.Fatalf("unexpected global commands: %+v", globalCmds)
+	}
+
+	audits, _ := st.ListAudit(ctx, store.HistoryFilter{Limit: 20})
+	rawAuditCount := 0
+	for _, a := range audits {
+		if a.Action == "RAW_EXTERNAL_COMMAND" {
+			rawAuditCount++
+		}
+	}
+	if rawAuditCount != 4 {
+		t.Fatalf("expected 4 RAW_EXTERNAL_COMMAND audits, got %d", rawAuditCount)
+	}
+}
+
+func TestAPI_ConfigFileEditorRevisionsAndRollback(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	srv := NewServer(Options{
+		Store:          st,
+		JWTSecret:      "test-secret",
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	adminTok, opTok, viewerTok := seedTestUsers(t, srv, st)
+	handler := srv.Handler()
+
+	// Without configFileBroker capability, endpoints return 503.
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/files", viewerTok, nil); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 without configFileBroker, got %d", rec.Code)
+	}
+
+	mockCF := newMockConfigFileBroker(map[string]string{
+		"shinken.cfg": "define realm { realm_name All }",
+		"hosts.cfg":   "define host { host_name web-01\n address 10.0.0.1\n }",
+		"extra.cfg":   "define host { host_name temp-01\n address 10.0.0.9\n }",
+	})
+	srv.configFiles = mockCF
+
+	// List files (viewer+).
+	rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/files", viewerTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list config files failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var listResp struct {
+		Files []domain.ConfigFileEntry `json:"files"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &listResp)
+	if len(listResp.Files) != 3 {
+		t.Fatalf("expected 3 config files, got %+v", listResp.Files)
+	}
+
+	// Get file validation & 404.
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/file", viewerTok, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when path missing, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/file?path=missing.cfg", viewerTok, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for missing file, got %d", rec.Code)
+	}
+	rec = doAPIReq(handler, http.MethodGet, "/api/v1/config/file?path=hosts.cfg", viewerTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get hosts.cfg failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var fileEntry domain.ConfigFileEntry
+	_ = json.Unmarshal(rec.Body.Bytes(), &fileEntry)
+	if !strings.Contains(fileEntry.Content, "web-01") {
+		t.Fatalf("unexpected hosts.cfg content: %+v", fileEntry)
+	}
+
+	// RBAC: viewer and operator blocked from PUT/DELETE/rollback.
+	for _, tok := range []string{viewerTok, opTok} {
+		if rec := doAPIReq(handler, http.MethodPut, "/api/v1/config/file", tok, map[string]string{
+			"path": "hosts.cfg", "content": "define host { host_name web-02 }",
+		}); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin PUT config file, got %d", rec.Code)
+		}
+		if rec := doAPIReq(handler, http.MethodDelete, "/api/v1/config/file?path=extra.cfg", tok, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin DELETE config file, got %d", rec.Code)
+		}
+		if rec := doAPIReq(handler, http.MethodPost, "/api/v1/config/revisions/1/rollback", tok, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin rollback, got %d", rec.Code)
+		}
+	}
+
+	// Admin invalid config rejected with 422 and clear detail.
+	rec = doAPIReq(handler, http.MethodPut, "/api/v1/config/file", adminTok, map[string]string{
+		"path":    "hosts.cfg",
+		"content": "INVALID_CONFIG broken",
+		"message": "bad edit",
+	})
+	if rec.Code != http.StatusUnprocessableEntity || !strings.Contains(rec.Body.String(), "unknown check_command") {
+		t.Fatalf("expected 422 with validation detail, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Admin saves v1 and v2 edits.
+	v1 := "define host { host_name web-01\n address 10.0.0.10\n }"
+	v2 := "define host { host_name web-01\n address 10.0.0.20\n }"
+	rec = doAPIReq(handler, http.MethodPut, "/api/v1/config/file", adminTok, map[string]string{
+		"path": "hosts.cfg", "content": v1, "message": "Update IP to .10",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save v1 failed: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = doAPIReq(handler, http.MethodPut, "/api/v1/config/file", adminTok, map[string]string{
+		"path": "hosts.cfg", "content": v2, "message": "Update IP to .20",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save v2 failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// List revisions (viewer+).
+	rec = doAPIReq(handler, http.MethodGet, "/api/v1/config/revisions?path=hosts.cfg&limit=10", viewerTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list revisions failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var revs []domain.ConfigRevision
+	_ = json.Unmarshal(rec.Body.Bytes(), &revs)
+	if len(revs) != 2 {
+		t.Fatalf("expected 2 revisions for hosts.cfg, got %d", len(revs))
+	}
+	latestRev := revs[0]
+	if latestRev.Content != v2 || latestRev.PreviousContent != v1 {
+		t.Fatalf("unexpected latest revision: %+v", latestRev)
+	}
+
+	// Smart rollback of currently active revision (v2) restores PreviousContent (v1).
+	rec = doAPIReq(handler, http.MethodPost, fmt.Sprintf("/api/v1/config/revisions/%d/rollback", latestRev.ID), adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rollback active revision failed: %d %s", rec.Code, rec.Body.String())
+	}
+	cur, err := mockCF.GetConfigFile(ctx, "hosts.cfg")
+	if err != nil || cur.Content != v1 {
+		t.Fatalf("expected hosts.cfg rolled back to v1, got err=%v content=%q", err, cur.Content)
+	}
+
+	// Rolling back rev2 again (now current is v1 != rev2.Content) restores rev2.Content (v2).
+	rec = doAPIReq(handler, http.MethodPost, fmt.Sprintf("/api/v1/config/revisions/%d/rollback", latestRev.ID), adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("rollback to historical revision failed: %d %s", rec.Code, rec.Body.String())
+	}
+	cur, err = mockCF.GetConfigFile(ctx, "hosts.cfg")
+	if err != nil || cur.Content != v2 {
+		t.Fatalf("expected hosts.cfg restored to v2, got err=%v entry=%+v", err, cur)
+	}
+
+	// Unknown / malformed revision rollback IDs.
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/config/revisions/99999/rollback", adminTok, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown revision rollback, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/config/revisions/abc/rollback", adminTok, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-numeric revision rollback, got %d", rec.Code)
+	}
+
+	// Delete protected file returns 422; delete extra.cfg succeeds and saves deletion revision.
+	if rec := doAPIReq(handler, http.MethodDelete, "/api/v1/config/file?path=shinken.cfg", adminTok, nil); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 deleting protected file, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := doAPIReq(handler, http.MethodDelete, "/api/v1/config/file?path=extra.cfg", adminTok, nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting extra.cfg, got %d %s", rec.Code, rec.Body.String())
+	}
+	extraRevs, _ := st.ListConfigRevisions(ctx, "extra.cfg", 10)
+	if len(extraRevs) != 1 || extraRevs[0].Content != "" || !strings.Contains(extraRevs[0].PreviousContent, "temp-01") {
+		t.Fatalf("expected deletion revision for extra.cfg, got %+v", extraRevs)
+	}
+}
+
+func TestAPI_MonitoringPacksListAndInstall(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	srv := NewServer(Options{
+		Store:          st,
+		JWTSecret:      "test-secret",
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	mockCF := newMockConfigFileBroker(map[string]string{
+		"shinken.cfg": "define realm { realm_name All }",
+	})
+	srv.configFiles = mockCF
+	adminTok, opTok, viewerTok := seedTestUsers(t, srv, st)
+	handler := srv.Handler()
+
+	// GET /api/v1/packs returns all 6 built-in monitoring packs initially uninstalled.
+	rec := doAPIReq(handler, http.MethodGet, "/api/v1/packs", viewerTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/packs failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var packList []domain.PackManifest
+	if err := json.Unmarshal(rec.Body.Bytes(), &packList); err != nil {
+		t.Fatalf("decode packs: %v", err)
+	}
+	if len(packList) != 6 {
+		t.Fatalf("expected 6 built-in packs, got %d", len(packList))
+	}
+	for _, p := range packList {
+		if p.Installed {
+			t.Fatalf("expected pack %q initially uninstalled", p.Name)
+		}
+	}
+
+	targetPack := packList[0].Name
+
+	// Non-admin cannot install packs.
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/packs/"+targetPack+"/install", viewerTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer install pack, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/packs/"+targetPack+"/install", opTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator install pack, got %d", rec.Code)
+	}
+
+	// Unknown pack returns 404.
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/packs/does-not-exist/install", adminTok, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown pack, got %d", rec.Code)
+	}
+
+	// Admin installs targetPack.
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/packs/"+targetPack+"/install", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("install pack %q failed: %d %s", targetPack, rec.Code, rec.Body.String())
+	}
+	var installResp struct {
+		OK         bool   `json:"ok"`
+		Pack       string `json:"pack"`
+		Path       string `json:"path"`
+		ConfigHash string `json:"config_hash"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &installResp)
+	wantPath := fmt.Sprintf("packs/pack-%s.cfg", targetPack)
+	if !installResp.OK || installResp.Pack != targetPack || installResp.Path != wantPath || installResp.ConfigHash == "" {
+		t.Fatalf("unexpected install pack response: %+v", installResp)
+	}
+
+	// GET /api/v1/packs now reports targetPack as installed=true.
+	rec = doAPIReq(handler, http.MethodGet, "/api/v1/packs", viewerTok, nil)
+	packList = nil
+	_ = json.Unmarshal(rec.Body.Bytes(), &packList)
+	installedCount := 0
+	for _, p := range packList {
+		if p.Name == targetPack {
+			if !p.Installed {
+				t.Fatalf("expected pack %q to be marked installed=true", targetPack)
+			}
+			installedCount++
+		} else if p.Installed {
+			t.Fatalf("expected pack %q to remain uninstalled", p.Name)
+		}
+	}
+	if installedCount != 1 {
+		t.Fatalf("expected exactly 1 installed pack, got %d", installedCount)
+	}
+
+	revs, _ := st.ListConfigRevisions(ctx, wantPath, 10)
+	if len(revs) != 1 {
+		t.Fatalf("expected 1 config revision for installed pack %s, got %d", wantPath, len(revs))
+	}
+	audits, _ := st.ListAudit(ctx, store.HistoryFilter{Limit: 20})
+	foundInstallAudit := false
+	for _, a := range audits {
+		if a.Action == "INSTALL_PACK" && a.Target == targetPack {
+			foundInstallAudit = true
+			break
+		}
+	}
+	if !foundInstallAudit {
+		t.Fatalf("expected INSTALL_PACK audit for %q, got %+v", targetPack, audits)
+	}
+}
+
+func TestAPI_RetentionMaintenanceStatsAndPrune(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	now := time.Now().UTC()
+
+	// Insert perfdata (10 days old, 2 days old, recent) and history (2 days old, recent).
+	_ = st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: now.Add(-10 * 24 * time.Hour), HostName: "h1", Metric: "cpu", Value: 10},
+		{Time: now.Add(-2 * 24 * time.Hour), HostName: "h1", Metric: "cpu", Value: 20},
+		{Time: now.Add(-10 * time.Minute), HostName: "h1", Metric: "cpu", Value: 30},
+	})
+	_ = st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: "h1", State: "DOWN", StateType: domain.StateHard,
+		OccurredAt: now.Add(-2 * 24 * time.Hour),
+	})
+	_ = st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: "h1", State: "UP", StateType: domain.StateHard,
+		OccurredAt: now.Add(-5 * time.Minute),
+	})
+
+	srv := NewServer(Options{
+		Store:          st,
+		JWTSecret:      "test-secret",
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	adminTok, opTok, viewerTok := seedTestUsers(t, srv, st)
+	handler := srv.Handler()
+
+	// Viewer reads retention stats.
+	rec := doAPIReq(handler, http.MethodGet, "/api/v1/admin/maintenance/stats", viewerTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET maintenance stats failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var stats domain.RetentionStats
+	_ = json.Unmarshal(rec.Body.Bytes(), &stats)
+	if stats.PerfdataRows != 3 || stats.HistoryRows != 2 {
+		t.Fatalf("unexpected initial retention stats: %+v", stats)
+	}
+
+	// Viewer and operator blocked from prune (403).
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/admin/maintenance/prune", viewerTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer prune, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/admin/maintenance/prune", opTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator prune, got %d", rec.Code)
+	}
+
+	// Malformed JSON returns 400.
+	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/maintenance/prune", strings.NewReader("{bad"))
+	badReq.Header.Set("Authorization", "Bearer "+adminTok)
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on malformed prune JSON, got %d", badRec.Code)
+	}
+
+	// Admin prune with empty body uses defaults (7d perfdata -> prunes 10d point, retains 2d and recent).
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/admin/maintenance/prune", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("empty-body prune failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &stats)
+	if stats.PerfdataRows != 2 || stats.PrunedLastRun != 1 || stats.HourlyRollupRows == 0 || stats.LastRunAt == nil {
+		t.Fatalf("unexpected stats after default prune: %+v", stats)
+	}
+
+	// Admin prune with custom overrides (perfdata_days=1, history_days=1 -> prunes 2d perfdata & 2d history).
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/admin/maintenance/prune", adminTok, map[string]int{
+		"perfdata_days": 1,
+		"history_days":  1,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("custom prune failed: %d %s", rec.Code, rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &stats)
+	if stats.PerfdataRows != 1 || stats.HistoryRows != 1 || stats.PrunedLastRun != 2 {
+		t.Fatalf("unexpected stats after custom prune: %+v", stats)
+	}
+
+	// Audit log recorded RUN_RETENTION_MAINTENANCE.
+	audits, _ := st.ListAudit(ctx, store.HistoryFilter{Limit: 20})
+	foundAudit := false
+	for _, a := range audits {
+		if a.Action == "RUN_RETENTION_MAINTENANCE" && a.Actor == "admin" {
+			foundAudit = true
+			break
+		}
+	}
+	if !foundAudit {
+		t.Fatalf("expected RUN_RETENTION_MAINTENANCE audit entry, got %+v", audits)
 	}
 }

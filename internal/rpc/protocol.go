@@ -26,6 +26,7 @@ func (p PeerEndpoint) BaseURL() string {
 type PeerDirectory struct {
 	ArbiterURL   string            `json:"arbiter_url,omitempty"`
 	BrokerURL    string            `json:"broker_url,omitempty"`
+	Arbiters     []PeerEndpoint    `json:"arbiters,omitempty"`
 	Schedulers   []PeerEndpoint    `json:"schedulers,omitempty"`
 	Pollers      []PeerEndpoint    `json:"pollers,omitempty"`
 	Reactionners []PeerEndpoint    `json:"reactionners,omitempty"`
@@ -113,4 +114,27 @@ type ReloadResponse struct {
 	OK         bool   `json:"ok"`
 	ConfigHash string `json:"config_hash,omitempty"`
 	Message    string `json:"message,omitempty"`
+}
+
+// ConfigFilesResponse lists .cfg files managed by the Arbiter.
+type ConfigFilesResponse struct {
+	Files []domain.ConfigFileEntry `json:"files"`
+}
+
+// SaveConfigFileRequest validates and atomically writes a .cfg file on the Arbiter.
+type SaveConfigFileRequest struct {
+	Path    string `json:"path"`
+	Content string `json:"content"`
+	Author  string `json:"author,omitempty"`
+	Message string `json:"message,omitempty"`
+}
+
+// SaveConfigFileResponse returns previous content (for revision tracking) and reload result.
+type SaveConfigFileResponse struct {
+	OK              bool   `json:"ok"`
+	Path            string `json:"path"`
+	SHA256          string `json:"sha256"`
+	PreviousContent string `json:"previous_content"`
+	ConfigHash      string `json:"config_hash,omitempty"`
+	Message         string `json:"message,omitempty"`
 }

@@ -1,0 +1,18 @@
+apiVersion: v2
+name: shinken-go
+description: Distributed Shinken-Go monitoring platform (Arbiter, Scheduler, Poller, Reactionner, Receiver, Broker, Web UI, and PostgreSQL)
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - monitoring
+  - shinken
+  - nagios
+  - livestatus
+  - nsca
+  - observability
+home: https://github.com/cepalle/shinken-go
+sources:
+  - https://github.com/cepalle/shinken-go
+maintainers:
+  - name: cepalle

@@ -3,34 +3,52 @@
 package receiver
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/cepalle/shinken-go/internal/clock"
+	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/nsca"
+	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
 // Options configures a Receiver daemon.
 type Options struct {
-	Name    string
-	Realm   string
-	Address string
-	Port    int
-	Token   string
-	TLS     rpc.TLSConfig
-	Version string
-	Clock   clock.Clock
-	Logger  *slog.Logger
+	Name           string
+	Realm          string
+	Address        string
+	Port           int
+	Token          string
+	TLS            rpc.TLSConfig
+	Version        string
+	NSCAAddr       string
+	NSCAPassword   string
+	NSCAEncryption int
+	CommandFile    string
+	Clock          clock.Clock
+	Logger         *slog.Logger
 }
 
 // Daemon implements the Shinken Receiver role: accepts passive check results
-// and external commands and routes them to the owning Scheduler.
+// and external commands (HTTP, NSCA v3 binary TCP, and Nagios command pipe/file)
+// and routes them to the owning Scheduler.
 type Daemon struct {
 	opts      Options
 	clk       clock.Clock
@@ -38,11 +56,12 @@ type Daemon struct {
 	client    *rpc.Client
 	startedAt time.Time
 
-	mu         sync.RWMutex
-	active     bool
-	configHash string
-	schedulers []rpc.PeerEndpoint
-	hostRoutes map[string]string
+	mu            sync.RWMutex
+	active        bool
+	configHash    string
+	schedulers    []rpc.PeerEndpoint
+	hostRoutes    map[string]string
+	nscaBoundAddr string
 
 	received atomic.Int64
 	errors   atomic.Int64
@@ -88,7 +107,121 @@ func (d *Daemon) Handler() http.Handler {
 	mux.HandleFunc("POST /rpc/command", d.handleCommand)
 	mux.HandleFunc("POST /passive/check", d.handlePassive)
 	mux.HandleFunc("POST /passive/batch", d.handlePassiveBatch)
+	mux.HandleFunc("POST /command/raw", d.handleRawCommand)
 	return rpc.AuthMiddleware(d.opts.Token, mux)
+}
+
+// NSCAAddr returns the bound TCP address of the running NSCA v3 server, or empty if disabled.
+func (d *Daemon) NSCAAddr() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.nscaBoundAddr
+}
+
+// Run starts optional background ingestion listeners (NSCA v3 TCP server and/or
+// Nagios command-file polling watcher) until ctx is canceled.
+func (d *Daemon) Run(ctx context.Context) error {
+	if d.opts.NSCAAddr == "" && d.opts.CommandFile == "" {
+		<-ctx.Done()
+		return nil
+	}
+
+	g, gCtx := errgroup.WithContext(ctx)
+	if d.opts.NSCAAddr != "" {
+		lc := &net.ListenConfig{}
+		ln, err := lc.Listen(gCtx, "tcp", d.opts.NSCAAddr)
+		if err != nil {
+			return fmt.Errorf("receiver nsca listen %s: %w", d.opts.NSCAAddr, err)
+		}
+		d.mu.Lock()
+		d.nscaBoundAddr = ln.Addr().String()
+		d.mu.Unlock()
+		d.logger.Info("receiver NSCA v3 listener started", "addr", ln.Addr().String(), "encryption", d.opts.NSCAEncryption)
+
+		nscaSrv := &nsca.Server{
+			ListenAddr: d.opts.NSCAAddr,
+			Password:   d.opts.NSCAPassword,
+			Encryption: d.opts.NSCAEncryption,
+			Logger:     d.logger,
+			OnCheck: func(checkCtx context.Context, pkt nsca.Packet) error {
+				output, _, perfRaw, _ := perfdata.SplitOutput(pkt.PluginOutput)
+				return d.SubmitPassive(checkCtx, rpc.PassiveCheckRequest{
+					HostName:    pkt.HostName,
+					ServiceDesc: pkt.ServiceDesc,
+					ExitCode:    pkt.ReturnCode,
+					Output:      output,
+					PerfdataRaw: perfRaw,
+					Author:      "nsca",
+				})
+			},
+		}
+		g.Go(func() error {
+			return nscaSrv.Serve(gCtx, ln)
+		})
+	}
+
+	if d.opts.CommandFile != "" {
+		g.Go(func() error {
+			return d.watchCommandFile(gCtx, d.opts.CommandFile)
+		})
+	}
+
+	return g.Wait()
+}
+
+func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
+	d.logger.Info("receiver command file watcher started", "path", filePath)
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			d.pollCommandFile(ctx, filePath)
+		}
+	}
+}
+
+func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return
+	}
+	if info.IsDir() || info.Size() == 0 {
+		return
+	}
+	f, err := os.OpenFile(filePath, os.O_RDWR, 0)
+	if err != nil {
+		return
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, 4<<20))
+	if readErr == nil && len(data) > 0 {
+		_ = f.Truncate(0)
+		_, _ = f.Seek(0, 0)
+	}
+	_ = f.Close()
+	if readErr != nil || len(data) == 0 {
+		return
+	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		cmd, err := config.ParseExternalCommand(line, "cmdfile")
+		if err != nil {
+			d.errors.Add(1)
+			d.logger.Warn("invalid command file line", "line", line, "err", err)
+			continue
+		}
+		if err := d.ForwardCommand(ctx, cmd); err != nil {
+			d.logger.Warn("forward command file entry failed", "kind", cmd.Kind, "err", err)
+		}
+	}
 }
 
 // SubmitPassive routes a passive check to the Scheduler owning req.HostName.
@@ -106,8 +239,25 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 	return nil
 }
 
-// ForwardCommand routes an ExternalCommand to the Scheduler owning cmd.HostName.
+// ForwardCommand routes an ExternalCommand to the Scheduler owning cmd.HostName,
+// or to all active Schedulers for global commands such as contact downtimes.
 func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand) error {
+	if cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdCancelContactDowntime {
+		urls := d.activeSchedulerURLs()
+		if len(urls) == 0 {
+			d.errors.Add(1)
+			return fmt.Errorf("no active scheduler available")
+		}
+		var errs []error
+		for _, u := range urls {
+			if err := d.client.SendCommand(ctx, u, cmd); err != nil {
+				d.errors.Add(1)
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+
 	url, err := d.routeHost(cmd.HostName)
 	if err != nil {
 		d.errors.Add(1)
@@ -117,7 +267,28 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 		d.errors.Add(1)
 		return err
 	}
+	if cmd.Kind == domain.CmdPassiveCheckResult {
+		d.received.Add(1)
+	}
 	return nil
+}
+
+func (d *Daemon) activeSchedulerURLs() []string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	seen := make(map[string]bool)
+	var out []string
+	for _, s := range d.schedulers {
+		if !s.Active {
+			continue
+		}
+		u := s.BaseURL()
+		if u != "" && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	return out
 }
 
 func (d *Daemon) routeHost(hostName string) (string, error) {
@@ -217,4 +388,61 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
+	defer func() { _ = r.Body.Close() }()
+	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var lines []string
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	trimmedBody := bytes.TrimSpace(rawBody)
+	if strings.HasPrefix(ct, "application/json") || (ct == "" && bytes.HasPrefix(trimmedBody, []byte("{"))) {
+		var payload struct {
+			Command  string   `json:"command"`
+			Commands []string `json:"commands"`
+		}
+		if err := json.Unmarshal(trimmedBody, &payload); err != nil {
+			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid json payload: %v", err)})
+			return
+		}
+		if payload.Command != "" {
+			lines = append(lines, strings.Split(strings.ReplaceAll(payload.Command, "\r\n", "\n"), "\n")...)
+		}
+		for _, c := range payload.Commands {
+			lines = append(lines, strings.Split(strings.ReplaceAll(c, "\r\n", "\n"), "\n")...)
+		}
+	} else {
+		lines = strings.Split(strings.ReplaceAll(string(rawBody), "\r\n", "\n"), "\n")
+	}
+
+	var cmds []domain.ExternalCommand
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		cmd, err := config.ParseExternalCommand(line, "receiver")
+		if err != nil {
+			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		cmds = append(cmds, cmd)
+	}
+	if len(cmds) == 0 {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "no external commands provided"})
+		return
+	}
+
+	for _, cmd := range cmds {
+		if err := d.ForwardCommand(r.Context(), cmd); err != nil {
+			rpc.WriteJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	rpc.WriteJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": len(cmds)})
 }

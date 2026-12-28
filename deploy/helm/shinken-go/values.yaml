@@ -1,0 +1,249 @@
+# Default values for shinken-go.
+# Override secrets and hostnames before deploying to production.
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets: []
+
+images:
+  backend:
+    repository: ghcr.io/cepalle/shinken-go
+    tag: "" # Defaults to Chart appVersion
+    pullPolicy: IfNotPresent
+  web:
+    repository: ghcr.io/cepalle/shinken-go-web
+    tag: "" # Defaults to Chart appVersion
+    pullPolicy: IfNotPresent
+
+security:
+  # Provide an existing Kubernetes Secret with keys:
+  # rpc-token, jwt-secret, admin-password, postgres-password, oidc-client-secret, nsca-password
+  existingSecret: ""
+  rpcToken: "change-me-rpc-cluster-token"
+  jwtSecret: "change-me-jwt-signing-secret"
+  adminUser: "admin"
+  adminPassword: "change-me-shinken-admin"
+  corsOrigins: ""
+
+# Optional mutual TLS (mTLS) for inter-daemon HTTP RPC traffic.
+# Create a Secret containing tls.crt, tls.key, and ca.crt, then enable below.
+rpcTLS:
+  enabled: false
+  secretName: "shinken-rpc-mtls"
+  mountPath: "/etc/shinken/tls"
+  certFile: "tls.crt"
+  keyFile: "tls.key"
+  caFile: "ca.crt"
+
+# Optional OIDC / OAuth2 Single Sign-On for the Broker API & Web UI.
+oidc:
+  enabled: false
+  issuerURL: ""
+  clientID: ""
+  clientSecret: ""
+  redirectURL: ""
+  scopes: "openid profile email groups"
+  adminGroups: []
+  operatorGroups: []
+  defaultRole: "viewer"
+  displayName: "SSO"
+
+# PostgreSQL time-series rollup & TTL retention windows.
+retention:
+  perfdataDays: 7
+  hourlyRollupDays: 90
+  historyDays: 90
+  notificationDays: 90
+  auditDays: 365
+  maintenanceInterval: "1h"
+
+# Monitoring configuration mounted into primary and spare Arbiters.
+config:
+  includeDemoObjects: true
+  # Additional custom .cfg files keyed by filename (automatically included via cfg_file=).
+  extraFiles: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+
+arbiter:
+  primary:
+    replicas: 1
+    port: 7770
+    heartbeatInterval: "3s"
+    maxMissed: 3
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  spare:
+    enabled: true
+    replicas: 1
+    port: 7770
+    resources:
+      requests:
+        cpu: 50m
+        memory: 96Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
+scheduler:
+  realm: "All"
+  primary:
+    replicas: 1
+    port: 7768
+    resources:
+      requests:
+        cpu: 150m
+        memory: 192Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+  spare:
+    enabled: true
+    replicas: 1
+    port: 7768
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1000m
+        memory: 1Gi
+
+poller:
+  replicas: 2
+  realm: "All"
+  port: 7771
+  workers: 16
+  allowExternalPlugins: false
+  pluginDir: ""
+  resources:
+    requests:
+      cpu: 150m
+      memory: 128Mi
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+
+reactionner:
+  replicas: 1
+  realm: "All"
+  port: 7769
+  allowExternalPlugins: false
+  pluginDir: ""
+  extraEnv: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+receiver:
+  replicas: 1
+  realm: "All"
+  port: 7773
+  nsca:
+    enabled: true
+    port: 5667
+    # 0 = none, 1 = Nagios NSCA v3 XOR with shared password
+    encryption: 1
+    password: "change-me-nsca-password"
+  service:
+    type: ClusterIP
+  resources:
+    requests:
+      cpu: 50m
+      memory: 96Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+broker:
+  replicas: 2
+  realm: "All"
+  rpcPort: 7772
+  apiPort: 8090
+  livestatus:
+    enabled: true
+    port: 6557
+  service:
+    type: ClusterIP
+  resources:
+    requests:
+      cpu: 150m
+      memory: 192Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+web:
+  replicas: 2
+  port: 80
+  service:
+    type: ClusterIP
+    port: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+
+postgresql:
+  enabled: true
+  # Used only when postgresql.enabled is false.
+  externalUrl: ""
+  image:
+    repository: postgres
+    tag: "16-alpine"
+    pullPolicy: IfNotPresent
+  port: 5432
+  auth:
+    username: "shinken"
+    password: "change-me-postgres-password"
+    database: "shinken"
+  sslMode: "disable"
+  persistence:
+    enabled: true
+    storageClass: ""
+    size: "10Gi"
+    accessModes:
+      - ReadWriteOnce
+  resources:
+    requests:
+      cpu: 200m
+      memory: 256Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+
+ingress:
+  enabled: false
+  className: "nginx"
+  annotations: {}
+  hosts:
+    - host: shinken.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: shinken-tls
+  #    hosts:
+  #      - shinken.local
