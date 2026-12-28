@@ -8,8 +8,10 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -225,7 +227,7 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, users)
+	writeJSON(w, http.StatusOK, nonNilSlice(users))
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
@@ -245,7 +247,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "username required and password must be >= 6 chars")
 		return
 	}
-	if req.Role != "admin" && req.Role != "operator" && req.Role != "viewer" {
+	if !isValidRole(req.Role) {
 		writeProblem(w, http.StatusBadRequest, "role must be admin, operator, or viewer")
 		return
 	}
@@ -264,6 +266,159 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusConflict, err.Error())
 		return
 	}
+	u.PasswordHash = ""
 	_ = s.store.AppendAudit(r.Context(), currentClaims(r).Username, "CREATE_USER", u.Username, mustJSON(map[string]string{"role": u.Role}))
 	writeJSON(w, http.StatusCreated, u)
+}
+
+func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeProblem(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req struct {
+		Role        *string `json:"role"`
+		DisplayName *string `json:"display_name"`
+		Password    *string `json:"password"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeProblem(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	target, err := s.store.GetUserByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeProblem(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeProblem(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	newRole := target.Role
+	if req.Role != nil && strings.TrimSpace(*req.Role) != "" {
+		normalized := strings.ToLower(strings.TrimSpace(*req.Role))
+		if !isValidRole(normalized) {
+			writeProblem(w, http.StatusBadRequest, "role must be admin, operator, or viewer")
+			return
+		}
+		newRole = normalized
+	}
+
+	newDisplayName := target.DisplayName
+	if req.DisplayName != nil {
+		newDisplayName = *req.DisplayName
+	}
+
+	var passwordHash string
+	if req.Password != nil && *req.Password != "" {
+		if len(*req.Password) < 6 {
+			writeProblem(w, http.StatusBadRequest, "password must be >= 6 chars")
+			return
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcrypt.DefaultCost)
+		if err != nil {
+			writeProblem(w, http.StatusInternalServerError, "hash failed")
+			return
+		}
+		passwordHash = string(hash)
+	}
+
+	if target.Role == "admin" && newRole != "admin" {
+		admins, err := s.countAdmins(r.Context())
+		if err != nil {
+			writeProblem(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if admins <= 1 {
+			writeProblem(w, http.StatusBadRequest, "cannot demote the last admin user")
+			return
+		}
+	}
+
+	updated, err := s.store.UpdateUser(r.Context(), id, newRole, newDisplayName, passwordHash)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeProblem(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeProblem(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated.PasswordHash = ""
+	_ = s.store.AppendAudit(r.Context(), currentClaims(r).Username, "UPDATE_USER", updated.Username, mustJSON(map[string]any{
+		"id":               updated.ID,
+		"role":             updated.Role,
+		"display_name":     updated.DisplayName,
+		"password_changed": passwordHash != "",
+	}))
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeProblem(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	claims := currentClaims(r)
+	if claims != nil && claims.Sub == id {
+		writeProblem(w, http.StatusBadRequest, "cannot delete your own account")
+		return
+	}
+
+	target, err := s.store.GetUserByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeProblem(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeProblem(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if target.Role == "admin" {
+		admins, err := s.countAdmins(r.Context())
+		if err != nil {
+			writeProblem(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if admins <= 1 {
+			writeProblem(w, http.StatusBadRequest, "cannot delete the last admin user")
+			return
+		}
+	}
+
+	if err := s.store.DeleteUser(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeProblem(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeProblem(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	_ = s.store.AppendAudit(r.Context(), claims.Username, "DELETE_USER", target.Username, mustJSON(map[string]any{
+		"id":   target.ID,
+		"role": target.Role,
+	}))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func isValidRole(role string) bool {
+	return role == "admin" || role == "operator" || role == "viewer"
+}
+
+func (s *Server) countAdmins(ctx context.Context) (int, error) {
+	users, err := s.store.ListUsers(ctx)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, u := range users {
+		if u.Role == "admin" {
+			count++
+		}
+	}
+	return count, nil
 }

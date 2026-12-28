@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package broker
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store/memory"
+)
+
+func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {
+	t.Helper()
+	h, p, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	port, err := strconv.Atoi(p)
+	if err != nil {
+		t.Fatalf("Atoi port: %v", err)
+	}
+	return h, port
+}
+
+func TestBroker_BrokPollingPersistenceAndSSEFanout(t *testing.T) {
+	const tok = "broker-secret"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	initPayload, _ := json.Marshal(domain.InitialSyncPayload{
+		SchedulerName: "sched-1",
+		Hosts: []domain.HostStatus{
+			{Name: "web-01", Alias: "Web 01", Address: "10.0.0.1", State: domain.HostUp, StateType: domain.StateHard, UpdatedAt: now},
+		},
+		Services: []domain.ServiceStatus{
+			{HostName: "web-01", Description: "HTTP", State: domain.ServiceOK, StateType: domain.StateHard, UpdatedAt: now},
+		},
+	})
+	svcDownPayload, _ := json.Marshal(domain.ServiceStatus{
+		HostName:    "web-01",
+		Description: "HTTP",
+		State:       domain.ServiceCritical,
+		StateType:   domain.StateHard,
+		Output:      "CRITICAL - HTTP 503",
+		IsProblem:   true,
+		UpdatedAt:   now.Add(time.Second),
+	})
+
+	var (
+		mu       sync.Mutex
+		reqAfter []uint64
+	)
+	broks := []domain.Brok{
+		{Seq: 1, Type: domain.BrokInitialSync, Timestamp: now, Source: "sched-1", Payload: initPayload},
+		{Seq: 2, Type: domain.BrokServiceStatus, Timestamp: now.Add(time.Second), Source: "sched-1", Payload: svcDownPayload},
+	}
+
+	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rpc/broks" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+		mu.Lock()
+		reqAfter = append(reqAfter, after)
+		mu.Unlock()
+		var out []domain.Brok
+		for _, b := range broks {
+			if b.Seq > after {
+				out = append(out, b)
+			}
+		}
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{Broks: out, LastSeq: 2})
+	})))
+	defer schedSrv.Close()
+
+	st := memory.New()
+	brk := New(Options{
+		Name:   "broker-1",
+		Token:  tok,
+		Store:  st,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	sh, sp := hostPortOf(t, schedSrv)
+	client := rpc.NewClient(tok, 5*time.Second)
+	if err := client.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "cfg-1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp, Active: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	sub1, cancel1 := brk.Subscribe()
+	defer cancel1()
+	sub2, cancel2 := brk.Subscribe()
+	cancel2() // Cancelled subscriber must be removed cleanly.
+
+	// Verify cancelled subscriber channel is closed.
+	if _, open := <-sub2; open {
+		t.Fatal("expected cancelled subscriber channel to be closed")
+	}
+
+	brk.pollBroks(context.Background())
+
+	// Second poll must advance cursor to after=2 and return no new broks.
+	brk.pollBroks(context.Background())
+
+	mu.Lock()
+	if len(reqAfter) != 2 || reqAfter[0] != 0 || reqAfter[1] != 2 {
+		t.Fatalf("unexpected brok cursor sequence: %v", reqAfter)
+	}
+	mu.Unlock()
+
+	h, err := st.GetHost(context.Background(), "web-01")
+	if err != nil || h.State != domain.HostUp {
+		t.Fatalf("expected persisted web-01 UP, got %+v err=%v", h, err)
+	}
+	svc, err := st.GetService(context.Background(), "web-01", "HTTP")
+	if err != nil || svc.State != domain.ServiceCritical || svc.Output != "CRITICAL - HTTP 503" {
+		t.Fatalf("expected persisted web-01/HTTP CRITICAL, got %+v err=%v", svc, err)
+	}
+
+	var gotEvents []StreamEvent
+	for range 2 {
+		select {
+		case ev := <-sub1:
+			gotEvents = append(gotEvents, ev)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for SSE StreamEvent")
+		}
+	}
+	if gotEvents[0].Type != string(domain.BrokInitialSync) || gotEvents[1].Type != string(domain.BrokServiceStatus) {
+		t.Fatalf("unexpected SSE event types: %+v", gotEvents)
+	}
+	if info := brk.Info(); info.Stats.BroksProcessed != 2 || info.Stats.Errors != 0 {
+		t.Fatalf("unexpected broker stats: %+v", info.Stats)
+	}
+}
+
+func TestBroker_RetentionRPC(t *testing.T) {
+	const tok = "ret-token"
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	st := memory.New()
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "web-01", State: domain.HostDown, StateType: domain.StateHard,
+		Output: "DOWN - packet loss", Acknowledged: true, InDowntime: true, DowntimeDepth: 1,
+		ActiveChecksEnabled: true, NotificationsEnabled: true, UpdatedAt: now,
+	})
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "db-01", State: domain.HostUp, StateType: domain.StateHard, Output: "UP", UpdatedAt: now,
+	})
+	_ = st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "web-01", Description: "HTTP", State: domain.ServiceCritical, StateType: domain.StateHard,
+		Output: "CRITICAL", UpdatedAt: now,
+	})
+	_ = st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-1", ObjectType: domain.ObjectHost, HostName: "web-01", Author: "alice",
+		Comment: "patching", StartTime: now.Add(-time.Minute), EndTime: now.Add(time.Hour), Active: true,
+	})
+	_ = st.UpsertAcknowledgement(ctx, domain.Acknowledgement{
+		ID: "ack-1", ObjectType: domain.ObjectHost, HostName: "web-01", Author: "alice",
+		Comment: "investigating", Active: true, CreatedAt: now,
+	})
+	_ = st.UpsertComment(ctx, domain.Comment{
+		ID: "c-1", ObjectType: domain.ObjectHost, HostName: "web-01", Author: "alice",
+		Content: "note", Persistent: true, CreatedAt: now,
+	})
+
+	brk := New(Options{
+		Name:   "broker-1",
+		Token:  tok,
+		Store:  st,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	srv := httptest.NewServer(brk.Handler())
+	defer srv.Close()
+
+	// Wrong token rejected.
+	badCli := rpc.NewClient("wrong", 5*time.Second)
+	if _, err := badCli.FetchRetention(ctx, srv.URL, rpc.RetentionRequest{SchedulerName: "sched-1", HostNames: []string{"web-01"}}); err == nil {
+		t.Fatal("expected 401 for wrong RPC token on /rpc/retention")
+	}
+
+	// Valid token returns filtered retention snapshot for web-01 only.
+	cli := rpc.NewClient(tok, 5*time.Second)
+	snap, err := cli.FetchRetention(ctx, srv.URL, rpc.RetentionRequest{
+		SchedulerName: "sched-spare",
+		HostNames:     []string{"web-01"},
+	})
+	if err != nil {
+		t.Fatalf("FetchRetention: %v", err)
+	}
+	if snap.SchedulerName != "sched-spare" {
+		t.Fatalf("expected SchedulerName sched-spare, got %q", snap.SchedulerName)
+	}
+	if len(snap.Hosts) != 1 || snap.Hosts[0].Name != "web-01" || snap.Hosts[0].State != domain.HostDown {
+		t.Fatalf("unexpected retained hosts: %+v", snap.Hosts)
+	}
+	if len(snap.Services) != 1 || snap.Services[0].Description != "HTTP" {
+		t.Fatalf("unexpected retained services: %+v", snap.Services)
+	}
+	if len(snap.Downtimes) != 1 || snap.Downtimes[0].ID != "dt-1" {
+		t.Fatalf("unexpected retained downtimes: %+v", snap.Downtimes)
+	}
+	if len(snap.Acknowledgements) != 1 || snap.Acknowledgements[0].ID != "ack-1" {
+		t.Fatalf("unexpected retained acks: %+v", snap.Acknowledgements)
+	}
+	if len(snap.Comments) != 1 || snap.Comments[0].ID != "c-1" {
+		t.Fatalf("unexpected retained comments: %+v", snap.Comments)
+	}
+}
+
+func TestBroker_CommandAndPassiveForwarding(t *testing.T) {
+	const tok = "fwd-token"
+	var (
+		mu        sync.Mutex
+		schedACmd []domain.ExternalCommand
+		schedBCmd []domain.ExternalCommand
+		recvPass  []rpc.PassiveCheckRequest
+		schedAPas []rpc.PassiveCheckRequest
+	)
+
+	makeSched := func(cmds *[]domain.ExternalCommand, pass *[]rpc.PassiveCheckRequest) *httptest.Server {
+		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/rpc/command":
+				var c domain.ExternalCommand
+				_ = rpc.DecodeJSON(r, &c)
+				mu.Lock()
+				*cmds = append(*cmds, c)
+				mu.Unlock()
+				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			case "/rpc/passive":
+				var p rpc.PassiveCheckRequest
+				_ = rpc.DecodeJSON(r, &p)
+				mu.Lock()
+				*pass = append(*pass, p)
+				mu.Unlock()
+				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})))
+	}
+
+	schedA := makeSched(&schedACmd, &schedAPas)
+	defer schedA.Close()
+	schedB := makeSched(&schedBCmd, &schedAPas)
+	defer schedB.Close()
+
+	recvSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rpc/passive" {
+			var p rpc.PassiveCheckRequest
+			_ = rpc.DecodeJSON(r, &p)
+			mu.Lock()
+			recvPass = append(recvPass, p)
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})))
+	defer recvSrv.Close()
+
+	brk := New(Options{
+		Name:   "broker-1",
+		Token:  tok,
+		Store:  memory.New(),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	ah, ap := hostPortOf(t, schedA)
+	bh, bp := hostPortOf(t, schedB)
+	rh, rp := hostPortOf(t, recvSrv)
+
+	cli := rpc.NewClient(tok, 5*time.Second)
+	ctx := context.Background()
+	if err := cli.PushConfig(ctx, brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "h1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true},
+				{Name: "sched-b", Role: domain.RoleScheduler, Address: bh, Port: bp, Active: true},
+			},
+			Receivers: []rpc.PeerEndpoint{
+				{Name: "recv-1", Role: domain.RoleReceiver, Address: rh, Port: rp, Active: true},
+			},
+			HostRoutes: map[string]string{
+				"host-a": schedA.URL,
+				"host-b": schedB.URL,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	if err := brk.SendCommand(ctx, domain.ExternalCommand{Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "host-a"}); err != nil {
+		t.Fatalf("SendCommand host-a: %v", err)
+	}
+	if err := brk.SendCommand(ctx, domain.ExternalCommand{Kind: domain.CmdAcknowledge, ObjectType: domain.ObjectHost, HostName: "host-b"}); err != nil {
+		t.Fatalf("SendCommand host-b: %v", err)
+	}
+	if err := brk.SubmitPassive(ctx, rpc.PassiveCheckRequest{HostName: "host-a", ExitCode: 1, Output: "WARN"}); err != nil {
+		t.Fatalf("SubmitPassive via receiver: %v", err)
+	}
+
+	mu.Lock()
+	if len(schedACmd) != 1 || schedACmd[0].HostName != "host-a" {
+		t.Fatalf("expected sched-a command for host-a, got %+v", schedACmd)
+	}
+	if len(schedBCmd) != 1 || schedBCmd[0].HostName != "host-b" {
+		t.Fatalf("expected sched-b command for host-b, got %+v", schedBCmd)
+	}
+	if len(recvPass) != 1 || recvPass[0].HostName != "host-a" {
+		t.Fatalf("expected passive routed via receiver, got %+v", recvPass)
+	}
+	mu.Unlock()
+
+	// Without active receiver, passive falls back directly to owning scheduler.
+	if err := cli.PushConfig(ctx, brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "h2",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true}},
+			HostRoutes: map[string]string{"host-a": schedA.URL},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig without receiver: %v", err)
+	}
+	if err := brk.SubmitPassive(ctx, rpc.PassiveCheckRequest{HostName: "host-a", ExitCode: 0, Output: "OK"}); err != nil {
+		t.Fatalf("SubmitPassive fallback to scheduler: %v", err)
+	}
+	mu.Lock()
+	if len(schedAPas) != 1 || schedAPas[0].Output != "OK" {
+		t.Fatalf("expected passive fallback to sched-a, got %+v", schedAPas)
+	}
+	mu.Unlock()
+}
+
+func TestBroker_TopologyFallbackAndDiscoveryRules(t *testing.T) {
+	const tok = "topo-tok"
+	ctx := context.Background()
+
+	arbSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/topology":
+			rpc.WriteJSON(w, http.StatusOK, rpc.TopologySnapshot{
+				ConfigHash: "hash-live",
+				Source:     "demo",
+				Realms:     []domain.Realm{{Name: "All", Default: true}},
+				Daemons: []domain.DaemonInfo{
+					{Name: "arbiter-1", Role: domain.RoleArbiter, Healthy: true, Active: true},
+					{Name: "scheduler-1", Role: domain.RoleScheduler, Healthy: true, Active: true},
+				},
+				Counts: map[string]int{"hosts": 5, "services": 12},
+			})
+		case "/rpc/discovery-rules":
+			rpc.WriteJSON(w, http.StatusOK, map[string]any{
+				"rules": []domain.DiscoveryRule{
+					{Name: "http-web", MatchesPorts: []int{80, 443}, HostTemplate: "linux-server"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})))
+
+	st := memory.New()
+	brk := New(Options{
+		Name:       "broker-1",
+		Token:      tok,
+		ArbiterURL: arbSrv.URL,
+		Store:      st,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	// Live fetch from Arbiter.
+	topo, err := brk.GetTopology(ctx)
+	if err != nil || topo.ConfigHash != "hash-live" || len(topo.Daemons) != 2 {
+		t.Fatalf("expected live topology from arbiter, got %+v err=%v", topo, err)
+	}
+
+	rules, err := brk.GetDiscoveryRules(ctx)
+	if err != nil || len(rules) != 1 || rules[0].Name != "http-web" {
+		t.Fatalf("expected discovery rules from arbiter, got %+v err=%v", rules, err)
+	}
+
+	// Persist topology & config snapshot into store via pollTopology.
+	brk.pollTopology(ctx)
+
+	// Shut down Arbiter -> GetTopology must fall back cleanly to Store.
+	arbSrv.Close()
+	fallback, err := brk.GetTopology(ctx)
+	if err != nil {
+		t.Fatalf("GetTopology fallback error: %v", err)
+	}
+	if fallback.ConfigHash != "hash-live" || fallback.Source != "demo" || len(fallback.Daemons) != 2 {
+		t.Fatalf("unexpected fallback topology: %+v", fallback)
+	}
+
+	// Empty ArbiterURL returns nil, nil for GetDiscoveryRules.
+	brkNoArb := New(Options{Name: "broker-no-arb", Store: memory.New(), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	emptyRules, err := brkNoArb.GetDiscoveryRules(ctx)
+	if err != nil || emptyRules != nil {
+		t.Fatalf("expected nil, nil when arbiter URL empty, got %v, %v", emptyRules, err)
+	}
+}
+
+func TestBroker_BrokCursorResetsAfterSchedulerRestart(t *testing.T) {
+	const tok = "reset-secret"
+	now := time.Now().UTC().Truncate(time.Second)
+
+	initV1, _ := json.Marshal(domain.InitialSyncPayload{
+		SchedulerName: "sched-1",
+		Hosts:         []domain.HostStatus{{Name: "web-01", State: domain.HostUp, Output: "v1", UpdatedAt: now}},
+	})
+	initV2, _ := json.Marshal(domain.InitialSyncPayload{
+		SchedulerName: "sched-1",
+		Hosts:         []domain.HostStatus{{Name: "web-01", State: domain.HostDown, Output: "v2-restarted", UpdatedAt: now.Add(time.Second)}},
+	})
+	updateV3, _ := json.Marshal(domain.HostStatus{
+		Name: "web-01", State: domain.HostUp, Output: "v3-after-reset", SchedulerName: "sched-1", UpdatedAt: now.Add(2 * time.Second),
+	})
+
+	var (
+		mu        sync.Mutex
+		pollCount int
+		seenAfter []uint64
+	)
+	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+		mu.Lock()
+		pollCount++
+		call := pollCount
+		seenAfter = append(seenAfter, after)
+		mu.Unlock()
+
+		switch call {
+		case 1:
+			// Initial run reaches high sequence number 100.
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				Broks:   []domain.Brok{{Seq: 100, Type: domain.BrokInitialSync, Timestamp: now, Source: "sched-1", Payload: initV1}},
+				LastSeq: 100,
+			})
+		case 2:
+			// Scheduler restarted with brokSeq=0 before config push -> empty Reset=true.
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{Reset: true, LastSeq: 0})
+		case 3:
+			// Next poll gets fresh broks starting at seq 1..2; also test Reset=true with lower LastSeq.
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				Reset:   true,
+				Broks:   []domain.Brok{{Seq: 2, Type: domain.BrokInitialSync, Timestamp: now.Add(time.Second), Source: "sched-1", Payload: initV2}},
+				LastSeq: 2,
+			})
+		case 4:
+			// Subsequent incremental brok after cursor reset to 2.
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				Broks:   []domain.Brok{{Seq: 3, Type: domain.BrokHostStatus, Timestamp: now.Add(2 * time.Second), Source: "sched-1", Payload: updateV3}},
+				LastSeq: 3,
+			})
+		default:
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{LastSeq: 3})
+		}
+	})))
+	defer schedSrv.Close()
+
+	st := memory.New()
+	brk := New(Options{
+		Name:   "broker-1",
+		Token:  tok,
+		Store:  st,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	sh, sp := hostPortOf(t, schedSrv)
+	cli := rpc.NewClient(tok, 5*time.Second)
+	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "cfg-reset",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	ctx := context.Background()
+	brk.pollBroks(ctx) // poll 1: after=0 -> lastSeq=100
+	brk.pollBroks(ctx) // poll 2: after=100 -> Reset=true, LastSeq=0 -> lastSeq=0
+	brk.pollBroks(ctx) // poll 3: after=0 -> Reset=true, LastSeq=2 -> lastSeq=2
+	brk.pollBroks(ctx) // poll 4: after=2 -> Seq=3 -> lastSeq=3
+
+	mu.Lock()
+	wantAfter := []uint64{0, 100, 0, 2}
+	if len(seenAfter) != len(wantAfter) {
+		t.Fatalf("expected %d polls, got %v", len(wantAfter), seenAfter)
+	}
+	for i := range wantAfter {
+		if seenAfter[i] != wantAfter[i] {
+			t.Fatalf("poll %d: expected after=%d, got %d (all=%v)", i+1, wantAfter[i], seenAfter[i], seenAfter)
+		}
+	}
+	mu.Unlock()
+
+	h, err := st.GetHost(ctx, "web-01")
+	if err != nil || h.Output != "v3-after-reset" {
+		t.Fatalf("expected web-01 updated to v3-after-reset after scheduler restart, got %+v err=%v", h, err)
+	}
+}

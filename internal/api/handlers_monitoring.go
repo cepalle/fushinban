@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -234,7 +235,11 @@ func (s *Server) handleLivestatus(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := ExecuteLivestatus(r.Context(), s.store, req.Query)
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+		status := livestatus.StatusCode(err)
+		if status < 400 || status >= 600 {
+			status = http.StatusBadRequest
+		}
+		writeProblem(w, status, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

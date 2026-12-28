@@ -3,11 +3,21 @@
 package cluster
 
 import (
+	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
 	"log/slog"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,6 +134,7 @@ define service {
 	aio, err := NewAllInOne(AllInOneOptions{
 		ConfigDir:            tmp,
 		Token:                "test-secret",
+		LivestatusAddr:       "127.0.0.1:0",
 		Workers:              4,
 		SuppressImpactAlerts: true,
 		Store:                st,
@@ -131,6 +142,9 @@ define service {
 	})
 	if err != nil {
 		t.Fatalf("NewAllInOne: %v", err)
+	}
+	if aio.LivestatusAddr() == "" {
+		t.Fatal("expected non-empty LivestatusAddr when enabled")
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -201,6 +215,22 @@ define service {
 		t.Fatalf("expected web-01/HTTP WARNING after passive check, got %s", httpSvc.State)
 	}
 
+	// Verify TCP Livestatus server responds over raw TCP.
+	lsConn, err := net.DialTimeout("tcp", aio.LivestatusAddr(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial TCP livestatus: %v", err)
+	}
+	_ = lsConn.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = lsConn.Write([]byte("GET hosts\nColumns: name state\nFilter: name = core-gw\nOutputFormat: json\nResponseHeader: fixed16\n\n"))
+	lsResp, err := io.ReadAll(bufio.NewReader(lsConn))
+	_ = lsConn.Close()
+	if err != nil {
+		t.Fatalf("read TCP livestatus: %v", err)
+	}
+	if !strings.HasPrefix(string(lsResp), "200 ") || !strings.Contains(string(lsResp), "core-gw") {
+		t.Fatalf("unexpected TCP livestatus response: %q", string(lsResp))
+	}
+
 	cancel()
 	select {
 	case err := <-done:
@@ -209,5 +239,141 @@ define service {
 		}
 	case <-time.After(6 * time.Second):
 		t.Fatal("AllInOne shutdown timed out")
+	}
+}
+
+func generateClusterTestTLS(t *testing.T) rpc.TLSConfig {
+	t.Helper()
+	dir := t.TempDir()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "cluster-test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caFile := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	nodeKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	nodeDER, err := x509.CreateCertificate(rand.Reader, nodeTmpl, caCert, &nodeKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile := filepath.Join(dir, "node.crt")
+	keyFile := filepath.Join(dir, "node.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: nodeDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(nodeKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return rpc.TLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: caFile}
+}
+
+func TestAllInOne_MutualTLS(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := `
+define timeperiod {
+	timeperiod_name 24x7
+	sunday 00:00-24:00
+	monday 00:00-24:00
+	tuesday 00:00-24:00
+	wednesday 00:00-24:00
+	thursday 00:00-24:00
+	friday 00:00-24:00
+	saturday 00:00-24:00
+}
+define command {
+	command_name chk_ok
+	command_line builtin://check_dummy 0 OK
+}
+define host {
+	host_name tls-host
+	address 127.0.0.1
+	check_command chk_ok
+	check_interval 30
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+}
+`
+	if err := os.WriteFile(filepath.Join(tmp, "tls.cfg"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := memory.New()
+	aio, err := NewAllInOne(AllInOneOptions{
+		ConfigDir: tmp,
+		Token:     "mtls-tok",
+		TLS:       generateClusterTestTLS(t),
+		Workers:   2,
+		Store:     st,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewAllInOne mTLS: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- aio.Run(ctx) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if h, errH := st.GetHost(ctx, "tls-host"); errH == nil && h.State == domain.HostUp {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	h, err := st.GetHost(ctx, "tls-host")
+	if err != nil || h.State != domain.HostUp {
+		t.Fatalf("expected tls-host UP over mTLS cluster RPC, got %+v err=%v", h, err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("AllInOne mTLS exited with error: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("AllInOne mTLS shutdown timed out")
 	}
 }

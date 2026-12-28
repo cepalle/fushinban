@@ -4,9 +4,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,6 +28,9 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
 	"github.com/cepalle/shinken-go/internal/daemon/receiver"
 	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
+	"github.com/cepalle/shinken-go/internal/discovery"
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -65,6 +70,8 @@ func main() {
 		err = runBroker(args, logger)
 	case "check-config":
 		err = runCheckConfig(args)
+	case "discover":
+		err = runDiscover(args)
 	case "migrate":
 		err = runMigrate(args, logger)
 	case "version":
@@ -90,14 +97,15 @@ Usage:
   shinken <subcommand> [flags]
 
 Subcommands:
-  all-in-one     Run all 6 daemons + HTTP API in one process (real loopback RPC)
+  all-in-one     Run all 6 daemons + HTTP API + TCP Livestatus in one process (real loopback RPC)
   arbiter        Run Arbiter daemon (config compiler, dispatch, failover, hot reload)
   scheduler      Run Scheduler daemon (scheduling queues, FSM, bp_rule, impact graph)
   poller         Run Poller daemon (concurrent check execution workers)
-  reactionner    Run Reactionner daemon (alert notification dispatcher)
+  reactionner    Run Reactionner daemon (alert notification & event handler dispatcher)
   receiver       Run Receiver daemon (passive check & command ingestion)
-  broker         Run Broker daemon (brok persistence, SSE stream, HTTP API)
+  broker         Run Broker daemon (brok persistence, SSE stream, HTTP API, TCP Livestatus)
   check-config   Validate Nagios/Shinken configuration directory and print summary
+  discover       Scan network targets for open services and generate Nagios/Shinken .cfg
   migrate        Apply embedded PostgreSQL schema migrations
   version        Print version`)
 }
@@ -111,6 +119,28 @@ func envStr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envStrAllowEmpty(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func addTLSFlags(fs *flag.FlagSet) *rpc.TLSConfig {
+	cfg := &rpc.TLSConfig{}
+	fs.StringVar(&cfg.CertFile, "rpc-tls-cert", envStr("SHINKEN_RPC_TLS_CERT", ""), "path to inter-daemon RPC TLS certificate PEM")
+	fs.StringVar(&cfg.KeyFile, "rpc-tls-key", envStr("SHINKEN_RPC_TLS_KEY", ""), "path to inter-daemon RPC TLS private key PEM")
+	fs.StringVar(&cfg.CAFile, "rpc-tls-ca", envStr("SHINKEN_RPC_TLS_CA", ""), "path to inter-daemon RPC TLS CA PEM (enables mTLS when set)")
+	return cfg
+}
+
+func prepareServerTLS(tlsCfg rpc.TLSConfig) (*tls.Config, error) {
+	if tlsCfg.CertFile == "" && tlsCfg.KeyFile == "" {
+		return nil, nil
+	}
+	return tlsCfg.ServerTLSConfig()
 }
 
 func envInt(key string, fallback int) int {
@@ -157,8 +187,10 @@ func runAllInOne(args []string, logger *slog.Logger) error {
 	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "config directory")
 	dbURL := fs.String("database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
 	apiAddr := fs.String("api-addr", envStr("SHINKEN_API_ADDR", ":8090"), "HTTP API listen address")
+	livestatusAddr := fs.String("livestatus-addr", envStrAllowEmpty("SHINKEN_LIVESTATUS_ADDR", ":6557"), "TCP Livestatus listen address (empty disables)")
 	rpcBase := fs.Int("rpc-base-port", envInt("SHINKEN_RPC_BASE_PORT", 17770), "base loopback RPC port (0=ephemeral)")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared inter-daemon RPC token")
+	tlsCfg := addTLSFlags(fs)
 	jwtSecret := fs.String("jwt-secret", envStr("SHINKEN_JWT_SECRET", ""), "JWT signing secret")
 	adminUser := fs.String("admin-user", envStr("SHINKEN_ADMIN_USER", "admin"), "initial admin username")
 	adminPass := fs.String("admin-password", envStr("SHINKEN_ADMIN_PASSWORD", "shinken-admin"), "initial admin password")
@@ -180,6 +212,8 @@ func runAllInOne(args []string, logger *slog.Logger) error {
 	aio, err := cluster.NewAllInOne(cluster.AllInOneOptions{
 		ConfigDir:            *cfgDir,
 		Token:                *token,
+		TLS:                  *tlsCfg,
+		LivestatusAddr:       *livestatusAddr,
 		Version:              version,
 		RPCBasePort:          *rpcBase,
 		Workers:              *workers,
@@ -218,7 +252,7 @@ func runAllInOne(args []string, logger *slog.Logger) error {
 	g, gCtx := errgroup.WithContext(ctx)
 	g.Go(func() error { return aio.Run(gCtx) })
 	g.Go(func() error {
-		logger.Info("Shinken all-in-one HTTP API listening", "addr", *apiAddr, "config_dir", *cfgDir)
+		logger.Info("Shinken all-in-one HTTP API listening", "addr", *apiAddr, "config_dir", *cfgDir, "livestatus_addr", *livestatusAddr)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			return err
 		}
@@ -241,18 +275,19 @@ func runArbiter(args []string, logger *slog.Logger) error {
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "arbiter"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7770), "advertised port")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
+	tlsCfg := addTLSFlags(fs)
 	hb := fs.Duration("heartbeat-interval", 3*time.Second, "heartbeat interval")
 	maxMissed := fs.Int("max-missed", 3, "missed heartbeats before failover")
 	_ = fs.Parse(args)
 
 	arb, err := arbiter.New(arbiter.Options{
 		Name: *name, ConfigDir: *cfgDir, Address: *advAddr, Port: *advPort,
-		Token: *token, Version: version, HeartbeatInterval: *hb, MaxMissed: *maxMissed, Logger: logger,
+		Token: *token, TLS: *tlsCfg, Version: version, HeartbeatInterval: *hb, MaxMissed: *maxMissed, Logger: logger,
 	})
 	if err != nil {
 		return err
 	}
-	return serveDaemon(*listen, arb.Handler(), arb.Run, logger, "arbiter", *name)
+	return serveDaemon(*listen, arb.Handler(), *tlsCfg, arb.Run, logger, "arbiter", *name)
 }
 
 func runScheduler(args []string, logger *slog.Logger) error {
@@ -263,13 +298,14 @@ func runScheduler(args []string, logger *slog.Logger) error {
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "scheduler-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7768), "advertised port")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
+	tlsCfg := addTLSFlags(fs)
 	_ = fs.Parse(args)
 
 	sched := scheduler.New(scheduler.Options{
 		Name: *name, Realm: *realm, Address: *advAddr, Port: *advPort,
-		Token: *token, Version: version, SuppressImpactAlerts: true, Logger: logger,
+		Token: *token, TLS: *tlsCfg, Version: version, SuppressImpactAlerts: true, Logger: logger,
 	})
-	return serveDaemon(*listen, sched.Handler(), sched.Run, logger, "scheduler", *name)
+	return serveDaemon(*listen, sched.Handler(), *tlsCfg, sched.Run, logger, "scheduler", *name)
 }
 
 func runPoller(args []string, logger *slog.Logger) error {
@@ -281,6 +317,7 @@ func runPoller(args []string, logger *slog.Logger) error {
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7771), "advertised port")
 	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "worker count")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
+	tlsCfg := addTLSFlags(fs)
 	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external plugin binaries")
 	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed plugin dir")
 	_ = fs.Parse(args)
@@ -291,9 +328,9 @@ func runPoller(args []string, logger *slog.Logger) error {
 	}
 	poll := poller.New(poller.Options{
 		Name: *name, Realm: *realm, Address: *advAddr, Port: *advPort,
-		Token: *token, Version: version, Workers: *workers, Runner: plugins.NewHybridRunner(rOpts...), Logger: logger,
+		Token: *token, TLS: *tlsCfg, Version: version, Workers: *workers, Runner: plugins.NewHybridRunner(rOpts...), Logger: logger,
 	})
-	return serveDaemon(*listen, poll.Handler(), poll.Run, logger, "poller", *name)
+	return serveDaemon(*listen, poll.Handler(), *tlsCfg, poll.Run, logger, "poller", *name)
 }
 
 func runReactionner(args []string, logger *slog.Logger) error {
@@ -304,13 +341,20 @@ func runReactionner(args []string, logger *slog.Logger) error {
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "reactionner-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7769), "advertised port")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
+	tlsCfg := addTLSFlags(fs)
+	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external notification/remediation binaries")
+	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
 	_ = fs.Parse(args)
 
+	nOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(*allowExt)}
+	if *pluginDir != "" {
+		nOpts = append(nOpts, plugins.WithNotifierAllowedPluginDir(*pluginDir))
+	}
 	react := reactionner.New(reactionner.Options{
 		Name: *name, Realm: *realm, Address: *advAddr, Port: *advPort,
-		Token: *token, Version: version, Logger: logger,
+		Token: *token, TLS: *tlsCfg, Version: version, Notifier: plugins.NewMultiNotifier(logger, nOpts...), Logger: logger,
 	})
-	return serveDaemon(*listen, react.Handler(), react.Run, logger, "reactionner", *name)
+	return serveDaemon(*listen, react.Handler(), *tlsCfg, react.Run, logger, "reactionner", *name)
 }
 
 func runReceiver(args []string, logger *slog.Logger) error {
@@ -321,13 +365,14 @@ func runReceiver(args []string, logger *slog.Logger) error {
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "receiver-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7773), "advertised port")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
+	tlsCfg := addTLSFlags(fs)
 	_ = fs.Parse(args)
 
 	recv := receiver.New(receiver.Options{
 		Name: *name, Realm: *realm, Address: *advAddr, Port: *advPort,
-		Token: *token, Version: version, Logger: logger,
+		Token: *token, TLS: *tlsCfg, Version: version, Logger: logger,
 	})
-	return serveDaemon(*listen, recv.Handler(), func(ctx context.Context) error { <-ctx.Done(); return nil }, logger, "receiver", *name)
+	return serveDaemon(*listen, recv.Handler(), *tlsCfg, func(ctx context.Context) error { <-ctx.Done(); return nil }, logger, "receiver", *name)
 }
 
 func runBroker(args []string, logger *slog.Logger) error {
@@ -336,15 +381,29 @@ func runBroker(args []string, logger *slog.Logger) error {
 	realm := fs.String("realm", envStr("SHINKEN_REALM", "All"), "realm")
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7772"), "RPC listen address")
 	apiAddr := fs.String("api-addr", envStr("SHINKEN_API_ADDR", ":8090"), "public HTTP API address")
+	livestatusAddr := fs.String("livestatus-addr", envStrAllowEmpty("SHINKEN_LIVESTATUS_ADDR", ":6557"), "TCP Livestatus listen address (empty disables)")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "broker-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7772), "advertised port")
-	arbURL := fs.String("arbiter-url", envStr("SHINKEN_ARBITER_URL", rpc.FormatBaseURL("arbiter", 7770)), "arbiter RPC URL")
+	arbURL := fs.String("arbiter-url", envStr("SHINKEN_ARBITER_URL", ""), "arbiter RPC URL")
 	dbURL := fs.String("database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
 	token := fs.String("token", envStr("SHINKEN_RPC_TOKEN", ""), "shared RPC token")
+	tlsCfg := addTLSFlags(fs)
 	jwtSecret := fs.String("jwt-secret", envStr("SHINKEN_JWT_SECRET", ""), "JWT secret")
 	adminUser := fs.String("admin-user", envStr("SHINKEN_ADMIN_USER", "admin"), "initial admin user")
 	adminPass := fs.String("admin-password", envStr("SHINKEN_ADMIN_PASSWORD", "shinken-admin"), "initial admin password")
 	_ = fs.Parse(args)
+
+	serverTLS, err := prepareServerTLS(*tlsCfg)
+	if err != nil {
+		return err
+	}
+	if *arbURL == "" {
+		scheme := "http"
+		if tlsCfg.Enabled() {
+			scheme = "https"
+		}
+		*arbURL = rpc.FormatBaseURLWithScheme(scheme, "arbiter", 7770)
+	}
 
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -357,22 +416,32 @@ func runBroker(args []string, logger *slog.Logger) error {
 
 	brk := broker.New(broker.Options{
 		Name: *name, Realm: *realm, Address: *advAddr, Port: *advPort,
-		ArbiterURL: *arbURL, Token: *token, Version: version, Store: st, Logger: logger,
+		ArbiterURL: *arbURL, Token: *token, TLS: *tlsCfg, Version: version, Store: st, Logger: logger,
 	})
 	apiSrv := api.NewServer(api.Options{Broker: brk, Store: st, JWTSecret: *jwtSecret, Logger: logger})
 	if err := apiSrv.Auth().SeedDefaultAdmin(ctx, st, *adminUser, *adminPass); err != nil {
 		return err
 	}
 
-	rpcSrv := &http.Server{Addr: *listen, Handler: brk.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	rpcLn, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+	rpcSrv := &http.Server{Addr: *listen, Handler: brk.Handler(), TLSConfig: serverTLS, ReadHeaderTimeout: 5 * time.Second}
 	httpSrv := &http.Server{Addr: *apiAddr, Handler: apiSrv.Handler(), ReadHeaderTimeout: 5 * time.Second}
 
 	g, gCtx := errgroup.WithContext(ctx)
 	g.Go(func() error { return brk.Run(gCtx) })
 	g.Go(func() error {
-		logger.Info("broker RPC listening", "addr", *listen)
-		if err := rpcSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			return err
+		logger.Info("broker RPC listening", "addr", *listen, "tls", serverTLS != nil)
+		var serveErr error
+		if serverTLS != nil {
+			serveErr = rpcSrv.ServeTLS(rpcLn, "", "")
+		} else {
+			serveErr = rpcSrv.Serve(rpcLn)
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
+			return serveErr
 		}
 		return nil
 	})
@@ -383,6 +452,14 @@ func runBroker(args []string, logger *slog.Logger) error {
 		}
 		return nil
 	})
+	if *livestatusAddr != "" {
+		lsSrv := &livestatus.TCPServer{
+			ListenAddr: *livestatusAddr,
+			Store:      st,
+			Logger:     logger,
+		}
+		g.Go(func() error { return lsSrv.ListenAndServe(gCtx) })
+	}
 	g.Go(func() error {
 		<-gCtx.Done()
 		sCtx, sCancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -393,16 +470,31 @@ func runBroker(args []string, logger *slog.Logger) error {
 	return g.Wait()
 }
 
-func serveDaemon(addr string, handler http.Handler, runFn func(context.Context) error, logger *slog.Logger, role, name string) error {
+func serveDaemon(addr string, handler http.Handler, tlsCfg rpc.TLSConfig, runFn func(context.Context) error, logger *slog.Logger, role, name string) error {
+	serverTLS, err := prepareServerTLS(tlsCfg)
+	if err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	srv := &http.Server{Addr: addr, Handler: handler, ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: addr, Handler: handler, TLSConfig: serverTLS, ReadHeaderTimeout: 5 * time.Second}
 	g, gCtx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		logger.Info("daemon listening", "role", role, "name", name, "addr", addr)
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			return err
+		logger.Info("daemon listening", "role", role, "name", name, "addr", addr, "tls", serverTLS != nil)
+		var serveErr error
+		if serverTLS != nil {
+			serveErr = srv.ServeTLS(ln, "", "")
+		} else {
+			serveErr = srv.Serve(ln)
+		}
+		if serveErr != nil && serveErr != http.ErrServerClosed {
+			return serveErr
 		}
 		return nil
 	})
@@ -428,6 +520,10 @@ func runCheckConfig(args []string) error {
 		fmt.Printf("Objects: hosts=%d services=%d commands=%d contacts=%d realms=%d satellites=%d bp_deps=%d\n",
 			res.Counts["hosts"], res.Counts["services"], res.Counts["commands"],
 			res.Counts["contacts"], res.Counts["realms"], res.Counts["satellites"], res.Counts["service_deps"])
+		fmt.Printf("Modulations: check=%d result=%d bi=%d macro=%d discovery_rules=%d\n",
+			res.Counts["check_modulations"], res.Counts["result_modulations"],
+			res.Counts["business_impact_modulations"], res.Counts["macro_modulations"],
+			res.Counts["discovery_rules"])
 	}
 	for _, w := range res.Warnings {
 		fmt.Printf("WARNING [%s] %s\n", w.Object, w.Message)
@@ -439,6 +535,80 @@ func runCheckConfig(args []string) error {
 		return err
 	}
 	fmt.Println("Configuration OK — zero errors.")
+	return nil
+}
+
+func runDiscover(args []string) error {
+	fs := flag.NewFlagSet("discover", flag.ExitOnError)
+	targets := fs.String("targets", "", "comma-separated target IPs, hostnames, or CIDRs (max 256)")
+	portsRaw := fs.String("ports", "", "comma-separated TCP ports (default: 22,80,443,5432,6379,8090)")
+	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", ""), "optional config directory to load discovery rules from")
+	timeout := fs.Duration("timeout", discovery.DefaultTimeout, "per-probe dial/HTTP timeout")
+	_ = fs.Parse(args)
+
+	if strings.TrimSpace(*targets) == "" {
+		return fmt.Errorf("--targets is required (e.g. --targets 127.0.0.1 or --targets 10.0.0.0/24)")
+	}
+
+	var ports []int
+	if strings.TrimSpace(*portsRaw) != "" {
+		for _, tok := range strings.Split(*portsRaw, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			p, err := strconv.Atoi(tok)
+			if err != nil || p < 1 || p > 65535 {
+				return fmt.Errorf("invalid port %q", tok)
+			}
+			ports = append(ports, p)
+		}
+	}
+
+	var rules []domain.DiscoveryRule
+	if strings.TrimSpace(*cfgDir) != "" {
+		compiled, _, err := config.LoadDirectory(*cfgDir)
+		if err != nil {
+			return fmt.Errorf("load discovery rules from %s: %w", *cfgDir, err)
+		}
+		rules = compiled.DiscoveryRules
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	run, err := discovery.Scan(ctx, discovery.ScanRequest{
+		Targets:     *targets,
+		Ports:       ports,
+		Timeout:     *timeout,
+		Rules:       rules,
+		TriggeredBy: "cli",
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Printf("Discovery scan %s completed in %s (%d host(s) found)\n",
+		run.ID, run.CompletedAt.Sub(run.StartedAt).Round(time.Millisecond), run.HostsFound)
+	for _, h := range run.Results {
+		portStrs := make([]string, len(h.OpenPorts))
+		for i, p := range h.OpenPorts {
+			portStrs[i] = strconv.Itoa(p)
+		}
+		fmt.Printf("  - %s (%s) ports=[%s] template=%s", h.Hostname, h.Address, strings.Join(portStrs, ","), h.HostTemplate)
+		if h.HTTPTitle != "" {
+			fmt.Printf(" title=%q", h.HTTPTitle)
+		}
+		if len(h.MatchedRules) > 0 {
+			fmt.Printf(" rules=[%s]", strings.Join(h.MatchedRules, ","))
+		}
+		if len(h.SuggestedService) > 0 {
+			fmt.Printf(" services=[%s]", strings.Join(h.SuggestedService, ","))
+		}
+		fmt.Println()
+	}
+	fmt.Println()
+	fmt.Print(run.GeneratedCfg)
 	return nil
 }
 

@@ -23,6 +23,7 @@ type Options struct {
 	Address string
 	Port    int
 	Token   string
+	TLS     rpc.TLSConfig
 	Version string
 	Workers int
 	Runner  plugins.Runner
@@ -70,12 +71,21 @@ func New(opts Options) *Daemon {
 	if opts.Runner == nil {
 		opts.Runner = plugins.NewHybridRunner()
 	}
+	logger := opts.Logger.With("daemon", opts.Name, "role", "poller")
+	client := rpc.NewClient(opts.Token, 10*time.Second)
+	if opts.TLS.Enabled() {
+		if c, err := rpc.NewClientWithTLS(opts.Token, 10*time.Second, opts.TLS); err != nil {
+			logger.Error("failed to initialize RPC TLS client, falling back to plain client", "err", err)
+		} else {
+			client = c
+		}
+	}
 	return &Daemon{
 		opts:      opts,
 		clk:       opts.Clock,
-		logger:    opts.Logger.With("daemon", opts.Name, "role", "poller"),
+		logger:    logger,
 		runner:    opts.Runner,
-		client:    rpc.NewClient(opts.Token, 10*time.Second),
+		client:    client,
 		startedAt: opts.Clock.Now(),
 	}
 }

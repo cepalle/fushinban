@@ -23,6 +23,7 @@ type Options struct {
 	Address string
 	Port    int
 	Token   string
+	TLS     rpc.TLSConfig
 	Version string
 	Clock   clock.Clock
 	Logger  *slog.Logger
@@ -60,11 +61,20 @@ func New(opts Options) *Daemon {
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
 	}
+	logger := opts.Logger.With("daemon", opts.Name, "role", "receiver")
+	client := rpc.NewClient(opts.Token, 10*time.Second)
+	if opts.TLS.Enabled() {
+		if c, err := rpc.NewClientWithTLS(opts.Token, 10*time.Second, opts.TLS); err != nil {
+			logger.Error("failed to initialize RPC TLS client, falling back to plain client", "err", err)
+		} else {
+			client = c
+		}
+	}
 	return &Daemon{
 		opts:       opts,
 		clk:        opts.Clock,
-		logger:     opts.Logger.With("daemon", opts.Name, "role", "receiver"),
-		client:     rpc.NewClient(opts.Token, 10*time.Second),
+		logger:     logger,
+		client:     client,
 		startedAt:  opts.Clock.Now(),
 		hostRoutes: make(map[string]string),
 	}

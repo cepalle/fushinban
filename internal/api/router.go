@@ -16,34 +16,41 @@ import (
 
 // Options configures the public HTTP API Server.
 type Options struct {
-	Broker      *broker.Daemon
-	Store       store.Store
-	JWTSecret   string
-	CORSOrigins []string
-	Logger      *slog.Logger
+	Broker         *broker.Daemon
+	Store          store.Store
+	JWTSecret      string
+	CORSOrigins    []string
+	Logger         *slog.Logger
+	LoginRateLimit *RateLimiter
 }
 
 // Server serves the REST API, SSE event stream, Livestatus endpoint, health checks, and Prometheus metrics.
 type Server struct {
-	broker *broker.Daemon
-	store  store.Store
-	auth   *AuthManager
-	cors   []string
-	logger *slog.Logger
-	mux    *http.ServeMux
+	broker       *broker.Daemon
+	store        store.Store
+	auth         *AuthManager
+	loginLimiter *RateLimiter
+	cors         []string
+	logger       *slog.Logger
+	mux          *http.ServeMux
 }
 
 func NewServer(opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	loginLimiter := opts.LoginRateLimit
+	if loginLimiter == nil {
+		loginLimiter = NewRateLimiter(20, time.Minute)
+	}
 	s := &Server{
-		broker: opts.Broker,
-		store:  opts.Store,
-		auth:   NewAuthManager(opts.JWTSecret, 24*time.Hour),
-		cors:   opts.CORSOrigins,
-		logger: opts.Logger,
-		mux:    http.NewServeMux(),
+		broker:       opts.Broker,
+		store:        opts.Store,
+		auth:         NewAuthManager(opts.JWTSecret, 24*time.Hour),
+		loginLimiter: loginLimiter,
+		cors:         opts.CORSOrigins,
+		logger:       opts.Logger,
+		mux:          http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -59,10 +66,12 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /metrics", s.handleMetrics)
 
 	// Auth.
-	m.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
+	m.HandleFunc("POST /api/v1/auth/login", s.loginLimiter.Middleware(s.handleLogin))
 	m.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
 	m.HandleFunc("GET /api/v1/users", s.requireRole([]string{"admin"}, s.handleListUsers))
 	m.HandleFunc("POST /api/v1/users", s.requireRole([]string{"admin"}, s.handleCreateUser))
+	m.HandleFunc("PUT /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleUpdateUser))
+	m.HandleFunc("DELETE /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleDeleteUser))
 
 	// Monitoring reads (viewer+).
 	m.HandleFunc("GET /api/v1/overview", s.requireAuth(s.handleOverview))
@@ -94,6 +103,10 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/v1/commands/comment/{id}", s.requireRole(opRoles, s.handleDeleteComment))
 	m.HandleFunc("POST /api/v1/commands/toggle", s.requireRole(opRoles, s.handleToggle))
 	m.HandleFunc("POST /api/v1/passive", s.requireRole(opRoles, s.handlePassive))
+
+	// Network discovery.
+	m.HandleFunc("POST /api/v1/discovery/scan", s.requireRole(opRoles, s.handleDiscoveryScan))
+	m.HandleFunc("GET /api/v1/discovery/runs", s.requireAuth(s.handleListDiscoveryRuns))
 }
 
 func (s *Server) Handler() http.Handler {

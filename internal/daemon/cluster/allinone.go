@@ -4,6 +4,7 @@ package cluster
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/receiver"
 	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -28,6 +30,8 @@ import (
 type AllInOneOptions struct {
 	ConfigDir            string
 	Token                string
+	TLS                  rpc.TLSConfig
+	LivestatusAddr       string
 	Version              string
 	RPCBasePort          int // 0 selects ephemeral free ports automatically
 	Workers              int
@@ -38,7 +42,7 @@ type AllInOneOptions struct {
 	Logger               *slog.Logger
 }
 
-// AllInOne composes all six real Shinken daemons communicating via HTTP RPC.
+// AllInOne composes all six real Shinken daemons communicating via HTTP/HTTPS RPC.
 type AllInOne struct {
 	Arbiter     *arbiter.Daemon
 	Scheduler   *scheduler.Daemon
@@ -47,9 +51,19 @@ type AllInOne struct {
 	Receiver    *receiver.Daemon
 	Broker      *broker.Daemon
 
-	servers []*http.Server
-	addrs   []net.Listener
-	logger  *slog.Logger
+	servers       []*http.Server
+	addrs         []net.Listener
+	livestatusSrv *livestatus.TCPServer
+	livestatusLn  net.Listener
+	logger        *slog.Logger
+}
+
+// LivestatusAddr returns the bound TCP address of the Livestatus server, or empty if disabled.
+func (a *AllInOne) LivestatusAddr() string {
+	if a.livestatusLn == nil {
+		return ""
+	}
+	return a.livestatusLn.Addr().String()
 }
 
 // NewAllInOne allocates listeners and wires all six daemons together.
@@ -64,8 +78,31 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		opts.Version = "1.0.0"
 	}
 
+	var serverTLS *tls.Config
+	scheme := "http"
+	if opts.TLS.Enabled() {
+		var err error
+		serverTLS, err = opts.TLS.ServerTLSConfig()
+		if err != nil {
+			return nil, fmt.Errorf("init cluster rpc tls: %w", err)
+		}
+		scheme = "https"
+	}
+
 	listeners := make([]net.Listener, 6)
 	ports := make([]int, 6)
+	closeListeners := func(extra ...net.Listener) {
+		for _, ln := range listeners {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
+		for _, ln := range extra {
+			if ln != nil {
+				_ = ln.Close()
+			}
+		}
+	}
 	for i := range 6 {
 		addr := "127.0.0.1:0"
 		if opts.RPCBasePort > 0 {
@@ -73,13 +110,27 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		}
 		ln, err := net.Listen("tcp", addr)
 		if err != nil {
-			for j := 0; j < i; j++ {
-				_ = listeners[j].Close()
-			}
+			closeListeners()
 			return nil, fmt.Errorf("listen %s: %w", addr, err)
 		}
 		listeners[i] = ln
 		ports[i] = ln.Addr().(*net.TCPAddr).Port
+	}
+
+	var lsSrv *livestatus.TCPServer
+	var lsLn net.Listener
+	if opts.LivestatusAddr != "" {
+		ln, err := net.Listen("tcp", opts.LivestatusAddr)
+		if err != nil {
+			closeListeners()
+			return nil, fmt.Errorf("listen livestatus %s: %w", opts.LivestatusAddr, err)
+		}
+		lsLn = ln
+		lsSrv = &livestatus.TCPServer{
+			ListenAddr: opts.LivestatusAddr,
+			Store:      opts.Store,
+			Logger:     opts.Logger,
+		}
 	}
 
 	sats := []domain.SatelliteConfig{
@@ -96,6 +147,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Address:           "127.0.0.1",
 		Port:              ports[0],
 		Token:             opts.Token,
+		TLS:               opts.TLS,
 		Version:           opts.Version,
 		HeartbeatInterval: 2 * time.Second,
 		MaxMissed:         3,
@@ -103,15 +155,17 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Logger:            opts.Logger,
 	})
 	if err != nil {
-		for _, ln := range listeners {
-			_ = ln.Close()
-		}
+		closeListeners(lsLn)
 		return nil, err
 	}
 
 	runnerOpts := []plugins.Option{plugins.WithAllowExternal(opts.AllowExternalPlugins)}
 	if opts.AllowedPluginDir != "" {
 		runnerOpts = append(runnerOpts, plugins.WithAllowedPluginDir(opts.AllowedPluginDir))
+	}
+	notifierOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(opts.AllowExternalPlugins)}
+	if opts.AllowedPluginDir != "" {
+		notifierOpts = append(notifierOpts, plugins.WithNotifierAllowedPluginDir(opts.AllowedPluginDir))
 	}
 
 	sched := scheduler.New(scheduler.Options{
@@ -120,6 +174,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Address:              "127.0.0.1",
 		Port:                 ports[1],
 		Token:                opts.Token,
+		TLS:                  opts.TLS,
 		Version:              opts.Version,
 		SuppressImpactAlerts: opts.SuppressImpactAlerts,
 		Logger:               opts.Logger,
@@ -130,6 +185,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Address: "127.0.0.1",
 		Port:    ports[2],
 		Token:   opts.Token,
+		TLS:     opts.TLS,
 		Version: opts.Version,
 		Workers: opts.Workers,
 		Runner:  plugins.NewHybridRunner(runnerOpts...),
@@ -141,8 +197,9 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Address:  "127.0.0.1",
 		Port:     ports[3],
 		Token:    opts.Token,
+		TLS:      opts.TLS,
 		Version:  opts.Version,
-		Notifier: plugins.NewMultiNotifier(opts.Logger),
+		Notifier: plugins.NewMultiNotifier(opts.Logger, notifierOpts...),
 		Logger:   opts.Logger,
 	})
 	brk := broker.New(broker.Options{
@@ -151,8 +208,9 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Address:    "127.0.0.1",
 		Port:       ports[4],
 		Token:      opts.Token,
+		TLS:        opts.TLS,
 		Version:    opts.Version,
-		ArbiterURL: rpc.FormatBaseURL("127.0.0.1", ports[0]),
+		ArbiterURL: rpc.FormatBaseURLWithScheme(scheme, "127.0.0.1", ports[0]),
 		Store:      opts.Store,
 		Logger:     opts.Logger,
 	})
@@ -162,6 +220,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Address: "127.0.0.1",
 		Port:    ports[5],
 		Token:   opts.Token,
+		TLS:     opts.TLS,
 		Version: opts.Version,
 		Logger:  opts.Logger,
 	})
@@ -176,33 +235,49 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 	servers := make([]*http.Server, 6)
 	for i, h := range handlers {
-		servers[i] = &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second}
+		var tlsCopy *tls.Config
+		if serverTLS != nil {
+			tlsCopy = serverTLS.Clone()
+		}
+		servers[i] = &http.Server{Handler: h, TLSConfig: tlsCopy, ReadHeaderTimeout: 5 * time.Second}
 	}
 
 	return &AllInOne{
-		Arbiter:     arb,
-		Scheduler:   sched,
-		Poller:      poll,
-		Reactionner: react,
-		Receiver:    recv,
-		Broker:      brk,
-		servers:     servers,
-		addrs:       listeners,
-		logger:      opts.Logger,
+		Arbiter:       arb,
+		Scheduler:     sched,
+		Poller:        poll,
+		Reactionner:   react,
+		Receiver:      recv,
+		Broker:        brk,
+		servers:       servers,
+		addrs:         listeners,
+		livestatusSrv: lsSrv,
+		livestatusLn:  lsLn,
+		logger:        opts.Logger,
 	}, nil
 }
 
-// Run starts all six daemon HTTP servers and background loops and shuts down cleanly on ctx cancellation.
+// Run starts all six daemon HTTP servers, optional TCP Livestatus, and background loops,
+// shutting down cleanly on ctx cancellation.
 func (a *AllInOne) Run(ctx context.Context) error {
 	g, gCtx := errgroup.WithContext(ctx)
 	for i := range 6 {
 		srv, ln := a.servers[i], a.addrs[i]
 		g.Go(func() error {
-			if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			var err error
+			if srv.TLSConfig != nil {
+				err = srv.ServeTLS(ln, "", "")
+			} else {
+				err = srv.Serve(ln)
+			}
+			if err != nil && err != http.ErrServerClosed {
 				return err
 			}
 			return nil
 		})
+	}
+	if a.livestatusSrv != nil && a.livestatusLn != nil {
+		g.Go(func() error { return a.livestatusSrv.Serve(gCtx, a.livestatusLn) })
 	}
 	g.Go(func() error { return a.Scheduler.Run(gCtx) })
 	g.Go(func() error { return a.Poller.Run(gCtx) })

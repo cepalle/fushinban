@@ -26,6 +26,7 @@ type Options struct {
 	Address    string
 	Port       int
 	Token      string
+	TLS        rpc.TLSConfig
 	Version    string
 	ArbiterURL string
 	Store      store.Store
@@ -82,12 +83,21 @@ func New(opts Options) *Daemon {
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
 	}
+	logger := opts.Logger.With("daemon", opts.Name, "role", "broker")
+	client := rpc.NewClient(opts.Token, 10*time.Second)
+	if opts.TLS.Enabled() {
+		if c, err := rpc.NewClientWithTLS(opts.Token, 10*time.Second, opts.TLS); err != nil {
+			logger.Error("failed to initialize RPC TLS client, falling back to plain client", "err", err)
+		} else {
+			client = c
+		}
+	}
 	return &Daemon{
 		opts:        opts,
 		clk:         opts.Clock,
-		logger:      opts.Logger.With("daemon", opts.Name, "role", "broker"),
+		logger:      logger,
 		store:       opts.Store,
-		client:      rpc.NewClient(opts.Token, 10*time.Second),
+		client:      client,
 		startedAt:   opts.Clock.Now(),
 		arbiterURL:  opts.ArbiterURL,
 		hostRoutes:  make(map[string]string),
@@ -100,6 +110,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /rpc/ping", d.handlePing)
 	mux.HandleFunc("POST /rpc/config", d.handlePushConfig)
+	mux.HandleFunc("POST /rpc/retention", d.handleRetention)
 	return rpc.AuthMiddleware(d.opts.Token, mux)
 }
 
@@ -173,9 +184,17 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 			continue
 		}
 		if len(resp.Broks) == 0 {
+			if resp.Reset || resp.LastSeq < after {
+				d.mu.Lock()
+				d.lastSeq[s.Name] = resp.LastSeq
+				d.mu.Unlock()
+			}
 			continue
 		}
 		maxSeq := after
+		if resp.Reset {
+			maxSeq = 0
+		}
 		for _, b := range resp.Broks {
 			if err := d.store.ApplyBrok(ctx, b); err != nil {
 				d.errors.Add(1)
@@ -193,12 +212,17 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 				Data:      b.Payload,
 			})
 		}
-		if maxSeq > after || resp.Reset {
-			d.mu.Lock()
-			d.lastSeq[s.Name] = resp.LastSeq
-			if maxSeq > d.lastSeq[s.Name] {
-				d.lastSeq[s.Name] = maxSeq
+		if resp.Reset {
+			nextSeq := maxSeq
+			if nextSeq == 0 {
+				nextSeq = resp.LastSeq
 			}
+			d.mu.Lock()
+			d.lastSeq[s.Name] = nextSeq
+			d.mu.Unlock()
+		} else if maxSeq > after {
+			d.mu.Lock()
+			d.lastSeq[s.Name] = maxSeq
 			d.mu.Unlock()
 		}
 	}
@@ -324,6 +348,23 @@ func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
 	return body, nil
 }
 
+// GetDiscoveryRules fetches compiled discovery rules from Arbiter.
+func (d *Daemon) GetDiscoveryRules(ctx context.Context) ([]domain.DiscoveryRule, error) {
+	d.mu.RLock()
+	arbURL := d.arbiterURL
+	d.mu.RUnlock()
+	if arbURL == "" {
+		return nil, nil
+	}
+	var body struct {
+		Rules []domain.DiscoveryRule `json:"rules"`
+	}
+	if err := d.client.GetJSON(ctx, arbURL+"/rpc/discovery-rules", &body); err != nil {
+		return nil, err
+	}
+	return body.Rules, nil
+}
+
 // TriggerReload instructs the Arbiter to hot-reload configuration.
 func (d *Daemon) TriggerReload(ctx context.Context) (rpc.ReloadResponse, error) {
 	d.mu.RLock()
@@ -395,4 +436,24 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	d.mu.Unlock()
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
+	var req rpc.RetentionRequest
+	if err := rpc.DecodeJSON(r, &req); err != nil {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if d.store == nil {
+		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "store not configured"})
+		return
+	}
+	snap, err := d.store.LoadRetention(r.Context(), req.HostNames)
+	if err != nil {
+		d.errors.Add(1)
+		rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	snap.SchedulerName = req.SchedulerName
+	rpc.WriteJSON(w, http.StatusOK, snap)
 }

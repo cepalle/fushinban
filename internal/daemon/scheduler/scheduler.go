@@ -41,6 +41,7 @@ type Options struct {
 	Address              string
 	Port                 int
 	Token                string
+	TLS                  rpc.TLSConfig
 	Version              string
 	Clock                clock.Clock
 	Logger               *slog.Logger
@@ -82,9 +83,10 @@ func (h *checkHeap) Pop() any {
 }
 
 type inflightLease struct {
-	req      domain.CheckRequest
-	leasedAt time.Time
-	poller   string
+	req        domain.CheckRequest
+	leasedAt   time.Time
+	poller     string
+	activeMods []string
 }
 
 type inflightAction struct {
@@ -99,20 +101,26 @@ type Daemon struct {
 	opts      Options
 	clk       clock.Clock
 	logger    *slog.Logger
+	client    *rpc.Client
 	startedAt time.Time
 
-	mu          sync.Mutex
-	active      bool
-	configHash  string
-	userMacros  map[string]string
-	commands    map[string]domain.Command
-	contacts    map[string]domain.Contact
-	contactGrps map[string]domain.ContactGroup
-	periods     *timeperiod.Evaluator
-	hostDeps    []domain.HostDependency
-	svcDeps     []domain.ServiceDependency
-	hostEscs    map[string][]domain.HostEscalation
-	svcEscs     map[domain.ServiceKey][]domain.ServiceEscalation
+	mu              sync.Mutex
+	active          bool
+	configHash      string
+	userMacros      map[string]string
+	commands        map[string]domain.Command
+	contacts        map[string]domain.Contact
+	contactGrps     map[string]domain.ContactGroup
+	periods         *timeperiod.Evaluator
+	hostDeps        []domain.HostDependency
+	svcDeps         []domain.ServiceDependency
+	hostEscs        map[string][]domain.HostEscalation
+	svcEscs         map[domain.ServiceKey][]domain.ServiceEscalation
+	checkMods       map[string]domain.CheckModulation
+	resultMods      map[string]domain.ResultModulation
+	biMods          map[string]domain.BusinessImpactModulation
+	macroMods       map[string]domain.MacroModulation
+	checkActiveMods map[string][]string
 
 	hostCfg  map[string]domain.Host
 	svcCfg   map[domain.ServiceKey]domain.Service
@@ -154,27 +162,42 @@ func New(opts Options) *Daemon {
 	if opts.MaxBroks <= 0 {
 		opts.MaxBroks = defaultMaxBroks
 	}
+	logger := opts.Logger.With("daemon", opts.Name, "role", "scheduler")
+	client := rpc.NewClient(opts.Token, 5*time.Second)
+	if opts.TLS.Enabled() {
+		if c, err := rpc.NewClientWithTLS(opts.Token, 5*time.Second, opts.TLS); err != nil {
+			logger.Error("failed to initialize RPC TLS client, falling back to plain client", "err", err)
+		} else {
+			client = c
+		}
+	}
 	return &Daemon{
-		opts:        opts,
-		clk:         opts.Clock,
-		logger:      opts.Logger.With("daemon", opts.Name, "role", "scheduler"),
-		startedAt:   opts.Clock.Now(),
-		commands:    make(map[string]domain.Command),
-		contacts:    make(map[string]domain.Contact),
-		contactGrps: make(map[string]domain.ContactGroup),
-		hostEscs:    make(map[string][]domain.HostEscalation),
-		svcEscs:     make(map[domain.ServiceKey][]domain.ServiceEscalation),
-		hostCfg:     make(map[string]domain.Host),
-		svcCfg:      make(map[domain.ServiceKey]domain.Service),
-		hosts:       make(map[string]*domain.HostStatus),
-		svcs:        make(map[domain.ServiceKey]*domain.ServiceStatus),
-		bpASTs:      make(map[domain.ServiceKey]bprule.Node),
-		downtimes:   make(map[string]domain.Downtime),
-		acks:        make(map[string]domain.Acknowledgement),
-		comments:    make(map[string]domain.Comment),
-		queuedKeys:  make(map[string]*scheduledItem),
-		inflight:    make(map[string]inflightLease),
-		inflightAct: make(map[string]inflightAction),
+		opts:            opts,
+		clk:             opts.Clock,
+		logger:          logger,
+		client:          client,
+		startedAt:       opts.Clock.Now(),
+		commands:        make(map[string]domain.Command),
+		contacts:        make(map[string]domain.Contact),
+		contactGrps:     make(map[string]domain.ContactGroup),
+		hostEscs:        make(map[string][]domain.HostEscalation),
+		svcEscs:         make(map[domain.ServiceKey][]domain.ServiceEscalation),
+		checkMods:       make(map[string]domain.CheckModulation),
+		resultMods:      make(map[string]domain.ResultModulation),
+		biMods:          make(map[string]domain.BusinessImpactModulation),
+		macroMods:       make(map[string]domain.MacroModulation),
+		checkActiveMods: make(map[string][]string),
+		hostCfg:         make(map[string]domain.Host),
+		svcCfg:          make(map[domain.ServiceKey]domain.Service),
+		hosts:           make(map[string]*domain.HostStatus),
+		svcs:            make(map[domain.ServiceKey]*domain.ServiceStatus),
+		bpASTs:          make(map[domain.ServiceKey]bprule.Node),
+		downtimes:       make(map[string]domain.Downtime),
+		acks:            make(map[string]domain.Acknowledgement),
+		comments:        make(map[string]domain.Comment),
+		queuedKeys:      make(map[string]*scheduledItem),
+		inflight:        make(map[string]inflightLease),
+		inflightAct:     make(map[string]inflightAction),
 	}
 }
 
@@ -219,16 +242,71 @@ func (d *Daemon) tick() {
 }
 
 // ApplyConfig loads a RealmConfigSlice while preserving existing runtime state across reloads.
+// On cold start or standby->active HA spare promotion, it hydrates persisted runtime state
+// from Broker when Peers.BrokerURL is available.
 func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
+	// Fetch retention outside d.mu so ping/stats never stall during Broker I/O.
+	d.mu.Lock()
+	needHydrate := (len(d.hosts) == 0 || !d.active) && req.Active && req.Peers.BrokerURL != "" && req.Slice != nil && len(req.Slice.Hosts) > 0
+	d.mu.Unlock()
+
+	var hydrated *domain.RetentionSnapshot
+	if needHydrate {
+		hostNames := make([]string, len(req.Slice.Hosts))
+		for i, h := range req.Slice.Hosts {
+			hostNames[i] = h.Name
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		snap, err := d.client.FetchRetention(ctx, req.Peers.BrokerURL, rpc.RetentionRequest{
+			SchedulerName: d.opts.Name,
+			HostNames:     hostNames,
+		})
+		cancel()
+		if err != nil {
+			d.logger.Warn("retention hydration unavailable, continuing fresh", "broker_url", req.Peers.BrokerURL, "err", err)
+		} else {
+			hydrated = &snap
+			d.logger.Info("hydrated runtime state from broker retention",
+				"broker_url", req.Peers.BrokerURL,
+				"hosts", len(snap.Hosts),
+				"services", len(snap.Services),
+				"downtimes", len(snap.Downtimes),
+				"acks", len(snap.Acknowledgements),
+				"comments", len(snap.Comments),
+			)
+		}
+	}
+
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	wasActive := d.active
 	d.active = req.Active
 	if req.Slice == nil {
 		return
 	}
 	slice := req.Slice
 	now := d.clk.Now()
+
+	// Only apply fetched retention on cold start or standby->active promotion.
+	if len(d.hosts) > 0 && wasActive {
+		hydrated = nil
+	}
+
+	var retainedHosts map[string]*domain.HostStatus
+	var retainedSvcs map[domain.ServiceKey]*domain.ServiceStatus
+	if hydrated != nil {
+		retainedHosts = make(map[string]*domain.HostStatus, len(hydrated.Hosts))
+		for i := range hydrated.Hosts {
+			h := hydrated.Hosts[i].Clone()
+			retainedHosts[h.Name] = h
+		}
+		retainedSvcs = make(map[domain.ServiceKey]*domain.ServiceStatus, len(hydrated.Services))
+		for i := range hydrated.Services {
+			s := hydrated.Services[i].Clone()
+			retainedSvcs[s.Key()] = s
+		}
+	}
 
 	d.configHash = req.ConfigHash
 	d.userMacros = slice.UserMacros
@@ -258,6 +336,23 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 		d.svcEscs[k] = append(d.svcEscs[k], se)
 	}
 
+	d.checkMods = make(map[string]domain.CheckModulation, len(slice.CheckModulations))
+	for _, m := range slice.CheckModulations {
+		d.checkMods[m.Name] = m
+	}
+	d.resultMods = make(map[string]domain.ResultModulation, len(slice.ResultModulations))
+	for _, m := range slice.ResultModulations {
+		d.resultMods[m.Name] = m
+	}
+	d.biMods = make(map[string]domain.BusinessImpactModulation, len(slice.BIModulations))
+	for _, m := range slice.BIModulations {
+		d.biMods[m.Name] = m
+	}
+	d.macroMods = make(map[string]domain.MacroModulation, len(slice.MacroModulations))
+	for _, m := range slice.MacroModulations {
+		d.macroMods[m.Name] = m
+	}
+
 	newHostCfg := make(map[string]domain.Host, len(slice.Hosts))
 	newHosts := make(map[string]*domain.HostStatus, len(slice.Hosts))
 	for _, h := range slice.Hosts {
@@ -271,12 +366,17 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 			existing.MaxAttempts = h.MaxCheckAttempts
 			existing.BusinessImpact = h.BusinessImpact
 			existing.CheckCommand = h.CheckCommand
+			existing.EventHandler = h.EventHandler
+			existing.EventHandlerEnabled = h.EventHandlerEnabled
 			existing.CustomVars = h.CustomVars
 			existing.SchedulerName = d.opts.Name
 			existing.UpdatedAt = now
+			if rh, ok := retainedHosts[h.Name]; ok {
+				applyRetainedHostFields(existing, rh)
+			}
 			newHosts[h.Name] = existing
 		} else {
-			newHosts[h.Name] = &domain.HostStatus{
+			st := &domain.HostStatus{
 				Name:                    h.Name,
 				Alias:                   h.Alias,
 				Address:                 h.Address,
@@ -294,10 +394,16 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 				BusinessImpact:          h.BusinessImpact,
 				EffectiveBusinessImpact: h.BusinessImpact,
 				CheckCommand:            h.CheckCommand,
+				EventHandler:            h.EventHandler,
+				EventHandlerEnabled:     h.EventHandlerEnabled,
 				SchedulerName:           d.opts.Name,
 				CustomVars:              h.CustomVars,
 				UpdatedAt:               now,
 			}
+			if rh, ok := retainedHosts[h.Name]; ok {
+				applyRetainedHostFields(st, rh)
+			}
+			newHosts[h.Name] = st
 		}
 	}
 
@@ -320,12 +426,17 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 			existing.BusinessImpact = s.BusinessImpact
 			existing.BPRule = s.BPRule
 			existing.CheckCommand = s.CheckCommand
+			existing.EventHandler = s.EventHandler
+			existing.EventHandlerEnabled = s.EventHandlerEnabled
 			existing.CustomVars = s.CustomVars
 			existing.SchedulerName = d.opts.Name
 			existing.UpdatedAt = now
+			if rs, ok := retainedSvcs[k]; ok {
+				applyRetainedServiceFields(existing, rs)
+			}
 			newSvcs[k] = existing
 		} else {
-			newSvcs[k] = &domain.ServiceStatus{
+			st := &domain.ServiceStatus{
 				HostName:                s.HostName,
 				Description:             s.Description,
 				DisplayName:             s.DisplayName,
@@ -343,10 +454,76 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 				EffectiveBusinessImpact: s.BusinessImpact,
 				BPRule:                  s.BPRule,
 				CheckCommand:            s.CheckCommand,
+				EventHandler:            s.EventHandler,
+				EventHandlerEnabled:     s.EventHandlerEnabled,
 				SchedulerName:           d.opts.Name,
 				CustomVars:              s.CustomVars,
 				UpdatedAt:               now,
 			}
+			if rs, ok := retainedSvcs[k]; ok {
+				applyRetainedServiceFields(st, rs)
+			}
+			newSvcs[k] = st
+		}
+	}
+
+	if hydrated != nil {
+		d.downtimes = make(map[string]domain.Downtime, len(hydrated.Downtimes))
+		d.acks = make(map[string]domain.Acknowledgement, len(hydrated.Acknowledgements))
+		d.comments = make(map[string]domain.Comment, len(hydrated.Comments))
+		hostDTDepth := make(map[string]int)
+		svcDTDepth := make(map[domain.ServiceKey]int)
+		for _, dt := range hydrated.Downtimes {
+			if dt.Cancelled {
+				continue
+			}
+			if _, ok := newHostCfg[dt.HostName]; !ok {
+				continue
+			}
+			d.downtimes[dt.ID] = dt
+			if dt.Active || (!now.Before(dt.StartTime) && now.Before(dt.EndTime)) {
+				if dt.ObjectType == domain.ObjectHost {
+					hostDTDepth[dt.HostName]++
+				} else {
+					svcDTDepth[domain.ServiceKey{HostName: dt.HostName, Description: dt.ServiceDesc}]++
+				}
+			}
+		}
+		for name, depth := range hostDTDepth {
+			if st, ok := newHosts[name]; ok && depth > st.DowntimeDepth {
+				st.DowntimeDepth = depth
+				st.InDowntime = true
+			}
+		}
+		for k, depth := range svcDTDepth {
+			if st, ok := newSvcs[k]; ok && depth > st.DowntimeDepth {
+				st.DowntimeDepth = depth
+				st.InDowntime = true
+			}
+		}
+		for _, ack := range hydrated.Acknowledgements {
+			if !ack.Active {
+				continue
+			}
+			if _, ok := newHostCfg[ack.HostName]; !ok {
+				continue
+			}
+			d.acks[ack.ID] = ack
+			if ack.ObjectType == domain.ObjectHost {
+				if st, ok := newHosts[ack.HostName]; ok {
+					st.Acknowledged = true
+				}
+			} else {
+				if st, ok := newSvcs[domain.ServiceKey{HostName: ack.HostName, Description: ack.ServiceDesc}]; ok {
+					st.Acknowledged = true
+				}
+			}
+		}
+		for _, c := range hydrated.Comments {
+			if _, ok := newHostCfg[c.HostName]; !ok {
+				continue
+			}
+			d.comments[c.ID] = c
 		}
 	}
 
@@ -358,6 +535,9 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 
 	// Rebuild dependency graph including bp_rule edges.
 	d.rebuildGraphLocked()
+	if hydrated != nil {
+		graph.Analyze(d.depGraph, d.hosts, d.svcs)
+	}
 
 	// Rebuild scheduling heap with fast initial pacing.
 	d.heap = nil
@@ -373,22 +553,24 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 		return time.Duration(i) * defaultStartupSpread / time.Duration(total)
 	}
 	for _, h := range slice.Hosts {
-		if h.ActiveChecksEnabled && h.CheckCommand != "" {
+		st := d.hosts[h.Name]
+		if st.ActiveChecksEnabled && h.CheckCommand != "" {
 			due := now.Add(spread(idx))
 			idx++
 			d.scheduleItemLocked(domain.ObjectHost, h.Name, "", due, false)
-			d.hosts[h.Name].NextCheck = &due
+			st.NextCheck = &due
 		}
 	}
 	for _, s := range slice.Services {
 		if s.BPRule != "" {
 			continue
 		}
-		if s.ActiveChecksEnabled && s.CheckCommand != "" {
+		st := d.svcs[s.Key()]
+		if st.ActiveChecksEnabled && s.CheckCommand != "" {
 			due := now.Add(spread(idx))
 			idx++
 			d.scheduleItemLocked(domain.ObjectService, s.HostName, s.Description, due, false)
-			d.svcs[s.Key()].NextCheck = &due
+			st.NextCheck = &due
 		}
 	}
 
@@ -398,6 +580,56 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) {
 
 	// Emit full initial sync brok.
 	d.emitInitialSyncLocked(now)
+}
+
+func applyRetainedHostFields(dst, src *domain.HostStatus) {
+	dst.State = src.State
+	dst.StateType = src.StateType
+	dst.Attempt = src.Attempt
+	dst.LastCheck = src.LastCheck
+	dst.LastStateChange = src.LastStateChange
+	dst.LastHardState = src.LastHardState
+	dst.LastHardStateChange = src.LastHardStateChange
+	dst.LastNotification = src.LastNotification
+	dst.NotificationNumber = src.NotificationNumber
+	dst.ProblemStartedAt = src.ProblemStartedAt
+	dst.Flapping = src.Flapping
+	dst.PercentStateChange = src.PercentStateChange
+	dst.StateHistory = src.StateHistory
+	dst.Acknowledged = src.Acknowledged
+	dst.InDowntime = src.InDowntime
+	dst.DowntimeDepth = src.DowntimeDepth
+	dst.ActiveChecksEnabled = src.ActiveChecksEnabled
+	dst.NotificationsEnabled = src.NotificationsEnabled
+	dst.Output = src.Output
+	dst.LongOutput = src.LongOutput
+	dst.Perfdata = src.Perfdata
+	dst.PerfdataRaw = src.PerfdataRaw
+}
+
+func applyRetainedServiceFields(dst, src *domain.ServiceStatus) {
+	dst.State = src.State
+	dst.StateType = src.StateType
+	dst.Attempt = src.Attempt
+	dst.LastCheck = src.LastCheck
+	dst.LastStateChange = src.LastStateChange
+	dst.LastHardState = src.LastHardState
+	dst.LastHardStateChange = src.LastHardStateChange
+	dst.LastNotification = src.LastNotification
+	dst.NotificationNumber = src.NotificationNumber
+	dst.ProblemStartedAt = src.ProblemStartedAt
+	dst.Flapping = src.Flapping
+	dst.PercentStateChange = src.PercentStateChange
+	dst.StateHistory = src.StateHistory
+	dst.Acknowledged = src.Acknowledged
+	dst.InDowntime = src.InDowntime
+	dst.DowntimeDepth = src.DowntimeDepth
+	dst.ActiveChecksEnabled = src.ActiveChecksEnabled
+	dst.NotificationsEnabled = src.NotificationsEnabled
+	dst.Output = src.Output
+	dst.LongOutput = src.LongOutput
+	dst.Perfdata = src.Perfdata
+	dst.PerfdataRaw = src.PerfdataRaw
 }
 
 func (d *Daemon) rebuildGraphLocked() {
@@ -484,11 +716,11 @@ func (d *Daemon) LeaseChecks(pollerName string, max int) []domain.CheckRequest {
 		item := heap.Pop(&d.heap).(*scheduledItem)
 		delete(d.queuedKeys, item.key)
 
-		req, ok := d.buildCheckRequestLocked(item, now)
+		req, activeMods, ok := d.buildCheckRequestLocked(item, now)
 		if !ok {
 			continue
 		}
-		d.inflight[req.ID] = inflightLease{req: req, leasedAt: now, poller: pollerName}
+		d.inflight[req.ID] = inflightLease{req: req, leasedAt: now, poller: pollerName, activeMods: activeMods}
 		out = append(out, req)
 	}
 	d.stats.ChecksScheduled = int64(d.heap.Len())
@@ -502,13 +734,23 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 	defer d.mu.Unlock()
 	now := d.clk.Now()
 	for _, res := range results {
+		var checkMods []string
+		var foundLease bool
 		if res.RequestID != "" {
-			delete(d.inflight, res.RequestID)
+			if lease, ok := d.inflight[res.RequestID]; ok {
+				checkMods = lease.activeMods
+				foundLease = true
+				delete(d.inflight, res.RequestID)
+			}
+		}
+		if !foundLease && !res.Passive {
+			objKey := string(res.ObjectType) + ":" + res.HostName + "\x00" + res.ServiceDesc
+			checkMods = d.checkActiveMods[objKey]
 		}
 		if res.CheckTime.IsZero() {
 			res.CheckTime = now
 		}
-		d.applyCheckResultLocked(res, now)
+		d.applyCheckResultLocked(res, checkMods, now)
 		d.stats.ChecksExecuted++
 	}
 	d.evaluateBPRulesLocked(now)
@@ -518,25 +760,32 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 	d.stats.ActionsQueued = int64(len(d.actionQueue))
 }
 
-func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, now time.Time) {
-	ctx := fsm.EvalContext{
-		Now:                  now,
-		Periods:              d.periods,
-		SuppressImpactAlerts: d.opts.SuppressImpactAlerts,
-	}
-
+func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, checkMods []string, now time.Time) {
 	if res.ObjectType == domain.ObjectHost {
 		cfg, okC := d.hostCfg[res.HostName]
 		st, okS := d.hosts[res.HostName]
 		if !okC || !okS {
 			return
 		}
+		ctx := fsm.EvalContext{
+			Now:                  now,
+			Periods:              d.periods,
+			SuppressImpactAlerts: d.opts.SuppressImpactAlerts,
+			ResultModulations:    d.resolveResultModsLocked(cfg.ResultModulations),
+			BIModulations:        d.resolveBIModsLocked(cfg.BIModulations),
+		}
 		tr := fsm.EvaluateHostCheck(st, cfg, res, d.hostEscs[cfg.Name], ctx)
+		st.EventHandler = cfg.EventHandler
+		st.EventHandlerEnabled = cfg.EventHandlerEnabled
+		st.ActiveModulations = mergeUniqueStrings(checkMods, st.ActiveModulations)
 		if tr.ClearAck {
 			d.clearNonPersistentAcksLocked(domain.ObjectHost, cfg.Name, "", now)
 		}
 		if tr.HistoryEntry != nil {
 			d.emitBrokLocked(domain.BrokStateHistory, now, *tr.HistoryEntry)
+		}
+		if tr.EventHandler != nil {
+			d.enqueueHostEventHandlerLocked(cfg, st, tr.EventHandler, now)
 		}
 		for _, n := range tr.Notifications {
 			d.enqueueHostNotificationsLocked(cfg, st, n, "", "", now)
@@ -563,12 +812,25 @@ func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, now time.Time) {
 	if !okC || !okS {
 		return
 	}
+	ctx := fsm.EvalContext{
+		Now:                  now,
+		Periods:              d.periods,
+		SuppressImpactAlerts: d.opts.SuppressImpactAlerts,
+		ResultModulations:    d.resolveResultModsLocked(cfg.ResultModulations),
+		BIModulations:        d.resolveBIModsLocked(cfg.BIModulations),
+	}
 	tr := fsm.EvaluateServiceCheck(st, cfg, res, d.svcEscs[key], ctx)
+	st.EventHandler = cfg.EventHandler
+	st.EventHandlerEnabled = cfg.EventHandlerEnabled
+	st.ActiveModulations = mergeUniqueStrings(checkMods, st.ActiveModulations)
 	if tr.ClearAck {
 		d.clearNonPersistentAcksLocked(domain.ObjectService, cfg.HostName, cfg.Description, now)
 	}
 	if tr.HistoryEntry != nil {
 		d.emitBrokLocked(domain.BrokStateHistory, now, *tr.HistoryEntry)
+	}
+	if tr.EventHandler != nil {
+		d.enqueueServiceEventHandlerLocked(cfg, st, tr.EventHandler, now)
 	}
 	for _, n := range tr.Notifications {
 		d.enqueueServiceNotificationsLocked(cfg, st, n, "", "", now)
@@ -622,12 +884,19 @@ func (d *Daemon) evaluateBPRulesLocked(now time.Time) {
 				Now:                  now,
 				Periods:              d.periods,
 				SuppressImpactAlerts: d.opts.SuppressImpactAlerts,
+				ResultModulations:    d.resolveResultModsLocked(cfg.ResultModulations),
+				BIModulations:        d.resolveBIModsLocked(cfg.BIModulations),
 			})
+			st.EventHandler = cfg.EventHandler
+			st.EventHandlerEnabled = cfg.EventHandlerEnabled
 			st.BPExplanation = eval.Explanation
 			if tr.StateChanged || prevState != st.State || prevExpl != eval.Explanation {
 				anyChanged = true
 				if tr.HistoryEntry != nil {
 					d.emitBrokLocked(domain.BrokStateHistory, now, *tr.HistoryEntry)
+				}
+				if tr.EventHandler != nil {
+					d.enqueueServiceEventHandlerLocked(cfg, st, tr.EventHandler, now)
 				}
 				for _, n := range tr.Notifications {
 					d.enqueueServiceNotificationsLocked(cfg, st, n, "", "", now)
@@ -948,9 +1217,10 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 			CheckTime:   now,
 			Passive:     true,
 		}
-		d.applyCheckResultLocked(res, now)
+		d.applyCheckResultLocked(res, nil, now)
 		d.evaluateBPRulesLocked(now)
 		d.recomputeImpactGraphLocked(now)
+		d.stats.ActionsQueued = int64(len(d.actionQueue))
 
 	default:
 		return fmt.Errorf("unsupported command %q", cmd.Kind)
@@ -968,8 +1238,12 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	if after == 0 && len(d.broks) == 0 {
 		return rpc.BrokBatchResponse{LastSeq: d.brokSeq}
 	}
-	if after > 0 && after < d.brokBaseSeq {
-		// Slow broker fell behind bounded buffer; emit a fresh initial sync.
+	if after > 0 && d.brokSeq == 0 {
+		// Scheduler restarted and has not emitted initial sync yet; instruct broker to reset cursor to 0.
+		return rpc.BrokBatchResponse{Reset: true, LastSeq: 0}
+	}
+	if after > 0 && (after < d.brokBaseSeq || after > d.brokSeq) {
+		// Slow broker fell behind bounded buffer, or scheduler restarted with lower brokSeq; emit fresh initial sync.
 		d.emitInitialSyncLocked(d.clk.Now())
 		return rpc.BrokBatchResponse{
 			Reset:   true,
@@ -1014,23 +1288,41 @@ func (d *Daemon) scheduleItemLocked(obj domain.ObjectType, hostName, svcDesc str
 	heap.Push(&d.heap, it)
 }
 
-func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (domain.CheckRequest, bool) {
+func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (domain.CheckRequest, []string, bool) {
 	if item.objectType == domain.ObjectHost {
 		cfg, ok := d.hostCfg[item.hostName]
 		st, okS := d.hosts[item.hostName]
 		if !ok || !okS || (!item.forced && !st.ActiveChecksEnabled) {
-			return domain.CheckRequest{}, false
+			return domain.CheckRequest{}, nil, false
 		}
 		if !item.forced && d.periods != nil && !d.periods.IsActive(cfg.CheckPeriod, now) {
 			next, found := d.periods.NextValidTime(cfg.CheckPeriod, now.Add(time.Minute))
 			if found {
 				d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", next, false)
 			}
-			return domain.CheckRequest{}, false
+			return domain.CheckRequest{}, nil, false
 		}
-		cmdLine, okCmd := d.resolveCommandLineLocked(cfg.CheckCommand, &cfg, st, nil, nil, "", "", "", now)
+
+		cmdSpec := cfg.CheckCommand
+		var activeMods []string
+		if overridden, modName := d.applyCheckModulationsLocked(cfg.CheckModulations, now); modName != "" {
+			cmdSpec = overridden
+			activeMods = appendUniqueString(activeMods, modName)
+		}
+		hostCopy := cfg
+		if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
+			hostCopy.CustomVars = mergedVars
+			activeMods = mergeUniqueStrings(activeMods, modNames)
+		}
+		if len(activeMods) > 0 {
+			d.checkActiveMods[item.key] = activeMods
+		} else {
+			delete(d.checkActiveMods, item.key)
+		}
+
+		cmdLine, okCmd := d.resolveCommandLineLocked(cmdSpec, &hostCopy, st, nil, nil, "", "", "", now)
 		if !okCmd {
-			return domain.CheckRequest{}, false
+			return domain.CheckRequest{}, nil, false
 		}
 		return domain.CheckRequest{
 			ID:          uuid.NewString(),
@@ -1041,27 +1333,49 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 			ScheduledAt: item.dueAt,
 			Realm:       cfg.Realm,
 			Scheduler:   d.opts.Name,
-		}, true
+		}, activeMods, true
 	}
 
 	sKey := domain.ServiceKey{HostName: item.hostName, Description: item.svcDesc}
 	cfg, ok := d.svcCfg[sKey]
 	st, okS := d.svcs[sKey]
 	if !ok || !okS || (!item.forced && !st.ActiveChecksEnabled) {
-		return domain.CheckRequest{}, false
+		return domain.CheckRequest{}, nil, false
 	}
 	if !item.forced && d.periods != nil && !d.periods.IsActive(cfg.CheckPeriod, now) {
 		next, found := d.periods.NextValidTime(cfg.CheckPeriod, now.Add(time.Minute))
 		if found {
 			d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, next, false)
 		}
-		return domain.CheckRequest{}, false
+		return domain.CheckRequest{}, nil, false
 	}
-	hCfg := d.hostCfg[cfg.HostName]
+
+	cmdSpec := cfg.CheckCommand
+	var activeMods []string
+	if overridden, modName := d.applyCheckModulationsLocked(cfg.CheckModulations, now); modName != "" {
+		cmdSpec = overridden
+		activeMods = appendUniqueString(activeMods, modName)
+	}
+
+	hCfgCopy := d.hostCfg[cfg.HostName]
+	if mergedHostVars, modNames := d.applyMacroModulationsLocked(hCfgCopy.CustomVars, hCfgCopy.MacroModulations, now); len(modNames) > 0 {
+		hCfgCopy.CustomVars = mergedHostVars
+	}
+	svcCopy := cfg
+	if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
+		svcCopy.CustomVars = mergedVars
+		activeMods = mergeUniqueStrings(activeMods, modNames)
+	}
+	if len(activeMods) > 0 {
+		d.checkActiveMods[item.key] = activeMods
+	} else {
+		delete(d.checkActiveMods, item.key)
+	}
+
 	hSt := d.hosts[cfg.HostName]
-	cmdLine, okCmd := d.resolveCommandLineLocked(cfg.CheckCommand, &hCfg, hSt, &cfg, st, "", "", "", now)
+	cmdLine, okCmd := d.resolveCommandLineLocked(cmdSpec, &hCfgCopy, hSt, &svcCopy, st, "", "", "", now)
 	if !okCmd {
-		return domain.CheckRequest{}, false
+		return domain.CheckRequest{}, nil, false
 	}
 	return domain.CheckRequest{
 		ID:          uuid.NewString(),
@@ -1073,7 +1387,108 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 		ScheduledAt: item.dueAt,
 		Realm:       cfg.Realm,
 		Scheduler:   d.opts.Name,
-	}, true
+	}, activeMods, true
+}
+
+func (d *Daemon) applyCheckModulationsLocked(modNames []string, now time.Time) (string, string) {
+	for _, name := range modNames {
+		cm, ok := d.checkMods[name]
+		if !ok || cm.CheckCommand == "" {
+			continue
+		}
+		if d.periods.IsActive(cm.CheckPeriod, now) {
+			return cm.CheckCommand, cm.Name
+		}
+	}
+	return "", ""
+}
+
+func (d *Daemon) applyMacroModulationsLocked(base map[string]string, modNames []string, now time.Time) (map[string]string, []string) {
+	var active []string
+	var merged map[string]string
+	for _, name := range modNames {
+		mm, ok := d.macroMods[name]
+		if !ok || len(mm.Macros) == 0 {
+			continue
+		}
+		if !d.periods.IsActive(mm.ModulationPeriod, now) {
+			continue
+		}
+		if merged == nil {
+			merged = make(map[string]string, len(base)+len(mm.Macros))
+			for k, v := range base {
+				merged[k] = v
+			}
+		}
+		for k, v := range mm.Macros {
+			target := strings.ToLower(strings.TrimPrefix(k, "_"))
+			for existingKey := range merged {
+				if strings.ToLower(strings.TrimPrefix(existingKey, "_")) == target {
+					delete(merged, existingKey)
+				}
+			}
+			merged[k] = v
+		}
+		if mm.Name != "" {
+			active = appendUniqueString(active, mm.Name)
+		}
+	}
+	if merged == nil {
+		return base, nil
+	}
+	return merged, active
+}
+
+func (d *Daemon) resolveResultModsLocked(names []string) []domain.ResultModulation {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]domain.ResultModulation, 0, len(names))
+	for _, name := range names {
+		if m, ok := d.resultMods[name]; ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func (d *Daemon) resolveBIModsLocked(names []string) []domain.BusinessImpactModulation {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]domain.BusinessImpactModulation, 0, len(names))
+	for _, name := range names {
+		if m, ok := d.biMods[name]; ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func appendUniqueString(list []string, s string) []string {
+	if s == "" {
+		return list
+	}
+	for _, item := range list {
+		if item == s {
+			return list
+		}
+	}
+	return append(list, s)
+}
+
+func mergeUniqueStrings(a, b []string) []string {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(a)+len(b))
+	for _, s := range a {
+		out = appendUniqueString(out, s)
+	}
+	for _, s := range b {
+		out = appendUniqueString(out, s)
+	}
+	return out
 }
 
 func (d *Daemon) resolveCommandLineLocked(
@@ -1131,6 +1546,7 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 		cmdName, _ := macro.SplitCommandCall(cmdSpec)
 		d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
 			ID:               uuid.NewString(),
+			Kind:             "notification",
 			ObjectType:       domain.ObjectHost,
 			HostName:         cfg.Name,
 			NotificationType: ev.Type,
@@ -1173,6 +1589,7 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 		cmdName, _ := macro.SplitCommandCall(cmdSpec)
 		d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
 			ID:               uuid.NewString(),
+			Kind:             "notification",
 			ObjectType:       domain.ObjectService,
 			HostName:         cfg.HostName,
 			ServiceDesc:      cfg.Description,
@@ -1191,6 +1608,100 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 			Scheduler:        d.opts.Name,
 		})
 	}
+}
+
+func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostStatus, ev *fsm.EventHandlerEvent, now time.Time) {
+	hostCopy := cfg
+	if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
+		hostCopy.CustomVars = mergedVars
+	}
+	cmdName, _ := macro.SplitCommandCall(ev.CommandSpec)
+	cmdLine, ok := d.resolveCommandLineLocked(ev.CommandSpec, &hostCopy, st, nil, nil, "", "EVENT_HANDLER", "", now)
+	if !ok {
+		if strings.HasPrefix(ev.CommandSpec, "builtin://") {
+			cmdLine = macro.Resolve(ev.CommandSpec, macro.Context{
+				Host:             &hostCopy,
+				HostStatus:       st,
+				NotificationType: "EVENT_HANDLER",
+				UserMacros:       d.userMacros,
+				Now:              now,
+			})
+		} else {
+			d.logger.Warn("unknown event_handler command for host", "host", cfg.Name, "command", cmdName)
+			return
+		}
+	}
+	timeout := cfg.CheckTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
+		ID:               uuid.NewString(),
+		Kind:             "event_handler",
+		ObjectType:       domain.ObjectHost,
+		HostName:         ev.HostName,
+		NotificationType: "EVENT_HANDLER",
+		State:            ev.State,
+		Output:           ev.Output,
+		CommandName:      cmdName,
+		CommandLine:      cmdLine,
+		Timeout:          timeout,
+		CreatedAt:        now,
+		Realm:            cfg.Realm,
+		Scheduler:        d.opts.Name,
+	})
+	d.stats.ActionsQueued = int64(len(d.actionQueue))
+}
+
+func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain.ServiceStatus, ev *fsm.EventHandlerEvent, now time.Time) {
+	hCfgCopy := d.hostCfg[cfg.HostName]
+	if mergedHostVars, modNames := d.applyMacroModulationsLocked(hCfgCopy.CustomVars, hCfgCopy.MacroModulations, now); len(modNames) > 0 {
+		hCfgCopy.CustomVars = mergedHostVars
+	}
+	svcCopy := cfg
+	if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
+		svcCopy.CustomVars = mergedVars
+	}
+	hSt := d.hosts[cfg.HostName]
+	cmdName, _ := macro.SplitCommandCall(ev.CommandSpec)
+	cmdLine, ok := d.resolveCommandLineLocked(ev.CommandSpec, &hCfgCopy, hSt, &svcCopy, st, "", "EVENT_HANDLER", "", now)
+	if !ok {
+		if strings.HasPrefix(ev.CommandSpec, "builtin://") {
+			cmdLine = macro.Resolve(ev.CommandSpec, macro.Context{
+				Host:             &hCfgCopy,
+				HostStatus:       hSt,
+				Service:          &svcCopy,
+				ServiceStatus:    st,
+				NotificationType: "EVENT_HANDLER",
+				UserMacros:       d.userMacros,
+				Now:              now,
+			})
+		} else {
+			d.logger.Warn("unknown event_handler command for service", "host", cfg.HostName, "service", cfg.Description, "command", cmdName)
+			return
+		}
+	}
+	timeout := cfg.CheckTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
+		ID:               uuid.NewString(),
+		Kind:             "event_handler",
+		ObjectType:       domain.ObjectService,
+		HostName:         ev.HostName,
+		ServiceDesc:      ev.ServiceDesc,
+		NotificationType: "EVENT_HANDLER",
+		State:            ev.State,
+		Output:           ev.Output,
+		CommandName:      cmdName,
+		CommandLine:      cmdLine,
+		Timeout:          timeout,
+		CreatedAt:        now,
+		Realm:            cfg.Realm,
+		Scheduler:        d.opts.Name,
+	})
+	d.stats.ActionsQueued = int64(len(d.actionQueue))
 }
 
 func (d *Daemon) expandContactsLocked(direct, groups []string) []string {

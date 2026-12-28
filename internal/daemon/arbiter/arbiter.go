@@ -29,6 +29,7 @@ type Options struct {
 	Address           string
 	Port              int
 	Token             string
+	TLS               rpc.TLSConfig
 	Version           string
 	HeartbeatInterval time.Duration
 	MaxMissed         int
@@ -93,11 +94,21 @@ func New(opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("load config %s: %w", opts.ConfigDir, err)
 	}
 
+	var client *rpc.Client
+	if opts.TLS.Enabled() {
+		client, err = rpc.NewClientWithTLS(opts.Token, 5*time.Second, opts.TLS)
+		if err != nil {
+			return nil, fmt.Errorf("init rpc tls client: %w", err)
+		}
+	} else {
+		client = rpc.NewClient(opts.Token, 5*time.Second)
+	}
+
 	d := &Daemon{
 		opts:       opts,
 		clk:        opts.Clock,
 		logger:     opts.Logger.With("daemon", opts.Name, "role", "arbiter"),
-		client:     rpc.NewClient(opts.Token, 5*time.Second),
+		client:     client,
 		startedAt:  opts.Clock.Now(),
 		cfg:        compiled,
 		lastVal:    val,
@@ -191,6 +202,13 @@ func (l staticBPLookup) ServiceState(string, string) (domain.ServiceState, bool)
 	return domain.ServicePending, true
 }
 
+func (d *Daemon) scheme() string {
+	if d.opts.TLS.Enabled() {
+		return "https"
+	}
+	return "http"
+}
+
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /rpc/ping", d.handlePing)
@@ -198,6 +216,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux.HandleFunc("POST /rpc/reload", d.handleReload)
 	mux.HandleFunc("GET /rpc/impact-graph", d.handleImpactGraph)
 	mux.HandleFunc("GET /rpc/config-objects", d.handleConfigObjects)
+	mux.HandleFunc("GET /rpc/discovery-rules", d.handleDiscoveryRules)
 	return rpc.AuthMiddleware(d.opts.Token, mux)
 }
 
@@ -232,12 +251,13 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		resp rpc.PingResponse
 		err  error
 	}
+	scheme := d.scheme()
 	outcomes := make([]pingOutcome, len(list))
 	g, gCtx := errgroup.WithContext(ctx)
 	for i, sat := range list {
 		i, sat := i, sat
 		g.Go(func() error {
-			url := rpc.FormatBaseURL(sat.cfg.Address, sat.cfg.Port)
+			url := rpc.FormatBaseURLWithScheme(scheme, sat.cfg.Address, sat.cfg.Port)
 			resp, err := d.client.Ping(gCtx, url)
 			outcomes[i] = pingOutcome{name: sat.cfg.Name, resp: resp, err: err}
 			return nil
@@ -315,7 +335,7 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		hostRoutes := make(map[string]string, len(cfg.Hosts))
 		schedURLs := make(map[string]string, len(activeScheds))
 		for _, sc := range activeScheds {
-			schedURLs[sc.Name] = rpc.FormatBaseURL(sc.Address, sc.Port)
+			schedURLs[sc.Name] = rpc.FormatBaseURLWithScheme(scheme, sc.Address, sc.Port)
 		}
 		for owner, slice := range plan {
 			u := schedURLs[owner]
@@ -345,7 +365,7 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 				name string
 				url  string
 				req  rpc.PushConfigRequest
-			}{name: sat.cfg.Name, url: rpc.FormatBaseURL(sat.cfg.Address, sat.cfg.Port), req: req})
+			}{name: sat.cfg.Name, url: rpc.FormatBaseURLWithScheme(scheme, sat.cfg.Address, sat.cfg.Port), req: req})
 		}
 	}
 	d.mu.Unlock()
@@ -399,7 +419,7 @@ func (d *Daemon) applyFailoverLocked() bool {
 			}
 		}
 		for _, m := range members {
-			wantActive := !m.cfg.Spare
+			wantActive := !m.cfg.Spare && m.healthy
 			if m.cfg.Spare && !hasHealthyPrimary && m.healthy {
 				wantActive = true
 				hasHealthyPrimary = true // promote one spare per realm
@@ -436,10 +456,16 @@ func (d *Daemon) activeSatellitesByRoleLocked(role domain.DaemonRole) []domain.S
 }
 
 func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string) rpc.PeerDirectory {
+	scheme := d.scheme()
+	peerScheme := ""
+	if d.opts.TLS.Enabled() {
+		peerScheme = "https"
+	}
 	dir := rpc.PeerDirectory{
-		ArbiterURL: rpc.FormatBaseURL(d.opts.Address, d.opts.Port),
+		ArbiterURL: rpc.FormatBaseURLWithScheme(scheme, d.opts.Address, d.opts.Port),
 		HostRoutes: hostRoutes,
 	}
+	var activeBrokers []*satState
 	for _, sat := range d.satellites {
 		ep := rpc.PeerEndpoint{
 			Name:    sat.cfg.Name,
@@ -447,8 +473,9 @@ func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string) rpc.Peer
 			Realm:   sat.cfg.Realm,
 			Address: sat.cfg.Address,
 			Port:    sat.cfg.Port,
+			Scheme:  peerScheme,
 			Spare:   sat.cfg.Spare,
-			Active:  sat.active,
+			Active:  sat.active && sat.healthy,
 		}
 		switch sat.cfg.Role {
 		case domain.RoleScheduler:
@@ -459,9 +486,16 @@ func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string) rpc.Peer
 			dir.Reactionners = append(dir.Reactionners, ep)
 		case domain.RoleBroker:
 			dir.Brokers = append(dir.Brokers, ep)
+			if sat.active && sat.healthy {
+				activeBrokers = append(activeBrokers, sat)
+			}
 		case domain.RoleReceiver:
 			dir.Receivers = append(dir.Receivers, ep)
 		}
+	}
+	if len(activeBrokers) > 0 {
+		sort.Slice(activeBrokers, func(i, j int) bool { return activeBrokers[i].cfg.Name < activeBrokers[j].cfg.Name })
+		dir.BrokerURL = rpc.FormatBaseURLWithScheme(scheme, activeBrokers[0].cfg.Address, activeBrokers[0].cfg.Port)
 	}
 	return dir
 }
@@ -607,21 +641,64 @@ func (d *Daemon) ConfigObjects() map[string]any {
 	}
 	sort.Slice(realms, func(i, j int) bool { return realms[i].Name < realms[j].Name })
 
-	return map[string]any{
-		"hash":                 d.cfg.Hash,
-		"source":               d.cfg.Source,
-		"loaded_at":            d.loadedAt,
-		"counts":               d.cfg.Counts(),
-		"hosts":                hosts,
-		"services":             services,
-		"commands":             commands,
-		"contacts":             contacts,
-		"time_periods":         periods,
-		"realms":               realms,
-		"host_dependencies":    d.cfg.HostDeps,
-		"service_dependencies": d.cfg.ServiceDeps,
-		"service_escalations":  d.cfg.ServiceEscs,
+	checkMods := make([]domain.CheckModulation, 0, len(d.cfg.CheckMods))
+	for _, m := range d.cfg.CheckMods {
+		checkMods = append(checkMods, m)
 	}
+	sort.Slice(checkMods, func(i, j int) bool { return checkMods[i].Name < checkMods[j].Name })
+
+	resultMods := make([]domain.ResultModulation, 0, len(d.cfg.ResultMods))
+	for _, m := range d.cfg.ResultMods {
+		resultMods = append(resultMods, m)
+	}
+	sort.Slice(resultMods, func(i, j int) bool { return resultMods[i].Name < resultMods[j].Name })
+
+	biMods := make([]domain.BusinessImpactModulation, 0, len(d.cfg.BIMods))
+	for _, m := range d.cfg.BIMods {
+		biMods = append(biMods, m)
+	}
+	sort.Slice(biMods, func(i, j int) bool { return biMods[i].Name < biMods[j].Name })
+
+	macroMods := make([]domain.MacroModulation, 0, len(d.cfg.MacroMods))
+	for _, m := range d.cfg.MacroMods {
+		macroMods = append(macroMods, m)
+	}
+	sort.Slice(macroMods, func(i, j int) bool { return macroMods[i].Name < macroMods[j].Name })
+
+	discoveryRules := make([]domain.DiscoveryRule, len(d.cfg.DiscoveryRules))
+	copy(discoveryRules, d.cfg.DiscoveryRules)
+	sort.Slice(discoveryRules, func(i, j int) bool { return discoveryRules[i].Name < discoveryRules[j].Name })
+
+	return map[string]any{
+		"hash":                        d.cfg.Hash,
+		"source":                      d.cfg.Source,
+		"loaded_at":                   d.loadedAt,
+		"counts":                      d.cfg.Counts(),
+		"hosts":                       hosts,
+		"services":                    services,
+		"commands":                    commands,
+		"contacts":                    contacts,
+		"time_periods":                periods,
+		"realms":                      realms,
+		"host_dependencies":           d.cfg.HostDeps,
+		"service_dependencies":        d.cfg.ServiceDeps,
+		"service_escalations":         d.cfg.ServiceEscs,
+		"check_modulations":           checkMods,
+		"result_modulations":          resultMods,
+		"business_impact_modulations": biMods,
+		"macro_modulations":           macroMods,
+		"discovery_rules":             discoveryRules,
+	}
+}
+
+// DiscoveryRules returns a sorted copy of compiled network discovery rules.
+func (d *Daemon) DiscoveryRules() []domain.DiscoveryRule {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	rules := make([]domain.DiscoveryRule, len(d.cfg.DiscoveryRules))
+	copy(rules, d.cfg.DiscoveryRules)
+	sort.Slice(rules, func(i, j int) bool { return rules[i].Name < rules[j].Name })
+	return rules
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
@@ -655,4 +732,8 @@ func (d *Daemon) handleImpactGraph(w http.ResponseWriter, _ *http.Request) {
 
 func (d *Daemon) handleConfigObjects(w http.ResponseWriter, _ *http.Request) {
 	rpc.WriteJSON(w, http.StatusOK, d.ConfigObjects())
+}
+
+func (d *Daemon) handleDiscoveryRules(w http.ResponseWriter, _ *http.Request) {
+	rpc.WriteJSON(w, http.StatusOK, map[string]any{"rules": d.DiscoveryRules()})
 }
