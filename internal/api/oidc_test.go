@@ -91,11 +91,14 @@ func (m *mockOIDCIdP) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 	m.jwksHits++
 	m.mu.Unlock()
 
-	eBytes := big.NewInt(int64(m.rsaKey.PublicKey.E)).Bytes()
-	xBuf := make([]byte, 32)
-	yBuf := make([]byte, 32)
-	m.ecKey.PublicKey.X.FillBytes(xBuf)
-	m.ecKey.PublicKey.Y.FillBytes(yBuf)
+	eBytes := big.NewInt(int64(m.rsaKey.E)).Bytes()
+	ecPubBytes, err := m.ecKey.PublicKey.Bytes()
+	if err != nil || len(ecPubBytes) != 65 {
+		http.Error(w, "invalid EC public key", http.StatusInternalServerError)
+		return
+	}
+	xBuf := ecPubBytes[1:33]
+	yBuf := ecPubBytes[33:65]
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -105,7 +108,7 @@ func (m *mockOIDCIdP) handleJWKS(w http.ResponseWriter, _ *http.Request) {
 				"use": "sig",
 				"kid": m.rsaKid,
 				"alg": "RS256",
-				"n":   base64.RawURLEncoding.EncodeToString(m.rsaKey.PublicKey.N.Bytes()),
+				"n":   base64.RawURLEncoding.EncodeToString(m.rsaKey.N.Bytes()),
 				"e":   base64.RawURLEncoding.EncodeToString(eBytes),
 			},
 			{

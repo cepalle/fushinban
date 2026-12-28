@@ -134,7 +134,7 @@ func New(opts Options) (*Daemon, error) {
 		logger:     opts.Logger.With("daemon", opts.Name, "role", "arbiter"),
 		client:     client,
 		startedAt:  opts.Clock.Now(),
-		active:     !(opts.Spare && opts.PeerArbiterURL != ""),
+		active:     !opts.Spare || opts.PeerArbiterURL == "",
 		cfg:        compiled,
 		lastVal:    val,
 		loadedAt:   opts.Clock.Now(),

@@ -5,7 +5,6 @@ package api
 import (
 	"context"
 	"crypto"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
@@ -860,14 +859,11 @@ func parseECP256PublicKey(jwk oidcJWK) (*ecdsa.PublicKey, error) {
 	uncompressed[0] = 0x04
 	copy(uncompressed[1+32-len(xBytes):33], xBytes)
 	copy(uncompressed[33+32-len(yBytes):65], yBytes)
-	if _, err := ecdh.P256().NewPublicKey(uncompressed); err != nil {
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), uncompressed)
+	if err != nil {
 		return nil, fmt.Errorf("invalid P-256 public key point: %w", err)
 	}
-	return &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(xBytes),
-		Y:     new(big.Int).SetBytes(yBytes),
-	}, nil
+	return pub, nil
 }
 
 func verifyES256Signature(pub *ecdsa.PublicKey, digest, sigBytes []byte) bool {
