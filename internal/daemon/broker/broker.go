@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -55,10 +57,16 @@ type busEventEnvelope struct {
 	Event  StreamEvent `json:"event"`
 }
 
-// Daemon implements the Shinken Broker role: consumes Broks from all active
-// Schedulers, persists them into PostgreSQL, tracks topology from Arbiter,
-// fans out live events over SSE (including multi-Broker EventBus sync), and
-// routes operator commands back to Schedulers.
+// batchBrokApplier is an optional high-throughput bulk persistence extension
+// implemented by the PostgreSQL store.
+type batchBrokApplier interface {
+	ApplyBroksBatch(ctx context.Context, broks []domain.Brok) error
+}
+
+// Daemon implements the Shinken Broker role: consumes Broks concurrently from all
+// active Schedulers, persists them in coalesced batches into PostgreSQL, tracks
+// topology from Arbiter, fans out live events over SSE (including multi-Broker
+// EventBus sync), and routes operator commands back to Schedulers.
 type Daemon struct {
 	opts            Options
 	instanceID      string
@@ -69,16 +77,21 @@ type Daemon struct {
 	client          *rpc.Client
 	startedAt       time.Time
 
-	mu          sync.RWMutex
-	active      bool
-	configHash  string
-	arbiterURL  string
-	arbiterURLs []string
-	schedulers  []rpc.PeerEndpoint
-	receivers   []rpc.PeerEndpoint
-	hostRoutes  map[string]string
-	lastSeq     map[string]uint64
-	savedConfig string
+	mu             sync.RWMutex
+	active         bool
+	configHash     string
+	arbiterURL     string
+	arbiterURLs    []string
+	schedulers     []rpc.PeerEndpoint
+	receivers      []rpc.PeerEndpoint
+	hostRoutes     map[string]string
+	lastSeq        map[string]uint64
+	savedConfig    string
+	edgesCacheHash string
+	edgesCache     []graph.Edge
+	cfgCacheHash   string
+	cfgCache       map[string]any
+	sfGroup        singleflight.Group
 
 	subMu       sync.RWMutex
 	subscribers map[chan StreamEvent]struct{}
@@ -152,7 +165,7 @@ func (d *Daemon) Store() store.Store { return d.store }
 
 // Subscribe registers a live SSE event stream channel. Call the returned cancel func when done.
 func (d *Daemon) Subscribe() (<-chan StreamEvent, func()) {
-	ch := make(chan StreamEvent, 64)
+	ch := make(chan StreamEvent, 256)
 	d.subMu.Lock()
 	d.subscribers[ch] = struct{}{}
 	d.subMu.Unlock()
@@ -199,7 +212,8 @@ func (d *Daemon) publish(ctx context.Context, ev StreamEvent) {
 }
 
 // Run polls broks from Schedulers, syncs multi-Broker SSE events via EventBus,
-// polls topology from Arbiter, and runs periodic retention maintenance until ctx cancels.
+// polls topology from Arbiter, and runs periodic retention maintenance on isolated
+// goroutines so slow retention or Arbiter timeouts never stall brok ingestion.
 func (d *Daemon) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	if d.store != nil {
@@ -210,17 +224,53 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 	}
 
-	brokTicker := time.NewTicker(300 * time.Millisecond)
-	topoTicker := time.NewTicker(2 * time.Second)
-	defer brokTicker.Stop()
-	defer topoTicker.Stop()
+	// Isolate topology polling onto its own goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		topoTicker := time.NewTicker(2 * time.Second)
+		defer topoTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-topoTicker.C:
+				d.pollTopology(ctx)
+			}
+		}
+	}()
 
-	var retCh <-chan time.Time
+	// Isolate retention maintenance onto its own goroutine so hourly rollup/pruning
+	// never freezes live brok ingestion.
 	if d.store != nil && d.opts.RetentionInterval > 0 {
-		retTicker := time.NewTicker(d.opts.RetentionInterval)
-		defer retTicker.Stop()
-		retCh = retTicker.C
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			retTicker := time.NewTicker(d.opts.RetentionInterval)
+			defer retTicker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-retTicker.C:
+					if stats, err := d.store.RunRetentionMaintenance(ctx, d.retentionPolicy); err != nil {
+						if ctx.Err() == nil {
+							d.logger.Warn("retention maintenance failed", "err", err)
+						}
+					} else {
+						d.logger.Info("retention maintenance completed",
+							"rolled_up", stats.RolledUpLastRun,
+							"pruned", stats.PrunedLastRun,
+							"perfdata_rows", stats.PerfdataRows,
+						)
+					}
+				}
+			}
+		}()
 	}
+
+	brokTicker := time.NewTicker(200 * time.Millisecond)
+	defer brokTicker.Stop()
 
 	for {
 		select {
@@ -229,20 +279,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return nil
 		case <-brokTicker.C:
 			d.pollBroks(ctx)
-		case <-topoTicker.C:
-			d.pollTopology(ctx)
-		case <-retCh:
-			if stats, err := d.store.RunRetentionMaintenance(ctx, d.retentionPolicy); err != nil {
-				if ctx.Err() == nil {
-					d.logger.Warn("retention maintenance failed", "err", err)
-				}
-			} else {
-				d.logger.Info("retention maintenance completed",
-					"rolled_up", stats.RolledUpLastRun,
-					"pruned", stats.PrunedLastRun,
-					"perfdata_rows", stats.PerfdataRows,
-				)
-			}
 		}
 	}
 }
@@ -275,21 +311,47 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 	d.mu.RLock()
 	scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
 	d.mu.RUnlock()
+	if len(scheds) == 0 {
+		return
+	}
 
+	// Poll all active schedulers concurrently with adaptive draining and bulk batch persistence.
+	var g errgroup.Group
+	g.SetLimit(16)
 	for _, s := range scheds {
 		if !s.Active {
 			continue
+		}
+		sched := s
+		g.Go(func() error {
+			d.drainSchedulerBroks(ctx, sched)
+			return nil
+		})
+	}
+	_ = g.Wait()
+}
+
+func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
+	const (
+		fetchLimit = 1000
+		maxRounds  = 8
+	)
+	batchApplier, hasBatch := d.store.(batchBrokApplier)
+
+	for range maxRounds {
+		if ctx.Err() != nil {
+			return
 		}
 		d.mu.RLock()
 		after := d.lastSeq[s.Name]
 		d.mu.RUnlock()
 
-		resp, err := d.client.FetchBroks(ctx, s.BaseURL(), after, 200)
+		resp, err := d.client.FetchBroks(ctx, s.BaseURL(), after, fetchLimit)
 		if err != nil {
 			if ctx.Err() == nil {
 				d.errors.Add(1)
 			}
-			continue
+			return
 		}
 		if len(resp.Broks) == 0 {
 			if resp.Reset || resp.LastSeq < after {
@@ -297,21 +359,48 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 				d.lastSeq[s.Name] = resp.LastSeq
 				d.mu.Unlock()
 			}
-			continue
+			return
 		}
-		maxSeq := after
+
+		// Fast path: bulk coalesced persistence via ApplyBroksBatch (PostgreSQL COPY + pgx.Batch).
+		if hasBatch && len(resp.Broks) > 1 {
+			if err := batchApplier.ApplyBroksBatch(ctx, resp.Broks); err == nil {
+				d.processed.Add(int64(len(resp.Broks)))
+				lastSeq := resp.Broks[len(resp.Broks)-1].Seq
+				d.mu.Lock()
+				d.lastSeq[s.Name] = lastSeq
+				d.mu.Unlock()
+				for _, b := range resp.Broks {
+					d.publish(ctx, StreamEvent{
+						Type:      string(b.Type),
+						Source:    b.Source,
+						Timestamp: b.Timestamp,
+						Data:      b.Payload,
+					})
+				}
+				if len(resp.Broks) < fetchLimit {
+					return
+				}
+				continue
+			}
+			// Fall back to individual brok application on partial batch failure.
+		}
+
+		contiguousSeq := after
 		if resp.Reset {
-			maxSeq = 0
+			contiguousSeq = 0
 		}
+		failedEarlier := false
 		for _, b := range resp.Broks {
 			if err := d.store.ApplyBrok(ctx, b); err != nil {
 				d.errors.Add(1)
+				failedEarlier = true
 				d.logger.Warn("apply brok failed", "type", b.Type, "source", b.Source, "err", err)
 				continue
 			}
 			d.processed.Add(1)
-			if b.Seq > maxSeq {
-				maxSeq = b.Seq
+			if !failedEarlier && b.Seq > contiguousSeq {
+				contiguousSeq = b.Seq
 			}
 			d.publish(ctx, StreamEvent{
 				Type:      string(b.Type),
@@ -321,17 +410,20 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 			})
 		}
 		if resp.Reset {
-			nextSeq := maxSeq
-			if nextSeq == 0 {
+			nextSeq := contiguousSeq
+			if nextSeq == 0 && !failedEarlier {
 				nextSeq = resp.LastSeq
 			}
 			d.mu.Lock()
 			d.lastSeq[s.Name] = nextSeq
 			d.mu.Unlock()
-		} else if maxSeq > after {
+		} else if contiguousSeq > after {
 			d.mu.Lock()
-			d.lastSeq[s.Name] = maxSeq
+			d.lastSeq[s.Name] = contiguousSeq
 			d.mu.Unlock()
+		}
+		if len(resp.Broks) < fetchLimit || failedEarlier {
+			return
 		}
 	}
 }
@@ -412,12 +504,24 @@ func (d *Daemon) SendGlobalCommand(ctx context.Context, cmd domain.ExternalComma
 	if len(urls) == 0 {
 		return fmt.Errorf("no active scheduler available")
 	}
-	var errs []error
+	var (
+		mu   sync.Mutex
+		errs []error
+		g    errgroup.Group
+	)
+	g.SetLimit(16)
 	for _, u := range urls {
-		if err := d.client.SendCommand(ctx, u, cmd); err != nil {
-			errs = append(errs, err)
-		}
+		targetURL := u
+		g.Go(func() error {
+			if err := d.client.SendCommand(ctx, targetURL, cmd); err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+			return nil
+		})
 	}
+	_ = g.Wait()
 	return errors.Join(errs...)
 }
 
@@ -463,34 +567,78 @@ func (d *Daemon) GetTopology(ctx context.Context) (rpc.TopologySnapshot, error) 
 	return out, nil
 }
 
-// GetEdges fetches compiled dependency edges from Arbiter.
+// GetEdges fetches compiled dependency edges from Arbiter, cached per configHash
+// with singleflight deduplication to prevent UI stampedes.
 func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 	if len(d.arbiterCandidates()) == 0 {
 		return nil, nil
 	}
-	var body struct {
-		Edges []graph.Edge `json:"edges"`
+	d.mu.RLock()
+	curHash := d.configHash
+	if curHash != "" && curHash == d.edgesCacheHash && d.edgesCache != nil {
+		cached := d.edgesCache
+		d.mu.RUnlock()
+		return cached, nil
 	}
-	if err := d.withArbiter(ctx, func(arbURL string) error {
-		return d.client.GetJSON(ctx, arbURL+"/rpc/impact-graph", &body)
-	}); err != nil {
+	d.mu.RUnlock()
+
+	v, err, _ := d.sfGroup.Do("edges:"+curHash, func() (any, error) {
+		var body struct {
+			Edges []graph.Edge `json:"edges"`
+		}
+		if err := d.withArbiter(ctx, func(arbURL string) error {
+			return d.client.GetJSON(ctx, arbURL+"/rpc/impact-graph", &body)
+		}); err != nil {
+			return nil, err
+		}
+		if curHash != "" {
+			d.mu.Lock()
+			d.edgesCacheHash = curHash
+			d.edgesCache = body.Edges
+			d.mu.Unlock()
+		}
+		return body.Edges, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return body.Edges, nil
+	return v.([]graph.Edge), nil
 }
 
-// GetConfigObjects fetches compiled objects from Arbiter for the Config Browser UI.
+// GetConfigObjects fetches compiled objects from Arbiter for the Config Browser UI,
+// cached per configHash with singleflight deduplication.
 func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
 	if len(d.arbiterCandidates()) == 0 {
 		return map[string]any{}, nil
 	}
-	var body map[string]any
-	if err := d.withArbiter(ctx, func(arbURL string) error {
-		return d.client.GetJSON(ctx, arbURL+"/rpc/config-objects", &body)
-	}); err != nil {
+	d.mu.RLock()
+	curHash := d.configHash
+	if curHash != "" && curHash == d.cfgCacheHash && d.cfgCache != nil {
+		cached := d.cfgCache
+		d.mu.RUnlock()
+		return cached, nil
+	}
+	d.mu.RUnlock()
+
+	v, err, _ := d.sfGroup.Do("cfg:"+curHash, func() (any, error) {
+		var body map[string]any
+		if err := d.withArbiter(ctx, func(arbURL string) error {
+			return d.client.GetJSON(ctx, arbURL+"/rpc/config-objects", &body)
+		}); err != nil {
+			return nil, err
+		}
+		if curHash != "" {
+			d.mu.Lock()
+			d.cfgCacheHash = curHash
+			d.cfgCache = body
+			d.mu.Unlock()
+		}
+		return body, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	return body, nil
+	return v.(map[string]any), nil
 }
 
 // GetDiscoveryRules fetches compiled discovery rules from Arbiter.
@@ -615,6 +763,20 @@ func (d *Daemon) activeArbiterURL(ctx context.Context) (string, error) {
 }
 
 func (d *Daemon) withArbiter(ctx context.Context, fn func(arbURL string) error) error {
+	// Fast path: try the currently cached active Arbiter URL directly (0 extra Ping RPCs).
+	d.mu.RLock()
+	cached := d.arbiterURL
+	multi := len(d.arbiterURLs) > 1
+	d.mu.RUnlock()
+
+	if cached != "" && !multi {
+		return fn(cached)
+	}
+	if cached != "" {
+		if err := fn(cached); err == nil {
+			return nil
+		}
+	}
 	if arbURL, err := d.activeArbiterURL(ctx); err == nil {
 		return fn(arbURL)
 	}

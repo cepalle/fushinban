@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
@@ -104,7 +107,7 @@ func LoadRawDirectory(dir string) (*RawConfig, error) {
 		}
 	}
 
-	if err := loadDirRecursive(absDir, rc, visited); err != nil {
+	if err := loadDirParallel(absDir, rc, visited); err != nil {
 		return nil, err
 	}
 	return rc, nil
@@ -168,87 +171,202 @@ func loadMainFile(path string, rc *RawConfig, visited map[string]bool) error {
 		return err
 	}
 
+	type includeJob struct {
+		path       string
+		isResource bool
+	}
+	var jobs []includeJob
+	addJob := func(p string, isResource bool) error {
+		absP, err := filepath.Abs(p)
+		if err != nil {
+			return err
+		}
+		if visited[absP] {
+			return nil
+		}
+		visited[absP] = true
+		jobs = append(jobs, includeJob{path: absP, isResource: isResource})
+		return nil
+	}
+	var collectDir func(dir string) error
+	collectDir = func(dir string) error {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return fmt.Errorf("read dir %s: %w", dir, err)
+		}
+		for _, entry := range entries {
+			full := filepath.Join(dir, entry.Name())
+			if entry.IsDir() {
+				if err := collectDir(full); err != nil {
+					return err
+				}
+				continue
+			}
+			if strings.EqualFold(filepath.Ext(entry.Name()), ".cfg") {
+				if err := addJob(full, false); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
 	for _, inc := range includes {
 		halves := strings.SplitN(inc, "=", 2)
 		kind, target := halves[0], halves[1]
 		switch kind {
 		case "resource_file":
-			if err := loadResourceFile(target, rc, visited); err != nil {
+			if err := addJob(target, true); err != nil {
 				return err
 			}
 		case "cfg_file":
-			if err := loadObjectFile(target, rc, visited); err != nil {
+			if err := addJob(target, false); err != nil {
 				return err
 			}
 		case "cfg_dir":
-			if err := loadDirRecursive(target, rc, visited); err != nil {
+			if err := collectDir(target); err != nil {
 				return err
 			}
+		}
+	}
+	paths := make([]string, len(jobs))
+	resFlags := make([]bool, len(jobs))
+	for i, j := range jobs {
+		paths[i] = j.path
+		resFlags[i] = j.isResource
+	}
+	return loadFilesParallel(paths, resFlags, rc)
+}
+
+func loadDirParallel(dir string, rc *RawConfig, visited map[string]bool) error {
+	var paths []string
+	var walk func(d string) error
+	walk = func(d string) error {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			return fmt.Errorf("read dir %s: %w", d, err)
+		}
+		for _, entry := range entries {
+			full := filepath.Join(d, entry.Name())
+			if entry.IsDir() {
+				if err := walk(full); err != nil {
+					return err
+				}
+				continue
+			}
+			if strings.EqualFold(filepath.Ext(entry.Name()), ".cfg") {
+				absP, err := filepath.Abs(full)
+				if err != nil {
+					return err
+				}
+				if visited[absP] {
+					continue
+				}
+				visited[absP] = true
+				paths = append(paths, absP)
+			}
+		}
+		return nil
+	}
+	if err := walk(dir); err != nil {
+		return err
+	}
+	return loadFilesParallel(paths, nil, rc)
+}
+
+// loadFilesParallel reads and parses all config files across CPU cores while
+// merging parsed blocks, macros, and settings in exact deterministic file order.
+func loadFilesParallel(paths []string, isResource []bool, rc *RawConfig) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	if len(paths) < 4 {
+		for i, abs := range paths {
+			data, err := os.ReadFile(abs)
+			if err != nil {
+				if isResource != nil && isResource[i] {
+					return fmt.Errorf("read resource file %s: %w", abs, err)
+				}
+				return fmt.Errorf("read %s: %w", abs, err)
+			}
+			rc.Files = append(rc.Files, abs)
+			if err := parseContentDecoded(abs, textenc.DecodeBytes(data), rc, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	results := make([]*RawConfig, len(paths))
+	var g errgroup.Group
+	limit := runtime.GOMAXPROCS(0) * 2
+	if limit < 4 {
+		limit = 4
+	}
+	g.SetLimit(limit)
+
+	for i, abs := range paths {
+		idx := i
+		filePath := abs
+		resFlag := isResource != nil && isResource[idx]
+		g.Go(func() error {
+			data, err := os.ReadFile(filePath)
+			if err != nil {
+				if resFlag {
+					return fmt.Errorf("read resource file %s: %w", filePath, err)
+				}
+				return fmt.Errorf("read %s: %w", filePath, err)
+			}
+			sub := &RawConfig{
+				UserMacros:     make(map[string]string),
+				GlobalSettings: make(map[string]string),
+			}
+			if err := parseContentDecoded(filePath, textenc.DecodeBytes(data), sub, nil); err != nil {
+				return err
+			}
+			results[idx] = sub
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+
+	totalBlocks := len(rc.Blocks)
+	for _, sub := range results {
+		totalBlocks += len(sub.Blocks)
+	}
+	if cap(rc.Blocks) < totalBlocks {
+		grown := make([]*RawBlock, len(rc.Blocks), totalBlocks)
+		copy(grown, rc.Blocks)
+		rc.Blocks = grown
+	}
+	for i, sub := range results {
+		rc.Files = append(rc.Files, paths[i])
+		rc.Blocks = append(rc.Blocks, sub.Blocks...)
+		for k, v := range sub.UserMacros {
+			rc.UserMacros[k] = v
+		}
+		for k, v := range sub.GlobalSettings {
+			rc.GlobalSettings[k] = v
+		}
+		if sub.IntervalLength > 0 {
+			rc.IntervalLength = sub.IntervalLength
 		}
 	}
 	return nil
-}
-
-func loadResourceFile(path string, rc *RawConfig, visited map[string]bool) error {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	if visited[abs] {
-		return nil
-	}
-	visited[abs] = true
-	data, err := os.ReadFile(abs)
-	if err != nil {
-		return fmt.Errorf("read resource file %s: %w", abs, err)
-	}
-	rc.Files = append(rc.Files, abs)
-	return parseContent(abs, textenc.DecodeBytes(data), rc, nil)
-}
-
-func loadDirRecursive(dir string, rc *RawConfig, visited map[string]bool) error {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return fmt.Errorf("read dir %s: %w", dir, err)
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-	for _, entry := range entries {
-		full := filepath.Join(dir, entry.Name())
-		if entry.IsDir() {
-			if err := loadDirRecursive(full, rc, visited); err != nil {
-				return err
-			}
-			continue
-		}
-		if strings.EqualFold(filepath.Ext(entry.Name()), ".cfg") {
-			if err := loadObjectFile(full, rc, visited); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func loadObjectFile(path string, rc *RawConfig, visited map[string]bool) error {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	if visited[abs] {
-		return nil
-	}
-	visited[abs] = true
-	data, err := os.ReadFile(abs)
-	if err != nil {
-		return fmt.Errorf("read %s: %w", abs, err)
-	}
-	rc.Files = append(rc.Files, abs)
-	return parseContent(abs, textenc.DecodeBytes(data), rc, nil)
 }
 
 func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
 	content = textenc.SanitizeUTF8(content)
-	content = strings.ReplaceAll(content, "\r\n", "\n")
+	if strings.ContainsRune(content, '\r') {
+		content = strings.ReplaceAll(content, "\r\n", "\n")
+		content = strings.ReplaceAll(content, "\r", "\n")
+	}
+	return parseContentDecoded(file, content, rc, onGlobal)
+}
+
+func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
 	rawLines := strings.Split(content, "\n")
 
 	// Join classic Nagios/Shinken backslash line continuations while preserving line numbers.
@@ -317,7 +435,7 @@ func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string
 		}
 
 		if cur == nil {
-			if strings.HasPrefix(strings.ToLower(line), "define ") || strings.HasPrefix(strings.ToLower(line), "define\t") {
+			if len(line) >= 7 && strings.EqualFold(line[:6], "define") && (line[6] == ' ' || line[6] == '\t') {
 				rest := strings.TrimSpace(line[len("define"):])
 				openIdx := strings.IndexByte(rest, '{')
 				if openIdx < 0 {
@@ -433,7 +551,9 @@ func parseBlockLine(block *RawBlock, line, file string, lineNo int, _ *RawConfig
 	}
 	d := Directive{Key: key, Value: val, File: file, Line: lineNo}
 	block.Directives[key] = d
-	block.Ordered = append(block.Ordered, d)
+	if block.Type == "timeperiod" {
+		block.Ordered = append(block.Ordered, d)
+	}
 	return nil
 }
 
@@ -479,13 +599,26 @@ func splitTimePeriodDirective(line string) (string, string, bool) {
 // stripComment strips '#' full-line comments and unescaped ';' inline comments.
 func stripComment(line string) string {
 	trimmed := strings.TrimLeft(line, " \t")
-	if strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+	if len(trimmed) == 0 || trimmed[0] == '#' || trimmed[0] == ';' {
 		return ""
 	}
+	hasEscape := false
 	for i := 0; i < len(line); i++ {
-		if line[i] == ';' && (i == 0 || line[i-1] != '\\') {
-			return strings.ReplaceAll(line[:i], `\;`, `;`)
+		if line[i] == '\\' && i+1 < len(line) && line[i+1] == ';' {
+			hasEscape = true
+			i++
+			continue
+		}
+		if line[i] == ';' {
+			part := line[:i]
+			if hasEscape {
+				return strings.ReplaceAll(part, `\;`, `;`)
+			}
+			return part
 		}
 	}
-	return strings.ReplaceAll(line, `\;`, `;`)
+	if hasEscape {
+		return strings.ReplaceAll(line, `\;`, `;`)
+	}
+	return line
 }

@@ -4,15 +4,21 @@ package macro
 
 import (
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
-var macroPattern = regexp.MustCompile(`\$([A-Za-z0-9_]+)\$`)
+var macroBuilderPool = sync.Pool{
+	New: func() any {
+		sb := &strings.Builder{}
+		sb.Grow(128)
+		return sb
+	},
+}
 
 // Context supplies object values during macro expansion.
 type Context struct {
@@ -29,67 +35,135 @@ type Context struct {
 	Now                 time.Time
 }
 
-// SplitCommandCall splits "cmd_name!arg1!arg2" into command name and arguments.
+// SplitCommandCall splits "cmd_name!arg1!arg2" into command name and arguments
+// with zero allocations when no arguments are present.
 func SplitCommandCall(spec string) (name string, args []string) {
-	parts := strings.Split(spec, "!")
-	name = strings.TrimSpace(parts[0])
-	if len(parts) > 1 {
-		args = make([]string, len(parts)-1)
-		copy(args, parts[1:])
+	idx := strings.IndexByte(spec, '!')
+	if idx < 0 {
+		return strings.TrimSpace(spec), nil
 	}
+	name = strings.TrimSpace(spec[:idx])
+	args = strings.Split(spec[idx+1:], "!")
 	return name, args
 }
 
 // Resolve expands Nagios/Shinken $MACRO$ tokens in template using ctx.
-// Unknown macros remain untouched.
+// Uses a zero-regex single-pass scanner and pooled builder; unknown macros remain untouched.
 func Resolve(template string, ctx Context) string {
-	return macroPattern.ReplaceAllStringFunc(template, func(token string) string {
-		key := token[1 : len(token)-1]
-		upper := strings.ToUpper(key)
-
-		if val, ok := lookupStandard(upper, ctx); ok {
-			return val
-		}
-		if strings.HasPrefix(upper, "ARG") {
-			if idx, err := strconv.Atoi(upper[3:]); err == nil && idx >= 1 && idx <= len(ctx.Args) {
-				// Expand nested macros (e.g., $USER2$, $HOSTADDRESS$) inside $ARGn$ values
-				// while clearing Args to prevent recursive $ARGn$ loops.
-				subCtx := ctx
-				subCtx.Args = nil
-				return Resolve(ctx.Args[idx-1], subCtx)
-			}
-		}
-		if strings.HasPrefix(upper, "USER") && ctx.UserMacros != nil {
-			if val, ok := lookupCaseInsensitive(ctx.UserMacros, token); ok {
-				return val
-			}
-			if val, ok := lookupCaseInsensitive(ctx.UserMacros, upper); ok {
-				return val
-			}
-		}
-		if strings.HasPrefix(upper, "_HOST") && ctx.Host != nil {
-			varName := key[5:]
-			if val, ok := lookupCustomVar(ctx.Host.CustomVars, varName); ok {
-				return val
-			}
-		}
-		if strings.HasPrefix(upper, "_SERVICE") && ctx.Service != nil {
-			varName := key[8:]
-			if val, ok := lookupCustomVar(ctx.Service.CustomVars, varName); ok {
-				return val
-			}
-		}
-		if strings.HasPrefix(upper, "_CONTACT") && ctx.Contact != nil {
-			varName := key[8:]
-			if val, ok := lookupCustomVar(ctx.Contact.CustomVars, varName); ok {
-				return val
-			}
-		}
-		return token
-	})
+	return resolvePtr(template, &ctx, true)
 }
 
-func lookupStandard(upper string, ctx Context) (string, bool) {
+func isMacroByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func resolvePtr(template string, ctx *Context, allowArgs bool) string {
+	first := strings.IndexByte(template, '$')
+	if first < 0 {
+		return template
+	}
+
+	sb := macroBuilderPool.Get().(*strings.Builder)
+	sb.Reset()
+	defer macroBuilderPool.Put(sb)
+
+	n := len(template)
+	i := 0
+	for i < n {
+		rel := strings.IndexByte(template[i:], '$')
+		if rel < 0 {
+			sb.WriteString(template[i:])
+			break
+		}
+		dollar := i + rel
+		sb.WriteString(template[i:dollar])
+
+		// Scan candidate macro name $[A-Za-z0-9_]+$
+		j := dollar + 1
+		for j < n && isMacroByte(template[j]) {
+			j++
+		}
+		if j > dollar+1 && j < n && template[j] == '$' {
+			token := template[dollar : j+1]
+			key := template[dollar+1 : j]
+			if repl, ok := expandToken(token, key, ctx, allowArgs); ok {
+				sb.WriteString(repl)
+			} else {
+				sb.WriteString(token)
+			}
+			i = j + 1
+			continue
+		}
+		sb.WriteByte('$')
+		i = dollar + 1
+	}
+	return sb.String()
+}
+
+func toUpperStack(s string, buf *[64]byte) string {
+	needsUpper := false
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			needsUpper = true
+			break
+		}
+	}
+	if !needsUpper {
+		return s
+	}
+	if len(s) <= len(buf) {
+		for i := 0; i < len(s); i++ {
+			b := s[i]
+			if b >= 'a' && b <= 'z' {
+				b -= 'a' - 'A'
+			}
+			buf[i] = b
+		}
+		return string(buf[:len(s)])
+	}
+	return strings.ToUpper(s)
+}
+
+func expandToken(token, key string, ctx *Context, allowArgs bool) (string, bool) {
+	var upperBuf [64]byte
+	upper := toUpperStack(key, &upperBuf)
+
+	if val, ok := lookupStandard(upper, ctx); ok {
+		return val, true
+	}
+	if allowArgs && len(upper) > 3 && upper[:3] == "ARG" {
+		if idx, err := strconv.Atoi(upper[3:]); err == nil && idx >= 1 && idx <= len(ctx.Args) {
+			argVal := ctx.Args[idx-1]
+			if strings.IndexByte(argVal, '$') < 0 {
+				return argVal, true
+			}
+			return resolvePtr(argVal, ctx, false), true
+		}
+	}
+	if len(upper) > 4 && upper[:4] == "USER" && ctx.UserMacros != nil {
+		if val, ok := lookupUserMacro(ctx.UserMacros, token, upper); ok {
+			return val, true
+		}
+	}
+	if len(upper) > 5 && upper[:5] == "_HOST" && ctx.Host != nil {
+		if val, ok := lookupCustomVar(ctx.Host.CustomVars, key[5:], upper[5:]); ok {
+			return val, true
+		}
+	}
+	if len(upper) > 8 && upper[:8] == "_SERVICE" && ctx.Service != nil {
+		if val, ok := lookupCustomVar(ctx.Service.CustomVars, key[8:], upper[8:]); ok {
+			return val, true
+		}
+	}
+	if len(upper) > 8 && upper[:8] == "_CONTACT" && ctx.Contact != nil {
+		if val, ok := lookupCustomVar(ctx.Contact.CustomVars, key[8:], upper[8:]); ok {
+			return val, true
+		}
+	}
+	return "", false
+}
+
+func lookupStandard(upper string, ctx *Context) (string, bool) {
 	switch upper {
 	case "HOSTNAME":
 		if ctx.Host != nil {
@@ -187,32 +261,55 @@ func lookupStandard(upper string, ctx Context) (string, bool) {
 	return "", false
 }
 
-func lookupCustomVar(vars map[string]string, name string) (string, bool) {
+func lookupCustomVar(vars map[string]string, name, upperName string) (string, bool) {
 	if len(vars) == 0 {
 		return "", false
+	}
+	// Fast O(1) stack-buffered lookup for canonical "_UPPER" key (zero heap allocs).
+	if len(upperName)+1 <= 64 {
+		var buf [64]byte
+		buf[0] = '_'
+		copy(buf[1:], upperName)
+		if v, ok := vars[string(buf[:1+len(upperName)])]; ok {
+			return v, true
+		}
+	} else if v, ok := vars["_"+upperName]; ok {
+		return v, true
+	}
+	if v, ok := vars[upperName]; ok {
+		return v, true
 	}
 	if v, ok := vars[name]; ok {
 		return v, true
 	}
-	if v, ok := vars["_"+name]; ok {
-		return v, true
-	}
-	target := strings.ToLower(strings.TrimPrefix(name, "_"))
+	target := strings.TrimPrefix(upperName, "_")
 	for k, v := range vars {
-		if strings.ToLower(strings.TrimPrefix(k, "_")) == target {
+		if strings.EqualFold(strings.TrimPrefix(k, "_"), target) {
 			return v, true
 		}
 	}
 	return "", false
 }
 
-func lookupCaseInsensitive(m map[string]string, key string) (string, bool) {
-	if v, ok := m[key]; ok {
+func lookupUserMacro(m map[string]string, token, upper string) (string, bool) {
+	if v, ok := m[token]; ok {
 		return v, true
 	}
-	lower := strings.ToLower(key)
+	// Try canonical "$UPPER$" using a stack buffer (zero heap allocs).
+	if len(upper)+2 <= 64 {
+		var buf [64]byte
+		buf[0] = '$'
+		copy(buf[1:], upper)
+		buf[1+len(upper)] = '$'
+		if v, ok := m[string(buf[:2+len(upper)])]; ok {
+			return v, true
+		}
+	}
+	if v, ok := m[upper]; ok {
+		return v, true
+	}
 	for k, v := range m {
-		if strings.ToLower(k) == lower {
+		if strings.EqualFold(k, token) || strings.EqualFold(k, upper) {
 			return v, true
 		}
 	}
@@ -222,97 +319,92 @@ func lookupCaseInsensitive(m map[string]string, key string) (string, bool) {
 // SplitCommandLine tokenizes a command line respecting single/double quotes and
 // POSIX backslash escapes while preserving Windows drive/UNC backslashes
 // (e.g., C:\plugins\check_disk.exe, "C:\Program Files\check.exe", drive=C:\),
-// avoiding shell invocation completely.
+// avoiding shell invocation completely. Scans UTF-8 bytes directly (zero []rune copy).
 func SplitCommandLine(cmd string) ([]string, error) {
-	runes := []rune(cmd)
-	var args []string
-	var cur strings.Builder
+	n := len(cmd)
+	args := make([]string, 0, 8)
+	var cur []byte
 	inSingle := false
 	inDouble := false
 	hasToken := false
 
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
+	for i := 0; i < n; i++ {
+		b := cmd[i]
 		if inSingle {
-			if r == '\'' {
+			if b == '\'' {
 				inSingle = false
 			} else {
-				cur.WriteRune(r)
+				cur = append(cur, b)
 			}
 			hasToken = true
 			continue
 		}
 		if inDouble {
-			if r == '\\' && i+1 < len(runes) {
-				next := runes[i+1]
+			if b == '\\' && i+1 < n {
+				next := cmd[i+1]
 				if next == '"' {
-					// Keep trailing Windows drive/dir backslash literal when closing a token
-					// such as "C:\", "drive=C:\", "C:\Program Files\", or "\\server\share\".
-					isWinTrailingSlash := looksLikeWindowsPath(cur.String()) &&
-						(i+2 >= len(runes) || runes[i+2] == ' ' || runes[i+2] == '\t' || runes[i+2] == '\r' || runes[i+2] == '\n')
+					isWinTrailingSlash := looksLikeWindowsPathBytes(cur) &&
+						(i+2 >= n || cmd[i+2] == ' ' || cmd[i+2] == '\t' || cmd[i+2] == '\r' || cmd[i+2] == '\n')
 					if isWinTrailingSlash {
-						cur.WriteRune(r)
+						cur = append(cur, b)
 						hasToken = true
 						continue
 					}
-					cur.WriteRune('"')
+					cur = append(cur, '"')
 					i++
 					hasToken = true
 					continue
 				}
-				if next == '\\' && i+2 < len(runes) && runes[i+2] == '"' {
-					cur.WriteRune('\\')
+				if next == '\\' && i+2 < n && cmd[i+2] == '"' {
+					cur = append(cur, '\\')
 					i++
 					hasToken = true
 					continue
 				}
 			}
-			if r == '"' {
+			if b == '"' {
 				inDouble = false
 			} else {
-				cur.WriteRune(r)
+				cur = append(cur, b)
 			}
 			hasToken = true
 			continue
 		}
 
-		// Outside quotes: backslash escapes whitespace or single/double quotes,
-		// EXCEPT when it is a trailing Windows drive/UNC path separator (e.g.
-		// C:\, drive=C:\, C:\Logs\, \\filesrv\ops\) followed by whitespace.
-		if r == '\\' && i+1 < len(runes) {
-			next := runes[i+1]
+		if b == '\\' && i+1 < n {
+			next := cmd[i+1]
 			if next == '\'' || next == '"' {
-				cur.WriteRune(next)
+				cur = append(cur, next)
 				i++
 				hasToken = true
 				continue
 			}
-			if (next == ' ' || next == '\t') && !looksLikeWindowsPath(cur.String()) {
-				cur.WriteRune(next)
+			if (next == ' ' || next == '\t') && !looksLikeWindowsPathBytes(cur) {
+				cur = append(cur, next)
 				i++
 				hasToken = true
 				continue
 			}
 		}
-		if r == '\'' {
+		if b == '\'' {
 			inSingle = true
 			hasToken = true
 			continue
 		}
-		if r == '"' {
+		if b == '"' {
 			inDouble = true
 			hasToken = true
 			continue
 		}
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
 			if hasToken {
-				args = append(args, cur.String())
-				cur.Reset()
+				args = append(args, string(cur))
+				cur = cur[:0]
 				hasToken = false
 			}
 			continue
 		}
-		cur.WriteRune(r)
+		cur = append(cur, b)
 		hasToken = true
 	}
 
@@ -320,21 +412,20 @@ func SplitCommandLine(cmd string) ([]string, error) {
 		return nil, fmt.Errorf("unterminated quote in command line")
 	}
 	if hasToken {
-		args = append(args, cur.String())
+		args = append(args, string(cur))
 	}
 	return args, nil
 }
 
-// looksLikeWindowsPath reports whether a partially-built command-line token
+// looksLikeWindowsPathBytes reports whether a partially-built command-line token
 // represents a Windows drive path (C:, drive=C:, C:\Dir) or UNC share (\\host\share).
-func looksLikeWindowsPath(tok string) bool {
-	if strings.HasPrefix(tok, `\\`) {
+func looksLikeWindowsPathBytes(tok []byte) bool {
+	if len(tok) >= 2 && tok[0] == '\\' && tok[1] == '\\' {
 		return true
 	}
 	for i := 0; i+1 < len(tok); i++ {
 		if tok[i+1] == ':' && ((tok[i] >= 'A' && tok[i] <= 'Z') || (tok[i] >= 'a' && tok[i] <= 'z')) {
 			if i == 0 || tok[i-1] == '=' || tok[i-1] == ':' {
-				// Either at end of token ("C:", "drive=C:") or followed by backslash ("C:\Program Files")
 				if i+2 == len(tok) || tok[i+2] == '\\' {
 					return true
 				}

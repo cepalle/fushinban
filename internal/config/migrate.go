@@ -515,7 +515,21 @@ func renderNormalizedBlock(
 		entries = append(entries, kv{key: k, val: v})
 	}
 
-	for _, d := range b.Ordered {
+	orderedDirs := b.Ordered
+	if len(orderedDirs) == 0 && len(b.Directives) > 0 {
+		orderedDirs = make([]Directive, 0, len(b.Directives))
+		for _, d := range b.Directives {
+			orderedDirs = append(orderedDirs, d)
+		}
+		sort.Slice(orderedDirs, func(i, j int) bool {
+			if orderedDirs[i].Line != orderedDirs[j].Line {
+				return orderedDirs[i].Line < orderedDirs[j].Line
+			}
+			return orderedDirs[i].Key < orderedDirs[j].Key
+		})
+	}
+
+	for _, d := range orderedDirs {
 		k := d.Key
 		lk := strings.ToLower(k)
 		v := strings.TrimSpace(d.Value)

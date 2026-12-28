@@ -15,19 +15,35 @@ import (
 // long multiline output, raw perfdata string, and parsed metrics.
 func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []domain.PerfMetric) {
 	stdout = textenc.SanitizeUTF8(stdout)
-	stdout = strings.ReplaceAll(stdout, "\r\n", "\n")
-	stdout = strings.ReplaceAll(stdout, "\r", "\n")
-	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
-	if len(lines) == 0 {
+	if stdout == "" {
 		return "", "", "", nil
 	}
 
+	// Fast path for single-line plugin output (vast majority of checks: 0 intermediate slices).
+	trimmedEnd := strings.TrimRight(stdout, "\r\n")
+	if !strings.ContainsAny(trimmedEnd, "\r\n") {
+		if idx := strings.IndexByte(trimmedEnd, '|'); idx >= 0 {
+			output = strings.TrimSpace(trimmedEnd[:idx])
+			perfRaw = strings.TrimSpace(trimmedEnd[idx+1:])
+			if perfRaw != "" {
+				metrics, _ = Parse(perfRaw)
+			}
+			return output, "", perfRaw, metrics
+		}
+		return strings.TrimSpace(trimmedEnd), "", "", nil
+	}
+
+	if strings.ContainsRune(trimmedEnd, '\r') {
+		trimmedEnd = strings.ReplaceAll(trimmedEnd, "\r\n", "\n")
+		trimmedEnd = strings.ReplaceAll(trimmedEnd, "\r", "\n")
+	}
+
+	first, rest, _ := strings.Cut(trimmedEnd, "\n")
 	var perfParts []string
-	first := lines[0]
 	if idx := strings.IndexByte(first, '|'); idx >= 0 {
 		output = strings.TrimSpace(first[:idx])
-		if rest := strings.TrimSpace(first[idx+1:]); rest != "" {
-			perfParts = append(perfParts, rest)
+		if p := strings.TrimSpace(first[idx+1:]); p != "" {
+			perfParts = append(perfParts, p)
 		}
 	} else {
 		output = strings.TrimSpace(first)
@@ -35,7 +51,9 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 
 	var longLines []string
 	inPerf := false
-	for _, line := range lines[1:] {
+	for rest != "" {
+		var line string
+		line, rest, _ = strings.Cut(rest, "\n")
 		if inPerf {
 			if trimmed := strings.TrimSpace(line); trimmed != "" {
 				perfParts = append(perfParts, trimmed)
@@ -46,8 +64,8 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 			if before := strings.TrimSpace(line[:idx]); before != "" {
 				longLines = append(longLines, before)
 			}
-			if rest := strings.TrimSpace(line[idx+1:]); rest != "" {
-				perfParts = append(perfParts, rest)
+			if p := strings.TrimSpace(line[idx+1:]); p != "" {
+				perfParts = append(perfParts, p)
 			}
 			inPerf = true
 			continue
@@ -55,8 +73,16 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 		longLines = append(longLines, line)
 	}
 
-	longOutput = strings.TrimSpace(strings.Join(longLines, "\n"))
-	perfRaw = strings.TrimSpace(strings.Join(perfParts, " "))
+	if len(longLines) == 1 {
+		longOutput = strings.TrimSpace(longLines[0])
+	} else if len(longLines) > 1 {
+		longOutput = strings.TrimSpace(strings.Join(longLines, "\n"))
+	}
+	if len(perfParts) == 1 {
+		perfRaw = perfParts[0]
+	} else if len(perfParts) > 1 {
+		perfRaw = strings.TrimSpace(strings.Join(perfParts, " "))
+	}
 	if perfRaw != "" {
 		metrics, _ = Parse(perfRaw)
 	}
@@ -71,7 +97,18 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 		return nil, nil
 	}
 
-	var out []domain.PerfMetric
+	estMetrics := strings.Count(raw, "=")
+	if estMetrics <= 0 {
+		estMetrics = 1
+	}
+	out := make([]domain.PerfMetric, 0, estMetrics)
+	// Single contiguous float64 arena avoids up to 4 individual heap escapes per metric.
+	floatArena := make([]float64, 0, estMetrics*4)
+	allocFloat := func(v float64) *float64 {
+		floatArena = append(floatArena, v)
+		return &floatArena[len(floatArena)-1]
+	}
+
 	i := 0
 	n := len(raw)
 
@@ -89,12 +126,12 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 			quote := raw[i]
 			i++
 			start := i
-			var b strings.Builder
+			hasEscaped := false
 			closed := false
 			for i < n {
 				if raw[i] == quote {
 					if i+1 < n && raw[i+1] == quote {
-						b.WriteByte(quote)
+						hasEscaped = true
 						i += 2
 						continue
 					}
@@ -102,13 +139,25 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 					i++
 					break
 				}
-				b.WriteByte(raw[i])
 				i++
 			}
 			if !closed {
 				return out, fmt.Errorf("unterminated quote in perfdata label at offset %d", start)
 			}
-			label = b.String()
+			inner := raw[start : i-1]
+			if !hasEscaped {
+				label = inner
+			} else {
+				var b strings.Builder
+				b.Grow(len(inner))
+				for j := 0; j < len(inner); j++ {
+					b.WriteByte(inner[j])
+					if inner[j] == quote && j+1 < len(inner) && inner[j+1] == quote {
+						j++
+					}
+				}
+				label = b.String()
+			}
 		} else {
 			start := i
 			for i < n && raw[i] != '=' && raw[i] != ' ' && raw[i] != '\t' {
@@ -127,7 +176,7 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 			i++
 		}
 		body := raw[startVal:i]
-		metric, err := parseMetricBody(label, body)
+		metric, err := parseMetricBody(label, body, allocFloat)
 		if err != nil {
 			return out, err
 		}
@@ -136,9 +185,10 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 	return out, nil
 }
 
-func parseMetricBody(label, body string) (domain.PerfMetric, error) {
-	parts := strings.Split(body, ";")
-	valStr, uom := splitValueAndUOM(parts[0])
+func parseMetricBody(label, body string, allocFloat func(float64) *float64) (domain.PerfMetric, error) {
+	// Cut the 5 fixed semicolon-delimited Nagios perfdata fields without allocating a []string.
+	p0, rem, has1 := strings.Cut(body, ";")
+	valStr, uom := splitValueAndUOM(p0)
 	if valStr == "" {
 		return domain.PerfMetric{}, fmt.Errorf("empty value for metric %q", label)
 	}
@@ -151,22 +201,42 @@ func parseMetricBody(label, body string) (domain.PerfMetric, error) {
 		Value: val,
 		UOM:   uom,
 	}
-	if len(parts) > 1 && parts[1] != "" {
-		m.WarnRaw = parts[1]
-		m.Warn = parseThresholdNumber(parts[1])
+	if !has1 {
+		return m, nil
 	}
-	if len(parts) > 2 && parts[2] != "" {
-		m.CritRaw = parts[2]
-		m.Crit = parseThresholdNumber(parts[2])
-	}
-	if len(parts) > 3 && parts[3] != "" {
-		if v, err := parseLocaleFloat(parts[3]); err == nil {
-			m.Min = &v
+	p1, rem, has2 := strings.Cut(rem, ";")
+	if p1 != "" {
+		m.WarnRaw = p1
+		if v, ok := parseThresholdValue(p1); ok {
+			m.Warn = allocFloat(v)
 		}
 	}
-	if len(parts) > 4 && parts[4] != "" {
-		if v, err := parseLocaleFloat(parts[4]); err == nil {
-			m.Max = &v
+	if !has2 {
+		return m, nil
+	}
+	p2, rem, has3 := strings.Cut(rem, ";")
+	if p2 != "" {
+		m.CritRaw = p2
+		if v, ok := parseThresholdValue(p2); ok {
+			m.Crit = allocFloat(v)
+		}
+	}
+	if !has3 {
+		return m, nil
+	}
+	p3, rem, has4 := strings.Cut(rem, ";")
+	if p3 != "" {
+		if v, err := parseLocaleFloat(p3); err == nil {
+			m.Min = allocFloat(v)
+		}
+	}
+	if !has4 {
+		return m, nil
+	}
+	p4, _, _ := strings.Cut(rem, ";")
+	if p4 != "" {
+		if v, err := parseLocaleFloat(p4); err == nil {
+			m.Max = allocFloat(v)
 		}
 	}
 	return m, nil
@@ -174,10 +244,13 @@ func parseMetricBody(label, body string) (domain.PerfMetric, error) {
 
 func parseLocaleFloat(s string) (float64, error) {
 	s = strings.TrimSpace(s)
-	if v, err := strconv.ParseFloat(s, 64); err == nil {
-		return v, nil
-	}
-	if strings.Count(s, ",") == 1 && !strings.Contains(s, ".") {
+	if idx := strings.IndexByte(s, ','); idx >= 0 && strings.IndexByte(s, '.') < 0 && strings.IndexByte(s[idx+1:], ',') < 0 {
+		if len(s) <= 32 {
+			var buf [32]byte
+			copy(buf[:], s)
+			buf[idx] = '.'
+			return strconv.ParseFloat(string(buf[:len(s)]), 64)
+		}
 		return strconv.ParseFloat(strings.Replace(s, ",", ".", 1), 64)
 	}
 	return strconv.ParseFloat(s, 64)
@@ -206,25 +279,25 @@ func splitValueAndUOM(s string) (val, uom string) {
 	return s[:idx], s[idx:]
 }
 
-// parseThresholdNumber extracts the representative numeric bound from a Nagios
-// threshold expression such as "80", "10:20", "~:10", or "@10:20".
-func parseThresholdNumber(raw string) *float64 {
+// parseThresholdValue extracts the representative numeric bound from a Nagios
+// threshold expression such as "80", "10:20", "~:10", or "@10:20" with zero allocs.
+func parseThresholdValue(raw string) (float64, bool) {
 	s := strings.TrimPrefix(strings.TrimSpace(raw), "@")
+	if lo, hi, hasColon := strings.Cut(s, ":"); hasColon {
+		if hi != "" {
+			if v, err := parseLocaleFloat(hi); err == nil {
+				return v, true
+			}
+		}
+		if lo != "" && lo != "~" {
+			if v, err := parseLocaleFloat(lo); err == nil {
+				return v, true
+			}
+		}
+		return 0, false
+	}
 	if v, err := parseLocaleFloat(s); err == nil {
-		return &v
+		return v, true
 	}
-	if strings.Contains(s, ":") {
-		halves := strings.SplitN(s, ":", 2)
-		if halves[1] != "" {
-			if v, err := parseLocaleFloat(halves[1]); err == nil {
-				return &v
-			}
-		}
-		if halves[0] != "" && halves[0] != "~" {
-			if v, err := parseLocaleFloat(halves[0]); err == nil {
-				return &v
-			}
-		}
-	}
-	return nil
+	return 0, false
 }

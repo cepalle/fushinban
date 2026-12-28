@@ -428,9 +428,19 @@ func updateFlapState(history *[]int, stateVal int, flapping *bool, percent *floa
 	if high <= 0 {
 		high = 20.0
 	}
-	h := append(*history, stateVal)
-	if len(h) > maxFlapSamples {
-		h = h[len(h)-maxFlapSamples:]
+	h := *history
+	if len(h) < maxFlapSamples {
+		if cap(h) < maxFlapSamples {
+			grown := make([]int, len(h), maxFlapSamples)
+			copy(grown, h)
+			h = grown
+		}
+		h = append(h, stateVal)
+	} else {
+		// In-place shift avoids repeated slice reallocation churn once at steady-state 21 samples.
+		copy(h, h[len(h)-maxFlapSamples+1:])
+		h = h[:maxFlapSamples]
+		h[maxFlapSamples-1] = stateVal
 	}
 	*history = h
 
@@ -483,23 +493,26 @@ func evalHostNotification(
 	ctx EvalContext,
 	now time.Time,
 ) *NotificationEvent {
-	if !canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx) {
+	// Cheap O(1) fast-path guards BEFORE timeperiod evaluation (skips 99%+ of healthy checks).
+	if !status.NotificationsEnabled || status.InDowntime || status.Flapping {
 		return nil
 	}
-	if status.Flapping {
-		return nil
-	}
-	// Recovery notification.
 	if status.State == domain.HostUp {
-		if hardChange && prevHardState.IsProblem() && status.LastNotification != nil && optionAllowed(cfg.NotificationOptions, "r") {
-			status.LastNotification = &now
-			return &NotificationEvent{
-				Type:   "RECOVERY",
-				State:  status.State.String(),
-				Output: status.Output,
-			}
+		if !hardChange || !prevHardState.IsProblem() || status.LastNotification == nil {
+			return nil
 		}
-		return nil
+		if !optionAllowed(cfg.NotificationOptions, "r") {
+			return nil
+		}
+		if !canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx) {
+			return nil
+		}
+		status.LastNotification = &now
+		return &NotificationEvent{
+			Type:   "RECOVERY",
+			State:  status.State.String(),
+			Output: status.Output,
+		}
 	}
 	// Problem notification requires HARD state, not acked, not suppressed impact.
 	if status.StateType != domain.StateHard || status.Acknowledged {
@@ -516,6 +529,9 @@ func evalHostNotification(
 		return nil
 	}
 	if cfg.FirstNotifDelay > 0 && status.ProblemStartedAt != nil && now.Sub(*status.ProblemStartedAt) < cfg.FirstNotifDelay {
+		return nil
+	}
+	if !canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx) {
 		return nil
 	}
 	nextNum := status.NotificationNumber + 1
@@ -572,22 +588,26 @@ func evalServiceNotification(
 	ctx EvalContext,
 	now time.Time,
 ) *NotificationEvent {
-	if !canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx) {
-		return nil
-	}
-	if status.Flapping {
+	// Cheap O(1) fast-path guards BEFORE timeperiod evaluation (skips 99%+ of healthy checks).
+	if !status.NotificationsEnabled || status.InDowntime || status.Flapping {
 		return nil
 	}
 	if status.State == domain.ServiceOK {
-		if hardChange && prevHardState.IsProblem() && status.LastNotification != nil && optionAllowed(cfg.NotificationOptions, "r") {
-			status.LastNotification = &now
-			return &NotificationEvent{
-				Type:   "RECOVERY",
-				State:  status.State.String(),
-				Output: status.Output,
-			}
+		if !hardChange || !prevHardState.IsProblem() || status.LastNotification == nil {
+			return nil
 		}
-		return nil
+		if !optionAllowed(cfg.NotificationOptions, "r") {
+			return nil
+		}
+		if !canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx) {
+			return nil
+		}
+		status.LastNotification = &now
+		return &NotificationEvent{
+			Type:   "RECOVERY",
+			State:  status.State.String(),
+			Output: status.Output,
+		}
 	}
 	if status.StateType != domain.StateHard || status.Acknowledged {
 		return nil
@@ -606,6 +626,9 @@ func evalServiceNotification(
 		return nil
 	}
 	if cfg.FirstNotifDelay > 0 && status.ProblemStartedAt != nil && now.Sub(*status.ProblemStartedAt) < cfg.FirstNotifDelay {
+		return nil
+	}
+	if !canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx) {
 		return nil
 	}
 	nextNum := status.NotificationNumber + 1
@@ -658,11 +681,11 @@ func optionAllowed(options []string, code string) bool {
 		return true
 	}
 	for _, o := range options {
-		lo := strings.ToLower(strings.TrimSpace(o))
-		if lo == "n" || lo == "none" {
+		s := strings.TrimSpace(o)
+		if strings.EqualFold(s, "n") || strings.EqualFold(s, "none") {
 			return false
 		}
-		if lo == "a" || lo == "all" || lo == code {
+		if strings.EqualFold(s, "a") || strings.EqualFold(s, "all") || strings.EqualFold(s, code) {
 			return true
 		}
 	}
@@ -692,64 +715,72 @@ func applyModulations(
 ) (int, domain.BusinessImpact, []string) {
 	var activeMods []string
 
-	resultMods := filterResultMods(ctx.ResultModulations, allowedResultMods)
-	for _, m := range resultMods {
-		if ctx.Periods.IsActive(m.ModulationPeriod, now) && intInSlice(exitCode, m.ExitCodesMatch) {
-			exitCode = m.ExitCodeModulation
-			if m.Name != "" {
-				activeMods = appendUniqueString(activeMods, m.Name)
+	if len(ctx.ResultModulations) > 0 {
+		if len(allowedResultMods) == 0 {
+			for i := range ctx.ResultModulations {
+				m := &ctx.ResultModulations[i]
+				if ctx.Periods.IsActive(m.ModulationPeriod, now) && intInSlice(exitCode, m.ExitCodesMatch) {
+					exitCode = m.ExitCodeModulation
+					if m.Name != "" {
+						activeMods = appendUniqueString(activeMods, m.Name)
+					}
+					break
+				}
 			}
-			break
+		} else {
+			for _, name := range allowedResultMods {
+				for i := range ctx.ResultModulations {
+					m := &ctx.ResultModulations[i]
+					if m.Name == name {
+						if ctx.Periods.IsActive(m.ModulationPeriod, now) && intInSlice(exitCode, m.ExitCodesMatch) {
+							exitCode = m.ExitCodeModulation
+							if m.Name != "" {
+								activeMods = appendUniqueString(activeMods, m.Name)
+							}
+							goto doneResultMods
+						}
+						break
+					}
+				}
+			}
 		}
 	}
+doneResultMods:
 
 	bi := baseBI
-	biMods := filterBIMods(ctx.BIModulations, allowedBIMods)
-	for _, m := range biMods {
-		if ctx.Periods.IsActive(m.ModulationPeriod, now) {
-			bi = m.BusinessImpact.Clamp()
-			if m.Name != "" {
-				activeMods = appendUniqueString(activeMods, m.Name)
+	if len(ctx.BIModulations) > 0 {
+		if len(allowedBIMods) == 0 {
+			for i := range ctx.BIModulations {
+				m := &ctx.BIModulations[i]
+				if ctx.Periods.IsActive(m.ModulationPeriod, now) {
+					bi = m.BusinessImpact.Clamp()
+					if m.Name != "" {
+						activeMods = appendUniqueString(activeMods, m.Name)
+					}
+					break
+				}
 			}
-			break
+		} else {
+			for _, name := range allowedBIMods {
+				for i := range ctx.BIModulations {
+					m := &ctx.BIModulations[i]
+					if m.Name == name {
+						if ctx.Periods.IsActive(m.ModulationPeriod, now) {
+							bi = m.BusinessImpact.Clamp()
+							if m.Name != "" {
+								activeMods = appendUniqueString(activeMods, m.Name)
+							}
+							goto doneBIMods
+						}
+						break
+					}
+				}
+			}
 		}
 	}
+doneBIMods:
 
 	return exitCode, bi, activeMods
-}
-
-func filterResultMods(all []domain.ResultModulation, allowed []string) []domain.ResultModulation {
-	if len(all) == 0 || len(allowed) == 0 {
-		return all
-	}
-	byName := make(map[string]domain.ResultModulation, len(all))
-	for _, m := range all {
-		byName[m.Name] = m
-	}
-	out := make([]domain.ResultModulation, 0, len(allowed))
-	for _, name := range allowed {
-		if m, ok := byName[name]; ok {
-			out = append(out, m)
-		}
-	}
-	return out
-}
-
-func filterBIMods(all []domain.BusinessImpactModulation, allowed []string) []domain.BusinessImpactModulation {
-	if len(all) == 0 || len(allowed) == 0 {
-		return all
-	}
-	byName := make(map[string]domain.BusinessImpactModulation, len(all))
-	for _, m := range all {
-		byName[m.Name] = m
-	}
-	out := make([]domain.BusinessImpactModulation, 0, len(allowed))
-	for _, name := range allowed {
-		if m, ok := byName[name]; ok {
-			out = append(out, m)
-		}
-	}
-	return out
 }
 
 func intInSlice(v int, list []int) bool {

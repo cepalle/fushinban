@@ -7,14 +7,16 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	ov, err := s.store.GetOverview(r.Context())
+	ov, err := s.getOverviewSingleflight(r.Context())
 	if err != nil {
 		writeProblem(w, http.StatusInternalServerError, err.Error())
 		return
@@ -55,12 +57,29 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	services, _ := s.store.ListServices(r.Context(), store.ServiceFilter{HostName: name})
-	downtimes, _ := s.store.ListDowntimes(r.Context(), name, "", false)
-	acks, _ := s.store.ListAcknowledgements(r.Context(), name, "", true)
-	comments, _ := s.store.ListComments(r.Context(), name, "")
-	history, _ := s.store.ListStateHistory(r.Context(), store.HistoryFilter{HostName: name, Limit: 30})
-	metrics, _ := s.store.ListPerfdataMetrics(r.Context(), name, "")
+	// Fan out the 6 independent detail sub-queries concurrently (1 RTT wall-clock vs 6 serial).
+	ctx := r.Context()
+	var (
+		services  []domain.ServiceStatus
+		downtimes []domain.Downtime
+		acks      []domain.Acknowledgement
+		comments  []domain.Comment
+		history   []domain.StateHistoryEntry
+		metrics   []string
+		wg        sync.WaitGroup
+	)
+	wg.Add(6)
+	go func() { defer wg.Done(); services, _ = s.store.ListServices(ctx, store.ServiceFilter{HostName: name}) }()
+	go func() { defer wg.Done(); downtimes, _ = s.store.ListDowntimes(ctx, name, "", false) }()
+	go func() { defer wg.Done(); acks, _ = s.store.ListAcknowledgements(ctx, name, "", true) }()
+	go func() { defer wg.Done(); comments, _ = s.store.ListComments(ctx, name, "") }()
+	go func() {
+		defer wg.Done()
+		history, _ = s.store.ListStateHistory(ctx, store.HistoryFilter{HostName: name, Limit: 30})
+	}()
+	go func() { defer wg.Done(); metrics, _ = s.store.ListPerfdataMetrics(ctx, name, "") }()
+	wg.Wait()
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host":             host,
 		"services":         nonNilSlice(services),
@@ -108,11 +127,27 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	downtimes, _ := s.store.ListDowntimes(r.Context(), hostName, desc, false)
-	acks, _ := s.store.ListAcknowledgements(r.Context(), hostName, desc, true)
-	comments, _ := s.store.ListComments(r.Context(), hostName, desc)
-	history, _ := s.store.ListStateHistory(r.Context(), store.HistoryFilter{HostName: hostName, ServiceDesc: desc, Limit: 30})
-	metrics, _ := s.store.ListPerfdataMetrics(r.Context(), hostName, desc)
+	// Fan out the 5 independent service detail sub-queries concurrently.
+	ctx := r.Context()
+	var (
+		downtimes []domain.Downtime
+		acks      []domain.Acknowledgement
+		comments  []domain.Comment
+		history   []domain.StateHistoryEntry
+		metrics   []string
+		wg        sync.WaitGroup
+	)
+	wg.Add(5)
+	go func() { defer wg.Done(); downtimes, _ = s.store.ListDowntimes(ctx, hostName, desc, false) }()
+	go func() { defer wg.Done(); acks, _ = s.store.ListAcknowledgements(ctx, hostName, desc, true) }()
+	go func() { defer wg.Done(); comments, _ = s.store.ListComments(ctx, hostName, desc) }()
+	go func() {
+		defer wg.Done()
+		history, _ = s.store.ListStateHistory(ctx, store.HistoryFilter{HostName: hostName, ServiceDesc: desc, Limit: 30})
+	}()
+	go func() { defer wg.Done(); metrics, _ = s.store.ListPerfdataMetrics(ctx, hostName, desc) }()
+	wg.Wait()
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":          svc,
 		"downtimes":        nonNilSlice(downtimes),
@@ -141,12 +176,18 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "host parameter required")
 		return
 	}
+	var (
+		metrics     []string
+		haveMetrics bool
+	)
 	if metric == "" {
-		metrics, err := s.store.ListPerfdataMetrics(r.Context(), host, svc)
+		var err error
+		metrics, err = s.store.ListPerfdataMetrics(r.Context(), host, svc)
 		if err != nil {
 			writeProblem(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		haveMetrics = true
 		if len(metrics) == 0 {
 			writeJSON(w, http.StatusOK, map[string]any{"metrics": []string{}, "points": []any{}})
 			return
@@ -181,7 +222,9 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	metrics, _ := s.store.ListPerfdataMetrics(r.Context(), host, svc)
+	if !haveMetrics {
+		metrics, _ = s.store.ListPerfdataMetrics(r.Context(), host, svc)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"metric":  metric,
 		"metrics": nonNilSlice(metrics),
@@ -193,6 +236,9 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
 	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
 	filter := store.HistoryFilter{
 		HostName:    q.Get("host"),
 		ServiceDesc: q.Get("service"),

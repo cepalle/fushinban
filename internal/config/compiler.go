@@ -3,10 +3,13 @@
 package config
 
 import (
+	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -161,11 +164,16 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	triggers := sortedTriggers(c.Triggers)
 	discRules := append([]domain.DiscoveryRule(nil), c.DiscoveryRules...)
 
+	planPtrs := make(map[string]*domain.RealmConfigSlice, len(allSchedulers))
+	estHostsPerSched := (len(c.Hosts) / len(allSchedulers)) + 1
+	estSvcsPerSched := (len(c.Services) / len(allSchedulers)) + 1
 	for _, s := range allSchedulers {
-		plan[s.Name] = domain.RealmConfigSlice{
+		planPtrs[s.Name] = &domain.RealmConfigSlice{
 			Realm:             s.Realm,
 			SchedulerName:     s.Name,
 			ConfigHash:        c.Hash,
+			Hosts:             make([]domain.Host, 0, estHostsPerSched),
+			Services:          make([]domain.Service, 0, estSvcsPerSched),
 			Commands:          commands,
 			Contacts:          contacts,
 			ContactGroups:     cgroups,
@@ -183,6 +191,47 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 		}
 	}
 
+	// Precompute realm -> scheduler pool in O(R * M) with deterministic parent realm order.
+	realmPool := make(map[string][]domain.SatelliteConfig, len(c.Realms)+2)
+	realmNames := make([]string, 0, len(c.Realms))
+	for rn := range c.Realms {
+		realmNames = append(realmNames, rn)
+	}
+	sort.Strings(realmNames)
+	resolvePool := func(realm string) []domain.SatelliteConfig {
+		if p, ok := realmPool[realm]; ok {
+			return p
+		}
+		var p []domain.SatelliteConfig
+		if direct := byRealm[realm]; len(direct) > 0 {
+			p = direct
+		} else {
+			for _, parentName := range realmNames {
+				r := c.Realms[parentName]
+				for _, m := range r.RealmMembers {
+					if m == realm {
+						if parentPool := byRealm[parentName]; len(parentPool) > 0 {
+							p = parentPool
+							break
+						}
+					}
+				}
+				if len(p) > 0 {
+					break
+				}
+			}
+		}
+		if len(p) == 0 {
+			if defPool := byRealm[c.DefaultRealm]; len(defPool) > 0 {
+				p = defPool
+			} else {
+				p = allSchedulers
+			}
+		}
+		realmPool[realm] = p
+		return p
+	}
+
 	hostOwner := make(map[string]string, len(c.Hosts))
 	hostNames := make([]string, 0, len(c.Hosts))
 	for name := range c.Hosts {
@@ -190,129 +239,107 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	}
 	sort.Strings(hostNames)
 
-	counters := make(map[string]int)
+	counters := make(map[string]int, len(c.Realms)+1)
 	for _, name := range hostNames {
 		h := c.Hosts[name]
-		pool := selectSchedulersForRealm(h.Realm, byRealm, c.Realms, c.DefaultRealm, allSchedulers)
+		pool := resolvePool(h.Realm)
 		idx := counters[h.Realm] % len(pool)
 		counters[h.Realm]++
 		owner := pool[idx].Name
 		hostOwner[name] = owner
-		slice := plan[owner]
-		slice.Hosts = append(slice.Hosts, h)
-		plan[owner] = slice
+		sl := planPtrs[owner]
+		sl.Hosts = append(sl.Hosts, h)
 	}
 
 	svcKeys := make([]domain.ServiceKey, 0, len(c.Services))
 	for k := range c.Services {
 		svcKeys = append(svcKeys, k)
 	}
-	sort.Slice(svcKeys, func(i, j int) bool { return svcKeys[i].Key() < svcKeys[j].Key() })
+	slices.SortFunc(svcKeys, compareServiceKeys)
 
+	fallbackOwner := allSchedulers[0].Name
 	for _, k := range svcKeys {
 		svc := c.Services[k]
 		owner := hostOwner[svc.HostName]
 		if owner == "" {
-			owner = allSchedulers[0].Name
+			owner = fallbackOwner
 		}
-		slice := plan[owner]
-		slice.Services = append(slice.Services, svc)
-		plan[owner] = slice
+		sl := planPtrs[owner]
+		sl.Services = append(sl.Services, svc)
 	}
 
-	// Copy dependencies and escalations relevant to each scheduler slice.
-	for owner, slice := range plan {
-		localHosts := make(map[string]bool, len(slice.Hosts))
-		for _, h := range slice.Hosts {
-			localHosts[h.Name] = true
+	// Route dependencies and escalations in a single O(D + E) pass using hostOwner.
+	for _, hd := range c.HostDeps {
+		o1 := hostOwner[hd.HostName]
+		o2 := hostOwner[hd.DependentHostName]
+		if o1 != "" {
+			planPtrs[o1].HostDependencies = append(planPtrs[o1].HostDependencies, hd)
 		}
-		for _, hd := range c.HostDeps {
-			if localHosts[hd.HostName] || localHosts[hd.DependentHostName] {
-				slice.HostDependencies = append(slice.HostDependencies, hd)
-			}
+		if o2 != "" && o2 != o1 {
+			planPtrs[o2].HostDependencies = append(planPtrs[o2].HostDependencies, hd)
 		}
-		for _, sd := range c.ServiceDeps {
-			if localHosts[sd.HostName] || localHosts[sd.DependentHostName] {
-				slice.ServiceDependencies = append(slice.ServiceDependencies, sd)
-			}
+	}
+	for _, sd := range c.ServiceDeps {
+		o1 := hostOwner[sd.HostName]
+		o2 := hostOwner[sd.DependentHostName]
+		if o1 != "" {
+			planPtrs[o1].ServiceDependencies = append(planPtrs[o1].ServiceDependencies, sd)
 		}
-		for _, he := range c.HostEscs {
-			if localHosts[he.HostName] {
-				slice.HostEscalations = append(slice.HostEscalations, he)
-			}
+		if o2 != "" && o2 != o1 {
+			planPtrs[o2].ServiceDependencies = append(planPtrs[o2].ServiceDependencies, sd)
 		}
-		for _, se := range c.ServiceEscs {
-			if localHosts[se.HostName] {
-				slice.ServiceEscalations = append(slice.ServiceEscalations, se)
-			}
+	}
+	for _, he := range c.HostEscs {
+		if o := hostOwner[he.HostName]; o != "" {
+			planPtrs[o].HostEscalations = append(planPtrs[o].HostEscalations, he)
 		}
-		plan[owner] = slice
+	}
+	for _, se := range c.ServiceEscs {
+		if o := hostOwner[se.HostName]; o != "" {
+			planPtrs[o].ServiceEscalations = append(planPtrs[o].ServiceEscalations, se)
+		}
+	}
+
+	for owner, sl := range planPtrs {
+		plan[owner] = *sl
 	}
 
 	return plan
 }
 
-func selectSchedulersForRealm(
-	realm string,
-	byRealm map[string][]domain.SatelliteConfig,
-	realms map[string]domain.Realm,
-	defaultRealm string,
-	fallback []domain.SatelliteConfig,
-) []domain.SatelliteConfig {
-	if pool := byRealm[realm]; len(pool) > 0 {
-		return pool
+func compareServiceKeys(a, b domain.ServiceKey) int {
+	if c := cmp.Compare(a.HostName, b.HostName); c != 0 {
+		return c
 	}
-	// Check parent realm containing this realm as a member.
-	for parentName, r := range realms {
-		for _, m := range r.RealmMembers {
-			if m == realm {
-				if pool := byRealm[parentName]; len(pool) > 0 {
-					return pool
-				}
-			}
-		}
-	}
-	if pool := byRealm[defaultRealm]; len(pool) > 0 {
-		return pool
-	}
-	return fallback
+	return cmp.Compare(a.Description, b.Description)
 }
 
+// computeConfigHash streams canonical config objects directly into SHA-256
+// using a fixed 32 KiB buffer (O(1) memory instead of a ~500 MB json.Marshal blob).
 func computeConfigHash(c *CompiledConfig) string {
-	type canonical struct {
-		Hosts            []domain.Host
-		Services         []domain.Service
-		Commands         []domain.Command
-		Contacts         []domain.Contact
-		NotificationWays []domain.NotificationWay
-		TimePeriods      []domain.TimePeriod
-		Realms           []domain.Realm
-		CheckMods        []domain.CheckModulation
-		ResultMods       []domain.ResultModulation
-		BIMods           []domain.BusinessImpactModulation
-		MacroMods        []domain.MacroModulation
-		Triggers         []domain.Trigger
-		DiscoveryRules   []domain.DiscoveryRule
-		UserMacros       map[string]string
-	}
+	h := sha256.New()
+	bw := bufio.NewWriterSize(h, 32*1024)
+	enc := json.NewEncoder(bw)
+	enc.SetEscapeHTML(false)
+
 	hNames := make([]string, 0, len(c.Hosts))
 	for k := range c.Hosts {
 		hNames = append(hNames, k)
 	}
 	sort.Strings(hNames)
-	hosts := make([]domain.Host, len(hNames))
-	for i, k := range hNames {
-		hosts[i] = c.Hosts[k]
+	_, _ = bw.WriteString("H\n")
+	for _, k := range hNames {
+		_ = enc.Encode(c.Hosts[k])
 	}
 
 	sKeys := make([]domain.ServiceKey, 0, len(c.Services))
 	for k := range c.Services {
 		sKeys = append(sKeys, k)
 	}
-	sort.Slice(sKeys, func(i, j int) bool { return sKeys[i].Key() < sKeys[j].Key() })
-	svcs := make([]domain.Service, len(sKeys))
-	for i, k := range sKeys {
-		svcs[i] = c.Services[k]
+	slices.SortFunc(sKeys, compareServiceKeys)
+	_, _ = bw.WriteString("S\n")
+	for _, k := range sKeys {
+		_ = enc.Encode(c.Services[k])
 	}
 
 	rNames := make([]string, 0, len(c.Realms))
@@ -320,29 +347,27 @@ func computeConfigHash(c *CompiledConfig) string {
 		rNames = append(rNames, k)
 	}
 	sort.Strings(rNames)
-	realms := make([]domain.Realm, len(rNames))
-	for i, k := range rNames {
-		realms[i] = c.Realms[k]
+	_, _ = bw.WriteString("R\n")
+	for _, k := range rNames {
+		_ = enc.Encode(c.Realms[k])
 	}
 
-	payload, _ := json.Marshal(canonical{
-		Hosts:            hosts,
-		Services:         svcs,
-		Commands:         sortedCommands(c.Commands),
-		Contacts:         sortedContacts(c.Contacts),
-		NotificationWays: sortedNotificationWays(c.NotificationWays),
-		TimePeriods:      sortedTimePeriods(c.TimePeriod),
-		Realms:           realms,
-		CheckMods:        sortedCheckMods(c.CheckMods),
-		ResultMods:       sortedResultMods(c.ResultMods),
-		BIMods:           sortedBIMods(c.BIMods),
-		MacroMods:        sortedMacroMods(c.MacroMods),
-		Triggers:         sortedTriggers(c.Triggers),
-		DiscoveryRules:   c.DiscoveryRules,
-		UserMacros:       c.UserMacros,
-	})
-	sum := sha256.Sum256(payload)
-	return hex.EncodeToString(sum[:])[:16]
+	_, _ = bw.WriteString("M\n")
+	_ = enc.Encode(sortedCommands(c.Commands))
+	_ = enc.Encode(sortedContacts(c.Contacts))
+	_ = enc.Encode(sortedNotificationWays(c.NotificationWays))
+	_ = enc.Encode(sortedTimePeriods(c.TimePeriod))
+	_ = enc.Encode(sortedCheckMods(c.CheckMods))
+	_ = enc.Encode(sortedResultMods(c.ResultMods))
+	_ = enc.Encode(sortedBIMods(c.BIMods))
+	_ = enc.Encode(sortedMacroMods(c.MacroMods))
+	_ = enc.Encode(sortedTriggers(c.Triggers))
+	_ = enc.Encode(c.DiscoveryRules)
+	_ = enc.Encode(c.UserMacros)
+
+	_ = bw.Flush()
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum)[:16]
 }
 
 func sortedCommands(m map[string]domain.Command) []domain.Command {

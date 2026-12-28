@@ -182,29 +182,27 @@ func NewEvaluator(periods []domain.TimePeriod) *Evaluator {
 	return &Evaluator{periods: m}
 }
 
-// IsActive reports whether periodName covers timestamp t.
-// An empty periodName defaults to active (matches Nagios/Shinken semantics).
+// IsActive reports whether periodName covers timestamp t using a zero-alloc
+// stack cycle guard instead of allocating a visited map on every check.
 func (e *Evaluator) IsActive(periodName string, t time.Time) bool {
-	if periodName == "" {
+	if periodName == "" || e == nil {
 		return true
 	}
-	if e == nil {
-		return true
-	}
-	visited := make(map[string]bool)
-	return e.isActive(periodName, t, visited)
+	var stackBuf [8]string
+	return e.isActive(periodName, t, stackBuf[:0])
 }
 
-func (e *Evaluator) isActive(periodName string, t time.Time, visited map[string]bool) bool {
-	if visited[periodName] {
-		return false
+func (e *Evaluator) isActive(periodName string, t time.Time, visited []string) bool {
+	for _, v := range visited {
+		if v == periodName {
+			return false
+		}
 	}
 	tp, ok := e.periods[periodName]
 	if !ok {
 		return true
 	}
-	visited[periodName] = true
-	defer delete(visited, periodName)
+	visited = append(visited, periodName)
 
 	// Excluded timeperiods take precedence.
 	for _, ex := range tp.Exclude {
@@ -214,31 +212,35 @@ func (e *Evaluator) isActive(periodName string, t time.Time, visited map[string]
 	}
 
 	minOfDay := t.Hour()*60 + t.Minute()
-
-	// Date exceptions override weekday definitions when matching the calendar date
-	// (most specific kind first: exact_date > month_day > nth_weekday).
-	for _, kind := range []string{"exact_date", "month_day", "nth_weekday"} {
-		matched := false
-		for _, exc := range tp.Exceptions {
-			if exc.Kind != kind || !matchesException(exc, t) {
-				continue
-			}
-			matched = true
-			if inRanges(minOfDay, exc.Ranges) {
-				return true
-			}
-		}
-		if matched {
-			return false
-		}
-	}
-
-	ranges := tp.Weekdays[t.Weekday()]
+	ranges := dayRangesFor(tp, t)
 	return inRanges(minOfDay, ranges)
 }
 
+func dayRangesFor(tp domain.TimePeriod, t time.Time) []domain.TimeRange {
+	if len(tp.Exceptions) > 0 {
+		// Date exceptions override weekday definitions when matching the calendar date
+		// (most specific kind first: exact_date > month_day > nth_weekday).
+		for _, kind := range [3]string{"exact_date", "month_day", "nth_weekday"} {
+			var matched []domain.TimeRange
+			found := false
+			for _, exc := range tp.Exceptions {
+				if exc.Kind != kind || !matchesException(exc, t) {
+					continue
+				}
+				found = true
+				matched = append(matched, exc.Ranges...)
+			}
+			if found {
+				return matched
+			}
+		}
+	}
+	return tp.Weekdays[t.Weekday()]
+}
+
 // NextValidTime returns the earliest minute >= after where periodName is active,
-// searching up to 366 days ahead.
+// searching up to 366 days ahead by jumping directly across inactive time ranges
+// and full inactive days (O(days_skipped) instead of up to 527,040 minute iterations).
 func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time, bool) {
 	t := after.Truncate(time.Minute)
 	if t.Before(after) {
@@ -247,11 +249,50 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 	if e.IsActive(periodName, t) {
 		return t, true
 	}
+	tp, ok := e.periods[periodName]
+	if !ok {
+		return t, true
+	}
 	limit := t.Add(366 * 24 * time.Hour)
-	for cur := t.Add(time.Minute); cur.Before(limit); cur = cur.Add(time.Minute) {
+	cur := t.Add(time.Minute)
+	for cur.Before(limit) {
+		ranges := dayRangesFor(tp, cur)
+		minOfDay := cur.Hour()*60 + cur.Minute()
+
+		// Find the earliest minute >= minOfDay covered by today's ranges.
+		bestStart := 24 * 60
+		for _, r := range ranges {
+			if r.EndMin <= minOfDay {
+				continue
+			}
+			cand := r.StartMin
+			if cand < minOfDay {
+				cand = minOfDay
+			}
+			if cand < bestStart {
+				bestStart = cand
+			}
+		}
+
+		if bestStart >= 24*60 {
+			// No active ranges remain today; jump directly to 00:00 of the next day.
+			cur = time.Date(cur.Year(), cur.Month(), cur.Day()+1, 0, 0, 0, 0, cur.Location())
+			continue
+		}
+
+		if bestStart > minOfDay {
+			cur = cur.Add(time.Duration(bestStart-minOfDay) * time.Minute)
+			if !cur.Before(limit) {
+				break
+			}
+		}
+
 		if e.IsActive(periodName, cur) {
 			return cur, true
 		}
+
+		// cur is within a range of tp but blocked by an excluded period; step forward.
+		cur = cur.Add(time.Minute)
 	}
 	return time.Time{}, false
 }

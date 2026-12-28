@@ -7,11 +7,95 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 )
+
+// CompiledTrigger holds a pre-parsed Condition AST (including compiled regexes)
+// and pre-parsed action payload so hot-path Evaluate runs in O(AST_nodes) with zero
+// re-lexing or regexp.Compile calls.
+type CompiledTrigger struct {
+	Name           string
+	Enabled        bool
+	Condition      Condition
+	Action         string
+	ExitCode       int
+	ExitCodeValid  bool
+	OutputTemplate string
+	HasOutputVar   bool
+	AddMetrics     []domain.PerfMetric
+	BusinessImpact domain.BusinessImpact
+	BIValid        bool
+}
+
+type triggerCacheKey struct {
+	name      string
+	condition string
+	action    string
+	target    string
+	value     string
+	enabled   bool
+}
+
+var compiledTriggerCache sync.Map // map[triggerCacheKey]*CompiledTrigger
+
+// Compile pre-parses a declarative Trigger into a reusable CompiledTrigger.
+func Compile(t domain.Trigger) (*CompiledTrigger, error) {
+	cond, err := ParseCondition(t.Condition)
+	if err != nil {
+		return nil, fmt.Errorf("invalid condition %q: %w", t.Condition, err)
+	}
+	ct := &CompiledTrigger{
+		Name:      t.Name,
+		Enabled:   t.Enabled,
+		Condition: cond,
+		Action:    strings.ToLower(strings.TrimSpace(t.Action)),
+	}
+	switch ct.Action {
+	case ActionSetExitCode:
+		if code, err := strconv.Atoi(strings.TrimSpace(t.Value)); err == nil && code >= 0 && code <= 3 {
+			ct.ExitCode = code
+			ct.ExitCodeValid = true
+		}
+	case ActionSetOutput:
+		ct.OutputTemplate = t.Value
+		ct.HasOutputVar = strings.Contains(t.Value, "$OUTPUT$")
+	case ActionAddMetric:
+		if metrics, err := parseTriggerMetrics(t.Target, t.Value); err == nil {
+			ct.AddMetrics = metrics
+		}
+	case ActionSetBusinessImpact:
+		if bi, err := strconv.Atoi(strings.TrimSpace(t.Value)); err == nil &&
+			bi >= int(domain.ImpactMinimal) && bi <= int(domain.ImpactCritical) {
+			ct.BusinessImpact = domain.BusinessImpact(bi)
+			ct.BIValid = true
+		}
+	}
+	return ct, nil
+}
+
+func getCompiledTrigger(t domain.Trigger) *CompiledTrigger {
+	key := triggerCacheKey{
+		name:      t.Name,
+		condition: t.Condition,
+		action:    t.Action,
+		target:    t.Target,
+		value:     t.Value,
+		enabled:   t.Enabled,
+	}
+	if cached, ok := compiledTriggerCache.Load(key); ok {
+		return cached.(*CompiledTrigger)
+	}
+	ct, err := Compile(t)
+	if err != nil {
+		return nil
+	}
+	compiledTriggerCache.Store(key, ct)
+	return ct
+}
 
 // Supported safe declarative trigger actions.
 const (
@@ -92,12 +176,11 @@ type Condition interface {
 	String() string
 }
 
-// Evaluate runs all enabled triggers in order against input and returns a new
-// EvalOutput without mutating the caller's Perfdata slice.
+// Evaluate runs all enabled triggers in order against input using cached
+// precompiled ASTs/regexes and copy-on-write perfdata (zero perfdata cloning
+// unless an add_metric action fires).
 func Evaluate(triggers []domain.Trigger, input EvalInput) EvalOutput {
-	perfCopy := clonePerfMetrics(input.Perfdata)
 	cur := input
-	cur.Perfdata = perfCopy
 
 	upperState := strings.ToUpper(strings.TrimSpace(cur.State))
 	isHost := cur.ObjectType == domain.ObjectHost ||
@@ -111,49 +194,114 @@ func Evaluate(triggers []domain.Trigger, input EvalInput) EvalOutput {
 	out := EvalOutput{
 		ExitCode:       cur.ExitCode,
 		Output:         cur.Output,
-		Perfdata:       perfCopy,
+		Perfdata:       input.Perfdata,
 		BusinessImpact: cur.BusinessImpact,
 	}
+	perfCloned := false
 
 	for _, t := range triggers {
 		if !t.Enabled {
 			continue
 		}
-		cond, err := ParseCondition(t.Condition)
-		if err != nil {
-			continue
-		}
-		if !cond.Eval(cur) {
+		ct := getCompiledTrigger(t)
+		if ct == nil || !ct.Condition.Eval(cur) {
 			continue
 		}
 
-		out.MatchedTriggers = append(out.MatchedTriggers, t.Name)
+		out.MatchedTriggers = append(out.MatchedTriggers, ct.Name)
 
-		switch strings.ToLower(strings.TrimSpace(t.Action)) {
+		switch ct.Action {
 		case ActionSetExitCode:
-			if code, err := strconv.Atoi(strings.TrimSpace(t.Value)); err == nil && code >= 0 && code <= 3 {
-				out.ExitCode = code
-				cur.ExitCode = code
-				cur.State = deriveStateName(isHost, code)
+			if ct.ExitCodeValid {
+				out.ExitCode = ct.ExitCode
+				cur.ExitCode = ct.ExitCode
+				cur.State = deriveStateName(isHost, ct.ExitCode)
 			}
 		case ActionSetOutput:
-			replaced := strings.ReplaceAll(t.Value, "$OUTPUT$", out.Output)
+			replaced := ct.OutputTemplate
+			if ct.HasOutputVar {
+				replaced = strings.ReplaceAll(ct.OutputTemplate, "$OUTPUT$", out.Output)
+			}
 			out.Output = replaced
 			cur.Output = replaced
 		case ActionAddMetric:
-			if metrics, err := parseTriggerMetrics(t.Target, t.Value); err == nil {
-				out.Perfdata = append(out.Perfdata, metrics...)
+			if len(ct.AddMetrics) > 0 {
+				if !perfCloned {
+					out.Perfdata = clonePerfMetrics(input.Perfdata)
+					perfCloned = true
+				}
+				out.Perfdata = append(out.Perfdata, clonePerfMetrics(ct.AddMetrics)...)
 				cur.Perfdata = out.Perfdata
 			}
 		case ActionSetBusinessImpact:
-			if bi, err := strconv.Atoi(strings.TrimSpace(t.Value)); err == nil &&
-				bi >= int(domain.ImpactMinimal) && bi <= int(domain.ImpactCritical) {
-				out.BusinessImpact = domain.BusinessImpact(bi)
-				cur.BusinessImpact = out.BusinessImpact
+			if ct.BIValid {
+				out.BusinessImpact = ct.BusinessImpact
+				cur.BusinessImpact = ct.BusinessImpact
 			}
 		}
 	}
 
+	return out
+}
+
+// EvaluateCompiled evaluates precompiled triggers directly without cache lookups.
+func EvaluateCompiled(triggers []*CompiledTrigger, input EvalInput) EvalOutput {
+	cur := input
+	upperState := strings.ToUpper(strings.TrimSpace(cur.State))
+	isHost := cur.ObjectType == domain.ObjectHost ||
+		upperState == "UP" || upperState == "DOWN" || upperState == "UNREACHABLE"
+	if upperState == "" {
+		cur.State = deriveStateName(isHost, cur.ExitCode)
+	} else {
+		cur.State = upperState
+	}
+
+	out := EvalOutput{
+		ExitCode:       cur.ExitCode,
+		Output:         cur.Output,
+		Perfdata:       input.Perfdata,
+		BusinessImpact: cur.BusinessImpact,
+	}
+	perfCloned := false
+
+	for _, ct := range triggers {
+		if ct == nil || !ct.Enabled || ct.Condition == nil {
+			continue
+		}
+		if !ct.Condition.Eval(cur) {
+			continue
+		}
+		out.MatchedTriggers = append(out.MatchedTriggers, ct.Name)
+		switch ct.Action {
+		case ActionSetExitCode:
+			if ct.ExitCodeValid {
+				out.ExitCode = ct.ExitCode
+				cur.ExitCode = ct.ExitCode
+				cur.State = deriveStateName(isHost, ct.ExitCode)
+			}
+		case ActionSetOutput:
+			replaced := ct.OutputTemplate
+			if ct.HasOutputVar {
+				replaced = strings.ReplaceAll(ct.OutputTemplate, "$OUTPUT$", out.Output)
+			}
+			out.Output = replaced
+			cur.Output = replaced
+		case ActionAddMetric:
+			if len(ct.AddMetrics) > 0 {
+				if !perfCloned {
+					out.Perfdata = clonePerfMetrics(input.Perfdata)
+					perfCloned = true
+				}
+				out.Perfdata = append(out.Perfdata, clonePerfMetrics(ct.AddMetrics)...)
+				cur.Perfdata = out.Perfdata
+			}
+		case ActionSetBusinessImpact:
+			if ct.BIValid {
+				out.BusinessImpact = ct.BusinessImpact
+				cur.BusinessImpact = ct.BusinessImpact
+			}
+		}
+	}
 	return out
 }
 

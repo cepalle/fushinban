@@ -81,9 +81,17 @@ func TestNSCA_EncryptionNone_HostAndService(t *testing.T) {
 		t.Fatalf("Send service check: %v", err)
 	}
 
-	for _, want := range []Packet{hostPkt, svcPkt} {
+	expected := map[string]Packet{
+		hostPkt.HostName: hostPkt,
+		svcPkt.HostName:  svcPkt,
+	}
+	for range 2 {
 		select {
 		case got := <-received:
+			want, ok := expected[got.HostName]
+			if !ok {
+				t.Fatalf("unexpected packet: %+v", got)
+			}
 			if got.HostName != want.HostName || got.ServiceDesc != want.ServiceDesc ||
 				got.ReturnCode != want.ReturnCode || got.PluginOutput != want.PluginOutput {
 				t.Fatalf("packet mismatch:\n got: %+v\nwant: %+v", got, want)
@@ -91,8 +99,9 @@ func TestNSCA_EncryptionNone_HostAndService(t *testing.T) {
 			if got.Timestamp.IsZero() {
 				t.Fatalf("expected non-zero server timestamp on %+v", got)
 			}
+			delete(expected, got.HostName)
 		case <-time.After(3 * time.Second):
-			t.Fatalf("timed out waiting for packet %+v", want)
+			t.Fatalf("timed out waiting for remaining packets: %+v", expected)
 		}
 	}
 

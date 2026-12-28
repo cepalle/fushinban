@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -218,16 +219,25 @@ func optsOrConfigSatellites(override, fromCfg []domain.SatelliteConfig) []domain
 	return fromCfg
 }
 
-func (d *Daemon) rebuildEdgesLocked(compiled *config.CompiledConfig) {
+func computeEdges(compiled *config.CompiledConfig) []graph.Edge {
 	hosts := make([]domain.Host, 0, len(compiled.Hosts))
-	for _, h := range compiled.Hosts {
+	hostNames := make([]string, 0, len(compiled.Hosts))
+	for name, h := range compiled.Hosts {
 		hosts = append(hosts, h)
+		hostNames = append(hostNames, name)
 	}
 	svcs := make([]domain.Service, 0, len(compiled.Services))
-	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID)
-	staticLookup := staticBPLookup{cfg: compiled}
-	for k, s := range compiled.Services {
+	servicesByHost := make(map[string][]string, len(compiled.Hosts))
+	for _, s := range compiled.Services {
 		svcs = append(svcs, s)
+		servicesByHost[s.HostName] = append(servicesByHost[s.HostName], s.Description)
+	}
+	staticLookup := staticBPLookup{
+		hosts:          hostNames,
+		servicesByHost: servicesByHost,
+	}
+	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID)
+	for k, s := range compiled.Services {
 		if s.BPRule != "" {
 			if ast, err := bprule.Parse(s.BPRule); err == nil {
 				bpDeps[k] = bprule.ExtractDependencies(ast, staticLookup)
@@ -235,28 +245,23 @@ func (d *Daemon) rebuildEdgesLocked(compiled *config.CompiledConfig) {
 		}
 	}
 	g := graph.New(hosts, svcs, compiled.HostDeps, compiled.ServiceDeps, bpDeps)
-	d.edges = g.Edges()
+	return g.Edges()
 }
 
-type staticBPLookup struct{ cfg *config.CompiledConfig }
+func (d *Daemon) rebuildEdgesLocked(compiled *config.CompiledConfig) {
+	d.edges = computeEdges(compiled)
+}
 
-func (l staticBPLookup) Hosts() []string {
-	out := make([]string, 0, len(l.cfg.Hosts))
-	for h := range l.cfg.Hosts {
-		out = append(out, h)
-	}
-	return out
+type staticBPLookup struct {
+	hosts          []string
+	servicesByHost map[string][]string
 }
-func (l staticBPLookup) Services(host string) []string {
-	var out []string
-	for k := range l.cfg.Services {
-		if k.HostName == host {
-			out = append(out, k.Description)
-		}
-	}
-	return out
+
+func (l staticBPLookup) Hosts() []string               { return l.hosts }
+func (l staticBPLookup) Services(host string) []string { return l.servicesByHost[host] }
+func (l staticBPLookup) HostState(string) (domain.HostState, bool) {
+	return domain.HostPending, true
 }
-func (l staticBPLookup) HostState(string) (domain.HostState, bool) { return domain.HostPending, true }
 func (l staticBPLookup) ServiceState(string, string) (domain.ServiceState, bool) {
 	return domain.ServicePending, true
 }
@@ -351,18 +356,30 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		}
 	}
 
-	d.mu.RLock()
-	list := make([]*satState, 0, len(d.satellites))
-	for _, s := range d.satellites {
-		list = append(list, s)
+	// Snapshot immutable ping targets under RLock to prevent data races with concurrent Reload.
+	type pingTarget struct {
+		name      string
+		url       string
+		isArbiter bool
 	}
-	peerArbs := make([]*satState, 0, len(d.arbiters))
+	d.mu.RLock()
+	targets := make([]pingTarget, 0, len(d.satellites)+len(d.arbiters))
+	for _, s := range d.satellites {
+		targets = append(targets, pingTarget{
+			name: s.cfg.Name,
+			url:  rpc.FormatBaseURLWithScheme(scheme, s.cfg.Address, s.cfg.Port),
+		})
+	}
 	for _, a := range d.arbiters {
 		url := rpc.FormatBaseURLWithScheme(scheme, a.cfg.Address, a.cfg.Port)
 		if d.opts.Spare && d.opts.PeerArbiterURL != "" && url == d.opts.PeerArbiterURL {
 			continue
 		}
-		peerArbs = append(peerArbs, a)
+		targets = append(targets, pingTarget{
+			name:      a.cfg.Name,
+			url:       url,
+			isArbiter: true,
+		})
 	}
 	d.mu.RUnlock()
 
@@ -372,23 +389,14 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		resp      rpc.PingResponse
 		err       error
 	}
-	outcomes := make([]pingOutcome, len(list)+len(peerArbs))
+	outcomes := make([]pingOutcome, len(targets))
 	g, gCtx := errgroup.WithContext(ctx)
-	for i, sat := range list {
-		i, sat := i, sat
+	g.SetLimit(32)
+	for i, tgt := range targets {
+		idx, t := i, tgt
 		g.Go(func() error {
-			url := rpc.FormatBaseURLWithScheme(scheme, sat.cfg.Address, sat.cfg.Port)
-			resp, err := d.client.Ping(gCtx, url)
-			outcomes[i] = pingOutcome{name: sat.cfg.Name, resp: resp, err: err}
-			return nil
-		})
-	}
-	for j, arb := range peerArbs {
-		idx, arb := len(list)+j, arb
-		g.Go(func() error {
-			url := rpc.FormatBaseURLWithScheme(scheme, arb.cfg.Address, arb.cfg.Port)
-			resp, err := d.client.Ping(gCtx, url)
-			outcomes[idx] = pingOutcome{name: arb.cfg.Name, isArbiter: true, resp: resp, err: err}
+			resp, err := d.client.Ping(gCtx, t.url)
+			outcomes[idx] = pingOutcome{name: t.name, isArbiter: t.isArbiter, resp: resp, err: err}
 			return nil
 		})
 	}
@@ -477,7 +485,8 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	}
 
 	cfg := d.cfg
-	needPush := d.lastDisHash != cfg.Hash
+	fullDispatch := d.lastDisHash != cfg.Hash
+	needPush := fullDispatch
 	if !needPush {
 		for _, sat := range d.satellites {
 			if sat.healthy && (!sat.pushed || (sat.configHash != cfg.Hash)) {
@@ -487,11 +496,12 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		}
 	}
 
-	var pushes []struct {
+	type pushJob struct {
 		name string
 		url  string
 		req  rpc.PushConfigRequest
 	}
+	var pushes []pushJob
 	if needPush {
 		activeScheds := d.activeSatellitesByRoleLocked(domain.RoleScheduler)
 		plan := cfg.BuildDispatchPlan(activeScheds)
@@ -513,6 +523,10 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 			if !sat.healthy {
 				continue
 			}
+			// When cluster config hash and failover state are unchanged, push ONLY to dirty/restarted satellites.
+			if !fullDispatch && sat.pushed && sat.configHash == cfg.Hash {
+				continue
+			}
 			req := rpc.PushConfigRequest{
 				ConfigHash: cfg.Hash,
 				Active:     sat.active,
@@ -524,11 +538,11 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 					req.Slice = &sl
 				}
 			}
-			pushes = append(pushes, struct {
-				name string
-				url  string
-				req  rpc.PushConfigRequest
-			}{name: sat.cfg.Name, url: rpc.FormatBaseURLWithScheme(scheme, sat.cfg.Address, sat.cfg.Port), req: req})
+			pushes = append(pushes, pushJob{
+				name: sat.cfg.Name,
+				url:  rpc.FormatBaseURLWithScheme(scheme, sat.cfg.Address, sat.cfg.Port),
+				req:  req,
+			})
 		}
 	}
 	d.mu.Unlock()
@@ -536,27 +550,42 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	if len(pushes) == 0 {
 		return
 	}
-	allOK := true
-	for _, p := range pushes {
-		if err := d.client.PushConfig(ctx, p.url, p.req); err != nil {
-			allOK = false
-			d.logger.Warn("push config failed", "satellite", p.name, "url", p.url, "err", err)
+
+	// Push configuration concurrently across satellites (bounded errgroup) with single lock update.
+	var anyFailed atomic.Bool
+	succeeded := make([]bool, len(pushes))
+	var pg errgroup.Group
+	pg.SetLimit(16)
+	for i, p := range pushes {
+		idx, job := i, p
+		pg.Go(func() error {
+			if err := d.client.PushConfig(ctx, job.url, job.req); err != nil {
+				anyFailed.Store(true)
+				d.logger.Warn("push config failed", "satellite", job.name, "url", job.url, "err", err)
+				return nil
+			}
+			succeeded[idx] = true
+			return nil
+		})
+	}
+	_ = pg.Wait()
+
+	d.mu.Lock()
+	for i, p := range pushes {
+		if !succeeded[i] {
 			continue
 		}
-		d.mu.Lock()
 		if sat, ok := d.satellites[p.name]; ok {
 			sat.pushed = true
 			sat.configHash = p.req.ConfigHash
 			sat.info.Active = p.req.Active
 			sat.info.ConfigHash = p.req.ConfigHash
 		}
-		d.mu.Unlock()
 	}
-	if allOK {
-		d.mu.Lock()
+	if !anyFailed.Load() {
 		d.lastDisHash = cfg.Hash
-		d.mu.Unlock()
 	}
+	d.mu.Unlock()
 }
 
 // applyFailoverLocked promotes healthy spare satellites when primary instances of
@@ -745,13 +774,15 @@ func (d *Daemon) Reload(ctx context.Context) (rpc.ReloadResponse, error) {
 	if err != nil {
 		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
 	}
+	// Compute dependency edges outside d.mu.Lock() so live pings/topology never stall during reload.
+	edges := computeEdges(compiled)
 	d.mu.Lock()
 	d.cfg = compiled
 	d.lastVal = val
 	d.loadedAt = d.clk.Now()
 	d.lastDisHash = ""
+	d.edges = edges
 	d.rebuildSatellitesLocked(compiled)
-	d.rebuildEdgesLocked(compiled)
 	for _, sat := range d.satellites {
 		sat.pushed = false
 	}
@@ -869,7 +900,12 @@ func (d *Daemon) ConfigObjects() map[string]any {
 	for _, s := range d.cfg.Services {
 		services = append(services, s)
 	}
-	sort.Slice(services, func(i, j int) bool { return services[i].Key().Key() < services[j].Key().Key() })
+	sort.Slice(services, func(i, j int) bool {
+		if services[i].HostName != services[j].HostName {
+			return services[i].HostName < services[j].HostName
+		}
+		return services[i].Description < services[j].Description
+	})
 
 	commands := make([]domain.Command, 0, len(d.cfg.Commands))
 	for _, c := range d.cfg.Commands {
@@ -1345,15 +1381,28 @@ func (d *Daemon) DiscoveryRules() []domain.DiscoveryRule {
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
-	topo := d.Topology()
-	info := topo.Daemons[0]
-	for _, dm := range topo.Daemons {
-		if dm.Role == domain.RoleArbiter && dm.Name == d.opts.Name {
-			info = dm
-			break
-		}
+	d.mu.RLock()
+	info := domain.DaemonInfo{
+		Name:          d.opts.Name,
+		Role:          domain.RoleArbiter,
+		Realm:         "All",
+		Address:       d.opts.Address,
+		Port:          d.opts.Port,
+		Spare:         d.opts.Spare,
+		Active:        d.active,
+		Healthy:       true,
+		ConfigHash:    d.cfg.Hash,
+		Version:       d.opts.Version,
+		LastHeartbeat: d.clk.Now(),
+		StartedAt:     d.startedAt,
+		Stats: domain.DaemonStats{
+			HostCount:    len(d.cfg.Hosts),
+			ServiceCount: len(d.cfg.Services),
+		},
 	}
-	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{Info: info, ConfigHash: topo.ConfigHash, Stats: info.Stats})
+	cfgHash := d.cfg.Hash
+	d.mu.RUnlock()
+	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{Info: info, ConfigHash: cfgHash, Stats: info.Stats})
 }
 
 func (d *Daemon) handleTopology(w http.ResponseWriter, _ *http.Request) {

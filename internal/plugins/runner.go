@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -18,6 +19,30 @@ import (
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
+
+const maxExternalPluginOutputBytes = 256 << 10 // 256 KiB cap prevents OOM from runaway plugins
+
+// limitedBuffer caps captured stdout/stderr bytes while silently discarding excess
+// so runaway external scripts never OOM a Poller or block on full OS pipes.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (l *limitedBuffer) Bytes() []byte { return l.buf.Bytes() }
+func (l *limitedBuffer) Len() int      { return l.buf.Len() }
 
 // Runner executes check requests and produces Nagios/Shinken CheckResults.
 type Runner interface {
@@ -34,6 +59,7 @@ type HybridRunner struct {
 	allowedDir     string
 	allowExternal  bool
 	defaultTimeout time.Duration
+	pathCache      sync.Map // map[string]string (cmdName -> confined path)
 }
 
 // Option configures a HybridRunner.
@@ -135,20 +161,28 @@ func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) dom
 
 	execPath := cmdName
 	if r.allowedDir != "" {
-		confined, errConfine := confineToDir(r.allowedDir, cmdName)
-		if errConfine != nil {
-			res.ExitCode = 3
-			res.Output = fmt.Sprintf("UNKNOWN - %v", errConfine)
-			res.Error = res.Output
-			return res
+		if cached, ok := r.pathCache.Load(cmdName); ok {
+			execPath = cached.(string)
+		} else {
+			confined, errConfine := confineToDir(r.allowedDir, cmdName)
+			if errConfine != nil {
+				res.ExitCode = 3
+				res.Output = fmt.Sprintf("UNKNOWN - %v", errConfine)
+				res.Error = res.Output
+				return res
+			}
+			r.pathCache.Store(cmdName, confined)
+			execPath = confined
 		}
-		execPath = confined
 	}
 
 	cmd := buildExternalCommand(checkCtx, execPath, args)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// WaitDelay prevents orphaned grandchildren holding stdout/stderr FDs from wedging workers past timeout.
+	cmd.WaitDelay = 2 * time.Second
+	stdout := &limitedBuffer{max: maxExternalPluginOutputBytes}
+	stderr := &limitedBuffer{max: maxExternalPluginOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	runErr := cmd.Run()
 	res.ExecutionTimeMs = float64(time.Since(start).Microseconds()) / 1000.0
 

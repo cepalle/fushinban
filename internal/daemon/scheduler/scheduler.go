@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,7 +32,7 @@ import (
 )
 
 const (
-	defaultMaxBroks      = 10000
+	defaultMaxBroks      = 65536
 	defaultLeaseTimeout  = 30 * time.Second
 	defaultStartupSpread = 3 * time.Second
 )
@@ -126,27 +127,41 @@ type Daemon struct {
 	macroMods        map[string]domain.MacroModulation
 	checkActiveMods  map[string][]string
 
-	hostCfg  map[string]domain.Host
-	svcCfg   map[domain.ServiceKey]domain.Service
-	hosts    map[string]*domain.HostStatus
-	svcs     map[domain.ServiceKey]*domain.ServiceStatus
-	bpASTs   map[domain.ServiceKey]bprule.Node
-	depGraph *graph.DependencyGraph
+	hostCfg      map[string]domain.Host
+	svcCfg       map[domain.ServiceKey]domain.Service
+	hosts        map[string]*domain.HostStatus
+	svcs         map[domain.ServiceKey]*domain.ServiceStatus
+	sortedHosts  []string
+	hostServices map[string][]string
+	bpASTs       map[domain.ServiceKey]bprule.Node
+	bpCompiled   map[domain.ServiceKey]*bprule.CompiledRule
+	bpByDep      map[bprule.NodeID][]domain.ServiceKey
+	depGraph     *graph.DependencyGraph
 
-	downtimes        map[string]domain.Downtime
-	contactDowntimes map[string]domain.ContactDowntime
-	acks             map[string]domain.Acknowledgement
-	comments         map[string]domain.Comment
+	downtimes         map[string]domain.Downtime
+	contactDowntimes  map[string]domain.ContactDowntime
+	acks              map[string]domain.Acknowledgement
+	comments          map[string]domain.Comment
+	hasActiveDowntime bool
 
-	heap        checkHeap
-	queuedKeys  map[string]*scheduledItem
-	inflight    map[string]inflightLease
-	actionQueue []domain.NotificationRequest
-	inflightAct map[string]inflightAction
+	heap              checkHeap
+	queuedKeys        map[string]*scheduledItem
+	inflight          map[string]inflightLease
+	inflightOrder     []string
+	inflightOrderHead int
+	actionBuf         []domain.NotificationRequest
+	actionHead        int
+	actionCount       int
+	inflightAct       map[string]inflightAction
+	inflightActOrder  []string
+	inflightActHead   int
 
 	brokSeq     uint64
-	broks       []domain.Brok
+	brokRing    []domain.Brok
+	brokHead    int
+	brokCount   int
 	brokBaseSeq uint64
+	reqSeq      atomic.Uint64
 	stats       domain.DaemonStats
 }
 
@@ -198,7 +213,10 @@ func New(opts Options) *Daemon {
 		svcCfg:           make(map[domain.ServiceKey]domain.Service),
 		hosts:            make(map[string]*domain.HostStatus),
 		svcs:             make(map[domain.ServiceKey]*domain.ServiceStatus),
+		hostServices:     make(map[string][]string),
 		bpASTs:           make(map[domain.ServiceKey]bprule.Node),
+		bpCompiled:       make(map[domain.ServiceKey]*bprule.CompiledRule),
+		bpByDep:          make(map[bprule.NodeID][]domain.ServiceKey),
 		downtimes:        make(map[string]domain.Downtime),
 		contactDowntimes: make(map[string]domain.ContactDowntime),
 		acks:             make(map[string]domain.Acknowledgement),
@@ -206,7 +224,51 @@ func New(opts Options) *Daemon {
 		queuedKeys:       make(map[string]*scheduledItem),
 		inflight:         make(map[string]inflightLease),
 		inflightAct:      make(map[string]inflightAction),
+		brokRing:         make([]domain.Brok, opts.MaxBroks),
 	}
+}
+
+func (d *Daemon) nextReqID(prefix string) string {
+	return prefix + strconv.FormatUint(d.reqSeq.Add(1), 10)
+}
+
+func (d *Daemon) pushActionLocked(act domain.NotificationRequest) {
+	if len(d.actionBuf) == 0 {
+		d.actionBuf = make([]domain.NotificationRequest, 64)
+	}
+	if d.actionCount == len(d.actionBuf) {
+		newBuf := make([]domain.NotificationRequest, len(d.actionBuf)*2)
+		n1 := copy(newBuf, d.actionBuf[d.actionHead:])
+		copy(newBuf[n1:], d.actionBuf[:d.actionHead])
+		d.actionBuf = newBuf
+		d.actionHead = 0
+	}
+	tail := (d.actionHead + d.actionCount) % len(d.actionBuf)
+	d.actionBuf[tail] = act
+	d.actionCount++
+}
+
+func (d *Daemon) popActionsLocked(max int) []domain.NotificationRequest {
+	if d.actionCount == 0 || max <= 0 {
+		return nil
+	}
+	n := max
+	if n > d.actionCount {
+		n = d.actionCount
+	}
+	out := make([]domain.NotificationRequest, n)
+	capBuf := len(d.actionBuf)
+	for i := range n {
+		idx := (d.actionHead + i) % capBuf
+		out[i] = d.actionBuf[idx]
+		d.actionBuf[idx] = domain.NotificationRequest{} // release references for GC
+	}
+	d.actionHead = (d.actionHead + n) % capBuf
+	d.actionCount -= n
+	if d.actionCount == 0 {
+		d.actionHead = 0
+	}
+	return out
 }
 
 // Handler returns the authenticated HTTP RPC handler for this Scheduler.
@@ -683,44 +745,56 @@ func applyRetainedServiceFields(dst, src *domain.ServiceStatus) {
 
 func (d *Daemon) rebuildGraphLocked() {
 	hosts := make([]domain.Host, 0, len(d.hostCfg))
-	for _, h := range d.hostCfg {
+	sortedHosts := make([]string, 0, len(d.hostCfg))
+	for name, h := range d.hostCfg {
 		hosts = append(hosts, h)
+		sortedHosts = append(sortedHosts, name)
 	}
+	sort.Strings(sortedHosts)
+	d.sortedHosts = sortedHosts
+
 	svcs := make([]domain.Service, 0, len(d.svcCfg))
+	hostServices := make(map[string][]string, len(d.hostCfg))
 	for _, s := range d.svcCfg {
 		svcs = append(svcs, s)
+		hostServices[s.HostName] = append(hostServices[s.HostName], s.Description)
 	}
+	for h := range hostServices {
+		sort.Strings(hostServices[h])
+	}
+	d.hostServices = hostServices
+
 	lookup := d.stateLookupLocked()
 	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(d.bpASTs))
+	bpCompiled := make(map[domain.ServiceKey]*bprule.CompiledRule, len(d.bpASTs))
+	bpByDep := make(map[bprule.NodeID][]domain.ServiceKey, len(d.bpASTs)*2)
+
 	for k, ast := range d.bpASTs {
-		bpDeps[k] = bprule.ExtractDependencies(ast, lookup)
+		compiled := bprule.Compile(ast, lookup)
+		bpCompiled[k] = compiled
+		bpDeps[k] = compiled.Dependencies
+		for _, dep := range compiled.Dependencies {
+			bpByDep[dep] = append(bpByDep[dep], k)
+		}
 	}
+	d.bpCompiled = bpCompiled
+	d.bpByDep = bpByDep
 	d.depGraph = graph.New(hosts, svcs, d.hostDeps, d.svcDeps, bpDeps)
 }
 
 type schedLookup struct {
-	hosts map[string]*domain.HostStatus
-	svcs  map[domain.ServiceKey]*domain.ServiceStatus
+	hosts        map[string]*domain.HostStatus
+	svcs         map[domain.ServiceKey]*domain.ServiceStatus
+	sortedHosts  []string
+	hostServices map[string][]string
 }
 
 func (l schedLookup) Hosts() []string {
-	out := make([]string, 0, len(l.hosts))
-	for name := range l.hosts {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
+	return l.sortedHosts
 }
 
 func (l schedLookup) Services(hostName string) []string {
-	var out []string
-	for k := range l.svcs {
-		if k.HostName == hostName {
-			out = append(out, k.Description)
-		}
-	}
-	sort.Strings(out)
-	return out
+	return l.hostServices[hostName]
 }
 
 func (l schedLookup) HostState(hostName string) (domain.HostState, bool) {
@@ -740,7 +814,12 @@ func (l schedLookup) ServiceState(hostName, serviceDesc string) (domain.ServiceS
 }
 
 func (d *Daemon) stateLookupLocked() bprule.StateLookup {
-	return schedLookup{hosts: d.hosts, svcs: d.svcs}
+	return schedLookup{
+		hosts:        d.hosts,
+		svcs:         d.svcs,
+		sortedHosts:  d.sortedHosts,
+		hostServices: d.hostServices,
+	}
 }
 
 // LeaseChecks pops up to max due checks and returns them to a Poller.
@@ -756,7 +835,7 @@ func (d *Daemon) LeaseChecks(pollerName string, max int) []domain.CheckRequest {
 	now := d.clk.Now()
 	d.requeueExpiredLeasesLocked(now)
 
-	var out []domain.CheckRequest
+	out := make([]domain.CheckRequest, 0, min(max, d.heap.Len()))
 	for len(out) < max && d.heap.Len() > 0 {
 		top := d.heap[0]
 		if top.dueAt.After(now) {
@@ -770,6 +849,7 @@ func (d *Daemon) LeaseChecks(pollerName string, max int) []domain.CheckRequest {
 			continue
 		}
 		d.inflight[req.ID] = inflightLease{req: req, leasedAt: now, poller: pollerName, activeMods: activeMods}
+		d.inflightOrder = append(d.inflightOrder, req.ID)
 		out = append(out, req)
 	}
 	d.stats.ChecksScheduled = int64(d.heap.Len())
@@ -778,10 +858,15 @@ func (d *Daemon) LeaseChecks(pollerName string, max int) []domain.CheckRequest {
 }
 
 // SubmitResults processes check results from Pollers (or passive checks).
+// Only triggers BP rule and impact graph recomputation when at least one object
+// changed state or exited PENDING, keeping steady-state OK checks O(len(results)).
 func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := d.clk.Now()
+	anyStateChanged := false
+	var dirtyBPs map[domain.ServiceKey]struct{}
+
 	for _, res := range results {
 		var checkMods []string
 		var foundLease bool
@@ -799,17 +884,39 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 		if res.CheckTime.IsZero() {
 			res.CheckTime = now
 		}
-		d.applyCheckResultLocked(res, checkMods, now)
+		if stateChanged := d.applyCheckResultLocked(res, checkMods, now); stateChanged {
+			anyStateChanged = true
+			if len(d.bpByDep) > 0 {
+				var depID bprule.NodeID
+				if res.ObjectType == domain.ObjectHost {
+					depID = bprule.NodeID{HostName: res.HostName}
+				} else {
+					depID = bprule.NodeID{HostName: res.HostName, ServiceDesc: res.ServiceDesc}
+				}
+				if affected := d.bpByDep[depID]; len(affected) > 0 {
+					if dirtyBPs == nil {
+						dirtyBPs = make(map[domain.ServiceKey]struct{}, len(affected))
+					}
+					for _, k := range affected {
+						dirtyBPs[k] = struct{}{}
+					}
+				}
+			}
+		}
 		d.stats.ChecksExecuted++
 	}
-	d.evaluateBPRulesLocked(now)
-	d.recomputeImpactGraphLocked(now)
+	if len(dirtyBPs) > 0 {
+		d.evaluateDirtyBPRulesLocked(dirtyBPs, now)
+	}
+	if anyStateChanged {
+		d.recomputeImpactGraphLocked(now)
+	}
 	d.stats.ChecksScheduled = int64(d.heap.Len())
 	d.stats.ChecksInFlight = int64(len(d.inflight))
-	d.stats.ActionsQueued = int64(len(d.actionQueue))
+	d.stats.ActionsQueued = int64(d.actionCount)
 }
 
-func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, checkMods []string, now time.Time) {
+func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, checkMods []string, now time.Time) bool {
 	if len(res.Perfdata) == 0 && strings.TrimSpace(res.PerfdataRaw) != "" {
 		if parsed, err := perfdata.Parse(res.PerfdataRaw); err == nil {
 			res.Perfdata = parsed
@@ -820,8 +927,9 @@ func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, checkMods []stri
 		cfg, okC := d.hostCfg[res.HostName]
 		st, okS := d.hosts[res.HostName]
 		if !okC || !okS {
-			return
+			return false
 		}
+		prevState := st.State
 		evalCfg := cfg
 		if trigs := d.resolveTriggersLocked(cfg.Triggers); len(trigs) > 0 {
 			tout := trigger.Evaluate(trigs, trigger.EvalInput{
@@ -875,15 +983,16 @@ func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, checkMods []stri
 			d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", due, false)
 		}
 		d.emitBrokLocked(domain.BrokHostStatus, now, st.Clone())
-		return
+		return prevState != st.State || tr.StateChanged
 	}
 
 	key := domain.ServiceKey{HostName: res.HostName, Description: res.ServiceDesc}
 	cfg, okC := d.svcCfg[key]
 	st, okS := d.svcs[key]
 	if !okC || !okS {
-		return
+		return false
 	}
+	prevState := st.State
 	evalCfg := cfg
 	if trigs := d.resolveTriggersLocked(cfg.Triggers); len(trigs) > 0 {
 		tout := trigger.Evaluate(trigs, trigger.EvalInput{
@@ -938,27 +1047,46 @@ func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, checkMods []stri
 		d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, due, false)
 	}
 	d.emitBrokLocked(domain.BrokServiceStatus, now, st.Clone())
+	return prevState != st.State || tr.StateChanged
 }
 
 func (d *Daemon) evaluateBPRulesLocked(now time.Time) {
-	if len(d.bpASTs) == 0 {
+	if len(d.bpCompiled) == 0 {
+		return
+	}
+	all := make(map[domain.ServiceKey]struct{}, len(d.bpCompiled))
+	for k := range d.bpCompiled {
+		all[k] = struct{}{}
+	}
+	d.evaluateDirtyBPRulesLocked(all, now)
+}
+
+func (d *Daemon) evaluateDirtyBPRulesLocked(dirty map[domain.ServiceKey]struct{}, now time.Time) {
+	if len(dirty) == 0 || len(d.bpCompiled) == 0 {
 		return
 	}
 	lookup := d.stateLookupLocked()
-	// Fixed-point loop supports nested bp_rules referencing other bp_rules.
+	// Propagate only across dirty BP rules and any parent BP rules that depend on them (max 3 hops).
+	curDirty := dirty
 	for range 3 {
-		anyChanged := false
-		for key, ast := range d.bpASTs {
+		var nextDirty map[domain.ServiceKey]struct{}
+		for key := range curDirty {
+			compiled := d.bpCompiled[key]
 			cfg := d.svcCfg[key]
 			st := d.svcs[key]
-			if st == nil {
+			if compiled == nil || st == nil {
 				continue
 			}
-			eval := bprule.Evaluate(ast, lookup)
-			if st.State == domain.ServicePending && d.hasPendingDepLocked(eval.Dependencies) {
+			if st.State == domain.ServicePending && d.hasPendingDepLocked(compiled.Dependencies) {
 				continue
 			}
-			st.BPExplanation = eval.Explanation
+			eval := compiled.Evaluate(lookup)
+			prevState := st.State
+			prevExpl := st.BPExplanation
+			if prevState == eval.State && prevExpl == eval.Explanation && st.StateType == domain.StateHard {
+				// Fast path: unchanged BP state & explanation — avoid running FSM/flap spam.
+				continue
+			}
 			res := domain.CheckResult{
 				ObjectType:  domain.ObjectService,
 				HostName:    key.HostName,
@@ -968,8 +1096,6 @@ func (d *Daemon) evaluateBPRulesLocked(now time.Time) {
 				CheckTime:   now,
 				Passive:     true,
 			}
-			prevState := st.State
-			prevExpl := st.BPExplanation
 			tr := fsm.EvaluateServiceCheck(st, cfg, res, d.svcEscs[key], fsm.EvalContext{
 				Now:                  now,
 				Periods:              d.periods,
@@ -981,7 +1107,6 @@ func (d *Daemon) evaluateBPRulesLocked(now time.Time) {
 			st.EventHandlerEnabled = cfg.EventHandlerEnabled
 			st.BPExplanation = eval.Explanation
 			if tr.StateChanged || prevState != st.State || prevExpl != eval.Explanation {
-				anyChanged = true
 				if tr.HistoryEntry != nil {
 					d.emitBrokLocked(domain.BrokStateHistory, now, *tr.HistoryEntry)
 				}
@@ -992,11 +1117,20 @@ func (d *Daemon) evaluateBPRulesLocked(now time.Time) {
 					d.enqueueServiceNotificationsLocked(cfg, st, n, "", "", now)
 				}
 				d.emitBrokLocked(domain.BrokServiceStatus, now, st.Clone())
+				if parents := d.bpByDep[bprule.NodeID{HostName: key.HostName, ServiceDesc: key.Description}]; len(parents) > 0 {
+					if nextDirty == nil {
+						nextDirty = make(map[domain.ServiceKey]struct{}, len(parents))
+					}
+					for _, pk := range parents {
+						nextDirty[pk] = struct{}{}
+					}
+				}
 			}
 		}
-		if !anyChanged {
+		if len(nextDirty) == 0 {
 			break
 		}
+		curDirty = nextDirty
 	}
 }
 
@@ -1034,7 +1168,7 @@ func (d *Daemon) recomputeImpactGraphLocked(now time.Time) {
 	}
 }
 
-// LeaseActions pops up to max pending notification requests for a Reactionner.
+// LeaseActions pops up to max pending notification requests for a Reactionner in O(n) via ring buffer.
 func (d *Daemon) LeaseActions(reactionnerName string, max int) []domain.NotificationRequest {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -1042,20 +1176,15 @@ func (d *Daemon) LeaseActions(reactionnerName string, max int) []domain.Notifica
 		max = 16
 	}
 	now := d.clk.Now()
-	n := max
-	if n > len(d.actionQueue) {
-		n = len(d.actionQueue)
-	}
-	if n == 0 {
+	out := d.popActionsLocked(max)
+	if len(out) == 0 {
 		return nil
 	}
-	out := make([]domain.NotificationRequest, n)
-	copy(out, d.actionQueue[:n])
-	d.actionQueue = append([]domain.NotificationRequest(nil), d.actionQueue[n:]...)
 	for _, act := range out {
 		d.inflightAct[act.ID] = inflightAction{req: act, leasedAt: now, reactionner: reactionnerName}
+		d.inflightActOrder = append(d.inflightActOrder, act.ID)
 	}
-	d.stats.ActionsQueued = int64(len(d.actionQueue))
+	d.stats.ActionsQueued = int64(d.actionCount)
 	return out
 }
 
@@ -1353,7 +1482,7 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 		d.applyCheckResultLocked(res, nil, now)
 		d.evaluateBPRulesLocked(now)
 		d.recomputeImpactGraphLocked(now)
-		d.stats.ActionsQueued = int64(len(d.actionQueue))
+		d.stats.ActionsQueued = int64(d.actionCount)
 
 	default:
 		return fmt.Errorf("unsupported command %q", cmd.Kind)
@@ -1361,14 +1490,17 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	return nil
 }
 
-// FetchBroks returns broks strictly after seq. If the caller fell behind the ring buffer, Reset=true.
+// FetchBroks returns broks strictly after seq in O(returned) time using direct ring indexing.
+// If the caller fell behind the ring buffer, Reset=true.
 func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 200
+	} else if limit > 2000 {
+		limit = 2000
 	}
-	if after == 0 && len(d.broks) == 0 {
+	if after == 0 && d.brokCount == 0 {
 		return rpc.BrokBatchResponse{LastSeq: d.brokSeq}
 	}
 	if after > 0 && d.brokSeq == 0 {
@@ -1378,20 +1510,31 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	if after > 0 && (after < d.brokBaseSeq || after > d.brokSeq) {
 		// Slow broker fell behind bounded buffer, or scheduler restarted with lower brokSeq; emit fresh initial sync.
 		d.emitInitialSyncLocked(d.clk.Now())
+		lastIdx := (d.brokHead + d.brokCount - 1) % len(d.brokRing)
 		return rpc.BrokBatchResponse{
 			Reset:   true,
 			LastSeq: d.brokSeq,
-			Broks:   []domain.Brok{d.broks[len(d.broks)-1]},
+			Broks:   []domain.Brok{d.brokRing[lastIdx]},
 		}
 	}
-	var out []domain.Brok
-	for _, b := range d.broks {
-		if b.Seq > after {
-			out = append(out, b)
-			if len(out) >= limit {
-				break
-			}
-		}
+	if d.brokCount == 0 || after >= d.brokSeq {
+		return rpc.BrokBatchResponse{LastSeq: d.brokSeq}
+	}
+	startOffset := 0
+	if after > d.brokBaseSeq {
+		startOffset = int(after - d.brokBaseSeq)
+	}
+	if startOffset >= d.brokCount {
+		return rpc.BrokBatchResponse{LastSeq: d.brokSeq}
+	}
+	avail := d.brokCount - startOffset
+	if avail > limit {
+		avail = limit
+	}
+	out := make([]domain.Brok, avail)
+	ringCap := len(d.brokRing)
+	for i := range avail {
+		out[i] = d.brokRing[(d.brokHead+startOffset+i)%ringCap]
 	}
 	return rpc.BrokBatchResponse{
 		Broks:   out,
@@ -1458,7 +1601,7 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 			return domain.CheckRequest{}, nil, false
 		}
 		return domain.CheckRequest{
-			ID:          uuid.NewString(),
+			ID:          d.nextReqID("chk-"),
 			ObjectType:  domain.ObjectHost,
 			HostName:    cfg.Name,
 			CommandLine: cmdLine,
@@ -1511,7 +1654,7 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 		return domain.CheckRequest{}, nil, false
 	}
 	return domain.CheckRequest{
-		ID:          uuid.NewString(),
+		ID:          d.nextReqID("chk-"),
 		ObjectType:  domain.ObjectService,
 		HostName:    cfg.HostName,
 		ServiceDesc: cfg.Description,
@@ -1554,9 +1697,9 @@ func (d *Daemon) applyMacroModulationsLocked(base map[string]string, modNames []
 			}
 		}
 		for k, v := range mm.Macros {
-			target := strings.ToLower(strings.TrimPrefix(k, "_"))
+			target := strings.TrimPrefix(k, "_")
 			for existingKey := range merged {
-				if strings.ToLower(strings.TrimPrefix(existingKey, "_")) == target {
+				if strings.EqualFold(strings.TrimPrefix(existingKey, "_"), target) {
 					delete(merged, existingKey)
 				}
 			}
@@ -1769,8 +1912,8 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 				cmdLine = "builtin://notify_log"
 			}
 			cmdName, _ := macro.SplitCommandCall(cmdSpec)
-			d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
-				ID:               uuid.NewString(),
+			d.pushActionLocked(domain.NotificationRequest{
+				ID:               d.nextReqID("act-"),
 				Kind:             "notification",
 				ObjectType:       domain.ObjectHost,
 				HostName:         cfg.Name,
@@ -1790,7 +1933,7 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 			})
 		}
 	}
-	d.stats.ActionsQueued = int64(len(d.actionQueue))
+	d.stats.ActionsQueued = int64(d.actionCount)
 }
 
 func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domain.ServiceStatus, ev fsm.NotificationEvent, author, comment string, now time.Time) {
@@ -1822,8 +1965,8 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 				cmdLine = "builtin://notify_log"
 			}
 			cmdName, _ := macro.SplitCommandCall(cmdSpec)
-			d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
-				ID:               uuid.NewString(),
+			d.pushActionLocked(domain.NotificationRequest{
+				ID:               d.nextReqID("act-"),
 				Kind:             "notification",
 				ObjectType:       domain.ObjectService,
 				HostName:         cfg.HostName,
@@ -1844,7 +1987,7 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 			})
 		}
 	}
-	d.stats.ActionsQueued = int64(len(d.actionQueue))
+	d.stats.ActionsQueued = int64(d.actionCount)
 }
 
 func (d *Daemon) selectHostNotificationCommandsLocked(c domain.Contact, effectiveBI domain.BusinessImpact, optCode string, now time.Time) []string {
@@ -1970,8 +2113,8 @@ func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostS
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
-		ID:               uuid.NewString(),
+	d.pushActionLocked(domain.NotificationRequest{
+		ID:               d.nextReqID("act-"),
 		Kind:             "event_handler",
 		ObjectType:       domain.ObjectHost,
 		HostName:         ev.HostName,
@@ -1985,7 +2128,7 @@ func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostS
 		Realm:            cfg.Realm,
 		Scheduler:        d.opts.Name,
 	})
-	d.stats.ActionsQueued = int64(len(d.actionQueue))
+	d.stats.ActionsQueued = int64(d.actionCount)
 }
 
 func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain.ServiceStatus, ev *fsm.EventHandlerEvent, now time.Time) {
@@ -2020,8 +2163,8 @@ func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	d.actionQueue = append(d.actionQueue, domain.NotificationRequest{
-		ID:               uuid.NewString(),
+	d.pushActionLocked(domain.NotificationRequest{
+		ID:               d.nextReqID("act-"),
 		Kind:             "event_handler",
 		ObjectType:       domain.ObjectService,
 		HostName:         ev.HostName,
@@ -2036,7 +2179,7 @@ func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain
 		Realm:            cfg.Realm,
 		Scheduler:        d.opts.Name,
 	})
-	d.stats.ActionsQueued = int64(len(d.actionQueue))
+	d.stats.ActionsQueued = int64(d.actionCount)
 }
 
 func (d *Daemon) expandContactsLocked(direct, groups []string) []string {
@@ -2062,18 +2205,57 @@ func (d *Daemon) expandContactsLocked(direct, groups []string) []string {
 	return out
 }
 
+// requeueExpiredLeasesLocked expires timed-out check and action leases in O(1) amortized
+// time by draining FIFO insertion queues (all leases share constant defaultLeaseTimeout).
 func (d *Daemon) requeueExpiredLeasesLocked(now time.Time) {
-	for id, lease := range d.inflight {
-		if now.Sub(lease.leasedAt) >= defaultLeaseTimeout {
-			delete(d.inflight, id)
-			d.scheduleItemLocked(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc, now, false)
+	for d.inflightOrderHead < len(d.inflightOrder) {
+		id := d.inflightOrder[d.inflightOrderHead]
+		lease, ok := d.inflight[id]
+		if !ok {
+			d.inflightOrder[d.inflightOrderHead] = ""
+			d.inflightOrderHead++
+			continue
 		}
+		if now.Sub(lease.leasedAt) < defaultLeaseTimeout {
+			break
+		}
+		delete(d.inflight, id)
+		d.inflightOrder[d.inflightOrderHead] = ""
+		d.inflightOrderHead++
+		d.scheduleItemLocked(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc, now, false)
 	}
-	for id, act := range d.inflightAct {
-		if now.Sub(act.leasedAt) >= defaultLeaseTimeout {
-			delete(d.inflightAct, id)
-			d.actionQueue = append(d.actionQueue, act.req)
+	if d.inflightOrderHead > 1024 && d.inflightOrderHead*2 >= len(d.inflightOrder) {
+		rem := copy(d.inflightOrder, d.inflightOrder[d.inflightOrderHead:])
+		d.inflightOrder = d.inflightOrder[:rem]
+		d.inflightOrderHead = 0
+	} else if d.inflightOrderHead == len(d.inflightOrder) {
+		d.inflightOrder = d.inflightOrder[:0]
+		d.inflightOrderHead = 0
+	}
+
+	for d.inflightActHead < len(d.inflightActOrder) {
+		id := d.inflightActOrder[d.inflightActHead]
+		act, ok := d.inflightAct[id]
+		if !ok {
+			d.inflightActOrder[d.inflightActHead] = ""
+			d.inflightActHead++
+			continue
 		}
+		if now.Sub(act.leasedAt) < defaultLeaseTimeout {
+			break
+		}
+		delete(d.inflightAct, id)
+		d.inflightActOrder[d.inflightActHead] = ""
+		d.inflightActHead++
+		d.pushActionLocked(act.req)
+	}
+	if d.inflightActHead > 512 && d.inflightActHead*2 >= len(d.inflightActOrder) {
+		rem := copy(d.inflightActOrder, d.inflightActOrder[d.inflightActHead:])
+		d.inflightActOrder = d.inflightActOrder[:rem]
+		d.inflightActHead = 0
+	} else if d.inflightActHead == len(d.inflightActOrder) {
+		d.inflightActOrder = d.inflightActOrder[:0]
+		d.inflightActHead = 0
 	}
 }
 
@@ -2081,15 +2263,22 @@ func (d *Daemon) clearNonPersistentAcksLocked(obj domain.ObjectType, hostName, s
 	for id, a := range d.acks {
 		if a.Active && !a.Persistent && a.ObjectType == obj && a.HostName == hostName && a.ServiceDesc == svcDesc {
 			a.Active = false
-			d.acks[id] = a
 			d.emitBrokLocked(domain.BrokAcknowledgement, now, a)
+			delete(d.acks, id)
 		}
 	}
 }
 
 func (d *Daemon) refreshDowntimesLocked(now time.Time) {
-	hostDepth := make(map[string]int)
-	svcDepth := make(map[domain.ServiceKey]int)
+	// Fast-path O(1) exit when there are no downtimes or contact downtimes to reconcile.
+	if len(d.downtimes) == 0 && len(d.contactDowntimes) == 0 && !d.hasActiveDowntime {
+		return
+	}
+	var hostDepth map[string]int
+	var svcDepth map[domain.ServiceKey]int
+	anyActive := false
+	pruneCutoff := now.Add(-1 * time.Hour)
+
 	for id, dt := range d.downtimes {
 		active := !dt.Cancelled && !now.Before(dt.StartTime) && now.Before(dt.EndTime)
 		if active != dt.Active {
@@ -2098,37 +2287,55 @@ func (d *Daemon) refreshDowntimesLocked(now time.Time) {
 			d.emitBrokLocked(domain.BrokDowntime, now, dt)
 		}
 		if active {
+			anyActive = true
 			if dt.ObjectType == domain.ObjectHost {
+				if hostDepth == nil {
+					hostDepth = make(map[string]int)
+				}
 				hostDepth[dt.HostName]++
 			} else {
+				if svcDepth == nil {
+					svcDepth = make(map[domain.ServiceKey]int)
+				}
 				svcDepth[domain.ServiceKey{HostName: dt.HostName, Description: dt.ServiceDesc}]++
+			}
+		} else if dt.Cancelled || dt.EndTime.Before(pruneCutoff) {
+			// Garbage-collect old expired/cancelled downtimes so state maps stay bounded forever.
+			delete(d.downtimes, id)
+		}
+	}
+
+	if anyActive || d.hasActiveDowntime {
+		for name, h := range d.hosts {
+			depth := hostDepth[name]
+			if depth != h.DowntimeDepth {
+				h.DowntimeDepth = depth
+				h.InDowntime = depth > 0
+				h.UpdatedAt = now
+				d.emitBrokLocked(domain.BrokHostStatus, now, h.Clone())
+			}
+		}
+		for key, s := range d.svcs {
+			depth := svcDepth[key]
+			if depth != s.DowntimeDepth {
+				s.DowntimeDepth = depth
+				s.InDowntime = depth > 0
+				s.UpdatedAt = now
+				d.emitBrokLocked(domain.BrokServiceStatus, now, s.Clone())
 			}
 		}
 	}
-	for name, h := range d.hosts {
-		depth := hostDepth[name]
-		if depth != h.DowntimeDepth {
-			h.DowntimeDepth = depth
-			h.InDowntime = depth > 0
-			h.UpdatedAt = now
-			d.emitBrokLocked(domain.BrokHostStatus, now, h.Clone())
-		}
-	}
-	for key, s := range d.svcs {
-		depth := svcDepth[key]
-		if depth != s.DowntimeDepth {
-			s.DowntimeDepth = depth
-			s.InDowntime = depth > 0
-			s.UpdatedAt = now
-			d.emitBrokLocked(domain.BrokServiceStatus, now, s.Clone())
-		}
-	}
+	d.hasActiveDowntime = anyActive
+
 	for id, cd := range d.contactDowntimes {
 		active := !cd.Cancelled && !now.Before(cd.StartTime) && now.Before(cd.EndTime)
 		if active != cd.Active {
 			cd.Active = active
 			d.contactDowntimes[id] = cd
 			d.emitBrokLocked(domain.BrokContactDowntime, now, cd)
+		}
+		if !active && (cd.Cancelled || cd.EndTime.Before(pruneCutoff)) {
+			delete(d.contactDowntimes, id)
 		}
 	}
 }
@@ -2176,6 +2383,8 @@ func (d *Daemon) emitInitialSyncLocked(now time.Time) {
 	d.emitBrokLocked(domain.BrokInitialSync, now, payload)
 }
 
+// emitBrokLocked appends a brok into the fixed-capacity circular ring buffer in O(1)
+// with zero slice reallocation or copy churn.
 func (d *Daemon) emitBrokLocked(typ domain.BrokType, ts time.Time, payload any) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -2183,19 +2392,28 @@ func (d *Daemon) emitBrokLocked(typ domain.BrokType, ts time.Time, payload any) 
 		return
 	}
 	d.brokSeq++
-	d.broks = append(d.broks, domain.Brok{
+	b := domain.Brok{
 		Seq:       d.brokSeq,
 		Type:      typ,
 		Timestamp: ts,
 		Source:    d.opts.Name,
 		Payload:   raw,
-	})
-	d.stats.BroksEmitted++
-	if len(d.broks) > d.opts.MaxBroks {
-		drop := len(d.broks) - d.opts.MaxBroks
-		d.broks = append([]domain.Brok(nil), d.broks[drop:]...)
-		d.brokBaseSeq = d.broks[0].Seq - 1
 	}
+	ringCap := len(d.brokRing)
+	if ringCap == 0 {
+		ringCap = defaultMaxBroks
+		d.brokRing = make([]domain.Brok, ringCap)
+	}
+	if d.brokCount < ringCap {
+		idx := (d.brokHead + d.brokCount) % ringCap
+		d.brokRing[idx] = b
+		d.brokCount++
+	} else {
+		d.brokRing[d.brokHead] = b
+		d.brokHead = (d.brokHead + 1) % ringCap
+		d.brokBaseSeq = d.brokRing[d.brokHead].Seq - 1
+	}
+	d.stats.BroksEmitted++
 }
 
 func (d *Daemon) Info() domain.DaemonInfo {

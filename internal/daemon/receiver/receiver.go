@@ -47,9 +47,15 @@ type Options struct {
 	Logger         *slog.Logger
 }
 
+type routingSnapshot struct {
+	hostRoutes    map[string]string
+	activeScheds  []string
+	fallbackSched string
+}
+
 // Daemon implements the Shinken Receiver role: accepts passive check results
 // and external commands (HTTP, NSCA v3 binary TCP, and Nagios command pipe/file)
-// and routes them to the owning Scheduler.
+// and routes them to the owning Scheduler using a lock-free routing table.
 type Daemon struct {
 	opts      Options
 	clk       clock.Clock
@@ -63,6 +69,7 @@ type Daemon struct {
 	schedulers    []rpc.PeerEndpoint
 	hostRoutes    map[string]string
 	nscaBoundAddr string
+	routes        atomic.Pointer[routingSnapshot]
 
 	received atomic.Int64
 	errors   atomic.Int64
@@ -209,6 +216,7 @@ func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
 
 	decoded := textenc.DecodeBytes(data)
 	scanner := bufio.NewScanner(strings.NewReader(decoded))
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -223,6 +231,10 @@ func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
 		if err := d.ForwardCommand(ctx, cmd); err != nil {
 			d.logger.Warn("forward command file entry failed", "kind", cmd.Kind, "err", err)
 		}
+	}
+	if err := scanner.Err(); err != nil {
+		d.errors.Add(1)
+		d.logger.Warn("command file scan error", "err", err)
 	}
 }
 
@@ -242,7 +254,7 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 }
 
 // ForwardCommand routes an ExternalCommand to the Scheduler owning cmd.HostName,
-// or to all active Schedulers for global commands such as contact downtimes.
+// or concurrently to all active Schedulers for global commands such as contact downtimes.
 func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand) error {
 	if cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdCancelContactDowntime {
 		urls := d.activeSchedulerURLs()
@@ -250,13 +262,25 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 			d.errors.Add(1)
 			return fmt.Errorf("no active scheduler available")
 		}
-		var errs []error
+		var (
+			mu   sync.Mutex
+			errs []error
+			g    errgroup.Group
+		)
+		g.SetLimit(16)
 		for _, u := range urls {
-			if err := d.client.SendCommand(ctx, u, cmd); err != nil {
-				d.errors.Add(1)
-				errs = append(errs, err)
-			}
+			targetURL := u
+			g.Go(func() error {
+				if err := d.client.SendCommand(ctx, targetURL, cmd); err != nil {
+					d.errors.Add(1)
+					mu.Lock()
+					errs = append(errs, err)
+					mu.Unlock()
+				}
+				return nil
+			})
 		}
+		_ = g.Wait()
 		return errors.Join(errs...)
 	}
 
@@ -276,32 +300,19 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 }
 
 func (d *Daemon) activeSchedulerURLs() []string {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	seen := make(map[string]bool)
-	var out []string
-	for _, s := range d.schedulers {
-		if !s.Active {
-			continue
-		}
-		u := s.BaseURL()
-		if u != "" && !seen[u] {
-			seen[u] = true
-			out = append(out, u)
-		}
+	if snap := d.routes.Load(); snap != nil {
+		return snap.activeScheds
 	}
-	return out
+	return nil
 }
 
 func (d *Daemon) routeHost(hostName string) (string, error) {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if url, ok := d.hostRoutes[hostName]; ok && url != "" {
-		return url, nil
-	}
-	for _, s := range d.schedulers {
-		if s.Active {
-			return s.BaseURL(), nil
+	if snap := d.routes.Load(); snap != nil {
+		if url, ok := snap.hostRoutes[hostName]; ok && url != "" {
+			return url, nil
+		}
+		if snap.fallbackSched != "" {
+			return snap.fallbackSched, nil
 		}
 	}
 	return "", fmt.Errorf("no active scheduler available for host %q", hostName)
@@ -347,6 +358,32 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	if req.Peers.HostRoutes != nil {
 		d.hostRoutes = req.Peers.HostRoutes
 	}
+	routesCopy := make(map[string]string, len(d.hostRoutes))
+	for k, v := range d.hostRoutes {
+		routesCopy[k] = v
+	}
+	seen := make(map[string]struct{}, len(d.schedulers))
+	activeURLs := make([]string, 0, len(d.schedulers))
+	for _, s := range d.schedulers {
+		if !s.Active {
+			continue
+		}
+		u := s.BaseURL()
+		if u != "" {
+			if _, ok := seen[u]; !ok {
+				seen[u] = struct{}{}
+				activeURLs = append(activeURLs, u)
+			}
+		}
+	}
+	snap := &routingSnapshot{
+		hostRoutes:   routesCopy,
+		activeScheds: activeURLs,
+	}
+	if len(activeURLs) > 0 {
+		snap.fallbackSched = activeURLs[0]
+	}
+	d.routes.Store(snap)
 	d.mu.Unlock()
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -370,13 +407,31 @@ func (d *Daemon) handlePassiveBatch(w http.ResponseWriter, r *http.Request) {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	accepted := 0
-	for _, req := range reqs {
-		if err := d.SubmitPassive(r.Context(), req); err == nil {
-			accepted++
+	if len(reqs) <= 2 {
+		accepted := 0
+		for _, req := range reqs {
+			if err := d.SubmitPassive(r.Context(), req); err == nil {
+				accepted++
+			}
 		}
+		rpc.WriteJSON(w, http.StatusOK, map[string]int{"accepted": accepted, "total": len(reqs)})
+		return
 	}
-	rpc.WriteJSON(w, http.StatusOK, map[string]int{"accepted": accepted, "total": len(reqs)})
+
+	var accepted atomic.Int64
+	var g errgroup.Group
+	g.SetLimit(16)
+	for _, req := range reqs {
+		item := req
+		g.Go(func() error {
+			if err := d.SubmitPassive(r.Context(), item); err == nil {
+				accepted.Add(1)
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
+	rpc.WriteJSON(w, http.StatusOK, map[string]int{"accepted": int(accepted.Load()), "total": len(reqs)})
 }
 
 func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {

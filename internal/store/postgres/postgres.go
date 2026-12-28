@@ -22,7 +22,8 @@ import (
 
 // Store implements store.Store backed by PostgreSQL 16 via pgxpool.
 type Store struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	listenCfg *pgx.ConnConfig
 
 	retMu           sync.RWMutex
 	lastRunAt       *time.Time
@@ -32,12 +33,25 @@ type Store struct {
 
 var _ store.Store = (*Store)(nil)
 
-// Open connects to PostgreSQL, verifies connectivity, and runs embedded migrations.
+// Open connects to PostgreSQL with high-throughput pool settings, verifies connectivity,
+// and runs embedded migrations.
 func Open(ctx context.Context, databaseURL string) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(databaseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
+	if cfg.MaxConns < 32 {
+		cfg.MaxConns = 64
+	}
+	if cfg.MinConns < 4 {
+		cfg.MinConns = 4
+	}
+	cfg.MaxConnLifetime = 30 * time.Minute
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.HealthCheckPeriod = 30 * time.Second
+
+	listenCfg := cfg.ConnConfig.Copy()
+
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres pool: %w", err)
@@ -50,7 +64,7 @@ func Open(ctx context.Context, databaseURL string) (*Store, error) {
 		pool.Close()
 		return nil, err
 	}
-	return &Store{pool: pool}, nil
+	return &Store{pool: pool, listenCfg: listenCfg}, nil
 }
 
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
@@ -264,47 +278,163 @@ func (s *Store) SyncSchedulerState(ctx context.Context, schedulerName string, ho
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	execFn := func(c context.Context, sql string, args ...any) error {
-		_, e := tx.Exec(c, sql, args...)
-		return e
-	}
+	// Sort by primary key before batched upserts to guarantee deadlock-free lock acquisition.
+	sortedHosts := make([]domain.HostStatus, len(hosts))
+	copy(sortedHosts, hosts)
+	sort.Slice(sortedHosts, func(i, j int) bool { return sortedHosts[i].Name < sortedHosts[j].Name })
 
-	hostNames := make([]string, 0, len(hosts))
-	for _, h := range hosts {
-		h.SchedulerName = schedulerName
-		hostNames = append(hostNames, h.Name)
-		if err := s.upsertHostTx(ctx, execFn, h); err != nil {
+	sortedSvcs := make([]domain.ServiceStatus, len(services))
+	copy(sortedSvcs, services)
+	sort.Slice(sortedSvcs, func(i, j int) bool {
+		if sortedSvcs[i].HostName != sortedSvcs[j].HostName {
+			return sortedSvcs[i].HostName < sortedSvcs[j].HostName
+		}
+		return sortedSvcs[i].Description < sortedSvcs[j].Description
+	})
+
+	const batchChunk = 500
+	for start := 0; start < len(sortedHosts); start += batchChunk {
+		end := min(start+batchChunk, len(sortedHosts))
+		batch := &pgx.Batch{}
+		for i := start; i < end; i++ {
+			h := sortedHosts[i]
+			h.SchedulerName = schedulerName
+			s.queueHostUpsert(batch, h)
+		}
+		br := tx.SendBatch(ctx, batch)
+		for i := start; i < end; i++ {
+			if _, execErr := br.Exec(); execErr != nil {
+				_ = br.Close()
+				return execErr
+			}
+		}
+		if err := br.Close(); err != nil {
 			return err
 		}
 	}
-	svcKeys := make([]string, 0, len(services))
-	for _, svc := range services {
-		svc.SchedulerName = schedulerName
-		svcKeys = append(svcKeys, svc.HostName+"\x1f"+svc.Description)
-		if err := s.upsertServiceTx(ctx, execFn, svc); err != nil {
+
+	for start := 0; start < len(sortedSvcs); start += batchChunk {
+		end := min(start+batchChunk, len(sortedSvcs))
+		batch := &pgx.Batch{}
+		for i := start; i < end; i++ {
+			svc := sortedSvcs[i]
+			svc.SchedulerName = schedulerName
+			s.queueServiceUpsert(batch, svc)
+		}
+		br := tx.SendBatch(ctx, batch)
+		for i := start; i < end; i++ {
+			if _, execErr := br.Exec(); execErr != nil {
+				_ = br.Close()
+				return execErr
+			}
+		}
+		if err := br.Close(); err != nil {
 			return err
 		}
 	}
 
 	if schedulerName != "" {
-		if len(hostNames) == 0 {
-			_, err = tx.Exec(ctx, "DELETE FROM host_states WHERE scheduler_name = $1", schedulerName)
+		if len(sortedHosts) == 0 {
+			if _, err = tx.Exec(ctx, "DELETE FROM host_states WHERE scheduler_name = $1", schedulerName); err != nil {
+				return err
+			}
 		} else {
-			_, err = tx.Exec(ctx, "DELETE FROM host_states WHERE scheduler_name = $1 AND NOT (name = ANY($2))", schedulerName, hostNames)
+			// Hash anti-join via temporary COPY table avoids O(H^2) NOT (name = ANY($2)) scans at scale.
+			if _, err = tx.Exec(ctx, "CREATE TEMP TABLE tmp_sync_hosts (name TEXT PRIMARY KEY) ON COMMIT DROP"); err != nil {
+				return err
+			}
+			rows := make([][]any, len(sortedHosts))
+			for i, h := range sortedHosts {
+				rows[i] = []any{textenc.SanitizeUTF8(h.Name)}
+			}
+			if _, err = tx.CopyFrom(ctx, pgx.Identifier{"tmp_sync_hosts"}, []string{"name"}, pgx.CopyFromRows(rows)); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `
+				DELETE FROM host_states hs
+				WHERE hs.scheduler_name = $1
+				  AND NOT EXISTS (SELECT 1 FROM tmp_sync_hosts t WHERE t.name = hs.name)
+			`, schedulerName); err != nil {
+				return err
+			}
 		}
-		if err != nil {
-			return err
-		}
-		if len(svcKeys) == 0 {
-			_, err = tx.Exec(ctx, "DELETE FROM service_states WHERE scheduler_name = $1", schedulerName)
+
+		if len(sortedSvcs) == 0 {
+			if _, err = tx.Exec(ctx, "DELETE FROM service_states WHERE scheduler_name = $1", schedulerName); err != nil {
+				return err
+			}
 		} else {
-			_, err = tx.Exec(ctx, "DELETE FROM service_states WHERE scheduler_name = $1 AND NOT ((host_name || chr(31) || description) = ANY($2))", schedulerName, svcKeys)
-		}
-		if err != nil {
-			return err
+			if _, err = tx.Exec(ctx, "CREATE TEMP TABLE tmp_sync_svcs (host_name TEXT NOT NULL, description TEXT NOT NULL, PRIMARY KEY (host_name, description)) ON COMMIT DROP"); err != nil {
+				return err
+			}
+			rows := make([][]any, len(sortedSvcs))
+			for i, svc := range sortedSvcs {
+				rows[i] = []any{textenc.SanitizeUTF8(svc.HostName), textenc.SanitizeUTF8(svc.Description)}
+			}
+			if _, err = tx.CopyFrom(ctx, pgx.Identifier{"tmp_sync_svcs"}, []string{"host_name", "description"}, pgx.CopyFromRows(rows)); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, `
+				DELETE FROM service_states ss
+				WHERE ss.scheduler_name = $1
+				  AND NOT EXISTS (
+				      SELECT 1 FROM tmp_sync_svcs t
+				      WHERE t.host_name = ss.host_name AND t.description = ss.description
+				  )
+			`, schedulerName); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit(ctx)
+}
+
+func (s *Store) queueHostUpsert(batch *pgx.Batch, h domain.HostStatus) {
+	updated := h.UpdatedAt
+	if updated.IsZero() {
+		updated = time.Now().UTC()
+	}
+	pg := textenc.SanitizeUTF8
+	batch.Queue(hostUpsertSQL,
+		pg(h.Name), pg(h.Alias), pg(h.Address), pg(h.Realm), mustJSON(h.HostGroups, "[]"), mustJSON(h.Parents, "[]"),
+		int(h.State), int(h.StateType), h.Attempt, h.MaxAttempts,
+		pg(h.Output), pg(h.LongOutput), mustJSON(h.Perfdata, "[]"), pg(h.PerfdataRaw),
+		h.LatencyMs, h.ExecutionTimeMs,
+		h.LastCheck, h.NextCheck, h.LastStateChange, h.LastHardStateChange,
+		int(h.LastHardState), h.LastNotification, h.NotificationNumber, h.ProblemStartedAt,
+		h.Flapping, h.PercentStateChange, mustJSON(h.StateHistory, "[]"),
+		h.Acknowledged, h.InDowntime, h.DowntimeDepth,
+		h.ActiveChecksEnabled, h.PassiveChecksEnabled, h.NotificationsEnabled,
+		int(h.BusinessImpact), int(h.EffectiveBusinessImpact),
+		h.IsProblem, h.IsImpact, mustJSON(h.SourceProblems, "[]"), mustJSON(h.Impacts, "[]"),
+		pg(h.CheckCommand), pg(h.EventHandler), h.EventHandlerEnabled, mustJSON(h.ActiveModulations, "[]"),
+		pg(h.Notes), pg(h.NotesURL), pg(h.ActionURL), pg(h.IconImage), pg(h.IconImageAlt), pg(h.Coords2D),
+		pg(h.SchedulerName), mustJSON(h.CustomVars, "{}"), updated,
+	)
+}
+
+func (s *Store) queueServiceUpsert(batch *pgx.Batch, svc domain.ServiceStatus) {
+	updated := svc.UpdatedAt
+	if updated.IsZero() {
+		updated = time.Now().UTC()
+	}
+	pg := textenc.SanitizeUTF8
+	batch.Queue(serviceUpsertSQL,
+		pg(svc.HostName), pg(svc.Description), pg(svc.DisplayName), pg(svc.Realm), mustJSON(svc.ServiceGroups, "[]"),
+		int(svc.State), int(svc.StateType), svc.Attempt, svc.MaxAttempts,
+		pg(svc.Output), pg(svc.LongOutput), mustJSON(svc.Perfdata, "[]"), pg(svc.PerfdataRaw),
+		svc.LatencyMs, svc.ExecutionTimeMs,
+		svc.LastCheck, svc.NextCheck, svc.LastStateChange, svc.LastHardStateChange,
+		int(svc.LastHardState), svc.LastNotification, svc.NotificationNumber, svc.ProblemStartedAt,
+		svc.Flapping, svc.PercentStateChange, mustJSON(svc.StateHistory, "[]"),
+		svc.Acknowledged, svc.InDowntime, svc.DowntimeDepth,
+		svc.ActiveChecksEnabled, svc.PassiveChecksEnabled, svc.NotificationsEnabled,
+		int(svc.BusinessImpact), int(svc.EffectiveBusinessImpact),
+		svc.IsProblem, svc.IsImpact, mustJSON(svc.SourceProblems, "[]"), mustJSON(svc.Impacts, "[]"),
+		pg(svc.BPRule), pg(svc.BPExplanation), pg(svc.CheckCommand), pg(svc.EventHandler), svc.EventHandlerEnabled, mustJSON(svc.ActiveModulations, "[]"),
+		pg(svc.Notes), pg(svc.NotesURL), pg(svc.ActionURL), pg(svc.IconImage), pg(svc.IconImageAlt), pg(svc.Coords2D),
+		pg(svc.SchedulerName), mustJSON(svc.CustomVars, "{}"), updated,
+	)
 }
 
 const hostSelectCols = `
@@ -565,132 +695,136 @@ func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.
 }
 
 func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
-	hosts, err := s.ListHosts(ctx, store.HostFilter{Problem: true})
-	if err != nil {
-		return nil, err
-	}
-	services, err := s.ListServices(ctx, store.ServiceFilter{Problem: true})
-	if err != nil {
-		return nil, err
-	}
-	var out []store.ProblemSummary
-	for _, h := range hosts {
-		if !h.IsProblem {
-			continue
-		}
-		out = append(out, store.ProblemSummary{
-			ObjectType:              domain.ObjectHost,
-			HostName:                h.Name,
-			State:                   h.State.String(),
-			StateType:               h.StateType,
-			Output:                  h.Output,
-			BusinessImpact:          h.BusinessImpact,
-			EffectiveBusinessImpact: h.EffectiveBusinessImpact,
-			Acknowledged:            h.Acknowledged,
-			InDowntime:              h.InDowntime,
-			Flapping:                h.Flapping,
-			Impacts:                 h.Impacts,
-			ProblemStartedAt:        h.ProblemStartedAt,
-			LastCheck:               h.LastCheck,
-			Realm:                   h.Realm,
-		})
-	}
-	for _, svc := range services {
-		if !svc.IsProblem {
-			continue
-		}
-		out = append(out, store.ProblemSummary{
-			ObjectType:              domain.ObjectService,
-			HostName:                svc.HostName,
-			ServiceDesc:             svc.Description,
-			State:                   svc.State.String(),
-			StateType:               svc.StateType,
-			Output:                  svc.Output,
-			BusinessImpact:          svc.BusinessImpact,
-			EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
-			Acknowledged:            svc.Acknowledged,
-			InDowntime:              svc.InDowntime,
-			Flapping:                svc.Flapping,
-			Impacts:                 svc.Impacts,
-			ProblemStartedAt:        svc.ProblemStartedAt,
-			LastCheck:               svc.LastCheck,
-			Realm:                   svc.Realm,
-		})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].EffectiveBusinessImpact != out[j].EffectiveBusinessImpact {
-			return out[i].EffectiveBusinessImpact > out[j].EffectiveBusinessImpact
-		}
-		if out[i].HostName != out[j].HostName {
-			return out[i].HostName < out[j].HostName
-		}
-		return out[i].ServiceDesc < out[j].ServiceDesc
-	})
-	return out, nil
+	return s.listRootProblemsLimit(ctx, 1000)
 }
 
+func (s *Store) listRootProblemsLimit(ctx context.Context, limit int) ([]store.ProblemSummary, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+	// Queries ONLY root problem rows directly via partial index WHERE is_problem = TRUE,
+	// avoiding streaming & unmarshaling hundreds of thousands of impacted rows during outages.
+	rows, err := s.pool.Query(ctx, `
+		SELECT object_type, host_name, service_desc, state_code, state_type, output,
+		       business_impact, effective_business_impact, acknowledged, in_downtime,
+		       flapping, impacts, problem_started_at, last_check, realm
+		FROM (
+			SELECT 'host'::TEXT AS object_type, name AS host_name, ''::TEXT AS service_desc,
+			       state AS state_code, state_type, output, business_impact, effective_business_impact,
+			       acknowledged, in_downtime, flapping, impacts, problem_started_at, last_check, realm
+			FROM host_states
+			WHERE is_problem = TRUE AND state IN (1, 2)
+			UNION ALL
+			SELECT 'service'::TEXT AS object_type, host_name, description AS service_desc,
+			       state AS state_code, state_type, output, business_impact, effective_business_impact,
+			       acknowledged, in_downtime, flapping, impacts, problem_started_at, last_check, realm
+			FROM service_states
+			WHERE is_problem = TRUE AND state IN (1, 2, 3)
+		) p
+		ORDER BY effective_business_impact DESC, host_name ASC, service_desc ASC
+		LIMIT $1
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []store.ProblemSummary
+	for rows.Next() {
+		var (
+			p          store.ProblemSummary
+			objType    string
+			stateCode  int
+			stateType  int
+			bi, effBI  int
+			impactsRaw []byte
+		)
+		if err := rows.Scan(
+			&objType, &p.HostName, &p.ServiceDesc, &stateCode, &stateType, &p.Output,
+			&bi, &effBI, &p.Acknowledged, &p.InDowntime,
+			&p.Flapping, &impactsRaw, &p.ProblemStartedAt, &p.LastCheck, &p.Realm,
+		); err != nil {
+			return nil, err
+		}
+		p.ObjectType = domain.ObjectType(objType)
+		if p.ObjectType == domain.ObjectHost {
+			p.State = domain.HostState(stateCode).String()
+		} else {
+			p.State = domain.ServiceState(stateCode).String()
+		}
+		p.StateType = domain.StateType(stateType)
+		p.BusinessImpact = domain.BusinessImpact(bi)
+		p.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
+		_ = json.Unmarshal(impactsRaw, &p.Impacts)
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// GetOverview computes cluster counters directly in PostgreSQL using COUNT(*) FILTER
+// aggregates (O(1) RAM instead of loading 550k+ wide rows into Go memory).
 func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	stats := store.OverviewStats{
 		HostsByState:    map[string]int{"UP": 0, "DOWN": 0, "UNREACHABLE": 0, "PENDING": 0},
 		ServicesByState: map[string]int{"OK": 0, "WARNING": 0, "CRITICAL": 0, "UNKNOWN": 0, "PENDING": 0},
 	}
 
-	hosts, err := s.ListHosts(ctx, store.HostFilter{})
-	if err != nil {
+	var hUp, hDown, hUnreach, hPending, hRoot, hImp, hUnhandled int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*)::INT,
+			COUNT(*) FILTER (WHERE state = 0)::INT,
+			COUNT(*) FILTER (WHERE state = 1)::INT,
+			COUNT(*) FILTER (WHERE state = 2)::INT,
+			COUNT(*) FILTER (WHERE state = 3)::INT,
+			COUNT(*) FILTER (WHERE is_problem)::INT,
+			COUNT(*) FILTER (WHERE is_impact)::INT,
+			COUNT(*) FILTER (WHERE state IN (1, 2) AND NOT acknowledged AND NOT in_downtime AND is_problem)::INT
+		FROM host_states
+	`).Scan(&stats.TotalHosts, &hUp, &hDown, &hUnreach, &hPending, &hRoot, &hImp, &hUnhandled); err != nil {
 		return stats, err
 	}
-	stats.TotalHosts = len(hosts)
-	for _, h := range hosts {
-		stats.HostsByState[h.State.String()]++
-		if h.State.IsProblem() && !h.Acknowledged && !h.InDowntime && h.IsProblem {
-			stats.UnhandledProblems++
-		}
-		if h.IsProblem {
-			stats.RootProblems++
-		}
-		if h.IsImpact {
-			stats.ImpactedNodes++
-		}
+	stats.HostsByState["UP"] = hUp
+	stats.HostsByState["DOWN"] = hDown
+	stats.HostsByState["UNREACHABLE"] = hUnreach
+	stats.HostsByState["PENDING"] = hPending
+
+	var sOK, sWarn, sCrit, sUnk, sPend, sBP, sRoot, sImp, sUnhandled int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*)::INT,
+			COUNT(*) FILTER (WHERE state = 0)::INT,
+			COUNT(*) FILTER (WHERE state = 1)::INT,
+			COUNT(*) FILTER (WHERE state = 2)::INT,
+			COUNT(*) FILTER (WHERE state = 3)::INT,
+			COUNT(*) FILTER (WHERE state = 4)::INT,
+			COUNT(*) FILTER (WHERE bp_rule <> '')::INT,
+			COUNT(*) FILTER (WHERE is_problem)::INT,
+			COUNT(*) FILTER (WHERE is_impact)::INT,
+			COUNT(*) FILTER (WHERE state IN (1, 2, 3) AND NOT acknowledged AND NOT in_downtime AND is_problem)::INT
+		FROM service_states
+	`).Scan(&stats.TotalServices, &sOK, &sWarn, &sCrit, &sUnk, &sPend, &sBP, &sRoot, &sImp, &sUnhandled); err != nil {
+		return stats, err
+	}
+	stats.ServicesByState["OK"] = sOK
+	stats.ServicesByState["WARNING"] = sWarn
+	stats.ServicesByState["CRITICAL"] = sCrit
+	stats.ServicesByState["UNKNOWN"] = sUnk
+	stats.ServicesByState["PENDING"] = sPend
+	stats.BPRuleServices = sBP
+	stats.RootProblems = hRoot + sRoot
+	stats.ImpactedNodes = hImp + sImp
+	stats.UnhandledProblems = hUnhandled + sUnhandled
+
+	if err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*)::INT, COUNT(*) FILTER (WHERE healthy)::INT FROM daemons
+	`).Scan(&stats.DaemonsTotal, &stats.DaemonsHealthy); err != nil {
+		return stats, err
 	}
 
-	services, err := s.ListServices(ctx, store.ServiceFilter{})
+	problems, err := s.listRootProblemsLimit(ctx, 10)
 	if err != nil {
 		return stats, err
-	}
-	stats.TotalServices = len(services)
-	for _, svc := range services {
-		stats.ServicesByState[svc.State.String()]++
-		if svc.BPRule != "" {
-			stats.BPRuleServices++
-		}
-		if svc.State.IsProblem() && !svc.Acknowledged && !svc.InDowntime && svc.IsProblem {
-			stats.UnhandledProblems++
-		}
-		if svc.IsProblem {
-			stats.RootProblems++
-		}
-		if svc.IsImpact {
-			stats.ImpactedNodes++
-		}
-	}
-
-	daemons, err := s.ListDaemons(ctx)
-	if err != nil {
-		return stats, err
-	}
-	stats.DaemonsTotal = len(daemons)
-	for _, d := range daemons {
-		if d.Healthy {
-			stats.DaemonsHealthy++
-		}
-	}
-
-	problems, err := s.ListRootProblems(ctx)
-	if err != nil {
-		return stats, err
-	}
-	if len(problems) > 10 {
-		problems = problems[:10]
 	}
 	stats.TopImpacts = problems
 	return stats, nil
@@ -871,6 +1005,24 @@ func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoin
 		return nil
 	}
 	pg := textenc.SanitizeUTF8
+	// Use binary PostgreSQL COPY protocol for medium/large batches (5-10x faster than individual INSERTs).
+	if len(points) >= 8 {
+		rows := make([][]any, len(points))
+		for i, p := range points {
+			ts := p.Time
+			if ts.IsZero() {
+				ts = time.Now().UTC()
+			}
+			rows[i] = []any{ts, pg(p.HostName), pg(p.ServiceDesc), pg(p.Metric), p.Value, pg(p.UOM), p.Warn, p.Crit, p.Min, p.Max}
+		}
+		_, err := s.pool.CopyFrom(
+			ctx,
+			pgx.Identifier{"perfdata_points"},
+			[]string{"time", "host_name", "service_desc", "metric", "value", "uom", "warn", "crit", "min_val", "max_val"},
+			pgx.CopyFromRows(rows),
+		)
+		return err
+	}
 	batch := &pgx.Batch{}
 	for _, p := range points {
 		ts := p.Time
@@ -1797,6 +1949,113 @@ func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
 	default:
 		return nil
 	}
+}
+
+// ApplyBroksBatch coalesces high-volume status updates and uses bulk COPY/pgx.Batch
+// pipelines to reduce O(B) database round-trips to O(1) per broker batch window.
+func (s *Store) ApplyBroksBatch(ctx context.Context, broks []domain.Brok) error {
+	if len(broks) == 0 {
+		return nil
+	}
+	if len(broks) == 1 {
+		return s.ApplyBrok(ctx, broks[0])
+	}
+
+	// If an InitialSync is present, execute sequentially up through it to preserve ordering semantics.
+	for _, b := range broks {
+		if b.Type == domain.BrokInitialSync {
+			for _, item := range broks {
+				if err := s.ApplyBrok(ctx, item); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+
+	hosts := make(map[string]domain.HostStatus)
+	svcs := make(map[domain.ServiceKey]domain.ServiceStatus)
+	var perfPoints []domain.PerfdataPoint
+	var other []domain.Brok
+
+	for _, b := range broks {
+		switch b.Type {
+		case domain.BrokHostStatus:
+			var h domain.HostStatus
+			if err := json.Unmarshal(b.Payload, &h); err != nil {
+				return err
+			}
+			hosts[h.Name] = h
+		case domain.BrokServiceStatus:
+			var svc domain.ServiceStatus
+			if err := json.Unmarshal(b.Payload, &svc); err != nil {
+				return err
+			}
+			svcs[domain.ServiceKey{HostName: svc.HostName, Description: svc.Description}] = svc
+		case domain.BrokPerfdata:
+			var p domain.PerfdataBatchPayload
+			if err := json.Unmarshal(b.Payload, &p); err != nil {
+				return err
+			}
+			perfPoints = append(perfPoints, p.Points...)
+		default:
+			other = append(other, b)
+		}
+	}
+
+	if len(hosts) > 0 || len(svcs) > 0 {
+		batch := &pgx.Batch{}
+		// Sort by primary key to prevent deadlocks across concurrent ingest workers.
+		if len(hosts) > 0 {
+			hNames := make([]string, 0, len(hosts))
+			for name := range hosts {
+				hNames = append(hNames, name)
+			}
+			sort.Strings(hNames)
+			for _, name := range hNames {
+				s.queueHostUpsert(batch, hosts[name])
+			}
+		}
+		if len(svcs) > 0 {
+			sKeys := make([]domain.ServiceKey, 0, len(svcs))
+			for k := range svcs {
+				sKeys = append(sKeys, k)
+			}
+			sort.Slice(sKeys, func(i, j int) bool {
+				if sKeys[i].HostName != sKeys[j].HostName {
+					return sKeys[i].HostName < sKeys[j].HostName
+				}
+				return sKeys[i].Description < sKeys[j].Description
+			})
+			for _, k := range sKeys {
+				s.queueServiceUpsert(batch, svcs[k])
+			}
+		}
+		br := s.pool.SendBatch(ctx, batch)
+		total := len(hosts) + len(svcs)
+		for range total {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return err
+			}
+		}
+		if err := br.Close(); err != nil {
+			return err
+		}
+	}
+
+	if len(perfPoints) > 0 {
+		if err := s.InsertPerfdata(ctx, perfPoints); err != nil {
+			return err
+		}
+	}
+
+	for _, b := range other {
+		if err := s.ApplyBrok(ctx, b); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func mustJSON(v any, empty string) string {

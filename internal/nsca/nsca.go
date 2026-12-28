@@ -84,15 +84,19 @@ type Stats struct {
 	Rejected uint64
 }
 
+// DefaultMaxConnections bounds concurrent NSCA TCP client handlers.
+const DefaultMaxConnections = 2048
+
 // Server implements the Nagios/Shinken NSCA v3 binary TCP passive check daemon.
 type Server struct {
-	ListenAddr   string
-	Password     string
-	Encryption   int
-	MaxPacketAge time.Duration
-	ConnTimeout  time.Duration
-	OnCheck      func(ctx context.Context, pkt Packet) error
-	Logger       *slog.Logger
+	ListenAddr     string
+	Password       string
+	Encryption     int
+	MaxPacketAge   time.Duration
+	ConnTimeout    time.Duration
+	MaxConnections int
+	OnCheck        func(ctx context.Context, pkt Packet) error
+	Logger         *slog.Logger
 
 	accepted atomic.Uint64
 	rejected atomic.Uint64
@@ -152,6 +156,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		return err
 	}
 
+	maxConns := s.MaxConnections
+	if maxConns <= 0 {
+		maxConns = DefaultMaxConnections
+	}
+	sem := make(chan struct{}, maxConns)
+
 	var (
 		mu      sync.Mutex
 		conns   = make(map[net.Conn]struct{})
@@ -187,9 +197,22 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			break
 		}
 
+		// Bound active goroutines/FDs so cron-aligned passive storms never OOM the receiver.
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			_ = conn.Close()
+			continue
+		default:
+			s.rejected.Add(1)
+			_ = conn.Close()
+			continue
+		}
+
 		mu.Lock()
 		if closing.Load() {
 			mu.Unlock()
+			<-sem
 			_ = conn.Close()
 			break
 		}
@@ -200,6 +223,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		go func(c net.Conn) {
 			defer wg.Done()
 			defer func() {
+				<-sem
 				mu.Lock()
 				delete(conns, c)
 				mu.Unlock()

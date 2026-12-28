@@ -12,11 +12,47 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"runtime/metrics"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/textenc"
+)
+
+var (
+	sharedTLSSessionCache = tls.NewLRUClientSessionCache(4096)
+	sharedNetDialer       = &net.Dialer{
+		Timeout:   5 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	sharedHTTPClient = &http.Client{
+		Transport: &http.Transport{
+			DialContext:         sharedNetDialer.DialContext,
+			MaxIdleConns:        2048,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     30 * time.Second,
+			TLSHandshakeTimeout: 5 * time.Second,
+			ForceAttemptHTTP2:   true,
+			TLSClientConfig: &tls.Config{
+				ClientSessionCache: sharedTLSSessionCache,
+			},
+		},
+	}
+	sharedHTTPInsecureClient = &http.Client{
+		Transport: &http.Transport{
+			DialContext:         sharedNetDialer.DialContext,
+			MaxIdleConns:        2048,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     30 * time.Second,
+			TLSHandshakeTimeout: 5 * time.Second,
+			ForceAttemptHTTP2:   true,
+			TLSClientConfig: &tls.Config{
+				InsecureSkipVerify: true, //nolint:gosec
+				ClientSessionCache: sharedTLSSessionCache,
+			},
+		},
+	}
 )
 
 func registerBuiltins(r *HybridRunner) {
@@ -72,10 +108,10 @@ func checkHTTP(ctx context.Context, args []string) (int, string) {
 		}
 	}
 
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecure}, //nolint:gosec
+	client := sharedHTTPClient
+	if *insecure {
+		client = sharedHTTPInsecureClient
 	}
-	client := &http.Client{Transport: transport}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return 3, fmt.Sprintf("UNKNOWN - invalid URL %q: %v", target, err)
@@ -90,13 +126,25 @@ func checkHTTP(ctx context.Context, args []string) (int, string) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", err)
+	var bodyLen int
+	var decodedBody string
+	if *substring == "" {
+		// Zero-allocation body drain when substring matching is not requested.
+		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		if readErr != nil {
+			return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", readErr)
+		}
+		bodyLen = int(n)
+	} else {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if readErr != nil {
+			return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", readErr)
+		}
+		bodyLen = len(body)
+		decodedBody = textenc.DecodeHTTPBody(body, resp.Header.Get("Content-Type"))
 	}
 
-	decodedBody := textenc.DecodeHTTPBody(body, resp.Header.Get("Content-Type"))
-	perf := fmt.Sprintf("time=%.2fms;%.0f;%.0f;0 size=%dB;;;", elapsedMs, *warnSec*1000, *critSec*1000, len(body))
+	perf := fmt.Sprintf("time=%.2fms;%.0f;%.0f;0 size=%dB;;;", elapsedMs, *warnSec*1000, *critSec*1000, bodyLen)
 	if resp.StatusCode != *expected {
 		return 2, fmt.Sprintf("HTTP CRITICAL - %d (expected %d) in %.1fms | %s", resp.StatusCode, *expected, elapsedMs, perf)
 	}
@@ -110,7 +158,7 @@ func checkHTTP(ctx context.Context, args []string) (int, string) {
 	if *warnSec > 0 && elapsedSec >= *warnSec {
 		return 1, fmt.Sprintf("HTTP WARNING - %d in %.1fms (threshold %.2fs) | %s", resp.StatusCode, elapsedMs, *warnSec, perf)
 	}
-	return 0, fmt.Sprintf("HTTP OK - %d %s (%d bytes in %.1fms) | %s", resp.StatusCode, http.StatusText(resp.StatusCode), len(body), elapsedMs, perf)
+	return 0, fmt.Sprintf("HTTP OK - %d %s (%d bytes in %.1fms) | %s", resp.StatusCode, http.StatusText(resp.StatusCode), bodyLen, elapsedMs, perf)
 }
 
 func checkTCP(ctx context.Context, args []string) (int, string) {
@@ -128,9 +176,8 @@ func checkTCP(ctx context.Context, args []string) (int, string) {
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
-	dialer := &net.Dialer{}
 	start := time.Now()
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	conn, err := sharedNetDialer.DialContext(ctx, "tcp", addr)
 	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
 	if err != nil {
 		return 2, fmt.Sprintf("TCP CRITICAL - %s unreachable: %v", addr, err)
@@ -197,7 +244,12 @@ func checkTLS(ctx context.Context, args []string) (int, string) {
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	dialer := &tls.Dialer{
-		Config: &tls.Config{ServerName: *host, InsecureSkipVerify: *insecure}, //nolint:gosec
+		NetDialer: sharedNetDialer,
+		Config: &tls.Config{
+			ServerName:         *host,
+			InsecureSkipVerify: *insecure, //nolint:gosec
+			ClientSessionCache: sharedTLSSessionCache,
+		},
 	}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
@@ -237,13 +289,34 @@ func checkDummy(_ context.Context, args []string) (int, string) {
 }
 
 func checkSelf(_ context.Context, _ []string) (int, string) {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
+	// Lock-free runtime/metrics avoids Stop-The-World pauses caused by runtime.ReadMemStats.
+	samples := [2]metrics.Sample{
+		{Name: "/memory/classes/heap/objects:bytes"},
+		{Name: "/gc/pauses:seconds"},
+	}
+	metrics.Read(samples[:])
+
+	var heapBytes uint64
+	if samples[0].Value.Kind() == metrics.KindUint64 {
+		heapBytes = samples[0].Value.Uint64()
+	}
+	var gcPauseMs float64
+	if samples[1].Value.Kind() == metrics.KindFloat64Histogram {
+		h := samples[1].Value.Float64Histogram()
+		for i := len(h.Counts) - 1; i >= 0; i-- {
+			if h.Counts[i] > 0 && i < len(h.Buckets) {
+				b := h.Buckets[i]
+				if !math.IsInf(b, 0) && !math.IsNaN(b) {
+					gcPauseMs = b * 1000.0
+				}
+				break
+			}
+		}
+	}
 	goroutines := runtime.NumGoroutine()
-	heapMB := float64(ms.HeapAlloc) / (1024 * 1024)
-	gcPauseMs := float64(ms.PauseNs[(ms.NumGC+255)%256]) / 1e6
+	heapMB := float64(heapBytes) / (1024 * 1024)
 	return 0, fmt.Sprintf(
-		"SELF OK - %d goroutines, %.2fMB heap, %.3fms last GC pause | goroutines=%d;1000;5000;0 heap_mb=%.2fMB;256;512;0 gc_pause_ms=%.3fms;50;200;0",
+		"SELF OK - %d goroutines, %.2fMB heap, %.3fms max GC pause | goroutines=%d;1000;5000;0 heap_mb=%.2fMB;256;512;0 gc_pause_ms=%.3fms;50;200;0",
 		goroutines, heapMB, gcPauseMs, goroutines, heapMB, gcPauseMs,
 	)
 }

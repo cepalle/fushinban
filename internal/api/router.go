@@ -3,12 +3,15 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -35,10 +38,23 @@ type Server struct {
 	cors         []string
 	logger       *slog.Logger
 	mux          *http.ServeMux
+	overviewSF   singleflight.Group
 
 	// Optional test hooks overriding broker capability assertions.
 	configFiles configFileBroker
 	globalCmds  globalCommandBroker
+}
+
+// getOverviewSingleflight deduplicates concurrent /api/v1/overview and /metrics
+// scrapes into a single SQL aggregation query without serving stale reads.
+func (s *Server) getOverviewSingleflight(ctx context.Context) (store.OverviewStats, error) {
+	v, err, _ := s.overviewSF.Do("overview", func() (any, error) {
+		return s.store.GetOverview(ctx)
+	})
+	if err != nil {
+		return store.OverviewStats{}, err
+	}
+	return v.(store.OverviewStats), nil
 }
 
 func NewServer(opts Options) *Server {
@@ -166,7 +182,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	ov, err := s.store.GetOverview(r.Context())
+	ov, err := s.getOverviewSingleflight(r.Context())
 	if err != nil {
 		writeProblem(w, http.StatusInternalServerError, err.Error())
 		return

@@ -5,6 +5,8 @@ package postgres
 import (
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -28,9 +30,9 @@ func (s *Store) PublishEvent(ctx context.Context, payload []byte) error {
 	return err
 }
 
-// SubscribeEvents acquires a dedicated pooled connection, executes LISTEN shinken_broks,
-// dispatches incoming notifications to handler, reconnects with exponential backoff on
-// transient drops, and exits cleanly when ctx is canceled.
+// SubscribeEvents opens a dedicated standalone PostgreSQL connection (never pinning
+// a pgxpool slot), executes LISTEN shinken_broks, dispatches notifications via a
+// bounded non-blocking channel so PG socket reads never stall, and exits cleanly on cancel.
 func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte)) error {
 	backoff := initialListenBackoff
 	for {
@@ -59,39 +61,86 @@ func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte
 }
 
 func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), backoff *time.Duration) error {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if !conn.Conn().IsClosed() {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			if _, uerr := conn.Exec(cleanupCtx, "UNLISTEN "+EventChannel); uerr != nil {
-				_ = conn.Conn().Close(cleanupCtx)
-			}
-			cancel()
+	var (
+		rawConn *pgx.Conn
+		release func()
+		err     error
+	)
+	if s.listenCfg != nil {
+		rawConn, err = pgx.ConnectConfig(ctx, s.listenCfg)
+		if err != nil {
+			return err
 		}
-		conn.Release()
-	}()
+		release = func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if !rawConn.IsClosed() {
+				_, _ = rawConn.Exec(closeCtx, "UNLISTEN "+EventChannel)
+				_ = rawConn.Close(closeCtx)
+			}
+		}
+	} else {
+		pooled, acqErr := s.pool.Acquire(ctx)
+		if acqErr != nil {
+			return acqErr
+		}
+		rawConn = pooled.Conn()
+		release = func() {
+			if !rawConn.IsClosed() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if _, uerr := pooled.Exec(cleanupCtx, "UNLISTEN "+EventChannel); uerr != nil {
+					_ = rawConn.Close(cleanupCtx)
+				}
+				cancel()
+			}
+			pooled.Release()
+		}
+	}
+	defer release()
 
-	if _, err := conn.Exec(ctx, "LISTEN "+EventChannel); err != nil {
+	if _, err := rawConn.Exec(ctx, "LISTEN "+EventChannel); err != nil {
 		return err
 	}
 	*backoff = initialListenBackoff
 
+	// Decouple handler execution onto a bounded channel so slow local consumers
+	// never stall WaitForNotification and back up PostgreSQL's NOTIFY queue.
+	var (
+		dispatchCh chan []byte
+		doneCh     chan struct{}
+	)
+	if handler != nil {
+		dispatchCh = make(chan []byte, 256)
+		doneCh = make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			for payload := range dispatchCh {
+				handler(payload)
+			}
+		}()
+		defer func() {
+			close(dispatchCh)
+			<-doneCh
+		}()
+	}
+
 	for {
-		n, err := conn.Conn().WaitForNotification(ctx)
+		n, err := rawConn.WaitForNotification(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
 			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = conn.Conn().Close(closeCtx)
+			_ = rawConn.Close(closeCtx)
 			cancel()
 			return err
 		}
-		if handler != nil && n != nil {
-			handler([]byte(n.Payload))
+		if dispatchCh != nil && n != nil {
+			select {
+			case dispatchCh <- []byte(n.Payload):
+			default:
+				// Drop excess notifications rather than wedging the PG LISTEN socket.
+			}
 		}
 	}
 }

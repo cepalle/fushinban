@@ -244,6 +244,39 @@ func TestPostgresStore_Integration(t *testing.T) {
 		t.Fatalf("AppendAudit JSONB NUL escape failed: %v", err)
 	}
 
+	// Verify coalesced ApplyBroksBatch + pgx.CopyFrom (>= 8 perfdata points) path on real PostgreSQL 16.
+	batchHost := prefix + "batch-host"
+	h1Raw, _ := json.Marshal(domain.HostStatus{
+		Name: batchHost, Alias: "v1", Address: "10.88.0.1", Realm: "All", State: domain.HostDown, StateType: domain.StateHard, Output: "first", UpdatedAt: now,
+	})
+	h2Raw, _ := json.Marshal(domain.HostStatus{
+		Name: batchHost, Alias: "v2", Address: "10.88.0.1", Realm: "All", State: domain.HostUp, StateType: domain.StateHard, Output: "coalesced-latest", UpdatedAt: now,
+	})
+	copyPts := make([]domain.PerfdataPoint, 12)
+	for i := range copyPts {
+		copyPts[i] = domain.PerfdataPoint{
+			Time: now.Add(-time.Duration(12-i) * time.Second), HostName: batchHost, ServiceDesc: "", Metric: "copy_metric", Value: float64(i * 10), UOM: "ms",
+		}
+	}
+	perfRaw, _ := json.Marshal(domain.PerfdataBatchPayload{Points: copyPts})
+	if err := st.ApplyBroksBatch(ctx, []domain.Brok{
+		{Seq: 1, Type: domain.BrokHostStatus, Payload: h1Raw},
+		{Seq: 2, Type: domain.BrokHostStatus, Payload: h2Raw},
+		{Seq: 3, Type: domain.BrokPerfdata, Payload: perfRaw},
+	}); err != nil {
+		t.Fatalf("ApplyBroksBatch: %v", err)
+	}
+	gotBatchHost, err := st.GetHost(ctx, batchHost)
+	if err != nil || gotBatchHost.Output != "coalesced-latest" || gotBatchHost.State != domain.HostUp {
+		t.Fatalf("ApplyBroksBatch coalesced host mismatch: %+v err=%v", gotBatchHost, err)
+	}
+	gotCopyPts, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: batchHost, Metric: "copy_metric", From: now.Add(-time.Minute), To: now.Add(time.Minute),
+	})
+	if err != nil || len(gotCopyPts) != 12 {
+		t.Fatalf("ApplyBroksBatch CopyFrom perfdata mismatch: len=%d err=%v", len(gotCopyPts), err)
+	}
+
 	// Verify audit_log TTL pruning on real PostgreSQL by backdating one test row.
 	if err := st.AppendAudit(ctx, "tester", "OLD_AUDIT_TEST", prefix+"old-audit", json.RawMessage(`{"old":true}`)); err != nil {
 		t.Fatalf("AppendAudit old: %v", err)

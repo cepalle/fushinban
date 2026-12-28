@@ -4,7 +4,6 @@ package plugins
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -15,9 +14,20 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/textenc"
+)
+
+var (
+	snmpReqSeq  atomic.Uint32
+	snmpBufPool = sync.Pool{
+		New: func() any {
+			return new([65535]byte)
+		},
+	}
 )
 
 const (
@@ -118,8 +128,7 @@ func checkSNMP(ctx context.Context, args []string) (int, string) {
 	}
 
 	addr := net.JoinHostPort(targetHost, strconv.Itoa(*port))
-	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "udp", addr)
+	conn, err := sharedNetDialer.DialContext(ctx, "udp", addr)
 	if err != nil {
 		return 2, fmt.Sprintf("SNMP CRITICAL - dial %s failed: %v", addr, err)
 	}
@@ -135,7 +144,9 @@ func checkSNMP(ctx context.Context, args []string) (int, string) {
 		return 2, fmt.Sprintf("SNMP CRITICAL - send to %s failed: %v", addr, err)
 	}
 
-	buf := make([]byte, 65535)
+	bufPtr := snmpBufPool.Get().(*[65535]byte)
+	defer snmpBufPool.Put(bufPtr)
+	buf := bufPtr[:]
 	var resp snmpResponse
 	for {
 		n, err := conn.Read(buf)
@@ -222,13 +233,10 @@ func formatPerfLabel(label string) string {
 }
 
 func randomSNMPRequestID() int32 {
-	var b [4]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return int32(time.Now().UnixNano() & 0x7fffffff)
-	}
-	id := int32(binary.BigEndian.Uint32(b[:]) & 0x7fffffff)
+	// Monotonic atomic counter avoids crypto/rand syscalls on every SNMP check.
+	id := int32(snmpReqSeq.Add(1) & 0x7fffffff)
 	if id == 0 {
-		id = 1
+		id = int32(snmpReqSeq.Add(1) & 0x7fffffff)
 	}
 	return id
 }

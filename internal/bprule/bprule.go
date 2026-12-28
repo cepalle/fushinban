@@ -162,6 +162,304 @@ func collectDeps(node Node, lookup StateLookup, seen map[NodeID]bool, deps *[]No
 	}
 }
 
+// CompiledRule holds a bp_rule tree with all host/service wildcard patterns
+// pre-expanded into concrete NodeIDs once at config load time, eliminating
+// O(H*S) glob scans on every evaluation.
+type CompiledRule struct {
+	root         compiledNode
+	Dependencies []NodeID
+}
+
+type compiledKind uint8
+
+const (
+	cKindRef compiledKind = iota
+	cKindNot
+	cKindAnd
+	cKindOr
+	cKindThreshold
+)
+
+type compiledNode struct {
+	kind     compiledKind
+	label    string
+	minOK    int
+	refs     []NodeID       // populated for cKindRef
+	children []compiledNode // populated for cKindNot / cKindAnd / cKindOr / cKindThreshold
+}
+
+// Compile expands all glob wildcards against lookup once and caches concrete Dependencies.
+func Compile(node Node, lookup StateLookup) *CompiledRule {
+	seen := make(map[NodeID]struct{})
+	var deps []NodeID
+	root := compileNode(node, lookup, seen, &deps)
+	return &CompiledRule{
+		root:         root,
+		Dependencies: deps,
+	}
+}
+
+func compileNode(node Node, lookup StateLookup, seen map[NodeID]struct{}, deps *[]NodeID) compiledNode {
+	switch n := node.(type) {
+	case RefNode:
+		ids := expandRef(n, lookup)
+		for _, id := range ids {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				*deps = append(*deps, id)
+			}
+		}
+		return compiledNode{kind: cKindRef, label: n.String(), refs: ids}
+	case NotNode:
+		return compiledNode{kind: cKindNot, children: []compiledNode{compileNode(n.Inner, lookup, seen, deps)}}
+	case AndNode:
+		ch := make([]compiledNode, len(n.Items))
+		for i, it := range n.Items {
+			ch[i] = compileNode(it, lookup, seen, deps)
+		}
+		return compiledNode{kind: cKindAnd, children: ch}
+	case OrNode:
+		ch := make([]compiledNode, len(n.Items))
+		for i, it := range n.Items {
+			ch[i] = compileNode(it, lookup, seen, deps)
+		}
+		return compiledNode{kind: cKindOr, children: ch}
+	case ThresholdNode:
+		ch := make([]compiledNode, len(n.Items))
+		for i, it := range n.Items {
+			ch[i] = compileNode(it, lookup, seen, deps)
+		}
+		return compiledNode{kind: cKindThreshold, minOK: n.MinOK, children: ch}
+	default:
+		return compiledNode{kind: cKindRef}
+	}
+}
+
+// EvalState evaluates a CompiledRule with zero allocations and early short-circuiting.
+func (c *CompiledRule) EvalState(lookup StateLookup) domain.ServiceState {
+	if c == nil {
+		return domain.ServiceUnknown
+	}
+	return evalCompiledState(&c.root, lookup)
+}
+
+func evalCompiledState(n *compiledNode, lookup StateLookup) domain.ServiceState {
+	switch n.kind {
+	case cKindRef:
+		if len(n.refs) == 0 {
+			return domain.ServiceUnknown
+		}
+		worst := domain.ServiceOK
+		for _, id := range n.refs {
+			st := lookupNodeState(id, lookup)
+			if st.Severity() > worst.Severity() {
+				worst = st
+				if worst == domain.ServiceCritical {
+					return domain.ServiceCritical
+				}
+			}
+		}
+		return worst
+	case cKindNot:
+		if len(n.children) == 0 {
+			return domain.ServiceUnknown
+		}
+		switch evalCompiledState(&n.children[0], lookup) {
+		case domain.ServiceOK:
+			return domain.ServiceCritical
+		case domain.ServiceCritical, domain.ServiceWarning:
+			return domain.ServiceOK
+		default:
+			return domain.ServiceUnknown
+		}
+	case cKindAnd:
+		worst := domain.ServiceOK
+		for i := range n.children {
+			st := evalCompiledState(&n.children[i], lookup)
+			if st.Severity() > worst.Severity() {
+				worst = st
+				if worst == domain.ServiceCritical {
+					return domain.ServiceCritical
+				}
+			}
+		}
+		return worst
+	case cKindOr:
+		if len(n.children) == 0 {
+			return domain.ServiceUnknown
+		}
+		best := domain.ServiceCritical
+		for i := range n.children {
+			st := evalCompiledState(&n.children[i], lookup)
+			if i == 0 || st.Severity() < best.Severity() {
+				best = st
+				if best == domain.ServiceOK {
+					return domain.ServiceOK
+				}
+			}
+		}
+		return best
+	case cKindThreshold:
+		okCount := 0
+		nonCritCount := 0
+		total := len(n.children)
+		for i := range n.children {
+			st := evalCompiledState(&n.children[i], lookup)
+			if st == domain.ServiceOK {
+				okCount++
+				nonCritCount++
+				if okCount >= n.minOK {
+					return domain.ServiceOK
+				}
+			} else if st == domain.ServiceWarning {
+				nonCritCount++
+			}
+			remaining := total - (i + 1)
+			if nonCritCount+remaining < n.minOK {
+				return domain.ServiceCritical
+			}
+		}
+		if okCount >= n.minOK {
+			return domain.ServiceOK
+		}
+		if nonCritCount >= n.minOK {
+			return domain.ServiceWarning
+		}
+		return domain.ServiceCritical
+	default:
+		return domain.ServiceUnknown
+	}
+}
+
+const maxExplParts = 16
+
+// Evaluate evaluates a precompiled rule returning state, bounded explanation, and cached dependencies.
+func (c *CompiledRule) Evaluate(lookup StateLookup) EvalResult {
+	if c == nil {
+		return EvalResult{State: domain.ServiceUnknown, Explanation: "nil compiled bp_rule"}
+	}
+	st, expl := evalCompiledWithExpl(&c.root, lookup)
+	return EvalResult{
+		State:        st,
+		Explanation:  expl,
+		Dependencies: c.Dependencies,
+	}
+}
+
+func evalCompiledWithExpl(n *compiledNode, lookup StateLookup) (domain.ServiceState, string) {
+	switch n.kind {
+	case cKindRef:
+		if len(n.refs) == 0 {
+			return domain.ServiceUnknown, fmt.Sprintf("no match for %s", n.label)
+		}
+		if len(n.refs) == 1 {
+			id := n.refs[0]
+			st := lookupNodeState(id, lookup)
+			return st, id.String() + "=" + st.String()
+		}
+		worst := domain.ServiceOK
+		capParts := len(n.refs)
+		if capParts > maxExplParts {
+			capParts = maxExplParts
+		}
+		parts := make([]string, 0, capParts+1)
+		for i, id := range n.refs {
+			st := lookupNodeState(id, lookup)
+			if st.Severity() > worst.Severity() {
+				worst = st
+			}
+			if i < maxExplParts {
+				parts = append(parts, id.String()+"="+st.String())
+			}
+		}
+		if len(n.refs) > maxExplParts {
+			parts = append(parts, fmt.Sprintf("+%d more", len(n.refs)-maxExplParts))
+		}
+		return worst, fmt.Sprintf("%s -> %s (%s)", n.label, worst.String(), strings.Join(parts, ", "))
+	case cKindNot:
+		if len(n.children) == 0 {
+			return domain.ServiceUnknown, "NOT()=UNKNOWN"
+		}
+		st, expl := evalCompiledWithExpl(&n.children[0], lookup)
+		var inv domain.ServiceState
+		switch st {
+		case domain.ServiceOK:
+			inv = domain.ServiceCritical
+		case domain.ServiceCritical, domain.ServiceWarning:
+			inv = domain.ServiceOK
+		default:
+			inv = domain.ServiceUnknown
+		}
+		return inv, fmt.Sprintf("NOT(%s)=%s", expl, inv.String())
+	case cKindAnd:
+		worst := domain.ServiceOK
+		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
+		for i := range n.children {
+			st, expl := evalCompiledWithExpl(&n.children[i], lookup)
+			if st.Severity() > worst.Severity() {
+				worst = st
+			}
+			if i < maxExplParts {
+				parts = append(parts, expl)
+			}
+		}
+		if len(n.children) > maxExplParts {
+			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+		}
+		return worst, fmt.Sprintf("AND(%s)=%s", strings.Join(parts, " & "), worst.String())
+	case cKindOr:
+		if len(n.children) == 0 {
+			return domain.ServiceUnknown, "OR()=UNKNOWN"
+		}
+		best := domain.ServiceCritical
+		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
+		for i := range n.children {
+			st, expl := evalCompiledWithExpl(&n.children[i], lookup)
+			if i == 0 || st.Severity() < best.Severity() {
+				best = st
+			}
+			if i < maxExplParts {
+				parts = append(parts, expl)
+			}
+		}
+		if len(n.children) > maxExplParts {
+			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+		}
+		return best, fmt.Sprintf("OR(%s)=%s", strings.Join(parts, " | "), best.String())
+	case cKindThreshold:
+		okCount := 0
+		nonCritCount := 0
+		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
+		for i := range n.children {
+			st, expl := evalCompiledWithExpl(&n.children[i], lookup)
+			if st == domain.ServiceOK {
+				okCount++
+			}
+			if st == domain.ServiceOK || st == domain.ServiceWarning {
+				nonCritCount++
+			}
+			if i < maxExplParts {
+				parts = append(parts, expl)
+			}
+		}
+		if len(n.children) > maxExplParts {
+			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+		}
+		var result domain.ServiceState
+		switch {
+		case okCount >= n.minOK:
+			result = domain.ServiceOK
+		case nonCritCount >= n.minOK:
+			result = domain.ServiceWarning
+		default:
+			result = domain.ServiceCritical
+		}
+		return result, fmt.Sprintf("%d of %d OK (need %d): [%s]=%s", okCount, len(n.children), n.minOK, strings.Join(parts, ", "), result.String())
+	default:
+		return domain.ServiceUnknown, "unsupported bp_rule node"
+	}
+}
+
 // Evaluate computes the aggregate ServiceState, explanation, and dependencies for node.
 func Evaluate(node Node, lookup StateLookup) EvalResult {
 	seen := make(map[NodeID]bool)

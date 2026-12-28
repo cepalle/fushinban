@@ -6,14 +6,47 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
+
+const (
+	maxRPCResponseBytes = 128 << 20 // 128 MiB cap prevents silent truncation on large retention/config snapshots
+	maxPooledReqBufSize = 256 << 10 // Don't retain giant buffers in sync.Pool
+)
+
+var rpcReqBufPool = sync.Pool{
+	New: func() any {
+		b := &bytes.Buffer{}
+		b.Grow(1024)
+		return b
+	},
+}
+
+func newPooledTransport(timeout time.Duration) *http.Transport {
+	return &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          1024,
+		MaxIdleConnsPerHost:   256,
+		MaxConnsPerHost:       512,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		ForceAttemptHTTP2:     true,
+	}
+}
 
 // Client sends authenticated JSON requests between Shinken daemons.
 type Client struct {
@@ -21,7 +54,7 @@ type Client struct {
 	httpClient *http.Client
 }
 
-// NewClient constructs a pooled RPC Client.
+// NewClient constructs a high-throughput pooled RPC Client.
 func NewClient(token string, timeout time.Duration) *Client {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -29,27 +62,18 @@ func NewClient(token string, timeout time.Duration) *Client {
 	return &Client{
 		token: token,
 		httpClient: &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				MaxIdleConns:        100,
-				MaxIdleConnsPerHost: 20,
-				IdleConnTimeout:     60 * time.Second,
-			},
+			Timeout:   timeout,
+			Transport: newPooledTransport(timeout),
 		},
 	}
 }
 
-// NewClientWithTLS constructs a pooled RPC Client configured with optional TLS / mTLS.
+// NewClientWithTLS constructs a high-throughput pooled RPC Client configured with optional TLS / mTLS.
 func NewClientWithTLS(token string, timeout time.Duration, tlsCfg TLSConfig) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	transport := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 20,
-		IdleConnTimeout:     60 * time.Second,
-		ForceAttemptHTTP2:   true,
-	}
+	transport := newPooledTransport(timeout)
 	if tlsCfg.Enabled() {
 		tc, err := tlsCfg.ClientTLSConfig()
 		if err != nil {
@@ -64,6 +88,13 @@ func NewClientWithTLS(token string, timeout time.Duration, tlsCfg TLSConfig) (*C
 			Transport: transport,
 		},
 	}, nil
+}
+
+// CloseIdleConnections releases idle keep-alive sockets held by the RPC transport.
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
 }
 
 func (c *Client) Ping(ctx context.Context, baseURL string) (PingResponse, error) {
@@ -153,12 +184,22 @@ func (c *Client) PostJSON(ctx context.Context, url string, body, dst any) error 
 
 func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst any) error {
 	var reader io.Reader
+	var buf *bytes.Buffer
 	if body != nil {
-		raw, err := json.Marshal(body)
-		if err != nil {
+		buf = rpcReqBufPool.Get().(*bytes.Buffer)
+		buf.Reset()
+		defer func() {
+			if buf.Cap() <= maxPooledReqBufSize {
+				buf.Reset()
+				rpcReqBufPool.Put(buf)
+			}
+		}()
+		enc := json.NewEncoder(buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(body); err != nil {
 			return err
 		}
-		reader = bytes.NewReader(raw)
+		reader = bytes.NewReader(buf.Bytes())
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
@@ -176,17 +217,20 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 	}
 	defer resp.Body.Close()
 
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-	if err != nil {
-		return err
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("rpc %s %s returned HTTP %d: %s", method, url, resp.StatusCode, strings.TrimSpace(string(respBody)))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return fmt.Errorf("rpc %s %s returned HTTP %d: %s", method, url, resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
-	if dst != nil && len(respBody) > 0 {
-		if err := json.Unmarshal(respBody, dst); err != nil {
-			return fmt.Errorf("decode rpc response from %s: %w", url, err)
-		}
+	if dst == nil {
+		// Drain body so net/http reuses the persistent keep-alive TCP socket.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return nil
 	}
+	dec := json.NewDecoder(io.LimitReader(resp.Body, maxRPCResponseBytes))
+	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("decode rpc response from %s: %w", url, err)
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
 }

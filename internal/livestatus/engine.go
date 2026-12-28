@@ -329,7 +329,10 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 			"acknowledged", "in_downtime", "business_impact", "effective_business_impact",
 			"is_problem", "is_impact", "realm",
 		}
-		hosts, err := st.ListHosts(ctx, store.HostFilter{})
+		// Push simple top-level AND equality filters down to Store/SQL so indexed queries
+		// avoid loading 50k+ hosts into memory when filtering by realm, group, or state.
+		hf := pushdownHostFilter(q.filters)
+		hosts, err := st.ListHosts(ctx, hf)
 		if err != nil {
 			return Result{}, err
 		}
@@ -344,7 +347,9 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 			"acknowledged", "in_downtime", "bp_rule", "business_impact",
 			"effective_business_impact", "is_problem", "is_impact", "realm",
 		}
-		svcs, err := st.ListServices(ctx, store.ServiceFilter{})
+		// Push simple top-level AND filters (host_name, realm, servicegroup, state) down to SQL.
+		sf := pushdownServiceFilter(q.filters)
+		svcs, err := st.ListServices(ctx, sf)
 		if err != nil {
 			return Result{}, err
 		}
@@ -363,9 +368,12 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		svcs, err := st.ListServices(ctx, store.ServiceFilter{})
-		if err != nil {
-			return Result{}, err
+		var svcs []domain.ServiceStatus
+		if hostgroupNeedsServices(q) {
+			svcs, err = st.ListServices(ctx, store.ServiceFilter{})
+			if err != nil {
+				return Result{}, err
+			}
 		}
 		records = buildHostGroupRecords(hosts, svcs)
 
@@ -495,12 +503,20 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		return Result{}, badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons)", q.table)
 	}
 
-	// Apply filter expression tree (implicit AND across remaining stack entries).
+	// Apply filter expression tree (implicit AND across remaining stack entries),
+	// with early-exit on Limit when Stats mode is not active.
 	rootFilter := compoundFilter{op: "and", nodes: q.filters}
-	filtered := make([]map[string]any, 0, len(records))
+	capHint := len(records)
+	if len(q.stats) == 0 && q.limit > 0 && q.limit < capHint {
+		capHint = q.limit
+	}
+	filtered := make([]map[string]any, 0, capHint)
 	for _, rec := range records {
 		if rootFilter.match(rec) {
 			filtered = append(filtered, rec)
+			if len(q.stats) == 0 && q.limit > 0 && len(filtered) >= q.limit {
+				break
+			}
 		}
 	}
 
@@ -513,19 +529,23 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		ColumnHeaders:  q.columnHeaders,
 	}
 
-	// Stats aggregation mode.
+	// Single-pass Stats aggregation mode (better cache locality over large filtered sets).
 	if len(q.stats) > 0 {
 		cols := make([]string, len(q.stats))
-		row := make([]any, len(q.stats))
+		counts := make([]int, len(q.stats))
 		for i, sf := range q.stats {
 			cols[i] = fmt.Sprintf("stats(%s)", sf.label())
-			cnt := 0
-			for _, rec := range filtered {
+		}
+		for _, rec := range filtered {
+			for i, sf := range q.stats {
 				if sf.match(rec) {
-					cnt++
+					counts[i]++
 				}
 			}
-			row[i] = cnt
+		}
+		row := make([]any, len(q.stats))
+		for i, c := range counts {
+			row[i] = c
 		}
 		baseRes.Columns = cols
 		baseRes.Rows = [][]any{row}
@@ -534,19 +554,20 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		return baseRes, nil
 	}
 
-	if q.limit > 0 && len(filtered) > q.limit {
-		filtered = filtered[:q.limit]
-	}
-
 	cols := q.columns
 	if len(cols) == 0 {
 		cols = defaultCols
 	}
+	// Pre-lowercase requested columns once outside the row projection loop (O(K) vs O(N*K)).
+	lowerCols := make([]string, len(cols))
+	for i, c := range cols {
+		lowerCols[i] = strings.ToLower(c)
+	}
 	rows := make([][]any, 0, len(filtered))
 	for _, rec := range filtered {
-		row := make([]any, len(cols))
-		for i, c := range cols {
-			row[i] = rec[strings.ToLower(c)]
+		row := make([]any, len(lowerCols))
+		for i, lc := range lowerCols {
+			row[i] = rec[lc]
 		}
 		rows = append(rows, row)
 	}
@@ -930,34 +951,129 @@ func buildServiceGroupRecords(svcs []domain.ServiceStatus) []map[string]any {
 	return records
 }
 
+func pushdownHostFilter(filters []filterNode) store.HostFilter {
+	var f store.HostFilter
+	for _, node := range filters {
+		lf, ok := node.(leafFilter)
+		if !ok {
+			continue
+		}
+		switch lf.field {
+		case "realm":
+			if lf.op == "=" || lf.op == "==" {
+				f.Realm = lf.value
+			}
+		case "groups", "host_groups":
+			if lf.op == ">=" || lf.op == "=" || lf.op == "==" {
+				f.HostGroup = lf.value
+			}
+		case "state":
+			if lf.op == "=" || lf.op == "==" {
+				switch strings.ToUpper(lf.value) {
+				case "0", "UP":
+					f.State = "UP"
+				case "1", "DOWN":
+					f.State = "DOWN"
+				case "2", "UNREACHABLE":
+					f.State = "UNREACHABLE"
+				case "3", "PENDING":
+					f.State = "PENDING"
+				}
+			}
+		}
+	}
+	return f
+}
+
+func pushdownServiceFilter(filters []filterNode) store.ServiceFilter {
+	var f store.ServiceFilter
+	for _, node := range filters {
+		lf, ok := node.(leafFilter)
+		if !ok {
+			continue
+		}
+		switch lf.field {
+		case "host_name":
+			if lf.op == "=" || lf.op == "==" {
+				f.HostName = lf.value
+			}
+		case "realm":
+			if lf.op == "=" || lf.op == "==" {
+				f.Realm = lf.value
+			}
+		case "groups", "service_groups":
+			if lf.op == ">=" || lf.op == "=" || lf.op == "==" {
+				f.ServiceGroup = lf.value
+			}
+		case "state":
+			if lf.op == "=" || lf.op == "==" {
+				switch strings.ToUpper(lf.value) {
+				case "0", "OK":
+					f.State = "OK"
+				case "1", "WARNING":
+					f.State = "WARNING"
+				case "2", "CRITICAL":
+					f.State = "CRITICAL"
+				case "3", "UNKNOWN":
+					f.State = "UNKNOWN"
+				case "4", "PENDING":
+					f.State = "PENDING"
+				}
+			}
+		}
+	}
+	return f
+}
+
+func hostgroupNeedsServices(q parsedQuery) bool {
+	if len(q.columns) == 0 && len(q.filters) == 0 && len(q.stats) == 0 {
+		// Default hostgroup columns don't include service counts!
+		return false
+	}
+	for _, c := range q.columns {
+		if strings.Contains(strings.ToLower(c), "service") {
+			return true
+		}
+	}
+	var checkNode func(n filterNode) bool
+	checkNode = func(n filterNode) bool {
+		switch v := n.(type) {
+		case leafFilter:
+			return strings.Contains(v.field, "service")
+		case compoundFilter:
+			for _, child := range v.nodes {
+				if checkNode(child) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, f := range q.filters {
+		if checkNode(f) {
+			return true
+		}
+	}
+	for _, s := range q.stats {
+		if checkNode(s) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchValue(actual any, op, want string, re *regexp.Regexp) bool {
 	if list, ok := actual.([]string); ok {
 		return matchStringSlice(list, op, want, re)
 	}
-	actStr := ""
-	if actual != nil {
-		switch v := actual.(type) {
-		case time.Time:
-			if !v.IsZero() {
-				actStr = strconv.FormatInt(v.Unix(), 10)
-			}
-		default:
-			actStr = fmt.Sprintf("%v", actual)
-		}
-	}
-	switch op {
-	case "=", "==":
-		return strings.EqualFold(actStr, want)
-	case "!=":
-		return !strings.EqualFold(actStr, want)
-	case "~":
-		return re != nil && re.MatchString(actStr)
-	case "!~":
-		return re != nil && !re.MatchString(actStr)
-	case "<", "<=", ">", ">=":
-		af, errA := strconv.ParseFloat(actStr, 64)
+	// Fast typed numeric path avoids fmt.Sprintf("%v") reflection on 500k+ records.
+	if op == "<" || op == "<=" || op == ">" || op == ">=" {
 		wf, errW := strconv.ParseFloat(want, 64)
-		if errA != nil || errW != nil {
+		if errW != nil {
+			return false
+		}
+		af, ok := toFloat64Fast(actual)
+		if !ok {
 			return false
 		}
 		switch op {
@@ -971,7 +1087,71 @@ func matchValue(actual any, op, want string, re *regexp.Regexp) bool {
 			return af >= wf
 		}
 	}
+
+	actStr := toStringFast(actual)
+	switch op {
+	case "=", "==":
+		return strings.EqualFold(actStr, want)
+	case "!=":
+		return !strings.EqualFold(actStr, want)
+	case "~":
+		return re != nil && re.MatchString(actStr)
+	case "!~":
+		return re != nil && !re.MatchString(actStr)
+	}
 	return false
+}
+
+func toFloat64Fast(v any) (float64, bool) {
+	switch x := v.(type) {
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case uint64:
+		return float64(x), true
+	case float64:
+		return x, true
+	case time.Time:
+		if x.IsZero() {
+			return 0, false
+		}
+		return float64(x.Unix()), true
+	case string:
+		f, err := strconv.ParseFloat(x, 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func toStringFast(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case time.Time:
+		if x.IsZero() {
+			return ""
+		}
+		return strconv.FormatInt(x.Unix(), 10)
+	default:
+		return fmt.Sprintf("%v", v)
+	}
 }
 
 func matchStringSlice(list []string, op, want string, re *regexp.Regexp) bool {

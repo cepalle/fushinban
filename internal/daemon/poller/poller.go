@@ -10,10 +10,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
+)
+
+const (
+	resultBatchMaxSize   = 64
+	resultBatchFlushTime = 35 * time.Millisecond
 )
 
 // Options configures a Poller daemon.
@@ -32,7 +39,8 @@ type Options struct {
 }
 
 // Daemon implements the Shinken Poller role: leases due checks from active
-// Schedulers, executes them concurrently, and returns results.
+// Schedulers concurrently with strict capacity accounting, executes them across
+// a bounded goroutine pool, and returns results in micro-batched RPCs.
 type Daemon struct {
 	opts      Options
 	clk       clock.Clock
@@ -66,7 +74,7 @@ func New(opts Options) *Daemon {
 		opts.Version = "1.0.0"
 	}
 	if opts.Workers <= 0 {
-		opts.Workers = 16
+		opts.Workers = 32
 	}
 	if opts.Runner == nil {
 		opts.Runner = plugins.NewHybridRunner()
@@ -97,8 +105,29 @@ func (d *Daemon) Handler() http.Handler {
 	return rpc.AuthMiddleware(d.opts.Token, mux)
 }
 
+type job struct {
+	schedURL string
+	req      domain.CheckRequest
+}
+
+type completedResult struct {
+	schedURL string
+	res      domain.CheckResult
+}
+
 func (d *Daemon) Run(ctx context.Context) error {
 	jobs := make(chan job, d.opts.Workers*2)
+	resultsCh := make(chan completedResult, d.opts.Workers*4)
+
+	// Dedicated micro-batching flusher reduces SubmitResults RPCs by up to 64x
+	// and keeps worker goroutines completely non-blocking on Scheduler RPC latency.
+	var flusherWG sync.WaitGroup
+	flusherWG.Add(1)
+	go func() {
+		defer flusherWG.Done()
+		d.runResultFlusher(ctx, resultsCh)
+	}()
+
 	var wg sync.WaitGroup
 	for range d.opts.Workers {
 		wg.Add(1)
@@ -112,18 +141,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 				d.totalNs.Add(time.Since(start).Nanoseconds())
 				d.executed.Add(1)
 				d.inFlight.Add(-1)
-				if err := d.client.SubmitResults(ctx, j.schedURL, rpc.SubmitResultsRequest{
-					PollerName: d.opts.Name,
-					Results:    []domain.CheckResult{res},
-				}); err != nil && ctx.Err() == nil {
-					d.errors.Add(1)
-					d.logger.Warn("submit check result failed", "scheduler", j.schedURL, "err", err)
-				}
+				resultsCh <- completedResult{schedURL: j.schedURL, res: res}
 			}
 		}()
 	}
 
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 
 loop:
@@ -137,15 +160,82 @@ loop:
 	}
 	close(jobs)
 	wg.Wait()
+	close(resultsCh)
+	flusherWG.Wait()
 	return nil
 }
 
-type job struct {
-	schedURL string
-	req      domain.CheckRequest
+func (d *Daemon) runResultFlusher(ctx context.Context, resultsCh <-chan completedResult) {
+	pending := make(map[string][]domain.CheckResult)
+	ticker := time.NewTicker(resultBatchFlushTime)
+	defer ticker.Stop()
+
+	flushURL := func(url string, batch []domain.CheckResult) {
+		if len(batch) == 0 {
+			return
+		}
+		submitCtx := ctx
+		var cancel context.CancelFunc
+		if submitCtx.Err() != nil {
+			// Best-effort final drain on graceful shutdown.
+			submitCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+		}
+		if err := d.client.SubmitResults(submitCtx, url, rpc.SubmitResultsRequest{
+			PollerName: d.opts.Name,
+			Results:    batch,
+		}); err != nil && ctx.Err() == nil {
+			d.errors.Add(1)
+			d.logger.Warn("submit check result batch failed", "scheduler", url, "count", len(batch), "err", err)
+		}
+	}
+
+	flushAll := func() {
+		if len(pending) == 0 {
+			return
+		}
+		if len(pending) == 1 {
+			for url, batch := range pending {
+				flushURL(url, batch)
+				delete(pending, url)
+			}
+			return
+		}
+		var wg sync.WaitGroup
+		for url, batch := range pending {
+			u := url
+			b := batch
+			delete(pending, u)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				flushURL(u, b)
+			}()
+		}
+		wg.Wait()
+	}
+
+	for {
+		select {
+		case item, ok := <-resultsCh:
+			if !ok {
+				flushAll()
+				return
+			}
+			b := append(pending[item.schedURL], item.res)
+			if len(b) >= resultBatchMaxSize {
+				delete(pending, item.schedURL)
+				flushURL(item.schedURL, b)
+			} else {
+				pending[item.schedURL] = b
+			}
+		case <-ticker.C:
+			flushAll()
+		}
+	}
 }
 
-func (d *Daemon) pollOnce(ctx context.Context, jobs chan<- job) {
+func (d *Daemon) pollOnce(ctx context.Context, jobs chan job) {
 	d.mu.RLock()
 	active := d.active
 	scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
@@ -154,6 +244,14 @@ func (d *Daemon) pollOnce(ctx context.Context, jobs chan<- job) {
 		return
 	}
 
+	// Capacity-aware leasing: never lease more checks than free channel buffer slots,
+	// preventing over-leasing and 30s lease expiration duplicate storms.
+	freeSlots := cap(jobs) - len(jobs)
+	if freeSlots <= 0 {
+		return
+	}
+
+	targets := make([]string, 0, len(scheds))
 	for _, s := range scheds {
 		if !s.Active {
 			continue
@@ -161,27 +259,52 @@ func (d *Daemon) pollOnce(ctx context.Context, jobs chan<- job) {
 		if d.opts.Realm != "All" && s.Realm != "" && s.Realm != "All" && s.Realm != d.opts.Realm {
 			continue
 		}
-		url := s.BaseURL()
-		resp, err := d.client.LeaseChecks(ctx, url, rpc.LeaseChecksRequest{
-			PollerName: d.opts.Name,
-			Realm:      d.opts.Realm,
-			Max:        d.opts.Workers,
-		})
-		if err != nil {
-			if ctx.Err() == nil {
-				d.errors.Add(1)
-				d.logger.Debug("lease checks failed", "scheduler", url, "err", err)
-			}
-			continue
-		}
-		for _, chk := range resp.Checks {
-			select {
-			case jobs <- job{schedURL: url, req: chk}:
-			case <-ctx.Done():
-				return
-			}
-		}
+		targets = append(targets, s.BaseURL())
 	}
+	if len(targets) == 0 {
+		return
+	}
+
+	perSched := (freeSlots + len(targets) - 1) / len(targets)
+	if perSched > d.opts.Workers {
+		perSched = d.opts.Workers
+	}
+	if perSched < 1 {
+		perSched = 1
+	}
+
+	// Poll all active schedulers concurrently with a bounded 3s lease timeout so one
+	// stalled scheduler never head-of-line blocks healthy peers.
+	var g errgroup.Group
+	g.SetLimit(16)
+	for _, u := range targets {
+		schedURL := u
+		g.Go(func() error {
+			leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			resp, err := d.client.LeaseChecks(leaseCtx, schedURL, rpc.LeaseChecksRequest{
+				PollerName: d.opts.Name,
+				Realm:      d.opts.Realm,
+				Max:        perSched,
+			})
+			if err != nil {
+				if ctx.Err() == nil {
+					d.errors.Add(1)
+					d.logger.Debug("lease checks failed", "scheduler", schedURL, "err", err)
+				}
+				return nil
+			}
+			for _, chk := range resp.Checks {
+				select {
+				case jobs <- job{schedURL: schedURL, req: chk}:
+				case <-ctx.Done():
+					return nil
+				}
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
 }
 
 func (d *Daemon) Info() domain.DaemonInfo {

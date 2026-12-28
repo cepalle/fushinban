@@ -20,12 +20,23 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	rc := http.NewResponseController(w)
+	writeFrame := func(format string, args ...any) bool {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if _, err := fmt.Fprintf(w, format, args...); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
 	ch, cancel := s.broker.Subscribe()
 	defer cancel()
 
 	// Send immediate connected frame so clients transition to LIVE right away.
-	_, _ = fmt.Fprintf(w, "event: connected\ndata: {\"status\":\"live\"}\n\n")
-	flusher.Flush()
+	if !writeFrame("event: connected\ndata: {\"status\":\"live\"}\n\n") {
+		return
+	}
 
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
@@ -35,8 +46,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			_, _ = fmt.Fprintf(w, ": ping\n\n")
-			flusher.Flush()
+			if !writeFrame(": ping\n\n") {
+				return
+			}
 		case ev, open := <-ch:
 			if !open {
 				return
@@ -45,8 +57,9 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				continue
 			}
-			_, _ = fmt.Fprintf(w, "event: update\ndata: %s\n\n", raw)
-			flusher.Flush()
+			if !writeFrame("event: update\ndata: %s\n\n", raw) {
+				return
+			}
 		}
 	}
 }

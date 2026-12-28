@@ -14,10 +14,17 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
+
+var nrpeBufPool = sync.Pool{
+	New: func() any {
+		return new([nrpePacketSizeV2]byte)
+	},
+}
 
 const (
 	nrpePacketVersion2  = 2
@@ -127,13 +134,14 @@ func checkNRPE(ctx context.Context, args []string) (int, string) {
 	addr := net.JoinHostPort(targetHost, strconv.Itoa(*port))
 	var conn net.Conn
 	if *noTLS {
-		dialer := &net.Dialer{}
-		conn, err = dialer.DialContext(ctx, "tcp", addr)
+		conn, err = sharedNetDialer.DialContext(ctx, "tcp", addr)
 	} else {
 		tlsDialer := &tls.Dialer{
+			NetDialer: sharedNetDialer,
 			Config: &tls.Config{
 				ServerName:         targetHost,
 				InsecureSkipVerify: *insecure, //nolint:gosec
+				ClientSessionCache: sharedTLSSessionCache,
 			},
 		}
 		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
@@ -153,12 +161,13 @@ func checkNRPE(ctx context.Context, args []string) (int, string) {
 		return 2, fmt.Sprintf("NRPE CRITICAL - send query to %s failed: %v", addr, err)
 	}
 
-	var respRaw [nrpePacketSizeV2]byte
-	if _, err := io.ReadFull(conn, respRaw[:]); err != nil {
+	respBuf := nrpeBufPool.Get().(*[nrpePacketSizeV2]byte)
+	defer nrpeBufPool.Put(respBuf)
+	if _, err := io.ReadFull(conn, respBuf[:]); err != nil {
 		return 2, fmt.Sprintf("NRPE CRITICAL - read response from %s failed: %v", addr, err)
 	}
 
-	respPkt, err := decodeNRPEv2Packet(respRaw)
+	respPkt, err := decodeNRPEv2Packet(*respBuf)
 	if err != nil {
 		return 3, fmt.Sprintf("NRPE UNKNOWN - %v", err)
 	}
