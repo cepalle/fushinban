@@ -3,6 +3,7 @@
 package graph
 
 import (
+	"cmp"
 	"slices"
 	"sort"
 
@@ -504,6 +505,12 @@ func Analyze(
 		}
 	}
 	sort.Strings(res.ChangedHosts)
+	slices.SortFunc(res.ChangedServices, func(a, b domain.ServiceKey) int {
+		if c := cmp.Compare(a.HostName, b.HostName); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Description, b.Description)
+	})
 	return res
 }
 

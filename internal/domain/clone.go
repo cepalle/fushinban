@@ -4,6 +4,41 @@ package domain
 
 import "time"
 
+// Clone returns a deep copy of Realm.
+func (r Realm) Clone() Realm {
+	cp := r
+	cp.RealmMembers = cloneStrings(r.RealmMembers)
+	return cp
+}
+
+// Clone returns a deep copy of SatelliteConfig.
+func (s SatelliteConfig) Clone() SatelliteConfig {
+	cp := s
+	cp.Modules = cloneStrings(s.Modules)
+	return cp
+}
+
+// Clone returns a deep copy of CheckRequest.
+func (r CheckRequest) Clone() CheckRequest {
+	cp := r
+	cp.CommandArgs = cloneStrings(r.CommandArgs)
+	return cp
+}
+
+// Clone returns a deep copy of NotificationRequest.
+func (r NotificationRequest) Clone() NotificationRequest {
+	cp := r
+	cp.CommandArgs = cloneStrings(r.CommandArgs)
+	return cp
+}
+
+// Clone returns a deep copy of Acknowledgement.
+func (a Acknowledgement) Clone() Acknowledgement {
+	cp := a
+	cp.ExpiresAt = cloneTime(a.ExpiresAt)
+	return cp
+}
+
 // Clone returns a deep copy of Host with all slices and maps independently allocated.
 func (h Host) Clone() Host {
 	cp := h

@@ -152,7 +152,7 @@ func (b *objectBuilder) buildHostDependencies() {
 		execCrit := getList(blk, "execution_failure_criteria")
 		notifCrit := getList(blk, "notification_failure_criteria")
 		depPeriod := getStr(blk, "dependency_period")
-		inheritsParent := getBool(blk, "inherits_parent", false)
+		inheritsParent := getBool(blk, "inherits_parent", false, func(msg string) { b.addErr("hostdependency", blk, msg) })
 		for _, m := range masters {
 			for _, d := range dependents {
 				if m == d {
@@ -180,7 +180,7 @@ func (b *objectBuilder) buildServiceDependencies() {
 		execCrit := getList(blk, "execution_failure_criteria")
 		notifCrit := getList(blk, "notification_failure_criteria")
 		depPeriod := getStr(blk, "dependency_period")
-		inheritsParent := getBool(blk, "inherits_parent", false)
+		inheritsParent := getBool(blk, "inherits_parent", false, func(msg string) { b.addErr("servicedependency:"+ms, blk, msg) })
 		for _, m := range masters {
 			for _, d := range dependents {
 				if m == d && ms == ds {

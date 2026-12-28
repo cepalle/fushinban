@@ -161,7 +161,10 @@ export interface ImpactGraphParams {
   max_nodes?: number;
 }
 
-export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function apiRequestWithResponse<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<{ data: T; response: Response }> {
   const headers = new Headers(init.headers);
   if (sessionState.bearerToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${sessionState.bearerToken}`);
@@ -213,7 +216,12 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
     }
     throw new ApiError(resp.status, detail, errors, problem);
   }
-  return (await resp.json()) as T;
+  return { data: (await resp.json()) as T, response: resp };
+}
+
+export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const { data } = await apiRequestWithResponse<T>(path, init);
+  return data;
 }
 
 function buildQuery(entries: Record<string, string | number | boolean | undefined>): string {
@@ -342,6 +350,37 @@ export const api = {
       `/api/v1/history?${qs.toString()}`,
     );
   },
+  historyPage: async (
+    type: 'state' | 'notification' | 'audit',
+    q = '',
+    limit = 100,
+    params: { cursor?: string; offset?: number } = {},
+  ): Promise<{
+    items: Array<StateHistoryEntry | NotificationLogEntry | AuditEntry>;
+    next_cursor?: string;
+    total?: number;
+  }> => {
+    const qs = new URLSearchParams({ type, limit: String(limit) });
+    if (params.cursor) {
+      qs.set('cursor', params.cursor);
+    } else if (params.offset && params.offset > 0) {
+      qs.set('offset', String(params.offset));
+    }
+    if (q) qs.set('q', q);
+    const { data, response } = await apiRequestWithResponse<
+      | Array<StateHistoryEntry | NotificationLogEntry | AuditEntry>
+      | PaginatedResponse<StateHistoryEntry | NotificationLogEntry | AuditEntry>
+    >(`/api/v1/history?${qs.toString()}`);
+    const headerCursor = response.headers.get('X-Next-Cursor') || undefined;
+    if (Array.isArray(data)) {
+      return { items: data, next_cursor: headerCursor };
+    }
+    return {
+      items: data.items ?? [],
+      next_cursor: data.next_cursor || headerCursor,
+      total: data.total,
+    };
+  },
   topology: () => apiRequest<TopologySnapshot>('/api/v1/topology'),
   impactGraph: (params: ImpactGraphParams = {}) => {
     const qs = buildQuery({
@@ -352,6 +391,7 @@ export const api = {
     return apiRequest<ImpactGraphData>(`/api/v1/impact-graph${qs ? `?${qs}` : ''}`);
   },
   configObjects: () => apiRequest<ConfigObjectsResponse>('/api/v1/config'),
+  getConfigContacts: () => apiRequest<string[]>('/api/v1/config/contacts'),
   validateConfig: (content: string, filename = 'sandbox.cfg') =>
     apiRequest<ValidationResult>('/api/v1/config/validate', {
       method: 'POST',
@@ -474,10 +514,13 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  deleteConfigFile: (path: string) =>
-    apiRequest<CommandOkResponse>(`/api/v1/config/file?path=${encodeURIComponent(path)}`, {
+  deleteConfigFile: (path: string, expectedSha256?: string) => {
+    const qs = new URLSearchParams({ path });
+    if (expectedSha256) qs.set('expected_sha256', expectedSha256);
+    return apiRequest<CommandOkResponse>(`/api/v1/config/file?${qs.toString()}`, {
       method: 'DELETE',
-    }),
+    });
+  },
   listConfigRevisions: (path?: string) =>
     apiRequest<ConfigRevision[]>(
       `/api/v1/config/revisions${path ? `?path=${encodeURIComponent(path)}` : ''}`,

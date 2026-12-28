@@ -99,3 +99,36 @@ func TestParentsOf_DefensiveCopy(t *testing.T) {
 		t.Fatalf("expected nil parents for root host, got %v", got)
 	}
 }
+
+func TestAnalyze_ChangedServicesSortedDeterministically(t *testing.T) {
+	hostsCfg := []domain.Host{{Name: "a"}, {Name: "b"}}
+	servicesCfg := []domain.Service{
+		{HostName: "b", Description: "Z"},
+		{HostName: "a", Description: "B"},
+		{HostName: "a", Description: "A"},
+	}
+	g := New(hostsCfg, servicesCfg, nil, nil, nil)
+	hosts := map[string]*domain.HostStatus{
+		"a": {Name: "a", State: domain.HostUp},
+		"b": {Name: "b", State: domain.HostUp},
+	}
+	services := map[domain.ServiceKey]*domain.ServiceStatus{
+		{HostName: "b", Description: "Z"}: {HostName: "b", Description: "Z", State: domain.ServiceCritical},
+		{HostName: "a", Description: "B"}: {HostName: "a", Description: "B", State: domain.ServiceCritical},
+		{HostName: "a", Description: "A"}: {HostName: "a", Description: "A", State: domain.ServiceCritical},
+	}
+	res := Analyze(g, hosts, services)
+	want := []domain.ServiceKey{
+		{HostName: "a", Description: "A"},
+		{HostName: "a", Description: "B"},
+		{HostName: "b", Description: "Z"},
+	}
+	if len(res.ChangedServices) != len(want) {
+		t.Fatalf("expected %d changed services, got %v", len(want), res.ChangedServices)
+	}
+	for i := range want {
+		if res.ChangedServices[i] != want[i] {
+			t.Fatalf("ChangedServices[%d] = %+v, want %+v (full=%+v)", i, res.ChangedServices[i], want[i], res.ChangedServices)
+		}
+	}
+}

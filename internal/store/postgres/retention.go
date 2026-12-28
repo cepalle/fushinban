@@ -38,6 +38,7 @@ func normalizeRetentionPolicy(policy store.RetentionPolicy) store.RetentionPolic
 const (
 	retentionAdvisoryLockID int64  = 776877707779
 	retentionJobName        string = "retention"
+	retentionBatchSize      int    = 10000
 )
 
 var dailyPerfdataPartitionRe = regexp.MustCompile(`^perfdata_points_(\d{8})$`)
@@ -54,7 +55,6 @@ func (s *Store) EnsurePerfdataPartitions(ctx context.Context, now time.Time, day
 	}
 	baseDay := time.Date(now.UTC().Year(), now.UTC().Month(), now.UTC().Day(), 0, 0, 0, 0, time.UTC)
 
-	// Confirm perfdata_points is declaratively partitioned (relkind = 'p').
 	var relkind string
 	err := s.pool.QueryRow(ctx, `
 		SELECT c.relkind::TEXT
@@ -106,7 +106,6 @@ func (s *Store) createDailyPerfdataPartition(ctx context.Context, partName strin
 		return err
 	}
 
-	// Re-check inside tx in case another Broker created it concurrently.
 	var exists bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
@@ -121,8 +120,11 @@ func (s *Store) createDailyPerfdataPartition(ctx context.Context, partName strin
 		return tx.Commit(ctx)
 	}
 
-	// If rows for this day previously fell into perfdata_points_default, move them aside
-	// before attaching the new partition so PostgreSQL default-partition validation succeeds.
+	// Serialize writers against perfdata_points_default before checking/moving rows.
+	if _, err := tx.Exec(ctx, "LOCK TABLE perfdata_points_default IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		return fmt.Errorf("lock default partition for %s: %w", partName, err)
+	}
+
 	var hasDefaultRows bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
@@ -170,10 +172,36 @@ func (s *Store) createDailyPerfdataPartition(ctx context.Context, partName strin
 	return tx.Commit(ctx)
 }
 
-// RunRetentionMaintenance aggregates ONLY complete closed hours of perfdata_points into
-// perfdata_hourly, persists the rollup watermark in maintenance_runs, drops expired daily
-// perfdata partitions in O(1), and prunes expired rows across history, notification, audit,
-// operational, OIDC state, and outbox tables.
+func (s *Store) batchDelete(ctx context.Context, table, whereClause string, cutoff time.Time) (int64, error) {
+	ident := pgx.Identifier{table}.Sanitize()
+	sql := fmt.Sprintf(`
+		DELETE FROM %s
+		WHERE ctid IN (
+			SELECT ctid FROM %s
+			WHERE %s
+			LIMIT %d
+		)
+	`, ident, ident, whereClause, retentionBatchSize)
+
+	var total int64
+	for {
+		tag, err := s.pool.Exec(ctx, sql, cutoff)
+		if err != nil {
+			return total, err
+		}
+		n := tag.RowsAffected()
+		total += n
+		if n < int64(retentionBatchSize) {
+			break
+		}
+	}
+	return total, nil
+}
+
+// RunRetentionMaintenance aggregates complete closed hours of perfdata_points into
+// perfdata_hourly (with 1h lookback or full backfill when policy.BackfillRollups is true),
+// persists the rollup watermark in maintenance_runs, drops expired daily perfdata partitions
+// in O(1), and batch-prunes expired rows in 10,000-row chunks.
 func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
 	policy = normalizeRetentionPolicy(policy)
 	now := time.Now().UTC()
@@ -193,11 +221,12 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_, _ = lockConn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", retentionAdvisoryLockID) //nolint:errcheck // best-effort advisory unlock before releasing connection
-		cancel()
+		defer cancel()
+		if _, uerr := lockConn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", retentionAdvisoryLockID); uerr != nil {
+			_ = lockConn.Conn().Close(unlockCtx)
+		}
 	}()
 
-	// Ensure upcoming daily partitions exist ahead of ingestion.
 	if err := s.EnsurePerfdataPartitions(ctx, now, 7); err != nil {
 		return domain.RetentionStats{}, fmt.Errorf("ensure perfdata partitions: %w", err)
 	}
@@ -209,11 +238,8 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	auditCutoff := now.Add(-time.Duration(policy.AuditDays) * 24 * time.Hour)
 
 	currentHour := now.Truncate(time.Hour)
-	// Safe lower bound for updating existing closed hours: strictly after the partially-pruned boundary hour.
 	safeUpdateBoundary := perfdataCutoff.Truncate(time.Hour).Add(time.Hour)
 
-	// Read persisted last_rollup_hour from maintenance_runs so restarts and peer Brokers
-	// share one durable incremental watermark.
 	var lastRollupHour *time.Time
 	err = s.pool.QueryRow(ctx, `
 		SELECT last_rollup_hour FROM maintenance_runs WHERE job_name = $1
@@ -223,15 +249,17 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 
 	rollupFrom := hourlyCutoff.Truncate(time.Hour)
-	if lastRollupHour != nil {
-		incFrom := lastRollupHour.UTC().Truncate(time.Hour)
+	if policy.BackfillRollups {
+		safeUpdateBoundary = rollupFrom
+	} else if lastRollupHour != nil {
+		// Look back at least 1 hour to catch late-arriving samples near the previous boundary.
+		incFrom := lastRollupHour.UTC().Truncate(time.Hour).Add(-time.Hour)
 		if incFrom.After(rollupFrom) {
 			rollupFrom = incFrom
 		}
 	}
 
-	// Step 1: Roll up ONLY complete closed hours (time < currentHour) BEFORE pruning raw partitions/rows.
-	// Never overwrite already-rolled-up closed hours older than perfdataCutoff + 1h.
+	// Step 1: Roll up complete closed hours (time < currentHour) BEFORE any DROP/DELETE.
 	var rolledUp int64
 	if rollupFrom.Before(currentHour) {
 		rollupTag, err := s.pool.Exec(ctx, `
@@ -277,34 +305,49 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 	pruned += droppedRows
 
-	// Step 3: Prune remaining expired rows in straddling partition, default partition, and other tables.
+	// Step 3: Batched 10,000-row deletes (default partition only when perfdata_points is partitioned).
+	var perfRelkind string
+	if err := s.pool.QueryRow(ctx, `
+		SELECT c.relkind::TEXT
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema() AND c.relname = 'perfdata_points'
+	`).Scan(&perfRelkind); err != nil {
+		return domain.RetentionStats{}, fmt.Errorf("check perfdata_points relkind for prune: %w", err)
+	}
+
 	type pruneStep struct {
-		name   string
-		sql    string
+		table  string
+		where  string
 		cutoff time.Time
 	}
+	perfTable := "perfdata_points_default"
+	if perfRelkind != "p" {
+		perfTable = "perfdata_points"
+	}
 	steps := []pruneStep{
-		{name: "perfdata_points", sql: "DELETE FROM perfdata_points WHERE time < $1", cutoff: perfdataCutoff},
-		{name: "perfdata_hourly", sql: "DELETE FROM perfdata_hourly WHERE bucket < $1", cutoff: hourlyCutoff},
-		{name: "state_history", sql: "DELETE FROM state_history WHERE occurred_at < $1", cutoff: historyCutoff},
-		{name: "notifications", sql: "DELETE FROM notifications WHERE occurred_at < $1", cutoff: notifCutoff},
-		{name: "audit_log", sql: "DELETE FROM audit_log WHERE occurred_at < $1", cutoff: auditCutoff},
-		{name: "downtimes", sql: "DELETE FROM downtimes WHERE end_time < $1 AND (cancelled = TRUE OR active = FALSE)", cutoff: historyCutoff},
-		{name: "contact_downtimes", sql: "DELETE FROM contact_downtimes WHERE end_time < $1 AND (cancelled = TRUE OR active = FALSE)", cutoff: historyCutoff},
-		{name: "acknowledgements", sql: "DELETE FROM acknowledgements WHERE active = FALSE AND created_at < $1", cutoff: historyCutoff},
-		{name: "oidc_states", sql: "DELETE FROM oidc_states WHERE expires_at < $1", cutoff: now},
-		{name: "notification_outbox", sql: "DELETE FROM notification_outbox WHERE status IN ('delivered', 'dead_letter') AND updated_at < $1", cutoff: notifCutoff},
+		{table: perfTable, where: "time < $1", cutoff: perfdataCutoff},
+		{table: "perfdata_hourly", where: "bucket < $1", cutoff: hourlyCutoff},
+		{table: "perfdata_metric_catalog", where: "last_seen < $1", cutoff: hourlyCutoff},
+		{table: "state_history", where: "occurred_at < $1", cutoff: historyCutoff},
+		{table: "notifications", where: "occurred_at < $1", cutoff: notifCutoff},
+		{table: "audit_log", where: "occurred_at < $1", cutoff: auditCutoff},
+		{table: "downtimes", where: "end_time < $1 AND (cancelled = TRUE OR active = FALSE)", cutoff: historyCutoff},
+		{table: "contact_downtimes", where: "end_time < $1 AND (cancelled = TRUE OR active = FALSE)", cutoff: historyCutoff},
+		{table: "acknowledgements", where: "active = FALSE AND created_at < $1", cutoff: historyCutoff},
+		{table: "oidc_states", where: "expires_at < $1", cutoff: now},
+		{table: "sse_tickets", where: "expires_at < $1", cutoff: now},
+		{table: "notification_outbox", where: "status IN ('delivered', 'dead_letter') AND updated_at < $1", cutoff: notifCutoff},
 	}
 
 	for _, stp := range steps {
-		tag, err := s.pool.Exec(ctx, stp.sql, stp.cutoff)
+		deleted, err := s.batchDelete(ctx, stp.table, stp.where, stp.cutoff)
 		if err != nil {
-			return domain.RetentionStats{}, fmt.Errorf("prune %s: %w", stp.name, err)
+			return domain.RetentionStats{}, fmt.Errorf("prune %s: %w", stp.table, err)
 		}
-		pruned += tag.RowsAffected()
+		pruned += deleted
 	}
 
-	// Refresh planner/catalog statistics after rollup & pruning so pg_class.reltuples is immediately fresh.
 	for _, tbl := range []string{"perfdata_points", "perfdata_hourly", "state_history", "notifications", "audit_log"} {
 		_, _ = s.pool.Exec(ctx, "ANALYZE "+tbl) //nolint:errcheck // best-effort planner statistics refresh
 	}
@@ -395,10 +438,8 @@ func (s *Store) dropExpiredPerfdataPartitions(ctx context.Context, perfdataCutof
 	return droppedRows, nil
 }
 
-// GetRetentionStats returns instant O(1) pg_class.reltuples estimates (summed across partitions
-// for partitioned tables, with pg_stat_user_tables fallback before first ANALYZE) and reads
-// last_run_at / pruned_last_run / rolled_up_last_run from maintenance_runs so all peer Brokers
-// report consistent maintenance statistics.
+// GetRetentionStats returns instant O(1) row count estimates combining pg_class.reltuples
+// and pg_stat_user_tables.n_live_tup (avoiding the reltuples=0 trap on fresh/un-analyzed tables).
 func (s *Store) GetRetentionStats(ctx context.Context) (domain.RetentionStats, error) {
 	var stats domain.RetentionStats
 
@@ -426,10 +467,10 @@ func (s *Store) GetRetentionStats(ctx context.Context) (domain.RetentionStats, e
 		SELECT
 			l.tbl,
 			COALESCE(SUM(
-				CASE
-					WHEN l.reltuples >= 0 THEN l.reltuples::BIGINT
-					ELSE GREATEST(COALESCE(st.n_live_tup, 0), 0)
-				END
+				GREATEST(
+					CASE WHEN l.reltuples > 0 THEN l.reltuples::BIGINT ELSE 0 END,
+					GREATEST(COALESCE(st.n_live_tup, 0), 0)
+				)
 			), 0)::BIGINT
 		FROM leaves l
 		LEFT JOIN pg_stat_user_tables st ON st.relid = l.oid

@@ -30,9 +30,9 @@ Replace legacy Python `.trig` scripts with AST-evaluated triggers evaluated befo
   shinken packs install postgresql --config-dir ./configs/demo
   ```
 - Author a custom pack:
-  1. Create a folder under `configs/packs/<pack-name>/` (mirrored to `internal/packs/data/<pack-name>/` if embedding into the binary) with `pack.json`, `commands.cfg`, `templates.cfg`, optional `triggers.cfg`, and `discovery.cfg`.
+  1. Create a folder under `configs/packs/<pack-name>/` (or an external overlay directory mounted via `--packs-dir <dir>` / `SHINKEN_PACKS_DIR=<dir>` for zero-rebuild custom packs; mirror to `internal/packs/data/<pack-name>/` if embedding into the binary) with `pack.json`, `commands.cfg`, `templates.cfg`, optional `triggers.cfg`, and `discovery.cfg`.
   2. Prefix every object name with `pack-<pack-name>-` so packs never collide when installed together.
-  3. Run `go test -race -count=1 ./internal/packs/...` to prove standalone + combined compilation.
+  3. Run `shinken packs list --packs-dir <dir>` or `go test -race -count=1 ./internal/packs/...` to prove standalone + combined compilation.
 
 ### 3. Configure Built-In vs External Poller Plugins
 - Prefer built-in pure-Go plugins (`builtin://check_http`, `check_tcp`, `check_dns`, `check_tls`, `check_icmp`, `check_snmp`, `check_nrpe`, `check_dummy`, `check_self`).

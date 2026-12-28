@@ -229,12 +229,8 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
 
   it('manages contact downtimes, runs raw Nagios commands, and triggers retention rollup & prune', async () => {
     vi.spyOn(api, 'listContactDowntimes').mockResolvedValue(sampleDowntimes);
-    vi.spyOn(api, 'configObjects').mockResolvedValue({
-      hash: 'h1',
-      source: 'demo',
-      loaded_at: '2026-12-28T10:00:00Z',
-      contacts: [{ name: 'oncall-sre' }],
-    });
+    const contactsSpy = vi.spyOn(api, 'getConfigContacts').mockResolvedValue(['oncall-sre']);
+    const cfgSpy = vi.spyOn(api, 'configObjects');
     vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
     const schedSpy = vi.spyOn(api, 'scheduleContactDowntime').mockResolvedValue({ ok: true });
     const cancelSpy = vi.spyOn(api, 'cancelContactDowntime').mockResolvedValue({ ok: true });
@@ -251,6 +247,8 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
     await waitFor(() => {
       expect(screen.getByText('Rotation handoff')).toBeInTheDocument();
     });
+    expect(contactsSpy).toHaveBeenCalledTimes(1);
+    expect(cfgSpy).not.toHaveBeenCalled();
 
     // Schedule contact downtime
     fireEvent.change(screen.getByLabelText('Contact Name'), { target: { value: 'platform-lead' } });
@@ -292,11 +290,7 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
 
   it('restricts mutating controls and admin maintenance stats for viewer users', async () => {
     vi.spyOn(api, 'listContactDowntimes').mockResolvedValue([]);
-    vi.spyOn(api, 'configObjects').mockResolvedValue({
-      hash: 'h1',
-      source: 'demo',
-      loaded_at: '2026-12-28T10:00:00Z',
-    });
+    vi.spyOn(api, 'getConfigContacts').mockResolvedValue([]);
     const statsSpy = vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
 
     renderWithProviders(<OperationsPage user={viewerUser} />);

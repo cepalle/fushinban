@@ -173,8 +173,10 @@ func (r *ReloadableTLS) ServerTLSConfig() (*tls.Config, error) {
 	if r.cfg.CAFile != "" {
 		clientAuth = tls.RequireAndVerifyClientCert
 	}
+	nextProtos := []string{"h2", "http/1.1"}
 	base := &tls.Config{
 		MinVersion: tls.VersionTLS12,
+		NextProtos: nextProtos,
 		ClientCAs:  r.getCAPool(),
 		ClientAuth: clientAuth,
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -185,6 +187,7 @@ func (r *ReloadableTLS) ServerTLSConfig() (*tls.Config, error) {
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
 			return &tls.Config{
 				MinVersion: tls.VersionTLS12,
+				NextProtos: []string{"h2", "http/1.1"},
 				ClientCAs:  r.getCAPool(),
 				ClientAuth: clientAuth,
 				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
@@ -197,13 +200,23 @@ func (r *ReloadableTLS) ServerTLSConfig() (*tls.Config, error) {
 }
 
 // ClientTLSConfig returns a hot-reloadable client *tls.Config enforcing TLS >= 1.2.
+// When CAFile is configured (and InsecureSkipVerify is false), server certificates
+// are verified on every connection (including session resumption) via VerifyConnection
+// against the dynamically hot-reloaded CA pool.
 func (r *ReloadableTLS) ClientTLSConfig() (*tls.Config, error) {
 	cfg := &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: r.cfg.InsecureSkipVerify, // #nosec G402 -- explicit opt-in via TLSConfig.InsecureSkipVerify
+		MinVersion: tls.VersionTLS12,
 	}
-	if r.cfg.CAFile != "" {
-		cfg.RootCAs = r.getCAPool()
+	if r.cfg.InsecureSkipVerify {
+		cfg.InsecureSkipVerify = true // #nosec G402 -- explicit opt-in via TLSConfig.InsecureSkipVerify
+	} else if r.cfg.CAFile != "" {
+		// InsecureSkipVerify disables only Go's static RootCAs check; VerifyConnection
+		// below performs full x509 chain, expiry, EKU, and hostname verification against
+		// the hot-reloadable CA pool on every connection.
+		cfg.InsecureSkipVerify = true // #nosec G402 -- paired with strict VerifyConnection using dynamic r.getCAPool()
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			return verifyServerCertificateForHost(cs, cs.ServerName, r.getCAPool())
+		}
 	}
 	if r.cfg.CertFile != "" && r.cfg.KeyFile != "" {
 		cfg.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
@@ -211,6 +224,32 @@ func (r *ReloadableTLS) ClientTLSConfig() (*tls.Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+func verifyServerCertificateForHost(cs tls.ConnectionState, host string, roots *x509.CertPool) error {
+	if len(cs.PeerCertificates) == 0 {
+		return fmt.Errorf("rpc tls: server presented no certificates")
+	}
+	if roots == nil {
+		return fmt.Errorf("rpc tls: CA pool unavailable")
+	}
+	if host == "" {
+		return fmt.Errorf("rpc tls: missing server name for certificate verification")
+	}
+	intermediates := x509.NewCertPool()
+	for _, cert := range cs.PeerCertificates[1:] {
+		intermediates.AddCert(cert)
+	}
+	opts := x509.VerifyOptions{
+		Roots:         roots,
+		Intermediates: intermediates,
+		DNSName:       host,
+		KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if _, err := cs.PeerCertificates[0].Verify(opts); err != nil {
+		return fmt.Errorf("rpc tls: verify server certificate: %w", err)
+	}
+	return nil
 }
 
 // ServerTLSConfig builds a hot-reloadable server *tls.Config requiring TLS >= 1.2.

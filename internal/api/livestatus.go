@@ -18,3 +18,8 @@ type lsResult = livestatus.Result
 func ExecuteLivestatus(ctx context.Context, st store.Store, raw string) (lsResult, error) {
 	return livestatus.Execute(ctx, st, raw)
 }
+
+// ExecuteLivestatusWithRole executes a Livestatus query with caller-role secret redaction.
+func ExecuteLivestatusWithRole(ctx context.Context, st livestatus.QueryStore, role, raw string) (lsResult, error) {
+	return livestatus.ExecuteWithOptions(ctx, st, raw, livestatus.ExecuteOptions{Role: role})
+}

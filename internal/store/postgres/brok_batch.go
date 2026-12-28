@@ -46,14 +46,14 @@ func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayloa
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := applyInitialSyncTx(ctx, tx, p, 0); err != nil {
+	if err := applyInitialSyncTx(ctx, tx, p, 0, 0); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-func applyInitialSyncTx(ctx context.Context, tx pgx.Tx, p domain.InitialSyncPayload, epoch int64) error {
-	if err := syncSchedulerStateTx(ctx, tx, p.SchedulerName, epoch, p.Hosts, p.Services); err != nil {
+func applyInitialSyncTx(ctx context.Context, tx pgx.Tx, p domain.InitialSyncPayload, epoch, brokSeq int64) error {
+	if err := syncSchedulerStateTx(ctx, tx, p.SchedulerName, epoch, brokSeq, p.Hosts, p.Services); err != nil {
 		return err
 	}
 	for _, d := range p.Downtimes {
@@ -86,14 +86,22 @@ func (s *Store) ApplyBroksBatch(ctx context.Context, broks []domain.Brok) error 
 	if len(broks) == 0 {
 		return nil
 	}
-	return s.applyBroksBatchTx(ctx, "", 0, broks, 0, false)
+	return s.applyBroksBatchTx(ctx, "", 0, "", 0, broks, 0, false)
 }
 
 // ApplyBroksBatchWithCursor atomically applies a batch of broks and advances the
 // per-scheduler brok_cursors watermark inside ONE PostgreSQL transaction, guarded
-// against stale scheduler epochs (store.ErrStaleEpoch).
+// against stale scheduler epochs and regressed sequence numbers (store.ErrStaleEpoch).
 func (s *Store) ApplyBroksBatchWithCursor(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok, lastSeq int64) error {
-	return s.applyBroksBatchTx(ctx, schedulerName, epoch, broks, lastSeq, schedulerName != "")
+	return s.ApplyBroksBatchFenced(ctx, schedulerName, epoch, "", 0, broks, lastSeq)
+}
+
+// ApplyBroksBatchFenced atomically verifies the active ingest HA lease (if ingestLeaseKey != ""),
+// validates monotonic scheduler_epoch and lastSeq against brok_cursors, applies all broks
+// (using narrow hot-table upserts for BrokHostStatus/BrokServiceStatus ticks), and advances
+// brok_cursors inside a single PostgreSQL transaction.
+func (s *Store) ApplyBroksBatchFenced(ctx context.Context, schedulerName string, schedEpoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64) error {
+	return s.applyBroksBatchTx(ctx, schedulerName, schedEpoch, ingestLeaseKey, ingestLeaseEpoch, broks, lastSeq, schedulerName != "")
 }
 
 type fencedHost struct {
@@ -114,20 +122,59 @@ type idempPerfPoint struct {
 	itemIdx int
 }
 
-func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok, lastSeq int64, updateCursor bool) error {
+func verifyLeaseForShareTx(ctx context.Context, tx pgx.Tx, leaseKey string, expectedEpoch int64) error {
+	if expectedEpoch <= 0 {
+		return store.ErrLeaseNotHeld
+	}
+	var (
+		actualEpoch int64
+		unexpired   bool
+	)
+	err := tx.QueryRow(ctx, `
+		SELECT epoch, expires_at > NOW()
+		FROM ha_leases
+		WHERE lease_key = $1
+		FOR SHARE
+	`, leaseKey).Scan(&actualEpoch, &unexpired)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return store.ErrLeaseNotHeld
+		}
+		return err
+	}
+	if !unexpired || actualEpoch != expectedEpoch {
+		return store.ErrLeaseNotHeld
+	}
+	return nil
+}
+
+func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64, updateCursor bool) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if updateCursor {
-		var existingEpoch int64
-		err := tx.QueryRow(ctx, "SELECT scheduler_epoch FROM brok_cursors WHERE scheduler_name = $1 FOR UPDATE", schedulerName).Scan(&existingEpoch)
-		if err == nil && existingEpoch > epoch {
-			return store.ErrStaleEpoch
+	if ingestLeaseKey != "" {
+		if err := verifyLeaseForShareTx(ctx, tx, ingestLeaseKey, ingestLeaseEpoch); err != nil {
+			return err
 		}
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	}
+
+	if updateCursor {
+		var (
+			existingEpoch   int64
+			existingLastSeq int64
+		)
+		err := tx.QueryRow(ctx, "SELECT scheduler_epoch, last_seq FROM brok_cursors WHERE scheduler_name = $1 FOR UPDATE", schedulerName).Scan(&existingEpoch, &existingLastSeq)
+		if err == nil {
+			if existingEpoch > epoch {
+				return store.ErrStaleEpoch
+			}
+			if existingEpoch == epoch && lastSeq < existingLastSeq {
+				return store.ErrStaleEpoch
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 	}
@@ -136,6 +183,13 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 	svcs := make(map[domain.ServiceKey]fencedService)
 	var perfRows []idempPerfPoint
 	var other []domain.Brok
+	var fallbackNow time.Time
+	getFallbackNow := func() time.Time {
+		if fallbackNow.IsZero() {
+			fallbackNow = time.Now().UTC()
+		}
+		return fallbackNow
+	}
 
 	flushSegment := func() error {
 		if len(hosts) > 0 || len(svcs) > 0 {
@@ -151,7 +205,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 					batch := &pgx.Batch{}
 					for i := start; i < end; i++ {
 						fh := hosts[hNames[i]]
-						batch.Queue(hostUpsertSQL, hostArgs(fh.status, epoch, fh.seq)...)
+						batch.Queue(hostHotUpsertSQL, hostHotArgs(fh.status, epoch, fh.seq)...)
 					}
 					br := tx.SendBatch(ctx, batch)
 					for i := start; i < end; i++ {
@@ -181,7 +235,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 					batch := &pgx.Batch{}
 					for i := start; i < end; i++ {
 						fs := svcs[sKeys[i]]
-						batch.Queue(serviceUpsertSQL, serviceArgs(fs.status, epoch, fs.seq)...)
+						batch.Queue(serviceHotUpsertSQL, serviceHotArgs(fs.status, epoch, fs.seq)...)
 					}
 					br := tx.SendBatch(ctx, batch)
 					for i := start; i < end; i++ {
@@ -200,7 +254,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 		}
 
 		if len(perfRows) > 0 {
-			if err := insertIdempPerfdataTx(ctx, tx, perfRows); err != nil {
+			if err := insertIdempPerfdataTx(ctx, tx, perfRows, fallbackNow); err != nil {
 				return err
 			}
 			perfRows = perfRows[:0]
@@ -226,7 +280,6 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 		return nil
 	}
 
-	now := time.Now().UTC()
 	for _, b := range broks {
 		src := b.Source
 		if src == "" {
@@ -243,7 +296,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 			if err := json.Unmarshal(b.Payload, &p); err != nil {
 				return err
 			}
-			if err := applyInitialSyncTx(ctx, tx, p, epoch); err != nil {
+			if err := applyInitialSyncTx(ctx, tx, p, epoch, seq); err != nil {
 				return err
 			}
 		case domain.BrokHostStatus:
@@ -251,7 +304,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 			if err := json.Unmarshal(b.Payload, &h); err != nil {
 				return err
 			}
-			if prev, exists := hosts[h.Name]; !exists || seq == 0 || seq >= prev.seq {
+			if prev, exists := hosts[h.Name]; !exists || seq >= prev.seq {
 				hosts[h.Name] = fencedHost{status: h, seq: seq}
 			}
 		case domain.BrokServiceStatus:
@@ -260,7 +313,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 				return err
 			}
 			k := svc.Key()
-			if prev, exists := svcs[k]; !exists || seq == 0 || seq >= prev.seq {
+			if prev, exists := svcs[k]; !exists || seq >= prev.seq {
 				svcs[k] = fencedService{status: svc, seq: seq}
 			}
 		case domain.BrokPerfdata:
@@ -278,7 +331,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 					if !b.Timestamp.IsZero() {
 						pt.Time = b.Timestamp
 					} else {
-						pt.Time = now
+						pt.Time = getFallbackNow()
 					}
 				}
 				perfRows = append(perfRows, idempPerfPoint{
@@ -322,16 +375,18 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 	return tx.Commit(ctx)
 }
 
-func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint) error {
+func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint, fallbackNow time.Time) error {
 	if len(rows) == 0 {
 		return nil
 	}
 	pg := textenc.SanitizeUTF8
-	now := time.Now().UTC()
+	getFallback := func() time.Time {
+		if fallbackNow.IsZero() {
+			fallbackNow = time.Now().UTC()
+		}
+		return fallbackNow
+	}
 
-	// Separate idempotent brok-tagged points from untagged points.
-	// Untagged points can use binary CopyFrom for >= 8 rows; brok-tagged points use single-roundtrip
-	// UNNEST INSERT ... ON CONFLICT DO NOTHING so replays never abort the batch or create duplicates.
 	var (
 		hasIdemp bool
 		rawPts   []domain.PerfdataPoint
@@ -365,7 +420,7 @@ func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint
 	for i, r := range rows {
 		ts := r.point.Time
 		if ts.IsZero() {
-			ts = now
+			ts = getFallback()
 		}
 		times[i] = ts
 		hosts[i] = pg(r.point.HostName)
@@ -404,7 +459,7 @@ func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint
 		return err
 	}
 
-	return upsertMetricCatalogTx(ctx, tx, rawPts, now)
+	return upsertMetricCatalogTx(ctx, tx, rawPts, getFallback())
 }
 
 // txBrokTarget implements store.BrokTarget and store.InitialSyncApplier scoped to an active pgx.Tx.
@@ -425,21 +480,21 @@ func (t *txBrokTarget) idempSource() *string {
 }
 
 func (t *txBrokTarget) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayload) error {
-	return applyInitialSyncTx(ctx, t.tx, p, t.epoch)
+	return applyInitialSyncTx(ctx, t.tx, p, t.epoch, t.brokSeq)
 }
 
 func (t *txBrokTarget) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {
-	_, err := t.tx.Exec(ctx, hostUpsertSQL, hostArgs(h, t.epoch, t.brokSeq)...)
+	_, err := t.tx.Exec(ctx, hostHotUpsertSQL, hostHotArgs(h, t.epoch, t.brokSeq)...)
 	return err
 }
 
 func (t *txBrokTarget) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatus) error {
-	_, err := t.tx.Exec(ctx, serviceUpsertSQL, serviceArgs(svc, t.epoch, t.brokSeq)...)
+	_, err := t.tx.Exec(ctx, serviceHotUpsertSQL, serviceHotArgs(svc, t.epoch, t.brokSeq)...)
 	return err
 }
 
 func (t *txBrokTarget) SyncSchedulerState(ctx context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
-	return syncSchedulerStateTx(ctx, t.tx, schedulerName, t.epoch, hosts, services)
+	return syncSchedulerStateTx(ctx, t.tx, schedulerName, t.epoch, t.brokSeq, hosts, services)
 }
 
 func (t *txBrokTarget) AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error {
@@ -467,7 +522,7 @@ func (t *txBrokTarget) InsertPerfdata(ctx context.Context, points []domain.Perfd
 			itemIdx: i,
 		}
 	}
-	return insertIdempPerfdataTx(ctx, t.tx, rows)
+	return insertIdempPerfdataTx(ctx, t.tx, rows, t.brokTime)
 }
 
 func (t *txBrokTarget) UpsertDowntime(ctx context.Context, d domain.Downtime) error {

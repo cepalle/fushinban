@@ -25,7 +25,14 @@ const (
 	maxFilterRegexLen = 512
 	// maxQueryFilters caps total filter/stats clauses in a single query.
 	maxQueryFilters = 128
+	// maxScanRows caps total rows scanned per query to bound memory/CPU use.
+	maxScanRows = 100_000
 )
+
+// ExecuteOptions configures per-caller execution policies (such as role-based redaction).
+type ExecuteOptions struct {
+	Role string
+}
 
 // QueryStore defines the narrow store sub-interfaces required by Livestatus.
 // store.Store satisfies QueryStore automatically.
@@ -406,6 +413,11 @@ func combineFilterStack(stack []filterNode, op, rawCount string) ([]filterNode, 
 
 // Execute evaluates a MK-Livestatus query against st and returns a structured Result.
 func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
+	return ExecuteWithOptions(ctx, st, raw, ExecuteOptions{})
+}
+
+// ExecuteWithOptions evaluates a MK-Livestatus query with optional caller-role redaction.
+func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts ExecuteOptions) (Result, error) {
 	start := time.Now()
 	q, err := parseQuery(raw)
 	if err != nil {
@@ -425,6 +437,7 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 		}
 	}
 
+	redactViewer := strings.EqualFold(strings.TrimSpace(opts.Role), "viewer")
 	rootFilter := compoundFilter{op: "and", nodes: q.filters}
 	earlyLimit := 0
 	if len(q.stats) == 0 && q.limit > 0 {
@@ -434,12 +447,20 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 	var defaultCols []string
 	var filtered []map[string]any
 
-	appendMatched := func(rec map[string]any) bool {
+	scanned := 0
+	appendMatched := func(rec map[string]any) (stop bool, scanErr error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		scanned++
+		if scanned > maxScanRows {
+			return false, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+		}
 		if !rootFilter.match(rec) {
-			return false
+			return false, nil
 		}
 		filtered = append(filtered, rec)
-		return earlyLimit > 0 && len(filtered) >= earlyLimit
+		return earlyLimit > 0 && len(filtered) >= earlyLimit, nil
 	}
 
 	switch q.table {
@@ -449,9 +470,10 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 			"acknowledged", "in_downtime", "business_impact", "effective_business_impact",
 			"is_problem", "is_impact", "realm",
 		}
-		// Only push case-insensitive-safe filters (enum state) to Store/SQL;
-		// string fields (name/realm/hostgroups) stay in LQL's EqualFold filter tree.
-		hf := pushdownHostFilter(q.filters)
+		hf, exactPushdown := pushdownHostFilter(q.filters)
+		if earlyLimit > 0 && exactPushdown {
+			hf.Limit = earlyLimit
+		}
 		hosts, err := st.ListHosts(ctx, hf)
 		if err != nil {
 			return Result{}, err
@@ -462,7 +484,15 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 		}
 		filtered = make([]map[string]any, 0, capHint)
 		for _, h := range hosts {
-			if appendMatched(hostRecord(h)) {
+			rec := hostRecord(h)
+			if redactViewer {
+				redactRecordSecrets(rec)
+			}
+			stop, scanErr := appendMatched(rec)
+			if scanErr != nil {
+				return Result{}, scanErr
+			}
+			if stop {
 				break
 			}
 		}
@@ -473,9 +503,10 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 			"acknowledged", "in_downtime", "bp_rule", "business_impact",
 			"effective_business_impact", "is_problem", "is_impact", "realm",
 		}
-		// Only push case-insensitive-safe filters (enum state) to Store/SQL;
-		// string fields (host_name/realm/servicegroups) stay in LQL's EqualFold filter tree.
-		sf := pushdownServiceFilter(q.filters)
+		sf, exactPushdown := pushdownServiceFilter(q.filters)
+		if earlyLimit > 0 && exactPushdown {
+			sf.Limit = earlyLimit
+		}
 		svcs, err := st.ListServices(ctx, sf)
 		if err != nil {
 			return Result{}, err
@@ -486,7 +517,15 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 		}
 		filtered = make([]map[string]any, 0, capHint)
 		for _, svc := range svcs {
-			if appendMatched(serviceRecord(svc)) {
+			rec := serviceRecord(svc)
+			if redactViewer {
+				redactRecordSecrets(rec)
+			}
+			stop, scanErr := appendMatched(rec)
+			if scanErr != nil {
+				return Result{}, scanErr
+			}
+			if stop {
 				break
 			}
 		}
@@ -511,7 +550,11 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 		all := buildHostGroupRecords(hosts, svcs)
 		filtered = make([]map[string]any, 0, len(all))
 		for _, rec := range all {
-			if appendMatched(rec) {
+			stop, scanErr := appendMatched(rec)
+			if scanErr != nil {
+				return Result{}, scanErr
+			}
+			if stop {
 				break
 			}
 		}
@@ -529,7 +572,11 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 		all := buildServiceGroupRecords(svcs)
 		filtered = make([]map[string]any, 0, len(all))
 		for _, rec := range all {
-			if appendMatched(rec) {
+			stop, scanErr := appendMatched(rec)
+			if scanErr != nil {
+				return Result{}, scanErr
+			}
+			if stop {
 				break
 			}
 		}
@@ -561,7 +608,11 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 				"entry_time":          d.CreatedAt,
 				"created_at":          d.CreatedAt,
 			}
-			if appendMatched(rec) {
+			stop, scanErr := appendMatched(rec)
+			if scanErr != nil {
+				return Result{}, scanErr
+			}
+			if stop {
 				break
 			}
 		}
@@ -588,7 +639,11 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 				"entry_time":          c.CreatedAt,
 				"created_at":          c.CreatedAt,
 			}
-			if appendMatched(rec) {
+			stop, scanErr := appendMatched(rec)
+			if scanErr != nil {
+				return Result{}, scanErr
+			}
+			if stop {
 				break
 			}
 		}
@@ -616,7 +671,9 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 			"livestatus_version": "shinken-go-2.0",
 			"program_version":    "shinken-go-2.0",
 		}
-		appendMatched(rec)
+		if _, scanErr := appendMatched(rec); scanErr != nil {
+			return Result{}, scanErr
+		}
 
 	case "daemons":
 		defaultCols = []string{
@@ -649,7 +706,11 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 				"service_count":    d.Stats.ServiceCount,
 				"errors":           d.Stats.Errors,
 			}
-			if appendMatched(rec) {
+			stop, scanErr := appendMatched(rec)
+			if scanErr != nil {
+				return Result{}, scanErr
+			}
+			if stop {
 				break
 			}
 		}
@@ -672,6 +733,9 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 			cols[i] = fmt.Sprintf("stats(%s)", sf.label())
 		}
 		for _, rec := range filtered {
+			if err := ctx.Err(); err != nil {
+				return Result{}, err
+			}
 			for i, sf := range q.stats {
 				if sf.match(rec) {
 					counts[i]++
@@ -700,6 +764,9 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 	}
 	rows := make([][]any, 0, len(filtered))
 	for _, rec := range filtered {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
 		row := make([]any, len(lowerCols))
 		for i, lc := range lowerCols {
 			row[i] = rec[lc]
@@ -1093,17 +1160,38 @@ func buildServiceGroupRecords(svcs []domain.ServiceStatus) []map[string]any {
 	return records
 }
 
-// pushdownHostFilter extracts ONLY case-insensitivity-safe top-level filters (numeric/enum state).
-// String columns (name, realm, host_groups) are NOT pushed down because store equality is
-// case-sensitive while LQL =/== requires case-insensitive matching.
-func pushdownHostFilter(filters []filterNode) store.HostFilter {
-	var f store.HostFilter
+func redactRecordSecrets(rec map[string]any) {
+	if s, ok := rec["check_command"].(string); ok && s != "" {
+		rec["check_command"] = "[REDACTED]"
+	}
+	if s, ok := rec["event_handler"].(string); ok && s != "" {
+		rec["event_handler"] = "[REDACTED]"
+	}
+}
+
+// pushdownHostFilter extracts exact enum state filters and safe case-insensitive
+// superset Query hints (for name/host_name). Store HostFilter.Realm is case-sensitive,
+// so realm stays in LQL's EqualFold filter tree to preserve case-insensitive matching.
+// exact is true only when every filter in filters was pushed exactly (no post-filter needed),
+// allowing safe Limit pushdown into the store.
+func pushdownHostFilter(filters []filterNode) (f store.HostFilter, exact bool) {
+	exact = true
 	for _, node := range filters {
 		lf, ok := node.(leafFilter)
 		if !ok {
+			exact = false
 			continue
 		}
-		if lf.field == "state" && (lf.op == "=" || lf.op == "==") {
+		if lf.op != "=" && lf.op != "==" {
+			exact = false
+			continue
+		}
+		switch lf.field {
+		case "state":
+			if f.State != "" {
+				exact = false
+				continue
+			}
 			switch strings.ToUpper(lf.value) {
 			case "0", "UP":
 				f.State = "UP"
@@ -1113,23 +1201,44 @@ func pushdownHostFilter(filters []filterNode) store.HostFilter {
 				f.State = "UNREACHABLE"
 			case "3", "PENDING":
 				f.State = "PENDING"
+			default:
+				exact = false
 			}
+		case "name", "host_name":
+			if f.Query == "" && lf.value != "" {
+				f.Query = lf.value
+			}
+			// Query is a substring superset, not an exact match, so keep Limit post-filter.
+			exact = false
+		default:
+			exact = false
 		}
 	}
-	return f
+	return f, exact
 }
 
-// pushdownServiceFilter extracts ONLY case-insensitivity-safe top-level filters (numeric/enum state).
-// String columns (host_name, realm, service_groups) are NOT pushed down because store equality is
-// case-sensitive while LQL =/== requires case-insensitive matching.
-func pushdownServiceFilter(filters []filterNode) store.ServiceFilter {
-	var f store.ServiceFilter
+// pushdownServiceFilter extracts exact enum state filters and safe case-insensitive
+// superset Query hints (for host_name/description). Store ServiceFilter.HostName and
+// Realm are case-sensitive, so exact LQL EqualFold filtering still runs over results.
+// exact is true only when every filter in filters was pushed exactly (safe for Limit pushdown).
+func pushdownServiceFilter(filters []filterNode) (f store.ServiceFilter, exact bool) {
+	exact = true
 	for _, node := range filters {
 		lf, ok := node.(leafFilter)
 		if !ok {
+			exact = false
 			continue
 		}
-		if lf.field == "state" && (lf.op == "=" || lf.op == "==") {
+		if lf.op != "=" && lf.op != "==" {
+			exact = false
+			continue
+		}
+		switch lf.field {
+		case "state":
+			if f.State != "" {
+				exact = false
+				continue
+			}
 			switch strings.ToUpper(lf.value) {
 			case "0", "OK":
 				f.State = "OK"
@@ -1141,10 +1250,20 @@ func pushdownServiceFilter(filters []filterNode) store.ServiceFilter {
 				f.State = "UNKNOWN"
 			case "4", "PENDING":
 				f.State = "PENDING"
+			default:
+				exact = false
 			}
+		case "host_name", "description", "service_description":
+			if f.Query == "" && lf.value != "" {
+				f.Query = lf.value
+			}
+			// Query is a substring superset, not an exact match, so keep Limit post-filter.
+			exact = false
+		default:
+			exact = false
 		}
 	}
-	return f
+	return f, exact
 }
 
 func hostgroupNeedsServices(q parsedQuery) bool {

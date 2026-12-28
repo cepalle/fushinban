@@ -3,6 +3,7 @@ package netguard
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -85,5 +86,103 @@ func TestSafeHTTPClient_BlocksLoopbackAndAllowsOptIn(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+}
+
+func TestPolicy_MandatoryDeniedCIDRsAndLoopbackUnmap(t *testing.T) {
+	mandatory := []string{
+		"fd00:ec2::254",
+		"100.100.100.200",
+		"169.254.169.254",
+		"::ffff:169.254.169.254",
+		"64:ff9b::93.184.216.34",
+		"64:ff9b:1::1",
+		"2002:5db8:d822::1",
+		"2001:0::1",
+		"::169.254.169.254",
+		"::127.0.0.1",
+		"fec0::1",
+		"100::1",
+		"0.1.2.3",
+		"240.0.0.1",
+		"255.255.255.255",
+		"192.0.0.1",
+		"198.18.0.1",
+		"192.0.2.1",
+		"198.51.100.1",
+		"203.0.113.1",
+	}
+	permissive := Policy{
+		AllowLoopback:  true,
+		AllowPrivate:   true,
+		AllowLinkLocal: true,
+		AllowedCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("0.0.0.0/0"),
+			netip.MustParsePrefix("::/0"),
+		},
+	}
+	for _, s := range mandatory {
+		ip := netip.MustParseAddr(s)
+		if err := permissive.ValidateIP(ip); !errors.Is(err, ErrBlockedAddress) {
+			t.Errorf("mandatory deny failed for %s even with permissive policy: got %v", s, err)
+		}
+	}
+
+	// Loopback remains controlled by AllowLoopback including ::1 and ::ffff:127.0.0.1.
+	loop := DefaultStrictPolicy()
+	loop.AllowLoopback = true
+	for _, s := range []string{"127.0.0.1", "::1", "::ffff:127.0.0.1"} {
+		if err := loop.ValidateIP(netip.MustParseAddr(s)); err != nil {
+			t.Errorf("expected loopback %s allowed when AllowLoopback=true, got %v", s, err)
+		}
+	}
+}
+
+func TestSafeHTTPClient_RedirectDefaultsAndDisable(t *testing.T) {
+	mux := http.NewServeMux()
+	for i := 0; i < 4; i++ {
+		idx := i
+		mux.HandleFunc(fmt.Sprintf("/r%d", idx), func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, fmt.Sprintf("/r%d", idx+1), http.StatusFound)
+		})
+	}
+	mux.HandleFunc("/r4", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	// MaxRedirects < 0 defaults to 3 redirects: /r0 -> /r1 -> /r2 -> /r3 fails (4th redirect).
+	negPol := DefaultStrictPolicy()
+	negPol.AllowLoopback = true
+	negPol.MaxRedirects = -1
+	negClient := NewHTTPClient(negPol, 3*time.Second, false)
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/r0", nil)
+	if _, err := negClient.Do(req); err == nil {
+		t.Fatal("expected MaxRedirects=-1 (default 3) to stop after 3 redirects")
+	}
+	req3, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/r1", nil)
+	resp, err := negClient.Do(req3)
+	if err != nil {
+		t.Fatalf("expected 3 redirects to succeed under MaxRedirects=-1 default, got %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after 3 redirects, got %d", resp.StatusCode)
+	}
+
+	// DisableRedirects=true overrides positive MaxRedirects.
+	disPol := negPol
+	disPol.MaxRedirects = 5
+	disPol.DisableRedirects = true
+	disClient := NewHTTPClient(disPol, 3*time.Second, false)
+	reqDis, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/r0", nil)
+	respDis, err := disClient.Do(reqDis)
+	if err != nil {
+		t.Fatalf("DisableRedirects request error: %v", err)
+	}
+	_ = respDis.Body.Close()
+	if respDis.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 with DisableRedirects=true, got %d", respDis.StatusCode)
 	}
 }

@@ -203,6 +203,19 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.broker.rpcPort }}
+    {{- if .Values.scheduler.database.enabled }}
+    - {{- if .Values.postgresql.enabled }}
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: postgres
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.port }}
+    {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -383,6 +396,13 @@ spec:
               app.kubernetes.io/name: {{ $name }}
               app.kubernetes.io/instance: {{ $instance }}
               app.kubernetes.io/component: web
+        {{- if .Values.config.includeDemoObjects }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: poller
+        {{- end }}
         {{- if .Values.networkPolicy.prometheusNamespaceSelector }}
         - namespaceSelector:
             {{- toYaml .Values.networkPolicy.prometheusNamespaceSelector | nindent 12 }}
@@ -455,8 +475,13 @@ spec:
           port: {{ .Values.postgresql.port }}
     {{- if .Values.oidc.enabled }}
     - ports:
+        {{- range (.Values.networkPolicy.oidcPorts | default (list 443)) }}
         - protocol: TCP
-          port: 443
+          port: {{ . }}
+        {{- end }}
+    {{- end }}
+    {{- if .Values.networkPolicy.brokerDiscoveryEgress }}
+    - {}
     {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -524,6 +549,13 @@ spec:
               app.kubernetes.io/name: {{ $name }}
               app.kubernetes.io/instance: {{ $instance }}
               app.kubernetes.io/role: arbiter
+        {{- end }}
+        {{- if .Values.scheduler.database.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: scheduler
         {{- end }}
       ports:
         - protocol: TCP

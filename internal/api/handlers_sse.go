@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	sseRingCapacity = 4096
-	sseRetryMs      = 3000
+	sseRingCapacity             = 4096
+	sseRetryMs                  = 3000
+	defaultSSEHeartbeatInterval = 15 * time.Second
 )
 
 type sseRecord struct {
@@ -29,9 +30,11 @@ type sseClient struct {
 	ch              chan sseRecord
 	includePerfdata bool
 	username        string
+	role            string
 }
 
 type sseHub struct {
+	instanceID string
 	events     EventSubscriber
 	maxPerUser int
 	maxGlobal  int
@@ -41,6 +44,9 @@ type sseHub struct {
 	ringHead       int // next write index in ring
 	ringCount      int // number of valid elements in ring (<= sseRingCapacity)
 	nextID         uint64
+	gapEpoch       uint64
+	gapSeq         uint64
+	hasGap         bool
 	clients        map[*sseClient]struct{}
 	byUser         map[string]int
 	upstreamCancel func()
@@ -53,7 +59,12 @@ func newSSEHub(events EventSubscriber, maxPerUser, maxGlobal int) *sseHub {
 	if maxGlobal <= 0 {
 		maxGlobal = defaultMaxSSEGlobal
 	}
+	instID, err := randomURLToken(8)
+	if err != nil {
+		instID = strconv.FormatInt(time.Now().UnixNano(), 36)
+	}
 	return &sseHub{
+		instanceID: instID,
 		events:     events,
 		maxPerUser: maxPerUser,
 		maxGlobal:  maxGlobal,
@@ -61,6 +72,27 @@ func newSSEHub(events EventSubscriber, maxPerUser, maxGlobal int) *sseHub {
 		clients:    make(map[*sseClient]struct{}),
 		byUser:     make(map[string]int),
 	}
+}
+
+func (h *sseHub) InstanceID() string {
+	return h.instanceID
+}
+
+func (h *sseHub) formatEventID(seq uint64) string {
+	return h.instanceID + ":" + strconv.FormatUint(seq, 10)
+}
+
+func parseSSEEventID(raw string) (instance string, seq uint64, ok bool) {
+	raw = strings.TrimSpace(raw)
+	inst, seqStr, found := strings.Cut(raw, ":")
+	if !found || inst == "" || seqStr == "" {
+		return "", 0, false
+	}
+	parsed, err := strconv.ParseUint(seqStr, 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return inst, parsed, true
 }
 
 func isPerfdataEvent(evType string) bool {
@@ -102,15 +134,27 @@ func (h *sseHub) Record(ev domain.StreamEvent) uint64 {
 	return rec.ID
 }
 
-// Replay returns buffered events strictly after lastID. If lastID falls before
-// the oldest retained ID (ring buffer overflow) or ahead of latestID (sequence
-// reset), needResync is true along with the resync reason and bounds.
-func (h *sseHub) Replay(lastID uint64, includePerfdata bool) (items []sseRecord, needResync bool, reason string, oldestID, latestID uint64) {
+// Replay returns buffered events strictly after lastEventID (`<instanceID>:<seq>`).
+// If lastEventID is malformed, belongs to a different Broker instance, precedes a
+// zero-client subscription gap, falls before the oldest retained ID (ring overflow),
+// or is ahead of latestID (sequence reset), needResync is true along with the reason.
+func (h *sseHub) Replay(lastEventID string, includePerfdata bool) (items []sseRecord, needResync bool, reason string, oldestID, latestID uint64) {
+	inst, lastID, ok := parseSSEEventID(lastEventID)
+	if !ok {
+		return nil, true, "invalid_last_event_id", 0, 0
+	}
+
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
 	latestID = h.nextID
+	if inst != h.instanceID {
+		return nil, true, "instance_mismatch", 0, latestID
+	}
 	if h.ringCount == 0 {
+		if h.hasGap && lastID <= h.gapSeq {
+			return nil, true, "subscription_gap", 0, latestID
+		}
 		if lastID > 0 {
 			return nil, true, "sequence_reset", 0, 0
 		}
@@ -125,6 +169,9 @@ func (h *sseHub) Replay(lastID uint64, includePerfdata bool) (items []sseRecord,
 	}
 	if lastID < oldestID-1 {
 		return nil, true, "buffer_overflow", oldestID, latestID
+	}
+	if h.hasGap && lastID <= h.gapSeq {
+		return nil, true, "subscription_gap", oldestID, latestID
 	}
 
 	for i := 0; i < h.ringCount; i++ {
@@ -141,6 +188,10 @@ func (h *sseHub) Replay(lastID uint64, includePerfdata bool) (items []sseRecord,
 }
 
 func (h *sseHub) Subscribe(username string, includePerfdata bool) (*sseClient, func(), string) {
+	return h.SubscribeWithRole(username, "", includePerfdata)
+}
+
+func (h *sseHub) SubscribeWithRole(username, role string, includePerfdata bool) (*sseClient, func(), string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
@@ -155,6 +206,7 @@ func (h *sseHub) Subscribe(username string, includePerfdata bool) (*sseClient, f
 		ch:              make(chan sseRecord, 256),
 		includePerfdata: includePerfdata,
 		username:        username,
+		role:            role,
 	}
 	h.clients[cli] = struct{}{}
 	if username != "" {
@@ -187,9 +239,14 @@ func (h *sseHub) Subscribe(username string, includePerfdata bool) (*sseClient, f
 				}
 			}
 			var cancelUpstream func()
-			if len(h.clients) == 0 && h.upstreamCancel != nil {
-				cancelUpstream = h.upstreamCancel
-				h.upstreamCancel = nil
+			if len(h.clients) == 0 {
+				h.hasGap = true
+				h.gapEpoch++
+				h.gapSeq = h.nextID
+				if h.upstreamCancel != nil {
+					cancelUpstream = h.upstreamCancel
+					h.upstreamCancel = nil
+				}
 			}
 			h.mu.Unlock()
 			if cancelUpstream != nil {
@@ -209,19 +266,24 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 
 	claims := currentClaims(r)
 	username := ""
+	role := "viewer"
 	var sessionExp time.Time
 	if claims != nil {
 		username = claims.Username
+		if claims.Role != "" {
+			role = claims.Role
+		}
 		if claims.Exp > 0 {
 			sessionExp = time.Unix(claims.Exp, 0).UTC()
 		}
 	}
+	redactForViewer := isViewerRole(role)
 
 	q := r.URL.Query()
 	incPerf := strings.ToLower(strings.TrimSpace(q.Get("include_perfdata")))
 	includePerfdata := incPerf == "true" || incPerf == "1"
 
-	cli, unsubscribe, limitErr := s.sseHub.Subscribe(username, includePerfdata)
+	cli, unsubscribe, limitErr := s.sseHub.SubscribeWithRole(username, role, includePerfdata)
 	if limitErr != "" {
 		w.Header().Set("Retry-After", "5")
 		writeProblemReq(w, r, http.StatusTooManyRequests, "sse_limit_exceeded", limitErr)
@@ -243,37 +305,37 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
+	emitRecord := func(rec sseRecord) bool {
+		payload := rec.Raw
+		if redactForViewer {
+			payload = redactStreamEventJSON(payload)
+		}
+		return writeFrame("id: %s\nevent: update\ndata: %s\n\n", s.sseHub.formatEventID(rec.ID), payload)
+	}
 
 	// Send retry hint and immediate connected frame so clients transition to LIVE right away.
 	if !writeFrame("retry: %d\nevent: connected\ndata: {\"status\":\"live\"}\n\n", sseRetryMs) {
 		return
 	}
 
-	// Honor Last-Event-ID replay (or emit event: resync on overflow/gap/invalid ID).
+	// Honor Last-Event-ID replay (or emit event: resync on overflow/gap/instance mismatch/invalid ID).
 	lastIDHeader := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
 	if lastIDHeader == "" {
 		lastIDHeader = strings.TrimSpace(q.Get("last_event_id"))
 	}
 	var lastEmitted uint64
 	if lastIDHeader != "" {
-		parsedID, parseErr := strconv.ParseUint(lastIDHeader, 10, 64)
-		if parseErr != nil {
-			if !writeFrame("event: resync\ndata: {\"reason\":\"invalid_last_event_id\"}\n\n") {
+		replayed, needResync, reason, oldestID, latestID := s.sseHub.Replay(lastIDHeader, includePerfdata)
+		if needResync {
+			if !writeFrame("event: resync\ndata: {\"reason\":%q,\"oldest_id\":%d,\"latest_id\":%d}\n\n", reason, oldestID, latestID) {
 				return
 			}
 		} else {
-			replayed, needResync, reason, oldestID, latestID := s.sseHub.Replay(parsedID, includePerfdata)
-			if needResync {
-				if !writeFrame("event: resync\ndata: {\"reason\":%q,\"oldest_id\":%d,\"latest_id\":%d}\n\n", reason, oldestID, latestID) {
+			for _, rec := range replayed {
+				if !emitRecord(rec) {
 					return
 				}
-			} else {
-				for _, rec := range replayed {
-					if !writeFrame("id: %d\nevent: update\ndata: %s\n\n", rec.ID, rec.Raw) {
-						return
-					}
-					lastEmitted = rec.ID
-				}
+				lastEmitted = rec.ID
 			}
 		}
 	}
@@ -292,7 +354,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		expCh = expTimer.C
 	}
 
-	heartbeat := time.NewTicker(15 * time.Second)
+	hbInterval := s.sseHeartbeatInterval
+	if hbInterval <= 0 {
+		hbInterval = defaultSSEHeartbeatInterval
+	}
+	heartbeat := time.NewTicker(hbInterval)
 	defer heartbeat.Stop()
 
 	for {
@@ -303,6 +369,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_expired\"}\n\n")
 			return
 		case <-heartbeat.C:
+			if claims != nil {
+				if err := s.verifyTokenVersion(r.Context(), claims); err != nil {
+					_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_revoked\"}\n\n")
+					return
+				}
+			}
 			if !writeFrame(": ping\n\n") {
 				return
 			}
@@ -310,7 +382,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			if rec.ID <= lastEmitted {
 				continue
 			}
-			if !writeFrame("id: %d\nevent: update\ndata: %s\n\n", rec.ID, rec.Raw) {
+			if !emitRecord(rec) {
 				return
 			}
 			lastEmitted = rec.ID

@@ -3,7 +3,14 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from './client';
-import type { HostStatus, PaginatedResponse, ServiceStatus, StreamEvent } from './types';
+import {
+  hostStateName,
+  serviceStateName,
+  type HostStatus,
+  type PaginatedResponse,
+  type ServiceStatus,
+  type StreamEvent,
+} from './types';
 
 export type StreamStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected' | 'unauthorized';
 
@@ -40,10 +47,49 @@ function isPaginatedServices(value: unknown): value is PaginatedResponse<Service
   );
 }
 
+function hasTransition(
+  prev: { state?: number; acknowledged?: boolean; in_downtime?: boolean },
+  patch: { state?: number; acknowledged?: boolean; in_downtime?: boolean },
+): boolean {
+  return (
+    (patch.state !== undefined && patch.state !== prev.state) ||
+    (patch.acknowledged !== undefined && patch.acknowledged !== prev.acknowledged) ||
+    (patch.in_downtime !== undefined && patch.in_downtime !== prev.in_downtime)
+  );
+}
+
+function queryMatchesHostFilter(
+  params: unknown,
+  patch: Partial<HostStatus>,
+): boolean {
+  if (typeof params !== 'object' || params === null) return false;
+  const f = params as { state?: string; problem?: boolean; unhandled?: boolean };
+  if (f.state && patch.state !== undefined) {
+    if (hostStateName(patch.state).toUpperCase() === f.state.toUpperCase()) return true;
+  }
+  if (f.problem && patch.is_problem) return true;
+  if (f.unhandled && patch.is_problem && !patch.acknowledged && !patch.in_downtime) return true;
+  return false;
+}
+
+function queryMatchesServiceFilter(
+  params: unknown,
+  patch: Partial<ServiceStatus>,
+): boolean {
+  if (typeof params !== 'object' || params === null) return false;
+  const f = params as { state?: string; problem?: boolean; unhandled?: boolean };
+  if (f.state && patch.state !== undefined) {
+    if (serviceStateName(patch.state).toUpperCase() === f.state.toUpperCase()) return true;
+  }
+  if (f.problem && patch.is_problem) return true;
+  if (f.unhandled && patch.is_problem && !patch.acknowledged && !patch.in_downtime) return true;
+  return false;
+}
+
 /**
  * Applies targeted in-place TanStack Query cache updates for host_status & service_status
- * frames without unconditionally invalidating full /hosts, /services, or /impact-graph lists.
- * Returns the list of aggregate query keys that should be coalesced via trailing debounce.
+ * frames and reports aggregate query keys that should be coalesced via trailing debounce.
+ * State/ack/downtime transitions also coalesce-invalidate filtered list, history, and graph views.
  */
 export function patchCacheFromStreamEvent(
   queryClient: QueryClient,
@@ -53,8 +99,35 @@ export function patchCacheFromStreamEvent(
   switch (event.type) {
     case 'host_status': {
       const hostName = typeof data.name === 'string' ? data.name : '';
+      let transitioned = false;
       if (hostName) {
         const patch = data as Partial<HostStatus>;
+        let foundInAnyList = false;
+        let matchesFilteredMissing = false;
+        for (const [key, val] of queryClient.getQueriesData<
+          PaginatedResponse<HostStatus> | HostStatus[]
+        >({ queryKey: ['hosts'] })) {
+          const items = Array.isArray(val) ? val : isPaginatedHosts(val) ? val.items : [];
+          const existing = items.find((h) => h.name === hostName);
+          if (existing) {
+            foundInAnyList = true;
+            if (hasTransition(existing, patch)) {
+              transitioned = true;
+            }
+          } else if (queryMatchesHostFilter(key[1], patch)) {
+            matchesFilteredMissing = true;
+          }
+        }
+        const detailCached = queryClient.getQueryData<{ host: HostStatus } & Record<string, unknown>>(
+          ['host', hostName],
+        );
+        if (detailCached?.host && hasTransition(detailCached.host, patch)) {
+          transitioned = true;
+        }
+        if (!foundInAnyList && matchesFilteredMissing) {
+          transitioned = true;
+        }
+
         queryClient.setQueriesData<PaginatedResponse<HostStatus> | HostStatus[]>(
           { queryKey: ['hosts'] },
           (old) => {
@@ -85,14 +158,43 @@ export function patchCacheFromStreamEvent(
           (old) => (old ? { ...old, host: { ...old.host, ...patch } } : old),
         );
       }
-      return [['overview'], ['problems']];
+      return transitioned
+        ? [['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]
+        : [['overview'], ['problems']];
     }
 
     case 'service_status': {
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const desc = typeof data.description === 'string' ? data.description : '';
+      let transitioned = false;
       if (hostName && desc) {
         const patch = data as Partial<ServiceStatus>;
+        let foundInAnyList = false;
+        let matchesFilteredMissing = false;
+        for (const [key, val] of queryClient.getQueriesData<
+          PaginatedResponse<ServiceStatus> | ServiceStatus[]
+        >({ queryKey: ['services'] })) {
+          const items = Array.isArray(val) ? val : isPaginatedServices(val) ? val.items : [];
+          const existing = items.find((s) => s.host_name === hostName && s.description === desc);
+          if (existing) {
+            foundInAnyList = true;
+            if (hasTransition(existing, patch)) {
+              transitioned = true;
+            }
+          } else if (queryMatchesServiceFilter(key[1], patch)) {
+            matchesFilteredMissing = true;
+          }
+        }
+        const detailCached = queryClient.getQueryData<
+          { service: ServiceStatus } & Record<string, unknown>
+        >(['service', hostName, desc]);
+        if (detailCached?.service && hasTransition(detailCached.service, patch)) {
+          transitioned = true;
+        }
+        if (!foundInAnyList && matchesFilteredMissing) {
+          transitioned = true;
+        }
+
         queryClient.setQueriesData<PaginatedResponse<ServiceStatus> | ServiceStatus[]>(
           { queryKey: ['services'] },
           (old) => {
@@ -136,14 +238,33 @@ export function patchCacheFromStreamEvent(
           },
         );
       }
-      return [['overview'], ['problems']];
+      return transitioned
+        ? [['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]
+        : [['overview'], ['problems']];
     }
 
+    case 'perfdata':
+      return [['perfdata']];
+
     case 'downtime':
-    case 'acknowledgement':
+    case 'acknowledgement': {
+      const keys: string[][] = [['overview'], ['problems'], ['hosts'], ['services'], ['history']];
+      const hostName = typeof data.host_name === 'string' ? data.host_name : '';
+      const svcDesc = typeof data.service_desc === 'string' ? data.service_desc : '';
+      if (hostName) {
+        keys.push(['host', hostName]);
+        if (svcDesc) {
+          keys.push(['service', hostName, svcDesc]);
+        }
+      } else {
+        keys.push(['host'], ['service']);
+      }
+      return keys;
+    }
+
     case 'comment':
     case 'comment_delete': {
-      const keys: string[][] = [['overview'], ['problems']];
+      const keys: string[][] = [['overview'], ['problems'], ['history']];
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const svcDesc = typeof data.service_desc === 'string' ? data.service_desc : '';
       if (hostName) {
@@ -165,10 +286,10 @@ export function patchCacheFromStreamEvent(
       return [['overview'], ['topology']];
 
     case 'config_snapshot':
-      return [['config'], ['topology']];
+      return [['config'], ['topology'], ['impact-graph']];
 
     case 'initial_sync':
-      return [['overview'], ['problems'], ['hosts'], ['services']];
+      return [['overview'], ['problems'], ['hosts'], ['services'], ['history'], ['impact-graph']];
 
     default:
       return [];
@@ -190,6 +311,7 @@ class LiveStreamStore {
   private lastEventId = '';
   private attempt = 0;
   private closed = true;
+  private connectEpoch = 0;
   private queryClient: QueryClient | null = null;
   private activeSubscribers = 0;
 
@@ -248,6 +370,7 @@ class LiveStreamStore {
   }
 
   private handleUnauthorized(): void {
+    this.connectEpoch += 1;
     this.closed = true;
     this.clearTimers();
     this.closeSource();
@@ -277,6 +400,10 @@ class LiveStreamStore {
 
   private scheduleReconnect(): void {
     if (this.closed) return;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.setStatus('reconnecting');
     const delay = computeBackoffMs(this.attempt);
     this.attempt += 1;
@@ -286,7 +413,7 @@ class LiveStreamStore {
     }, delay);
   }
 
-  private async buildStreamUrl(): Promise<string | null> {
+  private async buildStreamUrl(epoch: number): Promise<string | null> {
     const qs = new URLSearchParams();
     if (this.lastEventId) {
       qs.set('last_event_id', this.lastEventId);
@@ -296,12 +423,12 @@ class LiveStreamStore {
     // Also deterministically detects HTTP 401 before opening EventSource.
     try {
       const ticketRes = await api.createStreamTicket();
-      if (this.closed) return null;
+      if (this.closed || epoch !== this.connectEpoch) return null;
       if (ticketRes?.ticket) {
         qs.set('ticket', ticketRes.ticket);
       }
     } catch (err) {
-      if (this.closed) return null;
+      if (this.closed || epoch !== this.connectEpoch) return null;
       if (err instanceof ApiError && err.status === 401) {
         this.handleUnauthorized();
         return null;
@@ -323,27 +450,29 @@ class LiveStreamStore {
       return;
     }
 
+    const epoch = ++this.connectEpoch;
     let url: string | null;
     try {
-      url = await this.buildStreamUrl();
+      url = await this.buildStreamUrl(epoch);
     } catch {
+      if (this.closed || epoch !== this.connectEpoch) return;
       this.scheduleReconnect();
       return;
     }
-    if (!url || this.closed) return;
+    if (!url || this.closed || epoch !== this.connectEpoch) return;
 
     this.closeSource();
     const source = new EventSource(url, { withCredentials: true });
     this.source = source;
 
     source.addEventListener('connected', () => {
-      if (this.closed || this.source !== source) return;
+      if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
       this.attempt = 0;
       this.setStatus('live');
     });
 
     source.addEventListener('update', (rawEv) => {
-      if (this.closed || this.source !== source) return;
+      if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
       const ev = rawEv as MessageEvent<string>;
       this.attempt = 0;
       this.setStatus('live');
@@ -365,23 +494,30 @@ class LiveStreamStore {
     });
 
     source.addEventListener('resync', () => {
-      if (this.closed || this.source !== source) return;
+      if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
       this.attempt = 0;
       this.setStatus('live');
       if (this.queryClient) {
-        for (const queryKey of [['overview'], ['problems'], ['hosts'], ['services']]) {
+        for (const queryKey of [
+          ['overview'],
+          ['problems'],
+          ['hosts'],
+          ['services'],
+          ['history'],
+          ['impact-graph'],
+        ]) {
           void this.queryClient.invalidateQueries({ queryKey, refetchType: 'active' });
         }
       }
     });
 
     source.addEventListener('session_expired', () => {
-      if (this.source !== source) return;
+      if (this.source !== source || epoch !== this.connectEpoch) return;
       this.handleUnauthorized();
     });
 
     source.onerror = () => {
-      if (this.closed || this.source !== source) return;
+      if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
       this.closeSource();
       this.scheduleReconnect();
     };
@@ -400,6 +536,7 @@ class LiveStreamStore {
   stop(): void {
     this.activeSubscribers = Math.max(0, this.activeSubscribers - 1);
     if (this.activeSubscribers > 0) return;
+    this.connectEpoch += 1;
     this.closed = true;
     this.clearTimers();
     this.closeSource();
@@ -408,6 +545,7 @@ class LiveStreamStore {
 
   resetForTests(): void {
     this.activeSubscribers = 0;
+    this.connectEpoch += 1;
     this.closed = true;
     this.clearTimers();
     this.closeSource();
@@ -452,10 +590,13 @@ export function useStreamEvents(): StreamEvent[] {
 }
 
 /**
- * Disables redundant polling while SSE is live and falls back to gentle polling (default 15s)
- * only when the live stream is disconnected or reconnecting.
+ * Disables redundant polling while SSE is live (or uses an optional gentler live interval)
+ * and falls back to polling (default 15s) when the live stream is disconnected or reconnecting.
  */
-export function useFallbackRefetchInterval(fallbackMs = 15_000): number | false {
+export function useFallbackRefetchInterval(
+  fallbackMs = 15_000,
+  liveMs: number | false = false,
+): number | false {
   const status = useStreamStatus();
-  return status === 'live' ? false : fallbackMs;
+  return status === 'live' ? liveMs : fallbackMs;
 }

@@ -16,12 +16,26 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
+func currentRole(r *http.Request) string {
+	if claims := currentClaims(r); claims != nil && claims.Role != "" {
+		return claims.Role
+	}
+	return "viewer"
+}
+
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ov, err := s.getOverviewSingleflight(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "overview query failed", err)
 		return
 	}
+	if ov.HostsByState == nil {
+		ov.HostsByState = map[string]int{}
+	}
+	if ov.ServicesByState == nil {
+		ov.ServicesByState = map[string]int{}
+	}
+	ov.TopImpacts = nonNilSlice(ov.TopImpacts)
 	writeJSON(w, http.StatusOK, ov)
 }
 
@@ -36,6 +50,31 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		Query:     q.Get("q"),
 		Sort:      q.Get("sort"),
 	}
+	role := currentRole(r)
+	rawCursor := strings.TrimSpace(q.Get("cursor"))
+	rawOffset := strings.TrimSpace(q.Get("offset"))
+
+	if ks, ok := s.stateStore.(store.KeysetStateStore); ok && (rawCursor != "" || rawOffset == "") {
+		limit, err := parseLimitParam(r, defaultPageLimit)
+		if err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+			return
+		}
+		filter.Limit = limit
+		filter.Cursor = rawCursor
+		items, nextCursor, total, err := ks.ListHostsKeyset(r.Context(), filter)
+		if err != nil {
+			if isInvalidCursorErr(err) {
+				writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
+				return
+			}
+			s.writeInternalError(w, r, "list hosts failed", err)
+			return
+		}
+		items = redactHostsForRole(items, role)
+		writeKeysetJSON(w, r, items, nextCursor, total, true, limit)
+		return
+	}
 	if ps, ok := s.stateStore.(store.PaginatedStateStore); ok {
 		limit, offset, err := parsePaginationParams(r, defaultPageLimit)
 		if err != nil {
@@ -49,6 +88,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 			s.writeInternalError(w, r, "list hosts failed", err)
 			return
 		}
+		items = redactHostsForRole(items, role)
 		writePrePaginatedJSON(w, r, items, total, limit, offset)
 		return
 	}
@@ -57,6 +97,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		s.writeInternalError(w, r, "list hosts failed", err)
 		return
 	}
+	hosts = redactHostsForRole(hosts, role)
 	writePaginatedJSON(w, r, hosts, defaultPageLimit)
 }
 
@@ -116,8 +157,12 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	role := currentRole(r)
+	hostCopy := redactHostForRole(*host, role)
+	services = redactServicesForRole(services, role)
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"host":             host,
+		"host":             &hostCopy,
 		"services":         nonNilSlice(services),
 		"downtimes":        nonNilSlice(downtimes),
 		"acknowledgements": nonNilSlice(acks),
@@ -140,6 +185,31 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		Query:        q.Get("q"),
 		Sort:         q.Get("sort"),
 	}
+	role := currentRole(r)
+	rawCursor := strings.TrimSpace(q.Get("cursor"))
+	rawOffset := strings.TrimSpace(q.Get("offset"))
+
+	if ks, ok := s.stateStore.(store.KeysetStateStore); ok && (rawCursor != "" || rawOffset == "") {
+		limit, err := parseLimitParam(r, defaultPageLimit)
+		if err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+			return
+		}
+		filter.Limit = limit
+		filter.Cursor = rawCursor
+		items, nextCursor, total, err := ks.ListServicesKeyset(r.Context(), filter)
+		if err != nil {
+			if isInvalidCursorErr(err) {
+				writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
+				return
+			}
+			s.writeInternalError(w, r, "list services failed", err)
+			return
+		}
+		items = redactServicesForRole(items, role)
+		writeKeysetJSON(w, r, items, nextCursor, total, true, limit)
+		return
+	}
 	if ps, ok := s.stateStore.(store.PaginatedStateStore); ok {
 		limit, offset, err := parsePaginationParams(r, defaultPageLimit)
 		if err != nil {
@@ -153,6 +223,7 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 			s.writeInternalError(w, r, "list services failed", err)
 			return
 		}
+		items = redactServicesForRole(items, role)
 		writePrePaginatedJSON(w, r, items, total, limit, offset)
 		return
 	}
@@ -161,6 +232,7 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		s.writeInternalError(w, r, "list services failed", err)
 		return
 	}
+	svcs = redactServicesForRole(svcs, role)
 	writePaginatedJSON(w, r, svcs, defaultPageLimit)
 }
 
@@ -215,8 +287,9 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	svcCopy := redactServiceForRole(*svc, currentRole(r))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"service":          svc,
+		"service":          &svcCopy,
 		"downtimes":        nonNilSlice(downtimes),
 		"acknowledgements": nonNilSlice(acks),
 		"comments":         nonNilSlice(comments),
@@ -264,17 +337,27 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 
 	to := time.Now().UTC()
 	from := to.Add(-1 * time.Hour)
-	if v := q.Get("to"); v != "" {
-		if parsed, err := time.Parse(time.RFC3339, v); err == nil {
-			to = parsed.UTC()
+	if v := strings.TrimSpace(q.Get("to")); v != "" {
+		parsed, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid 'to' timestamp; expected RFC3339 format")
+			return
 		}
+		to = parsed.UTC()
 	}
-	if v := q.Get("from"); v != "" {
+	if v := strings.TrimSpace(q.Get("from")); v != "" {
 		if parsed, err := time.Parse(time.RFC3339, v); err == nil {
 			from = parsed.UTC()
 		} else if d, errD := parseRelativeDuration(v); errD == nil {
 			from = to.Add(-d)
+		} else {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid 'from' timestamp; expected RFC3339 format or relative duration (e.g. 1h, 7d)")
+			return
 		}
+	}
+	if to.Before(from) {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", "'to' must not be before 'from'")
+		return
 	}
 	maxPts := parseOptionalIntQuery(q.Get("points"))
 	pts, err := s.perfdataStore.QueryPerfdata(r.Context(), store.PerfdataQuery{
@@ -318,37 +401,97 @@ func parseOptionalIntQuery(raw string) int {
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit := parseOptionalIntQuery(q.Get("limit"))
-	offset := parseOptionalIntQuery(q.Get("offset"))
-	if offset < 0 {
-		offset = 0
+	histType := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	if histType == "audit" {
+		if claims := currentClaims(r); claims == nil || claims.Role != "admin" {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "admin role required to view audit log")
+			return
+		}
+	}
+
+	rawCursor := strings.TrimSpace(q.Get("cursor"))
+	rawOffset := strings.TrimSpace(q.Get("offset"))
+	limit, err := parseLimitParam(r, 200)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	offset := 0
+	if rawOffset != "" {
+		parsed, oErr := strconv.Atoi(rawOffset)
+		if oErr != nil || parsed < 0 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "offset must be a non-negative integer")
+			return
+		}
+		offset = parsed
 	}
 	filter := store.HistoryFilter{
 		HostName:    q.Get("host"),
 		ServiceDesc: q.Get("service"),
 		Query:       q.Get("q"),
+		Cursor:      rawCursor,
 		Limit:       limit,
 		Offset:      offset,
 	}
-	switch strings.ToLower(q.Get("type")) {
+
+	if ks, ok := s.stateStore.(store.KeysetStateStore); ok && (rawCursor != "" || rawOffset == "") {
+		switch histType {
+		case "notification", "notifications":
+			items, nextCursor, qErr := ks.ListNotificationsKeyset(r.Context(), filter)
+			if qErr != nil {
+				if isInvalidCursorErr(qErr) {
+					writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
+					return
+				}
+				s.writeInternalError(w, r, "list notifications failed", qErr)
+				return
+			}
+			writeKeysetJSON(w, r, items, nextCursor, 0, false, limit)
+		case "audit":
+			items, nextCursor, qErr := ks.ListAuditKeyset(r.Context(), filter)
+			if qErr != nil {
+				if isInvalidCursorErr(qErr) {
+					writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
+					return
+				}
+				s.writeInternalError(w, r, "list audit log failed", qErr)
+				return
+			}
+			writeKeysetJSON(w, r, items, nextCursor, 0, false, limit)
+		default:
+			items, nextCursor, qErr := ks.ListStateHistoryKeyset(r.Context(), filter)
+			if qErr != nil {
+				if isInvalidCursorErr(qErr) {
+					writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
+					return
+				}
+				s.writeInternalError(w, r, "list state history failed", qErr)
+				return
+			}
+			writeKeysetJSON(w, r, items, nextCursor, 0, false, limit)
+		}
+		return
+	}
+
+	switch histType {
 	case "notification", "notifications":
-		items, err := s.historyStore.ListNotifications(r.Context(), filter)
-		if err != nil {
-			s.writeInternalError(w, r, "list notifications failed", err)
+		items, qErr := s.historyStore.ListNotifications(r.Context(), filter)
+		if qErr != nil {
+			s.writeInternalError(w, r, "list notifications failed", qErr)
 			return
 		}
 		writeJSON(w, http.StatusOK, nonNilSlice(items))
 	case "audit":
-		items, err := s.historyStore.ListAudit(r.Context(), filter)
-		if err != nil {
-			s.writeInternalError(w, r, "list audit log failed", err)
+		items, qErr := s.historyStore.ListAudit(r.Context(), filter)
+		if qErr != nil {
+			s.writeInternalError(w, r, "list audit log failed", qErr)
 			return
 		}
 		writeJSON(w, http.StatusOK, nonNilSlice(items))
 	default:
-		items, err := s.historyStore.ListStateHistory(r.Context(), filter)
-		if err != nil {
-			s.writeInternalError(w, r, "list state history failed", err)
+		items, qErr := s.historyStore.ListStateHistory(r.Context(), filter)
+		if qErr != nil {
+			s.writeInternalError(w, r, "list state history failed", qErr)
 			return
 		}
 		writeJSON(w, http.StatusOK, nonNilSlice(items))
@@ -363,7 +506,7 @@ func (s *Server) handleLivestatus(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		return
 	}
-	res, err := ExecuteLivestatus(r.Context(), s.store, req.Query)
+	res, err := ExecuteLivestatusWithRole(r.Context(), s.store, currentRole(r), req.Query)
 	if err != nil {
 		status := livestatus.StatusCode(err)
 		if status >= 500 {

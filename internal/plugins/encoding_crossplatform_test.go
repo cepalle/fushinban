@@ -258,7 +258,7 @@ func TestMultiNotifier_SMTPSubjectRFC2047UTF8(t *testing.T) {
 	}()
 
 	host, port, _ := net.SplitHostPort(ln.Addr().String())
-	notifier := NewMultiNotifier(nil)
+	notifier := NewMultiNotifier(nil, WithNotifierNetPolicy(loopbackWebhookPolicy()))
 	res := notifier.Send(context.Background(), domain.NotificationRequest{
 		HostName:         "srv-réseau-01",
 		ServiceDesc:      "Mémoire",

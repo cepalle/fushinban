@@ -221,7 +221,7 @@ Returns comma-separated list of offending value paths (empty string when all sec
 {{- if or (not .Values.security.rpcToken) (hasPrefix "change-me-" .Values.security.rpcToken) -}}
   {{- $bad = append $bad "security.rpcToken" -}}
 {{- end -}}
-{{- if or (not .Values.security.jwtSecret) (hasPrefix "change-me-" .Values.security.jwtSecret) -}}
+{{- if or (not .Values.security.jwtSecret) (hasPrefix "change-me-" .Values.security.jwtSecret) (lt (len .Values.security.jwtSecret) 32) -}}
   {{- $bad = append $bad "security.jwtSecret" -}}
 {{- end -}}
 {{- if or (not .Values.security.adminPassword) (hasPrefix "change-me-" .Values.security.adminPassword) -}}
@@ -246,6 +246,24 @@ Fail rendering when security.strictSecrets is true and insecure default credenti
 {{- define "shinken-go.validateSecrets" -}}
 {{- $bad := include "shinken-go.insecureSecretsList" . -}}
 {{- if and .Values.security.strictSecrets $bad -}}
-{{- fail (printf "Refusing to render with insecure/placeholder secrets (%s). Provide strong credentials via values or set security.existingSecret." $bad) -}}
+{{- fail (printf "Refusing to render with insecure/placeholder secrets (%s). Provide strong credentials (>=32 bytes for jwtSecret) via values or set security.existingSecret." $bad) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Enforce single-replica invariant for active/spare Arbiter and Scheduler Deployments.
+*/}}
+{{- define "shinken-go.validateReplicas" -}}
+{{- if gt (int .Values.arbiter.primary.replicas) 1 -}}
+{{- fail (printf "arbiter.primary.replicas must be <= 1 (got %v); use arbiter.spare.enabled=true for HA failover." .Values.arbiter.primary.replicas) -}}
+{{- end -}}
+{{- if and .Values.arbiter.spare.enabled (gt (int .Values.arbiter.spare.replicas) 1) -}}
+{{- fail (printf "arbiter.spare.replicas must be <= 1 (got %v)." .Values.arbiter.spare.replicas) -}}
+{{- end -}}
+{{- if gt (int .Values.scheduler.primary.replicas) 1 -}}
+{{- fail (printf "scheduler.primary.replicas must be <= 1 (got %v); use scheduler.spare.enabled=true for HA failover." .Values.scheduler.primary.replicas) -}}
+{{- end -}}
+{{- if and .Values.scheduler.spare.enabled (gt (int .Values.scheduler.spare.replicas) 1) -}}
+{{- fail (printf "scheduler.spare.replicas must be <= 1 (got %v)." .Values.scheduler.spare.replicas) -}}
 {{- end -}}
 {{- end }}

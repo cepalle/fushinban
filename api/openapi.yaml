@@ -17,7 +17,7 @@ info:
     identifier: AGPL-3.0-or-later
 
 servers:
-  - url: http://localhost:8080
+  - url: http://localhost:8090
     description: Local all-in-one or Broker HTTP API server
 
 tags:
@@ -197,6 +197,8 @@ paths:
           description: Redirect to OIDC identity provider authorization URL
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -250,6 +252,8 @@ paths:
           $ref: "#/components/responses/Conflict"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -296,6 +300,8 @@ paths:
                 $ref: "#/components/schemas/ProblemDetails"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -804,12 +810,17 @@ paths:
     get:
       tags:
         - Monitoring
-      summary: Query state transition, notification, or audit history
+      summary: Query state transition, notification, or audit history (keyset paginated)
+      description: >-
+        Uses O(limit) keyset cursor pagination by default (`X-Next-Cursor` header
+        and `next_cursor` in `?envelope=true`), falling back to `?offset=` when
+        explicitly provided without `cursor`. Querying `type=audit` requires the
+        `admin` role (403 Forbidden for `viewer`/`operator`).
       operationId: listHistory
       parameters:
         - name: type
           in: query
-          description: History stream to query (defaults to state transitions)
+          description: History stream to query (defaults to state transitions; `audit` requires admin)
           schema:
             type: string
             enum:
@@ -829,19 +840,16 @@ paths:
           in: query
           schema:
             type: string
-        - name: limit
-          in: query
-          schema:
-            type: integer
-            minimum: 1
-        - name: offset
-          in: query
-          schema:
-            type: integer
-            minimum: 0
+        - $ref: "#/components/parameters/LimitParam"
+        - $ref: "#/components/parameters/CursorParam"
+        - $ref: "#/components/parameters/OffsetParam"
+        - $ref: "#/components/parameters/EnvelopeParam"
       responses:
         "200":
-          description: History entries matching the selected type
+          description: History entries matching the selected type (bare array or PaginatedResponse when envelope=true)
+          headers:
+            X-Next-Cursor:
+              $ref: "#/components/headers/XNextCursor"
           content:
             application/json:
               schema:
@@ -855,8 +863,13 @@ paths:
                   - type: array
                     items:
                       $ref: "#/components/schemas/AuditEntry"
+                  - $ref: "#/components/schemas/PaginatedResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -948,10 +961,13 @@ paths:
         - Streaming
       summary: Subscribe to live Server-Sent Events (SSE) monitoring stream
       description: >-
-        Streams real-time `StreamEvent` frames (`event: update`) with monotonic
-        IDs, bounded replay via `Last-Event-ID` or `?last_event_id=`, overflow
-        signaling via `event: resync`, periodic keepalive pings, and graceful
-        `event: session_expired` termination when the user's JWT expires.
+        Streams real-time `StreamEvent` frames (`event: update`) with instance-scoped
+        `<instanceID>:<seq>` IDs, bounded replay via `Last-Event-ID` or
+        `?last_event_id=`, deterministic `event: resync` on cross-Broker instance
+        mismatch, zero-client subscription gaps, or buffer overflow, role-aware
+        redaction for `viewer` callers, periodic keepalive pings with live
+        token-version revocation checks, and graceful `event: session_expired`
+        termination when the JWT expires or is revoked.
       operationId: subscribeStream
       security:
         - bearerAuth: []
@@ -1123,6 +1139,31 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/config/contacts:
+    get:
+      tags:
+        - Config
+      summary: List sorted configured contact names (viewer+)
+      description: >-
+        Returns only sorted contact names as a JSON string array without
+        exposing emails, pagers, commands, or custom variables.
+      operationId: listConfigContacts
+      responses:
+        "200":
+          description: Sorted contact names
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
   /api/v1/config/reload:
     post:
       tags:
@@ -1140,8 +1181,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -1245,9 +1290,20 @@ paths:
       tags:
         - Config
       summary: Delete a .cfg file and reload the Arbiter (admin)
+      description: >-
+        Supports optimistic concurrency via `expected_sha256` query parameter
+        (409 Conflict on mismatch) or `If-Match` header (412 Precondition Failed
+        on mismatch).
       operationId: deleteConfigFile
       parameters:
         - $ref: "#/components/parameters/ConfigPathParam"
+        - name: expected_sha256
+          in: query
+          required: false
+          description: Optional SHA-256 hash precondition matching current file contents
+          schema:
+            type: string
+        - $ref: "#/components/parameters/IfMatchParam"
       responses:
         "200":
           $ref: "#/components/responses/OkAck"
@@ -1259,8 +1315,14 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -1327,10 +1389,16 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
         "422":
           $ref: "#/components/responses/ValidationError"
         "500":
           $ref: "#/components/responses/InternalError"
+        "502":
+          $ref: "#/components/responses/BadGateway"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -1815,7 +1883,7 @@ paths:
     get:
       tags:
         - Discovery
-      summary: List recent network discovery scan runs
+      summary: List recent network discovery scan runs (admin)
       operationId: listDiscoveryRuns
       responses:
         "200":
@@ -1828,6 +1896,8 @@ paths:
                   $ref: "#/components/schemas/DiscoveryRun"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -1927,7 +1997,7 @@ components:
       name: Last-Event-ID
       in: header
       required: false
-      description: Monotonic SSE event ID to resume from without missed updates
+      description: Instance-scoped SSE event ID (`<instanceID>:<seq>`) to resume from without missed updates
       schema:
         type: string
 
@@ -2722,7 +2792,7 @@ components:
           type: integer
         storage_backend:
           type: string
-          description: Active persistence backend identifier (e.g. "postgres" or "memory")
+          description: Active persistence backend display identifier (e.g. "PostgreSQL 16" or "In-Memory")
         top_impacts:
           type: array
           items:

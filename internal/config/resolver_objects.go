@@ -81,7 +81,7 @@ func (b *objectBuilder) buildRealm(blk *RawBlock) {
 	}
 	b.cfg.Realms[name] = domain.Realm{
 		Name:         name,
-		Default:      getBool(blk, "default", false),
+		Default:      getBool(blk, "default", false, func(msg string) { b.addErr("realm:"+name, blk, msg) }),
 		RealmMembers: getList(blk, "realm_members"),
 	}
 }
@@ -126,6 +126,7 @@ func (b *objectBuilder) buildContact(blk *RawBlock) {
 		b.addErr("contact:"+name, blk, fmt.Sprintf("duplicate contact %q", name))
 		return
 	}
+	contactErr := func(msg string) { b.addErr("contact:"+name, blk, msg) }
 	b.cfg.Contacts[name] = domain.Contact{
 		Name:                        name,
 		Alias:                       defaultStr(getStr(blk, "alias"), name),
@@ -136,8 +137,8 @@ func (b *objectBuilder) buildContact(blk *RawBlock) {
 		ServiceNotificationOptions:  getList(blk, "service_notification_options"),
 		HostNotificationCommands:    getList(blk, "host_notification_commands"),
 		ServiceNotificationCommands: getList(blk, "service_notification_commands"),
-		HostNotificationsEnabled:    getBool(blk, "host_notifications_enabled", true),
-		ServiceNotificationsEnabled: getBool(blk, "service_notifications_enabled", true),
+		HostNotificationsEnabled:    getBool(blk, "host_notifications_enabled", true, contactErr),
+		ServiceNotificationsEnabled: getBool(blk, "service_notifications_enabled", true, contactErr),
 		NotificationWays:            getList(blk, "notificationways"),
 		ContactGroups:               mergeUniqueLists(getList(blk, "contactgroups"), getList(blk, "contact_groups")),
 		CustomVars:                  getCustomVars(blk),
@@ -192,7 +193,7 @@ func (b *objectBuilder) buildTrigger(blk *RawBlock) {
 		Action:    getStr(blk, "action"),
 		Target:    getStr(blk, "target"),
 		Value:     getStr(blk, "value"),
-		Enabled:   getBool(blk, "enabled", true),
+		Enabled:   getBool(blk, "enabled", true, func(msg string) { b.addErr("trigger:"+name, blk, msg) }),
 	}
 }
 
@@ -241,6 +242,10 @@ func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
 		return
 	}
 	membersRaw := getList(blk, "members")
+	if len(membersRaw)%2 != 0 {
+		b.addErr("servicegroup:"+name, blk, fmt.Sprintf("servicegroup members must be host,service pairs (got %d entries)", len(membersRaw)))
+		return
+	}
 	var members []domain.ServiceKey
 	for i := 0; i+1 < len(membersRaw); i += 2 {
 		members = append(members, domain.ServiceKey{HostName: membersRaw[i], Description: membersRaw[i+1]})
@@ -253,11 +258,17 @@ func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
 }
 
 func (b *objectBuilder) buildSatellite(blk *RawBlock) {
-	sat, err := parseSatelliteBlock(blk)
+	sat, err := parseSatelliteBlock(blk, func(msg string) { b.addErr(blk.Type, blk, msg) })
 	if err != nil {
 		b.addErr(blk.Type, blk, err.Error())
 		return
 	}
+	satKey := string(sat.Role) + "\x00" + sat.Name
+	if b.seenSatellites[satKey] {
+		b.addErr(blk.Type+":"+sat.Name, blk, fmt.Sprintf("duplicate %s %q", sat.Role, sat.Name))
+		return
+	}
+	b.seenSatellites[satKey] = true
 	b.cfg.Satellites = append(b.cfg.Satellites, sat)
 }
 
@@ -498,22 +509,22 @@ func (b *objectBuilder) buildHost(
 		RetryInterval:        parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, hostErr),
 		MaxCheckAttempts:     parseIntDir(blk, "max_check_attempts", 3, hostErr),
 		CheckTimeout:         parseDurationSecDir(blk, "check_timeout", 10*time.Second, hostErr),
-		ActiveChecksEnabled:  getBool(blk, "active_checks_enabled", true),
-		PassiveChecksEnabled: getBool(blk, "passive_checks_enabled", true),
-		NotificationsEnabled: getBool(blk, "notifications_enabled", true),
+		ActiveChecksEnabled:  getBool(blk, "active_checks_enabled", true, hostErr),
+		PassiveChecksEnabled: getBool(blk, "passive_checks_enabled", true, hostErr),
+		NotificationsEnabled: getBool(blk, "notifications_enabled", true, hostErr),
 		NotificationInterval: parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, hostErr),
 		NotificationPeriod:   defaultStr(getStr(blk, "notification_period"), b.defaultTP),
 		NotificationOptions:  defaultSlice(getList(blk, "notification_options"), []string{"d", "u", "r"}),
 		FirstNotifDelay:      parseDurationDirAny(blk, []string{"first_notification_delay"}, 0, b.intervalUnit, hostErr),
 		Contacts:             getList(blk, "contacts"),
 		ContactGroups:        mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
-		FlapDetectionEnabled: getBool(blk, "flap_detection_enabled", true),
+		FlapDetectionEnabled: getBool(blk, "flap_detection_enabled", true, hostErr),
 		LowFlapThreshold:     parseFloatDir(blk, "low_flap_threshold", 5, hostErr),
 		HighFlapThreshold:    parseFloatDir(blk, "high_flap_threshold", 20, hostErr),
 		BusinessImpact:       domain.BusinessImpact(biVal).Clamp(),
 		Realm:                getStr(blk, "realm"),
 		EventHandler:         eventHandler,
-		EventHandlerEnabled:  getBool(blk, "event_handler_enabled", eventHandler != ""),
+		EventHandlerEnabled:  getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),
 		CheckModulations:     getList(blk, "check_modulations"),
 		ResultModulations:    getList(blk, "result_modulations"),
 		BIModulations:        mergeUniqueLists(getList(blk, "business_impact_modulations"), getList(blk, "criticity_modulations")),
@@ -714,7 +725,7 @@ func parseTimePeriodBlock(b *RawBlock) (domain.TimePeriod, []string, error) {
 	return tp, warns, nil
 }
 
-func parseSatelliteBlock(b *RawBlock) (domain.SatelliteConfig, error) {
+func parseSatelliteBlock(b *RawBlock, onErr func(msg string)) (domain.SatelliteConfig, error) {
 	name := getStr(b, b.Type+"_name")
 	if name == "" {
 		return domain.SatelliteConfig{}, fmt.Errorf("missing %s_name", b.Type)
@@ -746,7 +757,7 @@ func parseSatelliteBlock(b *RawBlock) (domain.SatelliteConfig, error) {
 		Address: defaultStr(getStr(b, "address"), "127.0.0.1"),
 		Port:    port,
 		Realm:   defaultStr(getStr(b, "realm"), "All"),
-		Spare:   getBool(b, "spare", false),
+		Spare:   getBool(b, "spare", false, onErr),
 		Modules: getList(b, "modules"),
 	}, nil
 }

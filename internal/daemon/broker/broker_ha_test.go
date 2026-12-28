@@ -191,6 +191,18 @@ func (s *haStore) ApplyBroksBatch(ctx context.Context, broks []domain.Brok) erro
 	return nil
 }
 
+func (s *haStore) ApplyBroksBatchFenced(ctx context.Context, schedulerName string, schedEpoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64) error {
+	if ingestLeaseKey != "" {
+		s.mu.Lock()
+		cur, ok := s.leases[ingestLeaseKey]
+		s.mu.Unlock()
+		if !ok || !cur.ExpiresAt.After(time.Now().UTC()) || cur.Epoch != ingestLeaseEpoch {
+			return store.ErrLeaseNotHeld
+		}
+	}
+	return s.ApplyBroksBatchWithCursor(ctx, schedulerName, schedEpoch, broks, lastSeq)
+}
+
 func (s *haStore) ApplyBroksBatchWithCursor(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok, lastSeq int64) error {
 	s.mu.Lock()
 	s.batchCalls++

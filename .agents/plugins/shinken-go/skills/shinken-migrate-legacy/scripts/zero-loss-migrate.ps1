@@ -166,6 +166,7 @@ if ($null -eq $baseTp -or $null -eq $migTp) {
     $migTp = Get-CheckConfigObjectCount -FilePath $migratedPath -Key "time_periods"
 }
 if ($null -eq $baseTp -or $null -eq $migTp) {
+    Write-Warning "shinken check-config omitted timeperiods=; falling back to scanning *.cfg files (unreferenced files may skew counts)."
     $baseTp = Get-TimeperiodBlockCount -DirPath $origCopy
     $migTp = Get-TimeperiodBlockCount -DirPath $absTo
 }

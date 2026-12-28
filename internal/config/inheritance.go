@@ -103,11 +103,8 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 		delete(out, "use")
 		delete(out, "name")
 		delete(out, "register")
-		for k, d := range out {
-			if strings.EqualFold(strings.TrimSpace(d.Value), "null") {
-				delete(out, k)
-			}
-		}
+		// Preserve "null" tombstones in flattened templates so concrete merges
+		// still cancel directives inherited from lower-precedence sibling templates.
 
 		flat := &RawBlock{
 			Type:               b.Type,
@@ -133,10 +130,22 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 		}
 	}
 
-	// Pre-flatten all templates referenced (or declared) sequentially before parallel read-only phase.
+	// Pre-flatten all templates in deterministic sorted order before parallel read-only phase.
 	// Broken templates are recorded in tplErr and only reported if inherited by a concrete block.
-	for _, pool := range templates {
-		for _, tpl := range pool {
+	tplTypes := make([]string, 0, len(templates))
+	for typ := range templates {
+		tplTypes = append(tplTypes, typ)
+	}
+	sort.Strings(tplTypes)
+	for _, typ := range tplTypes {
+		pool := templates[typ]
+		tplNames := make([]string, 0, len(pool))
+		for tname := range pool {
+			tplNames = append(tplNames, tname)
+		}
+		sort.Strings(tplNames)
+		for _, tname := range tplNames {
+			tpl := pool[tname]
 			if _, err := flattenTemplate(tpl, pool); err != nil && tplErr[tpl] == nil {
 				tplErr[tpl] = err
 			}

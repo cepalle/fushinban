@@ -22,12 +22,19 @@ security:
   strictSecrets: false
   # Provide an existing Kubernetes Secret with keys:
   # rpc-token, jwt-secret, admin-password, postgres-password, oidc-client-secret, nsca-password
+  # (and optional metrics-token when security.protectMetrics/metricsToken is used)
   existingSecret: ""
   rpcToken: "change-me-rpc-cluster-token"
-  jwtSecret: "change-me-jwt-signing-secret"
+  jwtSecret: "change-me-jwt-signing-secret-32b!"
   adminUser: "admin"
   adminPassword: "change-me-shinken-admin"
   corsOrigins: ""
+  trustedProxies: ""
+  allowInsecureCookies: false
+  metricsToken: ""
+  protectMetrics: false
+  discoveryAllowedCIDRs: ""
+  oidcAllowedCIDRs: ""
 
 # Optional mutual TLS (mTLS) for inter-daemon HTTP RPC traffic.
 # Create a Secret containing tls.crt, tls.key, and ca.crt, then enable below.
@@ -119,6 +126,11 @@ networkPolicy:
   # Allow Poller egress to monitored targets and Reactionner egress to SMTP/webhook endpoints.
   pollerAllowAllEgress: true
   reactionnerAllowAllEgress: true
+  # Allow Broker egress to internal/external targets for API-triggered network discovery scans.
+  brokerDiscoveryEgress: false
+  # TCP ports allowed for Broker egress to OIDC/IdP endpoints when oidc.enabled is true.
+  oidcPorts:
+    - 443
 
 # Optional Prometheus Operator ServiceMonitor scraping Broker /metrics internally.
 serviceMonitor:
@@ -172,6 +184,9 @@ arbiter:
 
 scheduler:
   realm: "All"
+  database:
+    # Pass SHINKEN_DATABASE_URL to Schedulers when PostgreSQL is configured so NotificationOutbox runs.
+    enabled: true
   primary:
     replicas: 1
     port: 7768

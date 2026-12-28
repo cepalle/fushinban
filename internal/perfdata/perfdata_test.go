@@ -3,6 +3,7 @@
 package perfdata
 
 import (
+	"encoding/json"
 	"testing"
 )
 
@@ -75,5 +76,35 @@ func TestSplitOutput_WindowsEncodingsQuotesAndFrenchDecimals(t *testing.T) {
 	}
 	if len(utf8Metrics) != 1 || utf8Metrics[0].Label != "Température CPU" || utf8Metrics[0].Value != 42.5 || utf8Metrics[0].Warn == nil || *utf8Metrics[0].Warn != 70.5 {
 		t.Fatalf("unexpected UTF-8 metric: %+v", utf8Metrics)
+	}
+}
+
+func TestParse_RejectsNaNAndInf(t *testing.T) {
+	for _, raw := range []string{
+		"m=NaN",
+		"m=nan",
+		"m=Inf",
+		"m=+Inf",
+		"m=-Inf",
+		"m=inf",
+	} {
+		if _, err := Parse(raw); err == nil {
+			t.Errorf("Parse(%q) expected error for non-finite value, got nil", raw)
+		}
+	}
+
+	metrics, err := Parse("ok=1.5;NaN;+Inf;-Inf;nan")
+	if err != nil {
+		t.Fatalf("Parse thresholds failed unexpectedly: %v", err)
+	}
+	if len(metrics) != 1 {
+		t.Fatalf("expected 1 metric, got %d", len(metrics))
+	}
+	m := metrics[0]
+	if m.Warn != nil || m.Crit != nil || m.Min != nil || m.Max != nil {
+		t.Fatalf("expected non-finite warn/crit/min/max to be rejected, got %+v", m)
+	}
+	if _, err := json.Marshal(metrics); err != nil {
+		t.Fatalf("json.Marshal(metrics) failed: %v", err)
 	}
 }

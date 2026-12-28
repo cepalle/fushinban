@@ -355,5 +355,8 @@ func TestValidateTrigger(t *testing.T) {
 		if err := ValidateTrigger(tr); err == nil {
 			t.Fatalf("expected validation error for trigger %+v, got nil", tr)
 		}
+		if _, err := Compile(tr); err == nil {
+			t.Fatalf("expected Compile error for invalid trigger %+v, got nil", tr)
+		}
 	}
 }

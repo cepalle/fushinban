@@ -386,4 +386,41 @@ define command {
 	if err := NewRegistry().LoadDir(badRoot); err == nil {
 		t.Fatal("expected LoadDir to reject traversal pack name")
 	}
+
+	// Oversized pack file (> 1 MiB) must be rejected.
+	bigRoot := t.TempDir()
+	bigDir := filepath.Join(bigRoot, "oversized")
+	if err := os.MkdirAll(bigDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bigDir, "pack.json"), []byte(`{"name":"oversized","version":"1.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bigDir, "commands.cfg"), make([]byte, maxPackFileBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewRegistry().LoadDir(bigRoot); err == nil {
+		t.Fatal("expected LoadDir to reject file exceeding 1 MiB")
+	}
+
+	// Symlink escaping packs directory must be rejected by os.OpenRoot.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.cfg")
+	if err := os.WriteFile(outsideFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symRoot := t.TempDir()
+	symPack := filepath.Join(symRoot, "sympack")
+	if err := os.MkdirAll(symPack, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symPack, "pack.json"), []byte(`{"name":"sympack","version":"1.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(symPack, "escape.cfg")); err != nil {
+		t.Skipf("symlinks unavailable in this environment: %v", err)
+	}
+	if err := NewRegistry().LoadDir(symRoot); err == nil {
+		t.Fatal("expected LoadDir to reject symlink escaping root directory")
+	}
 }

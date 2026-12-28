@@ -19,6 +19,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/discovery"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/packs"
+	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -80,6 +81,9 @@ type Server struct {
 	oidc                 *OIDCProvider
 	loginLimiter         *RateLimiter
 	oidcLimiter          *RateLimiter
+	sessionLimiter       *RateLimiter
+	configLimiter        *RateLimiter
+	impactLimiter        *RateLimiter
 	discoveryLimiter     *RateLimiter
 	livestatusLimiter    *RateLimiter
 	commandLimiter       *RateLimiter
@@ -87,6 +91,7 @@ type Server struct {
 	loginBackoff         *loginBackoff
 	sseTickets           *sseTicketStore
 	sseHub               *sseHub
+	sseHeartbeatInterval time.Duration
 	discoverySem         chan struct{}
 	discoveryScanner     *discovery.Scanner
 	cors                 []string
@@ -125,11 +130,14 @@ func NewServer(opts Options) *Server {
 		loginLimiter.SetTrustedProxies(trusted)
 	}
 	oidcLimiter := NewRateLimiter(30, time.Minute)
+	sessionLimiter := NewRateLimiter(120, time.Minute)
+	configLimiter := NewRateLimiter(60, time.Minute)
+	impactLimiter := NewRateLimiter(60, time.Minute)
 	discoveryLimiter := NewRateLimiter(10, time.Minute)
 	livestatusLimiter := NewRateLimiter(120, time.Minute)
 	commandLimiter := NewRateLimiter(120, time.Minute)
 	ticketLimiter := NewRateLimiter(60, time.Minute)
-	for _, rl := range []*RateLimiter{oidcLimiter, discoveryLimiter, livestatusLimiter, commandLimiter, ticketLimiter} {
+	for _, rl := range []*RateLimiter{oidcLimiter, sessionLimiter, configLimiter, impactLimiter, discoveryLimiter, livestatusLimiter, commandLimiter, ticketLimiter} {
 		rl.SetTrustedProxies(trusted)
 	}
 
@@ -192,12 +200,16 @@ func NewServer(opts Options) *Server {
 		oidc:                 NewOIDCProvider(oidcCfg, authSt, authMgr, opts.Logger),
 		loginLimiter:         loginLimiter,
 		oidcLimiter:          oidcLimiter,
+		sessionLimiter:       sessionLimiter,
+		configLimiter:        configLimiter,
+		impactLimiter:        impactLimiter,
 		discoveryLimiter:     discoveryLimiter,
 		livestatusLimiter:    livestatusLimiter,
 		commandLimiter:       commandLimiter,
 		ticketLimiter:        ticketLimiter,
 		loginBackoff:         newLoginBackoff(nil),
-		sseTickets:           newSSETicketStore(nil),
+		sseTickets:           newSSETicketStore(authSt, authMgr.secret, nil),
+		sseHeartbeatInterval: defaultSSEHeartbeatInterval,
 		discoverySem:         make(chan struct{}, maxScans),
 		discoveryScanner:     discScanner,
 		cors:                 append([]string(nil), opts.CORSOrigins...),
@@ -268,7 +280,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/auth/oidc/login", s.oidcLimiter.Middleware(s.oidc.HandleLogin))
 	m.HandleFunc("GET /api/v1/auth/oidc/callback", s.oidcLimiter.Middleware(s.oidc.HandleCallback))
 	m.HandleFunc("POST /api/v1/auth/oidc/callback", s.oidcLimiter.Middleware(s.oidc.HandleCallback))
-	m.HandleFunc("GET /api/v1/auth/session", s.handleAuthSession)
+	m.HandleFunc("GET /api/v1/auth/session", s.sessionLimiter.Middleware(s.handleAuthSession))
 	m.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
 	m.HandleFunc("GET /api/v1/users", s.requireRole([]string{"admin"}, s.handleListUsers))
 	m.HandleFunc("POST /api/v1/users", s.requireRole([]string{"admin"}, s.handleCreateUser))
@@ -293,10 +305,11 @@ func (s *Server) routes() {
 	// Topology, impact graph & config.
 	adminOnly := []string{"admin"}
 	m.HandleFunc("GET /api/v1/topology", s.requireAuth(s.handleTopology))
-	m.HandleFunc("GET /api/v1/impact-graph", s.requireAuth(s.handleImpactGraph))
+	m.HandleFunc("GET /api/v1/impact-graph", s.impactLimiter.Middleware(s.requireAuth(s.handleImpactGraph)))
 	m.HandleFunc("GET /api/v1/config", s.requireAuth(s.handleGetConfig))
-	m.HandleFunc("POST /api/v1/config/validate", s.requireAuth(s.handleValidateConfig))
-	m.HandleFunc("POST /api/v1/config/migrate", s.requireAuth(s.handleMigrateConfig))
+	m.HandleFunc("GET /api/v1/config/contacts", s.requireAuth(s.handleListConfigContacts))
+	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.requireAuth(s.handleValidateConfig)))
+	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.requireAuth(s.handleMigrateConfig)))
 	m.HandleFunc("POST /api/v1/config/reload", s.requireRole(adminOnly, s.handleReloadConfig))
 	m.HandleFunc("GET /api/v1/config/files", s.requireRole(adminOnly, s.handleListConfigFiles))
 	m.HandleFunc("GET /api/v1/config/file", s.requireRole(adminOnly, s.handleGetConfigFile))
@@ -328,9 +341,9 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/commands/raw", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleRawExternalCommand)))
 	m.HandleFunc("POST /api/v1/passive", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handlePassive)))
 
-	// Network discovery (active scan is admin-only + rate limited + bounded concurrency).
+	// Network discovery (admin-only + rate limited + bounded concurrency).
 	m.HandleFunc("POST /api/v1/discovery/scan", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleDiscoveryScan)))
-	m.HandleFunc("GET /api/v1/discovery/runs", s.requireAuth(s.handleListDiscoveryRuns))
+	m.HandleFunc("GET /api/v1/discovery/runs", s.requireRole(adminOnly, s.handleListDiscoveryRuns))
 }
 
 func (s *Server) Handler() http.Handler {
@@ -473,12 +486,16 @@ func sanitizeRequestID(raw string) string {
 
 func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqID := sanitizeRequestID(r.Header.Get("X-Request-ID"))
+		reqID := sanitizeRequestID(r.Header.Get(rpc.RequestIDHeader))
 		if reqID == "" {
 			reqID = uuid.NewString()
 		}
-		w.Header().Set("X-Request-ID", reqID)
-		ctx := context.WithValue(r.Context(), requestIDKey, reqID)
+		w.Header().Set(rpc.RequestIDHeader, reqID)
+		ctx := rpc.WithRequestID(r.Context(), reqID)
+		ctx = context.WithValue(ctx, requestIDKey, reqID)
+		if tp := sanitizeRequestID(r.Header.Get(rpc.TraceparentHeader)); tp != "" {
+			ctx = rpc.WithTraceparent(ctx, tp)
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

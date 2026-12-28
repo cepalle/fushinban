@@ -52,6 +52,7 @@ type objectBuilder struct {
 	svcExtBlocks  []*RawBlock
 
 	seenDiscoveryRules map[string]bool
+	seenSatellites     map[string]bool
 	targetIdx          *hostTargetIndex
 }
 
@@ -88,6 +89,7 @@ func newObjectBuilder(raw *RawConfig) *objectBuilder {
 		cfg:                cfg,
 		intervalUnit:       time.Second,
 		seenDiscoveryRules: make(map[string]bool),
+		seenSatellites:     make(map[string]bool),
 	}
 
 	if raw.IntervalLength > 0 {
@@ -177,12 +179,22 @@ func defaultSlice(v, fallback []string) []string {
 	return v
 }
 
-func getBool(b *RawBlock, key string, fallback bool) bool {
-	v := strings.ToLower(getStr(b, key))
-	if v == "" {
+func getBool(b *RawBlock, key string, fallback bool, onErr func(msg string)) bool {
+	raw := getStr(b, key)
+	if raw == "" {
 		return fallback
 	}
-	return v == "1" || v == "true" || v == "yes" || v == "on"
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		if onErr != nil {
+			onErr(fmt.Sprintf("invalid boolean for %s: %q", key, raw))
+		}
+		return fallback
+	}
 }
 
 func parseIntDir(b *RawBlock, key string, fallback int, onErr func(msg string)) int {

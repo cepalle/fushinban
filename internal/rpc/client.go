@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -99,11 +100,49 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 	}
 	transport := newPooledTransport(timeout)
 	if opts.TLS.Enabled() {
-		tc, err := opts.TLS.ClientTLSConfig()
+		rel, err := NewReloadableTLSConfig(opts.TLS)
+		if err != nil {
+			return nil, err
+		}
+		tc, err := rel.ClientTLSConfig()
 		if err != nil {
 			return nil, err
 		}
 		transport.TLSClientConfig = tc
+		if opts.TLS.CAFile != "" && !opts.TLS.InsecureSkipVerify {
+			// RFC 6066 omits IP literals from TLS SNI (cs.ServerName == ""). DialTLSContext
+			// captures the exact dialed host (DNS or IP) so VerifyConnection validates IP SANs
+			// as well as DNS hostnames against the hot-reloaded CA pool on every connection.
+			dialer := &net.Dialer{
+				Timeout:   3 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}
+			transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				host, _, splitErr := net.SplitHostPort(addr)
+				if splitErr != nil {
+					return nil, fmt.Errorf("rpc tls: invalid dial address %q: %w", addr, splitErr)
+				}
+				rawConn, dialErr := dialer.DialContext(ctx, network, addr)
+				if dialErr != nil {
+					return nil, dialErr
+				}
+				dialTLS := tc.Clone()
+				dialTLS.ServerName = host
+				dialTLS.NextProtos = []string{"h2", "http/1.1"}
+				dialTLS.InsecureSkipVerify = true // #nosec G402 -- paired with strict VerifyConnection verifying chain, expiry, EKU, and dialed host
+				dialTLS.VerifyConnection = func(cs tls.ConnectionState) error {
+					return verifyServerCertificateForHost(cs, host, rel.getCAPool())
+				}
+				hsCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				tlsConn := tls.Client(rawConn, dialTLS)
+				if hsErr := tlsConn.HandshakeContext(hsCtx); hsErr != nil {
+					_ = rawConn.Close()
+					return nil, hsErr
+				}
+				return tlsConn, nil
+			}
+		}
 	}
 	return &Client{
 		token:        opts.Token,
@@ -279,6 +318,12 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 	}
 	if c.role != "" {
 		req.Header.Set(RoleHeader, c.role)
+	}
+	if reqID := sanitizeTraceHeader(RequestIDFromContext(ctx), maxTraceHeaderLen); reqID != "" {
+		req.Header.Set(RequestIDHeader, reqID)
+	}
+	if tp := sanitizeTraceHeader(TraceparentFromContext(ctx), maxTraceHeaderLen); tp != "" {
+		req.Header.Set(TraceparentHeader, tp)
 	}
 
 	resp, err := c.httpClient.Do(req)

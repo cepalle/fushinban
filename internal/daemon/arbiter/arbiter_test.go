@@ -393,6 +393,7 @@ define host {
 	// Verify GET /rpc/discovery-rules endpoint returns sorted rules.
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/rpc/discovery-rules", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
 	arb.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /rpc/discovery-rules status %d: %s", rec.Code, rec.Body.String())
@@ -674,7 +675,9 @@ define host {
 
 	// 1. GET /rpc/files lists sorted .cfg files with SHA-256 and size.
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rpc/files", nil))
+	listReq := httptest.NewRequest(http.MethodGet, "/rpc/files", nil)
+	listReq.RemoteAddr = "127.0.0.1:1234"
+	h.ServeHTTP(rec, listReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /rpc/files status %d: %s", rec.Code, rec.Body.String())
 	}
@@ -689,7 +692,9 @@ define host {
 
 	// 2. GET /rpc/files?path=base.cfg returns file content.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rpc/files?path=base.cfg", nil))
+	getReq := httptest.NewRequest(http.MethodGet, "/rpc/files?path=base.cfg", nil)
+	getReq.RemoteAddr = "127.0.0.1:1234"
+	h.ServeHTTP(rec, getReq)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /rpc/files?path=base.cfg status %d: %s", rec.Code, rec.Body.String())
 	}
@@ -716,6 +721,7 @@ define host {
 		raw, _ := json.Marshal(payload)
 		rr := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPut, "/rpc/files", bytes.NewReader(raw))
+		req.RemoteAddr = "127.0.0.1:1234"
 		req.Header.Set("Content-Type", "application/json")
 		h.ServeHTTP(rr, req)
 		return rr
@@ -766,14 +772,18 @@ define host {
 
 	// 6. DELETE shinken.cfg must be rejected.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/rpc/files?path=shinken.cfg", nil))
+	delShinken := httptest.NewRequest(http.MethodDelete, "/rpc/files?path=shinken.cfg", nil)
+	delShinken.RemoteAddr = "127.0.0.1:1234"
+	h.ServeHTTP(rec, delShinken)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected HTTP 400 deleting shinken.cfg, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// 7. DELETE extra/h2.cfg validates staging without it, deletes from disk, and reloads.
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/rpc/files?path=extra/h2.cfg", nil))
+	delH2 := httptest.NewRequest(http.MethodDelete, "/rpc/files?path=extra/h2.cfg", nil)
+	delH2.RemoteAddr = "127.0.0.1:1234"
+	h.ServeHTTP(rec, delH2)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("DELETE extra/h2.cfg status %d: %s", rec.Code, rec.Body.String())
 	}

@@ -26,11 +26,12 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [modal, setModal] = useState<ModalKind>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const canOperate = user.role === 'admin' || user.role === 'operator';
-  const refetchInterval = useFallbackRefetchInterval(15_000);
+  const refetchInterval = useFallbackRefetchInterval(15_000, 30_000);
 
-  // Reset selected metric whenever navigating between different services/hosts.
+  // Reset selected metric and open modal whenever navigating between different services/hosts.
   useEffect(() => {
     setSelectedMetric('');
+    setModal(null);
     setNotice(null);
   }, [host, service]);
 
@@ -288,17 +289,19 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 </div>
               </div>
 
-              <CommandModal
-                kind={modal}
-                objectType="service"
-                hostName={s.host_name}
-                serviceDesc={s.description}
-                onClose={() => setModal(null)}
-                onSuccess={() => {
-                  setNotice({ kind: 'success', message: 'Command dispatched successfully.' });
-                  refresh();
-                }}
-              />
+              {modal && (
+                <CommandModal
+                  kind={modal}
+                  objectType="service"
+                  hostName={s.host_name}
+                  serviceDesc={s.description}
+                  onClose={() => setModal(null)}
+                  onSuccess={() => {
+                    setNotice({ kind: 'success', message: 'Command dispatched successfully.' });
+                    refresh();
+                  }}
+                />
+              )}
             </>
           );
         })()}

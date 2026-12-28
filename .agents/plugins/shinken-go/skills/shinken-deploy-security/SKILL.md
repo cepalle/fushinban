@@ -48,10 +48,11 @@ Chart location: `deploy/helm/shinken-go/`
 3. **Production HA & Security Defaults**:
    - **External Managed PostgreSQL 16**: set `postgresql.enabled=false` and reference a Kubernetes Secret via `postgresql.externalSecretRef.name=<secret>` + `postgresql.externalSecretRef.key=database-url` (avoid plaintext `postgresql.externalUrl` in production).
    - **StatefulSet Multi-Replica Satellites**: `poller`, `broker`, `reactionner`, and `receiver` deploy as **StatefulSets** backed by headless Services (`<fullname>-<role>-headless`) so every replica derives a unique `--name $(POD_NAME)` and stable DNS `--advertise $(POD_NAME).<fullname>-<role>-headless` matching dynamically generated `shinken.cfg` satellite definitions. `broker` and `receiver` also expose regular ClusterIP Services for API (`:8090`), Livestatus (`:6557`), and passive/NSCA traffic.
-   - **Arbiter Config Strategy**: `arbiter.readOnlyConfig=true` (GitOps default) mounts `/etc/shinken/config` read-only with `SHINKEN_READ_ONLY_CONFIG=true` and `cfg_dir=packs`. Set `arbiter.readOnlyConfig=false` with `arbiter.persistence.enabled=true` (shared RWX PVC) or DB-backed config (`arbiter.database.enabled=true`) for live WebUI/API editing across Arbiter failover.
-   - **High Availability Primitives**: keep `arbiter.spare.enabled=true`, `scheduler.spare.enabled=true`, `broker.replicas >= 2`, `poller.replicas >= 2`, `pdb.enabled=true`, and `affinity.podAntiAffinity=soft` (or `hard`).
+   - **Arbiter & Scheduler HA Strategy**: `arbiter` and `scheduler` Deployments use `strategy: Recreate` and enforce `replicas <= 1` (use `arbiter.spare.enabled=true` and `scheduler.spare.enabled=true` for HA failover). `satellites.cfg` is mounted read-only from ConfigMap (`subPath: satellites.cfg`) so PVC upgrades immediately pick up scaled StatefulSet satellites. `arbiter.readOnlyConfig=true` (GitOps default) mounts `/etc/shinken/config` read-only with `SHINKEN_READ_ONLY_CONFIG=true` and `cfg_dir=packs`. Set `arbiter.readOnlyConfig=false` with `arbiter.persistence.enabled=true` (shared RWX PVC) or DB-backed config (`arbiter.database.enabled=true`) for live WebUI/API editing across Arbiter failover. `scheduler.database.enabled=true` wires `SHINKEN_DATABASE_URL` into Schedulers so `NotificationOutbox` runs in Kubernetes.
+   - **JWT Secret Length Invariant**: `SHINKEN_JWT_SECRET` / `security.jwtSecret` **must be at least 32 bytes** in production (`SHINKEN_DEV_MODE=false`). Helm `security.strictSecrets=true` rejects both `change-me-*` placeholders and `jwtSecret` shorter than 32 bytes.
+   - **High Availability Primitives**: keep `arbiter.spare.enabled=true`, `scheduler.spare.enabled=true`, `broker.replicas >= 2`, `poller.replicas >= 2`, `pdb.enabled=true` (PDBs also cover `reactionner` and `receiver` when scaled `> 1`), and `affinity.podAntiAffinity=soft` (or `hard`).
    - **Hardened Workloads**: all pods run non-root (`runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`), Web UI runs non-root `nginxinc/nginx-unprivileged` on `:8080` probing local `/nginx-health`, `config.includeDemoObjects=false`, and `receiver.nsca.enabled=false` (`SHINKEN_NSCA_ADDR=""`) by default.
-   - **Zero-Trust & Observability**: enable `networkPolicy.enabled=true`, `rpcTLS.enabled=true`, `ingress.tls`, and `serviceMonitor.enabled=true` (Prometheus scrapes Broker `/metrics` internally; Nginx never proxies `/metrics` publicly).
+   - **Zero-Trust & Observability**: enable `networkPolicy.enabled=true` (with optional `networkPolicy.brokerDiscoveryEgress=true` for API discovery scans and `networkPolicy.oidcPorts` default `[443]`), `rpcTLS.enabled=true`, `ingress.tls`, and `serviceMonitor.enabled=true` (Prometheus scrapes Broker `/metrics` internally; Nginx never proxies `/metrics` publicly).
 
 ## 3. OIDC / OAuth2 SSO Configuration
 
@@ -76,9 +77,19 @@ Shinken-Go includes a zero-dependency OIDC relying party (Discovery + PKCE S256 
   - Keep `SHINKEN_RPC_TOKEN` enabled in addition to mTLS for defense in depth.
 - **Public API HTTPS** (on `broker` / `all-in-one`):
   - `--api-tls-cert` (`SHINKEN_API_TLS_CERT`) and `--api-tls-key` (`SHINKEN_API_TLS_KEY`).
-- **RBAC & Rate Limiting**:
-  - Roles: `admin`, `operator`, `viewer` (managed via `/api/v1/users` with last-admin protection).
+- **RBAC, Rate Limiting & Wave 1–4 Security Env Vars**:
+  - Roles: `admin`, `operator`, `viewer` (managed via `/api/v1/users` with last-admin protection; network discovery scans require `admin`).
   - `/api/v1/auth/login` enforces per-IP sliding-window rate limiting (`HTTP 429` + `Retry-After`).
+  - Broker HTTP/Proxy/Metrics/SSRF hardening env vars (also exposed under Helm `security.*`):
+    - `SHINKEN_TRUSTED_PROXIES` (`security.trustedProxies`): comma-separated proxy CIDRs for `X-Forwarded-For` / `X-Forwarded-Proto`.
+    - `SHINKEN_ALLOW_INSECURE_COOKIES` (`security.allowInsecureCookies`): allow non-`Secure` cookies over plain HTTP (local dev only).
+    - `SHINKEN_PROTECT_METRICS` (`security.protectMetrics`) & `SHINKEN_METRICS_TOKEN` (`security.metricsToken`, stored in Secret key `metrics-token`): require Bearer token on `/metrics`.
+    - `SHINKEN_DISCOVERY_ALLOWED_CIDRS` (`security.discoveryAllowedCIDRs`): comma-separated CIDRs permitted for API-triggered network discovery (fail-closed on invalid CIDR).
+    - `SHINKEN_OIDC_ALLOWED_CIDRS` (`security.oidcAllowedCIDRs`) & `SHINKEN_OIDC_ALLOW_INSECURE_HTTP`: control permitted IdP CIDRs and HTTP dev override.
+    - `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, `SHINKEN_LIVESTATUS_TLS_CERT`, `SHINKEN_LIVESTATUS_TLS_KEY`, `SHINKEN_LIVESTATUS_TLS_CA`: restrict & encrypt TCP Livestatus `:6557`.
+    - `SHINKEN_NSCA_TLS_CERT`, `SHINKEN_NSCA_TLS_KEY`: wrap Receiver NSCA `:5667` in TLS.
+    - `SHINKEN_LOG_LEVEL` & `SHINKEN_LOG_FORMAT`: configure structured logging (`json`/`text`, level).
+    - `SHINKEN_PACKS_DIR`: zero-rebuild custom monitoring pack overlay directory.
 
 ## Verification Checklist
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"reflect"
 
+	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -40,6 +41,27 @@ type ConfigFileBroker interface {
 	GetConfigFile(ctx context.Context, relPath string) (*domain.ConfigFileEntry, error)
 	SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error)
 	DeleteConfigFile(ctx context.Context, relPath string) error
+}
+
+// SHAProtectedConfigFileBroker is an optional extension of ConfigFileBroker
+// forwarding author and expected SHA-256 preconditions to the active Arbiter.
+type SHAProtectedConfigFileBroker interface {
+	DeleteConfigFileExpected(ctx context.Context, relPath, author, expectedSHA256 string) error
+}
+
+// DeleteConfigFileRequestBroker is implemented by *broker.Daemon to forward
+// full DeleteConfigFileRequest preconditions (path, author, expected_sha256, leader_epoch).
+type DeleteConfigFileRequestBroker interface {
+	DeleteConfigFileWithRequest(ctx context.Context, req rpc.DeleteConfigFileRequest) error
+}
+
+// StructuredConfigError is an optional error interface allowing broker/arbiter
+// clients to surface HTTP status codes and structured validation issues cleanly.
+type StructuredConfigError interface {
+	error
+	HTTPStatusCode() int
+	ErrorCode() string
+	ValidationIssues() []config.ValidationIssue
 }
 
 // DiscoveryRuleProvider fetches compiled network discovery rules from the Arbiter.

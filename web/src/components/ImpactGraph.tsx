@@ -6,6 +6,8 @@ import { Link, useNavigate } from 'react-router-dom';
 import { AlertTriangle, List, Maximize2, ZoomIn, ZoomOut } from 'lucide-react';
 import type { ImpactGraphData, ImpactGraphNode } from '../api/types';
 import { StateBadge } from './StateBadge';
+import { useVirtualList } from '../hooks/useVirtualList';
+import { computeZoomAroundPointer, screenToWorldCoords } from './impactGraphMath';
 
 export interface ImpactGraphFilterState {
   root: string;
@@ -89,9 +91,14 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [canvasWidth, setCanvasWidth] = useState(980);
+  const [dpr, setDpr] = useState(() =>
+    typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+  );
   const [isDark, setIsDark] = useState(() =>
     typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : true,
   );
+  const viewRef = useRef({ zoom: 1, pan: { x: 0, y: 0 } });
+  viewRef.current = { zoom, pan };
   const dragRef = useRef<{ dragging: boolean; startX: number; startY: number; origX: number; origY: number; moved: boolean }>({
     dragging: false,
     startX: 0,
@@ -118,6 +125,10 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
       const entry = entries[0];
       if (entry && entry.contentRect.width > 0) {
         setCanvasWidth(Math.max(480, Math.floor(entry.contentRect.width)));
+      }
+      if (typeof window !== 'undefined') {
+        const nextDpr = window.devicePixelRatio || 1;
+        setDpr((prev) => (prev === nextDpr ? prev : nextDpr));
       }
     });
     obs.observe(el);
@@ -211,157 +222,211 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
 
   const hoveredRect = hoveredId ? layout.positions.get(hoveredId) ?? null : null;
 
-  // Draw graph onto HTML5 Canvas.
+  // Resize backing store only when viewport dimensions or DPR change.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    let ctx: CanvasRenderingContext2D | null = null;
-    try {
-      ctx = canvas.getContext('2d');
-    } catch {
-      return;
-    }
-    if (!ctx) return;
-
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
     canvas.width = Math.floor(canvasWidth * dpr);
     canvas.height = Math.floor(viewportHeight * dpr);
+  }, [canvasWidth, viewportHeight, dpr]);
 
-    ctx.save();
-    ctx.scale(dpr, dpr);
+  // Draw graph onto HTML5 Canvas, throttled via requestAnimationFrame.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
 
-    const palette = isDark
-      ? {
-          bg: '#020617',
-          grid: 'rgba(51, 65, 85, 0.25)',
-          header: '#94a3b8',
-          cardBg: '#0f172a',
-          label: '#f1f5f9',
-          meta: '#94a3b8',
-          edgeDefault: '#475569',
-        }
-      : {
-          bg: '#f8fafc',
-          grid: 'rgba(148, 163, 184, 0.22)',
-          header: '#475569',
-          cardBg: '#ffffff',
-          label: '#0f172a',
-          meta: '#64748b',
-          edgeDefault: '#94a3b8',
-        };
-
-    ctx.fillStyle = palette.bg;
-    ctx.fillRect(0, 0, canvasWidth, viewportHeight);
-
-    ctx.translate(pan.x, pan.y);
-    ctx.scale(zoom, zoom);
-
-    // Subtle column guides
-    ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif';
-    ctx.fillStyle = palette.header;
-    for (const col of layout.columns) {
-      ctx.fillText(`${col.title.toUpperCase()} (${col.nodes.length})`, col.x, 28);
-    }
-
-    const relatedSet = new Set<string>();
-    if (hoveredId) {
-      relatedSet.add(hoveredId);
-      const neighbors = layout.adjacency.get(hoveredId);
-      if (neighbors) {
-        for (const nb of neighbors) {
-          relatedSet.add(nb);
-        }
+    const draw = () => {
+      let ctx: CanvasRenderingContext2D | null = null;
+      try {
+        ctx = canvas.getContext('2d');
+      } catch {
+        return;
       }
-    }
-
-    // Draw edges
-    for (const e of data.edges) {
-      const from = layout.positions.get(e.from);
-      const to = layout.positions.get(e.to);
-      if (!from || !to) continue;
-
-      const highlighted = hoveredId !== null && (e.from === hoveredId || e.to === hoveredId);
-      const dimmed = hoveredId !== null && !highlighted;
-      const x1 = from.x + from.w;
-      const y1 = from.y + from.h / 2;
-      const x2 = to.x;
-      const y2 = to.y + to.h / 2;
-      const cx = (x1 + x2) / 2;
+      if (!ctx) return;
 
       ctx.save();
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.bezierCurveTo(cx, y1, cx, y2, x2, y2);
-      ctx.strokeStyle = highlighted
-        ? '#f43f5e'
-        : e.kind === 'bp_rule'
-          ? '#38bdf8'
-          : e.kind === 'parent'
-            ? '#f59e0b'
-            : palette.edgeDefault;
-      ctx.lineWidth = highlighted ? 2.4 : e.kind === 'bp_rule' ? 1.8 : 1.1;
-      ctx.globalAlpha = dimmed ? 0.14 : highlighted ? 0.95 : 0.5;
-      if (e.kind === 'service_dependency') {
-        ctx.setLineDash([4, 3]);
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.scale(dpr, dpr);
 
-    // Draw nodes
-    for (const rect of layout.rects) {
-      const { node, x, y, w, h } = rect;
-      const color = nodeColor(node.state, node.is_problem);
-      const dimmed = hoveredId !== null && !relatedSet.has(node.id);
-      const isHovered = hoveredId === node.id;
+      const palette = isDark
+        ? {
+            bg: '#020617',
+            grid: 'rgba(51, 65, 85, 0.25)',
+            header: '#94a3b8',
+            cardBg: '#0f172a',
+            label: '#f1f5f9',
+            meta: '#94a3b8',
+            edgeDefault: '#475569',
+          }
+        : {
+            bg: '#f8fafc',
+            grid: 'rgba(148, 163, 184, 0.22)',
+            header: '#475569',
+            cardBg: '#ffffff',
+            label: '#0f172a',
+            meta: '#64748b',
+            edgeDefault: '#94a3b8',
+          };
 
-      ctx.save();
-      ctx.globalAlpha = dimmed ? 0.25 : 1;
+      ctx.fillStyle = palette.bg;
+      ctx.fillRect(0, 0, canvasWidth, viewportHeight);
 
-      drawRoundedRect(ctx, x, y, w, h, 8);
-      ctx.fillStyle = palette.cardBg;
-      ctx.fill();
-      ctx.lineWidth = node.is_problem || isHovered ? 2.2 : 1.2;
-      ctx.strokeStyle = color;
-      ctx.stroke();
+      ctx.translate(pan.x, pan.y);
+      ctx.scale(zoom, zoom);
 
-      // Status dot
-      ctx.beginPath();
-      ctx.arc(x + 13, y + h / 2, 4, 0, Math.PI * 2);
-      ctx.fillStyle = color;
-      ctx.fill();
-
-      // Primary label
-      const labelText = node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label;
-      ctx.fillStyle = palette.label;
+      // Subtle column guides
       ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif';
-      ctx.fillText(labelText, x + 24, y + 18);
+      ctx.fillStyle = palette.header;
+      for (const col of layout.columns) {
+        ctx.fillText(`${col.title.toUpperCase()} (${col.nodes.length})`, col.x, 28);
+      }
 
-      // Meta subtitle
-      const roleTag = node.is_problem
-        ? 'ROOT'
-        : node.is_impact
-          ? 'IMPACT'
-          : node.is_bp_rule
-            ? 'BP'
-            : node.state;
-      ctx.fillStyle = palette.meta;
-      ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.fillText(`${roleTag} · BI ${node.effective_business_impact}`, x + 24, y + 33);
+      const relatedSet = new Set<string>();
+      if (hoveredId) {
+        relatedSet.add(hoveredId);
+        const neighbors = layout.adjacency.get(hoveredId);
+        if (neighbors) {
+          for (const nb of neighbors) {
+            relatedSet.add(nb);
+          }
+        }
+      }
+
+      // Draw edges
+      for (const e of data.edges) {
+        const from = layout.positions.get(e.from);
+        const to = layout.positions.get(e.to);
+        if (!from || !to) continue;
+
+        const highlighted = hoveredId !== null && (e.from === hoveredId || e.to === hoveredId);
+        const dimmed = hoveredId !== null && !highlighted;
+        const x1 = from.x + from.w;
+        const y1 = from.y + from.h / 2;
+        const x2 = to.x;
+        const y2 = to.y + to.h / 2;
+        const cx = (x1 + x2) / 2;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.bezierCurveTo(cx, y1, cx, y2, x2, y2);
+        ctx.strokeStyle = highlighted
+          ? '#f43f5e'
+          : e.kind === 'bp_rule'
+            ? '#38bdf8'
+            : e.kind === 'parent'
+              ? '#f59e0b'
+              : palette.edgeDefault;
+        ctx.lineWidth = highlighted ? 2.4 : e.kind === 'bp_rule' ? 1.8 : 1.1;
+        ctx.globalAlpha = dimmed ? 0.14 : highlighted ? 0.95 : 0.5;
+        if (e.kind === 'service_dependency') {
+          ctx.setLineDash([4, 3]);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // Draw nodes
+      for (const rect of layout.rects) {
+        const { node, x, y, w, h } = rect;
+        const color = nodeColor(node.state, node.is_problem);
+        const dimmed = hoveredId !== null && !relatedSet.has(node.id);
+        const isHovered = hoveredId === node.id;
+
+        ctx.save();
+        ctx.globalAlpha = dimmed ? 0.25 : 1;
+
+        drawRoundedRect(ctx, x, y, w, h, 8);
+        ctx.fillStyle = palette.cardBg;
+        ctx.fill();
+        ctx.lineWidth = node.is_problem || isHovered ? 2.2 : 1.2;
+        ctx.strokeStyle = color;
+        ctx.stroke();
+
+        // Status dot
+        ctx.beginPath();
+        ctx.arc(x + 13, y + h / 2, 4, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+
+        // Primary label
+        const labelText = node.label.length > 22 ? `${node.label.slice(0, 21)}…` : node.label;
+        ctx.fillStyle = palette.label;
+        ctx.font = '600 11px ui-sans-serif, system-ui, sans-serif';
+        ctx.fillText(labelText, x + 24, y + 18);
+
+        // Meta subtitle
+        const roleTag = node.is_problem
+          ? 'ROOT'
+          : node.is_impact
+            ? 'IMPACT'
+            : node.is_bp_rule
+              ? 'BP'
+              : node.state;
+        ctx.fillStyle = palette.meta;
+        ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillText(`${roleTag} · BI ${node.effective_business_impact}`, x + 24, y + 33);
+
+        ctx.restore();
+      }
 
       ctx.restore();
-    }
+    };
 
-    ctx.restore();
-  }, [canvasWidth, viewportHeight, data.edges, layout, hoveredId, zoom, pan, isDark]);
+    const rafId = window.requestAnimationFrame(draw);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [canvasWidth, viewportHeight, dpr, data.edges, layout, hoveredId, zoom, pan, isDark]);
+
+  // Attach native non-passive wheel listener to zoom smoothly around the cursor position.
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const bounds = canvas.getBoundingClientRect();
+      const { canvasX, canvasY } = screenToWorldCoords(
+        e.clientX,
+        e.clientY,
+        bounds,
+        canvasWidth,
+        viewportHeight,
+        viewRef.current.pan,
+        viewRef.current.zoom,
+      );
+      const next = computeZoomAroundPointer(
+        canvasX,
+        canvasY,
+        viewRef.current.zoom,
+        viewRef.current.pan,
+        e.deltaY,
+      );
+      viewRef.current = next;
+      setZoom(next.zoom);
+      setPan(next.pan);
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', onWheel);
+    };
+  }, [canvasWidth, viewportHeight]);
 
   const hitTest = useCallback(
     (clientX: number, clientY: number): ImpactGraphNode | null => {
       const canvas = canvasRef.current;
       if (!canvas) return null;
       const bounds = canvas.getBoundingClientRect();
-      const worldX = (clientX - bounds.left - pan.x) / zoom;
-      const worldY = (clientY - bounds.top - pan.y) / zoom;
+      const { worldX, worldY } = screenToWorldCoords(
+        clientX,
+        clientY,
+        bounds,
+        canvasWidth,
+        viewportHeight,
+        pan,
+        zoom,
+      );
       for (const rect of layout.rects) {
         if (
           worldX >= rect.x &&
@@ -374,7 +439,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
       }
       return null;
     },
-    [layout.rects, pan.x, pan.y, zoom],
+    [canvasWidth, viewportHeight, layout.rects, pan, zoom],
   );
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -413,12 +478,6 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
     }
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    setZoom((z) => Math.max(0.35, Math.min(2.5, Number((z * factor).toFixed(2)))));
-  };
-
   const resetView = () => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
@@ -443,6 +502,25 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
         n.realm.toLowerCase().includes(q),
     );
   }, [data.nodes, listSearch]);
+
+  const nodeRows = useMemo(() => {
+    const rows: ImpactGraphNode[][] = [];
+    for (let i = 0; i < filteredAccessibleNodes.length; i += 3) {
+      rows.push(filteredAccessibleNodes.slice(i, i + 3));
+    }
+    return rows;
+  }, [filteredAccessibleNodes]);
+
+  const {
+    scrollRef: listScrollRef,
+    virtualizer: listVirtualizer,
+    virtualItems: listVirtualItems,
+    totalSize: listTotalSize,
+  } = useVirtualList({
+    count: nodeRows.length,
+    estimateSize: 64,
+    overscan: 6,
+  });
 
   return (
     <div className="space-y-3">
@@ -584,7 +662,6 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
             dragRef.current.dragging = false;
             setHoveredId(null);
           }}
-          onWheel={handleWheel}
         />
 
         {hoveredRect && (
@@ -621,28 +698,53 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
               className="w-56 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 py-1 text-xs focus:border-sky-500 focus:outline-none"
             />
           </div>
-          <ul className="grid max-h-72 gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
-            {filteredAccessibleNodes.map((n) => (
-              <li key={n.id}>
-                <Link
-                  to={nodeLink(n)}
-                  onFocus={() => setHoveredId(n.id)}
-                  onBlur={() => setHoveredId(null)}
-                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3 py-2 text-xs hover:border-sky-500 focus:border-sky-500 focus:outline-none"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-mono font-semibold text-sky-600 dark:text-sky-400">
-                      {n.label}
-                    </div>
-                    <div className="font-mono text-[10px] text-slate-500">
-                      {n.object_type} · BI {n.effective_business_impact} · {n.realm}
-                    </div>
-                  </div>
-                  <StateBadge state={n.state} />
-                </Link>
-              </li>
-            ))}
-          </ul>
+          <div ref={listScrollRef} className="max-h-72 overflow-y-auto pr-1">
+            {nodeRows.length === 0 ? (
+              <div className="py-4 text-center text-xs text-slate-500">No nodes match filter.</div>
+            ) : (
+              <ul style={{ height: `${listTotalSize}px`, position: 'relative' }}>
+                {listVirtualItems.map((vRow) => {
+                  const rowNodes = nodeRows[vRow.index];
+                  if (!rowNodes) return null;
+                  return (
+                    <li
+                      key={vRow.index}
+                      ref={listVirtualizer.measureElement}
+                      data-index={vRow.index}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        transform: `translateY(${vRow.start}px)`,
+                      }}
+                      className="grid gap-2 pb-2 sm:grid-cols-2 lg:grid-cols-3"
+                    >
+                      {rowNodes.map((n) => (
+                        <Link
+                          key={n.id}
+                          to={nodeLink(n)}
+                          onFocus={() => setHoveredId(n.id)}
+                          onBlur={() => setHoveredId(null)}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70 px-3 py-2 text-xs hover:border-sky-500 focus:border-sky-500 focus:outline-none"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate font-mono font-semibold text-sky-600 dark:text-sky-400">
+                              {n.label}
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-500">
+                              {n.object_type} · BI {n.effective_business_impact} · {n.realm}
+                            </div>
+                          </div>
+                          <StateBadge state={n.state} />
+                        </Link>
+                      ))}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
         </section>
       )}
     </div>

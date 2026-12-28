@@ -65,8 +65,6 @@ func (d *Daemon) Subscribe() (<-chan StreamEvent, func()) {
 	}
 }
 
-// closeAllSubscribers closes every active SSE subscriber channel cleanly and prevents
-// subsequent Subscribe calls from leaving dangling open channels or causing double-close panics.
 func (d *Daemon) closeAllSubscribers() {
 	d.subMu.Lock()
 	defer d.subMu.Unlock()
@@ -93,14 +91,14 @@ func (d *Daemon) fanoutLocal(ev StreamEvent) {
 		select {
 		case ch <- ev:
 		default:
-			// Drop for slow consumers rather than blocking Broker ingestion.
+			d.localSSEDropped.Add(1)
 		}
 	}
 }
 
 // publish fans out ev immediately to local SSE subscribers (all brok types) and
 // asynchronously enqueues eligible events onto the bounded EventBus coalescing queue.
-// Raw perfdata and initial sync snapshots are excluded from pg_notify EventBus fan-out.
+// When the queue overflows, a resync_object marker is emitted so peer Brokers can resync.
 func (d *Daemon) publish(ev StreamEvent) {
 	d.fanoutLocal(ev)
 	if d.store == nil {
@@ -112,13 +110,13 @@ func (d *Daemon) publish(ev StreamEvent) {
 	select {
 	case d.busQueue <- ev:
 	default:
-		// Never block brok ingestion when EventBus queue is saturated.
 		d.busDropped.Add(1)
+		d.busResyncNeeded.Store(true)
 	}
 }
 
-// runEventBusPublisher drains d.busQueue in the background and coalesces events into
-// bounded JSON batch envelopes (< 7000 bytes) so pg_notify round-trips never block ingestion.
+// runEventBusPublisher drains d.busQueue in the background using an event-driven
+// flush timer (zero idle CPU wakeups) and emits resync_object after queue overflow.
 func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 	originJSON, err := json.Marshal(d.instanceID)
 	if err != nil {
@@ -128,13 +126,79 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 	footer := []byte(`]}`)
 	baseSize := len(header) + len(footer)
 
-	ticker := time.NewTicker(eventBusFlushInterval)
-	defer ticker.Stop()
+	var (
+		batch      [][]byte
+		batchSize  = baseSize
+		flushTimer *time.Timer
+		flushCh    <-chan time.Time
+	)
 
-	var batch [][]byte
-	batchSize := baseSize
+	stopTimer := func() {
+		if flushTimer != nil {
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			flushCh = nil
+		}
+	}
+	defer stopTimer()
+
+	armTimer := func() {
+		if flushTimer == nil {
+			flushTimer = time.NewTimer(eventBusFlushInterval)
+		} else {
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			flushTimer.Reset(eventBusFlushInterval)
+		}
+		flushCh = flushTimer.C
+	}
 
 	flush := func() {
+		stopTimer()
+		if d.busResyncNeeded.Swap(false) {
+			resyncData, marshalErr := json.Marshal(map[string]any{
+				"origin":  d.instanceID,
+				"dropped": d.busDropped.Load(),
+				"reason":  "event_bus_queue_overflow",
+			})
+			if marshalErr != nil {
+				d.logger.Warn("event bus resync marshal failed", "err", marshalErr)
+				resyncData = []byte(`{"reason":"event_bus_queue_overflow"}`)
+			}
+			resyncEv := StreamEvent{
+				Type:      "resync_object",
+				Source:    d.opts.Name,
+				Timestamp: d.clk.Now(),
+				Data:      resyncData,
+			}
+			d.fanoutLocal(resyncEv)
+			if raw, mErr := json.Marshal(resyncEv); mErr == nil && baseSize+len(raw) < maxBusNotifyBytes {
+				if len(batch) > 0 && batchSize+1+len(raw) >= maxBusNotifyBytes {
+					payload := assembleBusBatch(header, batch, footer, batchSize)
+					batch = batch[:0]
+					batchSize = baseSize
+					pubCtx, cancel := context.WithTimeout(ctx, eventBusPublishTimeout)
+					if err := d.store.PublishEvent(pubCtx, payload); err != nil {
+						d.busDropped.Add(1)
+						d.logger.Warn("event bus batch publish failed", "err", err)
+					}
+					cancel()
+				}
+				if len(batch) > 0 {
+					batchSize++
+				}
+				batch = append(batch, raw)
+				batchSize += len(raw)
+			}
+		}
 		if len(batch) == 0 || ctx.Err() != nil {
 			return
 		}
@@ -161,7 +225,7 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 		}
 		added := len(evBytes)
 		if len(batch) > 0 {
-			added++ // comma separator
+			added++
 		}
 		if len(batch) > 0 && (batchSize+added >= maxBusNotifyBytes || len(batch) >= eventBusMaxBatchEvents) {
 			flush()
@@ -177,7 +241,6 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 			return
 		case ev := <-d.busQueue:
 			enqueue(ev)
-			// Greedily coalesce any queued burst events into full batches before waiting.
 		drain:
 			for len(batch) < eventBusMaxBatchEvents {
 				if ctx.Err() != nil {
@@ -192,8 +255,10 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 			}
 			if len(batch) >= eventBusMaxBatchEvents {
 				flush()
+			} else if len(batch) > 0 && flushCh == nil {
+				armTimer()
 			}
-		case <-ticker.C:
+		case <-flushCh:
 			flush()
 		}
 	}

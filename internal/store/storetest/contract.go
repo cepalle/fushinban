@@ -16,7 +16,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-// FullStore aggregates store.Store and every Wave 1 persistence contract interface.
+// FullStore aggregates store.Store and every persistence contract interface.
 type FullStore interface {
 	store.Store
 	store.BrokBatchStore
@@ -24,6 +24,7 @@ type FullStore interface {
 	store.BrokCursorStore
 	store.FencedStateStore
 	store.PaginatedStateStore
+	store.KeysetStateStore
 	store.CanonicalConfigStore
 	store.AuthSecurityStore
 	store.NotificationOutboxStore
@@ -64,6 +65,15 @@ func RunContractSuite(t *testing.T, factory Factory) {
 	})
 	t.Run("PerfdataDownsamplingCatalogAndRetention", func(t *testing.T) {
 		testPerfdataAndRetention(t, factory(t))
+	})
+	t.Run("KeysetPaginationAndImpactSubgraph", func(t *testing.T) {
+		testKeysetAndSubgraph(t, factory(t))
+	})
+	t.Run("FencedBatchLeaseAndStrictSeq", func(t *testing.T) {
+		testFencedBatchLeaseAndStrictSeq(t, factory(t))
+	})
+	t.Run("SSETicketsCanonicalFencedSeedAndOutboxForHosts", func(t *testing.T) {
+		testTicketsCanonicalSeedAndOutboxHosts(t, factory(t))
 	})
 }
 
@@ -905,5 +915,302 @@ func testPerfdataAndRetention(t *testing.T, st FullStore) {
 	}
 	if acks, err := st.ListAcknowledgements(ctx, "ret-host", "", false); err != nil || len(acks) != 0 {
 		t.Fatalf("expected old inactive ack pruned, got %+v err=%v", acks, err)
+	}
+
+	// Verify >24h QueryPerfdata unions closed hourly rollup with live current open-hour sample.
+	liveUnion, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "ret-host", ServiceDesc: "PING", Metric: "rta",
+		From: closedHour.Add(-time.Hour), To: now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("QueryPerfdata >24h live union baseline: %v", err)
+	}
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: openHourSample.Add(time.Second), HostName: "ret-host", ServiceDesc: "PING", Metric: "rta", Value: 50, UOM: "ms"},
+		{Time: openHourSample.Add(2 * time.Second), HostName: "ret-host", ServiceDesc: "PING", Metric: "rta", Value: 70, UOM: "ms"},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata open-hour rta: %v", err)
+	}
+	liveUnion2, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "ret-host", ServiceDesc: "PING", Metric: "rta",
+		From: closedHour.Add(-time.Hour), To: now.Add(time.Minute),
+	})
+	if err != nil || len(liveUnion2) != len(liveUnion)+1 || math.Abs(liveUnion2[len(liveUnion2)-1].Value-60.0) > 1e-6 {
+		t.Fatalf("expected live open-hour bucket avg=60 appended, before=%d after=%+v err=%v", len(liveUnion), liveUnion2, err)
+	}
+
+	// Verify BackfillRollups ignores last_rollup_hour watermark and rolls up older closed hours.
+	olderClosedHour := now.Truncate(time.Hour).Add(-72 * time.Hour)
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: olderClosedHour.Add(10 * time.Minute), HostName: "ret-host", ServiceDesc: "PING", Metric: "rta_bf", Value: 15, UOM: "ms"},
+		{Time: olderClosedHour.Add(20 * time.Minute), HostName: "ret-host", ServiceDesc: "PING", Metric: "rta_bf", Value: 25, UOM: "ms"},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata backfill samples: %v", err)
+	}
+	bfStats, err := st.RunRetentionMaintenance(ctx, store.RetentionPolicy{
+		PerfdataDays:     1,
+		HourlyRollupDays: 30,
+		HistoryDays:      30,
+		NotificationDays: 30,
+		AuditDays:        365,
+		BackfillRollups:  true,
+	})
+	if err != nil || bfStats.RolledUpLastRun < 1 {
+		t.Fatalf("BackfillRollups expected RolledUpLastRun >= 1, got %+v err=%v", bfStats, err)
+	}
+	bfPts, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "ret-host", ServiceDesc: "PING", Metric: "rta_bf",
+		From: olderClosedHour.Add(-time.Hour), To: now,
+	})
+	if err != nil || len(bfPts) != 1 || math.Abs(bfPts[0].Value-20.0) > 1e-6 {
+		t.Fatalf("BackfillRollups hourly point mismatch: %+v err=%v", bfPts, err)
+	}
+}
+
+func testKeysetAndSubgraph(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// OverviewStats.TopImpacts must be non-nil even on an empty store.
+	ovEmpty, err := st.GetOverview(ctx)
+	if err != nil || ovEmpty.TopImpacts == nil {
+		t.Fatalf("expected non-nil TopImpacts on empty store, got %+v err=%v", ovEmpty, err)
+	}
+
+	hosts := []domain.HostStatus{
+		{Name: "ks-root", Alias: "core router", Address: "10.1.0.1", Realm: "All", State: domain.HostDown, IsProblem: true, Impacts: []string{"ks-child", "ks-child/HTTP"}, BusinessImpact: domain.ImpactCritical, EffectiveBusinessImpact: domain.ImpactCritical, Output: "down", UpdatedAt: now},
+		{Name: "ks-child", Alias: "edge web", Address: "10.1.0.2", Realm: "All", Parents: []string{"ks-root"}, State: domain.HostUnreachable, IsImpact: true, SourceProblems: []string{"ks-root"}, BusinessImpact: domain.ImpactHigh, EffectiveBusinessImpact: domain.ImpactCritical, Output: "unreachable", UpdatedAt: now},
+		{Name: "ks-ok-1", Alias: "app 1", Address: "10.1.0.3", Realm: "All", State: domain.HostUp, BusinessImpact: domain.ImpactMedium, EffectiveBusinessImpact: domain.ImpactMedium, Output: "ok", UpdatedAt: now},
+		{Name: "ks-ok-2", Alias: "app 2", Address: "10.1.0.4", Realm: "All", State: domain.HostUp, BusinessImpact: domain.ImpactLow, EffectiveBusinessImpact: domain.ImpactLow, Output: "ok", UpdatedAt: now},
+	}
+	for _, h := range hosts {
+		if err := st.UpsertHostStatus(ctx, h); err != nil {
+			t.Fatalf("UpsertHostStatus %s: %v", h.Name, err)
+		}
+	}
+	svcs := []domain.ServiceStatus{
+		{HostName: "ks-child", Description: "HTTP", Realm: "All", State: domain.ServiceCritical, IsImpact: true, SourceProblems: []string{"ks-root"}, BusinessImpact: domain.ImpactHigh, EffectiveBusinessImpact: domain.ImpactHigh, UpdatedAt: now},
+		{HostName: "ks-ok-1", Description: "BP_APP", Realm: "All", State: domain.ServiceOK, BPRule: "ks-child,HTTP", BusinessImpact: domain.ImpactHigh, EffectiveBusinessImpact: domain.ImpactHigh, UpdatedAt: now},
+		{HostName: "ks-ok-1", Description: "CPU", Realm: "All", State: domain.ServiceWarning, IsProblem: true, BusinessImpact: domain.ImpactMedium, EffectiveBusinessImpact: domain.ImpactMedium, UpdatedAt: now},
+	}
+	for _, svc := range svcs {
+		if err := st.UpsertServiceStatus(ctx, svc); err != nil {
+			t.Fatalf("UpsertServiceStatus %s/%s: %v", svc.HostName, svc.Description, err)
+		}
+	}
+
+	// Host keyset pagination across Sort="impact".
+	hp1, hCur1, hTot, err := st.ListHostsKeyset(ctx, store.HostFilter{Sort: "impact", Limit: 2})
+	if err != nil || hTot != 4 || len(hp1) != 2 || hCur1 == "" {
+		t.Fatalf("ListHostsKeyset p1 mismatch: len=%d total=%d cur=%q err=%v", len(hp1), hTot, hCur1, err)
+	}
+	if hp1[0].Name != "ks-child" || hp1[1].Name != "ks-root" {
+		t.Fatalf("ListHostsKeyset impact order mismatch (state DESC: UNREACHABLE=2 > DOWN=1): %+v", hp1)
+	}
+	hp2, hCur2, hTot2, err := st.ListHostsKeyset(ctx, store.HostFilter{Sort: "impact", Cursor: hCur1, Limit: 2})
+	if err != nil || hTot2 != 4 || len(hp2) != 2 || hCur2 != "" {
+		t.Fatalf("ListHostsKeyset p2 mismatch: len=%d total=%d cur=%q err=%v", len(hp2), hTot2, hCur2, err)
+	}
+	if hp2[0].Name != "ks-ok-1" || hp2[1].Name != "ks-ok-2" {
+		t.Fatalf("ListHostsKeyset p2 order mismatch: %+v", hp2)
+	}
+	if _, _, _, err := st.ListHostsKeyset(ctx, store.HostFilter{Sort: "name", Cursor: hCur1, Limit: 2}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("ListHostsKeyset mismatched sort cursor expected ErrValidation, got %v", err)
+	}
+
+	// Service keyset pagination across Sort="state".
+	sp1, sCur1, sTot, err := st.ListServicesKeyset(ctx, store.ServiceFilter{Sort: "state", Limit: 2})
+	if err != nil || sTot != 3 || len(sp1) != 2 || sCur1 == "" {
+		t.Fatalf("ListServicesKeyset p1 mismatch: len=%d total=%d cur=%q err=%v", len(sp1), sTot, sCur1, err)
+	}
+	sp2, sCur2, _, err := st.ListServicesKeyset(ctx, store.ServiceFilter{Sort: "state", Cursor: sCur1, Limit: 2})
+	if err != nil || len(sp2) != 1 || sCur2 != "" {
+		t.Fatalf("ListServicesKeyset p2 mismatch: len=%d cur=%q err=%v", len(sp2), sCur2, err)
+	}
+	if sp1[0].Description != "HTTP" || sp1[1].Description != "CPU" || sp2[0].Description != "BP_APP" {
+		t.Fatalf("ListServicesKeyset state order mismatch: p1=%+v p2=%+v", sp1, sp2)
+	}
+
+	// History, Notification, Audit keyset pagination with tied timestamps.
+	for i := range 3 {
+		if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{ObjectType: domain.ObjectHost, HostName: "ks-root", State: "DOWN", StateType: domain.StateHard, Output: fmt.Sprintf("h-%d", i), OccurredAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendNotification(ctx, store.NotificationLogEntry{ObjectType: domain.ObjectHost, HostName: "ks-root", NotificationType: "PROBLEM", State: "DOWN", ContactName: "ops", Output: fmt.Sprintf("n-%d", i), OccurredAt: now}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.AppendAudit(ctx, "ops", "ACT", fmt.Sprintf("a-%d", i), json.RawMessage(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hi1, hiCur, err := st.ListStateHistoryKeyset(ctx, store.HistoryFilter{HostName: "ks-root", Limit: 2})
+	if err != nil || len(hi1) != 2 || hiCur == "" {
+		t.Fatalf("ListStateHistoryKeyset p1 mismatch: len=%d cur=%q err=%v", len(hi1), hiCur, err)
+	}
+	hi2, hiCur2, err := st.ListStateHistoryKeyset(ctx, store.HistoryFilter{HostName: "ks-root", Cursor: hiCur, Limit: 2})
+	if err != nil || len(hi2) != 1 || hiCur2 != "" || hi2[0].Output != "h-0" {
+		t.Fatalf("ListStateHistoryKeyset p2 mismatch: %+v cur=%q err=%v", hi2, hiCur2, err)
+	}
+	ni1, niCur, err := st.ListNotificationsKeyset(ctx, store.HistoryFilter{HostName: "ks-root", Limit: 2})
+	if err != nil || len(ni1) != 2 || niCur == "" {
+		t.Fatalf("ListNotificationsKeyset p1 mismatch: len=%d cur=%q err=%v", len(ni1), niCur, err)
+	}
+	ni2, niCur2, err := st.ListNotificationsKeyset(ctx, store.HistoryFilter{HostName: "ks-root", Cursor: niCur, Limit: 2})
+	if err != nil || len(ni2) != 1 || niCur2 != "" || ni2[0].Output != "n-0" {
+		t.Fatalf("ListNotificationsKeyset p2 mismatch: %+v cur=%q err=%v", ni2, niCur2, err)
+	}
+	ai1, aiCur, err := st.ListAuditKeyset(ctx, store.HistoryFilter{Limit: 2})
+	if err != nil || len(ai1) != 2 || aiCur == "" {
+		t.Fatalf("ListAuditKeyset p1 mismatch: len=%d cur=%q err=%v", len(ai1), aiCur, err)
+	}
+	ai2, aiCur2, err := st.ListAuditKeyset(ctx, store.HistoryFilter{Cursor: aiCur, Limit: 2})
+	if err != nil || len(ai2) != 1 || aiCur2 != "" {
+		t.Fatalf("ListAuditKeyset p2 mismatch: %+v cur=%q err=%v", ai2, aiCur2, err)
+	}
+	if _, _, err := st.ListAuditKeyset(ctx, store.HistoryFilter{Cursor: "not-valid-base64!!!"}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("ListAuditKeyset invalid cursor expected ErrValidation, got %v", err)
+	}
+
+	// ListImpactSubgraph rooted & bounded.
+	subH, subS, err := st.ListImpactSubgraph(ctx, "host:ks-root", 10)
+	if err != nil || len(subH) != 2 || len(subS) != 1 || subS[0].Description != "HTTP" {
+		t.Fatalf("ListImpactSubgraph(host:ks-root) mismatch: hosts=%d svcs=%d err=%v", len(subH), len(subS), err)
+	}
+	capH, capS, err := st.ListImpactSubgraph(ctx, "", 2)
+	if err != nil || len(capH)+len(capS) != 2 {
+		t.Fatalf("ListImpactSubgraph(maxNodes=2) mismatch: hosts=%d svcs=%d err=%v", len(capH), len(capS), err)
+	}
+}
+
+func testFencedBatchLeaseAndStrictSeq(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	lease, ok, err := st.AcquireOrRenewLease(ctx, "broker:ingest", "b-1", 5*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("AcquireOrRenewLease: ok=%v err=%v", ok, err)
+	}
+
+	hRaw, _ := json.Marshal(domain.HostStatus{Name: "lf-1", Realm: "All", State: domain.HostUp, Output: "ok", SchedulerName: "sched-lf", UpdatedAt: now})
+	// Wrong lease epoch -> ErrLeaseNotHeld.
+	if err := st.ApplyBroksBatchFenced(ctx, "sched-lf", 1, "broker:ingest", lease.Epoch+1, []domain.Brok{
+		{Seq: 5, Type: domain.BrokHostStatus, Source: "sched-lf", Timestamp: now, Payload: hRaw},
+	}, 5); !errors.Is(err, store.ErrLeaseNotHeld) {
+		t.Fatalf("wrong lease epoch expected ErrLeaseNotHeld, got %v", err)
+	}
+	// Valid lease -> succeeds.
+	if err := st.ApplyBroksBatchFenced(ctx, "sched-lf", 1, "broker:ingest", lease.Epoch, []domain.Brok{
+		{Seq: 10, Type: domain.BrokHostStatus, Source: "sched-lf", Timestamp: now, Payload: hRaw},
+	}, 10); err != nil {
+		t.Fatalf("valid leased ApplyBroksBatchFenced: %v", err)
+	}
+	// Empty batch with equal lastSeq=10 -> allowed.
+	if err := st.ApplyBroksBatchFenced(ctx, "sched-lf", 1, "broker:ingest", lease.Epoch, nil, 10); err != nil {
+		t.Fatalf("equal lastSeq empty batch failed: %v", err)
+	}
+	// Strictly lower lastSeq=9 at equal epoch=1 -> ErrStaleEpoch!
+	if err := st.ApplyBroksBatchFenced(ctx, "sched-lf", 1, "broker:ingest", lease.Epoch, []domain.Brok{
+		{Seq: 9, Type: domain.BrokHostStatus, Source: "sched-lf", Timestamp: now, Payload: hRaw},
+	}, 9); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("regressed lastSeq expected ErrStaleEpoch, got %v", err)
+	}
+	// Released/expired lease -> ErrLeaseNotHeld.
+	if err := st.ReleaseLease(ctx, "broker:ingest", "b-1"); err != nil {
+		t.Fatalf("ReleaseLease: %v", err)
+	}
+	if err := st.ApplyBroksBatchFenced(ctx, "sched-lf", 1, "broker:ingest", lease.Epoch, nil, 10); !errors.Is(err, store.ErrLeaseNotHeld) {
+		t.Fatalf("released lease expected ErrLeaseNotHeld, got %v", err)
+	}
+}
+
+func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	// SSE Tickets single-use & expiry.
+	if err := st.SaveSSETicket(ctx, "hash-valid", store.SSETicket{
+		UserID: 7, Username: "alice", Role: "admin", TokenVersion: 2, ExpiresAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveSSETicket: %v", err)
+	}
+	tk, ok, err := st.ConsumeSSETicket(ctx, "hash-valid")
+	if err != nil || !ok || tk.UserID != 7 || tk.Username != "alice" || tk.TokenVersion != 2 {
+		t.Fatalf("ConsumeSSETicket mismatch: %+v ok=%v err=%v", tk, ok, err)
+	}
+	if _, ok2, err := st.ConsumeSSETicket(ctx, "hash-valid"); err != nil || ok2 {
+		t.Fatalf("ConsumeSSETicket replay expected ok=false, got ok=%v err=%v", ok2, err)
+	}
+	if err := st.SaveSSETicket(ctx, "hash-exp", store.SSETicket{
+		UserID: 8, Username: "bob", Role: "viewer", TokenVersion: 1, ExpiresAt: now.Add(-time.Second),
+	}); err != nil {
+		t.Fatalf("SaveSSETicket expired: %v", err)
+	}
+	if _, okExp, err := st.ConsumeSSETicket(ctx, "hash-exp"); err != nil || okExp {
+		t.Fatalf("ConsumeSSETicket expired expected ok=false, got ok=%v err=%v", okExp, err)
+	}
+
+	// Atomic SeedCanonicalConfigFiles + fenced Put/Delete.
+	seeded, err := st.SeedCanonicalConfigFiles(ctx, []store.CanonicalConfigFile{
+		{Path: "hosts/a.cfg", Content: "a", UpdatedBy: "arb-1"},
+	})
+	if err != nil || !seeded {
+		t.Fatalf("first SeedCanonicalConfigFiles expected seeded=true, got %v err=%v", seeded, err)
+	}
+	seeded2, err := st.SeedCanonicalConfigFiles(ctx, []store.CanonicalConfigFile{
+		{Path: "hosts/b.cfg", Content: "b", UpdatedBy: "arb-2"},
+	})
+	if err != nil || seeded2 {
+		t.Fatalf("second SeedCanonicalConfigFiles expected seeded=false, got %v err=%v", seeded2, err)
+	}
+	existing, err := st.GetCanonicalConfigFile(ctx, "hosts/a.cfg")
+	if err != nil {
+		t.Fatalf("GetCanonicalConfigFile hosts/a.cfg: %v", err)
+	}
+
+	lease, _, err := st.AcquireOrRenewLease(ctx, "arbiter:leader", "arb-1", 5*time.Second)
+	if err != nil {
+		t.Fatalf("AcquireOrRenewLease arbiter: %v", err)
+	}
+	if _, err := st.PutCanonicalConfigFileFenced(ctx, store.CanonicalConfigFile{
+		Path: "hosts/a.cfg", Content: "stale", UpdatedBy: "arb-stale",
+	}, existing.SHA256, "arbiter:leader", lease.Epoch+1); !errors.Is(err, store.ErrLeaseNotHeld) {
+		t.Fatalf("PutCanonicalConfigFileFenced wrong epoch expected ErrLeaseNotHeld, got %v", err)
+	}
+	updated, err := st.PutCanonicalConfigFileFenced(ctx, store.CanonicalConfigFile{
+		Path: "hosts/a.cfg", Content: "v2", UpdatedBy: "arb-1",
+	}, existing.SHA256, "arbiter:leader", lease.Epoch)
+	if err != nil || updated.Version != 2 {
+		t.Fatalf("PutCanonicalConfigFileFenced valid mismatch: %+v err=%v", updated, err)
+	}
+	if err := st.DeleteCanonicalConfigFileFenced(ctx, "hosts/a.cfg", "wrong-sha", "arbiter:leader", lease.Epoch); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("DeleteCanonicalConfigFileFenced wrong sha expected ErrConflict, got %v", err)
+	}
+	if err := st.DeleteCanonicalConfigFileFenced(ctx, "hosts/a.cfg", updated.SHA256, "arbiter:leader", lease.Epoch); err != nil {
+		t.Fatalf("DeleteCanonicalConfigFileFenced valid: %v", err)
+	}
+
+	// LoadPendingOutboxForHosts filters strictly by target host_name.
+	for _, tc := range []struct {
+		id   string
+		host string
+	}{
+		{"obh-1", "alpha"},
+		{"obh-2", "beta"},
+		{"obh-3", "gamma"},
+	} {
+		if err := st.EnqueueOutbox(ctx, store.OutboxEntry{
+			ID: tc.id, IdempotencyKey: "k-" + tc.id, SchedulerName: "dead-sched",
+			Request:       domain.NotificationRequest{ID: tc.id, HostName: tc.host, ObjectType: domain.ObjectHost},
+			NextAttemptAt: now.Add(-time.Second),
+		}); err != nil {
+			t.Fatalf("EnqueueOutbox %s: %v", tc.id, err)
+		}
+	}
+	if empty, err := st.LoadPendingOutboxForHosts(ctx, nil, 10); err != nil || len(empty) != 0 {
+		t.Fatalf("LoadPendingOutboxForHosts(nil) expected 0, got %+v err=%v", empty, err)
+	}
+	forHosts, err := st.LoadPendingOutboxForHosts(ctx, []string{"alpha", "gamma"}, 10)
+	if err != nil || len(forHosts) != 2 {
+		t.Fatalf("LoadPendingOutboxForHosts mismatch: %+v err=%v", forHosts, err)
 	}
 }

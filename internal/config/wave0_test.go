@@ -126,6 +126,34 @@ func TestParser_PathConfinementAndNestedIncludes(t *testing.T) {
 			t.Fatal("expected host from nested cfg_dir to be loaded")
 		}
 	})
+
+	// 7. UNC/device paths and lexical escapes are rejected BEFORE any EvalSymlinks syscall.
+	t.Run("reject_unc_and_lexical_escapes_and_missing", func(t *testing.T) {
+		root := t.TempDir()
+		for _, bad := range []string{
+			`\\attacker.invalid\share\evil.cfg`,
+			`//attacker.invalid/share/evil.cfg`,
+			`\\.\pipe\evil`,
+			`../outside.cfg`,
+		} {
+			if _, err := confineIncludePath(root, root, bad); err == nil {
+				t.Errorf("expected confineIncludePath(%q) to fail", bad)
+			}
+		}
+		if vol := filepath.VolumeName(root); vol != "" {
+			otherDrive := `Z:\outside.cfg`
+			if strings.EqualFold(vol, "Z:") {
+				otherDrive = `Y:\outside.cfg`
+			}
+			if _, err := confineIncludePath(root, root, otherDrive); err == nil {
+				t.Errorf("expected confineIncludePath(%q) to fail on mismatched volume (root=%q)", otherDrive, root)
+			}
+		}
+		// Missing file inside root must fail closed on EvalSymlinks.
+		if _, err := confineIncludePath(root, root, "does-not-exist.cfg"); err == nil {
+			t.Fatal("expected confineIncludePath to fail closed on missing file")
+		}
+	})
 }
 
 func TestComputeConfigHash_CoversAllCollectionsDeterministically(t *testing.T) {
@@ -286,13 +314,20 @@ define hostdependency {
 	})
 	sl1 := plan["sched-1"]
 	sl2 := plan["sched-2"]
+	// Consistent hashing may place both hosts on the same scheduler; ensure sl1 owns at least one host.
+	if len(sl1.Hosts) == 0 {
+		sl1, sl2 = sl2, sl1
+	}
 	sl1.ContactGroups[0].Members[0] = "MUTATED"
 	sl1.HostDependencies[0].ExecutionFailureCriteria[0] = "MUTATED"
 	sl1.Hosts[0].CustomVars["_ROLE"] = "MUTATED"
 	if sl2.ContactGroups[0].Members[0] != "alice" {
 		t.Fatalf("BuildDispatchPlan shared ContactGroups between schedulers: %+v", sl2.ContactGroups)
 	}
-	if sl2.HostDependencies[0].ExecutionFailureCriteria[0] != "d" {
+	if cfg.HostDeps[0].ExecutionFailureCriteria[0] != "d" {
+		t.Fatalf("BuildDispatchPlan shared HostDependencies with CompiledConfig: %+v", cfg.HostDeps)
+	}
+	if len(sl2.HostDependencies) > 0 && sl2.HostDependencies[0].ExecutionFailureCriteria[0] != "d" {
 		t.Fatalf("BuildDispatchPlan shared HostDependencies between schedulers: %+v", sl2.HostDependencies)
 	}
 	if cfg.Hosts[sl1.Hosts[0].Name].CustomVars["_ROLE"] != "web" {

@@ -147,17 +147,25 @@ export const LivestatusPage: React.FC = () => {
             data-testid="livestatus-virtual-scroll"
             className="max-h-[560px] overflow-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"
           >
-            <table className="w-full text-left text-xs font-mono">
+            <table className="w-full table-fixed text-left text-xs font-mono">
+              <colgroup>
+                {result.columns.map((c) => (
+                  <col
+                    key={c}
+                    style={{ width: `${Math.max(10, Math.floor(100 / Math.max(result.columns.length, 1)))}%` }}
+                  />
+                ))}
+              </colgroup>
               <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
                 <tr>
                   {result.columns.map((c) => (
-                    <th key={c} className="px-4 py-2.5">
+                    <th key={c} className="px-4 py-2.5 truncate">
                       {c}
                     </th>
                   ))}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+              <tbody>
                 {paddingTop > 0 && (
                   <tr aria-hidden="true">
                     <td
@@ -170,9 +178,12 @@ export const LivestatusPage: React.FC = () => {
                   const row = rows[vItem.index];
                   if (!row) return null;
                   return (
-                    <tr key={vItem.index} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <tr
+                      key={vItem.index}
+                      className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                    >
                       {row.map((cell, ci) => (
-                        <td key={ci} className="px-4 py-2 text-slate-700 dark:text-slate-300">
+                        <td key={ci} className="px-4 py-2 truncate text-slate-700 dark:text-slate-300">
                           {formatCell(cell)}
                         </td>
                       ))}

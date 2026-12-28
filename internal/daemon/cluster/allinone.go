@@ -32,14 +32,19 @@ type AllInOneOptions struct {
 	ConfigDir            string
 	Token                string
 	TLS                  rpc.TLSConfig
+	AuthOptions          rpc.AuthOptions
 	LivestatusAddr       string
 	NSCAAddr             string
 	NSCAPassword         string
 	NSCAEncryption       int
+	NSCATLSConfig        *tls.Config
 	CommandFile          string
 	ArbiterURLs          []string
 	RetentionPolicy      store.RetentionPolicy
 	RetentionInterval    time.Duration
+	EnabledModules       []string
+	ModuleConfigs        map[string]map[string]any
+	Outbox               scheduler.NotificationOutbox
 	Version              string
 	RPCBasePort          int // 0 selects ephemeral free ports automatically
 	Workers              int
@@ -177,6 +182,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Port:              ports[0],
 		Token:             opts.Token,
 		TLS:               opts.TLS,
+		AuthOptions:       opts.AuthOptions,
 		Version:           opts.Version,
 		HeartbeatInterval: 2 * time.Second,
 		MaxMissed:         3,
@@ -204,6 +210,13 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	runner = plugins.NewHybridRunner(runnerOpts...)
 	notifier = plugins.NewMultiNotifier(opts.Logger, notifierOpts...)
 
+	outbox := opts.Outbox
+	if outbox == nil && opts.Store != nil {
+		if obStore, ok := opts.Store.(store.NotificationOutboxStore); ok {
+			outbox = storeOutboxAdapter{store: obStore}
+		}
+	}
+
 	sched, err := scheduler.New(scheduler.Options{
 		Name:                 "scheduler-1",
 		Realm:                "All",
@@ -211,8 +224,10 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Port:                 ports[1],
 		Token:                opts.Token,
 		TLS:                  opts.TLS,
+		AuthOptions:          opts.AuthOptions,
 		Version:              opts.Version,
 		SuppressImpactAlerts: opts.SuppressImpactAlerts,
+		Outbox:               outbox,
 		Logger:               opts.Logger,
 	})
 	if err != nil {
@@ -221,16 +236,17 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	poll, err := poller.New(poller.Options{
-		Name:    "poller-1",
-		Realm:   "All",
-		Address: "127.0.0.1",
-		Port:    ports[2],
-		Token:   opts.Token,
-		TLS:     opts.TLS,
-		Version: opts.Version,
-		Workers: opts.Workers,
-		Runner:  runner,
-		Logger:  opts.Logger,
+		Name:        "poller-1",
+		Realm:       "All",
+		Address:     "127.0.0.1",
+		Port:        ports[2],
+		Token:       opts.Token,
+		TLS:         opts.TLS,
+		AuthOptions: opts.AuthOptions,
+		Version:     opts.Version,
+		Workers:     opts.Workers,
+		Runner:      runner,
+		Logger:      opts.Logger,
 	})
 	if err != nil {
 		cleanup()
@@ -238,15 +254,16 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	react, err := reactionner.New(reactionner.Options{
-		Name:     "reactionner-1",
-		Realm:    "All",
-		Address:  "127.0.0.1",
-		Port:     ports[3],
-		Token:    opts.Token,
-		TLS:      opts.TLS,
-		Version:  opts.Version,
-		Notifier: notifier,
-		Logger:   opts.Logger,
+		Name:        "reactionner-1",
+		Realm:       "All",
+		Address:     "127.0.0.1",
+		Port:        ports[3],
+		Token:       opts.Token,
+		TLS:         opts.TLS,
+		AuthOptions: opts.AuthOptions,
+		Version:     opts.Version,
+		Notifier:    notifier,
+		Logger:      opts.Logger,
 	})
 	if err != nil {
 		cleanup()
@@ -260,11 +277,14 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Port:              ports[4],
 		Token:             opts.Token,
 		TLS:               opts.TLS,
+		AuthOptions:       opts.AuthOptions,
 		Version:           opts.Version,
 		ArbiterURL:        rpc.FormatBaseURLWithScheme(scheme, "127.0.0.1", ports[0]),
 		ArbiterURLs:       opts.ArbiterURLs,
 		RetentionPolicy:   opts.RetentionPolicy,
 		RetentionInterval: opts.RetentionInterval,
+		EnabledModules:    opts.EnabledModules,
+		ModuleConfigs:     opts.ModuleConfigs,
 		Store:             opts.Store,
 		Logger:            opts.Logger,
 	})
@@ -280,10 +300,12 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Port:           ports[5],
 		Token:          opts.Token,
 		TLS:            opts.TLS,
+		AuthOptions:    opts.AuthOptions,
 		Version:        opts.Version,
 		NSCAAddr:       opts.NSCAAddr,
 		NSCAPassword:   opts.NSCAPassword,
 		NSCAEncryption: opts.NSCAEncryption,
+		NSCATLSConfig:  opts.NSCATLSConfig,
 		CommandFile:    opts.CommandFile,
 		Logger:         opts.Logger,
 	})
@@ -495,4 +517,68 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	errMu.Lock()
 	defer errMu.Unlock()
 	return firstErr
+}
+
+type storeOutboxAdapter struct {
+	store store.NotificationOutboxStore
+}
+
+func (a storeOutboxAdapter) EnqueueOutbox(ctx context.Context, e scheduler.OutboxEntry) error {
+	return a.store.EnqueueOutbox(ctx, store.OutboxEntry{
+		ID:             e.ID,
+		IdempotencyKey: e.IdempotencyKey,
+		SchedulerName:  e.SchedulerName,
+		Request:        e.Request,
+		Attempts:       e.Attempts,
+		MaxAttempts:    e.MaxAttempts,
+		NextAttemptAt:  e.NextAttemptAt,
+		Status:         e.Status,
+		LastError:      e.LastError,
+		CreatedAt:      e.CreatedAt,
+		UpdatedAt:      e.UpdatedAt,
+	})
+}
+
+func (a storeOutboxAdapter) MarkOutboxDelivered(ctx context.Context, id string) error {
+	return a.store.MarkOutboxDelivered(ctx, id)
+}
+
+func (a storeOutboxAdapter) MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error {
+	return a.store.MarkOutboxRetry(ctx, id, lastErr, nextAttempt, deadLetter)
+}
+
+func (a storeOutboxAdapter) LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]scheduler.OutboxEntry, error) {
+	items, err := a.store.LoadPendingOutbox(ctx, schedulerName, limit)
+	if err != nil {
+		return nil, err
+	}
+	return convertOutboxEntries(items), nil
+}
+
+func (a storeOutboxAdapter) LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]scheduler.OutboxEntry, error) {
+	items, err := a.store.LoadPendingOutboxForHosts(ctx, hostNames, limit)
+	if err != nil {
+		return nil, err
+	}
+	return convertOutboxEntries(items), nil
+}
+
+func convertOutboxEntries(items []store.OutboxEntry) []scheduler.OutboxEntry {
+	out := make([]scheduler.OutboxEntry, len(items))
+	for i, e := range items {
+		out[i] = scheduler.OutboxEntry{
+			ID:             e.ID,
+			IdempotencyKey: e.IdempotencyKey,
+			SchedulerName:  e.SchedulerName,
+			Request:        e.Request,
+			Attempts:       e.Attempts,
+			MaxAttempts:    e.MaxAttempts,
+			NextAttemptAt:  e.NextAttemptAt,
+			Status:         e.Status,
+			LastError:      e.LastError,
+			CreatedAt:      e.CreatedAt,
+			UpdatedAt:      e.UpdatedAt,
+		}
+	}
+	return out
 }

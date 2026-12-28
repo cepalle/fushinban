@@ -241,7 +241,7 @@ func startMockSMTPServer(t *testing.T) (host, port string, getMessages func() []
 
 func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 	host, port, getMessages := startMockSMTPServer(t)
-	n := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	n := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)), WithNotifierNetPolicy(loopbackWebhookPolicy()))
 
 	// 1. Flag-driven SMTP delivery.
 	res := n.Send(context.Background(), domain.NotificationRequest{
@@ -282,7 +282,7 @@ func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 	t.Setenv("SHINKEN_SMTP_USER", "smtp-user")
 	t.Setenv("SHINKEN_SMTP_PASSWORD", "smtp-secret")
 
-	nEnv := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	nEnv := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)), WithNotifierNetPolicy(loopbackWebhookPolicy()))
 	res2 := nEnv.Send(context.Background(), domain.NotificationRequest{
 		ID:               "smtp-2",
 		ObjectType:       domain.ObjectHost,

@@ -73,6 +73,11 @@ func TestParseAndEvaluate(t *testing.T) {
 		{"threshold satisfied", "2 of: web-01, db-01, gw-01", domain.ServiceOK},
 		{"threshold with warning degrades to warn", "2 of: (web-01,HTTP Latency), (cache,Redis), (web-02,HTTP Latency)", domain.ServiceWarning},
 		{"threshold failed", "2 of: web-02, gw-01, web-01", domain.ServiceCritical},
+		{"threshold negated paren", "1 of: !(web-01), !(gw-01)", domain.ServiceOK},
+		{"threshold negated service paren", "2 of: !(web-02,HTTP Latency), db-01, gw-01", domain.ServiceOK},
+		{"threshold double negation", "1 of: !!web-01, gw-01", domain.ServiceOK},
+		{"threshold nested unparenthesized", "1 of: 1 of: web-02, db-01", domain.ServiceOK},
+		{"threshold nested negated", "1 of: !(2 of: web-02, gw-01)", domain.ServiceOK},
 		{"wildcard services", "web-*,HTTP Latency", domain.ServiceCritical},
 	}
 

@@ -5,9 +5,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io/fs"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/api"
+	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -72,7 +81,7 @@ func TestRun_VersionAndHelpAndUnknownAndStrayArgs(t *testing.T) {
 	}
 
 	// 4. help / -h / --help exit cleanly with nil error
-	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"broker", "-h"}, {"arbiter", "--help"}} {
+	for _, args := range [][]string{{"help"}, {"-h"}, {"--help"}, {"broker", "-h"}, {"arbiter", "--help"}, {"all-in-one", "-h"}} {
 		stdout.Reset()
 		stderr.Reset()
 		if err := run(args, &stdout, &stderr); err != nil {
@@ -146,8 +155,8 @@ define host {
 	if err := run([]string{"check-config", "--config-dir", validDir}, &stdout, &stderr); err != nil {
 		t.Fatalf("check-config on valid dir failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout.String(), stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "Configuration OK") || !strings.Contains(stdout.String(), "hosts=1") {
-		t.Fatalf("unexpected check-config output:\n%s", stdout.String())
+	if !strings.Contains(stdout.String(), "Configuration OK") || !strings.Contains(stdout.String(), "hosts=1") || !strings.Contains(stdout.String(), "timeperiods=1") {
+		t.Fatalf("unexpected check-config output (expected hosts=1 and timeperiods=1):\n%s", stdout.String())
 	}
 
 	// Invalid config directory (host references missing check_command).
@@ -352,6 +361,7 @@ func TestFailFast_MissingOrWeakJWTSecret(t *testing.T) {
 
 func TestFailFast_EmptyRPCTokenOnNonLoopback(t *testing.T) {
 	t.Setenv("SHINKEN_RPC_TOKEN", "")
+	t.Setenv("SHINKEN_RPC_ROLE_TOKENS", "")
 	t.Setenv("SHINKEN_ALLOW_INSECURE_RPC", "false")
 	t.Setenv("SHINKEN_DEV_MODE", "false")
 	t.Setenv("SHINKEN_RPC_TLS_CA", "")
@@ -404,6 +414,173 @@ func TestFailFast_EmptyRPCTokenOnNonLoopback(t *testing.T) {
 	}
 }
 
+func TestParseRoleTokensAndAuthOptions(t *testing.T) {
+	// Empty / whitespace returns nil, nil.
+	if got, err := parseRoleTokens("   "); err != nil || got != nil {
+		t.Fatalf("parseRoleTokens(empty) = (%v, %v), want (nil, nil)", got, err)
+	}
+
+	// Valid multi-role parsing normalizes case and whitespace.
+	toks, err := parseRoleTokens(" Arbiter=tok-arb , scheduler=tok-sched, poller=tok-poll, , reactionner=tok-react, broker=tok-brk, receiver=tok-recv ")
+	if err != nil {
+		t.Fatalf("parseRoleTokens valid failed: %v", err)
+	}
+	if len(toks) != 6 || toks["arbiter"] != "tok-arb" || toks["scheduler"] != "tok-sched" || toks["receiver"] != "tok-recv" {
+		t.Fatalf("unexpected parsed role tokens: %v", toks)
+	}
+
+	// Invalid cases fail closed.
+	badInputs := []struct {
+		name string
+		raw  string
+	}{
+		{"missing_equals", "arbiter-token"},
+		{"empty_role", "=tok"},
+		{"empty_token", "arbiter="},
+		{"whitespace_token", "arbiter=   "},
+		{"unknown_role", "admin=tok"},
+		{"duplicate_role", "arbiter=one,ARBITER=two"},
+	}
+	for _, tc := range badInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, err := parseRoleTokens(tc.raw); err == nil {
+				t.Fatalf("parseRoleTokens(%q) succeeded with %v, want error", tc.raw, got)
+			}
+		})
+	}
+
+	// rpcSecurityFlags populates RequireMTLS, AllowLoopback, AllowInsecure, RoleTokens and permits non-loopback with role tokens.
+	t.Setenv("SHINKEN_RPC_ROLE_TOKENS", "arbiter=tok-arb,scheduler=tok-sched")
+	t.Setenv("SHINKEN_RPC_ALLOW_LOOPBACK", "false")
+	fs := newFlagSet("test-rpc-sec", &bytes.Buffer{})
+	rpcSec := addRPCSecurityFlags(fs)
+	if err := fs.Parse([]string{"--allow-insecure-rpc"}); err != nil {
+		t.Fatal(err)
+	}
+	authOpts, serverTLS, err := rpcSec.prepare("0.0.0.0:7770", nil)
+	if err != nil {
+		t.Fatalf("rpcSec.prepare with role tokens failed: %v", err)
+	}
+	if serverTLS != nil || !authOpts.AllowInsecure || authOpts.AllowLoopback || authOpts.RequireMTLS || len(authOpts.RoleTokens) != 2 {
+		t.Fatalf("unexpected authOpts=%+v serverTLS=%v", authOpts, serverTLS)
+	}
+
+	// Setting CAFile sets RequireMTLS=true inside buildAuthOptions.
+	rpcSec.TLS.CAFile = "/etc/shinken/ca.pem"
+	mtlsOpts, err := rpcSec.buildAuthOptions()
+	if err != nil || !mtlsOpts.RequireMTLS {
+		t.Fatalf("expected RequireMTLS=true when CAFile is set, got opts=%+v err=%v", mtlsOpts, err)
+	}
+
+	// CLI rejects malformed --rpc-role-tokens across daemons.
+	var stdout, stderr bytes.Buffer
+	err = run([]string{"scheduler", "--listen", "127.0.0.1:0", "--rpc-role-tokens", "bogus=secret"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "rpc-role-tokens") {
+		t.Fatalf("expected --rpc-role-tokens error, got: %v", err)
+	}
+}
+
+func TestFailClosed_LivestatusNonLoopback(t *testing.T) {
+	t.Setenv("SHINKEN_LIVESTATUS_ALLOWED_CIDRS", "")
+	t.Setenv("SHINKEN_LIVESTATUS_TLS_CERT", "")
+	t.Setenv("SHINKEN_LIVESTATUS_TLS_KEY", "")
+	t.Setenv("SHINKEN_LIVESTATUS_TLS_CA", "")
+	t.Setenv("SHINKEN_ALLOW_INSECURE_LIVESTATUS", "false")
+
+	// Rejected non-loopback addresses without CIDRs, mTLS CA, or explicit allow-insecure flag.
+	for _, addr := range []string{"0.0.0.0:6557", ":6557", "[::]:6557", "10.0.0.5:6557"} {
+		ls := &livestatusFlags{Addr: addr}
+		if _, _, err := ls.prepare(); err == nil || !strings.Contains(err.Error(), "SHINKEN_ALLOW_INSECURE_LIVESTATUS") {
+			t.Fatalf("addr %q: expected fail-closed livestatus error, got %v", addr, err)
+		}
+	}
+
+	// Loopback and disabled addresses allowed without CIDRs/CA.
+	for _, addr := range []string{"", "127.0.0.1:6557", "[::1]:6557", "localhost:6557"} {
+		ls := &livestatusFlags{Addr: addr}
+		if _, _, err := ls.prepare(); err != nil {
+			t.Fatalf("addr %q: unexpected error: %v", addr, err)
+		}
+	}
+
+	// Non-loopback allowed when AllowedCIDRs is set.
+	if cidrs, _, err := (&livestatusFlags{Addr: "0.0.0.0:6557", AllowedCIDRs: "10.0.0.0/8"}).prepare(); err != nil || len(cidrs) != 1 {
+		t.Fatalf("expected non-loopback allowed with CIDR list, got cidrs=%v err=%v", cidrs, err)
+	}
+
+	// Non-loopback allowed when AllowInsecureLivestatus is explicitly enabled.
+	if _, _, err := (&livestatusFlags{Addr: "0.0.0.0:6557", AllowInsecureLivestatus: true}).prepare(); err != nil {
+		t.Fatalf("expected non-loopback allowed with AllowInsecureLivestatus=true, got %v", err)
+	}
+
+	// Non-loopback allowed when mTLS CA + cert/key are configured.
+	certPath, keyPath := writeSelfSignedTestCert(t)
+	if _, tlsCfg, err := (&livestatusFlags{
+		Addr:    "0.0.0.0:6557",
+		TLSCert: certPath,
+		TLSKey:  keyPath,
+		TLSCA:   certPath,
+	}).prepare(); err != nil || tlsCfg == nil {
+		t.Fatalf("expected non-loopback allowed with mTLS CA, got tlsCfg=%v err=%v", tlsCfg, err)
+	}
+
+	// Env var SHINKEN_ALLOW_INSECURE_LIVESTATUS parsed by addLivestatusFlags.
+	t.Setenv("SHINKEN_ALLOW_INSECURE_LIVESTATUS", "true")
+	lsFS := newFlagSet("test-ls-env", &bytes.Buffer{})
+	lsEnv := addLivestatusFlags(lsFS)
+	if err := lsFS.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if !lsEnv.AllowInsecureLivestatus {
+		t.Fatal("expected SHINKEN_ALLOW_INSECURE_LIVESTATUS=true to be parsed")
+	}
+
+	// End-to-end broker CLI rejects non-loopback --livestatus-addr without allowlist/CA/allow-insecure.
+	t.Setenv("SHINKEN_ALLOW_INSECURE_LIVESTATUS", "false")
+	t.Setenv("SHINKEN_JWT_SECRET", strings.Repeat("j", 32))
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"broker", "--dev-mode", "--listen", "127.0.0.1:0", "--livestatus-addr", "0.0.0.0:6557"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "SHINKEN_ALLOW_INSECURE_LIVESTATUS") {
+		t.Fatalf("broker CLI expected fail-closed livestatus error, got: %v", err)
+	}
+}
+
+func writeSelfSignedTestCert(t *testing.T) (certPath, keyPath string) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "shinken-test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	certPath = filepath.Join(dir, "tls.crt")
+	keyPath = filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return certPath, keyPath
+}
+
 func TestAddRetentionFlags_AllEnvVarsAndDefaults(t *testing.T) {
 	// 1. All 5 retention day env vars + interval explicitly set.
 	t.Setenv("SHINKEN_RETENTION_PERFDATA_DAYS", "14")
@@ -452,6 +629,11 @@ func TestAddAPIFlags_EnvVarsAndValidation(t *testing.T) {
 	t.Setenv("SHINKEN_JWT_SECRET", strings.Repeat("k", 32))
 	t.Setenv("SHINKEN_ADMIN_USER", "superadmin")
 	t.Setenv("SHINKEN_ADMIN_PASSWORD", "supersecret-password")
+	t.Setenv("SHINKEN_MAX_SSE_PER_USER", "8")
+	t.Setenv("SHINKEN_MAX_SSE_GLOBAL", "512")
+	t.Setenv("SHINKEN_MAX_CONCURRENT_SCANS", "4")
+	t.Setenv("SHINKEN_DISCOVERY_ALLOWED_CIDRS", "10.10.0.0/16")
+	t.Setenv("SHINKEN_OIDC_ALLOWED_CIDRS", "10.20.0.0/16,192.168.10.5")
 	t.Setenv("SHINKEN_OIDC_ISSUER_URL", "https://idp.example.com")
 	t.Setenv("SHINKEN_OIDC_CLIENT_ID", "shinken-web")
 	t.Setenv("SHINKEN_OIDC_CLIENT_SECRET", "oidc-secret")
@@ -473,16 +655,15 @@ func TestAddAPIFlags_EnvVarsAndValidation(t *testing.T) {
 	if origins := splitCSV(cfg.CORSOrigins); len(origins) != 2 || origins[0] != "https://ui.example.com" || origins[1] != "https://ops.example.com" {
 		t.Fatalf("CORSOrigins = %v", origins)
 	}
+	if cfg.MaxSSEPerUser != 8 || cfg.MaxSSEGlobal != 512 || cfg.MaxConcurrentScans != 4 {
+		t.Fatalf("unexpected tuning limits: sseUser=%d sseGlobal=%d scans=%d", cfg.MaxSSEPerUser, cfg.MaxSSEGlobal, cfg.MaxConcurrentScans)
+	}
 	// DevMode auto-enables AllowInsecureCookies even when SHINKEN_ALLOW_INSECURE_COOKIES=false.
 	if !cfg.effectiveAllowInsecureCookies() {
 		t.Fatal("expected effectiveAllowInsecureCookies=true when DevMode=true")
 	}
 	if cfg.MetricsToken != "prom-secret" || !cfg.ProtectMetrics {
 		t.Fatalf("unexpected metrics settings: token=%q protect=%v", cfg.MetricsToken, cfg.ProtectMetrics)
-	}
-	oidc := cfg.oidcConfig()
-	if !oidc.Enabled() || oidc.DisplayName != "Corp SSO" || len(oidc.AdminGroups) != 2 || !oidc.AllowInsecureCookies {
-		t.Fatalf("unexpected OIDC config: %+v", oidc)
 	}
 
 	proxies, apiTLS, _, err := cfg.validateAndPrepare(nil)
@@ -492,11 +673,46 @@ func TestAddAPIFlags_EnvVarsAndValidation(t *testing.T) {
 	if len(proxies) != 2 || apiTLS != nil {
 		t.Fatalf("unexpected proxies=%v apiTLS=%v", proxies, apiTLS)
 	}
+	oidc := cfg.oidcConfig()
+	if !oidc.Enabled() || oidc.DisplayName != "Corp SSO" || len(oidc.AdminGroups) != 2 || !oidc.AllowInsecureCookies || len(oidc.AllowedCIDRs) != 2 {
+		t.Fatalf("unexpected OIDC config: %+v", oidc)
+	}
 
 	// Invalid CIDR in --trusted-proxies fails fast.
 	cfg.TrustedProxies = "not-a-cidr"
 	if _, _, _, err := cfg.validateAndPrepare(nil); err == nil {
 		t.Fatal("expected error for invalid trusted proxy CIDR")
+	}
+	cfg.TrustedProxies = "10.0.0.0/8"
+
+	// Invalid CIDR in --discovery-allowed-cidrs fails closed.
+	cfg.DiscoveryAllowedCIDRs = "bad-discovery-cidr"
+	if _, _, _, err := cfg.validateAndPrepare(nil); err == nil || !strings.Contains(err.Error(), "discovery-allowed-cidrs") {
+		t.Fatalf("expected fail-closed error for invalid discovery CIDR, got: %v", err)
+	}
+	cfg.DiscoveryAllowedCIDRs = "10.10.0.0/16"
+
+	// Invalid CIDR in --oidc-allowed-cidrs fails closed.
+	cfg.OIDCAllowedCIDRs = "bad-oidc-cidr"
+	if _, _, _, err := cfg.validateAndPrepare(nil); err == nil || !strings.Contains(err.Error(), "oidc-allowed-cidrs") {
+		t.Fatalf("expected fail-closed error for invalid OIDC CIDR, got: %v", err)
+	}
+	cfg.OIDCAllowedCIDRs = ""
+
+	// Negative tuning limits fail closed.
+	cfg.MaxSSEPerUser = -1
+	if _, _, _, err := cfg.validateAndPrepare(nil); err == nil {
+		t.Fatal("expected error for negative --max-sse-per-user")
+	}
+	cfg.MaxSSEPerUser = 0
+	cfg.MaxSSEGlobal = -1
+	if _, _, _, err := cfg.validateAndPrepare(nil); err == nil {
+		t.Fatal("expected error for negative --max-sse-global")
+	}
+	cfg.MaxSSEGlobal = 0
+	cfg.MaxConcurrentScans = -1
+	if _, _, _, err := cfg.validateAndPrepare(nil); err == nil {
+		t.Fatal("expected error for negative --max-concurrent-scans")
 	}
 }
 
@@ -611,6 +827,8 @@ func TestFailClosed_PartialRPCAndAPITLSConfig(t *testing.T) {
 func TestArbiterFlags_EnvFallbacks(t *testing.T) {
 	t.Setenv("SHINKEN_HEARTBEAT_INTERVAL", "7s")
 	t.Setenv("SHINKEN_MAX_MISSED", "5")
+	t.Setenv("SHINKEN_LEASE_TTL", "12s")
+	t.Setenv("SHINKEN_FAILOVER_DRAIN_DELAY", "500ms")
 	t.Setenv("SHINKEN_READ_ONLY_CONFIG", "true")
 	t.Setenv("SHINKEN_RPC_TOKEN", "arbiter-token")
 	t.Setenv("SHINKEN_RPC_TLS_CA", "/nonexistent/ca.pem")
@@ -627,11 +845,81 @@ func TestArbiterFlags_EnvFallbacks(t *testing.T) {
 	if envDuration("SHINKEN_HEARTBEAT_INTERVAL", 3*time.Second) != 7*time.Second {
 		t.Fatal("SHINKEN_HEARTBEAT_INTERVAL fallback not read")
 	}
+	if envDuration("SHINKEN_LEASE_TTL", 0) != 12*time.Second {
+		t.Fatal("SHINKEN_LEASE_TTL fallback not read")
+	}
+	if envDuration("SHINKEN_FAILOVER_DRAIN_DELAY", 0) != 500*time.Millisecond {
+		t.Fatal("SHINKEN_FAILOVER_DRAIN_DELAY fallback not read")
+	}
 	if envInt("SHINKEN_MAX_MISSED", 3) != 5 {
 		t.Fatal("SHINKEN_MAX_MISSED fallback not read")
 	}
 	if !envBool("SHINKEN_READ_ONLY_CONFIG", false) {
 		t.Fatal("SHINKEN_READ_ONLY_CONFIG fallback not read")
+	}
+}
+
+func TestDaemonNewTuningFlagsParseWithoutConflict(t *testing.T) {
+	cases := [][]string{
+		{"scheduler", "--listen", "127.0.0.1:0", "--heartbeat-lease-ttl", "10s", "--database-url", "", "--rpc-role-tokens", "arbiter=tok-a", "--log-format", "invalid"},
+		{"poller", "--listen", "127.0.0.1:0", "--drain-timeout", "3s", "--allow-loopback-probes", "--rpc-role-tokens", "scheduler=tok-s", "--log-format", "invalid"},
+		{"reactionner", "--listen", "127.0.0.1:0", "--drain-timeout", "4s", "--rpc-role-tokens", "scheduler=tok-s", "--log-format", "invalid"},
+		{"receiver", "--listen", "127.0.0.1:0", "--rpc-role-tokens", "arbiter=tok-a", "--log-format", "invalid"},
+		{"broker", "--listen", "127.0.0.1:0", "--modules", "audit-log,json-file", "--ingest-lease-ttl", "8s", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
+		{"all-in-one", "--modules", "audit-log", "--allow-loopback-probes", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
+	}
+	for _, args := range cases {
+		var stdout, stderr bytes.Buffer
+		err := run(args, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "invalid log format") {
+			t.Fatalf("run(%v): expected flag parse to succeed and fail at buildLogger, got: %v", args, err)
+		}
+	}
+}
+
+func TestOutboxAdapter_ForwardsAllMethods(t *testing.T) {
+	if wrapOutbox(nil) != nil {
+		t.Fatal("expected wrapOutbox(nil) to return nil")
+	}
+	mem := memory.New()
+	adapter := wrapOutbox(mem)
+	if adapter == nil {
+		t.Fatal("expected memory.Store to satisfy NotificationOutboxStore")
+	}
+
+	ctx := context.Background()
+	entry := scheduler.OutboxEntry{
+		ID:             "ob-1",
+		IdempotencyKey: "idem-1",
+		SchedulerName:  "scheduler-1",
+		Request: domain.NotificationRequest{
+			HostName:    "web-01",
+			ServiceDesc: "HTTP",
+		},
+		MaxAttempts:   5,
+		NextAttemptAt: time.Now().Add(-time.Second),
+		Status:        "pending",
+	}
+	if err := adapter.EnqueueOutbox(ctx, entry); err != nil {
+		t.Fatalf("EnqueueOutbox: %v", err)
+	}
+	pending, err := adapter.LoadPendingOutbox(ctx, "scheduler-1", 10)
+	if err != nil || len(pending) != 1 || pending[0].ID != "ob-1" || pending[0].Request.HostName != "web-01" {
+		t.Fatalf("LoadPendingOutbox = (%+v, %v)", pending, err)
+	}
+	forHosts, err := adapter.LoadPendingOutboxForHosts(ctx, []string{"web-01"}, 10)
+	if err != nil || len(forHosts) != 1 || forHosts[0].ID != "ob-1" {
+		t.Fatalf("LoadPendingOutboxForHosts = (%+v, %v)", forHosts, err)
+	}
+	if err := adapter.MarkOutboxRetry(ctx, "ob-1", "transient smtp error", time.Now().Add(-time.Second), false); err != nil {
+		t.Fatalf("MarkOutboxRetry: %v", err)
+	}
+	if err := adapter.MarkOutboxDelivered(ctx, "ob-1"); err != nil {
+		t.Fatalf("MarkOutboxDelivered: %v", err)
+	}
+	after, err := adapter.LoadPendingOutboxForHosts(ctx, []string{"web-01"}, 10)
+	if err != nil || len(after) != 0 {
+		t.Fatalf("expected empty pending after delivery, got (%+v, %v)", after, err)
 	}
 }
 
@@ -808,6 +1096,21 @@ func TestHelmEnvVarsExistInGoSource(t *testing.T) {
 	}
 	corpus := goCorpus.String()
 
+	required := []string{
+		"SHINKEN_TRUSTED_PROXIES",
+		"SHINKEN_ALLOW_INSECURE_COOKIES",
+		"SHINKEN_METRICS_TOKEN",
+		"SHINKEN_PROTECT_METRICS",
+		"SHINKEN_DISCOVERY_ALLOWED_CIDRS",
+		"SHINKEN_OIDC_ALLOWED_CIDRS",
+		"SHINKEN_DATABASE_URL",
+	}
+	for _, req := range required {
+		if !strings.Contains(corpus, `"`+req+`"`) {
+			t.Fatalf("required env var %q missing from non-test Go source", req)
+		}
+	}
+
 	var missing []string
 	for envName := range helmEnvs {
 		if !strings.Contains(corpus, `"`+envName+`"`) {
@@ -817,6 +1120,41 @@ func TestHelmEnvVarsExistInGoSource(t *testing.T) {
 	sort.Strings(missing)
 	if len(missing) > 0 {
 		t.Fatalf("Helm templates reference SHINKEN_* env vars missing from Go source code:\n  - %s", strings.Join(missing, "\n  - "))
+	}
+}
+
+func TestHelmDefaultJWTSecretPassesValidation(t *testing.T) {
+	valuesPath := filepath.Join("..", "..", "deploy", "helm", "shinken-go", "values.yaml")
+	raw, err := os.ReadFile(valuesPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", valuesPath, err)
+	}
+
+	inSecurity := false
+	secret := ""
+	found := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") {
+			inSecurity = strings.HasPrefix(trimmed, "security:")
+			continue
+		}
+		if inSecurity && strings.HasPrefix(trimmed, "jwtSecret:") {
+			val := strings.TrimSpace(strings.TrimPrefix(trimmed, "jwtSecret:"))
+			val = strings.Trim(val, `"'`)
+			secret = val
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("could not locate security.jwtSecret in %s", valuesPath)
+	}
+	if err := api.ValidateSecret(secret, false); err != nil {
+		t.Fatalf("default Helm security.jwtSecret (%q, %d bytes) failed api.ValidateSecret(secret, false): %v", secret, len(secret), err)
 	}
 }
 

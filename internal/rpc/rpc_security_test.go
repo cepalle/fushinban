@@ -20,11 +20,15 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/domain"
 )
 
 func TestAuthMiddleware_FailClosedAndOptions(t *testing.T) {
@@ -99,6 +103,88 @@ func TestAuthMiddleware_FailClosedAndOptions(t *testing.T) {
 			t.Fatalf("expected 200 when SHINKEN_ALLOW_INSECURE_RPC=true, got %d", recEnv.Code)
 		}
 	})
+
+	t.Run("httptest synthetic default address no longer bypasses auth", func(t *testing.T) {
+		h := AuthMiddleware("", okHandler)
+		req := httptest.NewRequest(http.MethodGet, "http://example.com/rpc/ping", nil)
+		// Explicit default used by httptest.NewRequest; must fail closed now that testing.Testing() bypass is removed.
+		req.RemoteAddr = "192.0.2.1:1234"
+		req.Host = "example.com"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without testing.Testing() bypass, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("pure mTLS authenticates with empty tokens", func(t *testing.T) {
+		verifiedTLS := &tls.ConnectionState{
+			VerifiedChains: [][]*x509.Certificate{{
+				{Subject: pkix.Name{CommonName: "shinken-scheduler"}},
+			}},
+		}
+		for name, h := range map[string]http.Handler{
+			"AuthMiddleware":            AuthMiddleware("", okHandler),
+			"AuthMiddlewareWithOptions": AuthMiddlewareWithOptions("", AuthOptions{}, okHandler),
+			"RequireAuth":               RequireAuth("", okHandler),
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/rpc/ping", nil)
+			req.RemoteAddr = "10.20.30.40:5555"
+			req.TLS = verifiedTLS
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s: expected 200 for pure mTLS with empty tokens, got %d: %s", name, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("RequireMTLS enforces client cert and allows tokenless verified peers", func(t *testing.T) {
+		h := AuthMiddlewareWithOptions("shared-secret", AuthOptions{
+			RequireMTLS:  true,
+			AllowedRoles: []string{"arbiter"},
+		}, okHandler)
+
+		// No TLS verified chain -> 401 even with valid token.
+		noTLS := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+		noTLS.RemoteAddr = "127.0.0.1:1234"
+		noTLS.Header.Set(TokenHeader, "shared-secret")
+		noTLS.Header.Set(RoleHeader, "arbiter")
+		recNoTLS := httptest.NewRecorder()
+		h.ServeHTTP(recNoTLS, noTLS)
+		if recNoTLS.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 without verified mTLS chain, got %d", recNoTLS.Code)
+		}
+
+		// Verified chain with SAN URI role and no bearer token -> 200.
+		spiffeURI, err := url.Parse("spiffe://shinken.local/ns/prod/role/arbiter")
+		if err != nil {
+			t.Fatal(err)
+		}
+		mtlsNoTok := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+		mtlsNoTok.RemoteAddr = "10.20.30.40:5555"
+		mtlsNoTok.TLS = &tls.ConnectionState{
+			VerifiedChains: [][]*x509.Certificate{{
+				{URIs: []*url.URL{spiffeURI}},
+			}},
+		}
+		recOK := httptest.NewRecorder()
+		h.ServeHTTP(recOK, mtlsNoTok)
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("expected 200 for verified mTLS peer without token, got %d: %s", recOK.Code, recOK.Body.String())
+		}
+
+		// Verified chain with invalid bearer token -> 401.
+		mtlsBadTok := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+		mtlsBadTok.RemoteAddr = "10.20.30.40:5555"
+		mtlsBadTok.Header.Set(TokenHeader, "wrong-secret")
+		mtlsBadTok.TLS = mtlsNoTok.TLS
+		recBadTok := httptest.NewRecorder()
+		h.ServeHTTP(recBadTok, mtlsBadTok)
+		if recBadTok.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for verified mTLS peer supplying invalid token, got %d", recBadTok.Code)
+		}
+	})
 }
 
 func TestRoleAuthMiddleware_TokensHeadersAndMTLS(t *testing.T) {
@@ -169,6 +255,71 @@ func TestRoleAuthMiddleware_TokensHeadersAndMTLS(t *testing.T) {
 			t.Fatalf("expected 403 for poller mTLS cert, got %d", recDeny.Code)
 		}
 	})
+
+	t.Run("mTLS SAN URI, shinken-role CN, prefix boundary, and role-less fallback", func(t *testing.T) {
+		h := RoleAuthMiddleware("arbiter", "scheduler")(okHandler)
+
+		arbiterURI, _ := url.Parse("spiffe://shinken.local/role/arbiter")
+		pollerURI, _ := url.Parse("spiffe://shinken.local/role/poller")
+
+		cases := []struct {
+			name   string
+			cert   *x509.Certificate
+			header string
+			want   int
+		}{
+			{
+				name: "spiffe URI allowed",
+				cert: &x509.Certificate{URIs: []*url.URL{arbiterURI}},
+				want: http.StatusOK,
+			},
+			{
+				name:   "spiffe URI denied cannot be overridden by header",
+				cert:   &x509.Certificate{URIs: []*url.URL{pollerURI}},
+				header: "arbiter",
+				want:   http.StatusForbidden,
+			},
+			{
+				name: "shinken-scheduler CN allowed",
+				cert: &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-scheduler"}},
+				want: http.StatusOK,
+			},
+			{
+				name:   "shinken-arbiterx CN does not match arbiter role",
+				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-arbiterx"}},
+				header: "",
+				want:   http.StatusForbidden,
+			},
+			{
+				name:   "generic mTLS cert falls back to RoleHeader",
+				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-test-client"}},
+				header: "arbiter",
+				want:   http.StatusOK,
+			},
+			{
+				name:   "generic mTLS cert with disallowed RoleHeader rejected",
+				cert:   &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-test-client"}},
+				header: "poller",
+				want:   http.StatusForbidden,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+				req.RemoteAddr = "127.0.0.1:1234"
+				req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{tc.cert}}}
+				if tc.header != "" {
+					req.Header.Set(RoleHeader, tc.header)
+				}
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, req)
+				if rec.Code != tc.want {
+					t.Fatalf("%s: expected %d, got %d (%s)", tc.name, tc.want, rec.Code, rec.Body.String())
+				}
+			})
+		}
+	})
 }
 
 func TestDecodeJSONWithLimit_GzipAndBombProtection(t *testing.T) {
@@ -216,6 +367,145 @@ func TestDecodeJSONWithLimit_GzipAndBombProtection(t *testing.T) {
 	recBig := httptest.NewRecorder()
 	if err := DecodeJSONWithLimit(recBig, reqBig, &bombOut, 512); err == nil {
 		t.Fatal("expected oversized plain JSON body to be rejected")
+	}
+}
+
+func TestDecodeJSON_SmallVsLargeBodyCaps(t *testing.T) {
+	if SmallMaxRPCBodyBytes != 4<<20 {
+		t.Fatalf("expected SmallMaxRPCBodyBytes=4 MiB, got %d", SmallMaxRPCBodyBytes)
+	}
+	if LargeMaxRPCBodyBytes != 128<<20 {
+		t.Fatalf("expected LargeMaxRPCBodyBytes=128 MiB, got %d", LargeMaxRPCBodyBytes)
+	}
+	if DefaultMaxRPCBodyBytes != LargeMaxRPCBodyBytes {
+		t.Fatalf("expected DefaultMaxRPCBodyBytes=%d, got %d", LargeMaxRPCBodyBytes, DefaultMaxRPCBodyBytes)
+	}
+
+	type payload struct {
+		Data string `json:"data"`
+	}
+	// ~5 MiB payload: rejected by DecodeJSON (4 MiB cap), accepted by DecodeJSONWithLimit(..., LargeMaxRPCBodyBytes).
+	fiveMiB := `{"data":"` + strings.Repeat("x", (5<<20)) + `"}`
+
+	reqSmall := httptest.NewRequest(http.MethodPost, "/rpc/passive", strings.NewReader(fiveMiB))
+	var outSmall payload
+	if err := DecodeJSON(reqSmall, &outSmall); err == nil {
+		t.Fatal("expected DecodeJSON to reject 5 MiB payload exceeding SmallMaxRPCBodyBytes")
+	}
+
+	reqLarge := httptest.NewRequest(http.MethodPost, "/rpc/config", strings.NewReader(fiveMiB))
+	recLarge := httptest.NewRecorder()
+	var outLarge payload
+	if err := DecodeJSONWithLimit(recLarge, reqLarge, &outLarge, LargeMaxRPCBodyBytes); err != nil {
+		t.Fatalf("expected DecodeJSONWithLimit with LargeMaxRPCBodyBytes to accept 5 MiB payload, got: %v", err)
+	}
+	if len(outLarge.Data) != 5<<20 {
+		t.Fatalf("unexpected decoded data length: %d", len(outLarge.Data))
+	}
+}
+
+func TestRequestIDMiddleware_AndClientTracePropagation(t *testing.T) {
+	var seenReqID, seenTraceparent, seenRole string
+	srv := httptest.NewServer(RequestIDMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenReqID = RequestIDFromContext(r.Context())
+		seenTraceparent = TraceparentFromContext(r.Context())
+		seenRole = r.Header.Get(RoleHeader)
+		WriteJSON(w, http.StatusOK, PingResponse{BootID: "boot-1", Draining: true})
+	})))
+	defer srv.Close()
+
+	cli, err := NewClientWithOptions(ClientOptions{
+		Token:   "tok",
+		Role:    "broker",
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const wantReqID = "req-abc-123"
+	const wantTP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	ctx := WithTraceparent(WithRequestID(context.Background(), wantReqID), wantTP)
+
+	resp, err := cli.Ping(ctx, srv.URL)
+	if err != nil {
+		t.Fatalf("Ping failed: %v", err)
+	}
+	if seenReqID != wantReqID || seenTraceparent != wantTP || seenRole != "broker" {
+		t.Fatalf("unexpected propagated headers: reqID=%q traceparent=%q role=%q", seenReqID, seenTraceparent, seenRole)
+	}
+	if resp.BootID != "boot-1" || !resp.Draining {
+		t.Fatalf("unexpected PingResponse fields: %+v", resp)
+	}
+
+	// Absent or invalid (control-char / oversized) X-Request-ID triggers fresh ID generation and response echo.
+	reqBad := httptest.NewRequest(http.MethodGet, "/rpc/ping", nil)
+	reqBad.Header.Set(RequestIDHeader, "bad\r\nid")
+	reqBad.Header.Set(TraceparentHeader, strings.Repeat("a", 200))
+	recBad := httptest.NewRecorder()
+	var ctxID, ctxTP string
+	RequestIDMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctxID = RequestIDFromContext(r.Context())
+		ctxTP = TraceparentFromContext(r.Context())
+		w.WriteHeader(http.StatusOK)
+	})).ServeHTTP(recBad, reqBad)
+	if ctxID == "" || ctxID == "bad\r\nid" || recBad.Header().Get(RequestIDHeader) != ctxID {
+		t.Fatalf("expected sanitized generated request ID echoed on response, got ctx=%q hdr=%q", ctxID, recBad.Header().Get(RequestIDHeader))
+	}
+	if ctxTP != "" {
+		t.Fatalf("expected oversized traceparent to be dropped, got %q", ctxTP)
+	}
+}
+
+func TestProtocolContract_NewFieldsRoundTrip(t *testing.T) {
+	push := PushConfigRequest{
+		ConfigHash: "h1",
+		Active:     true,
+		Drain:      true,
+		Modules:    []string{"livestatus", "influxdb"},
+		Peers: PeerDirectory{
+			Brokers: []PeerEndpoint{{Name: "b1", Role: domain.RoleBroker, Modules: []string{"webui"}}},
+		},
+	}
+	var pushOut PushConfigRequest
+	raw, _ := json.Marshal(push)
+	if err := json.Unmarshal(raw, &pushOut); err != nil {
+		t.Fatal(err)
+	}
+	if !pushOut.Drain || len(pushOut.Modules) != 2 || len(pushOut.Peers.Brokers[0].Modules) != 1 {
+		t.Fatalf("PushConfigRequest round-trip mismatch: %+v", pushOut)
+	}
+
+	broks := BrokBatchResponse{LastSeq: 7, Draining: true}
+	var broksOut BrokBatchResponse
+	raw, _ = json.Marshal(broks)
+	if err := json.Unmarshal(raw, &broksOut); err != nil || !broksOut.Draining {
+		t.Fatalf("BrokBatchResponse round-trip mismatch: %+v err=%v", broksOut, err)
+	}
+
+	save := SaveConfigFileRequest{Path: "hosts/a.cfg", Content: "x", ExpectedSHA256: "abc", LeaderEpoch: 9}
+	var saveOut SaveConfigFileRequest
+	raw, _ = json.Marshal(save)
+	if err := json.Unmarshal(raw, &saveOut); err != nil || saveOut.LeaderEpoch != 9 {
+		t.Fatalf("SaveConfigFileRequest round-trip mismatch: %+v err=%v", saveOut, err)
+	}
+
+	del := DeleteConfigFileRequest{Path: "hosts/a.cfg", Author: "admin", ExpectedSHA256: "abc", LeaderEpoch: 11}
+	var delOut DeleteConfigFileRequest
+	raw, _ = json.Marshal(del)
+	if err := json.Unmarshal(raw, &delOut); err != nil || delOut != del {
+		t.Fatalf("DeleteConfigFileRequest round-trip mismatch: %+v err=%v", delOut, err)
+	}
+
+	verr := ValidationErrorResponse{
+		Error:  "validation failed",
+		Code:   "validation_failed",
+		Issues: []config.ValidationIssue{{Severity: "error", Object: "host/web-01", File: "hosts.cfg", Line: 12, Message: "missing check_command"}},
+	}
+	var verrOut ValidationErrorResponse
+	raw, _ = json.Marshal(verr)
+	if err := json.Unmarshal(raw, &verrOut); err != nil || len(verrOut.Issues) != 1 || verrOut.Code != "validation_failed" {
+		t.Fatalf("ValidationErrorResponse round-trip mismatch: %+v err=%v", verrOut, err)
 	}
 }
 

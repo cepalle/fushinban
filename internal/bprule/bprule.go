@@ -654,35 +654,9 @@ func (p *parser) parseThresholdBody(minOK int) (Node, error) {
 	}
 	var items []Node
 	for {
-		p.skipWS()
-		if p.pos >= len(p.src) {
-			return nil, fmt.Errorf("unexpected end of threshold expression")
-		}
-		var item Node
-		var err error
-		switch p.src[p.pos] {
-		case '(':
-			p.pos++
-			item, err = p.parseOr()
-			if err != nil {
-				return nil, err
-			}
-			if p.peek() != ')' {
-				return nil, fmt.Errorf("missing closing ')' in threshold item at position %d", p.pos)
-			}
-			p.pos++
-		case '!':
-			p.pos++
-			inner, err2 := p.parseThresholdItem()
-			if err2 != nil {
-				return nil, err2
-			}
-			item = NotNode{Inner: inner}
-		default:
-			item, err = p.parseThresholdItem()
-			if err != nil {
-				return nil, err
-			}
+		item, err := p.parseThresholdItem()
+		if err != nil {
+			return nil, err
 		}
 		items = append(items, item)
 		if p.peek() == ',' {
@@ -700,11 +674,39 @@ func (p *parser) parseThresholdBody(minOK int) (Node, error) {
 	return ThresholdNode{MinOK: minOK, Items: items}, nil
 }
 
-// parseThresholdItem parses a ref inside "N of: ...".
-// If two comma-separated tokens form a host,service pair vs separate hosts,
-// parentheses disambiguate; unparenthesized host:service or plain host tokens are supported cleanly.
-// Additionally, host,service inside threshold lists is parsed when written inside parentheses `(host,svc)`.
+// parseThresholdItem parses a single item inside "N of: ...":
+//
+//	item := '(' expr ')' | '!' item | thresholdExpr | singleRef
+//
+// Parentheses disambiguate host,service pairs from separate threshold items.
 func (p *parser) parseThresholdItem() (Node, error) {
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return nil, fmt.Errorf("unexpected end of threshold expression")
+	}
+	switch p.src[p.pos] {
+	case '(':
+		p.pos++
+		item, err := p.parseOr()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek() != ')' {
+			return nil, fmt.Errorf("missing closing ')' in threshold item at position %d", p.pos)
+		}
+		p.pos++
+		return item, nil
+	case '!':
+		p.pos++
+		inner, err := p.parseThresholdItem()
+		if err != nil {
+			return nil, err
+		}
+		return NotNode{Inner: inner}, nil
+	}
+	if nestedMin, ok := p.tryParseThresholdHeader(); ok {
+		return p.parseThresholdBody(nestedMin)
+	}
 	return p.parseRef(false)
 }
 

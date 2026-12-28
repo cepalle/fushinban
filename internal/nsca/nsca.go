@@ -144,23 +144,55 @@ type replayEntry struct {
 	expiresAt time.Time
 }
 
-// replayCache is a bounded FIFO+map deduplication window rejecting replayed
-// (timestamp, crc32, payloadHash) packets within the configured replay window.
+// replayCache is a bounded FIFO ring+map deduplication window rejecting replayed
+// (timestamp, crc32, payloadHash) packets in O(1) amortized time per operation.
 type replayCache struct {
 	mu      sync.Mutex
 	maxSize int
 	entries map[replayKey]time.Time
-	order   []replayEntry
+	ring    []replayEntry
+	head    int
+	count   int
 }
 
 func newReplayCache(maxSize int) *replayCache {
 	if maxSize <= 0 {
 		maxSize = DefaultReplayCacheSize
 	}
+	initCap := min(maxSize, 1024)
 	return &replayCache{
 		maxSize: maxSize,
-		entries: make(map[replayKey]time.Time, min(maxSize, 1024)),
+		entries: make(map[replayKey]time.Time, initCap),
+		ring:    make([]replayEntry, initCap),
 	}
+}
+
+func (c *replayCache) popFront() replayEntry {
+	e := c.ring[c.head]
+	c.ring[c.head] = replayEntry{}
+	c.head++
+	if c.head == len(c.ring) {
+		c.head = 0
+	}
+	c.count--
+	return e
+}
+
+func (c *replayCache) pushBack(e replayEntry) {
+	if c.count == len(c.ring) {
+		newCap := min(max(len(c.ring)*2, 1), c.maxSize)
+		grown := make([]replayEntry, newCap)
+		n := copy(grown, c.ring[c.head:])
+		copy(grown[n:], c.ring[:c.head])
+		c.ring = grown
+		c.head = 0
+	}
+	idx := c.head + c.count
+	if idx >= len(c.ring) {
+		idx -= len(c.ring)
+	}
+	c.ring[idx] = e
+	c.count++
 }
 
 // checkAndRecord returns true if key was already seen and has not expired.
@@ -168,29 +200,21 @@ func (c *replayCache) checkAndRecord(key replayKey, now time.Time, window time.D
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Evict expired entries from the front of the FIFO queue.
-	evicted := 0
-	for evicted < len(c.order) && !now.Before(c.order[evicted].expiresAt) {
-		e := c.order[evicted]
+	// Evict expired entries from the front of the FIFO ring in O(1) each.
+	for c.count > 0 && !now.Before(c.ring[c.head].expiresAt) {
+		e := c.popFront()
 		if curExp, ok := c.entries[e.key]; ok && curExp.Equal(e.expiresAt) {
 			delete(c.entries, e.key)
 		}
-		evicted++
-	}
-	if evicted > 0 {
-		copy(c.order, c.order[evicted:])
-		c.order = c.order[:len(c.order)-evicted]
 	}
 
 	if exp, exists := c.entries[key]; exists && now.Before(exp) {
 		return true
 	}
 
-	// Enforce hard memory cap by evicting oldest entries.
-	for len(c.entries) >= c.maxSize && len(c.order) > 0 {
-		oldest := c.order[0]
-		copy(c.order, c.order[1:])
-		c.order = c.order[:len(c.order)-1]
+	// Enforce hard memory cap by evicting oldest entries in O(1) each.
+	for (len(c.entries) >= c.maxSize || c.count >= c.maxSize) && c.count > 0 {
+		oldest := c.popFront()
 		if curExp, ok := c.entries[oldest.key]; ok && curExp.Equal(oldest.expiresAt) {
 			delete(c.entries, oldest.key)
 		}
@@ -198,7 +222,7 @@ func (c *replayCache) checkAndRecord(key replayKey, now time.Time, window time.D
 
 	exp := now.Add(window)
 	c.entries[key] = exp
-	c.order = append(c.order, replayEntry{key: key, expiresAt: exp})
+	c.pushBack(replayEntry{key: key, expiresAt: exp})
 	return false
 }
 

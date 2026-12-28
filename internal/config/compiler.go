@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
@@ -158,16 +160,96 @@ func sortValidationIssues(issues []ValidationIssue) {
 	})
 }
 
+const consistentHashVNodes = 128
+
+type ringNode struct {
+	hash uint64
+	name string
+}
+
+type consistentRing struct {
+	nodes []ringNode
+}
+
+func newConsistentRing(pool []domain.SatelliteConfig) *consistentRing {
+	if len(pool) <= 1 {
+		return nil
+	}
+	nodes := make([]ringNode, 0, len(pool)*consistentHashVNodes)
+	for _, s := range pool {
+		for vn := range consistentHashVNodes {
+			nodes = append(nodes, ringNode{
+				hash: fnv64a(s.Name + "#" + strconv.Itoa(vn)),
+				name: s.Name,
+			})
+		}
+	}
+	slices.SortFunc(nodes, func(a, b ringNode) int {
+		if c := cmp.Compare(a.hash, b.hash); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.name, b.name)
+	})
+	return &consistentRing{nodes: nodes}
+}
+
+func (r *consistentRing) owner(key string) string {
+	h := fnv64a(key)
+	idx := sort.Search(len(r.nodes), func(i int) bool {
+		return r.nodes[i].hash >= h
+	})
+	if idx >= len(r.nodes) {
+		idx = 0
+	}
+	return r.nodes[idx].name
+}
+
+func fnv64a(s string) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	var h uint64 = offset64
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	// Murmur3 fmix64 finalizer eliminates FNV-1a clustering on short sequential
+	// host names ("host-001", "host-002", ...) and virtual-node ring keys.
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	h *= 0xc4ceb9fe1a85ec53
+	h ^= h >> 33
+	return h
+}
+
+func poolKey(pool []domain.SatelliteConfig) string {
+	if len(pool) == 1 {
+		return pool[0].Name
+	}
+	var b strings.Builder
+	for i, s := range pool {
+		if i > 0 {
+			b.WriteByte(0)
+		}
+		b.WriteString(s.Name)
+	}
+	return b.String()
+}
+
 // BuildDispatchPlan partitions hosts and services across active schedulers per realm
-// using balanced deterministic round-robin assignment.
+// using an FNV-1a virtual-node consistent-hash ring (with Murmur3 fmix64 finalizer)
+// so scheduler failover and scaling minimize host reshuffling while keeping deep
+// cloning, realm parent fallback, and dependency/escalation routing.
 func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteConfig) map[string]domain.RealmConfigSlice {
 	plan := make(map[string]domain.RealmConfigSlice)
-	if len(activeSchedulers) == 0 {
+	if c == nil || len(activeSchedulers) == 0 {
 		return plan
 	}
 
 	byRealm := make(map[string][]domain.SatelliteConfig)
-	var allSchedulers []domain.SatelliteConfig
+	allSchedulers := make([]domain.SatelliteConfig, 0, len(activeSchedulers))
 	for _, s := range activeSchedulers {
 		r := s.Realm
 		if r == "" {
@@ -213,16 +295,18 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 		planPtrs[s.Name] = &sl
 	}
 
-	// Precompute realm -> scheduler pool in O(R * M) with deterministic parent realm order.
+	// Precompute realm -> scheduler pool and consistent ring with deterministic parent realm order.
 	realmPool := make(map[string][]domain.SatelliteConfig, len(c.Realms)+2)
+	poolRings := make(map[string]*consistentRing, len(c.Realms)+2)
 	realmNames := make([]string, 0, len(c.Realms))
 	for rn := range c.Realms {
 		realmNames = append(realmNames, rn)
 	}
 	sort.Strings(realmNames)
-	resolvePool := func(realm string) []domain.SatelliteConfig {
+
+	resolvePool := func(realm string) ([]domain.SatelliteConfig, *consistentRing) {
 		if p, ok := realmPool[realm]; ok {
-			return p
+			return p, poolRings[poolKey(p)]
 		}
 		var p []domain.SatelliteConfig
 		if direct := byRealm[realm]; len(direct) > 0 {
@@ -251,7 +335,13 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 			}
 		}
 		realmPool[realm] = p
-		return p
+		pk := poolKey(p)
+		ring, ok := poolRings[pk]
+		if !ok {
+			ring = newConsistentRing(p)
+			poolRings[pk] = ring
+		}
+		return p, ring
 	}
 
 	hostOwner := make(map[string]string, len(c.Hosts))
@@ -261,13 +351,15 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	}
 	sort.Strings(hostNames)
 
-	counters := make(map[string]int, len(c.Realms)+1)
 	for _, name := range hostNames {
 		h := c.Hosts[name]
-		pool := resolvePool(h.Realm)
-		idx := counters[h.Realm] % len(pool)
-		counters[h.Realm]++
-		owner := pool[idx].Name
+		pool, ring := resolvePool(h.Realm)
+		var owner string
+		if len(pool) == 1 || ring == nil {
+			owner = pool[0].Name
+		} else {
+			owner = ring.owner(name)
+		}
 		hostOwner[name] = owner
 		sl := planPtrs[owner]
 		sl.Hosts = append(sl.Hosts, h.Clone())
@@ -403,7 +495,16 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		if x := cmp.Compare(a.DependentHostName, b.DependentHostName); x != 0 {
 			return x
 		}
-		return cmp.Compare(a.DependencyPeriod, b.DependencyPeriod)
+		if x := cmp.Compare(a.DependencyPeriod, b.DependencyPeriod); x != 0 {
+			return x
+		}
+		if x := compareBools(a.InheritsParent, b.InheritsParent); x != 0 {
+			return x
+		}
+		if x := slices.Compare(a.ExecutionFailureCriteria, b.ExecutionFailureCriteria); x != 0 {
+			return x
+		}
+		return slices.Compare(a.NotificationFailureCriteria, b.NotificationFailureCriteria)
 	})
 
 	svcDeps := append([]domain.ServiceDependency(nil), c.ServiceDeps...)
@@ -420,7 +521,16 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		if x := cmp.Compare(a.DependentServiceDescription, b.DependentServiceDescription); x != 0 {
 			return x
 		}
-		return cmp.Compare(a.DependencyPeriod, b.DependencyPeriod)
+		if x := cmp.Compare(a.DependencyPeriod, b.DependencyPeriod); x != 0 {
+			return x
+		}
+		if x := compareBools(a.InheritsParent, b.InheritsParent); x != 0 {
+			return x
+		}
+		if x := slices.Compare(a.ExecutionFailureCriteria, b.ExecutionFailureCriteria); x != 0 {
+			return x
+		}
+		return slices.Compare(a.NotificationFailureCriteria, b.NotificationFailureCriteria)
 	})
 
 	hostEscs := append([]domain.HostEscalation(nil), c.HostEscs...)
@@ -434,7 +544,19 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		if x := cmp.Compare(a.LastNotification, b.LastNotification); x != 0 {
 			return x
 		}
-		return cmp.Compare(a.EscalationPeriod, b.EscalationPeriod)
+		if x := cmp.Compare(a.NotificationInterval, b.NotificationInterval); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.EscalationPeriod, b.EscalationPeriod); x != 0 {
+			return x
+		}
+		if x := slices.Compare(a.EscalationOptions, b.EscalationOptions); x != 0 {
+			return x
+		}
+		if x := slices.Compare(a.Contacts, b.Contacts); x != 0 {
+			return x
+		}
+		return slices.Compare(a.ContactGroups, b.ContactGroups)
 	})
 
 	svcEscs := append([]domain.ServiceEscalation(nil), c.ServiceEscs...)
@@ -451,7 +573,19 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		if x := cmp.Compare(a.LastNotification, b.LastNotification); x != 0 {
 			return x
 		}
-		return cmp.Compare(a.EscalationPeriod, b.EscalationPeriod)
+		if x := cmp.Compare(a.NotificationInterval, b.NotificationInterval); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.EscalationPeriod, b.EscalationPeriod); x != 0 {
+			return x
+		}
+		if x := slices.Compare(a.EscalationOptions, b.EscalationOptions); x != 0 {
+			return x
+		}
+		if x := slices.Compare(a.Contacts, b.Contacts); x != 0 {
+			return x
+		}
+		return slices.Compare(a.ContactGroups, b.ContactGroups)
 	})
 
 	satellites := append([]domain.SatelliteConfig(nil), c.Satellites...)
@@ -468,12 +602,36 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		if x := cmp.Compare(a.Address, b.Address); x != 0 {
 			return x
 		}
-		return cmp.Compare(a.Port, b.Port)
+		if x := cmp.Compare(a.Port, b.Port); x != 0 {
+			return x
+		}
+		if x := compareBools(a.Spare, b.Spare); x != 0 {
+			return x
+		}
+		return slices.Compare(a.Modules, b.Modules)
 	})
 
 	discRules := append([]domain.DiscoveryRule(nil), c.DiscoveryRules...)
 	slices.SortFunc(discRules, func(a, b domain.DiscoveryRule) int {
-		return cmp.Compare(a.Name, b.Name)
+		if x := cmp.Compare(a.Name, b.Name); x != 0 {
+			return x
+		}
+		if x := slices.Compare(a.MatchesPorts, b.MatchesPorts); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.MatchesBanner, b.MatchesBanner); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.HostTemplate, b.HostTemplate); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.Realm, b.Realm); x != 0 {
+			return x
+		}
+		if x := slices.Compare(a.AddHostGroups, b.AddHostGroups); x != 0 {
+			return x
+		}
+		return slices.Compare(a.AddServices, b.AddServices)
 	})
 
 	if err := writeTag("M\n"); err != nil {
@@ -510,7 +668,18 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		return "", err
 	}
 	sum := h.Sum(nil)
-	return hex.EncodeToString(sum)[:16], nil
+	return hex.EncodeToString(sum), nil
+}
+
+func compareBools(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case !a:
+		return -1
+	default:
+		return 1
+	}
 }
 
 func sortedMapValues[T any](m map[string]T) []T {

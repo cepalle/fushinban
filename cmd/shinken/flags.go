@@ -1,0 +1,659 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/api"
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/nsca"
+	"github.com/cepalle/shinken-go/internal/packs"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+var validDaemonRoles = map[string]bool{
+	string(domain.RoleArbiter):     true,
+	string(domain.RoleScheduler):   true,
+	string(domain.RolePoller):      true,
+	string(domain.RoleReactionner): true,
+	string(domain.RoleBroker):      true,
+	string(domain.RoleReceiver):    true,
+}
+
+func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	return fs
+}
+
+func parseFlagsNoPositional(fs *flag.FlagSet, args []string, stderr io.Writer) (helpShown bool, err error) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return true, nil
+		}
+		return false, usageError{err: err}
+	}
+	if fs.NArg() > 0 {
+		err := newUsageError("unexpected positional argument(s) for %s: %s", fs.Name(), strings.Join(fs.Args(), " "))
+		fmt.Fprintln(stderr, err)
+		return false, err
+	}
+	return false, nil
+}
+
+func envStr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envStrAllowEmpty(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return strings.TrimSpace(v)
+	}
+	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return fallback
+}
+
+func envBool(key string, fallback bool) bool {
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv(key))); v != "" {
+		return v == "1" || v == "true" || v == "yes"
+	}
+	return fallback
+}
+
+func envDuration(key string, fallback time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return fallback
+}
+
+func splitCSV(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// parseCIDRList parses a comma-separated list of CIDR prefixes or bare IP addresses.
+func parseCIDRList(raw string) ([]netip.Prefix, error) {
+	return netguard.ParseCIDRs(raw)
+}
+
+// parseRoleTokens parses per-role RPC bearer tokens in the form "arbiter=tok1,scheduler=tok2,...".
+func parseRoleTokens(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		roleRaw, tok, ok := strings.Cut(entry, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid role token entry %q (expected role=token)", entry)
+		}
+		role := strings.ToLower(strings.TrimSpace(roleRaw))
+		tok = strings.TrimSpace(tok)
+		if role == "" {
+			return nil, fmt.Errorf("invalid role token entry %q: empty role", entry)
+		}
+		if !validDaemonRoles[role] {
+			return nil, fmt.Errorf("invalid role token entry %q: unknown daemon role %q", entry, role)
+		}
+		if tok == "" {
+			return nil, fmt.Errorf("invalid role token entry %q: empty token for role %q", entry, role)
+		}
+		if _, dup := out[role]; dup {
+			return nil, fmt.Errorf("duplicate role token entry for role %q", role)
+		}
+		out[role] = tok
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// --- Structured Logging ---
+
+type logFlags struct {
+	Format string
+	Level  string
+}
+
+func addLogFlags(fs *flag.FlagSet, defaultFormat, defaultLevel string) *logFlags {
+	cfg := &logFlags{}
+	fs.StringVar(&cfg.Format, "log-format", defaultFormat, "log output format: text | json (env: SHINKEN_LOG_FORMAT)")
+	fs.StringVar(&cfg.Level, "log-level", defaultLevel, "log verbosity: debug | info | warn | error (env: SHINKEN_LOG_LEVEL)")
+	return cfg
+}
+
+func buildLogger(format, level string, out io.Writer) (*slog.Logger, error) {
+	if out == nil {
+		out = io.Discard
+	}
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "info":
+		lvl = slog.LevelInfo
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn", "warning":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		return nil, fmt.Errorf("invalid log level %q (expected debug, info, warn, or error)", level)
+	}
+
+	opts := &slog.HandlerOptions{Level: lvl}
+	var handler slog.Handler
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "text":
+		handler = slog.NewTextHandler(out, opts)
+	case "json":
+		handler = slog.NewJSONHandler(out, opts)
+	default:
+		return nil, fmt.Errorf("invalid log format %q (expected text or json)", format)
+	}
+	return slog.New(handler), nil
+}
+
+// --- Unified Declarative Flag Helpers ---
+
+func addTLSFlags(fs *flag.FlagSet) *rpc.TLSConfig {
+	cfg := &rpc.TLSConfig{}
+	fs.StringVar(&cfg.CertFile, "rpc-tls-cert", envStr("SHINKEN_RPC_TLS_CERT", ""), "path to inter-daemon RPC TLS certificate PEM")
+	fs.StringVar(&cfg.KeyFile, "rpc-tls-key", envStr("SHINKEN_RPC_TLS_KEY", ""), "path to inter-daemon RPC TLS private key PEM")
+	fs.StringVar(&cfg.CAFile, "rpc-tls-ca", envStr("SHINKEN_RPC_TLS_CA", ""), "path to inter-daemon RPC TLS CA PEM (enables mTLS when set)")
+	return cfg
+}
+
+type rpcSecurityFlags struct {
+	Token            string
+	RoleTokensRaw    string
+	AllowLoopback    bool
+	TLS              *rpc.TLSConfig
+	DevMode          bool
+	AllowInsecureRPC bool
+}
+
+// addRPCTokenAndTLSFlags registers RPC token, per-role tokens, loopback toggle, and TLS flags
+// without registering --dev-mode or --allow-insecure-rpc (for subcommands that also call addAPIFlags).
+func addRPCTokenAndTLSFlags(fs *flag.FlagSet) *rpcSecurityFlags {
+	cfg := &rpcSecurityFlags{
+		TLS: addTLSFlags(fs),
+	}
+	fs.StringVar(&cfg.Token, "token", envStr("SHINKEN_RPC_TOKEN", ""), "shared inter-daemon RPC token")
+	fs.StringVar(&cfg.RoleTokensRaw, "rpc-role-tokens", envStr("SHINKEN_RPC_ROLE_TOKENS", ""), "comma-separated per-role RPC tokens (arbiter=tok1,scheduler=tok2,...)")
+	fs.BoolVar(&cfg.AllowLoopback, "rpc-allow-loopback", envBool("SHINKEN_RPC_ALLOW_LOOPBACK", true), "allow unauthenticated RPC from loopback when no tokens or mTLS CA are configured")
+	return cfg
+}
+
+func addRPCSecurityFlags(fs *flag.FlagSet) *rpcSecurityFlags {
+	cfg := addRPCTokenAndTLSFlags(fs)
+	fs.BoolVar(&cfg.DevMode, "dev-mode", envBool("SHINKEN_DEV_MODE", false), "enable development mode (relaxes production security checks)")
+	fs.BoolVar(&cfg.AllowInsecureRPC, "allow-insecure-rpc", envBool("SHINKEN_ALLOW_INSECURE_RPC", false), "allow unauthenticated RPC on non-loopback addresses (unsafe in production)")
+	return cfg
+}
+
+func (c *rpcSecurityFlags) buildAuthOptions() (rpc.AuthOptions, error) {
+	roleTokens, err := parseRoleTokens(c.RoleTokensRaw)
+	if err != nil {
+		return rpc.AuthOptions{}, fmt.Errorf("parse --rpc-role-tokens: %w", err)
+	}
+	return rpc.AuthOptions{
+		AllowInsecure: c.AllowInsecureRPC || c.DevMode,
+		AllowLoopback: c.AllowLoopback,
+		RequireMTLS:   strings.TrimSpace(c.TLS.CAFile) != "",
+		RoleTokens:    roleTokens,
+	}, nil
+}
+
+func (c *rpcSecurityFlags) prepare(listenAddr string, logger *slog.Logger) (rpc.AuthOptions, *tls.Config, error) {
+	authOpts, err := c.buildAuthOptions()
+	if err != nil {
+		return rpc.AuthOptions{}, nil, err
+	}
+	if err := validateRPCSecurityWithAuth(listenAddr, c.Token, authOpts.RoleTokens, *c.TLS, c.AllowInsecureRPC, c.DevMode, logger); err != nil {
+		return rpc.AuthOptions{}, nil, err
+	}
+	serverTLS, err := prepareServerTLS(*c.TLS)
+	if err != nil {
+		return rpc.AuthOptions{}, nil, err
+	}
+	return authOpts, serverTLS, nil
+}
+
+type apiFlags struct {
+	Addr                  string
+	TLSCert               string
+	TLSKey                string
+	CORSOrigins           string
+	TrustedProxies        string
+	DevMode               bool
+	AllowInsecureRPC      bool
+	AllowInsecureCookies  bool
+	MetricsToken          string
+	ProtectMetrics        bool
+	JWTSecret             string
+	AdminUser             string
+	AdminPassword         string
+	MaxSSEPerUser         int
+	MaxSSEGlobal          int
+	MaxConcurrentScans    int
+	OIDCIssuerURL         string
+	OIDCClientID          string
+	OIDCClientSecret      string
+	OIDCRedirectURL       string
+	OIDCScopes            string
+	OIDCAdminGroups       string
+	OIDCOperatorGroups    string
+	OIDCDefaultRole       string
+	OIDCDisplayName       string
+	OIDCAllowInsecureHTTP bool
+	OIDCAllowedCIDRs      string
+	PacksDir              string
+	DiscoveryAllowedCIDRs string
+
+	discoveryCIDRs []netip.Prefix
+	oidcCIDRs      []netip.Prefix
+	cidrsValidated bool
+}
+
+func addAPIFlags(fs *flag.FlagSet) *apiFlags {
+	cfg := &apiFlags{}
+	fs.StringVar(&cfg.Addr, "api-addr", envStr("SHINKEN_API_ADDR", ":8090"), "public HTTP API listen address")
+	fs.StringVar(&cfg.TLSCert, "api-tls-cert", envStr("SHINKEN_API_TLS_CERT", ""), "path to public API TLS certificate PEM")
+	fs.StringVar(&cfg.TLSKey, "api-tls-key", envStr("SHINKEN_API_TLS_KEY", ""), "path to public API TLS private key PEM")
+	fs.StringVar(&cfg.CORSOrigins, "cors-origins", envStr("SHINKEN_CORS_ORIGINS", ""), "comma-separated allowed CORS origins")
+	fs.StringVar(&cfg.TrustedProxies, "trusted-proxies", envStr("SHINKEN_TRUSTED_PROXIES", ""), "comma-separated trusted reverse-proxy CIDRs or IPs")
+	fs.BoolVar(&cfg.DevMode, "dev-mode", envBool("SHINKEN_DEV_MODE", false), "enable development mode (relaxes JWT secret, cookie, and RPC checks)")
+	fs.BoolVar(&cfg.AllowInsecureRPC, "allow-insecure-rpc", envBool("SHINKEN_ALLOW_INSECURE_RPC", false), "allow unauthenticated RPC on non-loopback addresses (unsafe in production)")
+	fs.BoolVar(&cfg.AllowInsecureCookies, "allow-insecure-cookies", envBool("SHINKEN_ALLOW_INSECURE_COOKIES", false), "omit Secure attribute on session/OIDC cookies (auto-enabled with --dev-mode)")
+	fs.StringVar(&cfg.MetricsToken, "metrics-token", envStr("SHINKEN_METRICS_TOKEN", ""), "bearer/X-Metrics-Token secret required for GET /metrics")
+	fs.BoolVar(&cfg.ProtectMetrics, "protect-metrics", envBool("SHINKEN_PROTECT_METRICS", false), "require authentication for GET /metrics")
+	fs.StringVar(&cfg.JWTSecret, "jwt-secret", envStr("SHINKEN_JWT_SECRET", ""), "JWT signing secret (>=32 bytes required unless --dev-mode)")
+	fs.StringVar(&cfg.AdminUser, "admin-user", envStr("SHINKEN_ADMIN_USER", "admin"), "initial admin username")
+	fs.StringVar(&cfg.AdminPassword, "admin-password", envStr("SHINKEN_ADMIN_PASSWORD", defaultAdminPassword), "initial admin password")
+	fs.IntVar(&cfg.MaxSSEPerUser, "max-sse-per-user", envInt("SHINKEN_MAX_SSE_PER_USER", 0), "maximum concurrent SSE streams per authenticated user (0=default)")
+	fs.IntVar(&cfg.MaxSSEGlobal, "max-sse-global", envInt("SHINKEN_MAX_SSE_GLOBAL", 0), "maximum global concurrent SSE streams (0=default)")
+	fs.IntVar(&cfg.MaxConcurrentScans, "max-concurrent-scans", envInt("SHINKEN_MAX_CONCURRENT_SCANS", 0), "maximum concurrent API network discovery scans (0=default)")
+	fs.StringVar(&cfg.OIDCIssuerURL, "oidc-issuer-url", envStr("SHINKEN_OIDC_ISSUER_URL", ""), "OIDC provider issuer URL")
+	fs.StringVar(&cfg.OIDCClientID, "oidc-client-id", envStr("SHINKEN_OIDC_CLIENT_ID", ""), "OIDC client ID")
+	fs.StringVar(&cfg.OIDCClientSecret, "oidc-client-secret", envStr("SHINKEN_OIDC_CLIENT_SECRET", ""), "OIDC client secret")
+	fs.StringVar(&cfg.OIDCRedirectURL, "oidc-redirect-url", envStr("SHINKEN_OIDC_REDIRECT_URL", ""), "OIDC callback redirect URL")
+	fs.StringVar(&cfg.OIDCScopes, "oidc-scopes", envStr("SHINKEN_OIDC_SCOPES", ""), "OIDC scopes (default: openid profile email groups)")
+	fs.StringVar(&cfg.OIDCAdminGroups, "oidc-admin-groups", envStr("SHINKEN_OIDC_ADMIN_GROUPS", ""), "comma-separated OIDC groups mapped to admin role")
+	fs.StringVar(&cfg.OIDCOperatorGroups, "oidc-operator-groups", envStr("SHINKEN_OIDC_OPERATOR_GROUPS", ""), "comma-separated OIDC groups mapped to operator role")
+	fs.StringVar(&cfg.OIDCDefaultRole, "oidc-default-role", envStr("SHINKEN_OIDC_DEFAULT_ROLE", ""), "default role for OIDC users without matching groups")
+	fs.StringVar(&cfg.OIDCDisplayName, "oidc-display-name", envStr("SHINKEN_OIDC_DISPLAY_NAME", ""), "OIDC provider display name in login UI")
+	fs.BoolVar(&cfg.OIDCAllowInsecureHTTP, "oidc-allow-insecure-http", envBool("SHINKEN_OIDC_ALLOW_INSECURE_HTTP", false), "allow http:// OIDC provider endpoints (development only)")
+	fs.StringVar(&cfg.OIDCAllowedCIDRs, "oidc-allowed-cidrs", envStr("SHINKEN_OIDC_ALLOWED_CIDRS", ""), "comma-separated CIDRs permitted for outbound OIDC provider requests")
+	fs.StringVar(&cfg.PacksDir, "packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs overlaid onto built-in packs")
+	fs.StringVar(&cfg.DiscoveryAllowedCIDRs, "discovery-allowed-cidrs", envStr("SHINKEN_DISCOVERY_ALLOWED_CIDRS", ""), "comma-separated CIDRs permitted for API network discovery scans")
+	return cfg
+}
+
+func (c *apiFlags) effectiveAllowInsecureCookies() bool {
+	return c.AllowInsecureCookies || c.DevMode
+}
+
+func (c *apiFlags) oidcConfig() *api.OIDCConfig {
+	allowedCIDRs := c.oidcCIDRs
+	if !c.cidrsValidated && strings.TrimSpace(c.OIDCAllowedCIDRs) != "" {
+		if parsed, err := parseCIDRList(c.OIDCAllowedCIDRs); err == nil {
+			allowedCIDRs = parsed
+		}
+	}
+	return &api.OIDCConfig{
+		IssuerURL:            c.OIDCIssuerURL,
+		ClientID:             c.OIDCClientID,
+		ClientSecret:         c.OIDCClientSecret,
+		RedirectURL:          c.OIDCRedirectURL,
+		Scopes:               c.OIDCScopes,
+		AdminGroups:          splitCSV(c.OIDCAdminGroups),
+		OperatorGroups:       splitCSV(c.OIDCOperatorGroups),
+		DefaultRole:          c.OIDCDefaultRole,
+		DisplayName:          c.OIDCDisplayName,
+		AllowInsecureHTTP:    c.OIDCAllowInsecureHTTP,
+		AllowInsecureCookies: c.effectiveAllowInsecureCookies(),
+		AllowedCIDRs:         append([]netip.Prefix(nil), allowedCIDRs...),
+	}
+}
+
+func (c *apiFlags) validateAndPrepare(logger *slog.Logger) ([]netip.Prefix, *tls.Config, *packs.Registry, error) {
+	if err := api.ValidateSecret(c.JWTSecret, c.DevMode); err != nil {
+		return nil, nil, nil, fmt.Errorf("invalid JWT secret: %w (set --jwt-secret / SHINKEN_JWT_SECRET >=32 bytes or pass --dev-mode for local development)", err)
+	}
+	if c.MaxSSEPerUser < 0 {
+		return nil, nil, nil, fmt.Errorf("invalid --max-sse-per-user %d: must be >= 0", c.MaxSSEPerUser)
+	}
+	if c.MaxSSEGlobal < 0 {
+		return nil, nil, nil, fmt.Errorf("invalid --max-sse-global %d: must be >= 0", c.MaxSSEGlobal)
+	}
+	if c.MaxConcurrentScans < 0 {
+		return nil, nil, nil, fmt.Errorf("invalid --max-concurrent-scans %d: must be >= 0", c.MaxConcurrentScans)
+	}
+	apiTLS, err := prepareOptionalServerTLS(c.TLSCert, c.TLSKey, "", "api")
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	trustedProxies, err := parseCIDRList(c.TrustedProxies)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("parse --trusted-proxies: %w", err)
+	}
+	discoveryCIDRs, err := parseCIDRList(c.DiscoveryAllowedCIDRs)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("parse --discovery-allowed-cidrs: %w", err)
+	}
+	oidcCIDRs, err := parseCIDRList(c.OIDCAllowedCIDRs)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("parse --oidc-allowed-cidrs: %w", err)
+	}
+	c.discoveryCIDRs = discoveryCIDRs
+	c.oidcCIDRs = oidcCIDRs
+	c.cidrsValidated = true
+
+	var packReg *packs.Registry
+	if strings.TrimSpace(c.PacksDir) != "" {
+		packReg, err = loadPacksRegistry(c.PacksDir)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("load --packs-dir %q: %w", c.PacksDir, err)
+		}
+		if logger != nil {
+			logger.Info("loaded monitoring packs overlay", "packs_dir", c.PacksDir, "packs_total", len(packReg.List()))
+		}
+	}
+	return trustedProxies, apiTLS, packReg, nil
+}
+
+func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedProxies []netip.Prefix, packReg *packs.Registry, logger *slog.Logger) *api.Server {
+	var discoveryPolicy *netguard.Policy
+	discoveryCIDRs := c.discoveryCIDRs
+	if !c.cidrsValidated && strings.TrimSpace(c.DiscoveryAllowedCIDRs) != "" {
+		if parsed, err := parseCIDRList(c.DiscoveryAllowedCIDRs); err == nil {
+			discoveryCIDRs = parsed
+		}
+	}
+	if len(discoveryCIDRs) > 0 {
+		p := netguard.DefaultStrictPolicy()
+		p.AllowedCIDRs = append([]netip.Prefix(nil), discoveryCIDRs...)
+		discoveryPolicy = &p
+	} else if c.DevMode {
+		p := netguard.DefaultStrictPolicy()
+		p.AllowLoopback = true
+		p.AllowPrivate = true
+		discoveryPolicy = &p
+	}
+
+	return api.NewServer(api.Options{
+		Broker:               brk,
+		Store:                st,
+		Packs:                packReg,
+		JWTSecret:            c.JWTSecret,
+		CORSOrigins:          splitCSV(c.CORSOrigins),
+		TrustedProxies:       trustedProxies,
+		DiscoveryPolicy:      discoveryPolicy,
+		MetricsToken:         c.MetricsToken,
+		ProtectMetrics:       c.ProtectMetrics,
+		AllowInsecureCookies: c.effectiveAllowInsecureCookies(),
+		MaxSSEPerUser:        c.MaxSSEPerUser,
+		MaxSSEGlobal:         c.MaxSSEGlobal,
+		MaxConcurrentScans:   c.MaxConcurrentScans,
+		OIDC:                 c.oidcConfig(),
+		Logger:               logger,
+	})
+}
+
+func (c *apiFlags) seedAdmin(ctx context.Context, srv *api.Server, st store.AuthStore, logger *slog.Logger) error {
+	if err := srv.Auth().SeedDefaultAdmin(ctx, st, c.AdminUser, c.AdminPassword); err != nil {
+		return fmt.Errorf("seed default admin: %w", err)
+	}
+	if strings.TrimSpace(c.AdminPassword) == "" || c.AdminPassword == defaultAdminPassword {
+		logger.Warn("default admin password in use; change SHINKEN_ADMIN_PASSWORD in production", "username", c.AdminUser)
+	}
+	return nil
+}
+
+type retentionFlags struct {
+	PerfdataDays     int
+	HourlyRollupDays int
+	HistoryDays      int
+	NotificationDays int
+	AuditDays        int
+	Interval         time.Duration
+}
+
+func addRetentionFlags(fs *flag.FlagSet) *retentionFlags {
+	def := store.DefaultRetentionPolicy()
+	r := &retentionFlags{}
+	fs.IntVar(&r.PerfdataDays, "retention-perfdata-days", envInt("SHINKEN_RETENTION_PERFDATA_DAYS", def.PerfdataDays), "days to retain raw perfdata samples")
+	fs.IntVar(&r.HourlyRollupDays, "retention-rollup-days", envInt("SHINKEN_RETENTION_ROLLUP_DAYS", def.HourlyRollupDays), "days to retain hourly perfdata rollups")
+	fs.IntVar(&r.HistoryDays, "retention-history-days", envInt("SHINKEN_RETENTION_HISTORY_DAYS", def.HistoryDays), "days to retain state history")
+	fs.IntVar(&r.NotificationDays, "retention-notification-days", envInt("SHINKEN_RETENTION_NOTIFICATION_DAYS", -1), "days to retain notification history (defaults to --retention-history-days)")
+	fs.IntVar(&r.AuditDays, "retention-audit-days", envInt("SHINKEN_RETENTION_AUDIT_DAYS", def.AuditDays), "days to retain audit logs")
+	fs.DurationVar(&r.Interval, "retention-interval", envDuration("SHINKEN_RETENTION_INTERVAL", time.Hour), "periodic retention maintenance interval")
+	return r
+}
+
+func (r *retentionFlags) Policy() store.RetentionPolicy {
+	notifDays := r.NotificationDays
+	if notifDays < 0 {
+		notifDays = r.HistoryDays
+	}
+	return store.RetentionPolicy{
+		PerfdataDays:     r.PerfdataDays,
+		HourlyRollupDays: r.HourlyRollupDays,
+		HistoryDays:      r.HistoryDays,
+		NotificationDays: notifDays,
+		AuditDays:        r.AuditDays,
+	}
+}
+
+type dbFlags struct {
+	DatabaseURL string
+	AutoMigrate bool
+}
+
+func addDBFlags(fs *flag.FlagSet, defaultAutoMigrate bool) *dbFlags {
+	cfg := &dbFlags{}
+	fs.StringVar(&cfg.DatabaseURL, "database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
+	fs.BoolVar(&cfg.AutoMigrate, "auto-migrate", envBool("SHINKEN_AUTO_MIGRATE", defaultAutoMigrate), "automatically apply embedded PostgreSQL migrations on startup")
+	return cfg
+}
+
+type livestatusFlags struct {
+	Addr                    string
+	AllowedCIDRs            string
+	TLSCert                 string
+	TLSKey                  string
+	TLSCA                   string
+	AllowInsecureLivestatus bool
+}
+
+func addLivestatusFlags(fs *flag.FlagSet) *livestatusFlags {
+	cfg := &livestatusFlags{}
+	fs.StringVar(&cfg.Addr, "livestatus-addr", envStrAllowEmpty("SHINKEN_LIVESTATUS_ADDR", defaultLivestatusAddr), "TCP Livestatus listen address (empty disables)")
+	fs.StringVar(&cfg.AllowedCIDRs, "livestatus-allowed-cidrs", envStr("SHINKEN_LIVESTATUS_ALLOWED_CIDRS", ""), "comma-separated CIDR prefixes/IPs allowed to connect to TCP Livestatus")
+	fs.StringVar(&cfg.TLSCert, "livestatus-tls-cert", envStr("SHINKEN_LIVESTATUS_TLS_CERT", ""), "path to TCP Livestatus TLS certificate PEM")
+	fs.StringVar(&cfg.TLSKey, "livestatus-tls-key", envStr("SHINKEN_LIVESTATUS_TLS_KEY", ""), "path to TCP Livestatus TLS private key PEM")
+	fs.StringVar(&cfg.TLSCA, "livestatus-tls-ca", envStr("SHINKEN_LIVESTATUS_TLS_CA", ""), "path to TCP Livestatus client CA PEM (enables mTLS when set)")
+	fs.BoolVar(&cfg.AllowInsecureLivestatus, "allow-insecure-livestatus", envBool("SHINKEN_ALLOW_INSECURE_LIVESTATUS", false), "allow unauthenticated TCP Livestatus without CIDR allowlist on non-loopback addresses (unsafe in production)")
+	return cfg
+}
+
+func (c *livestatusFlags) prepare() (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, err error) {
+	return c.prepareWithLogger(nil)
+}
+
+func (c *livestatusFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, err error) {
+	if strings.TrimSpace(c.Addr) == "" {
+		return nil, nil, nil
+	}
+	allowedCIDRs, err = parseCIDRList(c.AllowedCIDRs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse --livestatus-allowed-cidrs: %w", err)
+	}
+	tlsCfg, err = prepareOptionalServerTLS(c.TLSCert, c.TLSKey, c.TLSCA, "livestatus")
+	if err != nil {
+		return nil, nil, err
+	}
+	if !isLoopbackListenAddr(c.Addr) && len(allowedCIDRs) == 0 && strings.TrimSpace(c.TLSCA) == "" {
+		if !c.AllowInsecureLivestatus {
+			return nil, nil, fmt.Errorf("refusing to start TCP Livestatus on non-loopback address %q without --livestatus-allowed-cidrs, --livestatus-tls-ca (mTLS), or explicit --allow-insecure-livestatus / SHINKEN_ALLOW_INSECURE_LIVESTATUS=true", c.Addr)
+		}
+		if logger != nil {
+			logger.Warn("starting non-loopback TCP Livestatus without CIDR allowlist or mTLS CA (explicitly permitted)",
+				"addr", c.Addr, "allow_insecure_livestatus", true)
+		}
+	}
+	return allowedCIDRs, tlsCfg, nil
+}
+
+type nscaFlags struct {
+	Addr       string
+	Password   string
+	Encryption int
+	TLSCert    string
+	TLSKey     string
+}
+
+func addNSCAFlags(fs *flag.FlagSet) *nscaFlags {
+	cfg := &nscaFlags{}
+	fs.StringVar(&cfg.Addr, "nsca-addr", envStrAllowEmpty("SHINKEN_NSCA_ADDR", ":5667"), "NSCA v3 TCP listen address (empty disables)")
+	fs.StringVar(&cfg.Password, "nsca-password", envStr("SHINKEN_NSCA_PASSWORD", ""), "NSCA v3 shared password")
+	fs.IntVar(&cfg.Encryption, "nsca-encryption", envInt("SHINKEN_NSCA_ENCRYPTION", -1), "NSCA v3 encryption mode (0=none, 1=XOR; default 1 when password set else 0)")
+	fs.StringVar(&cfg.TLSCert, "nsca-tls-cert", envStr("SHINKEN_NSCA_TLS_CERT", ""), "path to NSCA v3 TLS certificate PEM")
+	fs.StringVar(&cfg.TLSKey, "nsca-tls-key", envStr("SHINKEN_NSCA_TLS_KEY", ""), "path to NSCA v3 TLS private key PEM")
+	return cfg
+}
+
+func (c *nscaFlags) prepareTLS() (*tls.Config, error) {
+	return prepareOptionalServerTLS(c.TLSCert, c.TLSKey, "", "nsca")
+}
+
+func resolveNSCAEncryption(flagVal int, password string) int {
+	if flagVal >= 0 {
+		return flagVal
+	}
+	if password != "" {
+		return nsca.EncryptXOR
+	}
+	return nsca.EncryptNone
+}
+
+func loadPacksRegistry(packsDir string) (*packs.Registry, error) {
+	reg, err := packs.NewEmbeddedRegistry()
+	if err != nil {
+		return nil, err
+	}
+	if dir := strings.TrimSpace(packsDir); dir != "" {
+		if err := reg.LoadDir(dir); err != nil {
+			return nil, err
+		}
+	}
+	return reg, nil
+}
+
+// --- Security & TLS Helpers ---
+
+func prepareServerTLS(tlsCfg rpc.TLSConfig) (*tls.Config, error) {
+	if !tlsCfg.Enabled() {
+		return nil, nil
+	}
+	return tlsCfg.ServerTLSConfig()
+}
+
+func prepareOptionalServerTLS(certFile, keyFile, caFile, component string) (*tls.Config, error) {
+	certFile = strings.TrimSpace(certFile)
+	keyFile = strings.TrimSpace(keyFile)
+	caFile = strings.TrimSpace(caFile)
+	if certFile == "" && keyFile == "" && caFile == "" {
+		return nil, nil
+	}
+	if certFile == "" || keyFile == "" {
+		return nil, fmt.Errorf("both --%s-tls-cert and --%s-tls-key must be provided together", component, component)
+	}
+	cfg, err := rpc.TLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: caFile}.ServerTLSConfig()
+	if err != nil {
+		return nil, fmt.Errorf("init %s TLS: %w", component, err)
+	}
+	return cfg, nil
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
+}
+
+func validateRPCSecurity(listenAddr, token string, tlsCfg rpc.TLSConfig, allowInsecureRPC, devMode bool, logger *slog.Logger) error {
+	return validateRPCSecurityWithAuth(listenAddr, token, nil, tlsCfg, allowInsecureRPC, devMode, logger)
+}
+
+func validateRPCSecurityWithAuth(listenAddr, token string, roleTokens map[string]string, tlsCfg rpc.TLSConfig, allowInsecureRPC, devMode bool, logger *slog.Logger) error {
+	if isLoopbackListenAddr(listenAddr) {
+		return nil
+	}
+	if strings.TrimSpace(token) != "" || len(roleTokens) > 0 {
+		return nil
+	}
+	if strings.TrimSpace(tlsCfg.CAFile) != "" {
+		return nil
+	}
+	if allowInsecureRPC || devMode {
+		if logger != nil {
+			logger.Warn("starting non-loopback RPC listener without token or mTLS CA (explicitly permitted)",
+				"addr", listenAddr, "allow_insecure_rpc", allowInsecureRPC, "dev_mode", devMode)
+		}
+		return nil
+	}
+	return fmt.Errorf("refusing to start RPC listener on non-loopback address %q without SHINKEN_RPC_TOKEN (--token), SHINKEN_RPC_ROLE_TOKENS (--rpc-role-tokens), or mTLS CA (--rpc-tls-ca); set a token, configure mTLS, or pass --allow-insecure-rpc / --dev-mode", listenAddr)
+}

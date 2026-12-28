@@ -9,6 +9,8 @@ export interface AuthUser {
   role: UserRole;
   display_name: string;
   auth_source?: string;
+  oidc_issuer?: string;
+  oidc_subject?: string;
   created_at?: string;
   updated_at?: string;
 }
@@ -22,7 +24,6 @@ export interface LoginResponse {
 export interface StreamTicketResponse {
   ticket: string;
   expires_at?: string;
-  expires_in?: number;
 }
 
 export interface CommandOkResponse {
@@ -54,8 +55,8 @@ export interface CreateUserRequest {
 }
 
 export interface UpdateUserRequest {
-  role: UserRole;
-  display_name: string;
+  role?: UserRole;
+  display_name?: string;
   password?: string;
 }
 
@@ -241,7 +242,7 @@ export interface OverviewStats {
   daemons_total: number;
   daemons_healthy: number;
   storage_backend?: string;
-  top_impacts: ProblemSummary[] | null;
+  top_impacts: ProblemSummary[];
 }
 
 export interface DaemonInfo {
@@ -280,6 +281,7 @@ export interface TopologySnapshot {
   realms: Array<{ name: string; default: boolean; realm_members?: string[] }>;
   daemons: DaemonInfo[];
   counts?: Record<string, number>;
+  leader_epoch?: number;
 }
 
 export interface ImpactGraphNode {
@@ -434,9 +436,9 @@ export interface ContactDowntime {
 
 export interface ScheduleContactDowntimeRequest {
   contact_name: string;
-  comment: string;
-  start_time: string;
-  end_time: string;
+  comment?: string;
+  start_time?: string | null;
+  end_time?: string | null;
 }
 
 export interface RawCommandResponse {
@@ -832,6 +834,41 @@ export interface DiscoveryRule {
   realm?: string;
 }
 
+export interface ConfigServiceKey {
+  host_name: string;
+  description: string;
+}
+
+export interface ConfigContactGroup {
+  name: string;
+  alias?: string;
+  members?: string[];
+}
+
+export interface ConfigHostGroup {
+  name: string;
+  alias?: string;
+  members?: string[];
+}
+
+export interface ConfigServiceGroup {
+  name: string;
+  alias?: string;
+  members?: ConfigServiceKey[];
+}
+
+export interface ConfigHostEscalation {
+  host_name: string;
+  first_notification: number;
+  last_notification: number;
+  /** Go time.Duration serialized in nanoseconds. */
+  notification_interval?: number;
+  escalation_period?: string;
+  escalation_options?: string[];
+  contacts?: string[];
+  contact_groups?: string[];
+}
+
 export interface ConfigObjectsResponse {
   hash: string;
   source: string;
@@ -841,10 +878,14 @@ export interface ConfigObjectsResponse {
   services?: ConfigService[];
   commands?: ConfigCommand[];
   contacts?: ConfigContact[];
+  contact_groups?: ConfigContactGroup[];
+  host_groups?: ConfigHostGroup[];
+  service_groups?: ConfigServiceGroup[];
   time_periods?: ConfigTimePeriod[];
   realms?: ConfigRealm[];
   host_dependencies?: ConfigHostDependency[];
   service_dependencies?: ConfigServiceDependency[];
+  host_escalations?: ConfigHostEscalation[];
   service_escalations?: ConfigServiceEscalation[];
   check_modulations?: CheckModulation[];
   result_modulations?: ResultModulation[];

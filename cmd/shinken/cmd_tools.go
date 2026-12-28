@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/discovery"
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/migration"
+	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/postgres"
+)
+
+func runVersion(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("version", stderr)
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+	fmt.Fprintf(stdout, "shinken-go %s\n", version)
+	return nil
+}
+
+func runCheckConfig(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("check-config", stderr)
+	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "config directory")
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	_, res, err := config.LoadDirectory(*cfgDir)
+	fmt.Fprintf(stdout, "Configuration directory: %s\n", *cfgDir)
+	fmt.Fprintf(stdout, "Config SHA-256 hash:     %s\n", res.Hash)
+	if len(res.Counts) > 0 {
+		fmt.Fprintf(stdout, "Objects: hosts=%d services=%d commands=%d contacts=%d timeperiods=%d realms=%d satellites=%d bp_deps=%d\n",
+			res.Counts["hosts"], res.Counts["services"], res.Counts["commands"],
+			res.Counts["contacts"], res.Counts["time_periods"], res.Counts["realms"],
+			res.Counts["satellites"], res.Counts["service_deps"])
+		fmt.Fprintf(stdout, "Modulations: check=%d result=%d bi=%d macro=%d discovery_rules=%d notification_ways=%d triggers=%d\n",
+			res.Counts["check_modulations"], res.Counts["result_modulations"],
+			res.Counts["business_impact_modulations"], res.Counts["macro_modulations"],
+			res.Counts["discovery_rules"], res.Counts["notification_ways"], res.Counts["triggers"])
+	}
+	for _, w := range res.Warnings {
+		fmt.Fprintf(stdout, "WARNING [%s] %s\n", w.Object, w.Message)
+	}
+	for _, e := range res.Errors {
+		fmt.Fprintf(stdout, "ERROR   [%s] %s\n", e.Object, e.Message)
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, "Configuration OK — zero errors.")
+	return nil
+}
+
+func runMigrateConfig(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("migrate-config", stderr)
+	fromDir := fs.String("from", "", "source legacy Shinken 2.x / Nagios 3/4 config directory (required)")
+	toDir := fs.String("to", "", "destination directory to write canonical Shinken-Go .cfg files")
+	convertPlugins := fs.Bool("convert-plugins", true, "auto-convert standard Nagios plugins (check_http/tcp/dns/icmp/ping/snmp/nrpe/ssl_cert/dummy & mail) to pure-Go builtin://")
+	targetMode := fs.String("target-mode", "all-in-one", "target deployment mode: all-in-one | cluster")
+	dryRun := fs.Bool("dry-run", false, "analyze and print migration report without writing files")
+	jsonOut := fs.Bool("json", false, "output structured JSON migration report")
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	if strings.TrimSpace(*fromDir) == "" {
+		return newUsageError("--from <legacy-dir> is required")
+	}
+
+	opts := migration.MigrateOptions{
+		ConvertPlugins:    *convertPlugins,
+		IncludeSatellites: *targetMode == "cluster",
+		TargetMode:        *targetMode,
+	}
+	report, err := migration.MigrateLegacyDirectory(*fromDir, opts)
+	if err != nil {
+		return err
+	}
+
+	if *toDir != "" && !*dryRun {
+		val, writeErr := migration.WriteMigratedDirectory(*toDir, report)
+		report.Validation = val
+		if writeErr != nil {
+			return fmt.Errorf("wrote migrated files to %s, but validation reported errors: %w", *toDir, writeErr)
+		}
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(report)
+	}
+
+	fmt.Fprintf(stdout, "Legacy Migration Report (%s -> Shinken-Go)\n", report.SourceFormat)
+	fmt.Fprintf(stdout, "  Source directory:  %s (%d files, %d blocks)\n", *fromDir, report.FilesRead, report.BlocksRead)
+	if report.IntervalLength > 0 {
+		fmt.Fprintf(stdout, "  Interval length:   %ds (normalized to explicit durations)\n", report.IntervalLength)
+	}
+	fmt.Fprintf(stdout, "  Conversions:       %d automatic conversion(s)\n", len(report.Conversions))
+	fmt.Fprintf(stdout, "  Warnings:          %d warning(s)\n", len(report.Warnings))
+	fmt.Fprintf(stdout, "  Validation:        valid=%v hash=%s\n", report.Validation.Valid, report.Validation.Hash)
+
+	if len(report.Conversions) > 0 {
+		fmt.Fprintln(stdout, "\nAutomatic conversions:")
+		for _, c := range report.Conversions {
+			fmt.Fprintf(stdout, "  [%s/%s] %s: %s\n", c.Severity, c.Category, c.Object, c.Message)
+		}
+	}
+	if len(report.Warnings) > 0 {
+		fmt.Fprintln(stdout, "\nWarnings / Manual review:")
+		for _, w := range report.Warnings {
+			fmt.Fprintf(stdout, "  [%s] %s: %s\n", w.Category, w.Object, w.Message)
+		}
+	}
+	if *toDir != "" && !*dryRun {
+		fmt.Fprintf(stdout, "\nMigrated %d canonical .cfg files to %s (ready for `shinken all-in-one --config-dir %s`).\n", len(report.Files), *toDir, *toDir)
+	} else {
+		fmt.Fprintln(stdout, "\nDry-run complete (pass --to <dir> to write the converted Shinken-Go configuration).")
+	}
+	return nil
+}
+
+func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
+	fs := newFlagSet("import-legacy-data", stderr)
+	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
+	dbCfg := addDBFlags(fs, true)
+	retFile := fs.String("retention-file", "", "path to legacy Nagios/Shinken retention.dat or status.dat")
+	logFiles := fs.String("log-files", "", "comma-separated Nagios/Shinken log files or archive directories (nagios.log, archives/)")
+	perfFiles := fs.String("perfdata-files", "", "comma-separated Nagios/Shinken perfdata spool files or directories")
+	dryRun := fs.Bool("dry-run", false, "parse inputs and print zero-loss counts without modifying PostgreSQL")
+	rollups := fs.Bool("run-rollups", true, "trigger hourly perfdata rollups after importing metrics")
+	jsonOut := fs.Bool("json", false, "output structured JSON import report")
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	logOut := stdout
+	if *jsonOut {
+		logOut = stderr
+	}
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, logOut)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	if strings.TrimSpace(*retFile) == "" && strings.TrimSpace(*logFiles) == "" && strings.TrimSpace(*perfFiles) == "" {
+		return newUsageError("specify at least one of --retention-file, --log-files, or --perfdata-files")
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	var st store.Store
+	if !*dryRun {
+		if strings.TrimSpace(dbCfg.DatabaseURL) == "" {
+			return newUsageError("--database-url or SHINKEN_DATABASE_URL is required unless --dry-run is set")
+		}
+		opened, err := openPostgresWithRetry(ctx, dbCfg.DatabaseURL, dbCfg.AutoMigrate, logger)
+		if err != nil {
+			return err
+		}
+		defer opened.Close()
+		st = opened
+	}
+
+	rep, err := migration.ImportLegacyData(ctx, st, migration.LegacyDataImportOptions{
+		RetentionFile: *retFile,
+		LogFiles:      splitCSV(*logFiles),
+		PerfdataFiles: splitCSV(*perfFiles),
+		DryRun:        *dryRun,
+		RunRollups:    *rollups,
+	})
+	if err != nil {
+		return err
+	}
+
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+
+	mode := "IMPORTED"
+	if rep.DryRun {
+		mode = "DRY-RUN"
+	}
+	fmt.Fprintf(stdout, "Legacy Data Import (%s)\n", mode)
+	fmt.Fprintf(stdout, "  Hosts:             %d\n", rep.HostsImported)
+	fmt.Fprintf(stdout, "  Services:          %d\n", rep.ServicesImported)
+	fmt.Fprintf(stdout, "  Acknowledgements:  %d\n", rep.Acknowledgements)
+	fmt.Fprintf(stdout, "  Host/Svc Downtimes:%d\n", rep.Downtimes)
+	fmt.Fprintf(stdout, "  Contact Downtimes: %d\n", rep.ContactDowntimes)
+	fmt.Fprintf(stdout, "  Comments:          %d\n", rep.Comments)
+	fmt.Fprintf(stdout, "  State History:     %d\n", rep.StateHistory)
+	fmt.Fprintf(stdout, "  Notifications:     %d\n", rep.Notifications)
+	fmt.Fprintf(stdout, "  Perfdata Points:   %d\n", rep.PerfdataPoints)
+	if rep.RollupsCreated > 0 {
+		fmt.Fprintf(stdout, "  Hourly Rollups:    %d\n", rep.RollupsCreated)
+	}
+	for _, w := range rep.Warnings {
+		fmt.Fprintf(stdout, "  WARNING: %s\n", w)
+	}
+	return nil
+}
+
+func runDiscover(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("discover", stderr)
+	targets := fs.String("targets", "", "comma-separated target IPs, hostnames, or CIDRs (max 256)")
+	portsRaw := fs.String("ports", "", "comma-separated TCP ports (default: 22,80,443,5432,6379,8090)")
+	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", ""), "optional config directory to load discovery rules from")
+	timeout := fs.Duration("timeout", discovery.DefaultTimeout, "per-probe dial/HTTP timeout")
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	if strings.TrimSpace(*targets) == "" {
+		return newUsageError("--targets is required (e.g. --targets 127.0.0.1 or --targets 10.0.0.0/24)")
+	}
+
+	var ports []int
+	if strings.TrimSpace(*portsRaw) != "" {
+		for _, tok := range strings.Split(*portsRaw, ",") {
+			tok = strings.TrimSpace(tok)
+			if tok == "" {
+				continue
+			}
+			p, err := strconv.Atoi(tok)
+			if err != nil || p < 1 || p > 65535 {
+				return newUsageError("invalid port %q", tok)
+			}
+			ports = append(ports, p)
+		}
+	}
+
+	var rules []domain.DiscoveryRule
+	if strings.TrimSpace(*cfgDir) != "" {
+		compiled, _, err := config.LoadDirectory(*cfgDir)
+		if err != nil {
+			return fmt.Errorf("load discovery rules from %s: %w", *cfgDir, err)
+		}
+		rules = compiled.DiscoveryRules
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	run, err := discovery.Scan(ctx, discovery.ScanRequest{
+		Targets:     *targets,
+		Ports:       ports,
+		Timeout:     *timeout,
+		Rules:       rules,
+		TriggeredBy: "cli",
+	})
+	if err != nil {
+		return err
+	}
+
+	fmt.Fprintf(stdout, "Discovery scan %s completed in %s (%d host(s) found)\n",
+		run.ID, run.CompletedAt.Sub(run.StartedAt).Round(time.Millisecond), run.HostsFound)
+	for _, h := range run.Results {
+		portStrs := make([]string, len(h.OpenPorts))
+		for i, p := range h.OpenPorts {
+			portStrs[i] = strconv.Itoa(p)
+		}
+		fmt.Fprintf(stdout, "  - %s (%s) ports=[%s] template=%s", h.Hostname, h.Address, strings.Join(portStrs, ","), h.HostTemplate)
+		if h.HTTPTitle != "" {
+			fmt.Fprintf(stdout, " title=%q", h.HTTPTitle)
+		}
+		if len(h.MatchedRules) > 0 {
+			fmt.Fprintf(stdout, " rules=[%s]", strings.Join(h.MatchedRules, ","))
+		}
+		if len(h.SuggestedService) > 0 {
+			fmt.Fprintf(stdout, " services=[%s]", strings.Join(h.SuggestedService, ","))
+		}
+		fmt.Fprintln(stdout)
+	}
+	fmt.Fprintln(stdout)
+	fmt.Fprint(stdout, run.GeneratedCfg)
+	return nil
+}
+
+func runPacks(args []string, stdout, stderr io.Writer) error {
+	topFS := newFlagSet("packs", stderr)
+	topFS.Usage = func() {
+		fmt.Fprintln(stderr, "Usage: shinken packs <list|install> [flags]")
+	}
+	if err := topFS.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return usageError{err: err}
+	}
+	rest := topFS.Args()
+	if len(rest) == 0 {
+		topFS.Usage()
+		return newUsageError("usage: shinken packs <list|install> [flags]")
+	}
+
+	switch rest[0] {
+	case "list":
+		fs := newFlagSet("packs list", stderr)
+		packsDir := fs.String("packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
+		if handled, err := parseFlagsNoPositional(fs, rest[1:], stderr); err != nil {
+			return err
+		} else if handled {
+			return nil
+		}
+		reg, err := loadPacksRegistry(*packsDir)
+		if err != nil {
+			return err
+		}
+		list := reg.List()
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "NAME\tVERSION\tCATEGORY\tTAGS\tDESCRIPTION")
+		for _, p := range list {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+				p.Name, p.Version, p.Category, strings.Join(p.Tags, ","), p.Description)
+		}
+		return tw.Flush()
+
+	case "install":
+		fs := newFlagSet("packs install", stderr)
+		cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "target config directory")
+		packsDir := fs.String("packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
+		fs.Usage = func() {
+			fmt.Fprintln(stderr, "Usage: shinken packs install [flags] <pack-name>")
+			fs.PrintDefaults()
+		}
+
+		// Two-pass flag.FlagSet parsing cleanly supports both:
+		//   shinken packs install --config-dir <dir> <name>
+		//   shinken packs install <name> --config-dir <dir>
+		// while preserving standard -h/--help handling and rejecting stray positional args.
+		if err := fs.Parse(rest[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return nil
+			}
+			return usageError{err: err}
+		}
+		var packName string
+		if fs.NArg() > 0 {
+			packName = fs.Arg(0)
+			if tail := fs.Args()[1:]; len(tail) > 0 {
+				if err := fs.Parse(tail); err != nil {
+					if errors.Is(err, flag.ErrHelp) {
+						return nil
+					}
+					return usageError{err: err}
+				}
+				if fs.NArg() > 0 {
+					err := newUsageError("unexpected positional argument(s) for packs install: %s", strings.Join(fs.Args(), " "))
+					fmt.Fprintln(stderr, err)
+					return err
+				}
+			}
+		}
+		if strings.TrimSpace(packName) == "" {
+			fs.Usage()
+			return newUsageError("usage: shinken packs install [flags] <pack-name>")
+		}
+
+		reg, err := loadPacksRegistry(*packsDir)
+		if err != nil {
+			return err
+		}
+		filename, content, ok := reg.RenderPackFile(packName)
+		if !ok {
+			var names []string
+			for _, p := range reg.List() {
+				names = append(names, p.Name)
+			}
+			return fmt.Errorf("unknown monitoring pack %q (available: %s)", packName, strings.Join(names, ", "))
+		}
+
+		destPacksDir := filepath.Join(*cfgDir, "packs")
+		if err := os.MkdirAll(destPacksDir, 0o750); err != nil {
+			return fmt.Errorf("create packs directory %s: %w", destPacksDir, err)
+		}
+		targetPath := filepath.Join(destPacksDir, filename)
+		prevBytes, prevErr := os.ReadFile(targetPath)
+		existed := prevErr == nil
+		if err := os.WriteFile(targetPath, []byte(content), 0o600); err != nil {
+			return fmt.Errorf("write pack file %s: %w", targetPath, err)
+		}
+
+		_, res, err := config.LoadDirectory(*cfgDir)
+		if err != nil {
+			if existed {
+				if rbErr := os.WriteFile(targetPath, prevBytes, 0o600); rbErr != nil { // #nosec G703 -- targetPath is CLI --config-dir/packs/<validated pack filename> rolled back on validation failure
+					return fmt.Errorf("installed pack failed validation (%w) and rollback failed: %w", err, rbErr)
+				}
+			} else if rbErr := os.Remove(targetPath); rbErr != nil && !errors.Is(rbErr, os.ErrNotExist) {
+				return fmt.Errorf("installed pack failed validation (%w) and rollback removal failed: %w", err, rbErr)
+			}
+			return fmt.Errorf("installed pack failed validation (rolled back): %w", err)
+		}
+		fmt.Fprintf(stdout, "Installed pack %q to %s (config hash: %s)\n", packName, targetPath, res.Hash)
+		return nil
+
+	default:
+		err := newUsageError("unknown packs subcommand %q (expected list or install)", rest[0])
+		fmt.Fprintln(stderr, err)
+		return err
+	}
+}
+
+func runMigrate(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
+	fs := newFlagSet("migrate", stderr)
+	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
+	dbURL := fs.String("database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	if strings.TrimSpace(*dbURL) == "" {
+		return newUsageError("--database-url or SHINKEN_DATABASE_URL required")
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	st, err := postgres.OpenWithOptions(ctx, *dbURL, postgres.OpenOptions{AutoMigrate: true})
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	logger.Info("PostgreSQL migrations applied successfully")
+	return nil
+}

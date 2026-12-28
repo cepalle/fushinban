@@ -18,6 +18,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 func TestExecute_CaseInsensitivePushdownUnknownColumnsAndRegexCap(t *testing.T) {
@@ -253,4 +256,79 @@ func TestTCPServer_DefaultAddrMaxConnectionsCIDRAndTLS(t *testing.T) {
 		cancel()
 		<-done
 	})
+}
+
+type spyLimitStore struct {
+	QueryStore
+	lastHostFilter store.HostFilter
+	lastSvcFilter  store.ServiceFilter
+	manyHosts      []domain.HostStatus
+}
+
+func (s *spyLimitStore) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
+	s.lastHostFilter = f
+	if len(s.manyHosts) > 0 {
+		return s.manyHosts, nil
+	}
+	return s.QueryStore.ListHosts(ctx, f)
+}
+
+func (s *spyLimitStore) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
+	s.lastSvcFilter = f
+	return s.QueryStore.ListServices(ctx, f)
+}
+
+func TestExecute_LimitPushdownCtxCancelMaxScanAndViewerRedaction(t *testing.T) {
+	ctx := context.Background()
+	st := seedTestStore(t)
+	spy := &spyLimitStore{QueryStore: st}
+
+	// 1. Exact filter + Limit pushes Limit into HostFilter/ServiceFilter.
+	if _, err := Execute(ctx, spy, "GET hosts\nFilter: state = 0\nLimit: 2\n"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.lastHostFilter.Limit != 2 || spy.lastHostFilter.State != "UP" {
+		t.Fatalf("expected pushed host Limit=2 State=UP, got %+v", spy.lastHostFilter)
+	}
+	// Non-exact query hint (host_name substring superset) MUST NOT push Limit.
+	if _, err := Execute(ctx, spy, "GET services\nFilter: host_name = WEB-01\nLimit: 1\n"); err != nil {
+		t.Fatal(err)
+	}
+	if spy.lastSvcFilter.Limit != 0 || spy.lastSvcFilter.Query != "WEB-01" {
+		t.Fatalf("expected Query=WEB-01 with Limit=0 (not pushed), got %+v", spy.lastSvcFilter)
+	}
+
+	// 2. Cancelled context stops scan loop immediately.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := Execute(cancelCtx, spy, "GET hosts\n"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	// 3. Scan cap (> maxScanRows) rejects query instead of unbounded scan.
+	many := make([]domain.HostStatus, maxScanRows+1)
+	for i := range many {
+		many[i] = domain.HostStatus{Name: "h", State: domain.HostUp}
+	}
+	spy.manyHosts = many
+	if _, err := Execute(ctx, spy, "GET hosts\n"); err == nil || StatusCode(err) != 413 {
+		t.Fatalf("expected 413 max scan limit error, got %v", err)
+	}
+	spy.manyHosts = nil
+
+	// 4. Viewer role redacts check_command/event_handler before filtering.
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "sec-host", State: domain.HostUp, CheckCommand: "check_db!user!supersecret", EventHandler: "ev!secret",
+	})
+	vRes, err := ExecuteWithOptions(ctx, st, "GET hosts\nColumns: name check_command event_handler\nFilter: name = sec-host\n", ExecuteOptions{Role: "viewer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vRes.Count != 1 || vRes.Rows[0][1] != "[REDACTED]" || vRes.Rows[0][2] != "[REDACTED]" {
+		t.Fatalf("expected redacted check_command/event_handler for viewer, got %+v", vRes)
+	}
+	oracleRes, err := ExecuteWithOptions(ctx, st, "GET hosts\nColumns: name\nFilter: check_command ~ supersecret\n", ExecuteOptions{Role: "viewer"})
+	if err != nil || oracleRes.Count != 0 {
+		t.Fatalf("expected viewer filter oracle blocked, got count=%d err=%v", oracleRes.Count, err)
+	}
 }

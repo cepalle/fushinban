@@ -57,6 +57,13 @@ func TestResolve(t *testing.T) {
 	if nested != "builtin://check_http -u http://127.0.0.1:8090/healthz -e 200" {
 		t.Fatalf("nested macro resolution failed: %q", nested)
 	}
+
+	// Nagios $$ -> $ unescaping must suppress expansion of $$HOSTNAME$ while expanding real macros.
+	escaped := Resolve(`$$HOSTNAME$ $$$$ $$USER1$ $HOSTNAME$ $HOSTADDRESS$`, ctx)
+	wantEscaped := `$HOSTNAME$ $$ $USER1$ web-01 10.0.1.10`
+	if escaped != wantEscaped {
+		t.Fatalf("Resolve $$ escaping mismatch:\n got: %q\nwant: %q", escaped, wantEscaped)
+	}
 }
 
 func TestSplitCommandLine(t *testing.T) {

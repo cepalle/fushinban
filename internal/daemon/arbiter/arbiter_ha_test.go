@@ -170,6 +170,60 @@ func (s *haMemoryStore) DeleteCanonicalConfigFile(_ context.Context, path string
 	return nil
 }
 
+func (s *haMemoryStore) PutCanonicalConfigFileFenced(ctx context.Context, file store.CanonicalConfigFile, expectedSHA256, leaseKey string, leaderEpoch int64) (*store.CanonicalConfigFile, error) {
+	if leaseKey != "" {
+		s.haMu.Lock()
+		cur, ok := s.leases[leaseKey]
+		s.haMu.Unlock()
+		if !ok || !cur.ExpiresAt.After(time.Now().UTC()) || cur.Epoch != leaderEpoch {
+			return nil, store.ErrLeaseNotHeld
+		}
+	}
+	return s.PutCanonicalConfigFile(ctx, file, expectedSHA256)
+}
+
+func (s *haMemoryStore) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expectedSHA256, leaseKey string, leaderEpoch int64) error {
+	s.haMu.Lock()
+	if leaseKey != "" {
+		cur, ok := s.leases[leaseKey]
+		if !ok || !cur.ExpiresAt.After(time.Now().UTC()) || cur.Epoch != leaderEpoch {
+			s.haMu.Unlock()
+			return store.ErrLeaseNotHeld
+		}
+	}
+	cur, ok := s.canonical[path]
+	if !ok {
+		s.haMu.Unlock()
+		return store.ErrNotFound
+	}
+	if expectedSHA256 != "" && !strings.EqualFold(cur.SHA256, expectedSHA256) {
+		s.haMu.Unlock()
+		return store.ErrConflict
+	}
+	delete(s.canonical, path)
+	s.haMu.Unlock()
+	return nil
+}
+
+func (s *haMemoryStore) SeedCanonicalConfigFiles(_ context.Context, files []store.CanonicalConfigFile) (bool, error) {
+	s.haMu.Lock()
+	defer s.haMu.Unlock()
+	if len(s.canonical) > 0 {
+		return false, nil
+	}
+	for _, f := range files {
+		if f.SHA256 == "" {
+			f.SHA256 = sha256Hex([]byte(f.Content))
+		}
+		f.Version = 1
+		if f.UpdatedAt.IsZero() {
+			f.UpdatedAt = time.Now().UTC()
+		}
+		s.canonical[f.Path] = f
+	}
+	return len(files) > 0, nil
+}
+
 const minimalValidCfg = `
 define timeperiod {
 	timeperiod_name 24x7
@@ -327,7 +381,9 @@ func TestArbiter_LeaseFencingMonotonicEpochsAndReleaseOnShutdown(t *testing.T) {
 		t.Fatalf("expected Topology.LeaderEpoch=1, got %d", topo.LeaderEpoch)
 	}
 	rec := httptest.NewRecorder()
-	arb1.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/rpc/ping", nil))
+	pingReq := httptest.NewRequest(http.MethodGet, "/rpc/ping", nil)
+	pingReq.RemoteAddr = "127.0.0.1:1234"
+	arb1.Handler().ServeHTTP(rec, pingReq)
 	var pingResp rpc.PingResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &pingResp); err != nil {
 		cancelRun()
@@ -363,14 +419,18 @@ func TestArbiter_LeaseFencingMonotonicEpochsAndReleaseOnShutdown(t *testing.T) {
 	}
 	rawPut, _ := json.Marshal(rpc.SaveConfigFileRequest{Path: "extra/denied.cfg", Content: minimalValidCfg})
 	rec = httptest.NewRecorder()
-	arb2.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/rpc/files", bytes.NewReader(rawPut)))
+	putReq2 := httptest.NewRequest(http.MethodPut, "/rpc/files", bytes.NewReader(rawPut))
+	putReq2.RemoteAddr = "127.0.0.1:1234"
+	arb2.Handler().ServeHTTP(rec, putReq2)
 	if rec.Code != http.StatusConflict {
 		cancelRun()
 		<-runDone
 		t.Fatalf("expected HTTP 409 on standby PUT /rpc/files, got %d: %s", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	arb2.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/rpc/files?path=base.cfg", nil))
+	delReq2 := httptest.NewRequest(http.MethodDelete, "/rpc/files?path=base.cfg", nil)
+	delReq2.RemoteAddr = "127.0.0.1:1234"
+	arb2.Handler().ServeHTTP(rec, delReq2)
 	if rec.Code != http.StatusConflict {
 		cancelRun()
 		<-runDone
@@ -444,12 +504,16 @@ func TestArbiter_CanonicalConfigStoreSyncOptimisticLockAndGuards(t *testing.T) {
 	}
 	rawPut, _ := json.Marshal(rpc.SaveConfigFileRequest{Path: "extra/ro.cfg", Content: minimalValidCfg})
 	rec := httptest.NewRecorder()
-	roArb.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/rpc/files", bytes.NewReader(rawPut)))
+	putReq := httptest.NewRequest(http.MethodPut, "/rpc/files", bytes.NewReader(rawPut))
+	putReq.RemoteAddr = "127.0.0.1:1234"
+	roArb.Handler().ServeHTTP(rec, putReq)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected HTTP 403 on ReadOnlyConfig PUT, got %d: %s", rec.Code, rec.Body.String())
 	}
 	rec = httptest.NewRecorder()
-	roArb.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/rpc/files?path=base.cfg", nil))
+	delReq := httptest.NewRequest(http.MethodDelete, "/rpc/files?path=base.cfg", nil)
+	delReq.RemoteAddr = "127.0.0.1:1234"
+	roArb.Handler().ServeHTTP(rec, delReq)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected HTTP 403 on ReadOnlyConfig DELETE, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -483,7 +547,9 @@ func TestArbiter_CanonicalConfigStoreSyncOptimisticLockAndGuards(t *testing.T) {
 	putHTTP := func(a *Daemon, req rpc.SaveConfigFileRequest) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(req)
 		rr := httptest.NewRecorder()
-		a.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodPut, "/rpc/files", bytes.NewReader(raw)))
+		putHTTPReq := httptest.NewRequest(http.MethodPut, "/rpc/files", bytes.NewReader(raw))
+		putHTTPReq.RemoteAddr = "127.0.0.1:1234"
+		a.Handler().ServeHTTP(rr, putHTTPReq)
 		return rr
 	}
 
@@ -592,7 +658,9 @@ define host {
 
 	// 7. Delete extra/h3.cfg on arb2 -> deleted from canonical store -> hand back to arb1 -> arb1 prunes extra/h3.cfg!
 	rec = httptest.NewRecorder()
-	arb2.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/rpc/files?path=extra/h3.cfg", nil))
+	delH3Req := httptest.NewRequest(http.MethodDelete, "/rpc/files?path=extra/h3.cfg", nil)
+	delH3Req.RemoteAddr = "127.0.0.1:1234"
+	arb2.Handler().ServeHTTP(rec, delH3Req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete extra/h3.cfg on arb2 failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -941,7 +1009,8 @@ func TestArbiter_PerSatelliteTrackingGzipRoleAndIsolatesFailure(t *testing.T) {
 		t.Fatalf("expected recv-1 synced on 6th push and silent on 7th, got %d", recvPushes.Load())
 	}
 
-	// Simulate cold restart of sched-1 (empty ConfigHash on ping) -> ONLY sched-1 re-pushed.
+	// Simulate cold restart of sched-1 (empty ConfigHash on ping) -> Arbiter detects restart,
+	// increments SchedulerEpoch, re-pushes sched-1 AND updates PeerDirectory epoch on recv-1.
 	schedMu.Lock()
 	schedHash = ""
 	schedMu.Unlock()
@@ -949,8 +1018,9 @@ func TestArbiter_PerSatelliteTrackingGzipRoleAndIsolatesFailure(t *testing.T) {
 	schedMu.Lock()
 	gotSchedPushes = schedPushes
 	schedMu.Unlock()
-	if gotSchedPushes != 2 || recvPushes.Load() != 6 {
-		t.Fatalf("expected only restarted sched-1 re-pushed (sched=2, recv=6), got sched=%d recv=%d", gotSchedPushes, recvPushes.Load())
+	if gotSchedPushes != 2 || recvPushes.Load() != 7 || arb.SchedulerEpoch() != 2 {
+		t.Fatalf("expected restart re-push with bumped epoch (sched=2, recv=7, epoch=2), got sched=%d recv=%d epoch=%d",
+			gotSchedPushes, recvPushes.Load(), arb.SchedulerEpoch())
 	}
 }
 
@@ -961,6 +1031,7 @@ func TestArbiter_MultiPrimaryFailoverAndOrderedDrain(t *testing.T) {
 	type pushEvent struct {
 		name           string
 		active         bool
+		drain          bool
 		leaderEpoch    int64
 		schedulerEpoch int64
 		at             time.Time
@@ -1011,6 +1082,7 @@ func TestArbiter_MultiPrimaryFailoverAndOrderedDrain(t *testing.T) {
 				events = append(events, pushEvent{
 					name:           name,
 					active:         req.Active,
+					drain:          req.Drain,
 					leaderEpoch:    req.LeaderEpoch,
 					schedulerEpoch: req.SchedulerEpoch,
 					at:             time.Now(),
@@ -1114,28 +1186,35 @@ func TestArbiter_MultiPrimaryFailoverAndOrderedDrain(t *testing.T) {
 	recorded := append([]pushEvent(nil), events...)
 	evMu.Unlock()
 
-	var demoteEv, promoteEv *pushEvent
+	var drainEv, finalizeDemoteEv, promoteEv *pushEvent
 	for i := range recorded {
 		ev := &recorded[i]
 		if ev.name == "sched-spare-2" && !ev.active {
-			demoteEv = ev
+			if ev.drain && drainEv == nil {
+				drainEv = ev
+			} else if !ev.drain {
+				finalizeDemoteEv = ev
+			}
 		}
 		if ev.name == "sched-2" && ev.active {
 			promoteEv = ev
 		}
 	}
-	if demoteEv == nil || promoteEv == nil {
-		t.Fatalf("expected both demote (sched-spare-2) and promote (sched-2) events, got %+v", recorded)
+	if drainEv == nil || finalizeDemoteEv == nil || promoteEv == nil {
+		t.Fatalf("expected Phase 1 drain, Phase 2 finalize demote, and promote events, got %+v", recorded)
 	}
-	if demoteEv.schedulerEpoch != 3 {
-		t.Fatalf("expected demote push to carry old SchedulerEpoch=3, got %d", demoteEv.schedulerEpoch)
+	if drainEv.schedulerEpoch != 3 {
+		t.Fatalf("expected Phase 1 drain push to carry old SchedulerEpoch=3, got %d", drainEv.schedulerEpoch)
+	}
+	if finalizeDemoteEv.schedulerEpoch != 4 {
+		t.Fatalf("expected Phase 2 finalize demote push to carry incremented SchedulerEpoch=4, got %d", finalizeDemoteEv.schedulerEpoch)
 	}
 	if promoteEv.schedulerEpoch != 4 {
 		t.Fatalf("expected promote push to carry incremented SchedulerEpoch=4, got %d", promoteEv.schedulerEpoch)
 	}
-	gap := promoteEv.at.Sub(demoteEv.at)
+	gap := promoteEv.at.Sub(drainEv.at)
 	if gap < drainDelay-10*time.Millisecond {
-		t.Fatalf("expected promote push to wait at least FailoverDrainDelay (%v) after demote push, got %v", drainDelay, gap)
+		t.Fatalf("expected promote push to wait at least FailoverDrainDelay (%v) after drain push, got %v", drainDelay, gap)
 	}
 
 	// 4. Context cancellation during FailoverDrainDelay aborts promotion cleanly without pushing Active=true.
@@ -1470,7 +1549,9 @@ define hostescalation {
 		_ = arb.DiscoveryRules()
 		_ = arb.ConfigSnapshot()
 		rr := httptest.NewRecorder()
-		arb.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/rpc/ping", nil))
+		pingRRReq := httptest.NewRequest(http.MethodGet, "/rpc/ping", nil)
+		pingRRReq.RemoteAddr = "127.0.0.1:1234"
+		arb.Handler().ServeHTTP(rr, pingRRReq)
 		if rr.Code != http.StatusOK {
 			t.Errorf("expected /rpc/ping 200 while d.mu held, got %d", rr.Code)
 		}

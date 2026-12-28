@@ -16,34 +16,60 @@ permissions:
 
 jobs:
   verify:
-    name: Verify (Go Tests, Frontend Build, Helm Lint)
+    name: Verify (Lint, Vulncheck, PG16 Tests, Frontend, Helm & Kubeconform)
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: shinken
+          POSTGRES_PASSWORD: shinken
+          POSTGRES_DB: shinken
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U shinken -d shinken"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.26'
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: Set up Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
 
-      - name: Check Go formatting, vet, and race tests
+      - name: Check Go formatting and vet
         run: |
           test -z "$(gofmt -s -l .)"
           go vet ./...
-          go test -race -count=1 ./...
+
+      - name: Lint (golangci-lint)
+        uses: golangci/golangci-lint-action@cc093231b8ee9ab1ca0dcfd8cd421bed99bc4d2d # v10
+        with:
+          version: v2.16.0
+
+      - name: Vulnerability scan (govulncheck)
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Run Go race tests (including PG16 integration)
+        env:
+          SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
+        run: go test -race -count=1 ./...
 
       - name: Lint, typecheck, test, and build Web UI
         working-directory: web
@@ -54,8 +80,36 @@ jobs:
           npm test
           npm run build
 
-      - name: Lint Helm chart (strict)
-        run: helm lint --strict deploy/helm/shinken-go
+      - name: Install kubeconform (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          KUBECONFORM_VERSION="v0.6.7"
+          KUBECONFORM_SHA256="95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73"
+          TARBALL="/tmp/kubeconform-linux-amd64.tar.gz"
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" -o "${TARBALL}"
+          echo "${KUBECONFORM_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xz -C /tmp -f "${TARBALL}" kubeconform
+          sudo install -m 0755 /tmp/kubeconform /usr/local/bin/kubeconform
+          kubeconform -v
+
+      - name: Lint, render & validate Helm chart (strict + kubeconform)
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm lint --strict deploy/helm/shinken-go
+          helm template shinken-rel deploy/helm/shinken-go \
+            --set security.strictSecrets=true \
+            --set security.rpcToken=release-verify-rpc-token-0123456789abcdef \
+            --set security.jwtSecret=release-verify-jwt-secret-0123456789abcdef \
+            --set security.adminPassword=release-verify-admin-pass \
+            --set postgresql.auth.password=release-verify-pg-pass \
+            --set ingress.enabled=true \
+            --set oidc.enabled=true \
+            --set oidc.clientSecret=release-verify-oidc-secret \
+            --set rpcTLS.enabled=true \
+            --set networkPolicy.enabled=true > /tmp/release-rendered.yaml
+          kubeconform -strict -summary /tmp/release-rendered.yaml
 
   images:
     name: Build, Scan & Push Multi-Arch Images (${{ matrix.component }})
@@ -79,7 +133,7 @@ jobs:
             image_suffix: '-web'
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve version & image repository
         id: ver
@@ -97,13 +151,13 @@ jobs:
           echo "repo_lower=${REPO_LOWER}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -111,7 +165,7 @@ jobs:
 
       - name: Extract image metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: |
             ghcr.io/${{ steps.ver.outputs.repo_lower }}${{ matrix.image_suffix }}
@@ -122,9 +176,56 @@ jobs:
             type=raw,value=${{ inputs.version }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.version != '' }}
             type=sha,prefix=sha-
 
+      - name: Build local image for pre-push Trivy gate
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: shinken-release-scan:${{ matrix.component }}
+          build-args: |
+            VERSION=${{ steps.ver.outputs.version }}
+          cache-from: type=gha,scope=${{ matrix.component }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+
+      - name: Trivy CRITICAL vulnerability gate (blocks push)
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        with:
+          image-ref: shinken-release-scan:${{ matrix.component }}
+          format: table
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Trivy vulnerability scan (SARIF report)
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        with:
+          image-ref: shinken-release-scan:${{ matrix.component }}
+          format: sarif
+          output: trivy-${{ matrix.component }}.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Upload Trivy SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        continue-on-error: true
+        with:
+          sarif_file: trivy-${{ matrix.component }}.sarif
+          category: trivy-${{ matrix.component }}
+
+      - name: Upload Trivy SARIF artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: trivy-sarif-${{ matrix.component }}-${{ steps.ver.outputs.version }}
+          path: trivy-${{ matrix.component }}.sarif
+          retention-days: 30
+
       - name: Build and push multi-arch image
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -139,44 +240,13 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.component }}
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}
 
-      - name: Trivy vulnerability scan (table report)
-        uses: aquasecurity/trivy-action@0.28.0
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+
+      - name: Sign pushed image digest with Cosign (keyless)
         env:
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          image-ref: ghcr.io/${{ steps.ver.outputs.repo_lower }}${{ matrix.image_suffix }}@${{ steps.build.outputs.digest }}
-          format: table
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '0'
-
-      - name: Trivy vulnerability scan (SARIF report)
-        uses: aquasecurity/trivy-action@0.28.0
-        env:
-          TRIVY_USERNAME: ${{ github.actor }}
-          TRIVY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          image-ref: ghcr.io/${{ steps.ver.outputs.repo_lower }}${{ matrix.image_suffix }}@${{ steps.build.outputs.digest }}
-          format: sarif
-          output: trivy-${{ matrix.component }}.sarif
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '0'
-
-      - name: Upload Trivy SARIF to GitHub Security
-        uses: github/codeql-action/upload-sarif@v3
-        continue-on-error: true
-        with:
-          sarif_file: trivy-${{ matrix.component }}.sarif
-          category: trivy-${{ matrix.component }}
-
-      - name: Upload Trivy SARIF artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: trivy-sarif-${{ matrix.component }}-${{ steps.ver.outputs.version }}
-          path: trivy-${{ matrix.component }}.sarif
-          retention-days: 30
+          IMAGE_REF: ghcr.io/${{ steps.ver.outputs.repo_lower }}${{ matrix.image_suffix }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE_REF}"
 
   binaries:
     name: Build Cross-Platform CLI Binaries
@@ -186,10 +256,10 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.26'
 
@@ -239,7 +309,7 @@ jobs:
           ls -la dist
 
       - name: Upload CLI binaries artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: shinken-cli-binaries-${{ steps.ver.outputs.tag }}
           path: dist/
@@ -250,14 +320,16 @@ jobs:
     needs: [verify, images, binaries]
     permissions:
       contents: write
+      packages: write
+      id-token: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Set up Helm
-        uses: azure/setup-helm@v4
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
 
       - name: Resolve release version
         id: ver
@@ -277,7 +349,7 @@ jobs:
           echo "repo_lower=${REPO_LOWER}" >> "${GITHUB_OUTPUT}"
 
       - name: Download cross-platform CLI binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: shinken-cli-binaries-${{ steps.ver.outputs.tag }}
           path: dist
@@ -307,8 +379,20 @@ jobs:
           cat dist/SHA256SUMS.txt
           ls -la dist
 
+      - name: Push OCI Helm chart to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHART_VERSION: ${{ steps.ver.outputs.chart_version }}
+          REPO_LOWER: ${{ steps.ver.outputs.repo_lower }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "${GH_TOKEN}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "dist/shinken-go-${CHART_VERSION}.tgz" "oci://ghcr.io/${REPO_LOWER}/charts"
+
       - name: Upload release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: shinken-go-release-bundle-${{ steps.ver.outputs.tag }}
           path: dist/

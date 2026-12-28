@@ -1,0 +1,702 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package scheduler
+
+import (
+	"container/heap"
+	"context"
+	"fmt"
+	"sort"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/bprule"
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/fsm"
+	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/timeperiod"
+	"github.com/cepalle/shinken-go/internal/trigger"
+)
+
+// ApplyConfig loads a RealmConfigSlice while preserving existing runtime state across reloads.
+// Serialized via configMu with monotonic LeaderEpoch/SchedulerEpoch fencing, 2-phase ordered drain,
+// and fail-closed multi-Broker retention hydration for cold starts, failovers, and rebalances.
+func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
+	d.configMu.Lock()
+	defer d.configMu.Unlock()
+
+	curLeader := d.leaderEpoch.Load()
+	curSched := d.schedulerEpoch.Load()
+	if req.LeaderEpoch < curLeader || req.SchedulerEpoch < curSched {
+		return fmt.Errorf("%w: received leader=%d scheduler=%d, current leader=%d scheduler=%d",
+			ErrStaleEpoch, req.LeaderEpoch, req.SchedulerEpoch, curLeader, curSched)
+	}
+
+	if req.LeaderEpoch > 0 {
+		d.watchdogArmed.Store(true)
+	}
+	d.touchArbiterContact()
+
+	// Demotion path (Phase 1 drain keeps GET /rpc/broks serving remaining buffered broks;
+	// Phase 2 clears draining and completes demotion).
+	if !req.Active {
+		d.mu.Lock()
+		if req.LeaderEpoch > curLeader {
+			d.leaderEpoch.Store(req.LeaderEpoch)
+		}
+		if req.SchedulerEpoch > curSched {
+			d.schedulerEpoch.Store(req.SchedulerEpoch)
+		}
+		if req.ConfigHash != "" {
+			d.configHash = req.ConfigHash
+			d.configHashVal.Store(req.ConfigHash)
+		}
+		d.draining.Store(req.Drain)
+		d.demoteLocked()
+		d.mu.Unlock()
+		return nil
+	}
+
+	// Inspect current ownership under d.mu to determine which hosts need retention hydration.
+	// Surviving active schedulers NEVER overwrite live state on already-owned hosts during peer failover.
+	d.mu.Lock()
+	wasActive := d.active
+	existingHostCount := len(d.hosts)
+	fullHydrate := !wasActive || existingHostCount == 0
+
+	var hostsToHydrate []string
+	newlyAcquiredHosts := make(map[string]bool)
+	var allSliceHosts []string
+	if req.Slice != nil {
+		allSliceHosts = make([]string, len(req.Slice.Hosts))
+		for i, h := range req.Slice.Hosts {
+			allSliceHosts[i] = h.Name
+		}
+		if fullHydrate {
+			hostsToHydrate = make([]string, len(req.Slice.Hosts))
+			for i, h := range req.Slice.Hosts {
+				hostsToHydrate[i] = h.Name
+				newlyAcquiredHosts[h.Name] = true
+			}
+		} else {
+			for _, h := range req.Slice.Hosts {
+				if _, existed := d.hosts[h.Name]; !existed {
+					hostsToHydrate = append(hostsToHydrate, h.Name)
+					newlyAcquiredHosts[h.Name] = true
+				}
+			}
+		}
+	}
+	d.mu.Unlock()
+
+	// Fetch retention OUTSIDE d.mu across ALL configured Brokers; FAIL CLOSED if all fail.
+	hydrated, err := d.fetchRetentionFromBrokers(req, fullHydrate, hostsToHydrate)
+	if err != nil {
+		return err
+	}
+
+	// Load pending durable notifications for owned/newly acquired hosts from Outbox.
+	var pendingOutbox []OutboxEntry
+	if req.Slice != nil && d.opts.Outbox != nil && (fullHydrate || len(hostsToHydrate) > 0) {
+		targetHosts := hostsToHydrate
+		if fullHydrate {
+			targetHosts = allSliceHosts
+		}
+		obCtx, cancel := context.WithTimeout(context.Background(), defaultOutboxOpTimeout)
+		var obErr error
+		if len(targetHosts) > 0 {
+			pendingOutbox, obErr = d.opts.Outbox.LoadPendingOutboxForHosts(obCtx, targetHosts, 1000)
+		} else {
+			pendingOutbox, obErr = d.opts.Outbox.LoadPendingOutbox(obCtx, d.opts.Name, 1000)
+		}
+		cancel()
+		if obErr != nil {
+			d.logger.Warn("load pending notification outbox failed", "err", obErr)
+		}
+	}
+
+	// Precompile triggers outside d.mu.
+	var compiledTrigs map[string]*trigger.CompiledTrigger
+	if req.Slice != nil {
+		compiledTrigs = make(map[string]*trigger.CompiledTrigger, len(req.Slice.Triggers))
+		for _, tr := range req.Slice.Triggers {
+			ct, err := trigger.Compile(tr)
+			if err != nil {
+				d.logger.Warn("ignoring invalid trigger", "trigger", tr.Name, "err", err)
+				continue
+			}
+			compiledTrigs[tr.Name] = ct
+		}
+	}
+
+	var commit brokCommit
+	d.mu.Lock()
+
+	if req.LeaderEpoch > curLeader {
+		d.leaderEpoch.Store(req.LeaderEpoch)
+	}
+	if req.SchedulerEpoch > curSched {
+		d.schedulerEpoch.Store(req.SchedulerEpoch)
+	}
+	d.draining.Store(false)
+	d.active = true
+	d.activeAtomic.Store(true)
+	d.touchArbiterContact()
+
+	if req.Slice == nil {
+		if req.ConfigHash != "" {
+			d.configHash = req.ConfigHash
+			d.configHashVal.Store(req.ConfigHash)
+		}
+		d.mu.Unlock()
+		return nil
+	}
+
+	slice := req.Slice
+	now := d.clk.Now()
+
+	var retainedHosts map[string]*domain.HostStatus
+	var retainedSvcs map[domain.ServiceKey]*domain.ServiceStatus
+	if hydrated != nil {
+		retainedHosts = make(map[string]*domain.HostStatus, len(hydrated.Hosts))
+		for i := range hydrated.Hosts {
+			h := hydrated.Hosts[i].Clone()
+			retainedHosts[h.Name] = h
+		}
+		retainedSvcs = make(map[domain.ServiceKey]*domain.ServiceStatus, len(hydrated.Services))
+		for i := range hydrated.Services {
+			s := hydrated.Services[i].Clone()
+			retainedSvcs[s.Key()] = s
+		}
+	}
+
+	d.configHash = req.ConfigHash
+	d.configHashVal.Store(req.ConfigHash)
+	d.userMacros = cloneStringMap(slice.UserMacros)
+	d.commands = make(map[string]domain.Command, len(slice.Commands))
+	for _, c := range slice.Commands {
+		d.commands[c.Name] = c
+	}
+	d.contacts = make(map[string]domain.Contact, len(slice.Contacts))
+	for _, c := range slice.Contacts {
+		d.contacts[c.Name] = c.Clone()
+	}
+	d.contactGrps = make(map[string]domain.ContactGroup, len(slice.ContactGroups))
+	d.contactGrpPtrs = make(map[string]*domain.ContactGroup, len(slice.ContactGroups))
+	for _, cg := range slice.ContactGroups {
+		cloned := cg.Clone()
+		d.contactGrps[cloned.Name] = cloned
+		cgCopy := cloned
+		d.contactGrpPtrs[cloned.Name] = &cgCopy
+	}
+	d.notificationWays = make(map[string]domain.NotificationWay, len(slice.NotificationWays))
+	for _, nw := range slice.NotificationWays {
+		d.notificationWays[nw.Name] = nw.Clone()
+	}
+	d.triggers = make(map[string]domain.Trigger, len(slice.Triggers))
+	for _, tr := range slice.Triggers {
+		d.triggers[tr.Name] = tr
+	}
+	d.compiledTriggers = compiledTrigs
+	d.periods = timeperiod.NewEvaluator(slice.TimePeriods)
+
+	d.hostDeps = make([]domain.HostDependency, len(slice.HostDependencies))
+	d.hostDepsByDep = make(map[string][]domain.HostDependency, len(slice.HostDependencies))
+	for i, dep := range slice.HostDependencies {
+		cp := dep.Clone()
+		d.hostDeps[i] = cp
+		d.hostDepsByDep[cp.DependentHostName] = append(d.hostDepsByDep[cp.DependentHostName], cp)
+	}
+	d.svcDeps = make([]domain.ServiceDependency, len(slice.ServiceDependencies))
+	d.svcDepsByDep = make(map[domain.ServiceKey][]domain.ServiceDependency, len(slice.ServiceDependencies))
+	for i, dep := range slice.ServiceDependencies {
+		cp := dep.Clone()
+		d.svcDeps[i] = cp
+		k := domain.ServiceKey{HostName: cp.DependentHostName, Description: cp.DependentServiceDescription}
+		d.svcDepsByDep[k] = append(d.svcDepsByDep[k], cp)
+	}
+
+	d.hostEscs = make(map[string][]domain.HostEscalation)
+	for _, he := range slice.HostEscalations {
+		d.hostEscs[he.HostName] = append(d.hostEscs[he.HostName], he.Clone())
+	}
+	d.svcEscs = make(map[domain.ServiceKey][]domain.ServiceEscalation)
+	for _, se := range slice.ServiceEscalations {
+		k := domain.ServiceKey{HostName: se.HostName, Description: se.ServiceDescription}
+		d.svcEscs[k] = append(d.svcEscs[k], se.Clone())
+	}
+
+	d.checkMods = make(map[string]domain.CheckModulation, len(slice.CheckModulations))
+	for _, m := range slice.CheckModulations {
+		d.checkMods[m.Name] = m
+	}
+	d.resultMods = make(map[string]domain.ResultModulation, len(slice.ResultModulations))
+	for _, m := range slice.ResultModulations {
+		d.resultMods[m.Name] = m.Clone()
+	}
+	d.biMods = make(map[string]domain.BusinessImpactModulation, len(slice.BIModulations))
+	for _, m := range slice.BIModulations {
+		d.biMods[m.Name] = m
+	}
+	d.macroMods = make(map[string]domain.MacroModulation, len(slice.MacroModulations))
+	for _, m := range slice.MacroModulations {
+		d.macroMods[m.Name] = m.Clone()
+	}
+
+	newHostCfg := make(map[string]domain.Host, len(slice.Hosts))
+	newHosts := make(map[string]*domain.HostStatus, len(slice.Hosts))
+	for _, rawH := range slice.Hosts {
+		h := rawH.Clone()
+		newHostCfg[h.Name] = h
+		if existing, ok := d.hosts[h.Name]; ok {
+			existing.Alias = h.Alias
+			existing.Address = h.Address
+			existing.Realm = h.Realm
+			existing.HostGroups = cloneStrings(h.HostGroups)
+			existing.Parents = cloneStrings(h.Parents)
+			existing.MaxAttempts = h.MaxCheckAttempts
+			existing.BusinessImpact = h.BusinessImpact
+			existing.CheckCommand = h.CheckCommand
+			existing.EventHandler = h.EventHandler
+			existing.EventHandlerEnabled = h.EventHandlerEnabled
+			existing.Notes = h.Notes
+			existing.NotesURL = h.NotesURL
+			existing.ActionURL = h.ActionURL
+			existing.IconImage = h.IconImage
+			existing.IconImageAlt = h.IconImageAlt
+			existing.Coords2D = h.Coords2D
+			existing.CustomVars = cloneStringMap(h.CustomVars)
+			existing.SchedulerName = d.opts.Name
+			existing.UpdatedAt = now
+			if fullHydrate {
+				if rh, okR := retainedHosts[h.Name]; okR {
+					applyRetainedHostFields(existing, rh)
+				}
+			}
+			newHosts[h.Name] = existing
+		} else {
+			st := &domain.HostStatus{
+				Name:                    h.Name,
+				Alias:                   h.Alias,
+				Address:                 h.Address,
+				Realm:                   h.Realm,
+				HostGroups:              cloneStrings(h.HostGroups),
+				Parents:                 cloneStrings(h.Parents),
+				State:                   domain.HostPending,
+				StateType:               domain.StateSoft,
+				LastHardState:           domain.HostPending,
+				MaxAttempts:             h.MaxCheckAttempts,
+				Output:                  "PENDING - waiting for initial check",
+				ActiveChecksEnabled:     h.ActiveChecksEnabled,
+				PassiveChecksEnabled:    h.PassiveChecksEnabled,
+				NotificationsEnabled:    h.NotificationsEnabled,
+				BusinessImpact:          h.BusinessImpact,
+				EffectiveBusinessImpact: h.BusinessImpact,
+				CheckCommand:            h.CheckCommand,
+				EventHandler:            h.EventHandler,
+				EventHandlerEnabled:     h.EventHandlerEnabled,
+				Notes:                   h.Notes,
+				NotesURL:                h.NotesURL,
+				ActionURL:               h.ActionURL,
+				IconImage:               h.IconImage,
+				IconImageAlt:            h.IconImageAlt,
+				Coords2D:                h.Coords2D,
+				SchedulerName:           d.opts.Name,
+				CustomVars:              cloneStringMap(h.CustomVars),
+				UpdatedAt:               now,
+			}
+			if rh, okR := retainedHosts[h.Name]; okR {
+				applyRetainedHostFields(st, rh)
+			}
+			newHosts[h.Name] = st
+		}
+	}
+
+	newSvcCfg := make(map[domain.ServiceKey]domain.Service, len(slice.Services))
+	newSvcs := make(map[domain.ServiceKey]*domain.ServiceStatus, len(slice.Services))
+	newBPs := make(map[domain.ServiceKey]bprule.Node)
+	for _, rawS := range slice.Services {
+		s := rawS.Clone()
+		k := s.Key()
+		newSvcCfg[k] = s
+		if s.BPRule != "" {
+			if ast, err := bprule.Parse(s.BPRule); err == nil {
+				newBPs[k] = ast
+			}
+		}
+		if existing, ok := d.svcs[k]; ok {
+			existing.DisplayName = s.DisplayName
+			existing.Realm = s.Realm
+			existing.ServiceGroups = cloneStrings(s.ServiceGroups)
+			existing.MaxAttempts = s.MaxCheckAttempts
+			existing.BusinessImpact = s.BusinessImpact
+			existing.BPRule = s.BPRule
+			existing.CheckCommand = s.CheckCommand
+			existing.EventHandler = s.EventHandler
+			existing.EventHandlerEnabled = s.EventHandlerEnabled
+			existing.Notes = s.Notes
+			existing.NotesURL = s.NotesURL
+			existing.ActionURL = s.ActionURL
+			existing.IconImage = s.IconImage
+			existing.IconImageAlt = s.IconImageAlt
+			existing.Coords2D = s.Coords2D
+			existing.CustomVars = cloneStringMap(s.CustomVars)
+			existing.SchedulerName = d.opts.Name
+			existing.UpdatedAt = now
+			if fullHydrate {
+				if rs, okR := retainedSvcs[k]; okR {
+					applyRetainedServiceFields(existing, rs)
+				}
+			}
+			newSvcs[k] = existing
+		} else {
+			st := &domain.ServiceStatus{
+				HostName:                s.HostName,
+				Description:             s.Description,
+				DisplayName:             s.DisplayName,
+				Realm:                   s.Realm,
+				ServiceGroups:           cloneStrings(s.ServiceGroups),
+				State:                   domain.ServicePending,
+				StateType:               domain.StateSoft,
+				LastHardState:           domain.ServicePending,
+				MaxAttempts:             s.MaxCheckAttempts,
+				Output:                  "PENDING - waiting for initial check",
+				ActiveChecksEnabled:     s.ActiveChecksEnabled,
+				PassiveChecksEnabled:    s.PassiveChecksEnabled,
+				NotificationsEnabled:    s.NotificationsEnabled,
+				BusinessImpact:          s.BusinessImpact,
+				EffectiveBusinessImpact: s.BusinessImpact,
+				BPRule:                  s.BPRule,
+				CheckCommand:            s.CheckCommand,
+				EventHandler:            s.EventHandler,
+				EventHandlerEnabled:     s.EventHandlerEnabled,
+				Notes:                   s.Notes,
+				NotesURL:                s.NotesURL,
+				ActionURL:               s.ActionURL,
+				IconImage:               s.IconImage,
+				IconImageAlt:            s.IconImageAlt,
+				Coords2D:                s.Coords2D,
+				SchedulerName:           d.opts.Name,
+				CustomVars:              cloneStringMap(s.CustomVars),
+				UpdatedAt:               now,
+			}
+			if rs, okR := retainedSvcs[k]; okR {
+				applyRetainedServiceFields(st, rs)
+			}
+			newSvcs[k] = st
+		}
+	}
+
+	if hydrated != nil {
+		if fullHydrate {
+			d.downtimes = make(map[string]domain.Downtime, len(hydrated.Downtimes))
+			d.acks = make(map[string]domain.Acknowledgement, len(hydrated.Acknowledgements))
+			d.comments = make(map[string]domain.Comment, len(hydrated.Comments))
+			d.contactDowntimes = make(map[string]domain.ContactDowntime, len(hydrated.ContactDowntimes))
+		} else {
+			for id, dt := range d.downtimes {
+				if _, ok := newHostCfg[dt.HostName]; !ok {
+					delete(d.downtimes, id)
+				}
+			}
+			for id, ack := range d.acks {
+				if _, ok := newHostCfg[ack.HostName]; !ok {
+					delete(d.acks, id)
+				}
+			}
+			for id, c := range d.comments {
+				if _, ok := newHostCfg[c.HostName]; !ok {
+					delete(d.comments, id)
+				}
+			}
+		}
+
+		hostDTDepth := make(map[string]int)
+		svcDTDepth := make(map[domain.ServiceKey]int)
+		for _, dt := range hydrated.Downtimes {
+			if dt.Cancelled {
+				continue
+			}
+			if _, ok := newHostCfg[dt.HostName]; !ok {
+				continue
+			}
+			if !fullHydrate && !newlyAcquiredHosts[dt.HostName] {
+				continue
+			}
+			d.downtimes[dt.ID] = dt
+			if dt.Active || (!now.Before(dt.StartTime) && now.Before(dt.EndTime)) {
+				if dt.ObjectType == domain.ObjectHost {
+					hostDTDepth[dt.HostName]++
+				} else {
+					svcDTDepth[domain.ServiceKey{HostName: dt.HostName, Description: dt.ServiceDesc}]++
+				}
+			}
+		}
+		for name, depth := range hostDTDepth {
+			if st, ok := newHosts[name]; ok && depth > st.DowntimeDepth {
+				st.DowntimeDepth = depth
+				st.InDowntime = true
+			}
+		}
+		for k, depth := range svcDTDepth {
+			if st, ok := newSvcs[k]; ok && depth > st.DowntimeDepth {
+				st.DowntimeDepth = depth
+				st.InDowntime = true
+			}
+		}
+		for _, ack := range hydrated.Acknowledgements {
+			if !ack.Active {
+				continue
+			}
+			if _, ok := newHostCfg[ack.HostName]; !ok {
+				continue
+			}
+			if !fullHydrate && !newlyAcquiredHosts[ack.HostName] {
+				continue
+			}
+			d.acks[ack.ID] = ack
+			if ack.ObjectType == domain.ObjectHost {
+				if st, ok := newHosts[ack.HostName]; ok {
+					st.Acknowledged = true
+				}
+			} else {
+				if st, ok := newSvcs[domain.ServiceKey{HostName: ack.HostName, Description: ack.ServiceDesc}]; ok {
+					st.Acknowledged = true
+				}
+			}
+		}
+		for _, c := range hydrated.Comments {
+			if _, ok := newHostCfg[c.HostName]; !ok {
+				continue
+			}
+			if !fullHydrate && !newlyAcquiredHosts[c.HostName] {
+				continue
+			}
+			d.comments[c.ID] = c
+		}
+		for _, cd := range hydrated.ContactDowntimes {
+			if cd.Cancelled {
+				continue
+			}
+			cd.Active = !now.Before(cd.StartTime) && now.Before(cd.EndTime)
+			d.contactDowntimes[cd.ID] = cd
+		}
+	}
+
+	d.hostCfg = newHostCfg
+	d.hosts = newHosts
+	d.svcCfg = newSvcCfg
+	d.svcs = newSvcs
+	d.bpASTs = newBPs
+
+	d.rebuildActiveDowntimeIndexLocked()
+	d.rebuildGraphLocked()
+	if hydrated != nil {
+		graph.Analyze(d.depGraph, d.hosts, d.svcs)
+	}
+
+	d.heap = nil
+	d.queuedKeys = make(map[string]*scheduledItem)
+	heap.Init(&d.heap)
+
+	idx := 0
+	total := len(slice.Hosts) + len(slice.Services)
+	spread := func(i int) time.Duration {
+		if total <= 1 {
+			return 0
+		}
+		return time.Duration(i) * defaultStartupSpread / time.Duration(total)
+	}
+	for _, h := range slice.Hosts {
+		st := d.hosts[h.Name]
+		if st.ActiveChecksEnabled && h.CheckCommand != "" {
+			due := now.Add(spread(idx))
+			idx++
+			d.scheduleItemLocked(domain.ObjectHost, h.Name, "", h.Realm, due, false)
+			st.NextCheck = &due
+		}
+	}
+	for _, s := range slice.Services {
+		if s.BPRule != "" {
+			continue
+		}
+		st := d.svcs[s.Key()]
+		if st.ActiveChecksEnabled && s.CheckCommand != "" {
+			due := now.Add(spread(idx))
+			idx++
+			d.scheduleItemLocked(domain.ObjectService, s.HostName, s.Description, s.Realm, due, false)
+			st.NextCheck = &due
+		}
+	}
+
+	if len(pendingOutbox) > 0 {
+		existingKeys := make(map[string]bool, d.actionCount+len(d.inflightAct))
+		for i := range d.actionCount {
+			qa := d.actionBuf[(d.actionHead+i)%len(d.actionBuf)]
+			if qa.idempotencyKey != "" {
+				existingKeys[qa.idempotencyKey] = true
+			}
+		}
+		for _, ia := range d.inflightAct {
+			if ia.item.idempotencyKey != "" {
+				existingKeys[ia.item.idempotencyKey] = true
+			}
+		}
+		for _, entry := range pendingOutbox {
+			if entry.IdempotencyKey != "" && existingKeys[entry.IdempotencyKey] {
+				continue
+			}
+			maxTries := entry.MaxAttempts
+			if maxTries <= 0 {
+				maxTries = d.opts.MaxNotificationAttempts
+			}
+			d.pushActionLocked(queuedAction{
+				req:            entry.Request,
+				idempotencyKey: entry.IdempotencyKey,
+				attempts:       entry.Attempts,
+				maxAttempts:    maxTries,
+				notBefore:      entry.NextAttemptAt,
+			})
+			if entry.IdempotencyKey != "" {
+				existingKeys[entry.IdempotencyKey] = true
+			}
+		}
+	}
+
+	d.statHostCount.Store(int64(len(d.hosts)))
+	d.statServiceCount.Store(int64(len(d.svcs)))
+	d.syncQueueStatsLocked()
+
+	pending := []pendingBrok{{
+		typ:     domain.BrokInitialSync,
+		ts:      now,
+		payload: d.buildInitialSyncPayloadLocked(),
+	}}
+	commit = d.beginBrokCommitLocked(pending)
+	d.mu.Unlock()
+
+	d.finishBrokCommit(commit)
+	return nil
+}
+
+func (d *Daemon) rebuildActiveDowntimeIndexLocked() {
+	d.activeHostDowntimes = make(map[string]int)
+	d.activeSvcDowntimes = make(map[domain.ServiceKey]int)
+	for name, h := range d.hosts {
+		if h.InDowntime || h.DowntimeDepth > 0 {
+			d.activeHostDowntimes[name] = h.DowntimeDepth
+		}
+	}
+	for k, s := range d.svcs {
+		if s.InDowntime || s.DowntimeDepth > 0 {
+			d.activeSvcDowntimes[k] = s.DowntimeDepth
+		}
+	}
+	for _, dt := range d.downtimes {
+		if dt.Cancelled {
+			continue
+		}
+		if dt.ObjectType == domain.ObjectHost {
+			if _, ok := d.activeHostDowntimes[dt.HostName]; !ok && dt.Active {
+				d.activeHostDowntimes[dt.HostName] = 1
+			}
+		} else {
+			k := domain.ServiceKey{HostName: dt.HostName, Description: dt.ServiceDesc}
+			if _, ok := d.activeSvcDowntimes[k]; !ok && dt.Active {
+				d.activeSvcDowntimes[k] = 1
+			}
+		}
+	}
+	d.hasActiveDowntime = len(d.activeHostDowntimes) > 0 || len(d.activeSvcDowntimes) > 0 || len(d.downtimes) > 0
+}
+
+func (d *Daemon) rebuildGraphLocked() {
+	hosts := make([]domain.Host, 0, len(d.hostCfg))
+	sortedHosts := make([]string, 0, len(d.hostCfg))
+	for name, h := range d.hostCfg {
+		hosts = append(hosts, h)
+		sortedHosts = append(sortedHosts, name)
+	}
+	sort.Strings(sortedHosts)
+	d.sortedHosts = sortedHosts
+
+	svcs := make([]domain.Service, 0, len(d.svcCfg))
+	hostServices := make(map[string][]string, len(d.hostCfg))
+	for _, s := range d.svcCfg {
+		svcs = append(svcs, s)
+		hostServices[s.HostName] = append(hostServices[s.HostName], s.Description)
+	}
+	for h := range hostServices {
+		sort.Strings(hostServices[h])
+	}
+	d.hostServices = hostServices
+
+	lookup := d.stateLookupLocked()
+	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(d.bpASTs))
+	bpCompiled := make(map[domain.ServiceKey]*bprule.CompiledRule, len(d.bpASTs))
+	bpByDep := make(map[bprule.NodeID][]domain.ServiceKey, len(d.bpASTs)*2)
+
+	for k, ast := range d.bpASTs {
+		compiled := bprule.Compile(ast, lookup)
+		bpCompiled[k] = compiled
+		bpDeps[k] = compiled.Dependencies
+		for _, dep := range compiled.Dependencies {
+			bpByDep[dep] = append(bpByDep[dep], k)
+		}
+	}
+	d.bpCompiled = bpCompiled
+	d.bpByDep = bpByDep
+	d.depGraph = graph.New(hosts, svcs, d.hostDeps, d.svcDeps, bpDeps)
+}
+
+type schedLookup struct {
+	hosts        map[string]*domain.HostStatus
+	svcs         map[domain.ServiceKey]*domain.ServiceStatus
+	sortedHosts  []string
+	hostServices map[string][]string
+}
+
+func (l schedLookup) Hosts() []string                   { return l.sortedHosts }
+func (l schedLookup) Services(hostName string) []string { return l.hostServices[hostName] }
+
+func (l schedLookup) HostState(hostName string) (domain.HostState, bool) {
+	h, ok := l.hosts[hostName]
+	if !ok {
+		return domain.HostPending, false
+	}
+	return h.State, true
+}
+
+func (l schedLookup) ServiceState(hostName, serviceDesc string) (domain.ServiceState, bool) {
+	s, ok := l.svcs[domain.ServiceKey{HostName: hostName, Description: serviceDesc}]
+	if !ok {
+		return domain.ServicePending, false
+	}
+	return s.State, true
+}
+
+func (d *Daemon) stateLookupLocked() bprule.StateLookup {
+	return schedLookup{
+		hosts:        d.hosts,
+		svcs:         d.svcs,
+		sortedHosts:  d.sortedHosts,
+		hostServices: d.hostServices,
+	}
+}
+
+func (d *Daemon) buildFSMEvalContextLocked(now time.Time, resultMods []domain.ResultModulation, biMods []domain.BusinessImpactModulation) fsm.EvalContext {
+	return fsm.EvalContext{
+		Now:                  now,
+		Periods:              d.periods,
+		SuppressImpactAlerts: d.opts.SuppressImpactAlerts,
+		ResultModulations:    resultMods,
+		BIModulations:        biMods,
+		ContactGroups:        d.contactGrpPtrs,
+		HostDependencies:     d.hostDeps,
+		ServiceDependencies:  d.svcDeps,
+		HostDepsByDependent:  d.hostDepsByDep,
+		SvcDepsByDependent:   d.svcDepsByDep,
+		HostStates:           d.hosts,
+		ServiceStates:        d.svcs,
+	}
+}

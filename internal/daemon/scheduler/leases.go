@@ -83,6 +83,7 @@ type queuedAction struct {
 	idempotencyKey string
 	attempts       int
 	maxAttempts    int
+	notBefore      time.Time
 }
 
 type inflightAction struct {
@@ -231,40 +232,21 @@ func (d *Daemon) pushActionLocked(act queuedAction) bool {
 	return true
 }
 
-func (d *Daemon) popActionsForRealmLocked(realm string, max int) []queuedAction {
+func (d *Daemon) popActionsForRealmLocked(realm string, max int, now time.Time) []queuedAction {
 	if d.actionCount == 0 || max <= 0 {
 		return nil
 	}
 	capBuf := len(d.actionBuf)
+	matchAnyRealm := strings.TrimSpace(realm) == "" || strings.EqualFold(strings.TrimSpace(realm), "All")
 
-	// Fast O(n) path when polling any realm ("", "All").
-	if strings.TrimSpace(realm) == "" || strings.EqualFold(strings.TrimSpace(realm), "All") {
-		n := max
-		if n > d.actionCount {
-			n = d.actionCount
-		}
-		out := make([]queuedAction, n)
-		for i := range n {
-			idx := (d.actionHead + i) % capBuf
-			out[i] = d.actionBuf[idx]
-			d.actionBuf[idx] = queuedAction{}
-		}
-		d.actionHead = (d.actionHead + n) % capBuf
-		d.actionCount -= n
-		if d.actionCount == 0 {
-			d.actionHead = 0
-		}
-		return out
-	}
-
-	// Realm-filtered pop preserving FIFO ordering of unmatched entries.
 	out := make([]queuedAction, 0, min(max, d.actionCount))
 	kept := make([]queuedAction, 0, d.actionCount)
 	for i := range d.actionCount {
 		idx := (d.actionHead + i) % capBuf
 		item := d.actionBuf[idx]
 		d.actionBuf[idx] = queuedAction{}
-		if len(out) < max && realmMatches(realm, item.req.Realm) {
+		ready := item.notBefore.IsZero() || !now.Before(item.notBefore)
+		if len(out) < max && ready && (matchAnyRealm || realmMatches(realm, item.req.Realm)) {
 			out = append(out, item)
 		} else {
 			kept = append(kept, item)
@@ -497,6 +479,7 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 	var (
 		pending   []pendingBrok
 		outboxOps []outboxOp
+		deferred  []deferredNotification
 		commit    brokCommit
 	)
 
@@ -531,18 +514,19 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 		if res.CheckTime.IsZero() {
 			res.CheckTime = now
 		}
-		if stateChanged := d.applyCheckResultLocked(res, checkMods, now, &pending, &outboxOps); stateChanged {
+		if stateChanged := d.applyCheckResultLocked(res, checkMods, now, &pending, &outboxOps, &deferred); stateChanged {
 			anyStateChanged = true
 			d.markDirtyBPsLocked(&dirtyBPs, res.ObjectType, res.HostName, res.ServiceDesc)
 		}
 		executed++
 	}
 	if len(dirtyBPs) > 0 {
-		d.evaluateDirtyBPRulesLocked(dirtyBPs, now, &pending, &outboxOps)
+		d.evaluateDirtyBPRulesLocked(dirtyBPs, now, &pending, &outboxOps, &deferred)
 	}
 	if anyStateChanged {
 		d.recomputeImpactGraphLocked(now, &pending)
 	}
+	d.flushDeferredNotificationsLocked(deferred, now, &outboxOps)
 	if executed > 0 {
 		d.statChecksExecuted.Add(executed)
 	}
@@ -570,7 +554,7 @@ func (d *Daemon) LeaseActionsForRealm(reactionnerName, realm string, max int) []
 		max = 16
 	}
 	now := d.clk.Now()
-	items := d.popActionsForRealmLocked(realm, max)
+	items := d.popActionsForRealmLocked(realm, max, now)
 	if len(items) == 0 {
 		d.syncQueueStatsLocked()
 		return nil
@@ -610,7 +594,9 @@ func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
 	var sent int64
 
 	for _, r := range results {
+		var matchedAct *inflightAction
 		if act, ok := d.inflightAct[r.RequestID]; ok {
+			matchedAct = act
 			delete(d.inflightAct, r.RequestID)
 			if act.heapIdx >= 0 {
 				heap.Remove(&d.inflightActHeap, act.heapIdx)
@@ -634,25 +620,56 @@ func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
 		}
 		pending = append(pending, pendingBrok{typ: domain.BrokNotification, ts: now, payload: entry})
 
-		if d.opts.Outbox != nil && r.RequestID != "" {
-			if r.Success {
+		if r.Success {
+			if d.opts.Outbox != nil && r.RequestID != "" {
 				outboxOps = append(outboxOps, outboxOp{
 					kind: outboxDelivered,
 					id:   r.RequestID,
 				})
-			} else {
-				errMsg := r.Error
-				if errMsg == "" {
-					errMsg = r.Output
-				}
-				outboxOps = append(outboxOps, outboxOp{
-					kind:        outboxRetry,
-					id:          r.RequestID,
-					lastErr:     errMsg,
-					nextAttempt: now,
-					deadLetter:  true,
-				})
 			}
+			continue
+		}
+
+		attempts := 1
+		maxTries := d.opts.MaxNotificationAttempts
+		if maxTries <= 0 {
+			maxTries = defaultMaxNotificationTries
+		}
+		if matchedAct != nil {
+			attempts = matchedAct.item.attempts + 1
+			if matchedAct.item.maxAttempts > 0 {
+				maxTries = matchedAct.item.maxAttempts
+			}
+		}
+		deadLetter := attempts >= maxTries
+		var nextAttempt time.Time
+		if deadLetter {
+			d.statDeadLetterActions.Add(1)
+			d.statErrors.Add(1)
+			nextAttempt = now
+		} else {
+			backoff := min(time.Duration(1<<min(attempts, 6))*time.Second, 60*time.Second)
+			nextAttempt = now.Add(backoff)
+			if matchedAct != nil {
+				retryItem := matchedAct.item
+				retryItem.attempts = attempts
+				retryItem.maxAttempts = maxTries
+				retryItem.notBefore = nextAttempt
+				d.pushActionLocked(retryItem)
+			}
+		}
+		if d.opts.Outbox != nil && r.RequestID != "" {
+			errMsg := r.Error
+			if errMsg == "" {
+				errMsg = r.Output
+			}
+			outboxOps = append(outboxOps, outboxOp{
+				kind:        outboxRetry,
+				id:          r.RequestID,
+				lastErr:     errMsg,
+				nextAttempt: nextAttempt,
+				deadLetter:  deadLetter,
+			})
 		}
 	}
 	if sent > 0 {

@@ -1,3 +1,4 @@
+{{- include "shinken-go.validateReplicas" . -}}
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 apiVersion: v1
@@ -25,6 +26,8 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
 spec:
+  strategy:
+    type: Recreate
   replicas: {{ .Values.scheduler.primary.replicas }}
   selector:
     matchLabels:
@@ -68,6 +71,9 @@ spec:
               containerPort: {{ .Values.scheduler.primary.port }}
               protocol: TCP
           env:
+            {{- if .Values.scheduler.database.enabled }}
+            {{- include "shinken-go.databaseEnv" . | nindent 12 }}
+            {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
@@ -117,6 +123,8 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 4 }}
 spec:
+  strategy:
+    type: Recreate
   replicas: {{ .Values.scheduler.spare.replicas }}
   selector:
     matchLabels:
@@ -160,6 +168,9 @@ spec:
               containerPort: {{ .Values.scheduler.spare.port }}
               protocol: TCP
           env:
+            {{- if .Values.scheduler.database.enabled }}
+            {{- include "shinken-go.databaseEnv" . | nindent 12 }}
+            {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:

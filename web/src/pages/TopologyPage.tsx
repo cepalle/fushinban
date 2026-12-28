@@ -28,7 +28,7 @@ export const TopologyPage: React.FC = () => {
     maxNodes: 250,
   });
   const debouncedRoot = useDebouncedValue(graphFilter.root.trim(), 250);
-  const refetchInterval = useFallbackRefetchInterval(15_000);
+  const refetchInterval = useFallbackRefetchInterval(15_000, 30_000);
 
   const topoQuery = useQuery({
     queryKey: ['topology'],

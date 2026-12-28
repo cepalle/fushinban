@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -48,7 +49,11 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 		return fmt.Errorf("acquire advisory lock: %w", err)
 	}
 	defer func() {
-		_, _ = conn.Exec(context.Background(), "SELECT pg_advisory_unlock($1)", migrationAdvisoryLockID) //nolint:errcheck // best-effort advisory unlock before releasing connection
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", migrationAdvisoryLockID); err != nil {
+			_ = conn.Conn().Close(unlockCtx)
+		}
 	}()
 
 	if _, err := conn.Exec(ctx, `
@@ -142,7 +147,11 @@ func execNoTxMigration(ctx context.Context, conn *pgxpool.Conn, version, checksu
 		return fmt.Errorf("set lock_timeout for migration %s: %w", version, err)
 	}
 	defer func() {
-		_, _ = conn.Exec(context.Background(), "RESET lock_timeout") //nolint:errcheck // best-effort session reset before releasing connection
+		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(resetCtx, "RESET lock_timeout"); err != nil {
+			_ = conn.Conn().Close(resetCtx)
+		}
 	}()
 
 	stmts := splitSQLStatements(sqlText)
@@ -175,18 +184,20 @@ func hasNoTransactionMarker(sqlText string) bool {
 }
 
 // splitSQLStatements splits a PostgreSQL script into individual top-level statements
-// while respecting single/double quotes, line/block comments, and $tag$ dollar quoting.
-// Needed for -- shinken:no-transaction scripts (e.g. CREATE INDEX CONCURRENTLY) because
-// PostgreSQL wraps multi-statement simple-protocol strings in an implicit transaction block.
+// while respecting single/double quotes, E'...' C-style escape strings, line/block
+// comments, and $tag$ dollar quoting. Needed for -- shinken:no-transaction scripts
+// (e.g. CREATE INDEX CONCURRENTLY) because PostgreSQL wraps multi-statement
+// simple-protocol strings in an implicit transaction block.
 func splitSQLStatements(src string) []string {
 	var (
-		stmts      []string
-		buf        strings.Builder
-		inSingle   bool
-		inDouble   bool
-		inLineCmt  bool
-		blockDepth int
-		dollarTag  string
+		stmts          []string
+		buf            strings.Builder
+		inSingle       bool
+		inEscapeSingle bool
+		inDouble       bool
+		inLineCmt      bool
+		blockDepth     int
+		dollarTag      string
 	)
 	flush := func() {
 		s := strings.TrimSpace(buf.String())
@@ -232,6 +243,23 @@ func splitSQLStatements(src string) []string {
 			buf.WriteByte(c)
 			continue
 		}
+		if inEscapeSingle {
+			buf.WriteByte(c)
+			if c == '\\' && i+1 < n {
+				buf.WriteByte(src[i+1])
+				i++
+				continue
+			}
+			if c == '\'' {
+				if i+1 < n && src[i+1] == '\'' {
+					buf.WriteByte(src[i+1])
+					i++
+				} else {
+					inEscapeSingle = false
+				}
+			}
+			continue
+		}
 		if inSingle {
 			buf.WriteByte(c)
 			if c == '\'' {
@@ -269,6 +297,13 @@ func splitSQLStatements(src string) []string {
 			i++
 			continue
 		}
+		if (c == 'e' || c == 'E') && i+1 < n && src[i+1] == '\'' && (i == 0 || !isSQLIdentCont(src[i-1])) {
+			inEscapeSingle = true
+			buf.WriteByte(c)
+			buf.WriteByte('\'')
+			i++
+			continue
+		}
 		if c == '\'' {
 			inSingle = true
 			buf.WriteByte(c)
@@ -297,6 +332,10 @@ func splitSQLStatements(src string) []string {
 	return stmts
 }
 
+func isSQLIdentCont(ch byte) bool {
+	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '$'
+}
+
 func matchDollarTag(s string) (string, bool) {
 	if len(s) < 2 || s[0] != '$' {
 		return "", false
@@ -314,11 +353,44 @@ func matchDollarTag(s string) (string, bool) {
 }
 
 func isCommentsOnly(s string) bool {
-	for _, line := range strings.Split(s, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && !strings.HasPrefix(trimmed, "--") {
-			return false
+	n := len(s)
+	inLine := false
+	blockDepth := 0
+	for i := 0; i < n; i++ {
+		c := s[i]
+		if inLine {
+			if c == '\n' {
+				inLine = false
+			}
+			continue
 		}
+		if blockDepth > 0 {
+			if c == '/' && i+1 < n && s[i+1] == '*' {
+				blockDepth++
+				i++
+				continue
+			}
+			if c == '*' && i+1 < n && s[i+1] == '/' {
+				blockDepth--
+				i++
+				continue
+			}
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			continue
+		}
+		if c == '-' && i+1 < n && s[i+1] == '-' {
+			inLine = true
+			i++
+			continue
+		}
+		if c == '/' && i+1 < n && s[i+1] == '*' {
+			blockDepth = 1
+			i++
+			continue
+		}
+		return false
 	}
 	return true
 }

@@ -21,11 +21,14 @@ import (
 	"math"
 	"math/big"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -39,6 +42,7 @@ const (
 	defaultOIDCStateTTL     = 10 * time.Minute
 	defaultOIDCDiscoveryTTL = 15 * time.Minute
 	defaultOIDCJWKSTTL      = 15 * time.Minute
+	minForcedJWKSRefresh    = 10 * time.Second
 	defaultOIDCMaxStates    = 4096
 	maxOIDCCallbackBody     = 64 << 10
 	oidcPasswordPlaceholder = "!oidc-managed"
@@ -85,6 +89,8 @@ type OIDCConfig struct {
 	AllowHS256           bool           // Opt-in for HS256 ID tokens; default false (RS256/ES256 only).
 	AllowInsecureHTTP    bool           // Opt-in for http:// OIDC endpoints in dev/tests; default false (https:// required).
 	AllowInsecureCookies bool           // Opt-in to omit Secure flag on cookies for plain HTTP dev; default false.
+	AllowFormPost        bool           // Opt-in to use SameSite=None; Secure for cross-site form_post callbacks.
+	AllowedCIDRs         []netip.Prefix // Optional allowlist permitting on-prem RFC1918/custom IdPs under netguard.
 	HTTPClient           *http.Client   // Optional HTTP client override for tests; defaults to netguard.NewHTTPClient.
 	StateStore           OIDCStateStore // Optional HA state store; defaults to store.(OIDCStateStore) or in-memory map.
 }
@@ -108,6 +114,8 @@ func (c OIDCConfig) normalized() OIDCConfig {
 		AllowHS256:           c.AllowHS256,
 		AllowInsecureHTTP:    c.AllowInsecureHTTP,
 		AllowInsecureCookies: c.AllowInsecureCookies,
+		AllowFormPost:        c.AllowFormPost,
+		AllowedCIDRs:         append([]netip.Prefix(nil), c.AllowedCIDRs...),
 		HTTPClient:           c.HTTPClient,
 		StateStore:           c.StateStore,
 	}
@@ -144,6 +152,10 @@ func OIDCConfigFromEnv() OIDCConfig {
 		}
 		return out
 	}
+	allowedCIDRs, err := netguard.ParseCIDRs(os.Getenv("SHINKEN_OIDC_ALLOWED_CIDRS"))
+	if err != nil {
+		slog.Warn("invalid SHINKEN_OIDC_ALLOWED_CIDRS ignored", "err", err)
+	}
 	return OIDCConfig{
 		IssuerURL:      strings.TrimSpace(os.Getenv("SHINKEN_OIDC_ISSUER_URL")),
 		ClientID:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_ID")),
@@ -154,6 +166,7 @@ func OIDCConfigFromEnv() OIDCConfig {
 		OperatorGroups: splitCSV(os.Getenv("SHINKEN_OIDC_OPERATOR_GROUPS")),
 		DefaultRole:    strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DEFAULT_ROLE")),
 		DisplayName:    strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DISPLAY_NAME")),
+		AllowedCIDRs:   allowedCIDRs,
 	}.normalized()
 }
 
@@ -262,12 +275,15 @@ type OIDCProvider struct {
 	stateTTL     time.Duration
 	nowFn        func() time.Time
 
-	cacheMu      sync.RWMutex
-	discovery    *oidcDiscoveryDoc
-	discoveryExp time.Time
-	jwks         *oidcJWKS
-	jwksURI      string
-	jwksExp      time.Time
+	cacheMu       sync.RWMutex
+	discovery     *oidcDiscoveryDoc
+	discoveryExp  time.Time
+	jwks          *oidcJWKS
+	jwksURI       string
+	jwksExp       time.Time
+	lastJWKSFetch time.Time
+	discoverySF   singleflight.Group
+	jwksSF        singleflight.Group
 
 	stateMu sync.Mutex
 	states  map[string]oidcAuthState
@@ -287,6 +303,7 @@ func NewOIDCProvider(cfg OIDCConfig, st store.AuthStore, auth *AuthManager, logg
 	if client == nil {
 		policy := netguard.DefaultStrictPolicy()
 		policy.RequireHTTPS = !norm.AllowInsecureHTTP
+		policy.AllowedCIDRs = append([]netip.Prefix(nil), norm.AllowedCIDRs...)
 		client = netguard.NewHTTPClient(policy, 10*time.Second, false)
 	}
 	stateSt := norm.StateStore
@@ -413,6 +430,12 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sameSite := http.SameSiteLaxMode
+	secureCookie := !p.cfg.AllowInsecureCookies
+	if p.cfg.AllowFormPost {
+		sameSite = http.SameSiteNoneMode
+		secureCookie = true
+	}
 	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies
 	http.SetCookie(w, &http.Cookie{
 		Name:     OIDCStateCookieName,
@@ -421,8 +444,8 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(p.stateTTL.Seconds()),
 		Expires:  p.nowFn().Add(p.stateTTL),
 		HttpOnly: true,
-		Secure:   !p.cfg.AllowInsecureCookies,
-		SameSite: http.SameSiteLaxMode,
+		Secure:   secureCookie,
+		SameSite: sameSite,
 	})
 
 	q := authURL.Query()
@@ -453,6 +476,12 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Always clear the single-use OIDC state binding cookie on callback.
+	clearSameSite := http.SameSiteLaxMode
+	clearSecure := !p.cfg.AllowInsecureCookies
+	if p.cfg.AllowFormPost {
+		clearSameSite = http.SameSiteNoneMode
+		clearSecure = true
+	}
 	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies
 	http.SetCookie(w, &http.Cookie{
 		Name:     OIDCStateCookieName,
@@ -461,8 +490,8 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   -1,
 		Expires:  time.Unix(0, 0).UTC(),
 		HttpOnly: true,
-		Secure:   !p.cfg.AllowInsecureCookies,
-		SameSite: http.SameSiteLaxMode,
+		Secure:   clearSecure,
+		SameSite: clearSameSite,
 	})
 
 	params := r.URL.Query()
@@ -548,9 +577,9 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	user, err := p.provisionOrUpdateUser(r.Context(), claims.Iss, claims.Sub, username, displayName, role)
 	if err != nil {
-		if errors.Is(err, errOIDCAccountConflict) {
-			p.logger.Warn("oidc account takeover attempt blocked", "request_id", RequestIDFromContext(r.Context()), "username", username, "sub", claims.Sub)
-			writeProblemReq(w, r, http.StatusConflict, "oidc_account_conflict", "cannot link OIDC login to existing local password account")
+		if errors.Is(err, errOIDCAccountConflict) || isConflictErr(err) {
+			p.logger.Warn("oidc account conflict blocked", "request_id", RequestIDFromContext(r.Context()), "username", username, "sub", claims.Sub)
+			writeProblemReq(w, r, http.StatusConflict, "oidc_account_conflict", "cannot link OIDC login to conflicting account")
 			return
 		}
 		p.logger.Error("oidc user provisioning failed", "request_id", RequestIDFromContext(r.Context()), "username", username, "err", err)
@@ -560,9 +589,13 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	var tokenVer int64
 	if tvr, ok := p.store.(TokenVersionReader); ok {
-		if v, vErr := tvr.GetUserTokenVersion(r.Context(), user.ID); vErr == nil {
-			tokenVer = v
+		v, vErr := tvr.GetUserTokenVersion(r.Context(), user.ID)
+		if vErr != nil {
+			p.logger.Error("oidc token version lookup failed", "request_id", RequestIDFromContext(r.Context()), "user_id", user.ID, "err", vErr)
+			writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to read user session state")
+			return
 		}
+		tokenVer = v
 	}
 	sessionToken, exp, err := p.auth.IssueTokenWithVersion(user, tokenVer)
 	if err != nil {
@@ -685,48 +718,67 @@ func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, err
 	}
 	p.cacheMu.RUnlock()
 
-	discoveryURL := strings.TrimRight(p.cfg.IssuerURL, "/") + "/.well-known/openid-configuration"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, discoveryURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("build discovery request: %w", err)
-	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch discovery: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("discovery returned HTTP %d", resp.StatusCode)
-	}
-
-	var doc oidcDiscoveryDoc
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
-		return nil, fmt.Errorf("decode discovery document: %w", err)
-	}
-	if doc.Issuer == "" || doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" {
-		return nil, errors.New("discovery document missing required endpoints")
-	}
-	if _, err := p.validateEndpointURL(doc.AuthorizationEndpoint, "authorization_endpoint"); err != nil {
-		return nil, err
-	}
-	if _, err := p.validateEndpointURL(doc.TokenEndpoint, "token_endpoint"); err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(doc.JWKSURI) != "" {
-		if _, err := p.validateEndpointURL(doc.JWKSURI, "jwks_uri"); err != nil {
-			return nil, err
+	v, err, _ := p.discoverySF.Do("discovery", func() (any, error) {
+		nowInner := p.nowFn()
+		p.cacheMu.RLock()
+		if p.discovery != nil && nowInner.Before(p.discoveryExp) {
+			doc := *p.discovery
+			p.cacheMu.RUnlock()
+			return &doc, nil
 		}
+		p.cacheMu.RUnlock()
+
+		discoveryURL := strings.TrimRight(p.cfg.IssuerURL, "/") + "/.well-known/openid-configuration"
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, discoveryURL, nil)
+		if reqErr != nil {
+			return nil, fmt.Errorf("build discovery request: %w", reqErr)
+		}
+		req.Header.Set("Accept", "application/json")
+
+		resp, doErr := p.httpClient.Do(req)
+		if doErr != nil {
+			return nil, fmt.Errorf("fetch discovery: %w", doErr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("discovery returned HTTP %d", resp.StatusCode)
+		}
+
+		var doc oidcDiscoveryDoc
+		if decErr := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); decErr != nil {
+			return nil, fmt.Errorf("decode discovery document: %w", decErr)
+		}
+		if doc.Issuer == "" || doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" {
+			return nil, errors.New("discovery document missing required endpoints")
+		}
+		if strings.TrimRight(strings.TrimSpace(doc.Issuer), "/") != p.cfg.IssuerURL {
+			return nil, fmt.Errorf("discovery issuer %q does not match configured issuer %q", doc.Issuer, p.cfg.IssuerURL)
+		}
+		if _, vErr := p.validateEndpointURL(doc.AuthorizationEndpoint, "authorization_endpoint"); vErr != nil {
+			return nil, vErr
+		}
+		if _, vErr := p.validateEndpointURL(doc.TokenEndpoint, "token_endpoint"); vErr != nil {
+			return nil, vErr
+		}
+		if strings.TrimSpace(doc.JWKSURI) != "" {
+			if _, vErr := p.validateEndpointURL(doc.JWKSURI, "jwks_uri"); vErr != nil {
+				return nil, vErr
+			}
+		}
+
+		p.cacheMu.Lock()
+		p.discovery = &doc
+		p.discoveryExp = nowInner.Add(p.discoveryTTL)
+		p.cacheMu.Unlock()
+
+		cp := doc
+		return &cp, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-
-	p.cacheMu.Lock()
-	p.discovery = &doc
-	p.discoveryExp = now.Add(p.discoveryTTL)
-	p.cacheMu.Unlock()
-
-	cp := doc
+	cp := *v.(*oidcDiscoveryDoc)
 	return &cp, nil
 }
 
@@ -738,44 +790,63 @@ func (p *OIDCProvider) getJWKS(ctx context.Context, jwksURI string, forceRefresh
 		return nil, err
 	}
 	now := p.nowFn()
-	if !forceRefresh {
-		p.cacheMu.RLock()
-		if p.jwks != nil && p.jwksURI == jwksURI && now.Before(p.jwksExp) {
+	p.cacheMu.RLock()
+	if p.jwks != nil && p.jwksURI == jwksURI {
+		if (!forceRefresh && now.Before(p.jwksExp)) || (forceRefresh && !p.lastJWKSFetch.IsZero() && now.Sub(p.lastJWKSFetch) < minForcedJWKSRefresh) {
 			keysCopy := append([]oidcJWK(nil), p.jwks.Keys...)
 			p.cacheMu.RUnlock()
 			return &oidcJWKS{Keys: keysCopy}, nil
 		}
+	}
+	p.cacheMu.RUnlock()
+
+	v, err, _ := p.jwksSF.Do(jwksURI, func() (any, error) {
+		nowInner := p.nowFn()
+		p.cacheMu.RLock()
+		if p.jwks != nil && p.jwksURI == jwksURI {
+			if (!forceRefresh && nowInner.Before(p.jwksExp)) || (forceRefresh && !p.lastJWKSFetch.IsZero() && nowInner.Sub(p.lastJWKSFetch) < minForcedJWKSRefresh) {
+				keysCopy := append([]oidcJWK(nil), p.jwks.Keys...)
+				p.cacheMu.RUnlock()
+				return &oidcJWKS{Keys: keysCopy}, nil
+			}
+		}
 		p.cacheMu.RUnlock()
-	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
+		if reqErr != nil {
+			return nil, fmt.Errorf("build jwks request: %w", reqErr)
+		}
+		req.Header.Set("Accept", "application/json")
+
+		resp, doErr := p.httpClient.Do(req)
+		if doErr != nil {
+			return nil, fmt.Errorf("fetch jwks: %w", doErr)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("jwks endpoint returned HTTP %d", resp.StatusCode)
+		}
+
+		var jwks oidcJWKS
+		if decErr := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&jwks); decErr != nil {
+			return nil, fmt.Errorf("decode jwks: %w", decErr)
+		}
+
+		p.cacheMu.Lock()
+		p.jwks = &oidcJWKS{Keys: append([]oidcJWK(nil), jwks.Keys...)}
+		p.jwksURI = jwksURI
+		p.jwksExp = nowInner.Add(p.jwksTTL)
+		p.lastJWKSFetch = nowInner
+		p.cacheMu.Unlock()
+
+		return &oidcJWKS{Keys: append([]oidcJWK(nil), jwks.Keys...)}, nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("build jwks request: %w", err)
+		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("fetch jwks: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("jwks endpoint returned HTTP %d", resp.StatusCode)
-	}
-
-	var jwks oidcJWKS
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&jwks); err != nil {
-		return nil, fmt.Errorf("decode jwks: %w", err)
-	}
-
-	p.cacheMu.Lock()
-	p.jwks = &oidcJWKS{Keys: append([]oidcJWK(nil), jwks.Keys...)}
-	p.jwksURI = jwksURI
-	p.jwksExp = now.Add(p.jwksTTL)
-	p.cacheMu.Unlock()
-
-	return &jwks, nil
+	res := v.(*oidcJWKS)
+	return &oidcJWKS{Keys: append([]oidcJWK(nil), res.Keys...)}, nil
 }
 
 func (p *OIDCProvider) exchangeCode(ctx context.Context, tokenEndpoint, code, codeVerifier string) (*oidcTokenResponse, error) {
@@ -943,10 +1014,13 @@ func (p *OIDCProvider) verifyJWKS(ctx context.Context, jwksURI, kty, kid, signin
 func (p *OIDCProvider) validateClaims(claims *oidcIDTokenClaims, doc *oidcDiscoveryDoc, expectedNonce string) error {
 	nowUnix := p.nowFn().Unix()
 
+	if strings.TrimSpace(claims.Sub) == "" {
+		return errors.New("token missing subject claim")
+	}
 	iss := strings.TrimRight(strings.TrimSpace(claims.Iss), "/")
 	expectedDocIss := strings.TrimRight(strings.TrimSpace(doc.Issuer), "/")
 	expectedCfgIss := strings.TrimRight(strings.TrimSpace(p.cfg.IssuerURL), "/")
-	if iss == "" || (iss != expectedDocIss && iss != expectedCfgIss) {
+	if iss == "" || iss != expectedCfgIss || iss != expectedDocIss {
 		return fmt.Errorf("unexpected issuer %q", claims.Iss)
 	}
 
@@ -971,7 +1045,7 @@ func (p *OIDCProvider) validateClaims(claims *oidcIDTokenClaims, doc *oidcDiscov
 	if claims.Exp <= 0 || nowUnix >= claims.Exp {
 		return errors.New("token expired")
 	}
-	if claims.Nbf > 0 && nowUnix < claims.Nbf {
+	if claims.Nbf > 0 && nowUnix+jwtClockSkewSeconds < claims.Nbf {
 		return errors.New("token not yet valid")
 	}
 	if expectedNonce != "" {

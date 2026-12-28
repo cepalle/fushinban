@@ -96,6 +96,13 @@ func resolvePtr(template string, ctx *Context, allowArgs bool) string {
 		dollar := i + rel
 		sb.WriteString(template[i:dollar])
 
+		// Nagios/Shinken literal dollar escape: $$ -> $ without expanding following macro tokens.
+		if dollar+1 < n && template[dollar+1] == '$' {
+			sb.WriteByte('$')
+			i = dollar + 2
+			continue
+		}
+
 		// Scan candidate macro name $[A-Za-z0-9_]+$
 		j := dollar + 1
 		for j < n && isMacroByte(template[j]) {

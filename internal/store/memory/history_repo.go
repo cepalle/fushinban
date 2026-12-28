@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package memory
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+type timeIDCursor struct {
+	OccurredAt time.Time `json:"t"`
+	ID         int64     `json:"i"`
+}
+
+func encodeTimeIDCursor(ts time.Time, id int64) string {
+	b, err := json.Marshal(timeIDCursor{OccurredAt: ts.UTC(), ID: id})
+	if err != nil {
+		return ""
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func decodeTimeIDCursor(raw string) (timeIDCursor, error) {
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return timeIDCursor{}, store.ErrValidation
+	}
+	var c timeIDCursor
+	if err := json.Unmarshal(b, &c); err != nil || c.OccurredAt.IsZero() {
+		return timeIDCursor{}, store.ErrValidation
+	}
+	return c, nil
+}
+
+func beforeTimeID(ts time.Time, id int64, cur timeIDCursor) bool {
+	if ts.Before(cur.OccurredAt) {
+		return true
+	}
+	return ts.Equal(cur.OccurredAt) && id < cur.ID
+}
+
+func (s *Store) appendStateHistoryLocked(entry domain.StateHistoryEntry, idemp *brokIdempKey) {
+	if idemp != nil {
+		if _, exists := s.historyIdemp[*idemp]; exists {
+			return
+		}
+		s.historyIdemp[*idemp] = struct{}{}
+	}
+	s.nextID++
+	entry.ID = s.nextID
+	if entry.OccurredAt.IsZero() {
+		entry.OccurredAt = time.Now().UTC()
+	}
+	s.history = append(s.history, entry)
+}
+
+func (s *Store) AppendStateHistory(_ context.Context, entry domain.StateHistoryEntry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.appendStateHistoryLocked(entry, nil)
+	return nil
+}
+
+func (s *Store) filterHistoryLocked(f store.HistoryFilter) []domain.StateHistoryEntry {
+	q := strings.ToLower(f.Query)
+	var matched []domain.StateHistoryEntry
+	for _, e := range s.history {
+		if f.HostName != "" && e.HostName != f.HostName {
+			continue
+		}
+		if f.ServiceDesc != "" && e.ServiceDesc != f.ServiceDesc {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(e.HostName+" "+e.ServiceDesc+" "+e.Output), q) {
+			continue
+		}
+		matched = append(matched, e)
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
+			return matched[i].OccurredAt.After(matched[j].OccurredAt)
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	return matched
+}
+
+func (s *Store) ListStateHistory(_ context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	limit := clampHistoryLimit(f.Limit)
+	offset := max(f.Offset, 0)
+	matched := s.filterHistoryLocked(f)
+	if offset >= len(matched) {
+		return nil, nil
+	}
+	out := matched[offset:]
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *Store) ListStateHistoryKeyset(_ context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, string, error) {
+	var (
+		hasCursor bool
+		cur       timeIDCursor
+		err       error
+	)
+	if f.Cursor != "" {
+		cur, err = decodeTimeIDCursor(f.Cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		hasCursor = true
+	}
+	limit := clampHistoryLimit(f.Limit)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	matched := s.filterHistoryLocked(f)
+	var out []domain.StateHistoryEntry
+	for _, e := range matched {
+		if hasCursor && !beforeTimeID(e.OccurredAt, e.ID, cur) {
+			continue
+		}
+		out = append(out, e)
+		if len(out) > limit {
+			break
+		}
+	}
+	var nextCursor string
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[len(out)-1]
+		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
+	}
+	return out, nextCursor, nil
+}
+
+func (s *Store) appendNotificationLocked(entry store.NotificationLogEntry, idemp *brokIdempKey) {
+	if idemp != nil {
+		if _, exists := s.notifIdemp[*idemp]; exists {
+			return
+		}
+		s.notifIdemp[*idemp] = struct{}{}
+	}
+	s.nextID++
+	entry.ID = s.nextID
+	if entry.OccurredAt.IsZero() {
+		entry.OccurredAt = time.Now().UTC()
+	}
+	s.notifications = append(s.notifications, entry)
+}
+
+func (s *Store) AppendNotification(_ context.Context, entry store.NotificationLogEntry) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.appendNotificationLocked(entry, nil)
+	return nil
+}
+
+func (s *Store) filterNotificationsLocked(f store.HistoryFilter) []store.NotificationLogEntry {
+	q := strings.ToLower(f.Query)
+	var matched []store.NotificationLogEntry
+	for _, e := range s.notifications {
+		if f.HostName != "" && e.HostName != f.HostName {
+			continue
+		}
+		if f.ServiceDesc != "" && e.ServiceDesc != f.ServiceDesc {
+			continue
+		}
+		if q != "" && !strings.Contains(strings.ToLower(e.HostName+" "+e.ContactName+" "+e.Output), q) {
+			continue
+		}
+		matched = append(matched, e)
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
+			return matched[i].OccurredAt.After(matched[j].OccurredAt)
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	return matched
+}
+
+func (s *Store) ListNotifications(_ context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	limit := clampHistoryLimit(f.Limit)
+	offset := max(f.Offset, 0)
+	matched := s.filterNotificationsLocked(f)
+	if offset >= len(matched) {
+		return nil, nil
+	}
+	out := matched[offset:]
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *Store) ListNotificationsKeyset(_ context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, string, error) {
+	var (
+		hasCursor bool
+		cur       timeIDCursor
+		err       error
+	)
+	if f.Cursor != "" {
+		cur, err = decodeTimeIDCursor(f.Cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		hasCursor = true
+	}
+	limit := clampHistoryLimit(f.Limit)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	matched := s.filterNotificationsLocked(f)
+	var out []store.NotificationLogEntry
+	for _, e := range matched {
+		if hasCursor && !beforeTimeID(e.OccurredAt, e.ID, cur) {
+			continue
+		}
+		out = append(out, e)
+		if len(out) > limit {
+			break
+		}
+	}
+	var nextCursor string
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[len(out)-1]
+		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
+	}
+	return out, nextCursor, nil
+}
+
+func (s *Store) AppendAudit(_ context.Context, actor, action, target string, details json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextID++
+	if len(details) == 0 {
+		details = json.RawMessage(`{}`)
+	}
+	s.audit = append(s.audit, domain.AuditEntry{
+		ID: s.nextID, Actor: actor, Action: action, Target: target, Details: append(json.RawMessage(nil), details...), OccurredAt: time.Now().UTC(),
+	})
+	return nil
+}
+
+func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
+	q := strings.ToLower(f.Query)
+	var matched []domain.AuditEntry
+	for _, e := range s.audit {
+		if q != "" && !strings.Contains(strings.ToLower(e.Actor+" "+e.Action+" "+e.Target), q) {
+			continue
+		}
+		matched = append(matched, e)
+	}
+	sort.Slice(matched, func(i, j int) bool {
+		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
+			return matched[i].OccurredAt.After(matched[j].OccurredAt)
+		}
+		return matched[i].ID > matched[j].ID
+	})
+	return matched
+}
+
+func (s *Store) ListAudit(_ context.Context, f store.HistoryFilter) ([]domain.AuditEntry, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	limit := clampHistoryLimit(f.Limit)
+	offset := max(f.Offset, 0)
+	matched := s.filterAuditLocked(f)
+	if offset >= len(matched) {
+		return nil, nil
+	}
+	out := matched[offset:]
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *Store) ListAuditKeyset(_ context.Context, f store.HistoryFilter) ([]domain.AuditEntry, string, error) {
+	var (
+		hasCursor bool
+		cur       timeIDCursor
+		err       error
+	)
+	if f.Cursor != "" {
+		cur, err = decodeTimeIDCursor(f.Cursor)
+		if err != nil {
+			return nil, "", err
+		}
+		hasCursor = true
+	}
+	limit := clampHistoryLimit(f.Limit)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	matched := s.filterAuditLocked(f)
+	var out []domain.AuditEntry
+	for _, e := range matched {
+		if hasCursor && !beforeTimeID(e.OccurredAt, e.ID, cur) {
+			continue
+		}
+		out = append(out, e)
+		if len(out) > limit {
+			break
+		}
+	}
+	var nextCursor string
+	if len(out) > limit {
+		out = out[:limit]
+		last := out[len(out)-1]
+		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
+	}
+	return out, nextCursor, nil
+}

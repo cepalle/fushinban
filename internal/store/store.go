@@ -44,6 +44,7 @@ type HostFilter struct {
 	Unhandled bool
 	Query     string
 	Sort      string
+	Cursor    string
 	Limit     int
 	Offset    int
 }
@@ -59,6 +60,7 @@ type ServiceFilter struct {
 	Unhandled    bool
 	Query        string
 	Sort         string
+	Cursor       string
 	Limit        int
 	Offset       int
 }
@@ -68,6 +70,7 @@ type HistoryFilter struct {
 	HostName    string
 	ServiceDesc string
 	Query       string
+	Cursor      string
 	Limit       int
 	Offset      int
 }
@@ -197,6 +200,7 @@ type RetentionPolicy struct {
 	HistoryDays      int
 	NotificationDays int
 	AuditDays        int
+	BackfillRollups  bool
 }
 
 // DefaultRetentionPolicy returns sensible production defaults.
@@ -269,10 +273,11 @@ type BrokCursorStore interface {
 	SaveBrokCursor(ctx context.Context, cursor BrokCursor) error
 }
 
-// BrokBatchStore provides transactional bulk brok ingestion with optional cursor advancement.
+// BrokBatchStore provides transactional bulk brok ingestion with optional cursor advancement and lease fencing.
 type BrokBatchStore interface {
 	ApplyBroksBatch(ctx context.Context, broks []domain.Brok) error
 	ApplyBroksBatchWithCursor(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok, lastSeq int64) error
+	ApplyBroksBatchFenced(ctx context.Context, schedulerName string, schedEpoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64) error
 }
 
 // FencedStateStore supports epoch-guarded state synchronization to prevent split-brain regression.
@@ -284,6 +289,16 @@ type FencedStateStore interface {
 type PaginatedStateStore interface {
 	ListHostsPage(ctx context.Context, f HostFilter) (items []domain.HostStatus, total int, err error)
 	ListServicesPage(ctx context.Context, f ServiceFilter) (items []domain.ServiceStatus, total int, err error)
+}
+
+// KeysetStateStore provides O(limit) cursor-based keyset pagination and bounded impact subgraph queries.
+type KeysetStateStore interface {
+	ListHostsKeyset(ctx context.Context, f HostFilter) (items []domain.HostStatus, nextCursor string, total int, err error)
+	ListServicesKeyset(ctx context.Context, f ServiceFilter) (items []domain.ServiceStatus, nextCursor string, total int, err error)
+	ListStateHistoryKeyset(ctx context.Context, f HistoryFilter) (items []domain.StateHistoryEntry, nextCursor string, err error)
+	ListNotificationsKeyset(ctx context.Context, f HistoryFilter) (items []NotificationLogEntry, nextCursor string, err error)
+	ListAuditKeyset(ctx context.Context, f HistoryFilter) (items []domain.AuditEntry, nextCursor string, err error)
+	ListImpactSubgraph(ctx context.Context, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error)
 }
 
 // CanonicalConfigFile stores a versioned canonical .cfg file shared across HA Arbiters.
@@ -301,7 +316,10 @@ type CanonicalConfigStore interface {
 	ListCanonicalConfigFiles(ctx context.Context) ([]CanonicalConfigFile, error)
 	GetCanonicalConfigFile(ctx context.Context, path string) (*CanonicalConfigFile, error)
 	PutCanonicalConfigFile(ctx context.Context, file CanonicalConfigFile, expectedSHA256 string) (*CanonicalConfigFile, error)
+	PutCanonicalConfigFileFenced(ctx context.Context, file CanonicalConfigFile, expectedSHA256 string, leaseKey string, leaderEpoch int64) (*CanonicalConfigFile, error)
 	DeleteCanonicalConfigFile(ctx context.Context, path string) error
+	DeleteCanonicalConfigFileFenced(ctx context.Context, path, expectedSHA256, leaseKey string, leaderEpoch int64) error
+	SeedCanonicalConfigFiles(ctx context.Context, files []CanonicalConfigFile) (bool, error)
 }
 
 // OIDCState holds serializable OIDC authorization flow state for HA multi-Broker SSO.
@@ -312,7 +330,16 @@ type OIDCState struct {
 	ExpiresAt     time.Time
 }
 
-// AuthSecurityStore extends AuthStore with token revocation, immutable OIDC subject binding, and HA OIDC state.
+// SSETicket holds single-use, short-lived SSE stream authentication ticket state for HA Brokers.
+type SSETicket struct {
+	UserID       int64
+	Username     string
+	Role         string
+	TokenVersion int64
+	ExpiresAt    time.Time
+}
+
+// AuthSecurityStore extends AuthStore with token revocation, immutable OIDC subject binding, HA OIDC state, and SSE tickets.
 type AuthSecurityStore interface {
 	GetUserTokenVersion(ctx context.Context, userID int64) (int64, error)
 	BumpUserTokenVersion(ctx context.Context, userID int64) error
@@ -320,6 +347,8 @@ type AuthSecurityStore interface {
 	CreateOIDCUser(ctx context.Context, u User, issuer, subject string) (*User, error)
 	SaveOIDCState(ctx context.Context, state string, data OIDCState) error
 	ConsumeOIDCState(ctx context.Context, state string) (OIDCState, bool, error)
+	SaveSSETicket(ctx context.Context, ticketHash string, t SSETicket) error
+	ConsumeSSETicket(ctx context.Context, ticketHash string) (SSETicket, bool, error)
 }
 
 // OutboxEntry persists a pending notification for crash-safe, bounded-retry delivery.
@@ -343,6 +372,7 @@ type NotificationOutboxStore interface {
 	MarkOutboxDelivered(ctx context.Context, id string) error
 	MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error
 	LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]OutboxEntry, error)
+	LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]OutboxEntry, error)
 }
 
 // Store aggregates all persistence capabilities required by Broker and API.

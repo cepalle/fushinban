@@ -40,6 +40,7 @@ type Options struct {
 	PeerArbiterURL     string
 	Token              string
 	TLS                rpc.TLSConfig
+	AuthOptions        rpc.AuthOptions
 	Version            string
 	HeartbeatInterval  time.Duration
 	MaxMissed          int
@@ -388,18 +389,16 @@ func New(opts Options) (*Daemon, error) {
 		canonicalStore, _ = opts.Store.(store.CanonicalConfigStore)
 	}
 
-	var client *rpc.Client
-	var err error
-	if opts.TLS.Enabled() {
-		client, err = rpc.NewClientWithTLS(opts.Token, defaultRPCTimeout, opts.TLS)
-		if err != nil {
-			return nil, fmt.Errorf("init rpc tls client: %w", err)
-		}
-	} else {
-		client = rpc.NewClient(opts.Token, defaultRPCTimeout)
+	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
+		Token:        opts.Token,
+		Timeout:      defaultRPCTimeout,
+		TLS:          opts.TLS,
+		Role:         string(domain.RoleArbiter),
+		GzipRequests: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init rpc tls client: %w", err)
 	}
-	client.SetGzipRequests(true)
-	client.SetRole(string(domain.RoleArbiter))
 
 	// When a distributed LeaseStore is configured, start standby (active=false)
 	// until the leader lease is explicitly acquired in Reconcile.
@@ -468,7 +467,7 @@ func New(opts Options) (*Daemon, error) {
 	}
 	d.rebuildSatellitesLocked(compiled)
 
-	if canonicalStore != nil && canonicalEmptyAtStartup && initialActive {
+	if canonicalStore != nil && canonicalEmptyAtStartup && initialActive && !opts.ReadOnlyConfig {
 		seedCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		if seedErr := d.seedCanonicalConfigLocked(seedCtx); seedErr != nil {
 			logger.Warn("failed to seed canonical config store on startup", "err", seedErr)
@@ -681,11 +680,20 @@ func (d *Daemon) reloadLocked(forceRepush bool) (rpc.ReloadResponse, error) {
 }
 
 // Reload validates and atomically swaps the live configuration. Invalid configs are
-// rejected without disrupting the currently running cluster.
+// rejected without disrupting the currently running cluster. When writable canonical
+// storage is attached on the active leader, external on-disk .cfg edits are synced
+// back into the canonical store before reconciling.
 func (d *Daemon) Reload(ctx context.Context) (rpc.ReloadResponse, error) {
-	d.fileMu.RLock()
+	d.fileMu.Lock()
 	resp, err := d.reloadLocked(true)
-	d.fileMu.RUnlock()
+	if err == nil && !d.opts.ReadOnlyConfig && d.canonicalStore != nil && d.Active() {
+		syncCtx, syncCancel := detachReconcileContext(ctx)
+		if syncErr := d.syncDiskConfigToCanonicalLocked(syncCtx); syncErr != nil {
+			d.logger.Warn("failed to sync on-disk config edits to canonical store on reload", "err", syncErr)
+		}
+		syncCancel()
+	}
+	d.fileMu.Unlock()
 	if err != nil {
 		return resp, err
 	}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, ChevronDown, ChevronRight, Clock, RefreshCw } from 'lucide-react';
@@ -22,24 +22,41 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const refetchInterval = useFallbackRefetchInterval(15_000);
   const [cursorStack, setCursorStack] = useState<string[]>(['']);
   const [pageIndex, setPageIndex] = useState(0);
-  const [limit, setLimit] = useState(DEFAULT_PAGE_SIZE);
+  const [appendedItems, setAppendedItems] = useState<ProblemSummary[]>([]);
+  const [appendedNextCursor, setAppendedNextCursor] = useState<string | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
   const currentCursor = cursorStack[pageIndex] ?? '';
 
   const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
-    queryKey: ['problems', currentCursor, limit],
-    queryFn: () => api.problemsPage({ limit, cursor: currentCursor || undefined }),
+    queryKey: ['problems', currentCursor, DEFAULT_PAGE_SIZE],
+    queryFn: () => api.problemsPage({ limit: DEFAULT_PAGE_SIZE, cursor: currentCursor || undefined }),
     refetchInterval,
   });
 
-  const problems = data?.items ?? [];
+  const problems = useMemo(() => {
+    const base = data?.items ?? [];
+    if (pageIndex !== 0 || appendedItems.length === 0) return base;
+    const seen = new Set(base.map((p) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`));
+    const extras = appendedItems.filter(
+      (p) => !seen.has(`${p.object_type}:${p.host_name}/${p.service_desc || ''}`),
+    );
+    return [...base, ...extras];
+  }, [data?.items, pageIndex, appendedItems]);
   const total = data?.total ?? 0;
+  const effectiveNextCursor =
+    pageIndex === 0 && appendedNextCursor !== null
+      ? appendedNextCursor
+      : (data?.next_cursor ?? '');
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [modal, setModal] = useState<{ kind: ModalKind; target: ProblemSummary } | null>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const canOperate = user.role === 'admin' || user.role === 'operator';
+  const didMountRef = useRef(false);
 
   const refresh = () => {
+    setAppendedItems([]);
+    setAppendedNextCursor(null);
     void qc.invalidateQueries({ queryKey: ['problems'] });
     void qc.invalidateQueries({ queryKey: ['overview'] });
   };
@@ -59,18 +76,27 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     },
   });
 
-  const { scrollRef, virtualItems, totalSize } = useVirtualList({
+  const { scrollRef, virtualizer, virtualItems, totalSize } = useVirtualList({
     count: problems.length,
     estimateSize: 132,
     overscan: 6,
   });
 
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
+    virtualizer.measure();
+  }, [expanded, virtualizer]);
+
   const handleNext = () => {
-    if (!data?.next_cursor) return;
-    const nextCursor = data.next_cursor;
+    if (!effectiveNextCursor) return;
+    setAppendedItems([]);
+    setAppendedNextCursor(null);
     setCursorStack((prev) => {
       const copy = prev.slice(0, pageIndex + 1);
-      copy.push(nextCursor);
+      copy.push(effectiveNextCursor);
       return copy;
     });
     setPageIndex((i) => i + 1);
@@ -78,11 +104,29 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const handlePrev = () => {
     if (pageIndex <= 0) return;
+    setAppendedItems([]);
+    setAppendedNextCursor(null);
     setPageIndex((i) => i - 1);
   };
 
-  const handleLoadMore = () => {
-    setLimit((l) => Math.min(5000, l + DEFAULT_PAGE_SIZE));
+  const handleLoadMore = async () => {
+    if (!effectiveNextCursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const nextPage = await api.problemsPage({
+        limit: DEFAULT_PAGE_SIZE,
+        cursor: effectiveNextCursor,
+      });
+      setAppendedItems((prev) => [...prev, ...(nextPage.items ?? [])]);
+      setAppendedNextCursor(nextPage.next_cursor ?? '');
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to load more root problems',
+      });
+    } finally {
+      setLoadingMore(false);
+    }
   };
 
   return (
@@ -122,12 +166,12 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               total={total}
               pageIndex={pageIndex}
               hasPrev={pageIndex > 0}
-              hasNext={Boolean(data.next_cursor)}
-              canLoadMore={Boolean(data.next_cursor) && pageIndex === 0}
-              isFetching={isFetching}
+              hasNext={Boolean(effectiveNextCursor)}
+              canLoadMore={Boolean(effectiveNextCursor) && pageIndex === 0}
+              isFetching={isFetching || loadingMore}
               onPrev={handlePrev}
               onNext={handleNext}
-              onLoadMore={handleLoadMore}
+              onLoadMore={() => void handleLoadMore()}
               label="root problems"
             />
 
@@ -160,6 +204,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     return (
                       <div
                         key={key}
+                        ref={virtualizer.measureElement}
                         data-index={vItem.index}
                         style={{
                           position: 'absolute',

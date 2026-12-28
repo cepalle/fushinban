@@ -14,7 +14,7 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 
 ## 1. Verify Cluster Topology & Failover Health
 
-- **REST API**: `GET /api/v1/topology` (requires viewer+ Bearer token) shows all daemons, `healthy`, `active`, `spare`, `config_hash`, and heartbeat stats.
+- **REST API**: `GET /api/v1/topology` (requires viewer+ Bearer token) shows all daemons, `healthy`, `active`, `spare`, `config_hash`, `leader_epoch`, and heartbeat stats.
 - **Native TCP Livestatus (`:6557` / `:6558`)**:
   ```text
   GET daemons
@@ -26,7 +26,8 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 - **Arbiter Primary ↔ Spare HA**:
   - Primary runs normally (`--name arbiter-1`); spare runs with `--spare --peer-arbiter http://arbiter:7770` (env: `SHINKEN_SPARE=true`, `SHINKEN_PEER_ARBITER=http://...`).
   - Brokers configure `--arbiter-urls http://arbiter:7770,http://arbiter-spare:7770` so topology, reload, and config CRUD automatically fail over when primary Arbiter stops and stand back down on recovery.
-  - In Kubernetes, `arbiter.readOnlyConfig=true` enforces GitOps read-only config (`SHINKEN_READ_ONLY_CONFIG=true`); for live WebUI/API editing across failover, set `arbiter.readOnlyConfig=false` with a shared RWX PVC (`arbiter.persistence.enabled=true`) or DB-backed config (`SHINKEN_DATABASE_URL`).
+  - In Kubernetes, `arbiter` and `scheduler` Deployments run `strategy: Recreate` with `replicas <= 1` (`arbiter.spare.enabled=true` / `scheduler.spare.enabled=true` for HA failover). `satellites.cfg` is mounted read-only from the ConfigMap so PVC upgrades immediately reflect scaled StatefulSet satellites. `arbiter.readOnlyConfig=true` enforces GitOps read-only config (`SHINKEN_READ_ONLY_CONFIG=true`); for live WebUI/API editing across failover, set `arbiter.readOnlyConfig=false` with a shared RWX PVC (`arbiter.persistence.enabled=true`) or DB-backed config (`SHINKEN_DATABASE_URL`).
+  - Schedulers also receive `SHINKEN_DATABASE_URL` (`scheduler.database.enabled=true` in Helm and configured in `docker-compose.yml --profile cluster`) so durable `NotificationOutbox` delivery runs across restarts/failovers.
 - **Scheduler Primary ↔ Spare HA + Retention Hydration**:
   - When primary Scheduler misses `max-missed` heartbeats, Arbiter promotes `scheduler-spare` in the same realm.
   - On promotion, `scheduler-spare` hydrates host/service state, 21-sample flapping history, active acknowledgements, host/service downtimes, **contact downtimes**, and comments from PostgreSQL via Broker (`POST /rpc/retention`).
@@ -43,7 +44,11 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
   - API: `POST /api/v1/commands/raw` with `{"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;admin;Investigating"}`.
   - Receiver file pipe: start Receiver with `--command-file /var/run/shinken/nagios.cmd`.
 - **Binary NSCA v3 Passive Ingestion (`:5667`)**:
-  - In Helm, NSCA is **disabled by default** (`receiver.nsca.enabled=false`, emitting `SHINKEN_NSCA_ADDR=""`). When enabled (`receiver.nsca.enabled=true` or `--nsca-addr :5667`), configure `SHINKEN_NSCA_PASSWORD` and `SHINKEN_NSCA_ENCRYPTION=1` (XOR + CRC32).
+  - In Helm, NSCA is **disabled by default** (`receiver.nsca.enabled=false`, emitting `SHINKEN_NSCA_ADDR=""`). When enabled (`receiver.nsca.enabled=true` or `--nsca-addr :5667`), configure `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION=1` (XOR + CRC32), and optional TLS (`SHINKEN_NSCA_TLS_CERT`, `SHINKEN_NSCA_TLS_KEY`).
+- **Operational Security & Observability Env Vars**:
+  - Proxy/metrics: `SHINKEN_TRUSTED_PROXIES`, `SHINKEN_ALLOW_INSECURE_COOKIES`, `SHINKEN_PROTECT_METRICS`, `SHINKEN_METRICS_TOKEN`.
+  - Livestatus security: `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, `SHINKEN_LIVESTATUS_TLS_CERT`, `SHINKEN_LIVESTATUS_TLS_KEY`, `SHINKEN_LIVESTATUS_TLS_CA`.
+  - Discovery/OIDC/packs/logging: `SHINKEN_DISCOVERY_ALLOWED_CIDRS`, `SHINKEN_OIDC_ALLOWED_CIDRS`, `SHINKEN_PACKS_DIR`, `SHINKEN_LOG_LEVEL`, `SHINKEN_LOG_FORMAT`.
 
 ## 3. PostgreSQL Storage Rollups & TTL Pruning
 

@@ -239,6 +239,7 @@ if [[ -z "${base_tp}" || -z "${mig_tp}" ]]; then
   mig_tp="$(extract_object_count "${BACKUP_DIR}/migrated-check.txt" "time_periods")"
 fi
 if [[ -z "${base_tp}" || -z "${mig_tp}" ]]; then
+  echo "  WARNING: shinken check-config omitted timeperiods=; falling back to scanning *.cfg files (unreferenced files may skew counts)." >&2
   base_tp="$(count_timeperiods_in_dir "${BACKUP_DIR}/legacy-config-original")"
   mig_tp="$(count_timeperiods_in_dir "${ABS_TO}")"
 fi

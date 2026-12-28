@@ -4,6 +4,7 @@ package perfdata
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -248,16 +249,29 @@ func parseMetricBody(label, body string, allocFloat func(float64) *float64) (dom
 
 func parseLocaleFloat(s string) (float64, error) {
 	s = strings.TrimSpace(s)
+	var (
+		v   float64
+		err error
+	)
 	if idx := strings.IndexByte(s, ','); idx >= 0 && strings.IndexByte(s, '.') < 0 && strings.IndexByte(s[idx+1:], ',') < 0 {
 		if len(s) <= 32 {
 			var buf [32]byte
 			copy(buf[:], s)
 			buf[idx] = '.'
-			return strconv.ParseFloat(string(buf[:len(s)]), 64)
+			v, err = strconv.ParseFloat(string(buf[:len(s)]), 64)
+		} else {
+			v, err = strconv.ParseFloat(strings.Replace(s, ",", ".", 1), 64)
 		}
-		return strconv.ParseFloat(strings.Replace(s, ",", ".", 1), 64)
+	} else {
+		v, err = strconv.ParseFloat(s, 64)
 	}
-	return strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, err
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, fmt.Errorf("non-finite float %q", s)
+	}
+	return v, nil
 }
 
 func splitValueAndUOM(s string) (val, uom string) {

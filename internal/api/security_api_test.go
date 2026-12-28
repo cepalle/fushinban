@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
@@ -279,13 +278,13 @@ func TestSecurity_CreateUser409ConflictVs500DBError(t *testing.T) {
 	}
 	tok := loginForToken(t, srv.Handler(), "admin", "adminpass")
 
-	// PG SQLSTATE 23505 -> 409 Conflict.
-	st.createErr = &pgconn.PgError{Code: "23505", Message: "duplicate key value violates unique constraint"}
+	// store.ErrConflict (wrapping PG SQLSTATE 23505 in postgres store) -> 409 Conflict.
+	st.createErr = fmt.Errorf("create user: %w", store.ErrConflict)
 	rec := doAPIReq(srv.Handler(), http.MethodPost, "/api/v1/users", tok, map[string]string{
 		"username": "dup", "password": "password123", "role": "viewer",
 	})
 	if rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 for PG 23505, got %d %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 409 for store.ErrConflict, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Generic DB outage -> 500 Internal Server Error (sanitized detail!).
@@ -963,13 +962,13 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 	_ = srv.sseHub.Record(broker.StreamEvent{Type: "perfdata", Source: "s1", Data: json.RawMessage(`{"m":"cpu"}`)})
 	id3 := srv.sseHub.Record(broker.StreamEvent{Type: "service_status", Source: "s1", Data: json.RawMessage(`{"s":"http"}`)})
 
-	// 2. Connect with ticket + Last-Event-ID=id1 (default skips perfdata -> replays only id3!).
+	// 2. Connect with ticket + Last-Event-ID=<instanceID>:<id1> (default skips perfdata -> replays only id3!).
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
 	reqCtx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/api/v1/stream?ticket="+url.QueryEscape(tResp.Ticket), nil)
-	req.Header.Set("Last-Event-ID", fmt.Sprintf("%d", id1))
+	req.Header.Set("Last-Event-ID", srv.sseHub.formatEventID(id1))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("SSE connect with ticket failed: %v", err)
@@ -995,7 +994,7 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 		}
 		t.Fatalf("timed out waiting for %q in SSE stream; got:\n%s", substr, collected.String())
 	}
-	readUntil(fmt.Sprintf("id: %d", id3))
+	readUntil("id: " + srv.sseHub.formatEventID(id3))
 	cancel()
 	_ = resp.Body.Close()
 
@@ -1017,14 +1016,14 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 		t.Fatalf("expected 401 on replayed single-use SSE ticket, got %d", replayResp.StatusCode)
 	}
 
-	// 4. Overflow ring buffer (>4096 events) -> Last-Event-ID=1 triggers event: resync.
+	// 4. Overflow ring buffer (>4096 events) -> Last-Event-ID=<instanceID>:1 triggers event: resync.
 	for range sseRingCapacity + 10 {
 		srv.sseHub.Record(broker.StreamEvent{Type: "host_status", Source: "s1", Data: json.RawMessage(`{}`)})
 	}
 	resyncCtx, resyncCancel := context.WithCancel(context.Background())
 	resyncReq, _ := http.NewRequestWithContext(resyncCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 	resyncReq.Header.Set("Authorization", "Bearer "+tok)
-	resyncReq.Header.Set("Last-Event-ID", "1")
+	resyncReq.Header.Set("Last-Event-ID", srv.sseHub.formatEventID(1))
 	resyncResp, err := http.DefaultClient.Do(resyncReq)
 	if err != nil {
 		t.Fatal(err)

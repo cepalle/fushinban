@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -34,6 +35,7 @@ const (
 	icmpFallbackPort80     = 80
 	icmpFallbackPort443    = 443
 	icmpMaxFallbackTimeout = 1 * time.Second
+	icmpMaxProbeTimeoutSec = 60.0
 	icmpMaxReadPackets     = 64
 )
 
@@ -133,10 +135,10 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -c threshold: %v", err)
 	}
 
-	perProbe := time.Duration(*probeTimeoutSec * float64(time.Second))
-	if perProbe <= 0 {
-		perProbe = 2 * time.Second
+	if math.IsNaN(*probeTimeoutSec) || math.IsInf(*probeTimeoutSec, 0) || *probeTimeoutSec <= 0 || *probeTimeoutSec > icmpMaxProbeTimeoutSec {
+		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid probe timeout -t %g (must be in (0, %g] seconds)", *probeTimeoutSec, icmpMaxProbeTimeoutSec)
 	}
+	perProbe := time.Duration(*probeTimeoutSec * float64(time.Second))
 
 	dialer := env.dialerOrDefault()
 	clk := env.clockOrReal()
@@ -153,6 +155,10 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	} else {
 		ip, resolveErr := resolveTargetIP(ctx, dialer, target)
 		if resolveErr != nil {
+			if errors.Is(resolveErr, netguard.ErrBlockedAddress) {
+				return 2, fmt.Sprintf("ICMP CRITICAL - %s blocked: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
+					target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
+			}
 			return 2, fmt.Sprintf("ICMP CRITICAL - %s resolve failed: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
 				target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
 		}
@@ -203,6 +209,13 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 
 func resolveTargetIP(ctx context.Context, dialer *netguard.SafeDialer, host string) (net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
+		if dialer != nil {
+			if addr, ok := netip.AddrFromSlice(ip); ok {
+				if err := dialer.Policy.ValidateIP(addr.Unmap()); err != nil {
+					return nil, err
+				}
+			}
+		}
 		return ip, nil
 	}
 	resolver := net.DefaultResolver
@@ -215,6 +228,16 @@ func resolveTargetIP(ctx context.Context, dialer *netguard.SafeDialer, host stri
 	}
 	if len(addrs) == 0 {
 		return nil, fmt.Errorf("no IP addresses for %s", host)
+	}
+	// Validate every returned A/AAAA record before picking a candidate (matches SafeDialer).
+	if dialer != nil {
+		for _, a := range addrs {
+			if addr, ok := netip.AddrFromSlice(a.IP); ok {
+				if err := dialer.Policy.ValidateIP(addr.Unmap()); err != nil {
+					return nil, fmt.Errorf("host %q resolved to blocked IP: %w", host, err)
+				}
+			}
+		}
 	}
 	for _, a := range addrs {
 		if v4 := a.IP.To4(); v4 != nil {

@@ -1,3 +1,4 @@
+{{- include "shinken-go.validateReplicas" . -}}
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $cfgChecksum := include (print $.Template.BasePath "/configmap.yaml") . | sha256sum -}}
@@ -46,6 +47,8 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
 spec:
+  strategy:
+    type: Recreate
   replicas: {{ .Values.arbiter.primary.replicas }}
   selector:
     matchLabels:
@@ -79,11 +82,17 @@ spec:
             - -ec
             - |
               {{- if .Values.arbiter.readOnlyConfig }}
-              cp -L /etc/shinken/config-cm/* /etc/shinken/config/
+              for f in /etc/shinken/config-cm/*; do
+                [ -e "$f" ] || continue
+                base="$(basename "$f")"
+                [ "$base" = "satellites.cfg" ] && continue
+                cp -L "$f" "/etc/shinken/config/$base"
+              done
               {{- else }}
               for f in /etc/shinken/config-cm/*; do
                 [ -e "$f" ] || continue
                 base="$(basename "$f")"
+                [ "$base" = "satellites.cfg" ] && continue
                 if [ ! -e "/etc/shinken/config/$base" ]; then
                   cp -L "$f" "/etc/shinken/config/$base"
                 fi
@@ -134,6 +143,10 @@ spec:
             - name: config
               mountPath: /etc/shinken/config
               readOnly: {{ .Values.arbiter.readOnlyConfig }}
+            - name: config-cm
+              mountPath: /etc/shinken/config/satellites.cfg
+              subPath: satellites.cfg
+              readOnly: true
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
@@ -190,6 +203,8 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 4 }}
 spec:
+  strategy:
+    type: Recreate
   replicas: {{ .Values.arbiter.spare.replicas }}
   selector:
     matchLabels:
@@ -223,11 +238,17 @@ spec:
             - -ec
             - |
               {{- if .Values.arbiter.readOnlyConfig }}
-              cp -L /etc/shinken/config-cm/* /etc/shinken/config/
+              for f in /etc/shinken/config-cm/*; do
+                [ -e "$f" ] || continue
+                base="$(basename "$f")"
+                [ "$base" = "satellites.cfg" ] && continue
+                cp -L "$f" "/etc/shinken/config/$base"
+              done
               {{- else }}
               for f in /etc/shinken/config-cm/*; do
                 [ -e "$f" ] || continue
                 base="$(basename "$f")"
+                [ "$base" = "satellites.cfg" ] && continue
                 if [ ! -e "/etc/shinken/config/$base" ]; then
                   cp -L "$f" "/etc/shinken/config/$base"
                 fi
@@ -282,6 +303,10 @@ spec:
             - name: config
               mountPath: /etc/shinken/config
               readOnly: {{ .Values.arbiter.readOnlyConfig }}
+            - name: config-cm
+              mountPath: /etc/shinken/config/satellites.cfg
+              subPath: satellites.cfg
+              readOnly: true
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}

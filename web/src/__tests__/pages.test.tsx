@@ -198,7 +198,7 @@ describe('DiscoveryPage (Network Discovery)', () => {
       configurable: true,
     });
 
-    renderWithProviders(<DiscoveryPage user={operatorUser} />);
+    renderWithProviders(<DiscoveryPage user={adminUser} />);
 
     // Persisted historical run loads initially
     await waitFor(() => {
@@ -248,12 +248,42 @@ describe('DiscoveryPage (Network Discovery)', () => {
     });
   });
 
-  it('disables Run Scan for viewer users', async () => {
-    vi.spyOn(api, 'listDiscoveryRuns').mockResolvedValue([]);
-    renderWithProviders(<DiscoveryPage user={viewerUser} />);
+  it('disables Run Scan for operator and viewer users (admin-only gate) and cleans up clipboard timer', async () => {
+    vi.spyOn(api, 'listDiscoveryRuns').mockResolvedValue([historicalRun]);
+    const { unmount } = renderWithProviders(<DiscoveryPage user={operatorUser} />);
 
     expect(screen.getByRole('button', { name: /Run Scan/i })).toBeDisabled();
-    expect(screen.getByText(/Operator or Admin role required/i)).toBeInTheDocument();
+    expect(screen.getByText(/Admin role required to run scans/i)).toBeInTheDocument();
+    unmount();
+
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const adminView = renderWithProviders(<DiscoveryPage user={adminUser} />);
+    await waitFor(() => {
+      expect(screen.getByText('db-legacy-01')).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Copy$/i }));
+    await waitFor(() => expect(writeText).toHaveBeenCalled());
+    adminView.unmount();
+    expect(clearSpy).toHaveBeenCalled();
+
+    renderWithProviders(<DiscoveryPage user={viewerUser} />);
+    expect(screen.getByRole('button', { name: /Run Scan/i })).toBeDisabled();
+    expect(screen.getByText(/Admin role required to run scans/i)).toBeInTheDocument();
+  });
+
+  it('shows QueryStateGuard error banner when discovery history fails to load', async () => {
+    vi.spyOn(api, 'listDiscoveryRuns').mockRejectedValue(new Error('discovery backend down'));
+    renderWithProviders(<DiscoveryPage user={adminUser} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('query-error-banner')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/discovery backend down/i)).toBeInTheDocument();
   });
 });
 

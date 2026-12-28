@@ -479,3 +479,46 @@ func TestNSCA_ValidationErrors(t *testing.T) {
 		t.Fatalf("expected server ErrUnsupportedEncryption, got %v", err)
 	}
 }
+
+func TestReplayCache_RingEvictionAndExpiry(t *testing.T) {
+	rc := newReplayCache(4)
+	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	mk := func(id uint32) replayKey {
+		return replayKey{timestamp: uint32(t0.Unix()), crc32: id}
+	}
+
+	// Fill to capacity (4).
+	for i := uint32(1); i <= 4; i++ {
+		if rc.checkAndRecord(mk(i), t0, 30*time.Second) {
+			t.Fatalf("unexpected replay for fresh key %d", i)
+		}
+	}
+	if !rc.checkAndRecord(mk(2), t0.Add(time.Second), 30*time.Second) {
+		t.Fatal("expected key 2 to be detected as replay")
+	}
+
+	// Insert keys 5 and 6 to force FIFO wrap-around eviction of keys 1 and 2.
+	for i := uint32(5); i <= 6; i++ {
+		if rc.checkAndRecord(mk(i), t0.Add(2*time.Second), 30*time.Second) {
+			t.Fatalf("unexpected replay for fresh key %d", i)
+		}
+	}
+	if len(rc.entries) != 4 || rc.count != 4 {
+		t.Fatalf("expected bounded cache size 4, got entries=%d count=%d", len(rc.entries), rc.count)
+	}
+	// Keys 3, 4, 5, 6 remain cached; key 1 was evicted.
+	if !rc.checkAndRecord(mk(6), t0.Add(3*time.Second), 30*time.Second) {
+		t.Fatal("expected key 6 to remain cached as replay")
+	}
+	if rc.checkAndRecord(mk(1), t0.Add(4*time.Second), 30*time.Second) {
+		t.Fatal("expected evicted key 1 to be accepted again")
+	}
+
+	// Advancing past expiry clears all entries in O(1) each.
+	if rc.checkAndRecord(mk(6), t0.Add(60*time.Second), 30*time.Second) {
+		t.Fatal("expected expired key 6 to be accepted again")
+	}
+	if len(rc.entries) != 1 || rc.count != 1 {
+		t.Fatalf("expected 1 entry after expiry sweep, got entries=%d count=%d", len(rc.entries), rc.count)
+	}
+}

@@ -28,42 +28,93 @@ import (
 func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 	placeholderRe := regexp.MustCompile(`\$\d+`)
 
-	checkUpsert := func(name, sql, selectCols string, expectedSelect, expectedUpsert int) {
+	splitTopLevelCols := func(s string) []string {
+		var cols []string
+		depth := 0
+		start := 0
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case '(':
+				depth++
+			case ')':
+				depth--
+			case ',':
+				if depth == 0 {
+					cols = append(cols, strings.TrimSpace(s[start:i]))
+					start = i + 1
+				}
+			}
+		}
+		if tail := strings.TrimSpace(s[start:]); tail != "" {
+			cols = append(cols, tail)
+		}
+		return cols
+	}
+
+	checkSplit := func(name, hotSQL, metaSQL, selectCols string, expectedSelect, expectedHot, expectedMeta int, metaCols []string) {
 		t.Helper()
-		cols := strings.Split(selectCols, ",")
+		cols := splitTopLevelCols(selectCols)
 		if len(cols) != expectedSelect {
 			t.Fatalf("%s selectCols has %d columns, want %d", name, len(cols), expectedSelect)
 		}
-		placeholders := placeholderRe.FindAllString(sql, -1)
-		if len(placeholders) != expectedUpsert {
-			t.Fatalf("%s upsert has %d placeholders, want %d", name, len(placeholders), expectedUpsert)
+		if got := len(placeholderRe.FindAllString(hotSQL, -1)); got != expectedHot {
+			t.Fatalf("%s hot upsert has %d placeholders, want %d", name, got, expectedHot)
 		}
-		for _, wantCol := range []string{
-			"event_handler", "event_handler_enabled", "active_modulations",
-			"notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d",
-		} {
-			if !strings.Contains(sql, wantCol) {
-				t.Fatalf("%s upsert missing %s", name, wantCol)
+		if got := len(placeholderRe.FindAllString(metaSQL, -1)); got != expectedMeta {
+			t.Fatalf("%s metadata upsert has %d placeholders, want %d", name, got, expectedMeta)
+		}
+		for _, wantCol := range metaCols {
+			colRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(wantCol) + `\b`)
+			if colRe.MatchString(hotSQL) {
+				t.Fatalf("%s hot upsert must not reference cold column %s", name, wantCol)
 			}
-			if !strings.Contains(sql, "EXCLUDED."+wantCol) {
-				t.Fatalf("%s upsert ON CONFLICT missing EXCLUDED.%s", name, wantCol)
+			if !strings.Contains(metaSQL, wantCol) || !strings.Contains(metaSQL, "EXCLUDED."+wantCol) {
+				t.Fatalf("%s metadata upsert missing %s", name, wantCol)
 			}
 			if !strings.Contains(selectCols, wantCol) {
 				t.Fatalf("%s selectCols missing %s", name, wantCol)
 			}
 		}
+		if strings.Contains(hotSQL, "OR EXCLUDED.brok_seq = 0") {
+			t.Fatalf("%s hot upsert must not contain OR EXCLUDED.brok_seq = 0 loophole", name)
+		}
 		for _, fenceCol := range []string{"scheduler_epoch", "brok_seq"} {
-			if !strings.Contains(sql, fenceCol) {
-				t.Fatalf("%s upsert missing fencing column %s", name, fenceCol)
+			if !strings.Contains(hotSQL, fenceCol) {
+				t.Fatalf("%s hot upsert missing fencing column %s", name, fenceCol)
 			}
 		}
-		if !strings.Contains(sql, "WHERE EXCLUDED.scheduler_epoch >") {
-			t.Fatalf("%s upsert missing monotonic fencing WHERE guard", name)
+		if !strings.Contains(hotSQL, "WHERE EXCLUDED.scheduler_epoch >") {
+			t.Fatalf("%s hot upsert missing monotonic fencing WHERE guard", name)
 		}
 	}
 
-	checkUpsert("host", hostUpsertSQL, hostSelectCols, 52, 54)
-	checkUpsert("service", serviceUpsertSQL, serviceSelectCols, 53, 55)
+	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 52, 40, 16,
+		[]string{"alias", "address", "host_groups", "parents", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
+	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 53, 42, 17,
+		[]string{"display_name", "service_groups", "bp_rule", "bp_explanation", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
+	if !strings.Contains(serviceHotUpsertSQL, "has_bp_rule") {
+		t.Fatal("serviceHotUpsertSQL missing has_bp_rule")
+	}
+}
+
+func TestSplitSQLStatements_EscapesAndBlockComments(t *testing.T) {
+	script := `
+		/* leading block comment */
+		SELECT E'semi\;inside\'escape;still-string';
+		/* only comment; not a statement */
+		SELECT $$dollar;quote$$;
+		/* outer /* nested */ comment */
+	`
+	stmts := splitSQLStatements(script)
+	if len(stmts) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %#v", len(stmts), stmts)
+	}
+	if !isCommentsOnly("/* a */ \n /* b /* c */ */ -- line\n") {
+		t.Fatal("expected block+line comments to be treated as comments only")
+	}
+	if isCommentsOnly("/* a */ SELECT 1") {
+		t.Fatal("expected statement after block comment not to be comments only")
+	}
 }
 
 func TestDSNHasParam(t *testing.T) {
@@ -1086,7 +1137,7 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("ReadDir migrations: %v", err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "0005_") {
+		if strings.HasPrefix(e.Name(), "0005_") || strings.HasPrefix(e.Name(), "0006_") {
 			continue
 		}
 		b, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
@@ -1099,7 +1150,7 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("migrate 0001..0004: %v", err)
 	}
 
-	// Seed pre-existing live perfdata rows before upgrading to partitioned 0005.
+	// Seed pre-existing live perfdata, host & BP service rows before upgrading to 0005/0006.
 	now := time.Now().UTC().Truncate(time.Second)
 	if _, err := stNoAuto.pool.Exec(ctx,
 		`INSERT INTO perfdata_points (time, host_name, service_desc, metric, value, uom) VALUES ($1, 'legacy-host', 'HTTP', 'rta', 42.5, 'ms')`,
@@ -1107,10 +1158,74 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 	); err != nil {
 		t.Fatalf("seed legacy perfdata: %v", err)
 	}
+	if _, err := stNoAuto.pool.Exec(ctx,
+		`INSERT INTO host_states (name, alias, address, realm, notes) VALUES ('legacy-host', 'Legacy Alias', '10.10.10.10', 'All', 'Cold Note')`,
+	); err != nil {
+		t.Fatalf("seed legacy host: %v", err)
+	}
+	if _, err := stNoAuto.pool.Exec(ctx,
+		`INSERT INTO service_states (host_name, description, display_name, realm, bp_rule, notes) VALUES ('legacy-host', 'BP', 'BP Display', 'All', 'a,b & c,d', 'BP Note')`,
+	); err != nil {
+		t.Fatalf("seed legacy service: %v", err)
+	}
 
-	// Now upgrade through full embedded migrations (including 0005 partitioned perfdata_points!).
+	// Now upgrade through full embedded migrations (including 0005 partitioning + 0006 physical HOT split!).
 	if err := stNoAuto.Migrate(ctx); err != nil {
-		t.Fatalf("upgrade 0005: %v", err)
+		t.Fatalf("upgrade 0005+0006: %v", err)
+	}
+	if err := stNoAuto.EnsurePerfdataPartitions(ctx, now, 7); err != nil {
+		t.Fatalf("EnsurePerfdataPartitions: %v", err)
+	}
+
+	// Verify cold columns were physically dropped from host_states and service_states.
+	var droppedCount int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema = $1 AND table_name IN ('host_states', 'service_states')
+		  AND column_name IN ('alias', 'address', 'bp_rule', 'notes', 'custom_vars')
+	`, schema).Scan(&droppedCount); err != nil {
+		t.Fatalf("check dropped cold cols: %v", err)
+	}
+	if droppedCount != 0 {
+		t.Fatalf("expected 0 cold columns left on hot tables, found %d", droppedCount)
+	}
+
+	// Verify backfilled host/service metadata & hot-tick preservation.
+	gotH, err := stNoAuto.GetHost(ctx, "legacy-host")
+	if err != nil || gotH.Alias != "Legacy Alias" || gotH.Address != "10.10.10.10" || gotH.Notes != "Cold Note" {
+		t.Fatalf("0006 host_metadata backfill mismatch: %+v err=%v", gotH, err)
+	}
+	gotS, err := stNoAuto.GetService(ctx, "legacy-host", "BP")
+	if err != nil || gotS.DisplayName != "BP Display" || gotS.BPRule != "a,b & c,d" || gotS.Notes != "BP Note" {
+		t.Fatalf("0006 service_metadata backfill mismatch: %+v err=%v", gotS, err)
+	}
+	hotTickRaw, _ := json.Marshal(domain.HostStatus{
+		Name: "legacy-host", Alias: "SHOULD-NOT-OVERWRITE", Realm: "All", State: domain.HostDown, Output: "tick", UpdatedAt: now,
+	})
+	if err := stNoAuto.ApplyBroksBatchWithCursor(ctx, "sched-hot", 1, []domain.Brok{
+		{Seq: 1, Type: domain.BrokHostStatus, Source: "sched-hot", Timestamp: now, Payload: hotTickRaw},
+	}, 1); err != nil {
+		t.Fatalf("hot BrokHostStatus tick: %v", err)
+	}
+	gotHAfter, err := stNoAuto.GetHost(ctx, "legacy-host")
+	if err != nil || gotHAfter.State != domain.HostDown || gotHAfter.Alias != "Legacy Alias" || gotHAfter.Notes != "Cold Note" {
+		t.Fatalf("hot tick must update hot state without overwriting host_metadata: %+v err=%v", gotHAfter, err)
+	}
+	ov, err := stNoAuto.GetOverview(ctx)
+	if err != nil || ov.BPRuleServices != 1 {
+		t.Fatalf("expected has_bp_rule backfilled for GetOverview, got %+v err=%v", ov, err)
+	}
+
+	// Verify redundant indexes were dropped.
+	var staleIdx int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_indexes
+		WHERE schemaname = $1 AND indexname IN ('idx_service_states_problem_bi', 'idx_host_states_scheduler', 'idx_service_states_scheduler')
+	`, schema).Scan(&staleIdx); err != nil {
+		t.Fatalf("check dropped indexes: %v", err)
+	}
+	if staleIdx != 0 {
+		t.Fatalf("expected 3 redundant indexes dropped, found %d", staleIdx)
 	}
 
 	// Verify legacy row survived partitioning migration intact!

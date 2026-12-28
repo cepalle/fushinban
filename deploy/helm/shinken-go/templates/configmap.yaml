@@ -25,8 +25,9 @@ data:
     {{- range $filename, $_ := .Values.config.extraFiles }}
     cfg_file={{ $filename }}
     {{- end }}
+    cfg_file=satellites.cfg
     cfg_dir=packs
-
+  satellites.cfg: |
     define arbiter {
         arbiter_name arbiter-1
         address      {{ $fullname }}-arbiter

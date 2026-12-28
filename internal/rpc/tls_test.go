@@ -386,3 +386,212 @@ func TestTLS_OneWayAndConfigValidation(t *testing.T) {
 		t.Fatalf("plain HTTP ping failed: resp=%+v err=%v", resp, err)
 	}
 }
+
+func TestReloadableTLS_ServerNextProtosPreservesHTTP2(t *testing.T) {
+	pki := generateTestPKI(t)
+	rel, err := NewReloadableTLSConfig(TLSConfig{
+		CertFile: pki.serverCertFile,
+		KeyFile:  pki.serverKeyFile,
+		CAFile:   pki.caFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvTLS, err := rel.ServerTLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkProtos := func(label string, protos []string) {
+		t.Helper()
+		if len(protos) != 2 || protos[0] != "h2" || protos[1] != "http/1.1" {
+			t.Fatalf("%s: expected NextProtos [h2 http/1.1], got %v", label, protos)
+		}
+	}
+	checkProtos("base", srvTLS.NextProtos)
+	if srvTLS.GetConfigForClient == nil {
+		t.Fatal("expected GetConfigForClient to be configured")
+	}
+	perClient, err := srvTLS.GetConfigForClient(&tls.ClientHelloInfo{})
+	if err != nil {
+		t.Fatalf("GetConfigForClient failed: %v", err)
+	}
+	checkProtos("GetConfigForClient", perClient.NextProtos)
+
+	// Verify real mTLS client negotiates HTTP/2 when server enables HTTP/2.
+	var gotProto string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotProto = r.Proto
+		WriteJSON(w, http.StatusOK, PingResponse{ConfigHash: "h2-ok"})
+	}))
+	srv.EnableHTTP2 = true
+	srv.TLS = srvTLS
+	srv.StartTLS()
+	defer srv.Close()
+
+	cli, err := NewClientWithTLS("", 5*time.Second, TLSConfig{
+		CertFile: pki.clientCertFile,
+		KeyFile:  pki.clientKeyFile,
+		CAFile:   pki.caFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := cli.Ping(context.Background(), srv.URL); err != nil || resp.ConfigHash != "h2-ok" {
+		t.Fatalf("HTTP/2 mTLS ping failed: resp=%+v err=%v", resp, err)
+	}
+	if gotProto != "HTTP/2.0" {
+		t.Fatalf("expected HTTP/2.0 over mTLS, got %q", gotProto)
+	}
+}
+
+func TestReloadableTLS_ClientCARotationAndStrictVerification(t *testing.T) {
+	dir := t.TempDir()
+
+	makeCA := func(cn string, serial int64) (*x509.Certificate, []byte, *ecdsa.PrivateKey) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(serial),
+			Subject:               pkix.Name{CommonName: cn},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().Add(24 * time.Hour),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert, der, key
+	}
+
+	writeLeaf := func(prefix string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, serial int64, ip string, dns string, notBefore, notAfter time.Time) (string, string, *x509.Certificate) {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: dns},
+			NotBefore:    notBefore,
+			NotAfter:     notAfter,
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		if ip != "" {
+			tmpl.IPAddresses = []net.IP{net.ParseIP(ip)}
+		}
+		if dns != "" {
+			tmpl.DNSNames = []string{dns}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certPath := filepath.Join(dir, prefix+".crt")
+		keyPath := filepath.Join(dir, prefix+".key")
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return certPath, keyPath, parsed
+	}
+
+	ca1, ca1DER, ca1Key := makeCA("ca-v1", 1)
+	ca2, ca2DER, ca2Key := makeCA("ca-v2", 2)
+
+	caFile := filepath.Join(dir, "ca.crt")
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca1DER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	srvCertFile, srvKeyFile, _ := writeLeaf("srv", ca1, ca1Key, 10, "127.0.0.1", "localhost", now.Add(-time.Hour), now.Add(24*time.Hour))
+	srv2CertFile, srv2KeyFile, _ := writeLeaf("srv2", ca2, ca2Key, 20, "127.0.0.1", "localhost", now.Add(-time.Hour), now.Add(24*time.Hour))
+	_, _, wrongHostCert := writeLeaf("wrong-host", ca1, ca1Key, 30, "", "other.internal", now.Add(-time.Hour), now.Add(24*time.Hour))
+	_, _, expiredCert := writeLeaf("expired", ca1, ca1Key, 40, "127.0.0.1", "localhost", now.Add(-48*time.Hour), now.Add(-24*time.Hour))
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /rpc/ping", func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, http.StatusOK, PingResponse{ConfigHash: "rotated"})
+	})
+
+	srv1TLS, err := (TLSConfig{CertFile: srvCertFile, KeyFile: srvKeyFile}).ServerTLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv1 := httptest.NewUnstartedServer(mux)
+	srv1.TLS = srv1TLS
+	srv1.StartTLS()
+	defer srv1.Close()
+
+	srv2TLS, err := (TLSConfig{CertFile: srv2CertFile, KeyFile: srv2KeyFile}).ServerTLSConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := httptest.NewUnstartedServer(mux)
+	srv2.TLS = srv2TLS
+	srv2.StartTLS()
+	defer srv2.Close()
+
+	cli, err := NewClientWithTLS("", 5*time.Second, TLSConfig{CAFile: caFile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Initially trusts CA1 only.
+	if resp, err := cli.Ping(ctx, srv1.URL); err != nil || resp.ConfigHash != "rotated" {
+		t.Fatalf("expected initial CA1 ping success, got resp=%+v err=%v", resp, err)
+	}
+	if _, err := cli.Ping(ctx, srv2.URL); err == nil {
+		t.Fatal("expected CA2 server to fail verification before CA rotation")
+	}
+
+	// Rotate CA file on disk to CA2 (bumped mtime) and verify same client picks it up live.
+	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca2DER}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(caFile, future, future)
+	cli.CloseIdleConnections()
+
+	if resp, err := cli.Ping(ctx, srv2.URL); err != nil || resp.ConfigHash != "rotated" {
+		t.Fatalf("expected CA2 ping success after dynamic CA rotation, got resp=%+v err=%v", resp, err)
+	}
+	if _, err := cli.Ping(ctx, srv1.URL); err == nil {
+		t.Fatal("expected old CA1 server to fail verification after rotating strictly to CA2")
+	}
+
+	// Direct VerifyConnection checks: hostname mismatch, expiry, and empty ServerName must fail.
+	ca1Pool := x509.NewCertPool()
+	ca1Pool.AddCert(ca1)
+	if err := verifyServerCertificateForHost(tls.ConnectionState{PeerCertificates: []*x509.Certificate{wrongHostCert}}, "127.0.0.1", ca1Pool); err == nil {
+		t.Fatal("expected wrong hostname cert to fail verification")
+	}
+	if err := verifyServerCertificateForHost(tls.ConnectionState{PeerCertificates: []*x509.Certificate{expiredCert}}, "127.0.0.1", ca1Pool); err == nil {
+		t.Fatal("expected expired cert to fail verification")
+	}
+	if err := verifyServerCertificateForHost(tls.ConnectionState{PeerCertificates: []*x509.Certificate{expiredCert}}, "", ca1Pool); err == nil {
+		t.Fatal("expected empty ServerName to fail verification")
+	}
+}

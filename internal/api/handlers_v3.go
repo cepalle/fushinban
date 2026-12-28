@@ -8,8 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -92,18 +95,186 @@ func normalizeETag(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func buildValidationIssues(path, content, detail string) []config.ValidationIssue {
-	if strings.TrimSpace(content) != "" {
-		res := config.ValidateText(path, content)
-		if len(res.Errors) > 0 {
-			return res.Errors
+var rpcHTTPStatusRe = regexp.MustCompile(`returned HTTP (\d{3})(?::\s*(.*))?$`)
+
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"connection refused", "connection reset", "no such host", "i/o timeout",
+		"arbiter url not configured", "bad gateway", "service unavailable",
+		"dial tcp", "eof", "transport", "broken pipe",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
 		}
 	}
-	return []config.ValidationIssue{{
+	return false
+}
+
+func decodeValidationErrorJSON(raw string) (code, detail string, issues []config.ValidationIssue) {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") {
+		return "", trimmed, nil
+	}
+	var body struct {
+		Error   string                   `json:"error"`
+		Message string                   `json:"message"`
+		Detail  string                   `json:"detail"`
+		Code    string                   `json:"code"`
+		Issues  []config.ValidationIssue `json:"issues"`
+		Errors  []config.ValidationIssue `json:"errors"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &body); err != nil {
+		return "", trimmed, nil
+	}
+	switch {
+	case strings.TrimSpace(body.Error) != "":
+		detail = strings.TrimSpace(body.Error)
+	case strings.TrimSpace(body.Message) != "":
+		detail = strings.TrimSpace(body.Message)
+	case strings.TrimSpace(body.Detail) != "":
+		detail = strings.TrimSpace(body.Detail)
+	}
+	code = strings.TrimSpace(body.Code)
+	if len(body.Issues) > 0 {
+		issues = body.Issues
+	} else if len(body.Errors) > 0 {
+		issues = body.Errors
+	}
+	return code, detail, issues
+}
+
+func (s *Server) writeConfigRPCError(w http.ResponseWriter, r *http.Request, object string, err error, fallbackMsg string, fromIfMatch bool) {
+	if object == "" {
+		object = "config"
+	}
+	// 1. Optional typed StructuredConfigError interface implemented by daemon clients.
+	var sce StructuredConfigError
+	if errors.As(err, &sce) {
+		status := sce.HTTPStatusCode()
+		if status < 400 || status >= 600 {
+			status = http.StatusUnprocessableEntity
+		}
+		code := sce.ErrorCode()
+		if code == "" {
+			code = defaultProblemCode(status)
+		}
+		detail := extractErrorDetail(err, fallbackMsg)
+		issues := sce.ValidationIssues()
+		if status == http.StatusUnprocessableEntity && len(issues) == 0 {
+			issues = []config.ValidationIssue{{Severity: "error", Object: object, Message: detail}}
+		}
+		writeProblemWithErrors(w, r, status, code, detail, issues)
+		return
+	}
+	// 2. Domain / store sentinel errors.
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		writeProblemReq(w, r, http.StatusNotFound, "not_found", extractErrorDetail(err, fallbackMsg))
+		return
+	}
+	if errors.Is(err, store.ErrConflict) {
+		status := http.StatusConflict
+		code := "conflict"
+		if fromIfMatch {
+			status = http.StatusPreconditionFailed
+			code = "precondition_failed"
+		}
+		writeProblemReq(w, r, status, code, extractErrorDetail(err, fallbackMsg))
+		return
+	}
+	// 3. Structured HTTP status embedded in rpc.Client errors ("returned HTTP NNN: {...}").
+	if err != nil {
+		if m := rpcHTTPStatusRe.FindStringSubmatch(err.Error()); len(m) >= 2 {
+			status, pErr := strconv.Atoi(m[1])
+			if pErr != nil {
+				status = http.StatusUnprocessableEntity
+			}
+			rawBody := ""
+			if len(m) >= 3 {
+				rawBody = m[2]
+			}
+			code, detail, issues := decodeValidationErrorJSON(rawBody)
+			if detail == "" {
+				detail = extractErrorDetail(err, fallbackMsg)
+			}
+			if status == http.StatusConflict && fromIfMatch {
+				status = http.StatusPreconditionFailed
+				code = "precondition_failed"
+			}
+			switch status {
+			case http.StatusForbidden:
+				if code == "" {
+					code = "read_only_config"
+				}
+				writeProblemReq(w, r, http.StatusForbidden, code, detail)
+				return
+			case http.StatusNotFound:
+				writeProblemReq(w, r, http.StatusNotFound, "not_found", detail)
+				return
+			case http.StatusBadRequest:
+				if code == "" {
+					code = "invalid_input"
+				}
+				writeProblemReq(w, r, http.StatusBadRequest, code, detail)
+				return
+			case http.StatusConflict:
+				if code == "" {
+					code = "conflict"
+				}
+				writeProblemReq(w, r, http.StatusConflict, code, detail)
+				return
+			case http.StatusPreconditionFailed:
+				if code == "" {
+					code = "precondition_failed"
+				}
+				writeProblemReq(w, r, http.StatusPreconditionFailed, code, detail)
+				return
+			case http.StatusUnprocessableEntity:
+				if code == "" {
+					code = "validation_failed"
+				}
+				if len(issues) == 0 {
+					issues = []config.ValidationIssue{{Severity: "error", Object: object, Message: detail}}
+				}
+				writeProblemWithErrors(w, r, http.StatusUnprocessableEntity, code, detail, issues)
+				return
+			default:
+				if status >= 500 {
+					s.writeBadGatewayError(w, r, "arbiter config operation failed", err)
+					return
+				}
+			}
+		}
+		if isNotFoundErr(err) {
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", extractErrorDetail(err, fallbackMsg))
+			return
+		}
+		if isTransportError(err) {
+			s.writeBadGatewayError(w, r, "arbiter config transport failed", err)
+			return
+		}
+	}
+	// 4. Explicit Arbiter rejection without HTTP status code -> 422 with structured issue.
+	detail := extractErrorDetail(err, fallbackMsg)
+	writeValidationProblem(w, r, detail, []config.ValidationIssue{{
 		Severity: "error",
-		Object:   path,
+		Object:   object,
 		Message:  detail,
-	}}
+	}})
 }
 
 // --- Contact Downtimes ---
@@ -388,9 +559,7 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		ExpectedSHA256: expectedSHA,
 	})
 	if err != nil || !resp.OK {
-		detail := extractErrorDetail(err, resp.Message)
-		issues := buildValidationIssues(req.Path, req.Content, detail)
-		writeValidationProblem(w, r, detail, issues)
+		s.writeConfigRPCError(w, r, req.Path, err, resp.Message, fromHeader)
 		return
 	}
 
@@ -439,26 +608,62 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var prevContent string
-	if existing, err := cf.GetConfigFile(r.Context(), relPath); err == nil && existing != nil {
-		prevContent = existing.Content
+	ifMatch := normalizeETag(r.Header.Get("If-Match"))
+	expectedSHA := strings.TrimSpace(r.URL.Query().Get("expected_sha256"))
+	fromHeader := false
+	if expectedSHA == "" && ifMatch != "" && ifMatch != "*" {
+		expectedSHA = ifMatch
+		fromHeader = true
 	}
 
-	if err := cf.DeleteConfigFile(r.Context(), relPath); err != nil {
-		if isNotFoundErr(err) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config file not found")
+	var prevContent string
+	existing, getErr := cf.GetConfigFile(r.Context(), relPath)
+	if getErr == nil && existing != nil {
+		prevContent = existing.Content
+		if expectedSHA != "" && expectedSHA != "*" && !strings.EqualFold(strings.TrimSpace(existing.SHA256), expectedSHA) {
+			status := http.StatusConflict
+			code := "sha256_mismatch"
+			if fromHeader {
+				status = http.StatusPreconditionFailed
+				code = "precondition_failed"
+			}
+			writeProblemReq(w, r, status, code, "config file has been modified concurrently; reload latest version before deleting")
 			return
 		}
-		detail := extractErrorDetail(err, "")
-		writeValidationProblem(w, r, detail, []config.ValidationIssue{{
-			Severity: "error",
-			Object:   relPath,
-			Message:  detail,
-		}})
+	} else if expectedSHA != "" && expectedSHA != "*" {
+		if getErr != nil && !isNotFoundErr(getErr) {
+			s.writeConfigRPCError(w, r, relPath, getErr, "", fromHeader)
+			return
+		}
+		status := http.StatusConflict
+		code := "sha256_mismatch"
+		if fromHeader {
+			status = http.StatusPreconditionFailed
+			code = "precondition_failed"
+		}
+		writeProblemReq(w, r, status, code, "expected config file does not exist")
 		return
 	}
 
 	actor := currentActor(r)
+	var delErr error
+	switch ext := cf.(type) {
+	case DeleteConfigFileRequestBroker:
+		delErr = ext.DeleteConfigFileWithRequest(r.Context(), rpc.DeleteConfigFileRequest{
+			Path:           relPath,
+			Author:         actor,
+			ExpectedSHA256: expectedSHA,
+		})
+	case SHAProtectedConfigFileBroker:
+		delErr = ext.DeleteConfigFileExpected(r.Context(), relPath, actor, expectedSHA)
+	default:
+		delErr = cf.DeleteConfigFile(r.Context(), relPath)
+	}
+	if delErr != nil {
+		s.writeConfigRPCError(w, r, relPath, delErr, "", fromHeader)
+		return
+	}
+
 	if prevContent != "" {
 		if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 			Path:            relPath,
@@ -503,6 +708,23 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id")
 		return
 	}
+	var optBody struct {
+		ExpectedSHA256 string `json:"expected_sha256"`
+	}
+	if r.Body != nil {
+		if decErr := decodeJSONWithWriter(w, r, &optBody); decErr != nil && !errors.Is(decErr, io.EOF) {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+			return
+		}
+	}
+	ifMatch := normalizeETag(r.Header.Get("If-Match"))
+	expectedSHA := strings.TrimSpace(optBody.ExpectedSHA256)
+	fromHeader := false
+	if expectedSHA == "" && ifMatch != "" && ifMatch != "*" {
+		expectedSHA = ifMatch
+		fromHeader = true
+	}
+
 	rev, err := s.configRevStore.GetConfigRevision(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -516,24 +738,53 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 	targetContent := rev.Content
 	current, getErr := cf.GetConfigFile(r.Context(), rev.Path)
 	if getErr == nil && current != nil {
+		if expectedSHA != "" && expectedSHA != "*" && !strings.EqualFold(strings.TrimSpace(current.SHA256), expectedSHA) {
+			status := http.StatusConflict
+			code := "sha256_mismatch"
+			if fromHeader {
+				status = http.StatusPreconditionFailed
+				code = "precondition_failed"
+			}
+			writeProblemReq(w, r, status, code, "config file has been modified concurrently; reload latest version before rollback")
+			return
+		}
+		if expectedSHA == "" {
+			expectedSHA = strings.TrimSpace(current.SHA256)
+		}
 		if current.Content == rev.Content && rev.PreviousContent != "" {
 			targetContent = rev.PreviousContent
 		}
-	} else if rev.Content == "" && rev.PreviousContent != "" {
-		targetContent = rev.PreviousContent
+	} else {
+		if expectedSHA != "" && expectedSHA != "*" {
+			if getErr != nil && !isNotFoundErr(getErr) {
+				s.writeConfigRPCError(w, r, rev.Path, getErr, "", fromHeader)
+				return
+			}
+			status := http.StatusConflict
+			code := "sha256_mismatch"
+			if fromHeader {
+				status = http.StatusPreconditionFailed
+				code = "precondition_failed"
+			}
+			writeProblemReq(w, r, status, code, "expected config file does not exist")
+			return
+		}
+		if rev.Content == "" && rev.PreviousContent != "" {
+			targetContent = rev.PreviousContent
+		}
 	}
 
 	actor := currentActor(r)
 	rollbackMsg := fmt.Sprintf("Rollback revision #%d", rev.ID)
 	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
-		Path:    rev.Path,
-		Content: targetContent,
-		Author:  actor,
-		Message: rollbackMsg,
+		Path:           rev.Path,
+		Content:        targetContent,
+		Author:         actor,
+		Message:        rollbackMsg,
+		ExpectedSHA256: expectedSHA,
 	})
 	if err != nil || !resp.OK {
-		detail := extractErrorDetail(err, resp.Message)
-		writeValidationProblem(w, r, detail, buildValidationIssues(rev.Path, targetContent, detail))
+		s.writeConfigRPCError(w, r, rev.Path, err, resp.Message, fromHeader)
 		return
 	}
 
@@ -664,8 +915,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		Message: msg,
 	})
 	if saveErr != nil || !resp.OK {
-		detail := extractErrorDetail(saveErr, resp.Message)
-		writeValidationProblem(w, r, detail, buildValidationIssues(targetPath, report.CombinedCfg, detail))
+		s.writeConfigRPCError(w, r, targetPath, saveErr, resp.Message, false)
 		return
 	}
 
@@ -759,8 +1009,7 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 		Message: msg,
 	})
 	if err != nil || !resp.OK {
-		detail := extractErrorDetail(err, resp.Message)
-		writeValidationProblem(w, r, detail, buildValidationIssues(relPath, content, detail))
+		s.writeConfigRPCError(w, r, relPath, err, resp.Message, false)
 		return
 	}
 

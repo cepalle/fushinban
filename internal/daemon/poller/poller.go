@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +41,7 @@ type Options struct {
 	Port         int
 	Token        string
 	TLS          rpc.TLSConfig
+	AuthOptions  rpc.AuthOptions
 	Version      string
 	Workers      int
 	DrainTimeout time.Duration
@@ -59,10 +62,12 @@ type Daemon struct {
 	client    *rpc.Client
 	startedAt time.Time
 
-	mu         sync.RWMutex
-	active     bool
-	configHash string
-	schedulers []rpc.PeerEndpoint
+	mu          sync.RWMutex
+	active      bool
+	configHash  string
+	schedulers  []rpc.PeerEndpoint
+	leaderEpoch atomic.Int64
+	flusher     atomic.Pointer[schedulerResultHub]
 
 	pollCursor atomic.Uint64
 	executed   atomic.Int64
@@ -96,11 +101,15 @@ func New(opts Options) (*Daemon, error) {
 	logger := opts.Logger.With("daemon", opts.Name, "role", "poller")
 
 	// Fail closed when TLS is configured but cannot be initialized.
-	client, err := rpc.NewClientWithTLS(opts.Token, 10*time.Second, opts.TLS)
+	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
+		Token:   opts.Token,
+		Timeout: 10 * time.Second,
+		TLS:     opts.TLS,
+		Role:    string(domain.RolePoller),
+	})
 	if err != nil {
 		return nil, fmt.Errorf("poller rpc tls client: %w", err)
 	}
-	client.SetRole("poller")
 
 	return &Daemon{
 		opts:      opts,
@@ -114,9 +123,45 @@ func New(opts Options) (*Daemon, error) {
 
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /rpc/ping", d.handlePing)
-	mux.HandleFunc("POST /rpc/config", d.handlePushConfig)
-	return rpc.AuthMiddleware(d.opts.Token, mux)
+	arbiterOnly := []string{string(domain.RoleArbiter)}
+
+	mux.Handle("GET /rpc/ping", d.wrapAuth(http.HandlerFunc(d.handlePing)))
+	mux.Handle("POST /rpc/config", d.wrapAuth(http.HandlerFunc(d.handlePushConfig), arbiterOnly...))
+	return rpc.RequestIDMiddleware(mux)
+}
+
+func envAllowInsecureRPC() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_ALLOW_INSECURE_RPC")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func (d *Daemon) wrapAuth(next http.Handler, allowedRoles ...string) http.Handler {
+	opts := d.opts.AuthOptions
+	if d.opts.Token == "" && len(opts.RoleTokens) == 0 && !opts.RequireMTLS && !opts.AllowInsecure && !opts.AllowLoopback {
+		opts.AllowLoopback = true
+		if envAllowInsecureRPC() {
+			opts.AllowInsecure = true
+		}
+	}
+
+	enforceRoles := len(allowedRoles) > 0 && (len(opts.RoleTokens) > 0 || opts.RequireMTLS || len(opts.AllowedRoles) > 0)
+	if enforceRoles {
+		opts.AllowedRoles = allowedRoles
+		return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, next)
+	}
+
+	inner := next
+	if len(allowedRoles) > 0 {
+		roleGuard := rpc.RoleAuthMiddleware(allowedRoles...)(next)
+		inner = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.TrimSpace(r.Header.Get(rpc.RoleHeader)) != "" || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0) {
+				roleGuard.ServeHTTP(w, r)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, inner)
 }
 
 type job struct {
@@ -198,11 +243,26 @@ func (h *schedulerResultHub) enqueue(schedURL string, res domain.CheckResult) bo
 	}
 }
 
+func (h *schedulerResultHub) prune(activeURLs map[string]bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	for url, ch := range h.queues {
+		if !activeURLs[url] {
+			delete(h.queues, url)
+			close(ch)
+		}
+	}
+}
+
 func (h *schedulerResultHub) closeAndWait() {
 	h.mu.Lock()
 	if !h.closed {
 		h.closed = true
-		for _, ch := range h.queues {
+		for url, ch := range h.queues {
+			delete(h.queues, url)
 			close(ch)
 		}
 	}
@@ -226,10 +286,13 @@ func (h *schedulerResultHub) runSchedulerFlusher(schedURL string, ch <-chan doma
 		if h.flushCtx.Err() != nil {
 			return
 		}
+		le, se := h.daemon.epochsForSchedulerURL(schedURL)
 		rpcCtx, cancel := context.WithTimeout(h.flushCtx, submitRPCTimeout)
 		err := h.daemon.client.SubmitResults(rpcCtx, schedURL, rpc.SubmitResultsRequest{
-			PollerName: h.daemon.opts.Name,
-			Results:    send,
+			PollerName:     h.daemon.opts.Name,
+			Results:        send,
+			LeaderEpoch:    le,
+			SchedulerEpoch: se,
 		})
 		cancel()
 		if err != nil && h.runCtx.Err() == nil {
@@ -268,6 +331,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	jobs := make(chan job, d.opts.Workers*2)
 	flusher := newSchedulerResultHub(d, ctx, flushCtx, max(resultQueueCapacity, d.opts.Workers*2))
+	d.flusher.Store(flusher)
+	defer d.flusher.Store(nil)
 
 	var wg sync.WaitGroup
 	for range d.opts.Workers {
@@ -463,12 +528,15 @@ func (d *Daemon) pollOnce(ctx context.Context, jobs chan job) {
 		}
 		schedURL := u
 		g.Go(func() error {
+			le, se := d.epochsForSchedulerURL(schedURL)
 			leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
 			resp, err := d.client.LeaseChecks(leaseCtx, schedURL, rpc.LeaseChecksRequest{
-				PollerName: d.opts.Name,
-				Realm:      d.opts.Realm,
-				Max:        maxLease,
+				PollerName:     d.opts.Name,
+				Realm:          d.opts.Realm,
+				Max:            maxLease,
+				LeaderEpoch:    le,
+				SchedulerEpoch: se,
 			})
 			if err != nil {
 				if ctx.Err() == nil {
@@ -524,21 +592,59 @@ func (d *Daemon) Info() domain.DaemonInfo {
 	}
 }
 
+func (d *Daemon) epochsForSchedulerURL(schedURL string) (leaderEpoch, schedEpoch int64) {
+	leaderEpoch = d.leaderEpoch.Load()
+	d.mu.RLock()
+	for _, s := range d.schedulers {
+		if s.BaseURL() == schedURL {
+			schedEpoch = s.SchedulerEpoch
+			if s.LeaderEpoch > leaderEpoch {
+				leaderEpoch = s.LeaderEpoch
+			}
+			break
+		}
+	}
+	d.mu.RUnlock()
+	return leaderEpoch, schedEpoch
+}
+
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
 	info := d.Info()
-	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{Info: info, ConfigHash: info.ConfigHash, Stats: info.Stats})
+	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+		Info:        info,
+		ConfigHash:  info.ConfigHash,
+		Stats:       info.Stats,
+		LeaderEpoch: d.leaderEpoch.Load(),
+	})
 }
 
 func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	var req rpc.PushConfigRequest
-	if err := rpc.DecodeJSON(r, &req); err != nil {
+	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	curLeader := d.leaderEpoch.Load()
+	if req.LeaderEpoch > 0 && req.LeaderEpoch < curLeader {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return
+	}
+	if req.LeaderEpoch > curLeader {
+		d.leaderEpoch.Store(req.LeaderEpoch)
+	}
+	activeURLs := make(map[string]bool, len(req.Peers.Schedulers))
+	for _, s := range req.Peers.Schedulers {
+		if s.Active {
+			activeURLs[s.BaseURL()] = true
+		}
 	}
 	d.mu.Lock()
 	d.active = req.Active
 	d.configHash = req.ConfigHash
-	d.schedulers = req.Peers.Schedulers
+	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	d.mu.Unlock()
+	if hub := d.flusher.Load(); hub != nil {
+		hub.prune(activeURLs)
+	}
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

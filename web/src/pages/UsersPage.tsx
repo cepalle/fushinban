@@ -6,6 +6,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Pencil, Shield, ShieldAlert, Trash2, UserPlus, Users, X } from 'lucide-react';
 import { api } from '../api/client';
 import type { AuthUser, UserRole } from '../api/types';
+import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 
 const roleBadgeStyles: Record<UserRole, string> = {
@@ -15,8 +16,8 @@ const roleBadgeStyles: Record<UserRole, string> = {
 };
 
 const roleDescriptions: Record<UserRole, string> = {
-  admin: 'Full cluster control, Arbiter hot reload, and Users & RBAC management',
-  operator: 'Force checks, acknowledgements, downtimes, comments, passive results & discovery scans',
+  admin: 'Full cluster control, Arbiter hot reload, discovery scans & Users & RBAC management',
+  operator: 'Force checks, acknowledgements, downtimes, comments & passive results',
   viewer: 'Read-only visibility across tactical overview, topology, history, config & Livestatus',
 };
 
@@ -35,14 +36,17 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const isAdmin = user.role === 'admin';
 
   const {
-    data: users = [],
+    data: usersData,
     isLoading,
+    isError: loadIsError,
     error: loadError,
+    refetch: refetchUsers,
   } = useQuery({
     queryKey: ['users'],
     queryFn: api.listUsers,
     enabled: isAdmin,
   });
+  const users = usersData ?? [];
 
   const [createOpen, setCreateOpen] = useState(false);
   const [newUsername, setNewUsername] = useState('');
@@ -215,12 +219,15 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         ))}
       </div>
 
-      {loadError && (
-        <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-600 dark:text-rose-300">
-          {loadError instanceof Error ? loadError.message : 'Failed to load users'}
-        </div>
-      )}
-
+      <QueryStateGuard
+        isLoading={isLoading}
+        isError={loadIsError}
+        error={loadError}
+        hasData={usersData !== undefined}
+        loadingLabel="Loading users…"
+        title="Unable to load cluster users"
+        onRetry={() => void refetchUsers()}
+      >
       <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
         <table className="w-full text-left text-sm">
           <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
@@ -233,13 +240,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-            {isLoading ? (
-              <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
-                  Loading users…
-                </td>
-              </tr>
-            ) : users.length === 0 ? (
+            {users.length === 0 ? (
               <tr>
                 <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
                   No users configured.
@@ -296,6 +297,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </tbody>
         </table>
       </div>
+      </QueryStateGuard>
 
       {/* New User Modal */}
       {createOpen && (

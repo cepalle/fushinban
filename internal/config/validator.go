@@ -11,6 +11,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/macro"
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
 
@@ -387,6 +388,13 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 		if nw.MinBusinessImpact < domain.ImpactMinimal || nw.MinBusinessImpact > domain.ImpactCritical {
 			addErr(obj, fmt.Sprintf("min_business_impact %d out of range (0..5)", nw.MinBusinessImpact))
+		}
+	}
+
+	// Validate command_line quoting/tokenization syntax at compile time.
+	for name, cmd := range cfg.Commands {
+		if _, err := macro.SplitCommandLine(cmd.CommandLine); err != nil {
+			addErr("command:"+name, fmt.Sprintf("invalid command_line syntax: %v", err))
 		}
 	}
 

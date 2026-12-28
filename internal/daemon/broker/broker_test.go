@@ -469,29 +469,32 @@ func TestBroker_BrokCursorResetsAfterSchedulerRestart(t *testing.T) {
 
 		switch call {
 		case 1:
-			// Initial run reaches high sequence number 100.
+			// Initial run reaches high sequence number 100 at epoch 1.
 			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
-				Broks:   []domain.Brok{{Seq: 100, Type: domain.BrokInitialSync, Timestamp: now, Source: "sched-1", Payload: initV1}},
-				LastSeq: 100,
+				Broks:          []domain.Brok{{Seq: 100, Type: domain.BrokInitialSync, Timestamp: now, Source: "sched-1", Payload: initV1}},
+				LastSeq:        100,
+				SchedulerEpoch: 1,
 			})
 		case 2:
-			// Scheduler restarted with brokSeq=0 before config push -> empty Reset=true.
-			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{Reset: true, LastSeq: 0})
+			// Scheduler restarted (BootID -> epoch 2) with brokSeq=0 before config push -> empty Reset=true.
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{Reset: true, LastSeq: 0, SchedulerEpoch: 2})
 		case 3:
-			// Next poll gets fresh broks starting at seq 1..2; also test Reset=true with lower LastSeq.
+			// Next poll gets fresh broks starting at seq 1..2 at epoch 2.
 			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
-				Reset:   true,
-				Broks:   []domain.Brok{{Seq: 2, Type: domain.BrokInitialSync, Timestamp: now.Add(time.Second), Source: "sched-1", Payload: initV2}},
-				LastSeq: 2,
+				Reset:          true,
+				Broks:          []domain.Brok{{Seq: 2, Type: domain.BrokInitialSync, Timestamp: now.Add(time.Second), Source: "sched-1", Payload: initV2}},
+				LastSeq:        2,
+				SchedulerEpoch: 2,
 			})
 		case 4:
-			// Subsequent incremental brok after cursor reset to 2.
+			// Subsequent incremental brok after cursor reset to 2 at epoch 2.
 			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
-				Broks:   []domain.Brok{{Seq: 3, Type: domain.BrokHostStatus, Timestamp: now.Add(2 * time.Second), Source: "sched-1", Payload: updateV3}},
-				LastSeq: 3,
+				Broks:          []domain.Brok{{Seq: 3, Type: domain.BrokHostStatus, Timestamp: now.Add(2 * time.Second), Source: "sched-1", Payload: updateV3}},
+				LastSeq:        3,
+				SchedulerEpoch: 2,
 			})
 		default:
-			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{LastSeq: 3})
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{LastSeq: 3, SchedulerEpoch: 2})
 		}
 	})))
 	defer schedSrv.Close()

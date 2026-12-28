@@ -5,7 +5,10 @@ package rpc
 import (
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,23 +16,125 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
-	"testing"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/domain"
 )
 
 const (
-	TokenHeader = "X-Shinken-Token" // #nosec G101 -- HTTP header name constant, not a credential
+	TokenHeader       = "X-Shinken-Token" // #nosec G101 -- HTTP header name constant, not a credential
+	RequestIDHeader   = "X-Request-ID"
+	TraceparentHeader = "traceparent"
 
-	// DefaultMaxRPCBodyBytes caps RPC JSON request bodies (128 MiB to support
-	// large compiled PushConfigRequest payloads without unbounded memory growth).
-	DefaultMaxRPCBodyBytes int64 = 128 << 20
+	maxTraceHeaderLen = 128
+
+	// SmallMaxRPCBodyBytes caps standard RPC JSON request bodies (4 MiB).
+	SmallMaxRPCBodyBytes int64 = 4 << 20
+	// LargeMaxRPCBodyBytes caps large RPC JSON request bodies such as compiled
+	// PushConfigRequest payloads (128 MiB).
+	LargeMaxRPCBodyBytes int64 = 128 << 20
+	// DefaultMaxRPCBodyBytes aliases LargeMaxRPCBodyBytes for backward compatibility
+	// with DecodeJSONWithLimit callers passing maxBytes <= 0.
+	DefaultMaxRPCBodyBytes int64 = LargeMaxRPCBodyBytes
 )
 
 type rpcCtxKey string
 
-const rpcVerifiedRoleKey rpcCtxKey = "shinken_rpc_verified_role"
+const (
+	rpcVerifiedRoleKey rpcCtxKey = "shinken_rpc_verified_role"
+	rpcRequestIDKey    rpcCtxKey = "shinken_rpc_request_id"
+	rpcTraceparentKey  rpcCtxKey = "shinken_rpc_traceparent"
+)
+
+var knownDaemonRoles = []string{
+	string(domain.RoleArbiter),
+	string(domain.RoleScheduler),
+	string(domain.RolePoller),
+	string(domain.RoleReactionner),
+	string(domain.RoleBroker),
+	string(domain.RoleReceiver),
+}
+
+// WithRequestID returns a child context carrying the given request ID.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, rpcRequestIDKey, strings.TrimSpace(id))
+}
+
+// RequestIDFromContext extracts the request ID stored in ctx, if any.
+func RequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if id, ok := ctx.Value(rpcRequestIDKey).(string); ok {
+		return id
+	}
+	return ""
+}
+
+// WithTraceparent returns a child context carrying the given W3C traceparent value.
+func WithTraceparent(ctx context.Context, tp string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, rpcTraceparentKey, strings.TrimSpace(tp))
+}
+
+// TraceparentFromContext extracts the W3C traceparent value stored in ctx, if any.
+func TraceparentFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if tp, ok := ctx.Value(rpcTraceparentKey).(string); ok {
+		return tp
+	}
+	return ""
+}
+
+func sanitizeTraceHeader(val string, maxLen int) string {
+	val = strings.TrimSpace(val)
+	if val == "" || len(val) > maxLen {
+		return ""
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x20 || val[i] > 0x7e {
+			return ""
+		}
+	}
+	return val
+}
+
+func generateRequestID() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("req-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf[:])
+}
+
+// RequestIDMiddleware extracts or generates X-Request-ID, echoes it on the
+// response, and propagates both X-Request-ID and traceparent in request context.
+func RequestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := sanitizeTraceHeader(r.Header.Get(RequestIDHeader), maxTraceHeaderLen)
+		if reqID == "" {
+			reqID = generateRequestID()
+		}
+		w.Header().Set(RequestIDHeader, reqID)
+
+		ctx := WithRequestID(r.Context(), reqID)
+		if tp := sanitizeTraceHeader(r.Header.Get(TraceparentHeader), maxTraceHeaderLen); tp != "" {
+			ctx = WithTraceparent(ctx, tp)
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
 
 // AuthOptions configures fail-closed RPC authentication and role ACLs.
 type AuthOptions struct {
@@ -91,20 +196,34 @@ func isLoopbackRemote(remoteAddr string) bool {
 	return addr.Unmap().IsLoopback()
 }
 
-// AuthMiddleware enforces X-Shinken-Token when token is non-empty.
-// When token is empty, requests from non-loopback peers are rejected (fail-closed)
-// unless SHINKEN_ALLOW_INSECURE_RPC=true is explicitly set.
+func hasVerifiedMTLS(r *http.Request) bool {
+	return r != nil && r.TLS != nil && len(r.TLS.VerifiedChains) > 0
+}
+
+func verifiedLeafCert(r *http.Request) *x509.Certificate {
+	if r == nil || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+		return nil
+	}
+	return r.TLS.VerifiedChains[0][0]
+}
+
+// AuthMiddleware enforces X-Shinken-Token when token is non-empty, while always
+// allowing verified mTLS peers when token is empty. When token is empty and no
+// verified mTLS client certificate is present, requests from non-loopback peers
+// are rejected (fail-closed) unless SHINKEN_ALLOW_INSECURE_RPC=true is set.
 func AuthMiddleware(token string, next http.Handler) http.Handler {
 	if token != "" {
 		return AuthMiddlewareWithOptions(token, AuthOptions{}, next)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if envAllowInsecureRPC() || isLoopbackRemote(r.RemoteAddr) {
+		if hasVerifiedMTLS(r) {
+			if certRole := extractCertRole(verifiedLeafCert(r)); certRole != "" {
+				r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, certRole))
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
-		// Allow Go's httptest.NewRequest synthetic in-process default ONLY under `go test`.
-		if testing.Testing() && r.RemoteAddr == "192.0.2.1:1234" && r.Host == "example.com" {
+		if envAllowInsecureRPC() || isLoopbackRemote(r.RemoteAddr) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -114,14 +233,36 @@ func AuthMiddleware(token string, next http.Handler) http.Handler {
 	})
 }
 
-// RequireAuth enforces strict fail-closed token authentication on every request
-// (including loopback) with no implicit fallback.
+// RequireAuth enforces strict fail-closed authentication on every request
+// (including loopback) with no implicit fallback. Verified mTLS client
+// certificates authenticate the peer even when token is empty.
 func RequireAuth(token string, next http.Handler) http.Handler {
 	return AuthMiddlewareWithOptions(token, AuthOptions{}, next)
 }
 
 // AuthMiddlewareWithOptions enforces fail-closed RPC authentication supporting
-// shared tokens, per-role tokens, mTLS client certificate enforcement, and role ACLs.
+// pure mTLS client certificates, shared tokens, per-role tokens, and role ACLs.
+//
+// Authentication rules:
+//   - If opts.RequireMTLS is true, requests without a verified TLS client
+//     certificate chain are rejected with 401.
+//   - If a verified mTLS client certificate chain is present:
+//   - When no shared or per-role tokens are configured, the peer is
+//     authenticated by mTLS alone.
+//   - When opts.RequireMTLS is true and X-Shinken-Token is absent, the peer
+//     is authenticated by mTLS alone (a supplied token is still validated and
+//     rejected with 401 if invalid).
+//   - When neither shared nor per-role tokens are configured and no verified
+//     mTLS chain is present, requests fail closed unless opts.AllowInsecure or
+//     (opts.AllowLoopback && loopback peer) is set.
+//
+// Role binding precedence (enforced by RoleAuthMiddleware):
+//  1. Verified mTLS client certificate role (SAN URI spiffe://.../role/<r> or
+//     role:<r>, then OU, CN, SAN DNSNames matching role:<r> or a canonical
+//     daemon role / shinken-<role>) — never overridable by header or token.
+//  2. Verified per-role token role bound by this middleware.
+//  3. X-Shinken-Role header (only when the verified mTLS cert carries no role
+//     or when authenticated with a shared token without mTLS).
 func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler) http.Handler {
 	handler := next
 	if len(opts.AllowedRoles) > 0 {
@@ -142,14 +283,28 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if opts.RequireMTLS && (r.TLS == nil || len(r.TLS.VerifiedChains) == 0) {
+		mtlsVerified := hasVerifiedMTLS(r)
+		if opts.RequireMTLS && !mtlsVerified {
 			WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "mTLS client certificate required"})
 			return
 		}
 
-		// When neither shared token nor per-role tokens are configured, fail closed
-		// unless AllowInsecure or AllowLoopback (for loopback peers) was explicitly opted in.
+		certRole := ""
+		if mtlsVerified {
+			certRole = extractCertRole(verifiedLeafCert(r))
+		}
+
+		// When neither shared token nor per-role tokens are configured, accept
+		// verified mTLS peers directly; otherwise fail closed unless explicitly
+		// opted in via AllowInsecure or AllowLoopback.
 		if len(wantShared) == 0 && len(roleTokens) == 0 {
+			if mtlsVerified {
+				if certRole != "" {
+					r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, certRole))
+				}
+				handler.ServeHTTP(w, r)
+				return
+			}
 			if opts.AllowInsecure || (opts.AllowLoopback && isLoopbackRemote(r.RemoteAddr)) {
 				handler.ServeHTTP(w, r)
 				return
@@ -160,6 +315,13 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 
 		got := []byte(r.Header.Get(TokenHeader))
 		if len(got) == 0 {
+			if opts.RequireMTLS && mtlsVerified {
+				if certRole != "" {
+					r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, certRole))
+				}
+				handler.ServeHTTP(w, r)
+				return
+			}
 			WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing rpc token"})
 			return
 		}
@@ -182,7 +344,10 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 			return
 		}
 
-		if matchedRole != "" {
+		// Verified mTLS cert role always takes precedence over per-role token role.
+		if certRole != "" {
+			r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, certRole))
+		} else if matchedRole != "" {
 			r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, matchedRole))
 		}
 		handler.ServeHTTP(w, r)
@@ -190,10 +355,13 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 }
 
 // RoleAuthMiddleware restricts an RPC handler to callers holding one of allowedRoles.
-// Role resolution priority:
-//  1. Verified mTLS client certificate (OU, CN, or SAN DNSNames) — never overridable by header.
+// Role resolution precedence:
+//  1. Verified mTLS client certificate role (SAN URI spiffe://.../role/<r> or
+//     role:<r>, then OU, CN, SAN DNSNames matching role:<r> or a canonical
+//     daemon role / shinken-<role>) — never overridable by header or token.
 //  2. Verified per-role token role stored by AuthMiddlewareWithOptions.
-//  3. X-Shinken-Role header (for shared-token clusters without mTLS).
+//  3. X-Shinken-Role header (for mTLS peers whose cert carries no role, or
+//     shared-token deployments without mTLS).
 func RoleAuthMiddleware(allowedRoles ...string) func(http.Handler) http.Handler {
 	allowed := make(map[string]bool, len(allowedRoles))
 	for _, r := range allowedRoles {
@@ -216,31 +384,19 @@ func RoleAuthMiddleware(allowedRoles ...string) func(http.Handler) http.Handler 
 }
 
 func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
-	// 1. mTLS verified client certificate identity takes strict precedence.
-	if r.TLS != nil && len(r.TLS.VerifiedChains) > 0 && len(r.TLS.VerifiedChains[0]) > 0 {
-		leaf := r.TLS.VerifiedChains[0][0]
-		for _, ou := range leaf.Subject.OrganizationalUnit {
-			if matchesAllowedRole(ou, allowed) {
-				return true
-			}
+	// 1. Verified mTLS client certificate role takes strict precedence.
+	if leaf := verifiedLeafCert(r); leaf != nil {
+		if certRole := extractCertRole(leaf); certRole != "" {
+			return matchesAllowedRole(certRole, allowed)
 		}
-		if matchesAllowedRole(leaf.Subject.CommonName, allowed) {
-			return true
-		}
-		for _, dns := range leaf.DNSNames {
-			if matchesAllowedRole(dns, allowed) {
-				return true
-			}
-		}
-		return false
 	}
 
-	// 2. Per-role token identity verified by AuthMiddlewareWithOptions.
+	// 2. Verified role bound in context (from cert or per-role token).
 	if verifiedRole, ok := r.Context().Value(rpcVerifiedRoleKey).(string); ok && verifiedRole != "" {
-		return allowed[strings.ToLower(strings.TrimSpace(verifiedRole))]
+		return matchesAllowedRole(verifiedRole, allowed)
 	}
 
-	// 3. Explicit X-Shinken-Role header (shared-token deployments without mTLS).
+	// 3. Explicit X-Shinken-Role header (role-less mTLS cert or shared-token without mTLS).
 	if hdrRole := strings.ToLower(strings.TrimSpace(r.Header.Get(RoleHeader))); hdrRole != "" {
 		return allowed[hdrRole]
 	}
@@ -248,9 +404,82 @@ func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
 	return false
 }
 
+// extractCertRole extracts a daemon role from a verified client leaf certificate.
+// Precedence: SAN URI (spiffe://.../role/<r> or role:<r>), Subject OU, Subject CN,
+// then SAN DNSNames.
+func extractCertRole(leaf *x509.Certificate) string {
+	if leaf == nil {
+		return ""
+	}
+	for _, u := range leaf.URIs {
+		if role := extractRoleFromURI(u); role != "" {
+			return role
+		}
+	}
+	for _, ou := range leaf.Subject.OrganizationalUnit {
+		if role := extractRoleFromName(ou); role != "" {
+			return role
+		}
+	}
+	if role := extractRoleFromName(leaf.Subject.CommonName); role != "" {
+		return role
+	}
+	for _, dns := range leaf.DNSNames {
+		if role := extractRoleFromName(dns); role != "" {
+			return role
+		}
+	}
+	return ""
+}
+
+func extractRoleFromURI(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	case "spiffe":
+		parts := strings.Split(strings.ToLower(u.Path), "/")
+		for i := 0; i+1 < len(parts); i++ {
+			if parts[i] == "role" {
+				if r := strings.TrimSpace(parts[i+1]); r != "" {
+					return r
+				}
+			}
+		}
+	case "role":
+		if r := strings.TrimSpace(strings.ToLower(u.Opaque)); r != "" {
+			return r
+		}
+	}
+	return ""
+}
+
+func extractRoleFromName(candidate string) string {
+	c := strings.ToLower(strings.TrimSpace(candidate))
+	if c == "" {
+		return ""
+	}
+	if strings.HasPrefix(c, "role:") {
+		return strings.TrimSpace(strings.TrimPrefix(c, "role:"))
+	}
+	trimmed := strings.TrimPrefix(c, "shinken-")
+	for _, role := range knownDaemonRoles {
+		if matchesRoleToken(trimmed, role) {
+			return role
+		}
+	}
+	return ""
+}
+
+func matchesRoleToken(candidate, role string) bool {
+	return candidate == role ||
+		strings.HasPrefix(candidate, role+"-") ||
+		strings.HasPrefix(candidate, role+".")
+}
+
 // matchesAllowedRole checks exact role matches ("scheduler"), prefixed forms
 // ("role:scheduler", "shinken-scheduler"), and instance names ("scheduler-1",
-// "scheduler.shinken.local").
+// "scheduler.shinken.local", "shinken-scheduler-1").
 func matchesAllowedRole(candidate string, allowed map[string]bool) bool {
 	c := strings.ToLower(strings.TrimSpace(candidate))
 	if c == "" {
@@ -260,8 +489,9 @@ func matchesAllowedRole(candidate string, allowed map[string]bool) bool {
 	if allowed[c] {
 		return true
 	}
+	trimmed := strings.TrimPrefix(c, "shinken-")
 	for role := range allowed {
-		if strings.HasPrefix(c, role+"-") || strings.HasPrefix(c, role+".") || strings.HasPrefix(c, "shinken-"+role) {
+		if matchesRoleToken(c, role) || matchesRoleToken(trimmed, role) {
 			return true
 		}
 	}
@@ -276,9 +506,10 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // DecodeJSON decodes a bounded JSON request body (supporting optional gzip compression)
-// up to DefaultMaxRPCBodyBytes (128 MiB).
+// up to SmallMaxRPCBodyBytes (4 MiB). Callers accepting large payloads such as
+// PushConfigRequest should use DecodeJSONWithLimit with LargeMaxRPCBodyBytes.
 func DecodeJSON(r *http.Request, dst any) error {
-	return DecodeJSONWithLimit(nil, r, dst, DefaultMaxRPCBodyBytes)
+	return DecodeJSONWithLimit(nil, r, dst, SmallMaxRPCBodyBytes)
 }
 
 // DecodeJSONWithLimit decodes a bounded JSON request body using the real ResponseWriter

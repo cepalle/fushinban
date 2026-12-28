@@ -31,8 +31,8 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.26'
       - name: Check formatting
@@ -40,11 +40,11 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Lint (golangci-lint)
-        uses: golangci/golangci-lint-action@v10
+        uses: golangci/golangci-lint-action@cc093231b8ee9ab1ca0dcfd8cd421bed99bc4d2d # v10
         with:
           version: v2.16.0
       - name: Vulnerability scan (govulncheck)
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Validate configs & packs
         run: |
           go run ./cmd/shinken check-config --config-dir ./configs/demo
@@ -81,12 +81,14 @@ jobs:
             done
           done
           echo "Completed ${ran} fuzz smoke target(s) cleanly."
+      - name: Go benchmark sanity check
+        run: go test -run='^$' -bench=. -benchtime=100ms ./internal/api ./internal/config ./internal/graph ./internal/macro ./internal/perfdata ./internal/trigger
 
   backend-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: '1.26'
       - name: Vet on Windows
@@ -106,8 +108,8 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
@@ -128,15 +130,18 @@ jobs:
   helm:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-helm@v4
-      - name: Install kubeconform
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - name: Install kubeconform (SHA-256 verified)
         shell: bash
         run: |
           set -euo pipefail
           KUBECONFORM_VERSION="v0.6.7"
-          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
-            | tar -xz -C /tmp kubeconform
+          KUBECONFORM_SHA256="95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73"
+          TARBALL="/tmp/kubeconform-linux-amd64.tar.gz"
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" -o "${TARBALL}"
+          echo "${KUBECONFORM_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xz -C /tmp -f "${TARBALL}" kubeconform
           sudo install -m 0755 /tmp/kubeconform /usr/local/bin/kubeconform
           kubeconform -v
       - name: Lint & render Helm chart (default + strict production profiles)
@@ -180,9 +185,18 @@ jobs:
             > /tmp/rendered-strict-ext.yaml
           test -s /tmp/rendered-strict-ext.yaml
 
-          # 4. Negative guard: strictSecrets=true must reject default placeholder secrets
+          # 4. Negative guard: strictSecrets=true must reject default placeholder secrets and short jwtSecret
           if helm template shinken-fail deploy/helm/shinken-go --set security.strictSecrets=true >/dev/null 2>&1; then
             echo "ERROR: strictSecrets=true unexpectedly succeeded with default placeholder secrets" >&2
+            exit 1
+          fi
+          if helm template shinken-fail-short deploy/helm/shinken-go \
+            --set security.strictSecrets=true \
+            --set security.rpcToken=prod-rpc-token-9f8e7d6c5b4a32109f8e7d6c5b4a3210 \
+            --set security.jwtSecret=short \
+            --set security.adminPassword=prod-admin-pass-strong-123456 \
+            --set postgresql.auth.password=prod-pg-pass-strong-123456 >/dev/null 2>&1; then
+            echo "ERROR: strictSecrets=true unexpectedly succeeded with <32 byte jwtSecret" >&2
             exit 1
           fi
       - name: Validate manifests with kubeconform
@@ -193,19 +207,79 @@ jobs:
           kubeconform -strict -summary /tmp/rendered-strict-prod.yaml
           kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered-strict-ext.yaml
 
+  compose-cluster-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Validate docker compose cluster profile config
+        run: docker compose --profile cluster config --quiet
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build backend image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          tags: shinken-ci-backend:cluster
+          load: true
+          cache-from: type=gha,scope=e2e-backend
+      - name: Build web image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.web
+          tags: shinken-ci-web:cluster
+          load: true
+          cache-from: type=gha,scope=e2e-web
+      - name: Smoke-test 12-container --profile cluster startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > /tmp/compose.cluster-images.yml <<'EOF'
+          services:
+            arbiter: { image: shinken-ci-backend:cluster }
+            arbiter-spare: { image: shinken-ci-backend:cluster }
+            scheduler-1: { image: shinken-ci-backend:cluster }
+            scheduler-spare: { image: shinken-ci-backend:cluster }
+            poller-1: { image: shinken-ci-backend:cluster }
+            poller-2: { image: shinken-ci-backend:cluster }
+            reactionner-1: { image: shinken-ci-backend:cluster }
+            receiver-1: { image: shinken-ci-backend:cluster }
+            broker-1: { image: shinken-ci-backend:cluster }
+            broker-2: { image: shinken-ci-backend:cluster }
+            web-cluster: { image: shinken-ci-web:cluster }
+          EOF
+          trap 'docker compose --profile cluster -f docker-compose.yml -f /tmp/compose.cluster-images.yml logs --tail=40 arbiter broker-1 web-cluster || true; docker compose --profile cluster -f docker-compose.yml -f /tmp/compose.cluster-images.yml down -v' EXIT
+          docker compose --profile cluster -f docker-compose.yml -f /tmp/compose.cluster-images.yml up -d --no-build \
+            postgres arbiter arbiter-spare scheduler-1 scheduler-spare \
+            poller-1 poller-2 reactionner-1 receiver-1 broker-1 broker-2 web-cluster
+          ready=0
+          for i in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:8091/readyz >/dev/null 2>&1 \
+              && curl -fsS http://127.0.0.1:8092/readyz >/dev/null 2>&1 \
+              && curl -fsS http://127.0.0.1:8086/nginx-health >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          test "${ready}" -eq 1
+          curl -fsS http://127.0.0.1:8091/readyz
+          curl -fsS http://127.0.0.1:8092/readyz
+
   e2e-playwright:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - name: Build backend image (Buildx GHA cache)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile
@@ -214,7 +288,7 @@ jobs:
           cache-from: type=gha,scope=e2e-backend
           cache-to: type=gha,mode=max,scope=e2e-backend
       - name: Build web image (Buildx GHA cache)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: Dockerfile.web
@@ -290,7 +364,7 @@ jobs:
           npm run test:e2e -- --reporter=list,html
       - name: Upload Playwright failure traces, screenshots & HTML report
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: playwright-e2e-failure-artifacts
           path: |

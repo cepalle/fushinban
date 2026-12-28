@@ -3,10 +3,15 @@
 package migration
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,8 +157,15 @@ hostcomment {
 	if err != nil {
 		t.Fatalf("GetHost failed: %v", err)
 	}
-	if h.State != domain.HostDown || !h.Acknowledged || !h.InDowntime || h.NotificationsEnabled {
+	if h.State != domain.HostDown || !h.IsProblem || !h.Acknowledged || !h.InDowntime || h.NotificationsEnabled {
 		t.Fatalf("host state/flags not preserved accurately: %+v", h)
+	}
+	svc, err := st.GetService(ctx, "legacy-app-01", "HTTP")
+	if err != nil {
+		t.Fatalf("GetService failed: %v", err)
+	}
+	if !svc.IsProblem || len(svc.Perfdata) != 1 || svc.Perfdata[0].Label != "time" || svc.Perfdata[0].Value != 842 {
+		t.Fatalf("expected service IsProblem=true and parsed perfdata, got %+v", svc)
 	}
 
 	// Verify Scheduler retention hydration sees ALL imported state, acks, downtimes, contact downtimes & comments!
@@ -196,17 +208,13 @@ hostcomment {
 		t.Fatalf("expected pl perfdata Min=0 Max=100 preserved, got %+v", plPts)
 	}
 
-	// Re-importing the exact same logs & perfdata must be idempotent (zero duplicate history/notifications).
-	reRep, err := ImportLegacyDataWithTime(ctx, st, LegacyDataImportOptions{
+	// Re-importing the exact same logs & perfdata must produce ZERO duplicate history/notifications/perfdata in the store.
+	if _, err := ImportLegacyDataWithTime(ctx, st, LegacyDataImportOptions{
 		RetentionFile: retPath,
 		LogFiles:      []string{logPath},
 		PerfdataFiles: []string{perfPath},
-	}, now)
-	if err != nil {
+	}, now); err != nil {
 		t.Fatalf("re-import failed: %v", err)
-	}
-	if reRep.StateHistory != 0 || reRep.Notifications != 0 {
-		t.Fatalf("expected 0 duplicate history/notifications on re-import, got hist=%d notifs=%d", reRep.StateHistory, reRep.Notifications)
 	}
 	hist2, _ := st.ListStateHistory(ctx, store.HistoryFilter{HostName: "legacy-app-01", Limit: 10})
 	if len(hist2) != 2 {
@@ -215,6 +223,114 @@ hostcomment {
 	notifs2, _ := st.ListNotifications(ctx, store.HistoryFilter{HostName: "legacy-app-01", Limit: 10})
 	if len(notifs2) != 2 {
 		t.Fatalf("expected 2 deduplicated notifications after re-import, got %d", len(notifs2))
+	}
+	pts2, _ := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "legacy-app-01", ServiceDesc: "HTTP", Metric: "time",
+		From: now.Add(-1 * time.Hour), To: now.Add(1 * time.Hour),
+	})
+	if len(pts2) != 1 {
+		t.Fatalf("expected 1 deduplicated perfdata point after re-import, got %d", len(pts2))
+	}
+}
+
+func TestImportLegacyData_StableContentIDsOver500RowsAndUTF16Surrogates(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	start := now.Add(-10 * time.Minute).Unix()
+	end := now.Add(time.Hour).Unix()
+
+	// Unnamed downtime & comment in two different orders must produce identical content-based IDs.
+	retA := fmt.Sprintf(`
+hostdowntime {
+	host_name=h1
+	author=alice
+	comment=maint-a
+	start_time=%d
+	end_time=%d
+	entry_time=%d
+}
+hostcomment {
+	host_name=h1
+	author=alice
+	comment_data=note-a
+	entry_time=%d
+}
+`, start, end, start, start)
+	retB := fmt.Sprintf(`
+hostcomment {
+	host_name=h1
+	author=alice
+	comment_data=note-b
+	entry_time=%d
+}
+hostcomment {
+	host_name=h1
+	author=alice
+	comment_data=note-a
+	entry_time=%d
+}
+hostdowntime {
+	host_name=h1
+	author=alice
+	comment=maint-a
+	start_time=%d
+	end_time=%d
+	entry_time=%d
+}
+`, start, start, start, end, start)
+	pA := filepath.Join(dir, "a.dat")
+	pB := filepath.Join(dir, "b.dat")
+	if err := os.WriteFile(pA, []byte(retA), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(pB, []byte(retB), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a 600-line nagios.log (>500 old clamp) and re-import twice.
+	var logBuf strings.Builder
+	for i := range 600 {
+		fmt.Fprintf(&logBuf, "[%d] HOST ALERT: bulk-h;DOWN;HARD;1;alert-%d\n", start-int64(600-i), i)
+	}
+	logPath := filepath.Join(dir, "bulk.log")
+	if err := os.WriteFile(logPath, []byte(logBuf.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	st := memory.New()
+	if _, err := ImportLegacyDataWithTime(ctx, st, LegacyDataImportOptions{RetentionFile: pA, LogFiles: []string{logPath}}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ImportLegacyDataWithTime(ctx, st, LegacyDataImportOptions{RetentionFile: pB, LogFiles: []string{logPath}}, now); err != nil {
+		t.Fatal(err)
+	}
+	dts, _ := st.ListDowntimes(ctx, "h1", "", false)
+	if len(dts) != 1 {
+		t.Fatalf("expected unnamed downtime ID stable across reorder (1 row), got %d", len(dts))
+	}
+	cmts, _ := st.ListComments(ctx, "h1", "")
+	if len(cmts) != 2 {
+		t.Fatalf("expected unnamed comment ID stable across reorder (2 rows), got %d", len(cmts))
+	}
+	stats, _ := st.GetRetentionStats(ctx)
+	if stats.HistoryRows != 600 {
+		t.Fatalf("expected exactly 600 deduplicated history rows across re-import, got %d", stats.HistoryRows)
+	}
+
+	// Test utf16StreamReader handles valid surrogate pair AND consecutive high surrogates properly.
+	units := []uint16{0xD83D, 0xDE00, 0xD83D, 0xD83D, 'A'} // 😀 + lone high + lone high + 'A'
+	var raw bytes.Buffer
+	for _, u := range units {
+		_ = binary.Write(&raw, binary.LittleEndian, u)
+	}
+	rdr := &utf16StreamReader{br: bufio.NewReader(&raw), order: binary.LittleEndian}
+	decoded, err := io.ReadAll(rdr)
+	if err != nil {
+		t.Fatalf("utf16StreamReader ReadAll: %v", err)
+	}
+	if string(decoded) != "😀\uFFFD\uFFFDA" {
+		t.Fatalf("unexpected UTF-16 surrogate decode: %q", string(decoded))
 	}
 }
 

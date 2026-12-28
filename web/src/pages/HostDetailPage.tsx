@@ -26,11 +26,12 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [modal, setModal] = useState<ModalKind>(null);
   const [notice, setNotice] = useState<ToastNotice | null>(null);
   const canOperate = user.role === 'admin' || user.role === 'operator';
-  const refetchInterval = useFallbackRefetchInterval(15_000);
+  const refetchInterval = useFallbackRefetchInterval(15_000, 30_000);
 
-  // Reset selected metric whenever navigating to a different host.
+  // Reset selected metric and open modal whenever navigating to a different host.
   useEffect(() => {
     setSelectedMetric('');
+    setModal(null);
     setNotice(null);
   }, [name]);
 
@@ -284,16 +285,18 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 </div>
               </div>
 
-              <CommandModal
-                kind={modal}
-                objectType="host"
-                hostName={h.name}
-                onClose={() => setModal(null)}
-                onSuccess={() => {
-                  setNotice({ kind: 'success', message: 'Command dispatched successfully.' });
-                  refresh();
-                }}
-              />
+              {modal && (
+                <CommandModal
+                  kind={modal}
+                  objectType="host"
+                  hostName={h.name}
+                  onClose={() => setModal(null)}
+                  onSuccess={() => {
+                    setNotice({ kind: 'success', message: 'Command dispatched successfully.' });
+                    refresh();
+                  }}
+                />
+              )}
             </>
           );
         })()}

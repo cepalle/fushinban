@@ -1,0 +1,509 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"strings"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
+	"github.com/cepalle/shinken-go/internal/daemon/broker"
+	"github.com/cepalle/shinken-go/internal/daemon/poller"
+	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
+	"github.com/cepalle/shinken-go/internal/daemon/receiver"
+	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
+	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/plugins"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
+	fs := newFlagSet("arbiter", stderr)
+	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
+	name := fs.String("name", envStr("SHINKEN_NAME", "arbiter-1"), "daemon name")
+	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/cluster"), "config directory")
+	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7770"), "RPC listen address")
+	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "arbiter"), "advertised address")
+	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7770), "advertised port")
+	spare := fs.Bool("spare", envBool("SHINKEN_SPARE", false), "run as standby spare arbiter")
+	peerArb := fs.String("peer-arbiter", envStr("SHINKEN_PEER_ARBITER", ""), "primary peer arbiter RPC URL to monitor when running as spare")
+	readOnlyCfg := fs.Bool("read-only-config", envBool("SHINKEN_READ_ONLY_CONFIG", false), "reject runtime config writes (GitOps / read-only ConfigMap mode)")
+	dbCfg := addDBFlags(fs, false)
+	rpcSec := addRPCSecurityFlags(fs)
+	hb := fs.Duration("heartbeat-interval", envDuration("SHINKEN_HEARTBEAT_INTERVAL", 3*time.Second), "heartbeat interval")
+	maxMissed := fs.Int("max-missed", envInt("SHINKEN_MAX_MISSED", 3), "missed heartbeats before failover")
+	leaseTTL := fs.Duration("lease-ttl", envDuration("SHINKEN_LEASE_TTL", 0), "distributed arbiter leader lease TTL (0=daemon default)")
+	failoverDrainDelay := fs.Duration("failover-drain-delay", envDuration("SHINKEN_FAILOVER_DRAIN_DELAY", 0), "delay between Phase 1 drain and Phase 2 failover promotion (0=daemon default)")
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	var arbStore store.Store
+	if strings.TrimSpace(dbCfg.DatabaseURL) != "" {
+		pgStore, err := openPostgresWithRetry(ctx, dbCfg.DatabaseURL, dbCfg.AutoMigrate, logger)
+		if err != nil {
+			return err
+		}
+		defer pgStore.Close()
+		arbStore = pgStore
+	}
+
+	arb, err := arbiter.New(arbiter.Options{
+		Name:               *name,
+		ConfigDir:          *cfgDir,
+		Address:            *advAddr,
+		Port:               *advPort,
+		Spare:              *spare,
+		PeerArbiterURL:     *peerArb,
+		ReadOnlyConfig:     *readOnlyCfg,
+		Store:              arbStore,
+		Token:              rpcSec.Token,
+		TLS:                *rpcSec.TLS,
+		AuthOptions:        authOpts,
+		Version:            version,
+		HeartbeatInterval:  *hb,
+		MaxMissed:          *maxMissed,
+		LeaseTTL:           *leaseTTL,
+		FailoverDrainDelay: *failoverDrainDelay,
+		Logger:             logger,
+	})
+	if err != nil {
+		return err
+	}
+	return serveDaemonWithContext(ctx, *listen, arb.Handler(), serverTLS, nil, arb.Run, logger, "arbiter", *name)
+}
+
+func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
+	fs := newFlagSet("scheduler", stderr)
+	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
+	name := fs.String("name", envStr("SHINKEN_NAME", "scheduler-1"), "daemon name")
+	realm := fs.String("realm", envStr("SHINKEN_REALM", "All"), "realm")
+	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7768"), "RPC listen address")
+	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "scheduler-1"), "advertised address")
+	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7768), "advertised port")
+	heartbeatLeaseTTL := fs.Duration("heartbeat-lease-ttl", envDuration("SHINKEN_HEARTBEAT_LEASE_TTL", 0), "arbiter heartbeat lease TTL before passive step-down (0=daemon default)")
+	dbCfg := addDBFlags(fs, false)
+	rpcSec := addRPCSecurityFlags(fs)
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	var outbox scheduler.NotificationOutbox
+	if strings.TrimSpace(dbCfg.DatabaseURL) != "" {
+		pgStore, err := openPostgresWithRetry(ctx, dbCfg.DatabaseURL, dbCfg.AutoMigrate, logger)
+		if err != nil {
+			return err
+		}
+		defer pgStore.Close()
+		outbox = wrapOutbox(pgStore)
+	}
+
+	sched, err := scheduler.New(scheduler.Options{
+		Name:                 *name,
+		Realm:                *realm,
+		Address:              *advAddr,
+		Port:                 *advPort,
+		Token:                rpcSec.Token,
+		TLS:                  *rpcSec.TLS,
+		AuthOptions:          authOpts,
+		Version:              version,
+		HeartbeatLeaseTTL:    *heartbeatLeaseTTL,
+		Outbox:               outbox,
+		SuppressImpactAlerts: true,
+		Logger:               logger,
+	})
+	if err != nil {
+		return err
+	}
+	return serveDaemonWithContext(ctx, *listen, sched.Handler(), serverTLS, nil, sched.Run, logger, "scheduler", *name)
+}
+
+func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
+	fs := newFlagSet("poller", stderr)
+	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
+	name := fs.String("name", envStr("SHINKEN_NAME", "poller-1"), "daemon name")
+	realm := fs.String("realm", envStr("SHINKEN_REALM", "All"), "realm")
+	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7771"), "RPC listen address")
+	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "poller-1"), "advertised address")
+	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7771), "advertised port")
+	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "worker count")
+	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
+	rpcSec := addRPCSecurityFlags(fs)
+	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external plugin binaries")
+	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed plugin dir")
+	allowLoopbackProbes := fs.Bool("allow-loopback-probes", envBool("SHINKEN_ALLOW_LOOPBACK_PROBES", false), "allow built-in checks to probe loopback addresses (auto-enabled with --dev-mode)")
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	if err != nil {
+		return err
+	}
+
+	rOpts := []plugins.Option{plugins.WithAllowExternal(*allowExt)}
+	if *pluginDir != "" {
+		rOpts = append(rOpts, plugins.WithAllowedPluginDir(*pluginDir))
+	}
+	if *allowLoopbackProbes || rpcSec.DevMode {
+		p := netguard.MonitoringPolicy()
+		p.AllowLoopback = true
+		rOpts = append(rOpts, plugins.WithNetPolicy(p))
+	}
+	runner := plugins.NewHybridRunner(rOpts...)
+	defer runner.Close()
+
+	poll, err := poller.New(poller.Options{
+		Name:         *name,
+		Realm:        *realm,
+		Address:      *advAddr,
+		Port:         *advPort,
+		Token:        rpcSec.Token,
+		TLS:          *rpcSec.TLS,
+		AuthOptions:  authOpts,
+		Version:      version,
+		Workers:      *workers,
+		DrainTimeout: *drainTimeout,
+		Runner:       runner,
+		Logger:       logger,
+	})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, nil, poll.Run, logger, "poller", *name)
+}
+
+func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
+	fs := newFlagSet("reactionner", stderr)
+	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
+	name := fs.String("name", envStr("SHINKEN_NAME", "reactionner-1"), "daemon name")
+	realm := fs.String("realm", envStr("SHINKEN_REALM", "All"), "realm")
+	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7769"), "RPC listen address")
+	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "reactionner-1"), "advertised address")
+	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7769), "advertised port")
+	workers := fs.Int("workers", envInt("SHINKEN_REACTIONNER_WORKERS", 16), "worker count")
+	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
+	rpcSec := addRPCSecurityFlags(fs)
+	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external notification/remediation binaries")
+	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	if err != nil {
+		return err
+	}
+
+	nOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(*allowExt)}
+	if *pluginDir != "" {
+		nOpts = append(nOpts, plugins.WithNotifierAllowedPluginDir(*pluginDir))
+	}
+	notifier := plugins.NewMultiNotifier(logger, nOpts...)
+	defer notifier.Close()
+
+	react, err := reactionner.New(reactionner.Options{
+		Name:         *name,
+		Realm:        *realm,
+		Address:      *advAddr,
+		Port:         *advPort,
+		Token:        rpcSec.Token,
+		TLS:          *rpcSec.TLS,
+		AuthOptions:  authOpts,
+		Version:      version,
+		Workers:      *workers,
+		DrainTimeout: *drainTimeout,
+		Notifier:     notifier,
+		Logger:       logger,
+	})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := signalContext()
+	defer cancel()
+	return serveDaemonWithContext(ctx, *listen, react.Handler(), serverTLS, nil, react.Run, logger, "reactionner", *name)
+}
+
+func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
+	fs := newFlagSet("receiver", stderr)
+	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
+	name := fs.String("name", envStr("SHINKEN_NAME", "receiver-1"), "daemon name")
+	realm := fs.String("realm", envStr("SHINKEN_REALM", "All"), "realm")
+	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7773"), "RPC listen address")
+	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "receiver-1"), "advertised address")
+	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7773), "advertised port")
+	nscaCfg := addNSCAFlags(fs)
+	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
+	rpcSec := addRPCSecurityFlags(fs)
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	if err != nil {
+		return err
+	}
+	nscaTLS, err := nscaCfg.prepareTLS()
+	if err != nil {
+		return err
+	}
+
+	recv, err := receiver.New(receiver.Options{
+		Name:           *name,
+		Realm:          *realm,
+		Address:        *advAddr,
+		Port:           *advPort,
+		NSCAAddr:       nscaCfg.Addr,
+		NSCAPassword:   nscaCfg.Password,
+		NSCAEncryption: resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password),
+		NSCATLSConfig:  nscaTLS,
+		CommandFile:    *cmdFile,
+		Token:          rpcSec.Token,
+		TLS:            *rpcSec.TLS,
+		AuthOptions:    authOpts,
+		Version:        version,
+		Logger:         logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+	return serveDaemonWithContext(ctx, *listen, recv.Handler(), serverTLS, nil, recv.Run, logger, "receiver", *name)
+}
+
+func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
+	fs := newFlagSet("broker", stderr)
+	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
+	name := fs.String("name", envStr("SHINKEN_NAME", "broker-1"), "daemon name")
+	realm := fs.String("realm", envStr("SHINKEN_REALM", "All"), "realm")
+	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7772"), "RPC listen address")
+	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "broker-1"), "advertised address")
+	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7772), "advertised port")
+	arbURL := fs.String("arbiter-url", envStr("SHINKEN_ARBITER_URL", ""), "primary arbiter RPC URL")
+	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
+	modulesRaw := fs.String("modules", envStr("SHINKEN_BROKER_MODULES", ""), "comma-separated BrokerModule names to enable")
+	ingestLeaseTTL := fs.Duration("ingest-lease-ttl", envDuration("SHINKEN_INGEST_LEASE_TTL", 0), "distributed broker ingestion lease TTL (0=daemon default)")
+	dbCfg := addDBFlags(fs, true)
+	rpcSec := addRPCTokenAndTLSFlags(fs)
+	apiCfg := addAPIFlags(fs)
+	retCfg := addRetentionFlags(fs)
+	lsCfg := addLivestatusFlags(fs)
+
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+	rpcSec.DevMode = apiCfg.DevMode
+	rpcSec.AllowInsecureRPC = apiCfg.AllowInsecureRPC
+
+	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
+	if err != nil {
+		return err
+	}
+	slog.SetDefault(logger)
+
+	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
+	if err != nil {
+		return err
+	}
+	trustedProxies, apiTLS, packReg, err := apiCfg.validateAndPrepare(logger)
+	if err != nil {
+		return err
+	}
+	lsAllowedCIDRs, lsTLS, err := lsCfg.prepareWithLogger(logger)
+	if err != nil {
+		return err
+	}
+
+	arbURLs := splitCSV(*arbURLsRaw)
+	if *arbURL == "" {
+		if len(arbURLs) > 0 {
+			*arbURL = arbURLs[0]
+		} else {
+			scheme := "http"
+			if rpcSec.TLS.Enabled() {
+				scheme = "https"
+			}
+			*arbURL = rpc.FormatBaseURLWithScheme(scheme, "arbiter", 7770)
+		}
+	}
+
+	ctx, cancel := signalContext()
+	defer cancel()
+
+	st, err := openStoreWithOptions(ctx, *dbCfg, logger)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	brk, err := broker.New(broker.Options{
+		Name:              *name,
+		Realm:             *realm,
+		Address:           *advAddr,
+		Port:              *advPort,
+		ArbiterURL:        *arbURL,
+		ArbiterURLs:       arbURLs,
+		IngestLeaseTTL:    *ingestLeaseTTL,
+		EnabledModules:    splitCSV(*modulesRaw),
+		RetentionPolicy:   retCfg.Policy(),
+		RetentionInterval: retCfg.Interval,
+		Token:             rpcSec.Token,
+		TLS:               *rpcSec.TLS,
+		AuthOptions:       authOpts,
+		Version:           version,
+		Store:             st,
+		Logger:            logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, logger)
+	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
+		return err
+	}
+
+	var cleanupListeners []net.Listener
+	cleanupOnErr := true
+	defer func() {
+		if cleanupOnErr {
+			for _, ln := range cleanupListeners {
+				_ = ln.Close()
+			}
+		}
+	}()
+
+	rpcLn, err := listenTCP(ctx, *listen)
+	if err != nil {
+		return fmt.Errorf("listen broker RPC %s: %w", *listen, err)
+	}
+	cleanupListeners = append(cleanupListeners, rpcLn)
+
+	apiLn, err := listenTCP(ctx, apiCfg.Addr)
+	if err != nil {
+		return fmt.Errorf("listen broker API %s: %w", apiCfg.Addr, err)
+	}
+	cleanupListeners = append(cleanupListeners, apiLn)
+
+	var auxListeners []managedAuxListener
+	if strings.TrimSpace(lsCfg.Addr) != "" {
+		lsLn, err := listenTCP(ctx, lsCfg.Addr)
+		if err != nil {
+			return fmt.Errorf("listen livestatus %s: %w", lsCfg.Addr, err)
+		}
+		cleanupListeners = append(cleanupListeners, lsLn)
+		lsSrv := livestatus.NewTCPServer(livestatus.TCPServerOptions{
+			ListenAddr:   lsCfg.Addr,
+			Store:        st,
+			Logger:       logger,
+			TLSConfig:    lsTLS,
+			AllowedCIDRs: lsAllowedCIDRs,
+		})
+		auxListeners = append(auxListeners, managedAuxListener{
+			run: func(auxCtx context.Context) error {
+				return lsSrv.Serve(auxCtx, lsLn)
+			},
+		})
+	}
+
+	rpcSrv := newHTTPServer(*listen, brk.Handler(), serverTLS, false)
+	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS, true)
+	cleanupOnErr = false
+
+	return runOrderedLifecycle(
+		ctx,
+		[]managedHTTPServer{
+			{
+				srv: rpcSrv,
+				ln:  rpcLn,
+				onListen: func() {
+					logger.Info("broker RPC listening", "addr", *listen, "tls", serverTLS != nil)
+				},
+			},
+			{
+				srv: httpSrv,
+				ln:  apiLn,
+				onListen: func() {
+					logger.Info("broker HTTP API listening", "addr", apiCfg.Addr, "tls", apiTLS != nil)
+				},
+			},
+		},
+		auxListeners,
+		brk.Run,
+		defaultShutdownTimeout,
+	)
+}

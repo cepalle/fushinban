@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, UserX, XCircle } from 'lucide-react';
-import { api } from '../../api/client';
+import { ApiError, api } from '../../api/client';
 import { useFallbackRefetchInterval } from '../../api/sse';
 import type { AuthUser } from '../../api/types';
 
@@ -28,12 +28,19 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
     refetchInterval,
   });
 
-  const { data: cfg } = useQuery({
-    queryKey: ['config'],
-    queryFn: api.configObjects,
+  const { data: contactSuggestions = [] } = useQuery({
+    queryKey: ['config-contacts'],
+    queryFn: async () => {
+      try {
+        return await api.getConfigContacts();
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
+          return [];
+        }
+        throw err;
+      }
+    },
   });
-
-  const contactSuggestions = useMemo(() => (cfg?.contacts ?? []).map((c) => c.name), [cfg]);
 
   const [contactName, setContactName] = useState('');
   const [durationPreset, setDurationPreset] = useState<DurationPreset>('2');

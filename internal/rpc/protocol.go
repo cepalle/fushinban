@@ -3,6 +3,7 @@
 package rpc
 
 import (
+	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -25,6 +26,7 @@ type PeerEndpoint struct {
 	Scheme         string            `json:"scheme,omitempty"` // "http" (default) or "https"
 	Spare          bool              `json:"spare"`
 	Active         bool              `json:"active"`
+	Modules        []string          `json:"modules,omitempty"`
 	LeaderEpoch    int64             `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64             `json:"scheduler_epoch,omitempty"`
 }
@@ -66,6 +68,8 @@ type PingResponse struct {
 	Info           domain.DaemonInfo  `json:"info"`
 	ConfigHash     string             `json:"config_hash"`
 	Stats          domain.DaemonStats `json:"stats"`
+	BootID         string             `json:"boot_id,omitempty"`
+	Draining       bool               `json:"draining,omitempty"`
 	LeaderEpoch    int64              `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64              `json:"scheduler_epoch,omitempty"`
 }
@@ -74,6 +78,8 @@ type PingResponse struct {
 type PushConfigRequest struct {
 	ConfigHash     string                   `json:"config_hash"`
 	Active         bool                     `json:"active"`
+	Drain          bool                     `json:"drain,omitempty"`
+	Modules        []string                 `json:"modules,omitempty"`
 	Slice          *domain.RealmConfigSlice `json:"slice,omitempty"`
 	Peers          PeerDirectory            `json:"peers"`
 	LeaderEpoch    int64                    `json:"leader_epoch,omitempty"`
@@ -134,6 +140,7 @@ type BrokBatchResponse struct {
 	Broks          []domain.Brok `json:"broks"`
 	LastSeq        uint64        `json:"last_seq"`
 	Reset          bool          `json:"reset"`
+	Draining       bool          `json:"draining,omitempty"`
 	LeaderEpoch    int64         `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64         `json:"scheduler_epoch,omitempty"`
 }
@@ -176,6 +183,22 @@ type SaveConfigFileRequest struct {
 	Author         string `json:"author,omitempty"`
 	Message        string `json:"message,omitempty"`
 	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
+}
+
+// DeleteConfigFileRequest validates and deletes a .cfg file on the Arbiter.
+type DeleteConfigFileRequest struct {
+	Path           string `json:"path"`
+	Author         string `json:"author,omitempty"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
+}
+
+// ValidationErrorResponse reports structured validation or conflict failures over RPC.
+type ValidationErrorResponse struct {
+	Error  string                   `json:"error"`
+	Code   string                   `json:"code,omitempty"`
+	Issues []config.ValidationIssue `json:"issues,omitempty"`
 }
 
 // SaveConfigFileResponse returns previous content (for revision tracking) and reload result.

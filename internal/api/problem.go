@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 const (
@@ -38,8 +40,10 @@ func RequestIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
-	v, _ := ctx.Value(requestIDKey).(string)
-	return v
+	if v, ok := ctx.Value(requestIDKey).(string); ok && v != "" {
+		return v
+	}
+	return rpc.RequestIDFromContext(ctx)
 }
 
 func defaultProblemCode(status int) string {
@@ -225,6 +229,59 @@ func writePrePaginatedJSON[T any](w http.ResponseWriter, r *http.Request, page [
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+func writeKeysetJSON[T any](w http.ResponseWriter, r *http.Request, items []T, nextCursor string, total int, hasTotal bool, limit int) {
+	if items == nil {
+		items = []T{}
+	}
+	if hasTotal {
+		w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	}
+	if nextCursor != "" {
+		w.Header().Set("X-Next-Cursor", nextCursor)
+	}
+	envParam := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("envelope")))
+	if envParam == "true" || envParam == "1" {
+		resp := map[string]any{
+			"items": items,
+			"limit": limit,
+		}
+		if hasTotal {
+			resp["total"] = total
+		}
+		if nextCursor != "" {
+			resp["next_cursor"] = nextCursor
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, items)
+}
+
+func isInvalidCursorErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, store.ErrValidation) || strings.Contains(strings.ToLower(err.Error()), "cursor")
+}
+
+func parseLimitParam(r *http.Request, defaultLim int) (int, error) {
+	if defaultLim <= 0 {
+		defaultLim = defaultPageLimit
+	}
+	rawLim := strings.TrimSpace(r.URL.Query().Get("limit"))
+	if rawLim == "" {
+		return defaultLim, nil
+	}
+	parsed, err := strconv.Atoi(rawLim)
+	if err != nil || parsed <= 0 {
+		return 0, errors.New("limit must be a positive integer")
+	}
+	if parsed > maxPageLimit {
+		parsed = maxPageLimit
+	}
+	return parsed, nil
 }
 
 // parseRelativeDuration parses standard Go durations plus day/week suffixes ("7d", "30d", "90d", "2w").

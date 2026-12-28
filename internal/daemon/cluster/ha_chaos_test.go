@@ -1133,12 +1133,12 @@ func TestHAChaos_ZombieSchedulerEpochFencingPreventsRegression(t *testing.T) {
 	assertRemainsCriticalAtEpoch2("after-zombie-batch-cross-scheduler")
 
 	// Attack 3: Same-epoch out-of-order brok_seq regression (epoch = 2, seq = 5 < 10)
-	// MUST be ignored by row-level brok_seq fencing AND must not regress brok_cursors.last_seq.
+	// MUST be strictly rejected with store.ErrStaleEpoch AND must not regress state or brok_cursors.last_seq.
 	if err := st.ApplyBroksBatchWithCursor(ctx, schedName, 2, []domain.Brok{
 		{Seq: 5, Type: domain.BrokHostStatus, Timestamp: now, Source: schedName, Payload: zombieHostRaw},
 		{Seq: 5, Type: domain.BrokServiceStatus, Timestamp: now, Source: schedName, Payload: zombieSvcRaw},
-	}, 5); err != nil {
-		t.Fatalf("out-of-order same-epoch ApplyBroksBatchWithCursor returned unexpected error: %v", err)
+	}, 5); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("expected store.ErrStaleEpoch from out-of-order same-epoch ApplyBroksBatchWithCursor(epoch=2, seq=5), got %v", err)
 	}
 	assertRemainsCriticalAtEpoch2("after-out-of-order-seq-5")
 

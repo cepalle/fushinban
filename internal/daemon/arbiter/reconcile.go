@@ -20,6 +20,7 @@ import (
 const (
 	arbiterLeaderLeaseKey   = "arbiter:leader"
 	defaultLeaseReleaseTime = 2 * time.Second
+	minFailoverDrainDelay   = 400 * time.Millisecond
 )
 
 type satState struct {
@@ -28,6 +29,7 @@ type satState struct {
 	active           bool
 	healthy          bool
 	missed           int
+	bootID           string
 	configHash       string
 	leaderEpoch      int64
 	schedEpoch       int64
@@ -102,6 +104,59 @@ func (d *Daemon) releaseLeaderLease() {
 	}
 }
 
+func (d *Daemon) verifyLeaderLeaseBeforePush(ctx context.Context, expectedEpoch int64) bool {
+	if d.leaseStore == nil {
+		return true
+	}
+	lease, ok, err := d.leaseStore.AcquireOrRenewLease(ctx, arbiterLeaderLeaseKey, d.opts.Name, d.opts.LeaseTTL)
+	if err != nil || !ok || lease.Epoch <= 0 {
+		if err != nil {
+			d.logger.Warn("arbiter leader lease check failed before push; aborting push", "err", err)
+		} else {
+			d.heldLease.Store(false)
+			d.logger.Warn("arbiter lost leader lease before push; aborting push", "expected_epoch", expectedEpoch, "actual_epoch", lease.Epoch)
+		}
+		d.mu.Lock()
+		d.setActiveLocked(false)
+		d.clearPushedMarkersLocked()
+		d.mu.Unlock()
+		return false
+	}
+	d.heldLease.Store(true)
+	d.leaderEpoch.Store(lease.Epoch)
+	if expectedEpoch > 0 && lease.Epoch != expectedEpoch {
+		d.logger.Warn("arbiter leader lease epoch changed during reconcile; deferring push to next cycle",
+			"expected_epoch", expectedEpoch, "actual_epoch", lease.Epoch)
+		d.mu.Lock()
+		d.clearPushedMarkersLocked()
+		d.mu.Unlock()
+		return false
+	}
+	return true
+}
+
+func (d *Daemon) pingTimeout() time.Duration {
+	timeout := 3 * time.Second
+	if d.opts.LeaseTTL > 0 {
+		if capTimeout := d.opts.LeaseTTL / 3; capTimeout > 0 && capTimeout < timeout {
+			timeout = capTimeout
+		}
+	}
+	if timeout < 50*time.Millisecond {
+		timeout = 50 * time.Millisecond
+	}
+	return timeout
+}
+
+func cloneModuleNames(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 // Reconcile pings every configured satellite, applies spare failover on failures,
 // and pushes config slices/peer directories whenever anything changed.
 func (d *Daemon) Reconcile(ctx context.Context) {
@@ -111,12 +166,12 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	promotedToLeader := false
 
 	// 1. HA Leader Election:
-	//    - If a distributed LeaseStore is configured, leadership is fenced strictly
-	//      via AcquireOrRenewLease with a monotonic fencing epoch.
+	//    - If a distributed LeaseStore is configured, leadership and leaderEpoch
+	//      come strictly from PostgreSQL AcquireOrRenewLease (never fabricated locally).
 	//    - Otherwise, preserve legacy PeerArbiterURL spare ping monitoring.
 	if d.leaseStore != nil {
 		lease, ok, err := d.leaseStore.AcquireOrRenewLease(ctx, arbiterLeaderLeaseKey, d.opts.Name, d.opts.LeaseTTL)
-		if err != nil || !ok {
+		if err != nil || !ok || lease.Epoch <= 0 {
 			if err != nil {
 				d.logger.Warn("arbiter leader lease acquisition failed", "err", err)
 			} else {
@@ -136,21 +191,12 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		d.heldLease.Store(true)
 		d.mu.Lock()
 		wasActive := d.active
-		curEpoch := d.leaderEpoch.Load()
-		nextEpoch := lease.Epoch
-		if nextEpoch <= 0 {
-			nextEpoch = curEpoch + 1
-		} else if !wasActive && nextEpoch <= curEpoch {
-			nextEpoch = curEpoch + 1
-		} else if nextEpoch < curEpoch {
-			nextEpoch = curEpoch
-		}
-		d.leaderEpoch.Store(nextEpoch)
+		d.leaderEpoch.Store(lease.Epoch)
 		d.setActiveLocked(true)
 		if !wasActive {
 			promotedToLeader = true
 			d.clearPushedMarkersLocked()
-			d.logger.Info("arbiter acquired leader lease", "epoch", nextEpoch)
+			d.logger.Info("arbiter acquired leader lease", "epoch", lease.Epoch)
 		}
 		d.mu.Unlock()
 	} else if d.opts.Spare && d.opts.PeerArbiterURL != "" {
@@ -247,13 +293,26 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		resp      rpc.PingResponse
 		err       error
 	}
+	pingTO := d.pingTimeout()
+	pingLeaderEpoch := d.leaderEpoch.Load()
 	outcomes := make([]pingOutcome, len(targets))
 	g, gCtx := errgroup.WithContext(ctx)
 	g.SetLimit(32)
 	for i, tgt := range targets {
 		idx, t := i, tgt
 		g.Go(func() error {
-			resp, err := d.client.Ping(gCtx, t.url)
+			pCtx, pCancel := context.WithTimeout(gCtx, pingTO)
+			defer pCancel()
+			var (
+				resp rpc.PingResponse
+				err  error
+			)
+			if !t.isArbiter && pingLeaderEpoch > 0 {
+				pingURL := strings.TrimRight(t.url, "/") + "/rpc/ping?leader_epoch=" + strconv.FormatInt(pingLeaderEpoch, 10)
+				err = d.client.GetJSON(pCtx, pingURL, &resp)
+			} else {
+				resp, err = d.client.Ping(pCtx, t.url)
+			}
 			outcomes[idx] = pingOutcome{name: t.name, isArbiter: t.isArbiter, resp: resp, err: err}
 			return nil
 		})
@@ -265,6 +324,7 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	d.mu.Lock()
 	now := d.clk.Now()
 	maxSchedEpoch := d.schedulerEpoch.Load()
+	schedRestarted := false
 	for _, oc := range outcomes {
 		if oc.err == nil && oc.resp.SchedulerEpoch > maxSchedEpoch {
 			maxSchedEpoch = oc.resp.SchedulerEpoch
@@ -322,6 +382,11 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 			continue
 		}
 		wasUnhealthy := !sat.healthy
+		restarted := (sat.bootID != "" && oc.resp.BootID != "" && sat.bootID != oc.resp.BootID) ||
+			(sat.pushedHash != "" && oc.resp.ConfigHash == "")
+		if oc.resp.BootID != "" {
+			sat.bootID = oc.resp.BootID
+		}
 		sat.missed = 0
 		sat.healthy = true
 		sat.configHash = oc.resp.ConfigHash
@@ -339,7 +404,14 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		info.Stats = oc.resp.Stats
 		info.Stats.MissedHeartbeats = 0
 		sat.info = info
-		if wasUnhealthy {
+		if wasUnhealthy || restarted {
+			if restarted {
+				d.logger.Info("detected satellite restart; clearing pushed markers for re-sync",
+					"satellite", sat.cfg.Name, "role", sat.cfg.Role, "boot_id", oc.resp.BootID)
+				if sat.cfg.Role == domain.RoleScheduler {
+					schedRestarted = true
+				}
+			}
 			sat.clearPushed()
 		}
 	}
@@ -350,19 +422,19 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	d.schedulerEpoch.Store(maxSchedEpoch)
 	oldSchedEpoch := maxSchedEpoch
 	leaderEpoch := d.leaderEpoch.Load()
-	if leaderEpoch < 1 {
+	if d.leaseStore == nil && leaderEpoch < 1 {
 		leaderEpoch = 1
 		d.leaderEpoch.Store(leaderEpoch)
 	}
 
 	failover := d.applyFailoverLocked()
 	cfg := d.cfg
-	demoteCfgHash := cfg.Hash
 
-	// Ordered scheduler failover Phase 1:
-	// Push Active=false (with LeaderEpoch + old SchedulerEpoch) to reachable demoted
-	// Scheduler(s) FIRST, then wait context-cancellable FailoverDrainDelay before
-	// incrementing SchedulerEpoch and promoting replacement Scheduler(s).
+	// Ordered 2-phase scheduler failover Phase 1:
+	// Push Active=false, Drain=true (with LeaderEpoch + old SchedulerEpoch) to reachable
+	// demoted Scheduler(s) FIRST so they stop scheduling while keeping GET /rpc/broks alive,
+	// wait max(FailoverDrainDelay, 400ms) for Broker to drain remaining broks, then
+	// finalize demotion (Active=false, Drain=false), bump SchedulerEpoch, and promote replacements.
 	var demoteJobs []pushJob
 	if len(failover.reachableDemotedScheds) > 0 {
 		demotePeers := d.buildPeerDirectoryLocked(d.hostRoutes, leaderEpoch, oldSchedEpoch)
@@ -377,6 +449,8 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 				req: rpc.PushConfigRequest{
 					ConfigHash:     cfg.Hash,
 					Active:         false,
+					Drain:          true,
+					Modules:        cloneModuleNames(sat.cfg.Modules),
 					Peers:          demotePeers,
 					LeaderEpoch:    leaderEpoch,
 					SchedulerEpoch: oldSchedEpoch,
@@ -386,31 +460,27 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	}
 	d.mu.Unlock()
 
-	demotedSucceeded := make(map[string]bool, len(demoteJobs))
 	if len(demoteJobs) > 0 {
-		demoteOK := d.executePushJobs(ctx, demoteJobs)
-		for i, job := range demoteJobs {
-			if demoteOK[i] {
-				demotedSucceeded[job.name] = true
-			}
+		if !d.verifyLeaderLeaseBeforePush(ctx, leaderEpoch) {
+			return
 		}
+		_ = d.executePushJobs(ctx, demoteJobs)
 
-		// Drain barrier so demoted Scheduler(s) cease scheduling and flush broks
-		// before newly promoted Scheduler(s) take ownership with incremented epoch.
-		if d.opts.FailoverDrainDelay > 0 {
-			timer := time.NewTimer(d.opts.FailoverDrainDelay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
+		// Drain barrier so demoted Scheduler(s) cease scheduling and Broker's 200ms poll loop
+		// finishes draining buffered broks before newly promoted Scheduler(s) take ownership.
+		drainDelay := max(d.opts.FailoverDrainDelay, minFailoverDrainDelay)
+		timer := time.NewTimer(drainDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
 		}
 	}
 
 	d.mu.Lock()
 	schedEpoch := d.schedulerEpoch.Load()
-	if len(failover.demotedScheds) > 0 || len(failover.promotedScheds) > 0 {
+	if len(failover.demotedScheds) > 0 || len(failover.promotedScheds) > 0 || schedRestarted {
 		if schedEpoch <= oldSchedEpoch {
 			schedEpoch = oldSchedEpoch + 1
 		}
@@ -435,22 +505,8 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	peers := d.buildPeerDirectoryLocked(hostRoutes, leaderEpoch, schedEpoch)
 	peersHash := hashPeerDirectory(peers)
 
-	// Mark demoted Schedulers whose Phase 1 demotion succeeded as synced so they are
-	// not redundantly pushed a second time while remaining inactive.
-	for name := range demotedSucceeded {
-		if sat, ok := d.satellites[name]; ok && !sat.active && cfg.Hash == demoteCfgHash {
-			sat.pushed = true
-			sat.configHash = cfg.Hash
-			sat.pushedHash = cfg.Hash
-			sat.pushedPeersHash = peersHash
-			sat.pushedActive = false
-			sat.pushedEpoch = leaderEpoch
-			sat.pushedSchedEpoch = schedEpoch
-			sat.info.Active = false
-			sat.info.ConfigHash = cfg.Hash
-		}
-	}
-
+	// Demoted Schedulers were only placed into Drain=true in Phase 1, so Phase 2
+	// always pushes Active=false, Drain=false with the incremented SchedulerEpoch.
 	satNames := make([]string, 0, len(d.satellites))
 	for name := range d.satellites {
 		satNames = append(satNames, name)
@@ -466,6 +522,8 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		req := rpc.PushConfigRequest{
 			ConfigHash:     cfg.Hash,
 			Active:         sat.active,
+			Drain:          false,
+			Modules:        cloneModuleNames(sat.cfg.Modules),
 			Peers:          peers,
 			LeaderEpoch:    leaderEpoch,
 			SchedulerEpoch: schedEpoch,
@@ -488,6 +546,9 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 		return
 	}
 
+	if !d.verifyLeaderLeaseBeforePush(ctx, leaderEpoch) {
+		return
+	}
 	succeeded := d.executePushJobs(ctx, pushes)
 
 	d.mu.Lock()
@@ -751,6 +812,7 @@ func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string, leaderEp
 			Scheme:         d.peerEndpointSchemeFor(sat.cfg.Name, sat.cfg.Address),
 			Spare:          sat.cfg.Spare,
 			Active:         sat.active && sat.healthy,
+			Modules:        cloneModuleNames(sat.cfg.Modules),
 			LeaderEpoch:    leaderEpoch,
 			SchedulerEpoch: schedEpoch,
 		}

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
+
+const canonicalSeedAdvisoryLockID int64 = 776877707783
 
 // --- LeaseStore ---
 
@@ -50,7 +53,6 @@ func (s *Store) AcquireOrRenewLease(ctx context.Context, key, holder string, ttl
 		return store.Lease{}, false, err
 	}
 
-	// Lease is actively held by a different holder; return current holder details.
 	var current store.Lease
 	if qErr := s.pool.QueryRow(ctx, `
 		SELECT lease_key, holder, epoch, expires_at FROM ha_leases WHERE lease_key = $1
@@ -187,6 +189,10 @@ func (s *Store) GetCanonicalConfigFile(ctx context.Context, path string) (*store
 }
 
 func (s *Store) PutCanonicalConfigFile(ctx context.Context, file store.CanonicalConfigFile, expectedSHA256 string) (*store.CanonicalConfigFile, error) {
+	return s.PutCanonicalConfigFileFenced(ctx, file, expectedSHA256, "", 0)
+}
+
+func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.CanonicalConfigFile, expectedSHA256, leaseKey string, leaderEpoch int64) (*store.CanonicalConfigFile, error) {
 	path := strings.TrimSpace(file.Path)
 	if path == "" {
 		return nil, store.ErrValidation
@@ -203,54 +209,171 @@ func (s *Store) PutCanonicalConfigFile(ctx context.Context, file store.Canonical
 		updatedAt = time.Now().UTC()
 	}
 
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if leaseKey != "" {
+		if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaderEpoch); err != nil {
+			return nil, err
+		}
+	}
+
 	var out store.CanonicalConfigFile
-	var err error
 	if expectedSHA256 != "" {
-		err = s.pool.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			UPDATE canonical_config_files
 			SET content = $2,
 			    sha256 = $3,
 			    version = version + 1,
 			    updated_by = $4,
-			    updated_at = $5
+			    updated_at = $5,
+			    leader_epoch = $7
 			WHERE path = $1 AND sha256 = $6
 			RETURNING path, content, sha256, version, updated_by, updated_at
-		`, pg(path), content, sum, pg(file.UpdatedBy), updatedAt, expectedSHA256).Scan(
+		`, pg(path), content, sum, pg(file.UpdatedBy), updatedAt, expectedSHA256, leaderEpoch).Scan(
 			&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrConflict
 		}
 	} else {
-		err = s.pool.QueryRow(ctx, `
-			INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at)
-			VALUES ($1, $2, $3, 1, $4, $5)
+		err = tx.QueryRow(ctx, `
+			INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
+			VALUES ($1, $2, $3, 1, $4, $5, $6)
 			ON CONFLICT (path) DO UPDATE SET
 				content = EXCLUDED.content,
 				sha256 = EXCLUDED.sha256,
 				version = canonical_config_files.version + 1,
 				updated_by = EXCLUDED.updated_by,
-				updated_at = EXCLUDED.updated_at
+				updated_at = EXCLUDED.updated_at,
+				leader_epoch = EXCLUDED.leader_epoch
 			RETURNING path, content, sha256, version, updated_by, updated_at
-		`, pg(path), content, sum, pg(file.UpdatedBy), updatedAt).Scan(
+		`, pg(path), content, sum, pg(file.UpdatedBy), updatedAt, leaderEpoch).Scan(
 			&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
 		)
 	}
 	if err != nil {
 		return nil, err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
 	return &out, nil
 }
 
 func (s *Store) DeleteCanonicalConfigFile(ctx context.Context, path string) error {
-	tag, err := s.pool.Exec(ctx, "DELETE FROM canonical_config_files WHERE path = $1", path)
+	return s.DeleteCanonicalConfigFileFenced(ctx, path, "", "", 0)
+}
+
+func (s *Store) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expectedSHA256, leaseKey string, leaderEpoch int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if leaseKey != "" {
+		if err := verifyLeaseForShareTx(ctx, tx, leaseKey, leaderEpoch); err != nil {
+			return err
+		}
+	}
+
+	if expectedSHA256 != "" {
+		var actualSHA string
+		err := tx.QueryRow(ctx, "SELECT sha256 FROM canonical_config_files WHERE path = $1 FOR UPDATE", path).Scan(&actualSHA)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return store.ErrNotFound
+			}
+			return err
+		}
+		if actualSHA != expectedSHA256 {
+			return store.ErrConflict
+		}
+	}
+
+	tag, err := tx.Exec(ctx, "DELETE FROM canonical_config_files WHERE path = $1", path)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return store.ErrNotFound
 	}
-	return nil
+	return tx.Commit(ctx)
+}
+
+// SeedCanonicalConfigFiles atomically seeds canonical_config_files only when the table is
+// currently empty, returning true if seeded and false if already populated (or files is empty).
+func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.CanonicalConfigFile) (bool, error) {
+	if len(files) == 0 {
+		return false, nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", canonicalSeedAdvisoryLockID); err != nil {
+		return false, err
+	}
+
+	var exists bool
+	if err := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM canonical_config_files LIMIT 1)").Scan(&exists); err != nil {
+		return false, err
+	}
+	if exists {
+		return false, nil
+	}
+
+	sorted := make([]store.CanonicalConfigFile, len(files))
+	copy(sorted, files)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+
+	pg := textenc.SanitizeUTF8
+	now := time.Now().UTC()
+	batch := &pgx.Batch{}
+	inserted := 0
+	for _, f := range sorted {
+		p := strings.TrimSpace(f.Path)
+		if p == "" {
+			return false, store.ErrValidation
+		}
+		content := pg(f.Content)
+		sum := f.SHA256
+		if sum == "" {
+			h := sha256.Sum256([]byte(content))
+			sum = hex.EncodeToString(h[:])
+		}
+		ts := f.UpdatedAt
+		if ts.IsZero() {
+			ts = now
+		}
+		batch.Queue(`
+			INSERT INTO canonical_config_files (path, content, sha256, version, updated_by, updated_at, leader_epoch)
+			VALUES ($1, $2, $3, 1, $4, $5, 0)
+			ON CONFLICT (path) DO NOTHING
+		`, pg(p), content, sum, pg(f.UpdatedBy), ts)
+		inserted++
+	}
+	br := tx.SendBatch(ctx, batch)
+	for range inserted {
+		if _, err := br.Exec(); err != nil {
+			_ = br.Close()
+			return false, err
+		}
+	}
+	if err := br.Close(); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // --- NotificationOutboxStore ---
@@ -335,6 +458,28 @@ func (s *Store) MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAtt
 	return nil
 }
 
+func scanOutboxRows(rows pgx.Rows) ([]store.OutboxEntry, error) {
+	var out []store.OutboxEntry
+	for rows.Next() {
+		var (
+			e      store.OutboxEntry
+			reqRaw []byte
+		)
+		if err := rows.Scan(
+			&e.ID, &e.IdempotencyKey, &e.SchedulerName, &reqRaw,
+			&e.Attempts, &e.MaxAttempts, &e.NextAttemptAt, &e.Status, &e.LastError,
+			&e.CreatedAt, &e.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(reqRaw, &e.Request); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]store.OutboxEntry, error) {
 	limit = clampHistoryLimit(limit)
 	var (
@@ -362,24 +507,28 @@ func (s *Store) LoadPendingOutbox(ctx context.Context, schedulerName string, lim
 		return nil, err
 	}
 	defer rows.Close()
+	return scanOutboxRows(rows)
+}
 
-	var out []store.OutboxEntry
-	for rows.Next() {
-		var (
-			e      store.OutboxEntry
-			reqRaw []byte
-		)
-		if err := rows.Scan(
-			&e.ID, &e.IdempotencyKey, &e.SchedulerName, &reqRaw,
-			&e.Attempts, &e.MaxAttempts, &e.NextAttemptAt, &e.Status, &e.LastError,
-			&e.CreatedAt, &e.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(reqRaw, &e.Request); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
+// LoadPendingOutboxForHosts returns pending due outbox entries whose target host_name
+// belongs to hostNames, allowing spare Schedulers to recover orphaned alerts after failover.
+func (s *Store) LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]store.OutboxEntry, error) {
+	if len(hostNames) == 0 {
+		return nil, nil
 	}
-	return out, rows.Err()
+	limit = clampHistoryLimit(limit)
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
+		FROM notification_outbox
+		WHERE status = 'pending'
+		  AND next_attempt_at <= NOW()
+		  AND (request_json->>'host_name') = ANY($1)
+		ORDER BY next_attempt_at ASC, created_at ASC
+		LIMIT $2
+	`, hostNames, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOutboxRows(rows)
 }

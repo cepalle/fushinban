@@ -380,3 +380,60 @@ func migratedFilePaths(files []MigratedFile) []string {
 	}
 	return out
 }
+
+func TestMigrate_SkipDefaultTimePeriodAndArgBundleWarningAndPathConfinement(t *testing.T) {
+	legacy := `
+define command {
+    command_name check_http_bundle
+    command_line /usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ $ARG1$
+}
+define command {
+    command_name check_http_clean
+    command_line /usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -u $ARG1$ -S
+}
+define host {
+    host_name h1
+    address 10.0.0.1
+    check_command check_http_bundle!-u /health
+    check_period 24x7
+}
+`
+	opts := DefaultMigrateOptions()
+	opts.SkipDefaultTimePeriod = true
+	rep, err := MigrateLegacyText("bundle.cfg", legacy, opts)
+	if err != nil {
+		t.Fatalf("MigrateLegacyText: %v", err)
+	}
+	if !rep.Validation.Valid {
+		t.Fatalf("expected SkipDefaultTimePeriod validation to succeed via stub 24x7, got errors=%+v", rep.Validation.Errors)
+	}
+	for _, f := range rep.Files {
+		if f.Path == "timeperiods.cfg" {
+			t.Fatalf("SkipDefaultTimePeriod must not emit timeperiods.cfg, got files=%v", migratedFilePaths(rep.Files))
+		}
+	}
+
+	bundleWarn := 0
+	for _, w := range rep.Warnings {
+		if w.Category == "macro" && strings.Contains(w.Object, "check_http_bundle") {
+			bundleWarn++
+		}
+		if w.Category == "macro" && strings.Contains(w.Object, "check_http_clean") {
+			t.Fatalf("unexpected standalone $ARGn$ warning on clean command: %+v", w)
+		}
+	}
+	if bundleWarn != 1 {
+		t.Fatalf("expected 1 standalone $ARGn$ warning for check_http_bundle, got %d (warnings=%+v)", bundleWarn, rep.Warnings)
+	}
+
+	outDir := t.TempDir()
+	badRep := &MigrationReport{Files: []MigratedFile{{Path: "../escape.cfg", Content: "x"}}}
+	if _, err := WriteMigratedDirectory(outDir, badRep); err == nil {
+		t.Fatal("expected WriteMigratedDirectory to reject ../escape.cfg")
+	}
+	absPath := filepath.Join(t.TempDir(), "abs.cfg")
+	badAbs := &MigrationReport{Files: []MigratedFile{{Path: absPath, Content: "x"}}}
+	if _, err := WriteMigratedDirectory(outDir, badAbs); err == nil {
+		t.Fatal("expected WriteMigratedDirectory to reject absolute path")
+	}
+}

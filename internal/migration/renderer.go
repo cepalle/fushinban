@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package migration
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/cepalle/shinken-go/internal/config"
+)
+
+var legacyNoopDirectives = map[string]bool{
+	"retain_status_information":      true,
+	"retain_nonstatus_information":   true,
+	"process_perf_data":              true,
+	"failure_prediction_enabled":     true,
+	"obsess_over_host":               true,
+	"obsess_over_service":            true,
+	"check_freshness":                true,
+	"freshness_threshold":            true,
+	"flap_detection_options":         true,
+	"stalking_options":               true,
+	"parallelize_check":              true,
+	"can_submit_commands":            true,
+	"is_admin":                       true,
+	"password":                       true,
+	"pager":                          true,
+	"icon_set":                       true,
+	"poller_tag":                     true,
+	"reactionner_tag":                true,
+	"max_plugins_output_length":      true,
+	"manage_sub_realms":              true,
+	"manage_arbiters":                true,
+	"modules":                        true,
+	"use_ssl":                        true,
+	"hard_ssl_name_check":            true,
+	"data_timeout":                   true,
+	"check_interval_in_seconds":      true,
+	"status_update_interval":         true,
+	"high_flap_threshold_percentage": true,
+}
+
+func renderNormalizedBlock(
+	b *config.RawBlock,
+	intervalScale int,
+	opts MigrateOptions,
+	report *MigrationReport,
+	needExternalNote *bool,
+) string {
+	objLabel := blockLabel(b)
+
+	type kv struct {
+		key string
+		val string
+	}
+	var entries []kv
+	seen := make(map[string]int)
+
+	setEntry := func(k, v string) {
+		if idx, ok := seen[k]; ok {
+			entries[idx].val = v
+			return
+		}
+		seen[k] = len(entries)
+		entries = append(entries, kv{key: k, val: v})
+	}
+
+	orderedDirs := b.Ordered
+	if len(orderedDirs) == 0 && len(b.Directives) > 0 {
+		orderedDirs = make([]config.Directive, 0, len(b.Directives))
+		for _, d := range b.Directives {
+			orderedDirs = append(orderedDirs, d)
+		}
+		sort.Slice(orderedDirs, func(i, j int) bool {
+			if orderedDirs[i].Line != orderedDirs[j].Line {
+				return orderedDirs[i].Line < orderedDirs[j].Line
+			}
+			return orderedDirs[i].Key < orderedDirs[j].Key
+		})
+	}
+
+	for _, d := range orderedDirs {
+		k := d.Key
+		lk := strings.ToLower(k)
+		v := strings.TrimSpace(d.Value)
+
+		if b.Type == "command" && lk == "command_line" {
+			if opts.ConvertPlugins {
+				newCmd, item, warn := convertLegacyCommandLine(objLabel, v)
+				if item != nil {
+					report.Conversions = append(report.Conversions, *item)
+				}
+				if warn != nil {
+					report.Warnings = append(report.Warnings, *warn)
+					if warn.Category == "plugin" && strings.Contains(warn.Message, "--allow-external-plugins") {
+						*needExternalNote = true
+					}
+				}
+				v = newCmd
+			} else if !strings.HasPrefix(strings.ToLower(v), "builtin://") {
+				*needExternalNote = true
+			}
+			setEntry("command_line", v)
+			continue
+		}
+
+		if (b.Type == "host" || b.Type == "service") && lk == "trigger_name" {
+			report.Warnings = append(report.Warnings, MigrationItem{
+				Severity: "warning",
+				Category: "trigger",
+				Object:   objLabel,
+				Before:   fmt.Sprintf("trigger_name %s", v),
+				After:    fmt.Sprintf("triggers %s (define a declarative `define trigger` block)", v),
+				Message:  fmt.Sprintf("Legacy Python trigger_name %q requires a declarative `define trigger { condition ...; action ... }` block in Shinken-Go.", v),
+			})
+			continue
+		}
+
+		if b.Type == "service" && lk == "check_command" && strings.HasPrefix(strings.ToLower(v), "bp_rule!") {
+			expr := strings.TrimSpace(v[len("bp_rule!"):])
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted",
+				Category: "bp_rule",
+				Object:   objLabel,
+				Before:   "check_command " + v,
+				After:    "bp_rule " + expr,
+				Message:  "Converted legacy Shinken `check_command bp_rule!...` into canonical `bp_rule` directive.",
+			})
+			setEntry("bp_rule", expr)
+			continue
+		}
+
+		switch lk {
+		case "normal_check_interval":
+			nv := scaleIntervalValue(v, intervalScale)
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted", Category: "directive", Object: objLabel,
+				Before: "normal_check_interval " + v, After: "check_interval " + nv,
+				Message: "Renamed legacy Nagios `normal_check_interval` to `check_interval`.",
+			})
+			setEntry("check_interval", nv)
+			continue
+		case "retry_check_interval":
+			nv := scaleIntervalValue(v, intervalScale)
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted", Category: "directive", Object: objLabel,
+				Before: "retry_check_interval " + v, After: "retry_interval " + nv,
+				Message: "Renamed legacy Nagios `retry_check_interval` to `retry_interval`.",
+			})
+			setEntry("retry_interval", nv)
+			continue
+		case "criticity":
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted", Category: "directive", Object: objLabel,
+				Before: "criticity " + v, After: "business_impact " + v,
+				Message: "Renamed legacy Shinken `criticity` to `business_impact`.",
+			})
+			setEntry("business_impact", v)
+			continue
+		case "criticity_modulations":
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted", Category: "directive", Object: objLabel,
+				Before: "criticity_modulations " + v, After: "business_impact_modulations " + v,
+				Message: "Renamed legacy Shinken `criticity_modulations` to `business_impact_modulations`.",
+			})
+			setEntry("business_impact_modulations", v)
+			continue
+		case "check_interval", "retry_interval", "notification_interval", "first_notification_delay":
+			nv := scaleIntervalValue(v, intervalScale)
+			setEntry(lk, nv)
+			continue
+		case "hostgroup_name":
+			if b.Type == "host" {
+				setEntry("hostgroups", v)
+				continue
+			}
+		case "hostgroups":
+			if b.Type == "service" || b.Type == "hostdependency" || b.Type == "servicedependency" || b.Type == "hostescalation" || b.Type == "serviceescalation" {
+				setEntry("hostgroup_name", v)
+				continue
+			}
+		case "service_groups":
+			setEntry("servicegroups", v)
+			continue
+		case "contactgroups":
+			if b.Type == "host" || b.Type == "service" || b.Type == "hostescalation" || b.Type == "serviceescalation" {
+				setEntry("contact_groups", v)
+				continue
+			}
+		case "contact_groups":
+			if b.Type == "contact" {
+				setEntry("contactgroups", v)
+				continue
+			}
+		}
+
+		if b.Type != "timeperiod" && legacyNoopDirectives[lk] {
+			if lk == "poller_tag" || lk == "reactionner_tag" {
+				report.Warnings = append(report.Warnings, MigrationItem{
+					Severity: "warning",
+					Category: "directive",
+					Object:   objLabel,
+					Before:   fmt.Sprintf("%s %s", lk, v),
+					Message:  fmt.Sprintf("Legacy `%s` is replaced by Realms in Shinken-Go; assign `realm` instead if pollers/reactionners need segmentation.", lk),
+				})
+			} else {
+				report.Conversions = append(report.Conversions, MigrationItem{
+					Severity: "dropped",
+					Category: "directive",
+					Object:   objLabel,
+					Before:   fmt.Sprintf("%s %s", lk, v),
+					Message:  fmt.Sprintf("Removed obsolete legacy directive `%s` (handled automatically by Shinken-Go).", lk),
+				})
+			}
+			continue
+		}
+
+		outKey := lk
+		if b.Type == "timeperiod" || strings.HasPrefix(k, "_") {
+			outKey = k
+		}
+		setEntry(outKey, v)
+	}
+
+	maxKey := 0
+	for _, e := range entries {
+		if len(e.key) > maxKey {
+			maxKey = len(e.key)
+		}
+	}
+	if maxKey > 32 {
+		maxKey = 32
+	}
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "define %s {\n", b.Type)
+	for _, e := range entries {
+		pad := maxKey - len(e.key) + 1
+		if pad < 1 {
+			pad = 1
+		}
+		fmt.Fprintf(&sb, "    %s%s%s\n", e.key, strings.Repeat(" ", pad), e.val)
+	}
+	sb.WriteString("}\n")
+	return sb.String()
+}
+
+func scaleIntervalValue(val string, intervalScale int) string {
+	v := strings.TrimSpace(val)
+	if v == "" || strings.EqualFold(v, "null") || strings.ContainsAny(v, "smh") {
+		return v
+	}
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return v
+	}
+	totalSecs := int(n * float64(intervalScale))
+	if intervalScale <= 1 {
+		return v
+	}
+	if totalSecs == 0 {
+		return "0s"
+	}
+	if totalSecs%3600 == 0 {
+		return fmt.Sprintf("%dh", totalSecs/3600)
+	}
+	if totalSecs%60 == 0 {
+		return fmt.Sprintf("%dm", totalSecs/60)
+	}
+	return fmt.Sprintf("%ds", totalSecs)
+}
+
+func blockLabel(b *config.RawBlock) string {
+	if spec, ok := config.LookupObjectSpec(b.Type); ok {
+		for _, key := range spec.PrimaryKeys {
+			if v := getStr(b, key); v != "" {
+				return b.Type + ":" + v
+			}
+		}
+	}
+	if v := getStr(b, "name"); v != "" {
+		return b.Type + ":" + v
+	}
+	return b.Type
+}
+
+func getStr(b *config.RawBlock, key string) string {
+	d, ok := b.Directives[key]
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(d.Value)
+}
+
+func defaultStr(v, fallback string) string {
+	if v == "" {
+		return fallback
+	}
+	return v
+}
+
+func isTemplate(b *config.RawBlock) bool {
+	reg, ok := b.Directives["register"]
+	if !ok {
+		return false
+	}
+	v := strings.TrimSpace(reg.Value)
+	return v == "0" || strings.EqualFold(v, "false")
+}
+
+func copyMap(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}

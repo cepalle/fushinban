@@ -237,10 +237,21 @@ func validateExternalArgs(execPath string, args []string) error {
 	return nil
 }
 
+// windowsPowerShellPath returns the canonical system path to Windows PowerShell
+// so script execution never searches the current working directory or untrusted PATH.
+func windowsPowerShellPath() string {
+	for _, envKey := range []string{"SystemRoot", "WINDIR"} {
+		if root := strings.TrimSpace(os.Getenv(envKey)); root != "" {
+			return filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		}
+	}
+	return `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+}
+
 // buildExternalCommand constructs an OS-appropriate exec.Cmd without invoking a shell.
-// On Windows, .ps1 scripts are executed directly via powershell.exe -NoProfile -NonInteractive -File
-// respecting the host's ExecutionPolicy by default (never blindly adding -ExecutionPolicy Bypass
-// unless allowPowerShellBypass is explicitly opted in).
+// On Windows, .ps1 scripts are executed directly via %SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe
+// -NoProfile -NonInteractive -File respecting the host's ExecutionPolicy by default (never blindly adding
+// -ExecutionPolicy Bypass unless allowPowerShellBypass is explicitly opted in).
 func buildExternalCommand(ctx context.Context, execPath string, args []string, allowPowerShellBypass bool) *exec.Cmd {
 	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(execPath), ".ps1") {
 		psArgs := make([]string, 0, len(args)+7)
@@ -250,7 +261,7 @@ func buildExternalCommand(ctx context.Context, execPath string, args []string, a
 		}
 		psArgs = append(psArgs, "-File", execPath)
 		psArgs = append(psArgs, args...)
-		return exec.CommandContext(ctx, "powershell.exe", psArgs...)
+		return exec.CommandContext(ctx, windowsPowerShellPath(), psArgs...) // #nosec G204 -- execPath is confined via confineToDir and executable is fixed SystemRoot WindowsPowerShell path without a shell
 	}
 	return exec.CommandContext(ctx, execPath, args...)
 }

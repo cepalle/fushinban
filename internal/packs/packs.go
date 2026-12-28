@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -52,8 +53,11 @@ func NewEmbeddedRegistry() (*Registry, error) {
 	return r, nil
 }
 
+const maxPackFileBytes = 1 << 20 // 1 MiB per pack file
+
 // LoadDir loads monitoring pack subdirectories from an on-disk directory into r,
 // merging with (or overriding) existing entries by canonical lowercase pack name.
+// It uses os.OpenRoot to prevent symlink escapes and bounds every file read to 1 MiB.
 func (r *Registry) LoadDir(dir string) error {
 	info, err := os.Stat(dir)
 	if err != nil {
@@ -62,7 +66,28 @@ func (r *Registry) LoadDir(dir string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("packs path %q is not a directory", dir)
 	}
-	return r.loadFromFS(os.DirFS(dir), ".")
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("open packs root %q: %w", dir, err)
+	}
+	defer func() { _ = root.Close() }()
+	return r.loadFromFS(root.FS(), ".")
+}
+
+func readLimitedFile(fsys fs.FS, filePath string, maxBytes int64) ([]byte, error) {
+	f, err := fsys.Open(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds maximum size of %d bytes", filePath, maxBytes)
+	}
+	return data, nil
 }
 
 func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
@@ -82,7 +107,7 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 			dirPath = path.Join(root, dirName)
 		}
 
-		metaBytes, err := fs.ReadFile(fsys, path.Join(dirPath, "pack.json"))
+		metaBytes, err := readLimitedFile(fsys, path.Join(dirPath, "pack.json"), maxPackFileBytes)
 		if err != nil {
 			return fmt.Errorf("read %s/pack.json: %w", dirName, err)
 		}
@@ -107,7 +132,7 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 			if fe.IsDir() || !strings.HasSuffix(strings.ToLower(fe.Name()), ".cfg") {
 				continue
 			}
-			content, err := fs.ReadFile(fsys, path.Join(dirPath, fe.Name()))
+			content, err := readLimitedFile(fsys, path.Join(dirPath, fe.Name()), maxPackFileBytes)
 			if err != nil {
 				return fmt.Errorf("read %s/%s: %w", dirName, fe.Name(), err)
 			}

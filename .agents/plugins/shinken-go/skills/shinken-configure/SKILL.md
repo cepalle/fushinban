@@ -36,7 +36,7 @@ Read [directives-reference.md](./references/directives-reference.md) when you ne
    - **Live API Sandbox (no disk write)**:
      `POST /api/v1/config/validate` with `{"filename": "snippet.cfg", "content": "..."}`.
 5. **Apply atomically with rollback safety**:
-   - **Live API / WebUI**: Save via `PUT /api/v1/config/file` (`{"path": "hosts.cfg", "content": "...", "message": "Add edge-lb-02"}`). Arbiter stages a copy, validates the full config directory (`HTTP 422` on any error without touching disk), writes atomically, hot-reloads all satellites, and records a `ConfigRevision` in PostgreSQL.
+   - **Live API / WebUI**: Save via `PUT /api/v1/config/file` (`{"path": "hosts.cfg", "content": "...", "message": "Add edge-lb-02", "expected_sha256": "<loaded-sha256>"}` — or send `If-Match: "<sha256>"`). Arbiter stages a copy, checks optimistic-lock concurrency (`HTTP 409 sha256_mismatch` / `HTTP 412 precondition_failed` on stale hash), validates the full config directory (`HTTP 422` on any error without touching disk), writes atomically, hot-reloads all satellites, and records a `ConfigRevision` in PostgreSQL. Delete safely with `DELETE /api/v1/config/file?path=<path>&expected_sha256=<sha256>`.
    - **Rollback if needed**: `GET /api/v1/config/revisions` → `POST /api/v1/config/revisions/{id}/rollback` (or 1-click **Rollback** in WebUI → *Config & Validator*).
 
 ## Verification Checklist

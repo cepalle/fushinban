@@ -699,4 +699,62 @@ func TestOptionAllowed(t *testing.T) {
 	if !OptionAllowed([]string{"w", "c"}, "C") || OptionAllowed([]string{"w", "c"}, "u") {
 		t.Fatal("explicit code matching failed")
 	}
+	// Denial tokens ("n"/"none") must take precedence across the entire slice.
+	if OptionAllowed([]string{"w", "n"}, "w") || OptionAllowed([]string{"a", "none"}, "c") {
+		t.Fatal("expected n/none anywhere in opts to deny all")
+	}
+}
+
+func TestFSM_IndexedDepsAndInheritsParentWithEmptyOrNoneCriteria(t *testing.T) {
+	now := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)
+	hostStates := map[string]*domain.HostStatus{
+		"router": {Name: "router", State: domain.HostDown},
+		"switch": {Name: "switch", State: domain.HostUp},
+		"leaf1":  {Name: "leaf1", State: domain.HostUp},
+		"leaf2":  {Name: "leaf2", State: domain.HostUp},
+	}
+	hostDeps := []domain.HostDependency{
+		{HostName: "router", DependentHostName: "switch", ExecutionFailureCriteria: []string{"d"}, NotificationFailureCriteria: []string{"d"}},
+		// Empty criteria with InheritsParent must still inherit suppression from switch -> router.
+		{HostName: "switch", DependentHostName: "leaf1", InheritsParent: true},
+		// ["n"] criteria with InheritsParent must still inherit suppression from switch -> router.
+		{HostName: "switch", DependentHostName: "leaf2", ExecutionFailureCriteria: []string{"n"}, NotificationFailureCriteria: []string{"n"}, InheritsParent: true},
+	}
+	byDep := map[string][]domain.HostDependency{
+		"switch": {hostDeps[0]},
+		"leaf1":  {hostDeps[1]},
+		"leaf2":  {hostDeps[2]},
+	}
+	ctx := EvalContext{
+		Now:                 now,
+		HostDepsByDependent: byDep,
+		HostStates:          hostStates,
+	}
+	if !ctx.IsExecutionSuppressed(domain.ObjectHost, "leaf1", "", now) {
+		t.Fatal("expected leaf1 suppressed via InheritsParent with empty criteria")
+	}
+	if !ctx.IsNotificationSuppressed(domain.ObjectHost, "leaf2", "", now) {
+		t.Fatal("expected leaf2 suppressed via InheritsParent with [\"n\"] criteria")
+	}
+	if ctx.IsExecutionSuppressed(domain.ObjectHost, "router", "", now) {
+		t.Fatal("expected router not suppressed")
+	}
+
+	svcStates := map[domain.ServiceKey]*domain.ServiceStatus{
+		{HostName: "db", Description: "PG"}:    {HostName: "db", Description: "PG", State: domain.ServiceCritical},
+		{HostName: "api", Description: "REST"}: {HostName: "api", Description: "REST", State: domain.ServiceOK},
+		{HostName: "web", Description: "UI"}:   {HostName: "web", Description: "UI", State: domain.ServiceOK},
+	}
+	svcDeps := []domain.ServiceDependency{
+		{HostName: "db", ServiceDescription: "PG", DependentHostName: "api", DependentServiceDescription: "REST", ExecutionFailureCriteria: []string{"c"}},
+		{HostName: "api", ServiceDescription: "REST", DependentHostName: "web", DependentServiceDescription: "UI", ExecutionFailureCriteria: []string{"n"}, InheritsParent: true},
+	}
+	ctx.SvcDepsByDependent = map[domain.ServiceKey][]domain.ServiceDependency{
+		{HostName: "api", Description: "REST"}: {svcDeps[0]},
+		{HostName: "web", Description: "UI"}:   {svcDeps[1]},
+	}
+	ctx.ServiceStates = svcStates
+	if !ctx.IsExecutionSuppressed(domain.ObjectService, "web", "UI", now) {
+		t.Fatal("expected web/UI suppressed via indexed service deps and InheritsParent")
+	}
 }

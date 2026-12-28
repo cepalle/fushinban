@@ -110,10 +110,26 @@ func (rl *RateLimiter) shardFor(ip string) *rateShard {
 	return &rl.shards[h.Sum32()%rateLimiterShards]
 }
 
+func normalizeRateLimitKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "unknown"
+	}
+	if addr, ok := parseAddrCandidate(s); ok {
+		if addr.Is6() {
+			return netip.PrefixFrom(addr, 64).Masked().String()
+		}
+		return addr.String()
+	}
+	return s
+}
+
 // Allow checks whether ip is permitted to make a request right now in O(1) amortized time.
+// IPv6 addresses are normalized to their /64 prefix so a single allocation cannot bypass limits.
 // When denied, retryAfter reports the remaining duration until the current window resets.
 func (rl *RateLimiter) Allow(ip string) (allowed bool, retryAfter time.Duration) {
-	sh := rl.shardFor(ip)
+	key := normalizeRateLimitKey(ip)
+	sh := rl.shardFor(key)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 
@@ -133,7 +149,7 @@ func (rl *RateLimiter) Allow(ip string) (allowed bool, retryAfter time.Duration)
 		sh.lru.Remove(back)
 	}
 
-	if elem, ok := sh.buckets[ip]; ok {
+	if elem, ok := sh.buckets[key]; ok {
 		b := elem.Value.(*rateBucket)
 		if !now.Before(b.resetAt) {
 			b.count = 1
@@ -164,12 +180,12 @@ func (rl *RateLimiter) Allow(ip string) (allowed bool, retryAfter time.Duration)
 	}
 
 	b := &rateBucket{
-		key:     ip,
+		key:     key,
 		count:   1,
 		resetAt: now.Add(rl.window),
 	}
 	elem := sh.lru.PushFront(b)
-	sh.buckets[ip] = elem
+	sh.buckets[key] = elem
 	return true, 0
 }
 

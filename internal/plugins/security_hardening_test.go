@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -744,6 +745,7 @@ func TestMultiNotifier_CustomChannelRegistryClockAndImmutableSMTPConfig(t *testi
 	n := NewMultiNotifier(
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 		WithNotifierClock(fakeClk),
+		WithNotifierNetPolicy(loopbackWebhookPolicy()),
 		WithNotifierSMTPConfig(SMTPConfig{
 			Host: host,
 			Port: port,
@@ -796,5 +798,39 @@ func TestICMPPacketChecksum(t *testing.T) {
 	}
 	if cs := icmpChecksum(pkt); cs != 0 {
 		t.Fatalf("expected RFC 1071 verification checksum == 0, got 0x%04x", cs)
+	}
+}
+
+func TestMultiNotifier_SMTPInheritsStrictPolicyByDefault(t *testing.T) {
+	host, port, _ := startMockSMTPServer(t)
+	strict := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	res := strict.Send(context.Background(), domain.NotificationRequest{
+		ID:               "smtp-strict-block",
+		HostName:         "app-01",
+		NotificationType: "PROBLEM",
+		State:            "DOWN",
+		ContactEmail:     "ops@example.com",
+		CommandLine:      fmt.Sprintf("builtin://notify_smtp -H %s -p %s -f alerts@example.com -t ops@example.com", host, port),
+	})
+	if res.Success || !strings.Contains(res.Error, netguard.ErrBlockedAddress.Error()) {
+		t.Fatalf("expected default strict SMTP policy to block loopback, got %+v", res)
+	}
+}
+
+func TestCheckICMP_RejectsInvalidTimeoutAndBlocksAnyBadResolvedIP(t *testing.T) {
+	runner := NewHybridRunner()
+	for _, badT := range []string{"NaN", "Inf", "-Inf", "-1", "0", "120"} {
+		res := runner.Execute(context.Background(), domain.CheckRequest{
+			CommandLine: "builtin://check_icmp -H 93.184.216.34 -t " + badT,
+		})
+		if res.ExitCode != 3 {
+			t.Errorf("check_icmp -t %s expected exit 3 UNKNOWN, got %d (%s)", badT, res.ExitCode, res.Output)
+		}
+	}
+
+	// Verify resolveTargetIP rejects when ANY returned IP violates policy.
+	dialer := netguard.NewSafeDialer(netguard.DefaultStrictPolicy())
+	if _, err := resolveTargetIP(context.Background(), dialer, "169.254.169.254"); !errors.Is(err, netguard.ErrBlockedAddress) {
+		t.Fatalf("expected resolveTargetIP to block literal IMDS, got %v", err)
 	}
 }

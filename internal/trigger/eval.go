@@ -102,8 +102,11 @@ func (c *triggerCache) len() int {
 
 var defaultTriggerCache = newTriggerCache(maxTriggerCacheSize)
 
-// Compile pre-parses a declarative Trigger into a reusable CompiledTrigger.
+// Compile validates and pre-parses a declarative Trigger into a reusable CompiledTrigger.
 func Compile(t domain.Trigger) (*CompiledTrigger, error) {
+	if strings.TrimSpace(t.Condition) == "" {
+		return nil, fmt.Errorf("missing condition")
+	}
 	cond, err := ParseCondition(t.Condition)
 	if err != nil {
 		return nil, fmt.Errorf("invalid condition %q: %w", t.Condition, err)
@@ -116,23 +119,33 @@ func Compile(t domain.Trigger) (*CompiledTrigger, error) {
 	}
 	switch ct.Action {
 	case ActionSetExitCode:
-		if code, err := strconv.Atoi(strings.TrimSpace(t.Value)); err == nil && code >= 0 && code <= 3 {
-			ct.ExitCode = code
-			ct.ExitCodeValid = true
+		code, err := strconv.Atoi(strings.TrimSpace(t.Value))
+		if err != nil || code < 0 || code > 3 {
+			return nil, fmt.Errorf("set_exit_code value %q must be an integer between 0 and 3", t.Value)
 		}
+		ct.ExitCode = code
+		ct.ExitCodeValid = true
 	case ActionSetOutput:
+		if strings.TrimSpace(t.Value) == "" {
+			return nil, fmt.Errorf("set_output requires non-empty value")
+		}
 		ct.OutputTemplate = t.Value
 		ct.HasOutputVar = strings.Contains(t.Value, "$OUTPUT$")
 	case ActionAddMetric:
-		if metrics, err := parseTriggerMetrics(t.Target, t.Value); err == nil {
-			ct.AddMetrics = metrics
+		metrics, err := parseTriggerMetrics(t.Target, t.Value)
+		if err != nil {
+			return nil, fmt.Errorf("invalid add_metric value %q: %w", t.Value, err)
 		}
+		ct.AddMetrics = metrics
 	case ActionSetBusinessImpact:
-		if bi, err := strconv.Atoi(strings.TrimSpace(t.Value)); err == nil &&
-			bi >= int(domain.ImpactMinimal) && bi <= int(domain.ImpactCritical) {
-			ct.BusinessImpact = domain.BusinessImpact(bi)
-			ct.BIValid = true
+		bi, err := strconv.Atoi(strings.TrimSpace(t.Value))
+		if err != nil || bi < int(domain.ImpactMinimal) || bi > int(domain.ImpactCritical) {
+			return nil, fmt.Errorf("set_business_impact value %q must be an integer between 0 and 5", t.Value)
 		}
+		ct.BusinessImpact = domain.BusinessImpact(bi)
+		ct.BIValid = true
+	default:
+		return nil, fmt.Errorf("unsupported action %q (expected set_exit_code, set_output, add_metric, or set_business_impact)", t.Action)
 	}
 	return ct, nil
 }
@@ -149,36 +162,8 @@ func ValidAction(action string) bool {
 
 // ValidateTrigger verifies condition syntax, action name, and action value.
 func ValidateTrigger(t domain.Trigger) error {
-	if strings.TrimSpace(t.Condition) == "" {
-		return fmt.Errorf("missing condition")
-	}
-	if _, err := ParseCondition(t.Condition); err != nil {
-		return fmt.Errorf("invalid condition %q: %w", t.Condition, err)
-	}
-	action := strings.ToLower(strings.TrimSpace(t.Action))
-	switch action {
-	case ActionSetExitCode:
-		code, err := strconv.Atoi(strings.TrimSpace(t.Value))
-		if err != nil || code < 0 || code > 3 {
-			return fmt.Errorf("set_exit_code value %q must be an integer between 0 and 3", t.Value)
-		}
-	case ActionSetOutput:
-		if strings.TrimSpace(t.Value) == "" {
-			return fmt.Errorf("set_output requires non-empty value")
-		}
-	case ActionAddMetric:
-		if _, err := parseTriggerMetrics(t.Target, t.Value); err != nil {
-			return fmt.Errorf("invalid add_metric value %q: %w", t.Value, err)
-		}
-	case ActionSetBusinessImpact:
-		bi, err := strconv.Atoi(strings.TrimSpace(t.Value))
-		if err != nil || bi < int(domain.ImpactMinimal) || bi > int(domain.ImpactCritical) {
-			return fmt.Errorf("set_business_impact value %q must be an integer between 0 and 5", t.Value)
-		}
-	default:
-		return fmt.Errorf("unsupported action %q (expected set_exit_code, set_output, add_metric, or set_business_impact)", t.Action)
-	}
-	return nil
+	_, err := Compile(t)
+	return err
 }
 
 // Evaluate runs all enabled triggers in order against input by resolving

@@ -12,6 +12,7 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { ProblemsPage } from '../pages/ProblemsPage';
 import { HostsPage } from '../pages/HostsPage';
 import { ImpactGraph } from '../components/ImpactGraph';
+import { computeZoomAroundPointer, screenToWorldCoords } from '../components/impactGraphMath';
 import { TopologyPage } from '../pages/TopologyPage';
 import { ConfigFileEditor } from '../components/ConfigFileEditor';
 import { LoginPage } from '../pages/LoginPage';
@@ -169,7 +170,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
     expect(computeBackoffMs(0, () => 0)).toBeGreaterThanOrEqual(1000);
   });
 
-  it('patches host_status and service_status in place without invalidating /hosts, /services, or /impact-graph', () => {
+  it('patches host_status and service_status in place, invalidating lists/history/graph only on transitions', () => {
     const qc = new QueryClient();
     const hostPage: PaginatedResponse<HostStatus> = {
       items: [makeHost(1, { name: 'web-01', state: 0, output: 'PING OK' })],
@@ -184,13 +185,23 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
     qc.setQueryData(['hosts', { limit: 100 }], hostPage);
     qc.setQueryData(['services', { limit: 100 }], svcPage);
 
+    // Steady-state heartbeat (no state/ack/downtime change) does not invalidate list/history/graph
+    const steadyKeys = patchCacheFromStreamEvent(qc, {
+      type: 'host_status',
+      source: 'sched-1',
+      timestamp: '2026-12-28T12:00:30Z',
+      data: { name: 'web-01', state: 0, output: 'PING OK 1.2ms' },
+    });
+    expect(steadyKeys).toEqual([['overview'], ['problems']]);
+
+    // Real state transition invalidates hosts/history/impact-graph via trailing debounce
     const hostKeys = patchCacheFromStreamEvent(qc, {
       type: 'host_status',
       source: 'sched-1',
       timestamp: '2026-12-28T12:01:00Z',
       data: { name: 'web-01', state: 1, output: 'PING CRITICAL', is_problem: true },
     });
-    expect(hostKeys).toEqual([['overview'], ['problems']]);
+    expect(hostKeys).toEqual([['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]);
 
     const updatedHosts = qc.getQueryData<PaginatedResponse<HostStatus>>(['hosts', { limit: 100 }]);
     expect(updatedHosts?.items[0]?.state).toBe(1);
@@ -203,11 +214,75 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       timestamp: '2026-12-28T12:01:05Z',
       data: { host_name: 'web-01', description: 'HTTP', state: 2, output: 'HTTP 503' },
     });
-    expect(svcKeys).toEqual([['overview'], ['problems']]);
+    expect(svcKeys).toEqual([['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]);
 
     const updatedSvcs = qc.getQueryData<PaginatedResponse<ServiceStatus>>(['services', { limit: 100 }]);
     expect(updatedSvcs?.items[0]?.state).toBe(2);
     expect(updatedSvcs?.items[0]?.output).toBe('HTTP 503');
+
+    // perfdata frame coalesce-invalidates ['perfdata']
+    expect(
+      patchCacheFromStreamEvent(qc, {
+        type: 'perfdata',
+        source: 'sched-1',
+        timestamp: '2026-12-28T12:01:06Z',
+        data: {},
+      }),
+    ).toEqual([['perfdata']]);
+  });
+
+  it('guards createStreamTicket with monotonic connectEpoch and clears duplicate reconnect timers', async () => {
+    vi.useFakeTimers();
+    const origES = globalThis.EventSource;
+    Object.defineProperty(globalThis, 'EventSource', {
+      value: MockEventSource,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const qc = new QueryClient();
+      let resolveFirstTicket!: (v: { ticket: string }) => void;
+      const firstTicketPromise = new Promise<{ ticket: string }>((res) => {
+        resolveFirstTicket = res;
+      });
+      const ticketSpy = vi
+        .spyOn(api, 'createStreamTicket')
+        .mockResolvedValue({ ticket: 'reconnect-ticket' })
+        .mockReturnValueOnce(firstTicketPromise)
+        .mockResolvedValueOnce({ ticket: 'fresh-ticket' });
+
+      // Start -> stop -> start while first ticket request is still in-flight
+      liveStreamStore.start(qc);
+      liveStreamStore.stop();
+      liveStreamStore.start(qc);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(ticketSpy).toHaveBeenCalledTimes(2);
+      expect(MockEventSource.instances).toHaveLength(1);
+      const activeES = MockEventSource.instances[0]!;
+      expect(activeES.url).toBe('/api/v1/stream?ticket=fresh-ticket');
+
+      // Resolving the stale ticket from epoch 1 must NOT replace or close activeES
+      resolveFirstTicket({ ticket: 'stale-ticket' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(MockEventSource.instances).toHaveLength(1);
+      expect(activeES.closed).toBe(false);
+
+      // Multiple errors before timer fires must only schedule one reconnect attempt
+      const callsBeforeErr = ticketSpy.mock.calls.length;
+      const storePriv = liveStreamStore as unknown as { scheduleReconnect: () => void };
+      storePriv.scheduleReconnect();
+      storePriv.scheduleReconnect();
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(ticketSpy.mock.calls.length).toBe(callsBeforeErr + 1);
+    } finally {
+      Object.defineProperty(globalThis, 'EventSource', {
+        value: origES,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 
   it('connects using single-use ticket (never ?token=), tracks Last-Event-ID, coalesces overview/problems at 1500ms, and stops on 401/session_expired', async () => {
@@ -221,6 +296,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
 
     try {
       const qc = new QueryClient();
+      qc.setQueryData(['hosts', { state: 'DOWN' }], { items: [], total: 0, limit: 100 });
       const invalidateSpy = vi.spyOn(qc, 'invalidateQueries').mockResolvedValue(undefined);
       const ticketSpy = vi.spyOn(api, 'createStreamTicket').mockResolvedValue({
         ticket: 'single-use-xyz',
@@ -258,8 +334,9 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       await vi.advanceTimersByTimeAsync(600);
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'], refetchType: 'active' });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['problems'], refetchType: 'active' });
-      expect(invalidateSpy).not.toHaveBeenCalledWith(expect.objectContaining({ queryKey: ['hosts'] }));
-      expect(invalidateSpy).not.toHaveBeenCalledWith(expect.objectContaining({ queryKey: ['impact-graph'] }));
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['hosts'], refetchType: 'active' });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['history'], refetchType: 'active' });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['impact-graph'], refetchType: 'active' });
 
       // session_expired terminates cleanly and fires shinken:unauthorized without reconnecting
       const unauthHandler = vi.fn();
@@ -319,6 +396,39 @@ describe('ErrorBoundary & ProblemsPage HTTP 500 non-false-green guard', () => {
     fireEvent.click(screen.getByRole('button', { name: /Try Again/i }));
     expect(screen.getByText('Recovered view')).toBeInTheDocument();
     errSpy.mockRestore();
+  });
+
+  it('measures dynamic problem cards and toggles expand/collapse cleanly', async () => {
+    vi.spyOn(api, 'problemsPage').mockResolvedValue({
+      items: [
+        {
+          object_type: 'host',
+          host_name: 'core-gw',
+          state: 'DOWN',
+          state_type: 1,
+          output: 'PING CRITICAL',
+          business_impact: 5,
+          effective_business_impact: 5,
+          acknowledged: false,
+          in_downtime: false,
+          flapping: false,
+          impacts: ['web-01', 'web-02', 'db-01'],
+          realm: 'All',
+        },
+      ],
+      total: 1,
+      limit: 100,
+    });
+
+    renderWithProviders(<ProblemsPage user={adminUser} />);
+    await waitFor(() => {
+      expect(screen.getByText('Suppressed Downstream Impacts (3)')).toBeInTheDocument();
+    });
+
+    const toggle = screen.getByRole('button', { name: /Collapse impacts for core-gw/i });
+    fireEvent.click(toggle);
+    expect(screen.queryByText('Suppressed Downstream Impacts (3)')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Expand impacts for core-gw/i })).toBeInTheDocument();
   });
 
   it('shows a prominent error alert on HTTP 500 instead of false-green "Zero root problems detected"', async () => {
@@ -469,6 +579,38 @@ describe('ImpactGraph canvas renderer & TopologyPage conditional query', () => {
     );
   });
 
+  it('computes narrow-screen hitTest scaling and zooms around pointer via native non-passive wheel listener', () => {
+    // Narrow viewport (CSS width 490px vs backing canvasWidth 980px -> scaleX = 2)
+    const coords = screenToWorldCoords(
+      110,
+      60,
+      { left: 10, top: 10, width: 490, height: 210 },
+      980,
+      420,
+      { x: 0, y: 0 },
+      1,
+    );
+    expect(coords.canvasX).toBe(200);
+    expect(coords.canvasY).toBe(100);
+    expect(coords.worldX).toBe(200);
+    expect(coords.worldY).toBe(100);
+
+    // Zooming in around (200, 100) keeps that world point pinned under the cursor
+    const zoomed = computeZoomAroundPointer(200, 100, 1, { x: 0, y: 0 }, -100);
+    expect(zoomed.zoom).toBe(1.12);
+    expect((200 - zoomed.pan.x) / zoomed.zoom).toBeCloseTo(200, 4);
+    expect((100 - zoomed.pan.y) / zoomed.zoom).toBeCloseTo(100, 4);
+
+    renderWithProviders(<ImpactGraph data={sampleGraph} />);
+    const canvas = screen.getByTestId('impact-graph-canvas');
+    const wheelEv = new WheelEvent('wheel', { deltaY: -120, clientX: 200, clientY: 100, cancelable: true });
+    act(() => {
+      canvas.dispatchEvent(wheelEv);
+    });
+    expect(wheelEv.defaultPrevented).toBe(true);
+    expect(screen.getByText('112%')).toBeInTheDocument();
+  });
+
   it('gates TopologyPage impactGraph fetch strictly on Impact DAG tab', async () => {
     vi.spyOn(api, 'topology').mockResolvedValue({
       config_hash: 'abc123',
@@ -543,6 +685,85 @@ describe('ConfigFileEditor RFC 7807 422 ProblemDetails & optimistic locking', ()
     expect(saveCall).toBeDefined();
     const sentBody = JSON.parse(String(saveCall?.[1]?.body)) as { expected_sha256?: string };
     expect(sentBody.expected_sha256).toBe('sha-orig-12345678');
+  });
+
+  it('renders admin-required message for non-admin users and sends expected_sha256 on delete', async () => {
+    const viewer: AuthUser = { id: 2, username: 'viewer', role: 'viewer', display_name: 'Viewer' };
+    const { unmount } = renderWithProviders(<ConfigFileEditor user={viewer} />);
+    expect(
+      screen.getByText('Administrator access required to inspect or edit config files.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No editable .cfg files found.')).not.toBeInTheDocument();
+    unmount();
+
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({
+      files: [{ path: 'custom.cfg', sha256: 'sha-del-9999', size: 12, updated_at: '2026-12-28T12:00:00Z' }],
+    });
+    vi.spyOn(api, 'getConfigFile').mockResolvedValue({
+      path: 'custom.cfg',
+      content: '# custom',
+      sha256: 'sha-del-9999',
+      size: 12,
+      updated_at: '2026-12-28T12:00:00Z',
+    });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+    const delSpy = vi.spyOn(api, 'deleteConfigFile').mockResolvedValue({ ok: true });
+
+    renderWithProviders(<ConfigFileEditor user={adminUser} />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Config file content')).toHaveValue('# custom');
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Delete File/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Confirm Delete/i }));
+
+    await waitFor(() => {
+      expect(delSpy).toHaveBeenCalledWith('custom.cfg', 'sha-del-9999');
+    });
+  });
+
+  it('ignores stale out-of-order responses in loadFile()', async () => {
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({
+      files: [
+        { path: 'a.cfg', sha256: 'sha-a', size: 5, updated_at: '2026-12-28T12:00:00Z' },
+        { path: 'b.cfg', sha256: 'sha-b', size: 5, updated_at: '2026-12-28T12:00:00Z' },
+      ],
+    });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+
+    let resolveA!: (v: { path: string; content: string; sha256: string; size: number; updated_at: string }) => void;
+    const promiseA = new Promise<{ path: string; content: string; sha256: string; size: number; updated_at: string }>((res) => {
+      resolveA = res;
+    });
+    vi.spyOn(api, 'getConfigFile').mockImplementation((p) => {
+      if (p === 'a.cfg') return promiseA;
+      return Promise.resolve({
+        path: 'b.cfg',
+        content: '# file B',
+        sha256: 'sha-b',
+        size: 8,
+        updated_at: '2026-12-28T12:00:00Z',
+      });
+    });
+
+    renderWithProviders(<ConfigFileEditor user={adminUser} />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /b\.cfg/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /b\.cfg/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Config file content')).toHaveValue('# file B');
+    });
+
+    resolveA({
+      path: 'a.cfg',
+      content: '# stale file A',
+      sha256: 'sha-a',
+      size: 14,
+      updated_at: '2026-12-28T12:00:00Z',
+    });
+    await waitFor(() => {
+      expect(screen.getByLabelText('Config file content')).toHaveValue('# file B');
+    });
   });
 });
 

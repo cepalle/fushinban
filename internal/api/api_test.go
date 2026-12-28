@@ -413,8 +413,16 @@ func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 		t.Fatalf("expected 400 for >256 CIDR targets, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Initially GET /api/v1/discovery/runs returns an empty JSON array (not null).
-	rec := doAPIReq(handler, http.MethodGet, "/api/v1/discovery/runs", viewerTok, nil)
+	// Non-admin callers cannot list discovery runs (admin-only).
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/discovery/runs", viewerTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer GET discovery runs, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/discovery/runs", opTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator GET discovery runs, got %d", rec.Code)
+	}
+
+	// Initially GET /api/v1/discovery/runs returns an empty JSON array (not null) for admin.
+	rec := doAPIReq(handler, http.MethodGet, "/api/v1/discovery/runs", adminTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET discovery runs failed: %d", rec.Code)
 	}
@@ -452,8 +460,8 @@ func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 		t.Fatalf("expected Nagios host definition in generated_cfg, got:\n%s", run.GeneratedCfg)
 	}
 
-	// Viewer reads persisted runs via GET /api/v1/discovery/runs.
-	rec = doAPIReq(handler, http.MethodGet, "/api/v1/discovery/runs", viewerTok, nil)
+	// Admin reads persisted runs via GET /api/v1/discovery/runs (non-admin denied).
+	rec = doAPIReq(handler, http.MethodGet, "/api/v1/discovery/runs", adminTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET discovery runs failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1006,7 +1014,8 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 	defer schedSrv.Close()
 
 	schedAddr := schedSrv.Listener.Addr().(*net.TCPAddr)
-	brk, err := broker.New(broker.Options{Name: "broker-1", Store: st})
+	const testRPCToken = "test-rpc-token"
+	brk, err := broker.New(broker.Options{Name: "broker-1", Token: testRPCToken, Store: st})
 	if err != nil {
 		t.Fatalf("broker.New: %v", err)
 	}
@@ -1021,7 +1030,9 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 		},
 	})
 	pushRec := httptest.NewRecorder()
-	brk.Handler().ServeHTTP(pushRec, httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(pushPayload)))
+	pushReq := httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(pushPayload))
+	pushReq.Header.Set(rpc.TokenHeader, testRPCToken)
+	brk.Handler().ServeHTTP(pushRec, pushReq)
 	if pushRec.Code != http.StatusOK {
 		t.Fatalf("push broker config failed: %d %s", pushRec.Code, pushRec.Body.String())
 	}

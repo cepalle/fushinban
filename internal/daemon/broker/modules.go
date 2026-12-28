@@ -301,6 +301,7 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 		case r.queue <- batch:
 		default:
 			r.dropped.Add(1)
+			d.dispatchDropped.Add(1)
 			d.logger.Warn("broker module queue full, dropping brok batch", "module", r.name, "count", len(batch))
 		}
 	}

@@ -142,6 +142,33 @@ spec:
             - name: SHINKEN_CORS_ORIGINS
               value: {{ .Values.security.corsOrigins | quote }}
             {{- end }}
+            {{- if .Values.security.trustedProxies }}
+            - name: SHINKEN_TRUSTED_PROXIES
+              value: {{ .Values.security.trustedProxies | quote }}
+            {{- end }}
+            {{- if .Values.security.allowInsecureCookies }}
+            - name: SHINKEN_ALLOW_INSECURE_COOKIES
+              value: {{ .Values.security.allowInsecureCookies | quote }}
+            {{- end }}
+            {{- if .Values.security.protectMetrics }}
+            - name: SHINKEN_PROTECT_METRICS
+              value: {{ .Values.security.protectMetrics | quote }}
+            {{- end }}
+            {{- if .Values.security.metricsToken }}
+            - name: SHINKEN_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: metrics-token
+            {{- end }}
+            {{- if .Values.security.discoveryAllowedCIDRs }}
+            - name: SHINKEN_DISCOVERY_ALLOWED_CIDRS
+              value: {{ .Values.security.discoveryAllowedCIDRs | quote }}
+            {{- end }}
+            {{- if .Values.security.oidcAllowedCIDRs }}
+            - name: SHINKEN_OIDC_ALLOWED_CIDRS
+              value: {{ .Values.security.oidcAllowedCIDRs | quote }}
+            {{- end }}
             - name: SHINKEN_RETENTION_PERFDATA_DAYS
               value: {{ .Values.retention.perfdataDays | quote }}
             - name: SHINKEN_RETENTION_ROLLUP_DAYS

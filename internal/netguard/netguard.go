@@ -42,6 +42,8 @@ type Policy struct {
 	RequireHTTPS bool
 	// MaxRedirects limits HTTP redirects (0 disables redirects). Default 3 if negative.
 	MaxRedirects int
+	// DisableRedirects explicitly disables following HTTP redirects even if MaxRedirects > 0.
+	DisableRedirects bool
 	// DialTimeout bounds TCP dial duration (default 10s).
 	DialTimeout time.Duration
 	// KeepAlive sets TCP keep-alive period (default 30s).
@@ -104,6 +106,38 @@ func MonitoringPolicy() Policy {
 var (
 	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
 	ipv4MappedIMDS = netip.MustParsePrefix("169.254.0.0/16")
+	ipv4CompatV6   = netip.MustParsePrefix("::/96")
+
+	// defaultDeniedCIDRs are unconditionally blocked before AllowPrivate,
+	// AllowLinkLocal, or AllowedCIDRs are evaluated.
+	// Note: loopback (127.0.0.0/8, ::1/128) is controlled solely by AllowLoopback;
+	// addresses are unmapped via addr.Unmap() before checking this list so
+	// ::ffff:127.0.0.1 honors AllowLoopback while ::ffff:169.254.169.254 is
+	// always blocked, and ::1 is exempted from ::/96.
+	defaultDeniedCIDRs = []netip.Prefix{
+		// Cloud metadata endpoints
+		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
+		netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud IMDS
+		netip.MustParsePrefix("169.254.169.254/32"), // AWS/GCP/Azure link-local IMDS
+		// IPv6 transition and special-use prefixes
+		netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
+		netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix
+		netip.MustParsePrefix("2002::/16"),       // 6to4
+		netip.MustParsePrefix("2001::/32"),       // Teredo
+		ipv4CompatV6,                             // Deprecated IPv4-compatible IPv6 (::1 skipped)
+		netip.MustParsePrefix("::ffff:0:0:0/96"), // IPv4-mapped IPv6 (unmapped first)
+		netip.MustParsePrefix("fec0::/10"),       // Deprecated site-local
+		netip.MustParsePrefix("100::/64"),        // Discard-only
+		// IPv4 special-use / reserved / documentation / benchmarking prefixes
+		netip.MustParsePrefix("0.0.0.0/8"),          // "This network"
+		netip.MustParsePrefix("240.0.0.0/4"),        // Reserved for future use
+		netip.MustParsePrefix("255.255.255.255/32"), // Limited broadcast
+		netip.MustParsePrefix("192.0.0.0/24"),       // IETF protocol assignments
+		netip.MustParsePrefix("198.18.0.0/15"),      // Benchmarking
+		netip.MustParsePrefix("192.0.2.0/24"),       // TEST-NET-1
+		netip.MustParsePrefix("198.51.100.0/24"),    // TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),     // TEST-NET-3
+	}
 )
 
 // ValidateIP checks whether addr is permitted under policy.
@@ -113,6 +147,14 @@ func (p Policy) ValidateIP(addr netip.Addr) error {
 	}
 	addr = addr.Unmap()
 
+	for _, d := range defaultDeniedCIDRs {
+		if d == ipv4CompatV6 && addr.IsLoopback() {
+			continue
+		}
+		if d.Contains(addr) {
+			return fmt.Errorf("%w: %s matches mandatory denied CIDR %s", ErrBlockedAddress, addr, d)
+		}
+	}
 	for _, d := range p.DeniedCIDRs {
 		if d.Contains(addr) {
 			return fmt.Errorf("%w: %s matches denied CIDR %s", ErrBlockedAddress, addr, d)
@@ -302,14 +344,19 @@ func NewHTTPClient(p Policy, timeout time.Duration, insecureSkipVerify bool) *ht
 		timeout = 15 * time.Second
 	}
 	maxRedirects := p.MaxRedirects
+	if p.DisableRedirects {
+		maxRedirects = 0
+	} else if maxRedirects < 0 {
+		maxRedirects = 3
+	}
 	return &http.Client{
 		Transport: NewTransport(p, insecureSkipVerify),
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if maxRedirects <= 0 {
+			if maxRedirects == 0 {
 				return http.ErrUseLastResponse
 			}
-			if len(via) >= maxRedirects {
+			if len(via) > maxRedirects {
 				return fmt.Errorf("netguard: stopped after %d redirects", maxRedirects)
 			}
 			if _, err := p.ValidateURL(req.URL.String()); err != nil {

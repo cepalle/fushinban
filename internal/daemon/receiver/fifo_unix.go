@@ -9,9 +9,9 @@ import (
 	"syscall"
 )
 
-// openFIFOForRead opens a POSIX FIFO non-blockingly so open(2) never hangs
-// waiting for a writer and Go's runtime netpoller supports SetReadDeadline and
-// Close cancellation on ctx.Done().
+// openFIFOForRead opens a POSIX FIFO with O_RDWR|O_NONBLOCK so open(2) never
+// blocks waiting for a writer and EOF is not spuriously raised each time a
+// short-lived writer closes its write end.
 func openFIFOForRead(path string) (*os.File, error) {
-	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	return os.OpenFile(path, os.O_RDWR|syscall.O_NONBLOCK, 0)
 }

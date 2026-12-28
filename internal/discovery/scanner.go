@@ -495,14 +495,21 @@ enqueue:
 	}, nil
 }
 
+var mandatoryIMDSCIDRs = []netip.Prefix{
+	netip.MustParsePrefix("169.254.169.254/32"),
+	netip.MustParsePrefix("fd00:ec2::254/128"),
+	netip.MustParsePrefix("100.100.100.200/32"),
+}
+
 func (s *Scanner) effectivePolicy(req ScanRequest) (netguard.Policy, error) {
 	p := s.policy
 	if len(p.AllowedCIDRs) > 0 {
 		p.AllowedCIDRs = append([]netip.Prefix(nil), p.AllowedCIDRs...)
 	}
-	if len(p.DeniedCIDRs) > 0 {
-		p.DeniedCIDRs = append([]netip.Prefix(nil), p.DeniedCIDRs...)
-	}
+	denied := make([]netip.Prefix, 0, len(p.DeniedCIDRs)+len(mandatoryIMDSCIDRs))
+	denied = append(denied, p.DeniedCIDRs...)
+	denied = append(denied, mandatoryIMDSCIDRs...)
+	p.DeniedCIDRs = denied
 	if len(req.AllowedCIDRs) > 0 {
 		parsed, err := netguard.ParseCIDRs(strings.Join(req.AllowedCIDRs, ","))
 		if err != nil {

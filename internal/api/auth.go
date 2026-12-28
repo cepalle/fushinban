@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,12 +21,21 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 )
+
+var dummyBcryptHash []byte
+
+func init() {
+	h, err := bcrypt.GenerateFromPassword([]byte("shinken-dummy-timing-guard"), bcrypt.DefaultCost) // #nosec G101 -- non-secret timing-oracle guard input
+	if err != nil {
+		panic("api: failed to initialize dummy bcrypt hash: " + err.Error())
+	}
+	dummyBcryptHash = h
+}
 
 type ctxKey string
 
@@ -37,6 +47,8 @@ const (
 
 	deprecatedWeakDevSecret = "shinken-go-dev-secret-change-in-production" // #nosec G101 -- blocklist constant rejecting legacy insecure dev secret
 	minProdSecretBytes      = 32
+	minPasswordBytes        = 8
+	maxPasswordBytes        = 72
 	jwtClockSkewSeconds     = 60
 	sseTicketTTL            = 30 * time.Second
 	maxSSETickets           = 8192
@@ -55,6 +67,18 @@ const (
 // allowing immediate revocation of JWTs when a user is deleted, demoted, or resets password.
 type TokenVersionReader interface {
 	GetUserTokenVersion(ctx context.Context, userID int64) (int64, error)
+}
+
+// TokenVersionBumper is an optional store interface allowing logout to revoke
+// all active JWTs for the user immediately.
+type TokenVersionBumper interface {
+	BumpUserTokenVersion(ctx context.Context, userID int64) error
+}
+
+// sseTicketPersistence is the subset of store.AuthSecurityStore used for HA SSE tickets.
+type sseTicketPersistence interface {
+	SaveSSETicket(ctx context.Context, ticketHash string, t store.SSETicket) error
+	ConsumeSSETicket(ctx context.Context, ticketHash string) (store.SSETicket, bool, error)
 }
 
 // Claims represents a signed HMAC-SHA256 JWT payload.
@@ -285,6 +309,33 @@ func isSafeHTTPMethod(method string) bool {
 	return method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions
 }
 
+func (s *Server) effectiveRequestHost(r *http.Request) string {
+	if len(s.trustedProxies) > 0 {
+		if addr, ok := parseAddrCandidate(r.RemoteAddr); ok && ipInPrefixes(addr, s.trustedProxies) {
+			if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+				first := strings.TrimSpace(strings.Split(xfh, ",")[0])
+				if isValidHostCandidate(first) {
+					return strings.ToLower(first)
+				}
+			}
+		}
+	}
+	return strings.ToLower(strings.TrimSpace(r.Host))
+}
+
+func isValidHostCandidate(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c >= 0x7f || c == '/' || c == '\\' || c == '@' || c == '?' || c == '#' {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) verifyCookieCSRF(r *http.Request) error {
 	if isSafeHTTPMethod(r.Method) {
 		return nil
@@ -294,7 +345,7 @@ func (s *Server) verifyCookieCSRF(r *http.Request) error {
 		return fmt.Errorf("CSRF check failed: cross-site request rejected")
 	}
 
-	reqHost := strings.ToLower(strings.TrimSpace(r.Host))
+	reqHost := s.effectiveRequestHost(r)
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
 		u, err := url.Parse(origin)
@@ -346,9 +397,11 @@ func (s *Server) issueSessionToken(ctx context.Context, u *store.User) (string, 
 	var ver int64
 	if s.authStore != nil {
 		if tvr, ok := s.authStore.(TokenVersionReader); ok {
-			if v, err := tvr.GetUserTokenVersion(ctx, u.ID); err == nil {
-				ver = v
+			v, err := tvr.GetUserTokenVersion(ctx, u.ID)
+			if err != nil {
+				return "", time.Time{}, fmt.Errorf("read user token version: %w", err)
 			}
+			ver = v
 		}
 	}
 	return s.auth.IssueTokenWithVersion(u, ver)
@@ -406,12 +459,12 @@ func (s *Server) requireStreamAuth(next http.HandlerFunc) http.HandlerFunc {
 			writeProblemReq(w, r, http.StatusUnauthorized, "missing_token", "missing authentication token or stream ticket")
 			return
 		}
-		claims, ok := s.sseTickets.Consume(ticket)
+		claims, ok := s.sseTickets.Consume(r.Context(), ticket)
 		if !ok || claims == nil {
 			writeProblemReq(w, r, http.StatusUnauthorized, "invalid_ticket", "invalid or expired stream ticket")
 			return
 		}
-		if time.Now().UTC().Unix() >= claims.Exp {
+		if claims.Exp > 0 && time.Now().UTC().Unix() >= claims.Exp {
 			writeProblemReq(w, r, http.StatusUnauthorized, "token_expired", "token expired")
 			return
 		}
@@ -464,8 +517,25 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(req.Password) > maxPasswordBytes {
+		s.loginBackoff.RecordFailure(username)
+		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
+		return
+	}
+
 	u, err := s.authStore.GetUserByUsername(r.Context(), username)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(req.Password)) //nolint:errcheck // intentional constant-time dummy compare to hide user existence
+			s.loginBackoff.RecordFailure(username)
+			writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
+			return
+		}
+		s.writeInternalError(w, r, "login lookup failed", err)
+		return
+	}
+	if !strings.HasPrefix(u.PasswordHash, "$2") {
+		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(req.Password)) //nolint:errcheck // intentional constant-time dummy compare for non-bcrypt accounts
 		s.loginBackoff.RecordFailure(username)
 		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
 		return
@@ -496,10 +566,27 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if _, src := extractAuthToken(r); src == authSourceCookie {
+	tok, src := extractAuthToken(r)
+	if src == authSourceCookie {
 		if err := s.verifyCookieCSRF(r); err != nil {
 			writeProblemReq(w, r, http.StatusForbidden, "csrf_rejected", err.Error())
 			return
+		}
+	}
+	if tok != "" {
+		if claims, err := s.auth.VerifyToken(tok); err == nil {
+			if err := s.verifyTokenVersion(r.Context(), claims); err == nil {
+				if bumper, ok := s.authStore.(TokenVersionBumper); ok {
+					if bumpErr := bumper.BumpUserTokenVersion(r.Context(), claims.Sub); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
+						s.logger.Warn("logout token version bump failed",
+							"request_id", RequestIDFromContext(r.Context()),
+							"user_id", claims.Sub,
+							"err", bumpErr,
+						)
+					}
+				}
+				s.audit(r.Context(), claims.Username, "LOGOUT", claims.Username, mustJSON(map[string]any{"user_id": claims.Sub}))
+			}
 		}
 	}
 	clearSessionCookie(w, s.allowInsecureCookies)
@@ -512,7 +599,7 @@ func (s *Server) handleCreateStreamTicket(w http.ResponseWriter, r *http.Request
 		writeProblemReq(w, r, http.StatusUnauthorized, "unauthorized", "missing authentication")
 		return
 	}
-	ticket, exp, err := s.sseTickets.Issue(claims)
+	ticket, exp, err := s.sseTickets.Issue(r.Context(), claims)
 	if err != nil {
 		s.writeInternalError(w, r, "failed to issue stream ticket", err)
 		return
@@ -575,11 +662,7 @@ func isConflictErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, domain.ErrConflict) {
-		return true
-	}
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+	if errors.Is(err, store.ErrConflict) || errors.Is(err, domain.ErrConflict) {
 		return true
 	}
 	var conflictMarker interface{ Conflict() bool }
@@ -591,6 +674,13 @@ func isConflictErr(err error) bool {
 		strings.Contains(msg, "duplicate key") ||
 		strings.Contains(msg, "unique constraint") ||
 		strings.Contains(msg, "already exists")
+}
+
+func validatePasswordLength(password string) error {
+	if len(password) < minPasswordBytes || len(password) > maxPasswordBytes {
+		return fmt.Errorf("password must be between %d and %d bytes", minPasswordBytes, maxPasswordBytes)
+	}
+	return nil
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
@@ -606,8 +696,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	req.Role = strings.ToLower(strings.TrimSpace(req.Role))
-	if req.Username == "" || len(req.Password) < 6 {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "username required and password must be >= 6 chars")
+	if req.Username == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "username is required")
+		return
+	}
+	if err := validatePasswordLength(req.Password); err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", err.Error())
 		return
 	}
 	if !isValidRole(req.Role) {
@@ -681,8 +775,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 
 	var passwordHash string
 	if req.Password != nil && *req.Password != "" {
-		if len(*req.Password) < 6 {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "password must be >= 6 chars")
+		if strings.EqualFold(target.AuthSource, "oidc") || target.PasswordHash == oidcPasswordPlaceholder {
+			writeProblemReq(w, r, http.StatusConflict, "oidc_user_password_forbidden", "cannot set a local password on an OIDC-managed user")
+			return
+		}
+		if err := validatePasswordLength(*req.Password); err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", err.Error())
 			return
 		}
 		hash, err := bcrypt.GenerateFromPassword([]byte(*req.Password), bcrypt.DefaultCost)
@@ -790,70 +888,173 @@ func (s *Server) countAdmins(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-type sseTicketEntry struct {
-	claims    Claims
-	expiresAt time.Time
+type sseTicketPayload struct {
+	JTI          string `json:"jti"`
+	Sub          int64  `json:"sub"`
+	Username     string `json:"u"`
+	Role         string `json:"r"`
+	TokenVersion int64  `json:"tv,omitempty"`
+	SessionExp   int64  `json:"se,omitempty"`
+	TicketExp    int64  `json:"te"`
 }
 
 type sseTicketStore struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	tickets map[string]sseTicketEntry
+	secStore   sseTicketPersistence
+	hmacSecret []byte
+	now        func() time.Time
+
+	mu       sync.Mutex
+	consumed map[string]time.Time
 }
 
-func newSSETicketStore(clock func() time.Time) *sseTicketStore {
+func newSSETicketStore(authSt store.AuthStore, hmacSecret []byte, clock func() time.Time) *sseTicketStore {
 	if clock == nil {
 		clock = func() time.Time { return time.Now().UTC() }
 	}
+	var secSt sseTicketPersistence
+	if !isNilInterface(authSt) {
+		if ss, ok := authSt.(sseTicketPersistence); ok {
+			secSt = ss
+		}
+	}
+	secret := append([]byte(nil), hmacSecret...)
+	if len(secret) == 0 {
+		secret = make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			panic("api: crypto/rand unavailable for ephemeral SSE ticket secret: " + err.Error())
+		}
+	}
 	return &sseTicketStore{
-		now:     clock,
-		tickets: make(map[string]sseTicketEntry),
+		secStore:   secSt,
+		hmacSecret: secret,
+		now:        clock,
+		consumed:   make(map[string]time.Time),
 	}
 }
 
-func (t *sseTicketStore) Issue(c *Claims) (string, time.Time, error) {
-	tok, err := randomURLToken(32)
+func hashSSETicket(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
+func (t *sseTicketStore) sign(payload string) string {
+	mac := hmac.New(sha256.New, t.hmacSecret)
+	mac.Write([]byte("sse-ticket-v1:" + payload))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (t *sseTicketStore) Issue(ctx context.Context, c *Claims) (string, time.Time, error) {
+	now := t.now()
+	exp := now.Add(sseTicketTTL)
+	if t.secStore != nil {
+		tok, err := randomURLToken(32)
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		if err := t.secStore.SaveSSETicket(ctx, hashSSETicket(tok), store.SSETicket{
+			UserID:       c.Sub,
+			Username:     c.Username,
+			Role:         c.Role,
+			TokenVersion: c.TokenVersion,
+			ExpiresAt:    exp,
+		}); err != nil {
+			return "", time.Time{}, err
+		}
+		return tok, exp, nil
+	}
+
+	// HMAC-signed stateless fallback when no AuthSecurityStore is wired (single-use tracked in-process).
+	jti, err := randomURLToken(16)
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	raw, err := json.Marshal(sseTicketPayload{
+		JTI:          jti,
+		Sub:          c.Sub,
+		Username:     c.Username,
+		Role:         c.Role,
+		TokenVersion: c.TokenVersion,
+		SessionExp:   c.Exp,
+		TicketExp:    exp.Unix(),
+	})
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	b64 := base64.RawURLEncoding.EncodeToString(raw)
+	return "v1." + b64 + "." + t.sign(b64), exp, nil
+}
+
+func (t *sseTicketStore) Consume(ctx context.Context, tok string) (*Claims, bool) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return nil, false
+	}
 	now := t.now()
-	exp := now.Add(sseTicketTTL)
+	if t.secStore != nil {
+		entry, ok, err := t.secStore.ConsumeSSETicket(ctx, hashSSETicket(tok))
+		if err != nil || !ok || !entry.ExpiresAt.After(now) {
+			return nil, false
+		}
+		// Keep Exp=0 so the 30s ticket TTL does not close a live stream;
+		// token revocation is enforced on connect and every SSE heartbeat.
+		return &Claims{
+			Sub:          entry.UserID,
+			Username:     entry.Username,
+			Role:         entry.Role,
+			TokenVersion: entry.TokenVersion,
+		}, true
+	}
+
+	parts := strings.Split(tok, ".")
+	if len(parts) != 3 || parts[0] != "v1" {
+		return nil, false
+	}
+	expected := t.sign(parts[1])
+	if !hmac.Equal([]byte(parts[2]), []byte(expected)) {
+		return nil, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil, false
+	}
+	var p sseTicketPayload
+	if err := json.Unmarshal(raw, &p); err != nil || p.JTI == "" || p.Username == "" {
+		return nil, false
+	}
+	ticketExp := time.Unix(p.TicketExp, 0).UTC()
+	if !ticketExp.After(now) {
+		return nil, false
+	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for k, v := range t.tickets {
-		if !now.Before(v.expiresAt) {
-			delete(t.tickets, k)
+	for k, expAt := range t.consumed {
+		if !now.Before(expAt) {
+			delete(t.consumed, k)
 		}
 	}
-	if len(t.tickets) >= maxSSETickets {
+	if _, already := t.consumed[p.JTI]; already {
+		return nil, false
+	}
+	if len(t.consumed) >= maxSSETickets {
 		var oldestKey string
 		var oldestExp time.Time
-		for k, v := range t.tickets {
-			if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+		for k, expAt := range t.consumed {
+			if oldestKey == "" || expAt.Before(oldestExp) {
 				oldestKey = k
-				oldestExp = v.expiresAt
+				oldestExp = expAt
 			}
 		}
 		if oldestKey != "" {
-			delete(t.tickets, oldestKey)
+			delete(t.consumed, oldestKey)
 		}
 	}
-	t.tickets[tok] = sseTicketEntry{claims: *c, expiresAt: exp}
-	return tok, exp, nil
-}
-
-func (t *sseTicketStore) Consume(tok string) (*Claims, bool) {
-	now := t.now()
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	entry, ok := t.tickets[tok]
-	if !ok {
-		return nil, false
-	}
-	delete(t.tickets, tok)
-	if !now.Before(entry.expiresAt) {
-		return nil, false
-	}
-	cp := entry.claims
-	return &cp, true
+	t.consumed[p.JTI] = ticketExp
+	return &Claims{
+		Sub:          p.Sub,
+		Username:     p.Username,
+		Role:         p.Role,
+		TokenVersion: p.TokenVersion,
+		Exp:          p.SessionExp,
+	}, true
 }

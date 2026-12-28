@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -129,6 +129,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [rollingBackId, setRollingBackId] = useState<number | null>(null);
   const [rollbackBanner, setRollbackBanner] = useState('');
   const [rollbackError, setRollbackError] = useState('');
+  const loadReqIdRef = useRef(0);
 
   const revFilterPath =
     filterRevsBySelected && selectedPath && !creatingNew ? selectedPath : undefined;
@@ -141,6 +142,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   });
 
   const loadFile = useCallback(async (path: string) => {
+    const reqId = ++loadReqIdRef.current;
     setSelectedPath(path);
     setCreatingNew(false);
     setConfirmDelete(false);
@@ -150,13 +152,17 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     setLoadingFile(true);
     try {
       const entry = await api.getConfigFile(path);
+      if (reqId !== loadReqIdRef.current) return;
       setEditorContent(entry.content ?? '');
       setLoadedSha(entry.sha256);
       setLoadedUpdatedAt(entry.updated_at);
     } catch (err) {
+      if (reqId !== loadReqIdRef.current) return;
       setSaveError(err instanceof Error ? err.message : `Failed to load ${path}`);
     } finally {
-      setLoadingFile(false);
+      if (reqId === loadReqIdRef.current) {
+        setLoadingFile(false);
+      }
     }
   }, []);
 
@@ -168,6 +174,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   }, [files, creatingNew, selectedPath, loadFile]);
 
   const startNewFile = () => {
+    loadReqIdRef.current += 1;
+    setLoadingFile(false);
     setCreatingNew(true);
     setSelectedPath('');
     setNewFilePath('');
@@ -240,12 +248,13 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const handleDelete = async () => {
     if (!isAdmin || !selectedPath || creatingNew) return;
+    loadReqIdRef.current += 1;
     setDeleting(true);
     setSaveError('');
     setSaveErrorCode('');
     setSaveSuccess('');
     try {
-      await api.deleteConfigFile(selectedPath);
+      await api.deleteConfigFile(selectedPath, loadedSha || undefined);
       const deletedPath = selectedPath;
       setConfirmDelete(false);
       setSelectedPath('');
@@ -259,7 +268,13 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         qc.invalidateQueries({ queryKey: ['config'] }),
       ]);
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : 'Failed to delete file');
+      if (err instanceof ApiError) {
+        setSaveError(err.message);
+        setSaveErrorCode(err.code ?? '');
+        setSaveIssues(err.errors ?? []);
+      } else {
+        setSaveError(err instanceof Error ? err.message : 'Failed to delete file');
+      }
     } finally {
       setDeleting(false);
     }
@@ -342,15 +357,15 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
             Managed Files ({files.length})
           </div>
-          {loadingFiles ? (
+          {!isAdmin ? (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+              Administrator access required to inspect or edit config files.
+            </div>
+          ) : loadingFiles ? (
             <div className="py-6 text-center text-xs text-slate-400">Loading .cfg files…</div>
           ) : filesError ? (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
-              {!isAdmin
-                ? 'Administrator access required to inspect or edit config files.'
-                : filesError instanceof Error
-                  ? filesError.message
-                  : 'Unable to load config files.'}
+              {filesError instanceof Error ? filesError.message : 'Unable to load config files.'}
             </div>
           ) : files.length === 0 ? (
             <div className="py-6 text-center text-xs text-slate-500">

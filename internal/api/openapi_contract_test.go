@@ -7,6 +7,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -21,6 +22,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/migration"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/memory"
 )
 
 func loadOpenAPISpec(t *testing.T) map[string]any {
@@ -354,6 +356,56 @@ func TestOpenAPI_SchemasMatchGoStructJSONTags(t *testing.T) {
 				t.Errorf("schema %q missing required contract property %q", schemaName, f)
 			}
 		}
+	}
+}
+
+func TestOpenAPI_LivePayloadsNonNullableAndSecurityContracts(t *testing.T) {
+	st := memory.New()
+	brk := &stubBroker{cfgObjs: map[string]any{}}
+	srv := NewServer(Options{
+		Broker:         brk,
+		Store:          st,
+		JWTSecret:      strings.Repeat("n", 32),
+		LoginRateLimit: NewRateLimiter(100, 60_000_000_000),
+		OIDC:           &OIDCConfig{},
+	})
+	_, _, viewerTok := seedTestUsers(t, srv, st)
+	h := srv.Handler()
+
+	// OverviewStats.top_impacts, hosts_by_state, services_by_state must serialize non-null.
+	ovRec := doAPIReq(h, http.MethodGet, "/api/v1/overview", viewerTok, nil)
+	if ovRec.Code != http.StatusOK || strings.Contains(ovRec.Body.String(), `"top_impacts":null`) {
+		t.Fatalf("unexpected overview payload: %d %s", ovRec.Code, ovRec.Body.String())
+	}
+
+	// ValidationResult.warnings and counts must serialize non-null even on syntax error.
+	valRec := doAPIReq(h, http.MethodPost, "/api/v1/config/validate", viewerTok, map[string]string{
+		"filename": "broken.cfg",
+		"content":  "define host { broken",
+	})
+	if valRec.Code != http.StatusOK {
+		t.Fatalf("validate failed: %d %s", valRec.Code, valRec.Body.String())
+	}
+	vBody := valRec.Body.String()
+	if strings.Contains(vBody, `"warnings":null`) || strings.Contains(vBody, `"counts":null`) || strings.Contains(vBody, `"errors":null`) {
+		t.Fatalf("ValidationResult contains null array/map: %s", vBody)
+	}
+
+	// TopologySnapshot.realms and daemons must serialize non-null.
+	topoRec := doAPIReq(h, http.MethodGet, "/api/v1/topology", viewerTok, nil)
+	if topoRec.Code != http.StatusOK || strings.Contains(topoRec.Body.String(), `"realms":null`) || strings.Contains(topoRec.Body.String(), `"daemons":null`) {
+		t.Fatalf("TopologySnapshot contains null array: %d %s", topoRec.Code, topoRec.Body.String())
+	}
+
+	// GET /api/v1/config/contacts returns non-null [] when empty.
+	contactsRec := doAPIReq(h, http.MethodGet, "/api/v1/config/contacts", viewerTok, nil)
+	if contactsRec.Code != http.StatusOK || strings.TrimSpace(contactsRec.Body.String()) != "[]" {
+		t.Fatalf("expected [] from empty /api/v1/config/contacts, got %d %s", contactsRec.Code, contactsRec.Body.String())
+	}
+
+	// Viewer audit access denied with 403.
+	if rec := doAPIReq(h, http.MethodGet, "/api/v1/history?type=audit", viewerTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer audit log, got %d", rec.Code)
 	}
 }
 

@@ -325,6 +325,21 @@ func TestScan_SSRFBlockedByDefault_LoopbackIMDSLinkLocalULA(t *testing.T) {
 	}
 }
 
+func TestScanner_MandatoryIMDSDeniedOverridesAllowedCIDRs(t *testing.T) {
+	sc := NewScanner(ScannerOptions{})
+	for _, tgt := range []string{"169.254.169.254", "fd00:ec2::254", "100.100.100.200"} {
+		_, err := sc.Scan(context.Background(), ScanRequest{
+			Targets:      tgt,
+			Ports:        []int{80},
+			AllowedCIDRs: []string{tgt},
+			Timeout:      200 * time.Millisecond,
+		})
+		if !errors.Is(err, netguard.ErrBlockedAddress) {
+			t.Fatalf("expected ErrBlockedAddress for IMDS target %q even when allowlisted, got %v", tgt, err)
+		}
+	}
+}
+
 func TestScanner_HTTPRedirectToIMDSBlocked(t *testing.T) {
 	// Even when 127.0.0.1 is allowlisted, redirects to IMDS must never be followed.
 	redirectHit := false

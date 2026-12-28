@@ -175,8 +175,9 @@ func (d *Daemon) buildInitialSyncPayloadLocked() domain.InitialSyncPayload {
 func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	leaderEpoch := d.leaderEpoch.Load()
 	schedEpoch := d.schedulerEpoch.Load()
+	draining := d.draining.Load()
 
-	if !d.activeAtomic.Load() {
+	if !d.activeAtomic.Load() && !draining {
 		d.brokMu.Lock()
 		seq := d.brokSeq
 		d.brokMu.Unlock()
@@ -184,12 +185,14 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 			return rpc.BrokBatchResponse{
 				Reset:          true,
 				LastSeq:        0,
+				Draining:       false,
 				LeaderEpoch:    leaderEpoch,
 				SchedulerEpoch: schedEpoch,
 			}
 		}
 		return rpc.BrokBatchResponse{
 			LastSeq:        0,
+			Draining:       false,
 			LeaderEpoch:    leaderEpoch,
 			SchedulerEpoch: schedEpoch,
 		}
@@ -213,6 +216,7 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 		return rpc.BrokBatchResponse{
 			Reset:          true,
 			LastSeq:        0,
+			Draining:       draining,
 			LeaderEpoch:    leaderEpoch,
 			SchedulerEpoch: schedEpoch,
 		}
@@ -227,6 +231,7 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 		d.brokMu.Unlock()
 		return rpc.BrokBatchResponse{
 			LastSeq:        lastSeq,
+			Draining:       draining,
 			LeaderEpoch:    leaderEpoch,
 			SchedulerEpoch: schedEpoch,
 		}
@@ -240,6 +245,7 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 		d.brokMu.Unlock()
 		return rpc.BrokBatchResponse{
 			LastSeq:        lastSeq,
+			Draining:       draining,
 			LeaderEpoch:    leaderEpoch,
 			SchedulerEpoch: schedEpoch,
 		}
@@ -259,6 +265,7 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	return rpc.BrokBatchResponse{
 		Broks:          out,
 		LastSeq:        lastSeq,
+		Draining:       draining,
 		LeaderEpoch:    leaderEpoch,
 		SchedulerEpoch: schedEpoch,
 	}
@@ -267,10 +274,12 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 // buildInitialSyncBatch snapshots live state under d.mu, marshals completely outside all locks,
 // and captures a linearizable sequence number via the brok commit barrier.
 func (d *Daemon) buildInitialSyncBatch(appendToRing bool) rpc.BrokBatchResponse {
+	draining := d.draining.Load()
 	d.mu.Lock()
-	if !d.active {
+	if !d.active && !d.draining.Load() {
 		d.mu.Unlock()
 		return rpc.BrokBatchResponse{
+			Draining:       false,
 			LeaderEpoch:    d.leaderEpoch.Load(),
 			SchedulerEpoch: d.schedulerEpoch.Load(),
 		}
@@ -279,6 +288,7 @@ func (d *Daemon) buildInitialSyncBatch(appendToRing bool) rpc.BrokBatchResponse 
 	payload := d.buildInitialSyncPayloadLocked()
 	barrier := d.beginBrokBarrierLocked()
 	d.mu.Unlock()
+	defer close(barrier.done)
 
 	raw, err := json.Marshal(payload)
 	if barrier.prev != nil {
@@ -305,12 +315,12 @@ func (d *Daemon) buildInitialSyncBatch(appendToRing bool) rpc.BrokBatchResponse 
 		seq = d.brokSeq
 	}
 	d.brokMu.Unlock()
-	close(barrier.done)
 
 	if err != nil {
 		d.logger.Error("failed to marshal initial sync brok", "err", err)
 		return rpc.BrokBatchResponse{
 			LastSeq:        seq,
+			Draining:       draining,
 			LeaderEpoch:    d.leaderEpoch.Load(),
 			SchedulerEpoch: d.schedulerEpoch.Load(),
 		}
@@ -321,6 +331,7 @@ func (d *Daemon) buildInitialSyncBatch(appendToRing bool) rpc.BrokBatchResponse 
 	if seq == 0 && len(payload.Hosts) == 0 && len(payload.Services) == 0 {
 		return rpc.BrokBatchResponse{
 			LastSeq:        0,
+			Draining:       draining,
 			LeaderEpoch:    d.leaderEpoch.Load(),
 			SchedulerEpoch: d.schedulerEpoch.Load(),
 		}
@@ -337,6 +348,7 @@ func (d *Daemon) buildInitialSyncBatch(appendToRing bool) rpc.BrokBatchResponse 
 		Broks:          []domain.Brok{syncBrok},
 		LastSeq:        seq,
 		Reset:          true,
+		Draining:       draining,
 		LeaderEpoch:    d.leaderEpoch.Load(),
 		SchedulerEpoch: d.schedulerEpoch.Load(),
 	}

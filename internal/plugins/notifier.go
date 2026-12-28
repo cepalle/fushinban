@@ -712,14 +712,9 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	sendCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Block cloud IMDS/link-local/multicast while permitting local/internal SMTP relays.
-	smtpPolicy := netguard.Policy{
-		AllowLoopback:  true,
-		AllowPrivate:   true,
-		AllowLinkLocal: false,
-		DeniedCIDRs:    env.Policy.DeniedCIDRs,
-		DialTimeout:    timeout,
-	}
+	// Enforce the notifier's configured netguard.Policy on SMTP connections.
+	smtpPolicy := env.Policy
+	smtpPolicy.DialTimeout = timeout
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	conn, err := netguard.NewSafeDialer(smtpPolicy).DialContext(sendCtx, "tcp", addr)
 	if err != nil {

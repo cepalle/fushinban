@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package postgres
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+const userSelectCols = `
+	id, username, password_hash, role, display_name,
+	auth_source, COALESCE(oidc_issuer, ''), COALESCE(oidc_subject, ''),
+	token_version, created_at, updated_at
+`
+
+func scanUser(row pgx.Row) (store.User, error) {
+	var u store.User
+	err := row.Scan(
+		&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.DisplayName,
+		&u.AuthSource, &u.OIDCIssuer, &u.OIDCSubject,
+		&u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
+	)
+	return u, err
+}
+
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
+func (s *Store) CountUsers(ctx context.Context) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&n)
+	return n, err
+}
+
+func (s *Store) CreateUser(ctx context.Context, u store.User) (*store.User, error) {
+	authSrc := u.AuthSource
+	if authSrc == "" {
+		authSrc = "local"
+	}
+	var issuerPtr, subjectPtr *string
+	if u.OIDCIssuer != "" {
+		v := u.OIDCIssuer
+		issuerPtr = &v
+	}
+	if u.OIDCSubject != "" {
+		v := u.OIDCSubject
+		subjectPtr = &v
+	}
+	out, err := scanUser(s.pool.QueryRow(ctx, `
+		INSERT INTO users (username, password_hash, role, display_name, auth_source, oidc_issuer, oidc_subject, token_version, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,1,NOW())
+		RETURNING `+userSelectCols,
+		u.Username, u.PasswordHash, u.Role, u.DisplayName, authSrc, issuerPtr, subjectPtr,
+	))
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, store.ErrConflict
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (*store.User, error) {
+	out, err := scanUser(s.pool.QueryRow(ctx, "SELECT "+userSelectCols+" FROM users WHERE username = $1", username))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) GetUserByID(ctx context.Context, id int64) (*store.User, error) {
+	out, err := scanUser(s.pool.QueryRow(ctx, "SELECT "+userSelectCols+" FROM users WHERE id = $1", id))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, passwordHash string) (*store.User, error) {
+	out, err := scanUser(s.pool.QueryRow(ctx, `
+		UPDATE users
+		SET role = CASE WHEN $2 <> '' THEN $2 ELSE role END,
+		    display_name = $3,
+		    password_hash = CASE WHEN $4 <> '' THEN $4 ELSE password_hash END,
+		    token_version = CASE
+		        WHEN ($2 <> '' AND $2 <> role) OR $4 <> '' THEN token_version + 1
+		        ELSE token_version
+		    END,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING `+userSelectCols,
+		id, role, displayName, passwordHash,
+	))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		if isUniqueViolation(err) {
+			return nil, store.ErrConflict
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) DeleteUser(ctx context.Context, id int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `UPDATE users SET token_version = token_version + 1, updated_at = NOW() WHERE id = $1`, id); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) ListUsers(ctx context.Context) ([]store.User, error) {
+	rows, err := s.pool.Query(ctx, "SELECT "+userSelectCols+" FROM users ORDER BY username ASC")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []store.User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		u.PasswordHash = ""
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetUserTokenVersion(ctx context.Context, userID int64) (int64, error) {
+	var ver int64
+	err := s.pool.QueryRow(ctx, "SELECT token_version FROM users WHERE id = $1", userID).Scan(&ver)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, store.ErrNotFound
+		}
+		return 0, err
+	}
+	return ver, nil
+}
+
+func (s *Store) BumpUserTokenVersion(ctx context.Context, userID int64) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE users SET token_version = token_version + 1, updated_at = NOW() WHERE id = $1
+	`, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) GetUserByOIDC(ctx context.Context, issuer, subject string) (*store.User, error) {
+	if issuer == "" || subject == "" {
+		return nil, store.ErrNotFound
+	}
+	out, err := scanUser(s.pool.QueryRow(ctx,
+		"SELECT "+userSelectCols+" FROM users WHERE oidc_issuer = $1 AND oidc_subject = $2",
+		issuer, subject,
+	))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) CreateOIDCUser(ctx context.Context, u store.User, issuer, subject string) (*store.User, error) {
+	if strings.TrimSpace(u.Username) == "" || strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" {
+		return nil, store.ErrValidation
+	}
+	out, err := scanUser(s.pool.QueryRow(ctx, `
+		INSERT INTO users (username, password_hash, role, display_name, auth_source, oidc_issuer, oidc_subject, token_version, updated_at)
+		VALUES ($1,$2,$3,$4,'oidc',$5,$6,1,NOW())
+		RETURNING `+userSelectCols,
+		u.Username, u.PasswordHash, u.Role, u.DisplayName, issuer, subject,
+	))
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, store.ErrConflict
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (s *Store) SaveOIDCState(ctx context.Context, state string, data store.OIDCState) error {
+	if strings.TrimSpace(state) == "" {
+		return store.ErrValidation
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO oidc_states (state, code_verifier, nonce, cookie_binding, expires_at)
+		VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (state) DO UPDATE SET
+			code_verifier = EXCLUDED.code_verifier,
+			nonce = EXCLUDED.nonce,
+			cookie_binding = EXCLUDED.cookie_binding,
+			expires_at = EXCLUDED.expires_at
+	`, state, data.CodeVerifier, data.Nonce, data.CookieBinding, data.ExpiresAt)
+	return err
+}
+
+func (s *Store) ConsumeOIDCState(ctx context.Context, state string) (store.OIDCState, bool, error) {
+	if strings.TrimSpace(state) == "" {
+		return store.OIDCState{}, false, nil
+	}
+	var data store.OIDCState
+	err := s.pool.QueryRow(ctx, `
+		DELETE FROM oidc_states
+		WHERE state = $1
+		RETURNING code_verifier, nonce, cookie_binding, expires_at
+	`, state).Scan(&data.CodeVerifier, &data.Nonce, &data.CookieBinding, &data.ExpiresAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return store.OIDCState{}, false, nil
+		}
+		return store.OIDCState{}, false, err
+	}
+	if !data.ExpiresAt.After(time.Now().UTC()) {
+		return store.OIDCState{}, false, nil
+	}
+	return data, true, nil
+}
+
+func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SSETicket) error {
+	if strings.TrimSpace(ticketHash) == "" || strings.TrimSpace(t.Username) == "" {
+		return store.ErrValidation
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO sse_tickets (ticket_hash, user_id, username, role, token_version, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6)
+		ON CONFLICT (ticket_hash) DO UPDATE SET
+			user_id = EXCLUDED.user_id,
+			username = EXCLUDED.username,
+			role = EXCLUDED.role,
+			token_version = EXCLUDED.token_version,
+			expires_at = EXCLUDED.expires_at
+	`, ticketHash, t.UserID, t.Username, t.Role, t.TokenVersion, t.ExpiresAt)
+	return err
+}
+
+func (s *Store) ConsumeSSETicket(ctx context.Context, ticketHash string) (store.SSETicket, bool, error) {
+	if strings.TrimSpace(ticketHash) == "" {
+		return store.SSETicket{}, false, nil
+	}
+	var t store.SSETicket
+	err := s.pool.QueryRow(ctx, `
+		DELETE FROM sse_tickets
+		WHERE ticket_hash = $1
+		RETURNING user_id, username, role, token_version, expires_at
+	`, ticketHash).Scan(&t.UserID, &t.Username, &t.Role, &t.TokenVersion, &t.ExpiresAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return store.SSETicket{}, false, nil
+		}
+		return store.SSETicket{}, false, err
+	}
+	if !t.ExpiresAt.After(time.Now().UTC()) {
+		return store.SSETicket{}, false, nil
+	}
+	return t, true, nil
+}

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { api } from '../api/client';
@@ -14,27 +14,66 @@ import { useVirtualList } from '../hooks/useVirtualList';
 
 const PAGE_SIZE = 100;
 
+interface HistoryCursorEntry {
+  cursor: string;
+  offset: number;
+}
+
+const INITIAL_STACK: HistoryCursorEntry[] = [{ cursor: '', offset: 0 }];
+
 export const HistoryPage: React.FC = () => {
   const [tab, setTab] = useState<'state' | 'notification' | 'audit'>('state');
   const [q, setQ] = useState('');
+  const [cursorStack, setCursorStack] = useState<HistoryCursorEntry[]>(INITIAL_STACK);
   const [pageIndex, setPageIndex] = useState(0);
   const debouncedQ = useDebouncedValue(q, 250);
-  const refetchInterval = useFallbackRefetchInterval(15_000);
+  const refetchInterval = useFallbackRefetchInterval(15_000, 30_000);
 
-  useEffect(() => {
-    setPageIndex(0);
-  }, [tab, debouncedQ]);
+  const resetPaging = () => {
+    setCursorStack((prev) =>
+      prev.length === 1 && prev[0]?.cursor === '' && prev[0]?.offset === 0 ? prev : INITIAL_STACK,
+    );
+    setPageIndex((p) => (p === 0 ? p : 0));
+  };
 
-  const offset = pageIndex * PAGE_SIZE;
+  const handleTabChange = (nextTab: 'state' | 'notification' | 'audit') => {
+    resetPaging();
+    setTab(nextTab);
+  };
+
+  const handleQueryChange = (value: string) => {
+    resetPaging();
+    setQ(value);
+  };
+
+  const currentEntry = cursorStack[pageIndex] ?? { cursor: '', offset: 0 };
 
   const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
-    queryKey: ['history', tab, debouncedQ, PAGE_SIZE, offset],
-    queryFn: () => api.history(tab, debouncedQ, PAGE_SIZE, offset),
+    queryKey: ['history', tab, debouncedQ, PAGE_SIZE, currentEntry.cursor, currentEntry.offset],
+    queryFn: () =>
+      api.historyPage(tab, debouncedQ, PAGE_SIZE, {
+        cursor: currentEntry.cursor || undefined,
+        offset: currentEntry.cursor ? undefined : currentEntry.offset,
+      }),
     refetchInterval,
   });
 
-  const rows = data ?? [];
-  const hasNext = rows.length === PAGE_SIZE;
+  const rows = data?.items ?? [];
+  const nextCursor = data?.next_cursor || '';
+  const hasNext = Boolean(nextCursor) || rows.length === PAGE_SIZE;
+
+  const handleNextPage = () => {
+    if (!hasNext) return;
+    const nextEntry: HistoryCursorEntry = nextCursor
+      ? { cursor: nextCursor, offset: 0 }
+      : { cursor: '', offset: currentEntry.offset + PAGE_SIZE };
+    setCursorStack((prev) => {
+      const copy = prev.slice(0, pageIndex + 1);
+      copy.push(nextEntry);
+      return copy;
+    });
+    setPageIndex((p) => p + 1);
+  };
 
   const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
     count: rows.length,
@@ -62,7 +101,7 @@ export const HistoryPage: React.FC = () => {
               type="button"
               role="tab"
               aria-selected={tab === t}
-              onClick={() => setTab(t)}
+              onClick={() => handleTabChange(t)}
               className={`rounded-md px-3 py-1.5 font-medium capitalize ${
                 tab === t ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
               }`}
@@ -77,7 +116,7 @@ export const HistoryPage: React.FC = () => {
         <input
           aria-label="Search history and audit logs"
           value={q}
-          onChange={(e) => setQ(e.target.value)}
+          onChange={(e) => handleQueryChange(e.target.value)}
           placeholder="Search host, actor, action, output…"
           className="w-full max-w-md rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2 text-sm focus:border-sky-500 focus:outline-none"
         />
@@ -98,7 +137,7 @@ export const HistoryPage: React.FC = () => {
           <button
             type="button"
             disabled={!hasNext || isFetching}
-            onClick={() => setPageIndex((p) => p + 1)}
+            onClick={handleNextPage}
             aria-label="Next history page"
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >
@@ -124,7 +163,13 @@ export const HistoryPage: React.FC = () => {
           {rows.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500">No entries recorded yet.</div>
           ) : tab === 'state' ? (
-            <table className="w-full text-left text-xs">
+            <table className="w-full table-fixed text-left text-xs">
+              <colgroup>
+                <col className="w-[18%]" />
+                <col className="w-[24%]" />
+                <col className="w-[18%]" />
+                <col className="w-[40%]" />
+              </colgroup>
               <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
                 <tr>
                   <th className="px-4 py-2.5">Time</th>
@@ -133,7 +178,7 @@ export const HistoryPage: React.FC = () => {
                   <th className="px-4 py-2.5">Output</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70 font-mono">
+              <tbody className="font-mono">
                 {paddingTop > 0 && (
                   <tr aria-hidden="true">
                     <td colSpan={4} style={{ height: `${paddingTop}px`, padding: 0 }} />
@@ -143,11 +188,11 @@ export const HistoryPage: React.FC = () => {
                   const e = rows[vItem.index] as StateHistoryEntry | undefined;
                   if (!e) return null;
                   return (
-                    <tr key={e.id}>
-                      <td className="px-4 py-2 text-slate-500 tabular-nums">
+                    <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                      <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
                         {new Date(e.occurred_at).toLocaleString()}
                       </td>
-                      <td className="px-4 py-2 font-semibold text-sky-600 dark:text-sky-400">
+                      <td className="px-4 py-2 font-semibold text-sky-600 dark:text-sky-400 truncate">
                         {e.host_name}
                         {e.service_desc ? ` / ${e.service_desc}` : ''}
                       </td>
@@ -157,7 +202,7 @@ export const HistoryPage: React.FC = () => {
                           <StateTypePill stateType={e.state_type} />
                         </div>
                       </td>
-                      <td className="px-4 py-2 text-slate-600 dark:text-slate-400">{e.output}</td>
+                      <td className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
                     </tr>
                   );
                 })}
@@ -169,7 +214,14 @@ export const HistoryPage: React.FC = () => {
               </tbody>
             </table>
           ) : tab === 'notification' ? (
-            <table className="w-full text-left text-xs">
+            <table className="w-full table-fixed text-left text-xs">
+              <colgroup>
+                <col className="w-[18%]" />
+                <col className="w-[14%]" />
+                <col className="w-[24%]" />
+                <col className="w-[16%]" />
+                <col className="w-[28%]" />
+              </colgroup>
               <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
                 <tr>
                   <th className="px-4 py-2.5">Time</th>
@@ -179,7 +231,7 @@ export const HistoryPage: React.FC = () => {
                   <th className="px-4 py-2.5">Result</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70 font-mono">
+              <tbody className="font-mono">
                 {paddingTop > 0 && (
                   <tr aria-hidden="true">
                     <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0 }} />
@@ -189,17 +241,17 @@ export const HistoryPage: React.FC = () => {
                   const e = rows[vItem.index] as NotificationLogEntry | undefined;
                   if (!e) return null;
                   return (
-                    <tr key={e.id}>
-                      <td className="px-4 py-2 text-slate-500 tabular-nums">
+                    <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                      <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
                         {new Date(e.occurred_at).toLocaleString()}
                       </td>
-                      <td className="px-4 py-2 font-semibold">{e.notification_type}</td>
-                      <td className="px-4 py-2 text-sky-600 dark:text-sky-400">
+                      <td className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
+                      <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">
                         {e.host_name}
                         {e.service_desc ? ` / ${e.service_desc}` : ''}
                       </td>
-                      <td className="px-4 py-2">{e.contact_name}</td>
-                      <td className="px-4 py-2 text-slate-600 dark:text-slate-400">{e.output}</td>
+                      <td className="px-4 py-2 truncate">{e.contact_name}</td>
+                      <td className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
                     </tr>
                   );
                 })}
@@ -211,7 +263,13 @@ export const HistoryPage: React.FC = () => {
               </tbody>
             </table>
           ) : (
-            <table className="w-full text-left text-xs">
+            <table className="w-full table-fixed text-left text-xs">
+              <colgroup>
+                <col className="w-[20%]" />
+                <col className="w-[18%]" />
+                <col className="w-[24%]" />
+                <col className="w-[38%]" />
+              </colgroup>
               <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
                 <tr>
                   <th className="px-4 py-2.5">Time</th>
@@ -220,7 +278,7 @@ export const HistoryPage: React.FC = () => {
                   <th className="px-4 py-2.5">Target</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70 font-mono">
+              <tbody className="font-mono">
                 {paddingTop > 0 && (
                   <tr aria-hidden="true">
                     <td colSpan={4} style={{ height: `${paddingTop}px`, padding: 0 }} />
@@ -230,15 +288,15 @@ export const HistoryPage: React.FC = () => {
                   const e = rows[vItem.index] as AuditEntry | undefined;
                   if (!e) return null;
                   return (
-                    <tr key={e.id}>
-                      <td className="px-4 py-2 text-slate-500 tabular-nums">
+                    <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                      <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
                         {new Date(e.occurred_at).toLocaleString()}
                       </td>
-                      <td className="px-4 py-2 font-semibold text-emerald-600 dark:text-emerald-400">
+                      <td className="px-4 py-2 font-semibold text-emerald-600 dark:text-emerald-400 truncate">
                         {e.actor}
                       </td>
-                      <td className="px-4 py-2 text-sky-600 dark:text-sky-400">{e.action}</td>
-                      <td className="px-4 py-2 text-slate-700 dark:text-slate-300">{e.target}</td>
+                      <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">{e.action}</td>
+                      <td className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
                     </tr>
                   );
                 })}

@@ -87,6 +87,25 @@ func (m *mockOutbox) LoadPendingOutbox(_ context.Context, schedulerName string, 
 	return out, nil
 }
 
+func (m *mockOutbox) LoadPendingOutboxForHosts(_ context.Context, hostNames []string, limit int) ([]OutboxEntry, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	want := make(map[string]bool, len(hostNames))
+	for _, h := range hostNames {
+		want[h] = true
+	}
+	var out []OutboxEntry
+	for _, e := range m.entries {
+		if e.Status == "pending" && want[e.Request.HostName] {
+			out = append(out, e)
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
 func TestScheduler_FailClosedTLS(t *testing.T) {
 	_, err := New(Options{
 		Name: "sched-bad-tls",
@@ -155,7 +174,9 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 		SchedulerEpoch: 4,
 	})
 	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(rawStale)))
+	staleReq := httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(rawStale))
+	staleReq.RemoteAddr = "127.0.0.1:1234"
+	h.ServeHTTP(rec, staleReq)
 	if rec.Code != http.StatusConflict {
 		t.Fatalf("expected HTTP 409 for stale SchedulerEpoch, got %d: %s", rec.Code, rec.Body.String())
 	}
@@ -164,6 +185,7 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 	clk.Advance(8 * time.Second)
 	pingRec := httptest.NewRecorder()
 	pingReq := httptest.NewRequest(http.MethodGet, "/rpc/ping", nil)
+	pingReq.RemoteAddr = "127.0.0.1:1234"
 	pingReq.Header.Set(rpc.RoleHeader, string(domain.RoleArbiter))
 	h.ServeHTTP(pingRec, pingReq)
 	if pingRec.Code != http.StatusOK {
@@ -212,7 +234,9 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 			rdr = bytes.NewReader(b)
 		}
 		rr := httptest.NewRecorder()
-		h.ServeHTTP(rr, httptest.NewRequest(ep.method, ep.path, rdr))
+		req := httptest.NewRequest(ep.method, ep.path, rdr)
+		req.RemoteAddr = "127.0.0.1:1234"
+		h.ServeHTTP(rr, req)
 		if rr.Code != http.StatusServiceUnavailable {
 			t.Fatalf("expected 503 on inactive %s %s, got %d: %s", ep.method, ep.path, rr.Code, rr.Body.String())
 		}
@@ -390,7 +414,9 @@ func TestScheduler_FetchBroksAfterZeroAndPassive421AndFSMDepsAndArgs(t *testing.
 	// Passive check for unowned host returns HTTP 421 Misdirected Request.
 	rawUnowned, _ := json.Marshal(rpc.PassiveCheckRequest{HostName: "unknown-host", ExitCode: 0, Output: "OK"})
 	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/rpc/passive", bytes.NewReader(rawUnowned)))
+	pasReq := httptest.NewRequest(http.MethodPost, "/rpc/passive", bytes.NewReader(rawUnowned))
+	pasReq.RemoteAddr = "127.0.0.1:1234"
+	s.Handler().ServeHTTP(rec, pasReq)
 	if rec.Code != http.StatusMisdirectedRequest {
 		t.Fatalf("expected HTTP 421 for unowned host passive check, got %d: %s", rec.Code, rec.Body.String())
 	}

@@ -4,6 +4,7 @@ package config
 
 import (
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,8 +113,8 @@ define service {
 	if bp.BPRule != "(web-01,HTTP | web-02)" {
 		t.Fatalf("unexpected bp_rule: %q", bp.BPRule)
 	}
-	if len(cfg.Hash) != 16 {
-		t.Fatalf("expected 16-char hash, got %q", cfg.Hash)
+	if len(cfg.Hash) != 64 {
+		t.Fatalf("expected 64-char SHA-256 hex hash, got %q (len=%d)", cfg.Hash, len(cfg.Hash))
 	}
 }
 
@@ -991,5 +992,141 @@ func TestLoadDirectory_NonUTF8Windows1252AndUTF16LEConfigs(t *testing.T) {
 	}
 	if _, ok := cfg.Services[domain.ServiceKey{HostName: "srv-fr-01", Description: "Mémoire Système"}]; !ok {
 		t.Fatalf("expected UTF-16LE service 'Mémoire Système' to load, got keys=%v", cfg.Services)
+	}
+}
+
+func TestConfigHardening_NullTombstoneBoolSatDupOddSGCmdSyntaxAndConsistentPlan(t *testing.T) {
+	// 1. "null" tombstone preserved across chained templates cancels sibling template directive.
+	tombstoneCfg := `
+define command {
+	command_name chk
+	command_line builtin://check_dummy 0 OK
+}
+define host {
+	name base-a
+	register 0
+	check_command chk
+	notes from-base-a
+}
+define host {
+	name child-null
+	use base-a
+	register 0
+	notes null
+}
+define host {
+	name sibling-notes
+	register 0
+	notes from-sibling
+}
+define host {
+	host_name h-tomb
+	use child-null,sibling-notes
+	address 10.0.0.1
+}
+`
+	raw, err := ParseText("tomb.cfg", tombstoneCfg)
+	if err != nil {
+		t.Fatalf("ParseText: %v", err)
+	}
+	cfg, res, err := Compile(raw)
+	if err != nil || !res.Valid {
+		t.Fatalf("Compile tombstone cfg failed: err=%v errs=%+v", err, res.Errors)
+	}
+	if got := cfg.Hosts["h-tomb"].Notes; got != "" {
+		t.Fatalf("expected null tombstone to cancel sibling template notes, got %q", got)
+	}
+
+	// 2. Reject duplicate satellite (role, name), odd servicegroup.members, invalid bool, unbalanced command_line quote.
+	bad := `
+define command {
+	command_name bad_quote
+	command_line builtin://check_dummy "unterminated
+}
+define servicegroup {
+	servicegroup_name odd_sg
+	members h1,HTTP,h2
+}
+define scheduler {
+	scheduler_name sched-1
+	port 7768
+}
+define scheduler {
+	scheduler_name sched-1
+	port 7769
+}
+define host {
+	host_name h1
+	address 10.0.0.1
+	active_checks_enabled maybe
+}
+`
+	v := ValidateText("hardening.cfg", bad)
+	if v.Valid {
+		t.Fatal("expected validation failure")
+	}
+	var msgs []string
+	for _, e := range v.Errors {
+		msgs = append(msgs, e.Object+": "+e.Message)
+	}
+	joined := strings.Join(msgs, "\n")
+	for _, sub := range []string{
+		"invalid command_line syntax",
+		"servicegroup members must be host,service pairs",
+		`duplicate scheduler "sched-1"`,
+		`invalid boolean for active_checks_enabled: "maybe"`,
+	} {
+		if !strings.Contains(joined, sub) {
+			t.Errorf("missing expected error %q in:\n%s", sub, joined)
+		}
+	}
+
+	// 3. BuildDispatchPlan uses consistent hashing (deterministic + low churn when adding a scheduler).
+	var hostsCfg strings.Builder
+	hostsCfg.WriteString("define command {\n  command_name chk\n  command_line builtin://check_dummy 0 OK\n}\n")
+	for i := 0; i < 60; i++ {
+		fmt.Fprintf(&hostsCfg, "define host {\n  host_name host-%03d\n  address 10.0.0.%d\n  check_command chk\n}\n", i, i+1)
+	}
+	rawPlan, err := ParseText("plan.cfg", hostsCfg.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	planCfg, planRes, err := Compile(rawPlan)
+	if err != nil || !planRes.Valid {
+		t.Fatalf("Compile plan cfg failed: err=%v errs=%+v", err, planRes.Errors)
+	}
+	s2 := []domain.SatelliteConfig{
+		{Name: "sched-a", Role: domain.RoleScheduler, Realm: "All"},
+		{Name: "sched-b", Role: domain.RoleScheduler, Realm: "All"},
+	}
+	s3 := append(append([]domain.SatelliteConfig(nil), s2...), domain.SatelliteConfig{Name: "sched-c", Role: domain.RoleScheduler, Realm: "All"})
+	p2a := planCfg.BuildDispatchPlan(s2)
+	p2b := planCfg.BuildDispatchPlan(s2)
+	p3 := planCfg.BuildDispatchPlan(s3)
+	owner := func(p map[string]domain.RealmConfigSlice) map[string]string {
+		m := make(map[string]string)
+		for sched, sl := range p {
+			for _, h := range sl.Hosts {
+				m[h.Name] = sched
+			}
+		}
+		return m
+	}
+	o2a, o2b, o3 := owner(p2a), owner(p2b), owner(p3)
+	if len(o2a) != 60 || len(o3) != 60 {
+		t.Fatalf("expected all 60 hosts assigned: len2=%d len3=%d", len(o2a), len(o3))
+	}
+	moved := 0
+	for h, s := range o2a {
+		if o2b[h] != s {
+			t.Fatalf("BuildDispatchPlan not deterministic for %s: %s vs %s", h, s, o2b[h])
+		}
+		if o3[h] != s {
+			moved++
+		}
+	}
+	// Consistent hashing moving from 2 -> 3 schedulers should relocate roughly 1/3 (~20), well under 40.
+	if moved == 0 || moved > 40 {
+		t.Fatalf("unexpected consistent-hash churn adding 3rd scheduler: moved=%d/60", moved)
 	}
 }
