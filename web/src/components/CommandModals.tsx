@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import React, { useState } from 'react';
+import { X } from 'lucide-react';
+import type { ObjectType } from '../api/types';
+import { api } from '../api/client';
+
+export type ModalKind = 'ack' | 'downtime' | 'comment' | 'passive' | null;
+
+interface Props {
+  kind: ModalKind;
+  objectType: ObjectType;
+  hostName: string;
+  serviceDesc?: string;
+  onClose: () => void;
+  onSuccess: () => void;
+}
+
+export const CommandModal: React.FC<Props> = ({ kind, objectType, hostName, serviceDesc, onClose, onSuccess }) => {
+  const [comment, setComment] = useState('');
+  const [sticky, setSticky] = useState(true);
+  const [persistent, setPersistent] = useState(false);
+  const [notify, setNotify] = useState(true);
+  const [hours, setHours] = useState(2);
+  const [exitCode, setExitCode] = useState(0);
+  const [output, setOutput] = useState('OK - manual passive result');
+  const [perfRaw, setPerfRaw] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  if (!kind) return null;
+
+  const target = serviceDesc ? `${hostName} / ${serviceDesc}` : hostName;
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setErr('');
+    try {
+      if (kind === 'ack') {
+        await api.acknowledge({
+          object_type: objectType, host_name: hostName, service_desc: serviceDesc,
+          comment: comment || 'Acknowledged via NOC console', sticky, persistent, notify,
+        });
+      } else if (kind === 'downtime') {
+        const start = new Date();
+        const end = new Date(start.getTime() + hours * 3600 * 1000);
+        await api.scheduleDowntime({
+          object_type: objectType, host_name: hostName, service_desc: serviceDesc,
+          comment: comment || 'Scheduled maintenance', start_time: start.toISOString(), end_time: end.toISOString(),
+        });
+      } else if (kind === 'comment') {
+        await api.addComment({
+          object_type: objectType, host_name: hostName, service_desc: serviceDesc,
+          content: comment, persistent,
+        });
+      } else if (kind === 'passive') {
+        await api.submitPassive({
+          host_name: hostName, service_desc: serviceDesc,
+          exit_code: exitCode, output, perfdata_raw: perfRaw || undefined,
+        });
+      }
+      onSuccess();
+      onClose();
+    } catch (error) {
+      setErr(error instanceof Error ? error.message : 'Command failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const titles: Record<NonNullable<ModalKind>, string> = {
+    ack: 'Acknowledge Problem',
+    downtime: 'Schedule Downtime',
+    comment: 'Add Operator Comment',
+    passive: 'Submit Passive Check Result',
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+      <div className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 shadow-2xl text-slate-100">
+        <div className="mb-4 flex items-center justify-between">
+          <div>
+            <h3 className="text-base font-semibold">{titles[kind]}</h3>
+            <p className="text-xs font-mono text-slate-400">{target}</p>
+          </div>
+          <button onClick={onClose} className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form onSubmit={submit} className="space-y-4">
+          {kind === 'downtime' && (
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-slate-300">Duration</label>
+              <div className="flex gap-2">
+                {[0.5, 2, 6, 24].map((h) => (
+                  <button
+                    key={h}
+                    type="button"
+                    onClick={() => setHours(h)}
+                    className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                      hours === h ? 'border-sky-500 bg-sky-500/20 text-sky-300' : 'border-slate-700 bg-slate-800 text-slate-300'
+                    }`}
+                  >
+                    {h < 1 ? '30m' : `${h}h`}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {kind === 'passive' ? (
+            <>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">Exit State</label>
+                <select
+                  value={exitCode}
+                  onChange={(e) => setExitCode(Number(e.target.value))}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                >
+                  <option value={0}>0 — {objectType === 'host' ? 'UP' : 'OK'}</option>
+                  <option value={1}>1 — {objectType === 'host' ? 'DOWN' : 'WARNING'}</option>
+                  <option value={2}>2 — {objectType === 'host' ? 'DOWN' : 'CRITICAL'}</option>
+                  <option value={3}>3 — UNKNOWN</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">Output</label>
+                <input
+                  value={output}
+                  onChange={(e) => setOutput(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                  required
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-300">Perfdata (optional)</label>
+                <input
+                  value={perfRaw}
+                  onChange={(e) => setPerfRaw(e.target.value)}
+                  placeholder="latency=12.4ms;100;200;0"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm font-mono"
+                />
+              </div>
+            </>
+          ) : (
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-300">
+                {kind === 'comment' ? 'Comment' : 'Note'}
+              </label>
+              <textarea
+                rows={3}
+                value={comment}
+                onChange={(e) => setComment(e.target.value)}
+                required={kind === 'comment'}
+                placeholder="Reason or ticket reference..."
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+              />
+            </div>
+          )}
+
+          {kind === 'ack' && (
+            <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={sticky} onChange={(e) => setSticky(e.target.checked)} /> Sticky</label>
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} /> Persistent</label>
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={notify} onChange={(e) => setNotify(e.target.checked)} /> Notify contacts</label>
+            </div>
+          )}
+
+          {kind === 'comment' && (
+            <label className="flex items-center gap-1.5 text-xs text-slate-300">
+              <input type="checkbox" checked={persistent} onChange={(e) => setPersistent(e.target.checked)} /> Persistent
+            </label>
+          )}
+
+          {err && <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">{err}</div>}
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={onClose} className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800">
+              Cancel
+            </button>
+            <button type="submit" disabled={busy} className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50">
+              {busy ? 'Sending…' : 'Submit'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

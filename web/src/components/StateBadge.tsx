@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import React from 'react';
+
+const stateStyles: Record<string, string> = {
+  UP: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+  OK: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+  WARNING: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
+  DOWN: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
+  CRITICAL: 'bg-rose-500/15 text-rose-400 border-rose-500/30',
+  UNREACHABLE: 'bg-violet-500/15 text-violet-400 border-violet-500/30',
+  UNKNOWN: 'bg-violet-500/15 text-violet-400 border-violet-500/30',
+  PENDING: 'bg-slate-500/15 text-slate-400 border-slate-500/30',
+};
+
+export const StateBadge: React.FC<{ state: string; className?: string }> = ({ state, className = '' }) => {
+  const key = state.toUpperCase();
+  const style = stateStyles[key] ?? stateStyles.PENDING;
+  return (
+    <span className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-semibold tracking-wide ${style} ${className}`}>
+      {key}
+    </span>
+  );
+};
+
+export const StateTypePill: React.FC<{ stateType: number }> = ({ stateType }) => (
+  <span
+    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ${
+      stateType === 1
+        ? 'bg-slate-700/70 text-slate-200 dark:bg-slate-800 dark:text-slate-300'
+        : 'bg-sky-500/15 text-sky-400 border border-sky-500/30'
+    }`}
+  >
+    {stateType === 1 ? 'HARD' : 'SOFT'}
+  </span>
+);
+
+export const ImpactTag: React.FC<{ isProblem?: boolean; isImpact?: boolean; isBP?: boolean }> = ({
+  isProblem,
+  isImpact,
+  isBP,
+}) => (
+  <span className="inline-flex items-center gap-1">
+    {isProblem && (
+      <span className="rounded bg-rose-500/20 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-rose-300 border border-rose-500/40">
+        ROOT CAUSE
+      </span>
+    )}
+    {isImpact && !isProblem && (
+      <span className="rounded bg-violet-500/20 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-violet-300 border border-violet-500/30">
+        IMPACT
+      </span>
+    )}
+    {isBP && (
+      <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-sky-300 border border-sky-500/30">
+        BP RULE
+      </span>
+    )}
+  </span>
+);
+
+export const BusinessImpactBar: React.FC<{ value: number; base?: number }> = ({ value, base }) => {
+  const colors = ['bg-slate-500', 'bg-emerald-500', 'bg-sky-500', 'bg-amber-500', 'bg-orange-500', 'bg-rose-500'];
+  const activeColor = colors[Math.min(Math.max(value, 0), 5)];
+  const escalated = base !== undefined && value > base;
+  return (
+    <div className="inline-flex items-center gap-1.5" title={escalated ? `Effective BI ${value} (escalated from ${base})` : `Business Impact ${value}/5`}>
+      <div className="flex gap-0.5">
+        {[1, 2, 3, 4, 5].map((i) => (
+          <span key={i} className={`h-2.5 w-1.5 rounded-sm ${i <= value ? activeColor : 'bg-slate-300 dark:bg-slate-800'}`} />
+        ))}
+      </div>
+      <span className={`text-[11px] font-mono tabular-nums ${escalated ? 'text-rose-400 font-bold' : 'text-slate-500 dark:text-slate-400'}`}>
+        {value}
+        {escalated ? '↑' : ''}
+      </span>
+    </div>
+  );
+};
