@@ -25,6 +25,7 @@ data:
     {{- range $filename, $_ := .Values.config.extraFiles }}
     cfg_file={{ $filename }}
     {{- end }}
+    cfg_dir=packs
 
     define arbiter {
         arbiter_name arbiter-1
@@ -57,34 +58,42 @@ data:
         spare          1
     }
     {{- end }}
+    {{- range $i := until (int .Values.poller.replicas) }}
 
     define poller {
-        poller_name poller-1
-        address     {{ $fullname }}-poller
-        port        {{ .Values.poller.port }}
-        realm       {{ .Values.poller.realm }}
+        poller_name {{ $fullname }}-poller-{{ $i }}
+        address     {{ $fullname }}-poller-{{ $i }}.{{ $fullname }}-poller-headless
+        port        {{ $.Values.poller.port }}
+        realm       {{ $.Values.poller.realm }}
     }
+    {{- end }}
+    {{- range $i := until (int .Values.reactionner.replicas) }}
 
     define reactionner {
-        reactionner_name reactionner-1
-        address          {{ $fullname }}-reactionner
-        port             {{ .Values.reactionner.port }}
-        realm            {{ .Values.reactionner.realm }}
+        reactionner_name {{ $fullname }}-reactionner-{{ $i }}
+        address          {{ $fullname }}-reactionner-{{ $i }}.{{ $fullname }}-reactionner-headless
+        port             {{ $.Values.reactionner.port }}
+        realm            {{ $.Values.reactionner.realm }}
     }
+    {{- end }}
+    {{- range $i := until (int .Values.receiver.replicas) }}
 
     define receiver {
-        receiver_name receiver-1
-        address       {{ $fullname }}-receiver
-        port          {{ .Values.receiver.port }}
-        realm         {{ .Values.receiver.realm }}
+        receiver_name {{ $fullname }}-receiver-{{ $i }}
+        address       {{ $fullname }}-receiver-{{ $i }}.{{ $fullname }}-receiver-headless
+        port          {{ $.Values.receiver.port }}
+        realm         {{ $.Values.receiver.realm }}
     }
+    {{- end }}
+    {{- range $i := until (int .Values.broker.replicas) }}
 
     define broker {
-        broker_name broker-1
-        address     {{ $fullname }}-broker
-        port        {{ .Values.broker.rpcPort }}
-        realm       {{ .Values.broker.realm }}
+        broker_name {{ $fullname }}-broker-{{ $i }}
+        address     {{ $fullname }}-broker-{{ $i }}.{{ $fullname }}-broker-headless
+        port        {{ $.Values.broker.rpcPort }}
+        realm       {{ $.Values.broker.realm }}
     }
+    {{- end }}
   {{- if .Values.config.includeDemoObjects }}
   timeperiods.cfg: |
     define timeperiod {

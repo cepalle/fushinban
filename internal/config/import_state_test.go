@@ -184,4 +184,83 @@ hostcomment {
 	if len(pts) != 1 || pts[0].Value != 124.5 {
 		t.Fatalf("expected imported perfdata point 124.5ms, got %+v", pts)
 	}
+
+	// Verify Min & Max are preserved on imported perfdata (pl=0%;20;60;0;100 -> Min=0, Max=100).
+	plPts, _ := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "legacy-app-01",
+		Metric:   "pl",
+		From:     now.Add(-1 * time.Hour),
+		To:       now.Add(1 * time.Hour),
+	})
+	if len(plPts) != 1 || plPts[0].Min == nil || *plPts[0].Min != 0 || plPts[0].Max == nil || *plPts[0].Max != 100 {
+		t.Fatalf("expected pl perfdata Min=0 Max=100 preserved, got %+v", plPts)
+	}
+
+	// Re-importing the exact same logs & perfdata must be idempotent (zero duplicate history/notifications).
+	reRep, err := ImportLegacyDataWithTime(ctx, st, LegacyDataImportOptions{
+		RetentionFile: retPath,
+		LogFiles:      []string{logPath},
+		PerfdataFiles: []string{perfPath},
+	}, now)
+	if err != nil {
+		t.Fatalf("re-import failed: %v", err)
+	}
+	if reRep.StateHistory != 0 || reRep.Notifications != 0 {
+		t.Fatalf("expected 0 duplicate history/notifications on re-import, got hist=%d notifs=%d", reRep.StateHistory, reRep.Notifications)
+	}
+	hist2, _ := st.ListStateHistory(ctx, store.HistoryFilter{HostName: "legacy-app-01", Limit: 10})
+	if len(hist2) != 2 {
+		t.Fatalf("expected 2 deduplicated state history entries after re-import, got %d", len(hist2))
+	}
+	notifs2, _ := st.ListNotifications(ctx, store.HistoryFilter{HostName: "legacy-app-01", Limit: 10})
+	if len(notifs2) != 2 {
+		t.Fatalf("expected 2 deduplicated notifications after re-import, got %d", len(notifs2))
+	}
+}
+
+func TestImportLegacyDataWithTime_StateBoundsAndExplicitTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	fixed := time.Date(2026, 9, 1, 8, 0, 0, 0, time.UTC)
+
+	retDat := `host {
+	host_name=bad-state-host
+	current_state=99
+}
+service {
+	host_name=bad-state-host
+	service_description=BadSvc
+	current_state=-7
+}
+`
+	retPath := filepath.Join(dir, "retention.dat")
+	if err := os.WriteFile(retPath, []byte(retDat), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	st := memory.New()
+	rep, err := ImportLegacyDataWithTime(ctx, st, LegacyDataImportOptions{
+		RetentionFile: retPath,
+	}, fixed)
+	if err != nil {
+		t.Fatalf("ImportLegacyDataWithTime: %v", err)
+	}
+	if len(rep.Warnings) < 2 {
+		t.Fatalf("expected out-of-range state warnings, got %+v", rep.Warnings)
+	}
+
+	h, err := st.GetHost(ctx, "bad-state-host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.State != domain.HostPending || !h.UpdatedAt.Equal(fixed) {
+		t.Fatalf("expected HostPending with fixed UpdatedAt, got state=%s updated=%v", h.State, h.UpdatedAt)
+	}
+	s, err := st.GetService(ctx, "bad-state-host", "BadSvc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.State != domain.ServicePending || !s.UpdatedAt.Equal(fixed) {
+		t.Fatalf("expected ServicePending with fixed UpdatedAt, got state=%s updated=%v", s.State, s.UpdatedAt)
+	}
 }

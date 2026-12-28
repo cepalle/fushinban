@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Zero-loss migration helper for Windows PowerShell 5.1+:
-# Archives original legacy Shinken/Nagios config untouched, converts to canonical Shinken-Go
-# config, verifies object-count parity, and imports retention/logs/perfdata into PostgreSQL 16.
+# Archives original legacy Shinken/Nagios config, retention, logs & perfdata untouched,
+# converts to canonical Shinken-Go config, enforces strict object-count parity, and
+# imports retention/logs/perfdata into PostgreSQL 16 via SHINKEN_DATABASE_URL.
 
 param(
     [Parameter(Mandatory = $true)][string]$From,
@@ -19,9 +20,75 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$absFrom = (Resolve-Path $From).Path
-if (-not (Test-Path $To)) { New-Item -ItemType Directory -Path $To -Force | Out-Null }
-$absTo = (Resolve-Path $To).Path
+function Backup-CsvPaths {
+    param(
+        [string]$Csv,
+        [string]$DestDir,
+        [string]$Label
+    )
+    New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+    $idx = 0
+    foreach ($raw in ($Csv -split ",")) {
+        $item = $raw.Trim()
+        if ([string]::IsNullOrWhiteSpace($item)) { continue }
+        if (-not (Test-Path -LiteralPath $item)) {
+            throw "$Label path does not exist: $item"
+        }
+        $idx++
+        $resolved = (Resolve-Path -LiteralPath $item).Path
+        $leaf = Split-Path -Path $resolved -Leaf
+        $dest = Join-Path $DestDir ("{0}-{1}" -f $idx, $leaf)
+        Copy-Item -LiteralPath $resolved -Destination $dest -Recurse -Force
+    }
+}
+
+function Get-CheckConfigObjectCount {
+    param(
+        [string]$FilePath,
+        [string]$Key
+    )
+    $objLine = Select-String -LiteralPath $FilePath -Pattern '^Objects:' | Select-Object -First 1
+    if (-not $objLine) { return $null }
+    $m = [regex]::Match($objLine.Line, "(?:^|\s)$([regex]::Escape($Key))=(\d+)(?:\s|$)")
+    if ($m.Success) { return [int]$m.Groups[1].Value }
+    return $null
+}
+
+function Get-TimeperiodBlockCount {
+    param([string]$DirPath)
+    $total = 0
+    $files = Get-ChildItem -LiteralPath $DirPath -Recurse -File -Filter "*.cfg" | Sort-Object FullName
+    foreach ($f in $files) {
+        $inTp = $false
+        $isTemplate = $false
+        foreach ($rawLine in (Get-Content -LiteralPath $f.FullName)) {
+            $line = $rawLine -replace '[;#].*$', ''
+            if (-not $inTp -and $line -match '^\s*define\s+timeperiod(?:\s|\{|$)') {
+                $inTp = $true
+                $isTemplate = $false
+            }
+            if ($inTp) {
+                if ($line -match '^\s*register\s+0(?:\s|$)') {
+                    $isTemplate = $true
+                }
+                if ($line.Contains('}')) {
+                    if (-not $isTemplate) { $total++ }
+                    $inTp = $false
+                    $isTemplate = $false
+                }
+            }
+        }
+    }
+    return $total
+}
+
+if (-not (Test-Path -LiteralPath $From -PathType Container)) {
+    throw "-From directory does not exist: $From"
+}
+
+$absFrom = (Resolve-Path -LiteralPath $From).Path
+if (-not (Test-Path -LiteralPath $To)) { New-Item -ItemType Directory -Path $To -Force | Out-Null }
+$absTo = (Resolve-Path -LiteralPath $To).Path
 
 if ($absFrom -eq $absTo) {
     throw "-To must be a different directory from -From so the original legacy config stays untouched."
@@ -29,33 +96,90 @@ if ($absFrom -eq $absTo) {
 
 $ts = (Get-Date).ToUniversalTime().ToString("yyyyMMddTHHmmssZ")
 $backupDir = Join-Path $BackupRoot "migration-$ts"
+if (Test-Path -LiteralPath $backupDir) {
+    $backupDir = Join-Path $BackupRoot ("migration-{0}-{1}-{2}" -f $ts, $PID, (Get-Random -Maximum 9999))
+}
 New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
 
-Write-Host "=== [1/5] Archiving original legacy configuration (untouched) ==="
+Write-Host "=== [1/5] Archiving original legacy config, retention, logs & perfdata (untouched) ==="
 $origCopy = Join-Path $backupDir "legacy-config-original"
-Copy-Item -Path $absFrom -Destination $origCopy -Recurse -Force
-if ($RetentionFile -and (Test-Path $RetentionFile)) {
-    Copy-Item -Path $RetentionFile -Destination (Join-Path $backupDir "retention.dat.orig") -Force
+Copy-Item -LiteralPath $absFrom -Destination $origCopy -Recurse -Force
+
+if ($RetentionFile) {
+    if (-not (Test-Path -LiteralPath $RetentionFile -PathType Leaf)) {
+        throw "-RetentionFile does not exist: $RetentionFile"
+    }
+    Copy-Item -LiteralPath $RetentionFile -Destination (Join-Path $backupDir "retention.dat.orig") -Force
 }
-Get-ChildItem -Path $backupDir -Recurse -File | ForEach-Object {
-    $h = Get-FileHash -Path $_.FullName -Algorithm SHA256
-    "$($h.Hash.ToLower())  $($_.FullName.Substring($backupDir.Length + 1))"
-} | Set-Content -Path (Join-Path $backupDir "SHA256SUMS") -Encoding UTF8
-Write-Host "Backup saved with SHA256SUMS at: $backupDir"
+
+if ($LogFiles) {
+    Backup-CsvPaths -Csv $LogFiles -DestDir (Join-Path $backupDir "legacy-logs-original") -Label "-LogFiles"
+}
+
+if ($PerfdataFiles) {
+    Backup-CsvPaths -Csv $PerfdataFiles -DestDir (Join-Path $backupDir "legacy-perfdata-original") -Label "-PerfdataFiles"
+}
+
+$absBackupDir = (Resolve-Path -LiteralPath $backupDir).Path
+$manifestPath = Join-Path $absBackupDir "SHA256SUMS"
+Get-ChildItem -LiteralPath $absBackupDir -Recurse -File |
+    Where-Object { $_.FullName -ne $manifestPath } |
+    Sort-Object FullName |
+    ForEach-Object {
+        $h = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256
+        $rel = $_.FullName.Substring($absBackupDir.Length + 1).Replace('\', '/')
+        "$($h.Hash.ToLower())  ./$rel"
+    } | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+Write-Host "Backup saved with SHA256SUMS at: $absBackupDir"
 
 Write-Host "=== [2/5] Baseline native validation of untouched legacy config ==="
-& $ShinkenBin check-config --config-dir $origCopy | Tee-Object -FilePath (Join-Path $backupDir "baseline-check.txt")
+$baselinePath = Join-Path $absBackupDir "baseline-check.txt"
+& $ShinkenBin check-config --config-dir $origCopy | Tee-Object -FilePath $baselinePath
 if ($LASTEXITCODE -ne 0) { throw "Baseline check-config failed." }
 
 Write-Host "=== [3/5] Converting legacy config -> canonical Shinken-Go config ==="
 $convFlag = if ($ConvertPlugins) { "true" } else { "false" }
 & $ShinkenBin migrate-config --from $origCopy --to $absTo --convert-plugins=$convFlag --target-mode=$TargetMode --json |
-    Set-Content -Path (Join-Path $backupDir "migration-report.json") -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $absBackupDir "migration-report.json") -Encoding UTF8
 if ($LASTEXITCODE -ne 0) { throw "migrate-config failed." }
 
-Write-Host "=== [4/5] Verifying object-count parity ==="
-& $ShinkenBin check-config --config-dir $absTo | Tee-Object -FilePath (Join-Path $backupDir "migrated-check.txt")
+Write-Host "=== [4/5] Verifying object-count parity (hosts, services, contacts, commands, timeperiods) ==="
+$migratedPath = Join-Path $absBackupDir "migrated-check.txt"
+& $ShinkenBin check-config --config-dir $absTo | Tee-Object -FilePath $migratedPath
 if ($LASTEXITCODE -ne 0) { throw "Migrated check-config failed." }
+
+$parityFailed = $false
+foreach ($obj in @("hosts", "services", "contacts", "commands")) {
+    $baseCnt = Get-CheckConfigObjectCount -FilePath $baselinePath -Key $obj
+    $migCnt = Get-CheckConfigObjectCount -FilePath $migratedPath -Key $obj
+    Write-Host ("  {0}: baseline={1} migrated={2}" -f $obj, $(if ($null -eq $baseCnt) { "MISSING" } else { $baseCnt }), $(if ($null -eq $migCnt) { "MISSING" } else { $migCnt }))
+    if ($null -eq $baseCnt -or $null -eq $migCnt -or $baseCnt -ne $migCnt) {
+        [Console]::Error.WriteLine("ERROR: Parity mismatch for ${obj}: baseline=${baseCnt}, migrated=${migCnt}")
+        $parityFailed = $true
+    }
+}
+
+$baseTp = Get-CheckConfigObjectCount -FilePath $baselinePath -Key "timeperiods"
+$migTp = Get-CheckConfigObjectCount -FilePath $migratedPath -Key "timeperiods"
+if ($null -eq $baseTp -or $null -eq $migTp) {
+    $baseTp = Get-CheckConfigObjectCount -FilePath $baselinePath -Key "time_periods"
+    $migTp = Get-CheckConfigObjectCount -FilePath $migratedPath -Key "time_periods"
+}
+if ($null -eq $baseTp -or $null -eq $migTp) {
+    $baseTp = Get-TimeperiodBlockCount -DirPath $origCopy
+    $migTp = Get-TimeperiodBlockCount -DirPath $absTo
+}
+Write-Host ("  timeperiods: baseline={0} migrated={1}" -f $baseTp, $migTp)
+if ($null -eq $baseTp -or $null -eq $migTp -or $baseTp -ne $migTp) {
+    [Console]::Error.WriteLine("ERROR: Parity mismatch for timeperiods: baseline=${baseTp}, migrated=${migTp}")
+    $parityFailed = $true
+}
+
+if ($parityFailed) {
+    [Console]::Error.WriteLine("ERROR: Object-count parity check FAILED. Aborting before cutover/import.")
+    exit 1
+}
+Write-Host "Object-count parity verified: 100% match across hosts, services, contacts, commands, and timeperiods."
 
 if ($RetentionFile -or $LogFiles -or $PerfdataFiles) {
     Write-Host "=== [5/5] Zero-loss runtime state, history & perfdata import ==="
@@ -70,15 +194,27 @@ if ($RetentionFile -or $LogFiles -or $PerfdataFiles) {
 
     if (-not $DryRunData) {
         if (-not $DatabaseUrl) {
-            throw "-DatabaseUrl (or SHINKEN_DATABASE_URL) is required unless -DryRunData is set."
+            throw "SHINKEN_DATABASE_URL (or -DatabaseUrl) is required unless -DryRunData is set."
         }
-        & $ShinkenBin migrate --database-url $DatabaseUrl
-        if ($LASTEXITCODE -ne 0) { throw "Database migration failed." }
-        & $ShinkenBin @importArgs --database-url $DatabaseUrl --run-rollups=true
-        if ($LASTEXITCODE -ne 0) { throw "import-legacy-data failed." }
+        # Pass PostgreSQL DSN strictly via environment variable (never CLI argv).
+        $hadPrevDbEnv = Test-Path Env:SHINKEN_DATABASE_URL
+        $prevDbEnv = $env:SHINKEN_DATABASE_URL
+        try {
+            $env:SHINKEN_DATABASE_URL = $DatabaseUrl
+            & $ShinkenBin migrate
+            if ($LASTEXITCODE -ne 0) { throw "Database migration failed." }
+            & $ShinkenBin @importArgs --run-rollups=true
+            if ($LASTEXITCODE -ne 0) { throw "import-legacy-data failed." }
+        } finally {
+            if ($hadPrevDbEnv) {
+                $env:SHINKEN_DATABASE_URL = $prevDbEnv
+            } else {
+                Remove-Item Env:SHINKEN_DATABASE_URL -ErrorAction SilentlyContinue
+            }
+        }
     }
 } else {
     Write-Host "=== [5/5] No runtime/log/perfdata files provided (skipped data import) ==="
 }
 
-Write-Host "Zero-loss migration complete. Original backup preserved at: $backupDir"
+Write-Host "Zero-loss migration complete. Original backup preserved at: $absBackupDir"

@@ -3,6 +3,7 @@
 package trigger
 
 import (
+	"container/list"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -40,7 +41,77 @@ type triggerCacheKey struct {
 	enabled   bool
 }
 
-var compiledTriggerCache sync.Map // map[triggerCacheKey]*CompiledTrigger
+const maxTriggerCacheSize = 256
+
+type triggerLRUEntry struct {
+	key triggerCacheKey
+	val *CompiledTrigger
+}
+
+type triggerCache struct {
+	mu    sync.Mutex
+	cap   int
+	order *list.List
+	items map[triggerCacheKey]*list.Element
+}
+
+func newTriggerCache(capacity int) *triggerCache {
+	return &triggerCache{
+		cap:   capacity,
+		order: list.New(),
+		items: make(map[triggerCacheKey]*list.Element, capacity),
+	}
+}
+
+func (c *triggerCache) getOrCompile(t domain.Trigger) *CompiledTrigger {
+	key := triggerCacheKey{
+		name:      t.Name,
+		condition: t.Condition,
+		action:    t.Action,
+		target:    t.Target,
+		value:     t.Value,
+		enabled:   t.Enabled,
+	}
+
+	c.mu.Lock()
+	if elem, ok := c.items[key]; ok {
+		c.order.MoveToFront(elem)
+		ct := elem.Value.(*triggerLRUEntry).val
+		c.mu.Unlock()
+		return ct
+	}
+	c.mu.Unlock()
+
+	ct, err := Compile(t)
+	if err != nil {
+		return nil
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.items[key]; ok {
+		c.order.MoveToFront(elem)
+		return elem.Value.(*triggerLRUEntry).val
+	}
+	elem := c.order.PushFront(&triggerLRUEntry{key: key, val: ct})
+	c.items[key] = elem
+	if c.order.Len() > c.cap {
+		oldest := c.order.Back()
+		if oldest != nil {
+			c.order.Remove(oldest)
+			delete(c.items, oldest.Value.(*triggerLRUEntry).key)
+		}
+	}
+	return ct
+}
+
+func (c *triggerCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.items)
+}
+
+var defaultTriggerCache = newTriggerCache(maxTriggerCacheSize)
 
 // Compile pre-parses a declarative Trigger into a reusable CompiledTrigger.
 func Compile(t domain.Trigger) (*CompiledTrigger, error) {
@@ -77,32 +148,12 @@ func Compile(t domain.Trigger) (*CompiledTrigger, error) {
 	return ct, nil
 }
 
-func getCompiledTrigger(t domain.Trigger) *CompiledTrigger {
-	key := triggerCacheKey{
-		name:      t.Name,
-		condition: t.Condition,
-		action:    t.Action,
-		target:    t.Target,
-		value:     t.Value,
-		enabled:   t.Enabled,
-	}
-	if cached, ok := compiledTriggerCache.Load(key); ok {
-		return cached.(*CompiledTrigger)
-	}
-	ct, err := Compile(t)
-	if err != nil {
-		return nil
-	}
-	compiledTriggerCache.Store(key, ct)
-	return ct
-}
-
 // Supported safe declarative trigger actions.
 const (
-	ActionSetExitCode       = "set_exit_code"
-	ActionSetOutput         = "set_output"
-	ActionAddMetric         = "add_metric"
-	ActionSetBusinessImpact = "set_business_impact"
+	ActionSetExitCode       = domain.TriggerActionSetExitCode
+	ActionSetOutput         = domain.TriggerActionSetOutput
+	ActionAddMetric         = domain.TriggerActionAddMetric
+	ActionSetBusinessImpact = domain.TriggerActionSetBusinessImpact
 )
 
 // ValidAction reports whether action is a recognized safe trigger action.
@@ -176,72 +227,27 @@ type Condition interface {
 	String() string
 }
 
-// Evaluate runs all enabled triggers in order against input using cached
-// precompiled ASTs/regexes and copy-on-write perfdata (zero perfdata cloning
-// unless an add_metric action fires).
+// Evaluate runs all enabled triggers in order against input by resolving
+// compiled triggers through a bounded LRU cache and delegating directly to
+// EvaluateCompiled. Callers on hot paths should prefer Compile + EvaluateCompiled.
 func Evaluate(triggers []domain.Trigger, input EvalInput) EvalOutput {
-	cur := input
-
-	upperState := strings.ToUpper(strings.TrimSpace(cur.State))
-	isHost := cur.ObjectType == domain.ObjectHost ||
-		upperState == "UP" || upperState == "DOWN" || upperState == "UNREACHABLE"
-	if upperState == "" {
-		cur.State = deriveStateName(isHost, cur.ExitCode)
-	} else {
-		cur.State = upperState
+	if len(triggers) == 0 {
+		return EvaluateCompiled(nil, input)
 	}
-
-	out := EvalOutput{
-		ExitCode:       cur.ExitCode,
-		Output:         cur.Output,
-		Perfdata:       input.Perfdata,
-		BusinessImpact: cur.BusinessImpact,
+	var stackBuf [8]*CompiledTrigger
+	compiled := stackBuf[:0]
+	if len(triggers) > len(stackBuf) {
+		compiled = make([]*CompiledTrigger, 0, len(triggers))
 	}
-	perfCloned := false
-
 	for _, t := range triggers {
 		if !t.Enabled {
 			continue
 		}
-		ct := getCompiledTrigger(t)
-		if ct == nil || !ct.Condition.Eval(cur) {
-			continue
-		}
-
-		out.MatchedTriggers = append(out.MatchedTriggers, ct.Name)
-
-		switch ct.Action {
-		case ActionSetExitCode:
-			if ct.ExitCodeValid {
-				out.ExitCode = ct.ExitCode
-				cur.ExitCode = ct.ExitCode
-				cur.State = deriveStateName(isHost, ct.ExitCode)
-			}
-		case ActionSetOutput:
-			replaced := ct.OutputTemplate
-			if ct.HasOutputVar {
-				replaced = strings.ReplaceAll(ct.OutputTemplate, "$OUTPUT$", out.Output)
-			}
-			out.Output = replaced
-			cur.Output = replaced
-		case ActionAddMetric:
-			if len(ct.AddMetrics) > 0 {
-				if !perfCloned {
-					out.Perfdata = clonePerfMetrics(input.Perfdata)
-					perfCloned = true
-				}
-				out.Perfdata = append(out.Perfdata, clonePerfMetrics(ct.AddMetrics)...)
-				cur.Perfdata = out.Perfdata
-			}
-		case ActionSetBusinessImpact:
-			if ct.BIValid {
-				out.BusinessImpact = ct.BusinessImpact
-				cur.BusinessImpact = ct.BusinessImpact
-			}
+		if ct := defaultTriggerCache.getOrCompile(t); ct != nil {
+			compiled = append(compiled, ct)
 		}
 	}
-
-	return out
+	return EvaluateCompiled(compiled, input)
 }
 
 // EvaluateCompiled evaluates precompiled triggers directly without cache lookups.
@@ -307,27 +313,9 @@ func EvaluateCompiled(triggers []*CompiledTrigger, input EvalInput) EvalOutput {
 
 func deriveStateName(isHost bool, exitCode int) string {
 	if isHost {
-		switch exitCode {
-		case 0:
-			return "UP"
-		case 1:
-			return "DOWN"
-		case 2:
-			return "UNREACHABLE"
-		default:
-			return "UNKNOWN"
-		}
+		return domain.HostStateFromExitCode(exitCode).String()
 	}
-	switch exitCode {
-	case 0:
-		return "OK"
-	case 1:
-		return "WARNING"
-	case 2:
-		return "CRITICAL"
-	default:
-		return "UNKNOWN"
-	}
+	return domain.ServiceStateFromExitCode(exitCode).String()
 }
 
 func clonePerfMetrics(in []domain.PerfMetric) []domain.PerfMetric {

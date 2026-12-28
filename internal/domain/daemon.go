@@ -78,12 +78,5 @@ type RealmConfigSlice struct {
 }
 
 // RetentionSnapshot is hydrated by a Scheduler from Broker/PostgreSQL on cold start or failover.
-type RetentionSnapshot struct {
-	SchedulerName    string            `json:"scheduler_name"`
-	Hosts            []HostStatus      `json:"hosts"`
-	Services         []ServiceStatus   `json:"services"`
-	Downtimes        []Downtime        `json:"downtimes"`
-	Acknowledgements []Acknowledgement `json:"acknowledgements"`
-	Comments         []Comment         `json:"comments"`
-	ContactDowntimes []ContactDowntime `json:"contact_downtimes,omitempty"`
-}
+// Aliased to InitialSyncPayload so both share one canonical snapshot schema.
+type RetentionSnapshot = InitialSyncPayload

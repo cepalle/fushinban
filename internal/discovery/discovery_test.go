@@ -4,6 +4,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -11,11 +12,13 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/netguard"
 )
 
 func TestExpandTargets_CIDRAndCaps(t *testing.T) {
@@ -129,11 +132,12 @@ func TestScan_RealSocketsHTTPTitleRulesAndValidCfg(t *testing.T) {
 	defer cancel()
 
 	run, err := Scan(ctx, ScanRequest{
-		Targets:     "127.0.0.1",
-		Ports:       []int{tcpPort, httpPort, closedPort},
-		Timeout:     500 * time.Millisecond,
-		Rules:       rules,
-		TriggeredBy: "admin",
+		Targets:      "127.0.0.1",
+		Ports:        []int{tcpPort, httpPort, closedPort},
+		Timeout:      500 * time.Millisecond,
+		AllowedCIDRs: []string{"127.0.0.1/32"},
+		Rules:        rules,
+		TriggeredBy:  "admin",
 	})
 	if err != nil {
 		t.Fatalf("Scan: %v", err)
@@ -226,9 +230,10 @@ func TestScan_HTTPServerHeaderFallback(t *testing.T) {
 	port, _ := strconv.Atoi(u.Port())
 
 	run, err := Scan(context.Background(), ScanRequest{
-		Targets: "127.0.0.1",
-		Ports:   []int{port},
-		Timeout: 500 * time.Millisecond,
+		Targets:      "127.0.0.1",
+		Ports:        []int{port},
+		Timeout:      500 * time.Millisecond,
+		AllowedCIDRs: []string{"127.0.0.1/32"},
 		Rules: []domain.DiscoveryRule{
 			{
 				Name:          "edge-proxy",
@@ -272,14 +277,172 @@ func TestScan_HTTPTitleWindows1252Decoding(t *testing.T) {
 	port, _ := strconv.Atoi(u.Port())
 
 	run, err := Scan(context.Background(), ScanRequest{
-		Targets: "127.0.0.1",
-		Ports:   []int{port},
-		Timeout: 500 * time.Millisecond,
+		Targets:      "127.0.0.1",
+		Ports:        []int{port},
+		Timeout:      500 * time.Millisecond,
+		AllowedCIDRs: []string{"127.0.0.1/32"},
 	})
 	if err != nil {
 		t.Fatalf("Scan: %v", err)
 	}
 	if len(run.Results) != 1 || run.Results[0].HTTPTitle != "Portail Métiers 10€" {
 		t.Fatalf("expected decoded Windows-1252 HTTP title, got %+v", run.Results)
+	}
+}
+
+func TestDefaultPorts_DefensiveCopy(t *testing.T) {
+	p1 := DefaultPorts()
+	if len(p1) == 0 {
+		t.Fatal("DefaultPorts returned empty slice")
+	}
+	orig := p1[0]
+	p1[0] = 65000
+	p2 := DefaultPorts()
+	if p2[0] != orig {
+		t.Fatalf("mutating DefaultPorts() output leaked into global state: got %d want %d", p2[0], orig)
+	}
+}
+
+func TestScan_SSRFBlockedByDefault_LoopbackIMDSLinkLocalULA(t *testing.T) {
+	blockedTargets := []string{
+		"127.0.0.1",
+		"::1",
+		"169.254.169.254",
+		"fe80::1",
+		"fc00::1",
+		"10.0.0.1",
+		"localhost",
+	}
+	for _, tgt := range blockedTargets {
+		_, err := Scan(context.Background(), ScanRequest{
+			Targets: tgt,
+			Ports:   []int{80},
+			Timeout: 200 * time.Millisecond,
+		})
+		if !errors.Is(err, netguard.ErrBlockedAddress) {
+			t.Fatalf("expected ErrBlockedAddress for default scan target %q, got %v", tgt, err)
+		}
+	}
+}
+
+func TestScanner_HTTPRedirectToIMDSBlocked(t *testing.T) {
+	// Even when 127.0.0.1 is allowlisted, redirects to IMDS must never be followed.
+	redirectHit := false
+	imdsRedirect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://169.254.169.254/latest/meta-data/", http.StatusFound)
+	}))
+	defer imdsRedirect.Close()
+	_ = redirectHit
+
+	u, _ := url.Parse(imdsRedirect.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	// Policy with AllowLoopback + MaxRedirects=2 still blocks redirect to 169.254.169.254.
+	pol := DefaultPolicy()
+	pol.AllowLoopback = true
+	pol.MaxRedirects = 2
+	sc := NewScanner(ScannerOptions{Policy: &pol})
+
+	run, err := sc.Scan(context.Background(), ScanRequest{
+		Targets: "127.0.0.1",
+		Ports:   []int{port},
+		Timeout: 500 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if len(run.Results) != 1 {
+		t.Fatalf("expected host found on open TCP port, got %+v", run.Results)
+	}
+	if run.Results[0].HTTPTitle != "" {
+		t.Fatalf("expected HTTP metadata probe blocked on IMDS redirect, got title %q", run.Results[0].HTTPTitle)
+	}
+}
+
+func TestScanner_ConcurrencySemaphoreAndTimeoutCaps(t *testing.T) {
+	// Listener accepts TCP connections and stalls HTTP response until unblocked so 2 scans stay in flight.
+	unblock := make(chan struct{})
+	startedCh := make(chan struct{}, 4)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		startedCh <- struct{}{}
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+		_, _ = w.Write([]byte("<html><title>Slow</title></html>"))
+	}))
+	defer func() {
+		close(unblock)
+		slowSrv.Close()
+	}()
+	u, _ := url.Parse(slowSrv.URL)
+	port, _ := strconv.Atoi(u.Port())
+
+	pol := DefaultPolicy()
+	pol.AllowLoopback = true
+	sc := NewScanner(ScannerOptions{
+		Policy:             &pol,
+		MaxConcurrentScans: 2,
+		MaxScanTimeout:     10 * time.Hour, // must be hard-capped to MaxScanTimeout (2m)
+		MaxProbeTimeout:    10 * time.Hour, // must be hard-capped to MaxProbeTimeout (5s)
+	})
+	if sc.maxScanTimeout != MaxScanTimeout {
+		t.Fatalf("expected hard maxScanTimeout=%s, got %s", MaxScanTimeout, sc.maxScanTimeout)
+	}
+	if sc.maxProbeTimeout != MaxProbeTimeout {
+		t.Fatalf("expected hard maxProbeTimeout=%s, got %s", MaxProbeTimeout, sc.maxProbeTimeout)
+	}
+
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Start 2 concurrent scans that block inside HTTP metadata fetch.
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = sc.Scan(ctx, ScanRequest{
+				Targets: "127.0.0.1",
+				Ports:   []int{port},
+				Timeout: 3 * time.Second,
+			})
+		}()
+	}
+
+	// Wait until both scans are actively running inside the slow HTTP handler.
+	for range 2 {
+		select {
+		case <-startedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for 2 concurrent scans to enter HTTP probe")
+		}
+	}
+
+	// A 3rd concurrent scan MUST fail fast with ErrScanConcurrencyLimit.
+	_, err := sc.Scan(ctx, ScanRequest{
+		Targets: "127.0.0.1",
+		Ports:   []int{port},
+		Timeout: 500 * time.Millisecond,
+	})
+	if !errors.Is(err, ErrScanConcurrencyLimit) {
+		t.Fatalf("expected ErrScanConcurrencyLimit on 3rd concurrent scan, got %v", err)
+	}
+
+	// Verify MaxDuration enforces a short scan deadline cleanly.
+	cancel()
+	wg.Wait()
+
+	scFast := NewScanner(ScannerOptions{
+		Policy:         &pol,
+		MaxScanTimeout: 150 * time.Millisecond,
+	})
+	_, errTimeout := scFast.Scan(context.Background(), ScanRequest{
+		Targets: "127.0.0.1",
+		Ports:   []int{port},
+		Timeout: 5 * time.Second,
+	})
+	if !errors.Is(errTimeout, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded when scan exceeds MaxScanTimeout, got %v", errTimeout)
 	}
 }

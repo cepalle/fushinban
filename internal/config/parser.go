@@ -83,10 +83,14 @@ func ParseFiles(files map[string]string) (*RawConfig, error) {
 }
 
 // LoadRawDirectory loads shinken.cfg (or legacy nagios.cfg) if present (following
-// cfg_file/cfg_dir/resource_file) or recursively reads all *.cfg files inside dir
-// in deterministic sorted order.
+// cfg_file/cfg_dir/resource_file strictly confined inside dir) or recursively reads
+// all *.cfg files inside dir in deterministic sorted order.
 func LoadRawDirectory(dir string) (*RawConfig, error) {
 	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	rootCanonical, err := resolveCanonicalPath(absDir)
 	if err != nil {
 		return nil, err
 	}
@@ -95,19 +99,24 @@ func LoadRawDirectory(dir string) (*RawConfig, error) {
 		GlobalSettings: make(map[string]string),
 		Source:         absDir,
 	}
-	visited := make(map[string]bool)
+	visitedFiles := make(map[string]bool)
+	visitedDirs := make(map[string]bool)
 
 	for _, candidate := range []string{"shinken.cfg", "nagios.cfg"} {
 		mainCfg := filepath.Join(absDir, candidate)
 		if info, statErr := os.Stat(mainCfg); statErr == nil && !info.IsDir() {
-			if err := loadMainFile(mainCfg, rc, visited); err != nil {
+			confined, err := confineIncludePath(rootCanonical, absDir, candidate)
+			if err != nil {
+				return nil, err
+			}
+			if err := loadMainFile(rootCanonical, confined, rc, visitedFiles, visitedDirs); err != nil {
 				return nil, err
 			}
 			return rc, nil
 		}
 	}
 
-	if err := loadDirParallel(absDir, rc, visited); err != nil {
+	if err := loadDirParallel(rootCanonical, rootCanonical, rc, visitedFiles, visitedDirs); err != nil {
 		return nil, err
 	}
 	return rc, nil
@@ -139,219 +148,296 @@ func parsePositiveInt(s string) (int, error) {
 	return n, nil
 }
 
-func loadMainFile(path string, rc *RawConfig, visited map[string]bool) error {
-	abs, err := filepath.Abs(path)
+type includeDirective struct {
+	kind      string // "cfg_file", "cfg_dir", "resource_file"
+	rawTarget string
+	baseDir   string
+}
+
+type includeJob struct {
+	path       string
+	isResource bool
+}
+
+// resolveCanonicalPath returns an absolute, cleaned path with symlinks evaluated
+// on p itself or, if p does not exist yet, on its deepest existing ancestor.
+func resolveCanonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if visited[abs] {
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(eval), nil
+	}
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if eval, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, eval)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+	}
+}
+
+func isWithinRoot(rootCanonical, candCanonical string) bool {
+	rel, err := filepath.Rel(rootCanonical, candCanonical)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+// confineIncludePath resolves rawTarget relative to baseDir (or as an absolute path),
+// evaluates symlinks on the target or its deepest existing parent, and rejects any
+// path that escapes rootCanonical.
+func confineIncludePath(rootCanonical, baseDir, rawTarget string) (string, error) {
+	trimmed := strings.TrimSpace(rawTarget)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty config include path")
+	}
+	cleaned := filepath.FromSlash(trimmed)
+	candidate := cleaned
+	if !filepath.IsAbs(cleaned) {
+		candidate = filepath.Join(baseDir, cleaned)
+	}
+	candCanonical, err := resolveCanonicalPath(candidate)
+	if err != nil {
+		return "", fmt.Errorf("resolve include path %q: %w", rawTarget, err)
+	}
+	if !isWithinRoot(rootCanonical, candCanonical) {
+		return "", fmt.Errorf("config include path %q escapes config root %q", rawTarget, rootCanonical)
+	}
+	return candCanonical, nil
+}
+
+func collectConfinedDir(rootCanonical, dirCanonical string, visitedFiles, visitedDirs map[string]bool, jobs *[]includeJob) error {
+	if visitedDirs[dirCanonical] {
 		return nil
 	}
-	visited[abs] = true
+	visitedDirs[dirCanonical] = true
 
-	data, err := os.ReadFile(abs)
+	entries, err := os.ReadDir(dirCanonical)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", abs, err)
+		return fmt.Errorf("read dir %s: %w", dirCanonical, err)
 	}
-	rc.Files = append(rc.Files, abs)
-
-	baseDir := filepath.Dir(abs)
-	var includes []string
-	if err := parseContent(abs, textenc.DecodeBytes(data), rc, func(k, v string) {
-		recordGlobalSetting(rc, k, v)
-		switch strings.ToLower(k) {
-		case "cfg_file", "cfg_dir", "resource_file":
-			p := v
-			if !filepath.IsAbs(p) {
-				p = filepath.Join(baseDir, filepath.FromSlash(p))
+	for _, entry := range entries {
+		entryCanonical, err := confineIncludePath(rootCanonical, dirCanonical, entry.Name())
+		if err != nil {
+			return err
+		}
+		info, err := os.Stat(entryCanonical)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", entryCanonical, err)
+		}
+		if info.IsDir() {
+			if err := collectConfinedDir(rootCanonical, entryCanonical, visitedFiles, visitedDirs, jobs); err != nil {
+				return err
 			}
-			includes = append(includes, strings.ToLower(k)+"="+p)
+			continue
+		}
+		if strings.EqualFold(filepath.Ext(entry.Name()), ".cfg") {
+			if visitedFiles[entryCanonical] {
+				continue
+			}
+			visitedFiles[entryCanonical] = true
+			*jobs = append(*jobs, includeJob{path: entryCanonical, isResource: false})
+		}
+	}
+	return nil
+}
+
+func expandIncludeDirectives(rootCanonical string, includes []includeDirective, visitedFiles, visitedDirs map[string]bool) ([]includeJob, error) {
+	var jobs []includeJob
+	addFile := func(target string, isResource bool) {
+		if visitedFiles[target] {
+			return
+		}
+		visitedFiles[target] = true
+		jobs = append(jobs, includeJob{path: target, isResource: isResource})
+	}
+	for _, inc := range includes {
+		confined, err := confineIncludePath(rootCanonical, inc.baseDir, inc.rawTarget)
+		if err != nil {
+			return nil, err
+		}
+		switch inc.kind {
+		case "resource_file":
+			addFile(confined, true)
+		case "cfg_file":
+			addFile(confined, false)
+		case "cfg_dir":
+			if err := collectConfinedDir(rootCanonical, confined, visitedFiles, visitedDirs, &jobs); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return jobs, nil
+}
+
+func loadMainFile(rootCanonical, mainCanonical string, rc *RawConfig, visitedFiles, visitedDirs map[string]bool) error {
+	if visitedFiles[mainCanonical] {
+		return nil
+	}
+	visitedFiles[mainCanonical] = true
+
+	data, err := os.ReadFile(mainCanonical)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", mainCanonical, err)
+	}
+	rc.Files = append(rc.Files, mainCanonical)
+
+	baseDir := filepath.Dir(mainCanonical)
+	var includes []includeDirective
+	if err := parseContent(mainCanonical, textenc.DecodeBytes(data), rc, func(k, v string) {
+		recordGlobalSetting(rc, k, v)
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "cfg_file" || lk == "cfg_dir" || lk == "resource_file" {
+			includes = append(includes, includeDirective{
+				kind:      lk,
+				rawTarget: v,
+				baseDir:   baseDir,
+			})
 		}
 	}); err != nil {
 		return err
 	}
 
-	type includeJob struct {
-		path       string
-		isResource bool
-	}
-	var jobs []includeJob
-	addJob := func(p string, isResource bool) error {
-		absP, err := filepath.Abs(p)
-		if err != nil {
-			return err
-		}
-		if visited[absP] {
-			return nil
-		}
-		visited[absP] = true
-		jobs = append(jobs, includeJob{path: absP, isResource: isResource})
-		return nil
-	}
-	var collectDir func(dir string) error
-	collectDir = func(dir string) error {
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return fmt.Errorf("read dir %s: %w", dir, err)
-		}
-		for _, entry := range entries {
-			full := filepath.Join(dir, entry.Name())
-			if entry.IsDir() {
-				if err := collectDir(full); err != nil {
-					return err
-				}
-				continue
-			}
-			if strings.EqualFold(filepath.Ext(entry.Name()), ".cfg") {
-				if err := addJob(full, false); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	for _, inc := range includes {
-		halves := strings.SplitN(inc, "=", 2)
-		kind, target := halves[0], halves[1]
-		switch kind {
-		case "resource_file":
-			if err := addJob(target, true); err != nil {
-				return err
-			}
-		case "cfg_file":
-			if err := addJob(target, false); err != nil {
-				return err
-			}
-		case "cfg_dir":
-			if err := collectDir(target); err != nil {
-				return err
-			}
-		}
-	}
-	paths := make([]string, len(jobs))
-	resFlags := make([]bool, len(jobs))
-	for i, j := range jobs {
-		paths[i] = j.path
-		resFlags[i] = j.isResource
-	}
-	return loadFilesParallel(paths, resFlags, rc)
-}
-
-func loadDirParallel(dir string, rc *RawConfig, visited map[string]bool) error {
-	var paths []string
-	var walk func(d string) error
-	walk = func(d string) error {
-		entries, err := os.ReadDir(d)
-		if err != nil {
-			return fmt.Errorf("read dir %s: %w", d, err)
-		}
-		for _, entry := range entries {
-			full := filepath.Join(d, entry.Name())
-			if entry.IsDir() {
-				if err := walk(full); err != nil {
-					return err
-				}
-				continue
-			}
-			if strings.EqualFold(filepath.Ext(entry.Name()), ".cfg") {
-				absP, err := filepath.Abs(full)
-				if err != nil {
-					return err
-				}
-				if visited[absP] {
-					continue
-				}
-				visited[absP] = true
-				paths = append(paths, absP)
-			}
-		}
-		return nil
-	}
-	if err := walk(dir); err != nil {
+	jobs, err := expandIncludeDirectives(rootCanonical, includes, visitedFiles, visitedDirs)
+	if err != nil {
 		return err
 	}
-	return loadFilesParallel(paths, nil, rc)
+	return loadFilesParallel(rootCanonical, jobs, rc, visitedFiles, visitedDirs)
+}
+
+func loadDirParallel(rootCanonical, dirCanonical string, rc *RawConfig, visitedFiles, visitedDirs map[string]bool) error {
+	var jobs []includeJob
+	if err := collectConfinedDir(rootCanonical, dirCanonical, visitedFiles, visitedDirs, &jobs); err != nil {
+		return err
+	}
+	return loadFilesParallel(rootCanonical, jobs, rc, visitedFiles, visitedDirs)
 }
 
 // loadFilesParallel reads and parses all config files across CPU cores while
-// merging parsed blocks, macros, and settings in exact deterministic file order.
-func loadFilesParallel(paths []string, isResource []bool, rc *RawConfig) error {
-	if len(paths) == 0 {
+// merging parsed blocks, macros, settings, and nested includes in deterministic order.
+func loadFilesParallel(rootCanonical string, jobs []includeJob, rc *RawConfig, visitedFiles, visitedDirs map[string]bool) error {
+	if len(jobs) == 0 {
 		return nil
 	}
-	if len(paths) < 4 {
-		for i, abs := range paths {
-			data, err := os.ReadFile(abs)
-			if err != nil {
-				if isResource != nil && isResource[i] {
-					return fmt.Errorf("read resource file %s: %w", abs, err)
-				}
-				return fmt.Errorf("read %s: %w", abs, err)
+
+	type parsedFile struct {
+		sub      *RawConfig
+		includes []includeDirective
+	}
+
+	parseOne := func(j includeJob) (*parsedFile, error) {
+		data, err := os.ReadFile(j.path)
+		if err != nil {
+			if j.isResource {
+				return nil, fmt.Errorf("read resource file %s: %w", j.path, err)
 			}
-			rc.Files = append(rc.Files, abs)
-			if err := parseContentDecoded(abs, textenc.DecodeBytes(data), rc, nil); err != nil {
-				return err
-			}
+			return nil, fmt.Errorf("read %s: %w", j.path, err)
 		}
-		return nil
+		sub := &RawConfig{
+			UserMacros:     make(map[string]string),
+			GlobalSettings: make(map[string]string),
+		}
+		baseDir := filepath.Dir(j.path)
+		var nested []includeDirective
+		if err := parseContentDecoded(j.path, textenc.DecodeBytes(data), sub, func(k, v string) {
+			recordGlobalSetting(sub, k, v)
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "cfg_file" || lk == "cfg_dir" || lk == "resource_file" {
+				nested = append(nested, includeDirective{
+					kind:      lk,
+					rawTarget: v,
+					baseDir:   baseDir,
+				})
+			}
+		}); err != nil {
+			return nil, err
+		}
+		return &parsedFile{sub: sub, includes: nested}, nil
 	}
 
-	results := make([]*RawConfig, len(paths))
-	var g errgroup.Group
-	limit := runtime.GOMAXPROCS(0) * 2
-	if limit < 4 {
-		limit = 4
-	}
-	g.SetLimit(limit)
-
-	for i, abs := range paths {
-		idx := i
-		filePath := abs
-		resFlag := isResource != nil && isResource[idx]
-		g.Go(func() error {
-			data, err := os.ReadFile(filePath)
+	results := make([]*parsedFile, len(jobs))
+	if len(jobs) < 4 {
+		for i, j := range jobs {
+			pf, err := parseOne(j)
 			if err != nil {
-				if resFlag {
-					return fmt.Errorf("read resource file %s: %w", filePath, err)
-				}
-				return fmt.Errorf("read %s: %w", filePath, err)
-			}
-			sub := &RawConfig{
-				UserMacros:     make(map[string]string),
-				GlobalSettings: make(map[string]string),
-			}
-			if err := parseContentDecoded(filePath, textenc.DecodeBytes(data), sub, nil); err != nil {
 				return err
 			}
-			results[idx] = sub
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		return err
+			results[i] = pf
+		}
+	} else {
+		var g errgroup.Group
+		limit := runtime.GOMAXPROCS(0) * 2
+		if limit < 4 {
+			limit = 4
+		}
+		g.SetLimit(limit)
+
+		for i, j := range jobs {
+			idx := i
+			job := j
+			g.Go(func() error {
+				pf, err := parseOne(job)
+				if err != nil {
+					return err
+				}
+				results[idx] = pf
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return err
+		}
 	}
 
 	totalBlocks := len(rc.Blocks)
-	for _, sub := range results {
-		totalBlocks += len(sub.Blocks)
+	for _, pf := range results {
+		totalBlocks += len(pf.sub.Blocks)
 	}
 	if cap(rc.Blocks) < totalBlocks {
 		grown := make([]*RawBlock, len(rc.Blocks), totalBlocks)
 		copy(grown, rc.Blocks)
 		rc.Blocks = grown
 	}
-	for i, sub := range results {
-		rc.Files = append(rc.Files, paths[i])
-		rc.Blocks = append(rc.Blocks, sub.Blocks...)
-		for k, v := range sub.UserMacros {
+	for i, pf := range results {
+		rc.Files = append(rc.Files, jobs[i].path)
+		rc.Blocks = append(rc.Blocks, pf.sub.Blocks...)
+		for k, v := range pf.sub.UserMacros {
 			rc.UserMacros[k] = v
 		}
-		for k, v := range sub.GlobalSettings {
+		for k, v := range pf.sub.GlobalSettings {
 			rc.GlobalSettings[k] = v
 		}
-		if sub.IntervalLength > 0 {
-			rc.IntervalLength = sub.IntervalLength
+		if pf.sub.IntervalLength > 0 {
+			rc.IntervalLength = pf.sub.IntervalLength
+		}
+		if len(pf.includes) > 0 {
+			nestedJobs, err := expandIncludeDirectives(rootCanonical, pf.includes, visitedFiles, visitedDirs)
+			if err != nil {
+				return err
+			}
+			if err := loadFilesParallel(rootCanonical, nestedJobs, rc, visitedFiles, visitedDirs); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

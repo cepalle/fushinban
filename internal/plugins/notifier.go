@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -17,23 +18,142 @@ import (
 	"net/smtp"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
+
+const defaultWebhookTimeout = 8 * time.Second
 
 // Notifier dispatches alerts and event-handler remediations on behalf of a Reactionner daemon.
 type Notifier interface {
 	Send(ctx context.Context, req domain.NotificationRequest) domain.NotificationResult
 }
 
+// SMTPConfig holds default SMTP delivery settings populated once at MultiNotifier construction.
+type SMTPConfig struct {
+	Host     string
+	Port     string
+	From     string
+	User     string
+	Password string
+}
+
+func smtpConfigFromEnv() SMTPConfig {
+	return SMTPConfig{
+		Host:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_HOST")),
+		Port:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_PORT")),
+		From:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_FROM")),
+		User:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_USER")),
+		Password: strings.TrimSpace(os.Getenv("SHINKEN_SMTP_PASSWORD")),
+	}
+}
+
+// NotifierEnv holds dependencies injected into registered notification ChannelFuncs.
+type NotifierEnv struct {
+	HTTPClient     *http.Client
+	Clock          clock.Clock
+	SMTPConfig     SMTPConfig
+	Logger         *slog.Logger
+	Policy         netguard.Policy
+	DefaultTimeout time.Duration
+}
+
+func (e NotifierEnv) clockOrReal() clock.Clock {
+	if e.Clock != nil {
+		return e.Clock
+	}
+	return clock.RealClock{}
+}
+
+func (e NotifierEnv) loggerOrDefault() *slog.Logger {
+	if e.Logger != nil {
+		return e.Logger
+	}
+	return slog.Default()
+}
+
+// ChannelFunc dispatches a notification or event handler for a registered channel name.
+type ChannelFunc func(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult
+
+// NotifierOptions configures a MultiNotifier via a single struct.
+type NotifierOptions struct {
+	AllowExternal         bool
+	AllowedPluginDir      string
+	DefaultTimeout        time.Duration
+	WebhookTimeout        time.Duration
+	NetPolicy             *netguard.Policy
+	Clock                 clock.Clock
+	SMTPConfig            *SMTPConfig
+	AllowPowerShellBypass bool
+	ExtraEnv              []string
+}
+
 // NotifierOption configures a MultiNotifier.
 type NotifierOption func(*MultiNotifier)
+
+// WithNotifierOptions applies a NotifierOptions struct to a MultiNotifier.
+func WithNotifierOptions(opts NotifierOptions) NotifierOption {
+	return func(n *MultiNotifier) {
+		n.allowExternal = opts.AllowExternal
+		if opts.AllowedPluginDir != "" {
+			n.allowedDir = opts.AllowedPluginDir
+			n.allowExternal = true
+		}
+		if opts.DefaultTimeout > 0 {
+			n.defaultTimeout = opts.DefaultTimeout
+			n.env.DefaultTimeout = opts.DefaultTimeout
+		}
+		if opts.WebhookTimeout > 0 {
+			n.webhookTimeout = opts.WebhookTimeout
+		}
+		if opts.AllowPowerShellBypass {
+			n.allowPowerShellBypass = true
+		}
+		if len(opts.ExtraEnv) > 0 {
+			n.extraEnv = append([]string(nil), opts.ExtraEnv...)
+		}
+		if opts.Clock != nil {
+			n.env.Clock = opts.Clock
+		}
+		if opts.SMTPConfig != nil {
+			n.env.SMTPConfig = mergeSMTPConfig(n.env.SMTPConfig, *opts.SMTPConfig)
+		}
+		if opts.NetPolicy != nil {
+			n.env.Policy = *opts.NetPolicy
+			n.env.HTTPClient = netguard.NewHTTPClient(n.env.Policy, n.webhookTimeout, false)
+		} else if opts.WebhookTimeout > 0 {
+			n.env.HTTPClient = netguard.NewHTTPClient(n.env.Policy, n.webhookTimeout, false)
+		}
+	}
+}
+
+func mergeSMTPConfig(base, override SMTPConfig) SMTPConfig {
+	out := base
+	if strings.TrimSpace(override.Host) != "" {
+		out.Host = strings.TrimSpace(override.Host)
+	}
+	if strings.TrimSpace(override.Port) != "" {
+		out.Port = strings.TrimSpace(override.Port)
+	}
+	if strings.TrimSpace(override.From) != "" {
+		out.From = strings.TrimSpace(override.From)
+	}
+	if strings.TrimSpace(override.User) != "" {
+		out.User = strings.TrimSpace(override.User)
+	}
+	if strings.TrimSpace(override.Password) != "" {
+		out.Password = strings.TrimSpace(override.Password)
+	}
+	return out
+}
 
 // WithNotifierAllowExternal enables or disables running external OS binaries in MultiNotifier.
 func WithNotifierAllowExternal(allow bool) NotifierOption {
@@ -52,28 +172,92 @@ func WithNotifierAllowedPluginDir(dir string) NotifierOption {
 	}
 }
 
-// MultiNotifier supports log, webhook, SMTP, event-handler remediation, and confined external commands.
-type MultiNotifier struct {
-	logger         *slog.Logger
-	httpClient     *http.Client
-	allowExternal  bool
-	allowedDir     string
-	defaultTimeout time.Duration
+// WithNotifierNetPolicy configures the netguard.Policy enforced on webhook deliveries.
+func WithNotifierNetPolicy(policy netguard.Policy) NotifierOption {
+	return func(n *MultiNotifier) {
+		n.env.Policy = policy
+		n.env.HTTPClient = netguard.NewHTTPClient(policy, n.webhookTimeout, false)
+	}
 }
 
-// NewMultiNotifier creates a MultiNotifier with optional configuration options.
+// WithNotifierClock injects a clock.Clock into MultiNotifier.
+func WithNotifierClock(clk clock.Clock) NotifierOption {
+	return func(n *MultiNotifier) {
+		if clk == nil {
+			clk = clock.RealClock{}
+		}
+		n.env.Clock = clk
+	}
+}
+
+// WithNotifierSMTPConfig overrides default SMTP settings on MultiNotifier.
+func WithNotifierSMTPConfig(cfg SMTPConfig) NotifierOption {
+	return func(n *MultiNotifier) {
+		n.env.SMTPConfig = mergeSMTPConfig(n.env.SMTPConfig, cfg)
+	}
+}
+
+// WithNotifierDefaultTimeout sets the default external/SMTP notification timeout.
+func WithNotifierDefaultTimeout(d time.Duration) NotifierOption {
+	return func(n *MultiNotifier) {
+		if d > 0 {
+			n.defaultTimeout = d
+			n.env.DefaultTimeout = d
+		}
+	}
+}
+
+// WithNotifierAllowPowerShellBypass opts in to passing -ExecutionPolicy Bypass for Windows .ps1 handlers.
+func WithNotifierAllowPowerShellBypass(allow bool) NotifierOption {
+	return func(n *MultiNotifier) {
+		n.allowPowerShellBypass = allow
+	}
+}
+
+// WithNotifierExtraEnv adds safe NAGIOS_* environment entries passed to external notification commands.
+func WithNotifierExtraEnv(env []string) NotifierOption {
+	return func(n *MultiNotifier) {
+		n.extraEnv = append([]string(nil), env...)
+	}
+}
+
+// MultiNotifier supports an extensible channel registry (log, webhook, SMTP, event-handler
+// remediation, and custom registered channels) plus confined external commands.
+type MultiNotifier struct {
+	mu                    sync.RWMutex
+	channels              map[string]ChannelFunc
+	env                   NotifierEnv
+	allowExternal         bool
+	allowedDir            string
+	allowPowerShellBypass bool
+	extraEnv              []string
+	defaultTimeout        time.Duration
+	webhookTimeout        time.Duration
+}
+
+// NewMultiNotifier creates a MultiNotifier with SSRF-protected webhooks (defaulting to
+// netguard.DefaultStrictPolicy()), construction-time SMTPConfig loading, and all built-in
+// channels registered.
 func NewMultiNotifier(logger *slog.Logger, opts ...NotifierOption) *MultiNotifier {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	policy := netguard.DefaultStrictPolicy()
 	n := &MultiNotifier{
-		logger: logger,
-		httpClient: &http.Client{
-			Timeout: 8 * time.Second,
+		channels: make(map[string]ChannelFunc),
+		env: NotifierEnv{
+			HTTPClient:     netguard.NewHTTPClient(policy, defaultWebhookTimeout, false),
+			Clock:          clock.RealClock{},
+			SMTPConfig:     smtpConfigFromEnv(),
+			Logger:         logger,
+			Policy:         policy,
+			DefaultTimeout: 10 * time.Second,
 		},
 		allowExternal:  false,
 		defaultTimeout: 10 * time.Second,
+		webhookTimeout: defaultWebhookTimeout,
 	}
+	n.registerBuiltinChannels()
 	for _, opt := range opts {
 		if opt != nil {
 			opt(n)
@@ -82,14 +266,82 @@ func NewMultiNotifier(logger *slog.Logger, opts ...NotifierOption) *MultiNotifie
 	return n
 }
 
+func (n *MultiNotifier) registerBuiltinChannels() {
+	n.Register("log", channelLog)
+	n.Register("notify_log", channelLog)
+	n.Register("notify-log", channelLog)
+	n.Register("notify_webhook", channelWebhook)
+	n.Register("notify_smtp", channelSMTP)
+	n.Register("notify-smtp", channelSMTP)
+	n.Register("remediate_log", channelRemediateLog)
+	n.Register("remediate-log", channelRemediateLog)
+	n.Register("remediate_webhook", channelRemediateWebhook)
+	n.Register("remediate-webhook", channelRemediateWebhook)
+}
+
+// Register registers or overrides a named notification channel (matched case-insensitively,
+// with or without a "builtin://" prefix).
+func (n *MultiNotifier) Register(name string, fn ChannelFunc) {
+	key := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(name)), "builtin://")
+	if key == "" || fn == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.channels[key] = fn
+}
+
+// SetNetPolicy updates the netguard.Policy used for webhooks and rebuilds the HTTP client.
+func (n *MultiNotifier) SetNetPolicy(policy netguard.Policy) *MultiNotifier {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.env.HTTPClient != nil {
+		n.env.HTTPClient.CloseIdleConnections()
+	}
+	n.env.Policy = policy
+	n.env.HTTPClient = netguard.NewHTTPClient(policy, n.webhookTimeout, false)
+	return n
+}
+
+// SetClock updates the injected clock.Clock on MultiNotifier.
+func (n *MultiNotifier) SetClock(clk clock.Clock) *MultiNotifier {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
+	n.env.Clock = clk
+	return n
+}
+
+// Env returns a snapshot of the notifier's current NotifierEnv.
+func (n *MultiNotifier) Env() NotifierEnv {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.env
+}
+
+// Close releases idle webhook HTTP connections.
+func (n *MultiNotifier) Close() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.env.HTTPClient != nil {
+		n.env.HTTPClient.CloseIdleConnections()
+	}
+}
+
 // WithAllowExternal enables or disables executing external OS binaries for notifications/event handlers.
 func (n *MultiNotifier) WithAllowExternal(allow bool) *MultiNotifier {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.allowExternal = allow
 	return n
 }
 
 // WithAllowedPluginDir confines external command execution to binaries located inside dir.
 func (n *MultiNotifier) WithAllowedPluginDir(dir string) *MultiNotifier {
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	n.allowedDir = dir
 	if dir != "" {
 		n.allowExternal = true
@@ -97,9 +349,84 @@ func (n *MultiNotifier) WithAllowedPluginDir(dir string) *MultiNotifier {
 	return n
 }
 
+// Send dispatches req.CommandArgs directly when provided, otherwise tokenizes
+// req.CommandLine and dispatches the notification or event handler.
 func (n *MultiNotifier) Send(ctx context.Context, req domain.NotificationRequest) domain.NotificationResult {
-	now := time.Now().UTC()
-	res := domain.NotificationResult{
+	if len(req.CommandArgs) > 0 {
+		return n.SendArgs(ctx, req.CommandArgs, req)
+	}
+	tokens, err := macro.SplitCommandLine(req.CommandLine)
+	if err != nil {
+		now := n.Env().clockOrReal().Now()
+		res := initNotificationResult(req, now)
+		res.Success = false
+		res.Error = fmt.Sprintf("invalid command line: %v", err)
+		res.Output = res.Error
+		return res
+	}
+	return n.SendArgs(ctx, tokens, req)
+}
+
+// SendArgs dispatches a pre-tokenized notification or event-handler argv directly
+// without re-splitting req.CommandLine.
+func (n *MultiNotifier) SendArgs(ctx context.Context, argv []string, req domain.NotificationRequest) domain.NotificationResult {
+	n.mu.RLock()
+	env := n.env
+	execCfg := externalExecConfig{
+		AllowExternal:         n.allowExternal,
+		AllowedDir:            n.allowedDir,
+		AllowPowerShellBypass: n.allowPowerShellBypass,
+		ExtraEnv:              append([]string(nil), n.extraEnv...),
+	}
+	defaultTimeout := n.defaultTimeout
+	var (
+		channelFn  ChannelFunc
+		hasChannel bool
+		chanArgs   []string
+		isBuiltin  bool
+	)
+	if len(argv) > 0 {
+		rawTarget := argv[0]
+		lower := strings.ToLower(strings.TrimSpace(rawTarget))
+		if strings.HasPrefix(lower, "webhook://") {
+			channelFn, hasChannel = n.channels["notify_webhook"]
+			chanArgs = append([]string{"http://" + rawTarget[len("webhook://"):]}, argv[1:]...)
+		} else {
+			isBuiltin = strings.HasPrefix(lower, "builtin://")
+			key := strings.TrimPrefix(lower, "builtin://")
+			channelFn, hasChannel = n.channels[key]
+			chanArgs = argv[1:]
+		}
+	}
+	n.mu.RUnlock()
+
+	now := env.clockOrReal().Now()
+	res := initNotificationResult(req, now)
+
+	if len(argv) == 0 {
+		res.Success = true
+		res.Output = "logged alert (no command line)"
+		logAlertWith(env.loggerOrDefault(), req)
+		return res
+	}
+
+	if hasChannel {
+		out := channelFn(ctx, env, chanArgs, req)
+		return mergeNotificationDefaults(out, res)
+	}
+
+	if isBuiltin {
+		res.Success = false
+		res.Error = fmt.Sprintf("unknown builtin notifier %q", argv[0])
+		res.Output = res.Error
+		return res
+	}
+
+	return execExternalNotification(ctx, execCfg, defaultTimeout, argv[0], argv[1:], req, res)
+}
+
+func initNotificationResult(req domain.NotificationRequest, now time.Time) domain.NotificationResult {
+	return domain.NotificationResult{
 		RequestID:        req.ID,
 		Kind:             req.Kind,
 		ObjectType:       req.ObjectType,
@@ -111,72 +438,44 @@ func (n *MultiNotifier) Send(ctx context.Context, req domain.NotificationRequest
 		CommandName:      req.CommandName,
 		SentAt:           now,
 	}
-
-	tokens, err := macro.SplitCommandLine(req.CommandLine)
-	if err != nil {
-		res.Success = false
-		res.Error = fmt.Sprintf("invalid command line: %v", err)
-		res.Output = res.Error
-		return res
-	}
-	if len(tokens) == 0 {
-		res.Success = true
-		res.Output = "logged alert (no command line)"
-		n.logAlert(req)
-		return res
-	}
-
-	target := strings.ToLower(tokens[0])
-	switch {
-	case target == "log" || target == "builtin://notify_log" || target == "notify-log" || target == "notify_log":
-		n.logAlert(req)
-		res.Success = true
-		res.Output = fmt.Sprintf("logged %s for %s/%s -> %s", req.NotificationType, req.HostName, req.ServiceDesc, req.ContactName)
-		return res
-
-	case target == "builtin://notify_webhook" || strings.HasPrefix(target, "webhook://"):
-		webhookURL := ""
-		if strings.HasPrefix(target, "webhook://") {
-			webhookURL = "http://" + tokens[0][len("webhook://"):]
-		} else if len(tokens) > 1 {
-			webhookURL = tokens[1]
-		}
-		if webhookURL == "" {
-			res.Success = false
-			res.Error = "webhook URL missing"
-			res.Output = res.Error
-			return res
-		}
-		return n.sendWebhook(ctx, webhookURL, req, res)
-
-	case target == "builtin://notify_smtp" || target == "notify_smtp" || target == "notify-smtp":
-		return n.sendSMTP(ctx, tokens[1:], req, res)
-
-	case target == "builtin://remediate_log" || target == "remediate_log" || target == "remediate-log":
-		return n.remediateLog(tokens[1:], req, res)
-
-	case target == "builtin://remediate_webhook" || target == "remediate_webhook" || target == "remediate-webhook":
-		if len(tokens) < 2 || strings.TrimSpace(tokens[1]) == "" {
-			res.Success = false
-			res.Error = "remediation webhook URL missing"
-			res.Output = res.Error
-			return res
-		}
-		return n.sendWebhook(ctx, tokens[1], req, res)
-
-	case strings.HasPrefix(target, "builtin://"):
-		res.Success = false
-		res.Error = fmt.Sprintf("unknown builtin notifier %q", tokens[0])
-		res.Output = res.Error
-		return res
-
-	default:
-		return n.execExternal(ctx, tokens[0], tokens[1:], req, res)
-	}
 }
 
-func (n *MultiNotifier) logAlert(req domain.NotificationRequest) {
-	n.logger.Info("notification dispatched",
+func mergeNotificationDefaults(out, base domain.NotificationResult) domain.NotificationResult {
+	if out.RequestID == "" {
+		out.RequestID = base.RequestID
+	}
+	if out.Kind == "" {
+		out.Kind = base.Kind
+	}
+	if out.ObjectType == "" {
+		out.ObjectType = base.ObjectType
+	}
+	if out.HostName == "" {
+		out.HostName = base.HostName
+	}
+	if out.ServiceDesc == "" {
+		out.ServiceDesc = base.ServiceDesc
+	}
+	if out.NotificationType == "" {
+		out.NotificationType = base.NotificationType
+	}
+	if out.State == "" {
+		out.State = base.State
+	}
+	if out.ContactName == "" {
+		out.ContactName = base.ContactName
+	}
+	if out.CommandName == "" {
+		out.CommandName = base.CommandName
+	}
+	if out.SentAt.IsZero() {
+		out.SentAt = base.SentAt
+	}
+	return out
+}
+
+func logAlertWith(logger *slog.Logger, req domain.NotificationRequest) {
+	logger.Info("notification dispatched",
 		"kind", req.Kind,
 		"type", req.NotificationType,
 		"object", req.ObjectType,
@@ -188,9 +487,17 @@ func (n *MultiNotifier) logAlert(req domain.NotificationRequest) {
 	)
 }
 
-func (n *MultiNotifier) remediateLog(args []string, req domain.NotificationRequest, res domain.NotificationResult) domain.NotificationResult {
+func channelLog(_ context.Context, env NotifierEnv, _ []string, req domain.NotificationRequest) domain.NotificationResult {
+	logAlertWith(env.loggerOrDefault(), req)
+	return domain.NotificationResult{
+		Success: true,
+		Output:  fmt.Sprintf("logged %s for %s/%s -> %s", req.NotificationType, req.HostName, req.ServiceDesc, req.ContactName),
+	}
+}
+
+func channelRemediateLog(_ context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
 	detail := strings.TrimSpace(strings.Join(args, " "))
-	n.logger.Info("event handler remediation executed",
+	env.loggerOrDefault().Info("event handler remediation executed",
 		"kind", req.Kind,
 		"type", req.NotificationType,
 		"object", req.ObjectType,
@@ -205,33 +512,71 @@ func (n *MultiNotifier) remediateLog(args []string, req domain.NotificationReque
 	if req.ServiceDesc != "" {
 		targetLabel = req.HostName + "/" + req.ServiceDesc
 	}
-	res.Success = true
+	out := fmt.Sprintf("remediated %s (%s)", targetLabel, req.State)
 	if detail != "" {
-		res.Output = fmt.Sprintf("remediated %s (%s): %s", targetLabel, req.State, detail)
-	} else {
-		res.Output = fmt.Sprintf("remediated %s (%s)", targetLabel, req.State)
+		out = fmt.Sprintf("remediated %s (%s): %s", targetLabel, req.State, detail)
 	}
-	return res
+	return domain.NotificationResult{
+		Success: true,
+		Output:  out,
+	}
 }
 
-func (n *MultiNotifier) sendWebhook(ctx context.Context, url string, req domain.NotificationRequest, res domain.NotificationResult) domain.NotificationResult {
+func channelWebhook(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		return domain.NotificationResult{
+			Success: false,
+			Error:   "webhook URL missing",
+			Output:  "webhook URL missing",
+		}
+	}
+	return sendWebhook(ctx, env, args[0], req)
+}
+
+func channelRemediateWebhook(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		return domain.NotificationResult{
+			Success: false,
+			Error:   "remediation webhook URL missing",
+			Output:  "remediation webhook URL missing",
+		}
+	}
+	return sendWebhook(ctx, env, args[0], req)
+}
+
+func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain.NotificationRequest) domain.NotificationResult {
+	var res domain.NotificationResult
+	if _, err := env.Policy.ValidateURL(rawURL); err != nil {
+		res.Error = err.Error()
+		res.Output = err.Error()
+		return res
+	}
+
 	body, err := json.Marshal(req)
 	if err != nil {
 		res.Error = err.Error()
 		res.Output = err.Error()
 		return res
 	}
+
+	client := env.HTTPClient
+	if client == nil {
+		client = netguard.NewHTTPClient(env.Policy, defaultWebhookTimeout, false)
+	}
+	clk := env.clockOrReal()
+
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
 		if errReq != nil {
 			res.Error = errReq.Error()
 			res.Output = errReq.Error()
 			return res
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
-		resp, doErr := n.httpClient.Do(httpReq)
+		resp, doErr := client.Do(httpReq)
 		if doErr == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				res.Success = true
@@ -244,13 +589,18 @@ func (n *MultiNotifier) sendWebhook(ctx context.Context, url string, req domain.
 			}
 		} else {
 			lastErr = doErr
+			if errors.Is(doErr, netguard.ErrBlockedAddress) {
+				break
+			}
 		}
-		select {
-		case <-ctx.Done():
-			res.Error = ctx.Err().Error()
-			res.Output = res.Error
-			return res
-		case <-time.After(time.Duration(attempt+1) * 150 * time.Millisecond):
+		if attempt < 2 {
+			select {
+			case <-ctx.Done():
+				res.Error = ctx.Err().Error()
+				res.Output = res.Error
+				return res
+			case <-clk.After(time.Duration(attempt+1) * 150 * time.Millisecond):
+			}
 		}
 	}
 	res.Success = false
@@ -261,7 +611,8 @@ func (n *MultiNotifier) sendWebhook(ctx context.Context, url string, req domain.
 	return res
 }
 
-func (n *MultiNotifier) sendSMTP(ctx context.Context, args []string, req domain.NotificationRequest, res domain.NotificationResult) domain.NotificationResult {
+func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
+	var res domain.NotificationResult
 	fs := flag.NewFlagSet("notify_smtp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	hostFlag := fs.String("H", "", "SMTP server host")
@@ -278,12 +629,12 @@ func (n *MultiNotifier) sendSMTP(ctx context.Context, args []string, req domain.
 		return res
 	}
 
-	host := firstNonEmpty(*hostFlag, os.Getenv("SHINKEN_SMTP_HOST"))
-	portStr := firstNonEmpty(*portFlag, os.Getenv("SHINKEN_SMTP_PORT"), "25")
-	from := sanitizeHeader(firstNonEmpty(*fromFlag, os.Getenv("SHINKEN_SMTP_FROM"), "shinken@localhost"))
+	host := firstNonEmpty(*hostFlag, env.SMTPConfig.Host)
+	portStr := firstNonEmpty(*portFlag, env.SMTPConfig.Port, "25")
+	from := sanitizeHeader(firstNonEmpty(*fromFlag, env.SMTPConfig.From, "shinken@localhost"))
 	toRaw := firstNonEmpty(*toFlag, req.ContactEmail)
-	user := firstNonEmpty(*userFlag, os.Getenv("SHINKEN_SMTP_USER"))
-	pass := firstNonEmpty(*passFlag, os.Getenv("SHINKEN_SMTP_PASSWORD"))
+	user := firstNonEmpty(*userFlag, env.SMTPConfig.User)
+	pass := firstNonEmpty(*passFlag, env.SMTPConfig.Password)
 
 	if host == "" {
 		res.Success = false
@@ -325,11 +676,12 @@ func (n *MultiNotifier) sendSMTP(ctx context.Context, args []string, req domain.
 		subject = fmt.Sprintf("[Shinken %s] %s is %s", notifType, targetLabel, req.State)
 	}
 
+	clk := env.clockOrReal()
 	var msg bytes.Buffer
 	fmt.Fprintf(&msg, "From: %s\r\n", from)
 	fmt.Fprintf(&msg, "To: %s\r\n", strings.Join(recipients, ", "))
 	fmt.Fprintf(&msg, "Subject: %s\r\n", mime.QEncoding.Encode("UTF-8", textenc.SanitizeUTF8(subject)))
-	fmt.Fprintf(&msg, "Date: %s\r\n", time.Now().UTC().Format(time.RFC1123Z))
+	fmt.Fprintf(&msg, "Date: %s\r\n", clk.Now().UTC().Format(time.RFC1123Z))
 	fmt.Fprintf(&msg, "MIME-Version: 1.0\r\n")
 	fmt.Fprintf(&msg, "Content-Type: text/plain; charset=UTF-8\r\n")
 	fmt.Fprintf(&msg, "\r\n")
@@ -352,14 +704,24 @@ func (n *MultiNotifier) sendSMTP(ctx context.Context, args []string, req domain.
 
 	timeout := req.Timeout
 	if timeout <= 0 {
-		timeout = n.defaultTimeout
+		timeout = env.DefaultTimeout
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
 	sendCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Block cloud IMDS/link-local/multicast while permitting local/internal SMTP relays.
+	smtpPolicy := netguard.Policy{
+		AllowLoopback:  true,
+		AllowPrivate:   true,
+		AllowLinkLocal: false,
+		DeniedCIDRs:    env.Policy.DeniedCIDRs,
+		DialTimeout:    timeout,
+	}
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(sendCtx, "tcp", addr)
+	conn, err := netguard.NewSafeDialer(smtpPolicy).DialContext(sendCtx, "tcp", addr)
 	if err != nil {
 		res.Success = false
 		res.Error = fmt.Sprintf("SMTP dial %s failed: %v", addr, err)
@@ -445,121 +807,59 @@ func (n *MultiNotifier) sendSMTP(ctx context.Context, args []string, req domain.
 	return res
 }
 
-func (n *MultiNotifier) execExternal(ctx context.Context, cmdName string, args []string, req domain.NotificationRequest, res domain.NotificationResult) domain.NotificationResult {
-	if !n.allowExternal {
-		res.Success = false
-		res.Error = fmt.Sprintf("external command %q disabled (allowExternal=false)", cmdName)
-		res.Output = res.Error
-		return res
-	}
-
-	execPath := cmdName
-	if n.allowedDir != "" {
-		confined, err := confineToDir(n.allowedDir, cmdName)
-		if err != nil {
-			res.Success = false
-			res.Error = err.Error()
-			res.Output = err.Error()
-			return res
-		}
-		execPath = confined
-	}
-
+func execExternalNotification(
+	ctx context.Context,
+	cfg externalExecConfig,
+	defaultTimeout time.Duration,
+	cmdName string,
+	args []string,
+	req domain.NotificationRequest,
+	res domain.NotificationResult,
+) domain.NotificationResult {
 	timeout := req.Timeout
 	if timeout <= 0 {
-		timeout = n.defaultTimeout
+		timeout = defaultTimeout
+	}
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
 	execCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := buildExternalCommand(execCtx, execPath, args)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
+	execRes := executeExternal(execCtx, cfg, cmdName, args)
 
-	if execCtx.Err() == context.DeadlineExceeded {
+	if execRes.TimedOut {
 		res.Success = false
 		res.Error = fmt.Sprintf("external command timed out after %s", timeout)
 		res.Output = res.Error
 		return res
 	}
 
-	out := strings.TrimSpace(textenc.DecodeBytes(stdout.Bytes()))
-	errOut := strings.TrimSpace(textenc.DecodeBytes(stderr.Bytes()))
+	out := strings.TrimSpace(textenc.DecodeBytes(execRes.Stdout))
+	errOut := strings.TrimSpace(textenc.DecodeBytes(execRes.Stderr))
 	if out == "" {
 		out = errOut
-	} else if errOut != "" && runErr != nil {
+	} else if errOut != "" && execRes.Err != nil {
 		out = out + ": " + errOut
 	}
 
-	if runErr != nil {
+	if execRes.Err != nil {
 		res.Success = false
-		res.Error = runErr.Error()
+		res.Error = execRes.Err.Error()
 		if out != "" {
 			res.Output = out
 		} else {
-			res.Output = runErr.Error()
+			res.Output = execRes.Err.Error()
 		}
 		return res
 	}
 
 	res.Success = true
 	if out == "" {
-		out = fmt.Sprintf("executed %s", filepath.Base(execPath))
+		out = fmt.Sprintf("executed %s", filepath.Base(execRes.ExecPath))
 	}
 	res.Output = out
 	return res
-}
-
-func confineToDir(allowedDir, cmdName string) (string, error) {
-	absDir, err := filepath.Abs(allowedDir)
-	if err != nil {
-		return "", fmt.Errorf("invalid allowed plugin dir: %v", err)
-	}
-	candidate := cmdName
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(absDir, candidate)
-	}
-	absCand, err := filepath.Abs(candidate)
-	if err != nil {
-		return "", fmt.Errorf("invalid command path %q: %v", cmdName, err)
-	}
-	if !isWithinDir(absDir, absCand) {
-		return "", fmt.Errorf("command path %q escapes allowed directory", cmdName)
-	}
-	// Resolve symlinks if present to prevent symlink-based directory escape.
-	evalDir := absDir
-	if resolved, errEval := filepath.EvalSymlinks(absDir); errEval == nil {
-		evalDir = resolved
-	}
-	if evalCand, errEval := filepath.EvalSymlinks(absCand); errEval == nil {
-		if !isWithinDir(evalDir, evalCand) {
-			return "", fmt.Errorf("command path %q escapes allowed directory via symlink", cmdName)
-		}
-		return evalCand, nil
-	}
-	return absCand, nil
-}
-
-func isWithinDir(baseDir, targetPath string) bool {
-	b := filepath.Clean(baseDir)
-	t := filepath.Clean(targetPath)
-	if runtime.GOOS == "windows" {
-		b = strings.ToLower(b)
-		t = strings.ToLower(t)
-	}
-	rel, err := filepath.Rel(b, t)
-	if err != nil {
-		return false
-	}
-	if rel == "." || rel == ".." || filepath.IsAbs(rel) {
-		return false
-	}
-	if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	return true
 }
 
 func firstNonEmpty(vals ...string) string {

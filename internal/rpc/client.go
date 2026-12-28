@@ -4,6 +4,7 @@ package rpc
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -48,10 +49,23 @@ func newPooledTransport(timeout time.Duration) *http.Transport {
 	}
 }
 
+// ClientOptions configures an RPC Client including optional TLS, role header, and gzip compression.
+type ClientOptions struct {
+	Token        string
+	Timeout      time.Duration
+	TLS          TLSConfig
+	Role         string
+	GzipRequests bool
+	GzipMinBytes int
+}
+
 // Client sends authenticated JSON requests between Shinken daemons.
 type Client struct {
-	token      string
-	httpClient *http.Client
+	token        string
+	role         string
+	gzipRequests bool
+	gzipMinBytes int
+	httpClient   *http.Client
 }
 
 // NewClient constructs a high-throughput pooled RPC Client.
@@ -70,24 +84,47 @@ func NewClient(token string, timeout time.Duration) *Client {
 
 // NewClientWithTLS constructs a high-throughput pooled RPC Client configured with optional TLS / mTLS.
 func NewClientWithTLS(token string, timeout time.Duration, tlsCfg TLSConfig) (*Client, error) {
+	return NewClientWithOptions(ClientOptions{
+		Token:   token,
+		Timeout: timeout,
+		TLS:     tlsCfg,
+	})
+}
+
+// NewClientWithOptions constructs an RPC Client with full TLS, role, and compression options.
+func NewClientWithOptions(opts ClientOptions) (*Client, error) {
+	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
 	transport := newPooledTransport(timeout)
-	if tlsCfg.Enabled() {
-		tc, err := tlsCfg.ClientTLSConfig()
+	if opts.TLS.Enabled() {
+		tc, err := opts.TLS.ClientTLSConfig()
 		if err != nil {
 			return nil, err
 		}
 		transport.TLSClientConfig = tc
 	}
 	return &Client{
-		token: token,
+		token:        opts.Token,
+		role:         strings.TrimSpace(opts.Role),
+		gzipRequests: opts.GzipRequests,
+		gzipMinBytes: opts.GzipMinBytes,
 		httpClient: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
 		},
 	}, nil
+}
+
+// SetGzipRequests enables or disables optional gzip request body compression.
+func (c *Client) SetGzipRequests(enabled bool) {
+	c.gzipRequests = enabled
+}
+
+// SetRole sets the X-Shinken-Role header transmitted on outgoing RPC calls.
+func (c *Client) SetRole(role string) {
+	c.role = strings.TrimSpace(role)
 }
 
 // CloseIdleConnections releases idle keep-alive sockets held by the RPC transport.
@@ -185,6 +222,9 @@ func (c *Client) PostJSON(ctx context.Context, url string, body, dst any) error 
 func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst any) error {
 	var reader io.Reader
 	var buf *bytes.Buffer
+	var gzBuf *bytes.Buffer
+	compressed := false
+
 	if body != nil {
 		buf = rpcReqBufPool.Get().(*bytes.Buffer)
 		buf.Reset()
@@ -199,18 +239,48 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 		if err := enc.Encode(body); err != nil {
 			return err
 		}
-		reader = bytes.NewReader(buf.Bytes())
+		if c.gzipRequests && buf.Len() >= c.gzipMinBytes {
+			gzBuf = rpcReqBufPool.Get().(*bytes.Buffer)
+			gzBuf.Reset()
+			defer func() {
+				if gzBuf.Cap() <= maxPooledReqBufSize {
+					gzBuf.Reset()
+					rpcReqBufPool.Put(gzBuf)
+				}
+			}()
+			gw := gzip.NewWriter(gzBuf)
+			if _, err := gw.Write(buf.Bytes()); err != nil {
+				_ = gw.Close()
+				return err
+			}
+			if err := gw.Close(); err != nil {
+				return err
+			}
+			reader = bytes.NewReader(gzBuf.Bytes())
+			compressed = true
+		} else {
+			reader = bytes.NewReader(buf.Bytes())
+		}
 	}
+
 	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
 		return err
 	}
+	req.Header.Set(ProtocolVersionHeader, ProtocolVersion)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
+		if compressed {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
 	}
 	if c.token != "" {
 		req.Header.Set(TokenHeader, c.token)
 	}
+	if c.role != "" {
+		req.Header.Set(RoleHeader, c.role)
+	}
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
@@ -227,8 +297,22 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		return nil
 	}
-	dec := json.NewDecoder(io.LimitReader(resp.Body, maxRPCResponseBytes))
-	if err := dec.Decode(dst); err != nil && !errors.Is(err, io.EOF) {
+
+	var respReader io.Reader = resp.Body
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		gz, err := gzip.NewReader(io.LimitReader(resp.Body, maxRPCResponseBytes))
+		if err != nil {
+			return fmt.Errorf("decode gzip rpc response from %s: %w", url, err)
+		}
+		defer gz.Close()
+		respReader = gz
+	}
+
+	dec := json.NewDecoder(io.LimitReader(respReader, maxRPCResponseBytes))
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
+		}
 		return fmt.Errorf("decode rpc response from %s: %w", url, err)
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))

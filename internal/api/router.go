@@ -4,45 +4,86 @@ package api
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/sync/singleflight"
 
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
+	"github.com/cepalle/shinken-go/internal/discovery"
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/store"
+)
+
+const (
+	defaultMaxSSEPerUser      = 16
+	defaultMaxSSEGlobal       = 2048
+	defaultMaxConcurrentScans = 2
+	maxAPIRequestBodyBytes    = 4 << 20
 )
 
 // Options configures the public HTTP API Server.
 type Options struct {
-	Broker         *broker.Daemon
-	Store          store.Store
-	JWTSecret      string
-	CORSOrigins    []string
-	Logger         *slog.Logger
-	LoginRateLimit *RateLimiter
-	OIDC           *OIDCConfig
+	Broker               BrokerBackend
+	ConfigFiles          ConfigFileBroker
+	GlobalCommands       GlobalCommandRouter
+	Readiness            BrokerReadiness
+	Store                store.Store
+	JWTSecret            string
+	CORSOrigins          []string
+	TrustedProxies       []netip.Prefix
+	MetricsToken         string
+	ProtectMetrics       bool
+	AllowInsecureCookies bool
+	MaxSSEPerUser        int
+	MaxSSEGlobal         int
+	MaxConcurrentScans   int
+	DiscoveryPolicy      *netguard.Policy
+	DiscoveryScanner     *discovery.Scanner
+	Logger               *slog.Logger
+	LoginRateLimit       *RateLimiter
+	OIDC                 *OIDCConfig
 }
 
 // Server serves the REST API, SSE event stream, Livestatus endpoint, health checks, and Prometheus metrics.
 type Server struct {
-	broker       *broker.Daemon
-	store        store.Store
-	auth         *AuthManager
-	oidc         *OIDCProvider
-	loginLimiter *RateLimiter
-	cors         []string
-	logger       *slog.Logger
-	mux          *http.ServeMux
-	overviewSF   singleflight.Group
+	commands       CommandRouter
+	globalCmds     GlobalCommandRouter
+	topology       TopologyBroker
+	config         ConfigBroker
+	configFiles    ConfigFileBroker
+	discoveryRules DiscoveryRuleProvider
+	events         EventSubscriber
+	readyChecker   BrokerReadiness
 
-	// Optional test hooks overriding broker capability assertions.
-	configFiles configFileBroker
-	globalCmds  globalCommandBroker
+	store                store.Store
+	auth                 *AuthManager
+	oidc                 *OIDCProvider
+	loginLimiter         *RateLimiter
+	oidcLimiter          *RateLimiter
+	discoveryLimiter     *RateLimiter
+	livestatusLimiter    *RateLimiter
+	commandLimiter       *RateLimiter
+	ticketLimiter        *RateLimiter
+	loginBackoff         *loginBackoff
+	sseTickets           *sseTicketStore
+	sseHub               *sseHub
+	discoverySem         chan struct{}
+	discoveryScanner     *discovery.Scanner
+	cors                 []string
+	trustedProxies       []netip.Prefix
+	metricsToken         string
+	protectMetrics       bool
+	allowInsecureCookies bool
+	logger               *slog.Logger
+	mux                  *http.ServeMux
+	overviewSF           singleflight.Group
 }
 
 // getOverviewSingleflight deduplicates concurrent /api/v1/overview and /metrics
@@ -61,27 +102,110 @@ func NewServer(opts Options) *Server {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	trusted := append([]netip.Prefix(nil), opts.TrustedProxies...)
+
 	loginLimiter := opts.LoginRateLimit
 	if loginLimiter == nil {
 		loginLimiter = NewRateLimiter(20, time.Minute)
 	}
+	if len(trusted) > 0 {
+		loginLimiter.SetTrustedProxies(trusted)
+	}
+	oidcLimiter := NewRateLimiter(30, time.Minute)
+	discoveryLimiter := NewRateLimiter(10, time.Minute)
+	livestatusLimiter := NewRateLimiter(120, time.Minute)
+	commandLimiter := NewRateLimiter(120, time.Minute)
+	ticketLimiter := NewRateLimiter(60, time.Minute)
+	for _, rl := range []*RateLimiter{oidcLimiter, discoveryLimiter, livestatusLimiter, commandLimiter, ticketLimiter} {
+		rl.SetTrustedProxies(trusted)
+	}
+
 	var oidcCfg OIDCConfig
 	if opts.OIDC != nil {
 		oidcCfg = *opts.OIDC
 	} else {
 		oidcCfg = OIDCConfigFromEnv()
 	}
-	authMgr := NewAuthManager(opts.JWTSecret, 24*time.Hour)
-	s := &Server{
-		broker:       opts.Broker,
-		store:        opts.Store,
-		auth:         authMgr,
-		oidc:         NewOIDCProvider(oidcCfg, opts.Store, authMgr, opts.Logger),
-		loginLimiter: loginLimiter,
-		cors:         opts.CORSOrigins,
-		logger:       opts.Logger,
-		mux:          http.NewServeMux(),
+	if opts.AllowInsecureCookies {
+		oidcCfg.AllowInsecureCookies = true
 	}
+
+	authMgr := NewAuthManager(opts.JWTSecret, 24*time.Hour)
+
+	maxSSEUser := opts.MaxSSEPerUser
+	if maxSSEUser <= 0 {
+		maxSSEUser = defaultMaxSSEPerUser
+	}
+	maxSSEGlob := opts.MaxSSEGlobal
+	if maxSSEGlob <= 0 {
+		maxSSEGlob = defaultMaxSSEGlobal
+	}
+	maxScans := opts.MaxConcurrentScans
+	if maxScans <= 0 {
+		maxScans = defaultMaxConcurrentScans
+	}
+	discScanner := opts.DiscoveryScanner
+	if discScanner == nil {
+		discScanner = discovery.NewScanner(discovery.ScannerOptions{
+			Policy:             opts.DiscoveryPolicy,
+			MaxConcurrentScans: maxScans,
+			MaxScanTimeout:     maxDiscoveryTotalDur,
+			MaxProbeTimeout:    maxDiscoveryProbeMs * time.Millisecond,
+		})
+	}
+
+	s := &Server{
+		store:                opts.Store,
+		auth:                 authMgr,
+		oidc:                 NewOIDCProvider(oidcCfg, opts.Store, authMgr, opts.Logger),
+		loginLimiter:         loginLimiter,
+		oidcLimiter:          oidcLimiter,
+		discoveryLimiter:     discoveryLimiter,
+		livestatusLimiter:    livestatusLimiter,
+		commandLimiter:       commandLimiter,
+		ticketLimiter:        ticketLimiter,
+		loginBackoff:         newLoginBackoff(nil),
+		sseTickets:           newSSETicketStore(nil),
+		discoverySem:         make(chan struct{}, maxScans),
+		discoveryScanner:     discScanner,
+		cors:                 append([]string(nil), opts.CORSOrigins...),
+		trustedProxies:       trusted,
+		metricsToken:         strings.TrimSpace(opts.MetricsToken),
+		protectMetrics:       opts.ProtectMetrics,
+		allowInsecureCookies: opts.AllowInsecureCookies,
+		logger:               opts.Logger,
+		mux:                  http.NewServeMux(),
+	}
+
+	if !isNilInterface(opts.Broker) {
+		s.commands = opts.Broker
+		s.topology = opts.Broker
+		s.config = opts.Broker
+		s.events = opts.Broker
+		if g, ok := any(opts.Broker).(GlobalCommandRouter); ok {
+			s.globalCmds = g
+		}
+		if cf, ok := any(opts.Broker).(ConfigFileBroker); ok {
+			s.configFiles = cf
+		}
+		if dr, ok := any(opts.Broker).(DiscoveryRuleProvider); ok {
+			s.discoveryRules = dr
+		}
+		if rc, ok := any(opts.Broker).(BrokerReadiness); ok {
+			s.readyChecker = rc
+		}
+	}
+	if !isNilInterface(opts.ConfigFiles) {
+		s.configFiles = opts.ConfigFiles
+	}
+	if !isNilInterface(opts.GlobalCommands) {
+		s.globalCmds = opts.GlobalCommands
+	}
+	if !isNilInterface(opts.Readiness) {
+		s.readyChecker = opts.Readiness
+	}
+
+	s.sseHub = newSSEHub(s.events, maxSSEUser, maxSSEGlob)
 	s.routes()
 	return s
 }
@@ -93,18 +217,20 @@ func (s *Server) routes() {
 	// Public operational endpoints.
 	m.HandleFunc("GET /healthz", s.handleHealthz)
 	m.HandleFunc("GET /readyz", s.handleReadyz)
-	m.HandleFunc("GET /metrics", s.handleMetrics)
+	m.HandleFunc("GET /metrics", s.protectMetricsMiddleware(s.handleMetrics))
 
 	// Auth & OIDC SSO.
 	m.HandleFunc("POST /api/v1/auth/login", s.loginLimiter.Middleware(s.handleLogin))
+	m.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
 	m.HandleFunc("GET /api/v1/auth/oidc/config", s.oidc.HandleConfig)
-	m.HandleFunc("GET /api/v1/auth/oidc/login", s.oidc.HandleLogin)
-	m.HandleFunc("GET /api/v1/auth/oidc/callback", s.oidc.HandleCallback)
-	m.HandleFunc("POST /api/v1/auth/oidc/callback", s.oidc.HandleCallback)
+	m.HandleFunc("GET /api/v1/auth/oidc/login", s.oidcLimiter.Middleware(s.oidc.HandleLogin))
+	m.HandleFunc("GET /api/v1/auth/oidc/callback", s.oidcLimiter.Middleware(s.oidc.HandleCallback))
+	m.HandleFunc("POST /api/v1/auth/oidc/callback", s.oidcLimiter.Middleware(s.oidc.HandleCallback))
 	m.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
 	m.HandleFunc("GET /api/v1/users", s.requireRole([]string{"admin"}, s.handleListUsers))
 	m.HandleFunc("POST /api/v1/users", s.requireRole([]string{"admin"}, s.handleCreateUser))
 	m.HandleFunc("PUT /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleUpdateUser))
+	m.HandleFunc("PATCH /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleUpdateUser))
 	m.HandleFunc("DELETE /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleDeleteUser))
 
 	// Monitoring reads (viewer+).
@@ -117,56 +243,86 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/perfdata", s.requireAuth(s.handlePerfdata))
 	m.HandleFunc("GET /api/v1/history", s.requireAuth(s.handleHistory))
 	m.HandleFunc("GET /api/v1/contact-downtimes", s.requireAuth(s.handleListContactDowntimes))
-	m.HandleFunc("POST /api/v1/livestatus", s.requireAuth(s.handleLivestatus))
-	m.HandleFunc("GET /api/v1/stream", s.requireAuth(s.handleStream))
+	m.HandleFunc("POST /api/v1/livestatus", s.livestatusLimiter.Middleware(s.requireAuth(s.handleLivestatus)))
+	m.HandleFunc("POST /api/v1/stream/ticket", s.ticketLimiter.Middleware(s.requireAuth(s.handleCreateStreamTicket)))
+	m.HandleFunc("GET /api/v1/stream", s.requireStreamAuth(s.handleStream))
 
 	// Topology, impact graph & config.
+	adminOnly := []string{"admin"}
 	m.HandleFunc("GET /api/v1/topology", s.requireAuth(s.handleTopology))
 	m.HandleFunc("GET /api/v1/impact-graph", s.requireAuth(s.handleImpactGraph))
 	m.HandleFunc("GET /api/v1/config", s.requireAuth(s.handleGetConfig))
 	m.HandleFunc("POST /api/v1/config/validate", s.requireAuth(s.handleValidateConfig))
 	m.HandleFunc("POST /api/v1/config/migrate", s.requireAuth(s.handleMigrateConfig))
-	m.HandleFunc("POST /api/v1/config/reload", s.requireRole([]string{"admin"}, s.handleReloadConfig))
-	m.HandleFunc("GET /api/v1/config/files", s.requireAuth(s.handleListConfigFiles))
-	m.HandleFunc("GET /api/v1/config/file", s.requireAuth(s.handleGetConfigFile))
-	m.HandleFunc("PUT /api/v1/config/file", s.requireRole([]string{"admin"}, s.handleSaveConfigFile))
-	m.HandleFunc("DELETE /api/v1/config/file", s.requireRole([]string{"admin"}, s.handleDeleteConfigFile))
-	m.HandleFunc("GET /api/v1/config/revisions", s.requireAuth(s.handleListConfigRevisions))
-	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.requireRole([]string{"admin"}, s.handleRollbackConfigRevision))
+	m.HandleFunc("POST /api/v1/config/reload", s.requireRole(adminOnly, s.handleReloadConfig))
+	m.HandleFunc("GET /api/v1/config/files", s.requireRole(adminOnly, s.handleListConfigFiles))
+	m.HandleFunc("GET /api/v1/config/file", s.requireRole(adminOnly, s.handleGetConfigFile))
+	m.HandleFunc("PUT /api/v1/config/file", s.requireRole(adminOnly, s.handleSaveConfigFile))
+	m.HandleFunc("DELETE /api/v1/config/file", s.requireRole(adminOnly, s.handleDeleteConfigFile))
+	m.HandleFunc("GET /api/v1/config/revisions", s.requireRole(adminOnly, s.handleListConfigRevisions))
+	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.requireRole(adminOnly, s.handleRollbackConfigRevision))
 
 	// Monitoring packs.
 	m.HandleFunc("GET /api/v1/packs", s.requireAuth(s.handleListPacks))
-	m.HandleFunc("POST /api/v1/packs/{name}/install", s.requireRole([]string{"admin"}, s.handleInstallPack))
+	m.HandleFunc("POST /api/v1/packs/{name}/install", s.requireRole(adminOnly, s.handleInstallPack))
 
-	// Storage retention & maintenance.
-	m.HandleFunc("GET /api/v1/admin/maintenance/stats", s.requireAuth(s.handleMaintenanceStats))
-	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.requireRole([]string{"admin"}, s.handleMaintenancePrune))
+	// Storage retention & maintenance (admin-only).
+	m.HandleFunc("GET /api/v1/admin/maintenance/stats", s.requireRole(adminOnly, s.handleMaintenanceStats))
+	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.requireRole(adminOnly, s.handleMaintenancePrune))
 
-	// Operator commands (operator+).
+	// Operator commands (operator+, rate limited).
 	opRoles := []string{"operator", "admin"}
-	m.HandleFunc("POST /api/v1/commands/force-check", s.requireRole(opRoles, s.handleForceCheck))
-	m.HandleFunc("POST /api/v1/commands/acknowledge", s.requireRole(opRoles, s.handleAcknowledge))
-	m.HandleFunc("POST /api/v1/commands/remove-ack", s.requireRole(opRoles, s.handleRemoveAck))
-	m.HandleFunc("POST /api/v1/commands/downtime", s.requireRole(opRoles, s.handleScheduleDowntime))
-	m.HandleFunc("DELETE /api/v1/commands/downtime/{id}", s.requireRole(opRoles, s.handleCancelDowntime))
-	m.HandleFunc("POST /api/v1/commands/contact-downtime", s.requireRole(opRoles, s.handleScheduleContactDowntime))
-	m.HandleFunc("DELETE /api/v1/commands/contact-downtime/{id}", s.requireRole(opRoles, s.handleCancelContactDowntime))
-	m.HandleFunc("POST /api/v1/commands/comment", s.requireRole(opRoles, s.handleAddComment))
-	m.HandleFunc("DELETE /api/v1/commands/comment/{id}", s.requireRole(opRoles, s.handleDeleteComment))
-	m.HandleFunc("POST /api/v1/commands/toggle", s.requireRole(opRoles, s.handleToggle))
-	m.HandleFunc("POST /api/v1/commands/raw", s.requireRole(opRoles, s.handleRawExternalCommand))
-	m.HandleFunc("POST /api/v1/passive", s.requireRole(opRoles, s.handlePassive))
+	m.HandleFunc("POST /api/v1/commands/force-check", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleForceCheck)))
+	m.HandleFunc("POST /api/v1/commands/acknowledge", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleAcknowledge)))
+	m.HandleFunc("POST /api/v1/commands/remove-ack", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleRemoveAck)))
+	m.HandleFunc("POST /api/v1/commands/downtime", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleScheduleDowntime)))
+	m.HandleFunc("DELETE /api/v1/commands/downtime/{id}", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleCancelDowntime)))
+	m.HandleFunc("POST /api/v1/commands/contact-downtime", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleScheduleContactDowntime)))
+	m.HandleFunc("DELETE /api/v1/commands/contact-downtime/{id}", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleCancelContactDowntime)))
+	m.HandleFunc("POST /api/v1/commands/comment", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleAddComment)))
+	m.HandleFunc("DELETE /api/v1/commands/comment/{id}", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleDeleteComment)))
+	m.HandleFunc("POST /api/v1/commands/toggle", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleToggle)))
+	m.HandleFunc("POST /api/v1/commands/raw", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleRawExternalCommand)))
+	m.HandleFunc("POST /api/v1/passive", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handlePassive)))
 
-	// Network discovery.
-	m.HandleFunc("POST /api/v1/discovery/scan", s.requireRole(opRoles, s.handleDiscoveryScan))
+	// Network discovery (active scan is admin-only + rate limited + bounded concurrency).
+	m.HandleFunc("POST /api/v1/discovery/scan", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleDiscoveryScan)))
 	m.HandleFunc("GET /api/v1/discovery/runs", s.requireAuth(s.handleListDiscoveryRuns))
 }
 
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
 	h = s.corsMiddleware(h)
+	h = s.securityHeadersMiddleware(h)
 	h = s.recoverMiddleware(h)
+	h = s.requestIDMiddleware(h)
 	return h
+}
+
+func (s *Server) protectMetricsMiddleware(next http.HandlerFunc) http.HandlerFunc {
+	if s.metricsToken != "" {
+		want := []byte(s.metricsToken)
+		return func(w http.ResponseWriter, r *http.Request) {
+			got := ""
+			auth := strings.TrimSpace(r.Header.Get("Authorization"))
+			if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+				got = strings.TrimSpace(auth[7:])
+			}
+			if got == "" {
+				got = strings.TrimSpace(r.Header.Get("X-Metrics-Token"))
+			}
+			gotB := []byte(got)
+			if len(gotB) != len(want) || subtle.ConstantTimeCompare(gotB, want) != 1 {
+				writeProblemReq(w, r, http.StatusUnauthorized, "unauthorized", "metrics authentication required")
+				return
+			}
+			next(w, r)
+		}
+	}
+	if s.protectMetrics {
+		return s.requireAuth(next)
+	}
+	return next
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -174,9 +330,30 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.Ping(r.Context()); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unready", "error": err.Error()})
+	if s.store == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "unready",
+			"reason": "store not initialized",
+		})
 		return
+	}
+	if err := s.store.Ping(r.Context()); err != nil {
+		s.logger.Warn("readiness store ping failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "unready",
+			"reason": "database unavailable",
+		})
+		return
+	}
+	if s.readyChecker != nil {
+		if err := s.readyChecker.Ready(r.Context()); err != nil {
+			s.logger.Warn("readiness broker check failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"status": "unready",
+				"reason": "broker not ready",
+			})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
@@ -184,7 +361,7 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	ov, err := s.getOverviewSingleflight(r.Context())
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "metrics overview query failed", err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
@@ -205,24 +382,102 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(b.String()))
 }
 
+func (s *Server) isExplicitCORSOrigin(origin string) bool {
+	for _, allowed := range s.cors {
+		if allowed != "*" && allowed == origin {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) hasWildcardCORS() bool {
+	for _, allowed := range s.cors {
+		if allowed == "*" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isHTTPSRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if len(s.trustedProxies) > 0 {
+		if addr, ok := parseAddrCandidate(r.RemoteAddr); ok && ipInPrefixes(addr, s.trustedProxies) {
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sanitizeRequestID(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || len(raw) > 128 {
+		return ""
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c < 0x21 || c > 0x7e {
+			return ""
+		}
+	}
+	return raw
+}
+
+func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqID := sanitizeRequestID(r.Header.Get("X-Request-ID"))
+		if reqID == "" {
+			reqID = uuid.NewString()
+		}
+		w.Header().Set("X-Request-ID", reqID)
+		ctx := context.WithValue(r.Context(), requestIDKey, reqID)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'self'")
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		if s.isHTTPSRequest(r) {
+			h.Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		origin := r.Header.Get("Origin")
-		if origin != "" {
-			if len(s.cors) == 0 {
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		allowed := false
+		if origin != "" && len(s.cors) > 0 {
+			if s.isExplicitCORSOrigin(origin) {
+				w.Header().Add("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Origin", origin)
-			} else {
-				for _, allowed := range s.cors {
-					if allowed == "*" || allowed == origin {
-						w.Header().Set("Access-Control-Allow-Origin", origin)
-						break
-					}
-				}
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Request-ID")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				allowed = true
+			} else if s.hasWildcardCORS() {
+				w.Header().Set("Access-Control-Allow-Origin", "*")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Request-ID")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+				allowed = true
 			}
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
+			if origin != "" && !allowed {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -234,8 +489,12 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				s.logger.Error("http panic recovered", "path", r.URL.Path, "panic", rec)
-				writeProblem(w, http.StatusInternalServerError, "internal server error")
+				s.logger.Error("http panic recovered",
+					"request_id", RequestIDFromContext(r.Context()),
+					"path", r.URL.Path,
+					"panic", rec,
+				)
+				writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "internal server error")
 			}
 		}()
 		next.ServeHTTP(w, r)
@@ -248,19 +507,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeProblem(w http.ResponseWriter, status int, detail string) {
-	w.Header().Set("Content-Type", "application/problem+json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status": status,
-		"title":  http.StatusText(status),
-		"detail": detail,
-	})
+func decodeJSON(r *http.Request, dst any) error {
+	return decodeJSONWithWriter(nil, r, dst)
 }
 
-func decodeJSON(r *http.Request, dst any) error {
+func decodeJSONWithWriter(w http.ResponseWriter, r *http.Request, dst any) error {
 	defer r.Body.Close()
-	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20)).Decode(dst)
+	return json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAPIRequestBodyBytes)).Decode(dst)
 }
 
 func mustJSON(v any) json.RawMessage {

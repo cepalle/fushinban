@@ -33,6 +33,27 @@ func (s HostState) IsProblem() bool {
 	return s == HostDown || s == HostUnreachable
 }
 
+// HostStateFromExitCode maps a Nagios/Shinken host plugin exit code to HostState.
+// Per Nagios/Shinken conventions, exit code 0 is UP and any non-zero code is DOWN
+// (UNREACHABLE is derived separately from the parent reachability graph).
+func HostStateFromExitCode(code int) HostState {
+	if code == 0 {
+		return HostUp
+	}
+	return HostDown
+}
+
+// ValidHostState reports whether v is a valid HostState enum value.
+func ValidHostState(v int) (HostState, bool) {
+	st := HostState(v)
+	switch st {
+	case HostUp, HostDown, HostUnreachable, HostPending:
+		return st, true
+	default:
+		return HostPending, false
+	}
+}
+
 func ParseHostState(v string) (HostState, bool) {
 	switch strings.ToUpper(strings.TrimSpace(v)) {
 	case "UP", "OK", "0":
@@ -78,6 +99,32 @@ func (s ServiceState) String() string {
 
 func (s ServiceState) IsProblem() bool {
 	return s == ServiceWarning || s == ServiceCritical || s == ServiceUnknown
+}
+
+// ServiceStateFromExitCode maps a Nagios/Shinken service plugin exit code to ServiceState.
+// 0=OK, 1=WARNING, 2=CRITICAL, all other codes=UNKNOWN.
+func ServiceStateFromExitCode(code int) ServiceState {
+	switch code {
+	case 0:
+		return ServiceOK
+	case 1:
+		return ServiceWarning
+	case 2:
+		return ServiceCritical
+	default:
+		return ServiceUnknown
+	}
+}
+
+// ValidServiceState reports whether v is a valid ServiceState enum value.
+func ValidServiceState(v int) (ServiceState, bool) {
+	st := ServiceState(v)
+	switch st {
+	case ServiceOK, ServiceWarning, ServiceCritical, ServiceUnknown, ServicePending:
+		return st, true
+	default:
+		return ServicePending, false
+	}
 }
 
 // Severity orders states from healthiest (0) to most severe (4).
@@ -180,4 +227,100 @@ type ObjectType string
 const (
 	ObjectHost    ObjectType = "host"
 	ObjectService ObjectType = "service"
+)
+
+// ObjectID returns the canonical object identifier for a host ("host:<name>")
+// or service ("service:<host>/<desc>").
+func ObjectID(objType ObjectType, hostName, serviceDesc string) string {
+	if objType == ObjectService {
+		return "service:" + hostName + "/" + serviceDesc
+	}
+	return "host:" + hostName
+}
+
+// HostObjectID returns the canonical identifier for a host.
+func HostObjectID(hostName string) string {
+	return ObjectID(ObjectHost, hostName, "")
+}
+
+// ServiceObjectID returns the canonical identifier for a service.
+func ServiceObjectID(hostName, serviceDesc string) string {
+	return ObjectID(ObjectService, hostName, serviceDesc)
+}
+
+// ParseObjectID parses a canonical ObjectID ("host:<name>" or "service:<host>/<desc>").
+func ParseObjectID(id string) (ObjectType, string, string, bool) {
+	if strings.HasPrefix(id, "host:") {
+		host := strings.TrimPrefix(id, "host:")
+		if host == "" {
+			return "", "", "", false
+		}
+		return ObjectHost, host, "", true
+	}
+	if strings.HasPrefix(id, "service:") {
+		rest := strings.TrimPrefix(id, "service:")
+		host, desc, ok := strings.Cut(rest, "/")
+		if !ok || host == "" || desc == "" {
+			return "", "", "", false
+		}
+		return ObjectService, host, desc, true
+	}
+	return "", "", "", false
+}
+
+// DateExceptionKind classifies TimePeriod calendar exceptions.
+// Aliased to string to preserve JSON and cross-package compatibility.
+type DateExceptionKind = string
+
+const (
+	DateExceptionExactDate  DateExceptionKind = "exact_date"
+	DateExceptionMonthDay   DateExceptionKind = "month_day"
+	DateExceptionNthWeekday DateExceptionKind = "nth_weekday"
+)
+
+// TriggerAction enumerates supported safe declarative trigger actions.
+// Aliased to string to preserve JSON and cross-package compatibility.
+type TriggerAction = string
+
+const (
+	TriggerActionSetExitCode       TriggerAction = "set_exit_code"
+	TriggerActionSetOutput         TriggerAction = "set_output"
+	TriggerActionAddMetric         TriggerAction = "add_metric"
+	TriggerActionSetBusinessImpact TriggerAction = "set_business_impact"
+)
+
+// NotificationKind distinguishes regular alerts from event-handler actions.
+// Aliased to string to preserve JSON and cross-package compatibility.
+type NotificationKind = string
+
+const (
+	NotificationKindNotification NotificationKind = "notification"
+	NotificationKindEventHandler NotificationKind = "event_handler"
+)
+
+// NotificationType classifies emitted notifications and reactionner events.
+// Aliased to string to preserve JSON and cross-package compatibility.
+type NotificationType = string
+
+const (
+	NotificationProblem         NotificationType = "PROBLEM"
+	NotificationRecovery        NotificationType = "RECOVERY"
+	NotificationAcknowledgement NotificationType = "ACKNOWLEDGEMENT"
+	NotificationFlappingStart   NotificationType = "FLAPPING_START"
+	NotificationFlappingStop    NotificationType = "FLAPPING_STOP"
+	NotificationDowntimeStart   NotificationType = "DOWNTIME_START"
+	NotificationDowntimeEnd     NotificationType = "DOWNTIME_END"
+	NotificationEventHandler    NotificationType = "EVENT_HANDLER"
+)
+
+// EdgeKind classifies directed causal edges in the dependency/impact graph.
+// Aliased to string to preserve JSON and cross-package compatibility.
+type EdgeKind = string
+
+const (
+	EdgeKindParent            EdgeKind = "parent"
+	EdgeKindHostService       EdgeKind = "host_service"
+	EdgeKindHostDependency    EdgeKind = "host_dependency"
+	EdgeKindServiceDependency EdgeKind = "service_dependency"
+	EdgeKindBPRule            EdgeKind = "bp_rule"
 )

@@ -1,5 +1,5 @@
 # Default values for shinken-go.
-# Override secrets and hostnames before deploying to production.
+# Override secrets, hostnames, and external PostgreSQL settings before deploying to production.
 
 nameOverride: ""
 fullnameOverride: ""
@@ -17,6 +17,9 @@ images:
     pullPolicy: IfNotPresent
 
 security:
+  # Set strictSecrets: true in production (recommended) to fail rendering whenever any
+  # change-me-* placeholder secret or empty credential is present without existingSecret.
+  strictSecrets: false
   # Provide an existing Kubernetes Secret with keys:
   # rpc-token, jwt-secret, admin-password, postgres-password, oidc-client-secret, nsca-password
   existingSecret: ""
@@ -60,22 +63,89 @@ retention:
 
 # Monitoring configuration mounted into primary and spare Arbiters.
 config:
-  includeDemoObjects: true
+  # Disabled by default for production safety; set true to deploy sample demo hosts/services.
+  includeDemoObjects: false
   # Additional custom .cfg files keyed by filename (automatically included via cfg_file=).
   extraFiles: {}
 
+# Default Pod & Container security contexts for Shinken backend workloads (UID/GID 1000).
 podSecurityContext:
   runAsNonRoot: true
   runAsUser: 1000
+  runAsGroup: 1000
   fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
 
 containerSecurityContext:
+  runAsNonRoot: true
   allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  seccompProfile:
+    type: RuntimeDefault
   capabilities:
     drop:
       - ALL
 
+# Graceful shutdown settings for zero-downtime rolling updates.
+lifecycle:
+  preStopSleepSeconds: 5
+  terminationGracePeriodSeconds: 30
+
+# Pod anti-affinity policy across HA pairs (Arbiter/Scheduler) and multi-replica StatefulSets/Deployments.
+# Supported values: "soft" (preferred), "hard" (required), or "none".
+affinity:
+  podAntiAffinity: "soft"
+
+# PodDisruptionBudgets for HA workloads (Broker, Poller, Web, and primary+spare Arbiter/Scheduler pairs).
+pdb:
+  enabled: true
+  minAvailable: 1
+
+# Optional zero-trust NetworkPolicies (default-deny + role-scoped RPC/PG/API/Livestatus/NSCA policies).
+networkPolicy:
+  enabled: false
+  allowDNS: true
+  # Optional namespace selector for kube-dns/CoreDNS pods (empty allows any namespace on UDP/TCP 53).
+  dnsNamespaceSelector: {}
+  # Optional namespace selector for Ingress controller pods reaching Web :8080 (empty allows all namespaces).
+  ingressControllerNamespaceSelector: {}
+  # Optional namespace selector for Prometheus pods scraping Broker :8090 /metrics.
+  prometheusNamespaceSelector: {}
+  # CIDR blocks permitted to reach Receiver NSCA :5667 when receiver.nsca.enabled is true.
+  nscaAllowedCIDRs: []
+  # NetworkPolicyPeer list permitted to reach Broker TCP Livestatus :6557 when broker.livestatus.enabled is true.
+  livestatusAllowedFrom: []
+  # Allow Poller egress to monitored targets and Reactionner egress to SMTP/webhook endpoints.
+  pollerAllowAllEgress: true
+  reactionnerAllowAllEgress: true
+
+# Optional Prometheus Operator ServiceMonitor scraping Broker /metrics internally.
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  interval: "30s"
+  scrapeTimeout: "10s"
+  scheme: "http"
+  additionalLabels: {}
+  # Optional SecretKeySelector for authenticated /metrics endpoints (e.g., { name: shinken-metrics, key: token }).
+  bearerTokenSecret: {}
+
 arbiter:
+  # When true (GitOps default), Arbiters mount config read-only and set SHINKEN_READ_ONLY_CONFIG=true
+  # so live API/WebUI file mutations fail cleanly instead of returning unexpected EROFS errors.
+  # Set false with arbiter.persistence.enabled=true (shared RWX PVC) or DB-backed config for live editing.
+  readOnlyConfig: true
+  database:
+    # Pass SHINKEN_DATABASE_URL to Arbiters when PostgreSQL is configured (HA lease & DB-backed config).
+    enabled: true
+  persistence:
+    enabled: false
+    existingClaim: ""
+    storageClass: ""
+    size: "1Gi"
+    accessModes:
+      - ReadWriteMany
   primary:
     replicas: 1
     port: 7770
@@ -159,7 +229,8 @@ receiver:
   realm: "All"
   port: 7773
   nsca:
-    enabled: true
+    # Disabled by default to avoid exposing unauthenticated NSCA :5667 unintentionally.
+    enabled: false
     port: 5667
     # 0 = none, 1 = Nagios NSCA v3 XOR with shared password
     encryption: 1
@@ -194,10 +265,26 @@ broker:
 
 web:
   replicas: 2
-  port: 80
+  port: 8080
   service:
     type: ClusterIP
     port: 80
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 101
+    runAsGroup: 101
+    fsGroup: 101
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    seccompProfile:
+      type: RuntimeDefault
+    capabilities:
+      drop:
+        - ALL
   resources:
     requests:
       cpu: 50m
@@ -209,6 +296,11 @@ web:
 postgresql:
   enabled: true
   # Used only when postgresql.enabled is false.
+  # Prefer externalSecretRef in production so credentials never appear in plaintext manifests.
+  externalSecretRef:
+    name: ""
+    key: "database-url"
+  # Plaintext fallback when postgresql.enabled is false (avoid in production; prefer externalSecretRef).
   externalUrl: ""
   image:
     repository: postgres
@@ -220,6 +312,22 @@ postgresql:
     password: "change-me-postgres-password"
     database: "shinken"
   sslMode: "disable"
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 70
+    runAsGroup: 70
+    fsGroup: 70
+    seccompProfile:
+      type: RuntimeDefault
+  containerSecurityContext:
+    runAsNonRoot: true
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    seccompProfile:
+      type: RuntimeDefault
+    capabilities:
+      drop:
+        - ALL
   persistence:
     enabled: true
     storageClass: ""

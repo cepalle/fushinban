@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
@@ -58,6 +61,12 @@ const (
 
 	// DefaultConnTimeout is the default per-connection I/O deadline.
 	DefaultConnTimeout = 15 * time.Second
+
+	// DefaultMaxConnections bounds concurrent NSCA TCP client handlers.
+	DefaultMaxConnections = 2048
+
+	// DefaultReplayCacheSize caps entries tracked in the anti-replay cache.
+	DefaultReplayCacheSize = 16384
 )
 
 var (
@@ -65,6 +74,7 @@ var (
 	ErrInvalidVersion        = errors.New("nsca: invalid packet version")
 	ErrInvalidCRC            = errors.New("nsca: invalid packet CRC32")
 	ErrTimestampOutOfRange   = errors.New("nsca: packet timestamp outside allowed replay window")
+	ErrReplayedPacket        = errors.New("nsca: duplicate/replayed packet rejected")
 	ErrEmptyHostName         = errors.New("nsca: host name is required")
 	ErrInvalidReturnCode     = errors.New("nsca: return code must be in 0..3")
 )
@@ -80,34 +90,174 @@ type Packet struct {
 
 // Stats exposes thread-safe runtime counters for an NSCA Server.
 type Stats struct {
-	Accepted uint64
-	Rejected uint64
+	Accepted          uint64 `json:"accepted"`
+	Rejected          uint64 `json:"rejected"`
+	Replayed          uint64 `json:"replayed"`
+	BadCRC            uint64 `json:"bad_crc"`
+	StaleTimestamp    uint64 `json:"stale_timestamp"`
+	TLSErrors         uint64 `json:"tls_errors"`
+	ActiveConnections int64  `json:"active_connections"`
+	TotalConnections  uint64 `json:"total_connections"`
+	TLSEnabled        bool   `json:"tls_enabled"`
 }
 
-// DefaultMaxConnections bounds concurrent NSCA TCP client handlers.
-const DefaultMaxConnections = 2048
+// Options configures a new NSCA Server.
+type Options struct {
+	ListenAddr      string
+	Password        string
+	Encryption      int
+	MaxPacketAge    time.Duration
+	ConnTimeout     time.Duration
+	MaxConnections  int
+	ReplayCacheSize int
+	TLSConfig       *tls.Config
+	OnCheck         func(ctx context.Context, pkt Packet) error
+	Clock           clock.Clock
+	Logger          *slog.Logger
+}
 
-// Server implements the Nagios/Shinken NSCA v3 binary TCP passive check daemon.
+// NewServer constructs an NSCA v3 Server from Options.
+func NewServer(opts Options) *Server {
+	return &Server{
+		ListenAddr:      opts.ListenAddr,
+		Password:        opts.Password,
+		Encryption:      opts.Encryption,
+		MaxPacketAge:    opts.MaxPacketAge,
+		ConnTimeout:     opts.ConnTimeout,
+		MaxConnections:  opts.MaxConnections,
+		ReplayCacheSize: opts.ReplayCacheSize,
+		TLSConfig:       opts.TLSConfig,
+		OnCheck:         opts.OnCheck,
+		Clock:           opts.Clock,
+		Logger:          opts.Logger,
+	}
+}
+
+type replayKey struct {
+	timestamp   uint32
+	crc32       uint32
+	payloadHash [sha256.Size]byte
+}
+
+type replayEntry struct {
+	key       replayKey
+	expiresAt time.Time
+}
+
+// replayCache is a bounded FIFO+map deduplication window rejecting replayed
+// (timestamp, crc32, payloadHash) packets within the configured replay window.
+type replayCache struct {
+	mu      sync.Mutex
+	maxSize int
+	entries map[replayKey]time.Time
+	order   []replayEntry
+}
+
+func newReplayCache(maxSize int) *replayCache {
+	if maxSize <= 0 {
+		maxSize = DefaultReplayCacheSize
+	}
+	return &replayCache{
+		maxSize: maxSize,
+		entries: make(map[replayKey]time.Time, min(maxSize, 1024)),
+	}
+}
+
+// checkAndRecord returns true if key was already seen and has not expired.
+func (c *replayCache) checkAndRecord(key replayKey, now time.Time, window time.Duration) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Evict expired entries from the front of the FIFO queue.
+	evicted := 0
+	for evicted < len(c.order) && !now.Before(c.order[evicted].expiresAt) {
+		e := c.order[evicted]
+		if curExp, ok := c.entries[e.key]; ok && curExp.Equal(e.expiresAt) {
+			delete(c.entries, e.key)
+		}
+		evicted++
+	}
+	if evicted > 0 {
+		copy(c.order, c.order[evicted:])
+		c.order = c.order[:len(c.order)-evicted]
+	}
+
+	if exp, exists := c.entries[key]; exists && now.Before(exp) {
+		return true
+	}
+
+	// Enforce hard memory cap by evicting oldest entries.
+	for len(c.entries) >= c.maxSize && len(c.order) > 0 {
+		oldest := c.order[0]
+		copy(c.order, c.order[1:])
+		c.order = c.order[:len(c.order)-1]
+		if curExp, ok := c.entries[oldest.key]; ok && curExp.Equal(oldest.expiresAt) {
+			delete(c.entries, oldest.key)
+		}
+	}
+
+	exp := now.Add(window)
+	c.entries[key] = exp
+	c.order = append(c.order, replayEntry{key: key, expiresAt: exp})
+	return false
+}
+
+// Server implements the Nagios/Shinken NSCA v3 binary TCP passive check daemon,
+// supporting optional TLS transport wrapping, per-packet IV derivation on
+// multi-packet connections, and bounded replay deduplication.
 type Server struct {
-	ListenAddr     string
-	Password       string
-	Encryption     int
-	MaxPacketAge   time.Duration
-	ConnTimeout    time.Duration
-	MaxConnections int
-	OnCheck        func(ctx context.Context, pkt Packet) error
-	Logger         *slog.Logger
+	ListenAddr      string
+	Password        string
+	Encryption      int
+	MaxPacketAge    time.Duration
+	ConnTimeout     time.Duration
+	MaxConnections  int
+	ReplayCacheSize int
+	TLSConfig       *tls.Config
+	OnCheck         func(ctx context.Context, pkt Packet) error
+	Clock           clock.Clock
+	Logger          *slog.Logger
 
-	accepted atomic.Uint64
-	rejected atomic.Uint64
+	replayOnce sync.Once
+	replay     *replayCache
+
+	accepted       atomic.Uint64
+	rejected       atomic.Uint64
+	replayed       atomic.Uint64
+	badCRC         atomic.Uint64
+	staleTimestamp atomic.Uint64
+	tlsErrors      atomic.Uint64
+	activeConns    atomic.Int64
+	totalConns     atomic.Uint64
 }
 
-// Stats returns the current accepted and rejected packet counts.
+// Stats returns the current thread-safe NSCA server runtime counters.
 func (s *Server) Stats() Stats {
 	return Stats{
-		Accepted: s.accepted.Load(),
-		Rejected: s.rejected.Load(),
+		Accepted:          s.accepted.Load(),
+		Rejected:          s.rejected.Load(),
+		Replayed:          s.replayed.Load(),
+		BadCRC:            s.badCRC.Load(),
+		StaleTimestamp:    s.staleTimestamp.Load(),
+		TLSErrors:         s.tlsErrors.Load(),
+		ActiveConnections: s.activeConns.Load(),
+		TotalConnections:  s.totalConns.Load(),
+		TLSEnabled:        s.TLSConfig != nil,
 	}
+}
+
+func (s *Server) clockOrReal() clock.Clock {
+	if s.Clock != nil {
+		return s.Clock
+	}
+	return clock.RealClock{}
+}
+
+func (s *Server) replayGuard() *replayCache {
+	s.replayOnce.Do(func() {
+		s.replay = newReplayCache(s.ReplayCacheSize)
+	})
+	return s.replay
 }
 
 func (s *Server) logger() *slog.Logger {
@@ -132,7 +282,7 @@ func (s *Server) maxPacketAge() time.Duration {
 }
 
 // ListenAndServe opens a TCP listener on ListenAddr (default ":5667") and serves
-// NSCA v3 clients until ctx is canceled.
+// NSCA v3 clients (optionally wrapped in TLS when TLSConfig is set) until ctx is canceled.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err := validateEncryption(s.Encryption); err != nil {
 		return err
@@ -150,10 +300,19 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 }
 
 // Serve accepts NSCA v3 connections on ln until ctx is canceled, then closes active
-// connections and waits for all handlers to exit cleanly.
+// connections and waits for all handlers to exit cleanly. When s.TLSConfig is set,
+// accepted connections are wrapped with TLS >= 1.2.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	if err := validateEncryption(s.Encryption); err != nil {
 		return err
+	}
+
+	if s.TLSConfig != nil {
+		tlsCfg := s.TLSConfig.Clone()
+		if tlsCfg.MinVersion == 0 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		ln = tls.NewListener(ln, tlsCfg)
 	}
 
 	maxConns := s.MaxConnections
@@ -219,10 +378,13 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		conns[conn] = struct{}{}
 		mu.Unlock()
 
+		s.totalConns.Add(1)
+		s.activeConns.Add(1)
 		wg.Add(1)
 		go func(c net.Conn) {
 			defer wg.Done()
 			defer func() {
+				s.activeConns.Add(-1)
 				<-sem
 				mu.Lock()
 				delete(conns, c)
@@ -243,22 +405,40 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	timeout := s.connTimeout()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
 
+	// Explicitly drive TLS handshake under timeout so non-TLS or invalid clients fail fast.
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		hsCtx, cancel := context.WithTimeout(ctx, timeout)
+		err := tlsConn.HandshakeContext(hsCtx)
+		cancel()
+		if err != nil {
+			s.tlsErrors.Add(1)
+			s.rejected.Add(1)
+			s.logger().Warn("nsca TLS handshake failed", "remote", conn.RemoteAddr(), "err", err)
+			return
+		}
+	}
+
 	var initPkt [InitPacketSize]byte
 	if _, err := rand.Read(initPkt[:IVSize]); err != nil {
 		s.logger().Error("nsca failed to generate IV", "err", err)
 		return
 	}
-	serverTS := uint32(time.Now().Unix())
+	now := s.clockOrReal().Now()
+	serverTS := uint32(now.Unix())
 	binary.BigEndian.PutUint32(initPkt[IVSize:InitPacketSize], serverTS)
 
 	if _, err := conn.Write(initPkt[:]); err != nil {
 		return
 	}
 
-	iv := initPkt[:IVSize]
+	baseIV := initPkt[:IVSize]
 	maxAge := s.maxPacketAge()
+	replayWindow := maxAge
+	if replayWindow <= 0 {
+		replayWindow = DefaultMaxPacketAge
+	}
 
-	for {
+	for pktIdx := uint64(0); ; pktIdx++ {
 		_ = conn.SetDeadline(time.Now().Add(timeout))
 		var raw [DataPacketSize]byte
 		if _, err := io.ReadFull(conn, raw[:]); err != nil {
@@ -270,22 +450,28 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 
 		if s.Encryption == EncryptXOR {
-			xorCrypt(raw[:], iv, s.Password)
+			pktIV := derivePacketIV(baseIV, pktIdx)
+			xorCrypt(raw[:], pktIV[:], s.Password)
 		}
 
 		pkt, err := UnmarshalDataPacket(raw)
 		if err != nil {
+			if errors.Is(err, ErrInvalidCRC) {
+				s.badCRC.Add(1)
+			}
 			s.rejected.Add(1)
 			s.logger().Warn("nsca packet rejected", "remote", conn.RemoteAddr(), "err", err)
 			return
 		}
 
+		pktNow := s.clockOrReal().Now()
 		if maxAge > 0 {
-			delta := time.Since(pkt.Timestamp)
+			delta := pktNow.Sub(pkt.Timestamp)
 			if delta < 0 {
 				delta = -delta
 			}
 			if delta > maxAge {
+				s.staleTimestamp.Add(1)
 				s.rejected.Add(1)
 				s.logger().Warn("nsca packet outside replay window",
 					"remote", conn.RemoteAddr(),
@@ -295,6 +481,24 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				)
 				return
 			}
+		}
+
+		// Reject duplicate (timestamp, crc32, payloadHash) replays within the replay window.
+		rKey := replayKey{
+			timestamp:   binary.BigEndian.Uint32(raw[8:12]),
+			crc32:       binary.BigEndian.Uint32(raw[4:8]),
+			payloadHash: sha256.Sum256(raw[:]),
+		}
+		if s.replayGuard().checkAndRecord(rKey, pktNow, replayWindow) {
+			s.replayed.Add(1)
+			s.rejected.Add(1)
+			s.logger().Warn("nsca duplicate/replayed packet rejected",
+				"remote", conn.RemoteAddr(),
+				"host", pkt.HostName,
+				"service", pkt.ServiceDesc,
+				"err", ErrReplayedPacket,
+			)
+			return
 		}
 
 		if s.OnCheck != nil {
@@ -311,22 +515,57 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 // Send connects to an NSCA v3 server at addr, reads its 132-byte init packet,
 // encrypts the 720-byte v3 packet, and transmits it.
 func Send(ctx context.Context, addr, password string, encryption int, pkt Packet) error {
+	return SendBatchWithTLS(ctx, addr, password, encryption, nil, []Packet{pkt})
+}
+
+// SendWithTLS connects to a TLS-wrapped NSCA v3 server and transmits a single packet.
+func SendWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkt Packet) error {
+	return SendBatchWithTLS(ctx, addr, password, encryption, tlsCfg, []Packet{pkt})
+}
+
+// SendBatch transmits multiple NSCA v3 packets over a single TCP connection using
+// derived per-packet IVs so the XOR keystream is never reused.
+func SendBatch(ctx context.Context, addr, password string, encryption int, pkts []Packet) error {
+	return SendBatchWithTLS(ctx, addr, password, encryption, nil, pkts)
+}
+
+// SendBatchWithTLS transmits multiple NSCA v3 packets over a single TCP or TLS connection
+// using derived per-packet IVs so the XOR keystream is never reused across packets.
+func SendBatchWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
 	if err := validateEncryption(encryption); err != nil {
 		return err
 	}
-	if pkt.HostName == "" {
-		return ErrEmptyHostName
+	for _, pkt := range pkts {
+		if pkt.HostName == "" {
+			return ErrEmptyHostName
+		}
+		if pkt.ReturnCode < 0 || pkt.ReturnCode > 3 {
+			return ErrInvalidReturnCode
+		}
 	}
-	if pkt.ReturnCode < 0 || pkt.ReturnCode > 3 {
-		return ErrInvalidReturnCode
+	if len(pkts) == 0 {
+		return nil
 	}
 
-	dialer := &net.Dialer{}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	var (
+		conn net.Conn
+		err  error
+	)
+	if tlsCfg != nil {
+		cfg := tlsCfg.Clone()
+		if cfg.MinVersion == 0 {
+			cfg.MinVersion = tls.VersionTLS12
+		}
+		dialer := &tls.Dialer{NetDialer: &net.Dialer{}, Config: cfg}
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	} else {
+		dialer := &net.Dialer{}
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return fmt.Errorf("nsca: dial %s: %w", addr, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	deadline := time.Now().Add(DefaultConnTimeout)
 	if dl, ok := ctx.Deadline(); ok {
@@ -338,25 +577,51 @@ func Send(ctx context.Context, addr, password string, encryption int, pkt Packet
 	if _, err := io.ReadFull(conn, initPkt[:]); err != nil {
 		return fmt.Errorf("nsca: read init packet: %w", err)
 	}
-	iv := initPkt[:IVSize]
+	baseIV := initPkt[:IVSize]
 	serverTS := binary.BigEndian.Uint32(initPkt[IVSize:InitPacketSize])
 
-	wirePkt := pkt
-	if wirePkt.Timestamp.IsZero() {
-		wirePkt.Timestamp = time.Unix(int64(serverTS), 0).UTC()
-	}
-
-	raw, err := MarshalDataPacket(wirePkt)
-	if err != nil {
-		return err
-	}
-	if encryption == EncryptXOR {
-		xorCrypt(raw[:], iv, password)
-	}
-	if _, err := conn.Write(raw[:]); err != nil {
-		return fmt.Errorf("nsca: write data packet: %w", err)
+	for idx, pkt := range pkts {
+		wirePkt := pkt
+		if wirePkt.Timestamp.IsZero() {
+			wirePkt.Timestamp = time.Unix(int64(serverTS), 0).UTC()
+		}
+		raw, err := MarshalDataPacket(wirePkt)
+		if err != nil {
+			return err
+		}
+		if encryption == EncryptXOR {
+			pktIV := derivePacketIV(baseIV, uint64(idx))
+			xorCrypt(raw[:], pktIV[:], password)
+		}
+		if _, err := conn.Write(raw[:]); err != nil {
+			return fmt.Errorf("nsca: write data packet %d: %w", idx, err)
+		}
 	}
 	return nil
+}
+
+// derivePacketIV returns a unique 128-byte IV for packet index pktIdx on a connection.
+// Packet 0 uses baseIV verbatim for full wire compatibility with standard single-packet
+// Nagios send_nsca clients; subsequent packets (pktIdx >= 1) derive an independent
+// 128-byte IV via SHA-256(baseIV || pktIdx || blockIdx) so XOR keystream is never reused.
+func derivePacketIV(baseIV []byte, pktIdx uint64) [IVSize]byte {
+	var out [IVSize]byte
+	if pktIdx == 0 {
+		copy(out[:], baseIV)
+		return out
+	}
+	var counter [12]byte
+	binary.BigEndian.PutUint64(counter[0:8], pktIdx)
+	for blk := uint32(0); blk < IVSize/sha256.Size; blk++ {
+		binary.BigEndian.PutUint32(counter[8:12], blk)
+		h := sha256.New()
+		h.Write(baseIV)
+		h.Write(counter[:])
+		sum := h.Sum(nil)
+		off := int(blk) * sha256.Size
+		copy(out[off:off+sha256.Size], sum)
+	}
+	return out
 }
 
 // MarshalDataPacket serializes a Packet into the 720-byte NSCA v3 wire format

@@ -3,67 +3,148 @@
 package plugins
 
 import (
-	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/http"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
-const maxExternalPluginOutputBytes = 256 << 10 // 256 KiB cap prevents OOM from runaway plugins
-
-// limitedBuffer caps captured stdout/stderr bytes while silently discarding excess
-// so runaway external scripts never OOM a Poller or block on full OS pipes.
-type limitedBuffer struct {
-	buf bytes.Buffer
-	max int
+// PluginEnv holds per-runner network, TLS, and clock dependencies injected into
+// built-in plugins (eliminating shared package-global network state).
+type PluginEnv struct {
+	HTTPClient         *http.Client
+	InsecureHTTPClient *http.Client
+	Dialer             *netguard.SafeDialer
+	TLSSessionCache    tls.ClientSessionCache
+	Policy             netguard.Policy
+	Clock              clock.Clock
 }
 
-func (l *limitedBuffer) Write(p []byte) (int, error) {
-	rem := l.max - l.buf.Len()
-	if rem > 0 {
-		if len(p) > rem {
-			_, _ = l.buf.Write(p[:rem])
-		} else {
-			_, _ = l.buf.Write(p)
+func newPluginEnv(policy netguard.Policy, clk clock.Clock) PluginEnv {
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
+	dialer := netguard.NewSafeDialer(policy)
+	cache := tls.NewLRUClientSessionCache(4096)
+	return PluginEnv{
+		HTTPClient:         buildPluginHTTPClient(policy, dialer, cache, false),
+		InsecureHTTPClient: buildPluginHTTPClient(policy, dialer, cache, true),
+		Dialer:             dialer,
+		TLSSessionCache:    cache,
+		Policy:             policy,
+		Clock:              clk,
+	}
+}
+
+func buildPluginHTTPClient(policy netguard.Policy, dialer *netguard.SafeDialer, cache tls.ClientSessionCache, insecureSkipVerify bool) *http.Client {
+	client := netguard.NewHTTPClient(policy, 0, insecureSkipVerify)
+	// Per-request context timeout governs check duration rather than a fixed client timeout.
+	client.Timeout = 0
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		tr.DialContext = dialer.DialContext
+		tr.ForceAttemptHTTP2 = true
+		if tr.TLSClientConfig != nil {
+			tr.TLSClientConfig.ClientSessionCache = cache
 		}
 	}
-	return len(p), nil
+	return client
 }
 
-func (l *limitedBuffer) Bytes() []byte { return l.buf.Bytes() }
-func (l *limitedBuffer) Len() int      { return l.buf.Len() }
+func (e PluginEnv) clockOrReal() clock.Clock {
+	if e.Clock != nil {
+		return e.Clock
+	}
+	return clock.RealClock{}
+}
+
+func (e PluginEnv) dialerOrDefault() *netguard.SafeDialer {
+	if e.Dialer != nil {
+		return e.Dialer
+	}
+	return netguard.NewSafeDialer(e.Policy)
+}
 
 // Runner executes check requests and produces Nagios/Shinken CheckResults.
 type Runner interface {
 	Execute(ctx context.Context, req domain.CheckRequest) domain.CheckResult
 }
 
-// BuiltinFunc executes an in-process check plugin.
+// BuiltinFunc executes an in-process check plugin without explicit PluginEnv.
 type BuiltinFunc func(ctx context.Context, args []string) (exitCode int, stdout string)
 
+// BuiltinEnvFunc executes an in-process check plugin with injected PluginEnv.
+type BuiltinEnvFunc func(ctx context.Context, env PluginEnv, args []string) (exitCode int, stdout string)
+
+// RunnerOptions configures a HybridRunner via a single struct.
+type RunnerOptions struct {
+	AllowExternal         bool
+	AllowedPluginDir      string
+	DefaultTimeout        time.Duration
+	NetPolicy             *netguard.Policy
+	Clock                 clock.Clock
+	AllowPowerShellBypass bool
+	ExtraEnv              []string
+}
+
 // HybridRunner executes built-in Go plugins natively and external binaries safely
-// via exec.CommandContext (no shell invocation).
+// via the unified process-tree-isolated executor (no shell invocation).
 type HybridRunner struct {
-	builtins       map[string]BuiltinFunc
-	allowedDir     string
-	allowExternal  bool
-	defaultTimeout time.Duration
-	pathCache      sync.Map // map[string]string (cmdName -> confined path)
+	mu                    sync.RWMutex
+	builtins              map[string]BuiltinEnvFunc
+	env                   PluginEnv
+	allowedDir            string
+	allowExternal         bool
+	allowPowerShellBypass bool
+	extraEnv              []string
+	defaultTimeout        time.Duration
 }
 
 // Option configures a HybridRunner.
 type Option func(*HybridRunner)
+
+// WithRunnerOptions applies a RunnerOptions struct to a HybridRunner.
+func WithRunnerOptions(opts RunnerOptions) Option {
+	return func(r *HybridRunner) {
+		r.allowExternal = opts.AllowExternal
+		if opts.AllowedPluginDir != "" {
+			r.allowedDir = opts.AllowedPluginDir
+			r.allowExternal = true
+		}
+		if opts.DefaultTimeout > 0 {
+			r.defaultTimeout = opts.DefaultTimeout
+		}
+		if opts.AllowPowerShellBypass {
+			r.allowPowerShellBypass = true
+		}
+		if len(opts.ExtraEnv) > 0 {
+			r.extraEnv = append([]string(nil), opts.ExtraEnv...)
+		}
+		policy := r.env.Policy
+		if opts.NetPolicy != nil {
+			policy = *opts.NetPolicy
+		}
+		clk := r.env.Clock
+		if opts.Clock != nil {
+			clk = opts.Clock
+		}
+		if opts.NetPolicy != nil || opts.Clock != nil {
+			r.env = newPluginEnv(policy, clk)
+		}
+	}
+}
 
 // WithAllowedPluginDir restricts external plugin execution to binaries inside dir.
 func WithAllowedPluginDir(dir string) Option {
@@ -80,40 +161,161 @@ func WithAllowExternal(allow bool) Option {
 	}
 }
 
+// WithNetPolicy configures the netguard.Policy used by built-in network plugins.
+func WithNetPolicy(policy netguard.Policy) Option {
+	return func(r *HybridRunner) {
+		r.env = newPluginEnv(policy, r.env.Clock)
+	}
+}
+
+// WithClock configures the clock.Clock injected into built-in plugins and execution timing.
+func WithClock(clk clock.Clock) Option {
+	return func(r *HybridRunner) {
+		if clk == nil {
+			clk = clock.RealClock{}
+		}
+		r.env.Clock = clk
+	}
+}
+
+// WithDefaultTimeout configures the default check execution timeout.
+func WithDefaultTimeout(d time.Duration) Option {
+	return func(r *HybridRunner) {
+		if d > 0 {
+			r.defaultTimeout = d
+		}
+	}
+}
+
+// WithAllowPowerShellBypass opts in to passing -ExecutionPolicy Bypass when executing
+// Windows .ps1 scripts. Defaults to false (honors host ExecutionPolicy).
+func WithAllowPowerShellBypass(allow bool) Option {
+	return func(r *HybridRunner) {
+		r.allowPowerShellBypass = allow
+	}
+}
+
+// WithExtraEnv adds safe NAGIOS_* environment entries passed to external plugin processes.
+func WithExtraEnv(env []string) Option {
+	return func(r *HybridRunner) {
+		r.extraEnv = append([]string(nil), env...)
+	}
+}
+
 // NewHybridRunner creates a runner preloaded with all built-in Go plugins.
+// By default it enforces netguard.MonitoringPolicy() (blocking IMDS, link-local,
+// loopback, multicast, and unspecified destinations) and disables external binaries.
 func NewHybridRunner(opts ...Option) *HybridRunner {
 	r := &HybridRunner{
-		builtins:       make(map[string]BuiltinFunc),
+		builtins:       make(map[string]BuiltinEnvFunc),
+		env:            newPluginEnv(netguard.MonitoringPolicy(), clock.RealClock{}),
 		allowExternal:  false,
 		defaultTimeout: 10 * time.Second,
 	}
 	registerBuiltins(r)
 	for _, opt := range opts {
-		opt(r)
+		if opt != nil {
+			opt(r)
+		}
 	}
 	return r
 }
 
+// SetNetPolicy updates the runner's netguard.Policy and rebuilds its PluginEnv HTTP clients and dialer.
+func (r *HybridRunner) SetNetPolicy(policy netguard.Policy) *HybridRunner {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closeIdleLocked()
+	r.env = newPluginEnv(policy, r.env.Clock)
+	return r
+}
+
+// SetClock updates the runner's injected clock.Clock.
+func (r *HybridRunner) SetClock(clk clock.Clock) *HybridRunner {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
+	r.env.Clock = clk
+	return r
+}
+
+// Env returns a snapshot of the runner's current PluginEnv.
+func (r *HybridRunner) Env() PluginEnv {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.env
+}
+
+// Close releases idle HTTP keep-alive connections owned by this runner.
+func (r *HybridRunner) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closeIdleLocked()
+}
+
+func (r *HybridRunner) closeIdleLocked() {
+	if r.env.HTTPClient != nil {
+		r.env.HTTPClient.CloseIdleConnections()
+	}
+	if r.env.InsecureHTTPClient != nil {
+		r.env.InsecureHTTPClient.CloseIdleConnections()
+	}
+}
+
 // Register adds or overrides a built-in plugin.
 func (r *HybridRunner) Register(name string, fn BuiltinFunc) {
+	r.RegisterWithEnv(name, func(ctx context.Context, _ PluginEnv, args []string) (int, string) {
+		return fn(ctx, args)
+	})
+}
+
+// RegisterWithEnv adds or overrides a built-in plugin that receives PluginEnv.
+func (r *HybridRunner) RegisterWithEnv(name string, fn BuiltinEnvFunc) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	r.builtins[strings.ToLower(strings.TrimSpace(name))] = fn
 }
 
+// Execute runs req.CommandArgs directly when provided, otherwise tokenizes
+// req.CommandLine and runs the resolved built-in or external plugin.
 func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) domain.CheckResult {
-	start := time.Now().UTC()
+	if len(req.CommandArgs) > 0 {
+		return r.executeTokens(ctx, req, req.CommandArgs)
+	}
+	tokens, err := macro.SplitCommandLine(req.CommandLine)
+	if err != nil || len(tokens) == 0 {
+		start := r.Env().clockOrReal().Now()
+		res := r.initResult(req, start)
+		res.ExitCode = 3
+		res.Output = fmt.Sprintf("UNKNOWN - invalid command line: %v", err)
+		res.Error = res.Output
+		return res
+	}
+	return r.executeTokens(ctx, req, tokens)
+}
+
+// ExecuteArgs executes a pre-tokenized command argv directly without string re-splitting.
+func (r *HybridRunner) ExecuteArgs(ctx context.Context, argv []string, timeout time.Duration) domain.CheckResult {
+	req := domain.CheckRequest{Timeout: timeout}
+	if len(argv) == 0 {
+		start := r.Env().clockOrReal().Now()
+		res := r.initResult(req, start)
+		res.ExitCode = 3
+		res.Output = "UNKNOWN - empty command arguments"
+		res.Error = res.Output
+		return res
+	}
+	return r.executeTokens(ctx, req, argv)
+}
+
+func (r *HybridRunner) initResult(req domain.CheckRequest, start time.Time) domain.CheckResult {
 	latencyMs := 0.0
 	if !req.ScheduledAt.IsZero() && start.After(req.ScheduledAt) {
 		latencyMs = float64(start.Sub(req.ScheduledAt).Microseconds()) / 1000.0
 	}
-
-	timeout := req.Timeout
-	if timeout <= 0 {
-		timeout = r.defaultTimeout
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	res := domain.CheckResult{
+	return domain.CheckResult{
 		RequestID:   req.ID,
 		ObjectType:  req.ObjectType,
 		HostName:    req.HostName,
@@ -121,94 +323,91 @@ func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) dom
 		CheckTime:   start,
 		LatencyMs:   latencyMs,
 	}
+}
 
-	tokens, err := macro.SplitCommandLine(req.CommandLine)
-	if err != nil || len(tokens) == 0 {
-		res.ExitCode = 3
-		res.Output = fmt.Sprintf("UNKNOWN - invalid command line: %v", err)
-		res.Error = res.Output
-		return res
+func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckRequest, tokens []string) domain.CheckResult {
+	r.mu.RLock()
+	env := r.env
+	defaultTimeout := r.defaultTimeout
+	execCfg := externalExecConfig{
+		AllowExternal:         r.allowExternal,
+		AllowedDir:            r.allowedDir,
+		AllowPowerShellBypass: r.allowPowerShellBypass,
+		ExtraEnv:              append([]string(nil), r.extraEnv...),
 	}
-
 	cmdName := tokens[0]
 	args := tokens[1:]
-
 	lookup := strings.ToLower(cmdName)
 	if strings.HasPrefix(lookup, "builtin://") {
 		lookup = strings.TrimPrefix(lookup, "builtin://")
 	} else {
 		lookup = strings.ToLower(filepath.Base(cmdName))
 	}
+	builtinFn, isBuiltin := r.builtins[lookup]
+	r.mu.RUnlock()
 
-	if fn, ok := r.builtins[lookup]; ok {
-		code, stdout := fn(checkCtx, args)
+	clk := env.clockOrReal()
+	start := clk.Now()
+	res := r.initResult(req, start)
+
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = defaultTimeout
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	elapsedMs := func() float64 {
+		d := clk.Now().Sub(start)
+		if d < 0 {
+			return 0
+		}
+		return float64(d.Microseconds()) / 1000.0
+	}
+
+	if isBuiltin {
+		code, stdout := builtinFn(checkCtx, env, args)
 		res.ExitCode = code
 		out, longOut, perfRaw, metrics := perfdata.SplitOutput(textenc.SanitizeUTF8(stdout))
 		res.Output = out
 		res.LongOutput = longOut
 		res.PerfdataRaw = perfRaw
 		res.Perfdata = metrics
-		res.ExecutionTimeMs = float64(time.Since(start).Microseconds()) / 1000.0
+		res.ExecutionTimeMs = elapsedMs()
 		return res
 	}
 
-	if !r.allowExternal {
+	if !execCfg.AllowExternal {
 		res.ExitCode = 3
 		res.Output = fmt.Sprintf("UNKNOWN - external plugin %q disabled (no built-in match)", cmdName)
 		res.Error = res.Output
 		return res
 	}
 
-	execPath := cmdName
-	if r.allowedDir != "" {
-		if cached, ok := r.pathCache.Load(cmdName); ok {
-			execPath = cached.(string)
-		} else {
-			confined, errConfine := confineToDir(r.allowedDir, cmdName)
-			if errConfine != nil {
-				res.ExitCode = 3
-				res.Output = fmt.Sprintf("UNKNOWN - %v", errConfine)
-				res.Error = res.Output
-				return res
-			}
-			r.pathCache.Store(cmdName, confined)
-			execPath = confined
-		}
-	}
+	execRes := executeExternal(checkCtx, execCfg, cmdName, args)
+	res.ExecutionTimeMs = elapsedMs()
 
-	cmd := buildExternalCommand(checkCtx, execPath, args)
-	// WaitDelay prevents orphaned grandchildren holding stdout/stderr FDs from wedging workers past timeout.
-	cmd.WaitDelay = 2 * time.Second
-	stdout := &limitedBuffer{max: maxExternalPluginOutputBytes}
-	stderr := &limitedBuffer{max: maxExternalPluginOutputBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	runErr := cmd.Run()
-	res.ExecutionTimeMs = float64(time.Since(start).Microseconds()) / 1000.0
-
-	if checkCtx.Err() == context.DeadlineExceeded {
+	if execRes.TimedOut {
 		res.ExitCode = 2
 		res.Output = fmt.Sprintf("CRITICAL - plugin timed out after %s", timeout)
 		res.Error = "timeout"
 		return res
 	}
 
-	exitCode := 0
-	if runErr != nil {
+	exitCode := execRes.ExitCode
+	if execRes.Err != nil {
 		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
+		if !errors.As(execRes.Err, &exitErr) {
 			res.ExitCode = 3
-			res.Output = fmt.Sprintf("UNKNOWN - plugin execution error: %v", runErr)
-			res.Error = runErr.Error()
+			res.Output = fmt.Sprintf("UNKNOWN - %v", execRes.Err)
+			res.Error = execRes.Err.Error()
 			return res
 		}
 	}
 
-	rawOut := textenc.DecodeBytes(stdout.Bytes())
-	if strings.TrimSpace(rawOut) == "" && stderr.Len() > 0 {
-		rawOut = textenc.DecodeBytes(stderr.Bytes())
+	rawOut := textenc.DecodeBytes(execRes.Stdout)
+	if strings.TrimSpace(rawOut) == "" && len(execRes.Stderr) > 0 {
+		rawOut = textenc.DecodeBytes(execRes.Stderr)
 	}
 	res.ExitCode = exitCode
 	out, longOut, perfRaw, metrics := perfdata.SplitOutput(rawOut)
@@ -217,17 +416,4 @@ func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) dom
 	res.PerfdataRaw = perfRaw
 	res.Perfdata = metrics
 	return res
-}
-
-// buildExternalCommand constructs an OS-appropriate exec.Cmd without invoking a shell.
-// On Windows, .ps1 scripts are executed directly via powershell.exe -File so PowerShell
-// monitoring probes work seamlessly alongside .exe/.bat/.cmd binaries.
-func buildExternalCommand(ctx context.Context, execPath string, args []string) *exec.Cmd {
-	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(execPath), ".ps1") {
-		psArgs := make([]string, 0, len(args)+5)
-		psArgs = append(psArgs, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", execPath)
-		psArgs = append(psArgs, args...)
-		return exec.CommandContext(ctx, "powershell.exe", psArgs...)
-	}
-	return exec.CommandContext(ctx, execPath, args...)
 }

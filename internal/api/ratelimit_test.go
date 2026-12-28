@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -86,6 +87,8 @@ func TestRateLimit_AllowsNormalTrafficAndBlocksBurst(t *testing.T) {
 func TestRateLimit_IndependentPerIPBucketsAndHeaders(t *testing.T) {
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	rl := NewRateLimiterWithClock(2, time.Minute, func() time.Time { return now })
+	// Explicitly trust 10.0.0.0/8 proxy tier; untrusted peers must NOT be able to spoof headers.
+	rl.SetTrustedProxies([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
 	handler := rl.Middleware(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
@@ -104,8 +107,8 @@ func TestRateLimit_IndependentPerIPBucketsAndHeaders(t *testing.T) {
 		return rec.Code
 	}
 
-	// Exhaust IP A via X-Real-IP.
-	if code := do("10.0.0.1:1000", "198.51.100.1", "203.0.113.99"); code != http.StatusOK {
+	// Exhaust IP A via trusted proxy X-Real-IP (when XFF not present).
+	if code := do("10.0.0.1:1000", "198.51.100.1", ""); code != http.StatusOK {
 		t.Fatalf("IP A req 1: got %d", code)
 	}
 	if code := do("10.0.0.2:2000", "198.51.100.1", ""); code != http.StatusOK {
@@ -115,15 +118,27 @@ func TestRateLimit_IndependentPerIPBucketsAndHeaders(t *testing.T) {
 		t.Fatalf("IP A req 3: expected 429, got %d", code)
 	}
 
-	// IP B via X-Forwarded-For (multi-hop list) must have an independent bucket.
-	if code := do("10.0.0.1:1000", "", "203.0.113.7, 10.0.0.5"); code != http.StatusOK {
+	// IP B via trusted proxy X-Forwarded-For walked right-to-left (skipping trusted 10.0.0.x hops,
+	// ignoring spoofed leftmost attacker entry 198.51.100.99).
+	if code := do("10.0.0.1:1000", "", "198.51.100.99, 203.0.113.7, 10.0.0.5"); code != http.StatusOK {
 		t.Fatalf("IP B req 1: got %d", code)
 	}
-	if code := do("10.0.0.1:1001", "", "203.0.113.7, 10.0.0.6"); code != http.StatusOK {
+	if code := do("10.0.0.1:1001", "", "198.51.100.88, 203.0.113.7, 10.0.0.6"); code != http.StatusOK {
 		t.Fatalf("IP B req 2: got %d", code)
 	}
-	if code := do("10.0.0.1:1002", "", "203.0.113.7"); code != http.StatusTooManyRequests {
-		t.Fatalf("IP B req 3: expected 429, got %d", code)
+	if code := do("10.0.0.1:1002", "", "198.51.100.77, 203.0.113.7"); code != http.StatusTooManyRequests {
+		t.Fatalf("IP B req 3: expected 429 (same real client 203.0.113.7 despite rotating spoofed leftmost XFF), got %d", code)
+	}
+
+	// Untrusted direct peer CANNOT spoof X-Real-IP or X-Forwarded-For.
+	if code := do("198.51.100.55:4000", "192.0.2.1", "192.0.2.2"); code != http.StatusOK {
+		t.Fatalf("untrusted peer req 1: got %d", code)
+	}
+	if code := do("198.51.100.55:4001", "192.0.2.3", "192.0.2.4"); code != http.StatusOK {
+		t.Fatalf("untrusted peer req 2: got %d", code)
+	}
+	if code := do("198.51.100.55:4002", "192.0.2.5", "192.0.2.6"); code != http.StatusTooManyRequests {
+		t.Fatalf("untrusted peer req 3: expected 429 (spoofed headers ignored), got %d", code)
 	}
 
 	// IPv6 RemoteAddr & invalid header fallback.
@@ -234,7 +249,7 @@ func TestRateLimit_ConcurrentRaceSafety(t *testing.T) {
 		go func(id int) {
 			defer wg.Done()
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
-			req.Header.Set("X-Real-IP", fmt.Sprintf("192.0.2.%d", id+1))
+			req.RemoteAddr = fmt.Sprintf("192.0.2.%d:12345", id+1)
 			rec := httptest.NewRecorder()
 			handler(rec, req)
 			if rec.Code != http.StatusOK {

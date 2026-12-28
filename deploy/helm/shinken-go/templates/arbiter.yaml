@@ -1,6 +1,26 @@
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $cfgChecksum := include (print $.Template.BasePath "/configmap.yaml") . | sha256sum -}}
+{{- $usePVC := and (not .Values.arbiter.readOnlyConfig) .Values.arbiter.persistence.enabled -}}
+{{- if and $usePVC (not .Values.arbiter.persistence.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $fullname }}-arbiter-config
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 4 }}
+spec:
+  accessModes:
+    {{- toYaml .Values.arbiter.persistence.accessModes | nindent 4 }}
+  {{- if .Values.arbiter.persistence.storageClass }}
+  storageClassName: {{ .Values.arbiter.persistence.storageClass | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.arbiter.persistence.size | quote }}
+---
+{{- end }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -37,13 +57,45 @@ spec:
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 8 }}
+        app.kubernetes.io/role: arbiter
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/role" "matchValue" "arbiter") | nindent 6 }}
+      initContainers:
+        - name: seed-config
+          image: {{ include "shinken-go.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              {{- if .Values.arbiter.readOnlyConfig }}
+              cp -L /etc/shinken/config-cm/* /etc/shinken/config/
+              {{- else }}
+              for f in /etc/shinken/config-cm/*; do
+                [ -e "$f" ] || continue
+                base="$(basename "$f")"
+                if [ ! -e "/etc/shinken/config/$base" ]; then
+                  cp -L "$f" "/etc/shinken/config/$base"
+                fi
+              done
+              {{- end }}
+              mkdir -p /etc/shinken/config/packs
+          volumeMounts:
+            - name: config-cm
+              mountPath: /etc/shinken/config-cm
+              readOnly: true
+            - name: config
+              mountPath: /etc/shinken/config
       containers:
         - name: arbiter
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -71,11 +123,19 @@ spec:
               containerPort: {{ .Values.arbiter.primary.port }}
               protocol: TCP
           env:
+            - name: SHINKEN_READ_ONLY_CONFIG
+              value: {{ .Values.arbiter.readOnlyConfig | quote }}
+            {{- if .Values.arbiter.database.enabled }}
+            {{- include "shinken-go.databaseEnv" . | nindent 12 }}
+            {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
             - name: config
               mountPath: /etc/shinken/config
-              readOnly: true
+              readOnly: {{ .Values.arbiter.readOnlyConfig }}
+            - name: tmp
+              mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
           livenessProbe:
             tcpSocket:
@@ -90,9 +150,18 @@ spec:
           resources:
             {{- toYaml .Values.arbiter.primary.resources | nindent 12 }}
       volumes:
-        - name: config
+        - name: config-cm
           configMap:
             name: {{ $fullname }}-config
+        - name: config
+          {{- if $usePVC }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-arbiter-config" $fullname) .Values.arbiter.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
 {{- if .Values.arbiter.spare.enabled }}
 ---
@@ -132,13 +201,45 @@ spec:
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 8 }}
+        app.kubernetes.io/role: arbiter
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/role" "matchValue" "arbiter") | nindent 6 }}
+      initContainers:
+        - name: seed-config
+          image: {{ include "shinken-go.backendImage" . | quote }}
+          imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              {{- if .Values.arbiter.readOnlyConfig }}
+              cp -L /etc/shinken/config-cm/* /etc/shinken/config/
+              {{- else }}
+              for f in /etc/shinken/config-cm/*; do
+                [ -e "$f" ] || continue
+                base="$(basename "$f")"
+                if [ ! -e "/etc/shinken/config/$base" ]; then
+                  cp -L "$f" "/etc/shinken/config/$base"
+                fi
+              done
+              {{- end }}
+              mkdir -p /etc/shinken/config/packs
+          volumeMounts:
+            - name: config-cm
+              mountPath: /etc/shinken/config-cm
+              readOnly: true
+            - name: config
+              mountPath: /etc/shinken/config
       containers:
         - name: arbiter-spare
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -168,13 +269,21 @@ spec:
           env:
             - name: SHINKEN_SPARE
               value: "true"
-            - name: SHINKEN_PRIMARY_ARBITER_URL
+            - name: SHINKEN_PEER_ARBITER
               value: {{ printf "%s://%s-arbiter:%v" (include "shinken-go.rpcScheme" .) $fullname .Values.arbiter.primary.port | quote }}
+            - name: SHINKEN_READ_ONLY_CONFIG
+              value: {{ .Values.arbiter.readOnlyConfig | quote }}
+            {{- if .Values.arbiter.database.enabled }}
+            {{- include "shinken-go.databaseEnv" . | nindent 12 }}
+            {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
             - name: config
               mountPath: /etc/shinken/config
-              readOnly: true
+              readOnly: {{ .Values.arbiter.readOnlyConfig }}
+            - name: tmp
+              mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
           livenessProbe:
             tcpSocket:
@@ -189,8 +298,17 @@ spec:
           resources:
             {{- toYaml .Values.arbiter.spare.resources | nindent 12 }}
       volumes:
-        - name: config
+        - name: config-cm
           configMap:
             name: {{ $fullname }}-config
+        - name: config
+          {{- if $usePVC }}
+          persistentVolumeClaim:
+            claimName: {{ default (printf "%s-arbiter-config" $fullname) .Values.arbiter.persistence.existingClaim | quote }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
 {{- end }}

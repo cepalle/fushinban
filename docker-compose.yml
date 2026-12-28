@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-shinken}
       POSTGRES_DB: ${POSTGRES_DB:-shinken}
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - shinken_pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -15,13 +15,15 @@ services:
       timeout: 3s
       retries: 20
 
-  # Default mode: all 6 real Shinken daemons communicating via loopback RPC + HTTP API + Livestatus + NSCA
+  # Default local dev mode: all 6 real Shinken daemons communicating via loopback RPC + HTTP API + Livestatus + NSCA
   shinken:
     build:
       context: .
       dockerfile: Dockerfile
     command: ["all-in-one", "--config-dir", "/app/configs/demo", "--api-addr", ":8090", "--livestatus-addr", ":6557", "--nsca-addr", ":5667"]
     environment:
+      SHINKEN_DEV_MODE: ${SHINKEN_DEV_MODE:-true}
+      SHINKEN_ALLOW_INSECURE_RPC: ${SHINKEN_ALLOW_INSECURE_RPC:-true}
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
       SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
       SHINKEN_JWT_SECRET: ${SHINKEN_JWT_SECRET:-dev-jwt-secret-change-in-production}
@@ -29,9 +31,9 @@ services:
       SHINKEN_ADMIN_PASSWORD: ${SHINKEN_ADMIN_PASSWORD:-shinken-admin}
       SHINKEN_NSCA_PASSWORD: ${SHINKEN_NSCA_PASSWORD:-shinken-nsca-dev}
     ports:
-      - "8090:8090"
-      - "6557:6557"
-      - "5667:5667"
+      - "127.0.0.1:8090:8090"
+      - "127.0.0.1:6557:6557"
+      - "127.0.0.1:5667:5667"
     depends_on:
       postgres:
         condition: service_healthy
@@ -48,85 +50,106 @@ services:
     environment:
       API_UPSTREAM: shinken:8090
     ports:
-      - "8085:80"
+      - "127.0.0.1:${SHINKEN_WEB_PORT:-8085}:8080"
     depends_on:
       shinken:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/nginx-health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   # Distributed 12-container HA cluster mode:
   # docker compose --profile cluster up -d --build postgres arbiter arbiter-spare scheduler-1 scheduler-spare poller-1 poller-2 reactionner-1 receiver-1 broker-1 broker-2 web-cluster
+  # Override SHINKEN_CLUSTER_RPC_TOKEN, SHINKEN_CLUSTER_JWT_SECRET, SHINKEN_ADMIN_PASSWORD, and SHINKEN_CLUSTER_NSCA_PASSWORD before exposing beyond localhost.
   arbiter:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["arbiter", "--name", "arbiter-1", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter", "--port", "7770"]
     environment:
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
+      SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
+      SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
+    volumes:
+      - shinken_cluster_config:/app/configs/cluster
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   arbiter-spare:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["arbiter", "--name", "arbiter-spare", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter-spare", "--port", "7770", "--spare", "--peer-arbiter", "http://arbiter:7770"]
     environment:
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
+      SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
+      SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
+    volumes:
+      - shinken_cluster_config:/app/configs/cluster
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   scheduler-1:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["scheduler", "--name", "scheduler-1", "--realm", "All", "--listen", ":7768", "--advertise", "scheduler-1", "--port", "7768"]
     environment:
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
 
   scheduler-spare:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["scheduler", "--name", "scheduler-spare", "--realm", "All", "--listen", ":7768", "--advertise", "scheduler-spare", "--port", "7768"]
     environment:
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
 
   poller-1:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["poller", "--name", "poller-1", "--realm", "All", "--listen", ":7771", "--advertise", "poller-1", "--port", "7771"]
     environment:
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
 
   poller-2:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["poller", "--name", "poller-2", "--realm", "All", "--listen", ":7771", "--advertise", "poller-2", "--port", "7771"]
     environment:
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
 
   reactionner-1:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["reactionner", "--name", "reactionner-1", "--realm", "All", "--listen", ":7769", "--advertise", "reactionner-1", "--port", "7769"]
     environment:
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
 
   receiver-1:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["receiver", "--name", "receiver-1", "--realm", "All", "--listen", ":7773", "--advertise", "receiver-1", "--port", "7773", "--nsca-addr", ":5667"]
     ports:
-      - "5668:5667"
+      - "127.0.0.1:5668:5667"
     environment:
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
-      SHINKEN_NSCA_PASSWORD: ${SHINKEN_NSCA_PASSWORD:-shinken-nsca-dev}
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
+      SHINKEN_NSCA_PASSWORD: ${SHINKEN_CLUSTER_NSCA_PASSWORD:-shinken-cluster-nsca-4e8a1c6f9b2d7e3a5c1f8b4d}
 
   broker-1:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile }
     command: ["broker", "--name", "broker-1", "--realm", "All", "--listen", ":7772", "--api-addr", ":8090", "--livestatus-addr", ":6557", "--advertise", "broker-1", "--port", "7772", "--arbiter-urls", "http://arbiter:7770,http://arbiter-spare:7770"]
     ports:
-      - "8091:8090"
-      - "6558:6557"
+      - "127.0.0.1:8091:8090"
+      - "127.0.0.1:6558:6557"
     environment:
+      SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
-      SHINKEN_JWT_SECRET: ${SHINKEN_JWT_SECRET:-dev-jwt-secret-change-in-production}
-      SHINKEN_ADMIN_USER: ${SHINKEN_ADMIN_USER:-admin}
-      SHINKEN_ADMIN_PASSWORD: ${SHINKEN_ADMIN_PASSWORD:-shinken-admin}
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
+      SHINKEN_JWT_SECRET: ${SHINKEN_CLUSTER_JWT_SECRET:-shinken-cluster-jwt-9c4b7e2f5a8d1c6e3b0f4a7d9e2c5b8a}
+      SHINKEN_ADMIN_USER: ${SHINKEN_CLUSTER_ADMIN_USER:-admin}
+      SHINKEN_ADMIN_PASSWORD: ${SHINKEN_CLUSTER_ADMIN_PASSWORD:-shinken-cluster-admin-8d3f6a1c9e4b2a7d}
     depends_on:
       postgres:
         condition: service_healthy
@@ -143,13 +166,14 @@ services:
     build: { context: ., dockerfile: Dockerfile }
     command: ["broker", "--name", "broker-2", "--realm", "All", "--listen", ":7772", "--api-addr", ":8090", "--livestatus-addr", "", "--advertise", "broker-2", "--port", "7772", "--arbiter-urls", "http://arbiter:7770,http://arbiter-spare:7770"]
     ports:
-      - "8092:8090"
+      - "127.0.0.1:8092:8090"
     environment:
+      SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
-      SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
-      SHINKEN_JWT_SECRET: ${SHINKEN_JWT_SECRET:-dev-jwt-secret-change-in-production}
-      SHINKEN_ADMIN_USER: ${SHINKEN_ADMIN_USER:-admin}
-      SHINKEN_ADMIN_PASSWORD: ${SHINKEN_ADMIN_PASSWORD:-shinken-admin}
+      SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
+      SHINKEN_JWT_SECRET: ${SHINKEN_CLUSTER_JWT_SECRET:-shinken-cluster-jwt-9c4b7e2f5a8d1c6e3b0f4a7d9e2c5b8a}
+      SHINKEN_ADMIN_USER: ${SHINKEN_CLUSTER_ADMIN_USER:-admin}
+      SHINKEN_ADMIN_PASSWORD: ${SHINKEN_CLUSTER_ADMIN_PASSWORD:-shinken-cluster-admin-8d3f6a1c9e4b2a7d}
     depends_on:
       postgres:
         condition: service_healthy
@@ -165,12 +189,32 @@ services:
     profiles: ["cluster"]
     build: { context: ., dockerfile: Dockerfile.web }
     environment:
-      API_UPSTREAM: broker-1:8090
+      API_UPSTREAM: shinken_brokers
+    configs:
+      - source: nginx_cluster_upstream
+        target: /etc/nginx/conf.d/00-brokers-upstream.conf
     ports:
-      - "8086:80"
+      - "127.0.0.1:${SHINKEN_WEB_CLUSTER_PORT:-8086}:8080"
     depends_on:
       broker-1:
         condition: service_healthy
+      broker-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/nginx-health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+configs:
+  nginx_cluster_upstream:
+    content: |
+      upstream shinken_brokers {
+          server broker-1:8090 max_fails=2 fail_timeout=10s;
+          server broker-2:8090 max_fails=2 fail_timeout=10s;
+          keepalive 32;
+      }
 
 volumes:
   shinken_pgdata:
+  shinken_cluster_config:

@@ -3,6 +3,23 @@ Shinken-Go distributed monitoring platform has been deployed!
 Release:   {{ .Release.Name }}
 Namespace: {{ .Release.Namespace }}
 Chart:     {{ .Chart.Name }}-{{ .Chart.Version }} (app {{ .Chart.AppVersion }})
+{{- $insecure := include "shinken-go.insecureSecretsList" . }}
+{{- if $insecure }}
+
+================================================================================
+SECURITY WARNING: Insecure placeholder secrets detected!
+  Unchanged keys: {{ $insecure }}
+  Before exposing this deployment in production, replace all placeholder secrets
+  (or supply security.existingSecret) and deploy with:
+    --set security.strictSecrets=true
+================================================================================
+{{- end }}
+{{- if and (not .Values.postgresql.enabled) .Values.postgresql.externalUrl (not .Values.postgresql.externalSecretRef.name) }}
+
+WARNING: postgresql.externalUrl is configured in plaintext values.
+  For production deployments, migrate the DSN into a Kubernetes Secret and set
+  postgresql.externalSecretRef.name / postgresql.externalSecretRef.key instead.
+{{- end }}
 
 1. Access the Shinken-Go Web UI & REST API:
 {{- if .Values.ingress.enabled }}
@@ -27,16 +44,24 @@ Chart:     {{ .Chart.Name }}-{{ .Chart.Version }} (app {{ .Chart.AppVersion }})
 {{- end }}
 
 4. Internal Cluster Endpoints:
-  - Broker HTTP API:      {{ include "shinken-go.fullname" . }}-broker:{{ .Values.broker.apiPort }}
+  - Broker HTTP API:       {{ include "shinken-go.fullname" . }}-broker:{{ .Values.broker.apiPort }} (StatefulSet: {{ .Values.broker.replicas }} replica(s))
+  - Broker Prometheus:     http://{{ include "shinken-go.fullname" . }}-broker:{{ .Values.broker.apiPort }}/metrics (internal only; not exposed via Web Nginx)
 {{- if .Values.broker.livestatus.enabled }}
   - Broker TCP Livestatus: {{ include "shinken-go.fullname" . }}-broker:{{ .Values.broker.livestatus.port }}
 {{- end }}
-  - Receiver HTTP Passive: {{ include "shinken-go.fullname" . }}-receiver:{{ .Values.receiver.port }}
+  - Receiver HTTP Passive: {{ include "shinken-go.fullname" . }}-receiver:{{ .Values.receiver.port }} (StatefulSet: {{ .Values.receiver.replicas }} replica(s))
 {{- if .Values.receiver.nsca.enabled }}
   - Receiver NSCA v3 TCP:  {{ include "shinken-go.fullname" . }}-receiver:{{ .Values.receiver.nsca.port }}
+{{- else }}
+  - Receiver NSCA v3 TCP:  disabled (SHINKEN_NSCA_ADDR="")
 {{- end }}
+  - Poller StatefulSet:    {{ .Values.poller.replicas }} replica(s) via {{ include "shinken-go.fullname" . }}-poller-headless:{{ .Values.poller.port }}
+  - Reactionner StatefulSet: {{ .Values.reactionner.replicas }} replica(s) via {{ include "shinken-go.fullname" . }}-reactionner-headless:{{ .Values.reactionner.port }}
+  - Arbiter Config Mode:   {{ if .Values.arbiter.readOnlyConfig }}read-only GitOps ConfigMap (SHINKEN_READ_ONLY_CONFIG=true){{ else if .Values.arbiter.persistence.enabled }}writable shared PVC{{ else }}writable ephemeral/DB-backed{{ end }}
   - Inter-Daemon RPC TLS:  {{ if .Values.rpcTLS.enabled }}mTLS enabled (Secret "{{ .Values.rpcTLS.secretName }}"){{ else }}disabled (enable rpcTLS.enabled for production mTLS){{ end }}
+  - NetworkPolicies:       {{ if .Values.networkPolicy.enabled }}enabled{{ else }}disabled (enable networkPolicy.enabled for production zero-trust isolation){{ end }}
 
-5. Security Reminder:
-  Before exposing this deployment in production, replace default passwords in
-  values.yaml (or supply security.existingSecret) and enable rpcTLS + Ingress TLS.
+5. Production Hardening Checklist:
+  - Set security.existingSecret (or strong values) + --set security.strictSecrets=true
+  - Enable rpcTLS.enabled=true, ingress.tls, networkPolicy.enabled=true, and serviceMonitor.enabled=true
+  - Use external managed PostgreSQL (postgresql.enabled=false + postgresql.externalSecretRef.name)

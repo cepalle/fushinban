@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -38,20 +40,53 @@ const (
 	defaultOIDCDiscoveryTTL = 15 * time.Minute
 	defaultOIDCJWKSTTL      = 15 * time.Minute
 	defaultOIDCMaxStates    = 4096
+	maxOIDCCallbackBody     = 64 << 10
 	oidcPasswordPlaceholder = "!oidc-managed"
+
+	// OIDCStateCookieName binds an OIDC authorization flow to the initiating browser session.
+	OIDCStateCookieName = "shinken_oidc_state"
 )
+
+var errOIDCAccountConflict = errors.New("cannot link OIDC identity to existing local password account")
+
+// OIDCAuthStateData holds serializable OIDC login flow state for HA state stores.
+type OIDCAuthStateData struct {
+	CodeVerifier  string
+	Nonce         string
+	CookieBinding string
+	ExpiresAt     time.Time
+}
+
+// OIDCStateStore is an optional persistence interface (e.g., PostgreSQL-backed in Wave 1)
+// enabling active-active multi-Broker OIDC flows without sticky sessions.
+type OIDCStateStore interface {
+	SaveOIDCState(ctx context.Context, state string, data OIDCAuthStateData) error
+	ConsumeOIDCState(ctx context.Context, state string) (OIDCAuthStateData, bool, error)
+}
+
+// OIDCUserStore is an optional store interface (wired in Wave 1) for binding
+// OIDC users by immutable (issuer, subject) pair instead of mutable usernames.
+type OIDCUserStore interface {
+	GetUserByOIDC(ctx context.Context, issuer, subject string) (*store.User, error)
+	CreateOIDCUser(ctx context.Context, u store.User, issuer, subject string) (*store.User, error)
+}
 
 // OIDCConfig configures OpenID Connect / OAuth2 single sign-on.
 type OIDCConfig struct {
-	IssuerURL      string
-	ClientID       string
-	ClientSecret   string
-	RedirectURL    string
-	Scopes         string
-	AdminGroups    []string
-	OperatorGroups []string
-	DefaultRole    string
-	DisplayName    string
+	IssuerURL            string
+	ClientID             string
+	ClientSecret         string
+	RedirectURL          string
+	Scopes               string
+	AdminGroups          []string
+	OperatorGroups       []string
+	DefaultRole          string
+	DisplayName          string
+	AllowHS256           bool           // Opt-in for HS256 ID tokens; default false (RS256/ES256 only).
+	AllowInsecureHTTP    bool           // Opt-in for http:// OIDC endpoints in dev/tests; default false (https:// required).
+	AllowInsecureCookies bool           // Opt-in to omit Secure flag on cookies for plain HTTP dev; default false.
+	HTTPClient           *http.Client   // Optional HTTP client override for tests; defaults to netguard.NewHTTPClient.
+	StateStore           OIDCStateStore // Optional HA state store; defaults to store.(OIDCStateStore) or in-memory map.
 }
 
 // Enabled reports whether the minimum required OIDC configuration is present.
@@ -63,13 +98,18 @@ func (c OIDCConfig) Enabled() bool {
 
 func (c OIDCConfig) normalized() OIDCConfig {
 	out := OIDCConfig{
-		IssuerURL:    strings.TrimRight(strings.TrimSpace(c.IssuerURL), "/"),
-		ClientID:     strings.TrimSpace(c.ClientID),
-		ClientSecret: strings.TrimSpace(c.ClientSecret),
-		RedirectURL:  strings.TrimSpace(c.RedirectURL),
-		Scopes:       strings.TrimSpace(c.Scopes),
-		DefaultRole:  strings.ToLower(strings.TrimSpace(c.DefaultRole)),
-		DisplayName:  strings.TrimSpace(c.DisplayName),
+		IssuerURL:            strings.TrimRight(strings.TrimSpace(c.IssuerURL), "/"),
+		ClientID:             strings.TrimSpace(c.ClientID),
+		ClientSecret:         strings.TrimSpace(c.ClientSecret),
+		RedirectURL:          strings.TrimSpace(c.RedirectURL),
+		Scopes:               strings.TrimSpace(c.Scopes),
+		DefaultRole:          strings.ToLower(strings.TrimSpace(c.DefaultRole)),
+		DisplayName:          strings.TrimSpace(c.DisplayName),
+		AllowHS256:           c.AllowHS256,
+		AllowInsecureHTTP:    c.AllowInsecureHTTP,
+		AllowInsecureCookies: c.AllowInsecureCookies,
+		HTTPClient:           c.HTTPClient,
+		StateStore:           c.StateStore,
 	}
 	if out.Scopes == "" {
 		out.Scopes = defaultOIDCScopes
@@ -186,6 +226,7 @@ type oidcIDTokenClaims struct {
 	Iss               string         `json:"iss"`
 	Sub               string         `json:"sub"`
 	Aud               oidcStringList `json:"aud"`
+	Azp               string         `json:"azp"`
 	Exp               int64          `json:"exp"`
 	Nbf               int64          `json:"nbf"`
 	Iat               int64          `json:"iat"`
@@ -200,19 +241,21 @@ type oidcIDTokenClaims struct {
 }
 
 type oidcAuthState struct {
-	codeVerifier string
-	nonce        string
-	expiresAt    time.Time
+	codeVerifier  string
+	nonce         string
+	cookieBinding string
+	expiresAt     time.Time
 }
 
 // OIDCProvider implements an OpenID Connect Authorization Code + PKCE (S256) relying party
-// using only the Go standard library.
+// using only the Go standard library and netguard SSRF protection.
 type OIDCProvider struct {
 	cfg          OIDCConfig
 	store        store.Store
 	auth         *AuthManager
 	logger       *slog.Logger
 	httpClient   *http.Client
+	stateStore   OIDCStateStore
 	discoveryTTL time.Duration
 	jwksTTL      time.Duration
 	stateTTL     time.Duration
@@ -229,17 +272,32 @@ type OIDCProvider struct {
 	states  map[string]oidcAuthState
 }
 
-// NewOIDCProvider constructs an OIDCProvider wired to the Shinken-Go store and AuthManager.
+// NewOIDCProvider constructs an OIDCProvider wired to the Shinken-Go store, AuthManager,
+// and an SSRF-safe netguard HTTP client by default.
 func NewOIDCProvider(cfg OIDCConfig, st store.Store, auth *AuthManager, logger *slog.Logger) *OIDCProvider {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	norm := cfg.normalized()
+	client := norm.HTTPClient
+	if client == nil {
+		policy := netguard.DefaultStrictPolicy()
+		policy.RequireHTTPS = !norm.AllowInsecureHTTP
+		client = netguard.NewHTTPClient(policy, 10*time.Second, false)
+	}
+	stateSt := norm.StateStore
+	if stateSt == nil && st != nil {
+		if ss, ok := st.(OIDCStateStore); ok {
+			stateSt = ss
+		}
+	}
 	return &OIDCProvider{
-		cfg:          cfg.normalized(),
+		cfg:          norm,
 		store:        st,
 		auth:         auth,
 		logger:       logger,
-		httpClient:   &http.Client{Timeout: 10 * time.Second},
+		httpClient:   client,
+		stateStore:   stateSt,
 		discoveryTTL: defaultOIDCDiscoveryTTL,
 		jwksTTL:      defaultOIDCJWKSTTL,
 		stateTTL:     defaultOIDCStateTTL,
@@ -275,47 +333,86 @@ func (p *OIDCProvider) HandleConfig(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-// HandleLogin initiates the OIDC Authorization Code + PKCE (S256) flow.
+func (p *OIDCProvider) validateEndpointURL(raw, field string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return nil, fmt.Errorf("invalid OIDC %s URL", field)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if !p.cfg.AllowInsecureHTTP {
+		if scheme != "https" {
+			return nil, fmt.Errorf("OIDC %s must use https://", field)
+		}
+	} else if scheme != "http" && scheme != "https" {
+		return nil, fmt.Errorf("OIDC %s must use http:// or https://", field)
+	}
+	return u, nil
+}
+
+// HandleLogin initiates the OIDC Authorization Code + PKCE (S256) flow with
+// browser-bound login-CSRF state cookie protection.
 func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	if !p.Enabled() {
-		writeProblem(w, http.StatusServiceUnavailable, "OIDC authentication is not configured")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "oidc_disabled", "OIDC authentication is not configured")
 		return
 	}
 
 	doc, err := p.getDiscovery(r.Context())
 	if err != nil {
-		p.logger.Error("oidc discovery failed", "err", err)
-		writeProblem(w, http.StatusBadGateway, "failed to load OIDC discovery metadata")
+		p.logger.Error("oidc discovery failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		writeProblemReq(w, r, http.StatusBadGateway, "oidc_discovery_failed", "failed to load OIDC discovery metadata")
 		return
 	}
 
 	state, err := randomURLToken(32)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "failed to generate OIDC state")
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to generate OIDC state")
 		return
 	}
 	codeVerifier, err := randomURLToken(32)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "failed to generate PKCE verifier")
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to generate PKCE verifier")
 		return
 	}
 	nonce, err := randomURLToken(16)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "failed to generate OIDC nonce")
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to generate OIDC nonce")
+		return
+	}
+	cookieBinding, err := randomURLToken(32)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to generate OIDC state binding")
 		return
 	}
 
-	p.storeState(state, oidcAuthState{
-		codeVerifier: codeVerifier,
-		nonce:        nonce,
-		expiresAt:    p.nowFn().Add(p.stateTTL),
+	if err := p.storeState(r.Context(), state, oidcAuthState{
+		codeVerifier:  codeVerifier,
+		nonce:         nonce,
+		cookieBinding: cookieBinding,
+		expiresAt:     p.nowFn().Add(p.stateTTL),
+	}); err != nil {
+		p.logger.Error("oidc persist state failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to store OIDC login state")
+		return
+	}
+
+	authURL, err := p.validateEndpointURL(doc.AuthorizationEndpoint, "authorization_endpoint")
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadGateway, "oidc_invalid_metadata", "invalid OIDC authorization endpoint")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     OIDCStateCookieName,
+		Value:    cookieBinding,
+		Path:     "/api/v1/auth/oidc",
+		MaxAge:   int(p.stateTTL.Seconds()),
+		Expires:  p.nowFn().Add(p.stateTTL),
+		HttpOnly: true,
+		Secure:   !p.cfg.AllowInsecureCookies,
+		SameSite: http.SameSiteLaxMode,
 	})
 
-	authURL, err := url.Parse(doc.AuthorizationEndpoint)
-	if err != nil {
-		writeProblem(w, http.StatusBadGateway, "invalid OIDC authorization endpoint")
-		return
-	}
 	q := authURL.Query()
 	q.Set("response_type", "code")
 	q.Set("client_id", p.cfg.ClientID)
@@ -330,72 +427,103 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authURL.String(), http.StatusFound)
 }
 
-// HandleCallback validates state, exchanges the authorization code with PKCE, verifies the
-// ID token JWT, auto-provisions/updates the user, audits OIDC_LOGIN, and issues a session JWT.
+// HandleCallback validates browser-bound state, exchanges the authorization code with PKCE,
+// verifies the ID token JWT, auto-provisions/updates the OIDC user (without overwriting local
+// password accounts), audits OIDC_LOGIN, and sets an HttpOnly session cookie.
 func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	if !p.Enabled() {
-		writeProblem(w, http.StatusServiceUnavailable, "OIDC authentication is not configured")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "oidc_disabled", "OIDC authentication is not configured")
 		return
 	}
 	if p.store == nil || p.auth == nil {
-		writeProblem(w, http.StatusInternalServerError, "OIDC provider dependencies not initialized")
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "OIDC provider dependencies not initialized")
 		return
 	}
 
+	// Always clear the single-use OIDC state binding cookie on callback.
+	http.SetCookie(w, &http.Cookie{
+		Name:     OIDCStateCookieName,
+		Value:    "",
+		Path:     "/api/v1/auth/oidc",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		Secure:   !p.cfg.AllowInsecureCookies,
+		SameSite: http.SameSiteLaxMode,
+	})
+
 	params := r.URL.Query()
 	if r.Method == http.MethodPost {
-		if err := r.ParseForm(); err == nil {
-			params = r.Form
+		r.Body = http.MaxBytesReader(w, r.Body, maxOIDCCallbackBody)
+		if err := r.ParseForm(); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeProblemReq(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "OIDC callback body too large")
+				return
+			}
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_form", "invalid OIDC callback form payload")
+			return
 		}
+		params = r.Form
 	}
 
 	if errCode := strings.TrimSpace(params.Get("error")); errCode != "" {
-		desc := strings.TrimSpace(params.Get("error_description"))
-		msg := fmt.Sprintf("OIDC provider error: %s", errCode)
-		if desc != "" {
-			msg = fmt.Sprintf("%s (%s)", msg, desc)
-		}
-		writeProblem(w, http.StatusUnauthorized, msg)
+		writeProblemReq(w, r, http.StatusUnauthorized, "oidc_provider_error", fmt.Sprintf("OIDC provider error: %s", errCode))
 		return
 	}
 
 	state := strings.TrimSpace(params.Get("state"))
 	code := strings.TrimSpace(params.Get("code"))
 	if state == "" || code == "" {
-		writeProblem(w, http.StatusBadRequest, "missing required OIDC state or code parameter")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "missing required OIDC state or code parameter")
 		return
 	}
 
-	stateEntry, ok := p.consumeState(state)
+	stateCookie, cookieErr := r.Cookie(OIDCStateCookieName)
+	if cookieErr != nil || strings.TrimSpace(stateCookie.Value) == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "oidc_csrf", "missing OIDC state binding cookie")
+		return
+	}
+
+	stateEntry, ok, err := p.consumeState(r.Context(), state)
+	if err != nil {
+		p.logger.Error("oidc consume state failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to validate OIDC state")
+		return
+	}
 	if !ok {
-		writeProblem(w, http.StatusBadRequest, "invalid or expired OIDC state")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_state", "invalid or expired OIDC state")
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(stateEntry.cookieBinding)) != 1 {
+		writeProblemReq(w, r, http.StatusBadRequest, "oidc_csrf", "OIDC login state binding mismatch")
 		return
 	}
 
 	doc, err := p.getDiscovery(r.Context())
 	if err != nil {
-		p.logger.Error("oidc discovery failed during callback", "err", err)
-		writeProblem(w, http.StatusBadGateway, "failed to load OIDC discovery metadata")
+		p.logger.Error("oidc discovery failed during callback", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		writeProblemReq(w, r, http.StatusBadGateway, "oidc_discovery_failed", "failed to load OIDC discovery metadata")
 		return
 	}
 
 	tokResp, err := p.exchangeCode(r.Context(), doc.TokenEndpoint, code, stateEntry.codeVerifier)
 	if err != nil {
-		p.logger.Warn("oidc code exchange failed", "err", err)
-		writeProblem(w, http.StatusUnauthorized, fmt.Sprintf("OIDC token exchange failed: %v", err))
+		p.logger.Warn("oidc code exchange failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		writeProblemReq(w, r, http.StatusUnauthorized, "oidc_exchange_failed", "OIDC token exchange failed")
 		return
 	}
 
 	claims, err := p.verifyIDToken(r.Context(), doc, tokResp.IDToken, stateEntry.nonce)
 	if err != nil {
-		p.logger.Warn("oidc id_token verification failed", "err", err)
-		writeProblem(w, http.StatusUnauthorized, fmt.Sprintf("invalid OIDC ID token: %v", err))
+		p.logger.Warn("oidc id_token verification failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_id_token", "invalid OIDC ID token")
 		return
 	}
 
 	username := extractOIDCUsername(claims)
 	if username == "" {
-		writeProblem(w, http.StatusUnauthorized, "OIDC ID token missing user identifier")
+		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_id_token", "OIDC ID token missing user identifier")
 		return
 	}
 	displayName := extractOIDCDisplayName(claims, username)
@@ -405,25 +533,42 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	role := p.mapGroupsToRole(groups)
 
-	user, err := p.provisionOrUpdateUser(r.Context(), username, displayName, role)
+	user, err := p.provisionOrUpdateUser(r.Context(), claims.Iss, claims.Sub, username, displayName, role)
 	if err != nil {
-		p.logger.Error("oidc user provisioning failed", "username", username, "err", err)
-		writeProblem(w, http.StatusInternalServerError, "failed to provision OIDC user")
+		if errors.Is(err, errOIDCAccountConflict) {
+			p.logger.Warn("oidc account takeover attempt blocked", "request_id", RequestIDFromContext(r.Context()), "username", username, "sub", claims.Sub)
+			writeProblemReq(w, r, http.StatusConflict, "oidc_account_conflict", "cannot link OIDC login to existing local password account")
+			return
+		}
+		p.logger.Error("oidc user provisioning failed", "request_id", RequestIDFromContext(r.Context()), "username", username, "err", err)
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to provision OIDC user")
 		return
 	}
 
-	sessionToken, exp, err := p.auth.IssueToken(user)
+	var tokenVer int64
+	if tvr, ok := p.store.(TokenVersionReader); ok {
+		if v, vErr := tvr.GetUserTokenVersion(r.Context(), user.ID); vErr == nil {
+			tokenVer = v
+		}
+	}
+	sessionToken, exp, err := p.auth.IssueTokenWithVersion(user, tokenVer)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, "failed to issue session token")
+		p.logger.Error("oidc issue session token failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "failed to issue session token")
 		return
 	}
 
-	_ = p.store.AppendAudit(r.Context(), user.Username, "OIDC_LOGIN", user.Username, mustJSON(map[string]any{
+	if auditErr := p.store.AppendAudit(r.Context(), user.Username, "OIDC_LOGIN", user.Username, mustJSON(map[string]any{
 		"provider": p.cfg.DisplayName,
 		"role":     user.Role,
 		"groups":   nonNilSlice([]string(groups)),
 		"sub":      claims.Sub,
-	}))
+	})); auditErr != nil {
+		p.logger.Warn("oidc audit log append failed", "request_id", RequestIDFromContext(r.Context()), "username", user.Username, "err", auditErr)
+	}
+
+	// Deliver session via HttpOnly cookie rather than URL fragment.
+	setSessionCookie(w, sessionToken, exp, p.cfg.AllowInsecureCookies)
 
 	if wantsJSONResponse(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -439,11 +584,18 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	redirectTarget := "/login#oidc_token=" + url.QueryEscape(sessionToken)
-	http.Redirect(w, r, redirectTarget, http.StatusFound)
+	http.Redirect(w, r, "/", http.StatusFound)
 }
 
-func (p *OIDCProvider) storeState(state string, entry oidcAuthState) {
+func (p *OIDCProvider) storeState(ctx context.Context, state string, entry oidcAuthState) error {
+	if p.stateStore != nil {
+		return p.stateStore.SaveOIDCState(ctx, state, OIDCAuthStateData{
+			CodeVerifier:  entry.codeVerifier,
+			Nonce:         entry.nonce,
+			CookieBinding: entry.cookieBinding,
+			ExpiresAt:     entry.expiresAt,
+		})
+	}
 	now := p.nowFn()
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
@@ -467,9 +619,25 @@ func (p *OIDCProvider) storeState(state string, entry oidcAuthState) {
 		}
 	}
 	p.states[state] = entry
+	return nil
 }
 
-func (p *OIDCProvider) consumeState(state string) (oidcAuthState, bool) {
+func (p *OIDCProvider) consumeState(ctx context.Context, state string) (oidcAuthState, bool, error) {
+	if p.stateStore != nil {
+		data, ok, err := p.stateStore.ConsumeOIDCState(ctx, state)
+		if err != nil || !ok {
+			return oidcAuthState{}, ok, err
+		}
+		if !p.nowFn().Before(data.ExpiresAt) {
+			return oidcAuthState{}, false, nil
+		}
+		return oidcAuthState{
+			codeVerifier:  data.CodeVerifier,
+			nonce:         data.Nonce,
+			cookieBinding: data.CookieBinding,
+			expiresAt:     data.ExpiresAt,
+		}, true, nil
+	}
 	now := p.nowFn()
 	p.stateMu.Lock()
 	defer p.stateMu.Unlock()
@@ -480,16 +648,19 @@ func (p *OIDCProvider) consumeState(state string) (oidcAuthState, bool) {
 	}
 	entry, ok := p.states[state]
 	if !ok {
-		return oidcAuthState{}, false
+		return oidcAuthState{}, false, nil
 	}
 	delete(p.states, state)
 	if !now.Before(entry.expiresAt) {
-		return oidcAuthState{}, false
+		return oidcAuthState{}, false, nil
 	}
-	return entry, true
+	return entry, true, nil
 }
 
 func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, error) {
+	if _, err := p.validateEndpointURL(p.cfg.IssuerURL, "issuer_url"); err != nil {
+		return nil, err
+	}
 	now := p.nowFn()
 	p.cacheMu.RLock()
 	if p.discovery != nil && now.Before(p.discoveryExp) {
@@ -523,6 +694,17 @@ func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, err
 	if doc.Issuer == "" || doc.AuthorizationEndpoint == "" || doc.TokenEndpoint == "" {
 		return nil, errors.New("discovery document missing required endpoints")
 	}
+	if _, err := p.validateEndpointURL(doc.AuthorizationEndpoint, "authorization_endpoint"); err != nil {
+		return nil, err
+	}
+	if _, err := p.validateEndpointURL(doc.TokenEndpoint, "token_endpoint"); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(doc.JWKSURI) != "" {
+		if _, err := p.validateEndpointURL(doc.JWKSURI, "jwks_uri"); err != nil {
+			return nil, err
+		}
+	}
 
 	p.cacheMu.Lock()
 	p.discovery = &doc
@@ -536,6 +718,9 @@ func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, err
 func (p *OIDCProvider) getJWKS(ctx context.Context, jwksURI string, forceRefresh bool) (*oidcJWKS, error) {
 	if strings.TrimSpace(jwksURI) == "" {
 		return nil, errors.New("OIDC discovery document missing jwks_uri")
+	}
+	if _, err := p.validateEndpointURL(jwksURI, "jwks_uri"); err != nil {
+		return nil, err
 	}
 	now := p.nowFn()
 	if !forceRefresh {
@@ -659,6 +844,9 @@ func (p *OIDCProvider) verifyIDToken(ctx context.Context, doc *oidcDiscoveryDoc,
 			return nil, err
 		}
 	case "HS256":
+		if !p.cfg.AllowHS256 {
+			return nil, errors.New("HS256 id_token is disabled by default (asymmetric RS256/ES256 required)")
+		}
 		if p.cfg.ClientSecret == "" {
 			return nil, errors.New("HS256 id_token requires client_secret")
 		}
@@ -757,6 +945,13 @@ func (p *OIDCProvider) validateClaims(claims *oidcIDTokenClaims, doc *oidcDiscov
 	if !audOK {
 		return fmt.Errorf("token audience %v does not contain client_id %q", claims.Aud, p.cfg.ClientID)
 	}
+	if len(claims.Aud) > 1 {
+		if strings.TrimSpace(claims.Azp) != p.cfg.ClientID {
+			return fmt.Errorf("multi-audience token azp %q does not match client_id %q", claims.Azp, p.cfg.ClientID)
+		}
+	} else if strings.TrimSpace(claims.Azp) != "" && strings.TrimSpace(claims.Azp) != p.cfg.ClientID {
+		return fmt.Errorf("token azp %q does not match client_id %q", claims.Azp, p.cfg.ClientID)
+	}
 
 	if claims.Exp <= 0 || nowUnix >= claims.Exp {
 		return errors.New("token expired")
@@ -764,8 +959,10 @@ func (p *OIDCProvider) validateClaims(claims *oidcIDTokenClaims, doc *oidcDiscov
 	if claims.Nbf > 0 && nowUnix < claims.Nbf {
 		return errors.New("token not yet valid")
 	}
-	if claims.Nonce != "" && expectedNonce != "" && claims.Nonce != expectedNonce {
-		return errors.New("token nonce mismatch")
+	if expectedNonce != "" {
+		if claims.Nonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
+			return errors.New("token nonce missing or mismatch")
+		}
 	}
 	return nil
 }
@@ -780,7 +977,34 @@ func (p *OIDCProvider) mapGroupsToRole(groups []string) string {
 	return p.cfg.DefaultRole
 }
 
-func (p *OIDCProvider) provisionOrUpdateUser(ctx context.Context, username, displayName, role string) (*store.User, error) {
+func (p *OIDCProvider) provisionOrUpdateUser(ctx context.Context, issuer, subject, username, displayName, role string) (*store.User, error) {
+	if oidcStore, ok := p.store.(OIDCUserStore); ok && issuer != "" && subject != "" {
+		existing, err := oidcStore.GetUserByOIDC(ctx, issuer, subject)
+		if err == nil && existing != nil {
+			if existing.Role != role || (displayName != "" && existing.DisplayName != displayName) {
+				return p.store.UpdateUser(ctx, existing.ID, role, displayName, "")
+			}
+			return existing, nil
+		}
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		// Ensure we never hijack a local password account sharing the same username.
+		if byName, nameErr := p.store.GetUserByUsername(ctx, username); nameErr == nil && byName != nil {
+			if byName.PasswordHash != oidcPasswordPlaceholder {
+				return nil, errOIDCAccountConflict
+			}
+		} else if nameErr != nil && !errors.Is(nameErr, store.ErrNotFound) {
+			return nil, nameErr
+		}
+		return oidcStore.CreateOIDCUser(ctx, store.User{
+			Username:     username,
+			PasswordHash: oidcPasswordPlaceholder,
+			Role:         role,
+			DisplayName:  displayName,
+		}, issuer, subject)
+	}
+
 	existing, err := p.store.GetUserByUsername(ctx, username)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
@@ -792,6 +1016,10 @@ func (p *OIDCProvider) provisionOrUpdateUser(ctx context.Context, username, disp
 			Role:         role,
 			DisplayName:  displayName,
 		})
+	}
+	// Refuse to link/overwrite an existing local password account (prevents account takeover).
+	if existing.PasswordHash != oidcPasswordPlaceholder {
+		return nil, errOIDCAccountConflict
 	}
 	if existing.Role != role || (displayName != "" && existing.DisplayName != displayName) {
 		return p.store.UpdateUser(ctx, existing.ID, role, displayName, "")

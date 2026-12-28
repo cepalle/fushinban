@@ -223,7 +223,7 @@ func (m *mockOIDCIdP) signJWT(alg string, claims map[string]any, tamper bool) (s
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-func startLoginAndExtractAuthParams(t *testing.T, provider *OIDCProvider) (state, challenge, nonce string) {
+func startLoginAndExtractAuthParams(t *testing.T, provider *OIDCProvider) (state, challenge, nonce string, stateCookie *http.Cookie) {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/login", nil)
@@ -246,7 +246,16 @@ func startLoginAndExtractAuthParams(t *testing.T, provider *OIDCProvider) (state
 	if state == "" || challenge == "" {
 		t.Fatalf("expected non-empty state and PKCE code_challenge, got state=%q challenge=%q", state, challenge)
 	}
-	return state, challenge, nonce
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == OIDCStateCookieName {
+			stateCookie = c
+			break
+		}
+	}
+	if stateCookie == nil || stateCookie.Value == "" || !stateCookie.HttpOnly || stateCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly SameSite=Lax %s cookie, got %+v", OIDCStateCookieName, stateCookie)
+	}
+	return state, challenge, nonce, stateCookie
 }
 
 func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
@@ -256,14 +265,16 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	auth := NewAuthManager("shinken-jwt-secret", time.Hour)
 
 	provider := NewOIDCProvider(OIDCConfig{
-		IssuerURL:      idp.server.URL,
-		ClientID:       "shinken-web",
-		ClientSecret:   "oidc-test-secret",
-		RedirectURL:    "https://shinken.local/api/v1/auth/oidc/callback",
-		AdminGroups:    []string{"sre-admins"},
-		OperatorGroups: []string{"sre-operators"},
-		DefaultRole:    "viewer",
-		DisplayName:    "Corp Keycloak",
+		IssuerURL:         idp.server.URL,
+		ClientID:          "shinken-web",
+		ClientSecret:      "oidc-test-secret",
+		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		AdminGroups:       []string{"sre-admins"},
+		OperatorGroups:    []string{"sre-operators"},
+		DefaultRole:       "viewer",
+		DisplayName:       "Corp Keycloak",
+		AllowInsecureHTTP: true,
+		HTTPClient:        idp.server.Client(),
 	}, st, auth, nil)
 
 	// 1. Config endpoint reports enabled provider metadata.
@@ -284,8 +295,8 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 		t.Fatalf("unexpected HandleConfig payload: %+v", cfgResp)
 	}
 
-	// 2. Full RS256 login -> PKCE -> JWKS verify -> auto-provision admin -> redirect with #oidc_token=<jwt>.
-	state, challenge, nonce := startLoginAndExtractAuthParams(t, provider)
+	// 2. Full RS256 login -> PKCE -> JWKS verify -> auto-provision admin -> HttpOnly cookie + redirect to /.
+	state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, provider)
 	idp.registerCode("auth-code-admin", challenge)
 	idp.mu.Lock()
 	idp.signAlg = "RS256"
@@ -306,19 +317,26 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 
 	cbRec := httptest.NewRecorder()
 	cbReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=auth-code-admin&state="+url.QueryEscape(state), nil)
+	cbReq.AddCookie(stateCookie)
 	provider.HandleCallback(cbRec, cbReq)
 	if cbRec.Code != http.StatusFound {
 		t.Fatalf("expected 302 redirect on callback, got %d: %s", cbRec.Code, cbRec.Body.String())
 	}
 	loc := cbRec.Header().Get("Location")
-	const prefix = "/login#oidc_token="
-	if !strings.HasPrefix(loc, prefix) {
-		t.Fatalf("expected redirect to %s..., got %q", prefix, loc)
+	if loc != "/" {
+		t.Fatalf("expected redirect to /, got %q (must not leak token in URL)", loc)
 	}
-	tokenStr, err := url.QueryUnescape(strings.TrimPrefix(loc, prefix))
-	if err != nil {
-		t.Fatalf("unescape token: %v", err)
+	var sessionCookie *http.Cookie
+	for _, c := range cbRec.Result().Cookies() {
+		if c.Name == SessionCookieName {
+			sessionCookie = c
+			break
+		}
 	}
+	if sessionCookie == nil || sessionCookie.Value == "" || !sessionCookie.HttpOnly || !sessionCookie.Secure || sessionCookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("expected HttpOnly Secure SameSite=Lax %s cookie, got %+v", SessionCookieName, sessionCookie)
+	}
+	tokenStr := sessionCookie.Value
 
 	// Verify issued Shinken-Go session JWT has admin role & correct user claims.
 	claims, err := auth.VerifyToken(tokenStr)
@@ -357,19 +375,21 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	// 3. Replaying the same state must be rejected.
 	replayRec := httptest.NewRecorder()
 	replayReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=auth-code-admin&state="+url.QueryEscape(state), nil)
+	replayReq.AddCookie(stateCookie)
 	provider.HandleCallback(replayRec, replayReq)
 	if replayRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on replayed state, got %d", replayRec.Code)
 	}
 
 	// 4. Subsequent login with updated groups (operator) & Accept: application/json updates user role cleanly.
-	state2, challenge2, nonce2 := startLoginAndExtractAuthParams(t, provider)
+	state2, challenge2, nonce2, stateCookie2 := startLoginAndExtractAuthParams(t, provider)
 	idp.registerCode("auth-code-op", challenge2)
 	idp.mu.Lock()
 	idp.nextClaims = map[string]any{
 		"iss":                idp.server.URL,
 		"sub":                "user-sub-001",
 		"aud":                []string{"shinken-web", "extra-aud"},
+		"azp":                "shinken-web",
 		"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
 		"nonce":              nonce2,
 		"preferred_username": "alice.sre",
@@ -381,6 +401,7 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	jsonRec := httptest.NewRecorder()
 	jsonReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=auth-code-op&state="+url.QueryEscape(state2), nil)
 	jsonReq.Header.Set("Accept", "application/json")
+	jsonReq.AddCookie(stateCookie2)
 	provider.HandleCallback(jsonRec, jsonReq)
 	if jsonRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 JSON callback response, got %d: %s", jsonRec.Code, jsonRec.Body.String())
@@ -415,11 +436,14 @@ func TestOIDC_ES256AndHS256Verification(t *testing.T) {
 	auth := NewAuthManager("shinken-jwt-secret", time.Hour)
 
 	provider := NewOIDCProvider(OIDCConfig{
-		IssuerURL:    idp.server.URL,
-		ClientID:     "shinken-web",
-		ClientSecret: "hs256-shared-secret",
-		RedirectURL:  "https://shinken.local/api/v1/auth/oidc/callback",
-		DefaultRole:  "viewer",
+		IssuerURL:         idp.server.URL,
+		ClientID:          "shinken-web",
+		ClientSecret:      "hs256-shared-secret",
+		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		DefaultRole:       "viewer",
+		AllowHS256:        true, // explicit opt-in tested here; default HS256 rejection tested separately
+		AllowInsecureHTTP: true,
+		HTTPClient:        idp.server.Client(),
 	}, st, auth, nil)
 
 	for _, tc := range []struct {
@@ -431,7 +455,7 @@ func TestOIDC_ES256AndHS256Verification(t *testing.T) {
 		{name: "HS256", alg: "HS256", username: "hmac.viewer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			state, challenge, nonce := startLoginAndExtractAuthParams(t, provider)
+			state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, provider)
 			code := "code-" + tc.alg
 			idp.registerCode(code, challenge)
 			idp.mu.Lock()
@@ -451,6 +475,7 @@ func TestOIDC_ES256AndHS256Verification(t *testing.T) {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code="+code+"&state="+url.QueryEscape(state), nil)
 			req.Header.Set("Accept", "application/json")
+			req.AddCookie(stateCookie)
 			provider.HandleCallback(rec, req)
 			if rec.Code != http.StatusOK {
 				t.Fatalf("%s callback failed: %d %s", tc.alg, rec.Code, rec.Body.String())
@@ -502,11 +527,13 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 	}
 
 	provider := NewOIDCProvider(OIDCConfig{
-		IssuerURL:    idp.server.URL,
-		ClientID:     "shinken-web",
-		ClientSecret: "oidc-test-secret",
-		RedirectURL:  "https://shinken.local/api/v1/auth/oidc/callback",
-		AdminGroups:  []string{"sre-admins"},
+		IssuerURL:         idp.server.URL,
+		ClientID:          "shinken-web",
+		ClientSecret:      "oidc-test-secret",
+		RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+		AdminGroups:       []string{"sre-admins"},
+		AllowInsecureHTTP: true,
+		HTTPClient:        idp.server.Client(),
 	}, st, auth, nil)
 	if provider.Config().ClientID != "shinken-web" {
 		t.Fatalf("unexpected provider.Config(): %+v", provider.Config())
@@ -522,6 +549,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 	// 1. Invalid state rejected with 400.
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=abc&state=does-not-exist", nil)
+	req.AddCookie(&http.Cookie{Name: OIDCStateCookieName, Value: "dummy"})
 	provider.HandleCallback(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid state, got %d", rec.Code)
@@ -529,7 +557,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 	// 2. Expired token rejected with 401.
 	t.Run("expired_token", func(t *testing.T) {
-		state, challenge, nonce := startLoginAndExtractAuthParams(t, provider)
+		state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, provider)
 		idp.registerCode("code-expired", challenge)
 		idp.mu.Lock()
 		idp.signAlg = "RS256"
@@ -545,6 +573,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=code-expired&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
 		provider.HandleCallback(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for expired id_token, got %d: %s", rec.Code, rec.Body.String())
@@ -553,7 +582,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 	// 3. Bad RS256 signature rejected with 401.
 	t.Run("bad_rs256_signature", func(t *testing.T) {
-		state, challenge, nonce := startLoginAndExtractAuthParams(t, provider)
+		state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, provider)
 		idp.registerCode("code-badsig", challenge)
 		idp.mu.Lock()
 		idp.signAlg = "RS256"
@@ -569,6 +598,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=code-badsig&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
 		provider.HandleCallback(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for bad RS256 signature, got %d: %s", rec.Code, rec.Body.String())
@@ -577,7 +607,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 	// 4. Bad ES256 signature rejected with 401.
 	t.Run("bad_es256_signature", func(t *testing.T) {
-		state, challenge, nonce := startLoginAndExtractAuthParams(t, provider)
+		state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, provider)
 		idp.registerCode("code-bades256", challenge)
 		idp.mu.Lock()
 		idp.signAlg = "ES256"
@@ -593,6 +623,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=code-bades256&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
 		provider.HandleCallback(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for bad ES256 signature, got %d: %s", rec.Code, rec.Body.String())
@@ -601,7 +632,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 	// 5. alg=none rejected with 401.
 	t.Run("alg_none_rejected", func(t *testing.T) {
-		state, challenge, nonce := startLoginAndExtractAuthParams(t, provider)
+		state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, provider)
 		idp.registerCode("code-none", challenge)
 		idp.mu.Lock()
 		idp.signAlg = "none"
@@ -617,6 +648,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=code-none&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
 		provider.HandleCallback(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for alg=none, got %d: %s", rec.Code, rec.Body.String())
@@ -625,7 +657,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 	// 6. Wrong audience rejected with 401.
 	t.Run("wrong_audience", func(t *testing.T) {
-		state, challenge, nonce := startLoginAndExtractAuthParams(t, provider)
+		state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, provider)
 		idp.registerCode("code-badaud", challenge)
 		idp.mu.Lock()
 		idp.signAlg = "RS256"
@@ -641,6 +673,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=code-badaud&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
 		provider.HandleCallback(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for wrong audience, got %d: %s", rec.Code, rec.Body.String())
@@ -649,7 +682,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 	// 7. Wrong issuer rejected with 401.
 	t.Run("wrong_issuer", func(t *testing.T) {
-		state, challenge, nonce := startLoginAndExtractAuthParams(t, provider)
+		state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, provider)
 		idp.registerCode("code-badiss", challenge)
 		idp.mu.Lock()
 		idp.signAlg = "RS256"
@@ -665,6 +698,7 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=code-badiss&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
 		provider.HandleCallback(rec, req)
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 for wrong issuer, got %d: %s", rec.Code, rec.Body.String())
@@ -675,12 +709,13 @@ func TestOIDC_RejectionsAndDisabledProvider(t *testing.T) {
 	t.Run("expired_state", func(t *testing.T) {
 		now := time.Now().UTC()
 		provider.nowFn = func() time.Time { return now }
-		state, _, _ := startLoginAndExtractAuthParams(t, provider)
+		state, _, _, stateCookie := startLoginAndExtractAuthParams(t, provider)
 		provider.nowFn = func() time.Time { return now.Add(11 * time.Minute) }
 		t.Cleanup(func() { provider.nowFn = func() time.Time { return time.Now().UTC() } })
 
 		rec := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=any&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
 		provider.HandleCallback(rec, req)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for expired state, got %d: %s", rec.Code, rec.Body.String())

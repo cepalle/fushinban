@@ -187,6 +187,7 @@ type CheckRequest struct {
 	HostName    string        `json:"host_name"`
 	ServiceDesc string        `json:"service_desc,omitempty"`
 	CommandLine string        `json:"command_line"`
+	CommandArgs []string      `json:"command_args,omitempty"`
 	Timeout     time.Duration `json:"timeout"`
 	ScheduledAt time.Time     `json:"scheduled_at"`
 	Realm       string        `json:"realm"`
@@ -215,42 +216,58 @@ type CheckResult struct {
 // NotificationRequest is leased by a Reactionner from a Scheduler.
 // Kind is "notification" (default/empty) or "event_handler".
 type NotificationRequest struct {
-	ID               string        `json:"id"`
-	Kind             string        `json:"kind,omitempty"` // "notification" | "event_handler"
-	ObjectType       ObjectType    `json:"object_type"`
-	HostName         string        `json:"host_name"`
-	ServiceDesc      string        `json:"service_desc,omitempty"`
-	NotificationType string        `json:"notification_type"` // PROBLEM, RECOVERY, ACKNOWLEDGEMENT, FLAPPING_START, FLAPPING_STOP, DOWNTIME_START, DOWNTIME_END, EVENT_HANDLER
-	State            string        `json:"state"`
-	Output           string        `json:"output"`
-	ContactName      string        `json:"contact_name"`
-	ContactEmail     string        `json:"contact_email,omitempty"`
-	CommandName      string        `json:"command_name"`
-	CommandLine      string        `json:"command_line"`
-	Comment          string        `json:"comment,omitempty"`
-	Author           string        `json:"author,omitempty"`
-	Timeout          time.Duration `json:"timeout"`
-	CreatedAt        time.Time     `json:"created_at"`
-	Realm            string        `json:"realm"`
-	Scheduler        string        `json:"scheduler"`
+	ID               string           `json:"id"`
+	Kind             NotificationKind `json:"kind,omitempty"` // "notification" | "event_handler"
+	ObjectType       ObjectType       `json:"object_type"`
+	HostName         string           `json:"host_name"`
+	ServiceDesc      string           `json:"service_desc,omitempty"`
+	NotificationType NotificationType `json:"notification_type"` // PROBLEM, RECOVERY, ACKNOWLEDGEMENT, FLAPPING_START, FLAPPING_STOP, DOWNTIME_START, DOWNTIME_END, EVENT_HANDLER
+	State            string           `json:"state"`
+	Output           string           `json:"output"`
+	ContactName      string           `json:"contact_name"`
+	ContactEmail     string           `json:"contact_email,omitempty"`
+	CommandName      string           `json:"command_name"`
+	CommandLine      string           `json:"command_line"`
+	CommandArgs      []string         `json:"command_args,omitempty"`
+	Comment          string           `json:"comment,omitempty"`
+	Author           string           `json:"author,omitempty"`
+	Timeout          time.Duration    `json:"timeout"`
+	CreatedAt        time.Time        `json:"created_at"`
+	Realm            string           `json:"realm"`
+	Scheduler        string           `json:"scheduler"`
 }
 
 // NotificationResult captures delivery outcome from a Reactionner.
 type NotificationResult struct {
-	RequestID        string     `json:"request_id"`
-	Kind             string     `json:"kind,omitempty"` // "notification" | "event_handler"
-	ObjectType       ObjectType `json:"object_type"`
-	HostName         string     `json:"host_name"`
-	ServiceDesc      string     `json:"service_desc,omitempty"`
-	NotificationType string     `json:"notification_type"`
-	State            string     `json:"state"`
-	ContactName      string     `json:"contact_name"`
-	CommandName      string     `json:"command_name"`
-	Output           string     `json:"output"`
-	Success          bool       `json:"success"`
-	SentAt           time.Time  `json:"sent_at"`
-	ReactionnerName  string     `json:"reactionner_name,omitempty"`
-	Error            string     `json:"error,omitempty"`
+	RequestID        string           `json:"request_id"`
+	Kind             NotificationKind `json:"kind,omitempty"` // "notification" | "event_handler"
+	ObjectType       ObjectType       `json:"object_type"`
+	HostName         string           `json:"host_name"`
+	ServiceDesc      string           `json:"service_desc,omitempty"`
+	NotificationType NotificationType `json:"notification_type"`
+	State            string           `json:"state"`
+	ContactName      string           `json:"contact_name"`
+	CommandName      string           `json:"command_name"`
+	Output           string           `json:"output"`
+	Success          bool             `json:"success"`
+	SentAt           time.Time        `json:"sent_at"`
+	ReactionnerName  string           `json:"reactionner_name,omitempty"`
+	Error            string           `json:"error,omitempty"`
+}
+
+// NotificationLogEntry records a dispatched alert.
+type NotificationLogEntry struct {
+	ID               int64            `json:"id"`
+	ObjectType       ObjectType       `json:"object_type"`
+	HostName         string           `json:"host_name"`
+	ServiceDesc      string           `json:"service_desc,omitempty"`
+	NotificationType NotificationType `json:"notification_type"`
+	State            string           `json:"state"`
+	ContactName      string           `json:"contact_name"`
+	CommandName      string           `json:"command_name"`
+	Output           string           `json:"output"`
+	Success          bool             `json:"success"`
+	OccurredAt       time.Time        `json:"occurred_at"`
 }
 
 // ContactDowntime silences notifications for a specific contact during a window.

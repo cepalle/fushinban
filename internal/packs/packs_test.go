@@ -3,6 +3,7 @@
 package packs
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/domain"
 )
 
 func TestListAndGet(t *testing.T) {
@@ -297,5 +299,91 @@ func installPackIntoDir(t *testing.T, dir, filename, content string) {
 	updated := strings.TrimRight(string(mainBytes), "\r\n") + "\ncfg_file=" + filename + "\n"
 	if err := os.WriteFile(mainPath, []byte(updated), 0o600); err != nil {
 		t.Fatalf("WriteFile shinken.cfg: %v", err)
+	}
+}
+
+func TestRegistry_ComposableLoadDirAndInstall(t *testing.T) {
+	reg, err := NewEmbeddedRegistry()
+	if err != nil {
+		t.Fatalf("NewEmbeddedRegistry: %v", err)
+	}
+	if len(reg.List()) != 6 {
+		t.Fatalf("expected 6 embedded packs, got %d", len(reg.List()))
+	}
+
+	// Load custom pack directory on top of embedded registry.
+	customRoot := t.TempDir()
+	customPackDir := filepath.Join(customRoot, "custom-app")
+	if err := os.MkdirAll(customPackDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customPackDir, "pack.json"), []byte(`{
+		"name": "custom-app",
+		"version": "1.2.3",
+		"description": "Custom application pack",
+		"category": "Application",
+		"tags": ["custom", "app"]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(customPackDir, "commands.cfg"), []byte(`
+define command {
+	command_name pack_custom_app_check
+	command_line builtin://check_dummy 0 OK
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reg.LoadDir(customRoot); err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+	if len(reg.List()) != 7 {
+		t.Fatalf("expected 7 packs after LoadDir, got %d", len(reg.List()))
+	}
+	got, ok := reg.Get("custom-app")
+	if !ok || got.Version != "1.2.3" {
+		t.Fatalf("unexpected custom-app manifest: ok=%v got=%+v", ok, got)
+	}
+
+	// Install custom pack into destination directory.
+	destDir := filepath.Join(t.TempDir(), "packs")
+	writtenPath, err := reg.Install("custom-app", destDir)
+	if err != nil {
+		t.Fatalf("Registry.Install: %v", err)
+	}
+	if filepath.Base(writtenPath) != "pack-custom-app.cfg" {
+		t.Fatalf("unexpected installed path: %s", writtenPath)
+	}
+	data, err := os.ReadFile(writtenPath)
+	if err != nil || !strings.Contains(string(data), "pack_custom_app_check") {
+		t.Fatalf("installed pack missing content: err=%v content=%q", err, string(data))
+	}
+
+	// Package-level Install wrapper works for embedded packs.
+	embPath, err := Install("linux", destDir)
+	if err != nil {
+		t.Fatalf("Install(linux): %v", err)
+	}
+	if filepath.Base(embPath) != "pack-linux.cfg" {
+		t.Fatalf("unexpected embedded install path: %s", embPath)
+	}
+
+	// Unknown pack returns ErrNotFound.
+	if _, err := reg.Install("does-not-exist", destDir); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown pack, got %v", err)
+	}
+
+	// Invalid pack name with path traversal in pack.json must be rejected by LoadDir.
+	badRoot := t.TempDir()
+	badDir := filepath.Join(badRoot, "evil")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "pack.json"), []byte(`{"name":"../escape","version":"1.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewRegistry().LoadDir(badRoot); err == nil {
+		t.Fatal("expected LoadDir to reject traversal pack name")
 	}
 }

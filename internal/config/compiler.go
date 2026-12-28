@@ -110,8 +110,18 @@ func Compile(raw *RawConfig) (*CompiledConfig, ValidationResult, error) {
 	warns = append(warns, objWarns...)
 	warns = append(warns, valWarns...)
 
-	hash := computeConfigHash(cfg)
+	hash, hashErr := computeConfigHash(cfg)
+	if hashErr != nil {
+		errs = append(errs, ValidationIssue{
+			Severity: "error",
+			Object:   "compiler",
+			Message:  fmt.Sprintf("failed to compute config hash: %v", hashErr),
+		})
+	}
 	cfg.Hash = hash
+
+	sortValidationIssues(errs)
+	sortValidationIssues(warns)
 
 	res := ValidationResult{
 		Valid:    len(errs) == 0,
@@ -124,6 +134,24 @@ func Compile(raw *RawConfig) (*CompiledConfig, ValidationResult, error) {
 		return cfg, res, fmt.Errorf("configuration validation failed with %d error(s): %s", len(errs), errs[0].Message)
 	}
 	return cfg, res, nil
+}
+
+func sortValidationIssues(issues []ValidationIssue) {
+	if len(issues) < 2 {
+		return
+	}
+	slices.SortFunc(issues, func(a, b ValidationIssue) int {
+		if c := cmp.Compare(a.File, b.File); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Line, b.Line); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Object, b.Object); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Message, b.Message)
+	})
 }
 
 // BuildDispatchPlan partitions hosts and services across active schedulers per realm
@@ -149,46 +177,36 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	}
 	sort.Slice(allSchedulers, func(i, j int) bool { return allSchedulers[i].Name < allSchedulers[j].Name })
 
-	// Initialize shared metadata slices once.
-	commands := sortedCommands(c.Commands)
-	contacts := sortedContacts(c.Contacts)
-	cgroups := sortedContactGroups(c.ContactGrp)
-	hgroups := sortedHostGroups(c.HostGrp)
-	sgroups := sortedServiceGroups(c.ServiceGrp)
-	tperiods := sortedTimePeriods(c.TimePeriod)
-	checkMods := sortedCheckMods(c.CheckMods)
-	resultMods := sortedResultMods(c.ResultMods)
-	biMods := sortedBIMods(c.BIMods)
-	macroMods := sortedMacroMods(c.MacroMods)
-	notifWays := sortedNotificationWays(c.NotificationWays)
-	triggers := sortedTriggers(c.Triggers)
-	discRules := append([]domain.DiscoveryRule(nil), c.DiscoveryRules...)
+	// Prepare canonical shared metadata template once; clone deeply per scheduler
+	// so no two schedulers (or CompiledConfig) share mutable backing slices or maps.
+	baseMeta := domain.RealmConfigSlice{
+		ConfigHash:        c.Hash,
+		Commands:          sortedMapValues(c.Commands),
+		Contacts:          sortedMapValues(c.Contacts),
+		ContactGroups:     sortedMapValues(c.ContactGrp),
+		HostGroups:        sortedMapValues(c.HostGrp),
+		ServiceGroups:     sortedMapValues(c.ServiceGrp),
+		TimePeriods:       sortedMapValues(c.TimePeriod),
+		CheckModulations:  sortedMapValues(c.CheckMods),
+		ResultModulations: sortedMapValues(c.ResultMods),
+		BIModulations:     sortedMapValues(c.BIMods),
+		MacroModulations:  sortedMapValues(c.MacroMods),
+		NotificationWays:  sortedMapValues(c.NotificationWays),
+		Triggers:          sortedMapValues(c.Triggers),
+		DiscoveryRules:    c.DiscoveryRules,
+		UserMacros:        c.UserMacros,
+	}
 
 	planPtrs := make(map[string]*domain.RealmConfigSlice, len(allSchedulers))
 	estHostsPerSched := (len(c.Hosts) / len(allSchedulers)) + 1
 	estSvcsPerSched := (len(c.Services) / len(allSchedulers)) + 1
 	for _, s := range allSchedulers {
-		planPtrs[s.Name] = &domain.RealmConfigSlice{
-			Realm:             s.Realm,
-			SchedulerName:     s.Name,
-			ConfigHash:        c.Hash,
-			Hosts:             make([]domain.Host, 0, estHostsPerSched),
-			Services:          make([]domain.Service, 0, estSvcsPerSched),
-			Commands:          commands,
-			Contacts:          contacts,
-			ContactGroups:     cgroups,
-			HostGroups:        hgroups,
-			ServiceGroups:     sgroups,
-			TimePeriods:       tperiods,
-			CheckModulations:  checkMods,
-			ResultModulations: resultMods,
-			BIModulations:     biMods,
-			MacroModulations:  macroMods,
-			NotificationWays:  notifWays,
-			Triggers:          triggers,
-			DiscoveryRules:    discRules,
-			UserMacros:        copyMap(c.UserMacros),
-		}
+		sl := baseMeta.Clone()
+		sl.Realm = s.Realm
+		sl.SchedulerName = s.Name
+		sl.Hosts = make([]domain.Host, 0, estHostsPerSched)
+		sl.Services = make([]domain.Service, 0, estSvcsPerSched)
+		planPtrs[s.Name] = &sl
 	}
 
 	// Precompute realm -> scheduler pool in O(R * M) with deterministic parent realm order.
@@ -248,7 +266,7 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 		owner := pool[idx].Name
 		hostOwner[name] = owner
 		sl := planPtrs[owner]
-		sl.Hosts = append(sl.Hosts, h)
+		sl.Hosts = append(sl.Hosts, h.Clone())
 	}
 
 	svcKeys := make([]domain.ServiceKey, 0, len(c.Services))
@@ -265,38 +283,39 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 			owner = fallbackOwner
 		}
 		sl := planPtrs[owner]
-		sl.Services = append(sl.Services, svc)
+		sl.Services = append(sl.Services, svc.Clone())
 	}
 
-	// Route dependencies and escalations in a single O(D + E) pass using hostOwner.
+	// Route dependencies and escalations in a single O(D + E) pass using hostOwner,
+	// cloning each record so schedulers never share mutable criteria/contact slices.
 	for _, hd := range c.HostDeps {
 		o1 := hostOwner[hd.HostName]
 		o2 := hostOwner[hd.DependentHostName]
 		if o1 != "" {
-			planPtrs[o1].HostDependencies = append(planPtrs[o1].HostDependencies, hd)
+			planPtrs[o1].HostDependencies = append(planPtrs[o1].HostDependencies, hd.Clone())
 		}
 		if o2 != "" && o2 != o1 {
-			planPtrs[o2].HostDependencies = append(planPtrs[o2].HostDependencies, hd)
+			planPtrs[o2].HostDependencies = append(planPtrs[o2].HostDependencies, hd.Clone())
 		}
 	}
 	for _, sd := range c.ServiceDeps {
 		o1 := hostOwner[sd.HostName]
 		o2 := hostOwner[sd.DependentHostName]
 		if o1 != "" {
-			planPtrs[o1].ServiceDependencies = append(planPtrs[o1].ServiceDependencies, sd)
+			planPtrs[o1].ServiceDependencies = append(planPtrs[o1].ServiceDependencies, sd.Clone())
 		}
 		if o2 != "" && o2 != o1 {
-			planPtrs[o2].ServiceDependencies = append(planPtrs[o2].ServiceDependencies, sd)
+			planPtrs[o2].ServiceDependencies = append(planPtrs[o2].ServiceDependencies, sd.Clone())
 		}
 	}
 	for _, he := range c.HostEscs {
 		if o := hostOwner[he.HostName]; o != "" {
-			planPtrs[o].HostEscalations = append(planPtrs[o].HostEscalations, he)
+			planPtrs[o].HostEscalations = append(planPtrs[o].HostEscalations, he.Clone())
 		}
 	}
 	for _, se := range c.ServiceEscs {
 		if o := hostOwner[se.HostName]; o != "" {
-			planPtrs[o].ServiceEscalations = append(planPtrs[o].ServiceEscalations, se)
+			planPtrs[o].ServiceEscalations = append(planPtrs[o].ServiceEscalations, se.Clone())
 		}
 	}
 
@@ -314,22 +333,41 @@ func compareServiceKeys(a, b domain.ServiceKey) int {
 	return cmp.Compare(a.Description, b.Description)
 }
 
-// computeConfigHash streams canonical config objects directly into SHA-256
-// using a fixed 32 KiB buffer (O(1) memory instead of a ~500 MB json.Marshal blob).
-func computeConfigHash(c *CompiledConfig) string {
+// computeConfigHash streams ALL canonical config collections directly into SHA-256
+// using a fixed 32 KiB buffer (O(1) memory) and propagates any encoding/flush error.
+func computeConfigHash(c *CompiledConfig) (string, error) {
 	h := sha256.New()
 	bw := bufio.NewWriterSize(h, 32*1024)
 	enc := json.NewEncoder(bw)
 	enc.SetEscapeHTML(false)
+
+	writeTag := func(tag string) error {
+		_, err := bw.WriteString(tag)
+		return err
+	}
+	encodeVal := func(v any) error {
+		return enc.Encode(v)
+	}
+
+	if err := writeTag("D\n"); err != nil {
+		return "", err
+	}
+	if err := encodeVal(c.DefaultRealm); err != nil {
+		return "", err
+	}
 
 	hNames := make([]string, 0, len(c.Hosts))
 	for k := range c.Hosts {
 		hNames = append(hNames, k)
 	}
 	sort.Strings(hNames)
-	_, _ = bw.WriteString("H\n")
+	if err := writeTag("H\n"); err != nil {
+		return "", err
+	}
 	for _, k := range hNames {
-		_ = enc.Encode(c.Hosts[k])
+		if err := encodeVal(c.Hosts[k]); err != nil {
+			return "", err
+		}
 	}
 
 	sKeys := make([]domain.ServiceKey, 0, len(c.Services))
@@ -337,189 +375,150 @@ func computeConfigHash(c *CompiledConfig) string {
 		sKeys = append(sKeys, k)
 	}
 	slices.SortFunc(sKeys, compareServiceKeys)
-	_, _ = bw.WriteString("S\n")
+	if err := writeTag("S\n"); err != nil {
+		return "", err
+	}
 	for _, k := range sKeys {
-		_ = enc.Encode(c.Services[k])
+		if err := encodeVal(c.Services[k]); err != nil {
+			return "", err
+		}
 	}
 
-	rNames := make([]string, 0, len(c.Realms))
-	for k := range c.Realms {
-		rNames = append(rNames, k)
+	if err := writeTag("R\n"); err != nil {
+		return "", err
 	}
-	sort.Strings(rNames)
-	_, _ = bw.WriteString("R\n")
-	for _, k := range rNames {
-		_ = enc.Encode(c.Realms[k])
+	if err := encodeVal(sortedMapValues(c.Realms)); err != nil {
+		return "", err
 	}
 
-	_, _ = bw.WriteString("M\n")
-	_ = enc.Encode(sortedCommands(c.Commands))
-	_ = enc.Encode(sortedContacts(c.Contacts))
-	_ = enc.Encode(sortedNotificationWays(c.NotificationWays))
-	_ = enc.Encode(sortedTimePeriods(c.TimePeriod))
-	_ = enc.Encode(sortedCheckMods(c.CheckMods))
-	_ = enc.Encode(sortedResultMods(c.ResultMods))
-	_ = enc.Encode(sortedBIMods(c.BIMods))
-	_ = enc.Encode(sortedMacroMods(c.MacroMods))
-	_ = enc.Encode(sortedTriggers(c.Triggers))
-	_ = enc.Encode(c.DiscoveryRules)
-	_ = enc.Encode(c.UserMacros)
+	hostDeps := append([]domain.HostDependency(nil), c.HostDeps...)
+	slices.SortFunc(hostDeps, func(a, b domain.HostDependency) int {
+		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.DependentHostName, b.DependentHostName); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.DependencyPeriod, b.DependencyPeriod)
+	})
 
-	_ = bw.Flush()
+	svcDeps := append([]domain.ServiceDependency(nil), c.ServiceDeps...)
+	slices.SortFunc(svcDeps, func(a, b domain.ServiceDependency) int {
+		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.ServiceDescription, b.ServiceDescription); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.DependentHostName, b.DependentHostName); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.DependentServiceDescription, b.DependentServiceDescription); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.DependencyPeriod, b.DependencyPeriod)
+	})
+
+	hostEscs := append([]domain.HostEscalation(nil), c.HostEscs...)
+	slices.SortFunc(hostEscs, func(a, b domain.HostEscalation) int {
+		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.FirstNotification, b.FirstNotification); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.LastNotification, b.LastNotification); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.EscalationPeriod, b.EscalationPeriod)
+	})
+
+	svcEscs := append([]domain.ServiceEscalation(nil), c.ServiceEscs...)
+	slices.SortFunc(svcEscs, func(a, b domain.ServiceEscalation) int {
+		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.ServiceDescription, b.ServiceDescription); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.FirstNotification, b.FirstNotification); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.LastNotification, b.LastNotification); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.EscalationPeriod, b.EscalationPeriod)
+	})
+
+	satellites := append([]domain.SatelliteConfig(nil), c.Satellites...)
+	slices.SortFunc(satellites, func(a, b domain.SatelliteConfig) int {
+		if x := cmp.Compare(string(a.Role), string(b.Role)); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.Name, b.Name); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.Realm, b.Realm); x != 0 {
+			return x
+		}
+		if x := cmp.Compare(a.Address, b.Address); x != 0 {
+			return x
+		}
+		return cmp.Compare(a.Port, b.Port)
+	})
+
+	discRules := append([]domain.DiscoveryRule(nil), c.DiscoveryRules...)
+	slices.SortFunc(discRules, func(a, b domain.DiscoveryRule) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
+
+	if err := writeTag("M\n"); err != nil {
+		return "", err
+	}
+	sections := []any{
+		sortedMapValues(c.Commands),
+		sortedMapValues(c.Contacts),
+		sortedMapValues(c.NotificationWays),
+		sortedMapValues(c.ContactGrp),
+		sortedMapValues(c.HostGrp),
+		sortedMapValues(c.ServiceGrp),
+		sortedMapValues(c.TimePeriod),
+		hostDeps,
+		svcDeps,
+		hostEscs,
+		svcEscs,
+		satellites,
+		sortedMapValues(c.CheckMods),
+		sortedMapValues(c.ResultMods),
+		sortedMapValues(c.BIMods),
+		sortedMapValues(c.MacroMods),
+		sortedMapValues(c.Triggers),
+		discRules,
+		c.UserMacros,
+	}
+	for _, sec := range sections {
+		if err := encodeVal(sec); err != nil {
+			return "", err
+		}
+	}
+
+	if err := bw.Flush(); err != nil {
+		return "", err
+	}
 	sum := h.Sum(nil)
-	return hex.EncodeToString(sum)[:16]
+	return hex.EncodeToString(sum)[:16], nil
 }
 
-func sortedCommands(m map[string]domain.Command) []domain.Command {
+func sortedMapValues[T any](m map[string]T) []T {
+	if len(m) == 0 {
+		return nil
+	}
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	out := make([]domain.Command, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedContacts(m map[string]domain.Contact) []domain.Contact {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.Contact, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedContactGroups(m map[string]domain.ContactGroup) []domain.ContactGroup {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.ContactGroup, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedHostGroups(m map[string]domain.HostGroup) []domain.HostGroup {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.HostGroup, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedServiceGroups(m map[string]domain.ServiceGroup) []domain.ServiceGroup {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.ServiceGroup, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedTimePeriods(m map[string]domain.TimePeriod) []domain.TimePeriod {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.TimePeriod, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedCheckMods(m map[string]domain.CheckModulation) []domain.CheckModulation {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.CheckModulation, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedResultMods(m map[string]domain.ResultModulation) []domain.ResultModulation {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.ResultModulation, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedBIMods(m map[string]domain.BusinessImpactModulation) []domain.BusinessImpactModulation {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.BusinessImpactModulation, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedMacroMods(m map[string]domain.MacroModulation) []domain.MacroModulation {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.MacroModulation, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedNotificationWays(m map[string]domain.NotificationWay) []domain.NotificationWay {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.NotificationWay, len(keys))
-	for i, k := range keys {
-		out[i] = m[k]
-	}
-	return out
-}
-
-func sortedTriggers(m map[string]domain.Trigger) []domain.Trigger {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]domain.Trigger, len(keys))
+	out := make([]T, len(keys))
 	for i, k := range keys {
 		out[i] = m[k]
 	}

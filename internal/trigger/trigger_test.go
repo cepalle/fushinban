@@ -3,6 +3,7 @@
 package trigger
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -253,6 +254,79 @@ func TestEvaluate_HostStateDerivation(t *testing.T) {
 	}
 	if out.Output != "[CORE] PING CRITICAL - 100% packet loss" {
 		t.Fatalf("unexpected output: %q", out.Output)
+	}
+
+	// Host exit code 2 must map to DOWN (matching FSM), NOT UNREACHABLE.
+	inCode2 := EvalInput{
+		ObjectType: domain.ObjectHost,
+		HostName:   "core-router-eu",
+		ExitCode:   2,
+		Output:     "PING CRITICAL - host unreachable",
+	}
+	triggersCode2 := []domain.Trigger{
+		{
+			Name:      "host-code2-down",
+			Condition: `state == DOWN && exit_code == 2`,
+			Action:    ActionSetOutput,
+			Value:     "[DOWN-2] $OUTPUT$",
+			Enabled:   true,
+		},
+		{
+			Name:      "host-code2-not-unreachable",
+			Condition: `state == UNREACHABLE`,
+			Action:    ActionSetOutput,
+			Value:     "WRONG",
+			Enabled:   true,
+		},
+	}
+	out2 := Evaluate(triggersCode2, inCode2)
+	if len(out2.MatchedTriggers) != 1 || out2.MatchedTriggers[0] != "host-code2-down" {
+		t.Fatalf("expected host exit code 2 to map to DOWN, matched=%v output=%q", out2.MatchedTriggers, out2.Output)
+	}
+}
+
+func TestTriggerCache_BoundedLRUAndCompiledParity(t *testing.T) {
+	// Ensure inserting more than maxTriggerCacheSize unique triggers stays strictly bounded.
+	in := EvalInput{
+		ObjectType: domain.ObjectService,
+		HostName:   "web-01",
+		ExitCode:   2,
+		Output:     "CRIT",
+	}
+	for i := range maxTriggerCacheSize + 100 {
+		tr := domain.Trigger{
+			Name:      fmt.Sprintf("t-%d", i),
+			Condition: fmt.Sprintf(`host == "web-01" && exit_code == 2 && output != "never-%d"`, i),
+			Action:    ActionSetOutput,
+			Value:     fmt.Sprintf("matched-%d", i),
+			Enabled:   true,
+		}
+		out := Evaluate([]domain.Trigger{tr}, in)
+		if len(out.MatchedTriggers) != 1 {
+			t.Fatalf("expected match for %s", tr.Name)
+		}
+	}
+	if got := defaultTriggerCache.len(); got > maxTriggerCacheSize {
+		t.Fatalf("trigger LRU cache exceeded bound: got %d, max %d", got, maxTriggerCacheSize)
+	}
+
+	// Verify Compile + EvaluateCompiled produces identical output to Evaluate.
+	tr := domain.Trigger{
+		Name:      "parity-test",
+		Condition: `state == CRITICAL && host == "web-01"`,
+		Action:    ActionSetExitCode,
+		Value:     "1",
+		Enabled:   true,
+	}
+	ct, err := Compile(tr)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	outDirect := Evaluate([]domain.Trigger{tr}, in)
+	outCompiled := EvaluateCompiled([]*CompiledTrigger{ct}, in)
+	if outDirect.ExitCode != outCompiled.ExitCode || outDirect.Output != outCompiled.Output ||
+		len(outDirect.MatchedTriggers) != len(outCompiled.MatchedTriggers) {
+		t.Fatalf("Evaluate vs EvaluateCompiled mismatch: direct=%+v compiled=%+v", outDirect, outCompiled)
 	}
 }
 

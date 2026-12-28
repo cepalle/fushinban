@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
 FROM golang:1.26-alpine AS builder
+ARG VERSION=dev
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/shinken ./cmd/shinken
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/shinken ./cmd/shinken
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata && adduser -D -H -s /sbin/nologin shinken
+RUN apk add --no-cache ca-certificates tzdata && adduser -D -H -u 1000 -s /sbin/nologin shinken
 WORKDIR /app
 COPY --from=builder /out/shinken /app/shinken
 COPY --chown=shinken:shinken configs /app/configs

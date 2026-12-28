@@ -3,32 +3,76 @@
 package plugins
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/clock"
+	"github.com/cepalle/shinken-go/internal/netguard"
 )
 
 const (
-	icmpMaxCount       = 10
-	icmpDefaultCount   = 3
-	icmpTypeEchoReqV4  = 8
-	icmpTypeEchoRepV4  = 0
-	icmpTypeEchoReqV6  = 128
-	icmpTypeEchoRepV6  = 129
-	icmpFallbackPort80 = 80
-	icmpFallbackPort43 = 443
+	icmpMaxCount           = 10
+	icmpDefaultCount       = 3
+	icmpTypeEchoReqV4      = 8
+	icmpTypeEchoRepV4      = 0
+	icmpTypeEchoReqV6      = 128
+	icmpTypeEchoRepV6      = 129
+	icmpFallbackPort80     = 80
+	icmpFallbackPort443    = 443
+	icmpMaxFallbackTimeout = 1 * time.Second
+	icmpMaxReadPackets     = 64
 )
 
-var icmpSeqSeed atomic.Uint32
+var (
+	icmpSeedOnce   sync.Once
+	icmpProcessID  uint16
+	icmpProbeSeq   atomic.Uint32
+	icmpProbeToken atomic.Uint64
+)
+
+func initICMPSeed() {
+	icmpSeedOnce.Do(func() {
+		var b [10]byte
+		_, _ = rand.Read(b[:])
+		icmpProcessID = uint16(os.Getpid()) ^ binary.BigEndian.Uint16(b[0:2])
+		if icmpProcessID == 0 {
+			icmpProcessID = 1
+		}
+		icmpProbeToken.Store(binary.BigEndian.Uint64(b[2:10]))
+	})
+}
+
+// nextICMPIdentity reserves a unique (id, baseSeq, token) tuple for a single
+// check_icmp invocation so concurrent workers never collide on raw ICMP replies.
+func nextICMPIdentity(count int) (id uint16, baseSeq uint16, token uint64) {
+	initICMPSeed()
+	step := icmpProbeSeq.Add(uint32(count + 1))
+	// Mix process-unique seed with high bits of atomic counter so IDs don't overlap.
+	id = icmpProcessID ^ uint16(step&0xffff)
+	if id == 0 {
+		id = 1
+	}
+	baseSeq = uint16((step >> 1) & 0x7fff)
+	if baseSeq == 0 {
+		baseSeq = 1
+	}
+	token = icmpProbeToken.Add(1)
+	return id, baseSeq, token
+}
 
 type icmpThreshold struct {
 	rtaMs float64
@@ -52,13 +96,13 @@ func parseICMPThreshold(raw string) (icmpThreshold, error) {
 	return icmpThreshold{rtaMs: rta, plPct: pl}, nil
 }
 
-func checkICMP(ctx context.Context, args []string) (int, string) {
+func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_icmp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "target hostname or IP")
 	count := fs.Int("n", icmpDefaultCount, "number of probes (1..10)")
-	port := fs.Int("p", 0, "TCP port for connect RTT probe (0 = try ICMP then TCP fallback)")
-	tcpFallback := fs.Bool("tcp-fallback", true, "fall back to TCP port 80/443 connect probe if raw ICMP requires privileges")
+	port := fs.Int("p", 0, "TCP port for connect RTT probe (0 = raw ICMP)")
+	tcpFallback := fs.Bool("tcp-fallback", false, "explicitly fall back to bounded parallel TCP 80/443 connect probe if raw ICMP requires privileges")
 	warnRaw := fs.String("w", "200,20%", "warning threshold <rta_ms>,<pl%>")
 	critRaw := fs.String("c", "500,60%", "critical threshold <rta_ms>,<pl%>")
 	probeTimeoutSec := fs.Float64("t", 2.0, "per-probe timeout in seconds")
@@ -94,6 +138,9 @@ func checkICMP(ctx context.Context, args []string) (int, string) {
 		perProbe = 2 * time.Second
 	}
 
+	dialer := env.dialerOrDefault()
+	clk := env.clockOrReal()
+
 	var (
 		received int
 		totalMs  float64
@@ -102,23 +149,33 @@ func checkICMP(ctx context.Context, args []string) (int, string) {
 
 	if *port > 0 {
 		mode = fmt.Sprintf("tcp:%d", *port)
-		received, totalMs = probeTCPConnect(ctx, target, *port, *count, perProbe)
+		received, totalMs = probeTCPConnect(ctx, dialer, clk, target, *port, *count, perProbe)
 	} else {
-		ip, resolveErr := resolveTargetIP(ctx, target)
+		ip, resolveErr := resolveTargetIP(ctx, dialer, target)
 		if resolveErr != nil {
 			return 2, fmt.Sprintf("ICMP CRITICAL - %s resolve failed: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
 				target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
 		}
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			if polErr := dialer.Policy.ValidateIP(addr.Unmap()); polErr != nil {
+				return 2, fmt.Sprintf("ICMP CRITICAL - %s blocked: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
+					target, polErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
+			}
+		}
 
-		icmpRecv, icmpTotalMs, icmpErr := probeRawICMP(ctx, ip, *count, perProbe)
+		icmpRecv, icmpTotalMs, icmpErr := probeRawICMP(ctx, clk, ip, *count, perProbe)
 		if icmpErr == nil {
 			mode = "icmp"
 			received = icmpRecv
 			totalMs = icmpTotalMs
 		} else if *tcpFallback {
-			fallbackPort := selectFallbackTCPPort(ctx, ip.String(), perProbe)
+			fallbackPort, ok := selectFallbackTCPPort(ctx, dialer, ip.String(), perProbe)
+			if !ok {
+				return 2, fmt.Sprintf("ICMP CRITICAL - %s (tcp-fallback:80/443 unreachable): rta 0.000ms, lost 100%% (0/%d) | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
+					target, *count, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
+			}
 			mode = fmt.Sprintf("tcp-fallback:%d", fallbackPort)
-			received, totalMs = probeTCPConnect(ctx, ip.String(), fallbackPort, *count, perProbe)
+			received, totalMs = probeTCPConnect(ctx, dialer, clk, ip.String(), fallbackPort, *count, perProbe)
 		} else {
 			return 3, fmt.Sprintf("ICMP UNKNOWN - raw ICMP unavailable (%v); pass -p <port> or enable --tcp-fallback", icmpErr)
 		}
@@ -144,11 +201,15 @@ func checkICMP(ctx context.Context, args []string) (int, string) {
 		target, mode, rtaMs, plPct, received, *count, perf)
 }
 
-func resolveTargetIP(ctx context.Context, host string) (net.IP, error) {
+func resolveTargetIP(ctx context.Context, dialer *netguard.SafeDialer, host string) (net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
 		return ip, nil
 	}
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	resolver := net.DefaultResolver
+	if dialer != nil && dialer.Resolver != nil {
+		resolver = dialer.Resolver
+	}
+	addrs, err := resolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -163,42 +224,73 @@ func resolveTargetIP(ctx context.Context, host string) (net.IP, error) {
 	return addrs[0].IP, nil
 }
 
-func selectFallbackTCPPort(ctx context.Context, host string, timeout time.Duration) int {
-	for _, p := range []int{icmpFallbackPort80, icmpFallbackPort43} {
-		probeCtx, cancel := context.WithTimeout(ctx, timeout)
-		d := &net.Dialer{}
-		conn, err := d.DialContext(probeCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(p)))
-		cancel()
-		if err == nil {
-			_ = conn.Close()
-			return p
+// selectFallbackTCPPort probes TCP 80 and 443 concurrently with a strict bounded
+// timeout so fallback port discovery never burns sequential multi-second delays.
+func selectFallbackTCPPort(ctx context.Context, dialer *netguard.SafeDialer, host string, perProbe time.Duration) (int, bool) {
+	probeBudget := perProbe
+	if probeBudget > icmpMaxFallbackTimeout {
+		probeBudget = icmpMaxFallbackTimeout
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl) / 2; rem > 0 && rem < probeBudget {
+			probeBudget = rem
 		}
 	}
-	return icmpFallbackPort80
+	probeCtx, cancel := context.WithTimeout(ctx, probeBudget)
+	defer cancel()
+
+	ports := [2]int{icmpFallbackPort80, icmpFallbackPort443}
+	winner := make(chan int, len(ports))
+	var wg sync.WaitGroup
+	for _, p := range ports {
+		port := p
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := dialer.DialContext(probeCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+			if err == nil {
+				_ = conn.Close()
+				select {
+				case winner <- port:
+					cancel()
+				default:
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	select {
+	case p := <-winner:
+		return p, true
+	default:
+		return 0, false
+	}
 }
 
-func probeTCPConnect(ctx context.Context, host string, port, count int, perProbe time.Duration) (received int, totalMs float64) {
+func probeTCPConnect(ctx context.Context, dialer *netguard.SafeDialer, clk clock.Clock, host string, port, count int, perProbe time.Duration) (received int, totalMs float64) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	dialer := &net.Dialer{}
 	for i := 0; i < count; i++ {
 		if ctx.Err() != nil {
 			break
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, perProbe)
-		start := time.Now()
+		start := clk.Now()
 		conn, err := dialer.DialContext(probeCtx, "tcp", addr)
-		elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+		elapsed := clk.Now().Sub(start)
 		cancel()
 		if err == nil {
 			_ = conn.Close()
+			if elapsed < 0 {
+				elapsed = 0
+			}
 			received++
-			totalMs += elapsedMs
+			totalMs += float64(elapsed.Microseconds()) / 1000.0
 		}
 	}
 	return received, totalMs
 }
 
-func probeRawICMP(ctx context.Context, ip net.IP, count int, perProbe time.Duration) (received int, totalMs float64, openErr error) {
+func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, perProbe time.Duration) (received int, totalMs float64, openErr error) {
 	isV4 := ip.To4() != nil
 	network := "ip4:icmp"
 	reqType := byte(icmpTypeEchoReqV4)
@@ -214,29 +306,33 @@ func probeRawICMP(ctx context.Context, ip net.IP, count int, perProbe time.Durat
 	if err != nil {
 		return 0, 0, err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
-	id := uint16((os.Getpid() + int(icmpSeqSeed.Add(1))) & 0xffff)
-	payload := []byte("shinken-go-icmp-probe")
+	id, baseSeq, token := nextICMPIdentity(count)
+	var payload [24]byte
+	copy(payload[0:16], "shinken-go-icmp:")
+	binary.BigEndian.PutUint64(payload[16:24], token)
+
 	readBuf := make([]byte, 1500)
 
-	for seq := uint16(1); seq <= uint16(count); seq++ {
+	for i := 0; i < count; i++ {
 		if ctx.Err() != nil {
 			break
 		}
-		pkt := buildICMPEchoPacket(reqType, id, seq, payload)
+		seq := baseSeq + uint16(i)
+		pkt := buildICMPEchoPacket(reqType, id, seq, payload[:])
 		deadline := time.Now().Add(perProbe)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 			deadline = ctxDeadline
 		}
 		_ = conn.SetDeadline(deadline)
 
-		start := time.Now()
+		start := clk.Now()
 		if _, err := conn.Write(pkt); err != nil {
 			continue
 		}
 
-		for {
+		for readCount := 0; readCount < icmpMaxReadPackets; readCount++ {
 			n, err := conn.Read(readBuf)
 			if err != nil {
 				break
@@ -258,9 +354,16 @@ func probeRawICMP(ctx context.Context, ip net.IP, count int, perProbe time.Durat
 			gotID := binary.BigEndian.Uint16(msg[4:6])
 			gotSeq := binary.BigEndian.Uint16(msg[6:8])
 			if gotID == id && gotSeq == seq {
-				elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+				// If reply carries our full payload, also match the unique probe token.
+				if len(msg) >= 8+len(payload) && !bytes.Equal(msg[8:8+len(payload)], payload[:]) {
+					continue
+				}
+				elapsed := clk.Now().Sub(start)
+				if elapsed < 0 {
+					elapsed = 0
+				}
 				received++
-				totalMs += elapsedMs
+				totalMs += float64(elapsed.Microseconds()) / 1000.0
 				break
 			}
 		}

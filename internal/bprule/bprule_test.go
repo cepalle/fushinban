@@ -3,6 +3,9 @@
 package bprule
 
 import (
+	"fmt"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -103,4 +106,45 @@ func TestParse_Errors(t *testing.T) {
 			t.Fatalf("expected error for %q", expr)
 		}
 	}
+}
+
+func TestEvaluate_MatchesCompiledAndCapsExplanationParts(t *testing.T) {
+	hosts := make(map[string]domain.HostState, 25)
+	for i := range 25 {
+		name := fmt.Sprintf("node-%02d", i)
+		hosts[name] = domain.HostUp
+	}
+	hosts["node-20"] = domain.HostDown
+
+	// Deterministic Hosts() ordering via sorted fake lookup wrapper.
+	lookup := sortedFakeLookup{fakeLookup: fakeLookup{hosts: hosts}}
+	ast, err := Parse("node-*")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	direct := Evaluate(ast, lookup)
+	compiled := Compile(ast, lookup)
+	fromCompiled := compiled.Evaluate(lookup)
+	stateOnly := compiled.EvalState(lookup)
+
+	if direct.State != domain.ServiceCritical || fromCompiled.State != domain.ServiceCritical || stateOnly != domain.ServiceCritical {
+		t.Fatalf("state mismatch: direct=%s compiled=%s stateOnly=%s", direct.State, fromCompiled.State, stateOnly)
+	}
+	if direct.Explanation != fromCompiled.Explanation {
+		t.Fatalf("explanation drift between Evaluate and CompiledRule.Evaluate:\n direct:   %s\n compiled: %s", direct.Explanation, fromCompiled.Explanation)
+	}
+	if !strings.Contains(direct.Explanation, "+9 more") {
+		t.Fatalf("expected bounded maxExplParts (+9 more) in explanation, got %q", direct.Explanation)
+	}
+	if len(direct.Dependencies) != 25 {
+		t.Fatalf("expected 25 dependencies, got %d", len(direct.Dependencies))
+	}
+}
+
+type sortedFakeLookup struct{ fakeLookup }
+
+func (s sortedFakeLookup) Hosts() []string {
+	h := s.fakeLookup.Hosts()
+	sort.Strings(h)
+	return h
 }

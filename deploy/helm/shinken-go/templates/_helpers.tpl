@@ -84,6 +84,46 @@ Inter-daemon RPC URL scheme (http or https when mTLS is enabled).
 {{- end }}
 
 {{/*
+Comma-separated primary (+ spare when enabled) Arbiter RPC URLs.
+*/}}
+{{- define "shinken-go.arbiterURLs" -}}
+{{- $fullname := include "shinken-go.fullname" . -}}
+{{- $scheme := include "shinken-go.rpcScheme" . -}}
+{{- $primary := printf "%s://%s-arbiter:%v" $scheme $fullname .Values.arbiter.primary.port -}}
+{{- if .Values.arbiter.spare.enabled -}}
+{{- printf "%s,%s://%s-arbiter-spare:%v" $primary $scheme $fullname .Values.arbiter.spare.port -}}
+{{- else -}}
+{{- $primary -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+PostgreSQL connection environment variables (supports bundled PG, externalSecretRef, or externalUrl).
+*/}}
+{{- define "shinken-go.databaseEnv" -}}
+{{- $fullname := include "shinken-go.fullname" . -}}
+{{- $secretName := include "shinken-go.secretName" . -}}
+{{- if .Values.postgresql.enabled }}
+- name: POSTGRES_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: postgres-password
+- name: SHINKEN_DATABASE_URL
+  value: {{ printf "postgres://%s:$(POSTGRES_PASSWORD)@%s-postgres:%v/%s?sslmode=%s" .Values.postgresql.auth.username $fullname .Values.postgresql.port .Values.postgresql.auth.database .Values.postgresql.sslMode | quote }}
+{{- else if and .Values.postgresql.externalSecretRef .Values.postgresql.externalSecretRef.name }}
+- name: SHINKEN_DATABASE_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ .Values.postgresql.externalSecretRef.name | quote }}
+      key: {{ default "database-url" .Values.postgresql.externalSecretRef.key | quote }}
+{{- else if .Values.postgresql.externalUrl }}
+- name: SHINKEN_DATABASE_URL
+  value: {{ .Values.postgresql.externalUrl | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
 Common inter-daemon RPC auth & TLS environment variables.
 */}}
 {{- define "shinken-go.rpcEnv" -}}
@@ -123,4 +163,89 @@ Optional RPC mTLS volume.
     secretName: {{ .Values.rpcTLS.secretName | quote }}
     defaultMode: 0400
 {{- end }}
+{{- end }}
+
+{{/*
+Graceful preStop sleep hook for zero-downtime rolling termination.
+*/}}
+{{- define "shinken-go.preStopLifecycle" -}}
+{{- $sleep := int (default 0 .Values.lifecycle.preStopSleepSeconds) -}}
+{{- if gt $sleep 0 -}}
+lifecycle:
+  preStop:
+    exec:
+      command:
+        - /bin/sh
+        - -c
+        - {{ printf "sleep %d" $sleep | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+Pod anti-affinity block (expects dict "root" . "matchKey" "<label-key>" "matchValue" "<label-val>").
+*/}}
+{{- define "shinken-go.podAntiAffinity" -}}
+{{- $mode := default "soft" .root.Values.affinity.podAntiAffinity -}}
+{{- if eq $mode "hard" }}
+affinity:
+  podAntiAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      - topologyKey: kubernetes.io/hostname
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: {{ include "shinken-go.name" .root }}
+            app.kubernetes.io/instance: {{ .root.Release.Name }}
+            {{ .matchKey }}: {{ .matchValue }}
+{{- else if eq $mode "soft" }}
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "shinken-go.name" .root }}
+              app.kubernetes.io/instance: {{ .root.Release.Name }}
+              {{ .matchKey }}: {{ .matchValue }}
+{{- end }}
+{{- end }}
+
+{{/*
+Detect whether any active secret is still using a change-me-* placeholder or is empty.
+Returns comma-separated list of offending value paths (empty string when all secrets are overridden).
+*/}}
+{{- define "shinken-go.insecureSecretsList" -}}
+{{- if not .Values.security.existingSecret -}}
+{{- $bad := list -}}
+{{- if or (not .Values.security.rpcToken) (hasPrefix "change-me-" .Values.security.rpcToken) -}}
+  {{- $bad = append $bad "security.rpcToken" -}}
+{{- end -}}
+{{- if or (not .Values.security.jwtSecret) (hasPrefix "change-me-" .Values.security.jwtSecret) -}}
+  {{- $bad = append $bad "security.jwtSecret" -}}
+{{- end -}}
+{{- if or (not .Values.security.adminPassword) (hasPrefix "change-me-" .Values.security.adminPassword) -}}
+  {{- $bad = append $bad "security.adminPassword" -}}
+{{- end -}}
+{{- if and .Values.postgresql.enabled (or (not .Values.postgresql.auth.password) (hasPrefix "change-me-" .Values.postgresql.auth.password)) -}}
+  {{- $bad = append $bad "postgresql.auth.password" -}}
+{{- end -}}
+{{- if and .Values.receiver.nsca.enabled (gt (int .Values.receiver.nsca.encryption) 0) (or (not .Values.receiver.nsca.password) (hasPrefix "change-me-" .Values.receiver.nsca.password)) -}}
+  {{- $bad = append $bad "receiver.nsca.password" -}}
+{{- end -}}
+{{- if and .Values.oidc.enabled (or (not .Values.oidc.clientSecret) (hasPrefix "change-me-" .Values.oidc.clientSecret)) -}}
+  {{- $bad = append $bad "oidc.clientSecret" -}}
+{{- end -}}
+{{- join ", " $bad -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Fail rendering when security.strictSecrets is true and insecure default credentials remain.
+*/}}
+{{- define "shinken-go.validateSecrets" -}}
+{{- $bad := include "shinken-go.insecureSecretsList" . -}}
+{{- if and .Values.security.strictSecrets $bad -}}
+{{- fail (printf "Refusing to render with insecure/placeholder secrets (%s). Provide strong credentials via values or set security.existingSecret." $bad) -}}
+{{- end -}}
 {{- end }}

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/cepalle/shinken-go/internal/macro"
 )
 
 // MigrateOptions controls automatic legacy Shinken 2.x / Nagios 3/4 conversion.
@@ -762,7 +764,16 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 		}, nil
 	}
 
-	tokens := splitShellTokensSimple(trimmed)
+	tokens, err := macro.SplitCommandLine(trimmed)
+	if err != nil {
+		return trimmed, nil, &MigrationItem{
+			Severity: "warning",
+			Category: "plugin",
+			Object:   objLabel,
+			Before:   trimmed,
+			Message:  fmt.Sprintf("Could not tokenize legacy command line (%v); preserved unchanged.", err),
+		}
+	}
 	if len(tokens) == 0 {
 		return trimmed, nil, nil
 	}
@@ -781,7 +792,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 	case "check_http":
 		// If legacy check_http uses -C <days> (certificate expiry), convert to builtin://check_tls!
 		if certArgs, isCert := convertCheckHTTPToTLS(args); isCert {
-			after := "builtin://check_tls " + strings.Join(certArgs, " ")
+			after := strings.TrimSpace("builtin://check_tls " + formatCommandArgs(certArgs))
 			return after, &MigrationItem{
 				Severity: "converted", Category: "plugin", Object: objLabel,
 				Before: trimmed, After: after,
@@ -800,7 +811,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-S": {takeArg: false}, "--ssl": {rename: "-S", takeArg: false},
 			"-k": {takeArg: false},
 		}, map[string]bool{"-t": true, "--timeout": true, "-f": true, "--onredirect": true})
-		after := strings.TrimSpace("builtin://check_http " + strings.Join(clean, " "))
+		after := strings.TrimSpace("builtin://check_http " + formatCommandArgs(clean))
 		return after, &MigrationItem{
 			Severity: "converted", Category: "plugin", Object: objLabel,
 			Before: trimmed, After: after,
@@ -814,7 +825,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
 			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
 		}, map[string]bool{"-t": true, "--timeout": true})
-		after := strings.TrimSpace("builtin://check_tcp " + strings.Join(clean, " "))
+		after := strings.TrimSpace("builtin://check_tcp " + formatCommandArgs(clean))
 		return after, &MigrationItem{
 			Severity: "converted", Category: "plugin", Object: objLabel,
 			Before: trimmed, After: after,
@@ -826,7 +837,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
 			"-a": {takeArg: true}, "--expected-address": {rename: "-a", takeArg: true},
 		}, map[string]bool{"-t": true, "--timeout": true, "-s": true, "--server": true})
-		after := strings.TrimSpace("builtin://check_dns " + strings.Join(clean, " "))
+		after := strings.TrimSpace("builtin://check_dns " + formatCommandArgs(clean))
 		return after, &MigrationItem{
 			Severity: "converted", Category: "plugin", Object: objLabel,
 			Before: trimmed, After: after,
@@ -849,7 +860,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			specs["-p"] = flagSpec{takeArg: true}
 		}
 		clean := filterPluginFlags(args, specs, map[string]bool{"-4": false, "-6": false})
-		after := strings.TrimSpace("builtin://check_icmp " + strings.Join(clean, " "))
+		after := strings.TrimSpace("builtin://check_icmp " + formatCommandArgs(clean))
 		return after, &MigrationItem{
 			Severity: "converted", Category: "plugin", Object: objLabel,
 			Before: trimmed, After: after,
@@ -867,7 +878,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-s": {takeArg: true}, "--string": {rename: "-s", takeArg: true},
 			"-l": {takeArg: true}, "--label": {rename: "-l", takeArg: true},
 		}, map[string]bool{"-P": true, "--protocol": true, "-v": true, "-t": true, "--timeout": true})
-		after := strings.TrimSpace("builtin://check_snmp " + strings.Join(clean, " "))
+		after := strings.TrimSpace("builtin://check_snmp " + formatCommandArgs(clean))
 		return after, &MigrationItem{
 			Severity: "converted", Category: "plugin", Object: objLabel,
 			Before: trimmed, After: after,
@@ -884,7 +895,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-S": {takeArg: false},
 			"-k": {takeArg: false},
 		}, map[string]bool{"-t": true, "--timeout": true, "-2": false, "-3": false})
-		after := strings.TrimSpace("builtin://check_nrpe " + strings.Join(clean, " "))
+		after := strings.TrimSpace("builtin://check_nrpe " + formatCommandArgs(clean))
 		return after, &MigrationItem{
 			Severity: "converted", Category: "plugin", Object: objLabel,
 			Before: trimmed, After: after,
@@ -898,7 +909,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
 			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
 		}, map[string]bool{"-t": true, "--timeout": true})
-		after := strings.TrimSpace("builtin://check_tls " + strings.Join(clean, " "))
+		after := strings.TrimSpace("builtin://check_tls " + formatCommandArgs(clean))
 		return after, &MigrationItem{
 			Severity: "converted", Category: "plugin", Object: objLabel,
 			Before: trimmed, After: after,
@@ -906,7 +917,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 		}, nil
 
 	case "check_dummy":
-		after := strings.TrimSpace("builtin://check_dummy " + strings.Join(args, " "))
+		after := strings.TrimSpace("builtin://check_dummy " + formatCommandArgs(args))
 		return after, &MigrationItem{
 			Severity: "converted", Category: "plugin", Object: objLabel,
 			Before: trimmed, After: after,
@@ -1026,37 +1037,20 @@ func filterPluginFlags(args []string, allowed map[string]flagSpec, dropWithArg m
 	return out
 }
 
-func splitShellTokensSimple(s string) []string {
-	var tokens []string
-	var cur strings.Builder
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		if quote != 0 {
-			if ch == quote {
-				quote = 0
-				cur.WriteByte(ch)
-			} else {
-				cur.WriteByte(ch)
-			}
-			continue
-		}
-		if ch == '\'' || ch == '"' {
-			quote = ch
-			cur.WriteByte(ch)
-			continue
-		}
-		if ch == ' ' || ch == '\t' {
-			if cur.Len() > 0 {
-				tokens = append(tokens, cur.String())
-				cur.Reset()
-			}
-			continue
-		}
-		cur.WriteByte(ch)
+// formatCommandArgs joins argv tokens back into a command_line string, quoting
+// only tokens that contain whitespace or quotes so macro.SplitCommandLine round-trips cleanly.
+func formatCommandArgs(args []string) string {
+	if len(args) == 0 {
+		return ""
 	}
-	if cur.Len() > 0 {
-		tokens = append(tokens, cur.String())
+	parts := make([]string, len(args))
+	for i, a := range args {
+		if a == "" || strings.ContainsAny(a, " \t\r\n\"'") {
+			escaped := strings.ReplaceAll(a, `"`, `\"`)
+			parts[i] = `"` + escaped + `"`
+		} else {
+			parts[i] = a
+		}
 	}
-	return tokens
+	return strings.Join(parts, " ")
 }

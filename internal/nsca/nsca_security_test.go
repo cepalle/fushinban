@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package nsca
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/clock"
+)
+
+func generateTestCertPair(t *testing.T) (serverTLS, clientTLS *tls.Config) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:     []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+
+	serverTLS = &tls.Config{
+		Certificates: []tls.Certificate{{
+			Certificate: [][]byte{der},
+			PrivateKey:  priv,
+		}},
+	}
+	clientTLS = &tls.Config{
+		RootCAs:    pool,
+		ServerName: "127.0.0.1",
+	}
+	return serverTLS, clientTLS
+}
+
+func TestNSCA_TLSWrappedServerAndClient(t *testing.T) {
+	serverTLS, clientTLS := generateTestCertPair(t)
+	received := make(chan Packet, 4)
+
+	srv := NewServer(Options{
+		Password:    "tls-nsca-secret",
+		Encryption:  EncryptXOR,
+		ConnTimeout: 2 * time.Second,
+		TLSConfig:   serverTLS,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OnCheck: func(_ context.Context, pkt Packet) error {
+			received <- pkt
+			return nil
+		},
+	})
+	addr, _ := startTestServer(t, srv)
+
+	if !srv.Stats().TLSEnabled {
+		t.Fatal("expected Stats().TLSEnabled == true")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Valid TLS 1.2+ client succeeds.
+	want := Packet{
+		HostName:     "tls-host-01",
+		ServiceDesc:  "Disk",
+		ReturnCode:   0,
+		PluginOutput: "OK - TLS passive check",
+	}
+	if err := SendWithTLS(ctx, addr, "tls-nsca-secret", EncryptXOR, clientTLS, want); err != nil {
+		t.Fatalf("SendWithTLS failed: %v", err)
+	}
+	select {
+	case got := <-received:
+		if got.HostName != want.HostName || got.PluginOutput != want.PluginOutput {
+			t.Fatalf("unexpected TLS packet: %+v", got)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for TLS packet")
+	}
+
+	// 2. Non-TLS plaintext client sending garbage fails TLS handshake and increments TLSErrors.
+	rawConn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial raw: %v", err)
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = rawConn.Write([]byte("NOT-TLS-CLIENT-HELLO\r\n"))
+	_, _ = io.ReadAll(rawConn)
+	_ = rawConn.Close()
+
+	// 3. Deprecated TLS 1.0 client is rejected (server enforces MinVersion TLS 1.2).
+	oldTLS := clientTLS.Clone()
+	oldTLS.MaxVersion = tls.VersionTLS10
+	oldTLS.MinVersion = tls.VersionTLS10
+	if err := SendWithTLS(ctx, addr, "tls-nsca-secret", EncryptXOR, oldTLS, Packet{HostName: "old-tls"}); err == nil {
+		t.Fatal("expected TLS 1.0 client to be rejected by server enforcing TLS 1.2")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.Stats().TLSErrors < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	st := srv.Stats()
+	if st.Accepted != 1 || st.TLSErrors < 2 || st.Rejected < 2 {
+		t.Fatalf("unexpected TLS stats: %+v", st)
+	}
+}
+
+func TestNSCA_MultiPacketPerPacketIVDerivation_AndStaticIVReuseRejected(t *testing.T) {
+	// Verify derivePacketIV preserves packet 0 compatibility and produces distinct IVs for subsequent packets.
+	baseIV := bytes.Repeat([]byte{0x12, 0x34, 0x56, 0x78}, IVSize/4)
+	iv0 := derivePacketIV(baseIV, 0)
+	iv1 := derivePacketIV(baseIV, 1)
+	iv2 := derivePacketIV(baseIV, 2)
+	if !bytes.Equal(iv0[:], baseIV) {
+		t.Fatal("packet 0 IV must match baseIV for legacy single-packet compatibility")
+	}
+	if iv1 == iv0 || iv2 == iv0 || iv1 == iv2 {
+		t.Fatal("derived per-packet IVs must be unique across packet indices")
+	}
+
+	const password = "batch-xor-password"
+	received := make(chan Packet, 10)
+	srv := NewServer(Options{
+		Password:   password,
+		Encryption: EncryptXOR,
+		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OnCheck: func(_ context.Context, pkt Packet) error {
+			received <- pkt
+			return nil
+		},
+	})
+	addr, _ := startTestServer(t, srv)
+
+	// 1. SendBatch transmits 5 distinct packets on a single connection with derived per-packet IVs.
+	batch := []Packet{
+		{HostName: "batch-1", ServiceDesc: "CPU", ReturnCode: 0, PluginOutput: "OK 1"},
+		{HostName: "batch-2", ServiceDesc: "MEM", ReturnCode: 1, PluginOutput: "WARN 2"},
+		{HostName: "batch-3", ServiceDesc: "DISK", ReturnCode: 2, PluginOutput: "CRIT 3"},
+		{HostName: "batch-4", ServiceDesc: "NET", ReturnCode: 0, PluginOutput: "OK 4"},
+		{HostName: "batch-5", ServiceDesc: "APP", ReturnCode: 3, PluginOutput: "UNK 5"},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := SendBatch(ctx, addr, password, EncryptXOR, batch); err != nil {
+		t.Fatalf("SendBatch failed: %v", err)
+	}
+	for i := range batch {
+		select {
+		case got := <-received:
+			if got.HostName != batch[i].HostName || got.PluginOutput != batch[i].PluginOutput {
+				t.Fatalf("batch[%d] mismatch: got=%+v want=%+v", i, got, batch[i])
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for batch packet %d", i)
+		}
+	}
+
+	// 2. Raw client reusing static baseIV for packet #2 on the same connection must have packet #2 rejected.
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	var initPkt [InitPacketSize]byte
+	if _, err := io.ReadFull(conn, initPkt[:]); err != nil {
+		t.Fatalf("read init: %v", err)
+	}
+	serverTS := time.Unix(int64(binary.BigEndian.Uint32(initPkt[IVSize:InitPacketSize])), 0).UTC()
+	raw1, _ := MarshalDataPacket(Packet{HostName: "static-1", ServiceDesc: "S1", ReturnCode: 0, PluginOutput: "first", Timestamp: serverTS})
+	raw2, _ := MarshalDataPacket(Packet{HostName: "static-2", ServiceDesc: "S2", ReturnCode: 0, PluginOutput: "second-reused-iv", Timestamp: serverTS})
+	xorCrypt(raw1[:], initPkt[:IVSize], password)
+	xorCrypt(raw2[:], initPkt[:IVSize], password) // intentionally reuses static IV!
+
+	if _, err := conn.Write(raw1[:]); err != nil {
+		t.Fatalf("write raw1: %v", err)
+	}
+	if _, err := conn.Write(raw2[:]); err != nil {
+		t.Fatalf("write raw2: %v", err)
+	}
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.CloseWrite()
+	}
+	_, _ = io.ReadAll(conn)
+
+	select {
+	case got := <-received:
+		if got.HostName != "static-1" {
+			t.Fatalf("expected static-1 accepted, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected first packet static-1 to be accepted")
+	}
+
+	select {
+	case extra := <-received:
+		t.Fatalf("expected packet #2 reusing static IV to be rejected, but got %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	st := srv.Stats()
+	if st.Accepted != 6 || st.BadCRC != 1 || st.Rejected != 1 {
+		t.Fatalf("expected 6 accepted / 1 bad_crc / 1 rejected, got %+v", st)
+	}
+}
+
+func TestNSCA_ReplayCache_RejectsDuplicateWithinWindowAndBoundsMemory(t *testing.T) {
+	baseTime := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	fakeClk := clock.NewFake(baseTime)
+
+	received := make(chan Packet, 10)
+	srv := NewServer(Options{
+		Password:        "replay-cache-secret",
+		Encryption:      EncryptXOR,
+		MaxPacketAge:    30 * time.Second,
+		ReplayCacheSize: 3,
+		Clock:           fakeClk,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		OnCheck: func(_ context.Context, pkt Packet) error {
+			received <- pkt
+			return nil
+		},
+	})
+	addr, _ := startTestServer(t, srv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dupPkt := Packet{
+		HostName:     "db-01",
+		ServiceDesc:  "Replication",
+		ReturnCode:   0,
+		PluginOutput: "OK - lag 0ms",
+		Timestamp:    baseTime,
+	}
+
+	// First submission succeeds.
+	if err := Send(ctx, addr, "replay-cache-secret", EncryptXOR, dupPkt); err != nil {
+		t.Fatalf("first Send: %v", err)
+	}
+	select {
+	case got := <-received:
+		if got.HostName != "db-01" {
+			t.Fatalf("unexpected packet: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first packet")
+	}
+
+	// Exact replay within 30s window is rejected (even on a brand-new TCP connection).
+	fakeClk.Advance(5 * time.Second)
+	if err := Send(ctx, addr, "replay-cache-secret", EncryptXOR, dupPkt); err != nil {
+		t.Fatalf("second Send write: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.Stats().Replayed < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case extra := <-received:
+		t.Fatalf("expected replayed packet to be blocked, got %+v", extra)
+	default:
+	}
+
+	st := srv.Stats()
+	if st.Accepted != 1 || st.Replayed != 1 || st.Rejected != 1 {
+		t.Fatalf("expected 1 accepted / 1 replayed / 1 rejected, got %+v", st)
+	}
+
+	// Verify bounded replayCache capacity evicts oldest entries cleanly without unbounded growth.
+	rc := newReplayCache(3)
+	now := baseTime
+	for i := 0; i < 10; i++ {
+		k := replayKey{timestamp: uint32(100 + i), crc32: uint32(i)}
+		if rc.checkAndRecord(k, now, 30*time.Second) {
+			t.Fatalf("unexpected replay for fresh key %d", i)
+		}
+	}
+	if len(rc.entries) > 3 {
+		t.Fatalf("replayCache exceeded maxSize 3: got %d", len(rc.entries))
+	}
+	// After advancing past window, expired entries are evicted and key can be accepted again.
+	latestKey := replayKey{timestamp: 109, crc32: 9}
+	if !rc.checkAndRecord(latestKey, now.Add(10*time.Second), 30*time.Second) {
+		t.Fatal("expected recent key to be detected as replay within window")
+	}
+	if rc.checkAndRecord(latestKey, now.Add(31*time.Second), 30*time.Second) {
+		t.Fatal("expected expired key not to be treated as replay after window")
+	}
+}

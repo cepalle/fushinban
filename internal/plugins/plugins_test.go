@@ -30,10 +30,23 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/netguard"
 )
 
+func loopbackMonitoringPolicy() netguard.Policy {
+	p := netguard.MonitoringPolicy()
+	p.AllowLoopback = true
+	return p
+}
+
+func loopbackWebhookPolicy() netguard.Policy {
+	p := netguard.DefaultStrictPolicy()
+	p.AllowLoopback = true
+	return p
+}
+
 func TestBuiltins_HTTP_TCP_TLS_Dummy_Self_Sim(t *testing.T) {
-	runner := NewHybridRunner()
+	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()))
 	ctx := context.Background()
 
 	// HTTP
@@ -113,7 +126,7 @@ func TestMultiNotifier_Webhook(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	n := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	n := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)), WithNotifierNetPolicy(loopbackWebhookPolicy()))
 	res := n.Send(context.Background(), domain.NotificationRequest{
 		ID:               "n1",
 		HostName:         "payment-gw-01",
@@ -262,14 +275,15 @@ func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 		t.Fatalf("unexpected SMTP DATA:\n%s", m.Data)
 	}
 
-	// 2. Environment variable fallbacks + SMTP AUTH PLAIN + ContactEmail fallback.
+	// 2. Environment variable fallbacks (loaded once at construction) + SMTP AUTH PLAIN + ContactEmail fallback.
 	t.Setenv("SHINKEN_SMTP_HOST", host)
 	t.Setenv("SHINKEN_SMTP_PORT", port)
 	t.Setenv("SHINKEN_SMTP_FROM", "env-sender@shinken.local")
 	t.Setenv("SHINKEN_SMTP_USER", "smtp-user")
 	t.Setenv("SHINKEN_SMTP_PASSWORD", "smtp-secret")
 
-	res2 := n.Send(context.Background(), domain.NotificationRequest{
+	nEnv := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	res2 := nEnv.Send(context.Background(), domain.NotificationRequest{
 		ID:               "smtp-2",
 		ObjectType:       domain.ObjectHost,
 		HostName:         "edge-01",
@@ -305,7 +319,7 @@ func TestMultiNotifier_SMTP_RealTCPMockServer(t *testing.T) {
 }
 
 func TestMultiNotifier_RemediateLogAndWebhook(t *testing.T) {
-	n := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)))
+	n := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)), WithNotifierNetPolicy(loopbackWebhookPolicy()))
 
 	res := n.Send(context.Background(), domain.NotificationRequest{
 		ID:               "eh-1",
@@ -426,7 +440,7 @@ func TestCheckICMP_TCPFallbackAndThresholds(t *testing.T) {
 	}()
 
 	host, port, _ := net.SplitHostPort(ln.Addr().String())
-	runner := NewHybridRunner()
+	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()))
 	ctx := context.Background()
 
 	// Successful check_icmp via TCP fallback port.
@@ -613,7 +627,7 @@ func TestCheckSNMP_RealUDPMockAgent(t *testing.T) {
 	}
 
 	host, port := startMockSNMPv2cAgent(t, "secret-ro", mib)
-	runner := NewHybridRunner()
+	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()))
 	ctx := context.Background()
 
 	// 1. INTEGER OK, WARNING, CRITICAL thresholds + perfdata.
@@ -821,7 +835,7 @@ func startMockNRPEv2Server(t *testing.T, useTLS bool) (host, port string) {
 func TestCheckNRPE_RealTCPAndTLSMockServer(t *testing.T) {
 	plainHost, plainPort := startMockNRPEv2Server(t, false)
 	tlsHost, tlsPort := startMockNRPEv2Server(t, true)
-	runner := NewHybridRunner()
+	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()))
 	ctx := context.Background()
 
 	// 1. Plain TCP: default _NRPE_CHECK -> exit 0.

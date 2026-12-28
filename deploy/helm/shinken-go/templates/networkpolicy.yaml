@@ -1,0 +1,532 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $fullname := include "shinken-go.fullname" . -}}
+{{- $labels := include "shinken-go.labels" . -}}
+{{- $name := include "shinken-go.name" . -}}
+{{- $instance := .Release.Name -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-default-deny
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if .Values.networkPolicy.allowDNS }}
+  egress:
+    - to:
+        {{- if .Values.networkPolicy.dnsNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.dnsNamespaceSelector | nindent 12 }}
+        {{- else }}
+        - namespaceSelector: {}
+        {{- end }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+  {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-arbiter
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/role: arbiter
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: broker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.arbiter.primary.port }}
+        {{- if ne (int .Values.arbiter.spare.port) (int .Values.arbiter.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.arbiter.spare.port }}
+        {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+      ports:
+        - protocol: TCP
+          port: {{ .Values.arbiter.primary.port }}
+        {{- if ne (int .Values.arbiter.spare.port) (int .Values.arbiter.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.arbiter.spare.port }}
+        {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: scheduler
+      ports:
+        - protocol: TCP
+          port: {{ .Values.scheduler.primary.port }}
+        {{- if ne (int .Values.scheduler.spare.port) (int .Values.scheduler.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.scheduler.spare.port }}
+        {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: poller
+      ports:
+        - protocol: TCP
+          port: {{ .Values.poller.port }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: reactionner
+      ports:
+        - protocol: TCP
+          port: {{ .Values.reactionner.port }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: receiver
+      ports:
+        - protocol: TCP
+          port: {{ .Values.receiver.port }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: broker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.rpcPort }}
+    {{- if .Values.arbiter.database.enabled }}
+    - {{- if .Values.postgresql.enabled }}
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: postgres
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.port }}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-scheduler
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/role: scheduler
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: poller
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: reactionner
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: receiver
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: broker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.scheduler.primary.port }}
+        {{- if ne (int .Values.scheduler.spare.port) (int .Values.scheduler.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.scheduler.spare.port }}
+        {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: broker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.rpcPort }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-poller
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/component: poller
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+      ports:
+        - protocol: TCP
+          port: {{ .Values.poller.port }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: scheduler
+      ports:
+        - protocol: TCP
+          port: {{ .Values.scheduler.primary.port }}
+        {{- if ne (int .Values.scheduler.spare.port) (int .Values.scheduler.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.scheduler.spare.port }}
+        {{- end }}
+    {{- if .Values.networkPolicy.pollerAllowAllEgress }}
+    - {}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-reactionner
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/component: reactionner
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+      ports:
+        - protocol: TCP
+          port: {{ .Values.reactionner.port }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: scheduler
+      ports:
+        - protocol: TCP
+          port: {{ .Values.scheduler.primary.port }}
+        {{- if ne (int .Values.scheduler.spare.port) (int .Values.scheduler.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.scheduler.spare.port }}
+        {{- end }}
+    {{- if .Values.networkPolicy.reactionnerAllowAllEgress }}
+    - {}
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-receiver
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/component: receiver
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: broker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.receiver.port }}
+    {{- if .Values.receiver.nsca.enabled }}
+    - {{- if .Values.networkPolicy.nscaAllowedCIDRs }}
+      from:
+        {{- range .Values.networkPolicy.nscaAllowedCIDRs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.receiver.nsca.port }}
+    {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: scheduler
+      ports:
+        - protocol: TCP
+          port: {{ .Values.scheduler.primary.port }}
+        {{- if ne (int .Values.scheduler.spare.port) (int .Values.scheduler.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.scheduler.spare.port }}
+        {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-broker
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/component: broker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: scheduler
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.rpcPort }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: web
+        {{- if .Values.networkPolicy.prometheusNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.prometheusNamespaceSelector | nindent 12 }}
+        {{- else if .Values.serviceMonitor.enabled }}
+        - namespaceSelector: {}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.apiPort }}
+    {{- if .Values.broker.livestatus.enabled }}
+    - from:
+        {{- if .Values.networkPolicy.livestatusAllowedFrom }}
+        {{- toYaml .Values.networkPolicy.livestatusAllowedFrom | nindent 8 }}
+        {{- else }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.livestatus.port }}
+    {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+      ports:
+        - protocol: TCP
+          port: {{ .Values.arbiter.primary.port }}
+        {{- if ne (int .Values.arbiter.spare.port) (int .Values.arbiter.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.arbiter.spare.port }}
+        {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: scheduler
+      ports:
+        - protocol: TCP
+          port: {{ .Values.scheduler.primary.port }}
+        {{- if ne (int .Values.scheduler.spare.port) (int .Values.scheduler.primary.port) }}
+        - protocol: TCP
+          port: {{ .Values.scheduler.spare.port }}
+        {{- end }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: receiver
+      ports:
+        - protocol: TCP
+          port: {{ .Values.receiver.port }}
+    - {{- if .Values.postgresql.enabled }}
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: postgres
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.port }}
+    {{- if .Values.oidc.enabled }}
+    - ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-web
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/component: web
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        {{- if .Values.networkPolicy.ingressControllerNamespaceSelector }}
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.ingressControllerNamespaceSelector | nindent 12 }}
+        {{- else }}
+        - namespaceSelector: {}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.web.port }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: broker
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.apiPort }}
+{{- if .Values.postgresql.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-postgres
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/component: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: broker
+        {{- if .Values.arbiter.database.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/role: arbiter
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.port }}
+{{- end }}
+{{- end }}

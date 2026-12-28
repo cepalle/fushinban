@@ -53,6 +53,24 @@ func Resolve(template string, ctx Context) string {
 	return resolvePtr(template, &ctx, true)
 }
 
+// ResolveArgs tokenizes commandLine FIRST via SplitCommandLine while $MACRO$
+// placeholders are literal tokens, then expands macros independently inside
+// each resulting argv element. This structurally prevents untrusted macro
+// values (e.g. $SERVICEOUTPUT$, $HOSTOUTPUT$, $NOTIFICATIONCOMMENT$, $ARGn$)
+// from splitting arguments, injecting CLI flags, or breaking quote balancing.
+func ResolveArgs(commandLine string, ctx Context) ([]string, error) {
+	tokens, err := SplitCommandLine(commandLine)
+	if err != nil {
+		return nil, err
+	}
+	for i, tok := range tokens {
+		if strings.IndexByte(tok, '$') >= 0 {
+			tokens[i] = resolvePtr(tok, &ctx, true)
+		}
+	}
+	return tokens, nil
+}
+
 func isMacroByte(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }

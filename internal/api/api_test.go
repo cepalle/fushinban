@@ -23,6 +23,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -319,11 +320,14 @@ func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
 	brk := broker.New(broker.Options{Name: "broker-1", Store: st})
+	loopbackPolicy := netguard.DefaultStrictPolicy()
+	loopbackPolicy.AllowLoopback = true
 	srv := NewServer(Options{
-		Broker:         brk,
-		Store:          st,
-		JWTSecret:      "test-secret",
-		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		Broker:          brk,
+		Store:           st,
+		JWTSecret:       "test-secret",
+		LoginRateLimit:  NewRateLimiter(100, time.Minute),
+		DiscoveryPolicy: &loopbackPolicy,
 	})
 	if err := srv.Auth().SeedDefaultAdmin(ctx, st, "admin", "adminpass"); err != nil {
 		t.Fatal(err)
@@ -369,21 +373,23 @@ func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 	defer httpSrv.Close()
 	httpPort := httpSrv.Listener.Addr().(*net.TCPAddr).Port
 
-	// Viewer cannot start a discovery scan (403).
-	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/discovery/scan", viewerTok, map[string]any{
-		"targets": "127.0.0.1",
-		"ports":   []int{tcpPort},
-	}); rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for viewer discovery scan, got %d", rec.Code)
+	// Viewer and operator cannot start a discovery scan (admin-only -> 403).
+	for _, tok := range []string{viewerTok, opTok} {
+		if rec := doAPIReq(handler, http.MethodPost, "/api/v1/discovery/scan", tok, map[string]any{
+			"targets": "127.0.0.1",
+			"ports":   []int{tcpPort},
+		}); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin discovery scan, got %d", rec.Code)
+		}
 	}
 
 	// Validation errors return 400.
-	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/discovery/scan", opTok, map[string]any{
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/discovery/scan", adminTok, map[string]any{
 		"targets": "   ",
 	}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for empty targets, got %d", rec.Code)
 	}
-	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/discovery/scan", opTok, map[string]any{
+	if rec := doAPIReq(handler, http.MethodPost, "/api/v1/discovery/scan", adminTok, map[string]any{
 		"targets": "10.0.0.0/23",
 	}); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for >256 CIDR targets, got %d %s", rec.Code, rec.Body.String())
@@ -398,8 +404,8 @@ func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 		t.Fatalf("expected empty JSON array [], got %s", rec.Body.String())
 	}
 
-	// Operator executes real scan against local TCP + HTTP ports.
-	rec = doAPIReq(handler, http.MethodPost, "/api/v1/discovery/scan", opTok, map[string]any{
+	// Admin executes real scan against local TCP + HTTP ports.
+	rec = doAPIReq(handler, http.MethodPost, "/api/v1/discovery/scan", adminTok, map[string]any{
 		"targets":    "127.0.0.1",
 		"ports":      []int{tcpPort, httpPort},
 		"timeout_ms": 1000,
@@ -411,7 +417,7 @@ func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &run); err != nil {
 		t.Fatalf("decode DiscoveryRun: %v", err)
 	}
-	if run.ID == "" || run.TriggeredBy != "op1" || run.HostsFound != 1 || len(run.Results) != 1 {
+	if run.ID == "" || run.TriggeredBy != "admin" || run.HostsFound != 1 || len(run.Results) != 1 {
 		t.Fatalf("unexpected DiscoveryRun summary: %+v", run)
 	}
 	hostRes := run.Results[0]
@@ -448,7 +454,7 @@ func TestAPI_DiscoveryScanPersistenceAndRBAC(t *testing.T) {
 	}
 	foundAudit := false
 	for _, a := range audits {
-		if a.Action == "DISCOVERY_SCAN" && a.Actor == "op1" && a.Target == "127.0.0.1" {
+		if a.Action == "DISCOVERY_SCAN" && a.Actor == "admin" && a.Target == "127.0.0.1" {
 			foundAudit = true
 			break
 		}
@@ -485,7 +491,7 @@ func TestAPI_LoginRateLimiting(t *testing.T) {
 		_ = json.NewEncoder(&buf).Encode(map[string]string{"username": "admin", "password": password})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", &buf)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("X-Real-IP", ip)
+		req.RemoteAddr = ip + ":54321"
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		return rec
@@ -1109,8 +1115,21 @@ func TestAPI_ConfigFileEditorRevisionsAndRollback(t *testing.T) {
 	adminTok, opTok, viewerTok := seedTestUsers(t, srv, st)
 	handler := srv.Handler()
 
-	// Without configFileBroker capability, endpoints return 503.
-	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/files", viewerTok, nil); rec.Code != http.StatusServiceUnavailable {
+	// Non-admin blocked from config files and revisions (admin-only -> 403).
+	for _, tok := range []string{viewerTok, opTok} {
+		if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/files", tok, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin GET /config/files, got %d", rec.Code)
+		}
+		if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/file?path=hosts.cfg", tok, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin GET /config/file, got %d", rec.Code)
+		}
+		if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/revisions", tok, nil); rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-admin GET /config/revisions, got %d", rec.Code)
+		}
+	}
+
+	// Without configFileBroker capability, admin gets 503.
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/files", adminTok, nil); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 without configFileBroker, got %d", rec.Code)
 	}
 
@@ -1121,8 +1140,8 @@ func TestAPI_ConfigFileEditorRevisionsAndRollback(t *testing.T) {
 	})
 	srv.configFiles = mockCF
 
-	// List files (viewer+).
-	rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/files", viewerTok, nil)
+	// List files (admin-only).
+	rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/files", adminTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("list config files failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1135,13 +1154,13 @@ func TestAPI_ConfigFileEditorRevisionsAndRollback(t *testing.T) {
 	}
 
 	// Get file validation & 404.
-	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/file", viewerTok, nil); rec.Code != http.StatusBadRequest {
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/file", adminTok, nil); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when path missing, got %d", rec.Code)
 	}
-	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/file?path=missing.cfg", viewerTok, nil); rec.Code != http.StatusNotFound {
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/config/file?path=missing.cfg", adminTok, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for missing file, got %d", rec.Code)
 	}
-	rec = doAPIReq(handler, http.MethodGet, "/api/v1/config/file?path=hosts.cfg", viewerTok, nil)
+	rec = doAPIReq(handler, http.MethodGet, "/api/v1/config/file?path=hosts.cfg", adminTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("get hosts.cfg failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1166,7 +1185,7 @@ func TestAPI_ConfigFileEditorRevisionsAndRollback(t *testing.T) {
 		}
 	}
 
-	// Admin invalid config rejected with 422 and clear detail.
+	// Admin invalid config rejected with 422 and clear detail + structured errors.
 	rec = doAPIReq(handler, http.MethodPut, "/api/v1/config/file", adminTok, map[string]string{
 		"path":    "hosts.cfg",
 		"content": "INVALID_CONFIG broken",
@@ -1192,8 +1211,8 @@ func TestAPI_ConfigFileEditorRevisionsAndRollback(t *testing.T) {
 		t.Fatalf("save v2 failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// List revisions (viewer+).
-	rec = doAPIReq(handler, http.MethodGet, "/api/v1/config/revisions?path=hosts.cfg&limit=10", viewerTok, nil)
+	// List revisions (admin-only).
+	rec = doAPIReq(handler, http.MethodGet, "/api/v1/config/revisions?path=hosts.cfg&limit=10", adminTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("list revisions failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -1379,8 +1398,16 @@ func TestAPI_RetentionMaintenanceStatsAndPrune(t *testing.T) {
 	adminTok, opTok, viewerTok := seedTestUsers(t, srv, st)
 	handler := srv.Handler()
 
-	// Viewer reads retention stats.
-	rec := doAPIReq(handler, http.MethodGet, "/api/v1/admin/maintenance/stats", viewerTok, nil)
+	// Viewer and operator blocked from reading retention stats (admin-only -> 403).
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/admin/maintenance/stats", viewerTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for viewer maintenance stats, got %d", rec.Code)
+	}
+	if rec := doAPIReq(handler, http.MethodGet, "/api/v1/admin/maintenance/stats", opTok, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for operator maintenance stats, got %d", rec.Code)
+	}
+
+	// Admin reads retention stats.
+	rec := doAPIReq(handler, http.MethodGet, "/api/v1/admin/maintenance/stats", adminTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET maintenance stats failed: %d %s", rec.Code, rec.Body.String())
 	}

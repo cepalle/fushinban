@@ -407,3 +407,296 @@ func TestHostFSM_EventHandlerAndModulations(t *testing.T) {
 		t.Fatalf("expected host HARD recovery event handler, got %+v", tr.EventHandler)
 	}
 }
+
+func TestFSM_EscalationContactGroupsResolution(t *testing.T) {
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	cgs := map[string]*domain.ContactGroup{
+		"tier2": {Name: "tier2", Members: []string{"bob", "carol"}},
+		"execs": {Name: "execs", Members: []string{"carol", "dave"}},
+	}
+
+	// Host escalation resolving both Contacts and ContactGroups with dedup.
+	hCfg := domain.Host{
+		Name:                 "db-01",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+		NotificationInterval: 10 * time.Minute,
+	}
+	hSt := &domain.HostStatus{
+		Name:                 "db-01",
+		State:                domain.HostUp,
+		StateType:            domain.StateHard,
+		LastHardState:        domain.HostUp,
+		NotificationsEnabled: true,
+	}
+	hEscs := []domain.HostEscalation{
+		{
+			HostName:             "db-01",
+			FirstNotification:    1,
+			LastNotification:     2,
+			NotificationInterval: 5 * time.Minute,
+			Contacts:             []string{"alice"},
+			ContactGroups:        []string{"tier2", "execs", "missing-group"},
+		},
+	}
+	tr := EvaluateHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 2, Output: "DOWN", CheckTime: base}, hEscs, EvalContext{
+		Now:           base,
+		ContactGroups: cgs,
+	})
+	if len(tr.Notifications) != 1 || !tr.Notifications[0].UseEsc {
+		t.Fatalf("expected escalated host notification, got %+v", tr.Notifications)
+	}
+	wantTargets := []string{"alice", "bob", "carol", "dave"}
+	if len(tr.Notifications[0].Targets) != len(wantTargets) {
+		t.Fatalf("host escalation targets = %v, want %v", tr.Notifications[0].Targets, wantTargets)
+	}
+	for i, w := range wantTargets {
+		if tr.Notifications[0].Targets[i] != w {
+			t.Fatalf("host escalation target[%d] = %q, want %q", i, tr.Notifications[0].Targets[i], w)
+		}
+	}
+
+	// Service escalation resolving ContactGroups only (Contacts empty), and backward compat when ContactGroups map is nil.
+	sCfg := domain.Service{
+		HostName:             "db-01",
+		Description:          "PG",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+	}
+	sSt := &domain.ServiceStatus{
+		HostName:             "db-01",
+		Description:          "PG",
+		State:                domain.ServiceOK,
+		StateType:            domain.StateHard,
+		LastHardState:        domain.ServiceOK,
+		NotificationsEnabled: true,
+	}
+	sEscs := []domain.ServiceEscalation{
+		{
+			HostName:           "db-01",
+			ServiceDescription: "PG",
+			FirstNotification:  1,
+			LastNotification:   0,
+			ContactGroups:      []string{"tier2"},
+		},
+	}
+	trSvc := EvaluateServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 2, Output: "CRIT", CheckTime: base}, sEscs, EvalContext{
+		Now:           base,
+		ContactGroups: cgs,
+	})
+	if len(trSvc.Notifications) != 1 || !trSvc.Notifications[0].UseEsc || len(trSvc.Notifications[0].Targets) != 2 ||
+		trSvc.Notifications[0].Targets[0] != "bob" || trSvc.Notifications[0].Targets[1] != "carol" {
+		t.Fatalf("unexpected service escalation targets: %+v", trSvc.Notifications)
+	}
+
+	// Nil ContactGroups map must remain safe and backward-compatible.
+	sSt2 := &domain.ServiceStatus{
+		HostName: "db-01", Description: "PG", State: domain.ServiceOK, StateType: domain.StateHard,
+		LastHardState: domain.ServiceOK, NotificationsEnabled: true,
+	}
+	trNil := EvaluateServiceCheck(sSt2, sCfg, domain.CheckResult{ExitCode: 2, Output: "CRIT", CheckTime: base}, sEscs, EvalContext{Now: base})
+	if len(trNil.Notifications) != 1 || !trNil.Notifications[0].UseEsc || len(trNil.Notifications[0].Targets) != 0 {
+		t.Fatalf("unexpected nil-ContactGroups escalation result: %+v", trNil.Notifications)
+	}
+}
+
+func TestFSM_DependencySuppressionExecutionAndNotification(t *testing.T) {
+	periods := timeperiod.NewEvaluator([]domain.TimePeriod{
+		{
+			Name: "workhours",
+			Weekdays: map[time.Weekday][]domain.TimeRange{
+				time.Wednesday: {{StartMin: 9 * 60, EndMin: 17 * 60}},
+			},
+		},
+	})
+	workTime := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)  // Wednesday 11:00
+	nightTime := time.Date(2026, 7, 1, 22, 0, 0, 0, time.UTC) // Wednesday 22:00
+
+	hostStates := map[string]*domain.HostStatus{
+		"router": {Name: "router", State: domain.HostDown},
+		"switch": {Name: "switch", State: domain.HostUp},
+		"web-01": {Name: "web-01", State: domain.HostUp, StateType: domain.StateHard, LastHardState: domain.HostUp, NotificationsEnabled: true},
+	}
+	svcStates := map[domain.ServiceKey]*domain.ServiceStatus{
+		{HostName: "db-01", Description: "PG"}:    {HostName: "db-01", Description: "PG", State: domain.ServiceCritical},
+		{HostName: "web-01", Description: "HTTP"}: {HostName: "web-01", Description: "HTTP", State: domain.ServiceOK, StateType: domain.StateHard, LastHardState: domain.ServiceOK, NotificationsEnabled: true},
+	}
+
+	ctx := EvalContext{
+		Now:     workTime,
+		Periods: periods,
+		HostDependencies: []domain.HostDependency{
+			{
+				HostName:                    "router",
+				DependentHostName:           "switch",
+				ExecutionFailureCriteria:    []string{"d", "u"},
+				NotificationFailureCriteria: []string{"d", "u"},
+				DependencyPeriod:            "workhours",
+			},
+			{
+				HostName:                    "switch",
+				DependentHostName:           "web-01",
+				ExecutionFailureCriteria:    []string{"d"},
+				NotificationFailureCriteria: []string{"d"},
+				DependencyPeriod:            "workhours",
+				InheritsParent:              true,
+			},
+		},
+		ServiceDependencies: []domain.ServiceDependency{
+			{
+				HostName:                    "db-01",
+				ServiceDescription:          "PG",
+				DependentHostName:           "web-01",
+				DependentServiceDescription: "HTTP",
+				ExecutionFailureCriteria:    []string{"c", "u"},
+				NotificationFailureCriteria: []string{"c", "w"},
+				DependencyPeriod:            "workhours",
+			},
+		},
+		HostStates:    hostStates,
+		ServiceStates: svcStates,
+	}
+
+	// During workhours: switch is suppressed by router=DOWN; web-01 is transitively suppressed via InheritsParent!
+	if !ctx.IsExecutionSuppressed(domain.ObjectHost, "switch", "", workTime) {
+		t.Fatal("expected switch execution suppressed when router is DOWN")
+	}
+	if !ctx.IsNotificationSuppressed(domain.ObjectHost, "web-01", "", workTime) {
+		t.Fatal("expected web-01 notification transitively suppressed via InheritsParent")
+	}
+	// Outside workhours: dependency period is inactive -> NOT suppressed!
+	if ctx.IsExecutionSuppressed(domain.ObjectHost, "switch", "", nightTime) {
+		t.Fatal("expected switch NOT suppressed outside DependencyPeriod")
+	}
+	if ctx.IsNotificationSuppressed(domain.ObjectService, "web-01", "HTTP", nightTime) {
+		t.Fatal("expected web-01/HTTP NOT suppressed outside DependencyPeriod")
+	}
+
+	// Integration into EvaluateServiceCheck: web-01/HTTP goes HARD CRITICAL during workhours -> notification suppressed!
+	sCfg := domain.Service{
+		HostName:             "web-01",
+		Description:          "HTTP",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+	}
+	trSuppressed := EvaluateServiceCheck(svcStates[domain.ServiceKey{HostName: "web-01", Description: "HTTP"}], sCfg,
+		domain.CheckResult{ExitCode: 2, Output: "500", CheckTime: workTime}, nil, ctx)
+	if len(trSuppressed.Notifications) != 0 {
+		t.Fatalf("expected service notification suppressed by ServiceDependency, got %+v", trSuppressed.Notifications)
+	}
+
+	// Integration into EvaluateHostCheck: web-01 goes HARD DOWN during workhours -> notification suppressed!
+	hCfg := domain.Host{
+		Name:                 "web-01",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+	}
+	trHostSuppressed := EvaluateHostCheck(hostStates["web-01"], hCfg,
+		domain.CheckResult{ExitCode: 2, Output: "DOWN", CheckTime: workTime}, nil, ctx)
+	if len(trHostSuppressed.Notifications) != 0 {
+		t.Fatalf("expected host notification suppressed by HostDependency, got %+v", trHostSuppressed.Notifications)
+	}
+}
+
+func TestFSM_MixedTimebaseUsesCheckTimeNotCtxNow(t *testing.T) {
+	periods := timeperiod.NewEvaluator([]domain.TimePeriod{
+		{
+			Name: "workhours",
+			Weekdays: map[time.Weekday][]domain.TimeRange{
+				time.Wednesday: {{StartMin: 9 * 60, EndMin: 17 * 60}},
+			},
+		},
+	})
+	workTime := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)  // active
+	nightTime := time.Date(2026, 7, 1, 22, 0, 0, 0, time.UTC) // inactive
+
+	cfg := domain.Service{
+		HostName:             "web-01",
+		Description:          "HTTP",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+		NotificationPeriod:   "workhours",
+	}
+	st := &domain.ServiceStatus{
+		HostName:             "web-01",
+		Description:          "HTTP",
+		State:                domain.ServiceOK,
+		StateType:            domain.StateHard,
+		LastHardState:        domain.ServiceOK,
+		NotificationsEnabled: true,
+	}
+	escs := []domain.ServiceEscalation{
+		{
+			HostName:           "web-01",
+			ServiceDescription: "HTTP",
+			FirstNotification:  1,
+			EscalationPeriod:   "workhours",
+			Contacts:           []string{"oncall"},
+		},
+	}
+
+	// ctx.Now is nightTime (inactive), but res.CheckTime is workTime (active).
+	// Both notification_period and escalation_period MUST evaluate at res.CheckTime (workTime).
+	tr := EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 2, Output: "CRIT", CheckTime: workTime}, escs, EvalContext{
+		Now:     nightTime,
+		Periods: periods,
+	})
+	if len(tr.Notifications) != 1 || !tr.Notifications[0].UseEsc || len(tr.Notifications[0].Targets) != 1 || tr.Notifications[0].Targets[0] != "oncall" {
+		t.Fatalf("expected notification & escalation to use CheckTime (workTime), got %+v", tr.Notifications)
+	}
+}
+
+func TestFSM_ApplyModulationsDoesNotLeakGlobalModulations(t *testing.T) {
+	now := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)
+	globalRM := []domain.ResultModulation{
+		{Name: "global-downgrade", ExitCodesMatch: []int{2}, ExitCodeModulation: 0},
+	}
+	globalBM := []domain.BusinessImpactModulation{
+		{Name: "global-minimal", BusinessImpact: domain.ImpactMinimal},
+	}
+
+	// Service with NO allowed modulations must NEVER apply global modulations passed in EvalContext!
+	cfg := domain.Service{
+		HostName:         "web-01",
+		Description:      "HTTP",
+		MaxCheckAttempts: 1,
+		BusinessImpact:   domain.ImpactCritical,
+	}
+	st := &domain.ServiceStatus{
+		HostName:       "web-01",
+		Description:    "HTTP",
+		State:          domain.ServiceOK,
+		StateType:      domain.StateHard,
+		LastHardState:  domain.ServiceOK,
+		BusinessImpact: domain.ImpactCritical,
+	}
+	EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 2, Output: "CRIT", CheckTime: now}, nil, EvalContext{
+		Now:               now,
+		ResultModulations: globalRM,
+		BIModulations:     globalBM,
+	})
+	if st.State != domain.ServiceCritical {
+		t.Fatalf("global ResultModulation leaked onto service with empty ResultModulations: state=%s", st.State)
+	}
+	if st.BusinessImpact != domain.ImpactCritical {
+		t.Fatalf("global BIModulation leaked onto service with empty BIModulations: bi=%d", st.BusinessImpact)
+	}
+	if len(st.ActiveModulations) != 0 {
+		t.Fatalf("expected no active modulations, got %v", st.ActiveModulations)
+	}
+}
+
+func TestOptionAllowed(t *testing.T) {
+	if !OptionAllowed(nil, "c") {
+		t.Fatal("empty opts should allow")
+	}
+	if OptionAllowed([]string{"n"}, "c") || OptionAllowed([]string{"none"}, "r") {
+		t.Fatal("none should deny")
+	}
+	if !OptionAllowed([]string{"a"}, "w") || !OptionAllowed([]string{"ALL"}, "u") {
+		t.Fatal("all should allow")
+	}
+	if !OptionAllowed([]string{"w", "c"}, "C") || OptionAllowed([]string{"w", "c"}, "u") {
+		t.Fatal("explicit code matching failed")
+	}
+}

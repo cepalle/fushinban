@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/netguard"
 )
 
 func TestCheckHTTP_NonUTF8CharsetDecoding(t *testing.T) {
@@ -32,7 +33,9 @@ func TestCheckHTTP_NonUTF8CharsetDecoding(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	runner := NewHybridRunner()
+	p := netguard.MonitoringPolicy()
+	p.AllowLoopback = true
+	runner := NewHybridRunner(WithNetPolicy(p))
 	res := runner.Execute(context.Background(), domain.CheckRequest{
 		CommandLine: "builtin://check_http -u " + srv.URL + ` -s "Système opérationnel 10€"`,
 		Timeout:     5 * time.Second,
@@ -87,7 +90,9 @@ func TestCheckNRPE_Windows1252AndCP850BufferDecoding(t *testing.T) {
 	}()
 
 	host, port, _ := net.SplitHostPort(ln.Addr().String())
-	runner := NewHybridRunner()
+	p := netguard.MonitoringPolicy()
+	p.AllowLoopback = true
+	runner := NewHybridRunner(WithNetPolicy(p))
 	res := runner.Execute(context.Background(), domain.CheckRequest{
 		CommandLine: "builtin://check_nrpe -H " + host + " -p " + port + " -n -c check_mem",
 		Timeout:     5 * time.Second,

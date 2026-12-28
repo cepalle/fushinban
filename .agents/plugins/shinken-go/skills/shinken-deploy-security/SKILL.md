@@ -13,39 +13,50 @@ Use this runbook to deploy Shinken-Go to Docker Compose or Kubernetes and apply 
 
 ## 1. Docker Compose Deployments
 
-- **All-in-One (6 real daemons over loopback RPC + Postgres 16 + Nginx WebUI)**:
+- **All-in-One Local Dev (6 real daemons over loopback RPC + Postgres 16 + non-root Nginx WebUI)**:
   ```bash
   docker compose up -d --build postgres shinken web
   ```
+  Host ports are bound strictly to `127.0.0.1` by default (`8085->8080` WebUI, `8090` Broker API, `6557` Livestatus, `5667` NSCA, `5433` Postgres). The local dev service sets `SHINKEN_DEV_MODE=true` and `SHINKEN_ALLOW_INSECURE_RPC=true`.
 - **12-Container Full HA Cluster**:
   ```bash
   docker compose --profile cluster up -d --build \
     postgres arbiter arbiter-spare scheduler-1 scheduler-spare \
     poller-1 poller-2 reactionner-1 receiver-1 broker-1 broker-2 web-cluster
   ```
-- Always override default dev credentials (`SHINKEN_ADMIN_PASSWORD`, `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_NSCA_PASSWORD`, `POSTGRES_PASSWORD`) before exposing outside localhost.
+  In cluster mode, `arbiter` and `arbiter-spare` share the named `shinken_cluster_config` volume so live edits survive failover, `web-cluster` load-balances across `broker-1:8090` and `broker-2:8090`, and `SHINKEN_DEV_MODE=false` with strong cluster tokens is enforced.
+- Always override default credentials (`SHINKEN_ADMIN_PASSWORD`, `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_NSCA_PASSWORD`, `POSTGRES_PASSWORD`, and `SHINKEN_CLUSTER_*`) before exposing outside localhost.
 
 ## 2. Kubernetes Deployment (Helm v3)
 
 Chart location: `deploy/helm/shinken-go/`
 
-1. Lint and render before installing or upgrading:
+1. Lint and render with strict secret validation before installing or upgrading:
    ```bash
    helm lint --strict deploy/helm/shinken-go
-   helm template shinken deploy/helm/shinken-go -f custom-values.yaml > /tmp/shinken-manifests.yaml
+   helm template shinken deploy/helm/shinken-go \
+     -f custom-values.yaml \
+     --set security.strictSecrets=true > /tmp/shinken-manifests.yaml
    ```
 2. Install / upgrade:
    ```bash
    helm upgrade --install shinken deploy/helm/shinken-go \
      --namespace monitoring --create-namespace \
-     -f custom-values.yaml
+     -f custom-values.yaml \
+     --set security.strictSecrets=true
    ```
-3. For production, use an external managed PostgreSQL 16 instance (`postgres.enabled=false`, `secrets.databaseUrl=...`), scale `broker.replicas >= 2` (active-active `LISTEN/NOTIFY` SSE), and keep `arbiter.spare.enabled=true` and `scheduler.spare.enabled=true`.
+3. **Production HA & Security Defaults**:
+   - **External Managed PostgreSQL 16**: set `postgresql.enabled=false` and reference a Kubernetes Secret via `postgresql.externalSecretRef.name=<secret>` + `postgresql.externalSecretRef.key=database-url` (avoid plaintext `postgresql.externalUrl` in production).
+   - **StatefulSet Multi-Replica Satellites**: `poller`, `broker`, `reactionner`, and `receiver` deploy as **StatefulSets** backed by headless Services (`<fullname>-<role>-headless`) so every replica derives a unique `--name $(POD_NAME)` and stable DNS `--advertise $(POD_NAME).<fullname>-<role>-headless` matching dynamically generated `shinken.cfg` satellite definitions. `broker` and `receiver` also expose regular ClusterIP Services for API (`:8090`), Livestatus (`:6557`), and passive/NSCA traffic.
+   - **Arbiter Config Strategy**: `arbiter.readOnlyConfig=true` (GitOps default) mounts `/etc/shinken/config` read-only with `SHINKEN_READ_ONLY_CONFIG=true` and `cfg_dir=packs`. Set `arbiter.readOnlyConfig=false` with `arbiter.persistence.enabled=true` (shared RWX PVC) or DB-backed config (`arbiter.database.enabled=true`) for live WebUI/API editing across Arbiter failover.
+   - **High Availability Primitives**: keep `arbiter.spare.enabled=true`, `scheduler.spare.enabled=true`, `broker.replicas >= 2`, `poller.replicas >= 2`, `pdb.enabled=true`, and `affinity.podAntiAffinity=soft` (or `hard`).
+   - **Hardened Workloads**: all pods run non-root (`runAsNonRoot: true`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities.drop: [ALL]`, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`), Web UI runs non-root `nginxinc/nginx-unprivileged` on `:8080` probing local `/nginx-health`, `config.includeDemoObjects=false`, and `receiver.nsca.enabled=false` (`SHINKEN_NSCA_ADDR=""`) by default.
+   - **Zero-Trust & Observability**: enable `networkPolicy.enabled=true`, `rpcTLS.enabled=true`, `ingress.tls`, and `serviceMonitor.enabled=true` (Prometheus scrapes Broker `/metrics` internally; Nginx never proxies `/metrics` publicly).
 
 ## 3. OIDC / OAuth2 SSO Configuration
 
 Shinken-Go includes a zero-dependency OIDC relying party (Discovery + PKCE S256 + JWKS RS256/ES256 + HS256):
-- Set on Broker(s) / `all-in-one`:
+- Set on Broker(s) / `all-in-one` (or via Helm `oidc.*` values):
   - `SHINKEN_OIDC_ISSUER_URL` (e.g. `https://auth.example.com/realms/ops`)
   - `SHINKEN_OIDC_CLIENT_ID`
   - `SHINKEN_OIDC_CLIENT_SECRET`
@@ -71,6 +82,6 @@ Shinken-Go includes a zero-dependency OIDC relying party (Discovery + PKCE S256 
 
 ## Verification Checklist
 
-- `helm lint --strict deploy/helm/shinken-go` succeeds with 0 failures.
-- `GET /readyz` returns `200`, `GET /api/v1/overview` without token returns `401`, and `GET /metrics` exposes Prometheus gauges.
+- `helm lint --strict deploy/helm/shinken-go` and `helm template ... --set security.strictSecrets=true` (with real secrets or `security.existingSecret`) succeed with 0 failures.
+- `GET /nginx-health` on Web returns `200`, `GET /readyz` returns `200`, `GET /api/v1/overview` without token returns `401`, and `/metrics` is reachable only on internal Broker `:8090` (NOT publicly through Nginx).
 - OIDC login redirects with PKCE `code_challenge_method=S256` and maps IdP groups to the expected Shinken-Go role.

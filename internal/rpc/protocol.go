@@ -6,20 +6,38 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
+const (
+	// ProtocolVersion identifies the Shinken inter-daemon RPC wire protocol version.
+	ProtocolVersion = "1"
+	// ProtocolVersionHeader carries the RPC wire protocol version on every request.
+	ProtocolVersionHeader = "X-Shinken-RPC-Version"
+	// RoleHeader carries the caller daemon role for RPC authorization checks.
+	RoleHeader = "X-Shinken-Role"
+)
+
 // PeerEndpoint describes a reachable daemon peer.
 type PeerEndpoint struct {
-	Name    string            `json:"name"`
-	Role    domain.DaemonRole `json:"role"`
-	Realm   string            `json:"realm"`
-	Address string            `json:"address"`
-	Port    int               `json:"port"`
-	Scheme  string            `json:"scheme,omitempty"` // "http" (default) or "https"
-	Spare   bool              `json:"spare"`
-	Active  bool              `json:"active"`
+	Name           string            `json:"name"`
+	Role           domain.DaemonRole `json:"role"`
+	Realm          string            `json:"realm"`
+	Address        string            `json:"address"`
+	Port           int               `json:"port"`
+	Scheme         string            `json:"scheme,omitempty"` // "http" (default) or "https"
+	Spare          bool              `json:"spare"`
+	Active         bool              `json:"active"`
+	LeaderEpoch    int64             `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64             `json:"scheduler_epoch,omitempty"`
 }
 
 func (p PeerEndpoint) BaseURL() string {
 	return FormatBaseURLWithScheme(p.Scheme, p.Address, p.Port)
+}
+
+// DaemonInfo extends domain.DaemonInfo with HA fencing epochs for RPC transport.
+type DaemonInfo struct {
+	domain.DaemonInfo
+	LeaderEpoch    int64 `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64 `json:"scheduler_epoch,omitempty"`
 }
 
 // PeerDirectory informs satellites of their active peers.
@@ -37,77 +55,107 @@ type PeerDirectory struct {
 
 // RetentionRequest asks Broker for persisted state for the given host names.
 type RetentionRequest struct {
-	SchedulerName string   `json:"scheduler_name"`
-	HostNames     []string `json:"host_names"`
+	SchedulerName  string   `json:"scheduler_name"`
+	HostNames      []string `json:"host_names"`
+	LeaderEpoch    int64    `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64    `json:"scheduler_epoch,omitempty"`
 }
 
 // PingResponse reports daemon liveness, config hash, and counters.
 type PingResponse struct {
-	Info       domain.DaemonInfo  `json:"info"`
-	ConfigHash string             `json:"config_hash"`
-	Stats      domain.DaemonStats `json:"stats"`
+	Info           domain.DaemonInfo  `json:"info"`
+	ConfigHash     string             `json:"config_hash"`
+	Stats          domain.DaemonStats `json:"stats"`
+	LeaderEpoch    int64              `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64              `json:"scheduler_epoch,omitempty"`
 }
 
 // PushConfigRequest delivers a config slice (for Schedulers) and peer directory (for all satellites).
 type PushConfigRequest struct {
-	ConfigHash string                   `json:"config_hash"`
-	Active     bool                     `json:"active"`
-	Slice      *domain.RealmConfigSlice `json:"slice,omitempty"`
-	Peers      PeerDirectory            `json:"peers"`
+	ConfigHash     string                   `json:"config_hash"`
+	Active         bool                     `json:"active"`
+	Slice          *domain.RealmConfigSlice `json:"slice,omitempty"`
+	Peers          PeerDirectory            `json:"peers"`
+	LeaderEpoch    int64                    `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64                    `json:"scheduler_epoch,omitempty"`
 }
 
 // LeaseChecksRequest requests up to Max due checks from a Scheduler.
 type LeaseChecksRequest struct {
-	PollerName string `json:"poller_name"`
-	Realm      string `json:"realm"`
-	Max        int    `json:"max"`
+	PollerName     string `json:"poller_name"`
+	Realm          string `json:"realm"`
+	Max            int    `json:"max"`
+	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
 }
 
 type LeaseChecksResponse struct {
-	Checks []domain.CheckRequest `json:"checks"`
+	Checks         []domain.CheckRequest `json:"checks"`
+	LeaderEpoch    int64                 `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64                 `json:"scheduler_epoch,omitempty"`
 }
 
 type SubmitResultsRequest struct {
-	PollerName string               `json:"poller_name"`
-	Results    []domain.CheckResult `json:"results"`
+	PollerName     string               `json:"poller_name"`
+	Results        []domain.CheckResult `json:"results"`
+	LeaderEpoch    int64                `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64                `json:"scheduler_epoch,omitempty"`
 }
 
 type LeaseActionsRequest struct {
 	ReactionnerName string `json:"reactionner_name"`
 	Realm           string `json:"realm"`
 	Max             int    `json:"max"`
+	LeaderEpoch     int64  `json:"leader_epoch,omitempty"`
+	SchedulerEpoch  int64  `json:"scheduler_epoch,omitempty"`
 }
 
 type LeaseActionsResponse struct {
-	Actions []domain.NotificationRequest `json:"actions"`
+	Actions        []domain.NotificationRequest `json:"actions"`
+	LeaderEpoch    int64                        `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64                        `json:"scheduler_epoch,omitempty"`
 }
 
 type SubmitActionResultsRequest struct {
 	ReactionnerName string                      `json:"reactionner_name"`
 	Results         []domain.NotificationResult `json:"results"`
+	LeaderEpoch     int64                       `json:"leader_epoch,omitempty"`
+	SchedulerEpoch  int64                       `json:"scheduler_epoch,omitempty"`
+}
+
+// CommandRequest carries an external operator command along with HA fencing epochs.
+type CommandRequest struct {
+	domain.ExternalCommand
+	LeaderEpoch    int64 `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64 `json:"scheduler_epoch,omitempty"`
 }
 
 type BrokBatchResponse struct {
-	Broks   []domain.Brok `json:"broks"`
-	LastSeq uint64        `json:"last_seq"`
-	Reset   bool          `json:"reset"`
+	Broks          []domain.Brok `json:"broks"`
+	LastSeq        uint64        `json:"last_seq"`
+	Reset          bool          `json:"reset"`
+	LeaderEpoch    int64         `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64         `json:"scheduler_epoch,omitempty"`
 }
 
 type PassiveCheckRequest struct {
-	HostName    string `json:"host_name"`
-	ServiceDesc string `json:"service_desc,omitempty"`
-	ExitCode    int    `json:"exit_code"`
-	Output      string `json:"output"`
-	PerfdataRaw string `json:"perfdata_raw,omitempty"`
-	Author      string `json:"author,omitempty"`
+	HostName       string `json:"host_name"`
+	ServiceDesc    string `json:"service_desc,omitempty"`
+	ExitCode       int    `json:"exit_code"`
+	Output         string `json:"output"`
+	PerfdataRaw    string `json:"perfdata_raw,omitempty"`
+	Author         string `json:"author,omitempty"`
+	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
 }
 
 type TopologySnapshot struct {
-	ConfigHash string              `json:"config_hash"`
-	Source     string              `json:"source"`
-	Realms     []domain.Realm      `json:"realms"`
-	Daemons    []domain.DaemonInfo `json:"daemons"`
-	Counts     map[string]int      `json:"counts,omitempty"`
+	ConfigHash  string              `json:"config_hash"`
+	Source      string              `json:"source"`
+	Realms      []domain.Realm      `json:"realms"`
+	Daemons     []domain.DaemonInfo `json:"daemons"`
+	Counts      map[string]int      `json:"counts,omitempty"`
+	LeaderEpoch int64               `json:"leader_epoch,omitempty"`
 }
 
 type ReloadResponse struct {
@@ -123,10 +171,11 @@ type ConfigFilesResponse struct {
 
 // SaveConfigFileRequest validates and atomically writes a .cfg file on the Arbiter.
 type SaveConfigFileRequest struct {
-	Path    string `json:"path"`
-	Content string `json:"content"`
-	Author  string `json:"author,omitempty"`
-	Message string `json:"message,omitempty"`
+	Path           string `json:"path"`
+	Content        string `json:"content"`
+	Author         string `json:"author,omitempty"`
+	Message        string `json:"message,omitempty"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
 }
 
 // SaveConfigFileResponse returns previous content (for revision tracking) and reload result.

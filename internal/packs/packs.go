@@ -7,20 +7,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
 //go:embed data
 var embeddedFS embed.FS
-
-var (
-	packRegistry map[string]domain.PackManifest
-	packOrder    []string
-)
 
 type packMeta struct {
 	Name        string   `json:"name"`
@@ -30,61 +28,93 @@ type packMeta struct {
 	Tags        []string `json:"tags"`
 }
 
-func init() {
-	loaded, order, err := loadEmbeddedPacks()
-	if err != nil {
-		panic(fmt.Sprintf("packs: failed to load embedded packs: %v", err))
-	}
-	packRegistry = loaded
-	packOrder = order
+// Registry stores monitoring packs loaded from embedded assets and/or on-disk
+// directories with thread-safe lookup, rendering, and installation.
+type Registry struct {
+	mu    sync.RWMutex
+	packs map[string]domain.PackManifest
 }
 
-func loadEmbeddedPacks() (map[string]domain.PackManifest, []string, error) {
-	entries, err := fs.ReadDir(embeddedFS, "data")
+// NewRegistry returns an empty composable monitoring pack Registry.
+func NewRegistry() *Registry {
+	return &Registry{
+		packs: make(map[string]domain.PackManifest),
+	}
+}
+
+// NewEmbeddedRegistry builds a Registry populated with all built-in embedded
+// monitoring packs without panicking on initialization errors.
+func NewEmbeddedRegistry() (*Registry, error) {
+	r := NewRegistry()
+	if err := r.loadFromFS(embeddedFS, "data"); err != nil {
+		return nil, fmt.Errorf("load embedded packs: %w", err)
+	}
+	return r, nil
+}
+
+// LoadDir loads monitoring pack subdirectories from an on-disk directory into r,
+// merging with (or overriding) existing entries by canonical lowercase pack name.
+func (r *Registry) LoadDir(dir string) error {
+	info, err := os.Stat(dir)
 	if err != nil {
-		return nil, nil, err
+		return fmt.Errorf("stat packs dir %q: %w", dir, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("packs path %q is not a directory", dir)
+	}
+	return r.loadFromFS(os.DirFS(dir), ".")
+}
+
+func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
+	entries, err := fs.ReadDir(fsys, root)
+	if err != nil {
+		return err
 	}
 
-	reg := make(map[string]domain.PackManifest, len(entries))
-	order := make([]string, 0, len(entries))
-
+	loaded := make(map[string]domain.PackManifest, len(entries))
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
 		dirName := entry.Name()
-		dirPath := path.Join("data", dirName)
+		dirPath := dirName
+		if root != "." && root != "" {
+			dirPath = path.Join(root, dirName)
+		}
 
-		metaBytes, err := embeddedFS.ReadFile(path.Join(dirPath, "pack.json"))
+		metaBytes, err := fs.ReadFile(fsys, path.Join(dirPath, "pack.json"))
 		if err != nil {
-			return nil, nil, fmt.Errorf("read %s/pack.json: %w", dirName, err)
+			return fmt.Errorf("read %s/pack.json: %w", dirName, err)
 		}
 		var meta packMeta
 		if err := json.Unmarshal(metaBytes, &meta); err != nil {
-			return nil, nil, fmt.Errorf("parse %s/pack.json: %w", dirName, err)
+			return fmt.Errorf("parse %s/pack.json: %w", dirName, err)
 		}
 		name := strings.ToLower(strings.TrimSpace(meta.Name))
 		if name == "" {
 			name = strings.ToLower(dirName)
 		}
+		if !isValidPackName(name) {
+			return fmt.Errorf("invalid pack name %q in %s/pack.json", name, dirName)
+		}
 
-		fileEntries, err := fs.ReadDir(embeddedFS, dirPath)
+		fileEntries, err := fs.ReadDir(fsys, dirPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("read dir %s: %w", dirPath, err)
+			return fmt.Errorf("read dir %s: %w", dirPath, err)
 		}
 		files := make(map[string]string)
 		for _, fe := range fileEntries {
 			if fe.IsDir() || !strings.HasSuffix(strings.ToLower(fe.Name()), ".cfg") {
 				continue
 			}
-			content, err := embeddedFS.ReadFile(path.Join(dirPath, fe.Name()))
+			content, err := fs.ReadFile(fsys, path.Join(dirPath, fe.Name()))
 			if err != nil {
-				return nil, nil, fmt.Errorf("read %s/%s: %w", dirName, fe.Name(), err)
+				return fmt.Errorf("read %s/%s: %w", dirName, fe.Name(), err)
 			}
 			files[fe.Name()] = string(content)
 		}
 
-		reg[name] = domain.PackManifest{
+		loaded[name] = domain.PackManifest{
 			Name:        name,
 			Version:     meta.Version,
 			Description: meta.Description,
@@ -92,37 +122,58 @@ func loadEmbeddedPacks() (map[string]domain.PackManifest, []string, error) {
 			Tags:        append([]string(nil), meta.Tags...),
 			Files:       files,
 		}
-		order = append(order, name)
 	}
 
-	sort.Strings(order)
-	return reg, order, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.packs == nil {
+		r.packs = make(map[string]domain.PackManifest, len(loaded))
+	}
+	for k, v := range loaded {
+		r.packs[k] = v
+	}
+	return nil
 }
 
-// List returns all built-in monitoring packs in deterministic sorted order.
-func List() []domain.PackManifest {
-	out := make([]domain.PackManifest, 0, len(packOrder))
-	for _, name := range packOrder {
-		out = append(out, cloneManifest(packRegistry[name]))
+// List returns all monitoring packs in r in deterministic sorted name order.
+func (r *Registry) List() []domain.PackManifest {
+	if r == nil {
+		return nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	names := make([]string, 0, len(r.packs))
+	for name := range r.packs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	out := make([]domain.PackManifest, 0, len(names))
+	for _, name := range names {
+		out = append(out, cloneManifest(r.packs[name]))
 	}
 	return out
 }
 
-// Get looks up a built-in monitoring pack by name.
-func Get(name string) (domain.PackManifest, bool) {
+// Get looks up a monitoring pack by name (case-insensitive) and returns a deep copy.
+func (r *Registry) Get(name string) (domain.PackManifest, bool) {
+	if r == nil {
+		return domain.PackManifest{}, false
+	}
 	key := strings.ToLower(strings.TrimSpace(name))
-	m, ok := packRegistry[key]
+	r.mu.RLock()
+	m, ok := r.packs[key]
+	r.mu.RUnlock()
 	if !ok {
 		return domain.PackManifest{}, false
 	}
 	return cloneManifest(m), true
 }
 
-// RenderPackFile renders a monitoring pack into a single installable .cfg file
-// whose templates, commands, triggers, and discovery rules are prefixed cleanly
-// to avoid collisions with existing cluster configurations.
-func RenderPackFile(name string) (filename, content string, ok bool) {
-	m, exists := Get(name)
+// RenderPackFile renders a monitoring pack into a single installable .cfg file.
+func (r *Registry) RenderPackFile(name string) (filename, content string, ok bool) {
+	m, exists := r.Get(name)
 	if !exists {
 		return "", "", false
 	}
@@ -164,6 +215,99 @@ func RenderPackFile(name string) (filename, content string, ok bool) {
 	}
 
 	return fmt.Sprintf("pack-%s.cfg", m.Name), buf.String(), true
+}
+
+// Install renders pack name and writes it as pack-<name>.cfg inside destDir,
+// creating destDir if needed and returning the written file path.
+func (r *Registry) Install(name, destDir string) (string, error) {
+	if r == nil {
+		return "", fmt.Errorf("pack registry not initialized: %w", domain.ErrInvalidConfig)
+	}
+	if strings.TrimSpace(destDir) == "" {
+		return "", fmt.Errorf("destination directory is required: %w", domain.ErrValidation)
+	}
+	filename, content, ok := r.RenderPackFile(name)
+	if !ok {
+		return "", fmt.Errorf("unknown monitoring pack %q: %w", name, domain.ErrNotFound)
+	}
+	if strings.ContainsAny(filename, `/\`) || strings.Contains(filename, "..") {
+		return "", fmt.Errorf("unsafe pack filename %q: %w", filename, domain.ErrValidation)
+	}
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return "", fmt.Errorf("create pack destination %s: %w", destDir, err)
+	}
+	target := filepath.Join(destDir, filename)
+	if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
+		return "", fmt.Errorf("write pack file %s: %w", target, err)
+	}
+	return target, nil
+}
+
+// Lazy-initialized default embedded registry for package-level backward compatibility.
+var (
+	defaultOnce sync.Once
+	defaultReg  *Registry
+	defaultErr  error
+)
+
+func getDefaultRegistry() (*Registry, error) {
+	defaultOnce.Do(func() {
+		defaultReg, defaultErr = NewEmbeddedRegistry()
+	})
+	return defaultReg, defaultErr
+}
+
+// List returns all built-in monitoring packs in deterministic sorted order.
+func List() []domain.PackManifest {
+	r, err := getDefaultRegistry()
+	if err != nil || r == nil {
+		return nil
+	}
+	return r.List()
+}
+
+// Get looks up a built-in monitoring pack by name.
+func Get(name string) (domain.PackManifest, bool) {
+	r, err := getDefaultRegistry()
+	if err != nil || r == nil {
+		return domain.PackManifest{}, false
+	}
+	return r.Get(name)
+}
+
+// RenderPackFile renders a built-in monitoring pack into a single installable .cfg file.
+func RenderPackFile(name string) (filename, content string, ok bool) {
+	r, err := getDefaultRegistry()
+	if err != nil || r == nil {
+		return "", "", false
+	}
+	return r.RenderPackFile(name)
+}
+
+// Install renders and writes a built-in monitoring pack into destDir.
+func Install(name, destDir string) (string, error) {
+	r, err := getDefaultRegistry()
+	if err != nil {
+		return "", err
+	}
+	return r.Install(name, destDir)
+}
+
+func isValidPackName(name string) bool {
+	if name == "" || strings.Contains(name, "..") {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+		if i == 0 && (c == '.' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func cloneManifest(m domain.PackManifest) domain.PackManifest {

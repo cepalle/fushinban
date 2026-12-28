@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -13,9 +14,11 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
-type discoveryRuleProvider interface {
-	GetDiscoveryRules(context.Context) ([]domain.DiscoveryRule, error)
-}
+const (
+	maxDiscoveryTargetsLen = 2048
+	maxDiscoveryProbeMs    = 5000
+	maxDiscoveryTotalDur   = 30 * time.Second
+)
 
 func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -23,45 +26,64 @@ func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 		Ports     []int  `json:"ports"`
 		TimeoutMs int    `json:"timeout_ms"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		return
 	}
 	req.Targets = strings.TrimSpace(req.Targets)
 	if req.Targets == "" {
-		writeProblem(w, http.StatusBadRequest, "targets is required")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "targets is required")
+		return
+	}
+	if len(req.Targets) > maxDiscoveryTargetsLen {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("targets exceeds maximum length of %d characters", maxDiscoveryTargetsLen))
+		return
+	}
+	if len(req.Ports) > discovery.MaxPorts {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("ports count exceeds maximum of %d", discovery.MaxPorts))
 		return
 	}
 	if req.TimeoutMs < 0 {
-		writeProblem(w, http.StatusBadRequest, "timeout_ms must be >= 0")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "timeout_ms must be >= 0")
 		return
 	}
 	var timeout time.Duration
 	if req.TimeoutMs > 0 {
-		if req.TimeoutMs > 30000 {
-			req.TimeoutMs = 30000
+		if req.TimeoutMs > maxDiscoveryProbeMs {
+			req.TimeoutMs = maxDiscoveryProbeMs
 		}
 		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
 
+	// Enforce bounded concurrent scans so callers cannot exhaust sockets or CPU.
+	select {
+	case s.discoverySem <- struct{}{}:
+		defer func() { <-s.discoverySem }()
+	default:
+		w.Header().Set("Retry-After", "5")
+		writeProblemReq(w, r, http.StatusTooManyRequests, "discovery_busy", "maximum concurrent discovery scans already running")
+		return
+	}
+
 	var rules []domain.DiscoveryRule
-	if s.broker != nil {
-		if provider, ok := any(s.broker).(discoveryRuleProvider); ok {
-			fetched, err := provider.GetDiscoveryRules(r.Context())
-			if err != nil {
-				s.logger.Warn("failed to fetch discovery rules from broker; scanning without rules", "err", err)
-			} else {
-				rules = fetched
-			}
+	if s.discoveryRules != nil {
+		fetched, err := s.discoveryRules.GetDiscoveryRules(r.Context())
+		if err != nil {
+			s.logger.Warn("failed to fetch discovery rules from broker; scanning without rules", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		} else {
+			rules = fetched
 		}
 	}
 
-	actor := ""
-	if claims := currentClaims(r); claims != nil {
-		actor = claims.Username
-	}
+	actor := currentActor(r)
+	scanCtx, cancel := context.WithTimeout(r.Context(), maxDiscoveryTotalDur)
+	defer cancel()
 
-	run, err := discovery.Scan(r.Context(), discovery.ScanRequest{
+	scanner := s.discoveryScanner
+	if scanner == nil {
+		scanner = discovery.NewScanner(discovery.ScannerOptions{})
+	}
+	run, err := scanner.Scan(scanCtx, discovery.ScanRequest{
 		Targets:     req.Targets,
 		Ports:       req.Ports,
 		Timeout:     timeout,
@@ -69,11 +91,16 @@ func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 		TriggeredBy: actor,
 	})
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			writeProblem(w, http.StatusGatewayTimeout, err.Error())
+		if errors.Is(err, discovery.ErrScanConcurrencyLimit) {
+			w.Header().Set("Retry-After", "5")
+			writeProblemReq(w, r, http.StatusTooManyRequests, "discovery_busy", "maximum concurrent discovery scans already running")
 			return
 		}
-		writeProblem(w, http.StatusBadRequest, err.Error())
+		if errors.Is(err, context.DeadlineExceeded) {
+			writeProblemReq(w, r, http.StatusGatewayTimeout, "scan_timeout", "discovery scan timed out")
+			return
+		}
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_scan", err.Error())
 		return
 	}
 
@@ -81,10 +108,10 @@ func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 	run.Results = nonNilSlice(run.Results)
 
 	if err := s.store.SaveDiscoveryRun(r.Context(), run); err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "save discovery run failed", err)
 		return
 	}
-	_ = s.store.AppendAudit(r.Context(), actor, "DISCOVERY_SCAN", req.Targets, mustJSON(map[string]any{
+	s.audit(r.Context(), actor, "DISCOVERY_SCAN", req.Targets, mustJSON(map[string]any{
 		"run_id":      run.ID,
 		"ports":       run.Ports,
 		"hosts_found": run.HostsFound,
@@ -95,7 +122,7 @@ func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListDiscoveryRuns(w http.ResponseWriter, r *http.Request) {
 	runs, err := s.store.ListDiscoveryRuns(r.Context(), 50)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list discovery runs failed", err)
 		return
 	}
 	for i := range runs {

@@ -461,117 +461,13 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup) (domain.ServiceSt
 	}
 }
 
-// Evaluate computes the aggregate ServiceState, explanation, and dependencies for node.
+// Evaluate computes the aggregate ServiceState, bounded explanation, and dependencies
+// for node by compiling against lookup and evaluating the compiled rule.
 func Evaluate(node Node, lookup StateLookup) EvalResult {
-	seen := make(map[NodeID]bool)
-	var deps []NodeID
-	state, expl := evalNode(node, lookup, seen, &deps)
-	return EvalResult{
-		State:        state,
-		Explanation:  expl,
-		Dependencies: deps,
+	if node == nil {
+		return EvalResult{State: domain.ServiceUnknown, Explanation: "nil bp_rule node"}
 	}
-}
-
-func evalNode(node Node, lookup StateLookup, seen map[NodeID]bool, deps *[]NodeID) (domain.ServiceState, string) {
-	switch n := node.(type) {
-	case RefNode:
-		ids := expandRef(n, lookup)
-		if len(ids) == 0 {
-			return domain.ServiceUnknown, fmt.Sprintf("no match for %s", n.String())
-		}
-		if len(ids) == 1 {
-			id := ids[0]
-			if !seen[id] {
-				seen[id] = true
-				*deps = append(*deps, id)
-			}
-			st := lookupNodeState(id, lookup)
-			return st, fmt.Sprintf("%s=%s", id.String(), st.String())
-		}
-		worst := domain.ServiceOK
-		parts := make([]string, 0, len(ids))
-		for _, id := range ids {
-			if !seen[id] {
-				seen[id] = true
-				*deps = append(*deps, id)
-			}
-			st := lookupNodeState(id, lookup)
-			if st.Severity() > worst.Severity() {
-				worst = st
-			}
-			parts = append(parts, fmt.Sprintf("%s=%s", id.String(), st.String()))
-		}
-		return worst, fmt.Sprintf("%s -> %s (%s)", n.String(), worst.String(), strings.Join(parts, ", "))
-
-	case NotNode:
-		st, expl := evalNode(n.Inner, lookup, seen, deps)
-		var inv domain.ServiceState
-		switch st {
-		case domain.ServiceOK:
-			inv = domain.ServiceCritical
-		case domain.ServiceCritical, domain.ServiceWarning:
-			inv = domain.ServiceOK
-		default:
-			inv = domain.ServiceUnknown
-		}
-		return inv, fmt.Sprintf("NOT(%s)=%s", expl, inv.String())
-
-	case AndNode:
-		worst := domain.ServiceOK
-		parts := make([]string, 0, len(n.Items))
-		for _, it := range n.Items {
-			st, expl := evalNode(it, lookup, seen, deps)
-			if st.Severity() > worst.Severity() {
-				worst = st
-			}
-			parts = append(parts, expl)
-		}
-		return worst, fmt.Sprintf("AND(%s)=%s", strings.Join(parts, " & "), worst.String())
-
-	case OrNode:
-		best := domain.ServiceCritical
-		hasItem := false
-		parts := make([]string, 0, len(n.Items))
-		for _, it := range n.Items {
-			st, expl := evalNode(it, lookup, seen, deps)
-			if !hasItem || st.Severity() < best.Severity() {
-				best = st
-				hasItem = true
-			}
-			parts = append(parts, expl)
-		}
-		if !hasItem {
-			return domain.ServiceUnknown, "OR()=UNKNOWN"
-		}
-		return best, fmt.Sprintf("OR(%s)=%s", strings.Join(parts, " | "), best.String())
-
-	case ThresholdNode:
-		okCount := 0
-		nonCritCount := 0
-		parts := make([]string, 0, len(n.Items))
-		for _, it := range n.Items {
-			st, expl := evalNode(it, lookup, seen, deps)
-			if st == domain.ServiceOK {
-				okCount++
-			}
-			if st == domain.ServiceOK || st == domain.ServiceWarning {
-				nonCritCount++
-			}
-			parts = append(parts, expl)
-		}
-		var result domain.ServiceState
-		switch {
-		case okCount >= n.MinOK:
-			result = domain.ServiceOK
-		case nonCritCount >= n.MinOK:
-			result = domain.ServiceWarning
-		default:
-			result = domain.ServiceCritical
-		}
-		return result, fmt.Sprintf("%d of %d OK (need %d): [%s]=%s", okCount, len(n.Items), n.MinOK, strings.Join(parts, ", "), result.String())
-	}
-	return domain.ServiceUnknown, "unsupported bp_rule node"
+	return Compile(node, lookup).Evaluate(lookup)
 }
 
 func lookupNodeState(id NodeID, lookup StateLookup) domain.ServiceState {
@@ -813,14 +709,14 @@ func (p *parser) parseThresholdItem() (Node, error) {
 }
 
 func (p *parser) parseRef(allowCommaService bool) (Node, error) {
-	host, err := p.readAtom(true)
+	host, err := p.readAtom()
 	if err != nil {
 		return nil, err
 	}
 	var svc string
 	if allowCommaService && p.peek() == ',' {
 		p.pos++
-		svc, err = p.readAtom(false)
+		svc, err = p.readAtom()
 		if err != nil {
 			return nil, fmt.Errorf("expected service name after ',' in %q: %w", host, err)
 		}
@@ -828,15 +724,12 @@ func (p *parser) parseRef(allowCommaService bool) (Node, error) {
 	return RefNode{HostPattern: host, ServicePattern: svc}, nil
 }
 
-func (p *parser) readAtom(stopAtComma bool) (string, error) {
+func (p *parser) readAtom() (string, error) {
 	p.skipWS()
 	start := p.pos
 	for p.pos < len(p.src) {
 		ch := p.src[p.pos]
-		if ch == '&' || ch == '|' || ch == '(' || ch == ')' || ch == '!' {
-			break
-		}
-		if ch == ',' {
+		if ch == '&' || ch == '|' || ch == '(' || ch == ')' || ch == '!' || ch == ',' {
 			break
 		}
 		p.pos++
@@ -845,6 +738,5 @@ func (p *parser) readAtom(stopAtComma bool) (string, error) {
 	if raw == "" {
 		return "", fmt.Errorf("expected identifier at position %d", start)
 	}
-	_ = stopAtComma
 	return raw, nil
 }

@@ -7,8 +7,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
@@ -18,7 +19,7 @@ import (
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	ov, err := s.getOverviewSingleflight(r.Context())
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "overview query failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, ov)
@@ -36,14 +37,10 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		Sort:      q.Get("sort"),
 	})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list hosts failed", err)
 		return
 	}
-	if hosts == nil {
-		writeJSON(w, http.StatusOK, []any{})
-		return
-	}
-	writeJSON(w, http.StatusOK, hosts)
+	writePaginatedJSON(w, r, hosts, defaultPageLimit)
 }
 
 func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
@@ -51,14 +48,13 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 	host, err := s.store.GetHost(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeProblem(w, http.StatusNotFound, "host not found")
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "host not found")
 			return
 		}
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "get host failed", err)
 		return
 	}
-	// Fan out the 6 independent detail sub-queries concurrently (1 RTT wall-clock vs 6 serial).
-	ctx := r.Context()
+	// Fan out the 6 independent detail sub-queries concurrently and fail closed on any DB error.
 	var (
 		services  []domain.ServiceStatus
 		downtimes []domain.Downtime
@@ -66,19 +62,42 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		comments  []domain.Comment
 		history   []domain.StateHistoryEntry
 		metrics   []string
-		wg        sync.WaitGroup
 	)
-	wg.Add(6)
-	go func() { defer wg.Done(); services, _ = s.store.ListServices(ctx, store.ServiceFilter{HostName: name}) }()
-	go func() { defer wg.Done(); downtimes, _ = s.store.ListDowntimes(ctx, name, "", false) }()
-	go func() { defer wg.Done(); acks, _ = s.store.ListAcknowledgements(ctx, name, "", true) }()
-	go func() { defer wg.Done(); comments, _ = s.store.ListComments(ctx, name, "") }()
-	go func() {
-		defer wg.Done()
-		history, _ = s.store.ListStateHistory(ctx, store.HistoryFilter{HostName: name, Limit: 30})
-	}()
-	go func() { defer wg.Done(); metrics, _ = s.store.ListPerfdataMetrics(ctx, name, "") }()
-	wg.Wait()
+	g, gCtx := errgroup.WithContext(r.Context())
+	g.Go(func() error {
+		var qErr error
+		services, qErr = s.store.ListServices(gCtx, store.ServiceFilter{HostName: name})
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		downtimes, qErr = s.store.ListDowntimes(gCtx, name, "", false)
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		acks, qErr = s.store.ListAcknowledgements(gCtx, name, "", true)
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		comments, qErr = s.store.ListComments(gCtx, name, "")
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		history, qErr = s.store.ListStateHistory(gCtx, store.HistoryFilter{HostName: name, Limit: 30})
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		metrics, qErr = s.store.ListPerfdataMetrics(gCtx, name, "")
+		return qErr
+	})
+	if err := g.Wait(); err != nil {
+		s.writeInternalError(w, r, "host detail sub-query failed", err)
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"host":             host,
@@ -105,14 +124,10 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		Sort:         q.Get("sort"),
 	})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list services failed", err)
 		return
 	}
-	if svcs == nil {
-		writeJSON(w, http.StatusOK, []any{})
-		return
-	}
-	writeJSON(w, http.StatusOK, svcs)
+	writePaginatedJSON(w, r, svcs, defaultPageLimit)
 }
 
 func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
@@ -121,32 +136,50 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 	svc, err := s.store.GetService(r.Context(), hostName, desc)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeProblem(w, http.StatusNotFound, "service not found")
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "service not found")
 			return
 		}
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "get service failed", err)
 		return
 	}
-	// Fan out the 5 independent service detail sub-queries concurrently.
-	ctx := r.Context()
+	// Fan out the 5 independent service detail sub-queries concurrently and fail closed on any DB error.
 	var (
 		downtimes []domain.Downtime
 		acks      []domain.Acknowledgement
 		comments  []domain.Comment
 		history   []domain.StateHistoryEntry
 		metrics   []string
-		wg        sync.WaitGroup
 	)
-	wg.Add(5)
-	go func() { defer wg.Done(); downtimes, _ = s.store.ListDowntimes(ctx, hostName, desc, false) }()
-	go func() { defer wg.Done(); acks, _ = s.store.ListAcknowledgements(ctx, hostName, desc, true) }()
-	go func() { defer wg.Done(); comments, _ = s.store.ListComments(ctx, hostName, desc) }()
-	go func() {
-		defer wg.Done()
-		history, _ = s.store.ListStateHistory(ctx, store.HistoryFilter{HostName: hostName, ServiceDesc: desc, Limit: 30})
-	}()
-	go func() { defer wg.Done(); metrics, _ = s.store.ListPerfdataMetrics(ctx, hostName, desc) }()
-	wg.Wait()
+	g, gCtx := errgroup.WithContext(r.Context())
+	g.Go(func() error {
+		var qErr error
+		downtimes, qErr = s.store.ListDowntimes(gCtx, hostName, desc, false)
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		acks, qErr = s.store.ListAcknowledgements(gCtx, hostName, desc, true)
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		comments, qErr = s.store.ListComments(gCtx, hostName, desc)
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		history, qErr = s.store.ListStateHistory(gCtx, store.HistoryFilter{HostName: hostName, ServiceDesc: desc, Limit: 30})
+		return qErr
+	})
+	g.Go(func() error {
+		var qErr error
+		metrics, qErr = s.store.ListPerfdataMetrics(gCtx, hostName, desc)
+		return qErr
+	})
+	if err := g.Wait(); err != nil {
+		s.writeInternalError(w, r, "service detail sub-query failed", err)
+		return
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":          svc,
@@ -161,10 +194,10 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleProblems(w http.ResponseWriter, r *http.Request) {
 	probs, err := s.store.ListRootProblems(r.Context())
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list root problems failed", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, nonNilSlice(probs))
+	writePaginatedJSON(w, r, probs, defaultPageLimit)
 }
 
 func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
@@ -173,7 +206,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 	svc := q.Get("service")
 	metric := q.Get("metric")
 	if host == "" {
-		writeProblem(w, http.StatusBadRequest, "host parameter required")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "host parameter required")
 		return
 	}
 	var (
@@ -184,7 +217,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 		var err error
 		metrics, err = s.store.ListPerfdataMetrics(r.Context(), host, svc)
 		if err != nil {
-			writeProblem(w, http.StatusInternalServerError, err.Error())
+			s.writeInternalError(w, r, "list perfdata metrics failed", err)
 			return
 		}
 		haveMetrics = true
@@ -219,11 +252,16 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 		MaxPoints:   maxPts,
 	})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "query perfdata failed", err)
 		return
 	}
 	if !haveMetrics {
-		metrics, _ = s.store.ListPerfdataMetrics(r.Context(), host, svc)
+		var mErr error
+		metrics, mErr = s.store.ListPerfdataMetrics(r.Context(), host, svc)
+		if mErr != nil {
+			s.writeInternalError(w, r, "list perfdata metrics failed", mErr)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"metric":  metric,
@@ -250,21 +288,21 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	case "notification", "notifications":
 		items, err := s.store.ListNotifications(r.Context(), filter)
 		if err != nil {
-			writeProblem(w, http.StatusInternalServerError, err.Error())
+			s.writeInternalError(w, r, "list notifications failed", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, nonNilSlice(items))
 	case "audit":
 		items, err := s.store.ListAudit(r.Context(), filter)
 		if err != nil {
-			writeProblem(w, http.StatusInternalServerError, err.Error())
+			s.writeInternalError(w, r, "list audit log failed", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, nonNilSlice(items))
 	default:
 		items, err := s.store.ListStateHistory(r.Context(), filter)
 		if err != nil {
-			writeProblem(w, http.StatusInternalServerError, err.Error())
+			s.writeInternalError(w, r, "list state history failed", err)
 			return
 		}
 		writeJSON(w, http.StatusOK, nonNilSlice(items))
@@ -275,17 +313,21 @@ func (s *Server) handleLivestatus(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Query string `json:"query"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		return
 	}
 	res, err := ExecuteLivestatus(r.Context(), s.store, req.Query)
 	if err != nil {
 		status := livestatus.StatusCode(err)
+		if status >= 500 {
+			s.writeInternalError(w, r, "livestatus execution failed", err)
+			return
+		}
 		if status < 400 || status >= 600 {
 			status = http.StatusBadRequest
 		}
-		writeProblem(w, status, err.Error())
+		writeProblemReq(w, r, status, "invalid_query", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, res)

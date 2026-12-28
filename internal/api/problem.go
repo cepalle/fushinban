@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package api
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/cepalle/shinken-go/internal/config"
+)
+
+const (
+	requestIDKey ctxKey = "shinken_request_id"
+
+	defaultPageLimit = 1000
+	maxPageLimit     = 5000
+)
+
+// ProblemDetails implements RFC 7807 Problem Details for HTTP APIs.
+type ProblemDetails struct {
+	Type      string                   `json:"type"`
+	Title     string                   `json:"title"`
+	Status    int                      `json:"status"`
+	Detail    string                   `json:"detail"`
+	Code      string                   `json:"code,omitempty"`
+	RequestID string                   `json:"request_id,omitempty"`
+	Errors    []config.ValidationIssue `json:"errors,omitempty"`
+}
+
+// RequestIDFromContext returns the correlation ID attached by requestIDMiddleware.
+func RequestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(requestIDKey).(string)
+	return v
+}
+
+func defaultProblemCode(status int) string {
+	switch status {
+	case http.StatusBadRequest:
+		return "bad_request"
+	case http.StatusUnauthorized:
+		return "unauthorized"
+	case http.StatusForbidden:
+		return "forbidden"
+	case http.StatusNotFound:
+		return "not_found"
+	case http.StatusConflict:
+		return "conflict"
+	case http.StatusPreconditionFailed:
+		return "precondition_failed"
+	case http.StatusRequestEntityTooLarge:
+		return "payload_too_large"
+	case http.StatusUnprocessableEntity:
+		return "validation_failed"
+	case http.StatusTooManyRequests:
+		return "rate_limit_exceeded"
+	case http.StatusBadGateway:
+		return "bad_gateway"
+	case http.StatusServiceUnavailable:
+		return "service_unavailable"
+	case http.StatusGatewayTimeout:
+		return "gateway_timeout"
+	default:
+		return "internal_error"
+	}
+}
+
+func writeProblem(w http.ResponseWriter, status int, detail string) {
+	writeProblemWithErrors(w, nil, status, defaultProblemCode(status), detail, nil)
+}
+
+func writeProblemReq(w http.ResponseWriter, r *http.Request, status int, code, detail string) {
+	if code == "" {
+		code = defaultProblemCode(status)
+	}
+	writeProblemWithErrors(w, r, status, code, detail, nil)
+}
+
+func writeValidationProblem(w http.ResponseWriter, r *http.Request, detail string, issues []config.ValidationIssue) {
+	writeProblemWithErrors(w, r, http.StatusUnprocessableEntity, "validation_failed", detail, issues)
+}
+
+func writeProblemWithErrors(w http.ResponseWriter, r *http.Request, status int, code, detail string, issues []config.ValidationIssue) {
+	if code == "" {
+		code = defaultProblemCode(status)
+	}
+	reqID := ""
+	if r != nil {
+		reqID = RequestIDFromContext(r.Context())
+	}
+	p := ProblemDetails{
+		Type:      "https://shinken.dev/problems/" + code,
+		Title:     http.StatusText(status),
+		Status:    status,
+		Detail:    detail,
+		Code:      code,
+		RequestID: reqID,
+		Errors:    issues,
+	}
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(p)
+}
+
+func (s *Server) writeInternalError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	reqID := ""
+	path := ""
+	if r != nil {
+		reqID = RequestIDFromContext(r.Context())
+		path = r.URL.Path
+	}
+	s.logger.Error(msg, "request_id", reqID, "path", path, "err", err)
+	writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "internal server error")
+}
+
+func (s *Server) writeBadGatewayError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	reqID := ""
+	path := ""
+	if r != nil {
+		reqID = RequestIDFromContext(r.Context())
+		path = r.URL.Path
+	}
+	s.logger.Warn(msg, "request_id", reqID, "path", path, "err", err)
+	writeProblemReq(w, r, http.StatusBadGateway, "upstream_unavailable", "upstream cluster daemon unavailable")
+}
+
+func (s *Server) audit(ctx context.Context, actor, action, target string, details json.RawMessage) {
+	if s.store == nil {
+		return
+	}
+	if err := s.store.AppendAudit(ctx, actor, action, target, details); err != nil {
+		s.logger.Warn("audit log append failed",
+			"request_id", RequestIDFromContext(ctx),
+			"actor", actor,
+			"action", action,
+			"target", target,
+			"err", err,
+		)
+	}
+}
+
+func encodeCursor(offset int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte("o:" + strconv.Itoa(offset)))
+}
+
+func decodeCursor(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, nil
+	}
+	b, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return 0, errors.New("invalid cursor")
+	}
+	s := string(b)
+	if !strings.HasPrefix(s, "o:") {
+		return 0, errors.New("invalid cursor")
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(s, "o:"))
+	if err != nil || n < 0 {
+		return 0, errors.New("invalid cursor")
+	}
+	return n, nil
+}
+
+// writePaginatedJSON applies optional ?limit=, ?cursor=/offset=, and ?envelope=true
+// pagination while preserving default JSON array responses for existing clients.
+func writePaginatedJSON[T any](w http.ResponseWriter, r *http.Request, items []T, defaultLim int) {
+	if defaultLim <= 0 {
+		defaultLim = defaultPageLimit
+	}
+	q := r.URL.Query()
+	limit := defaultLim
+	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+		parsed, err := strconv.Atoi(rawLim)
+		if err != nil || parsed <= 0 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "limit must be a positive integer")
+			return
+		}
+		if parsed > maxPageLimit {
+			parsed = maxPageLimit
+		}
+		limit = parsed
+	}
+
+	offset := 0
+	if rawCursor := strings.TrimSpace(q.Get("cursor")); rawCursor != "" {
+		parsed, err := decodeCursor(rawCursor)
+		if err != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
+			return
+		}
+		offset = parsed
+	} else if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil || parsed < 0 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "offset must be a non-negative integer")
+			return
+		}
+		offset = parsed
+	}
+
+	total := len(items)
+	var page []T
+	var nextCursor string
+	if offset < total {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		page = items[offset:end]
+		if end < total {
+			nextCursor = encodeCursor(end)
+		}
+	}
+	if page == nil {
+		page = []T{}
+	}
+
+	w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	if nextCursor != "" {
+		w.Header().Set("X-Next-Cursor", nextCursor)
+	}
+
+	envParam := strings.ToLower(strings.TrimSpace(q.Get("envelope")))
+	if envParam == "true" || envParam == "1" {
+		resp := map[string]any{
+			"items": page,
+			"total": total,
+			"limit": limit,
+		}
+		if nextCursor != "" {
+			resp["next_cursor"] = nextCursor
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}

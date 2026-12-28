@@ -83,7 +83,7 @@ func decodeNRPEv2Packet(raw [nrpePacketSizeV2]byte) (nrpePacketV2, error) {
 	return pkt, nil
 }
 
-func checkNRPE(ctx context.Context, args []string) (int, string) {
+func checkNRPE(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_nrpe", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "NRPE target host")
@@ -132,24 +132,26 @@ func checkNRPE(ctx context.Context, args []string) (int, string) {
 	}
 
 	addr := net.JoinHostPort(targetHost, strconv.Itoa(*port))
-	var conn net.Conn
-	if *noTLS {
-		conn, err = sharedNetDialer.DialContext(ctx, "tcp", addr)
-	} else {
-		tlsDialer := &tls.Dialer{
-			NetDialer: sharedNetDialer,
-			Config: &tls.Config{
-				ServerName:         targetHost,
-				InsecureSkipVerify: *insecure, //nolint:gosec
-				ClientSessionCache: sharedTLSSessionCache,
-			},
-		}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", addr)
-	}
+	rawConn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return 2, fmt.Sprintf("NRPE CRITICAL - connect %s failed: %v", addr, err)
 	}
-	defer conn.Close()
+
+	var conn net.Conn = rawConn
+	if !*noTLS {
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName:         targetHost,
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in for self-signed NRPE agents
+			ClientSessionCache: env.TLSSessionCache,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return 2, fmt.Sprintf("NRPE CRITICAL - connect %s failed: %v", addr, err)
+		}
+		conn = tlsConn
+	}
+	defer func() { _ = conn.Close() }()
 
 	deadline := time.Now().Add(nrpeDefaultDeadline)
 	if dl, ok := ctx.Deadline(); ok {

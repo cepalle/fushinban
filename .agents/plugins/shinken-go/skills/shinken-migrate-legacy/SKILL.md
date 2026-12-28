@@ -15,22 +15,22 @@ Follow this strict 6-phase runbook to migrate an existing **Shinken 2.x** or **N
 
 ## Helper Scripts & Mapping Reference
 
-- Bash automation script (Linux/macOS): [scripts/zero-loss-migrate.sh](./scripts/zero-loss-migrate.sh)
+- Bash automation script (Linux/macOS BSD-portable): [scripts/zero-loss-migrate.sh](./scripts/zero-loss-migrate.sh)
 - PowerShell automation script (Windows): [scripts/zero-loss-migrate.ps1](./scripts/zero-loss-migrate.ps1)
 - Detailed directive/module/plugin/state mapping: [references/legacy-mapping-guide.md](./references/legacy-mapping-guide.md)
 
 ## Non-Negotiable Safety Invariants
 
 1. **NEVER modify or delete the client's original legacy configuration directory in place.**
-2. **ALWAYS create a timestamped read-only backup + SHA-256 manifest** of BOTH config (`/etc/shinken` or `/etc/nagios`) AND state/history (`/var/lib/shinken`, `/var/log/shinken`) before converting or importing anything.
-3. **ALWAYS verify object-count parity** (hosts, services, contacts, commands, groups, dependencies) between the legacy config and the migrated Shinken-Go config before cutover.
-4. **ALWAYS dry-run the data import** (`shinken import-legacy-data --dry-run`) before writing to PostgreSQL 16.
+2. **ALWAYS create a timestamped read-only backup + SHA-256 manifest** of ALL inputs — config (`/etc/shinken` or `/etc/nagios`), retention/state (`/var/lib/shinken`), logs (`/var/log/shinken`), and perfdata spools — before converting or importing anything.
+3. **ALWAYS verify object-count parity** (`hosts`, `services`, `contacts`, `commands`, `timeperiods`) between the legacy config and the migrated Shinken-Go config and abort on any mismatch before cutover.
+4. **ALWAYS dry-run the data import** (`shinken import-legacy-data --dry-run`) before writing to PostgreSQL 16, and pass PostgreSQL credentials via `SHINKEN_DATABASE_URL` environment variable (never `--database-url` CLI argv).
 
 ---
 
 ## Phase 1 — Immutable Backup (Preserve 100% of Legacy Config & Data)
 
-Archive the entire legacy installation into a timestamped backup folder and record SHA-256 checksums:
+Archive the entire legacy installation into a timestamped backup folder and record SHA-256 checksums (POSIX/macOS-portable):
 
 ```bash
 TS=$(date -u +%Y%m%dT%H%M%SZ)
@@ -38,18 +38,20 @@ BACKUP_DIR="/var/backups/shinken-migration-${TS}"
 mkdir -p "${BACKUP_DIR}"
 
 # Preserve original configuration untouched
-cp -a /etc/shinken "${BACKUP_DIR}/legacy-config-original"
+cp -Rp /etc/shinken "${BACKUP_DIR}/legacy-config-original"
 # Preserve runtime state, retention, logs & perfdata
-cp -a /var/lib/shinken "${BACKUP_DIR}/legacy-state-original"
-cp -a /var/log/shinken "${BACKUP_DIR}/legacy-logs-original"
+cp -Rp /var/lib/shinken "${BACKUP_DIR}/legacy-state-original"
+cp -Rp /var/log/shinken "${BACKUP_DIR}/legacy-logs-original"
 # Preserve custom plugins (if present)
-[ -d /usr/lib/nagios/plugins ] && cp -a /usr/lib/nagios/plugins "${BACKUP_DIR}/legacy-plugins-original"
+[ -d /usr/lib/nagios/plugins ] && cp -Rp /usr/lib/nagios/plugins "${BACKUP_DIR}/legacy-plugins-original"
 
-# Generate tamper-evident checksum manifest
-(cd "${BACKUP_DIR}" && find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+# Generate tamper-evident checksum manifest (works on Linux and stock macOS)
+(cd "${BACKUP_DIR}" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | while IFS= read -r f; do
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$f"; else shasum -a 256 "$f"; fi
+done > SHA256SUMS)
 ```
 
-*(Or run `[scripts/zero-loss-migrate.sh](./scripts/zero-loss-migrate.sh)` / `[scripts/zero-loss-migrate.ps1](./scripts/zero-loss-migrate.ps1)` which executes Phases 1–5 automatically with parity checks.)*
+*(Or run `[scripts/zero-loss-migrate.sh](./scripts/zero-loss-migrate.sh)` / `[scripts/zero-loss-migrate.ps1](./scripts/zero-loss-migrate.ps1)` which executes Phases 1–5 automatically with strict parity enforcement.)*
 
 ---
 
@@ -61,7 +63,7 @@ Validate the untouched legacy copy **directly** using Shinken-Go's native legacy
 shinken check-config --config-dir "${BACKUP_DIR}/legacy-config-original"
 ```
 
-Record the exact baseline object counts (`hosts`, `services`, `commands`, `contacts`, `realms`, `service_deps`).
+Record the exact baseline object counts (`hosts`, `services`, `commands`, `contacts`, `timeperiods`, `realms`, `service_deps`).
 
 ---
 
@@ -94,11 +96,9 @@ shinken check-config --config-dir /etc/shinken-go
 ```
 
 Confirm:
-- `hosts` count in `/etc/shinken-go` == baseline `hosts` count.
-- `services` count in `/etc/shinken-go` == baseline `services` count.
-- `contacts` count in `/etc/shinken-go` == baseline `contacts` count.
+- `hosts`, `services`, `contacts`, `commands`, and `timeperiods` counts in `/etc/shinken-go` match baseline counts exactly.
 - Review every item in `warnings` from `migration-report.json`:
-  - **Custom external plugins** (e.g. `check_custom_oracle.sh`): preserved untouched; copy them to `/opt/shinken-go/plugins` and run Poll/All-in-One with `--allow-external-plugins --plugin-dir /opt/shinken-go/plugins`.
+  - **Custom external plugins** (e.g. `check_custom_oracle.sh`): preserved untouched; copy them to `/opt/shinken-go/plugins` and run Poller/All-in-One with `--allow-external-plugins --plugin-dir /opt/shinken-go/plugins`.
   - **Legacy Python `.trig` triggers**: rewrite into safe declarative `define trigger { ... }` blocks in `/etc/shinken-go/advanced.cfg` (see `shinken-customize`).
   - **Legacy `poller_tag` / `reactionner_tag`**: map to `define realm` + `realm` on hosts/satellites if network segmentation is required.
   - **Legacy `define module`**: verify each mapped native replacement (Livestatus `:6557`, NSCA `:5667`, PostgreSQL retention, React WebUI, OIDC SSO).
@@ -111,9 +111,12 @@ Confirm:
 
 Import **every** runtime object and historical record into PostgreSQL 16 BEFORE starting the new Schedulers so Schedulers hydrate 100% of existing state, silences, and acknowledgements on first boot!
 
+Always pass PostgreSQL credentials via the `SHINKEN_DATABASE_URL` environment variable rather than `--database-url` CLI flags so credentials are never exposed in `ps` / `/proc/*/cmdline`.
+
 1. **Apply PostgreSQL 16 schema migrations**:
    ```bash
-   shinken migrate --database-url "${SHINKEN_DATABASE_URL}"
+   export SHINKEN_DATABASE_URL="postgres://shinken:...@db.internal:5432/shinken?sslmode=require"
+   shinken migrate
    ```
 2. **If legacy Shinken used Python `pickle-retention-file` (`retention.dat` pickle)**:
    Export it to standard Nagios flat `retention.dat` / `status.dat` format while the old instance is still readable (e.g. via Livestatus dump or `status.dat`), or point directly at Nagios/Shinken `retention.dat` / `status.dat`.
@@ -128,7 +131,6 @@ Import **every** runtime object and historical record into PostgreSQL 16 BEFORE 
 4. **Execute idempotent zero-loss import + hourly rollups**:
    ```bash
    shinken import-legacy-data \
-     --database-url "${SHINKEN_DATABASE_URL}" \
      --retention-file "${BACKUP_DIR}/legacy-state-original/retention.dat" \
      --log-files "${BACKUP_DIR}/legacy-logs-original/nagios.log,${BACKUP_DIR}/legacy-logs-original/archives" \
      --perfdata-files "${BACKUP_DIR}/legacy-state-original/perfdata" \

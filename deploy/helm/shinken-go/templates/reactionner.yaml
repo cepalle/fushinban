@@ -3,12 +3,13 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $fullname }}-reactionner
+  name: {{ $fullname }}-reactionner-headless
   labels:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "reactionner") | nindent 4 }}
 spec:
-  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
   ports:
     - name: rpc
       port: {{ .Values.reactionner.port }}
@@ -18,13 +19,15 @@ spec:
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "reactionner") | nindent 4 }}
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $fullname }}-reactionner
   labels:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "reactionner") | nindent 4 }}
 spec:
+  serviceName: {{ $fullname }}-reactionner-headless
+  podManagementPolicy: Parallel
   replicas: {{ .Values.reactionner.replicas }}
   selector:
     matchLabels:
@@ -35,12 +38,15 @@ spec:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "reactionner") | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "reactionner") | nindent 6 }}
       containers:
         - name: reactionner
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -50,13 +56,13 @@ spec:
           args:
             - reactionner
             - --name
-            - reactionner-1
+            - $(POD_NAME)
             - --realm
             - {{ .Values.reactionner.realm | quote }}
             - --listen
             - {{ printf ":%v" .Values.reactionner.port | quote }}
             - --advertise
-            - {{ printf "%s-reactionner" $fullname | quote }}
+            - {{ printf "$(POD_NAME).%s-reactionner-headless" $fullname | quote }}
             - --port
             - {{ .Values.reactionner.port | quote }}
           ports:
@@ -64,6 +70,10 @@ spec:
               containerPort: {{ .Values.reactionner.port }}
               protocol: TCP
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: SHINKEN_ALLOW_EXTERNAL_PLUGINS
               value: {{ .Values.reactionner.allowExternalPlugins | quote }}
             {{- if .Values.reactionner.pluginDir }}
@@ -74,10 +84,11 @@ spec:
             {{- with .Values.reactionner.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- if .Values.rpcTLS.enabled }}
+          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          {{- end }}
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -90,7 +101,7 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.reactionner.resources | nindent 12 }}
-      {{- if .Values.rpcTLS.enabled }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
-      {{- end }}

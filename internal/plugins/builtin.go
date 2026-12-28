@@ -15,61 +15,31 @@ import (
 	"runtime/metrics"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
-var (
-	sharedTLSSessionCache = tls.NewLRUClientSessionCache(4096)
-	sharedNetDialer       = &net.Dialer{
-		Timeout:   5 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	sharedHTTPClient = &http.Client{
-		Transport: &http.Transport{
-			DialContext:         sharedNetDialer.DialContext,
-			MaxIdleConns:        2048,
-			MaxIdleConnsPerHost: 16,
-			IdleConnTimeout:     30 * time.Second,
-			TLSHandshakeTimeout: 5 * time.Second,
-			ForceAttemptHTTP2:   true,
-			TLSClientConfig: &tls.Config{
-				ClientSessionCache: sharedTLSSessionCache,
-			},
-		},
-	}
-	sharedHTTPInsecureClient = &http.Client{
-		Transport: &http.Transport{
-			DialContext:         sharedNetDialer.DialContext,
-			MaxIdleConns:        2048,
-			MaxIdleConnsPerHost: 16,
-			IdleConnTimeout:     30 * time.Second,
-			TLSHandshakeTimeout: 5 * time.Second,
-			ForceAttemptHTTP2:   true,
-			TLSClientConfig: &tls.Config{
-				InsecureSkipVerify: true, //nolint:gosec
-				ClientSessionCache: sharedTLSSessionCache,
-			},
-		},
-	}
+const (
+	maxHTTPCheckBodyBytes   = 1 << 20 // 1 MiB body capture cap
+	maxHTTPDrainRemainBytes = 64 << 10
 )
 
 func registerBuiltins(r *HybridRunner) {
-	r.Register("check_http", checkHTTP)
-	r.Register("check_tcp", checkTCP)
-	r.Register("check_dns", checkDNS)
-	r.Register("check_tls", checkTLS)
-	r.Register("check_icmp", checkICMP)
-	r.Register("check_ping", checkICMP)
-	r.Register("check_snmp", checkSNMP)
-	r.Register("check_nrpe", checkNRPE)
-	r.Register("check_dummy", checkDummy)
-	r.Register("check_self", checkSelf)
-	r.Register("check_sim", checkSim)
+	r.RegisterWithEnv("check_http", checkHTTP)
+	r.RegisterWithEnv("check_tcp", checkTCP)
+	r.RegisterWithEnv("check_dns", checkDNS)
+	r.RegisterWithEnv("check_tls", checkTLS)
+	r.RegisterWithEnv("check_icmp", checkICMP)
+	r.RegisterWithEnv("check_ping", checkICMP)
+	r.RegisterWithEnv("check_snmp", checkSNMP)
+	r.RegisterWithEnv("check_nrpe", checkNRPE)
+	r.RegisterWithEnv("check_dummy", checkDummy)
+	r.RegisterWithEnv("check_self", checkSelf)
+	r.RegisterWithEnv("check_sim", checkSim)
 }
 
-func checkHTTP(ctx context.Context, args []string) (int, string) {
+func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_http", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "hostname or base URL")
@@ -108,35 +78,51 @@ func checkHTTP(ctx context.Context, args []string) (int, string) {
 		}
 	}
 
-	client := sharedHTTPClient
-	if *insecure {
-		client = sharedHTTPInsecureClient
+	if _, err := env.Policy.ValidateURL(target); err != nil {
+		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %v", target, err)
 	}
+
+	client := env.HTTPClient
+	if *insecure {
+		client = env.InsecureHTTPClient
+	}
+	if client == nil {
+		client = netguard.NewHTTPClient(env.Policy, 0, *insecure)
+		client.Timeout = 0
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return 3, fmt.Sprintf("UNKNOWN - invalid URL %q: %v", target, err)
 	}
 
-	start := time.Now()
+	clk := env.clockOrReal()
+	start := clk.Now()
 	resp, err := client.Do(req)
-	elapsed := time.Since(start)
+	elapsed := clk.Now().Sub(start)
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if err != nil {
 		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %v", target, err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Drain small remainder (including final EOF) so keep-alive connections are reused cleanly.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainRemainBytes))
+		_ = resp.Body.Close()
+	}()
 
 	var bodyLen int
 	var decodedBody string
 	if *substring == "" {
-		// Zero-allocation body drain when substring matching is not requested.
-		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		n, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPCheckBodyBytes))
 		if readErr != nil {
 			return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", readErr)
 		}
 		bodyLen = int(n)
 	} else {
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPCheckBodyBytes))
 		if readErr != nil {
 			return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", readErr)
 		}
@@ -161,7 +147,7 @@ func checkHTTP(ctx context.Context, args []string) (int, string) {
 	return 0, fmt.Sprintf("HTTP OK - %d %s (%d bytes in %.1fms) | %s", resp.StatusCode, http.StatusText(resp.StatusCode), bodyLen, elapsedMs, perf)
 }
 
-func checkTCP(ctx context.Context, args []string) (int, string) {
+func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_tcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "host")
@@ -176,9 +162,14 @@ func checkTCP(ctx context.Context, args []string) (int, string) {
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
-	start := time.Now()
-	conn, err := sharedNetDialer.DialContext(ctx, "tcp", addr)
-	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+	clk := env.clockOrReal()
+	start := clk.Now()
+	conn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
+	elapsed := clk.Now().Sub(start)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if err != nil {
 		return 2, fmt.Sprintf("TCP CRITICAL - %s unreachable: %v", addr, err)
 	}
@@ -194,7 +185,7 @@ func checkTCP(ctx context.Context, args []string) (int, string) {
 	return 0, fmt.Sprintf("TCP OK - %s connected in %.2fms | %s", addr, elapsedMs, perf)
 }
 
-func checkDNS(ctx context.Context, args []string) (int, string) {
+func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_dns", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "hostname")
@@ -205,9 +196,18 @@ func checkDNS(ctx context.Context, args []string) (int, string) {
 	if *host == "" {
 		return 3, "UNKNOWN - check_dns requires -H"
 	}
-	start := time.Now()
-	addrs, err := net.DefaultResolver.LookupHost(ctx, *host)
-	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+	resolver := net.DefaultResolver
+	if env.Dialer != nil && env.Dialer.Resolver != nil {
+		resolver = env.Dialer.Resolver
+	}
+	clk := env.clockOrReal()
+	start := clk.Now()
+	addrs, err := resolver.LookupHost(ctx, *host)
+	elapsed := clk.Now().Sub(start)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if err != nil {
 		return 2, fmt.Sprintf("DNS CRITICAL - %s lookup failed: %v", *host, err)
 	}
@@ -227,7 +227,7 @@ func checkDNS(ctx context.Context, args []string) (int, string) {
 	return 0, fmt.Sprintf("DNS OK - %s resolves to %s (%.2fms) | %s", *host, strings.Join(addrs, ","), elapsedMs, perf)
 }
 
-func checkTLS(ctx context.Context, args []string) (int, string) {
+func checkTLS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_tls", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "host")
@@ -243,29 +243,37 @@ func checkTLS(ctx context.Context, args []string) (int, string) {
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
-	dialer := &tls.Dialer{
-		NetDialer: sharedNetDialer,
-		Config: &tls.Config{
-			ServerName:         *host,
-			InsecureSkipVerify: *insecure, //nolint:gosec
-			ClientSessionCache: sharedTLSSessionCache,
-		},
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	rawConn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return 2, fmt.Sprintf("TLS CRITICAL - %s handshake failed: %v", addr, err)
 	}
-	defer conn.Close()
 
-	state := conn.(*tls.Conn).ConnectionState()
+	tlsCfg := &tls.Config{
+		ServerName:         *host,
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in for expiry checks on self-signed certs
+		ClientSessionCache: env.TLSSessionCache,
+	}
+	tlsConn := tls.Client(rawConn, tlsCfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return 2, fmt.Sprintf("TLS CRITICAL - %s handshake failed: %v", addr, err)
+	}
+	defer func() { _ = tlsConn.Close() }()
+
+	state := tlsConn.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
 		return 2, fmt.Sprintf("TLS CRITICAL - %s presented no certificates", addr)
 	}
 	leaf := state.PeerCertificates[0]
-	daysLeft := time.Until(leaf.NotAfter).Hours() / 24.0
+	clk := env.clockOrReal()
+	daysLeft := leaf.NotAfter.Sub(clk.Now()).Hours() / 24.0
 	perf := fmt.Sprintf("cert_days_left=%.1f;%.0f;%.0f;0", daysLeft, *warnDays, *critDays)
 	if daysLeft <= *critDays {
 		return 2, fmt.Sprintf("TLS CRITICAL - %s expires in %.1f days (%s) | %s", addr, daysLeft, leaf.NotAfter.Format("2006-01-02"), perf)
+	}
+	if state.Version < tls.VersionTLS12 {
+		return 1, fmt.Sprintf("TLS WARNING - %s negotiated deprecated TLS version 0x%04x (valid %.1f days) | %s", addr, state.Version, daysLeft, perf)
 	}
 	if daysLeft <= *warnDays {
 		return 1, fmt.Sprintf("TLS WARNING - %s expires in %.1f days (%s) | %s", addr, daysLeft, leaf.NotAfter.Format("2006-01-02"), perf)
@@ -273,7 +281,7 @@ func checkTLS(ctx context.Context, args []string) (int, string) {
 	return 0, fmt.Sprintf("TLS OK - %s valid for %.1f days (CN=%s) | %s", addr, daysLeft, leaf.Subject.CommonName, perf)
 }
 
-func checkDummy(_ context.Context, args []string) (int, string) {
+func checkDummy(_ context.Context, _ PluginEnv, args []string) (int, string) {
 	if len(args) == 0 {
 		return 0, "OK - dummy"
 	}
@@ -288,7 +296,7 @@ func checkDummy(_ context.Context, args []string) (int, string) {
 	return code, msg
 }
 
-func checkSelf(_ context.Context, _ []string) (int, string) {
+func checkSelf(_ context.Context, _ PluginEnv, _ []string) (int, string) {
 	// Lock-free runtime/metrics avoids Stop-The-World pauses caused by runtime.ReadMemStats.
 	samples := [2]metrics.Sample{
 		{Name: "/memory/classes/heap/objects:bytes"},
@@ -323,7 +331,7 @@ func checkSelf(_ context.Context, _ []string) (int, string) {
 
 // checkSim emits realistic deterministic waveforms for local demos without
 // relying on external internet connectivity.
-func checkSim(_ context.Context, args []string) (int, string) {
+func checkSim(_ context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_sim", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	mode := fs.String("mode", "wave", "ok|warn|crit|flaky|wave")
@@ -339,7 +347,8 @@ func checkSim(_ context.Context, args []string) (int, string) {
 		return 3, fmt.Sprintf("UNKNOWN - check_sim args: %v", err)
 	}
 
-	nowSec := float64(time.Now().Unix())
+	nowUnix := env.clockOrReal().Now().Unix()
+	nowSec := float64(nowUnix)
 	wave := math.Sin(nowSec/35.0+*phase)*0.65 + math.Cos(nowSec/13.0+*phase)*0.35
 	val := *base + *amp*wave
 	if val < 0 {
@@ -362,7 +371,7 @@ func checkSim(_ context.Context, args []string) (int, string) {
 			val = *crit + math.Abs(*amp)*0.35 + 1
 		}
 	case "flaky":
-		if int(time.Now().Unix()/12)%2 == 0 {
+		if int(nowUnix/12)%2 == 0 {
 			code, statusWord = 2, "CRITICAL"
 			val = *crit + math.Abs(*amp)*0.4
 		} else {

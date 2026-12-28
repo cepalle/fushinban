@@ -4,6 +4,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -20,7 +21,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
@@ -31,14 +34,40 @@ const (
 	MaxPorts = 32
 	// DefaultTimeout is the per-probe TCP/HTTP dial timeout when ScanRequest.Timeout <= 0.
 	DefaultTimeout = 500 * time.Millisecond
-	// maxConcurrency bounds concurrent host/port network probes.
+	// MaxProbeTimeout is the hard upper bound on per-probe TCP/HTTP timeout.
+	MaxProbeTimeout = 5 * time.Second
+	// MaxScanTimeout is the hard upper bound on total discovery scan wall-clock duration.
+	MaxScanTimeout = 2 * time.Minute
+	// DefaultMaxConcurrentScans bounds concurrent discovery scans per Scanner / globally.
+	DefaultMaxConcurrentScans = 2
+	// maxConcurrency bounds concurrent host/port network probes inside a single scan.
 	maxConcurrency = 32
 	// maxHTTPBodyBytes bounds HTTP body reads when extracting <title>.
 	maxHTTPBodyBytes = 64 * 1024
 )
 
-// DefaultPorts is used when ScanRequest.Ports is empty.
-var DefaultPorts = []int{22, 80, 443, 5432, 6379, 8090}
+// ErrScanConcurrencyLimit is returned when the bounded concurrent-scan semaphore is saturated.
+var ErrScanConcurrencyLimit = errors.New("discovery: maximum concurrent scans reached")
+
+// defaultPorts is immutable internal storage exposed only by defensive copy via DefaultPorts().
+var defaultPorts = [...]int{22, 80, 443, 5432, 6379, 8090}
+
+// DefaultPorts returns a fresh copy of the default TCP ports scanned when ScanRequest.Ports is empty.
+func DefaultPorts() []int {
+	out := make([]int, len(defaultPorts))
+	copy(out, defaultPorts[:])
+	return out
+}
+
+// DefaultPolicy returns the strict SSRF-safe network policy used by discovery scans by default.
+// It blocks loopback (127.0.0.0/8, ::1), link-local/IMDS (169.254.0.0/16, fe80::/10),
+// RFC1918/ULA (fc00::/7), multicast, and unspecified addresses unless explicitly allowlisted
+// via ScannerOptions.Policy or ScanRequest.AllowedCIDRs, and disables HTTP redirects.
+func DefaultPolicy() netguard.Policy {
+	p := netguard.DefaultStrictPolicy()
+	p.MaxRedirects = 0
+	return p
+}
 
 var (
 	httpLikePorts = map[int]bool{
@@ -74,15 +103,74 @@ var (
 	titleTagRe   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 	whitespaceRe = regexp.MustCompile(`\s+`)
 	hostnameRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$`)
+
+	defaultScanner = NewScanner(ScannerOptions{})
 )
+
+// ScannerOptions configures a discovery Scanner.
+type ScannerOptions struct {
+	// Policy defines the netguard SSRF policy enforced for TCP and HTTP discovery probes.
+	// Defaults to DefaultPolicy() when nil.
+	Policy *netguard.Policy
+	// MaxConcurrentScans bounds concurrent Scan calls (default 2).
+	MaxConcurrentScans int
+	// MaxScanTimeout caps total scan wall-clock time (default & hard cap: 2m).
+	MaxScanTimeout time.Duration
+	// MaxProbeTimeout caps per-probe TCP/HTTP timeout (default & hard cap: 5s).
+	MaxProbeTimeout time.Duration
+	// Clock supplies timestamps (defaults to clock.RealClock{}).
+	Clock clock.Clock
+}
+
+// Scanner executes SSRF-safe, concurrency-bounded, timeout-capped network discovery scans.
+type Scanner struct {
+	policy          netguard.Policy
+	sem             chan struct{}
+	maxScanTimeout  time.Duration
+	maxProbeTimeout time.Duration
+	clk             clock.Clock
+}
+
+// NewScanner constructs a Scanner with the provided options and safe defaults.
+func NewScanner(opts ScannerOptions) *Scanner {
+	policy := DefaultPolicy()
+	if opts.Policy != nil {
+		policy = *opts.Policy
+	}
+	maxConc := opts.MaxConcurrentScans
+	if maxConc <= 0 {
+		maxConc = DefaultMaxConcurrentScans
+	}
+	maxScan := opts.MaxScanTimeout
+	if maxScan <= 0 || maxScan > MaxScanTimeout {
+		maxScan = MaxScanTimeout
+	}
+	maxProbe := opts.MaxProbeTimeout
+	if maxProbe <= 0 || maxProbe > MaxProbeTimeout {
+		maxProbe = MaxProbeTimeout
+	}
+	clk := opts.Clock
+	if clk == nil {
+		clk = clock.RealClock{}
+	}
+	return &Scanner{
+		policy:          policy,
+		sem:             make(chan struct{}, maxConc),
+		maxScanTimeout:  maxScan,
+		maxProbeTimeout: maxProbe,
+		clk:             clk,
+	}
+}
 
 // ScanRequest configures a network discovery scan.
 type ScanRequest struct {
-	Targets     string                 `json:"targets"`
-	Ports       []int                  `json:"ports,omitempty"`
-	Timeout     time.Duration          `json:"timeout,omitempty"`
-	Rules       []domain.DiscoveryRule `json:"rules,omitempty"`
-	TriggeredBy string                 `json:"triggered_by,omitempty"`
+	Targets      string                 `json:"targets"`
+	Ports        []int                  `json:"ports,omitempty"`
+	Timeout      time.Duration          `json:"timeout,omitempty"`
+	MaxDuration  time.Duration          `json:"max_duration,omitempty"`
+	AllowedCIDRs []string               `json:"allowed_cidrs,omitempty"`
+	Rules        []domain.DiscoveryRule `json:"rules,omitempty"`
+	TriggeredBy  string                 `json:"triggered_by,omitempty"`
 }
 
 // ExpandTargets parses comma/whitespace-separated IPs, hostnames, and CIDR blocks,
@@ -173,7 +261,7 @@ func normalizePorts(in []int) ([]int, bool, error) {
 	customPorts := len(in) > 0
 	src := in
 	if !customPorts {
-		src = DefaultPorts
+		src = DefaultPorts()
 	}
 	seen := make(map[int]bool, len(src))
 	out := make([]int, 0, len(src))
@@ -200,10 +288,16 @@ type discoveredHost struct {
 	httpPort int
 }
 
-// Scan probes the requested targets and TCP ports concurrently, grabs HTTP titles/banners,
-// evaluates DiscoveryRules, and renders valid Nagios/Shinken .cfg definitions.
+// Scan probes the requested targets and TCP ports concurrently using the default
+// SSRF-safe, concurrency-bounded Scanner.
 func Scan(ctx context.Context, req ScanRequest) (domain.DiscoveryRun, error) {
-	started := time.Now().UTC()
+	return defaultScanner.Scan(ctx, req)
+}
+
+// Scan probes the requested targets and TCP ports concurrently under s.policy,
+// enforcing bounded global scan concurrency and hard scan/probe timeout caps.
+func (s *Scanner) Scan(ctx context.Context, req ScanRequest) (domain.DiscoveryRun, error) {
+	started := s.clk.Now().UTC()
 
 	targets, err := ExpandTargets(req.Targets)
 	if err != nil {
@@ -213,10 +307,48 @@ func Scan(ctx context.Context, req ScanRequest) (domain.DiscoveryRun, error) {
 	if err != nil {
 		return domain.DiscoveryRun{}, err
 	}
+
+	effectivePolicy, err := s.effectivePolicy(req)
+	if err != nil {
+		return domain.DiscoveryRun{}, err
+	}
+
+	// Pre-validate literal IP targets against effectivePolicy before acquiring scan slots.
+	for _, tgt := range targets {
+		if addr, parseErr := netip.ParseAddr(tgt); parseErr == nil {
+			if polErr := effectivePolicy.ValidateIP(addr); polErr != nil {
+				return domain.DiscoveryRun{}, fmt.Errorf("target %q blocked: %w", tgt, polErr)
+			}
+		}
+	}
+
+	// Acquire bounded scan concurrency semaphore (fail fast when saturated).
+	select {
+	case s.sem <- struct{}{}:
+		defer func() { <-s.sem }()
+	default:
+		return domain.DiscoveryRun{}, ErrScanConcurrencyLimit
+	}
+
 	timeout := req.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
+	if timeout > s.maxProbeTimeout {
+		timeout = s.maxProbeTimeout
+	}
+	effectivePolicy.DialTimeout = timeout
+
+	scanTimeout := s.maxScanTimeout
+	if req.MaxDuration > 0 && req.MaxDuration < scanTimeout {
+		scanTimeout = req.MaxDuration
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
+	defer cancel()
+
+	safeDialer := netguard.NewSafeDialer(effectivePolicy)
+	httpClient := netguard.NewHTTPClient(effectivePolicy, timeout, false)
+	defer httpClient.CloseIdleConnections()
 
 	// Bounded worker pool across (target, port) probes.
 	type probeJob struct {
@@ -226,7 +358,19 @@ func Scan(ctx context.Context, req ScanRequest) (domain.DiscoveryRun, error) {
 	}
 	jobs := make(chan probeJob)
 	openByTarget := make([][]int, len(targets))
-	var openMu sync.Mutex
+	var (
+		openMu     sync.Mutex
+		blockedErr error
+		blockedMu  sync.Mutex
+	)
+	recordBlocked := func(err error) {
+		blockedMu.Lock()
+		if blockedErr == nil {
+			blockedErr = err
+		}
+		blockedMu.Unlock()
+		cancel()
+	}
 
 	workers := maxConcurrency
 	totalProbes := len(targets) * len(ports)
@@ -242,17 +386,21 @@ func Scan(ctx context.Context, req ScanRequest) (domain.DiscoveryRun, error) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			dialer := net.Dialer{Timeout: timeout}
 			for job := range jobs {
-				if ctx.Err() != nil {
+				if scanCtx.Err() != nil {
 					return
 				}
-				conn, dialErr := dialer.DialContext(ctx, "tcp", net.JoinHostPort(job.target, strconv.Itoa(job.port)))
+				probeCtx, probeCancel := context.WithTimeout(scanCtx, timeout)
+				conn, dialErr := safeDialer.DialContext(probeCtx, "tcp", net.JoinHostPort(job.target, strconv.Itoa(job.port)))
+				probeCancel()
 				if dialErr == nil {
 					_ = conn.Close()
 					openMu.Lock()
 					openByTarget[job.targetIdx] = append(openByTarget[job.targetIdx], job.port)
 					openMu.Unlock()
+				} else if errors.Is(dialErr, netguard.ErrBlockedAddress) {
+					recordBlocked(fmt.Errorf("target %q blocked: %w", job.target, dialErr))
+					return
 				}
 			}
 		}()
@@ -262,7 +410,7 @@ enqueue:
 	for idx, tgt := range targets {
 		for _, port := range ports {
 			select {
-			case <-ctx.Done():
+			case <-scanCtx.Done():
 				break enqueue
 			case jobs <- probeJob{targetIdx: idx, target: tgt, port: port}:
 			}
@@ -271,7 +419,13 @@ enqueue:
 	close(jobs)
 	wg.Wait()
 
-	if err := ctx.Err(); err != nil {
+	blockedMu.Lock()
+	bErr := blockedErr
+	blockedMu.Unlock()
+	if bErr != nil {
+		return domain.DiscoveryRun{}, bErr
+	}
+	if err := scanCtx.Err(); err != nil {
 		return domain.DiscoveryRun{}, err
 	}
 
@@ -293,8 +447,8 @@ enqueue:
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			title, banner, httpPort := probeHostHTTP(ctx, tgt, open, customPorts, timeout)
-			hostName := resolveHostname(ctx, tgt)
+			title, banner, httpPort := probeHostHTTP(scanCtx, httpClient, effectivePolicy, tgt, open, customPorts)
+			hostName := resolveHostname(scanCtx, tgt)
 
 			res := domain.DiscoveryHostResult{
 				Address:   tgt,
@@ -311,7 +465,7 @@ enqueue:
 	}
 	wg.Wait()
 
-	if err := ctx.Err(); err != nil {
+	if err := scanCtx.Err(); err != nil {
 		return domain.DiscoveryRun{}, err
 	}
 
@@ -327,7 +481,7 @@ enqueue:
 		results[i] = d.result
 	}
 
-	completed := time.Now().UTC()
+	completed := s.clk.Now().UTC()
 	return domain.DiscoveryRun{
 		ID:           uuid.NewString(),
 		Targets:      req.Targets,
@@ -341,6 +495,24 @@ enqueue:
 	}, nil
 }
 
+func (s *Scanner) effectivePolicy(req ScanRequest) (netguard.Policy, error) {
+	p := s.policy
+	if len(p.AllowedCIDRs) > 0 {
+		p.AllowedCIDRs = append([]netip.Prefix(nil), p.AllowedCIDRs...)
+	}
+	if len(p.DeniedCIDRs) > 0 {
+		p.DeniedCIDRs = append([]netip.Prefix(nil), p.DeniedCIDRs...)
+	}
+	if len(req.AllowedCIDRs) > 0 {
+		parsed, err := netguard.ParseCIDRs(strings.Join(req.AllowedCIDRs, ","))
+		if err != nil {
+			return p, fmt.Errorf("invalid allowed_cidrs: %w", err)
+		}
+		p.AllowedCIDRs = append(p.AllowedCIDRs, parsed...)
+	}
+	return p, nil
+}
+
 func shouldProbeHTTP(port int, customPorts bool) bool {
 	if httpLikePorts[port] {
 		return true
@@ -351,7 +523,7 @@ func shouldProbeHTTP(port int, customPorts bool) bool {
 	return false
 }
 
-func probeHostHTTP(ctx context.Context, target string, openPorts []int, customPorts bool, timeout time.Duration) (httpTitle string, banner string, httpPort int) {
+func probeHostHTTP(ctx context.Context, client *http.Client, policy netguard.Policy, target string, openPorts []int, customPorts bool) (httpTitle string, banner string, httpPort int) {
 	var fallbackServer string
 	var fallbackPort int
 	var bannerParts []string
@@ -360,7 +532,7 @@ func probeHostHTTP(ctx context.Context, target string, openPorts []int, customPo
 		if !shouldProbeHTTP(port, customPorts) {
 			continue
 		}
-		title, server, ok := fetchHTTPMetadata(ctx, target, port, timeout)
+		title, server, ok := fetchHTTPMetadata(ctx, client, policy, target, port)
 		if ok && fallbackPort == 0 {
 			fallbackPort = port
 		}
@@ -390,27 +562,11 @@ func probeHostHTTP(ctx context.Context, target string, openPorts []int, customPo
 	return httpTitle, strings.Join(bannerParts, " "), httpPort
 }
 
-func fetchHTTPMetadata(ctx context.Context, host string, port int, timeout time.Duration) (title string, server string, ok bool) {
-	transport := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: (&net.Dialer{
-			Timeout: timeout,
-		}).DialContext,
-	}
-	defer transport.CloseIdleConnections()
-
-	client := &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
-		CheckRedirect: func(_ *http.Request, via []*http.Request) error {
-			if len(via) >= 2 {
-				return http.ErrUseLastResponse
-			}
-			return nil
-		},
-	}
-
+func fetchHTTPMetadata(ctx context.Context, client *http.Client, policy netguard.Policy, host string, port int) (title string, server string, ok bool) {
 	reqURL := fmt.Sprintf("http://%s/", net.JoinHostPort(host, strconv.Itoa(port)))
+	if _, err := policy.ValidateURL(reqURL); err != nil {
+		return "", "", false
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 	if err != nil {
 		return "", "", false
@@ -421,7 +577,10 @@ func fetchHTTPMetadata(ctx context.Context, host string, port int, timeout time.
 	if err != nil {
 		return "", "", false
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10))
+		_ = resp.Body.Close()
+	}()
 
 	server = sanitizeCfgValue(textenc.SanitizeUTF8(resp.Header.Get("Server")), 120)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))

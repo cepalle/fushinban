@@ -20,6 +20,93 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
+const (
+	// maxFilterRegexLen bounds user-supplied regex patterns to prevent CPU/memory abuse.
+	maxFilterRegexLen = 512
+	// maxQueryFilters caps total filter/stats clauses in a single query.
+	maxQueryFilters = 128
+)
+
+// QueryStore defines the narrow store sub-interfaces required by Livestatus.
+// store.Store satisfies QueryStore automatically.
+type QueryStore interface {
+	store.StateStore
+	store.OperationStore
+	store.DaemonStore
+}
+
+var _ QueryStore = (store.Store)(nil)
+
+// validTableColumns enumerates the exact schema of every supported Livestatus table.
+var validTableColumns = map[string]map[string]bool{
+	"hosts": {
+		"name": true, "host_name": true, "alias": true, "display_name": true,
+		"address": true, "realm": true, "groups": true, "host_groups": true,
+		"parents": true, "state": true, "state_name": true, "state_type": true,
+		"attempt": true, "current_attempt": true, "max_attempts": true, "max_check_attempts": true,
+		"output": true, "plugin_output": true, "long_plugin_output": true, "perf_data": true,
+		"latency": true, "execution_time": true, "last_check": true, "next_check": true,
+		"last_state_change": true, "last_hard_state_change": true, "last_hard_state": true,
+		"acknowledged": true, "in_downtime": true, "scheduled_downtime_depth": true,
+		"flapping": true, "is_flapping": true, "active_checks_enabled": true,
+		"passive_checks_enabled": true, "notifications_enabled": true, "check_command": true,
+		"event_handler": true, "event_handler_enabled": true, "active_modulations": true,
+		"business_impact": true, "effective_business_impact": true, "is_problem": true,
+		"is_impact": true, "source_problems": true, "impacts": true, "scheduler_name": true,
+	},
+	"services": {
+		"host_name": true, "description": true, "service_description": true, "display_name": true,
+		"realm": true, "groups": true, "service_groups": true, "state": true, "state_name": true,
+		"state_type": true, "attempt": true, "current_attempt": true, "max_attempts": true,
+		"max_check_attempts": true, "output": true, "plugin_output": true, "long_plugin_output": true,
+		"perf_data": true, "latency": true, "execution_time": true, "last_check": true,
+		"next_check": true, "last_state_change": true, "last_hard_state_change": true,
+		"last_hard_state": true, "acknowledged": true, "in_downtime": true,
+		"scheduled_downtime_depth": true, "flapping": true, "is_flapping": true,
+		"active_checks_enabled": true, "passive_checks_enabled": true, "notifications_enabled": true,
+		"bp_rule": true, "bp_explanation": true, "check_command": true, "event_handler": true,
+		"event_handler_enabled": true, "active_modulations": true, "business_impact": true,
+		"effective_business_impact": true, "is_problem": true, "is_impact": true,
+		"source_problems": true, "impacts": true, "scheduler_name": true,
+	},
+	"hostgroups": {
+		"name": true, "alias": true, "members": true, "num_hosts": true,
+		"num_hosts_up": true, "num_hosts_down": true, "num_hosts_unreach": true,
+		"num_hosts_pending": true, "worst_host_state": true, "num_services": true,
+		"num_services_ok": true, "num_services_warn": true, "num_services_crit": true,
+		"num_services_unknown": true, "num_services_pending": true,
+	},
+	"servicegroups": {
+		"name": true, "alias": true, "members": true, "num_services": true,
+		"num_services_ok": true, "num_services_warn": true, "num_services_crit": true,
+		"num_services_unknown": true, "num_services_pending": true, "worst_service_state": true,
+	},
+	"downtimes": {
+		"id": true, "object_type": true, "is_service": true, "host_name": true,
+		"service_desc": true, "service_description": true, "author": true, "comment": true,
+		"active": true, "cancelled": true, "start_time": true, "end_time": true,
+		"entry_time": true, "created_at": true,
+	},
+	"comments": {
+		"id": true, "object_type": true, "is_service": true, "host_name": true,
+		"service_desc": true, "service_description": true, "author": true, "content": true,
+		"comment": true, "persistent": true, "entry_time": true, "created_at": true,
+	},
+	"status": {
+		"total_hosts": true, "num_hosts": true, "total_services": true, "num_services": true,
+		"root_problems": true, "impacted_nodes": true, "unhandled_problems": true,
+		"bp_rule_services": true, "daemons_healthy": true, "daemons_total": true,
+		"livestatus_version": true, "program_version": true,
+	},
+	"daemons": {
+		"name": true, "role": true, "realm": true, "address": true, "port": true,
+		"spare": true, "active": true, "healthy": true, "config_hash": true,
+		"version": true, "last_heartbeat": true, "started_at": true, "checks_scheduled": true,
+		"checks_executed": true, "checks_in_flight": true, "host_count": true,
+		"service_count": true, "errors": true,
+	},
+}
+
 // QueryError marks a client-side Livestatus query error (typically HTTP/LQL 400).
 type QueryError struct {
 	Code    int
@@ -164,6 +251,9 @@ func parseQuery(raw string) (parsedQuery, error) {
 			q.columns = cols
 
 		case "filter":
+			if len(q.filters) >= maxQueryFilters {
+				return q, badQuery("too many Filter clauses (max %d)", maxQueryFilters)
+			}
 			node, err := parseLeafFilter(val)
 			if err != nil {
 				return q, err
@@ -178,6 +268,9 @@ func parseQuery(raw string) (parsedQuery, error) {
 			}
 
 		case "stats":
+			if len(q.stats) >= maxQueryFilters {
+				return q, badQuery("too many Stats clauses (max %d)", maxQueryFilters)
+			}
 			node, err := parseLeafFilter(val)
 			if err != nil {
 				return q, err
@@ -274,6 +367,9 @@ func parseLeafFilter(raw string) (leafFilter, error) {
 	case "=", "==", "!=", "<", "<=", ">", ">=":
 		return leafFilter{field: field, op: op, value: val}, nil
 	case "~", "!~":
+		if len(val) > maxFilterRegexLen {
+			return leafFilter{}, badQuery("filter regex exceeds maximum length of %d characters", maxFilterRegexLen)
+		}
 		re, err := regexp.Compile("(?i)" + val)
 		if err != nil {
 			return leafFilter{}, badQuery("invalid filter regex %q: %v", val, err)
@@ -309,7 +405,7 @@ func combineFilterStack(stack []filterNode, op, rawCount string) ([]filterNode, 
 }
 
 // Execute evaluates a MK-Livestatus query against st and returns a structured Result.
-func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
+func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 	start := time.Now()
 	q, err := parseQuery(raw)
 	if err != nil {
@@ -319,8 +415,32 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		return Result{}, errors.New("livestatus store is nil")
 	}
 
+	schema, ok := validTableColumns[q.table]
+	if !ok {
+		return Result{}, badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons)", q.table)
+	}
+	for _, col := range q.columns {
+		if !schema[strings.ToLower(col)] {
+			return Result{}, badQuery("unknown column %q for table %q", col, q.table)
+		}
+	}
+
+	rootFilter := compoundFilter{op: "and", nodes: q.filters}
+	earlyLimit := 0
+	if len(q.stats) == 0 && q.limit > 0 {
+		earlyLimit = q.limit
+	}
+
 	var defaultCols []string
-	var records []map[string]any
+	var filtered []map[string]any
+
+	appendMatched := func(rec map[string]any) bool {
+		if !rootFilter.match(rec) {
+			return false
+		}
+		filtered = append(filtered, rec)
+		return earlyLimit > 0 && len(filtered) >= earlyLimit
+	}
 
 	switch q.table {
 	case "hosts":
@@ -329,16 +449,22 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 			"acknowledged", "in_downtime", "business_impact", "effective_business_impact",
 			"is_problem", "is_impact", "realm",
 		}
-		// Push simple top-level AND equality filters down to Store/SQL so indexed queries
-		// avoid loading 50k+ hosts into memory when filtering by realm, group, or state.
+		// Only push case-insensitive-safe filters (enum state) to Store/SQL;
+		// string fields (name/realm/hostgroups) stay in LQL's EqualFold filter tree.
 		hf := pushdownHostFilter(q.filters)
 		hosts, err := st.ListHosts(ctx, hf)
 		if err != nil {
 			return Result{}, err
 		}
-		records = make([]map[string]any, 0, len(hosts))
+		capHint := len(hosts)
+		if earlyLimit > 0 && earlyLimit < capHint {
+			capHint = earlyLimit
+		}
+		filtered = make([]map[string]any, 0, capHint)
 		for _, h := range hosts {
-			records = append(records, hostRecord(h))
+			if appendMatched(hostRecord(h)) {
+				break
+			}
 		}
 
 	case "services":
@@ -347,15 +473,22 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 			"acknowledged", "in_downtime", "bp_rule", "business_impact",
 			"effective_business_impact", "is_problem", "is_impact", "realm",
 		}
-		// Push simple top-level AND filters (host_name, realm, servicegroup, state) down to SQL.
+		// Only push case-insensitive-safe filters (enum state) to Store/SQL;
+		// string fields (host_name/realm/servicegroups) stay in LQL's EqualFold filter tree.
 		sf := pushdownServiceFilter(q.filters)
 		svcs, err := st.ListServices(ctx, sf)
 		if err != nil {
 			return Result{}, err
 		}
-		records = make([]map[string]any, 0, len(svcs))
+		capHint := len(svcs)
+		if earlyLimit > 0 && earlyLimit < capHint {
+			capHint = earlyLimit
+		}
+		filtered = make([]map[string]any, 0, capHint)
 		for _, svc := range svcs {
-			records = append(records, serviceRecord(svc))
+			if appendMatched(serviceRecord(svc)) {
+				break
+			}
 		}
 
 	case "hostgroups":
@@ -375,7 +508,13 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 				return Result{}, err
 			}
 		}
-		records = buildHostGroupRecords(hosts, svcs)
+		all := buildHostGroupRecords(hosts, svcs)
+		filtered = make([]map[string]any, 0, len(all))
+		for _, rec := range all {
+			if appendMatched(rec) {
+				break
+			}
+		}
 
 	case "servicegroups":
 		defaultCols = []string{
@@ -387,7 +526,13 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		records = buildServiceGroupRecords(svcs)
+		all := buildServiceGroupRecords(svcs)
+		filtered = make([]map[string]any, 0, len(all))
+		for _, rec := range all {
+			if appendMatched(rec) {
+				break
+			}
+		}
 
 	case "downtimes":
 		defaultCols = []string{
@@ -398,9 +543,9 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		records = make([]map[string]any, 0, len(dts))
+		filtered = make([]map[string]any, 0, len(dts))
 		for _, d := range dts {
-			records = append(records, map[string]any{
+			rec := map[string]any{
 				"id":                  d.ID,
 				"object_type":         string(d.ObjectType),
 				"is_service":          boolInt(d.ObjectType == domain.ObjectService),
@@ -415,7 +560,10 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 				"end_time":            d.EndTime,
 				"entry_time":          d.CreatedAt,
 				"created_at":          d.CreatedAt,
-			})
+			}
+			if appendMatched(rec) {
+				break
+			}
 		}
 
 	case "comments":
@@ -424,9 +572,9 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		records = make([]map[string]any, 0, len(cs))
+		filtered = make([]map[string]any, 0, len(cs))
 		for _, c := range cs {
-			records = append(records, map[string]any{
+			rec := map[string]any{
 				"id":                  c.ID,
 				"object_type":         string(c.ObjectType),
 				"is_service":          boolInt(c.ObjectType == domain.ObjectService),
@@ -439,7 +587,10 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 				"persistent":          boolInt(c.Persistent),
 				"entry_time":          c.CreatedAt,
 				"created_at":          c.CreatedAt,
-			})
+			}
+			if appendMatched(rec) {
+				break
+			}
 		}
 
 	case "status":
@@ -451,7 +602,7 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		records = []map[string]any{{
+		rec := map[string]any{
 			"total_hosts":        ov.TotalHosts,
 			"num_hosts":          ov.TotalHosts,
 			"total_services":     ov.TotalServices,
@@ -464,7 +615,8 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 			"daemons_total":      ov.DaemonsTotal,
 			"livestatus_version": "shinken-go-2.0",
 			"program_version":    "shinken-go-2.0",
-		}}
+		}
+		appendMatched(rec)
 
 	case "daemons":
 		defaultCols = []string{
@@ -475,9 +627,9 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		records = make([]map[string]any, 0, len(daemons))
+		filtered = make([]map[string]any, 0, len(daemons))
 		for _, d := range daemons {
-			records = append(records, map[string]any{
+			rec := map[string]any{
 				"name":             d.Name,
 				"role":             string(d.Role),
 				"realm":            d.Realm,
@@ -496,25 +648,8 @@ func Execute(ctx context.Context, st store.Store, raw string) (Result, error) {
 				"host_count":       d.Stats.HostCount,
 				"service_count":    d.Stats.ServiceCount,
 				"errors":           d.Stats.Errors,
-			})
-		}
-
-	default:
-		return Result{}, badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons)", q.table)
-	}
-
-	// Apply filter expression tree (implicit AND across remaining stack entries),
-	// with early-exit on Limit when Stats mode is not active.
-	rootFilter := compoundFilter{op: "and", nodes: q.filters}
-	capHint := len(records)
-	if len(q.stats) == 0 && q.limit > 0 && q.limit < capHint {
-		capHint = q.limit
-	}
-	filtered := make([]map[string]any, 0, capHint)
-	for _, rec := range records {
-		if rootFilter.match(rec) {
-			filtered = append(filtered, rec)
-			if len(q.stats) == 0 && q.limit > 0 && len(filtered) >= q.limit {
+			}
+			if appendMatched(rec) {
 				break
 			}
 		}
@@ -951,6 +1086,9 @@ func buildServiceGroupRecords(svcs []domain.ServiceStatus) []map[string]any {
 	return records
 }
 
+// pushdownHostFilter extracts ONLY case-insensitivity-safe top-level filters (numeric/enum state).
+// String columns (name, realm, host_groups) are NOT pushed down because store equality is
+// case-sensitive while LQL =/== requires case-insensitive matching.
 func pushdownHostFilter(filters []filterNode) store.HostFilter {
 	var f store.HostFilter
 	for _, node := range filters {
@@ -958,33 +1096,25 @@ func pushdownHostFilter(filters []filterNode) store.HostFilter {
 		if !ok {
 			continue
 		}
-		switch lf.field {
-		case "realm":
-			if lf.op == "=" || lf.op == "==" {
-				f.Realm = lf.value
-			}
-		case "groups", "host_groups":
-			if lf.op == ">=" || lf.op == "=" || lf.op == "==" {
-				f.HostGroup = lf.value
-			}
-		case "state":
-			if lf.op == "=" || lf.op == "==" {
-				switch strings.ToUpper(lf.value) {
-				case "0", "UP":
-					f.State = "UP"
-				case "1", "DOWN":
-					f.State = "DOWN"
-				case "2", "UNREACHABLE":
-					f.State = "UNREACHABLE"
-				case "3", "PENDING":
-					f.State = "PENDING"
-				}
+		if lf.field == "state" && (lf.op == "=" || lf.op == "==") {
+			switch strings.ToUpper(lf.value) {
+			case "0", "UP":
+				f.State = "UP"
+			case "1", "DOWN":
+				f.State = "DOWN"
+			case "2", "UNREACHABLE":
+				f.State = "UNREACHABLE"
+			case "3", "PENDING":
+				f.State = "PENDING"
 			}
 		}
 	}
 	return f
 }
 
+// pushdownServiceFilter extracts ONLY case-insensitivity-safe top-level filters (numeric/enum state).
+// String columns (host_name, realm, service_groups) are NOT pushed down because store equality is
+// case-sensitive while LQL =/== requires case-insensitive matching.
 func pushdownServiceFilter(filters []filterNode) store.ServiceFilter {
 	var f store.ServiceFilter
 	for _, node := range filters {
@@ -992,33 +1122,18 @@ func pushdownServiceFilter(filters []filterNode) store.ServiceFilter {
 		if !ok {
 			continue
 		}
-		switch lf.field {
-		case "host_name":
-			if lf.op == "=" || lf.op == "==" {
-				f.HostName = lf.value
-			}
-		case "realm":
-			if lf.op == "=" || lf.op == "==" {
-				f.Realm = lf.value
-			}
-		case "groups", "service_groups":
-			if lf.op == ">=" || lf.op == "=" || lf.op == "==" {
-				f.ServiceGroup = lf.value
-			}
-		case "state":
-			if lf.op == "=" || lf.op == "==" {
-				switch strings.ToUpper(lf.value) {
-				case "0", "OK":
-					f.State = "OK"
-				case "1", "WARNING":
-					f.State = "WARNING"
-				case "2", "CRITICAL":
-					f.State = "CRITICAL"
-				case "3", "UNKNOWN":
-					f.State = "UNKNOWN"
-				case "4", "PENDING":
-					f.State = "PENDING"
-				}
+		if lf.field == "state" && (lf.op == "=" || lf.op == "==") {
+			switch strings.ToUpper(lf.value) {
+			case "0", "OK":
+				f.State = "OK"
+			case "1", "WARNING":
+				f.State = "WARNING"
+			case "2", "CRITICAL":
+				f.State = "CRITICAL"
+			case "3", "UNKNOWN":
+				f.State = "UNKNOWN"
+			case "4", "PENDING":
+				f.State = "PENDING"
 			}
 		}
 	}

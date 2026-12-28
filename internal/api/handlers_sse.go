@@ -6,15 +6,229 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/daemon/broker"
 )
+
+const (
+	sseRingCapacity = 4096
+	sseRetryMs      = 3000
+)
+
+type sseRecord struct {
+	ID   uint64
+	Type string
+	Raw  []byte
+}
+
+type sseClient struct {
+	ch              chan sseRecord
+	includePerfdata bool
+	username        string
+}
+
+type sseHub struct {
+	events     EventSubscriber
+	maxPerUser int
+	maxGlobal  int
+
+	mu             sync.Mutex
+	ring           []sseRecord
+	ringHead       int // next write index in ring
+	ringCount      int // number of valid elements in ring (<= sseRingCapacity)
+	nextID         uint64
+	clients        map[*sseClient]struct{}
+	byUser         map[string]int
+	upstreamCancel func()
+}
+
+func newSSEHub(events EventSubscriber, maxPerUser, maxGlobal int) *sseHub {
+	if maxPerUser <= 0 {
+		maxPerUser = defaultMaxSSEPerUser
+	}
+	if maxGlobal <= 0 {
+		maxGlobal = defaultMaxSSEGlobal
+	}
+	return &sseHub{
+		events:     events,
+		maxPerUser: maxPerUser,
+		maxGlobal:  maxGlobal,
+		ring:       make([]sseRecord, sseRingCapacity),
+		clients:    make(map[*sseClient]struct{}),
+		byUser:     make(map[string]int),
+	}
+}
+
+func isPerfdataEvent(evType string) bool {
+	lt := strings.ToLower(strings.TrimSpace(evType))
+	return lt == "perfdata" || strings.HasPrefix(lt, "perfdata_") || strings.HasPrefix(lt, "perfdata.")
+}
+
+// Record stores an event into the bounded replay ring buffer with a monotonic ID
+// and broadcasts it to all active SSE clients without blocking.
+func (h *sseHub) Record(ev broker.StreamEvent) uint64 {
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return 0
+	}
+	h.mu.Lock()
+	h.nextID++
+	rec := sseRecord{
+		ID:   h.nextID,
+		Type: ev.Type,
+		Raw:  raw,
+	}
+	h.ring[h.ringHead] = rec
+	h.ringHead = (h.ringHead + 1) % sseRingCapacity
+	if h.ringCount < sseRingCapacity {
+		h.ringCount++
+	}
+	perf := isPerfdataEvent(rec.Type)
+	for cli := range h.clients {
+		if perf && !cli.includePerfdata {
+			continue
+		}
+		select {
+		case cli.ch <- rec:
+		default:
+			// Slow consumer: drop live frame rather than blocking the hub.
+		}
+	}
+	h.mu.Unlock()
+	return rec.ID
+}
+
+// Replay returns buffered events strictly after lastID. If lastID falls before
+// the oldest retained ID (ring buffer overflow) or ahead of latestID (sequence
+// reset), needResync is true along with the resync reason and bounds.
+func (h *sseHub) Replay(lastID uint64, includePerfdata bool) (items []sseRecord, needResync bool, reason string, oldestID, latestID uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	latestID = h.nextID
+	if h.ringCount == 0 {
+		if lastID > 0 {
+			return nil, true, "sequence_reset", 0, 0
+		}
+		return nil, false, "", 0, 0
+	}
+
+	oldestIdx := (h.ringHead - h.ringCount + sseRingCapacity) % sseRingCapacity
+	oldestID = h.ring[oldestIdx].ID
+
+	if lastID > latestID {
+		return nil, true, "sequence_reset", oldestID, latestID
+	}
+	if lastID < oldestID-1 {
+		return nil, true, "buffer_overflow", oldestID, latestID
+	}
+
+	for i := 0; i < h.ringCount; i++ {
+		rec := h.ring[(oldestIdx+i)%sseRingCapacity]
+		if rec.ID <= lastID {
+			continue
+		}
+		if !includePerfdata && isPerfdataEvent(rec.Type) {
+			continue
+		}
+		items = append(items, rec)
+	}
+	return items, false, "", oldestID, latestID
+}
+
+func (h *sseHub) Subscribe(username string, includePerfdata bool) (*sseClient, func(), string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if len(h.clients) >= h.maxGlobal {
+		return nil, nil, "global SSE connection limit reached"
+	}
+	if username != "" && h.byUser[username] >= h.maxPerUser {
+		return nil, nil, "per-user SSE connection limit reached"
+	}
+
+	cli := &sseClient{
+		ch:              make(chan sseRecord, 256),
+		includePerfdata: includePerfdata,
+		username:        username,
+	}
+	h.clients[cli] = struct{}{}
+	if username != "" {
+		h.byUser[username]++
+	}
+
+	// Lazily start a single shared upstream broker subscription when the first client connects.
+	if len(h.clients) == 1 && h.events != nil && h.upstreamCancel == nil {
+		ch, cancel := h.events.Subscribe()
+		h.upstreamCancel = cancel
+		go func() {
+			for ev := range ch {
+				h.Record(ev)
+			}
+		}()
+	}
+
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			h.mu.Lock()
+			if _, ok := h.clients[cli]; ok {
+				delete(h.clients, cli)
+				if cli.username != "" {
+					if h.byUser[cli.username] <= 1 {
+						delete(h.byUser, cli.username)
+					} else {
+						h.byUser[cli.username]--
+					}
+				}
+			}
+			var cancelUpstream func()
+			if len(h.clients) == 0 && h.upstreamCancel != nil {
+				cancelUpstream = h.upstreamCancel
+				h.upstreamCancel = nil
+			}
+			h.mu.Unlock()
+			if cancelUpstream != nil {
+				cancelUpstream()
+			}
+		})
+	}
+	return cli, unsubscribe, ""
+}
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeProblem(w, http.StatusInternalServerError, "streaming unsupported")
+		writeProblemReq(w, r, http.StatusInternalServerError, "streaming_unsupported", "streaming unsupported")
 		return
 	}
+
+	claims := currentClaims(r)
+	username := ""
+	var sessionExp time.Time
+	if claims != nil {
+		username = claims.Username
+		if claims.Exp > 0 {
+			sessionExp = time.Unix(claims.Exp, 0).UTC()
+		}
+	}
+
+	q := r.URL.Query()
+	incPerf := strings.ToLower(strings.TrimSpace(q.Get("include_perfdata")))
+	includePerfdata := incPerf == "true" || incPerf == "1"
+
+	cli, unsubscribe, limitErr := s.sseHub.Subscribe(username, includePerfdata)
+	if limitErr != "" {
+		w.Header().Set("Retry-After", "5")
+		writeProblemReq(w, r, http.StatusTooManyRequests, "sse_limit_exceeded", limitErr)
+		return
+	}
+	defer unsubscribe()
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -30,12 +244,52 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
-	ch, cancel := s.broker.Subscribe()
-	defer cancel()
-
-	// Send immediate connected frame so clients transition to LIVE right away.
-	if !writeFrame("event: connected\ndata: {\"status\":\"live\"}\n\n") {
+	// Send retry hint and immediate connected frame so clients transition to LIVE right away.
+	if !writeFrame("retry: %d\nevent: connected\ndata: {\"status\":\"live\"}\n\n", sseRetryMs) {
 		return
+	}
+
+	// Honor Last-Event-ID replay (or emit event: resync on overflow/gap/invalid ID).
+	lastIDHeader := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if lastIDHeader == "" {
+		lastIDHeader = strings.TrimSpace(q.Get("last_event_id"))
+	}
+	var lastEmitted uint64
+	if lastIDHeader != "" {
+		parsedID, parseErr := strconv.ParseUint(lastIDHeader, 10, 64)
+		if parseErr != nil {
+			if !writeFrame("event: resync\ndata: {\"reason\":\"invalid_last_event_id\"}\n\n") {
+				return
+			}
+		} else {
+			replayed, needResync, reason, oldestID, latestID := s.sseHub.Replay(parsedID, includePerfdata)
+			if needResync {
+				if !writeFrame("event: resync\ndata: {\"reason\":%q,\"oldest_id\":%d,\"latest_id\":%d}\n\n", reason, oldestID, latestID) {
+					return
+				}
+			} else {
+				for _, rec := range replayed {
+					if !writeFrame("id: %d\nevent: update\ndata: %s\n\n", rec.ID, rec.Raw) {
+						return
+					}
+					lastEmitted = rec.ID
+				}
+			}
+		}
+	}
+
+	// Terminate the SSE stream cleanly when the user's JWT expires.
+	var expCh <-chan time.Time
+	var expTimer *time.Timer
+	if !sessionExp.IsZero() {
+		remaining := time.Until(sessionExp)
+		if remaining <= 0 {
+			_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_expired\"}\n\n")
+			return
+		}
+		expTimer = time.NewTimer(remaining)
+		defer expTimer.Stop()
+		expCh = expTimer.C
 	}
 
 	heartbeat := time.NewTicker(15 * time.Second)
@@ -45,21 +299,21 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-expCh:
+			_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_expired\"}\n\n")
+			return
 		case <-heartbeat.C:
 			if !writeFrame(": ping\n\n") {
 				return
 			}
-		case ev, open := <-ch:
-			if !open {
-				return
-			}
-			raw, err := json.Marshal(ev)
-			if err != nil {
+		case rec := <-cli.ch:
+			if rec.ID <= lastEmitted {
 				continue
 			}
-			if !writeFrame("event: update\ndata: %s\n\n", raw) {
+			if !writeFrame("id: %d\nevent: update\ndata: %s\n\n", rec.ID, rec.Raw) {
 				return
 			}
+			lastEmitted = rec.ID
 		}
 	}
 }

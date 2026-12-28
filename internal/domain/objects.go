@@ -26,14 +26,14 @@ type TimeRange struct {
 
 // DateException models specific calendar dates, month-days, or nth weekdays.
 type DateException struct {
-	Kind    string       `json:"kind"` // "exact_date", "month_day", "nth_weekday"
-	Year    int          `json:"year,omitempty"`
-	Month   time.Month   `json:"month,omitempty"`
-	Day     int          `json:"day,omitempty"`
-	Weekday time.Weekday `json:"weekday,omitempty"`
-	Nth     int          `json:"nth,omitempty"` // positive (1st..5th) or negative (-1 last)
-	Ranges  []TimeRange  `json:"ranges"`
-	Raw     string       `json:"raw"`
+	Kind    DateExceptionKind `json:"kind"` // DateExceptionExactDate, DateExceptionMonthDay, DateExceptionNthWeekday
+	Year    int               `json:"year,omitempty"`
+	Month   time.Month        `json:"month,omitempty"`
+	Day     int               `json:"day,omitempty"`
+	Weekday time.Weekday      `json:"weekday,omitempty"`
+	Nth     int               `json:"nth,omitempty"` // positive (1st..5th) or negative (-1 last)
+	Ranges  []TimeRange       `json:"ranges"`
+	Raw     string            `json:"raw"`
 }
 
 // TimePeriod defines active monitoring or notification windows.
@@ -328,12 +328,12 @@ type DiscoveryRun struct {
 
 // Trigger defines a safe declarative Shinken trigger evaluated on check results.
 type Trigger struct {
-	Name      string `json:"name"`
-	Condition string `json:"condition"` // e.g. `state == CRITICAL && metric("http_ms") > 300`
-	Action    string `json:"action"`    // set_exit_code | set_output | add_metric | set_business_impact
-	Target    string `json:"target,omitempty"`
-	Value     string `json:"value"`
-	Enabled   bool   `json:"enabled"`
+	Name      string        `json:"name"`
+	Condition string        `json:"condition"` // e.g. `state == CRITICAL && metric("http_ms") > 300`
+	Action    TriggerAction `json:"action"`    // set_exit_code | set_output | add_metric | set_business_impact
+	Target    string        `json:"target,omitempty"`
+	Value     string        `json:"value"`
+	Enabled   bool          `json:"enabled"`
 }
 
 // PackManifest describes an installable Shinken monitoring pack.

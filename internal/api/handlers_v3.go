@@ -21,44 +21,18 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-type configFileBroker interface {
-	ListConfigFiles(ctx context.Context) ([]domain.ConfigFileEntry, error)
-	GetConfigFile(ctx context.Context, relPath string) (*domain.ConfigFileEntry, error)
-	SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileRequest) (rpc.SaveConfigFileResponse, error)
-	DeleteConfigFile(ctx context.Context, relPath string) error
-}
-
-type globalCommandBroker interface {
-	SendGlobalCommand(ctx context.Context, cmd domain.ExternalCommand) error
-}
-
-func (s *Server) configFileClient() configFileBroker {
-	if s.configFiles != nil {
-		return s.configFiles
-	}
-	if s.broker == nil {
-		return nil
-	}
-	var b any = s.broker
-	cf, ok := b.(configFileBroker)
-	if !ok {
-		return nil
-	}
-	return cf
+func (s *Server) configFileClient() ConfigFileBroker {
+	return s.configFiles
 }
 
 func (s *Server) sendGlobalCommand(ctx context.Context, cmd domain.ExternalCommand) error {
 	if s.globalCmds != nil {
 		return s.globalCmds.SendGlobalCommand(ctx, cmd)
 	}
-	if s.broker == nil {
+	if s.commands == nil {
 		return errors.New("broker is not configured")
 	}
-	var b any = s.broker
-	if gb, ok := b.(globalCommandBroker); ok {
-		return gb.SendGlobalCommand(ctx, cmd)
-	}
-	return s.broker.SendCommand(ctx, cmd)
+	return s.commands.SendCommand(ctx, cmd)
 }
 
 func currentActor(r *http.Request) string {
@@ -109,6 +83,27 @@ func extractErrorDetail(err error, fallback string) string {
 	return raw
 }
 
+func normalizeETag(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "W/")
+	s = strings.Trim(s, `"`)
+	return strings.TrimSpace(s)
+}
+
+func buildValidationIssues(path, content, detail string) []config.ValidationIssue {
+	if strings.TrimSpace(content) != "" {
+		res := config.ValidateText(path, content)
+		if len(res.Errors) > 0 {
+			return res.Errors
+		}
+	}
+	return []config.ValidationIssue{{
+		Severity: "error",
+		Object:   path,
+		Message:  detail,
+	}}
+}
+
 // --- Contact Downtimes ---
 
 func (s *Server) handleListContactDowntimes(w http.ResponseWriter, r *http.Request) {
@@ -119,7 +114,7 @@ func (s *Server) handleListContactDowntimes(w http.ResponseWriter, r *http.Reque
 
 	items, err := s.store.ListContactDowntimes(r.Context(), contact, activeOnly)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list contact downtimes failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, nonNilSlice(items))
@@ -132,13 +127,13 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		StartTime   *time.Time `json:"start_time"`
 		EndTime     *time.Time `json:"end_time"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		return
 	}
 	req.ContactName = strings.TrimSpace(req.ContactName)
 	if req.ContactName == "" {
-		writeProblem(w, http.StatusBadRequest, "contact_name is required")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "contact_name is required")
 		return
 	}
 
@@ -152,7 +147,7 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		end = req.EndTime.UTC()
 	}
 	if !end.After(start) {
-		writeProblem(w, http.StatusBadRequest, "end_time must be after start_time")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", "end_time must be after start_time")
 		return
 	}
 
@@ -167,17 +162,17 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		Timestamp:   now,
 	}
 	if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-		writeProblem(w, http.StatusBadGateway, err.Error())
+		s.writeBadGatewayError(w, r, "schedule contact downtime failed", err)
 		return
 	}
-	_ = s.store.AppendAudit(r.Context(), actor, string(domain.CmdScheduleContactDowntime), req.ContactName, mustJSON(req))
+	s.audit(r.Context(), actor, string(domain.CmdScheduleContactDowntime), req.ContactName, mustJSON(req))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleCancelContactDowntime(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
-		writeProblem(w, http.StatusBadRequest, "downtime id is required")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "downtime id is required")
 		return
 	}
 	actor := currentActor(r)
@@ -188,10 +183,10 @@ func (s *Server) handleCancelContactDowntime(w http.ResponseWriter, r *http.Requ
 		Timestamp: time.Now().UTC(),
 	}
 	if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-		writeProblem(w, http.StatusBadGateway, err.Error())
+		s.writeBadGatewayError(w, r, "cancel contact downtime failed", err)
 		return
 	}
-	_ = s.store.AppendAudit(r.Context(), actor, string(domain.CmdCancelContactDowntime), id, nil)
+	s.audit(r.Context(), actor, string(domain.CmdCancelContactDowntime), id, nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -201,46 +196,48 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Command string `json:"command"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		return
 	}
 	actor := currentActor(r)
 	cmd, err := config.ParseExternalCommand(req.Command, actor)
 	if err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_command", err.Error())
 		return
 	}
+	// Always bind Author unconditionally to the authenticated actor to prevent author spoofing.
+	cmd.Author = actor
 
 	switch {
 	case cmd.Kind == domain.CmdPassiveCheckResult:
-		if s.broker == nil {
-			writeProblem(w, http.StatusServiceUnavailable, "broker is not configured")
+		if s.commands == nil {
+			writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
 			return
 		}
-		if err := s.broker.SubmitPassive(r.Context(), rpc.PassiveCheckRequest{
+		if err := s.commands.SubmitPassive(r.Context(), rpc.PassiveCheckRequest{
 			HostName:    cmd.HostName,
 			ServiceDesc: cmd.ServiceDesc,
 			ExitCode:    cmd.ExitCode,
 			Output:      cmd.Output,
 			PerfdataRaw: cmd.PerfdataRaw,
-			Author:      cmd.Author,
+			Author:      actor,
 		}); err != nil {
-			writeProblem(w, http.StatusBadGateway, err.Error())
+			s.writeBadGatewayError(w, r, "raw passive check submission failed", err)
 			return
 		}
 	case cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdCancelContactDowntime || cmd.HostName == "":
 		if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-			writeProblem(w, http.StatusBadGateway, err.Error())
+			s.writeBadGatewayError(w, r, "raw global command failed", err)
 			return
 		}
 	default:
-		if s.broker == nil {
-			writeProblem(w, http.StatusServiceUnavailable, "broker is not configured")
+		if s.commands == nil {
+			writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
 			return
 		}
-		if err := s.broker.SendCommand(r.Context(), cmd); err != nil {
-			writeProblem(w, http.StatusBadGateway, err.Error())
+		if err := s.commands.SendCommand(r.Context(), cmd); err != nil {
+			s.writeBadGatewayError(w, r, "raw command dispatch failed", err)
 			return
 		}
 	}
@@ -255,7 +252,7 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 		target = cmd.TargetID
 	}
 
-	_ = s.store.AppendAudit(r.Context(), actor, "RAW_EXTERNAL_COMMAND", target, mustJSON(map[string]any{
+	s.audit(r.Context(), actor, "RAW_EXTERNAL_COMMAND", target, mustJSON(map[string]any{
 		"parsed_kind": string(cmd.Kind),
 		"command":     strings.TrimSpace(req.Command),
 	}))
@@ -270,12 +267,12 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 func (s *Server) handleListConfigFiles(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
-		writeProblem(w, http.StatusServiceUnavailable, "config file editor is not supported by broker")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
 	files, err := cf.ListConfigFiles(r.Context())
 	if err != nil {
-		writeProblem(w, http.StatusBadGateway, err.Error())
+		s.writeBadGatewayError(w, r, "list config files failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -286,30 +283,33 @@ func (s *Server) handleListConfigFiles(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetConfigFile(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
-		writeProblem(w, http.StatusServiceUnavailable, "config file editor is not supported by broker")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
 	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	if relPath == "" {
-		writeProblem(w, http.StatusBadRequest, "path query parameter is required")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "path query parameter is required")
 		return
 	}
 	entry, err := cf.GetConfigFile(r.Context(), relPath)
 	if err != nil {
 		if isNotFoundErr(err) {
-			writeProblem(w, http.StatusNotFound, extractErrorDetail(err, ""))
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config file not found")
 			return
 		}
 		if strings.Contains(strings.ToLower(err.Error()), "http 400") {
-			writeProblem(w, http.StatusBadRequest, extractErrorDetail(err, ""))
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_path", extractErrorDetail(err, "invalid config path"))
 			return
 		}
-		writeProblem(w, http.StatusBadGateway, err.Error())
+		s.writeBadGatewayError(w, r, "get config file failed", err)
 		return
 	}
 	if entry == nil {
-		writeProblem(w, http.StatusNotFound, "config file not found")
+		writeProblemReq(w, r, http.StatusNotFound, "not_found", "config file not found")
 		return
+	}
+	if entry.SHA256 != "" {
+		w.Header().Set("ETag", `"`+entry.SHA256+`"`)
 	}
 	writeJSON(w, http.StatusOK, entry)
 }
@@ -317,23 +317,61 @@ func (s *Server) handleGetConfigFile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
-		writeProblem(w, http.StatusServiceUnavailable, "config file editor is not supported by broker")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
 	var req struct {
-		Path    string `json:"path"`
-		Content string `json:"content"`
-		Message string `json:"message"`
+		Path           string `json:"path"`
+		Content        string `json:"content"`
+		Message        string `json:"message"`
+		ExpectedSHA256 string `json:"expected_sha256"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		return
 	}
 	req.Path = strings.TrimSpace(req.Path)
 	if req.Path == "" {
-		writeProblem(w, http.StatusBadRequest, "path is required")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "path is required")
 		return
 	}
+
+	// Optimistic concurrency check via If-Match header or expected_sha256 body field.
+	ifMatch := normalizeETag(r.Header.Get("If-Match"))
+	expectedSHA := strings.TrimSpace(req.ExpectedSHA256)
+	fromHeader := false
+	if expectedSHA == "" && ifMatch != "" && ifMatch != "*" {
+		expectedSHA = ifMatch
+		fromHeader = true
+	}
+	if expectedSHA != "" && expectedSHA != "*" {
+		current, getErr := cf.GetConfigFile(r.Context(), req.Path)
+		if getErr == nil && current != nil {
+			if !strings.EqualFold(strings.TrimSpace(current.SHA256), expectedSHA) {
+				status := http.StatusConflict
+				code := "sha256_mismatch"
+				if fromHeader {
+					status = http.StatusPreconditionFailed
+					code = "precondition_failed"
+				}
+				writeProblemReq(w, r, status, code, "config file has been modified concurrently; reload latest version before saving")
+				return
+			}
+		} else if !isNotFoundErr(getErr) && getErr != nil {
+			s.writeBadGatewayError(w, r, "optimistic concurrency check failed", getErr)
+			return
+		} else {
+			status := http.StatusConflict
+			code := "sha256_mismatch"
+			if fromHeader {
+				status = http.StatusPreconditionFailed
+				code = "precondition_failed"
+			}
+			writeProblemReq(w, r, status, code, "expected config file does not exist")
+			return
+		}
+	}
+
 	actor := currentActor(r)
 	msg := strings.TrimSpace(req.Message)
 	if msg == "" {
@@ -341,13 +379,16 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
-		Path:    req.Path,
-		Content: req.Content,
-		Author:  actor,
-		Message: msg,
+		Path:           req.Path,
+		Content:        req.Content,
+		Author:         actor,
+		Message:        msg,
+		ExpectedSHA256: expectedSHA,
 	})
 	if err != nil || !resp.OK {
-		writeProblem(w, http.StatusUnprocessableEntity, extractErrorDetail(err, resp.Message))
+		detail := extractErrorDetail(err, resp.Message)
+		issues := buildValidationIssues(req.Path, req.Content, detail)
+		writeValidationProblem(w, r, detail, issues)
 		return
 	}
 
@@ -356,7 +397,7 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		savedPath = req.Path
 	}
 	now := time.Now().UTC()
-	_, _ = s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         req.Content,
 		PreviousContent: resp.PreviousContent,
@@ -364,12 +405,17 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		Message:         msg,
 		SHA256:          resp.SHA256,
 		CreatedAt:       now,
-	})
-	_ = s.store.AppendAudit(r.Context(), actor, "SAVE_CONFIG_FILE", savedPath, mustJSON(map[string]any{
+	}); revErr != nil {
+		s.logger.Warn("save config revision failed", "request_id", RequestIDFromContext(r.Context()), "path", savedPath, "err", revErr)
+	}
+	s.audit(r.Context(), actor, "SAVE_CONFIG_FILE", savedPath, mustJSON(map[string]any{
 		"sha256":      resp.SHA256,
 		"config_hash": resp.ConfigHash,
 		"message":     msg,
 	}))
+	if resp.SHA256 != "" {
+		w.Header().Set("ETag", `"`+resp.SHA256+`"`)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"path":        savedPath,
@@ -382,12 +428,12 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
-		writeProblem(w, http.StatusServiceUnavailable, "config file editor is not supported by broker")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
 	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	if relPath == "" {
-		writeProblem(w, http.StatusBadRequest, "path query parameter is required")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "path query parameter is required")
 		return
 	}
 
@@ -398,25 +444,32 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 
 	if err := cf.DeleteConfigFile(r.Context(), relPath); err != nil {
 		if isNotFoundErr(err) {
-			writeProblem(w, http.StatusNotFound, extractErrorDetail(err, ""))
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config file not found")
 			return
 		}
-		writeProblem(w, http.StatusUnprocessableEntity, extractErrorDetail(err, ""))
+		detail := extractErrorDetail(err, "")
+		writeValidationProblem(w, r, detail, []config.ValidationIssue{{
+			Severity: "error",
+			Object:   relPath,
+			Message:  detail,
+		}})
 		return
 	}
 
 	actor := currentActor(r)
 	if prevContent != "" {
-		_, _ = s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+		if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 			Path:            relPath,
 			Content:         "",
 			PreviousContent: prevContent,
 			Author:          actor,
 			Message:         "Delete " + relPath,
 			CreatedAt:       time.Now().UTC(),
-		})
+		}); revErr != nil {
+			s.logger.Warn("save config delete revision failed", "request_id", RequestIDFromContext(r.Context()), "path", relPath, "err", revErr)
+		}
 	}
-	_ = s.store.AppendAudit(r.Context(), actor, "DELETE_CONFIG_FILE", relPath, nil)
+	s.audit(r.Context(), actor, "DELETE_CONFIG_FILE", relPath, nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -431,7 +484,7 @@ func (s *Server) handleListConfigRevisions(w http.ResponseWriter, r *http.Reques
 	}
 	revs, err := s.store.ListConfigRevisions(r.Context(), relPath, limit)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "list config revisions failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, nonNilSlice(revs))
@@ -440,21 +493,21 @@ func (s *Server) handleListConfigRevisions(w http.ResponseWriter, r *http.Reques
 func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
-		writeProblem(w, http.StatusServiceUnavailable, "config file editor is not supported by broker")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
-		writeProblem(w, http.StatusBadRequest, "invalid revision id")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id")
 		return
 	}
 	rev, err := s.store.GetConfigRevision(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			writeProblem(w, http.StatusNotFound, "config revision not found")
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config revision not found")
 			return
 		}
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "get config revision failed", err)
 		return
 	}
 
@@ -477,7 +530,8 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		Message: rollbackMsg,
 	})
 	if err != nil || !resp.OK {
-		writeProblem(w, http.StatusUnprocessableEntity, extractErrorDetail(err, resp.Message))
+		detail := extractErrorDetail(err, resp.Message)
+		writeValidationProblem(w, r, detail, buildValidationIssues(rev.Path, targetContent, detail))
 		return
 	}
 
@@ -485,7 +539,7 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 	if savedPath == "" {
 		savedPath = rev.Path
 	}
-	_, _ = s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         targetContent,
 		PreviousContent: resp.PreviousContent,
@@ -493,8 +547,10 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 		Message:         rollbackMsg,
 		SHA256:          resp.SHA256,
 		CreatedAt:       time.Now().UTC(),
-	})
-	_ = s.store.AppendAudit(r.Context(), actor, "ROLLBACK_CONFIG_FILE", savedPath, mustJSON(map[string]any{
+	}); revErr != nil {
+		s.logger.Warn("save rollback revision failed", "request_id", RequestIDFromContext(r.Context()), "path", savedPath, "err", revErr)
+	}
+	s.audit(r.Context(), actor, "ROLLBACK_CONFIG_FILE", savedPath, mustJSON(map[string]any{
 		"revision_id": rev.ID,
 		"sha256":      resp.SHA256,
 		"config_hash": resp.ConfigHash,
@@ -520,15 +576,15 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		TargetPath     string            `json:"target_path"`
 		Message        string            `json:"message"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		return
 	}
 
 	if req.Apply {
 		claims := currentClaims(r)
 		if claims == nil || claims.Role != "admin" {
-			writeProblem(w, http.StatusForbidden, "admin role required to import migrated configuration into live Arbiter")
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "admin role required to import migrated configuration into live Arbiter")
 			return
 		}
 	}
@@ -555,7 +611,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		report, err = config.MigrateLegacyFiles(req.Files, opts)
 	} else {
 		if strings.TrimSpace(req.Content) == "" {
-			writeProblem(w, http.StatusBadRequest, "either content or files map is required")
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "either content or files map is required")
 			return
 		}
 		fname := strings.TrimSpace(req.Filename)
@@ -565,7 +621,11 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		report, err = config.MigrateLegacyText(fname, req.Content, opts)
 	}
 	if err != nil {
-		writeProblem(w, http.StatusUnprocessableEntity, err.Error())
+		writeValidationProblem(w, r, err.Error(), []config.ValidationIssue{{
+			Severity: "error",
+			Object:   "migration",
+			Message:  err.Error(),
+		}})
 		return
 	}
 
@@ -580,7 +640,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 
 	cf := s.configFileClient()
 	if cf == nil {
-		writeProblem(w, http.StatusServiceUnavailable, "config file editor is not supported by broker")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
 
@@ -601,7 +661,8 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		Message: msg,
 	})
 	if saveErr != nil || !resp.OK {
-		writeProblem(w, http.StatusUnprocessableEntity, extractErrorDetail(saveErr, resp.Message))
+		detail := extractErrorDetail(saveErr, resp.Message)
+		writeValidationProblem(w, r, detail, buildValidationIssues(targetPath, report.CombinedCfg, detail))
 		return
 	}
 
@@ -609,7 +670,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 	if savedPath == "" {
 		savedPath = targetPath
 	}
-	_, _ = s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         report.CombinedCfg,
 		PreviousContent: resp.PreviousContent,
@@ -617,8 +678,10 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		Message:         msg,
 		SHA256:          resp.SHA256,
 		CreatedAt:       time.Now().UTC(),
-	})
-	_ = s.store.AppendAudit(r.Context(), actor, "MIGRATE_LEGACY_CONFIG", savedPath, mustJSON(map[string]any{
+	}); revErr != nil {
+		s.logger.Warn("save migration revision failed", "request_id", RequestIDFromContext(r.Context()), "path", savedPath, "err", revErr)
+	}
+	s.audit(r.Context(), actor, "MIGRATE_LEGACY_CONFIG", savedPath, mustJSON(map[string]any{
 		"source_format": report.SourceFormat,
 		"conversions":   len(report.Conversions),
 		"warnings":      len(report.Warnings),
@@ -659,13 +722,13 @@ func (s *Server) handleListPacks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
-		writeProblem(w, http.StatusServiceUnavailable, "config file editor is not supported by broker")
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
 	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
 	filename, content, ok := packs.RenderPackFile(name)
 	if !ok {
-		writeProblem(w, http.StatusNotFound, fmt.Sprintf("monitoring pack %q not found", name))
+		writeProblemReq(w, r, http.StatusNotFound, "not_found", fmt.Sprintf("monitoring pack %q not found", name))
 		return
 	}
 
@@ -679,7 +742,8 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 		Message: msg,
 	})
 	if err != nil || !resp.OK {
-		writeProblem(w, http.StatusUnprocessableEntity, extractErrorDetail(err, resp.Message))
+		detail := extractErrorDetail(err, resp.Message)
+		writeValidationProblem(w, r, detail, buildValidationIssues(relPath, content, detail))
 		return
 	}
 
@@ -687,7 +751,7 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 	if savedPath == "" {
 		savedPath = relPath
 	}
-	_, _ = s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	if _, revErr := s.store.SaveConfigRevision(r.Context(), domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         content,
 		PreviousContent: resp.PreviousContent,
@@ -695,8 +759,10 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 		Message:         msg,
 		SHA256:          resp.SHA256,
 		CreatedAt:       time.Now().UTC(),
-	})
-	_ = s.store.AppendAudit(r.Context(), actor, "INSTALL_PACK", name, mustJSON(map[string]any{
+	}); revErr != nil {
+		s.logger.Warn("save pack install revision failed", "request_id", RequestIDFromContext(r.Context()), "path", savedPath, "err", revErr)
+	}
+	s.audit(r.Context(), actor, "INSTALL_PACK", name, mustJSON(map[string]any{
 		"pack":        name,
 		"path":        savedPath,
 		"config_hash": resp.ConfigHash,
@@ -715,7 +781,7 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMaintenanceStats(w http.ResponseWriter, r *http.Request) {
 	stats, err := s.store.GetRetentionStats(r.Context())
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "get retention stats failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, stats)
@@ -730,8 +796,8 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 		AuditDays        int `json:"audit_days"`
 	}
 	if r.Body != nil {
-		if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
-			writeProblem(w, http.StatusBadRequest, err.Error())
+		if err := decodeJSONWithWriter(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 			return
 		}
 	}
@@ -755,10 +821,10 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 
 	stats, err := s.store.RunRetentionMaintenance(r.Context(), policy)
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "run retention maintenance failed", err)
 		return
 	}
-	_ = s.store.AppendAudit(r.Context(), currentActor(r), "RUN_RETENTION_MAINTENANCE", "store", mustJSON(map[string]any{
+	s.audit(r.Context(), currentActor(r), "RUN_RETENTION_MAINTENANCE", "store", mustJSON(map[string]any{
 		"policy":             policy,
 		"pruned_last_run":    stats.PrunedLastRun,
 		"rolled_up_last_run": stats.RolledUpLastRun,

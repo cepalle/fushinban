@@ -34,13 +34,17 @@ spec:
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 8 }}
+        app.kubernetes.io/role: scheduler
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/role" "matchValue" "scheduler") | nindent 6 }}
       containers:
         - name: scheduler
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -65,10 +69,11 @@ spec:
               protocol: TCP
           env:
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
-          {{- if .Values.rpcTLS.enabled }}
+          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          {{- end }}
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -81,10 +86,10 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.scheduler.primary.resources | nindent 12 }}
-      {{- if .Values.rpcTLS.enabled }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
-      {{- end }}
 {{- if .Values.scheduler.spare.enabled }}
 ---
 apiVersion: v1
@@ -121,13 +126,17 @@ spec:
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 8 }}
+        app.kubernetes.io/role: scheduler
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/role" "matchValue" "scheduler") | nindent 6 }}
       containers:
         - name: scheduler-spare
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -152,10 +161,11 @@ spec:
               protocol: TCP
           env:
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
-          {{- if .Values.rpcTLS.enabled }}
+          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          {{- end }}
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -168,8 +178,8 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.scheduler.spare.resources | nindent 12 }}
-      {{- if .Values.rpcTLS.enabled }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
-      {{- end }}
 {{- end }}

@@ -16,10 +16,14 @@ import (
 )
 
 const (
-	defaultRateLimit      = 10
-	defaultRateWindow     = time.Minute
-	defaultRateMaxBuckets = 10000
-	rateLimiterShards     = 64
+	defaultRateLimit       = 10
+	defaultRateWindow      = time.Minute
+	defaultRateMaxBuckets  = 10000
+	rateLimiterShards      = 64
+	loginBackoffThreshold  = 5
+	loginBackoffBase       = 2 * time.Second
+	loginBackoffMax        = 5 * time.Minute
+	loginBackoffMaxEntries = 10000
 )
 
 type rateBucket struct {
@@ -38,12 +42,14 @@ type rateShard struct {
 // rate limit with O(1) LRU eviction and bounded incremental expiration so high
 // request rates or IP-flooding never cause O(M) lock storms.
 type RateLimiter struct {
-	limit       int
-	window      time.Duration
-	now         func() time.Time
-	maxBuckets  int
-	maxPerShard int
-	shards      [rateLimiterShards]rateShard
+	limit          int
+	window         time.Duration
+	now            func() time.Time
+	maxBuckets     int
+	maxPerShard    int
+	trustedMu      sync.RWMutex
+	trustedProxies []netip.Prefix
+	shards         [rateLimiterShards]rateShard
 }
 
 // NewRateLimiter constructs a per-IP RateLimiter allowing up to limit requests
@@ -77,6 +83,25 @@ func NewRateLimiterWithClock(limit int, window time.Duration, clock func() time.
 		rl.now = clock
 	}
 	return rl
+}
+
+// SetTrustedProxies configures CIDR ranges whose X-Forwarded-For / X-Real-IP headers
+// may be trusted when resolving client IPs. Empty means RemoteAddr only.
+func (rl *RateLimiter) SetTrustedProxies(proxies []netip.Prefix) {
+	if rl == nil {
+		return
+	}
+	cp := append([]netip.Prefix(nil), proxies...)
+	rl.trustedMu.Lock()
+	rl.trustedProxies = cp
+	rl.trustedMu.Unlock()
+}
+
+func (rl *RateLimiter) getTrustedProxies() []netip.Prefix {
+	rl.trustedMu.RLock()
+	p := rl.trustedProxies
+	rl.trustedMu.RUnlock()
+	return p
 }
 
 func (rl *RateLimiter) shardFor(ip string) *rateShard {
@@ -181,7 +206,7 @@ func (rl *RateLimiter) Middleware(next http.HandlerFunc) http.HandlerFunc {
 		return next
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		ip := ClientIP(r)
+		ip := ClientIPWithTrustedProxies(r, rl.getTrustedProxies())
 		allowed, retryAfter := rl.Allow(ip)
 		if !allowed {
 			retrySecs := int(math.Ceil(retryAfter.Seconds()))
@@ -189,44 +214,82 @@ func (rl *RateLimiter) Middleware(next http.HandlerFunc) http.HandlerFunc {
 				retrySecs = 1
 			}
 			w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
-			writeProblem(w, http.StatusTooManyRequests, "rate limit exceeded; please retry later")
+			writeProblemReq(w, r, http.StatusTooManyRequests, "rate_limit_exceeded", "rate limit exceeded; please retry later")
 			return
 		}
 		next(w, r)
 	}
 }
 
-// ClientIP extracts the canonical client IP from X-Real-IP, X-Forwarded-For, or RemoteAddr.
+// ClientIP extracts the canonical client IP strictly from r.RemoteAddr.
+// Forwarded headers are NEVER trusted unless explicitly configured via
+// ClientIPWithTrustedProxies / Options.TrustedProxies.
 func ClientIP(r *http.Request) string {
-	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-		if ip, ok := parseIPCandidate(realIP); ok {
-			return ip
-		}
-	}
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		for _, part := range strings.Split(xff, ",") {
-			if ip, ok := parseIPCandidate(part); ok {
-				return ip
-			}
-		}
-	}
-	remote := strings.TrimSpace(r.RemoteAddr)
-	if ip, ok := parseIPCandidate(remote); ok {
-		return ip
-	}
-	if host, _, err := net.SplitHostPort(remote); err == nil && host != "" {
-		return host
-	}
-	if remote != "" {
-		return remote
-	}
-	return "unknown"
+	return ClientIPWithTrustedProxies(r, nil)
 }
 
-func parseIPCandidate(raw string) (string, bool) {
+// ClientIPWithTrustedProxies resolves the client IP from r.RemoteAddr, walking
+// X-Forwarded-For from right-to-left skipping ONLY explicitly configured trusted proxies.
+func ClientIPWithTrustedProxies(r *http.Request, trusted []netip.Prefix) string {
+	remote := strings.TrimSpace(r.RemoteAddr)
+	remoteAddr, remoteOK := parseAddrCandidate(remote)
+	if !remoteOK {
+		if host, _, err := net.SplitHostPort(remote); err == nil && host != "" {
+			return host
+		}
+		if remote != "" {
+			return remote
+		}
+		return "unknown"
+	}
+
+	if len(trusted) == 0 || !ipInPrefixes(remoteAddr, trusted) {
+		return remoteAddr.String()
+	}
+
+	// Direct peer is a trusted proxy: walk X-Forwarded-For from right-to-left,
+	// skipping trusted proxy hops to find the rightmost untrusted client IP.
+	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		parts := strings.Split(xff, ",")
+		var leftmostValid netip.Addr
+		for i := len(parts) - 1; i >= 0; i-- {
+			addr, ok := parseAddrCandidate(parts[i])
+			if !ok {
+				continue
+			}
+			leftmostValid = addr
+			if !ipInPrefixes(addr, trusted) {
+				return addr.String()
+			}
+		}
+		if leftmostValid.IsValid() {
+			return leftmostValid.String()
+		}
+	}
+
+	if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
+		if addr, ok := parseAddrCandidate(realIP); ok {
+			return addr.String()
+		}
+	}
+
+	return remoteAddr.String()
+}
+
+func ipInPrefixes(addr netip.Addr, prefixes []netip.Prefix) bool {
+	addr = addr.Unmap()
+	for _, p := range prefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseAddrCandidate(raw string) (netip.Addr, bool) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", false
+		return netip.Addr{}, false
 	}
 	if host, _, err := net.SplitHostPort(s); err == nil {
 		s = host
@@ -235,7 +298,114 @@ func parseIPCandidate(raw string) (string, bool) {
 	s = strings.TrimSuffix(s, "]")
 	addr, err := netip.ParseAddr(s)
 	if err != nil {
-		return "", false
+		return netip.Addr{}, false
 	}
-	return addr.Unmap().String(), true
+	return addr.Unmap(), true
+}
+
+type loginBackoffEntry struct {
+	username    string
+	failures    int
+	lockedUntil time.Time
+	lastSeen    time.Time
+}
+
+// loginBackoff enforces per-username exponential backoff after consecutive failed logins.
+type loginBackoff struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	entries map[string]*list.Element
+	lru     *list.List
+}
+
+func newLoginBackoff(clock func() time.Time) *loginBackoff {
+	if clock == nil {
+		clock = time.Now
+	}
+	return &loginBackoff{
+		now:     clock,
+		entries: make(map[string]*list.Element),
+		lru:     list.New(),
+	}
+}
+
+func (lb *loginBackoff) Check(username string) (blocked bool, retryAfter time.Duration) {
+	key := strings.ToLower(strings.TrimSpace(username))
+	if key == "" {
+		return false, 0
+	}
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	elem, ok := lb.entries[key]
+	if !ok {
+		return false, 0
+	}
+	now := lb.now()
+	e := elem.Value.(*loginBackoffEntry)
+	if now.Before(e.lockedUntil) {
+		return true, e.lockedUntil.Sub(now)
+	}
+	return false, 0
+}
+
+func (lb *loginBackoff) RecordFailure(username string) {
+	key := strings.ToLower(strings.TrimSpace(username))
+	if key == "" {
+		return
+	}
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	now := lb.now()
+
+	if elem, ok := lb.entries[key]; ok {
+		e := elem.Value.(*loginBackoffEntry)
+		if now.Sub(e.lastSeen) > 15*time.Minute {
+			e.failures = 0
+		}
+		e.failures++
+		e.lastSeen = now
+		if e.failures >= loginBackoffThreshold {
+			shift := e.failures - loginBackoffThreshold
+			if shift > 10 {
+				shift = 10
+			}
+			delay := loginBackoffBase << shift
+			if delay > loginBackoffMax {
+				delay = loginBackoffMax
+			}
+			e.lockedUntil = now.Add(delay)
+		}
+		lb.lru.MoveToFront(elem)
+		return
+	}
+
+	for len(lb.entries) >= loginBackoffMaxEntries {
+		back := lb.lru.Back()
+		if back == nil {
+			break
+		}
+		old := back.Value.(*loginBackoffEntry)
+		delete(lb.entries, old.username)
+		lb.lru.Remove(back)
+	}
+
+	e := &loginBackoffEntry{
+		username: key,
+		failures: 1,
+		lastSeen: now,
+	}
+	lb.entries[key] = lb.lru.PushFront(e)
+}
+
+func (lb *loginBackoff) RecordSuccess(username string) {
+	key := strings.ToLower(strings.TrimSpace(username))
+	if key == "" {
+		return
+	}
+	lb.mu.Lock()
+	defer lb.mu.Unlock()
+	if elem, ok := lb.entries[key]; ok {
+		delete(lb.entries, key)
+		lb.lru.Remove(elem)
+	}
 }

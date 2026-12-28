@@ -79,3 +79,23 @@ func TestAnalyze_CycleSafety(t *testing.T) {
 		t.Fatalf("expected cycle nodes without healthy root to surface as problems: a=%+v b=%+v", hosts["a"], hosts["b"])
 	}
 }
+
+func TestParentsOf_DefensiveCopy(t *testing.T) {
+	hostsCfg := []domain.Host{
+		{Name: "router-1"},
+		{Name: "web-01", Parents: []string{"router-1"}},
+	}
+	g := New(hostsCfg, nil, nil, nil, nil)
+	p1 := g.ParentsOf("web-01")
+	if len(p1) != 1 || p1[0] != "router-1" {
+		t.Fatalf("unexpected parents: %v", p1)
+	}
+	p1[0] = "MUTATED"
+	p2 := g.ParentsOf("web-01")
+	if len(p2) != 1 || p2[0] != "router-1" {
+		t.Fatalf("ParentsOf leaked internal slice: got %v, want [router-1]", p2)
+	}
+	if got := g.ParentsOf("router-1"); got != nil {
+		t.Fatalf("expected nil parents for root host, got %v", got)
+	}
+}

@@ -4,32 +4,83 @@ package api
 
 import (
 	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
+const (
+	defaultImpactMaxNodes = 500
+	maxImpactMaxNodes     = 5000
+	defaultImpactRadius   = 2
+	maxImpactRadius       = 10
+)
+
 func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
-	topo, err := s.broker.GetTopology(r.Context())
+	if s.topology == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
+		return
+	}
+	topo, err := s.topology.GetTopology(r.Context())
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "get topology failed", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, topo)
 }
 
 func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	rootParam := strings.TrimSpace(q.Get("root"))
+
+	radius := defaultImpactRadius
+	if rawR := strings.TrimSpace(q.Get("radius")); rawR != "" {
+		parsed, err := strconv.Atoi(rawR)
+		if err != nil || parsed < 0 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "radius must be a non-negative integer")
+			return
+		}
+		if parsed > maxImpactRadius {
+			parsed = maxImpactRadius
+		}
+		radius = parsed
+	}
+
+	maxNodes := defaultImpactMaxNodes
+	if rawMax := strings.TrimSpace(q.Get("max_nodes")); rawMax != "" {
+		parsed, err := strconv.Atoi(rawMax)
+		if err != nil || parsed <= 0 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "max_nodes must be a positive integer")
+			return
+		}
+		if parsed > maxImpactMaxNodes {
+			parsed = maxImpactMaxNodes
+		}
+		maxNodes = parsed
+	}
+
 	hosts, err := s.store.ListHosts(r.Context(), store.HostFilter{})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "impact graph list hosts failed", err)
 		return
 	}
 	services, err := s.store.ListServices(r.Context(), store.ServiceFilter{})
 	if err != nil {
-		writeProblem(w, http.StatusInternalServerError, err.Error())
+		s.writeInternalError(w, r, "impact graph list services failed", err)
 		return
 	}
-	edges, _ := s.broker.GetEdges(r.Context())
+	var edges []graph.Edge
+	if s.topology != nil {
+		if fetched, edgeErr := s.topology.GetEdges(r.Context()); edgeErr != nil {
+			s.logger.Warn("impact graph get edges failed; returning nodes without edges", "request_id", RequestIDFromContext(r.Context()), "err", edgeErr)
+		} else {
+			edges = fetched
+		}
+	}
 
 	type nodeDTO struct {
 		ID                      string `json:"id"`
@@ -47,9 +98,12 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nodes := make([]nodeDTO, 0, len(hosts)+len(services))
+	nodeIndex := make(map[string]int, len(hosts)+len(services))
 	for _, h := range hosts {
+		id := "host:" + h.Name
+		nodeIndex[id] = len(nodes)
 		nodes = append(nodes, nodeDTO{
-			ID:                      "host:" + h.Name,
+			ID:                      id,
 			ObjectType:              "host",
 			HostName:                h.Name,
 			Label:                   h.Name,
@@ -62,8 +116,10 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	for _, svc := range services {
+		id := "service:" + svc.HostName + "/" + svc.Description
+		nodeIndex[id] = len(nodes)
 		nodes = append(nodes, nodeDTO{
-			ID:                      "service:" + svc.HostName + "/" + svc.Description,
+			ID:                      id,
 			ObjectType:              "service",
 			HostName:                svc.HostName,
 			ServiceDesc:             svc.Description,
@@ -94,20 +150,206 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		edgeList = append(edgeList, edgeDTO{
 			From: edgeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc),
 			To:   edgeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc),
-			Kind: e.Kind,
+			Kind: string(e.Kind),
 		})
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	totalNodes := len(nodes)
+	w.Header().Set("X-Total-Count", strconv.Itoa(totalNodes))
+
+	truncated := false
+	if rootParam != "" {
+		rootID := rootParam
+		if _, ok := nodeIndex[rootID]; !ok {
+			if _, okHost := nodeIndex["host:"+rootParam]; okHost {
+				rootID = "host:" + rootParam
+			} else if _, okSvc := nodeIndex["service:"+rootParam]; okSvc {
+				rootID = "service:" + rootParam
+			}
+		}
+
+		if _, ok := nodeIndex[rootID]; !ok {
+			nodes = []nodeDTO{}
+			edgeList = []edgeDTO{}
+		} else {
+			adj := make(map[string][]string, len(edgeList))
+			for _, e := range edgeList {
+				adj[e.From] = append(adj[e.From], e.To)
+				adj[e.To] = append(adj[e.To], e.From)
+			}
+
+			type bfsItem struct {
+				id    string
+				depth int
+			}
+			visited := map[string]bool{rootID: true}
+			queue := []bfsItem{{id: rootID, depth: 0}}
+			kept := make([]nodeDTO, 0, min(maxNodes, len(nodes)))
+
+			for len(queue) > 0 && len(kept) < maxNodes {
+				cur := queue[0]
+				queue = queue[1:]
+				if idx, exists := nodeIndex[cur.id]; exists {
+					kept = append(kept, nodes[idx])
+				}
+				if cur.depth >= radius {
+					continue
+				}
+				for _, nb := range adj[cur.id] {
+					if !visited[nb] {
+						visited[nb] = true
+						if len(kept)+len(queue) >= maxNodes {
+							truncated = true
+							continue
+						}
+						queue = append(queue, bfsItem{id: nb, depth: cur.depth + 1})
+					}
+				}
+			}
+
+			keptSet := make(map[string]bool, len(kept))
+			for _, n := range kept {
+				keptSet[n.ID] = true
+			}
+			filteredEdges := make([]edgeDTO, 0)
+			for _, e := range edgeList {
+				if keptSet[e.From] && keptSet[e.To] {
+					filteredEdges = append(filteredEdges, e)
+				}
+			}
+			nodes = kept
+			edgeList = filteredEdges
+		}
+	} else if len(nodes) > maxNodes {
+		truncated = true
+		// Prioritize active problems and impacted nodes when truncating large graphs.
+		kept := make([]nodeDTO, 0, maxNodes)
+		for _, n := range nodes {
+			if (n.IsProblem || n.IsImpact) && len(kept) < maxNodes {
+				kept = append(kept, n)
+			}
+		}
+		if len(kept) < maxNodes {
+			for _, n := range nodes {
+				if !n.IsProblem && !n.IsImpact && len(kept) < maxNodes {
+					kept = append(kept, n)
+				}
+			}
+		}
+		keptSet := make(map[string]bool, len(kept))
+		for _, n := range kept {
+			keptSet[n.ID] = true
+		}
+		filteredEdges := make([]edgeDTO, 0)
+		for _, e := range edgeList {
+			if keptSet[e.From] && keptSet[e.To] {
+				filteredEdges = append(filteredEdges, e)
+			}
+		}
+		nodes = kept
+		edgeList = filteredEdges
+	}
+
+	resp := map[string]any{
 		"nodes": nodes,
 		"edges": edgeList,
-	})
+	}
+	if truncated {
+		resp["truncated"] = true
+		resp["total_nodes"] = totalNodes
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+var (
+	secretFlagRe   = regexp.MustCompile(`(?i)(\s|^)(-[Pu]|--(?:password|passwd|pass|token|secret|api-key|apikey|auth-token|bearer))(\s+|=)([^\s'"]+|'[^']*'|"[^"]*")`)
+	secretKVRe     = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api_key|apikey|client_secret|auth_token|passphrase)\s*([:=])\s*([^\s,'";]+)`)
+	secretURLCreds = regexp.MustCompile(`(://[^/\s:@]+:)([^/\s@]+)(@)`)
+	bearerTokenRe  = regexp.MustCompile(`(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{6,})`)
+)
+
+func isSecretKey(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	for _, marker := range []string{"password", "passwd", "secret", "token", "api_key", "apikey", "private_key", "passphrase", "credential", "auth_key"} {
+		if strings.Contains(lk, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactSecretString(s string) string {
+	out := secretURLCreds.ReplaceAllString(s, "${1}[REDACTED]${3}")
+	out = secretFlagRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")
+	out = secretKVRe.ReplaceAllString(out, "${1}${2}[REDACTED]")
+	out = bearerTokenRe.ReplaceAllString(out, "${1}[REDACTED]")
+	return out
+}
+
+func redactConfigValue(key string, v any) any {
+	if strings.EqualFold(key, "user_macros") {
+		if m, ok := v.(map[string]any); ok {
+			cp := make(map[string]any, len(m))
+			for mk := range m {
+				cp[mk] = "[REDACTED]"
+			}
+			return cp
+		}
+		if m, ok := v.(map[string]string); ok {
+			cp := make(map[string]string, len(m))
+			for mk := range m {
+				cp[mk] = "[REDACTED]"
+			}
+			return cp
+		}
+	}
+	if isSecretKey(key) {
+		return "[REDACTED]"
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(val))
+		for k, item := range val {
+			cp[k] = redactConfigValue(k, item)
+		}
+		return cp
+	case map[string]string:
+		cp := make(map[string]string, len(val))
+		for k, item := range val {
+			if isSecretKey(k) || strings.HasPrefix(strings.ToUpper(k), "$USER") {
+				cp[k] = "[REDACTED]"
+			} else {
+				cp[k] = redactSecretString(item)
+			}
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(val))
+		for i, item := range val {
+			cp[i] = redactConfigValue("", item)
+		}
+		return cp
+	case string:
+		return redactSecretString(val)
+	default:
+		return v
+	}
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	objs, err := s.broker.GetConfigObjects(r.Context())
+	if s.config == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
+		return
+	}
+	objs, err := s.config.GetConfigObjects(r.Context())
 	if err != nil {
-		writeProblem(w, http.StatusBadGateway, err.Error())
+		s.writeBadGatewayError(w, r, "get config objects failed", err)
+		return
+	}
+	claims := currentClaims(r)
+	if claims == nil || claims.Role != "admin" {
+		redacted := redactConfigValue("", objs)
+		writeJSON(w, http.StatusOK, redacted)
 		return
 	}
 	writeJSON(w, http.StatusOK, objs)
@@ -118,8 +360,8 @@ func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {
 		Filename string `json:"filename"`
 		Content  string `json:"content"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeProblem(w, http.StatusBadRequest, err.Error())
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
 		return
 	}
 	if req.Filename == "" {
@@ -130,11 +372,21 @@ func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReloadConfig(w http.ResponseWriter, r *http.Request) {
+	if s.config == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
+		return
+	}
 	actor := currentClaims(r).Username
-	resp, err := s.broker.TriggerReload(r.Context())
-	_ = s.store.AppendAudit(r.Context(), actor, "RELOAD_CONFIG", "arbiter", mustJSON(resp))
-	if err != nil {
-		writeJSON(w, http.StatusUnprocessableEntity, resp)
+	resp, err := s.config.TriggerReload(r.Context())
+	s.audit(r.Context(), actor, "RELOAD_CONFIG", "arbiter", mustJSON(resp))
+	if err != nil || !resp.OK {
+		detail := extractErrorDetail(err, resp.Message)
+		issues := []config.ValidationIssue{{
+			Severity: "error",
+			Object:   "arbiter",
+			Message:  detail,
+		}}
+		writeValidationProblem(w, r, detail, issues)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

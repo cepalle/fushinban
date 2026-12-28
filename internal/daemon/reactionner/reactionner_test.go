@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
@@ -111,13 +112,15 @@ func TestReactionner_LeaseDispatchNotificationsAndEventHandlers(t *testing.T) {
 	defer schedSrv.Close()
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	whPolicy := netguard.DefaultStrictPolicy()
+	whPolicy.AllowLoopback = true
 	r := New(Options{
 		Name:     "reactionner-1",
 		Realm:    "All",
 		Address:  "127.0.0.1",
 		Port:     7769,
 		Token:    tok,
-		Notifier: plugins.NewMultiNotifier(logger),
+		Notifier: plugins.NewMultiNotifier(logger, plugins.WithNotifierOptions(plugins.NotifierOptions{NetPolicy: &whPolicy})),
 		Logger:   logger,
 	})
 	reactSrv := httptest.NewServer(r.Handler())

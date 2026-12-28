@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -12,6 +13,27 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
+
+var (
+	validHostNotifOpts    = map[string]bool{"d": true, "u": true, "r": true, "f": true, "s": true, "n": true, "none": true, "a": true, "all": true}
+	validServiceNotifOpts = map[string]bool{"w": true, "u": true, "c": true, "r": true, "f": true, "s": true, "n": true, "none": true, "a": true, "all": true}
+	validHostEscOpts      = map[string]bool{"d": true, "u": true, "r": true, "n": true, "none": true, "a": true, "all": true}
+	validServiceEscOpts   = map[string]bool{"w": true, "u": true, "c": true, "r": true, "n": true, "none": true, "a": true, "all": true}
+	validHostDepCrit      = map[string]bool{"o": true, "d": true, "u": true, "p": true, "n": true, "none": true, "a": true, "all": true}
+	validServiceDepCrit   = map[string]bool{"o": true, "w": true, "u": true, "c": true, "p": true, "n": true, "none": true, "a": true, "all": true}
+)
+
+func validateOptionLetters(opts []string, allowed map[string]bool, field, obj string, pushErr func(obj, msg string)) {
+	for _, raw := range opts {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			continue
+		}
+		if !allowed[tok] {
+			pushErr(obj, fmt.Sprintf("invalid %s option %q", field, raw))
+		}
+	}
+}
 
 func commandNameOf(spec string) string {
 	name, _, _ := strings.Cut(spec, "!")
@@ -67,6 +89,10 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				pushErr("host:"+name, fmt.Sprintf("unknown contact_group %q", cg))
 			}
 		}
+		if h.MaxCheckAttempts < 1 {
+			pushErr("host:"+name, "max_check_attempts must be >= 1")
+		}
+		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", "host:"+name, pushErr)
 		if _, ok := cfg.Realms[h.Realm]; !ok {
 			pushErr("host:"+name, fmt.Sprintf("unknown realm %q", h.Realm))
 		}
@@ -200,6 +226,12 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		if s.MaxCheckAttempts < 1 {
 			pushErr(getObj(), "max_check_attempts must be >= 1")
 		}
+		if s.Realm != "" {
+			if _, ok := cfg.Realms[s.Realm]; !ok {
+				pushErr(getObj(), fmt.Sprintf("unknown realm %q", s.Realm))
+			}
+		}
+		validateOptionLetters(s.NotificationOptions, validServiceNotifOpts, "notification_options", getObj(), pushErr)
 		if s.EventHandler != "" {
 			cmdName := commandNameOf(s.EventHandler)
 			if _, ok := cfg.Commands[cmdName]; !ok {
@@ -277,25 +309,53 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 	}
 
-	// Validate contacts notification commands.
+	// Validate contacts notification periods, options, commands, and notificationways.
 	for cname, c := range cfg.Contacts {
+		obj := "contact:" + cname
+		if c.HostNotificationPeriod != "" {
+			if _, ok := cfg.TimePeriod[c.HostNotificationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown host_notification_period %q", c.HostNotificationPeriod))
+			}
+		}
+		if c.ServiceNotificationPeriod != "" {
+			if _, ok := cfg.TimePeriod[c.ServiceNotificationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown service_notification_period %q", c.ServiceNotificationPeriod))
+			}
+		}
+		validateOptionLetters(c.HostNotificationOptions, validHostNotifOpts, "host_notification_options", obj, addErr)
+		validateOptionLetters(c.ServiceNotificationOptions, validServiceNotifOpts, "service_notification_options", obj, addErr)
 		for _, cmd := range c.HostNotificationCommands {
 			cmdName := commandNameOf(cmd)
 			if _, ok := cfg.Commands[cmdName]; !ok {
-				addErr("contact:"+cname, fmt.Sprintf("unknown host_notification_command %q", cmdName))
+				addErr(obj, fmt.Sprintf("unknown host_notification_command %q", cmdName))
 			}
 		}
 		for _, cmd := range c.ServiceNotificationCommands {
 			cmdName := commandNameOf(cmd)
 			if _, ok := cfg.Commands[cmdName]; !ok {
-				addErr("contact:"+cname, fmt.Sprintf("unknown service_notification_command %q", cmdName))
+				addErr(obj, fmt.Sprintf("unknown service_notification_command %q", cmdName))
 			}
 		}
 		for _, nw := range c.NotificationWays {
 			if _, ok := cfg.NotificationWays[nw]; !ok {
-				addErr("contact:"+cname, fmt.Sprintf("unknown notificationway %q", nw))
+				addErr(obj, fmt.Sprintf("unknown notificationway %q", nw))
 			}
 		}
+	}
+
+	// Validate timeperiod exclusions and detect exclusion cycles.
+	for name, tp := range cfg.TimePeriod {
+		obj := "timeperiod:" + name
+		for _, ex := range tp.Exclude {
+			if ex == name {
+				addErr(obj, "timeperiod cannot exclude itself")
+			} else if _, ok := cfg.TimePeriod[ex]; !ok {
+				addErr(obj, fmt.Sprintf("unknown excluded timeperiod %q", ex))
+			}
+		}
+	}
+	if cycle := detectTimePeriodCycle(cfg.TimePeriod); len(cycle) > 0 {
+		addErr("timeperiods", fmt.Sprintf("circular timeperiod exclusion: %s", strings.Join(cycle, " -> ")))
 	}
 
 	// Validate notificationways.
@@ -311,6 +371,8 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr(obj, fmt.Sprintf("unknown service_notification_period %q", nw.ServiceNotificationPeriod))
 			}
 		}
+		validateOptionLetters(nw.HostNotificationOptions, validHostNotifOpts, "host_notification_options", obj, addErr)
+		validateOptionLetters(nw.ServiceNotificationOptions, validServiceNotifOpts, "service_notification_options", obj, addErr)
 		for _, cmd := range nw.HostNotificationCommands {
 			cmdName := commandNameOf(cmd)
 			if _, ok := cfg.Commands[cmdName]; !ok {
@@ -400,14 +462,102 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 	}
 
-	// Validate dependencies.
+	// Validate host dependencies.
+	for _, hd := range cfg.HostDeps {
+		obj := fmt.Sprintf("hostdependency:%s->%s", hd.HostName, hd.DependentHostName)
+		if _, ok := cfg.Hosts[hd.HostName]; !ok {
+			addErr(obj, fmt.Sprintf("unknown master host %q", hd.HostName))
+		}
+		if _, ok := cfg.Hosts[hd.DependentHostName]; !ok {
+			addErr(obj, fmt.Sprintf("unknown dependent host %q", hd.DependentHostName))
+		}
+		if hd.DependencyPeriod != "" {
+			if _, ok := cfg.TimePeriod[hd.DependencyPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown dependency_period %q", hd.DependencyPeriod))
+			}
+		}
+		validateOptionLetters(hd.ExecutionFailureCriteria, validHostDepCrit, "execution_failure_criteria", obj, addErr)
+		validateOptionLetters(hd.NotificationFailureCriteria, validHostDepCrit, "notification_failure_criteria", obj, addErr)
+	}
+
+	// Validate service dependencies.
 	for _, sd := range cfg.ServiceDeps {
+		obj := fmt.Sprintf("servicedependency:%s/%s->%s/%s", sd.HostName, sd.ServiceDescription, sd.DependentHostName, sd.DependentServiceDescription)
 		if _, ok := cfg.Services[domain.ServiceKey{HostName: sd.HostName, Description: sd.ServiceDescription}]; !ok {
 			addWarn("servicedependency", fmt.Sprintf("master service %s/%s not found", sd.HostName, sd.ServiceDescription))
 		}
 		if _, ok := cfg.Services[domain.ServiceKey{HostName: sd.DependentHostName, Description: sd.DependentServiceDescription}]; !ok {
 			addWarn("servicedependency", fmt.Sprintf("dependent service %s/%s not found", sd.DependentHostName, sd.DependentServiceDescription))
 		}
+		if sd.DependencyPeriod != "" {
+			if _, ok := cfg.TimePeriod[sd.DependencyPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown dependency_period %q", sd.DependencyPeriod))
+			}
+		}
+		validateOptionLetters(sd.ExecutionFailureCriteria, validServiceDepCrit, "execution_failure_criteria", obj, addErr)
+		validateOptionLetters(sd.NotificationFailureCriteria, validServiceDepCrit, "notification_failure_criteria", obj, addErr)
+	}
+
+	// Validate host escalations.
+	for _, he := range cfg.HostEscs {
+		obj := "hostescalation:" + he.HostName
+		if _, ok := cfg.Hosts[he.HostName]; !ok {
+			addErr(obj, fmt.Sprintf("unknown host %q", he.HostName))
+		}
+		if he.FirstNotification < 1 {
+			addErr(obj, "first_notification must be >= 1")
+		}
+		if he.LastNotification < 0 || (he.LastNotification > 0 && he.LastNotification < he.FirstNotification) {
+			addErr(obj, fmt.Sprintf("last_notification (%d) must be 0 or >= first_notification (%d)", he.LastNotification, he.FirstNotification))
+		}
+		if he.EscalationPeriod != "" {
+			if _, ok := cfg.TimePeriod[he.EscalationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown escalation_period %q", he.EscalationPeriod))
+			}
+		}
+		for _, c := range he.Contacts {
+			if _, ok := cfg.Contacts[c]; !ok {
+				addErr(obj, fmt.Sprintf("unknown contact %q", c))
+			}
+		}
+		for _, cg := range he.ContactGroups {
+			if _, ok := cfg.ContactGrp[cg]; !ok {
+				addErr(obj, fmt.Sprintf("unknown contact_group %q", cg))
+			}
+		}
+		validateOptionLetters(he.EscalationOptions, validHostEscOpts, "escalation_options", obj, addErr)
+	}
+
+	// Validate service escalations.
+	for _, se := range cfg.ServiceEscs {
+		obj := fmt.Sprintf("serviceescalation:%s/%s", se.HostName, se.ServiceDescription)
+		if _, ok := cfg.Hosts[se.HostName]; !ok {
+			addErr(obj, fmt.Sprintf("unknown host %q", se.HostName))
+		} else if _, ok := cfg.Services[domain.ServiceKey{HostName: se.HostName, Description: se.ServiceDescription}]; !ok {
+			addErr(obj, fmt.Sprintf("unknown service %s/%s", se.HostName, se.ServiceDescription))
+		}
+		if se.FirstNotification < 1 {
+			addErr(obj, "first_notification must be >= 1")
+		}
+		if se.LastNotification < 0 || (se.LastNotification > 0 && se.LastNotification < se.FirstNotification) {
+			addErr(obj, fmt.Sprintf("last_notification (%d) must be 0 or >= first_notification (%d)", se.LastNotification, se.FirstNotification))
+		}
+		if se.EscalationPeriod != "" {
+			if _, ok := cfg.TimePeriod[se.EscalationPeriod]; !ok {
+				addErr(obj, fmt.Sprintf("unknown escalation_period %q", se.EscalationPeriod))
+			}
+		}
+		for _, c := range se.Contacts {
+			if _, ok := cfg.Contacts[c]; !ok {
+				addErr(obj, fmt.Sprintf("unknown contact %q", c))
+			}
+		}
+		for _, cg := range se.ContactGroups {
+			if _, ok := cfg.ContactGrp[cg]; !ok {
+				addErr(obj, fmt.Sprintf("unknown contact_group %q", cg))
+			}
+		}
+		validateOptionLetters(se.EscalationOptions, validServiceEscOpts, "escalation_options", obj, addErr)
 	}
 
 	if len(cfg.Hosts) == 0 {
@@ -447,7 +597,61 @@ func detectParentCycle(hosts map[string]domain.Host) []string {
 		return nil
 	}
 
+	names := make([]string, 0, len(hosts))
 	for name := range hosts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if state[name] == 0 {
+			if cycle := dfs(name); len(cycle) > 0 {
+				return cycle
+			}
+		}
+	}
+	return nil
+}
+
+func detectTimePeriodCycle(periods map[string]domain.TimePeriod) []string {
+	// 0=unvisited, 1=visiting, 2=visited
+	state := make(map[string]int, len(periods))
+	var stack []string
+
+	var dfs func(name string) []string
+	dfs = func(name string) []string {
+		state[name] = 1
+		stack = append(stack, name)
+		for _, ex := range periods[name].Exclude {
+			if ex == name {
+				continue // self-exclusion reported directly
+			}
+			if _, ok := periods[ex]; !ok {
+				continue
+			}
+			if state[ex] == 1 {
+				for i, s := range stack {
+					if s == ex {
+						return append(append([]string(nil), stack[i:]...), ex)
+					}
+				}
+			}
+			if state[ex] == 0 {
+				if cycle := dfs(ex); len(cycle) > 0 {
+					return cycle
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
+		state[name] = 2
+		return nil
+	}
+
+	names := make([]string, 0, len(periods))
+	for name := range periods {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
 		if state[name] == 0 {
 			if cycle := dfs(name); len(cycle) > 0 {
 				return cycle

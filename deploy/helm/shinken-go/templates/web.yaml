@@ -35,14 +35,21 @@ spec:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "web") | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      securityContext:
+        {{- toYaml .Values.web.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "web") | nindent 6 }}
       containers:
         - name: web
           image: {{ include "shinken-go.webImage" . | quote }}
           imagePullPolicy: {{ .Values.images.web.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.web.containerSecurityContext | nindent 12 }}
           ports:
             - name: http
               containerPort: {{ .Values.web.port }}
@@ -50,17 +57,36 @@ spec:
           env:
             - name: API_UPSTREAM
               value: {{ printf "%s-broker:%v" $fullname .Values.broker.apiPort | quote }}
+          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
+          volumeMounts:
+            - name: nginx-confd
+              mountPath: /etc/nginx/conf.d
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /var/run
+            - name: tmp
+              mountPath: /tmp
           livenessProbe:
             httpGet:
-              path: /
+              path: /nginx-health
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
           readinessProbe:
             httpGet:
-              path: /readyz
+              path: /nginx-health
               port: http
-            initialDelaySeconds: 5
+            initialDelaySeconds: 3
             periodSeconds: 5
           resources:
             {{- toYaml .Values.web.resources | nindent 12 }}
+      volumes:
+        - name: nginx-confd
+          emptyDir: {}
+        - name: nginx-cache
+          emptyDir: {}
+        - name: nginx-run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

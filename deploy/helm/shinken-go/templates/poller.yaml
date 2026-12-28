@@ -3,12 +3,13 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ $fullname }}-poller
+  name: {{ $fullname }}-poller-headless
   labels:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 4 }}
 spec:
-  type: ClusterIP
+  clusterIP: None
+  publishNotReadyAddresses: true
   ports:
     - name: rpc
       port: {{ .Values.poller.port }}
@@ -18,13 +19,15 @@ spec:
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 4 }}
 ---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $fullname }}-poller
   labels:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 4 }}
 spec:
+  serviceName: {{ $fullname }}-poller-headless
+  podManagementPolicy: Parallel
   replicas: {{ .Values.poller.replicas }}
   selector:
     matchLabels:
@@ -35,12 +38,15 @@ spec:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "poller") | nindent 6 }}
       containers:
         - name: poller
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -50,13 +56,13 @@ spec:
           args:
             - poller
             - --name
-            - poller-1
+            - $(POD_NAME)
             - --realm
             - {{ .Values.poller.realm | quote }}
             - --listen
             - {{ printf ":%v" .Values.poller.port | quote }}
             - --advertise
-            - {{ printf "%s-poller" $fullname | quote }}
+            - {{ printf "$(POD_NAME).%s-poller-headless" $fullname | quote }}
             - --port
             - {{ .Values.poller.port | quote }}
             - --workers
@@ -66,6 +72,10 @@ spec:
               containerPort: {{ .Values.poller.port }}
               protocol: TCP
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: SHINKEN_ALLOW_EXTERNAL_PLUGINS
               value: {{ .Values.poller.allowExternalPlugins | quote }}
             {{- if .Values.poller.pluginDir }}
@@ -73,10 +83,11 @@ spec:
               value: {{ .Values.poller.pluginDir | quote }}
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
-          {{- if .Values.rpcTLS.enabled }}
+          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          {{- end }}
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -89,7 +100,7 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.poller.resources | nindent 12 }}
-      {{- if .Values.rpcTLS.enabled }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
-      {{- end }}

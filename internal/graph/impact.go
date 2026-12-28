@@ -34,9 +34,9 @@ func (id GraphNodeID) String() string {
 
 // Edge describes a directed causal dependency: From impacts To.
 type Edge struct {
-	From GraphNodeID `json:"from"`
-	To   GraphNodeID `json:"to"`
-	Kind string      `json:"kind"` // "parent", "host_service", "host_dependency", "service_dependency", "bp_rule"
+	From GraphNodeID     `json:"from"`
+	To   GraphNodeID     `json:"to"`
+	Kind domain.EdgeKind `json:"kind"` // "parent", "host_service", "host_dependency", "service_dependency", "bp_rule"
 }
 
 // DependencyGraph stores dense integer-indexed upstream and downstream adjacency
@@ -80,7 +80,7 @@ func New(
 		if len(h.Parents) > 0 {
 			g.parents[h.Name] = append(g.parents[h.Name], h.Parents...)
 			for _, p := range h.Parents {
-				g.addEdge(HostNode(p), id, "parent")
+				g.addEdge(HostNode(p), id, domain.EdgeKindParent)
 			}
 		}
 	}
@@ -89,19 +89,19 @@ func New(
 		sid := ServiceNode(s.HostName, s.Description)
 		g.internNode(sid)
 		if s.BPRule == "" {
-			g.addEdge(HostNode(s.HostName), sid, "host_service")
+			g.addEdge(HostNode(s.HostName), sid, domain.EdgeKindHostService)
 		}
 	}
 
 	for _, hd := range hostDeps {
-		g.addEdge(HostNode(hd.HostName), HostNode(hd.DependentHostName), "host_dependency")
+		g.addEdge(HostNode(hd.HostName), HostNode(hd.DependentHostName), domain.EdgeKindHostDependency)
 	}
 
 	for _, sd := range svcDeps {
 		g.addEdge(
 			ServiceNode(sd.HostName, sd.ServiceDescription),
 			ServiceNode(sd.DependentHostName, sd.DependentServiceDescription),
-			"service_dependency",
+			domain.EdgeKindServiceDependency,
 		)
 	}
 
@@ -114,7 +114,7 @@ func New(
 			} else {
 				src = HostNode(ref.HostName)
 			}
-			g.addEdge(src, target, "bp_rule")
+			g.addEdge(src, target, domain.EdgeKindBPRule)
 		}
 	}
 
@@ -141,7 +141,7 @@ func (g *DependencyGraph) internNode(id GraphNodeID) uint32 {
 	return idx
 }
 
-func (g *DependencyGraph) addEdge(from, to GraphNodeID, kind string) {
+func (g *DependencyGraph) addEdge(from, to GraphNodeID, kind domain.EdgeKind) {
 	if from == to {
 		return
 	}
@@ -164,9 +164,15 @@ func (g *DependencyGraph) Edges() []Edge {
 	return out
 }
 
-// ParentsOf returns parent host names for hostName.
+// ParentsOf returns a defensive copy of parent host names for hostName.
 func (g *DependencyGraph) ParentsOf(hostName string) []string {
-	return g.parents[hostName]
+	parents := g.parents[hostName]
+	if len(parents) == 0 {
+		return nil
+	}
+	out := make([]string, len(parents))
+	copy(out, parents)
+	return out
 }
 
 // AnalysisResult reports nodes modified by reachability and impact analysis.

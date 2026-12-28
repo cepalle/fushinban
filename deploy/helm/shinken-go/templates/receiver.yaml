@@ -23,14 +23,34 @@ spec:
   selector:
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
 ---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-receiver-headless
+  labels:
+    {{- $labels | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  ports:
+    - name: rpc
+      port: {{ .Values.receiver.port }}
+      targetPort: rpc
+      protocol: TCP
+  selector:
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
+---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ $fullname }}-receiver
   labels:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
 spec:
+  serviceName: {{ $fullname }}-receiver-headless
+  podManagementPolicy: Parallel
   replicas: {{ .Values.receiver.replicas }}
   selector:
     matchLabels:
@@ -41,12 +61,15 @@ spec:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 8 }}
     spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: {{ .Values.lifecycle.terminationGracePeriodSeconds }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "receiver") | nindent 6 }}
       containers:
         - name: receiver
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -56,13 +79,13 @@ spec:
           args:
             - receiver
             - --name
-            - receiver-1
+            - $(POD_NAME)
             - --realm
             - {{ .Values.receiver.realm | quote }}
             - --listen
             - {{ printf ":%v" .Values.receiver.port | quote }}
             - --advertise
-            - {{ printf "%s-receiver" $fullname | quote }}
+            - {{ printf "$(POD_NAME).%s-receiver-headless" $fullname | quote }}
             - --port
             - {{ .Values.receiver.port | quote }}
           ports:
@@ -75,6 +98,10 @@ spec:
               protocol: TCP
             {{- end }}
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             {{- if .Values.receiver.nsca.enabled }}
             - name: SHINKEN_NSCA_ADDR
               value: {{ printf ":%v" .Values.receiver.nsca.port | quote }}
@@ -85,12 +112,16 @@ spec:
                 secretKeyRef:
                   name: {{ include "shinken-go.secretName" . }}
                   key: nsca-password
+            {{- else }}
+            - name: SHINKEN_NSCA_ADDR
+              value: ""
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
-          {{- if .Values.rpcTLS.enabled }}
+          {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          {{- end }}
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -103,7 +134,7 @@ spec:
             periodSeconds: 5
           resources:
             {{- toYaml .Values.receiver.resources | nindent 12 }}
-      {{- if .Values.rpcTLS.enabled }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
-      {{- end }}

@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -12,11 +13,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
-
-func init() {
-	additiveKeys["notificationways"] = true
-	additiveKeys["triggers"] = true
-}
 
 // ValidationIssue describes a configuration error or warning with source metadata.
 type ValidationIssue struct {
@@ -64,6 +60,12 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 	intervalUnit := time.Second
 	if raw.IntervalLength > 0 {
 		intervalUnit = time.Duration(raw.IntervalLength) * time.Second
+	} else if rawIL := strings.TrimSpace(raw.GlobalSettings["interval_length"]); rawIL != "" {
+		issues = append(issues, ValidationIssue{
+			Severity: "error",
+			Object:   "global",
+			Message:  fmt.Sprintf("invalid interval_length %q (must be a positive integer)", rawIL),
+		})
 	}
 
 	// Record all declared host template names from raw blocks before template stripping.
@@ -97,6 +99,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				addErr("realm", b, "missing realm_name")
 				continue
 			}
+			if _, dup := cfg.Realms[name]; dup {
+				addErr("realm:"+name, b, fmt.Sprintf("duplicate realm %q", name))
+				continue
+			}
 			cfg.Realms[name] = domain.Realm{
 				Name:         name,
 				Default:      getBool(b, "default", false),
@@ -110,12 +116,20 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				addErr("command:"+name, b, "command requires command_name and command_line")
 				continue
 			}
+			if _, dup := cfg.Commands[name]; dup {
+				addErr("command:"+name, b, fmt.Sprintf("duplicate command %q", name))
+				continue
+			}
 			cfg.Commands[name] = domain.Command{Name: name, CommandLine: cmdLine}
 
 		case "timeperiod":
 			tp, tpWarns, err := parseTimePeriodBlock(b)
 			if err != nil {
 				addErr("timeperiod:"+getStr(b, "timeperiod_name"), b, err.Error())
+				continue
+			}
+			if _, dup := cfg.TimePeriod[tp.Name]; dup {
+				addErr("timeperiod:"+tp.Name, b, fmt.Sprintf("duplicate timeperiod %q", tp.Name))
 				continue
 			}
 			for _, w := range tpWarns {
@@ -127,6 +141,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			name := getStr(b, "contact_name")
 			if name == "" {
 				addErr("contact", b, "missing contact_name")
+				continue
+			}
+			if _, dup := cfg.Contacts[name]; dup {
+				addErr("contact:"+name, b, fmt.Sprintf("duplicate contact %q", name))
 				continue
 			}
 			cfg.Contacts[name] = domain.Contact{
@@ -202,6 +220,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				addErr("contactgroup", b, "missing contactgroup_name")
 				continue
 			}
+			if _, dup := cfg.ContactGrp[name]; dup {
+				addErr("contactgroup:"+name, b, fmt.Sprintf("duplicate contactgroup %q", name))
+				continue
+			}
 			cfg.ContactGrp[name] = domain.ContactGroup{
 				Name:    name,
 				Alias:   defaultStr(getStr(b, "alias"), name),
@@ -214,6 +236,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				addErr("hostgroup", b, "missing hostgroup_name")
 				continue
 			}
+			if _, dup := cfg.HostGrp[name]; dup {
+				addErr("hostgroup:"+name, b, fmt.Sprintf("duplicate hostgroup %q", name))
+				continue
+			}
 			cfg.HostGrp[name] = domain.HostGroup{
 				Name:    name,
 				Alias:   defaultStr(getStr(b, "alias"), name),
@@ -224,6 +250,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			name := getStr(b, "servicegroup_name")
 			if name == "" {
 				addErr("servicegroup", b, "missing servicegroup_name")
+				continue
+			}
+			if _, dup := cfg.ServiceGrp[name]; dup {
+				addErr("servicegroup:"+name, b, fmt.Sprintf("duplicate servicegroup %q", name))
 				continue
 			}
 			membersRaw := getList(b, "members")
@@ -409,16 +439,33 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 		}
 	}
 
-	// Ensure default realm exists.
-	defaultRealm := "All"
-	for _, r := range cfg.Realms {
-		if r.Default {
-			defaultRealm = r.Name
-			break
+	// Deterministically select the default realm; emit an error if more than one realm has default=1.
+	realmNames := make([]string, 0, len(cfg.Realms))
+	for rn := range cfg.Realms {
+		realmNames = append(realmNames, rn)
+	}
+	sort.Strings(realmNames)
+	var defaultRealms []string
+	for _, rn := range realmNames {
+		if cfg.Realms[rn].Default {
+			defaultRealms = append(defaultRealms, rn)
 		}
 	}
-	if _, ok := cfg.Realms[defaultRealm]; !ok {
-		cfg.Realms[defaultRealm] = domain.Realm{Name: defaultRealm, Default: true}
+	defaultRealm := "All"
+	switch len(defaultRealms) {
+	case 0:
+		if _, ok := cfg.Realms[defaultRealm]; !ok {
+			cfg.Realms[defaultRealm] = domain.Realm{Name: defaultRealm, Default: true}
+		}
+	case 1:
+		defaultRealm = defaultRealms[0]
+	default:
+		defaultRealm = defaultRealms[0]
+		issues = append(issues, ValidationIssue{
+			Severity: "error",
+			Object:   "realms",
+			Message:  fmt.Sprintf("multiple realms marked default=1: %s", strings.Join(defaultRealms, ", ")),
+		})
 	}
 	cfg.DefaultRealm = defaultRealm
 
@@ -448,8 +495,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			addErr("host:"+name, b, fmt.Sprintf("duplicate host %q", name))
 			continue
 		}
+		hostObj := "host:" + name
+		hostErr := func(msg string) { addErr(hostObj, b, msg) }
 		eventHandler := getStr(b, "event_handler")
-		biVal := getIntAny(b, []string{"business_impact", "criticity"}, int(domain.ImpactMedium))
+		biVal := parseIntDirAny(b, []string{"business_impact", "criticity"}, int(domain.ImpactMedium), hostErr)
 		h := domain.Host{
 			Name:                 name,
 			Alias:                defaultStr(getStr(b, "alias"), name),
@@ -458,22 +507,22 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			HostGroups:           mergeUniqueLists(getList(b, "hostgroups"), getList(b, "hostgroup_name")),
 			CheckCommand:         getStr(b, "check_command"),
 			CheckPeriod:          defaultStr(getStr(b, "check_period"), defaultTP),
-			CheckInterval:        getDurationWithUnitAny(b, []string{"check_interval", "normal_check_interval"}, 60*time.Second, intervalUnit),
-			RetryInterval:        getDurationWithUnitAny(b, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, intervalUnit),
-			MaxCheckAttempts:     getInt(b, "max_check_attempts", 3),
-			CheckTimeout:         getDurationSeconds(b, "check_timeout", 10*time.Second),
+			CheckInterval:        parseDurationDirAny(b, []string{"check_interval", "normal_check_interval"}, 60*time.Second, intervalUnit, hostErr),
+			RetryInterval:        parseDurationDirAny(b, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, intervalUnit, hostErr),
+			MaxCheckAttempts:     parseIntDir(b, "max_check_attempts", 3, hostErr),
+			CheckTimeout:         parseDurationSecDir(b, "check_timeout", 10*time.Second, hostErr),
 			ActiveChecksEnabled:  getBool(b, "active_checks_enabled", true),
 			PassiveChecksEnabled: getBool(b, "passive_checks_enabled", true),
 			NotificationsEnabled: getBool(b, "notifications_enabled", true),
-			NotificationInterval: getDurationWithUnitAny(b, []string{"notification_interval"}, 30*time.Minute, intervalUnit),
+			NotificationInterval: parseDurationDirAny(b, []string{"notification_interval"}, 30*time.Minute, intervalUnit, hostErr),
 			NotificationPeriod:   defaultStr(getStr(b, "notification_period"), defaultTP),
 			NotificationOptions:  defaultSlice(getList(b, "notification_options"), []string{"d", "u", "r"}),
-			FirstNotifDelay:      getDurationWithUnitAny(b, []string{"first_notification_delay"}, 0, intervalUnit),
+			FirstNotifDelay:      parseDurationDirAny(b, []string{"first_notification_delay"}, 0, intervalUnit, hostErr),
 			Contacts:             getList(b, "contacts"),
 			ContactGroups:        mergeUniqueLists(getList(b, "contact_groups"), getList(b, "contactgroups")),
 			FlapDetectionEnabled: getBool(b, "flap_detection_enabled", true),
-			LowFlapThreshold:     getFloat(b, "low_flap_threshold", 5),
-			HighFlapThreshold:    getFloat(b, "high_flap_threshold", 20),
+			LowFlapThreshold:     parseFloatDir(b, "low_flap_threshold", 5, hostErr),
+			HighFlapThreshold:    parseFloatDir(b, "high_flap_threshold", 20, hostErr),
 			BusinessImpact:       domain.BusinessImpact(biVal).Clamp(),
 			Realm:                getStr(b, "realm"),
 			EventHandler:         eventHandler,
@@ -626,6 +675,8 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 			dupMacro = "_" + dupMacro
 		}
 
+		svcObj := "service:" + rawDesc
+		svcErr := func(msg string) { addErr(svcObj, b, msg) }
 		// Hoist all block-invariant directive parsing outside the host × instance loops.
 		rawCheckCmd := getStr(b, "check_command")
 		rawBPRule := getStr(b, "bp_rule")
@@ -639,27 +690,27 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 		if !hasExplicitBI {
 			_, hasExplicitBI = b.Directives["criticity"]
 		}
-		explicitBI := getIntAny(b, []string{"business_impact", "criticity"}, 0)
+		explicitBI := parseIntDirAny(b, []string{"business_impact", "criticity"}, 0, svcErr)
 		baseCustomVars := getCustomVars(b)
 		svcGroups := mergeUniqueLists(getList(b, "servicegroups"), getList(b, "service_groups"))
 		checkPeriod := defaultStr(getStr(b, "check_period"), defaultTP)
-		checkInterval := getDurationWithUnitAny(b, []string{"check_interval", "normal_check_interval"}, 60*time.Second, intervalUnit)
-		retryInterval := getDurationWithUnitAny(b, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, intervalUnit)
-		maxAttempts := getInt(b, "max_check_attempts", 3)
-		checkTimeout := getDurationSeconds(b, "check_timeout", 10*time.Second)
+		checkInterval := parseDurationDirAny(b, []string{"check_interval", "normal_check_interval"}, 60*time.Second, intervalUnit, svcErr)
+		retryInterval := parseDurationDirAny(b, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, intervalUnit, svcErr)
+		maxAttempts := parseIntDir(b, "max_check_attempts", 3, svcErr)
+		checkTimeout := parseDurationSecDir(b, "check_timeout", 10*time.Second, svcErr)
 		activeEnabled := getBool(b, "active_checks_enabled", true)
 		passiveEnabled := getBool(b, "passive_checks_enabled", true)
 		isVolatile := getBool(b, "is_volatile", false)
 		notifEnabled := getBool(b, "notifications_enabled", true)
-		notifInterval := getDurationWithUnitAny(b, []string{"notification_interval"}, 30*time.Minute, intervalUnit)
+		notifInterval := parseDurationDirAny(b, []string{"notification_interval"}, 30*time.Minute, intervalUnit, svcErr)
 		notifPeriod := defaultStr(getStr(b, "notification_period"), defaultTP)
 		notifOptions := defaultSlice(getList(b, "notification_options"), []string{"w", "c", "u", "r"})
-		firstNotifDelay := getDurationWithUnitAny(b, []string{"first_notification_delay"}, 0, intervalUnit)
+		firstNotifDelay := parseDurationDirAny(b, []string{"first_notification_delay"}, 0, intervalUnit, svcErr)
 		blockContacts := getList(b, "contacts")
 		blockContactGroups := mergeUniqueLists(getList(b, "contact_groups"), getList(b, "contactgroups"))
 		flapEnabled := getBool(b, "flap_detection_enabled", true)
-		lowFlap := getFloat(b, "low_flap_threshold", 5)
-		highFlap := getFloat(b, "high_flap_threshold", 20)
+		lowFlap := parseFloatDir(b, "low_flap_threshold", 5, svcErr)
+		highFlap := parseFloatDir(b, "high_flap_threshold", 20, svcErr)
 		hasEHFlag := b.Directives["event_handler_enabled"].Value != ""
 		ehFlagVal := getBool(b, "event_handler_enabled", true)
 		checkMods := getList(b, "check_modulations")
@@ -725,11 +776,15 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				if hasEHFlag {
 					ehEnabled = ehFlagVal
 				}
-				customVars := baseCustomVars
-				if inst.Key != "" && len(baseCustomVars) > 0 {
+				var customVars map[string]string
+				if len(baseCustomVars) > 0 {
 					expandedCV := make(map[string]string, len(baseCustomVars))
 					for ck, cv := range baseCustomVars {
-						expandedCV[ck] = applyDuplicateVars(cv, inst)
+						if inst.Key != "" {
+							expandedCV[ck] = applyDuplicateVars(cv, inst)
+						} else {
+							expandedCV[ck] = cv
+						}
 					}
 					customVars = expandedCV
 				}
@@ -737,7 +792,7 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 					HostName:             hostName,
 					Description:          desc,
 					DisplayName:          defaultStr(applyDuplicateVars(rawDisplayName, inst), desc),
-					ServiceGroups:        svcGroups,
+					ServiceGroups:        cloneStringSlice(svcGroups),
 					CheckCommand:         checkCmd,
 					BPRule:               bpRuleExpr,
 					CheckPeriod:          checkPeriod,
@@ -751,10 +806,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 					NotificationsEnabled: notifEnabled,
 					NotificationInterval: notifInterval,
 					NotificationPeriod:   notifPeriod,
-					NotificationOptions:  notifOptions,
+					NotificationOptions:  cloneStringSlice(notifOptions),
 					FirstNotifDelay:      firstNotifDelay,
-					Contacts:             contacts,
-					ContactGroups:        contactGroups,
+					Contacts:             cloneStringSlice(contacts),
+					ContactGroups:        cloneStringSlice(contactGroups),
 					FlapDetectionEnabled: flapEnabled,
 					LowFlapThreshold:     lowFlap,
 					HighFlapThreshold:    highFlap,
@@ -762,11 +817,11 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 					Realm:                realm,
 					EventHandler:         eventHandler,
 					EventHandlerEnabled:  ehEnabled,
-					CheckModulations:     checkMods,
-					ResultModulations:    resultMods,
-					BIModulations:        biMods,
-					MacroModulations:     macroMods,
-					Triggers:             triggers,
+					CheckModulations:     cloneStringSlice(checkMods),
+					ResultModulations:    cloneStringSlice(resultMods),
+					BIModulations:        cloneStringSlice(biMods),
+					MacroModulations:     cloneStringSlice(macroMods),
+					Triggers:             cloneStringSlice(triggers),
 					Notes:                applyDuplicateVars(rawNotes, inst),
 					NotesURL:             applyDuplicateVars(rawNotesURL, inst),
 					ActionURL:            applyDuplicateVars(rawActionURL, inst),
@@ -914,7 +969,8 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 		}
 	}
 
-	// Pass 4: Dependencies & Escalations (hoisting block-invariant directives outside inner loops).
+	// Pass 4: Dependencies & Escalations (hoisting block-invariant directives outside inner loops,
+	// cloning slices per generated object so records never share mutable backing arrays).
 	for _, b := range hdepBlocks {
 		masters := targetIdx.expand(getList(b, "host_name"), mergeUniqueLists(getList(b, "hostgroup_name"), getList(b, "hostgroups")))
 		dependents := targetIdx.expand(getList(b, "dependent_host_name"), mergeUniqueLists(getList(b, "dependent_hostgroup_name"), getList(b, "dependent_hostgroups")))
@@ -930,8 +986,8 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				cfg.HostDeps = append(cfg.HostDeps, domain.HostDependency{
 					HostName:                    m,
 					DependentHostName:           d,
-					ExecutionFailureCriteria:    execCrit,
-					NotificationFailureCriteria: notifCrit,
+					ExecutionFailureCriteria:    cloneStringSlice(execCrit),
+					NotificationFailureCriteria: cloneStringSlice(notifCrit),
 					DependencyPeriod:            depPeriod,
 					InheritsParent:              inheritsParent,
 				})
@@ -958,8 +1014,8 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 					ServiceDescription:          ms,
 					DependentHostName:           d,
 					DependentServiceDescription: ds,
-					ExecutionFailureCriteria:    execCrit,
-					NotificationFailureCriteria: notifCrit,
+					ExecutionFailureCriteria:    cloneStringSlice(execCrit),
+					NotificationFailureCriteria: cloneStringSlice(notifCrit),
 					DependencyPeriod:            depPeriod,
 					InheritsParent:              inheritsParent,
 				})
@@ -969,9 +1025,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 
 	for _, b := range hescBlocks {
 		targets := targetIdx.expand(getList(b, "host_name"), mergeUniqueLists(getList(b, "hostgroup_name"), getList(b, "hostgroups")))
-		firstN := getInt(b, "first_notification", 1)
-		lastN := getInt(b, "last_notification", 0)
-		notifInt := getDurationWithUnitAny(b, []string{"notification_interval"}, 30*time.Minute, intervalUnit)
+		hescErr := func(msg string) { addErr("hostescalation", b, msg) }
+		firstN := parseIntDir(b, "first_notification", 1, hescErr)
+		lastN := parseIntDir(b, "last_notification", 0, hescErr)
+		notifInt := parseDurationDirAny(b, []string{"notification_interval"}, 30*time.Minute, intervalUnit, hescErr)
 		escPeriod := getStr(b, "escalation_period")
 		escOpts := getList(b, "escalation_options")
 		contacts := getList(b, "contacts")
@@ -983,9 +1040,9 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				LastNotification:     lastN,
 				NotificationInterval: notifInt,
 				EscalationPeriod:     escPeriod,
-				EscalationOptions:    escOpts,
-				Contacts:             contacts,
-				ContactGroups:        cgroups,
+				EscalationOptions:    cloneStringSlice(escOpts),
+				Contacts:             cloneStringSlice(contacts),
+				ContactGroups:        cloneStringSlice(cgroups),
 			})
 		}
 	}
@@ -993,9 +1050,10 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 	for _, b := range sescBlocks {
 		targets := targetIdx.expand(getList(b, "host_name"), mergeUniqueLists(getList(b, "hostgroup_name"), getList(b, "hostgroups")))
 		sd := getStr(b, "service_description")
-		firstN := getInt(b, "first_notification", 1)
-		lastN := getInt(b, "last_notification", 0)
-		notifInt := getDurationWithUnitAny(b, []string{"notification_interval"}, 30*time.Minute, intervalUnit)
+		sescErr := func(msg string) { addErr("serviceescalation:"+sd, b, msg) }
+		firstN := parseIntDir(b, "first_notification", 1, sescErr)
+		lastN := parseIntDir(b, "last_notification", 0, sescErr)
+		notifInt := parseDurationDirAny(b, []string{"notification_interval"}, 30*time.Minute, intervalUnit, sescErr)
 		escPeriod := getStr(b, "escalation_period")
 		escOpts := getList(b, "escalation_options")
 		contacts := getList(b, "contacts")
@@ -1008,9 +1066,9 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 				LastNotification:     lastN,
 				NotificationInterval: notifInt,
 				EscalationPeriod:     escPeriod,
-				EscalationOptions:    escOpts,
-				Contacts:             contacts,
-				ContactGroups:        cgroups,
+				EscalationOptions:    cloneStringSlice(escOpts),
+				Contacts:             cloneStringSlice(contacts),
+				ContactGroups:        cloneStringSlice(cgroups),
 			})
 		}
 	}
@@ -1333,11 +1391,19 @@ func parseSatelliteBlock(b *RawBlock) (domain.SatelliteConfig, error) {
 	case domain.RoleReceiver:
 		defaultPort = 7773
 	}
+	port := defaultPort
+	if rawPort := getStr(b, "port"); rawPort != "" {
+		n, err := strconv.Atoi(rawPort)
+		if err != nil || n < 1 || n > 65535 {
+			return domain.SatelliteConfig{}, fmt.Errorf("invalid port %q (must be 1..65535)", rawPort)
+		}
+		port = n
+	}
 	return domain.SatelliteConfig{
 		Name:    name,
 		Role:    domain.DaemonRole(b.Type),
 		Address: defaultStr(getStr(b, "address"), "127.0.0.1"),
-		Port:    getInt(b, "port", defaultPort),
+		Port:    port,
 		Realm:   defaultStr(getStr(b, "realm"), "All"),
 		Spare:   getBool(b, "spare", false),
 		Modules: getList(b, "modules"),
@@ -1382,42 +1448,53 @@ func getBool(b *RawBlock, key string, fallback bool) bool {
 	return v == "1" || v == "true" || v == "yes" || v == "on"
 }
 
-func getInt(b *RawBlock, key string, fallback int) int {
+func parseIntDir(b *RawBlock, key string, fallback int, onErr func(msg string)) int {
 	v := getStr(b, key)
 	if v == "" {
 		return fallback
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
+		if onErr != nil {
+			onErr(fmt.Sprintf("invalid integer for %s: %q", key, v))
+		}
 		return fallback
 	}
 	return n
 }
 
-func getFloat(b *RawBlock, key string, fallback float64) float64 {
+func parseFloatDir(b *RawBlock, key string, fallback float64, onErr func(msg string)) float64 {
 	v := getStr(b, key)
 	if v == "" {
 		return fallback
 	}
 	f, err := strconv.ParseFloat(v, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		if onErr != nil {
+			onErr(fmt.Sprintf("invalid number for %s: %q", key, v))
+		}
 		return fallback
 	}
 	return f
 }
 
-func getIntAny(b *RawBlock, keys []string, fallback int) int {
+func parseIntDirAny(b *RawBlock, keys []string, fallback int, onErr func(msg string)) int {
 	for _, k := range keys {
 		if v := getStr(b, k); v != "" {
-			if n, err := strconv.Atoi(v); err == nil {
-				return n
+			n, err := strconv.Atoi(v)
+			if err != nil {
+				if onErr != nil {
+					onErr(fmt.Sprintf("invalid integer for %s: %q", k, v))
+				}
+				return fallback
 			}
+			return n
 		}
 	}
 	return fallback
 }
 
-func getDurationWithUnitAny(b *RawBlock, keys []string, fallback, unit time.Duration) time.Duration {
+func parseDurationDirAny(b *RawBlock, keys []string, fallback, unit time.Duration, onErr func(msg string)) time.Duration {
 	if unit <= 0 {
 		unit = time.Second
 	}
@@ -1426,22 +1503,41 @@ func getDurationWithUnitAny(b *RawBlock, keys []string, fallback, unit time.Dura
 		if v == "" {
 			continue
 		}
-		if strings.ContainsAny(v, "smh") {
-			if d, err := time.ParseDuration(v); err == nil {
-				return d
+		if strings.ContainsAny(v, "smhuµn") {
+			d, err := time.ParseDuration(v)
+			if err != nil || d < 0 {
+				if onErr != nil {
+					onErr(fmt.Sprintf("invalid duration for %s: %q", k, v))
+				}
+				return fallback
 			}
+			return d
 		}
-		if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 0 {
-			return time.Duration(n * float64(unit))
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+			if onErr != nil {
+				onErr(fmt.Sprintf("invalid duration for %s: %q", k, v))
+			}
+			return fallback
 		}
+		return time.Duration(n * float64(unit))
 	}
 	return fallback
 }
 
-// getDurationSeconds interprets Nagios/Shinken intervals in seconds when a unit
-// isn't supplied (cleanly supporting Go duration syntax like "30s" or "5m" too!).
-func getDurationSeconds(b *RawBlock, key string, fallback time.Duration) time.Duration {
-	return getDurationWithUnitAny(b, []string{key}, fallback, time.Second)
+// parseDurationSecDir interprets Nagios/Shinken intervals in seconds when a unit
+// isn't supplied (supporting Go duration syntax like "30s" or "5m" as well).
+func parseDurationSecDir(b *RawBlock, key string, fallback time.Duration, onErr func(msg string)) time.Duration {
+	return parseDurationDirAny(b, []string{key}, fallback, time.Second, onErr)
+}
+
+func cloneStringSlice(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
 func getCustomVars(b *RawBlock) map[string]string {

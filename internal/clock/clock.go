@@ -3,6 +3,7 @@
 package clock
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -133,12 +134,25 @@ func (c *FakeClock) fireLocked() {
 		if t.stopped {
 			continue
 		}
-		for !t.next.After(c.now) {
+		if !t.next.After(c.now) {
 			select {
 			case t.ch <- t.next:
 			default:
 			}
-			t.next = t.next.Add(t.interval)
+			// Advance t.next past c.now in O(1) arithmetic instead of stepping one tick at a time
+			// (outer loop only repeats if the jump exceeds ~292 years, avoiding int64 overflow).
+			maxSteps := time.Duration(math.MaxInt64) / t.interval
+			if maxSteps < 1 {
+				maxSteps = 1
+			}
+			for !t.next.After(c.now) {
+				diff := c.now.Sub(t.next)
+				steps := diff/t.interval + 1
+				if steps > maxSteps {
+					steps = maxSteps
+				}
+				t.next = t.next.Add(steps * t.interval)
+			}
 		}
 		remTickers = append(remTickers, t)
 	}

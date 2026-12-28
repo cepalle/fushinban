@@ -1,0 +1,321 @@
+// Package netguard provides SSRF-safe network dialing and HTTP client helpers
+// that validate resolved IP addresses post-DNS to prevent DNS rebinding and
+// unauthorized access to loopback, link-local (cloud IMDS), multicast, or
+// private network ranges.
+package netguard
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// ErrBlockedAddress is returned when a target IP or scheme is denied by policy.
+var ErrBlockedAddress = errors.New("netguard: target address blocked by network policy")
+
+// Policy configures which network destinations are permitted by SafeDialer.
+type Policy struct {
+	// AllowLoopback permits 127.0.0.0/8 and ::1. Default false.
+	AllowLoopback bool
+	// AllowPrivate permits RFC1918 (10/8, 172.16/12, 192.168/16) and ULA (fc00::/7).
+	// Default false for untrusted surfaces (OIDC, webhooks, discovery); callers may
+	// opt in explicitly or allowlist specific CIDRs via AllowedCIDRs.
+	AllowPrivate bool
+	// AllowLinkLocal permits 169.254.0.0/16 and fe80::/10 (cloud IMDS!). Default false.
+	AllowLinkLocal bool
+	// AllowedCIDRs explicitly permits destinations within these CIDRs even if they
+	// fall into private/loopback ranges (still subject to DeniedCIDRs).
+	AllowedCIDRs []netip.Prefix
+	// DeniedCIDRs explicitly denies destinations within these CIDRs (takes precedence
+	// over AllowedCIDRs and AllowPrivate).
+	DeniedCIDRs []netip.Prefix
+	// AllowedSchemes limits HTTP/HTTPS URL schemes (defaults to {"http","https"}).
+	AllowedSchemes []string
+	// RequireHTTPS restricts HTTP requests to https:// only.
+	RequireHTTPS bool
+	// MaxRedirects limits HTTP redirects (0 disables redirects). Default 3 if negative.
+	MaxRedirects int
+	// DialTimeout bounds TCP dial duration (default 10s).
+	DialTimeout time.Duration
+	// KeepAlive sets TCP keep-alive period (default 30s).
+	KeepAlive time.Duration
+}
+
+// ParseCIDRs parses a comma-separated list of CIDR prefixes (e.g. "10.0.0.0/8,192.168.1.0/24").
+func ParseCIDRs(csv string) ([]netip.Prefix, error) {
+	if strings.TrimSpace(csv) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(csv, ",")
+	out := make([]netip.Prefix, 0, len(parts))
+	for _, raw := range parts {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		pfx, err := netip.ParsePrefix(s)
+		if err != nil {
+			// Also accept single IPs for convenience.
+			if addr, aerr := netip.ParseAddr(s); aerr == nil {
+				out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+				continue
+			}
+			return nil, fmt.Errorf("invalid CIDR %q: %w", s, err)
+		}
+		out = append(out, pfx.Masked())
+	}
+	return out, nil
+}
+
+// DefaultStrictPolicy denies loopback, link-local (IMDS), multicast, unspecified,
+// CGNAT, and RFC1918 private addresses unless explicitly allowlisted.
+func DefaultStrictPolicy() Policy {
+	return Policy{
+		AllowLoopback:  false,
+		AllowPrivate:   false,
+		AllowLinkLocal: false,
+		MaxRedirects:   0,
+		DialTimeout:    10 * time.Second,
+		KeepAlive:      30 * time.Second,
+	}
+}
+
+// MonitoringPolicy allows RFC1918 private networks (common for internal infrastructure
+// monitoring probes), while still blocking cloud IMDS / link-local (169.254.0.0/16,
+// fe80::/10), unspecified, and multicast by default. Loopback requires explicit opt-in.
+func MonitoringPolicy() Policy {
+	return Policy{
+		AllowLoopback:  false,
+		AllowPrivate:   true,
+		AllowLinkLocal: false,
+		MaxRedirects:   5,
+		DialTimeout:    10 * time.Second,
+		KeepAlive:      30 * time.Second,
+	}
+}
+
+var (
+	cgnatPrefix    = netip.MustParsePrefix("100.64.0.0/10")
+	ipv4MappedIMDS = netip.MustParsePrefix("169.254.0.0/16")
+)
+
+// ValidateIP checks whether addr is permitted under policy.
+func (p Policy) ValidateIP(addr netip.Addr) error {
+	if !addr.IsValid() {
+		return fmt.Errorf("%w: invalid IP", ErrBlockedAddress)
+	}
+	addr = addr.Unmap()
+
+	for _, d := range p.DeniedCIDRs {
+		if d.Contains(addr) {
+			return fmt.Errorf("%w: %s matches denied CIDR %s", ErrBlockedAddress, addr, d)
+		}
+	}
+	for _, a := range p.AllowedCIDRs {
+		if a.Contains(addr) {
+			return nil
+		}
+	}
+
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsInterfaceLocalMulticast() || addr.IsLinkLocalMulticast() {
+		return fmt.Errorf("%w: non-unicast/unspecified address %s", ErrBlockedAddress, addr)
+	}
+	if addr.IsLinkLocalUnicast() || ipv4MappedIMDS.Contains(addr) {
+		if !p.AllowLinkLocal {
+			return fmt.Errorf("%w: link-local/IMDS address %s", ErrBlockedAddress, addr)
+		}
+		return nil
+	}
+	if addr.IsLoopback() {
+		if !p.AllowLoopback {
+			return fmt.Errorf("%w: loopback address %s", ErrBlockedAddress, addr)
+		}
+		return nil
+	}
+	if addr.IsPrivate() || cgnatPrefix.Contains(addr) {
+		if !p.AllowPrivate {
+			return fmt.Errorf("%w: private address %s", ErrBlockedAddress, addr)
+		}
+		return nil
+	}
+	return nil
+}
+
+// ValidateURL checks URL scheme and host syntax (IP validation also runs at dial time).
+func (p Policy) ValidateURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if p.RequireHTTPS {
+		if scheme != "https" {
+			return nil, fmt.Errorf("%w: scheme %q forbidden (https required)", ErrBlockedAddress, scheme)
+		}
+	} else {
+		allowed := p.AllowedSchemes
+		if len(allowed) == 0 {
+			allowed = []string{"http", "https"}
+		}
+		ok := false
+		for _, s := range allowed {
+			if strings.EqualFold(s, scheme) {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: scheme %q not allowed", ErrBlockedAddress, scheme)
+		}
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("%w: empty URL host", ErrBlockedAddress)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if err := p.ValidateIP(ip); err != nil {
+			return nil, err
+		}
+	}
+	return u, nil
+}
+
+// SafeDialer wraps net.Dialer and enforces Policy on every resolved IP right
+// before opening the socket, preventing DNS rebinding attacks.
+type SafeDialer struct {
+	Policy   Policy
+	Dialer   *net.Dialer
+	Resolver *net.Resolver
+}
+
+// NewSafeDialer builds a SafeDialer for the given Policy.
+func NewSafeDialer(p Policy) *SafeDialer {
+	dt := p.DialTimeout
+	if dt <= 0 {
+		dt = 10 * time.Second
+	}
+	ka := p.KeepAlive
+	if ka <= 0 {
+		ka = 30 * time.Second
+	}
+	return &SafeDialer{
+		Policy: p,
+		Dialer: &net.Dialer{
+			Timeout:   dt,
+			KeepAlive: ka,
+		},
+		Resolver: net.DefaultResolver,
+	}
+}
+
+// DialContext resolves host, validates all candidate IPs against Policy, and
+// dials only validated IP literals directly (preventing second-lookup DNS rebinding).
+func (d *SafeDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if err := d.Policy.ValidateIP(ip); err != nil {
+			return nil, err
+		}
+		return d.dialer().DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+	}
+
+	resolver := d.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	ips, err := resolver.LookupNetIP(ctx, ipNetwork(network), host)
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("netguard: no IPs resolved for %q", host)
+	}
+
+	// Validate every resolved IP before dialing any candidate so dual-record
+	// DNS rebinding/poisoning cannot slip an internal IP through.
+	for _, ip := range ips {
+		if err := d.Policy.ValidateIP(ip); err != nil {
+			return nil, fmt.Errorf("host %q resolved to blocked IP: %w", host, err)
+		}
+	}
+
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := d.dialer().DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (d *SafeDialer) dialer() *net.Dialer {
+	if d.Dialer != nil {
+		return d.Dialer
+	}
+	return &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+}
+
+func ipNetwork(network string) string {
+	switch network {
+	case "tcp4", "udp4", "ip4":
+		return "ip4"
+	case "tcp6", "udp6", "ip6":
+		return "ip6"
+	default:
+		return "ip"
+	}
+}
+
+// NewTransport creates a pooled *http.Transport wired with SafeDialer and TLS >= 1.2.
+func NewTransport(p Policy, insecureSkipVerify bool) *http.Transport {
+	sd := NewSafeDialer(p)
+	return &http.Transport{
+		DialContext:         sd.DialContext,
+		MaxIdleConns:        256,
+		MaxIdleConnsPerHost: 16,
+		MaxConnsPerHost:     64,
+		IdleConnTimeout:     60 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: insecureSkipVerify, // #nosec G402 -- explicit caller opt-in for probe -k flag
+			ClientSessionCache: tls.NewLRUClientSessionCache(256),
+		},
+	}
+}
+
+// NewHTTPClient creates an *http.Client using SafeDialer and redirect policy checks.
+func NewHTTPClient(p Policy, timeout time.Duration, insecureSkipVerify bool) *http.Client {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	maxRedirects := p.MaxRedirects
+	return &http.Client{
+		Transport: NewTransport(p, insecureSkipVerify),
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if maxRedirects <= 0 {
+				return http.ErrUseLastResponse
+			}
+			if len(via) >= maxRedirects {
+				return fmt.Errorf("netguard: stopped after %d redirects", maxRedirects)
+			}
+			if _, err := p.ValidateURL(req.URL.String()); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
+}

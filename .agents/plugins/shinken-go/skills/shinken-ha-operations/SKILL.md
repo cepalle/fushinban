@@ -10,7 +10,7 @@ description: >-
 
 # Operate & Troubleshoot Shinken-Go HA Clusters
 
-Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `scheduler`, `poller`, `reactionner`, `receiver`, `broker`) safely in production or local Docker Compose (`--profile cluster`).
+Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `scheduler`, `poller`, `reactionner`, `receiver`, `broker`) safely in production Kubernetes (Helm StatefulSets) or local Docker Compose (`--profile cluster`).
 
 ## 1. Verify Cluster Topology & Failover Health
 
@@ -24,13 +24,15 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 
   ```
 - **Arbiter Primary ↔ Spare HA**:
-  - Primary runs normally (`--name arbiter-1`); spare runs with `--spare --peer-arbiter http://arbiter:7770`.
+  - Primary runs normally (`--name arbiter-1`); spare runs with `--spare --peer-arbiter http://arbiter:7770` (env: `SHINKEN_SPARE=true`, `SHINKEN_PEER_ARBITER=http://...`).
   - Brokers configure `--arbiter-urls http://arbiter:7770,http://arbiter-spare:7770` so topology, reload, and config CRUD automatically fail over when primary Arbiter stops and stand back down on recovery.
+  - In Kubernetes, `arbiter.readOnlyConfig=true` enforces GitOps read-only config (`SHINKEN_READ_ONLY_CONFIG=true`); for live WebUI/API editing across failover, set `arbiter.readOnlyConfig=false` with a shared RWX PVC (`arbiter.persistence.enabled=true`) or DB-backed config (`SHINKEN_DATABASE_URL`).
 - **Scheduler Primary ↔ Spare HA + Retention Hydration**:
   - When primary Scheduler misses `max-missed` heartbeats, Arbiter promotes `scheduler-spare` in the same realm.
   - On promotion, `scheduler-spare` hydrates host/service state, 21-sample flapping history, active acknowledgements, host/service downtimes, **contact downtimes**, and comments from PostgreSQL via Broker (`POST /rpc/retention`).
-- **Active-Active Multi-Broker SSE**:
-  - Run 2+ Brokers against the same PostgreSQL 16 database; every Broker publishes brok stream events over PostgreSQL `LISTEN/NOTIFY shinken_broks` so SSE clients connected to `broker-2` see live mutations executed on `broker-1`.
+- **StatefulSet Multi-Replica Satellites & Active-Active Multi-Broker SSE**:
+  - In Kubernetes, `poller`, `broker`, `reactionner`, and `receiver` run as StatefulSets behind headless Services (`<fullname>-<role>-headless`), with each pod advertising `<pod-name>.<fullname>-<role>-headless` and unique `--name $(POD_NAME)`.
+  - Run 2+ Brokers against the same PostgreSQL 16 database; every Broker publishes brok stream events over PostgreSQL `LISTEN/NOTIFY shinken_broks` so SSE clients connected to `broker-1` see live mutations executed on `broker-0`.
 
 ## 2. Day-2 Operator Commands
 
@@ -41,18 +43,24 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
   - API: `POST /api/v1/commands/raw` with `{"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;admin;Investigating"}`.
   - Receiver file pipe: start Receiver with `--command-file /var/run/shinken/nagios.cmd`.
 - **Binary NSCA v3 Passive Ingestion (`:5667`)**:
-  - Enabled by default on `receiver` and `all-in-one` (`--nsca-addr :5667`, `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION=1` for XOR + CRC32).
+  - In Helm, NSCA is **disabled by default** (`receiver.nsca.enabled=false`, emitting `SHINKEN_NSCA_ADDR=""`). When enabled (`receiver.nsca.enabled=true` or `--nsca-addr :5667`), configure `SHINKEN_NSCA_PASSWORD` and `SHINKEN_NSCA_ENCRYPTION=1` (XOR + CRC32).
 
 ## 3. PostgreSQL Storage Rollups & TTL Pruning
 
-- Broker runs periodic hourly perfdata rollups (`perfdata_hourly`) and TTL pruning (`SHINKEN_RETENTION_PERFDATA_DAYS=7`, `ROLLUP_DAYS=90`, `HISTORY_DAYS=90`, `AUDIT_DAYS=365`).
-- Queries spanning `>24h` automatically read from `perfdata_hourly` for fast UI graphs.
+- Broker runs periodic hourly perfdata rollups (`perfdata_hourly`) and TTL pruning controlled by:
+  - `SHINKEN_RETENTION_PERFDATA_DAYS=7`
+  - `SHINKEN_RETENTION_ROLLUP_DAYS=90`
+  - `SHINKEN_RETENTION_HISTORY_DAYS=90`
+  - `SHINKEN_RETENTION_NOTIFICATION_DAYS=90`
+  - `SHINKEN_RETENTION_AUDIT_DAYS=365`
+  - `SHINKEN_RETENTION_INTERVAL=1h`
+- Queries spanning `>24h` — including the **`7d`**, **`30d`**, and **`90d`** rollup ranges in the Web UI perfdata charts — automatically query `perfdata_hourly` rollups for fast rendering.
 - Inspect stats or trigger on-demand maintenance (admin):
   - `GET /api/v1/admin/maintenance/stats`
   - `POST /api/v1/admin/maintenance/prune` (accepts optional day overrides).
 
 ## 4. Health Verification Checklist
 
-- `GET /healthz` and `GET /readyz` return `200 OK` on every Broker.
-- `GET /metrics` exposes Prometheus gauges (`shinken_hosts_by_state`, `shinken_services_by_state`, `shinken_root_problems`, `shinken_daemons_healthy`).
+- `GET /healthz` and `GET /readyz` return `200 OK` on every Broker; `GET /nginx-health` returns `200 OK` on Web pods.
+- `GET /metrics` (scraped internally on Broker `:8090`, e.g. via Prometheus `ServiceMonitor`) exposes Prometheus gauges (`shinken_hosts_by_state`, `shinken_services_by_state`, `shinken_root_problems`, `shinken_daemons_healthy`).
 - All active daemons share the identical `config_hash`.

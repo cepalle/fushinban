@@ -19,12 +19,21 @@ import (
 // The leading unix timestamp bracket prefix is optional; when omitted, Timestamp
 // defaults to time.Now().UTC().
 func ParseExternalCommand(line string, defaultAuthor string) (domain.ExternalCommand, error) {
+	return ParseExternalCommandWithTime(line, defaultAuthor, time.Now().UTC())
+}
+
+// ParseExternalCommandWithTime parses an external command line using now (UTC)
+// as the fallback timestamp when the leading [unix_ts] prefix is omitted.
+func ParseExternalCommandWithTime(line string, defaultAuthor string, now time.Time) (domain.ExternalCommand, error) {
 	raw := strings.TrimSpace(line)
 	if raw == "" {
 		return domain.ExternalCommand{}, fmt.Errorf("empty external command")
 	}
 
-	ts := time.Now().UTC()
+	ts := now.UTC()
+	if now.IsZero() {
+		ts = time.Now().UTC()
+	}
 	body := raw
 	if strings.HasPrefix(raw, "[") {
 		closeIdx := strings.IndexByte(raw, ']')
