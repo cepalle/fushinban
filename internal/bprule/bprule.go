@@ -305,13 +305,14 @@ func evalCompiledState(n *compiledNode, lookup StateLookup) domain.ServiceState 
 		total := len(n.children)
 		for i := range n.children {
 			st := evalCompiledState(&n.children[i], lookup)
-			if st == domain.ServiceOK {
+			switch st {
+			case domain.ServiceOK:
 				okCount++
 				nonCritCount++
 				if okCount >= n.minOK {
 					return domain.ServiceOK
 				}
-			} else if st == domain.ServiceWarning {
+			case domain.ServiceWarning:
 				nonCritCount++
 			}
 			remaining := total - (i + 1)
