@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package plugins
+
+import (
+	"context"
+	"crypto/tls"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func registerBuiltins(r *HybridRunner) {
+	r.Register("check_http", checkHTTP)
+	r.Register("check_tcp", checkTCP)
+	r.Register("check_dns", checkDNS)
+	r.Register("check_tls", checkTLS)
+	r.Register("check_dummy", checkDummy)
+	r.Register("check_self", checkSelf)
+	r.Register("check_sim", checkSim)
+}
+
+func checkHTTP(ctx context.Context, args []string) (int, string) {
+	fs := flag.NewFlagSet("check_http", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	host := fs.String("H", "", "hostname or base URL")
+	urlFlag := fs.String("u", "", "full URL or path")
+	port := fs.Int("p", 0, "port")
+	expected := fs.Int("e", http.StatusOK, "expected HTTP status")
+	substring := fs.String("s", "", "expected response substring")
+	warnSec := fs.Float64("w", 1.0, "warning response seconds")
+	critSec := fs.Float64("c", 5.0, "critical response seconds")
+	insecure := fs.Bool("k", false, "skip TLS verification")
+	useTLS := fs.Bool("S", false, "use HTTPS")
+	if err := fs.Parse(args); err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_http args: %v", err)
+	}
+
+	target := strings.TrimSpace(*urlFlag)
+	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+		if *host == "" {
+			return 3, "UNKNOWN - check_http requires -H or full URL in -u"
+		}
+		if strings.HasPrefix(*host, "http://") || strings.HasPrefix(*host, "https://") {
+			target = strings.TrimRight(*host, "/") + target
+		} else {
+			scheme := "http"
+			if *useTLS {
+				scheme = "https"
+			}
+			authority := *host
+			if *port > 0 {
+				authority = net.JoinHostPort(*host, strconv.Itoa(*port))
+			}
+			if target != "" && !strings.HasPrefix(target, "/") {
+				target = "/" + target
+			}
+			target = fmt.Sprintf("%s://%s%s", scheme, authority, target)
+		}
+	}
+
+	transport := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: *insecure}, //nolint:gosec
+	}
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - invalid URL %q: %v", target, err)
+	}
+
+	start := time.Now()
+	resp, err := client.Do(req)
+	elapsed := time.Since(start)
+	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
+	if err != nil {
+		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %v", target, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return 2, fmt.Sprintf("HTTP CRITICAL - read body failed: %v", err)
+	}
+
+	perf := fmt.Sprintf("time=%.2fms;%.0f;%.0f;0 size=%dB;;;", elapsedMs, *warnSec*1000, *critSec*1000, len(body))
+	if resp.StatusCode != *expected {
+		return 2, fmt.Sprintf("HTTP CRITICAL - %d (expected %d) in %.1fms | %s", resp.StatusCode, *expected, elapsedMs, perf)
+	}
+	if *substring != "" && !strings.Contains(string(body), *substring) {
+		return 2, fmt.Sprintf("HTTP CRITICAL - substring %q not found | %s", *substring, perf)
+	}
+	elapsedSec := elapsed.Seconds()
+	if *critSec > 0 && elapsedSec >= *critSec {
+		return 2, fmt.Sprintf("HTTP CRITICAL - %d in %.1fms (threshold %.2fs) | %s", resp.StatusCode, elapsedMs, *critSec, perf)
+	}
+	if *warnSec > 0 && elapsedSec >= *warnSec {
+		return 1, fmt.Sprintf("HTTP WARNING - %d in %.1fms (threshold %.2fs) | %s", resp.StatusCode, elapsedMs, *warnSec, perf)
+	}
+	return 0, fmt.Sprintf("HTTP OK - %d %s (%d bytes in %.1fms) | %s", resp.StatusCode, http.StatusText(resp.StatusCode), len(body), elapsedMs, perf)
+}
+
+func checkTCP(ctx context.Context, args []string) (int, string) {
+	fs := flag.NewFlagSet("check_tcp", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	host := fs.String("H", "", "host")
+	port := fs.Int("p", 0, "port")
+	warnMs := fs.Float64("w", 200, "warning ms")
+	critMs := fs.Float64("c", 1000, "critical ms")
+	if err := fs.Parse(args); err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_tcp args: %v", err)
+	}
+	if *host == "" || *port <= 0 {
+		return 3, "UNKNOWN - check_tcp requires -H and -p"
+	}
+
+	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
+	dialer := &net.Dialer{}
+	start := time.Now()
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+	if err != nil {
+		return 2, fmt.Sprintf("TCP CRITICAL - %s unreachable: %v", addr, err)
+	}
+	_ = conn.Close()
+
+	perf := fmt.Sprintf("time=%.2fms;%.0f;%.0f;0", elapsedMs, *warnMs, *critMs)
+	if *critMs > 0 && elapsedMs >= *critMs {
+		return 2, fmt.Sprintf("TCP CRITICAL - %s connect %.2fms | %s", addr, elapsedMs, perf)
+	}
+	if *warnMs > 0 && elapsedMs >= *warnMs {
+		return 1, fmt.Sprintf("TCP WARNING - %s connect %.2fms | %s", addr, elapsedMs, perf)
+	}
+	return 0, fmt.Sprintf("TCP OK - %s connected in %.2fms | %s", addr, elapsedMs, perf)
+}
+
+func checkDNS(ctx context.Context, args []string) (int, string) {
+	fs := flag.NewFlagSet("check_dns", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	host := fs.String("H", "", "hostname")
+	expected := fs.String("a", "", "expected IP substring")
+	if err := fs.Parse(args); err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_dns args: %v", err)
+	}
+	if *host == "" {
+		return 3, "UNKNOWN - check_dns requires -H"
+	}
+	start := time.Now()
+	addrs, err := net.DefaultResolver.LookupHost(ctx, *host)
+	elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+	if err != nil {
+		return 2, fmt.Sprintf("DNS CRITICAL - %s lookup failed: %v", *host, err)
+	}
+	perf := fmt.Sprintf("time=%.2fms;;;0", elapsedMs)
+	if *expected != "" {
+		found := false
+		for _, a := range addrs {
+			if strings.Contains(a, *expected) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return 2, fmt.Sprintf("DNS CRITICAL - %s resolved %v (expected %s) | %s", *host, addrs, *expected, perf)
+		}
+	}
+	return 0, fmt.Sprintf("DNS OK - %s resolves to %s (%.2fms) | %s", *host, strings.Join(addrs, ","), elapsedMs, perf)
+}
+
+func checkTLS(ctx context.Context, args []string) (int, string) {
+	fs := flag.NewFlagSet("check_tls", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	host := fs.String("H", "", "host")
+	port := fs.Int("p", 443, "port")
+	warnDays := fs.Float64("w", 30, "warning days before expiry")
+	critDays := fs.Float64("c", 7, "critical days before expiry")
+	insecure := fs.Bool("k", false, "skip CA verification (still measures expiry)")
+	if err := fs.Parse(args); err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_tls args: %v", err)
+	}
+	if *host == "" {
+		return 3, "UNKNOWN - check_tls requires -H"
+	}
+
+	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
+	dialer := &tls.Dialer{
+		Config: &tls.Config{ServerName: *host, InsecureSkipVerify: *insecure}, //nolint:gosec
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return 2, fmt.Sprintf("TLS CRITICAL - %s handshake failed: %v", addr, err)
+	}
+	defer conn.Close()
+
+	state := conn.(*tls.Conn).ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		return 2, fmt.Sprintf("TLS CRITICAL - %s presented no certificates", addr)
+	}
+	leaf := state.PeerCertificates[0]
+	daysLeft := time.Until(leaf.NotAfter).Hours() / 24.0
+	perf := fmt.Sprintf("cert_days_left=%.1f;%.0f;%.0f;0", daysLeft, *warnDays, *critDays)
+	if daysLeft <= *critDays {
+		return 2, fmt.Sprintf("TLS CRITICAL - %s expires in %.1f days (%s) | %s", addr, daysLeft, leaf.NotAfter.Format("2006-01-02"), perf)
+	}
+	if daysLeft <= *warnDays {
+		return 1, fmt.Sprintf("TLS WARNING - %s expires in %.1f days (%s) | %s", addr, daysLeft, leaf.NotAfter.Format("2006-01-02"), perf)
+	}
+	return 0, fmt.Sprintf("TLS OK - %s valid for %.1f days (CN=%s) | %s", addr, daysLeft, leaf.Subject.CommonName, perf)
+}
+
+func checkDummy(_ context.Context, args []string) (int, string) {
+	if len(args) == 0 {
+		return 0, "OK - dummy"
+	}
+	code, err := strconv.Atoi(args[0])
+	if err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_dummy invalid code %q", args[0])
+	}
+	msg := "dummy"
+	if len(args) > 1 {
+		msg = strings.Join(args[1:], " ")
+	}
+	return code, msg
+}
+
+func checkSelf(_ context.Context, _ []string) (int, string) {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	goroutines := runtime.NumGoroutine()
+	heapMB := float64(ms.HeapAlloc) / (1024 * 1024)
+	gcPauseMs := float64(ms.PauseNs[(ms.NumGC+255)%256]) / 1e6
+	return 0, fmt.Sprintf(
+		"SELF OK - %d goroutines, %.2fMB heap, %.3fms last GC pause | goroutines=%d;1000;5000;0 heap_mb=%.2fMB;256;512;0 gc_pause_ms=%.3fms;50;200;0",
+		goroutines, heapMB, gcPauseMs, goroutines, heapMB, gcPauseMs,
+	)
+}
+
+// checkSim emits realistic deterministic waveforms for local demos without
+// relying on external internet connectivity.
+func checkSim(_ context.Context, args []string) (int, string) {
+	fs := flag.NewFlagSet("check_sim", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	mode := fs.String("mode", "wave", "ok|warn|crit|flaky|wave")
+	metric := fs.String("metric", "latency", "perfdata metric name")
+	base := fs.Float64("base", 25, "baseline value")
+	amp := fs.Float64("amp", 8, "wave amplitude")
+	warn := fs.Float64("warn", 80, "warning threshold")
+	crit := fs.Float64("crit", 120, "critical threshold")
+	uom := fs.String("uom", "ms", "unit of measure")
+	phase := fs.Float64("phase", 0, "phase offset in radians")
+	msg := fs.String("msg", "", "custom status message prefix")
+	if err := fs.Parse(args); err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_sim args: %v", err)
+	}
+
+	nowSec := float64(time.Now().Unix())
+	wave := math.Sin(nowSec/35.0+*phase)*0.65 + math.Cos(nowSec/13.0+*phase)*0.35
+	val := *base + *amp*wave
+	if val < 0 {
+		val = 0
+	}
+
+	code := 0
+	statusWord := "OK"
+	switch strings.ToLower(*mode) {
+	case "ok":
+		code, statusWord = 0, "OK"
+	case "warn":
+		code, statusWord = 1, "WARNING"
+		if val < *warn {
+			val = *warn + math.Abs(*amp)*0.25 + 1
+		}
+	case "crit":
+		code, statusWord = 2, "CRITICAL"
+		if val < *crit {
+			val = *crit + math.Abs(*amp)*0.35 + 1
+		}
+	case "flaky":
+		if int(time.Now().Unix()/12)%2 == 0 {
+			code, statusWord = 2, "CRITICAL"
+			val = *crit + math.Abs(*amp)*0.4
+		} else {
+			code, statusWord = 0, "OK"
+		}
+	case "wave":
+		if *crit > 0 && val >= *crit {
+			code, statusWord = 2, "CRITICAL"
+		} else if *warn > 0 && val >= *warn {
+			code, statusWord = 1, "WARNING"
+		}
+	default:
+		return 3, fmt.Sprintf("UNKNOWN - unsupported check_sim mode %q", *mode)
+	}
+
+	prefix := *msg
+	if prefix == "" {
+		prefix = fmt.Sprintf("%s %s", strings.ToUpper(*metric), statusWord)
+	} else {
+		prefix = fmt.Sprintf("%s %s", prefix, statusWord)
+	}
+	return code, fmt.Sprintf("%s - %s=%.2f%s | %s=%.2f%s;%.2f;%.2f;0;",
+		prefix, *metric, val, *uom, *metric, val, *uom, *warn, *crit)
+}

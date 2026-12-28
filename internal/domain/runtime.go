@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package domain
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// PerfMetric represents a single Nagios/Shinken performance metric.
+type PerfMetric struct {
+	Label   string   `json:"label"`
+	Value   float64  `json:"value"`
+	UOM     string   `json:"uom,omitempty"`
+	Warn    *float64 `json:"warn,omitempty"`
+	Crit    *float64 `json:"crit,omitempty"`
+	Min     *float64 `json:"min,omitempty"`
+	Max     *float64 `json:"max,omitempty"`
+	WarnRaw string   `json:"warn_raw,omitempty"`
+	CritRaw string   `json:"crit_raw,omitempty"`
+}
+
+// HostStatus captures live runtime state for a monitored host.
+type HostStatus struct {
+	Name                    string            `json:"name"`
+	Alias                   string            `json:"alias"`
+	Address                 string            `json:"address"`
+	Realm                   string            `json:"realm"`
+	HostGroups              []string          `json:"host_groups,omitempty"`
+	Parents                 []string          `json:"parents,omitempty"`
+	State                   HostState         `json:"state"`
+	StateType               StateType         `json:"state_type"`
+	Attempt                 int               `json:"attempt"`
+	MaxAttempts             int               `json:"max_attempts"`
+	Output                  string            `json:"output"`
+	LongOutput              string            `json:"long_output,omitempty"`
+	Perfdata                []PerfMetric      `json:"perfdata,omitempty"`
+	PerfdataRaw             string            `json:"perfdata_raw,omitempty"`
+	LatencyMs               float64           `json:"latency_ms"`
+	ExecutionTimeMs         float64           `json:"execution_time_ms"`
+	LastCheck               *time.Time        `json:"last_check,omitempty"`
+	NextCheck               *time.Time        `json:"next_check,omitempty"`
+	LastStateChange         *time.Time        `json:"last_state_change,omitempty"`
+	LastHardStateChange     *time.Time        `json:"last_hard_state_change,omitempty"`
+	LastHardState           HostState         `json:"last_hard_state"`
+	LastNotification        *time.Time        `json:"last_notification,omitempty"`
+	NotificationNumber      int               `json:"notification_number"`
+	ProblemStartedAt        *time.Time        `json:"problem_started_at,omitempty"`
+	Flapping                bool              `json:"flapping"`
+	PercentStateChange      float64           `json:"percent_state_change"`
+	StateHistory            []int             `json:"state_history,omitempty"`
+	Acknowledged            bool              `json:"acknowledged"`
+	InDowntime              bool              `json:"in_downtime"`
+	DowntimeDepth           int               `json:"downtime_depth"`
+	ActiveChecksEnabled     bool              `json:"active_checks_enabled"`
+	PassiveChecksEnabled    bool              `json:"passive_checks_enabled"`
+	NotificationsEnabled    bool              `json:"notifications_enabled"`
+	BusinessImpact          BusinessImpact    `json:"business_impact"`
+	EffectiveBusinessImpact BusinessImpact    `json:"effective_business_impact"`
+	IsProblem               bool              `json:"is_problem"`
+	IsImpact                bool              `json:"is_impact"`
+	SourceProblems          []string          `json:"source_problems,omitempty"`
+	Impacts                 []string          `json:"impacts,omitempty"`
+	CheckCommand            string            `json:"check_command,omitempty"`
+	SchedulerName           string            `json:"scheduler_name,omitempty"`
+	CustomVars              map[string]string `json:"custom_vars,omitempty"`
+	UpdatedAt               time.Time         `json:"updated_at"`
+}
+
+func (h *HostStatus) Clone() *HostStatus {
+	if h == nil {
+		return nil
+	}
+	cp := *h
+	cp.HostGroups = cloneStrings(h.HostGroups)
+	cp.Parents = cloneStrings(h.Parents)
+	cp.Perfdata = clonePerfdata(h.Perfdata)
+	cp.StateHistory = cloneInts(h.StateHistory)
+	cp.SourceProblems = cloneStrings(h.SourceProblems)
+	cp.Impacts = cloneStrings(h.Impacts)
+	cp.CustomVars = cloneMap(h.CustomVars)
+	cp.LastCheck = cloneTime(h.LastCheck)
+	cp.NextCheck = cloneTime(h.NextCheck)
+	cp.LastStateChange = cloneTime(h.LastStateChange)
+	cp.LastHardStateChange = cloneTime(h.LastHardStateChange)
+	cp.LastNotification = cloneTime(h.LastNotification)
+	cp.ProblemStartedAt = cloneTime(h.ProblemStartedAt)
+	return &cp
+}
+
+// ServiceStatus captures live runtime state for a monitored service.
+type ServiceStatus struct {
+	HostName                string            `json:"host_name"`
+	Description             string            `json:"description"`
+	DisplayName             string            `json:"display_name"`
+	Realm                   string            `json:"realm"`
+	ServiceGroups           []string          `json:"service_groups,omitempty"`
+	State                   ServiceState      `json:"state"`
+	StateType               StateType         `json:"state_type"`
+	Attempt                 int               `json:"attempt"`
+	MaxAttempts             int               `json:"max_attempts"`
+	Output                  string            `json:"output"`
+	LongOutput              string            `json:"long_output,omitempty"`
+	Perfdata                []PerfMetric      `json:"perfdata,omitempty"`
+	PerfdataRaw             string            `json:"perfdata_raw,omitempty"`
+	LatencyMs               float64           `json:"latency_ms"`
+	ExecutionTimeMs         float64           `json:"execution_time_ms"`
+	LastCheck               *time.Time        `json:"last_check,omitempty"`
+	NextCheck               *time.Time        `json:"next_check,omitempty"`
+	LastStateChange         *time.Time        `json:"last_state_change,omitempty"`
+	LastHardStateChange     *time.Time        `json:"last_hard_state_change,omitempty"`
+	LastHardState           ServiceState      `json:"last_hard_state"`
+	LastNotification        *time.Time        `json:"last_notification,omitempty"`
+	NotificationNumber      int               `json:"notification_number"`
+	ProblemStartedAt        *time.Time        `json:"problem_started_at,omitempty"`
+	Flapping                bool              `json:"flapping"`
+	PercentStateChange      float64           `json:"percent_state_change"`
+	StateHistory            []int             `json:"state_history,omitempty"`
+	Acknowledged            bool              `json:"acknowledged"`
+	InDowntime              bool              `json:"in_downtime"`
+	DowntimeDepth           int               `json:"downtime_depth"`
+	ActiveChecksEnabled     bool              `json:"active_checks_enabled"`
+	PassiveChecksEnabled    bool              `json:"passive_checks_enabled"`
+	NotificationsEnabled    bool              `json:"notifications_enabled"`
+	BusinessImpact          BusinessImpact    `json:"business_impact"`
+	EffectiveBusinessImpact BusinessImpact    `json:"effective_business_impact"`
+	IsProblem               bool              `json:"is_problem"`
+	IsImpact                bool              `json:"is_impact"`
+	SourceProblems          []string          `json:"source_problems,omitempty"`
+	Impacts                 []string          `json:"impacts,omitempty"`
+	BPRule                  string            `json:"bp_rule,omitempty"`
+	BPExplanation           string            `json:"bp_explanation,omitempty"`
+	CheckCommand            string            `json:"check_command,omitempty"`
+	SchedulerName           string            `json:"scheduler_name,omitempty"`
+	CustomVars              map[string]string `json:"custom_vars,omitempty"`
+	UpdatedAt               time.Time         `json:"updated_at"`
+}
+
+func (s *ServiceStatus) Key() ServiceKey {
+	return ServiceKey{HostName: s.HostName, Description: s.Description}
+}
+
+func (s *ServiceStatus) Clone() *ServiceStatus {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.ServiceGroups = cloneStrings(s.ServiceGroups)
+	cp.Perfdata = clonePerfdata(s.Perfdata)
+	cp.StateHistory = cloneInts(s.StateHistory)
+	cp.SourceProblems = cloneStrings(s.SourceProblems)
+	cp.Impacts = cloneStrings(s.Impacts)
+	cp.CustomVars = cloneMap(s.CustomVars)
+	cp.LastCheck = cloneTime(s.LastCheck)
+	cp.NextCheck = cloneTime(s.NextCheck)
+	cp.LastStateChange = cloneTime(s.LastStateChange)
+	cp.LastHardStateChange = cloneTime(s.LastHardStateChange)
+	cp.LastNotification = cloneTime(s.LastNotification)
+	cp.ProblemStartedAt = cloneTime(s.ProblemStartedAt)
+	return &cp
+}
+
+// CheckRequest is leased by a Poller from a Scheduler.
+type CheckRequest struct {
+	ID          string        `json:"id"`
+	ObjectType  ObjectType    `json:"object_type"`
+	HostName    string        `json:"host_name"`
+	ServiceDesc string        `json:"service_desc,omitempty"`
+	CommandLine string        `json:"command_line"`
+	Timeout     time.Duration `json:"timeout"`
+	ScheduledAt time.Time     `json:"scheduled_at"`
+	Realm       string        `json:"realm"`
+	Scheduler   string        `json:"scheduler"`
+}
+
+// CheckResult is returned by a Poller (or Receiver for passive checks).
+type CheckResult struct {
+	RequestID       string       `json:"request_id"`
+	ObjectType      ObjectType   `json:"object_type"`
+	HostName        string       `json:"host_name"`
+	ServiceDesc     string       `json:"service_desc,omitempty"`
+	ExitCode        int          `json:"exit_code"`
+	Output          string       `json:"output"`
+	LongOutput      string       `json:"long_output,omitempty"`
+	Perfdata        []PerfMetric `json:"perfdata,omitempty"`
+	PerfdataRaw     string       `json:"perfdata_raw,omitempty"`
+	CheckTime       time.Time    `json:"check_time"`
+	ExecutionTimeMs float64      `json:"execution_time_ms"`
+	LatencyMs       float64      `json:"latency_ms"`
+	Passive         bool         `json:"passive,omitempty"`
+	PollerName      string       `json:"poller_name,omitempty"`
+	Error           string       `json:"error,omitempty"`
+}
+
+// NotificationRequest is leased by a Reactionner from a Scheduler.
+type NotificationRequest struct {
+	ID               string        `json:"id"`
+	ObjectType       ObjectType    `json:"object_type"`
+	HostName         string        `json:"host_name"`
+	ServiceDesc      string        `json:"service_desc,omitempty"`
+	NotificationType string        `json:"notification_type"` // PROBLEM, RECOVERY, ACKNOWLEDGEMENT, FLAPPING_START, FLAPPING_STOP, DOWNTIME_START, DOWNTIME_END
+	State            string        `json:"state"`
+	Output           string        `json:"output"`
+	ContactName      string        `json:"contact_name"`
+	ContactEmail     string        `json:"contact_email,omitempty"`
+	CommandName      string        `json:"command_name"`
+	CommandLine      string        `json:"command_line"`
+	Comment          string        `json:"comment,omitempty"`
+	Author           string        `json:"author,omitempty"`
+	Timeout          time.Duration `json:"timeout"`
+	CreatedAt        time.Time     `json:"created_at"`
+	Realm            string        `json:"realm"`
+	Scheduler        string        `json:"scheduler"`
+}
+
+// NotificationResult captures delivery outcome from a Reactionner.
+type NotificationResult struct {
+	RequestID        string     `json:"request_id"`
+	ObjectType       ObjectType `json:"object_type"`
+	HostName         string     `json:"host_name"`
+	ServiceDesc      string     `json:"service_desc,omitempty"`
+	NotificationType string     `json:"notification_type"`
+	State            string     `json:"state"`
+	ContactName      string     `json:"contact_name"`
+	CommandName      string     `json:"command_name"`
+	Output           string     `json:"output"`
+	Success          bool       `json:"success"`
+	SentAt           time.Time  `json:"sent_at"`
+	ReactionnerName  string     `json:"reactionner_name,omitempty"`
+	Error            string     `json:"error,omitempty"`
+}
+
+// Downtime models scheduled maintenance silencing notifications.
+type Downtime struct {
+	ID          string     `json:"id"`
+	ObjectType  ObjectType `json:"object_type"`
+	HostName    string     `json:"host_name"`
+	ServiceDesc string     `json:"service_desc,omitempty"`
+	Author      string     `json:"author"`
+	Comment     string     `json:"comment"`
+	StartTime   time.Time  `json:"start_time"`
+	EndTime     time.Time  `json:"end_time"`
+	Active      bool       `json:"active"`
+	Cancelled   bool       `json:"cancelled"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+// Acknowledgement records operator acknowledgement of a problem state.
+type Acknowledgement struct {
+	ID          string     `json:"id"`
+	ObjectType  ObjectType `json:"object_type"`
+	HostName    string     `json:"host_name"`
+	ServiceDesc string     `json:"service_desc,omitempty"`
+	Author      string     `json:"author"`
+	Comment     string     `json:"comment"`
+	Sticky      bool       `json:"sticky"`
+	Persistent  bool       `json:"persistent"`
+	Notify      bool       `json:"notify"`
+	Active      bool       `json:"active"`
+	CreatedAt   time.Time  `json:"created_at"`
+	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+}
+
+// Comment attaches an operator note to a host or service.
+type Comment struct {
+	ID          string     `json:"id"`
+	ObjectType  ObjectType `json:"object_type"`
+	HostName    string     `json:"host_name"`
+	ServiceDesc string     `json:"service_desc,omitempty"`
+	Author      string     `json:"author"`
+	Content     string     `json:"content"`
+	Persistent  bool       `json:"persistent"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+// StateHistoryEntry records a state transition for history/audit timelines.
+type StateHistoryEntry struct {
+	ID          int64      `json:"id"`
+	ObjectType  ObjectType `json:"object_type"`
+	HostName    string     `json:"host_name"`
+	ServiceDesc string     `json:"service_desc,omitempty"`
+	State       string     `json:"state"`
+	StateType   StateType  `json:"state_type"`
+	Attempt     int        `json:"attempt"`
+	Output      string     `json:"output"`
+	OccurredAt  time.Time  `json:"occurred_at"`
+}
+
+// PerfdataPoint represents a single stored time-series sample.
+type PerfdataPoint struct {
+	Time        time.Time `json:"time"`
+	HostName    string    `json:"host_name"`
+	ServiceDesc string    `json:"service_desc,omitempty"`
+	Metric      string    `json:"metric"`
+	Value       float64   `json:"value"`
+	UOM         string    `json:"uom,omitempty"`
+	Warn        *float64  `json:"warn,omitempty"`
+	Crit        *float64  `json:"crit,omitempty"`
+	Min         *float64  `json:"min,omitempty"`
+	Max         *float64  `json:"max,omitempty"`
+}
+
+// AuditEntry logs operator and system actions.
+type AuditEntry struct {
+	ID         int64           `json:"id"`
+	Actor      string          `json:"actor"`
+	Action     string          `json:"action"`
+	Target     string          `json:"target"`
+	Details    json.RawMessage `json:"details,omitempty"`
+	OccurredAt time.Time       `json:"occurred_at"`
+}
+
+// ExternalCommandKind enumerates supported control commands.
+type ExternalCommandKind string
+
+const (
+	CmdForceCheck           ExternalCommandKind = "FORCE_CHECK"
+	CmdAcknowledge          ExternalCommandKind = "ACKNOWLEDGE"
+	CmdRemoveAck            ExternalCommandKind = "REMOVE_ACK"
+	CmdScheduleDowntime     ExternalCommandKind = "SCHEDULE_DOWNTIME"
+	CmdCancelDowntime       ExternalCommandKind = "CANCEL_DOWNTIME"
+	CmdAddComment           ExternalCommandKind = "ADD_COMMENT"
+	CmdDeleteComment        ExternalCommandKind = "DELETE_COMMENT"
+	CmdEnableChecks         ExternalCommandKind = "ENABLE_CHECKS"
+	CmdDisableChecks        ExternalCommandKind = "DISABLE_CHECKS"
+	CmdEnableNotifications  ExternalCommandKind = "ENABLE_NOTIFICATIONS"
+	CmdDisableNotifications ExternalCommandKind = "DISABLE_NOTIFICATIONS"
+	CmdPassiveCheckResult   ExternalCommandKind = "PASSIVE_CHECK_RESULT"
+)
+
+// ExternalCommand carries an operator or receiver command to a Scheduler.
+type ExternalCommand struct {
+	Kind        ExternalCommandKind `json:"kind"`
+	ObjectType  ObjectType          `json:"object_type"`
+	HostName    string              `json:"host_name"`
+	ServiceDesc string              `json:"service_desc,omitempty"`
+	Author      string              `json:"author"`
+	Comment     string              `json:"comment,omitempty"`
+	Sticky      bool                `json:"sticky,omitempty"`
+	Persistent  bool                `json:"persistent,omitempty"`
+	Notify      bool                `json:"notify,omitempty"`
+	StartTime   *time.Time          `json:"start_time,omitempty"`
+	EndTime     *time.Time          `json:"end_time,omitempty"`
+	TargetID    string              `json:"target_id,omitempty"`
+	ExitCode    int                 `json:"exit_code,omitempty"`
+	Output      string              `json:"output,omitempty"`
+	PerfdataRaw string              `json:"perfdata_raw,omitempty"`
+	Timestamp   time.Time           `json:"timestamp"`
+}
+
+// BrokType classifies events emitted by Schedulers/Arbiter toward Brokers.
+type BrokType string
+
+const (
+	BrokInitialSync     BrokType = "initial_sync"
+	BrokHostStatus      BrokType = "host_status"
+	BrokServiceStatus   BrokType = "service_status"
+	BrokStateHistory    BrokType = "state_history"
+	BrokPerfdata        BrokType = "perfdata"
+	BrokDowntime        BrokType = "downtime"
+	BrokAcknowledgement BrokType = "acknowledgement"
+	BrokComment         BrokType = "comment"
+	BrokCommentDelete   BrokType = "comment_delete"
+	BrokNotification    BrokType = "notification"
+	BrokDaemonStatus    BrokType = "daemon_status"
+	BrokConfigSnapshot  BrokType = "config_snapshot"
+)
+
+// Brok is the typed event envelope transported from Schedulers to Brokers.
+type Brok struct {
+	Seq       uint64          `json:"seq"`
+	Type      BrokType        `json:"type"`
+	Timestamp time.Time       `json:"timestamp"`
+	Source    string          `json:"source"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+// InitialSyncPayload carries a full state snapshot when a Broker connects or resets.
+type InitialSyncPayload struct {
+	SchedulerName    string            `json:"scheduler_name"`
+	Hosts            []HostStatus      `json:"hosts"`
+	Services         []ServiceStatus   `json:"services"`
+	Downtimes        []Downtime        `json:"downtimes"`
+	Acknowledgements []Acknowledgement `json:"acknowledgements"`
+	Comments         []Comment         `json:"comments"`
+}
+
+// PerfdataBatchPayload carries time-series samples from a check result.
+type PerfdataBatchPayload struct {
+	Points []PerfdataPoint `json:"points"`
+}
+
+// ConfigSnapshot summarizes a loaded configuration version.
+type ConfigSnapshot struct {
+	ID           int64           `json:"id"`
+	Hash         string          `json:"hash"`
+	Source       string          `json:"source"`
+	LoadedAt     time.Time       `json:"loaded_at"`
+	HostCount    int             `json:"host_count"`
+	ServiceCount int             `json:"service_count"`
+	CommandCount int             `json:"command_count"`
+	ContactCount int             `json:"contact_count"`
+	RealmCount   int             `json:"realm_count"`
+	RawSummary   json.RawMessage `json:"raw_summary,omitempty"`
+}
+
+func cloneStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneInts(in []int) []int {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]int, len(in))
+	copy(out, in)
+	return out
+}
+
+func clonePerfdata(in []PerfMetric) []PerfMetric {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]PerfMetric, len(in))
+	for i, m := range in {
+		cp := m
+		cp.Warn = cloneFloat(m.Warn)
+		cp.Crit = cloneFloat(m.Crit)
+		cp.Min = cloneFloat(m.Min)
+		cp.Max = cloneFloat(m.Max)
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneFloat(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func cloneTime(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	c := *t
+	return &c
+}
+
+func cloneMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}

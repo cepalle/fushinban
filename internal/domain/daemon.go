@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package domain
+
+import "time"
+
+// DaemonRole enumerates the six distributed Shinken daemon roles.
+type DaemonRole string
+
+const (
+	RoleArbiter     DaemonRole = "arbiter"
+	RoleScheduler   DaemonRole = "scheduler"
+	RolePoller      DaemonRole = "poller"
+	RoleReactionner DaemonRole = "reactionner"
+	RoleBroker      DaemonRole = "broker"
+	RoleReceiver    DaemonRole = "receiver"
+)
+
+// DaemonStats reports live throughput and health counters for a daemon.
+type DaemonStats struct {
+	ChecksScheduled  int64   `json:"checks_scheduled,omitempty"`
+	ChecksExecuted   int64   `json:"checks_executed,omitempty"`
+	ChecksInFlight   int64   `json:"checks_in_flight,omitempty"`
+	ActionsQueued    int64   `json:"actions_queued,omitempty"`
+	ActionsSent      int64   `json:"actions_sent,omitempty"`
+	PassiveReceived  int64   `json:"passive_received,omitempty"`
+	BroksEmitted     int64   `json:"broks_emitted,omitempty"`
+	BroksProcessed   int64   `json:"broks_processed,omitempty"`
+	HostCount        int     `json:"host_count,omitempty"`
+	ServiceCount     int     `json:"service_count,omitempty"`
+	AvgExecMs        float64 `json:"avg_exec_ms,omitempty"`
+	Errors           int64   `json:"errors,omitempty"`
+	MissedHeartbeats int     `json:"missed_heartbeats,omitempty"`
+}
+
+// DaemonInfo captures metadata and live state for a Shinken daemon.
+type DaemonInfo struct {
+	Name          string      `json:"name"`
+	Role          DaemonRole  `json:"role"`
+	Realm         string      `json:"realm"`
+	Address       string      `json:"address"`
+	Port          int         `json:"port"`
+	Spare         bool        `json:"spare"`
+	Active        bool        `json:"active"`
+	Healthy       bool        `json:"healthy"`
+	ConfigHash    string      `json:"config_hash"`
+	Version       string      `json:"version"`
+	LastHeartbeat time.Time   `json:"last_heartbeat"`
+	StartedAt     time.Time   `json:"started_at"`
+	Stats         DaemonStats `json:"stats"`
+}
+
+// RealmConfigSlice holds the immutable configuration slice pushed by the Arbiter to a Scheduler.
+type RealmConfigSlice struct {
+	Realm               string              `json:"realm"`
+	SchedulerName       string              `json:"scheduler_name"`
+	ConfigHash          string              `json:"config_hash"`
+	Hosts               []Host              `json:"hosts"`
+	Services            []Service           `json:"services"`
+	Commands            []Command           `json:"commands"`
+	Contacts            []Contact           `json:"contacts"`
+	ContactGroups       []ContactGroup      `json:"contact_groups"`
+	HostGroups          []HostGroup         `json:"host_groups"`
+	ServiceGroups       []ServiceGroup      `json:"service_groups"`
+	TimePeriods         []TimePeriod        `json:"time_periods"`
+	HostDependencies    []HostDependency    `json:"host_dependencies"`
+	ServiceDependencies []ServiceDependency `json:"service_dependencies"`
+	HostEscalations     []HostEscalation    `json:"host_escalations"`
+	ServiceEscalations  []ServiceEscalation `json:"service_escalations"`
+	UserMacros          map[string]string   `json:"user_macros,omitempty"`
+}

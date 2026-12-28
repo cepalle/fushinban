@@ -1,0 +1,27 @@
+# Go binaries and test outputs
+/bin/
+/shinken
+/shinken.exe
+*.exe
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+web/coverage/
+
+# Local environment / secrets
+.env
+.env.*
+!.env.example
+
+# IDE / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

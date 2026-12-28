@@ -1,0 +1,226 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package domain
+
+import "time"
+
+// ServiceKey uniquely identifies a service attached to a host.
+type ServiceKey struct {
+	HostName    string `json:"host_name"`
+	Description string `json:"description"`
+}
+
+func (k ServiceKey) String() string {
+	return k.HostName + "/" + k.Description
+}
+
+func (k ServiceKey) Key() string {
+	return k.HostName + "\x00" + k.Description
+}
+
+// TimeRange represents a minute-of-day window [StartMin, EndMin) within 0..1440.
+type TimeRange struct {
+	StartMin int `json:"start_min"`
+	EndMin   int `json:"end_min"`
+}
+
+// DateException models specific calendar dates, month-days, or nth weekdays.
+type DateException struct {
+	Kind    string       `json:"kind"` // "exact_date", "month_day", "nth_weekday"
+	Year    int          `json:"year,omitempty"`
+	Month   time.Month   `json:"month,omitempty"`
+	Day     int          `json:"day,omitempty"`
+	Weekday time.Weekday `json:"weekday,omitempty"`
+	Nth     int          `json:"nth,omitempty"` // positive (1st..5th) or negative (-1 last)
+	Ranges  []TimeRange  `json:"ranges"`
+	Raw     string       `json:"raw"`
+}
+
+// TimePeriod defines active monitoring or notification windows.
+type TimePeriod struct {
+	Name       string                       `json:"name"`
+	Alias      string                       `json:"alias"`
+	Weekdays   map[time.Weekday][]TimeRange `json:"weekdays,omitempty"`
+	Exceptions []DateException              `json:"exceptions,omitempty"`
+	Exclude    []string                     `json:"exclude,omitempty"`
+}
+
+// Command defines a check or notification command line.
+type Command struct {
+	Name        string `json:"name"`
+	CommandLine string `json:"command_line"`
+}
+
+// Contact defines an alert recipient.
+type Contact struct {
+	Name                        string            `json:"name"`
+	Alias                       string            `json:"alias"`
+	Email                       string            `json:"email"`
+	HostNotificationPeriod      string            `json:"host_notification_period"`
+	ServiceNotificationPeriod   string            `json:"service_notification_period"`
+	HostNotificationOptions     []string          `json:"host_notification_options,omitempty"`
+	ServiceNotificationOptions  []string          `json:"service_notification_options,omitempty"`
+	HostNotificationCommands    []string          `json:"host_notification_commands,omitempty"`
+	ServiceNotificationCommands []string          `json:"service_notification_commands,omitempty"`
+	HostNotificationsEnabled    bool              `json:"host_notifications_enabled"`
+	ServiceNotificationsEnabled bool              `json:"service_notifications_enabled"`
+	ContactGroups               []string          `json:"contact_groups,omitempty"`
+	CustomVars                  map[string]string `json:"custom_vars,omitempty"`
+}
+
+// ContactGroup groups contacts together.
+type ContactGroup struct {
+	Name    string   `json:"name"`
+	Alias   string   `json:"alias"`
+	Members []string `json:"members,omitempty"`
+}
+
+// HostGroup groups hosts together.
+type HostGroup struct {
+	Name    string   `json:"name"`
+	Alias   string   `json:"alias"`
+	Members []string `json:"members,omitempty"`
+}
+
+// ServiceGroup groups services together.
+type ServiceGroup struct {
+	Name    string       `json:"name"`
+	Alias   string       `json:"alias"`
+	Members []ServiceKey `json:"members,omitempty"`
+}
+
+// Host defines the immutable compiled configuration of a monitored host.
+type Host struct {
+	Name                 string            `json:"name"`
+	Alias                string            `json:"alias"`
+	Address              string            `json:"address"`
+	Parents              []string          `json:"parents,omitempty"`
+	HostGroups           []string          `json:"host_groups,omitempty"`
+	CheckCommand         string            `json:"check_command"`
+	CheckPeriod          string            `json:"check_period"`
+	CheckInterval        time.Duration     `json:"check_interval"`
+	RetryInterval        time.Duration     `json:"retry_interval"`
+	MaxCheckAttempts     int               `json:"max_check_attempts"`
+	CheckTimeout         time.Duration     `json:"check_timeout"`
+	ActiveChecksEnabled  bool              `json:"active_checks_enabled"`
+	PassiveChecksEnabled bool              `json:"passive_checks_enabled"`
+	NotificationsEnabled bool              `json:"notifications_enabled"`
+	NotificationInterval time.Duration     `json:"notification_interval"`
+	NotificationPeriod   string            `json:"notification_period"`
+	NotificationOptions  []string          `json:"notification_options,omitempty"`
+	FirstNotifDelay      time.Duration     `json:"first_notification_delay"`
+	Contacts             []string          `json:"contacts,omitempty"`
+	ContactGroups        []string          `json:"contact_groups,omitempty"`
+	FlapDetectionEnabled bool              `json:"flap_detection_enabled"`
+	LowFlapThreshold     float64           `json:"low_flap_threshold"`
+	HighFlapThreshold    float64           `json:"high_flap_threshold"`
+	BusinessImpact       BusinessImpact    `json:"business_impact"`
+	Realm                string            `json:"realm"`
+	Notes                string            `json:"notes,omitempty"`
+	NotesURL             string            `json:"notes_url,omitempty"`
+	ActionURL            string            `json:"action_url,omitempty"`
+	CustomVars           map[string]string `json:"custom_vars,omitempty"`
+}
+
+// Service defines the immutable compiled configuration of a monitored service.
+type Service struct {
+	HostName             string            `json:"host_name"`
+	Description          string            `json:"description"`
+	DisplayName          string            `json:"display_name"`
+	ServiceGroups        []string          `json:"service_groups,omitempty"`
+	CheckCommand         string            `json:"check_command"`
+	BPRule               string            `json:"bp_rule,omitempty"`
+	CheckPeriod          string            `json:"check_period"`
+	CheckInterval        time.Duration     `json:"check_interval"`
+	RetryInterval        time.Duration     `json:"retry_interval"`
+	MaxCheckAttempts     int               `json:"max_check_attempts"`
+	CheckTimeout         time.Duration     `json:"check_timeout"`
+	ActiveChecksEnabled  bool              `json:"active_checks_enabled"`
+	PassiveChecksEnabled bool              `json:"passive_checks_enabled"`
+	IsVolatile           bool              `json:"is_volatile"`
+	NotificationsEnabled bool              `json:"notifications_enabled"`
+	NotificationInterval time.Duration     `json:"notification_interval"`
+	NotificationPeriod   string            `json:"notification_period"`
+	NotificationOptions  []string          `json:"notification_options,omitempty"`
+	FirstNotifDelay      time.Duration     `json:"first_notification_delay"`
+	Contacts             []string          `json:"contacts,omitempty"`
+	ContactGroups        []string          `json:"contact_groups,omitempty"`
+	FlapDetectionEnabled bool              `json:"flap_detection_enabled"`
+	LowFlapThreshold     float64           `json:"low_flap_threshold"`
+	HighFlapThreshold    float64           `json:"high_flap_threshold"`
+	BusinessImpact       BusinessImpact    `json:"business_impact"`
+	Realm                string            `json:"realm"`
+	Notes                string            `json:"notes,omitempty"`
+	NotesURL             string            `json:"notes_url,omitempty"`
+	ActionURL            string            `json:"action_url,omitempty"`
+	CustomVars           map[string]string `json:"custom_vars,omitempty"`
+}
+
+func (s Service) Key() ServiceKey {
+	return ServiceKey{HostName: s.HostName, Description: s.Description}
+}
+
+// HostDependency encodes a master -> dependent host dependency.
+type HostDependency struct {
+	HostName                    string   `json:"host_name"`
+	DependentHostName           string   `json:"dependent_host_name"`
+	ExecutionFailureCriteria    []string `json:"execution_failure_criteria,omitempty"`
+	NotificationFailureCriteria []string `json:"notification_failure_criteria,omitempty"`
+	DependencyPeriod            string   `json:"dependency_period,omitempty"`
+	InheritsParent              bool     `json:"inherits_parent"`
+}
+
+// ServiceDependency encodes a master -> dependent service dependency.
+type ServiceDependency struct {
+	HostName                    string   `json:"host_name"`
+	ServiceDescription          string   `json:"service_description"`
+	DependentHostName           string   `json:"dependent_host_name"`
+	DependentServiceDescription string   `json:"dependent_service_description"`
+	ExecutionFailureCriteria    []string `json:"execution_failure_criteria,omitempty"`
+	NotificationFailureCriteria []string `json:"notification_failure_criteria,omitempty"`
+	DependencyPeriod            string   `json:"dependency_period,omitempty"`
+	InheritsParent              bool     `json:"inherits_parent"`
+}
+
+// HostEscalation escalates host notifications for matching notification numbers.
+type HostEscalation struct {
+	HostName             string        `json:"host_name"`
+	FirstNotification    int           `json:"first_notification"`
+	LastNotification     int           `json:"last_notification"`
+	NotificationInterval time.Duration `json:"notification_interval"`
+	EscalationPeriod     string        `json:"escalation_period,omitempty"`
+	EscalationOptions    []string      `json:"escalation_options,omitempty"`
+	Contacts             []string      `json:"contacts,omitempty"`
+	ContactGroups        []string      `json:"contact_groups,omitempty"`
+}
+
+// ServiceEscalation escalates service notifications for matching notification numbers.
+type ServiceEscalation struct {
+	HostName             string        `json:"host_name"`
+	ServiceDescription   string        `json:"service_description"`
+	FirstNotification    int           `json:"first_notification"`
+	LastNotification     int           `json:"last_notification"`
+	NotificationInterval time.Duration `json:"notification_interval"`
+	EscalationPeriod     string        `json:"escalation_period,omitempty"`
+	EscalationOptions    []string      `json:"escalation_options,omitempty"`
+	Contacts             []string      `json:"contacts,omitempty"`
+	ContactGroups        []string      `json:"contact_groups,omitempty"`
+}
+
+// Realm represents a Shinken scheduling/isolation domain.
+type Realm struct {
+	Name         string   `json:"name"`
+	Default      bool     `json:"default"`
+	RealmMembers []string `json:"realm_members,omitempty"`
+}
+
+// SatelliteConfig describes a configured Shinken daemon instance.
+type SatelliteConfig struct {
+	Name    string     `json:"name"`
+	Role    DaemonRole `json:"role"`
+	Address string     `json:"address"`
+	Port    int        `json:"port"`
+	Realm   string     `json:"realm"`
+	Spare   bool       `json:"spare"`
+	Modules []string   `json:"modules,omitempty"`
+}
