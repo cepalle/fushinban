@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package cluster
+
+import (
+	"context"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/memory"
+	"github.com/cepalle/shinken-go/internal/store/postgres"
+)
+
+func TestAllInOne_EndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := `
+define timeperiod {
+	timeperiod_name 24x7
+	sunday 00:00-24:00
+	monday 00:00-24:00
+	tuesday 00:00-24:00
+	wednesday 00:00-24:00
+	thursday 00:00-24:00
+	friday 00:00-24:00
+	saturday 00:00-24:00
+}
+define command {
+	command_name chk_ok
+	command_line builtin://check_dummy 0 OK - healthy | rtt=10ms;50;100;0
+}
+define command {
+	command_name chk_crit
+	command_line builtin://check_dummy 2 CRITICAL - link down
+}
+define command {
+	command_name notify_log
+	command_line builtin://notify_log
+}
+define contact {
+	contact_name oncall
+	email oncall@local
+	host_notification_commands notify_log
+	service_notification_commands notify_log
+	host_notification_period 24x7
+	service_notification_period 24x7
+}
+define host {
+	host_name core-gw
+	address 10.0.0.1
+	check_command chk_crit
+	check_interval 30
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+	contacts oncall
+	business_impact 3
+}
+define host {
+	host_name app-01
+	address 10.0.0.2
+	parents core-gw
+	check_command chk_crit
+	check_interval 30
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+	contacts oncall
+	business_impact 5
+}
+define host {
+	host_name web-01
+	address 10.0.0.3
+	check_command chk_ok
+	check_interval 30
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+	contacts oncall
+	business_impact 3
+}
+define service {
+	host_name web-01
+	service_description HTTP
+	check_command chk_ok
+	check_interval 30
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+	contacts oncall
+}
+define service {
+	host_name web-01
+	service_description Revenue BP
+	bp_rule core-gw & web-01,HTTP
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+	contacts oncall
+	business_impact 5
+}
+`
+	if err := os.WriteFile(filepath.Join(tmp, "test.cfg"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var st store.Store = memory.New()
+	if dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL"); dsn != "" {
+		pg, err := postgres.Open(context.Background(), dsn)
+		if err != nil {
+			t.Fatalf("postgres.Open: %v", err)
+		}
+		st = pg
+		defer pg.Close()
+	}
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	aio, err := NewAllInOne(AllInOneOptions{
+		ConfigDir:            tmp,
+		Token:                "test-secret",
+		Workers:              4,
+		SuppressImpactAlerts: true,
+		Store:                st,
+		Logger:               logger,
+	})
+	if err != nil {
+		t.Fatalf("NewAllInOne: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- aio.Run(ctx)
+	}()
+
+	// Wait until all checks executed, bp_rule evaluated, and broker persisted everything.
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		gw, errG := st.GetHost(ctx, "core-gw")
+		app, errA := st.GetHost(ctx, "app-01")
+		bp, errB := st.GetService(ctx, "web-01", "Revenue BP")
+		if errG == nil && errA == nil && errB == nil &&
+			gw.State == domain.HostDown && gw.IsProblem &&
+			app.State == domain.HostUnreachable && app.IsImpact &&
+			bp.State == domain.ServiceCritical && bp.IsImpact {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	gw, err := st.GetHost(ctx, "core-gw")
+	if err != nil || !gw.IsProblem || gw.EffectiveBusinessImpact != domain.ImpactCritical {
+		t.Fatalf("expected core-gw root problem escalated to BI=5, got %+v err=%v", gw, err)
+	}
+	app, err := st.GetHost(ctx, "app-01")
+	if err != nil || app.State != domain.HostUnreachable || !app.IsImpact {
+		t.Fatalf("expected app-01 UNREACHABLE impact, got %+v err=%v", app, err)
+	}
+	bp, err := st.GetService(ctx, "web-01", "Revenue BP")
+	if err != nil || bp.State != domain.ServiceCritical || !bp.IsImpact {
+		t.Fatalf("expected Revenue BP CRITICAL impact, got %+v err=%v", bp, err)
+	}
+
+	// Verify command flow (acknowledge) and passive check flow through Receiver.
+	if err := aio.Broker.SendCommand(ctx, domain.ExternalCommand{
+		Kind: domain.CmdAcknowledge, ObjectType: domain.ObjectHost, HostName: "core-gw",
+		Author: "tester", Comment: "tracking outage",
+	}); err != nil {
+		t.Fatalf("SendCommand ack: %v", err)
+	}
+	if err := aio.Broker.SubmitPassive(ctx, rpc.PassiveCheckRequest{
+		HostName: "web-01", ServiceDesc: "HTTP", ExitCode: 1, Output: "WARNING - passive spike",
+		Author: "ci",
+	}); err != nil {
+		t.Fatalf("SubmitPassive: %v", err)
+	}
+
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		gw2, _ := st.GetHost(ctx, "core-gw")
+		httpSvc, _ := st.GetService(ctx, "web-01", "HTTP")
+		if gw2 != nil && gw2.Acknowledged && httpSvc != nil && httpSvc.State == domain.ServiceWarning {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	gw, _ = st.GetHost(ctx, "core-gw")
+	if !gw.Acknowledged {
+		t.Fatalf("expected core-gw acknowledged after command")
+	}
+	httpSvc, _ := st.GetService(ctx, "web-01", "HTTP")
+	if httpSvc.State != domain.ServiceWarning {
+		t.Fatalf("expected web-01/HTTP WARNING after passive check, got %s", httpSvc.State)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("AllInOne exited with error: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("AllInOne shutdown timed out")
+	}
+}
