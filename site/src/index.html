@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Shinken-Go — Distributed Monitoring in Go 1.26, React 19 &amp; PostgreSQL 16</title>
+    <meta
+      name="description"
+      content="Shinken-Go brings Shinken's proven 6-daemon HA monitoring architecture to a single Go 1.26 binary, React 19 NOC console, and PostgreSQL 16 — with documentation and downloadable AI agent skills."
+    />
+    <meta property="og:title" content="Shinken-Go — Distributed Monitoring" />
+    <meta
+      property="og:description"
+      content="Epoch-fenced 6-daemon HA monitoring, PostgreSQL 16 HOT split & partitioned perfdata, React 19 NOC Console, OIDC SSO, Helm v3, and downloadable AI skills."
+    />
+    <meta property="og:type" content="website" />
+    <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+    <link rel="stylesheet" href="./assets/style.css" />
+  </head>
+  <body>
+    <header class="navbar">
+      <div class="container nav-inner">
+        <a class="brand" href="./">
+          <img src="./assets/favicon.svg" alt="Shinken-Go logo" />
+          <span>Shinken-Go</span>
+        </a>
+        <nav class="nav-links" id="nav-links" aria-label="Primary">
+          <a class="nav-link active" href="./" data-i18n="nav_home">Overview</a>
+          <a class="nav-link" href="./docs.html" data-i18n="nav_docs">Documentation</a>
+          <a class="nav-link" href="./skills.html" data-i18n="nav_skills">AI Skills</a>
+          <a class="nav-link" href="https://github.com/cepalle/shinken-go" target="_blank" rel="noopener noreferrer" data-i18n="nav_github">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="lang-toggle" aria-label="Passer en français">FR</button>
+          <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme">☀</button>
+          <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle menu" aria-expanded="false">☰</button>
+        </div>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero">
+        <div class="container">
+          <div class="badge-row">
+            <span class="pill pill-emerald"><span class="dot"></span><span data-i18n="hero_eyebrow">Open-Source Distributed Monitoring · AGPL-3.0-or-later</span></span>
+            <span class="pill pill-cyan">Go 1.26</span>
+            <span class="pill">React 19</span>
+            <span class="pill">PostgreSQL 16</span>
+            <span class="pill">Helm v3</span>
+          </div>
+          <h1>
+            <span data-i18n="hero_title_1">Distributed monitoring, engineered for </span>
+            <span class="gradient-text" data-i18n="hero_title_2">speed, HA &amp; security</span>
+          </h1>
+          <p class="hero-sub" data-i18n="hero_sub">
+            Shinken-Go brings Shinken’s proven 6-daemon monitoring architecture to a single static Go 1.26 binary, a modern React 19 NOC Console, and high-scale PostgreSQL 16 storage — with seamless Nagios &amp; Shinken 2.x compatibility.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#quickstart" data-i18n="cta_start">Get Started</a>
+            <a class="btn btn-secondary" href="./docs.html" data-i18n="cta_docs">Read Docs</a>
+            <a class="btn btn-secondary" href="./skills.html" data-i18n="cta_skills">Download AI Skills</a>
+            <a class="btn btn-ghost" href="https://github.com/cepalle/shinken-go" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+          </div>
+        </div>
+      </section>
+
+      <section class="stats-section" aria-label="Repository metrics">
+        <div class="container">
+          <div class="stats-grid">
+            <div class="stat-card">
+              <div class="stat-value accent tabular">6</div>
+              <div class="stat-label" data-i18n="stat_daemons">HA Daemons</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value tabular">6</div>
+              <div class="stat-label" data-i18n="stat_packs">Built-In Packs</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value tabular">5</div>
+              <div class="stat-label" data-i18n="stat_skills">AI Agent Skills</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value accent tabular">6 / 6</div>
+              <div class="stat-label" data-i18n="stat_ci">CI Gates Green</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value tabular" id="gh-stars">—</div>
+              <div class="stat-label" data-i18n="stat_stars">GitHub Stars</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-value tabular" id="gh-forks">—</div>
+              <div class="stat-label" data-i18n="stat_forks">GitHub Forks</div>
+            </div>
+          </div>
+          <div class="repo-meta-bar">
+            <span><strong data-i18n="meta_license">License</strong>: <span id="gh-license">AGPL-3.0</span></span>
+            <span><strong data-i18n="meta_updated">Last push</strong>: <span id="gh-updated" class="tabular">2026-12-28</span></span>
+            <span><strong data-i18n="meta_issues">Open issues</strong>: <span id="gh-issues" class="tabular">—</span></span>
+            <span><strong data-i18n="meta_runtime">Stack</strong>: Go 1.26 · React 19 · PG 16 · OpenAPI 3.1</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="advantages">
+        <div class="container">
+          <div class="section-header">
+            <h2 data-i18n="adv_title">Key Advantages of Shinken-Go</h2>
+            <p data-i18n="adv_sub">Built on Shinken’s proven distributed model with modern performance, reliability, and operational clarity.</p>
+          </div>
+          <div class="grid-3">
+            <article class="card">
+              <div class="card-icon">GO</div>
+              <h3>Single Static Binary &amp; Native Speed</h3>
+              <p>Low memory footprint, instant startup, native Linux and Windows execution, zero runtime interpreter dependencies, and race-tested multi-core goroutine concurrency.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon cyan">HA</div>
+              <h3>Epoch-Fenced 6-Daemon HA</h3>
+              <p>PostgreSQL-backed leader and ingestor leases, 2-phase ordered failover draining, <code>BootID</code> restart detection, consistent-hash dispatch, and durable <code>NotificationOutbox</code>.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon">PG</div>
+              <h3>High-Scale PostgreSQL 16 Storage</h3>
+              <p>Physical HOT split between hot states and cold metadata, daily range-partitioned <code>perfdata_points</code>, hourly rollups, batched TTL pruning, and true keyset pagination.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon cyan">UI</div>
+              <h3>React 19 Console &amp; Live SSE</h3>
+              <p>Code-split virtualized NOC console, Canvas2D root-cause impact graph, live config editor with SHA-256 locking and 1-click rollback, and Active-Active <code>LISTEN/NOTIFY</code> SSE.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon">SEC</div>
+              <h3>Defense-in-Depth Security</h3>
+              <p><code>HttpOnly</code> cookie sessions with CSRF checks, viewer secret redaction across REST/SSE/Livestatus, PKCE/JWKS OIDC SSO, mTLS with per-role RPC ACLs, and <code>netguard</code> IMDS protection.</p>
+            </article>
+            <article class="card">
+              <div class="card-icon cyan">CFG</div>
+              <h3>Drop-In Compatibility &amp; Auto-Migration</h3>
+              <p>Loads Shinken 2.x and Nagios 3/4 <code>.cfg</code> topologies directly, converts configs via CLI/REST/WebUI, and idempotently imports historical state, logs, and perfdata.</p>
+            </article>
+          </div>
+
+          <div class="bench-grid" aria-label="Verified Go benchmarks">
+            <div class="bench-item">
+              <div class="metric mono tabular">0 B/op</div>
+              <div class="name">Impact Graph Steady State</div>
+              <div class="detail">10k objects · 0.82 ms/op · 0 allocs</div>
+            </div>
+            <div class="bench-item">
+              <div class="metric mono tabular">961 ns/op</div>
+              <div class="name">AST Trigger Evaluation</div>
+              <div class="detail">Regex + metric · 0 B/op · 0 allocs</div>
+            </div>
+            <div class="bench-item">
+              <div class="metric mono tabular">319 ns/op</div>
+              <div class="name">Sharded Rate Limiter</div>
+              <div class="detail">64-way high-cardinality IPv6 /64</div>
+            </div>
+            <div class="bench-item">
+              <div class="metric mono tabular">25.6 ms</div>
+              <div class="name">Consistent-Hash Dispatch</div>
+              <div class="detail">10k services across 8 schedulers</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="architecture">
+        <div class="container">
+          <div class="section-header">
+            <h2 data-i18n="arch_title">6-Daemon High-Availability Architecture</h2>
+            <p data-i18n="arch_sub">Run all 6 real daemons in all-in-one mode or scale horizontally as an epoch-fenced 12-container / Kubernetes HA cluster.</p>
+          </div>
+          <div class="diagram-card">
+            <svg viewBox="0 0 980 390" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Shinken-Go 6-daemon HA architecture diagram">
+              <defs>
+                <marker id="arr-g" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                  <path d="M0,0 L8,4 L0,8 Z" fill="var(--svg-line)" />
+                </marker>
+                <marker id="arr-b" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+                  <path d="M0,0 L8,4 L0,8 Z" fill="var(--svg-line-alt)" />
+                </marker>
+              </defs>
+
+              <!-- Connections -->
+              <path d="M180 78 H255" stroke="var(--svg-line)" stroke-width="2" marker-end="url(#arr-g)" />
+              <path d="M105 112 V146" stroke="var(--svg-line-alt)" stroke-width="1.8" stroke-dasharray="5,4" />
+              <path d="M335 112 V146" stroke="var(--svg-line-alt)" stroke-width="1.8" stroke-dasharray="5,4" />
+
+              <path d="M415 78 H500" stroke="var(--svg-line)" stroke-width="2" marker-end="url(#arr-g)" />
+              <path d="M415 178 H500" stroke="var(--svg-line-alt)" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#arr-b)" />
+
+              <path d="M335 212 V258 H400" stroke="var(--svg-line)" stroke-width="1.8" marker-end="url(#arr-g)" />
+              <path d="M580 112 V258" stroke="var(--svg-line)" stroke-width="1.8" marker-end="url(#arr-g)" />
+              <path d="M660 78 H745" stroke="var(--svg-line)" stroke-width="2" marker-end="url(#arr-g)" />
+              <path d="M660 178 H745" stroke="var(--svg-line-alt)" stroke-width="1.8" marker-end="url(#arr-b)" />
+
+              <path d="M835 112 V255" stroke="var(--svg-line-alt)" stroke-width="1.8" marker-end="url(#arr-b)" />
+              <path d="M835 212 V255" stroke="var(--svg-line-alt)" stroke-width="1.8" marker-end="url(#arr-b)" />
+
+              <path d="M190 302 H255" stroke="var(--svg-line)" stroke-width="1.8" marker-end="url(#arr-g)" />
+              <path d="M335 258 V212" stroke="var(--svg-line-alt)" stroke-width="1.6" stroke-dasharray="4,4" />
+              <path d="M500 302 H415" stroke="var(--svg-line)" stroke-width="1.8" marker-end="url(#arr-g)" />
+              <path d="M660 302 H745" stroke="var(--svg-line-alt)" stroke-width="1.8" marker-end="url(#arr-b)" />
+
+              <!-- Arbiter Primary & Spare -->
+              <rect x="25" y="42" width="155" height="70" rx="10" fill="var(--svg-node)" stroke="var(--svg-line)" stroke-width="1.8" />
+              <text x="102" y="70" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Arbiter Primary</text>
+              <text x="102" y="90" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">PG Lease · Config CRUD</text>
+
+              <rect x="25" y="146" width="155" height="66" rx="10" fill="var(--svg-node)" stroke="var(--svg-node-stroke)" stroke-width="1.4" stroke-dasharray="5,4" />
+              <text x="102" y="174" text-anchor="middle" fill="var(--svg-text)" font-size="12.5" font-weight="650">Arbiter Spare</text>
+              <text x="102" y="193" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">Monotonic Epoch Failover</text>
+
+              <!-- Scheduler Primary & Spare -->
+              <rect x="255" y="42" width="160" height="70" rx="10" fill="var(--svg-node)" stroke="var(--svg-line)" stroke-width="1.8" />
+              <text x="335" y="70" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Scheduler Primary</text>
+              <text x="335" y="90" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">FSM · bp_rule · Impact Graph</text>
+
+              <rect x="255" y="146" width="160" height="66" rx="10" fill="var(--svg-node)" stroke="var(--svg-node-stroke)" stroke-width="1.4" stroke-dasharray="5,4" />
+              <text x="335" y="174" text-anchor="middle" fill="var(--svg-text)" font-size="12.5" font-weight="650">Scheduler Spare</text>
+              <text x="335" y="193" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">2-Phase Drain · BootID</text>
+
+              <!-- Broker-1 & Broker-2 -->
+              <rect x="500" y="42" width="160" height="70" rx="10" fill="var(--svg-node)" stroke="var(--svg-line)" stroke-width="1.8" />
+              <text x="580" y="70" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Broker-1 (Ingestor)</text>
+              <text x="580" y="90" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">API · SSE · Livestatus :6557</text>
+
+              <rect x="500" y="146" width="160" height="66" rx="10" fill="var(--svg-node)" stroke="var(--svg-line-alt)" stroke-width="1.6" />
+              <text x="580" y="174" text-anchor="middle" fill="var(--svg-text)" font-size="12.5" font-weight="700">Broker-2 (Peer)</text>
+              <text x="580" y="193" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">Active-Active LISTEN/NOTIFY</text>
+
+              <!-- UI & Clients -->
+              <rect x="745" y="42" width="190" height="70" rx="10" fill="var(--svg-node)" stroke="var(--svg-line-alt)" stroke-width="1.8" />
+              <text x="840" y="70" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">React 19 NOC Console</text>
+              <text x="840" y="90" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">OpenAPI 3.1 · SSE · OIDC SSO</text>
+
+              <rect x="745" y="146" width="190" height="66" rx="10" fill="var(--svg-node)" stroke="var(--svg-node-stroke)" stroke-width="1.4" />
+              <text x="840" y="174" text-anchor="middle" fill="var(--svg-text)" font-size="12.5" font-weight="650">External Tools &amp; Metrics</text>
+              <text x="840" y="193" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">Prometheus · Livestatus · API</text>
+
+              <!-- Bottom Row: Workers & PostgreSQL -->
+              <rect x="25" y="258" width="165" height="84" rx="10" fill="var(--svg-node)" stroke="var(--svg-node-stroke)" stroke-width="1.6" />
+              <text x="107" y="288" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Receiver</text>
+              <text x="107" y="308" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">Passive HTTP · NSCA v3 :5667</text>
+              <text x="107" y="325" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">26 nagios.cmd Orders</text>
+
+              <rect x="255" y="258" width="160" height="84" rx="10" fill="var(--svg-node)" stroke="var(--svg-node-stroke)" stroke-width="1.6" />
+              <text x="335" y="288" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">Pollers &amp; Reactionner</text>
+              <text x="335" y="308" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">Pure-Go Checks + mTLS ACL</text>
+              <text x="335" y="325" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">SMTP · Webhooks · Handlers</text>
+
+              <rect x="500" y="258" width="160" height="84" rx="10" fill="var(--svg-pg)" stroke="var(--svg-pg-stroke)" stroke-width="2" />
+              <text x="580" y="288" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="750">PostgreSQL 16</text>
+              <text x="580" y="308" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">HOT Split · Daily Partitions</text>
+              <text x="580" y="325" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">Leases · Outbox · Tickets</text>
+
+              <rect x="745" y="258" width="190" height="84" rx="10" fill="var(--svg-node)" stroke="var(--svg-node-stroke)" stroke-width="1.6" />
+              <text x="840" y="288" text-anchor="middle" fill="var(--svg-text)" font-size="13" font-weight="700">BrokerModules</text>
+              <text x="840" y="308" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">audit-log · json-file</text>
+              <text x="840" y="325" text-anchor="middle" fill="var(--svg-sub)" font-size="10.5">Pluggable Consumer Pipeline</text>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="quickstart">
+        <div class="container">
+          <div class="section-header">
+            <h2 data-i18n="qs_title">Quickstart in Minutes</h2>
+            <p data-i18n="qs_sub">Choose Docker Compose, full 12-container HA cluster, Kubernetes Helm v3, or local CLI.</p>
+          </div>
+          <div data-tabs>
+            <div class="tabs" role="tablist">
+              <button type="button" class="tab-btn active" data-tab="compose" role="tab" aria-selected="true">Docker Compose</button>
+              <button type="button" class="tab-btn" data-tab="cluster" role="tab" aria-selected="false">12-Container HA Cluster</button>
+              <button type="button" class="tab-btn" data-tab="helm" role="tab" aria-selected="false">Kubernetes Helm v3</button>
+              <button type="button" class="tab-btn" data-tab="cli" role="tab" aria-selected="false">Local CLI</button>
+            </div>
+            <div class="tab-panel active" data-panel="compose" role="tabpanel">
+              <div class="code-wrap">
+                <pre><code>git clone https://github.com/cepalle/shinken-go.git
+cd shinken-go
+docker compose up -d --build
+# Web Console: http://localhost:8085  (dev login: admin / shinken-admin)
+# API / Metrics: http://localhost:8090/healthz · /readyz · /metrics</code></pre>
+              </div>
+            </div>
+            <div class="tab-panel" data-panel="cluster" role="tabpanel">
+              <div class="code-wrap">
+                <pre><code>docker compose --profile cluster up -d --build \
+  postgres arbiter arbiter-spare scheduler-1 scheduler-spare \
+  poller-1 poller-2 reactionner-1 receiver-1 broker-1 broker-2 web-cluster
+# Broker-1 API: http://127.0.0.1:8091/readyz · Broker-2 API: http://127.0.0.1:8092/readyz
+# Cluster WebUI: http://127.0.0.1:8086</code></pre>
+              </div>
+            </div>
+            <div class="tab-panel" data-panel="helm" role="tabpanel">
+              <div class="code-wrap">
+                <pre><code>helm lint --strict deploy/helm/shinken-go
+helm install shinken deploy/helm/shinken-go \
+  --namespace monitoring --create-namespace \
+  --set security.strictSecrets=true \
+  --set security.existingSecret=shinken-prod-secrets</code></pre>
+              </div>
+            </div>
+            <div class="tab-panel" data-panel="cli" role="tabpanel">
+              <div class="code-wrap">
+                <pre><code>go run ./cmd/shinken check-config --config-dir ./configs/demo
+go run ./cmd/shinken migrate-config --from ./internal/config/testdata/legacy-shinken --to ./migrated-out
+go run ./cmd/shinken all-in-one --config-dir ./configs/demo --api-addr :8090 --livestatus-addr :6557</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="packs">
+        <div class="container">
+          <div class="section-header">
+            <h2 data-i18n="packs_title">Embedded Monitoring Packs</h2>
+            <p data-i18n="packs_sub">Six collision-free packs ready to install via CLI, REST API, or Web Console — extensible with --packs-dir.</p>
+          </div>
+          <div class="pack-grid">
+            <article class="pack-card"><div class="pack-head"><strong>linux</strong><span class="pill">OS</span></div><p>ICMP reachability, SSH TCP probe, NRPE CPU/memory/disk checks, port 22 discovery.</p></article>
+            <article class="pack-card"><div class="pack-head"><strong>http</strong><span class="pill">Web</span></div><p>HTTP/HTTPS latency probes, TLS cert expiry, declarative high-latency trigger, port 80/443 discovery.</p></article>
+            <article class="pack-card"><div class="pack-head"><strong>postgresql</strong><span class="pill">Database</span></div><p>TCP port 5432 probe, connection pool &amp; replication lag checks, PostgreSQL discovery.</p></article>
+            <article class="pack-card"><div class="pack-head"><strong>redis</strong><span class="pill">Cache</span></div><p>TCP latency probe, memory &amp; client utilization checks, port 6379 discovery.</p></article>
+            <article class="pack-card"><div class="pack-head"><strong>kubernetes</strong><span class="pill">Cloud</span></div><p><code>/healthz</code>, <code>/readyz</code>, <code>/livez</code> HTTPS probes, API TLS expiry, port 6443 discovery.</p></article>
+            <article class="pack-card"><div class="pack-head"><strong>snmp-network</strong><span class="pill">Network</span></div><p>Pure-Go <code>builtin://check_snmp</code> (SNMPv2c) uptime/interface/CPU checks, ICMP, port 161 discovery.</p></article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="container">
+          <div class="cta-banner">
+            <div>
+              <h2 data-i18n="skills_cta_title">Automate Operations with Downloadable AI Skills</h2>
+              <p data-i18n="skills_cta_sub">
+                Download the complete Antigravity agent plugin bundle (.zip / .tar.gz) or individual skills for configuration, customization, zero-loss migration, HA operations, and hardened deployment.
+              </p>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px">
+              <a class="btn btn-primary" href="./skills.html" data-i18n="skills_cta_btn">Browse &amp; Download Skills</a>
+              <a class="btn btn-secondary" href="./downloads/shinken-go-agent-plugin.zip" download>Plugin .zip</a>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span>© 2026 cepalle · Shinken-Go · Licensed under GNU AGPL v3.0 or later</span>
+        <div class="footer-links">
+          <a href="./docs.html">Documentation</a>
+          <a href="./skills.html">AI Skills</a>
+          <a href="./downloads/raw/openapi.yaml" download>OpenAPI 3.1</a>
+          <a href="https://github.com/cepalle/shinken-go" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./assets/app.js" defer></script>
+  </body>
+</html>

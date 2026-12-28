@@ -1,6 +1,7 @@
 # Shinken-Go
 
 [![CI](https://github.com/cepalle/shinken-go/actions/workflows/ci.yml/badge.svg)](https://github.com/cepalle/shinken-go/actions/workflows/ci.yml)
+[![Docs & Skills](https://img.shields.io/badge/Docs_%26_Skills-GitHub_Pages-10b981?logo=githubpages&logoColor=white)](https://cepalle.github.io/shinken-go/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](./LICENSE)
 [![Go 1.26](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
@@ -301,5 +302,6 @@ internal/
   store/                 Store interfaces, memory store, PostgreSQL 16 + migrations (0001..0006, HOT split, partitioned perfdata, keyset) + hourly rollups + TTL + EventBus
   api/                   REST API (OpenAPI 3.1 in api/openapi.yaml), JWT/RBAC, stdlib OIDC SSO (PKCE/JWKS), Config Editor/Rollback, Legacy Migrate API, Packs, Contact Downtimes, Retention, SSE, Livestatus, Metrics
 api/                     OpenAPI 3.1 specification (api/openapi.yaml)
+site/                    GitHub Pages presentation, searchable docs & downloadable AI skills generator (zero-dep Node builder)
 web/                     React 19 + TypeScript + Tailwind v4 NOC Console (incl. Config File Editor, Legacy Auto-Converter, Packs, Operations) + Vitest + Playwright E2E
 ```

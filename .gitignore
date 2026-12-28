@@ -16,6 +16,9 @@ web/coverage/
 web/test-results/
 web/playwright-report/
 
+# GitHub Pages build output
+site/dist/
+
 # Local environment / secrets
 .env
 .env.*

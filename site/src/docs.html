@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Documentation — Shinken-Go</title>
+    <meta
+      name="description"
+      content="Complete documentation for Shinken-Go: deployment, 6-daemon HA fencing, PostgreSQL 16 storage, zero-loss migration, pure-Go probes, security, REST API, CLI & env vars."
+    />
+    <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+    <link rel="stylesheet" href="./assets/style.css" />
+  </head>
+  <body>
+    <header class="navbar">
+      <div class="container nav-inner">
+        <a class="brand" href="./">
+          <img src="./assets/favicon.svg" alt="Shinken-Go logo" />
+          <span>Shinken-Go</span>
+        </a>
+        <nav class="nav-links" id="nav-links" aria-label="Primary">
+          <a class="nav-link" href="./" data-i18n="nav_home">Overview</a>
+          <a class="nav-link active" href="./docs.html" data-i18n="nav_docs">Documentation</a>
+          <a class="nav-link" href="./skills.html" data-i18n="nav_skills">AI Skills</a>
+          <a class="nav-link" href="https://github.com/cepalle/shinken-go" target="_blank" rel="noopener noreferrer" data-i18n="nav_github">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <button type="button" class="icon-btn" id="lang-toggle" aria-label="Passer en français">FR</button>
+          <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme">☀</button>
+          <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Toggle menu" aria-expanded="false">☰</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="page-hero">
+        <h1 data-i18n="docs_page_title">Documentation</h1>
+        <p data-i18n="docs_page_sub">
+          Deployment guides, 6-daemon HA fencing internals, PostgreSQL 16 scaling, migration workflows, security hardening, and full API/CLI reference.
+        </p>
+      </section>
+
+      <div class="docs-layout">
+        <aside class="docs-sidebar" aria-label="Documentation sections">
+          <label for="docs-search" class="sr-only">Search documentation</label>
+          <input
+            type="search"
+            id="docs-search"
+            class="search-input"
+            placeholder="Search docs (e.g. mTLS, Helm, keyset)…"
+            data-i18n-placeholder="docs_search_placeholder"
+          />
+          <div class="sidebar-group-title">Guide</div>
+          <a class="sidebar-link active" href="#getting-started">1. Getting Started &amp; Deployment</a>
+          <a class="sidebar-link" href="#ha-architecture">2. 6-Daemon HA &amp; Fencing</a>
+          <a class="sidebar-link" href="#postgresql">3. PostgreSQL 16 &amp; Scale</a>
+          <a class="sidebar-link" href="#config-migration">4. Config &amp; Zero-Loss Migration</a>
+          <a class="sidebar-link" href="#probes-packs">5. Probes, Triggers &amp; Packs</a>
+          <a class="sidebar-link" href="#security-protocols">6. Security, OIDC &amp; Protocols</a>
+          <a class="sidebar-link" href="#api-cli-env">7. API, CLI &amp; Env Reference</a>
+          <div class="sidebar-group-title">Downloads</div>
+          <a class="sidebar-link" href="./downloads/raw/openapi.yaml" download>OpenAPI 3.1 (openapi.yaml)</a>
+          <a class="sidebar-link" href="./skills.html">AI Agent Skills (.zip/.tar.gz)</a>
+        </aside>
+
+        <div class="docs-content">
+          <p id="docs-empty" class="callout" style="display:none" data-i18n="no_search_match">No documentation section matches your filter.</p>
+
+          <section class="doc-section" id="getting-started" data-keywords="docker compose kubernetes helm install quickstart cli all-in-one cluster secrets recreate pdb networkpolicy">
+            <h2>1. Getting Started &amp; Deployment</h2>
+            <p>Shinken-Go runs identically as a single <code>all-in-one</code> binary (all 6 real daemons wired over loopback RPC) or as a horizontally scalable distributed HA cluster on Docker Compose or Kubernetes.</p>
+
+            <h3>Docker Compose (All-in-One)</h3>
+            <div class="code-wrap">
+              <pre><code>docker compose up -d --build
+# WebUI: http://localhost:8085 (admin / shinken-admin)
+# API:   http://localhost:8090/healthz · /readyz · /metrics
+# TCP Livestatus: localhost:6557 · NSCA v3: localhost:5667</code></pre>
+            </div>
+
+            <h3>12-Container Distributed HA Cluster</h3>
+            <div class="code-wrap">
+              <pre><code>docker compose --profile cluster up -d --build \
+  postgres arbiter arbiter-spare scheduler-1 scheduler-spare \
+  poller-1 poller-2 reactionner-1 receiver-1 broker-1 broker-2 web-cluster</code></pre>
+            </div>
+
+            <h3>Kubernetes (Helm v3 Chart)</h3>
+            <p>The chart at <code>deploy/helm/shinken-go</code> ships production defaults:</p>
+            <ul>
+              <li><strong>Single-leader safety</strong>: <code>arbiter</code> and <code>scheduler</code> Deployments use <code>strategy: Recreate</code> with <code>replicas &lt;= 1</code> validation.</li>
+              <li><strong>Secret validation</strong>: <code>security.strictSecrets=true</code> rejects placeholders and <code>jwtSecret &lt; 32</code> bytes at render time.</li>
+              <li><strong>Safe upgrades</strong>: <code>satellites.cfg</code> is mounted cleanly from ConfigMap so PVC upgrades pick up newly scaled Poller/Broker/Reactionner/Receiver StatefulSet replicas.</li>
+              <li><strong>Hardening</strong>: PodDisruptionBudgets across Broker, Poller, Reactionner, and Receiver; unprivileged read-only Nginx (UID 101); granular NetworkPolicies including <code>brokerDiscoveryEgress</code> and configurable <code>oidcPorts</code>.</li>
+            </ul>
+            <div class="code-wrap">
+              <pre><code>helm lint --strict deploy/helm/shinken-go
+helm install shinken deploy/helm/shinken-go \
+  --namespace monitoring --create-namespace \
+  --set security.strictSecrets=true \
+  --set security.existingSecret=shinken-prod-secrets \
+  --set security.trustedProxies="10.0.0.0/8"</code></pre>
+            </div>
+          </section>
+
+          <section class="doc-section" id="ha-architecture" data-keywords="ha high availability arbiter scheduler broker poller reactionner receiver lease epoch fencing drain bootid outbox brokermodule">
+            <h2>2. 6-Daemon HA Architecture &amp; Epoch Fencing</h2>
+            <p>Every distributed transition is protected by PostgreSQL-backed monotonic fencing epochs verified end-to-end inside SQL transactions.</p>
+            <ul>
+              <li><strong>Arbiter Leader Election</strong>: acquires and renews <code>ha_leases</code> in PostgreSQL using server-side <code>NOW()</code>; <code>leaderEpoch</code> is read strictly from PostgreSQL (never fabricated locally). Leases are re-verified before both Phase 1 and Phase 2 config pushes.</li>
+              <li><strong>2-Phase Ordered Failover Drain</strong>: Phase 1 sends <code>Active: false, Drain: true</code> to demoted Schedulers so check/action scheduling halts immediately while <code>GET /rpc/broks</code> continues serving buffered broks to Brokers. Phase 2 clears <code>draining</code>, increments <code>SchedulerEpoch</code>, and promotes the replacement.</li>
+              <li><strong>Scheduler <code>BootID</code> &amp; Incremental Hydration</strong>: each Scheduler generates a unique random <code>BootID</code> returned in <code>/rpc/ping</code> so rapid restarts trigger an epoch bump cleanly. When an already-active Scheduler survives a peer failover, it hydrates <em>only</em> newly acquired hosts without overwriting live in-memory state.</li>
+              <li><strong>Broker Single-Ingestor Fencing</strong>: Brokers hold per-Scheduler ingest leases and pass <code>(ingestLeaseKey, leaseEpoch)</code> directly into <code>ApplyBroksBatchFenced</code>, verified via <code>ha_leases FOR SHARE</code> inside the same PostgreSQL transaction. Individual fallback writes always carry the fenced epoch and sequence number.</li>
+              <li><strong>Consistent-Hash Dispatch</strong>: <code>CompiledConfig.BuildDispatchPlan</code> routes hosts and services deterministically with 128 virtual nodes (FNV-1a + Murmur3 fmix64), minimizing rebalance churn.</li>
+              <li><strong>Durable <code>NotificationOutbox</code> &amp; <code>BrokerModule</code></strong>: Scheduler recovers pending alert deliveries for its active hosts via <code>LoadPendingOutboxForHosts</code> (powered by <code>SHINKEN_DATABASE_URL</code>); Broker supports pluggable modules including built-in <code>audit-log</code> and <code>json-file</code>.</li>
+            </ul>
+            <div class="callout">All 6 HA failover scenarios are covered by real PostgreSQL 16 chaos tests in <code>internal/daemon/cluster/ha_chaos_stageb_test.go</code>.</div>
+          </section>
+
+          <section class="doc-section" id="postgresql" data-keywords="postgresql pg16 hot split host_metadata service_metadata partition perfdata_points rollup backfillrollups ttl keyset pg_trgm migrations">
+            <h2>3. PostgreSQL 16 Storage &amp; High-Scale Tuning</h2>
+            <p>Schema migrations <code>0001</code> through <code>0006</code> run under a PostgreSQL session advisory lock with SHA-256 checksums, bounded <code>lock_timeout</code>, and safe connection cleanup.</p>
+            <ul>
+              <li><strong>Physical HOT Split (<code>0006_wave45_hardening.sql</code>)</strong>: hot runtime columns remain in compact <code>host_states</code> / <code>service_states</code> tables (<code>fillfactor = 80</code>), while cold config metadata (<code>alias</code>, <code>address</code>, <code>groups</code>, <code>parents</code>, <code>check_command</code>, <code>custom_vars</code>, icons/notes) lives in <code>host_metadata</code> / <code>service_metadata</code>. Hot check ticks skip cold columns and JSONB entirely.</li>
+              <li><strong>Daily Partitioned Perfdata</strong>: <code>perfdata_points</code> is range-partitioned by day (<code>PARTITION BY RANGE (time)</code>) created automatically at startup and maintained with <code>SHARE ROW EXCLUSIVE</code> default-partition locking. Expired days drop in O(1) via <code>DROP TABLE</code>.</li>
+              <li><strong>Hourly Rollups &amp; <code>BackfillRollups</code></strong>: <code>RunRetentionMaintenance</code> maintains a durable watermark with a 1-hour lookback for late points, while historical imports pass <code>BackfillRollups: true</code> so data older than the raw window is aggregated into <code>perfdata_hourly</code> before pruning. Queries spanning &gt;24h union closed hourly buckets with the live open hour so charts have zero trailing gap.</li>
+              <li><strong>Batched TTL Pruning</strong>: high-volume tables (<code>perfdata_default</code>, <code>perfdata_hourly</code>, <code>state_history</code>, <code>notifications</code>, <code>audit_log</code>, <code>oidc_states</code>, <code>sse_tickets</code>, <code>notification_outbox</code>, <code>perfdata_metric_catalog</code>) prune in 10,000-row batches.</li>
+              <li><strong>True Keyset Pagination &amp; Trigram Search</strong>: <code>ListHostsKeyset</code>, <code>ListServicesKeyset</code>, <code>ListStateHistoryKeyset</code>, <code>ListNotificationsKeyset</code>, and <code>ListAuditKeyset</code> use composite B-tree indexes (plus conditional <code>pg_trgm</code> GIN search indexes) and scoped <code>ListImpactSubgraph</code> traversal.</li>
+            </ul>
+          </section>
+
+          <section class="doc-section" id="config-migration" data-keywords="config cfg migration nagios shinken 2.x migrate-config import-legacy-data retention.dat nagios.log perfdata sha256 rollback duplicate_foreach bp_rule">
+            <h2>4. Configuration &amp; Zero-Loss Legacy Migration</h2>
+            <p>Shinken-Go supports existing <strong>Shinken 2.x</strong> and <strong>Nagios 3/4</strong> topologies via direct drop-in loading and automated migration.</p>
+
+            <h3>Direct Compatibility</h3>
+            <ul>
+              <li><code>shinken.cfg</code> / <code>nagios.cfg</code>, <code>cfg_file</code>, <code>cfg_dir</code>, <code>resource_file</code>, <code>$USERn$</code>, <code>interval_length</code>, multi-line <code>\</code> continuations.</li>
+              <li>Multi-template inheritance (<code>register 0</code>, <code>use a,b</code>), additive <code>+</code> lists, <code>null</code> tombstones, <code>_CUSTOM_VARS</code>, wildcards <code>*</code> / <code>!exclude</code>.</li>
+              <li>Shinken 2.x host-template service attachment, <code>duplicate_foreach</code> macro expansion, <code>bp_rule!...</code> extraction, holiday date exceptions, and <code>hostextinfo</code>/<code>serviceextinfo</code>.</li>
+            </ul>
+
+            <h3>Automated Conversion &amp; State Import</h3>
+            <div class="code-wrap">
+              <pre><code># 1. Validate a legacy directory directly
+shinken check-config --config-dir /path/to/legacy-config
+
+# 2. Preview &amp; convert to canonical Shinken-Go .cfg files
+shinken migrate-config --from /path/to/legacy-config --dry-run
+shinken migrate-config --from /path/to/legacy-config --to /path/to/shinken-go-config --convert-plugins=true
+
+# 3. Idempotent zero-loss import of state, logs &amp; historical perfdata into PostgreSQL 16
+shinken import-legacy-data \
+  --database-url "${SHINKEN_DATABASE_URL}" \
+  --retention-file /var/lib/shinken/retention.dat \
+  --log-files /var/log/shinken/nagios.log,/var/log/shinken/archives \
+  --perfdata-files /var/lib/shinken/perfdata \
+  --run-rollups=true</code></pre>
+            </div>
+            <p>In the Web Console, the live Config Editor validates staged edits in an isolated <code>os.OpenRoot</code> sandbox, enforces optimistic concurrency via <code>expected_sha256</code> / <code>If-Match</code>, stores full diffs in <code>config_revisions</code>, and offers 1-click rollback. Need step-by-step automation? Download the <a href="./skills.html"><code>shinken-migrate-legacy</code> skill</a>.</p>
+          </section>
+
+          <section class="doc-section" id="probes-packs" data-keywords="plugins probes builtin http tcp dns tls icmp snmp nrpe dummy self sim triggers modulations bp_rule packs discovery">
+            <h2>5. Pure-Go Probes, Safe Triggers, Modulations &amp; Packs</h2>
+            <div class="docs-table-wrap">
+              <table class="docs-table">
+                <thead>
+                  <tr><th>Category</th><th>Built-In Capabilities</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Active Checks</td><td><code>check_http</code>, <code>check_tcp</code>, <code>check_dns</code>, <code>check_tls</code>, <code>check_icmp</code>/<code>check_ping</code>, <code>check_snmp</code> (SNMPv2c UDP/BER), <code>check_nrpe</code> (NRPE v2 TCP/TLS), <code>check_dummy</code>, <code>check_self</code>, <code>check_sim</code></td></tr>
+                  <tr><td>Notifications &amp; Handlers</td><td><code>builtin://notify_smtp</code>, <code>builtin://notify_webhook</code>, <code>builtin://notify_log</code>, <code>builtin://remediate_log</code>, <code>builtin://remediate_webhook</code>, plus path-confined external scripts</td></tr>
+                  <tr><td>Modulations (all 4)</td><td><code>checkmodulation</code>, <code>resultmodulation</code>, <code>businessimpactmodulation</code>, <code>macromodulation</code></td></tr>
+                  <tr><td>Safe AST Triggers</td><td><code>state</code>, <code>exit_code</code>, <code>output</code>, <code>metric("name")</code>, <code>contains</code>, <code>startswith</code>, <code>matches</code> → <code>set_exit_code</code>, <code>set_output</code>, <code>add_metric</code>, <code>set_business_impact</code></td></tr>
+                  <tr><td>Business Process &amp; Graph</td><td><code>bp_rule</code> (<code>&amp;</code>, <code>|</code>, <code>!</code>, <code>N of:</code>, globs), root-cause reachability, <code>EffectiveBusinessImpact</code> escalation, <code>SuppressImpactAlerts</code></td></tr>
+                  <tr><td>Monitoring Packs</td><td><code>linux</code>, <code>http</code>, <code>postgresql</code>, <code>redis</code>, <code>kubernetes</code>, <code>snmp-network</code> — add custom overlays with <code>--packs-dir</code> / <code>SHINKEN_PACKS_DIR</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="code-wrap">
+              <pre><code>shinken packs list
+shinken packs install postgresql --config-dir ./configs/demo
+shinken discover --targets 10.0.0.0/24 --ports 22,80,443,5432 --config-dir ./configs/demo</code></pre>
+            </div>
+          </section>
+
+          <section class="doc-section" id="security-protocols" data-keywords="security rbac jwt cookie csrf oidc sso pkce jwks mtls tls acl netguard ssrf imds livestatus nsca sse">
+            <h2>6. Security, RBAC, OIDC SSO &amp; Protocols</h2>
+            <ul>
+              <li><strong>Session Auth &amp; CSRF</strong>: <code>HttpOnly</code> + <code>SameSite=Lax</code> cookies (or <code>SameSite=None; Secure</code> for OIDC <code>form_post</code>), strict Origin/Referer CSRF verification honoring <code>X-Forwarded-Host</code> from <code>trustedProxies</code>, bcrypt 8–72B validation with constant-time dummy compare, and logout token revocation checked on every SSE heartbeat.</li>
+              <li><strong>RBAC &amp; Secret Redaction</strong>: <code>admin</code> / <code>operator</code> / <code>viewer</code>. Audit history (<code>GET /api/v1/history?type=audit</code>) and discovery scans/runs require <code>admin</code>. <code>viewer</code> callers receive redacted <code>check_command</code>, <code>event_handler</code>, and sensitive <code>custom_vars</code> across REST, SSE, and HTTP Livestatus.</li>
+              <li><strong>OIDC / OAuth2 SSO</strong>: zero-dependency Discovery + PKCE S256 + JWKS (RS256/ES256, <code>singleflight</code> cooldown refresh) + immutable <code>(issuer, subject)</code> binding + <code>oidc_states</code> in PostgreSQL + configurable <code>SHINKEN_OIDC_ALLOWED_CIDRS</code> for internal IdPs.</li>
+              <li><strong>Inter-Daemon mTLS &amp; Role ACLs</strong>: pure mTLS authentication via <code>r.TLS.VerifiedChains</code>, hot-reloaded client CA verification (<code>VerifyConnection</code>), HTTP/2 <code>h2</code> preserved, and per-route <code>RoleAuthMiddleware</code> across all 6 daemons.</li>
+              <li><strong>SSRF &amp; Execution Isolation</strong>: <code>netguard.SafeDialer</code> blocks link-local/cloud IMDS (AWS IPv4/IPv6, Alibaba) and IPv6 transition prefixes; plugins run with scrubbed environments inside POSIX process groups / Windows Job Objects (<code>CREATE_SUSPENDED</code>); file access is confined with Go <code>os.OpenRoot</code>.</li>
+              <li><strong>Multi-Broker HA SSE</strong>: PostgreSQL <code>LISTEN/NOTIFY</code> fanout, instance-prefixed <code>&lt;instanceID&gt;:&lt;seq&gt;</code> replay IDs triggering deterministic <code>resync</code> on cross-pod failover, and DB-backed single-use SSE tickets (<code>sse_tickets</code>).</li>
+              <li><strong>Native Monitoring Protocols</strong>: TCP Livestatus (<code>:6557</code>, fail-closed on non-loopback without CIDRs/mTLS) and binary NSCA v3 (<code>:5667</code>, optional TLS, CRC32 + O(1) replay window).</li>
+            </ul>
+          </section>
+
+          <section class="doc-section" id="api-cli-env" data-keywords="api openapi cli commands environment variables env flags trusted proxies metrics token oidc cidrs">
+            <h2>7. REST API, CLI Commands &amp; Environment Variables</h2>
+            <p>Shinken-Go exposes a fully documented <strong>OpenAPI 3.1</strong> specification validated continuously in CI. <a class="btn btn-secondary btn-sm" href="./downloads/raw/openapi.yaml" download="openapi.yaml" style="margin-left:6px">Download openapi.yaml</a></p>
+
+            <h3>CLI Subcommands</h3>
+            <div class="code-wrap">
+              <pre><code>shinken all-in-one | arbiter | scheduler | poller | reactionner | receiver | broker
+shinken check-config --config-dir &lt;dir&gt;        # prints timeperiods= and 64-char SHA-256
+shinken migrate-config --from &lt;old&gt; --to &lt;new&gt;
+shinken import-legacy-data --database-url &lt;dsn&gt; --retention-file &lt;file&gt;
+shinken discover --targets &lt;cidr&gt; --ports &lt;list&gt;
+shinken packs list | install &lt;name&gt;
+shinken migrate | version</code></pre>
+            </div>
+
+            <h3>Key Environment Variables</h3>
+            <div class="docs-table-wrap">
+              <table class="docs-table">
+                <thead>
+                  <tr><th>Area</th><th>Variables</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Core &amp; DB</td><td><code>SHINKEN_DATABASE_URL</code>, <code>SHINKEN_CONFIG_DIR</code>, <code>SHINKEN_PACKS_DIR</code>, <code>SHINKEN_RPC_TOKEN</code>, <code>SHINKEN_RPC_ROLE_TOKENS</code>, <code>SHINKEN_JWT_SECRET</code> (&ge;32 bytes), <code>SHINKEN_ADMIN_USER</code>, <code>SHINKEN_ADMIN_PASSWORD</code></td></tr>
+                  <tr><td>HA &amp; Modules</td><td><code>SHINKEN_SPARE</code>, <code>SHINKEN_PEER_ARBITER</code>, <code>SHINKEN_ARBITER_URLS</code>, <code>SHINKEN_BROKER_MODULES</code>, <code>SHINKEN_HEARTBEAT_LEASE_TTL</code>, <code>SHINKEN_LEASE_TTL</code>, <code>SHINKEN_INGEST_LEASE_TTL</code></td></tr>
+                  <tr><td>Security &amp; Proxy</td><td><code>SHINKEN_TRUSTED_PROXIES</code>, <code>SHINKEN_ALLOW_INSECURE_COOKIES</code>, <code>SHINKEN_METRICS_TOKEN</code>, <code>SHINKEN_PROTECT_METRICS</code>, <code>SHINKEN_DISCOVERY_ALLOWED_CIDRS</code>, <code>SHINKEN_LIVESTATUS_ALLOWED_CIDRS</code>, <code>SHINKEN_ALLOW_LOOPBACK_PROBES</code></td></tr>
+                  <tr><td>TLS / mTLS</td><td><code>SHINKEN_RPC_TLS_CERT</code>, <code>SHINKEN_RPC_TLS_KEY</code>, <code>SHINKEN_RPC_TLS_CA</code>, <code>SHINKEN_API_TLS_CERT</code>, <code>SHINKEN_API_TLS_KEY</code>, <code>SHINKEN_NSCA_TLS_CERT</code>, <code>SHINKEN_NSCA_TLS_KEY</code>, <code>SHINKEN_NSCA_TLS_CA</code></td></tr>
+                  <tr><td>OIDC / SSO</td><td><code>SHINKEN_OIDC_ISSUER_URL</code>, <code>SHINKEN_OIDC_CLIENT_ID</code>, <code>SHINKEN_OIDC_CLIENT_SECRET</code>, <code>SHINKEN_OIDC_REDIRECT_URL</code>, <code>SHINKEN_OIDC_ALLOWED_CIDRS</code>, <code>SHINKEN_OIDC_ADMIN_GROUPS</code>, <code>SHINKEN_OIDC_OPERATOR_GROUPS</code></td></tr>
+                  <tr><td>Notifications &amp; Retention</td><td><code>SHINKEN_SMTP_HOST</code>, <code>SHINKEN_SMTP_PORT</code>, <code>SHINKEN_SMTP_USER</code>, <code>SHINKEN_SMTP_PASSWORD</code>, <code>SHINKEN_SMTP_FROM</code>, <code>SHINKEN_RETENTION_PERFDATA_DAYS</code>, <code>SHINKEN_RETENTION_ROLLUP_DAYS</code>, <code>SHINKEN_RETENTION_HISTORY_DAYS</code>, <code>SHINKEN_RETENTION_AUDIT_DAYS</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span>© 2026 cepalle · Shinken-Go · Licensed under GNU AGPL v3.0 or later</span>
+        <div class="footer-links">
+          <a href="./">Overview</a>
+          <a href="./skills.html">AI Skills</a>
+          <a href="./downloads/raw/openapi.yaml" download>OpenAPI 3.1</a>
+          <a href="https://github.com/cepalle/shinken-go" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="./assets/app.js" defer></script>
+  </body>
+</html>

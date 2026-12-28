@@ -126,6 +126,9 @@ jobs:
         run: npm run build
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
+      - name: Build & verify GitHub Pages site
+        working-directory: .
+        run: node site/scripts/build.mjs
 
   helm:
     runs-on: ubuntu-latest
