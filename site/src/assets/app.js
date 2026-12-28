@@ -59,6 +59,9 @@ const I18N = {
     meta_issues: 'Open issues',
     meta_runtime: 'Stack',
     no_search_match: 'No documentation section matches your filter.',
+    toc_sections: 'Sections',
+    pan_hint: 'Swipe horizontally to explore the diagram →',
+    back_to_top: 'Back to top',
   },
   fr: {
     nav_home: 'Présentation',
@@ -114,6 +117,9 @@ const I18N = {
     meta_issues: 'Issues ouvertes',
     meta_runtime: 'Stack',
     no_search_match: 'Aucune section ne correspond à cette recherche.',
+    toc_sections: 'Sommaire',
+    pan_hint: 'Glissez horizontalement pour parcourir le schéma →',
+    back_to_top: 'Haut de page',
   },
 };
 
@@ -169,6 +175,12 @@ function applyLang(lang) {
     const k = el.getAttribute('data-i18n-placeholder');
     if (k && I18N[normalized][k]) {
       el.setAttribute('placeholder', I18N[normalized][k]);
+    }
+  }
+  for (const el of document.querySelectorAll('[data-i18n-aria-label]')) {
+    const k = el.getAttribute('data-i18n-aria-label');
+    if (k && I18N[normalized][k]) {
+      el.setAttribute('aria-label', I18N[normalized][k]);
     }
   }
   const langBtn = document.getElementById('lang-toggle');
@@ -440,9 +452,47 @@ async function initGitHubStats() {
 function initDocsSearch() {
   const input = document.getElementById('docs-search');
   if (!input) return;
+  const sidebar = document.getElementById('docs-sidebar') || document.querySelector('.docs-sidebar');
+  const tocToggle = document.getElementById('docs-toc-toggle');
+  const tocLabel = document.getElementById('docs-toc-label');
   const sections = Array.from(document.querySelectorAll('.doc-section'));
   const links = Array.from(document.querySelectorAll('.sidebar-link'));
   const emptyMsg = document.getElementById('docs-empty');
+
+  const setTocOpen = (open) => {
+    if (!sidebar || !tocToggle) return;
+    sidebar.classList.toggle('toc-open', open);
+    tocToggle.setAttribute('aria-expanded', String(open));
+  };
+
+  tocToggle?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isOpen = sidebar?.classList.contains('toc-open') ?? false;
+    setTocOpen(!isOpen);
+  });
+
+  links.forEach((link) => {
+    link.addEventListener('click', () => {
+      if (window.matchMedia('(max-width: 1024px)').matches) {
+        setTocOpen(false);
+      }
+      if (tocLabel && link.getAttribute('href')?.startsWith('#')) {
+        tocLabel.textContent = link.textContent.trim();
+      }
+    });
+  });
+
+  document.addEventListener('click', (e) => {
+    if (sidebar?.classList.contains('toc-open') && !sidebar.contains(e.target)) {
+      setTocOpen(false);
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && sidebar?.classList.contains('toc-open')) {
+      setTocOpen(false);
+    }
+  });
 
   const filterDocs = () => {
     const q = input.value.trim().toLowerCase();
@@ -464,6 +514,20 @@ function initDocsSearch() {
     if (emptyMsg) {
       emptyMsg.style.display = visible === 0 ? 'block' : 'none';
     }
+    if (window.matchMedia('(max-width: 1024px)').matches) {
+      if (q) {
+        setTocOpen(true);
+        if (tocLabel) {
+          tocLabel.textContent = `${visible} / ${sections.length}`;
+        }
+      } else {
+        setTocOpen(false);
+        if (tocLabel) {
+          const active = links.find((l) => l.classList.contains('active'));
+          tocLabel.textContent = active ? active.textContent.trim() : t('toc_sections');
+        }
+      }
+    }
   };
 
   input.addEventListener('input', filterDocs);
@@ -474,9 +538,15 @@ function initDocsSearch() {
       (entries) => {
         for (const entry of entries) {
           if (entry.isIntersecting && entry.target.id) {
+            let activeLink = null;
             links.forEach((l) => {
-              l.classList.toggle('active', l.getAttribute('href') === `#${entry.target.id}`);
+              const isMatch = l.getAttribute('href') === `#${entry.target.id}`;
+              l.classList.toggle('active', isMatch);
+              if (isMatch) activeLink = l;
             });
+            if (activeLink && tocLabel && !input.value.trim()) {
+              tocLabel.textContent = activeLink.textContent.trim();
+            }
           }
         }
       },
@@ -484,6 +554,19 @@ function initDocsSearch() {
     );
     sections.forEach((s) => observer.observe(s));
   }
+}
+
+function initBackToTop() {
+  const btn = document.getElementById('back-to-top');
+  if (!btn) return;
+  const update = () => {
+    btn.classList.toggle('visible', window.scrollY > 420);
+  };
+  window.addEventListener('scroll', update, { passive: true });
+  btn.addEventListener('click', () => {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+  update();
 }
 
 function openPreviewModal(title, docs) {
@@ -673,9 +756,23 @@ function init() {
 
   const menuBtn = document.getElementById('mobile-menu-btn');
   const navLinks = document.getElementById('nav-links');
-  menuBtn?.addEventListener('click', () => {
+  const closeNav = () => {
+    navLinks?.classList.remove('open');
+    menuBtn?.setAttribute('aria-expanded', 'false');
+  };
+  menuBtn?.addEventListener('click', (e) => {
+    e.stopPropagation();
     const open = navLinks?.classList.toggle('open') ?? false;
     menuBtn.setAttribute('aria-expanded', String(open));
+  });
+  navLinks?.querySelectorAll('a').forEach((a) => a.addEventListener('click', closeNav));
+  document.addEventListener('click', (e) => {
+    if (navLinks?.classList.contains('open') && !navLinks.contains(e.target) && !menuBtn?.contains(e.target)) {
+      closeNav();
+    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeNav();
   });
 
   initCopyButtons();
@@ -683,6 +780,7 @@ function init() {
   initModal();
   initGitHubStats();
   initDocsSearch();
+  initBackToTop();
   initSkillsHub();
 }
 

@@ -41,26 +41,40 @@
       </section>
 
       <div class="docs-layout">
-        <aside class="docs-sidebar" aria-label="Documentation sections">
-          <label for="docs-search" class="sr-only">Search documentation</label>
-          <input
-            type="search"
-            id="docs-search"
-            class="search-input"
-            placeholder="Search docs (e.g. mTLS, Helm, keyset)…"
-            data-i18n-placeholder="docs_search_placeholder"
-          />
-          <div class="sidebar-group-title">Guide</div>
-          <a class="sidebar-link active" href="#getting-started">1. Getting Started &amp; Deployment</a>
-          <a class="sidebar-link" href="#ha-architecture">2. 6-Daemon HA &amp; Fencing</a>
-          <a class="sidebar-link" href="#postgresql">3. PostgreSQL 16 &amp; Scale</a>
-          <a class="sidebar-link" href="#config-migration">4. Config &amp; Zero-Loss Migration</a>
-          <a class="sidebar-link" href="#probes-packs">5. Probes, Triggers &amp; Packs</a>
-          <a class="sidebar-link" href="#security-protocols">6. Security, OIDC &amp; Protocols</a>
-          <a class="sidebar-link" href="#api-cli-env">7. API, CLI &amp; Env Reference</a>
-          <div class="sidebar-group-title">Downloads</div>
-          <a class="sidebar-link" href="./downloads/raw/openapi.yaml" download>OpenAPI 3.1 (openapi.yaml)</a>
-          <a class="sidebar-link" href="./skills.html">AI Agent Skills (.zip/.tar.gz)</a>
+        <aside class="docs-sidebar" id="docs-sidebar" aria-label="Documentation sections">
+          <div class="docs-sidebar-controls">
+            <label for="docs-search" class="sr-only">Search documentation</label>
+            <input
+              type="search"
+              id="docs-search"
+              class="search-input"
+              placeholder="Search docs (e.g. mTLS, Helm, keyset)…"
+              data-i18n-placeholder="docs_search_placeholder"
+            />
+            <button
+              type="button"
+              class="toc-toggle-btn"
+              id="docs-toc-toggle"
+              aria-expanded="false"
+              aria-controls="docs-nav-drawer"
+            >
+              <span id="docs-toc-label" data-i18n="toc_sections">Sections</span>
+              <span class="toc-chevron" aria-hidden="true">▾</span>
+            </button>
+          </div>
+          <div class="docs-nav-drawer" id="docs-nav-drawer">
+            <div class="sidebar-group-title">Guide</div>
+            <a class="sidebar-link active" href="#getting-started">1. Getting Started &amp; Deployment</a>
+            <a class="sidebar-link" href="#ha-architecture">2. 6-Daemon HA &amp; Fencing</a>
+            <a class="sidebar-link" href="#postgresql">3. PostgreSQL 16 &amp; Scale</a>
+            <a class="sidebar-link" href="#config-migration">4. Config &amp; Zero-Loss Migration</a>
+            <a class="sidebar-link" href="#probes-packs">5. Probes, Triggers &amp; Packs</a>
+            <a class="sidebar-link" href="#security-protocols">6. Security, OIDC &amp; Protocols</a>
+            <a class="sidebar-link" href="#api-cli-env">7. API, CLI &amp; Env Reference</a>
+            <div class="sidebar-group-title">Downloads</div>
+            <a class="sidebar-link" href="./downloads/raw/openapi.yaml" download>OpenAPI 3.1 (openapi.yaml)</a>
+            <a class="sidebar-link" href="./skills.html">AI Agent Skills (.zip/.tar.gz)</a>
+          </div>
         </aside>
 
         <div class="docs-content">
@@ -199,7 +213,10 @@ shinken discover --targets 10.0.0.0/24 --ports 22,80,443,5432 --config-dir ./con
 
           <section class="doc-section" id="api-cli-env" data-keywords="api openapi cli commands environment variables env flags trusted proxies metrics token oidc cidrs">
             <h2>7. REST API, CLI Commands &amp; Environment Variables</h2>
-            <p>Shinken-Go exposes a fully documented <strong>OpenAPI 3.1</strong> specification validated continuously in CI. <a class="btn btn-secondary btn-sm" href="./downloads/raw/openapi.yaml" download="openapi.yaml" style="margin-left:6px">Download openapi.yaml</a></p>
+            <p>Shinken-Go exposes a fully documented <strong>OpenAPI 3.1</strong> specification validated continuously in CI.</p>
+            <div class="doc-actions">
+              <a class="btn btn-secondary btn-sm" href="./downloads/raw/openapi.yaml" download="openapi.yaml">Download openapi.yaml</a>
+            </div>
 
             <h3>CLI Subcommands</h3>
             <div class="code-wrap">
@@ -244,6 +261,8 @@ shinken migrate | version</code></pre>
         </div>
       </div>
     </footer>
+
+    <button type="button" class="back-to-top" id="back-to-top" aria-label="Back to top" data-i18n-aria-label="back_to_top">↑</button>
 
     <script src="./assets/app.js" defer></script>
   </body>

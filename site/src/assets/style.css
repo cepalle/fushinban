@@ -625,13 +625,107 @@ pre,
   border-color: #34d399;
 }
 
-/* Inline code */
+/* Inline code & safe wrapping */
 :not(pre) > code {
   padding: 1px 6px;
   border-radius: 5px;
   background: var(--accent-soft);
   color: var(--accent-bright);
   font-size: 0.86em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.doc-section p,
+.doc-section li,
+.checksum-line,
+.file-chip,
+.card p,
+.skill-desc {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 12px 0 6px;
+}
+
+.mobile-pan-hint {
+  display: none;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  text-align: center;
+  margin-bottom: 10px;
+}
+
+.docs-sidebar-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.toc-toggle-btn {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  min-height: 44px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 0.86rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  max-width: 175px;
+  flex-shrink: 0;
+}
+
+.toc-toggle-btn #docs-toc-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.toc-chevron {
+  transition: transform 0.16s ease;
+  font-size: 0.8rem;
+  flex-shrink: 0;
+}
+
+.docs-sidebar.toc-open .toc-chevron {
+  transform: rotate(180deg);
+}
+
+.back-to-top {
+  position: fixed;
+  right: 16px;
+  bottom: 18px;
+  z-index: 35;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-size: 1.15rem;
+  font-weight: 700;
+  box-shadow: var(--shadow-sm);
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(8px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+
+.back-to-top.visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
 }
 
 /* Callout / CTA Banner */
@@ -1098,10 +1192,47 @@ table.docs-table tr:last-child td {
   }
   .docs-layout {
     grid-template-columns: 1fr;
+    gap: 18px;
   }
   .docs-sidebar {
-    position: static;
+    position: sticky;
+    top: 66px;
+    z-index: 30;
     max-height: none;
+    overflow: visible;
+    padding: 10px 12px;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    box-shadow: var(--shadow-sm);
+  }
+  .docs-sidebar-controls {
+    flex-direction: row;
+    align-items: center;
+  }
+  .docs-sidebar .search-input {
+    margin-bottom: 0;
+    flex: 1;
+    min-width: 0;
+  }
+  .toc-toggle-btn {
+    display: inline-flex;
+  }
+  .docs-nav-drawer {
+    display: none;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    max-height: 58vh;
+    overflow-y: auto;
+  }
+  .docs-sidebar.toc-open .docs-nav-drawer {
+    display: block;
+  }
+  .doc-section {
+    scroll-margin-top: 140px;
+  }
+  .mobile-pan-hint {
+    display: block;
   }
 }
 
@@ -1117,9 +1248,15 @@ table.docs-table tr:last-child td {
     padding: 12px 20px 16px;
     background: var(--bg-elevated);
     border-bottom: 1px solid var(--border);
+    box-shadow: var(--shadow);
   }
   .nav-links.open {
     display: flex;
+  }
+  .nav-link {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
   }
   .mobile-menu-btn {
     display: inline-flex;
@@ -1139,5 +1276,129 @@ table.docs-table tr:last-child td {
   }
   .doc-section {
     padding: 20px;
+  }
+}
+
+@media (max-width: 640px) {
+  .container {
+    padding: 0 16px;
+  }
+  .nav-inner {
+    height: 58px;
+    gap: 8px;
+  }
+  .nav-links {
+    top: 58px;
+    padding: 10px 16px 14px;
+  }
+  .docs-sidebar {
+    top: 58px;
+  }
+  .docs-sidebar .search-input {
+    font-size: 16px;
+    min-height: 44px;
+  }
+  .sidebar-link {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
+  .tab-btn {
+    min-height: 44px;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+  }
+  .tabs::-webkit-scrollbar {
+    display: none;
+  }
+  .code-wrap pre {
+    padding: 40px 12px 14px 12px;
+    font-size: 0.78rem;
+  }
+  .copy-btn {
+    top: 8px;
+    right: 8px;
+    min-height: 28px;
+  }
+  .docs-table-wrap {
+    border: 0;
+    overflow: visible;
+  }
+  table.docs-table thead {
+    display: none;
+  }
+  table.docs-table,
+  table.docs-table tbody,
+  table.docs-table tr,
+  table.docs-table td {
+    display: block;
+    width: 100%;
+  }
+  table.docs-table tr {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    margin-bottom: 10px;
+    padding: 10px 12px;
+  }
+  table.docs-table td {
+    border: 0;
+    padding: 2px 0;
+  }
+  table.docs-table td:first-child {
+    color: var(--text);
+    font-weight: 700;
+    font-size: 0.85rem;
+    margin-bottom: 4px;
+  }
+  .page-hero {
+    padding: 28px 0 20px;
+    margin-bottom: 18px;
+  }
+  .doc-section {
+    padding: 16px;
+    margin-bottom: 16px;
+    scroll-margin-top: 132px;
+  }
+  .doc-section h2 {
+    font-size: 1.25rem;
+  }
+  .bundle-hero {
+    padding: 20px 16px;
+  }
+  .bundle-downloads,
+  .skill-actions {
+    width: 100%;
+  }
+  .bundle-downloads .btn,
+  .skill-actions .btn {
+    flex: 1 1 auto;
+    min-height: 44px;
+  }
+  .modal-backdrop {
+    padding: 10px;
+  }
+  .modal-dialog {
+    max-height: 92dvh;
+  }
+  .modal-body {
+    padding: 16px;
+  }
+  .diagram-card {
+    padding: 14px;
+  }
+  .diagram-card svg {
+    min-width: 720px;
+  }
+  .doc-actions .btn {
+    width: 100%;
+    min-height: 44px;
   }
 }
