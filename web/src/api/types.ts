@@ -100,6 +100,12 @@ export interface HostStatus {
   event_handler?: string;
   event_handler_enabled?: boolean;
   active_modulations?: string[];
+  notes?: string;
+  notes_url?: string;
+  action_url?: string;
+  icon_image?: string;
+  icon_image_alt?: string;
+  coords_2d?: string;
   scheduler_name?: string;
   custom_vars?: Record<string, string>;
   updated_at: string;
@@ -144,6 +150,12 @@ export interface ServiceStatus {
   event_handler?: string;
   event_handler_enabled?: boolean;
   active_modulations?: string[];
+  notes?: string;
+  notes_url?: string;
+  action_url?: string;
+  icon_image?: string;
+  icon_image_alt?: string;
+  coords_2d?: string;
   scheduler_name?: string;
   custom_vars?: Record<string, string>;
   updated_at: string;
@@ -321,12 +333,131 @@ export interface AuditEntry {
   occurred_at: string;
 }
 
+export interface ValidationIssue {
+  severity?: string;
+  object?: string;
+  file?: string;
+  line?: number;
+  message: string;
+}
+
 export interface ValidationResult {
   valid: boolean;
-  errors?: Array<{ severity: string; object: string; file?: string; line?: number; message: string }>;
-  warnings?: Array<{ severity: string; object: string; file?: string; line?: number; message: string }>;
+  errors?: ValidationIssue[];
+  warnings?: ValidationIssue[];
   counts?: Record<string, number>;
   hash?: string;
+}
+
+export interface OIDCConfigResponse {
+  enabled: boolean;
+  provider_name: string;
+  login_url: string;
+}
+
+export interface ContactDowntime {
+  id: string;
+  contact_name: string;
+  author: string;
+  comment: string;
+  start_time: string;
+  end_time: string;
+  active: boolean;
+  cancelled: boolean;
+  created_at: string;
+}
+
+export interface ScheduleContactDowntimeRequest {
+  contact_name: string;
+  comment: string;
+  start_time: string;
+  end_time: string;
+}
+
+export interface RawCommandResponse {
+  ok: boolean;
+  parsed_kind: string;
+}
+
+export interface ConfigFileEntry {
+  path: string;
+  content?: string;
+  sha256: string;
+  size: number;
+  updated_at: string;
+}
+
+export interface ConfigFilesResponse {
+  files: ConfigFileEntry[];
+}
+
+export interface SaveConfigFileRequest {
+  path: string;
+  content: string;
+  message: string;
+}
+
+export interface SaveConfigFileResponse {
+  ok: boolean;
+  path: string;
+  sha256: string;
+  config_hash?: string;
+  message?: string;
+}
+
+export interface ConfigRevision {
+  id: number;
+  path: string;
+  content: string;
+  previous_content: string;
+  author: string;
+  message: string;
+  sha256: string;
+  created_at: string;
+}
+
+export interface RollbackRevisionResponse {
+  ok: boolean;
+  path: string;
+  config_hash?: string;
+  message?: string;
+}
+
+export interface PackManifest {
+  name: string;
+  version: string;
+  description: string;
+  category: string;
+  tags?: string[];
+  files?: Record<string, string>;
+  installed: boolean;
+}
+
+export interface InstallPackResponse {
+  ok: boolean;
+  pack: string;
+  path: string;
+  config_hash?: string;
+  message?: string;
+}
+
+export interface RetentionStats {
+  perfdata_rows: number;
+  hourly_rollup_rows: number;
+  history_rows: number;
+  notification_rows: number;
+  audit_rows: number;
+  pruned_last_run: number;
+  rolled_up_last_run: number;
+  last_run_at?: string;
+}
+
+export interface RetentionPruneRequest {
+  perfdata_days?: number;
+  hourly_rollup_days?: number;
+  history_days?: number;
+  notification_days?: number;
+  audit_days?: number;
 }
 
 export interface LivestatusResult {
@@ -384,8 +515,30 @@ export interface ConfigContact {
   service_notification_commands?: string[];
   host_notifications_enabled?: boolean;
   service_notifications_enabled?: boolean;
+  notification_ways?: string[];
   contact_groups?: string[];
   custom_vars?: Record<string, string>;
+}
+
+export interface NotificationWay {
+  name: string;
+  alias?: string;
+  host_notification_period?: string;
+  service_notification_period?: string;
+  host_notification_options?: string[];
+  service_notification_options?: string[];
+  host_notification_commands?: string[];
+  service_notification_commands?: string[];
+  min_business_impact: number;
+}
+
+export interface ConfigTrigger {
+  name: string;
+  condition: string;
+  action: string;
+  target?: string;
+  value: string;
+  enabled: boolean;
 }
 
 export interface ConfigHost {
@@ -413,6 +566,13 @@ export interface ConfigHost {
   result_modulations?: string[];
   business_impact_modulations?: string[];
   macro_modulations?: string[];
+  triggers?: string[];
+  notes?: string;
+  notes_url?: string;
+  action_url?: string;
+  icon_image?: string;
+  icon_image_alt?: string;
+  coords_2d?: string;
   custom_vars?: Record<string, string>;
 }
 
@@ -441,6 +601,13 @@ export interface ConfigService {
   result_modulations?: string[];
   business_impact_modulations?: string[];
   macro_modulations?: string[];
+  triggers?: string[];
+  notes?: string;
+  notes_url?: string;
+  action_url?: string;
+  icon_image?: string;
+  icon_image_alt?: string;
+  coords_2d?: string;
   custom_vars?: Record<string, string>;
 }
 
@@ -536,6 +703,8 @@ export interface ConfigObjectsResponse {
   business_impact_modulations?: BusinessImpactModulation[];
   macro_modulations?: MacroModulation[];
   discovery_rules?: DiscoveryRule[];
+  notification_ways?: NotificationWay[];
+  triggers?: ConfigTrigger[];
 }
 
 export function hostStateName(state: number): string {

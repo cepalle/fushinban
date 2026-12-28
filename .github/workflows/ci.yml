@@ -36,10 +36,11 @@ jobs:
         uses: golangci/golangci-lint-action@v10
         with:
           version: v2.16.0
-      - name: Validate configs
+      - name: Validate configs & packs
         run: |
           go run ./cmd/shinken check-config --config-dir ./configs/demo
           go run ./cmd/shinken check-config --config-dir ./configs/cluster
+          go run ./cmd/shinken packs list
       - name: Run tests with race detector
         env:
           SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
@@ -62,11 +63,48 @@ jobs:
       - run: npm test -- --run
       - run: npm run build
 
-  docker:
+  helm:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build backend image
-        run: docker build -t shinken-go:ci -f Dockerfile .
-      - name: Build frontend image
-        run: docker build -t shinken-go-web:ci -f Dockerfile.web .
+      - uses: azure/setup-helm@v4
+      - name: Lint & render Helm chart
+        run: |
+          helm lint --strict deploy/helm/shinken-go
+          helm template shinken-ci deploy/helm/shinken-go > /tmp/rendered.yaml
+          test -s /tmp/rendered.yaml
+
+  e2e-playwright:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Start full stack (PostgreSQL + Shinken-Go + Nginx WebUI)
+        run: |
+          docker compose up -d --build postgres shinken web
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8090/readyz >/dev/null 2>&1 && curl -fsS http://127.0.0.1:8085/ >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8090/readyz
+          # Wait briefly for initial checks to populate state and perfdata
+          sleep 6
+      - name: Install Playwright & run E2E suite
+        working-directory: web
+        env:
+          PLAYWRIGHT_BASE_URL: http://127.0.0.1:8085
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+      - name: Tear down stack
+        if: always()
+        run: |
+          docker compose logs --tail=60 shinken || true
+          docker compose down -v

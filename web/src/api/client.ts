@@ -5,23 +5,38 @@ import type {
   AuditEntry,
   AuthUser,
   Comment,
+  ConfigFileEntry,
+  ConfigFilesResponse,
   ConfigObjectsResponse,
+  ConfigRevision,
+  ContactDowntime,
   CreateUserRequest,
   DiscoveryRun,
   DiscoveryScanRequest,
   Downtime,
   HostStatus,
   ImpactGraphData,
+  InstallPackResponse,
   LivestatusResult,
   NotificationLogEntry,
   ObjectType,
+  OIDCConfigResponse,
   OverviewStats,
+  PackManifest,
   PerfdataPoint,
   ProblemSummary,
+  RawCommandResponse,
+  RetentionPruneRequest,
+  RetentionStats,
+  RollbackRevisionResponse,
+  SaveConfigFileRequest,
+  SaveConfigFileResponse,
+  ScheduleContactDowntimeRequest,
   ServiceStatus,
   StateHistoryEntry,
   TopologySnapshot,
   UpdateUserRequest,
+  ValidationIssue,
   ValidationResult,
 } from './types';
 
@@ -30,14 +45,20 @@ const USER_KEY = 'shinken_user';
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  errors?: ValidationIssue[];
+  constructor(status: number, message: string, errors?: ValidationIssue[]) {
     super(message);
     this.status = status;
+    this.errors = errors;
   }
 }
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
+}
+
+export function setStoredToken(token: string): void {
+  localStorage.setItem(TOKEN_KEY, token);
 }
 
 export function getStoredUser(): AuthUser | null {
@@ -70,19 +91,28 @@ export async function apiRequest<T>(path: string, init: RequestInit = {}): Promi
     headers.set('Content-Type', 'application/json');
   }
   const resp = await fetch(path, { ...init, headers });
-  if (resp.status === 401 && !path.includes('/auth/login')) {
+  if (resp.status === 401 && !path.includes('/auth/login') && !path.includes('/auth/oidc/config')) {
     clearAuth();
     window.dispatchEvent(new Event('shinken:unauthorized'));
   }
   if (!resp.ok) {
     let detail = resp.statusText;
+    let errors: ValidationIssue[] | undefined;
     try {
-      const body = (await resp.json()) as { detail?: string; error?: string; message?: string };
+      const body = (await resp.json()) as {
+        detail?: string;
+        error?: string;
+        message?: string;
+        errors?: ValidationIssue[];
+      };
       detail = body.detail || body.error || body.message || detail;
+      if (Array.isArray(body.errors)) {
+        errors = body.errors;
+      }
     } catch {
       // ignore parse failure
     }
-    throw new ApiError(resp.status, detail);
+    throw new ApiError(resp.status, detail, errors);
   }
   return (await resp.json()) as T;
 }
@@ -93,6 +123,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
+  oidcConfig: () => apiRequest<OIDCConfigResponse>('/api/v1/auth/oidc/config'),
   me: () => apiRequest<AuthUser>('/api/v1/auth/me'),
   listUsers: () => apiRequest<AuthUser[]>('/api/v1/users'),
   createUser: (payload: CreateUserRequest) =>
@@ -219,5 +250,56 @@ export const api = {
     apiRequest('/api/v1/passive', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  // v3: Contact Downtimes
+  listContactDowntimes: () => apiRequest<ContactDowntime[]>('/api/v1/contact-downtimes'),
+  scheduleContactDowntime: (payload: ScheduleContactDowntimeRequest) =>
+    apiRequest<{ ok: boolean }>('/api/v1/commands/contact-downtime', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelContactDowntime: (id: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/commands/contact-downtime/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  // v3: Raw Nagios/Shinken External Command Pipe
+  sendRawCommand: (command: string) =>
+    apiRequest<RawCommandResponse>('/api/v1/commands/raw', {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    }),
+  // v3: Config File Editor & Revision Rollback
+  listConfigFiles: () => apiRequest<ConfigFilesResponse>('/api/v1/config/files'),
+  getConfigFile: (path: string) =>
+    apiRequest<ConfigFileEntry>(`/api/v1/config/file?path=${encodeURIComponent(path)}`),
+  saveConfigFile: (payload: SaveConfigFileRequest) =>
+    apiRequest<SaveConfigFileResponse>('/api/v1/config/file', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteConfigFile: (path: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/config/file?path=${encodeURIComponent(path)}`, {
+      method: 'DELETE',
+    }),
+  listConfigRevisions: (path?: string) =>
+    apiRequest<ConfigRevision[]>(
+      `/api/v1/config/revisions${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+    ),
+  rollbackConfigRevision: (id: number) =>
+    apiRequest<RollbackRevisionResponse>(`/api/v1/config/revisions/${id}/rollback`, {
+      method: 'POST',
+    }),
+  // v3: Monitoring Packs
+  listPacks: () => apiRequest<PackManifest[]>('/api/v1/packs'),
+  installPack: (name: string) =>
+    apiRequest<InstallPackResponse>(`/api/v1/packs/${encodeURIComponent(name)}/install`, {
+      method: 'POST',
+    }),
+  // v3: PostgreSQL Retention & Maintenance
+  maintenanceStats: () => apiRequest<RetentionStats>('/api/v1/admin/maintenance/stats'),
+  runMaintenancePrune: (payload?: RetentionPruneRequest) =>
+    apiRequest<RetentionStats>('/api/v1/admin/maintenance/prune', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
     }),
 };

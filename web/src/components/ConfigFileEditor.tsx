@@ -1,0 +1,643 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import React, { useEffect, useMemo, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  FileCode2,
+  FilePlus2,
+  History,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
+import { ApiError, api } from '../api/client';
+import type { AuthUser, ConfigRevision, ValidationIssue } from '../api/types';
+
+interface DiffLine {
+  kind: 'same' | 'add' | 'del';
+  text: string;
+}
+
+function computeLineDiff(before: string, after: string): DiffLine[] {
+  const a = before ? before.replace(/\r\n/g, '\n').split('\n') : [];
+  const b = after ? after.replace(/\r\n/g, '\n').split('\n') : [];
+
+  if (a.length === 0 && b.length === 0) return [];
+  if (a.length === 0) return b.map((text) => ({ kind: 'add', text }));
+  if (b.length === 0) return a.map((text) => ({ kind: 'del', text }));
+
+  // Bound DP matrix size for huge files.
+  if (a.length * b.length > 250_000) {
+    return [
+      ...a.map((text) => ({ kind: 'del' as const, text })),
+      ...b.map((text) => ({ kind: 'add' as const, text })),
+    ];
+  }
+
+  const m = a.length;
+  const n = b.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
+  for (let i = m - 1; i >= 0; i--) {
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        dp[i][j] = dp[i + 1][j + 1] + 1;
+      } else {
+        dp[i][j] = Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+  }
+
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      out.push({ kind: 'same', text: a[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ kind: 'del', text: a[i] });
+      i++;
+    } else {
+      out.push({ kind: 'add', text: b[j] });
+      j++;
+    }
+  }
+  while (i < m) {
+    out.push({ kind: 'del', text: a[i++] });
+  }
+  while (j < n) {
+    out.push({ kind: 'add', text: b[j++] });
+  }
+  return out;
+}
+
+const newFileTemplate = `# Custom Shinken configuration
+define command {
+    command_name check_custom_dummy
+    command_line builtin://check_dummy 0 "OK - Custom check"
+}
+`;
+
+export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
+  const qc = useQueryClient();
+  const isAdmin = user.role === 'admin';
+
+  const {
+    data: filesResp,
+    isLoading: loadingFiles,
+    error: filesError,
+  } = useQuery({
+    queryKey: ['config-files'],
+    queryFn: api.listConfigFiles,
+    retry: false,
+  });
+
+  const files = useMemo(() => filesResp?.files ?? [], [filesResp]);
+
+  const [selectedPath, setSelectedPath] = useState<string>('');
+  const [creatingNew, setCreatingNew] = useState(false);
+  const [newFilePath, setNewFilePath] = useState('');
+  const [editorContent, setEditorContent] = useState('');
+  const [loadedSha, setLoadedSha] = useState('');
+  const [loadedUpdatedAt, setLoadedUpdatedAt] = useState('');
+  const [commitMessage, setCommitMessage] = useState('');
+  const [loadingFile, setLoadingFile] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [saveSuccess, setSaveSuccess] = useState('');
+  const [saveError, setSaveError] = useState('');
+  const [saveIssues, setSaveIssues] = useState<ValidationIssue[]>([]);
+
+  const [filterRevsBySelected, setFilterRevsBySelected] = useState(false);
+  const [expandedDiffId, setExpandedDiffId] = useState<number | null>(null);
+  const [rollingBackId, setRollingBackId] = useState<number | null>(null);
+  const [rollbackBanner, setRollbackBanner] = useState('');
+  const [rollbackError, setRollbackError] = useState('');
+
+  const revFilterPath = filterRevsBySelected && selectedPath && !creatingNew ? selectedPath : undefined;
+
+  const {
+    data: revisions = [],
+    isLoading: loadingRevisions,
+  } = useQuery({
+    queryKey: ['config-revisions', revFilterPath ?? '__all__'],
+    queryFn: () => api.listConfigRevisions(revFilterPath),
+    retry: false,
+  });
+
+  const loadFile = async (path: string) => {
+    setSelectedPath(path);
+    setCreatingNew(false);
+    setConfirmDelete(false);
+    setSaveError('');
+    setSaveIssues([]);
+    setLoadingFile(true);
+    try {
+      const entry = await api.getConfigFile(path);
+      setEditorContent(entry.content ?? '');
+      setLoadedSha(entry.sha256);
+      setLoadedUpdatedAt(entry.updated_at);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : `Failed to load ${path}`);
+    } finally {
+      setLoadingFile(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!creatingNew && !selectedPath && files.length > 0) {
+      void loadFile(files[0].path);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [files, creatingNew, selectedPath]);
+
+  const startNewFile = () => {
+    setCreatingNew(true);
+    setSelectedPath('');
+    setNewFilePath('');
+    setEditorContent(newFileTemplate);
+    setLoadedSha('');
+    setLoadedUpdatedAt('');
+    setCommitMessage('');
+    setConfirmDelete(false);
+    setSaveSuccess('');
+    setSaveError('');
+    setSaveIssues([]);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin) return;
+    const targetPath = (creatingNew ? newFilePath : selectedPath).trim();
+    if (!targetPath) {
+      setSaveError('File path is required (e.g. custom.cfg).');
+      return;
+    }
+    if (!targetPath.endsWith('.cfg')) {
+      setSaveError('Configuration file path must end with .cfg.');
+      return;
+    }
+
+    setSaving(true);
+    setSaveSuccess('');
+    setSaveError('');
+    setSaveIssues([]);
+    try {
+      const res = await api.saveConfigFile({
+        path: targetPath,
+        content: editorContent,
+        message: commitMessage.trim() || (creatingNew ? `Create ${targetPath}` : `Update ${targetPath}`),
+      });
+      setCreatingNew(false);
+      setSelectedPath(res.path || targetPath);
+      setLoadedSha(res.sha256);
+      setLoadedUpdatedAt(new Date().toISOString());
+      setCommitMessage('');
+      setSaveSuccess(
+        `Saved ${res.path || targetPath} & reloaded Arbiter · file SHA-256 ${res.sha256.slice(0, 12)}${
+          res.config_hash ? ` · config ${res.config_hash}` : ''
+        }${res.message ? ` · ${res.message}` : ''}`,
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['config-files'] }),
+        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
+        qc.invalidateQueries({ queryKey: ['config'] }),
+        qc.invalidateQueries({ queryKey: ['topology'] }),
+      ]);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setSaveError(err.message);
+        setSaveIssues(err.errors ?? []);
+      } else {
+        setSaveError(err instanceof Error ? err.message : 'Failed to save configuration file');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!isAdmin || !selectedPath || creatingNew) return;
+    setDeleting(true);
+    setSaveError('');
+    setSaveSuccess('');
+    try {
+      await api.deleteConfigFile(selectedPath);
+      const deletedPath = selectedPath;
+      setConfirmDelete(false);
+      setSelectedPath('');
+      setEditorContent('');
+      setLoadedSha('');
+      setLoadedUpdatedAt('');
+      setSaveSuccess(`Deleted ${deletedPath} and reloaded configuration.`);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['config-files'] }),
+        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
+        qc.invalidateQueries({ queryKey: ['config'] }),
+      ]);
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Failed to delete file');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleRollback = async (rev: ConfigRevision) => {
+    if (!isAdmin) return;
+    setRollingBackId(rev.id);
+    setRollbackBanner('');
+    setRollbackError('');
+    try {
+      const res = await api.rollbackConfigRevision(rev.id);
+      setRollbackBanner(
+        `Rolled back ${res.path} to revision #${rev.id}${
+          res.config_hash ? ` · config ${res.config_hash}` : ''
+        }${res.message ? ` · ${res.message}` : ''}`,
+      );
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['config-files'] }),
+        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
+        qc.invalidateQueries({ queryKey: ['config'] }),
+      ]);
+      if (selectedPath === rev.path) {
+        await loadFile(rev.path);
+      }
+    } catch (err) {
+      setRollbackError(err instanceof Error ? err.message : `Rollback failed for revision #${rev.id}`);
+    } finally {
+      setRollingBackId(null);
+    }
+  };
+
+  const activeTargetPath = creatingNew ? newFilePath : selectedPath;
+
+  return (
+    <section
+      aria-label="Config File Editor and Revisions"
+      className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 overflow-hidden"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 px-5 py-4">
+        <div className="flex items-center gap-2.5">
+          <FileCode2 className="h-4 w-4 text-sky-500" />
+          <div>
+            <h2 className="text-base font-semibold">Config File Editor &amp; Revisions</h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Edit live Arbiter .cfg files with atomic validation, hot reload, line-diff history, and 1-click rollback.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              void qc.invalidateQueries({ queryKey: ['config-files'] });
+              void qc.invalidateQueries({ queryKey: ['config-revisions'] });
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh Files
+          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={startNewFile}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
+            >
+              <FilePlus2 className="h-3.5 w-3.5" /> New .cfg File
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="grid lg:grid-cols-[260px_1fr] divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
+        {/* File List Sidebar */}
+        <aside className="p-4 space-y-2 bg-slate-50/50 dark:bg-slate-950/40">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+            Managed Files ({files.length})
+          </div>
+          {loadingFiles ? (
+            <div className="py-6 text-center text-xs text-slate-400">Loading .cfg files…</div>
+          ) : filesError ? (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+              {!isAdmin
+                ? 'Administrator access required to inspect or edit config files.'
+                : filesError instanceof Error
+                  ? filesError.message
+                  : 'Unable to load config files.'}
+            </div>
+          ) : files.length === 0 ? (
+            <div className="py-6 text-center text-xs text-slate-500">No editable .cfg files found.</div>
+          ) : (
+            <div className="space-y-1 max-h-[420px] overflow-y-auto pr-1">
+              {files.map((f) => {
+                const isSelected = !creatingNew && selectedPath === f.path;
+                return (
+                  <button
+                    key={f.path}
+                    type="button"
+                    onClick={() => void loadFile(f.path)}
+                    className={`w-full rounded-xl border px-3 py-2 text-left transition-colors ${
+                      isSelected
+                        ? 'border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                        : 'border-transparent hover:bg-slate-200/60 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    <div className="truncate font-mono text-xs font-semibold">{f.path}</div>
+                    <div className="mt-0.5 flex items-center justify-between font-mono text-[10px] text-slate-500 tabular-nums">
+                      <span>{f.size} B</span>
+                      <span>{f.sha256.slice(0, 8)}</span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </aside>
+
+        {/* File Editor Form */}
+        <form onSubmit={handleSave} className="p-5 space-y-4 min-w-0">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {creatingNew ? (
+              <div className="flex-1 min-w-[220px]">
+                <label htmlFor="new-cfg-path" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                  New .cfg File Path
+                </label>
+                <input
+                  id="new-cfg-path"
+                  value={newFilePath}
+                  onChange={(e) => setNewFilePath(e.target.value)}
+                  placeholder="custom-checks.cfg"
+                  required
+                  className="w-full max-w-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
+                />
+              </div>
+            ) : (
+              <div>
+                <div className="font-mono text-sm font-bold text-slate-900 dark:text-slate-100">
+                  {selectedPath || 'Select a .cfg file'}
+                </div>
+                {loadedSha && (
+                  <div className="font-mono text-[11px] text-slate-500">
+                    sha256={loadedSha.slice(0, 16)}
+                    {loadedUpdatedAt ? ` · updated ${new Date(loadedUpdatedAt).toLocaleString()}` : ''}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {isAdmin && selectedPath && !creatingNew && (
+              <div className="flex items-center gap-2">
+                {confirmDelete ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={deleting}
+                      onClick={() => void handleDelete()}
+                      className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      {deleting ? 'Deleting…' : 'Confirm Delete'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(false)}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDelete(true)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" /> Delete File
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          <textarea
+            aria-label="Config file content"
+            rows={14}
+            value={editorContent}
+            onChange={(e) => setEditorContent(e.target.value)}
+            readOnly={!isAdmin}
+            disabled={loadingFile || (!creatingNew && !selectedPath)}
+            placeholder={loadingFile ? 'Loading file content…' : 'Select a file on the left or click New .cfg File.'}
+            className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none disabled:opacity-60"
+          />
+
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="flex-1 min-w-[220px]">
+              <label htmlFor="cfg-commit-message" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                Commit Message
+              </label>
+              <input
+                id="cfg-commit-message"
+                value={commitMessage}
+                onChange={(e) => setCommitMessage(e.target.value)}
+                disabled={!isAdmin || (!creatingNew && !selectedPath)}
+                placeholder="Describe this configuration change…"
+                className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs focus:border-sky-500 focus:outline-none disabled:opacity-60"
+              />
+            </div>
+
+            {isAdmin ? (
+              <button
+                type="submit"
+                disabled={saving || loadingFile || !activeTargetPath.trim()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" />
+                {saving ? 'Validating & Reloading…' : 'Save & Hot Reload'}
+              </button>
+            ) : (
+              <span className="text-xs text-slate-500">Admin role required to save changes.</span>
+            )}
+          </div>
+
+          {saveSuccess && (
+            <div
+              role="status"
+              className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-700 dark:text-emerald-300"
+            >
+              <CheckCircle2 className="h-4 w-4 shrink-0" />
+              <span>{saveSuccess}</span>
+            </div>
+          )}
+
+          {(saveError || saveIssues.length > 0) && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 space-y-2 text-xs text-rose-700 dark:text-rose-300"
+            >
+              <div className="flex items-center gap-2 font-semibold">
+                <XCircle className="h-4 w-4 shrink-0" />
+                <span>Arbiter rejected configuration change</span>
+              </div>
+              {saveError && (
+                <div className="whitespace-pre-wrap font-mono text-[11px]">{saveError}</div>
+              )}
+              {saveIssues.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  {saveIssues.map((issue, idx) => (
+                    <div
+                      key={idx}
+                      className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-1.5 font-mono text-[11px]"
+                    >
+                      {issue.object ? `[${issue.object}] ` : ''}
+                      {issue.file ? `${issue.file}` : ''}
+                      {issue.line ? `:${issue.line}` : ''}
+                      {issue.file || issue.line ? ': ' : ''}
+                      {issue.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </form>
+      </div>
+
+      {/* Revision History & Diff Panel */}
+      <div className="border-t border-slate-200 dark:border-slate-800 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <History className="h-4 w-4 text-indigo-500" />
+            <h3 className="text-sm font-semibold">Revision History ({revisions.length})</h3>
+          </div>
+          {selectedPath && !creatingNew && (
+            <div className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setFilterRevsBySelected(false)}
+                className={`rounded-md px-2.5 py-1 font-medium ${
+                  !filterRevsBySelected ? 'bg-sky-600 text-white' : 'text-slate-500'
+                }`}
+              >
+                All Files
+              </button>
+              <button
+                type="button"
+                onClick={() => setFilterRevsBySelected(true)}
+                className={`rounded-md px-2.5 py-1 font-medium font-mono ${
+                  filterRevsBySelected ? 'bg-sky-600 text-white' : 'text-slate-500'
+                }`}
+              >
+                {selectedPath}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {rollbackBanner && (
+          <div
+            role="status"
+            className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 font-mono text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <CheckCircle2 className="h-4 w-4 shrink-0" />
+            <span>{rollbackBanner}</span>
+          </div>
+        )}
+
+        {rollbackError && (
+          <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+            {rollbackError}
+          </div>
+        )}
+
+        {loadingRevisions ? (
+          <div className="py-6 text-center text-xs text-slate-400">Loading revision history…</div>
+        ) : revisions.length === 0 ? (
+          <div className="py-6 text-center text-xs text-slate-500">
+            No configuration revisions recorded yet. Save an edit above to create the first revision.
+          </div>
+        ) : (
+          <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
+            {revisions.map((rev) => {
+              const isDiffOpen = expandedDiffId === rev.id;
+              const diffLines = isDiffOpen ? computeLineDiff(rev.previous_content, rev.content) : [];
+              return (
+                <div
+                  key={rev.id}
+                  data-testid={`config-revision-${rev.id}`}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3.5 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[11px] font-bold text-indigo-700 dark:text-indigo-300">
+                        #{rev.id}
+                      </span>
+                      <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">{rev.path}</span>
+                      <span className="text-slate-700 dark:text-slate-200">{rev.message || 'Config edit'}</span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-[11px] text-slate-500">
+                        by {rev.author} · {rev.sha256.slice(0, 8)} · {new Date(rev.created_at).toLocaleString()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setExpandedDiffId(isDiffOpen ? null : rev.id)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px] font-medium hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                      >
+                        {isDiffOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                        Diff
+                      </button>
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          disabled={rollingBackId !== null}
+                          onClick={() => void handleRollback(rev)}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          {rollingBackId === rev.id ? 'Rolling back…' : 'Rollback'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {isDiffOpen && (
+                    <div className="overflow-x-auto rounded-lg border border-slate-700 bg-slate-950 font-mono text-[11px]">
+                      {diffLines.length === 0 ? (
+                        <div className="px-3 py-2 text-slate-500">No line changes detected.</div>
+                      ) : (
+                        diffLines.map((line, idx) => (
+                          <div
+                            key={idx}
+                            className={`whitespace-pre px-3 py-0.5 ${
+                              line.kind === 'add'
+                                ? 'bg-emerald-500/15 text-emerald-300'
+                                : line.kind === 'del'
+                                  ? 'bg-rose-500/15 text-rose-300'
+                                  : 'text-slate-400'
+                            }`}
+                          >
+                            {line.kind === 'add' ? '+ ' : line.kind === 'del' ? '- ' : '  '}
+                            {line.text}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </section>
+  );
+};

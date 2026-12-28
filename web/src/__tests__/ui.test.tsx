@@ -198,4 +198,121 @@ describe('api client & error handling', () => {
     expect(unauthEvents).toHaveLength(0);
     window.removeEventListener('shinken:unauthorized', listener);
   });
+
+  it('supports v3 OIDC, contact downtimes, raw command, config editor/revisions, packs, and maintenance endpoints', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ enabled: true, provider_name: 'Keycloak', login_url: '/api/v1/auth/oidc/login' }), {
+        status: 200,
+      }),
+    );
+    const oidc = await api.oidcConfig();
+    expect(oidc.enabled).toBe(true);
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/auth/oidc/config');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }));
+    expect(await api.listContactDowntimes()).toEqual([]);
+    expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/contact-downtimes');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await api.scheduleContactDowntime({
+      contact_name: 'oncall-sre',
+      comment: 'PTO',
+      start_time: '2026-12-28T10:00:00Z',
+      end_time: '2026-12-28T12:00:00Z',
+    });
+    expect(fetchMock.mock.calls[2][0]).toBe('/api/v1/commands/contact-downtime');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await api.cancelContactDowntime('cdt-9');
+    expect(fetchMock.mock.calls[3][0]).toBe('/api/v1/commands/contact-downtime/cdt-9');
+    expect(fetchMock.mock.calls[3][1]?.method).toBe('DELETE');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, parsed_kind: 'ADD_COMMENT' }), { status: 200 }),
+    );
+    const rawRes = await api.sendRawCommand('[1700000000] ADD_HOST_COMMENT;web-01;1;admin;Note');
+    expect(rawRes.parsed_kind).toBe('ADD_COMMENT');
+    expect(fetchMock.mock.calls[4][0]).toBe('/api/v1/commands/raw');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ files: [] }), { status: 200 }));
+    await api.listConfigFiles();
+    expect(fetchMock.mock.calls[5][0]).toBe('/api/v1/config/files');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ path: 'hosts.cfg', content: '', sha256: 'abc', size: 0, updated_at: '' }), {
+        status: 200,
+      }),
+    );
+    await api.getConfigFile('hosts.cfg');
+    expect(fetchMock.mock.calls[6][0]).toBe('/api/v1/config/file?path=hosts.cfg');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, path: 'hosts.cfg', sha256: 'def' }), { status: 200 }),
+    );
+    await api.saveConfigFile({ path: 'hosts.cfg', content: '# ok', message: 'update' });
+    expect(fetchMock.mock.calls[7][0]).toBe('/api/v1/config/file');
+    expect(fetchMock.mock.calls[7][1]?.method).toBe('PUT');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+    await api.deleteConfigFile('custom.cfg');
+    expect(fetchMock.mock.calls[8][0]).toBe('/api/v1/config/file?path=custom.cfg');
+    expect(fetchMock.mock.calls[8][1]?.method).toBe('DELETE');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }));
+    await api.listConfigRevisions('hosts.cfg');
+    expect(fetchMock.mock.calls[9][0]).toBe('/api/v1/config/revisions?path=hosts.cfg');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, path: 'hosts.cfg' }), { status: 200 }));
+    await api.rollbackConfigRevision(7);
+    expect(fetchMock.mock.calls[10][0]).toBe('/api/v1/config/revisions/7/rollback');
+    expect(fetchMock.mock.calls[10][1]?.method).toBe('POST');
+
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }));
+    await api.listPacks();
+    expect(fetchMock.mock.calls[11][0]).toBe('/api/v1/packs');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ ok: true, pack: 'http', path: 'packs/pack-http.cfg' }), { status: 200 }),
+    );
+    await api.installPack('http');
+    expect(fetchMock.mock.calls[12][0]).toBe('/api/v1/packs/http/install');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          perfdata_rows: 10,
+          hourly_rollup_rows: 2,
+          history_rows: 5,
+          notification_rows: 1,
+          audit_rows: 3,
+          pruned_last_run: 0,
+          rolled_up_last_run: 0,
+        }),
+        { status: 200 },
+      ),
+    );
+    const stats = await api.maintenanceStats();
+    expect(stats.perfdata_rows).toBe(10);
+    expect(fetchMock.mock.calls[13][0]).toBe('/api/v1/admin/maintenance/stats');
+
+    fetchMock.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          perfdata_rows: 8,
+          hourly_rollup_rows: 3,
+          history_rows: 5,
+          notification_rows: 1,
+          audit_rows: 4,
+          pruned_last_run: 2,
+          rolled_up_last_run: 1,
+        }),
+        { status: 200 },
+      ),
+    );
+    const pruned = await api.runMaintenancePrune({ perfdata_days: 7 });
+    expect(pruned.pruned_last_run).toBe(2);
+    expect(fetchMock.mock.calls[14][0]).toBe('/api/v1/admin/maintenance/prune');
+  });
 });

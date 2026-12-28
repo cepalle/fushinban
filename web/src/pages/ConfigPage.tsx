@@ -12,6 +12,7 @@ import type {
   ValidationResult,
 } from '../api/types';
 import { BusinessImpactBar } from '../components/StateBadge';
+import { ConfigFileEditor } from '../components/ConfigFileEditor';
 
 const sampleCfg = `define timeperiod {
     timeperiod_name 24x7
@@ -46,6 +47,8 @@ type BrowserTab =
   | 'commands'
   | 'time_periods'
   | 'contacts'
+  | 'notification_ways'
+  | 'triggers'
   | 'modulations'
   | 'discovery_rules'
   | 'realms'
@@ -146,6 +149,8 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const commands = cfg?.commands ?? [];
   const timePeriods = cfg?.time_periods ?? [];
   const contacts = cfg?.contacts ?? [];
+  const notificationWays = cfg?.notification_ways ?? [];
+  const triggers = cfg?.triggers ?? [];
   const checkMods = cfg?.check_modulations ?? [];
   const resultMods = cfg?.result_modulations ?? [];
   const biMods = cfg?.business_impact_modulations ?? [];
@@ -165,6 +170,8 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     { id: 'commands', label: 'Commands', count: commands.length },
     { id: 'time_periods', label: 'TimePeriods', count: timePeriods.length },
     { id: 'contacts', label: 'Contacts', count: contacts.length },
+    { id: 'notification_ways', label: 'Notification Ways', count: notificationWays.length },
+    { id: 'triggers', label: 'Triggers', count: triggers.length },
     { id: 'modulations', label: 'Modulations', count: totalModulations },
     { id: 'discovery_rules', label: 'Discovery Rules', count: discoveryRules.length },
     { id: 'realms', label: 'Realms', count: realms.length },
@@ -243,10 +250,37 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           c.service_notification_period,
           c.host_notification_commands,
           c.service_notification_commands,
+          c.notification_ways,
           c.contact_groups,
         ]),
       ),
     [contacts, q],
+  );
+
+  const filteredNotificationWays = useMemo(
+    () =>
+      notificationWays.filter((nw) =>
+        matchesSearch(q, [
+          nw.name,
+          nw.alias,
+          nw.host_notification_period,
+          nw.service_notification_period,
+          nw.host_notification_options,
+          nw.service_notification_options,
+          nw.host_notification_commands,
+          nw.service_notification_commands,
+          nw.min_business_impact,
+        ]),
+      ),
+    [notificationWays, q],
+  );
+
+  const filteredTriggers = useMemo(
+    () =>
+      triggers.filter((t) =>
+        matchesSearch(q, [t.name, t.condition, t.action, t.target, t.value, t.enabled ? 'enabled' : 'disabled']),
+      ),
+    [triggers, q],
   );
 
   const modulationRows = useMemo(() => {
@@ -464,6 +498,9 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           )}
         </div>
       </div>
+
+      {/* Config File Editor & Revision Rollback */}
+      <ConfigFileEditor user={user} />
 
       {/* Compiled Object Browser */}
       <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 overflow-hidden">
@@ -749,17 +786,123 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                           .join(', ') || '—'}
                       </td>
                       <td className="px-4 py-2.5">
-                        {c.contact_groups && c.contact_groups.length > 0 ? (
+                        {(c.contact_groups && c.contact_groups.length > 0) ||
+                        (c.notification_ways && c.notification_ways.length > 0) ? (
                           <div className="flex flex-wrap gap-1">
-                            {c.contact_groups.map((g) => (
+                            {c.contact_groups?.map((g) => (
                               <span key={g} className="rounded bg-slate-200 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px]">
                                 {g}
+                              </span>
+                            ))}
+                            {c.notification_ways?.map((nw) => (
+                              <span
+                                key={`nw-${nw}`}
+                                className="rounded border border-indigo-500/30 bg-indigo-500/10 px-1.5 py-0.5 font-mono text-[10px] text-indigo-700 dark:text-indigo-300"
+                              >
+                                way:{nw}
                               </span>
                             ))}
                           </div>
                         ) : (
                           '—'
                         )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          )}
+
+          {activeTab === 'notification_ways' && (
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-4 py-2.5">Notification Way</th>
+                  <th className="px-4 py-2.5">Min BI</th>
+                  <th className="px-4 py-2.5">Periods</th>
+                  <th className="px-4 py-2.5">Options</th>
+                  <th className="px-4 py-2.5">Commands</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                {filteredNotificationWays.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                      No notification ways match the current filter.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredNotificationWays.map((nw) => (
+                    <tr key={nw.name} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-2.5">
+                        <div className="font-mono font-semibold text-indigo-600 dark:text-indigo-300">{nw.name}</div>
+                        {nw.alias && <div className="text-[11px] text-slate-500">{nw.alias}</div>}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <BusinessImpactBar value={nw.min_business_impact ?? 0} />
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">
+                        <div>H: {nw.host_notification_period || '—'}</div>
+                        <div>S: {nw.service_notification_period || '—'}</div>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                        <div>H: {(nw.host_notification_options ?? []).join(',') || '—'}</div>
+                        <div>S: {(nw.service_notification_options ?? []).join(',') || '—'}</div>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                        {[...(nw.host_notification_commands ?? []), ...(nw.service_notification_commands ?? [])]
+                          .filter((v, idx, arr) => arr.indexOf(v) === idx)
+                          .join(', ') || '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          )}
+
+          {activeTab === 'triggers' && (
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-4 py-2.5">Trigger</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5">Condition</th>
+                  <th className="px-4 py-2.5">Action</th>
+                  <th className="px-4 py-2.5">Target / Value</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                {filteredTriggers.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                      No triggers match the current filter.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredTriggers.map((t) => (
+                    <tr key={t.name} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-2.5 font-mono font-semibold text-sky-600 dark:text-sky-400">{t.name}</td>
+                      <td className="px-4 py-2.5">
+                        <span
+                          className={`rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase ${
+                            t.enabled
+                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : 'border-slate-500/30 bg-slate-500/10 text-slate-500'
+                          }`}
+                        >
+                          {t.enabled ? 'ENABLED' : 'DISABLED'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-slate-700 dark:text-slate-300">{t.condition}</td>
+                      <td className="px-4 py-2.5">
+                        <span className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-700 dark:text-amber-300">
+                          {t.action}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-slate-600 dark:text-slate-300">
+                        {t.target ? `${t.target} = ${t.value}` : t.value}
                       </td>
                     </tr>
                   ))

@@ -13,11 +13,13 @@ import {
   LogOut,
   Moon,
   Network,
+  Package,
   Radar,
   Server,
   Sun,
   Terminal,
   Users,
+  Wrench,
 } from 'lucide-react';
 import type { AuthUser, StreamEvent } from '../api/types';
 import { clearAuth } from '../api/client';
@@ -39,6 +41,8 @@ const navItems = [
   { to: '/discovery', label: 'Discovery', icon: Radar },
   { to: '/history', label: 'History & Audit', icon: History },
   { to: '/config', label: 'Config & Validator', icon: FileCode2 },
+  { to: '/packs', label: 'Monitoring Packs', icon: Package },
+  { to: '/operations', label: 'Operations', icon: Wrench },
   { to: '/livestatus', label: 'Livestatus', icon: Terminal },
 ];
 

@@ -9,6 +9,7 @@ import { serviceStateName, type AuthUser } from '../api/types';
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { PerfdataChart } from '../components/PerfdataChart';
 import { CommandModal, type ModalKind } from '../components/CommandModals';
+import { ExtInfoCard } from '../components/ExtInfoCard';
 import { ObjectAnnotationsSection, RuntimeControlsStrip } from '../components/ObjectAnnotations';
 
 export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
@@ -131,7 +132,8 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           )}
         </div>
 
-        <div className="border-t border-slate-200 dark:border-slate-800 pt-3">
+        <div className="border-t border-slate-200 dark:border-slate-800 pt-3 space-y-3">
+          <ExtInfoCard info={s} />
           <RuntimeControlsStrip
             objectType="service"
             hostName={s.host_name}

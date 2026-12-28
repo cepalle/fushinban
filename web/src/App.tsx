@@ -19,6 +19,8 @@ import { HistoryPage } from './pages/HistoryPage';
 import { ConfigPage } from './pages/ConfigPage';
 import { LivestatusPage } from './pages/LivestatusPage';
 import { DiscoveryPage } from './pages/DiscoveryPage';
+import { PacksPage } from './pages/PacksPage';
+import { OperationsPage } from './pages/OperationsPage';
 import { UsersPage } from './pages/UsersPage';
 
 const queryClient = new QueryClient({
@@ -44,6 +46,8 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => void }> = ({ user, on
         <Route path="topology" element={<TopologyPage />} />
         <Route path="history" element={<HistoryPage />} />
         <Route path="config" element={<ConfigPage user={user} />} />
+        <Route path="packs" element={<PacksPage user={user} />} />
+        <Route path="operations" element={<OperationsPage user={user} />} />
         <Route path="discovery" element={<DiscoveryPage user={user} />} />
         <Route path="livestatus" element={<LivestatusPage />} />
         <Route path="users" element={<UsersPage user={user} />} />
