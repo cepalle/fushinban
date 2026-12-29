@@ -21,34 +21,40 @@ const OPENAPI_PATH = path.join(REPO_ROOT, 'api', 'openapi.yaml');
 
 const SKILL_META = {
   'shinken-configure': {
-    title: 'Configure Objects',
-    titleFr: 'Configurer les objets',
-    category: 'Configuration',
-    badge: 'CFG',
+    title: 'Configure',
+    titleFr: 'Configurer',
+    summary:
+      'Hosts, services, templates, realms, time periods, contacts, escalations, business processes and modulations, in files or in the live editor.',
+    summaryFr:
+      'Hôtes, services, modèles, royaumes, plages horaires, contacts, escalades, processus métier et modulations, dans les fichiers ou dans l’éditeur en direct.',
   },
   'shinken-customize': {
-    title: 'Customize & Extend',
-    titleFr: 'Personnaliser & étendre',
-    category: 'Extensibility',
-    badge: 'EXT',
+    title: 'Extend',
+    titleFr: 'Étendre',
+    summary: 'Triggers, your own monitoring packs and plugins, event handlers, notifications and discovery rules.',
+    summaryFr:
+      'Triggers, packs de surveillance et plugins à vous, gestionnaires d’événements, notifications et règles de découverte.',
   },
   'shinken-migrate-legacy': {
-    title: 'Zero-Loss Legacy Migration',
-    titleFr: 'Migration sans perte',
-    category: 'Migration',
-    badge: 'MIG',
+    title: 'Migrate from Nagios or Shinken',
+    titleFr: 'Migrer depuis Nagios ou Shinken',
+    summary:
+      'Moves an existing installation without touching the original, with its states, acknowledgements, downtimes, comments, history and measurements.',
+    summaryFr:
+      'Reprend une installation existante sans toucher à l’original, avec ses états, acquittements, maintenances, commentaires, historique et mesures.',
   },
   'shinken-ha-operations': {
-    title: 'HA Cluster Operations',
-    titleFr: 'Exploitation HA',
-    category: 'Operations',
-    badge: 'OPS',
+    title: 'Operate a cluster',
+    titleFr: 'Exploiter un cluster',
+    summary: 'Failover, scaling, passive checks, retention and troubleshooting, one role at a time.',
+    summaryFr: 'Bascule, montée en charge, contrôles passifs, rétention et dépannage, rôle par rôle.',
   },
   'shinken-deploy-security': {
-    title: 'Deploy & Security',
-    titleFr: 'Déploiement & sécurité',
-    category: 'Security',
-    badge: 'SEC',
+    title: 'Deploy and secure',
+    titleFr: 'Déployer et sécuriser',
+    summary: 'Docker Compose or Kubernetes, single sign-on, HTTPS and mutual TLS, users and roles, monitoring of Shinken-Go itself.',
+    summaryFr:
+      'Docker Compose ou Kubernetes, connexion unique, HTTPS et TLS mutuel, utilisateurs et rôles, surveillance de Shinken-Go lui-même.',
   },
 };
 
@@ -402,8 +408,8 @@ function main() {
     const meta = SKILL_META[name] || {
       title: name,
       titleFr: name,
-      category: 'General',
-      badge: 'SKL',
+      summary: '',
+      summaryFr: '',
     };
 
     const entries = [];
@@ -456,8 +462,8 @@ function main() {
       name: parsed.name || name,
       title: meta.title,
       titleFr: meta.titleFr,
-      category: meta.category,
-      badge: meta.badge,
+      summary: meta.summary,
+      summaryFr: meta.summaryFr,
       description: parsed.description,
       zipUrl: `./downloads/${zipName}`,
       zipSize: zipBuf.length,

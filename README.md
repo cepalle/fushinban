@@ -9,6 +9,11 @@
 
 Distributed infrastructure monitoring written in **Go** — drop-in compatible with **Nagios 3/4** and **Shinken 2.x**, with automatic migration, high availability, and pre-compiled multi-platform releases.
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="./site/src/assets/console/problems-light.webp" />
+  <img src="./site/src/assets/console/problems-dark.webp" alt="Root problems page of the Web Console: one line per cause, with the hosts and services it affects under it" />
+</picture>
+
 Licensed under **GNU AGPL v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE](./LICENSE).
 
 ---

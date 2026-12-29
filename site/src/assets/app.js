@@ -1,173 +1,206 @@
-// Shinken-Go GitHub Pages interactive enhancements (zero dependencies).
+// Shinken-Go site (no dependencies).
+// The English text is in the pages. TEXT holds the French one, and what the script itself writes.
 
 const REPO_API = 'https://api.github.com/repos/cepalle/shinken-go';
 const CACHE_KEY = 'shinken_go_gh_stats_v1';
 const CACHE_TTL_MS = 15 * 60 * 1000;
 
-const I18N = {
+const TEXT = {
   en: {
-    nav_home: 'Overview',
-    nav_docs: 'Documentation',
-    nav_skills: 'AI Skills',
-    nav_github: 'GitHub',
-    hero_eyebrow: 'Open-Source Distributed Monitoring · AGPL-3.0-or-later',
-    badge_compat: 'Nagios 3/4 & Shinken 2.x Compatible',
-    hero_title_1: 'Distributed monitoring, engineered for ',
-    hero_title_2: 'speed, HA & security',
-    hero_sub:
-      'Shinken-Go brings Shinken’s proven 6-daemon monitoring architecture to a single static Go binary, a modern NOC Web Console, and high-scale persistent storage — with full Nagios 3/4 & Shinken 2.x drop-in compatibility and automatic migration.',
-    cta_start: 'Get Started',
-    cta_releases: 'GitHub Releases',
-    cta_docs: 'Read Docs',
-    cta_skills: 'Download AI Skills',
-    stat_daemons: 'HA Daemons',
-    stat_packs: 'Built-In Packs',
-    stat_skills: 'AI Agent Skills',
-    stat_extcmd: 'nagios.cmd Orders',
-    stat_stars: 'GitHub Stars',
-    stat_forks: 'GitHub Forks',
-    adv_title: 'Key Advantages of Shinken-Go',
-    adv_sub: 'Built on Shinken’s proven distributed model with modern performance, reliability, and operational clarity.',
-    card_compat_title: 'Nagios 3/4 & Shinken 2.x Drop-In',
-    card_compat_desc:
-      'Loads existing Nagios 3/4 and Shinken 2.x `.cfg` topologies directly, supports 57 `nagios.cmd` commands, Livestatus LQL & range thresholds, converts configs via CLI/REST/WebUI, and imports historical data.',
-    compat_title: 'Nagios 3/4 & Shinken 2.x Drop-In Compatibility',
-    compat_sub:
-      'Keep your existing checks, templates, timeperiods, macros, external command scripts, and historical data while upgrading to Go.',
-    compat_cfg_t: 'Config & Inheritance',
-    compat_cfg_p:
-      '`nagios.cfg`, `shinken.cfg`, multiple `resource_file`, recursive `cfg_dir`, `\\` continuations, nested `*_members` with cycle detection, `web-*`/`!staging-*` globs, and `duplicate_foreach`.',
-    compat_tp_t: 'Timeperiods & Macros',
-    compat_tp_p:
-      'Full date exceptions (ranges, wrap-around, negative month-days, `day -1`, nth weekdays, `/ N` skips, DST-safe), standard macros, and live on-demand macros (`$HOSTSTATE:other$`, `$SERVICESTATE:h:s$`).',
-    compat_cmd_t: 'Engine, Plugins & Protocols',
-    compat_cmd_p:
-      '`check_freshness`, stalking, flap options, sticky acks (`1` vs `2`), Nagios threshold ranges (`10:`, `~:10`, `@10:20`), `U` perfdata, 57 `nagios.cmd` commands, Livestatus LQL, NRPE v2 & NSCA v3.',
-    compat_matrix_cta: 'View Full Compatibility Matrix →',
-    releases_cta: 'Pre-Compiled Binaries (GitHub Releases) ↗',
-    tab_releases: 'Pre-Compiled Releases',
-    arch_title: '6-Daemon High-Availability Architecture',
-    arch_sub: 'Run all 6 real daemons in all-in-one mode or scale horizontally as an epoch-fenced 12-container / Kubernetes HA cluster.',
-    qs_title: 'Quickstart in Minutes',
-    qs_sub: 'Choose Docker Compose, full 12-container HA cluster, Kubernetes Helm v3, or local CLI.',
-    packs_title: 'Embedded Monitoring Packs',
-    packs_sub: 'Six collision-free packs ready to install via CLI, REST API, or Web Console — extensible with --packs-dir.',
-    skills_cta_title: 'Automate Operations with Downloadable AI Skills',
-    skills_cta_sub:
-      'Download the complete Antigravity agent plugin bundle (.zip / .tar.gz) or individual skills for configuration, customization, zero-loss migration, HA operations, and hardened deployment.',
-    skills_cta_btn: 'Browse & Download Skills',
-    skills_page_title: 'Downloadable AI Agent Plugin & Skills',
-    skills_page_sub:
-      'Ready-to-use skills, reference docs, operational rules, and zero-loss migration scripts — packaged cleanly as .zip, .tar.gz, and raw Markdown files.',
-    docs_page_title: 'Documentation',
-    docs_page_sub:
-      'Nagios 3/4 & Shinken 2.x compatibility matrix, deployment guides, pre-compiled GitHub Releases, 6-daemon HA fencing internals, storage scaling, migration workflows, security hardening, and full API/CLI reference.',
-    docs_search_placeholder: 'Search docs (e.g. mTLS, Helm, keyset)…',
-    bundle_title: 'Complete Plugin Bundle',
-    bundle_sub: 'Contains plugin.json, rules/AGENTS.md, all 5 skills, directive references, and Bash/PowerShell migration scripts.',
-    download_zip: 'Download .zip',
-    download_tgz: 'Download .tar.gz',
-    download_skill_md: 'SKILL.md',
-    preview_btn: 'Preview',
-    extras_title: 'Operational Rules & Migration Scripts',
-    extras_sub: 'Direct downloads for standalone scripts and always-on AGENTS.md invariants.',
-    close: 'Close',
     copy: 'Copy',
     copied: 'Copied',
-    meta_license: 'License',
-    meta_updated: 'Last push',
-    meta_issues: 'Open issues',
-    meta_runtime: 'Stack',
-    no_search_match: 'No documentation section matches your filter.',
-    toc_sections: 'Sections',
-    pan_hint: 'Swipe horizontally to explore the diagram →',
-    back_to_top: 'Back to top',
-    bundle_skills_unit: 'skills',
-    bundle_files_unit: 'files',
-    rules_desc: 'Always-on operational invariants for Shinken-Go AI agents.',
-    script_desc_suffix: 'Zero-loss backup, config parity & database import automation.',
+    copy_failed: 'Copy failed',
+    preview_btn: 'Preview',
+    download_file: 'Download',
+    download_zip: 'Download .zip',
+    download_tgz: 'Download .tar.gz',
+    theme_to_light: 'Switch to light theme',
+    theme_to_dark: 'Switch to dark theme',
+    rules_desc: 'What an assistant must always respect when it works on Shinken-Go.',
+    script_desc: 'Backs up, compares and imports an existing installation, for',
+
+    state_up: 'Running',
+    state_standby: 'Standby',
+    state_down: 'Down',
+    state_waiting: 'Waiting',
+    state_took_over: 'Took over',
+    none_checks: 'Every host and service is checked.',
+    none_alerts: 'Each one is recorded, then sent once.',
+    none_console: 'Live, on both Brokers.',
+    scheduler_checks: 'Go on. The spare, or the other Schedulers, take its hosts.',
+    scheduler_alerts:
+      'The new owner sends those not handed over yet. If it cannot tell whether one left, that alert is reported as unconfirmed.',
+    scheduler_console: 'Works.',
+    arbiter_checks: 'Go on with the last configuration.',
+    arbiter_alerts: 'Sent. If a Scheduler stops too, nothing replaces it until an Arbiter is back.',
+    arbiter_console: 'Works, without configuration changes.',
+    database_checks: 'Go on. Results are stored when it is back.',
+    database_alerts:
+      'Held until it is back, because another node could send them too. On a single server, they are sent at once and recorded on the local disk.',
+    database_console: 'Unavailable, then catches up.',
   },
   fr: {
     nav_home: 'Présentation',
     nav_docs: 'Documentation',
     nav_skills: 'Skills IA',
-    nav_github: 'GitHub',
-    hero_eyebrow: 'Supervision distribuée open source · AGPL-3.0-or-later',
-    badge_compat: 'Compatible Nagios 3/4 & Shinken 2.x',
-    hero_title_1: 'La supervision distribuée pensée pour la ',
-    hero_title_2: 'vitesse, la HA et la sécurité',
+    footer_license: 'Shinken-Go est un logiciel libre, sous licence GNU AGPL v3.0 ou ultérieure.',
+
+    hero_title: 'Gardez votre configuration Nagios. Changez le moteur.',
     hero_sub:
-      'Shinken-Go transpose l’architecture éprouvée à 6 daemons de Shinken dans un binaire Go unique, une console NOC moderne et un stockage haute échelle — avec compatibilité native Nagios 3/4 & Shinken 2.x et migration automatique.',
-    cta_start: 'Démarrer',
-    cta_releases: 'Releases GitHub',
-    cta_docs: 'Lire la doc',
-    cta_skills: 'Télécharger les Skills',
-    stat_daemons: 'Daemons HA',
-    stat_packs: 'Packs intégrés',
-    stat_skills: 'Skills IA',
-    stat_extcmd: 'Ordres nagios.cmd',
-    stat_stars: 'Étoiles GitHub',
-    stat_forks: 'Forks GitHub',
-    adv_title: 'Les avantages clés de Shinken-Go',
-    adv_sub: 'Appuyé sur le modèle distribué de Shinken, enrichi pour la performance, la résilience et l’exploitation moderne.',
-    card_compat_title: 'Drop-in Nagios 3/4 & Shinken 2.x',
-    card_compat_desc:
-      'Charge directement vos configurations Nagios 3/4 et Shinken 2.x (`.cfg`), gère 57 commandes `nagios.cmd`, Livestatus LQL et les plages de seuils, convertit via CLI/REST/WebUI et importe l’historique.',
-    compat_title: 'Compatibilité drop-in Nagios 3/4 & Shinken 2.x',
+      'Shinken-Go charge les fichiers Nagios et Shinken tels quels, montre la cause d’une panne avant ses conséquences, et continue de surveiller quand un serveur tombe.',
+    cta_start: 'Commencer',
+    cta_docs: 'Lire la documentation',
+    views_label: 'Console web',
+    view_problems: 'Les causes, pas les symptômes',
+    view_impact: 'Graphe d’impact',
+    view_service: 'Historique d’un service',
+    cap_problems: 'Une ligne par cause. Ce qu’elle a cassé est listé dessous, et ne déclenche aucune alerte.',
+    cap_impact: 'Suivez une panne, de l’hôte tombé jusqu’au service métier qui en dépend.',
+    cap_service: 'État actuel, seuils et jusqu’à 90 jours de mesures, avec les actions à portée de main.',
+    meta_license: 'Open source, AGPL v3 ou ultérieure',
+    meta_platforms: 'Linux, Windows et macOS',
+    meta_updated: 'Dernière modification le',
+
+    arch_title: 'Arrêtez un élément, et voyez ce qui continue',
+    arch_sub:
+      'Les contrôles continuent quand un Arbiter, un Scheduler ou la base de données s’arrête, et une alerte n’est jamais envoyée deux fois. S’il est impossible de savoir si une alerte est partie, elle est signalée comme non confirmée au lieu d’être renvoyée.',
+    outage_label: 'Qu’est-ce qui est en panne ?',
+    outage_none: 'Rien',
+    outage_scheduler: 'Un Scheduler',
+    outage_arbiter: 'Les deux Arbiters',
+    outage_database: 'La base de données',
+    tier_arbiter: 'Lit la configuration et répartit les hôtes',
+    tier_scheduler: 'Décide quoi vérifier, et qui alerter',
+    tier_workers: 'Exécutent les contrôles, envoient les alertes, reçoivent les résultats passifs',
+    tier_broker: 'Enregistrent les résultats et servent la console',
+    out_checks: 'Contrôles',
+    out_alerts: 'Alertes',
+    out_console: 'Console web',
+    state_up: 'En marche',
+    state_standby: 'En réserve',
+    state_down: 'En panne',
+    state_waiting: 'En attente',
+    state_took_over: 'A pris le relais',
+    none_checks: 'Tous les hôtes et services sont contrôlés.',
+    none_alerts: 'Chacune est enregistrée, puis envoyée une fois.',
+    none_console: 'En direct, sur les deux Brokers.',
+    scheduler_checks: 'Continuent. Le Scheduler de réserve, ou les autres, reprennent ses hôtes.',
+    scheduler_alerts:
+      'Le repreneur envoie celles qui n’étaient pas parties. S’il ne peut pas savoir si une alerte est partie, elle est signalée comme non confirmée.',
+    scheduler_console: 'Fonctionne.',
+    arbiter_checks: 'Continuent avec la dernière configuration.',
+    arbiter_alerts: 'Envoyées. Si un Scheduler s’arrête aussi, rien ne le remplace avant le retour d’un Arbiter.',
+    arbiter_console: 'Fonctionne, sans modification de la configuration.',
+    database_checks: 'Continuent. Les résultats sont enregistrés à son retour.',
+    database_alerts:
+      'Retenues jusqu’à son retour, car un autre nœud pourrait aussi les envoyer. Sur un seul serveur, elles partent tout de suite et sont notées sur le disque local.',
+    database_console: 'Indisponible, puis rattrape son retard.',
+
+    compat_title: 'Vos fichiers se chargent tels quels',
     compat_sub:
-      'Conservez vos sondes, modèles, périodes temporelles, macros, commandes externes et historiques tout en passant à Go.',
-    compat_cfg_t: 'Config & héritage',
+      'Gardez vos contrôles, modèles, plages horaires, macros, scripts de commande et historique. Validez le dossier que vous avez déjà, puis démarrez.',
+    compat_cfg_t: 'Configuration',
     compat_cfg_p:
-      '`nagios.cfg`, `shinken.cfg`, plusieurs `resource_file`, `cfg_dir` récursif, continuations `\\`, `*_members` imbriqués avec détection de cycles, globs `web-*`/`!staging-*` et `duplicate_foreach`.',
-    compat_tp_t: 'Timeperiods & macros',
+      '`nagios.cfg` et `shinken.cfg`, modèles et héritage, groupes imbriqués, motifs comme `web-*` et `!staging-*`, `duplicate_foreach`.',
+    compat_tp_t: 'Plages horaires et macros',
     compat_tp_p:
-      'Exceptions de dates complètes (plages, passage d’année, jours négatifs, `day -1`, nième jour, `/ N`, sûr DST), macros standard et macros à la demande (`$HOSTSTATE:other$`, `$SERVICESTATE:h:s$`).',
-    compat_cmd_t: 'Moteur, plugins & protocoles',
+      'Exceptions par date, intervalles et énièmes jours de semaine, macros standard, et macros qui lisent un autre hôte, comme `$HOSTSTATE:other$`.',
+    compat_cmd_t: 'Plugins et protocoles',
     compat_cmd_p:
-      '`check_freshness`, stalking, options de flap, acks collants (`1` vs `2`), plages de seuils Nagios (`10:`, `~:10`, `@10:20`), perfdata `U`, 57 commandes `nagios.cmd`, Livestatus LQL, NRPE v2 & NSCA v3.',
-    compat_matrix_cta: 'Voir la matrice de compatibilité →',
-    releases_cta: 'Binaires précompilés (GitHub Releases) ↗',
-    tab_releases: 'Binaires précompilés',
-    arch_title: 'Architecture Haute Disponibilité à 6 Daemons',
-    arch_sub: 'Exécutez les 6 daemons en mode all-in-one ou déployez un cluster HA 12 conteneurs / Kubernetes avec fencing par époque.',
-    qs_title: 'Démarrage rapide en quelques minutes',
-    qs_sub: 'Choisissez Docker Compose, le cluster HA 12 conteneurs, Kubernetes Helm v3 ou le CLI local.',
-    packs_title: 'Packs de supervision embarqués',
-    packs_sub: 'Six packs sans collision installables par CLI, API REST ou interface web — extensibles via --packs-dir.',
-    skills_cta_title: 'Automatisez vos opérations avec les Skills IA téléchargeables',
+      'Seuils par intervalle et données de performance Nagios, 57 commandes `nagios.cmd`, Livestatus, NRPE v2 et NSCA v3.',
+    compat_matrix_cta: 'Tableau de compatibilité complet',
+    compat_migrate_cta: 'Convertir et importer l’historique',
+
+    adv_title: 'Ce que vous obtenez',
+    adv_binary_t: 'Un seul binaire',
+    adv_binary_p:
+      'Ni interpréteur ni modules à installer : un fichier, et une base de données. Il fait tout tourner sur un serveur, ou un rôle par serveur.',
+    adv_editor_t: 'Un éditeur de configuration qui vous protège',
+    adv_editor_p:
+      'Chaque modification est validée avant de remplacer un fichier, comparée ligne par ligne, et annulée en un clic.',
+    adv_history_t: 'Un historique qui reste rapide',
+    adv_history_p:
+      'Mesures détaillées pendant 7 jours, horaires pendant 90. Les deux durées se règlent, et les anciennes données sont supprimées pour vous.',
+    adv_access_t: 'Des accès maîtrisés',
+    adv_access_p:
+      'Comptes locaux ou connexion unique, trois rôles, HTTPS, et TLS mutuel entre serveurs. Un compte en lecture seule ne voit jamais les secrets.',
+    adv_discovery_t: 'Découverte du réseau',
+    adv_discovery_p: 'Analysez un réseau, et attachez les bons contrôles à ce qui répond.',
+    adv_triggers_t: 'Des résultats ajustés sans script',
+    adv_triggers_p:
+      'Des conditions simples changent un état, un message ou un impact métier. Quatre sortes de modulation adaptent les contrôles à l’heure.',
+
+    qs_title: 'Démarrez en quelques minutes',
+    qs_sub: 'Docker Compose lance tout, avec une configuration de démonstration.',
+    tab_cluster: 'Cluster de 12 conteneurs',
+    tab_releases: 'Binaires',
+    tab_cli: 'Depuis les sources',
+    packs_title: 'Six packs de surveillance inclus',
+    packs_sub:
+      'Installez-en un depuis la Console web ou avec `shinken packs install`, et ajoutez les vôtres avec `--packs-dir`.',
+    packs_name: 'Pack',
+    packs_what: 'Ce qu’il surveille',
+    pack_linux: 'Disponibilité, SSH, processeur, mémoire et disques par NRPE',
+    pack_http: 'État et latence HTTP et HTTPS, expiration du certificat, alerte sur réponse lente',
+    pack_postgresql: 'Port, réserve de connexions et retard de réplication',
+    pack_redis: 'Latence, mémoire et clients',
+    pack_kubernetes: 'Santé du serveur d’API et expiration du certificat',
+    pack_snmp_network: 'Durée de marche, interfaces et processeur des équipements réseau, par SNMP',
+    skills_cta_title: 'Des skills pour votre assistant IA',
     skills_cta_sub:
-      'Téléchargez le plugin complet (.zip / .tar.gz) ou chaque skill à l’unité pour la configuration, la personnalisation, la migration sans perte, la HA et le déploiement sécurisé.',
-    skills_cta_btn: 'Explorer & télécharger',
-    skills_page_title: 'Plugin & Skills IA téléchargeables',
+      'Cinq jeux d’instructions pour configurer, étendre, migrer, exploiter et sécuriser Shinken-Go, avec les scripts de migration.',
+    skills_cta_btn: 'Parcourir les skills',
+
+    skills_page_title: 'Des skills pour votre assistant IA',
     skills_page_sub:
-      'Skills prêts à l’emploi, références, règles opérationnelles et scripts de migration sans perte — empaquetés en .zip, .tar.gz et Markdown brut.',
+      'Des instructions, des références, des règles et des scripts de migration qui apprennent à un assistant à travailler avec Shinken-Go. Prenez tout, ou un skill à la fois.',
+    bundle_title: 'Le plugin complet',
+    bundle_sub: 'Les cinq skills, leurs références, les règles et les scripts Bash et PowerShell.',
+    download_zip: 'Télécharger le .zip',
+    download_tgz: 'Télécharger le .tar.gz',
+    tab_bash: 'Linux et macOS',
+    skills_list_title: 'Un skill à la fois',
+    extras_title: 'Règles et scripts',
+    extras_sub: 'Les règles sur lesquelles chaque skill s’appuie, et les scripts de migration seuls.',
+    preview_btn: 'Aperçu',
+    download_file: 'Télécharger',
+    close: 'Fermer',
+    rules_desc: 'Ce qu’un assistant doit toujours respecter quand il travaille sur Shinken-Go.',
+    script_desc: 'Sauvegarde, compare et importe une installation existante, pour',
+
     docs_page_title: 'Documentation',
     docs_page_sub:
-      'Matrice de compatibilité Nagios 3/4 & Shinken 2.x, guides de déploiement, releases GitHub précompilées, internals HA 6 daemons, scalabilité du stockage, migration, sécurité et référence API/CLI complète.',
-    docs_search_placeholder: 'Rechercher (ex. mTLS, Helm, keyset)…',
-    bundle_title: 'Archive complète du plugin',
-    bundle_sub: 'Contient plugin.json, rules/AGENTS.md, les 5 skills, les références et les scripts Bash/PowerShell.',
-    download_zip: 'Télécharger .zip',
-    download_tgz: 'Télécharger .tar.gz',
-    download_skill_md: 'SKILL.md',
-    preview_btn: 'Aperçu',
-    extras_title: 'Règles opérationnelles & scripts de migration',
-    extras_sub: 'Téléchargement direct des scripts autonomes et des invariants AGENTS.md.',
-    close: 'Fermer',
+      'Installer, migrer, exploiter et sécuriser Shinken-Go. Le contenu de cette page est en anglais.',
+    docs_search_placeholder: 'Filtrer, ex. mTLS',
+    no_search_match: 'Aucune section ne contient ce texte.',
+    toc_sections: 'Sommaire',
+    back_to_top: 'Haut de page',
+
+    nf_title: 'Cette page n’existe pas',
+    nf_text:
+      'L’adresse a peut-être changé. La documentation a un champ de recherche, et la présentation mène à tout le reste.',
+    nf_docs: 'Ouvrir la documentation',
+    nf_home: 'Aller à la présentation',
+
     copy: 'Copier',
     copied: 'Copié',
-    meta_license: 'Licence',
-    meta_updated: 'Dernier push',
-    meta_issues: 'Issues ouvertes',
-    meta_runtime: 'Stack',
-    no_search_match: 'Aucune section ne correspond à cette recherche.',
-    toc_sections: 'Sommaire',
-    pan_hint: 'Glissez horizontalement pour parcourir le schéma →',
-    back_to_top: 'Haut de page',
-    bundle_skills_unit: 'skills',
-    bundle_files_unit: 'fichiers',
-    rules_desc: 'Invariants opérationnels permanents pour les agents IA Shinken-Go.',
-    script_desc_suffix: 'Sauvegarde sans perte, parité de configuration et automatisation d’import en base.',
+    copy_failed: 'Échec de la copie',
+    theme_to_light: 'Passer au thème clair',
+    theme_to_dark: 'Passer au thème sombre',
+  },
+};
+
+// What each outage of the status board changes. Other nodes keep the state written in the page.
+const OUTAGES = {
+  none: {},
+  scheduler: { 'scheduler-1': 'down', 'scheduler-spare': 'took_over' },
+  arbiter: { arbiter: 'down', 'arbiter-spare': 'down' },
+  database: {
+    database: 'down',
+    'reactionner-1': 'waiting',
+    'broker-1': 'waiting',
+    'broker-2': 'waiting',
+    'web-console': 'waiting',
   },
 };
 
@@ -192,22 +225,18 @@ function currentLang() {
 }
 
 function t(key) {
-  const lang = currentLang();
-  return (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+  return TEXT[currentLang()][key] || TEXT.en[key] || key;
+}
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
 }
 
 function applyTheme(theme) {
-  const normalized = theme === 'light' ? 'light' : 'dark';
-  if (normalized === 'light') {
-    document.documentElement.setAttribute('data-theme', 'light');
-  } else {
-    document.documentElement.removeAttribute('data-theme');
-  }
-  const btn = document.getElementById('theme-toggle');
-  if (btn) {
-    btn.textContent = normalized === 'light' ? '☾' : '☀';
-    btn.setAttribute('aria-label', normalized === 'light' ? 'Switch to dark theme' : 'Switch to light theme');
-  }
+  document.documentElement.dataset.theme = theme;
+  document
+    .getElementById('theme-toggle')
+    ?.setAttribute('aria-label', t(theme === 'light' ? 'theme_to_dark' : 'theme_to_light'));
 }
 
 function setTextWithInlineCode(el, text) {
@@ -229,35 +258,47 @@ function setTextWithInlineCode(el, text) {
   });
 }
 
+// The attributes that can be translated: null is the text of the element.
+const TRANSLATED = { 'data-i18n': null, 'data-i18n-placeholder': 'placeholder', 'data-i18n-aria-label': 'aria-label' };
+const english = new Map();
+
+function translatePage(lang) {
+  for (const [marker, attribute] of Object.entries(TRANSLATED)) {
+    for (const el of document.querySelectorAll(`[${marker}]`)) {
+      const id = `${marker}:${el.getAttribute(marker)}`;
+      if (!english.has(id)) {
+        english.set(id, attribute ? el.getAttribute(attribute) : inlineCodeText(el));
+      }
+      const text = (lang === 'fr' && TEXT.fr[el.getAttribute(marker)]) || english.get(id);
+      if (attribute) {
+        el.setAttribute(attribute, text);
+      } else {
+        setTextWithInlineCode(el, text);
+      }
+    }
+  }
+}
+
+/** The text of an element, with its code parts between backticks. */
+function inlineCodeText(el) {
+  return Array.from(el.childNodes, (n) => (n.nodeName === 'CODE' ? `\`${n.textContent}\`` : n.textContent))
+    .join('')
+    .trim();
+}
+
 function applyLang(lang) {
-  const normalized = lang === 'fr' ? 'fr' : 'en';
-  document.documentElement.lang = normalized;
-  for (const el of document.querySelectorAll('[data-i18n]')) {
-    const k = el.getAttribute('data-i18n');
-    if (k && I18N[normalized][k]) {
-      setTextWithInlineCode(el, I18N[normalized][k]);
-    }
-  }
-  for (const el of document.querySelectorAll('[data-i18n-placeholder]')) {
-    const k = el.getAttribute('data-i18n-placeholder');
-    if (k && I18N[normalized][k]) {
-      el.setAttribute('placeholder', I18N[normalized][k]);
-    }
-  }
-  for (const el of document.querySelectorAll('[data-i18n-aria-label]')) {
-    const k = el.getAttribute('data-i18n-aria-label');
-    if (k && I18N[normalized][k]) {
-      el.setAttribute('aria-label', I18N[normalized][k]);
-    }
-  }
+  document.documentElement.lang = lang;
+  translatePage(lang);
   const langBtn = document.getElementById('lang-toggle');
   if (langBtn) {
-    langBtn.textContent = normalized === 'fr' ? 'EN' : 'FR';
-    langBtn.setAttribute('aria-label', normalized === 'fr' ? 'Switch language to English' : 'Passer en français');
+    langBtn.textContent = lang === 'fr' ? 'EN' : 'FR';
+    langBtn.setAttribute('aria-label', lang === 'fr' ? 'Switch to English' : 'Passer en français');
   }
-  if (window.__shinkenManifest) {
-    renderSkillsHub(window.__shinkenManifest);
-  }
+  document.querySelectorAll('.copy-btn').forEach((btn) => (btn.textContent = t('copy')));
+  applyTheme(currentTheme());
+  showOutage();
+  showLastChange();
+  if (skillsManifest) renderSkillsHub(skillsManifest);
 }
 
 function escapeHtml(str) {
@@ -408,414 +449,334 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-function initCopyButtons() {
-  for (const wrap of document.querySelectorAll('.code-wrap')) {
-    if (wrap.querySelector('.copy-btn')) continue;
-    const pre = wrap.querySelector('pre');
-    if (!pre) continue;
+function initCode() {
+  for (const code of document.querySelectorAll('.code-wrap pre code')) {
+    if (code.children.length === 0) {
+      code.innerHTML = escapeHtml(code.textContent).replace(
+        /(^|\s)(# .*)$/gm,
+        '$1<span class="tok-comment">$2</span>'
+      );
+    }
+  }
+  for (const wrap of document.querySelectorAll('.code-wrap:not([data-no-copy])')) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'copy-btn';
     btn.textContent = t('copy');
     btn.addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(pre.innerText.trim());
+        await navigator.clipboard.writeText(wrap.querySelector('pre').textContent.trim());
         btn.classList.add('copied');
         btn.textContent = t('copied');
-        setTimeout(() => {
-          btn.classList.remove('copied');
-          btn.textContent = t('copy');
-        }, 1600);
       } catch {
-        btn.textContent = 'Error';
+        btn.textContent = t('copy_failed');
       }
+      setTimeout(() => {
+        btn.classList.remove('copied');
+        btn.textContent = t('copy');
+      }, 1600);
     });
     wrap.appendChild(btn);
   }
 }
 
+/** Selects a tab on click, and with the arrow keys once the row has the focus. */
+function wireTabs(row, onSelect) {
+  const buttons = Array.from(row.querySelectorAll('.tab-btn'));
+  const select = (btn) => {
+    for (const b of buttons) {
+      b.classList.toggle('active', b === btn);
+      b.setAttribute('aria-selected', String(b === btn));
+      b.tabIndex = b === btn ? 0 : -1;
+    }
+    onSelect(btn);
+  };
+  buttons.forEach((btn, i) => {
+    btn.tabIndex = btn.classList.contains('active') ? 0 : -1;
+    btn.addEventListener('click', () => select(btn));
+    btn.addEventListener('keydown', (e) => {
+      const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key];
+      if (!step) return;
+      e.preventDefault();
+      const next = buttons[(i + step + buttons.length) % buttons.length];
+      next.focus();
+      select(next);
+    });
+  });
+  return select;
+}
+
 function initTabs() {
   for (const group of document.querySelectorAll('[data-tabs]')) {
-    const buttons = group.querySelectorAll('.tab-btn');
     const panels = group.querySelectorAll('.tab-panel');
-    buttons.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const target = btn.getAttribute('data-tab');
-        buttons.forEach((b) => {
-          const active = b === btn;
-          b.classList.toggle('active', active);
-          b.setAttribute('aria-selected', String(active));
-        });
-        panels.forEach((p) => {
-          p.classList.toggle('active', p.getAttribute('data-panel') === target);
-        });
-      });
+    wireTabs(group.querySelector('.tabs'), (btn) => {
+      panels.forEach((p) => p.classList.toggle('active', p.dataset.panel === btn.dataset.tab));
     });
   }
 }
 
-function formatDateShort(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toISOString().slice(0, 10);
+/** Status board of the home page: shows what the selected outage changes. */
+function showOutage() {
+  const board = document.getElementById('outage-board');
+  if (!board) return;
+  const outage = board.querySelector('input[name="outage"]:checked')?.value || 'none';
+  for (const node of board.querySelectorAll('.node')) {
+    node.dataset.normal ??= node.dataset.state;
+    node.dataset.state = OUTAGES[outage][node.dataset.node] || node.dataset.normal;
+    node.querySelector('.node-state').textContent = t(`state_${node.dataset.state}`);
+  }
+  for (const topic of ['checks', 'alerts', 'console']) {
+    document.getElementById(`out-${topic}`).textContent = t(`${outage}_${topic}`);
+  }
 }
 
-async function initGitHubStats() {
-  const starEl = document.getElementById('gh-stars');
-  const forkEl = document.getElementById('gh-forks');
-  const licenseEl = document.getElementById('gh-license');
-  const updatedEl = document.getElementById('gh-updated');
-  const issuesEl = document.getElementById('gh-issues');
-  if (!starEl && !forkEl && !licenseEl) return;
+let lastChange = null;
 
-  let data = null;
+function showLastChange() {
+  const date = new Date(lastChange || NaN);
+  if (Number.isNaN(date.getTime())) return;
+  document.getElementById('gh-updated').textContent = date.toLocaleDateString(currentLang(), { dateStyle: 'long' });
+  document.getElementById('gh-meta').hidden = false;
+}
+
+async function initLastChange() {
+  if (!document.getElementById('gh-meta')) return;
   try {
     const cached = JSON.parse(sessionStorage.getItem(CACHE_KEY) || 'null');
-    if (cached && Date.now() - cached.ts < CACHE_TTL_MS && cached.data) {
-      data = cached.data;
+    if (cached && Date.now() - cached.ts < CACHE_TTL_MS) lastChange = cached.data?.pushed_at;
+    if (!lastChange) {
+      const resp = await fetch(REPO_API, { headers: { Accept: 'application/vnd.github+json' } });
+      if (!resp.ok) return;
+      lastChange = (await resp.json()).pushed_at;
+      sessionStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data: { pushed_at: lastChange } }));
     }
   } catch {
-    data = null;
+    // Offline, or storage refused: the date is only a detail.
   }
-
-  if (!data) {
-    try {
-      const resp = await fetch(REPO_API, {
-        headers: { Accept: 'application/vnd.github+json' },
-      });
-      if (resp.ok) {
-        data = await resp.json();
-        try {
-          sessionStorage.setItem(CACHE_KEY, JSON.stringify({ ts: Date.now(), data }));
-        } catch {
-          // ignore
-        }
-      }
-    } catch {
-      data = null;
-    }
-  }
-
-  if (data) {
-    if (starEl && typeof data.stargazers_count === 'number') {
-      starEl.textContent = String(data.stargazers_count);
-    }
-    if (forkEl && typeof data.forks_count === 'number') {
-      forkEl.textContent = String(data.forks_count);
-    }
-    if (licenseEl && data.license && data.license.spdx_id) {
-      licenseEl.textContent = data.license.spdx_id;
-    }
-    if (updatedEl && data.pushed_at) {
-      updatedEl.textContent = formatDateShort(data.pushed_at);
-    }
-    if (issuesEl && typeof data.open_issues_count === 'number') {
-      issuesEl.textContent = String(data.open_issues_count);
-    }
-  }
+  showLastChange();
 }
 
-function initDocsSearch() {
+function initDocs() {
   const input = document.getElementById('docs-search');
   if (!input) return;
-  const sidebar = document.getElementById('docs-sidebar') || document.querySelector('.docs-sidebar');
+  const sidebar = document.getElementById('docs-sidebar');
   const tocToggle = document.getElementById('docs-toc-toggle');
   const tocLabel = document.getElementById('docs-toc-label');
   const sections = Array.from(document.querySelectorAll('.doc-section'));
-  const links = Array.from(document.querySelectorAll('.sidebar-link'));
-  const emptyMsg = document.getElementById('docs-empty');
+  const groups = Array.from(document.querySelectorAll('.toc-group'));
+  const isNarrow = () => window.matchMedia('(max-width: 1024px)').matches;
+  const linkOf = (id) => document.querySelector(`.sidebar-link[href="#${id}"]`);
+
+  for (const heading of document.querySelectorAll('.docs-content h2, .docs-content h3[id]')) {
+    const id = heading.id || heading.closest('.doc-section').id;
+    const anchor = document.createElement('a');
+    anchor.className = 'anchor';
+    anchor.href = `#${id}`;
+    anchor.textContent = '#';
+    anchor.setAttribute('aria-label', heading.textContent);
+    heading.append(anchor);
+  }
 
   const setTocOpen = (open) => {
-    if (!sidebar || !tocToggle) return;
     sidebar.classList.toggle('toc-open', open);
     tocToggle.setAttribute('aria-expanded', String(open));
   };
 
-  tocToggle?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const isOpen = sidebar?.classList.contains('toc-open') ?? false;
-    setTocOpen(!isOpen);
+  tocToggle.addEventListener('click', () => setTocOpen(!sidebar.classList.contains('toc-open')));
+  document.getElementById('docs-nav-drawer').addEventListener('click', (e) => {
+    if (e.target.closest('a') && isNarrow()) setTocOpen(false);
   });
-
-  links.forEach((link) => {
-    link.addEventListener('click', () => {
-      if (window.matchMedia('(max-width: 1024px)').matches) {
-        setTocOpen(false);
-      }
-      if (tocLabel && link.getAttribute('href')?.startsWith('#')) {
-        tocLabel.textContent = link.textContent.trim();
-      }
-    });
-  });
-
   document.addEventListener('click', (e) => {
-    if (sidebar?.classList.contains('toc-open') && !sidebar.contains(e.target)) {
-      setTocOpen(false);
-    }
+    if (!sidebar.contains(e.target)) setTocOpen(false);
   });
-
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && sidebar?.classList.contains('toc-open')) {
-      setTocOpen(false);
-    }
+    if (e.key === 'Escape') setTocOpen(false);
   });
 
-  const filterDocs = () => {
+  const showActive = (id) => {
+    document.querySelectorAll('.sidebar-link.active').forEach((l) => l.classList.remove('active'));
+    const link = linkOf(id);
+    if (!link) return;
+    link.classList.add('active');
+    if (!input.value.trim()) setLabel(link.textContent);
+  };
+  const setLabel = (text) => {
+    // The label is no longer the translated "Sections" once it names one.
+    tocLabel.removeAttribute('data-i18n');
+    tocLabel.textContent = text;
+  };
+
+  input.addEventListener('input', () => {
     const q = input.value.trim().toLowerCase();
-    let visible = 0;
-    const matchedIds = new Set();
-    for (const sec of sections) {
-      const text = (sec.getAttribute('data-keywords') || '') + ' ' + sec.textContent;
-      const hit = !q || text.toLowerCase().includes(q);
-      sec.classList.toggle('search-dim', !hit);
-      if (hit) {
-        visible++;
-        if (sec.id) matchedIds.add(sec.id);
-      }
+    const matches = sections.filter((s) => `${s.dataset.keywords} ${s.textContent}`.toLowerCase().includes(q));
+    sections.forEach((s) => s.classList.toggle('search-dim', !matches.includes(s)));
+    groups.forEach((g) => {
+      const id = g.querySelector('.sidebar-link').getAttribute('href').slice(1);
+      g.hidden = !matches.some((s) => s.id === id);
+    });
+    document.getElementById('docs-empty').hidden = matches.length > 0;
+    if (q) {
+      setLabel(`${matches.length} / ${sections.length}`);
+    } else {
+      setLabel(document.querySelector('.sidebar-link.active').textContent);
     }
-    for (const link of links) {
-      const id = (link.getAttribute('href') || '').replace(/^#/, '');
-      link.style.display = !q || matchedIds.has(id) ? '' : 'none';
-    }
-    if (emptyMsg) {
-      emptyMsg.style.display = visible === 0 ? 'block' : 'none';
-    }
-    if (window.matchMedia('(max-width: 1024px)').matches) {
-      if (q) {
-        setTocOpen(true);
-        if (tocLabel) {
-          tocLabel.textContent = `${visible} / ${sections.length}`;
-        }
-      } else {
-        setTocOpen(false);
-        if (tocLabel) {
-          const active = links.find((l) => l.classList.contains('active'));
-          tocLabel.textContent = active ? active.textContent.trim() : t('toc_sections');
-        }
-      }
-    }
-  };
-
-  input.addEventListener('input', filterDocs);
-
-  // Active section scroll-spy
-  if ('IntersectionObserver' in window) {
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting && entry.target.id) {
-            let activeLink = null;
-            links.forEach((l) => {
-              const isMatch = l.getAttribute('href') === `#${entry.target.id}`;
-              l.classList.toggle('active', isMatch);
-              if (isMatch) activeLink = l;
-            });
-            if (activeLink && tocLabel && !input.value.trim()) {
-              tocLabel.textContent = activeLink.textContent.trim();
-            }
-          }
-        }
-      },
-      { rootMargin: '-18% 0px -70% 0px' }
-    );
-    sections.forEach((s) => observer.observe(s));
-  }
-}
-
-function initBackToTop() {
-  const btn = document.getElementById('back-to-top');
-  if (!btn) return;
-  const update = () => {
-    btn.classList.toggle('visible', window.scrollY > 420);
-  };
-  window.addEventListener('scroll', update, { passive: true });
-  btn.addEventListener('click', () => {
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (isNarrow()) setTocOpen(q !== '');
   });
-  update();
+
+  const observer = new IntersectionObserver(
+    (entries) => entries.filter((e) => e.isIntersecting).forEach((e) => showActive(e.target.id)),
+    { rootMargin: '-18% 0px -70% 0px' }
+  );
+  sections.forEach((s) => observer.observe(s));
+
+  const top = document.getElementById('back-to-top');
+  const updateTop = () => top.classList.toggle('visible', window.scrollY > 900);
+  window.addEventListener('scroll', updateTop, { passive: true });
+  top.addEventListener('click', () => window.scrollTo({ top: 0 }));
+  updateTop();
 }
+
+let modalOpener = null;
 
 function openPreviewModal(title, docs) {
-  const backdrop = document.getElementById('skill-modal');
-  const titleEl = document.getElementById('modal-title');
-  const tabsEl = document.getElementById('modal-tabs');
-  const bodyEl = document.getElementById('modal-body');
-  if (!backdrop || !titleEl || !tabsEl || !bodyEl) return;
-
-  titleEl.textContent = title;
-  tabsEl.innerHTML = '';
-
-  const showDoc = (doc, activeBtn) => {
-    tabsEl.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b === activeBtn));
-    bodyEl.innerHTML = `<div class="md-preview">${renderMarkdownSafe(doc.content)}</div>`;
-    bodyEl.scrollTop = 0;
-  };
-
-  docs.forEach((doc, idx) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'tab-btn';
-    btn.textContent = doc.label;
-    btn.addEventListener('click', () => showDoc(doc, btn));
-    tabsEl.appendChild(btn);
-    if (idx === 0) showDoc(doc, btn);
+  const tabs = document.getElementById('modal-tabs');
+  const body = document.getElementById('modal-body');
+  document.getElementById('modal-title').textContent = title;
+  tabs.innerHTML = docs
+    .map((d, i) => `<button type="button" class="tab-btn" role="tab" data-tab="${i}">${escapeHtml(d.label)}</button>`)
+    .join('');
+  const select = wireTabs(tabs, (btn) => {
+    body.innerHTML = `<div class="md-preview">${renderMarkdownSafe(docs[btn.dataset.tab].content)}</div>`;
+    body.scrollTop = 0;
   });
+  select(tabs.firstElementChild);
 
-  backdrop.classList.add('open');
-  backdrop.setAttribute('aria-hidden', 'false');
+  modalOpener = document.activeElement;
+  document.getElementById('skill-modal').classList.add('open');
+  document.getElementById('skill-modal').setAttribute('aria-hidden', 'false');
+  document.body.style.overflow = 'hidden';
+  document.getElementById('modal-close').focus();
 }
 
 function initModal() {
   const backdrop = document.getElementById('skill-modal');
-  const closeBtn = document.getElementById('modal-close');
   if (!backdrop) return;
   const close = () => {
     backdrop.classList.remove('open');
     backdrop.setAttribute('aria-hidden', 'true');
+    document.body.style.overflow = '';
+    modalOpener?.focus();
   };
-  if (closeBtn) closeBtn.addEventListener('click', close);
+  document.getElementById('modal-close').addEventListener('click', close);
   backdrop.addEventListener('click', (e) => {
     if (e.target === backdrop) close();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && backdrop.classList.contains('open')) close();
+    if (!backdrop.classList.contains('open')) return;
+    if (e.key === 'Escape') close();
+    if (e.key !== 'Tab') return;
+    // The focus stays in the window while it is open.
+    const stops = Array.from(backdrop.querySelectorAll('button, a[href], [tabindex="0"]')).filter(
+      (el) => el.tabIndex >= 0
+    );
+    const edge = e.shiftKey ? stops[0] : stops.at(-1);
+    if (document.activeElement === edge) {
+      e.preventDefault();
+      (e.shiftKey ? stops.at(-1) : stops[0]).focus();
+    }
   });
 }
 
-function renderSkillsHub(manifest) {
-  const bundleZipLink = document.getElementById('bundle-zip-btn');
-  const bundleTgzLink = document.getElementById('bundle-tgz-btn');
-  const bundleChecksum = document.getElementById('bundle-checksum');
-  const bundleStats = document.getElementById('bundle-stats');
-  const grid = document.getElementById('skills-grid');
-  const extras = document.getElementById('extras-grid');
-  const lang = currentLang();
+let skillsManifest = null;
 
-  if (bundleZipLink && manifest.plugin?.zip) {
-    bundleZipLink.href = manifest.plugin.zip.url;
-    bundleZipLink.textContent = `${t('download_zip')} (${formatBytes(manifest.plugin.zip.size)})`;
-  }
-  if (bundleTgzLink && manifest.plugin?.tarGz) {
-    bundleTgzLink.href = manifest.plugin.tarGz.url;
-    bundleTgzLink.textContent = `${t('download_tgz')} (${formatBytes(manifest.plugin.tarGz.size)})`;
-  }
-  if (bundleStats && manifest.plugin) {
-    bundleStats.textContent = `${manifest.skills.length} ${t('bundle_skills_unit')} · ${manifest.plugin.fileCount} ${t('bundle_files_unit')}`;
-  }
-  if (bundleChecksum && manifest.plugin?.zip) {
-    bundleChecksum.innerHTML =
-      `SHA-256 (.zip): <code>${escapeHtml(manifest.plugin.zip.sha256)}</code> · ` +
-      `SHA-256 (.tar.gz): <code>${escapeHtml(manifest.plugin.tarGz.sha256)}</code>`;
-  }
+function downloadRow({ title, id, meta, text, links, sha256, preview }) {
+  const row = document.createElement('article');
+  row.className = 'row';
+  row.innerHTML = `
+    <div>
+      <h3${id ? '' : ' class="mono"'}>${escapeHtml(title)}</h3>
+      ${id ? `<div class="mono">${escapeHtml(id)}</div>` : ''}
+      <div class="meta">${escapeHtml(meta)}</div>
+    </div>
+    <div>
+      <p>${escapeHtml(text)}</p>
+      <div class="actions">
+        ${links.map((l) => `<a class="btn btn-sm" href="${safeHref(l.url)}" download="${escapeHtml(l.name)}">${escapeHtml(l.label)}</a>`).join('')}
+        ${preview ? `<button type="button" class="btn btn-sm">${escapeHtml(t('preview_btn'))}</button>` : ''}
+      </div>
+      <div class="checksum-line mono">SHA-256 ${escapeHtml(sha256)}</div>
+    </div>`;
+  row.querySelector('button')?.addEventListener('click', () => openPreviewModal(title, preview));
+  return row;
+}
 
-  if (grid) {
-    grid.innerHTML = '';
-    for (const skill of manifest.skills || []) {
-      const card = document.createElement('article');
-      card.className = 'skill-card';
-      const displayTitle = lang === 'fr' && skill.titleFr ? skill.titleFr : skill.title;
-      const chips = (skill.files || [])
-        .map((f) => `<span class="file-chip mono">${escapeHtml(f.path)}</span>`)
-        .join('');
+function renderSkillsHub({ plugin, skills, rules, scripts }) {
+  const fr = currentLang() === 'fr';
+  document.getElementById('bundle-zip-btn').textContent = `${t('download_zip')} (${formatBytes(plugin.zip.size)})`;
+  document.getElementById('bundle-tgz-btn').textContent = `${t('download_tgz')} (${formatBytes(plugin.tarGz.size)})`;
+  document.getElementById('bundle-checksum').innerHTML =
+    `SHA-256 .zip ${escapeHtml(plugin.zip.sha256)}<br />SHA-256 .tar.gz ${escapeHtml(plugin.tarGz.sha256)}`;
 
-      card.innerHTML = `
-        <div>
-          <div class="skill-card-top">
-            <span class="pill pill-emerald">${escapeHtml(skill.category)}</span>
-            <span class="pill">${escapeHtml(skill.badge)} · ${escapeHtml(formatBytes(skill.zipSize))}</span>
-          </div>
-          <h3>${escapeHtml(displayTitle)}</h3>
-          <div class="skill-id mono">${escapeHtml(skill.id)}</div>
-          <p class="skill-desc">${escapeHtml(skill.description)}</p>
-          <div class="file-chips">${chips}</div>
-        </div>
-        <div>
-          <div class="skill-actions">
-            <a class="btn btn-primary btn-sm" href="${safeHref(skill.zipUrl)}" download>${escapeHtml(t('download_zip'))}</a>
-            <a class="btn btn-secondary btn-sm" href="${safeHref(skill.rawSkillUrl)}" download="${escapeHtml(skill.id)}-SKILL.md">${escapeHtml(t('download_skill_md'))}</a>
-            <button type="button" class="btn btn-ghost btn-sm" data-preview-skill="${escapeHtml(skill.id)}">${escapeHtml(t('preview_btn'))}</button>
-          </div>
-          <div class="checksum-line mono">SHA-256: ${escapeHtml(skill.zipSha256.slice(0, 24))}…</div>
-        </div>
-      `;
+  document.getElementById('skills-grid').replaceChildren(
+    ...skills.map((s) =>
+      downloadRow({
+        title: fr ? s.titleFr : s.title,
+        id: s.id,
+        meta: formatBytes(s.zipSize),
+        text: fr ? s.summaryFr : s.summary,
+        links: [
+          { url: s.zipUrl, name: `skill-${s.id}.zip`, label: t('download_zip') },
+          { url: s.rawSkillUrl, name: `${s.id}-SKILL.md`, label: 'SKILL.md' },
+        ],
+        sha256: s.zipSha256,
+        preview: [
+          { label: 'SKILL.md', content: s.markdown },
+          ...(s.references || []).map((r) => ({ label: r.name, content: r.content })),
+        ],
+      })
+    )
+  );
 
-      const previewBtn = card.querySelector('[data-preview-skill]');
-      if (previewBtn) {
-        previewBtn.addEventListener('click', () => {
-          const docs = [{ label: 'SKILL.md', content: skill.markdown }];
-          for (const ref of skill.references || []) {
-            docs.push({ label: ref.name, content: ref.content });
-          }
-          openPreviewModal(`${displayTitle} (${skill.id})`, docs);
-        });
-      }
-      grid.appendChild(card);
-    }
-  }
-
-  if (extras) {
-    extras.innerHTML = '';
-    if (manifest.rules) {
-      const ruleCard = document.createElement('article');
-      ruleCard.className = 'card';
-      ruleCard.innerHTML = `
-        <div class="card-icon cyan">RULE</div>
-        <h3>rules/AGENTS.md</h3>
-        <p>${escapeHtml(formatBytes(manifest.rules.size))} · ${escapeHtml(t('rules_desc'))}</p>
-        <div class="skill-actions" style="margin-top:14px">
-          <a class="btn btn-secondary btn-sm" href="${safeHref(manifest.rules.url)}" download="AGENTS.md">Download AGENTS.md</a>
-          <button type="button" class="btn btn-ghost btn-sm" id="preview-rules-btn">${escapeHtml(t('preview_btn'))}</button>
-        </div>
-      `;
-      ruleCard.querySelector('#preview-rules-btn')?.addEventListener('click', () => {
-        openPreviewModal('Operational Rules (AGENTS.md)', [{ label: 'AGENTS.md', content: manifest.rules.content }]);
-      });
-      extras.appendChild(ruleCard);
-    }
-
-    for (const sc of manifest.scripts || []) {
-      const scCard = document.createElement('article');
-      scCard.className = 'card';
-      scCard.innerHTML = `
-        <div class="card-icon">${sc.name.endsWith('.ps1') ? 'PS1' : 'SH'}</div>
-        <h3 class="mono">${escapeHtml(sc.name)}</h3>
-        <p>${escapeHtml(sc.platform)} · ${escapeHtml(formatBytes(sc.size))} · ${escapeHtml(t('script_desc_suffix'))}</p>
-        <div class="skill-actions" style="margin-top:14px">
-          <a class="btn btn-secondary btn-sm" href="${safeHref(sc.rawUrl)}" download="${escapeHtml(sc.name)}">Download ${escapeHtml(sc.name)}</a>
-        </div>
-        <div class="checksum-line mono">SHA-256: ${escapeHtml(sc.sha256.slice(0, 24))}…</div>
-      `;
-      extras.appendChild(scCard);
-    }
-  }
+  document.getElementById('extras-grid').replaceChildren(
+    downloadRow({
+      title: rules.name,
+      meta: formatBytes(rules.size),
+      text: t('rules_desc'),
+      links: [{ url: rules.url, name: rules.name, label: t('download_file') }],
+      sha256: rules.sha256,
+      preview: [{ label: rules.name, content: rules.content }],
+    }),
+    ...scripts.map((s) =>
+      downloadRow({
+        title: s.name,
+        meta: formatBytes(s.size),
+        text: `${t('script_desc')} ${s.platform}.`,
+        links: [{ url: s.rawUrl, name: s.name, label: t('download_file') }],
+        sha256: s.sha256,
+      })
+    )
+  );
 }
 
 async function initSkillsHub() {
-  const grid = document.getElementById('skills-grid');
-  if (!grid) return;
+  if (!document.getElementById('skills-grid')) return;
   try {
     const resp = await fetch('./skills-manifest.json');
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const manifest = await resp.json();
-    window.__shinkenManifest = manifest;
-    renderSkillsHub(manifest);
+    skillsManifest = await resp.json();
+    renderSkillsHub(skillsManifest);
   } catch (err) {
     console.warn('Could not load skills-manifest.json:', err);
   }
 }
 
-function init() {
-  applyTheme(getStored('shinken_site_theme', 'dark'));
-  applyLang(currentLang());
-
-  document.getElementById('theme-toggle')?.addEventListener('click', () => {
-    const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+function initNav() {
+  document.getElementById('theme-toggle').addEventListener('click', () => {
+    const next = currentTheme() === 'light' ? 'dark' : 'light';
     setStored('shinken_site_theme', next);
     applyTheme(next);
   });
-
-  document.getElementById('lang-toggle')?.addEventListener('click', () => {
+  document.getElementById('lang-toggle').addEventListener('click', () => {
     const next = currentLang() === 'fr' ? 'en' : 'fr';
     setStored('shinken_site_lang', next);
     applyLang(next);
@@ -823,31 +784,28 @@ function init() {
 
   const menuBtn = document.getElementById('mobile-menu-btn');
   const navLinks = document.getElementById('nav-links');
-  const closeNav = () => {
-    navLinks?.classList.remove('open');
-    menuBtn?.setAttribute('aria-expanded', 'false');
-  };
-  menuBtn?.addEventListener('click', (e) => {
-    e.stopPropagation();
-    const open = navLinks?.classList.toggle('open') ?? false;
+  const setOpen = (open) => {
+    navLinks.classList.toggle('open', open);
     menuBtn.setAttribute('aria-expanded', String(open));
-  });
-  navLinks?.querySelectorAll('a').forEach((a) => a.addEventListener('click', closeNav));
+  };
+  menuBtn.addEventListener('click', () => setOpen(!navLinks.classList.contains('open')));
   document.addEventListener('click', (e) => {
-    if (navLinks?.classList.contains('open') && !navLinks.contains(e.target) && !menuBtn?.contains(e.target)) {
-      closeNav();
-    }
+    if (!menuBtn.contains(e.target)) setOpen(false);
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeNav();
+    if (e.key === 'Escape') setOpen(false);
   });
+}
 
-  initCopyButtons();
+function init() {
+  initNav();
+  initCode();
+  applyLang(currentLang());
   initTabs();
   initModal();
-  initGitHubStats();
-  initDocsSearch();
-  initBackToTop();
+  initDocs();
+  document.getElementById('outage-board')?.addEventListener('change', showOutage);
+  initLastChange();
   initSkillsHub();
 }
 
