@@ -20,7 +20,7 @@ Read [triggers-packs-plugins.md](./references/triggers-packs-plugins.md) for the
 ### 1. Write Safe Declarative Triggers (`define trigger`)
 Replace legacy Python `.trig` scripts with AST-evaluated triggers evaluated before the FSM:
 - Supported actions: `set_exit_code`, `set_output`, `add_metric`, `set_business_impact`.
-- Supported condition helpers: `state`, `exit_code`, `output`, `host`, `service`, `business_impact`, `metric("name")`, `contains(a, b)`, `startswith(a, b)`, `matches(a, "regex")`, `&&`, `||`, `!`.
+- A condition compares a field with a literal: `state`, `exit_code`, `output`, `host`, `service`, `business_impact` or `metric("name")`, then `==`, `!=`, `<`, `<=`, `>`, `>=`, `=~` (regex) or `!~`. Combine with `&&`, `||`, `!` and parentheses. There are no functions such as `contains()`: write `output =~ "timeout"`.
 - Attach via `triggers my-trigger-1,my-trigger-2` on any host or service.
 
 ### 2. Create or Install Reusable Monitoring Packs
@@ -44,9 +44,11 @@ Replace legacy Python `.trig` scripts with AST-evaluated triggers evaluated befo
 ### 4. Auto-Remediation Event Handlers & Custom Notifications
 - Built-in notifiers/remediators on Reactionner:
   - `builtin://notify_smtp` (uses `SHINKEN_SMTP_HOST`, `SHINKEN_SMTP_PORT`, `SHINKEN_SMTP_USER`, `SHINKEN_SMTP_PASSWORD`, `SHINKEN_SMTP_FROM`)
-  - `builtin://notify_webhook <url>` (JSON payload with automatic retry)
+  - `builtin://notify_webhook <url>` (JSON payload, tried again only when it is certain that nothing was delivered)
   - `builtin://notify_log`
   - `builtin://remediate_webhook <url>` / `builtin://remediate_log`
+- Private addresses are refused by default. To reach an internal mail relay or webhook, set `SHINKEN_NOTIFIER_ALLOWED_CIDRS` (preferred) or `SHINKEN_ALLOW_PRIVATE_NOTIFIERS=true`.
+- An external notification script sends the alert once, then exits `0`. Exit `75` only when it is certain that nothing was sent: Shinken-Go then tries again later. With any other code, or a timeout, the alert may have left: it is reported as *unconfirmed* and not sent again.
 - Wire `event_handler <command>` and `event_handler_enabled 1` on hosts/services; Reactionner executes on SOFT/HARD transitions and recoveries.
 
 ### 5. Author Network Discovery Rules (`define discoveryrule`)

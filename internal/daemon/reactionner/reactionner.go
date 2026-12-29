@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -62,14 +64,20 @@ type Daemon struct {
 	active         bool
 	configured     bool
 	configHash     string
+	configGen      uint64
 	schedulers     []rpc.PeerEndpoint
 	leaderEpoch    atomic.Int64
 	schedulerEpoch atomic.Int64
 	flusher        atomic.Pointer[schedulerActionHub]
+	pruneMu        sync.Mutex
+	prunedGen      uint64
 
 	pollCursor atomic.Uint64
 	sent       atomic.Int64
 	errors     atomic.Int64
+
+	instanceID string
+	ledger     *ledger
 }
 
 func New(opts Options) (*Daemon, error) {
@@ -114,6 +122,9 @@ func New(opts Options) (*Daemon, error) {
 		notifier:  opts.Notifier,
 		client:    client,
 		startedAt: opts.Clock.Now(),
+
+		instanceID: uuid.NewString(),
+		ledger:     newLedger(opts.Clock),
 	}, nil
 }
 
@@ -122,6 +133,7 @@ func (d *Daemon) Handler() http.Handler {
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
 	return rpc.RequestIDMiddleware(mux)
 }
@@ -215,6 +227,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		func(_ context.Context, j actionJob) {
 			d.executeAction(execCtx, j, flusher)
 		},
+		func(j actionJob) { d.returnUnsent(j, flusher) },
 		flusher.closeAndWait,
 		flushCancel,
 		execCancel,
@@ -222,11 +235,34 @@ func (d *Daemon) Run(ctx context.Context) error {
 	return nil
 }
 
+// returnUnsent gives an alert back to its Scheduler, which hands it to another Reactionner.
+func (d *Daemon) returnUnsent(j actionJob, flusher *schedulerActionHub) {
+	res := domain.NotificationResult{
+		RequestID:        j.act.ID,
+		Kind:             j.act.Kind,
+		ObjectType:       j.act.ObjectType,
+		HostName:         j.act.HostName,
+		ServiceDesc:      j.act.ServiceDesc,
+		NotificationType: j.act.NotificationType,
+		State:            j.act.State,
+		ContactName:      j.act.ContactName,
+		CommandName:      j.act.CommandName,
+		SentAt:           d.clk.Now(),
+		ReactionnerName:  d.opts.Name,
+		Attempt:          j.act.Attempt,
+		NotSent:          true,
+		Error:            "reactionner stopped before sending the alert",
+	}
+	res.Output = res.Error
+	d.ledger.finish(j.act.ID, res)
+	flusher.enqueue(j.schedURL, res)
+}
+
 func (d *Daemon) executeAction(execCtx context.Context, j actionJob, flusher *schedulerActionHub) {
 	res := d.sendAction(execCtx, j.act)
-	if execCtx.Err() != nil {
-		// Notification aborted solely by local daemon shutdown drain timeout:
-		// never submit synthetic failure results back to Scheduler.
+	if execCtx.Err() != nil && !res.NotSent {
+		// Cut short by the shutdown drain timeout: it may or may not have left. The Scheduler
+		// gets no answer and reports the alert as unconfirmed.
 		d.logger.Debug("discarding notification aborted by local shutdown",
 			"request_id", j.act.ID, "host", j.act.HostName, "service", j.act.ServiceDesc)
 		return
@@ -235,6 +271,8 @@ func (d *Daemon) executeAction(execCtx context.Context, j actionJob, flusher *sc
 		res.RequestID = j.act.ID
 	}
 	res.ReactionnerName = d.opts.Name
+	res.Attempt = j.act.Attempt
+	d.ledger.finish(j.act.ID, res)
 	if res.Success {
 		d.sent.Add(1)
 	} else {
@@ -271,10 +309,13 @@ func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan actionJob, ps *
 
 func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedURL string, maxLease int) {
 	le, se := d.epochsForSchedulerURL(schedURL)
-	leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	// Alerts are ours as soon as the Scheduler answers: a shutdown must not cut the answer
+	// short, or nobody would know whether they were sent.
+	leaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	resp, err := d.client.LeaseActions(leaseCtx, schedURL, rpc.LeaseActionsRequest{
 		ReactionnerName: d.opts.Name,
+		InstanceID:      d.instanceID,
 		Realm:           d.opts.Realm,
 		Max:             maxLease,
 		LeaderEpoch:     le,
@@ -286,14 +327,25 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedUR
 		}
 		return
 	}
+	flusher := d.flusher.Load()
 	for _, act := range resp.Actions {
-		if ctx.Err() != nil {
-			return
+		isNew, previous := d.ledger.receive(act.ID)
+		if !isNew {
+			if previous != nil && flusher != nil {
+				flusher.enqueue(schedURL, *previous)
+			}
+			continue
 		}
-		select {
-		case jobs <- actionJob{schedURL: schedURL, act: act}:
-		case <-ctx.Done():
-			return
+		job := actionJob{schedURL: schedURL, act: act}
+		if ctx.Err() == nil {
+			select {
+			case jobs <- job:
+				continue
+			case <-ctx.Done():
+			}
+		}
+		if flusher != nil {
+			d.returnUnsent(job, flusher)
 		}
 	}
 }
@@ -352,12 +404,6 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		satellite.WriteDecodeError(w, err)
 		return
 	}
-	curLeader := d.leaderEpoch.Load()
-	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
-		return
-	}
-	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
 	maxSchedEpoch := req.SchedulerEpoch
 	activeURLs := make(map[string]bool, len(req.Peers.Schedulers))
 	for _, s := range req.Peers.Schedulers {
@@ -368,15 +414,31 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 			activeURLs[s.BaseURL()] = true
 		}
 	}
-	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
+
 	d.mu.Lock()
+	curLeader := d.leaderEpoch.Load()
+	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
+		d.mu.Unlock()
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return
+	}
+	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
+	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
 	d.active = req.Active
 	d.configured = true
 	d.configHash = req.ConfigHash
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
+	d.configGen++
+	gen := d.configGen
+	hub := d.flusher.Load()
 	d.mu.Unlock()
-	if hub := d.flusher.Load(); hub != nil {
-		hub.prune(activeURLs)
+	if hub != nil {
+		d.pruneMu.Lock()
+		if gen >= d.prunedGen {
+			d.prunedGen = gen
+			hub.prune(activeURLs)
+		}
+		d.pruneMu.Unlock()
 	}
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

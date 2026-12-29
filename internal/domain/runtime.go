@@ -235,6 +235,9 @@ type NotificationRequest struct {
 	CreatedAt        time.Time        `json:"created_at"`
 	Realm            string           `json:"realm"`
 	Scheduler        string           `json:"scheduler"`
+	// Attempt numbers the hand-overs of this alert, from 1. The result carries it back, so a
+	// late report about one attempt is never mistaken for the outcome of the next.
+	Attempt int `json:"attempt,omitempty"`
 }
 
 // NotificationResult captures delivery outcome from a Reactionner.
@@ -253,6 +256,10 @@ type NotificationResult struct {
 	SentAt           time.Time        `json:"sent_at"`
 	ReactionnerName  string           `json:"reactionner_name,omitempty"`
 	Error            string           `json:"error,omitempty"`
+	// NotSent is set on a failure when it is certain that nothing left, so trying again cannot
+	// repeat the alert. Any other failure is ambiguous and must not be retried.
+	NotSent bool `json:"not_sent,omitempty"`
+	Attempt int  `json:"attempt,omitempty"`
 }
 
 // NotificationLogEntry records a dispatched alert.
@@ -454,6 +461,17 @@ const (
 	BrokConfigSnapshot  BrokType = "config_snapshot"
 	BrokContactDowntime BrokType = "contact_downtime"
 )
+
+// Known reports whether this version knows what to do with the event.
+func (t BrokType) Known() bool {
+	switch t {
+	case BrokInitialSync, BrokHostStatus, BrokServiceStatus, BrokStateHistory, BrokPerfdata, BrokDowntime,
+		BrokAcknowledgement, BrokComment, BrokCommentDelete, BrokNotification, BrokDaemonStatus,
+		BrokConfigSnapshot, BrokContactDowntime:
+		return true
+	}
+	return false
+}
 
 // Brok is the typed event envelope transported from Schedulers to Brokers.
 type Brok struct {

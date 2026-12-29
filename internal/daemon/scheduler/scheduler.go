@@ -18,6 +18,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/timeperiod"
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
@@ -30,8 +31,6 @@ const (
 	defaultHeartbeatLeaseTTL    = 15 * time.Second
 	defaultMaxActionQueue       = 65536
 	defaultMaxNotificationTries = 5
-	defaultOutboxOpTimeout      = 3 * time.Second
-	defaultOutboxSweepInterval  = 5 * time.Second
 	perBrokerHydrationTimeout   = 4 * time.Second
 )
 
@@ -45,30 +44,6 @@ var (
 	// ErrHydrationFailed is returned when retention hydration fails across all configured Brokers.
 	ErrHydrationFailed = errors.New("retention hydration failed across all configured brokers")
 )
-
-// OutboxEntry mirrors durable alert outbox records without coupling Scheduler to internal/store.
-type OutboxEntry struct {
-	ID             string
-	IdempotencyKey string
-	SchedulerName  string
-	Request        domain.NotificationRequest
-	Attempts       int
-	MaxAttempts    int
-	NextAttemptAt  time.Time
-	Status         string // "pending" | "delivered" | "dead_letter"
-	LastError      string
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
-}
-
-// NotificationOutbox is an optional consumer-owned durable alert outbox interface.
-type NotificationOutbox interface {
-	EnqueueOutbox(ctx context.Context, entry OutboxEntry) error
-	MarkOutboxDelivered(ctx context.Context, id string) error
-	MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error
-	LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]OutboxEntry, error)
-	LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]OutboxEntry, error)
-}
 
 // Options configures a Scheduler daemon.
 type Options struct {
@@ -88,7 +63,12 @@ type Options struct {
 	MaxNotificationAttempts int
 	HydrationTimeout        time.Duration
 	HeartbeatLeaseTTL       time.Duration
-	Outbox                  NotificationOutbox
+	// Outbox is the register shared with the other Schedulers. Without it, alerts sent by a
+	// Scheduler that is being replaced cannot be told from those of its replacement.
+	Outbox store.NotificationOutboxStore
+	// StateDir is where a Scheduler known to be alone records the alerts it sends while the
+	// Outbox is unreachable. When empty, alerts wait for the Outbox.
+	StateDir string
 }
 
 // Daemon implements the Shinken Scheduler role: owns scheduling queues, FSM,
@@ -157,57 +137,58 @@ type Daemon struct {
 	activeSvcDowntimes  map[domain.ServiceKey]int
 	hasActiveDowntime   bool
 
-	heaps           map[string]*checkHeap
-	queuedKeys      map[string]*scheduledItem
-	inflight        map[string]*inflightLease
-	inflightHeap    leaseHeap
-	actionQueues    map[string]*realmActionQueue
-	actionCount     int
-	actionRRIdx     int
-	inflightAct     map[string]*inflightAction
-	inflightActHeap actionLeaseHeap
+	checkQueue
+	alerts alertQueue
+
+	// alone is set by the Arbiter when no other Scheduler can exist for these hosts.
+	alone bool
+	// owned is what the register last answered about the hosts of this process, and disowned
+	// is set when it later refused an alert because another process owns the host.
+	owned           ownership
+	disowned        bool
 	lastOutboxSweep time.Time
+	arbiterSilent   bool
+	// recovered lists the alerts of a previous process whose outcome is unknown, until they
+	// are reported.
+	recovered []domain.OutboxEntry
 
 	// lastBrokDone orders off-lock brok marshaling commits strictly in mu-release order.
 	lastBrokDone *brokSlot
 
-	// outboxMu protects outboxQueue (leaf lock; may be acquired under mu or outboxDrainMu).
-	// outboxDrainMu serializes durable outbox RPC/SQL execution in strict FIFO order without holding mu.
-	outboxMu      sync.Mutex
-	outboxQueue   []outboxOp
-	outboxDrainMu sync.Mutex
+	// register is nil without an Outbox. It has its own locks and never takes mu.
+	register *alertRegister
 
-	// brokMu protects ONLY the circular brok ring buffer (separate from mu; never acquires mu).
-	brokMu      sync.Mutex
-	brokSeq     uint64
-	brokRing    []domain.Brok
-	brokHead    int
-	brokCount   int
-	brokBaseSeq uint64
+	brokStream
 
 	// Lock-free health/fencing/telemetry state read by Info() and /rpc/ping without locking.
 	activeAtomic           atomic.Bool
+	activeGen              atomic.Uint64
 	draining               atomic.Bool
 	watchdogArmed          atomic.Bool
 	heartbeatLeaseTTLNano  atomic.Int64
 	configHashVal          atomic.Value // string
 	leaderEpoch            atomic.Int64
 	schedulerEpoch         atomic.Int64
+	recordedLeaderEpoch    atomic.Int64
+	recordedSchedulerEpoch atomic.Int64
+	needsConfig            atomic.Bool
 	lastArbiterContactNano atomic.Int64
 	reqSeq                 atomic.Uint64
 
-	statChecksScheduled   atomic.Int64
-	statChecksExecuted    atomic.Int64
-	statChecksInFlight    atomic.Int64
-	statActionsQueued     atomic.Int64
-	statActionsSent       atomic.Int64
-	statBroksEmitted      atomic.Int64
-	statHostCount         atomic.Int64
-	statServiceCount      atomic.Int64
-	statErrors            atomic.Int64
-	statStaleResults      atomic.Int64
-	statDroppedActions    atomic.Int64
-	statDeadLetterActions atomic.Int64
+	statChecksScheduled    atomic.Int64
+	statChecksExecuted     atomic.Int64
+	statChecksInFlight     atomic.Int64
+	statActionsQueued      atomic.Int64
+	statActionsSent        atomic.Int64
+	statBroksEmitted       atomic.Int64
+	statHostCount          atomic.Int64
+	statServiceCount       atomic.Int64
+	statErrors             atomic.Int64
+	statStaleResults       atomic.Int64
+	statDroppedActions     atomic.Int64
+	statDeadLetterActions  atomic.Int64
+	statUnconfirmedActions atomic.Int64
+	statAlertsHeld         atomic.Int64
 }
 
 func generateBootID() string {
@@ -295,12 +276,21 @@ func New(opts Options) (*Daemon, error) {
 		comments:             make(map[string]domain.Comment),
 		activeHostDowntimes:  make(map[string]int),
 		activeSvcDowntimes:   make(map[domain.ServiceKey]int),
-		heaps:                make(map[string]*checkHeap),
-		queuedKeys:           make(map[string]*scheduledItem),
-		inflight:             make(map[string]*inflightLease),
-		actionQueues:         make(map[string]*realmActionQueue),
-		inflightAct:          make(map[string]*inflightAction),
-		brokRing:             make([]domain.Brok, opts.MaxBroks),
+		checkQueue:           newCheckQueue(),
+		alerts:               newAlertQueue(opts.MaxActionQueue),
+		brokStream:           newBrokStream(opts.MaxBroks, opts.Clock.Now()),
+	}
+	if opts.Outbox != nil {
+		d.register = newAlertRegister(opts.Outbox, d.alertOwner(0, 0).ID, opts.Clock, logger)
+		if opts.StateDir != "" {
+			journal, left, err := openAlertJournal(opts.StateDir, opts.Name)
+			if err != nil {
+				logger.Warn("no local alert journal: alerts will wait whenever the database is unreachable", "err", err)
+			} else {
+				d.register.journal = journal
+				d.recovered = d.register.recover(left)
+			}
+		}
 	}
 	d.configHashVal.Store("")
 	if opts.HeartbeatLeaseTTL > 0 {
@@ -331,6 +321,9 @@ func (d *Daemon) StaleResults() int64 { return d.statStaleResults.Load() }
 // DroppedActions returns the count of shed notifications when the action queue was at capacity.
 func (d *Daemon) DroppedActions() int64 { return d.statDroppedActions.Load() }
 
+// UnconfirmedActions returns how many alerts may or may not have been sent.
+func (d *Daemon) UnconfirmedActions() int64 { return d.statUnconfirmedActions.Load() }
+
 // DeadLetterActions returns the count of notifications dead-lettered after exhausting retries.
 func (d *Daemon) DeadLetterActions() int64 { return d.statDeadLetterActions.Load() }
 
@@ -351,7 +344,8 @@ func (d *Daemon) effectiveHeartbeatLeaseTTL() time.Duration {
 	return 0
 }
 
-// Run ticks maintenance (self-fencing watchdog, expired leases, downtimes) until ctx is cancelled.
+// Run ticks maintenance (expired leases, downtimes, freshness) and writes the alert register
+// until ctx is cancelled.
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
 	d.mu.Lock()
@@ -362,6 +356,25 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.baseCtx = nil
 		d.mu.Unlock()
 	}()
+	if d.register != nil {
+		var writer sync.WaitGroup
+		writer.Add(1)
+		d.register.running.Store(true)
+		go func() {
+			defer writer.Done()
+			d.runRegisterWriter(ctx)
+		}()
+		defer func() {
+			writer.Wait()
+			d.register.running.Store(false)
+			fctx, cancel := context.WithTimeout(context.Background(), registerStopTimeout)
+			defer cancel()
+			d.register.flush(fctx)
+			if d.register.journal != nil {
+				d.register.journal.close()
+			}
+		}()
+	}
 	ticker := d.clk.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -375,50 +388,46 @@ func (d *Daemon) Run(ctx context.Context) error {
 }
 
 func (d *Daemon) tick() {
-	var (
-		commit    brokCommit
-		outboxOps []outboxOp
-	)
 	d.mu.Lock()
-	if !d.active {
-		d.mu.Unlock()
-		return
-	}
 	now := d.clk.Now()
-
-	// Self-fencing heartbeat watchdog: if no valid Arbiter heartbeat/config push arrived
-	// within the lease TTL, auto-demote and clear active queues to prevent split-brain.
-	if ttl := d.effectiveHeartbeatLeaseTTL(); ttl > 0 {
-		if lastNano := d.lastArbiterContactNano.Load(); lastNano > 0 {
-			lastContact := time.Unix(0, lastNano).UTC()
-			if now.Sub(lastContact) >= ttl {
-				d.logger.Warn("arbiter heartbeat lease expired; self-fencing scheduler",
-					"elapsed", now.Sub(lastContact),
-					"lease_ttl", ttl,
-					"leader_epoch", d.leaderEpoch.Load(),
-					"scheduler_epoch", d.schedulerEpoch.Load(),
-				)
-				d.demoteLocked()
-				d.mu.Unlock()
-				return
-			}
-		}
-	}
-
 	var pending []pendingBrok
-	d.requeueExpiredCheckLeasesLocked(now)
-	outboxOps = d.requeueExpiredActionLeasesLocked(now, &pending)
-	d.refreshDowntimesLocked(now, &pending)
-	d.refreshExpiredAcksLocked(now, &pending)
-	d.checkFreshnessLocked(now, &pending)
+	ops := d.expireHandedAlertsLocked(now, &pending)
+	if d.active {
+		d.noteArbiterSilenceLocked(now)
+		d.requeueExpiredCheckLeasesLocked(now)
+		d.refreshDowntimesLocked(now, &pending)
+		d.refreshExpiredAcksLocked(now, &pending)
+		d.checkFreshnessLocked(now, &pending)
+	}
 	d.syncQueueStatsLocked()
-	d.enqueueOutboxOpsLocked(outboxOps)
-	commit = d.beginBrokCommitLocked(pending)
+	commit := d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
 	d.finishBrokCommit(commit)
-	d.drainOutboxQueue()
-	d.maybeSweepOutbox()
+	if d.register == nil {
+		return
+	}
+	d.register.record(ops)
+	d.writeRegister()
+	if !d.register.running.Load() {
+		d.maybeSweepOutbox(context.Background())
+	}
+}
+
+// noteArbiterSilenceLocked logs when the Arbiter stops or resumes contacting this Scheduler.
+// Checks go on in the meantime: whether alerts may leave is decided by mayAlertLocked.
+func (d *Daemon) noteArbiterSilenceLocked(now time.Time) {
+	silent := d.arbiterLeaseExpiredLocked(now)
+	if silent == d.arbiterSilent {
+		return
+	}
+	d.arbiterSilent = silent
+	if !silent {
+		d.logger.Info("arbiter is back")
+		return
+	}
+	d.logger.Warn("no news from the arbiter: checks go on with the last configuration",
+		"since", time.Unix(0, d.lastArbiterContactNano.Load()).UTC(), "alerts_held", !d.mayAlertLocked(now))
 }
 
 func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
@@ -523,84 +532,41 @@ func (d *Daemon) baseContext() context.Context {
 	return context.Background()
 }
 
-func (d *Daemon) maybeSweepOutbox() {
-	if d.opts.Outbox == nil || !d.activeAtomic.Load() || d.draining.Load() {
-		return
-	}
-	d.mu.Lock()
-	if !d.active || d.draining.Load() {
-		d.mu.Unlock()
-		return
-	}
-	now := d.clk.Now()
-	if !d.lastOutboxSweep.IsZero() && now.Sub(d.lastOutboxSweep) < defaultOutboxSweepInterval {
-		d.mu.Unlock()
-		return
-	}
-	ownedHosts := domain.CloneStrings(d.sortedHosts)
-	if len(ownedHosts) == 0 {
-		d.lastOutboxSweep = now
-		d.mu.Unlock()
-		return
-	}
-	leaderEpoch := d.leaderEpoch.Load()
-	schedEpoch := d.schedulerEpoch.Load()
-	d.mu.Unlock()
-
-	obCtx, cancel := context.WithTimeout(context.Background(), defaultOutboxOpTimeout)
-	entries, err := d.opts.Outbox.LoadPendingOutboxForHosts(obCtx, ownedHosts, 1000)
-	cancel()
-	if err != nil {
-		d.statErrors.Add(1)
-		d.logger.Error("periodic outbox sweep failed; will retry on next tick", "hosts", len(ownedHosts), "err", err)
-		return
-	}
-
-	d.mu.Lock()
-	if !d.active || d.draining.Load() || d.leaderEpoch.Load() != leaderEpoch || d.schedulerEpoch.Load() != schedEpoch {
-		d.mu.Unlock()
-		return
-	}
-	d.lastOutboxSweep = now
-	if len(entries) > 0 {
-		d.enqueueLoadedOutboxEntriesLocked(entries)
-		d.syncQueueStatsLocked()
-	}
-	d.mu.Unlock()
-}
-
+// demoteLocked stops all work. Alerts not handed over yet are left to the register, where the
+// next owner of the hosts finds them. Those already handed over are kept until their
+// Reactionner reports.
 func (d *Daemon) demoteLocked() {
 	d.active = false
 	d.activeAtomic.Store(false)
+	d.activeGen.Add(1)
 	d.activatedAt = time.Time{}
+	d.arbiterSilent = false
 	d.freshHosts = nil
 	d.freshSvcs = nil
 	d.lastFreshnessTrigger = make(map[string]time.Time)
 
-	d.heaps = make(map[string]*checkHeap)
-	d.queuedKeys = make(map[string]*scheduledItem)
-	d.inflight = make(map[string]*inflightLease)
-	d.inflightHeap = nil
-
-	d.actionQueues = make(map[string]*realmActionQueue)
-	d.actionCount = 0
-	d.actionRRIdx = 0
-	d.inflightAct = make(map[string]*inflightAction)
-	d.inflightActHeap = nil
+	d.checkQueue = newCheckQueue()
+	d.alerts.clearWaiting()
 	d.lastOutboxSweep = time.Time{}
-
-	d.clearOutboxQueue()
+	d.owned = ownership{}
+	d.disowned = false
 	if !d.draining.Load() {
-		d.clearBrokRingLocked()
+		d.clearBrokRing()
 	}
 
 	d.syncQueueStatsLocked()
 }
 
 func (d *Daemon) syncQueueStatsLocked() {
+	d.needsConfig.Store(d.needsConfigLocked())
 	d.statChecksScheduled.Store(int64(d.checkHeapCountLocked()))
 	d.statChecksInFlight.Store(int64(len(d.inflight)))
-	d.statActionsQueued.Store(int64(d.actionCount))
+	waiting := int64(d.alerts.waitingCount())
+	d.statActionsQueued.Store(waiting)
+	if d.mayAlertLocked(d.clk.Now()) {
+		waiting = 0
+	}
+	d.statAlertsHeld.Store(waiting)
 }
 
 // Info returns lock-free daemon metadata and live counters so /rpc/ping never blocks behind state locks.
@@ -619,15 +585,17 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		LastHeartbeat: d.clk.Now(),
 		StartedAt:     d.startedAt,
 		Stats: domain.DaemonStats{
-			ChecksScheduled: d.statChecksScheduled.Load(),
-			ChecksExecuted:  d.statChecksExecuted.Load(),
-			ChecksInFlight:  d.statChecksInFlight.Load(),
-			ActionsQueued:   d.statActionsQueued.Load(),
-			ActionsSent:     d.statActionsSent.Load(),
-			BroksEmitted:    d.statBroksEmitted.Load(),
-			HostCount:       int(d.statHostCount.Load()),
-			ServiceCount:    int(d.statServiceCount.Load()),
-			Errors:          d.statErrors.Load(),
+			ChecksScheduled:   d.statChecksScheduled.Load(),
+			ChecksExecuted:    d.statChecksExecuted.Load(),
+			ChecksInFlight:    d.statChecksInFlight.Load(),
+			ActionsQueued:     d.statActionsQueued.Load(),
+			ActionsSent:       d.statActionsSent.Load(),
+			AlertsHeld:        d.statAlertsHeld.Load(),
+			AlertsUnconfirmed: d.statUnconfirmedActions.Load(),
+			BroksEmitted:      d.statBroksEmitted.Load(),
+			HostCount:         int(d.statHostCount.Load()),
+			ServiceCount:      int(d.statServiceCount.Load()),
+			Errors:            d.statErrors.Load(),
 		},
 	}
 }

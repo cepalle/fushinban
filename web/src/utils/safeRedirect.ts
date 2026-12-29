@@ -29,6 +29,6 @@ export function sanitizeRedirectFrom(state: unknown): string {
   if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.includes('\\')) {
     return '/';
   }
-  if (raw === '/login' || raw.startsWith('/login?')) return '/';
+  if (raw === '/login' || raw.startsWith('/login?') || raw.startsWith('/login/')) return '/';
   return raw;
 }

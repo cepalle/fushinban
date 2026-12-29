@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -105,9 +106,9 @@ func TraceparentFromContext(ctx context.Context) string {
 	return ""
 }
 
-func sanitizeTraceHeader(val string, maxLen int) string {
+func sanitizeTraceHeader(val string) string {
 	val = strings.TrimSpace(val)
-	if val == "" || len(val) > maxLen {
+	if val == "" || len(val) > maxTraceHeaderLen {
 		return ""
 	}
 	for i := 0; i < len(val); i++ {
@@ -225,14 +226,14 @@ func ProtocolVersionMiddleware(next http.Handler) http.Handler {
 // and traceparent in request context.
 func RequestIDMiddleware(next http.Handler) http.Handler {
 	return ProtocolVersionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reqID := sanitizeTraceHeader(r.Header.Get(RequestIDHeader), maxTraceHeaderLen)
+		reqID := sanitizeTraceHeader(r.Header.Get(RequestIDHeader))
 		if reqID == "" {
 			reqID = generateRequestID()
 		}
 		w.Header().Set(RequestIDHeader, reqID)
 
 		ctx := WithRequestID(r.Context(), reqID)
-		if tp := sanitizeTraceHeader(r.Header.Get(TraceparentHeader), maxTraceHeaderLen); tp != "" {
+		if tp := sanitizeTraceHeader(r.Header.Get(TraceparentHeader)); tp != "" {
 			ctx = WithTraceparent(ctx, tp)
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -255,6 +256,8 @@ type AuthOptions struct {
 	RoleTokens map[string]string
 	// AllowedRoles optionally restricts access to the listed daemon roles.
 	AllowedRoles []string
+	// MetricsToken gives access to GET /metrics and nothing else.
+	MetricsToken string
 }
 
 // FormatBaseURL builds a normalized http://host:port URL safe for IPv6 literals.
@@ -425,6 +428,17 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 			roleTokens = append(roleTokens, roleTok{role: normRole, token: []byte(tok)})
 		}
 	}
+	slices.SortFunc(roleTokens, func(a, b roleTok) int {
+		return strings.Compare(a.role, b.role)
+	})
+	seenTokens := make(map[string]string, len(roleTokens))
+	for _, rt := range roleTokens {
+		if prevRole, dup := seenTokens[string(rt.token)]; dup {
+			slog.Warn("duplicate rpc role token configured; first sorted role wins on collision", "role", rt.role, "existing_role", prevRole)
+		} else {
+			seenTokens[string(rt.token)] = rt.role
+		}
+	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mtlsVerified := hasVerifiedMTLS(r)
@@ -476,8 +490,10 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 		matched := false
 		for _, rt := range roleTokens {
 			if len(got) == len(rt.token) && subtle.ConstantTimeCompare(got, rt.token) == 1 {
+				if !matched {
+					matchedRole = rt.role
+				}
 				matched = true
-				matchedRole = rt.role
 			}
 		}
 		if !matched && len(wantShared) > 0 && len(got) == len(wantShared) && subtle.ConstantTimeCompare(got, wantShared) == 1 {

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,7 @@ import (
 // AllInOneOptions configures a local 6-daemon Shinken cluster running over real loopback RPC.
 type AllInOneOptions struct {
 	ConfigDir            string
+	StateDir             string // where to record the alerts sent during a database outage, default <ConfigDir>/.shinken
 	Token                string
 	TLS                  rpc.TLSConfig
 	AuthOptions          rpc.AuthOptions
@@ -45,13 +47,14 @@ type AllInOneOptions struct {
 	RetentionInterval    time.Duration
 	EnabledModules       []string
 	ModuleConfigs        map[string]map[string]any
-	Outbox               scheduler.NotificationOutbox
+	Outbox               store.NotificationOutboxStore
 	Version              string
 	RPCBasePort          int // 0 selects ephemeral free ports automatically
 	Workers              int
 	AllowExternalPlugins bool
 	AllowedPluginDir     string
 	AllowLoopbackProbes  bool
+	NotifierNetPolicy    *netguard.Policy
 	SuppressImpactAlerts bool
 	Store                store.Store
 	Logger               *slog.Logger
@@ -102,6 +105,9 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
+	}
+	if opts.StateDir == "" {
+		opts.StateDir = filepath.Join(opts.ConfigDir, arbiter.StateDirName)
 	}
 
 	var serverTLS *tls.Config
@@ -198,6 +204,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		HeartbeatInterval: 2 * time.Second,
 		MaxMissed:         3,
 		Satellites:        sats,
+		SingleInstance:    true,
 		Store:             opts.Store,
 		Logger:            opts.Logger,
 	})
@@ -219,14 +226,15 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if opts.AllowedPluginDir != "" {
 		notifierOpts = append(notifierOpts, plugins.WithNotifierAllowedPluginDir(opts.AllowedPluginDir))
 	}
+	if opts.NotifierNetPolicy != nil {
+		notifierOpts = append(notifierOpts, plugins.WithNotifierNetPolicy(*opts.NotifierNetPolicy))
+	}
 	runner = plugins.NewHybridRunner(runnerOpts...)
 	notifier = plugins.NewMultiNotifier(opts.Logger, notifierOpts...)
 
 	outbox := opts.Outbox
-	if outbox == nil && opts.Store != nil {
-		if obStore, ok := opts.Store.(store.NotificationOutboxStore); ok {
-			outbox = storeOutboxAdapter{store: obStore}
-		}
+	if outbox == nil {
+		outbox, _ = opts.Store.(store.NotificationOutboxStore)
 	}
 
 	sched, err := scheduler.New(scheduler.Options{
@@ -240,6 +248,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Version:              opts.Version,
 		SuppressImpactAlerts: opts.SuppressImpactAlerts,
 		Outbox:               outbox,
+		StateDir:             opts.StateDir,
 		Logger:               opts.Logger,
 	})
 	if err != nil {
@@ -274,6 +283,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		TLS:         opts.TLS,
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
+		Workers:     opts.Workers,
 		Notifier:    notifier,
 		Logger:      opts.Logger,
 	})
@@ -571,79 +581,4 @@ func (a *AllInOne) waitForBrokerDrain(timeout time.Duration) {
 		<-timer.C
 		timer.Stop()
 	}
-}
-
-type storeOutboxAdapter struct {
-	store store.NotificationOutboxStore
-}
-
-func toStoreOutboxEntry(e scheduler.OutboxEntry) store.OutboxEntry {
-	return store.OutboxEntry{
-		ID:             e.ID,
-		IdempotencyKey: e.IdempotencyKey,
-		SchedulerName:  e.SchedulerName,
-		Request:        e.Request,
-		Attempts:       e.Attempts,
-		MaxAttempts:    e.MaxAttempts,
-		NextAttemptAt:  e.NextAttemptAt,
-		Status:         e.Status,
-		LastError:      e.LastError,
-		CreatedAt:      e.CreatedAt,
-		UpdatedAt:      e.UpdatedAt,
-	}
-}
-
-func toSchedulerOutboxEntry(e store.OutboxEntry) scheduler.OutboxEntry {
-	return scheduler.OutboxEntry{
-		ID:             e.ID,
-		IdempotencyKey: e.IdempotencyKey,
-		SchedulerName:  e.SchedulerName,
-		Request:        e.Request,
-		Attempts:       e.Attempts,
-		MaxAttempts:    e.MaxAttempts,
-		NextAttemptAt:  e.NextAttemptAt,
-		Status:         e.Status,
-		LastError:      e.LastError,
-		CreatedAt:      e.CreatedAt,
-		UpdatedAt:      e.UpdatedAt,
-	}
-}
-
-func (a storeOutboxAdapter) EnqueueOutbox(ctx context.Context, e scheduler.OutboxEntry) error {
-	return a.store.EnqueueOutbox(ctx, toStoreOutboxEntry(e))
-}
-
-func (a storeOutboxAdapter) MarkOutboxDelivered(ctx context.Context, id string) error {
-	return a.store.MarkOutboxDelivered(ctx, id)
-}
-
-func (a storeOutboxAdapter) MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error {
-	return a.store.MarkOutboxRetry(ctx, id, lastErr, nextAttempt, deadLetter)
-}
-
-func (a storeOutboxAdapter) LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]scheduler.OutboxEntry, error) {
-	items, err := a.store.LoadPendingOutbox(ctx, schedulerName, limit)
-	if err != nil {
-		return nil, err
-	}
-	return convertOutboxEntries(items), nil
-}
-
-func (a storeOutboxAdapter) LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]scheduler.OutboxEntry, error) {
-	items, err := a.store.LoadPendingOutboxForHosts(ctx, hostNames, limit)
-	if err != nil {
-		return nil, err
-	}
-	return convertOutboxEntries(items), nil
-}
-
-func convertOutboxEntries(items []store.OutboxEntry) []scheduler.OutboxEntry {
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]scheduler.OutboxEntry, len(items))
-	for i, e := range items {
-		out[i] = toSchedulerOutboxEntry(e)
-	}
-	return out
 }

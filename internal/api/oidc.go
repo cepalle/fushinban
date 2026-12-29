@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/sync/singleflight"
 
@@ -51,7 +52,10 @@ const (
 	OIDCStateCookieName = "shinken_oidc_state"
 )
 
-var errOIDCAccountConflict = errors.New("cannot link OIDC identity to existing local password account")
+var (
+	errOIDCAccountConflict = errors.New("cannot link OIDC identity to existing local password account")
+	errOIDCSubjectMismatch = errors.New("userinfo subject mismatch")
+)
 
 // OIDCAuthStateData aliases store.OIDCState so Store implementations directly satisfy OIDCStateStore.
 type OIDCAuthStateData = store.OIDCState
@@ -489,7 +493,34 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Always clear the single-use OIDC state binding cookie on callback.
+	params := r.URL.Query()
+	if r.Method == http.MethodPost {
+		r.Body = http.MaxBytesReader(w, r.Body, maxOIDCCallbackBody)
+		if err := r.ParseForm(); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeProblemReq(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "OIDC callback body too large")
+				return
+			}
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_form", "invalid OIDC callback form payload")
+			return
+		}
+		params = r.Form
+	}
+
+	if errCode := sanitizeOIDCErrorCode(params.Get("error")); errCode != "" {
+		writeProblemReq(w, r, http.StatusUnauthorized, "oidc_provider_error", fmt.Sprintf("OIDC provider error: %s", errCode))
+		return
+	}
+
+	state := strings.TrimSpace(params.Get("state"))
+	code := strings.TrimSpace(params.Get("code"))
+	if state == "" || code == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "missing required OIDC state or code parameter")
+		return
+	}
+
+	// Clear the single-use OIDC state binding cookie only after verifying state/code presence.
 	clearSameSite := http.SameSiteLaxMode
 	clearSecure := !p.cfg.AllowInsecureCookies
 	if p.cfg.AllowFormPost {
@@ -507,33 +538,6 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		Secure:   clearSecure,
 		SameSite: clearSameSite,
 	})
-
-	params := r.URL.Query()
-	if r.Method == http.MethodPost {
-		r.Body = http.MaxBytesReader(w, r.Body, maxOIDCCallbackBody)
-		if err := r.ParseForm(); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
-				writeProblemReq(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "OIDC callback body too large")
-				return
-			}
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_form", "invalid OIDC callback form payload")
-			return
-		}
-		params = r.Form
-	}
-
-	if errCode := strings.TrimSpace(params.Get("error")); errCode != "" {
-		writeProblemReq(w, r, http.StatusUnauthorized, "oidc_provider_error", fmt.Sprintf("OIDC provider error: %s", errCode))
-		return
-	}
-
-	state := strings.TrimSpace(params.Get("state"))
-	code := strings.TrimSpace(params.Get("code"))
-	if state == "" || code == "" {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "missing required OIDC state or code parameter")
-		return
-	}
 
 	stateCookie, cookieErr := r.Cookie(OIDCStateCookieName)
 	if cookieErr != nil || strings.TrimSpace(stateCookie.Value) == "" {
@@ -589,7 +593,16 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(groups) == 0 && strings.TrimSpace(doc.UserInfoEndpoint) != "" && strings.TrimSpace(tokResp.AccessToken) != "" {
 		if uiGroups, uiErr := p.fetchUserInfoGroups(r.Context(), doc.UserInfoEndpoint, tokResp.AccessToken, claims.Sub); uiErr != nil {
+			if errors.Is(uiErr, errOIDCSubjectMismatch) {
+				p.logger.Warn("oidc userinfo subject mismatch", "request_id", RequestIDFromContext(r.Context()), "err", uiErr)
+				writeProblemReq(w, r, http.StatusUnauthorized, "oidc_subject_mismatch", "OIDC userinfo subject does not match ID token")
+				return
+			}
 			p.logger.Warn("oidc userinfo lookup failed", "request_id", RequestIDFromContext(r.Context()), "err", uiErr)
+			if p.cfg.DefaultRole != "viewer" {
+				writeProblemReq(w, r, http.StatusBadGateway, "oidc_userinfo_failed", "failed to fetch OIDC userinfo")
+				return
+			}
 		} else {
 			groups = uiGroups
 		}
@@ -924,7 +937,7 @@ func (p *OIDCProvider) fetchUserInfoGroups(ctx context.Context, userInfoEndpoint
 		return nil, fmt.Errorf("decode userinfo response: %w", err)
 	}
 	if expectedSub != "" && (ui.Sub == "" || subtle.ConstantTimeCompare([]byte(ui.Sub), []byte(expectedSub)) != 1) {
-		return nil, errors.New("userinfo subject mismatch")
+		return nil, errOIDCSubjectMismatch
 	}
 	if len(ui.Groups) > 0 {
 		return []string(ui.Groups), nil
@@ -1188,6 +1201,9 @@ func (p *OIDCProvider) validateClaims(claims *oidcIDTokenClaims, doc *oidcDiscov
 	if claims.Nbf > 0 && nowUnix+jwtClockSkewSeconds < claims.Nbf {
 		return errors.New("token not yet valid")
 	}
+	if claims.Iat > 0 && claims.Iat > nowUnix+jwtClockSkewSeconds {
+		return errors.New("token issued in the future")
+	}
 	if expectedNonce != "" {
 		if claims.Nonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
 			return errors.New("token nonce missing or mismatch")
@@ -1384,6 +1400,26 @@ func randomURLToken(numBytes int) (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+func sanitizeOIDCErrorCode(raw string) string {
+	const maxLen = 64
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxLen))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if b.Len()+utf8.RuneLen(r) > maxLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func pkceS256Challenge(verifier string) string {

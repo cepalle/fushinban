@@ -43,6 +43,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const isAdmin = user.role === 'admin';
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scanReqIdRef = useRef(0);
   const validateReqIdRef = useRef(0);
 
   useEffect(() => {
@@ -75,6 +76,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
 
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState('');
   const [validating, setValidating] = useState(false);
   const [validation, setValidation] = useState<ValidationResult | null>(null);
   const [validationError, setValidationError] = useState('');
@@ -101,6 +103,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     setValidation(null);
     setValidationError('');
     setCopied(false);
+    setCopyError('');
   };
 
   const handleScan = async (e: React.FormEvent) => {
@@ -119,28 +122,38 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       return;
     }
 
+    const reqId = ++scanReqIdRef.current;
     validateReqIdRef.current += 1;
     setValidating(false);
     setScanning(true);
     setValidation(null);
     setValidationError('');
     setCopied(false);
+    setCopyError('');
     try {
       const run = await api.runDiscovery({ targets: cleanTargets, ...(ports ? { ports } : {}) });
+      if (reqId !== scanReqIdRef.current) return;
       setLatestRun(run);
       setSelectedRunId(run.id);
       void qc.invalidateQueries({ queryKey: ['discovery-runs'] });
     } catch (err) {
+      if (reqId !== scanReqIdRef.current) return;
       setScanError(err instanceof Error ? err.message : 'Discovery scan failed');
     } finally {
-      setScanning(false);
+      if (reqId === scanReqIdRef.current) {
+        setScanning(false);
+      }
     }
   };
 
   const handleCopyCfg = async () => {
     if (!activeRun?.generated_cfg) return;
+    setCopyError('');
     try {
-      await navigator.clipboard?.writeText(activeRun.generated_cfg);
+      if (!navigator.clipboard?.writeText) {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(activeRun.generated_cfg);
       setCopied(true);
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
@@ -149,8 +162,13 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         copyTimerRef.current = null;
         setCopied(false);
       }, 2000);
-    } catch {
-      // clipboard unavailable in restricted context
+    } catch (err) {
+      setCopied(false);
+      setCopyError(
+        err instanceof Error
+          ? `Unable to copy to clipboard: ${err.message}`
+          : 'Unable to copy to clipboard. Please copy the generated .cfg manually.',
+      );
     }
   };
 
@@ -219,9 +237,10 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             <input
               id="discovery-targets"
               value={targets}
+              disabled={!isAdmin || scanning}
               onChange={(e) => setTargets(e.target.value)}
               placeholder="127.0.0.1 or 10.0.0.0/24"
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>
 
@@ -232,9 +251,10 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             <input
               id="discovery-ports"
               value={portsInput}
+              disabled={!isAdmin || scanning}
               onChange={(e) => setPortsInput(e.target.value)}
               placeholder={DEFAULT_PORTS}
-              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none"
+              className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
             />
           </div>
 
@@ -426,6 +446,15 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </button>
                   </div>
                 </div>
+
+                {copyError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+                  >
+                    {copyError}
+                  </div>
+                )}
 
                 {validationError && (
                   <div

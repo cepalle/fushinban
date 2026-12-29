@@ -640,27 +640,17 @@ func updateFlapState(history *[]int, stateVal int, flapping *bool, percent *floa
 	}
 	*history = h
 
-	if len(h) < 2 {
-		*percent = 0
-		return ""
-	}
-
-	transitions := len(h) - 1
-	var weightedChanges float64
-	var maxWeight float64
-	for i := 0; i < transitions; i++ {
-		weight := 1.0
-		if transitions > 1 {
-			weight = 0.75 + 0.5*float64(i)/float64(transitions-1)
-		}
-		maxWeight += weight
-		if h[i] != h[i+1] {
-			weightedChanges += weight
+	// The checks not made yet count as unchanged. Dividing by the ones made instead would call
+	// a new host unstable the first time it goes down, and suppress its alerts.
+	const transitions = maxFlapSamples - 1
+	missing := maxFlapSamples - len(h)
+	var changes float64
+	for i := 1; i < len(h); i++ {
+		if h[i] != h[i-1] {
+			changes += 0.75 + 0.5*float64(missing+i-1)/float64(transitions-1)
 		}
 	}
-	if maxWeight > 0 {
-		*percent = (weightedChanges / maxWeight) * 100.0
-	}
+	*percent = changes / transitions * 100.0 // the weights add up to the number of transitions
 
 	if !*flapping && *percent >= high {
 		*flapping = true

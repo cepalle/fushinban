@@ -138,38 +138,6 @@ func TestMemoryStore_ReviewHardening(t *testing.T) {
 		t.Fatalf("ConsumeSSETicket SessionExp mismatch: %+v ok=%v err=%v", tk, ok, err)
 	}
 
-	// Outbox claim semantics + MarkOutboxRetry pending guard.
-	if err := st.EnqueueOutbox(ctx, store.OutboxEntry{
-		ID: "ob-claim", IdempotencyKey: "k-claim", SchedulerName: "s1",
-		Request: domain.NotificationRequest{HostName: "web-1"}, MaxAttempts: 3,
-		NextAttemptAt: now.Add(-time.Second),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	claimed, err := st.LoadPendingOutbox(ctx, "s1", 10)
-	if err != nil || len(claimed) != 1 {
-		t.Fatalf("first LoadPendingOutbox mismatch: %+v err=%v", claimed, err)
-	}
-	// Second immediate claim must not return already-claimed row.
-	claimed2, err := st.LoadPendingOutbox(ctx, "s1", 10)
-	if err != nil || len(claimed2) != 0 {
-		t.Fatalf("second LoadPendingOutbox should skip claimed row, got %+v err=%v", claimed2, err)
-	}
-	// MarkOutboxRetry releases the claim.
-	if err := st.MarkOutboxRetry(ctx, "ob-claim", "temp", now.Add(-time.Second), false); err != nil {
-		t.Fatalf("MarkOutboxRetry: %v", err)
-	}
-	claimed3, err := st.LoadPendingOutboxForHosts(ctx, []string{"web-1"}, 10)
-	if err != nil || len(claimed3) != 1 {
-		t.Fatalf("LoadPendingOutboxForHosts after retry release mismatch: %+v err=%v", claimed3, err)
-	}
-	if err := st.MarkOutboxDelivered(ctx, "ob-claim"); err != nil {
-		t.Fatalf("MarkOutboxDelivered: %v", err)
-	}
-	if err := st.MarkOutboxRetry(ctx, "ob-claim", "late", now.Add(-time.Second), false); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("MarkOutboxRetry on delivered entry expected ErrNotFound, got %v", err)
-	}
-
 	// Canonical config leader_epoch fencing.
 	lease1, _, err := st.AcquireOrRenewLease(ctx, "arbiter:leader", "a1", time.Second)
 	if err != nil {

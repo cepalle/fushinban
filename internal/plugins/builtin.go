@@ -12,6 +12,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"runtime"
 	"runtime/metrics"
@@ -75,11 +76,11 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 
 	target := strings.TrimSpace(*urlFlag)
-	if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+	if !hasHTTPPrefix(target) {
 		if *host == "" {
 			return 3, "UNKNOWN - check_http requires -H or full URL in -u"
 		}
-		if strings.HasPrefix(*host, "http://") || strings.HasPrefix(*host, "https://") {
+		if hasHTTPPrefix(*host) {
 			if target != "" && !strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "?") && !strings.HasPrefix(target, "#") {
 				target = "/" + target
 			}
@@ -178,6 +179,11 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	return 0, fmt.Sprintf("HTTP OK - %d %s (%d bytes in %.1fms) | %s", resp.StatusCode, http.StatusText(resp.StatusCode), bodyLen, elapsedMs, perf)
 }
 
+func hasHTTPPrefix(s string) bool {
+	ls := strings.ToLower(s)
+	return strings.HasPrefix(ls, "http://") || strings.HasPrefix(ls, "https://")
+}
+
 func parseExpectedHTTPStatuses(raw string) ([]int, string, error) {
 	parts := strings.Split(strings.TrimSpace(raw), ",")
 	codes := make([]int, 0, len(parts))
@@ -238,8 +244,8 @@ func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	if err := fs.Parse(args); err != nil {
 		return 3, fmt.Sprintf("UNKNOWN - check_tcp args: %v", err)
 	}
-	if *host == "" || *port <= 0 {
-		return 3, "UNKNOWN - check_tcp requires -H and -p"
+	if *host == "" || *port < 1 || *port > 65535 {
+		return 3, "UNKNOWN - check_tcp requires -H and -p (1..65535)"
 	}
 	warnRange, err := perfdata.ParseRange(*warnRaw)
 	if err != nil {
@@ -278,7 +284,7 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_dns", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "hostname")
-	expected := fs.String("a", "", "expected IP substring")
+	expected := fs.String("a", "", "expected IP address")
 	warnRaw := fs.String("w", "", "warning response seconds (or Nagios range)")
 	critRaw := fs.String("c", "", "critical response seconds (or Nagios range)")
 	if err := fs.Parse(args); err != nil {
@@ -327,11 +333,20 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	}
 	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, warnPerf, critPerf)
 	if *expected != "" {
+		want := strings.TrimSpace(*expected)
+		wantAddr, wantErr := netip.ParseAddr(want)
+		wantIsIP := wantErr == nil
 		found := false
 		for _, a := range addrs {
-			if strings.Contains(a, *expected) {
+			if a == want {
 				found = true
 				break
+			}
+			if wantIsIP {
+				if gotAddr, parseErr := netip.ParseAddr(a); parseErr == nil && gotAddr.Unmap() == wantAddr.Unmap() {
+					found = true
+					break
+				}
 			}
 		}
 		if !found {
@@ -359,8 +374,8 @@ func checkTLS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	if err := fs.Parse(args); err != nil {
 		return 3, fmt.Sprintf("UNKNOWN - check_tls args: %v", err)
 	}
-	if *host == "" {
-		return 3, "UNKNOWN - check_tls requires -H"
+	if *host == "" || *port < 1 || *port > 65535 {
+		return 3, "UNKNOWN - check_tls requires -H and -p (1..65535)"
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
@@ -409,6 +424,9 @@ func checkDummy(_ context.Context, _ PluginEnv, args []string) (int, string) {
 	code, err := strconv.Atoi(args[0])
 	if err != nil {
 		return 3, fmt.Sprintf("UNKNOWN - check_dummy invalid code %q", args[0])
+	}
+	if code < 0 || code > 3 {
+		code = 3
 	}
 	msg := "dummy"
 	if len(args) > 1 {

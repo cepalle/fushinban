@@ -97,20 +97,19 @@ WHERE EXCLUDED.scheduler_epoch > service_states.scheduler_epoch
 const serviceMetadataUpsertSQL = `
 INSERT INTO service_metadata (
 	host_name, description, display_name, service_groups,
-	bp_rule, bp_explanation, check_command, event_handler, event_handler_enabled,
+	bp_rule, check_command, event_handler, event_handler_enabled,
 	notes, notes_url, action_url, icon_image, icon_image_alt, coords_2d,
 	custom_vars, updated_at
 ) VALUES (
 	$1,$2,$3,$4,
-	$5,$6,$7,$8,$9,
-	$10,$11,$12,$13,$14,$15,
-	$16,$17
+	$5,$6,$7,$8,
+	$9,$10,$11,$12,$13,$14,
+	$15,$16
 )
 ON CONFLICT (host_name, description) DO UPDATE SET
 	display_name=EXCLUDED.display_name,
 	service_groups=EXCLUDED.service_groups,
 	bp_rule=EXCLUDED.bp_rule,
-	bp_explanation=EXCLUDED.bp_explanation,
 	check_command=EXCLUDED.check_command,
 	event_handler=EXCLUDED.event_handler,
 	event_handler_enabled=EXCLUDED.event_handler_enabled,
@@ -125,7 +124,6 @@ ON CONFLICT (host_name, description) DO UPDATE SET
 WHERE service_metadata.display_name IS DISTINCT FROM EXCLUDED.display_name
    OR service_metadata.service_groups IS DISTINCT FROM EXCLUDED.service_groups
    OR service_metadata.bp_rule IS DISTINCT FROM EXCLUDED.bp_rule
-   OR service_metadata.bp_explanation IS DISTINCT FROM EXCLUDED.bp_explanation
    OR service_metadata.check_command IS DISTINCT FROM EXCLUDED.check_command
    OR service_metadata.event_handler IS DISTINCT FROM EXCLUDED.event_handler
    OR service_metadata.event_handler_enabled IS DISTINCT FROM EXCLUDED.event_handler_enabled
@@ -162,7 +160,7 @@ func serviceHotArgs(svc domain.ServiceStatus, epoch, brokSeq int64) []any {
 	}
 }
 
-// serviceMetadataArgs builds the 17-column parameter slice for serviceMetadataUpsertSQL.
+// serviceMetadataArgs builds the 16-column parameter slice for serviceMetadataUpsertSQL.
 func serviceMetadataArgs(svc domain.ServiceStatus) []any {
 	updated := svc.UpdatedAt
 	if updated.IsZero() {
@@ -171,7 +169,7 @@ func serviceMetadataArgs(svc domain.ServiceStatus) []any {
 	pg := textenc.SanitizeUTF8
 	return []any{
 		pg(svc.HostName), pg(svc.Description), pg(svc.DisplayName), mustJSON(svc.ServiceGroups, "[]"),
-		pg(svc.BPRule), pg(svc.BPExplanation), pg(svc.CheckCommand), pg(svc.EventHandler), svc.EventHandlerEnabled,
+		pg(svc.BPRule), pg(svc.CheckCommand), pg(svc.EventHandler), svc.EventHandlerEnabled,
 		pg(svc.Notes), pg(svc.NotesURL), pg(svc.ActionURL), pg(svc.IconImage), pg(svc.IconImageAlt), pg(svc.Coords2D),
 		mustJSON(svc.CustomVars, "{}"), updated,
 	}
@@ -485,20 +483,21 @@ func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	pg := textenc.SanitizeUTF8
 	if f.State != "" {
 		if st, ok := domain.ParseServiceState(f.State); ok {
 			conds = append(conds, "ss.state = "+arg(int(st)))
 		}
 	}
 	if f.HostName != "" {
-		conds = append(conds, "ss.host_name = "+arg(f.HostName))
+		conds = append(conds, "ss.host_name = "+arg(pg(f.HostName)))
 	}
 	if f.Realm != "" {
-		conds = append(conds, "ss.realm = "+arg(f.Realm))
+		conds = append(conds, "ss.realm = "+arg(pg(f.Realm)))
 	}
 	if f.ServiceGroup != "" {
 		needsMeta = true
-		conds = append(conds, "sm.service_groups @> "+arg(mustJSON([]string{f.ServiceGroup}, "[]"))+"::jsonb")
+		conds = append(conds, "sm.service_groups @> "+arg(mustJSON([]string{pg(f.ServiceGroup)}, "[]"))+"::jsonb")
 	}
 	if f.BPOnly {
 		conds = append(conds, "ss.has_bp_rule = TRUE")
@@ -511,7 +510,7 @@ func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 	}
 	if f.Query != "" {
 		needsMeta = true
-		p := arg(escapeLikePattern(f.Query))
+		p := arg(escapeLikePattern(pg(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(sm.host_name ILIKE %s ESCAPE '\' OR sm.description ILIKE %s ESCAPE '\' OR ss.output ILIKE %s ESCAPE '\')`, p, p, p))
 	}
 	if len(conds) == 0 {
@@ -591,6 +590,8 @@ func decodeServiceCursor(raw, sortBy string) (serviceCursor, error) {
 	if normalizeServiceSort(c.Sort) != normalizeServiceSort(sortBy) {
 		return serviceCursor{}, store.ErrValidation
 	}
+	c.HostName = textenc.SanitizeUTF8(c.HostName)
+	c.Description = textenc.SanitizeUTF8(c.Description)
 	return c, nil
 }
 
@@ -792,7 +793,8 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 }
 
 func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.ServiceStatus, error) {
-	svc, err := scanService(s.pool.QueryRow(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = $1 AND ss.description = $2", hostName, desc))
+	pg := textenc.SanitizeUTF8
+	svc, err := scanService(s.pool.QueryRow(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = $1 AND ss.description = $2", pg(hostName), pg(desc)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
@@ -880,7 +882,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	stats := store.OverviewStats{
 		HostsByState:    map[string]int{"UP": 0, "DOWN": 0, "UNREACHABLE": 0, "PENDING": 0},
 		ServicesByState: map[string]int{"OK": 0, "WARNING": 0, "CRITICAL": 0, "UNKNOWN": 0, "PENDING": 0},
-		StorageBackend:  "PostgreSQL 16",
+		StorageBackend:  "SQL Database",
 		TopImpacts:      []store.ProblemSummary{},
 	}
 

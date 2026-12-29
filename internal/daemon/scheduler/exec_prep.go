@@ -26,10 +26,6 @@ type pendingOutcome struct {
 	outcome     fsm.CheckOutcome
 }
 
-func notificationIdempotencyKey(host, svc, notifType, state string, notifNum int, contact, cmd string) string {
-	return fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s", host, svc, notifType, state, notifNum, contact, cmd)
-}
-
 func (d *Daemon) hasStickyAckLocked(obj domain.ObjectType, hostName, svcDesc string) bool {
 	for _, a := range d.acks {
 		if a.Active && a.Sticky && a.ObjectType == obj && a.HostName == hostName && a.ServiceDesc == svcDesc {
@@ -49,7 +45,7 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 	outcomes []pendingOutcome,
 	now time.Time,
 	pending *[]pendingBrok,
-	outboxOps *[]outboxOp,
+	raised *[]*queuedAlert,
 ) {
 	var graphRes graph.AnalysisResult
 	if anyStateChanged && d.depGraph != nil {
@@ -79,7 +75,7 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 				d.resolveBIModsLocked(cfg.BIModulations),
 			)
 			for _, ev := range fsm.EvaluateHostNotifications(st, cfg, po.outcome, d.hostEscs[cfg.Name], ctx) {
-				d.enqueueHostNotificationsLocked(cfg, st, ev, "", "", now, outboxOps)
+				d.enqueueHostNotificationsLocked(cfg, st, ev, "", "", now, raised)
 			}
 			continue
 		}
@@ -95,7 +91,7 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 			d.resolveBIModsLocked(cfg.BIModulations),
 		)
 		for _, ev := range fsm.EvaluateServiceNotifications(st, cfg, po.outcome, d.svcEscs[key], ctx) {
-			d.enqueueServiceNotificationsLocked(cfg, st, ev, "", "", now, outboxOps)
+			d.enqueueServiceNotificationsLocked(cfg, st, ev, "", "", now, raised)
 		}
 	}
 
@@ -163,7 +159,7 @@ func (d *Daemon) applyCheckResultLocked(
 	checkMods []string,
 	now time.Time,
 	pending *[]pendingBrok,
-	outboxOps *[]outboxOp,
+	raised *[]*queuedAlert,
 	outcomes *[]pendingOutcome,
 ) bool {
 	if len(res.Perfdata) == 0 && strings.TrimSpace(res.PerfdataRaw) != "" {
@@ -217,7 +213,7 @@ func (d *Daemon) applyCheckResultLocked(
 			*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *outcome.HistoryEntry})
 		}
 		if outcome.EventHandler != nil {
-			d.enqueueHostEventHandlerLocked(cfg, st, outcome.EventHandler, now, outboxOps)
+			d.enqueueHostEventHandlerLocked(cfg, st, outcome.EventHandler, now, raised)
 		}
 		*outcomes = append(*outcomes, pendingOutcome{
 			objectType: domain.ObjectHost,
@@ -285,7 +281,7 @@ func (d *Daemon) applyCheckResultLocked(
 		*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *outcome.HistoryEntry})
 	}
 	if outcome.EventHandler != nil {
-		d.enqueueServiceEventHandlerLocked(cfg, st, outcome.EventHandler, now, outboxOps)
+		d.enqueueServiceEventHandlerLocked(cfg, st, outcome.EventHandler, now, raised)
 	}
 	*outcomes = append(*outcomes, pendingOutcome{
 		objectType:  domain.ObjectService,
@@ -328,7 +324,7 @@ func (d *Daemon) markDirtyBPsLocked(dirtyBPs *map[domain.ServiceKey]struct{}, ob
 	}
 }
 
-func (d *Daemon) evaluateBPRulesLocked(now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) bool {
+func (d *Daemon) evaluateBPRulesLocked(now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) bool {
 	if len(d.bpCompiled) == 0 {
 		return false
 	}
@@ -336,7 +332,7 @@ func (d *Daemon) evaluateBPRulesLocked(now time.Time, pending *[]pendingBrok, ou
 	for k := range d.bpCompiled {
 		all[k] = struct{}{}
 	}
-	return d.evaluateDirtyBPRulesLocked(all, now, pending, outboxOps, outcomes)
+	return d.evaluateDirtyBPRulesLocked(all, now, pending, raised, outcomes)
 }
 
 func (d *Daemon) evalSingleBPRuleLocked(
@@ -344,7 +340,7 @@ func (d *Daemon) evalSingleBPRuleLocked(
 	lookup bprule.StateLookup,
 	now time.Time,
 	pending *[]pendingBrok,
-	outboxOps *[]outboxOp,
+	raised *[]*queuedAlert,
 	outcomes *[]pendingOutcome,
 ) (stateChanged bool, updated bool, parents []domain.ServiceKey) {
 	compiled := d.bpCompiled[key]
@@ -397,7 +393,7 @@ func (d *Daemon) evalSingleBPRuleLocked(
 		*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *outcome.HistoryEntry})
 	}
 	if outcome.EventHandler != nil {
-		d.enqueueServiceEventHandlerLocked(cfg, st, outcome.EventHandler, now, outboxOps)
+		d.enqueueServiceEventHandlerLocked(cfg, st, outcome.EventHandler, now, raised)
 	}
 	*outcomes = append(*outcomes, pendingOutcome{
 		objectType:  domain.ObjectService,
@@ -408,7 +404,7 @@ func (d *Daemon) evalSingleBPRuleLocked(
 	return stateChanged, true, d.bpByDep[bprule.NodeID{HostName: key.HostName, ServiceDesc: key.Description}]
 }
 
-func (d *Daemon) evaluateDirtyBPRulesLocked(dirty map[domain.ServiceKey]struct{}, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) bool {
+func (d *Daemon) evaluateDirtyBPRulesLocked(dirty map[domain.ServiceKey]struct{}, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) bool {
 	if len(dirty) == 0 || len(d.bpCompiled) == 0 {
 		return false
 	}
@@ -421,7 +417,7 @@ func (d *Daemon) evaluateDirtyBPRulesLocked(dirty map[domain.ServiceKey]struct{}
 			if _, ok := dirty[key]; !ok {
 				continue
 			}
-			sc, upd, parents := d.evalSingleBPRuleLocked(key, lookup, now, pending, outboxOps, outcomes)
+			sc, upd, parents := d.evalSingleBPRuleLocked(key, lookup, now, pending, raised, outcomes)
 			if sc {
 				anyStateChanged = true
 			}
@@ -439,7 +435,7 @@ func (d *Daemon) evaluateDirtyBPRulesLocked(dirty map[domain.ServiceKey]struct{}
 	for range 3 {
 		var nextDirty map[domain.ServiceKey]struct{}
 		for key := range curDirty {
-			sc, upd, parents := d.evalSingleBPRuleLocked(key, lookup, now, pending, outboxOps, outcomes)
+			sc, upd, parents := d.evalSingleBPRuleLocked(key, lookup, now, pending, raised, outcomes)
 			if sc {
 				anyStateChanged = true
 			}
@@ -726,7 +722,7 @@ func (d *Daemon) resolveCommandLocked(
 	return cmdLine, cmdArgs, true
 }
 
-func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.HostStatus, ev fsm.NotificationEvent, author, comment string, now time.Time, outboxOps *[]outboxOp) {
+func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.HostStatus, ev fsm.NotificationEvent, author, comment string, now time.Time, raised *[]*queuedAlert) {
 	contacts := d.expandContactsLocked(cfg.Contacts, cfg.ContactGroups)
 	if ev.UseEsc && len(ev.Targets) > 0 {
 		contacts = ev.Targets
@@ -753,6 +749,8 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 				continue
 			}
 			if !found || cmdLine == "" {
+				d.logger.Warn("missing host notification command; falling back to builtin://notify_log",
+					"host", cfg.Name, "contact", cname, "command", cmdSpec)
 				cmdLine = "builtin://notify_log"
 				cmdArgs = []string{"builtin://notify_log"}
 			}
@@ -778,14 +776,13 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 				Realm:            cfg.Realm,
 				Scheduler:        d.opts.Name,
 			}
-			idemKey := notificationIdempotencyKey(cfg.Name, "", ev.Type, ev.State, ev.Number, cname, cmdName)
-			d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
+			d.raiseAlertLocked(req, ev.Number, st.LastHardStateChange, now, raised)
 		}
 	}
-	d.statActionsQueued.Store(int64(d.actionCount))
+	d.statActionsQueued.Store(int64(d.alerts.waitingCount()))
 }
 
-func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domain.ServiceStatus, ev fsm.NotificationEvent, author, comment string, now time.Time, outboxOps *[]outboxOp) {
+func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domain.ServiceStatus, ev fsm.NotificationEvent, author, comment string, now time.Time, raised *[]*queuedAlert) {
 	contacts := d.expandContactsLocked(cfg.Contacts, cfg.ContactGroups)
 	if ev.UseEsc && len(ev.Targets) > 0 {
 		contacts = ev.Targets
@@ -814,6 +811,8 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 				continue
 			}
 			if !found || cmdLine == "" {
+				d.logger.Warn("missing service notification command; falling back to builtin://notify_log",
+					"host", cfg.HostName, "service", cfg.Description, "contact", cname, "command", cmdSpec)
 				cmdLine = "builtin://notify_log"
 				cmdArgs = []string{"builtin://notify_log"}
 			}
@@ -840,11 +839,10 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 				Realm:            cfg.Realm,
 				Scheduler:        d.opts.Name,
 			}
-			idemKey := notificationIdempotencyKey(cfg.HostName, cfg.Description, ev.Type, ev.State, ev.Number, cname, cmdName)
-			d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
+			d.raiseAlertLocked(req, ev.Number, st.LastHardStateChange, now, raised)
 		}
 	}
-	d.statActionsQueued.Store(int64(d.actionCount))
+	d.statActionsQueued.Store(int64(d.alerts.waitingCount()))
 }
 
 func (d *Daemon) selectHostNotificationCommandsLocked(c domain.Contact, effectiveBI domain.BusinessImpact, optCode string, now time.Time) []string {
@@ -856,7 +854,7 @@ func (d *Daemon) selectHostNotificationCommandsLocked(c domain.Contact, effectiv
 			return nil
 		}
 		if len(c.HostNotificationCommands) > 0 {
-			return c.HostNotificationCommands
+			return mergeUniqueStrings(nil, c.HostNotificationCommands)
 		}
 		return []string{"notify-log"}
 	}
@@ -891,7 +889,7 @@ func (d *Daemon) selectHostNotificationCommandsLocked(c domain.Contact, effectiv
 		if len(wayCmds) == 0 {
 			wayCmds = []string{"notify-log"}
 		}
-		cmds = append(cmds, wayCmds...)
+		cmds = mergeUniqueStrings(cmds, wayCmds)
 	}
 	return cmds
 }
@@ -905,7 +903,7 @@ func (d *Daemon) selectServiceNotificationCommandsLocked(c domain.Contact, effec
 			return nil
 		}
 		if len(c.ServiceNotificationCommands) > 0 {
-			return c.ServiceNotificationCommands
+			return mergeUniqueStrings(nil, c.ServiceNotificationCommands)
 		}
 		return []string{"notify-log"}
 	}
@@ -940,12 +938,12 @@ func (d *Daemon) selectServiceNotificationCommandsLocked(c domain.Contact, effec
 		if len(wayCmds) == 0 {
 			wayCmds = []string{"notify-log"}
 		}
-		cmds = append(cmds, wayCmds...)
+		cmds = mergeUniqueStrings(cmds, wayCmds)
 	}
 	return cmds
 }
 
-func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostStatus, ev *fsm.EventHandlerEvent, now time.Time, outboxOps *[]outboxOp) {
+func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostStatus, ev *fsm.EventHandlerEvent, now time.Time, raised *[]*queuedAlert) {
 	hostCopy := cfg
 	if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
 		hostCopy.CustomVars = mergedVars
@@ -999,12 +997,11 @@ func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostS
 		Realm:            cfg.Realm,
 		Scheduler:        d.opts.Name,
 	}
-	idemKey := notificationIdempotencyKey(cfg.Name, "", domain.NotificationEventHandler, ev.State, ev.Attempt, "", cmdName)
-	d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
-	d.statActionsQueued.Store(int64(d.actionCount))
+	d.raiseAlertLocked(req, ev.Attempt, nil, now, raised)
+	d.statActionsQueued.Store(int64(d.alerts.waitingCount()))
 }
 
-func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain.ServiceStatus, ev *fsm.EventHandlerEvent, now time.Time, outboxOps *[]outboxOp) {
+func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain.ServiceStatus, ev *fsm.EventHandlerEvent, now time.Time, raised *[]*queuedAlert) {
 	hCfgCopy := d.hostCfg[cfg.HostName]
 	if mergedHostVars, modNames := d.applyMacroModulationsLocked(hCfgCopy.CustomVars, hCfgCopy.MacroModulations, now); len(modNames) > 0 {
 		hCfgCopy.CustomVars = mergedHostVars
@@ -1066,12 +1063,11 @@ func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain
 		Realm:            cfg.Realm,
 		Scheduler:        d.opts.Name,
 	}
-	idemKey := notificationIdempotencyKey(cfg.HostName, cfg.Description, domain.NotificationEventHandler, ev.State, ev.Attempt, "", cmdName)
-	d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
-	d.statActionsQueued.Store(int64(d.actionCount))
+	d.raiseAlertLocked(req, ev.Attempt, nil, now, raised)
+	d.statActionsQueued.Store(int64(d.alerts.waitingCount()))
 }
 
-func (d *Daemon) enqueueHostCustomNotificationLocked(cfg domain.Host, st *domain.HostStatus, author, comment string, forced, broadcast bool, now time.Time, outboxOps *[]outboxOp) {
+func (d *Daemon) enqueueHostCustomNotificationLocked(cfg domain.Host, st *domain.HostStatus, author, comment string, forced, broadcast bool, now time.Time, raised *[]*queuedAlert) {
 	if !forced {
 		if !st.NotificationsEnabled || st.InDowntime {
 			return
@@ -1111,6 +1107,8 @@ func (d *Daemon) enqueueHostCustomNotificationLocked(cfg domain.Host, st *domain
 				continue
 			}
 			if !found || cmdLine == "" {
+				d.logger.Warn("missing host notification command; falling back to builtin://notify_log",
+					"host", cfg.Name, "contact", cname, "command", cmdSpec)
 				cmdLine = "builtin://notify_log"
 				cmdArgs = []string{"builtin://notify_log"}
 			}
@@ -1136,14 +1134,13 @@ func (d *Daemon) enqueueHostCustomNotificationLocked(cfg domain.Host, st *domain
 				Realm:            cfg.Realm,
 				Scheduler:        d.opts.Name,
 			}
-			idemKey := notificationIdempotencyKey(cfg.Name, "", "CUSTOM", st.State.String(), 0, cname, cmdName) + "|" + reqID
-			d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
+			d.raiseAlertLocked(req, 0, nil, now, raised)
 		}
 	}
-	d.statActionsQueued.Store(int64(d.actionCount))
+	d.statActionsQueued.Store(int64(d.alerts.waitingCount()))
 }
 
-func (d *Daemon) enqueueServiceCustomNotificationLocked(cfg domain.Service, st *domain.ServiceStatus, author, comment string, forced, broadcast bool, now time.Time, outboxOps *[]outboxOp) {
+func (d *Daemon) enqueueServiceCustomNotificationLocked(cfg domain.Service, st *domain.ServiceStatus, author, comment string, forced, broadcast bool, now time.Time, raised *[]*queuedAlert) {
 	if !forced {
 		if !st.NotificationsEnabled || st.InDowntime {
 			return
@@ -1185,6 +1182,8 @@ func (d *Daemon) enqueueServiceCustomNotificationLocked(cfg domain.Service, st *
 				continue
 			}
 			if !found || cmdLine == "" {
+				d.logger.Warn("missing service notification command; falling back to builtin://notify_log",
+					"host", cfg.HostName, "service", cfg.Description, "contact", cname, "command", cmdSpec)
 				cmdLine = "builtin://notify_log"
 				cmdArgs = []string{"builtin://notify_log"}
 			}
@@ -1211,17 +1210,16 @@ func (d *Daemon) enqueueServiceCustomNotificationLocked(cfg domain.Service, st *
 				Realm:            cfg.Realm,
 				Scheduler:        d.opts.Name,
 			}
-			idemKey := notificationIdempotencyKey(cfg.HostName, cfg.Description, "CUSTOM", st.State.String(), 0, cname, cmdName) + "|" + reqID
-			d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
+			d.raiseAlertLocked(req, 0, nil, now, raised)
 		}
 	}
-	d.statActionsQueued.Store(int64(d.actionCount))
+	d.statActionsQueued.Store(int64(d.alerts.waitingCount()))
 }
 
 func (d *Daemon) selectForcedHostNotificationCommandsLocked(c domain.Contact, effectiveBI domain.BusinessImpact) []string {
 	if len(c.NotificationWays) == 0 {
 		if len(c.HostNotificationCommands) > 0 {
-			return c.HostNotificationCommands
+			return mergeUniqueStrings(nil, c.HostNotificationCommands)
 		}
 		return []string{"notify-log"}
 	}
@@ -1238,11 +1236,11 @@ func (d *Daemon) selectForcedHostNotificationCommandsLocked(c domain.Contact, ef
 		if len(wayCmds) == 0 {
 			wayCmds = []string{"notify-log"}
 		}
-		cmds = append(cmds, wayCmds...)
+		cmds = mergeUniqueStrings(cmds, wayCmds)
 	}
 	if len(cmds) == 0 {
 		if len(c.HostNotificationCommands) > 0 {
-			return c.HostNotificationCommands
+			return mergeUniqueStrings(nil, c.HostNotificationCommands)
 		}
 		return []string{"notify-log"}
 	}
@@ -1252,7 +1250,7 @@ func (d *Daemon) selectForcedHostNotificationCommandsLocked(c domain.Contact, ef
 func (d *Daemon) selectForcedServiceNotificationCommandsLocked(c domain.Contact, effectiveBI domain.BusinessImpact) []string {
 	if len(c.NotificationWays) == 0 {
 		if len(c.ServiceNotificationCommands) > 0 {
-			return c.ServiceNotificationCommands
+			return mergeUniqueStrings(nil, c.ServiceNotificationCommands)
 		}
 		return []string{"notify-log"}
 	}
@@ -1269,11 +1267,11 @@ func (d *Daemon) selectForcedServiceNotificationCommandsLocked(c domain.Contact,
 		if len(wayCmds) == 0 {
 			wayCmds = []string{"notify-log"}
 		}
-		cmds = append(cmds, wayCmds...)
+		cmds = mergeUniqueStrings(cmds, wayCmds)
 	}
 	if len(cmds) == 0 {
 		if len(c.ServiceNotificationCommands) > 0 {
-			return c.ServiceNotificationCommands
+			return mergeUniqueStrings(nil, c.ServiceNotificationCommands)
 		}
 		return []string{"notify-log"}
 	}

@@ -42,7 +42,12 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   });
 
   const metric = selectedMetric || data?.metrics?.[0] || '';
-  const { data: perf } = useQuery({
+  const {
+    data: perf,
+    isError: perfIsError,
+    error: perfError,
+    refetch: refetchPerf,
+  } = useQuery({
     queryKey: ['perfdata', name, '', metric, range],
     queryFn: () => api.perfdata(name, '', metric, range),
     enabled: Boolean(metric),
@@ -219,7 +224,26 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       ))}
                     </div>
                   </div>
-                  <PerfdataChart points={perf?.points ?? []} metric={metric} />
+                  {perfIsError ? (
+                    <div
+                      role="alert"
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
+                    >
+                      <span>
+                        Failed to load perfdata for <span className="font-mono font-semibold">{metric}</span>:{' '}
+                        {perfError instanceof Error ? perfError.message : 'request error'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void refetchPerf()}
+                        className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-semibold hover:bg-rose-500/25"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  ) : (
+                    <PerfdataChart points={perf?.points ?? []} metric={metric} />
+                  )}
                 </div>
               )}
 

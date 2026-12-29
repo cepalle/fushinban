@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
@@ -85,8 +86,24 @@ func isMacroByte(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func isOnDemandArgByte(b byte) bool {
-	return b > 0x20 && b < 0x7f && b != '$'
+func scanOnDemandArg(s string, start int) int {
+	j := start
+	for j < len(s) {
+		b := s[j]
+		if b < utf8.RuneSelf {
+			if b < 0x20 || b == 0x7f || b == '$' {
+				break
+			}
+			j++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[j:])
+		if r == utf8.RuneError && size == 1 {
+			break
+		}
+		j += size
+	}
+	return j
 }
 
 func resolvePtr(template string, ctx *Context, allowArgs bool) string {
@@ -127,10 +144,7 @@ func resolvePtr(template string, ctx *Context, allowArgs bool) string {
 			j++
 		}
 		if j > dollar+1 && j < n && template[j] == ':' {
-			j++
-			for j < n && isOnDemandArgByte(template[j]) {
-				j++
-			}
+			j = scanOnDemandArg(template, j+1)
 		}
 		if j > dollar+1 && j < n && template[j] == '$' {
 			token := template[dollar : j+1]
@@ -487,6 +501,19 @@ func lookupHostMacro(upper string, ctx *Context) (string, bool) {
 			}
 			return "0", true
 		}
+	case "HOSTGROUPNAME":
+		if ctx.Host != nil {
+			if len(ctx.Host.HostGroups) > 0 {
+				return ctx.Host.HostGroups[0], true
+			}
+			return "", true
+		}
+		if ctx.HostStatus != nil {
+			if len(ctx.HostStatus.HostGroups) > 0 {
+				return ctx.HostStatus.HostGroups[0], true
+			}
+			return "", true
+		}
 	case "HOSTGROUPNAMES":
 		if ctx.Host != nil {
 			return strings.Join(ctx.Host.HostGroups, ","), true
@@ -625,6 +652,19 @@ func lookupServiceMacro(upper string, ctx *Context) (string, bool) {
 				return "1", true
 			}
 			return "0", true
+		}
+	case "SERVICEGROUPNAME":
+		if ctx.Service != nil {
+			if len(ctx.Service.ServiceGroups) > 0 {
+				return ctx.Service.ServiceGroups[0], true
+			}
+			return "", true
+		}
+		if ctx.ServiceStatus != nil {
+			if len(ctx.ServiceStatus.ServiceGroups) > 0 {
+				return ctx.ServiceStatus.ServiceGroups[0], true
+			}
+			return "", true
 		}
 	case "SERVICEGROUPNAMES":
 		if ctx.Service != nil {

@@ -296,7 +296,7 @@ func (h *sseHub) SubscribeWithRole(username, role string, includePerfdata bool) 
 	if len(h.clients) >= h.maxGlobal {
 		return nil, nil, "global SSE connection limit reached"
 	}
-	if username != "" && h.byUser[username] >= h.maxPerUser {
+	if h.byUser[username] >= h.maxPerUser {
 		return nil, nil, "per-user SSE connection limit reached"
 	}
 
@@ -309,9 +309,7 @@ func (h *sseHub) SubscribeWithRole(username, role string, includePerfdata bool) 
 		role:            role,
 	}
 	h.clients[cli] = struct{}{}
-	if username != "" {
-		h.byUser[username]++
-	}
+	h.byUser[username]++
 
 	// Lazily start a single shared upstream broker subscription and keep it alive
 	// across brief zero-client windows (e.g., single user pressing F5) until Close().
@@ -332,12 +330,10 @@ func (h *sseHub) SubscribeWithRole(username, role string, includePerfdata bool) 
 			h.mu.Lock()
 			if _, ok := h.clients[cli]; ok {
 				delete(h.clients, cli)
-				if cli.username != "" {
-					if h.byUser[cli.username] <= 1 {
-						delete(h.byUser, cli.username)
-					} else {
-						h.byUser[cli.username]--
-					}
+				if h.byUser[cli.username] <= 1 {
+					delete(h.byUser, cli.username)
+				} else {
+					h.byUser[cli.username]--
 				}
 			}
 			h.mu.Unlock()
@@ -460,6 +456,14 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-cli.resyncCh:
 		default:
+		}
+	drainLoop:
+		for range cap(cli.ch) {
+			select {
+			case <-cli.ch:
+			default:
+				break drainLoop
+			}
 		}
 		return writeFrame("event: resync\ndata: {\"reason\":\"slow_consumer\",\"latest_id\":%d}\n\n", s.sseHub.LatestID())
 	}

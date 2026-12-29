@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { useEffect, type RefObject } from 'react';
+import { useEffect, useRef, type RefObject } from 'react';
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -23,6 +23,11 @@ export function useFocusTrap(
   active: boolean,
   onEscape?: () => void,
 ): void {
+  const onEscapeRef = useRef(onEscape);
+  useEffect(() => {
+    onEscapeRef.current = onEscape;
+  }, [onEscape]);
+
   useEffect(() => {
     if (!active) return;
 
@@ -49,7 +54,7 @@ export function useFocusTrap(
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
-        onEscape?.();
+        onEscapeRef.current?.();
         return;
       }
       if (e.key !== 'Tab' || !container) return;
@@ -81,5 +86,5 @@ export function useFocusTrap(
         previouslyFocused.focus();
       }
     };
-  }, [containerRef, active, onEscape]);
+  }, [containerRef, active]);
 }

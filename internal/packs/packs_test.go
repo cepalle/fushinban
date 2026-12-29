@@ -480,4 +480,31 @@ define command {
 	if _, err := reg.Install("nested-app", cleanDest); err != nil {
 		t.Fatalf("idempotent re-Install failed: %v", err)
 	}
+
+	// 5. Case-insensitive target filename collision skip & unparseable existing .cfg tolerance.
+	caseDest := t.TempDir()
+	if err := os.WriteFile(filepath.Join(caseDest, "PACK-NESTED-APP.cfg"), []byte(`
+define command {
+	command_name pack_nested_cmd
+	command_line builtin://check_dummy 0 OK
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(caseDest, "corrupt.cfg"), []byte("define host { unclosed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Install("nested-app", caseDest); err != nil {
+		t.Fatalf("expected case-insensitive self-skip + corrupt.cfg warning skip, got %v", err)
+	}
+}
+
+func TestSNMPNetworkPack_IfOperUsesRange1to1(t *testing.T) {
+	_, content, ok := RenderPackFile("snmp-network")
+	if !ok {
+		t.Fatal("RenderPackFile(snmp-network) failed")
+	}
+	if !strings.Contains(content, "-o 1.3.6.1.2.1.2.2.1.8.$ARG1$ -c 1:1 -l if_oper_status") {
+		t.Fatalf("expected pack_check_snmp_ifoper to use -c 1:1, got:\n%s", content)
+	}
 }

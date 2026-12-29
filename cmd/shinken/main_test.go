@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/api"
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -646,6 +645,7 @@ func TestAddAPIFlags_EnvVarsAndValidation(t *testing.T) {
 
 	fs := newFlagSet("test-api", &bytes.Buffer{})
 	cfg := addAPIFlags(fs)
+	rpcSec := addRPCTokenAndTLSFlags(fs)
 	if err := fs.Parse(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -663,8 +663,8 @@ func TestAddAPIFlags_EnvVarsAndValidation(t *testing.T) {
 	if !cfg.effectiveAllowInsecureCookies() {
 		t.Fatal("expected effectiveAllowInsecureCookies=true when DevMode=true")
 	}
-	if cfg.MetricsToken != "prom-secret" || !cfg.ProtectMetrics {
-		t.Fatalf("unexpected metrics settings: token=%q protect=%v", cfg.MetricsToken, cfg.ProtectMetrics)
+	if rpcSec.MetricsToken != "prom-secret" || !cfg.ProtectMetrics {
+		t.Fatalf("unexpected metrics settings: token=%q protect=%v", rpcSec.MetricsToken, cfg.ProtectMetrics)
 	}
 
 	proxies, apiTLS, _, err := cfg.validateAndPrepare(nil)
@@ -878,67 +878,15 @@ func TestDaemonNewTuningFlagsParseWithoutConflict(t *testing.T) {
 	}
 }
 
-func TestOutboxAdapter_ForwardsAllMethods(t *testing.T) {
-	if wrapOutbox(nil) != nil {
-		t.Fatal("expected wrapOutbox(nil) to return nil")
-	}
-	mem := memory.New()
-	adapter := wrapOutbox(mem)
-	if adapter == nil {
-		t.Fatal("expected memory.Store to satisfy NotificationOutboxStore")
-	}
-
-	ctx := context.Background()
-	entry := scheduler.OutboxEntry{
-		ID:             "ob-1",
-		IdempotencyKey: "idem-1",
-		SchedulerName:  "scheduler-1",
-		Request: domain.NotificationRequest{
-			HostName:    "web-01",
-			ServiceDesc: "HTTP",
-		},
-		MaxAttempts:   5,
-		NextAttemptAt: time.Now().Add(-time.Second),
-		Status:        "pending",
-	}
-	if err := adapter.EnqueueOutbox(ctx, entry); err != nil {
-		t.Fatalf("EnqueueOutbox: %v", err)
-	}
-	pending, err := adapter.LoadPendingOutbox(ctx, "scheduler-1", 10)
-	if err != nil || len(pending) != 1 || pending[0].ID != "ob-1" || pending[0].Request.HostName != "web-01" {
-		t.Fatalf("LoadPendingOutbox = (%+v, %v)", pending, err)
-	}
-	// Claim semantics: ob-1 is already claimed and must not be returned again while its claim is active.
-	claimedAgain, err := adapter.LoadPendingOutboxForHosts(ctx, []string{"web-01"}, 10)
-	if err != nil || len(claimedAgain) != 0 {
-		t.Fatalf("expected ob-1 to stay claimed across immediate LoadPendingOutboxForHosts, got (%+v, %v)", claimedAgain, err)
-	}
-	// MarkOutboxRetry releases the claim so LoadPendingOutboxForHosts can pick ob-1 back up.
-	if err := adapter.MarkOutboxRetry(ctx, "ob-1", "transient smtp error", time.Now().Add(-time.Second), false); err != nil {
-		t.Fatalf("MarkOutboxRetry: %v", err)
-	}
-	forHosts, err := adapter.LoadPendingOutboxForHosts(ctx, []string{"web-01"}, 10)
-	if err != nil || len(forHosts) != 1 || forHosts[0].ID != "ob-1" {
-		t.Fatalf("LoadPendingOutboxForHosts after retry release = (%+v, %v)", forHosts, err)
-	}
-	if err := adapter.MarkOutboxDelivered(ctx, "ob-1"); err != nil {
-		t.Fatalf("MarkOutboxDelivered: %v", err)
-	}
-	after, err := adapter.LoadPendingOutboxForHosts(ctx, []string{"web-01"}, 10)
-	if err != nil || len(after) != 0 {
-		t.Fatalf("expected empty pending after delivery, got (%+v, %v)", after, err)
-	}
-}
-
 func TestNewHTTPServer_Timeouts(t *testing.T) {
 	h := http.NewServeMux()
-	sseSrv := newHTTPServer(":8090", h, nil, true)
+	sseSrv := newHTTPServer(":8090", h, nil)
 	if sseSrv.ReadHeaderTimeout != 5*time.Second || sseSrv.ReadTimeout != 30*time.Second ||
 		sseSrv.IdleTimeout != 60*time.Second || sseSrv.MaxHeaderBytes != 1<<20 || sseSrv.WriteTimeout != 60*time.Second {
 		t.Fatalf("unexpected SSE server timeouts: %+v", sseSrv)
 	}
 
-	rpcSrv := newHTTPServer(":7770", h, nil, false)
+	rpcSrv := newHTTPServer(":7770", h, nil)
 	if rpcSrv.ReadHeaderTimeout != 5*time.Second || rpcSrv.ReadTimeout != 30*time.Second ||
 		rpcSrv.IdleTimeout != 60*time.Second || rpcSrv.MaxHeaderBytes != 1<<20 || rpcSrv.WriteTimeout != 60*time.Second {
 		t.Fatalf("unexpected RPC server timeouts: %+v", rpcSrv)
@@ -962,7 +910,7 @@ func TestShutdownServersConcurrentlyAndOrderedLifecycle(t *testing.T) {
 			case <-blockCh:
 			case <-r.Context().Done():
 			}
-		}), nil, true)
+		}), nil)
 		go func() { _ = srv.Serve(ln) }()
 		return srv, ln
 	}
@@ -998,7 +946,7 @@ func TestShutdownServersConcurrentlyAndOrderedLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := newHTTPServer(ln.Addr().String(), http.NewServeMux(), nil, false)
+	srv := newHTTPServer(ln.Addr().String(), http.NewServeMux(), nil)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	auxStarted := make(chan struct{})
@@ -1532,7 +1480,7 @@ func TestRunOrderedLifecycle_EarlyNilExitAndInstantSSEShutdownAndDrainBound(t *t
 		if err != nil {
 			t.Fatal(err)
 		}
-		srv := newHTTPServer(ln.Addr().String(), http.NewServeMux(), nil, false)
+		srv := newHTTPServer(ln.Addr().String(), http.NewServeMux(), nil)
 		auxCanceled := make(chan struct{})
 		t0 := time.Now()
 		err = runOrderedLifecycle(
@@ -1608,7 +1556,7 @@ func TestRunOrderedLifecycle_EarlyNilExitAndInstantSSEShutdownAndDrainBound(t *t
 			close(reqStarted)
 			<-r.Context().Done()
 			close(reqDone)
-		}), nil, true)
+		}), nil)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)

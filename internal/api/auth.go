@@ -612,7 +612,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 	username := strings.TrimSpace(req.Username)
@@ -821,7 +821,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		DisplayName string `json:"display_name"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
@@ -878,7 +878,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Password    *string `json:"password"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 

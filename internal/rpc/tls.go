@@ -5,6 +5,7 @@ package rpc
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -103,48 +104,43 @@ func (r *ReloadableTLS) Reload() error {
 		newKeyStamp  fileStamp
 		newCAPool    *x509.CertPool
 		newCAStamp   fileStamp
-		err          error
+		certChecked  bool
+		caChecked    bool
+		certErr      error
+		caErr        error
 	)
 
-	defer func() {
-		r.mu.Lock()
-		if r.cfg.CertFile != "" && r.cfg.KeyFile != "" {
-			r.lastCertCheck = checkedAt
-		}
-		if r.cfg.CAFile != "" {
-			r.lastCACheck = checkedAt
-		}
-		r.mu.Unlock()
-	}()
-
 	if r.cfg.CertFile != "" && r.cfg.KeyFile != "" {
-		newCertStamp, err = statStamp(r.cfg.CertFile)
-		if err != nil {
-			return fmt.Errorf("rpc tls: stat cert file: %w", err)
+		certChecked = true
+		var err error
+		if newCertStamp, err = statStamp(r.cfg.CertFile); err != nil {
+			certErr = fmt.Errorf("rpc tls: stat cert file: %w", err)
+		} else if newKeyStamp, err = statStamp(r.cfg.KeyFile); err != nil {
+			certErr = fmt.Errorf("rpc tls: stat key file: %w", err)
+		} else if c, loadErr := tls.LoadX509KeyPair(r.cfg.CertFile, r.cfg.KeyFile); loadErr != nil {
+			certErr = fmt.Errorf("rpc tls: load keypair: %w", loadErr)
+		} else {
+			newCert = &c
 		}
-		newKeyStamp, err = statStamp(r.cfg.KeyFile)
-		if err != nil {
-			return fmt.Errorf("rpc tls: stat key file: %w", err)
-		}
-		c, loadErr := tls.LoadX509KeyPair(r.cfg.CertFile, r.cfg.KeyFile)
-		if loadErr != nil {
-			return fmt.Errorf("rpc tls: load keypair: %w", loadErr)
-		}
-		newCert = &c
 	}
 
 	if r.cfg.CAFile != "" {
-		newCAStamp, err = statStamp(r.cfg.CAFile)
-		if err != nil {
-			return fmt.Errorf("rpc tls: stat CA file: %w", err)
-		}
-		newCAPool, err = loadCertPool(r.cfg.CAFile)
-		if err != nil {
-			return fmt.Errorf("rpc tls: load CA: %w", err)
+		caChecked = true
+		var err error
+		if newCAStamp, err = statStamp(r.cfg.CAFile); err != nil {
+			caErr = fmt.Errorf("rpc tls: stat CA file: %w", err)
+		} else if newCAPool, err = loadCertPool(r.cfg.CAFile); err != nil {
+			caErr = fmt.Errorf("rpc tls: load CA: %w", err)
 		}
 	}
 
 	r.mu.Lock()
+	if certChecked {
+		r.lastCertCheck = checkedAt
+	}
+	if caChecked {
+		r.lastCACheck = checkedAt
+	}
 	if newCert != nil {
 		r.cert = newCert
 		r.certStamp = newCertStamp
@@ -155,7 +151,7 @@ func (r *ReloadableTLS) Reload() error {
 		r.caStamp = newCAStamp
 	}
 	r.mu.Unlock()
-	return nil
+	return errors.Join(certErr, caErr)
 }
 
 func (r *ReloadableTLS) getCert() (*tls.Certificate, error) {

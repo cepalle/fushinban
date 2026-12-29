@@ -72,4 +72,5 @@ NOTE: Bundled PostgreSQL with security.existingSecret expands $(POSTGRES_PASSWOR
 5. Production Hardening Checklist:
   - Set security.existingSecret (or strong values) + --set security.strictSecrets=true
   - Enable rpcTLS.enabled=true, ingress.tls, networkPolicy.enabled=true, and serviceMonitor.enabled=true
+  - Set serviceMonitor.daemons.enabled=true (with security.metricsToken) to be warned even when the database is down
   - Use external managed PostgreSQL (postgresql.enabled=false + postgresql.externalSecretRef.name)

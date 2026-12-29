@@ -407,3 +407,27 @@ func TestResolve_Nagios34StandardAndOnDemandMacros(t *testing.T) {
 		t.Fatalf("nil OnDemand should leave token intact, got %q", got)
 	}
 }
+
+func TestResolve_GroupNameSingularAndOnDemandSpacesUTF8(t *testing.T) {
+	od := stubOnDemand{
+		services: map[string]*domain.Service{
+			"db-01.prod\x00Température CPU": {HostName: "db-01.prod", Description: "Température CPU"},
+		},
+		svcSt: map[string]*domain.ServiceStatus{
+			"db-01.prod\x00Température CPU": {State: domain.ServiceWarning, Output: "warm"},
+		},
+	}
+	ctx := Context{
+		Host:     &domain.Host{Name: "web-01", HostGroups: []string{"web", "prod"}},
+		Service:  &domain.Service{Description: "HTTP", ServiceGroups: []string{"http", "edge"}},
+		OnDemand: od,
+	}
+	got := Resolve("$HOSTGROUPNAME$|$SERVICEGROUPNAME$|$SERVICESTATE:db-01.prod:Température CPU$|$SERVICEOUTPUT:db-01.prod:Température CPU$", ctx)
+	want := "web|http|WARNING|warm"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if empty := Resolve("$HOSTGROUPNAME$|$SERVICEGROUPNAME$", Context{Host: &domain.Host{Name: "h"}, Service: &domain.Service{Description: "s"}}); empty != "|" {
+		t.Fatalf("expected empty singular group names, got %q", empty)
+	}
+}

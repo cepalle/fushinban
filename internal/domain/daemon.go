@@ -18,14 +18,20 @@ const (
 
 // DaemonStats reports live throughput and health counters for a daemon.
 type DaemonStats struct {
-	ChecksScheduled  int64   `json:"checks_scheduled,omitempty"`
-	ChecksExecuted   int64   `json:"checks_executed,omitempty"`
-	ChecksInFlight   int64   `json:"checks_in_flight,omitempty"`
-	ActionsQueued    int64   `json:"actions_queued,omitempty"`
-	ActionsSent      int64   `json:"actions_sent,omitempty"`
-	PassiveReceived  int64   `json:"passive_received,omitempty"`
-	BroksEmitted     int64   `json:"broks_emitted,omitempty"`
-	BroksProcessed   int64   `json:"broks_processed,omitempty"`
+	ChecksScheduled int64 `json:"checks_scheduled,omitempty"`
+	ChecksExecuted  int64 `json:"checks_executed,omitempty"`
+	ChecksInFlight  int64 `json:"checks_in_flight,omitempty"`
+	ActionsQueued   int64 `json:"actions_queued,omitempty"`
+	ActionsSent     int64 `json:"actions_sent,omitempty"`
+	PassiveReceived int64 `json:"passive_received,omitempty"`
+	// AlertsHeld counts queued alerts that wait because another Scheduler could send them too.
+	AlertsHeld int64 `json:"alerts_held,omitempty"`
+	// AlertsUnconfirmed counts alerts that may not have been sent, and were not sent again.
+	AlertsUnconfirmed int64 `json:"alerts_unconfirmed,omitempty"`
+	BroksEmitted      int64 `json:"broks_emitted,omitempty"`
+	BroksProcessed    int64 `json:"broks_processed,omitempty"`
+	// IngestLagSeconds is the age of the data a Broker stores from the Schedulers.
+	IngestLagSeconds float64 `json:"ingest_lag_seconds,omitempty"`
 	HostCount        int     `json:"host_count,omitempty"`
 	ServiceCount     int     `json:"service_count,omitempty"`
 	AvgExecMs        float64 `json:"avg_exec_ms,omitempty"`

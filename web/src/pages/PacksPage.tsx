@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { AuthUser, InstallPackResponse, PackManifest } from '../api/types';
+import { QueryStateGuard } from '../components/QueryStateGuard';
 
 const categoryStyles: Record<string, string> = {
   web: 'border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300',
@@ -43,13 +44,16 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const isAdmin = user.role === 'admin';
 
   const {
-    data: packs = [],
+    data: packsData,
     isLoading,
+    isError: loadIsError,
     error: loadError,
+    refetch,
   } = useQuery({
     queryKey: ['packs'],
     queryFn: api.listPacks,
   });
+  const packs = useMemo(() => packsData ?? [], [packsData]);
 
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
@@ -165,22 +169,23 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       )}
 
-      {(loadError || installError) && (
+      {installError && (
         <div
           role="alert"
           className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
         >
-          {installError || (loadError instanceof Error ? loadError.message : 'Failed to load monitoring packs')}
+          {installError}
         </div>
       )}
 
       {/* Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-3">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter packs by category">
           {categories.map((cat) => (
             <button
               key={cat}
               type="button"
+              aria-pressed={categoryFilter === cat}
               onClick={() => setCategoryFilter(cat)}
               className={`rounded-lg px-3 py-1 text-xs font-medium capitalize transition-colors ${
                 categoryFilter === cat
@@ -205,9 +210,16 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
       </div>
 
-      {isLoading ? (
-        <div className="py-12 text-center text-sm text-slate-400">Loading monitoring packs…</div>
-      ) : filteredPacks.length === 0 ? (
+      <QueryStateGuard
+        isLoading={isLoading}
+        isError={loadIsError}
+        error={loadError}
+        hasData={packsData !== undefined}
+        loadingLabel="Loading monitoring packs…"
+        title="Unable to load monitoring packs"
+        onRetry={() => void refetch()}
+      >
+      {filteredPacks.length === 0 ? (
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-12 text-center text-sm text-slate-500">
           No monitoring packs match your filter.
         </div>
@@ -354,6 +366,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           })}
         </div>
       )}
+      </QueryStateGuard>
     </div>
   );
 };

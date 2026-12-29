@@ -162,6 +162,8 @@ type Daemon struct {
 	processed    atomic.Int64
 	errors       atomic.Int64
 	deadLettered atomic.Int64
+	unknownBroks atomic.Int64
+	ingest       ingestWatch
 }
 
 // New constructs a Broker daemon, failing closed if RPC TLS configuration is invalid.
@@ -399,7 +401,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 
 	workers := make(map[string]*schedPollerHandle)
+	drainingDone := make(map[string]chan struct{})
 	reconcile := func() {
+		for name, ch := range drainingDone {
+			select {
+			case <-ch:
+				delete(drainingDone, name)
+			default:
+			}
+		}
+
 		d.mu.RLock()
 		standby := d.configPushed && !d.active
 		scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
@@ -420,6 +431,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			ep, stillActive := desired[name]
 			if !stillActive {
 				handle.stopWithFinalDrain()
+				drainingDone[name] = handle.done
 				delete(workers, name)
 				continue
 			}
@@ -444,6 +456,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 			done := make(chan struct{})
 			stopCh := make(chan struct{})
 			prevDone := replacedDone[name]
+			if prevDone == nil {
+				prevDone = drainingDone[name]
+				delete(drainingDone, name)
+			}
 			h := &schedPollerHandle{
 				endpoint: ep,
 				stopCh:   stopCh,
@@ -462,6 +478,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 					case <-wCtx.Done():
 						return
 					case <-handle.stopCh:
+						select {
+						case <-waitPrev:
+						case <-wCtx.Done():
+						}
 						return
 					}
 				}
@@ -502,8 +522,9 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		LastHeartbeat: d.clk.Now(),
 		StartedAt:     d.startedAt,
 		Stats: domain.DaemonStats{
-			BroksProcessed: d.processed.Load(),
-			Errors:         d.errors.Load(),
+			BroksProcessed:   d.processed.Load(),
+			IngestLagSeconds: d.IngestLag().Seconds(),
+			Errors:           d.errors.Load(),
 		},
 	}
 }

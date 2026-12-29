@@ -145,7 +145,9 @@ type externalExecResult struct {
 	Stdout   []byte
 	Stderr   []byte
 	TimedOut bool
-	Err      error
+	// Started tells whether the process ran at all, successfully or not.
+	Started bool
+	Err     error
 }
 
 // executeExternal runs an external plugin or notification binary safely using
@@ -190,6 +192,7 @@ func executeExternal(ctx context.Context, cfg externalExecConfig, cmdName string
 		ExecPath: execPath,
 		Stdout:   stdout.Bytes(),
 		Stderr:   stderr.Bytes(),
+		Started:  cmd.Process != nil,
 	}
 
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -233,7 +236,7 @@ func validateExternalArgsForOS(goos, execPath string, args []string) error {
 		if isWinBatch {
 			// cmd.exe interprets these characters as command separators, redirection,
 			// variable expansion, escapes, or quote breaks even when passed via CreateProcess.
-			if strings.ContainsAny(arg, "&|<>^%!();\"`\r\n") {
+			if strings.ContainsAny(arg, "&|<>^%!();\"`") || hasControlChar(arg) {
 				return fmt.Errorf("batch script argument %d contains forbidden cmd.exe shell metacharacter", i)
 			}
 		}
@@ -279,9 +282,9 @@ func buildExternalCommand(ctx context.Context, execPath string, args []string, a
 		}
 		psArgs = append(psArgs, "-File", execPath)
 		psArgs = append(psArgs, args...)
-		return exec.CommandContext(ctx, windowsPowerShellPath(), psArgs...) // #nosec G204 -- execPath is confined via confineToDir and executable is fixed SystemRoot WindowsPowerShell path without a shell
+		return exec.CommandContext(ctx, windowsPowerShellPath(), psArgs...) // #nosec G204 G702 -- execPath is confined via confineToDir and executable is fixed SystemRoot WindowsPowerShell path without a shell
 	}
-	return exec.CommandContext(ctx, execPath, args...)
+	return exec.CommandContext(ctx, execPath, args...) // #nosec G204 G702 -- execPath is confined via confineToDir and no shell reads the arguments
 }
 
 // confineToDir resolves cmdName inside allowedDir and fails CLOSED if any path

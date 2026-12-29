@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -17,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -55,6 +57,7 @@ var (
 	_ store.CanonicalConfigStore    = (*Store)(nil)
 	_ store.AuthSecurityStore       = (*Store)(nil)
 	_ store.NotificationOutboxStore = (*Store)(nil)
+	_ store.FencingEpochStore       = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL with tuned pool defaults, verifies connectivity,
@@ -192,12 +195,147 @@ func clampHistoryLimit(limit int) int {
 	return limit
 }
 
+func clampOutboxLimit(limit int) int {
+	if limit <= 0 {
+		return 100
+	}
+	if limit > 1000 {
+		return 1000
+	}
+	return limit
+}
+
+// stripJSONNullEscapes removes JSON \u0000 escape sequences only when preceded by
+// an odd number of backslashes so literal \\u0000 remains valid intact JSON.
+func stripJSONNullEscapes(s string) string {
+	if !strings.Contains(s, `\u0000`) {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	n := len(s)
+	for i := 0; i < n; {
+		if s[i] != '\\' {
+			sb.WriteByte(s[i])
+			i++
+			continue
+		}
+		j := i
+		for j < n && s[j] == '\\' {
+			j++
+		}
+		if (j-i)%2 == 1 && strings.HasPrefix(s[j:], "u0000") {
+			sb.WriteString(s[i : j-1])
+			i = j + 5
+			continue
+		}
+		sb.WriteString(s[i:j])
+		i = j
+	}
+	return sb.String()
+}
+
+func sanitizeNonFiniteFloatPtr(p *float64) (*float64, bool) {
+	if p == nil {
+		return nil, false
+	}
+	if math.IsNaN(*p) || math.IsInf(*p, 0) {
+		return nil, true
+	}
+	return p, false
+}
+
+func sanitizeNonFiniteValue(v any) (any, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, true
+		}
+		return x, false
+	case float32:
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return nil, true
+		}
+		return x, false
+	case []domain.PerfMetric:
+		var out []domain.PerfMetric
+		for i, m := range x {
+			valBad := math.IsNaN(m.Value) || math.IsInf(m.Value, 0)
+			w, wBad := sanitizeNonFiniteFloatPtr(m.Warn)
+			c, cBad := sanitizeNonFiniteFloatPtr(m.Crit)
+			mn, mnBad := sanitizeNonFiniteFloatPtr(m.Min)
+			mx, mxBad := sanitizeNonFiniteFloatPtr(m.Max)
+			if (valBad || wBad || cBad || mnBad || mxBad) && out == nil {
+				out = make([]domain.PerfMetric, len(x))
+				copy(out, x)
+			}
+			if out != nil {
+				if valBad {
+					out[i].Value = 0
+				}
+				out[i].Warn = w
+				out[i].Crit = c
+				out[i].Min = mn
+				out[i].Max = mx
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	case map[string]any:
+		var out map[string]any
+		for k, mv := range x {
+			clean, changed := sanitizeNonFiniteValue(mv)
+			if changed && out == nil {
+				out = make(map[string]any, len(x))
+				for ok, ov := range x {
+					out[ok] = ov
+				}
+			}
+			if out != nil {
+				out[k] = clean
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	case []any:
+		var out []any
+		for i, av := range x {
+			clean, changed := sanitizeNonFiniteValue(av)
+			if changed && out == nil {
+				out = make([]any, len(x))
+				copy(out, x)
+			}
+			if out != nil {
+				out[i] = clean
+			}
+		}
+		if out != nil {
+			return out, true
+		}
+		return x, false
+	default:
+		return v, false
+	}
+}
+
 type execFunc func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 
 func mustJSON(v any, empty string) string {
 	b, err := json.Marshal(v)
-	if err != nil || string(b) == "null" {
+	if err != nil {
+		if sanitized, changed := sanitizeNonFiniteValue(v); changed {
+			b, err = json.Marshal(sanitized)
+		}
+		if err != nil {
+			return empty
+		}
+	}
+	if string(b) == "null" {
 		return empty
 	}
-	return strings.ReplaceAll(string(b), `\u0000`, "")
+	return stripJSONNullEscapes(string(b))
 }

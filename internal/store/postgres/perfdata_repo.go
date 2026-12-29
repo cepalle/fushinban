@@ -4,6 +4,8 @@ package postgres
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"sort"
 	"time"
 
@@ -14,9 +16,40 @@ import (
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
+func validateFiniteFloatPtr(field string, p *float64) error {
+	if p != nil && (math.IsNaN(*p) || math.IsInf(*p, 0)) {
+		return fmt.Errorf("%w: perfdata %s must be finite (got %v)", store.ErrValidation, field, *p)
+	}
+	return nil
+}
+
+func validatePerfdataPoints(points []domain.PerfdataPoint) error {
+	for _, p := range points {
+		if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) {
+			return fmt.Errorf("%w: perfdata value must be finite (got %v)", store.ErrValidation, p.Value)
+		}
+		if err := validateFiniteFloatPtr("warn", p.Warn); err != nil {
+			return err
+		}
+		if err := validateFiniteFloatPtr("crit", p.Crit); err != nil {
+			return err
+		}
+		if err := validateFiniteFloatPtr("min", p.Min); err != nil {
+			return err
+		}
+		if err := validateFiniteFloatPtr("max", p.Max); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoint) error {
 	if len(points) == 0 {
 		return nil
+	}
+	if err := validatePerfdataPoints(points); err != nil {
+		return err
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -33,6 +66,9 @@ func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoin
 func insertPerfdataTx(ctx context.Context, tx pgx.Tx, points []domain.PerfdataPoint) error {
 	if len(points) == 0 {
 		return nil
+	}
+	if err := validatePerfdataPoints(points); err != nil {
+		return err
 	}
 	pg := textenc.SanitizeUTF8
 	now := time.Now().UTC()

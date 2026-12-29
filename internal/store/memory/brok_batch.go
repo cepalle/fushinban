@@ -96,6 +96,9 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 		if err != nil {
 			return err
 		}
+		if d.brok.Type == domain.BrokInitialSync && d.initialSync.SchedulerName == "" {
+			d.initialSync.SchedulerName = schedulerName
+		}
 		decoded[i] = d
 	}
 

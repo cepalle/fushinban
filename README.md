@@ -35,7 +35,7 @@ Verify checksums and signatures before running:
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS.txt
 cosign verify-blob --bundle SHA256SUMS.txt.bundle \
-  --certificate-identity-regexp="^https://github.com/cepalle/shinken-go/.github/workflows/release.yml@.*" \
+  --certificate-identity-regexp="^https://github.com/cepalle/shinken-go/.github/workflows/release\.yml@" \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
   SHA256SUMS.txt
 
@@ -127,11 +127,12 @@ shinken packs install redis --config-dir ./configs/demo
 
 ### 1. Direct Drop-In Loading
 
-Point Shinken-Go straight at your existing configuration directory without converting a single file:
+Point Shinken-Go at a copy of your existing configuration directory, without converting a single file. `check-config` only reads it; `all-in-one` also writes there (Web Console changes and a `.shinken` directory):
 
 ```bash
 shinken check-config --config-dir /path/to/legacy-config
-shinken all-in-one --config-dir /path/to/legacy-config --allow-external-plugins --plugin-dir /usr/lib/nagios/plugins
+cp -r /path/to/legacy-config /path/to/shinken-go-config
+shinken all-in-one --config-dir /path/to/shinken-go-config --allow-external-plugins --plugin-dir /usr/lib/nagios/plugins
 ```
 
 ### 2. Automatic Conversion & Zero-Loss Data Import
@@ -201,6 +202,21 @@ flowchart LR
     UI -.->|Live Failover| B2
 ```
 
+### When Something Breaks
+
+Checks never stop because another part is down, and **an alert is never sent twice**: when Shinken-Go cannot tell whether an alert left, it reports it as *unconfirmed* instead of sending it again.
+
+| What is down | Checks | Alerts | Web Console |
+| --- | --- | --- | --- |
+| **Database**, on a single server | Go on | Sent at once, and recorded on the local disk until the database is back | Unavailable, then catches up |
+| **Database**, in a cluster | Go on | Held until the database is back: another node could send them too | Unavailable, then catches up |
+| **Arbiter** | Go on with the last configuration | Sent | Works, without configuration changes |
+| **Scheduler** | Its hosts go to the spare, or to the other Schedulers | Those it had not sent are sent by the new owner | Works |
+
+- **Run one `all-in-one` per database.** To share the load or survive the loss of a server, use the separate roles: every Scheduler then needs `SHINKEN_DATABASE_URL`, which is where they agree on who sends what.
+- **Configuration files** may be edited on disk or in the Web Console, even while Shinken-Go is stopped. Both sides are merged at startup. If the same file changed on both sides, the Web Console version wins and yours is saved in `.shinken/backup` in the configuration directory.
+- **To be warned**, watch `shinken_ingest_lag_seconds` (how late the displayed data is), `shinken_alerts_held`, `shinken_alerts_unconfirmed_total`, and `shinken_database_up` on `/metrics`. Every daemon serves `/metrics` on its own port with `SHINKEN_METRICS_TOKEN`, even when the database is down. The Topology page shows the same warnings.
+
 ---
 
 ## Essential Configuration
@@ -209,7 +225,7 @@ Most settings can be passed as CLI flags or environment variables:
 
 | Area | Common Variables |
 | --- | --- |
-| **Core & Auth** | `SHINKEN_DATABASE_URL`, `SHINKEN_CONFIG_DIR`, `SHINKEN_PACKS_DIR`, `SHINKEN_ADMIN_USER`, `SHINKEN_ADMIN_PASSWORD`, `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_LOG_LEVEL` |
+| **Core & Auth** | `SHINKEN_DATABASE_URL`, `SHINKEN_CONFIG_DIR`, `SHINKEN_STATE_DIR`, `SHINKEN_PACKS_DIR`, `SHINKEN_ADMIN_USER`, `SHINKEN_ADMIN_PASSWORD`, `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_LOG_LEVEL` |
 | **High Availability** | `SHINKEN_SPARE`, `SHINKEN_PEER_ARBITER`, `SHINKEN_ARBITER_URLS`, `SHINKEN_REALM`, `SHINKEN_POLLER_WORKERS`, `SHINKEN_REACTIONNER_WORKERS`, `SHINKEN_READ_ONLY_CONFIG` |
 | **Security & TLS** | `SHINKEN_TRUSTED_PROXIES`, `SHINKEN_CORS_ORIGINS`, `SHINKEN_PROTECT_METRICS`, `SHINKEN_METRICS_TOKEN`, `SHINKEN_API_TLS_CERT`/`_KEY`, `SHINKEN_RPC_TLS_CERT`/`_KEY`/`_CA`, `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, `SHINKEN_DISCOVERY_ALLOWED_CIDRS` |
 | **OIDC / OAuth2 SSO** | `SHINKEN_OIDC_ISSUER_URL`, `SHINKEN_OIDC_CLIENT_ID`, `SHINKEN_OIDC_CLIENT_SECRET`, `SHINKEN_OIDC_REDIRECT_URL`, `SHINKEN_OIDC_ADMIN_GROUPS`, `SHINKEN_OIDC_OPERATOR_GROUPS`, `SHINKEN_OIDC_DEFAULT_ROLE`, `SHINKEN_OIDC_DISPLAY_NAME` |

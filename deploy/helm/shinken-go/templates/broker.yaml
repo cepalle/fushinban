@@ -49,6 +49,12 @@ spec:
       port: {{ .Values.broker.apiPort }}
       targetPort: api
       protocol: TCP
+    {{- if .Values.broker.livestatus.enabled }}
+    - name: livestatus
+      port: {{ .Values.broker.livestatus.port }}
+      targetPort: livestatus
+      protocol: TCP
+    {{- end }}
   selector:
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 4 }}
 ---
@@ -193,20 +199,6 @@ spec:
             {{- if .Values.security.protectMetrics }}
             - name: SHINKEN_PROTECT_METRICS
               value: {{ .Values.security.protectMetrics | quote }}
-            {{- end }}
-            {{- if .Values.security.metricsToken }}
-            - name: SHINKEN_METRICS_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: metrics-token
-            {{- else if .Values.security.existingSecret }}
-            - name: SHINKEN_METRICS_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ $secretName }}
-                  key: metrics-token
-                  optional: true
             {{- end }}
             {{- if .Values.security.discoveryAllowedCIDRs }}
             - name: SHINKEN_DISCOVERY_ALLOWED_CIDRS

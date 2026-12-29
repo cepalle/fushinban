@@ -88,6 +88,13 @@ func withSearchPath(dsn, schema string) (string, error) {
 // HA chaos tests never collide with postgres_test.go in parallel CI.
 func openChaosPostgresStore(t *testing.T) *postgres.Store {
 	t.Helper()
+	st, _ := openPostgresSchema(t, chaosTestSchema)
+	return st
+}
+
+// openPostgresSchema empties a schema and returns a store on it, with its connection string.
+func openPostgresSchema(t *testing.T, schema string) (*postgres.Store, string) {
+	t.Helper()
 
 	baseDSN := strings.TrimSpace(os.Getenv("SHINKEN_TEST_DATABASE_URL"))
 	if baseDSN == "" {
@@ -101,20 +108,20 @@ func openChaosPostgresStore(t *testing.T) *postgres.Store {
 	if err != nil {
 		t.Fatalf("pgxpool.New(baseDSN): %v", err)
 	}
-	if _, err := adminPool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+chaosTestSchema); err != nil {
+	if _, err := adminPool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+schema); err != nil {
 		adminPool.Close()
-		t.Fatalf("create isolated schema %s: %v", chaosTestSchema, err)
+		t.Fatalf("create isolated schema %s: %v", schema, err)
 	}
 	adminPool.Close()
 
-	isolatedDSN, err := withSearchPath(baseDSN, chaosTestSchema)
+	isolatedDSN, err := withSearchPath(baseDSN, schema)
 	if err != nil {
 		t.Fatalf("withSearchPath: %v", err)
 	}
 
 	st, err := postgres.Open(ctx, isolatedDSN)
 	if err != nil {
-		t.Fatalf("postgres.Open(schema=%s): %v", chaosTestSchema, err)
+		t.Fatalf("postgres.Open(schema=%s): %v", schema, err)
 	}
 	t.Cleanup(st.Close)
 
@@ -122,8 +129,8 @@ func openChaosPostgresStore(t *testing.T) *postgres.Store {
 	if err := st.Pool().QueryRow(ctx, "SELECT current_schema()").Scan(&currentSchema); err != nil {
 		t.Fatalf("verify current_schema: %v", err)
 	}
-	if currentSchema != chaosTestSchema {
-		t.Fatalf("expected isolated search_path schema %q, got %q", chaosTestSchema, currentSchema)
+	if currentSchema != schema {
+		t.Fatalf("expected isolated search_path schema %q, got %q", schema, currentSchema)
 	}
 
 	tables := []string{
@@ -132,12 +139,12 @@ func openChaosPostgresStore(t *testing.T) *postgres.Store {
 		"downtimes", "contact_downtimes", "acknowledgements", "comments",
 		"discovery_runs", "config_revisions", "config_snapshots", "daemons",
 		"ha_leases", "brok_cursors", "canonical_config_files", "oidc_states",
-		"notification_outbox", "maintenance_runs", "users",
+		"notification_outbox", "alert_owners", "maintenance_runs", "users",
 	}
 	if _, err := st.Pool().Exec(ctx, "TRUNCATE TABLE "+strings.Join(tables, ", ")+" RESTART IDENTITY CASCADE"); err != nil {
 		t.Fatalf("truncate isolated schema tables: %v", err)
 	}
-	return st
+	return st, isolatedDSN
 }
 
 func writeChaosArbiterConfigDir(t *testing.T) string {

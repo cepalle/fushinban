@@ -180,6 +180,20 @@ Common inter-daemon RPC auth & TLS environment variables.
       key: rpc-role-tokens
       optional: true
 {{- end }}
+{{- if .Values.security.metricsToken }}
+- name: SHINKEN_METRICS_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: metrics-token
+{{- else if .Values.security.existingSecret }}
+- name: SHINKEN_METRICS_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: metrics-token
+      optional: true
+{{- end }}
 {{- if .Values.rpcTLS.enabled }}
 - name: SHINKEN_RPC_TLS_CERT
   value: {{ printf "%s/%s" .Values.rpcTLS.mountPath .Values.rpcTLS.certFile | quote }}
@@ -281,6 +295,9 @@ Returns comma-separated list of offending value paths (empty string when all sec
 {{- if and .Values.receiver.nsca.enabled (gt (int .Values.receiver.nsca.encryption) 0) (or (not .Values.receiver.nsca.password) (hasPrefix "change-me-" .Values.receiver.nsca.password)) -}}
   {{- $bad = append $bad "receiver.nsca.password" -}}
 {{- end -}}
+{{- if and .Values.security.protectMetrics (or (not .Values.security.metricsToken) (hasPrefix "change-me-" .Values.security.metricsToken)) -}}
+  {{- $bad = append $bad "security.metricsToken" -}}
+{{- end -}}
 {{- if and .Values.oidc.enabled (or (not .Values.oidc.clientSecret) (hasPrefix "change-me-" .Values.oidc.clientSecret)) -}}
   {{- $bad = append $bad "oidc.clientSecret" -}}
 {{- end -}}
@@ -293,8 +310,43 @@ Fail rendering when security.strictSecrets is true and insecure default credenti
 */}}
 {{- define "shinken-go.validateSecrets" -}}
 {{- $bad := include "shinken-go.insecureSecretsList" . -}}
-{{- if and .Values.security.strictSecrets $bad -}}
-{{- fail (printf "Refusing to render with insecure/placeholder secrets (%s). Provide strong credentials (>=32 bytes for jwtSecret) via values or set security.existingSecret." $bad) -}}
+{{- $missingCfg := list -}}
+{{- if .Values.oidc.enabled -}}
+  {{- if not .Values.oidc.issuerURL -}}
+    {{- $missingCfg = append $missingCfg "oidc.issuerURL" -}}
+  {{- end -}}
+  {{- if not .Values.oidc.clientID -}}
+    {{- $missingCfg = append $missingCfg "oidc.clientID" -}}
+  {{- end -}}
+  {{- if not .Values.oidc.redirectURL -}}
+    {{- $missingCfg = append $missingCfg "oidc.redirectURL" -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (not .Values.postgresql.enabled) (not (and .Values.postgresql.externalSecretRef .Values.postgresql.externalSecretRef.name)) (not .Values.postgresql.externalUrl) -}}
+  {{- $missingCfg = append $missingCfg "postgresql.externalSecretRef.name or postgresql.externalUrl" -}}
+{{- end -}}
+{{- $issues := list -}}
+{{- if $bad -}}
+  {{- $issues = append $issues $bad -}}
+{{- end -}}
+{{- if $missingCfg -}}
+  {{- $issues = append $issues (join ", " $missingCfg) -}}
+{{- end -}}
+{{- if and .Values.security.strictSecrets (gt (len $issues) 0) -}}
+{{- fail (printf "Refusing to render with insecure/missing required settings (%s). Provide strong credentials (>=32 bytes for jwtSecret), required OIDC/DB settings, or set security.existingSecret." (join ", " $issues)) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Schedulers refuse to start without the database, which prevents alerts from being sent twice.
+*/}}
+{{- define "shinken-go.validateDatabase" -}}
+{{- $old := .Values.scheduler.database | default dict -}}
+{{- if and (hasKey $old "enabled") (eq (toString $old.enabled) "false") -}}
+{{- fail "scheduler.database.enabled=false is no longer possible: Schedulers need the database so that no alert is sent twice. Remove this setting." -}}
+{{- end -}}
+{{- if not (include "shinken-go.databaseEnv" .) -}}
+{{- fail "No database is configured, and Schedulers need one. Set postgresql.enabled=true, postgresql.externalSecretRef.name or postgresql.externalUrl." -}}
 {{- end -}}
 {{- end }}
 
@@ -319,11 +371,11 @@ for f in /etc/shinken/config-cm/*; do
   [ "$base" = "satellites.cfg" ] && continue
   dst="/etc/shinken/config/$base"
 {{- if .Values.arbiter.readOnlyConfig }}
-  tmp="/etc/shinken/config/.${base}.tmp.$$"
+  tmp="/etc/shinken/config/.${base}.tmp.$(hostname).$$"
   cp -L "$f" "$tmp" && mv -f "$tmp" "$dst"
 {{- else }}
   if [ ! -e "$dst" ]; then
-    tmp="/etc/shinken/config/.${base}.tmp.$$"
+    tmp="/etc/shinken/config/.${base}.tmp.$(hostname).$$"
     cp -L "$f" "$tmp" && mv -f "$tmp" "$dst"
   fi
 {{- end }}

@@ -62,7 +62,7 @@ func parseRange(raw string, allowComma bool) (Range, error) {
 		if err != nil {
 			return Range{}, fmt.Errorf("invalid threshold range %q: %w", orig, err)
 		}
-		if (r.Inside || allowComma) && v < 0 {
+		if v < 0 {
 			return Range{}, fmt.Errorf("invalid threshold range %q: start (0) > end (%g)", orig, v)
 		}
 		r.IsSimple = !r.Inside
@@ -191,7 +191,7 @@ func (r Range) AlertsUint(u uint64) bool {
 // thresholds while preserving explicit Nagios range expressions verbatim.
 func FormatRangePerf(r Range, scale float64) string {
 	if r.IsSimple {
-		return fmt.Sprintf("%.0f", r.SimpleVal*scale)
+		return strconv.FormatFloat(r.SimpleVal*scale, 'g', -1, 64)
 	}
 	return r.Raw
 }

@@ -21,7 +21,7 @@ Follow this strict 6-phase runbook to migrate an existing **Shinken 2.x** or **N
 
 ## Non-Negotiable Safety Invariants
 
-1. **NEVER modify or delete the client's original legacy configuration directory in place.**
+1. **NEVER modify or delete the client's original legacy configuration directory in place.** `check-config` only reads it, but never start `all-in-one` or `arbiter` on it: they write Web Console changes, and a `.shinken` directory, into their `--config-dir`. Start them on the converted directory, or on a copy.
 2. **ALWAYS create a timestamped read-only backup + SHA-256 manifest** of ALL inputs — config (`/etc/shinken` or `/etc/nagios`), retention/state (`/var/lib/shinken`), logs (`/var/log/shinken`), and perfdata spools — before converting or importing anything.
 3. **ALWAYS verify object-count parity** (`hosts`, `services`, `contacts`, `commands`, `timeperiods`) between the legacy config and the migrated Shinken-Go config and abort on any mismatch before cutover.
 4. **ALWAYS dry-run the data import** (`shinken import-legacy-data --dry-run`) before writing to the database, and pass database credentials via `SHINKEN_DATABASE_URL` environment variable (never `--database-url` CLI argv).
@@ -87,7 +87,7 @@ shinken migrate-config \
   --target-mode=all-in-one
 ```
 
-*(Pass `--target-mode=cluster` to retain distributed Arbiter/Scheduler/Poller/Reactionner/Receiver/Broker blocks.)*
+*(Pass `--target-mode=cluster` to retain distributed Arbiter/Scheduler/Poller/Reactionner/Receiver/Broker blocks. Every Scheduler then needs `SHINKEN_DATABASE_URL`. Run a single `all-in-one` per database.)*
 
 Verify **100% object-count parity**:
 
@@ -147,7 +147,7 @@ What is guaranteed preserved with zero loss:
 
 ## Phase 5 — Parallel Shadow Validation (Zero-Downtime Verification)
 
-1. Start Shinken-Go pointing at `/etc/shinken-go` and the migrated database (with notifications temporarily disabled or pointed to `builtin://notify_log` during shadow verification if old Shinken is still alerting).
+1. Start Shinken-Go pointing at `/etc/shinken-go` and the migrated database (with notifications temporarily disabled or pointed to `builtin://notify_log` while the old Shinken is still alerting: the two installations do not know each other, so both would send every alert).
 2. Confirm Schedulers logged `hydrated runtime state from broker retention` with non-zero hosts/services/acks/downtimes/comments.
 3. Verify parity via API:
    - `GET /api/v1/overview` → `total_hosts` & `total_services` match legacy counts.
@@ -160,5 +160,5 @@ What is guaranteed preserved with zero loss:
 
 ## Phase 6 — Cutover & Instant Rollback Plan
 
-- **Cutover**: Enable real notifications (`SHINKEN_SMTP_*` / webhooks), switch NSCA (`:5667`), Livestatus (`:6557`), and WebUI DNS/load-balancer to Shinken-Go, then stop the legacy Shinken/Nagios daemons (keep their archived configs & volumes intact for at least 30 days).
+- **Cutover**: Stop the notifications of the legacy installation first, then enable real notifications (`SHINKEN_SMTP_*` / webhooks), so that no alert is sent twice. Switch NSCA (`:5667`), Livestatus (`:6557`), and WebUI DNS/load-balancer to Shinken-Go, then stop the legacy Shinken/Nagios daemons (keep their archived configs & volumes intact for at least 30 days).
 - **Instant Rollback**: Because `/etc/shinken` and `/var/lib/shinken` were never modified (and archived in `${BACKUP_DIR}`), simply stop Shinken-Go and restart the original legacy service if any unexpected regression occurs.

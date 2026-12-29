@@ -943,12 +943,12 @@ func TestFSM_FlapSoftExclusion_LowHighGuard_AckCleanup_AndDiamondDeps(t *testing
 	var hist []int
 	flapping := false
 	var pct float64
-	// 3 samples => 2 transitions: oldest (0->1, weight 0.75), newest (1->1, weight 1.25) => 0.75/2.0 = 37.5%.
+	// The change is the last but one of the 20 transitions of the window: (0.75+0.5*18/19)/20 = 6.12%.
 	updateFlapState(&hist, 0, &flapping, &pct, 5, 80)
 	updateFlapState(&hist, 1, &flapping, &pct, 5, 80)
 	updateFlapState(&hist, 1, &flapping, &pct, 5, 80)
-	if pct < 37.4 || pct > 37.6 {
-		t.Fatalf("expected 37.5%% with transitions-1 weights, got %.4f%%", pct)
+	if pct < 6.11 || pct > 6.13 {
+		t.Fatalf("expected 6.12%% with transitions-1 weights, got %.4f%%", pct)
 	}
 
 	// 3. Deep 30-level diamond DAG completes in O(V+E) instead of O(2^30).

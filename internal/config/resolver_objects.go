@@ -844,7 +844,14 @@ func parseEmptyRangeDateException(key string) (domain.DateException, bool) {
 	fields := strings.Fields(strings.ToLower(trimmed))
 	if len(fields) == 2 {
 		if mon, ok := tpMonthMap[fields[0]]; ok {
-			if day, err := strconv.Atoi(fields[1]); err == nil && day >= 1 && day <= 31 {
+			maxDay := 31
+			switch mon {
+			case time.February:
+				maxDay = 29
+			case time.April, time.June, time.September, time.November:
+				maxDay = 30
+			}
+			if day, err := strconv.Atoi(fields[1]); err == nil && day >= 1 && day <= maxDay {
 				return domain.DateException{
 					Kind:  domain.DateExceptionMonthDay,
 					Month: mon,

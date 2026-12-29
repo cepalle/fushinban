@@ -74,6 +74,13 @@ func TestParseRange_Unified(t *testing.T) {
 	if got := FormatRangePerf(rTen, 1000); got != "10000" {
 		t.Fatalf("FormatRangePerf(10, 1000) = %q, want 10000", got)
 	}
+	rHalf, err := ParseRange("0.5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := FormatRangePerf(rHalf, 1); got != "0.5" {
+		t.Fatalf("FormatRangePerf(0.5, 1) = %q, want 0.5", got)
+	}
 	rBand, err := ParseRange("@10:20")
 	if err != nil {
 		t.Fatal(err)
@@ -98,9 +105,9 @@ func TestParseRange_Unified(t *testing.T) {
 		t.Fatal("AlertsUint ~:MaxUint64-1 failed boundary check")
 	}
 
-	// Invalid specs including empty bounds, hex/underscore literals, and decimal commas.
+	// Invalid specs including negative simple ranges, empty bounds, hex/underscore literals, and decimal commas.
 	for _, bad := range []string{
-		"", "   ", "@", "~", ":", "@:", "10:5", "-1:-5", "@-5", "1:2:3",
+		"", "   ", "@", "~", ":", "@:", "10:5", "-1:-5", "-10", "@-5", "1:2:3",
 		"NaN", "Inf", "abc", "0x10:0x20", "0X10", "1_0:2_0", "1_000", "1,5:2,5",
 	} {
 		if _, err := ParseRange(bad); err == nil {

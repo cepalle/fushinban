@@ -270,7 +270,7 @@ func ParseException(key, value string) (domain.DateException, error) {
 		if mon, ok := monthMap[fields[0]]; ok {
 			day, err := parseMonthDay(mon, fields[1])
 			if err != nil {
-				return domain.DateException{}, fmt.Errorf("invalid month day in %q", key)
+				return domain.DateException{}, fmt.Errorf("invalid month day in %q: %w", key, err)
 			}
 			return domain.DateException{
 				Kind:         domain.DateExceptionMonthDay,
@@ -359,19 +359,28 @@ func NewEvaluator(periods []domain.TimePeriod) *Evaluator {
 }
 
 // IsActive reports whether periodName covers timestamp t using a zero-alloc
-// stack cycle guard instead of allocating a visited map on every check.
+// stack cycle guard for shallow lookups and lazy per-call memoization for
+// nested/diamond exclusion DAGs.
 func (e *Evaluator) IsActive(periodName string, t time.Time) bool {
 	if periodName == "" || e == nil {
 		return true
 	}
 	var stackBuf [8]string
-	return e.isActive(periodName, t, stackBuf[:0])
+	var memo map[string]bool
+	var hitCycle bool
+	return e.isActive(periodName, t, stackBuf[:0], &memo, &hitCycle)
 }
 
-func (e *Evaluator) isActive(periodName string, t time.Time, visited []string) bool {
+func (e *Evaluator) isActive(periodName string, t time.Time, visited []string, memo *map[string]bool, hitCycle *bool) bool {
 	for _, v := range visited {
 		if v == periodName {
+			*hitCycle = true
 			return false
+		}
+	}
+	if memo != nil && *memo != nil {
+		if res, ok := (*memo)[periodName]; ok {
+			return res
 		}
 	}
 	tp, ok := e.periods[periodName]
@@ -380,16 +389,35 @@ func (e *Evaluator) isActive(periodName string, t time.Time, visited []string) b
 	}
 	visited = append(visited, periodName)
 
+	// Lazily allocate memo map only for nested exclusions to keep flat checks zero-alloc.
+	if memo != nil && *memo == nil && len(tp.Exclude) > 0 && len(visited) >= 2 {
+		*memo = make(map[string]bool, len(e.periods))
+	}
+
+	subCycle := false
 	// Excluded timeperiods take precedence.
 	for _, ex := range tp.Exclude {
-		if e.isActive(ex, t, visited) {
+		if e.isActive(ex, t, visited, memo, &subCycle) {
+			if !subCycle && memo != nil && *memo != nil {
+				(*memo)[periodName] = false
+			}
+			if subCycle {
+				*hitCycle = true
+			}
 			return false
 		}
 	}
 
 	minOfDay := t.Hour()*60 + t.Minute()
 	ranges := dayRangesFor(tp, t)
-	return inRanges(minOfDay, ranges)
+	res := inRanges(minOfDay, ranges)
+	if !subCycle && memo != nil && *memo != nil {
+		(*memo)[periodName] = res
+	}
+	if subCycle {
+		*hitCycle = true
+	}
+	return res
 }
 
 var exceptionSpecificity = [8]domain.DateExceptionKind{
@@ -485,7 +513,10 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 
 		// cur is within a range of tp but blocked by an excluded period; jump past the exclusion directly.
 		var stackBuf [8]string
-		next := e.nextAfterExclusion(tp, cur, stackBuf[:0])
+		var activeMemo map[string]bool
+		var endMemo map[string]time.Time
+		var hitCycle bool
+		next := e.nextAfterExclusion(tp, cur, stackBuf[:0], &activeMemo, &endMemo, &hitCycle)
 		if !next.After(cur) {
 			next = cur.Add(time.Minute)
 		}
@@ -496,7 +527,14 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 
 // nextAfterExclusion computes the earliest time > cur when an active exclusion
 // blocking tp could end, avoiding 1-minute stepping over long excluded intervals.
-func (e *Evaluator) nextAfterExclusion(tp domain.TimePeriod, cur time.Time, visited []string) time.Time {
+func (e *Evaluator) nextAfterExclusion(
+	tp domain.TimePeriod,
+	cur time.Time,
+	visited []string,
+	activeMemo *map[string]bool,
+	endMemo *map[string]time.Time,
+	hitCycle *bool,
+) time.Time {
 	visited = append(visited, tp.Name)
 	var jump time.Time
 	for _, exName := range tp.Exclude {
@@ -504,10 +542,10 @@ func (e *Evaluator) nextAfterExclusion(tp domain.TimePeriod, cur time.Time, visi
 		if !ok {
 			continue
 		}
-		if !e.isActive(exName, cur, visited) {
+		if !e.isActive(exName, cur, visited, activeMemo, hitCycle) {
 			continue
 		}
-		end := e.activeBlockEnd(exTP, cur, visited)
+		end := e.activeBlockEndMemo(exTP, cur, visited, activeMemo, endMemo, hitCycle)
 		if end.After(cur) && (jump.IsZero() || end.After(jump)) {
 			jump = end
 		}
@@ -521,6 +559,25 @@ func (e *Evaluator) nextAfterExclusion(tp domain.TimePeriod, cur time.Time, visi
 // activeBlockEnd returns the earliest time > cur where tp (known active at cur)
 // might become inactive due to its own range ending or a sub-exclusion starting.
 func (e *Evaluator) activeBlockEnd(tp domain.TimePeriod, cur time.Time, visited []string) time.Time {
+	var activeMemo map[string]bool
+	var endMemo map[string]time.Time
+	var hitCycle bool
+	return e.activeBlockEndMemo(tp, cur, visited, &activeMemo, &endMemo, &hitCycle)
+}
+
+func (e *Evaluator) activeBlockEndMemo(
+	tp domain.TimePeriod,
+	cur time.Time,
+	visited []string,
+	activeMemo *map[string]bool,
+	endMemo *map[string]time.Time,
+	hitCycle *bool,
+) time.Time {
+	if endMemo != nil && *endMemo != nil {
+		if cached, ok := (*endMemo)[tp.Name]; ok {
+			return cached
+		}
+	}
 	minOfDay := cur.Hour()*60 + cur.Minute()
 	ranges := dayRangesFor(tp, cur)
 	endMin := -1
@@ -549,11 +606,16 @@ func (e *Evaluator) activeBlockEnd(tp domain.TimePeriod, cur time.Time, visited 
 	// in-range sub-exclusion currently suppressed by deeper exclusions) the
 	// earliest time its own active blocker ends.
 	visited = append(visited, tp.Name)
+	if endMemo != nil && *endMemo == nil && len(tp.Exclude) > 0 {
+		*endMemo = make(map[string]time.Time, len(e.periods))
+	}
+	subCycle := false
 	for _, subName := range tp.Exclude {
 		seen := false
 		for _, v := range visited {
 			if v == subName {
 				seen = true
+				subCycle = true
 				break
 			}
 		}
@@ -566,7 +628,7 @@ func (e *Evaluator) activeBlockEnd(tp domain.TimePeriod, cur time.Time, visited 
 		}
 		subRanges := dayRangesFor(subTP, cur)
 		if inRanges(minOfDay, subRanges) {
-			cand := e.nextAfterExclusion(subTP, cur, visited)
+			cand := e.nextAfterExclusion(subTP, cur, visited, activeMemo, endMemo, &subCycle)
 			if cand.After(cur) && cand.Before(end) {
 				end = cand
 			}
@@ -580,6 +642,12 @@ func (e *Evaluator) activeBlockEnd(tp domain.TimePeriod, cur time.Time, visited 
 				}
 			}
 		}
+	}
+	if !subCycle && endMemo != nil && *endMemo != nil {
+		(*endMemo)[tp.Name] = end
+	}
+	if subCycle {
+		*hitCycle = true
 	}
 	return end
 }
@@ -753,8 +821,28 @@ func dateUTC(year int, month time.Month, day int) time.Time {
 	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
 }
 
+func daysFromCivil(y int, m time.Month, d int) int64 {
+	yr := int64(y)
+	mo := int64(m)
+	if mo <= 2 {
+		yr--
+	}
+	era := yr / 400
+	if yr < 0 {
+		era = (yr - 399) / 400
+	}
+	yoe := yr - era*400
+	mAdj := mo - 3
+	if mo <= 2 {
+		mAdj = mo + 9
+	}
+	doy := (153*mAdj+2)/5 + int64(d) - 1
+	doe := yoe*365 + yoe/4 - yoe/100 + doy
+	return era*146097 + doe - 719468
+}
+
 func daysBetweenUTC(start, end time.Time) int {
-	return int(end.Sub(start) / (24 * time.Hour))
+	return int(daysFromCivil(end.Year(), end.Month(), end.Day()) - daysFromCivil(start.Year(), start.Month(), start.Day()))
 }
 
 func lastDayOfMonth(year int, month time.Month) int {

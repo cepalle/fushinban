@@ -92,7 +92,7 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
         <div className="flex items-center gap-2">
           <Database className="h-4 w-4 text-emerald-500" aria-hidden="true" />
           <div>
-            <h2 className="text-base font-semibold">PostgreSQL Retention &amp; Hourly Rollup</h2>
+            <h2 className="text-base font-semibold">SQL Storage Retention &amp; Hourly Rollup</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Live row counts across telemetry tables, hourly downsampling buckets, and TTL pruning.
             </p>
@@ -178,7 +178,7 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
 
       {loadingStats && !retentionStats ? (
         <div className="py-6 text-center text-xs text-slate-400">
-          Loading PostgreSQL retention metrics…
+          Loading SQL storage retention metrics…
         </div>
       ) : retentionStats ? (
         <>

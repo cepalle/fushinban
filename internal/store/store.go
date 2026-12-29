@@ -18,6 +18,8 @@ var (
 	ErrValidation   = domain.ErrValidation
 	ErrStaleEpoch   = errors.New("stale scheduler epoch")
 	ErrLeaseNotHeld = errors.New("lease not held")
+	// ErrNotOwner is returned when a process records an alert for a host it does not own.
+	ErrNotOwner = errors.New("host alerts owned by another process")
 )
 
 // User represents an authenticated console/API user.
@@ -372,28 +374,43 @@ type AuthSecurityStore interface {
 	ConsumeSSETicket(ctx context.Context, ticketHash string) (SSETicket, bool, error)
 }
 
-// OutboxEntry persists a pending notification for crash-safe, bounded-retry delivery.
-type OutboxEntry struct {
-	ID             string                     `json:"id"`
-	IdempotencyKey string                     `json:"idempotency_key"`
-	SchedulerName  string                     `json:"scheduler_name"`
-	Request        domain.NotificationRequest `json:"request"`
-	Attempts       int                        `json:"attempts"`
-	MaxAttempts    int                        `json:"max_attempts"`
-	NextAttemptAt  time.Time                  `json:"next_attempt_at"`
-	Status         string                     `json:"status"` // "pending" | "delivered" | "dead_letter"
-	LastError      string                     `json:"last_error,omitempty"`
-	CreatedAt      time.Time                  `json:"created_at"`
-	UpdatedAt      time.Time                  `json:"updated_at"`
+// OutboxEntry is the durable record of one alert.
+type OutboxEntry = domain.OutboxEntry
+
+// NotificationOutboxStore is the shared register that keeps alerts from being sent twice.
+//
+// Every host has at most one owner, and only the owner may record or dispatch alerts for it.
+// All methods taking an owner run in one transaction with the ownership check, so an owner
+// that was replaced cannot slip in one last alert after its successor read the register.
+type NotificationOutboxStore interface {
+	// TakeOverAlerts makes owner the only process allowed to alert for the hosts of known, which
+	// maps each of them to the term owner remembers, or 0. Either everything succeeds or nothing
+	// changes. It returns ErrStaleEpoch when a more recent owner holds any of the hosts.
+	TakeOverAlerts(ctx context.Context, owner domain.AlertOwner, known map[string]int64) (domain.AlertTakeover, error)
+	// EnqueueOutbox records a pending alert. Recording the same alert twice is a no-op.
+	// It returns ErrNotOwner when the host changed hands since the alert was decided.
+	EnqueueOutbox(ctx context.Context, ownerID string, entry OutboxEntry) error
+	// ClaimOutboxDispatch marks alerts as handed to a Reactionner, recording those that were
+	// not recorded yet. Only the granted ones may be sent. In entries, Attempts is the number
+	// of the attempt about to start, from 1: each attempt is granted at most once.
+	ClaimOutboxDispatch(ctx context.Context, ownerID string, entries []OutboxEntry) (domain.OutboxClaims, error)
+	// MarkOutboxDelivered confirms that an alert was sent.
+	MarkOutboxDelivered(ctx context.Context, id string) error
+	// MarkOutboxRetry puts back an alert whose given attempt is known not to have left.
+	MarkOutboxRetry(ctx context.Context, id string, attempt int, lastErr string, nextAttempt time.Time, deadLetter bool) error
+	// MarkOutboxUnconfirmed closes an alert whose outcome was lost, without resending it.
+	MarkOutboxUnconfirmed(ctx context.Context, id, reason string) error
+	// LoadPendingOutboxForHosts returns the alerts of hosts that were never handed over.
+	LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]OutboxEntry, error)
+	// ExpireForeignDispatches closes, as unconfirmed, the alerts of hosts dispatched more than
+	// olderThan ago by a process other than ownerID, and returns them.
+	ExpireForeignDispatches(ctx context.Context, ownerID string, hostNames []string, olderThan time.Duration) ([]OutboxEntry, error)
 }
 
-// NotificationOutboxStore manages durable alert delivery state.
-type NotificationOutboxStore interface {
-	EnqueueOutbox(ctx context.Context, entry OutboxEntry) error
-	MarkOutboxDelivered(ctx context.Context, id string) error
-	MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error
-	LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]OutboxEntry, error)
-	LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]OutboxEntry, error)
+// FencingEpochStore exposes the highest fencing epochs ever recorded, so an Arbiter that
+// starts from scratch never reuses an epoch handed out before it was restarted.
+type FencingEpochStore interface {
+	MaxFencingEpochs(ctx context.Context) (leaderEpoch, schedulerEpoch int64, err error)
 }
 
 // Store aggregates all persistence capabilities required by Broker and API.

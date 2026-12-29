@@ -112,6 +112,21 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 		if h.ActiveChecksEnabled && h.CheckInterval <= 0 {
 			pushErr("host:"+name, "check_interval must be > 0 when active_checks_enabled=1")
 		}
+		if h.RetryInterval < 0 {
+			pushErr("host:"+name, "retry_interval must be >= 0")
+		}
+		if h.CheckTimeout < 0 {
+			pushErr("host:"+name, "check_timeout must be >= 0")
+		}
+		if h.NotificationInterval < 0 {
+			pushErr("host:"+name, "notification_interval must be >= 0")
+		}
+		if h.FirstNotifDelay < 0 {
+			pushErr("host:"+name, "first_notification_delay must be >= 0")
+		}
+		if h.FreshnessThreshold < 0 {
+			pushErr("host:"+name, "freshness_threshold must be >= 0")
+		}
 		if h.LowFlapThreshold < 0 || h.HighFlapThreshold < 0 || h.LowFlapThreshold > h.HighFlapThreshold {
 			pushErr("host:"+name, fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", h.LowFlapThreshold, h.HighFlapThreshold))
 		}
@@ -248,6 +263,21 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 		}
 		if s.ActiveChecksEnabled && s.CheckInterval <= 0 {
 			pushErr(getObj(), "check_interval must be > 0 when active_checks_enabled=1")
+		}
+		if s.RetryInterval < 0 {
+			pushErr(getObj(), "retry_interval must be >= 0")
+		}
+		if s.CheckTimeout < 0 {
+			pushErr(getObj(), "check_timeout must be >= 0")
+		}
+		if s.NotificationInterval < 0 {
+			pushErr(getObj(), "notification_interval must be >= 0")
+		}
+		if s.FirstNotifDelay < 0 {
+			pushErr(getObj(), "first_notification_delay must be >= 0")
+		}
+		if s.FreshnessThreshold < 0 {
+			pushErr(getObj(), "freshness_threshold must be >= 0")
 		}
 		if s.LowFlapThreshold < 0 || s.HighFlapThreshold < 0 || s.LowFlapThreshold > s.HighFlapThreshold {
 			pushErr(getObj(), fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", s.LowFlapThreshold, s.HighFlapThreshold))
@@ -487,6 +517,11 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 		if dr.Realm != "" {
 			if _, ok := cfg.Realms[dr.Realm]; !ok {
 				addErr(obj, fmt.Sprintf("unknown realm %q", dr.Realm))
+			}
+		}
+		for _, hg := range dr.AddHostGroups {
+			if _, ok := cfg.HostGrp[hg]; !ok {
+				addErr(obj, fmt.Sprintf("unknown hostgroup %q in add_hostgroups", hg))
 			}
 		}
 	}

@@ -45,14 +45,26 @@ type RawConfig struct {
 	Files          []string
 }
 
+const (
+	maxConfigFileBytes = 16 << 20 // 16 MiB per config file
+	maxConfigFiles     = 4096     // max total files loaded per directory
+	maxConfigBlocks    = 200_000  // max total define blocks parsed per config
+)
+
 // ParseBytes decodes arbitrary byte encodings (UTF-8, UTF-16 BOM, Windows-1252)
 // and parses Nagios/Shinken object configuration blocks.
 func ParseBytes(filename string, data []byte) (*RawConfig, error) {
+	if len(data) > maxConfigFileBytes {
+		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", filename, maxConfigFileBytes)
+	}
 	return ParseText(filename, textenc.DecodeBytes(data))
 }
 
 // ParseText parses Nagios/Shinken object configuration text (used by the API validator sandbox).
 func ParseText(filename, content string) (*RawConfig, error) {
+	if len(content) > maxConfigFileBytes {
+		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", filename, maxConfigFileBytes)
+	}
 	rc := &RawConfig{
 		UserMacros:     make(map[string]string),
 		GlobalSettings: make(map[string]string),
@@ -263,7 +275,14 @@ func readRootFile(root *os.Root, rootCanonical, fullPath string) ([]byte, error)
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return io.ReadAll(f)
+	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfigFileBytes {
+		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", fullPath, maxConfigFileBytes)
+	}
+	return data, nil
 }
 
 // confineIncludePath validates rawTarget lexically against UNC/device paths,
@@ -344,6 +363,9 @@ func collectConfinedDir(root *os.Root, rootCanonical, dirCanonical string, visit
 			if visitedFiles[entryCanonical] {
 				continue
 			}
+			if len(visitedFiles) >= maxConfigFiles {
+				return fmt.Errorf("config exceeds maximum file count of %d", maxConfigFiles)
+			}
 			visitedFiles[entryCanonical] = true
 			*jobs = append(*jobs, includeJob{path: entryCanonical, isResource: false})
 		}
@@ -353,12 +375,16 @@ func collectConfinedDir(root *os.Root, rootCanonical, dirCanonical string, visit
 
 func expandIncludeDirectives(root *os.Root, rootCanonical string, includes []includeDirective, visitedFiles, visitedDirs map[string]bool) ([]includeJob, error) {
 	var jobs []includeJob
-	addFile := func(target string, isResource bool) {
+	addFile := func(target string, isResource bool) error {
 		if visitedFiles[target] {
-			return
+			return nil
+		}
+		if len(visitedFiles) >= maxConfigFiles {
+			return fmt.Errorf("config exceeds maximum file count of %d", maxConfigFiles)
 		}
 		visitedFiles[target] = true
 		jobs = append(jobs, includeJob{path: target, isResource: isResource})
+		return nil
 	}
 	for _, inc := range includes {
 		confined, err := confineIncludePath(rootCanonical, inc.baseDir, inc.rawTarget)
@@ -367,9 +393,13 @@ func expandIncludeDirectives(root *os.Root, rootCanonical string, includes []inc
 		}
 		switch inc.kind {
 		case "resource_file":
-			addFile(confined, true)
+			if err := addFile(confined, true); err != nil {
+				return nil, err
+			}
 		case "cfg_file":
-			addFile(confined, false)
+			if err := addFile(confined, false); err != nil {
+				return nil, err
+			}
 		case "cfg_dir":
 			if err := collectConfinedDir(root, rootCanonical, confined, visitedFiles, visitedDirs, &jobs); err != nil {
 				return nil, err
@@ -500,6 +530,9 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 
 	totalBlocks := len(rc.Blocks)
 	for _, pf := range results {
+		if len(pf.sub.Blocks) > maxConfigBlocks-totalBlocks {
+			return fmt.Errorf("config exceeds maximum block count of %d", maxConfigBlocks)
+		}
 		totalBlocks += len(pf.sub.Blocks)
 	}
 	if cap(rc.Blocks) < totalBlocks {
@@ -539,6 +572,14 @@ func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string
 		content = strings.ReplaceAll(content, "\r", "\n")
 	}
 	return parseContentDecoded(file, content, rc, onGlobal)
+}
+
+func appendRawBlock(rc *RawConfig, cur *RawBlock) error {
+	if len(rc.Blocks) >= maxConfigBlocks {
+		return fmt.Errorf("%s:%d: config exceeds maximum block count of %d", cur.File, cur.Line, maxConfigBlocks)
+	}
+	rc.Blocks = append(rc.Blocks, cur)
+	return nil
 }
 
 func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
@@ -591,7 +632,9 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 				pendingDefineType = ""
 				after := strings.TrimSpace(line[1:])
 				if after == "}" {
-					rc.Blocks = append(rc.Blocks, cur)
+					if err := appendRawBlock(rc, cur); err != nil {
+						return err
+					}
 					cur = nil
 				} else if after != "" {
 					var closing bool
@@ -602,7 +645,9 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 						}
 					}
 					if closing {
-						rc.Blocks = append(rc.Blocks, cur)
+						if err := appendRawBlock(rc, cur); err != nil {
+							return err
+						}
 						cur = nil
 					}
 				}
@@ -637,7 +682,9 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 				}
 				after := strings.TrimSpace(rest[openIdx+1:])
 				if after == "}" {
-					rc.Blocks = append(rc.Blocks, cur)
+					if err := appendRawBlock(rc, cur); err != nil {
+						return err
+					}
 					cur = nil
 				} else if after != "" {
 					var closing bool
@@ -648,7 +695,9 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 						}
 					}
 					if closing {
-						rc.Blocks = append(rc.Blocks, cur)
+						if err := appendRawBlock(rc, cur); err != nil {
+							return err
+						}
 						cur = nil
 					}
 				}
@@ -673,7 +722,9 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 		}
 
 		if line == "}" {
-			rc.Blocks = append(rc.Blocks, cur)
+			if err := appendRawBlock(rc, cur); err != nil {
+				return err
+			}
 			cur = nil
 			continue
 		}
@@ -852,29 +903,55 @@ func splitTimePeriodDirective(line string) (string, string, bool) {
 	return strings.ToLower(strings.Join(fields[:rangeIdx], " ")), strings.Join(fields[rangeIdx:], " "), true
 }
 
-// stripComment strips '#' full-line comments and unescaped ';' inline comments.
+// stripComment strips '#' full-line comments and unescaped ';' inline comments,
+// handling backslash runs before ';' (e.g. '\\;' is a literal backslash followed
+// by a comment, while '\;' is a literal semicolon).
 func stripComment(line string) string {
 	trimmed := strings.TrimLeft(line, " \t")
 	if len(trimmed) == 0 || trimmed[0] == '#' || trimmed[0] == ';' {
 		return ""
 	}
-	hasEscape := false
+	var b strings.Builder
+	wrote := false
 	for i := 0; i < len(line); i++ {
-		if line[i] == '\\' && i+1 < len(line) && line[i+1] == ';' {
-			hasEscape = true
-			i++
+		if line[i] == '\\' {
+			bsStart := i
+			for i < len(line) && line[i] == '\\' {
+				i++
+			}
+			if i < len(line) && line[i] == ';' {
+				bsCount := i - bsStart
+				if !wrote {
+					b.WriteString(line[:bsStart])
+					wrote = true
+				}
+				for range bsCount / 2 {
+					b.WriteByte('\\')
+				}
+				if bsCount%2 == 0 {
+					return b.String()
+				}
+				b.WriteByte(';')
+				continue
+			}
+			if wrote {
+				b.WriteString(line[bsStart:i])
+			}
+			i--
 			continue
 		}
 		if line[i] == ';' {
-			part := line[:i]
-			if hasEscape {
-				return strings.ReplaceAll(part, `\;`, `;`)
+			if wrote {
+				return b.String()
 			}
-			return part
+			return line[:i]
+		}
+		if wrote {
+			b.WriteByte(line[i])
 		}
 	}
-	if hasEscape {
-		return strings.ReplaceAll(line, `\;`, `;`)
+	if wrote {
+		return b.String()
 	}
 	return line
 }

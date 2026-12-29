@@ -64,7 +64,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	rawOffset := strings.TrimSpace(q.Get("offset"))
 
 	ks, hasKeyset := s.stateStore.(store.HostKeysetStore)
-	_, isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
+	isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
 	useKeyset := hasKeyset && !isOffsetCursor && (rawCursor != "" || rawOffset == "")
 
 	if useKeyset {
@@ -115,15 +115,12 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	writePaginatedJSON(w, r, hosts, defaultPageLimit)
 }
 
-func parseLegacyOffsetCursor(raw string) (int, bool) {
+func parseLegacyOffsetCursor(raw string) bool {
 	if strings.TrimSpace(raw) == "" {
-		return 0, false
+		return false
 	}
-	n, err := decodeCursor(raw)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
+	_, err := decodeCursor(raw)
+	return err == nil
 }
 
 func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
@@ -189,6 +186,9 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 	role := currentRole(r)
 	hostCopy := redactHostForRole(*host, role)
 	services = redactServicesForRole(services, role)
+	downtimes = redactDowntimesForRole(downtimes, role)
+	acks = redactAcknowledgementsForRole(acks, role)
+	comments = redactCommentsForRole(comments, role)
 	history = redactStateHistoryForRole(history, role)
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -224,7 +224,7 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	rawOffset := strings.TrimSpace(q.Get("offset"))
 
 	ks, hasKeyset := s.stateStore.(store.ServiceKeysetStore)
-	_, isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
+	isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
 	useKeyset := hasKeyset && !isOffsetCursor && (rawCursor != "" || rawOffset == "")
 
 	if useKeyset {
@@ -331,6 +331,9 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 
 	role := currentRole(r)
 	svcCopy := redactServiceForRole(*svc, role)
+	downtimes = redactDowntimesForRole(downtimes, role)
+	acks = redactAcknowledgementsForRole(acks, role)
+	comments = redactCommentsForRole(comments, role)
 	history = redactStateHistoryForRole(history, role)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"service":          &svcCopy,
@@ -569,7 +572,7 @@ func (s *Server) handleLivestatus(w http.ResponseWriter, r *http.Request) {
 		Query string `json:"query"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 	res, err := ExecuteLivestatusWithRole(r.Context(), s.store, currentRole(r), req.Query)

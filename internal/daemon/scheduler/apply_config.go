@@ -3,19 +3,17 @@
 package scheduler
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
 	"sort"
 	"time"
-
-	"github.com/google/uuid"
 
 	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/timeperiod"
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
@@ -49,6 +47,12 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		d.mu.Lock()
 		d.applyDemotionLocked(req, curLeader, curSched)
 		d.mu.Unlock()
+		if d.register != nil {
+			// The successor reads the register next: have it find the alerts still to be sent.
+			fctx, cancel := context.WithTimeout(ctx, registerStopTimeout)
+			d.register.flush(fctx)
+			cancel()
+		}
 		return nil
 	}
 
@@ -65,7 +69,20 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		return err
 	}
 
-	pendingOutbox, outboxLoadErr := d.loadPendingOutboxForSlice(ctx, req, fullHydrate, allSliceHosts, hostsToHydrate)
+	taken, err := d.takeOverAlerts(ctx, req, allSliceHosts, hostsToHydrate)
+	if err != nil {
+		return err
+	}
+	if len(taken.regained) > 0 {
+		d.logger.Info("another scheduler handled some hosts in the meantime, reloading their state", "hosts", len(taken.regained))
+		hostsToHydrate = append(hostsToHydrate, taken.regained...)
+		for _, h := range taken.regained {
+			newlyAcquiredHosts[h] = true
+		}
+		if hydrated, err = d.fetchRetentionFromBrokers(ctx, req, fullHydrate, hostsToHydrate); err != nil {
+			return err
+		}
+	}
 	compiledTrigs := d.compileSliceTriggers(req.Slice)
 
 	var commit brokCommit
@@ -82,6 +99,10 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		d.schedulerEpoch.Store(req.SchedulerEpoch)
 	}
 	d.draining.Store(false)
+	d.alone = req.SoleScheduler
+	if !wasActive {
+		d.activeGen.Add(1)
+	}
 	d.active = true
 	d.activeAtomic.Store(true)
 	d.touchArbiterContact()
@@ -101,13 +122,16 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		d.activatedAt = now
 	}
 
+	d.owned = taken.ownership
+	d.disowned = false
+	d.forgetHostsLocked(taken.regained)
 	retainedHosts, retainedSvcs := indexRetainedStatuses(hydrated)
 
 	d.configHash = req.ConfigHash
 	d.configHashVal.Store(req.ConfigHash)
 	d.applySliceMetadataLocked(slice, compiledTrigs)
 
-	newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs := d.applySliceHostsAndServicesLocked(slice, fullHydrate, retainedHosts, retainedSvcs, now)
+	newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs := d.applySliceHostsAndServicesLocked(slice, fullHydrate, retainedHosts, retainedSvcs, &taken, now)
 
 	// Always prune dropped hosts' downtimes/acks/comments on partial reload, even when
 	// hydrated is nil (e.g. losing hosts without acquiring new ones or no brokers configured).
@@ -133,14 +157,8 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 
 	d.reconcileCheckScheduleLocked(slice, fullHydrate, now)
 
-	if len(pendingOutbox) > 0 {
-		d.enqueueLoadedOutboxEntriesLocked(pendingOutbox)
-	}
-	if outboxLoadErr != nil {
-		d.lastOutboxSweep = time.Time{}
-	} else if d.opts.Outbox != nil && (fullHydrate || len(hostsToHydrate) > 0) {
-		d.lastOutboxSweep = now
-	}
+	d.alerts.retainHosts(func(host string) bool { _, ok := newHostCfg[host]; return ok })
+	d.queueRecordedAlertsLocked(taken.pending, nil)
 
 	d.statHostCount.Store(int64(len(d.hosts)))
 	d.statServiceCount.Store(int64(len(d.svcs)))
@@ -151,6 +169,10 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		ts:      now,
 		payload: d.buildInitialSyncPayloadLocked(),
 	}}
+	for i := range d.recovered {
+		d.reportUnconfirmedLocked(&d.recovered[i], store.OutboxOwnerLostReason, now, &pending)
+	}
+	d.recovered = nil
 	commit = d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
@@ -202,35 +224,6 @@ func (d *Daemon) planHydrationHostsLocked(req rpc.PushConfigRequest) (fullHydrat
 		}
 	}
 	return fullHydrate, allSliceHosts, hostsToHydrate, newlyAcquiredHosts
-}
-
-func (d *Daemon) loadPendingOutboxForSlice(ctx context.Context, req rpc.PushConfigRequest, fullHydrate bool, allSliceHosts, hostsToHydrate []string) ([]OutboxEntry, error) {
-	if req.Slice == nil || d.opts.Outbox == nil || (!fullHydrate && len(hostsToHydrate) == 0) {
-		return nil, nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	targetHosts := hostsToHydrate
-	if fullHydrate {
-		targetHosts = allSliceHosts
-	}
-	obCtx, cancel := context.WithTimeout(ctx, defaultOutboxOpTimeout)
-	defer cancel()
-	var (
-		entries []OutboxEntry
-		err     error
-	)
-	if len(targetHosts) > 0 {
-		entries, err = d.opts.Outbox.LoadPendingOutboxForHosts(obCtx, targetHosts, 1000)
-	} else {
-		entries, err = d.opts.Outbox.LoadPendingOutbox(obCtx, d.opts.Name, 1000)
-	}
-	if err != nil {
-		d.statErrors.Add(1)
-		d.logger.Error("load pending notification outbox failed; will retry on next tick", "err", err)
-	}
-	return entries, err
 }
 
 func (d *Daemon) compileSliceTriggers(slice *domain.RealmConfigSlice) map[string]*trigger.CompiledTrigger {
@@ -344,6 +337,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 	fullHydrate bool,
 	retainedHosts map[string]*domain.HostStatus,
 	retainedSvcs map[domain.ServiceKey]*domain.ServiceStatus,
+	recorded *takeover,
 	now time.Time,
 ) (
 	map[string]domain.Host,
@@ -376,11 +370,16 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.Coords2D = h.Coords2D
 			existing.CustomVars = domain.CloneStringMap(h.CustomVars)
 			existing.SchedulerName = d.opts.Name
+			restored := existing.UpdatedAt
 			existing.UpdatedAt = now
 			if fullHydrate {
 				if rh, okR := retainedHosts[h.Name]; okR {
 					applyRetainedHostFields(existing, rh)
+					restored = rh.UpdatedAt
 				}
+			}
+			if snap := recorded.hosts[h.Name]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
+				applyRetainedHostFields(existing, snap)
 			}
 			newHosts[h.Name] = existing
 		} else {
@@ -415,8 +414,13 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				UpdatedAt:               now,
 			}
 			fsm.ApplyInitialHostState(st, h)
+			var restored time.Time
 			if rh, okR := retainedHosts[h.Name]; okR {
 				applyRetainedHostFields(st, rh)
+				restored = rh.UpdatedAt
+			}
+			if snap := recorded.hosts[h.Name]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
+				applyRetainedHostFields(st, snap)
 			}
 			newHosts[h.Name] = st
 		}
@@ -452,11 +456,16 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.Coords2D = s.Coords2D
 			existing.CustomVars = domain.CloneStringMap(s.CustomVars)
 			existing.SchedulerName = d.opts.Name
+			restored := existing.UpdatedAt
 			existing.UpdatedAt = now
 			if fullHydrate {
 				if rs, okR := retainedSvcs[k]; okR {
 					applyRetainedServiceFields(existing, rs)
+					restored = rs.UpdatedAt
 				}
+			}
+			if snap := recorded.services[k]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
+				applyRetainedServiceFields(existing, snap)
 			}
 			newSvcs[k] = existing
 		} else {
@@ -491,13 +500,41 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				UpdatedAt:               now,
 			}
 			fsm.ApplyInitialServiceState(st, s)
+			var restored time.Time
 			if rs, okR := retainedSvcs[k]; okR {
 				applyRetainedServiceFields(st, rs)
+				restored = rs.UpdatedAt
+			}
+			if snap := recorded.services[k]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
+				applyRetainedServiceFields(st, snap)
 			}
 			newSvcs[k] = st
 		}
 	}
 	return newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs
+}
+
+// forgetHostsLocked drops what is known about hosts, as if they had never been assigned.
+func (d *Daemon) forgetHostsLocked(hosts []string) {
+	if len(hosts) == 0 {
+		return
+	}
+	forget := stringSet(hosts)
+	kept := make(map[string]domain.Host, len(d.hosts))
+	for name := range d.hosts {
+		if forget[name] {
+			delete(d.hosts, name)
+			continue
+		}
+		kept[name] = domain.Host{}
+	}
+	for k := range d.svcs {
+		if forget[k.HostName] {
+			delete(d.svcs, k)
+		}
+	}
+	d.pruneDroppedObjectsLocked(kept)
+	d.alerts.retainHosts(func(host string) bool { return !forget[host] })
 }
 
 func (d *Daemon) pruneDroppedObjectsLocked(newHostCfg map[string]domain.Host) {
@@ -642,8 +679,7 @@ func (d *Daemon) rebuildFreshnessIndexLocked(newHostCfg map[string]domain.Host, 
 
 func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fullHydrate bool, now time.Time) {
 	if fullHydrate {
-		d.heaps = make(map[string]*checkHeap)
-		d.queuedKeys = make(map[string]*scheduledItem)
+		d.checkQueue = newCheckQueue()
 		d.checkActiveMods = make(map[string][]string)
 
 		idx := 0
@@ -679,9 +715,6 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fu
 	}
 
 	// Reload/rebalance while active: preserve existing NextCheck and keep in-flight checks intact.
-	if d.heaps == nil {
-		d.heaps = make(map[string]*checkHeap)
-	}
 	inflightKeys := make(map[string]struct{}, len(d.inflight))
 	for _, lease := range d.inflight {
 		inflightKeys[checkItemKey(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc)] = struct{}{}
@@ -778,91 +811,6 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fu
 			if st, ok := d.svcs[domain.ServiceKey{HostName: it.hostName, Description: it.svcDesc}]; ok {
 				st.NextCheck = &due
 			}
-		}
-	}
-}
-
-func (d *Daemon) enqueueLoadedOutboxEntriesLocked(entries []OutboxEntry) {
-	existingKeys := make(map[string]bool, d.actionCount+len(d.inflightAct))
-	existingIDs := make(map[string]bool, d.actionCount+len(d.inflightAct))
-	for _, q := range d.actionQueues {
-		if q == nil || q.count == 0 {
-			continue
-		}
-		capBuf := len(q.buf)
-		for i := range q.count {
-			qa := q.buf[(q.head+i)%capBuf]
-			if qa.idempotencyKey != "" {
-				existingKeys[qa.idempotencyKey] = true
-			}
-			if qa.req.ID != "" {
-				existingIDs[qa.req.ID] = true
-			}
-		}
-	}
-	for _, ia := range d.inflightAct {
-		if ia.item.idempotencyKey != "" {
-			existingKeys[ia.item.idempotencyKey] = true
-		}
-		if ia.item.req.ID != "" {
-			existingIDs[ia.item.req.ID] = true
-		}
-	}
-	for _, entry := range entries {
-		hCfg, owned := d.hostCfg[entry.Request.HostName]
-		if !owned {
-			continue
-		}
-		req := entry.Request
-		if req.ID == "" {
-			req.ID = entry.ID
-		}
-		if req.ID == "" {
-			req.ID = uuid.NewString()
-		}
-		if existingIDs[req.ID] || (entry.IdempotencyKey != "" && existingKeys[entry.IdempotencyKey]) {
-			continue
-		}
-		if req.Realm == "" {
-			if req.ObjectType == domain.ObjectService && req.ServiceDesc != "" {
-				if sCfg, ok := d.svcCfg[domain.ServiceKey{HostName: req.HostName, Description: req.ServiceDesc}]; ok {
-					req.Realm = sCfg.Realm
-				}
-			}
-			if req.Realm == "" {
-				req.Realm = hCfg.Realm
-			}
-		}
-		req.Scheduler = d.opts.Name
-		maxTries := entry.MaxAttempts
-		if maxTries <= 0 {
-			maxTries = d.opts.MaxNotificationAttempts
-		}
-		if d.pushActionLocked(queuedAction{
-			req:            req,
-			idempotencyKey: entry.IdempotencyKey,
-			attempts:       entry.Attempts,
-			maxAttempts:    maxTries,
-			notBefore:      entry.NextAttemptAt,
-		}) {
-			existingIDs[req.ID] = true
-			if entry.IdempotencyKey != "" {
-				existingKeys[entry.IdempotencyKey] = true
-			}
-		}
-	}
-}
-
-func (d *Daemon) removeScheduledItemLocked(key string) {
-	item, ok := d.queuedKeys[key]
-	if !ok {
-		return
-	}
-	delete(d.queuedKeys, key)
-	if h := d.heaps[item.realmKey]; h != nil && item.index >= 0 && item.index < h.Len() {
-		heap.Remove(h, item.index)
-		if h.Len() == 0 {
-			delete(d.heaps, item.realmKey)
 		}
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -533,5 +534,55 @@ func TestSanitizeCfgValue_AndRenderHostDedupAndOmitDefaults(t *testing.T) {
 	}
 	if !strings.Contains(cfg, "Title $$SECRET$$") || strings.Contains(cfg, "$$$$") {
 		t.Fatalf("expected single '$' escaping without double-escaping:\n%s", cfg)
+	}
+}
+
+func TestDiscovery_FixPass2EdgeCases(t *testing.T) {
+	// 1. cleanDisplayText truncates on UTF-8 rune boundaries.
+	trunc := cleanDisplayText("ééééé", 5)
+	if !utf8.ValidString(trunc) || len(trunc) > 5 {
+		t.Fatalf("expected valid UTF-8 truncated <=5 bytes, got %q (len=%d)", trunc, len(trunc))
+	}
+
+	// 2. Hostname validation rejects invalid labels like "1..2".
+	for _, bad := range []string{"1..2", ".example.com", "example.com.", "-bad", "bad-"} {
+		if _, err := ExpandTargets(bad); err == nil {
+			t.Errorf("expected ExpandTargets(%q) to fail", bad)
+		}
+	}
+
+	// 3. K8s / TLS alternate ports are excluded from plain HTTP probing.
+	for _, p := range []int{6443, 8443, 9443, 10250} {
+		if shouldProbeHTTP(p, true) {
+			t.Errorf("expected port %d in nonHTTPPorts", p)
+		}
+	}
+
+	// 4. TLS Certificate maps to check_tls!<port>, HTTPS maps to TLS check_http,
+	//    SuggestedService deduplicated after sanitizeCfgValue, omitDefaults skips base commands.
+	hosts := []discoveredHost{
+		{result: domain.DiscoveryHostResult{
+			Address:          "10.0.0.1",
+			Hostname:         "tls-host",
+			OpenPorts:        []int{8443},
+			HostTemplate:     "generic-host",
+			SuggestedService: []string{"TLS Certificate", "TLS Certificate;", "HTTPS"},
+		}},
+	}
+	cfg := renderNagiosCfg("10.0.0.1", hosts, true)
+	if count := strings.Count(cfg, "service_description TLS Certificate"); count != 1 {
+		t.Fatalf("expected deduplicated TLS Certificate service (count=1), got %d:\n%s", count, cfg)
+	}
+	if !strings.Contains(cfg, "check_command       check_tls!8443") {
+		t.Fatalf("expected check_tls!8443 mapping:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "check_command       check_https_url!https://$HOSTADDRESS$:8443/!200") {
+		t.Fatalf("expected HTTPS mapped to check_https_url:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "builtin://check_http -S -u $ARG1$ -e $ARG2$") {
+		t.Fatalf("expected check_https_url command definition:\n%s", cfg)
+	}
+	if strings.Contains(cfg, "command_name check_host_alive") {
+		t.Fatalf("expected omitDefaults to skip base command check_host_alive:\n%s", cfg)
 	}
 }

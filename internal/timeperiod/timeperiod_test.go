@@ -3,6 +3,8 @@
 package timeperiod
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -434,5 +436,44 @@ func TestNagios34DateExceptions(t *testing.T) {
 		if _, err := ParseException(bad, "00:00-24:00"); err == nil {
 			t.Errorf("expected error for invalid exception %q", bad)
 		}
+	}
+}
+
+func TestTimeperiod_DiamondMemoDaysBetweenAndWrappedError(t *testing.T) {
+	// 1. ParseException wraps invalid month day error via %w.
+	if _, err := ParseException("february 31", "00:00-24:00"); err == nil || errors.Unwrap(err) == nil {
+		t.Fatalf("expected wrapped error for february 31, got %v", err)
+	}
+
+	// 2. daysBetweenUTC handles spans > 292 years without time.Duration saturation.
+	if got := daysBetweenUTC(dateUTC(1700, time.January, 1), dateUTC(2100, time.January, 1)); got != 146097 {
+		t.Fatalf("daysBetweenUTC(1700-01-01, 2100-01-01) = %d, want 146097", got)
+	}
+
+	// 3. Diamond exclusion DAG (depth 24, 2^24 naive paths) resolves instantaneously via memoization.
+	rAll, _ := ParseRanges("00:00-24:00")
+	allDay := map[time.Weekday][]domain.TimeRange{time.Monday: rAll}
+	periods := make([]domain.TimePeriod, 0, 50)
+	const layers = 24
+	for i := range layers {
+		nextA := fmt.Sprintf("L%dA", i+1)
+		nextB := fmt.Sprintf("L%dB", i+1)
+		periods = append(periods,
+			domain.TimePeriod{Name: fmt.Sprintf("L%dA", i), Weekdays: allDay, Exclude: []string{nextA, nextB}},
+			domain.TimePeriod{Name: fmt.Sprintf("L%dB", i), Weekdays: allDay, Exclude: []string{nextA, nextB}},
+		)
+	}
+	periods = append(periods,
+		domain.TimePeriod{Name: fmt.Sprintf("L%dA", layers)},
+		domain.TimePeriod{Name: fmt.Sprintf("L%dB", layers)},
+	)
+	ev := NewEvaluator(periods)
+	ts := time.Date(2026, 5, 4, 10, 0, 0, 0, time.UTC) // Monday
+	// Even number of active exclusion layers above inactive leaves -> L0A is false.
+	if ev.IsActive("L0A", ts) {
+		t.Fatal("expected L0A inactive for even 24-layer alternating diamond DAG")
+	}
+	if !ev.IsActive("L1A", ts) {
+		t.Fatal("expected L1A active for odd 23-layer alternating diamond DAG")
 	}
 }

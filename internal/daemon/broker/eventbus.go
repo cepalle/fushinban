@@ -308,7 +308,7 @@ func (d *Daemon) runEventBusSubscriber(ctx context.Context) {
 			if unmarshalErr := json.Unmarshal(payload, &env); unmarshalErr != nil {
 				return
 			}
-			if env.Origin == "" || (env.Origin == d.instanceID && env.Origin != "local_reconnect") {
+			if env.Origin == "" || env.Origin == d.instanceID {
 				return
 			}
 			if env.Event != nil {

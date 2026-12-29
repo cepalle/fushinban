@@ -3,7 +3,7 @@
 # Zero-loss migration helper (portable on Linux & stock macOS BSD tools):
 # Archives legacy Shinken/Nagios config, retention, logs & perfdata untouched,
 # converts .cfg files into a new directory, enforces strict object-count parity,
-# and imports runtime/history data into PostgreSQL 16 via SHINKEN_DATABASE_URL.
+# and imports runtime/history data into the SQL database via SHINKEN_DATABASE_URL.
 
 set -euo pipefail
 
@@ -30,10 +30,10 @@ Options:
   --retention-file <file>  Legacy retention.dat or status.dat to back up and import
   --log-files <paths>      Comma-separated nagios.log/shinken.log files or archive dirs
   --perfdata-files <paths> Comma-separated perfdata spool files or directories
-  --database-url <dsn>     Target PostgreSQL 16 DSN (prefer setting SHINKEN_DATABASE_URL env var)
+  --database-url <dsn>     Target database DSN (prefer setting SHINKEN_DATABASE_URL env var)
   --target-mode <mode>     all-in-one (default) | cluster
   --convert-plugins <bool> true (default) | false
-  --dry-run-data           Only dry-run the PostgreSQL data import step
+  --dry-run-data           Only dry-run the database data import step
   --shinken-bin <path>     Path to shinken binary (default: shinken)
 EOF
 }
@@ -270,7 +270,7 @@ if [[ -n "${RETENTION_FILE}" || -n "${LOG_FILES}" || -n "${PERFDATA_FILES}" ]]; 
       echo "ERROR: SHINKEN_DATABASE_URL (or --database-url) required for real import (or pass --dry-run-data)." >&2
       exit 1
     fi
-    # Pass PostgreSQL DSN strictly via environment variable (never CLI argv).
+    # Pass database DSN strictly via environment variable (never CLI argv).
     SHINKEN_DATABASE_URL="${DATABASE_URL}" "${SHINKEN_BIN}" migrate
     SHINKEN_DATABASE_URL="${DATABASE_URL}" "${SHINKEN_BIN}" import-legacy-data "${IMPORT_ARGS[@]}" --run-rollups=true
   fi

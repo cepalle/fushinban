@@ -302,6 +302,9 @@ func AnalyzeAt(
 	if g == nil {
 		return AnalysisResult{}
 	}
+	if periods != nil && now.IsZero() {
+		now = time.Now().UTC()
+	}
 	filterDeps := periods != nil || !now.IsZero()
 	return g.analyze(hosts, services, periods, now, filterDeps)
 }
@@ -429,7 +432,7 @@ func (g *DependencyGraph) analyze(
 	g.cycleCand = g.cycleCand[:0]
 
 	if len(unhealthyHostNames) > 0 || hasAnyUnhealthySvc {
-		g.collectUnhealthyIndices(hosts, services, unhealthyHostNames, touchedSvcs)
+		g.collectUnhealthyIndices(services, unhealthyHostNames, touchedSvcs)
 		// Ensure scratch flags are always cleared before returning so subsequent
 		// calls never observe stale bits even if graph has 110k+ nodes.
 		defer g.clearScratchFlags()
@@ -575,7 +578,6 @@ func resetTouchedNodes(
 }
 
 func (g *DependencyGraph) collectUnhealthyIndices(
-	hosts map[string]*domain.HostStatus,
 	services map[domain.ServiceKey]*domain.ServiceStatus,
 	unhealthyHostNames []string,
 	touchedSvcs map[domain.ServiceKey]svcImpactSnap,

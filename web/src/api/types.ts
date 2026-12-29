@@ -264,9 +264,12 @@ export interface DaemonInfo {
     checks_in_flight?: number;
     actions_queued?: number;
     actions_sent?: number;
+    alerts_held?: number;
+    alerts_unconfirmed?: number;
     passive_received?: number;
     broks_emitted?: number;
     broks_processed?: number;
+    ingest_lag_seconds?: number;
     host_count?: number;
     service_count?: number;
     avg_exec_ms?: number;

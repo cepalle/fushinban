@@ -30,3 +30,6 @@ site/dist/
 *.swp
 .DS_Store
 Thumbs.db
+
+# Local state of a running instance
+.shinken/

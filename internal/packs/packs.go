@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -55,7 +56,11 @@ func NewEmbeddedRegistry() (*Registry, error) {
 	return r, nil
 }
 
-const maxPackFileBytes = 1 << 20 // 1 MiB per pack file
+const (
+	maxPackFileBytes  = 1 << 20  // 1 MiB per pack file
+	maxPackFiles      = 2048     // max total files loaded across a packs directory
+	maxPackTotalBytes = 64 << 20 // 64 MiB max total pack data loaded
+)
 
 // LoadDir loads monitoring pack subdirectories from an on-disk directory into r,
 // failing with domain.ErrConflict if any pack name collides with an already
@@ -99,6 +104,8 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 	if walkRoot == "" {
 		walkRoot = "."
 	}
+	var totalFiles int
+	var totalBytes int64
 
 	err := fs.WalkDir(fsys, walkRoot, func(curPath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -119,6 +126,10 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 			return fmt.Errorf("stat %s: %w", metaPath, statErr)
 		}
 
+		totalFiles++
+		if totalFiles > maxPackFiles {
+			return fmt.Errorf("pack directory exceeds maximum file count of %d", maxPackFiles)
+		}
 		dirName := path.Base(curPath)
 		if curPath == "." {
 			dirName = "."
@@ -126,6 +137,10 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 		metaBytes, err := readLimitedFile(fsys, metaPath, maxPackFileBytes)
 		if err != nil {
 			return fmt.Errorf("read %s: %w", metaPath, err)
+		}
+		totalBytes += int64(len(metaBytes))
+		if totalBytes > maxPackTotalBytes {
+			return fmt.Errorf("pack directory exceeds maximum total size of %d bytes", maxPackTotalBytes)
 		}
 		var meta packMeta
 		if err := json.Unmarshal(metaBytes, &meta); err != nil {
@@ -150,9 +165,17 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 			if fe.IsDir() || !strings.HasSuffix(strings.ToLower(fe.Name()), ".cfg") {
 				return nil
 			}
+			totalFiles++
+			if totalFiles > maxPackFiles {
+				return fmt.Errorf("pack directory exceeds maximum file count of %d", maxPackFiles)
+			}
 			content, readErr := readLimitedFile(fsys, fp, maxPackFileBytes)
 			if readErr != nil {
 				return fmt.Errorf("read %s: %w", fp, readErr)
+			}
+			totalBytes += int64(len(content))
+			if totalBytes > maxPackTotalBytes {
+				return fmt.Errorf("pack directory exceeds maximum total size of %d bytes", maxPackTotalBytes)
 			}
 			relKey := fp
 			if curPath != "." {
@@ -345,7 +368,7 @@ func checkInstallCollisions(fsys fs.FS, packName, targetFilename, content string
 		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".cfg") {
 			return nil
 		}
-		if curPath == targetFilename {
+		if strings.EqualFold(curPath, targetFilename) {
 			return nil
 		}
 		data, readErr := readLimitedFile(fsys, curPath, maxPackFileBytes)
@@ -354,7 +377,8 @@ func checkInstallCollisions(fsys fs.FS, packName, targetFilename, content string
 		}
 		existing, parseErr := config.ParseBytes(curPath, data)
 		if parseErr != nil {
-			return nil //nolint:nilerr // intentionally skip unparseable existing .cfg during collision scan
+			log.Printf("WARN packs: skipping unparseable config %s during collision check for pack %q: %v", curPath, packName, parseErr)
+			return nil
 		}
 		for _, blk := range existing.Blocks {
 			key, _, ok := blockCollisionKey(blk)

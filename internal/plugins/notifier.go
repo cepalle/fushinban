@@ -15,12 +15,15 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/smtp"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/clock"
@@ -161,6 +164,7 @@ func mergeSMTPConfig(base, override SMTPConfig) SMTPConfig {
 func WithNotifierAllowExternal(allow bool) NotifierOption {
 	return func(n *MultiNotifier) {
 		n.allowExternal = allow
+		n.allowExternalSet = true
 	}
 }
 
@@ -176,8 +180,8 @@ func WithNotifierAllowUnconfinedExternal(allow bool) NotifierOption {
 func WithNotifierAllowedPluginDir(dir string) NotifierOption {
 	return func(n *MultiNotifier) {
 		n.allowedDir = dir
-		if dir != "" {
-			n.allowExternal = true
+		if !n.allowExternalSet {
+			n.allowExternal = dir != ""
 		}
 	}
 }
@@ -238,6 +242,7 @@ type MultiNotifier struct {
 	channels                map[string]ChannelFunc
 	env                     NotifierEnv
 	allowExternal           bool
+	allowExternalSet        bool
 	allowUnconfinedExternal bool
 	allowedDir              string
 	allowPowerShellBypass   bool
@@ -346,6 +351,7 @@ func (n *MultiNotifier) WithAllowExternal(allow bool) *MultiNotifier {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.allowExternal = allow
+	n.allowExternalSet = true
 	return n
 }
 
@@ -354,8 +360,8 @@ func (n *MultiNotifier) WithAllowedPluginDir(dir string) *MultiNotifier {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.allowedDir = dir
-	if dir != "" {
-		n.allowExternal = true
+	if !n.allowExternalSet {
+		n.allowExternal = dir != ""
 	}
 	return n
 }
@@ -370,7 +376,7 @@ func (n *MultiNotifier) Send(ctx context.Context, req domain.NotificationRequest
 	if err != nil {
 		now := n.Env().clockOrReal().Now()
 		res := initNotificationResult(req, now)
-		res.Success = false
+		res.NotSent = true
 		res.Error = fmt.Sprintf("invalid command line: %v", err)
 		res.Output = res.Error
 		return res
@@ -435,7 +441,7 @@ func (n *MultiNotifier) SendArgs(ctx context.Context, argv []string, req domain.
 	}
 
 	if isBuiltin {
-		res.Success = false
+		res.NotSent = true
 		res.Error = fmt.Sprintf("unknown builtin notifier %q", argv[0])
 		res.Output = res.Error
 		return res
@@ -493,16 +499,37 @@ func mergeNotificationDefaults(out, base domain.NotificationResult) domain.Notif
 	return out
 }
 
+func sanitizeLogField(s string) string {
+	if s == "" {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	changed := false
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+			changed = true
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
+}
+
 func logAlertWith(logger *slog.Logger, req domain.NotificationRequest) {
 	logger.Info("notification dispatched",
-		"kind", req.Kind,
-		"type", req.NotificationType,
-		"object", req.ObjectType,
-		"host", req.HostName,
-		"service", req.ServiceDesc,
-		"state", req.State,
-		"contact", req.ContactName,
-		"output", req.Output,
+		"kind", sanitizeLogField(req.Kind),
+		"type", sanitizeLogField(req.NotificationType),
+		"object", sanitizeLogField(string(req.ObjectType)),
+		"host", sanitizeLogField(req.HostName),
+		"service", sanitizeLogField(req.ServiceDesc),
+		"state", sanitizeLogField(req.State),
+		"contact", sanitizeLogField(req.ContactName),
+		"output", sanitizeLogField(req.Output),
 	)
 }
 
@@ -517,15 +544,15 @@ func channelLog(_ context.Context, env NotifierEnv, _ []string, req domain.Notif
 func channelRemediateLog(_ context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
 	detail := strings.TrimSpace(strings.Join(args, " "))
 	env.loggerOrDefault().Info("event handler remediation executed",
-		"kind", req.Kind,
-		"type", req.NotificationType,
-		"object", req.ObjectType,
-		"host", req.HostName,
-		"service", req.ServiceDesc,
-		"state", req.State,
-		"command", req.CommandName,
-		"detail", detail,
-		"output", req.Output,
+		"kind", sanitizeLogField(req.Kind),
+		"type", sanitizeLogField(req.NotificationType),
+		"object", sanitizeLogField(string(req.ObjectType)),
+		"host", sanitizeLogField(req.HostName),
+		"service", sanitizeLogField(req.ServiceDesc),
+		"state", sanitizeLogField(req.State),
+		"command", sanitizeLogField(req.CommandName),
+		"detail", sanitizeLogField(detail),
+		"output", sanitizeLogField(req.Output),
 	)
 	targetLabel := req.HostName
 	if req.ServiceDesc != "" {
@@ -544,7 +571,7 @@ func channelRemediateLog(_ context.Context, env NotifierEnv, args []string, req 
 func channelWebhook(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
 	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
 		return domain.NotificationResult{
-			Success: false,
+			NotSent: true,
 			Error:   "webhook URL missing",
 			Output:  "webhook URL missing",
 		}
@@ -555,7 +582,7 @@ func channelWebhook(ctx context.Context, env NotifierEnv, args []string, req dom
 func channelRemediateWebhook(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
 	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
 		return domain.NotificationResult{
-			Success: false,
+			NotSent: true,
 			Error:   "remediation webhook URL missing",
 			Output:  "remediation webhook URL missing",
 		}
@@ -581,8 +608,10 @@ type webhookPayload struct {
 	SentAt           time.Time               `json:"sent_at"`
 }
 
+const webhookAttempts = 3
+
 func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain.NotificationRequest) domain.NotificationResult {
-	var res domain.NotificationResult
+	res := domain.NotificationResult{NotSent: true}
 	if _, err := env.Policy.ValidateURL(rawURL); err != nil {
 		res.Error = sanitizeHTTPError(err)
 		res.Output = res.Error
@@ -617,54 +646,58 @@ func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain
 		client = netguard.NewHTTPClient(env.Policy, defaultWebhookTimeout, false)
 	}
 
-	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
-		if errReq != nil {
-			res.Error = sanitizeHTTPError(errReq)
-			res.Output = res.Error
+	for attempt := 1; ; attempt++ {
+		status, notSent, err := postWebhook(ctx, client, rawURL, body)
+		if err == nil {
+			res.Success = true
+			res.NotSent = false
+			res.Output = fmt.Sprintf("webhook HTTP %d", status)
 			return res
 		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		resp, doErr := client.Do(httpReq)
-		if doErr == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				res.Success = true
-				res.Output = fmt.Sprintf("webhook HTTP %d", resp.StatusCode)
-				return res
-			}
-			lastErr = fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
-			if resp.StatusCode < 500 {
-				break
-			}
-		} else {
-			lastErr = errors.New(sanitizeHTTPError(doErr))
-			if errors.Is(doErr, netguard.ErrBlockedAddress) {
-				break
-			}
+		res.NotSent = notSent
+		res.Error = sanitizeHTTPError(err)
+		res.Output = res.Error
+		transient := status == 0 || status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable
+		if !notSent || !transient || attempt == webhookAttempts || errors.Is(err, netguard.ErrBlockedAddress) {
+			return res
 		}
-		if attempt < 2 {
-			select {
-			case <-ctx.Done():
-				res.Error = ctx.Err().Error()
-				res.Output = res.Error
-				return res
-			case <-clk.After(time.Duration(attempt+1) * 150 * time.Millisecond):
-			}
+		select {
+		case <-ctx.Done():
+			return res
+		case <-clk.After(time.Duration(attempt) * 150 * time.Millisecond):
 		}
 	}
-	res.Success = false
-	if lastErr != nil {
-		res.Error = lastErr.Error()
-		res.Output = lastErr.Error()
+}
+
+// postWebhook sends body once. On failure, notSent tells whether the receiver is known not to
+// have processed the request: no connection was made, or it answered that it refused it.
+// Other 5xx answers and broken connections are ambiguous, the message may have gone through.
+func postWebhook(ctx context.Context, client *http.Client, rawURL string, body []byte) (status int, notSent bool, err error) {
+	var connected atomic.Bool
+	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, rawURL, bytes.NewReader(body)) // #nosec G704 -- the URL comes from the configuration, and the dialer of client enforces the network policy
+	if err != nil {
+		return 0, true, err
 	}
-	return res
+	// Do not add an Idempotency-Key header: net/http would then resend the request by itself
+	// when the connection breaks, whether or not the receiver honors the key.
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req) // #nosec G704 -- same as above
+	if err != nil {
+		return 0, !connected.Load(), err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.StatusCode, false, nil
+	}
+	refused := resp.StatusCode < 500 || resp.StatusCode == http.StatusServiceUnavailable
+	return resp.StatusCode, refused, fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
 }
 
 func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
-	var res domain.NotificationResult
+	// Until the final dot is sent, the server must not deliver anything (RFC 5321 section 4.1.1.4).
+	res := domain.NotificationResult{NotSent: true}
 	fs := flag.NewFlagSet("notify_smtp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	hostFlag := fs.String("H", "", "SMTP server host")
@@ -675,7 +708,6 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	userFlag := fs.String("u", "", "SMTP username")
 	passFlag := fs.String("P", "", "SMTP password")
 	if err := fs.Parse(args); err != nil {
-		res.Success = false
 		res.Error = fmt.Sprintf("notify_smtp args: %v", err)
 		res.Output = res.Error
 		return res
@@ -689,14 +721,12 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	pass := firstNonEmpty(*passFlag, env.SMTPConfig.Password)
 
 	if host == "" {
-		res.Success = false
 		res.Error = "SMTP host missing (provide -H or SHINKEN_SMTP_HOST)"
 		res.Output = res.Error
 		return res
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
-		res.Success = false
 		res.Error = fmt.Sprintf("invalid SMTP port %q", portStr)
 		res.Output = res.Error
 		return res
@@ -709,7 +739,6 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		}
 	}
 	if len(recipients) == 0 {
-		res.Success = false
 		res.Error = "SMTP recipient missing (provide -t or contact email)"
 		res.Output = res.Error
 		return res
@@ -770,7 +799,6 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	conn, err := netguard.NewSafeDialer(smtpPolicy).DialContext(sendCtx, "tcp", addr)
 	if err != nil {
-		res.Success = false
 		res.Error = fmt.Sprintf("SMTP dial %s failed: %v", addr, err)
 		res.Output = res.Error
 		return res
@@ -784,7 +812,6 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		tlsConn, tlsErr := wrapImplicitSMTPTLS(sendCtx, conn, host, nil)
 		if tlsErr != nil {
 			_ = conn.Close()
-			res.Success = false
 			res.Error = fmt.Sprintf("SMTP TLS handshake failed: %v", tlsErr)
 			res.Output = res.Error
 			return res
@@ -795,7 +822,6 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		_ = conn.Close()
-		res.Success = false
 		res.Error = fmt.Sprintf("SMTP handshake failed: %v", err)
 		res.Output = res.Error
 		return res
@@ -808,7 +834,6 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		if ok, _ := client.Extension("STARTTLS"); ok {
 			tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 			if err := client.StartTLS(tlsCfg); err != nil {
-				res.Success = false
 				res.Error = fmt.Sprintf("SMTP STARTTLS failed: %v", err)
 				res.Output = res.Error
 				return res
@@ -820,7 +845,6 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		if ok, _ := client.Extension("AUTH"); ok {
 			auth := smtp.PlainAuth("", user, pass, host)
 			if err := client.Auth(auth); err != nil {
-				res.Success = false
 				res.Error = fmt.Sprintf("SMTP auth failed: %v", err)
 				res.Output = res.Error
 				return res
@@ -829,14 +853,12 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	}
 
 	if err := client.Mail(from); err != nil {
-		res.Success = false
 		res.Error = fmt.Sprintf("SMTP MAIL FROM failed: %v", err)
 		res.Output = res.Error
 		return res
 	}
 	for _, rcpt := range recipients {
 		if err := client.Rcpt(rcpt); err != nil {
-			res.Success = false
 			res.Error = fmt.Sprintf("SMTP RCPT TO %q failed: %v", rcpt, err)
 			res.Output = res.Error
 			return res
@@ -844,20 +866,20 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	}
 	w, err := client.Data()
 	if err != nil {
-		res.Success = false
 		res.Error = fmt.Sprintf("SMTP DATA failed: %v", err)
 		res.Output = res.Error
 		return res
 	}
 	if _, err := w.Write(msg.Bytes()); err != nil {
-		_ = w.Close()
-		res.Success = false
+		// Closing w would send the final dot and deliver a truncated message.
 		res.Error = fmt.Sprintf("SMTP write body failed: %v", err)
 		res.Output = res.Error
 		return res
 	}
 	if err := w.Close(); err != nil {
-		res.Success = false
+		// A reply means the server refused the message. No reply means nobody knows.
+		var reply *textproto.Error
+		res.NotSent = errors.As(err, &reply)
 		res.Error = fmt.Sprintf("SMTP finish DATA failed: %v", err)
 		res.Output = res.Error
 		return res
@@ -865,9 +887,14 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	_ = client.Quit() //nolint:errcheck // best-effort SMTP QUIT after DATA already succeeded; defer closes connection
 
 	res.Success = true
+	res.NotSent = false
 	res.Output = fmt.Sprintf("SMTP sent to %s via %s", strings.Join(recipients, ","), addr)
 	return res
 }
+
+// exitTempFail is EX_TEMPFAIL from sysexits.h: the only exit code by which an external command
+// says that nothing was sent and that it is worth trying again.
+const exitTempFail = 75
 
 func execExternalNotification(
 	ctx context.Context,
@@ -906,7 +933,7 @@ func execExternalNotification(
 	}
 
 	if execRes.Err != nil {
-		res.Success = false
+		res.NotSent = !execRes.Started || execRes.ExitCode == exitTempFail
 		res.Error = execRes.Err.Error()
 		if out != "" {
 			res.Output = out

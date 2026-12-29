@@ -9,7 +9,7 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ $fullname }}-migrate-{{ .Release.Revision }}
+  name: {{ $fullname }}-migrate
   labels:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "migrate") | nindent 4 }}

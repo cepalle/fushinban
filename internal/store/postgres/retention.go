@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"time"
 
@@ -55,6 +56,12 @@ func (s *Store) EnsurePerfdataPartitions(ctx context.Context, now time.Time, day
 		return fmt.Errorf("acquire partition lock conn: %w", err)
 	}
 	defer conn.Release()
+
+	resetStmtTimeout, err := disableStatementTimeout(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer resetStmtTimeout()
 
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", partitionAdvisoryLockID); err != nil {
 		return fmt.Errorf("acquire partition advisory lock: %w", err)
@@ -237,6 +244,12 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 	defer lockConn.Release()
 
+	resetStmtTimeout, err := disableStatementTimeout(ctx, lockConn)
+	if err != nil {
+		return domain.RetentionStats{}, err
+	}
+	defer resetStmtTimeout()
+
 	var locked bool
 	if err := lockConn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", retentionAdvisoryLockID).Scan(&locked); err != nil {
 		return domain.RetentionStats{}, fmt.Errorf("acquire retention advisory lock: %w", err)
@@ -363,7 +376,9 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		{table: "acknowledgements", where: "active = FALSE AND created_at < $1", cutoff: historyCutoff},
 		{table: "oidc_states", where: "expires_at < $1", cutoff: now},
 		{table: "sse_tickets", where: "expires_at < $1", cutoff: now},
-		{table: "notification_outbox", where: "status IN ('delivered', 'dead_letter') AND updated_at < $1", cutoff: notifCutoff},
+		{table: "notification_outbox", where: "status IN ('delivered', 'dead_letter', 'unconfirmed') AND updated_at < $1", cutoff: notifCutoff},
+		{table: "discovery_runs", where: "started_at < $1", cutoff: historyCutoff},
+		{table: "config_snapshots", where: "loaded_at < $1 AND id <> COALESCE((SELECT id FROM config_snapshots ORDER BY loaded_at DESC, id DESC LIMIT 1), -1)", cutoff: historyCutoff},
 	}
 
 	for _, stp := range steps {
@@ -374,8 +389,17 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		pruned += deleted
 	}
 
-	for _, tbl := range []string{"perfdata_points", "perfdata_hourly", "state_history", "notifications", "audit_log"} {
-		_, _ = lockConn.Exec(ctx, "ANALYZE "+tbl) //nolint:errcheck // best-effort planner statistics refresh
+	// Prune old config_revisions while always preserving the latest 5 revisions per path.
+	revPruned, err := pruneConfigRevisionsConn(ctx, lockConn, historyCutoff, 5)
+	if err != nil {
+		return domain.RetentionStats{}, fmt.Errorf("prune config_revisions: %w", err)
+	}
+	pruned += revPruned
+
+	for _, tbl := range []string{"perfdata_points", "perfdata_hourly", "perfdata_metric_catalog", "state_history", "notifications", "audit_log"} {
+		if _, err := lockConn.Exec(ctx, "ANALYZE "+tbl); err != nil && ctx.Err() == nil {
+			slog.Warn("retention ANALYZE failed", "table", tbl, "error", err)
+		}
 	}
 
 	runAt := time.Now().UTC()
@@ -401,13 +425,58 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	return s.getRetentionStatsQ(ctx, lockConn)
 }
 
+func pruneConfigRevisionsConn(ctx context.Context, conn *pgxpool.Conn, cutoff time.Time, keepPerPath int) (int64, error) {
+	var hasOld bool
+	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM config_revisions WHERE created_at < $1)", cutoff).Scan(&hasOld); err != nil {
+		return 0, err
+	}
+	if !hasOld {
+		return 0, nil
+	}
+	var total int64
+	for {
+		tag, err := conn.Exec(ctx, `
+			DELETE FROM config_revisions
+			WHERE id IN (
+				SELECT cr.id
+				FROM (
+					SELECT id, created_at,
+					       ROW_NUMBER() OVER (PARTITION BY path ORDER BY created_at DESC, id DESC) AS rn
+					FROM config_revisions
+				) cr
+				WHERE cr.created_at < $1 AND cr.rn > $2
+				LIMIT $3
+			)
+		`, cutoff, keepPerPath, retentionBatchSize)
+		if err != nil {
+			return total, err
+		}
+		n := tag.RowsAffected()
+		total += n
+		if n < int64(retentionBatchSize) {
+			break
+		}
+	}
+	return total, nil
+}
+
 func dropExpiredPerfdataPartitionsConn(ctx context.Context, conn *pgxpool.Conn, perfdataCutoff time.Time) (int64, error) {
 	rows, err := conn.Query(ctx, `
-		SELECT c.relname, c.reltuples, i.inhdetachpending
+		SELECT
+			c.relname,
+			COALESCE(
+				GREATEST(
+					CASE WHEN c.reltuples > 0 THEN c.reltuples::BIGINT ELSE 0 END,
+					GREATEST(COALESCE(st.n_live_tup, 0), 0)
+				),
+				0
+			)::BIGINT AS est_rows,
+			i.inhdetachpending
 		FROM pg_inherits i
 		JOIN pg_class p ON p.oid = i.inhparent
 		JOIN pg_class c ON c.oid = i.inhrelid
 		JOIN pg_namespace n ON n.oid = p.relnamespace
+		LEFT JOIN pg_stat_user_tables st ON st.relid = c.oid
 		WHERE n.nspname = current_schema()
 		  AND p.relname = 'perfdata_points'
 		  AND c.relname ~ '^perfdata_points_[0-9]{8}$'
@@ -418,13 +487,13 @@ func dropExpiredPerfdataPartitionsConn(ctx context.Context, conn *pgxpool.Conn, 
 	}
 	type partInfo struct {
 		name          string
-		reltuples     float64
+		estRows       int64
 		detachPending bool
 	}
 	var candidates []partInfo
 	for rows.Next() {
 		var pi partInfo
-		if err := rows.Scan(&pi.name, &pi.reltuples, &pi.detachPending); err != nil {
+		if err := rows.Scan(&pi.name, &pi.estRows, &pi.detachPending); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -460,7 +529,11 @@ func dropExpiredPerfdataPartitionsConn(ctx context.Context, conn *pgxpool.Conn, 
 	}
 
 	if _, err := conn.Exec(ctx, "SET lock_timeout = '5s'"); err != nil {
-		return 0, fmt.Errorf("set lock_timeout for partition detach: %w", err)
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		slog.Warn("skipping expired perfdata partition drop: failed to set lock_timeout", "error", err)
+		return 0, nil
 	}
 	defer func() {
 		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -475,23 +548,29 @@ func dropExpiredPerfdataPartitionsConn(ctx context.Context, conn *pgxpool.Conn, 
 		ident := pgx.Identifier{pi.name}.Sanitize()
 		if pi.detachPending {
 			if _, err := conn.Exec(ctx, "ALTER TABLE perfdata_points DETACH PARTITION "+ident+" FINALIZE"); err != nil {
-				return droppedRows, fmt.Errorf("finalize detach partition %s: %w", pi.name, err)
+				if ctx.Err() != nil {
+					return droppedRows, ctx.Err()
+				}
+				slog.Warn("skipping expired perfdata partition finalize detach", "partition", pi.name, "error", err)
+				continue
 			}
 		} else {
 			if _, err := conn.Exec(ctx, "ALTER TABLE perfdata_points DETACH PARTITION "+ident); err != nil {
-				return droppedRows, fmt.Errorf("detach partition %s: %w", pi.name, err)
+				if ctx.Err() != nil {
+					return droppedRows, ctx.Err()
+				}
+				slog.Warn("skipping expired perfdata partition detach", "partition", pi.name, "error", err)
+				continue
 			}
 		}
-		var partCount int64
-		if pi.reltuples >= 10000 {
-			partCount = int64(pi.reltuples)
-		} else if scanErr := conn.QueryRow(ctx, "SELECT COUNT(*) FROM "+ident).Scan(&partCount); scanErr != nil {
-			partCount = max(int64(pi.reltuples), 0)
-		}
 		if _, err := conn.Exec(ctx, "DROP TABLE IF EXISTS "+ident); err != nil {
-			return droppedRows, fmt.Errorf("drop detached partition %s: %w", pi.name, err)
+			if ctx.Err() != nil {
+				return droppedRows, ctx.Err()
+			}
+			slog.Warn("skipping drop of detached expired perfdata partition", "partition", pi.name, "error", err)
+			continue
 		}
-		droppedRows += partCount
+		droppedRows += max(pi.estRows, 0)
 	}
 	return droppedRows, nil
 }

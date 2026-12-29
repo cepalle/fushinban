@@ -17,7 +17,7 @@ export const OperationsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Operations &amp; Maintenance</h1>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Contact alert silences, Nagios/Shinken external command pipe, and PostgreSQL retention
+            Contact alert silences, Nagios/Shinken external command pipe, and database retention
             maintenance.
           </p>
         </div>

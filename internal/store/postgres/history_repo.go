@@ -72,14 +72,15 @@ func buildStateHistoryWhere(f store.HistoryFilter) ([]string, []any) {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	pg := textenc.SanitizeUTF8
 	if f.HostName != "" {
-		conds = append(conds, "host_name = "+arg(f.HostName))
+		conds = append(conds, "host_name = "+arg(pg(f.HostName)))
 	}
 	if f.ServiceDesc != "" {
-		conds = append(conds, "service_desc = "+arg(f.ServiceDesc))
+		conds = append(conds, "service_desc = "+arg(pg(f.ServiceDesc)))
 	}
 	if f.Query != "" {
-		p := arg(escapeLikePattern(f.Query))
+		p := arg(escapeLikePattern(pg(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(host_name ILIKE %s ESCAPE '\' OR service_desc ILIKE %s ESCAPE '\' OR output ILIKE %s ESCAPE '\')`, p, p, p))
 	}
 	return conds, args
@@ -198,14 +199,15 @@ func buildNotificationWhere(f store.HistoryFilter) ([]string, []any) {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	pg := textenc.SanitizeUTF8
 	if f.HostName != "" {
-		conds = append(conds, "host_name = "+arg(f.HostName))
+		conds = append(conds, "host_name = "+arg(pg(f.HostName)))
 	}
 	if f.ServiceDesc != "" {
-		conds = append(conds, "service_desc = "+arg(f.ServiceDesc))
+		conds = append(conds, "service_desc = "+arg(pg(f.ServiceDesc)))
 	}
 	if f.Query != "" {
-		p := arg(escapeLikePattern(f.Query))
+		p := arg(escapeLikePattern(pg(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(host_name ILIKE %s ESCAPE '\' OR contact_name ILIKE %s ESCAPE '\' OR output ILIKE %s ESCAPE '\')`, p, p, p))
 	}
 	return conds, args
@@ -293,7 +295,7 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 		details = json.RawMessage(`{}`)
 	}
 	pg := textenc.SanitizeUTF8
-	cleanDetails := strings.ReplaceAll(pg(string(details)), `\u0000`, "")
+	cleanDetails := stripJSONNullEscapes(pg(string(details)))
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO audit_log (actor, action, target, details) VALUES ($1,$2,$3,$4)
 	`, pg(actor), pg(action), pg(target), json.RawMessage(cleanDetails))
@@ -304,7 +306,7 @@ func buildAuditWhere(f store.HistoryFilter) ([]string, []any) {
 	var conds []string
 	var args []any
 	if f.Query != "" {
-		args = append(args, escapeLikePattern(f.Query))
+		args = append(args, escapeLikePattern(textenc.SanitizeUTF8(f.Query)))
 		p := fmt.Sprintf("$%d", len(args))
 		conds = append(conds, fmt.Sprintf(`(actor ILIKE %s ESCAPE '\' OR action ILIKE %s ESCAPE '\' OR target ILIKE %s ESCAPE '\')`, p, p, p))
 	}

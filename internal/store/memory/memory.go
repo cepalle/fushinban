@@ -63,11 +63,6 @@ type perfIdempKey struct {
 	itemIdx      int
 }
 
-type outboxClaim struct {
-	by    string
-	until time.Time
-}
-
 type eventSub struct {
 	ch     chan []byte
 	resync atomic.Bool
@@ -108,7 +103,10 @@ type Store struct {
 	sseTickets       map[string]store.SSETicket
 	outbox           map[string]store.OutboxEntry
 	outboxByIdemp    map[string]string
-	outboxClaims     map[string]outboxClaim
+	outboxOrder      []string
+	outboxDispatch   map[string]outboxDispatch
+	alertOwners      map[string]domain.AlertOwner
+	alertTerms       map[string]int64
 	nextID           int64
 
 	lastRunAt       *time.Time
@@ -134,6 +132,7 @@ var (
 	_ store.CanonicalConfigStore    = (*Store)(nil)
 	_ store.AuthSecurityStore       = (*Store)(nil)
 	_ store.NotificationOutboxStore = (*Store)(nil)
+	_ store.FencingEpochStore       = (*Store)(nil)
 )
 
 func New() *Store {
@@ -161,7 +160,9 @@ func New() *Store {
 		sseTickets:       make(map[string]store.SSETicket),
 		outbox:           make(map[string]store.OutboxEntry),
 		outboxByIdemp:    make(map[string]string),
-		outboxClaims:     make(map[string]outboxClaim),
+		outboxDispatch:   make(map[string]outboxDispatch),
+		alertOwners:      make(map[string]domain.AlertOwner),
+		alertTerms:       make(map[string]int64),
 		eventSubs:        make(map[uint64]*eventSub),
 	}
 }
@@ -197,6 +198,16 @@ func clampHistoryLimit(limit int) int {
 	}
 	if limit > 500 {
 		return 500
+	}
+	return limit
+}
+
+func clampOutboxLimit(limit int) int {
+	if limit <= 0 {
+		return 100
+	}
+	if limit > 1000 {
+		return 1000
 	}
 	return limit
 }
@@ -401,6 +412,14 @@ func cloneFloatPtr(v *float64) *float64 {
 	}
 	cp := *v
 	return &cp
+}
+
+func clonePerfdataPoint(p domain.PerfdataPoint) domain.PerfdataPoint {
+	p.Warn = cloneFloatPtr(p.Warn)
+	p.Crit = cloneFloatPtr(p.Crit)
+	p.Min = cloneFloatPtr(p.Min)
+	p.Max = cloneFloatPtr(p.Max)
+	return p
 }
 
 func contains(list []string, target string) bool {

@@ -62,6 +62,7 @@ test.describe('RBAC Enforcement (Viewer Restrictions)', () => {
   test('viewer cannot access admin config file editing, maintenance prune, or user management', async ({
     page,
   }) => {
+    const { consoleErrors, pageErrors } = attachErrorCollector(page);
     const viewerUsername = `e2e_viewer_${Date.now().toString().slice(-5)}`;
     const viewerPassword = 'viewer-password-123';
 
@@ -100,7 +101,9 @@ test.describe('RBAC Enforcement (Viewer Restrictions)', () => {
       await expect(page.getByText(/Admin role required to save changes/i)).toBeVisible();
 
       await page.getByRole('button', { name: 'Sign out' }).click();
+      await expect(page).toHaveURL(/\/login$/);
     } finally {
+      await page.context().clearCookies();
       // Clean up temporary viewer account as admin.
       await loginAs(page, 'admin', 'shinken-admin');
       await page.getByRole('link', { name: 'Users & RBAC' }).click();
@@ -111,6 +114,9 @@ test.describe('RBAC Enforcement (Viewer Restrictions)', () => {
         await expect(page.locator('tr', { hasText: viewerUsername })).toHaveCount(0);
       }
     }
+
+    expect(consoleErrors).toEqual([]);
+    expect(pageErrors).toEqual([]);
   });
 });
 

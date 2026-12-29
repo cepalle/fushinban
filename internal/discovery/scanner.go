@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -97,12 +98,16 @@ var (
 		5432:  true,
 		5672:  true,
 		6379:  true,
+		6443:  true,
+		8443:  true,
 		9092:  true,
+		9443:  true,
+		10250: true,
 		27017: true,
 	}
 	titleTagRe   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 	whitespaceRe = regexp.MustCompile(`\s+`)
-	hostnameRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,252}$`)
+	hostnameRe   = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
 
 	defaultScanner = NewScanner(ScannerOptions{})
 )
@@ -171,7 +176,7 @@ type ScanRequest struct {
 	AllowedCIDRs []string               `json:"allowed_cidrs,omitempty"`
 	Rules        []domain.DiscoveryRule `json:"rules,omitempty"`
 	TriggeredBy  string                 `json:"triggered_by,omitempty"`
-	OmitDefaults bool                   `json:"omit_defaults,omitempty"` // Omit 24x7, generic-host, and generic-service when merging into existing configs.
+	OmitDefaults bool                   `json:"omit_defaults,omitempty"` // Omit base definitions (24x7, generic-host, generic-service, check_host_alive, check_http_url, check_dummy) when merging into existing configs.
 }
 
 // ExpandTargets parses comma/whitespace-separated IPs, hostnames, and CIDR blocks,
@@ -242,7 +247,7 @@ func ExpandTargets(raw string) ([]string, error) {
 			continue
 		}
 
-		if !hostnameRe.MatchString(tok) {
+		if len(tok) > 253 || !hostnameRe.MatchString(tok) {
 			return nil, fmt.Errorf("invalid target hostname or address %q", tok)
 		}
 		if err := addTarget(tok); err != nil {
@@ -928,11 +933,13 @@ func renderNagiosCfg(targets string, hosts []discoveredHost, omitDefaults bool) 
 		cmdSet["check_host_alive"] = true
 
 		var svcs []preparedService
+		seenSvcDesc := make(map[string]bool, len(h.SuggestedService))
 		for _, svc := range h.SuggestedService {
 			svcName := sanitizeCfgValue(svc, 80)
-			if svcName == "" {
+			if svcName == "" || seenSvcDesc[svcName] {
 				continue
 			}
+			seenSvcDesc[svcName] = true
 			hasServices = true
 			cmdCall := suggestCheckCommand(svcName, h.OpenPorts, item.httpPort)
 			cmdName := cmdCall
@@ -982,7 +989,15 @@ func renderNagiosCfg(targets string, hosts []discoveredHost, omitDefaults bool) 
 		sb.WriteString("}\n\n")
 	}
 
+	baseCommands := map[string]bool{
+		"check_host_alive": true,
+		"check_http_url":   true,
+		"check_dummy":      true,
+	}
 	for _, cmd := range sortedKeys(cmdSet) {
+		if omitDefaults && baseCommands[cmd] {
+			continue
+		}
 		sb.WriteString("define command {\n")
 		fmt.Fprintf(&sb, "    command_name %s\n", cmd)
 		fmt.Fprintf(&sb, "    command_line %s\n", commandLineFor(cmd))
@@ -1044,11 +1059,27 @@ func commandLineFor(cmd string) string {
 	switch cmd {
 	case "check_http_url":
 		return "builtin://check_http -u $ARG1$ -e $ARG2$ -w 1.0 -c 3.0"
+	case "check_https_url":
+		return "builtin://check_http -S -u $ARG1$ -e $ARG2$ -w 1.0 -c 3.0"
+	case "check_tls":
+		return "builtin://check_tls -H $HOSTADDRESS$ -p $ARG1$ -w 30 -c 7"
 	case "check_dummy":
 		return "builtin://check_dummy $ARG1$ $ARG2$"
 	default:
 		return "builtin://check_tcp -H $HOSTADDRESS$ -p $ARG1$"
 	}
+}
+
+func findTLSPort(openPorts []int) int {
+	tlsPorts := []int{443, 8443, 6443, 9443, 10250, 465, 993, 995}
+	for _, want := range tlsPorts {
+		for _, p := range openPorts {
+			if p == want {
+				return p
+			}
+		}
+	}
+	return 443
 }
 
 func sortedKeys(m map[string]bool) []string {
@@ -1063,8 +1094,10 @@ func sortedKeys(m map[string]bool) []string {
 func suggestCheckCommand(svcName string, openPorts []int, httpPort int) string {
 	lower := strings.ToLower(svcName)
 	switch {
+	case strings.Contains(lower, "tls certificate") || strings.Contains(lower, "tls"):
+		return fmt.Sprintf("check_tls!%d", findTLSPort(openPorts))
 	case strings.Contains(lower, "https"):
-		return "check_tcp!443"
+		return fmt.Sprintf("check_https_url!https://$HOSTADDRESS$:%d/!200", findTLSPort(openPorts))
 	case strings.Contains(lower, "http") || strings.Contains(lower, "web"):
 		if httpPort > 0 {
 			return fmt.Sprintf("check_http_url!http://$HOSTADDRESS$:%d/!200", httpPort)
@@ -1110,7 +1143,11 @@ func cleanDisplayText(s string, maxLen int) string {
 	replacer := strings.NewReplacer(";", "", "#", "", "{", "", "}", "", "\r", "", "\n", "", `\`, "")
 	s = strings.TrimSpace(replacer.Replace(s))
 	if maxLen > 0 && len(s) > maxLen {
-		s = strings.TrimSpace(s[:maxLen])
+		cut := maxLen
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = strings.TrimSpace(s[:cut])
 	}
 	return s
 }

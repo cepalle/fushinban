@@ -413,7 +413,11 @@ func redactRecordSecrets(rec map[string]any) {
 		}
 	}
 	if m, ok := rec["custom_variables"].(map[string]string); ok && len(m) > 0 {
-		rec["custom_variables"] = "[REDACTED]"
+		redacted := make(map[string]string, len(m))
+		for k := range m {
+			redacted[k] = "[REDACTED]"
+		}
+		rec["custom_variables"] = redacted
 	}
 }
 

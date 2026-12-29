@@ -362,6 +362,7 @@ class LiveStreamStore {
   private attempt = 0;
   private closed = true;
   private connectEpoch = 0;
+  private usingCookieFallback = false;
   private queryClient: QueryClient | null = null;
   private activeSubscribers = 0;
 
@@ -511,6 +512,7 @@ class LiveStreamStore {
   }
 
   private async buildStreamUrl(epoch: number): Promise<string | null> {
+    this.usingCookieFallback = false;
     const qs = new URLSearchParams();
     if (this.lastEventId) {
       qs.set('last_event_id', this.lastEventId);
@@ -534,6 +536,7 @@ class LiveStreamStore {
       if (!(err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501))) {
         throw err;
       }
+      this.usingCookieFallback = true;
     }
 
     const queryStr = qs.toString();
@@ -606,6 +609,27 @@ class LiveStreamStore {
     source.onerror = () => {
       if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
       this.closeSource();
+      if (this.usingCookieFallback) {
+        void api
+          .session()
+          .then((res) => {
+            if (this.closed || epoch !== this.connectEpoch) return;
+            if (!res?.authenticated) {
+              this.handleUnauthorized();
+              return;
+            }
+            this.scheduleReconnect();
+          })
+          .catch((err) => {
+            if (this.closed || epoch !== this.connectEpoch) return;
+            if (err instanceof ApiError && err.status === 401) {
+              this.handleUnauthorized();
+              return;
+            }
+            this.scheduleReconnect();
+          });
+        return;
+      }
       this.scheduleReconnect();
     };
   }
@@ -625,6 +649,7 @@ class LiveStreamStore {
     if (this.activeSubscribers > 0) return;
     this.connectEpoch += 1;
     this.closed = true;
+    this.usingCookieFallback = false;
     this.clearTimers();
     this.closeSource();
     this.clearEvents();
@@ -635,6 +660,7 @@ class LiveStreamStore {
     this.activeSubscribers = 0;
     this.connectEpoch += 1;
     this.closed = true;
+    this.usingCookieFallback = false;
     this.clearTimers();
     this.closeSource();
     this.status = 'disconnected';

@@ -16,7 +16,7 @@ const roleDescriptions: Record<string, string> = {
   scheduler: 'Check queues, FSM, bp_rule & root-cause/impact engine',
   poller: 'Concurrent active check worker pool',
   reactionner: 'Notification & alert dispatch workers',
-  broker: 'Brok persistence (PostgreSQL), SSE hub & HTTP API',
+  broker: 'Brok persistence (SQL storage), SSE hub & HTTP API',
   receiver: 'Passive check & external command ingestion',
 };
 
@@ -198,6 +198,32 @@ export const TopologyPage: React.FC = () => {
                                 {d.stats.actions_sent !== undefined && d.stats.actions_sent > 0 && (
                                   <span>alerts={d.stats.actions_sent}</span>
                                 )}
+                                {d.stats.alerts_held !== undefined && d.stats.alerts_held > 0 && (
+                                  <span
+                                    className="font-semibold text-amber-600 dark:text-amber-400"
+                                    title="Alerts held back because another scheduler could send them too"
+                                  >
+                                    held={d.stats.alerts_held}
+                                  </span>
+                                )}
+                                {d.stats.alerts_unconfirmed !== undefined &&
+                                  d.stats.alerts_unconfirmed > 0 && (
+                                    <span
+                                      className="font-semibold text-amber-600 dark:text-amber-400"
+                                      title="Alerts that may not have been sent, and were not sent again"
+                                    >
+                                      unconfirmed={d.stats.alerts_unconfirmed}
+                                    </span>
+                                  )}
+                                {d.stats.ingest_lag_seconds !== undefined &&
+                                  d.stats.ingest_lag_seconds >= 5 && (
+                                    <span
+                                      className="font-semibold text-amber-600 dark:text-amber-400"
+                                      title="The data shown is late: a scheduler or the database does not answer"
+                                    >
+                                      late={Math.round(d.stats.ingest_lag_seconds)}s
+                                    </span>
+                                  )}
                                 {d.stats.host_count !== undefined && d.stats.host_count > 0 && (
                                   <span>hosts={d.stats.host_count}</span>
                                 )}

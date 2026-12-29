@@ -29,6 +29,7 @@ const (
 type rateBucket struct {
 	key     string
 	count   int
+	hits    int
 	resetAt time.Time
 }
 
@@ -151,12 +152,14 @@ func (rl *RateLimiter) Allow(ip string) (allowed bool, retryAfter time.Duration)
 
 	if elem, ok := sh.buckets[key]; ok {
 		b := elem.Value.(*rateBucket)
-		sh.lru.MoveToFront(elem)
 		if !now.Before(b.resetAt) {
 			b.count = 1
+			b.hits = 1
 			b.resetAt = now.Add(rl.window)
+			sh.lru.MoveToFront(elem)
 			return true, 0
 		}
+		b.hits++
 		if b.count < rl.limit {
 			b.count++
 			return true, 0
@@ -164,7 +167,9 @@ func (rl *RateLimiter) Allow(ip string) (allowed bool, retryAfter time.Duration)
 		return false, b.resetAt.Sub(now)
 	}
 
-	// Capacity cap: O(1) eviction of the oldest entry on this shard.
+	// Capacity cap: O(1) eviction keeping lru strictly ordered by resetAt.
+	// When the tail is not expired, inspect up to 4 tail entries and prefer
+	// evicting the coldest (lowest hits) bucket so 1-hit floods cannot evict hot targets.
 	capShard := rl.maxPerShard
 	if rl.maxBuckets < rateLimiterShards && rl.maxBuckets > 0 {
 		capShard = 1
@@ -174,14 +179,27 @@ func (rl *RateLimiter) Allow(ip string) (allowed bool, retryAfter time.Duration)
 		if back == nil {
 			break
 		}
-		eb := back.Value.(*rateBucket)
-		delete(sh.buckets, eb.key)
-		sh.lru.Remove(back)
+		victim := back
+		vb := back.Value.(*rateBucket)
+		if now.Before(vb.resetAt) {
+			cur := back.Prev()
+			for scanned := 1; cur != nil && scanned < 4; scanned++ {
+				cb := cur.Value.(*rateBucket)
+				if cb.hits < vb.hits {
+					victim = cur
+					vb = cb
+				}
+				cur = cur.Prev()
+			}
+		}
+		delete(sh.buckets, vb.key)
+		sh.lru.Remove(victim)
 	}
 
 	b := &rateBucket{
 		key:     key,
 		count:   1,
+		hits:    1,
 		resetAt: now.Add(rl.window),
 	}
 	elem := sh.lru.PushFront(b)

@@ -38,12 +38,31 @@ func (s *Store) Migrate(ctx context.Context) error {
 	return Migrate(ctx, s.pool)
 }
 
+func disableStatementTimeout(ctx context.Context, conn *pgxpool.Conn) (func(), error) {
+	if _, err := conn.Exec(ctx, "SET statement_timeout = '0'"); err != nil {
+		return nil, fmt.Errorf("disable statement_timeout: %w", err)
+	}
+	return func() {
+		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(resetCtx, "RESET statement_timeout"); err != nil {
+			_ = conn.Conn().Close(resetCtx)
+		}
+	}, nil
+}
+
 func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir string) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire migration connection: %w", err)
 	}
 	defer conn.Release()
+
+	resetStmtTimeout, err := disableStatementTimeout(ctx, conn)
+	if err != nil {
+		return err
+	}
+	defer resetStmtTimeout()
 
 	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", migrationAdvisoryLockID); err != nil {
 		return fmt.Errorf("acquire advisory lock: %w", err)
@@ -73,11 +92,48 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 				applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 				checksum   TEXT        NOT NULL DEFAULT '',
 				dirty      BOOLEAN     NOT NULL DEFAULT FALSE
-			);
-			ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT NOT NULL DEFAULT '';
-			ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS dirty BOOLEAN NOT NULL DEFAULT FALSE;
+			)
 		`); err != nil {
 			return fmt.Errorf("prepare schema_migrations: %w", err)
+		}
+		var hasChecksum, hasDirty bool
+		rows, err := conn.Query(ctx, `
+			SELECT column_name
+			FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = 'schema_migrations'
+			  AND column_name IN ('checksum', 'dirty')
+		`)
+		if err != nil {
+			return fmt.Errorf("inspect schema_migrations columns: %w", err)
+		}
+		for rows.Next() {
+			var col string
+			if scanErr := rows.Scan(&col); scanErr != nil {
+				rows.Close()
+				return fmt.Errorf("scan schema_migrations column: %w", scanErr)
+			}
+			switch col {
+			case "checksum":
+				hasChecksum = true
+			case "dirty":
+				hasDirty = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate schema_migrations columns: %w", err)
+		}
+		rows.Close()
+		if !hasChecksum {
+			if _, err := conn.Exec(ctx, "ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT NOT NULL DEFAULT ''"); err != nil {
+				return fmt.Errorf("add schema_migrations.checksum: %w", err)
+			}
+		}
+		if !hasDirty {
+			if _, err := conn.Exec(ctx, "ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS dirty BOOLEAN NOT NULL DEFAULT FALSE"); err != nil {
+				return fmt.Errorf("add schema_migrations.dirty: %w", err)
+			}
 		}
 		return nil
 	}()
@@ -181,9 +237,6 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 }
 
 func execNoTxMigration(ctx context.Context, conn *pgxpool.Conn, version, checksum, sqlText string) error {
-	if _, err := conn.Exec(ctx, "INSERT INTO schema_migrations (version, checksum, dirty) VALUES ($1, $2, TRUE)", version, checksum); err != nil {
-		return fmt.Errorf("mark dirty migration %s: %w", version, err)
-	}
 	if _, err := conn.Exec(ctx, "SET lock_timeout = '"+migrationLockTimeout+"'"); err != nil {
 		return fmt.Errorf("set lock_timeout for migration %s: %w", version, err)
 	}
@@ -194,6 +247,9 @@ func execNoTxMigration(ctx context.Context, conn *pgxpool.Conn, version, checksu
 			_ = conn.Conn().Close(resetCtx)
 		}
 	}()
+	if _, err := conn.Exec(ctx, "INSERT INTO schema_migrations (version, checksum, dirty) VALUES ($1, $2, TRUE)", version, checksum); err != nil {
+		return fmt.Errorf("mark dirty migration %s: %w", version, err)
+	}
 
 	stmts := splitSQLStatements(sqlText)
 	for _, stmt := range stmts {
@@ -355,7 +411,7 @@ func splitSQLStatements(src string) []string {
 			buf.WriteByte(c)
 			continue
 		}
-		if c == '$' {
+		if c == '$' && (i == 0 || !isSQLIdentCont(src[i-1])) {
 			if tag, ok := matchDollarTag(src[i:]); ok {
 				dollarTag = tag
 				buf.WriteString(tag)

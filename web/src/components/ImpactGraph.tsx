@@ -141,7 +141,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
     const obs = new ResizeObserver((entries) => {
       const entry = entries[0];
       if (entry && entry.contentRect.width > 0) {
-        setCanvasWidth(Math.max(480, Math.floor(entry.contentRect.width)));
+        setCanvasWidth(Math.max(240, Math.floor(entry.contentRect.width)));
       }
       if (typeof window !== 'undefined') {
         const nextDpr = window.devicePixelRatio || 1;
@@ -601,7 +601,11 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
       const dx = ev.clientX - dragRef.current.startX;
       const dy = ev.clientY - dragRef.current.startY;
       if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
-        dragRef.current.moved = true;
+        if (!dragRef.current.moved) {
+          dragRef.current.moved = true;
+          hoveredIdRef.current = null;
+          setHoveredId(null);
+        }
       }
       viewRef.current = {
         zoom: viewRef.current.zoom,
