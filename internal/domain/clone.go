@@ -166,6 +166,7 @@ func (p PerfdataBatchPayload) Clone() PerfdataBatchPayload {
 func (b Brok) Clone() Brok {
 	cp := b
 	cp.Payload = cloneRawJSON(b.Payload)
+	cp.LongOutputBlob = cloneSlice(b.LongOutputBlob)
 	return cp
 }
 

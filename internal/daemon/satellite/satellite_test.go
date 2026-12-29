@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -180,4 +182,64 @@ func TestRunWorkerPool_DrainsQueuedAndCancelsOnTimeout(t *testing.T) {
 			t.Fatal("expected closeFlusher called")
 		}
 	})
+}
+
+func TestResultHub_BatchMaxBytesSplitsAndDeliversAll(t *testing.T) {
+	const (
+		totalItems  = 64
+		itemPayload = 100 << 10 // 100 KiB
+		maxBytes    = 2 << 20   // 2 MiB
+	)
+	var (
+		mu         sync.Mutex
+		batchSizes []int
+		batchBytes []int
+		got        = make(map[string]int, totalItems)
+	)
+	hub := NewResultHub(ResultHubConfig[string]{
+		RunCtx:         context.Background(),
+		FlushCtx:       context.Background(),
+		QueueCap:       128,
+		MinQueueCap:    128,
+		BatchMaxSize:   64,
+		BatchMaxBytes:  maxBytes,
+		BatchFlushTime: 500 * time.Millisecond,
+		ItemSize:       func(s string) int { return len(s) },
+		Submit: func(_ context.Context, _ string, batch []string) error {
+			sum := 0
+			mu.Lock()
+			for _, s := range batch {
+				sum += len(s)
+				id, _, _ := strings.Cut(s, ":")
+				got[id] = len(s)
+			}
+			batchSizes = append(batchSizes, len(batch))
+			batchBytes = append(batchBytes, sum)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	for i := range totalItems {
+		prefix := fmt.Sprintf("item-%02d:", i)
+		item := prefix + strings.Repeat("A", itemPayload-len(prefix))
+		if !hub.Enqueue("http://sched-1", item) {
+			t.Fatalf("failed to enqueue item %d", i)
+		}
+	}
+	hub.CloseAndWait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != totalItems {
+		t.Fatalf("expected %d delivered items, got %d", totalItems, len(got))
+	}
+	if len(batchSizes) < 4 {
+		t.Fatalf("expected 64 x 100 KiB to split into at least 4 batches under 2 MiB, got %v", batchSizes)
+	}
+	for i, b := range batchBytes {
+		if b > maxBytes {
+			t.Fatalf("batch %d exceeded maxBytes: %d > %d (size=%d)", i, b, maxBytes, batchSizes[i])
+		}
+	}
 }

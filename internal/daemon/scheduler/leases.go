@@ -228,6 +228,11 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 // Active check results must match a live lease in d.inflight; stale or unleased active results
 // are rejected and counted without mutating state.
 func (d *Daemon) SubmitResults(results []domain.CheckResult) {
+	if !d.activeAtomic.Load() {
+		return
+	}
+	precomp := precomputeCheckResults(results)
+
 	var (
 		pending  []pendingBrok
 		raised   []*queuedAlert
@@ -245,7 +250,7 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 	var dirtyBPs map[domain.ServiceKey]struct{}
 	var executed int64
 
-	for _, res := range results {
+	for i, res := range results {
 		var checkMods []string
 		if !res.Passive {
 			if res.RequestID == "" {
@@ -266,7 +271,7 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 		if res.CheckTime.IsZero() {
 			res.CheckTime = now
 		}
-		if stateChanged := d.applyCheckResultLocked(res, checkMods, now, &pending, &raised, &outcomes); stateChanged {
+		if stateChanged := d.applyCheckResultLocked(res, &precomp[i], checkMods, now, &pending, &raised, &outcomes); stateChanged {
 			anyStateChanged = true
 			executed++
 			d.markDirtyBPsLocked(&dirtyBPs, res.ObjectType, res.HostName, res.ServiceDesc)

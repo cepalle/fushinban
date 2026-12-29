@@ -296,6 +296,13 @@ func (c *Client) FetchRetention(ctx context.Context, brokerURL string, req Reten
 	return out, err
 }
 
+// FetchOutputDictionaries retrieves shared Zstd dictionaries from a Broker.
+func (c *Client) FetchOutputDictionaries(ctx context.Context, baseURL string) (OutputDictionariesResponse, error) {
+	var out OutputDictionariesResponse
+	err := c.doJSON(ctx, http.MethodGet, joinURL(baseURL, "/rpc/output-dicts"), nil, &out)
+	return out, err
+}
+
 // GetJSON performs an authenticated GET request and decodes the JSON response into dst.
 func (c *Client) GetJSON(ctx context.Context, url string, dst any) error {
 	return c.doJSON(ctx, http.MethodGet, url, nil, dst)

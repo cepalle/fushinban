@@ -5,27 +5,38 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
 func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
-	if b.Source != "" && b.Seq > 0 {
+	if (b.Source != "" && b.Seq > 0) || b.LongOutputMode != "" {
 		return s.ApplyBroksBatch(ctx, []domain.Brok{b})
 	}
 	return store.ApplyBrokTo(ctx, s, b)
 }
 
 func (s *Store) ApplyInitialSync(_ context.Context, p domain.InitialSyncPayload) error {
+	hostPreps := make([]preparedOutput, len(p.Hosts))
+	for i, h := range p.Hosts {
+		hostPreps[i] = prepareHostOutput(h)
+	}
+	svcPreps := make([]preparedOutput, len(p.Services))
+	for i, svc := range p.Services {
+		svcPreps[i] = prepareServiceOutput(svc)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.applyInitialSyncLocked(p, 0, 0)
+	return s.applyInitialSyncWithPrepsLocked(p, hostPreps, svcPreps, 0, 0)
 }
 
-func (s *Store) applyInitialSyncLocked(p domain.InitialSyncPayload, epoch, brokSeq int64) error {
-	if err := s.syncSchedulerStateLocked(p.SchedulerName, epoch, brokSeq, p.Hosts, p.Services); err != nil {
+func (s *Store) applyInitialSyncWithPrepsLocked(p domain.InitialSyncPayload, hostPreps, svcPreps []preparedOutput, epoch, brokSeq int64) error {
+	if err := s.syncSchedulerStateWithPrepsLocked(p.SchedulerName, epoch, brokSeq, p.Hosts, hostPreps, p.Services, svcPreps); err != nil {
 		return err
 	}
 	now := time.Now().UTC()
@@ -88,11 +99,12 @@ func (s *Store) verifyLeaseLocked(leaseKey string, expectedEpoch int64, now time
 }
 
 func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string, epoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64, updateCursor bool) error {
-	// Decode every brok exactly once before acquiring the lock so malformed payloads
-	// never mutate state and BrokInitialSync is never triple-unmarshaled.
+	// Decode every brok (including Zstd sidecars, template compaction, and SHA-256 hashing)
+	// before acquiring s.mu so malformed payloads never mutate state, BrokInitialSync is
+	// never triple-unmarshaled, and s.mu hold time stays minimal.
 	decoded := make([]decodedBrok, len(broks))
 	for i, b := range broks {
-		d, err := decodeBrok(b)
+		d, err := s.decodeBrok(ctx, b)
 		if err != nil {
 			return err
 		}
@@ -103,11 +115,11 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	now := time.Now().UTC()
 	if ingestLeaseKey != "" {
 		if err := s.verifyLeaseLocked(ingestLeaseKey, ingestLeaseEpoch, now); err != nil {
+			s.mu.Unlock()
 			return err
 		}
 	}
@@ -115,9 +127,11 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 	if updateCursor {
 		if existing, ok := s.brokCursors[schedulerName]; ok {
 			if existing.SchedulerEpoch > epoch {
+				s.mu.Unlock()
 				return store.ErrStaleEpoch
 			}
 			if existing.SchedulerEpoch == epoch && lastSeq < existing.LastSeq {
+				s.mu.Unlock()
 				return store.ErrStaleEpoch
 			}
 		}
@@ -128,6 +142,7 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 	for _, d := range decoded {
 		if d.brok.Type == domain.BrokInitialSync && epoch > 0 {
 			if err := s.checkSchedulerSyncEpochLocked(d.initialSync.SchedulerName, epoch); err != nil {
+				s.mu.Unlock()
 				return err
 			}
 		}
@@ -147,6 +162,7 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 			now:        now,
 		}
 		if err := applyDecodedBrok(ctx, target, d); err != nil {
+			s.mu.Unlock()
 			return err
 		}
 	}
@@ -158,7 +174,15 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 			LastSeq:        lastSeq,
 			UpdatedAt:      now,
 		}); err != nil {
+			s.mu.Unlock()
 			return err
+		}
+	}
+	s.mu.Unlock()
+
+	for _, d := range decoded {
+		if d.trainFamily != "" && d.trainPlain != "" {
+			s.maybeTrainOutputDict(ctx, d.trainFamily, d.trainPlain)
 		}
 	}
 	return nil
@@ -189,33 +213,102 @@ func (s *Store) checkSchedulerSyncEpochLocked(schedulerName string, epoch int64)
 }
 
 type decodedBrok struct {
-	brok        domain.Brok
-	initialSync domain.InitialSyncPayload
-	contactDT   domain.ContactDowntime
-	host        domain.HostStatus
-	service     domain.ServiceStatus
-	history     domain.StateHistoryEntry
-	perfdata    domain.PerfdataBatchPayload
-	downtime    domain.Downtime
-	ack         domain.Acknowledgement
-	comment     domain.Comment
-	commentID   string
-	notif       store.NotificationLogEntry
-	daemon      domain.DaemonInfo
-	snapshot    domain.ConfigSnapshot
+	brok          domain.Brok
+	initialSync   domain.InitialSyncPayload
+	initHostPreps []preparedOutput
+	initSvcPreps  []preparedOutput
+	contactDT     domain.ContactDowntime
+	host          domain.HostStatus
+	hostPrep      preparedOutput
+	service       domain.ServiceStatus
+	svcPrep       preparedOutput
+	trainFamily   string
+	trainPlain    string
+	history       domain.StateHistoryEntry
+	perfdata      domain.PerfdataBatchPayload
+	downtime      domain.Downtime
+	ack           domain.Acknowledgement
+	comment       domain.Comment
+	commentID     string
+	notif         store.NotificationLogEntry
+	daemon        domain.DaemonInfo
+	snapshot      domain.ConfigSnapshot
 }
 
-func decodeBrok(b domain.Brok) (decodedBrok, error) {
+func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, error) {
 	d := decodedBrok{brok: b}
 	switch b.Type {
 	case domain.BrokInitialSync:
-		return d, json.Unmarshal(b.Payload, &d.initialSync)
+		if err := json.Unmarshal(b.Payload, &d.initialSync); err != nil {
+			return d, err
+		}
+		d.initHostPreps = make([]preparedOutput, len(d.initialSync.Hosts))
+		for i, h := range d.initialSync.Hosts {
+			d.initHostPreps[i] = prepareHostOutput(h)
+		}
+		d.initSvcPreps = make([]preparedOutput, len(d.initialSync.Services))
+		for i, svc := range d.initialSync.Services {
+			d.initSvcPreps[i] = prepareServiceOutput(svc)
+		}
+		return d, nil
 	case domain.BrokContactDowntime:
 		return d, json.Unmarshal(b.Payload, &d.contactDT)
 	case domain.BrokHostStatus:
-		return d, json.Unmarshal(b.Payload, &d.host)
+		if err := json.Unmarshal(b.Payload, &d.host); err != nil {
+			return d, err
+		}
+		switch b.LongOutputMode {
+		case "":
+			d.hostPrep = prepareHostOutput(d.host)
+		case domain.BrokLongOutputZstd:
+			if s.outputCodec == nil {
+				return d, errors.New("output codec not initialized")
+			}
+			plain, err := s.outputCodec.Decode(ctx, b.LongOutputDictID, b.LongOutputBlob)
+			if err != nil {
+				return d, err
+			}
+			d.host.LongOutput = plain
+			d.hostPrep = prepareHostOutput(d.host)
+			if b.LongOutputDictID == 0 {
+				d.trainFamily = outputcodec.FamilyKey(string(domain.ObjectHost), d.host.CheckCommand, "")
+				d.trainPlain = plain
+			}
+		case domain.BrokLongOutputUnchanged:
+			d.host.LongOutput = ""
+			d.hostPrep = prepareHostOutputWithSidecar(d.host, true, b.LongOutputSHA256)
+		default:
+			return d, fmt.Errorf("%w: unsupported long_output_mode %q", store.ErrValidation, b.LongOutputMode)
+		}
+		return d, nil
 	case domain.BrokServiceStatus:
-		return d, json.Unmarshal(b.Payload, &d.service)
+		if err := json.Unmarshal(b.Payload, &d.service); err != nil {
+			return d, err
+		}
+		switch b.LongOutputMode {
+		case "":
+			d.svcPrep = prepareServiceOutput(d.service)
+		case domain.BrokLongOutputZstd:
+			if s.outputCodec == nil {
+				return d, errors.New("output codec not initialized")
+			}
+			plain, err := s.outputCodec.Decode(ctx, b.LongOutputDictID, b.LongOutputBlob)
+			if err != nil {
+				return d, err
+			}
+			d.service.LongOutput = plain
+			d.svcPrep = prepareServiceOutput(d.service)
+			if b.LongOutputDictID == 0 {
+				d.trainFamily = outputcodec.FamilyKey(string(domain.ObjectService), d.service.CheckCommand, d.service.Description)
+				d.trainPlain = plain
+			}
+		case domain.BrokLongOutputUnchanged:
+			d.service.LongOutput = ""
+			d.svcPrep = prepareServiceOutputWithSidecar(d.service, true, b.LongOutputSHA256)
+		default:
+			return d, fmt.Errorf("%w: unsupported long_output_mode %q", store.ErrValidation, b.LongOutputMode)
+		}
+		return d, nil
 	case domain.BrokStateHistory:
 		return d, json.Unmarshal(b.Payload, &d.history)
 	case domain.BrokPerfdata:
@@ -247,13 +340,15 @@ func decodeBrok(b domain.Brok) (decodedBrok, error) {
 func applyDecodedBrok(ctx context.Context, target *lockedBrokTarget, d decodedBrok) error {
 	switch d.brok.Type {
 	case domain.BrokInitialSync:
-		return target.ApplyInitialSync(ctx, d.initialSync)
+		return target.s.applyInitialSyncWithPrepsLocked(d.initialSync, d.initHostPreps, d.initSvcPreps, target.epoch, target.brokSeq)
 	case domain.BrokContactDowntime:
 		return target.UpsertContactDowntime(ctx, d.contactDT)
 	case domain.BrokHostStatus:
-		return target.UpsertHostStatus(ctx, d.host)
+		target.s.upsertHostWithPreparedLocked(d.host, target.epoch, target.brokSeq, &d.hostPrep)
+		return nil
 	case domain.BrokServiceStatus:
-		return target.UpsertServiceStatus(ctx, d.service)
+		target.s.upsertServiceWithPreparedLocked(d.service, target.epoch, target.brokSeq, &d.svcPrep)
+		return nil
 	case domain.BrokStateHistory:
 		return target.AppendStateHistory(ctx, d.history)
 	case domain.BrokPerfdata:
@@ -299,7 +394,7 @@ func (t *lockedBrokTarget) idempKey(idx int) *brokIdempKey {
 }
 
 func (t *lockedBrokTarget) ApplyInitialSync(_ context.Context, p domain.InitialSyncPayload) error {
-	return t.s.applyInitialSyncLocked(p, t.epoch, t.brokSeq)
+	return t.s.applyInitialSyncWithPrepsLocked(p, nil, nil, t.epoch, t.brokSeq)
 }
 
 func (t *lockedBrokTarget) UpsertHostStatus(_ context.Context, h domain.HostStatus) error {
@@ -313,7 +408,7 @@ func (t *lockedBrokTarget) UpsertServiceStatus(_ context.Context, svc domain.Ser
 }
 
 func (t *lockedBrokTarget) SyncSchedulerState(_ context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
-	return t.s.syncSchedulerStateLocked(schedulerName, t.epoch, t.brokSeq, hosts, services)
+	return t.s.syncSchedulerStateWithPrepsLocked(schedulerName, t.epoch, t.brokSeq, hosts, nil, services, nil)
 }
 
 func (t *lockedBrokTarget) AppendStateHistory(_ context.Context, entry domain.StateHistoryEntry) error {

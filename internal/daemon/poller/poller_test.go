@@ -4,6 +4,7 @@ package poller
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -996,5 +997,90 @@ func TestPoller_DecoupledPollingBlackholedScheduler(t *testing.T) {
 	}
 	if hits := healthyHits.Load(); hits < 3 {
 		t.Fatalf("expected healthy scheduler polled >=3 times in 900ms despite blackholed peer, got %d", hits)
+	}
+}
+
+func TestPoller_LargeResultBatchGzipAndByteBudget(t *testing.T) {
+	const (
+		tok         = "poller-gzip-tok"
+		totalItems  = 64
+		payloadSize = 100 << 10 // 100 KiB
+	)
+	var (
+		mu          sync.Mutex
+		batches     int
+		maxBatchLen int
+		sawGzip     bool
+		gotResults  = make(map[string]int, totalItems)
+	)
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpc.SubmitResultsRequest
+		if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
+			satelliteStatus := http.StatusBadRequest
+			if strings.Contains(err.Error(), "too large") {
+				satelliteStatus = http.StatusRequestEntityTooLarge
+			}
+			rpc.WriteJSON(w, satelliteStatus, map[string]string{"error": err.Error()})
+			return
+		}
+		mu.Lock()
+		batches++
+		if len(req.Results) > maxBatchLen {
+			maxBatchLen = len(req.Results)
+		}
+		if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+			sawGzip = true
+		}
+		for _, res := range req.Results {
+			gotResults[res.RequestID] = len(res.LongOutput)
+		}
+		mu.Unlock()
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer sched.Close()
+
+	d, err := New(Options{
+		Name:   "poller-gzip",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	hub := newSchedulerResultHub(d, context.Background(), context.Background(), resultQueueCapacity)
+
+	baseLine := strings.Repeat("metric=42 status=OK host=web-01 detail=steady_state\n", 2048)[:payloadSize]
+	for i := range totalItems {
+		res := domain.CheckResult{
+			RequestID:  fmt.Sprintf("chk-%02d", i),
+			ObjectType: domain.ObjectService,
+			HostName:   fmt.Sprintf("web-%02d", i),
+			Output:     "OK - large payload",
+			LongOutput: baseLine,
+		}
+		if !hub.enqueue(sched.URL, res) {
+			t.Fatalf("failed to enqueue result %d", i)
+		}
+	}
+	hub.closeAndWait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !sawGzip {
+		t.Fatal("expected poller SubmitResults to send Content-Encoding: gzip")
+	}
+	if batches < 4 {
+		t.Fatalf("expected 64 x 100 KiB results split into >=4 batches under 2 MiB budget, got %d (maxBatch=%d)", batches, maxBatchLen)
+	}
+	if len(gotResults) != totalItems {
+		t.Fatalf("expected %d delivered results, got %d", totalItems, len(gotResults))
+	}
+	for id, n := range gotResults {
+		if n != payloadSize {
+			t.Fatalf("result %s length mismatch: got %d want %d", id, n, payloadSize)
+		}
+	}
+	if d.Info().Stats.Errors != 0 {
+		t.Fatalf("expected 0 poller errors, got %d", d.Info().Stats.Errors)
 	}
 }

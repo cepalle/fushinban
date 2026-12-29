@@ -330,6 +330,7 @@ type ResultHubConfig[T any] struct {
 	QueueCap       int
 	MinQueueCap    int
 	BatchMaxSize   int
+	BatchMaxBytes  int
 	BatchFlushTime time.Duration
 	OneShotCap     int
 	OneShotTimeout time.Duration
@@ -343,6 +344,7 @@ type ResultHubConfig[T any] struct {
 	OneShotErrMsg  string
 	BatchErrMsg    string
 	RequestID      func(T) string
+	ItemSize       func(T) int
 	Submit         func(ctx context.Context, schedURL string, batch []T) error
 }
 
@@ -570,6 +572,7 @@ func (h *ResultHub[T]) runSchedulerFlusher(schedURL string, ch <-chan T) {
 	defer h.wg.Done()
 
 	batch := make([]T, 0, h.cfg.BatchMaxSize)
+	batchBytes := 0
 	ticker := time.NewTicker(h.cfg.BatchFlushTime)
 	defer ticker.Stop()
 
@@ -579,6 +582,7 @@ func (h *ResultHub[T]) runSchedulerFlusher(schedURL string, ch <-chan T) {
 		}
 		send := batch
 		batch = make([]T, 0, h.cfg.BatchMaxSize)
+		batchBytes = 0
 		h.SubmitBatchWithRetry(schedURL, send)
 	}
 
@@ -589,8 +593,16 @@ func (h *ResultHub[T]) runSchedulerFlusher(schedURL string, ch <-chan T) {
 				flush()
 				return
 			}
+			var sz int
+			if h.cfg.BatchMaxBytes > 0 && h.cfg.ItemSize != nil {
+				sz = h.cfg.ItemSize(item)
+				if len(batch) > 0 && batchBytes+sz > h.cfg.BatchMaxBytes {
+					flush()
+				}
+			}
 			batch = append(batch, item)
-			if len(batch) >= h.cfg.BatchMaxSize {
+			batchBytes += sz
+			if len(batch) >= h.cfg.BatchMaxSize || (h.cfg.BatchMaxBytes > 0 && batchBytes >= h.cfg.BatchMaxBytes) {
 				flush()
 			}
 		case <-ticker.C:

@@ -473,13 +473,23 @@ func (t BrokType) Known() bool {
 	return false
 }
 
+// Brok long-output sidecar encoding modes.
+const (
+	BrokLongOutputUnchanged = "unchanged"
+	BrokLongOutputZstd      = "zstd"
+)
+
 // Brok is the typed event envelope transported from Schedulers to Brokers.
 type Brok struct {
-	Seq       uint64          `json:"seq"`
-	Type      BrokType        `json:"type"`
-	Timestamp time.Time       `json:"timestamp"`
-	Source    string          `json:"source"`
-	Payload   json.RawMessage `json:"payload"`
+	Seq              uint64          `json:"seq"`
+	Type             BrokType        `json:"type"`
+	Timestamp        time.Time       `json:"timestamp"`
+	Source           string          `json:"source"`
+	Payload          json.RawMessage `json:"payload"`
+	LongOutputMode   string          `json:"long_output_mode,omitempty"`
+	LongOutputDictID int32           `json:"long_output_dict_id,omitempty"`
+	LongOutputSHA256 string          `json:"long_output_sha256,omitempty"`
+	LongOutputBlob   []byte          `json:"long_output_blob,omitempty"`
 }
 
 // InitialSyncPayload carries a full state snapshot when a Broker connects or resets.

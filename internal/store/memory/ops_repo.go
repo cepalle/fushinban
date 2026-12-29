@@ -269,14 +269,14 @@ func (s *Store) LoadRetention(_ context.Context, hostNames []string) (domain.Ret
 
 	for _, h := range s.hosts {
 		if matchHost(h.Name) {
-			snap.Hosts = append(snap.Hosts, *h.Clone())
+			snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h, false))
 		}
 	}
 	sort.Slice(snap.Hosts, func(i, j int) bool { return snap.Hosts[i].Name < snap.Hosts[j].Name })
 
 	for _, svc := range s.services {
 		if matchHost(svc.HostName) {
-			snap.Services = append(snap.Services, *svc.Clone())
+			snap.Services = append(snap.Services, s.materializeServiceLocked(svc, false))
 		}
 	}
 	sort.Slice(snap.Services, func(i, j int) bool {

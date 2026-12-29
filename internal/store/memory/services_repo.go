@@ -11,10 +11,15 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
 func (s *Store) upsertServiceLocked(svc domain.ServiceStatus, epoch, seq int64) {
+	s.upsertServiceWithPreparedLocked(svc, epoch, seq, nil)
+}
+
+func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch, seq int64, prep *preparedOutput) {
 	k := svc.Key()
 	if prev, ok := s.serviceFences[k]; ok && !allowFencedUpdate(prev, epoch, seq) {
 		return
@@ -22,14 +27,69 @@ func (s *Store) upsertServiceLocked(svc domain.ServiceStatus, epoch, seq int64) 
 	if svc.UpdatedAt.IsZero() {
 		svc.UpdatedAt = time.Now().UTC()
 	}
-	s.services[k] = *svc.Clone()
+	stored := *svc.Clone()
+	var p preparedOutput
+	if prep != nil {
+		p = *prep
+	} else {
+		p = prepareServiceOutput(stored)
+	}
+
+	if len(stored.Output) >= outputcodec.MinCompactOutputBytes {
+		c := p.outCompact
+		if !p.hasOutCompact {
+			c = outputcodec.CompactWithMin(stored.Output, stored.HostName, outputcodec.MinCompactOutputBytes)
+		}
+		s.svcOutputs[k] = c
+		stored.Output = ""
+	} else {
+		delete(s.svcOutputs, k)
+	}
+
+	if p.longUnchanged {
+		if p.longSHA256 != "" && s.svcLongHashes[k] == p.longSHA256 {
+			if _, compacted := s.svcLongOutputs[k]; compacted {
+				stored.LongOutput = ""
+			} else if existing, ok := s.services[k]; ok {
+				stored.LongOutput = existing.LongOutput
+			} else {
+				stored.LongOutput = ""
+			}
+		} else {
+			delete(s.svcLongOutputs, k)
+			delete(s.svcLongHashes, k)
+			stored.LongOutput = ""
+		}
+	} else if stored.LongOutput == "" {
+		delete(s.svcLongOutputs, k)
+		delete(s.svcLongHashes, k)
+	} else {
+		longHash := p.longSHA256
+		if longHash == "" {
+			longHash = outputcodec.SHA256Hex(stored.LongOutput)
+		}
+		s.svcLongHashes[k] = longHash
+		if len(stored.LongOutput) >= outputcodec.MinCompactBytes {
+			c := p.longCompact
+			if !p.hasLongCompact {
+				c = outputcodec.Compact(stored.LongOutput, stored.HostName)
+			}
+			s.svcLongOutputs[k] = c
+			stored.LongOutput = ""
+		} else {
+			delete(s.svcLongOutputs, k)
+		}
+	}
+
+	s.services[k] = stored
 	s.serviceFences[k] = nextFenceMark(s.serviceFences[k], epoch, seq)
 }
 
 func (s *Store) UpsertServiceStatus(_ context.Context, svc domain.ServiceStatus) error {
+	prep := prepareServiceOutput(svc)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.upsertServiceLocked(svc, 0, 0)
+	s.upsertServiceWithPreparedLocked(svc, 0, 0, &prep)
 	return nil
 }
 
@@ -38,12 +98,20 @@ func (s *Store) SyncSchedulerState(ctx context.Context, schedulerName string, ho
 }
 
 func (s *Store) SyncSchedulerStateFenced(_ context.Context, schedulerName string, epoch int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
+	hostPreps := make([]preparedOutput, len(hosts))
+	for i, h := range hosts {
+		hostPreps[i] = prepareHostOutput(h)
+	}
+	svcPreps := make([]preparedOutput, len(services))
+	for i, svc := range services {
+		svcPreps[i] = prepareServiceOutput(svc)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.syncSchedulerStateLocked(schedulerName, epoch, 0, hosts, services)
+	return s.syncSchedulerStateWithPrepsLocked(schedulerName, epoch, 0, hosts, hostPreps, services, svcPreps)
 }
 
-func (s *Store) syncSchedulerStateLocked(schedulerName string, epoch, brokSeq int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
+func (s *Store) syncSchedulerStateWithPrepsLocked(schedulerName string, epoch, brokSeq int64, hosts []domain.HostStatus, hostPreps []preparedOutput, services []domain.ServiceStatus, svcPreps []preparedOutput) error {
 	if schedulerName != "" && epoch > 0 {
 		var maxEpoch int64
 		if cur, ok := s.brokCursors[schedulerName]; ok && cur.SchedulerEpoch > maxEpoch {
@@ -65,28 +133,42 @@ func (s *Store) syncSchedulerStateLocked(schedulerName string, epoch, brokSeq in
 	}
 
 	keepH := make(map[string]bool, len(hosts))
-	for _, h := range hosts {
+	for i, h := range hosts {
 		h.SchedulerName = schedulerName
 		keepH[h.Name] = true
-		s.upsertHostLocked(h, epoch, brokSeq)
+		var prep *preparedOutput
+		if i < len(hostPreps) {
+			prep = &hostPreps[i]
+		}
+		s.upsertHostWithPreparedLocked(h, epoch, brokSeq, prep)
 	}
 	keepS := make(map[domain.ServiceKey]bool, len(services))
-	for _, svc := range services {
+	for i, svc := range services {
 		svc.SchedulerName = schedulerName
 		keepS[svc.Key()] = true
-		s.upsertServiceLocked(svc, epoch, brokSeq)
+		var prep *preparedOutput
+		if i < len(svcPreps) {
+			prep = &svcPreps[i]
+		}
+		s.upsertServiceWithPreparedLocked(svc, epoch, brokSeq, prep)
 	}
 	if schedulerName != "" {
 		for k, h := range s.hosts {
 			if h.SchedulerName == schedulerName && !keepH[k] && s.hostFences[k].epoch <= epoch {
 				delete(s.hosts, k)
 				delete(s.hostFences, k)
+				delete(s.hostLongOutputs, k)
+				delete(s.hostLongHashes, k)
+				delete(s.hostOutputs, k)
 			}
 		}
 		for k, svc := range s.services {
 			if svc.SchedulerName == schedulerName && !keepS[k] && s.serviceFences[k].epoch <= epoch {
 				delete(s.services, k)
 				delete(s.serviceFences, k)
+				delete(s.svcLongOutputs, k)
+				delete(s.svcLongHashes, k)
+				delete(s.svcOutputs, k)
 			}
 		}
 		if epoch > 0 {
@@ -214,10 +296,19 @@ func (s *Store) filterServicesLocked(f store.ServiceFilter) []domain.ServiceStat
 		if f.Unhandled && (!svc.IsProblem || !svc.State.IsProblem() || svc.Acknowledged || svc.InDowntime) {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(svc.HostName+" "+svc.Description+" "+svc.Output), q) {
+		k := svc.Key()
+		output := s.materializeServiceOutputLocked(k, svc.Output)
+		if q != "" && !strings.Contains(strings.ToLower(svc.HostName+" "+svc.Description+" "+output), q) {
 			continue
 		}
-		out = append(out, *svc.Clone())
+		cp := *svc.Clone()
+		cp.Output = output
+		if f.OmitLongOutput {
+			cp.LongOutput = ""
+		} else if c, ok := s.svcLongOutputs[k]; ok {
+			cp.LongOutput = c.String()
+		}
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		switch sortKey {
@@ -325,7 +416,8 @@ func (s *Store) GetService(_ context.Context, hostName, desc string) (*domain.Se
 	if !ok {
 		return nil, store.ErrNotFound
 	}
-	return svc.Clone(), nil
+	cp := s.materializeServiceLocked(svc, false)
+	return &cp, nil
 }
 
 func (s *Store) listRootProblemsLocked(limit int) []store.ProblemSummary {
@@ -343,7 +435,7 @@ func (s *Store) listRootProblemsLocked(limit int) []store.ProblemSummary {
 		}
 		out = append(out, store.ProblemSummary{
 			ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
-			StateType: h.StateType, Output: h.Output, BusinessImpact: h.BusinessImpact,
+			StateType: h.StateType, Output: s.materializeHostOutputLocked(h.Name, h.Output), BusinessImpact: h.BusinessImpact,
 			EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
 			InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: impacts,
 			ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
@@ -359,7 +451,7 @@ func (s *Store) listRootProblemsLocked(limit int) []store.ProblemSummary {
 		}
 		out = append(out, store.ProblemSummary{
 			ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
-			State: svc.State.String(), StateType: svc.StateType, Output: svc.Output,
+			State: svc.State.String(), StateType: svc.StateType, Output: s.materializeServiceOutputLocked(svc.Key(), svc.Output),
 			BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
 			Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
 			Impacts: impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,

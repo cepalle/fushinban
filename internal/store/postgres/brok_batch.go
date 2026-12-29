@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
@@ -32,13 +33,13 @@ func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
 			return err
 		}
 		defer func() { _ = tx.Rollback(ctx) }()
-		target := &txBrokTarget{tx: tx, epoch: 0, brokSource: b.Source, brokSeq: int64(b.Seq), brokTime: b.Timestamp}
+		target := &txBrokTarget{store: s, tx: tx, epoch: 0, brokSource: b.Source, brokSeq: int64(b.Seq), brokTime: b.Timestamp}
 		if err := store.ApplyBrokTo(ctx, target, b); err != nil {
 			return err
 		}
 		return tx.Commit(ctx)
 	}
-	if b.Source != "" && b.Seq > 0 {
+	if (b.Source != "" && b.Seq > 0) || b.LongOutputMode != "" {
 		return s.ApplyBroksBatch(ctx, []domain.Brok{b})
 	}
 	return store.ApplyBrokTo(ctx, s, b)
@@ -52,14 +53,14 @@ func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayloa
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if err := applyInitialSyncTx(ctx, tx, p, 0, 0); err != nil {
+	if err := applyInitialSyncTx(ctx, tx, s, p, 0, 0); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-func applyInitialSyncTx(ctx context.Context, tx pgx.Tx, p domain.InitialSyncPayload, epoch, brokSeq int64) error {
-	if err := syncSchedulerStateTx(ctx, tx, p.SchedulerName, epoch, brokSeq, p.Hosts, p.Services); err != nil {
+func applyInitialSyncTx(ctx context.Context, tx pgx.Tx, codecStore *Store, p domain.InitialSyncPayload, epoch, brokSeq int64) error {
+	if err := syncSchedulerStateTx(ctx, tx, codecStore, p.SchedulerName, epoch, brokSeq, p.Hosts, p.Services); err != nil {
 		return err
 	}
 	for _, d := range p.Downtimes {
@@ -113,11 +114,25 @@ func (s *Store) ApplyBroksBatchFenced(ctx context.Context, schedulerName string,
 type fencedHost struct {
 	status domain.HostStatus
 	seq    int64
+	pre    *preEncodedLongOutput
 }
 
 type fencedService struct {
 	status domain.ServiceStatus
 	seq    int64
+	pre    *preEncodedLongOutput
+}
+
+func brokPreEncoded(b domain.Brok) *preEncodedLongOutput {
+	if b.LongOutputMode == "" {
+		return nil
+	}
+	return &preEncodedLongOutput{
+		mode:   b.LongOutputMode,
+		dictID: b.LongOutputDictID,
+		sha256: b.LongOutputSHA256,
+		blob:   b.LongOutputBlob,
+	}
 }
 
 type idempPerfPoint struct {
@@ -165,6 +180,7 @@ type zeroPerfSample struct {
 }
 
 type brokBatchState struct {
+	store         *Store
 	tx            pgx.Tx
 	schedulerName string
 	epoch         int64
@@ -184,10 +200,10 @@ func (st *brokBatchState) getFallbackNow() time.Time {
 }
 
 func (st *brokBatchState) flushSegment(ctx context.Context) error {
-	if err := flushBrokHostsTx(ctx, st.tx, st.hosts, st.epoch); err != nil {
+	if err := flushBrokHostsTx(ctx, st.tx, st.store, st.hosts, st.epoch); err != nil {
 		return err
 	}
-	if err := flushBrokServicesTx(ctx, st.tx, st.svcs, st.epoch); err != nil {
+	if err := flushBrokServicesTx(ctx, st.tx, st.store, st.svcs, st.epoch); err != nil {
 		return err
 	}
 	clear(st.hosts)
@@ -200,7 +216,7 @@ func (st *brokBatchState) flushSegment(ctx context.Context) error {
 		st.perfRows = st.perfRows[:0]
 	}
 
-	if err := applyOtherBroksTx(ctx, st.tx, st.schedulerName, st.epoch, st.other); err != nil {
+	if err := applyOtherBroksTx(ctx, st.tx, st.store, st.schedulerName, st.epoch, st.other); err != nil {
 		return err
 	}
 	st.other = st.other[:0]
@@ -219,11 +235,11 @@ func (st *brokBatchState) processBrok(ctx context.Context, b domain.Brok) error 
 		if err := st.flushSegment(ctx); err != nil {
 			return err
 		}
-		return applyInitialSyncBrokTx(ctx, st.tx, b, st.schedulerName, st.epoch, seq)
+		return applyInitialSyncBrokTx(ctx, st.tx, st.store, b, st.schedulerName, st.epoch, seq)
 	case domain.BrokHostStatus:
-		return st.recordHostBrok(b.Payload, seq)
+		return st.recordHostBrok(b, seq)
 	case domain.BrokServiceStatus:
-		return st.recordServiceBrok(b.Payload, seq)
+		return st.recordServiceBrok(b, seq)
 	case domain.BrokPerfdata:
 		return st.recordPerfdataBrok(b, src, seq)
 	default:
@@ -232,25 +248,43 @@ func (st *brokBatchState) processBrok(ctx context.Context, b domain.Brok) error 
 	}
 }
 
-func (st *brokBatchState) recordHostBrok(payload json.RawMessage, seq int64) error {
+func (st *brokBatchState) recordHostBrok(b domain.Brok, seq int64) error {
 	var h domain.HostStatus
-	if err := json.Unmarshal(payload, &h); err != nil {
+	if err := json.Unmarshal(b.Payload, &h); err != nil {
 		return err
 	}
+	pre := brokPreEncoded(b)
 	if prev, exists := st.hosts[h.Name]; !exists || seq >= prev.seq {
-		st.hosts[h.Name] = fencedHost{status: h, seq: seq}
+		if exists && pre != nil && pre.mode == domain.BrokLongOutputUnchanged && pre.sha256 != "" {
+			if prev.pre == nil && prev.status.LongOutput != "" && outputcodec.SHA256Hex(prev.status.LongOutput) == pre.sha256 {
+				h.LongOutput = prev.status.LongOutput
+				pre = nil
+			} else if prev.pre != nil && prev.pre.mode == domain.BrokLongOutputZstd && len(prev.pre.blob) > 0 && prev.pre.sha256 == pre.sha256 {
+				pre = prev.pre
+			}
+		}
+		st.hosts[h.Name] = fencedHost{status: h, seq: seq, pre: pre}
 	}
 	return nil
 }
 
-func (st *brokBatchState) recordServiceBrok(payload json.RawMessage, seq int64) error {
+func (st *brokBatchState) recordServiceBrok(b domain.Brok, seq int64) error {
 	var svc domain.ServiceStatus
-	if err := json.Unmarshal(payload, &svc); err != nil {
+	if err := json.Unmarshal(b.Payload, &svc); err != nil {
 		return err
 	}
+	pre := brokPreEncoded(b)
 	k := svc.Key()
 	if prev, exists := st.svcs[k]; !exists || seq >= prev.seq {
-		st.svcs[k] = fencedService{status: svc, seq: seq}
+		if exists && pre != nil && pre.mode == domain.BrokLongOutputUnchanged && pre.sha256 != "" {
+			if prev.pre == nil && prev.status.LongOutput != "" && outputcodec.SHA256Hex(prev.status.LongOutput) == pre.sha256 {
+				svc.LongOutput = prev.status.LongOutput
+				pre = nil
+			} else if prev.pre != nil && prev.pre.mode == domain.BrokLongOutputZstd && len(prev.pre.blob) > 0 && prev.pre.sha256 == pre.sha256 {
+				pre = prev.pre
+			}
+		}
+		st.svcs[k] = fencedService{status: svc, seq: seq, pre: pre}
 	}
 	return nil
 }
@@ -297,7 +331,7 @@ func (st *brokBatchState) recordPerfdataBrok(b domain.Brok, src string, seq int6
 	return nil
 }
 
-func applyInitialSyncBrokTx(ctx context.Context, tx pgx.Tx, b domain.Brok, schedulerName string, epoch, seq int64) error {
+func applyInitialSyncBrokTx(ctx context.Context, tx pgx.Tx, codecStore *Store, b domain.Brok, schedulerName string, epoch, seq int64) error {
 	var p domain.InitialSyncPayload
 	if err := json.Unmarshal(b.Payload, &p); err != nil {
 		return err
@@ -305,7 +339,7 @@ func applyInitialSyncBrokTx(ctx context.Context, tx pgx.Tx, b domain.Brok, sched
 	if p.SchedulerName == "" {
 		p.SchedulerName = schedulerName
 	}
-	return applyInitialSyncTx(ctx, tx, p, epoch, seq)
+	return applyInitialSyncTx(ctx, tx, codecStore, p, epoch, seq)
 }
 
 func checkBrokCursorTx(ctx context.Context, tx pgx.Tx, schedulerName string, epoch, lastSeq int64) error {
@@ -351,7 +385,7 @@ func advanceBrokCursorTx(ctx context.Context, tx pgx.Tx, schedulerName string, e
 	return nil
 }
 
-func flushBrokHostsTx(ctx context.Context, tx pgx.Tx, hosts map[string]fencedHost, epoch int64) error {
+func flushBrokHostsTx(ctx context.Context, tx pgx.Tx, codecStore *Store, hosts map[string]fencedHost, epoch int64) error {
 	if len(hosts) == 0 {
 		return nil
 	}
@@ -366,7 +400,7 @@ func flushBrokHostsTx(ctx context.Context, tx pgx.Tx, hosts map[string]fencedHos
 		batch := &pgx.Batch{}
 		for i := start; i < end; i++ {
 			fh := hosts[hNames[i]]
-			batch.Queue(hostHotUpsertReturningSQL, hostHotArgs(fh.status, epoch, fh.seq)...)
+			batch.Queue(hostHotUpsertReturningSQL, hostHotArgs(ctx, codecStore, fh.status, epoch, fh.seq, fh.pre)...)
 		}
 		br := tx.SendBatch(ctx, batch)
 		var newMetaIdx []int
@@ -407,7 +441,7 @@ func flushBrokHostsTx(ctx context.Context, tx pgx.Tx, hosts map[string]fencedHos
 	return nil
 }
 
-func flushBrokServicesTx(ctx context.Context, tx pgx.Tx, svcs map[domain.ServiceKey]fencedService, epoch int64) error {
+func flushBrokServicesTx(ctx context.Context, tx pgx.Tx, codecStore *Store, svcs map[domain.ServiceKey]fencedService, epoch int64) error {
 	if len(svcs) == 0 {
 		return nil
 	}
@@ -427,7 +461,7 @@ func flushBrokServicesTx(ctx context.Context, tx pgx.Tx, svcs map[domain.Service
 		batch := &pgx.Batch{}
 		for i := start; i < end; i++ {
 			fs := svcs[sKeys[i]]
-			batch.Queue(serviceHotUpsertReturningSQL, serviceHotArgs(fs.status, epoch, fs.seq)...)
+			batch.Queue(serviceHotUpsertReturningSQL, serviceHotArgs(ctx, codecStore, fs.status, epoch, fs.seq, fs.pre)...)
 		}
 		br := tx.SendBatch(ctx, batch)
 		var newMetaIdx []int
@@ -468,13 +502,14 @@ func flushBrokServicesTx(ctx context.Context, tx pgx.Tx, svcs map[domain.Service
 	return nil
 }
 
-func applyOtherBroksTx(ctx context.Context, tx pgx.Tx, schedulerName string, epoch int64, other []domain.Brok) error {
+func applyOtherBroksTx(ctx context.Context, tx pgx.Tx, codecStore *Store, schedulerName string, epoch int64, other []domain.Brok) error {
 	for _, b := range other {
 		src := b.Source
 		if src == "" {
 			src = schedulerName
 		}
 		target := &txBrokTarget{
+			store:      codecStore,
 			tx:         tx,
 			epoch:      epoch,
 			brokSource: src,
@@ -507,6 +542,7 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 	}
 
 	st := &brokBatchState{
+		store:         s,
 		tx:            tx,
 		schedulerName: schedulerName,
 		epoch:         epoch,
@@ -636,6 +672,7 @@ func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint
 
 // txBrokTarget implements store.BrokTarget and store.InitialSyncApplier scoped to an active pgx.Tx.
 type txBrokTarget struct {
+	store      *Store
 	tx         pgx.Tx
 	epoch      int64
 	brokSource string
@@ -652,12 +689,12 @@ func (t *txBrokTarget) idempSource() *string {
 }
 
 func (t *txBrokTarget) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayload) error {
-	return applyInitialSyncTx(ctx, t.tx, p, t.epoch, t.brokSeq)
+	return applyInitialSyncTx(ctx, t.tx, t.store, p, t.epoch, t.brokSeq)
 }
 
 func (t *txBrokTarget) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {
 	var inserted bool
-	err := t.tx.QueryRow(ctx, hostHotUpsertReturningSQL, hostHotArgs(h, t.epoch, t.brokSeq)...).Scan(&inserted)
+	err := t.tx.QueryRow(ctx, hostHotUpsertReturningSQL, hostHotArgs(ctx, t.store, h, t.epoch, t.brokSeq, nil)...).Scan(&inserted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -674,7 +711,7 @@ func (t *txBrokTarget) UpsertHostStatus(ctx context.Context, h domain.HostStatus
 
 func (t *txBrokTarget) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatus) error {
 	var inserted bool
-	err := t.tx.QueryRow(ctx, serviceHotUpsertReturningSQL, serviceHotArgs(svc, t.epoch, t.brokSeq)...).Scan(&inserted)
+	err := t.tx.QueryRow(ctx, serviceHotUpsertReturningSQL, serviceHotArgs(ctx, t.store, svc, t.epoch, t.brokSeq, nil)...).Scan(&inserted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -690,7 +727,7 @@ func (t *txBrokTarget) UpsertServiceStatus(ctx context.Context, svc domain.Servi
 }
 
 func (t *txBrokTarget) SyncSchedulerState(ctx context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
-	return syncSchedulerStateTx(ctx, t.tx, schedulerName, t.epoch, t.brokSeq, hosts, services)
+	return syncSchedulerStateTx(ctx, t.tx, t.store, schedulerName, t.epoch, t.brokSeq, hosts, services)
 }
 
 func (t *txBrokTarget) AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error {

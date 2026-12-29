@@ -104,10 +104,11 @@ func New(opts Options) (*Daemon, error) {
 
 	// Fail closed when TLS is configured but cannot be initialized.
 	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
-		Token:   opts.Token,
-		Timeout: 10 * time.Second,
-		TLS:     opts.TLS,
-		Role:    string(domain.RolePoller),
+		Token:        opts.Token,
+		Timeout:      10 * time.Second,
+		TLS:          opts.TLS,
+		Role:         string(domain.RolePoller),
+		GzipRequests: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("poller rpc tls client: %w", err)
@@ -161,6 +162,7 @@ func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 		QueueCap:       queueCap,
 		MinQueueCap:    resultQueueCapacity,
 		BatchMaxSize:   resultBatchMaxSize,
+		BatchMaxBytes:  2 << 20, // 2 MiB budget keeps batches under the 4 MiB server limit
 		BatchFlushTime: resultBatchFlushTime,
 		Logger:         d.logger,
 		Errors:         &d.errors,
@@ -171,6 +173,9 @@ func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 		OneShotErrMsg:  "one-shot check result submit to pruned scheduler failed",
 		BatchErrMsg:    "submit check result batch failed",
 		RequestID:      func(res domain.CheckResult) string { return res.RequestID },
+		ItemSize: func(res domain.CheckResult) int {
+			return 256 + len(res.Output) + len(res.LongOutput) + len(res.PerfdataRaw) + len(res.Perfdata)*96
+		},
 		Submit: func(ctx context.Context, schedURL string, batch []domain.CheckResult) error {
 			le, se := d.epochsForSchedulerURL(schedURL)
 			return d.client.SubmitResults(ctx, schedURL, rpc.SubmitResultsRequest{

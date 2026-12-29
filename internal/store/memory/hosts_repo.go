@@ -11,24 +11,84 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
 func (s *Store) upsertHostLocked(h domain.HostStatus, epoch, seq int64) {
+	s.upsertHostWithPreparedLocked(h, epoch, seq, nil)
+}
+
+func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int64, prep *preparedOutput) {
 	if prev, ok := s.hostFences[h.Name]; ok && !allowFencedUpdate(prev, epoch, seq) {
 		return
 	}
 	if h.UpdatedAt.IsZero() {
 		h.UpdatedAt = time.Now().UTC()
 	}
-	s.hosts[h.Name] = *h.Clone()
-	s.hostFences[h.Name] = nextFenceMark(s.hostFences[h.Name], epoch, seq)
+	stored := *h.Clone()
+	var p preparedOutput
+	if prep != nil {
+		p = *prep
+	} else {
+		p = prepareHostOutput(stored)
+	}
+
+	if len(stored.Output) >= outputcodec.MinCompactOutputBytes {
+		c := p.outCompact
+		if !p.hasOutCompact {
+			c = outputcodec.CompactWithMin(stored.Output, stored.Name, outputcodec.MinCompactOutputBytes)
+		}
+		s.hostOutputs[stored.Name] = c
+		stored.Output = ""
+	} else {
+		delete(s.hostOutputs, stored.Name)
+	}
+
+	if p.longUnchanged {
+		if p.longSHA256 != "" && s.hostLongHashes[stored.Name] == p.longSHA256 {
+			if _, compacted := s.hostLongOutputs[stored.Name]; compacted {
+				stored.LongOutput = ""
+			} else if existing, ok := s.hosts[stored.Name]; ok {
+				stored.LongOutput = existing.LongOutput
+			} else {
+				stored.LongOutput = ""
+			}
+		} else {
+			delete(s.hostLongOutputs, stored.Name)
+			delete(s.hostLongHashes, stored.Name)
+			stored.LongOutput = ""
+		}
+	} else if stored.LongOutput == "" {
+		delete(s.hostLongOutputs, stored.Name)
+		delete(s.hostLongHashes, stored.Name)
+	} else {
+		longHash := p.longSHA256
+		if longHash == "" {
+			longHash = outputcodec.SHA256Hex(stored.LongOutput)
+		}
+		s.hostLongHashes[stored.Name] = longHash
+		if len(stored.LongOutput) >= outputcodec.MinCompactBytes {
+			c := p.longCompact
+			if !p.hasLongCompact {
+				c = outputcodec.Compact(stored.LongOutput, stored.Name)
+			}
+			s.hostLongOutputs[stored.Name] = c
+			stored.LongOutput = ""
+		} else {
+			delete(s.hostLongOutputs, stored.Name)
+		}
+	}
+
+	s.hosts[stored.Name] = stored
+	s.hostFences[stored.Name] = nextFenceMark(s.hostFences[stored.Name], epoch, seq)
 }
 
 func (s *Store) UpsertHostStatus(_ context.Context, h domain.HostStatus) error {
+	prep := prepareHostOutput(h)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.upsertHostLocked(h, 0, 0)
+	s.upsertHostWithPreparedLocked(h, 0, 0, &prep)
 	return nil
 }
 
@@ -127,10 +187,18 @@ func (s *Store) filterHostsLocked(f store.HostFilter) []domain.HostStatus {
 		if f.Unhandled && (!h.IsProblem || !h.State.IsProblem() || h.Acknowledged || h.InDowntime) {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(h.Name+" "+h.Alias+" "+h.Address+" "+h.Output), q) {
+		output := s.materializeHostOutputLocked(h.Name, h.Output)
+		if q != "" && !strings.Contains(strings.ToLower(h.Name+" "+h.Alias+" "+h.Address+" "+output), q) {
 			continue
 		}
-		out = append(out, *h.Clone())
+		cp := *h.Clone()
+		cp.Output = output
+		if f.OmitLongOutput {
+			cp.LongOutput = ""
+		} else if c, ok := s.hostLongOutputs[h.Name]; ok {
+			cp.LongOutput = c.String()
+		}
+		out = append(out, cp)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		switch sortKey {
@@ -235,7 +303,8 @@ func (s *Store) GetHost(_ context.Context, name string) (*domain.HostStatus, err
 	if !ok {
 		return nil, store.ErrNotFound
 	}
-	return h.Clone(), nil
+	cp := s.materializeHostLocked(h, false)
+	return &cp, nil
 }
 
 func parseSubgraphRef(ref string) (hostName, svcDesc string, isSvc bool) {
@@ -276,7 +345,7 @@ func (s *Store) listTopImpactSubgraphLocked(maxNodes int) []domain.HostStatus {
 	var flagged []domain.HostStatus
 	for _, h := range s.hosts {
 		if h.IsProblem || h.IsImpact {
-			flagged = append(flagged, *h.Clone())
+			flagged = append(flagged, s.materializeHostLocked(h, false))
 		}
 	}
 	sortSubgraphHosts(flagged)
@@ -293,7 +362,7 @@ func (s *Store) listTopImpactSubgraphLocked(maxNodes int) []domain.HostStatus {
 	}
 	all := make([]domain.HostStatus, 0, len(s.hosts))
 	for _, h := range s.hosts {
-		all = append(all, *h.Clone())
+		all = append(all, s.materializeHostLocked(h, false))
 	}
 	sortSubgraphHosts(all)
 	if len(all) > maxNodes {
@@ -311,7 +380,7 @@ func (s *Store) listTopImpactServicesLocked(maxNodes int) []domain.ServiceStatus
 	var flagged []domain.ServiceStatus
 	for _, svc := range s.services {
 		if svc.IsProblem || svc.IsImpact || svc.BPRule != "" {
-			flagged = append(flagged, *svc.Clone())
+			flagged = append(flagged, s.materializeServiceLocked(svc, false))
 		}
 	}
 	sortSubgraphServices(flagged)
@@ -328,7 +397,7 @@ func (s *Store) listTopImpactServicesLocked(maxNodes int) []domain.ServiceStatus
 	}
 	all := make([]domain.ServiceStatus, 0, len(s.services))
 	for _, svc := range s.services {
-		all = append(all, *svc.Clone())
+		all = append(all, s.materializeServiceLocked(svc, false))
 	}
 	sortSubgraphServices(all)
 	if len(all) > remaining {
@@ -414,7 +483,7 @@ func (s *Store) listRootedImpactSubgraphLocked(root string, maxNodes int) ([]dom
 				if !ok {
 					continue
 				}
-				hosts = append(hosts, *h.Clone())
+				hosts = append(hosts, s.materializeHostLocked(h, false))
 				loadedNames = append(loadedNames, name)
 				for _, imp := range h.Impacts {
 					enqueueRef(imp)
@@ -461,7 +530,7 @@ func (s *Store) listRootedImpactSubgraphLocked(root string, maxNodes int) ([]dom
 				if !ok {
 					continue
 				}
-				svcs = append(svcs, *svc.Clone())
+				svcs = append(svcs, s.materializeServiceLocked(svc, false))
 				for _, imp := range svc.Impacts {
 					enqueueRef(imp)
 				}

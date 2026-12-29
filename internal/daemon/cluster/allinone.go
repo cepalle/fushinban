@@ -24,6 +24,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -236,6 +237,10 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if outbox == nil {
 		outbox, _ = opts.Store.(store.NotificationOutboxStore)
 	}
+	var sharedCodec *outputcodec.Codec
+	if provider, ok := opts.Store.(store.OutputCodecProvider); ok {
+		sharedCodec = provider.OutputCodec()
+	}
 
 	sched, err := scheduler.New(scheduler.Options{
 		Name:                 "scheduler-1",
@@ -249,6 +254,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		SuppressImpactAlerts: opts.SuppressImpactAlerts,
 		Outbox:               outbox,
 		StateDir:             opts.StateDir,
+		OutputCodec:          sharedCodec,
 		Logger:               opts.Logger,
 	})
 	if err != nil {

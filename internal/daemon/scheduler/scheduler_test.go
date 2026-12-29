@@ -4,7 +4,10 @@ package scheduler
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,6 +19,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
@@ -1658,3 +1662,306 @@ func TestScheduler_NewNagiosExternalCommands(t *testing.T) {
 		t.Fatalf("expected 2 BrokCommentDelete broks emitted, got %d", delCount)
 	}
 }
+
+func makeRepeatingLongOutput(host string, seq int) string {
+	var b strings.Builder
+	for i := range 120 {
+		fmt.Fprintf(&b, "[2026-12-29 14:%02d:%02d] host=%s component=worker-%02d metric_bytes=123456789 status=HEALTHY steady_state_diagnostic_message_repeat\n",
+			seq%60, i%60, host, i%12)
+	}
+	return b.String()
+}
+
+func TestScheduler_OutputMutualizationAndMacros(t *testing.T) {
+	base := time.Date(2026, 12, 29, 14, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(base)
+	codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+	if err != nil {
+		t.Fatalf("NewCodec: %v", err)
+	}
+	defer codec.Close()
+
+	s, err := New(Options{
+		Name:        "sched-mut",
+		Realm:       "All",
+		Clock:       clk,
+		OutputCodec: codec,
+	})
+	if err != nil {
+		t.Fatalf("New scheduler: %v", err)
+	}
+
+	const hostCount = 32
+	hosts := make([]domain.Host, 0, hostCount)
+	svcs := make([]domain.Service, 0, hostCount)
+	for i := range hostCount {
+		name := fmt.Sprintf("web-%02d", i)
+		hosts = append(hosts, domain.Host{
+			Name: name, Alias: name, Address: fmt.Sprintf("10.0.0.%d", i+1),
+			CheckCommand: "chk_app", CheckInterval: time.Minute, MaxCheckAttempts: 1,
+			ActiveChecksEnabled: true, NotificationsEnabled: true,
+			NotificationOptions: []string{"d", "u", "r"},
+			Contacts:            []string{"ops"},
+			Realm:               "All",
+		})
+		svcs = append(svcs, domain.Service{
+			HostName: name, Description: "APP",
+			CheckCommand: "chk_app", CheckInterval: time.Minute, MaxCheckAttempts: 1,
+			ActiveChecksEnabled: true, NotificationsEnabled: true,
+			NotificationOptions: []string{"w", "c", "u", "r"},
+			Contacts:            []string{"ops"},
+			Realm:               "All",
+		})
+	}
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash: "mut-1",
+		Active:     true,
+		Slice: &domain.RealmConfigSlice{
+			Realm: "All",
+			Hosts: hosts, Services: svcs,
+			Commands: []domain.Command{
+				{Name: "chk_app", CommandLine: "builtin://check_dummy 0 OK"},
+				{Name: "notify_host", CommandLine: "builtin://notify_log $HOSTOUTPUT$|$LONGHOSTOUTPUT$"},
+				{Name: "notify_svc", CommandLine: "builtin://notify_log $SERVICEOUTPUT$|$LONGSERVICEOUTPUT$"},
+			},
+			Contacts: []domain.Contact{{
+				Name: "ops", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true,
+				HostNotificationCommands:    []string{"notify_host"},
+				ServiceNotificationCommands: []string{"notify_svc"},
+			}},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	// 1. CompactText RAM sharing across 32 hosts + 32 services.
+	rawTotal := 0
+	var results []domain.CheckResult
+	hostLong0 := ""
+	svcLong0 := ""
+	shortOut := strings.Repeat("SHORT_OUT_REPEAT host=common status=CRITICAL detail=threshold_exceeded; ", 20)
+	for i := range hostCount {
+		name := fmt.Sprintf("web-%02d", i)
+		hl := makeRepeatingLongOutput(name, 1)
+		sl := makeRepeatingLongOutput(name, 2)
+		if i == 0 {
+			hostLong0 = hl
+			svcLong0 = sl
+		}
+		rawTotal += len(shortOut) + len(hl) + len(shortOut) + len(sl)
+		results = append(results,
+			domain.CheckResult{
+				ObjectType: domain.ObjectHost, HostName: name, ExitCode: 1,
+				Output: shortOut, LongOutput: hl, Passive: true, CheckTime: clk.Now(),
+			},
+			domain.CheckResult{
+				ObjectType: domain.ObjectService, HostName: name, ServiceDesc: "APP", ExitCode: 2,
+				Output: shortOut, LongOutput: sl, Passive: true, CheckTime: clk.Now(),
+			},
+		)
+	}
+	cursor := s.FetchBroks(0, 1).LastSeq
+	s.SubmitResults(results)
+
+	privateBytes := s.CompactedOutputPrivateBytes()
+	if privateBytes*2 >= rawTotal {
+		t.Fatalf("expected CompactText private bytes (%d) to be <50%% of raw total (%d)", privateBytes, rawTotal)
+	}
+
+	// First check emits BrokLongOutputZstd with empty Payload LongOutput.
+	batch1 := s.FetchBroks(cursor, 500)
+	cursor = batch1.LastSeq
+	var sawHostZstd, sawSvcZstd bool
+	for _, b := range batch1.Broks {
+		switch b.Type {
+		case domain.BrokHostStatus:
+			var hs domain.HostStatus
+			if err := json.Unmarshal(b.Payload, &hs); err != nil {
+				t.Fatal(err)
+			}
+			if hs.Name == "web-00" {
+				if b.LongOutputMode != domain.BrokLongOutputZstd || len(b.LongOutputBlob) == 0 || hs.LongOutput != "" {
+					t.Fatalf("expected host web-00 zstd sidecar, got mode=%q blob=%d inline=%d", b.LongOutputMode, len(b.LongOutputBlob), len(hs.LongOutput))
+				}
+				decoded, err := codec.Decode(context.Background(), b.LongOutputDictID, b.LongOutputBlob)
+				if err != nil || decoded != hostLong0 {
+					t.Fatalf("host zstd decode mismatch: err=%v len=%d want=%d", err, len(decoded), len(hostLong0))
+				}
+				sawHostZstd = true
+			}
+		case domain.BrokServiceStatus:
+			var ss domain.ServiceStatus
+			if err := json.Unmarshal(b.Payload, &ss); err != nil {
+				t.Fatal(err)
+			}
+			if ss.HostName == "web-00" && ss.Description == "APP" {
+				if b.LongOutputMode != domain.BrokLongOutputZstd || len(b.LongOutputBlob) == 0 || ss.LongOutput != "" {
+					t.Fatalf("expected svc web-00/APP zstd sidecar, got mode=%q blob=%d inline=%d", b.LongOutputMode, len(b.LongOutputBlob), len(ss.LongOutput))
+				}
+				decoded, err := codec.Decode(context.Background(), b.LongOutputDictID, b.LongOutputBlob)
+				if err != nil || decoded != svcLong0 {
+					t.Fatalf("svc zstd decode mismatch: err=%v len=%d want=%d", err, len(decoded), len(svcLong0))
+				}
+				sawSvcZstd = true
+			}
+		}
+	}
+	if !sawHostZstd || !sawSvcZstd {
+		t.Fatalf("missing initial zstd broks: host=%v svc=%v", sawHostZstd, sawSvcZstd)
+	}
+
+	// 2. Macro resolution returns exact materialized Output and LongOutput.
+	s.mu.Lock()
+	hLine, _, hFound := s.resolveCommandLocked("notify_host", ptrHost(s.hostCfg["web-00"]), s.hosts["web-00"], nil, nil, "ops", "PROBLEM", "", "", clk.Now())
+	sLine, _, sFound := s.resolveCommandLocked("notify_svc", ptrHost(s.hostCfg["web-00"]), s.hosts["web-00"], ptrSvc(s.svcCfg[domain.ServiceKey{HostName: "web-00", Description: "APP"}]), s.svcs[domain.ServiceKey{HostName: "web-00", Description: "APP"}], "ops", "PROBLEM", "", "", clk.Now())
+	s.mu.Unlock()
+	if !hFound || hLine != "builtin://notify_log "+shortOut+"|"+hostLong0 {
+		t.Fatalf("host macro mismatch: found=%v gotLen=%d wantLen=%d", hFound, len(hLine), len("builtin://notify_log "+shortOut+"|"+hostLong0))
+	}
+	if !sFound || sLine != "builtin://notify_log "+shortOut+"|"+svcLong0 {
+		t.Fatalf("svc macro mismatch: found=%v gotLen=%d wantLen=%d", sFound, len(sLine), len("builtin://notify_log "+shortOut+"|"+svcLong0))
+	}
+
+	// 3. BrokInitialSync materializes exact Output and LongOutput.
+	initBatch := s.FetchBroks(0, 10)
+	if len(initBatch.Broks) != 1 || initBatch.Broks[0].Type != domain.BrokInitialSync {
+		t.Fatalf("expected single BrokInitialSync, got %d", len(initBatch.Broks))
+	}
+	var initPayload domain.InitialSyncPayload
+	if err := json.Unmarshal(initBatch.Broks[0].Payload, &initPayload); err != nil {
+		t.Fatal(err)
+	}
+	var foundInitHost, foundInitSvc bool
+	for _, h := range initPayload.Hosts {
+		if h.Name == "web-00" {
+			foundInitHost = true
+			if h.Output != shortOut || h.LongOutput != hostLong0 {
+				t.Fatalf("InitialSync host web-00 mismatch: out=%d long=%d", len(h.Output), len(h.LongOutput))
+			}
+		}
+	}
+	for _, sv := range initPayload.Services {
+		if sv.HostName == "web-00" && sv.Description == "APP" {
+			foundInitSvc = true
+			if sv.Output != shortOut || sv.LongOutput != svcLong0 {
+				t.Fatalf("InitialSync svc web-00/APP mismatch: out=%d long=%d", len(sv.Output), len(sv.LongOutput))
+			}
+		}
+	}
+	if !foundInitHost || !foundInitSvc {
+		t.Fatalf("missing web-00 in InitialSync: host=%v svc=%v", foundInitHost, foundInitSvc)
+	}
+
+	// 4. Identical second check emits BrokLongOutputUnchanged.
+	s.SubmitResults([]domain.CheckResult{
+		{ObjectType: domain.ObjectHost, HostName: "web-00", ExitCode: 1, Output: shortOut, LongOutput: hostLong0, Passive: true, CheckTime: clk.Now().Add(time.Second)},
+		{ObjectType: domain.ObjectService, HostName: "web-00", ServiceDesc: "APP", ExitCode: 2, Output: shortOut, LongOutput: svcLong0, Passive: true, CheckTime: clk.Now().Add(time.Second)},
+	})
+	batch2 := s.FetchBroks(cursor, 50)
+	cursor = batch2.LastSeq
+	var sawHostUnchanged, sawSvcUnchanged bool
+	for _, b := range batch2.Broks {
+		if b.Type == domain.BrokHostStatus && b.LongOutputMode == domain.BrokLongOutputUnchanged && b.LongOutputSHA256 == outputcodec.SHA256Hex(hostLong0) && len(b.LongOutputBlob) == 0 {
+			sawHostUnchanged = true
+		}
+		if b.Type == domain.BrokServiceStatus && b.LongOutputMode == domain.BrokLongOutputUnchanged && b.LongOutputSHA256 == outputcodec.SHA256Hex(svcLong0) && len(b.LongOutputBlob) == 0 {
+			sawSvcUnchanged = true
+		}
+	}
+	if !sawHostUnchanged || !sawSvcUnchanged {
+		t.Fatalf("expected unchanged broks on identical repeat: host=%v svc=%v", sawHostUnchanged, sawSvcUnchanged)
+	}
+
+	// 5. Changed check emits BrokLongOutputZstd again.
+	hostLongChanged := makeRepeatingLongOutput("web-00", 9)
+	s.SubmitResults([]domain.CheckResult{
+		{ObjectType: domain.ObjectHost, HostName: "web-00", ExitCode: 1, Output: shortOut, LongOutput: hostLongChanged, Passive: true, CheckTime: clk.Now().Add(2 * time.Second)},
+	})
+	batch3 := s.FetchBroks(cursor, 50)
+	cursor = batch3.LastSeq
+	var sawChangedZstd bool
+	for _, b := range batch3.Broks {
+		if b.Type == domain.BrokHostStatus && b.LongOutputMode == domain.BrokLongOutputZstd && b.LongOutputSHA256 == outputcodec.SHA256Hex(hostLongChanged) {
+			sawChangedZstd = true
+		}
+	}
+	if !sawChangedZstd {
+		t.Fatal("expected zstd brok after LongOutput changed")
+	}
+
+	// 6. Incompressible random LongOutput falls back inline with empty LongOutputMode.
+	var randBuf [2048]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		t.Fatal(err)
+	}
+	randText := base64.RawStdEncoding.EncodeToString(randBuf[:])
+	// RawStdEncoding is slightly compressible (6-bit alphabet); use raw high-entropy bytes
+	// with valid UTF-8 check replaced or test raw bytes? JSON encodes invalid UTF-8 as U+FFFD!
+	// Wait: use base64? No, base64 has 64 symbols (~75% size with zstd!). Use direct ASCII
+	// bytes in [0x20,0x7e]? That's ~6.5 bits/byte (~81%). Instead use a short dict-free check:
+	// Wait: zstd skips when len(out) >= len(src); let's check if base64 of random is incompressible or use 2048 bytes of UTF-8?
+	// Let's try randBuf encoded via raw UTF-8 safe runes or check actual Encode result first.
+	if _, _, ok := codec.Encode("cmd:chk_app", randText); ok {
+		// Find a truly incompressible UTF-8 string using 2-byte/3-byte random codepoints if needed.
+		var ub strings.Builder
+		var r2 [4096]byte
+		_, _ = rand.Read(r2[:])
+		for i := 0; i+1 < len(r2); i += 2 {
+			r := rune(0x0080 + (int(r2[i])<<8|int(r2[i+1]))%0x0700)
+			ub.WriteRune(r)
+		}
+		randText = ub.String()
+	}
+	s.SubmitResults([]domain.CheckResult{
+		{ObjectType: domain.ObjectHost, HostName: "web-00", ExitCode: 1, Output: shortOut, LongOutput: randText, Passive: true, CheckTime: clk.Now().Add(3 * time.Second)},
+	})
+	batch4 := s.FetchBroks(cursor, 50)
+	var sawInlineFallback bool
+	for _, b := range batch4.Broks {
+		if b.Type == domain.BrokHostStatus {
+			var hs domain.HostStatus
+			if err := json.Unmarshal(b.Payload, &hs); err != nil {
+				t.Fatal(err)
+			}
+			if hs.Name == "web-00" && b.LongOutputMode == "" && len(b.LongOutputBlob) == 0 && hs.LongOutput == randText {
+				sawInlineFallback = true
+			}
+		}
+	}
+	if !sawInlineFallback {
+		t.Fatal("expected incompressible LongOutput to fall back inline with empty LongOutputMode")
+	}
+
+	// 7. syncOutputDictionaries loads shared dicts from Broker RPC.
+	dictSample := []byte(makeRepeatingLongOutput("web-00", 3))
+	dictSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rpc/output-dicts" {
+			http.NotFound(w, r)
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, rpc.OutputDictionariesResponse{
+			Dictionaries: []outputcodec.Dictionary{{
+				ID:            55555,
+				FamilyKey:     outputcodec.FamilyKey("host", "chk_app", ""),
+				Kind:          outputcodec.DictKindRaw,
+				ContentSHA256: outputcodec.SHA256Hex(string(dictSample)),
+				Bytes:         dictSample,
+				SampleCount:   20,
+				CreatedAt:     base,
+				LastUsedAt:    base,
+			}},
+		})
+	}))
+	defer dictSrv.Close()
+
+	s.mu.Lock()
+	s.brokerURLs = []string{dictSrv.URL}
+	s.mu.Unlock()
+	s.syncOutputDictionaries(context.Background())
+	if got := codec.ActiveDictID(outputcodec.FamilyKey("host", "chk_app", "")); got != 55555 {
+		t.Fatalf("expected synced active dict ID 55555, got %d", got)
+	}
+}
+
+func ptrHost(h domain.Host) *domain.Host       { return &h }
+func ptrSvc(sv domain.Service) *domain.Service { return &sv }

@@ -3,6 +3,8 @@
 package broker
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -11,12 +13,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
 
@@ -843,4 +848,144 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 		t.Fatalf("expected hostless CmdDeleteComment broadcast to 2 schedulers, got %d", len(gotCmds))
 	}
 	mu.Unlock()
+}
+
+type fakeDictStore struct {
+	store.Store
+	dicts []outputcodec.Dictionary
+}
+
+func (f *fakeDictStore) SaveOutputDictionary(_ context.Context, d outputcodec.Dictionary) error {
+	f.dicts = append(f.dicts, d)
+	return nil
+}
+
+func (f *fakeDictStore) GetOutputDictionary(_ context.Context, id int32) (*outputcodec.Dictionary, error) {
+	for i := range f.dicts {
+		if f.dicts[i].ID == id {
+			cp := f.dicts[i]
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+func (f *fakeDictStore) ListOutputDictionaries(_ context.Context) ([]outputcodec.Dictionary, error) {
+	out := make([]outputcodec.Dictionary, len(f.dicts))
+	copy(out, f.dicts)
+	return out, nil
+}
+
+func (f *fakeDictStore) TouchOutputDictionary(_ context.Context, _ int32) error { return nil }
+
+type plainStoreWrapper struct {
+	store.Store
+}
+
+func TestBroker_RetentionGzipAndOutputDictsRPC(t *testing.T) {
+	const tok = "dict-rpc-tok"
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	longOut := strings.Repeat("line=ok detail=steady_state latency=1.2ms\n", 300)
+
+	mem := memory.New()
+	_ = mem.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "web-01", State: domain.HostUp, StateType: domain.StateHard,
+		Output: "UP", LongOutput: longOut, UpdatedAt: now,
+	})
+
+	// 1. Store without OutputDictionaryStore returns empty non-nil slice.
+	brkPlain := mustNew(t, Options{
+		Name:   "broker-plain",
+		Token:  tok,
+		Store:  plainStoreWrapper{Store: mem},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	plainSrv := httptest.NewServer(brkPlain.Handler())
+	defer plainSrv.Close()
+
+	schedCli := newRoleClient(tok, domain.RoleScheduler)
+	respPlain, err := schedCli.FetchOutputDictionaries(ctx, plainSrv.URL)
+	if err != nil {
+		t.Fatalf("FetchOutputDictionaries plain: %v", err)
+	}
+	if respPlain.Dictionaries == nil || len(respPlain.Dictionaries) != 0 {
+		t.Fatalf("expected non-nil empty dictionary slice, got %#v", respPlain.Dictionaries)
+	}
+
+	// 2. Store implementing OutputDictionaryStore serves dicts with role auth + gzip on /rpc/retention.
+	dictBytes := bytes.Repeat([]byte("shared-template-bytes-0123456789\n"), 200)
+	ds := &fakeDictStore{
+		Store: mem,
+		dicts: []outputcodec.Dictionary{{
+			ID:            42000,
+			FamilyKey:     "cmd:check_app",
+			Kind:          outputcodec.DictKindRaw,
+			ContentSHA256: outputcodec.SHA256Hex(string(dictBytes)),
+			Bytes:         dictBytes,
+			SampleCount:   24,
+			CreatedAt:     now,
+			LastUsedAt:    now,
+		}},
+	}
+	brk := mustNew(t, Options{
+		Name:   "broker-dict",
+		Token:  tok,
+		Store:  ds,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	srv := httptest.NewServer(brk.Handler())
+	defer srv.Close()
+
+	// Poller role must be forbidden (403).
+	pollerCli := newRoleClient(tok, domain.RolePoller)
+	if _, err := pollerCli.FetchOutputDictionaries(ctx, srv.URL); rpc.HTTPStatusCode(err) != http.StatusForbidden {
+		t.Fatalf("expected 403 for poller on /rpc/output-dicts, got %v", err)
+	}
+
+	// Scheduler and Broker roles are allowed.
+	for _, role := range []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker} {
+		cli := newRoleClient(tok, role)
+		out, err := cli.FetchOutputDictionaries(ctx, srv.URL)
+		if err != nil {
+			t.Fatalf("FetchOutputDictionaries as %s: %v", role, err)
+		}
+		if len(out.Dictionaries) != 1 || out.Dictionaries[0].ID != 42000 || out.Dictionaries[0].FamilyKey != "cmd:check_app" {
+			t.Fatalf("unexpected dicts for %s: %+v", role, out.Dictionaries)
+		}
+	}
+
+	// /rpc/retention negotiates gzip when Accept-Encoding: gzip is advertised.
+	bodyBytes, _ := json.Marshal(rpc.RetentionRequest{SchedulerName: "sched-1", HostNames: []string{"web-01"}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/rpc/retention", bytes.NewReader(bodyBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(rpc.TokenHeader, tok)
+	req.Header.Set(rpc.RoleHeader, string(domain.RoleScheduler))
+	req.Header.Set("Accept-Encoding", "gzip")
+	httpResp, err := (&http.Transport{}).RoundTrip(req)
+	if err != nil {
+		t.Fatalf("raw retention request: %v", err)
+	}
+	defer httpResp.Body.Close()
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /rpc/retention, got %d", httpResp.StatusCode)
+	}
+	if !strings.EqualFold(httpResp.Header.Get("Content-Encoding"), "gzip") {
+		t.Fatalf("expected Content-Encoding: gzip on large /rpc/retention response, got %q", httpResp.Header.Get("Content-Encoding"))
+	}
+	gz, err := gzip.NewReader(httpResp.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer gz.Close()
+	var snap domain.RetentionSnapshot
+	if err := json.NewDecoder(gz).Decode(&snap); err != nil {
+		t.Fatalf("decode gzipped retention: %v", err)
+	}
+	if len(snap.Hosts) != 1 || snap.Hosts[0].LongOutput != longOut {
+		t.Fatalf("gzipped retention host LongOutput mismatch (len=%d want=%d)", len(snap.Hosts[0].LongOutput), len(longOut))
+	}
 }

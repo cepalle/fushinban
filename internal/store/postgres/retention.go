@@ -396,6 +396,13 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 	pruned += revPruned
 
+	// Prune stale unreferenced output_dictionaries while preserving the newest dictionary per family.
+	dictPruned, err := pruneOutputDictionariesConn(ctx, lockConn, perfdataCutoff)
+	if err != nil {
+		return domain.RetentionStats{}, fmt.Errorf("prune output_dictionaries: %w", err)
+	}
+	pruned += dictPruned
+
 	for _, tbl := range []string{"perfdata_points", "perfdata_hourly", "perfdata_metric_catalog", "state_history", "notifications", "audit_log"} {
 		if _, err := lockConn.Exec(ctx, "ANALYZE "+tbl); err != nil && ctx.Err() == nil {
 			slog.Warn("retention ANALYZE failed", "table", tbl, "error", err)
@@ -423,6 +430,47 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	s.retMu.Unlock()
 
 	return s.getRetentionStatsQ(ctx, lockConn)
+}
+
+func pruneOutputDictionariesConn(ctx context.Context, conn *pgxpool.Conn, cutoff time.Time) (int64, error) {
+	var hasOld bool
+	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM output_dictionaries WHERE last_used_at < $1)", cutoff).Scan(&hasOld); err != nil {
+		return 0, err
+	}
+	if !hasOld {
+		return 0, nil
+	}
+	var total int64
+	for {
+		tag, err := conn.Exec(ctx, `
+			DELETE FROM output_dictionaries
+			WHERE dict_id IN (
+				SELECT od.dict_id
+				FROM output_dictionaries od
+				WHERE od.last_used_at < $1
+				  AND od.dict_id NOT IN (
+					SELECT DISTINCT long_output_dict_id FROM host_states WHERE long_output_dict_id > 0
+					UNION
+					SELECT DISTINCT long_output_dict_id FROM service_states WHERE long_output_dict_id > 0
+				  )
+				  AND od.dict_id NOT IN (
+					SELECT DISTINCT ON (family_key) dict_id
+					FROM output_dictionaries
+					ORDER BY family_key, created_at DESC, dict_id DESC
+				  )
+				LIMIT $2
+			)
+		`, cutoff, retentionBatchSize)
+		if err != nil {
+			return total, err
+		}
+		n := tag.RowsAffected()
+		total += n
+		if n < int64(retentionBatchSize) {
+			break
+		}
+	}
+	return total, nil
 }
 
 func pruneConfigRevisionsConn(ctx context.Context, conn *pgxpool.Conn, cutoff time.Time, keepPerPath int) (int64, error) {

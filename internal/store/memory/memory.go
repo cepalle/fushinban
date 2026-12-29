@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -75,8 +76,16 @@ type Store struct {
 	mu               sync.RWMutex
 	hosts            map[string]domain.HostStatus
 	hostFences       map[string]fenceMark
+	hostLongOutputs  map[string]outputcodec.CompactText
+	hostLongHashes   map[string]string
+	hostOutputs      map[string]outputcodec.CompactText
 	services         map[domain.ServiceKey]domain.ServiceStatus
 	serviceFences    map[domain.ServiceKey]fenceMark
+	svcLongOutputs   map[domain.ServiceKey]outputcodec.CompactText
+	svcLongHashes    map[domain.ServiceKey]string
+	svcOutputs       map[domain.ServiceKey]outputcodec.CompactText
+	outputDicts      map[int32]outputcodec.Dictionary
+	outputCodec      *outputcodec.Codec
 	history          []domain.StateHistoryEntry
 	historyIdemp     map[brokIdempKey]time.Time
 	perfdata         []domain.PerfdataPoint
@@ -133,14 +142,28 @@ var (
 	_ store.AuthSecurityStore       = (*Store)(nil)
 	_ store.NotificationOutboxStore = (*Store)(nil)
 	_ store.FencingEpochStore       = (*Store)(nil)
+	_ store.OutputDictionaryStore   = (*Store)(nil)
+	_ store.OutputCodecProvider     = (*Store)(nil)
 )
 
 func New() *Store {
-	return &Store{
+	codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+	if err != nil {
+		panic("memory.New: init outputcodec: " + err.Error())
+	}
+	s := &Store{
 		hosts:            make(map[string]domain.HostStatus),
 		hostFences:       make(map[string]fenceMark),
+		hostLongOutputs:  make(map[string]outputcodec.CompactText),
+		hostLongHashes:   make(map[string]string),
+		hostOutputs:      make(map[string]outputcodec.CompactText),
 		services:         make(map[domain.ServiceKey]domain.ServiceStatus),
 		serviceFences:    make(map[domain.ServiceKey]fenceMark),
+		svcLongOutputs:   make(map[domain.ServiceKey]outputcodec.CompactText),
+		svcLongHashes:    make(map[domain.ServiceKey]string),
+		svcOutputs:       make(map[domain.ServiceKey]outputcodec.CompactText),
+		outputDicts:      make(map[int32]outputcodec.Dictionary),
+		outputCodec:      codec,
 		historyIdemp:     make(map[brokIdempKey]time.Time),
 		perfIdemp:        make(map[perfIdempKey]struct{}),
 		metricCatalog:    make(map[metricCatalogKey]time.Time),
@@ -165,12 +188,18 @@ func New() *Store {
 		alertTerms:       make(map[string]int64),
 		eventSubs:        make(map[uint64]*eventSub),
 	}
+	s.outputCodec.SetLoader(s.GetOutputDictionary)
+	return s
 }
 
 func (s *Store) Ping(context.Context) error { return nil }
-func (s *Store) Close()                     {}
-func (s *Store) DroppedPublish() int64      { return s.droppedPublish.Load() }
-func (s *Store) DroppedDispatch() int64     { return s.droppedDispatch.Load() }
+func (s *Store) Close() {
+	if s.outputCodec != nil {
+		s.outputCodec.Close()
+	}
+}
+func (s *Store) DroppedPublish() int64  { return s.droppedPublish.Load() }
+func (s *Store) DroppedDispatch() int64 { return s.droppedDispatch.Load() }
 
 func allowFencedUpdate(existing fenceMark, epoch, seq int64) bool {
 	if epoch > existing.epoch {

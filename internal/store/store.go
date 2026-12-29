@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 )
 
 // Sentinel persistence errors aligned with domain sentinels.
@@ -39,32 +40,34 @@ type User struct {
 
 // HostFilter filters host listings.
 type HostFilter struct {
-	State     string
-	Realm     string
-	HostGroup string
-	Problem   bool
-	Unhandled bool
-	Query     string
-	Sort      string
-	Cursor    string
-	Limit     int
-	Offset    int
+	State          string
+	Realm          string
+	HostGroup      string
+	Problem        bool
+	Unhandled      bool
+	OmitLongOutput bool
+	Query          string
+	Sort           string
+	Cursor         string
+	Limit          int
+	Offset         int
 }
 
 // ServiceFilter filters service listings.
 type ServiceFilter struct {
-	State        string
-	HostName     string
-	Realm        string
-	ServiceGroup string
-	BPOnly       bool
-	Problem      bool
-	Unhandled    bool
-	Query        string
-	Sort         string
-	Cursor       string
-	Limit        int
-	Offset       int
+	State          string
+	HostName       string
+	Realm          string
+	ServiceGroup   string
+	BPOnly         bool
+	Problem        bool
+	Unhandled      bool
+	OmitLongOutput bool
+	Query          string
+	Sort           string
+	Cursor         string
+	Limit          int
+	Offset         int
 }
 
 // HistoryFilter queries state/notification/audit logs.
@@ -411,6 +414,19 @@ type NotificationOutboxStore interface {
 // starts from scratch never reuses an epoch handed out before it was restarted.
 type FencingEpochStore interface {
 	MaxFencingEpochs(ctx context.Context) (leaderEpoch, schedulerEpoch int64, err error)
+}
+
+// OutputDictionaryStore persists shared Zstd dictionaries used for cross-check output mutualization.
+type OutputDictionaryStore interface {
+	SaveOutputDictionary(ctx context.Context, dict outputcodec.Dictionary) error
+	GetOutputDictionary(ctx context.Context, dictID int32) (*outputcodec.Dictionary, error)
+	ListOutputDictionaries(ctx context.Context) ([]outputcodec.Dictionary, error)
+	TouchOutputDictionary(ctx context.Context, dictID int32) error
+}
+
+// OutputCodecProvider exposes the store's shared output codec when available.
+type OutputCodecProvider interface {
+	OutputCodec() *outputcodec.Codec
 }
 
 // Store aggregates all persistence capabilities required by Broker and API.

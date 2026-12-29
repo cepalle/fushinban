@@ -17,6 +17,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/timeperiod"
@@ -69,6 +70,9 @@ type Options struct {
 	// StateDir is where a Scheduler known to be alone records the alerts it sends while the
 	// Outbox is unreachable. When empty, alerts wait for the Outbox.
 	StateDir string
+	// OutputCodec optionally injects a shared outputcodec.Codec (e.g. in AllInOne clusters).
+	// When nil, the Scheduler creates and owns its own codec instance.
+	OutputCodec *outputcodec.Codec
 }
 
 // Daemon implements the Shinken Scheduler role: owns scheduling queues, FSM,
@@ -117,6 +121,15 @@ type Daemon struct {
 	svcCfg               map[domain.ServiceKey]domain.Service
 	hosts                map[string]*domain.HostStatus
 	svcs                 map[domain.ServiceKey]*domain.ServiceStatus
+	hostLongOutputs      map[string]outputcodec.CompactText
+	hostLongHashes       map[string]string
+	hostOutputs          map[string]outputcodec.CompactText
+	svcLongOutputs       map[domain.ServiceKey]outputcodec.CompactText
+	svcLongHashes        map[domain.ServiceKey]string
+	svcOutputs           map[domain.ServiceKey]outputcodec.CompactText
+	hostLastBrokLong     map[string]lastBrokLongMeta
+	svcLastBrokLong      map[domain.ServiceKey]lastBrokLongMeta
+	brokerURLs           []string
 	sortedHosts          []string
 	hostServices         map[string][]string
 	freshHosts           []string
@@ -157,6 +170,10 @@ type Daemon struct {
 
 	// register is nil without an Outbox. It has its own locks and never takes mu.
 	register *alertRegister
+
+	outputCodec *outputcodec.Codec
+	ownsCodec   bool
+	dictSyncCh  chan struct{}
 
 	brokStream
 
@@ -238,6 +255,17 @@ func New(opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("init scheduler rpc tls client: %w", err)
 	}
 
+	codec := opts.OutputCodec
+	ownsCodec := false
+	if codec == nil {
+		var codecErr error
+		codec, codecErr = outputcodec.NewCodec(outputcodec.CodecOptions{})
+		if codecErr != nil {
+			return nil, fmt.Errorf("init scheduler output codec: %w", codecErr)
+		}
+		ownsCodec = true
+	}
+
 	d := &Daemon{
 		opts:                 opts,
 		bootID:               generateBootID(),
@@ -265,6 +293,14 @@ func New(opts Options) (*Daemon, error) {
 		svcCfg:               make(map[domain.ServiceKey]domain.Service),
 		hosts:                make(map[string]*domain.HostStatus),
 		svcs:                 make(map[domain.ServiceKey]*domain.ServiceStatus),
+		hostLongOutputs:      make(map[string]outputcodec.CompactText),
+		hostLongHashes:       make(map[string]string),
+		hostOutputs:          make(map[string]outputcodec.CompactText),
+		svcLongOutputs:       make(map[domain.ServiceKey]outputcodec.CompactText),
+		svcLongHashes:        make(map[domain.ServiceKey]string),
+		svcOutputs:           make(map[domain.ServiceKey]outputcodec.CompactText),
+		hostLastBrokLong:     make(map[string]lastBrokLongMeta),
+		svcLastBrokLong:      make(map[domain.ServiceKey]lastBrokLongMeta),
 		hostServices:         make(map[string][]string),
 		lastFreshnessTrigger: make(map[string]time.Time),
 		bpASTs:               make(map[domain.ServiceKey]bprule.Node),
@@ -278,6 +314,9 @@ func New(opts Options) (*Daemon, error) {
 		activeSvcDowntimes:   make(map[domain.ServiceKey]int),
 		checkQueue:           newCheckQueue(),
 		alerts:               newAlertQueue(opts.MaxActionQueue),
+		outputCodec:          codec,
+		ownsCodec:            ownsCodec,
+		dictSyncCh:           make(chan struct{}, 1),
 		brokStream:           newBrokStream(opts.MaxBroks, opts.Clock.Now()),
 	}
 	if opts.Outbox != nil {
@@ -348,6 +387,18 @@ func (d *Daemon) effectiveHeartbeatLeaseTTL() time.Duration {
 // until ctx is cancelled.
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
+	defer func() {
+		if d.ownsCodec && d.outputCodec != nil {
+			d.outputCodec.Close()
+		}
+	}()
+	var dictWG sync.WaitGroup
+	dictWG.Add(1)
+	go func() {
+		defer dictWG.Done()
+		d.runDictSyncLoop(ctx)
+	}()
+	defer dictWG.Wait()
 	d.mu.Lock()
 	d.baseCtx = ctx
 	d.mu.Unlock()
@@ -487,7 +538,7 @@ func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 		due := now
 		st.NextCheck = &due
 		st.UpdatedAt = now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 	}
 
 	for _, sk := range d.freshSvcs {
@@ -518,7 +569,7 @@ func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 		due := now
 		st.NextCheck = &due
 		st.UpdatedAt = now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	}
 }
 
@@ -550,7 +601,9 @@ func (d *Daemon) demoteLocked() {
 	d.lastOutboxSweep = time.Time{}
 	d.owned = ownership{}
 	d.disowned = false
+	d.clearLastBrokLongLocked()
 	if !d.draining.Load() {
+		d.clearCompactedOutputsLocked()
 		d.clearBrokRing()
 	}
 

@@ -10,18 +10,22 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 	schedulerOnly := []string{string(domain.RoleScheduler)}
+	dictRoles := []string{string(domain.RoleScheduler), string(domain.RoleBroker)}
 
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
 	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
 	mux.Handle("POST /rpc/retention", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, schedulerOnly...)(http.HandlerFunc(d.handleRetention)))
+	mux.Handle("GET /rpc/output-dicts", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, dictRoles...)(http.HandlerFunc(d.handleOutputDictionaries)))
 	return rpc.RequestIDMiddleware(mux)
 }
 
@@ -160,5 +164,21 @@ func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap.SchedulerName = req.SchedulerName
-	rpc.WriteJSON(w, http.StatusOK, snap)
+	rpc.WriteJSONForRequest(w, r, http.StatusOK, snap)
+}
+
+func (d *Daemon) handleOutputDictionaries(w http.ResponseWriter, r *http.Request) {
+	dicts := []outputcodec.Dictionary{}
+	if ds, ok := d.store.(store.OutputDictionaryStore); ok {
+		loaded, err := ds.ListOutputDictionaries(r.Context())
+		if err != nil {
+			d.errors.Add(1)
+			rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(loaded) > 0 {
+			dicts = loaded
+		}
+	}
+	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.OutputDictionariesResponse{Dictionaries: dicts})
 }

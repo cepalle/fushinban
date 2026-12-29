@@ -364,7 +364,7 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 		return snap, err
 	}
 	for rows.Next() {
-		h, scanErr := scanHost(rows)
+		h, scanErr := scanHost(ctx, s.outputCodec, rows)
 		if scanErr != nil {
 			rows.Close()
 			return snap, scanErr
@@ -386,7 +386,7 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 		return snap, err
 	}
 	for rows.Next() {
-		svc, scanErr := scanService(rows)
+		svc, scanErr := scanService(ctx, s.outputCodec, rows)
 		if scanErr != nil {
 			rows.Close()
 			return snap, scanErr

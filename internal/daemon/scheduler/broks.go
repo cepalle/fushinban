@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
@@ -74,9 +75,18 @@ func (b *brokStream) appendBrokLocked(brok domain.Brok) {
 }
 
 type pendingBrok struct {
-	typ     domain.BrokType
-	ts      time.Time
-	payload any
+	typ                  domain.BrokType
+	ts                   time.Time
+	payload              any
+	initSync             *initialSyncJob
+	longOutputMode       string
+	longOutputSHA256     string
+	longOutputFamily     string
+	longOutputPlain      string
+	longOutputCompact    outputcodec.CompactText
+	longOutputHasCompact bool
+	outputCompact        outputcodec.CompactText
+	outputHasCompact     bool
 }
 
 type brokSlot struct {
@@ -112,17 +122,12 @@ func (d *Daemon) finishBrokCommit(c brokCommit) {
 
 	marshaled := make([]domain.Brok, 0, len(c.items))
 	for _, item := range c.items {
-		raw, err := json.Marshal(item.payload)
+		brok, err := d.marshalPendingBrok(item)
 		if err != nil {
 			d.logger.Error("failed to marshal brok payload", "type", item.typ, "err", err)
 			continue
 		}
-		marshaled = append(marshaled, domain.Brok{
-			Type:      item.typ,
-			Timestamp: item.ts,
-			Source:    d.opts.Name,
-			Payload:   raw,
-		})
+		marshaled = append(marshaled, brok)
 	}
 
 	var endSeq uint64
@@ -179,37 +184,6 @@ func appendPerfdataPending(pending *[]pendingBrok, hostName, svcDesc string, met
 		ts:      ts,
 		payload: domain.PerfdataBatchPayload{Points: pts},
 	})
-}
-
-func (d *Daemon) buildInitialSyncPayloadLocked() domain.InitialSyncPayload {
-	payload := domain.InitialSyncPayload{
-		SchedulerName:    d.opts.Name,
-		Hosts:            make([]domain.HostStatus, 0, len(d.hosts)),
-		Services:         make([]domain.ServiceStatus, 0, len(d.svcs)),
-		Downtimes:        make([]domain.Downtime, 0, len(d.downtimes)),
-		Acknowledgements: make([]domain.Acknowledgement, 0, len(d.acks)),
-		Comments:         make([]domain.Comment, 0, len(d.comments)),
-		ContactDowntimes: make([]domain.ContactDowntime, 0, len(d.contactDowntimes)),
-	}
-	for _, h := range d.hosts {
-		payload.Hosts = append(payload.Hosts, *h.Clone())
-	}
-	for _, s := range d.svcs {
-		payload.Services = append(payload.Services, *s.Clone())
-	}
-	for _, dt := range d.downtimes {
-		payload.Downtimes = append(payload.Downtimes, dt)
-	}
-	for _, a := range d.acks {
-		payload.Acknowledgements = append(payload.Acknowledgements, a)
-	}
-	for _, c := range d.comments {
-		payload.Comments = append(payload.Comments, c)
-	}
-	for _, cd := range d.contactDowntimes {
-		payload.ContactDowntimes = append(payload.ContactDowntimes, cd)
-	}
-	return payload
 }
 
 // FetchBroks returns broks strictly after seq in O(returned) time using brokMu (without blocking
@@ -306,7 +280,7 @@ func (d *Daemon) buildInitialSyncBatch() rpc.BrokBatchResponse {
 		}
 	}
 	now := d.clk.Now()
-	payload := d.buildInitialSyncPayloadLocked()
+	initJob := d.buildInitialSyncSnapshotLocked()
 	prev := d.lastBrokDone
 	var baseSeq uint64
 	if prev == nil {
@@ -314,7 +288,8 @@ func (d *Daemon) buildInitialSyncBatch() rpc.BrokBatchResponse {
 	}
 	d.mu.Unlock()
 
-	raw, err := json.Marshal(payload)
+	materializeInitialSync(initJob)
+	raw, err := json.Marshal(initJob.payload)
 	var seq uint64
 	if prev != nil {
 		<-prev.done
@@ -339,7 +314,7 @@ func (d *Daemon) buildInitialSyncBatch() rpc.BrokBatchResponse {
 			SchedulerEpoch: d.schedulerEpoch.Load(),
 		}
 	}
-	if len(payload.Hosts) == 0 && len(payload.Services) == 0 && d.bufferEmpty() {
+	if len(initJob.payload.Hosts) == 0 && len(initJob.payload.Services) == 0 && d.bufferEmpty() {
 		// Nothing was assigned yet: an empty snapshot would only erase what the Broker knows.
 		return rpc.BrokBatchResponse{
 			Draining:       draining,

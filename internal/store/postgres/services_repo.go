@@ -15,9 +15,14 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
+
+const serviceLongOutputKeepCond = `(EXCLUDED.long_output_sha256 <> '' AND EXCLUDED.long_output_sha256 = service_states.long_output_sha256 AND EXCLUDED.long_output = '' AND length(EXCLUDED.long_output_blob) = 0)` +
+	` OR (EXCLUDED.long_output_sha256 <> '' AND EXCLUDED.long_output_sha256 = service_states.long_output_sha256 AND length(EXCLUDED.long_output_blob) > 0 AND length(service_states.long_output_blob) > 0 AND EXCLUDED.long_output_dict_id = service_states.long_output_dict_id)` +
+	` OR (EXCLUDED.long_output_sha256 = service_states.long_output_sha256 AND EXCLUDED.long_output = service_states.long_output AND length(EXCLUDED.long_output_blob) = 0 AND length(service_states.long_output_blob) = 0)`
 
 // serviceHotUpsertSQL writes only hot runtime columns (plus bp_explanation) on service_states
 // for PostgreSQL HOT updates. scheduler_epoch is cluster-wide monotonic (bumped by Arbiter on
@@ -27,7 +32,7 @@ const serviceHotUpsertSQL = `
 INSERT INTO service_states (
 	host_name, description, realm,
 	state, state_type, attempt, max_attempts,
-	output, long_output, perfdata, perfdata_raw,
+	output, long_output, long_output_dict_id, long_output_blob, long_output_sha256, perfdata, perfdata_raw,
 	latency_ms, execution_time_ms,
 	last_check, next_check, last_state_change, last_hard_state_change,
 	last_hard_state, last_notification, notification_number, problem_started_at,
@@ -41,26 +46,29 @@ INSERT INTO service_states (
 ) VALUES (
 	$1,$2,$3,
 	$4,$5,$6,$7,
-	$8,$9,$10,$11,
-	$12,$13,
-	$14,$15,$16,$17,
-	$18,$19,$20,$21,
-	$22,$23,$24,
+	$8,$9,$10,$11,$12,$13,$14,
+	$15,$16,
+	$17,$18,$19,$20,
+	$21,$22,$23,$24,
 	$25,$26,$27,
 	$28,$29,$30,
-	$31,$32,
-	$33,$34,$35,$36,
-	$37,$38,$39,$40,$41,
-	$42,$43
+	$31,$32,$33,
+	$34,$35,
+	$36,$37,$38,$39,
+	$40,$41,$42,$43,$44,
+	$45,$46
 )
 ON CONFLICT (host_name, description) DO UPDATE SET
 	realm=EXCLUDED.realm,
 	state=EXCLUDED.state, state_type=EXCLUDED.state_type,
 	attempt=EXCLUDED.attempt, max_attempts=EXCLUDED.max_attempts,
-	output=EXCLUDED.output,
-	long_output=CASE WHEN service_states.long_output IS DISTINCT FROM EXCLUDED.long_output THEN EXCLUDED.long_output ELSE service_states.long_output END,
+	output=CASE WHEN service_states.output IS DISTINCT FROM EXCLUDED.output THEN EXCLUDED.output ELSE service_states.output END,
+	long_output=CASE WHEN ` + serviceLongOutputKeepCond + ` THEN service_states.long_output ELSE EXCLUDED.long_output END,
+	long_output_dict_id=CASE WHEN ` + serviceLongOutputKeepCond + ` THEN service_states.long_output_dict_id ELSE EXCLUDED.long_output_dict_id END,
+	long_output_blob=CASE WHEN ` + serviceLongOutputKeepCond + ` THEN service_states.long_output_blob ELSE EXCLUDED.long_output_blob END,
+	long_output_sha256=CASE WHEN service_states.long_output_sha256 IS DISTINCT FROM EXCLUDED.long_output_sha256 THEN EXCLUDED.long_output_sha256 ELSE service_states.long_output_sha256 END,
 	perfdata=CASE WHEN service_states.perfdata IS DISTINCT FROM EXCLUDED.perfdata THEN EXCLUDED.perfdata ELSE service_states.perfdata END,
-	perfdata_raw=EXCLUDED.perfdata_raw,
+	perfdata_raw=CASE WHEN service_states.perfdata_raw IS DISTINCT FROM EXCLUDED.perfdata_raw THEN EXCLUDED.perfdata_raw ELSE service_states.perfdata_raw END,
 	latency_ms=EXCLUDED.latency_ms, execution_time_ms=EXCLUDED.execution_time_ms,
 	last_check=EXCLUDED.last_check, next_check=EXCLUDED.next_check,
 	last_state_change=EXCLUDED.last_state_change, last_hard_state_change=EXCLUDED.last_hard_state_change,
@@ -136,17 +144,19 @@ WHERE service_metadata.display_name IS DISTINCT FROM EXCLUDED.display_name
    OR service_metadata.custom_vars IS DISTINCT FROM EXCLUDED.custom_vars
 `
 
-// serviceHotArgs builds the 43-column parameter slice for serviceHotUpsertSQL (zero cold metadata except bp_explanation).
-func serviceHotArgs(svc domain.ServiceStatus, epoch, brokSeq int64) []any {
+// serviceHotArgs builds the 46-column parameter slice for serviceHotUpsertSQL (zero cold metadata except bp_explanation).
+func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceStatus, epoch, brokSeq int64, pre *preEncodedLongOutput) []any {
 	updated := svc.UpdatedAt
 	if updated.IsZero() {
 		updated = time.Now().UTC()
 	}
+	familyKey := outputcodec.FamilyKey("service", svc.CheckCommand, svc.Description)
+	plainLongOut, longOutDictID, longOutBlob, longOutSHA := codecStore.encodeLongOutputForWrite(ctx, familyKey, svc.LongOutput, pre)
 	pg := textenc.SanitizeUTF8
 	return []any{
 		pg(svc.HostName), pg(svc.Description), pg(svc.Realm),
 		int(svc.State), int(svc.StateType), svc.Attempt, svc.MaxAttempts,
-		pg(svc.Output), pg(svc.LongOutput), mustJSON(svc.Perfdata, "[]"), pg(svc.PerfdataRaw),
+		pg(svc.Output), plainLongOut, longOutDictID, nonNilBytes(longOutBlob), pg(longOutSHA), mustJSON(svc.Perfdata, "[]"), pg(svc.PerfdataRaw),
 		svc.LatencyMs, svc.ExecutionTimeMs,
 		svc.LastCheck, svc.NextCheck, svc.LastStateChange, svc.LastHardStateChange,
 		int(svc.LastHardState), svc.LastNotification, svc.NotificationNumber, svc.ProblemStartedAt,
@@ -179,7 +189,7 @@ const serviceSelectCols = `
 	ss.host_name, ss.description, COALESCE(sm.display_name, ''), ss.realm,
 	COALESCE(sm.service_groups, '[]'::jsonb),
 	ss.state, ss.state_type, ss.attempt, ss.max_attempts,
-	ss.output, ss.long_output, ss.perfdata, ss.perfdata_raw,
+	ss.output, ss.long_output, ss.long_output_dict_id, ss.long_output_blob, ss.long_output_sha256, ss.perfdata, ss.perfdata_raw,
 	ss.latency_ms, ss.execution_time_ms,
 	ss.last_check, ss.next_check, ss.last_state_change, ss.last_hard_state_change,
 	ss.last_hard_state, ss.last_notification, ss.notification_number, ss.problem_started_at,
@@ -196,16 +206,46 @@ const serviceSelectCols = `
 	ss.scheduler_name, COALESCE(sm.custom_vars, '{}'::jsonb), ss.updated_at
 `
 
+const serviceListSelectCols = `
+	ss.host_name, ss.description, COALESCE(sm.display_name, ''), ss.realm,
+	COALESCE(sm.service_groups, '[]'::jsonb),
+	ss.state, ss.state_type, ss.attempt, ss.max_attempts,
+	ss.output, ''::text, 0::int, ''::bytea, ss.long_output_sha256, ss.perfdata, ss.perfdata_raw,
+	ss.latency_ms, ss.execution_time_ms,
+	ss.last_check, ss.next_check, ss.last_state_change, ss.last_hard_state_change,
+	ss.last_hard_state, ss.last_notification, ss.notification_number, ss.problem_started_at,
+	ss.flapping, ss.percent_state_change, ss.state_history,
+	ss.acknowledged, ss.in_downtime, ss.downtime_depth,
+	ss.active_checks_enabled, ss.passive_checks_enabled, ss.notifications_enabled,
+	ss.business_impact, ss.effective_business_impact,
+	ss.is_problem, ss.is_impact, ss.source_problems, ss.impacts,
+	COALESCE(sm.bp_rule, ''), ss.bp_explanation,
+	COALESCE(sm.check_command, ''), COALESCE(sm.event_handler, ''),
+	COALESCE(sm.event_handler_enabled, FALSE), ss.active_modulations,
+	COALESCE(sm.notes, ''), COALESCE(sm.notes_url, ''), COALESCE(sm.action_url, ''),
+	COALESCE(sm.icon_image, ''), COALESCE(sm.icon_image_alt, ''), COALESCE(sm.coords_2d, ''),
+	ss.scheduler_name, COALESCE(sm.custom_vars, '{}'::jsonb), ss.updated_at
+`
+
+func serviceCols(omitLongOutput bool) string {
+	if omitLongOutput {
+		return serviceListSelectCols
+	}
+	return serviceSelectCols
+}
+
 const serviceFromSQL = " FROM service_states ss LEFT JOIN service_metadata sm ON sm.host_name = ss.host_name AND sm.description = ss.description"
 
-func scanService(row pgx.Row) (domain.ServiceStatus, error) {
+func scanService(ctx context.Context, codec *outputcodec.Codec, row pgx.Row) (domain.ServiceStatus, error) {
 	var svc domain.ServiceStatus
-	var sgroups, perf, hist, sources, impacts, activeMods, cv []byte
+	var sgroups, longOutBlob, perf, hist, sources, impacts, activeMods, cv []byte
+	var longOutDictID int32
+	var longOutSHA string
 	var state, stType, lastHard, bi, effBI int
 	err := row.Scan(
 		&svc.HostName, &svc.Description, &svc.DisplayName, &svc.Realm, &sgroups,
 		&state, &stType, &svc.Attempt, &svc.MaxAttempts,
-		&svc.Output, &svc.LongOutput, &perf, &svc.PerfdataRaw,
+		&svc.Output, &svc.LongOutput, &longOutDictID, &longOutBlob, &longOutSHA, &perf, &svc.PerfdataRaw,
 		&svc.LatencyMs, &svc.ExecutionTimeMs,
 		&svc.LastCheck, &svc.NextCheck, &svc.LastStateChange, &svc.LastHardStateChange,
 		&lastHard, &svc.LastNotification, &svc.NotificationNumber, &svc.ProblemStartedAt,
@@ -220,6 +260,16 @@ func scanService(row pgx.Row) (domain.ServiceStatus, error) {
 	)
 	if err != nil {
 		return svc, err
+	}
+	if len(longOutBlob) > 0 {
+		if codec == nil {
+			return svc, fmt.Errorf("decode service %s/%s long_output: output codec unavailable for dict %d", svc.HostName, svc.Description, longOutDictID)
+		}
+		decoded, err := codec.Decode(ctx, longOutDictID, longOutBlob)
+		if err != nil {
+			return svc, fmt.Errorf("decode service %s/%s long_output (dict %d): %w", svc.HostName, svc.Description, longOutDictID, err)
+		}
+		svc.LongOutput = decoded
 	}
 	svc.State = domain.ServiceState(state)
 	svc.StateType = domain.StateType(stType)
@@ -258,7 +308,7 @@ func (s *Store) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatu
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, serviceHotUpsertSQL, serviceHotArgs(svc, 0, 0)...)
+	tag, err := tx.Exec(ctx, serviceHotUpsertSQL, serviceHotArgs(ctx, s, svc, 0, 0, nil)...)
 	if err != nil {
 		return err
 	}
@@ -284,13 +334,13 @@ func (s *Store) SyncSchedulerStateFenced(ctx context.Context, schedulerName stri
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := syncSchedulerStateTx(ctx, tx, schedulerName, epoch, 0, hosts, services); err != nil {
+	if err := syncSchedulerStateTx(ctx, tx, s, schedulerName, epoch, 0, hosts, services); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-func syncSchedulerStateTx(ctx context.Context, tx pgx.Tx, schedulerName string, epoch, brokSeq int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
+func syncSchedulerStateTx(ctx context.Context, tx pgx.Tx, codecStore *Store, schedulerName string, epoch, brokSeq int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
 	if schedulerName != "" && epoch > 0 {
 		var cursorEpoch int64
 		err := tx.QueryRow(ctx,
@@ -335,7 +385,7 @@ func syncSchedulerStateTx(ctx context.Context, tx pgx.Tx, schedulerName string, 
 		for i := start; i < end; i++ {
 			h := sortedHosts[i]
 			h.SchedulerName = schedulerName
-			batch.Queue(hostHotUpsertSQL, hostHotArgs(h, epoch, brokSeq)...)
+			batch.Queue(hostHotUpsertSQL, hostHotArgs(ctx, codecStore, h, epoch, brokSeq, nil)...)
 		}
 		br := tx.SendBatch(ctx, batch)
 		var metaIdx []int
@@ -376,7 +426,7 @@ func syncSchedulerStateTx(ctx context.Context, tx pgx.Tx, schedulerName string, 
 		for i := start; i < end; i++ {
 			svc := sortedSvcs[i]
 			svc.SchedulerName = schedulerName
-			batch.Queue(serviceHotUpsertSQL, serviceHotArgs(svc, epoch, brokSeq)...)
+			batch.Queue(serviceHotUpsertSQL, serviceHotArgs(ctx, codecStore, svc, epoch, brokSeq, nil)...)
 		}
 		br := tx.SendBatch(ctx, batch)
 		var metaIdx []int
@@ -597,7 +647,7 @@ func decodeServiceCursor(raw, sortBy string) (serviceCursor, error) {
 
 func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
 	where, args, _ := buildServiceFilterWhere(f)
-	sql := "SELECT " + serviceSelectCols + serviceFromSQL + where + serviceOrderSQL(f.Sort)
+	sql := "SELECT " + serviceCols(f.OmitLongOutput) + serviceFromSQL + where + serviceOrderSQL(f.Sort)
 	if f.Limit > 0 {
 		args = append(args, f.Limit)
 		sql += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -614,7 +664,7 @@ func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]doma
 
 	var out []domain.ServiceStatus
 	for rows.Next() {
-		svc, err := scanService(rows)
+		svc, err := scanService(ctx, s.outputCodec, rows)
 		if err != nil {
 			return nil, err
 		}
@@ -652,7 +702,7 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 	}
 
 	args := append([]any(nil), baseArgs...)
-	sql := "SELECT " + serviceSelectCols + serviceFromSQL + where + serviceOrderSQL(f.Sort)
+	sql := "SELECT " + serviceCols(f.OmitLongOutput) + serviceFromSQL + where + serviceOrderSQL(f.Sort)
 	if f.Limit > 0 {
 		args = append(args, f.Limit)
 		sql += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -670,7 +720,7 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 
 	var out []domain.ServiceStatus
 	for rows.Next() {
-		svc, err := scanService(rows)
+		svc, err := scanService(ctx, s.outputCodec, rows)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -760,7 +810,7 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 		}
 	}
 
-	sql := "SELECT " + serviceSelectCols + serviceFromSQL + pageWhere + serviceOrderSQL(sortKey)
+	sql := "SELECT " + serviceCols(f.OmitLongOutput) + serviceFromSQL + pageWhere + serviceOrderSQL(sortKey)
 	if f.Limit > 0 {
 		args = append(args, f.Limit+1)
 		sql += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -774,7 +824,7 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 
 	var out []domain.ServiceStatus
 	for rows.Next() {
-		svc, scanErr := scanService(rows)
+		svc, scanErr := scanService(ctx, s.outputCodec, rows)
 		if scanErr != nil {
 			return nil, "", 0, scanErr
 		}
@@ -794,7 +844,7 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 
 func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.ServiceStatus, error) {
 	pg := textenc.SanitizeUTF8
-	svc, err := scanService(s.pool.QueryRow(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = $1 AND ss.description = $2", pg(hostName), pg(desc)))
+	svc, err := scanService(ctx, s.outputCodec, s.pool.QueryRow(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = $1 AND ss.description = $2", pg(hostName), pg(desc)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound

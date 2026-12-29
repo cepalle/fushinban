@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -251,5 +252,76 @@ func TestMemoryStore_ReviewHardening(t *testing.T) {
 		if _, ok, err := st.ConsumeSSETicket(ctx, kept); err != nil || !ok {
 			t.Fatalf("expected SSE ticket %s retained, got ok=%v err=%v", kept, ok, err)
 		}
+	}
+}
+
+func TestMemoryStore_OutputMutualizationContract(t *testing.T) {
+	storetest.TestOutputMutualizationContract(t, func() (store.Store, func()) {
+		st := memory.New()
+		return st, st.Close
+	})
+}
+
+func TestMemoryStore_CompactedOutputPrivateBytesAndPruning(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	defer st.Close()
+	now := time.Now().UTC()
+
+	const hostCount = 100
+	hosts := make([]domain.HostStatus, hostCount)
+	rawTotal := 0
+	for i := range hostCount {
+		name := fmt.Sprintf("fleet-node-%03d", i)
+		var b strings.Builder
+		ts := fmt.Sprintf("2026-12-29T12:%02d:%02dZ", i%60, (i*13)%60)
+		ip := fmt.Sprintf("10.42.%d.%d", i/200+1, i%200+1)
+		fmt.Fprintf(&b, "NVMe Health Diagnostic Report for host=%s ip=%s captured=%s\n", name, ip, ts)
+		for line := range 70 {
+			fmt.Fprintf(&b,
+				"[%s] subsystem=kernel.storage host=%s ip=%s pid=%d iops=%d latency_ms=%d.%02d queue=%d status=healthy\n",
+				ts, name, ip, 1000+i*11+line, 9000+i*7+line, 10+(i+line)%40, (i*5+line)%100, 1+(i+line)%8,
+			)
+			b.WriteString("  controller_state=ready media_errors=0 wear_level_policy=standard firmware_branch=production-lts scrub_schedule=weekly verification=passed notes=periodic_nvme_health_snapshot_no_action_required\n")
+		}
+		longOut := b.String()
+		if len(longOut) < 18000 {
+			t.Fatalf("expected ~20 KiB sample, got %d bytes", len(longOut))
+		}
+		rawTotal += len(longOut) + len("OK")
+		hosts[i] = domain.HostStatus{
+			Name:          name,
+			Realm:         "All",
+			State:         domain.HostUp,
+			Output:        "OK",
+			LongOutput:    longOut,
+			SchedulerName: "sched-fleet",
+			UpdatedAt:     now,
+		}
+	}
+
+	if err := st.SyncSchedulerState(ctx, "sched-fleet", hosts, nil); err != nil {
+		t.Fatalf("SyncSchedulerState initial: %v", err)
+	}
+	privateBytes := st.CompactedOutputPrivateBytes()
+	t.Logf("100 hosts raw=%d B private=%d B ratio=%.3f", rawTotal, privateBytes, float64(privateBytes)/float64(rawTotal))
+	if privateBytes*4 >= rawTotal {
+		t.Fatalf("expected >4x private byte reduction: private=%d raw=%d", privateBytes, rawTotal)
+	}
+
+	// Verify lossless readback of a sampled host.
+	got, err := st.GetHost(ctx, hosts[42].Name)
+	if err != nil || got.LongOutput != hosts[42].LongOutput {
+		t.Fatalf("GetHost sampled mismatch: err=%v len=%d/%d", err, len(got.LongOutput), len(hosts[42].LongOutput))
+	}
+
+	// Prune down to 5 hosts and confirm private bytes drop sharply.
+	if err := st.SyncSchedulerState(ctx, "sched-fleet", hosts[:5], nil); err != nil {
+		t.Fatalf("SyncSchedulerState prune: %v", err)
+	}
+	afterPrune := st.CompactedOutputPrivateBytes()
+	t.Logf("after prune to 5 hosts private=%d B (was %d B)", afterPrune, privateBytes)
+	if afterPrune*5 >= privateBytes {
+		t.Fatalf("expected pruned private bytes to drop sharply: after=%d before=%d", afterPrune, privateBytes)
 	}
 }

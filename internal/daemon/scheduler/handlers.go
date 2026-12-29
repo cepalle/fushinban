@@ -216,7 +216,7 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = v
 	}
-	rpc.WriteJSON(w, http.StatusOK, d.FetchBroks(after, limit))
+	rpc.WriteJSONForRequest(w, r, http.StatusOK, d.FetchBroks(after, limit))
 }
 
 func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {

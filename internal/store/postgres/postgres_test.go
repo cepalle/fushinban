@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 	"github.com/cepalle/shinken-go/internal/store/storetest"
@@ -91,10 +92,41 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 		}
 	}
 
-	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 52, 40, 16,
+	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 55, 43, 16,
 		[]string{"alias", "address", "host_groups", "parents", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 53, 43, 16,
+	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 56, 46, 16,
 		[]string{"display_name", "service_groups", "bp_rule", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
+	if got := len(splitTopLevelCols(hostListSelectCols)); got != 55 {
+		t.Fatalf("hostListSelectCols has %d columns, want 55", got)
+	}
+	if got := len(splitTopLevelCols(serviceListSelectCols)); got != 56 {
+		t.Fatalf("serviceListSelectCols has %d columns, want 56", got)
+	}
+	for _, col := range []string{"long_output_dict_id", "long_output_blob", "long_output_sha256"} {
+		colRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(col) + `\b`)
+		if !colRe.MatchString(hostHotUpsertSQL) || !colRe.MatchString(hostSelectCols) {
+			t.Fatalf("host hot upsert / selectCols missing %s", col)
+		}
+		if !colRe.MatchString(serviceHotUpsertSQL) || !colRe.MatchString(serviceSelectCols) {
+			t.Fatalf("service hot upsert / selectCols missing %s", col)
+		}
+		if colRe.MatchString(hostMetadataUpsertSQL) || colRe.MatchString(serviceMetadataUpsertSQL) {
+			t.Fatalf("metadata upsert must not reference hot mutualization column %s", col)
+		}
+	}
+	for _, omitted := range []string{"hs.long_output,", "hs.long_output_dict_id", "hs.long_output_blob"} {
+		if strings.Contains(hostListSelectCols, omitted) {
+			t.Fatalf("hostListSelectCols must omit %q", omitted)
+		}
+	}
+	for _, omitted := range []string{"ss.long_output,", "ss.long_output_dict_id", "ss.long_output_blob"} {
+		if strings.Contains(serviceListSelectCols, omitted) {
+			t.Fatalf("serviceListSelectCols must omit %q", omitted)
+		}
+	}
+	if !strings.Contains(hostListSelectCols, "hs.long_output_sha256") || !strings.Contains(serviceListSelectCols, "ss.long_output_sha256") {
+		t.Fatal("list select cols must retain long_output_sha256")
+	}
 	for _, wantCol := range []string{"has_bp_rule", "bp_explanation"} {
 		if !strings.Contains(serviceHotUpsertSQL, wantCol) {
 			t.Fatalf("serviceHotUpsertSQL missing %s", wantCol)
@@ -193,6 +225,202 @@ func TestMigration0007_StaticChecks(t *testing.T) {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("0007 migration missing expected snippet %q", want)
 		}
+	}
+}
+
+func TestMigration0010_StaticChecks(t *testing.T) {
+	b, err := fs.ReadFile(migrationsFS, "migrations/0010_output_mutualization.sql")
+	if err != nil {
+		t.Fatalf("ReadFile 0010: %v", err)
+	}
+	sql := string(b)
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS output_dictionaries",
+		"dict_id",
+		"family_key",
+		"CHECK (kind IN ('zstd', 'raw'))",
+		"content_sha256",
+		"dict_bytes",
+		"sample_count",
+		"idx_output_dictionaries_family_created",
+		"ALTER TABLE host_states",
+		"ALTER TABLE service_states",
+		"long_output_dict_id",
+		"long_output_blob",
+		"long_output_sha256",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("0010 migration missing expected snippet %q", want)
+		}
+	}
+}
+
+func TestBrokBatchCoalescing_LongOutput(t *testing.T) {
+	plain := strings.Repeat("check-plugin-line host=web-01 status=ok metric=123\n", 40)
+	plainHash := outputcodec.SHA256Hex(plain)
+	otherHash := outputcodec.SHA256Hex(plain + "delta")
+	blob1 := []byte("zstd-blob-1")
+	blob2 := []byte("zstd-blob-2")
+
+	hostPayload := func(name, longOut string) json.RawMessage {
+		raw, err := json.Marshal(domain.HostStatus{Name: name, LongOutput: longOut})
+		if err != nil {
+			t.Fatalf("marshal host: %v", err)
+		}
+		return raw
+	}
+	svcPayload := func(host, desc, longOut string) json.RawMessage {
+		raw, err := json.Marshal(domain.ServiceStatus{HostName: host, Description: desc, LongOutput: longOut})
+		if err != nil {
+			t.Fatalf("marshal service: %v", err)
+		}
+		return raw
+	}
+
+	st := &brokBatchState{
+		hosts: make(map[string]fencedHost),
+		svcs:  make(map[domain.ServiceKey]fencedService),
+	}
+
+	// Host: zstd -> unchanged -> unchanged retains blob1.
+	if err := st.recordHostBrok(domain.Brok{Seq: 1, Type: domain.BrokHostStatus, Payload: hostPayload("h-chain", ""), LongOutputMode: domain.BrokLongOutputZstd, LongOutputDictID: 40001, LongOutputSHA256: plainHash, LongOutputBlob: blob1}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordHostBrok(domain.Brok{Seq: 2, Type: domain.BrokHostStatus, Payload: hostPayload("h-chain", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: plainHash}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordHostBrok(domain.Brok{Seq: 3, Type: domain.BrokHostStatus, Payload: hostPayload("h-chain", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: plainHash}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.hosts["h-chain"]; got.seq != 3 || got.pre == nil || got.pre.mode != domain.BrokLongOutputZstd || got.pre.dictID != 40001 || !bytes.Equal(got.pre.blob, blob1) {
+		t.Fatalf("h-chain unexpected coalesced entry: %+v", got)
+	}
+
+	// Host: plaintext -> unchanged with matching hash retains plaintext.
+	if err := st.recordHostBrok(domain.Brok{Seq: 1, Type: domain.BrokHostStatus, Payload: hostPayload("h-plain", plain)}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordHostBrok(domain.Brok{Seq: 2, Type: domain.BrokHostStatus, Payload: hostPayload("h-plain", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: plainHash}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.hosts["h-plain"]; got.seq != 2 || got.pre != nil || got.status.LongOutput != plain {
+		t.Fatalf("h-plain unexpected coalesced entry: seq=%d pre=%+v len=%d", got.seq, got.pre, len(got.status.LongOutput))
+	}
+
+	// Host: zstd -> unchanged with DIFFERENT hash does not carry forward blob1.
+	if err := st.recordHostBrok(domain.Brok{Seq: 1, Type: domain.BrokHostStatus, Payload: hostPayload("h-mismatch", ""), LongOutputMode: domain.BrokLongOutputZstd, LongOutputSHA256: plainHash, LongOutputBlob: blob1}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordHostBrok(domain.Brok{Seq: 2, Type: domain.BrokHostStatus, Payload: hostPayload("h-mismatch", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: otherHash}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.hosts["h-mismatch"]; got.pre == nil || got.pre.mode != domain.BrokLongOutputUnchanged || got.pre.sha256 != otherHash || len(got.pre.blob) != 0 {
+		t.Fatalf("h-mismatch unexpected coalesced entry: %+v", got.pre)
+	}
+
+	// Host: zstd -> clear empties pre and LongOutput.
+	if err := st.recordHostBrok(domain.Brok{Seq: 1, Type: domain.BrokHostStatus, Payload: hostPayload("h-clear", ""), LongOutputMode: domain.BrokLongOutputZstd, LongOutputSHA256: plainHash, LongOutputBlob: blob1}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordHostBrok(domain.Brok{Seq: 2, Type: domain.BrokHostStatus, Payload: hostPayload("h-clear", "")}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.hosts["h-clear"]; got.pre != nil || got.status.LongOutput != "" {
+		t.Fatalf("h-clear expected empty state, got pre=%+v long=%q", got.pre, got.status.LongOutput)
+	}
+
+	// Service: zstd -> zstd keeps newer blob; lower seq ignored.
+	sk := domain.ServiceKey{HostName: "web-01", Description: "HTTP"}
+	if err := st.recordServiceBrok(domain.Brok{Seq: 1, Type: domain.BrokServiceStatus, Payload: svcPayload("web-01", "HTTP", ""), LongOutputMode: domain.BrokLongOutputZstd, LongOutputSHA256: plainHash, LongOutputBlob: blob1}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordServiceBrok(domain.Brok{Seq: 3, Type: domain.BrokServiceStatus, Payload: svcPayload("web-01", "HTTP", ""), LongOutputMode: domain.BrokLongOutputZstd, LongOutputSHA256: otherHash, LongOutputBlob: blob2}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordServiceBrok(domain.Brok{Seq: 2, Type: domain.BrokServiceStatus, Payload: svcPayload("web-01", "HTTP", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: plainHash}, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.recordServiceBrok(domain.Brok{Seq: 4, Type: domain.BrokServiceStatus, Payload: svcPayload("web-01", "HTTP", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: otherHash}, 4); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.svcs[sk]; got.seq != 4 || got.pre == nil || got.pre.mode != domain.BrokLongOutputZstd || !bytes.Equal(got.pre.blob, blob2) || got.pre.sha256 != otherHash {
+		t.Fatalf("service coalescing mismatch: %+v", got)
+	}
+}
+
+func TestEncodeLongOutputForWrite_AndNilClose(t *testing.T) {
+	ctx := context.Background()
+
+	// Zero-value Store must be safe to Close and encode with nil codec.
+	empty := &Store{}
+	empty.Close()
+
+	codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{TrainMinSamples: 64})
+	if err != nil {
+		t.Fatalf("NewCodec: %v", err)
+	}
+	s := &Store{outputCodec: codec}
+	defer s.Close()
+
+	// Empty string clears all columns.
+	if p, id, blob, sha := s.encodeLongOutputForWrite(ctx, "cmd:test", "", nil); p != "" || id != 0 || len(blob) != 0 || sha != "" {
+		t.Fatalf("empty encode mismatch: p=%q id=%d blob=%d sha=%q", p, id, len(blob), sha)
+	}
+
+	// Short text stays plaintext with non-nil empty blob slice.
+	short := "short detail"
+	if p, id, blob, sha := s.encodeLongOutputForWrite(ctx, "cmd:test", short, nil); p != short || id != 0 || blob == nil || len(blob) != 0 || sha != outputcodec.SHA256Hex(short) {
+		t.Fatalf("short encode mismatch: p=%q id=%d blobNil=%v len=%d sha=%q", p, id, blob == nil, len(blob), sha)
+	}
+
+	// Unchanged sidecar returns empty plaintext/blob with hash.
+	wantSHA := outputcodec.SHA256Hex("sample")
+	if p, id, blob, sha := s.encodeLongOutputForWrite(ctx, "cmd:test", "ignored", &preEncodedLongOutput{mode: domain.BrokLongOutputUnchanged, sha256: wantSHA}); p != "" || id != 0 || blob == nil || len(blob) != 0 || sha != wantSHA {
+		t.Fatalf("unchanged encode mismatch: p=%q id=%d blobNil=%v sha=%q", p, id, blob == nil, sha)
+	}
+
+	// Pre-encoded dictID > 0 passes through untouched without decompressing.
+	opaque := []byte("opaque-not-zstd")
+	if p, id, blob, sha := s.encodeLongOutputForWrite(ctx, "cmd:test", "", &preEncodedLongOutput{mode: domain.BrokLongOutputZstd, dictID: 54321, sha256: wantSHA, blob: opaque}); p != "" || id != 54321 || !bytes.Equal(blob, opaque) || sha != wantSHA {
+		t.Fatalf("dict passthrough mismatch: p=%q id=%d blob=%q sha=%q", p, id, blob, sha)
+	}
+
+	// Standalone zstd blob is upgraded to active family dictionary when available.
+	fam := "cmd:check_upgrade"
+	var samples [][]byte
+	for i := range 12 {
+		samples = append(samples, []byte(fmt.Sprintf("service check report node=%02d region=eu-west-1 ", i)+strings.Repeat("pool=primary status=OK latency_ms=1.23 queue_depth=0\n", 40)))
+	}
+	dict, err := outputcodec.TrainDictionary(fam, samples)
+	if err != nil {
+		t.Fatalf("TrainDictionary: %v", err)
+	}
+	if err := codec.RegisterDictionary(dict); err != nil {
+		t.Fatalf("RegisterDictionary: %v", err)
+	}
+	target := string(samples[0])
+	targetSHA := outputcodec.SHA256Hex(target)
+	standaloneCodec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+	if err != nil {
+		t.Fatalf("NewCodec standalone: %v", err)
+	}
+	defer standaloneCodec.Close()
+	_, standaloneBlob, ok := standaloneCodec.Encode(fam, target)
+	if !ok {
+		t.Fatal("expected standalone compression to shrink target")
+	}
+	p, id, upgradedBlob, sha := s.encodeLongOutputForWrite(ctx, fam, "", &preEncodedLongOutput{
+		mode:   domain.BrokLongOutputZstd,
+		dictID: 0,
+		sha256: targetSHA,
+		blob:   standaloneBlob,
+	})
+	if p != "" || id != dict.ID || sha != targetSHA || len(upgradedBlob) == 0 {
+		t.Fatalf("expected standalone upgrade to dict %d, got p=%q id=%d len=%d sha=%q", dict.ID, p, id, len(upgradedBlob), sha)
+	}
+	decoded, err := codec.Decode(ctx, id, upgradedBlob)
+	if err != nil || decoded != target {
+		t.Fatalf("upgraded blob decode mismatch: err=%v eq=%v", err, decoded == target)
 	}
 }
 
@@ -1295,7 +1523,7 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("ReadDir migrations: %v", err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "0005_") || strings.HasPrefix(e.Name(), "0006_") || strings.HasPrefix(e.Name(), "0007_") || strings.HasPrefix(e.Name(), "0008_") || strings.HasPrefix(e.Name(), "0009_") {
+		if strings.HasPrefix(e.Name(), "0005_") || strings.HasPrefix(e.Name(), "0006_") || strings.HasPrefix(e.Name(), "0007_") || strings.HasPrefix(e.Name(), "0008_") || strings.HasPrefix(e.Name(), "0009_") || strings.HasPrefix(e.Name(), "0010_") {
 			continue
 		}
 		b, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
@@ -1561,5 +1789,218 @@ func TestPostgresStore_Migration0008MultiSchemaConstraints(t *testing.T) {
 	ov, err := st2.GetOverview(ctx)
 	if err != nil || ov.StorageBackend != "SQL Database" {
 		t.Fatalf("expected StorageBackend='SQL Database', got %+v err=%v", ov, err)
+	}
+}
+
+func TestPostgresStore_OutputMutualizationContract(t *testing.T) {
+	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	basePool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer basePool.Close()
+
+	storetest.TestOutputMutualizationContract(t, func() (store.Store, func()) {
+		t.Helper()
+		var randBuf [4]byte
+		if _, err := rand.Read(randBuf[:]); err != nil {
+			t.Fatalf("rand.Read: %v", err)
+		}
+		schema := fmt.Sprintf("shinken_om_%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
+		if _, err := basePool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+			t.Fatalf("create schema %s: %v", schema, err)
+		}
+		sep := "?"
+		if strings.Contains(dsn, "?") {
+			sep = "&"
+		}
+		st, err := OpenWithOptions(ctx, dsn+sep+"search_path="+schema, OpenOptions{AutoMigrate: true})
+		if err != nil {
+			_, _ = basePool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+			t.Fatalf("Open %s: %v", schema, err)
+		}
+		return st, func() {
+			st.Close()
+			_, _ = basePool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+		}
+	})
+}
+
+func TestPostgresStore_OutputDictionaryLazyLoadAndRetention(t *testing.T) {
+	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	basePool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer basePool.Close()
+
+	var randBuf [4]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	schema := fmt.Sprintf("shinken_dict_%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
+	if _, err := basePool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("create schema %s: %v", schema, err)
+	}
+	defer func() {
+		_, _ = basePool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+	}()
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	scopedDSN := dsn + sep + "search_path=" + schema
+
+	stA, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open stA: %v", err)
+	}
+	defer stA.Close()
+
+	makeReport := func(i int) string {
+		var b strings.Builder
+		for line := range 80 {
+			fmt.Fprintf(&b, "[OK] 2026-12-29T15:00:%02dZ node-%02d subsystem=worker-pool-%02d state=healthy pid=%d rss=%dMB latency=%.2fms\n",
+				i%60, i, line%12, 1000+i*13+line, 256+line*4, float64(line)*1.17+float64(i)*0.1)
+		}
+		return b.String()
+	}
+
+	family := outputcodec.FamilyKey(string(domain.ObjectHost), "check_diag", "")
+	samples := make([][]byte, 20)
+	for i := range samples {
+		samples[i] = []byte(makeReport(i))
+	}
+	dictRef, err := outputcodec.TrainDictionary(family, samples)
+	if err != nil {
+		t.Fatalf("TrainDictionary: %v", err)
+	}
+	if err := stA.SaveOutputDictionary(ctx, dictRef); err != nil {
+		t.Fatalf("SaveOutputDictionary dictRef: %v", err)
+	}
+	if err := stA.OutputCodec().RegisterDictionary(dictRef); err != nil {
+		t.Fatalf("RegisterDictionary dictRef: %v", err)
+	}
+
+	// Open stB BEFORE dictRef? No, create a codec-empty stB by opening first then inserting dictRef via stA,
+	// proving HA peer B lazy-loads unknown dictID from PostgreSQL on read!
+	stB, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: false})
+	if err != nil {
+		t.Fatalf("Open stB: %v", err)
+	}
+	defer stB.Close()
+
+	// Insert a second dictionary AFTER stB opened so stB definitely doesn't have it cached in RAM.
+	dict2Bytes := append([]byte(makeReport(99)), []byte("EXTRA-V2-MARKER\n")...)
+	dict2 := outputcodec.Dictionary{
+		ID:            outputcodec.DeterministicDictID(family, dict2Bytes),
+		FamilyKey:     family,
+		Kind:          outputcodec.DictKindRaw,
+		ContentSHA256: outputcodec.SHA256Hex(string(dict2Bytes)),
+		Bytes:         dict2Bytes,
+		SampleCount:   1,
+		CreatedAt:     time.Now().UTC().Add(time.Minute),
+		LastUsedAt:    time.Now().UTC().Add(time.Minute),
+	}
+	if dict2.ID == dictRef.ID {
+		t.Fatalf("expected distinct dict IDs")
+	}
+	if err := stA.SaveOutputDictionary(ctx, dict2); err != nil {
+		t.Fatalf("SaveOutputDictionary dict2: %v", err)
+	}
+	if err := stA.OutputCodec().RegisterDictionary(dict2); err != nil {
+		t.Fatalf("RegisterDictionary dict2: %v", err)
+	}
+
+	wantText := makeReport(42) + "EXTRA-V2-MARKER\n"
+	now := time.Now().UTC()
+	if err := stA.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "lazy-host", CheckCommand: "check_diag", Realm: "All",
+		State: domain.HostUp, Output: "OK", LongOutput: wantText, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertHostStatus lazy-host: %v", err)
+	}
+
+	// Verify stA actually stored a compressed blob referencing dict2.
+	var storedDictID int32
+	var storedBlobLen int
+	if err := stA.pool.QueryRow(ctx, "SELECT long_output_dict_id, length(long_output_blob) FROM host_states WHERE name = 'lazy-host'").Scan(&storedDictID, &storedBlobLen); err != nil {
+		t.Fatalf("inspect stored blob: %v", err)
+	}
+	if storedDictID != dict2.ID || storedBlobLen == 0 || storedBlobLen >= len(wantText) {
+		t.Fatalf("expected compressed blob with dict2=%d, got dict=%d blobLen=%d plainLen=%d", dict2.ID, storedDictID, storedBlobLen, len(wantText))
+	}
+
+	// stB did not have dict2 in RAM; reading must lazy-load it from output_dictionaries and decode verbatim.
+	gotB, err := stB.GetHost(ctx, "lazy-host")
+	if err != nil {
+		t.Fatalf("stB.GetHost lazy-host: %v", err)
+	}
+	if gotB.LongOutput != wantText {
+		t.Fatalf("stB decoded LongOutput mismatch: got len=%d want len=%d", len(gotB.LongOutput), len(wantText))
+	}
+
+	// Retention pruning test:
+	// - dictRef: old (30d ago), unreferenced, NOT newest -> MUST BE PRUNED.
+	// - dictRefActive: old (30d ago), referenced by host -> MUST BE KEPT.
+	// - dict2: old (30d ago), newest in family -> MUST BE KEPT.
+	activeBytes := append([]byte(makeReport(77)), []byte("OLD-ACTIVE-MARKER\n")...)
+	dictOldActive := outputcodec.Dictionary{
+		ID:            outputcodec.DeterministicDictID(family, activeBytes),
+		FamilyKey:     family,
+		Kind:          outputcodec.DictKindRaw,
+		ContentSHA256: outputcodec.SHA256Hex(string(activeBytes)),
+		Bytes:         activeBytes,
+		SampleCount:   1,
+		CreatedAt:     now.Add(-35 * 24 * time.Hour),
+		LastUsedAt:    now.Add(-35 * 24 * time.Hour),
+	}
+	if err := stA.SaveOutputDictionary(ctx, dictOldActive); err != nil {
+		t.Fatalf("SaveOutputDictionary dictOldActive: %v", err)
+	}
+	if err := stA.OutputCodec().RegisterDictionary(dictOldActive); err != nil {
+		t.Fatalf("RegisterDictionary dictOldActive: %v", err)
+	}
+	// Force host 'active-old-host' to reference dictOldActive specifically.
+	if err := stA.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "active-old-host", CheckCommand: "check_diag", Realm: "All",
+		State: domain.HostUp, Output: "OK", LongOutput: string(activeBytes), UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertHostStatus active-old-host: %v", err)
+	}
+	if _, err := stA.pool.Exec(ctx, "UPDATE host_states SET long_output_dict_id = $1 WHERE name = 'active-old-host'", dictOldActive.ID); err != nil {
+		t.Fatalf("pin host to dictOldActive: %v", err)
+	}
+	// Backdate all 3 dictionaries well beyond 7-day perfdataCutoff.
+	if _, err := stA.pool.Exec(ctx, "UPDATE output_dictionaries SET last_used_at = $1, created_at = $2 WHERE dict_id = $3", now.Add(-40*24*time.Hour), now.Add(-40*24*time.Hour), dictRef.ID); err != nil {
+		t.Fatalf("backdate dictRef: %v", err)
+	}
+	if _, err := stA.pool.Exec(ctx, "UPDATE output_dictionaries SET last_used_at = $1, created_at = $2 WHERE dict_id = $3", now.Add(-35*24*time.Hour), now.Add(-35*24*time.Hour), dictOldActive.ID); err != nil {
+		t.Fatalf("backdate dictOldActive: %v", err)
+	}
+	if _, err := stA.pool.Exec(ctx, "UPDATE output_dictionaries SET last_used_at = $1, created_at = $2 WHERE dict_id = $3", now.Add(-30*24*time.Hour), now.Add(-30*24*time.Hour), dict2.ID); err != nil {
+		t.Fatalf("backdate dict2: %v", err)
+	}
+
+	if _, err := stA.RunRetentionMaintenance(ctx, store.DefaultRetentionPolicy()); err != nil {
+		t.Fatalf("RunRetentionMaintenance: %v", err)
+	}
+	if _, err := stA.GetOutputDictionary(ctx, dictRef.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected stale unreferenced dictRef (%d) to be pruned, err=%v", dictRef.ID, err)
+	}
+	if _, err := stA.GetOutputDictionary(ctx, dictOldActive.ID); err != nil {
+		t.Fatalf("expected referenced old dictOldActive (%d) to be kept, err=%v", dictOldActive.ID, err)
+	}
+	if _, err := stA.GetOutputDictionary(ctx, dict2.ID); err != nil {
+		t.Fatalf("expected newest dict2 (%d) to be kept, err=%v", dict2.ID, err)
 	}
 }
