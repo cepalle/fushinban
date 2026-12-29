@@ -30,6 +30,16 @@ func ServiceNode(host, desc string) GraphNodeID {
 	return GraphNodeID{ObjectType: domain.ObjectService, HostName: host, ServiceDesc: desc}
 }
 
+func compareNodeID(a, b GraphNodeID) int {
+	if c := cmp.Compare(a.ObjectType, b.ObjectType); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.HostName, b.HostName); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.ServiceDesc, b.ServiceDesc)
+}
+
 func (id GraphNodeID) String() string {
 	if id.ObjectType == domain.ObjectService {
 		return id.HostName + "/" + id.ServiceDesc
@@ -69,6 +79,7 @@ type DependencyGraph struct {
 	depMeta     [][]depEdgeCond     // OR-list of dependency edge conditions per (from, to, kind)
 	hasDepMeta  bool
 	parents     map[string][]string // child host -> parent hosts
+	children    map[string][]string // parent host -> child hosts
 	edges       []Edge
 	edgeSet     map[Edge]int32
 
@@ -111,6 +122,7 @@ func New(
 		upIdx:       make([][]uint32, 0, estNodes),
 		downIdx:     make([][]uint32, 0, estNodes),
 		parents:     make(map[string][]string, len(hosts)),
+		children:    make(map[string][]string, len(hosts)),
 		edges:       make([]Edge, 0, estNodes),
 		edgeSet:     make(map[Edge]int32, estNodes),
 	}
@@ -121,6 +133,7 @@ func New(
 		if len(h.Parents) > 0 {
 			g.parents[h.Name] = append(g.parents[h.Name], h.Parents...)
 			for _, p := range h.Parents {
+				g.children[p] = append(g.children[p], h.Name)
 				g.addEdge(HostNode(p), id, domain.EdgeKindParent, nil)
 			}
 		}
@@ -515,22 +528,29 @@ func collectDirtyAndUnhealthy(
 
 // updateHostReachability detects host UNREACHABLE state ONLY when ALL listed parents
 // are present in hosts and DOWN/UNREACHABLE (absent parents may live on another scheduler).
+// Uses a worklist BFS over parent->child edges so acyclic propagation runs in O(U + E_U).
 func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostStatus, unhealthyHostNames []string) {
 	if len(unhealthyHostNames) == 0 {
 		return
 	}
-	for range len(unhealthyHostNames) + 1 {
-		changed := false
-		for _, name := range unhealthyHostNames {
-			h := hosts[name]
-			parents := g.parents[name]
-			if len(parents) == 0 {
-				if h.State == domain.HostUnreachable {
-					h.State = domain.HostDown
-					changed = true
-				}
-				continue
-			}
+	queue := make([]string, 0, len(unhealthyHostNames))
+	inQueue := make(map[string]bool, len(unhealthyHostNames))
+	for _, name := range unhealthyHostNames {
+		if !inQueue[name] {
+			inQueue[name] = true
+			queue = append(queue, name)
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		name := queue[head]
+		inQueue[name] = false
+		h := hosts[name]
+		if h == nil || !h.State.IsProblem() {
+			continue
+		}
+		parents := g.parents[name]
+		desired := domain.HostDown
+		if len(parents) > 0 {
 			allParentsDown := true
 			for _, p := range parents {
 				ps, ok := hosts[p]
@@ -539,16 +559,19 @@ func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostSt
 					break
 				}
 			}
-			if allParentsDown && h.State != domain.HostUnreachable {
-				h.State = domain.HostUnreachable
-				changed = true
-			} else if !allParentsDown && h.State == domain.HostUnreachable {
-				h.State = domain.HostDown
-				changed = true
+			if allParentsDown {
+				desired = domain.HostUnreachable
 			}
 		}
-		if !changed {
-			break
+		if h.State == desired {
+			continue
+		}
+		h.State = desired
+		for _, child := range g.children[name] {
+			if cs := hosts[child]; cs != nil && cs.State.IsProblem() && !inQueue[child] {
+				inQueue[child] = true
+				queue = append(queue, child)
+			}
 		}
 	}
 }
@@ -848,9 +871,9 @@ func (g *DependencyGraph) electCycleRoots(
 	var sccCount int32
 	var sccMinNode []uint32
 
-	// Sort candidates deterministically before Tarjan traversal.
+	// Sort candidates deterministically by canonical GraphNodeID before Tarjan traversal.
 	slices.SortFunc(g.cycleCand, func(a, b uint32) int {
-		return cmp.Compare(g.nodeStrs[a], g.nodeStrs[b])
+		return compareNodeID(g.nodeIDs[a], g.nodeIDs[b])
 	})
 
 	for _, start := range g.cycleCand {
@@ -914,7 +937,7 @@ func (g *DependencyGraph) electCycleRoots(
 					g.sccStack = g.sccStack[:len(g.sccStack)-1]
 					g.sccOnStack[w] = false
 					g.sccID[w] = id
-					if g.nodeStrs[w] < g.nodeStrs[minNode] {
+					if compareNodeID(g.nodeIDs[w], g.nodeIDs[minNode]) < 0 {
 						minNode = w
 					}
 					if w == u {

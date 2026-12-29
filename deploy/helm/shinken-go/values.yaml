@@ -147,7 +147,10 @@ networkPolicy:
   dnsNamespaceSelector: {}
   # Optional namespace selector for Ingress controller pods reaching Web :8080 (empty allows all namespaces).
   ingressControllerNamespaceSelector: {}
-  # Optional namespace selector for Prometheus pods scraping Broker :8090 /metrics.
+  # Optional NetworkPolicyPeer list restricting egress to external PostgreSQL when postgresql.enabled=false.
+  # Example: [{ ipBlock: { cidr: 10.20.0.0/24 } }]
+  externalPostgresPeers: []
+  # Optional namespace selector for Prometheus pods scraping Broker :8090 /metrics or daemon PodMonitor.
   prometheusNamespaceSelector: {}
   # CIDR blocks permitted to reach Receiver NSCA :5667 when receiver.nsca.enabled is true.
   # When empty, defaults to private RFC1918 CIDRs (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).

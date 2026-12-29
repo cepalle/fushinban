@@ -468,6 +468,12 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 	if !ok {
 		return t, true
 	}
+	// A missing excluded period evaluates as active (fail-closed) and permanently blocks tp.
+	for _, ex := range tp.Exclude {
+		if _, exists := e.periods[ex]; !exists {
+			return time.Time{}, false
+		}
+	}
 	limit := t.Add(366 * 24 * time.Hour)
 	cur := t.Add(time.Minute)
 	for cur.Before(limit) {
@@ -516,7 +522,10 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 		var activeMemo map[string]bool
 		var endMemo map[string]time.Time
 		var hitCycle bool
-		next := e.nextAfterExclusion(tp, cur, stackBuf[:0], &activeMemo, &endMemo, &hitCycle)
+		next, permanent := e.nextAfterExclusion(tp, cur, stackBuf[:0], &activeMemo, &endMemo, &hitCycle)
+		if permanent {
+			return time.Time{}, false
+		}
 		if !next.After(cur) {
 			next = cur.Add(time.Minute)
 		}
@@ -527,6 +536,7 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 
 // nextAfterExclusion computes the earliest time > cur when an active exclusion
 // blocking tp could end, avoiding 1-minute stepping over long excluded intervals.
+// Returns permanent=true when a missing excluded period permanently blocks tp.
 func (e *Evaluator) nextAfterExclusion(
 	tp domain.TimePeriod,
 	cur time.Time,
@@ -534,13 +544,13 @@ func (e *Evaluator) nextAfterExclusion(
 	activeMemo *map[string]bool,
 	endMemo *map[string]time.Time,
 	hitCycle *bool,
-) time.Time {
+) (time.Time, bool) {
 	visited = append(visited, tp.Name)
 	var jump time.Time
 	for _, exName := range tp.Exclude {
 		exTP, ok := e.periods[exName]
 		if !ok {
-			continue
+			return time.Time{}, true
 		}
 		if !e.isActive(exName, cur, visited, activeMemo, hitCycle) {
 			continue
@@ -551,9 +561,9 @@ func (e *Evaluator) nextAfterExclusion(
 		}
 	}
 	if jump.IsZero() {
-		return cur.Add(time.Minute)
+		return cur.Add(time.Minute), false
 	}
-	return jump
+	return jump, false
 }
 
 // activeBlockEnd returns the earliest time > cur where tp (known active at cur)
@@ -628,8 +638,8 @@ func (e *Evaluator) activeBlockEndMemo(
 		}
 		subRanges := dayRangesFor(subTP, cur)
 		if inRanges(minOfDay, subRanges) {
-			cand := e.nextAfterExclusion(subTP, cur, visited, activeMemo, endMemo, &subCycle)
-			if cand.After(cur) && cand.Before(end) {
+			cand, permanent := e.nextAfterExclusion(subTP, cur, visited, activeMemo, endMemo, &subCycle)
+			if !permanent && cand.After(cur) && cand.Before(end) {
 				end = cand
 			}
 			continue

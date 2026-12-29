@@ -165,12 +165,25 @@ func (m *httpRequestMetrics) record(method, pattern string, status int, dur time
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
@@ -393,7 +406,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/auth/session", s.sessionLimiter.Middleware(s.handleAuthSession))
 	m.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
 	m.HandleFunc("GET /api/v1/users", s.requireRole([]string{"admin"}, s.handleListUsers))
-	m.HandleFunc("POST /api/v1/users", s.requireRole([]string{"admin"}, s.handleCreateUser))
+	m.HandleFunc("POST /api/v1/users", s.configLimiter.Middleware(s.requireRole([]string{"admin"}, s.handleCreateUser)))
 	m.HandleFunc("PUT /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleUpdateUser))
 	m.HandleFunc("PATCH /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleUpdateUser))
 	m.HandleFunc("DELETE /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleDeleteUser))
@@ -405,8 +418,8 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/services", s.requireAuth(s.handleListServices))
 	m.HandleFunc("GET /api/v1/services/{host}/{service}", s.requireAuth(s.handleGetService))
 	m.HandleFunc("GET /api/v1/problems", s.requireAuth(s.handleProblems))
-	m.HandleFunc("GET /api/v1/perfdata", s.requireAuth(s.handlePerfdata))
-	m.HandleFunc("GET /api/v1/history", s.requireAuth(s.handleHistory))
+	m.HandleFunc("GET /api/v1/perfdata", s.configReadLimiter.Middleware(s.requireAuth(s.handlePerfdata)))
+	m.HandleFunc("GET /api/v1/history", s.configReadLimiter.Middleware(s.requireAuth(s.handleHistory)))
 	m.HandleFunc("GET /api/v1/contact-downtimes", s.requireAuth(s.handleListContactDowntimes))
 	m.HandleFunc("POST /api/v1/livestatus", s.livestatusLimiter.Middleware(s.requireAuth(s.handleLivestatus)))
 	m.HandleFunc("POST /api/v1/stream/ticket", s.ticketLimiter.Middleware(s.requireAuth(s.handleCreateStreamTicket)))
@@ -420,7 +433,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/config/contacts", s.requireAuth(s.handleListConfigContacts))
 	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.requireAuth(s.handleValidateConfig)))
 	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.requireAuth(s.handleMigrateConfig)))
-	m.HandleFunc("POST /api/v1/config/reload", s.requireRole(adminOnly, s.handleReloadConfig))
+	m.HandleFunc("POST /api/v1/config/reload", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleReloadConfig)))
 	m.HandleFunc("GET /api/v1/config/files", s.requireRole(adminOnly, s.handleListConfigFiles))
 	m.HandleFunc("GET /api/v1/config/file", s.requireRole(adminOnly, s.handleGetConfigFile))
 	m.HandleFunc("PUT /api/v1/config/file", s.requireRole(adminOnly, s.handleSaveConfigFile))
@@ -434,7 +447,7 @@ func (s *Server) routes() {
 
 	// Storage retention & maintenance (admin-only).
 	m.HandleFunc("GET /api/v1/admin/maintenance/stats", s.requireRole(adminOnly, s.handleMaintenanceStats))
-	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.requireRole(adminOnly, s.handleMaintenancePrune))
+	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleMaintenancePrune)))
 	m.HandleFunc("DELETE /api/v1/admin/output-dictionaries/{id}", s.requireRole(adminOnly, s.handleDeleteOutputDictionary))
 
 	// Operator commands (operator+, rate limited).
@@ -459,11 +472,11 @@ func (s *Server) routes() {
 
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
+	h = s.recoverMiddleware(h)
 	h = s.metricsMiddleware(h)
 	h = s.writeDeadlineMiddleware(h)
 	h = s.corsMiddleware(h)
 	h = s.securityHeadersMiddleware(h)
-	h = s.recoverMiddleware(h)
 	h = s.requestIDMiddleware(h)
 	return h
 }
@@ -814,6 +827,9 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 					"panic", rec,
 					"stack", string(debug.Stack()),
 				)
+				if cw, ok := w.(*statusCaptureWriter); ok && cw.wroteHeader {
+					return
+				}
 				writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "internal server error")
 			}
 		}()

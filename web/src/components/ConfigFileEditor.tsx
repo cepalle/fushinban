@@ -17,6 +17,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ApiError, api } from '../api/client';
+import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser, ConfigRevision, ValidationIssue } from '../api/types';
 
 interface DiffLine {
@@ -132,7 +133,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     isLoading: loadingFiles,
     error: filesError,
   } = useQuery({
-    queryKey: ['config-files'],
+    queryKey: queryKeys.configFiles,
     queryFn: api.listConfigFiles,
     enabled: isAdmin,
     retry: false,
@@ -141,6 +142,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const files = useMemo(() => filesResp?.files ?? [], [filesResp]);
 
   const [selectedPath, setSelectedPath] = useState<string>('');
+  const [loadedPath, setLoadedPath] = useState<string>('');
   const [creatingNew, setCreatingNew] = useState(false);
   const [newFilePath, setNewFilePath] = useState('');
   const [editorContent, setEditorContent] = useState('');
@@ -162,6 +164,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [rollingBackId, setRollingBackId] = useState<number | null>(null);
   const [rollbackBanner, setRollbackBanner] = useState('');
   const [rollbackError, setRollbackError] = useState('');
+  const [pendingAction, setPendingAction] = useState<{ label: string; run: () => void } | null>(
+    null,
+  );
   const loadReqIdRef = useRef(0);
   const saveReqIdRef = useRef(0);
   const deleteReqIdRef = useRef(0);
@@ -173,9 +178,10 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     selectedPathRef.current = selectedPath;
   }, [selectedPath]);
 
+  const hasLoadedSelected = creatingNew || (Boolean(selectedPath) && loadedPath === selectedPath);
   const isDirty = creatingNew
     ? newFilePath.trim() !== '' || editorContent !== savedContent
-    : Boolean(selectedPath) && editorContent !== savedContent;
+    : hasLoadedSelected && editorContent !== savedContent;
   const isConflictError =
     saveErrorCode === 'conflict' ||
     saveErrorCode === 'sha256_mismatch' ||
@@ -200,16 +206,29 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [isDirty]);
 
-  const confirmDiscardIfDirty = useCallback((): boolean => {
-    if (!isDirty) return true;
-    return window.confirm('You have unsaved changes. Discard them and continue?');
-  }, [isDirty]);
+  const runOrConfirmDiscard = useCallback(
+    (label: string, action: () => void) => {
+      if (!isDirty) {
+        setPendingAction(null);
+        action();
+        return;
+      }
+      setPendingAction({ label, run: action });
+    },
+    [isDirty],
+  );
 
   const revFilterPath =
     filterRevsBySelected && selectedPath && !creatingNew ? selectedPath : undefined;
 
-  const { data: revisions = [], isLoading: loadingRevisions } = useQuery({
-    queryKey: ['config-revisions', revFilterPath ?? '__all__'],
+  const {
+    data: revisions = [],
+    isLoading: loadingRevisions,
+    isError: revisionsIsError,
+    error: revisionsError,
+    refetch: refetchRevisions,
+  } = useQuery({
+    queryKey: queryKeys.configRevisions(revFilterPath ?? '__all__'),
     queryFn: () => api.listConfigRevisions(revFilterPath),
     enabled: isAdmin,
     retry: false,
@@ -224,8 +243,10 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const loadFile = useCallback(async (path: string) => {
     const reqId = ++loadReqIdRef.current;
     setSelectedPath(path);
+    setLoadedPath('');
     setCreatingNew(false);
     setConfirmDelete(false);
+    setPendingAction(null);
     setSaveError('');
     setSaveErrorCode('');
     setSaveIssues([]);
@@ -234,12 +255,18 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
       const entry = await api.getConfigFile(path);
       if (reqId !== loadReqIdRef.current) return;
       const content = entry.content ?? '';
+      setLoadedPath(entry.path || path);
       setEditorContent(content);
       setSavedContent(content);
       setLoadedSha(entry.sha256);
       setLoadedUpdatedAt(entry.updated_at);
     } catch (err) {
       if (reqId !== loadReqIdRef.current) return;
+      setLoadedPath('');
+      setEditorContent('');
+      setSavedContent('');
+      setLoadedSha('');
+      setLoadedUpdatedAt('');
       setSaveError(err instanceof Error ? err.message : `Failed to load ${path}`);
     } finally {
       if (reqId === loadReqIdRef.current) {
@@ -251,10 +278,11 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const handleSelectFile = useCallback(
     (path: string) => {
       if (!creatingNew && path === selectedPath) return;
-      if (!confirmDiscardIfDirty()) return;
-      void loadFile(path);
+      runOrConfirmDiscard(`switch to ${path}`, () => {
+        void loadFile(path);
+      });
     },
-    [creatingNew, selectedPath, confirmDiscardIfDirty, loadFile],
+    [creatingNew, selectedPath, runOrConfirmDiscard, loadFile],
   );
 
   useEffect(() => {
@@ -265,22 +293,25 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   }, [files, creatingNew, selectedPath, loadFile]);
 
   const startNewFile = () => {
-    if (!confirmDiscardIfDirty()) return;
-    loadReqIdRef.current += 1;
-    setLoadingFile(false);
-    setCreatingNew(true);
-    setSelectedPath('');
-    setNewFilePath('');
-    setEditorContent(newFileTemplate);
-    setSavedContent(newFileTemplate);
-    setLoadedSha('');
-    setLoadedUpdatedAt('');
-    setCommitMessage('');
-    setConfirmDelete(false);
-    setSaveSuccess('');
-    setSaveError('');
-    setSaveErrorCode('');
-    setSaveIssues([]);
+    runOrConfirmDiscard('create a new .cfg file', () => {
+      loadReqIdRef.current += 1;
+      setLoadingFile(false);
+      setCreatingNew(true);
+      setSelectedPath('');
+      setLoadedPath('');
+      setNewFilePath('');
+      setEditorContent(newFileTemplate);
+      setSavedContent(newFileTemplate);
+      setLoadedSha('');
+      setLoadedUpdatedAt('');
+      setCommitMessage('');
+      setConfirmDelete(false);
+      setPendingAction(null);
+      setSaveSuccess('');
+      setSaveError('');
+      setSaveErrorCode('');
+      setSaveIssues([]);
+    });
   };
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -338,15 +369,12 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         // Optimistic concurrency lock when updating an existing file.
         ...(!creatingNew && loadedSha ? { expected_sha256: loadedSha } : {}),
       });
-      void Promise.all([
-        qc.invalidateQueries({ queryKey: ['config-files'] }),
-        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
-        qc.invalidateQueries({ queryKey: ['config'] }),
-        qc.invalidateQueries({ queryKey: ['topology'] }),
-      ]);
+      void invalidateAfterConfigChange(qc);
       if (editorEpoch !== loadReqIdRef.current) return;
+      const savedPath = res.path || targetPath;
       setCreatingNew(false);
-      setSelectedPath(res.path || targetPath);
+      setSelectedPath(savedPath);
+      setLoadedPath(savedPath);
       setSavedContent(editorContent);
       setLoadedSha(res.sha256);
       setLoadedUpdatedAt(new Date().toISOString());
@@ -383,15 +411,11 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     setSaveSuccess('');
     try {
       await api.deleteConfigFile(targetPath, loadedSha || undefined);
-      void Promise.all([
-        qc.invalidateQueries({ queryKey: ['config-files'] }),
-        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
-        qc.invalidateQueries({ queryKey: ['config'] }),
-        qc.invalidateQueries({ queryKey: ['topology'] }),
-      ]);
+      void invalidateAfterConfigChange(qc);
       if (editorEpoch !== loadReqIdRef.current) return;
       setConfirmDelete(false);
       setSelectedPath('');
+      setLoadedPath('');
       setEditorContent('');
       setSavedContent('');
       setLoadedSha('');
@@ -413,9 +437,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     }
   };
 
-  const handleRollback = async (rev: ConfigRevision) => {
-    if (!isAdmin) return;
-    if (!confirmDiscardIfDirty()) return;
+  const executeRollback = async (rev: ConfigRevision) => {
     const revPath = rev.path;
     const expectedEpoch = loadReqIdRef.current;
     setRollingBackId(rev.id);
@@ -428,12 +450,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           res.config_hash ? ` · config ${res.config_hash}` : ''
         }${res.message ? ` · ${res.message}` : ''}`,
       );
-      void Promise.all([
-        qc.invalidateQueries({ queryKey: ['config-files'] }),
-        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
-        qc.invalidateQueries({ queryKey: ['config'] }),
-        qc.invalidateQueries({ queryKey: ['topology'] }),
-      ]);
+      void invalidateAfterConfigChange(qc);
       if (selectedPathRef.current === revPath && expectedEpoch === loadReqIdRef.current) {
         await loadFile(revPath);
       }
@@ -444,6 +461,13 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     } finally {
       setRollingBackId(null);
     }
+  };
+
+  const handleRollback = (rev: ConfigRevision) => {
+    if (!isAdmin) return;
+    runOrConfirmDiscard(`roll back to revision #${rev.id}`, () => {
+      void executeRollback(rev);
+    });
   };
 
   const activeTargetPath = creatingNew ? newFilePath : selectedPath;
@@ -469,8 +493,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <button
             type="button"
             onClick={() => {
-              void qc.invalidateQueries({ queryKey: ['config-files'] });
-              void qc.invalidateQueries({ queryKey: ['config-revisions'] });
+              void qc.invalidateQueries({ queryKey: queryKeys.configFiles });
+              void qc.invalidateQueries({ queryKey: queryKeys.configRevisions() });
             }}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
@@ -596,7 +620,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                 ) : (
                   <button
                     type="button"
-                    disabled={saving || deleting}
+                    disabled={saving || deleting || loadingFile || !hasLoadedSelected}
                     onClick={() => setConfirmDelete(true)}
                     className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                   >
@@ -629,7 +653,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               onKeyDown={handleEditorKeyDown}
               onScroll={handleEditorScroll}
               readOnly={!isAdmin}
-              disabled={loadingFile || (!creatingNew && !selectedPath)}
+              disabled={loadingFile || !hasLoadedSelected}
               placeholder={
                 loadingFile
                   ? 'Loading file content…'
@@ -657,7 +681,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                 id="cfg-commit-message"
                 value={commitMessage}
                 onChange={(e) => setCommitMessage(e.target.value)}
-                disabled={!isAdmin || (!creatingNew && !selectedPath)}
+                disabled={!isAdmin || loadingFile || !hasLoadedSelected}
                 placeholder="Describe this configuration change…"
                 className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs focus:border-sky-500 focus:outline-none disabled:opacity-60"
               />
@@ -666,7 +690,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             {isAdmin ? (
               <button
                 type="submit"
-                disabled={saving || loadingFile || !activeTargetPath.trim()}
+                disabled={saving || loadingFile || !hasLoadedSelected || !activeTargetPath.trim()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <Save className="h-3.5 w-3.5" aria-hidden="true" />
@@ -676,6 +700,39 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               <span className="text-xs text-slate-500">Admin role required to save changes.</span>
             )}
           </div>
+
+          {pendingAction && (
+            <div
+              role="alertdialog"
+              aria-label="Discard unsaved changes"
+              data-testid="discard-confirm-banner"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200"
+            >
+              <span>
+                You have unsaved changes. Discard them and {pendingAction.label}?
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const action = pendingAction.run;
+                    setPendingAction(null);
+                    action();
+                  }}
+                  className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-500"
+                >
+                  Discard &amp; Continue
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingAction(null)}
+                  className="rounded-md border border-amber-500/40 px-2.5 py-1 text-[11px] font-semibold hover:bg-amber-500/20"
+                >
+                  Keep Editing
+                </button>
+              </div>
+            </div>
+          )}
 
           {saveSuccess && (
             <div
@@ -787,6 +844,24 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
         {loadingRevisions ? (
           <div className="py-6 text-center text-xs text-slate-400">Loading revision history…</div>
+        ) : revisionsIsError ? (
+          <div
+            role="alert"
+            data-testid="revisions-error-banner"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-xs text-rose-700 dark:text-rose-300"
+          >
+            <span>
+              Failed to load revision history:{' '}
+              {revisionsError instanceof Error ? revisionsError.message : 'request error'}
+            </span>
+            <button
+              type="button"
+              onClick={() => void refetchRevisions()}
+              className="rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 font-semibold hover:bg-rose-500/25"
+            >
+              Retry
+            </button>
+          </div>
         ) : revisions.length === 0 ? (
           <div className="py-6 text-center text-xs text-slate-500">
             No configuration revisions recorded yet. Save an edit above to create the first
@@ -838,7 +913,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                         <button
                           type="button"
                           disabled={rollingBackId !== null || saving || deleting}
-                          onClick={() => void handleRollback(rev)}
+                          onClick={() => handleRollback(rev)}
                           className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                         >
                           <RotateCcw className="h-3 w-3" aria-hidden="true" />

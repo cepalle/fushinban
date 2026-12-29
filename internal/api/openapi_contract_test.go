@@ -146,6 +146,17 @@ func TestOpenAPI_CoversAllRouterEndpoints(t *testing.T) {
 		"get": true, "post": true, "put": true, "patch": true, "delete": true, "head": true, "options": true,
 	}
 
+	declaredTags := make(map[string]bool)
+	if rawTags, ok := doc["tags"].([]any); ok {
+		for _, item := range rawTags {
+			if tm, ok := item.(map[string]any); ok {
+				if name, _ := tm["name"].(string); name != "" {
+					declaredTags[name] = true
+				}
+			}
+		}
+	}
+
 	specRoutes := make(map[string]map[string]any)
 	opIDs := make(map[string]string)
 
@@ -179,6 +190,12 @@ func TestOpenAPI_CoversAllRouterEndpoints(t *testing.T) {
 			}
 			if tags, _ := op["tags"].([]any); len(tags) == 0 {
 				t.Errorf("%s: missing tags", key)
+			} else {
+				for _, tag := range tags {
+					if name, _ := tag.(string); !declaredTags[name] {
+						t.Errorf("%s: tag %q is not declared in top-level tags", key, name)
+					}
+				}
 			}
 			if resps, _ := op["responses"].(map[string]any); len(resps) == 0 {
 				t.Errorf("%s: missing responses", key)

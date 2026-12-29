@@ -63,6 +63,10 @@ func (s *Store) SaveOutputDictionary(ctx context.Context, dict outputcodec.Dicti
 		return fmt.Errorf("%w: output dictionary %d bytes are empty", store.ErrValidation, dict.ID)
 	}
 
+	if err := outputcodec.ValidateDictionary(dict); err != nil {
+		return fmt.Errorf("%w: %w", store.ErrValidation, err)
+	}
+
 	contentSHA := textenc.SanitizeUTF8(dict.ContentSHA256)
 	if contentSHA == "" {
 		contentSHA = outputcodec.SHA256Hex(string(dict.Bytes))
@@ -413,7 +417,7 @@ func (s *Store) trainAndPersistOutputDict(ctx context.Context, job outputTrainJo
 		if ctx.Err() != nil {
 			return
 		}
-		dict, err := outputcodec.TrainDictionaryWithSalt(job.familyKey, job.samples, salt)
+		dict, err := outputcodec.TrainPreRedactedDictionaryWithSalt(job.familyKey, job.samples, salt)
 		if err != nil {
 			if !errors.Is(err, outputcodec.ErrDictNoImprovement) && !errors.Is(err, outputcodec.ErrInsufficientSamples) {
 				slog.Warn("output dictionary training failed", "family_key", job.familyKey, "error", err)
@@ -504,6 +508,13 @@ func (s *Store) encodeLongOutputForWrite(ctx context.Context, familyKey, longOut
 				}
 				if dictFamily != familyKey {
 					return "", 0, []byte{}, "", false, fmt.Errorf("%w: dictionary %d belongs to family %q, expected %q", store.ErrValidation, pre.dictID, dictFamily, familyKey)
+				}
+				if preSHA == "" && s != nil && s.outputCodec != nil {
+					decoded, derr := s.outputCodec.Decode(ctx, pre.dictID, pre.blob)
+					if derr != nil {
+						return "", 0, []byte{}, "", false, fmt.Errorf("%w: decode dict zstd long_output: %w", store.ErrValidation, derr)
+					}
+					preSHA = outputcodec.SHA256Hex(decoded)
 				}
 				return "", pre.dictID, nonNilBytes(pre.blob), preSHA, false, nil
 			}

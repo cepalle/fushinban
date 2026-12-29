@@ -39,6 +39,8 @@ tags:
     description: Monitoring pack catalog and installation
   - name: Maintenance
     description: Storage retention statistics and rollup/pruning maintenance
+  - name: Admin
+    description: Admin-only dictionary and internal storage management
   - name: Commands
     description: Operator commands and passive check submission
   - name: Discovery
@@ -627,12 +629,6 @@ paths:
           required: true
           schema:
             type: string
-        - name: include_long_output
-          in: query
-          description: Include full long_output on nested services (host.long_output is always returned)
-          schema:
-            type: boolean
-            default: false
       responses:
         "200":
           description: Host status and related operational records
@@ -1133,6 +1129,17 @@ paths:
               schema:
                 type: object
                 properties:
+                  hash:
+                    type: string
+                  source:
+                    type: string
+                  loaded_at:
+                    type: string
+                    format: date-time
+                  counts:
+                    type: object
+                    additionalProperties:
+                      type: integer
                   hosts:
                     type: array
                     items:
@@ -1169,6 +1176,66 @@ paths:
                       type: object
                       additionalProperties: true
                   time_periods:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  realms:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  host_dependencies:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  service_dependencies:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  host_escalations:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  service_escalations:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  check_modulations:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  result_modulations:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  business_impact_modulations:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  macro_modulations:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  discovery_rules:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  notification_ways:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  triggers:
                     type: array
                     items:
                       type: object
@@ -1566,12 +1633,6 @@ paths:
           required: true
           schema:
             type: string
-        - name: include_long_output
-          in: query
-          description: Include full long_output on nested services (host.long_output is always returned)
-          schema:
-            type: boolean
-            default: false
       responses:
         "200":
           description: Pack installed and Arbiter reloaded
@@ -1603,9 +1664,21 @@ paths:
           schema:
             type: integer
             format: int32
+            minimum: 1
       responses:
         "200":
           description: Dictionary deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok, dict_id]
+                properties:
+                  ok:
+                    type: boolean
+                  dict_id:
+                    type: integer
+                    format: int32
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -1618,6 +1691,8 @@ paths:
           $ref: "#/components/responses/Conflict"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/admin/maintenance/stats:
     get:
@@ -1638,6 +1713,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/admin/maintenance/prune:
     post:

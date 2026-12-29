@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser, InstallPackResponse, PackManifest } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 
@@ -50,7 +51,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     error: loadError,
     refetch,
   } = useQuery({
-    queryKey: ['packs'],
+    queryKey: queryKeys.packs,
     queryFn: api.listPacks,
   });
   const packs = useMemo(() => packsData ?? [], [packsData]);
@@ -103,12 +104,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     try {
       const res = await api.installPack(packName);
       setBanner(res);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['packs'] }),
-        qc.invalidateQueries({ queryKey: ['config'] }),
-        qc.invalidateQueries({ queryKey: ['config-files'] }),
-        qc.invalidateQueries({ queryKey: ['topology'] }),
-      ]);
+      await invalidateAfterConfigChange(qc, { includePacks: true, includeRevisions: false });
     } catch (err) {
       setInstallError(err instanceof Error ? err.message : `Failed to install pack ${packName}`);
     } finally {
@@ -131,7 +127,7 @@ export const PacksPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </span>
           <button
             type="button"
-            onClick={() => void qc.invalidateQueries({ queryKey: ['packs'] })}
+            onClick={() => void qc.invalidateQueries({ queryKey: queryKeys.packs })}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <RefreshCw className="h-3.5 w-3.5" /> Refresh

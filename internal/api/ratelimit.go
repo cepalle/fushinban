@@ -427,14 +427,37 @@ func (lb *loginBackoff) RecordFailure(username, clientIP string) {
 		return
 	}
 
-	for len(lb.entries) >= loginBackoffMaxEntries {
-		back := lb.lru.Back()
-		if back == nil {
-			break
+	if len(lb.entries) >= loginBackoffMaxEntries {
+		// First reap expired/stale entries (>15m idle and not locked).
+		for back := lb.lru.Back(); back != nil && len(lb.entries) >= loginBackoffMaxEntries; {
+			prev := back.Prev()
+			old := back.Value.(*loginBackoffEntry)
+			if !now.Before(old.lockedUntil) && now.Sub(old.lastSeen) > 15*time.Minute {
+				delete(lb.entries, old.key)
+				lb.lru.Remove(back)
+			}
+			back = prev
 		}
-		old := back.Value.(*loginBackoffEntry)
-		delete(lb.entries, old.key)
-		lb.lru.Remove(back)
+		// If still full, prefer evicting the oldest unlocked entry over an actively locked one.
+		for len(lb.entries) >= loginBackoffMaxEntries {
+			var victim *list.Element
+			for cur := lb.lru.Back(); cur != nil; cur = cur.Prev() {
+				e := cur.Value.(*loginBackoffEntry)
+				if !now.Before(e.lockedUntil) {
+					victim = cur
+					break
+				}
+			}
+			if victim == nil {
+				victim = lb.lru.Back()
+			}
+			if victim == nil {
+				break
+			}
+			old := victim.Value.(*loginBackoffEntry)
+			delete(lb.entries, old.key)
+			lb.lru.Remove(victim)
+		}
 	}
 
 	e := &loginBackoffEntry{

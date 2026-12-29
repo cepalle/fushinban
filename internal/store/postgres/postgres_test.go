@@ -196,9 +196,9 @@ func TestCompactOversizedEnvelope_OriginAndUTF8(t *testing.T) {
 		t.Fatalf("original_type runes = %d, want 64", gotRunes)
 	}
 
-	invalid := sanitizeTruncateUTF8("ab\xff\xfecd", 5)
+	invalid := store.SanitizeTruncateUTF8Runes("ab\xff\xfecd", 5)
 	if invalid != "ab\uFFFD\uFFFDc" {
-		t.Fatalf("sanitizeTruncateUTF8 invalid = %q", invalid)
+		t.Fatalf("SanitizeTruncateUTF8Runes invalid = %q", invalid)
 	}
 }
 
@@ -1509,37 +1509,39 @@ func TestPostgresStore_ContractSuite(t *testing.T) {
 	})
 }
 
-func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
+func openIsolatedTestSchema(t *testing.T, ctx context.Context, prefix string) (scopedDSN, schema string) {
+	t.Helper()
 	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
 	}
-	ctx := context.Background()
-
-	// Create an isolated schema inside the test database so we can test 0001->0004->seed->0005 upgrade + no-tx + checksum mismatch safely.
 	basePool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
 		t.Fatalf("pgxpool.New: %v", err)
 	}
-	defer basePool.Close()
+	t.Cleanup(basePool.Close)
 
 	var randBuf [4]byte
 	if _, err := rand.Read(randBuf[:]); err != nil {
 		t.Fatalf("rand.Read: %v", err)
 	}
-	schema := fmt.Sprintf("shinken_mig_test_%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
+	schema = fmt.Sprintf("%s_%d_%s", prefix, time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
 	if _, err := basePool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; CREATE SCHEMA "+schema); err != nil {
-		t.Fatalf("prepare schema: %v", err)
+		t.Fatalf("create schema %s: %v", schema, err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		_, _ = basePool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-	}()
-
+	})
 	sep := "?"
 	if strings.Contains(dsn, "?") {
 		sep = "&"
 	}
-	scopedDSN := dsn + sep + "search_path=" + schema
+	return dsn + sep + "search_path=" + schema, schema
+}
+
+func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
+	ctx := context.Background()
+	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_mig_test")
 
 	stNoAuto, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: false})
 	if err != nil {
@@ -1554,7 +1556,7 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("ReadDir migrations: %v", err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "0005_") || strings.HasPrefix(e.Name(), "0006_") || strings.HasPrefix(e.Name(), "0007_") || strings.HasPrefix(e.Name(), "0008_") || strings.HasPrefix(e.Name(), "0009_") || strings.HasPrefix(e.Name(), "0010_") {
+		if e.Name() >= "0005_" {
 			continue
 		}
 		b, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
@@ -1862,34 +1864,8 @@ func TestPostgresStore_OutputMutualizationContract(t *testing.T) {
 }
 
 func TestPostgresStore_OutputDictionaryLazyLoadAndRetention(t *testing.T) {
-	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	basePool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("pgxpool.New: %v", err)
-	}
-	defer basePool.Close()
-
-	var randBuf [4]byte
-	if _, err := rand.Read(randBuf[:]); err != nil {
-		t.Fatalf("rand.Read: %v", err)
-	}
-	schema := fmt.Sprintf("shinken_dict_%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
-	if _, err := basePool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatalf("create schema %s: %v", schema, err)
-	}
-	defer func() {
-		_, _ = basePool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-	}()
-
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	scopedDSN := dsn + sep + "search_path=" + schema
+	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "shinken_dict")
 
 	stA, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
 	if err != nil {
@@ -2037,33 +2013,9 @@ func TestPostgresStore_OutputDictionaryLazyLoadAndRetention(t *testing.T) {
 }
 
 func TestPoolMaxConns1NoDeadlockOnLazyDictDecode(t *testing.T) {
-	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-
-	var suffix [4]byte
-	_, _ = rand.Read(suffix[:])
-	schema := "test_pool1_" + hex.EncodeToString(suffix[:])
-
-	adminPool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("admin pgxpool.New: %v", err)
-	}
-	defer adminPool.Close()
-	if _, err := adminPool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatalf("CREATE SCHEMA %s: %v", schema, err)
-	}
-	defer func() {
-		_, _ = adminPool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-	}()
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	scopedDSN := dsn + sep + "search_path=" + schema
+	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "test_pool1")
 
 	stWriter, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
 	if err != nil {
@@ -2141,31 +2093,8 @@ func TestPoolMaxConns1NoDeadlockOnLazyDictDecode(t *testing.T) {
 }
 
 func TestPruneOutputDictionariesDecoupledFromPerfdata(t *testing.T) {
-	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
-	}
 	ctx := context.Background()
-	var suffix [4]byte
-	_, _ = rand.Read(suffix[:])
-	schema := "test_prunedec_" + hex.EncodeToString(suffix[:])
-
-	adminPool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatalf("admin pgxpool.New: %v", err)
-	}
-	defer adminPool.Close()
-	if _, err := adminPool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
-		t.Fatalf("CREATE SCHEMA %s: %v", schema, err)
-	}
-	defer func() {
-		_, _ = adminPool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
-	}()
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	scopedDSN := dsn + sep + "search_path=" + schema
+	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "test_prunedec")
 
 	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
 	if err != nil {

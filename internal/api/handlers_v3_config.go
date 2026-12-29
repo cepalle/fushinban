@@ -1,0 +1,478 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package api
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/migration"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
+)
+
+// checkConfigPrecondition enforces optimistic concurrency checks via expected_sha256 / If-Match.
+// Returns (currentEntry, found, ok); when ok is false the HTTP response has already been written.
+func (s *Server) checkConfigPrecondition(w http.ResponseWriter, r *http.Request, cf ConfigFileBroker, relPath, expectedSHA string, fromHeader, strictRPCError bool, actionVerb string) (*domain.ConfigFileEntry, bool, bool) {
+	current, getErr := cf.GetConfigFile(r.Context(), relPath)
+	if getErr == nil && current != nil {
+		if expectedSHA != "" && expectedSHA != "*" && !strings.EqualFold(strings.TrimSpace(current.SHA256), expectedSHA) {
+			status := http.StatusConflict
+			code := "sha256_mismatch"
+			if fromHeader {
+				status = http.StatusPreconditionFailed
+				code = "precondition_failed"
+			}
+			writeProblemReq(w, r, status, code, fmt.Sprintf("config file has been modified concurrently; reload latest version before %s", actionVerb))
+			return nil, false, false
+		}
+		return current, true, true
+	}
+	if expectedSHA != "" && expectedSHA != "*" {
+		if getErr != nil && !isNotFoundErr(getErr) {
+			if strictRPCError {
+				s.writeConfigRPCError(w, r, relPath, getErr, "", fromHeader)
+			} else {
+				s.writeBadGatewayError(w, r, "optimistic concurrency check failed", getErr)
+			}
+			return nil, false, false
+		}
+		status := http.StatusConflict
+		code := "sha256_mismatch"
+		if fromHeader {
+			status = http.StatusPreconditionFailed
+			code = "precondition_failed"
+		}
+		writeProblemReq(w, r, status, code, "expected config file does not exist")
+		return nil, false, false
+	}
+	return nil, false, true
+}
+
+func (s *Server) handleListConfigFiles(w http.ResponseWriter, r *http.Request) {
+	cf := s.configFileClient()
+	if cf == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
+		return
+	}
+	files, err := cf.ListConfigFiles(r.Context())
+	if err != nil {
+		s.writeBadGatewayError(w, r, "list config files failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"files": nonNilSlice(files),
+	})
+}
+
+func (s *Server) handleGetConfigFile(w http.ResponseWriter, r *http.Request) {
+	cf := s.configFileClient()
+	if cf == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
+		return
+	}
+	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if relPath == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "path query parameter is required")
+		return
+	}
+	entry, err := cf.GetConfigFile(r.Context(), relPath)
+	if err != nil {
+		if isNotFoundErr(err) {
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config file not found")
+			return
+		}
+		if rpc.IsHTTPStatus(err, http.StatusBadRequest) {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_path", extractErrorDetail(err, "invalid config path"))
+			return
+		}
+		s.writeBadGatewayError(w, r, "get config file failed", err)
+		return
+	}
+	if entry == nil {
+		writeProblemReq(w, r, http.StatusNotFound, "not_found", "config file not found")
+		return
+	}
+	if entry.SHA256 != "" {
+		w.Header().Set("ETag", `"`+entry.SHA256+`"`)
+	}
+	writeJSON(w, http.StatusOK, entry)
+}
+
+func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
+	cf := s.configFileClient()
+	if cf == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
+		return
+	}
+	var req struct {
+		Path           string `json:"path"`
+		Content        string `json:"content"`
+		Message        string `json:"message"`
+		ExpectedSHA256 string `json:"expected_sha256"`
+	}
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+	req.Path = strings.TrimSpace(req.Path)
+	if req.Path == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "path is required")
+		return
+	}
+
+	expectedSHA, fromHeader := extractExpectedSHA256(r, req.ExpectedSHA256)
+	if expectedSHA != "" && expectedSHA != "*" {
+		if _, _, ok := s.checkConfigPrecondition(w, r, cf, req.Path, expectedSHA, fromHeader, false, "saving"); !ok {
+			return
+		}
+	}
+
+	actor := currentActor(r)
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		msg = "Update " + req.Path
+	}
+
+	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
+		Path:           req.Path,
+		Content:        req.Content,
+		Author:         actor,
+		Message:        msg,
+		ExpectedSHA256: expectedSHA,
+	})
+	if err != nil || !resp.OK {
+		s.writeConfigRPCError(w, r, req.Path, err, resp.Message, fromHeader)
+		return
+	}
+
+	savedPath := resp.Path
+	if savedPath == "" {
+		savedPath = req.Path
+	}
+	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
+		Path:            savedPath,
+		Content:         req.Content,
+		PreviousContent: resp.PreviousContent,
+		Author:          actor,
+		Message:         msg,
+		SHA256:          resp.SHA256,
+	}, "config")
+	s.audit(r.Context(), actor, "SAVE_CONFIG_FILE", savedPath, mustJSON(map[string]any{
+		"sha256":      resp.SHA256,
+		"config_hash": resp.ConfigHash,
+		"message":     msg,
+	}))
+	if resp.SHA256 != "" {
+		w.Header().Set("ETag", `"`+resp.SHA256+`"`)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"path":        savedPath,
+		"sha256":      resp.SHA256,
+		"config_hash": resp.ConfigHash,
+		"message":     resp.Message,
+	})
+}
+
+func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) {
+	cf := s.configFileClient()
+	if cf == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
+		return
+	}
+	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if relPath == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "path query parameter is required")
+		return
+	}
+
+	expectedSHA, fromHeader := extractExpectedSHA256(r, r.URL.Query().Get("expected_sha256"))
+	existing, foundExisting, ok := s.checkConfigPrecondition(w, r, cf, relPath, expectedSHA, fromHeader, true, "deleting")
+	if !ok {
+		return
+	}
+	var prevContent string
+	if foundExisting {
+		prevContent = existing.Content
+	}
+
+	actor := currentActor(r)
+	var delErr error
+	switch ext := cf.(type) {
+	case DeleteConfigFileRequestBroker:
+		delErr = ext.DeleteConfigFileWithRequest(r.Context(), rpc.DeleteConfigFileRequest{
+			Path:           relPath,
+			Author:         actor,
+			ExpectedSHA256: expectedSHA,
+		})
+	case SHAProtectedConfigFileBroker:
+		delErr = ext.DeleteConfigFileExpected(r.Context(), relPath, actor, expectedSHA)
+	default:
+		delErr = cf.DeleteConfigFile(r.Context(), relPath)
+	}
+	if delErr != nil {
+		s.writeConfigRPCError(w, r, relPath, delErr, "", fromHeader)
+		return
+	}
+
+	if foundExisting {
+		s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
+			Path:            relPath,
+			Content:         "",
+			PreviousContent: prevContent,
+			Author:          actor,
+			Message:         "Delete " + relPath,
+		}, "config delete")
+	}
+	s.audit(r.Context(), actor, "DELETE_CONFIG_FILE", relPath, nil)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListConfigRevisions(w http.ResponseWriter, r *http.Request) {
+	if s.configRevStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
+	q := r.URL.Query()
+	relPath := strings.TrimSpace(q.Get("path"))
+	limit, err := parseLimitParamMax(r, 50, maxRevisionsLim)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
+	revs, err := s.configRevStore.ListConfigRevisions(r.Context(), relPath, limit)
+	if err != nil {
+		s.writeInternalError(w, r, "list config revisions failed", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, nonNilSlice(revs))
+}
+
+func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Request) {
+	if s.configRevStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
+	cf := s.configFileClient()
+	if cf == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid revision id")
+		return
+	}
+	var optBody struct {
+		ExpectedSHA256 string `json:"expected_sha256"`
+	}
+	if r.Body != nil {
+		if decErr := decodeJSONWithWriter(w, r, &optBody); decErr != nil && !errors.Is(decErr, io.EOF) {
+			writeDecodeError(w, r, decErr)
+			return
+		}
+	}
+	expectedSHA, fromHeader := extractExpectedSHA256(r, optBody.ExpectedSHA256)
+
+	rev, err := s.configRevStore.GetConfigRevision(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config revision not found")
+			return
+		}
+		s.writeInternalError(w, r, "get config revision failed", err)
+		return
+	}
+
+	targetContent := rev.Content
+	current, foundCurrent, ok := s.checkConfigPrecondition(w, r, cf, rev.Path, expectedSHA, fromHeader, true, "rollback")
+	if !ok {
+		return
+	}
+	if foundCurrent {
+		if expectedSHA == "" {
+			expectedSHA = strings.TrimSpace(current.SHA256)
+		}
+		if current.Content == rev.Content && rev.PreviousContent != "" {
+			targetContent = rev.PreviousContent
+		}
+	} else if rev.Content == "" && rev.PreviousContent != "" {
+		targetContent = rev.PreviousContent
+	}
+
+	actor := currentActor(r)
+	rollbackMsg := fmt.Sprintf("Rollback revision #%d", rev.ID)
+	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
+		Path:           rev.Path,
+		Content:        targetContent,
+		Author:         actor,
+		Message:        rollbackMsg,
+		ExpectedSHA256: expectedSHA,
+	})
+	if err != nil || !resp.OK {
+		s.writeConfigRPCError(w, r, rev.Path, err, resp.Message, fromHeader)
+		return
+	}
+
+	savedPath := resp.Path
+	if savedPath == "" {
+		savedPath = rev.Path
+	}
+	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
+		Path:            savedPath,
+		Content:         targetContent,
+		PreviousContent: resp.PreviousContent,
+		Author:          actor,
+		Message:         rollbackMsg,
+		SHA256:          resp.SHA256,
+	}, "rollback")
+	s.audit(r.Context(), actor, "ROLLBACK_CONFIG_FILE", savedPath, mustJSON(map[string]any{
+		"revision_id": rev.ID,
+		"sha256":      resp.SHA256,
+		"config_hash": resp.ConfigHash,
+	}))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"path":        savedPath,
+		"config_hash": resp.ConfigHash,
+		"message":     resp.Message,
+	})
+}
+
+// --- Legacy Shinken 2.x / Nagios 3/4 Auto-Migration ---
+
+func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Filename       string            `json:"filename"`
+		Content        string            `json:"content"`
+		Files          map[string]string `json:"files"`
+		ConvertPlugins *bool             `json:"convert_plugins"`
+		TargetMode     string            `json:"target_mode"`
+		Apply          bool              `json:"apply"`
+		TargetPath     string            `json:"target_path"`
+		Message        string            `json:"message"`
+	}
+	if err := decodeJSONWithWriter(w, r, &req); err != nil {
+		writeDecodeError(w, r, err)
+		return
+	}
+
+	if req.Apply {
+		claims := currentClaims(r)
+		if claims == nil || claims.Role != "admin" {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "admin role required to import migrated configuration into live Arbiter")
+			return
+		}
+	}
+
+	convertPlugins := true
+	if req.ConvertPlugins != nil {
+		convertPlugins = *req.ConvertPlugins
+	}
+	targetMode := strings.TrimSpace(req.TargetMode)
+	if targetMode == "" {
+		targetMode = "all-in-one"
+	}
+	opts := migration.MigrateOptions{
+		ConvertPlugins:        convertPlugins,
+		IncludeSatellites:     targetMode == "cluster",
+		SkipDefaultTimePeriod: req.Apply,
+		TargetMode:            targetMode,
+	}
+
+	var (
+		report *migration.MigrationReport
+		err    error
+	)
+	if len(req.Files) > 0 {
+		report, err = migration.MigrateLegacyFiles(req.Files, opts)
+	} else {
+		if strings.TrimSpace(req.Content) == "" {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "either content or files map is required")
+			return
+		}
+		fname := strings.TrimSpace(req.Filename)
+		if fname == "" {
+			fname = "legacy.cfg"
+		}
+		report, err = migration.MigrateLegacyText(fname, req.Content, opts)
+	}
+	if err != nil {
+		writeValidationProblem(w, r, err.Error(), []config.ValidationIssue{{
+			Severity: "error",
+			Object:   "migration",
+			Message:  err.Error(),
+		}})
+		return
+	}
+
+	if !req.Apply {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":      true,
+			"applied": false,
+			"report":  report,
+		})
+		return
+	}
+
+	cf := s.configFileClient()
+	if cf == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
+		return
+	}
+
+	targetPath := strings.TrimSpace(req.TargetPath)
+	if targetPath == "" {
+		targetPath = "packs/imported-legacy.cfg"
+	}
+	actor := currentActor(r)
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		msg = fmt.Sprintf("Import migrated %s configuration", report.SourceFormat)
+	}
+
+	resp, saveErr := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
+		Path:    targetPath,
+		Content: report.CombinedCfg,
+		Author:  actor,
+		Message: msg,
+	})
+	if saveErr != nil || !resp.OK {
+		s.writeConfigRPCError(w, r, targetPath, saveErr, resp.Message, false)
+		return
+	}
+
+	savedPath := resp.Path
+	if savedPath == "" {
+		savedPath = targetPath
+	}
+	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
+		Path:            savedPath,
+		Content:         report.CombinedCfg,
+		PreviousContent: resp.PreviousContent,
+		Author:          actor,
+		Message:         msg,
+		SHA256:          resp.SHA256,
+	}, "migration")
+	s.audit(r.Context(), actor, "MIGRATE_LEGACY_CONFIG", savedPath, mustJSON(map[string]any{
+		"source_format": report.SourceFormat,
+		"conversions":   len(report.Conversions),
+		"warnings":      len(report.Warnings),
+		"config_hash":   resp.ConfigHash,
+	}))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"applied":     true,
+		"path":        savedPath,
+		"config_hash": resp.ConfigHash,
+		"message":     resp.Message,
+		"report":      report,
+	})
+}

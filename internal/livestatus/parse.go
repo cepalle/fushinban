@@ -252,7 +252,11 @@ func parseLeafFilter(raw string) (leafFilter, error) {
 		if len(val) > maxFilterRegexLen {
 			return leafFilter{}, badQuery("filter regex exceeds maximum length of %d characters", maxFilterRegexLen)
 		}
-		re, err := regexp.Compile("(?i)" + val)
+		pattern := val
+		if op == "~~" || op == "!~~" {
+			pattern = "(?i)" + val
+		}
+		re, err := regexp.Compile(pattern)
 		if err != nil {
 			return leafFilter{}, badQuery("invalid filter regex %q: %v", val, err)
 		}

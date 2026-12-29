@@ -151,7 +151,7 @@ func TestStageB_ViewerRedactionAndAuditLockdown(t *testing.T) {
 		rCtx, cancel := context.WithCancel(context.Background())
 		req, _ := http.NewRequestWithContext(rCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 		req.Header.Set("Authorization", "Bearer "+tok)
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := ts.Client().Do(req)
 		if err != nil {
 			cancel()
 			t.Fatal(err)
@@ -322,7 +322,7 @@ func TestStageB_LogoutRevocationHeartbeatAndHASSE(t *testing.T) {
 	defer sCancel()
 	req, _ := http.NewRequestWithContext(sCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 	req.Header.Set("Authorization", "Bearer "+adminTok)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -349,10 +349,10 @@ func TestStageB_LogoutRevocationHeartbeatAndHASSE(t *testing.T) {
 
 	// 3. Multi-Broker HA SSE: cross-instance prefix, legacy unprefixed ID, and gapEpoch resync.
 	id1 := srv.sseHub.Record(domain.StreamEvent{Type: "host_status", Source: "s1", Data: json.RawMessage(`{}`)})
-	if _, need, reason, _, _ := srv.sseHub.Replay("otherinst:"+fmt.Sprint(id1), false); !need || reason != "instance_mismatch" {
+	if _, need, reason, _, _ := srv.sseHub.Replay("otherinst:" + fmt.Sprint(id1)); !need || reason != "instance_mismatch" {
 		t.Fatalf("expected instance_mismatch resync, got need=%v reason=%q", need, reason)
 	}
-	if _, need, reason, _, _ := srv.sseHub.Replay(fmt.Sprint(id1), false); !need || reason != "invalid_last_event_id" {
+	if _, need, reason, _, _ := srv.sseHub.Replay(fmt.Sprint(id1)); !need || reason != "invalid_last_event_id" {
 		t.Fatalf("expected invalid_last_event_id resync, got need=%v reason=%q", need, reason)
 	}
 	// Brief zero-client window (e.g., single user pressing F5) keeps replay alive without subscription_gap.
@@ -362,7 +362,7 @@ func TestStageB_LogoutRevocationHeartbeatAndHASSE(t *testing.T) {
 	}
 	unsub()
 	srv.sseHub.Record(domain.StreamEvent{Type: "host_status", Source: "s1", Data: json.RawMessage(`{}`)})
-	replayed, need, reason, _, _ := srv.sseHub.Replay(srv.sseHub.formatEventID(id1), false)
+	replayed, need, reason, _, _ := srv.sseHub.Replay(srv.sseHub.formatEventID(id1))
 	if need || reason != "" || len(replayed) != 1 {
 		t.Fatalf("expected seamless replay across zero-client window, got need=%v reason=%q count=%d", need, reason, len(replayed))
 	}

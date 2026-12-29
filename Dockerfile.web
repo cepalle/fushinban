@@ -17,6 +17,9 @@ RUN echo "@nginx https://nginx.org/packages/alpine/v$(cut -d. -f1,2 /etc/alpine-
 ENV API_UPSTREAM=shinken:8090
 ENV NGINX_ENVSUBST_FILTER=^API_UPSTREAM$
 COPY --from=builder --chown=101:101 /web/dist /usr/share/nginx/html
+COPY --chown=101:101 web/nginx-security-headers.conf /etc/nginx/security-headers.conf
 COPY --chown=101:101 web/nginx.conf /etc/nginx/templates/default.conf.template
 USER 101
 EXPOSE 8080
+HEALTHCHECK --interval=10s --timeout=3s --start-period=5s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8080/nginx-health >/dev/null || exit 1

@@ -48,6 +48,26 @@ func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func rejectStaleEpoch(w http.ResponseWriter, curLeader, reqLeader, curSched, reqSched int64) bool {
+	if curLeader > 0 && reqLeader <= 0 {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing leader epoch"})
+		return true
+	}
+	if reqLeader < curLeader {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return true
+	}
+	if curSched > 0 && reqSched <= 0 {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing scheduler epoch"})
+		return true
+	}
+	if reqSched > 0 && curSched > 0 && reqSched < curSched {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale scheduler epoch"})
+		return true
+	}
+	return false
+}
+
 func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	var req rpc.PushConfigRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
@@ -55,26 +75,8 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.mu.Lock()
-	curLeader := d.leaderEpoch.Load()
-	if curLeader > 0 && req.LeaderEpoch <= 0 {
+	if rejectStaleEpoch(w, d.leaderEpoch.Load(), req.LeaderEpoch, d.maxSchedulerEpochLocked(), req.SchedulerEpoch) {
 		d.mu.Unlock()
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing leader epoch"})
-		return
-	}
-	if req.LeaderEpoch < curLeader {
-		d.mu.Unlock()
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
-		return
-	}
-	curMaxSched := d.maxSchedulerEpochLocked()
-	if curMaxSched > 0 && req.SchedulerEpoch <= 0 {
-		d.mu.Unlock()
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing scheduler epoch"})
-		return
-	}
-	if req.SchedulerEpoch > 0 && curMaxSched > 0 && req.SchedulerEpoch < curMaxSched {
-		d.mu.Unlock()
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale scheduler epoch"})
 		return
 	}
 	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
@@ -136,27 +138,18 @@ func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	curLeader := d.leaderEpoch.Load()
-	if curLeader > 0 && req.LeaderEpoch == 0 {
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing leader epoch"})
-		return
-	}
-	if req.LeaderEpoch > 0 && req.LeaderEpoch < curLeader {
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
-		return
-	}
+	var curSchedEpoch int64
 	if req.SchedulerName != "" {
 		d.mu.RLock()
-		curSchedEpoch := d.schedulerEpoch[req.SchedulerName]
+		curSchedEpoch = d.schedulerEpoch[req.SchedulerName]
 		d.mu.RUnlock()
-		if curSchedEpoch > 0 && req.SchedulerEpoch == 0 {
-			rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing scheduler epoch"})
-			return
-		}
-		if req.SchedulerEpoch > 0 && curSchedEpoch > 0 && req.SchedulerEpoch < curSchedEpoch {
-			rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale scheduler epoch"})
-			return
-		}
+	}
+	if rejectStaleEpoch(w, d.leaderEpoch.Load(), req.LeaderEpoch, curSchedEpoch, req.SchedulerEpoch) {
+		return
+	}
+	if req.SchedulerEpoch < 0 {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale scheduler epoch"})
+		return
 	}
 	if d.store == nil {
 		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "store not configured"})

@@ -131,7 +131,7 @@ func TestWave3_SSETicketSessionExpEnforcedOnDBBackedStream(t *testing.T) {
 	rCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(rCtx, http.MethodGet, ts.URL+"/api/v1/stream?ticket="+url.QueryEscape(ticket), nil)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,6 +254,7 @@ func TestWave3_CSRFSchemeCORSPrecheckAndHostCookie(t *testing.T) {
 
 	// 5. HTTPS login sets __Host-shinken_session + Cache-Control: no-store, and extractAuthToken prefers it.
 	loginReq := httptest.NewRequest(http.MethodPost, "https://shinken.local/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"adminpass"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
 	loginReq.TLS = &tls.ConnectionState{}
 	loginRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(loginRec, loginReq)
@@ -504,7 +505,7 @@ func TestWave3_SSEPerfdataExcludedAndSlowConsumerResyncAndMetrics(t *testing.T) 
 		}
 	}
 	id2 := srv.sseHub.Record(domain.StreamEvent{Type: string(domain.BrokServiceStatus), Source: "s1", Data: json.RawMessage(`{"name":"s1"}`)})
-	replayed, need, reason, _, _ := srv.sseHub.Replay(srv.sseHub.formatEventID(id1), false)
+	replayed, need, reason, _, _ := srv.sseHub.Replay(srv.sseHub.formatEventID(id1))
 	if need || reason != "" || len(replayed) != 1 || replayed[0].ID != id2 {
 		t.Fatalf("perfdata flood evicted state event: need=%v reason=%q replayed=%d", need, reason, len(replayed))
 	}
@@ -530,7 +531,7 @@ func TestWave3_SSEPerfdataExcludedAndSlowConsumerResyncAndMetrics(t *testing.T) 
 	defer cancel()
 	req, _ := http.NewRequestWithContext(rCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 	req.Header.Set("Authorization", "Bearer "+viewerTok)
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

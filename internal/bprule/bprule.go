@@ -442,7 +442,13 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 			}
 		}
 		if len(n.refs) > maxExplParts && !truncated {
-			parts = append(parts, fmt.Sprintf("+%d more", len(n.refs)-maxExplParts))
+			more, _ := consumeExplBudget(budget, fmt.Sprintf("+%d more", len(n.refs)-maxExplParts))
+			parts = append(parts, more)
+		}
+		sepOverhead := max(len(parts)-1, 0) * 2
+		*budget -= len(n.label) + len(" -> ") + len(worst.String()) + len(" ()") + sepOverhead
+		if *budget < 0 {
+			*budget = 0
 		}
 		return worst, fmt.Sprintf("%s -> %s (%s)", n.label, worst.String(), strings.Join(parts, ", "))
 	case cKindNot:
@@ -450,6 +456,7 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 			s, _ := consumeExplBudget(budget, "NOT()=UNKNOWN")
 			return domain.ServiceUnknown, s
 		}
+		*budget -= len("NOT()=CRITICAL")
 		st, expl := evalCompiledWithExpl(&n.children[0], lookup, budget)
 		var inv domain.ServiceState
 		switch st {
@@ -463,11 +470,15 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 		return inv, fmt.Sprintf("NOT(%s)=%s", expl, inv.String())
 	case cKindAnd:
 		worst := domain.ServiceOK
+		*budget -= len("AND()=CRITICAL")
 		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
 		truncated := false
 		for i := range n.children {
 			var st domain.ServiceState
 			if i < maxExplParts && !truncated {
+				if i > 0 {
+					*budget -= len(" & ")
+				}
 				var expl string
 				st, expl = evalCompiledWithExpl(&n.children[i], lookup, budget)
 				parts = append(parts, expl)
@@ -482,7 +493,8 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 			}
 		}
 		if len(n.children) > maxExplParts && !truncated {
-			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+			more, _ := consumeExplBudget(budget, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+			parts = append(parts, more)
 		}
 		return worst, fmt.Sprintf("AND(%s)=%s", strings.Join(parts, " & "), worst.String())
 	case cKindOr:
@@ -491,11 +503,15 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 			return domain.ServiceUnknown, s
 		}
 		best := domain.ServiceCritical
+		*budget -= len("OR()=CRITICAL")
 		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
 		truncated := false
 		for i := range n.children {
 			var st domain.ServiceState
 			if i < maxExplParts && !truncated {
+				if i > 0 {
+					*budget -= len(" | ")
+				}
 				var expl string
 				st, expl = evalCompiledWithExpl(&n.children[i], lookup, budget)
 				parts = append(parts, expl)
@@ -510,7 +526,8 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 			}
 		}
 		if len(n.children) > maxExplParts && !truncated {
-			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+			more, _ := consumeExplBudget(budget, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+			parts = append(parts, more)
 		}
 		return best, fmt.Sprintf("OR(%s)=%s", strings.Join(parts, " | "), best.String())
 	case cKindThreshold:
@@ -521,11 +538,16 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 		okCount := 0
 		warnCount := 0
 		unknownCount := 0
+		hdr := fmt.Sprintf("%d of %d OK (need %d): []=CRITICAL", len(n.children), len(n.children), n.minOK)
+		*budget -= len(hdr)
 		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
 		truncated := false
 		for i := range n.children {
 			var st domain.ServiceState
 			if i < maxExplParts && !truncated {
+				if i > 0 {
+					*budget -= len(", ")
+				}
 				var expl string
 				st, expl = evalCompiledWithExpl(&n.children[i], lookup, budget)
 				parts = append(parts, expl)
@@ -545,7 +567,8 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 			}
 		}
 		if len(n.children) > maxExplParts && !truncated {
-			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+			more, _ := consumeExplBudget(budget, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
+			parts = append(parts, more)
 		}
 		var result domain.ServiceState
 		switch {

@@ -496,131 +496,8 @@ enqueue:
 	}, nil
 }
 
-var (
-	mandatoryIMDSCIDRs = []netip.Prefix{
-		netip.MustParsePrefix("169.254.169.254/32"),
-		netip.MustParsePrefix("fd00:ec2::254/128"),
-		netip.MustParsePrefix("100.100.100.200/32"),
-	}
-	alwaysBlockedPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("224.0.0.0/4"),
-		netip.MustParsePrefix("240.0.0.0/4"),
-		netip.MustParsePrefix("::/128"),
-		netip.MustParsePrefix("ff00::/8"),
-	}
-	loopbackPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("127.0.0.0/8"),
-		netip.MustParsePrefix("::1/128"),
-	}
-	privatePrefixes = []netip.Prefix{
-		netip.MustParsePrefix("10.0.0.0/8"),
-		netip.MustParsePrefix("172.16.0.0/12"),
-		netip.MustParsePrefix("192.168.0.0/16"),
-		netip.MustParsePrefix("fc00::/7"),
-	}
-	linkLocalPrefixes = []netip.Prefix{
-		netip.MustParsePrefix("169.254.0.0/16"),
-		netip.MustParsePrefix("fe80::/10"),
-	}
-)
-
-func normalizePrefix(pfx netip.Prefix) netip.Prefix {
-	addr := pfx.Addr().WithZone("")
-	if addr.Is4In6() {
-		bits := pfx.Bits() - 96
-		if bits < 0 {
-			bits = 0
-		}
-		return netip.PrefixFrom(addr.Unmap(), bits).Masked()
-	}
-	return netip.PrefixFrom(addr, pfx.Bits()).Masked()
-}
-
-func prefixLastAddr(pfx netip.Prefix) netip.Addr {
-	pfx = pfx.Masked()
-	addr := pfx.Addr()
-	if addr.Is4() {
-		b := addr.As4()
-		hostBits := 32 - pfx.Bits()
-		for i := 3; i >= 0 && hostBits > 0; i-- {
-			if hostBits >= 8 {
-				b[i] = 0xff
-				hostBits -= 8
-			} else {
-				b[i] |= byte((1 << hostBits) - 1)
-				hostBits = 0
-			}
-		}
-		return netip.AddrFrom4(b)
-	}
-	b := addr.As16()
-	hostBits := 128 - pfx.Bits()
-	for i := 15; i >= 0 && hostBits > 0; i-- {
-		if hostBits >= 8 {
-			b[i] = 0xff
-			hostBits -= 8
-		} else {
-			b[i] |= byte((1 << hostBits) - 1)
-			hostBits = 0
-		}
-	}
-	return netip.AddrFrom16(b)
-}
-
-func prefixContainsPrefix(outer, inner netip.Prefix) bool {
-	outer = normalizePrefix(outer)
-	inner = normalizePrefix(inner)
-	if outer.Addr().Is4() != inner.Addr().Is4() {
-		return false
-	}
-	return outer.Bits() <= inner.Bits() && outer.Contains(inner.Addr())
-}
-
 func prefixPermittedByPolicy(base netguard.Policy, reqPfx netip.Prefix) bool {
-	reqPfx = normalizePrefix(reqPfx)
-	for _, imds := range mandatoryIMDSCIDRs {
-		if reqPfx.Overlaps(normalizePrefix(imds)) {
-			return false
-		}
-	}
-	for _, deny := range base.DeniedCIDRs {
-		if reqPfx.Overlaps(normalizePrefix(deny)) {
-			return false
-		}
-	}
-	for _, ab := range alwaysBlockedPrefixes {
-		if reqPfx.Overlaps(ab) {
-			return false
-		}
-	}
-	for _, allowed := range base.AllowedCIDRs {
-		if prefixContainsPrefix(allowed, reqPfx) {
-			return true
-		}
-	}
-	if !base.AllowLoopback {
-		for _, lb := range loopbackPrefixes {
-			if reqPfx.Overlaps(lb) {
-				return false
-			}
-		}
-	}
-	if !base.AllowPrivate {
-		for _, priv := range privatePrefixes {
-			if reqPfx.Overlaps(priv) {
-				return false
-			}
-		}
-	}
-	if !base.AllowLinkLocal {
-		for _, ll := range linkLocalPrefixes {
-			if reqPfx.Overlaps(ll) {
-				return false
-			}
-		}
-	}
-	return base.ValidateIP(reqPfx.Addr()) == nil && base.ValidateIP(prefixLastAddr(reqPfx)) == nil
+	return base.AllowsPrefix(reqPfx) == nil
 }
 
 func (s *Scanner) effectivePolicy(req ScanRequest) (netguard.Policy, error) {
@@ -628,10 +505,9 @@ func (s *Scanner) effectivePolicy(req ScanRequest) (netguard.Policy, error) {
 	if len(p.AllowedCIDRs) > 0 {
 		p.AllowedCIDRs = append([]netip.Prefix(nil), p.AllowedCIDRs...)
 	}
-	denied := make([]netip.Prefix, 0, len(p.DeniedCIDRs)+len(mandatoryIMDSCIDRs))
-	denied = append(denied, p.DeniedCIDRs...)
-	denied = append(denied, mandatoryIMDSCIDRs...)
-	p.DeniedCIDRs = denied
+	if len(p.DeniedCIDRs) > 0 {
+		p.DeniedCIDRs = append([]netip.Prefix(nil), p.DeniedCIDRs...)
+	}
 	if len(req.AllowedCIDRs) > 0 {
 		parsed, err := netguard.ParseCIDRs(strings.Join(req.AllowedCIDRs, ","))
 		if err != nil {
@@ -639,7 +515,11 @@ func (s *Scanner) effectivePolicy(req ScanRequest) (netguard.Policy, error) {
 		}
 		narrowed := make([]netip.Prefix, 0, len(parsed))
 		for _, pfx := range parsed {
-			norm := normalizePrefix(pfx)
+			norm := pfx.Masked()
+			if a := norm.Addr().WithZone(""); a.Is4In6() {
+				bits := max(norm.Bits()-96, 0)
+				norm = netip.PrefixFrom(a.Unmap(), bits).Masked()
+			}
 			if !prefixPermittedByPolicy(s.policy, norm) {
 				return p, fmt.Errorf("allowed_cidr %q exceeds scanner policy: %w", norm, netguard.ErrBlockedAddress)
 			}

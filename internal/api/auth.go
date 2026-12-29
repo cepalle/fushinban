@@ -14,12 +14,14 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -607,6 +609,13 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "auth store is not initialized")
 		return
 	}
+	if r.ContentLength != 0 {
+		mediaType, _, mErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if mErr != nil || mediaType != "application/json" {
+			writeProblemReq(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+			return
+		}
+	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -830,6 +839,14 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "username is required")
 		return
 	}
+	if utf8.RuneCountInString(req.Username) > 64 {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "username must not exceed 64 characters")
+		return
+	}
+	if utf8.RuneCountInString(req.DisplayName) > 128 {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "display_name must not exceed 128 characters")
+		return
+	}
 	if err := validatePasswordLength(req.Password); err != nil {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", err.Error())
 		return
@@ -904,6 +921,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		passwordHash = string(hash)
+	}
+
+	if req.DisplayName != nil {
+		if utf8.RuneCountInString(*req.DisplayName) > 128 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "display_name must not exceed 128 characters")
+			return
+		}
 	}
 
 	// Serialize role/admin checks with user mutations to prevent concurrent last-admin removal TOCTOU.

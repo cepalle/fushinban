@@ -6,24 +6,17 @@ import (
 	"bytes"
 	"container/list"
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
-	"github.com/klauspost/compress/dict"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/singleflight"
-
-	"github.com/cepalle/shinken-go/internal/redact"
 )
 
 const (
@@ -63,11 +56,6 @@ const (
 	driftProbeInterval     = 256
 	driftFailThreshold     = 4
 	dictLoadTimeout        = 10 * time.Second
-	minDictID              = 32768
-	maxDictID              = 2147483647
-	maxFamilyKeyBytes      = 128
-
-	zstdFrameMagic uint32 = 0xFD2FB528
 )
 
 var (
@@ -184,495 +172,6 @@ func (o CodecOptions) withDefaults() CodecOptions {
 	return o
 }
 
-// FamilyKey normalizes a check's family key for dictionary grouping (unscoped/All realm).
-func FamilyKey(objectType, checkCommand, serviceDesc string) string {
-	return FamilyKeyForRealm("", objectType, checkCommand, serviceDesc)
-}
-
-// FamilyKeyForRealm normalizes a check's family key, prefixing non-"All" realms with "r:<realm>:"
-// so dictionaries remain strictly tenant/realm-isolated.
-func FamilyKeyForRealm(realm, objectType, checkCommand, serviceDesc string) string {
-	cmd := checkCommand
-	if bang := strings.IndexByte(cmd, '!'); bang >= 0 {
-		cmd = cmd[:bang]
-	}
-	cmd = strings.TrimSpace(cmd)
-	if sp := strings.IndexAny(cmd, " \t"); sp >= 0 {
-		cmd = cmd[:sp]
-	}
-	cmd = strings.ToLower(strings.TrimSpace(baseName(cmd)))
-	normDesc := strings.ToLower(strings.TrimSpace(serviceDesc))
-	normObj := strings.ToLower(strings.TrimSpace(objectType))
-
-	var key string
-	if isGenericWrapper(cmd) {
-		if normObj == "host" {
-			key = "host:" + cmd
-		} else {
-			key = "svc:" + cmd + ":" + normDesc
-		}
-	} else {
-		key = "cmd:" + cmd
-	}
-	normRealm := strings.ToLower(strings.TrimSpace(realm))
-	if normRealm != "" && normRealm != "all" {
-		key = "r:" + normRealm + ":" + key
-	}
-	key = strings.ToValidUTF8(key, "")
-	return truncateUTF8(key, maxFamilyKeyBytes)
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
-}
-
-func baseName(s string) string {
-	s = strings.TrimSpace(s)
-	lastSlash := strings.LastIndexAny(s, `/\`)
-	if lastSlash >= 0 {
-		return s[lastSlash+1:]
-	}
-	return s
-}
-
-func isGenericWrapper(cmd string) bool {
-	if cmd == "" {
-		return true
-	}
-	switch cmd {
-	case "sh", "bash", "dash", "zsh", "env", "sudo",
-		"python", "python2", "python3", "perl", "ruby",
-		"node", "php", "powershell", "pwsh":
-		return true
-	}
-	for _, prefix := range []string{
-		"check_nrpe",
-		"check_by_ssh",
-		"check_ncpa",
-		"check_nt",
-		"check_wmi",
-		"check_snmp",
-		"check_multi",
-		"check_centreon_",
-		"check_nscp",
-	} {
-		if strings.HasPrefix(cmd, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-// DeterministicDictID maps (familyKey, content) into RFC 8878 user dictionary ID range [32768, 2147483647].
-func DeterministicDictID(familyKey string, content []byte) int32 {
-	return deterministicDictIDWithSalt(familyKey, content, 0)
-}
-
-func deterministicDictIDWithSalt(familyKey string, content []byte, salt int) int32 {
-	h := sha256.New()
-	h.Write([]byte(familyKey))
-	h.Write([]byte{0})
-	if salt != 0 {
-		var sBuf [8]byte
-		binary.BigEndian.PutUint64(sBuf[:], uint64(salt))
-		h.Write(sBuf[:])
-		h.Write([]byte{0})
-	}
-	h.Write(content)
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
-	span := uint64(maxDictID - minDictID + 1)
-	return int32(uint64(minDictID) + uint64(binary.BigEndian.Uint32(sum[:4]))%span)
-}
-
-// ValidateZstdFrame verifies in O(1) time that blob begins with a valid RFC 8878 Zstd frame header
-// whose embedded dictionary ID matches expectedDictID (0 when standalone).
-func ValidateZstdFrame(blob []byte, expectedDictID int32) error {
-	if expectedDictID < 0 {
-		return fmt.Errorf("%w: negative expected dict_id %d", ErrInvalidFrame, expectedDictID)
-	}
-	if len(blob) < 6 {
-		return fmt.Errorf("%w: truncated frame (%d bytes)", ErrInvalidFrame, len(blob))
-	}
-	if binary.LittleEndian.Uint32(blob[:4]) != zstdFrameMagic {
-		return fmt.Errorf("%w: bad magic", ErrInvalidFrame)
-	}
-	fhd := blob[4]
-	if (fhd & 0x08) != 0 {
-		return fmt.Errorf("%w: reserved frame header bit set", ErrInvalidFrame)
-	}
-	singleSegment := (fhd & 0x20) != 0
-	dictIDFlag := fhd & 0x03
-	off := 5
-	if !singleSegment {
-		off++ // Window_Descriptor byte
-	}
-	var dictIDLen int
-	switch dictIDFlag {
-	case 0:
-		dictIDLen = 0
-	case 1:
-		dictIDLen = 1
-	case 2:
-		dictIDLen = 2
-	case 3:
-		dictIDLen = 4
-	}
-	if off+dictIDLen >= len(blob) {
-		return fmt.Errorf("%w: truncated frame header", ErrInvalidFrame)
-	}
-	var gotID uint32
-	switch dictIDLen {
-	case 1:
-		gotID = uint32(blob[off])
-	case 2:
-		gotID = uint32(binary.LittleEndian.Uint16(blob[off : off+2]))
-	case 4:
-		gotID = binary.LittleEndian.Uint32(blob[off : off+4])
-	}
-	if gotID != uint32(expectedDictID) {
-		return fmt.Errorf("%w: frame dict_id %d != expected %d", ErrInvalidFrame, gotID, expectedDictID)
-	}
-	return nil
-}
-
-func newRuntimeEncoderOptions(extra ...zstd.EOption) []zstd.EOption {
-	opts := make([]zstd.EOption, 0, 4+len(extra))
-	opts = append(opts, extra...)
-	opts = append(opts,
-		zstd.WithEncoderLevel(zstd.SpeedFastest),
-		zstd.WithWindowSize(EncoderWindowSize),
-		zstd.WithLowerEncoderMem(true),
-	)
-	return opts
-}
-
-// TrainDictionary builds and validates either a trained Zstd dictionary or a raw-baseline dictionary
-// for familyKey, redacting secrets before sampling and selecting the candidate that yields the best
-// compression over holdout samples.
-func TrainDictionary(familyKey string, samples [][]byte) (Dictionary, error) {
-	return TrainDictionaryWithSalt(familyKey, samples, 0)
-}
-
-// TrainDictionaryWithSalt behaves like TrainDictionary while salting the deterministic dict ID so
-// rare 31-bit ID collisions can be retried deterministically.
-func TrainDictionaryWithSalt(familyKey string, samples [][]byte, salt int) (Dictionary, error) {
-	seen := make(map[[sha256.Size]byte]struct{}, len(samples))
-	uniqueSamples := make([][]byte, 0, len(samples))
-	for _, s := range samples {
-		redacted := redact.SecretOutputString(string(s))
-		if len(redacted) < MinCompressBytes {
-			continue
-		}
-		if len(redacted) > DefaultMaxRawDictBytes {
-			redacted = redacted[:DefaultMaxRawDictBytes]
-		}
-		sum := sha256.Sum256([]byte(redacted))
-		if _, dup := seen[sum]; dup {
-			continue
-		}
-		seen[sum] = struct{}{}
-		uniqueSamples = append(uniqueSamples, []byte(redacted))
-	}
-	if len(uniqueSamples) < 2 {
-		return Dictionary{}, fmt.Errorf("%w: got %d", ErrInsufficientSamples, len(uniqueSamples))
-	}
-	if len(uniqueSamples) > DefaultTrainMaxSamples {
-		uniqueSamples = pickRepresentative(uniqueSamples, DefaultTrainMaxSamples)
-	}
-
-	slices.SortFunc(uniqueSamples, func(a, b []byte) int {
-		if len(a) != len(b) {
-			return len(a) - len(b)
-		}
-		return bytes.Compare(a, b)
-	})
-
-	rawIdx := len(uniqueSamples) / 2
-	rawDict := make([]byte, len(uniqueSamples[rawIdx]))
-	copy(rawDict, uniqueSamples[rawIdx])
-	rawID := deterministicDictIDWithSalt(familyKey, rawDict, salt)
-
-	// Hold out unseen samples (never equal to rawDict and never fed to BuildZstdDict)
-	// so candidate benchmarks cannot overfit or self-match on incompressible data.
-	reps, trainSamples := splitHoldoutSamples(uniqueSamples, rawIdx)
-
-	standaloneEnc, err := zstd.NewWriter(nil, newRuntimeEncoderOptions(zstd.WithEncoderConcurrency(1))...)
-	if err != nil {
-		return Dictionary{}, fmt.Errorf("create standalone encoder: %w", err)
-	}
-	defer standaloneEnc.Close()
-
-	standaloneTotal := totalEncodedSize(standaloneEnc, reps)
-
-	rawEnc, err := newDictEncoder(Dictionary{
-		ID:    rawID,
-		Kind:  DictKindRaw,
-		Bytes: rawDict,
-	}, 1)
-	if err != nil {
-		return Dictionary{}, fmt.Errorf("create raw dict encoder: %w", err)
-	}
-	defer rawEnc.Close()
-	rawDec, err := newDictDecoder(Dictionary{
-		ID:    rawID,
-		Kind:  DictKindRaw,
-		Bytes: rawDict,
-	}, 1)
-	if err != nil {
-		return Dictionary{}, fmt.Errorf("create raw dict decoder: %w", err)
-	}
-	defer rawDec.Close()
-
-	rawTotal := totalEncodedSize(rawEnc, reps)
-
-	chosenKind := DictKindRaw
-	chosenID := rawID
-	chosenBytes := rawDict
-	chosenTotal := rawTotal
-	chosenEnc := rawEnc
-	chosenDec := rawDec
-
-	var (
-		trainedEnc *zstd.Encoder
-		trainedDec *zstd.Decoder
-	)
-	defer func() {
-		if trainedEnc != nil {
-			trainedEnc.Close()
-		}
-		if trainedDec != nil {
-			trainedDec.Close()
-		}
-	}()
-
-	if len(trainSamples) >= 4 {
-		// Derive a deterministic ID before BuildZstdDict so the embedded header ID matches Dictionary.ID.
-		provisionalInput := sha256Samples(trainSamples)
-		trainedID := deterministicDictIDWithSalt(familyKey, provisionalInput, salt)
-		trainedBytes, buildErr := dict.BuildZstdDict(trainSamples, dict.Options{
-			HashBytes:   6,
-			MaxDictSize: DefaultMaxDictBytes,
-			ZstdLevel:   zstd.SpeedFastest,
-			ZstdDictID:  uint32(trainedID),
-		})
-		if buildErr == nil && len(trainedBytes) > 0 {
-			candDict := Dictionary{
-				ID:    trainedID,
-				Kind:  DictKindZstd,
-				Bytes: trainedBytes,
-			}
-			candEnc, eErr := newDictEncoder(candDict, 1)
-			if eErr == nil {
-				candDec, dErr := newDictDecoder(candDict, 1)
-				if dErr != nil {
-					candEnc.Close()
-				} else {
-					trainedEnc = candEnc
-					trainedDec = candDec
-					trainedTotal := totalEncodedSize(trainedEnc, reps)
-					// Prefer trained zstd when it is within 5% of raw baseline; otherwise keep redacted raw.
-					if trainedTotal*100 <= rawTotal*105 {
-						chosenKind = DictKindZstd
-						chosenID = trainedID
-						chosenBytes = trainedBytes
-						chosenTotal = trainedTotal
-						chosenEnc = trainedEnc
-						chosenDec = trainedDec
-					}
-				}
-			}
-		}
-	}
-
-	// Require at least 5% improvement over standalone zstd.
-	if chosenTotal*100 > standaloneTotal*95 {
-		return Dictionary{}, fmt.Errorf("%w: dict=%d standalone=%d", ErrDictNoImprovement, chosenTotal, standaloneTotal)
-	}
-
-	verifySample := reps[len(reps)-1]
-	encoded := chosenEnc.EncodeAll(verifySample, nil)
-	if err := ValidateZstdFrame(encoded, chosenID); err != nil {
-		return Dictionary{}, fmt.Errorf("verify dictionary frame header: %w", err)
-	}
-	decoded, err := decodeWith(chosenDec, encoded)
-	if err != nil {
-		return Dictionary{}, fmt.Errorf("verify dictionary round-trip decode: %w", err)
-	}
-	if !bytes.Equal([]byte(decoded), verifySample) {
-		return Dictionary{}, errors.New("dictionary round-trip verification mismatch")
-	}
-
-	now := time.Now().UTC()
-	return Dictionary{
-		ID:            chosenID,
-		FamilyKey:     familyKey,
-		Kind:          chosenKind,
-		ContentSHA256: SHA256Hex(string(chosenBytes)),
-		Bytes:         chosenBytes,
-		SampleCount:   len(uniqueSamples),
-		CreatedAt:     now,
-		LastUsedAt:    now,
-	}, nil
-}
-
-func sha256Samples(samples [][]byte) []byte {
-	h := sha256.New()
-	var lenBuf [8]byte
-	for _, s := range samples {
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
-		h.Write(lenBuf[:])
-		h.Write(s)
-	}
-	return h.Sum(nil)
-}
-
-func splitHoldoutSamples(samples [][]byte, rawIdx int) (reps, train [][]byte) {
-	n := len(samples)
-	evalCount := min(4, max(1, n/4))
-	if n-evalCount < 1 {
-		evalCount = 1
-	}
-
-	candidates := make([]int, 0, n-1)
-	for i := range n {
-		if i != rawIdx {
-			candidates = append(candidates, i)
-		}
-	}
-	evalSet := make(map[int]struct{}, evalCount)
-	if len(candidates) <= evalCount {
-		for _, idx := range candidates {
-			evalSet[idx] = struct{}{}
-		}
-	} else if evalCount == 1 {
-		evalSet[candidates[len(candidates)/2]] = struct{}{}
-	} else {
-		for i := range evalCount {
-			pos := i * (len(candidates) - 1) / (evalCount - 1)
-			evalSet[candidates[pos]] = struct{}{}
-		}
-	}
-
-	reps = make([][]byte, 0, len(evalSet))
-	train = make([][]byte, 0, n-len(evalSet))
-	for i, s := range samples {
-		if _, isEval := evalSet[i]; isEval {
-			reps = append(reps, s)
-		} else {
-			train = append(train, s)
-		}
-	}
-	return reps, train
-}
-
-func pickRepresentative(samples [][]byte, maxCount int) [][]byte {
-	if len(samples) <= maxCount {
-		return samples
-	}
-	out := make([][]byte, 0, maxCount)
-	if maxCount == 1 {
-		return append(out, samples[len(samples)/2])
-	}
-	for i := range maxCount {
-		idx := i * (len(samples) - 1) / (maxCount - 1)
-		out = append(out, samples[idx])
-	}
-	return out
-}
-
-func totalEncodedSize(enc *zstd.Encoder, samples [][]byte) int64 {
-	var total int64
-	var scratch []byte
-	for _, s := range samples {
-		scratch = enc.EncodeAll(s, scratch[:0])
-		total += int64(len(scratch))
-	}
-	return total
-}
-
-func validateDictMeta(d Dictionary) error {
-	if d.ID <= 0 {
-		return fmt.Errorf("%w: dict_id must be positive, got %d", ErrInvalidDictionary, d.ID)
-	}
-	if len(d.Bytes) == 0 {
-		return fmt.Errorf("%w: dict %d has empty bytes", ErrInvalidDictionary, d.ID)
-	}
-	if d.Kind != DictKindZstd && d.Kind != DictKindRaw {
-		return fmt.Errorf("%w: unsupported kind %q", ErrInvalidDictionary, d.Kind)
-	}
-	return nil
-}
-
-func newDictDecoder(d Dictionary, decConc int) (*zstd.Decoder, error) {
-	if err := validateDictMeta(d); err != nil {
-		return nil, err
-	}
-	if decConc <= 0 {
-		decConc = 1
-	}
-	var dOpt zstd.DOption
-	switch d.Kind {
-	case DictKindZstd:
-		dOpt = zstd.WithDecoderDicts(d.Bytes)
-	case DictKindRaw:
-		dOpt = zstd.WithDecoderDictRaw(uint32(d.ID), d.Bytes)
-	}
-	dec, err := zstd.NewReader(nil,
-		dOpt,
-		zstd.WithDecoderMaxWindow(MaxDecompressedBytes),
-		zstd.WithDecoderMaxMemory(MaxDecompressedBytes),
-		zstd.WithDecoderConcurrency(decConc),
-		zstd.WithDecoderLowmem(true),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("create dict decoder %d: %w", d.ID, err)
-	}
-	return dec, nil
-}
-
-func newDictEncoder(d Dictionary, encConc int) (*zstd.Encoder, error) {
-	if err := validateDictMeta(d); err != nil {
-		return nil, err
-	}
-	if encConc <= 0 {
-		encConc = 1
-	}
-	var eOpt zstd.EOption
-	switch d.Kind {
-	case DictKindZstd:
-		eOpt = zstd.WithEncoderDict(d.Bytes)
-	case DictKindRaw:
-		eOpt = zstd.WithEncoderDictRaw(uint32(d.ID), d.Bytes)
-	}
-	enc, err := zstd.NewWriter(nil, newRuntimeEncoderOptions(eOpt, zstd.WithEncoderConcurrency(encConc))...)
-	if err != nil {
-		return nil, fmt.Errorf("create dict encoder %d: %w", d.ID, err)
-	}
-	return enc, nil
-}
-
-func decodeWith(dec *zstd.Decoder, compressed []byte) (string, error) {
-	out, err := dec.DecodeAll(compressed, nil)
-	if err != nil {
-		if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
-			return "", fmt.Errorf("%w: limit %d bytes", zstd.ErrDecoderSizeExceeded, MaxDecompressedBytes)
-		}
-		return "", err
-	}
-	if len(out) > MaxDecompressedBytes {
-		return "", fmt.Errorf("%w: %d > %d", zstd.ErrDecoderSizeExceeded, len(out), MaxDecompressedBytes)
-	}
-	return string(out), nil
-}
-
 type cachedDict struct {
 	dict             Dictionary // immutable after creation; LastUsedAt read from lastUsedUnixNano
 	lastUsedUnixNano atomic.Int64
@@ -723,17 +222,6 @@ func (e *cachedDict) snapshot() Dictionary {
 	return cp
 }
 
-type sampleState struct {
-	samples       [][]byte
-	seen          map[[sha256.Size]byte]struct{}
-	bytes         int
-	inFlight      bool
-	failCount     int
-	cooldownUntil time.Time
-}
-
-// Codec provides concurrency-safe Zstd compression and decompression using per-family
-// shared dictionaries, bounded LRU caching, lazy encoder allocation, drift detection,
 // singleflight lazy loading, and bounded sample collection.
 type Codec struct {
 	opts CodecOptions
@@ -915,7 +403,7 @@ func (c *Codec) register(d Dictionary, updateActive, forceActive, borrow bool) (
 		c.mu.Unlock()
 		return nil, zstd.ErrEncoderClosed
 	}
-	if existing, ok := c.cache[cp.ID]; ok && existing.dict.ContentSHA256 == cp.ContentSHA256 && existing.dict.Kind == cp.Kind {
+	if existing, ok := c.cache[cp.ID]; ok && existing.dict.ContentSHA256 == cp.ContentSHA256 && existing.dict.Kind == cp.Kind && existing.dict.FamilyKey == cp.FamilyKey {
 		existing.lastUsedUnixNano.Store(now.UnixNano())
 		c.lru.MoveToFront(existing.elem)
 		if updateActive {
@@ -942,7 +430,7 @@ func (c *Codec) register(d Dictionary, updateActive, forceActive, borrow bool) (
 		return nil, zstd.ErrEncoderClosed
 	}
 	if existing, ok := c.cache[cp.ID]; ok {
-		if existing.dict.ContentSHA256 == cp.ContentSHA256 && existing.dict.Kind == cp.Kind {
+		if existing.dict.ContentSHA256 == cp.ContentSHA256 && existing.dict.Kind == cp.Kind && existing.dict.FamilyKey == cp.FamilyKey {
 			existing.lastUsedUnixNano.Store(now.UnixNano())
 			c.lru.MoveToFront(existing.elem)
 			if updateActive {
@@ -1101,7 +589,7 @@ func (c *Codec) ReconcileDictionaries(dicts []Dictionary, pinnedIDs map[int32]st
 	for _, d := range ordered {
 		c.mu.Lock()
 		existing, ok := c.cache[d.ID]
-		unchanged := ok && existing.dict.ContentSHA256 == d.ContentSHA256 && existing.dict.Kind == d.Kind
+		unchanged := ok && existing.dict.ContentSHA256 == d.ContentSHA256 && existing.dict.Kind == d.Kind && existing.dict.FamilyKey == d.FamilyKey
 		if unchanged {
 			if target, isNewest := newestByFamily[d.FamilyKey]; isNewest && target.ID == d.ID {
 				c.updateFamilyActiveLocked(d, true)
@@ -1454,6 +942,39 @@ func (c *Codec) markFamilyRetrain(familyKey string) {
 	c.mu.Unlock()
 }
 
+// DecodeCached decompresses compressed strictly from the in-memory dictionary cache without ever
+// invoking the configured lazy loader (safe to call while holding caller locks).
+func (c *Codec) DecodeCached(dictID int32, compressed []byte) (string, error) {
+	if len(compressed) == 0 {
+		return "", nil
+	}
+	c.statDecodeCalls.Add(1)
+	if dictID == 0 {
+		_, sDec := c.borrowStandalone()
+		if sDec == nil {
+			c.statDecodeErrors.Add(1)
+			return "", zstd.ErrDecoderClosed
+		}
+		out, err := decodeWith(sDec, compressed)
+		c.releaseStandalone()
+		if err != nil {
+			c.statDecodeErrors.Add(1)
+		}
+		return out, err
+	}
+	entry := c.borrowDict(dictID)
+	if entry == nil {
+		c.statDecodeErrors.Add(1)
+		return "", fmt.Errorf("%w: %d", zstd.ErrUnknownDictionary, dictID)
+	}
+	out, err := decodeWith(entry.dec, compressed)
+	c.releaseDict(entry)
+	if err != nil {
+		c.statDecodeErrors.Add(1)
+	}
+	return out, err
+}
+
 // Decode decompresses compressed using dictID (or standalone Zstd when dictID == 0), lazily
 // fetching missing dictionaries via the configured loader with singleflight deduplication and
 // enforcing MaxDecompressedBytes.
@@ -1556,117 +1077,3 @@ func (c *Codec) loadDict(ctx context.Context, dictID int32) (*cachedDict, error)
 
 // RecordSample redacts secrets and records plaintext in the bounded per-family training reservoir.
 // When enough distinct samples are collected, it returns cloned samples and shouldTrain=true,
-// marking the family in-flight until MarkTrainingDone is called.
-func (c *Codec) RecordSample(familyKey, plaintext string) (samples [][]byte, shouldTrain bool) {
-	if familyKey == "" || len(plaintext) < MinCompressBytes {
-		return nil, false
-	}
-	redacted := redact.SecretOutputString(plaintext)
-	if len(redacted) < MinCompressBytes {
-		return nil, false
-	}
-	if len(redacted) > DefaultMaxRawDictBytes {
-		redacted = redacted[:DefaultMaxRawDictBytes]
-	}
-
-	sum := sha256.Sum256([]byte(redacted))
-	now := time.Now()
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
-		return nil, false
-	}
-	if activeID := c.familyActive[familyKey]; activeID != 0 {
-		if entry, ok := c.cache[activeID]; ok {
-			if !c.familyRetrain[familyKey] && time.Since(entry.dict.CreatedAt) <= c.opts.DictMaxAge {
-				return nil, false
-			}
-		} else {
-			delete(c.familyActive, familyKey)
-			delete(c.familyCreatedAt, familyKey)
-		}
-	} else if len(c.familyActive) >= c.opts.MaxFamilies {
-		return nil, false
-	}
-
-	st := c.samples[familyKey]
-	if st != nil {
-		if st.inFlight {
-			return nil, false
-		}
-		if !st.cooldownUntil.IsZero() && now.Before(st.cooldownUntil) {
-			return nil, false
-		}
-		if _, dup := st.seen[sum]; dup {
-			return nil, false
-		}
-	} else {
-		st = &sampleState{
-			seen: make(map[[sha256.Size]byte]struct{}, c.opts.TrainMinSamples),
-		}
-		c.samples[familyKey] = st
-	}
-
-	if c.sampleBufferBytes+len(redacted) > c.opts.MaxSampleBufferBytes {
-		if len(st.samples) == 0 {
-			delete(c.samples, familyKey)
-		}
-		return nil, false
-	}
-
-	cp := []byte(redacted)
-	st.seen[sum] = struct{}{}
-	st.samples = append(st.samples, cp)
-	st.bytes += len(cp)
-	c.sampleBufferBytes += len(cp)
-
-	if len(st.samples) < c.opts.TrainMinSamples {
-		return nil, false
-	}
-
-	out := st.samples
-	c.sampleBufferBytes -= st.bytes
-	st.samples = nil
-	st.seen = nil
-	st.bytes = 0
-	st.inFlight = true
-	return out, true
-}
-
-// MarkTrainingDone clears a family's in-flight training flag and applies exponential retry backoff on failure.
-func (c *Codec) MarkTrainingDone(familyKey string, succeeded bool) {
-	if familyKey == "" {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
-		return
-	}
-	st := c.samples[familyKey]
-	if succeeded {
-		c.statTrainSuccess.Add(1)
-		delete(c.familyRetrain, familyKey)
-		if st != nil {
-			c.sampleBufferBytes -= st.bytes
-			delete(c.samples, familyKey)
-		}
-		return
-	}
-	c.statTrainFailures.Add(1)
-	if st == nil {
-		st = &sampleState{}
-		c.samples[familyKey] = st
-	}
-	st.inFlight = false
-	st.failCount++
-	shift := min(st.failCount-1, 5)
-	backoff := min(c.opts.RetrainCooldown<<shift, maxRetrainCooldown)
-	st.cooldownUntil = time.Now().Add(backoff)
-	if st.seen == nil {
-		st.seen = make(map[[sha256.Size]byte]struct{}, c.opts.TrainMinSamples)
-	}
-}

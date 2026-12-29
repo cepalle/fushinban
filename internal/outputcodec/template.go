@@ -223,6 +223,8 @@ func (c CompactText) String() string {
 				pIdx += int(n)
 			case escHost:
 				b.WriteString(c.host)
+			default:
+				return ""
 			}
 			pos = escPos + 1
 		}
@@ -247,7 +249,7 @@ func (c CompactText) EqualString(s string) bool {
 			idx := strings.IndexByte(tpl[pos:], escSentinel)
 			if idx < 0 {
 				lit := tpl[pos:]
-				if !hasPrefixAt(s, sIdx, lit) {
+				if !strings.HasPrefix(s[sIdx:], lit) {
 					return false
 				}
 				sIdx += len(lit)
@@ -255,7 +257,7 @@ func (c CompactText) EqualString(s string) bool {
 			}
 			if idx > 0 {
 				lit := tpl[pos : pos+idx]
-				if !hasPrefixAt(s, sIdx, lit) {
+				if !strings.HasPrefix(s[sIdx:], lit) {
 					return false
 				}
 				sIdx += len(lit)
@@ -286,7 +288,7 @@ func (c CompactText) EqualString(s string) bool {
 				pIdx += tokLen
 				sIdx += tokLen
 			case escHost:
-				if !hasPrefixAt(s, sIdx, c.host) {
+				if !strings.HasPrefix(s[sIdx:], c.host) {
 					return false
 				}
 				sIdx += len(c.host)
@@ -303,13 +305,6 @@ func (c CompactText) EqualString(s string) bool {
 func SHA256Hex(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:])
-}
-
-func hasPrefixAt(s string, offset int, prefix string) bool {
-	if offset+len(prefix) > len(s) {
-		return false
-	}
-	return s[offset:offset+len(prefix)] == prefix
 }
 
 func findGiantSplit(line string, pos int) int {
@@ -735,7 +730,7 @@ func matchBareHex(s string, i int) int {
 	if hasDig && letCount == 1 && (s[end-1] == 'e' || s[end-1] == 'E') && end < len(s) && (s[end] == '+' || s[end] == '-') {
 		return i
 	}
-	// Do not swallow a trailing single unit letter (B, b, c, C, F, d) after pure digits.
+	// Do not swallow a trailing single hex letter (a-f, A-F, e.g. unit suffixes B, b, c, C, d, F) after pure digits.
 	if hasDig && letCount == 1 && isHexLetter(s[end-1]) {
 		return i
 	}

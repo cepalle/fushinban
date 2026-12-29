@@ -479,6 +479,30 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, authURL.String(), http.StatusFound)
 }
 
+func (p *OIDCProvider) clearOIDCStateCookie(w http.ResponseWriter) {
+	clearSameSite := http.SameSiteLaxMode
+	clearSecure := !p.cfg.AllowInsecureCookies
+	if p.cfg.AllowFormPost {
+		clearSameSite = http.SameSiteNoneMode
+		clearSecure = true
+	}
+	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies
+	http.SetCookie(w, &http.Cookie{
+		Name:     OIDCStateCookieName,
+		Value:    "",
+		Path:     "/api/v1/auth/oidc",
+		MaxAge:   -1,
+		Expires:  time.Unix(0, 0).UTC(),
+		HttpOnly: true,
+		Secure:   clearSecure,
+		SameSite: clearSameSite,
+	})
+}
+
+func rfc3986QueryEscape(s string) string {
+	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+}
+
 // HandleCallback validates browser-bound state, exchanges the authorization code with PKCE,
 // verifies the ID token JWT, auto-provisions/updates the OIDC user (without overwriting local
 // password accounts), audits OIDC_LOGIN, and sets an HttpOnly session cookie.
@@ -509,6 +533,7 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if errCode := sanitizeOIDCErrorCode(params.Get("error")); errCode != "" {
+		p.clearOIDCStateCookie(w)
 		writeProblemReq(w, r, http.StatusUnauthorized, "oidc_provider_error", fmt.Sprintf("OIDC provider error: %s", errCode))
 		return
 	}
@@ -521,23 +546,7 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Clear the single-use OIDC state binding cookie only after verifying state/code presence.
-	clearSameSite := http.SameSiteLaxMode
-	clearSecure := !p.cfg.AllowInsecureCookies
-	if p.cfg.AllowFormPost {
-		clearSameSite = http.SameSiteNoneMode
-		clearSecure = true
-	}
-	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies
-	http.SetCookie(w, &http.Cookie{
-		Name:     OIDCStateCookieName,
-		Value:    "",
-		Path:     "/api/v1/auth/oidc",
-		MaxAge:   -1,
-		Expires:  time.Unix(0, 0).UTC(),
-		HttpOnly: true,
-		Secure:   clearSecure,
-		SameSite: clearSameSite,
-	})
+	p.clearOIDCStateCookie(w)
 
 	stateCookie, cookieErr := r.Cookie(OIDCStateCookieName)
 	if cookieErr != nil || strings.TrimSpace(stateCookie.Value) == "" {
@@ -599,10 +608,8 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			p.logger.Warn("oidc userinfo lookup failed", "request_id", RequestIDFromContext(r.Context()), "err", uiErr)
-			if p.cfg.DefaultRole != "viewer" {
-				writeProblemReq(w, r, http.StatusBadGateway, "oidc_userinfo_failed", "failed to fetch OIDC userinfo")
-				return
-			}
+			writeProblemReq(w, r, http.StatusBadGateway, "oidc_userinfo_failed", "failed to fetch OIDC userinfo")
+			return
 		} else {
 			groups = uiGroups
 		}
@@ -991,7 +998,7 @@ func (p *OIDCProvider) doTokenExchange(ctx context.Context, tokenEndpoint, code,
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 	if useBasicAuth {
-		req.SetBasicAuth(url.QueryEscape(p.cfg.ClientID), url.QueryEscape(p.cfg.ClientSecret))
+		req.SetBasicAuth(rfc3986QueryEscape(p.cfg.ClientID), rfc3986QueryEscape(p.cfg.ClientSecret))
 	}
 
 	resp, err := p.httpClient.Do(req)

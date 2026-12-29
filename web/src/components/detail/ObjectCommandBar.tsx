@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type React from 'react';
+import { Check, Clock, MessageSquare, RefreshCw, Send } from 'lucide-react';
+import type { ModalKind } from '../CommandModals';
+
+interface Props {
+  isForceCheckPending: boolean;
+  onForceCheck: () => void;
+  onOpenModal: (kind: NonNullable<ModalKind>) => void;
+}
+
+export const ObjectCommandBar: React.FC<Props> = ({
+  isForceCheckPending,
+  onForceCheck,
+  onOpenModal,
+}) => (
+  <div className="flex flex-wrap gap-2">
+    <button
+      type="button"
+      disabled={isForceCheckPending}
+      onClick={onForceCheck}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
+    >
+      <RefreshCw
+        className={`h-3.5 w-3.5 ${isForceCheckPending ? 'animate-spin' : ''}`}
+        aria-hidden="true"
+      />
+      {isForceCheckPending ? 'Checking…' : 'Force Check'}
+    </button>
+    <button
+      type="button"
+      onClick={() => onOpenModal('ack')}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-700 dark:text-sky-300"
+    >
+      <Check className="h-3.5 w-3.5" aria-hidden="true" /> Ack
+    </button>
+    <button
+      type="button"
+      onClick={() => onOpenModal('downtime')}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+    >
+      <Clock className="h-3.5 w-3.5" aria-hidden="true" /> Downtime
+    </button>
+    <button
+      type="button"
+      onClick={() => onOpenModal('comment')}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+    >
+      <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" /> Comment
+    </button>
+    <button
+      type="button"
+      onClick={() => onOpenModal('passive')}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3 py-1.5 text-xs text-indigo-700 dark:text-indigo-300"
+    >
+      <Send className="h-3.5 w-3.5" aria-hidden="true" /> Passive
+    </button>
+  </div>
+);

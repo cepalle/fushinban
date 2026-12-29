@@ -52,7 +52,7 @@ func redactStatusFields(f statusSecretFields) {
 	}
 	for _, sp := range []*string{f.output, f.longOutput, f.perfdataRaw, f.notesURL, f.actionURL} {
 		if *sp != "" {
-			*sp = redactSecretString(*sp)
+			*sp = redact.SecretOutputString(*sp)
 		}
 	}
 	if len(*f.customVars) > 0 {
@@ -116,7 +116,7 @@ func redactServicesForRole(svcs []domain.ServiceStatus, role string) []domain.Se
 func redactProblemsForRole(probs []store.ProblemSummary, role string) []store.ProblemSummary {
 	return redactSliceForRole(probs, role, func(p store.ProblemSummary, _ string) store.ProblemSummary {
 		if p.Output != "" {
-			p.Output = redactSecretString(p.Output)
+			p.Output = redact.SecretOutputString(p.Output)
 		}
 		return p
 	})
@@ -125,7 +125,7 @@ func redactProblemsForRole(probs []store.ProblemSummary, role string) []store.Pr
 func redactStateHistoryForRole(items []domain.StateHistoryEntry, role string) []domain.StateHistoryEntry {
 	return redactSliceForRole(items, role, func(item domain.StateHistoryEntry, _ string) domain.StateHistoryEntry {
 		if item.Output != "" {
-			item.Output = redactSecretString(item.Output)
+			item.Output = redact.SecretOutputString(item.Output)
 		}
 		return item
 	})
@@ -134,7 +134,7 @@ func redactStateHistoryForRole(items []domain.StateHistoryEntry, role string) []
 func redactNotificationsForRole(items []domain.NotificationLogEntry, role string) []domain.NotificationLogEntry {
 	return redactSliceForRole(items, role, func(item domain.NotificationLogEntry, _ string) domain.NotificationLogEntry {
 		if item.Output != "" {
-			item.Output = redactSecretString(item.Output)
+			item.Output = redact.SecretOutputString(item.Output)
 		}
 		if item.CommandName != "" {
 			item.CommandName = redactSecretString(item.CommandName)
@@ -146,7 +146,16 @@ func redactNotificationsForRole(items []domain.NotificationLogEntry, role string
 func redactDowntimesForRole(items []domain.Downtime, role string) []domain.Downtime {
 	return redactSliceForRole(items, role, func(item domain.Downtime, _ string) domain.Downtime {
 		if item.Comment != "" {
-			item.Comment = redactSecretString(item.Comment)
+			item.Comment = redact.SecretOutputString(item.Comment)
+		}
+		return item
+	})
+}
+
+func redactContactDowntimesForRole(items []domain.ContactDowntime, role string) []domain.ContactDowntime {
+	return redactSliceForRole(items, role, func(item domain.ContactDowntime, _ string) domain.ContactDowntime {
+		if item.Comment != "" {
+			item.Comment = redact.SecretOutputString(item.Comment)
 		}
 		return item
 	})
@@ -155,7 +164,7 @@ func redactDowntimesForRole(items []domain.Downtime, role string) []domain.Downt
 func redactAcknowledgementsForRole(items []domain.Acknowledgement, role string) []domain.Acknowledgement {
 	return redactSliceForRole(items, role, func(item domain.Acknowledgement, _ string) domain.Acknowledgement {
 		if item.Comment != "" {
-			item.Comment = redactSecretString(item.Comment)
+			item.Comment = redact.SecretOutputString(item.Comment)
 		}
 		return item
 	})
@@ -164,7 +173,7 @@ func redactAcknowledgementsForRole(items []domain.Acknowledgement, role string) 
 func redactCommentsForRole(items []domain.Comment, role string) []domain.Comment {
 	return redactSliceForRole(items, role, func(item domain.Comment, _ string) domain.Comment {
 		if item.Content != "" {
-			item.Content = redactSecretString(item.Content)
+			item.Content = redact.SecretOutputString(item.Content)
 		}
 		return item
 	})
@@ -236,6 +245,44 @@ func redactStreamEventJSON(raw []byte) []byte {
 	return out
 }
 
+func isSecretVarKey(k string) bool {
+	return isSecretKey(k) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(k)), "$USER")
+}
+
+func isSecretFlagArg(arg string) bool {
+	la := strings.ToLower(strings.TrimSpace(arg))
+	switch la {
+	case "-p", "-u", "-a", "-c", "-x",
+		"--password", "--passwd", "--pass", "--token", "--secret",
+		"--api-key", "--apikey", "--auth-token", "--auth-pass", "--authpasswd",
+		"--authpassword", "--priv-pass", "--privpasswd", "--privpassword",
+		"--client-secret", "--access-token", "--auth", "--bearer", "--community":
+		return arg != "-u" && arg != "-a" && arg != "-c" && arg != "-x"
+	}
+	switch strings.TrimSpace(arg) {
+	case "-P", "-p", "-A", "-C", "-X", "-u", "-a":
+		return true
+	}
+	return false
+}
+
+func redactStringArgs(items []string) []string {
+	cp := make([]string, len(items))
+	redactNext := false
+	for i, s := range items {
+		if redactNext {
+			cp[i] = "[REDACTED]"
+			redactNext = false
+			continue
+		}
+		cp[i] = redactSecretString(s)
+		if isSecretFlagArg(s) {
+			redactNext = true
+		}
+	}
+	return cp
+}
+
 func redactConfigValue(key string, v any) any {
 	if strings.EqualFold(key, "user_macros") {
 		if m, ok := v.(map[string]any); ok {
@@ -253,6 +300,24 @@ func redactConfigValue(key string, v any) any {
 			return cp
 		}
 	}
+	if strings.EqualFold(key, "custom_vars") {
+		if m, ok := v.(map[string]any); ok {
+			cp := make(map[string]any, len(m))
+			for mk, mv := range m {
+				if isSecretVarKey(mk) {
+					cp[mk] = "[REDACTED]"
+				} else if s, ok := mv.(string); ok {
+					cp[mk] = redactSecretString(s)
+				} else {
+					cp[mk] = redactConfigValue(mk, mv)
+				}
+			}
+			return cp
+		}
+		if m, ok := v.(map[string]string); ok {
+			return redactCustomVars(m)
+		}
+	}
 	if isSecretKey(key) {
 		return "[REDACTED]"
 	}
@@ -266,17 +331,33 @@ func redactConfigValue(key string, v any) any {
 	case map[string]string:
 		cp := make(map[string]string, len(val))
 		for k, item := range val {
-			if isSecretKey(k) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(k)), "$USER") {
+			if isSecretVarKey(k) {
 				cp[k] = "[REDACTED]"
 			} else {
 				cp[k] = redactSecretString(item)
 			}
 		}
 		return cp
+	case []string:
+		return redactStringArgs(val)
 	case []any:
 		cp := make([]any, len(val))
+		redactNext := false
 		for i, item := range val {
-			cp[i] = redactConfigValue("", item)
+			if s, ok := item.(string); ok {
+				if redactNext {
+					cp[i] = "[REDACTED]"
+					redactNext = false
+					continue
+				}
+				cp[i] = redactSecretString(s)
+				if isSecretFlagArg(s) {
+					redactNext = true
+				}
+			} else {
+				redactNext = false
+				cp[i] = redactConfigValue("", item)
+			}
 		}
 		return cp
 	case string:

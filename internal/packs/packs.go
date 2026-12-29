@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,6 +19,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/fsutil"
 )
 
 //go:embed data
@@ -377,7 +378,7 @@ func checkInstallCollisions(fsys fs.FS, packName, targetFilename, content string
 		}
 		existing, parseErr := config.ParseBytes(curPath, data)
 		if parseErr != nil {
-			log.Printf("WARN packs: skipping unparseable config %s during collision check for pack %q: %v", curPath, packName, parseErr)
+			slog.Warn("skipping unparseable config during pack collision check", "path", curPath, "pack", packName, "err", parseErr)
 			return nil
 		}
 		for _, blk := range existing.Blocks {
@@ -419,44 +420,7 @@ func blockCollisionKey(blk *config.RawBlock) (key, label string, ok bool) {
 }
 
 func writePackFileAtomic(root *os.Root, filename string, data []byte, perm os.FileMode) error {
-	var tmpName string
-	var f *os.File
-	for attempt := 0; attempt < 16; attempt++ {
-		tmpName = fmt.Sprintf(".%s.tmp.%d.%d", filename, os.Getpid(), attempt)
-		var err error
-		f, err = root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-	}
-	if f == nil {
-		return fmt.Errorf("failed to create temporary file for %s", filename)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = root.Remove(tmpName) //nolint:errcheck // best-effort cleanup of temp file on error
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := root.Rename(tmpName, filename); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fsutil.WriteFileAtomicInRoot(root, filename, data, perm)
 }
 
 // Lazy-initialized default embedded registry for package-level backward compatibility.

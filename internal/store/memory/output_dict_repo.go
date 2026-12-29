@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -140,6 +141,7 @@ func (s *Store) decodeStoredLong(sl storedLongOutput) string {
 		}
 		decoded, err := s.outputCodec.Decode(context.Background(), sl.dictID, sl.blob)
 		if err != nil {
+			slog.Warn("memory store failed to decode stored long_output", "dict_id", sl.dictID, "err", err)
 			return ""
 		}
 		return decoded
@@ -280,9 +282,13 @@ func (s *Store) SaveOutputDictionary(_ context.Context, dict outputcodec.Diction
 	}
 	s.mu.RUnlock()
 
-	// Validate and register with codec BEFORE making the dictionary visible in s.outputDicts.
+	// Validate dictionary bytes and cache strictly for decoding BEFORE making it visible in s.outputDicts
+	// so SaveOutputDictionary matches postgres (never unexpectedly changing familyActive on historical inserts).
+	if err := outputcodec.ValidateDictionary(cp); err != nil {
+		return fmt.Errorf("%w: %w", store.ErrValidation, err)
+	}
 	if s.outputCodec != nil {
-		if err := s.outputCodec.RegisterDictionary(cp); err != nil {
+		if err := s.outputCodec.RegisterForDecode(cp); err != nil {
 			return err
 		}
 	}
@@ -423,7 +429,7 @@ func (s *Store) trainAndSaveOutputDict(ctx context.Context, job outputTrainJob) 
 		if ctx.Err() != nil {
 			return
 		}
-		dict, err := outputcodec.TrainDictionaryWithSalt(job.familyKey, job.samples, salt)
+		dict, err := outputcodec.TrainPreRedactedDictionaryWithSalt(job.familyKey, job.samples, salt)
 		if err != nil {
 			return
 		}
@@ -433,6 +439,11 @@ func (s *Store) trainAndSaveOutputDict(ctx context.Context, job outputTrainJob) 
 		}
 		if err != nil {
 			return
+		}
+		if s.outputCodec != nil {
+			if rerr := s.outputCodec.RegisterDictionary(dict); rerr != nil {
+				slog.Warn("memory store failed to activate trained dictionary", "dict_id", dict.ID, "err", rerr)
+			}
 		}
 		succeeded = true
 		return

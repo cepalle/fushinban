@@ -401,14 +401,18 @@ func (d *Daemon) recordLocalFilesLocked(ctx context.Context, recorded []store.Ca
 	if err != nil {
 		return err
 	}
+	byPath := make(map[string]domain.ConfigFileEntry, len(entries))
+	for _, e := range entries {
+		byPath[e.Path] = e
+	}
 	expected := make(map[string]string, len(recorded))
 	for _, f := range recorded {
 		expected[f.Path] = f.SHA256
 	}
 	defer d.files.save()
 	for _, file := range paths {
-		i := slices.IndexFunc(entries, func(e domain.ConfigFileEntry) bool { return e.Path == file })
-		if i < 0 {
+		entry, exists := byPath[file]
+		if !exists {
 			err = d.deleteCanonical(ctx, file, expected[file])
 			if errors.Is(err, store.ErrNotFound) {
 				err = nil
@@ -416,8 +420,8 @@ func (d *Daemon) recordLocalFilesLocked(ctx context.Context, recorded []store.Ca
 		} else {
 			_, err = d.putCanonical(ctx, store.CanonicalConfigFile{
 				Path:      file,
-				Content:   entries[i].Content,
-				SHA256:    entries[i].SHA256,
+				Content:   entry.Content,
+				SHA256:    entry.SHA256,
 				UpdatedBy: d.opts.Name,
 				UpdatedAt: d.clk.Now().UTC(),
 			}, expected[file])
@@ -428,10 +432,10 @@ func (d *Daemon) recordLocalFilesLocked(ctx context.Context, recorded []store.Ca
 		if err != nil {
 			return fmt.Errorf("record %s: %w", file, err)
 		}
-		if i < 0 {
+		if !exists {
 			d.files.forget(file)
 		} else {
-			d.files.agree(file, entries[i].Content)
+			d.files.agree(file, entry.Content)
 		}
 	}
 	d.logger.Info("configuration files changed on disk are now recorded in the database", "files", paths)

@@ -4,13 +4,13 @@ package arbiter
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -21,6 +21,7 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/fsutil"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
@@ -277,7 +278,8 @@ func listConfigFilesLocked(configDir string, includeContent bool, excluded canon
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 				return nil //nolint:nilerr // skip dangling or disallowed symlinks during walk
 			}
-			return nil //nolint:nilerr // os.Root rejected symlink escaping ConfigDir
+			slog.Warn("skipping config file after unexpected stat error", "path", cleaned, "err", err)
+			return nil //nolint:nilerr // os.Root rejected symlink escaping ConfigDir or transient FS error
 		}
 		if info.IsDir() {
 			return nil
@@ -1136,55 +1138,8 @@ func scanStagingIncludeDir(absBaseDir string, stageRoot *os.Root, relDir string,
 	return nil
 }
 
-func writeFileAtomicInRoot(root *os.Root, cleaned string, data []byte) (retErr error) {
-	osRel := filepath.FromSlash(cleaned)
-	osDir := filepath.Dir(osRel)
-	if osDir != "." {
-		if err := root.MkdirAll(osDir, 0o750); err != nil {
-			return err
-		}
-	}
-	var rnd [8]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
-		return err
-	}
-	tmpName := ".shinken-cfg-" + hex.EncodeToString(rnd[:])
-	tmpRel := tmpName
-	if osDir != "." {
-		tmpRel = filepath.Join(osDir, tmpName)
-	}
-	tmp, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			if rmErr := root.Remove(tmpRel); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				retErr = errors.Join(retErr, rmErr)
-			}
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := root.Rename(tmpRel, osRel); err != nil {
-		return err
-	}
-	cleanup = false
-	if dirFile, err := root.Open(osDir); err == nil {
-		_ = dirFile.Sync() //nolint:errcheck // best-effort directory fsync (unsupported on Windows)
-		_ = dirFile.Close()
-	}
-	return nil
+func writeFileAtomicInRoot(root *os.Root, cleaned string, data []byte) error {
+	return fsutil.WriteFileAtomicInRoot(root, cleaned, data, 0o600)
 }
 
 func sha256Hex(data []byte) string {

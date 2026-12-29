@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -463,8 +464,8 @@ func TestMatchGlob_SlashAgnosticAndLiteralBrackets(t *testing.T) {
 		{"*", "anything/at/all", true},
 	}
 	for _, tc := range cases {
-		if got := matchGlob(tc.pattern, tc.value); got != tc.want {
-			t.Errorf("matchGlob(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
+		if got := bprule.MatchGlob(tc.pattern, tc.value); got != tc.want {
+			t.Errorf("bprule.MatchGlob(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
 		}
 	}
 }

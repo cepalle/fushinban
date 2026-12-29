@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
+import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser } from '../api/types';
 import { ConfigFileEditor } from '../components/ConfigFileEditor';
 import { LegacyConfigImporter } from '../components/LegacyConfigImporter';
@@ -15,7 +16,7 @@ import { QueryStateGuard } from '../components/QueryStateGuard';
 export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const { data: cfg, isLoading, isError, error, refetch } = useQuery({
-    queryKey: ['config'],
+    queryKey: queryKeys.config,
     queryFn: api.configObjects,
   });
   const [reloadMsg, setReloadMsg] = useState('');
@@ -26,7 +27,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     onSuccess: (res) => {
       setReloadError('');
       setReloadMsg(res.message || `Reloaded (${res.config_hash})`);
-      void qc.invalidateQueries();
+      void invalidateAfterConfigChange(qc, { includePacks: true, includeRuntime: true });
     },
     onError: (err) => {
       setReloadMsg('');

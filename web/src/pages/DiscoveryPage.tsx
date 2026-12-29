@@ -292,9 +292,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         <div className="space-y-6 min-w-0">
           {!activeRun ? (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-12 text-center text-sm text-slate-500">
-              {loadingRuns
-                ? 'Loading previous discovery runs…'
-                : 'No discovery runs recorded yet. Launch a scan above to inspect open ports and generate configuration.'}
+              No discovery runs recorded yet. Launch a scan above to inspect open ports and generate configuration.
             </div>
           ) : (
             <>

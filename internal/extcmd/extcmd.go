@@ -754,12 +754,18 @@ func parseAckSticky(raw string) (bool, error) {
 
 func validateDowntimeTriplet(fixed, triggerID, duration string) error {
 	f := strings.TrimSpace(fixed)
-	if f != "0" && f != "1" {
-		return fmt.Errorf("invalid fixed %q (must be 0 or 1)", fixed)
+	if f == "0" {
+		return fmt.Errorf("flexible downtime (fixed=0) is not supported")
+	}
+	if f != "1" {
+		return fmt.Errorf("invalid fixed %q (must be 1)", fixed)
 	}
 	trig, err := strconv.Atoi(strings.TrimSpace(triggerID))
 	if err != nil || trig < 0 {
 		return fmt.Errorf("invalid trigger_id %q (must be non-negative integer)", triggerID)
+	}
+	if trig > 0 {
+		return fmt.Errorf("triggered downtime (trigger_id=%d) is not supported", trig)
 	}
 	dur, err := strconv.Atoi(strings.TrimSpace(duration))
 	if err != nil || dur < 0 {

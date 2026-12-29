@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 
 const PACK_NAMES = ['http', 'kubernetes', 'linux', 'postgresql', 'redis', 'snmp-network'] as const;
@@ -63,7 +64,7 @@ test.describe('RBAC Enforcement (Viewer Restrictions)', () => {
     page,
   }) => {
     const { consoleErrors, pageErrors } = attachErrorCollector(page);
-    const viewerUsername = `e2e_viewer_${Date.now().toString().slice(-5)}`;
+    const viewerUsername = `e2e_viewer_${randomUUID().slice(0, 8)}`;
     const viewerPassword = 'viewer-password-123';
 
     // Admin provisions temporary viewer account.
@@ -332,7 +333,7 @@ test.describe('Operations, Packs, Discovery, Livestatus, Users & Audit', () => {
 
     // Users CRUD
     await page.getByRole('link', { name: 'Users & RBAC' }).click();
-    const tempUser = `e2e_user_${Date.now().toString().slice(-5)}`;
+    const tempUser = `e2e_user_${randomUUID().slice(0, 8)}`;
     await page.getByRole('button', { name: 'New User' }).click();
     const createDialog = page.getByRole('dialog');
     await createDialog.getByLabel('Username').fill(tempUser);
@@ -342,18 +343,22 @@ test.describe('Operations, Packs, Discovery, Livestatus, Users & Audit', () => {
     await createDialog.getByRole('button', { name: 'Create User' }).click();
 
     const userRow = page.locator('tr', { hasText: tempUser }).first();
-    await expect(userRow).toBeVisible();
+    try {
+      await expect(userRow).toBeVisible();
 
-    await userRow.getByRole('button', { name: 'Edit' }).click();
-    const editDialog = page.getByRole('dialog');
-    await editDialog.getByLabel('Role').selectOption('operator');
-    await editDialog.getByLabel('Display Name').fill('E2E Updated Operator');
-    await editDialog.getByRole('button', { name: 'Save Changes' }).click();
-    await expect(userRow.getByText('E2E Updated Operator')).toBeVisible();
-
-    await userRow.getByRole('button', { name: 'Delete' }).click();
-    await page.getByRole('dialog').getByRole('button', { name: 'Confirm Delete' }).click();
-    await expect(page.locator('tr', { hasText: tempUser })).toHaveCount(0);
+      await userRow.getByRole('button', { name: 'Edit' }).click();
+      const editDialog = page.getByRole('dialog');
+      await editDialog.getByLabel('Role').selectOption('operator');
+      await editDialog.getByLabel('Display Name').fill('E2E Updated Operator');
+      await editDialog.getByRole('button', { name: 'Save Changes' }).click();
+      await expect(userRow.getByText('E2E Updated Operator')).toBeVisible();
+    } finally {
+      if ((await userRow.count()) > 0) {
+        await userRow.getByRole('button', { name: 'Delete' }).click();
+        await page.getByRole('dialog').getByRole('button', { name: 'Confirm Delete' }).click();
+        await expect(page.locator('tr', { hasText: tempUser })).toHaveCount(0);
+      }
+    }
 
     // History & Audit
     await page.getByRole('link', { name: 'History & Audit' }).click();

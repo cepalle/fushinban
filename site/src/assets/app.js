@@ -319,15 +319,26 @@ function safeHref(raw) {
 }
 
 function formatInlineMarkdown(raw) {
-  let out = escapeHtml(raw);
-  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
-  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
-  out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
+  const codeSpans = [];
+  const links = [];
+  let text = String(raw || '').replace(/`([^`]+)`/g, (_, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code>${escapeHtml(code)}</code>`);
+    return `\u0000C${idx}\u0000`;
+  });
+  text = text.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
+    const idx = links.length;
     const href = safeHref(url);
     const isExt = /^https?:\/\//i.test(url);
-    return `<a href="${href}"${isExt ? ' target="_blank" rel="noopener noreferrer"' : ''}>${label}</a>`;
+    const safeLabel = escapeHtml(label).replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>').replace(/\*([^*]+)\*/g, '<em>$1</em>');
+    links.push(`<a href="${href}"${isExt ? ' target="_blank" rel="noopener noreferrer"' : ''}>${safeLabel}</a>`);
+    return `\u0000L${idx}\u0000`;
   });
+  let out = escapeHtml(text);
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  out = out.replace(/\u0000L(\d+)\u0000/g, (_, i) => links[Number(i)] || '');
+  out = out.replace(/\u0000C(\d+)\u0000/g, (_, i) => codeSpans[Number(i)] || '');
   return out;
 }
 
@@ -463,7 +474,9 @@ function initCode() {
     btn.type = 'button';
     btn.className = 'copy-btn';
     btn.textContent = t('copy');
+    let resetTimer = null;
     btn.addEventListener('click', async () => {
+      if (resetTimer !== null) clearTimeout(resetTimer);
       try {
         await navigator.clipboard.writeText(wrap.querySelector('pre').textContent.trim());
         btn.classList.add('copied');
@@ -471,7 +484,8 @@ function initCode() {
       } catch {
         btn.textContent = t('copy_failed');
       }
-      setTimeout(() => {
+      resetTimer = setTimeout(() => {
+        resetTimer = null;
         btn.classList.remove('copied');
         btn.textContent = t('copy');
       }, 1600);
@@ -618,7 +632,8 @@ function initDocs() {
     if (q) {
       setLabel(`${matches.length} / ${sections.length}`);
     } else {
-      setLabel(document.querySelector('.sidebar-link.active').textContent);
+      const active = document.querySelector('.sidebar-link.active');
+      if (active) setLabel(active.textContent);
     }
     if (isNarrow()) setTocOpen(q !== '');
   });
@@ -639,6 +654,7 @@ function initDocs() {
 let modalOpener = null;
 
 function openPreviewModal(title, docs) {
+  if (!Array.isArray(docs) || docs.length === 0) return;
   const tabs = document.getElementById('modal-tabs');
   const body = document.getElementById('modal-body');
   document.getElementById('modal-title').textContent = title;
@@ -649,7 +665,7 @@ function openPreviewModal(title, docs) {
     body.innerHTML = `<div class="md-preview">${renderMarkdownSafe(docs[btn.dataset.tab].content)}</div>`;
     body.scrollTop = 0;
   });
-  select(tabs.firstElementChild);
+  if (tabs.firstElementChild) select(tabs.firstElementChild);
 
   modalOpener = document.activeElement;
   document.getElementById('skill-modal').classList.add('open');
@@ -676,13 +692,26 @@ function initModal() {
     if (e.key === 'Escape') close();
     if (e.key !== 'Tab') return;
     // The focus stays in the window while it is open.
-    const stops = Array.from(backdrop.querySelectorAll('button, a[href], [tabindex="0"]')).filter(
-      (el) => el.tabIndex >= 0
+    const stops = Array.from(backdrop.querySelectorAll('button, a[href], input, select, textarea, [tabindex]')).filter(
+      (el) => !el.disabled && el.tabIndex >= 0 && el.getClientRects().length > 0
     );
-    const edge = e.shiftKey ? stops[0] : stops.at(-1);
-    if (document.activeElement === edge) {
+    if (stops.length === 0) {
       e.preventDefault();
-      (e.shiftKey ? stops.at(-1) : stops[0]).focus();
+      return;
+    }
+    const first = stops[0];
+    const last = stops.at(-1);
+    if (!backdrop.contains(document.activeElement)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first).focus();
+      return;
+    }
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
     }
   });
 }
@@ -759,7 +788,8 @@ function renderSkillsHub({ plugin, skills, rules, scripts }) {
 }
 
 async function initSkillsHub() {
-  if (!document.getElementById('skills-grid')) return;
+  const grid = document.getElementById('skills-grid');
+  if (!grid) return;
   try {
     const resp = await fetch('./skills-manifest.json');
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -767,6 +797,11 @@ async function initSkillsHub() {
     renderSkillsHub(skillsManifest);
   } catch (err) {
     console.warn('Could not load skills-manifest.json:', err);
+    const msg =
+      currentLang() === 'fr'
+        ? 'Impossible de charger la liste des skills. Rechargez la page ou téléchargez les archives depuis le dépôt GitHub.'
+        : 'Unable to load skills manifest. Please reload the page or download archives from the GitHub repository.';
+    grid.innerHTML = `<div class="note" role="alert">${escapeHtml(msg)}</div>`;
   }
 }
 

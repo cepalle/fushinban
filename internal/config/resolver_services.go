@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 
+	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -324,46 +324,6 @@ func (b *objectBuilder) materializeServiceInstance(
 	}
 }
 
-// matchGlob matches value against pattern where '*' matches any sequence of
-// runes (including '/'), '?' matches any single rune, and all other characters
-// (including '[' and ']') are matched literally. Runs in O(len(pattern)*len(value))
-// worst-case time with zero allocations.
-func matchGlob(pattern, value string) bool {
-	pi, vi := 0, 0
-	starPi, starVi := -1, 0
-	pn, vn := len(pattern), len(value)
-
-	for vi < vn {
-		if pi < pn {
-			pr, pw := utf8.DecodeRuneInString(pattern[pi:])
-			if pr == '*' {
-				starPi = pi
-				starVi = vi
-				pi += pw
-				continue
-			}
-			vr, vw := utf8.DecodeRuneInString(value[vi:])
-			if pr == '?' || pr == vr {
-				pi += pw
-				vi += vw
-				continue
-			}
-		}
-		if starPi >= 0 {
-			pi = starPi + 1
-			_, vw := utf8.DecodeRuneInString(value[starVi:])
-			starVi += vw
-			vi = starVi
-			continue
-		}
-		return false
-	}
-	for pi < pn && pattern[pi] == '*' {
-		pi++
-	}
-	return pi == pn
-}
-
 func hasGlobPattern(s string) bool {
 	return strings.ContainsAny(s, "*?")
 }
@@ -421,7 +381,7 @@ func (idx *hostTargetIndex) expand(hostNames, hostGroups []string) []string {
 		if hasGlobPattern(name) {
 			var matched []string
 			for _, h := range idx.allHosts {
-				if matchGlob(name, h) {
+				if bprule.MatchGlob(name, h) {
 					matched = append(matched, h)
 				}
 			}
@@ -465,7 +425,7 @@ func (idx *hostTargetIndex) expand(hostNames, hostGroups []string) []string {
 		}
 		if hasGlobPattern(pat) {
 			for _, gName := range idx.allHostGroups {
-				if matchGlob(pat, gName) {
+				if bprule.MatchGlob(pat, gName) {
 					if group, ok := idx.cfg.HostGrp[gName]; ok {
 						addGroupMembers(group.Members, neg)
 					}
@@ -496,7 +456,7 @@ func (idx *hostTargetIndex) expand(hostNames, hostGroups []string) []string {
 		}
 		if hasGlobPattern(pat) {
 			for _, h := range idx.allHosts {
-				if matchGlob(pat, h) {
+				if bprule.MatchGlob(pat, h) {
 					addHost(h, neg)
 				}
 			}

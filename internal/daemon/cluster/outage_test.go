@@ -80,6 +80,8 @@ func (l *databaseLink) relay(c net.Conn) {
 	l.mu.Lock()
 	if l.down {
 		_, _ = c.Close(), db.Close()
+		l.mu.Unlock()
+		return
 	}
 	l.conns[c], l.conns[db] = true, true
 	l.mu.Unlock()

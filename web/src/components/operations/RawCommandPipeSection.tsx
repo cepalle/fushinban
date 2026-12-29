@@ -5,6 +5,7 @@ import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Play, Terminal } from 'lucide-react';
 import { api } from '../../api/client';
+import { invalidateAfterCommand } from '../../api/queryKeys';
 import type { AuthUser } from '../../api/types';
 
 interface CommandPreset {
@@ -71,7 +72,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
       const entry = { command: cmd, parsed_kind: res.parsed_kind, at: new Date().toISOString() };
       setRawResult(entry);
       setRawHistory((prev) => [entry, ...prev].slice(0, 6));
-      void qc.invalidateQueries({ queryKey: ['contact-downtimes'] });
+      void invalidateAfterCommand(qc);
     } catch (err) {
       setRawError(err instanceof Error ? err.message : 'External command rejected');
       setRawResult(null);

@@ -172,7 +172,10 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
       )}
 
       {error && (
-        <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+        >
           {error}
         </div>
       )}

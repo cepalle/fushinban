@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/smtp"
 	"net/textproto"
 	"os"
@@ -47,6 +48,7 @@ type SMTPConfig struct {
 	From     string
 	User     string
 	Password string
+	TLSMode  string // "", "opportunistic", "require", or "implicit"
 }
 
 func smtpConfigFromEnv() SMTPConfig {
@@ -56,6 +58,7 @@ func smtpConfigFromEnv() SMTPConfig {
 		From:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_FROM")),
 		User:     strings.TrimSpace(os.Getenv("SHINKEN_SMTP_USER")),
 		Password: strings.TrimSpace(os.Getenv("SHINKEN_SMTP_PASSWORD")),
+		TLSMode:  strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_SMTP_TLS_MODE"))),
 	}
 }
 
@@ -106,11 +109,15 @@ type NotifierOption func(*MultiNotifier)
 // WithNotifierOptions applies a NotifierOptions struct to a MultiNotifier.
 func WithNotifierOptions(opts NotifierOptions) NotifierOption {
 	return func(n *MultiNotifier) {
-		n.allowExternal = opts.AllowExternal
+		if !n.allowExternalSet {
+			n.allowExternal = opts.AllowExternal
+		}
 		n.allowUnconfinedExternal = opts.AllowUnconfinedExternal
 		if opts.AllowedPluginDir != "" {
 			n.allowedDir = opts.AllowedPluginDir
-			n.allowExternal = true
+			if !n.allowExternalSet {
+				n.allowExternal = true
+			}
 		}
 		if opts.DefaultTimeout > 0 {
 			n.defaultTimeout = opts.DefaultTimeout
@@ -132,9 +139,15 @@ func WithNotifierOptions(opts NotifierOptions) NotifierOption {
 			n.env.SMTPConfig = mergeSMTPConfig(n.env.SMTPConfig, *opts.SMTPConfig)
 		}
 		if opts.NetPolicy != nil {
+			if n.env.HTTPClient != nil {
+				n.env.HTTPClient.CloseIdleConnections()
+			}
 			n.env.Policy = *opts.NetPolicy
 			n.env.HTTPClient = netguard.NewHTTPClient(n.env.Policy, n.webhookTimeout, false)
 		} else if opts.WebhookTimeout > 0 {
+			if n.env.HTTPClient != nil {
+				n.env.HTTPClient.CloseIdleConnections()
+			}
 			n.env.HTTPClient = netguard.NewHTTPClient(n.env.Policy, n.webhookTimeout, false)
 		}
 	}
@@ -156,6 +169,9 @@ func mergeSMTPConfig(base, override SMTPConfig) SMTPConfig {
 	}
 	if strings.TrimSpace(override.Password) != "" {
 		out.Password = strings.TrimSpace(override.Password)
+	}
+	if strings.TrimSpace(override.TLSMode) != "" {
+		out.TLSMode = strings.ToLower(strings.TrimSpace(override.TLSMode))
 	}
 	return out
 }
@@ -189,6 +205,9 @@ func WithNotifierAllowedPluginDir(dir string) NotifierOption {
 // WithNotifierNetPolicy configures the netguard.Policy enforced on webhook deliveries.
 func WithNotifierNetPolicy(policy netguard.Policy) NotifierOption {
 	return func(n *MultiNotifier) {
+		if n.env.HTTPClient != nil {
+			n.env.HTTPClient.CloseIdleConnections()
+		}
 		n.env.Policy = policy
 		n.env.HTTPClient = netguard.NewHTTPClient(policy, n.webhookTimeout, false)
 	}
@@ -707,6 +726,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	subjFlag := fs.String("s", "", "email subject")
 	userFlag := fs.String("u", "", "SMTP username")
 	passFlag := fs.String("P", "", "SMTP password")
+	tlsModeFlag := fs.String("tls-mode", "", "SMTP TLS mode: opportunistic, require, or implicit")
 	if err := fs.Parse(args); err != nil {
 		res.Error = fmt.Sprintf("notify_smtp args: %v", err)
 		res.Output = res.Error
@@ -719,6 +739,14 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	toRaw := firstNonEmpty(*toFlag, req.ContactEmail)
 	user := firstNonEmpty(*userFlag, env.SMTPConfig.User)
 	pass := firstNonEmpty(*passFlag, env.SMTPConfig.Password)
+	tlsMode := strings.ToLower(firstNonEmpty(*tlsModeFlag, env.SMTPConfig.TLSMode))
+	switch tlsMode {
+	case "", "opportunistic", "require", "implicit":
+	default:
+		res.Error = fmt.Sprintf("invalid SMTP TLS mode %q (must be opportunistic, require, or implicit)", tlsMode)
+		res.Output = res.Error
+		return res
+	}
 
 	if host == "" {
 		res.Error = "SMTP host missing (provide -H or SHINKEN_SMTP_HOST)"
@@ -807,7 +835,17 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		_ = conn.SetDeadline(dl)
 	}
 
-	implicitTLS := port == 465
+	if tlsMode == "" {
+		if port == 465 {
+			tlsMode = "implicit"
+		} else if user != "" && !isLoopbackHost(host) {
+			tlsMode = "require"
+		} else {
+			tlsMode = "opportunistic"
+		}
+	}
+	implicitTLS := tlsMode == "implicit"
+	requireTLS := tlsMode == "require"
 	if implicitTLS {
 		tlsConn, tlsErr := wrapImplicitSMTPTLS(sendCtx, conn, host, nil)
 		if tlsErr != nil {
@@ -838,6 +876,10 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 				res.Output = res.Error
 				return res
 			}
+		} else if requireTLS {
+			res.Error = fmt.Sprintf("SMTP server %s does not advertise STARTTLS (required by TLS policy)", addr)
+			res.Output = res.Error
+			return res
 		}
 	}
 
@@ -949,6 +991,15 @@ func execExternalNotification(
 	}
 	res.Output = out
 	return res
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(h)
+	return err == nil && ip.Unmap().IsLoopback()
 }
 
 func wrapImplicitSMTPTLS(ctx context.Context, conn net.Conn, host string, baseCfg *tls.Config) (*tls.Conn, error) {

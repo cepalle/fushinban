@@ -3,6 +3,7 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { useQueryClient, type InfiniteData, type QueryClient } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from './client';
+import { queryKeys } from './queryKeys';
 import {
   hostStateName,
   serviceStateName,
@@ -21,12 +22,12 @@ const RESYNC_JITTER_MIN_MS = 100;
 const RESYNC_JITTER_MAX_MS = 500;
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30_000;
-const RESYNC_QUERY_KEYS: string[][] = [
-  ['overview'],
-  ['problems'],
-  ['hosts'],
-  ['services'],
-  ['history'],
+const RESYNC_QUERY_KEYS: ReadonlyArray<readonly string[]> = [
+  queryKeys.overview,
+  queryKeys.problems,
+  queryKeys.hosts,
+  queryKeys.services,
+  queryKeys.history,
   ['impact-graph'],
 ];
 

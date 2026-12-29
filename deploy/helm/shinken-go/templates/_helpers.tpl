@@ -325,6 +325,12 @@ Fail rendering when security.strictSecrets is true and insecure default credenti
 {{- if and (not .Values.postgresql.enabled) (not (and .Values.postgresql.externalSecretRef .Values.postgresql.externalSecretRef.name)) (not .Values.postgresql.externalUrl) -}}
   {{- $missingCfg = append $missingCfg "postgresql.externalSecretRef.name or postgresql.externalUrl" -}}
 {{- end -}}
+{{- if and .Values.networkPolicy.enabled .Values.serviceMonitor.enabled .Values.serviceMonitor.daemons.enabled (not .Values.networkPolicy.prometheusNamespaceSelector) -}}
+  {{- $missingCfg = append $missingCfg "networkPolicy.prometheusNamespaceSelector" -}}
+{{- end -}}
+{{- if and .Values.rpcTLS.enabled .Values.serviceMonitor.enabled .Values.serviceMonitor.daemons.enabled (not .Values.serviceMonitor.daemons.tlsConfig) -}}
+  {{- $missingCfg = append $missingCfg "serviceMonitor.daemons.tlsConfig" -}}
+{{- end -}}
 {{- $issues := list -}}
 {{- if $bad -}}
   {{- $issues = append $issues $bad -}}

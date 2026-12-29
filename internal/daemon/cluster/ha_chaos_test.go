@@ -133,16 +133,33 @@ func openPostgresSchema(t *testing.T, schema string) (*postgres.Store, string) {
 		t.Fatalf("expected isolated search_path schema %q, got %q", schema, currentSchema)
 	}
 
-	tables := []string{
-		"service_states", "host_states", "perfdata_points", "perfdata_hourly",
-		"perfdata_metric_catalog", "state_history", "notifications", "audit_log",
-		"downtimes", "contact_downtimes", "acknowledgements", "comments",
-		"discovery_runs", "config_revisions", "config_snapshots", "daemons",
-		"ha_leases", "brok_cursors", "canonical_config_files", "oidc_states",
-		"notification_outbox", "alert_owners", "maintenance_runs", "users",
+	rows, err := st.Pool().Query(ctx, `
+		SELECT tablename
+		FROM pg_tables
+		WHERE schemaname = current_schema()
+		  AND tablename <> 'schema_migrations'
+		ORDER BY tablename
+	`)
+	if err != nil {
+		t.Fatalf("list isolated schema tables: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, "TRUNCATE TABLE "+strings.Join(tables, ", ")+" RESTART IDENTITY CASCADE"); err != nil {
-		t.Fatalf("truncate isolated schema tables: %v", err)
+	var tables []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			t.Fatalf("scan table name: %v", err)
+		}
+		tables = append(tables, name)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate isolated schema tables: %v", err)
+	}
+	if len(tables) > 0 {
+		if _, err := st.Pool().Exec(ctx, "TRUNCATE TABLE "+strings.Join(tables, ", ")+" RESTART IDENTITY CASCADE"); err != nil {
+			t.Fatalf("truncate isolated schema tables: %v", err)
+		}
 	}
 	return st, isolatedDSN
 }

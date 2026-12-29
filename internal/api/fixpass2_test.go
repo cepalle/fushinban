@@ -192,6 +192,59 @@ func TestFixPass2_OIDCSecurityAndValidation(t *testing.T) {
 			t.Fatal("user must not be provisioned when userinfo fails with elevated DefaultRole")
 		}
 	})
+
+	// 6. UserInfo lookup failure also fails closed when DefaultRole == "viewer".
+	t.Run("userinfo_error_fails_closed_for_viewer_default_role", func(t *testing.T) {
+		viewerProv := NewOIDCProvider(OIDCConfig{
+			IssuerURL:         idp.server.URL,
+			ClientID:          "shinken-web",
+			ClientSecret:      "oidc-fp2-secret",
+			RedirectURL:       "https://shinken.local/api/v1/auth/oidc/callback",
+			AdminGroups:       []string{"sre-admins"},
+			DefaultRole:       "viewer",
+			AllowInsecureHTTP: true,
+			HTTPClient:        idp.server.Client(),
+		}, st, auth, nil)
+		viewerDoc, dErr := viewerProv.getDiscovery(ctx)
+		if dErr != nil {
+			t.Fatalf("viewerProv.getDiscovery: %v", dErr)
+		}
+		vDocCopy := *viewerDoc
+		vDocCopy.UserInfoEndpoint = uiSrv.URL
+		viewerProv.discovery = &vDocCopy
+		viewerProv.discoveryExp = time.Now().UTC().Add(time.Hour)
+
+		uiMu.Lock()
+		uiStatus = http.StatusInternalServerError
+		uiMu.Unlock()
+
+		state, challenge, nonce, stateCookie := startLoginAndExtractAuthParams(t, viewerProv)
+		idp.registerCode("code-ui-err-viewer", challenge)
+		idp.mu.Lock()
+		idp.signAlg = "RS256"
+		idp.tamperSig = false
+		idp.nextClaims = map[string]any{
+			"iss":                idp.server.URL,
+			"sub":                "err-viewer-sub",
+			"preferred_username": "err-viewer-user",
+			"aud":                "shinken-web",
+			"iat":                time.Now().UTC().Unix(),
+			"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
+			"nonce":              nonce,
+		}
+		idp.mu.Unlock()
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=code-ui-err-viewer&state="+url.QueryEscape(state), nil)
+		req.AddCookie(stateCookie)
+		viewerProv.HandleCallback(rec, req)
+		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"code":"oidc_userinfo_failed"`) {
+			t.Fatalf("expected 502 oidc_userinfo_failed on userinfo failure with viewer default role, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if _, err := st.GetUserByUsername(ctx, "err-viewer-user"); err == nil {
+			t.Fatal("user must not be provisioned when userinfo fails with viewer DefaultRole")
+		}
+	})
 }
 
 func TestFixPass2_MonitoringDetailRedactsOpTextsForViewer(t *testing.T) {

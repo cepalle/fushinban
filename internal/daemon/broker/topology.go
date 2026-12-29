@@ -355,58 +355,89 @@ func (d *Daemon) GetTopology(ctx context.Context) (rpc.TopologySnapshot, error) 
 	return out, nil
 }
 
-// GetEdges fetches compiled dependency edges from Arbiter, cached per configHash
-// with singleflight deduplication and a detached RPC context.
-func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
+func cachedArbiterGet[T any](
+	d *Daemon,
+	ctx context.Context,
+	sfPrefix string,
+	cacheHash *string,
+	cacheVal *T,
+	isPresent func(T) bool,
+	cloneFn func(T) T,
+	emptyVal T,
+	fetch func(ctx context.Context, arbURL string) (T, error),
+) (T, error) {
 	if len(d.arbiterCandidates()) == 0 {
-		return nil, nil
+		return emptyVal, nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	d.mu.RLock()
 	curHash := d.configHash
-	if curHash != "" && curHash == d.edgesCacheHash && d.edgesCache != nil {
-		cached := slices.Clone(d.edgesCache)
+	if curHash != "" && curHash == *cacheHash && isPresent(*cacheVal) {
+		cached := cloneFn(*cacheVal)
 		d.mu.RUnlock()
 		return cached, nil
 	}
 	d.mu.RUnlock()
 
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		var zero T
+		return zero, err
 	}
 
-	ch := d.sfGroup.DoChan("edges:"+curHash, func() (any, error) {
+	ch := d.sfGroup.DoChan(sfPrefix+curHash, func() (any, error) {
 		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		var body struct {
-			Edges []graph.Edge `json:"edges"`
-		}
+		var val T
 		if err := d.withArbiter(sfCtx, func(arbURL string) error {
-			return d.client.GetJSON(sfCtx, arbURL+"/rpc/impact-graph", &body)
+			var err error
+			val, err = fetch(sfCtx, arbURL)
+			return err
 		}); err != nil {
 			return nil, err
 		}
 		if curHash != "" {
 			d.mu.Lock()
 			if d.configHash == curHash {
-				d.edgesCacheHash = curHash
-				d.edgesCache = slices.Clone(body.Edges)
+				*cacheHash = curHash
+				*cacheVal = cloneFn(val)
 			}
 			d.mu.Unlock()
 		}
-		return body.Edges, nil
+		return val, nil
 	})
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		var zero T
+		return zero, ctx.Err()
 	case res := <-ch:
 		if res.Err != nil {
-			return nil, res.Err
+			var zero T
+			return zero, res.Err
 		}
-		return slices.Clone(res.Val.([]graph.Edge)), nil
+		return cloneFn(res.Val.(T)), nil
 	}
+}
+
+// GetEdges fetches compiled dependency edges from Arbiter, cached per configHash
+// with singleflight deduplication and a detached RPC context.
+func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
+	return cachedArbiterGet(
+		d, ctx, "edges:", &d.edgesCacheHash, &d.edgesCache,
+		func(v []graph.Edge) bool { return v != nil },
+		slices.Clone[[]graph.Edge],
+		nil,
+		func(sfCtx context.Context, arbURL string) ([]graph.Edge, error) {
+			var body struct {
+				Edges []graph.Edge `json:"edges"`
+			}
+			if err := d.client.GetJSON(sfCtx, arbURL+"/rpc/impact-graph", &body); err != nil {
+				return nil, err
+			}
+			return body.Edges, nil
+		},
+	)
 }
 
 func cloneAnyValue(v any) any {
@@ -440,53 +471,19 @@ func cloneAnyMap(src map[string]any) map[string]any {
 
 // GetConfigObjects fetches compiled objects from Arbiter for the Config Browser UI.
 func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
-	if len(d.arbiterCandidates()) == 0 {
-		return map[string]any{}, nil
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	d.mu.RLock()
-	curHash := d.configHash
-	if curHash != "" && curHash == d.cfgCacheHash && d.cfgCache != nil {
-		cached := cloneAnyMap(d.cfgCache)
-		d.mu.RUnlock()
-		return cached, nil
-	}
-	d.mu.RUnlock()
-
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	ch := d.sfGroup.DoChan("cfg:"+curHash, func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		var body map[string]any
-		if err := d.withArbiter(sfCtx, func(arbURL string) error {
-			return d.client.GetJSON(sfCtx, arbURL+"/rpc/config-objects", &body)
-		}); err != nil {
-			return nil, err
-		}
-		if curHash != "" {
-			d.mu.Lock()
-			if d.configHash == curHash {
-				d.cfgCacheHash = curHash
-				d.cfgCache = cloneAnyMap(body)
+	return cachedArbiterGet(
+		d, ctx, "cfg:", &d.cfgCacheHash, &d.cfgCache,
+		func(v map[string]any) bool { return v != nil },
+		cloneAnyMap,
+		map[string]any{},
+		func(sfCtx context.Context, arbURL string) (map[string]any, error) {
+			var body map[string]any
+			if err := d.client.GetJSON(sfCtx, arbURL+"/rpc/config-objects", &body); err != nil {
+				return nil, err
 			}
-			d.mu.Unlock()
-		}
-		return body, nil
-	})
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case res := <-ch:
-		if res.Err != nil {
-			return nil, res.Err
-		}
-		return cloneAnyMap(res.Val.(map[string]any)), nil
-	}
+			return body, nil
+		},
+	)
 }
 
 // GetDiscoveryRules fetches compiled discovery rules from Arbiter.

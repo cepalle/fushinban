@@ -316,6 +316,7 @@ func TestSecurity_PerUsernameLoginBackoff(t *testing.T) {
 	// 5 consecutive failures for (admin, 198.51.100.1) trigger backoff for that (user, IP) pair only.
 	for i := range 5 {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
 		req.RemoteAddr = "198.51.100.1:1234"
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -325,6 +326,7 @@ func TestSecurity_PerUsernameLoginBackoff(t *testing.T) {
 	}
 
 	req6 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"correctpass"}`))
+	req6.Header.Set("Content-Type", "application/json")
 	req6.RemoteAddr = "198.51.100.1:5678"
 	rec6 := httptest.NewRecorder()
 	h.ServeHTTP(rec6, req6)
@@ -334,6 +336,7 @@ func TestSecurity_PerUsernameLoginBackoff(t *testing.T) {
 
 	// Legitimate admin login from a DIFFERENT IP must NOT be locked out (no global admin lockout DoS).
 	reqOtherIP := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"correctpass"}`))
+	reqOtherIP.Header.Set("Content-Type", "application/json")
 	reqOtherIP.RemoteAddr = "198.51.100.99:1234"
 	recOtherIP := httptest.NewRecorder()
 	h.ServeHTTP(recOtherIP, reqOtherIP)
@@ -978,7 +981,7 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 	reqCtx, cancel := context.WithCancel(context.Background())
 	req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/api/v1/stream?ticket="+url.QueryEscape(tResp.Ticket), nil)
 	req.Header.Set("Last-Event-ID", srv.sseHub.formatEventID(id1))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := ts.Client().Do(req)
 	if err != nil {
 		t.Fatalf("SSE connect with ticket failed: %v", err)
 	}
@@ -1033,7 +1036,7 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 	resyncReq, _ := http.NewRequestWithContext(resyncCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 	resyncReq.Header.Set("Authorization", "Bearer "+tok)
 	resyncReq.Header.Set("Last-Event-ID", srv.sseHub.formatEventID(1))
-	resyncResp, err := http.DefaultClient.Do(resyncReq)
+	resyncResp, err := ts.Client().Do(resyncReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1096,7 +1099,7 @@ func TestSecurity_SSETicketsReplayResyncPerfdataCapsAndExpiry(t *testing.T) {
 	defer expCancel()
 	expReq, _ := http.NewRequestWithContext(expCtx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
 	expReq.Header.Set("Authorization", "Bearer "+shortTok)
-	expResp, err := http.DefaultClient.Do(expReq)
+	expResp, err := ts.Client().Do(expReq)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1148,6 +1151,7 @@ func TestSecurity_ServerTrustedProxiesOption(t *testing.T) {
 
 	// Request 1 from trusted proxy for client 203.0.113.10 -> passes rate limiter (401 bad creds).
 	r1 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"x","password":"y"}`))
+	r1.Header.Set("Content-Type", "application/json")
 	r1.RemoteAddr = "10.0.0.5:1234"
 	r1.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.10, 10.0.0.9")
 	rec1 := httptest.NewRecorder()
@@ -1158,6 +1162,7 @@ func TestSecurity_ServerTrustedProxiesOption(t *testing.T) {
 
 	// Request 2 from same client 203.0.113.10 with different spoofed leftmost XFF -> 429!
 	r2 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"x","password":"y"}`))
+	r2.Header.Set("Content-Type", "application/json")
 	r2.RemoteAddr = "10.0.0.6:5678"
 	r2.Header.Set("X-Forwarded-For", "198.51.100.2, 203.0.113.10")
 	rec2 := httptest.NewRecorder()

@@ -25,9 +25,16 @@ func (s *Store) ApplyInitialSync(_ context.Context, p domain.InitialSyncPayload)
 	hostPreps := make([]preparedOutput, len(p.Hosts))
 	hasHSC := len(p.HostLongSidecars) == len(p.Hosts)
 	for i, h := range p.Hosts {
-		if hasHSC && p.HostLongSidecars[i].Mode == domain.BrokLongOutputZstd {
+		if hasHSC {
 			sc := p.HostLongSidecars[i]
-			hostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
+			switch sc.Mode {
+			case "":
+				hostPreps[i] = s.prepareHostOutput(h)
+			case domain.BrokLongOutputZstd:
+				hostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
+			default:
+				return fmt.Errorf("unsupported host initial sync sidecar mode %q for %s", sc.Mode, h.Name)
+			}
 		} else {
 			hostPreps[i] = s.prepareHostOutput(h)
 		}
@@ -35,9 +42,16 @@ func (s *Store) ApplyInitialSync(_ context.Context, p domain.InitialSyncPayload)
 	svcPreps := make([]preparedOutput, len(p.Services))
 	hasSSC := len(p.ServiceLongSidecars) == len(p.Services)
 	for i, svc := range p.Services {
-		if hasSSC && p.ServiceLongSidecars[i].Mode == domain.BrokLongOutputZstd {
+		if hasSSC {
 			sc := p.ServiceLongSidecars[i]
-			svcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
+			switch sc.Mode {
+			case "":
+				svcPreps[i] = s.prepareServiceOutput(svc)
+			case domain.BrokLongOutputZstd:
+				svcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
+			default:
+				return fmt.Errorf("unsupported service initial sync sidecar mode %q for %s/%s", sc.Mode, svc.HostName, svc.Description)
+			}
 		} else {
 			svcPreps[i] = s.prepareServiceOutput(svc)
 		}
@@ -151,9 +165,14 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 
 	// Pre-check all fallible epoch guards and unchanged-hash invariants before applying any
 	// mutation so batch failures remain strictly atomic (zero partial mutations or wipes).
-	seenHostSHA := make(map[string]string)
-	seenSvcSHA := make(map[domain.ServiceKey]string)
+	type shaMark struct {
+		seq int64
+		sha string
+	}
+	seenHostSHA := make(map[string]shaMark)
+	seenSvcSHA := make(map[domain.ServiceKey]shaMark)
 	for _, d := range decoded {
+		seq := int64(d.brok.Seq)
 		switch d.brok.Type {
 		case domain.BrokInitialSync:
 			if epoch > 0 {
@@ -164,7 +183,7 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 			}
 			for i, h := range d.initialSync.Hosts {
 				if i < len(d.initHostPreps) && d.initHostPreps[i].longSHA256 != "" {
-					seenHostSHA[h.Name] = d.initHostPreps[i].longSHA256
+					seenHostSHA[h.Name] = shaMark{seq: seq, sha: d.initHostPreps[i].longSHA256}
 				} else {
 					delete(seenHostSHA, h.Name)
 				}
@@ -172,14 +191,15 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 			for i, svc := range d.initialSync.Services {
 				k := svc.Key()
 				if i < len(d.initSvcPreps) && d.initSvcPreps[i].longSHA256 != "" {
-					seenSvcSHA[k] = d.initSvcPreps[i].longSHA256
+					seenSvcSHA[k] = shaMark{seq: seq, sha: d.initSvcPreps[i].longSHA256}
 				} else {
 					delete(seenSvcSHA, k)
 				}
 			}
 		case domain.BrokHostStatus:
 			if d.hostPrep.longUnchanged {
-				sha, hasSeen := seenHostSHA[d.host.Name]
+				mark, hasSeen := seenHostSHA[d.host.Name]
+				sha := mark.sha
 				if !hasSeen {
 					sha = s.hostLongHashes[d.host.Name]
 				}
@@ -187,15 +207,14 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 					s.mu.Unlock()
 					return fmt.Errorf("%w: host %s", store.ErrLongOutputDesync, d.host.Name)
 				}
-			} else if d.hostPrep.longSHA256 != "" {
-				seenHostSHA[d.host.Name] = d.hostPrep.longSHA256
-			} else {
-				seenHostSHA[d.host.Name] = ""
+			} else if prev, hasPrev := seenHostSHA[d.host.Name]; !hasPrev || seq >= prev.seq {
+				seenHostSHA[d.host.Name] = shaMark{seq: seq, sha: d.hostPrep.longSHA256}
 			}
 		case domain.BrokServiceStatus:
 			k := d.service.Key()
 			if d.svcPrep.longUnchanged {
-				sha, hasSeen := seenSvcSHA[k]
+				mark, hasSeen := seenSvcSHA[k]
+				sha := mark.sha
 				if !hasSeen {
 					sha = s.svcLongHashes[k]
 				}
@@ -203,10 +222,8 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 					s.mu.Unlock()
 					return fmt.Errorf("%w: service %s/%s", store.ErrLongOutputDesync, k.HostName, k.Description)
 				}
-			} else if d.svcPrep.longSHA256 != "" {
-				seenSvcSHA[k] = d.svcPrep.longSHA256
-			} else {
-				seenSvcSHA[k] = ""
+			} else if prev, hasPrev := seenSvcSHA[k]; !hasPrev || seq >= prev.seq {
+				seenSvcSHA[k] = shaMark{seq: seq, sha: d.svcPrep.longSHA256}
 			}
 		}
 	}
@@ -308,12 +325,19 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 		d.initHostPreps = make([]preparedOutput, len(d.initialSync.Hosts))
 		hasHSC := len(d.initialSync.HostLongSidecars) == len(d.initialSync.Hosts)
 		for i, h := range d.initialSync.Hosts {
-			if hasHSC && d.initialSync.HostLongSidecars[i].Mode == domain.BrokLongOutputZstd {
+			if hasHSC {
 				sc := d.initialSync.HostLongSidecars[i]
-				if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, ""), sc.DictID, sc.Blob); err != nil {
-					return d, err
+				switch sc.Mode {
+				case "":
+					d.initHostPreps[i] = s.prepareHostOutput(h)
+				case domain.BrokLongOutputZstd:
+					if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, ""), sc.DictID, sc.Blob); err != nil {
+						return d, err
+					}
+					d.initHostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
+				default:
+					return d, fmt.Errorf("%w: unsupported initial sync host sidecar mode %q", store.ErrValidation, sc.Mode)
 				}
-				d.initHostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
 			} else {
 				d.initHostPreps[i] = s.prepareHostOutput(h)
 			}
@@ -321,12 +345,19 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 		d.initSvcPreps = make([]preparedOutput, len(d.initialSync.Services))
 		hasSSC := len(d.initialSync.ServiceLongSidecars) == len(d.initialSync.Services)
 		for i, svc := range d.initialSync.Services {
-			if hasSSC && d.initialSync.ServiceLongSidecars[i].Mode == domain.BrokLongOutputZstd {
+			if hasSSC {
 				sc := d.initialSync.ServiceLongSidecars[i]
-				if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description), sc.DictID, sc.Blob); err != nil {
-					return d, err
+				switch sc.Mode {
+				case "":
+					d.initSvcPreps[i] = s.prepareServiceOutput(svc)
+				case domain.BrokLongOutputZstd:
+					if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description), sc.DictID, sc.Blob); err != nil {
+						return d, err
+					}
+					d.initSvcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
+				default:
+					return d, fmt.Errorf("%w: unsupported initial sync service sidecar mode %q", store.ErrValidation, sc.Mode)
 				}
-				d.initSvcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
 			} else {
 				d.initSvcPreps[i] = s.prepareServiceOutput(svc)
 			}

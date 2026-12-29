@@ -4,11 +4,9 @@ package memory
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
@@ -275,138 +273,12 @@ func clampOutboxLimit(limit int) int {
 
 // --- EventBus ---
 
-func sanitizeTruncateUTF8(s string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
-	}
-	if !utf8.ValidString(s) {
-		var out []rune
-		for i := 0; i < len(s) && len(out) < maxRunes; {
-			r, size := utf8.DecodeRuneInString(s[i:])
-			if r == utf8.RuneError && size == 1 {
-				out = append(out, '\uFFFD')
-			} else {
-				out = append(out, r)
-			}
-			i += size
-		}
-		return string(out)
-	}
-	count := 0
-	for i := range s {
-		if count == maxRunes {
-			return s[:i]
-		}
-		count++
-	}
-	return s
-}
-
 func compactOversizedEnvelope(payload []byte) []byte {
-	var meta struct {
-		Origin string `json:"origin"`
-		Type   string `json:"type"`
-		Source string `json:"source"`
-		Event  *struct {
-			Type   string `json:"type"`
-			Source string `json:"source"`
-		} `json:"event,omitempty"`
-		Events []struct {
-			Type   string `json:"type"`
-			Source string `json:"source"`
-		} `json:"events,omitempty"`
-	}
-	if err := json.Unmarshal(payload, &meta); err != nil {
-		meta.Origin = ""
-		meta.Type = ""
-		meta.Source = ""
-	}
-	origType := meta.Type
-	source := meta.Source
-	if meta.Event != nil {
-		if origType == "" {
-			origType = meta.Event.Type
-		}
-		if source == "" {
-			source = meta.Event.Source
-		}
-	}
-	if len(meta.Events) > 0 {
-		if origType == "" {
-			origType = meta.Events[0].Type
-		}
-		if source == "" {
-			source = meta.Events[0].Source
-		}
-	}
-	origin := sanitizeTruncateUTF8(meta.Origin, 128)
-	if origin == "" {
-		origin = "unknown"
-	}
-	source = sanitizeTruncateUTF8(source, 128)
-	origType = sanitizeTruncateUTF8(origType, 64)
-	type resyncData struct {
-		OriginalType string `json:"original_type,omitempty"`
-		Truncated    bool   `json:"truncated"`
-	}
-	type resyncEvent struct {
-		Type      string     `json:"type"`
-		Source    string     `json:"source"`
-		Timestamp time.Time  `json:"timestamp"`
-		Data      resyncData `json:"data"`
-	}
-	env := struct {
-		Origin string        `json:"origin"`
-		Events []resyncEvent `json:"events"`
-	}{
-		Origin: origin,
-		Events: []resyncEvent{{
-			Type:      "resync_object",
-			Source:    source,
-			Timestamp: time.Now().UTC(),
-			Data: resyncData{
-				OriginalType: origType,
-				Truncated:    true,
-			},
-		}},
-	}
-	b, err := json.Marshal(env)
-	if err != nil {
-		return []byte(`{"origin":"unknown","events":[{"type":"resync_object","data":{"truncated":true}}]}`)
-	}
-	return b
+	return store.CompactOversizedEnvelope(payload)
 }
 
 func syntheticResyncEnvelope(origin, reason string) []byte {
-	type resyncData struct {
-		Reason    string `json:"reason"`
-		Truncated bool   `json:"truncated"`
-	}
-	type resyncEvent struct {
-		Type      string     `json:"type"`
-		Source    string     `json:"source"`
-		Timestamp time.Time  `json:"timestamp"`
-		Data      resyncData `json:"data"`
-	}
-	b, err := json.Marshal(struct {
-		Origin string        `json:"origin"`
-		Events []resyncEvent `json:"events"`
-	}{
-		Origin: origin,
-		Events: []resyncEvent{{
-			Type:      "resync_object",
-			Source:    origin,
-			Timestamp: time.Now().UTC(),
-			Data: resyncData{
-				Reason:    reason,
-				Truncated: true,
-			},
-		}},
-	})
-	if err != nil {
-		return []byte(`{"origin":"local_reconnect","events":[{"type":"resync_object","data":{"truncated":true}}]}`)
-	}
-	return b
+	return store.SyntheticResyncEnvelope(origin, reason)
 }
 
 func (s *Store) PublishEvent(ctx context.Context, payload []byte) error {
