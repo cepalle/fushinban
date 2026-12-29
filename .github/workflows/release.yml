@@ -383,6 +383,7 @@ jobs:
           load: true
           push: false
           provenance: false
+          no-cache-filters: runtime # always take the latest security fixes
           tags: ${{ steps.meta.outputs.amd64_tag }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -423,6 +424,7 @@ jobs:
           load: true
           push: false
           provenance: false
+          no-cache-filters: runtime # always take the latest security fixes
           tags: ${{ steps.meta.outputs.arm64_tag }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
