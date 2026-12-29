@@ -3,34 +3,67 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Page Not Found — Shinken-Go</title>
+    <title>Page not found — Shinken-Go</title>
     <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+    <link rel="preload" href="./assets/fonts/atkinson-hyperlegible-next-latin-700.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="./assets/fonts/atkinson-hyperlegible-next-latin-400.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="./assets/style.css" />
+    <script>
+      // Before the first paint: the chosen theme, or the one of the system.
+      try {
+        var theme = localStorage.getItem('shinken_site_theme');
+      } catch (e) {}
+      document.documentElement.dataset.theme =
+        theme || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+    </script>
   </head>
   <body>
     <header class="navbar">
       <div class="container nav-inner">
-        <a class="brand" href="./">
-          <img src="./assets/favicon.svg" alt="Shinken-Go logo" />
-          <span>Shinken-Go</span>
-        </a>
+        <a class="brand" href="./"><img src="./assets/favicon.svg" alt="" width="30" height="30" />Shinken-Go</a>
+        <nav class="nav-links" id="nav-links" aria-label="Primary">
+          <a class="nav-link" href="./" data-i18n="nav_home">Overview</a>
+          <a class="nav-link" href="./docs.html" data-i18n="nav_docs">Documentation</a>
+          <a class="nav-link" href="./skills.html" data-i18n="nav_skills">AI skills</a>
+          <a class="nav-link" href="https://github.com/cepalle/shinken-go">GitHub</a>
+        </nav>
         <div class="nav-actions">
-          <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme">☀</button>
+          <button type="button" class="icon-btn" id="lang-toggle" aria-label="Passer en français">FR</button>
+          <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to light theme">
+            <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" /><path d="M12 2.5v2.6M12 18.9v2.6M2.5 12h2.6M18.9 12h2.6M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8" /></svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.2A8.3 8.3 0 0 1 9.8 4a8.3 8.3 0 1 0 10.2 10.2Z" /></svg>
+          </button>
+          <button type="button" class="icon-btn mobile-menu-btn" id="mobile-menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="nav-links">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" /></svg>
+          </button>
         </div>
       </div>
     </header>
-    <main class="container" style="padding:110px 24px;text-align:center">
-      <div class="pill pill-cyan" style="margin-bottom:18px">404</div>
-      <h1 style="font-size:2.4rem;margin:0 0 12px">Page not found</h1>
-      <p style="color:var(--text-secondary);max-width:480px;margin:0 auto 28px">
-        The requested page does not exist on the Shinken-Go documentation site.
-      </p>
-      <div class="hero-actions">
-        <a class="btn btn-primary" href="./">Overview</a>
-        <a class="btn btn-secondary" href="./docs.html">Documentation</a>
-        <a class="btn btn-secondary" href="./skills.html">AI Skills</a>
+
+    <main class="container">
+      <div class="not-found">
+        <h1 data-i18n="nf_title">This page does not exist</h1>
+        <p data-i18n="nf_text">The address may have changed. The documentation has a search field, and the overview links to everything else.</p>
+        <div class="actions">
+          <a class="btn btn-primary" href="./docs.html" data-i18n="nf_docs">Open the documentation</a>
+          <a class="btn" href="./" data-i18n="nf_home">Go to the overview</a>
+        </div>
       </div>
     </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span data-i18n="footer_license">Shinken-Go is free software, under the GNU AGPL v3.0 or later.</span>
+        <div class="footer-links">
+          <a href="./docs.html" data-i18n="nav_docs">Documentation</a>
+          <a href="./skills.html" data-i18n="nav_skills">AI skills</a>
+          <a href="./downloads/raw/openapi.yaml" download>OpenAPI</a>
+          <a href="https://github.com/cepalle/shinken-go/releases">Releases</a>
+          <a href="https://github.com/cepalle/shinken-go">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
     <script src="./assets/app.js" defer></script>
   </body>
 </html>
