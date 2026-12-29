@@ -131,3 +131,29 @@ func TestSanitizeUTF8_AlwaysValidAndNoNul(t *testing.T) {
 		}
 	}
 }
+
+func TestSanitizeUTF8_CRLFParityWithDecodeBytes(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"valid_utf8_crlf", "line1\r\nline2\r\nline3", "line1\nline2\nline3"},
+		{"valid_utf8_lone_cr", "a\rb\rc", "a\nb\nc"},
+		{"valid_utf8_bom_crlf", "\uFEFFline1\r\nline2", "line1\nline2"},
+		{"utf8_with_nul_and_crlf", "line1\r\nline2\x00!\rline3", "line1\nline2!\nline3"},
+		{"invalid_utf8_with_crlf", string([]byte{'O', 'K', '\r', '\n', 'M', 0xE9, 'm'}), "OK\nMém"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotSanitize := SanitizeUTF8(tc.in)
+			gotDecode := DecodeBytes([]byte(tc.in))
+			if gotSanitize != tc.want {
+				t.Fatalf("SanitizeUTF8(%q) = %q, want %q", tc.in, gotSanitize, tc.want)
+			}
+			if gotSanitize != gotDecode {
+				t.Fatalf("SanitizeUTF8 vs DecodeBytes mismatch for %q: %q != %q", tc.in, gotSanitize, gotDecode)
+			}
+		})
+	}
+}

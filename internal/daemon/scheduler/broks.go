@@ -16,10 +16,15 @@ type pendingBrok struct {
 	payload any
 }
 
+type brokSlot struct {
+	done   chan struct{}
+	endSeq uint64
+}
+
 type brokCommit struct {
 	items []pendingBrok
-	prev  <-chan struct{}
-	done  chan struct{}
+	prev  *brokSlot
+	slot  *brokSlot
 }
 
 // beginBrokCommitLocked reserves a causal commit slot while holding d.mu.
@@ -28,28 +33,18 @@ func (d *Daemon) beginBrokCommitLocked(items []pendingBrok) brokCommit {
 	if len(items) == 0 {
 		return brokCommit{}
 	}
-	done := make(chan struct{})
+	slot := &brokSlot{done: make(chan struct{})}
 	prev := d.lastBrokDone
-	d.lastBrokDone = done
-	return brokCommit{items: items, prev: prev, done: done}
-}
-
-// beginBrokBarrierLocked reserves an ordering barrier without appending broks,
-// ensuring FetchBroks(0) captures a strictly linearizable brokSeq for its snapshot.
-func (d *Daemon) beginBrokBarrierLocked() brokCommit {
-	done := make(chan struct{})
-	prev := d.lastBrokDone
-	d.lastBrokDone = done
-	return brokCommit{prev: prev, done: done}
+	d.lastBrokDone = slot
+	return brokCommit{items: items, prev: prev, slot: slot}
 }
 
 // finishBrokCommit marshals JSON completely outside all locks, waits for prior
 // commits in exact causal order, and appends into brokRing under brokMu.
 func (d *Daemon) finishBrokCommit(c brokCommit) {
-	if c.done == nil {
+	if c.slot == nil {
 		return
 	}
-	defer close(c.done)
 
 	marshaled := make([]domain.Brok, 0, len(c.items))
 	for _, item := range c.items {
@@ -66,21 +61,38 @@ func (d *Daemon) finishBrokCommit(c brokCommit) {
 		})
 	}
 
+	var endSeq uint64
 	if c.prev != nil {
-		<-c.prev
+		<-c.prev.done
+		endSeq = c.prev.endSeq
 	}
-	if len(marshaled) == 0 {
-		return
+	if len(marshaled) > 0 && (d.activeAtomic.Load() || d.draining.Load()) {
+		d.brokMu.Lock()
+		for i := range marshaled {
+			d.brokSeq++
+			marshaled[i].Seq = d.brokSeq
+			d.appendBrokRingLocked(marshaled[i])
+		}
+		endSeq = d.brokSeq
+		d.brokMu.Unlock()
+		d.statBroksEmitted.Add(int64(len(marshaled)))
+	} else if c.prev == nil {
+		d.brokMu.Lock()
+		endSeq = d.brokSeq
+		d.brokMu.Unlock()
 	}
+	c.slot.endSeq = endSeq
+	close(c.slot.done)
+}
 
+func (d *Daemon) clearBrokRingLocked() {
 	d.brokMu.Lock()
-	for i := range marshaled {
-		d.brokSeq++
-		marshaled[i].Seq = d.brokSeq
-		d.appendBrokRingLocked(marshaled[i])
-	}
+	d.brokRing = nil
+	d.brokHead = 0
+	d.brokCount = 0
+	d.brokBaseSeq = 0
+	d.brokSeq = 0
 	d.brokMu.Unlock()
-	d.statBroksEmitted.Add(int64(len(marshaled)))
 }
 
 // emitDirectBrok marshals outside all locks and commits directly to brokRing (used by benchmarks).
@@ -207,7 +219,7 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	// Clean initial sync for fresh or restarted Brokers (after == 0): never replay old
 	// append-only perfdata/history/notification broks from the ring buffer.
 	if after == 0 {
-		return d.buildInitialSyncBatch(false)
+		return d.buildInitialSyncBatch()
 	}
 
 	d.brokMu.Lock()
@@ -224,7 +236,7 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	if after < d.brokBaseSeq || after > d.brokSeq {
 		// Slow broker fell behind bounded ring buffer, or scheduler restarted with lower brokSeq.
 		d.brokMu.Unlock()
-		return d.buildInitialSyncBatch(true)
+		return d.buildInitialSyncBatch()
 	}
 	if d.brokCount == 0 || after >= d.brokSeq {
 		lastSeq := d.brokSeq
@@ -271,9 +283,10 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	}
 }
 
-// buildInitialSyncBatch snapshots live state under d.mu, marshals completely outside all locks,
-// and captures a linearizable sequence number via the brok commit barrier.
-func (d *Daemon) buildInitialSyncBatch(appendToRing bool) rpc.BrokBatchResponse {
+// buildInitialSyncBatch snapshots live state under d.mu, marshals completely outside all locks
+// WITHOUT inserting a blocking barrier into lastBrokDone, and reads the exact linearizable
+// brokSeq emitted by the last commit included in the snapshot.
+func (d *Daemon) buildInitialSyncBatch() rpc.BrokBatchResponse {
 	draining := d.draining.Load()
 	d.mu.Lock()
 	if !d.active && !d.draining.Load() {
@@ -286,36 +299,31 @@ func (d *Daemon) buildInitialSyncBatch(appendToRing bool) rpc.BrokBatchResponse 
 	}
 	now := d.clk.Now()
 	payload := d.buildInitialSyncPayloadLocked()
-	barrier := d.beginBrokBarrierLocked()
+	prev := d.lastBrokDone
+	var baseSeq uint64
+	if prev == nil {
+		d.brokMu.Lock()
+		baseSeq = d.brokSeq
+		d.brokMu.Unlock()
+	}
 	d.mu.Unlock()
-	defer close(barrier.done)
 
 	raw, err := json.Marshal(payload)
-	if barrier.prev != nil {
-		<-barrier.prev
-	}
-
 	var seq uint64
-	d.brokMu.Lock()
-	if err == nil {
-		if appendToRing {
-			d.brokSeq++
-			seq = d.brokSeq
-			d.appendBrokRingLocked(domain.Brok{
-				Seq:       seq,
-				Type:      domain.BrokInitialSync,
-				Timestamp: now,
-				Source:    d.opts.Name,
-				Payload:   raw,
-			})
-		} else {
-			seq = d.brokSeq
-		}
+	if prev != nil {
+		<-prev.done
+		seq = prev.endSeq
 	} else {
-		seq = d.brokSeq
+		seq = baseSeq
 	}
-	d.brokMu.Unlock()
 
+	if !d.activeAtomic.Load() && !d.draining.Load() {
+		return rpc.BrokBatchResponse{
+			Draining:       false,
+			LeaderEpoch:    d.leaderEpoch.Load(),
+			SchedulerEpoch: d.schedulerEpoch.Load(),
+		}
+	}
 	if err != nil {
 		d.logger.Error("failed to marshal initial sync brok", "err", err)
 		return rpc.BrokBatchResponse{
@@ -324,9 +332,6 @@ func (d *Daemon) buildInitialSyncBatch(appendToRing bool) rpc.BrokBatchResponse 
 			LeaderEpoch:    d.leaderEpoch.Load(),
 			SchedulerEpoch: d.schedulerEpoch.Load(),
 		}
-	}
-	if appendToRing {
-		d.statBroksEmitted.Add(1)
 	}
 	if seq == 0 && len(payload.Hosts) == 0 && len(payload.Services) == 0 {
 		return rpc.BrokBatchResponse{

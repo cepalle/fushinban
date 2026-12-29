@@ -120,23 +120,14 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, pas
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if _, err := tx.Exec(ctx, `UPDATE users SET token_version = token_version + 1, updated_at = NOW() WHERE id = $1`, id); err != nil {
-		return err
-	}
-	tag, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+	tag, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return store.ErrNotFound
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]store.User, error) {
@@ -238,19 +229,22 @@ func (s *Store) ConsumeOIDCState(ctx context.Context, state string) (store.OIDCS
 	if strings.TrimSpace(state) == "" {
 		return store.OIDCState{}, false, nil
 	}
-	var data store.OIDCState
+	var (
+		data  store.OIDCState
+		valid bool
+	)
 	err := s.pool.QueryRow(ctx, `
 		DELETE FROM oidc_states
 		WHERE state = $1
-		RETURNING code_verifier, nonce, cookie_binding, expires_at
-	`, state).Scan(&data.CodeVerifier, &data.Nonce, &data.CookieBinding, &data.ExpiresAt)
+		RETURNING code_verifier, nonce, cookie_binding, expires_at, (expires_at > NOW())
+	`, state).Scan(&data.CodeVerifier, &data.Nonce, &data.CookieBinding, &data.ExpiresAt, &valid)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return store.OIDCState{}, false, nil
 		}
 		return store.OIDCState{}, false, err
 	}
-	if !data.ExpiresAt.After(time.Now().UTC()) {
+	if !valid {
 		return store.OIDCState{}, false, nil
 	}
 	return data, true, nil
@@ -260,16 +254,22 @@ func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SS
 	if strings.TrimSpace(ticketHash) == "" || strings.TrimSpace(t.Username) == "" {
 		return store.ErrValidation
 	}
+	var sessionExpPtr *time.Time
+	if !t.SessionExp.IsZero() {
+		v := t.SessionExp.UTC()
+		sessionExpPtr = &v
+	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO sse_tickets (ticket_hash, user_id, username, role, token_version, expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6)
+		INSERT INTO sse_tickets (ticket_hash, user_id, username, role, token_version, expires_at, session_exp)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		ON CONFLICT (ticket_hash) DO UPDATE SET
 			user_id = EXCLUDED.user_id,
 			username = EXCLUDED.username,
 			role = EXCLUDED.role,
 			token_version = EXCLUDED.token_version,
-			expires_at = EXCLUDED.expires_at
-	`, ticketHash, t.UserID, t.Username, t.Role, t.TokenVersion, t.ExpiresAt)
+			expires_at = EXCLUDED.expires_at,
+			session_exp = EXCLUDED.session_exp
+	`, ticketHash, t.UserID, t.Username, t.Role, t.TokenVersion, t.ExpiresAt, sessionExpPtr)
 	return err
 }
 
@@ -277,20 +277,27 @@ func (s *Store) ConsumeSSETicket(ctx context.Context, ticketHash string) (store.
 	if strings.TrimSpace(ticketHash) == "" {
 		return store.SSETicket{}, false, nil
 	}
-	var t store.SSETicket
+	var (
+		t          store.SSETicket
+		sessionExp *time.Time
+		valid      bool
+	)
 	err := s.pool.QueryRow(ctx, `
 		DELETE FROM sse_tickets
 		WHERE ticket_hash = $1
-		RETURNING user_id, username, role, token_version, expires_at
-	`, ticketHash).Scan(&t.UserID, &t.Username, &t.Role, &t.TokenVersion, &t.ExpiresAt)
+		RETURNING user_id, username, role, token_version, expires_at, session_exp, (expires_at > NOW())
+	`, ticketHash).Scan(&t.UserID, &t.Username, &t.Role, &t.TokenVersion, &t.ExpiresAt, &sessionExp, &valid)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return store.SSETicket{}, false, nil
 		}
 		return store.SSETicket{}, false, err
 	}
-	if !t.ExpiresAt.After(time.Now().UTC()) {
+	if !valid {
 		return store.SSETicket{}, false, nil
+	}
+	if sessionExp != nil {
+		t.SessionExp = sessionExp.UTC()
 	}
 	return t, true, nil
 }

@@ -3,14 +3,18 @@
 package bprule
 
 import (
+	"cmp"
 	"fmt"
-	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
+
+const maxParseDepth = 64
 
 // NodeID identifies a host or service referenced in a bp_rule expression.
 type NodeID struct {
@@ -225,9 +229,20 @@ func compileNode(node Node, lookup StateLookup, seen map[NodeID]struct{}, deps *
 		}
 		return compiledNode{kind: cKindOr, children: ch}
 	case ThresholdNode:
-		ch := make([]compiledNode, len(n.Items))
-		for i, it := range n.Items {
-			ch[i] = compileNode(it, lookup, seen, deps)
+		var ch []compiledNode
+		for _, it := range n.Items {
+			if ref, ok := it.(RefNode); ok && (strings.ContainsAny(ref.HostPattern, "*?") || strings.ContainsAny(ref.ServicePattern, "*?")) {
+				ids := expandRef(ref, lookup)
+				for _, id := range ids {
+					if _, exists := seen[id]; !exists {
+						seen[id] = struct{}{}
+						*deps = append(*deps, id)
+					}
+					ch = append(ch, compiledNode{kind: cKindRef, label: id.String(), refs: []NodeID{id}})
+				}
+				continue
+			}
+			ch = append(ch, compileNode(it, lookup, seen, deps))
 		}
 		return compiledNode{kind: cKindThreshold, minOK: n.MinOK, children: ch}
 	default:
@@ -300,31 +315,39 @@ func evalCompiledState(n *compiledNode, lookup StateLookup) domain.ServiceState 
 		}
 		return best
 	case cKindThreshold:
+		if len(n.children) == 0 {
+			return domain.ServiceUnknown
+		}
 		okCount := 0
-		nonCritCount := 0
+		warnCount := 0
+		unknownCount := 0
 		total := len(n.children)
 		for i := range n.children {
 			st := evalCompiledState(&n.children[i], lookup)
 			switch st {
 			case domain.ServiceOK:
 				okCount++
-				nonCritCount++
 				if okCount >= n.minOK {
 					return domain.ServiceOK
 				}
 			case domain.ServiceWarning:
-				nonCritCount++
+				warnCount++
+			case domain.ServiceUnknown, domain.ServicePending:
+				unknownCount++
 			}
 			remaining := total - (i + 1)
-			if nonCritCount+remaining < n.minOK {
+			if okCount+warnCount+unknownCount+remaining < n.minOK {
 				return domain.ServiceCritical
 			}
 		}
 		if okCount >= n.minOK {
 			return domain.ServiceOK
 		}
-		if nonCritCount >= n.minOK {
+		if okCount+warnCount >= n.minOK {
 			return domain.ServiceWarning
+		}
+		if okCount+warnCount+unknownCount >= n.minOK {
+			return domain.ServiceUnknown
 		}
 		return domain.ServiceCritical
 	default:
@@ -428,16 +451,22 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup) (domain.ServiceSt
 		}
 		return best, fmt.Sprintf("OR(%s)=%s", strings.Join(parts, " | "), best.String())
 	case cKindThreshold:
+		if len(n.children) == 0 {
+			return domain.ServiceUnknown, fmt.Sprintf("0 of 0 OK (need %d): []=UNKNOWN", n.minOK)
+		}
 		okCount := 0
-		nonCritCount := 0
+		warnCount := 0
+		unknownCount := 0
 		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
 		for i := range n.children {
 			st, expl := evalCompiledWithExpl(&n.children[i], lookup)
-			if st == domain.ServiceOK {
+			switch st {
+			case domain.ServiceOK:
 				okCount++
-			}
-			if st == domain.ServiceOK || st == domain.ServiceWarning {
-				nonCritCount++
+			case domain.ServiceWarning:
+				warnCount++
+			case domain.ServiceUnknown, domain.ServicePending:
+				unknownCount++
 			}
 			if i < maxExplParts {
 				parts = append(parts, expl)
@@ -450,8 +479,10 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup) (domain.ServiceSt
 		switch {
 		case okCount >= n.minOK:
 			result = domain.ServiceOK
-		case nonCritCount >= n.minOK:
+		case okCount+warnCount >= n.minOK:
 			result = domain.ServiceWarning
+		case okCount+warnCount+unknownCount >= n.minOK:
+			result = domain.ServiceUnknown
 		default:
 			result = domain.ServiceCritical
 		}
@@ -495,6 +526,184 @@ func lookupNodeState(id NodeID, lookup StateLookup) domain.ServiceState {
 	}
 }
 
+// MatchGlob matches value against pattern where '*' matches any sequence of
+// runes (including '/'), '?' matches any single rune, and all other characters
+// (including '[' and ']') are matched literally. Runs in O(len(pattern)*len(value))
+// worst-case time with zero allocations.
+func MatchGlob(pattern, value string) bool {
+	pi, vi := 0, 0
+	starPi, starVi := -1, 0
+	pn, vn := len(pattern), len(value)
+
+	for vi < vn {
+		if pi < pn {
+			pr, pw := utf8.DecodeRuneInString(pattern[pi:])
+			if pr == '*' {
+				starPi = pi
+				starVi = vi
+				pi += pw
+				continue
+			}
+			vr, vw := utf8.DecodeRuneInString(value[vi:])
+			if pr == '?' || pr == vr {
+				pi += pw
+				vi += vw
+				continue
+			}
+		}
+		if starPi >= 0 {
+			pi = starPi + 1
+			_, vw := utf8.DecodeRuneInString(value[starVi:])
+			starVi += vw
+			vi = starVi
+			continue
+		}
+		return false
+	}
+	for pi < pn && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == pn
+}
+
+// TopologicalOrder detects cross-service BP cycles and returns a deterministic
+// evaluation order (leaves before dependents).
+func TopologicalOrder(rules map[domain.ServiceKey]Node) ([]domain.ServiceKey, error) {
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	cmpKey := func(a, b domain.ServiceKey) int {
+		if c := cmp.Compare(a.HostName, b.HostName); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Description, b.Description)
+	}
+	keys := make([]domain.ServiceKey, 0, len(rules))
+	for k := range rules {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, cmpKey)
+
+	inDeg := make(map[domain.ServiceKey]int, len(keys))
+	dependents := make(map[domain.ServiceKey][]domain.ServiceKey, len(keys))
+	for _, k := range keys {
+		inDeg[k] = 0
+	}
+
+	for _, k := range keys {
+		node := rules[k]
+		if node == nil {
+			continue
+		}
+		seen := make(map[domain.ServiceKey]struct{})
+		collectRuleServiceRefs(node, keys, rules, seen)
+		for dep := range seen {
+			dependents[dep] = append(dependents[dep], k)
+			inDeg[k]++
+		}
+	}
+
+	var ready []domain.ServiceKey
+	for _, k := range keys {
+		if inDeg[k] == 0 {
+			ready = append(ready, k)
+		}
+	}
+
+	order := make([]domain.ServiceKey, 0, len(keys))
+	for len(ready) > 0 {
+		cur := ready[0]
+		ready = ready[1:]
+		order = append(order, cur)
+		deps := dependents[cur]
+		slices.SortFunc(deps, cmpKey)
+		for _, nxt := range deps {
+			inDeg[nxt]--
+			if inDeg[nxt] == 0 {
+				ready = append(ready, nxt)
+			}
+		}
+		if len(ready) > 1 {
+			slices.SortFunc(ready, cmpKey)
+		}
+	}
+
+	if len(order) != len(keys) {
+		var cyclic []string
+		for _, k := range keys {
+			if inDeg[k] > 0 {
+				cyclic = append(cyclic, k.String())
+			}
+		}
+		return nil, fmt.Errorf("bp_rule dependency cycle detected involving %s", strings.Join(cyclic, ", "))
+	}
+	return order, nil
+}
+
+func collectRuleServiceRefs(node Node, allKeys []domain.ServiceKey, rules map[domain.ServiceKey]Node, seen map[domain.ServiceKey]struct{}) {
+	switch n := node.(type) {
+	case RefNode:
+		if n.ServicePattern == "" {
+			return
+		}
+		hasWild := strings.ContainsAny(n.HostPattern, "*?") || strings.ContainsAny(n.ServicePattern, "*?")
+		if !hasWild {
+			sk := domain.ServiceKey{HostName: n.HostPattern, Description: n.ServicePattern}
+			if _, ok := rules[sk]; ok {
+				seen[sk] = struct{}{}
+			}
+			return
+		}
+		for _, cand := range allKeys {
+			if MatchGlob(n.HostPattern, cand.HostName) && MatchGlob(n.ServicePattern, cand.Description) {
+				seen[cand] = struct{}{}
+			}
+		}
+	case NotNode:
+		collectRuleServiceRefs(n.Inner, allKeys, rules, seen)
+	case AndNode:
+		for _, it := range n.Items {
+			collectRuleServiceRefs(it, allKeys, rules, seen)
+		}
+	case OrNode:
+		for _, it := range n.Items {
+			collectRuleServiceRefs(it, allKeys, rules, seen)
+		}
+	case ThresholdNode:
+		for _, it := range n.Items {
+			collectRuleServiceRefs(it, allKeys, rules, seen)
+		}
+	}
+}
+
+func nodeContainsWildcard(node Node) bool {
+	switch n := node.(type) {
+	case RefNode:
+		return strings.ContainsAny(n.HostPattern, "*?") || strings.ContainsAny(n.ServicePattern, "*?")
+	case NotNode:
+		return nodeContainsWildcard(n.Inner)
+	case AndNode:
+		for _, it := range n.Items {
+			if nodeContainsWildcard(it) {
+				return true
+			}
+		}
+	case OrNode:
+		for _, it := range n.Items {
+			if nodeContainsWildcard(it) {
+				return true
+			}
+		}
+	case ThresholdNode:
+		for _, it := range n.Items {
+			if nodeContainsWildcard(it) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func expandRef(ref RefNode, lookup StateLookup) []NodeID {
 	hasWildHost := strings.ContainsAny(ref.HostPattern, "*?")
 	hasWildSvc := strings.ContainsAny(ref.ServicePattern, "*?")
@@ -506,7 +715,7 @@ func expandRef(ref RefNode, lookup StateLookup) []NodeID {
 	var matchedHosts []string
 	if hasWildHost {
 		for _, h := range lookup.Hosts() {
-			if ok, err := path.Match(ref.HostPattern, h); err == nil && ok {
+			if MatchGlob(ref.HostPattern, h) {
 				matchedHosts = append(matchedHosts, h)
 			}
 		}
@@ -525,7 +734,7 @@ func expandRef(ref RefNode, lookup StateLookup) []NodeID {
 			continue
 		}
 		for _, svc := range lookup.Services(h) {
-			if ok, err := path.Match(ref.ServicePattern, svc); err == nil && ok {
+			if MatchGlob(ref.ServicePattern, svc) {
 				out = append(out, NodeID{HostName: h, ServiceDesc: svc})
 			}
 		}
@@ -534,13 +743,38 @@ func expandRef(ref RefNode, lookup StateLookup) []NodeID {
 }
 
 type parser struct {
-	src string
-	pos int
+	src   string
+	pos   int
+	depth int
+}
+
+func (p *parser) enterDepth() error {
+	p.depth++
+	if p.depth > maxParseDepth {
+		return fmt.Errorf("bp_rule nesting depth exceeds maximum of %d", maxParseDepth)
+	}
+	return nil
+}
+
+func (p *parser) leaveDepth() {
+	p.depth--
 }
 
 func (p *parser) skipWS() {
-	for p.pos < len(p.src) && unicode.IsSpace(rune(p.src[p.pos])) {
-		p.pos++
+	for p.pos < len(p.src) {
+		b := p.src[p.pos]
+		if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f' {
+			p.pos++
+			continue
+		}
+		if b < utf8.RuneSelf {
+			break
+		}
+		r, size := utf8.DecodeRuneInString(p.src[p.pos:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		p.pos += size
 	}
 }
 
@@ -599,6 +833,10 @@ func (p *parser) parseUnary() (Node, error) {
 	}
 	switch p.src[p.pos] {
 	case '!':
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		p.pos++
 		inner, err := p.parseUnary()
 		if err != nil {
@@ -606,6 +844,10 @@ func (p *parser) parseUnary() (Node, error) {
 		}
 		return NotNode{Inner: inner}, nil
 	case '(':
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		p.pos++
 		inner, err := p.parseOr()
 		if err != nil {
@@ -618,13 +860,21 @@ func (p *parser) parseUnary() (Node, error) {
 		return inner, nil
 	}
 
-	if minOK, ok := p.tryParseThresholdHeader(); ok {
+	minOK, ok, err := p.tryParseThresholdHeader()
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		return p.parseThresholdBody(minOK)
 	}
 	return p.parseRef(true)
 }
 
-func (p *parser) tryParseThresholdHeader() (int, bool) {
+func (p *parser) tryParseThresholdHeader() (int, bool, error) {
 	saved := p.pos
 	p.skipWS()
 	start := p.pos
@@ -633,19 +883,20 @@ func (p *parser) tryParseThresholdHeader() (int, bool) {
 	}
 	if p.pos == start {
 		p.pos = saved
-		return 0, false
+		return 0, false, nil
 	}
 	numStr := p.src[start:p.pos]
 	p.skipWS()
 	if p.pos+3 <= len(p.src) && strings.EqualFold(p.src[p.pos:p.pos+3], "of:") {
 		n, err := strconv.Atoi(numStr)
-		if err == nil {
-			p.pos += 3
-			return n, true
+		if err != nil {
+			return 0, true, fmt.Errorf("invalid threshold count %q: %w", numStr, err)
 		}
+		p.pos += 3
+		return n, true, nil
 	}
 	p.pos = saved
-	return 0, false
+	return 0, false, nil
 }
 
 func (p *parser) parseThresholdBody(minOK int) (Node, error) {
@@ -668,7 +919,14 @@ func (p *parser) parseThresholdBody(minOK int) (Node, error) {
 	if len(items) == 0 {
 		return nil, fmt.Errorf("threshold expression requires at least one item")
 	}
-	if minOK > len(items) {
+	hasWildcard := false
+	for _, it := range items {
+		if nodeContainsWildcard(it) {
+			hasWildcard = true
+			break
+		}
+	}
+	if !hasWildcard && minOK > len(items) {
 		return nil, fmt.Errorf("threshold %d exceeds item count %d", minOK, len(items))
 	}
 	return ThresholdNode{MinOK: minOK, Items: items}, nil
@@ -686,6 +944,10 @@ func (p *parser) parseThresholdItem() (Node, error) {
 	}
 	switch p.src[p.pos] {
 	case '(':
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		p.pos++
 		item, err := p.parseOr()
 		if err != nil {
@@ -697,6 +959,10 @@ func (p *parser) parseThresholdItem() (Node, error) {
 		p.pos++
 		return item, nil
 	case '!':
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		p.pos++
 		inner, err := p.parseThresholdItem()
 		if err != nil {
@@ -704,7 +970,15 @@ func (p *parser) parseThresholdItem() (Node, error) {
 		}
 		return NotNode{Inner: inner}, nil
 	}
-	if nestedMin, ok := p.tryParseThresholdHeader(); ok {
+	nestedMin, ok, err := p.tryParseThresholdHeader()
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		return p.parseThresholdBody(nestedMin)
 	}
 	return p.parseRef(false)

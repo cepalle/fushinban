@@ -384,6 +384,7 @@ define host {
 		}
 		httpReq := httptest.NewRequest(http.MethodPut, "/rpc/files", bytes.NewReader(raw))
 		httpReq.Header.Set(rpc.TokenHeader, tok)
+		httpReq.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
 		httpReq.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		d.Handler().ServeHTTP(rec, httpReq)
@@ -502,6 +503,7 @@ define host {
 	// Verify the spare serves chaos-failover-host over HTTP /rpc/config-objects too.
 	httpReq := httptest.NewRequest(http.MethodGet, "/rpc/config-objects", nil)
 	httpReq.Header.Set(rpc.TokenHeader, tok)
+	httpReq.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
 	objRec := httptest.NewRecorder()
 	standby.daemon.Handler().ServeHTTP(objRec, httpReq)
 	if objRec.Code != http.StatusOK {
@@ -629,7 +631,7 @@ func TestHAChaos_DualActiveActiveBrokersNoDuplicateRowsAndSharedSSE(t *testing.T
 		t.Fatalf("broker.New(broker-2): %v", err)
 	}
 
-	rpcCli := rpc.NewClient(tok, 5*time.Second)
+	rpcCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	pushBrokerConfig := func(b *broker.Daemon) {
 		t.Helper()
 		srv := httptest.NewServer(b.Handler())

@@ -313,10 +313,10 @@ func TestSecurity_PerUsernameLoginBackoff(t *testing.T) {
 	}
 	h := srv.Handler()
 
-	// 5 consecutive failures from DIFFERENT IPs still trigger per-username backoff on 6th attempt.
+	// 5 consecutive failures for (admin, 198.51.100.1) trigger backoff for that (user, IP) pair only.
 	for i := range 5 {
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"wrong"}`))
-		req.RemoteAddr = fmt.Sprintf("198.51.100.%d:1234", i+1)
+		req.RemoteAddr = "198.51.100.1:1234"
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
@@ -325,11 +325,20 @@ func TestSecurity_PerUsernameLoginBackoff(t *testing.T) {
 	}
 
 	req6 := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"correctpass"}`))
-	req6.RemoteAddr = "198.51.100.99:1234"
+	req6.RemoteAddr = "198.51.100.1:5678"
 	rec6 := httptest.NewRecorder()
 	h.ServeHTTP(rec6, req6)
 	if rec6.Code != http.StatusTooManyRequests || rec6.Header().Get("Retry-After") == "" {
-		t.Fatalf("expected 429 account backoff with Retry-After, got %d hdr=%q body=%s", rec6.Code, rec6.Header().Get("Retry-After"), rec6.Body.String())
+		t.Fatalf("expected 429 (user,IP) backoff with Retry-After, got %d hdr=%q body=%s", rec6.Code, rec6.Header().Get("Retry-After"), rec6.Body.String())
+	}
+
+	// Legitimate admin login from a DIFFERENT IP must NOT be locked out (no global admin lockout DoS).
+	reqOtherIP := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"correctpass"}`))
+	reqOtherIP.RemoteAddr = "198.51.100.99:1234"
+	recOtherIP := httptest.NewRecorder()
+	h.ServeHTTP(recOtherIP, reqOtherIP)
+	if recOtherIP.Code != http.StatusOK {
+		t.Fatalf("expected 200 for admin from different IP, got %d %s", recOtherIP.Code, recOtherIP.Body.String())
 	}
 }
 

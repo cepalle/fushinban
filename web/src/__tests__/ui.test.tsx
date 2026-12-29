@@ -345,5 +345,9 @@ describe('api client & error handling', () => {
     const pruned = await api.runMaintenancePrune({ perfdata_days: 7 });
     expect(pruned.pruned_last_run).toBe(2);
     expect(fetchMock.mock.calls[14]?.[0]).toBe('/api/v1/admin/maintenance/prune');
+
+    // 204 No Content resolves to undefined without calling resp.json()
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await expect(apiRequest<undefined>('/api/v1/commands/acknowledge', { method: 'DELETE' })).resolves.toBeUndefined();
   });
 });

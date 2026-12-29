@@ -29,6 +29,7 @@ type EvalContext struct {
 	SvcDepsByDependent   map[domain.ServiceKey][]domain.ServiceDependency
 	HostStates           map[string]*domain.HostStatus
 	ServiceStates        map[domain.ServiceKey]*domain.ServiceStatus
+	AckSticky            bool // true when the target's active acknowledgement is sticky
 }
 
 // NotificationEvent describes a notification emitted by a state evaluation.
@@ -54,14 +55,31 @@ type EventHandlerEvent struct {
 	Output      string
 }
 
+// CheckOutcome captures the Phase 1 check evaluation result before graph.Analyze
+// runs and before Phase 2 notification evaluation.
+type CheckOutcome struct {
+	Now               time.Time
+	PrevState         int
+	PrevHardProblem   bool
+	PrevNotifNumber   int
+	StateChanged      bool
+	HardChange        bool
+	ClearAck          bool
+	ClearNonStickyAck bool
+	FlapEvent         string
+	HistoryEntry      *domain.StateHistoryEntry
+	EventHandler      *EventHandlerEvent
+}
+
 // TransitionResult summarizes what changed during a check evaluation.
 type TransitionResult struct {
-	StateChanged  bool
-	HardChange    bool
-	HistoryEntry  *domain.StateHistoryEntry
-	Notifications []NotificationEvent
-	EventHandler  *EventHandlerEvent
-	ClearAck      bool
+	StateChanged      bool
+	HardChange        bool
+	HistoryEntry      *domain.StateHistoryEntry
+	Notifications     []NotificationEvent
+	EventHandler      *EventHandlerEvent
+	ClearAck          bool
+	ClearNonStickyAck bool
 }
 
 // OptionAllowed reports whether code is permitted by Nagios/Shinken option tokens
@@ -85,6 +103,106 @@ func OptionAllowed(opts []string, code string) bool {
 	return allowed
 }
 
+func hostStateOptionCode(s domain.HostState) string {
+	switch s {
+	case domain.HostUp:
+		return "o"
+	case domain.HostDown:
+		return "d"
+	case domain.HostUnreachable:
+		return "u"
+	default:
+		return ""
+	}
+}
+
+func serviceStateOptionCode(s domain.ServiceState) string {
+	switch s {
+	case domain.ServiceOK:
+		return "o"
+	case domain.ServiceWarning:
+		return "w"
+	case domain.ServiceCritical:
+		return "c"
+	case domain.ServiceUnknown:
+		return "u"
+	default:
+		return ""
+	}
+}
+
+// InitialHostState parses a Nagios/Shinken host initial_state token (o/d/u).
+func InitialHostState(raw string) (domain.HostState, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "o", "up", "ok":
+		return domain.HostUp, true
+	case "d", "down":
+		return domain.HostDown, true
+	case "u", "unreachable":
+		return domain.HostUnreachable, true
+	default:
+		return domain.HostPending, false
+	}
+}
+
+// InitialServiceState parses a Nagios/Shinken service initial_state token (o/w/c/u).
+func InitialServiceState(raw string) (domain.ServiceState, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "o", "ok":
+		return domain.ServiceOK, true
+	case "w", "warning", "warn":
+		return domain.ServiceWarning, true
+	case "c", "critical", "crit":
+		return domain.ServiceCritical, true
+	case "u", "unknown":
+		return domain.ServiceUnknown, true
+	default:
+		return domain.ServicePending, false
+	}
+}
+
+// ApplyInitialHostState applies cfg.InitialState if status is still PENDING.
+// It returns true when the status was updated.
+func ApplyInitialHostState(status *domain.HostStatus, cfg domain.Host) bool {
+	if status == nil || status.State != domain.HostPending {
+		return false
+	}
+	initState, ok := InitialHostState(cfg.InitialState)
+	if !ok {
+		return false
+	}
+	status.State = initState
+	status.LastHardState = initState
+	status.StateType = domain.StateHard
+	if initState == domain.HostUp || cfg.MaxCheckAttempts < 1 {
+		status.Attempt = 1
+	} else {
+		status.Attempt = cfg.MaxCheckAttempts
+	}
+	return true
+}
+
+// ApplyInitialServiceState applies cfg.InitialState if status is still PENDING.
+// It returns true when the status was updated.
+func ApplyInitialServiceState(status *domain.ServiceStatus, cfg domain.Service) bool {
+	if status == nil || status.State != domain.ServicePending {
+		return false
+	}
+	initState, ok := InitialServiceState(cfg.InitialState)
+	if !ok {
+		return false
+	}
+	status.State = initState
+	status.LastHardState = initState
+	status.StateType = domain.StateHard
+	if initState == domain.ServiceOK || cfg.MaxCheckAttempts < 1 {
+		status.Attempt = 1
+	} else {
+		status.Attempt = cfg.MaxCheckAttempts
+	}
+	return true
+}
+
 type transitionFields struct {
 	state               *int
 	stateType           *domain.StateType
@@ -93,19 +211,19 @@ type transitionFields struct {
 	lastStateChange     **time.Time
 	lastHardStateChange **time.Time
 	problemStartedAt    **time.Time
-	notificationNumber  *int
 	acknowledged        *bool
 }
 
 // applyStateTransition executes the shared Nagios/Shinken SOFT/HARD state machine
-// for both hosts (isVolatile=false) and services.
+// for both hosts (isVolatile=false) and services without mutating NotificationNumber
+// or LastNotification (which are handled in Phase 2 notification evaluation).
 func applyStateTransition(
 	f transitionFields,
 	newState, pendingState, healthyState int,
-	newIsProblem, isVolatile, passive bool,
+	newIsProblem, isVolatile, passive, ackSticky bool,
 	maxAttempts int,
 	now time.Time,
-) (stateChanged, hardChange, clearAck bool) {
+) (stateChanged, hardChange, clearAck, clearNonStickyAck bool) {
 	prevState := *f.state
 	prevStateType := *f.stateType
 
@@ -125,7 +243,7 @@ func applyStateTransition(
 			*f.attempt = 1
 			*f.problemStartedAt = &now
 		}
-		return true, *f.stateType == domain.StateHard, false
+		return true, *f.stateType == domain.StateHard, false, false
 	}
 
 	if newState == healthyState {
@@ -133,22 +251,22 @@ func applyStateTransition(
 		if prevState != healthyState {
 			stateChanged = true
 			*f.lastStateChange = &now
+			// Clear both HARD- and SOFT-state acknowledgements on recovery.
+			clearAck = true
+			*f.acknowledged = false
 			if prevStateType == domain.StateHard {
 				hardChange = true
 				*f.lastHardState = healthyState
 				*f.lastHardStateChange = &now
-				clearAck = true
-				*f.acknowledged = false
 			}
 			*f.stateType = domain.StateHard
 			*f.attempt = 1
 			*f.problemStartedAt = nil
-			*f.notificationNumber = 0
 		} else {
 			*f.stateType = domain.StateHard
 			*f.attempt = 1
 		}
-		return stateChanged, hardChange, clearAck
+		return stateChanged, hardChange, clearAck, false
 	}
 
 	// Problem state.
@@ -163,6 +281,13 @@ func applyStateTransition(
 		}
 		stateChanged = true
 		hardChange = true
+		if prevState != healthyState && prevState != newState {
+			clearNonStickyAck = true
+			if !ackSticky {
+				clearAck = true
+				*f.acknowledged = false
+			}
+		}
 	} else if prevState == healthyState {
 		stateChanged = true
 		*f.lastStateChange = &now
@@ -181,6 +306,11 @@ func applyStateTransition(
 		if prevState != newState {
 			stateChanged = true
 			*f.lastStateChange = &now
+			clearNonStickyAck = true
+			if !ackSticky {
+				clearAck = true
+				*f.acknowledged = false
+			}
 		}
 		if passive || *f.attempt+1 >= maxAttempts {
 			*f.stateType = domain.StateHard
@@ -200,27 +330,37 @@ func applyStateTransition(
 			*f.lastStateChange = &now
 			*f.lastHardState = newState
 			*f.lastHardStateChange = &now
+			clearNonStickyAck = true
+			if !ackSticky {
+				clearAck = true
+				*f.acknowledged = false
+			}
 		}
 	}
 	*f.state = newState
-	return stateChanged, hardChange, clearAck
+	return stateChanged, hardChange, clearAck, clearNonStickyAck
 }
 
-// EvaluateHostCheck applies a check result to status using Nagios/Shinken FSM rules.
-func EvaluateHostCheck(
+// ApplyHostCheck executes Phase 1 of host check evaluation: modulations, SOFT/HARD
+// transitions, flapping detection, history entry, and event handler trigger, without
+// mutating NotificationNumber or LastNotification.
+func ApplyHostCheck(
 	status *domain.HostStatus,
 	cfg domain.Host,
 	res domain.CheckResult,
-	escalations []domain.HostEscalation,
 	ctx EvalContext,
-) TransitionResult {
-	var out TransitionResult
+) CheckOutcome {
 	now := res.CheckTime
 	if now.IsZero() {
 		now = ctx.Now
 	}
 
-	prevHardState := status.LastHardState
+	outcome := CheckOutcome{
+		Now:             now,
+		PrevState:       int(status.State),
+		PrevHardProblem: status.LastHardState.IsProblem(),
+		PrevNotifNumber: status.NotificationNumber,
+	}
 
 	exitCode, bi, activeMods := applyModulations(res.ExitCode, cfg.BusinessImpact, cfg.ResultModulations, cfg.BIModulations, ctx, now)
 	res.ExitCode = exitCode
@@ -233,6 +373,7 @@ func EvaluateHostCheck(
 		maxAttempts = 1
 	}
 
+	prevOutput := status.Output
 	status.Output = res.Output
 	status.LongOutput = res.LongOutput
 	status.Perfdata = res.Perfdata
@@ -244,7 +385,7 @@ func EvaluateHostCheck(
 
 	stateInt := int(status.State)
 	lastHardInt := int(status.LastHardState)
-	out.StateChanged, out.HardChange, out.ClearAck = applyStateTransition(
+	outcome.StateChanged, outcome.HardChange, outcome.ClearAck, outcome.ClearNonStickyAck = applyStateTransition(
 		transitionFields{
 			state:               &stateInt,
 			stateType:           &status.StateType,
@@ -253,7 +394,6 @@ func EvaluateHostCheck(
 			lastStateChange:     &status.LastStateChange,
 			lastHardStateChange: &status.LastHardStateChange,
 			problemStartedAt:    &status.ProblemStartedAt,
-			notificationNumber:  &status.NotificationNumber,
 			acknowledged:        &status.Acknowledged,
 		},
 		int(newState),
@@ -262,26 +402,32 @@ func EvaluateHostCheck(
 		newState.IsProblem(),
 		false,
 		res.Passive,
+		ctx.AckSticky,
 		maxAttempts,
 		now,
 	)
 	status.State = domain.HostState(stateInt)
 	status.LastHardState = domain.HostState(lastHardInt)
 
-	// Update flapping detector.
-	if cfg.FlapDetectionEnabled {
-		flapEvt := updateFlapState(&status.StateHistory, int(status.State), &status.Flapping, &status.PercentStateChange, cfg.LowFlapThreshold, cfg.HighFlapThreshold)
-		if flapEvt != "" && canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx, now) {
-			out.Notifications = append(out.Notifications, NotificationEvent{
-				Type:   flapEvt,
-				State:  status.State.String(),
-				Output: status.Output,
-			})
-		}
+	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
+	if cfg.FlapDetectionEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
+		OptionAllowed(cfg.FlapDetectionOptions, hostStateOptionCode(status.State)) {
+		outcome.FlapEvent = updateFlapState(&status.StateHistory, int(status.State), &status.Flapping, &status.PercentStateChange, cfg.LowFlapThreshold, cfg.HighFlapThreshold)
 	}
 
-	if out.StateChanged || out.HardChange {
-		out.HistoryEntry = &domain.StateHistoryEntry{
+	if outcome.StateChanged || outcome.HardChange {
+		outcome.HistoryEntry = &domain.StateHistoryEntry{
+			ObjectType: domain.ObjectHost,
+			HostName:   cfg.Name,
+			State:      status.State.String(),
+			StateType:  status.StateType,
+			Attempt:    status.Attempt,
+			Output:     status.Output,
+			OccurredAt: now,
+		}
+	} else if len(cfg.StalkingOptions) > 0 && status.Output != prevOutput &&
+		OptionAllowed(cfg.StalkingOptions, hostStateOptionCode(status.State)) {
+		outcome.HistoryEntry = &domain.StateHistoryEntry{
 			ObjectType: domain.ObjectHost,
 			HostName:   cfg.Name,
 			State:      status.State.String(),
@@ -292,8 +438,8 @@ func EvaluateHostCheck(
 		}
 	}
 
-	if shouldTriggerEventHandler(cfg.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, out.HardChange, prevHardState.IsProblem()) {
-		out.EventHandler = &EventHandlerEvent{
+	if shouldTriggerEventHandler(status.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.HostPending), int(domain.HostUp)) {
+		outcome.EventHandler = &EventHandlerEvent{
 			CommandSpec: cfg.EventHandler,
 			ObjectType:  domain.ObjectHost,
 			HostName:    cfg.Name,
@@ -304,29 +450,51 @@ func EvaluateHostCheck(
 		}
 	}
 
-	// Notification evaluation.
-	if notif := evalHostNotification(status, cfg, prevHardState, out.HardChange, escalations, ctx, now); notif != nil {
-		out.Notifications = append(out.Notifications, *notif)
-	}
-
-	return out
+	return outcome
 }
 
-// EvaluateServiceCheck applies a check result to status using Nagios/Shinken FSM rules.
-func EvaluateServiceCheck(
+// EvaluateHostCheck applies a check result to status using Nagios/Shinken FSM rules.
+// It runs ApplyHostCheck followed immediately by EvaluateHostNotifications.
+func EvaluateHostCheck(
+	status *domain.HostStatus,
+	cfg domain.Host,
+	res domain.CheckResult,
+	escalations []domain.HostEscalation,
+	ctx EvalContext,
+) TransitionResult {
+	outcome := ApplyHostCheck(status, cfg, res, ctx)
+	notifs := EvaluateHostNotifications(status, cfg, outcome, escalations, ctx)
+	return TransitionResult{
+		StateChanged:      outcome.StateChanged,
+		HardChange:        outcome.HardChange,
+		HistoryEntry:      outcome.HistoryEntry,
+		Notifications:     notifs,
+		EventHandler:      outcome.EventHandler,
+		ClearAck:          outcome.ClearAck,
+		ClearNonStickyAck: outcome.ClearNonStickyAck,
+	}
+}
+
+// ApplyServiceCheck executes Phase 1 of service check evaluation: modulations, SOFT/HARD
+// transitions, flapping detection, history entry, and event handler trigger, without
+// mutating NotificationNumber or LastNotification.
+func ApplyServiceCheck(
 	status *domain.ServiceStatus,
 	cfg domain.Service,
 	res domain.CheckResult,
-	escalations []domain.ServiceEscalation,
 	ctx EvalContext,
-) TransitionResult {
-	var out TransitionResult
+) CheckOutcome {
 	now := res.CheckTime
 	if now.IsZero() {
 		now = ctx.Now
 	}
 
-	prevHardState := status.LastHardState
+	outcome := CheckOutcome{
+		Now:             now,
+		PrevState:       int(status.State),
+		PrevHardProblem: status.LastHardState.IsProblem(),
+		PrevNotifNumber: status.NotificationNumber,
+	}
 
 	exitCode, bi, activeMods := applyModulations(res.ExitCode, cfg.BusinessImpact, cfg.ResultModulations, cfg.BIModulations, ctx, now)
 	res.ExitCode = exitCode
@@ -339,6 +507,7 @@ func EvaluateServiceCheck(
 		maxAttempts = 1
 	}
 
+	prevOutput := status.Output
 	status.Output = res.Output
 	status.LongOutput = res.LongOutput
 	status.Perfdata = res.Perfdata
@@ -350,7 +519,7 @@ func EvaluateServiceCheck(
 
 	stateInt := int(status.State)
 	lastHardInt := int(status.LastHardState)
-	out.StateChanged, out.HardChange, out.ClearAck = applyStateTransition(
+	outcome.StateChanged, outcome.HardChange, outcome.ClearAck, outcome.ClearNonStickyAck = applyStateTransition(
 		transitionFields{
 			state:               &stateInt,
 			stateType:           &status.StateType,
@@ -359,7 +528,6 @@ func EvaluateServiceCheck(
 			lastStateChange:     &status.LastStateChange,
 			lastHardStateChange: &status.LastHardStateChange,
 			problemStartedAt:    &status.ProblemStartedAt,
-			notificationNumber:  &status.NotificationNumber,
 			acknowledged:        &status.Acknowledged,
 		},
 		int(newState),
@@ -368,25 +536,33 @@ func EvaluateServiceCheck(
 		newState.IsProblem(),
 		cfg.IsVolatile,
 		res.Passive,
+		ctx.AckSticky,
 		maxAttempts,
 		now,
 	)
 	status.State = domain.ServiceState(stateInt)
 	status.LastHardState = domain.ServiceState(lastHardInt)
 
-	if cfg.FlapDetectionEnabled {
-		flapEvt := updateFlapState(&status.StateHistory, int(status.State), &status.Flapping, &status.PercentStateChange, cfg.LowFlapThreshold, cfg.HighFlapThreshold)
-		if flapEvt != "" && canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx, now) {
-			out.Notifications = append(out.Notifications, NotificationEvent{
-				Type:   flapEvt,
-				State:  status.State.String(),
-				Output: status.Output,
-			})
-		}
+	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
+	if cfg.FlapDetectionEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
+		OptionAllowed(cfg.FlapDetectionOptions, serviceStateOptionCode(status.State)) {
+		outcome.FlapEvent = updateFlapState(&status.StateHistory, int(status.State), &status.Flapping, &status.PercentStateChange, cfg.LowFlapThreshold, cfg.HighFlapThreshold)
 	}
 
-	if out.StateChanged || out.HardChange {
-		out.HistoryEntry = &domain.StateHistoryEntry{
+	if outcome.StateChanged || outcome.HardChange {
+		outcome.HistoryEntry = &domain.StateHistoryEntry{
+			ObjectType:  domain.ObjectService,
+			HostName:    cfg.HostName,
+			ServiceDesc: cfg.Description,
+			State:       status.State.String(),
+			StateType:   status.StateType,
+			Attempt:     status.Attempt,
+			Output:      status.Output,
+			OccurredAt:  now,
+		}
+	} else if len(cfg.StalkingOptions) > 0 && status.Output != prevOutput &&
+		OptionAllowed(cfg.StalkingOptions, serviceStateOptionCode(status.State)) {
+		outcome.HistoryEntry = &domain.StateHistoryEntry{
 			ObjectType:  domain.ObjectService,
 			HostName:    cfg.HostName,
 			ServiceDesc: cfg.Description,
@@ -398,8 +574,8 @@ func EvaluateServiceCheck(
 		}
 	}
 
-	if shouldTriggerEventHandler(cfg.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, out.HardChange, prevHardState.IsProblem()) {
-		out.EventHandler = &EventHandlerEvent{
+	if shouldTriggerEventHandler(status.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.ServicePending), int(domain.ServiceOK)) {
+		outcome.EventHandler = &EventHandlerEvent{
 			CommandSpec: cfg.EventHandler,
 			ObjectType:  domain.ObjectService,
 			HostName:    cfg.HostName,
@@ -411,11 +587,29 @@ func EvaluateServiceCheck(
 		}
 	}
 
-	if notif := evalServiceNotification(status, cfg, prevHardState, out.HardChange, escalations, ctx, now); notif != nil {
-		out.Notifications = append(out.Notifications, *notif)
-	}
+	return outcome
+}
 
-	return out
+// EvaluateServiceCheck applies a check result to status using Nagios/Shinken FSM rules.
+// It runs ApplyServiceCheck followed immediately by EvaluateServiceNotifications.
+func EvaluateServiceCheck(
+	status *domain.ServiceStatus,
+	cfg domain.Service,
+	res domain.CheckResult,
+	escalations []domain.ServiceEscalation,
+	ctx EvalContext,
+) TransitionResult {
+	outcome := ApplyServiceCheck(status, cfg, res, ctx)
+	notifs := EvaluateServiceNotifications(status, cfg, outcome, escalations, ctx)
+	return TransitionResult{
+		StateChanged:      outcome.StateChanged,
+		HardChange:        outcome.HardChange,
+		HistoryEntry:      outcome.HistoryEntry,
+		Notifications:     notifs,
+		EventHandler:      outcome.EventHandler,
+		ClearAck:          outcome.ClearAck,
+		ClearNonStickyAck: outcome.ClearNonStickyAck,
+	}
 }
 
 // updateFlapState computes Nagios/Shinken weighted 21-sample percent state change.
@@ -426,6 +620,9 @@ func updateFlapState(history *[]int, stateVal int, flapping *bool, percent *floa
 	}
 	if high <= 0 {
 		high = 20.0
+	}
+	if low > high {
+		low = high
 	}
 	h := *history
 	if len(h) < maxFlapSamples {
@@ -452,7 +649,10 @@ func updateFlapState(history *[]int, stateVal int, flapping *bool, percent *floa
 	var weightedChanges float64
 	var maxWeight float64
 	for i := 0; i < transitions; i++ {
-		weight := 0.75 + 0.5*float64(i)/float64(transitions)
+		weight := 1.0
+		if transitions > 1 {
+			weight = 0.75 + 0.5*float64(i)/float64(transitions-1)
+		}
 		maxWeight += weight
 		if h[i] != h[i+1] {
 			weightedChanges += weight
@@ -473,12 +673,12 @@ func updateFlapState(history *[]int, stateVal int, flapping *bool, percent *floa
 	return ""
 }
 
-func shouldTriggerEventHandler(enabled bool, cmd string, isProblem bool, stateType domain.StateType, hardChange bool, prevHardProblem bool) bool {
+func shouldTriggerEventHandler(enabled bool, cmd string, isProblem bool, stateType domain.StateType, stateChanged, hardChange bool, prevState, pendingState, healthyState int) bool {
 	if !enabled || cmd == "" {
 		return false
 	}
 	softProblem := isProblem && stateType == domain.StateSoft
 	hardProblem := isProblem && stateType == domain.StateHard && hardChange
-	hardRecovery := !isProblem && hardChange && prevHardProblem
-	return softProblem || hardProblem || hardRecovery
+	recovery := !isProblem && stateChanged && prevState != pendingState && prevState != healthyState
+	return softProblem || hardProblem || recovery
 }

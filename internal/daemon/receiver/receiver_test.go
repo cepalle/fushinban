@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -139,6 +140,7 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		if authTok != "" {
 			req.Header.Set(rpc.TokenHeader, authTok)
+			req.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -164,7 +166,7 @@ func TestReceiver_RoutingPassiveBatchAndCommands(t *testing.T) {
 	// Push host routing table to receiver.
 	ah, ap := hostPortOf(t, schedA)
 	bh, bp := hostPortOf(t, schedB)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "hash-recv",
 		Active:     true,
@@ -304,7 +306,7 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 
 	ah, ap := hostPortOf(t, schedA)
 	bh, bp := hostPortOf(t, schedB)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "h-nsca",
 		Active:     true,
@@ -368,6 +370,7 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, recvSrv.URL+"/command/raw", strings.NewReader(jsonBody))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(rpc.TokenHeader, tok)
+	req.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST /command/raw json: %v", err)
@@ -386,6 +389,7 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, recvSrv.URL+"/command/raw", strings.NewReader(plainBody))
 	req.Header.Set("Content-Type", "text/plain")
 	req.Header.Set(rpc.TokenHeader, tok)
+	req.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST /command/raw text/plain: %v", err)
@@ -399,6 +403,7 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, recvSrv.URL+"/command/raw", strings.NewReader("UNKNOWN_NAGIOS_CMD;foo"))
 	req.Header.Set("Content-Type", "text/plain")
 	req.Header.Set(rpc.TokenHeader, tok)
+	req.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST /command/raw invalid: %v", err)
@@ -424,6 +429,7 @@ func TestReceiver_NSCAv3AndRawCommands(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, recvSrv.URL+"/command/raw", bytes.NewReader(win1252Cmd))
 	req.Header.Set("Content-Type", "text/plain; charset=windows-1252")
 	req.Header.Set(rpc.TokenHeader, tok)
+	req.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("POST /command/raw win1252: %v", err)
@@ -479,6 +485,10 @@ func TestReceiver_AtomicSpoolAndPartialFailureRetry(t *testing.T) {
 	schedA := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var cmd domain.ExternalCommand
 		_ = rpc.DecodeJSON(r, &cmd)
+		if cmd.HostName != "host-a" {
+			rpc.WriteJSON(w, http.StatusMisdirectedRequest, map[string]string{"error": "wrong scheduler"})
+			return
+		}
 		mu.Lock()
 		schedACmds = append(schedACmds, cmd)
 		mu.Unlock()
@@ -513,7 +523,7 @@ func TestReceiver_AtomicSpoolAndPartialFailureRetry(t *testing.T) {
 
 	ah, ap := hostPortOf(t, schedA)
 	bh, bp := hostPortOf(t, schedB)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "spool-h1",
 		Active:     true,
@@ -627,7 +637,7 @@ func TestReceiver_CommandStreamPipeContinuousAndCancel(t *testing.T) {
 	defer recvSrv.Close()
 
 	sh, sp := hostPortOf(t, sched)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "pipe-h1",
 		Active:     true,
@@ -727,7 +737,7 @@ func TestReceiver_PassiveBatchSemaphoreAndFailureStatuses(t *testing.T) {
 	defer recvSrv.Close()
 
 	sh, sp := hostPortOf(t, sched)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "sem-1",
 		Active:     true,
@@ -746,6 +756,7 @@ func TestReceiver_PassiveBatchSemaphoreAndFailureStatuses(t *testing.T) {
 		req, _ := http.NewRequest(http.MethodPost, recvSrv.URL+"/passive/batch", bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(rpc.TokenHeader, tok)
+		req.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("POST /passive/batch: %v", err)
@@ -840,7 +851,7 @@ func TestReceiver_Misdirected421EvictionAndRouteUpdate(t *testing.T) {
 
 	ah, ap := hostPortOf(t, schedA)
 	bh, bp := hostPortOf(t, schedB)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "h-421",
 		Active:     true,
@@ -945,7 +956,7 @@ func TestReceiver_NSCAStatsWiredIntoInfoNoDoubleCount(t *testing.T) {
 	defer recvSrv.Close()
 
 	sh, sp := hostPortOf(t, sched)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "ns-1",
 		Active:     true,
@@ -1067,4 +1078,522 @@ func TestReceiver_NSCAStatsWiredIntoInfoNoDoubleCount(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("receiver shutdown timed out")
 	}
+}
+
+func TestReceiver_AuthFailClosedAndLeaderEpochZeroRejected(t *testing.T) {
+	const tok = "recv-acl-tok"
+	d, err := New(Options{
+		Name:   "recv-acl",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	srv := httptest.NewServer(d.Handler())
+	defer srv.Close()
+
+	noRoleCli := rpc.NewClient(tok, 3*time.Second)
+	if err := noRoleCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 2}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 without X-Shinken-Role on /rpc/config, got %v", err)
+	}
+	if err := noRoleCli.SubmitPassive(context.Background(), srv.URL, rpc.PassiveCheckRequest{HostName: "h", ExitCode: 0}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 without X-Shinken-Role on /rpc/passive, got %v", err)
+	}
+	if err := noRoleCli.SendCommandRequest(context.Background(), srv.URL, rpc.CommandRequest{ExternalCommand: domain.ExternalCommand{Kind: domain.CmdForceCheck, HostName: "h"}}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 without X-Shinken-Role on /rpc/command, got %v", err)
+	}
+
+	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})
+	if err := arbCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{
+		ConfigHash:  "h1",
+		Active:      true,
+		LeaderEpoch: 2,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "s1", Role: domain.RoleScheduler, Address: "127.0.0.1", Port: 7771, Active: true, SchedulerEpoch: 9},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig with arbiter role failed: %v", err)
+	}
+
+	ping, err := arbCli.Ping(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if ping.LeaderEpoch != 2 || ping.SchedulerEpoch != 9 {
+		t.Fatalf("expected LeaderEpoch=2 SchedulerEpoch=9 in ping, got %+v", ping)
+	}
+
+	if err := arbCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h2", Active: true, LeaderEpoch: 0}); !rpc.IsHTTPStatus(err, http.StatusConflict) {
+		t.Fatalf("expected 409 for LeaderEpoch=0 once promoted, got %v", err)
+	}
+}
+
+func TestReceiver_StandbyReturns503AndSkipsIngest(t *testing.T) {
+	const tok = "recv-standby-tok"
+	var schedHits atomic.Int64
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		schedHits.Add(1)
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer sched.Close()
+
+	cmdFile := filepath.Join(t.TempDir(), "shinken.cmd")
+	d, err := New(Options{
+		Name:        "recv-standby",
+		Token:       tok,
+		NSCAAddr:    "127.0.0.1:0",
+		CommandFile: cmdFile,
+		Logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	sh, sp := hostPortOf(t, sched)
+	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})
+	if err := arbCli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "sb-1",
+		Active:     false,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}},
+			HostRoutes: map[string]string{"host-a": sched.URL},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig standby: %v", err)
+	}
+
+	doPost := func(path, ct, body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, recvSrv.URL+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", ct)
+		req.Header.Set(rpc.TokenHeader, tok)
+		req.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	for _, tc := range []struct{ path, ct, body string }{
+		{"/rpc/passive", "application/json", `{"host_name":"host-a","exit_code":0,"output":"OK"}`},
+		{"/passive/check", "application/json", `{"host_name":"host-a","exit_code":0,"output":"OK"}`},
+		{"/passive/batch", "application/json", `[{"host_name":"host-a","exit_code":0,"output":"OK"}]`},
+		{"/rpc/command", "application/json", `{"kind":"force_check","host_name":"host-a"}`},
+		{"/command/raw", "text/plain", "[1700000001] SCHEDULE_FORCED_HOST_CHECK;host-a"},
+	} {
+		if code := doPost(tc.path, tc.ct, tc.body); code != http.StatusServiceUnavailable {
+			t.Fatalf("expected 503 on standby %s, got %d", tc.path, code)
+		}
+	}
+
+	if err := os.WriteFile(cmdFile, []byte("[1700000001] SCHEDULE_FORCED_HOST_CHECK;host-a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.pollCommandFile(context.Background(), cmdFile)
+	if _, err := os.Stat(cmdFile); err != nil {
+		t.Fatalf("expected standby pollCommandFile to leave spool file untouched, stat err=%v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- d.Run(ctx) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && d.NSCAAddr() == "" {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := nsca.Send(ctx, d.NSCAAddr(), "", nsca.EncryptNone, nsca.Packet{
+		HostName: "host-a", ReturnCode: 0, PluginOutput: "OK", Timestamp: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("nsca.Send: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if schedHits.Load() != 0 {
+		cancel()
+		<-runDone
+		t.Fatalf("expected standby receiver to skip all ingests, got %d scheduler hits", schedHits.Load())
+	}
+	cancel()
+	<-runDone
+}
+
+func TestReceiver_ContactDowntimeSharedTargetID(t *testing.T) {
+	const tok = "recv-dt-tok"
+	var (
+		mu   sync.Mutex
+		reqs []rpc.CommandRequest
+	)
+	makeSched := func() *httptest.Server {
+		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req rpc.CommandRequest
+			_ = rpc.DecodeJSON(r, &req)
+			mu.Lock()
+			reqs = append(reqs, req)
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		})))
+	}
+	schedA := makeSched()
+	defer schedA.Close()
+	schedB := makeSched()
+	defer schedB.Close()
+
+	d, err := New(Options{Name: "recv-dt", Token: tok, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	ah, ap := hostPortOf(t, schedA)
+	bh, bp := hostPortOf(t, schedB)
+	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})
+	if err := arbCli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash:  "dt-1",
+		Active:      true,
+		LeaderEpoch: 4,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true, SchedulerEpoch: 11},
+				{Name: "sched-b", Role: domain.RoleScheduler, Address: bh, Port: bp, Active: true, SchedulerEpoch: 12},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	if err := d.ForwardCommand(context.Background(), domain.ExternalCommand{
+		Kind:        domain.CmdScheduleContactDowntime,
+		ContactName: "oncall",
+		Author:      "ops",
+		Comment:     "planned maintenance",
+	}); err != nil {
+		t.Fatalf("ForwardCommand contact downtime: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 broadcast command requests, got %d", len(reqs))
+	}
+	if reqs[0].TargetID == "" || reqs[0].TargetID != reqs[1].TargetID {
+		t.Fatalf("expected shared non-empty TargetID across schedulers, got %q and %q", reqs[0].TargetID, reqs[1].TargetID)
+	}
+	if reqs[0].LeaderEpoch != 4 || reqs[1].LeaderEpoch != 4 {
+		t.Fatalf("expected LeaderEpoch=4 forwarded, got %d and %d", reqs[0].LeaderEpoch, reqs[1].LeaderEpoch)
+	}
+	epochs := map[int64]bool{reqs[0].SchedulerEpoch: true, reqs[1].SchedulerEpoch: true}
+	if !epochs[11] || !epochs[12] {
+		t.Fatalf("expected per-scheduler epochs 11 and 12 forwarded, got %+v", epochs)
+	}
+}
+
+func TestReceiver_HostgroupDowntimeAndHostlessBroadcast(t *testing.T) {
+	const tok = "recv-hg-tok"
+	var (
+		mu   sync.Mutex
+		reqs []rpc.CommandRequest
+	)
+	makeSched := func(cancelStatus int) *httptest.Server {
+		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req rpc.CommandRequest
+			_ = rpc.DecodeJSON(r, &req)
+			mu.Lock()
+			reqs = append(reqs, req)
+			mu.Unlock()
+			if req.Kind == domain.CmdCancelDowntime && cancelStatus != http.StatusOK {
+				rpc.WriteJSON(w, cancelStatus, map[string]string{"error": "unknown downtime"})
+				return
+			}
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		})))
+	}
+	schedA := makeSched(http.StatusBadRequest)
+	defer schedA.Close()
+	schedB := makeSched(http.StatusOK)
+	defer schedB.Close()
+
+	d, err := New(Options{Name: "recv-hg", Token: tok, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	ah, ap := hostPortOf(t, schedA)
+	bh, bp := hostPortOf(t, schedB)
+	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})
+	if err := arbCli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash:  "hg-1",
+		Active:      true,
+		LeaderEpoch: 2,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true, SchedulerEpoch: 5},
+				{Name: "sched-b", Role: domain.RoleScheduler, Address: bh, Port: bp, Active: true, SchedulerEpoch: 6},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	// Hostgroup downtime broadcasts with shared non-empty TargetID.
+	if err := d.ForwardCommand(context.Background(), domain.ExternalCommand{
+		Kind:      domain.CmdScheduleHostgroupDowntime,
+		HostGroup: "web",
+		Author:    "ops",
+	}); err != nil {
+		t.Fatalf("ForwardCommand hostgroup downtime: %v", err)
+	}
+	mu.Lock()
+	if len(reqs) != 2 || reqs[0].TargetID == "" || reqs[0].TargetID != reqs[1].TargetID {
+		t.Fatalf("expected 2 broadcasts with identical TargetID, got %+v", reqs)
+	}
+	reqs = nil
+	mu.Unlock()
+
+	// Hostless CmdCancelDowntime succeeds if owning scheduler returns 200 and non-owning returns 400.
+	if err := d.ForwardCommand(context.Background(), domain.ExternalCommand{
+		Kind:     domain.CmdCancelDowntime,
+		TargetID: "dt-7",
+	}); err != nil {
+		t.Fatalf("ForwardCommand hostless cancel downtime: %v", err)
+	}
+	mu.Lock()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 cancel broadcasts, got %d", len(reqs))
+	}
+	reqs = nil
+	mu.Unlock()
+
+	// Hostless CmdDeleteComment broadcasts to all active schedulers.
+	if err := d.ForwardCommand(context.Background(), domain.ExternalCommand{
+		Kind:     domain.CmdDeleteComment,
+		TargetID: "cmt-7",
+	}); err != nil {
+		t.Fatalf("ForwardCommand hostless delete comment: %v", err)
+	}
+	mu.Lock()
+	if len(reqs) != 2 {
+		t.Fatalf("expected 2 delete comment broadcasts, got %d", len(reqs))
+	}
+	mu.Unlock()
+}
+
+func TestReceiver_CommandFileDeadLettersPermanentErrors(t *testing.T) {
+	const tok = "recv-dl-tok"
+	statusByHost := map[string]int{
+		"h-400": http.StatusBadRequest,
+		"h-404": http.StatusNotFound,
+		"h-409": http.StatusConflict,
+		"h-421": http.StatusMisdirectedRequest,
+		"h-503": http.StatusServiceUnavailable,
+	}
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpc.CommandRequest
+		_ = rpc.DecodeJSON(r, &req)
+		code := statusByHost[req.HostName]
+		if code == 0 {
+			code = http.StatusOK
+		}
+		rpc.WriteJSON(w, code, map[string]string{"error": req.HostName})
+	})))
+	defer sched.Close()
+
+	d, err := New(Options{Name: "recv-dl", Token: tok, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	sh, sp := hostPortOf(t, sched)
+	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})
+	if err := arbCli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "dl-1",
+		Active:     true,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	cmdFile := filepath.Join(t.TempDir(), "shinken.cmd")
+	lines := []string{
+		"[1700000001] SCHEDULE_FORCED_HOST_CHECK;h-400",
+		"[1700000002] SCHEDULE_FORCED_HOST_CHECK;h-404",
+		"[1700000003] SCHEDULE_FORCED_HOST_CHECK;h-409",
+		"[1700000004] SCHEDULE_FORCED_HOST_CHECK;h-421",
+		"[1700000005] SCHEDULE_FORCED_HOST_CHECK;h-503",
+	}
+	if err := os.WriteFile(cmdFile, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.pollCommandFile(context.Background(), cmdFile)
+
+	procPath := cmdFile + ".processing"
+	rem, err := os.ReadFile(procPath)
+	if err != nil {
+		t.Fatalf("expected %s to retain 503 line, err=%v", procPath, err)
+	}
+	if strings.TrimSpace(string(rem)) != "[1700000005] SCHEDULE_FORCED_HOST_CHECK;h-503" {
+		t.Fatalf("expected ONLY 503 line retained for retry, got %q", string(rem))
+	}
+	dl, err := os.ReadFile(procPath + ".deadletter")
+	if err != nil {
+		t.Fatalf("expected dead-letter file written, err=%v", err)
+	}
+	dlText := string(dl)
+	for _, want := range []string{"h-400", "h-404", "h-409", "h-421"} {
+		if !strings.Contains(dlText, want) {
+			t.Fatalf("expected %s in dead-letter file, got %q", want, dlText)
+		}
+	}
+	if strings.Contains(dlText, "h-503") {
+		t.Fatalf("did NOT expect transient 503 in dead-letter file, got %q", dlText)
+	}
+}
+
+func TestReceiver_InputValidationLimitsAnd503_409Failover(t *testing.T) {
+	const tok = "recv-lim-tok"
+	var (
+		schedAStatus atomic.Int32
+		schedBHit    atomic.Int64
+		gotCmdReq    rpc.CommandRequest
+		mu           sync.Mutex
+	)
+	schedAStatus.Store(http.StatusServiceUnavailable)
+
+	schedA := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpc.WriteJSON(w, int(schedAStatus.Load()), map[string]string{"error": "failover"})
+	})))
+	defer schedA.Close()
+
+	schedB := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		schedBHit.Add(1)
+		if r.URL.Path == "/rpc/command" {
+			var req rpc.CommandRequest
+			_ = rpc.DecodeJSON(r, &req)
+			mu.Lock()
+			gotCmdReq = req
+			mu.Unlock()
+		}
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer schedB.Close()
+
+	d, err := New(Options{
+		Name:             "recv-lim",
+		Token:            tok,
+		NSCAAddr:         "127.0.0.1:0",
+		NSCAAllowedCIDRs: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")},
+		Logger:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("receiver.New: %v", err)
+	}
+	recvSrv := httptest.NewServer(d.Handler())
+	defer recvSrv.Close()
+
+	ah, ap := hostPortOf(t, schedA)
+	bh, bp := hostPortOf(t, schedB)
+	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})
+	if err := arbCli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
+		ConfigHash:  "lim-1",
+		Active:      true,
+		LeaderEpoch: 2,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "sched-a", Role: domain.RoleScheduler, Address: ah, Port: ap, Active: true, SchedulerEpoch: 3},
+				{Name: "sched-b", Role: domain.RoleScheduler, Address: bh, Port: bp, Active: true, SchedulerEpoch: 4},
+			},
+			HostRoutes: map[string]string{"h-503": schedA.URL, "h-409": schedA.URL},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	doPost := func(path, ct string, body []byte) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, recvSrv.URL+path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", ct)
+		req.Header.Set(rpc.TokenHeader, tok)
+		req.Header.Set(rpc.RoleHeader, string(domain.RoleBroker))
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. handlePassive validates host_name and exit_code -> 422.
+	if code := doPost("/passive/check", "application/json", []byte(`{"host_name":"","exit_code":0}`)); code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for missing host_name in handlePassive, got %d", code)
+	}
+	if code := doPost("/passive/check", "application/json", []byte(`{"host_name":"h-503","exit_code":9}`)); code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for bad exit_code in handlePassive, got %d", code)
+	}
+
+	// 2. Oversized body (> 4 MiB) returns 413 on /rpc/command and /command/raw.
+	oversizedJSON := append([]byte(`{"kind":"force_check","host_name":"`), bytes.Repeat([]byte("a"), (4<<20)+16)...)
+	oversizedJSON = append(oversizedJSON, []byte(`"}`)...)
+	if code := doPost("/rpc/command", "application/json", oversizedJSON); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized /rpc/command body, got %d", code)
+	}
+	oversizedRaw := bytes.Repeat([]byte("a"), (4<<20)+16)
+	if code := doPost("/command/raw", "text/plain", oversizedRaw); code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized /command/raw body, got %d", code)
+	}
+
+	// 3. > 500 lines rejected on /command/raw.
+	var sb strings.Builder
+	for i := 0; i < 501; i++ {
+		sb.WriteString("[1700000001] SCHEDULE_FORCED_HOST_CHECK;h-503\n")
+	}
+	if code := doPost("/command/raw", "text/plain", []byte(sb.String())); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 501 lines on /command/raw, got %d", code)
+	}
+
+	// 4. Failover on HTTP 503 (SubmitPassive) and HTTP 409 (handleCommand decoding rpc.CommandRequest).
+	if err := d.SubmitPassive(context.Background(), rpc.PassiveCheckRequest{HostName: "h-503", ExitCode: 0, Output: "OK"}); err != nil {
+		t.Fatalf("expected 503 failover to succeed on schedB, got %v", err)
+	}
+	schedAStatus.Store(http.StatusConflict)
+	if code := doPost("/rpc/command", "application/json", []byte(`{"kind":"force_check","host_name":"h-409","leader_epoch":99,"scheduler_epoch":88}`)); code != http.StatusOK {
+		t.Fatalf("expected 200 after 409 failover on /rpc/command, got %d", code)
+	}
+	mu.Lock()
+	if gotCmdReq.LeaderEpoch != 99 || gotCmdReq.SchedulerEpoch != 4 {
+		t.Fatalf("expected decoded LeaderEpoch=99 and refreshed alternate SchedulerEpoch=4, got %+v", gotCmdReq)
+	}
+	mu.Unlock()
+	if schedBHit.Load() != 2 {
+		t.Fatalf("expected 2 failover hits on schedB, got %d", schedBHit.Load())
+	}
+
+	// 5. NSCAAllowedCIDRs wired into nsca.Server: loopback rejected when only 192.0.2.0/24 allowed.
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- d.Run(ctx) }()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && d.NSCAAddr() == "" {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if err := nsca.Send(ctx, d.NSCAAddr(), "", nsca.EncryptNone, nsca.Packet{
+		HostName: "h-503", ReturnCode: 0, PluginOutput: "OK", Timestamp: time.Now().UTC(),
+	}); err == nil {
+		cancel()
+		<-runDone
+		t.Fatal("expected NSCA loopback connection rejected by NSCAAllowedCIDRs=192.0.2.0/24")
+	}
+	cancel()
+	<-runDone
 }

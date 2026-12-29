@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
@@ -32,6 +33,8 @@ type serviceBlockTemplate struct {
 	retryInterval      time.Duration
 	maxAttempts        int
 	checkTimeout       time.Duration
+	checkFreshness     bool
+	freshnessThreshold time.Duration
 	activeEnabled      bool
 	passiveEnabled     bool
 	isVolatile         bool
@@ -43,6 +46,9 @@ type serviceBlockTemplate struct {
 	blockContacts      []string
 	blockContactGroups []string
 	flapEnabled        bool
+	flapOptions        []string
+	stalkingOptions    []string
+	initialState       string
 	lowFlap            float64
 	highFlap           float64
 	hasEHFlag          bool
@@ -76,6 +82,7 @@ func (b *objectBuilder) buildServices() {
 	for _, blk := range b.svcBlocks {
 		b.expandServiceBlock(blk, sgMemberSets)
 	}
+	b.expandNestedServiceGroups()
 }
 
 func (b *objectBuilder) expandServiceBlock(blk *RawBlock, sgMemberSets map[string]map[domain.ServiceKey]struct{}) {
@@ -170,6 +177,8 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		retryInterval:      parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, svcErr),
 		maxAttempts:        parseIntDir(blk, "max_check_attempts", 3, svcErr),
 		checkTimeout:       parseDurationSecDir(blk, "check_timeout", 10*time.Second, svcErr),
+		checkFreshness:     getBool(blk, "check_freshness", false, svcErr),
+		freshnessThreshold: parseDurationSecDir(blk, "freshness_threshold", 0, svcErr),
 		activeEnabled:      getBool(blk, "active_checks_enabled", true, svcErr),
 		passiveEnabled:     getBool(blk, "passive_checks_enabled", true, svcErr),
 		isVolatile:         getBool(blk, "is_volatile", false, svcErr),
@@ -181,6 +190,9 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		blockContacts:      getList(blk, "contacts"),
 		blockContactGroups: mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
 		flapEnabled:        getBool(blk, "flap_detection_enabled", true, svcErr),
+		flapOptions:        getList(blk, "flap_detection_options"),
+		stalkingOptions:    getList(blk, "stalking_options"),
+		initialState:       strings.ToLower(getStr(blk, "initial_state")),
 		lowFlap:            parseFloatDir(blk, "low_flap_threshold", 5, svcErr),
 		highFlap:           parseFloatDir(blk, "high_flap_threshold", 20, svcErr),
 		hasEHFlag:          blk.Directives["event_handler_enabled"].Value != "",
@@ -255,6 +267,8 @@ func (b *objectBuilder) materializeServiceInstance(
 		RetryInterval:        tpl.retryInterval,
 		MaxCheckAttempts:     tpl.maxAttempts,
 		CheckTimeout:         tpl.checkTimeout,
+		CheckFreshness:       tpl.checkFreshness,
+		FreshnessThreshold:   tpl.freshnessThreshold,
 		ActiveChecksEnabled:  tpl.activeEnabled,
 		PassiveChecksEnabled: tpl.passiveEnabled,
 		IsVolatile:           tpl.isVolatile,
@@ -266,6 +280,9 @@ func (b *objectBuilder) materializeServiceInstance(
 		Contacts:             cloneStringSlice(contacts),
 		ContactGroups:        cloneStringSlice(contactGroups),
 		FlapDetectionEnabled: tpl.flapEnabled,
+		FlapDetectionOptions: cloneStringSlice(tpl.flapOptions),
+		StalkingOptions:      cloneStringSlice(tpl.stalkingOptions),
+		InitialState:         tpl.initialState,
 		LowFlapThreshold:     tpl.lowFlap,
 		HighFlapThreshold:    tpl.highFlap,
 		BusinessImpact:       domain.BusinessImpact(svcBI).Clamp(),
@@ -307,11 +324,57 @@ func (b *objectBuilder) materializeServiceInstance(
 	}
 }
 
-// hostTargetIndex pre-indexes hosts and host templates once in O(H * T + H log H)
-// so service/extinfo/dependency target expansion avoids O(B * H) full scans.
+// matchGlob matches value against pattern where '*' matches any sequence of
+// runes (including '/'), '?' matches any single rune, and all other characters
+// (including '[' and ']') are matched literally. Runs in O(len(pattern)*len(value))
+// worst-case time with zero allocations.
+func matchGlob(pattern, value string) bool {
+	pi, vi := 0, 0
+	starPi, starVi := -1, 0
+	pn, vn := len(pattern), len(value)
+
+	for vi < vn {
+		if pi < pn {
+			pr, pw := utf8.DecodeRuneInString(pattern[pi:])
+			if pr == '*' {
+				starPi = pi
+				starVi = vi
+				pi += pw
+				continue
+			}
+			vr, vw := utf8.DecodeRuneInString(value[vi:])
+			if pr == '?' || pr == vr {
+				pi += pw
+				vi += vw
+				continue
+			}
+		}
+		if starPi >= 0 {
+			pi = starPi + 1
+			_, vw := utf8.DecodeRuneInString(value[starVi:])
+			starVi += vw
+			vi = starVi
+			continue
+		}
+		return false
+	}
+	for pi < pn && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == pn
+}
+
+func hasGlobPattern(s string) bool {
+	return strings.ContainsAny(s, "*?")
+}
+
+// hostTargetIndex pre-indexes hosts, hostgroups, and host templates once in
+// O(H * T + H log H + G log G) so service/extinfo/dependency target expansion
+// avoids O(B * H) full scans on exact lookups.
 type hostTargetIndex struct {
 	cfg             *CompiledConfig
 	allHosts        []string
+	allHostGroups   []string
 	hostsByTemplate map[string][]string
 }
 
@@ -322,6 +385,12 @@ func newHostTargetIndex(cfg *CompiledConfig) *hostTargetIndex {
 	}
 	sort.Strings(allHosts)
 
+	allHostGroups := make([]string, 0, len(cfg.HostGrp))
+	for hg := range cfg.HostGrp {
+		allHostGroups = append(allHostGroups, hg)
+	}
+	sort.Strings(allHostGroups)
+
 	byTpl := make(map[string][]string, len(cfg.HostTemplates))
 	for _, h := range allHosts {
 		for tpl := range cfg.HostInheritedTemplates[h] {
@@ -331,6 +400,7 @@ func newHostTargetIndex(cfg *CompiledConfig) *hostTargetIndex {
 	return &hostTargetIndex{
 		cfg:             cfg,
 		allHosts:        allHosts,
+		allHostGroups:   allHostGroups,
 		hostsByTemplate: byTpl,
 	}
 }
@@ -348,60 +418,86 @@ func (idx *hostTargetIndex) expand(hostNames, hostGroups []string) []string {
 		if idx.cfg.HostTemplates[name] {
 			return idx.hostsByTemplate[name]
 		}
+		if hasGlobPattern(name) {
+			var matched []string
+			for _, h := range idx.allHosts {
+				if matchGlob(name, h) {
+					matched = append(matched, h)
+				}
+			}
+			return matched
+		}
 		return nil
 	}
 
 	included := make(map[string]struct{})
 	var excluded map[string]struct{}
-	addExcl := func(h string) {
-		if excluded == nil {
-			excluded = make(map[string]struct{})
+	addHost := func(h string, neg bool) {
+		if neg {
+			if excluded == nil {
+				excluded = make(map[string]struct{})
+			}
+			excluded[h] = struct{}{}
+			return
 		}
-		excluded[h] = struct{}{}
+		included[h] = struct{}{}
+	}
+	addGroupMembers := func(members []string, neg bool) {
+		for _, m := range members {
+			addHost(m, neg)
+		}
 	}
 
 	for _, hg := range hostGroups {
 		neg := strings.HasPrefix(hg, "!")
-		name := strings.TrimPrefix(hg, "!")
-		if group, ok := idx.cfg.HostGrp[name]; ok {
-			for _, m := range group.Members {
-				if neg {
-					addExcl(m)
-				} else {
-					included[m] = struct{}{}
+		pat := strings.TrimPrefix(hg, "!")
+		if pat == "*" {
+			for _, gName := range idx.allHostGroups {
+				if group, ok := idx.cfg.HostGrp[gName]; ok {
+					addGroupMembers(group.Members, neg)
+				}
+			}
+			continue
+		}
+		if group, ok := idx.cfg.HostGrp[pat]; ok {
+			addGroupMembers(group.Members, neg)
+			continue
+		}
+		if hasGlobPattern(pat) {
+			for _, gName := range idx.allHostGroups {
+				if matchGlob(pat, gName) {
+					if group, ok := idx.cfg.HostGrp[gName]; ok {
+						addGroupMembers(group.Members, neg)
+					}
 				}
 			}
 		}
 	}
 	for _, hn := range hostNames {
 		neg := strings.HasPrefix(hn, "!")
-		name := strings.TrimPrefix(hn, "!")
-		if name == "*" {
+		pat := strings.TrimPrefix(hn, "!")
+		if pat == "*" {
 			for _, h := range idx.allHosts {
-				if neg {
-					addExcl(h)
-				} else {
-					included[h] = struct{}{}
-				}
+				addHost(h, neg)
 			}
 			continue
 		}
-		if _, ok := idx.cfg.Hosts[name]; ok {
-			if neg {
-				addExcl(name)
-			} else {
-				included[name] = struct{}{}
-			}
+		if _, ok := idx.cfg.Hosts[pat]; ok {
+			addHost(pat, neg)
 			continue
 		}
 		// Shinken Pack compatibility: host_name may reference a host template name,
 		// resolved in O(|matched|) via the inverted hostsByTemplate index.
-		if idx.cfg.HostTemplates[name] {
-			for _, h := range idx.hostsByTemplate[name] {
-				if neg {
-					addExcl(h)
-				} else {
-					included[h] = struct{}{}
+		if idx.cfg.HostTemplates[pat] {
+			for _, h := range idx.hostsByTemplate[pat] {
+				addHost(h, neg)
+			}
+			continue
+		}
+		if hasGlobPattern(pat) {
+			for _, h := range idx.allHosts {
+				if matchGlob(pat, h) {
+					addHost(h, neg)
 				}
 			}
 		}

@@ -22,6 +22,8 @@ const (
 
 	defaultPageLimit = 1000
 	maxPageLimit     = 5000
+	maxHistoryLimit  = 500
+	maxRevisionsLim  = 200
 )
 
 // ProblemDetails implements RFC 7807 Problem Details for HTTP APIs.
@@ -204,11 +206,15 @@ func parsePaginationParams(r *http.Request, defaultLim int) (limit, offset int, 
 }
 
 func writePrePaginatedJSON[T any](w http.ResponseWriter, r *http.Request, page []T, total, limit, offset int) {
+	writePrePaginatedJSONOpt(w, r, page, total, limit, offset, true)
+}
+
+func writePrePaginatedJSONOpt[T any](w http.ResponseWriter, r *http.Request, page []T, total, limit, offset int, emitCursor bool) {
 	if page == nil {
 		page = []T{}
 	}
 	var nextCursor string
-	if offset+len(page) < total {
+	if emitCursor && offset+len(page) < total {
 		nextCursor = encodeCursor(offset + len(page))
 	}
 	w.Header().Set("X-Total-Count", strconv.Itoa(total))
@@ -267,8 +273,15 @@ func isInvalidCursorErr(err error) bool {
 }
 
 func parseLimitParam(r *http.Request, defaultLim int) (int, error) {
+	return parseLimitParamMax(r, defaultLim, maxPageLimit)
+}
+
+func parseLimitParamMax(r *http.Request, defaultLim, maxLim int) (int, error) {
 	if defaultLim <= 0 {
 		defaultLim = defaultPageLimit
+	}
+	if maxLim <= 0 {
+		maxLim = maxPageLimit
 	}
 	rawLim := strings.TrimSpace(r.URL.Query().Get("limit"))
 	if rawLim == "" {
@@ -278,8 +291,8 @@ func parseLimitParam(r *http.Request, defaultLim int) (int, error) {
 	if err != nil || parsed <= 0 {
 		return 0, errors.New("limit must be a positive integer")
 	}
-	if parsed > maxPageLimit {
-		parsed = maxPageLimit
+	if parsed > maxLim {
+		parsed = maxLim
 	}
 	return parsed, nil
 }

@@ -62,7 +62,7 @@ func DefaultPorts() []int {
 // DefaultPolicy returns the strict SSRF-safe network policy used by discovery scans by default.
 // It blocks loopback (127.0.0.0/8, ::1), link-local/IMDS (169.254.0.0/16, fe80::/10),
 // RFC1918/ULA (fc00::/7), multicast, and unspecified addresses unless explicitly allowlisted
-// via ScannerOptions.Policy or ScanRequest.AllowedCIDRs, and disables HTTP redirects.
+// via ScannerOptions.Policy, and disables HTTP redirects.
 func DefaultPolicy() netguard.Policy {
 	p := netguard.DefaultStrictPolicy()
 	p.MaxRedirects = 0
@@ -171,6 +171,7 @@ type ScanRequest struct {
 	AllowedCIDRs []string               `json:"allowed_cidrs,omitempty"`
 	Rules        []domain.DiscoveryRule `json:"rules,omitempty"`
 	TriggeredBy  string                 `json:"triggered_by,omitempty"`
+	OmitDefaults bool                   `json:"omit_defaults,omitempty"` // Omit 24x7, generic-host, and generic-service when merging into existing configs.
 }
 
 // ExpandTargets parses comma/whitespace-separated IPs, hostnames, and CIDR blocks,
@@ -214,9 +215,7 @@ func ExpandTargets(raw string) ([]string, error) {
 			total := 1 << hostBits
 			if prefix.Addr().Is4() && hostBits >= 2 {
 				// Skip network (.0) and broadcast (.255) for IPv4 /30../24.
-				if len(out)+(total-2) > MaxTargets {
-					return nil, fmt.Errorf("target count exceeds maximum of %d", MaxTargets)
-				}
+				// Deduplicate in addTarget before enforcing MaxTargets.
 				cur := prefix.Addr().Next()
 				for i := 1; i < total-1; i++ {
 					if err := addTarget(cur.String()); err != nil {
@@ -225,9 +224,6 @@ func ExpandTargets(raw string) ([]string, error) {
 					cur = cur.Next()
 				}
 			} else {
-				if len(out)+total > MaxTargets {
-					return nil, fmt.Errorf("target count exceeds maximum of %d", MaxTargets)
-				}
 				cur := prefix.Addr()
 				for i := 0; i < total; i++ {
 					if err := addTarget(cur.String()); err != nil {
@@ -491,14 +487,135 @@ enqueue:
 		CompletedAt:  completed,
 		HostsFound:   len(results),
 		Results:      results,
-		GeneratedCfg: renderNagiosCfg(req.Targets, discovered),
+		GeneratedCfg: renderNagiosCfg(req.Targets, discovered, req.OmitDefaults),
 	}, nil
 }
 
-var mandatoryIMDSCIDRs = []netip.Prefix{
-	netip.MustParsePrefix("169.254.169.254/32"),
-	netip.MustParsePrefix("fd00:ec2::254/128"),
-	netip.MustParsePrefix("100.100.100.200/32"),
+var (
+	mandatoryIMDSCIDRs = []netip.Prefix{
+		netip.MustParsePrefix("169.254.169.254/32"),
+		netip.MustParsePrefix("fd00:ec2::254/128"),
+		netip.MustParsePrefix("100.100.100.200/32"),
+	}
+	alwaysBlockedPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("ff00::/8"),
+	}
+	loopbackPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+	}
+	privatePrefixes = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("fc00::/7"),
+	}
+	linkLocalPrefixes = []netip.Prefix{
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("fe80::/10"),
+	}
+)
+
+func normalizePrefix(pfx netip.Prefix) netip.Prefix {
+	addr := pfx.Addr().WithZone("")
+	if addr.Is4In6() {
+		bits := pfx.Bits() - 96
+		if bits < 0 {
+			bits = 0
+		}
+		return netip.PrefixFrom(addr.Unmap(), bits).Masked()
+	}
+	return netip.PrefixFrom(addr, pfx.Bits()).Masked()
+}
+
+func prefixLastAddr(pfx netip.Prefix) netip.Addr {
+	pfx = pfx.Masked()
+	addr := pfx.Addr()
+	if addr.Is4() {
+		b := addr.As4()
+		hostBits := 32 - pfx.Bits()
+		for i := 3; i >= 0 && hostBits > 0; i-- {
+			if hostBits >= 8 {
+				b[i] = 0xff
+				hostBits -= 8
+			} else {
+				b[i] |= byte((1 << hostBits) - 1)
+				hostBits = 0
+			}
+		}
+		return netip.AddrFrom4(b)
+	}
+	b := addr.As16()
+	hostBits := 128 - pfx.Bits()
+	for i := 15; i >= 0 && hostBits > 0; i-- {
+		if hostBits >= 8 {
+			b[i] = 0xff
+			hostBits -= 8
+		} else {
+			b[i] |= byte((1 << hostBits) - 1)
+			hostBits = 0
+		}
+	}
+	return netip.AddrFrom16(b)
+}
+
+func prefixContainsPrefix(outer, inner netip.Prefix) bool {
+	outer = normalizePrefix(outer)
+	inner = normalizePrefix(inner)
+	if outer.Addr().Is4() != inner.Addr().Is4() {
+		return false
+	}
+	return outer.Bits() <= inner.Bits() && outer.Contains(inner.Addr())
+}
+
+func prefixPermittedByPolicy(base netguard.Policy, reqPfx netip.Prefix) bool {
+	reqPfx = normalizePrefix(reqPfx)
+	for _, imds := range mandatoryIMDSCIDRs {
+		if reqPfx.Overlaps(normalizePrefix(imds)) {
+			return false
+		}
+	}
+	for _, deny := range base.DeniedCIDRs {
+		if reqPfx.Overlaps(normalizePrefix(deny)) {
+			return false
+		}
+	}
+	for _, ab := range alwaysBlockedPrefixes {
+		if reqPfx.Overlaps(ab) {
+			return false
+		}
+	}
+	for _, allowed := range base.AllowedCIDRs {
+		if prefixContainsPrefix(allowed, reqPfx) {
+			return true
+		}
+	}
+	if !base.AllowLoopback {
+		for _, lb := range loopbackPrefixes {
+			if reqPfx.Overlaps(lb) {
+				return false
+			}
+		}
+	}
+	if !base.AllowPrivate {
+		for _, priv := range privatePrefixes {
+			if reqPfx.Overlaps(priv) {
+				return false
+			}
+		}
+	}
+	if !base.AllowLinkLocal {
+		for _, ll := range linkLocalPrefixes {
+			if reqPfx.Overlaps(ll) {
+				return false
+			}
+		}
+	}
+	return base.ValidateIP(reqPfx.Addr()) == nil && base.ValidateIP(prefixLastAddr(reqPfx)) == nil
 }
 
 func (s *Scanner) effectivePolicy(req ScanRequest) (netguard.Policy, error) {
@@ -515,7 +632,19 @@ func (s *Scanner) effectivePolicy(req ScanRequest) (netguard.Policy, error) {
 		if err != nil {
 			return p, fmt.Errorf("invalid allowed_cidrs: %w", err)
 		}
-		p.AllowedCIDRs = append(p.AllowedCIDRs, parsed...)
+		narrowed := make([]netip.Prefix, 0, len(parsed))
+		for _, pfx := range parsed {
+			norm := normalizePrefix(pfx)
+			if !prefixPermittedByPolicy(s.policy, norm) {
+				return p, fmt.Errorf("allowed_cidr %q exceeds scanner policy: %w", norm, netguard.ErrBlockedAddress)
+			}
+			narrowed = append(narrowed, norm)
+		}
+		// Narrow strictly: never allow ScanRequest.AllowedCIDRs to widen s.policy.
+		p.AllowLoopback = false
+		p.AllowPrivate = false
+		p.AllowLinkLocal = false
+		p.AllowedCIDRs = narrowed
 	}
 	return p, nil
 }
@@ -589,7 +718,7 @@ func fetchHTTPMetadata(ctx context.Context, client *http.Client, policy netguard
 		_ = resp.Body.Close()
 	}()
 
-	server = sanitizeCfgValue(textenc.SanitizeUTF8(resp.Header.Get("Server")), 120)
+	server = cleanDisplayText(textenc.SanitizeUTF8(resp.Header.Get("Server")), 120)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
 	if err != nil && len(body) == 0 {
 		return "", server, true
@@ -597,7 +726,7 @@ func fetchHTTPMetadata(ctx context.Context, client *http.Client, policy netguard
 	decodedBody := textenc.DecodeHTTPBody(body, resp.Header.Get("Content-Type"))
 	if m := titleTagRe.FindStringSubmatch(decodedBody); len(m) == 2 {
 		rawTitle := html.UnescapeString(m[1])
-		title = sanitizeCfgValue(rawTitle, 120)
+		title = cleanDisplayText(rawTitle, 120)
 	}
 	return title, server, true
 }
@@ -662,21 +791,21 @@ func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.D
 			res.HostTemplate = rule.HostTemplate
 		}
 		for _, g := range rule.AddHostGroups {
-			g = sanitizeCfgValue(g, 80)
+			g = cleanDisplayText(g, 80)
 			if g != "" && !seenGroups[g] {
 				seenGroups[g] = true
 				res.SuggestedGroups = append(res.SuggestedGroups, g)
 			}
 		}
 		for _, svc := range rule.AddServices {
-			svc = sanitizeCfgValue(svc, 80)
+			svc = cleanDisplayText(svc, 80)
 			if svc != "" && !seenSvcs[svc] {
 				seenSvcs[svc] = true
 				res.SuggestedService = append(res.SuggestedService, svc)
 			}
 		}
 		if rule.Realm != "" && realm == "" {
-			realm = sanitizeCfgValue(rule.Realm, 80)
+			realm = cleanDisplayText(rule.Realm, 80)
 		}
 	}
 
@@ -712,7 +841,7 @@ func defaultServiceName(port int) string {
 	}
 }
 
-func renderNagiosCfg(targets string, hosts []discoveredHost) string {
+func renderNagiosCfg(targets string, hosts []discoveredHost, omitDefaults bool) string {
 	var sb strings.Builder
 	sb.WriteString("# Generated by Shinken-Go Network Discovery\n")
 	fmt.Fprintf(&sb, "# Targets: %s\n", sanitizeCfgValue(targets, 200))
@@ -728,6 +857,7 @@ func renderNagiosCfg(targets string, hosts []discoveredHost) string {
 	groupSet := make(map[string]bool)
 	hostTplSet := make(map[string]bool)
 	cmdSet := make(map[string]bool)
+	usedHostNames := make(map[string]bool, len(hosts))
 	hasServices := false
 
 	type preparedService struct {
@@ -754,19 +884,41 @@ func renderNagiosCfg(targets string, hosts []discoveredHost) string {
 		}
 		hostTplSet[tpl] = true
 
+		ipSuffix := strings.NewReplacer(".", "-", ":", "-").Replace(h.Address)
 		hostName := sanitizeHostName(h.Hostname)
 		if hostName == "" {
-			hostName = "host-" + strings.NewReplacer(".", "-", ":", "-").Replace(h.Address)
+			hostName = "host-" + ipSuffix
 		}
+		if usedHostNames[hostName] {
+			candidate := hostName + "-" + ipSuffix
+			if !usedHostNames[candidate] {
+				hostName = candidate
+			} else {
+				for n := 2; ; n++ {
+					cand := fmt.Sprintf("%s-%d", candidate, n)
+					if !usedHostNames[cand] {
+						hostName = cand
+						break
+					}
+				}
+			}
+		}
+		usedHostNames[hostName] = true
 		alias := sanitizeCfgValue(h.HTTPTitle, 120)
 		if alias == "" {
 			alias = fmt.Sprintf("Discovered host %s", h.Address)
 		}
+		groups := make([]string, 0, len(h.SuggestedGroups))
 		for _, g := range h.SuggestedGroups {
-			groupSet[g] = true
+			sg := sanitizeCfgValue(g, 80)
+			if sg != "" {
+				groupSet[sg] = true
+				groups = append(groups, sg)
+			}
 		}
-		if item.realm != "" && !strings.EqualFold(item.realm, "All") {
-			realmSet[item.realm] = true
+		realm := sanitizeCfgValue(item.realm, 80)
+		if realm != "" && !strings.EqualFold(realm, "All") {
+			realmSet[realm] = true
 		}
 
 		hostCmd := "check_host_alive!80"
@@ -796,24 +948,26 @@ func renderNagiosCfg(targets string, hosts []discoveredHost) string {
 			hostName: hostName,
 			alias:    alias,
 			address:  h.Address,
-			groups:   h.SuggestedGroups,
-			realm:    item.realm,
+			groups:   groups,
+			realm:    realm,
 			hostCmd:  hostCmd,
 			services: svcs,
 		})
 	}
 
-	sb.WriteString("define timeperiod {\n")
-	sb.WriteString("    timeperiod_name 24x7\n")
-	sb.WriteString("    alias           24 Hours A Day, 7 Days A Week\n")
-	sb.WriteString("    sunday          00:00-24:00\n")
-	sb.WriteString("    monday          00:00-24:00\n")
-	sb.WriteString("    tuesday         00:00-24:00\n")
-	sb.WriteString("    wednesday       00:00-24:00\n")
-	sb.WriteString("    thursday        00:00-24:00\n")
-	sb.WriteString("    friday          00:00-24:00\n")
-	sb.WriteString("    saturday        00:00-24:00\n")
-	sb.WriteString("}\n\n")
+	if !omitDefaults {
+		sb.WriteString("define timeperiod {\n")
+		sb.WriteString("    timeperiod_name 24x7\n")
+		sb.WriteString("    alias           24 Hours A Day, 7 Days A Week\n")
+		sb.WriteString("    sunday          00:00-24:00\n")
+		sb.WriteString("    monday          00:00-24:00\n")
+		sb.WriteString("    tuesday         00:00-24:00\n")
+		sb.WriteString("    wednesday       00:00-24:00\n")
+		sb.WriteString("    thursday        00:00-24:00\n")
+		sb.WriteString("    friday          00:00-24:00\n")
+		sb.WriteString("    saturday        00:00-24:00\n")
+		sb.WriteString("}\n\n")
+	}
 
 	for _, r := range sortedKeys(realmSet) {
 		sb.WriteString("define realm {\n")
@@ -836,6 +990,9 @@ func renderNagiosCfg(targets string, hosts []discoveredHost) string {
 	}
 
 	for _, tpl := range sortedKeys(hostTplSet) {
+		if omitDefaults && tpl == "generic-host" {
+			continue
+		}
 		sb.WriteString("define host {\n")
 		fmt.Fprintf(&sb, "    name               %s\n", tpl)
 		sb.WriteString("    register           0\n")
@@ -845,7 +1002,7 @@ func renderNagiosCfg(targets string, hosts []discoveredHost) string {
 		sb.WriteString("}\n\n")
 	}
 
-	if hasServices {
+	if hasServices && !omitDefaults {
 		sb.WriteString("define service {\n")
 		sb.WriteString("    name               generic-service\n")
 		sb.WriteString("    register           0\n")
@@ -946,13 +1103,20 @@ func sanitizeHostName(s string) string {
 	return b.String()
 }
 
-func sanitizeCfgValue(s string, maxLen int) string {
+func cleanDisplayText(s string, maxLen int) string {
 	s = whitespaceRe.ReplaceAllString(strings.TrimSpace(s), " ")
-	// Strip characters that carry syntactic meaning in Nagios .cfg files.
-	replacer := strings.NewReplacer(";", "", "#", "", "{", "", "}", "", "\r", "", "\n", "")
+	// Strip characters that carry syntactic meaning in Nagios .cfg files
+	// (comments, blocks, newlines, and backslash line continuations).
+	replacer := strings.NewReplacer(";", "", "#", "", "{", "", "}", "", "\r", "", "\n", "", `\`, "")
 	s = strings.TrimSpace(replacer.Replace(s))
 	if maxLen > 0 && len(s) > maxLen {
 		s = strings.TrimSpace(s[:maxLen])
 	}
 	return s
+}
+
+func sanitizeCfgValue(s string, maxLen int) string {
+	cleaned := cleanDisplayText(s, maxLen)
+	// Escape '$' as '$$' after truncation so a pair is never split across maxLen.
+	return strings.ReplaceAll(cleaned, "$", "$$")
 }

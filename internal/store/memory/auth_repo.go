@@ -186,12 +186,49 @@ func (s *Store) CreateOIDCUser(_ context.Context, u store.User, issuer, subject 
 	return &cp, nil
 }
 
+const (
+	maxOIDCStates = 10000
+	maxSSETickets = 10000
+)
+
+func evictBoundedMap[V any](m map[string]V, maxSize int, now time.Time, expiresAt func(V) time.Time) {
+	if len(m) < maxSize {
+		return
+	}
+	for k, v := range m {
+		if !expiresAt(v).After(now) {
+			delete(m, k)
+		}
+	}
+	if len(m) < maxSize {
+		return
+	}
+	evictCount := max(maxSize/10, 1)
+	type keyExp struct {
+		key string
+		exp time.Time
+	}
+	items := make([]keyExp, 0, len(m))
+	for k, v := range m {
+		items = append(items, keyExp{key: k, exp: expiresAt(v)})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].exp.Before(items[j].exp) })
+	for i := range min(evictCount, len(items)) {
+		delete(m, items[i].key)
+	}
+}
+
 func (s *Store) SaveOIDCState(_ context.Context, state string, data store.OIDCState) error {
 	if strings.TrimSpace(state) == "" {
 		return store.ErrValidation
 	}
+	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.oidcStates[state]; !exists {
+		evictBoundedMap(s.oidcStates, maxOIDCStates, now, func(v store.OIDCState) time.Time { return v.ExpiresAt })
+	}
+	data.ExpiresAt = data.ExpiresAt.UTC()
 	s.oidcStates[state] = data
 	return nil
 }
@@ -217,8 +254,16 @@ func (s *Store) SaveSSETicket(_ context.Context, ticketHash string, t store.SSET
 	if strings.TrimSpace(ticketHash) == "" || strings.TrimSpace(t.Username) == "" {
 		return store.ErrValidation
 	}
+	now := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.sseTickets[ticketHash]; !exists {
+		evictBoundedMap(s.sseTickets, maxSSETickets, now, func(v store.SSETicket) time.Time { return v.ExpiresAt })
+	}
+	t.ExpiresAt = t.ExpiresAt.UTC()
+	if !t.SessionExp.IsZero() {
+		t.SessionExp = t.SessionExp.UTC()
+	}
 	s.sseTickets[ticketHash] = t
 	return nil
 }

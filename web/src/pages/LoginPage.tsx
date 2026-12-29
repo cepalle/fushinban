@@ -2,30 +2,38 @@
 
 import type React from 'react';
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { GitBranch, KeyRound, Lock } from 'lucide-react';
 import { api, setSession } from '../api/client';
 import type { AuthUser, OIDCConfigResponse } from '../api/types';
+import { isSafeRedirectUrl, sanitizeRedirectFrom } from '../utils/safeRedirect';
 
-function isSafeRedirectUrl(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
-  try {
-    const parsed = new URL(trimmed);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch {
-    return false;
-  }
+function getOidcErrorFromSearch(search: string): string {
+  const params = new URLSearchParams(search);
+  const desc = params.get('error_description')?.trim();
+  const err = params.get('error')?.trim() || params.get('oidc_error')?.trim();
+  if (desc && err) return `SSO sign-in failed (${err}): ${desc}`;
+  if (desc) return `SSO sign-in failed: ${desc}`;
+  if (err) return `SSO sign-in failed: ${err}`;
+  return '';
 }
 
 export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onLogin }) => {
   const navigate = useNavigate();
+  const location = useLocation();
+  const returnTo = sanitizeRedirectFrom(location.state);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState(() => getOidcErrorFromSearch(location.search));
   const [busy, setBusy] = useState(false);
   const [oidcConfig, setOidcConfig] = useState<OIDCConfigResponse | null>(null);
+
+  useEffect(() => {
+    const oidcErr = getOidcErrorFromSearch(location.search);
+    if (oidcErr) {
+      setError(oidcErr);
+    }
+  }, [location.search]);
 
   useEffect(() => {
     let cancelled = false;
@@ -52,9 +60,9 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
     try {
       const res = await api.login(username.trim(), password);
       // Session is held in HttpOnly cookie; keep only non-secret user profile + expires_at in memory.
-      setSession(res.user, res.expires_at);
+      setSession(res.user, res.expires_at ?? undefined);
       onLogin(res.user);
-      navigate('/', { replace: true });
+      navigate(returnTo, { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed');
     } finally {

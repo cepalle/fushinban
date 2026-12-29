@@ -3,6 +3,7 @@
 package rpc
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -18,8 +19,10 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -31,6 +34,10 @@ const (
 	TraceparentHeader = "traceparent"
 
 	maxTraceHeaderLen = 128
+
+	// gzipResponseMinBytes is the threshold above which WriteJSONForRequest
+	// compresses responses when the client sends Accept-Encoding: gzip.
+	gzipResponseMinBytes = 4096
 
 	// SmallMaxRPCBodyBytes caps standard RPC JSON request bodies (4 MiB).
 	SmallMaxRPCBodyBytes int64 = 4 << 20
@@ -45,9 +52,10 @@ const (
 type rpcCtxKey string
 
 const (
-	rpcVerifiedRoleKey rpcCtxKey = "shinken_rpc_verified_role"
-	rpcRequestIDKey    rpcCtxKey = "shinken_rpc_request_id"
-	rpcTraceparentKey  rpcCtxKey = "shinken_rpc_traceparent"
+	rpcVerifiedRoleKey           rpcCtxKey = "shinken_rpc_verified_role"
+	rpcRequestIDKey              rpcCtxKey = "shinken_rpc_request_id"
+	rpcTraceparentKey            rpcCtxKey = "shinken_rpc_traceparent"
+	rpcProtocolVersionCheckedKey rpcCtxKey = "shinken_rpc_proto_checked"
 )
 
 var knownDaemonRoles = []string{
@@ -118,10 +126,105 @@ func generateRequestID() string {
 	return hex.EncodeToString(buf[:])
 }
 
-// RequestIDMiddleware extracts or generates X-Request-ID, echoes it on the
-// response, and propagates both X-Request-ID and traceparent in request context.
-func RequestIDMiddleware(next http.Handler) http.Handler {
+type verifiedRole struct {
+	name      string
+	exactOnly bool
+}
+
+type emptyFlateReader struct{}
+
+func (emptyFlateReader) Read([]byte) (int, error) { return 0, io.EOF }
+func (emptyFlateReader) ReadByte() (byte, error)  { return 0, io.EOF }
+
+var (
+	gzipWriterPool = sync.Pool{
+		New: func() any {
+			return gzip.NewWriter(io.Discard)
+		},
+	}
+	gzipReaderPool sync.Pool
+)
+
+func acquireGzipWriter(w io.Writer) *gzip.Writer {
+	gw := gzipWriterPool.Get().(*gzip.Writer)
+	gw.Reset(w)
+	return gw
+}
+
+func releaseGzipWriter(gw *gzip.Writer) {
+	if gw == nil {
+		return
+	}
+	gw.Reset(io.Discard)
+	gzipWriterPool.Put(gw)
+}
+
+func acquireGzipReader(r io.Reader) (*gzip.Reader, error) {
+	if pooled := gzipReaderPool.Get(); pooled != nil {
+		gr := pooled.(*gzip.Reader)
+		if err := gr.Reset(r); err != nil {
+			// Do not recycle gr on error so it cannot retain a reference to r.
+			return nil, err
+		}
+		return gr, nil
+	}
+	return gzip.NewReader(r)
+}
+
+func releaseGzipReader(gr *gzip.Reader) {
+	if gr == nil {
+		return
+	}
+	_ = gr.Close()
+	_ = gr.Reset(emptyFlateReader{}) //nolint:errcheck // best-effort reader reset before pool return; emptyFlateReader returns EOF
+	gzipReaderPool.Put(gr)
+}
+
+// isSupportedProtocolVersion reports whether raw is empty or matches the
+// supported RPC major version (currently ProtocolVersion == "1").
+func isSupportedProtocolVersion(raw string) bool {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return true
+	}
+	major, minor, hasDot := strings.Cut(v, ".")
+	if hasDot {
+		if minor == "" {
+			return false
+		}
+		for i := 0; i < len(minor); i++ {
+			if minor[i] < '0' || minor[i] > '9' {
+				return false
+			}
+		}
+	}
+	return major == ProtocolVersion
+}
+
+// ProtocolVersionMiddleware rejects requests carrying an unsupported
+// X-Shinken-RPC-Version major version with HTTP 400. Empty headers are accepted.
+// A context flag prevents redundant validation when chained behind RequestIDMiddleware.
+func ProtocolVersionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if checked, _ := r.Context().Value(rpcProtocolVersionCheckedKey).(bool); checked {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !isSupportedProtocolVersion(r.Header.Get(ProtocolVersionHeader)) {
+			WriteJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("unsupported %s header value %q (supported major version: %s)", ProtocolVersionHeader, strings.TrimSpace(r.Header.Get(ProtocolVersionHeader)), ProtocolVersion),
+			})
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), rpcProtocolVersionCheckedKey, true)))
+	})
+}
+
+// RequestIDMiddleware validates X-Shinken-RPC-Version, extracts or generates
+// X-Request-ID, echoes it on the response, and propagates both X-Request-ID
+// and traceparent in request context.
+func RequestIDMiddleware(next http.Handler) http.Handler {
+	return ProtocolVersionMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := sanitizeTraceHeader(r.Header.Get(RequestIDHeader), maxTraceHeaderLen)
 		if reqID == "" {
 			reqID = generateRequestID()
@@ -133,7 +236,7 @@ func RequestIDMiddleware(next http.Handler) http.Handler {
 			ctx = WithTraceparent(ctx, tp)
 		}
 		next.ServeHTTP(w, r.WithContext(ctx))
-	})
+	}))
 }
 
 // AuthOptions configures fail-closed RPC authentication and role ACLs.
@@ -217,8 +320,8 @@ func AuthMiddleware(token string, next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hasVerifiedMTLS(r) {
-			if certRole := extractCertRole(verifiedLeafCert(r)); certRole != "" {
-				r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, certRole))
+			if certRole, exactOnly := extractCertRoleInfo(verifiedLeafCert(r)); certRole != "" {
+				r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, verifiedRole{name: certRole, exactOnly: exactOnly}))
 			}
 			next.ServeHTTP(w, r)
 			return
@@ -231,6 +334,47 @@ func AuthMiddleware(token string, next http.Handler) http.Handler {
 			"error": "rpc authentication token required for non-loopback requests",
 		})
 	})
+}
+
+// DaemonAuthMiddleware unifies daemon RPC authentication, protocol version
+// checking, and fail-closed role ACL enforcement.
+//
+// When no authentication mode is configured (empty token, no role tokens,
+// RequireMTLS false, AllowInsecure false, and AllowLoopback false), it defaults
+// to AllowLoopback (plus AllowInsecure when SHINKEN_ALLOW_INSECURE_RPC is truthy).
+// Whenever authentication is active (shared token, role tokens, mTLS, or
+// opts.AllowedRoles) and allowedRoles is non-empty, role ACLs fail closed even
+// when X-Shinken-Role is omitted.
+func DaemonAuthMiddleware(token string, opts AuthOptions, allowedRoles ...string) func(http.Handler) http.Handler {
+	effOpts := opts
+	effOpts.AllowedRoles = slices.Clone(opts.AllowedRoles)
+	if token == "" && len(effOpts.RoleTokens) == 0 && !effOpts.RequireMTLS && !effOpts.AllowInsecure && !effOpts.AllowLoopback {
+		effOpts.AllowLoopback = true
+		if envAllowInsecureRPC() {
+			effOpts.AllowInsecure = true
+		}
+	}
+
+	roles := slices.Clone(allowedRoles)
+	enforceRoles := len(roles) > 0 && (token != "" || len(effOpts.RoleTokens) > 0 || effOpts.RequireMTLS || len(effOpts.AllowedRoles) > 0)
+	if enforceRoles {
+		effOpts.AllowedRoles = roles
+	}
+
+	return func(next http.Handler) http.Handler {
+		inner := next
+		if len(roles) > 0 && !enforceRoles {
+			roleGuard := RoleAuthMiddleware(roles...)(next)
+			inner = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.TrimSpace(r.Header.Get(RoleHeader)) != "" || hasVerifiedMTLS(r) {
+					roleGuard.ServeHTTP(w, r)
+					return
+				}
+				next.ServeHTTP(w, r)
+			})
+		}
+		return ProtocolVersionMiddleware(AuthMiddlewareWithOptions(token, effOpts, inner))
+	}
 }
 
 // RequireAuth enforces strict fail-closed authentication on every request
@@ -290,8 +434,9 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 		}
 
 		certRole := ""
+		certExact := false
 		if mtlsVerified {
-			certRole = extractCertRole(verifiedLeafCert(r))
+			certRole, certExact = extractCertRoleInfo(verifiedLeafCert(r))
 		}
 
 		// When neither shared token nor per-role tokens are configured, accept
@@ -300,7 +445,7 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 		if len(wantShared) == 0 && len(roleTokens) == 0 {
 			if mtlsVerified {
 				if certRole != "" {
-					r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, certRole))
+					r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, verifiedRole{name: certRole, exactOnly: certExact}))
 				}
 				handler.ServeHTTP(w, r)
 				return
@@ -317,7 +462,7 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 		if len(got) == 0 {
 			if opts.RequireMTLS && mtlsVerified {
 				if certRole != "" {
-					r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, certRole))
+					r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, verifiedRole{name: certRole, exactOnly: certExact}))
 				}
 				handler.ServeHTTP(w, r)
 				return
@@ -346,9 +491,9 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 
 		// Verified mTLS cert role always takes precedence over per-role token role.
 		if certRole != "" {
-			r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, certRole))
+			r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, verifiedRole{name: certRole, exactOnly: certExact}))
 		} else if matchedRole != "" {
-			r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, matchedRole))
+			r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, verifiedRole{name: matchedRole, exactOnly: true}))
 		}
 		handler.ServeHTTP(w, r)
 	})
@@ -386,14 +531,20 @@ func RoleAuthMiddleware(allowedRoles ...string) func(http.Handler) http.Handler 
 func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
 	// 1. Verified mTLS client certificate role takes strict precedence.
 	if leaf := verifiedLeafCert(r); leaf != nil {
-		if certRole := extractCertRole(leaf); certRole != "" {
+		if certRole, exactOnly := extractCertRoleInfo(leaf); certRole != "" {
+			if exactOnly {
+				return allowed[strings.ToLower(strings.TrimSpace(certRole))]
+			}
 			return matchesAllowedRole(certRole, allowed)
 		}
 	}
 
 	// 2. Verified role bound in context (from cert or per-role token).
-	if verifiedRole, ok := r.Context().Value(rpcVerifiedRoleKey).(string); ok && verifiedRole != "" {
-		return matchesAllowedRole(verifiedRole, allowed)
+	if vr, ok := r.Context().Value(rpcVerifiedRoleKey).(verifiedRole); ok && vr.name != "" {
+		if vr.exactOnly {
+			return allowed[strings.ToLower(strings.TrimSpace(vr.name))]
+		}
+		return matchesAllowedRole(vr.name, allowed)
 	}
 
 	// 3. Explicit X-Shinken-Role header (role-less mTLS cert or shared-token without mTLS).
@@ -404,32 +555,32 @@ func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
 	return false
 }
 
-// extractCertRole extracts a daemon role from a verified client leaf certificate.
-// Precedence: SAN URI (spiffe://.../role/<r> or role:<r>), Subject OU, Subject CN,
-// then SAN DNSNames.
-func extractCertRole(leaf *x509.Certificate) string {
+// extractCertRoleInfo returns the extracted role and whether it must be matched
+// strictly (true for URI /role/<r> and role:<r> identities, false for bare CN/OU/DNS
+// hostnames that permit "-"/"." instance suffixes).
+func extractCertRoleInfo(leaf *x509.Certificate) (string, bool) {
 	if leaf == nil {
-		return ""
+		return "", false
 	}
 	for _, u := range leaf.URIs {
 		if role := extractRoleFromURI(u); role != "" {
-			return role
+			return role, true
 		}
 	}
 	for _, ou := range leaf.Subject.OrganizationalUnit {
-		if role := extractRoleFromName(ou); role != "" {
-			return role
+		if role, exactOnly := extractRoleFromName(ou); role != "" {
+			return role, exactOnly
 		}
 	}
-	if role := extractRoleFromName(leaf.Subject.CommonName); role != "" {
-		return role
+	if role, exactOnly := extractRoleFromName(leaf.Subject.CommonName); role != "" {
+		return role, exactOnly
 	}
 	for _, dns := range leaf.DNSNames {
-		if role := extractRoleFromName(dns); role != "" {
-			return role
+		if role, exactOnly := extractRoleFromName(dns); role != "" {
+			return role, exactOnly
 		}
 	}
-	return ""
+	return "", false
 }
 
 func extractRoleFromURI(u *url.URL) string {
@@ -454,21 +605,21 @@ func extractRoleFromURI(u *url.URL) string {
 	return ""
 }
 
-func extractRoleFromName(candidate string) string {
+func extractRoleFromName(candidate string) (string, bool) {
 	c := strings.ToLower(strings.TrimSpace(candidate))
 	if c == "" {
-		return ""
+		return "", false
 	}
 	if strings.HasPrefix(c, "role:") {
-		return strings.TrimSpace(strings.TrimPrefix(c, "role:"))
+		return strings.TrimSpace(strings.TrimPrefix(c, "role:")), true
 	}
 	trimmed := strings.TrimPrefix(c, "shinken-")
 	for _, role := range knownDaemonRoles {
 		if matchesRoleToken(trimmed, role) {
-			return role
+			return role, false
 		}
 	}
-	return ""
+	return "", false
 }
 
 func matchesRoleToken(candidate, role string) bool {
@@ -477,15 +628,27 @@ func matchesRoleToken(candidate, role string) bool {
 		strings.HasPrefix(candidate, role+".")
 }
 
-// matchesAllowedRole checks exact role matches ("scheduler"), prefixed forms
-// ("role:scheduler", "shinken-scheduler"), and instance names ("scheduler-1",
-// "scheduler.shinken.local", "shinken-scheduler-1").
+// matchesAllowedRole requires exact matching for URI roles ("spiffe://.../role/<r>")
+// and "role:<r>" identities so values like "role:arbiter-readonly" never match
+// "arbiter" by prefix. Instance suffixes ("-"/"." ) are allowed only for bare
+// CN/DNS hostnames such as "scheduler-1" or "shinken-scheduler-1".
 func matchesAllowedRole(candidate string, allowed map[string]bool) bool {
 	c := strings.ToLower(strings.TrimSpace(candidate))
 	if c == "" {
 		return false
 	}
-	c = strings.TrimPrefix(c, "role:")
+	if strings.HasPrefix(c, "spiffe://") {
+		u, err := url.Parse(c)
+		if err != nil {
+			return false
+		}
+		r := extractRoleFromURI(u)
+		return r != "" && allowed[r]
+	}
+	if strings.HasPrefix(c, "role:") {
+		r := strings.TrimSpace(strings.TrimPrefix(c, "role:"))
+		return r != "" && allowed[r]
+	}
 	if allowed[c] {
 		return true
 	}
@@ -503,6 +666,61 @@ func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+}
+
+func acceptsGzip(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+		enc, params, hasParams := strings.Cut(strings.TrimSpace(part), ";")
+		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		qZero := false
+		for _, p := range strings.Split(params, ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+					qZero = true
+				}
+			}
+		}
+		if !qZero {
+			return true
+		}
+	}
+	return false
+}
+
+// WriteJSONForRequest serializes v as JSON, compressing responses larger than
+// 4 KiB with gzip when the client advertises Accept-Encoding: gzip.
+func WriteJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v any) {
+	buf := rpcReqBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer recycleReqBuf(buf)
+
+	if err := json.NewEncoder(buf).Encode(v); err != nil {
+		WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to encode json response"})
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	if buf.Len() > gzipResponseMinBytes && acceptsGzip(r) {
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Add("Vary", "Accept-Encoding")
+		w.WriteHeader(status)
+		gw := acquireGzipWriter(w)
+		_, _ = gw.Write(buf.Bytes()) //nolint:errcheck // best-effort HTTP gzip response write after status sent
+		_ = gw.Close()
+		releaseGzipWriter(gw)
+		return
+	}
+	w.WriteHeader(status)
+	_, _ = w.Write(buf.Bytes()) //nolint:errcheck // best-effort HTTP JSON response write after status sent
 }
 
 // DecodeJSON decodes a bounded JSON request body (supporting optional gzip compression)
@@ -526,12 +744,12 @@ func DecodeJSONWithLimit(w http.ResponseWriter, r *http.Request, dst any, maxByt
 
 	var reader io.Reader = http.MaxBytesReader(w, r.Body, maxBytes)
 	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := gzip.NewReader(reader)
+		gz, err := acquireGzipReader(reader)
 		if err != nil {
 			return fmt.Errorf("invalid gzip payload: %w", err)
 		}
-		defer gz.Close()
-		reader = &boundedReader{r: gz, remaining: maxBytes}
+		defer releaseGzipReader(gz)
+		reader = &boundedReader{r: gz, remaining: maxBytes, limit: maxBytes}
 	}
 
 	dec := json.NewDecoder(reader)
@@ -545,6 +763,7 @@ func DecodeJSONWithLimit(w http.ResponseWriter, r *http.Request, dst any, maxByt
 type boundedReader struct {
 	r         io.Reader
 	remaining int64
+	limit     int64
 }
 
 func (b *boundedReader) Read(p []byte) (int, error) {
@@ -552,7 +771,7 @@ func (b *boundedReader) Read(p []byte) (int, error) {
 		var probe [1]byte
 		n, err := b.r.Read(probe[:])
 		if n > 0 {
-			return 0, &http.MaxBytesError{}
+			return 0, &http.MaxBytesError{Limit: b.limit}
 		}
 		if err == nil {
 			return 0, io.EOF

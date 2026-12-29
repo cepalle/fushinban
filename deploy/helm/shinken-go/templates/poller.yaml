@@ -1,5 +1,6 @@
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
+{{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -34,6 +35,10 @@ spec:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 6 }}
   template:
     metadata:
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum }}
+      {{- end }}
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 8 }}

@@ -130,11 +130,18 @@ func TestStageB_ViewerRedactionAndAuditLockdown(t *testing.T) {
 	if lsOracle.Code != http.StatusOK || !strings.Contains(lsOracle.Body.String(), `"count":0`) {
 		t.Fatalf("expected viewer livestatus blind oracle blocked (count=0), got %d %s", lsOracle.Code, lsOracle.Body.String())
 	}
+	// Operator is also redacted in Livestatus (fail-closed: only explicit admin receives sensitive fields).
 	lsOp := doAPIReq(h, http.MethodPost, "/api/v1/livestatus", opTok, map[string]string{
 		"query": "GET hosts\nColumns: name check_command\n",
 	})
-	if lsOp.Code != http.StatusOK || !strings.Contains(lsOp.Body.String(), "TopSecretPgPwd") {
-		t.Fatalf("expected operator livestatus unredacted, got %d %s", lsOp.Code, lsOp.Body.String())
+	if lsOp.Code != http.StatusOK || strings.Contains(lsOp.Body.String(), "TopSecretPgPwd") || !strings.Contains(lsOp.Body.String(), "[REDACTED]") {
+		t.Fatalf("expected fail-closed operator livestatus redaction, got %d %s", lsOp.Code, lsOp.Body.String())
+	}
+	lsAdmin := doAPIReq(h, http.MethodPost, "/api/v1/livestatus", adminTok, map[string]string{
+		"query": "GET hosts\nColumns: name check_command\n",
+	})
+	if lsAdmin.Code != http.StatusOK || !strings.Contains(lsAdmin.Body.String(), "TopSecretPgPwd") {
+		t.Fatalf("expected admin livestatus unredacted, got %d %s", lsAdmin.Code, lsAdmin.Body.String())
 	}
 
 	// 4. SSE stream redacts viewer frames while leaving operator frames intact (same hub/event concurrently).
@@ -348,14 +355,16 @@ func TestStageB_LogoutRevocationHeartbeatAndHASSE(t *testing.T) {
 	if _, need, reason, _, _ := srv.sseHub.Replay(fmt.Sprint(id1), false); !need || reason != "invalid_last_event_id" {
 		t.Fatalf("expected invalid_last_event_id resync, got need=%v reason=%q", need, reason)
 	}
+	// Brief zero-client window (e.g., single user pressing F5) keeps replay alive without subscription_gap.
 	_, unsub, errStr := srv.sseHub.Subscribe("u1", false)
 	if errStr != "" {
 		t.Fatal(errStr)
 	}
-	unsub() // drops clients to 0 -> gapEpoch++
+	unsub()
 	srv.sseHub.Record(domain.StreamEvent{Type: "host_status", Source: "s1", Data: json.RawMessage(`{}`)})
-	if _, need, reason, _, _ := srv.sseHub.Replay(srv.sseHub.formatEventID(id1), false); !need || reason != "subscription_gap" {
-		t.Fatalf("expected subscription_gap resync after zero-client gap, got need=%v reason=%q", need, reason)
+	replayed, need, reason, _, _ := srv.sseHub.Replay(srv.sseHub.formatEventID(id1), false)
+	if need || reason != "" || len(replayed) != 1 {
+		t.Fatalf("expected seamless replay across zero-client window, got need=%v reason=%q count=%d", need, reason, len(replayed))
 	}
 }
 
@@ -386,7 +395,7 @@ func TestStageB_SSETicketPersistenceAndHMACFallback(t *testing.T) {
 	ctx := context.Background()
 	claims := &Claims{Sub: 7, Username: "alice", Role: "viewer", TokenVersion: 3, Exp: time.Now().UTC().Add(time.Hour).Unix()}
 
-	// 1. AuthSecurityStore-backed ticket stores SHA-256 hash (never raw token) and preserves Exp=0 for stream lifetime.
+	// 1. AuthSecurityStore-backed ticket stores SHA-256 hash (never raw token) and persists SessionExp.
 	recStore := &recordingSSETicketStore{}
 	ts := &sseTicketStore{secStore: recStore, hmacSecret: []byte(strings.Repeat("k", 32)), now: func() time.Time { return time.Now().UTC() }, consumed: map[string]time.Time{}}
 	rawTok, _, err := ts.Issue(ctx, claims)
@@ -397,13 +406,13 @@ func TestStageB_SSETicketPersistenceAndHMACFallback(t *testing.T) {
 	wantHash := hex.EncodeToString(sum[:])
 	recStore.mu.Lock()
 	_, hasRaw := recStore.tickets[rawTok]
-	_, hasHash := recStore.tickets[wantHash]
+	savedTicket, hasHash := recStore.tickets[wantHash]
 	recStore.mu.Unlock()
-	if hasRaw || !hasHash {
-		t.Fatalf("expected hashed ticket %q in store (raw=%v hash=%v)", wantHash, hasRaw, hasHash)
+	if hasRaw || !hasHash || savedTicket.SessionExp.Unix() != claims.Exp {
+		t.Fatalf("expected hashed ticket %q with SessionExp=%d (raw=%v hash=%v got=%+v)", wantHash, claims.Exp, hasRaw, hasHash, savedTicket)
 	}
 	got, ok := ts.Consume(ctx, rawTok)
-	if !ok || got.Username != "alice" || got.TokenVersion != 3 || got.Exp != 0 {
+	if !ok || got.Username != "alice" || got.TokenVersion != 3 || got.Exp != claims.Exp {
 		t.Fatalf("unexpected consumed HA ticket claims: ok=%v claims=%+v", ok, got)
 	}
 	if _, again := ts.Consume(ctx, rawTok); again {
@@ -614,14 +623,15 @@ func TestStageB_OIDCHardeningPasswordsCSRFIPv6AndRequestID(t *testing.T) {
 		t.Fatalf("expected 409 forbidding password set on OIDC user, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// X-Forwarded-Host honored from trusted proxy in verifyCookieCSRF.
+	// X-Forwarded-Host (rightmost hop) + X-Forwarded-Proto honored from trusted proxy in verifyCookieCSRF.
 	csrfReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
 	csrfReq.Host = "internal-broker:8090"
 	csrfReq.RemoteAddr = "10.1.2.3:4567"
-	csrfReq.Header.Set("X-Forwarded-Host", "monitor.corp.example, internal-broker:8090")
+	csrfReq.Header.Set("X-Forwarded-Proto", "https")
+	csrfReq.Header.Set("X-Forwarded-Host", "spoofed.evil.example, monitor.corp.example")
 	csrfReq.Header.Set("Origin", "https://monitor.corp.example")
 	if err := srv.verifyCookieCSRF(csrfReq); err != nil {
-		t.Fatalf("expected trusted X-Forwarded-Host to satisfy CSRF check, got: %v", err)
+		t.Fatalf("expected trusted rightmost X-Forwarded-Host to satisfy CSRF check, got: %v", err)
 	}
 
 	// IPv6 /64 prefix rate-limit normalization.
@@ -785,12 +795,12 @@ func TestStageB_KeysetContactsConfigStatusAndPerfdata(t *testing.T) {
 		t.Fatalf("expected 400 when to < from, got %d", rec.Code)
 	}
 
-	// 4. Structured HTTP status codes preserved from Arbiter (403 read-only, 409 SHA, 422 structured issues, 502 transport).
-	cf.saveErr = errors.New(`rpc PUT http://arb:7770/rpc/files returned HTTP 403: {"error":"config is read-only","code":"read_only"}`)
+	// 4. Structured *rpc.HTTPError status codes preserved from Arbiter (403 read-only, 409 SHA, 422 structured issues, 502 transport).
+	cf.saveErr = &rpc.HTTPError{StatusCode: http.StatusForbidden, Method: "PUT", URL: "http://arb:7770/rpc/files", Body: `{"error":"config is read-only","code":"read_only"}`}
 	if rec := doAPIReq(h, http.MethodPut, "/api/v1/config/file", adminTok, map[string]string{"path": "extra.cfg", "content": "x"}); rec.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 read-only from PUT, got %d %s", rec.Code, rec.Body.String())
 	}
-	cf.saveErr = errors.New(`rpc PUT http://arb:7770/rpc/files returned HTTP 409: {"error":"sha mismatch","code":"sha256_mismatch"}`)
+	cf.saveErr = &rpc.HTTPError{StatusCode: http.StatusConflict, Method: "PUT", URL: "http://arb:7770/rpc/files", Body: `{"error":"sha mismatch","code":"sha256_mismatch"}`}
 	if rec := doAPIReq(h, http.MethodPut, "/api/v1/config/file", adminTok, map[string]string{"path": "extra.cfg", "content": "x"}); rec.Code != http.StatusConflict {
 		t.Fatalf("expected 409 conflict from PUT, got %d %s", rec.Code, rec.Body.String())
 	}
@@ -801,7 +811,7 @@ func TestStageB_KeysetContactsConfigStatusAndPerfdata(t *testing.T) {
 			Severity: "error", Object: "host:db", File: "hosts.cfg", Line: 12, Message: "missing contact",
 		}},
 	})
-	cf.saveErr = fmt.Errorf("rpc PUT http://arb:7770/rpc/files returned HTTP 422: %s", string(verrBody))
+	cf.saveErr = &rpc.HTTPError{StatusCode: http.StatusUnprocessableEntity, Method: "PUT", URL: "http://arb:7770/rpc/files", Body: string(verrBody)}
 	rec422 := doAPIReq(h, http.MethodPut, "/api/v1/config/file", adminTok, map[string]string{"path": "extra.cfg", "content": "define host {}"})
 	var p422 ProblemDetails
 	_ = json.Unmarshal(rec422.Body.Bytes(), &p422)

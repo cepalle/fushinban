@@ -35,11 +35,12 @@ import (
 type haMemoryStore struct {
 	*memory.Store
 
-	haMu       sync.Mutex
-	leases     map[string]store.Lease
-	lastEpoch  map[string]int64
-	leaseErr   error
-	releaseCnt atomic.Int32
+	haMu             sync.Mutex
+	leases           map[string]store.Lease
+	lastEpoch        map[string]int64
+	leaseErr         error
+	listCanonicalErr error
+	releaseCnt       atomic.Int32
 
 	canonical map[string]store.CanonicalConfigFile
 }
@@ -62,6 +63,12 @@ func newHAMemoryStore() *haMemoryStore {
 func (s *haMemoryStore) setLeaseErr(err error) {
 	s.haMu.Lock()
 	s.leaseErr = err
+	s.haMu.Unlock()
+}
+
+func (s *haMemoryStore) setListCanonicalErr(err error) {
+	s.haMu.Lock()
+	s.listCanonicalErr = err
 	s.haMu.Unlock()
 }
 
@@ -120,6 +127,9 @@ func (s *haMemoryStore) GetLease(_ context.Context, key string) (*store.Lease, e
 func (s *haMemoryStore) ListCanonicalConfigFiles(_ context.Context) ([]store.CanonicalConfigFile, error) {
 	s.haMu.Lock()
 	defer s.haMu.Unlock()
+	if s.listCanonicalErr != nil {
+		return nil, s.listCanonicalErr
+	}
 	out := make([]store.CanonicalConfigFile, 0, len(s.canonical))
 	for _, f := range s.canonical {
 		out = append(out, f)
@@ -1166,13 +1176,19 @@ func TestArbiter_MultiPrimaryFailoverAndOrderedDrain(t *testing.T) {
 	}
 
 	// 3. Ordered failover on primary recovery: bring sched-2 back!
-	//    One reachable spare (sched-spare-2) must be demoted with Active=false and old SchedulerEpoch=3 FIRST,
-	//    wait >= FailoverDrainDelay, increment SchedulerEpoch -> 4, and THEN promote sched-2 with Active=true & epoch=4!
+	//    Tick 1 holds spare active due to failback hysteresis; tick 2 demotes one reachable
+	//    spare (sched-spare-2) with Active=false and old SchedulerEpoch=3 FIRST, waits >=
+	//    FailoverDrainDelay, increments SchedulerEpoch -> 4, promotes sched-2 (Phase 2a),
+	//    and THEN finalizes demotion of sched-spare-2 (Phase 2b)!
 	evMu.Lock()
 	events = nil
 	evMu.Unlock()
 
 	s2.down.Store(false)
+	arb.Reconcile(ctx)
+	if isActive(s2) || !isActive(sp1) || !isActive(sp2) {
+		t.Fatalf("expected failback hysteresis on tick 1 (s2=false sp1=true sp2=true), got s2=%v sp1=%v sp2=%v", isActive(s2), isActive(sp1), isActive(sp2))
+	}
 	arb.Reconcile(ctx)
 
 	if !isActive(s2) || !isActive(sp1) || isActive(sp2) {
@@ -1224,6 +1240,7 @@ func TestArbiter_MultiPrimaryFailoverAndOrderedDrain(t *testing.T) {
 	evMu.Unlock()
 
 	s1.down.Store(false)
+	arb.Reconcile(ctx) // hysteresis tick 1 (keeps s1 inactive)
 	cancelCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()
 	start := time.Now()
@@ -1772,5 +1789,669 @@ define host {
 	mu.Unlock()
 	if gotTLS != reloadResp.ConfigHash || gotHTTP != reloadResp.ConfigHash {
 		t.Fatalf("expected decoupled Reconcile to push new hash %s despite cancelled caller ctx, got tls=%s http=%s", reloadResp.ConfigHash, gotTLS, gotHTTP)
+	}
+}
+
+func TestArbiter_RebalancePhase2aBeforePhase2bAndBrokersLast(t *testing.T) {
+	dir := t.TempDir()
+	var b strings.Builder
+	b.WriteString(`
+define timeperiod {
+	timeperiod_name 24x7
+	monday 00:00-24:00
+}
+define command {
+	command_name chk
+	command_line builtin://check_dummy 0 OK
+}
+`)
+	for i := range 24 {
+		fmt.Fprintf(&b, `
+define host {
+	host_name host-%02d
+	address 10.1.0.%d
+	check_command chk
+	check_period 24x7
+	notification_period 24x7
+}
+`, i, i+1)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "hosts.cfg"), []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu         sync.Mutex
+		order      []string
+		hbTTLs     = make(map[string]time.Duration)
+		s2Down     atomic.Bool
+		s2FailPush atomic.Bool
+	)
+	type fakeNode struct {
+		name string
+		role domain.DaemonRole
+		mu   sync.Mutex
+		hash string
+		ep   int64
+		srv  *httptest.Server
+	}
+	makeNode := func(name string, role domain.DaemonRole) *fakeNode {
+		fn := &fakeNode{name: name, role: role}
+		fn.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if name == "sched-2" && s2Down.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			switch r.URL.Path {
+			case "/rpc/ping":
+				fn.mu.Lock()
+				h, ep := fn.hash, fn.ep
+				fn.mu.Unlock()
+				rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+					Info:           domain.DaemonInfo{Name: name, Role: role, Realm: "All", Healthy: true},
+					ConfigHash:     h,
+					SchedulerEpoch: ep,
+				})
+			case "/rpc/config":
+				var req rpc.PushConfigRequest
+				_ = rpc.DecodeJSON(r, &req)
+				mu.Lock()
+				order = append(order, name)
+				hbTTLs[name] = req.HeartbeatLeaseTTL
+				mu.Unlock()
+				if name == "sched-2" && s2FailPush.Load() {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				// Small delay on phase 2a gainer so any concurrent push to loser/broker would be caught.
+				if name == "sched-2" && req.Active {
+					time.Sleep(25 * time.Millisecond)
+				}
+				fn.mu.Lock()
+				fn.hash = req.ConfigHash
+				fn.ep = req.SchedulerEpoch
+				fn.mu.Unlock()
+				mu.Lock()
+				order = append(order, name+":done")
+				mu.Unlock()
+				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			}
+		}))
+		return fn
+	}
+
+	s1 := makeNode("sched-1", domain.RoleScheduler)
+	defer s1.srv.Close()
+	s2 := makeNode("sched-2", domain.RoleScheduler)
+	defer s2.srv.Close()
+	brk := makeNode("broker-1", domain.RoleBroker)
+	defer brk.srv.Close()
+
+	s1h, s1p := hostPort(t, s1.srv)
+	s2h, s2p := hostPort(t, s2.srv)
+	bh, bp := hostPort(t, brk.srv)
+
+	// Start with sched-2 down so sched-1 owns all 24 hosts after MaxMissed=2.
+	s2Down.Store(true)
+	arb, err := New(Options{
+		Name:              "arbiter-rebalance",
+		ConfigDir:         dir,
+		MaxMissed:         2,
+		HeartbeatInterval: 2 * time.Second,
+		LeaseTTL:          12 * time.Second,
+		Satellites: []domain.SatelliteConfig{
+			{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: s1h, Port: s1p},
+			{Name: "sched-2", Role: domain.RoleScheduler, Realm: "All", Address: s2h, Port: s2p},
+			{Name: "broker-1", Role: domain.RoleBroker, Realm: "All", Address: bh, Port: bp},
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New arb: %v", err)
+	}
+	ctx := context.Background()
+	arb.Reconcile(ctx)
+	arb.Reconcile(ctx) // confirms sched-2 down
+
+	// Verify HeartbeatLeaseTTL >= max(3*HeartbeatInterval, LeaseTTL, 15s) = 15s.
+	mu.Lock()
+	if hbTTLs["sched-1"] != 15*time.Second || hbTTLs["broker-1"] != 15*time.Second {
+		mu.Unlock()
+		t.Fatalf("expected HeartbeatLeaseTTL=15s, got %+v", hbTTLs)
+	}
+	mu.Unlock()
+
+	// Bring sched-2 back; first check failure in Phase 2a defers losing sched-1 and broker-1.
+	mu.Lock()
+	order = nil
+	mu.Unlock()
+	s2Down.Store(false)
+	s2FailPush.Store(true)
+	arb.Reconcile(ctx) // hysteresis tick 1 (passive)
+	mu.Lock()
+	order = nil
+	mu.Unlock()
+	arb.Reconcile(ctx) // tick 2: sched-2 promoted in Phase 2a -> fails 500
+	mu.Lock()
+	failOrder := append([]string(nil), order...)
+	mu.Unlock()
+	for _, ev := range failOrder {
+		if ev == "sched-1" || ev == "broker-1" {
+			t.Fatalf("expected sched-1 and broker-1 deferred when phase 2a gainer sched-2 failed, got order=%v", failOrder)
+		}
+	}
+
+	// Now let sched-2 succeed -> strict ordering: sched-2 finishes BEFORE sched-1 starts, and broker-1 runs LAST!
+	s2FailPush.Store(false)
+	mu.Lock()
+	order = nil
+	mu.Unlock()
+	arb.Reconcile(ctx)
+
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+
+	idx := func(target string) int {
+		for i, v := range gotOrder {
+			if v == target {
+				return i
+			}
+		}
+		return -1
+	}
+	iS2Done := idx("sched-2:done")
+	iS1Start := idx("sched-1")
+	iS1Done := idx("sched-1:done")
+	iBrkStart := idx("broker-1")
+	if iS2Done < 0 || iS1Start < 0 || iS1Done < 0 || iBrkStart < 0 {
+		t.Fatalf("missing expected push events in rebalance order: %v", gotOrder)
+	}
+	if iS2Done >= iS1Start {
+		t.Fatalf("expected gainer sched-2 to finish Phase 2a before loser sched-1 starts Phase 2b, got %v", gotOrder)
+	}
+	if iS1Done >= iBrkStart {
+		t.Fatalf("expected broker-1 pushed strictly after Phase 2b loser sched-1 finishes, got %v", gotOrder)
+	}
+}
+
+func TestArbiter_SatellitesFileAndExcludeCanonicalFiles(t *testing.T) {
+	st := newHAMemoryStore()
+	dir := writeMinimalCfgDir(t)
+	extDir := t.TempDir()
+	extSatFile := filepath.Join(extDir, "cluster-sats.cfg")
+	satCfg := `
+define scheduler {
+	scheduler_name sched-ext
+	address 127.0.0.1
+	port 17768
+	realm All
+}
+`
+	if err := os.WriteFile(extSatFile, []byte(satCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Place local satellites.cfg and excluded files inside ConfigDir.
+	localSatContent := "# local-only satellites\n"
+	localNodeContent := "# local node override\n"
+	keepContent := "# excluded subfile\n"
+	if err := os.WriteFile(filepath.Join(dir, "satellites.cfg"), []byte(localSatContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "local-node.cfg"), []byte(localNodeContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "extra", "keep.cfg"), []byte(keepContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate stale excluded entries in canonical store to confirm materializeCanonicalFiles ignores them.
+	ctx := context.Background()
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "shinken.cfg", Content: "cfg_file=base.cfg\ncfg_dir=extra\n", SHA256: sha256Hex([]byte("cfg_file=base.cfg\ncfg_dir=extra\n"))}, "")
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "base.cfg", Content: minimalValidCfg, SHA256: sha256Hex([]byte(minimalValidCfg))}, "")
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "satellites.cfg", Content: "# stale-canonical\n", SHA256: sha256Hex([]byte("# stale-canonical\n"))}, "")
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "local-node.cfg", Content: "# stale-local\n", SHA256: sha256Hex([]byte("# stale-local\n"))}, "")
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "extra/keep.cfg", Content: "# stale-keep\n", SHA256: sha256Hex([]byte("# stale-keep\n"))}, "")
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "cluster-sats.cfg", Content: "# stale-ext\n", SHA256: sha256Hex([]byte("# stale-ext\n"))}, "")
+
+	arb, err := New(Options{
+		Name:                  "arbiter-ext-sat",
+		ConfigDir:             dir,
+		SatellitesFile:        extSatFile,
+		ExcludeCanonicalFiles: []string{"local-node.cfg", "extra/keep.cfg"},
+		Store:                 st,
+		LeaseTTL:              5 * time.Second,
+		Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New arb with SatellitesFile: %v", err)
+	}
+
+	// 1. External SatellitesFile was loaded and compiled.
+	foundExt := false
+	for _, dm := range arb.Topology().Daemons {
+		if dm.Name == "sched-ext" && dm.Port == 17768 {
+			foundExt = true
+		}
+	}
+	if !foundExt {
+		t.Fatalf("expected sched-ext from external SatellitesFile in Topology, got %+v", arb.Topology().Daemons)
+	}
+
+	// 2. Materialization did NOT overwrite local excluded files.
+	for rel, want := range map[string]string{
+		"satellites.cfg": localSatContent,
+		"local-node.cfg": localNodeContent,
+		"extra/keep.cfg": keepContent,
+	} {
+		got, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil || string(got) != want {
+			t.Fatalf("excluded file %s was overwritten/removed: err=%v got=%q want=%q", rel, err, string(got), want)
+		}
+	}
+
+	// 3. ListConfigFiles excludes satellites.cfg and ExcludeCanonicalFiles.
+	listed, err := arb.ListConfigFiles()
+	if err != nil {
+		t.Fatalf("ListConfigFiles: %v", err)
+	}
+	if len(listed) != 2 || listed[0].Path != "base.cfg" || listed[1].Path != "shinken.cfg" {
+		t.Fatalf("expected only [base.cfg shinken.cfg] from ListConfigFiles, got %+v", listed)
+	}
+
+	// 4. Acquire lease, confirm SaveConfigFile and DeleteConfigFile reject excluded files.
+	arb.Reconcile(ctx)
+	for _, exPath := range []string{"satellites.cfg", "extra/satellites.cfg", "cluster-sats.cfg", "local-node.cfg", "extra/keep.cfg"} {
+		if _, err := arb.SaveConfigFile(ctx, rpc.SaveConfigFileRequest{Path: exPath, Content: "# nope\n"}); !errors.Is(err, errInvalidConfigPath) {
+			t.Fatalf("expected SaveConfigFile(%q) to fail with errInvalidConfigPath, got %v", exPath, err)
+		}
+		if _, err := arb.DeleteConfigFile(ctx, exPath); !errors.Is(err, errInvalidConfigPath) {
+			t.Fatalf("expected DeleteConfigFile(%q) to fail with errInvalidConfigPath, got %v", exPath, err)
+		}
+	}
+
+	// 5. Reload must NOT overwrite or delete excluded entries in canonical store.
+	if _, err := arb.Reload(ctx); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+	if cf, err := st.GetCanonicalConfigFile(ctx, "satellites.cfg"); err != nil || cf.Content != "# stale-canonical\n" {
+		t.Fatalf("expected Reload to leave excluded canonical satellites.cfg untouched, got cf=%+v err=%v", cf, err)
+	}
+	if cf, err := st.GetCanonicalConfigFile(ctx, "local-node.cfg"); err != nil || cf.Content != "# stale-local\n" {
+		t.Fatalf("expected Reload to leave excluded canonical local-node.cfg untouched, got cf=%+v err=%v", cf, err)
+	}
+
+	// 6. Fresh empty canonical store seeding excludes satellites.cfg & ExcludeCanonicalFiles.
+	emptyStore := newHAMemoryStore()
+	arbSeed, err := New(Options{
+		Name:                  "arbiter-seed",
+		ConfigDir:             dir,
+		SatellitesFile:        extSatFile,
+		ExcludeCanonicalFiles: []string{"local-node.cfg", "extra/keep.cfg"},
+		Store:                 emptyStore,
+		LeaseTTL:              5 * time.Second,
+		Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New arbSeed: %v", err)
+	}
+	arbSeed.Reconcile(ctx)
+	seeded, err := emptyStore.ListCanonicalConfigFiles(ctx)
+	if err != nil {
+		t.Fatalf("ListCanonicalConfigFiles: %v", err)
+	}
+	if len(seeded) != 2 || seeded[0].Path != "base.cfg" || seeded[1].Path != "shinken.cfg" {
+		t.Fatalf("expected seedCanonicalConfigLocked to exclude satellites & local files, got %+v", seeded)
+	}
+}
+
+func TestArbiter_CanonicalSyncTakeoverErrorAbortsAndRetries(t *testing.T) {
+	st := newHAMemoryStore()
+	dir := writeMinimalCfgDir(t)
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx := context.Background()
+
+	// Seed canonical store with an extra host that local dir does not yet have.
+	hLatest := `
+define host {
+	host_name h-latest
+	address 10.9.9.9
+	check_command chk
+	check_period 24x7
+	notification_period 24x7
+}
+`
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "shinken.cfg", Content: "cfg_file=base.cfg\ncfg_dir=extra\n", SHA256: sha256Hex([]byte("cfg_file=base.cfg\ncfg_dir=extra\n"))}, "")
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "base.cfg", Content: minimalValidCfg, SHA256: sha256Hex([]byte(minimalValidCfg))}, "")
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "extra/latest.cfg", Content: hLatest, SHA256: sha256Hex([]byte(hLatest))}, "")
+
+	var (
+		mu     sync.Mutex
+		pushes []rpc.PushConfigRequest
+	)
+	satSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/ping":
+			rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+				Info: domain.DaemonInfo{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Healthy: true},
+			})
+		case "/rpc/config":
+			var req rpc.PushConfigRequest
+			_ = rpc.DecodeJSON(r, &req)
+			mu.Lock()
+			pushes = append(pushes, req)
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+	}))
+	defer satSrv.Close()
+	sh, sp := hostPort(t, satSrv)
+
+	// Fail canonical listing during New() so local dir stays stale (1 host).
+	st.setListCanonicalErr(errors.New("transient db blip"))
+	arb, err := New(Options{
+		Name:      "arbiter-takeover",
+		ConfigDir: dir,
+		Store:     st,
+		LeaseTTL:  5 * time.Second,
+		Satellites: []domain.SatelliteConfig{
+			{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp},
+		},
+		Logger: discard,
+	})
+	if err != nil {
+		t.Fatalf("New arb: %v", err)
+	}
+	if arb.Topology().Counts["hosts"] != 1 {
+		t.Fatalf("expected stale local dir with 1 host before sync, got %d", arb.Topology().Counts["hosts"])
+	}
+
+	// First Reconcile acquires lease, hits transient canonical DB error -> MUST abort without pushing stale config!
+	arb.Reconcile(ctx)
+	mu.Lock()
+	nAfterErr := len(pushes)
+	mu.Unlock()
+	if nAfterErr != 0 {
+		t.Fatalf("expected 0 pushes when syncCanonicalConfigOnTakeover fails, got %d", nAfterErr)
+	}
+
+	// Clear transient DB error -> next Reconcile retries canonical sync, reloads h-latest, and pushes fresh config!
+	st.setListCanonicalErr(nil)
+	arb.Reconcile(ctx)
+	if arb.Topology().Counts["hosts"] != 2 {
+		t.Fatalf("expected 2 hosts after canonical sync retry, got %d", arb.Topology().Counts["hosts"])
+	}
+	mu.Lock()
+	if len(pushes) != 1 || pushes[0].Slice == nil || len(pushes[0].Slice.Hosts) != 2 {
+		mu.Unlock()
+		t.Fatalf("expected 1 push with 2 synced hosts after retry, got %+v", pushes)
+	}
+	mu.Unlock()
+}
+
+func TestArbiter_ReloadPropagatesDeletionToCanonicalStore(t *testing.T) {
+	st := newHAMemoryStore()
+	dir := writeMinimalCfgDir(t)
+	ctx := context.Background()
+
+	dropCfg := `
+define host {
+	host_name h-drop
+	address 10.2.2.2
+	check_command chk
+	check_period 24x7
+	notification_period 24x7
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "extra", "dropme.cfg"), []byte(dropCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	arb, err := New(Options{
+		Name:                  "arbiter-reload-del",
+		ConfigDir:             dir,
+		ExcludeCanonicalFiles: []string{"extra/keep.cfg"},
+		Store:                 st,
+		LeaseTTL:              5 * time.Second,
+		Logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New arb: %v", err)
+	}
+	arb.Reconcile(ctx) // seeds base.cfg, shinken.cfg, extra/dropme.cfg
+
+	// Add excluded entry in canonical store to confirm Reload deletion skips excluded paths.
+	_, _ = st.PutCanonicalConfigFile(ctx, store.CanonicalConfigFile{Path: "extra/keep.cfg", Content: "# keep\n", SHA256: sha256Hex([]byte("# keep\n"))}, "")
+
+	// Remove extra/dropme.cfg directly from disk and trigger Reload.
+	if err := os.Remove(filepath.Join(dir, "extra", "dropme.cfg")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := arb.Reload(ctx); err != nil {
+		t.Fatalf("Reload: %v", err)
+	}
+
+	if _, err := st.GetCanonicalConfigFile(ctx, "extra/dropme.cfg"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected extra/dropme.cfg deleted from canonical store on Reload, got err=%v", err)
+	}
+	if _, err := st.GetCanonicalConfigFile(ctx, "extra/keep.cfg"); err != nil {
+		t.Fatalf("expected excluded extra/keep.cfg retained in canonical store, got err=%v", err)
+	}
+	if _, err := st.GetCanonicalConfigFile(ctx, "base.cfg"); err != nil {
+		t.Fatalf("expected base.cfg retained in canonical store, got err=%v", err)
+	}
+}
+
+func TestArbiter_LegacyPeerArbiterEpochAdoption(t *testing.T) {
+	dir := writeMinimalCfgDir(t)
+	ctx := context.Background()
+
+	spareSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/rpc/ping" {
+			rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+				Info:           domain.DaemonInfo{Name: "arbiter-spare", Role: domain.RoleArbiter, Realm: "All", Active: true, Healthy: true},
+				LeaderEpoch:    5,
+				SchedulerEpoch: 9,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer spareSrv.Close()
+
+	var (
+		mu     sync.Mutex
+		pushes []rpc.PushConfigRequest
+	)
+	satSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/ping":
+			rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+				Info: domain.DaemonInfo{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Healthy: true},
+			})
+		case "/rpc/config":
+			var req rpc.PushConfigRequest
+			_ = rpc.DecodeJSON(r, &req)
+			mu.Lock()
+			pushes = append(pushes, req)
+			mu.Unlock()
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+	}))
+	defer satSrv.Close()
+	sh, sp := hostPort(t, satSrv)
+
+	primary, err := New(Options{
+		Name:           "arbiter-1",
+		ConfigDir:      dir,
+		Spare:          false,
+		PeerArbiterURL: spareSrv.URL,
+		Satellites: []domain.SatelliteConfig{
+			{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp},
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New primary: %v", err)
+	}
+	if primary.LeaderEpoch() != 1 {
+		t.Fatalf("expected initial primary LeaderEpoch=1, got %d", primary.LeaderEpoch())
+	}
+
+	primary.Reconcile(ctx)
+	if primary.LeaderEpoch() != 5 || primary.SchedulerEpoch() != 9 {
+		t.Fatalf("expected primary to adopt peer epochs 5/9, got %d/%d", primary.LeaderEpoch(), primary.SchedulerEpoch())
+	}
+	mu.Lock()
+	if len(pushes) != 1 || pushes[0].LeaderEpoch != 5 || pushes[0].SchedulerEpoch != 9 {
+		mu.Unlock()
+		t.Fatalf("expected satellite push with adopted epochs 5/9, got %+v", pushes)
+	}
+	mu.Unlock()
+}
+
+func TestArbiter_BootTick1StabilityFailbackHysteresisAndPushTimeoutCap(t *testing.T) {
+	dir := writeMinimalCfgDir(t)
+	ctx := context.Background()
+
+	var pDown atomic.Bool
+	pDown.Store(true)
+	makeSat := func(name string, down *atomic.Bool) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if down != nil && down.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			switch r.URL.Path {
+			case "/rpc/ping":
+				rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+					Info: domain.DaemonInfo{Name: name, Role: domain.RoleScheduler, Realm: "All", Healthy: true},
+				})
+			case "/rpc/config":
+				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+			}
+		}))
+	}
+	primary := makeSat("sched-1", &pDown)
+	defer primary.Close()
+	spare := makeSat("sched-spare", nil)
+	defer spare.Close()
+	ph, pp := hostPort(t, primary)
+	sh, sp := hostPort(t, spare)
+
+	arb, err := New(Options{
+		Name:      "arbiter-boot",
+		ConfigDir: dir,
+		MaxMissed: 2,
+		Satellites: []domain.SatelliteConfig{
+			{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: ph, Port: pp, Spare: false},
+			{Name: "sched-spare", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp, Spare: true},
+		},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New arb: %v", err)
+	}
+
+	isSatActive := func(name string) bool {
+		arb.mu.RLock()
+		defer arb.mu.RUnlock()
+		return arb.satellites[name].active
+	}
+
+	// Boot tick 1: primary unreachable once (< MaxMissed=2) -> NO premature failover!
+	arb.Reconcile(ctx)
+	if !isSatActive("sched-1") || isSatActive("sched-spare") || arb.SchedulerEpoch() != 1 {
+		t.Fatalf("expected no premature failover on boot tick 1: primary=%v spare=%v epoch=%d",
+			isSatActive("sched-1"), isSatActive("sched-spare"), arb.SchedulerEpoch())
+	}
+
+	// Tick 2: primary hits MaxMissed=2 -> NOW spare promotes!
+	arb.Reconcile(ctx)
+	if isSatActive("sched-1") || !isSatActive("sched-spare") || arb.SchedulerEpoch() != 2 {
+		t.Fatalf("expected failover after MaxMissed=2 ticks: primary=%v spare=%v epoch=%d",
+			isSatActive("sched-1"), isSatActive("sched-spare"), arb.SchedulerEpoch())
+	}
+
+	// Recovery tick 1: streak=1 < 2 -> holds spare active.
+	pDown.Store(false)
+	arb.Reconcile(ctx)
+	if isSatActive("sched-1") || !isSatActive("sched-spare") {
+		t.Fatalf("expected failback hysteresis after 1 healthy ping: primary=%v spare=%v",
+			isSatActive("sched-1"), isSatActive("sched-spare"))
+	}
+
+	// Flap down resets streak, so next single healthy ping STILL holds spare active.
+	pDown.Store(true)
+	arb.Reconcile(ctx)
+	pDown.Store(false)
+	arb.Reconcile(ctx)
+	if isSatActive("sched-1") || !isSatActive("sched-spare") {
+		t.Fatalf("expected streak reset on flap: primary=%v spare=%v",
+			isSatActive("sched-1"), isSatActive("sched-spare"))
+	}
+
+	// Second consecutive healthy ping -> fails back!
+	arb.Reconcile(ctx)
+	if !isSatActive("sched-1") || isSatActive("sched-spare") {
+		t.Fatalf("expected failback after 2 consecutive healthy pings: primary=%v spare=%v",
+			isSatActive("sched-1"), isSatActive("sched-spare"))
+	}
+
+	// Verify pushTimeout() is strictly below LeaseTTL/2 across TTL ranges.
+	for _, ttl := range []time.Duration{10 * time.Second, 2 * time.Second, 500 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond} {
+		arb.opts.LeaseTTL = ttl
+		got := arb.pushTimeout()
+		if got <= 0 || got >= ttl/2 {
+			t.Fatalf("expected 0 < pushTimeout(%v) < %v, got %v", ttl, ttl/2, got)
+		}
+	}
+}
+
+func TestArbiter_DaemonAuthMiddlewareFailClosedWithoutRoleHeader(t *testing.T) {
+	dir := writeMinimalCfgDir(t)
+	arb, err := New(Options{
+		Name:      "arbiter-auth",
+		ConfigDir: dir,
+		Token:     "shared-secret",
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New arb: %v", err)
+	}
+	h := arb.Handler()
+
+	doReq := func(path, token, role string) int {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:4321"
+		if token != "" {
+			req.Header.Set(rpc.TokenHeader, token)
+		}
+		if role != "" {
+			req.Header.Set(rpc.RoleHeader, role)
+		}
+		h.ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	// /rpc/topology requires arbiter or broker role and MUST fail closed when X-Shinken-Role is omitted.
+	if code := doReq("/rpc/topology", "shared-secret", ""); code != http.StatusForbidden {
+		t.Fatalf("expected 403 when X-Shinken-Role omitted with shared token, got %d", code)
+	}
+	if code := doReq("/rpc/topology", "shared-secret", string(domain.RolePoller)); code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed role poller, got %d", code)
+	}
+	if code := doReq("/rpc/topology", "shared-secret", string(domain.RoleArbiter)); code != http.StatusOK {
+		t.Fatalf("expected 200 for allowed role arbiter, got %d", code)
+	}
+	if code := doReq("/rpc/topology", "shared-secret", string(domain.RoleBroker)); code != http.StatusOK {
+		t.Fatalf("expected 200 for allowed role broker, got %d", code)
+	}
+	if code := doReq("/rpc/topology", "wrong-token", string(domain.RoleArbiter)); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong token, got %d", code)
+	}
+	// /rpc/ping accepts any valid authenticated caller even without a role restriction.
+	if code := doReq("/rpc/ping", "shared-secret", ""); code != http.StatusOK {
+		t.Fatalf("expected 200 on /rpc/ping with valid shared token, got %d", code)
 	}
 }

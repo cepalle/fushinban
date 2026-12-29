@@ -8,6 +8,7 @@ import { useLiveStream } from './api/sse';
 import type { AuthUser } from './api/types';
 import { Layout } from './components/Layout';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { sanitizeRedirectFrom } from './utils/safeRedirect';
 
 const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })));
 const TacticalOverviewPage = lazy(() =>
@@ -69,6 +70,36 @@ const RouteGuard: React.FC<{ children: React.ReactNode }> = ({ children }) => {
       <Suspense fallback={<RouteLoadingFallback />}>{children}</Suspense>
     </ErrorBoundary>
   );
+};
+
+const LoginRoute: React.FC<{ user: AuthUser | null; onLogin: (user: AuthUser) => void }> = ({
+  user,
+  onLogin,
+}) => {
+  const location = useLocation();
+  if (user) {
+    return <Navigate to={sanitizeRedirectFrom(location.state)} replace />;
+  }
+  return <LoginPage onLogin={onLogin} />;
+};
+
+const RequireAuth: React.FC<{
+  checkingSession: boolean;
+  user: AuthUser | null;
+  onLogout: () => Promise<void>;
+}> = ({ checkingSession, user, onLogout }) => {
+  const location = useLocation();
+  if (checkingSession) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">
+        Restoring session…
+      </div>
+    );
+  }
+  if (!user) {
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
+  }
+  return <AppShell user={user} onLogout={onLogout} />;
 };
 
 const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
@@ -141,7 +172,7 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
           path="history"
           element={
             <RouteGuard>
-              <HistoryPage />
+              <HistoryPage user={user} />
             </RouteGuard>
           }
         />
@@ -264,22 +295,15 @@ export const App: React.FC = () => {
         <BrowserRouter>
           <Suspense fallback={<RouteLoadingFallback />}>
             <Routes>
-              <Route
-                path="/login"
-                element={user ? <Navigate to="/" replace /> : <LoginPage onLogin={handleLogin} />}
-              />
+              <Route path="/login" element={<LoginRoute user={user} onLogin={handleLogin} />} />
               <Route
                 path="/*"
                 element={
-                  checkingSession ? (
-                    <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">
-                      Restoring session…
-                    </div>
-                  ) : user ? (
-                    <AppShell user={user} onLogout={handleLogout} />
-                  ) : (
-                    <Navigate to="/login" replace />
-                  )
+                  <RequireAuth
+                    checkingSession={checkingSession}
+                    user={user}
+                    onLogout={handleLogout}
+                  />
                 }
               />
             </Routes>

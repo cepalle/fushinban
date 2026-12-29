@@ -6,7 +6,7 @@ import { useQuery } from '@tanstack/react-query';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { api } from '../api/client';
 import { useFallbackRefetchInterval } from '../api/sse';
-import type { AuditEntry, NotificationLogEntry, StateHistoryEntry } from '../api/types';
+import type { AuditEntry, AuthUser, NotificationLogEntry, StateHistoryEntry } from '../api/types';
 import { StateBadge, StateTypePill } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
@@ -21,8 +21,22 @@ interface HistoryCursorEntry {
 
 const INITIAL_STACK: HistoryCursorEntry[] = [{ cursor: '', offset: 0 }];
 
-export const HistoryPage: React.FC = () => {
+function formatAuditDetails(details: AuditEntry['details']): string {
+  if (details === undefined || details === null) return '—';
+  if (typeof details === 'string') return details.trim() || '—';
+  if (typeof details === 'number' || typeof details === 'boolean') return String(details);
+  if (Array.isArray(details)) return details.length > 0 ? JSON.stringify(details) : '—';
+  const keys = Object.keys(details);
+  return keys.length > 0 ? JSON.stringify(details) : '—';
+}
+
+export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
+  const isAdmin = user.role === 'admin';
   const [tab, setTab] = useState<'state' | 'notification' | 'audit'>('state');
+  const effectiveTab = !isAdmin && tab === 'audit' ? 'state' : tab;
+  const visibleTabs = isAdmin
+    ? (['state', 'notification', 'audit'] as const)
+    : (['state', 'notification'] as const);
   const [q, setQ] = useState('');
   const [cursorStack, setCursorStack] = useState<HistoryCursorEntry[]>(INITIAL_STACK);
   const [pageIndex, setPageIndex] = useState(0);
@@ -49,18 +63,23 @@ export const HistoryPage: React.FC = () => {
   const currentEntry = cursorStack[pageIndex] ?? { cursor: '', offset: 0 };
 
   const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
-    queryKey: ['history', tab, debouncedQ, PAGE_SIZE, currentEntry.cursor, currentEntry.offset],
+    queryKey: ['history', effectiveTab, debouncedQ, PAGE_SIZE, currentEntry.cursor, currentEntry.offset],
     queryFn: () =>
-      api.historyPage(tab, debouncedQ, PAGE_SIZE, {
+      api.historyPage(effectiveTab, debouncedQ, PAGE_SIZE, {
         cursor: currentEntry.cursor || undefined,
         offset: currentEntry.cursor ? undefined : currentEntry.offset,
       }),
+    enabled: effectiveTab !== 'audit' || isAdmin,
     refetchInterval,
   });
 
   const rows = data?.items ?? [];
   const nextCursor = data?.next_cursor || '';
-  const hasNext = Boolean(nextCursor) || rows.length === PAGE_SIZE;
+  const hasNext = nextCursor
+    ? true
+    : typeof data?.total === 'number'
+      ? currentEntry.offset + rows.length < data.total
+      : false;
 
   const handleNextPage = () => {
     if (!hasNext) return;
@@ -95,15 +114,15 @@ export const HistoryPage: React.FC = () => {
           aria-label="History log category"
           className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
         >
-          {(['state', 'notification', 'audit'] as const).map((t) => (
+          {visibleTabs.map((t) => (
             <button
               key={t}
               type="button"
               role="tab"
-              aria-selected={tab === t}
+              aria-selected={effectiveTab === t}
               onClick={() => handleTabChange(t)}
               className={`rounded-md px-3 py-1.5 font-medium capitalize ${
-                tab === t ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
+                effectiveTab === t ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
               }`}
             >
               {t === 'state' ? 'State Alerts' : t === 'notification' ? 'Notifications' : 'Audit Log'}
@@ -162,7 +181,7 @@ export const HistoryPage: React.FC = () => {
         >
           {rows.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500">No entries recorded yet.</div>
-          ) : tab === 'state' ? (
+          ) : effectiveTab === 'state' ? (
             <table className="w-full table-fixed text-left text-xs">
               <colgroup>
                 <col className="w-[18%]" />
@@ -213,7 +232,7 @@ export const HistoryPage: React.FC = () => {
                 )}
               </tbody>
             </table>
-          ) : tab === 'notification' ? (
+          ) : effectiveTab === 'notification' ? (
             <table className="w-full table-fixed text-left text-xs">
               <colgroup>
                 <col className="w-[18%]" />
@@ -265,10 +284,11 @@ export const HistoryPage: React.FC = () => {
           ) : (
             <table className="w-full table-fixed text-left text-xs">
               <colgroup>
-                <col className="w-[20%]" />
+                <col className="w-[17%]" />
+                <col className="w-[13%]" />
                 <col className="w-[18%]" />
-                <col className="w-[24%]" />
-                <col className="w-[38%]" />
+                <col className="w-[22%]" />
+                <col className="w-[30%]" />
               </colgroup>
               <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
                 <tr>
@@ -276,17 +296,19 @@ export const HistoryPage: React.FC = () => {
                   <th className="px-4 py-2.5">Actor</th>
                   <th className="px-4 py-2.5">Action</th>
                   <th className="px-4 py-2.5">Target</th>
+                  <th className="px-4 py-2.5">Details</th>
                 </tr>
               </thead>
               <tbody className="font-mono">
                 {paddingTop > 0 && (
                   <tr aria-hidden="true">
-                    <td colSpan={4} style={{ height: `${paddingTop}px`, padding: 0 }} />
+                    <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0 }} />
                   </tr>
                 )}
                 {virtualItems.map((vItem) => {
                   const e = rows[vItem.index] as AuditEntry | undefined;
                   if (!e) return null;
+                  const detailsText = formatAuditDetails(e.details);
                   return (
                     <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
                       <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
@@ -297,12 +319,18 @@ export const HistoryPage: React.FC = () => {
                       </td>
                       <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">{e.action}</td>
                       <td className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
+                      <td
+                        title={detailsText !== '—' ? detailsText : undefined}
+                        className="px-4 py-2 text-slate-500 dark:text-slate-400 truncate"
+                      >
+                        {detailsText}
+                      </td>
                     </tr>
                   );
                 })}
                 {paddingBottom > 0 && (
                   <tr aria-hidden="true">
-                    <td colSpan={4} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                    <td colSpan={5} style={{ height: `${paddingBottom}px`, padding: 0 }} />
                   </tr>
                 )}
               </tbody>

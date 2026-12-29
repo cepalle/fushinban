@@ -5,6 +5,7 @@ package migration
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +28,8 @@ func importRetentionDat(ctx context.Context, st store.Store, path string, dryRun
 	}
 	defer func() { _ = closer.Close() }()
 
+	baseName := filepath.Base(path)
+	blockIdx := 0
 	var cur *datBlock
 	for sc.Scan() {
 		line := strings.TrimSpace(textenc.DecodeBytes(sc.Bytes()))
@@ -41,7 +44,8 @@ func importRetentionDat(ctx context.Context, st store.Store, path string, dryRun
 			continue
 		}
 		if line == "}" {
-			if err := applyRetentionBlock(ctx, st, *cur, dryRun, now, report); err != nil {
+			blockIdx++
+			if err := applyRetentionBlock(ctx, st, baseName, blockIdx, *cur, dryRun, now, report); err != nil {
 				return err
 			}
 			cur = nil
@@ -55,6 +59,13 @@ func importRetentionDat(ctx context.Context, st store.Store, path string, dryRun
 	}
 	if err := sc.Err(); err != nil {
 		return fmt.Errorf("scan retention file %s: %w", path, err)
+	}
+	if cur != nil {
+		blockIdx++
+		report.addWarning(fmt.Sprintf("%s: unclosed %s block at EOF; flushing parsed fields", baseName, cur.kind))
+		if err := applyRetentionBlock(ctx, st, baseName, blockIdx, *cur, dryRun, now, report); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -95,7 +106,7 @@ func parseCheckedServiceState(raw string, fallback domain.ServiceState, hostName
 	return st
 }
 
-func applyRetentionBlock(ctx context.Context, st store.Store, b datBlock, dryRun bool, now time.Time, report *LegacyDataImportReport) error {
+func applyRetentionBlock(ctx context.Context, st store.Store, sourceFile string, blockIdx int, b datBlock, dryRun bool, now time.Time, report *LegacyDataImportReport) error {
 	switch b.kind {
 	case "host", "hoststatus":
 		hostName := b.fields["host_name"]
@@ -265,8 +276,16 @@ func applyRetentionBlock(ctx context.Context, st store.Store, b datBlock, dryRun
 		if b.kind == "servicedowntime" || svcDesc != "" {
 			objType = domain.ObjectService
 		}
-		startT := parseUnixVal(b.fields["start_time"], now)
-		endT := parseUnixVal(b.fields["end_time"], startT.Add(time.Hour))
+		startPtr := parseUnixPtr(b.fields["start_time"])
+		endPtr := parseUnixPtr(b.fields["end_time"])
+		startT := now
+		if startPtr != nil {
+			startT = *startPtr
+		}
+		endT := startT.Add(time.Hour)
+		if endPtr != nil {
+			endT = *endPtr
+		}
 		if !endT.After(startT) {
 			return nil
 		}
@@ -274,7 +293,16 @@ func applyRetentionBlock(ctx context.Context, st store.Store, b datBlock, dryRun
 		comment := b.fields["comment"]
 		id := b.fields["downtime_id"]
 		if id == "" {
-			id = stableLegacyID("dt", hostName, svcDesc, author, strconv.FormatInt(startT.Unix(), 10), strconv.FormatInt(endT.Unix(), 10), comment, b.fields["entry_time"])
+			startKey := strconv.FormatInt(startT.Unix(), 10)
+			if startPtr == nil {
+				startKey = "missing-start:" + stableLegacyID("block", sourceFile, strconv.Itoa(blockIdx), b.kind, hostName, svcDesc, author, comment)
+				report.addWarning(fmt.Sprintf("%s: %s for %s missing start_time; using stable file/block hash for idempotency", sourceFile, b.kind, hostName))
+			}
+			endKey := strconv.FormatInt(endT.Unix(), 10)
+			if endPtr == nil {
+				endKey = "missing-end:" + b.fields["end_time"]
+			}
+			id = stableLegacyID("dt", hostName, svcDesc, author, startKey, endKey, comment, b.fields["entry_time"])
 		} else {
 			id = "legacy-dt-" + id
 		}
@@ -303,8 +331,16 @@ func applyRetentionBlock(ctx context.Context, st store.Store, b datBlock, dryRun
 		if contact == "" {
 			return nil
 		}
-		startT := parseUnixVal(b.fields["start_time"], now)
-		endT := parseUnixVal(b.fields["end_time"], startT.Add(time.Hour))
+		startPtr := parseUnixPtr(b.fields["start_time"])
+		endPtr := parseUnixPtr(b.fields["end_time"])
+		startT := now
+		if startPtr != nil {
+			startT = *startPtr
+		}
+		endT := startT.Add(time.Hour)
+		if endPtr != nil {
+			endT = *endPtr
+		}
 		if !endT.After(startT) {
 			return nil
 		}
@@ -312,7 +348,16 @@ func applyRetentionBlock(ctx context.Context, st store.Store, b datBlock, dryRun
 		comment := b.fields["comment"]
 		id := b.fields["downtime_id"]
 		if id == "" {
-			id = stableLegacyID("cdt", contact, author, strconv.FormatInt(startT.Unix(), 10), strconv.FormatInt(endT.Unix(), 10), comment, b.fields["entry_time"])
+			startKey := strconv.FormatInt(startT.Unix(), 10)
+			if startPtr == nil {
+				startKey = "missing-start:" + stableLegacyID("block", sourceFile, strconv.Itoa(blockIdx), b.kind, contact, author, comment)
+				report.addWarning(fmt.Sprintf("%s: %s for %s missing start_time; using stable file/block hash for idempotency", sourceFile, b.kind, contact))
+			}
+			endKey := strconv.FormatInt(endT.Unix(), 10)
+			if endPtr == nil {
+				endKey = "missing-end:" + b.fields["end_time"]
+			}
+			id = stableLegacyID("cdt", contact, author, startKey, endKey, comment, b.fields["entry_time"])
 		} else {
 			id = "legacy-cdt-" + id
 		}

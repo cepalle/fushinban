@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
@@ -17,41 +19,142 @@ import (
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
 
-type deferredNotification struct {
+type pendingOutcome struct {
 	objectType  domain.ObjectType
 	hostName    string
 	serviceDesc string
-	event       fsm.NotificationEvent
-	author      string
-	comment     string
+	outcome     fsm.CheckOutcome
 }
 
-func (d *Daemon) flushDeferredNotificationsLocked(deferred []deferredNotification, now time.Time, outboxOps *[]outboxOp) {
-	for _, dn := range deferred {
-		if dn.objectType == domain.ObjectHost {
-			cfg, okC := d.hostCfg[dn.hostName]
-			st, okS := d.hosts[dn.hostName]
+func notificationIdempotencyKey(host, svc, notifType, state string, notifNum int, contact, cmd string) string {
+	return fmt.Sprintf("%s|%s|%s|%s|%d|%s|%s", host, svc, notifType, state, notifNum, contact, cmd)
+}
+
+func (d *Daemon) hasStickyAckLocked(obj domain.ObjectType, hostName, svcDesc string) bool {
+	for _, a := range d.acks {
+		if a.Active && a.Sticky && a.ObjectType == obj && a.HostName == hostName && a.ServiceDesc == svcDesc {
+			return true
+		}
+	}
+	return false
+}
+
+// finalizeCheckPipelineLocked executes Steps 2 and 3 of the 3-step pipeline:
+//   - Step 2: graph.AnalyzeAt (honoring DependencyPeriod and NotificationFailureCriteria)
+//   - Step 3: fsm.EvaluateHostNotifications / fsm.EvaluateServiceNotifications
+//
+// and emits the final post-graph/post-notification BrokHostStatus / BrokServiceStatus snapshots.
+func (d *Daemon) finalizeCheckPipelineLocked(
+	anyStateChanged bool,
+	outcomes []pendingOutcome,
+	now time.Time,
+	pending *[]pendingBrok,
+	outboxOps *[]outboxOp,
+) {
+	var graphRes graph.AnalysisResult
+	if anyStateChanged && d.depGraph != nil {
+		graphRes = graph.AnalyzeAt(d.depGraph, d.hosts, d.svcs, d.periods, now)
+		for _, hName := range graphRes.ChangedHosts {
+			if h, ok := d.hosts[hName]; ok {
+				h.UpdatedAt = now
+			}
+		}
+		for _, key := range graphRes.ChangedServices {
+			if s, ok := d.svcs[key]; ok {
+				s.UpdatedAt = now
+			}
+		}
+	}
+
+	for _, po := range outcomes {
+		if po.objectType == domain.ObjectHost {
+			cfg, okC := d.hostCfg[po.hostName]
+			st, okS := d.hosts[po.hostName]
 			if !okC || !okS {
 				continue
 			}
-			// SuppressImpactAlerts uses the freshly recomputed impact graph so even
-			// the very first PROBLEM alert of a newly impacted node is suppressed.
-			if d.opts.SuppressImpactAlerts && dn.event.Type == domain.NotificationProblem && st.IsImpact && !st.IsProblem {
-				continue
+			ctx := d.buildFSMEvalContextLocked(
+				now,
+				d.resolveResultModsLocked(cfg.ResultModulations),
+				d.resolveBIModsLocked(cfg.BIModulations),
+			)
+			for _, ev := range fsm.EvaluateHostNotifications(st, cfg, po.outcome, d.hostEscs[cfg.Name], ctx) {
+				d.enqueueHostNotificationsLocked(cfg, st, ev, "", "", now, outboxOps)
 			}
-			d.enqueueHostNotificationsLocked(cfg, st, dn.event, dn.author, dn.comment, now, outboxOps)
 			continue
 		}
-		key := domain.ServiceKey{HostName: dn.hostName, Description: dn.serviceDesc}
+		key := domain.ServiceKey{HostName: po.hostName, Description: po.serviceDesc}
 		cfg, okC := d.svcCfg[key]
 		st, okS := d.svcs[key]
 		if !okC || !okS {
 			continue
 		}
-		if d.opts.SuppressImpactAlerts && dn.event.Type == domain.NotificationProblem && st.IsImpact && !st.IsProblem {
+		ctx := d.buildFSMEvalContextLocked(
+			now,
+			d.resolveResultModsLocked(cfg.ResultModulations),
+			d.resolveBIModsLocked(cfg.BIModulations),
+		)
+		for _, ev := range fsm.EvaluateServiceNotifications(st, cfg, po.outcome, d.svcEscs[key], ctx) {
+			d.enqueueServiceNotificationsLocked(cfg, st, ev, "", "", now, outboxOps)
+		}
+	}
+
+	if len(outcomes) == 0 && len(graphRes.ChangedHosts) == 0 && len(graphRes.ChangedServices) == 0 {
+		return
+	}
+	if len(outcomes) == 1 && len(graphRes.ChangedHosts) == 0 && len(graphRes.ChangedServices) == 0 {
+		po := outcomes[0]
+		if po.objectType == domain.ObjectHost {
+			if st, ok := d.hosts[po.hostName]; ok {
+				*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+			}
+		} else if st, ok := d.svcs[domain.ServiceKey{HostName: po.hostName, Description: po.serviceDesc}]; ok {
+			*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+		}
+		return
+	}
+
+	emittedHosts := make(map[string]struct{}, len(graphRes.ChangedHosts)+len(outcomes))
+	emittedSvcs := make(map[domain.ServiceKey]struct{}, len(graphRes.ChangedServices)+len(outcomes))
+	// Walk backwards so duplicate entries for the same object in a single batch emit once.
+	for i := len(outcomes) - 1; i >= 0; i-- {
+		po := outcomes[i]
+		if po.objectType == domain.ObjectHost {
+			if _, done := emittedHosts[po.hostName]; done {
+				continue
+			}
+			emittedHosts[po.hostName] = struct{}{}
+			if st, ok := d.hosts[po.hostName]; ok {
+				*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+			}
 			continue
 		}
-		d.enqueueServiceNotificationsLocked(cfg, st, dn.event, dn.author, dn.comment, now, outboxOps)
+		key := domain.ServiceKey{HostName: po.hostName, Description: po.serviceDesc}
+		if _, done := emittedSvcs[key]; done {
+			continue
+		}
+		emittedSvcs[key] = struct{}{}
+		if st, ok := d.svcs[key]; ok {
+			*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+		}
+	}
+	for _, hName := range graphRes.ChangedHosts {
+		if _, done := emittedHosts[hName]; done {
+			continue
+		}
+		emittedHosts[hName] = struct{}{}
+		if h, ok := d.hosts[hName]; ok {
+			*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: h.Clone()})
+		}
+	}
+	for _, key := range graphRes.ChangedServices {
+		if _, done := emittedSvcs[key]; done {
+			continue
+		}
+		emittedSvcs[key] = struct{}{}
+		if s, ok := d.svcs[key]; ok {
+			*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: s.Clone()})
+		}
 	}
 }
 
@@ -61,7 +164,7 @@ func (d *Daemon) applyCheckResultLocked(
 	now time.Time,
 	pending *[]pendingBrok,
 	outboxOps *[]outboxOp,
-	deferred *[]deferredNotification,
+	outcomes *[]pendingOutcome,
 ) bool {
 	if len(res.Perfdata) == 0 && strings.TrimSpace(res.PerfdataRaw) != "" {
 		if parsed, err := perfdata.Parse(res.PerfdataRaw); err == nil {
@@ -98,26 +201,29 @@ func (d *Daemon) applyCheckResultLocked(
 			d.resolveResultModsLocked(evalCfg.ResultModulations),
 			d.resolveBIModsLocked(evalCfg.BIModulations),
 		)
-		tr := fsm.EvaluateHostCheck(st, evalCfg, res, d.hostEscs[cfg.Name], ctx)
+		if st.Acknowledged {
+			ctx.AckSticky = d.hasStickyAckLocked(domain.ObjectHost, cfg.Name, "")
+		}
+		outcome := fsm.ApplyHostCheck(st, evalCfg, res, ctx)
 		st.EventHandler = cfg.EventHandler
-		st.EventHandlerEnabled = cfg.EventHandlerEnabled
 		st.ActiveModulations = mergeUniqueStrings(checkMods, st.ActiveModulations)
-		if tr.ClearAck {
+		if outcome.ClearNonStickyAck {
+			d.clearNonStickyAcksLocked(domain.ObjectHost, cfg.Name, "", now, pending)
+		}
+		if outcome.ClearAck {
 			d.clearNonPersistentAcksLocked(domain.ObjectHost, cfg.Name, "", now, pending)
 		}
-		if tr.HistoryEntry != nil {
-			*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *tr.HistoryEntry})
+		if outcome.HistoryEntry != nil {
+			*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *outcome.HistoryEntry})
 		}
-		if tr.EventHandler != nil {
-			d.enqueueHostEventHandlerLocked(cfg, st, tr.EventHandler, now, outboxOps)
+		if outcome.EventHandler != nil {
+			d.enqueueHostEventHandlerLocked(cfg, st, outcome.EventHandler, now, outboxOps)
 		}
-		for _, n := range tr.Notifications {
-			*deferred = append(*deferred, deferredNotification{
-				objectType: domain.ObjectHost,
-				hostName:   cfg.Name,
-				event:      n,
-			})
-		}
+		*outcomes = append(*outcomes, pendingOutcome{
+			objectType: domain.ObjectHost,
+			hostName:   cfg.Name,
+			outcome:    outcome,
+		})
 		if len(res.Perfdata) > 0 {
 			appendPerfdataPending(pending, cfg.Name, "", res.Perfdata, res.CheckTime)
 		}
@@ -130,8 +236,7 @@ func (d *Daemon) applyCheckResultLocked(
 			st.NextCheck = &due
 			d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", cfg.Realm, due, false)
 		}
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
-		return prevState != st.State || tr.StateChanged
+		return prevState != st.State || outcome.StateChanged
 	}
 
 	key := domain.ServiceKey{HostName: res.HostName, Description: res.ServiceDesc}
@@ -164,27 +269,30 @@ func (d *Daemon) applyCheckResultLocked(
 		d.resolveResultModsLocked(evalCfg.ResultModulations),
 		d.resolveBIModsLocked(evalCfg.BIModulations),
 	)
-	tr := fsm.EvaluateServiceCheck(st, evalCfg, res, d.svcEscs[key], ctx)
+	if st.Acknowledged {
+		ctx.AckSticky = d.hasStickyAckLocked(domain.ObjectService, cfg.HostName, cfg.Description)
+	}
+	outcome := fsm.ApplyServiceCheck(st, evalCfg, res, ctx)
 	st.EventHandler = cfg.EventHandler
-	st.EventHandlerEnabled = cfg.EventHandlerEnabled
 	st.ActiveModulations = mergeUniqueStrings(checkMods, st.ActiveModulations)
-	if tr.ClearAck {
+	if outcome.ClearNonStickyAck {
+		d.clearNonStickyAcksLocked(domain.ObjectService, cfg.HostName, cfg.Description, now, pending)
+	}
+	if outcome.ClearAck {
 		d.clearNonPersistentAcksLocked(domain.ObjectService, cfg.HostName, cfg.Description, now, pending)
 	}
-	if tr.HistoryEntry != nil {
-		*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *tr.HistoryEntry})
+	if outcome.HistoryEntry != nil {
+		*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *outcome.HistoryEntry})
 	}
-	if tr.EventHandler != nil {
-		d.enqueueServiceEventHandlerLocked(cfg, st, tr.EventHandler, now, outboxOps)
+	if outcome.EventHandler != nil {
+		d.enqueueServiceEventHandlerLocked(cfg, st, outcome.EventHandler, now, outboxOps)
 	}
-	for _, n := range tr.Notifications {
-		*deferred = append(*deferred, deferredNotification{
-			objectType:  domain.ObjectService,
-			hostName:    cfg.HostName,
-			serviceDesc: cfg.Description,
-			event:       n,
-		})
-	}
+	*outcomes = append(*outcomes, pendingOutcome{
+		objectType:  domain.ObjectService,
+		hostName:    cfg.HostName,
+		serviceDesc: cfg.Description,
+		outcome:     outcome,
+	})
 	if len(res.Perfdata) > 0 {
 		appendPerfdataPending(pending, cfg.HostName, cfg.Description, res.Perfdata, res.CheckTime)
 	}
@@ -197,8 +305,7 @@ func (d *Daemon) applyCheckResultLocked(
 		st.NextCheck = &due
 		d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, due, false)
 	}
-	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
-	return prevState != st.State || tr.StateChanged
+	return prevState != st.State || outcome.StateChanged
 }
 
 func (d *Daemon) markDirtyBPsLocked(dirtyBPs *map[domain.ServiceKey]struct{}, objType domain.ObjectType, hostName, svcDesc string) {
@@ -221,81 +328,127 @@ func (d *Daemon) markDirtyBPsLocked(dirtyBPs *map[domain.ServiceKey]struct{}, ob
 	}
 }
 
-func (d *Daemon) evaluateBPRulesLocked(now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, deferred *[]deferredNotification) {
+func (d *Daemon) evaluateBPRulesLocked(now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) bool {
 	if len(d.bpCompiled) == 0 {
-		return
+		return false
 	}
 	all := make(map[domain.ServiceKey]struct{}, len(d.bpCompiled))
 	for k := range d.bpCompiled {
 		all[k] = struct{}{}
 	}
-	d.evaluateDirtyBPRulesLocked(all, now, pending, outboxOps, deferred)
+	return d.evaluateDirtyBPRulesLocked(all, now, pending, outboxOps, outcomes)
 }
 
-func (d *Daemon) evaluateDirtyBPRulesLocked(dirty map[domain.ServiceKey]struct{}, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, deferred *[]deferredNotification) {
+func (d *Daemon) evalSingleBPRuleLocked(
+	key domain.ServiceKey,
+	lookup bprule.StateLookup,
+	now time.Time,
+	pending *[]pendingBrok,
+	outboxOps *[]outboxOp,
+	outcomes *[]pendingOutcome,
+) (stateChanged bool, updated bool, parents []domain.ServiceKey) {
+	compiled := d.bpCompiled[key]
+	cfg := d.svcCfg[key]
+	st := d.svcs[key]
+	if compiled == nil || st == nil {
+		return false, false, nil
+	}
+	if st.State == domain.ServicePending && d.hasPendingDepLocked(compiled.Dependencies) {
+		return false, false, nil
+	}
+	eval := compiled.Evaluate(lookup)
+	prevState := st.State
+	prevExpl := st.BPExplanation
+	if prevState == eval.State && prevExpl == eval.Explanation && st.StateType == domain.StateHard {
+		return false, false, nil
+	}
+	res := domain.CheckResult{
+		ObjectType:  domain.ObjectService,
+		HostName:    key.HostName,
+		ServiceDesc: key.Description,
+		ExitCode:    int(eval.State),
+		Output:      fmt.Sprintf("BP %s - %s", eval.State.String(), eval.Explanation),
+		CheckTime:   now,
+		Passive:     true,
+	}
+	ctx := d.buildFSMEvalContextLocked(
+		now,
+		d.resolveResultModsLocked(cfg.ResultModulations),
+		d.resolveBIModsLocked(cfg.BIModulations),
+	)
+	if st.Acknowledged {
+		ctx.AckSticky = d.hasStickyAckLocked(domain.ObjectService, cfg.HostName, cfg.Description)
+	}
+	outcome := fsm.ApplyServiceCheck(st, cfg, res, ctx)
+	st.EventHandler = cfg.EventHandler
+	st.BPExplanation = eval.Explanation
+	if outcome.ClearNonStickyAck {
+		d.clearNonStickyAcksLocked(domain.ObjectService, cfg.HostName, cfg.Description, now, pending)
+	}
+	if outcome.ClearAck {
+		d.clearNonPersistentAcksLocked(domain.ObjectService, cfg.HostName, cfg.Description, now, pending)
+	}
+	stateChanged = prevState != st.State || outcome.StateChanged
+	updated = stateChanged || prevExpl != eval.Explanation
+	if !updated {
+		return false, false, nil
+	}
+	if outcome.HistoryEntry != nil {
+		*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *outcome.HistoryEntry})
+	}
+	if outcome.EventHandler != nil {
+		d.enqueueServiceEventHandlerLocked(cfg, st, outcome.EventHandler, now, outboxOps)
+	}
+	*outcomes = append(*outcomes, pendingOutcome{
+		objectType:  domain.ObjectService,
+		hostName:    cfg.HostName,
+		serviceDesc: cfg.Description,
+		outcome:     outcome,
+	})
+	return stateChanged, true, d.bpByDep[bprule.NodeID{HostName: key.HostName, ServiceDesc: key.Description}]
+}
+
+func (d *Daemon) evaluateDirtyBPRulesLocked(dirty map[domain.ServiceKey]struct{}, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) bool {
 	if len(dirty) == 0 || len(d.bpCompiled) == 0 {
-		return
+		return false
 	}
 	lookup := d.stateLookupLocked()
+	anyStateChanged := false
+
+	// DAG path: single topological pass over cached bpOrder (leaves before dependents).
+	if !d.bpCyclic && len(d.bpOrder) > 0 {
+		for _, key := range d.bpOrder {
+			if _, ok := dirty[key]; !ok {
+				continue
+			}
+			sc, upd, parents := d.evalSingleBPRuleLocked(key, lookup, now, pending, outboxOps, outcomes)
+			if sc {
+				anyStateChanged = true
+			}
+			if upd {
+				for _, pk := range parents {
+					dirty[pk] = struct{}{}
+				}
+			}
+		}
+		return anyStateChanged
+	}
+
+	// Cyclic fallback: bounded iterative propagation.
 	curDirty := dirty
 	for range 3 {
 		var nextDirty map[domain.ServiceKey]struct{}
 		for key := range curDirty {
-			compiled := d.bpCompiled[key]
-			cfg := d.svcCfg[key]
-			st := d.svcs[key]
-			if compiled == nil || st == nil {
-				continue
+			sc, upd, parents := d.evalSingleBPRuleLocked(key, lookup, now, pending, outboxOps, outcomes)
+			if sc {
+				anyStateChanged = true
 			}
-			if st.State == domain.ServicePending && d.hasPendingDepLocked(compiled.Dependencies) {
-				continue
-			}
-			eval := compiled.Evaluate(lookup)
-			prevState := st.State
-			prevExpl := st.BPExplanation
-			if prevState == eval.State && prevExpl == eval.Explanation && st.StateType == domain.StateHard {
-				continue
-			}
-			res := domain.CheckResult{
-				ObjectType:  domain.ObjectService,
-				HostName:    key.HostName,
-				ServiceDesc: key.Description,
-				ExitCode:    int(eval.State),
-				Output:      fmt.Sprintf("BP %s - %s", eval.State.String(), eval.Explanation),
-				CheckTime:   now,
-				Passive:     true,
-			}
-			tr := fsm.EvaluateServiceCheck(st, cfg, res, d.svcEscs[key], d.buildFSMEvalContextLocked(
-				now,
-				d.resolveResultModsLocked(cfg.ResultModulations),
-				d.resolveBIModsLocked(cfg.BIModulations),
-			))
-			st.EventHandler = cfg.EventHandler
-			st.EventHandlerEnabled = cfg.EventHandlerEnabled
-			st.BPExplanation = eval.Explanation
-			if tr.StateChanged || prevState != st.State || prevExpl != eval.Explanation {
-				if tr.HistoryEntry != nil {
-					*pending = append(*pending, pendingBrok{typ: domain.BrokStateHistory, ts: now, payload: *tr.HistoryEntry})
+			if upd && len(parents) > 0 {
+				if nextDirty == nil {
+					nextDirty = make(map[domain.ServiceKey]struct{}, len(parents))
 				}
-				if tr.EventHandler != nil {
-					d.enqueueServiceEventHandlerLocked(cfg, st, tr.EventHandler, now, outboxOps)
-				}
-				for _, n := range tr.Notifications {
-					*deferred = append(*deferred, deferredNotification{
-						objectType:  domain.ObjectService,
-						hostName:    cfg.HostName,
-						serviceDesc: cfg.Description,
-						event:       n,
-					})
-				}
-				*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
-				if parents := d.bpByDep[bprule.NodeID{HostName: key.HostName, ServiceDesc: key.Description}]; len(parents) > 0 {
-					if nextDirty == nil {
-						nextDirty = make(map[domain.ServiceKey]struct{}, len(parents))
-					}
-					for _, pk := range parents {
-						nextDirty[pk] = struct{}{}
-					}
+				for _, pk := range parents {
+					nextDirty[pk] = struct{}{}
 				}
 			}
 		}
@@ -304,6 +457,7 @@ func (d *Daemon) evaluateDirtyBPRulesLocked(dirty map[domain.ServiceKey]struct{}
 		}
 		curDirty = nextDirty
 	}
+	return anyStateChanged
 }
 
 func (d *Daemon) hasPendingDepLocked(deps []bprule.NodeID) bool {
@@ -319,25 +473,6 @@ func (d *Daemon) hasPendingDepLocked(deps []bprule.NodeID) bool {
 		}
 	}
 	return false
-}
-
-func (d *Daemon) recomputeImpactGraphLocked(now time.Time, pending *[]pendingBrok) {
-	if d.depGraph == nil {
-		return
-	}
-	res := graph.Analyze(d.depGraph, d.hosts, d.svcs)
-	for _, hName := range res.ChangedHosts {
-		if h, ok := d.hosts[hName]; ok {
-			h.UpdatedAt = now
-			*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: h.Clone()})
-		}
-	}
-	for _, key := range res.ChangedServices {
-		if s, ok := d.svcs[key]; ok {
-			s.UpdatedAt = now
-			*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: s.Clone()})
-		}
-	}
 }
 
 func (d *Daemon) applyCheckModulationsLocked(modNames []string, now time.Time) (string, string) {
@@ -507,6 +642,27 @@ func contactOptionAllowed(opts []string, code string) bool {
 		fsm.OptionAllowed(opts, "s")
 }
 
+type lockedOnDemandLookup struct {
+	d *Daemon
+}
+
+func (l lockedOnDemandLookup) LookupHost(name string) (*domain.Host, *domain.HostStatus) {
+	st := l.d.hosts[name]
+	if h, ok := l.d.hostCfg[name]; ok {
+		return &h, st
+	}
+	return nil, st
+}
+
+func (l lockedOnDemandLookup) LookupService(host, desc string) (*domain.Service, *domain.ServiceStatus) {
+	key := domain.ServiceKey{HostName: host, Description: desc}
+	st := l.d.svcs[key]
+	if s, ok := l.d.svcCfg[key]; ok {
+		return &s, st
+	}
+	return nil, st
+}
+
 // resolveCommandStrictLocked resolves macros and tokenizes argv strictly.
 // When macro.ResolveArgs fails, it fails closed (returns resolveErr != nil) rather
 // than falling back to unsafe CommandLine re-splitting.
@@ -536,6 +692,7 @@ func (d *Daemon) resolveCommandStrictLocked(
 		Service:             svc,
 		ServiceStatus:       svcSt,
 		Contact:             contact,
+		OnDemand:            lockedOnDemandLookup{d: d},
 		NotificationType:    notifType,
 		NotificationComment: notifComment,
 		NotificationAuthor:  notifAuthor,
@@ -600,7 +757,7 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 				cmdArgs = []string{"builtin://notify_log"}
 			}
 			cmdName, _ := macro.SplitCommandCall(cmdSpec)
-			reqID := d.nextReqID("act-")
+			reqID := uuid.NewString()
 			req := domain.NotificationRequest{
 				ID:               reqID,
 				Kind:             domain.NotificationKindNotification,
@@ -621,8 +778,7 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 				Realm:            cfg.Realm,
 				Scheduler:        d.opts.Name,
 			}
-			idemKey := fmt.Sprintf("%s:host:%s:%s:%s:%d:%s:%d",
-				d.opts.Name, cfg.Name, ev.Type, cname, ev.Number, cmdName, now.UnixNano())
+			idemKey := notificationIdempotencyKey(cfg.Name, "", ev.Type, ev.State, ev.Number, cname, cmdName)
 			d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
 		}
 	}
@@ -662,7 +818,7 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 				cmdArgs = []string{"builtin://notify_log"}
 			}
 			cmdName, _ := macro.SplitCommandCall(cmdSpec)
-			reqID := d.nextReqID("act-")
+			reqID := uuid.NewString()
 			req := domain.NotificationRequest{
 				ID:               reqID,
 				Kind:             domain.NotificationKindNotification,
@@ -684,8 +840,7 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 				Realm:            cfg.Realm,
 				Scheduler:        d.opts.Name,
 			}
-			idemKey := fmt.Sprintf("%s:svc:%s:%s:%s:%s:%d:%s:%d",
-				d.opts.Name, cfg.HostName, cfg.Description, ev.Type, cname, ev.Number, cmdName, now.UnixNano())
+			idemKey := notificationIdempotencyKey(cfg.HostName, cfg.Description, ev.Type, ev.State, ev.Number, cname, cmdName)
 			d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
 		}
 	}
@@ -805,6 +960,7 @@ func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostS
 			mctx := macro.Context{
 				Host:             &hostCopy,
 				HostStatus:       st,
+				OnDemand:         lockedOnDemandLookup{d: d},
 				NotificationType: domain.NotificationEventHandler,
 				UserMacros:       d.userMacros,
 				Now:              now,
@@ -826,7 +982,7 @@ func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostS
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	reqID := d.nextReqID("act-")
+	reqID := uuid.NewString()
 	req := domain.NotificationRequest{
 		ID:               reqID,
 		Kind:             domain.NotificationKindEventHandler,
@@ -843,7 +999,7 @@ func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostS
 		Realm:            cfg.Realm,
 		Scheduler:        d.opts.Name,
 	}
-	idemKey := fmt.Sprintf("%s:eh:host:%s:%s:%d:%d", d.opts.Name, cfg.Name, cmdName, ev.Attempt, now.UnixNano())
+	idemKey := notificationIdempotencyKey(cfg.Name, "", domain.NotificationEventHandler, ev.State, ev.Attempt, "", cmdName)
 	d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
 	d.statActionsQueued.Store(int64(d.actionCount))
 }
@@ -870,6 +1026,7 @@ func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain
 				HostStatus:       hSt,
 				Service:          &svcCopy,
 				ServiceStatus:    st,
+				OnDemand:         lockedOnDemandLookup{d: d},
 				NotificationType: domain.NotificationEventHandler,
 				UserMacros:       d.userMacros,
 				Now:              now,
@@ -891,7 +1048,7 @@ func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	reqID := d.nextReqID("act-")
+	reqID := uuid.NewString()
 	req := domain.NotificationRequest{
 		ID:               reqID,
 		Kind:             domain.NotificationKindEventHandler,
@@ -909,9 +1066,218 @@ func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain
 		Realm:            cfg.Realm,
 		Scheduler:        d.opts.Name,
 	}
-	idemKey := fmt.Sprintf("%s:eh:svc:%s:%s:%s:%d:%d", d.opts.Name, cfg.HostName, cfg.Description, cmdName, ev.Attempt, now.UnixNano())
+	idemKey := notificationIdempotencyKey(cfg.HostName, cfg.Description, domain.NotificationEventHandler, ev.State, ev.Attempt, "", cmdName)
 	d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
 	d.statActionsQueued.Store(int64(d.actionCount))
+}
+
+func (d *Daemon) enqueueHostCustomNotificationLocked(cfg domain.Host, st *domain.HostStatus, author, comment string, forced, broadcast bool, now time.Time, outboxOps *[]outboxOp) {
+	if !forced {
+		if !st.NotificationsEnabled || st.InDowntime {
+			return
+		}
+		if cfg.NotificationPeriod != "" && d.periods != nil && !d.periods.IsActive(cfg.NotificationPeriod, now) {
+			return
+		}
+	}
+	contacts := d.expandContactsLocked(cfg.Contacts, cfg.ContactGroups)
+	if broadcast {
+		for _, esc := range d.hostEscs[cfg.Name] {
+			contacts = mergeUniqueStrings(contacts, d.expandContactsLocked(esc.Contacts, esc.ContactGroups))
+		}
+		sort.Strings(contacts)
+	}
+	effectiveBI := st.EffectiveBusinessImpact
+	if len(st.Impacts) == 0 || st.BusinessImpact > effectiveBI {
+		effectiveBI = st.BusinessImpact
+	}
+	for _, cname := range contacts {
+		c, ok := d.contacts[cname]
+		if !ok {
+			continue
+		}
+		var cmdSpecs []string
+		if forced {
+			cmdSpecs = d.selectForcedHostNotificationCommandsLocked(c, effectiveBI)
+		} else {
+			if !c.HostNotificationsEnabled || d.isContactInDowntimeLocked(cname, now) {
+				continue
+			}
+			cmdSpecs = d.selectHostNotificationCommandsLocked(c, effectiveBI, "", now)
+		}
+		for _, cmdSpec := range cmdSpecs {
+			cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(cmdSpec, &cfg, st, nil, nil, cname, "CUSTOM", comment, author, now)
+			if err != nil {
+				continue
+			}
+			if !found || cmdLine == "" {
+				cmdLine = "builtin://notify_log"
+				cmdArgs = []string{"builtin://notify_log"}
+			}
+			cmdName, _ := macro.SplitCommandCall(cmdSpec)
+			reqID := uuid.NewString()
+			req := domain.NotificationRequest{
+				ID:               reqID,
+				Kind:             domain.NotificationKindNotification,
+				ObjectType:       domain.ObjectHost,
+				HostName:         cfg.Name,
+				NotificationType: "CUSTOM",
+				State:            st.State.String(),
+				Output:           st.Output,
+				ContactName:      cname,
+				ContactEmail:     c.Email,
+				CommandName:      cmdName,
+				CommandLine:      cmdLine,
+				CommandArgs:      cmdArgs,
+				Author:           author,
+				Comment:          comment,
+				Timeout:          10 * time.Second,
+				CreatedAt:        now,
+				Realm:            cfg.Realm,
+				Scheduler:        d.opts.Name,
+			}
+			idemKey := notificationIdempotencyKey(cfg.Name, "", "CUSTOM", st.State.String(), 0, cname, cmdName) + "|" + reqID
+			d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
+		}
+	}
+	d.statActionsQueued.Store(int64(d.actionCount))
+}
+
+func (d *Daemon) enqueueServiceCustomNotificationLocked(cfg domain.Service, st *domain.ServiceStatus, author, comment string, forced, broadcast bool, now time.Time, outboxOps *[]outboxOp) {
+	if !forced {
+		if !st.NotificationsEnabled || st.InDowntime {
+			return
+		}
+		if cfg.NotificationPeriod != "" && d.periods != nil && !d.periods.IsActive(cfg.NotificationPeriod, now) {
+			return
+		}
+	}
+	contacts := d.expandContactsLocked(cfg.Contacts, cfg.ContactGroups)
+	if broadcast {
+		for _, esc := range d.svcEscs[cfg.Key()] {
+			contacts = mergeUniqueStrings(contacts, d.expandContactsLocked(esc.Contacts, esc.ContactGroups))
+		}
+		sort.Strings(contacts)
+	}
+	effectiveBI := st.EffectiveBusinessImpact
+	if len(st.Impacts) == 0 || st.BusinessImpact > effectiveBI {
+		effectiveBI = st.BusinessImpact
+	}
+	hCfg := d.hostCfg[cfg.HostName]
+	hSt := d.hosts[cfg.HostName]
+	for _, cname := range contacts {
+		c, ok := d.contacts[cname]
+		if !ok {
+			continue
+		}
+		var cmdSpecs []string
+		if forced {
+			cmdSpecs = d.selectForcedServiceNotificationCommandsLocked(c, effectiveBI)
+		} else {
+			if !c.ServiceNotificationsEnabled || d.isContactInDowntimeLocked(cname, now) {
+				continue
+			}
+			cmdSpecs = d.selectServiceNotificationCommandsLocked(c, effectiveBI, "", now)
+		}
+		for _, cmdSpec := range cmdSpecs {
+			cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(cmdSpec, &hCfg, hSt, &cfg, st, cname, "CUSTOM", comment, author, now)
+			if err != nil {
+				continue
+			}
+			if !found || cmdLine == "" {
+				cmdLine = "builtin://notify_log"
+				cmdArgs = []string{"builtin://notify_log"}
+			}
+			cmdName, _ := macro.SplitCommandCall(cmdSpec)
+			reqID := uuid.NewString()
+			req := domain.NotificationRequest{
+				ID:               reqID,
+				Kind:             domain.NotificationKindNotification,
+				ObjectType:       domain.ObjectService,
+				HostName:         cfg.HostName,
+				ServiceDesc:      cfg.Description,
+				NotificationType: "CUSTOM",
+				State:            st.State.String(),
+				Output:           st.Output,
+				ContactName:      cname,
+				ContactEmail:     c.Email,
+				CommandName:      cmdName,
+				CommandLine:      cmdLine,
+				CommandArgs:      cmdArgs,
+				Author:           author,
+				Comment:          comment,
+				Timeout:          10 * time.Second,
+				CreatedAt:        now,
+				Realm:            cfg.Realm,
+				Scheduler:        d.opts.Name,
+			}
+			idemKey := notificationIdempotencyKey(cfg.HostName, cfg.Description, "CUSTOM", st.State.String(), 0, cname, cmdName) + "|" + reqID
+			d.enqueueActionWithOutboxLocked(req, idemKey, now, outboxOps)
+		}
+	}
+	d.statActionsQueued.Store(int64(d.actionCount))
+}
+
+func (d *Daemon) selectForcedHostNotificationCommandsLocked(c domain.Contact, effectiveBI domain.BusinessImpact) []string {
+	if len(c.NotificationWays) == 0 {
+		if len(c.HostNotificationCommands) > 0 {
+			return c.HostNotificationCommands
+		}
+		return []string{"notify-log"}
+	}
+	var cmds []string
+	for _, wayName := range c.NotificationWays {
+		way, ok := d.notificationWays[wayName]
+		if !ok || effectiveBI < way.MinBusinessImpact {
+			continue
+		}
+		wayCmds := way.HostNotificationCommands
+		if len(wayCmds) == 0 {
+			wayCmds = c.HostNotificationCommands
+		}
+		if len(wayCmds) == 0 {
+			wayCmds = []string{"notify-log"}
+		}
+		cmds = append(cmds, wayCmds...)
+	}
+	if len(cmds) == 0 {
+		if len(c.HostNotificationCommands) > 0 {
+			return c.HostNotificationCommands
+		}
+		return []string{"notify-log"}
+	}
+	return cmds
+}
+
+func (d *Daemon) selectForcedServiceNotificationCommandsLocked(c domain.Contact, effectiveBI domain.BusinessImpact) []string {
+	if len(c.NotificationWays) == 0 {
+		if len(c.ServiceNotificationCommands) > 0 {
+			return c.ServiceNotificationCommands
+		}
+		return []string{"notify-log"}
+	}
+	var cmds []string
+	for _, wayName := range c.NotificationWays {
+		way, ok := d.notificationWays[wayName]
+		if !ok || effectiveBI < way.MinBusinessImpact {
+			continue
+		}
+		wayCmds := way.ServiceNotificationCommands
+		if len(wayCmds) == 0 {
+			wayCmds = c.ServiceNotificationCommands
+		}
+		if len(wayCmds) == 0 {
+			wayCmds = []string{"notify-log"}
+		}
+		cmds = append(cmds, wayCmds...)
+	}
+	if len(cmds) == 0 {
+		if len(c.ServiceNotificationCommands) > 0 {
+			return c.ServiceNotificationCommands
+		}
+		return []string{"notify-log"}
+	}
+	return cmds
 }
 
 func (d *Daemon) expandContactsLocked(direct, groups []string) []string {

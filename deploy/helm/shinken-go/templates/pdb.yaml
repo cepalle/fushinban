@@ -2,7 +2,11 @@
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $name := include "shinken-go.name" . -}}
-{{- $minAvailable := default 1 .Values.pdb.minAvailable -}}
+{{- $minAvailable := 1 -}}
+{{- if hasKey .Values.pdb "minAvailable" -}}
+{{- $minAvailable = .Values.pdb.minAvailable -}}
+{{- end -}}
+{{- $compOverrides := .Values.pdb.components | default dict -}}
 {{- if gt (int .Values.broker.replicas) 1 }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -12,7 +16,7 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 4 }}
 spec:
-  minAvailable: {{ $minAvailable }}
+  minAvailable: {{ if hasKey $compOverrides "broker" }}{{ index $compOverrides "broker" }}{{ else }}{{ $minAvailable }}{{ end }}
   selector:
     matchLabels:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 6 }}
@@ -27,7 +31,7 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 4 }}
 spec:
-  minAvailable: {{ $minAvailable }}
+  minAvailable: {{ if hasKey $compOverrides "poller" }}{{ index $compOverrides "poller" }}{{ else }}{{ $minAvailable }}{{ end }}
   selector:
     matchLabels:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "poller") | nindent 6 }}
@@ -42,7 +46,7 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "reactionner") | nindent 4 }}
 spec:
-  minAvailable: {{ $minAvailable }}
+  minAvailable: {{ if hasKey $compOverrides "reactionner" }}{{ index $compOverrides "reactionner" }}{{ else }}{{ $minAvailable }}{{ end }}
   selector:
     matchLabels:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "reactionner") | nindent 6 }}
@@ -57,12 +61,12 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 4 }}
 spec:
-  minAvailable: {{ $minAvailable }}
+  minAvailable: {{ if hasKey $compOverrides "receiver" }}{{ index $compOverrides "receiver" }}{{ else }}{{ $minAvailable }}{{ end }}
   selector:
     matchLabels:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 6 }}
 {{- end }}
-{{- if .Values.arbiter.spare.enabled }}
+{{- if and .Values.arbiter.spare.enabled (gt (int .Values.arbiter.primary.replicas) 0) (gt (int .Values.arbiter.spare.replicas) 0) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -72,14 +76,14 @@ metadata:
     {{- $labels | nindent 4 }}
     app.kubernetes.io/role: arbiter
 spec:
-  minAvailable: {{ $minAvailable }}
+  minAvailable: {{ if hasKey $compOverrides "arbiter" }}{{ index $compOverrides "arbiter" }}{{ else }}{{ $minAvailable }}{{ end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
       app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/role: arbiter
 {{- end }}
-{{- if .Values.scheduler.spare.enabled }}
+{{- if and .Values.scheduler.spare.enabled (gt (int .Values.scheduler.primary.replicas) 0) (gt (int .Values.scheduler.spare.replicas) 0) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -89,7 +93,7 @@ metadata:
     {{- $labels | nindent 4 }}
     app.kubernetes.io/role: scheduler
 spec:
-  minAvailable: {{ $minAvailable }}
+  minAvailable: {{ if hasKey $compOverrides "scheduler" }}{{ index $compOverrides "scheduler" }}{{ else }}{{ $minAvailable }}{{ end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: {{ $name }}
@@ -106,7 +110,7 @@ metadata:
     {{- $labels | nindent 4 }}
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "web") | nindent 4 }}
 spec:
-  minAvailable: {{ $minAvailable }}
+  minAvailable: {{ if hasKey $compOverrides "web" }}{{ index $compOverrides "web" }}{{ else }}{{ $minAvailable }}{{ end }}
   selector:
     matchLabels:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "web") | nindent 6 }}

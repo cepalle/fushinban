@@ -4,7 +4,7 @@ description: >-
   Perform a zero-loss migration from a legacy Shinken 2.x (Python) or Nagios 3/4 installation
   to Shinken-Go while preserving 100% of the original configuration untouched and importing all
   runtime state, active acknowledgements, downtimes, comments, alert/notification history, and
-  performance metrics into PostgreSQL 16. Use whenever the user asks to migrate an old Shinken
+  performance metrics into persistent storage. Use whenever the user asks to migrate an old Shinken
   or Nagios instance, convert legacy .cfg files, or import legacy retention/history/perfdata
   without losing any data or configuration.
 ---
@@ -24,7 +24,7 @@ Follow this strict 6-phase runbook to migrate an existing **Shinken 2.x** or **N
 1. **NEVER modify or delete the client's original legacy configuration directory in place.**
 2. **ALWAYS create a timestamped read-only backup + SHA-256 manifest** of ALL inputs — config (`/etc/shinken` or `/etc/nagios`), retention/state (`/var/lib/shinken`), logs (`/var/log/shinken`), and perfdata spools — before converting or importing anything.
 3. **ALWAYS verify object-count parity** (`hosts`, `services`, `contacts`, `commands`, `timeperiods`) between the legacy config and the migrated Shinken-Go config and abort on any mismatch before cutover.
-4. **ALWAYS dry-run the data import** (`shinken import-legacy-data --dry-run`) before writing to PostgreSQL 16, and pass PostgreSQL credentials via `SHINKEN_DATABASE_URL` environment variable (never `--database-url` CLI argv).
+4. **ALWAYS dry-run the data import** (`shinken import-legacy-data --dry-run`) before writing to the database, and pass database credentials via `SHINKEN_DATABASE_URL` environment variable (never `--database-url` CLI argv).
 
 ---
 
@@ -101,7 +101,7 @@ Confirm:
   - **Custom external plugins** (e.g. `check_custom_oracle.sh`): preserved untouched; copy them to `/opt/shinken-go/plugins` and run Poller/All-in-One with `--allow-external-plugins --plugin-dir /opt/shinken-go/plugins`.
   - **Legacy Python `.trig` triggers**: rewrite into safe declarative `define trigger { ... }` blocks in `/etc/shinken-go/advanced.cfg` (see `shinken-customize`).
   - **Legacy `poller_tag` / `reactionner_tag`**: map to `define realm` + `realm` on hosts/satellites if network segmentation is required.
-  - **Legacy `define module`**: verify each mapped native replacement (Livestatus `:6557`, NSCA `:5667`, PostgreSQL retention, React WebUI, OIDC SSO).
+  - **Legacy `define module`**: verify each mapped native replacement (Livestatus `:6557`, NSCA `:5667`, persistent retention, NOC Web Console, OIDC SSO).
 
 *(Tip: For smaller incremental imports into a live cluster, admins can also use **WebUI → Config & Validator → Legacy Auto-Converter & Importer** or `POST /api/v1/config/migrate` with `apply: true`.)*
 
@@ -109,11 +109,11 @@ Confirm:
 
 ## Phase 4 — Zero-Loss Runtime State, History & Perfdata Import
 
-Import **every** runtime object and historical record into PostgreSQL 16 BEFORE starting the new Schedulers so Schedulers hydrate 100% of existing state, silences, and acknowledgements on first boot!
+Import **every** runtime object and historical record into persistent storage BEFORE starting the new Schedulers so Schedulers hydrate 100% of existing state, silences, and acknowledgements on first boot!
 
-Always pass PostgreSQL credentials via the `SHINKEN_DATABASE_URL` environment variable rather than `--database-url` CLI flags so credentials are never exposed in `ps` / `/proc/*/cmdline`.
+Always pass database credentials via the `SHINKEN_DATABASE_URL` environment variable rather than `--database-url` CLI flags so credentials are never exposed in `ps` / `/proc/*/cmdline`.
 
-1. **Apply PostgreSQL 16 schema migrations**:
+1. **Apply database schema migrations**:
    ```bash
    export SHINKEN_DATABASE_URL="postgres://shinken:...@db.internal:5432/shinken?sslmode=require"
    shinken migrate
@@ -147,7 +147,7 @@ What is guaranteed preserved with zero loss:
 
 ## Phase 5 — Parallel Shadow Validation (Zero-Downtime Verification)
 
-1. Start Shinken-Go pointing at `/etc/shinken-go` and the migrated PostgreSQL 16 database (with notifications temporarily disabled or pointed to `builtin://notify_log` during shadow verification if old Shinken is still alerting).
+1. Start Shinken-Go pointing at `/etc/shinken-go` and the migrated database (with notifications temporarily disabled or pointed to `builtin://notify_log` during shadow verification if old Shinken is still alerting).
 2. Confirm Schedulers logged `hydrated runtime state from broker retention` with non-zero hosts/services/acks/downtimes/comments.
 3. Verify parity via API:
    - `GET /api/v1/overview` → `total_hosts` & `total_services` match legacy counts.

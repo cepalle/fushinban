@@ -50,11 +50,14 @@ jobs:
           go run ./cmd/shinken check-config --config-dir ./configs/demo
           go run ./cmd/shinken check-config --config-dir ./configs/cluster
           go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
+          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-nagios
           go run ./cmd/shinken packs list
-      - name: Run tests with race detector (including PG16 integration)
-        env:
-          SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
-        run: go test -race -count=1 ./...
+      - name: Run tests with race detector (including serialized PG16 integration)
+        shell: bash
+        run: |
+          go test -race -count=1 ./...
+          SHINKEN_TEST_DATABASE_URL="postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable" \
+            go test -race -count=1 -p=1 ./internal/store/postgres/... ./internal/daemon/cluster/...
       - name: Fuzz smoke pass (parser packages)
         shell: bash
         run: |
@@ -98,6 +101,7 @@ jobs:
           go run ./cmd/shinken check-config --config-dir ./configs/demo
           go run ./cmd/shinken check-config --config-dir ./configs/cluster
           go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
+          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-nagios
           go run ./cmd/shinken packs list
       - name: Run tests with race detector on Windows
         run: go test -race -count=1 ./...
@@ -126,6 +130,59 @@ jobs:
         run: npm run build
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
+      - name: Check OpenAPI <-> TypeScript types parity
+        working-directory: .
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const spec = fs.readFileSync('api/openapi.yaml', 'utf8');
+          const types = fs.readFileSync('web/src/api/types.ts', 'utf8');
+          const fail = (msg) => { console.error('ERROR:', msg); process.exit(1); };
+
+          if (!/^openapi:\s*3\./m.test(spec)) fail('api/openapi.yaml missing OpenAPI 3.x header');
+          for (const key of ['info:', 'paths:', 'components:']) {
+            if (!new RegExp('^' + key, 'm').test(spec)) fail(`api/openapi.yaml missing top-level ${key}`);
+          }
+          if (spec.includes('\t')) fail('api/openapi.yaml contains tab characters');
+
+          const schemaBlock = (name) => {
+            const re = new RegExp(`^    ${name}:\\r?\\n((?:(?:      .*)?\\r?\\n)+)`, 'm');
+            const m = spec.match(re);
+            if (!m) fail(`Missing schema ${name} in api/openapi.yaml`);
+            return m[1];
+          };
+          const tsInterface = (name) => {
+            const re = new RegExp(`export interface ${name}\\s*\\{([\\s\\S]*?)\\n\\}`);
+            const m = types.match(re);
+            if (!m) fail(`Missing interface ${name} in web/src/api/types.ts`);
+            return m[1];
+          };
+
+          for (const schema of ['CreateUserRequest', 'UpdateUserRequest']) {
+            const block = schemaBlock(schema);
+            if (!/password:[\s\S]*?minLength:\s*8/.test(block)) {
+              fail(`${schema}.password must specify minLength: 8 in api/openapi.yaml`);
+            }
+            if (!/password:[\s\S]*?maxLength:\s*72/.test(block)) {
+              fail(`${schema}.password must specify maxLength: 72 in api/openapi.yaml`);
+            }
+            const iface = tsInterface(schema);
+            if (!/password\??:\s*string;/.test(iface)) {
+              fail(`${schema}.password missing or unexpected type in web/src/api/types.ts`);
+            }
+          }
+
+          const dtBlock = schemaBlock('ScheduleContactDowntimeRequest');
+          const dtIface = tsInterface('ScheduleContactDowntimeRequest');
+          for (const field of ['start_time', 'end_time']) {
+            const specNullable = new RegExp(`${field}:\\r?\\n\\s+type:\\r?\\n\\s+- string\\r?\\n\\s+- "null"`).test(dtBlock);
+            const tsNullable = new RegExp(`${field}\\??:\\s*string\\s*\\|\\s*null;`).test(dtIface);
+            if (!specNullable || !tsNullable) {
+              fail(`Nullable parity mismatch for ScheduleContactDowntimeRequest.${field} (spec=${specNullable}, ts=${tsNullable})`);
+            }
+          }
+          console.log('OpenAPI <-> web/src/api/types.ts parity check passed.');
+          EOF
       - name: Build & verify GitHub Pages site
         working-directory: .
         run: node site/scripts/build.mjs
@@ -209,6 +266,81 @@ jobs:
           kubeconform -strict -summary /tmp/rendered-default.yaml
           kubeconform -strict -summary /tmp/rendered-strict-prod.yaml
           kubeconform -strict -summary -ignore-missing-schemas /tmp/rendered-strict-ext.yaml
+
+  helm-kind-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Build backend image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile
+          tags: shinken-ci-backend:kind
+          load: true
+          cache-from: type=gha,scope=e2e-backend
+      - name: Build web image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: Dockerfile.web
+          tags: shinken-ci-web:kind
+          load: true
+          cache-from: type=gha,scope=e2e-web
+      - name: Create kind cluster
+        uses: helm/kind-action@a1b0e391336a6ee6713a0583f8c6240d70863de3 # v1.12.0
+      - name: Load images into kind
+        run: |
+          kind load docker-image shinken-ci-backend:kind
+          kind load docker-image shinken-ci-web:kind
+      - name: Install Helm chart into kind and verify readiness
+        shell: bash
+        run: |
+          set -euo pipefail
+          helm upgrade --install shinken-smoke deploy/helm/shinken-go \
+            --namespace shinken-smoke --create-namespace \
+            --wait --timeout 5m \
+            --set images.backend.repository=shinken-ci-backend \
+            --set images.backend.tag=kind \
+            --set images.backend.pullPolicy=Never \
+            --set images.web.repository=shinken-ci-web \
+            --set images.web.tag=kind \
+            --set images.web.pullPolicy=Never \
+            --set security.strictSecrets=true \
+            --set security.rpcToken=kind-smoke-rpc-token-0123456789abcdef \
+            --set security.jwtSecret=kind-smoke-jwt-secret-0123456789abcdef \
+            --set security.adminPassword=kind-smoke-admin-pass-1234 \
+            --set postgresql.auth.password=kind-smoke-pg-pass-1234 \
+            --set config.includeDemoObjects=true \
+            --set affinity.podAntiAffinity=soft
+          kubectl -n shinken-smoke get pods -o wide
+          kubectl -n shinken-smoke wait --for=condition=Ready pod --all --timeout=120s
+          kubectl -n shinken-smoke port-forward svc/shinken-smoke-shinken-go-web 18085:80 >/tmp/pf-web.log 2>&1 &
+          pf_pid=$!
+          trap 'kill "${pf_pid}" >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18085/nginx-health >/dev/null 2>&1 \
+              && curl -fsS http://127.0.0.1:18085/readyz >/dev/null 2>&1; then
+              curl -fsS http://127.0.0.1:18085/readyz
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "ERROR: Helm kind smoke endpoints did not become ready" >&2
+          exit 1
+      - name: Dump pod diagnostics on failure
+        if: failure()
+        shell: bash
+        run: |
+          kubectl -n shinken-smoke get all -o wide || true
+          kubectl -n shinken-smoke describe pods || true
+          for pod in $(kubectl -n shinken-smoke get pods -o name 2>/dev/null || true); do
+            echo "=== LOGS: ${pod} ==="
+            kubectl -n shinken-smoke logs "${pod}" --all-containers --tail=80 || true
+          done
 
   compose-cluster-smoke:
     runs-on: ubuntu-latest

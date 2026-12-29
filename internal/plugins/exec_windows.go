@@ -30,6 +30,7 @@ const (
 	jobObjectLimitKillOnJobClose           = 0x00002000
 	processSetQuota                        = 0x0100
 	processTerminate                       = 0x0001
+	processSynchronize                     = 0x00100000
 	createSuspended                        = 0x00000004
 	th32csSnapThread                       = 0x00000004
 	threadSuspendResume                    = 0x0002
@@ -103,7 +104,7 @@ func createKillOnCloseJob() (syscall.Handle, error) {
 		unsafe.Sizeof(info),
 	)
 	if r2 == 0 {
-		_ = syscall.CloseHandle(job)
+		_ = syscall.CloseHandle(job) //nolint:errcheck // best-effort handle cleanup on setup failure
 		if e2 != nil && e2 != syscall.Errno(0) {
 			return 0, e2
 		}
@@ -112,21 +113,21 @@ func createKillOnCloseJob() (syscall.Handle, error) {
 	return job, nil
 }
 
-func assignPIDToJob(job syscall.Handle, pid int) error {
-	hProc, err := syscall.OpenProcess(processSetQuota|processTerminate, false, uint32(pid))
+func assignPIDToJob(job syscall.Handle, pid int) (syscall.Handle, error) {
+	hProc, err := syscall.OpenProcess(processSetQuota|processTerminate|processSynchronize, false, uint32(pid))
 	if err != nil {
-		return err
+		return 0, err
 	}
-	defer func() { _ = syscall.CloseHandle(hProc) }()
 
 	r1, _, e1 := procAssignProcessToJobObj.Call(uintptr(job), uintptr(hProc))
 	if r1 == 0 {
+		_ = syscall.CloseHandle(hProc) //nolint:errcheck // best-effort handle cleanup on setup failure
 		if e1 != nil && e1 != syscall.Errno(0) {
-			return e1
+			return 0, e1
 		}
-		return syscall.EINVAL
+		return 0, syscall.EINVAL
 	}
-	return nil
+	return hProc, nil
 }
 
 func resumeProcessMainThread(pid int) error {
@@ -134,7 +135,7 @@ func resumeProcessMainThread(pid int) error {
 	if err != nil {
 		return fmt.Errorf("snapshot threads: %w", err)
 	}
-	defer func() { _ = syscall.CloseHandle(snap) }()
+	defer func() { _ = syscall.CloseHandle(snap) }() //nolint:errcheck // best-effort Win32 snapshot handle cleanup
 
 	var te winThreadEntry32
 	te.Size = uint32(unsafe.Sizeof(te))
@@ -169,7 +170,7 @@ func resumeProcessMainThread(pid int) error {
 		}
 		return fmt.Errorf("OpenThread failed for tid %d", threadID)
 	}
-	defer func() { _ = syscall.CloseHandle(syscall.Handle(hThread)) }()
+	defer func() { _ = syscall.CloseHandle(syscall.Handle(hThread)) }() //nolint:errcheck // best-effort Win32 thread handle cleanup
 
 	rRes, _, eRes := procResumeThread.Call(hThread)
 	if uint32(rRes) == ^uint32(0) {
@@ -222,9 +223,9 @@ func runCommandWithTreeCleanup(_ context.Context, cmd *exec.Cmd) error {
 		jobMu.Unlock()
 		if h != 0 {
 			if terminate {
-				_ = terminateJobObject(h, 1)
+				_ = terminateJobObject(h, 1) //nolint:errcheck // best-effort job termination during cleanup
 			}
-			_ = syscall.CloseHandle(h)
+			_ = syscall.CloseHandle(h) //nolint:errcheck // best-effort Win32 job handle cleanup
 		}
 	}
 
@@ -235,8 +236,8 @@ func runCommandWithTreeCleanup(_ context.Context, cmd *exec.Cmd) error {
 		jobClosed = true
 		jobMu.Unlock()
 		if h != 0 {
-			_ = terminateJobObject(h, 1)
-			_ = syscall.CloseHandle(h)
+			_ = terminateJobObject(h, 1) //nolint:errcheck // best-effort job termination during cancellation
+			_ = syscall.CloseHandle(h)   //nolint:errcheck // best-effort Win32 job handle cleanup
 			return nil
 		}
 		if cmd.Process != nil {
@@ -250,6 +251,7 @@ func runCommandWithTreeCleanup(_ context.Context, cmd *exec.Cmd) error {
 		return err
 	}
 
+	var hChild syscall.Handle
 	if cmd.Process != nil {
 		// Hold jobMu across assignPIDToJob so cmd.Cancel cannot concurrently close the handle.
 		jobMu.Lock()
@@ -257,32 +259,50 @@ func runCommandWithTreeCleanup(_ context.Context, cmd *exec.Cmd) error {
 		h := job
 		var assignErr error
 		if !alreadyClosed && h != 0 {
-			assignErr = assignPIDToJob(h, cmd.Process.Pid)
+			hChild, assignErr = assignPIDToJob(h, cmd.Process.Pid)
 		}
 		jobMu.Unlock()
 
 		if alreadyClosed {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			_ = cmd.Process.Kill() //nolint:errcheck // best-effort kill of canceled suspended child
+			_ = cmd.Wait()         //nolint:errcheck // reap canceled child; primary cancellation error returned
 			return fmt.Errorf("command canceled before job assignment")
 		}
 		if assignErr != nil {
-			_ = cmd.Process.Kill()
+			_ = cmd.Process.Kill() //nolint:errcheck // best-effort kill after job assignment failure
 			closeJob(true)
-			_ = cmd.Wait()
+			_ = cmd.Wait() //nolint:errcheck // reap failed child; primary assign error returned
 			return fmt.Errorf("assign process to job object: %w", assignErr)
 		}
 		if err := resumeProcessMainThread(cmd.Process.Pid); err != nil {
+			_ = syscall.CloseHandle(hChild) //nolint:errcheck // best-effort Win32 process handle cleanup
 			closeJob(true)
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
+			_ = cmd.Process.Kill() //nolint:errcheck // best-effort kill after resume failure
+			_ = cmd.Wait()         //nolint:errcheck // reap failed child; primary resume error returned
 			return fmt.Errorf("resume suspended child process: %w", err)
 		}
+	}
+
+	// Close the job handle as soon as the direct child exits so orphaned grandchildren
+	// holding inherited stdout/stderr pipes are terminated immediately instead of
+	// stalling cmd.Wait() for the full WaitDelay.
+	var waitDone chan struct{}
+	if hChild != 0 {
+		waitDone = make(chan struct{})
+		go func() {
+			defer close(waitDone)
+			defer func() { _ = syscall.CloseHandle(hChild) }()           //nolint:errcheck // best-effort Win32 process handle cleanup
+			_, _ = syscall.WaitForSingleObject(hChild, syscall.INFINITE) //nolint:errcheck // best-effort wait until child exit or handle close
+			closeJob(false)
+		}()
 	}
 
 	waitErr := cmd.Wait()
 	// Closing the job handle triggers JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE for any
 	// detached grandchildren that outlived the direct child process.
 	closeJob(false)
+	if waitDone != nil {
+		<-waitDone
+	}
 	return waitErr
 }

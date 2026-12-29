@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -44,6 +45,8 @@ type haStore struct {
 	pingErr         error
 	upsertDaemonErr error
 	applyBrokHook   func(ctx context.Context, b domain.Brok) error
+	saveCursorErr   error
+	publishErr      error
 	publishDelay    time.Duration
 	publishPayloads [][]byte
 }
@@ -100,6 +103,7 @@ func (s *haStore) ApplyBrok(ctx context.Context, b domain.Brok) error {
 func (s *haStore) PublishEvent(ctx context.Context, payload []byte) error {
 	s.mu.Lock()
 	delay := s.publishDelay
+	pubErr := s.publishErr
 	s.publishPayloads = append(s.publishPayloads, append([]byte(nil), payload...))
 	s.mu.Unlock()
 	if delay > 0 {
@@ -108,6 +112,9 @@ func (s *haStore) PublishEvent(ctx context.Context, payload []byte) error {
 			return ctx.Err()
 		case <-time.After(delay):
 		}
+	}
+	if pubErr != nil {
+		return pubErr
 	}
 	return s.Store.PublishEvent(ctx, payload)
 }
@@ -171,6 +178,9 @@ func (s *haStore) GetBrokCursor(_ context.Context, schedulerName string) (*store
 func (s *haStore) SaveBrokCursor(_ context.Context, cursor store.BrokCursor) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.saveCursorErr != nil {
+		return s.saveCursorErr
+	}
 	if cur, ok := s.cursors[cursor.SchedulerName]; ok && cur.SchedulerEpoch > 0 && cursor.SchedulerEpoch > 0 && cursor.SchedulerEpoch < cur.SchedulerEpoch {
 		return store.ErrStaleEpoch
 	}
@@ -351,7 +361,7 @@ func TestBroker_FailClosedTLSAndRoleHeader(t *testing.T) {
 	defer brkSrv.Close()
 
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-role",
 		Active:     true,
@@ -432,7 +442,7 @@ func TestBroker_SingleIngestorLeaseElectionAndTakeover(t *testing.T) {
 	push := func(b *Daemon) {
 		srv := httptest.NewServer(b.Handler())
 		defer srv.Close()
-		cli := rpc.NewClient(tok, 5*time.Second)
+		cli := newRoleClient(tok, domain.RoleArbiter)
 		if err := cli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{
 			ConfigHash: "cfg-ha",
 			Active:     true,
@@ -587,7 +597,7 @@ func TestBroker_BatchStoreSingleBrokAndStaleEpoch(t *testing.T) {
 	defer brkSrv.Close()
 
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-batch",
 		Active:     true,
@@ -681,7 +691,7 @@ func TestBroker_CursorOnlyAndFencedInitialSync(t *testing.T) {
 	defer brkSrv.Close()
 
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-fenced",
 		Active:     true,
@@ -776,7 +786,7 @@ func TestBroker_PoisonPillNoAmplificationAndDeadLetter(t *testing.T) {
 	defer brkSrv.Close()
 
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-poison",
 		Active:     true,
@@ -912,7 +922,7 @@ func TestBroker_EventBusAsyncCoalescingAndFiltering(t *testing.T) {
 	brk1Srv := httptest.NewServer(brk1.Handler())
 	defer brk1Srv.Close()
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brk1Srv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-eb",
 		Active:     true,
@@ -973,19 +983,28 @@ func TestBroker_EventBusAsyncCoalescingAndFiltering(t *testing.T) {
 		t.Fatalf("unexpected local SSE counts: initial=%d perf=%d svc=%d", localInitial, localPerf, localSvc)
 	}
 
-	// Peer Broker-2 MUST receive the 120 service_status events over coalesced EventBus (and ZERO initial_sync/perfdata).
-	peerReceived := 0
+	// Peer Broker-2 MUST receive the 120 service_status events + 1 compact resync_object
+	// marker for BrokInitialSync over coalesced EventBus (and ZERO raw initial_sync/perfdata).
+	peerSvc := 0
+	peerResync := 0
 	peerDeadline := time.After(4 * time.Second)
-	for peerReceived < 120 {
+	for peerSvc+peerResync < 121 {
 		select {
 		case ev := <-peerSub:
 			if ev.Type == string(domain.BrokInitialSync) || ev.Type == string(domain.BrokPerfdata) {
 				t.Fatalf("EventBus MUST skip %s, but peer broker-2 received it", ev.Type)
 			}
-			peerReceived++
+			if ev.Type == "resync_object" {
+				peerResync++
+			} else {
+				peerSvc++
+			}
 		case <-peerDeadline:
-			t.Fatalf("timed out waiting for peer broker-2 EventBus events: got %d/120", peerReceived)
+			t.Fatalf("timed out waiting for peer broker-2 EventBus events: svc=%d/120 resync=%d/1", peerSvc, peerResync)
 		}
+	}
+	if peerSvc != 120 || peerResync != 1 {
+		t.Fatalf("expected 120 service_status and 1 resync_object on peer broker-2, got svc=%d resync=%d", peerSvc, peerResync)
 	}
 
 	// Verify coalescing & strict < 7000-byte PG NOTIFY limit on every published payload!
@@ -993,7 +1012,7 @@ func TestBroker_EventBusAsyncCoalescingAndFiltering(t *testing.T) {
 	payloads := append([][]byte(nil), st.publishPayloads...)
 	st.mu.Unlock()
 	if len(payloads) == 0 || len(payloads) >= 120 {
-		t.Fatalf("expected coalesced EventBus batches (1..119), got %d PublishEvent calls for 120 events", len(payloads))
+		t.Fatalf("expected coalesced EventBus batches (1..119), got %d PublishEvent calls for 121 events", len(payloads))
 	}
 	totalInBatches := 0
 	for i, raw := range payloads {
@@ -1009,8 +1028,8 @@ func TestBroker_EventBusAsyncCoalescingAndFiltering(t *testing.T) {
 		}
 		totalInBatches += len(env.Events)
 	}
-	if totalInBatches != 120 {
-		t.Fatalf("expected 120 total events across coalesced batches, got %d", totalInBatches)
+	if totalInBatches != 121 {
+		t.Fatalf("expected 121 total events (120 service_status + 1 resync_object) across coalesced batches, got %d", totalInBatches)
 	}
 
 	// Test 3: Verify runEventBusSubscriber also accepts legacy single busEventEnvelope (and skips own origin).
@@ -1095,7 +1114,7 @@ func TestBroker_IndependentPerSchedulerLoopsAndDynamicPushConfig(t *testing.T) {
 	fastH, fastP := hostPortOf(t, schedFast)
 	newH, newP := hostPortOf(t, schedNew)
 
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-1",
 		Active:     true,
@@ -1479,7 +1498,7 @@ func TestBroker_Readiness(t *testing.T) {
 	}
 	brkPushSrv := httptest.NewServer(brkPush.Handler())
 	defer brkPushSrv.Close()
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(ctx, brkPushSrv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true}); err != nil {
 		t.Fatalf("PushConfig: %v", err)
 	}
@@ -1661,7 +1680,7 @@ func TestBroker_ModulesRegistryIsolationAndLifecycle(t *testing.T) {
 	brkSrv := httptest.NewServer(brk.Handler())
 	defer brkSrv.Close()
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-mod",
 		Active:     true,
@@ -1715,4 +1734,514 @@ func TestBroker_ModulesRegistryIsolationAndLifecycle(t *testing.T) {
 	if initPanicMod.closed.Load() != 0 {
 		t.Fatalf("failed-init module should not have been started/closed, got %d", initPanicMod.closed.Load())
 	}
+}
+
+type fakeSQLStateErr struct {
+	code string
+	msg  string
+}
+
+func (e fakeSQLStateErr) Error() string    { return e.msg }
+func (e fakeSQLStateErr) SQLState() string { return e.code }
+
+func TestBroker_TransientErrorDoesNotDeadLetter(t *testing.T) {
+	const tok = "trans-tok"
+	now := time.Now().UTC().Truncate(time.Second)
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	okPayload, _ := json.Marshal(domain.HostStatus{Name: "h1", State: domain.HostUp, Output: "ok", UpdatedAt: now})
+	broks := []domain.Brok{
+		{Seq: 1, Type: domain.BrokHostStatus, Timestamp: now, Source: "sched-1", Payload: okPayload},
+	}
+	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{Broks: broks, LastSeq: 1})
+	})))
+	defer schedSrv.Close()
+
+	st := newHAStore()
+	transientErrs := []error{
+		errors.New("pool exhausted"),
+		fakeSQLStateErr{code: "40P01", msg: "deadlock detected"},
+		fakeSQLStateErr{code: "40001", msg: "serialization failure"},
+		fakeSQLStateErr{code: "57P01", msg: "terminating connection due to administrator command"},
+		fakeSQLStateErr{code: "55P03", msg: "could not obtain lock"},
+	}
+	var errIdx atomic.Int32
+	st.applyBrokHook = func(_ context.Context, _ domain.Brok) error {
+		i := int(errIdx.Load())
+		if i < len(transientErrs) {
+			return transientErrs[i]
+		}
+		return fakeSQLStateErr{code: "22P02", msg: "invalid input syntax"}
+	}
+
+	brk := mustNew(t, Options{Name: "broker-trans", Token: tok, Store: st, Logger: discard})
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+	sh, sp := hostPortOf(t, schedSrv)
+	cli := newRoleClient(tok, domain.RoleArbiter)
+	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "cfg-t", Active: true,
+		Peers: rpc.PeerDirectory{Schedulers: []rpc.PeerEndpoint{{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	for i := range transientErrs {
+		errIdx.Store(int32(i))
+		for range maxBrokRetries + 1 {
+			brk.pollBroks(ctx)
+		}
+	}
+	if brk.DeadLettered() != 0 {
+		t.Fatalf("transient DB errors must NEVER dead-letter broks, got deadLettered=%d", brk.DeadLettered())
+	}
+	brk.mu.RLock()
+	seq := brk.lastSeq["sched-1"]
+	brk.mu.RUnlock()
+	if seq != 0 {
+		t.Fatalf("lastSeq must remain 0 during transient errors, got %d", seq)
+	}
+
+	// Permanent SQLSTATE 22P02 must dead-letter after maxBrokRetries attempts.
+	errIdx.Store(int32(len(transientErrs)))
+	for range maxBrokRetries {
+		brk.pollBroks(ctx)
+	}
+	if brk.DeadLettered() != 1 {
+		t.Fatalf("expected SQLSTATE 22P02 to dead-letter after %d retries, got %d", maxBrokRetries, brk.DeadLettered())
+	}
+}
+
+func TestBroker_CursorSaveFailureDoesNotAdvanceLastSeq(t *testing.T) {
+	const tok = "curfail-tok"
+	now := time.Now().UTC().Truncate(time.Second)
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	okPayload, _ := json.Marshal(domain.HostStatus{Name: "h1", State: domain.HostUp, Output: "ok", UpdatedAt: now})
+	broks := []domain.Brok{
+		{Seq: 1, Type: domain.BrokHostStatus, Timestamp: now, Source: "sched-1", Payload: okPayload},
+		{Seq: 2, Type: domain.BrokHostStatus, Timestamp: now, Source: "sched-1", Payload: json.RawMessage(`{"name": 999}`)},
+	}
+	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{Broks: broks, LastSeq: 2})
+	})))
+	defer schedSrv.Close()
+
+	st := &failingCursorOnlyStore{Store: memory.New(), saveErr: errors.New("cursor write failed")}
+
+	brk := mustNew(t, Options{Name: "broker-curfail", Token: tok, Store: st, Logger: discard})
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+	sh, sp := hostPortOf(t, schedSrv)
+	cli := newRoleClient(tok, domain.RoleArbiter)
+	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "cfg-cf", Active: true,
+		Peers: rpc.PeerDirectory{Schedulers: []rpc.PeerEndpoint{{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	brk.pollBroks(context.Background())
+
+	brk.mu.RLock()
+	gotSeq := brk.lastSeq["sched-1"]
+	brk.mu.RUnlock()
+	if gotSeq != 0 {
+		t.Fatalf("expected lastSeq to stay 0 when SaveBrokCursor fails, got %d", gotSeq)
+	}
+	if brk.Info().Stats.Errors == 0 {
+		t.Fatal("expected broker errors incremented on cursor save failure")
+	}
+}
+
+type failingCursorOnlyStore struct {
+	store.Store
+	saveErr error
+}
+
+func (s *failingCursorOnlyStore) GetBrokCursor(_ context.Context, _ string) (*store.BrokCursor, error) {
+	return nil, store.ErrNotFound
+}
+
+func (s *failingCursorOnlyStore) SaveBrokCursor(_ context.Context, _ store.BrokCursor) error {
+	return s.saveErr
+}
+
+func TestBroker_EventBusOversizedPublishErrorAndLocalReconnect(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	st := newHAStore()
+	brkPub := mustNew(t, Options{Name: "broker-pub-ov", Store: st, RetentionInterval: -1, Logger: discard})
+	brkSub := mustNew(t, Options{Name: "broker-sub-ov", Store: st, RetentionInterval: -1, Logger: discard})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	donePub := make(chan error, 1)
+	doneSub := make(chan error, 1)
+	go func() { donePub <- brkPub.Run(ctx) }()
+	go func() { doneSub <- brkSub.Run(ctx) }()
+	time.Sleep(40 * time.Millisecond)
+
+	localSub, unsubLocal := brkPub.Subscribe()
+	defer unsubLocal()
+	peerSub, unsubPeer := brkSub.Subscribe()
+	defer unsubPeer()
+
+	// 1. Oversized event (>7KB) increments busDropped, sets busResyncNeeded, and emits resync_object to peer (NOT local overflow resync).
+	hugePayload, _ := json.Marshal(map[string]string{"blob": strings.Repeat("Z", maxBusNotifyBytes+500)})
+	brkPub.publish(StreamEvent{Type: string(domain.BrokHostStatus), Source: "sched-1", Timestamp: now, Data: hugePayload})
+
+	select {
+	case ev := <-peerSub:
+		if ev.Type != "resync_object" {
+			t.Fatalf("expected peer resync_object for oversized event, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for peer resync_object after oversized event")
+	}
+	if brkPub.DroppedPublish() == 0 {
+		t.Fatal("expected busDropped incremented on oversized event")
+	}
+	// Local subscriber must receive ONLY the original host_status event, NOT an overflow resync_object.
+	select {
+	case ev := <-localSub:
+		if ev.Type != string(domain.BrokHostStatus) {
+			t.Fatalf("expected local host_status, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out draining local host_status")
+	}
+	select {
+	case extra := <-localSub:
+		t.Fatalf("local subscriber must NOT receive overflow resync_object, got %+v", extra)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// 2. PublishEvent failure restores busResyncNeeded=true.
+	st.mu.Lock()
+	st.publishErr = errors.New("pg notify failed")
+	st.mu.Unlock()
+	brkPub.publish(StreamEvent{Type: string(domain.BrokServiceStatus), Source: "sched-1", Timestamp: now})
+	time.Sleep(100 * time.Millisecond)
+	if !brkPub.busResyncNeeded.Load() {
+		t.Fatal("expected busResyncNeeded restored to true after PublishEvent error")
+	}
+	st.mu.Lock()
+	st.publishErr = nil
+	st.mu.Unlock()
+
+	// 3. Subscriber accepts compacted envelope AND synthetic origin:"local_reconnect".
+	reconnectEnv := []byte(`{"origin":"local_reconnect","events":[{"type":"resync_object","source":"local_reconnect","data":{"reason":"reconnect","truncated":true}}]}`)
+	if err := st.Store.PublishEvent(ctx, reconnectEnv); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case ev := <-peerSub:
+		if ev.Type != "resync_object" || ev.Source != "local_reconnect" {
+			t.Fatalf("expected synthetic local_reconnect resync_object, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for local_reconnect resync_object")
+	}
+
+	cancel()
+	<-donePub
+	<-doneSub
+}
+
+func TestBroker_ActiveArbiterURLHighestEpochAndReplaceArbiters(t *testing.T) {
+	const tok = "arb-epoch-tok"
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	makeArb := func(name string, epoch int64) *httptest.Server {
+		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+				Info:        domain.DaemonInfo{Name: name, Role: domain.RoleArbiter, Active: true, Healthy: true},
+				LeaderEpoch: epoch,
+			})
+		})))
+	}
+	arbLow := makeArb("arb-low", 2)
+	defer arbLow.Close()
+	arbHigh := makeArb("arb-high", 7)
+	defer arbHigh.Close()
+	arbNew := makeArb("arb-new", 9)
+	defer arbNew.Close()
+
+	brk := mustNew(t, Options{
+		Name:        "broker-arb-epoch",
+		Token:       tok,
+		ArbiterURL:  arbLow.URL,
+		ArbiterURLs: []string{arbLow.URL, arbHigh.URL},
+		Store:       memory.New(),
+		Logger:      discard,
+	})
+
+	picked, err := brk.activeArbiterURL(context.Background())
+	if err != nil {
+		t.Fatalf("activeArbiterURL: %v", err)
+	}
+	if picked != arbHigh.URL {
+		t.Fatalf("expected highest LeaderEpoch arbiter %s, got %s", arbHigh.URL, picked)
+	}
+
+	// handlePushConfig with Peers.Arbiters replaces arbiterURLs instead of appending forever.
+	nh, np := hostPortOf(t, arbNew)
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+	cli := newRoleClient(tok, domain.RoleArbiter)
+	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash:  "cfg-rep",
+		Active:      true,
+		LeaderEpoch: 9,
+		Peers: rpc.PeerDirectory{
+			Arbiters: []rpc.PeerEndpoint{{Name: "arb-new", Role: domain.RoleArbiter, Address: nh, Port: np, Active: true}},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+	cands := brk.arbiterCandidates()
+	if len(cands) != 1 || cands[0] != arbNew.URL {
+		t.Fatalf("expected arbiterURLs replaced with [%s], got %v", arbNew.URL, cands)
+	}
+}
+
+func TestBroker_SendCommandAndSubmitPassiveRetryOn503And409(t *testing.T) {
+	const tok = "retry-tok"
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	var (
+		statusCode atomic.Int32
+		gotCmdReq  atomic.Value
+		gotPassive atomic.Int32
+	)
+	schedOld := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rpc.WriteJSON(w, int(statusCode.Load()), map[string]string{"error": "wrong owner"})
+	})))
+	defer schedOld.Close()
+
+	schedNew := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/command":
+			var req rpc.CommandRequest
+			_ = rpc.DecodeJSON(r, &req)
+			gotCmdReq.Store(req)
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		case "/rpc/passive":
+			gotPassive.Add(1)
+			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+	})))
+	defer schedNew.Close()
+
+	oh, op := hostPortOf(t, schedOld)
+	nh, np := hostPortOf(t, schedNew)
+
+	for _, code := range []int{http.StatusMisdirectedRequest, http.StatusServiceUnavailable, http.StatusConflict} {
+		statusCode.Store(int32(code))
+		gotPassive.Store(0)
+
+		brk := mustNew(t, Options{Name: "broker-retry", Token: tok, Store: memory.New(), Logger: discard})
+		brk.leaderEpoch.Store(4)
+		brk.mu.Lock()
+		brk.configPushed = true
+		brk.active = true
+		brk.schedulers = []rpc.PeerEndpoint{
+			{Name: "sched-old", Role: domain.RoleScheduler, Address: oh, Port: op, Active: true, SchedulerEpoch: 1},
+			{Name: "sched-new", Role: domain.RoleScheduler, Address: nh, Port: np, Active: true, SchedulerEpoch: 3},
+		}
+		brk.hostRoutes = map[string]string{"web-01": schedOld.URL}
+		brk.mu.Unlock()
+
+		if err := brk.SendCommand(context.Background(), domain.ExternalCommand{
+			Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "web-01",
+		}); err != nil {
+			t.Fatalf("HTTP %d: SendCommand retry failed: %v", code, err)
+		}
+		req, _ := gotCmdReq.Load().(rpc.CommandRequest)
+		if req.LeaderEpoch != 4 || req.SchedulerEpoch != 3 || req.HostName != "web-01" {
+			t.Fatalf("HTTP %d: unexpected CommandRequest epochs/host: %+v", code, req)
+		}
+
+		// Reset stale route for SubmitPassive check.
+		brk.mu.Lock()
+		brk.hostRoutes["web-01"] = schedOld.URL
+		brk.mu.Unlock()
+		if err := brk.SubmitPassive(context.Background(), rpc.PassiveCheckRequest{HostName: "web-01", ExitCode: 0, Output: "OK"}); err != nil {
+			t.Fatalf("HTTP %d: SubmitPassive retry failed: %v", code, err)
+		}
+		if gotPassive.Load() != 1 {
+			t.Fatalf("HTTP %d: expected SubmitPassive retry to hit schedNew once, got %d", code, gotPassive.Load())
+		}
+	}
+}
+
+func TestBroker_StandbyEpochGuardsAndAuthFailClosed(t *testing.T) {
+	const tok = "guard-tok"
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	var topoHits atomic.Int32
+	arbSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/ping":
+			rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{Info: domain.DaemonInfo{Name: "arb-1", Role: domain.RoleArbiter, Active: true}})
+		case "/rpc/topology":
+			topoHits.Add(1)
+			rpc.WriteJSON(w, http.StatusOK, rpc.TopologySnapshot{ConfigHash: "h1"})
+		}
+	})))
+	defer arbSrv.Close()
+
+	brk := mustNew(t, Options{Name: "broker-guard", Token: tok, ArbiterURL: arbSrv.URL, Store: memory.New(), Logger: discard})
+	brk.mu.Lock()
+	brk.schedulerEpoch["sched-1"] = 5
+	brk.mu.Unlock()
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	// Missing X-Shinken-Role with shared token must fail closed (403) on /rpc/config and /rpc/retention.
+	noRoleCli := rpc.NewClient(tok, 5*time.Second)
+	if err := noRoleCli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: false}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 when X-Shinken-Role omitted on /rpc/config, got %v", err)
+	}
+	if _, err := noRoleCli.FetchRetention(context.Background(), brkSrv.URL, rpc.RetentionRequest{SchedulerName: "sched-1"}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 when X-Shinken-Role omitted on /rpc/retention, got %v", err)
+	}
+
+	// Push Active=false with LeaderEpoch=3, SchedulerEpoch=5 -> standby broker skips pollTopology DB writes.
+	arbCli := newRoleClient(tok, domain.RoleArbiter)
+	if err := arbCli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: false, LeaderEpoch: 3, SchedulerEpoch: 5}); err != nil {
+		t.Fatalf("PushConfig standby: %v", err)
+	}
+	brk.pollTopology(context.Background())
+	if topoHits.Load() != 0 {
+		t.Fatalf("standby broker must not pollTopology, got %d hits", topoHits.Load())
+	}
+
+	// LeaderEpoch=0 rejected when curLeader > 0.
+	if err := arbCli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{ConfigHash: "h2", Active: true, LeaderEpoch: 0}); !rpc.IsHTTPStatus(err, http.StatusConflict) {
+		t.Fatalf("expected 409 for LeaderEpoch=0 when curLeader=3 on /rpc/config, got %v", err)
+	}
+
+	schedCli := newRoleClient(tok, domain.RoleScheduler)
+	if _, err := schedCli.FetchRetention(context.Background(), brkSrv.URL, rpc.RetentionRequest{SchedulerName: "sched-1", LeaderEpoch: 0}); !rpc.IsHTTPStatus(err, http.StatusConflict) {
+		t.Fatalf("expected 409 for LeaderEpoch=0 when curLeader=3 on /rpc/retention, got %v", err)
+	}
+	if _, err := schedCli.FetchRetention(context.Background(), brkSrv.URL, rpc.RetentionRequest{SchedulerName: "sched-1", LeaderEpoch: 3, SchedulerEpoch: 4}); !rpc.IsHTTPStatus(err, http.StatusConflict) {
+		t.Fatalf("expected 409 for stale SchedulerEpoch=4 < 5, got %v", err)
+	}
+
+	// Ping includes SchedulerEpoch.
+	pingResp, err := arbCli.Ping(context.Background(), brkSrv.URL)
+	if err != nil || pingResp.SchedulerEpoch != 5 || pingResp.LeaderEpoch != 3 {
+		t.Fatalf("expected ping SchedulerEpoch=5 LeaderEpoch=3, got %+v err=%v", pingResp, err)
+	}
+}
+
+func TestBroker_ModulesClonePayloadAndFinalDrain(t *testing.T) {
+	const tok = "clone-drain-tok"
+	now := time.Now().UTC().Truncate(time.Second)
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// 1. Mutating module must NOT corrupt sibling module's brok.Payload.
+	mod1 := newRecordingModule("mutator")
+	mod1.onHandle = func(_ context.Context, broks []domain.Brok) error {
+		if len(broks) > 0 && len(broks[0].Payload) > 0 {
+			broks[0].Payload[0] = 'X'
+		}
+		select {
+		case mod1.gotCh <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	mod2 := newRecordingModule("reader")
+	var gotPayload atomic.Value
+	mod2.onHandle = func(_ context.Context, broks []domain.Brok) error {
+		if len(broks) > 0 {
+			gotPayload.Store(string(broks[0].Payload))
+		}
+		select {
+		case mod2.gotCh <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	brk := mustNew(t, Options{
+		Name:              "broker-clone",
+		Token:             tok,
+		Store:             memory.New(),
+		RetentionInterval: -1,
+		Logger:            discard,
+		Modules:           []BrokerModule{mod1, mod2},
+	})
+	defer brk.CloseModules()
+
+	orig := `{"name":"web-01"}`
+	brk.dispatchModules([]domain.Brok{{Seq: 1, Type: domain.BrokHostStatus, Timestamp: now, Payload: json.RawMessage(orig)}})
+	for _, m := range []*recordingModule{mod1, mod2} {
+		select {
+		case <-m.gotCh:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for module %s", m.name)
+		}
+	}
+	if got, _ := gotPayload.Load().(string); got != orig {
+		t.Fatalf("expected unmutated payload %q in sibling module, got %q", orig, got)
+	}
+
+	// 2. Marking an active Scheduler Active=false runs one short final drain before releasing lease.
+	var finalBrokReady atomic.Bool
+	finalPayload, _ := json.Marshal(domain.HostStatus{Name: "final-host", State: domain.HostUp, Output: "drained", UpdatedAt: now})
+	schedSrv := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if finalBrokReady.Load() {
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				Broks:   []domain.Brok{{Seq: 1, Type: domain.BrokHostStatus, Timestamp: now, Source: "sched-drain", Payload: finalPayload}},
+				LastSeq: 1,
+			})
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{LastSeq: 0})
+	})))
+	defer schedSrv.Close()
+
+	st := newHAStore()
+	brkDrain := mustNew(t, Options{Name: "broker-drain", Token: tok, Store: st, RetentionInterval: -1, Logger: discard})
+	brkSrv := httptest.NewServer(brkDrain.Handler())
+	defer brkSrv.Close()
+	sh, sp := hostPortOf(t, schedSrv)
+	cli := newRoleClient(tok, domain.RoleArbiter)
+	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "h1", Active: true,
+		Peers: rpc.PeerDirectory{Schedulers: []rpc.PeerEndpoint{{Name: "sched-drain", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- brkDrain.Run(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+
+	finalBrokReady.Store(true)
+	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
+		ConfigHash: "h2", Active: true,
+		Peers: rpc.PeerDirectory{Schedulers: []rpc.PeerEndpoint{{Name: "sched-drain", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: false}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h, err := st.GetHost(context.Background(), "final-host"); err == nil && h.Output == "drained" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if h, err := st.GetHost(context.Background(), "final-host"); err != nil || h.Output != "drained" {
+		t.Fatalf("expected final drain to persist final-host, got %+v err=%v", h, err)
+	}
+	cancel()
+	<-runDone
 }

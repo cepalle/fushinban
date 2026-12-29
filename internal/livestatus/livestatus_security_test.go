@@ -319,6 +319,7 @@ func TestExecute_LimitPushdownCtxCancelMaxScanAndViewerRedaction(t *testing.T) {
 	// 4. Viewer role redacts check_command/event_handler before filtering.
 	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
 		Name: "sec-host", State: domain.HostUp, CheckCommand: "check_db!user!supersecret", EventHandler: "ev!secret",
+		Output: "OK password=topsecret", LongOutput: "detail token=xyz", PerfdataRaw: "latency=1ms",
 	})
 	vRes, err := ExecuteWithOptions(ctx, st, "GET hosts\nColumns: name check_command event_handler\nFilter: name = sec-host\n", ExecuteOptions{Role: "viewer"})
 	if err != nil {
@@ -331,4 +332,328 @@ func TestExecute_LimitPushdownCtxCancelMaxScanAndViewerRedaction(t *testing.T) {
 	if err != nil || oracleRes.Count != 0 {
 		t.Fatalf("expected viewer filter oracle blocked, got count=%d err=%v", oracleRes.Count, err)
 	}
+}
+
+func TestExecute_AndFilterLimitBypassBlockedAndQueryCaps(t *testing.T) {
+	ctx := context.Background()
+	st := seedTestStore(t)
+	spy := &spyLimitStore{QueryStore: st}
+
+	// 1. Cumulative Filter + And: 2 bypass > maxQueryFilters must fail with 400.
+	var sb strings.Builder
+	sb.WriteString("GET hosts\nFilter: state = 0\n")
+	for range maxQueryFilters {
+		sb.WriteString("Filter: state = 0\nAnd: 2\n")
+	}
+	if _, err := Execute(ctx, spy, sb.String()); err == nil || StatusCode(err) != 400 || !strings.Contains(err.Error(), "too many Filter/Stats") {
+		t.Fatalf("expected 400 blocking And:2 filter-limit bypass, got %v", err)
+	}
+
+	// 2. Unknown filter/stats column rejected with 400.
+	if _, err := Execute(ctx, spy, "GET hosts\nFilter: bogus_col = 1\n"); err == nil || StatusCode(err) != 400 || !strings.Contains(err.Error(), "unknown filter column") {
+		t.Fatalf("expected 400 for unknown filter column, got %v", err)
+	}
+	if _, err := Execute(ctx, spy, "GET hosts\nStats: bogus_col = 1\n"); err == nil || StatusCode(err) != 400 || !strings.Contains(err.Error(), "unknown filter column") {
+		t.Fatalf("expected 400 for unknown stats column, got %v", err)
+	}
+
+	// 3. Columns count capped at maxQueryColumns (64) and deduplicated.
+	tooManyCols := make([]string, maxQueryColumns+1)
+	for i := range tooManyCols {
+		tooManyCols[i] = "name"
+	}
+	if _, err := Execute(ctx, spy, "GET hosts\nColumns: "+strings.Join(tooManyCols, " ")+"\n"); err == nil || StatusCode(err) != 400 {
+		t.Fatalf("expected 400 for >%d columns, got %v", maxQueryColumns, err)
+	}
+	dedupRes, err := Execute(ctx, spy, "GET hosts\nColumns: name NAME state state\nLimit: 1\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dedupRes.Columns) != 2 || dedupRes.Columns[0] != "name" || dedupRes.Columns[1] != "state" {
+		t.Fatalf("expected deduplicated [name state] columns, got %v", dedupRes.Columns)
+	}
+
+	// 4. Max query size (64 KiB) enforced in shared Execute path.
+	huge := "GET hosts\nFilter: name = " + strings.Repeat("a", maxQuerySize) + "\n"
+	if _, err := Execute(ctx, spy, huge); err == nil || StatusCode(err) != 400 || !strings.Contains(err.Error(), "maximum allowed size") {
+		t.Fatalf("expected 400 for >64KiB query in Execute, got %v", err)
+	}
+
+	// 5. is_problem/acknowledged/in_downtime pushdown (while realm stays case-insensitive).
+	if _, err := Execute(ctx, spy, "GET hosts\nFilter: is_problem = 1\nFilter: acknowledged = 0\nFilter: in_downtime = 0\nFilter: realm = us\n"); err != nil {
+		t.Fatal(err)
+	}
+	if !spy.lastHostFilter.Problem || !spy.lastHostFilter.Unhandled || spy.lastHostFilter.Realm != "" {
+		t.Fatalf("expected Problem=true Unhandled=true Realm=\"\", got %+v", spy.lastHostFilter)
+	}
+}
+
+func TestExecute_FailClosedRedaction(t *testing.T) {
+	ctx := context.Background()
+	st := seedTestStore(t)
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "secret-h", State: domain.HostUp,
+		CheckCommand: "check_http!-p secret", EventHandler: "restart!pw",
+		Output: "OK token=abc", LongOutput: "long secret", PerfdataRaw: "p=1",
+		CustomVars: map[string]string{"API_KEY": "super-secret-val"},
+	})
+	_ = st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "secret-h", Description: "SecretSvc", State: domain.ServiceOK,
+		CheckCommand: "check_svc!-p secret", CustomVars: map[string]string{"DB_PASS": "hunter2"},
+	})
+	_ = st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: "secret-h", State: "DOWN",
+		StateType: domain.StateHard, Attempt: 1, Output: "FAIL token=logsecret", OccurredAt: time.Now().UTC(),
+	})
+
+	for _, role := range []string{"", "viewer", "operator"} {
+		res, err := ExecuteWithOptions(ctx, st,
+			"GET hosts\nColumns: name check_command event_handler output plugin_output long_plugin_output perf_data custom_variables\nFilter: name = secret-h\n",
+			ExecuteOptions{Role: role},
+		)
+		if err != nil {
+			t.Fatalf("role=%q err=%v", role, err)
+		}
+		if res.Count != 1 {
+			t.Fatalf("role=%q expected 1 row, got %d", role, res.Count)
+		}
+		for colIdx := 1; colIdx <= 7; colIdx++ {
+			if res.Rows[0][colIdx] != "[REDACTED]" {
+				t.Fatalf("role=%q col %s expected [REDACTED], got %v", role, res.Columns[colIdx], res.Rows[0][colIdx])
+			}
+		}
+		oracle, err := ExecuteWithOptions(ctx, st, "GET hosts\nColumns: name\nFilter: output ~ token=abc\n", ExecuteOptions{Role: role})
+		if err != nil || oracle.Count != 0 {
+			t.Fatalf("role=%q expected output filter oracle blocked, got count=%d err=%v", role, oracle.Count, err)
+		}
+		cvOracle, err := ExecuteWithOptions(ctx, st, "GET hosts\nColumns: name\nFilter: custom_variables ~~ super-secret-val\n", ExecuteOptions{Role: role})
+		if err != nil || cvOracle.Count != 0 {
+			t.Fatalf("role=%q expected custom_variables filter oracle blocked, got count=%d err=%v", role, cvOracle.Count, err)
+		}
+		svcRes, err := ExecuteWithOptions(ctx, st,
+			"GET services\nColumns: custom_variables\nFilter: description = SecretSvc\n",
+			ExecuteOptions{Role: role},
+		)
+		if err != nil || svcRes.Count != 1 || svcRes.Rows[0][0] != "[REDACTED]" {
+			t.Fatalf("role=%q expected service custom_variables redacted, got res=%+v err=%v", role, svcRes, err)
+		}
+		logRes, err := ExecuteWithOptions(ctx, st,
+			"GET log\nColumns: output plugin_output message\nFilter: host_name = secret-h\n",
+			ExecuteOptions{Role: role},
+		)
+		if err != nil || logRes.Count != 1 || logRes.Rows[0][0] != "[REDACTED]" || logRes.Rows[0][1] != "[REDACTED]" || logRes.Rows[0][2] != "[REDACTED]" {
+			t.Fatalf("role=%q expected log output redacted, got res=%+v err=%v", role, logRes, err)
+		}
+		logOracle, err := ExecuteWithOptions(ctx, st, "GET log\nColumns: host_name\nFilter: message ~~ logsecret\n", ExecuteOptions{Role: role})
+		if err != nil || logOracle.Count != 0 {
+			t.Fatalf("role=%q expected log message filter oracle blocked, got count=%d err=%v", role, logOracle.Count, err)
+		}
+	}
+
+	adminRes, err := ExecuteWithOptions(ctx, st,
+		"GET hosts\nColumns: check_command event_handler output long_plugin_output perf_data custom_variables\nFilter: name = secret-h\n",
+		ExecuteOptions{Role: "admin"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adminRes.Rows[0][0] != "check_http!-p secret" || adminRes.Rows[0][2] != "OK token=abc" {
+		t.Fatalf("expected admin to see raw fields, got %+v", adminRes.Rows[0])
+	}
+	if m, ok := adminRes.Rows[0][5].(map[string]string); !ok || m["API_KEY"] != "super-secret-val" {
+		t.Fatalf("expected admin to see raw custom_variables, got %#v", adminRes.Rows[0][5])
+	}
+}
+
+func TestExecute_NewHeadersValidationAndFilterCap(t *testing.T) {
+	ctx := context.Background()
+	st := seedTestStore(t)
+
+	badQueries := []string{
+		"GET hosts\nSort: nonexistent asc\n",
+		"GET hosts\nSort: name sideways\n",
+		"GET hosts\nSort: name asc extra\n",
+		"GET hosts\nOffset: -1\n",
+		"GET hosts\nOffset: abc\n",
+		"GET hosts\nSeparators: 10 59 44\n",
+		"GET hosts\nSeparators: 10 59 44 128\n",
+		"GET hosts\nSeparators: 10 -1 44 124\n",
+		"GET hosts\nNegate:\n",
+		"GET hosts\nFilter: state = 0\nNegate: 1\n",
+		"GET hosts\nFilter: bogus = 1\nNegate:\n",
+		"GET hosts\nStatsNegate:\n",
+		"GET hosts\nStats: state = 0\nStatsNegate: extra\n",
+	}
+	for _, q := range badQueries {
+		if _, err := Execute(ctx, st, q); err == nil || StatusCode(err) != 400 {
+			t.Errorf("expected 400 for query %q, got %v", q, err)
+		}
+	}
+
+	// Cumulative maxQueryFilters cannot be bypassed using Negate:.
+	var sb strings.Builder
+	sb.WriteString("GET hosts\n")
+	for range maxQueryFilters + 1 {
+		sb.WriteString("Filter: state = 0\nNegate:\n")
+	}
+	if _, err := Execute(ctx, st, sb.String()); err == nil || StatusCode(err) != 400 {
+		t.Fatalf("expected 400 blocking maxQueryFilters bypass with Negate:, got %v", err)
+	}
+}
+
+func TestTCPServer_DefaultViewerKeepAliveFramingPerIPCapAndTLSMinVersion(t *testing.T) {
+	ctx := context.Background()
+	st := seedTestStore(t)
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "tcp-sec", State: domain.HostUp, CheckCommand: "check_secret", Output: "secret-out",
+	})
+
+	// 1. Default TCPServer role is viewer (redacted), and pipelined KeepAlive queries
+	// whose combined bytes exceed MaxQuerySize succeed with accurate per-query budgets.
+	t.Run("default_viewer_and_pipelined_keepalive", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		srv := NewTCPServer(TCPServerOptions{
+			Store:        st,
+			ReadTimeout:  3 * time.Second,
+			WriteTimeout: 3 * time.Second,
+			MaxQuerySize: 150,
+		})
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(sCtx, ln) }()
+
+		conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+
+		q1 := "GET hosts\nColumns: name check_command output\nFilter: name = tcp-sec\nFilter: state = 0\nResponseHeader: fixed16\nKeepAlive: on\n\n"
+		q2 := "GET status\nColumns: total_hosts\nResponseHeader: fixed16\nKeepAlive: off\n\n"
+		if len(q1) > 150 || len(q2) > 150 || len(q1)+len(q2) <= 150 {
+			t.Fatalf("test invariant violated: len(q1)=%d len(q2)=%d", len(q1), len(q2))
+		}
+		// Send both pipelined in one Write so bufio.Reader prefetches q2 while reading q1.
+		if _, err := conn.Write([]byte(q1 + q2)); err != nil {
+			t.Fatal(err)
+		}
+		br := bufio.NewReader(conn)
+		code1, body1 := readFixed16Response(t, br)
+		if code1 != 200 || !strings.Contains(string(body1), "[REDACTED]") || strings.Contains(string(body1), "check_secret") {
+			t.Fatalf("expected default viewer redaction on q1, got %d %q", code1, string(body1))
+		}
+		code2, body2 := readFixed16Response(t, br)
+		if code2 != 200 || strings.TrimSpace(string(body2)) != "[[4]]" {
+			t.Fatalf("expected pipelined q2 to succeed cleanly, got %d %q", code2, string(body2))
+		}
+
+		cancel()
+		<-done
+	})
+
+	// 2. Per-IP connection cap rejects excess connections from the same IP with 503.
+	t.Run("max_conns_per_ip", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		srv := NewTCPServer(TCPServerOptions{
+			Store:          st,
+			ReadTimeout:    3 * time.Second,
+			WriteTimeout:   3 * time.Second,
+			MaxConnections: 10,
+			MaxConnsPerIP:  2,
+		})
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(sCtx, ln) }()
+
+		hold := func() net.Conn {
+			c, dErr := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+			if dErr != nil {
+				t.Fatal(dErr)
+			}
+			_, _ = c.Write([]byte("GET status\nColumns: total_hosts\nResponseHeader: fixed16\nKeepAlive: on\n\n"))
+			code, _ := readFixed16Response(t, bufio.NewReader(c))
+			if code != 200 {
+				t.Fatalf("expected 200 on held conn, got %d", code)
+			}
+			return c
+		}
+		c1 := hold()
+		defer c1.Close()
+		c2 := hold()
+		defer c2.Close()
+
+		c3, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c3.Close()
+		code3, body3 := readFixed16Response(t, bufio.NewReader(c3))
+		if code3 != 503 || !strings.Contains(string(body3), "per-IP") {
+			t.Fatalf("expected 503 per-IP connection limit, got %d %q", code3, string(body3))
+		}
+
+		cancel()
+		<-done
+	})
+
+	// 3. TLSConfig is cloned and MinVersion upgraded to >= TLS 1.2 without mutating caller config.
+	t.Run("tls_min_version_enforced", func(t *testing.T) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: "127.0.0.1"},
+			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, _ := x509.ParseCertificate(der)
+		pool := x509.NewCertPool()
+		pool.AddCert(cert)
+
+		callerTLS := &tls.Config{
+			MinVersion:   tls.VersionTLS10,
+			Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		srv := NewTCPServer(TCPServerOptions{Store: st, TLSConfig: callerTLS})
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(sCtx, ln) }()
+
+		if _, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+			MinVersion: tls.VersionTLS10,
+			MaxVersion: tls.VersionTLS11,
+			RootCAs:    pool,
+			ServerName: "127.0.0.1",
+		}); err == nil {
+			t.Fatal("expected TLS 1.1 client handshake rejected by server enforcing TLS 1.2")
+		}
+		if callerTLS.MinVersion != tls.VersionTLS10 {
+			t.Fatalf("caller TLSConfig must not be mutated, got MinVersion=%x", callerTLS.MinVersion)
+		}
+
+		cancel()
+		<-done
+	})
 }

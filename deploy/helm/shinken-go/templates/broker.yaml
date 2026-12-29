@@ -1,6 +1,7 @@
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $secretName := include "shinken-go.secretName" . -}}
+{{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -67,6 +68,10 @@ spec:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 6 }}
   template:
     metadata:
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum }}
+      {{- end }}
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "broker") | nindent 8 }}
@@ -131,6 +136,20 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: jwt-secret
+            {{- if .Values.security.jwtPreviousSecret }}
+            - name: SHINKEN_JWT_PREVIOUS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: jwt-previous-secret
+            {{- else if .Values.security.existingSecret }}
+            - name: SHINKEN_JWT_PREVIOUS_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: jwt-previous-secret
+                  optional: true
+            {{- end }}
             - name: SHINKEN_ADMIN_USER
               value: {{ .Values.security.adminUser | quote }}
             - name: SHINKEN_ADMIN_PASSWORD
@@ -138,6 +157,27 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: admin-password
+            {{- if and .Values.broker.livestatus.enabled .Values.broker.livestatus.allowedCIDRs }}
+            - name: SHINKEN_LIVESTATUS_ALLOWED_CIDRS
+              value: {{ .Values.broker.livestatus.allowedCIDRs | quote }}
+            {{- end }}
+            {{- if and .Values.broker.livestatus.enabled .Values.broker.livestatus.tlsSecretName }}
+            - name: SHINKEN_LIVESTATUS_TLS_CERT
+              value: "/etc/shinken/livestatus-tls/tls.crt"
+            - name: SHINKEN_LIVESTATUS_TLS_KEY
+              value: "/etc/shinken/livestatus-tls/tls.key"
+            {{- end }}
+            {{- if and .Values.broker.livestatus.enabled .Values.broker.livestatus.tlsCA }}
+            {{- $lsCA := .Values.broker.livestatus.tlsCA -}}
+            {{- if not (hasPrefix "/" $lsCA) -}}
+            {{- if not .Values.broker.livestatus.tlsSecretName -}}
+            {{- fail "broker.livestatus.tlsSecretName is required when broker.livestatus.tlsCA is a relative path." -}}
+            {{- end -}}
+            {{- $lsCA = printf "/etc/shinken/livestatus-tls/%s" $lsCA -}}
+            {{- end }}
+            - name: SHINKEN_LIVESTATUS_TLS_CA
+              value: {{ $lsCA | quote }}
+            {{- end }}
             {{- if .Values.security.corsOrigins }}
             - name: SHINKEN_CORS_ORIGINS
               value: {{ .Values.security.corsOrigins | quote }}
@@ -160,6 +200,13 @@ spec:
                 secretKeyRef:
                   name: {{ $secretName }}
                   key: metrics-token
+            {{- else if .Values.security.existingSecret }}
+            - name: SHINKEN_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secretName }}
+                  key: metrics-token
+                  optional: true
             {{- end }}
             {{- if .Values.security.discoveryAllowedCIDRs }}
             - name: SHINKEN_DISCOVERY_ALLOWED_CIDRS
@@ -209,7 +256,18 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.broker.livestatus.enabled .Values.broker.livestatus.tlsSecretName }}
+            - name: livestatus-tls
+              mountPath: /etc/shinken/livestatus-tls
+              readOnly: true
+            {{- end }}
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: api
+            periodSeconds: 2
+            failureThreshold: 30
           livenessProbe:
             httpGet:
               path: /healthz
@@ -227,4 +285,10 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if and .Values.broker.livestatus.enabled .Values.broker.livestatus.tlsSecretName }}
+        - name: livestatus-tls
+          secret:
+            secretName: {{ .Values.broker.livestatus.tlsSecretName | quote }}
+            defaultMode: 0400
+        {{- end }}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}

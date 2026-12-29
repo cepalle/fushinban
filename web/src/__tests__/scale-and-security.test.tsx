@@ -4,7 +4,7 @@ import type React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, type InfiniteData } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from '../api/client';
 import { computeBackoffMs, liveStreamStore, patchCacheFromStreamEvent } from '../api/sse';
 import type { AuthUser, HostStatus, ImpactGraphData, PaginatedResponse, ServiceStatus } from '../api/types';
@@ -185,16 +185,27 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
     qc.setQueryData(['hosts', { limit: 100 }], hostPage);
     qc.setQueryData(['services', { limit: 100 }], svcPage);
 
-    // Steady-state heartbeat (no state/ack/downtime change) does not invalidate list/history/graph
+    // Steady-state heartbeat (no state/state_type/ack/downtime/is_problem/is_impact/flapping change)
+    // must NOT trigger aggregate refetches.
     const steadyKeys = patchCacheFromStreamEvent(qc, {
       type: 'host_status',
       source: 'sched-1',
       timestamp: '2026-12-28T12:00:30Z',
       data: { name: 'web-01', state: 0, output: 'PING OK 1.2ms' },
     });
-    expect(steadyKeys).toEqual([['overview'], ['problems']]);
+    expect(steadyKeys).toEqual([]);
 
-    // Real state transition invalidates hosts/history/impact-graph via trailing debounce
+    // Flapping / state_type / is_impact changes count as transitions
+    expect(
+      patchCacheFromStreamEvent(qc, {
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2026-12-28T12:00:45Z',
+        data: { name: 'web-01', flapping: true },
+      }),
+    ).toEqual([['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]);
+
+    // Real state transition invalidates hosts/history/impact-graph via coalesced debounce
     const hostKeys = patchCacheFromStreamEvent(qc, {
       type: 'host_status',
       source: 'sched-1',
@@ -207,6 +218,72 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
     expect(updatedHosts?.items[0]?.state).toBe(1);
     expect(updatedHosts?.items[0]?.output).toBe('PING CRITICAL');
     expect(updatedHosts?.items[0]?.is_problem).toBe(true);
+
+    // InfiniteData<PaginatedResponse<T>> patching updates items on "Load More" pages
+    const infHosts: InfiniteData<PaginatedResponse<HostStatus>> = {
+      pages: [
+        { items: [makeHost(1, { name: 'page1-host', state: 0 })], total: 2, limit: 1, next_cursor: 'p2' },
+        { items: [makeHost(2, { name: 'page2-host', state: 0 })], total: 2, limit: 1 },
+      ],
+      pageParams: ['', 'p2'],
+    };
+    const infSvcs: InfiniteData<PaginatedResponse<ServiceStatus>> = {
+      pages: [
+        { items: [makeService('page1-host', 'SSH', { state: 0 })], total: 2, limit: 1, next_cursor: 'p2' },
+        { items: [makeService('page2-host', 'HTTP', { state: 0 })], total: 2, limit: 1 },
+      ],
+      pageParams: ['', 'p2'],
+    };
+    qc.setQueryData(['hosts', { infinite: true }], infHosts);
+    qc.setQueryData(['services', { infinite: true }], infSvcs);
+
+    const infHostKeys = patchCacheFromStreamEvent(qc, {
+      type: 'host_status',
+      source: 'sched-1',
+      timestamp: '2026-12-28T12:01:02Z',
+      data: { name: 'page2-host', state: 1, output: 'DOWN on page 2' },
+    });
+    expect(infHostKeys).toEqual([['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]);
+    const patchedInfHosts = qc.getQueryData<InfiniteData<PaginatedResponse<HostStatus>>>([
+      'hosts',
+      { infinite: true },
+    ]);
+    expect(patchedInfHosts?.pages[1]?.items[0]?.state).toBe(1);
+    expect(patchedInfHosts?.pages[1]?.items[0]?.output).toBe('DOWN on page 2');
+
+    // Routine unchanged check on page 2 returns []
+    expect(
+      patchCacheFromStreamEvent(qc, {
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2026-12-28T12:01:03Z',
+        data: { name: 'page2-host', state: 1, output: 'Still DOWN' },
+      }),
+    ).toEqual([]);
+
+    const infSvcKeys = patchCacheFromStreamEvent(qc, {
+      type: 'service_status',
+      source: 'sched-1',
+      timestamp: '2026-12-28T12:01:04Z',
+      data: { host_name: 'page2-host', description: 'HTTP', state_type: 0, output: 'SOFT warn' },
+    });
+    expect(infSvcKeys).toEqual([['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]);
+    const patchedInfSvcs = qc.getQueryData<InfiniteData<PaginatedResponse<ServiceStatus>>>([
+      'services',
+      { infinite: true },
+    ]);
+    expect(patchedInfSvcs?.pages[1]?.items[0]?.state_type).toBe(0);
+    expect(patchedInfSvcs?.pages[1]?.items[0]?.output).toBe('SOFT warn');
+
+    // Explicit transitioned: true flag also triggers invalidation
+    expect(
+      patchCacheFromStreamEvent(qc, {
+        type: 'service_status',
+        source: 'sched-1',
+        timestamp: '2026-12-28T12:01:04Z',
+        data: { host_name: 'unknown-host', description: 'Ping', transitioned: true },
+      }),
+    ).toEqual([['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]);
 
     const svcKeys = patchCacheFromStreamEvent(qc, {
       type: 'service_status',
@@ -285,7 +362,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
     }
   });
 
-  it('connects using single-use ticket (never ?token=), tracks Last-Event-ID, coalesces overview/problems at 1500ms, and stops on 401/session_expired', async () => {
+  it('connects using single-use ticket, enforces 500ms debounce + 2000ms maxWait, jittered resync, and stops on 401/session_expired', async () => {
     vi.useFakeTimers();
     const origES = globalThis.EventSource;
     Object.defineProperty(globalThis, 'EventSource', {
@@ -316,7 +393,7 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       es.emit('connected', '{"status":"live"}');
       expect(liveStreamStore.getStatus()).toBe('live');
 
-      // Burst of two updates should coalesce via trailing 1500ms debounce
+      // 500ms debounce coalesces a transition update
       es.emit(
         'update',
         JSON.stringify({
@@ -328,14 +405,42 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
         '42',
       );
       expect(liveStreamStore.getLastEventId()).toBe('42');
-      await vi.advanceTimersByTimeAsync(1000);
+      await vi.advanceTimersByTimeAsync(400);
       expect(invalidateSpy).not.toHaveBeenCalled();
 
-      await vi.advanceTimersByTimeAsync(600);
+      await vi.advanceTimersByTimeAsync(150);
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'], refetchType: 'active' });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['problems'], refetchType: 'active' });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['hosts'], refetchType: 'active' });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['history'], refetchType: 'active' });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['impact-graph'], refetchType: 'active' });
+
+      // maxWait=2000ms prevents starvation when transitions arrive continuously every 300ms
+      invalidateSpy.mockClear();
+      for (let i = 0; i < 7; i += 1) {
+        es.emit(
+          'update',
+          JSON.stringify({
+            type: 'host_status',
+            source: 'sched-1',
+            timestamp: `2026-12-28T12:01:0${i}Z`,
+            data: { name: `burst-${i}`, state: 1 },
+          }),
+          String(50 + i),
+        );
+        await vi.advanceTimersByTimeAsync(300);
+      }
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'], refetchType: 'active' });
+
+      // event: resync clears lastEventId and invalidates behind 100-500ms jitter
+      invalidateSpy.mockClear();
+      vi.spyOn(Math, 'random').mockReturnValue(0.5);
+      es.emit('resync', '{"reason":"slow_consumer"}');
+      expect(liveStreamStore.getLastEventId()).toBe('');
+      await vi.advanceTimersByTimeAsync(90);
+      expect(invalidateSpy).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(450);
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['overview'], refetchType: 'active' });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['impact-graph'], refetchType: 'active' });
 
       // session_expired terminates cleanly and fires shinken:unauthorized without reconnecting
@@ -370,6 +475,108 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
         writable: true,
       });
     }
+  });
+
+  it('clears cached SSE events and lastEventId and notifies listeners on stop() and handleUnauthorized()', async () => {
+    vi.useFakeTimers();
+    const origES = globalThis.EventSource;
+    Object.defineProperty(globalThis, 'EventSource', {
+      value: MockEventSource,
+      configurable: true,
+      writable: true,
+    });
+    MockEventSource.instances = [];
+
+    try {
+      const qc = new QueryClient();
+      vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-logout' });
+      const eventListener = vi.fn();
+      const unsub = liveStreamStore.subscribeEvents(eventListener);
+
+      liveStreamStore.start(qc);
+      await vi.advanceTimersByTimeAsync(0);
+      const es1 = MockEventSource.instances[0]!;
+      es1.emit(
+        'update',
+        JSON.stringify({
+          type: 'host_status',
+          source: 'sched-1',
+          timestamp: '2026-12-28T12:10:00Z',
+          data: { name: 'secret-host', state: 0 },
+        }),
+        '101',
+      );
+      expect(liveStreamStore.getEvents()).toHaveLength(1);
+      expect(liveStreamStore.getLastEventId()).toBe('101');
+      const callsAfterEmit = eventListener.mock.calls.length;
+
+      // stop() simulates logout / unmount of last subscriber
+      liveStreamStore.stop();
+      expect(liveStreamStore.getEvents()).toHaveLength(0);
+      expect(liveStreamStore.getLastEventId()).toBe('');
+      expect(eventListener.mock.calls.length).toBeGreaterThan(callsAfterEmit);
+
+      // Re-open and trigger session_expired (handleUnauthorized)
+      liveStreamStore.start(qc);
+      await vi.advanceTimersByTimeAsync(0);
+      const es2 = MockEventSource.instances[1]!;
+      es2.emit(
+        'update',
+        JSON.stringify({
+          type: 'service_status',
+          source: 'sched-1',
+          timestamp: '2026-12-28T12:11:00Z',
+          data: { host_name: 'web-01', description: 'HTTP', state: 2 },
+        }),
+        '202',
+      );
+      expect(liveStreamStore.getEvents()).toHaveLength(1);
+      expect(liveStreamStore.getLastEventId()).toBe('202');
+      const callsBeforeUnauth = eventListener.mock.calls.length;
+
+      es2.emit('session_expired', '{"reason":"expired"}');
+      expect(liveStreamStore.getEvents()).toHaveLength(0);
+      expect(liveStreamStore.getLastEventId()).toBe('');
+      expect(eventListener.mock.calls.length).toBeGreaterThan(callsBeforeUnauth);
+
+      unsub();
+    } finally {
+      Object.defineProperty(globalThis, 'EventSource', {
+        value: origES,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('strips event-only transitioned metadata from cached HostStatus/ServiceStatus and checks host.services transitions', () => {
+    const qc = new QueryClient();
+    qc.setQueryData(['host', 'web-01'], {
+      host: { name: 'web-01', state: 0, state_type: 1, acknowledged: false, in_downtime: false, is_problem: false, is_impact: false, flapping: false },
+      services: [{ host_name: 'web-01', description: 'HTTP', state: 0, state_type: 1, acknowledged: false, in_downtime: false, is_problem: false, is_impact: false, flapping: false }],
+    });
+
+    const hostKeys = patchCacheFromStreamEvent(qc, {
+      type: 'host_status',
+      source: 'sched-1',
+      timestamp: '2026-12-28T12:12:00Z',
+      data: { name: 'web-01', state: 0, output: 'OK', transitioned: true },
+    });
+    expect(hostKeys).toContainEqual(['overview']);
+    const hostEntry = qc.getQueryData<{ host: Record<string, unknown> }>(['host', 'web-01']);
+    expect(hostEntry?.host).not.toHaveProperty('transitioned');
+
+    // Service not in ['services'] list, only inside ['host', 'web-01'].services -> still detects transition
+    const svcKeys = patchCacheFromStreamEvent(qc, {
+      type: 'service_status',
+      source: 'sched-1',
+      timestamp: '2026-12-28T12:12:05Z',
+      data: { host_name: 'web-01', description: 'HTTP', state: 2, output: 'CRIT', transitioned: false },
+    });
+    expect(svcKeys).toContainEqual(['problems']);
+    const hostEntryAfter = qc.getQueryData<{ services: Array<Record<string, unknown>> }>(['host', 'web-01']);
+    expect(hostEntryAfter?.services[0]?.state).toBe(2);
+    expect(hostEntryAfter?.services[0]).not.toHaveProperty('transitioned');
   });
 });
 
@@ -784,6 +991,48 @@ describe('PerfdataChart useId + rollup bands, LoginPage, CommandModals a11y, Hos
     expect(grad?.id).not.toContain('/');
     expect(grad?.id).not.toContain('%');
     expect(screen.getByTestId('perfdata-minmax-band')).toBeInTheDocument();
+  });
+
+  it('handles null min/max without crashing on hover, uses single overlay rect, and preserves high-baseline Y bounds', () => {
+    const { container } = render(
+      <PerfdataChart
+        metric="mem_pct"
+        points={[
+          { time: '2026-12-28T00:00:00Z', host_name: 'web-01', metric: 'mem_pct', value: 94, min: null, max: null, uom: '%' },
+          { time: '2026-12-28T01:00:00Z', host_name: 'web-01', metric: 'mem_pct', value: 96, min: null, max: null, uom: '%' },
+          { time: '2026-12-28T02:00:00Z', host_name: 'web-01', metric: 'mem_pct', value: 98, min: null, max: null, uom: '%' },
+        ]}
+      />,
+    );
+
+    // Single overlay rect replaces per-point transparent rects
+    const overlay = screen.getByTestId('perfdata-hover-overlay');
+    expect(container.querySelectorAll('rect')).toHaveLength(1);
+    expect(screen.queryByTestId('perfdata-minmax-band')).not.toBeInTheDocument();
+
+    // Adaptive Y bounds: high-baseline 94..98 series should not clamp min tick down to 0
+    const yTickTexts = Array.from(container.querySelectorAll('text[text-anchor="end"]'))
+      .map((el) => el.textContent?.trim() ?? '')
+      .filter((t) => /^\d+(\.\d+)?$/.test(t))
+      .map(Number);
+    expect(yTickTexts.length).toBeGreaterThan(0);
+    expect(Math.min(...yTickTexts)).toBeGreaterThan(90);
+
+    // Hovering with null min/max must not crash
+    const svg = container.querySelector('svg')!;
+    vi.spyOn(svg, 'getBoundingClientRect').mockReturnValue({
+      left: 0,
+      top: 0,
+      width: 760,
+      height: 220,
+      right: 760,
+      bottom: 220,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    fireEvent.mouseMove(overlay, { clientX: 380, clientY: 100 });
+    expect(screen.getAllByText('96.00%').length).toBeGreaterThanOrEqual(1);
   });
 
   it('LoginPage never pre-fills credentials by default', async () => {

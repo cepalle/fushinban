@@ -4,6 +4,7 @@ import type React from 'react';
 import { useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { ConfigObjectsResponse } from '../../api/types';
+import { useDebouncedValue } from '../../hooks/useDebouncedValue';
 import { matchesSearch, summarizeTimePeriod, type BrowserTab, type ModulationRow } from './ConfigTabs';
 import { HostsTab } from './tabs/HostsTab';
 import { ServicesTab } from './tabs/ServicesTab';
@@ -24,6 +25,7 @@ interface Props {
 export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
   const [activeTab, setActiveTab] = useState<BrowserTab>('hosts');
   const [search, setSearch] = useState('');
+  const debouncedSearch = useDebouncedValue(search, 200);
 
   const hosts = useMemo(() => cfg?.hosts ?? [], [cfg?.hosts]);
   const services = useMemo(() => cfg?.services ?? [], [cfg?.services]);
@@ -63,119 +65,135 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
     { id: 'deps_escalations', label: 'Dependencies & Escalations', count: totalDepsEscs },
   ];
 
-  const q = search.trim();
+  const q = debouncedSearch.trim();
 
   const filteredHosts = useMemo(
     () =>
-      hosts.filter((h) =>
-        matchesSearch(q, [
-          h.name,
-          h.alias,
-          h.address,
-          h.realm,
-          h.check_command,
-          h.check_period,
-          h.event_handler,
-          h.parents,
-          h.host_groups,
-          h.check_modulations,
-          h.result_modulations,
-          h.business_impact_modulations,
-          h.macro_modulations,
-        ]),
-      ),
-    [hosts, q],
+      activeTab === 'hosts'
+        ? hosts.filter((h) =>
+            matchesSearch(q, [
+              h.name,
+              h.alias,
+              h.address,
+              h.realm,
+              h.check_command,
+              h.check_period,
+              h.event_handler,
+              h.parents,
+              h.host_groups,
+              h.check_modulations,
+              h.result_modulations,
+              h.business_impact_modulations,
+              h.macro_modulations,
+            ]),
+          )
+        : [],
+    [activeTab, hosts, q],
   );
 
   const filteredServices = useMemo(
     () =>
-      services.filter((s) =>
-        matchesSearch(q, [
-          s.host_name,
-          s.description,
-          s.display_name,
-          s.realm,
-          s.check_command,
-          s.bp_rule,
-          s.check_period,
-          s.event_handler,
-          s.service_groups,
-        ]),
-      ),
-    [services, q],
+      activeTab === 'services'
+        ? services.filter((s) =>
+            matchesSearch(q, [
+              s.host_name,
+              s.description,
+              s.display_name,
+              s.realm,
+              s.check_command,
+              s.bp_rule,
+              s.check_period,
+              s.event_handler,
+              s.service_groups,
+            ]),
+          )
+        : [],
+    [activeTab, services, q],
   );
 
   const filteredCommands = useMemo(
-    () => commands.filter((c) => matchesSearch(q, [c.name, c.command_line])),
-    [commands, q],
+    () =>
+      activeTab === 'commands'
+        ? commands.filter((c) => matchesSearch(q, [c.name, c.command_line]))
+        : [],
+    [activeTab, commands, q],
   );
 
   const filteredTimePeriods = useMemo(
     () =>
-      timePeriods.filter((tp) =>
-        matchesSearch(q, [
-          tp.name,
-          tp.alias,
-          tp.exclude,
-          summarizeTimePeriod(tp),
-          ...(tp.exceptions?.map((e) => e.raw || e.kind) ?? []),
-        ]),
-      ),
-    [timePeriods, q],
+      activeTab === 'time_periods'
+        ? timePeriods.filter((tp) =>
+            matchesSearch(q, [
+              tp.name,
+              tp.alias,
+              tp.exclude,
+              summarizeTimePeriod(tp),
+              ...(tp.exceptions?.map((e) => e.raw || e.kind) ?? []),
+            ]),
+          )
+        : [],
+    [activeTab, timePeriods, q],
   );
 
   const filteredContacts = useMemo(
     () =>
-      contacts.filter((c) =>
-        matchesSearch(q, [
-          c.name,
-          c.alias,
-          c.email,
-          c.host_notification_period,
-          c.service_notification_period,
-          c.host_notification_commands,
-          c.service_notification_commands,
-          c.notification_ways,
-          c.contact_groups,
-        ]),
-      ),
-    [contacts, q],
+      activeTab === 'contacts'
+        ? contacts.filter((c) =>
+            matchesSearch(q, [
+              c.name,
+              c.alias,
+              c.email,
+              c.host_notification_period,
+              c.service_notification_period,
+              c.host_notification_commands,
+              c.service_notification_commands,
+              c.notification_ways,
+              c.contact_groups,
+            ]),
+          )
+        : [],
+    [activeTab, contacts, q],
   );
 
   const filteredNotificationWays = useMemo(
     () =>
-      notificationWays.filter((nw) =>
-        matchesSearch(q, [
-          nw.name,
-          nw.alias,
-          nw.host_notification_period,
-          nw.service_notification_period,
-          nw.host_notification_options,
-          nw.service_notification_options,
-          nw.host_notification_commands,
-          nw.service_notification_commands,
-          nw.min_business_impact,
-        ]),
-      ),
-    [notificationWays, q],
+      activeTab === 'notification_ways'
+        ? notificationWays.filter((nw) =>
+            matchesSearch(q, [
+              nw.name,
+              nw.alias,
+              nw.host_notification_period,
+              nw.service_notification_period,
+              nw.host_notification_options,
+              nw.service_notification_options,
+              nw.host_notification_commands,
+              nw.service_notification_commands,
+              nw.min_business_impact,
+            ]),
+          )
+        : [],
+    [activeTab, notificationWays, q],
   );
 
   const filteredTriggers = useMemo(
     () =>
-      triggers.filter((t) =>
-        matchesSearch(q, [
-          t.name,
-          t.condition,
-          t.action,
-          t.target,
-          t.value,
-          t.enabled ? 'enabled' : 'disabled',
-        ]),
-      ),
-    [triggers, q],
+      activeTab === 'triggers'
+        ? triggers.filter((t) =>
+            matchesSearch(q, [
+              t.name,
+              t.condition,
+              t.action,
+              t.target,
+              t.value,
+              t.enabled ? 'enabled' : 'disabled',
+            ]),
+          )
+        : [],
+    [activeTab, triggers, q],
   );
 
   const modulationRows = useMemo(() => {
+    if (activeTab !== 'modulations') return [];
     const rows: ModulationRow[] = [
       ...checkMods.map((m) => ({
         id: `check:${m.name}`,
@@ -209,72 +227,83 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
       })),
     ];
     return rows.filter((r) => matchesSearch(q, [r.kind, r.name, r.period, r.detail]));
-  }, [checkMods, resultMods, biMods, macroMods, q]);
+  }, [activeTab, checkMods, resultMods, biMods, macroMods, q]);
 
   const filteredDiscoveryRules = useMemo(
     () =>
-      discoveryRules.filter((r) =>
-        matchesSearch(q, [
-          r.name,
-          r.matches_ports,
-          r.matches_banner,
-          r.host_template,
-          r.add_host_groups,
-          r.add_services,
-          r.realm,
-        ]),
-      ),
-    [discoveryRules, q],
+      activeTab === 'discovery_rules'
+        ? discoveryRules.filter((r) =>
+            matchesSearch(q, [
+              r.name,
+              r.matches_ports,
+              r.matches_banner,
+              r.host_template,
+              r.add_host_groups,
+              r.add_services,
+              r.realm,
+            ]),
+          )
+        : [],
+    [activeTab, discoveryRules, q],
   );
 
   const filteredRealms = useMemo(
-    () => realms.filter((r) => matchesSearch(q, [r.name, r.realm_members, r.default ? 'default' : ''])),
-    [realms, q],
+    () =>
+      activeTab === 'realms'
+        ? realms.filter((r) => matchesSearch(q, [r.name, r.realm_members, r.default ? 'default' : '']))
+        : [],
+    [activeTab, realms, q],
   );
 
   const filteredHostDeps = useMemo(
     () =>
-      hostDeps.filter((d) =>
-        matchesSearch(q, [
-          d.host_name,
-          d.dependent_host_name,
-          d.dependency_period,
-          d.execution_failure_criteria,
-          d.notification_failure_criteria,
-        ]),
-      ),
-    [hostDeps, q],
+      activeTab === 'deps_escalations'
+        ? hostDeps.filter((d) =>
+            matchesSearch(q, [
+              d.host_name,
+              d.dependent_host_name,
+              d.dependency_period,
+              d.execution_failure_criteria,
+              d.notification_failure_criteria,
+            ]),
+          )
+        : [],
+    [activeTab, hostDeps, q],
   );
 
   const filteredServiceDeps = useMemo(
     () =>
-      serviceDeps.filter((d) =>
-        matchesSearch(q, [
-          d.host_name,
-          d.service_description,
-          d.dependent_host_name,
-          d.dependent_service_description,
-          d.dependency_period,
-          d.execution_failure_criteria,
-          d.notification_failure_criteria,
-        ]),
-      ),
-    [serviceDeps, q],
+      activeTab === 'deps_escalations'
+        ? serviceDeps.filter((d) =>
+            matchesSearch(q, [
+              d.host_name,
+              d.service_description,
+              d.dependent_host_name,
+              d.dependent_service_description,
+              d.dependency_period,
+              d.execution_failure_criteria,
+              d.notification_failure_criteria,
+            ]),
+          )
+        : [],
+    [activeTab, serviceDeps, q],
   );
 
   const filteredServiceEscs = useMemo(
     () =>
-      serviceEscs.filter((e) =>
-        matchesSearch(q, [
-          e.host_name,
-          e.service_description,
-          e.escalation_period,
-          e.escalation_options,
-          e.contacts,
-          e.contact_groups,
-        ]),
-      ),
-    [serviceEscs, q],
+      activeTab === 'deps_escalations'
+        ? serviceEscs.filter((e) =>
+            matchesSearch(q, [
+              e.host_name,
+              e.service_description,
+              e.escalation_period,
+              e.escalation_options,
+              e.contacts,
+              e.contact_groups,
+            ]),
+          )
+        : [],
+    [activeTab, serviceEscs, q],
   );
 
   return (
@@ -307,9 +336,11 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
         {tabs.map((tab) => (
           <button
             key={tab.id}
+            id={`object-tab-${tab.id}`}
             type="button"
             role="tab"
             aria-selected={activeTab === tab.id}
+            aria-controls={`object-panel-${tab.id}`}
             onClick={() => setActiveTab(tab.id)}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
               activeTab === tab.id
@@ -331,7 +362,11 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
         ))}
       </div>
 
-      <div>
+      <div
+        role="tabpanel"
+        id={`object-panel-${activeTab}`}
+        aria-labelledby={`object-tab-${activeTab}`}
+      >
         {activeTab === 'hosts' && <HostsTab items={filteredHosts} />}
         {activeTab === 'services' && <ServicesTab items={filteredServices} />}
         {activeTab === 'commands' && <CommandsTab items={filteredCommands} />}

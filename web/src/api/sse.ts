@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useSyncExternalStore } from 'react';
-import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useQueryClient, type InfiniteData, type QueryClient } from '@tanstack/react-query';
 import { ApiError, api, clearSession } from './client';
 import {
   hostStateName,
@@ -15,9 +15,20 @@ import {
 export type StreamStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected' | 'unauthorized';
 
 const MAX_RECENT_EVENTS = 40;
-const COALESCE_DEBOUNCE_MS = 1500;
+const COALESCE_DEBOUNCE_MS = 500;
+const COALESCE_MAX_WAIT_MS = 2000;
+const RESYNC_JITTER_MIN_MS = 100;
+const RESYNC_JITTER_MAX_MS = 500;
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30_000;
+const RESYNC_QUERY_KEYS: string[][] = [
+  ['overview'],
+  ['problems'],
+  ['hosts'],
+  ['services'],
+  ['history'],
+  ['impact-graph'],
+];
 
 /**
  * Exponential backoff (1s -> 30s) with +/-25% jitter to avoid thundering-herd reconnects.
@@ -29,61 +40,171 @@ export function computeBackoffMs(attempt: number, rng: () => number = Math.rando
   return Math.max(BASE_BACKOFF_MS, Math.min(MAX_BACKOFF_MS, Math.round(base * jitterFactor)));
 }
 
-function isPaginatedHosts(value: unknown): value is PaginatedResponse<HostStatus> {
+function isPaginatedWithItems<T>(value: unknown): value is PaginatedResponse<T> {
   return (
     typeof value === 'object' &&
     value !== null &&
     'items' in value &&
-    Array.isArray((value as PaginatedResponse<HostStatus>).items)
+    Array.isArray((value as PaginatedResponse<T>).items)
   );
 }
 
-function isPaginatedServices(value: unknown): value is PaginatedResponse<ServiceStatus> {
+function isInfinitePaginated<T>(value: unknown): value is InfiniteData<PaginatedResponse<T>> {
   return (
     typeof value === 'object' &&
     value !== null &&
-    'items' in value &&
-    Array.isArray((value as PaginatedResponse<ServiceStatus>).items)
+    'pages' in value &&
+    Array.isArray((value as InfiniteData<PaginatedResponse<T>>).pages) &&
+    'pageParams' in value &&
+    Array.isArray((value as InfiniteData<PaginatedResponse<T>>).pageParams)
   );
 }
 
-function hasTransition(
-  prev: { state?: number; acknowledged?: boolean; in_downtime?: boolean },
-  patch: { state?: number; acknowledged?: boolean; in_downtime?: boolean },
-): boolean {
+interface TransitionFields {
+  state?: number;
+  state_type?: number;
+  acknowledged?: boolean;
+  in_downtime?: boolean;
+  is_problem?: boolean;
+  is_impact?: boolean;
+  flapping?: boolean;
+}
+
+function hasTransition(prev: TransitionFields, patch: TransitionFields): boolean {
   return (
     (patch.state !== undefined && patch.state !== prev.state) ||
+    (patch.state_type !== undefined && patch.state_type !== prev.state_type) ||
     (patch.acknowledged !== undefined && patch.acknowledged !== prev.acknowledged) ||
-    (patch.in_downtime !== undefined && patch.in_downtime !== prev.in_downtime)
+    (patch.in_downtime !== undefined && patch.in_downtime !== prev.in_downtime) ||
+    (patch.is_problem !== undefined && patch.is_problem !== prev.is_problem) ||
+    (patch.is_impact !== undefined && patch.is_impact !== prev.is_impact) ||
+    (patch.flapping !== undefined && patch.flapping !== prev.flapping)
   );
 }
 
-function queryMatchesHostFilter(
+function extractItems<T>(
+  val: PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[] | undefined,
+  isPaginated: (v: unknown) => v is PaginatedResponse<T>,
+): T[] {
+  if (!val) return [];
+  if (Array.isArray(val)) return val;
+  if (isInfinitePaginated<T>(val)) {
+    return val.pages.flatMap((p) => (Array.isArray(p?.items) ? p.items : []));
+  }
+  return isPaginated(val) ? val.items : [];
+}
+
+function patchCollectionCache<T>(
+  old: PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[] | undefined,
+  isPaginated: (v: unknown) => v is PaginatedResponse<T>,
+  matches: (item: T) => boolean,
+  patch: Partial<T>,
+): PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[] | undefined {
+  if (!old) return old;
+  if (Array.isArray(old)) {
+    let changed = false;
+    const next = old.map((item) => {
+      if (!matches(item)) return item;
+      changed = true;
+      return { ...item, ...patch };
+    });
+    return changed ? next : old;
+  }
+  if (isInfinitePaginated<T>(old)) {
+    let anyChanged = false;
+    const nextPages = old.pages.map((page) => {
+      if (!page || !Array.isArray(page.items)) return page;
+      let pageChanged = false;
+      const nextItems = page.items.map((item) => {
+        if (!matches(item)) return item;
+        pageChanged = true;
+        return { ...item, ...patch };
+      });
+      if (!pageChanged) return page;
+      anyChanged = true;
+      return { ...page, items: nextItems };
+    });
+    return anyChanged ? { ...old, pages: nextPages } : old;
+  }
+  if (isPaginated(old)) {
+    let changed = false;
+    const nextItems = old.items.map((item) => {
+      if (!matches(item)) return item;
+      changed = true;
+      return { ...item, ...patch };
+    });
+    return changed ? { ...old, items: nextItems } : old;
+  }
+  return old;
+}
+
+function queryMatchesStatusFilter<T extends TransitionFields>(
   params: unknown,
-  patch: Partial<HostStatus>,
+  patch: Partial<T>,
+  stateNameFor: (code: number) => string,
 ): boolean {
   if (typeof params !== 'object' || params === null) return false;
   const f = params as { state?: string; problem?: boolean; unhandled?: boolean };
   if (f.state && patch.state !== undefined) {
-    if (hostStateName(patch.state).toUpperCase() === f.state.toUpperCase()) return true;
+    if (stateNameFor(patch.state).toUpperCase() === f.state.toUpperCase()) return true;
   }
   if (f.problem && patch.is_problem) return true;
   if (f.unhandled && patch.is_problem && !patch.acknowledged && !patch.in_downtime) return true;
   return false;
 }
 
-function queryMatchesServiceFilter(
-  params: unknown,
-  patch: Partial<ServiceStatus>,
+function patchStatusCache<T extends TransitionFields>(
+  queryClient: QueryClient,
+  opts: {
+    listKey: 'hosts' | 'services';
+    detailKey: string[];
+    detailField: 'host' | 'service';
+    matches: (item: T) => boolean;
+    patch: Partial<T>;
+    stateNameFor: (code: number) => string;
+  },
 ): boolean {
-  if (typeof params !== 'object' || params === null) return false;
-  const f = params as { state?: string; problem?: boolean; unhandled?: boolean };
-  if (f.state && patch.state !== undefined) {
-    if (serviceStateName(patch.state).toUpperCase() === f.state.toUpperCase()) return true;
+  let transitioned = false;
+  let foundInAnyList = false;
+  let matchesFilteredMissing = false;
+
+  for (const [key, val] of queryClient.getQueriesData<
+    PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[]
+  >({ queryKey: [opts.listKey] })) {
+    const items = extractItems(val, isPaginatedWithItems<T>);
+    const existing = items.find(opts.matches);
+    if (existing) {
+      foundInAnyList = true;
+      if (hasTransition(existing, opts.patch)) {
+        transitioned = true;
+      }
+    } else if (queryMatchesStatusFilter(key[1], opts.patch, opts.stateNameFor)) {
+      matchesFilteredMissing = true;
+    }
   }
-  if (f.problem && patch.is_problem) return true;
-  if (f.unhandled && patch.is_problem && !patch.acknowledged && !patch.in_downtime) return true;
-  return false;
+
+  const detailCached = queryClient.getQueryData<Record<string, unknown>>(opts.detailKey);
+  const existingDetail = detailCached?.[opts.detailField] as TransitionFields | undefined;
+  if (existingDetail && hasTransition(existingDetail, opts.patch)) {
+    transitioned = true;
+  }
+  if (!foundInAnyList && matchesFilteredMissing) {
+    transitioned = true;
+  }
+
+  queryClient.setQueriesData<
+    PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[]
+  >({ queryKey: [opts.listKey] }, (old) =>
+    patchCollectionCache(old, isPaginatedWithItems<T>, opts.matches, opts.patch),
+  );
+  queryClient.setQueryData<Record<string, unknown>>(opts.detailKey, (old) => {
+    if (!old) return old;
+    const cur = old[opts.detailField];
+    if (typeof cur !== 'object' || cur === null) return old;
+    return { ...old, [opts.detailField]: { ...cur, ...opts.patch } };
+  });
+
+  return transitioned;
 }
 
 /**
@@ -99,131 +220,58 @@ export function patchCacheFromStreamEvent(
   switch (event.type) {
     case 'host_status': {
       const hostName = typeof data.name === 'string' ? data.name : '';
-      let transitioned = false;
+      const { transitioned: rawTransitioned, ...statusPatch } = data;
+      let transitioned = rawTransitioned === true;
       if (hostName) {
-        const patch = data as Partial<HostStatus>;
-        let foundInAnyList = false;
-        let matchesFilteredMissing = false;
-        for (const [key, val] of queryClient.getQueriesData<
-          PaginatedResponse<HostStatus> | HostStatus[]
-        >({ queryKey: ['hosts'] })) {
-          const items = Array.isArray(val) ? val : isPaginatedHosts(val) ? val.items : [];
-          const existing = items.find((h) => h.name === hostName);
-          if (existing) {
-            foundInAnyList = true;
-            if (hasTransition(existing, patch)) {
-              transitioned = true;
-            }
-          } else if (queryMatchesHostFilter(key[1], patch)) {
-            matchesFilteredMissing = true;
-          }
-        }
-        const detailCached = queryClient.getQueryData<{ host: HostStatus } & Record<string, unknown>>(
-          ['host', hostName],
-        );
-        if (detailCached?.host && hasTransition(detailCached.host, patch)) {
+        const patch = statusPatch as Partial<HostStatus>;
+        if (
+          patchStatusCache<HostStatus>(queryClient, {
+            listKey: 'hosts',
+            detailKey: ['host', hostName],
+            detailField: 'host',
+            matches: (h) => h.name === hostName,
+            patch,
+            stateNameFor: hostStateName,
+          })
+        ) {
           transitioned = true;
         }
-        if (!foundInAnyList && matchesFilteredMissing) {
-          transitioned = true;
-        }
-
-        queryClient.setQueriesData<PaginatedResponse<HostStatus> | HostStatus[]>(
-          { queryKey: ['hosts'] },
-          (old) => {
-            if (!old) return old;
-            if (Array.isArray(old)) {
-              let changed = false;
-              const next = old.map((h) => {
-                if (h.name !== hostName) return h;
-                changed = true;
-                return { ...h, ...patch };
-              });
-              return changed ? next : old;
-            }
-            if (isPaginatedHosts(old)) {
-              let changed = false;
-              const nextItems = old.items.map((h) => {
-                if (h.name !== hostName) return h;
-                changed = true;
-                return { ...h, ...patch };
-              });
-              return changed ? { ...old, items: nextItems } : old;
-            }
-            return old;
-          },
-        );
-        queryClient.setQueryData<{ host: HostStatus } & Record<string, unknown>>(
-          ['host', hostName],
-          (old) => (old ? { ...old, host: { ...old.host, ...patch } } : old),
-        );
       }
       return transitioned
         ? [['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]
-        : [['overview'], ['problems']];
+        : [];
     }
 
     case 'service_status': {
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const desc = typeof data.description === 'string' ? data.description : '';
-      let transitioned = false;
+      const { transitioned: rawTransitioned, ...statusPatch } = data;
+      let transitioned = rawTransitioned === true;
       if (hostName && desc) {
-        const patch = data as Partial<ServiceStatus>;
-        let foundInAnyList = false;
-        let matchesFilteredMissing = false;
-        for (const [key, val] of queryClient.getQueriesData<
-          PaginatedResponse<ServiceStatus> | ServiceStatus[]
-        >({ queryKey: ['services'] })) {
-          const items = Array.isArray(val) ? val : isPaginatedServices(val) ? val.items : [];
-          const existing = items.find((s) => s.host_name === hostName && s.description === desc);
-          if (existing) {
-            foundInAnyList = true;
-            if (hasTransition(existing, patch)) {
-              transitioned = true;
-            }
-          } else if (queryMatchesServiceFilter(key[1], patch)) {
-            matchesFilteredMissing = true;
-          }
-        }
-        const detailCached = queryClient.getQueryData<
-          { service: ServiceStatus } & Record<string, unknown>
-        >(['service', hostName, desc]);
-        if (detailCached?.service && hasTransition(detailCached.service, patch)) {
-          transitioned = true;
-        }
-        if (!foundInAnyList && matchesFilteredMissing) {
+        const patch = statusPatch as Partial<ServiceStatus>;
+        if (
+          patchStatusCache<ServiceStatus>(queryClient, {
+            listKey: 'services',
+            detailKey: ['service', hostName, desc],
+            detailField: 'service',
+            matches: (s) => s.host_name === hostName && s.description === desc,
+            patch,
+            stateNameFor: serviceStateName,
+          })
+        ) {
           transitioned = true;
         }
 
-        queryClient.setQueriesData<PaginatedResponse<ServiceStatus> | ServiceStatus[]>(
-          { queryKey: ['services'] },
-          (old) => {
-            if (!old) return old;
-            if (Array.isArray(old)) {
-              let changed = false;
-              const next = old.map((s) => {
-                if (s.host_name !== hostName || s.description !== desc) return s;
-                changed = true;
-                return { ...s, ...patch };
-              });
-              return changed ? next : old;
-            }
-            if (isPaginatedServices(old)) {
-              let changed = false;
-              const nextItems = old.items.map((s) => {
-                if (s.host_name !== hostName || s.description !== desc) return s;
-                changed = true;
-                return { ...s, ...patch };
-              });
-              return changed ? { ...old, items: nextItems } : old;
-            }
-            return old;
-          },
-        );
-        queryClient.setQueryData<{ service: ServiceStatus } & Record<string, unknown>>(
-          ['service', hostName, desc],
-          (old) => (old ? { ...old, service: { ...old.service, ...patch } } : old),
-        );
+        const hostDetailCached = queryClient.getQueryData<
+          { services?: ServiceStatus[] } & Record<string, unknown>
+        >(['host', hostName]);
+        const existingHostSvc = Array.isArray(hostDetailCached?.services)
+          ? hostDetailCached.services.find((s) => s.description === desc)
+          : undefined;
+        if (existingHostSvc && hasTransition(existingHostSvc, patch)) {
+          transitioned = true;
+        }
+
         queryClient.setQueryData<{ services?: ServiceStatus[] } & Record<string, unknown>>(
           ['host', hostName],
           (old) => {
@@ -240,7 +288,7 @@ export function patchCacheFromStreamEvent(
       }
       return transitioned
         ? [['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]
-        : [['overview'], ['problems']];
+        : [];
     }
 
     case 'perfdata':
@@ -307,6 +355,8 @@ class LiveStreamStore {
   private source: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
+  private resyncTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingKeys = new Map<string, string[]>();
   private lastEventId = '';
   private attempt = 0;
@@ -348,6 +398,24 @@ class LiveStreamStore {
     }
   }
 
+  private flushCoalescedRefetch(): void {
+    if (this.debounceTimer !== null) {
+      clearTimeout(this.debounceTimer);
+      this.debounceTimer = null;
+    }
+    if (this.maxWaitTimer !== null) {
+      clearTimeout(this.maxWaitTimer);
+      this.maxWaitTimer = null;
+    }
+    const qc = this.queryClient;
+    const toFlush = Array.from(this.pendingKeys.values());
+    this.pendingKeys.clear();
+    if (!qc) return;
+    for (const queryKey of toFlush) {
+      void qc.invalidateQueries({ queryKey, refetchType: 'active' });
+    }
+  }
+
   private scheduleCoalescedRefetch(keys: string[][]): void {
     if (keys.length === 0) return;
     for (const key of keys) {
@@ -356,17 +424,37 @@ class LiveStreamStore {
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
     }
-    // Trailing 1500ms debounce so burst updates coalesce into a single aggregate refresh.
+    // Debounce 500ms with a 2000ms maxWait ceiling so continuous streams never starve refreshes.
     this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null;
-      const qc = this.queryClient;
-      const toFlush = Array.from(this.pendingKeys.values());
-      this.pendingKeys.clear();
-      if (!qc) return;
-      for (const queryKey of toFlush) {
-        void qc.invalidateQueries({ queryKey, refetchType: 'active' });
-      }
+      this.flushCoalescedRefetch();
     }, COALESCE_DEBOUNCE_MS);
+    if (this.maxWaitTimer === null) {
+      this.maxWaitTimer = setTimeout(() => {
+        this.flushCoalescedRefetch();
+      }, COALESCE_MAX_WAIT_MS);
+    }
+  }
+
+  private scheduleResync(): void {
+    if (this.resyncTimer !== null) return;
+    const delay =
+      RESYNC_JITTER_MIN_MS +
+      Math.floor(Math.random() * (RESYNC_JITTER_MAX_MS - RESYNC_JITTER_MIN_MS + 1));
+    this.resyncTimer = setTimeout(() => {
+      this.resyncTimer = null;
+      if (this.closed || !this.queryClient) return;
+      for (const queryKey of RESYNC_QUERY_KEYS) {
+        void this.queryClient.invalidateQueries({ queryKey, refetchType: 'active' });
+      }
+    }, delay);
+  }
+
+  private clearEvents(): void {
+    this.events = [];
+    this.lastEventId = '';
+    for (const listener of this.eventListeners) {
+      listener();
+    }
   }
 
   private handleUnauthorized(): void {
@@ -374,6 +462,7 @@ class LiveStreamStore {
     this.closed = true;
     this.clearTimers();
     this.closeSource();
+    this.clearEvents();
     this.setStatus('unauthorized');
     clearSession();
     window.dispatchEvent(new Event('shinken:unauthorized'));
@@ -387,6 +476,14 @@ class LiveStreamStore {
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
+    }
+    if (this.maxWaitTimer !== null) {
+      clearTimeout(this.maxWaitTimer);
+      this.maxWaitTimer = null;
+    }
+    if (this.resyncTimer !== null) {
+      clearTimeout(this.resyncTimer);
+      this.resyncTimer = null;
     }
     this.pendingKeys.clear();
   }
@@ -496,19 +593,9 @@ class LiveStreamStore {
     source.addEventListener('resync', () => {
       if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
       this.attempt = 0;
+      this.lastEventId = '';
       this.setStatus('live');
-      if (this.queryClient) {
-        for (const queryKey of [
-          ['overview'],
-          ['problems'],
-          ['hosts'],
-          ['services'],
-          ['history'],
-          ['impact-graph'],
-        ]) {
-          void this.queryClient.invalidateQueries({ queryKey, refetchType: 'active' });
-        }
-      }
+      this.scheduleResync();
     });
 
     source.addEventListener('session_expired', () => {
@@ -540,6 +627,7 @@ class LiveStreamStore {
     this.closed = true;
     this.clearTimers();
     this.closeSource();
+    this.clearEvents();
     this.setStatus('disconnected');
   }
 

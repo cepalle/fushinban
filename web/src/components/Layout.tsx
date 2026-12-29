@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
   Database,
+  ExternalLink,
   FileCode2,
   GitBranch,
   History,
+  Info,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -28,6 +30,7 @@ import {
 import type { AuthUser } from '../api/types';
 import { api } from '../api/client';
 import { useFallbackRefetchInterval, useStreamStatus, type StreamStatus } from '../api/sse';
+import { useFocusTrap } from '../hooks/useFocusTrap';
 
 const THEME_STORAGE_KEY = 'shinken_theme';
 
@@ -94,9 +97,18 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const location = useLocation();
   const [dark, setDark] = useState<boolean>(resolveInitialDarkTheme);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [aboutOpen, setAboutOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const fallbackInterval = useFallbackRefetchInterval(15_000);
   const prevPathRef = useRef(location.pathname);
+  const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
+  const aboutModalRef = useRef<HTMLDivElement | null>(null);
+
+  const closeMobileNav = useCallback(() => setMobileNavOpen(false), []);
+  const closeAbout = useCallback(() => setAboutOpen(false), []);
+
+  useFocusTrap(mobileDrawerRef, mobileNavOpen, closeMobileNav);
+  useFocusTrap(aboutModalRef, aboutOpen, closeAbout);
 
   const { data: overview } = useQuery({
     queryKey: ['overview'],
@@ -120,17 +132,6 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       setMobileNavOpen(false);
     }
   }, [location.pathname]);
-
-  useEffect(() => {
-    if (!mobileNavOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setMobileNavOpen(false);
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [mobileNavOpen]);
 
   const handleLogout = async () => {
     setLoggingOut(true);
@@ -216,15 +217,21 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
 
       {/* Responsive mobile drawer */}
       {mobileNavOpen && (
-        <div className="fixed inset-0 z-40 flex lg:hidden" role="dialog" aria-modal="true" aria-label="Navigation menu">
+        <div
+          ref={mobileDrawerRef}
+          className="fixed inset-0 z-40 flex lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navigation menu"
+        >
           <button
             type="button"
             aria-label="Close navigation backdrop"
-            onClick={() => setMobileNavOpen(false)}
+            onClick={closeMobileNav}
             className="fixed inset-0 bg-black/60 backdrop-blur-xs"
           />
           <aside className="relative z-10 flex h-full w-64 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl">
-            {renderSidebarBody(() => setMobileNavOpen(false))}
+            {renderSidebarBody(closeMobileNav)}
           </aside>
         </div>
       )}
@@ -245,6 +252,15 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => setAboutOpen(true)}
+              aria-label="About Shinken-Go"
+              title="About Shinken-Go"
+              className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Info className="h-4 w-4" aria-hidden="true" />
+            </button>
             <button
               type="button"
               onClick={() => setDark((d) => !d)}
@@ -277,6 +293,85 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           <Outlet />
         </main>
       </div>
+
+      {/* Accessible About & Compatibility Modal */}
+      {aboutOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="about-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeAbout();
+          }}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
+        >
+          <div
+            ref={aboutModalRef}
+            className="w-full max-w-lg rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white shadow-sm">
+                  <GitBranch className="h-5 w-5" aria-hidden="true" />
+                </div>
+                <div>
+                  <h2 id="about-modal-title" className="text-base font-bold tracking-tight">
+                    Shinken-Go
+                  </h2>
+                  <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                    v1.0.0 · AGPL-3.0-or-later
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={closeAbout}
+                aria-label="Close about dialog"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+              Distributed 6-daemon monitoring platform written in Go with root-cause business impact
+              analysis, live SSE telemetry, pure-Go checks, and drop-in legacy compatibility.
+            </p>
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Nagios 3/4 &amp; Shinken 2.x Compatibility
+              </h3>
+              <ul className="list-disc pl-4 space-y-1 text-xs text-slate-700 dark:text-slate-300">
+                <li>Direct <code className="font-mono">.cfg</code> drop-in loading with legacy auto-converter</li>
+                <li>Nested host/service/contact groups, globs, wildcards, and timeperiods</li>
+                <li>Standard &amp; on-demand macros plus Nagios range thresholds</li>
+                <li>57 <code className="font-mono">nagios.cmd</code> external commands &amp; raw command pipe</li>
+                <li>NSCA v3 passive intake, NRPE v2 probes, and Livestatus LQL queries</li>
+              </ul>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
+              <a
+                href="https://github.com/cepalle/shinken-go"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 font-medium text-sky-600 dark:text-sky-400 hover:underline"
+              >
+                github.com/cepalle/shinken-go
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+              </a>
+              <button
+                type="button"
+                onClick={closeAbout}
+                className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

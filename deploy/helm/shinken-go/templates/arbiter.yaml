@@ -2,6 +2,7 @@
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $cfgChecksum := include (print $.Template.BasePath "/configmap.yaml") . | sha256sum -}}
+{{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
 {{- $usePVC := and (not .Values.arbiter.readOnlyConfig) .Values.arbiter.persistence.enabled -}}
 {{- if and $usePVC (not .Values.arbiter.persistence.existingClaim) }}
 apiVersion: v1
@@ -57,6 +58,9 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ $cfgChecksum }}
+        {{- if $secretChecksum }}
+        checksum/secret: {{ $secretChecksum }}
+        {{- end }}
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter") | nindent 8 }}
@@ -81,24 +85,7 @@ spec:
             - /bin/sh
             - -ec
             - |
-              {{- if .Values.arbiter.readOnlyConfig }}
-              for f in /etc/shinken/config-cm/*; do
-                [ -e "$f" ] || continue
-                base="$(basename "$f")"
-                [ "$base" = "satellites.cfg" ] && continue
-                cp -L "$f" "/etc/shinken/config/$base"
-              done
-              {{- else }}
-              for f in /etc/shinken/config-cm/*; do
-                [ -e "$f" ] || continue
-                base="$(basename "$f")"
-                [ "$base" = "satellites.cfg" ] && continue
-                if [ ! -e "/etc/shinken/config/$base" ]; then
-                  cp -L "$f" "/etc/shinken/config/$base"
-                fi
-              done
-              {{- end }}
-              mkdir -p /etc/shinken/config/packs
+              {{- include "shinken-go.arbiterSeedConfigScript" . | nindent 14 }}
           volumeMounts:
             - name: config-cm
               mountPath: /etc/shinken/config-cm
@@ -117,6 +104,10 @@ spec:
             - arbiter-1
             - --config-dir
             - /etc/shinken/config
+            - --satellites-file
+            - /etc/shinken/satellites/satellites.cfg
+            - --exclude-canonical-files
+            - satellites.cfg
             - --listen
             - {{ printf ":%v" .Values.arbiter.primary.port | quote }}
             - --advertise
@@ -143,13 +134,17 @@ spec:
             - name: config
               mountPath: /etc/shinken/config
               readOnly: {{ .Values.arbiter.readOnlyConfig }}
-            - name: config-cm
-              mountPath: /etc/shinken/config/satellites.cfg
-              subPath: satellites.cfg
+            - name: satellites-cm
+              mountPath: /etc/shinken/satellites
               readOnly: true
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 2
+            failureThreshold: 30
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -166,6 +161,12 @@ spec:
         - name: config-cm
           configMap:
             name: {{ $fullname }}-config
+        - name: satellites-cm
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              - key: satellites.cfg
+                path: satellites.cfg
         - name: config
           {{- if $usePVC }}
           persistentVolumeClaim:
@@ -213,6 +214,9 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ $cfgChecksum }}
+        {{- if $secretChecksum }}
+        checksum/secret: {{ $secretChecksum }}
+        {{- end }}
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "arbiter-spare") | nindent 8 }}
@@ -237,24 +241,7 @@ spec:
             - /bin/sh
             - -ec
             - |
-              {{- if .Values.arbiter.readOnlyConfig }}
-              for f in /etc/shinken/config-cm/*; do
-                [ -e "$f" ] || continue
-                base="$(basename "$f")"
-                [ "$base" = "satellites.cfg" ] && continue
-                cp -L "$f" "/etc/shinken/config/$base"
-              done
-              {{- else }}
-              for f in /etc/shinken/config-cm/*; do
-                [ -e "$f" ] || continue
-                base="$(basename "$f")"
-                [ "$base" = "satellites.cfg" ] && continue
-                if [ ! -e "/etc/shinken/config/$base" ]; then
-                  cp -L "$f" "/etc/shinken/config/$base"
-                fi
-              done
-              {{- end }}
-              mkdir -p /etc/shinken/config/packs
+              {{- include "shinken-go.arbiterSeedConfigScript" . | nindent 14 }}
           volumeMounts:
             - name: config-cm
               mountPath: /etc/shinken/config-cm
@@ -273,6 +260,10 @@ spec:
             - arbiter-spare
             - --config-dir
             - /etc/shinken/config
+            - --satellites-file
+            - /etc/shinken/satellites/satellites.cfg
+            - --exclude-canonical-files
+            - satellites.cfg
             - --listen
             - {{ printf ":%v" .Values.arbiter.spare.port | quote }}
             - --advertise
@@ -303,13 +294,17 @@ spec:
             - name: config
               mountPath: /etc/shinken/config
               readOnly: {{ .Values.arbiter.readOnlyConfig }}
-            - name: config-cm
-              mountPath: /etc/shinken/config/satellites.cfg
-              subPath: satellites.cfg
+            - name: satellites-cm
+              mountPath: /etc/shinken/satellites
               readOnly: true
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 2
+            failureThreshold: 30
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -326,6 +321,12 @@ spec:
         - name: config-cm
           configMap:
             name: {{ $fullname }}-config
+        - name: satellites-cm
+          configMap:
+            name: {{ $fullname }}-config
+            items:
+              - key: satellites.cfg
+                path: satellites.cfg
         - name: config
           {{- if $usePVC }}
           persistentVolumeClaim:

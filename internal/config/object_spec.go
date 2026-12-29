@@ -60,10 +60,18 @@ var objectSpecs = []ObjectSpec{
 		InConfigHash:     true,
 	},
 	{
-		Type:             "contact",
-		Category:         ObjectCategoryCore,
-		PrimaryKeys:      []string{"contact_name"},
-		AdditiveKeys:     []string{"contactgroups", "contact_groups", "notificationways"},
+		Type:        "contact",
+		Category:    ObjectCategoryCore,
+		PrimaryKeys: []string{"contact_name"},
+		AdditiveKeys: []string{
+			"contactgroups",
+			"contact_groups",
+			"notificationways",
+			"host_notification_options",
+			"service_notification_options",
+			"host_notification_commands",
+			"service_notification_commands",
+		},
 		CanonicalFile:    "contacts.cfg",
 		CompiledField:    "Contacts",
 		CountKey:         "contacts",
@@ -74,7 +82,7 @@ var objectSpecs = []ObjectSpec{
 		Type:             "contactgroup",
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"contactgroup_name"},
-		AdditiveKeys:     []string{"members"},
+		AdditiveKeys:     []string{"members", "contactgroup_members"},
 		CanonicalFile:    "contacts.cfg",
 		CompiledField:    "ContactGrp",
 		CountKey:         "contact_groups",
@@ -82,9 +90,15 @@ var objectSpecs = []ObjectSpec{
 		InConfigHash:     true,
 	},
 	{
-		Type:             "notificationway",
-		Category:         ObjectCategoryCore,
-		PrimaryKeys:      []string{"notificationway_name"},
+		Type:        "notificationway",
+		Category:    ObjectCategoryCore,
+		PrimaryKeys: []string{"notificationway_name"},
+		AdditiveKeys: []string{
+			"host_notification_options",
+			"service_notification_options",
+			"host_notification_commands",
+			"service_notification_commands",
+		},
 		CanonicalFile:    "contacts.cfg",
 		CompiledField:    "NotificationWays",
 		CountKey:         "notification_ways",
@@ -113,6 +127,7 @@ var objectSpecs = []ObjectSpec{
 			"contacts",
 			"contact_groups",
 			"contactgroups",
+			"notification_options",
 			"check_modulations",
 			"result_modulations",
 			"business_impact_modulations",
@@ -131,7 +146,7 @@ var objectSpecs = []ObjectSpec{
 		Type:             "hostgroup",
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"hostgroup_name"},
-		AdditiveKeys:     []string{"members"},
+		AdditiveKeys:     []string{"members", "hostgroup_members"},
 		CanonicalFile:    "hosts.cfg",
 		TemplateFile:     "templates.cfg",
 		CompiledField:    "HostGrp",
@@ -144,6 +159,7 @@ var objectSpecs = []ObjectSpec{
 		Category:    ObjectCategoryService,
 		PrimaryKeys: []string{"host_name", "service_description"},
 		AdditiveKeys: []string{
+			"host_name",
 			"hostgroups",
 			"hostgroup_name",
 			"servicegroups",
@@ -151,6 +167,7 @@ var objectSpecs = []ObjectSpec{
 			"contacts",
 			"contact_groups",
 			"contactgroups",
+			"notification_options",
 			"check_modulations",
 			"result_modulations",
 			"business_impact_modulations",
@@ -169,7 +186,7 @@ var objectSpecs = []ObjectSpec{
 		Type:             "servicegroup",
 		Category:         ObjectCategoryCore,
 		PrimaryKeys:      []string{"servicegroup_name"},
-		AdditiveKeys:     []string{"members"},
+		AdditiveKeys:     []string{"members", "servicegroup_members"},
 		CanonicalFile:    "services.cfg",
 		TemplateFile:     "templates.cfg",
 		CompiledField:    "ServiceGrp",
@@ -178,40 +195,77 @@ var objectSpecs = []ObjectSpec{
 		InConfigHash:     true,
 	},
 	{
-		Type:          "hostdependency",
-		Category:      ObjectCategoryRelation,
-		PrimaryKeys:   []string{"host_name", "dependent_host_name"},
-		AdditiveKeys:  []string{"hostgroups", "hostgroup_name"},
+		Type:        "hostdependency",
+		Category:    ObjectCategoryRelation,
+		PrimaryKeys: []string{"host_name", "dependent_host_name"},
+		AdditiveKeys: []string{
+			"host_name",
+			"dependent_host_name",
+			"hostgroups",
+			"hostgroup_name",
+			"dependent_hostgroups",
+			"dependent_hostgroup_name",
+			"execution_failure_criteria",
+			"notification_failure_criteria",
+		},
 		CanonicalFile: "dependencies.cfg",
 		CompiledField: "HostDeps",
 		CountKey:      "host_dependencies",
 		InConfigHash:  true,
 	},
 	{
-		Type:          "servicedependency",
-		Category:      ObjectCategoryRelation,
-		PrimaryKeys:   []string{"host_name", "service_description", "dependent_host_name", "dependent_service_description"},
-		AdditiveKeys:  []string{"hostgroups", "hostgroup_name"},
+		Type:        "servicedependency",
+		Category:    ObjectCategoryRelation,
+		PrimaryKeys: []string{"host_name", "service_description", "dependent_host_name", "dependent_service_description"},
+		AdditiveKeys: []string{
+			"host_name",
+			"dependent_host_name",
+			"service_description",
+			"dependent_service_description",
+			"hostgroups",
+			"hostgroup_name",
+			"dependent_hostgroups",
+			"dependent_hostgroup_name",
+			"execution_failure_criteria",
+			"notification_failure_criteria",
+		},
 		CanonicalFile: "dependencies.cfg",
 		CompiledField: "ServiceDeps",
 		CountKey:      "service_deps",
 		InConfigHash:  true,
 	},
 	{
-		Type:          "hostescalation",
-		Category:      ObjectCategoryRelation,
-		PrimaryKeys:   []string{"host_name"},
-		AdditiveKeys:  []string{"hostgroups", "hostgroup_name", "contacts", "contact_groups", "contactgroups"},
+		Type:        "hostescalation",
+		Category:    ObjectCategoryRelation,
+		PrimaryKeys: []string{"host_name"},
+		AdditiveKeys: []string{
+			"host_name",
+			"hostgroups",
+			"hostgroup_name",
+			"contacts",
+			"contact_groups",
+			"contactgroups",
+			"escalation_options",
+		},
 		CanonicalFile: "dependencies.cfg",
 		CompiledField: "HostEscs",
 		CountKey:      "host_escalations",
 		InConfigHash:  true,
 	},
 	{
-		Type:          "serviceescalation",
-		Category:      ObjectCategoryRelation,
-		PrimaryKeys:   []string{"host_name", "service_description"},
-		AdditiveKeys:  []string{"hostgroups", "hostgroup_name", "contacts", "contact_groups", "contactgroups"},
+		Type:        "serviceescalation",
+		Category:    ObjectCategoryRelation,
+		PrimaryKeys: []string{"host_name", "service_description"},
+		AdditiveKeys: []string{
+			"host_name",
+			"service_description",
+			"hostgroups",
+			"hostgroup_name",
+			"contacts",
+			"contact_groups",
+			"contactgroups",
+			"escalation_options",
+		},
 		CanonicalFile: "dependencies.cfg",
 		CompiledField: "ServiceEscs",
 		CountKey:      "service_escs",
@@ -221,7 +275,7 @@ var objectSpecs = []ObjectSpec{
 		Type:          "hostextinfo",
 		Category:      ObjectCategoryExtInfo,
 		PrimaryKeys:   []string{"host_name"},
-		AdditiveKeys:  []string{"hostgroups", "hostgroup_name"},
+		AdditiveKeys:  []string{"host_name", "hostgroups", "hostgroup_name"},
 		CanonicalFile: "advanced.cfg",
 		CompiledField: "Hosts",
 		InConfigHash:  true,
@@ -230,7 +284,7 @@ var objectSpecs = []ObjectSpec{
 		Type:          "serviceextinfo",
 		Category:      ObjectCategoryExtInfo,
 		PrimaryKeys:   []string{"host_name", "service_description"},
-		AdditiveKeys:  []string{"hostgroups", "hostgroup_name"},
+		AdditiveKeys:  []string{"host_name", "service_description", "hostgroups", "hostgroup_name"},
 		CanonicalFile: "advanced.cfg",
 		CompiledField: "Services",
 		InConfigHash:  true,
@@ -367,18 +421,26 @@ var objectSpecs = []ObjectSpec{
 
 var (
 	objectSpecByType map[string]ObjectSpec
-	// additiveKeys is derived from objectSpecs at package initialization and
-	// shared by ResolveInheritance to handle "+" additive directives.
+	// additiveKeys is derived from objectSpecs at package initialization as the
+	// union of all additive directives across all object types.
 	additiveKeys map[string]bool
+	// additiveKeysByType scopes "+" additive inheritance strictly per object type.
+	additiveKeysByType map[string]map[string]bool
 )
 
 func init() {
 	objectSpecByType = make(map[string]ObjectSpec, len(objectSpecs))
-	additiveKeys = make(map[string]bool, 24)
+	additiveKeys = make(map[string]bool, 32)
+	additiveKeysByType = make(map[string]map[string]bool, len(objectSpecs))
 	for _, spec := range objectSpecs {
 		objectSpecByType[spec.Type] = spec
-		for _, k := range spec.AdditiveKeys {
-			additiveKeys[k] = true
+		if len(spec.AdditiveKeys) > 0 {
+			perType := make(map[string]bool, len(spec.AdditiveKeys))
+			for _, k := range spec.AdditiveKeys {
+				additiveKeys[k] = true
+				perType[k] = true
+			}
+			additiveKeysByType[spec.Type] = perType
 		}
 	}
 }
@@ -413,6 +475,16 @@ func AllObjectSpecs() []ObjectSpec {
 // additive list inheritance according to the ObjectSpec registry.
 func IsAdditiveDirective(directive string) bool {
 	return additiveKeys[strings.ToLower(strings.TrimSpace(directive))]
+}
+
+// IsAdditiveDirectiveFor reports whether directive supports Nagios/Shinken "+"
+// additive list inheritance on the specified object type.
+func IsAdditiveDirectiveFor(objType, directive string) bool {
+	perType, ok := additiveKeysByType[strings.ToLower(strings.TrimSpace(objType))]
+	if !ok {
+		return false
+	}
+	return perType[strings.ToLower(strings.TrimSpace(directive))]
 }
 
 // CanonicalFileFor returns the canonical .cfg output file bucket for objType,

@@ -163,6 +163,9 @@ func (s *Store) PutCanonicalConfigFileFenced(_ context.Context, file store.Canon
 		}
 	}
 	existing, exists := s.canonicalConfigs[path]
+	if existingEpoch := s.canonicalEpochs[path]; existingEpoch > 0 && existingEpoch > leaderEpoch {
+		return nil, store.ErrStaleEpoch
+	}
 	if expectedSHA256 != "" {
 		if !exists || existing.SHA256 != expectedSHA256 {
 			return nil, store.ErrConflict
@@ -181,6 +184,7 @@ func (s *Store) PutCanonicalConfigFileFenced(_ context.Context, file store.Canon
 		UpdatedAt: updatedAt,
 	}
 	s.canonicalConfigs[path] = saved
+	s.canonicalEpochs[path] = leaderEpoch
 	cp := saved
 	return &cp, nil
 }
@@ -205,7 +209,11 @@ func (s *Store) DeleteCanonicalConfigFileFenced(_ context.Context, path, expecte
 	if expectedSHA256 != "" && existing.SHA256 != expectedSHA256 {
 		return store.ErrConflict
 	}
+	if existingEpoch := s.canonicalEpochs[path]; existingEpoch > 0 && existingEpoch > leaderEpoch {
+		return store.ErrStaleEpoch
+	}
 	delete(s.canonicalConfigs, path)
+	delete(s.canonicalEpochs, path)
 	return nil
 }
 
@@ -244,6 +252,7 @@ func (s *Store) SeedCanonicalConfigFiles(_ context.Context, files []store.Canoni
 		}
 	}
 	s.canonicalConfigs = staged
+	s.canonicalEpochs = make(map[string]int64, len(staged))
 	return true, nil
 }
 
@@ -282,6 +291,8 @@ func (s *Store) EnqueueOutbox(_ context.Context, entry store.OutboxEntry) error 
 	return nil
 }
 
+const outboxClaimTTL = 60 * time.Second
+
 func (s *Store) MarkOutboxDelivered(_ context.Context, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -292,6 +303,7 @@ func (s *Store) MarkOutboxDelivered(_ context.Context, id string) error {
 	e.Status = "delivered"
 	e.UpdatedAt = time.Now().UTC()
 	s.outbox[id] = e
+	delete(s.outboxClaims, id)
 	return nil
 }
 
@@ -302,7 +314,7 @@ func (s *Store) MarkOutboxRetry(_ context.Context, id, lastErr string, nextAttem
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.outbox[id]
-	if !ok {
+	if !ok || e.Status != "pending" {
 		return store.ErrNotFound
 	}
 	e.Attempts++
@@ -315,16 +327,21 @@ func (s *Store) MarkOutboxRetry(_ context.Context, id, lastErr string, nextAttem
 	}
 	e.UpdatedAt = time.Now().UTC()
 	s.outbox[id] = e
+	delete(s.outboxClaims, id)
 	return nil
 }
 
 func (s *Store) LoadPendingOutbox(_ context.Context, schedulerName string, limit int) ([]store.OutboxEntry, error) {
 	limit = clampHistoryLimit(limit)
 	now := time.Now().UTC()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	claimer := schedulerName
+	if claimer == "" {
+		claimer = "memory"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []store.OutboxEntry
-	for _, e := range s.outbox {
+	for id, e := range s.outbox {
 		if e.Status != "pending" {
 			continue
 		}
@@ -332,6 +349,9 @@ func (s *Store) LoadPendingOutbox(_ context.Context, schedulerName string, limit
 			continue
 		}
 		if e.NextAttemptAt.After(now) {
+			continue
+		}
+		if claim, claimed := s.outboxClaims[id]; claimed && claim.until.After(now) {
 			continue
 		}
 		out = append(out, cloneOutboxEntry(e))
@@ -344,6 +364,10 @@ func (s *Store) LoadPendingOutbox(_ context.Context, schedulerName string, limit
 	})
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	claimUntil := now.Add(outboxClaimTTL)
+	for _, e := range out {
+		s.outboxClaims[e.ID] = outboxClaim{by: claimer, until: claimUntil}
 	}
 	return out, nil
 }
@@ -358,10 +382,10 @@ func (s *Store) LoadPendingOutboxForHosts(_ context.Context, hostNames []string,
 	for _, h := range hostNames {
 		wanted[h] = true
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []store.OutboxEntry
-	for _, e := range s.outbox {
+	for id, e := range s.outbox {
 		if e.Status != "pending" {
 			continue
 		}
@@ -369,6 +393,9 @@ func (s *Store) LoadPendingOutboxForHosts(_ context.Context, hostNames []string,
 			continue
 		}
 		if e.NextAttemptAt.After(now) {
+			continue
+		}
+		if claim, claimed := s.outboxClaims[id]; claimed && claim.until.After(now) {
 			continue
 		}
 		out = append(out, cloneOutboxEntry(e))
@@ -381,6 +408,10 @@ func (s *Store) LoadPendingOutboxForHosts(_ context.Context, hostNames []string,
 	})
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	claimUntil := now.Add(outboxClaimTTL)
+	for _, e := range out {
+		s.outboxClaims[e.ID] = outboxClaim{by: "memory", until: claimUntil}
 	}
 	return out, nil
 }

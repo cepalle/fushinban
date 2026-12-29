@@ -11,7 +11,9 @@ import (
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/daemon/cluster"
-	"github.com/cepalle/shinken-go/internal/livestatus"
+	"github.com/cepalle/shinken-go/internal/nsca"
+	"github.com/cepalle/shinken-go/internal/perfdata"
+	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
 func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -24,6 +26,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	modulesRaw := fs.String("modules", envStr("SHINKEN_BROKER_MODULES", ""), "comma-separated BrokerModule names to enable")
 	lsCfg := addLivestatusFlags(fs)
 	nscaCfg := addNSCAFlags(fs)
+	notifierCfg := addNotifierFlags(fs)
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	rpcBase := fs.Int("rpc-base-port", envInt("SHINKEN_RPC_BASE_PORT", 17770), "base loopback RPC port (0=ephemeral)")
 	rpcSec := addRPCTokenAndTLSFlags(fs)
@@ -59,10 +62,16 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	nscaTLS, err := nscaCfg.prepareTLS()
+	nscaAllowedCIDRs, nscaTLS, err := nscaCfg.prepareWithLogger(logger)
 	if err != nil {
 		return err
 	}
+	if _, notifierConfigured, err := notifierCfg.buildPolicy(); err != nil {
+		return err
+	} else if notifierConfigured {
+		logger.Warn("all-in-one mode does not yet apply --notifier-allowed-cidrs / --allow-private-notifiers via cluster.AllInOneOptions; use standalone reactionner for custom notifier netguard policy")
+	}
+	warnIfUnconfinedExternalPlugins(*allowExt, *pluginDir, logger, "all-in-one")
 
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -73,15 +82,16 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	}
 	defer st.Close()
 
+	nscaEnc := resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password)
 	aio, err := cluster.NewAllInOne(cluster.AllInOneOptions{
 		ConfigDir:            *cfgDir,
 		Token:                rpcSec.Token,
 		TLS:                  *rpcSec.TLS,
 		AuthOptions:          authOpts,
 		LivestatusAddr:       "", // managed below via livestatus.NewTCPServer with AllowedCIDRs & optional TLS
-		NSCAAddr:             nscaCfg.Addr,
+		NSCAAddr:             "", // managed below via nsca.NewServer with AllowedCIDRs & optional TLS/mTLS
 		NSCAPassword:         nscaCfg.Password,
-		NSCAEncryption:       resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password),
+		NSCAEncryption:       nscaEnc,
 		NSCATLSConfig:        nscaTLS,
 		CommandFile:          *cmdFile,
 		ArbiterURLs:          splitCSV(*arbURLsRaw),
@@ -104,6 +114,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	}
 
 	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, packReg, logger)
+	defer apiSrv.Close()
 	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
 		return err
 	}
@@ -123,22 +134,41 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	}()
 
 	var auxListeners []managedAuxListener
-	if strings.TrimSpace(lsCfg.Addr) != "" {
-		lsLn, err := listenTCP(ctx, lsCfg.Addr)
-		if err != nil {
-			return fmt.Errorf("listen livestatus %s: %w", lsCfg.Addr, err)
-		}
+	if lsLn, lsAux, err := setupLivestatusAuxListener(ctx, lsCfg, lsAllowedCIDRs, lsTLS, st, logger); err != nil {
+		return err
+	} else if lsAux != nil {
 		cleanupListeners = append(cleanupListeners, lsLn)
-		lsSrv := livestatus.NewTCPServer(livestatus.TCPServerOptions{
-			ListenAddr:   lsCfg.Addr,
-			Store:        st,
+		auxListeners = append(auxListeners, *lsAux)
+	}
+	if strings.TrimSpace(nscaCfg.Addr) != "" {
+		nscaLn, err := listenTCP(ctx, nscaCfg.Addr)
+		if err != nil {
+			return fmt.Errorf("listen NSCA %s: %w", nscaCfg.Addr, err)
+		}
+		cleanupListeners = append(cleanupListeners, nscaLn)
+		nscaSrv := nsca.NewServer(nsca.Options{
+			ListenAddr:   nscaCfg.Addr,
+			Password:     nscaCfg.Password,
+			Encryption:   nscaEnc,
+			AllowedCIDRs: nscaAllowedCIDRs,
+			TLSConfig:    nscaTLS,
 			Logger:       logger,
-			TLSConfig:    lsTLS,
-			AllowedCIDRs: lsAllowedCIDRs,
+			OnCheck: func(checkCtx context.Context, pkt nsca.Packet) error {
+				output, _, perfRaw, _ := perfdata.SplitOutput(pkt.PluginOutput)
+				return aio.Receiver.SubmitPassive(checkCtx, rpc.PassiveCheckRequest{
+					HostName:    pkt.HostName,
+					ServiceDesc: pkt.ServiceDesc,
+					ExitCode:    pkt.ReturnCode,
+					Output:      output,
+					PerfdataRaw: perfRaw,
+					Author:      "nsca",
+				})
+			},
 		})
 		auxListeners = append(auxListeners, managedAuxListener{
 			run: func(auxCtx context.Context) error {
-				return lsSrv.Serve(auxCtx, lsLn)
+				logger.Info("Shinken all-in-one NSCA v3 listener started", "addr", nscaLn.Addr().String(), "encryption", nscaEnc, "tls", nscaTLS != nil)
+				return nscaSrv.Serve(auxCtx, nscaLn)
 			},
 		})
 	}

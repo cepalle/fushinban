@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -175,18 +176,29 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		{Name: "receiver-1", Role: domain.RoleReceiver, Realm: "All", Address: "127.0.0.1", Port: ports[5]},
 	}
 
+	tokenForRole := func(role domain.DaemonRole) string {
+		want := strings.ToLower(string(role))
+		for k, tok := range opts.AuthOptions.RoleTokens {
+			if strings.ToLower(strings.TrimSpace(k)) == want && tok != "" {
+				return tok
+			}
+		}
+		return opts.Token
+	}
+
 	arb, err := arbiter.New(arbiter.Options{
 		Name:              "arbiter-1",
 		ConfigDir:         opts.ConfigDir,
 		Address:           "127.0.0.1",
 		Port:              ports[0],
-		Token:             opts.Token,
+		Token:             tokenForRole(domain.RoleArbiter),
 		TLS:               opts.TLS,
 		AuthOptions:       opts.AuthOptions,
 		Version:           opts.Version,
 		HeartbeatInterval: 2 * time.Second,
 		MaxMissed:         3,
 		Satellites:        sats,
+		Store:             opts.Store,
 		Logger:            opts.Logger,
 	})
 	if err != nil {
@@ -222,7 +234,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:                "All",
 		Address:              "127.0.0.1",
 		Port:                 ports[1],
-		Token:                opts.Token,
+		Token:                tokenForRole(domain.RoleScheduler),
 		TLS:                  opts.TLS,
 		AuthOptions:          opts.AuthOptions,
 		Version:              opts.Version,
@@ -240,7 +252,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:       "All",
 		Address:     "127.0.0.1",
 		Port:        ports[2],
-		Token:       opts.Token,
+		Token:       tokenForRole(domain.RolePoller),
 		TLS:         opts.TLS,
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
@@ -258,7 +270,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:       "All",
 		Address:     "127.0.0.1",
 		Port:        ports[3],
-		Token:       opts.Token,
+		Token:       tokenForRole(domain.RoleReactionner),
 		TLS:         opts.TLS,
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
@@ -275,7 +287,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:             "All",
 		Address:           "127.0.0.1",
 		Port:              ports[4],
-		Token:             opts.Token,
+		Token:             tokenForRole(domain.RoleBroker),
 		TLS:               opts.TLS,
 		AuthOptions:       opts.AuthOptions,
 		Version:           opts.Version,
@@ -298,7 +310,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:          "All",
 		Address:        "127.0.0.1",
 		Port:           ports[5],
-		Token:          opts.Token,
+		Token:          tokenForRole(domain.RoleReceiver),
 		TLS:            opts.TLS,
 		AuthOptions:    opts.AuthOptions,
 		Version:        opts.Version,
@@ -485,10 +497,9 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	cancelEdge()
 	edgeWG.Wait()
 
-	// Phase 3: Give Broker a brief final drain window for last broks, then stop Broker & close SSE streams.
-	drainTimer := time.NewTimer(250 * time.Millisecond)
-	<-drainTimer.C
-	drainTimer.Stop()
+	// Phase 3: Explicitly wait for Broker to drain buffered Scheduler broks (bounded),
+	// then stop Broker & close SSE streams.
+	a.waitForBrokerDrain(2 * time.Second)
 	cancelBroker()
 	brokerWG.Wait()
 
@@ -519,12 +530,55 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	return firstErr
 }
 
+func (a *AllInOne) waitForBrokerDrain(timeout time.Duration) {
+	if a.Broker == nil || a.Scheduler == nil {
+		return
+	}
+	if !a.Broker.Info().Active {
+		return
+	}
+	targetSeq := a.Scheduler.FetchBroks(0, 1).LastSeq
+	if targetSeq == 0 {
+		return
+	}
+
+	deadline := time.Now().Add(timeout)
+	cursorStore, hasCursorStore := a.Broker.Store().(store.BrokCursorStore)
+	var lastProcessed int64 = -1
+	stableTicks := 0
+
+	for time.Now().Before(deadline) {
+		if hasCursorStore {
+			drainCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			cur, err := cursorStore.GetBrokCursor(drainCtx, "scheduler-1")
+			cancel()
+			if err == nil && cur != nil && uint64(cur.LastSeq) >= targetSeq {
+				return
+			}
+		} else {
+			curProcessed := a.Broker.Info().Stats.BroksProcessed
+			if curProcessed == lastProcessed && curProcessed > 0 {
+				stableTicks++
+				if stableTicks >= 2 {
+					return
+				}
+			} else {
+				lastProcessed = curProcessed
+				stableTicks = 0
+			}
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		<-timer.C
+		timer.Stop()
+	}
+}
+
 type storeOutboxAdapter struct {
 	store store.NotificationOutboxStore
 }
 
-func (a storeOutboxAdapter) EnqueueOutbox(ctx context.Context, e scheduler.OutboxEntry) error {
-	return a.store.EnqueueOutbox(ctx, store.OutboxEntry{
+func toStoreOutboxEntry(e scheduler.OutboxEntry) store.OutboxEntry {
+	return store.OutboxEntry{
 		ID:             e.ID,
 		IdempotencyKey: e.IdempotencyKey,
 		SchedulerName:  e.SchedulerName,
@@ -536,7 +590,27 @@ func (a storeOutboxAdapter) EnqueueOutbox(ctx context.Context, e scheduler.Outbo
 		LastError:      e.LastError,
 		CreatedAt:      e.CreatedAt,
 		UpdatedAt:      e.UpdatedAt,
-	})
+	}
+}
+
+func toSchedulerOutboxEntry(e store.OutboxEntry) scheduler.OutboxEntry {
+	return scheduler.OutboxEntry{
+		ID:             e.ID,
+		IdempotencyKey: e.IdempotencyKey,
+		SchedulerName:  e.SchedulerName,
+		Request:        e.Request,
+		Attempts:       e.Attempts,
+		MaxAttempts:    e.MaxAttempts,
+		NextAttemptAt:  e.NextAttemptAt,
+		Status:         e.Status,
+		LastError:      e.LastError,
+		CreatedAt:      e.CreatedAt,
+		UpdatedAt:      e.UpdatedAt,
+	}
+}
+
+func (a storeOutboxAdapter) EnqueueOutbox(ctx context.Context, e scheduler.OutboxEntry) error {
+	return a.store.EnqueueOutbox(ctx, toStoreOutboxEntry(e))
 }
 
 func (a storeOutboxAdapter) MarkOutboxDelivered(ctx context.Context, id string) error {
@@ -564,21 +638,12 @@ func (a storeOutboxAdapter) LoadPendingOutboxForHosts(ctx context.Context, hostN
 }
 
 func convertOutboxEntries(items []store.OutboxEntry) []scheduler.OutboxEntry {
+	if len(items) == 0 {
+		return nil
+	}
 	out := make([]scheduler.OutboxEntry, len(items))
 	for i, e := range items {
-		out[i] = scheduler.OutboxEntry{
-			ID:             e.ID,
-			IdempotencyKey: e.IdempotencyKey,
-			SchedulerName:  e.SchedulerName,
-			Request:        e.Request,
-			Attempts:       e.Attempts,
-			MaxAttempts:    e.MaxAttempts,
-			NextAttemptAt:  e.NextAttemptAt,
-			Status:         e.Status,
-			LastError:      e.LastError,
-			CreatedAt:      e.CreatedAt,
-			UpdatedAt:      e.UpdatedAt,
-		}
+		out[i] = toSchedulerOutboxEntry(e)
 	}
 	return out
 }

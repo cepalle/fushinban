@@ -2,9 +2,9 @@
 name: shinken-ha-operations
 description: >-
   Operate, scale, and troubleshoot the Shinken-Go 6-daemon HA cluster: Arbiter Primary/Spare
-  failover, Scheduler Primary/Spare failover and PostgreSQL retention hydration, Active-Active
-  multi-Broker SSE via PostgreSQL LISTEN/NOTIFY, Poller scaling, NSCA v3 :5667 passive checks,
-  classic Nagios raw commands, Contact Downtimes, TCP Livestatus :6557, and PostgreSQL hourly
+  failover, Scheduler Primary/Spare failover and persistent retention hydration, Active-Active
+  multi-Broker SSE live event fanout, Poller scaling, NSCA v3 :5667 passive checks,
+  classic Nagios raw commands, Contact Downtimes, TCP Livestatus :6557, and hourly
   rollups and TTL pruning. Use for operational tasks, failover drills, or cluster troubleshooting.
 ---
 
@@ -30,10 +30,10 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
   - Schedulers also receive `SHINKEN_DATABASE_URL` (`scheduler.database.enabled=true` in Helm and configured in `docker-compose.yml --profile cluster`) so durable `NotificationOutbox` delivery runs across restarts/failovers.
 - **Scheduler Primary ↔ Spare HA + Retention Hydration**:
   - When primary Scheduler misses `max-missed` heartbeats, Arbiter promotes `scheduler-spare` in the same realm.
-  - On promotion, `scheduler-spare` hydrates host/service state, 21-sample flapping history, active acknowledgements, host/service downtimes, **contact downtimes**, and comments from PostgreSQL via Broker (`POST /rpc/retention`).
+  - On promotion, `scheduler-spare` hydrates host/service state, 21-sample flapping history, active acknowledgements, host/service downtimes, **contact downtimes**, and comments from persistent storage via Broker (`POST /rpc/retention`).
 - **StatefulSet Multi-Replica Satellites & Active-Active Multi-Broker SSE**:
   - In Kubernetes, `poller`, `broker`, `reactionner`, and `receiver` run as StatefulSets behind headless Services (`<fullname>-<role>-headless`), with each pod advertising `<pod-name>.<fullname>-<role>-headless` and unique `--name $(POD_NAME)`.
-  - Run 2+ Brokers against the same PostgreSQL 16 database; every Broker publishes brok stream events over PostgreSQL `LISTEN/NOTIFY shinken_broks` so SSE clients connected to `broker-1` see live mutations executed on `broker-0`.
+  - Run 2+ Brokers against the same database; every Broker publishes brok stream events over cross-Broker live event fanout (`shinken_broks`) so SSE clients connected to `broker-1` see live mutations executed on `broker-0`.
 
 ## 2. Day-2 Operator Commands
 
@@ -50,7 +50,7 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
   - Livestatus security: `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, `SHINKEN_LIVESTATUS_TLS_CERT`, `SHINKEN_LIVESTATUS_TLS_KEY`, `SHINKEN_LIVESTATUS_TLS_CA`.
   - Discovery/OIDC/packs/logging: `SHINKEN_DISCOVERY_ALLOWED_CIDRS`, `SHINKEN_OIDC_ALLOWED_CIDRS`, `SHINKEN_PACKS_DIR`, `SHINKEN_LOG_LEVEL`, `SHINKEN_LOG_FORMAT`.
 
-## 3. PostgreSQL Storage Rollups & TTL Pruning
+## 3. Storage Rollups & TTL Pruning
 
 - Broker runs periodic hourly perfdata rollups (`perfdata_hourly`) and TTL pruning controlled by:
   - `SHINKEN_RETENTION_PERFDATA_DAYS=7`

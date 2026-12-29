@@ -2,7 +2,10 @@
 
 package domain
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // HostState represents the Nagios/Shinken state of a monitored host.
 type HostState int
@@ -252,7 +255,7 @@ func ServiceObjectID(hostName, serviceDesc string) string {
 func ParseObjectID(id string) (ObjectType, string, string, bool) {
 	if strings.HasPrefix(id, "host:") {
 		host := strings.TrimPrefix(id, "host:")
-		if host == "" {
+		if !isValidObjectIDPart(host) || strings.ContainsRune(host, '/') {
 			return "", "", "", false
 		}
 		return ObjectHost, host, "", true
@@ -260,7 +263,7 @@ func ParseObjectID(id string) (ObjectType, string, string, bool) {
 	if strings.HasPrefix(id, "service:") {
 		rest := strings.TrimPrefix(id, "service:")
 		host, desc, ok := strings.Cut(rest, "/")
-		if !ok || host == "" || desc == "" {
+		if !ok || !isValidObjectIDPart(host) || !isValidObjectIDPart(desc) {
 			return "", "", "", false
 		}
 		return ObjectService, host, desc, true
@@ -268,14 +271,31 @@ func ParseObjectID(id string) (ObjectType, string, string, bool) {
 	return "", "", "", false
 }
 
+func isValidObjectIDPart(s string) bool {
+	if s == "" || strings.TrimSpace(s) == "" || !utf8.ValidString(s) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // DateExceptionKind classifies TimePeriod calendar exceptions.
 // Aliased to string to preserve JSON and cross-package compatibility.
 type DateExceptionKind = string
 
 const (
-	DateExceptionExactDate  DateExceptionKind = "exact_date"
-	DateExceptionMonthDay   DateExceptionKind = "month_day"
-	DateExceptionNthWeekday DateExceptionKind = "nth_weekday"
+	DateExceptionExactDate          DateExceptionKind = "exact_date"
+	DateExceptionMonthDay           DateExceptionKind = "month_day"
+	DateExceptionNthWeekday         DateExceptionKind = "nth_weekday"
+	DateExceptionDateRange          DateExceptionKind = "date_range"
+	DateExceptionMonthDayRange      DateExceptionKind = "month_day_range"
+	DateExceptionDayOfMonth         DateExceptionKind = "day_of_month"
+	DateExceptionDayRange           DateExceptionKind = "day_range"
+	DateExceptionNthWeekdayAnyMonth DateExceptionKind = "nth_weekday_any_month"
 )
 
 // TriggerAction enumerates supported safe declarative trigger actions.

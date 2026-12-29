@@ -93,7 +93,24 @@ func TestObjectIDHelpers(t *testing.T) {
 	if !ok || ot != ObjectService || h != "web-01" || s != "HTTP /api/v1" {
 		t.Fatalf("ParseObjectID service failed: (%q, %q, %q, %v)", ot, h, s, ok)
 	}
-	for _, bad := range []string{"", "host:", "service:web-01/", "service:/HTTP", "other:x"} {
+	for _, bad := range []string{
+		"",
+		"host:",
+		"host:   ",
+		"host:web-01/extra",
+		"host:web\x00-01",
+		"host:web\n01",
+		"host:web\x7f01",
+		"host:\xff",
+		"service:web-01/",
+		"service:web-01/   ",
+		"service:/HTTP",
+		"service: /HTTP",
+		"service:web-01/HTTP\x00",
+		"service:web\r-01/HTTP",
+		"service:web-01/\xfe",
+		"other:x",
+	} {
 		if _, _, _, ok := ParseObjectID(bad); ok {
 			t.Errorf("ParseObjectID(%q) unexpectedly succeeded", bad)
 		}
@@ -302,5 +319,231 @@ func TestSentinelErrors(t *testing.T) {
 				t.Fatalf("sentinel[%d] (%v) unexpectedly matches sentinel[%d] (%v)", i, a, j, b)
 			}
 		}
+	}
+}
+
+func TestValidationIssueJSONRoundTrip(t *testing.T) {
+	in := ValidationIssue{
+		Severity: "error",
+		Object:   "host:web-01",
+		File:     "hosts.cfg",
+		Line:     42,
+		Message:  "unknown check_command",
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		t.Fatalf("Marshal ValidationIssue: %v", err)
+	}
+	var out ValidationIssue
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatalf("Unmarshal ValidationIssue: %v", err)
+	}
+	if out != in {
+		t.Fatalf("ValidationIssue mismatch: got %+v want %+v", out, in)
+	}
+}
+
+func TestCloneHelpers_PreserveNilVsEmpty(t *testing.T) {
+	if got := CloneStrings(nil); got != nil {
+		t.Fatalf("CloneStrings(nil) = %#v, want nil", got)
+	}
+	emptyStr := []string{}
+	if got := CloneStrings(emptyStr); got == nil || len(got) != 0 {
+		t.Fatalf("CloneStrings([]string{}) = %#v, want non-nil empty slice", got)
+	}
+
+	if got := CloneInts(nil); got != nil {
+		t.Fatalf("CloneInts(nil) = %#v, want nil", got)
+	}
+	emptyInt := []int{}
+	if got := CloneInts(emptyInt); got == nil || len(got) != 0 {
+		t.Fatalf("CloneInts([]int{}) = %#v, want non-nil empty slice", got)
+	}
+
+	if got := CloneStringMap(nil); got != nil {
+		t.Fatalf("CloneStringMap(nil) = %#v, want nil", got)
+	}
+	emptyMap := map[string]string{}
+	gotMap := CloneStringMap(emptyMap)
+	if gotMap == nil || len(gotMap) != 0 {
+		t.Fatalf("CloneStringMap(empty) = %#v, want non-nil empty map", gotMap)
+	}
+	gotMap["k"] = "v"
+	if len(emptyMap) != 0 {
+		t.Fatalf("CloneStringMap mutated source empty map: %+v", emptyMap)
+	}
+
+	if got := ClonePerfMetrics(nil); got != nil {
+		t.Fatalf("ClonePerfMetrics(nil) = %#v, want nil", got)
+	}
+	emptyPerf := []PerfMetric{}
+	if got := ClonePerfMetrics(emptyPerf); got == nil || len(got) != 0 {
+		t.Fatalf("ClonePerfMetrics(empty) = %#v, want non-nil empty slice", got)
+	}
+
+	if got := CloneTimePtr(nil); got != nil {
+		t.Fatalf("CloneTimePtr(nil) = %v, want nil", got)
+	}
+	now := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	cpTime := CloneTimePtr(&now)
+	if cpTime == nil || !cpTime.Equal(now) || cpTime == &now {
+		t.Fatalf("CloneTimePtr failed: %v", cpTime)
+	}
+}
+
+func TestDeepClone_RuntimeAndMetadataTypes(t *testing.T) {
+	w := 10.0
+	c := 20.0
+	mn := 0.0
+	mx := 100.0
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Hour)
+
+	cr := CheckResult{
+		HostName: "web-01",
+		Perfdata: []PerfMetric{{Label: "lat", Value: 5, Warn: &w, Crit: &c, Min: &mn, Max: &mx}},
+	}
+	crCopy := cr.Clone()
+	*crCopy.Perfdata[0].Warn = 999
+	if *cr.Perfdata[0].Warn != 10.0 {
+		t.Fatal("CheckResult.Clone() aliased PerfMetric.Warn")
+	}
+	if got := (CheckResult{Perfdata: []PerfMetric{}}).Clone(); got.Perfdata == nil {
+		t.Fatal("CheckResult.Clone() collapsed empty Perfdata to nil")
+	}
+
+	cmd := ExternalCommand{Kind: CmdScheduleDowntime, StartTime: &t0, EndTime: &t1}
+	cmdCopy := cmd.Clone()
+	*cmdCopy.StartTime = t1
+	if !cmd.StartTime.Equal(t0) {
+		t.Fatal("ExternalCommand.Clone() aliased StartTime")
+	}
+
+	pt := PerfdataPoint{Metric: "cpu", Value: 50, Warn: &w, Crit: &c, Min: &mn, Max: &mx}
+	ptCopy := pt.Clone()
+	*ptCopy.Crit = 888
+	if *pt.Crit != 20.0 {
+		t.Fatal("PerfdataPoint.Clone() aliased Crit")
+	}
+
+	batch := PerfdataBatchPayload{Points: []PerfdataPoint{pt}}
+	batchCopy := batch.Clone()
+	*batchCopy.Points[0].Min = 77
+	if *batch.Points[0].Min != 0.0 {
+		t.Fatal("PerfdataBatchPayload.Clone() aliased Points")
+	}
+	if got := (PerfdataBatchPayload{Points: []PerfdataPoint{}}).Clone(); got.Points == nil {
+		t.Fatal("PerfdataBatchPayload.Clone() collapsed empty Points to nil")
+	}
+
+	brok := Brok{Seq: 1, Type: BrokHostStatus, Payload: json.RawMessage(`{"a":1}`)}
+	brokCopy := brok.Clone()
+	brokCopy.Payload[2] = 'z'
+	if string(brok.Payload) != `{"a":1}` {
+		t.Fatal("Brok.Clone() aliased Payload")
+	}
+	if got := (Brok{Payload: json.RawMessage{}}).Clone(); got.Payload == nil {
+		t.Fatal("Brok.Clone() collapsed empty Payload to nil")
+	}
+
+	audit := AuditEntry{ID: 1, Details: json.RawMessage(`{"x":1}`)}
+	auditCopy := audit.Clone()
+	auditCopy.Details[2] = 'y'
+	if string(audit.Details) != `{"x":1}` {
+		t.Fatal("AuditEntry.Clone() aliased Details")
+	}
+
+	cfgSnap := ConfigSnapshot{ID: 1, RawSummary: json.RawMessage(`{"h":1}`)}
+	cfgSnapCopy := cfgSnap.Clone()
+	cfgSnapCopy.RawSummary[2] = 'q'
+	if string(cfgSnap.RawSummary) != `{"h":1}` {
+		t.Fatal("ConfigSnapshot.Clone() aliased RawSummary")
+	}
+
+	snap := RetentionSnapshot{
+		SchedulerName:    "sched-1",
+		Hosts:            []HostStatus{{Name: "web-01", HostGroups: []string{"web"}, CustomVars: map[string]string{"_A": "1"}, LastCheck: &t0}},
+		Services:         []ServiceStatus{{HostName: "web-01", Description: "HTTP", ServiceGroups: []string{"http"}, CustomVars: map[string]string{"_B": "2"}}},
+		Downtimes:        []Downtime{{ID: "d1"}},
+		Acknowledgements: []Acknowledgement{{ID: "a1", ExpiresAt: &t1}},
+		Comments:         []Comment{{ID: "c1"}},
+		ContactDowntimes: []ContactDowntime{{ID: "cd1"}},
+	}
+	snapCopy := snap.Clone()
+	snapCopy.Hosts[0].HostGroups[0] = "MUT"
+	snapCopy.Hosts[0].CustomVars["_A"] = "MUT"
+	*snapCopy.Hosts[0].LastCheck = t1
+	snapCopy.Services[0].ServiceGroups[0] = "MUT"
+	snapCopy.Services[0].CustomVars["_B"] = "MUT"
+	snapCopy.Downtimes[0].ID = "MUT"
+	*snapCopy.Acknowledgements[0].ExpiresAt = t0
+	snapCopy.Comments[0].ID = "MUT"
+	snapCopy.ContactDowntimes[0].ID = "MUT"
+	if snap.Hosts[0].HostGroups[0] != "web" || snap.Hosts[0].CustomVars["_A"] != "1" || !snap.Hosts[0].LastCheck.Equal(t0) ||
+		snap.Services[0].ServiceGroups[0] != "http" || snap.Services[0].CustomVars["_B"] != "2" ||
+		snap.Downtimes[0].ID != "d1" || !snap.Acknowledgements[0].ExpiresAt.Equal(t1) ||
+		snap.Comments[0].ID != "c1" || snap.ContactDowntimes[0].ID != "cd1" {
+		t.Fatal("InitialSyncPayload/RetentionSnapshot.Clone() aliased original data")
+	}
+	emptySnap := (InitialSyncPayload{
+		Hosts:            []HostStatus{},
+		Services:         []ServiceStatus{},
+		Downtimes:        []Downtime{},
+		Acknowledgements: []Acknowledgement{},
+		Comments:         []Comment{},
+		ContactDowntimes: []ContactDowntime{},
+	}).Clone()
+	if emptySnap.Hosts == nil || emptySnap.Services == nil || emptySnap.Downtimes == nil ||
+		emptySnap.Acknowledgements == nil || emptySnap.Comments == nil || emptySnap.ContactDowntimes == nil {
+		t.Fatal("InitialSyncPayload.Clone() collapsed empty non-nil slices to nil")
+	}
+
+	dhr := DiscoveryHostResult{
+		Address:          "10.0.0.1",
+		OpenPorts:        []int{22, 80},
+		MatchedRules:     []string{"linux"},
+		SuggestedGroups:  []string{"servers"},
+		SuggestedService: []string{"ssh"},
+	}
+	dhrCopy := dhr.Clone()
+	dhrCopy.OpenPorts[0] = 999
+	dhrCopy.MatchedRules[0] = "MUT"
+	dhrCopy.SuggestedGroups[0] = "MUT"
+	dhrCopy.SuggestedService[0] = "MUT"
+	if dhr.OpenPorts[0] != 22 || dhr.MatchedRules[0] != "linux" || dhr.SuggestedGroups[0] != "servers" || dhr.SuggestedService[0] != "ssh" {
+		t.Fatal("DiscoveryHostResult.Clone() aliased original data")
+	}
+
+	dr := DiscoveryRun{ID: "run-1", Ports: []int{22}, Results: []DiscoveryHostResult{dhr}}
+	drCopy := dr.Clone()
+	drCopy.Ports[0] = 443
+	drCopy.Results[0].MatchedRules[0] = "MUT"
+	if dr.Ports[0] != 22 || dr.Results[0].MatchedRules[0] != "linux" {
+		t.Fatal("DiscoveryRun.Clone() aliased original data")
+	}
+
+	pm := PackManifest{Name: "linux", Tags: []string{"os"}, Files: map[string]string{"a.cfg": "x"}}
+	pmCopy := pm.Clone()
+	pmCopy.Tags[0] = "MUT"
+	pmCopy.Files["a.cfg"] = "MUT"
+	if pm.Tags[0] != "os" || pm.Files["a.cfg"] != "x" {
+		t.Fatal("PackManifest.Clone() aliased original data")
+	}
+	emptyPM := (PackManifest{Tags: []string{}, Files: map[string]string{}}).Clone()
+	if emptyPM.Tags == nil || emptyPM.Files == nil {
+		t.Fatal("PackManifest.Clone() collapsed empty non-nil Tags/Files to nil")
+	}
+
+	emptySlice := (RealmConfigSlice{
+		Hosts:         []Host{},
+		Services:      []Service{},
+		ServiceGroups: []ServiceGroup{{Name: "sg", Members: []ServiceKey{}}},
+		TimePeriods:   []TimePeriod{{Name: "tp", Weekdays: map[time.Weekday][]TimeRange{time.Monday: {}}, Exceptions: []DateException{}}},
+		UserMacros:    map[string]string{},
+	}).Clone()
+	if emptySlice.Hosts == nil || emptySlice.Services == nil || emptySlice.ServiceGroups[0].Members == nil ||
+		emptySlice.TimePeriods[0].Weekdays == nil || emptySlice.TimePeriods[0].Weekdays[time.Monday] == nil ||
+		emptySlice.TimePeriods[0].Exceptions == nil || emptySlice.UserMacros == nil {
+		t.Fatal("RealmConfigSlice.Clone() collapsed empty non-nil slices/maps to nil")
 	}
 }

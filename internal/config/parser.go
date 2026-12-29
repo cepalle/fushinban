@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sync/errgroup"
@@ -134,6 +135,36 @@ func LoadRawDirectory(dir string) (*RawConfig, error) {
 	return rc, nil
 }
 
+// knownNagiosGlobalDirectives enumerates standard Nagios 3/4 main-config
+// directives recognized cleanly by Shinken-Go without warnings or errors.
+var knownNagiosGlobalDirectives = map[string]bool{
+	"illegal_object_name_chars":  true,
+	"illegal_macro_output_chars": true,
+	"host_check_timeout":         true,
+	"service_check_timeout":      true,
+	"notification_timeout":       true,
+	"event_handler_timeout":      true,
+	"check_host_freshness":       true,
+	"check_service_freshness":    true,
+	"use_regexp_matching":        true,
+	"enable_notifications":       true,
+	"enable_flap_detection":      true,
+	"enable_event_handlers":      true,
+	"execute_host_checks":        true,
+	"execute_service_checks":     true,
+	"object_cache_file":          true,
+	"status_file":                true,
+	"state_retention_file":       true,
+	"log_file":                   true,
+	"command_file":               true,
+}
+
+// IsKnownNagiosGlobalDirective reports whether key is a recognized standard
+// Nagios 3/4 main-configuration directive.
+func IsKnownNagiosGlobalDirective(key string) bool {
+	return knownNagiosGlobalDirectives[strings.ToLower(strings.TrimSpace(key))]
+}
+
 func recordGlobalSetting(rc *RawConfig, k, v string) {
 	lk := strings.ToLower(strings.TrimSpace(k))
 	val := strings.TrimSpace(v)
@@ -152,8 +183,8 @@ func recordGlobalSetting(rc *RawConfig, k, v string) {
 }
 
 func parsePositiveInt(s string) (int, error) {
-	var n int
-	_, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &n)
+	trimmed := strings.TrimSpace(s)
+	n, err := strconv.Atoi(trimmed)
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("invalid positive int %q", s)
 	}
@@ -524,11 +555,15 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 		combined := rawLines[i]
 		for strings.HasSuffix(strings.TrimRight(combined, " \t"), `\`) && i+1 < len(rawLines) {
 			trimmedRight := strings.TrimRight(combined, " \t")
-			if strings.HasSuffix(trimmedRight, `\\`) {
+			trailing := 0
+			for j := len(trimmedRight) - 1; j >= 0 && trimmedRight[j] == '\\'; j-- {
+				trailing++
+			}
+			if trailing%2 == 0 {
 				break
 			}
 			i++
-			combined = strings.TrimSuffix(trimmedRight, `\`) + strings.TrimLeft(rawLines[i], " \t")
+			combined = trimmedRight[:len(trimmedRight)-1] + strings.TrimLeft(rawLines[i], " \t")
 		}
 		lines = append(lines, logicalLine{text: combined, line: startLine})
 	}
@@ -559,10 +594,8 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 					rc.Blocks = append(rc.Blocks, cur)
 					cur = nil
 				} else if after != "" {
-					closing := strings.HasSuffix(after, "}")
-					if closing {
-						after = strings.TrimSpace(strings.TrimSuffix(after, "}"))
-					}
+					var closing bool
+					after, closing = splitClosingBrace(after)
 					if after != "" {
 						if err := parseBlockLine(cur, after, file, lineNo, rc); err != nil {
 							return err
@@ -607,10 +640,8 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 					rc.Blocks = append(rc.Blocks, cur)
 					cur = nil
 				} else if after != "" {
-					closing := strings.HasSuffix(after, "}")
-					if closing {
-						after = strings.TrimSpace(strings.TrimSuffix(after, "}"))
-					}
+					var closing bool
+					after, closing = splitClosingBrace(after)
 					if after != "" {
 						if err := parseBlockLine(cur, after, file, lineNo, rc); err != nil {
 							return err
@@ -647,19 +678,10 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 			continue
 		}
 
-		closing := false
-		if strings.HasSuffix(line, "}") {
-			line = strings.TrimSpace(line[:len(line)-1])
-			closing = true
-		}
-		if line != "" {
-			if err := parseBlockLine(cur, line, file, lineNo, rc); err != nil {
-				return err
-			}
-		}
-		if closing {
-			rc.Blocks = append(rc.Blocks, cur)
-			cur = nil
+		// Inside a multi-line define block, only close on a standalone "}" line so
+		// directive values ending with "}" (JSON, shell vars, quoted strings) stay intact.
+		if err := parseBlockLine(cur, line, file, lineNo, rc); err != nil {
+			return err
 		}
 	}
 
@@ -672,12 +694,67 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 	return nil
 }
 
+// splitClosingBrace detects an unmatched trailing "}" outside single/double quotes
+// and balanced braces (e.g. closing a single-line "define host { host_name h1 }" block)
+// without stripping "}" that belongs to a directive value such as JSON or "${VAR}".
+func splitClosingBrace(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return "", false
+	}
+	if trimmed == "}" {
+		return "", true
+	}
+	if trimmed[len(trimmed)-1] != '}' {
+		return trimmed, false
+	}
+	inSingle := false
+	inDouble := false
+	escaped := false
+	depth := 0
+	lastIdx := len(trimmed) - 1
+	for i := 0; i < lastIdx; i++ {
+		ch := trimmed[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' && !inSingle {
+			escaped = true
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			continue
+		}
+		if inSingle || inDouble {
+			continue
+		}
+		switch ch {
+		case '{':
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	if inSingle || inDouble || escaped || depth > 0 {
+		return trimmed, false
+	}
+	return strings.TrimSpace(trimmed[:lastIdx]), true
+}
+
 func parseBlockLine(block *RawBlock, line, file string, lineNo int, _ *RawConfig) error {
 	if block.Type == "timeperiod" {
 		if k, v, ok := splitTimePeriodDirective(line); ok {
-			d := Directive{Key: k, Value: v, File: file, Line: lineNo}
-			block.Directives[k] = d
-			block.Ordered = append(block.Ordered, d)
+			lk := strings.ToLower(k)
+			d := Directive{Key: lk, Value: v, File: file, Line: lineNo}
+			setTimePeriodDirective(block, d)
 			return nil
 		}
 	}
@@ -687,25 +764,56 @@ func parseBlockLine(block *RawBlock, line, file string, lineNo int, _ *RawConfig
 	}
 	key := strings.TrimSpace(line[:sep])
 	val := strings.TrimSpace(line[sep+1:])
-	if block.Type != "timeperiod" {
-		key = strings.ToLower(key)
-	}
+	key = strings.ToLower(key)
 	if strings.HasPrefix(key, "_") {
 		key = strings.ToUpper(key)
 	}
 	d := Directive{Key: key, Value: val, File: file, Line: lineNo}
-	block.Directives[key] = d
 	if block.Type == "timeperiod" {
-		block.Ordered = append(block.Ordered, d)
+		setTimePeriodDirective(block, d)
+		return nil
 	}
+	block.Directives[key] = d
 	return nil
 }
 
+func setTimePeriodDirective(block *RawBlock, d Directive) {
+	block.Ordered = append(block.Ordered, d)
+	if d.Key == "exclude" {
+		newVal := strings.TrimSpace(d.Value)
+		if existing, ok := block.Directives["exclude"]; ok &&
+			strings.TrimSpace(existing.Value) != "" &&
+			!strings.EqualFold(strings.TrimSpace(existing.Value), "null") &&
+			!strings.EqualFold(newVal, "null") {
+			exVal := strings.TrimSpace(existing.Value)
+			keepPlus := strings.HasPrefix(exVal, "+")
+			if keepPlus {
+				exVal = strings.TrimSpace(exVal[1:])
+			}
+			addVal := strings.TrimPrefix(newVal, "+")
+			combined := mergeUniqueLists(splitList(exVal), splitList(addVal))
+			joined := strings.Join(combined, ",")
+			if keepPlus && joined != "" {
+				joined = "+" + joined
+			}
+			block.Directives["exclude"] = Directive{Key: "exclude", Value: joined, File: d.File, Line: d.Line}
+			return
+		}
+	}
+	block.Directives[d.Key] = d
+}
+
 // splitTimePeriodDirective splits Nagios/Shinken timeperiod lines including multi-word
-// calendar date exceptions such as "january 1 00:00-24:00" or "monday 1 september 00:00-24:00".
+// calendar date exceptions such as "january 1 00:00-24:00", "monday 1 september 00:00-24:00",
+// and empty-range exceptions such as "january 1" or "2026-12-25".
 func splitTimePeriodDirective(line string) (string, string, bool) {
 	sep := strings.IndexAny(line, " \t")
 	if sep < 0 {
+		// Accept standalone exact-date empty-range exception like "2026-12-25".
+		trimmed := strings.TrimSpace(line)
+		if _, ok := parseEmptyRangeDateException(trimmed); ok {
+			return strings.ToLower(trimmed), "", true
+		}
 		return "", "", false
 	}
 	first := strings.ToLower(strings.TrimSpace(line[:sep]))
@@ -723,7 +831,7 @@ func splitTimePeriodDirective(line string) (string, string, bool) {
 		}
 	}
 	fields := strings.Fields(line)
-	if len(fields) < 2 {
+	if len(fields) < 1 {
 		return "", "", false
 	}
 	// Locate the first token that looks like a time range (contains ':' and '-').
@@ -735,9 +843,13 @@ func splitTimePeriodDirective(line string) (string, string, bool) {
 		}
 	}
 	if rangeIdx <= 0 {
+		key := strings.ToLower(strings.Join(fields, " "))
+		if _, ok := parseEmptyRangeDateException(key); ok {
+			return key, "", true
+		}
 		return "", "", false
 	}
-	return strings.Join(fields[:rangeIdx], " "), strings.Join(fields[rangeIdx:], " "), true
+	return strings.ToLower(strings.Join(fields[:rangeIdx], " ")), strings.Join(fields[rangeIdx:], " "), true
 }
 
 // stripComment strips '#' full-line comments and unescaped ';' inline comments.

@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -121,7 +122,7 @@ func ImportLegacyDataWithTime(ctx context.Context, st store.Store, opts LegacyDa
 	if len(perfPaths) > 0 {
 		seenPerf := newBoundedLRU(legacyImportLRUCap)
 		for _, p := range perfPaths {
-			if err := importPerfdataLog(ctx, st, p, opts.DryRun, now, seenPerf, report); err != nil {
+			if err := importPerfdataLog(ctx, st, p, opts.DryRun, seenPerf, report); err != nil {
 				return report, err
 			}
 		}
@@ -273,7 +274,7 @@ func (u *utf16StreamReader) Read(p []byte) (int, error) {
 	}
 	var raw [4096]byte
 	nRead, err := io.ReadFull(u.br, raw[:])
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		u.eof = true
 		err = nil
 	}

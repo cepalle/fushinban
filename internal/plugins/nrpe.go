@@ -112,12 +112,23 @@ func checkNRPE(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	if payload == "" {
 		payload = nrpeDefaultCommand
 	}
+	if strings.ContainsAny(payload, "\x00!") {
+		return 3, "NRPE UNKNOWN - command contains forbidden character"
+	}
 	if *cmdArgs != "" || fs.NArg() > 0 {
 		var argParts []string
 		if *cmdArgs != "" {
+			if strings.ContainsAny(*cmdArgs, "\x00!") {
+				return 3, "NRPE UNKNOWN - argument contains forbidden character"
+			}
 			argParts = append(argParts, *cmdArgs)
 		}
-		argParts = append(argParts, fs.Args()...)
+		for _, extra := range fs.Args() {
+			if strings.ContainsAny(extra, "\x00!") {
+				return 3, "NRPE UNKNOWN - argument contains forbidden character"
+			}
+			argParts = append(argParts, extra)
+		}
 		payload = payload + "!" + strings.Join(argParts, "!")
 	}
 
@@ -131,8 +142,17 @@ func checkNRPE(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		return 3, fmt.Sprintf("NRPE UNKNOWN - %v", err)
 	}
 
+	hsCtx := ctx
+	var hsCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		hsCtx, hsCancel = context.WithTimeout(ctx, nrpeDefaultDeadline)
+	}
+	if hsCancel != nil {
+		defer hsCancel()
+	}
+
 	addr := net.JoinHostPort(targetHost, strconv.Itoa(*port))
-	rawConn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
+	rawConn, err := env.dialerOrDefault().DialContext(hsCtx, "tcp", addr)
 	if err != nil {
 		return 2, fmt.Sprintf("NRPE CRITICAL - connect %s failed: %v", addr, err)
 	}
@@ -145,7 +165,7 @@ func checkNRPE(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in for self-signed NRPE agents
 			ClientSessionCache: env.TLSSessionCache,
 		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
+		if err := tlsConn.HandshakeContext(hsCtx); err != nil {
 			_ = rawConn.Close()
 			return 2, fmt.Sprintf("NRPE CRITICAL - connect %s failed: %v", addr, err)
 		}
@@ -154,7 +174,7 @@ func checkNRPE(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	defer func() { _ = conn.Close() }()
 
 	deadline := time.Now().Add(nrpeDefaultDeadline)
-	if dl, ok := ctx.Deadline(); ok {
+	if dl, ok := hsCtx.Deadline(); ok {
 		deadline = dl
 	}
 	_ = conn.SetDeadline(deadline)

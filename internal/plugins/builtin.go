@@ -5,18 +5,21 @@ package plugins
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"runtime/metrics"
 	"strconv"
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
@@ -45,14 +48,30 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	host := fs.String("H", "", "hostname or base URL")
 	urlFlag := fs.String("u", "", "full URL or path")
 	port := fs.Int("p", 0, "port")
-	expected := fs.Int("e", http.StatusOK, "expected HTTP status")
+	expectedRaw := fs.String("e", "200", "expected HTTP status code(s), comma-separated")
 	substring := fs.String("s", "", "expected response substring")
-	warnSec := fs.Float64("w", 1.0, "warning response seconds")
-	critSec := fs.Float64("c", 5.0, "critical response seconds")
+	warnRaw := fs.String("w", "1.0", "warning response seconds (or Nagios range)")
+	critRaw := fs.String("c", "5.0", "critical response seconds (or Nagios range)")
 	insecure := fs.Bool("k", false, "skip TLS verification")
 	useTLS := fs.Bool("S", false, "use HTTPS")
+	followRedirects := true
+	fs.BoolVar(&followRedirects, "f", true, "follow HTTP redirects")
+	fs.BoolVar(&followRedirects, "follow-redirects", true, "follow HTTP redirects")
 	if err := fs.Parse(args); err != nil {
 		return 3, fmt.Sprintf("UNKNOWN - check_http args: %v", err)
+	}
+
+	expectedCodes, expectedLabel, err := parseExpectedHTTPStatuses(*expectedRaw)
+	if err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_http -e: %v", err)
+	}
+	warnRange, err := perfdata.ParseRange(*warnRaw)
+	if err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_http -w: %v", err)
+	}
+	critRange, err := perfdata.ParseRange(*critRaw)
+	if err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_http -c: %v", err)
 	}
 
 	target := strings.TrimSpace(*urlFlag)
@@ -61,6 +80,9 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			return 3, "UNKNOWN - check_http requires -H or full URL in -u"
 		}
 		if strings.HasPrefix(*host, "http://") || strings.HasPrefix(*host, "https://") {
+			if target != "" && !strings.HasPrefix(target, "/") && !strings.HasPrefix(target, "?") && !strings.HasPrefix(target, "#") {
+				target = "/" + target
+			}
 			target = strings.TrimRight(*host, "/") + target
 		} else {
 			scheme := "http"
@@ -78,8 +100,9 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		}
 	}
 
+	safeTarget := sanitizeTargetURL(target)
 	if _, err := env.Policy.ValidateURL(target); err != nil {
-		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %v", target, err)
+		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %s", safeTarget, sanitizeHTTPError(err))
 	}
 
 	client := env.HTTPClient
@@ -90,10 +113,18 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		client = netguard.NewHTTPClient(env.Policy, 0, *insecure)
 		client.Timeout = 0
 	}
+	if !followRedirects {
+		// Copy client value so disabling redirects never mutates the shared pooled client.
+		copied := *client
+		copied.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &copied
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - invalid URL %q: %v", target, err)
+		return 3, fmt.Sprintf("UNKNOWN - invalid URL %q: %s", safeTarget, sanitizeHTTPError(err))
 	}
 
 	clk := env.clockOrReal()
@@ -105,7 +136,7 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if err != nil {
-		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %v", target, err)
+		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %s", safeTarget, sanitizeHTTPError(err))
 	}
 	defer func() {
 		// Drain small remainder (including final EOF) so keep-alive connections are reused cleanly.
@@ -130,21 +161,71 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		decodedBody = textenc.DecodeHTTPBody(body, resp.Header.Get("Content-Type"))
 	}
 
-	perf := fmt.Sprintf("time=%.2fms;%.0f;%.0f;0 size=%dB;;;", elapsedMs, *warnSec*1000, *critSec*1000, bodyLen)
-	if resp.StatusCode != *expected {
-		return 2, fmt.Sprintf("HTTP CRITICAL - %d (expected %d) in %.1fms | %s", resp.StatusCode, *expected, elapsedMs, perf)
+	perf := fmt.Sprintf("time=%.2fms;%s;%s;0 size=%dB;;;", elapsedMs, perfdata.FormatRangePerf(warnRange, 1000), perfdata.FormatRangePerf(critRange, 1000), bodyLen)
+	if !httpStatusInList(resp.StatusCode, expectedCodes) {
+		return 2, fmt.Sprintf("HTTP CRITICAL - %d (expected %s) in %.1fms | %s", resp.StatusCode, expectedLabel, elapsedMs, perf)
 	}
 	if *substring != "" && !strings.Contains(decodedBody, *substring) {
 		return 2, fmt.Sprintf("HTTP CRITICAL - substring %q not found | %s", *substring, perf)
 	}
 	elapsedSec := elapsed.Seconds()
-	if *critSec > 0 && elapsedSec >= *critSec {
-		return 2, fmt.Sprintf("HTTP CRITICAL - %d in %.1fms (threshold %.2fs) | %s", resp.StatusCode, elapsedMs, *critSec, perf)
+	if critRange.AlertsScalarOrRange(elapsedSec, true) {
+		return 2, fmt.Sprintf("HTTP CRITICAL - %d in %.1fms (threshold %s) | %s", resp.StatusCode, elapsedMs, critRange.Raw, perf)
 	}
-	if *warnSec > 0 && elapsedSec >= *warnSec {
-		return 1, fmt.Sprintf("HTTP WARNING - %d in %.1fms (threshold %.2fs) | %s", resp.StatusCode, elapsedMs, *warnSec, perf)
+	if warnRange.AlertsScalarOrRange(elapsedSec, true) {
+		return 1, fmt.Sprintf("HTTP WARNING - %d in %.1fms (threshold %s) | %s", resp.StatusCode, elapsedMs, warnRange.Raw, perf)
 	}
 	return 0, fmt.Sprintf("HTTP OK - %d %s (%d bytes in %.1fms) | %s", resp.StatusCode, http.StatusText(resp.StatusCode), bodyLen, elapsedMs, perf)
+}
+
+func parseExpectedHTTPStatuses(raw string) ([]int, string, error) {
+	parts := strings.Split(strings.TrimSpace(raw), ",")
+	codes := make([]int, 0, len(parts))
+	labels := make([]string, 0, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			return nil, "", fmt.Errorf("empty status code in %q", raw)
+		}
+		code, err := strconv.Atoi(s)
+		if err != nil || code < 100 || code > 599 {
+			return nil, "", fmt.Errorf("invalid HTTP status code %q", s)
+		}
+		codes = append(codes, code)
+		labels = append(labels, strconv.Itoa(code))
+	}
+	if len(codes) == 0 {
+		return nil, "", fmt.Errorf("no expected status codes provided")
+	}
+	return codes, strings.Join(labels, ","), nil
+}
+
+func httpStatusInList(code int, expected []int) bool {
+	for _, c := range expected {
+		if c == code {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeTargetURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func sanitizeHTTPError(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return fmt.Sprintf("%s %q: %v", urlErr.Op, sanitizeTargetURL(urlErr.URL), urlErr.Err)
+	}
+	return err.Error()
 }
 
 func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
@@ -152,13 +233,21 @@ func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "host")
 	port := fs.Int("p", 0, "port")
-	warnMs := fs.Float64("w", 200, "warning ms")
-	critMs := fs.Float64("c", 1000, "critical ms")
+	warnRaw := fs.String("w", "200", "warning ms (or Nagios range)")
+	critRaw := fs.String("c", "1000", "critical ms (or Nagios range)")
 	if err := fs.Parse(args); err != nil {
 		return 3, fmt.Sprintf("UNKNOWN - check_tcp args: %v", err)
 	}
 	if *host == "" || *port <= 0 {
 		return 3, "UNKNOWN - check_tcp requires -H and -p"
+	}
+	warnRange, err := perfdata.ParseRange(*warnRaw)
+	if err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_tcp -w: %v", err)
+	}
+	critRange, err := perfdata.ParseRange(*critRaw)
+	if err != nil {
+		return 3, fmt.Sprintf("UNKNOWN - check_tcp -c: %v", err)
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
@@ -175,12 +264,12 @@ func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	}
 	_ = conn.Close()
 
-	perf := fmt.Sprintf("time=%.2fms;%.0f;%.0f;0", elapsedMs, *warnMs, *critMs)
-	if *critMs > 0 && elapsedMs >= *critMs {
-		return 2, fmt.Sprintf("TCP CRITICAL - %s connect %.2fms | %s", addr, elapsedMs, perf)
+	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, perfdata.FormatRangePerf(warnRange, 1), perfdata.FormatRangePerf(critRange, 1))
+	if critRange.AlertsScalarOrRange(elapsedMs, true) {
+		return 2, fmt.Sprintf("TCP CRITICAL - %s connect %.2fms (threshold %s) | %s", addr, elapsedMs, critRange.Raw, perf)
 	}
-	if *warnMs > 0 && elapsedMs >= *warnMs {
-		return 1, fmt.Sprintf("TCP WARNING - %s connect %.2fms | %s", addr, elapsedMs, perf)
+	if warnRange.AlertsScalarOrRange(elapsedMs, true) {
+		return 1, fmt.Sprintf("TCP WARNING - %s connect %.2fms (threshold %s) | %s", addr, elapsedMs, warnRange.Raw, perf)
 	}
 	return 0, fmt.Sprintf("TCP OK - %s connected in %.2fms | %s", addr, elapsedMs, perf)
 }
@@ -190,11 +279,36 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "hostname")
 	expected := fs.String("a", "", "expected IP substring")
+	warnRaw := fs.String("w", "", "warning response seconds (or Nagios range)")
+	critRaw := fs.String("c", "", "critical response seconds (or Nagios range)")
 	if err := fs.Parse(args); err != nil {
 		return 3, fmt.Sprintf("UNKNOWN - check_dns args: %v", err)
 	}
 	if *host == "" {
 		return 3, "UNKNOWN - check_dns requires -H"
+	}
+	var (
+		hasWarn, hasCrit     bool
+		warnRange, critRange perfdata.Range
+		warnPerf, critPerf   string
+	)
+	if s := strings.TrimSpace(*warnRaw); s != "" {
+		r, err := perfdata.ParseRange(s)
+		if err != nil {
+			return 3, fmt.Sprintf("UNKNOWN - check_dns -w: %v", err)
+		}
+		hasWarn = true
+		warnRange = r
+		warnPerf = perfdata.FormatRangePerf(r, 1000)
+	}
+	if s := strings.TrimSpace(*critRaw); s != "" {
+		r, err := perfdata.ParseRange(s)
+		if err != nil {
+			return 3, fmt.Sprintf("UNKNOWN - check_dns -c: %v", err)
+		}
+		hasCrit = true
+		critRange = r
+		critPerf = perfdata.FormatRangePerf(r, 1000)
 	}
 	resolver := net.DefaultResolver
 	if env.Dialer != nil && env.Dialer.Resolver != nil {
@@ -211,7 +325,7 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	if err != nil {
 		return 2, fmt.Sprintf("DNS CRITICAL - %s lookup failed: %v", *host, err)
 	}
-	perf := fmt.Sprintf("time=%.2fms;;;0", elapsedMs)
+	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, warnPerf, critPerf)
 	if *expected != "" {
 		found := false
 		for _, a := range addrs {
@@ -223,6 +337,13 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		if !found {
 			return 2, fmt.Sprintf("DNS CRITICAL - %s resolved %v (expected %s) | %s", *host, addrs, *expected, perf)
 		}
+	}
+	elapsedSec := elapsed.Seconds()
+	if hasCrit && critRange.AlertsScalarOrRange(elapsedSec, true) {
+		return 2, fmt.Sprintf("DNS CRITICAL - %s resolves to %s (%.2fms, threshold %s) | %s", *host, strings.Join(addrs, ","), elapsedMs, critRange.Raw, perf)
+	}
+	if hasWarn && warnRange.AlertsScalarOrRange(elapsedSec, true) {
+		return 1, fmt.Sprintf("DNS WARNING - %s resolves to %s (%.2fms, threshold %s) | %s", *host, strings.Join(addrs, ","), elapsedMs, warnRange.Raw, perf)
 	}
 	return 0, fmt.Sprintf("DNS OK - %s resolves to %s (%.2fms) | %s", *host, strings.Join(addrs, ","), elapsedMs, perf)
 }

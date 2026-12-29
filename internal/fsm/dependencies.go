@@ -15,8 +15,8 @@ func (ctx EvalContext) IsExecutionSuppressed(objType domain.ObjectType, hostName
 	if now.IsZero() {
 		now = ctx.Now
 	}
-	var stackBuf [8]string
-	return ctx.isDependencySuppressed(objType, hostName, serviceDesc, now, false, stackBuf[:0])
+	var visited map[string]struct{}
+	return ctx.isDependencySuppressed(objType, hostName, serviceDesc, now, false, &visited)
 }
 
 // IsNotificationSuppressed reports whether notifications for the target host
@@ -26,8 +26,8 @@ func (ctx EvalContext) IsNotificationSuppressed(objType domain.ObjectType, hostN
 	if now.IsZero() {
 		now = ctx.Now
 	}
-	var stackBuf [8]string
-	return ctx.isDependencySuppressed(objType, hostName, serviceDesc, now, true, stackBuf[:0])
+	var visited map[string]struct{}
+	return ctx.isDependencySuppressed(objType, hostName, serviceDesc, now, true, &visited)
 }
 
 func (ctx EvalContext) isDependencySuppressed(
@@ -35,15 +35,15 @@ func (ctx EvalContext) isDependencySuppressed(
 	hostName, serviceDesc string,
 	now time.Time,
 	forNotif bool,
-	visited []string,
+	visited *map[string]struct{},
 ) bool {
 	key := domain.ObjectID(objType, hostName, serviceDesc)
-	for _, seen := range visited {
-		if seen == key {
+	if *visited != nil {
+		if _, seen := (*visited)[key]; seen {
 			return false
 		}
+		(*visited)[key] = struct{}{}
 	}
-	visited = append(visited, key)
 
 	if objType == domain.ObjectHost {
 		if len(ctx.HostStates) == 0 {
@@ -69,15 +69,21 @@ func (ctx EvalContext) isDependencySuppressed(
 			if forNotif {
 				criteria = dep.NotificationFailureCriteria
 			}
-			if len(criteria) > 0 {
-				if master := ctx.HostStates[dep.HostName]; master != nil {
-					if OptionAllowed(criteria, hostStateCriteriaCode(master.State)) {
-						return true
-					}
+			if len(criteria) == 0 {
+				continue
+			}
+			if master := ctx.HostStates[dep.HostName]; master != nil {
+				if OptionAllowed(criteria, hostStateCriteriaCode(master.State)) {
+					return true
 				}
 			}
-			if dep.InheritsParent && ctx.isDependencySuppressed(domain.ObjectHost, dep.HostName, "", now, forNotif, visited) {
-				return true
+			if dep.InheritsParent {
+				if *visited == nil {
+					*visited = map[string]struct{}{key: {}}
+				}
+				if ctx.isDependencySuppressed(domain.ObjectHost, dep.HostName, "", now, forNotif, visited) {
+					return true
+				}
 			}
 		}
 		return false
@@ -106,15 +112,21 @@ func (ctx EvalContext) isDependencySuppressed(
 		if forNotif {
 			criteria = dep.NotificationFailureCriteria
 		}
-		if len(criteria) > 0 {
-			if master := ctx.ServiceStates[domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDescription}]; master != nil {
-				if OptionAllowed(criteria, serviceStateCriteriaCode(master.State)) {
-					return true
-				}
+		if len(criteria) == 0 {
+			continue
+		}
+		if master := ctx.ServiceStates[domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDescription}]; master != nil {
+			if OptionAllowed(criteria, serviceStateCriteriaCode(master.State)) {
+				return true
 			}
 		}
-		if dep.InheritsParent && ctx.isDependencySuppressed(domain.ObjectService, dep.HostName, dep.ServiceDescription, now, forNotif, visited) {
-			return true
+		if dep.InheritsParent {
+			if *visited == nil {
+				*visited = map[string]struct{}{key: {}}
+			}
+			if ctx.isDependencySuppressed(domain.ObjectService, dep.HostName, dep.ServiceDescription, now, forNotif, visited) {
+				return true
+			}
 		}
 	}
 	return false

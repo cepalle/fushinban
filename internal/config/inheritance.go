@@ -91,7 +91,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 						inherited[anc] = true
 					}
 				}
-				mergeDirectives(out, flatTpl.Directives)
+				mergeDirectives(out, flatTpl.Directives, b.Type, true)
 			}
 		}
 		if inherited != nil {
@@ -99,7 +99,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 				inherited[strings.TrimSpace(nameDir.Value)] = true
 			}
 		}
-		mergeDirectives(out, b.Directives)
+		mergeDirectives(out, b.Directives, b.Type, true)
 		delete(out, "use")
 		delete(out, "name")
 		delete(out, "register")
@@ -131,7 +131,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 	}
 
 	// Pre-flatten all templates in deterministic sorted order before parallel read-only phase.
-	// Broken templates are recorded in tplErr and only reported if inherited by a concrete block.
+	// Broken/cyclic templates are recorded in tplErr; unused ones are still reported below.
 	tplTypes := make([]string, 0, len(templates))
 	for typ := range templates {
 		tplTypes = append(tplTypes, typ)
@@ -154,14 +154,15 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 
 	// Stage 2: Resolve concrete blocks (parallelized across CPU cores for large configs).
 	type resolveSlot struct {
-		block *RawBlock
-		issue *ValidationIssue
+		block  *RawBlock
+		issue  *ValidationIssue
+		errTpl *RawBlock
 	}
 	slots := make([]resolveSlot, len(concrete))
 
 	resolveOne := func(idx int) {
 		b := concrete[idx]
-		merged, err := flattenConcreteBlock(b, memo[b.Type], templates[b.Type], tplErr)
+		merged, errTpl, err := flattenConcreteBlock(b, memo[b.Type], templates[b.Type], tplErr)
 		if err != nil {
 			slots[idx].issue = &ValidationIssue{
 				Severity: "error",
@@ -170,6 +171,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 				Line:     b.Line,
 				Message:  err.Error(),
 			}
+			slots[idx].errTpl = errTpl
 			return
 		}
 		slots[idx].block = merged
@@ -206,12 +208,45 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 		wg.Wait()
 	}
 
+	reportedErrTpls := make(map[*RawBlock]bool)
 	resolved := make([]*RawBlock, 0, len(concrete))
 	for i := range slots {
 		if slots[i].issue != nil {
 			issues = append(issues, *slots[i].issue)
+			if slots[i].errTpl != nil {
+				reportedErrTpls[slots[i].errTpl] = true
+			}
 		} else if slots[i].block != nil {
 			resolved = append(resolved, slots[i].block)
+		}
+	}
+
+	// Report unused broken or cyclic templates deterministically (error for cycles,
+	// warning for unused templates referencing an unknown parent template).
+	for _, typ := range tplTypes {
+		pool := templates[typ]
+		tplNames := make([]string, 0, len(pool))
+		for tname := range pool {
+			tplNames = append(tplNames, tname)
+		}
+		sort.Strings(tplNames)
+		for _, tname := range tplNames {
+			tpl := pool[tname]
+			err := tplErr[tpl]
+			if err == nil || reportedErrTpls[tpl] {
+				continue
+			}
+			sev := "warning"
+			if strings.Contains(err.Error(), "circular template inheritance") {
+				sev = "error"
+			}
+			issues = append(issues, ValidationIssue{
+				Severity: sev,
+				Object:   tpl.Type + ":" + tname,
+				File:     tpl.File,
+				Line:     tpl.Line,
+				Message:  fmt.Sprintf("unused template: %s", err.Error()),
+			})
 		}
 	}
 	return resolved, issues
@@ -226,7 +261,7 @@ func isTemplate(b *RawBlock) bool {
 	return v == "0" || strings.EqualFold(v, "false")
 }
 
-func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, tplErr map[*RawBlock]error) (*RawBlock, error) {
+func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, tplErr map[*RawBlock]error) (*RawBlock, *RawBlock, error) {
 	out := make(map[string]Directive, len(b.Directives)+6)
 	var inherited map[string]bool
 	if b.Type == "host" {
@@ -237,18 +272,20 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 		names := splitList(useDir.Value)
 		// Nagios/Shinken gives precedence to the leftmost template in "use a,b".
 		// Apply from right to left so earlier templates win when overriding.
+		// Keep leading "+" until all templates and concrete directives are merged
+		// so multi-pack compositions (e.g. use pack-http-host,pack-linux-host) accumulate.
 		for i := len(names) - 1; i >= 0; i-- {
 			tname := names[i]
 			rawTpl, exists := rawPool[tname]
 			if !exists {
-				return nil, fmt.Errorf("%s:%d: unknown %s template %q", useDir.File, useDir.Line, b.Type, tname)
+				return nil, nil, fmt.Errorf("%s:%d: unknown %s template %q", useDir.File, useDir.Line, b.Type, tname)
 			}
 			if err := tplErr[rawTpl]; err != nil {
-				return nil, err
+				return nil, rawTpl, err
 			}
 			flatTpl := memoPool[tname]
 			if flatTpl == nil {
-				return nil, fmt.Errorf("%s:%d: unknown %s template %q", useDir.File, useDir.Line, b.Type, tname)
+				return nil, nil, fmt.Errorf("%s:%d: unknown %s template %q", useDir.File, useDir.Line, b.Type, tname)
 			}
 			if inherited != nil {
 				inherited[tname] = true
@@ -256,7 +293,7 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 					inherited[anc] = true
 				}
 			}
-			mergeDirectives(out, flatTpl.Directives)
+			mergeDirectives(out, flatTpl.Directives, b.Type, true)
 		}
 	}
 	if inherited != nil {
@@ -265,17 +302,23 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 		}
 	}
 
-	mergeDirectives(out, b.Directives)
+	mergeDirectives(out, b.Directives, b.Type, true)
 
 	// Remove template-only keys from concrete objects.
 	delete(out, "use")
 	delete(out, "name")
 	delete(out, "register")
 
-	// Remove explicitly cancelled "null" directives.
+	// Remove explicitly cancelled "null" directives and finalize any remaining
+	// leading "+" prefixes on additive directives once all templates are merged.
 	for k, d := range out {
-		if strings.EqualFold(strings.TrimSpace(d.Value), "null") {
+		val := strings.TrimSpace(d.Value)
+		if strings.EqualFold(val, "null") {
 			delete(out, k)
+			continue
+		}
+		if strings.HasPrefix(val, "+") && IsAdditiveDirectiveFor(b.Type, k) {
+			out[k] = Directive{Key: k, Value: strings.TrimSpace(val[1:]), File: d.File, Line: d.Line}
 		}
 	}
 
@@ -299,31 +342,66 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 		Directives:         out,
 		Ordered:            ordered,
 		InheritedTemplates: inherited,
-	}, nil
+	}, nil, nil
 }
 
-func mergeDirectives(dst, src map[string]Directive) {
-	for k, d := range src {
-		if k == "use" || k == "name" || k == "register" {
-			continue
+func mergeDirectives(dst, src map[string]Directive, objType string, preserveAdditive bool) {
+	isTP := objType == "timeperiod"
+	// Iterate deterministically when normalizing timeperiod keys so casing collisions
+	// resolve predictably regardless of Go map iteration order.
+	if isTP && len(src) > 1 {
+		keys := make([]string, 0, len(src))
+		for k := range src {
+			keys = append(keys, k)
 		}
-		val := strings.TrimSpace(d.Value)
-		if strings.EqualFold(val, "null") {
-			dst[k] = d
-			continue
+		sort.Strings(keys)
+		for _, k := range keys {
+			mergeSingleDirective(dst, k, src[k], objType, isTP, preserveAdditive)
 		}
-		if strings.HasPrefix(val, "+") && additiveKeys[k] {
-			addition := strings.TrimSpace(val[1:])
-			if existing, ok := dst[k]; ok && strings.TrimSpace(existing.Value) != "" && !strings.EqualFold(strings.TrimSpace(existing.Value), "null") {
-				combined := mergeUniqueLists(splitList(existing.Value), splitList(addition))
-				dst[k] = Directive{Key: k, Value: strings.Join(combined, ","), File: d.File, Line: d.Line}
-				continue
-			}
-			dst[k] = Directive{Key: k, Value: addition, File: d.File, Line: d.Line}
-			continue
-		}
-		dst[k] = d
+		return
 	}
+	for k, d := range src {
+		mergeSingleDirective(dst, k, d, objType, isTP, preserveAdditive)
+	}
+}
+
+func mergeSingleDirective(dst map[string]Directive, k string, d Directive, objType string, isTP, preserveAdditive bool) {
+	if isTP {
+		k = strings.ToLower(k)
+		d.Key = k
+	}
+	if k == "use" || k == "name" || k == "register" {
+		return
+	}
+	val := strings.TrimSpace(d.Value)
+	if strings.EqualFold(val, "null") {
+		dst[k] = d
+		return
+	}
+	if strings.HasPrefix(val, "+") && IsAdditiveDirectiveFor(objType, k) {
+		addition := strings.TrimSpace(val[1:])
+		if existing, ok := dst[k]; ok && strings.TrimSpace(existing.Value) != "" && !strings.EqualFold(strings.TrimSpace(existing.Value), "null") {
+			exVal := strings.TrimSpace(existing.Value)
+			keepPlus := preserveAdditive && strings.HasPrefix(exVal, "+")
+			if keepPlus {
+				exVal = strings.TrimSpace(exVal[1:])
+			}
+			combined := mergeUniqueLists(splitList(exVal), splitList(addition))
+			joined := strings.Join(combined, ",")
+			if keepPlus && joined != "" {
+				joined = "+" + joined
+			}
+			dst[k] = Directive{Key: k, Value: joined, File: d.File, Line: d.Line}
+			return
+		}
+		if preserveAdditive {
+			dst[k] = Directive{Key: k, Value: "+" + addition, File: d.File, Line: d.Line}
+		} else {
+			dst[k] = Directive{Key: k, Value: addition, File: d.File, Line: d.Line}
+		}
+		return
+	}
+	dst[k] = d
 }
 
 func splitList(raw string) []string {

@@ -1032,6 +1032,7 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 	pushRec := httptest.NewRecorder()
 	pushReq := httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(pushPayload))
 	pushReq.Header.Set(rpc.TokenHeader, testRPCToken)
+	pushReq.Header.Set(rpc.RoleHeader, string(domain.RoleArbiter))
 	brk.Handler().ServeHTTP(pushRec, pushReq)
 	if pushRec.Code != http.StatusOK {
 		t.Fatalf("push broker config failed: %d %s", pushRec.Code, pushRec.Body.String())

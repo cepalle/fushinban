@@ -5,7 +5,6 @@ package scheduler
 import (
 	"errors"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -22,50 +21,16 @@ func (d *Daemon) Handler() http.Handler {
 	brokerOnly := []string{string(domain.RoleBroker)}
 	cmdRoles := []string{string(domain.RoleBroker), string(domain.RoleReceiver), string(domain.RoleArbiter)}
 
-	mux.Handle("GET /rpc/ping", d.wrapAuth(http.HandlerFunc(d.handlePing)))
-	mux.Handle("POST /rpc/config", d.wrapAuth(http.HandlerFunc(d.handlePushConfig), arbiterOnly...))
-	mux.Handle("POST /rpc/checks/lease", d.wrapAuth(http.HandlerFunc(d.handleLeaseChecks), pollerOnly...))
-	mux.Handle("POST /rpc/checks/results", d.wrapAuth(http.HandlerFunc(d.handleSubmitResults), pollerOnly...))
-	mux.Handle("POST /rpc/actions/lease", d.wrapAuth(http.HandlerFunc(d.handleLeaseActions), reactionnerOnly...))
-	mux.Handle("POST /rpc/actions/results", d.wrapAuth(http.HandlerFunc(d.handleSubmitActionResults), reactionnerOnly...))
-	mux.Handle("GET /rpc/broks", d.wrapAuth(http.HandlerFunc(d.handleFetchBroks), brokerOnly...))
-	mux.Handle("POST /rpc/command", d.wrapAuth(http.HandlerFunc(d.handleCommand), cmdRoles...))
-	mux.Handle("POST /rpc/passive", d.wrapAuth(http.HandlerFunc(d.handlePassive), cmdRoles...))
+	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
+	mux.Handle("POST /rpc/checks/lease", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, pollerOnly...)(http.HandlerFunc(d.handleLeaseChecks)))
+	mux.Handle("POST /rpc/checks/results", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, pollerOnly...)(http.HandlerFunc(d.handleSubmitResults)))
+	mux.Handle("POST /rpc/actions/lease", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, reactionnerOnly...)(http.HandlerFunc(d.handleLeaseActions)))
+	mux.Handle("POST /rpc/actions/results", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, reactionnerOnly...)(http.HandlerFunc(d.handleSubmitActionResults)))
+	mux.Handle("GET /rpc/broks", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, brokerOnly...)(http.HandlerFunc(d.handleFetchBroks)))
+	mux.Handle("POST /rpc/command", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, cmdRoles...)(http.HandlerFunc(d.handleCommand)))
+	mux.Handle("POST /rpc/passive", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, cmdRoles...)(http.HandlerFunc(d.handlePassive)))
 	return rpc.RequestIDMiddleware(mux)
-}
-
-func envAllowInsecureRPC() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_ALLOW_INSECURE_RPC")))
-	return v == "1" || v == "true" || v == "yes"
-}
-
-func (d *Daemon) wrapAuth(next http.Handler, allowedRoles ...string) http.Handler {
-	opts := d.opts.AuthOptions
-	if d.opts.Token == "" && len(opts.RoleTokens) == 0 && !opts.RequireMTLS && !opts.AllowInsecure && !opts.AllowLoopback {
-		opts.AllowLoopback = true
-		if envAllowInsecureRPC() {
-			opts.AllowInsecure = true
-		}
-	}
-
-	enforceRoles := len(allowedRoles) > 0 && (len(opts.RoleTokens) > 0 || opts.RequireMTLS || len(opts.AllowedRoles) > 0)
-	if enforceRoles {
-		opts.AllowedRoles = allowedRoles
-		return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, next)
-	}
-
-	inner := next
-	if len(allowedRoles) > 0 {
-		roleGuard := rpc.RoleAuthMiddleware(allowedRoles...)(next)
-		inner = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.TrimSpace(r.Header.Get(rpc.RoleHeader)) != "" || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0) {
-				roleGuard.ServeHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-	return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, inner)
 }
 
 func (d *Daemon) rejectIfInactive(w http.ResponseWriter) bool {
@@ -77,11 +42,11 @@ func (d *Daemon) rejectIfInactive(w http.ResponseWriter) bool {
 }
 
 func (d *Daemon) rejectIfStaleRequestEpoch(w http.ResponseWriter, leaderEpoch, schedEpoch int64) bool {
-	if leaderEpoch > 0 && leaderEpoch < d.leaderEpoch.Load() {
+	if cur := d.leaderEpoch.Load(); leaderEpoch < cur || (cur > 0 && leaderEpoch <= 0) {
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": ErrStaleEpoch.Error()})
 		return true
 	}
-	if schedEpoch > 0 && schedEpoch < d.schedulerEpoch.Load() {
+	if cur := d.schedulerEpoch.Load(); schedEpoch < cur || (cur > 0 && schedEpoch <= 0) {
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": ErrStaleEpoch.Error()})
 		return true
 	}
@@ -98,11 +63,14 @@ func (d *Daemon) isVerifiedArbiterPing(r *http.Request) bool {
 	if !isArbiter {
 		return false
 	}
-	if rawEpoch := strings.TrimSpace(r.URL.Query().Get("leader_epoch")); rawEpoch != "" {
-		epoch, err := strconv.ParseInt(rawEpoch, 10, 64)
-		if err != nil || epoch < d.leaderEpoch.Load() {
-			return false
-		}
+	curLeader := d.leaderEpoch.Load()
+	rawEpoch := strings.TrimSpace(r.URL.Query().Get("leader_epoch"))
+	if rawEpoch == "" {
+		return curLeader == 0
+	}
+	epoch, err := strconv.ParseInt(rawEpoch, 10, 64)
+	if err != nil || epoch < curLeader || (curLeader > 0 && epoch <= 0) {
+		return false
 	}
 	return true
 }
@@ -136,7 +104,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := d.ApplyConfig(req); err != nil {
+	if err := d.applyConfig(r.Context(), req); err != nil {
 		status := http.StatusInternalServerError
 		switch {
 		case errors.Is(err, ErrStaleEpoch):

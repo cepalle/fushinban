@@ -26,6 +26,8 @@ const (
 	defaultIngestLeaseTTL = 10 * time.Second
 	defaultBrokPollPeriod = 200 * time.Millisecond
 	defaultArbiterVerify  = 5 * time.Second
+	arbiterProbeTimeout   = 2 * time.Second
+	finalDrainTimeout     = 500 * time.Millisecond
 	maxBrokRetries        = 3
 	leaseReleaseTimeout   = 2 * time.Second
 )
@@ -66,9 +68,35 @@ type brokFailureState struct {
 }
 
 type schedPollerHandle struct {
-	endpoint rpc.PeerEndpoint
-	cancel   context.CancelFunc
-	done     chan struct{}
+	endpoint  rpc.PeerEndpoint
+	stopCh    chan struct{}
+	stopMu    sync.Mutex
+	stopped   bool
+	stopTimer *time.Timer
+	cancel    context.CancelFunc
+	done      chan struct{}
+}
+
+func (h *schedPollerHandle) stopWithFinalDrain() {
+	h.stopMu.Lock()
+	defer h.stopMu.Unlock()
+	if h.stopped {
+		return
+	}
+	h.stopped = true
+	close(h.stopCh)
+	h.stopTimer = time.AfterFunc(finalDrainTimeout, h.cancel)
+}
+
+func (h *schedPollerHandle) cleanup() {
+	h.stopMu.Lock()
+	t := h.stopTimer
+	h.stopTimer = nil
+	h.stopMu.Unlock()
+	if t != nil {
+		t.Stop()
+	}
+	h.cancel()
 }
 
 // Daemon implements the Shinken Broker role: consumes Broks concurrently from all
@@ -223,6 +251,46 @@ func New(opts Options) (*Daemon, error) {
 	return d, nil
 }
 
+func (d *Daemon) isStandby() bool {
+	d.mu.RLock()
+	standby := d.configPushed && !d.active
+	d.mu.RUnlock()
+	return standby
+}
+
+func (d *Daemon) isSchedulerActiveLocked(name string) bool {
+	if d.configPushed && !d.active {
+		return false
+	}
+	for _, s := range d.schedulers {
+		if s.Name == name && s.Active && s.BaseURL() != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *Daemon) pruneSchedulerLock(name string, lock *sync.Mutex) {
+	if lock == nil {
+		return
+	}
+	d.mu.Lock()
+	if cur, ok := d.schedLocks[name]; ok && cur == lock && !d.isSchedulerActiveLocked(name) {
+		delete(d.schedLocks, name)
+	}
+	d.mu.Unlock()
+}
+
+func (d *Daemon) maxSchedulerEpochLocked() int64 {
+	var maxEpoch int64
+	for _, ep := range d.schedulerEpoch {
+		if ep > maxEpoch {
+			maxEpoch = ep
+		}
+	}
+	return maxEpoch
+}
+
 func (d *Daemon) Store() store.Store { return d.store }
 
 // DeadLettered returns the number of poison-pill broks skipped after exhausting retries.
@@ -333,22 +401,25 @@ func (d *Daemon) Run(ctx context.Context) error {
 	workers := make(map[string]*schedPollerHandle)
 	reconcile := func() {
 		d.mu.RLock()
+		standby := d.configPushed && !d.active
 		scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
 		d.mu.RUnlock()
 
 		desired := make(map[string]rpc.PeerEndpoint, len(scheds))
-		for _, s := range scheds {
-			if !s.Active || s.Name == "" || s.BaseURL() == "" {
-				continue
+		if !standby {
+			for _, s := range scheds {
+				if !s.Active || s.Name == "" || s.BaseURL() == "" {
+					continue
+				}
+				desired[s.Name] = s
 			}
-			desired[s.Name] = s
 		}
 
 		var replacedDone map[string]chan struct{}
 		for name, handle := range workers {
 			ep, stillActive := desired[name]
 			if !stillActive {
-				handle.cancel()
+				handle.stopWithFinalDrain()
 				delete(workers, name)
 				continue
 			}
@@ -371,25 +442,31 @@ func (d *Daemon) Run(ctx context.Context) error {
 			}
 			wCtx, wCancel := context.WithCancel(ctx)
 			done := make(chan struct{})
+			stopCh := make(chan struct{})
 			prevDone := replacedDone[name]
-			workers[name] = &schedPollerHandle{
+			h := &schedPollerHandle{
 				endpoint: ep,
+				stopCh:   stopCh,
 				cancel:   wCancel,
 				done:     done,
 			}
+			workers[name] = h
 			wg.Add(1)
-			go func(target rpc.PeerEndpoint, wCtx context.Context, done, waitPrev chan struct{}) {
+			go func(target rpc.PeerEndpoint, handle *schedPollerHandle, wCtx context.Context, done, waitPrev chan struct{}) {
 				defer close(done)
 				defer wg.Done()
+				defer handle.cleanup()
 				if waitPrev != nil {
 					select {
 					case <-waitPrev:
 					case <-wCtx.Done():
 						return
+					case <-handle.stopCh:
+						return
 					}
 				}
-				d.runSchedulerPoller(wCtx, target)
-			}(ep, wCtx, done, prevDone)
+				d.runSchedulerPoller(wCtx, target, handle.stopCh)
+			}(ep, h, wCtx, done, prevDone)
 		}
 	}
 

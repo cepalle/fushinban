@@ -5,6 +5,7 @@ package nsca
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -484,7 +485,9 @@ func TestReplayCache_RingEvictionAndExpiry(t *testing.T) {
 	rc := newReplayCache(4)
 	t0 := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 	mk := func(id uint32) replayKey {
-		return replayKey{timestamp: uint32(t0.Unix()), crc32: id}
+		var h [sha256.Size]byte
+		binary.BigEndian.PutUint32(h[:4], id)
+		return replayKey{timestamp: uint32(t0.Unix()), payloadHash: h}
 	}
 
 	// Fill to capacity (4).

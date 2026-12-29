@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
@@ -33,6 +34,7 @@ const (
 	snmpDefaultRetries    = 2
 	snmpMaxRetries        = 5
 	snmpMaxReadPackets    = 32
+	snmpMaxVarBinds       = 64
 	snmpBaseRetryBackoff  = 100 * time.Millisecond
 	snmpDefaultTotalDelay = 5 * time.Second
 
@@ -85,8 +87,8 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	port := fs.Int("p", 161, "SNMP UDP port")
 	community := fs.String("C", "public", "SNMPv2c community string")
 	oid := fs.String("o", "", "OID to query (e.g. 1.3.6.1.2.1.1.3.0)")
-	warnRaw := fs.String("w", "", "numeric warning threshold")
-	critRaw := fs.String("c", "", "numeric critical threshold")
+	warnRaw := fs.String("w", "", "warning threshold (numeric or Nagios range)")
+	critRaw := fs.String("c", "", "critical threshold (numeric or Nagios range)")
 	substring := fs.String("s", "", "expected substring match")
 	label := fs.String("l", "snmp", "metric label")
 	retries := fs.Int("r", snmpDefaultRetries, "number of UDP retries on timeout (0..5)")
@@ -111,26 +113,26 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 
 	var (
-		hasWarn, hasCrit   bool
-		warnVal, critVal   float64
-		warnPerf, critPerf string
+		hasWarn, hasCrit     bool
+		warnRange, critRange perfdata.Range
+		warnPerf, critPerf   string
 	)
 	if s := strings.TrimSpace(*warnRaw); s != "" {
-		v, err := strconv.ParseFloat(s, 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			return 3, fmt.Sprintf("SNMP UNKNOWN - invalid -w threshold %q", s)
+		r, err := perfdata.ParseRange(s)
+		if err != nil {
+			return 3, fmt.Sprintf("SNMP UNKNOWN - invalid -w threshold %q: %v", s, err)
 		}
 		hasWarn = true
-		warnVal = v
+		warnRange = r
 		warnPerf = s
 	}
 	if s := strings.TrimSpace(*critRaw); s != "" {
-		v, err := strconv.ParseFloat(s, 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-			return 3, fmt.Sprintf("SNMP UNKNOWN - invalid -c threshold %q", s)
+		r, err := perfdata.ParseRange(s)
+		if err != nil {
+			return 3, fmt.Sprintf("SNMP UNKNOWN - invalid -c threshold %q: %v", s, err)
 		}
 		hasCrit = true
-		critVal = v
+		critRange = r
 		critPerf = s
 	}
 
@@ -150,16 +152,18 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 	defer func() { _ = conn.Close() }()
 
-	overallDeadline := time.Now().Add(snmpDefaultTotalDelay)
+	clk := env.clockOrReal()
+	overallDeadline := clk.Now().Add(snmpDefaultTotalDelay)
+	hasCtxDeadline := false
 	if dl, ok := ctx.Deadline(); ok {
 		overallDeadline = dl
+		hasCtxDeadline = true
 	}
 
 	bufPtr := snmpBufPool.Get().(*[65535]byte)
 	defer snmpBufPool.Put(bufPtr)
 	buf := bufPtr[:]
 
-	clk := env.clockOrReal()
 	totalAttempts := 1 + retryCount
 	var (
 		resp    snmpResponse
@@ -172,7 +176,12 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			lastErr = ctx.Err()
 			break
 		}
-		remaining := time.Until(overallDeadline)
+		remaining := overallDeadline.Sub(clk.Now())
+		if hasCtxDeadline {
+			if wallRem := time.Until(overallDeadline); wallRem < remaining {
+				remaining = wallRem
+			}
+		}
 		if remaining <= 0 {
 			lastErr = context.DeadlineExceeded
 			break
@@ -184,7 +193,7 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			attemptTimeout = remaining
 		}
 		attemptDeadline := time.Now().Add(attemptTimeout)
-		if attemptDeadline.After(overallDeadline) {
+		if hasCtxDeadline && overallDeadline.Before(attemptDeadline) {
 			attemptDeadline = overallDeadline
 		}
 		_ = conn.SetDeadline(attemptDeadline)
@@ -202,19 +211,25 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			}
 			decoded, decErr := decodeSNMPv2cResponse(buf[:n])
 			if decErr != nil {
-				return 3, fmt.Sprintf("SNMP UNKNOWN - decode response failed: %v", decErr)
-			}
-			if decoded.RequestID != int64(reqID) {
+				lastErr = decErr
 				if pktCount == snmpMaxReadPackets-1 {
 					return 2, fmt.Sprintf("SNMP CRITICAL - exceeded max mismatched UDP packets (%d) from %s", snmpMaxReadPackets, addr)
 				}
 				continue
 			}
-			if decoded.Version != snmpVersion2c {
-				return 3, fmt.Sprintf("SNMP UNKNOWN - unexpected response version %d", decoded.Version)
-			}
-			if decoded.Community != *community {
-				return 3, fmt.Sprintf("SNMP UNKNOWN - response community mismatch (got %q)", decoded.Community)
+			if decoded.RequestID != int64(reqID) || decoded.Version != snmpVersion2c || decoded.Community != *community {
+				if decoded.RequestID == int64(reqID) {
+					if decoded.Version != snmpVersion2c {
+						lastErr = fmt.Errorf("unexpected response version %d", decoded.Version)
+					} else if decoded.Community != *community {
+						// Never echo decoded.Community in errors to avoid leaking credentials/secrets.
+						lastErr = errors.New("response community mismatch")
+					}
+				}
+				if pktCount == snmpMaxReadPackets-1 {
+					return 2, fmt.Sprintf("SNMP CRITICAL - exceeded max mismatched UDP packets (%d) from %s", snmpMaxReadPackets, addr)
+				}
+				continue
 			}
 			resp = decoded
 			matched = true
@@ -228,7 +243,13 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		// Exponential backoff before next retry, bounded by remaining budget.
 		if attempt < totalAttempts-1 {
 			backoff := snmpBaseRetryBackoff << attempt
-			if rem := time.Until(overallDeadline); rem <= 0 {
+			rem := overallDeadline.Sub(clk.Now())
+			if hasCtxDeadline {
+				if wallRem := time.Until(overallDeadline); wallRem < rem {
+					rem = wallRem
+				}
+			}
+			if rem <= 0 {
 				break
 			} else if backoff > rem/2 {
 				backoff = rem / 2
@@ -296,14 +317,30 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%q (expected substring %q)", metricLabel, val.StrValue, *substring))
 	}
 	if isNum {
-		if hasCrit && snmpValueExceedsThreshold(val, numVal, critPerf, critVal) {
-			return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%s (threshold >= %s)", metricLabel, val.StrValue, critPerf))
+		if hasCrit && snmpValueAlertsRange(val, numVal, critRange) {
+			if critRange.IsSimple {
+				return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%s (threshold >= %s)", metricLabel, val.StrValue, critPerf))
+			}
+			return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%s (threshold %s)", metricLabel, val.StrValue, critPerf))
 		}
-		if hasWarn && snmpValueExceedsThreshold(val, numVal, warnPerf, warnVal) {
-			return 1, withPerf(fmt.Sprintf("SNMP WARNING - %s=%s (threshold >= %s)", metricLabel, val.StrValue, warnPerf))
+		if hasWarn && snmpValueAlertsRange(val, numVal, warnRange) {
+			if warnRange.IsSimple {
+				return 1, withPerf(fmt.Sprintf("SNMP WARNING - %s=%s (threshold >= %s)", metricLabel, val.StrValue, warnPerf))
+			}
+			return 1, withPerf(fmt.Sprintf("SNMP WARNING - %s=%s (threshold %s)", metricLabel, val.StrValue, warnPerf))
 		}
 	}
 	return 0, withPerf(fmt.Sprintf("SNMP OK - %s=%s", metricLabel, val.StrValue))
+}
+
+func snmpValueAlertsRange(val snmpValue, numVal float64, r perfdata.Range) bool {
+	if r.IsSimple {
+		return snmpValueExceedsThreshold(val, numVal, r.Raw, r.SimpleVal)
+	}
+	if val.IsUnsigned {
+		return r.AlertsUint(val.UintValue)
+	}
+	return r.Alerts(numVal)
 }
 
 // snmpValueExceedsThreshold compares val >= threshold without float64 precision loss
@@ -706,6 +743,9 @@ func decodeSNMPv2cResponse(data []byte) (snmpResponse, error) {
 	}
 
 	for len(vbListBytes) > 0 {
+		if len(resp.VarBinds) >= snmpMaxVarBinds {
+			return resp, fmt.Errorf("SNMP response exceeds max varbind count (%d)", snmpMaxVarBinds)
+		}
 		var vbBody []byte
 		tag, vbBody, vbListBytes, err = decodeBERTLV(vbListBytes)
 		if err != nil {

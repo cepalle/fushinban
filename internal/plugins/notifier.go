@@ -85,15 +85,16 @@ type ChannelFunc func(ctx context.Context, env NotifierEnv, args []string, req d
 
 // NotifierOptions configures a MultiNotifier via a single struct.
 type NotifierOptions struct {
-	AllowExternal         bool
-	AllowedPluginDir      string
-	DefaultTimeout        time.Duration
-	WebhookTimeout        time.Duration
-	NetPolicy             *netguard.Policy
-	Clock                 clock.Clock
-	SMTPConfig            *SMTPConfig
-	AllowPowerShellBypass bool
-	ExtraEnv              []string
+	AllowExternal           bool
+	AllowUnconfinedExternal bool
+	AllowedPluginDir        string
+	DefaultTimeout          time.Duration
+	WebhookTimeout          time.Duration
+	NetPolicy               *netguard.Policy
+	Clock                   clock.Clock
+	SMTPConfig              *SMTPConfig
+	AllowPowerShellBypass   bool
+	ExtraEnv                []string
 }
 
 // NotifierOption configures a MultiNotifier.
@@ -103,6 +104,7 @@ type NotifierOption func(*MultiNotifier)
 func WithNotifierOptions(opts NotifierOptions) NotifierOption {
 	return func(n *MultiNotifier) {
 		n.allowExternal = opts.AllowExternal
+		n.allowUnconfinedExternal = opts.AllowUnconfinedExternal
 		if opts.AllowedPluginDir != "" {
 			n.allowedDir = opts.AllowedPluginDir
 			n.allowExternal = true
@@ -159,6 +161,14 @@ func mergeSMTPConfig(base, override SMTPConfig) SMTPConfig {
 func WithNotifierAllowExternal(allow bool) NotifierOption {
 	return func(n *MultiNotifier) {
 		n.allowExternal = allow
+	}
+}
+
+// WithNotifierAllowUnconfinedExternal explicitly permits running external OS binaries in
+// MultiNotifier when AllowedPluginDir is empty. By default execution fails closed without AllowedPluginDir.
+func WithNotifierAllowUnconfinedExternal(allow bool) NotifierOption {
+	return func(n *MultiNotifier) {
+		n.allowUnconfinedExternal = allow
 	}
 }
 
@@ -224,15 +234,16 @@ func WithNotifierExtraEnv(env []string) NotifierOption {
 // MultiNotifier supports an extensible channel registry (log, webhook, SMTP, event-handler
 // remediation, and custom registered channels) plus confined external commands.
 type MultiNotifier struct {
-	mu                    sync.RWMutex
-	channels              map[string]ChannelFunc
-	env                   NotifierEnv
-	allowExternal         bool
-	allowedDir            string
-	allowPowerShellBypass bool
-	extraEnv              []string
-	defaultTimeout        time.Duration
-	webhookTimeout        time.Duration
+	mu                      sync.RWMutex
+	channels                map[string]ChannelFunc
+	env                     NotifierEnv
+	allowExternal           bool
+	allowUnconfinedExternal bool
+	allowedDir              string
+	allowPowerShellBypass   bool
+	extraEnv                []string
+	defaultTimeout          time.Duration
+	webhookTimeout          time.Duration
 }
 
 // NewMultiNotifier creates a MultiNotifier with SSRF-protected webhooks (defaulting to
@@ -373,24 +384,28 @@ func (n *MultiNotifier) SendArgs(ctx context.Context, argv []string, req domain.
 	n.mu.RLock()
 	env := n.env
 	execCfg := externalExecConfig{
-		AllowExternal:         n.allowExternal,
-		AllowedDir:            n.allowedDir,
-		AllowPowerShellBypass: n.allowPowerShellBypass,
-		ExtraEnv:              append([]string(nil), n.extraEnv...),
+		AllowExternal:           n.allowExternal,
+		AllowUnconfinedExternal: n.allowUnconfinedExternal,
+		AllowedDir:              n.allowedDir,
+		AllowPowerShellBypass:   n.allowPowerShellBypass,
+		ExtraEnv:                append([]string(nil), n.extraEnv...),
 	}
 	defaultTimeout := n.defaultTimeout
 	var (
-		channelFn  ChannelFunc
-		hasChannel bool
-		chanArgs   []string
-		isBuiltin  bool
+		channelFn     ChannelFunc
+		hasChannel    bool
+		chanArgs      []string
+		isBuiltin     bool
+		plaintextHook string
 	)
 	if len(argv) > 0 {
 		rawTarget := argv[0]
 		lower := strings.ToLower(strings.TrimSpace(rawTarget))
 		if strings.HasPrefix(lower, "webhook://") {
 			channelFn, hasChannel = n.channels["notify_webhook"]
-			chanArgs = append([]string{"http://" + rawTarget[len("webhook://"):]}, argv[1:]...)
+			targetURL := "http://" + rawTarget[len("webhook://"):]
+			chanArgs = append([]string{targetURL}, argv[1:]...)
+			plaintextHook = sanitizeTargetURL(targetURL)
 		} else {
 			isBuiltin = strings.HasPrefix(lower, "builtin://")
 			key := strings.TrimPrefix(lower, "builtin://")
@@ -399,6 +414,10 @@ func (n *MultiNotifier) SendArgs(ctx context.Context, argv []string, req domain.
 		}
 	}
 	n.mu.RUnlock()
+
+	if plaintextHook != "" {
+		env.loggerOrDefault().Warn("webhook:// uses plaintext HTTP; prefer https:// with builtin://notify_webhook", "target", plaintextHook)
+	}
 
 	now := env.clockOrReal().Now()
 	res := initNotificationResult(req, now)
@@ -544,15 +563,49 @@ func channelRemediateWebhook(ctx context.Context, env NotifierEnv, args []string
 	return sendWebhook(ctx, env, args[0], req)
 }
 
+// webhookPayload is the allowlisted DTO serialized for outbound webhook requests.
+// Sensitive/internal fields such as CommandLine, CommandArgs, and ContactEmail are strictly excluded.
+type webhookPayload struct {
+	RequestID        string                  `json:"request_id"`
+	Kind             domain.NotificationKind `json:"kind,omitempty"`
+	ObjectType       domain.ObjectType       `json:"object_type"`
+	HostName         string                  `json:"host_name"`
+	ServiceDesc      string                  `json:"service_desc,omitempty"`
+	NotificationType domain.NotificationType `json:"notification_type"`
+	State            string                  `json:"state"`
+	Output           string                  `json:"output"`
+	Author           string                  `json:"author,omitempty"`
+	Comment          string                  `json:"comment,omitempty"`
+	ContactName      string                  `json:"contact_name"`
+	CommandName      string                  `json:"command_name"`
+	SentAt           time.Time               `json:"sent_at"`
+}
+
 func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain.NotificationRequest) domain.NotificationResult {
 	var res domain.NotificationResult
 	if _, err := env.Policy.ValidateURL(rawURL); err != nil {
-		res.Error = err.Error()
-		res.Output = err.Error()
+		res.Error = sanitizeHTTPError(err)
+		res.Output = res.Error
 		return res
 	}
 
-	body, err := json.Marshal(req)
+	clk := env.clockOrReal()
+	payload := webhookPayload{
+		RequestID:        req.ID,
+		Kind:             req.Kind,
+		ObjectType:       req.ObjectType,
+		HostName:         req.HostName,
+		ServiceDesc:      req.ServiceDesc,
+		NotificationType: req.NotificationType,
+		State:            req.State,
+		Output:           req.Output,
+		Author:           req.Author,
+		Comment:          req.Comment,
+		ContactName:      req.ContactName,
+		CommandName:      req.CommandName,
+		SentAt:           clk.Now(),
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		res.Error = err.Error()
 		res.Output = err.Error()
@@ -563,14 +616,13 @@ func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain
 	if client == nil {
 		client = netguard.NewHTTPClient(env.Policy, defaultWebhookTimeout, false)
 	}
-	clk := env.clockOrReal()
 
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, bytes.NewReader(body))
 		if errReq != nil {
-			res.Error = errReq.Error()
-			res.Output = errReq.Error()
+			res.Error = sanitizeHTTPError(errReq)
+			res.Output = res.Error
 			return res
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
@@ -588,7 +640,7 @@ func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain
 				break
 			}
 		} else {
-			lastErr = doErr
+			lastErr = errors.New(sanitizeHTTPError(doErr))
 			if errors.Is(doErr, netguard.ErrBlockedAddress) {
 				break
 			}
@@ -727,6 +779,19 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		_ = conn.SetDeadline(dl)
 	}
 
+	implicitTLS := port == 465
+	if implicitTLS {
+		tlsConn, tlsErr := wrapImplicitSMTPTLS(sendCtx, conn, host, nil)
+		if tlsErr != nil {
+			_ = conn.Close()
+			res.Success = false
+			res.Error = fmt.Sprintf("SMTP TLS handshake failed: %v", tlsErr)
+			res.Output = res.Error
+			return res
+		}
+		conn = tlsConn
+	}
+
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		_ = conn.Close()
@@ -739,13 +804,15 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		_ = client.Close()
 	}()
 
-	if ok, _ := client.Extension("STARTTLS"); ok {
-		tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-		if err := client.StartTLS(tlsCfg); err != nil {
-			res.Success = false
-			res.Error = fmt.Sprintf("SMTP STARTTLS failed: %v", err)
-			res.Output = res.Error
-			return res
+	if !implicitTLS {
+		if ok, _ := client.Extension("STARTTLS"); ok {
+			tlsCfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+			if err := client.StartTLS(tlsCfg); err != nil {
+				res.Success = false
+				res.Error = fmt.Sprintf("SMTP STARTTLS failed: %v", err)
+				res.Output = res.Error
+				return res
+			}
 		}
 	}
 
@@ -855,6 +922,26 @@ func execExternalNotification(
 	}
 	res.Output = out
 	return res
+}
+
+func wrapImplicitSMTPTLS(ctx context.Context, conn net.Conn, host string, baseCfg *tls.Config) (*tls.Conn, error) {
+	var tlsCfg *tls.Config
+	if baseCfg != nil {
+		tlsCfg = baseCfg.Clone()
+	} else {
+		tlsCfg = &tls.Config{}
+	}
+	if tlsCfg.ServerName == "" {
+		tlsCfg.ServerName = host
+	}
+	if tlsCfg.MinVersion < tls.VersionTLS12 {
+		tlsCfg.MinVersion = tls.VersionTLS12
+	}
+	tlsConn := tls.Client(conn, tlsCfg)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		return nil, err
+	}
+	return tlsConn, nil
 }
 
 func firstNonEmpty(vals ...string) string {

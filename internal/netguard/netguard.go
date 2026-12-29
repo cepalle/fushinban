@@ -66,7 +66,11 @@ func ParseCIDRs(csv string) ([]netip.Prefix, error) {
 		if err != nil {
 			// Also accept single IPs for convenience.
 			if addr, aerr := netip.ParseAddr(s); aerr == nil {
-				out = append(out, netip.PrefixFrom(addr.Unmap(), addr.Unmap().BitLen()))
+				if addr.Zone() != "" {
+					return nil, fmt.Errorf("invalid CIDR %q: IPv6 zone identifier forbidden", s)
+				}
+				u := addr.WithZone("").Unmap()
+				out = append(out, netip.PrefixFrom(u, u.BitLen()))
 				continue
 			}
 			return nil, fmt.Errorf("invalid CIDR %q: %w", s, err)
@@ -119,6 +123,8 @@ var (
 		netip.MustParsePrefix("fd00:ec2::254/128"),  // AWS IPv6 IMDS
 		netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud IMDS
 		netip.MustParsePrefix("169.254.169.254/32"), // AWS/GCP/Azure link-local IMDS
+		netip.MustParsePrefix("169.254.170.2/32"),   // AWS ECS Task Metadata
+		netip.MustParsePrefix("168.63.129.16/32"),   // Azure WireServer
 		// IPv6 transition and special-use prefixes
 		netip.MustParsePrefix("64:ff9b::/96"),    // NAT64 well-known prefix
 		netip.MustParsePrefix("64:ff9b:1::/48"),  // NAT64 local-use prefix
@@ -145,7 +151,10 @@ func (p Policy) ValidateIP(addr netip.Addr) error {
 	if !addr.IsValid() {
 		return fmt.Errorf("%w: invalid IP", ErrBlockedAddress)
 	}
-	addr = addr.Unmap()
+	if addr.Zone() != "" {
+		return fmt.Errorf("%w: IPv6 zone identifier forbidden in %s", ErrBlockedAddress, addr)
+	}
+	addr = addr.WithZone("").Unmap()
 
 	for _, d := range defaultDeniedCIDRs {
 		if d == ipv4CompatV6 && addr.IsLoopback() {
@@ -160,15 +169,15 @@ func (p Policy) ValidateIP(addr netip.Addr) error {
 			return fmt.Errorf("%w: %s matches denied CIDR %s", ErrBlockedAddress, addr, d)
 		}
 	}
+	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsInterfaceLocalMulticast() || addr.IsLinkLocalMulticast() {
+		return fmt.Errorf("%w: non-unicast/unspecified address %s", ErrBlockedAddress, addr)
+	}
 	for _, a := range p.AllowedCIDRs {
 		if a.Contains(addr) {
 			return nil
 		}
 	}
 
-	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsInterfaceLocalMulticast() || addr.IsLinkLocalMulticast() {
-		return fmt.Errorf("%w: non-unicast/unspecified address %s", ErrBlockedAddress, addr)
-	}
 	if addr.IsLinkLocalUnicast() || ipv4MappedIMDS.Contains(addr) {
 		if !p.AllowLinkLocal {
 			return fmt.Errorf("%w: link-local/IMDS address %s", ErrBlockedAddress, addr)
@@ -265,10 +274,13 @@ func (d *SafeDialer) DialContext(ctx context.Context, network, address string) (
 		return nil, err
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Zone() != "" {
+			return nil, fmt.Errorf("%w: IPv6 zone identifier forbidden in %s", ErrBlockedAddress, ip)
+		}
 		if err := d.Policy.ValidateIP(ip); err != nil {
 			return nil, err
 		}
-		return d.dialer().DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		return d.dialer().DialContext(ctx, network, net.JoinHostPort(ip.WithZone("").Unmap().String(), port))
 	}
 
 	resolver := d.Resolver
@@ -293,7 +305,7 @@ func (d *SafeDialer) DialContext(ctx context.Context, network, address string) (
 
 	var lastErr error
 	for _, ip := range ips {
-		conn, err := d.dialer().DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+		conn, err := d.dialer().DialContext(ctx, network, net.JoinHostPort(ip.WithZone("").Unmap().String(), port))
 		if err == nil {
 			return conn, nil
 		}

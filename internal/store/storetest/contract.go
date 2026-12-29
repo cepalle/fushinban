@@ -821,6 +821,14 @@ func testPerfdataAndRetention(t *testing.T, st FullStore) {
 	if err := st.InsertPerfdata(ctx, pts); err != nil {
 		t.Fatalf("InsertPerfdata 501 points: %v", err)
 	}
+	// Non-finite values must be rejected (memory ErrValidation, PG chk_perfdata_points_value_finite).
+	for _, badVal := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+			{Time: now, HostName: "perf-ds-host", ServiceDesc: "CPU", Metric: "bad", Value: badVal, UOM: "%"},
+		}); err == nil {
+			t.Fatalf("InsertPerfdata(%v) expected error for non-finite value, got nil", badVal)
+		}
+	}
 
 	metrics, err := st.ListPerfdataMetrics(ctx, "perf-ds-host", "CPU")
 	if err != nil || !reflect.DeepEqual(metrics, []string{"idle", "load"}) {
@@ -1127,15 +1135,17 @@ func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	// SSE Tickets single-use & expiry.
+	// SSE Tickets single-use, SessionExp round-trip & expiry.
+	sessExp := now.Truncate(time.Microsecond).Add(2 * time.Hour)
 	if err := st.SaveSSETicket(ctx, "hash-valid", store.SSETicket{
-		UserID: 7, Username: "alice", Role: "admin", TokenVersion: 2, ExpiresAt: now.Add(time.Minute),
+		UserID: 7, Username: "alice", Role: "admin", TokenVersion: 2,
+		ExpiresAt: now.Add(time.Minute), SessionExp: sessExp,
 	}); err != nil {
 		t.Fatalf("SaveSSETicket: %v", err)
 	}
 	tk, ok, err := st.ConsumeSSETicket(ctx, "hash-valid")
-	if err != nil || !ok || tk.UserID != 7 || tk.Username != "alice" || tk.TokenVersion != 2 {
-		t.Fatalf("ConsumeSSETicket mismatch: %+v ok=%v err=%v", tk, ok, err)
+	if err != nil || !ok || tk.UserID != 7 || tk.Username != "alice" || tk.TokenVersion != 2 || !tk.SessionExp.Equal(sessExp) {
+		t.Fatalf("ConsumeSSETicket mismatch: %+v ok=%v err=%v (want SessionExp=%v)", tk, ok, err, sessExp)
 	}
 	if _, ok2, err := st.ConsumeSSETicket(ctx, "hash-valid"); err != nil || ok2 {
 		t.Fatalf("ConsumeSSETicket replay expected ok=false, got ok=%v err=%v", ok2, err)
@@ -1181,6 +1191,12 @@ func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
 	}, existing.SHA256, "arbiter:leader", lease.Epoch)
 	if err != nil || updated.Version != 2 {
 		t.Fatalf("PutCanonicalConfigFileFenced valid mismatch: %+v err=%v", updated, err)
+	}
+	// Dual stale-SHA + stale-epoch: ErrStaleEpoch must take precedence over ErrConflict.
+	if _, err := st.PutCanonicalConfigFileFenced(ctx, store.CanonicalConfigFile{
+		Path: "hosts/a.cfg", Content: "stale-both", UpdatedBy: "arb-stale",
+	}, "wrong-stale-sha", "", lease.Epoch-1); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("PutCanonicalConfigFileFenced dual stale-SHA+stale-epoch expected ErrStaleEpoch, got %v", err)
 	}
 	if err := st.DeleteCanonicalConfigFileFenced(ctx, "hosts/a.cfg", "wrong-sha", "arbiter:leader", lease.Epoch); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("DeleteCanonicalConfigFileFenced wrong sha expected ErrConflict, got %v", err)

@@ -19,15 +19,18 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     queryFn: api.configObjects,
   });
   const [reloadMsg, setReloadMsg] = useState('');
+  const [reloadError, setReloadError] = useState('');
 
   const reloadMutation = useMutation({
     mutationFn: api.reloadConfig,
     onSuccess: (res) => {
+      setReloadError('');
       setReloadMsg(res.message || `Reloaded (${res.config_hash})`);
       void qc.invalidateQueries();
     },
     onError: (err) => {
-      setReloadMsg(err instanceof Error ? err.message : 'Reload failed');
+      setReloadMsg('');
+      setReloadError(err instanceof Error ? err.message : 'Reload failed');
     },
   });
 
@@ -54,6 +57,7 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             disabled={reloadMutation.isPending}
             onClick={() => {
               setReloadMsg('');
+              setReloadError('');
               reloadMutation.mutate();
             }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
@@ -73,6 +77,15 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           className="rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 font-mono text-xs text-sky-700 dark:text-sky-300"
         >
           {reloadMsg}
+        </div>
+      )}
+
+      {reloadError && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-2.5 font-mono text-xs text-rose-700 dark:text-rose-300"
+        >
+          {reloadError}
         </div>
       )}
 

@@ -171,12 +171,16 @@ func (d *Daemon) RegisterModule(mod BrokerModule) error {
 	if d.modClosed {
 		// Daemon shut down while Init was running; close the newly initialized module cleanly.
 		tmp := &moduleRunner{name: name, mod: mod}
-		_ = tmp.safeClose(d.logger, &d.errors)
+		if closeErr := tmp.safeClose(d.logger, &d.errors); closeErr != nil {
+			d.logger.Warn("broker module close failed", "module", name, "err", closeErr)
+		}
 		return errors.New("broker modules are closed")
 	}
 	if _, exists := d.modules[name]; exists {
 		tmp := &moduleRunner{name: name, mod: mod}
-		_ = tmp.safeClose(d.logger, &d.errors)
+		if closeErr := tmp.safeClose(d.logger, &d.errors); closeErr != nil {
+			d.logger.Warn("broker module close failed", "module", name, "err", closeErr)
+		}
 		return fmt.Errorf("broker module %q already registered", name)
 	}
 
@@ -284,8 +288,9 @@ func (d *Daemon) Modules() []string {
 	return out
 }
 
-// dispatchModules fans out a persisted brok batch non-blockingly to every registered
-// BrokerModule's bounded queue so slow/failing modules never block brok ingestion.
+// dispatchModules fans out a deep-cloned brok batch non-blockingly to every registered
+// BrokerModule's bounded queue so slow/failing/mutating modules never block or corrupt
+// brok ingestion or sibling modules.
 func (d *Daemon) dispatchModules(broks []domain.Brok) {
 	if len(broks) == 0 {
 		return
@@ -295,8 +300,11 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 		d.modMu.RUnlock()
 		return
 	}
-	batch := append([]domain.Brok(nil), broks...)
 	for _, r := range d.modules {
+		batch := make([]domain.Brok, len(broks))
+		for i, b := range broks {
+			batch[i] = b.Clone()
+		}
 		select {
 		case r.queue <- batch:
 		default:
@@ -309,7 +317,8 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 }
 
 // CloseModules cancels all BrokerModule worker goroutines and waits for each module's
-// Close() method to complete cleanly. Safe to call multiple times.
+// Close() method to complete cleanly without leaking a waiter goroutine on timeout.
+// Safe to call multiple times.
 func (d *Daemon) CloseModules() {
 	d.modMu.Lock()
 	if d.modClosed {
@@ -328,19 +337,14 @@ func (d *Daemon) CloseModules() {
 		return
 	}
 
-	allDone := make(chan struct{})
-	go func() {
-		defer close(allDone)
-		for _, r := range runners {
-			<-r.done
-		}
-	}()
-
 	timer := time.NewTimer(moduleShutdownWaitLimit)
 	defer timer.Stop()
-	select {
-	case <-allDone:
-	case <-timer.C:
-		d.logger.Warn("timed out waiting for broker module workers to finish shutdown", "count", len(runners))
+	for _, r := range runners {
+		select {
+		case <-r.done:
+		case <-timer.C:
+			d.logger.Warn("timed out waiting for broker module workers to finish shutdown", "count", len(runners))
+			return
+		}
 	}
 }

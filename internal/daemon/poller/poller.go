@@ -7,15 +7,12 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/cepalle/shinken-go/internal/clock"
+	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -25,8 +22,8 @@ const (
 	resultBatchMaxSize   = 64
 	resultBatchFlushTime = 35 * time.Millisecond
 	resultQueueCapacity  = 256
-	defaultDrainTimeout  = 5 * time.Second
-	submitRPCTimeout     = 10 * time.Second
+	defaultDrainTimeout  = satellite.DefaultDrainTimeout
+	pollTickPeriod       = 200 * time.Millisecond
 )
 
 type argsRunner interface {
@@ -62,12 +59,14 @@ type Daemon struct {
 	client    *rpc.Client
 	startedAt time.Time
 
-	mu          sync.RWMutex
-	active      bool
-	configHash  string
-	schedulers  []rpc.PeerEndpoint
-	leaderEpoch atomic.Int64
-	flusher     atomic.Pointer[schedulerResultHub]
+	mu             sync.RWMutex
+	active         bool
+	configured     bool
+	configHash     string
+	schedulers     []rpc.PeerEndpoint
+	leaderEpoch    atomic.Int64
+	schedulerEpoch atomic.Int64
+	flusher        atomic.Pointer[schedulerResultHub]
 
 	pollCursor atomic.Uint64
 	executed   atomic.Int64
@@ -125,43 +124,9 @@ func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 
-	mux.Handle("GET /rpc/ping", d.wrapAuth(http.HandlerFunc(d.handlePing)))
-	mux.Handle("POST /rpc/config", d.wrapAuth(http.HandlerFunc(d.handlePushConfig), arbiterOnly...))
+	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
 	return rpc.RequestIDMiddleware(mux)
-}
-
-func envAllowInsecureRPC() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_ALLOW_INSECURE_RPC")))
-	return v == "1" || v == "true" || v == "yes"
-}
-
-func (d *Daemon) wrapAuth(next http.Handler, allowedRoles ...string) http.Handler {
-	opts := d.opts.AuthOptions
-	if d.opts.Token == "" && len(opts.RoleTokens) == 0 && !opts.RequireMTLS && !opts.AllowInsecure && !opts.AllowLoopback {
-		opts.AllowLoopback = true
-		if envAllowInsecureRPC() {
-			opts.AllowInsecure = true
-		}
-	}
-
-	enforceRoles := len(allowedRoles) > 0 && (len(opts.RoleTokens) > 0 || opts.RequireMTLS || len(opts.AllowedRoles) > 0)
-	if enforceRoles {
-		opts.AllowedRoles = allowedRoles
-		return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, next)
-	}
-
-	inner := next
-	if len(allowedRoles) > 0 {
-		roleGuard := rpc.RoleAuthMiddleware(allowedRoles...)(next)
-		inner = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.TrimSpace(r.Header.Get(rpc.RoleHeader)) != "" || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0) {
-				roleGuard.ServeHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-	return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, inner)
 }
 
 type job struct {
@@ -169,153 +134,62 @@ type job struct {
 	req      domain.CheckRequest
 }
 
-// schedulerResultHub manages independent bounded queues and flush goroutines
-// per scheduler URL so a slow or degraded scheduler never head-of-line blocks
-// healthy peers or wedges worker goroutines.
 type schedulerResultHub struct {
-	daemon   *Daemon
-	runCtx   context.Context
-	flushCtx context.Context
-	queueCap int
-
-	mu     sync.RWMutex
-	closed bool
-	queues map[string]chan domain.CheckResult
-	wg     sync.WaitGroup
+	*satellite.ResultHub[domain.CheckResult]
 }
 
 func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap int) *schedulerResultHub {
-	if queueCap < resultQueueCapacity {
-		queueCap = resultQueueCapacity
+	d.mu.RLock()
+	configured := d.configured
+	activeURLs := make(map[string]bool, len(d.schedulers))
+	if d.active {
+		for _, s := range d.schedulers {
+			if s.Active {
+				activeURLs[s.BaseURL()] = true
+			}
+		}
 	}
-	return &schedulerResultHub{
-		daemon:   d,
-		runCtx:   runCtx,
-		flushCtx: flushCtx,
-		queueCap: queueCap,
-		queues:   make(map[string]chan domain.CheckResult),
-	}
+	d.mu.RUnlock()
+
+	hub := satellite.NewResultHub(satellite.ResultHubConfig[domain.CheckResult]{
+		RunCtx:         runCtx,
+		FlushCtx:       flushCtx,
+		QueueCap:       queueCap,
+		MinQueueCap:    resultQueueCapacity,
+		BatchMaxSize:   resultBatchMaxSize,
+		BatchFlushTime: resultBatchFlushTime,
+		Logger:         d.logger,
+		Errors:         &d.errors,
+		Configured:     configured,
+		ActiveURLs:     activeURLs,
+		QueueFullMsg:   "scheduler result queue full, dropping check result",
+		OneShotFullMsg: "one-shot result submit saturated for pruned scheduler, dropping result",
+		OneShotErrMsg:  "one-shot check result submit to pruned scheduler failed",
+		BatchErrMsg:    "submit check result batch failed",
+		RequestID:      func(res domain.CheckResult) string { return res.RequestID },
+		Submit: func(ctx context.Context, schedURL string, batch []domain.CheckResult) error {
+			le, se := d.epochsForSchedulerURL(schedURL)
+			return d.client.SubmitResults(ctx, schedURL, rpc.SubmitResultsRequest{
+				PollerName:     d.opts.Name,
+				Results:        batch,
+				LeaderEpoch:    le,
+				SchedulerEpoch: se,
+			})
+		},
+	})
+	return &schedulerResultHub{ResultHub: hub}
 }
 
 func (h *schedulerResultHub) enqueue(schedURL string, res domain.CheckResult) bool {
-	h.mu.RLock()
-	if h.closed {
-		h.mu.RUnlock()
-		return false
-	}
-	if ch, ok := h.queues[schedURL]; ok {
-		select {
-		case ch <- res:
-			h.mu.RUnlock()
-			return true
-		default:
-			h.mu.RUnlock()
-			h.daemon.errors.Add(1)
-			h.daemon.logger.Warn("scheduler result queue full, dropping check result",
-				"scheduler", schedURL, "request_id", res.RequestID)
-			return false
-		}
-	}
-	h.mu.RUnlock()
-
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return false
-	}
-	ch, ok := h.queues[schedURL]
-	if !ok {
-		ch = make(chan domain.CheckResult, h.queueCap)
-		h.queues[schedURL] = ch
-		h.wg.Add(1)
-		go h.runSchedulerFlusher(schedURL, ch)
-	}
-	select {
-	case ch <- res:
-		h.mu.Unlock()
-		return true
-	default:
-		h.mu.Unlock()
-		h.daemon.errors.Add(1)
-		h.daemon.logger.Warn("scheduler result queue full, dropping check result",
-			"scheduler", schedURL, "request_id", res.RequestID)
-		return false
-	}
+	return h.Enqueue(schedURL, res)
 }
 
 func (h *schedulerResultHub) prune(activeURLs map[string]bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed {
-		return
-	}
-	for url, ch := range h.queues {
-		if !activeURLs[url] {
-			delete(h.queues, url)
-			close(ch)
-		}
-	}
+	h.Prune(activeURLs)
 }
 
 func (h *schedulerResultHub) closeAndWait() {
-	h.mu.Lock()
-	if !h.closed {
-		h.closed = true
-		for url, ch := range h.queues {
-			delete(h.queues, url)
-			close(ch)
-		}
-	}
-	h.mu.Unlock()
-	h.wg.Wait()
-}
-
-func (h *schedulerResultHub) runSchedulerFlusher(schedURL string, ch <-chan domain.CheckResult) {
-	defer h.wg.Done()
-
-	batch := make([]domain.CheckResult, 0, resultBatchMaxSize)
-	ticker := time.NewTicker(resultBatchFlushTime)
-	defer ticker.Stop()
-
-	flush := func() {
-		if len(batch) == 0 {
-			return
-		}
-		send := batch
-		batch = make([]domain.CheckResult, 0, resultBatchMaxSize)
-		if h.flushCtx.Err() != nil {
-			return
-		}
-		le, se := h.daemon.epochsForSchedulerURL(schedURL)
-		rpcCtx, cancel := context.WithTimeout(h.flushCtx, submitRPCTimeout)
-		err := h.daemon.client.SubmitResults(rpcCtx, schedURL, rpc.SubmitResultsRequest{
-			PollerName:     h.daemon.opts.Name,
-			Results:        send,
-			LeaderEpoch:    le,
-			SchedulerEpoch: se,
-		})
-		cancel()
-		if err != nil && h.runCtx.Err() == nil {
-			h.daemon.errors.Add(1)
-			h.daemon.logger.Warn("submit check result batch failed", "scheduler", schedURL, "count", len(send), "err", err)
-		}
-	}
-
-	for {
-		select {
-		case res, ok := <-ch:
-			if !ok {
-				flush()
-				return
-			}
-			batch = append(batch, res)
-			if len(batch) >= resultBatchMaxSize {
-				flush()
-			}
-		case <-ticker.C:
-			flush()
-		}
-	}
+	h.CloseAndWait()
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
@@ -334,85 +208,20 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.flusher.Store(flusher)
 	defer d.flusher.Store(nil)
 
-	var wg sync.WaitGroup
-	for range d.opts.Workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				if ctx.Err() != nil {
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case j, ok := <-jobs:
-					if !ok {
-						return
-					}
-					// Re-check ctx because select chooses pseudo-randomly when
-					// both ctx.Done() and jobs are ready simultaneously.
-					if ctx.Err() != nil {
-						return
-					}
-					d.executeJob(execCtx, j, flusher)
-				}
-			}
-		}()
-	}
-
-	ticker := time.NewTicker(200 * time.Millisecond)
-	defer ticker.Stop()
-
-loop:
-	for {
-		select {
-		case <-ctx.Done():
-			break loop
-		case <-ticker.C:
-			d.pollOnce(ctx, jobs)
-		}
-	}
-
-	// Drain and discard any unstarted jobs still queued so shutdown never
-	// starts fresh probes, then allow in-flight probes up to DrainTimeout.
-drainJobs:
-	for {
-		select {
-		case <-jobs:
-		default:
-			break drainJobs
-		}
-	}
-	close(jobs)
-
-	workersDone := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(workersDone)
-	}()
-
-	drainTimer := time.NewTimer(d.opts.DrainTimeout)
-	select {
-	case <-workersDone:
-		drainTimer.Stop()
-	case <-drainTimer.C:
-		execCancel()
-		<-workersDone
-	}
-
-	// Give per-scheduler flushers a bounded grace period to deliver all
-	// cleanly-finished results without hanging shutdown on a dead scheduler.
-	flushGrace := d.opts.DrainTimeout
-	if flushGrace > 2*time.Second {
-		flushGrace = 2 * time.Second
-	}
-	if flushGrace < 250*time.Millisecond {
-		flushGrace = 250 * time.Millisecond
-	}
-	flushTimer := time.AfterFunc(flushGrace, flushCancel)
-	flusher.closeAndWait()
-	flushTimer.Stop()
+	satellite.RunWorkerPool(
+		ctx,
+		jobs,
+		d.opts.Workers,
+		pollTickPeriod,
+		d.opts.DrainTimeout,
+		d.dispatchPollTick,
+		func(_ context.Context, j job) {
+			d.executeJob(execCtx, j, flusher)
+		},
+		flusher.closeAndWait,
+		flushCancel,
+		execCancel,
+	)
 	return nil
 }
 
@@ -420,7 +229,7 @@ func (d *Daemon) executeJob(execCtx context.Context, j job, flusher *schedulerRe
 	d.inFlight.Add(1)
 	defer d.inFlight.Add(-1)
 
-	start := time.Now()
+	start := d.clk.Now()
 	res := d.runCheck(execCtx, j.req)
 	if execCtx.Err() != nil {
 		// Probe was aborted solely by local daemon shutdown drain expiration.
@@ -431,7 +240,7 @@ func (d *Daemon) executeJob(execCtx context.Context, j job, flusher *schedulerRe
 		return
 	}
 	res.PollerName = d.opts.Name
-	d.totalNs.Add(time.Since(start).Nanoseconds())
+	d.totalNs.Add(d.clk.Now().Sub(start).Nanoseconds())
 	d.executed.Add(1)
 	flusher.enqueue(j.schedURL, res)
 }
@@ -457,110 +266,62 @@ func (d *Daemon) runCheck(execCtx context.Context, req domain.CheckRequest) doma
 	return d.runner.Execute(execCtx, req)
 }
 
-// distributeSlots splits freeSlots across n targets so sum(quotas) <= freeSlots,
-// distributing the remainder starting at a rotating round-robin offset so all
-// schedulers get fair turns when freeSlots < n.
 func distributeSlots(freeSlots, workers, n int, offset uint64) []int {
-	if freeSlots <= 0 || n <= 0 {
-		return nil
-	}
-	base := freeSlots / n
-	rem := freeSlots % n
-	start := int(offset % uint64(n))
-	quotas := make([]int, n)
-	for i := 0; i < n; i++ {
-		idx := (start + i) % n
-		q := base
-		if i < rem {
-			q++
-		}
-		if workers > 0 && q > workers {
-			q = workers
-		}
-		quotas[idx] = q
-	}
-	return quotas
+	return satellite.DistributeSlots(freeSlots, workers, n, offset)
 }
 
-func (d *Daemon) pollOnce(ctx context.Context, jobs chan job) {
-	if ctx.Err() != nil {
-		return
-	}
+func (d *Daemon) activePollTargets() []string {
 	d.mu.RLock()
 	active := d.active
 	scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
 	d.mu.RUnlock()
-	if !active || len(scheds) == 0 {
+	return satellite.ActivePollTargets(active, scheds, d.opts.Realm)
+}
+
+// dispatchPollTick launches bounded non-blocking lease RPCs per idle active
+// scheduler so a single blackholed Scheduler cannot stall healthy peers.
+func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan job, ps *satellite.PollState) {
+	targets := d.activePollTargets()
+	ps.Dispatch(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, func(pCtx context.Context, schedURL string, maxLease int) {
+		d.pollScheduler(pCtx, jobs, schedURL, maxLease)
+	})
+}
+
+func (d *Daemon) pollScheduler(ctx context.Context, jobs chan job, schedURL string, maxLease int) {
+	le, se := d.epochsForSchedulerURL(schedURL)
+	leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	resp, err := d.client.LeaseChecks(leaseCtx, schedURL, rpc.LeaseChecksRequest{
+		PollerName:     d.opts.Name,
+		Realm:          d.opts.Realm,
+		Max:            maxLease,
+		LeaderEpoch:    le,
+		SchedulerEpoch: se,
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			d.errors.Add(1)
+			d.logger.Debug("lease checks failed", "scheduler", schedURL, "err", err)
+		}
 		return
 	}
-
-	// Capacity-aware leasing: never lease more checks than free channel buffer slots,
-	// preventing over-leasing and 30s lease expiration duplicate storms.
-	freeSlots := cap(jobs) - len(jobs)
-	if freeSlots <= 0 {
-		return
-	}
-
-	targets := make([]string, 0, len(scheds))
-	for _, s := range scheds {
-		if !s.Active {
-			continue
+	for _, chk := range resp.Checks {
+		if ctx.Err() != nil {
+			return
 		}
-		if d.opts.Realm != "All" && s.Realm != "" && s.Realm != "All" && s.Realm != d.opts.Realm {
-			continue
+		select {
+		case jobs <- job{schedURL: schedURL, req: chk}:
+		case <-ctx.Done():
+			return
 		}
-		targets = append(targets, s.BaseURL())
 	}
-	if len(targets) == 0 {
-		return
-	}
+}
 
-	quotas := distributeSlots(freeSlots, d.opts.Workers, len(targets), d.pollCursor.Add(1)-1)
-
-	// Poll all active schedulers concurrently with a bounded 3s lease timeout so one
-	// stalled scheduler never head-of-line blocks healthy peers.
-	var g errgroup.Group
-	g.SetLimit(16)
-	for i, u := range targets {
-		maxLease := quotas[i]
-		if maxLease <= 0 {
-			continue
-		}
-		schedURL := u
-		g.Go(func() error {
-			le, se := d.epochsForSchedulerURL(schedURL)
-			leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			defer cancel()
-			resp, err := d.client.LeaseChecks(leaseCtx, schedURL, rpc.LeaseChecksRequest{
-				PollerName:     d.opts.Name,
-				Realm:          d.opts.Realm,
-				Max:            maxLease,
-				LeaderEpoch:    le,
-				SchedulerEpoch: se,
-			})
-			if err != nil {
-				if ctx.Err() == nil {
-					d.errors.Add(1)
-					d.logger.Debug("lease checks failed", "scheduler", schedURL, "err", err)
-				}
-				return nil
-			}
-			for _, chk := range resp.Checks {
-				if ctx.Err() != nil {
-					return nil
-				}
-				select {
-				case jobs <- job{schedURL: schedURL, req: chk}:
-				case <-ctx.Done():
-					return nil
-				}
-			}
-			return nil
-		})
-	}
-	if err := g.Wait(); err != nil {
-		d.logger.Warn("lease checks wait error", "err", err)
-	}
+func (d *Daemon) pollOnce(ctx context.Context, jobs chan job) {
+	targets := d.activePollTargets()
+	satellite.PollOnce(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, d.logger, "lease checks wait error", func(pCtx context.Context, schedURL string, maxLease int) {
+		d.pollScheduler(pCtx, jobs, schedURL, maxLease)
+	})
 }
 
 func (d *Daemon) Info() domain.DaemonInfo {
@@ -595,15 +356,7 @@ func (d *Daemon) Info() domain.DaemonInfo {
 func (d *Daemon) epochsForSchedulerURL(schedURL string) (leaderEpoch, schedEpoch int64) {
 	leaderEpoch = d.leaderEpoch.Load()
 	d.mu.RLock()
-	for _, s := range d.schedulers {
-		if s.BaseURL() == schedURL {
-			schedEpoch = s.SchedulerEpoch
-			if s.LeaderEpoch > leaderEpoch {
-				leaderEpoch = s.LeaderEpoch
-			}
-			break
-		}
-	}
+	leaderEpoch, schedEpoch = satellite.EpochsForSchedulerURL(leaderEpoch, d.schedulers, schedURL)
 	d.mu.RUnlock()
 	return leaderEpoch, schedEpoch
 }
@@ -611,35 +364,40 @@ func (d *Daemon) epochsForSchedulerURL(schedURL string) (leaderEpoch, schedEpoch
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
 	info := d.Info()
 	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-		Info:        info,
-		ConfigHash:  info.ConfigHash,
-		Stats:       info.Stats,
-		LeaderEpoch: d.leaderEpoch.Load(),
+		Info:           info,
+		ConfigHash:     info.ConfigHash,
+		Stats:          info.Stats,
+		LeaderEpoch:    d.leaderEpoch.Load(),
+		SchedulerEpoch: d.schedulerEpoch.Load(),
 	})
 }
 
 func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	var req rpc.PushConfigRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	curLeader := d.leaderEpoch.Load()
-	if req.LeaderEpoch > 0 && req.LeaderEpoch < curLeader {
+	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
 		return
 	}
-	if req.LeaderEpoch > curLeader {
-		d.leaderEpoch.Store(req.LeaderEpoch)
-	}
+	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
+	maxSchedEpoch := req.SchedulerEpoch
 	activeURLs := make(map[string]bool, len(req.Peers.Schedulers))
 	for _, s := range req.Peers.Schedulers {
-		if s.Active {
+		if s.SchedulerEpoch > maxSchedEpoch {
+			maxSchedEpoch = s.SchedulerEpoch
+		}
+		if req.Active && s.Active {
 			activeURLs[s.BaseURL()] = true
 		}
 	}
+	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
 	d.mu.Lock()
 	d.active = req.Active
+	d.configured = true
 	d.configHash = req.ConfigHash
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	d.mu.Unlock()

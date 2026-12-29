@@ -6,35 +6,38 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
+	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
 
+// daemonDrainTimeout bounds Phase 2 shutdown waiting on daemon loops.
+var daemonDrainTimeout = 10 * time.Second
+
 // --- Hardened HTTP Server & Ordered Graceful Shutdown ---
 
-func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config, isSSE bool) *http.Server {
-	srv := &http.Server{
+func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config, _ bool) *http.Server {
+	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	if !isSSE {
-		srv.WriteTimeout = 60 * time.Second
-	}
-	return srv
 }
 
 func shutdownServersConcurrently(timeout time.Duration, srvs ...*http.Server) {
@@ -101,6 +104,11 @@ func runOrderedLifecycle(
 	runCtx, cancelRun := context.WithCancel(sigCtx)
 	defer cancelRun()
 
+	// baseCtx is wired into http.Server.BaseContext and canceled at the start of Phase 1
+	// so long-lived SSE handlers exit immediately instead of stalling until shutdownTimeout.
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
 	auxCtx, cancelAux := context.WithCancel(context.Background())
 	defer cancelAux()
 
@@ -128,6 +136,7 @@ func runOrderedLifecycle(
 		daemonWG.Add(1)
 		go func() {
 			defer daemonWG.Done()
+			defer cancelRun()
 			if err := daemonRun(daemonCtx); err != nil {
 				recordErr(err)
 			}
@@ -139,6 +148,9 @@ func runOrderedLifecycle(
 	for _, item := range httpServers {
 		if item.srv == nil || item.ln == nil {
 			continue
+		}
+		if item.srv.BaseContext == nil {
+			item.srv.BaseContext = func(net.Listener) context.Context { return baseCtx }
 		}
 		srvs = append(srvs, item.srv)
 		it := item
@@ -162,6 +174,7 @@ func runOrderedLifecycle(
 		srvWG.Add(1)
 		go func() {
 			defer srvWG.Done()
+			defer cancelRun()
 			if err := a.run(auxCtx); err != nil {
 				recordErr(err)
 			}
@@ -170,18 +183,69 @@ func runOrderedLifecycle(
 
 	<-runCtx.Done()
 
-	// Phase 1: Stop public HTTP/RPC and auxiliary TCP listeners concurrently.
+	// Phase 1: Cancel request base context & auxiliary listeners, then stop HTTP/RPC servers concurrently.
+	cancelBase()
 	cancelAux()
 	shutdownServersConcurrently(shutdownTimeout, srvs...)
 	srvWG.Wait()
 
-	// Phase 2: Cancel daemon background loops and wait for graceful drain & lease release.
+	// Phase 2: Cancel daemon background loops and wait (bounded) for graceful drain & lease release.
 	cancelDaemon()
-	daemonWG.Wait()
+	daemonDone := make(chan struct{})
+	go func() {
+		daemonWG.Wait()
+		close(daemonDone)
+	}()
+	drainTimeout := daemonDrainTimeout
+	if shutdownTimeout > drainTimeout {
+		drainTimeout = shutdownTimeout
+	}
+	drainTimer := time.NewTimer(drainTimeout)
+	defer drainTimer.Stop()
+	select {
+	case <-daemonDone:
+	case <-drainTimer.C:
+		slog.Warn("daemon shutdown drain timed out; forcing exit", "timeout", drainTimeout)
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = fmt.Errorf("daemon shutdown timed out after %s", drainTimeout)
+		}
+		errMu.Unlock()
+	}
 
 	errMu.Lock()
 	defer errMu.Unlock()
 	return firstErr
+}
+
+func setupLivestatusAuxListener(
+	ctx context.Context,
+	lsCfg *livestatusFlags,
+	allowedCIDRs []netip.Prefix,
+	lsTLS *tls.Config,
+	st livestatus.QueryStore,
+	logger *slog.Logger,
+) (net.Listener, *managedAuxListener, error) {
+	if lsCfg == nil || strings.TrimSpace(lsCfg.Addr) == "" {
+		return nil, nil, nil
+	}
+	lsLn, err := listenTCP(ctx, lsCfg.Addr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("listen livestatus %s: %w", lsCfg.Addr, err)
+	}
+	lsSrv := livestatus.NewTCPServer(livestatus.TCPServerOptions{
+		ListenAddr:   lsCfg.Addr,
+		Store:        st,
+		Logger:       logger,
+		TLSConfig:    lsTLS,
+		AllowedCIDRs: allowedCIDRs,
+	})
+	aux := &managedAuxListener{
+		run: func(auxCtx context.Context) error {
+			return lsSrv.Serve(auxCtx, lsLn)
+		},
+	}
+	return lsLn, aux, nil
 }
 
 func serveDaemonWithContext(

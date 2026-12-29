@@ -88,10 +88,15 @@ func (s *Store) verifyLeaseLocked(leaseKey string, expectedEpoch int64, now time
 }
 
 func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string, epoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64, updateCursor bool) error {
-	for _, b := range broks {
-		if err := validateBrokPayload(b); err != nil {
+	// Decode every brok exactly once before acquiring the lock so malformed payloads
+	// never mutate state and BrokInitialSync is never triple-unmarshaled.
+	decoded := make([]decodedBrok, len(broks))
+	for i, b := range broks {
+		d, err := decodeBrok(b)
+		if err != nil {
 			return err
 		}
+		decoded[i] = d
 	}
 
 	s.mu.Lock()
@@ -115,22 +120,18 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 		}
 	}
 
-	for _, b := range broks {
-		if b.Type == domain.BrokInitialSync && epoch > 0 {
-			var p domain.InitialSyncPayload
-			if err := json.Unmarshal(b.Payload, &p); err != nil {
+	// Pre-check all fallible epoch guards before applying any mutation so batch failures
+	// remain strictly atomic (zero partial mutations).
+	for _, d := range decoded {
+		if d.brok.Type == domain.BrokInitialSync && epoch > 0 {
+			if err := s.checkSchedulerSyncEpochLocked(d.initialSync.SchedulerName, epoch); err != nil {
 				return err
-			}
-			if p.SchedulerName != "" {
-				if cur, ok := s.brokCursors[p.SchedulerName]; ok && cur.SchedulerEpoch > epoch {
-					return store.ErrStaleEpoch
-				}
 			}
 		}
 	}
 
-	for _, b := range broks {
-		src := b.Source
+	for _, d := range decoded {
+		src := d.brok.Source
 		if src == "" {
 			src = schedulerName
 		}
@@ -138,11 +139,11 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 			s:          s,
 			epoch:      epoch,
 			brokSource: src,
-			brokSeq:    int64(b.Seq),
-			brokTime:   b.Timestamp,
+			brokSeq:    int64(d.brok.Seq),
+			brokTime:   d.brok.Timestamp,
 			now:        now,
 		}
-		if err := store.ApplyBrokTo(ctx, target, b); err != nil {
+		if err := applyDecodedBrok(ctx, target, d); err != nil {
 			return err
 		}
 	}
@@ -160,49 +161,114 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 	return nil
 }
 
-func validateBrokPayload(b domain.Brok) error {
+func (s *Store) checkSchedulerSyncEpochLocked(schedulerName string, epoch int64) error {
+	if schedulerName == "" || epoch <= 0 {
+		return nil
+	}
+	var maxEpoch int64
+	if cur, ok := s.brokCursors[schedulerName]; ok && cur.SchedulerEpoch > maxEpoch {
+		maxEpoch = cur.SchedulerEpoch
+	}
+	for name, h := range s.hosts {
+		if h.SchedulerName == schedulerName && s.hostFences[name].epoch > maxEpoch {
+			maxEpoch = s.hostFences[name].epoch
+		}
+	}
+	for k, svc := range s.services {
+		if svc.SchedulerName == schedulerName && s.serviceFences[k].epoch > maxEpoch {
+			maxEpoch = s.serviceFences[k].epoch
+		}
+	}
+	if maxEpoch > epoch {
+		return store.ErrStaleEpoch
+	}
+	return nil
+}
+
+type decodedBrok struct {
+	brok        domain.Brok
+	initialSync domain.InitialSyncPayload
+	contactDT   domain.ContactDowntime
+	host        domain.HostStatus
+	service     domain.ServiceStatus
+	history     domain.StateHistoryEntry
+	perfdata    domain.PerfdataBatchPayload
+	downtime    domain.Downtime
+	ack         domain.Acknowledgement
+	comment     domain.Comment
+	commentID   string
+	notif       store.NotificationLogEntry
+	daemon      domain.DaemonInfo
+	snapshot    domain.ConfigSnapshot
+}
+
+func decodeBrok(b domain.Brok) (decodedBrok, error) {
+	d := decodedBrok{brok: b}
 	switch b.Type {
 	case domain.BrokInitialSync:
-		var p domain.InitialSyncPayload
-		return json.Unmarshal(b.Payload, &p)
+		return d, json.Unmarshal(b.Payload, &d.initialSync)
 	case domain.BrokContactDowntime:
-		var cd domain.ContactDowntime
-		return json.Unmarshal(b.Payload, &cd)
+		return d, json.Unmarshal(b.Payload, &d.contactDT)
 	case domain.BrokHostStatus:
-		var h domain.HostStatus
-		return json.Unmarshal(b.Payload, &h)
+		return d, json.Unmarshal(b.Payload, &d.host)
 	case domain.BrokServiceStatus:
-		var svc domain.ServiceStatus
-		return json.Unmarshal(b.Payload, &svc)
+		return d, json.Unmarshal(b.Payload, &d.service)
 	case domain.BrokStateHistory:
-		var e domain.StateHistoryEntry
-		return json.Unmarshal(b.Payload, &e)
+		return d, json.Unmarshal(b.Payload, &d.history)
 	case domain.BrokPerfdata:
-		var p domain.PerfdataBatchPayload
-		return json.Unmarshal(b.Payload, &p)
+		return d, json.Unmarshal(b.Payload, &d.perfdata)
 	case domain.BrokDowntime:
-		var d domain.Downtime
-		return json.Unmarshal(b.Payload, &d)
+		return d, json.Unmarshal(b.Payload, &d.downtime)
 	case domain.BrokAcknowledgement:
-		var a domain.Acknowledgement
-		return json.Unmarshal(b.Payload, &a)
+		return d, json.Unmarshal(b.Payload, &d.ack)
 	case domain.BrokComment:
-		var c domain.Comment
-		return json.Unmarshal(b.Payload, &c)
+		return d, json.Unmarshal(b.Payload, &d.comment)
 	case domain.BrokCommentDelete:
 		var p struct {
 			ID string `json:"id"`
 		}
-		return json.Unmarshal(b.Payload, &p)
+		err := json.Unmarshal(b.Payload, &p)
+		d.commentID = p.ID
+		return d, err
 	case domain.BrokNotification:
-		var n store.NotificationLogEntry
-		return json.Unmarshal(b.Payload, &n)
+		return d, json.Unmarshal(b.Payload, &d.notif)
 	case domain.BrokDaemonStatus:
-		var d domain.DaemonInfo
-		return json.Unmarshal(b.Payload, &d)
+		return d, json.Unmarshal(b.Payload, &d.daemon)
 	case domain.BrokConfigSnapshot:
-		var snap domain.ConfigSnapshot
-		return json.Unmarshal(b.Payload, &snap)
+		return d, json.Unmarshal(b.Payload, &d.snapshot)
+	default:
+		return d, nil
+	}
+}
+
+func applyDecodedBrok(ctx context.Context, target *lockedBrokTarget, d decodedBrok) error {
+	switch d.brok.Type {
+	case domain.BrokInitialSync:
+		return target.ApplyInitialSync(ctx, d.initialSync)
+	case domain.BrokContactDowntime:
+		return target.UpsertContactDowntime(ctx, d.contactDT)
+	case domain.BrokHostStatus:
+		return target.UpsertHostStatus(ctx, d.host)
+	case domain.BrokServiceStatus:
+		return target.UpsertServiceStatus(ctx, d.service)
+	case domain.BrokStateHistory:
+		return target.AppendStateHistory(ctx, d.history)
+	case domain.BrokPerfdata:
+		return target.InsertPerfdata(ctx, d.perfdata.Points)
+	case domain.BrokDowntime:
+		return target.UpsertDowntime(ctx, d.downtime)
+	case domain.BrokAcknowledgement:
+		return target.UpsertAcknowledgement(ctx, d.ack)
+	case domain.BrokComment:
+		return target.UpsertComment(ctx, d.comment)
+	case domain.BrokCommentDelete:
+		return target.DeleteComment(ctx, d.commentID)
+	case domain.BrokNotification:
+		return target.AppendNotification(ctx, d.notif)
+	case domain.BrokDaemonStatus:
+		return target.UpsertDaemon(ctx, d.daemon)
+	case domain.BrokConfigSnapshot:
+		return target.SaveConfigSnapshot(ctx, d.snapshot)
 	default:
 		return nil
 	}
@@ -254,11 +320,10 @@ func (t *lockedBrokTarget) AppendStateHistory(_ context.Context, entry domain.St
 
 func (t *lockedBrokTarget) InsertPerfdata(_ context.Context, points []domain.PerfdataPoint) error {
 	fallback := t.brokTime
-	if fallback.IsZero() {
+	if fallback.IsZero() && (t.brokSource == "" || t.brokSeq <= 0) {
 		fallback = t.now
 	}
-	t.s.insertPerfdataLocked(points, t.brokSource, t.epoch, t.brokSeq, fallback)
-	return nil
+	return t.s.insertPerfdataLocked(points, t.brokSource, t.epoch, t.brokSeq, fallback)
 }
 
 func (t *lockedBrokTarget) UpsertDowntime(_ context.Context, d domain.Downtime) error {

@@ -424,3 +424,60 @@ define command {
 		t.Fatal("expected LoadDir to reject symlink escaping root directory")
 	}
 }
+
+func TestRegistry_SubdirsPackCollisionsAndInstallCollisions(t *testing.T) {
+	// 1. Subdirectories (nested pack category + nested .cfg subdir inside pack).
+	subRoot := t.TempDir()
+	nestedPack := filepath.Join(subRoot, "category", "nested-app")
+	nestedCfgDir := filepath.Join(nestedPack, "services")
+	if err := os.MkdirAll(nestedCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedPack, "pack.json"), []byte(`{"name":"nested-app","version":"1.0","description":"nested","category":"app"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedCfgDir, "web.cfg"), []byte(`
+define command {
+	command_name pack_nested_cmd
+	command_line builtin://check_dummy 0 OK
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry()
+	if err := reg.LoadDir(subRoot); err != nil {
+		t.Fatalf("LoadDir with nested subdirectories failed: %v", err)
+	}
+	_, rendered, ok := reg.RenderPackFile("nested-app")
+	if !ok || !strings.Contains(rendered, "pack_nested_cmd") {
+		t.Fatalf("expected nested .cfg rendered, ok=%v content=%q", ok, rendered)
+	}
+
+	// 2. Pack name collision in LoadDir must fail.
+	if err := reg.LoadDir(subRoot); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate pack name in LoadDir, got %v", err)
+	}
+
+	// 3. Object/command collision in Install against an existing file in destDir must fail.
+	destDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(destDir, "existing.cfg"), []byte(`
+define command {
+	command_name pack_nested_cmd
+	command_line builtin://check_dummy 0 OK
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Install("nested-app", destDir); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict on Install command collision, got %v", err)
+	}
+
+	// 4. Re-installing into a clean directory (idempotent overwrite of pack-<name>.cfg) succeeds.
+	cleanDest := t.TempDir()
+	if _, err := reg.Install("nested-app", cleanDest); err != nil {
+		t.Fatalf("first Install failed: %v", err)
+	}
+	if _, err := reg.Install("nested-app", cleanDest); err != nil {
+		t.Fatalf("idempotent re-Install failed: %v", err)
+	}
+}

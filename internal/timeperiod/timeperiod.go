@@ -51,6 +51,7 @@ func ParseRanges(raw string) ([]domain.TimeRange, error) {
 	}
 	parts := strings.Split(raw, ",")
 	ranges := make([]domain.TimeRange, 0, len(parts))
+	sawEmpty := false
 	for _, p := range parts {
 		p = strings.TrimSpace(p)
 		if p == "" {
@@ -68,12 +69,17 @@ func ParseRanges(raw string) ([]domain.TimeRange, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid range end %q: %w", p, err)
 		}
+		// Nagios uses 00:00-00:00 to denote an explicitly disabled/empty range.
+		if start == 0 && end == 0 {
+			sawEmpty = true
+			continue
+		}
 		if end <= start {
 			return nil, fmt.Errorf("invalid time range %q: end must be after start", p)
 		}
 		ranges = append(ranges, domain.TimeRange{StartMin: start, EndMin: end})
 	}
-	if len(ranges) == 0 {
+	if len(ranges) == 0 && !sawEmpty {
 		return nil, fmt.Errorf("no valid time ranges in %q", raw)
 	}
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i].StartMin < ranges[j].StartMin })
@@ -104,10 +110,14 @@ func parseClockMin(s string, allow24 bool) (int, error) {
 }
 
 // ParseException parses a Nagios/Shinken date exception line:
-//   - YYYY-MM-DD HH:MM-HH:MM
-//   - january 1 00:00-24:00
-//   - monday 1 september 00:00-24:00
-//   - monday -1 may 00:00-24:00
+//   - YYYY-MM-DD [/ N] HH:MM-HH:MM
+//   - YYYY-MM-DD - YYYY-MM-DD [/ N] HH:MM-HH:MM
+//   - <month> <day|-day> [/ N] HH:MM-HH:MM
+//   - <month> <day|-day> - <month> <day|-day> [/ N] HH:MM-HH:MM
+//   - day <n|-n> [/ N] HH:MM-HH:MM
+//   - day <n|-n> - day <n|-n> [/ N] HH:MM-HH:MM
+//   - <weekday> <nth|-nth> <month> HH:MM-HH:MM
+//   - <weekday> <nth|-nth> HH:MM-HH:MM
 func ParseException(key, value string) (domain.DateException, error) {
 	key = strings.TrimSpace(key)
 	ranges, err := ParseRanges(value)
@@ -116,36 +126,175 @@ func ParseException(key, value string) (domain.DateException, error) {
 	}
 	raw := key + " " + strings.TrimSpace(value)
 
-	if len(key) == 10 && key[4] == '-' && key[7] == '-' {
-		dt, err := time.Parse("2006-01-02", key)
+	datePart := key
+	skipInterval := 0
+	if slashIdx := strings.LastIndexByte(key, '/'); slashIdx >= 0 {
+		left := strings.TrimSpace(key[:slashIdx])
+		skipStr := strings.TrimSpace(key[slashIdx+1:])
+		if strings.ContainsRune(left, '/') {
+			return domain.DateException{}, fmt.Errorf("invalid skip interval syntax in %q", key)
+		}
+		n, err := strconv.Atoi(skipStr)
+		if err != nil || n < 1 {
+			return domain.DateException{}, fmt.Errorf("invalid skip interval %q in %q (must be integer >= 1)", skipStr, key)
+		}
+		datePart = left
+		skipInterval = n
+	}
+
+	fields := strings.Fields(strings.ToLower(datePart))
+	if len(fields) == 0 {
+		return domain.DateException{}, fmt.Errorf("unsupported timeperiod directive %q", key)
+	}
+
+	// Check for range separator token "-" (distinct from YYYY-MM-DD and negative ordinals like -1).
+	dashIdx := -1
+	for i, f := range fields {
+		if f == "-" {
+			if dashIdx >= 0 {
+				return domain.DateException{}, fmt.Errorf("multiple range separators in %q", key)
+			}
+			dashIdx = i
+		}
+	}
+
+	if dashIdx >= 0 {
+		if dashIdx == 0 || dashIdx == len(fields)-1 {
+			return domain.DateException{}, fmt.Errorf("invalid date range %q", key)
+		}
+		startToks := fields[:dashIdx]
+		endToks := fields[dashIdx+1:]
+
+		if len(startToks) == 1 && len(endToks) == 1 && looksLikeExactDate(startToks[0]) && looksLikeExactDate(endToks[0]) {
+			start, err := time.Parse("2006-01-02", startToks[0])
+			if err != nil {
+				return domain.DateException{}, fmt.Errorf("invalid exact start date %q: %w", startToks[0], err)
+			}
+			end, err := time.Parse("2006-01-02", endToks[0])
+			if err != nil {
+				return domain.DateException{}, fmt.Errorf("invalid exact end date %q: %w", endToks[0], err)
+			}
+			if end.Before(start) {
+				return domain.DateException{}, fmt.Errorf("invalid date range %q: end date before start date", key)
+			}
+			return domain.DateException{
+				Kind:         domain.DateExceptionDateRange,
+				Year:         start.Year(),
+				Month:        start.Month(),
+				Day:          start.Day(),
+				EndYear:      end.Year(),
+				EndMonth:     end.Month(),
+				EndDay:       end.Day(),
+				SkipInterval: skipInterval,
+				Ranges:       ranges,
+				Raw:          raw,
+			}, nil
+		}
+
+		if len(startToks) == 2 && len(endToks) == 2 {
+			if startToks[0] == "day" && endToks[0] == "day" {
+				sDay, err := parseGenericDay(startToks[1])
+				if err != nil {
+					return domain.DateException{}, fmt.Errorf("invalid start day in %q: %w", key, err)
+				}
+				eDay, err := parseGenericDay(endToks[1])
+				if err != nil {
+					return domain.DateException{}, fmt.Errorf("invalid end day in %q: %w", key, err)
+				}
+				return domain.DateException{
+					Kind:         domain.DateExceptionDayRange,
+					Day:          sDay,
+					EndDay:       eDay,
+					SkipInterval: skipInterval,
+					Ranges:       ranges,
+					Raw:          raw,
+				}, nil
+			}
+			sMon, okS := monthMap[startToks[0]]
+			eMon, okE := monthMap[endToks[0]]
+			if okS && okE {
+				sDay, err := parseMonthDay(sMon, startToks[1])
+				if err != nil {
+					return domain.DateException{}, fmt.Errorf("invalid start month day in %q: %w", key, err)
+				}
+				eDay, err := parseMonthDay(eMon, endToks[1])
+				if err != nil {
+					return domain.DateException{}, fmt.Errorf("invalid end month day in %q: %w", key, err)
+				}
+				return domain.DateException{
+					Kind:         domain.DateExceptionMonthDayRange,
+					Month:        sMon,
+					Day:          sDay,
+					EndMonth:     eMon,
+					EndDay:       eDay,
+					SkipInterval: skipInterval,
+					Ranges:       ranges,
+					Raw:          raw,
+				}, nil
+			}
+		}
+
+		return domain.DateException{}, fmt.Errorf("unsupported timeperiod directive %q", key)
+	}
+
+	if len(fields) == 1 && looksLikeExactDate(fields[0]) {
+		dt, err := time.Parse("2006-01-02", fields[0])
 		if err != nil {
-			return domain.DateException{}, fmt.Errorf("invalid exact date %q: %w", key, err)
+			return domain.DateException{}, fmt.Errorf("invalid exact date %q: %w", fields[0], err)
 		}
 		return domain.DateException{
-			Kind:   "exact_date",
-			Year:   dt.Year(),
-			Month:  dt.Month(),
-			Day:    dt.Day(),
-			Ranges: ranges,
-			Raw:    raw,
+			Kind:         domain.DateExceptionExactDate,
+			Year:         dt.Year(),
+			Month:        dt.Month(),
+			Day:          dt.Day(),
+			SkipInterval: skipInterval,
+			Ranges:       ranges,
+			Raw:          raw,
 		}, nil
 	}
 
-	fields := strings.Fields(strings.ToLower(key))
 	if len(fields) == 2 {
-		mon, ok := monthMap[fields[0]]
-		if ok {
-			day, err := strconv.Atoi(fields[1])
-			if err != nil || day < 1 || day > 31 {
+		if fields[0] == "day" {
+			day, err := parseGenericDay(fields[1])
+			if err != nil {
+				return domain.DateException{}, fmt.Errorf("invalid day of month in %q: %w", key, err)
+			}
+			return domain.DateException{
+				Kind:         domain.DateExceptionDayOfMonth,
+				Day:          day,
+				SkipInterval: skipInterval,
+				Ranges:       ranges,
+				Raw:          raw,
+			}, nil
+		}
+		if mon, ok := monthMap[fields[0]]; ok {
+			day, err := parseMonthDay(mon, fields[1])
+			if err != nil {
 				return domain.DateException{}, fmt.Errorf("invalid month day in %q", key)
 			}
 			return domain.DateException{
-				Kind:   "month_day",
-				Month:  mon,
-				Day:    day,
-				Ranges: ranges,
-				Raw:    raw,
+				Kind:         domain.DateExceptionMonthDay,
+				Month:        mon,
+				Day:          day,
+				SkipInterval: skipInterval,
+				Ranges:       ranges,
+				Raw:          raw,
 			}, nil
+		}
+		if wd, okW := weekdayMap[fields[0]]; okW {
+			nth, errN := strconv.Atoi(fields[1])
+			if errN == nil && nth != 0 && nth >= -5 && nth <= 5 {
+				if skipInterval > 0 {
+					return domain.DateException{}, fmt.Errorf("skip interval not supported for nth-weekday directive %q", key)
+				}
+				return domain.DateException{
+					Kind:    domain.DateExceptionNthWeekdayAnyMonth,
+					Weekday: wd,
+					Nth:     nth,
+					Ranges:  ranges,
+					Raw:     raw,
+				}, nil
+			}
 		}
 	}
 
@@ -154,8 +303,11 @@ func ParseException(key, value string) (domain.DateException, error) {
 		nth, errN := strconv.Atoi(fields[1])
 		mon, okM := monthMap[fields[2]]
 		if okW && errN == nil && nth != 0 && nth >= -5 && nth <= 5 && okM {
+			if skipInterval > 0 {
+				return domain.DateException{}, fmt.Errorf("skip interval not supported for nth-weekday directive %q", key)
+			}
 			return domain.DateException{
-				Kind:    "nth_weekday",
+				Kind:    domain.DateExceptionNthWeekday,
 				Weekday: wd,
 				Nth:     nth,
 				Month:   mon,
@@ -166,6 +318,30 @@ func ParseException(key, value string) (domain.DateException, error) {
 	}
 
 	return domain.DateException{}, fmt.Errorf("unsupported timeperiod directive %q", key)
+}
+
+func looksLikeExactDate(s string) bool {
+	return len(s) == 10 && s[4] == '-' && s[7] == '-'
+}
+
+func parseMonthDay(mon time.Month, tok string) (int, error) {
+	day, err := strconv.Atoi(tok)
+	if err != nil || day == 0 {
+		return 0, fmt.Errorf("invalid day %q", tok)
+	}
+	maxD := maxDaysInMonth(mon)
+	if day < -maxD || day > maxD {
+		return 0, fmt.Errorf("day %d out of range for %s", day, mon)
+	}
+	return day, nil
+}
+
+func parseGenericDay(tok string) (int, error) {
+	day, err := strconv.Atoi(tok)
+	if err != nil || day == 0 || day < -31 || day > 31 {
+		return 0, fmt.Errorf("invalid day %q", tok)
+	}
+	return day, nil
 }
 
 // Evaluator evaluates compiled timeperiods with exclusion cycle protection.
@@ -216,11 +392,22 @@ func (e *Evaluator) isActive(periodName string, t time.Time, visited []string) b
 	return inRanges(minOfDay, ranges)
 }
 
+var exceptionSpecificity = [8]domain.DateExceptionKind{
+	domain.DateExceptionExactDate,
+	domain.DateExceptionDateRange,
+	domain.DateExceptionMonthDay,
+	domain.DateExceptionMonthDayRange,
+	domain.DateExceptionNthWeekday,
+	domain.DateExceptionNthWeekdayAnyMonth,
+	domain.DateExceptionDayOfMonth,
+	domain.DateExceptionDayRange,
+}
+
 func dayRangesFor(tp domain.TimePeriod, t time.Time) []domain.TimeRange {
 	if len(tp.Exceptions) > 0 {
-		// Date exceptions override weekday definitions when matching the calendar date
-		// (most specific kind first: exact_date > month_day > nth_weekday).
-		for _, kind := range [3]string{"exact_date", "month_day", "nth_weekday"} {
+		// Date exceptions override weekday definitions when matching the calendar date.
+		// Nagios specificity: exact date/range > month-day/range > nth-weekday > generic day.
+		for _, kind := range exceptionSpecificity {
 			var matched []domain.TimeRange
 			found := false
 			for _, exc := range tp.Exceptions {
@@ -281,7 +468,12 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 		}
 
 		if bestStart > minOfDay {
-			cur = cur.Add(time.Duration(bestStart-minOfDay) * time.Minute)
+			// Construct wall-clock target time directly to preserve DST semantics.
+			cand := time.Date(cur.Year(), cur.Month(), cur.Day(), bestStart/60, bestStart%60, 0, 0, cur.Location())
+			if !cand.After(cur) {
+				cand = cur.Add(time.Minute)
+			}
+			cur = cand
 			if !cur.Before(limit) {
 				break
 			}
@@ -291,10 +483,116 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 			return cur, true
 		}
 
-		// cur is within a range of tp but blocked by an excluded period; step forward.
-		cur = cur.Add(time.Minute)
+		// cur is within a range of tp but blocked by an excluded period; jump past the exclusion directly.
+		var stackBuf [8]string
+		next := e.nextAfterExclusion(tp, cur, stackBuf[:0])
+		if !next.After(cur) {
+			next = cur.Add(time.Minute)
+		}
+		cur = next
 	}
 	return time.Time{}, false
+}
+
+// nextAfterExclusion computes the earliest time > cur when an active exclusion
+// blocking tp could end, avoiding 1-minute stepping over long excluded intervals.
+func (e *Evaluator) nextAfterExclusion(tp domain.TimePeriod, cur time.Time, visited []string) time.Time {
+	visited = append(visited, tp.Name)
+	var jump time.Time
+	for _, exName := range tp.Exclude {
+		exTP, ok := e.periods[exName]
+		if !ok {
+			continue
+		}
+		if !e.isActive(exName, cur, visited) {
+			continue
+		}
+		end := e.activeBlockEnd(exTP, cur, visited)
+		if end.After(cur) && (jump.IsZero() || end.After(jump)) {
+			jump = end
+		}
+	}
+	if jump.IsZero() {
+		return cur.Add(time.Minute)
+	}
+	return jump
+}
+
+// activeBlockEnd returns the earliest time > cur where tp (known active at cur)
+// might become inactive due to its own range ending or a sub-exclusion starting.
+func (e *Evaluator) activeBlockEnd(tp domain.TimePeriod, cur time.Time, visited []string) time.Time {
+	minOfDay := cur.Hour()*60 + cur.Minute()
+	ranges := dayRangesFor(tp, cur)
+	endMin := -1
+	for _, r := range ranges {
+		if minOfDay >= r.StartMin && minOfDay < r.EndMin {
+			if r.EndMin > endMin {
+				endMin = r.EndMin
+			}
+		}
+	}
+	if endMin < 0 {
+		return cur.Add(time.Minute)
+	}
+	var end time.Time
+	if endMin >= 24*60 {
+		end = time.Date(cur.Year(), cur.Month(), cur.Day()+1, 0, 0, 0, 0, cur.Location())
+	} else {
+		end = time.Date(cur.Year(), cur.Month(), cur.Day(), endMin/60, endMin%60, 0, 0, cur.Location())
+	}
+	if !end.After(cur) {
+		end = cur.Add(time.Minute)
+	}
+
+	// Clamp to the earliest time any sub-exclusion could become active today:
+	// either the next start of an out-of-range sub-exclusion, or (for an
+	// in-range sub-exclusion currently suppressed by deeper exclusions) the
+	// earliest time its own active blocker ends.
+	visited = append(visited, tp.Name)
+	for _, subName := range tp.Exclude {
+		seen := false
+		for _, v := range visited {
+			if v == subName {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			continue
+		}
+		subTP, ok := e.periods[subName]
+		if !ok {
+			continue
+		}
+		subRanges := dayRangesFor(subTP, cur)
+		if inRanges(minOfDay, subRanges) {
+			cand := e.nextAfterExclusion(subTP, cur, visited)
+			if cand.After(cur) && cand.Before(end) {
+				end = cand
+			}
+			continue
+		}
+		for _, r := range subRanges {
+			if r.StartMin > minOfDay {
+				cand := time.Date(cur.Year(), cur.Month(), cur.Day(), r.StartMin/60, r.StartMin%60, 0, 0, cur.Location())
+				if cand.After(cur) && cand.Before(end) {
+					end = cand
+				}
+			}
+		}
+	}
+	return end
+}
+
+func maxDaysInMonth(m time.Month) int {
+	switch m {
+	case time.February:
+		return 29
+	case time.April, time.June, time.September, time.November:
+		return 30
+	default:
+		return 31
+	}
 }
 
 func inRanges(minOfDay int, ranges []domain.TimeRange) bool {
@@ -308,18 +606,177 @@ func inRanges(minOfDay int, ranges []domain.TimeRange) bool {
 
 func matchesException(exc domain.DateException, t time.Time) bool {
 	switch exc.Kind {
-	case "exact_date":
+	case domain.DateExceptionExactDate:
+		if exc.SkipInterval > 0 {
+			start := dateUTC(exc.Year, exc.Month, exc.Day)
+			cur := dateUTC(t.Year(), t.Month(), t.Day())
+			delta := daysBetweenUTC(start, cur)
+			return delta >= 0 && delta%exc.SkipInterval == 0
+		}
 		return t.Year() == exc.Year && t.Month() == exc.Month && t.Day() == exc.Day
-	case "month_day":
-		return t.Month() == exc.Month && t.Day() == exc.Day
-	case "nth_weekday":
+
+	case domain.DateExceptionDateRange:
+		start := dateUTC(exc.Year, exc.Month, exc.Day)
+		end := dateUTC(exc.EndYear, exc.EndMonth, exc.EndDay)
+		cur := dateUTC(t.Year(), t.Month(), t.Day())
+		if cur.Before(start) || cur.After(end) {
+			return false
+		}
+		if exc.SkipInterval > 0 {
+			return daysBetweenUTC(start, cur)%exc.SkipInterval == 0
+		}
+		return true
+
+	case domain.DateExceptionMonthDay:
+		if t.Month() != exc.Month {
+			return false
+		}
+		d, ok := resolveMonthDay(t.Year(), exc.Month, exc.Day)
+		if !ok {
+			return false
+		}
+		if exc.SkipInterval > 0 {
+			return t.Day() >= d && (t.Day()-d)%exc.SkipInterval == 0
+		}
+		return t.Day() == d
+
+	case domain.DateExceptionMonthDayRange:
+		cur := dateUTC(t.Year(), t.Month(), t.Day())
+		for _, sy := range [2]int{t.Year(), t.Year() - 1} {
+			sDay, okS := resolveMonthDay(sy, exc.Month, exc.Day)
+			if !okS {
+				continue
+			}
+			ey := sy
+			if exc.EndMonth < exc.Month {
+				ey = sy + 1
+			} else if exc.EndMonth == exc.Month {
+				if eDaySame, okES := resolveMonthDay(sy, exc.EndMonth, exc.EndDay); okES && eDaySame < sDay {
+					ey = sy + 1
+				}
+			}
+			eDay, okE := resolveMonthDay(ey, exc.EndMonth, exc.EndDay)
+			if !okE {
+				continue
+			}
+			start := dateUTC(sy, exc.Month, sDay)
+			end := dateUTC(ey, exc.EndMonth, eDay)
+			if !cur.Before(start) && !cur.After(end) {
+				if exc.SkipInterval > 0 {
+					return daysBetweenUTC(start, cur)%exc.SkipInterval == 0
+				}
+				return true
+			}
+		}
+		return false
+
+	case domain.DateExceptionDayOfMonth:
+		d, ok := resolveMonthDay(t.Year(), t.Month(), exc.Day)
+		if !ok {
+			return false
+		}
+		if exc.SkipInterval > 0 {
+			return t.Day() >= d && (t.Day()-d)%exc.SkipInterval == 0
+		}
+		return t.Day() == d
+
+	case domain.DateExceptionDayRange:
+		lastDay := lastDayOfMonth(t.Year(), t.Month())
+		sDay, okS := resolveMonthDay(t.Year(), t.Month(), exc.Day)
+		eDay, okE := resolveMonthDay(t.Year(), t.Month(), exc.EndDay)
+		if okS && okE {
+			if sDay <= eDay {
+				if t.Day() < sDay || t.Day() > eDay {
+					return false
+				}
+				if exc.SkipInterval > 0 {
+					return (t.Day()-sDay)%exc.SkipInterval == 0
+				}
+				return true
+			}
+			// Month wrap-around (e.g. day 25 - day 5).
+			if t.Day() >= sDay {
+				if exc.SkipInterval > 0 {
+					return (t.Day()-sDay)%exc.SkipInterval == 0
+				}
+				return true
+			}
+			if t.Day() <= eDay {
+				if exc.SkipInterval > 0 {
+					prev := time.Date(t.Year(), t.Month(), 0, 0, 0, 0, 0, time.UTC)
+					prevStart, okPS := resolveMonthDay(prev.Year(), prev.Month(), exc.Day)
+					if !okPS {
+						return false
+					}
+					start := dateUTC(prev.Year(), prev.Month(), prevStart)
+					cur := dateUTC(t.Year(), t.Month(), t.Day())
+					return daysBetweenUTC(start, cur)%exc.SkipInterval == 0
+				}
+				return true
+			}
+			return false
+		}
+		// Fallback for positive ranges whose end exceeds shorter months (e.g. day 1 - day 31 in April).
+		if exc.Day > 0 && exc.EndDay > 0 && exc.Day <= exc.EndDay && exc.Day <= lastDay {
+			clampedEnd := exc.EndDay
+			if clampedEnd > lastDay {
+				clampedEnd = lastDay
+			}
+			if t.Day() < exc.Day || t.Day() > clampedEnd {
+				return false
+			}
+			if exc.SkipInterval > 0 {
+				return (t.Day()-exc.Day)%exc.SkipInterval == 0
+			}
+			return true
+		}
+		return false
+
+	case domain.DateExceptionNthWeekday:
 		if t.Month() != exc.Month || t.Weekday() != exc.Weekday {
 			return false
 		}
 		return matchesNthWeekday(t, exc.Nth)
+
+	case domain.DateExceptionNthWeekdayAnyMonth:
+		if t.Weekday() != exc.Weekday {
+			return false
+		}
+		return matchesNthWeekday(t, exc.Nth)
+
 	default:
 		return false
 	}
+}
+
+func dateUTC(year int, month time.Month, day int) time.Time {
+	return time.Date(year, month, day, 0, 0, 0, 0, time.UTC)
+}
+
+func daysBetweenUTC(start, end time.Time) int {
+	return int(end.Sub(start) / (24 * time.Hour))
+}
+
+func lastDayOfMonth(year int, month time.Month) int {
+	return time.Date(year, month+1, 0, 0, 0, 0, 0, time.UTC).Day()
+}
+
+func resolveMonthDay(year int, month time.Month, day int) (int, bool) {
+	last := lastDayOfMonth(year, month)
+	if day > 0 {
+		if day > last {
+			return 0, false
+		}
+		return day, true
+	}
+	if day < 0 {
+		resolved := last + 1 + day
+		if resolved < 1 {
+			return 0, false
+		}
+		return resolved, true
+	}
+	return 0, false
 }
 
 func matchesNthWeekday(t time.Time, nth int) bool {

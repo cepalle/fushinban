@@ -81,20 +81,20 @@ func (h *HostStatus) Clone() *HostStatus {
 		return nil
 	}
 	cp := *h
-	cp.HostGroups = cloneStrings(h.HostGroups)
-	cp.Parents = cloneStrings(h.Parents)
-	cp.Perfdata = clonePerfdata(h.Perfdata)
-	cp.StateHistory = cloneInts(h.StateHistory)
-	cp.SourceProblems = cloneStrings(h.SourceProblems)
-	cp.Impacts = cloneStrings(h.Impacts)
-	cp.ActiveModulations = cloneStrings(h.ActiveModulations)
-	cp.CustomVars = cloneMap(h.CustomVars)
-	cp.LastCheck = cloneTime(h.LastCheck)
-	cp.NextCheck = cloneTime(h.NextCheck)
-	cp.LastStateChange = cloneTime(h.LastStateChange)
-	cp.LastHardStateChange = cloneTime(h.LastHardStateChange)
-	cp.LastNotification = cloneTime(h.LastNotification)
-	cp.ProblemStartedAt = cloneTime(h.ProblemStartedAt)
+	cp.HostGroups = CloneStrings(h.HostGroups)
+	cp.Parents = CloneStrings(h.Parents)
+	cp.Perfdata = ClonePerfMetrics(h.Perfdata)
+	cp.StateHistory = CloneInts(h.StateHistory)
+	cp.SourceProblems = CloneStrings(h.SourceProblems)
+	cp.Impacts = CloneStrings(h.Impacts)
+	cp.ActiveModulations = CloneStrings(h.ActiveModulations)
+	cp.CustomVars = CloneStringMap(h.CustomVars)
+	cp.LastCheck = CloneTimePtr(h.LastCheck)
+	cp.NextCheck = CloneTimePtr(h.NextCheck)
+	cp.LastStateChange = CloneTimePtr(h.LastStateChange)
+	cp.LastHardStateChange = CloneTimePtr(h.LastHardStateChange)
+	cp.LastNotification = CloneTimePtr(h.LastNotification)
+	cp.ProblemStartedAt = CloneTimePtr(h.ProblemStartedAt)
 	return &cp
 }
 
@@ -164,19 +164,19 @@ func (s *ServiceStatus) Clone() *ServiceStatus {
 		return nil
 	}
 	cp := *s
-	cp.ServiceGroups = cloneStrings(s.ServiceGroups)
-	cp.Perfdata = clonePerfdata(s.Perfdata)
-	cp.StateHistory = cloneInts(s.StateHistory)
-	cp.SourceProblems = cloneStrings(s.SourceProblems)
-	cp.Impacts = cloneStrings(s.Impacts)
-	cp.ActiveModulations = cloneStrings(s.ActiveModulations)
-	cp.CustomVars = cloneMap(s.CustomVars)
-	cp.LastCheck = cloneTime(s.LastCheck)
-	cp.NextCheck = cloneTime(s.NextCheck)
-	cp.LastStateChange = cloneTime(s.LastStateChange)
-	cp.LastHardStateChange = cloneTime(s.LastHardStateChange)
-	cp.LastNotification = cloneTime(s.LastNotification)
-	cp.ProblemStartedAt = cloneTime(s.ProblemStartedAt)
+	cp.ServiceGroups = CloneStrings(s.ServiceGroups)
+	cp.Perfdata = ClonePerfMetrics(s.Perfdata)
+	cp.StateHistory = CloneInts(s.StateHistory)
+	cp.SourceProblems = CloneStrings(s.SourceProblems)
+	cp.Impacts = CloneStrings(s.Impacts)
+	cp.ActiveModulations = CloneStrings(s.ActiveModulations)
+	cp.CustomVars = CloneStringMap(s.CustomVars)
+	cp.LastCheck = CloneTimePtr(s.LastCheck)
+	cp.NextCheck = CloneTimePtr(s.NextCheck)
+	cp.LastStateChange = CloneTimePtr(s.LastStateChange)
+	cp.LastHardStateChange = CloneTimePtr(s.LastHardStateChange)
+	cp.LastNotification = CloneTimePtr(s.LastNotification)
+	cp.ProblemStartedAt = CloneTimePtr(s.ProblemStartedAt)
 	return &cp
 }
 
@@ -379,41 +379,61 @@ type AuditEntry struct {
 type ExternalCommandKind string
 
 const (
-	CmdForceCheck              ExternalCommandKind = "FORCE_CHECK"
-	CmdAcknowledge             ExternalCommandKind = "ACKNOWLEDGE"
-	CmdRemoveAck               ExternalCommandKind = "REMOVE_ACK"
-	CmdScheduleDowntime        ExternalCommandKind = "SCHEDULE_DOWNTIME"
-	CmdCancelDowntime          ExternalCommandKind = "CANCEL_DOWNTIME"
-	CmdAddComment              ExternalCommandKind = "ADD_COMMENT"
-	CmdDeleteComment           ExternalCommandKind = "DELETE_COMMENT"
-	CmdEnableChecks            ExternalCommandKind = "ENABLE_CHECKS"
-	CmdDisableChecks           ExternalCommandKind = "DISABLE_CHECKS"
-	CmdEnableNotifications     ExternalCommandKind = "ENABLE_NOTIFICATIONS"
-	CmdDisableNotifications    ExternalCommandKind = "DISABLE_NOTIFICATIONS"
-	CmdPassiveCheckResult      ExternalCommandKind = "PASSIVE_CHECK_RESULT"
-	CmdScheduleContactDowntime ExternalCommandKind = "SCHEDULE_CONTACT_DOWNTIME"
-	CmdCancelContactDowntime   ExternalCommandKind = "CANCEL_CONTACT_DOWNTIME"
+	CmdForceCheck                ExternalCommandKind = "FORCE_CHECK"
+	CmdAcknowledge               ExternalCommandKind = "ACKNOWLEDGE"
+	CmdRemoveAck                 ExternalCommandKind = "REMOVE_ACK"
+	CmdScheduleDowntime          ExternalCommandKind = "SCHEDULE_DOWNTIME"
+	CmdCancelDowntime            ExternalCommandKind = "CANCEL_DOWNTIME"
+	CmdAddComment                ExternalCommandKind = "ADD_COMMENT"
+	CmdDeleteComment             ExternalCommandKind = "DELETE_COMMENT"
+	CmdEnableChecks              ExternalCommandKind = "ENABLE_CHECKS"
+	CmdDisableChecks             ExternalCommandKind = "DISABLE_CHECKS"
+	CmdEnableNotifications       ExternalCommandKind = "ENABLE_NOTIFICATIONS"
+	CmdDisableNotifications      ExternalCommandKind = "DISABLE_NOTIFICATIONS"
+	CmdPassiveCheckResult        ExternalCommandKind = "PASSIVE_CHECK_RESULT"
+	CmdScheduleContactDowntime   ExternalCommandKind = "SCHEDULE_CONTACT_DOWNTIME"
+	CmdCancelContactDowntime     ExternalCommandKind = "CANCEL_CONTACT_DOWNTIME"
+	CmdScheduleCheck             ExternalCommandKind = "SCHEDULE_CHECK"
+	CmdScheduleHostSvcChecks     ExternalCommandKind = "SCHEDULE_HOST_SVC_CHECKS"
+	CmdScheduleHostSvcDowntime   ExternalCommandKind = "SCHEDULE_HOST_SVC_DOWNTIME"
+	CmdScheduleHostgroupDowntime ExternalCommandKind = "SCHEDULE_HOSTGROUP_DOWNTIME"
+	CmdEnablePassiveChecks       ExternalCommandKind = "ENABLE_PASSIVE_CHECKS"
+	CmdDisablePassiveChecks      ExternalCommandKind = "DISABLE_PASSIVE_CHECKS"
+	CmdEnableEventHandler        ExternalCommandKind = "ENABLE_EVENT_HANDLER"
+	CmdDisableEventHandler       ExternalCommandKind = "DISABLE_EVENT_HANDLER"
+	CmdEnableFlapDetection       ExternalCommandKind = "ENABLE_FLAP_DETECTION"
+	CmdDisableFlapDetection      ExternalCommandKind = "DISABLE_FLAP_DETECTION"
+	CmdSendCustomNotification    ExternalCommandKind = "SEND_CUSTOM_NOTIFICATION"
+	CmdDeleteAllComments         ExternalCommandKind = "DELETE_ALL_COMMENTS"
+	CmdChangeCheckInterval       ExternalCommandKind = "CHANGE_CHECK_INTERVAL"
 )
 
 // ExternalCommand carries an operator or receiver command to a Scheduler.
 type ExternalCommand struct {
-	Kind        ExternalCommandKind `json:"kind"`
-	ObjectType  ObjectType          `json:"object_type"`
-	HostName    string              `json:"host_name"`
-	ServiceDesc string              `json:"service_desc,omitempty"`
-	ContactName string              `json:"contact_name,omitempty"`
-	Author      string              `json:"author"`
-	Comment     string              `json:"comment,omitempty"`
-	Sticky      bool                `json:"sticky,omitempty"`
-	Persistent  bool                `json:"persistent,omitempty"`
-	Notify      bool                `json:"notify,omitempty"`
-	StartTime   *time.Time          `json:"start_time,omitempty"`
-	EndTime     *time.Time          `json:"end_time,omitempty"`
-	TargetID    string              `json:"target_id,omitempty"`
-	ExitCode    int                 `json:"exit_code,omitempty"`
-	Output      string              `json:"output,omitempty"`
-	PerfdataRaw string              `json:"perfdata_raw,omitempty"`
-	Timestamp   time.Time           `json:"timestamp"`
+	Kind            ExternalCommandKind `json:"kind"`
+	ObjectType      ObjectType          `json:"object_type"`
+	HostName        string              `json:"host_name"`
+	ServiceDesc     string              `json:"service_desc,omitempty"`
+	HostGroup       string              `json:"host_group,omitempty"`
+	ContactName     string              `json:"contact_name,omitempty"`
+	Author          string              `json:"author"`
+	Comment         string              `json:"comment,omitempty"`
+	Sticky          bool                `json:"sticky,omitempty"`
+	Persistent      bool                `json:"persistent,omitempty"`
+	Notify          bool                `json:"notify,omitempty"`
+	Forced          bool                `json:"forced,omitempty"`
+	Broadcast       bool                `json:"broadcast,omitempty"`
+	IncludeServices bool                `json:"include_services,omitempty"`
+	IntervalSec     float64             `json:"interval_sec,omitempty"`
+	ExpiresAt       *time.Time          `json:"expires_at,omitempty"`
+	StartTime       *time.Time          `json:"start_time,omitempty"`
+	EndTime         *time.Time          `json:"end_time,omitempty"`
+	TargetID        string              `json:"target_id,omitempty"`
+	ExitCode        int                 `json:"exit_code,omitempty"`
+	Output          string              `json:"output,omitempty"`
+	LongOutput      string              `json:"long_output,omitempty"`
+	PerfdataRaw     string              `json:"perfdata_raw,omitempty"`
+	Timestamp       time.Time           `json:"timestamp"`
 }
 
 // BrokType classifies events emitted by Schedulers/Arbiter toward Brokers.
@@ -474,63 +494,10 @@ type ConfigSnapshot struct {
 	RawSummary   json.RawMessage `json:"raw_summary,omitempty"`
 }
 
-func cloneStrings(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]string, len(in))
-	copy(out, in)
-	return out
-}
-
-func cloneInts(in []int) []int {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]int, len(in))
-	copy(out, in)
-	return out
-}
-
-func clonePerfdata(in []PerfMetric) []PerfMetric {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]PerfMetric, len(in))
-	for i, m := range in {
-		cp := m
-		cp.Warn = cloneFloat(m.Warn)
-		cp.Crit = cloneFloat(m.Crit)
-		cp.Min = cloneFloat(m.Min)
-		cp.Max = cloneFloat(m.Max)
-		out[i] = cp
-	}
-	return out
-}
-
 func cloneFloat(v *float64) *float64 {
 	if v == nil {
 		return nil
 	}
 	c := *v
 	return &c
-}
-
-func cloneTime(t *time.Time) *time.Time {
-	if t == nil {
-		return nil
-	}
-	c := *t
-	return &c
-}
-
-func cloneMap(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
 }

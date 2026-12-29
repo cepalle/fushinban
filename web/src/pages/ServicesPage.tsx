@@ -2,7 +2,7 @@
 
 import type React from 'react';
 import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Search } from 'lucide-react';
 import { api } from '../api/client';
@@ -11,10 +11,12 @@ import { serviceStateName, type ServiceStatus } from '../api/types';
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
+import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useVirtualList } from '../hooks/useVirtualList';
 
 const DEFAULT_PAGE_SIZE = 100;
+const getServiceKey = (s: ServiceStatus) => `${s.host_name}/${s.description}`;
 
 export const ServicesPage: React.FC = () => {
   const [q, setQ] = useState('');
@@ -22,111 +24,64 @@ export const ServicesPage: React.FC = () => {
   const [bpOnly, setBpOnly] = useState(false);
   const debouncedQ = useDebouncedValue(q, 250);
 
-  const [cursorStack, setCursorStack] = useState<string[]>(['']);
-  const [pageIndex, setPageIndex] = useState(0);
-  const [appendedItems, setAppendedItems] = useState<ServiceStatus[]>([]);
-  const [appendedNextCursor, setAppendedNextCursor] = useState<string | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [loadMoreError, setLoadMoreError] = useState('');
-
-  const resetPaging = () => {
-    setCursorStack((prev) => (prev.length === 1 && prev[0] === '' ? prev : ['']));
-    setPageIndex((p) => (p === 0 ? p : 0));
-    setAppendedItems((prev) => (prev.length === 0 ? prev : []));
-    setAppendedNextCursor((prev) => (prev === null ? prev : null));
-    setLoadMoreError('');
-  };
-
-  const handleQueryChange = (value: string) => {
-    resetPaging();
-    setQ(value);
-  };
-
-  const handleStateChange = (value: string) => {
-    resetPaging();
-    setState(value);
-  };
-
-  const handleBpOnlyChange = (checked: boolean) => {
-    resetPaging();
-    setBpOnly(checked);
-  };
-
-  const currentCursor = cursorStack[pageIndex] ?? '';
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
-  const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
-    queryKey: ['services', { q: debouncedQ, state, bp_only: bpOnly, sort: 'impact', limit: DEFAULT_PAGE_SIZE, cursor: currentCursor }],
-    queryFn: () =>
+  const {
+    data,
+    isLoading,
+    isError,
+    error,
+    isFetching,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    hasNextPage,
+    fetchNextPage,
+    refetch,
+  } = useInfiniteQuery({
+    queryKey: ['services', { q: debouncedQ, state, bp_only: bpOnly, sort: 'impact', limit: DEFAULT_PAGE_SIZE }],
+    initialPageParam: '',
+    queryFn: ({ pageParam }) =>
       api.servicesPage({
         q: debouncedQ || undefined,
         state: state || undefined,
         bp_only: bpOnly || undefined,
         sort: 'impact',
         limit: DEFAULT_PAGE_SIZE,
-        cursor: currentCursor || undefined,
+        cursor: pageParam || undefined,
       }),
+    getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
     refetchInterval,
   });
 
-  const services = useMemo(() => {
-    const base = data?.items ?? [];
-    if (pageIndex !== 0 || appendedItems.length === 0) return base;
-    const seen = new Set(base.map((s) => `${s.host_name}/${s.description}`));
-    return [...base, ...appendedItems.filter((s) => !seen.has(`${s.host_name}/${s.description}`))];
-  }, [data?.items, pageIndex, appendedItems]);
-  const total = data?.total ?? 0;
-  const effectiveNextCursor =
-    pageIndex === 0 && appendedNextCursor !== null
-      ? appendedNextCursor
-      : (data?.next_cursor ?? '');
+  const pages = useMemo(() => data?.pages ?? [], [data?.pages]);
+  const {
+    items: services,
+    total,
+    pageIndex,
+    hasPrev,
+    hasNext,
+    canLoadMore,
+    loadMoreError,
+    handleNext,
+    handlePrev,
+    handleLoadMore,
+  } = useCursorPaginatedList({
+    pages,
+    getKey: getServiceKey,
+    resetKey: JSON.stringify([debouncedQ, state, bpOnly]),
+    hasNextPage: Boolean(hasNextPage),
+    isFetchingNextPage,
+    isFetchNextPageError,
+    error,
+    fallbackErrorMessage: 'Failed to load more services',
+    fetchNextPage,
+  });
 
   const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
     count: services.length,
     estimateSize: 56,
     overscan: 8,
   });
-
-  const handleNext = () => {
-    if (!effectiveNextCursor) return;
-    setAppendedItems([]);
-    setAppendedNextCursor(null);
-    setCursorStack((prev) => {
-      const copy = prev.slice(0, pageIndex + 1);
-      copy.push(effectiveNextCursor);
-      return copy;
-    });
-    setPageIndex((i) => i + 1);
-  };
-
-  const handlePrev = () => {
-    if (pageIndex <= 0) return;
-    setAppendedItems([]);
-    setAppendedNextCursor(null);
-    setPageIndex((i) => i - 1);
-  };
-
-  const handleLoadMore = async () => {
-    if (!effectiveNextCursor || loadingMore) return;
-    setLoadingMore(true);
-    setLoadMoreError('');
-    try {
-      const nextPage = await api.servicesPage({
-        q: debouncedQ || undefined,
-        state: state || undefined,
-        bp_only: bpOnly || undefined,
-        sort: 'impact',
-        limit: DEFAULT_PAGE_SIZE,
-        cursor: effectiveNextCursor,
-      });
-      setAppendedItems((prev) => [...prev, ...(nextPage.items ?? [])]);
-      setAppendedNextCursor(nextPage.next_cursor ?? '');
-    } catch (err) {
-      setLoadMoreError(err instanceof Error ? err.message : 'Failed to load more services');
-    } finally {
-      setLoadingMore(false);
-    }
-  };
 
   return (
     <div className="space-y-5">
@@ -143,7 +98,7 @@ export const ServicesPage: React.FC = () => {
           <input
             aria-label="Filter services"
             value={q}
-            onChange={(e) => handleQueryChange(e.target.value)}
+            onChange={(e) => setQ(e.target.value)}
             placeholder="Filter by host, service, output…"
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent pl-9 pr-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none"
           />
@@ -151,7 +106,7 @@ export const ServicesPage: React.FC = () => {
         <select
           aria-label="Filter services by state"
           value={state}
-          onChange={(e) => handleStateChange(e.target.value)}
+          onChange={(e) => setState(e.target.value)}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-sm"
         >
           <option value="">All states</option>
@@ -159,12 +114,13 @@ export const ServicesPage: React.FC = () => {
           <option value="WARNING">WARNING</option>
           <option value="CRITICAL">CRITICAL</option>
           <option value="UNKNOWN">UNKNOWN</option>
+          <option value="PENDING">PENDING</option>
         </select>
         <label className="flex items-center gap-1.5 text-xs font-medium text-sky-600 dark:text-sky-400">
           <input
             type="checkbox"
             checked={bpOnly}
-            onChange={(e) => handleBpOnlyChange(e.target.checked)}
+            onChange={(e) => setBpOnly(e.target.checked)}
           />{' '}
           BP Rules only
         </label>
@@ -172,7 +128,7 @@ export const ServicesPage: React.FC = () => {
 
       <QueryStateGuard
         isLoading={isLoading}
-        isError={isError}
+        isError={isError && !data}
         error={error}
         hasData={data !== undefined}
         loadingLabel="Loading services…"
@@ -185,13 +141,13 @@ export const ServicesPage: React.FC = () => {
               loadedCount={services.length}
               total={total}
               pageIndex={pageIndex}
-              hasPrev={pageIndex > 0}
-              hasNext={Boolean(effectiveNextCursor)}
-              canLoadMore={Boolean(effectiveNextCursor) && pageIndex === 0}
-              isFetching={isFetching || loadingMore}
+              hasPrev={hasPrev}
+              hasNext={hasNext}
+              canLoadMore={canLoadMore}
+              isFetching={isFetching || isFetchingNextPage}
               onPrev={handlePrev}
-              onNext={handleNext}
-              onLoadMore={() => void handleLoadMore()}
+              onNext={() => void handleNext()}
+              onLoadMore={handleLoadMore}
               label="services"
             />
             {loadMoreError && (
@@ -271,11 +227,28 @@ export const ServicesPage: React.FC = () => {
                               />
                             </td>
                             <td className="px-4 py-3">
-                              <ImpactTag
-                                isProblem={s.is_problem}
-                                isImpact={s.is_impact}
-                                isBP={Boolean(s.bp_rule)}
-                              />
+                              <div className="flex flex-wrap gap-1">
+                                <ImpactTag
+                                  isProblem={s.is_problem}
+                                  isImpact={s.is_impact}
+                                  isBP={Boolean(s.bp_rule)}
+                                />
+                                {s.acknowledged && (
+                                  <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-600 dark:text-sky-300">
+                                    ACK
+                                  </span>
+                                )}
+                                {s.in_downtime && (
+                                  <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-300">
+                                    DT
+                                  </span>
+                                )}
+                                {s.flapping && (
+                                  <span className="rounded bg-orange-500/20 px-1.5 py-0.5 text-[10px] text-orange-600 dark:text-orange-300">
+                                    FLAP
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-4 py-3 max-w-[340px] truncate font-mono text-xs text-slate-600 dark:text-slate-400">
                               {s.output}

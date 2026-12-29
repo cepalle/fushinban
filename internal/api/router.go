@@ -6,11 +6,16 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"runtime/debug"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -28,6 +33,10 @@ const (
 	defaultMaxSSEGlobal       = 2048
 	defaultMaxConcurrentScans = 2
 	maxAPIRequestBodyBytes    = 4 << 20
+	requestWriteTimeout       = 60 * time.Second
+	singleflightQueryTimeout  = 10 * time.Second
+	corsAllowHeaders          = "Authorization, Content-Type, If-Match, X-Request-ID, Last-Event-ID, X-Metrics-Token, traceparent"
+	corsExposeHeaders         = "X-Request-ID, X-Total-Count, X-Next-Cursor, ETag, Retry-After"
 )
 
 // Options configures the public HTTP API Server.
@@ -40,6 +49,7 @@ type Options struct {
 	AuthStore            store.AuthStore
 	Packs                *packs.Registry
 	JWTSecret            string
+	PreviousJWTSecret    string
 	CORSOrigins          []string
 	TrustedProxies       []netip.Prefix
 	MetricsToken         string
@@ -80,14 +90,17 @@ type Server struct {
 	auth                 *AuthManager
 	oidc                 *OIDCProvider
 	loginLimiter         *RateLimiter
+	logoutLimiter        *RateLimiter
 	oidcLimiter          *RateLimiter
 	sessionLimiter       *RateLimiter
 	configLimiter        *RateLimiter
+	configReadLimiter    *RateLimiter
 	impactLimiter        *RateLimiter
 	discoveryLimiter     *RateLimiter
 	livestatusLimiter    *RateLimiter
 	commandLimiter       *RateLimiter
 	ticketLimiter        *RateLimiter
+	streamLimiter        *RateLimiter
 	loginBackoff         *loginBackoff
 	sseTickets           *sseTicketStore
 	sseHub               *sseHub
@@ -102,18 +115,94 @@ type Server struct {
 	logger               *slog.Logger
 	mux                  *http.ServeMux
 	overviewSF           singleflight.Group
+	adminOpMu            sync.Mutex
+	httpMetrics          httpRequestMetrics
+}
+
+type httpMetricKey struct {
+	method  string
+	pattern string
+	status  int
+}
+
+const maxHTTPMetricKeys = 512
+
+var httpOverflowMetricKey = httpMetricKey{method: "OTHER", pattern: "_overflow", status: 0}
+
+func normalizeMetricMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
+type httpRequestMetrics struct {
+	mu      sync.Mutex
+	counts  map[httpMetricKey]uint64
+	sumSecs map[httpMetricKey]float64
+}
+
+func (m *httpRequestMetrics) record(method, pattern string, status int, dur time.Duration) {
+	if pattern == "" {
+		pattern = "unmatched"
+	}
+	k := httpMetricKey{method: normalizeMetricMethod(method), pattern: pattern, status: status}
+	m.mu.Lock()
+	if m.counts == nil {
+		m.counts = make(map[httpMetricKey]uint64)
+		m.sumSecs = make(map[httpMetricKey]float64)
+	}
+	if _, exists := m.counts[k]; !exists && len(m.counts) >= maxHTTPMetricKeys {
+		k = httpOverflowMetricKey
+	}
+	m.counts[k]++
+	m.sumSecs[k] += dur.Seconds()
+	m.mu.Unlock()
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *statusCaptureWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
 }
 
 // getOverviewSingleflight deduplicates concurrent /api/v1/overview and /metrics
-// scrapes into a single SQL aggregation query without serving stale reads.
+// scrapes into a single bounded SQL aggregation query without letting one
+// cancelled caller poison sibling callers.
 func (s *Server) getOverviewSingleflight(ctx context.Context) (store.OverviewStats, error) {
-	v, err, _ := s.overviewSF.Do("overview", func() (any, error) {
-		return s.stateStore.GetOverview(ctx)
-	})
-	if err != nil {
-		return store.OverviewStats{}, err
+	if s.stateStore == nil {
+		return store.OverviewStats{}, errors.New("state store not initialized")
 	}
-	return v.(store.OverviewStats), nil
+	ch := s.overviewSF.DoChan("overview", func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
+		defer cancel()
+		return s.stateStore.GetOverview(sfCtx)
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return store.OverviewStats{}, res.Err
+		}
+		return res.Val.(store.OverviewStats), nil
+	case <-ctx.Done():
+		return store.OverviewStats{}, ctx.Err()
+	}
 }
 
 func NewServer(opts Options) *Server {
@@ -129,15 +218,18 @@ func NewServer(opts Options) *Server {
 	if len(trusted) > 0 {
 		loginLimiter.SetTrustedProxies(trusted)
 	}
+	logoutLimiter := NewRateLimiter(60, time.Minute)
 	oidcLimiter := NewRateLimiter(30, time.Minute)
 	sessionLimiter := NewRateLimiter(120, time.Minute)
 	configLimiter := NewRateLimiter(60, time.Minute)
+	configReadLimiter := NewRateLimiter(120, time.Minute)
 	impactLimiter := NewRateLimiter(60, time.Minute)
 	discoveryLimiter := NewRateLimiter(10, time.Minute)
 	livestatusLimiter := NewRateLimiter(120, time.Minute)
 	commandLimiter := NewRateLimiter(120, time.Minute)
 	ticketLimiter := NewRateLimiter(60, time.Minute)
-	for _, rl := range []*RateLimiter{oidcLimiter, sessionLimiter, configLimiter, impactLimiter, discoveryLimiter, livestatusLimiter, commandLimiter, ticketLimiter} {
+	streamLimiter := NewRateLimiter(60, time.Minute)
+	for _, rl := range []*RateLimiter{logoutLimiter, oidcLimiter, sessionLimiter, configLimiter, configReadLimiter, impactLimiter, discoveryLimiter, livestatusLimiter, commandLimiter, ticketLimiter, streamLimiter} {
 		rl.SetTrustedProxies(trusted)
 	}
 
@@ -152,6 +244,9 @@ func NewServer(opts Options) *Server {
 	}
 
 	authMgr := NewAuthManager(opts.JWTSecret, 24*time.Hour)
+	if opts.PreviousJWTSecret != "" {
+		authMgr.SetPreviousSecret(opts.PreviousJWTSecret)
+	}
 
 	maxSSEUser := opts.MaxSSEPerUser
 	if maxSSEUser <= 0 {
@@ -199,14 +294,17 @@ func NewServer(opts Options) *Server {
 		auth:                 authMgr,
 		oidc:                 NewOIDCProvider(oidcCfg, authSt, authMgr, opts.Logger),
 		loginLimiter:         loginLimiter,
+		logoutLimiter:        logoutLimiter,
 		oidcLimiter:          oidcLimiter,
 		sessionLimiter:       sessionLimiter,
 		configLimiter:        configLimiter,
+		configReadLimiter:    configReadLimiter,
 		impactLimiter:        impactLimiter,
 		discoveryLimiter:     discoveryLimiter,
 		livestatusLimiter:    livestatusLimiter,
 		commandLimiter:       commandLimiter,
 		ticketLimiter:        ticketLimiter,
+		streamLimiter:        streamLimiter,
 		loginBackoff:         newLoginBackoff(nil),
 		sseTickets:           newSSETicketStore(authSt, authMgr.secret, nil),
 		sseHeartbeatInterval: defaultSSEHeartbeatInterval,
@@ -259,12 +357,20 @@ func NewServer(opts Options) *Server {
 		s.readyChecker = opts.Readiness
 	}
 
+	s.oidc.isHTTPS = s.isHTTPSRequest
 	s.sseHub = newSSEHub(s.events, maxSSEUser, maxSSEGlob)
 	s.routes()
 	return s
 }
 
 func (s *Server) Auth() *AuthManager { return s.auth }
+
+// Close shuts down background resources held by the Server (e.g., the shared SSE upstream subscription).
+func (s *Server) Close() {
+	if s != nil && s.sseHub != nil {
+		s.sseHub.Close()
+	}
+}
 
 func (s *Server) routes() {
 	m := s.mux
@@ -275,7 +381,7 @@ func (s *Server) routes() {
 
 	// Auth & OIDC SSO.
 	m.HandleFunc("POST /api/v1/auth/login", s.loginLimiter.Middleware(s.handleLogin))
-	m.HandleFunc("POST /api/v1/auth/logout", s.handleLogout)
+	m.HandleFunc("POST /api/v1/auth/logout", s.logoutLimiter.Middleware(s.handleLogout))
 	m.HandleFunc("GET /api/v1/auth/oidc/config", s.oidc.HandleConfig)
 	m.HandleFunc("GET /api/v1/auth/oidc/login", s.oidcLimiter.Middleware(s.oidc.HandleLogin))
 	m.HandleFunc("GET /api/v1/auth/oidc/callback", s.oidcLimiter.Middleware(s.oidc.HandleCallback))
@@ -300,13 +406,13 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/contact-downtimes", s.requireAuth(s.handleListContactDowntimes))
 	m.HandleFunc("POST /api/v1/livestatus", s.livestatusLimiter.Middleware(s.requireAuth(s.handleLivestatus)))
 	m.HandleFunc("POST /api/v1/stream/ticket", s.ticketLimiter.Middleware(s.requireAuth(s.handleCreateStreamTicket)))
-	m.HandleFunc("GET /api/v1/stream", s.requireStreamAuth(s.handleStream))
+	m.HandleFunc("GET /api/v1/stream", s.streamLimiter.Middleware(s.requireStreamAuth(s.handleStream)))
 
 	// Topology, impact graph & config.
 	adminOnly := []string{"admin"}
 	m.HandleFunc("GET /api/v1/topology", s.requireAuth(s.handleTopology))
 	m.HandleFunc("GET /api/v1/impact-graph", s.impactLimiter.Middleware(s.requireAuth(s.handleImpactGraph)))
-	m.HandleFunc("GET /api/v1/config", s.requireAuth(s.handleGetConfig))
+	m.HandleFunc("GET /api/v1/config", s.configReadLimiter.Middleware(s.requireAuth(s.handleGetConfig)))
 	m.HandleFunc("GET /api/v1/config/contacts", s.requireAuth(s.handleListConfigContacts))
 	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.requireAuth(s.handleValidateConfig)))
 	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.requireAuth(s.handleMigrateConfig)))
@@ -348,11 +454,31 @@ func (s *Server) routes() {
 
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
+	h = s.metricsMiddleware(h)
+	h = s.writeDeadlineMiddleware(h)
 	h = s.corsMiddleware(h)
 	h = s.securityHeadersMiddleware(h)
 	h = s.recoverMiddleware(h)
 	h = s.requestIDMiddleware(h)
 	return h
+}
+
+func (s *Server) metricsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		cw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(cw, r)
+		s.httpMetrics.record(r.Method, r.Pattern, cw.status, time.Since(start))
+	})
+}
+
+func (s *Server) writeDeadlineMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/stream" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(requestWriteTimeout))
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) protectMetricsMiddleware(next http.HandlerFunc) http.HandlerFunc {
@@ -415,6 +541,10 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if s.stateStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	ov, err := s.getOverviewSingleflight(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "metrics overview query failed", err)
@@ -422,19 +552,108 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	var b strings.Builder
+
+	hostStates := make([]string, 0, len(ov.HostsByState))
+	for st := range ov.HostsByState {
+		hostStates = append(hostStates, st)
+	}
+	sort.Strings(hostStates)
 	b.WriteString("# HELP shinken_hosts_by_state Number of monitored hosts by state.\n# TYPE shinken_hosts_by_state gauge\n")
-	for st, cnt := range ov.HostsByState {
-		fmt.Fprintf(&b, "shinken_hosts_by_state{state=%q} %d\n", st, cnt)
+	for _, st := range hostStates {
+		fmt.Fprintf(&b, "shinken_hosts_by_state{state=%q} %d\n", st, ov.HostsByState[st])
 	}
+
+	svcStates := make([]string, 0, len(ov.ServicesByState))
+	for st := range ov.ServicesByState {
+		svcStates = append(svcStates, st)
+	}
+	sort.Strings(svcStates)
 	b.WriteString("# HELP shinken_services_by_state Number of monitored services by state.\n# TYPE shinken_services_by_state gauge\n")
-	for st, cnt := range ov.ServicesByState {
-		fmt.Fprintf(&b, "shinken_services_by_state{state=%q} %d\n", st, cnt)
+	for _, st := range svcStates {
+		fmt.Fprintf(&b, "shinken_services_by_state{state=%q} %d\n", st, ov.ServicesByState[st])
 	}
-	fmt.Fprintf(&b, "# TYPE shinken_root_problems gauge\nshinken_root_problems %d\n", ov.RootProblems)
-	fmt.Fprintf(&b, "# TYPE shinken_impacted_nodes gauge\nshinken_impacted_nodes %d\n", ov.ImpactedNodes)
-	fmt.Fprintf(&b, "# TYPE shinken_unhandled_problems gauge\nshinken_unhandled_problems %d\n", ov.UnhandledProblems)
-	fmt.Fprintf(&b, "# TYPE shinken_daemons_healthy gauge\nshinken_daemons_healthy %d\n", ov.DaemonsHealthy)
-	fmt.Fprintf(&b, "# TYPE shinken_daemons_total gauge\nshinken_daemons_total %d\n", ov.DaemonsTotal)
+
+	b.WriteString("# HELP shinken_root_problems Number of active root problems.\n# TYPE shinken_root_problems gauge\n")
+	fmt.Fprintf(&b, "shinken_root_problems %d\n", ov.RootProblems)
+	b.WriteString("# HELP shinken_impacted_nodes Number of nodes impacted by active root problems.\n# TYPE shinken_impacted_nodes gauge\n")
+	fmt.Fprintf(&b, "shinken_impacted_nodes %d\n", ov.ImpactedNodes)
+	b.WriteString("# HELP shinken_unhandled_problems Number of unhandled host and service problems.\n# TYPE shinken_unhandled_problems gauge\n")
+	fmt.Fprintf(&b, "shinken_unhandled_problems %d\n", ov.UnhandledProblems)
+	b.WriteString("# HELP shinken_daemons_healthy Number of healthy cluster daemons.\n# TYPE shinken_daemons_healthy gauge\n")
+	fmt.Fprintf(&b, "shinken_daemons_healthy %d\n", ov.DaemonsHealthy)
+	b.WriteString("# HELP shinken_daemons_total Total number of known cluster daemons.\n# TYPE shinken_daemons_total gauge\n")
+	fmt.Fprintf(&b, "shinken_daemons_total %d\n", ov.DaemonsTotal)
+
+	if s.sseHub != nil {
+		b.WriteString("# HELP shinken_sse_active_connections Current number of active SSE client connections.\n# TYPE shinken_sse_active_connections gauge\n")
+		fmt.Fprintf(&b, "shinken_sse_active_connections %d\n", s.sseHub.ActiveClients())
+		b.WriteString("# HELP shinken_sse_client_drops_total Total number of SSE frames dropped for slow clients (each drop triggers a slow_consumer resync).\n# TYPE shinken_sse_client_drops_total counter\n")
+		fmt.Fprintf(&b, "shinken_sse_client_drops_total %d\n", s.sseHub.DroppedClients())
+	}
+
+	if dm, ok := s.events.(BrokerDropMetrics); ok {
+		b.WriteString("# HELP shinken_eventbus_dropped_publish_total Total events dropped during EventBus publishing.\n# TYPE shinken_eventbus_dropped_publish_total counter\n")
+		fmt.Fprintf(&b, "shinken_eventbus_dropped_publish_total %d\n", dm.DroppedPublish())
+		b.WriteString("# HELP shinken_broker_dropped_dispatch_total Total broks dropped during module dispatch.\n# TYPE shinken_broker_dropped_dispatch_total counter\n")
+		fmt.Fprintf(&b, "shinken_broker_dropped_dispatch_total %d\n", dm.DroppedDispatch())
+		b.WriteString("# HELP shinken_broker_dropped_local_sse_total Total events dropped on local broker SSE fan-out.\n# TYPE shinken_broker_dropped_local_sse_total counter\n")
+		fmt.Fprintf(&b, "shinken_broker_dropped_local_sse_total %d\n", dm.DroppedLocalSSE())
+		b.WriteString("# HELP shinken_broker_dead_lettered_total Total broks dead-lettered by the broker.\n# TYPE shinken_broker_dead_lettered_total counter\n")
+		fmt.Fprintf(&b, "shinken_broker_dead_lettered_total %d\n", dm.DeadLettered())
+	}
+
+	if ds, ok := s.store.(store.DaemonStore); ok && ds != nil {
+		if daemons, dErr := ds.ListDaemons(r.Context()); dErr == nil && len(daemons) > 0 {
+			var checksScheduled, checksExecuted, passiveReceived, broksEmitted, broksProcessed, daemonErrors int64
+			for _, d := range daemons {
+				checksScheduled += d.Stats.ChecksScheduled
+				checksExecuted += d.Stats.ChecksExecuted
+				passiveReceived += d.Stats.PassiveReceived
+				broksEmitted += d.Stats.BroksEmitted
+				broksProcessed += d.Stats.BroksProcessed
+				daemonErrors += d.Stats.Errors
+			}
+			b.WriteString("# HELP shinken_daemon_checks_scheduled_total Aggregated checks scheduled across known daemons.\n# TYPE shinken_daemon_checks_scheduled_total counter\n")
+			fmt.Fprintf(&b, "shinken_daemon_checks_scheduled_total %d\n", checksScheduled)
+			b.WriteString("# HELP shinken_daemon_checks_executed_total Aggregated checks executed across known daemons.\n# TYPE shinken_daemon_checks_executed_total counter\n")
+			fmt.Fprintf(&b, "shinken_daemon_checks_executed_total %d\n", checksExecuted)
+			b.WriteString("# HELP shinken_daemon_passive_received_total Aggregated passive check results received across known daemons.\n# TYPE shinken_daemon_passive_received_total counter\n")
+			fmt.Fprintf(&b, "shinken_daemon_passive_received_total %d\n", passiveReceived)
+			b.WriteString("# HELP shinken_daemon_broks_emitted_total Aggregated broks emitted across known daemons.\n# TYPE shinken_daemon_broks_emitted_total counter\n")
+			fmt.Fprintf(&b, "shinken_daemon_broks_emitted_total %d\n", broksEmitted)
+			b.WriteString("# HELP shinken_daemon_broks_processed_total Aggregated broks processed across known daemons.\n# TYPE shinken_daemon_broks_processed_total counter\n")
+			fmt.Fprintf(&b, "shinken_daemon_broks_processed_total %d\n", broksProcessed)
+			b.WriteString("# HELP shinken_daemon_errors_total Aggregated runtime errors across known daemons.\n# TYPE shinken_daemon_errors_total counter\n")
+			fmt.Fprintf(&b, "shinken_daemon_errors_total %d\n", daemonErrors)
+		}
+	}
+
+	s.httpMetrics.mu.Lock()
+	keys := make([]httpMetricKey, 0, len(s.httpMetrics.counts))
+	for k := range s.httpMetrics.counts {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].pattern != keys[j].pattern {
+			return keys[i].pattern < keys[j].pattern
+		}
+		if keys[i].method != keys[j].method {
+			return keys[i].method < keys[j].method
+		}
+		return keys[i].status < keys[j].status
+	})
+	if len(keys) > 0 {
+		b.WriteString("# HELP shinken_http_requests_total Total HTTP requests handled by method, pattern, and status code.\n# TYPE shinken_http_requests_total counter\n")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "shinken_http_requests_total{method=%q,pattern=%q,status=%q} %d\n", k.method, k.pattern, strconv.Itoa(k.status), s.httpMetrics.counts[k])
+		}
+		b.WriteString("# HELP shinken_http_request_duration_seconds_sum Cumulative HTTP request duration in seconds.\n# TYPE shinken_http_request_duration_seconds_sum counter\n")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "shinken_http_request_duration_seconds_sum{method=%q,pattern=%q,status=%q} %.6f\n", k.method, k.pattern, strconv.Itoa(k.status), s.httpMetrics.sumSecs[k])
+		}
+	}
+	s.httpMetrics.mu.Unlock()
+
 	_, _ = w.Write([]byte(b.String())) //nolint:errcheck // best-effort HTTP metrics body write
 }
 
@@ -462,12 +681,26 @@ func (s *Server) isHTTPSRequest(r *http.Request) bool {
 	}
 	if len(s.trustedProxies) > 0 {
 		if addr, ok := parseAddrCandidate(r.RemoteAddr); ok && ipInPrefixes(addr, s.trustedProxies) {
-			if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			if last := lastCommaToken(r.Header.Values("X-Forwarded-Proto")); strings.EqualFold(last, "https") {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func lastCommaToken(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	joined := strings.Join(values, ",")
+	parts := strings.Split(joined, ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(parts[i]); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func sanitizeRequestID(raw string) string {
@@ -523,12 +756,14 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 				w.Header().Add("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Request-ID")
+				w.Header().Set("Access-Control-Allow-Headers", corsAllowHeaders)
+				w.Header().Set("Access-Control-Expose-Headers", corsExposeHeaders)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				allowed = true
 			} else if s.hasWildcardCORS() {
 				w.Header().Set("Access-Control-Allow-Origin", "*")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Request-ID")
+				w.Header().Set("Access-Control-Allow-Headers", corsAllowHeaders)
+				w.Header().Set("Access-Control-Expose-Headers", corsExposeHeaders)
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				allowed = true
 			}
@@ -553,6 +788,7 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 					"request_id", RequestIDFromContext(r.Context()),
 					"path", r.URL.Path,
 					"panic", rec,
+					"stack", string(debug.Stack()),
 				)
 				writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "internal server error")
 			}
@@ -570,6 +806,19 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func decodeJSONWithWriter(w http.ResponseWriter, r *http.Request, dst any) error {
 	defer r.Body.Close()
 	return json.NewDecoder(http.MaxBytesReader(w, r.Body, maxAPIRequestBodyBytes)).Decode(dst)
+}
+
+func writeDecodeError(w http.ResponseWriter, r *http.Request, err error, detail string) {
+	writeDecodeErrorWithCode(w, r, err, "invalid_json", detail)
+}
+
+func writeDecodeErrorWithCode(w http.ResponseWriter, r *http.Request, err error, code, detail string) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeProblemReq(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
+		return
+	}
+	writeProblemReq(w, r, http.StatusBadRequest, code, detail)
 }
 
 func mustJSON(v any) json.RawMessage {

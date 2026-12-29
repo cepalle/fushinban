@@ -1,6 +1,7 @@
 {{- include "shinken-go.validateReplicas" . -}}
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
+{{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -34,6 +35,10 @@ spec:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 6 }}
   template:
     metadata:
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum }}
+      {{- end }}
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 8 }}
@@ -80,6 +85,11 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 2
+            failureThreshold: 30
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -131,6 +141,10 @@ spec:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 6 }}
   template:
     metadata:
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum }}
+      {{- end }}
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 8 }}
@@ -177,6 +191,11 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+          startupProbe:
+            tcpSocket:
+              port: rpc
+            periodSeconds: 2
+            failureThreshold: 30
           livenessProbe:
             tcpSocket:
               port: rpc

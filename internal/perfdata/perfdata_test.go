@@ -4,6 +4,7 @@ package perfdata
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 )
 
@@ -106,5 +107,104 @@ func TestParse_RejectsNaNAndInf(t *testing.T) {
 	}
 	if _, err := json.Marshal(metrics); err != nil {
 		t.Fatalf("json.Marshal(metrics) failed: %v", err)
+	}
+}
+
+func TestParse_UndeterminedUAndContinuesPastMalformed(t *testing.T) {
+	metrics, err := Parse("a=1ms;5;10 undef=U;80;90;0;100 b=2.5s")
+	if err != nil {
+		t.Fatalf("expected nil error when skipping valid Nagios 'U', got %v", err)
+	}
+	if len(metrics) != 2 || metrics[0].Label != "a" || metrics[1].Label != "b" || metrics[1].Value != 2.5 {
+		t.Fatalf("unexpected metrics with 'U': %+v", metrics)
+	}
+
+	partial, err := Parse("a=1ms bad=notanumber missing_eq undef=U b=2ms")
+	if err == nil {
+		t.Fatal("expected non-nil error when malformed metrics are present")
+	}
+	if len(partial) != 2 || partial[0].Label != "a" || partial[1].Label != "b" || partial[1].Value != 2 {
+		t.Fatalf("expected parser to keep valid metrics [a b], got %+v", partial)
+	}
+}
+
+func TestCheckRange(t *testing.T) {
+	cases := []struct {
+		spec  string
+		value float64
+		want  bool
+	}{
+		// "10" => [0, 10], alert outside
+		{"10", -0.01, true},
+		{"10", 0, false},
+		{"10", 5.5, false},
+		{"10", 10, false},
+		{"10", 10.01, true},
+
+		// "10:" => [10, +Inf], alert outside (< 10)
+		{"10:", 9.99, true},
+		{"10:", 10, false},
+		{"10:", 1000, false},
+
+		// "~:10" => [-Inf, 10], alert outside (> 10)
+		{"~:10", -1000, false},
+		{"~:10", 0, false},
+		{"~:10", 10, false},
+		{"~:10", 10.01, true},
+
+		// "10:20" => [10, 20], alert outside
+		{"10:20", 9.99, true},
+		{"10:20", 10, false},
+		{"10:20", 15, false},
+		{"10:20", 20, false},
+		{"10:20", 20.01, true},
+
+		// "@10:20" => [10, 20], alert inside
+		{"@10:20", 9.99, false},
+		{"@10:20", 10, true},
+		{"@10:20", 15, true},
+		{"@10:20", 20, true},
+		{"@10:20", 20.01, false},
+
+		// "@10" => [0, 10], alert inside
+		{"@10", -1, false},
+		{"@10", 0, true},
+		{"@10", 10, true},
+		{"@10", 11, false},
+
+		// Floats, negatives, omitted start, unbounded
+		{"-20:-10", -20.5, true},
+		{"-20:-10", -15, false},
+		{"-20:-10", -9.5, true},
+		{"~:-10.5", -10.5, false},
+		{"~:-10.5", -10.4, true},
+		{"-5.5:", -5.6, true},
+		{"-5.5:", -5.5, false},
+		{":10", -0.1, true},
+		{":10", 5, false},
+		{"~:", -99999, false},
+		{"@~:", 42, true},
+		{"1,5:2,5", 2.0, false},
+		{"1,5:2,5", 3.0, true},
+	}
+
+	for _, tc := range cases {
+		got, err := CheckRange(tc.spec, tc.value)
+		if err != nil {
+			t.Fatalf("CheckRange(%q, %v) unexpected error: %v", tc.spec, tc.value, err)
+		}
+		if got != tc.want {
+			t.Errorf("CheckRange(%q, %v) = %v, want %v", tc.spec, tc.value, got, tc.want)
+		}
+	}
+
+	// Error cases
+	for _, spec := range []string{"", "  ", "@", ":", "@:", "20:10", "10:20:30", "abc", "10:abc", "abc:10", "10:~", "NaN", "10:Inf"} {
+		if _, err := CheckRange(spec, 5); err == nil {
+			t.Errorf("CheckRange(%q, 5) expected error, got nil", spec)
+		}
+	}
+	if _, err := CheckRange("10:20", math.NaN()); err == nil {
+		t.Fatal("CheckRange with NaN value expected error, got nil")
 	}
 }

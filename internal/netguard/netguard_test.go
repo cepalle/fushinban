@@ -186,3 +186,59 @@ func TestSafeHTTPClient_RedirectDefaultsAndDisable(t *testing.T) {
 		t.Fatalf("expected 302 with DisableRedirects=true, got %d", respDis.StatusCode)
 	}
 }
+
+func TestPolicy_RejectsIPv6ZoneIDsAndNewIMDSAndNonUnicastUnderAllowlist(t *testing.T) {
+	permissive := Policy{
+		AllowLoopback:  true,
+		AllowPrivate:   true,
+		AllowLinkLocal: true,
+		AllowedCIDRs: []netip.Prefix{
+			netip.MustParsePrefix("0.0.0.0/0"),
+			netip.MustParsePrefix("::/0"),
+		},
+	}
+
+	// IPv6 Zone-ID SSRF bypasses must fail in ValidateIP, ValidateURL, SafeDialer, and ParseCIDRs.
+	zoneAddrs := []string{
+		"fd00:ec2::254%eth0",
+		"fe80::1%eth0",
+		"::1%lo0",
+	}
+	sd := NewSafeDialer(permissive)
+	for _, s := range zoneAddrs {
+		addr := netip.MustParseAddr(s)
+		if err := permissive.ValidateIP(addr); !errors.Is(err, ErrBlockedAddress) {
+			t.Errorf("ValidateIP(%q) expected ErrBlockedAddress, got %v", s, err)
+		}
+		if _, err := sd.DialContext(context.Background(), "tcp", "["+s+"]:80"); !errors.Is(err, ErrBlockedAddress) {
+			t.Errorf("SafeDialer.DialContext(%q) expected ErrBlockedAddress, got %v", s, err)
+		}
+		if _, err := ParseCIDRs(s); err == nil {
+			t.Errorf("ParseCIDRs(%q) expected zone-ID error, got nil", s)
+		}
+	}
+	if _, err := permissive.ValidateURL("http://[fd00:ec2::254%25eth0]/latest/meta-data/"); !errors.Is(err, ErrBlockedAddress) {
+		t.Errorf("ValidateURL with encoded IPv6 zone ID expected ErrBlockedAddress, got %v", err)
+	}
+
+	// Azure WireServer, AWS ECS Task Metadata, unspecified, and multicast must be blocked
+	// even when AllowedCIDRs contains 0.0.0.0/0 and ::/0.
+	mustBlock := []string{
+		"168.63.129.16",
+		"169.254.170.2",
+		"::ffff:168.63.129.16",
+		"::ffff:169.254.170.2",
+		"0.0.0.0",
+		"::",
+		"224.0.0.1",
+		"239.255.255.250",
+		"ff01::1",
+		"ff02::1",
+		"ff0e::1",
+	}
+	for _, s := range mustBlock {
+		if err := permissive.ValidateIP(netip.MustParseAddr(s)); !errors.Is(err, ErrBlockedAddress) {
+			t.Errorf("permissive policy must block %s, got %v", s, err)
+		}
+	}
+}

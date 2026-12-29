@@ -360,3 +360,56 @@ func TestValidateTrigger(t *testing.T) {
 		}
 	}
 }
+
+func TestTrigger_LimitsNegativeCacheAndOutputAmplification(t *testing.T) {
+	// 1. AST depth limit.
+	deep := strings.Repeat("(", 70) + "state == OK" + strings.Repeat(")", 70)
+	if _, err := ParseCondition(deep); err == nil {
+		t.Fatal("expected AST depth error for 70 nested parens")
+	}
+
+	// 2. Token count limit.
+	many := strings.Repeat("state == OK || ", 140) + "state == OK"
+	if _, err := ParseCondition(many); err == nil {
+		t.Fatal("expected maxTokens error")
+	}
+
+	// 3. Regex length cap.
+	longRe := fmt.Sprintf(`output ~ "%s"`, strings.Repeat("a", maxTriggerRegexLen+1))
+	if _, err := ParseCondition(longRe); err == nil {
+		t.Fatal("expected maxTriggerRegexLen error")
+	}
+
+	// 4. ActionSetOutput cap prevents k^N amplification.
+	var chain []domain.Trigger
+	for i := range 20 {
+		chain = append(chain, domain.Trigger{
+			Name:      fmt.Sprintf("amp-%d", i),
+			Condition: "state == CRITICAL",
+			Action:    ActionSetOutput,
+			Value:     "$OUTPUT$$OUTPUT$",
+			Enabled:   true,
+		})
+	}
+	out := Evaluate(chain, EvalInput{
+		ObjectType: domain.ObjectService,
+		HostName:   "h",
+		ExitCode:   2,
+		Output:     "AAAAAAAAAA",
+	})
+	if len(out.Output) > maxOutputLen {
+		t.Fatalf("ActionSetOutput exceeded maxOutputLen: got %d > %d", len(out.Output), maxOutputLen)
+	}
+
+	// 5. Negative caching of invalid trigger expressions.
+	cache := newTriggerCache(16)
+	bad := domain.Trigger{Name: "neg", Condition: "state ===", Action: ActionSetExitCode, Value: "1", Enabled: true}
+	for range 10 {
+		if ct := cache.getOrCompile(bad); ct != nil {
+			t.Fatal("expected nil CompiledTrigger for invalid trigger")
+		}
+	}
+	if cache.compileCalls != 1 {
+		t.Fatalf("expected invalid trigger compiled exactly once (negative cache), got %d calls", cache.compileCalls)
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -62,6 +63,16 @@ type perfIdempKey struct {
 	itemIdx      int
 }
 
+type outboxClaim struct {
+	by    string
+	until time.Time
+}
+
+type eventSub struct {
+	ch     chan []byte
+	resync atomic.Bool
+}
+
 // Store is a thread-safe in-memory implementation of store.Store and all
 // coordination, fencing, keyset pagination, canonical config, auth security,
 // and outbox interfaces with full behavioral parity against postgres.Store.
@@ -72,7 +83,7 @@ type Store struct {
 	services         map[domain.ServiceKey]domain.ServiceStatus
 	serviceFences    map[domain.ServiceKey]fenceMark
 	history          []domain.StateHistoryEntry
-	historyIdemp     map[brokIdempKey]struct{}
+	historyIdemp     map[brokIdempKey]time.Time
 	perfdata         []domain.PerfdataPoint
 	perfIdemp        map[perfIdempKey]struct{}
 	metricCatalog    map[metricCatalogKey]time.Time
@@ -82,7 +93,7 @@ type Store struct {
 	acks             map[string]domain.Acknowledgement
 	comments         map[string]domain.Comment
 	notifications    []store.NotificationLogEntry
-	notifIdemp       map[brokIdempKey]struct{}
+	notifIdemp       map[brokIdempKey]time.Time
 	audit            []domain.AuditEntry
 	daemons          map[string]domain.DaemonInfo
 	snapshots        []domain.ConfigSnapshot
@@ -92,10 +103,12 @@ type Store struct {
 	leases           map[string]store.Lease
 	brokCursors      map[string]store.BrokCursor
 	canonicalConfigs map[string]store.CanonicalConfigFile
+	canonicalEpochs  map[string]int64
 	oidcStates       map[string]store.OIDCState
 	sseTickets       map[string]store.SSETicket
 	outbox           map[string]store.OutboxEntry
 	outboxByIdemp    map[string]string
+	outboxClaims     map[string]outboxClaim
 	nextID           int64
 
 	lastRunAt       *time.Time
@@ -104,7 +117,7 @@ type Store struct {
 	rolledUpLastRun int64
 
 	eventMu         sync.RWMutex
-	eventSubs       map[uint64]chan []byte
+	eventSubs       map[uint64]*eventSub
 	nextSubID       uint64
 	droppedPublish  atomic.Int64
 	droppedDispatch atomic.Int64
@@ -129,7 +142,7 @@ func New() *Store {
 		hostFences:       make(map[string]fenceMark),
 		services:         make(map[domain.ServiceKey]domain.ServiceStatus),
 		serviceFences:    make(map[domain.ServiceKey]fenceMark),
-		historyIdemp:     make(map[brokIdempKey]struct{}),
+		historyIdemp:     make(map[brokIdempKey]time.Time),
 		perfIdemp:        make(map[perfIdempKey]struct{}),
 		metricCatalog:    make(map[metricCatalogKey]time.Time),
 		perfdataHourly:   make(map[hourlyKey]hourlyBucket),
@@ -137,17 +150,19 @@ func New() *Store {
 		contactDowntimes: make(map[string]domain.ContactDowntime),
 		acks:             make(map[string]domain.Acknowledgement),
 		comments:         make(map[string]domain.Comment),
-		notifIdemp:       make(map[brokIdempKey]struct{}),
+		notifIdemp:       make(map[brokIdempKey]time.Time),
 		daemons:          make(map[string]domain.DaemonInfo),
 		users:            make(map[string]store.User),
 		leases:           make(map[string]store.Lease),
 		brokCursors:      make(map[string]store.BrokCursor),
 		canonicalConfigs: make(map[string]store.CanonicalConfigFile),
+		canonicalEpochs:  make(map[string]int64),
 		oidcStates:       make(map[string]store.OIDCState),
 		sseTickets:       make(map[string]store.SSETicket),
 		outbox:           make(map[string]store.OutboxEntry),
 		outboxByIdemp:    make(map[string]string),
-		eventSubs:        make(map[uint64]chan []byte),
+		outboxClaims:     make(map[string]outboxClaim),
+		eventSubs:        make(map[uint64]*eventSub),
 	}
 }
 
@@ -188,35 +203,136 @@ func clampHistoryLimit(limit int) int {
 
 // --- EventBus ---
 
+func sanitizeTruncateUTF8(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if !utf8.ValidString(s) {
+		var out []rune
+		for i := 0; i < len(s) && len(out) < maxRunes; {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				out = append(out, '\uFFFD')
+			} else {
+				out = append(out, r)
+			}
+			i += size
+		}
+		return string(out)
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
 func compactOversizedEnvelope(payload []byte) []byte {
 	var meta struct {
+		Origin string `json:"origin"`
 		Type   string `json:"type"`
 		Source string `json:"source"`
+		Event  *struct {
+			Type   string `json:"type"`
+			Source string `json:"source"`
+		} `json:"event,omitempty"`
+		Events []struct {
+			Type   string `json:"type"`
+			Source string `json:"source"`
+		} `json:"events,omitempty"`
 	}
 	if err := json.Unmarshal(payload, &meta); err != nil {
+		meta.Origin = ""
 		meta.Type = ""
 		meta.Source = ""
 	}
-	if len(meta.Source) > 128 {
-		meta.Source = meta.Source[:128]
+	origType := meta.Type
+	source := meta.Source
+	if meta.Event != nil {
+		if origType == "" {
+			origType = meta.Event.Type
+		}
+		if source == "" {
+			source = meta.Event.Source
+		}
 	}
-	if len(meta.Type) > 64 {
-		meta.Type = meta.Type[:64]
+	if len(meta.Events) > 0 {
+		if origType == "" {
+			origType = meta.Events[0].Type
+		}
+		if source == "" {
+			source = meta.Events[0].Source
+		}
 	}
-	env := struct {
-		Type         string `json:"type"`
-		Source       string `json:"source"`
+	origin := sanitizeTruncateUTF8(meta.Origin, 128)
+	if origin == "" {
+		origin = "unknown"
+	}
+	source = sanitizeTruncateUTF8(source, 128)
+	origType = sanitizeTruncateUTF8(origType, 64)
+	type resyncData struct {
 		OriginalType string `json:"original_type,omitempty"`
 		Truncated    bool   `json:"truncated"`
+	}
+	type resyncEvent struct {
+		Type      string     `json:"type"`
+		Source    string     `json:"source"`
+		Timestamp time.Time  `json:"timestamp"`
+		Data      resyncData `json:"data"`
+	}
+	env := struct {
+		Origin string        `json:"origin"`
+		Events []resyncEvent `json:"events"`
 	}{
-		Type:         "resync_object",
-		Source:       meta.Source,
-		OriginalType: meta.Type,
-		Truncated:    true,
+		Origin: origin,
+		Events: []resyncEvent{{
+			Type:      "resync_object",
+			Source:    source,
+			Timestamp: time.Now().UTC(),
+			Data: resyncData{
+				OriginalType: origType,
+				Truncated:    true,
+			},
+		}},
 	}
 	b, err := json.Marshal(env)
 	if err != nil {
-		return []byte(`{"type":"resync_object","truncated":true}`)
+		return []byte(`{"origin":"unknown","events":[{"type":"resync_object","data":{"truncated":true}}]}`)
+	}
+	return b
+}
+
+func syntheticResyncEnvelope(origin, reason string) []byte {
+	type resyncData struct {
+		Reason    string `json:"reason"`
+		Truncated bool   `json:"truncated"`
+	}
+	type resyncEvent struct {
+		Type      string     `json:"type"`
+		Source    string     `json:"source"`
+		Timestamp time.Time  `json:"timestamp"`
+		Data      resyncData `json:"data"`
+	}
+	b, err := json.Marshal(struct {
+		Origin string        `json:"origin"`
+		Events []resyncEvent `json:"events"`
+	}{
+		Origin: origin,
+		Events: []resyncEvent{{
+			Type:      "resync_object",
+			Source:    origin,
+			Timestamp: time.Now().UTC(),
+			Data: resyncData{
+				Reason:    reason,
+				Truncated: true,
+			},
+		}},
+	})
+	if err != nil {
+		return []byte(`{"origin":"local_reconnect","events":[{"type":"resync_object","data":{"truncated":true}}]}`)
 	}
 	return b
 }
@@ -234,12 +350,13 @@ func (s *Store) PublishEvent(ctx context.Context, payload []byte) error {
 		outPayload = compactOversizedEnvelope(payload)
 	}
 	s.eventMu.RLock()
-	for _, ch := range s.eventSubs {
+	for _, sub := range s.eventSubs {
 		cp := append([]byte(nil), outPayload...)
 		select {
-		case ch <- cp:
+		case sub.ch <- cp:
 		default:
 			s.droppedDispatch.Add(1)
+			sub.resync.Store(true)
 		}
 	}
 	s.eventMu.RUnlock()
@@ -247,14 +364,14 @@ func (s *Store) PublishEvent(ctx context.Context, payload []byte) error {
 }
 
 func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte)) error {
-	ch := make(chan []byte, 64)
+	sub := &eventSub{ch: make(chan []byte, 64)}
 	s.eventMu.Lock()
 	s.nextSubID++
 	id := s.nextSubID
 	if s.eventSubs == nil {
-		s.eventSubs = make(map[uint64]chan []byte)
+		s.eventSubs = make(map[uint64]*eventSub)
 	}
-	s.eventSubs[id] = ch
+	s.eventSubs[id] = sub
 	s.eventMu.Unlock()
 
 	defer func() {
@@ -267,9 +384,12 @@ func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte
 		select {
 		case <-ctx.Done():
 			return nil
-		case payload := <-ch:
+		case payload := <-sub.ch:
 			if handler != nil {
 				handler(payload)
+				if sub.resync.Swap(false) {
+					handler(syntheticResyncEnvelope("local_reconnect", "dispatch_overflow"))
+				}
 			}
 		}
 	}

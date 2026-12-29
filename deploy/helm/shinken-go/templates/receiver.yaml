@@ -1,5 +1,6 @@
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
+{{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -57,6 +58,10 @@ spec:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 6 }}
   template:
     metadata:
+      {{- if $secretChecksum }}
+      annotations:
+        checksum/secret: {{ $secretChecksum }}
+      {{- end }}
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "receiver") | nindent 8 }}
@@ -112,6 +117,20 @@ spec:
                 secretKeyRef:
                   name: {{ include "shinken-go.secretName" . }}
                   key: nsca-password
+            {{- if .Values.receiver.nsca.allowedCIDRs }}
+            - name: SHINKEN_NSCA_ALLOWED_CIDRS
+              value: {{ .Values.receiver.nsca.allowedCIDRs | quote }}
+            {{- end }}
+            {{- if and .Values.receiver.nsca.tls.enabled .Values.receiver.nsca.tls.secretName }}
+            - name: SHINKEN_NSCA_TLS_CERT
+              value: {{ printf "%s/%s" .Values.receiver.nsca.tls.mountPath .Values.receiver.nsca.tls.certFile | quote }}
+            - name: SHINKEN_NSCA_TLS_KEY
+              value: {{ printf "%s/%s" .Values.receiver.nsca.tls.mountPath .Values.receiver.nsca.tls.keyFile | quote }}
+            {{- if .Values.receiver.nsca.tls.caFile }}
+            - name: SHINKEN_NSCA_TLS_CA
+              value: {{ printf "%s/%s" .Values.receiver.nsca.tls.mountPath .Values.receiver.nsca.tls.caFile | quote }}
+            {{- end }}
+            {{- end }}
             {{- else }}
             - name: SHINKEN_NSCA_ADDR
               value: ""
@@ -121,6 +140,11 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if and .Values.receiver.nsca.enabled .Values.receiver.nsca.tls.enabled .Values.receiver.nsca.tls.secretName }}
+            - name: nsca-tls
+              mountPath: {{ .Values.receiver.nsca.tls.mountPath | quote }}
+              readOnly: true
+            {{- end }}
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
           livenessProbe:
             tcpSocket:
@@ -137,4 +161,10 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if and .Values.receiver.nsca.enabled .Values.receiver.nsca.tls.enabled .Values.receiver.nsca.tls.secretName }}
+        - name: nsca-tls
+          secret:
+            secretName: {{ .Values.receiver.nsca.tls.secretName | quote }}
+            defaultMode: 0400
+        {{- end }}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}

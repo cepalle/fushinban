@@ -13,11 +13,11 @@ Use this runbook to deploy Shinken-Go to Docker Compose or Kubernetes and apply 
 
 ## 1. Docker Compose Deployments
 
-- **All-in-One Local Dev (6 real daemons over loopback RPC + Postgres 16 + non-root Nginx WebUI)**:
+- **All-in-One Local Dev (6 real daemons over loopback RPC + database + non-root Nginx WebUI)**:
   ```bash
   docker compose up -d --build postgres shinken web
   ```
-  Host ports are bound strictly to `127.0.0.1` by default (`8085->8080` WebUI, `8090` Broker API, `6557` Livestatus, `5667` NSCA, `5433` Postgres). The local dev service sets `SHINKEN_DEV_MODE=true` and `SHINKEN_ALLOW_INSECURE_RPC=true`.
+  Host ports are bound strictly to `127.0.0.1` by default (`8085->8080` WebUI, `8090` Broker API, `6557` Livestatus, `5667` NSCA, `5433` database). The local dev service sets `SHINKEN_DEV_MODE=true` and `SHINKEN_ALLOW_INSECURE_RPC=true`.
 - **12-Container Full HA Cluster**:
   ```bash
   docker compose --profile cluster up -d --build \
@@ -46,7 +46,7 @@ Chart location: `deploy/helm/shinken-go/`
      --set security.strictSecrets=true
    ```
 3. **Production HA & Security Defaults**:
-   - **External Managed PostgreSQL 16**: set `postgresql.enabled=false` and reference a Kubernetes Secret via `postgresql.externalSecretRef.name=<secret>` + `postgresql.externalSecretRef.key=database-url` (avoid plaintext `postgresql.externalUrl` in production).
+   - **External Managed Database**: set `postgresql.enabled=false` and reference a Kubernetes Secret via `postgresql.externalSecretRef.name=<secret>` + `postgresql.externalSecretRef.key=database-url` (avoid plaintext `postgresql.externalUrl` in production).
    - **StatefulSet Multi-Replica Satellites**: `poller`, `broker`, `reactionner`, and `receiver` deploy as **StatefulSets** backed by headless Services (`<fullname>-<role>-headless`) so every replica derives a unique `--name $(POD_NAME)` and stable DNS `--advertise $(POD_NAME).<fullname>-<role>-headless` matching dynamically generated `shinken.cfg` satellite definitions. `broker` and `receiver` also expose regular ClusterIP Services for API (`:8090`), Livestatus (`:6557`), and passive/NSCA traffic.
    - **Arbiter & Scheduler HA Strategy**: `arbiter` and `scheduler` Deployments use `strategy: Recreate` and enforce `replicas <= 1` (use `arbiter.spare.enabled=true` and `scheduler.spare.enabled=true` for HA failover). `satellites.cfg` is mounted read-only from ConfigMap (`subPath: satellites.cfg`) so PVC upgrades immediately pick up scaled StatefulSet satellites. `arbiter.readOnlyConfig=true` (GitOps default) mounts `/etc/shinken/config` read-only with `SHINKEN_READ_ONLY_CONFIG=true` and `cfg_dir=packs`. Set `arbiter.readOnlyConfig=false` with `arbiter.persistence.enabled=true` (shared RWX PVC) or DB-backed config (`arbiter.database.enabled=true`) for live WebUI/API editing across Arbiter failover. `scheduler.database.enabled=true` wires `SHINKEN_DATABASE_URL` into Schedulers so `NotificationOutbox` runs in Kubernetes.
    - **JWT Secret Length Invariant**: `SHINKEN_JWT_SECRET` / `security.jwtSecret` **must be at least 32 bytes** in production (`SHINKEN_DEV_MODE=false`). Helm `security.strictSecrets=true` rejects both `change-me-*` placeholders and `jwtSecret` shorter than 32 bytes.

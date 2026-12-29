@@ -151,10 +151,10 @@ func (rl *RateLimiter) Allow(ip string) (allowed bool, retryAfter time.Duration)
 
 	if elem, ok := sh.buckets[key]; ok {
 		b := elem.Value.(*rateBucket)
+		sh.lru.MoveToFront(elem)
 		if !now.Before(b.resetAt) {
 			b.count = 1
 			b.resetAt = now.Add(rl.window)
-			sh.lru.MoveToFront(elem)
 			return true, 0
 		}
 		if b.count < rl.limit {
@@ -265,21 +265,26 @@ func ClientIPWithTrustedProxies(r *http.Request, trusted []netip.Prefix) string 
 
 	// Direct peer is a trusted proxy: walk X-Forwarded-For from right-to-left,
 	// skipping trusted proxy hops to find the rightmost untrusted client IP.
-	if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-		parts := strings.Split(xff, ",")
-		var leftmostValid netip.Addr
-		for i := len(parts) - 1; i >= 0; i-- {
-			addr, ok := parseAddrCandidate(parts[i])
-			if !ok {
-				continue
+	// When X-Forwarded-For is present (even if malformed), do NOT fall back to X-Real-IP.
+	if xffVals := r.Header.Values("X-Forwarded-For"); len(xffVals) > 0 {
+		xff := strings.TrimSpace(strings.Join(xffVals, ","))
+		if xff != "" {
+			parts := strings.Split(xff, ",")
+			var leftmostValid netip.Addr
+			for i := len(parts) - 1; i >= 0; i-- {
+				addr, ok := parseAddrCandidate(parts[i])
+				if !ok {
+					continue
+				}
+				leftmostValid = addr
+				if !ipInPrefixes(addr, trusted) {
+					return addr.String()
+				}
 			}
-			leftmostValid = addr
-			if !ipInPrefixes(addr, trusted) {
-				return addr.String()
+			if leftmostValid.IsValid() {
+				return leftmostValid.String()
 			}
-		}
-		if leftmostValid.IsValid() {
-			return leftmostValid.String()
+			return remoteAddr.String()
 		}
 	}
 
@@ -320,13 +325,14 @@ func parseAddrCandidate(raw string) (netip.Addr, bool) {
 }
 
 type loginBackoffEntry struct {
-	username    string
+	key         string
 	failures    int
 	lockedUntil time.Time
 	lastSeen    time.Time
 }
 
-// loginBackoff enforces per-username exponential backoff after consecutive failed logins.
+// loginBackoff enforces per-(username, clientIP) exponential backoff after
+// consecutive failed logins, preventing global admin lockout DoS from spoofed/hostile IPs.
 type loginBackoff struct {
 	mu      sync.Mutex
 	now     func() time.Time
@@ -345,8 +351,16 @@ func newLoginBackoff(clock func() time.Time) *loginBackoff {
 	}
 }
 
-func (lb *loginBackoff) Check(username string) (blocked bool, retryAfter time.Duration) {
-	key := strings.ToLower(strings.TrimSpace(username))
+func loginBackoffKey(username, clientIP string) string {
+	u := strings.ToLower(strings.TrimSpace(username))
+	if u == "" {
+		return ""
+	}
+	return u + "\x00" + normalizeRateLimitKey(clientIP)
+}
+
+func (lb *loginBackoff) Check(username, clientIP string) (blocked bool, retryAfter time.Duration) {
+	key := loginBackoffKey(username, clientIP)
 	if key == "" {
 		return false, 0
 	}
@@ -364,8 +378,8 @@ func (lb *loginBackoff) Check(username string) (blocked bool, retryAfter time.Du
 	return false, 0
 }
 
-func (lb *loginBackoff) RecordFailure(username string) {
-	key := strings.ToLower(strings.TrimSpace(username))
+func (lb *loginBackoff) RecordFailure(username, clientIP string) {
+	key := loginBackoffKey(username, clientIP)
 	if key == "" {
 		return
 	}
@@ -401,20 +415,20 @@ func (lb *loginBackoff) RecordFailure(username string) {
 			break
 		}
 		old := back.Value.(*loginBackoffEntry)
-		delete(lb.entries, old.username)
+		delete(lb.entries, old.key)
 		lb.lru.Remove(back)
 	}
 
 	e := &loginBackoffEntry{
-		username: key,
+		key:      key,
 		failures: 1,
 		lastSeen: now,
 	}
 	lb.entries[key] = lb.lru.PushFront(e)
 }
 
-func (lb *loginBackoff) RecordSuccess(username string) {
-	key := strings.ToLower(strings.TrimSpace(username))
+func (lb *loginBackoff) RecordSuccess(username, clientIP string) {
+	key := loginBackoffKey(username, clientIP)
 	if key == "" {
 		return
 	}

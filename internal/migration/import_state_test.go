@@ -22,7 +22,9 @@ import (
 
 func TestImportLegacyData_ZeroLossRetentionLogsAndPerfdata(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Now().UTC()
+	// Fixed future timestamp prevents memory.Store's real-clock LoadRetention and
+	// RunRetentionMaintenance cutoffs from expiring synthetic fixture records.
+	now := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
 	startSec := now.Add(-10 * time.Minute).Unix()
 	endSec := now.Add(2 * time.Hour).Unix()
 
@@ -121,12 +123,12 @@ hostcomment {
 	st := memory.New()
 
 	// Dry-run first must count everything without writing to store.
-	dryRep, err := ImportLegacyData(ctx, st, LegacyDataImportOptions{
+	dryRep, err := ImportLegacyDataWithTime(ctx, st, LegacyDataImportOptions{
 		RetentionFile: retPath,
 		LogFiles:      []string{logPath},
 		PerfdataFiles: []string{perfPath},
 		DryRun:        true,
-	})
+	}, now)
 	if err != nil {
 		t.Fatalf("dry-run import failed: %v", err)
 	}
@@ -140,12 +142,12 @@ hostcomment {
 	}
 
 	// Real import writes every record into store cleanly.
-	rep, err := ImportLegacyData(ctx, st, LegacyDataImportOptions{
+	rep, err := ImportLegacyDataWithTime(ctx, st, LegacyDataImportOptions{
 		RetentionFile: retPath,
 		LogFiles:      []string{logPath},
 		PerfdataFiles: []string{perfPath},
 		RunRollups:    true,
-	})
+	}, now)
 	if err != nil {
 		t.Fatalf("real import failed: %v", err)
 	}

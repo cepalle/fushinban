@@ -32,26 +32,28 @@ const (
 
 // Options configures an Arbiter daemon.
 type Options struct {
-	Name               string
-	ConfigDir          string
-	Address            string
-	Port               int
-	Spare              bool
-	PeerArbiterURL     string
-	Token              string
-	TLS                rpc.TLSConfig
-	AuthOptions        rpc.AuthOptions
-	Version            string
-	HeartbeatInterval  time.Duration
-	MaxMissed          int
-	Satellites         []domain.SatelliteConfig // optional override (e.g. all-in-one ephemeral ports)
-	Clock              clock.Clock
-	Logger             *slog.Logger
-	Store              store.Store       // optional; type-asserted for LeaseStore & CanonicalConfigStore
-	LeaseTTL           time.Duration     // default max(3*HeartbeatInterval, 10*time.Second)
-	ReadOnlyConfig     bool              // reject SaveConfigFile / DeleteConfigFile with 403 Forbidden
-	FailoverDrainDelay time.Duration     // default 150*time.Millisecond, context-cancellable
-	PeerSchemes        map[string]string // optional per-peer "http"/"https" override keyed by satellite name
+	Name                  string
+	ConfigDir             string
+	SatellitesFile        string   // optional external satellites.cfg path loaded alongside ConfigDir
+	ExcludeCanonicalFiles []string // additional filenames or relative paths excluded from canonical sync and CRUD
+	Address               string
+	Port                  int
+	Spare                 bool
+	PeerArbiterURL        string
+	Token                 string
+	TLS                   rpc.TLSConfig
+	AuthOptions           rpc.AuthOptions
+	Version               string
+	HeartbeatInterval     time.Duration
+	MaxMissed             int
+	Satellites            []domain.SatelliteConfig // optional override (e.g. all-in-one ephemeral ports)
+	Clock                 clock.Clock
+	Logger                *slog.Logger
+	Store                 store.Store       // optional; type-asserted for LeaseStore & CanonicalConfigStore
+	LeaseTTL              time.Duration     // default max(3*HeartbeatInterval, 10*time.Second)
+	ReadOnlyConfig        bool              // reject SaveConfigFile / DeleteConfigFile with 403 Forbidden
+	FailoverDrainDelay    time.Duration     // default 150*time.Millisecond, context-cancellable
+	PeerSchemes           map[string]string // optional per-peer "http"/"https" override keyed by satellite name
 }
 
 // compiledSnapshot holds an immutable, pre-sorted view of the compiled configuration
@@ -305,15 +307,16 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 //  2. fileMu
 //  3. mu
 type Daemon struct {
-	opts           Options
-	clk            clock.Clock
-	logger         *slog.Logger
-	client         *rpc.Client
-	startedAt      time.Time
-	leaseStore     store.LeaseStore
-	canonicalStore store.CanonicalConfigStore
-	peerSchemes    map[string]string
-	loadDirFn      func(string) (*config.CompiledConfig, config.ValidationResult, error)
+	opts              Options
+	clk               clock.Clock
+	logger            *slog.Logger
+	client            *rpc.Client
+	startedAt         time.Time
+	leaseStore        store.LeaseStore
+	canonicalStore    store.CanonicalConfigStore
+	excludedCanonical canonicalExclusions
+	peerSchemes       map[string]string
+	loadDirFn         func(string) (*config.CompiledConfig, config.ValidationResult, error)
 
 	// Lock-free atomic state for high-frequency readers (/rpc/ping, ConfigObjects, etc.).
 	snapshot       atomic.Pointer[compiledSnapshot]
@@ -326,21 +329,20 @@ type Daemon struct {
 	fileMu      sync.RWMutex
 	mu          sync.RWMutex
 
-	active          bool
-	peerMissed      int
-	peerHealthy     bool
-	peerInfo        *domain.DaemonInfo
-	peerLeaderEpoch int64
-	peerSchedEpoch  int64
-	cfg             *config.CompiledConfig
-	lastVal         config.ValidationResult
-	loadedAt        time.Time
-	satellites      map[string]*satState
-	arbiters        map[string]*satState
-	hostRoutes      map[string]string
-	lastDisHash     string
-	edges           []graph.Edge
-	syncedCanonical map[string]bool
+	active               bool
+	canonicalSyncPending bool
+	peerMissed           int
+	peerHealthy          bool
+	peerHealthyStreak    int
+	peerInfo             *domain.DaemonInfo
+	peerLeaderEpoch      int64
+	peerSchedEpoch       int64
+	cfg                  *config.CompiledConfig
+	satellites           map[string]*satState
+	arbiters             map[string]*satState
+	hostRoutes           map[string]string
+	pushedHostOwners     map[string]string
+	syncedCanonical      map[string]bool
 }
 
 // New constructs an Arbiter and validates the initial configuration directory.
@@ -370,6 +372,11 @@ func New(opts Options) (*Daemon, error) {
 		opts.FailoverDrainDelay = defaultFailoverDrainDelay
 	}
 	opts.PeerArbiterURL = strings.TrimRight(strings.TrimSpace(opts.PeerArbiterURL), "/")
+	opts.SatellitesFile = strings.TrimSpace(opts.SatellitesFile)
+	excludedCanonical := buildCanonicalExclusions(opts.SatellitesFile, opts.ExcludeCanonicalFiles)
+	loadFn := func(dir string) (*config.CompiledConfig, config.ValidationResult, error) {
+		return loadDirectoryWithSatellites(dir, opts.SatellitesFile)
+	}
 
 	var peerSchemes map[string]string
 	if len(opts.PeerSchemes) > 0 {
@@ -419,7 +426,7 @@ func New(opts Options) (*Daemon, error) {
 					logger.Warn("failed to ensure config dir for canonical sync", "err", mkErr)
 				}
 			}
-			if _, matErr := materializeCanonicalFiles(opts.ConfigDir, files, syncedCanonical, config.LoadDirectory); matErr != nil {
+			if _, matErr := materializeCanonicalFiles(opts.ConfigDir, files, syncedCanonical, excludedCanonical, loadFn, logger); matErr != nil {
 				if opts.ReadOnlyConfig {
 					logger.Warn("skipping canonical config materialization on read-only config dir", "err", matErr)
 				} else {
@@ -431,7 +438,7 @@ func New(opts Options) (*Daemon, error) {
 		}
 	}
 
-	compiled, val, err := config.LoadDirectory(opts.ConfigDir)
+	compiled, val, err := loadFn(opts.ConfigDir)
 	if err != nil {
 		return nil, fmt.Errorf("load config %s: %w", opts.ConfigDir, err)
 	}
@@ -440,24 +447,23 @@ func New(opts Options) (*Daemon, error) {
 	snap := buildCompiledSnapshot(compiled, val, now)
 
 	d := &Daemon{
-		opts:            opts,
-		clk:             opts.Clock,
-		logger:          logger,
-		client:          client,
-		startedAt:       now,
-		leaseStore:      leaseStore,
-		canonicalStore:  canonicalStore,
-		peerSchemes:     peerSchemes,
-		loadDirFn:       config.LoadDirectory,
-		active:          initialActive,
-		cfg:             compiled,
-		lastVal:         val,
-		loadedAt:        now,
-		satellites:      make(map[string]*satState),
-		arbiters:        make(map[string]*satState),
-		hostRoutes:      make(map[string]string),
-		edges:           snap.edges,
-		syncedCanonical: syncedCanonical,
+		opts:              opts,
+		clk:               opts.Clock,
+		logger:            logger,
+		client:            client,
+		startedAt:         now,
+		leaseStore:        leaseStore,
+		canonicalStore:    canonicalStore,
+		excludedCanonical: excludedCanonical,
+		peerSchemes:       peerSchemes,
+		loadDirFn:         loadFn,
+		active:            initialActive,
+		cfg:               compiled,
+		satellites:        make(map[string]*satState),
+		arbiters:          make(map[string]*satState),
+		hostRoutes:        make(map[string]string),
+		pushedHostOwners:  make(map[string]string),
+		syncedCanonical:   syncedCanonical,
 	}
 	d.snapshot.Store(snap)
 	d.activeAtomic.Store(initialActive)
@@ -501,7 +507,7 @@ func (d *Daemon) loadDir(dir string) (*config.CompiledConfig, config.ValidationR
 	if d.loadDirFn != nil {
 		return d.loadDirFn(dir)
 	}
-	return config.LoadDirectory(dir)
+	return loadDirectoryWithSatellites(dir, d.opts.SatellitesFile)
 }
 
 // Active reports whether this Arbiter is currently the active dispatcher.
@@ -525,7 +531,6 @@ func (d *Daemon) setActiveLocked(active bool) {
 }
 
 func (d *Daemon) clearPushedMarkersLocked() {
-	d.lastDisHash = ""
 	for _, sat := range d.satellites {
 		sat.clearPushed()
 	}
@@ -596,6 +601,11 @@ func (d *Daemon) rebuildSatellitesLocked(compiled *config.CompiledConfig) {
 	}
 	d.satellites = next
 	d.arbiters = nextArbs
+	for host, owner := range d.pushedHostOwners {
+		if _, ok := next[owner]; !ok {
+			delete(d.pushedHostOwners, host)
+		}
+	}
 }
 
 func optsOrConfigSatellites(override, fromCfg []domain.SatelliteConfig) []domain.SatelliteConfig {
@@ -662,9 +672,6 @@ func (d *Daemon) reloadLocked(forceRepush bool) (rpc.ReloadResponse, error) {
 
 	d.mu.Lock()
 	d.cfg = compiled
-	d.lastVal = val
-	d.loadedAt = now
-	d.edges = snap.edges
 	d.rebuildSatellitesLocked(compiled)
 	if forceRepush {
 		d.clearPushedMarkersLocked()

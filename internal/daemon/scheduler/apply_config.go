@@ -9,6 +9,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
@@ -22,6 +24,10 @@ import (
 // Serialized via configMu with monotonic LeaderEpoch/SchedulerEpoch fencing, 2-phase ordered drain,
 // and fail-closed multi-Broker retention hydration for cold starts, failovers, and rebalances.
 func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
+	return d.applyConfig(d.baseContext(), req)
+}
+
+func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) error {
 	d.configMu.Lock()
 	defer d.configMu.Unlock()
 
@@ -41,18 +47,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 	// Phase 2 clears draining and completes demotion).
 	if !req.Active {
 		d.mu.Lock()
-		if req.LeaderEpoch > curLeader {
-			d.leaderEpoch.Store(req.LeaderEpoch)
-		}
-		if req.SchedulerEpoch > curSched {
-			d.schedulerEpoch.Store(req.SchedulerEpoch)
-		}
-		if req.ConfigHash != "" {
-			d.configHash = req.ConfigHash
-			d.configHashVal.Store(req.ConfigHash)
-		}
-		d.draining.Store(req.Drain)
-		d.demoteLocked()
+		d.applyDemotionLocked(req, curLeader, curSched)
 		d.mu.Unlock()
 		return nil
 	}
@@ -61,77 +56,25 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 	// Surviving active schedulers NEVER overwrite live state on already-owned hosts during peer failover.
 	d.mu.Lock()
 	wasActive := d.active
-	existingHostCount := len(d.hosts)
-	fullHydrate := !wasActive || existingHostCount == 0
-
-	var hostsToHydrate []string
-	newlyAcquiredHosts := make(map[string]bool)
-	var allSliceHosts []string
-	if req.Slice != nil {
-		allSliceHosts = make([]string, len(req.Slice.Hosts))
-		for i, h := range req.Slice.Hosts {
-			allSliceHosts[i] = h.Name
-		}
-		if fullHydrate {
-			hostsToHydrate = make([]string, len(req.Slice.Hosts))
-			for i, h := range req.Slice.Hosts {
-				hostsToHydrate[i] = h.Name
-				newlyAcquiredHosts[h.Name] = true
-			}
-		} else {
-			for _, h := range req.Slice.Hosts {
-				if _, existed := d.hosts[h.Name]; !existed {
-					hostsToHydrate = append(hostsToHydrate, h.Name)
-					newlyAcquiredHosts[h.Name] = true
-				}
-			}
-		}
-	}
+	fullHydrate, allSliceHosts, hostsToHydrate, newlyAcquiredHosts := d.planHydrationHostsLocked(req)
 	d.mu.Unlock()
 
 	// Fetch retention OUTSIDE d.mu across ALL configured Brokers; FAIL CLOSED if all fail.
-	hydrated, err := d.fetchRetentionFromBrokers(req, fullHydrate, hostsToHydrate)
+	hydrated, err := d.fetchRetentionFromBrokers(ctx, req, fullHydrate, hostsToHydrate)
 	if err != nil {
 		return err
 	}
 
-	// Load pending durable notifications for owned/newly acquired hosts from Outbox.
-	var pendingOutbox []OutboxEntry
-	if req.Slice != nil && d.opts.Outbox != nil && (fullHydrate || len(hostsToHydrate) > 0) {
-		targetHosts := hostsToHydrate
-		if fullHydrate {
-			targetHosts = allSliceHosts
-		}
-		obCtx, cancel := context.WithTimeout(context.Background(), defaultOutboxOpTimeout)
-		var obErr error
-		if len(targetHosts) > 0 {
-			pendingOutbox, obErr = d.opts.Outbox.LoadPendingOutboxForHosts(obCtx, targetHosts, 1000)
-		} else {
-			pendingOutbox, obErr = d.opts.Outbox.LoadPendingOutbox(obCtx, d.opts.Name, 1000)
-		}
-		cancel()
-		if obErr != nil {
-			d.logger.Warn("load pending notification outbox failed", "err", obErr)
-		}
-	}
-
-	// Precompile triggers outside d.mu.
-	var compiledTrigs map[string]*trigger.CompiledTrigger
-	if req.Slice != nil {
-		compiledTrigs = make(map[string]*trigger.CompiledTrigger, len(req.Slice.Triggers))
-		for _, tr := range req.Slice.Triggers {
-			ct, err := trigger.Compile(tr)
-			if err != nil {
-				d.logger.Warn("ignoring invalid trigger", "trigger", tr.Name, "err", err)
-				continue
-			}
-			compiledTrigs[tr.Name] = ct
-		}
-	}
+	pendingOutbox, outboxLoadErr := d.loadPendingOutboxForSlice(ctx, req, fullHydrate, allSliceHosts, hostsToHydrate)
+	compiledTrigs := d.compileSliceTriggers(req.Slice)
 
 	var commit brokCommit
 	d.mu.Lock()
 
+	if req.HeartbeatLeaseTTL > 0 {
+		d.heartbeatLeaseTTLNano.Store(int64(req.HeartbeatLeaseTTL))
+		d.watchdogArmed.Store(true)
+	}
 	if req.LeaderEpoch > curLeader {
 		d.leaderEpoch.Store(req.LeaderEpoch)
 	}
@@ -154,25 +97,177 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 
 	slice := req.Slice
 	now := d.clk.Now()
-
-	var retainedHosts map[string]*domain.HostStatus
-	var retainedSvcs map[domain.ServiceKey]*domain.ServiceStatus
-	if hydrated != nil {
-		retainedHosts = make(map[string]*domain.HostStatus, len(hydrated.Hosts))
-		for i := range hydrated.Hosts {
-			h := hydrated.Hosts[i].Clone()
-			retainedHosts[h.Name] = h
-		}
-		retainedSvcs = make(map[domain.ServiceKey]*domain.ServiceStatus, len(hydrated.Services))
-		for i := range hydrated.Services {
-			s := hydrated.Services[i].Clone()
-			retainedSvcs[s.Key()] = s
-		}
+	if !wasActive || d.activatedAt.IsZero() {
+		d.activatedAt = now
 	}
+
+	retainedHosts, retainedSvcs := indexRetainedStatuses(hydrated)
 
 	d.configHash = req.ConfigHash
 	d.configHashVal.Store(req.ConfigHash)
-	d.userMacros = cloneStringMap(slice.UserMacros)
+	d.applySliceMetadataLocked(slice, compiledTrigs)
+
+	newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs := d.applySliceHostsAndServicesLocked(slice, fullHydrate, retainedHosts, retainedSvcs, now)
+
+	// Always prune dropped hosts' downtimes/acks/comments on partial reload, even when
+	// hydrated is nil (e.g. losing hosts without acquiring new ones or no brokers configured).
+	if !fullHydrate {
+		d.pruneDroppedObjectsLocked(newHostCfg)
+	}
+	if hydrated != nil {
+		d.applyHydratedRetentionLocked(hydrated, fullHydrate, newlyAcquiredHosts, newHostCfg, newHosts, newSvcs, now)
+	}
+
+	d.hostCfg = newHostCfg
+	d.hosts = newHosts
+	d.svcCfg = newSvcCfg
+	d.svcs = newSvcs
+	d.bpASTs = newBPs
+
+	d.rebuildFreshnessIndexLocked(newHostCfg, newSvcCfg)
+	d.rebuildActiveDowntimeIndexLocked()
+	d.rebuildGraphLocked()
+	if hydrated != nil {
+		graph.AnalyzeAt(d.depGraph, d.hosts, d.svcs, d.periods, now)
+	}
+
+	d.reconcileCheckScheduleLocked(slice, fullHydrate, now)
+
+	if len(pendingOutbox) > 0 {
+		d.enqueueLoadedOutboxEntriesLocked(pendingOutbox)
+	}
+	if outboxLoadErr != nil {
+		d.lastOutboxSweep = time.Time{}
+	} else if d.opts.Outbox != nil && (fullHydrate || len(hostsToHydrate) > 0) {
+		d.lastOutboxSweep = now
+	}
+
+	d.statHostCount.Store(int64(len(d.hosts)))
+	d.statServiceCount.Store(int64(len(d.svcs)))
+	d.syncQueueStatsLocked()
+
+	pending := []pendingBrok{{
+		typ:     domain.BrokInitialSync,
+		ts:      now,
+		payload: d.buildInitialSyncPayloadLocked(),
+	}}
+	commit = d.beginBrokCommitLocked(pending)
+	d.mu.Unlock()
+
+	d.finishBrokCommit(commit)
+	return nil
+}
+
+func (d *Daemon) applyDemotionLocked(req rpc.PushConfigRequest, curLeader, curSched int64) {
+	if req.HeartbeatLeaseTTL > 0 {
+		d.heartbeatLeaseTTLNano.Store(int64(req.HeartbeatLeaseTTL))
+		d.watchdogArmed.Store(true)
+	}
+	if req.LeaderEpoch > curLeader {
+		d.leaderEpoch.Store(req.LeaderEpoch)
+	}
+	if req.SchedulerEpoch > curSched {
+		d.schedulerEpoch.Store(req.SchedulerEpoch)
+	}
+	if req.ConfigHash != "" {
+		d.configHash = req.ConfigHash
+		d.configHashVal.Store(req.ConfigHash)
+	}
+	d.draining.Store(req.Drain)
+	d.demoteLocked()
+}
+
+func (d *Daemon) planHydrationHostsLocked(req rpc.PushConfigRequest) (fullHydrate bool, allSliceHosts, hostsToHydrate []string, newlyAcquiredHosts map[string]bool) {
+	fullHydrate = !d.active || len(d.hosts) == 0
+	newlyAcquiredHosts = make(map[string]bool)
+	if req.Slice == nil {
+		return fullHydrate, nil, nil, newlyAcquiredHosts
+	}
+	allSliceHosts = make([]string, len(req.Slice.Hosts))
+	for i, h := range req.Slice.Hosts {
+		allSliceHosts[i] = h.Name
+	}
+	if fullHydrate {
+		hostsToHydrate = make([]string, len(req.Slice.Hosts))
+		for i, h := range req.Slice.Hosts {
+			hostsToHydrate[i] = h.Name
+			newlyAcquiredHosts[h.Name] = true
+		}
+		return fullHydrate, allSliceHosts, hostsToHydrate, newlyAcquiredHosts
+	}
+	for _, h := range req.Slice.Hosts {
+		if _, existed := d.hosts[h.Name]; !existed {
+			hostsToHydrate = append(hostsToHydrate, h.Name)
+			newlyAcquiredHosts[h.Name] = true
+		}
+	}
+	return fullHydrate, allSliceHosts, hostsToHydrate, newlyAcquiredHosts
+}
+
+func (d *Daemon) loadPendingOutboxForSlice(ctx context.Context, req rpc.PushConfigRequest, fullHydrate bool, allSliceHosts, hostsToHydrate []string) ([]OutboxEntry, error) {
+	if req.Slice == nil || d.opts.Outbox == nil || (!fullHydrate && len(hostsToHydrate) == 0) {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	targetHosts := hostsToHydrate
+	if fullHydrate {
+		targetHosts = allSliceHosts
+	}
+	obCtx, cancel := context.WithTimeout(ctx, defaultOutboxOpTimeout)
+	defer cancel()
+	var (
+		entries []OutboxEntry
+		err     error
+	)
+	if len(targetHosts) > 0 {
+		entries, err = d.opts.Outbox.LoadPendingOutboxForHosts(obCtx, targetHosts, 1000)
+	} else {
+		entries, err = d.opts.Outbox.LoadPendingOutbox(obCtx, d.opts.Name, 1000)
+	}
+	if err != nil {
+		d.statErrors.Add(1)
+		d.logger.Error("load pending notification outbox failed; will retry on next tick", "err", err)
+	}
+	return entries, err
+}
+
+func (d *Daemon) compileSliceTriggers(slice *domain.RealmConfigSlice) map[string]*trigger.CompiledTrigger {
+	if slice == nil {
+		return nil
+	}
+	compiledTrigs := make(map[string]*trigger.CompiledTrigger, len(slice.Triggers))
+	for _, tr := range slice.Triggers {
+		ct, err := trigger.Compile(tr)
+		if err != nil {
+			d.logger.Warn("ignoring invalid trigger", "trigger", tr.Name, "err", err)
+			continue
+		}
+		compiledTrigs[tr.Name] = ct
+	}
+	return compiledTrigs
+}
+
+func indexRetainedStatuses(hydrated *domain.RetentionSnapshot) (map[string]*domain.HostStatus, map[domain.ServiceKey]*domain.ServiceStatus) {
+	if hydrated == nil {
+		return nil, nil
+	}
+	retainedHosts := make(map[string]*domain.HostStatus, len(hydrated.Hosts))
+	for i := range hydrated.Hosts {
+		h := hydrated.Hosts[i].Clone()
+		retainedHosts[h.Name] = h
+	}
+	retainedSvcs := make(map[domain.ServiceKey]*domain.ServiceStatus, len(hydrated.Services))
+	for i := range hydrated.Services {
+		s := hydrated.Services[i].Clone()
+		retainedSvcs[s.Key()] = s
+	}
+	return retainedHosts, retainedSvcs
+}
+
+func (d *Daemon) applySliceMetadataLocked(slice *domain.RealmConfigSlice, compiledTrigs map[string]*trigger.CompiledTrigger) {
+	d.userMacros = domain.CloneStringMap(slice.UserMacros)
 	d.commands = make(map[string]domain.Command, len(slice.Commands))
 	for _, c := range slice.Commands {
 		d.commands[c.Name] = c
@@ -242,7 +337,21 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 	for _, m := range slice.MacroModulations {
 		d.macroMods[m.Name] = m.Clone()
 	}
+}
 
+func (d *Daemon) applySliceHostsAndServicesLocked(
+	slice *domain.RealmConfigSlice,
+	fullHydrate bool,
+	retainedHosts map[string]*domain.HostStatus,
+	retainedSvcs map[domain.ServiceKey]*domain.ServiceStatus,
+	now time.Time,
+) (
+	map[string]domain.Host,
+	map[string]*domain.HostStatus,
+	map[domain.ServiceKey]domain.Service,
+	map[domain.ServiceKey]*domain.ServiceStatus,
+	map[domain.ServiceKey]bprule.Node,
+) {
 	newHostCfg := make(map[string]domain.Host, len(slice.Hosts))
 	newHosts := make(map[string]*domain.HostStatus, len(slice.Hosts))
 	for _, rawH := range slice.Hosts {
@@ -252,8 +361,8 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 			existing.Alias = h.Alias
 			existing.Address = h.Address
 			existing.Realm = h.Realm
-			existing.HostGroups = cloneStrings(h.HostGroups)
-			existing.Parents = cloneStrings(h.Parents)
+			existing.HostGroups = domain.CloneStrings(h.HostGroups)
+			existing.Parents = domain.CloneStrings(h.Parents)
 			existing.MaxAttempts = h.MaxCheckAttempts
 			existing.BusinessImpact = h.BusinessImpact
 			existing.CheckCommand = h.CheckCommand
@@ -265,7 +374,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 			existing.IconImage = h.IconImage
 			existing.IconImageAlt = h.IconImageAlt
 			existing.Coords2D = h.Coords2D
-			existing.CustomVars = cloneStringMap(h.CustomVars)
+			existing.CustomVars = domain.CloneStringMap(h.CustomVars)
 			existing.SchedulerName = d.opts.Name
 			existing.UpdatedAt = now
 			if fullHydrate {
@@ -280,8 +389,8 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 				Alias:                   h.Alias,
 				Address:                 h.Address,
 				Realm:                   h.Realm,
-				HostGroups:              cloneStrings(h.HostGroups),
-				Parents:                 cloneStrings(h.Parents),
+				HostGroups:              domain.CloneStrings(h.HostGroups),
+				Parents:                 domain.CloneStrings(h.Parents),
 				State:                   domain.HostPending,
 				StateType:               domain.StateSoft,
 				LastHardState:           domain.HostPending,
@@ -302,9 +411,10 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 				IconImageAlt:            h.IconImageAlt,
 				Coords2D:                h.Coords2D,
 				SchedulerName:           d.opts.Name,
-				CustomVars:              cloneStringMap(h.CustomVars),
+				CustomVars:              domain.CloneStringMap(h.CustomVars),
 				UpdatedAt:               now,
 			}
+			fsm.ApplyInitialHostState(st, h)
 			if rh, okR := retainedHosts[h.Name]; okR {
 				applyRetainedHostFields(st, rh)
 			}
@@ -327,7 +437,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 		if existing, ok := d.svcs[k]; ok {
 			existing.DisplayName = s.DisplayName
 			existing.Realm = s.Realm
-			existing.ServiceGroups = cloneStrings(s.ServiceGroups)
+			existing.ServiceGroups = domain.CloneStrings(s.ServiceGroups)
 			existing.MaxAttempts = s.MaxCheckAttempts
 			existing.BusinessImpact = s.BusinessImpact
 			existing.BPRule = s.BPRule
@@ -340,7 +450,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 			existing.IconImage = s.IconImage
 			existing.IconImageAlt = s.IconImageAlt
 			existing.Coords2D = s.Coords2D
-			existing.CustomVars = cloneStringMap(s.CustomVars)
+			existing.CustomVars = domain.CloneStringMap(s.CustomVars)
 			existing.SchedulerName = d.opts.Name
 			existing.UpdatedAt = now
 			if fullHydrate {
@@ -355,7 +465,7 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 				Description:             s.Description,
 				DisplayName:             s.DisplayName,
 				Realm:                   s.Realm,
-				ServiceGroups:           cloneStrings(s.ServiceGroups),
+				ServiceGroups:           domain.CloneStrings(s.ServiceGroups),
 				State:                   domain.ServicePending,
 				StateType:               domain.StateSoft,
 				LastHardState:           domain.ServicePending,
@@ -377,206 +487,384 @@ func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 				IconImageAlt:            s.IconImageAlt,
 				Coords2D:                s.Coords2D,
 				SchedulerName:           d.opts.Name,
-				CustomVars:              cloneStringMap(s.CustomVars),
+				CustomVars:              domain.CloneStringMap(s.CustomVars),
 				UpdatedAt:               now,
 			}
+			fsm.ApplyInitialServiceState(st, s)
 			if rs, okR := retainedSvcs[k]; okR {
 				applyRetainedServiceFields(st, rs)
 			}
 			newSvcs[k] = st
 		}
 	}
+	return newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs
+}
 
-	if hydrated != nil {
-		if fullHydrate {
-			d.downtimes = make(map[string]domain.Downtime, len(hydrated.Downtimes))
-			d.acks = make(map[string]domain.Acknowledgement, len(hydrated.Acknowledgements))
-			d.comments = make(map[string]domain.Comment, len(hydrated.Comments))
-			d.contactDowntimes = make(map[string]domain.ContactDowntime, len(hydrated.ContactDowntimes))
-		} else {
-			for id, dt := range d.downtimes {
-				if _, ok := newHostCfg[dt.HostName]; !ok {
-					delete(d.downtimes, id)
-				}
-			}
-			for id, ack := range d.acks {
-				if _, ok := newHostCfg[ack.HostName]; !ok {
-					delete(d.acks, id)
-				}
-			}
-			for id, c := range d.comments {
-				if _, ok := newHostCfg[c.HostName]; !ok {
-					delete(d.comments, id)
-				}
-			}
+func (d *Daemon) pruneDroppedObjectsLocked(newHostCfg map[string]domain.Host) {
+	for id, dt := range d.downtimes {
+		if _, ok := newHostCfg[dt.HostName]; !ok {
+			delete(d.downtimes, id)
 		}
+	}
+	for id, ack := range d.acks {
+		if _, ok := newHostCfg[ack.HostName]; !ok {
+			delete(d.acks, id)
+		}
+	}
+	for id, c := range d.comments {
+		if _, ok := newHostCfg[c.HostName]; !ok {
+			delete(d.comments, id)
+		}
+	}
+}
 
-		hostDTDepth := make(map[string]int)
-		svcDTDepth := make(map[domain.ServiceKey]int)
-		for _, dt := range hydrated.Downtimes {
-			if dt.Cancelled {
-				continue
-			}
-			if _, ok := newHostCfg[dt.HostName]; !ok {
-				continue
-			}
-			if !fullHydrate && !newlyAcquiredHosts[dt.HostName] {
-				continue
-			}
-			d.downtimes[dt.ID] = dt
-			if dt.Active || (!now.Before(dt.StartTime) && now.Before(dt.EndTime)) {
-				if dt.ObjectType == domain.ObjectHost {
-					hostDTDepth[dt.HostName]++
-				} else {
-					svcDTDepth[domain.ServiceKey{HostName: dt.HostName, Description: dt.ServiceDesc}]++
-				}
-			}
+func (d *Daemon) applyHydratedRetentionLocked(
+	hydrated *domain.RetentionSnapshot,
+	fullHydrate bool,
+	newlyAcquiredHosts map[string]bool,
+	newHostCfg map[string]domain.Host,
+	newHosts map[string]*domain.HostStatus,
+	newSvcs map[domain.ServiceKey]*domain.ServiceStatus,
+	now time.Time,
+) {
+	if fullHydrate {
+		d.downtimes = make(map[string]domain.Downtime, len(hydrated.Downtimes))
+		d.acks = make(map[string]domain.Acknowledgement, len(hydrated.Acknowledgements))
+		d.comments = make(map[string]domain.Comment, len(hydrated.Comments))
+		d.contactDowntimes = make(map[string]domain.ContactDowntime, len(hydrated.ContactDowntimes))
+	}
+
+	hostDTDepth := make(map[string]int)
+	svcDTDepth := make(map[domain.ServiceKey]int)
+	for _, dt := range hydrated.Downtimes {
+		if dt.Cancelled {
+			continue
 		}
-		for name, depth := range hostDTDepth {
-			if st, ok := newHosts[name]; ok && depth > st.DowntimeDepth {
-				st.DowntimeDepth = depth
-				st.InDowntime = true
-			}
+		if _, ok := newHostCfg[dt.HostName]; !ok {
+			continue
 		}
-		for k, depth := range svcDTDepth {
-			if st, ok := newSvcs[k]; ok && depth > st.DowntimeDepth {
-				st.DowntimeDepth = depth
-				st.InDowntime = true
-			}
+		if !fullHydrate && !newlyAcquiredHosts[dt.HostName] {
+			continue
 		}
-		for _, ack := range hydrated.Acknowledgements {
-			if !ack.Active {
-				continue
-			}
-			if _, ok := newHostCfg[ack.HostName]; !ok {
-				continue
-			}
-			if !fullHydrate && !newlyAcquiredHosts[ack.HostName] {
-				continue
-			}
-			d.acks[ack.ID] = ack
-			if ack.ObjectType == domain.ObjectHost {
-				if st, ok := newHosts[ack.HostName]; ok {
-					st.Acknowledged = true
-				}
+		// Compute active window strictly from now instead of trusting stale dt.Active.
+		dt.Active = !now.Before(dt.StartTime) && now.Before(dt.EndTime)
+		d.downtimes[dt.ID] = dt
+		if dt.Active {
+			if dt.ObjectType == domain.ObjectHost {
+				hostDTDepth[dt.HostName]++
 			} else {
-				if st, ok := newSvcs[domain.ServiceKey{HostName: ack.HostName, Description: ack.ServiceDesc}]; ok {
-					st.Acknowledged = true
+				svcDTDepth[domain.ServiceKey{HostName: dt.HostName, Description: dt.ServiceDesc}]++
+			}
+		}
+	}
+	for name, depth := range hostDTDepth {
+		if st, ok := newHosts[name]; ok && depth > st.DowntimeDepth {
+			st.DowntimeDepth = depth
+			st.InDowntime = true
+		}
+	}
+	for k, depth := range svcDTDepth {
+		if st, ok := newSvcs[k]; ok && depth > st.DowntimeDepth {
+			st.DowntimeDepth = depth
+			st.InDowntime = true
+		}
+	}
+	for _, ack := range hydrated.Acknowledgements {
+		if !ack.Active {
+			continue
+		}
+		if _, ok := newHostCfg[ack.HostName]; !ok {
+			continue
+		}
+		if !fullHydrate && !newlyAcquiredHosts[ack.HostName] {
+			continue
+		}
+		d.acks[ack.ID] = ack
+		if ack.ObjectType == domain.ObjectHost {
+			if st, ok := newHosts[ack.HostName]; ok {
+				st.Acknowledged = true
+			}
+		} else {
+			if st, ok := newSvcs[domain.ServiceKey{HostName: ack.HostName, Description: ack.ServiceDesc}]; ok {
+				st.Acknowledged = true
+			}
+		}
+	}
+	for _, c := range hydrated.Comments {
+		if _, ok := newHostCfg[c.HostName]; !ok {
+			continue
+		}
+		if !fullHydrate && !newlyAcquiredHosts[c.HostName] {
+			continue
+		}
+		d.comments[c.ID] = c
+	}
+	for _, cd := range hydrated.ContactDowntimes {
+		if cd.Cancelled {
+			continue
+		}
+		cd.Active = !now.Before(cd.StartTime) && now.Before(cd.EndTime)
+		d.contactDowntimes[cd.ID] = cd
+	}
+}
+
+func (d *Daemon) rebuildFreshnessIndexLocked(newHostCfg map[string]domain.Host, newSvcCfg map[domain.ServiceKey]domain.Service) {
+	var freshHosts []string
+	var freshSvcs []domain.ServiceKey
+	activeFreshKeys := make(map[string]struct{})
+	for name, h := range newHostCfg {
+		if h.CheckFreshness && h.FreshnessThreshold > 0 && h.CheckCommand != "" {
+			freshHosts = append(freshHosts, name)
+			activeFreshKeys[checkItemKey(domain.ObjectHost, name, "")] = struct{}{}
+		}
+	}
+	sort.Strings(freshHosts)
+	for k, s := range newSvcCfg {
+		if s.CheckFreshness && s.FreshnessThreshold > 0 && s.CheckCommand != "" && s.BPRule == "" {
+			freshSvcs = append(freshSvcs, k)
+			activeFreshKeys[checkItemKey(domain.ObjectService, k.HostName, k.Description)] = struct{}{}
+		}
+	}
+	sort.Slice(freshSvcs, func(i, j int) bool {
+		if freshSvcs[i].HostName != freshSvcs[j].HostName {
+			return freshSvcs[i].HostName < freshSvcs[j].HostName
+		}
+		return freshSvcs[i].Description < freshSvcs[j].Description
+	})
+	d.freshHosts = freshHosts
+	d.freshSvcs = freshSvcs
+	for key := range d.lastFreshnessTrigger {
+		if _, ok := activeFreshKeys[key]; !ok {
+			delete(d.lastFreshnessTrigger, key)
+		}
+	}
+}
+
+func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fullHydrate bool, now time.Time) {
+	if fullHydrate {
+		d.heaps = make(map[string]*checkHeap)
+		d.queuedKeys = make(map[string]*scheduledItem)
+		d.checkActiveMods = make(map[string][]string)
+
+		idx := 0
+		total := len(slice.Hosts) + len(slice.Services)
+		spread := func(i int) time.Duration {
+			if total <= 1 {
+				return 0
+			}
+			return time.Duration(i) * defaultStartupSpread / time.Duration(total)
+		}
+		for _, h := range slice.Hosts {
+			st := d.hosts[h.Name]
+			if st.ActiveChecksEnabled && h.CheckCommand != "" {
+				due := now.Add(spread(idx))
+				idx++
+				d.scheduleItemLocked(domain.ObjectHost, h.Name, "", h.Realm, due, false)
+				st.NextCheck = &due
+			}
+		}
+		for _, s := range slice.Services {
+			if s.BPRule != "" {
+				continue
+			}
+			st := d.svcs[s.Key()]
+			if st.ActiveChecksEnabled && s.CheckCommand != "" {
+				due := now.Add(spread(idx))
+				idx++
+				d.scheduleItemLocked(domain.ObjectService, s.HostName, s.Description, s.Realm, due, false)
+				st.NextCheck = &due
+			}
+		}
+		return
+	}
+
+	// Reload/rebalance while active: preserve existing NextCheck and keep in-flight checks intact.
+	if d.heaps == nil {
+		d.heaps = make(map[string]*checkHeap)
+	}
+	inflightKeys := make(map[string]struct{}, len(d.inflight))
+	for _, lease := range d.inflight {
+		inflightKeys[checkItemKey(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc)] = struct{}{}
+	}
+
+	for key, item := range d.queuedKeys {
+		keep := false
+		if item.objectType == domain.ObjectHost {
+			if cfg, ok := d.hostCfg[item.hostName]; ok {
+				if st, okS := d.hosts[item.hostName]; okS && st.ActiveChecksEnabled && cfg.CheckCommand != "" {
+					keep = true
+				}
+			}
+		} else {
+			sk := domain.ServiceKey{HostName: item.hostName, Description: item.svcDesc}
+			if cfg, ok := d.svcCfg[sk]; ok && cfg.BPRule == "" {
+				if st, okS := d.svcs[sk]; okS && st.ActiveChecksEnabled && cfg.CheckCommand != "" {
+					keep = true
 				}
 			}
 		}
-		for _, c := range hydrated.Comments {
-			if _, ok := newHostCfg[c.HostName]; !ok {
-				continue
-			}
-			if !fullHydrate && !newlyAcquiredHosts[c.HostName] {
-				continue
-			}
-			d.comments[c.ID] = c
-		}
-		for _, cd := range hydrated.ContactDowntimes {
-			if cd.Cancelled {
-				continue
-			}
-			cd.Active = !now.Before(cd.StartTime) && now.Before(cd.EndTime)
-			d.contactDowntimes[cd.ID] = cd
+		if !keep {
+			d.removeScheduledItemLocked(key)
 		}
 	}
-
-	d.hostCfg = newHostCfg
-	d.hosts = newHosts
-	d.svcCfg = newSvcCfg
-	d.svcs = newSvcs
-	d.bpASTs = newBPs
-
-	d.rebuildActiveDowntimeIndexLocked()
-	d.rebuildGraphLocked()
-	if hydrated != nil {
-		graph.Analyze(d.depGraph, d.hosts, d.svcs)
-	}
-
-	d.heap = nil
-	d.queuedKeys = make(map[string]*scheduledItem)
-	heap.Init(&d.heap)
-
-	idx := 0
-	total := len(slice.Hosts) + len(slice.Services)
-	spread := func(i int) time.Duration {
-		if total <= 1 {
-			return 0
+	for key := range d.checkActiveMods {
+		if _, queued := d.queuedKeys[key]; queued {
+			continue
 		}
-		return time.Duration(i) * defaultStartupSpread / time.Duration(total)
+		if _, flying := inflightKeys[key]; flying {
+			continue
+		}
+		delete(d.checkActiveMods, key)
 	}
+
+	var needSchedule []scheduledItem
 	for _, h := range slice.Hosts {
 		st := d.hosts[h.Name]
-		if st.ActiveChecksEnabled && h.CheckCommand != "" {
-			due := now.Add(spread(idx))
-			idx++
-			d.scheduleItemLocked(domain.ObjectHost, h.Name, "", h.Realm, due, false)
-			st.NextCheck = &due
+		if !st.ActiveChecksEnabled || h.CheckCommand == "" {
+			continue
 		}
+		key := checkItemKey(domain.ObjectHost, h.Name, "")
+		if existing, ok := d.queuedKeys[key]; ok {
+			d.updateItemRealmLocked(existing, h.Realm)
+			continue
+		}
+		if _, flying := inflightKeys[key]; flying {
+			continue
+		}
+		if st.NextCheck != nil && !st.NextCheck.IsZero() {
+			due := *st.NextCheck
+			d.scheduleItemLocked(domain.ObjectHost, h.Name, "", h.Realm, due, false)
+			continue
+		}
+		needSchedule = append(needSchedule, scheduledItem{objectType: domain.ObjectHost, hostName: h.Name, realm: h.Realm})
 	}
 	for _, s := range slice.Services {
 		if s.BPRule != "" {
 			continue
 		}
 		st := d.svcs[s.Key()]
-		if st.ActiveChecksEnabled && s.CheckCommand != "" {
-			due := now.Add(spread(idx))
-			idx++
-			d.scheduleItemLocked(domain.ObjectService, s.HostName, s.Description, s.Realm, due, false)
-			st.NextCheck = &due
+		if !st.ActiveChecksEnabled || s.CheckCommand == "" {
+			continue
 		}
+		key := checkItemKey(domain.ObjectService, s.HostName, s.Description)
+		if existing, ok := d.queuedKeys[key]; ok {
+			d.updateItemRealmLocked(existing, s.Realm)
+			continue
+		}
+		if _, flying := inflightKeys[key]; flying {
+			continue
+		}
+		if st.NextCheck != nil && !st.NextCheck.IsZero() {
+			due := *st.NextCheck
+			d.scheduleItemLocked(domain.ObjectService, s.HostName, s.Description, s.Realm, due, false)
+			continue
+		}
+		needSchedule = append(needSchedule, scheduledItem{objectType: domain.ObjectService, hostName: s.HostName, svcDesc: s.Description, realm: s.Realm})
 	}
 
-	if len(pendingOutbox) > 0 {
-		existingKeys := make(map[string]bool, d.actionCount+len(d.inflightAct))
-		for i := range d.actionCount {
-			qa := d.actionBuf[(d.actionHead+i)%len(d.actionBuf)]
+	totalNew := len(needSchedule)
+	for i, it := range needSchedule {
+		var offset time.Duration
+		if totalNew > 1 {
+			offset = time.Duration(i) * defaultStartupSpread / time.Duration(totalNew)
+		}
+		due := now.Add(offset)
+		d.scheduleItemLocked(it.objectType, it.hostName, it.svcDesc, it.realm, due, false)
+		if it.objectType == domain.ObjectHost {
+			if st, ok := d.hosts[it.hostName]; ok {
+				st.NextCheck = &due
+			}
+		} else {
+			if st, ok := d.svcs[domain.ServiceKey{HostName: it.hostName, Description: it.svcDesc}]; ok {
+				st.NextCheck = &due
+			}
+		}
+	}
+}
+
+func (d *Daemon) enqueueLoadedOutboxEntriesLocked(entries []OutboxEntry) {
+	existingKeys := make(map[string]bool, d.actionCount+len(d.inflightAct))
+	existingIDs := make(map[string]bool, d.actionCount+len(d.inflightAct))
+	for _, q := range d.actionQueues {
+		if q == nil || q.count == 0 {
+			continue
+		}
+		capBuf := len(q.buf)
+		for i := range q.count {
+			qa := q.buf[(q.head+i)%capBuf]
 			if qa.idempotencyKey != "" {
 				existingKeys[qa.idempotencyKey] = true
 			}
-		}
-		for _, ia := range d.inflightAct {
-			if ia.item.idempotencyKey != "" {
-				existingKeys[ia.item.idempotencyKey] = true
+			if qa.req.ID != "" {
+				existingIDs[qa.req.ID] = true
 			}
 		}
-		for _, entry := range pendingOutbox {
-			if entry.IdempotencyKey != "" && existingKeys[entry.IdempotencyKey] {
-				continue
+	}
+	for _, ia := range d.inflightAct {
+		if ia.item.idempotencyKey != "" {
+			existingKeys[ia.item.idempotencyKey] = true
+		}
+		if ia.item.req.ID != "" {
+			existingIDs[ia.item.req.ID] = true
+		}
+	}
+	for _, entry := range entries {
+		hCfg, owned := d.hostCfg[entry.Request.HostName]
+		if !owned {
+			continue
+		}
+		req := entry.Request
+		if req.ID == "" {
+			req.ID = entry.ID
+		}
+		if req.ID == "" {
+			req.ID = uuid.NewString()
+		}
+		if existingIDs[req.ID] || (entry.IdempotencyKey != "" && existingKeys[entry.IdempotencyKey]) {
+			continue
+		}
+		if req.Realm == "" {
+			if req.ObjectType == domain.ObjectService && req.ServiceDesc != "" {
+				if sCfg, ok := d.svcCfg[domain.ServiceKey{HostName: req.HostName, Description: req.ServiceDesc}]; ok {
+					req.Realm = sCfg.Realm
+				}
 			}
-			maxTries := entry.MaxAttempts
-			if maxTries <= 0 {
-				maxTries = d.opts.MaxNotificationAttempts
+			if req.Realm == "" {
+				req.Realm = hCfg.Realm
 			}
-			d.pushActionLocked(queuedAction{
-				req:            entry.Request,
-				idempotencyKey: entry.IdempotencyKey,
-				attempts:       entry.Attempts,
-				maxAttempts:    maxTries,
-				notBefore:      entry.NextAttemptAt,
-			})
+		}
+		req.Scheduler = d.opts.Name
+		maxTries := entry.MaxAttempts
+		if maxTries <= 0 {
+			maxTries = d.opts.MaxNotificationAttempts
+		}
+		if d.pushActionLocked(queuedAction{
+			req:            req,
+			idempotencyKey: entry.IdempotencyKey,
+			attempts:       entry.Attempts,
+			maxAttempts:    maxTries,
+			notBefore:      entry.NextAttemptAt,
+		}) {
+			existingIDs[req.ID] = true
 			if entry.IdempotencyKey != "" {
 				existingKeys[entry.IdempotencyKey] = true
 			}
 		}
 	}
+}
 
-	d.statHostCount.Store(int64(len(d.hosts)))
-	d.statServiceCount.Store(int64(len(d.svcs)))
-	d.syncQueueStatsLocked()
-
-	pending := []pendingBrok{{
-		typ:     domain.BrokInitialSync,
-		ts:      now,
-		payload: d.buildInitialSyncPayloadLocked(),
-	}}
-	commit = d.beginBrokCommitLocked(pending)
-	d.mu.Unlock()
-
-	d.finishBrokCommit(commit)
-	return nil
+func (d *Daemon) removeScheduledItemLocked(key string) {
+	item, ok := d.queuedKeys[key]
+	if !ok {
+		return
+	}
+	delete(d.queuedKeys, key)
+	if h := d.heaps[item.realmKey]; h != nil && item.index >= 0 && item.index < h.Len() {
+		heap.Remove(h, item.index)
+		if h.Len() == 0 {
+			delete(d.heaps, item.realmKey)
+		}
+	}
 }
 
 func (d *Daemon) rebuildActiveDowntimeIndexLocked() {
@@ -643,6 +931,15 @@ func (d *Daemon) rebuildGraphLocked() {
 		for _, dep := range compiled.Dependencies {
 			bpByDep[dep] = append(bpByDep[dep], k)
 		}
+	}
+	order, err := bprule.TopologicalOrder(d.bpASTs)
+	if err != nil {
+		d.bpOrder = nil
+		d.bpCyclic = true
+		d.logger.Warn("bp_rule dependency cycle detected; falling back to bounded iterative evaluation", "err", err)
+	} else {
+		d.bpOrder = order
+		d.bpCyclic = false
 	}
 	d.bpCompiled = bpCompiled
 	d.bpByDep = bpByDep

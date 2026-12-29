@@ -22,7 +22,13 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
   const canOperate = user.role === 'admin' || user.role === 'operator';
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
-  const { data: contactDowntimes = [], isLoading: loadingDowntimes } = useQuery({
+  const {
+    data: contactDowntimes = [],
+    isLoading: loadingDowntimes,
+    isError: isDowntimesError,
+    error: downtimesError,
+    refetch: refetchDowntimes,
+  } = useQuery({
     queryKey: ['contact-downtimes'],
     queryFn: api.listContactDowntimes,
     refetchInterval,
@@ -279,6 +285,25 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
           {dtError}
         </div>
       )}
+      {isDowntimesError && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+        >
+          <span>
+            {downtimesError instanceof Error
+              ? downtimesError.message
+              : 'Failed to load contact downtimes.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => void refetchDowntimes()}
+            className="rounded-md border border-rose-500/40 px-2 py-0.5 font-medium hover:bg-rose-500/20"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
         <table className="w-full text-left text-xs">
@@ -297,6 +322,12 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
               <tr>
                 <td colSpan={6} className="px-4 py-6 text-center text-slate-400">
                   Loading contact downtimes…
+                </td>
+              </tr>
+            ) : isDowntimesError && contactDowntimes.length === 0 ? (
+              <tr>
+                <td colSpan={6} className="px-4 py-6 text-center text-rose-600 dark:text-rose-300">
+                  Unable to load contact downtimes.
                 </td>
               </tr>
             ) : contactDowntimes.length === 0 ? (

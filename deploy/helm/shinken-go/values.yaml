@@ -22,10 +22,19 @@ security:
   strictSecrets: false
   # Provide an existing Kubernetes Secret with keys:
   # rpc-token, jwt-secret, admin-password, postgres-password, oidc-client-secret, nsca-password
-  # (and optional metrics-token when security.protectMetrics/metricsToken is used)
+  # Optional keys in existingSecret (mounted with optional: true when omitted from values):
+  # rpc-role-tokens, jwt-previous-secret, metrics-token
+  # Note: when postgresql.enabled=true and using existingSecret, ensure postgres-password
+  # contains only RFC 3986 unreserved characters (or percent-encode it) because Kubernetes
+  # $(POSTGRES_PASSWORD) expansion is not URL-encoded; alternatively disable bundled
+  # postgresql and use postgresql.externalSecretRef with a pre-encoded database-url.
   existingSecret: ""
   rpcToken: "change-me-rpc-cluster-token"
+  # Optional comma-separated per-role RPC bearer tokens (arbiter=tok1,scheduler=tok2,...).
+  rpcRoleTokens: ""
   jwtSecret: "change-me-jwt-signing-secret-32b!"
+  # Optional previous JWT signing secret accepted during seamless key rotation.
+  jwtPreviousSecret: ""
   adminUser: "admin"
   adminPassword: "change-me-shinken-admin"
   corsOrigins: ""
@@ -108,6 +117,27 @@ affinity:
 pdb:
   enabled: true
   minAvailable: 1
+  # Optional per-component minAvailable overrides (falls back to pdb.minAvailable).
+  components: {}
+  #  broker: 1
+  #  poller: 1
+  #  reactionner: 1
+  #  receiver: 1
+  #  arbiter: 1
+  #  scheduler: 1
+  #  web: 1
+
+# One-shot Helm hook Job running `shinken migrate` (post-install,pre-upgrade for bundled PG;
+# pre-install,pre-upgrade for external PostgreSQL) so schema migrations finish cleanly.
+migrateJob:
+  enabled: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
 
 # Optional zero-trust NetworkPolicies (default-deny + role-scoped RPC/PG/API/Livestatus/NSCA policies).
 networkPolicy:
@@ -120,6 +150,7 @@ networkPolicy:
   # Optional namespace selector for Prometheus pods scraping Broker :8090 /metrics.
   prometheusNamespaceSelector: {}
   # CIDR blocks permitted to reach Receiver NSCA :5667 when receiver.nsca.enabled is true.
+  # When empty, defaults to private RFC1918 CIDRs (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
   nscaAllowedCIDRs: []
   # NetworkPolicyPeer list permitted to reach Broker TCP Livestatus :6557 when broker.livestatus.enabled is true.
   livestatusAllowedFrom: []
@@ -230,6 +261,10 @@ reactionner:
   port: 7769
   allowExternalPlugins: false
   pluginDir: ""
+  # Optional comma-separated CIDRs/IPs permitted for outbound webhook/SMTP notifications.
+  notifierAllowedCIDRs: ""
+  # Allow outbound webhook/SMTP notifications to private RFC1918/ULA addresses.
+  allowPrivateNotifiers: false
   extraEnv: []
   resources:
     requests:
@@ -250,6 +285,16 @@ receiver:
     # 0 = none, 1 = Nagios NSCA v3 XOR with shared password
     encryption: 1
     password: "change-me-nsca-password"
+    # Comma-separated CIDRs permitted to connect to non-loopback NSCA v3 :5667 (fail-closed if empty without mTLS CA).
+    allowedCIDRs: "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    # Optional TLS/mTLS for NSCA v3 listener (set caFile to enable client-cert verification / mTLS).
+    tls:
+      enabled: false
+      secretName: ""
+      mountPath: "/etc/shinken/nsca-tls"
+      certFile: "tls.crt"
+      keyFile: "tls.key"
+      caFile: ""
   service:
     type: ClusterIP
   resources:
@@ -268,6 +313,12 @@ broker:
   livestatus:
     enabled: true
     port: 6557
+    # Comma-separated CIDRs permitted to connect to non-loopback TCP Livestatus :6557 (fail-closed if empty without mTLS CA).
+    allowedCIDRs: "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    # Optional TLS Secret containing tls.crt, tls.key (and optional ca.crt when tlsCA is set).
+    tlsSecretName: ""
+    # Optional client CA filename inside tlsSecretName (or absolute path) enabling Livestatus mTLS.
+    tlsCA: ""
   service:
     type: ClusterIP
   resources:

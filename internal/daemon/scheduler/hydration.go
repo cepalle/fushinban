@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -53,16 +52,23 @@ func collectBrokerURLs(peers rpc.PeerDirectory) []string {
 	return out
 }
 
-func (d *Daemon) fetchRetentionFromBrokers(req rpc.PushConfigRequest, fullHydrate bool, hostsToHydrate []string) (*domain.RetentionSnapshot, error) {
+func (d *Daemon) fetchRetentionFromBrokers(ctx context.Context, req rpc.PushConfigRequest, fullHydrate bool, hostsToHydrate []string) (*domain.RetentionSnapshot, error) {
 	brokerURLs := collectBrokerURLs(req.Peers)
 	if req.Slice == nil || len(hostsToHydrate) == 0 || len(brokerURLs) == 0 {
 		return nil, nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	deadline := time.Now().Add(d.opts.HydrationTimeout)
+	deadline := d.clk.Now().Add(d.opts.HydrationTimeout)
 	var lastErr error
 	for _, bURL := range brokerURLs {
-		remaining := time.Until(deadline)
+		if ctx.Err() != nil {
+			lastErr = ctx.Err()
+			break
+		}
+		remaining := deadline.Sub(d.clk.Now())
 		if remaining <= 0 {
 			if lastErr == nil {
 				lastErr = context.DeadlineExceeded
@@ -70,7 +76,7 @@ func (d *Daemon) fetchRetentionFromBrokers(req rpc.PushConfigRequest, fullHydrat
 			break
 		}
 		attemptTimeout := min(perBrokerHydrationTimeout, remaining)
-		fetchCtx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
+		fetchCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
 		snap, err := d.client.FetchRetention(fetchCtx, bURL, rpc.RetentionRequest{
 			SchedulerName:  d.opts.Name,
 			HostNames:      hostsToHydrate,
@@ -104,16 +110,16 @@ func applyRetainedHostFields(dst, src *domain.HostStatus) {
 	dst.State = src.State
 	dst.StateType = src.StateType
 	dst.Attempt = src.Attempt
-	dst.LastCheck = cloneTimePtr(src.LastCheck)
-	dst.LastStateChange = cloneTimePtr(src.LastStateChange)
+	dst.LastCheck = domain.CloneTimePtr(src.LastCheck)
+	dst.LastStateChange = domain.CloneTimePtr(src.LastStateChange)
 	dst.LastHardState = src.LastHardState
-	dst.LastHardStateChange = cloneTimePtr(src.LastHardStateChange)
-	dst.LastNotification = cloneTimePtr(src.LastNotification)
+	dst.LastHardStateChange = domain.CloneTimePtr(src.LastHardStateChange)
+	dst.LastNotification = domain.CloneTimePtr(src.LastNotification)
 	dst.NotificationNumber = src.NotificationNumber
-	dst.ProblemStartedAt = cloneTimePtr(src.ProblemStartedAt)
+	dst.ProblemStartedAt = domain.CloneTimePtr(src.ProblemStartedAt)
 	dst.Flapping = src.Flapping
 	dst.PercentStateChange = src.PercentStateChange
-	dst.StateHistory = cloneInts(src.StateHistory)
+	dst.StateHistory = domain.CloneInts(src.StateHistory)
 	dst.Acknowledged = src.Acknowledged
 	dst.InDowntime = src.InDowntime
 	dst.DowntimeDepth = src.DowntimeDepth
@@ -123,7 +129,7 @@ func applyRetainedHostFields(dst, src *domain.HostStatus) {
 	dst.EventHandlerEnabled = src.EventHandlerEnabled
 	dst.Output = src.Output
 	dst.LongOutput = src.LongOutput
-	dst.Perfdata = clonePerfMetrics(src.Perfdata)
+	dst.Perfdata = domain.ClonePerfMetrics(src.Perfdata)
 	dst.PerfdataRaw = src.PerfdataRaw
 }
 
@@ -131,16 +137,16 @@ func applyRetainedServiceFields(dst, src *domain.ServiceStatus) {
 	dst.State = src.State
 	dst.StateType = src.StateType
 	dst.Attempt = src.Attempt
-	dst.LastCheck = cloneTimePtr(src.LastCheck)
-	dst.LastStateChange = cloneTimePtr(src.LastStateChange)
+	dst.LastCheck = domain.CloneTimePtr(src.LastCheck)
+	dst.LastStateChange = domain.CloneTimePtr(src.LastStateChange)
 	dst.LastHardState = src.LastHardState
-	dst.LastHardStateChange = cloneTimePtr(src.LastHardStateChange)
-	dst.LastNotification = cloneTimePtr(src.LastNotification)
+	dst.LastHardStateChange = domain.CloneTimePtr(src.LastHardStateChange)
+	dst.LastNotification = domain.CloneTimePtr(src.LastNotification)
 	dst.NotificationNumber = src.NotificationNumber
-	dst.ProblemStartedAt = cloneTimePtr(src.ProblemStartedAt)
+	dst.ProblemStartedAt = domain.CloneTimePtr(src.ProblemStartedAt)
 	dst.Flapping = src.Flapping
 	dst.PercentStateChange = src.PercentStateChange
-	dst.StateHistory = cloneInts(src.StateHistory)
+	dst.StateHistory = domain.CloneInts(src.StateHistory)
 	dst.Acknowledged = src.Acknowledged
 	dst.InDowntime = src.InDowntime
 	dst.DowntimeDepth = src.DowntimeDepth
@@ -150,6 +156,6 @@ func applyRetainedServiceFields(dst, src *domain.ServiceStatus) {
 	dst.EventHandlerEnabled = src.EventHandlerEnabled
 	dst.Output = src.Output
 	dst.LongOutput = src.LongOutput
-	dst.Perfdata = clonePerfMetrics(src.Perfdata)
+	dst.Perfdata = domain.ClonePerfMetrics(src.Perfdata)
 	dst.PerfdataRaw = src.PerfdataRaw
 }

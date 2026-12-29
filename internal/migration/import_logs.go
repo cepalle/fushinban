@@ -188,19 +188,17 @@ func importNagiosLog(ctx context.Context, st store.Store, path string, dryRun bo
 				report.addWarning(fmt.Sprintf("%s:%d: malformed HOST NOTIFICATION line", filepath.Base(path), lineNo))
 				continue
 			}
+			state := strings.ToUpper(strings.TrimSpace(parts[2]))
 			entry := store.NotificationLogEntry{
 				ObjectType:       domain.ObjectHost,
 				ContactName:      strings.TrimSpace(parts[0]),
 				HostName:         strings.TrimSpace(parts[1]),
-				NotificationType: domain.NotificationProblem,
-				State:            strings.ToUpper(strings.TrimSpace(parts[2])),
+				NotificationType: classifyNotificationType(state, true),
+				State:            state,
 				CommandName:      strings.TrimSpace(parts[3]),
 				Output:           strings.TrimSpace(parts[4]),
 				Success:          true,
 				OccurredAt:       ts,
-			}
-			if strings.Contains(entry.State, "UP") || strings.Contains(entry.State, "RECOVERY") {
-				entry.NotificationType = domain.NotificationRecovery
 			}
 			if err := emitNotification(entry); err != nil {
 				return err
@@ -212,20 +210,18 @@ func importNagiosLog(ctx context.Context, st store.Store, path string, dryRun bo
 				report.addWarning(fmt.Sprintf("%s:%d: malformed SERVICE NOTIFICATION line", filepath.Base(path), lineNo))
 				continue
 			}
+			state := strings.ToUpper(strings.TrimSpace(parts[3]))
 			entry := store.NotificationLogEntry{
 				ObjectType:       domain.ObjectService,
 				ContactName:      strings.TrimSpace(parts[0]),
 				HostName:         strings.TrimSpace(parts[1]),
 				ServiceDesc:      strings.TrimSpace(parts[2]),
-				NotificationType: domain.NotificationProblem,
-				State:            strings.ToUpper(strings.TrimSpace(parts[3])),
+				NotificationType: classifyNotificationType(state, false),
+				State:            state,
 				CommandName:      strings.TrimSpace(parts[4]),
 				Output:           strings.TrimSpace(parts[5]),
 				Success:          true,
 				OccurredAt:       ts,
-			}
-			if strings.Contains(entry.State, "OK") || strings.Contains(entry.State, "RECOVERY") {
-				entry.NotificationType = domain.NotificationRecovery
 			}
 			if err := emitNotification(entry); err != nil {
 				return err
@@ -236,4 +232,29 @@ func importNagiosLog(ctx context.Context, st store.Store, path string, dryRun bo
 		return fmt.Errorf("scan log file %s: %w", path, err)
 	}
 	return flush()
+}
+
+func classifyNotificationType(rawState string, isHost bool) domain.NotificationType {
+	upper := strings.ToUpper(strings.TrimSpace(rawState))
+	switch {
+	case strings.HasPrefix(upper, "FLAPPINGSTART"):
+		return domain.NotificationFlappingStart
+	case strings.HasPrefix(upper, "FLAPPINGSTOP"), strings.HasPrefix(upper, "FLAPPINGDISABLED"):
+		return domain.NotificationFlappingStop
+	case strings.HasPrefix(upper, "DOWNTIMESTART"):
+		return domain.NotificationDowntimeStart
+	case strings.HasPrefix(upper, "DOWNTIMEEND"), strings.HasPrefix(upper, "DOWNTIMECANCELLED"):
+		return domain.NotificationDowntimeEnd
+	case strings.HasPrefix(upper, "ACKNOWLEDGEMENT"):
+		return domain.NotificationAcknowledgement
+	case strings.HasPrefix(upper, "RECOVERY"):
+		return domain.NotificationRecovery
+	}
+	if isHost && upper == "UP" {
+		return domain.NotificationRecovery
+	}
+	if !isHost && upper == "OK" {
+		return domain.NotificationRecovery
+	}
+	return domain.NotificationProblem
 }

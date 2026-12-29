@@ -177,8 +177,8 @@ export const CommandModal: React.FC<Props> = ({
                 >
                   <option value={0}>0 — {objectType === 'host' ? 'UP' : 'OK'}</option>
                   <option value={1}>1 — {objectType === 'host' ? 'DOWN' : 'WARNING'}</option>
-                  <option value={2}>2 — {objectType === 'host' ? 'DOWN' : 'CRITICAL'}</option>
-                  <option value={3}>3 — UNKNOWN</option>
+                  <option value={2}>2 — {objectType === 'host' ? 'UNREACHABLE' : 'CRITICAL'}</option>
+                  {objectType !== 'host' && <option value={3}>3 — UNKNOWN</option>}
                 </select>
               </div>
               <div>

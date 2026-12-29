@@ -10,7 +10,9 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
@@ -21,12 +23,61 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
+
+func openIsolatedClusterPostgres(t *testing.T, baseDSN string) (*postgres.Store, func()) {
+	t.Helper()
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	schema := fmt.Sprintf("shinken_cluster_test_%d_%s", time.Now().UnixNano(), hex.EncodeToString(suffix[:]))
+	ident := pgx.Identifier{schema}.Sanitize()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	adminPool, err := pgxpool.New(ctx, baseDSN)
+	if err != nil {
+		t.Fatalf("pgxpool.New(baseDSN): %v", err)
+	}
+	if _, err := adminPool.Exec(ctx, "CREATE SCHEMA "+ident); err != nil {
+		adminPool.Close()
+		t.Fatalf("create isolated schema %s: %v", schema, err)
+	}
+	adminPool.Close()
+
+	isolatedDSN, err := withSearchPath(baseDSN, schema)
+	if err != nil {
+		t.Fatalf("withSearchPath: %v", err)
+	}
+	pg, err := postgres.Open(ctx, isolatedDSN)
+	if err != nil {
+		t.Fatalf("postgres.Open(schema=%s): %v", schema, err)
+	}
+	cleanup := func() {
+		pg.Close()
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer dropCancel()
+		if pool, poolErr := pgxpool.New(dropCtx, baseDSN); poolErr == nil {
+			if _, dropErr := pool.Exec(dropCtx, "DROP SCHEMA IF EXISTS "+ident+" CASCADE"); dropErr != nil {
+				t.Logf("warning: drop isolated schema %s failed: %v", schema, dropErr)
+			}
+			pool.Close()
+		} else {
+			t.Logf("warning: connect to drop isolated schema %s failed: %v", schema, poolErr)
+		}
+	}
+	return pg, cleanup
+}
 
 func TestAllInOne_EndToEnd(t *testing.T) {
 	tmp := t.TempDir()
@@ -122,12 +173,9 @@ define service {
 
 	var st store.Store = memory.New()
 	if dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL"); dsn != "" {
-		pg, err := postgres.Open(context.Background(), dsn)
-		if err != nil {
-			t.Fatalf("postgres.Open: %v", err)
-		}
+		pg, cleanupPG := openIsolatedClusterPostgres(t, dsn)
+		defer cleanupPG()
 		st = pg
-		defer pg.Close()
 	}
 
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -452,5 +500,92 @@ define host {
 		case <-drainDeadline:
 			t.Fatal("expected SSE subscriber channel to be closed on AllInOne shutdown")
 		}
+	}
+}
+
+func TestAllInOne_PerRoleTokensAndCanonicalConfigStore(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := `
+define timeperiod {
+	timeperiod_name 24x7
+	sunday 00:00-24:00
+	monday 00:00-24:00
+	tuesday 00:00-24:00
+	wednesday 00:00-24:00
+	thursday 00:00-24:00
+	friday 00:00-24:00
+	saturday 00:00-24:00
+}
+define command {
+	command_name chk_ok
+	command_line builtin://check_dummy 0 OK
+}
+define host {
+	host_name role-host
+	address 127.0.0.1
+	check_command chk_ok
+	check_interval 30
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+}
+`
+	if err := os.WriteFile(filepath.Join(tmp, "role.cfg"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	st := memory.New()
+	aio, err := NewAllInOne(AllInOneOptions{
+		ConfigDir: tmp,
+		AuthOptions: rpc.AuthOptions{
+			RoleTokens: map[string]string{
+				string(domain.RoleArbiter):     "tok-arbiter",
+				string(domain.RoleScheduler):   "tok-scheduler",
+				string(domain.RolePoller):      "tok-poller",
+				string(domain.RoleReactionner): "tok-reactionner",
+				string(domain.RoleBroker):      "tok-broker",
+				string(domain.RoleReceiver):    "tok-receiver",
+			},
+		},
+		Workers: 2,
+		Store:   st,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("NewAllInOne with per-role tokens: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- aio.Run(ctx) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		h, errH := st.GetHost(ctx, "role-host")
+		files, errF := st.ListCanonicalConfigFiles(ctx)
+		if errH == nil && h.State == domain.HostUp && errF == nil && len(files) > 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	h, err := st.GetHost(ctx, "role-host")
+	if err != nil || h.State != domain.HostUp {
+		t.Fatalf("expected role-host UP with per-role tokens, got %+v err=%v", h, err)
+	}
+	files, err := st.ListCanonicalConfigFiles(ctx)
+	if err != nil || len(files) == 0 {
+		t.Fatalf("expected CanonicalConfigStore seeded from AllInOne opts.Store, got files=%d err=%v", len(files), err)
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("AllInOne per-role tokens shutdown error: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("AllInOne per-role tokens shutdown timed out")
 	}
 }

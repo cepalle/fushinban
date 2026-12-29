@@ -21,7 +21,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/migration"
 	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
 
 func runVersion(args []string, stdout, stderr io.Writer) error {
@@ -88,29 +87,40 @@ func runMigrateConfig(args []string, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*fromDir) == "" {
 		return newUsageError("--from <legacy-dir> is required")
 	}
+	mode := strings.ToLower(strings.TrimSpace(*targetMode))
+	if mode != "all-in-one" && mode != "cluster" {
+		return newUsageError("invalid --target-mode %q (expected all-in-one or cluster)", *targetMode)
+	}
 
 	opts := migration.MigrateOptions{
 		ConvertPlugins:    *convertPlugins,
-		IncludeSatellites: *targetMode == "cluster",
-		TargetMode:        *targetMode,
+		IncludeSatellites: mode == "cluster",
+		TargetMode:        mode,
 	}
 	report, err := migration.MigrateLegacyDirectory(*fromDir, opts)
 	if err != nil {
 		return err
 	}
 
+	var valErr error
 	if *toDir != "" && !*dryRun {
 		val, writeErr := migration.WriteMigratedDirectory(*toDir, report)
 		report.Validation = val
 		if writeErr != nil {
-			return fmt.Errorf("wrote migrated files to %s, but validation reported errors: %w", *toDir, writeErr)
+			valErr = fmt.Errorf("wrote migrated files to %s, but validation reported errors: %w", *toDir, writeErr)
 		}
 	}
 
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(report)
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+		return valErr
+	}
+	if valErr != nil {
+		return valErr
 	}
 
 	fmt.Fprintf(stdout, "Legacy Migration Report (%s -> Shinken-Go)\n", report.SourceFormat)
@@ -234,6 +244,8 @@ func runDiscover(args []string, stdout, stderr io.Writer) error {
 	targets := fs.String("targets", "", "comma-separated target IPs, hostnames, or CIDRs (max 256)")
 	portsRaw := fs.String("ports", "", "comma-separated TCP ports (default: 22,80,443,5432,6379,8090)")
 	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", ""), "optional config directory to load discovery rules from")
+	allowedCIDRsRaw := fs.String("allowed-cidrs", envStr("SHINKEN_DISCOVERY_ALLOWED_CIDRS", ""), "comma-separated CIDR prefixes/IPs permitted for discovery scans")
+	allowLoopback := fs.Bool("allow-loopback", false, "allow discovery scans to probe loopback addresses (development/testing only)")
 	timeout := fs.Duration("timeout", discovery.DefaultTimeout, "per-probe dial/HTTP timeout")
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
@@ -244,6 +256,18 @@ func runDiscover(args []string, stdout, stderr io.Writer) error {
 
 	if strings.TrimSpace(*targets) == "" {
 		return newUsageError("--targets is required (e.g. --targets 127.0.0.1 or --targets 10.0.0.0/24)")
+	}
+
+	policy := discovery.DefaultPolicy()
+	if strings.TrimSpace(*allowedCIDRsRaw) != "" {
+		cidrs, err := parseCIDRList(*allowedCIDRsRaw)
+		if err != nil {
+			return newUsageError("parse --allowed-cidrs: %w", err)
+		}
+		policy.AllowedCIDRs = cidrs
+	}
+	if *allowLoopback {
+		policy.AllowLoopback = true
 	}
 
 	var ports []int
@@ -273,7 +297,8 @@ func runDiscover(args []string, stdout, stderr io.Writer) error {
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	run, err := discovery.Scan(ctx, discovery.ScanRequest{
+	scanner := discovery.NewScanner(discovery.ScannerOptions{Policy: &policy})
+	run, err := scanner.Scan(ctx, discovery.ScanRequest{
 		Targets:     *targets,
 		Ports:       ports,
 		Timeout:     *timeout,
@@ -454,7 +479,7 @@ func runMigrate(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	st, err := postgres.OpenWithOptions(ctx, *dbURL, postgres.OpenOptions{AutoMigrate: true})
+	st, err := openPostgresWithRetry(ctx, *dbURL, true, logger)
 	if err != nil {
 		return err
 	}

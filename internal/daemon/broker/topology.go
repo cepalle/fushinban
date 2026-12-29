@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -23,7 +24,7 @@ import (
 )
 
 func (d *Daemon) pollTopology(ctx context.Context) {
-	if d.store == nil || len(d.arbiterCandidates()) == 0 {
+	if d.store == nil || d.isStandby() || len(d.arbiterCandidates()) == 0 {
 		return
 	}
 	d.mu.RLock()
@@ -66,6 +67,18 @@ func (d *Daemon) pollTopology(ctx context.Context) {
 		}
 	}
 	if topo.ConfigHash != "" && topo.ConfigHash != saved {
+		if saved == "" {
+			if latest, lErr := d.store.LatestConfigSnapshot(ctx); lErr == nil && latest != nil && latest.Hash != "" {
+				saved = latest.Hash
+				d.mu.Lock()
+				if d.savedConfig == "" {
+					d.savedConfig = latest.Hash
+				}
+				d.mu.Unlock()
+			}
+		}
+	}
+	if topo.ConfigHash != "" && topo.ConfigHash != saved {
 		raw, marshalErr := json.Marshal(topo.Counts)
 		if marshalErr != nil {
 			d.logger.Warn("marshal topology counts failed", "hash", topo.ConfigHash, "err", marshalErr)
@@ -95,8 +108,11 @@ func (d *Daemon) pollTopology(ctx context.Context) {
 	}
 }
 
-func isMisdirectedErr(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "HTTP 421")
+func isRetryableRouteErr(err error) bool {
+	code := rpc.HTTPStatusCode(err)
+	return code == http.StatusMisdirectedRequest ||
+		code == http.StatusServiceUnavailable ||
+		code == http.StatusConflict
 }
 
 func (d *Daemon) schedulerEpochForURL(targetURL string) int64 {
@@ -160,18 +176,32 @@ func (d *Daemon) postCommandToScheduler(ctx context.Context, targetURL string, c
 		LeaderEpoch:     d.leaderEpoch.Load(),
 		SchedulerEpoch:  d.schedulerEpochForURL(targetURL),
 	}
-	return d.client.PostJSON(ctx, strings.TrimRight(targetURL, "/")+"/rpc/command", req, nil)
+	return d.client.SendCommandRequest(ctx, targetURL, req)
 }
 
 // SendCommand routes an operator command to the owning Scheduler, evicting stale
-// host routes and retrying alternate active Schedulers on HTTP 421 Misdirected Request.
+// host routes and retrying alternate active Schedulers on HTTP 421, 503, or 409.
+// Global commands (contact/hostgroup downtimes) and hostless cancel/delete commands
+// are broadcast across all active Schedulers.
 func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) error {
+	switch cmd.Kind {
+	case domain.CmdScheduleContactDowntime, domain.CmdCancelContactDowntime, domain.CmdScheduleHostgroupDowntime:
+		return d.SendGlobalCommand(ctx, cmd)
+	case domain.CmdCancelDowntime:
+		if strings.TrimSpace(cmd.HostName) == "" {
+			return d.broadcastCommand(ctx, cmd, true)
+		}
+	case domain.CmdDeleteComment:
+		if strings.TrimSpace(cmd.HostName) == "" {
+			return d.broadcastCommand(ctx, cmd, false)
+		}
+	}
 	targetURL, err := d.schedulerForHost(cmd.HostName)
 	if err != nil {
 		return err
 	}
 	err = d.postCommandToScheduler(ctx, targetURL, cmd)
-	if err == nil || !isMisdirectedErr(err) {
+	if err == nil || !isRetryableRouteErr(err) {
 		return err
 	}
 
@@ -191,20 +221,26 @@ func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) er
 	return lastErr
 }
 
-// SendGlobalCommand broadcasts a cluster-wide command (such as contact downtimes)
-// to every active Scheduler so all realms enforce the change consistently.
+// SendGlobalCommand broadcasts a cluster-wide command (such as contact downtimes
+// or hostgroup downtimes) to every active Scheduler so all realms enforce the change consistently.
 func (d *Daemon) SendGlobalCommand(ctx context.Context, cmd domain.ExternalCommand) error {
-	if cmd.Kind == domain.CmdScheduleContactDowntime && strings.TrimSpace(cmd.TargetID) == "" {
+	if (cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdScheduleHostgroupDowntime) &&
+		strings.TrimSpace(cmd.TargetID) == "" {
 		cmd.TargetID = uuid.NewString()
 	}
+	return d.broadcastCommand(ctx, cmd, false)
+}
+
+func (d *Daemon) broadcastCommand(ctx context.Context, cmd domain.ExternalCommand, anySuccess bool) error {
 	urls := d.activeSchedulerURLs()
 	if len(urls) == 0 {
 		return fmt.Errorf("no active scheduler available")
 	}
 	var (
-		mu   sync.Mutex
-		errs []error
-		g    errgroup.Group
+		mu        sync.Mutex
+		errs      []error
+		succeeded bool
+		g         errgroup.Group
 	)
 	g.SetLimit(16)
 	for _, u := range urls {
@@ -214,6 +250,10 @@ func (d *Daemon) SendGlobalCommand(ctx context.Context, cmd domain.ExternalComma
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
+			} else {
+				mu.Lock()
+				succeeded = true
+				mu.Unlock()
 			}
 			return nil
 		})
@@ -221,11 +261,14 @@ func (d *Daemon) SendGlobalCommand(ctx context.Context, cmd domain.ExternalComma
 	if waitErr := g.Wait(); waitErr != nil {
 		errs = append(errs, waitErr)
 	}
+	if anySuccess && succeeded {
+		return nil
+	}
 	return errors.Join(errs...)
 }
 
 // SubmitPassive routes a passive check via a Receiver if available, else directly to
-// the owning Scheduler with HTTP 421 route eviction and retry.
+// the owning Scheduler with HTTP 421, 503, and 409 route eviction and retry.
 func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest) error {
 	if req.LeaderEpoch == 0 {
 		req.LeaderEpoch = d.leaderEpoch.Load()
@@ -246,7 +289,7 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 		req.SchedulerEpoch = d.schedulerEpochForURL(targetURL)
 	}
 	err = d.client.SubmitPassive(ctx, targetURL, req)
-	if err == nil || !isMisdirectedErr(err) {
+	if err == nil || !isRetryableRouteErr(err) {
 		return err
 	}
 
@@ -511,23 +554,23 @@ func (d *Daemon) invalidateArbiterVerification() {
 	d.mu.Unlock()
 }
 
-// activeArbiterURL probes configured Arbiter candidates and returns ONLY an Arbiter
-// explicitly reporting Info.Active == true.
+// activeArbiterURL probes configured Arbiter candidates concurrently with a short
+// bounded timeout and selects the active Arbiter (Info.Active == true) reporting the
+// highest LeaderEpoch (breaking ties by candidate list order).
 func (d *Daemon) activeArbiterURL(ctx context.Context) (string, error) {
 	candidates := d.arbiterCandidates()
 	if len(candidates) == 0 {
 		return "", fmt.Errorf("arbiter URL not configured")
 	}
 
-	var (
-		lastErr    error
-		sawStandby bool
-	)
-	for _, u := range candidates {
-		resp, err := d.client.Ping(ctx, u)
+	if len(candidates) == 1 {
+		u := candidates[0]
+		probeCtx, cancel := context.WithTimeout(ctx, arbiterProbeTimeout)
+		resp, err := d.client.Ping(probeCtx, u)
+		cancel()
 		if err != nil {
-			lastErr = err
-			continue
+			d.invalidateArbiterVerification()
+			return "", fmt.Errorf("no active arbiter available: %w", err)
 		}
 		if resp.Info.Active {
 			d.mu.Lock()
@@ -536,7 +579,65 @@ func (d *Daemon) activeArbiterURL(ctx context.Context) (string, error) {
 			d.mu.Unlock()
 			return u, nil
 		}
-		sawStandby = true
+		d.invalidateArbiterVerification()
+		return "", fmt.Errorf("no active arbiter available (all reachable arbiters are in standby)")
+	}
+
+	type probeResult struct {
+		url    string
+		active bool
+		epoch  int64
+		err    error
+	}
+	results := make([]probeResult, len(candidates))
+	probeCtx, cancel := context.WithTimeout(ctx, arbiterProbeTimeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for i, u := range candidates {
+		wg.Add(1)
+		go func(idx int, target string) {
+			defer wg.Done()
+			resp, err := d.client.Ping(probeCtx, target)
+			results[idx] = probeResult{
+				url:    target,
+				active: err == nil && resp.Info.Active,
+				epoch:  resp.LeaderEpoch,
+				err:    err,
+			}
+		}(i, u)
+	}
+	wg.Wait()
+
+	var (
+		bestURL    string
+		bestEpoch  int64
+		hasBest    bool
+		lastErr    error
+		sawStandby bool
+	)
+	for _, res := range results {
+		if res.err != nil {
+			lastErr = res.err
+			continue
+		}
+		if !res.active {
+			sawStandby = true
+			continue
+		}
+		if !hasBest || res.epoch > bestEpoch {
+			hasBest = true
+			bestURL = res.url
+			bestEpoch = res.epoch
+		}
+	}
+
+	if hasBest {
+		d.mu.Lock()
+		d.arbiterURL = bestURL
+		d.arbiterVerifiedAt = d.clk.Now()
+		d.mu.Unlock()
+		return bestURL, nil
 	}
 
 	d.invalidateArbiterVerification()
@@ -599,7 +700,7 @@ func (d *Daemon) withArbiter(ctx context.Context, fn func(arbURL string) error) 
 }
 
 func isHTTP404(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "HTTP 404")
+	return rpc.IsHTTPStatus(err, http.StatusNotFound)
 }
 
 func mergeArbiterURLs(existing []string, primary string, extras ...string) []string {

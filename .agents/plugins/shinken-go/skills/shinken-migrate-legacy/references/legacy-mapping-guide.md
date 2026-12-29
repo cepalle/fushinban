@@ -36,17 +36,17 @@
 | Legacy `define module` | Shinken-Go Native Replacement |
 | --- | --- |
 | `livestatus` | Built-in Broker HTTP `POST /api/v1/livestatus` + TCP `:6557` (`--livestatus-addr`) |
-| `webui` / `webui2` / `thruk` | Built-in React 19 + TypeScript NOC Console (`web` container `:8085`) |
-| `pickle-retention-file` / `sqlitedb` / `mongodb` | Built-in PostgreSQL 16 state + Scheduler retention hydration (`POST /rpc/retention`) |
+| `webui` / `webui2` / `thruk` | Built-in NOC Web Console (`web` container `:8085`) |
+| `pickle-retention-file` / `sqlitedb` / `mongodb` | Built-in persistent state + Scheduler retention hydration (`POST /rpc/retention`) |
 | `nsca` / `nsca_server` | Built-in Receiver binary NSCA v3 server (`--nsca-addr :5667`, `SHINKEN_NSCA_PASSWORD`) |
 | `named-pipe` / `commandfile` | Built-in Receiver `--command-file` watcher + `POST /api/v1/commands/raw` (26 classic commands) |
-| `graphite` / `influxdb` / `npcdmod` / `pnp` | Built-in PostgreSQL `perfdata_points` + `perfdata_hourly` rollups + Prometheus `/metrics` |
-| `simple-log` / `syslog` | Structured `slog` + PostgreSQL `state_history`, `notifications`, `audit_log` |
+| `graphite` / `influxdb` / `npcdmod` / `pnp` | Built-in `perfdata_points` + `perfdata_hourly` rollups + Prometheus `/metrics` |
+| `simple-log` / `syslog` | Structured `slog` + `state_history`, `notifications`, `audit_log` |
 | `ldap` / `active-directory-ui` / `auth-cfg-password` | Built-in JWT/RBAC Users CRUD + OIDC/OAuth2 SSO (`SHINKEN_OIDC_*`) |
 
 ## 4. Legacy Runtime & Historical Data Sources (`shinken import-legacy-data`)
 
-| Legacy File / Directory | Shinken-Go PostgreSQL Target Tables |
+| Legacy File / Directory | Shinken-Go Target Tables |
 | --- | --- |
 | `retention.dat` / `status.dat` (`host`/`hoststatus`, `service`/`servicestatus`) | `host_states`, `service_states`, `acknowledgements` |
 | `retention.dat` / `status.dat` (`hostdowntime`, `servicedowntime`, `contactdowntime`) | `downtimes`, `contact_downtimes` |

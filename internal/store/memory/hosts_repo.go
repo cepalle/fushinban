@@ -76,6 +76,19 @@ func decodeHostCursor(raw, sortBy string) (hostCursor, error) {
 	return c, nil
 }
 
+func hostStateSeverity(st domain.HostState) int {
+	switch st {
+	case domain.HostDown:
+		return 3
+	case domain.HostUnreachable:
+		return 2
+	case domain.HostUp:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func hostAfterCursor(h domain.HostStatus, cur hostCursor, sortKey string) bool {
 	switch sortKey {
 	case "impact":
@@ -84,8 +97,9 @@ func hostAfterCursor(h domain.HostStatus, cur hostCursor, sortKey string) bool {
 		return bi < cur.Impact || (bi == cur.Impact && st < cur.State) || (bi == cur.Impact && st == cur.State && h.Name > cur.Name)
 	case "state":
 		bi := int(h.EffectiveBusinessImpact)
-		st := int(h.State)
-		return st < cur.State || (st == cur.State && bi < cur.Impact) || (st == cur.State && bi == cur.Impact && h.Name > cur.Name)
+		sev := hostStateSeverity(h.State)
+		curSev := hostStateSeverity(domain.HostState(cur.State))
+		return sev < curSev || (sev == curSev && bi < cur.Impact) || (sev == curSev && bi == cur.Impact && h.Name > cur.Name)
 	default:
 		return h.Name > cur.Name
 	}
@@ -128,8 +142,10 @@ func (s *Store) filterHostsLocked(f store.HostFilter) []domain.HostStatus {
 				return out[i].State > out[j].State
 			}
 		case "state":
-			if out[i].State != out[j].State {
-				return out[i].State > out[j].State
+			si := hostStateSeverity(out[i].State)
+			sj := hostStateSeverity(out[j].State)
+			if si != sj {
+				return si > sj
 			}
 			if out[i].EffectiveBusinessImpact != out[j].EffectiveBusinessImpact {
 				return out[i].EffectiveBusinessImpact > out[j].EffectiveBusinessImpact

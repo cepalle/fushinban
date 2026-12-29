@@ -834,3 +834,400 @@ func TestCheckICMP_RejectsInvalidTimeoutAndBlocksAnyBadResolvedIP(t *testing.T) 
 		t.Fatalf("expected resolveTargetIP to block literal IMDS, got %v", err)
 	}
 }
+
+func TestMultiNotifier_WebhookPayloadOmitsSecretsAndSensitiveFields(t *testing.T) {
+	var rawBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ = io.ReadAll(r.Body)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	fixed := time.Date(2026, 8, 1, 10, 0, 0, 0, time.UTC)
+	n := NewMultiNotifier(
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithNotifierNetPolicy(loopbackWebhookPolicy()),
+		WithNotifierClock(clock.NewFake(fixed)),
+	)
+	res := n.Send(context.Background(), domain.NotificationRequest{
+		ID:               "req-secret-1",
+		Kind:             "notification",
+		ObjectType:       domain.ObjectService,
+		HostName:         "api-01",
+		ServiceDesc:      "HTTPS",
+		NotificationType: "PROBLEM",
+		State:            "CRITICAL",
+		Output:           "503 Service Unavailable",
+		Author:           "alice",
+		Comment:          "investigating",
+		ContactName:      "oncall",
+		ContactEmail:     "oncall-private@example.com",
+		CommandName:      "notify-webhook",
+		CommandLine:      "builtin://notify_webhook " + srv.URL + " --token=super-secret-cli-token",
+		CommandArgs:      []string{"builtin://notify_webhook", srv.URL, "super-secret-arg-token"},
+	})
+	if !res.Success {
+		t.Fatalf("webhook failed: %+v", res)
+	}
+	bodyStr := string(rawBody)
+	for _, secret := range []string{
+		"command_line",
+		"command_args",
+		"contact_email",
+		"super-secret-cli-token",
+		"super-secret-arg-token",
+		"oncall-private@example.com",
+	} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("webhook payload leaked forbidden field/value %q in %s", secret, bodyStr)
+		}
+	}
+	for _, expected := range []string{
+		`"request_id":"req-secret-1"`,
+		`"host_name":"api-01"`,
+		`"service_desc":"HTTPS"`,
+		`"author":"alice"`,
+		`"comment":"investigating"`,
+		`"sent_at":"2026-08-01T10:00:00Z"`,
+	} {
+		if !strings.Contains(bodyStr, expected) {
+			t.Fatalf("webhook payload missing expected %s in %s", expected, bodyStr)
+		}
+	}
+}
+
+func TestExternalExec_FailsClosedWithoutAllowedDirUnlessOptIn(t *testing.T) {
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	// Runner with AllowExternal=true and empty AllowedDir fails closed by default.
+	rClosed := NewHybridRunner(WithAllowExternal(true))
+	resClosed := rClosed.ExecuteArgs(context.Background(), []string{selfExe, "-test.list=^TestICMPPacketChecksum$"}, 5*time.Second)
+	if resClosed.ExitCode != 3 || !strings.Contains(resClosed.Error, "AllowUnconfinedExternal") {
+		t.Fatalf("expected fail-closed error without AllowedDir, got %+v", resClosed)
+	}
+
+	// Notifier with AllowExternal=true and empty AllowedDir fails closed by default.
+	nClosed := NewMultiNotifier(slog.New(slog.NewTextHandler(io.Discard, nil)), WithNotifierAllowExternal(true))
+	resNClosed := nClosed.SendArgs(context.Background(), []string{selfExe, "-test.list=^TestICMPPacketChecksum$"}, domain.NotificationRequest{Timeout: 5 * time.Second})
+	if resNClosed.Success || !strings.Contains(resNClosed.Error, "AllowUnconfinedExternal") {
+		t.Fatalf("expected notifier fail-closed error without AllowedDir, got %+v", resNClosed)
+	}
+
+	// Explicit AllowUnconfinedExternal permits execution.
+	rOpen := NewHybridRunner(WithAllowExternal(true), WithAllowUnconfinedExternal(true))
+	resOpen := rOpen.ExecuteArgs(context.Background(), []string{selfExe, "-test.list=^TestICMPPacketChecksum$"}, 5*time.Second)
+	if resOpen.ExitCode != 0 || !strings.Contains(resOpen.Output, "TestICMPPacketChecksum") {
+		t.Fatalf("expected AllowUnconfinedExternal execution to succeed, got %+v", resOpen)
+	}
+}
+
+func TestExternalExec_PS1QuoteAndControlCharRejection(t *testing.T) {
+	for _, bad := range []string{
+		`arg"with"quote`,
+		"arg\twith\ttab",
+		"arg\rwith\rcr",
+		"arg\nwith\nlf",
+		"arg\x01ctrl",
+		"arg\x7fdel",
+	} {
+		if err := validateExternalArgsForOS("windows", `C:\plugins\check.ps1`, []string{bad}); err == nil {
+			t.Errorf("expected .ps1 rejection for %q, got nil", bad)
+		}
+	}
+	if err := validateExternalArgsForOS("windows", `C:\plugins\check.ps1`, []string{"safe_value-123.txt", "a b"}); err != nil {
+		t.Errorf("expected safe .ps1 args to pass, got %v", err)
+	}
+}
+
+func TestHybridRunner_ExplicitPathOverridesBuiltinInsideAllowedDir(t *testing.T) {
+	dir := t.TempDir()
+	selfExe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	exeBytes, err := os.ReadFile(selfExe)
+	if err != nil {
+		t.Fatalf("read executable: %v", err)
+	}
+	// Pick a custom builtin name matching our external binary filename (with OS extension).
+	overrideName := "check_override_probe" + filepath.Ext(selfExe)
+	overridePath := filepath.Join(dir, overrideName)
+	if err := os.WriteFile(overridePath, exeBytes, 0o755); err != nil {
+		t.Fatalf("write override bin: %v", err)
+	}
+
+	runner := NewHybridRunner(WithAllowedPluginDir(dir))
+	runner.Register(overrideName, func(_ context.Context, _ []string) (int, string) {
+		return 0, "BUILTIN_RESPONSE"
+	})
+
+	// Bare name and builtin:// still resolve to builtin.
+	if res := runner.ExecuteArgs(context.Background(), []string{overrideName}, 5*time.Second); res.Output != "BUILTIN_RESPONSE" {
+		t.Fatalf("expected bare name to resolve to builtin, got %+v", res)
+	}
+	if res := runner.ExecuteArgs(context.Background(), []string{"builtin://" + overrideName}, 5*time.Second); res.Output != "BUILTIN_RESPONSE" {
+		t.Fatalf("expected builtin:// to resolve to builtin, got %+v", res)
+	}
+
+	// Explicit path inside AllowedDir executes external override.
+	resExt := runner.ExecuteArgs(context.Background(), []string{overridePath, "-test.list=^TestICMPPacketChecksum$"}, 10*time.Second)
+	if resExt.ExitCode != 0 || !strings.Contains(resExt.Output, "TestICMPPacketChecksum") {
+		t.Fatalf("expected explicit path override to run external binary, got %+v", resExt)
+	}
+}
+
+func TestCheckHTTP_RedirectFlagPathJoinAndErrorURLSanitization(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("status-ok"))
+	})
+	mux.HandleFunc("/redir", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/status", http.StatusFound)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()))
+	ctx := context.Background()
+
+	// -H https://example.com -u status inserts leading '/' cleanly.
+	resJoin := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: "builtin://check_http -H " + srv.URL + " -u status -s status-ok",
+		Timeout:     3 * time.Second,
+	})
+	if resJoin.ExitCode != 0 {
+		t.Fatalf("expected -H <url> -u status to hit /status, got %+v", resJoin)
+	}
+
+	// -f=false disables following redirects and returns 302.
+	resNoFollow := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: "builtin://check_http -u " + srv.URL + "/redir -f=false -e 302",
+		Timeout:     3 * time.Second,
+	})
+	if resNoFollow.ExitCode != 0 {
+		t.Fatalf("expected -f=false to stop at 302, got %+v", resNoFollow)
+	}
+	resNoFollowLong := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: "builtin://check_http -u " + srv.URL + "/redir --follow-redirects=false -e 302",
+		Timeout:     3 * time.Second,
+	})
+	if resNoFollowLong.ExitCode != 0 {
+		t.Fatalf("expected --follow-redirects=false to stop at 302, got %+v", resNoFollowLong)
+	}
+
+	// Error output strips userinfo and query parameters.
+	resSan := runner.Execute(ctx, domain.CheckRequest{
+		CommandLine: "builtin://check_http -u http://alice:superpass@169.254.169.254/latest?token=secretval",
+		Timeout:     2 * time.Second,
+	})
+	if resSan.ExitCode != 2 {
+		t.Fatalf("expected CRITICAL for blocked URL, got %+v", resSan)
+	}
+	for _, leak := range []string{"alice", "superpass", "token=secretval"} {
+		if strings.Contains(resSan.Output, leak) {
+			t.Fatalf("check_http error leaked %q in %q", leak, resSan.Output)
+		}
+	}
+}
+
+func TestCheckSNMP_CommunityRedactedSkipsBadPacketsAndCapsVarBinds(t *testing.T) {
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("udp listen: %v", err)
+	}
+	defer func() { _ = pc.Close() }()
+
+	buildResp := func(ver int64, comm string, reqID int64, oid string, valTLV []byte) []byte {
+		oidTLV, _ := encodeBEROID(oid)
+		vbResp := encodeBERTLV(asn1Sequence, append(oidTLV, valTLV...))
+		vbRespList := encodeBERTLV(asn1Sequence, vbResp)
+		var pduBody []byte
+		pduBody = append(pduBody, encodeBERInt(reqID)...)
+		pduBody = append(pduBody, encodeBERInt(0)...)
+		pduBody = append(pduBody, encodeBERInt(0)...)
+		pduBody = append(pduBody, vbRespList...)
+		var msgBody []byte
+		msgBody = append(msgBody, encodeBERInt(ver)...)
+		msgBody = append(msgBody, encodeBERTLV(asn1OctetString, []byte(comm))...)
+		msgBody = append(msgBody, encodeBERTLV(snmpPDUGetResponse, pduBody)...)
+		return encodeBERTLV(asn1Sequence, msgBody)
+	}
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, remote, errRead := pc.ReadFrom(buf)
+			if errRead != nil {
+				return
+			}
+			_, msgBody, _, err := decodeBERTLV(buf[:n])
+			if err != nil {
+				continue
+			}
+			_, _, rest, _ := decodeBERTLV(msgBody)
+			_, _, rest, _ = decodeBERTLV(rest)
+			_, pduBody, _, _ := decodeBERTLV(rest)
+			_, reqIDB, pduRest, _ := decodeBERTLV(pduBody)
+			reqID, _ := decodeBERInt(reqIDB)
+			_, _, pduRest, _ = decodeBERTLV(pduRest)
+			_, _, pduRest, _ = decodeBERTLV(pduRest)
+			_, vbList, _, _ := decodeBERTLV(pduRest)
+			_, vbEntry, _, _ := decodeBERTLV(vbList)
+			_, oidB, _, _ := decodeBERTLV(vbEntry)
+			reqOID, _ := decodeBEROID(oidB)
+
+			switch reqOID {
+			case "1.3.6.1.4.1.9999.20.0":
+				// Send garbage, wrong version, wrong community, then valid response.
+				_, _ = pc.WriteTo([]byte{0x30, 0x05, 0xff}, remote)
+				_, _ = pc.WriteTo(buildResp(0, "right-comm", reqID, reqOID, encodeBERInt(1)), remote)
+				_, _ = pc.WriteTo(buildResp(snmpVersion2c, "leaked-bad-comm", reqID, reqOID, encodeBERInt(2)), remote)
+				_, _ = pc.WriteTo(buildResp(snmpVersion2c, "right-comm", reqID, reqOID, encodeBERInt(77)), remote)
+			case "1.3.6.1.4.1.9999.21.0":
+				// Only wrong community — must NOT echo community string in error.
+				_, _ = pc.WriteTo(buildResp(snmpVersion2c, "top-secret-wrong-comm", reqID, reqOID, encodeBERInt(9)), remote)
+			}
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(pc.LocalAddr().String())
+	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()))
+
+	resSkip := runner.Execute(context.Background(), domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C right-comm -o 1.3.6.1.4.1.9999.20.0 -r 0", host, port),
+		Timeout:     2 * time.Second,
+	})
+	if resSkip.ExitCode != 0 || !strings.Contains(resSkip.Output, "77") {
+		t.Fatalf("expected SNMP to skip malformed/wrong-ver/wrong-comm datagrams, got %+v", resSkip)
+	}
+
+	resRedact := runner.Execute(context.Background(), domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C right-comm -o 1.3.6.1.4.1.9999.21.0 -r 0", host, port),
+		Timeout:     400 * time.Millisecond,
+	})
+	if resRedact.ExitCode == 0 {
+		t.Fatalf("expected non-OK when only wrong community returned, got %+v", resRedact)
+	}
+	if strings.Contains(resRedact.Output, "top-secret-wrong-comm") || strings.Contains(resRedact.Output, "right-comm") {
+		t.Fatalf("SNMP error leaked community string: %q", resRedact.Output)
+	}
+
+	// Verify varbind cap (max 64).
+	oidTLV, _ := encodeBEROID("1.3.6.1.2.1.1.1.0")
+	singleVB := encodeBERTLV(asn1Sequence, append(oidTLV, encodeBERInt(1)...))
+	var vbListBody []byte
+	for i := 0; i < snmpMaxVarBinds+1; i++ {
+		vbListBody = append(vbListBody, singleVB...)
+	}
+	var pduBody []byte
+	pduBody = append(pduBody, encodeBERInt(1)...)
+	pduBody = append(pduBody, encodeBERInt(0)...)
+	pduBody = append(pduBody, encodeBERInt(0)...)
+	pduBody = append(pduBody, encodeBERTLV(asn1Sequence, vbListBody)...)
+	var msgBody []byte
+	msgBody = append(msgBody, encodeBERInt(snmpVersion2c)...)
+	msgBody = append(msgBody, encodeBERTLV(asn1OctetString, []byte("pub"))...)
+	msgBody = append(msgBody, encodeBERTLV(snmpPDUGetResponse, pduBody)...)
+	oversized := encodeBERTLV(asn1Sequence, msgBody)
+	if _, err := decodeSNMPv2cResponse(oversized); err == nil || !strings.Contains(err.Error(), "varbind") {
+		t.Fatalf("expected varbind cap error for %d varbinds, got %v", snmpMaxVarBinds+1, err)
+	}
+}
+
+func TestCheckNRPE_RejectsNULAndBangInjection(t *testing.T) {
+	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()))
+	for _, argv := range [][]string{
+		{"builtin://check_nrpe", "-H", "127.0.0.1", "-c", "check_load!evil"},
+		{"builtin://check_nrpe", "-H", "127.0.0.1", "-c", "check_load\x00evil"},
+		{"builtin://check_nrpe", "-H", "127.0.0.1", "-c", "check_load", "-a", "1!2"},
+		{"builtin://check_nrpe", "-H", "127.0.0.1", "-c", "check_load", "-a", "1\x002"},
+		{"builtin://check_nrpe", "-H", "127.0.0.1", "-c", "check_load", "extra!arg"},
+	} {
+		res := runner.ExecuteArgs(context.Background(), argv, 2*time.Second)
+		if res.ExitCode != 3 || !strings.Contains(res.Output, "forbidden character") {
+			t.Fatalf("expected NRPE forbidden char rejection for %v, got %+v", argv, res)
+		}
+	}
+}
+
+func TestMultiNotifier_WrapImplicitSMTPTLS_EnforcesTLS12(t *testing.T) {
+	cert := generateSelfSignedCert(t)
+	ln12, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatalf("tls12 listen: %v", err)
+	}
+	defer func() { _ = ln12.Close() }()
+	go func() {
+		if c, errAcc := ln12.Accept(); errAcc == nil {
+			defer func() { _ = c.Close() }()
+			_ = c.(*tls.Conn).Handshake()
+		}
+	}()
+
+	rawConn, err := net.DialTimeout("tcp", ln12.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = rawConn.Close() }()
+	tlsConn, err := wrapImplicitSMTPTLS(context.Background(), rawConn, "127.0.0.1", &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("expected implicit TLS 1.2 handshake to succeed, got %v", err)
+	}
+	_ = tlsConn.Close()
+
+	ln10, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS10,
+		MaxVersion:   tls.VersionTLS10,
+	})
+	if err != nil {
+		t.Fatalf("tls10 listen: %v", err)
+	}
+	defer func() { _ = ln10.Close() }()
+	go func() {
+		if c, errAcc := ln10.Accept(); errAcc == nil {
+			defer func() { _ = c.Close() }()
+			_ = c.(*tls.Conn).Handshake()
+		}
+	}()
+
+	raw10, err := net.DialTimeout("tcp", ln10.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial tls10: %v", err)
+	}
+	defer func() { _ = raw10.Close() }()
+	if _, err := wrapImplicitSMTPTLS(context.Background(), raw10, "127.0.0.1", &tls.Config{InsecureSkipVerify: true}); err == nil {
+		t.Fatal("expected implicit SMTPS helper to reject TLS 1.0 server")
+	}
+}
+
+func TestExternalExec_WindowsPipeHoldingGrandchildDoesNotStall(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows-only job-object pipe-cleanup test")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "detach_pipe.cmd")
+	// Spawn a grandchild inheriting stdout pipe (sleeping 10s), while parent exits immediately.
+	// With early closeJob on direct-child exit, cmd.Wait() finishes well below externalWaitDelay (2s).
+	cmdContent := "@echo off\r\necho parent-done\r\nstart \"\" /B ping -n 10 127.0.0.1 >nul\r\nexit /b 0\r\n"
+	if err := os.WriteFile(script, []byte(cmdContent), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := NewHybridRunner(WithAllowedPluginDir(dir))
+	start := time.Now()
+	res := runner.ExecuteArgs(context.Background(), []string{"detach_pipe.cmd"}, 8*time.Second)
+	elapsed := time.Since(start)
+	if res.ExitCode != 0 || !strings.Contains(res.Output, "parent-done") {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if elapsed >= externalWaitDelay {
+		t.Fatalf("expected early closeJob to avoid WaitDelay (%s), took %s", externalWaitDelay, elapsed)
+	}
+}

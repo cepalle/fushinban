@@ -4,6 +4,7 @@ package macro
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,5 +165,245 @@ func TestResolveArgs_PreventsQuoteAndFlagInjection(t *testing.T) {
 	// 3. A genuinely broken static template with an unterminated quote still returns an error.
 	if _, err := ResolveArgs(`builtin://check_http -s "unterminated $HOSTADDRESS$`, ctx); err == nil {
 		t.Fatal("expected error for unterminated quote in static command template")
+	}
+}
+
+func TestResolve_AdjacentUnknownMacrosPoolCapAndStandardMacros(t *testing.T) {
+	now := time.Date(2026, 6, 15, 14, 30, 45, 0, time.UTC)
+	ctx := Context{
+		Host: &domain.Host{
+			Name:             "web-01",
+			Alias:            "Web Frontend",
+			MaxCheckAttempts: 4,
+			HostGroups:       []string{"web", "prod"},
+		},
+		HostStatus: &domain.HostStatus{
+			Name:               "web-01",
+			Attempt:            2,
+			LongOutput:         "host long",
+			PerfdataRaw:        "rta=1.2ms",
+			NotificationNumber: 3,
+			DowntimeDepth:      1,
+			InDowntime:         true,
+		},
+		Service: &domain.Service{
+			Description:      "HTTP",
+			DisplayName:      "HTTP API",
+			MaxCheckAttempts: 5,
+			ServiceGroups:    []string{"http", "edge"},
+		},
+		ServiceStatus: &domain.ServiceStatus{
+			Description:        "HTTP",
+			Attempt:            3,
+			LongOutput:         "svc long",
+			PerfdataRaw:        "time=12ms",
+			NotificationNumber: 2,
+			DowntimeDepth:      0,
+			InDowntime:         false,
+		},
+		Now: now,
+	}
+
+	// Adjacent unknown macro must NOT swallow closing '$' of next macro.
+	if got := Resolve("$UNKNOWN$HOSTNAME$|$5$HOSTNAME$", ctx); got != "$UNKNOWNweb-01|$5web-01" {
+		t.Fatalf("adjacent unknown macro mismatch: got %q, want %q", got, "$UNKNOWNweb-01|$5web-01")
+	}
+
+	// All 18 newly added standard Nagios macros.
+	tmpl := strings.Join([]string{
+		"$HOSTPERFDATA$", "$SERVICEPERFDATA$", "$LONGHOSTOUTPUT$", "$LONGSERVICEOUTPUT$",
+		"$HOSTATTEMPT$", "$MAXHOSTATTEMPTS$", "$SERVICEATTEMPT$", "$MAXSERVICEATTEMPTS$",
+		"$HOSTDISPLAYNAME$", "$SERVICEDISPLAYNAME$", "$HOSTNOTIFICATIONNUMBER$", "$SERVICENOTIFICATIONNUMBER$",
+		"$HOSTDOWNTIME$", "$SERVICEDOWNTIME$", "$HOSTGROUPNAMES$", "$SERVICEGROUPNAMES$",
+		"$DATE$", "$TIME$",
+	}, "|")
+	want := "rta=1.2ms|time=12ms|host long|svc long|2|4|3|5|Web Frontend|HTTP API|3|2|1|0|web,prod|http,edge|2026-06-15|14:30:45"
+	if got := Resolve(tmpl, ctx); got != want {
+		t.Fatalf("standard macros mismatch:\n got: %q\nwant: %q", got, want)
+	}
+
+	// Unquoted escaped backslash + space in SplitCommandLine.
+	gotArgs, err := SplitCommandLine(`check_x foo\\ bar baz\\\ qux`)
+	if err != nil {
+		t.Fatalf("SplitCommandLine backslash-space: %v", err)
+	}
+	wantArgs := []string{"check_x", `foo\`, "bar", `baz\ qux`}
+	if !reflect.DeepEqual(gotArgs, wantArgs) {
+		t.Fatalf("SplitCommandLine backslash-space mismatch: got %#v, want %#v", gotArgs, wantArgs)
+	}
+
+	// Oversized output (> 64 KiB) works and does not stay pinned in macroBuilderPool.
+	big := strings.Repeat("x", maxPooledBuilderCap+1024)
+	ctxBig := Context{HostStatus: &domain.HostStatus{Output: big}}
+	if got := Resolve("$HOSTOUTPUT$", ctxBig); len(got) != len(big) {
+		t.Fatalf("big macro len = %d, want %d", len(got), len(big))
+	}
+}
+
+type stubOnDemand struct {
+	hosts    map[string]*domain.Host
+	hostSt   map[string]*domain.HostStatus
+	services map[string]*domain.Service
+	svcSt    map[string]*domain.ServiceStatus
+}
+
+func (s stubOnDemand) LookupHost(name string) (*domain.Host, *domain.HostStatus) {
+	return s.hosts[name], s.hostSt[name]
+}
+
+func (s stubOnDemand) LookupService(host, desc string) (*domain.Service, *domain.ServiceStatus) {
+	key := host + "\x00" + desc
+	return s.services[key], s.svcSt[key]
+}
+
+func TestResolve_Nagios34StandardAndOnDemandMacros(t *testing.T) {
+	now := time.Date(2026, 6, 15, 14, 30, 45, 0, time.UTC)
+	hostLastCheck := now.Add(-120 * time.Second)
+	hostLastChange := now.Add(-(2*24*time.Hour + 3*time.Hour + 4*time.Minute + 5*time.Second))
+	svcLastCheck := now.Add(-45 * time.Second)
+	svcLastChange := now.Add(-(15*time.Minute + 30*time.Second))
+
+	od := stubOnDemand{
+		hosts: map[string]*domain.Host{
+			"db-01.prod": {
+				Name:       "db-01.prod",
+				Alias:      "Primary Database",
+				Address:    "10.0.2.20",
+				CustomVars: map[string]string{"_ROLE": "writer"},
+			},
+		},
+		hostSt: map[string]*domain.HostStatus{
+			"db-01.prod": {
+				State:  domain.HostDown,
+				Output: "PING CRITICAL",
+			},
+		},
+		services: map[string]*domain.Service{
+			"db-01.prod\x00PostgreSQL": {
+				HostName:    "db-01.prod",
+				Description: "PostgreSQL",
+				CustomVars:  map[string]string{"_PORT": "5432"},
+			},
+			"db-01.prod\x00HTTP:8080": {
+				HostName:    "db-01.prod",
+				Description: "HTTP:8080",
+			},
+		},
+		svcSt: map[string]*domain.ServiceStatus{
+			"db-01.prod\x00PostgreSQL": {
+				State:  domain.ServiceCritical,
+				Output: "connection refused",
+			},
+			"db-01.prod\x00HTTP:8080": {
+				State:  domain.ServiceWarning,
+				Output: "slow",
+			},
+		},
+	}
+
+	ctx := Context{
+		Host: &domain.Host{
+			Name:        "web-01",
+			DisplayName: "Web Display 01",
+			Alias:       "Web Frontend",
+			Notes:       "host note",
+			NotesURL:    "https://docs/host",
+			ActionURL:   "https://runbook/host",
+		},
+		HostStatus: &domain.HostStatus{
+			Name:            "web-01",
+			State:           domain.HostUp,
+			LastHardState:   domain.HostDown,
+			LastCheck:       &hostLastCheck,
+			LastStateChange: &hostLastChange,
+		},
+		Service: &domain.Service{
+			Description: "HTTP",
+			Notes:       "svc note",
+			NotesURL:    "https://docs/svc",
+			ActionURL:   "https://runbook/svc",
+		},
+		ServiceStatus: &domain.ServiceStatus{
+			Description:     "HTTP",
+			State:           domain.ServiceOK,
+			LastHardState:   domain.ServiceCritical,
+			LastCheck:       &svcLastCheck,
+			LastStateChange: &svcLastChange,
+		},
+		Contact: &domain.Contact{
+			Name:  "oncall",
+			Pager: "+1-555-0100",
+		},
+		OnDemand: od,
+		Now:      now,
+	}
+
+	// Standard Nagios 3/4 macros + Host.DisplayName preference.
+	stdTmpl := strings.Join([]string{
+		"$HOSTDISPLAYNAME$", "$CONTACTPAGER$", "$TIMET$",
+		"$LASTHOSTSTATE$", "$LASTHOSTSTATEID$", "$LASTSERVICESTATE$", "$LASTSERVICESTATEID$",
+		"$HOSTDURATION$", "$HOSTDURATIONSEC$", "$SERVICEDURATION$", "$SERVICEDURATIONSEC$",
+		"$HOSTLASTCHECK$", "$SERVICELASTCHECK$",
+		"$HOSTNOTES$", "$HOSTNOTESURL$", "$HOSTACTIONURL$",
+		"$SERVICENOTES$", "$SERVICENOTESURL$", "$SERVICEACTIONURL$",
+	}, "|")
+	wantStd := strings.Join([]string{
+		"Web Display 01", "+1-555-0100", "1781533845",
+		"DOWN", "1", "CRITICAL", "2",
+		"2d 3h 4m 5s", "183845", "0d 0h 15m 30s", "930",
+		"1781533725", "1781533800",
+		"host note", "https://docs/host", "https://runbook/host",
+		"svc note", "https://docs/svc", "https://runbook/svc",
+	}, "|")
+	if got := Resolve(stdTmpl, ctx); got != wantStd {
+		t.Fatalf("standard Nagios 3/4 macros mismatch:\n got: %q\nwant: %q", got, wantStd)
+	}
+
+	// Never-checked host/service reports "0" for LASTCHECK.
+	ctxNever := Context{
+		Host:       &domain.Host{Name: "h2", Alias: "Alias2"},
+		HostStatus: &domain.HostStatus{Name: "h2"},
+		ServiceStatus: &domain.ServiceStatus{
+			Description: "S2",
+		},
+	}
+	if got := Resolve("$HOSTDISPLAYNAME$|$HOSTLASTCHECK$|$SERVICELASTCHECK$", ctxNever); got != "Alias2|0|0" {
+		t.Fatalf("fallback/never-checked mismatch: got %q", got)
+	}
+	ctxNameOnly := Context{Host: &domain.Host{Name: "h3"}}
+	if got := Resolve("$HOSTDISPLAYNAME$", ctxNameOnly); got != "h3" {
+		t.Fatalf("DisplayName name fallback mismatch: got %q", got)
+	}
+
+	// On-demand cross-object macros (including colon in service desc).
+	odTmpl := strings.Join([]string{
+		"$HOSTSTATE:db-01.prod$",
+		"$HOSTSTATEID:db-01.prod$",
+		"$HOSTADDRESS:db-01.prod$",
+		"$HOSTALIAS:db-01.prod$",
+		"$HOSTOUTPUT:db-01.prod$",
+		"$_HOSTROLE:db-01.prod$",
+		"$SERVICESTATE:db-01.prod:PostgreSQL$",
+		"$SERVICESTATEID:db-01.prod:PostgreSQL$",
+		"$SERVICEOUTPUT:db-01.prod:PostgreSQL$",
+		"$_SERVICEPORT:db-01.prod:PostgreSQL$",
+		"$SERVICESTATE:db-01.prod:HTTP:8080$",
+		"$SERVICEOUTPUT:db-01.prod:HTTP:8080$",
+	}, "|")
+	wantOD := "DOWN|1|10.0.2.20|Primary Database|PING CRITICAL|writer|CRITICAL|2|connection refused|5432|WARNING|slow"
+	if got := Resolve(odTmpl, ctx); got != wantOD {
+		t.Fatalf("on-demand macros mismatch:\n got: %q\nwant: %q", got, wantOD)
+	}
+
+	// Unknown on-demand macros stay untouched and do not eat adjacent macros.
+	adj := Resolve("$HOSTSTATE:missing$HOSTNAME$|$UNKNOWN:foo$HOSTNAME$|$HOSTSTATE:a b$HOSTNAME$|$SERVICESTATE:db-01.prod:$", ctx)
+	wantAdj := "$HOSTSTATE:missingweb-01|$UNKNOWN:fooweb-01|$HOSTSTATE:a bweb-01|$SERVICESTATE:db-01.prod:$"
+	if adj != wantAdj {
+		t.Fatalf("adjacent unknown on-demand mismatch:\n got: %q\nwant: %q", adj, wantAdj)
+	}
+
+	// Nil OnDemand leaves on-demand tokens intact.
+	if got := Resolve("$HOSTSTATE:db-01.prod$", Context{}); got != "$HOSTSTATE:db-01.prod$" {
+		t.Fatalf("nil OnDemand should leave token intact, got %q", got)
 	}
 }

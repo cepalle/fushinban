@@ -43,6 +43,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const isAdmin = user.role === 'admin';
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const validateReqIdRef = useRef(0);
 
   useEffect(() => {
     return () => {
@@ -62,6 +63,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   } = useQuery({
     queryKey: ['discovery-runs'],
     queryFn: api.listDiscoveryRuns,
+    enabled: isAdmin,
   });
 
   const [targets, setTargets] = useState('127.0.0.1');
@@ -93,6 +95,8 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   }, [allRuns, selectedRunId]);
 
   const selectRun = (id: string) => {
+    validateReqIdRef.current += 1;
+    setValidating(false);
     setSelectedRunId(id);
     setValidation(null);
     setValidationError('');
@@ -115,6 +119,8 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       return;
     }
 
+    validateReqIdRef.current += 1;
+    setValidating(false);
     setScanning(true);
     setValidation(null);
     setValidationError('');
@@ -150,16 +156,21 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const handleValidateCfg = async () => {
     if (!activeRun?.generated_cfg) return;
+    const reqId = ++validateReqIdRef.current;
     setValidating(true);
     setValidationError('');
     try {
       const res = await api.validateConfig(activeRun.generated_cfg, `discovery-${activeRun.id}.cfg`);
+      if (reqId !== validateReqIdRef.current) return;
       setValidation(res);
     } catch (err) {
+      if (reqId !== validateReqIdRef.current) return;
       setValidationError(err instanceof Error ? err.message : 'Validation request failed');
       setValidation(null);
     } finally {
-      setValidating(false);
+      if (reqId === validateReqIdRef.current) {
+        setValidating(false);
+      }
     }
   };
 
@@ -172,13 +183,15 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             Probe hosts &amp; CIDRs, match discovery rules, and generate ready-to-validate Nagios/Shinken configuration.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => void qc.invalidateQueries({ queryKey: ['discovery-runs'] })}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-        >
-          <RefreshCw className="h-3.5 w-3.5" /> Refresh History
-        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            onClick={() => void qc.invalidateQueries({ queryKey: ['discovery-runs'] })}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Refresh History
+          </button>
+        )}
       </div>
 
       {/* Scan Launcher Form */}
@@ -236,7 +249,10 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         </div>
 
         {scanError && (
-          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+          >
             {scanError}
           </div>
         )}
@@ -412,7 +428,10 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 </div>
 
                 {validationError && (
-                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+                  >
                     {validationError}
                   </div>
                 )}

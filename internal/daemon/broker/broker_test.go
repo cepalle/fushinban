@@ -29,6 +29,12 @@ func mustNew(t *testing.T, opts Options) *Daemon {
 	return d
 }
 
+func newRoleClient(token string, role domain.DaemonRole) *rpc.Client {
+	cli := rpc.NewClient(token, 5*time.Second)
+	cli.SetRole(string(role))
+	return cli
+}
+
 func hostPortOf(t *testing.T, srv *httptest.Server) (string, int) {
 	t.Helper()
 	h, p, err := net.SplitHostPort(srv.Listener.Addr().String())
@@ -104,7 +110,7 @@ func TestBroker_BrokPollingPersistenceAndSSEFanout(t *testing.T) {
 	defer brkSrv.Close()
 
 	sh, sp := hostPortOf(t, schedSrv)
-	client := rpc.NewClient(tok, 5*time.Second)
+	client := newRoleClient(tok, domain.RoleArbiter)
 	if err := client.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-1",
 		Active:     true,
@@ -205,13 +211,13 @@ func TestBroker_RetentionRPC(t *testing.T) {
 	defer srv.Close()
 
 	// Wrong token rejected.
-	badCli := rpc.NewClient("wrong", 5*time.Second)
+	badCli := newRoleClient("wrong", domain.RoleScheduler)
 	if _, err := badCli.FetchRetention(ctx, srv.URL, rpc.RetentionRequest{SchedulerName: "sched-1", HostNames: []string{"web-01"}}); err == nil {
 		t.Fatal("expected 401 for wrong RPC token on /rpc/retention")
 	}
 
 	// Valid token returns filtered retention snapshot for web-01 only.
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleScheduler)
 	snap, err := cli.FetchRetention(ctx, srv.URL, rpc.RetentionRequest{
 		SchedulerName: "sched-spare",
 		HostNames:     []string{"web-01"},
@@ -304,7 +310,7 @@ func TestBroker_CommandAndPassiveForwarding(t *testing.T) {
 	bh, bp := hostPortOf(t, schedB)
 	rh, rp := hostPortOf(t, recvSrv)
 
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	ctx := context.Background()
 	if err := cli.PushConfig(ctx, brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "h1",
@@ -510,7 +516,7 @@ func TestBroker_BrokCursorResetsAfterSchedulerRestart(t *testing.T) {
 	defer brkSrv.Close()
 
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-reset",
 		Active:     true,
@@ -578,7 +584,7 @@ func TestBroker_MultiBrokerEventBusSSEFanout(t *testing.T) {
 	brk1Srv := httptest.NewServer(brk1.Handler())
 	defer brk1Srv.Close()
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(context.Background(), brk1Srv.URL, rpc.PushConfigRequest{
 		ConfigHash: "cfg-eb",
 		Active:     true,
@@ -686,26 +692,32 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 
 	// Two active schedulers to test SendGlobalCommand fanout.
 	var (
-		mu     sync.Mutex
-		gotIDs []string
+		mu      sync.Mutex
+		gotIDs  []string
+		gotCmds []domain.ExternalCommand
 	)
-	makeSched := func() *httptest.Server {
+	makeSched := func(cancelStatus int) *httptest.Server {
 		return httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/rpc/command" {
 				var cmd domain.ExternalCommand
 				_ = rpc.DecodeJSON(r, &cmd)
 				mu.Lock()
 				gotIDs = append(gotIDs, cmd.TargetID)
+				gotCmds = append(gotCmds, cmd)
 				mu.Unlock()
+				if cmd.Kind == domain.CmdCancelDowntime && cancelStatus != http.StatusOK {
+					rpc.WriteJSON(w, cancelStatus, map[string]string{"error": "unknown downtime"})
+					return
+				}
 				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 				return
 			}
 			w.WriteHeader(http.StatusNotFound)
 		})))
 	}
-	sched1 := makeSched()
+	sched1 := makeSched(http.StatusBadRequest)
 	defer sched1.Close()
-	sched2 := makeSched()
+	sched2 := makeSched(http.StatusOK)
 	defer sched2.Close()
 
 	brk := mustNew(t, Options{
@@ -721,7 +733,7 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 
 	s1h, s1p := hostPortOf(t, sched1)
 	s2h, s2p := hostPortOf(t, sched2)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli := newRoleClient(tok, domain.RoleArbiter)
 	if err := cli.PushConfig(ctx, brkSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "h1",
 		Active:     true,
@@ -783,6 +795,52 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 	mu.Lock()
 	if len(gotIDs) != 2 || gotIDs[0] == "" || gotIDs[0] != gotIDs[1] {
 		t.Fatalf("expected both active schedulers to receive identical contact downtime ID, got %v", gotIDs)
+	}
+	gotIDs = nil
+	gotCmds = nil
+	mu.Unlock()
+
+	// 4. SendCommand broadcasts CmdScheduleHostgroupDowntime with shared TargetID.
+	if err := brk.SendCommand(ctx, domain.ExternalCommand{
+		Kind:      domain.CmdScheduleHostgroupDowntime,
+		HostGroup: "web",
+		Author:    "admin",
+		StartTime: &now,
+		EndTime:   &end,
+	}); err != nil {
+		t.Fatalf("SendCommand hostgroup downtime: %v", err)
+	}
+	mu.Lock()
+	if len(gotIDs) != 2 || gotIDs[0] == "" || gotIDs[0] != gotIDs[1] {
+		t.Fatalf("expected both schedulers to receive identical hostgroup downtime TargetID, got %v", gotIDs)
+	}
+	gotCmds = nil
+	mu.Unlock()
+
+	// 5. Hostless CmdCancelDowntime succeeds when one scheduler owns it (200) and another returns 400.
+	if err := brk.SendCommand(ctx, domain.ExternalCommand{
+		Kind:     domain.CmdCancelDowntime,
+		TargetID: "dt-42",
+	}); err != nil {
+		t.Fatalf("SendCommand hostless cancel downtime: %v", err)
+	}
+	mu.Lock()
+	if len(gotCmds) != 2 {
+		t.Fatalf("expected hostless CmdCancelDowntime broadcast to 2 schedulers, got %d", len(gotCmds))
+	}
+	gotCmds = nil
+	mu.Unlock()
+
+	// 6. Hostless CmdDeleteComment broadcasts to all active schedulers.
+	if err := brk.SendCommand(ctx, domain.ExternalCommand{
+		Kind:     domain.CmdDeleteComment,
+		TargetID: "cmt-99",
+	}); err != nil {
+		t.Fatalf("SendCommand hostless delete comment: %v", err)
+	}
+	mu.Lock()
+	if len(gotCmds) != 2 {
+		t.Fatalf("expected hostless CmdDeleteComment broadcast to 2 schedulers, got %d", len(gotCmds))
 	}
 	mu.Unlock()
 }

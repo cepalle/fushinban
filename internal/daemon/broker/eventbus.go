@@ -98,14 +98,30 @@ func (d *Daemon) fanoutLocal(ev StreamEvent) {
 
 // publish fans out ev immediately to local SSE subscribers (all brok types) and
 // asynchronously enqueues eligible events onto the bounded EventBus coalescing queue.
-// When the queue overflows, a resync_object marker is emitted so peer Brokers can resync.
+// BrokInitialSync emits a compact resync_object marker to peers instead of the full snapshot.
+// When the queue overflows, a resync_object marker is scheduled so peer Brokers can resync.
 func (d *Daemon) publish(ev StreamEvent) {
 	d.fanoutLocal(ev)
 	if d.store == nil {
 		return
 	}
-	if ev.Type == string(domain.BrokPerfdata) || ev.Type == string(domain.BrokInitialSync) {
+	if ev.Type == string(domain.BrokPerfdata) {
 		return
+	}
+	if ev.Type == string(domain.BrokInitialSync) {
+		resyncData, marshalErr := json.Marshal(map[string]any{
+			"origin": d.instanceID,
+			"reason": "initial_sync",
+		})
+		if marshalErr != nil {
+			resyncData = []byte(`{"reason":"initial_sync"}`)
+		}
+		ev = StreamEvent{
+			Type:      "resync_object",
+			Source:    ev.Source,
+			Timestamp: ev.Timestamp,
+			Data:      resyncData,
+		}
 	}
 	select {
 	case d.busQueue <- ev:
@@ -163,7 +179,8 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 
 	flush := func() {
 		stopTimer()
-		if d.busResyncNeeded.Swap(false) {
+		resyncTriggered := d.busResyncNeeded.Swap(false)
+		if resyncTriggered {
 			resyncData, marshalErr := json.Marshal(map[string]any{
 				"origin":  d.instanceID,
 				"dropped": d.busDropped.Load(),
@@ -179,24 +196,27 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 				Timestamp: d.clk.Now(),
 				Data:      resyncData,
 			}
-			d.fanoutLocal(resyncEv)
 			if raw, mErr := json.Marshal(resyncEv); mErr == nil && baseSize+len(raw) < maxBusNotifyBytes {
 				if len(batch) > 0 && batchSize+1+len(raw) >= maxBusNotifyBytes {
 					payload := assembleBusBatch(header, batch, footer, batchSize)
 					batch = batch[:0]
 					batchSize = baseSize
 					pubCtx, cancel := context.WithTimeout(ctx, eventBusPublishTimeout)
-					if err := d.store.PublishEvent(pubCtx, payload); err != nil {
-						d.busDropped.Add(1)
-						d.logger.Warn("event bus batch publish failed", "err", err)
-					}
+					pubErr := d.store.PublishEvent(pubCtx, payload)
 					cancel()
+					if pubErr != nil && ctx.Err() == nil {
+						d.busDropped.Add(1)
+						d.busResyncNeeded.Store(true)
+						d.logger.Warn("event bus batch publish failed", "err", pubErr)
+					}
 				}
 				if len(batch) > 0 {
 					batchSize++
 				}
 				batch = append(batch, raw)
 				batchSize += len(raw)
+			} else {
+				d.busResyncNeeded.Store(true)
 			}
 		}
 		if len(batch) == 0 || ctx.Err() != nil {
@@ -210,6 +230,8 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 		pubErr := d.store.PublishEvent(pubCtx, payload)
 		cancel()
 		if pubErr != nil && ctx.Err() == nil {
+			d.busDropped.Add(1)
+			d.busResyncNeeded.Store(true)
 			d.logger.Debug("event bus batch publish skipped", "bytes", len(payload), "err", pubErr)
 		}
 	}
@@ -220,7 +242,9 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 			return
 		}
 		if baseSize+len(evBytes) >= maxBusNotifyBytes {
-			d.logger.Debug("event bus skipping oversized event", "type", ev.Type, "bytes", len(evBytes))
+			d.busDropped.Add(1)
+			d.busResyncNeeded.Store(true)
+			d.logger.Debug("event bus skipping oversized event; scheduling resync", "type", ev.Type, "bytes", len(evBytes))
 			return
 		}
 		added := len(evBytes)
@@ -255,7 +279,7 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 			}
 			if len(batch) >= eventBusMaxBatchEvents {
 				flush()
-			} else if len(batch) > 0 && flushCh == nil {
+			} else if (len(batch) > 0 || d.busResyncNeeded.Load()) && flushCh == nil {
 				armTimer()
 			}
 		case <-flushCh:
@@ -284,7 +308,7 @@ func (d *Daemon) runEventBusSubscriber(ctx context.Context) {
 			if unmarshalErr := json.Unmarshal(payload, &env); unmarshalErr != nil {
 				return
 			}
-			if env.Origin == "" || env.Origin == d.instanceID {
+			if env.Origin == "" || (env.Origin == d.instanceID && env.Origin != "local_reconnect") {
 				return
 			}
 			if env.Event != nil {

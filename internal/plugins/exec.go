@@ -132,10 +132,11 @@ func isSafeNagiosEnvKey(upperKey string) bool {
 
 // externalExecConfig holds validated parameters for unified safe external execution.
 type externalExecConfig struct {
-	AllowExternal         bool
-	AllowedDir            string
-	AllowPowerShellBypass bool
-	ExtraEnv              []string
+	AllowExternal           bool
+	AllowUnconfinedExternal bool
+	AllowedDir              string
+	AllowPowerShellBypass   bool
+	ExtraEnv                []string
 }
 
 type externalExecResult struct {
@@ -164,6 +165,10 @@ func executeExternal(ctx context.Context, cfg externalExecConfig, cmdName string
 			return externalExecResult{Err: err}
 		}
 		execPath = confined
+	} else if !cfg.AllowUnconfinedExternal {
+		return externalExecResult{
+			Err: fmt.Errorf("external command %q rejected: AllowedDir is required unless AllowUnconfinedExternal is enabled", cmdName),
+		}
 	}
 
 	if err := validateExternalArgs(execPath, args); err != nil {
@@ -210,12 +215,16 @@ func executeExternal(ctx context.Context, cfg externalExecConfig, cmdName string
 // shell-metacharacter rejection for Windows batch scripts (.bat/.cmd) and
 // control-character rejection for PowerShell scripts (.ps1).
 func validateExternalArgs(execPath string, args []string) error {
+	return validateExternalArgsForOS(runtime.GOOS, execPath, args)
+}
+
+func validateExternalArgsForOS(goos, execPath string, args []string) error {
 	if strings.TrimSpace(execPath) == "" || strings.ContainsRune(execPath, 0) {
 		return fmt.Errorf("invalid external executable path")
 	}
 	ext := strings.ToLower(filepath.Ext(execPath))
-	isWinBatch := runtime.GOOS == "windows" && (ext == ".bat" || ext == ".cmd")
-	isWinPS1 := runtime.GOOS == "windows" && ext == ".ps1"
+	isWinBatch := goos == "windows" && (ext == ".bat" || ext == ".cmd")
+	isWinPS1 := goos == "windows" && ext == ".ps1"
 
 	for i, arg := range args {
 		if strings.ContainsRune(arg, 0) {
@@ -229,12 +238,21 @@ func validateExternalArgs(execPath string, args []string) error {
 			}
 		}
 		if isWinPS1 {
-			if strings.ContainsAny(arg, "\r\n") {
-				return fmt.Errorf("PowerShell script argument %d contains forbidden control character", i)
+			if strings.ContainsRune(arg, '"') || hasControlChar(arg) {
+				return fmt.Errorf("PowerShell script argument %d contains forbidden quote or control character", i)
 			}
 		}
 	}
 	return nil
+}
+
+func hasControlChar(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 // windowsPowerShellPath returns the canonical system path to Windows PowerShell

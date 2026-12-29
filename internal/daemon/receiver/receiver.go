@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,9 +23,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/shinken-go/internal/clock"
+	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/extcmd"
 	"github.com/cepalle/shinken-go/internal/nsca"
@@ -34,9 +37,13 @@ import (
 )
 
 const (
-	defaultMaxConcurrentForwards = 64
-	fifoIdleRetryDelay           = 50 * time.Millisecond
+	defaultMaxConcurrentForwards       = 64
+	fifoIdleRetryDelay                 = 50 * time.Millisecond
+	maxRawCommandBytes           int64 = 4 << 20
+	maxRawCommandLines                 = 500
 )
+
+var errReceiverStandby = errors.New("receiver is in standby mode")
 
 // Options configures a Receiver daemon.
 type Options struct {
@@ -51,6 +58,7 @@ type Options struct {
 	NSCAAddr              string
 	NSCAPassword          string
 	NSCAEncryption        int
+	NSCAAllowedCIDRs      []netip.Prefix
 	NSCATLSConfig         *tls.Config
 	CommandFile           string
 	MaxConcurrentForwards int
@@ -76,15 +84,16 @@ type Daemon struct {
 	startedAt time.Time
 	batchSem  chan struct{}
 
-	mu            sync.RWMutex
-	active        bool
-	configHash    string
-	leaderEpoch   atomic.Int64
-	schedulers    []rpc.PeerEndpoint
-	hostRoutes    map[string]string
-	nscaBoundAddr string
-	routes        atomic.Pointer[routingSnapshot]
-	nscaSrv       atomic.Pointer[nsca.Server]
+	mu             sync.RWMutex
+	active         bool
+	configHash     string
+	leaderEpoch    atomic.Int64
+	schedulerEpoch atomic.Int64
+	schedulers     []rpc.PeerEndpoint
+	hostRoutes     map[string]string
+	nscaBoundAddr  string
+	routes         atomic.Pointer[routingSnapshot]
+	nscaSrv        atomic.Pointer[nsca.Server]
 
 	spoolSeq atomic.Uint64
 	received atomic.Int64
@@ -126,9 +135,17 @@ func New(opts Options) (*Daemon, error) {
 		logger:     logger,
 		client:     client,
 		startedAt:  opts.Clock.Now(),
+		active:     true, // default active at boot until explicitly placed on standby via PushConfig
 		batchSem:   make(chan struct{}, opts.MaxConcurrentForwards),
 		hostRoutes: make(map[string]string),
 	}, nil
+}
+
+func (d *Daemon) isActive() bool {
+	d.mu.RLock()
+	active := d.active
+	d.mu.RUnlock()
+	return active
 }
 
 func (d *Daemon) Handler() http.Handler {
@@ -136,48 +153,14 @@ func (d *Daemon) Handler() http.Handler {
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 	ingestRoles := []string{string(domain.RoleBroker), string(domain.RoleReceiver), string(domain.RoleArbiter)}
 
-	mux.Handle("GET /rpc/ping", d.wrapAuth(http.HandlerFunc(d.handlePing)))
-	mux.Handle("POST /rpc/config", d.wrapAuth(http.HandlerFunc(d.handlePushConfig), arbiterOnly...))
-	mux.Handle("POST /rpc/passive", d.wrapAuth(http.HandlerFunc(d.handlePassive), ingestRoles...))
-	mux.Handle("POST /rpc/command", d.wrapAuth(http.HandlerFunc(d.handleCommand), ingestRoles...))
-	mux.Handle("POST /passive/check", d.wrapAuth(http.HandlerFunc(d.handlePassive)))
-	mux.Handle("POST /passive/batch", d.wrapAuth(http.HandlerFunc(d.handlePassiveBatch)))
-	mux.Handle("POST /command/raw", d.wrapAuth(http.HandlerFunc(d.handleRawCommand)))
+	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
+	mux.Handle("POST /rpc/passive", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handlePassive)))
+	mux.Handle("POST /rpc/command", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handleCommand)))
+	mux.Handle("POST /passive/check", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handlePassive)))
+	mux.Handle("POST /passive/batch", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handlePassiveBatch)))
+	mux.Handle("POST /command/raw", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handleRawCommand)))
 	return rpc.RequestIDMiddleware(mux)
-}
-
-func envAllowInsecureRPC() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_ALLOW_INSECURE_RPC")))
-	return v == "1" || v == "true" || v == "yes"
-}
-
-func (d *Daemon) wrapAuth(next http.Handler, allowedRoles ...string) http.Handler {
-	opts := d.opts.AuthOptions
-	if d.opts.Token == "" && len(opts.RoleTokens) == 0 && !opts.RequireMTLS && !opts.AllowInsecure && !opts.AllowLoopback {
-		opts.AllowLoopback = true
-		if envAllowInsecureRPC() {
-			opts.AllowInsecure = true
-		}
-	}
-
-	enforceRoles := len(allowedRoles) > 0 && (len(opts.RoleTokens) > 0 || opts.RequireMTLS || len(opts.AllowedRoles) > 0)
-	if enforceRoles {
-		opts.AllowedRoles = allowedRoles
-		return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, next)
-	}
-
-	inner := next
-	if len(allowedRoles) > 0 {
-		roleGuard := rpc.RoleAuthMiddleware(allowedRoles...)(next)
-		inner = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.TrimSpace(r.Header.Get(rpc.RoleHeader)) != "" || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0) {
-				roleGuard.ServeHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-	return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, inner)
 }
 
 // NSCAAddr returns the bound TCP address of the running NSCA v3 server, or empty if disabled.
@@ -220,12 +203,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.logger.Info("receiver NSCA v3 listener started", "addr", ln.Addr().String(), "encryption", d.opts.NSCAEncryption)
 
 		nscaSrv := &nsca.Server{
-			ListenAddr: d.opts.NSCAAddr,
-			Password:   d.opts.NSCAPassword,
-			Encryption: d.opts.NSCAEncryption,
-			TLSConfig:  d.opts.NSCATLSConfig,
-			Logger:     d.logger,
+			ListenAddr:   d.opts.NSCAAddr,
+			Password:     d.opts.NSCAPassword,
+			Encryption:   d.opts.NSCAEncryption,
+			AllowedCIDRs: append([]netip.Prefix(nil), d.opts.NSCAAllowedCIDRs...),
+			TLSConfig:    d.opts.NSCATLSConfig,
+			Logger:       d.logger,
 			OnCheck: func(checkCtx context.Context, pkt nsca.Packet) error {
+				if !d.isActive() {
+					return errReceiverStandby
+				}
 				output, _, perfRaw, _ := perfdata.SplitOutput(pkt.PluginOutput)
 				return d.SubmitPassive(checkCtx, rpc.PassiveCheckRequest{
 					HostName:    pkt.HostName,
@@ -271,7 +258,7 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
 }
 
 func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !d.isActive() {
 		return
 	}
 
@@ -319,6 +306,9 @@ func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
 
 func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
 	for ctx.Err() == nil {
+		if !d.isActive() {
+			return
+		}
 		info, err := os.Stat(filePath)
 		if err != nil || info.IsDir() || info.Mode()&os.ModeNamedPipe == 0 {
 			return
@@ -379,8 +369,8 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 	readAny := false
 	for scanner.Scan() {
 		readAny = true
-		if ctx.Err() != nil {
-			return readAny, nil //nolint:nilerr // clean shutdown on context cancellation
+		if ctx.Err() != nil || !d.isActive() {
+			return readAny, nil //nolint:nilerr // clean shutdown or standby pause
 		}
 		line := strings.TrimSpace(textenc.DecodeBytes(scanner.Bytes()))
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -481,14 +471,21 @@ func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
 }
 
 func isPermanentClientErr(err error) bool {
-	if err == nil {
+	switch rpc.HTTPStatusCode(err) {
+	case http.StatusBadRequest,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusConflict,
+		http.StatusMisdirectedRequest,
+		http.StatusUnprocessableEntity:
+		return true
+	default:
 		return false
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "HTTP 400") ||
-		strings.Contains(msg, "HTTP 403") ||
-		strings.Contains(msg, "HTTP 404") ||
-		strings.Contains(msg, "HTTP 422")
+}
+
+func writeDecodeError(w http.ResponseWriter, err error) {
+	satellite.WriteDecodeError(w, err)
 }
 
 func appendDeadLetterFile(dlPath string, lines []string) error {
@@ -533,7 +530,7 @@ func findProcessingFiles(filePath string) []string {
 	return files
 }
 
-func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
+func atomicWriteFile(target string, data []byte, perm os.FileMode) (retErr error) {
 	dir := filepath.Dir(target)
 	tmp, err := os.CreateTemp(dir, ".shinken-spool-*.tmp")
 	if err != nil {
@@ -543,7 +540,9 @@ func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, rmErr)
+			}
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
@@ -568,15 +567,27 @@ func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
 }
 
 func isMisdirectedErr(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "HTTP 421")
+	return rpc.IsHTTPStatus(err, http.StatusMisdirectedRequest)
 }
 
-func isInvalidStatusErr(err error) bool {
+func isRetryableRouteErr(err error) bool {
+	return rpc.IsHTTPStatus(err, http.StatusMisdirectedRequest) ||
+		rpc.IsHTTPStatus(err, http.StatusServiceUnavailable) ||
+		rpc.IsHTTPStatus(err, http.StatusConflict)
+}
+
+func isTransientRouteErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "HTTP 400") || strings.Contains(msg, "HTTP 422")
+	code := rpc.HTTPStatusCode(err)
+	return code == 0 || code >= http.StatusInternalServerError ||
+		code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
+}
+
+func isInvalidStatusErr(err error) bool {
+	return rpc.IsHTTPStatus(err, http.StatusBadRequest) ||
+		rpc.IsHTTPStatus(err, http.StatusUnprocessableEntity)
 }
 
 func validatePassiveCheck(req rpc.PassiveCheckRequest) error {
@@ -590,8 +601,8 @@ func validatePassiveCheck(req rpc.PassiveCheckRequest) error {
 }
 
 // SubmitPassive routes a passive check to the Scheduler owning req.HostName.
-// On HTTP 421 Misdirected Request, the stale cached host route is evicted and
-// remaining active Schedulers are probed so checks are never silently lost.
+// On HTTP 421, 503, or 409, alternate active Schedulers are probed (evicting
+// the stale cached host route on 421) so checks are never silently lost.
 func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest) error {
 	url, err := d.routeHost(req.HostName)
 	if err != nil {
@@ -609,13 +620,19 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 		d.received.Add(1)
 		return nil
 	}
-	if !isMisdirectedErr(err) {
+	if !isRetryableRouteErr(err) {
 		d.errors.Add(1)
 		return err
 	}
 
-	d.evictHostRoute(req.HostName, url)
+	if isMisdirectedErr(err) {
+		d.evictHostRoute(req.HostName, url)
+	}
 	lastErr := err
+	var transientErr error
+	if isTransientRouteErr(err) {
+		transientErr = err
+	}
 	for _, alt := range d.activeSchedulerURLs() {
 		if alt == "" || alt == url {
 			continue
@@ -628,45 +645,88 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 			return nil
 		} else {
 			lastErr = altErr
+			if transientErr == nil && isTransientRouteErr(altErr) {
+				transientErr = altErr
+			}
 		}
 	}
 	d.errors.Add(1)
+	if transientErr != nil {
+		return transientErr
+	}
 	return lastErr
 }
 
-func (d *Daemon) sendCommandWithEpochs(ctx context.Context, targetURL string, cmd domain.ExternalCommand) error {
+func (d *Daemon) sendCommandWithEpochs(ctx context.Context, targetURL string, cmd domain.ExternalCommand, leaderEpoch, schedEpoch int64) error {
+	if leaderEpoch == 0 {
+		leaderEpoch = d.leaderEpoch.Load()
+	}
+	if schedEpoch == 0 {
+		schedEpoch = d.schedEpochForURL(targetURL)
+	}
 	req := rpc.CommandRequest{
 		ExternalCommand: cmd,
-		LeaderEpoch:     d.leaderEpoch.Load(),
-		SchedulerEpoch:  d.schedEpochForURL(targetURL),
+		LeaderEpoch:     leaderEpoch,
+		SchedulerEpoch:  schedEpoch,
 	}
-	return d.client.PostJSON(ctx, strings.TrimRight(targetURL, "/")+"/rpc/command", req, nil)
+	return d.client.SendCommandRequest(ctx, strings.TrimRight(targetURL, "/"), req)
 }
 
 // ForwardCommand routes an ExternalCommand to the Scheduler owning cmd.HostName,
 // or concurrently to all active Schedulers for global commands such as contact downtimes.
-// On HTTP 421 Misdirected Request, the stale host route is evicted and remaining active
-// Schedulers are probed.
+// On HTTP 421, 503, or 409, alternate active Schedulers are probed (evicting the
+// stale host route on 421).
 func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand) error {
-	if cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdCancelContactDowntime {
+	return d.forwardCommand(ctx, cmd, 0, 0)
+}
+
+func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand, leaderEpoch, schedEpoch int64) error {
+	broadcast := false
+	anySuccess := false
+	switch cmd.Kind {
+	case domain.CmdScheduleContactDowntime, domain.CmdScheduleHostgroupDowntime:
+		broadcast = true
+		if strings.TrimSpace(cmd.TargetID) == "" {
+			cmd.TargetID = uuid.NewString()
+		}
+	case domain.CmdCancelContactDowntime:
+		broadcast = true
+	case domain.CmdCancelDowntime:
+		if strings.TrimSpace(cmd.HostName) == "" {
+			broadcast = true
+			anySuccess = true
+		}
+	case domain.CmdDeleteComment:
+		if strings.TrimSpace(cmd.HostName) == "" {
+			broadcast = true
+		}
+	}
+	if broadcast {
 		urls := d.activeSchedulerURLs()
 		if len(urls) == 0 {
 			d.errors.Add(1)
 			return fmt.Errorf("no active scheduler available")
 		}
 		var (
-			mu   sync.Mutex
-			errs []error
-			g    errgroup.Group
+			mu        sync.Mutex
+			errs      []error
+			succeeded bool
+			g         errgroup.Group
 		)
 		g.SetLimit(16)
 		for _, u := range urls {
 			targetURL := u
 			g.Go(func() error {
-				if err := d.sendCommandWithEpochs(ctx, targetURL, cmd); err != nil {
-					d.errors.Add(1)
+				if err := d.sendCommandWithEpochs(ctx, targetURL, cmd, leaderEpoch, schedEpoch); err != nil {
+					if !anySuccess {
+						d.errors.Add(1)
+					}
 					mu.Lock()
 					errs = append(errs, err)
+					mu.Unlock()
+				} else {
+					mu.Lock()
+					succeeded = true
 					mu.Unlock()
 				}
 				return nil
@@ -674,6 +734,12 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 		}
 		if waitErr := g.Wait(); waitErr != nil {
 			errs = append(errs, waitErr)
+		}
+		if anySuccess && succeeded {
+			return nil
+		}
+		if anySuccess && len(errs) > 0 {
+			d.errors.Add(int64(len(errs)))
 		}
 		return errors.Join(errs...)
 	}
@@ -683,25 +749,31 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 		d.errors.Add(1)
 		return err
 	}
-	err = d.sendCommandWithEpochs(ctx, url, cmd)
+	err = d.sendCommandWithEpochs(ctx, url, cmd, leaderEpoch, schedEpoch)
 	if err == nil {
 		if cmd.Kind == domain.CmdPassiveCheckResult {
 			d.received.Add(1)
 		}
 		return nil
 	}
-	if !isMisdirectedErr(err) {
+	if !isRetryableRouteErr(err) {
 		d.errors.Add(1)
 		return err
 	}
 
-	d.evictHostRoute(cmd.HostName, url)
+	if isMisdirectedErr(err) {
+		d.evictHostRoute(cmd.HostName, url)
+	}
 	lastErr := err
+	var transientErr error
+	if isTransientRouteErr(err) {
+		transientErr = err
+	}
 	for _, alt := range d.activeSchedulerURLs() {
 		if alt == "" || alt == url {
 			continue
 		}
-		if altErr := d.sendCommandWithEpochs(ctx, alt, cmd); altErr == nil {
+		if altErr := d.sendCommandWithEpochs(ctx, alt, cmd, leaderEpoch, 0); altErr == nil {
 			d.updateHostRoute(cmd.HostName, alt)
 			if cmd.Kind == domain.CmdPassiveCheckResult {
 				d.received.Add(1)
@@ -709,9 +781,15 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 			return nil
 		} else {
 			lastErr = altErr
+			if transientErr == nil && isTransientRouteErr(altErr) {
+				transientErr = altErr
+			}
 		}
 	}
 	d.errors.Add(1)
+	if transientErr != nil {
+		return transientErr
+	}
 	return lastErr
 }
 
@@ -838,27 +916,33 @@ func (d *Daemon) Info() domain.DaemonInfo {
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
 	info := d.Info()
 	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-		Info:        info,
-		ConfigHash:  info.ConfigHash,
-		Stats:       info.Stats,
-		LeaderEpoch: d.leaderEpoch.Load(),
+		Info:           info,
+		ConfigHash:     info.ConfigHash,
+		Stats:          info.Stats,
+		LeaderEpoch:    d.leaderEpoch.Load(),
+		SchedulerEpoch: d.schedulerEpoch.Load(),
 	})
 }
 
 func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	var req rpc.PushConfigRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeDecodeError(w, err)
 		return
 	}
 	curLeader := d.leaderEpoch.Load()
-	if req.LeaderEpoch > 0 && req.LeaderEpoch < curLeader {
+	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
 		return
 	}
-	if req.LeaderEpoch > curLeader {
-		d.leaderEpoch.Store(req.LeaderEpoch)
+	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
+	maxSchedEpoch := req.SchedulerEpoch
+	for _, s := range req.Peers.Schedulers {
+		if s.SchedulerEpoch > maxSchedEpoch {
+			maxSchedEpoch = s.SchedulerEpoch
+		}
 	}
+	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
 	d.mu.Lock()
 	d.active = req.Active
 	d.configHash = req.ConfigHash
@@ -872,9 +956,18 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
+	if !d.isActive() {
+		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": errReceiverStandby.Error()})
+		return
+	}
 	var req rpc.PassiveCheckRequest
-	if err := rpc.DecodeJSON(r, &req); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if err := validatePassiveCheck(req); err != nil {
+		d.errors.Add(1)
+		rpc.WriteJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
 	}
 	if err := d.SubmitPassive(r.Context(), req); err != nil {
@@ -885,9 +978,13 @@ func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handlePassiveBatch(w http.ResponseWriter, r *http.Request) {
+	if !d.isActive() {
+		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": errReceiverStandby.Error()})
+		return
+	}
 	var reqs []rpc.PassiveCheckRequest
-	if err := rpc.DecodeJSON(r, &reqs); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := rpc.DecodeJSONWithLimit(w, r, &reqs, rpc.SmallMaxRPCBodyBytes); err != nil {
+		writeDecodeError(w, err)
 		return
 	}
 	if len(reqs) == 0 {
@@ -967,12 +1064,16 @@ batchLoop:
 }
 
 func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
-	var cmd domain.ExternalCommand
-	if err := rpc.DecodeJSON(r, &cmd); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if !d.isActive() {
+		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": errReceiverStandby.Error()})
 		return
 	}
-	if err := d.ForwardCommand(r.Context(), cmd); err != nil {
+	var req rpc.CommandRequest
+	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if err := d.forwardCommand(r.Context(), req.ExternalCommand, req.LeaderEpoch, req.SchedulerEpoch); err != nil {
 		rpc.WriteJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
@@ -980,10 +1081,15 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
+	if !d.isActive() {
+		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": errReceiverStandby.Error()})
+		return
+	}
 	defer func() { _ = r.Body.Close() }()
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	r.Body = http.MaxBytesReader(w, r.Body, maxRawCommandBytes)
+	rawBody, err := io.ReadAll(r.Body)
 	if err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeDecodeError(w, err)
 		return
 	}
 
@@ -1015,6 +1121,12 @@ func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if len(cmds) >= maxRawCommandLines {
+			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{
+				"error": fmt.Sprintf("too many external commands in single request (max %d)", maxRawCommandLines),
+			})
+			return
 		}
 		cmd, err := extcmd.ParseExternalCommand(line, "receiver")
 		if err != nil {

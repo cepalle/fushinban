@@ -257,7 +257,16 @@ spec:
           port: {{ .Values.scheduler.spare.port }}
         {{- end }}
     {{- if .Values.networkPolicy.pollerAllowAllEgress }}
-    - {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fe80::/10
+              - fd00:ec2::254/128
     {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -300,7 +309,16 @@ spec:
           port: {{ .Values.scheduler.spare.port }}
         {{- end }}
     {{- if .Values.networkPolicy.reactionnerAllowAllEgress }}
-    - {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fe80::/10
+              - fd00:ec2::254/128
     {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -334,13 +352,15 @@ spec:
         - protocol: TCP
           port: {{ .Values.receiver.port }}
     {{- if .Values.receiver.nsca.enabled }}
-    - {{- if .Values.networkPolicy.nscaAllowedCIDRs }}
-      from:
-        {{- range .Values.networkPolicy.nscaAllowedCIDRs }}
+    {{- $nscaCIDRs := .Values.networkPolicy.nscaAllowedCIDRs -}}
+    {{- if not $nscaCIDRs -}}
+      {{- $nscaCIDRs = list "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" -}}
+    {{- end }}
+    - from:
+        {{- range $nscaCIDRs }}
         - ipBlock:
             cidr: {{ . | quote }}
         {{- end }}
-      {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.receiver.nsca.port }}
@@ -520,6 +540,36 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.broker.apiPort }}
+{{- $hasExternalDB := and (not .Values.postgresql.enabled) (or (and .Values.postgresql.externalSecretRef .Values.postgresql.externalSecretRef.name) .Values.postgresql.externalUrl) -}}
+{{- if and (include "shinken-go.migrateJobEnabled" .) (or .Values.postgresql.enabled $hasExternalDB) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}-migrate
+  labels:
+    {{- $labels | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ $name }}
+      app.kubernetes.io/instance: {{ $instance }}
+      app.kubernetes.io/component: migrate
+  policyTypes:
+    - Egress
+  egress:
+    - {{- if .Values.postgresql.enabled }}
+      to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: postgres
+      {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.postgresql.port }}
+{{- end }}
 {{- if .Values.postgresql.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -543,6 +593,13 @@ spec:
               app.kubernetes.io/name: {{ $name }}
               app.kubernetes.io/instance: {{ $instance }}
               app.kubernetes.io/component: broker
+        {{- if include "shinken-go.migrateJobEnabled" . }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ $name }}
+              app.kubernetes.io/instance: {{ $instance }}
+              app.kubernetes.io/component: migrate
+        {{- end }}
         {{- if .Values.arbiter.database.enabled }}
         - podSelector:
             matchLabels:

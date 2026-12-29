@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type tokenKind int
@@ -36,15 +37,25 @@ type token struct {
 	pos  int
 }
 
+const maxTokens = 512
+
 func tokenize(src string) ([]token, error) {
 	var tokens []token
 	i := 0
 	n := len(src)
 
 	for i < n {
-		if unicode.IsSpace(rune(src[i])) {
+		if ch := src[i]; ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f' {
 			i++
 			continue
+		} else if ch >= utf8.RuneSelf {
+			if r, size := utf8.DecodeRuneInString(src[i:]); unicode.IsSpace(r) {
+				i += size
+				continue
+			}
+		}
+		if len(tokens) >= maxTokens {
+			return nil, fmt.Errorf("trigger condition exceeds maximum token count of %d", maxTokens)
 		}
 		start := i
 		ch := src[i]

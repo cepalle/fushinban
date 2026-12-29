@@ -12,14 +12,8 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
-// ValidationIssue describes a configuration error or warning with source metadata.
-type ValidationIssue struct {
-	Severity string `json:"severity"` // "error" | "warning"
-	Object   string `json:"object"`
-	File     string `json:"file,omitempty"`
-	Line     int    `json:"line,omitempty"`
-	Message  string `json:"message"`
-}
+// ValidationIssue aliases domain.ValidationIssue so RPC and config share one definition.
+type ValidationIssue = domain.ValidationIssue
 
 // ValidationResult summarizes config compilation and validation.
 type ValidationResult struct {

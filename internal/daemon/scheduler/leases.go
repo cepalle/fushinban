@@ -5,6 +5,7 @@ package scheduler
 import (
 	"container/heap"
 	"context"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,9 +19,28 @@ type scheduledItem struct {
 	hostName   string
 	svcDesc    string
 	realm      string
+	realmKey   string
 	dueAt      time.Time
 	forced     bool
 	index      int
+}
+
+type realmActionQueue struct {
+	buf   []queuedAction
+	head  int
+	count int
+}
+
+func normalizeRealmKey(realm string) string {
+	r := strings.ToLower(strings.TrimSpace(realm))
+	if r == "" {
+		return "all"
+	}
+	return r
+}
+
+func checkItemKey(obj domain.ObjectType, hostName, svcDesc string) string {
+	return string(obj) + ":" + hostName + "\x00" + svcDesc
 }
 
 type checkHeap []*scheduledItem
@@ -146,18 +166,6 @@ func computeLeaseDeadline(now time.Time, timeout time.Duration) time.Time {
 	return now.Add(ttl)
 }
 
-func realmMatches(requestedRealm, itemRealm string) bool {
-	req := strings.TrimSpace(requestedRealm)
-	if req == "" || strings.EqualFold(req, "All") {
-		return true
-	}
-	ir := strings.TrimSpace(itemRealm)
-	if ir == "" || strings.EqualFold(ir, "All") {
-		return true
-	}
-	return strings.EqualFold(req, ir)
-}
-
 func (d *Daemon) enqueueActionWithOutboxLocked(req domain.NotificationRequest, idemKey string, now time.Time, outboxOps *[]outboxOp) {
 	maxTries := d.opts.MaxNotificationAttempts
 	if maxTries <= 0 {
@@ -208,64 +216,159 @@ func (d *Daemon) pushActionLocked(act queuedAction) bool {
 		)
 		return false
 	}
-	if len(d.actionBuf) == 0 {
+	if d.actionQueues == nil {
+		d.actionQueues = make(map[string]*realmActionQueue)
+	}
+	rk := normalizeRealmKey(act.req.Realm)
+	q := d.actionQueues[rk]
+	if q == nil {
 		initial := 64
 		if maxCap < initial {
 			initial = maxCap
 		}
-		d.actionBuf = make([]queuedAction, initial)
+		q = &realmActionQueue{buf: make([]queuedAction, initial)}
+		d.actionQueues[rk] = q
 	}
-	if d.actionCount == len(d.actionBuf) {
-		newCap := len(d.actionBuf) * 2
+	if q.count == len(q.buf) {
+		newCap := len(q.buf) * 2
 		if newCap > maxCap {
 			newCap = maxCap
 		}
 		newBuf := make([]queuedAction, newCap)
-		n1 := copy(newBuf, d.actionBuf[d.actionHead:])
-		copy(newBuf[n1:], d.actionBuf[:d.actionHead])
-		d.actionBuf = newBuf
-		d.actionHead = 0
+		n1 := copy(newBuf, q.buf[q.head:])
+		copy(newBuf[n1:], q.buf[:q.head])
+		q.buf = newBuf
+		q.head = 0
 	}
-	tail := (d.actionHead + d.actionCount) % len(d.actionBuf)
-	d.actionBuf[tail] = act
+	tail := (q.head + q.count) % len(q.buf)
+	q.buf[tail] = act
+	q.count++
 	d.actionCount++
 	return true
+}
+
+func (d *Daemon) popFromSingleActionQueueLocked(rk string, max int, now time.Time, out *[]queuedAction) {
+	q := d.actionQueues[rk]
+	if q == nil || q.count == 0 || len(*out) >= max {
+		return
+	}
+	capBuf := len(q.buf)
+	initCount := q.count
+	for range initCount {
+		if len(*out) >= max || q.count == 0 {
+			break
+		}
+		item := q.buf[q.head]
+		q.buf[q.head] = queuedAction{}
+		q.head = (q.head + 1) % capBuf
+		q.count--
+		if item.notBefore.IsZero() || !now.Before(item.notBefore) {
+			*out = append(*out, item)
+			d.actionCount--
+		} else {
+			tail := (q.head + q.count) % capBuf
+			q.buf[tail] = item
+			q.count++
+		}
+	}
+	if q.count == 0 {
+		delete(d.actionQueues, rk)
+	}
 }
 
 func (d *Daemon) popActionsForRealmLocked(realm string, max int, now time.Time) []queuedAction {
 	if d.actionCount == 0 || max <= 0 {
 		return nil
 	}
-	capBuf := len(d.actionBuf)
-	matchAnyRealm := strings.TrimSpace(realm) == "" || strings.EqualFold(strings.TrimSpace(realm), "All")
-
+	reqRK := normalizeRealmKey(realm)
 	out := make([]queuedAction, 0, min(max, d.actionCount))
-	kept := make([]queuedAction, 0, d.actionCount)
-	for i := range d.actionCount {
-		idx := (d.actionHead + i) % capBuf
-		item := d.actionBuf[idx]
-		d.actionBuf[idx] = queuedAction{}
-		ready := item.notBefore.IsZero() || !now.Before(item.notBefore)
-		if len(out) < max && ready && (matchAnyRealm || realmMatches(realm, item.req.Realm)) {
-			out = append(out, item)
-		} else {
-			kept = append(kept, item)
+
+	if reqRK != "all" {
+		d.popFromSingleActionQueueLocked(reqRK, max, now, &out)
+		if len(out) < max {
+			d.popFromSingleActionQueueLocked("all", max, now, &out)
+		}
+		return out
+	}
+
+	if len(d.actionQueues) == 1 {
+		for rk := range d.actionQueues {
+			d.popFromSingleActionQueueLocked(rk, max, now, &out)
+		}
+		return out
+	}
+
+	keys := make([]string, 0, len(d.actionQueues))
+	for rk, q := range d.actionQueues {
+		if q != nil && q.count > 0 {
+			keys = append(keys, rk)
 		}
 	}
-	copy(d.actionBuf, kept)
-	d.actionHead = 0
-	d.actionCount = len(kept)
+	sort.Strings(keys)
+	if len(keys) == 0 {
+		return nil
+	}
+	start := d.actionRRIdx % len(keys)
+	d.actionRRIdx = (d.actionRRIdx + 1) % len(keys)
+	for i := range len(keys) {
+		if len(out) >= max {
+			break
+		}
+		d.popFromSingleActionQueueLocked(keys[(start+i)%len(keys)], max, now, &out)
+	}
 	return out
 }
 
+func (d *Daemon) checkHeapCountLocked() int {
+	total := 0
+	for _, h := range d.heaps {
+		if h != nil {
+			total += h.Len()
+		}
+	}
+	return total
+}
+
+func (d *Daemon) updateItemRealmLocked(existing *scheduledItem, realm string) {
+	newRK := normalizeRealmKey(realm)
+	existing.realm = realm
+	if existing.realmKey == newRK {
+		return
+	}
+	if oldH := d.heaps[existing.realmKey]; oldH != nil && existing.index >= 0 && existing.index < oldH.Len() {
+		heap.Remove(oldH, existing.index)
+		if oldH.Len() == 0 {
+			delete(d.heaps, existing.realmKey)
+		}
+	}
+	existing.realmKey = newRK
+	newH := d.heaps[newRK]
+	if newH == nil {
+		newH = &checkHeap{}
+		d.heaps[newRK] = newH
+	}
+	heap.Push(newH, existing)
+}
+
 func (d *Daemon) scheduleItemLocked(obj domain.ObjectType, hostName, svcDesc, realm string, due time.Time, forced bool) {
-	key := string(obj) + ":" + hostName + "\x00" + svcDesc
+	if d.heaps == nil {
+		d.heaps = make(map[string]*checkHeap)
+	}
+	key := checkItemKey(obj, hostName, svcDesc)
+	newRK := normalizeRealmKey(realm)
 	if existing, ok := d.queuedKeys[key]; ok {
-		existing.realm = realm
-		if forced || due.Before(existing.dueAt) {
+		changedDue := forced || due.Before(existing.dueAt)
+		if changedDue {
 			existing.dueAt = due
 			existing.forced = forced || existing.forced
-			heap.Fix(&d.heap, existing.index)
+		}
+		if existing.realmKey != newRK {
+			d.updateItemRealmLocked(existing, realm)
+			return
+		}
+		existing.realm = realm
+		if changedDue {
+			heap.Fix(d.heaps[newRK], existing.index)
 		}
 		return
 	}
@@ -275,11 +378,83 @@ func (d *Daemon) scheduleItemLocked(obj domain.ObjectType, hostName, svcDesc, re
 		hostName:   hostName,
 		svcDesc:    svcDesc,
 		realm:      realm,
+		realmKey:   newRK,
 		dueAt:      due,
 		forced:     forced,
 	}
 	d.queuedKeys[key] = it
-	heap.Push(&d.heap, it)
+	h := d.heaps[newRK]
+	if h == nil {
+		h = &checkHeap{}
+		d.heaps[newRK] = h
+	}
+	heap.Push(h, it)
+}
+
+func (d *Daemon) rescheduleCheckDueLocked(obj domain.ObjectType, hostName, svcDesc, realm string, due time.Time) {
+	key := checkItemKey(obj, hostName, svcDesc)
+	if existing, ok := d.queuedKeys[key]; ok {
+		existing.dueAt = due
+		newRK := normalizeRealmKey(realm)
+		if existing.realmKey != newRK {
+			d.updateItemRealmLocked(existing, realm)
+			return
+		}
+		existing.realm = realm
+		heap.Fix(d.heaps[newRK], existing.index)
+		return
+	}
+	d.scheduleItemLocked(obj, hostName, svcDesc, realm, due, false)
+}
+
+func (d *Daemon) popNextDueItemForRealmLocked(reqRK string, now time.Time) *scheduledItem {
+	pick := func(candidates []string) (bestRK string, bestH *checkHeap) {
+		for _, rk := range candidates {
+			h := d.heaps[rk]
+			if h == nil || h.Len() == 0 {
+				continue
+			}
+			top := (*h)[0]
+			if top.dueAt.After(now) {
+				continue
+			}
+			if bestH == nil || top.dueAt.Before((*bestH)[0].dueAt) ||
+				(top.dueAt.Equal((*bestH)[0].dueAt) && rk < bestRK) {
+				bestRK = rk
+				bestH = h
+			}
+		}
+		return bestRK, bestH
+	}
+
+	var bestRK string
+	var bestH *checkHeap
+	if reqRK != "all" {
+		bestRK, bestH = pick([]string{reqRK, "all"})
+	} else {
+		for rk, h := range d.heaps {
+			if h == nil || h.Len() == 0 {
+				continue
+			}
+			top := (*h)[0]
+			if top.dueAt.After(now) {
+				continue
+			}
+			if bestH == nil || top.dueAt.Before((*bestH)[0].dueAt) ||
+				(top.dueAt.Equal((*bestH)[0].dueAt) && rk < bestRK) {
+				bestRK = rk
+				bestH = h
+			}
+		}
+	}
+	if bestH == nil {
+		return nil
+	}
+	item := heap.Pop(bestH).(*scheduledItem)
+	if bestH.Len() == 0 {
+		delete(d.heaps, bestRK)
+	}
+	return item
 }
 
 // LeaseChecks pops up to max due checks across all realms and returns them to a Poller.
@@ -300,22 +475,13 @@ func (d *Daemon) LeaseChecksForRealm(pollerName, realm string, max int) []domain
 	now := d.clk.Now()
 	d.requeueExpiredCheckLeasesLocked(now)
 
-	out := make([]domain.CheckRequest, 0, min(max, d.heap.Len()))
-	var skipped []*scheduledItem
-	const maxRealmScan = 4096
-	scanned := 0
+	reqRK := normalizeRealmKey(realm)
+	out := make([]domain.CheckRequest, 0, max)
 
-	for len(out) < max && d.heap.Len() > 0 && scanned < maxRealmScan {
-		top := d.heap[0]
-		if top.dueAt.After(now) {
+	for len(out) < max {
+		item := d.popNextDueItemForRealmLocked(reqRK, now)
+		if item == nil {
 			break
-		}
-		item := heap.Pop(&d.heap).(*scheduledItem)
-		scanned++
-
-		if !realmMatches(realm, item.realm) {
-			skipped = append(skipped, item)
-			continue
 		}
 		delete(d.queuedKeys, item.key)
 
@@ -334,9 +500,6 @@ func (d *Daemon) LeaseChecksForRealm(pollerName, realm string, max int) []domain
 		d.inflight[req.ID] = lease
 		heap.Push(&d.inflightHeap, lease)
 		out = append(out, req)
-	}
-	for _, it := range skipped {
-		heap.Push(&d.heap, it)
 	}
 	d.syncQueueStatsLocked()
 	return out
@@ -479,7 +642,7 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 	var (
 		pending   []pendingBrok
 		outboxOps []outboxOp
-		deferred  []deferredNotification
+		outcomes  []pendingOutcome
 		commit    brokCommit
 	)
 
@@ -514,28 +677,28 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 		if res.CheckTime.IsZero() {
 			res.CheckTime = now
 		}
-		if stateChanged := d.applyCheckResultLocked(res, checkMods, now, &pending, &outboxOps, &deferred); stateChanged {
+		if stateChanged := d.applyCheckResultLocked(res, checkMods, now, &pending, &outboxOps, &outcomes); stateChanged {
 			anyStateChanged = true
 			d.markDirtyBPsLocked(&dirtyBPs, res.ObjectType, res.HostName, res.ServiceDesc)
 		}
 		executed++
 	}
 	if len(dirtyBPs) > 0 {
-		d.evaluateDirtyBPRulesLocked(dirtyBPs, now, &pending, &outboxOps, &deferred)
+		if d.evaluateDirtyBPRulesLocked(dirtyBPs, now, &pending, &outboxOps, &outcomes) {
+			anyStateChanged = true
+		}
 	}
-	if anyStateChanged {
-		d.recomputeImpactGraphLocked(now, &pending)
-	}
-	d.flushDeferredNotificationsLocked(deferred, now, &outboxOps)
+	d.finalizeCheckPipelineLocked(anyStateChanged, outcomes, now, &pending, &outboxOps)
 	if executed > 0 {
 		d.statChecksExecuted.Add(executed)
 	}
 	d.syncQueueStatsLocked()
+	d.enqueueOutboxOpsLocked(outboxOps)
 	commit = d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
 	d.finishBrokCommit(commit)
-	d.runOutboxOps(outboxOps)
+	d.drainOutboxQueue()
 }
 
 // LeaseActions pops up to max pending notification requests across all realms.
@@ -594,13 +757,18 @@ func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
 	var sent int64
 
 	for _, r := range results {
-		var matchedAct *inflightAction
-		if act, ok := d.inflightAct[r.RequestID]; ok {
-			matchedAct = act
-			delete(d.inflightAct, r.RequestID)
-			if act.heapIdx >= 0 {
-				heap.Remove(&d.inflightActHeap, act.heapIdx)
-			}
+		if r.RequestID == "" {
+			d.statStaleResults.Add(1)
+			continue
+		}
+		matchedAct, ok := d.inflightAct[r.RequestID]
+		if !ok {
+			d.statStaleResults.Add(1)
+			continue
+		}
+		delete(d.inflightAct, r.RequestID)
+		if matchedAct.heapIdx >= 0 {
+			heap.Remove(&d.inflightActHeap, matchedAct.heapIdx)
 		}
 		sent++
 		entry := domain.NotificationLogEntry{
@@ -621,7 +789,7 @@ func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
 		pending = append(pending, pendingBrok{typ: domain.BrokNotification, ts: now, payload: entry})
 
 		if r.Success {
-			if d.opts.Outbox != nil && r.RequestID != "" {
+			if d.opts.Outbox != nil {
 				outboxOps = append(outboxOps, outboxOp{
 					kind: outboxDelivered,
 					id:   r.RequestID,
@@ -630,16 +798,13 @@ func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
 			continue
 		}
 
-		attempts := 1
 		maxTries := d.opts.MaxNotificationAttempts
 		if maxTries <= 0 {
 			maxTries = defaultMaxNotificationTries
 		}
-		if matchedAct != nil {
-			attempts = matchedAct.item.attempts + 1
-			if matchedAct.item.maxAttempts > 0 {
-				maxTries = matchedAct.item.maxAttempts
-			}
+		attempts := matchedAct.item.attempts + 1
+		if matchedAct.item.maxAttempts > 0 {
+			maxTries = matchedAct.item.maxAttempts
 		}
 		deadLetter := attempts >= maxTries
 		var nextAttempt time.Time
@@ -650,15 +815,13 @@ func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
 		} else {
 			backoff := min(time.Duration(1<<min(attempts, 6))*time.Second, 60*time.Second)
 			nextAttempt = now.Add(backoff)
-			if matchedAct != nil {
-				retryItem := matchedAct.item
-				retryItem.attempts = attempts
-				retryItem.maxAttempts = maxTries
-				retryItem.notBefore = nextAttempt
-				d.pushActionLocked(retryItem)
-			}
+			retryItem := matchedAct.item
+			retryItem.attempts = attempts
+			retryItem.maxAttempts = maxTries
+			retryItem.notBefore = nextAttempt
+			d.pushActionLocked(retryItem)
 		}
-		if d.opts.Outbox != nil && r.RequestID != "" {
+		if d.opts.Outbox != nil {
 			errMsg := r.Error
 			if errMsg == "" {
 				errMsg = r.Output
@@ -676,11 +839,12 @@ func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
 		d.statActionsSent.Add(sent)
 	}
 	d.syncQueueStatsLocked()
+	d.enqueueOutboxOpsLocked(outboxOps)
 	commit = d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
 	d.finishBrokCommit(commit)
-	d.runOutboxOps(outboxOps)
+	d.drainOutboxQueue()
 }
 
 // requeueExpiredCheckLeasesLocked expires timed-out check leases using the per-lease deadline min-heap.
@@ -762,26 +926,58 @@ func (d *Daemon) requeueExpiredActionLeasesLocked(now time.Time, pending *[]pend
 	return outboxOps
 }
 
-func (d *Daemon) runOutboxOps(ops []outboxOp) {
+func (d *Daemon) enqueueOutboxOpsLocked(ops []outboxOp) {
 	if d.opts.Outbox == nil || len(ops) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultOutboxOpTimeout)
-	defer cancel()
-	for _, op := range ops {
-		switch op.kind {
-		case outboxEnqueue:
-			if err := d.opts.Outbox.EnqueueOutbox(ctx, op.entry); err != nil {
-				d.logger.Warn("outbox enqueue failed", "id", op.entry.ID, "err", err)
+	d.outboxMu.Lock()
+	d.outboxQueue = append(d.outboxQueue, ops...)
+	d.outboxMu.Unlock()
+}
+
+func (d *Daemon) clearOutboxQueue() {
+	d.outboxMu.Lock()
+	d.outboxQueue = nil
+	d.outboxMu.Unlock()
+}
+
+func (d *Daemon) drainOutboxQueue() {
+	if d.opts.Outbox == nil {
+		return
+	}
+	d.outboxDrainMu.Lock()
+	defer d.outboxDrainMu.Unlock()
+	for {
+		d.outboxMu.Lock()
+		if len(d.outboxQueue) == 0 {
+			d.outboxMu.Unlock()
+			return
+		}
+		ops := d.outboxQueue
+		d.outboxQueue = nil
+		d.outboxMu.Unlock()
+
+		for _, op := range ops {
+			if !d.activeAtomic.Load() {
+				d.clearOutboxQueue()
+				return
 			}
-		case outboxDelivered:
-			if err := d.opts.Outbox.MarkOutboxDelivered(ctx, op.id); err != nil {
-				d.logger.Warn("outbox mark delivered failed", "id", op.id, "err", err)
+			ctx, cancel := context.WithTimeout(context.Background(), defaultOutboxOpTimeout)
+			switch op.kind {
+			case outboxEnqueue:
+				if err := d.opts.Outbox.EnqueueOutbox(ctx, op.entry); err != nil {
+					d.logger.Warn("outbox enqueue failed", "id", op.entry.ID, "err", err)
+				}
+			case outboxDelivered:
+				if err := d.opts.Outbox.MarkOutboxDelivered(ctx, op.id); err != nil {
+					d.logger.Warn("outbox mark delivered failed", "id", op.id, "err", err)
+				}
+			case outboxRetry:
+				if err := d.opts.Outbox.MarkOutboxRetry(ctx, op.id, op.lastErr, op.nextAttempt, op.deadLetter); err != nil {
+					d.logger.Warn("outbox mark retry failed", "id", op.id, "dead_letter", op.deadLetter, "err", err)
+				}
 			}
-		case outboxRetry:
-			if err := d.opts.Outbox.MarkOutboxRetry(ctx, op.id, op.lastErr, op.nextAttempt, op.deadLetter); err != nil {
-				d.logger.Warn("outbox mark retry failed", "id", op.id, "dead_letter", op.deadLetter, "err", err)
-			}
+			cancel()
 		}
 	}
 }

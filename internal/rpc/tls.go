@@ -37,18 +37,40 @@ func statStamp(path string) (fileStamp, error) {
 	return fileStamp{modTime: info.ModTime(), size: info.Size()}, nil
 }
 
-// ReloadableTLS manages hot-reloadable X.509 keypairs and CA pools backed by
-// file mtime/size checks as well as explicit Reload() calls so certificates rotate
-// without restarting daemons.
-type ReloadableTLS struct {
-	cfg TLSConfig
+const defaultTLSStatInterval = time.Second
 
-	mu        sync.RWMutex
-	cert      *tls.Certificate
-	certStamp fileStamp
-	keyStamp  fileStamp
-	caPool    *x509.CertPool
-	caStamp   fileStamp
+// ReloadableTLS manages hot-reloadable X.509 keypairs and CA pools backed by
+// debounced file mtime/size checks as well as explicit Reload() calls so
+// certificates rotate without restarting daemons or hammering os.Stat.
+type ReloadableTLS struct {
+	cfg          TLSConfig
+	statInterval time.Duration
+	nowFn        func() time.Time
+
+	reloadMu sync.Mutex // serializes disk reads/parses and prevents thundering-herd reloads
+
+	mu            sync.RWMutex
+	cert          *tls.Certificate
+	certStamp     fileStamp
+	keyStamp      fileStamp
+	lastCertCheck time.Time
+	caPool        *x509.CertPool
+	caStamp       fileStamp
+	lastCACheck   time.Time
+}
+
+func (r *ReloadableTLS) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *ReloadableTLS) effectiveStatInterval() time.Duration {
+	if r.statInterval > 0 {
+		return r.statInterval
+	}
+	return defaultTLSStatInterval
 }
 
 // NewReloadableTLSConfig validates and loads initial TLS material from cfg and
@@ -58,7 +80,10 @@ func NewReloadableTLSConfig(cfg TLSConfig) (*ReloadableTLS, error) {
 	if (cfg.CertFile != "") != (cfg.KeyFile != "") {
 		return nil, fmt.Errorf("rpc tls: both cert_file and key_file must be set together")
 	}
-	r := &ReloadableTLS{cfg: cfg}
+	r := &ReloadableTLS{
+		cfg:          cfg,
+		statInterval: defaultTLSStatInterval,
+	}
 	if err := r.Reload(); err != nil {
 		return nil, err
 	}
@@ -68,6 +93,10 @@ func NewReloadableTLSConfig(cfg TLSConfig) (*ReloadableTLS, error) {
 // Reload unconditionally reloads keypair and CA files from disk. If a reload fails,
 // any previously loaded credentials remain active and the error is returned.
 func (r *ReloadableTLS) Reload() error {
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+
+	checkedAt := r.now()
 	var (
 		newCert      *tls.Certificate
 		newCertStamp fileStamp
@@ -76,6 +105,17 @@ func (r *ReloadableTLS) Reload() error {
 		newCAStamp   fileStamp
 		err          error
 	)
+
+	defer func() {
+		r.mu.Lock()
+		if r.cfg.CertFile != "" && r.cfg.KeyFile != "" {
+			r.lastCertCheck = checkedAt
+		}
+		if r.cfg.CAFile != "" {
+			r.lastCACheck = checkedAt
+		}
+		r.mu.Unlock()
+	}()
 
 	if r.cfg.CertFile != "" && r.cfg.KeyFile != "" {
 		newCertStamp, err = statStamp(r.cfg.CertFile)
@@ -123,18 +163,38 @@ func (r *ReloadableTLS) getCert() (*tls.Certificate, error) {
 		return nil, fmt.Errorf("rpc tls: no keypair configured")
 	}
 
+	now := r.now()
+	interval := r.effectiveStatInterval()
+
 	r.mu.RLock()
 	curCert := r.cert
-	cs, ks := r.certStamp, r.keyStamp
+	due := curCert == nil || r.lastCertCheck.IsZero() || now.Sub(r.lastCertCheck) >= interval
 	r.mu.RUnlock()
 
-	curCS, errC := statStamp(r.cfg.CertFile)
-	curKS, errK := statStamp(r.cfg.KeyFile)
-	if errC == nil && errK == nil && (curCS != cs || curKS != ks || curCert == nil) {
-		if err := r.Reload(); err == nil {
-			r.mu.RLock()
-			curCert = r.cert
-			r.mu.RUnlock()
+	if due {
+		// Claim the stat check slot under write lock so concurrent handshakes
+		// debounce instead of all calling os.Stat simultaneously.
+		shouldStat := false
+		var cs, ks fileStamp
+		r.mu.Lock()
+		if r.cert == nil || r.lastCertCheck.IsZero() || now.Sub(r.lastCertCheck) >= interval {
+			r.lastCertCheck = now
+			shouldStat = true
+		}
+		curCert = r.cert
+		cs, ks = r.certStamp, r.keyStamp
+		r.mu.Unlock()
+
+		if shouldStat {
+			curCS, errC := statStamp(r.cfg.CertFile)
+			curKS, errK := statStamp(r.cfg.KeyFile)
+			if errC == nil && errK == nil && (curCS != cs || curKS != ks || curCert == nil) {
+				if err := r.Reload(); err == nil {
+					r.mu.RLock()
+					curCert = r.cert
+					r.mu.RUnlock()
+				}
+			}
 		}
 	}
 	if curCert == nil {
@@ -147,16 +207,35 @@ func (r *ReloadableTLS) getCAPool() *x509.CertPool {
 	if r.cfg.CAFile == "" {
 		return nil
 	}
+
+	now := r.now()
+	interval := r.effectiveStatInterval()
+
 	r.mu.RLock()
 	curPool := r.caPool
-	stamp := r.caStamp
+	due := curPool == nil || r.lastCACheck.IsZero() || now.Sub(r.lastCACheck) >= interval
 	r.mu.RUnlock()
 
-	if curStamp, err := statStamp(r.cfg.CAFile); err == nil && (curStamp != stamp || curPool == nil) {
-		if err := r.Reload(); err == nil {
-			r.mu.RLock()
-			curPool = r.caPool
-			r.mu.RUnlock()
+	if due {
+		shouldStat := false
+		var stamp fileStamp
+		r.mu.Lock()
+		if r.caPool == nil || r.lastCACheck.IsZero() || now.Sub(r.lastCACheck) >= interval {
+			r.lastCACheck = now
+			shouldStat = true
+		}
+		curPool = r.caPool
+		stamp = r.caStamp
+		r.mu.Unlock()
+
+		if shouldStat {
+			if curStamp, err := statStamp(r.cfg.CAFile); err == nil && (curStamp != stamp || curPool == nil) {
+				if err := r.Reload(); err == nil {
+					r.mu.RLock()
+					curPool = r.caPool
+					r.mu.RUnlock()
+				}
+			}
 		}
 	}
 	return curPool

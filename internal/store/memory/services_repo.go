@@ -154,6 +154,21 @@ func decodeServiceCursor(raw, sortBy string) (serviceCursor, error) {
 	return c, nil
 }
 
+func serviceStateSeverity(st domain.ServiceState) int {
+	switch st {
+	case domain.ServiceCritical:
+		return 4
+	case domain.ServiceWarning:
+		return 3
+	case domain.ServiceUnknown:
+		return 2
+	case domain.ServiceOK:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func serviceAfterCursor(svc domain.ServiceStatus, cur serviceCursor, sortKey string) bool {
 	keyAfter := svc.HostName > cur.HostName || (svc.HostName == cur.HostName && svc.Description > cur.Description)
 	switch sortKey {
@@ -163,8 +178,9 @@ func serviceAfterCursor(svc domain.ServiceStatus, cur serviceCursor, sortKey str
 		return bi < cur.Impact || (bi == cur.Impact && st < cur.State) || (bi == cur.Impact && st == cur.State && keyAfter)
 	case "state":
 		bi := int(svc.EffectiveBusinessImpact)
-		st := int(svc.State)
-		return st < cur.State || (st == cur.State && bi < cur.Impact) || (st == cur.State && bi == cur.Impact && keyAfter)
+		sev := serviceStateSeverity(svc.State)
+		curSev := serviceStateSeverity(domain.ServiceState(cur.State))
+		return sev < curSev || (sev == curSev && bi < cur.Impact) || (sev == curSev && bi == cur.Impact && keyAfter)
 	default:
 		return keyAfter
 	}
@@ -213,8 +229,10 @@ func (s *Store) filterServicesLocked(f store.ServiceFilter) []domain.ServiceStat
 				return out[i].State > out[j].State
 			}
 		case "state":
-			if out[i].State != out[j].State {
-				return out[i].State > out[j].State
+			si := serviceStateSeverity(out[i].State)
+			sj := serviceStateSeverity(out[j].State)
+			if si != sj {
+				return si > sj
 			}
 			if out[i].EffectiveBusinessImpact != out[j].EffectiveBusinessImpact {
 				return out[i].EffectiveBusinessImpact > out[j].EffectiveBusinessImpact

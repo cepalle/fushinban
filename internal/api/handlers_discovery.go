@@ -21,13 +21,17 @@ const (
 )
 
 func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
+	if s.discoveryStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	var req struct {
 		Targets   string `json:"targets"`
 		Ports     []int  `json:"ports"`
 		TimeoutMs int    `json:"timeout_ms"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 	req.Targets = strings.TrimSpace(req.Targets)
@@ -120,6 +124,10 @@ func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListDiscoveryRuns(w http.ResponseWriter, r *http.Request) {
+	if s.discoveryStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	runs, err := s.discoveryStore.ListDiscoveryRuns(r.Context(), 50)
 	if err != nil {
 		s.writeInternalError(w, r, "list discovery runs failed", err)

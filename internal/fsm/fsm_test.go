@@ -132,6 +132,7 @@ func TestServiceFSM_EventHandlerTransitions(t *testing.T) {
 		LastHardState:        domain.ServicePending,
 		MaxAttempts:          3,
 		NotificationsEnabled: true,
+		EventHandlerEnabled:  true,
 	}
 
 	// PENDING -> OK should NOT trigger event handler.
@@ -187,7 +188,7 @@ func TestServiceFSM_EventHandlerTransitions(t *testing.T) {
 		t.Fatalf("expected HARD recovery event handler, got %+v", tr.EventHandler)
 	}
 
-	// SOFT recovery should NOT trigger event handler.
+	// SOFT recovery SHOULD trigger event handler.
 	t7 := base.Add(7 * time.Minute)
 	tr = EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 2, Output: "blip", CheckTime: t7}, nil, EvalContext{Now: t7})
 	if tr.EventHandler == nil || tr.EventHandler.StateType != domain.StateSoft {
@@ -195,17 +196,16 @@ func TestServiceFSM_EventHandlerTransitions(t *testing.T) {
 	}
 	t8 := base.Add(8 * time.Minute)
 	tr = EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 0, Output: "recovered", CheckTime: t8}, nil, EvalContext{Now: t8})
-	if tr.EventHandler != nil {
-		t.Fatalf("expected no event handler on SOFT recovery, got %+v", tr.EventHandler)
+	if tr.EventHandler == nil || tr.EventHandler.State != "OK" || tr.EventHandler.StateType != domain.StateHard {
+		t.Fatalf("expected event handler on SOFT recovery, got %+v", tr.EventHandler)
 	}
 
-	// Disabled event handler should never fire.
-	cfgDisabled := cfg
-	cfgDisabled.EventHandlerEnabled = false
+	// Mutable status.EventHandlerEnabled == false disables event handler even when cfg.EventHandlerEnabled is true.
+	st.EventHandlerEnabled = false
 	t9 := base.Add(9 * time.Minute)
-	tr = EvaluateServiceCheck(st, cfgDisabled, domain.CheckResult{ExitCode: 2, Output: "down", CheckTime: t9}, nil, EvalContext{Now: t9})
+	tr = EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 2, Output: "down", CheckTime: t9}, nil, EvalContext{Now: t9})
 	if tr.EventHandler != nil {
-		t.Fatalf("expected no event handler when disabled, got %+v", tr.EventHandler)
+		t.Fatalf("expected no event handler when status.EventHandlerEnabled is false, got %+v", tr.EventHandler)
 	}
 }
 
@@ -340,11 +340,12 @@ func TestHostFSM_EventHandlerAndModulations(t *testing.T) {
 		BIModulations:       []string{"maint_minimal"},
 	}
 	st := &domain.HostStatus{
-		Name:           "edge-01",
-		State:          domain.HostUp,
-		StateType:      domain.StateHard,
-		LastHardState:  domain.HostUp,
-		BusinessImpact: domain.ImpactHigh,
+		Name:                "edge-01",
+		State:               domain.HostUp,
+		StateType:           domain.StateHard,
+		LastHardState:       domain.HostUp,
+		BusinessImpact:      domain.ImpactHigh,
+		EventHandlerEnabled: true,
 	}
 	rm := []domain.ResultModulation{
 		{Name: "ignore_maint", ExitCodesMatch: []int{1, 2}, ExitCodeModulation: 0, ModulationPeriod: "maint"},
@@ -730,8 +731,8 @@ func TestFSM_IndexedDepsAndInheritsParentWithEmptyOrNoneCriteria(t *testing.T) {
 		HostDepsByDependent: byDep,
 		HostStates:          hostStates,
 	}
-	if !ctx.IsExecutionSuppressed(domain.ObjectHost, "leaf1", "", now) {
-		t.Fatal("expected leaf1 suppressed via InheritsParent with empty criteria")
+	if ctx.IsExecutionSuppressed(domain.ObjectHost, "leaf1", "", now) {
+		t.Fatal("expected leaf1 NOT suppressed via InheritsParent when criteria is empty")
 	}
 	if !ctx.IsNotificationSuppressed(domain.ObjectHost, "leaf2", "", now) {
 		t.Fatal("expected leaf2 suppressed via InheritsParent with [\"n\"] criteria")
@@ -756,5 +757,401 @@ func TestFSM_IndexedDepsAndInheritsParentWithEmptyOrNoneCriteria(t *testing.T) {
 	ctx.ServiceStates = svcStates
 	if !ctx.IsExecutionSuppressed(domain.ObjectService, "web", "UI", now) {
 		t.Fatal("expected web/UI suppressed via indexed service deps and InheritsParent")
+	}
+}
+
+func TestFSM_TwoPhaseAPI_GhostRecovery_Escalations_AndHostSuppression(t *testing.T) {
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	yesterday := base.Add(-24 * time.Hour)
+
+	// 1. ApplyHostCheck does NOT mutate NotificationNumber or LastNotification.
+	hCfg := domain.Host{
+		Name:                 "child-01",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+		NotificationOptions:  []string{"d", "r"}, // "u" and "f" excluded
+		NotificationInterval: 10 * time.Minute,
+	}
+	hSt := &domain.HostStatus{
+		Name:                 "child-01",
+		State:                domain.HostUp,
+		StateType:            domain.StateHard,
+		LastHardState:        domain.HostUp,
+		NotificationsEnabled: true,
+		NotificationNumber:   0,
+		LastNotification:     &yesterday, // stale timestamp from yesterday!
+	}
+	outcome := ApplyHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 2, Output: "down", CheckTime: base}, EvalContext{Now: base})
+	if hSt.NotificationNumber != 0 || hSt.LastNotification == nil || !hSt.LastNotification.Equal(yesterday) {
+		t.Fatalf("Phase 1 mutated NotificationNumber=%d or LastNotification=%v", hSt.NotificationNumber, hSt.LastNotification)
+	}
+
+	// Simulate graph.Analyze marking host UNREACHABLE + Impact before Phase 2.
+	hSt.State = domain.HostUnreachable
+	hSt.IsImpact = true
+	hSt.IsProblem = false
+	notifs := EvaluateHostNotifications(hSt, hCfg, outcome, nil, EvalContext{Now: base, SuppressImpactAlerts: true})
+	if len(notifs) != 0 {
+		t.Fatalf("expected UNREACHABLE/impact host alert suppressed, got %+v", notifs)
+	}
+
+	// Also ensure NotificationOptions without "u" suppresses UNREACHABLE even when SuppressImpactAlerts=false.
+	notifs = EvaluateHostNotifications(hSt, hCfg, outcome, nil, EvalContext{Now: base})
+	if len(notifs) != 0 {
+		t.Fatalf("expected host alert without 'u' option suppressed, got %+v", notifs)
+	}
+
+	// Recovery after a suppressed incident (NotificationNumber==0, stale LastNotification!=nil) MUST NOT send ghost RECOVERY!
+	recOutcome := ApplyHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 0, Output: "up", CheckTime: base.Add(time.Minute)}, EvalContext{Now: base.Add(time.Minute)})
+	recNotifs := EvaluateHostNotifications(hSt, hCfg, recOutcome, nil, EvalContext{Now: base.Add(time.Minute)})
+	if len(recNotifs) != 0 {
+		t.Fatalf("expected NO ghost RECOVERY when NotificationNumber==0, got %+v", recNotifs)
+	}
+
+	// 2. Service alerts suppressed when parent host is DOWN/UNREACHABLE in ctx.HostStates.
+	sCfg := domain.Service{
+		HostName:             "app-01",
+		Description:          "API",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+		NotificationOptions:  []string{"w", "c", "r"},
+		NotificationInterval: 10 * time.Minute,
+	}
+	sSt := &domain.ServiceStatus{
+		HostName:             "app-01",
+		Description:          "API",
+		State:                domain.ServiceOK,
+		StateType:            domain.StateHard,
+		LastHardState:        domain.ServiceOK,
+		NotificationsEnabled: true,
+	}
+	ctxHostDown := EvalContext{
+		Now: base,
+		HostStates: map[string]*domain.HostStatus{
+			"app-01": {Name: "app-01", State: domain.HostDown},
+		},
+	}
+	trSvc := EvaluateServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 2, Output: "timeout", CheckTime: base}, nil, ctxHostDown)
+	if len(trSvc.Notifications) != 0 {
+		t.Fatalf("expected service alert suppressed while parent host is DOWN, got %+v", trSvc.Notifications)
+	}
+
+	// 3. Escalation notification_interval==0 stops re-notifying, and RECOVERY goes to escalated contacts when "r" allowed.
+	escs := []domain.ServiceEscalation{
+		{
+			HostName:             "app-01",
+			ServiceDescription:   "API",
+			FirstNotification:    1,
+			LastNotification:     0,
+			NotificationInterval: 0, // notify once only
+			EscalationOptions:    []string{"c", "r"},
+			Contacts:             []string{"pagerduty"},
+		},
+	}
+	sSt.State = domain.ServiceOK
+	sSt.LastHardState = domain.ServiceOK
+	ctxUp := EvalContext{
+		Now:        base,
+		HostStates: map[string]*domain.HostStatus{"app-01": {Name: "app-01", State: domain.HostUp}},
+	}
+	tr1 := EvaluateServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 2, Output: "crit1", CheckTime: base}, escs, ctxUp)
+	if len(tr1.Notifications) != 1 || !tr1.Notifications[0].UseEsc || len(tr1.Notifications[0].Targets) != 1 || tr1.Notifications[0].Targets[0] != "pagerduty" {
+		t.Fatalf("expected escalated PROBLEM #1, got %+v", tr1.Notifications)
+	}
+	// 30 minutes later: interval==0 on matching escalation must stop re-notifying.
+	tr2 := EvaluateServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 2, Output: "crit2", CheckTime: base.Add(30 * time.Minute)}, escs, EvalContext{Now: base.Add(30 * time.Minute), HostStates: ctxUp.HostStates})
+	if len(tr2.Notifications) != 0 {
+		t.Fatalf("expected NO re-notification when escalation notification_interval==0, got %+v", tr2.Notifications)
+	}
+	// Recovery routes to escalated contacts because escalation_options includes "r".
+	trRec := EvaluateServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 0, Output: "ok", CheckTime: base.Add(31 * time.Minute)}, escs, EvalContext{Now: base.Add(31 * time.Minute), HostStates: ctxUp.HostStates})
+	if len(trRec.Notifications) != 1 || trRec.Notifications[0].Type != domain.NotificationRecovery || !trRec.Notifications[0].UseEsc || len(trRec.Notifications[0].Targets) != 1 || trRec.Notifications[0].Targets[0] != "pagerduty" {
+		t.Fatalf("expected escalated RECOVERY, got %+v", trRec.Notifications)
+	}
+	if sSt.NotificationNumber != 0 {
+		t.Fatalf("expected NotificationNumber reset to 0 after recovery, got %d", sSt.NotificationNumber)
+	}
+
+	// 4. Flapping notification respects OptionAllowed(NotificationOptions, "f").
+	fCfg := domain.Service{
+		HostName: "flap", Description: "S", MaxCheckAttempts: 1,
+		NotificationsEnabled: true, NotificationOptions: []string{"w", "c", "r"}, // no "f"
+		FlapDetectionEnabled: true, LowFlapThreshold: 5, HighFlapThreshold: 20,
+	}
+	fSt := &domain.ServiceStatus{
+		HostName: "flap", Description: "S", State: domain.ServiceOK, StateType: domain.StateHard,
+		LastHardState: domain.ServiceOK, NotificationsEnabled: true,
+	}
+	for i := range 10 {
+		code := 0
+		if i%2 == 1 {
+			code = 2
+		}
+		tr := EvaluateServiceCheck(fSt, fCfg, domain.CheckResult{ExitCode: code, CheckTime: base.Add(time.Duration(i) * time.Minute)}, nil, EvalContext{Now: base.Add(time.Duration(i) * time.Minute)})
+		for _, n := range tr.Notifications {
+			if n.Type == domain.NotificationFlappingStart || n.Type == domain.NotificationFlappingStop {
+				t.Fatalf("expected flapping notification suppressed when 'f' disallowed, got %+v", n)
+			}
+		}
+	}
+	if !fSt.Flapping {
+		t.Fatal("expected flapping state to still be detected even when 'f' notifications disabled")
+	}
+}
+
+func TestFSM_FlapSoftExclusion_LowHighGuard_AckCleanup_AndDiamondDeps(t *testing.T) {
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+
+	// 1. Non-recovery SOFT checks excluded from flap history; low > high clamped safely.
+	cfg := domain.Service{
+		HostName: "s1", Description: "svc", MaxCheckAttempts: 3,
+		FlapDetectionEnabled: true, LowFlapThreshold: 50, HighFlapThreshold: 20,
+	}
+	st := &domain.ServiceStatus{
+		HostName: "s1", Description: "svc", State: domain.ServiceOK, StateType: domain.StateHard,
+		LastHardState: domain.ServiceOK,
+	}
+	ApplyServiceCheck(st, cfg, domain.CheckResult{ExitCode: 2, CheckTime: base}, EvalContext{Now: base})
+	if len(st.StateHistory) != 0 {
+		t.Fatalf("expected non-recovery SOFT check excluded from flap history, got %v", st.StateHistory)
+	}
+	// Recovery from SOFT state clears ack AND enters flap history.
+	st.Acknowledged = true
+	out := ApplyServiceCheck(st, cfg, domain.CheckResult{ExitCode: 0, CheckTime: base.Add(time.Minute)}, EvalContext{Now: base.Add(time.Minute)})
+	if !out.ClearAck || st.Acknowledged {
+		t.Fatalf("expected SOFT-state ack cleared on recovery, clearAck=%v acked=%v", out.ClearAck, st.Acknowledged)
+	}
+	if len(st.StateHistory) != 1 {
+		t.Fatalf("expected recovery included in flap history, got %v", st.StateHistory)
+	}
+
+	// Non-sticky ack cleared on WARNING -> CRITICAL; sticky ack preserved.
+	st.State = domain.ServiceWarning
+	st.StateType = domain.StateHard
+	st.LastHardState = domain.ServiceWarning
+	st.Acknowledged = true
+	outSticky := ApplyServiceCheck(st, cfg, domain.CheckResult{ExitCode: 2, CheckTime: base.Add(2 * time.Minute)}, EvalContext{Now: base.Add(2 * time.Minute), AckSticky: true})
+	if outSticky.ClearAck || !outSticky.ClearNonStickyAck || !st.Acknowledged {
+		t.Fatalf("expected sticky ack preserved on W->C, got clearAck=%v clearNonSticky=%v acked=%v", outSticky.ClearAck, outSticky.ClearNonStickyAck, st.Acknowledged)
+	}
+	outNonSticky := ApplyServiceCheck(st, cfg, domain.CheckResult{ExitCode: 1, CheckTime: base.Add(3 * time.Minute)}, EvalContext{Now: base.Add(3 * time.Minute), AckSticky: false})
+	if !outNonSticky.ClearAck || !outNonSticky.ClearNonStickyAck || st.Acknowledged {
+		t.Fatalf("expected non-sticky ack cleared on C->W, got clearAck=%v clearNonSticky=%v acked=%v", outNonSticky.ClearAck, outNonSticky.ClearNonStickyAck, st.Acknowledged)
+	}
+
+	// 2. Weight formula uses transitions-1 (oldest=0.75, newest=1.25).
+	var hist []int
+	flapping := false
+	var pct float64
+	// 3 samples => 2 transitions: oldest (0->1, weight 0.75), newest (1->1, weight 1.25) => 0.75/2.0 = 37.5%.
+	updateFlapState(&hist, 0, &flapping, &pct, 5, 80)
+	updateFlapState(&hist, 1, &flapping, &pct, 5, 80)
+	updateFlapState(&hist, 1, &flapping, &pct, 5, 80)
+	if pct < 37.4 || pct > 37.6 {
+		t.Fatalf("expected 37.5%% with transitions-1 weights, got %.4f%%", pct)
+	}
+
+	// 3. Deep 30-level diamond DAG completes in O(V+E) instead of O(2^30).
+	const layers = 30
+	hostStates := make(map[string]*domain.HostStatus)
+	byDep := make(map[string][]domain.HostDependency)
+	hostStates["root"] = &domain.HostStatus{Name: "root", State: domain.HostUp}
+	prev := []string{"root"}
+	for l := range layers {
+		cur := []string{
+			"a" + string(rune('0'+l/10)) + string(rune('0'+l%10)),
+			"b" + string(rune('0'+l/10)) + string(rune('0'+l%10)),
+		}
+		for _, c := range cur {
+			hostStates[c] = &domain.HostStatus{Name: c, State: domain.HostUp}
+			for _, p := range prev {
+				byDep[c] = append(byDep[c], domain.HostDependency{
+					HostName: p, DependentHostName: c,
+					ExecutionFailureCriteria: []string{"d"},
+					InheritsParent:           true,
+				})
+			}
+		}
+		prev = cur
+	}
+	hostStates["sink"] = &domain.HostStatus{Name: "sink", State: domain.HostUp}
+	for _, p := range prev {
+		byDep["sink"] = append(byDep["sink"], domain.HostDependency{
+			HostName: p, DependentHostName: "sink",
+			ExecutionFailureCriteria: []string{"d"},
+			InheritsParent:           true,
+		})
+	}
+	dctx := EvalContext{Now: base, HostDepsByDependent: byDep, HostStates: hostStates}
+	if dctx.IsExecutionSuppressed(domain.ObjectHost, "sink", "", base) {
+		t.Fatal("expected diamond sink not suppressed when root is UP")
+	}
+	hostStates["root"].State = domain.HostDown
+	if !dctx.IsExecutionSuppressed(domain.ObjectHost, "sink", "", base) {
+		t.Fatal("expected diamond sink suppressed when root is DOWN")
+	}
+}
+
+func TestFSM_FlapDetectionOptions(t *testing.T) {
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+
+	// Host with flap_detection_options = [o, d]: UNREACHABLE is excluded.
+	hCfg := domain.Host{
+		Name:                 "h-flap",
+		MaxCheckAttempts:     1,
+		FlapDetectionEnabled: true,
+		FlapDetectionOptions: []string{"o", "d"},
+		LowFlapThreshold:     5,
+		HighFlapThreshold:    20,
+	}
+	hSt := &domain.HostStatus{Name: "h-flap", State: domain.HostUp, StateType: domain.StateHard, LastHardState: domain.HostUp}
+	ApplyHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 0, Output: "up", CheckTime: base}, EvalContext{Now: base})
+	if len(hSt.StateHistory) != 1 {
+		t.Fatalf("expected UP recorded in host flap history, got %v", hSt.StateHistory)
+	}
+	// Disabled via ["n"].
+	hCfgNone := hCfg
+	hCfgNone.FlapDetectionOptions = []string{"n"}
+	ApplyHostCheck(hSt, hCfgNone, domain.CheckResult{ExitCode: 2, Output: "down", CheckTime: base.Add(time.Minute)}, EvalContext{Now: base.Add(time.Minute)})
+	if len(hSt.StateHistory) != 1 {
+		t.Fatalf("expected flap_detection_options=[n] to skip recording, got %v", hSt.StateHistory)
+	}
+
+	// Service with flap_detection_options = [o, c]: WARNING and UNKNOWN are excluded.
+	sCfg := domain.Service{
+		HostName:             "h1",
+		Description:          "svc-flap",
+		MaxCheckAttempts:     1,
+		FlapDetectionEnabled: true,
+		FlapDetectionOptions: []string{"o", "c"},
+		LowFlapThreshold:     5,
+		HighFlapThreshold:    20,
+	}
+	sSt := &domain.ServiceStatus{HostName: "h1", Description: "svc-flap", State: domain.ServiceOK, StateType: domain.StateHard, LastHardState: domain.ServiceOK}
+	ApplyServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 1, Output: "warn", CheckTime: base}, EvalContext{Now: base})
+	ApplyServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 3, Output: "unk", CheckTime: base.Add(time.Minute)}, EvalContext{Now: base.Add(time.Minute)})
+	if len(sSt.StateHistory) != 0 {
+		t.Fatalf("expected WARNING/UNKNOWN skipped for flap_detection_options=[o,c], got %v", sSt.StateHistory)
+	}
+	ApplyServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 2, Output: "crit", CheckTime: base.Add(2 * time.Minute)}, EvalContext{Now: base.Add(2 * time.Minute)})
+	ApplyServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 0, Output: "ok", CheckTime: base.Add(3 * time.Minute)}, EvalContext{Now: base.Add(3 * time.Minute)})
+	if len(sSt.StateHistory) != 2 {
+		t.Fatalf("expected CRITICAL and OK recorded for flap_detection_options=[o,c], got %v", sSt.StateHistory)
+	}
+}
+
+func TestFSM_StalkingOptions(t *testing.T) {
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+
+	// Host stalking on "o" and "d".
+	hCfg := domain.Host{
+		Name:                 "h-stalk",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+		NotificationInterval: time.Hour,
+		StalkingOptions:      []string{"o", "d"},
+	}
+	hSt := &domain.HostStatus{
+		Name: "h-stalk", State: domain.HostDown, StateType: domain.StateHard,
+		LastHardState: domain.HostDown, Output: "err-1", NotificationsEnabled: true,
+		NotificationNumber: 1, LastNotification: &base,
+	}
+	// Same state + same output => no history entry, no notification.
+	tr := EvaluateHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 2, Output: "err-1", CheckTime: base.Add(time.Minute)}, nil, EvalContext{Now: base.Add(time.Minute)})
+	if tr.HistoryEntry != nil || len(tr.Notifications) != 0 {
+		t.Fatalf("unchanged output must not stalk or notify: %+v", tr)
+	}
+	// Same state + changed output => history entry emitted, NO notification.
+	tr = EvaluateHostCheck(hSt, hCfg, domain.CheckResult{ExitCode: 2, Output: "err-2", CheckTime: base.Add(2 * time.Minute)}, nil, EvalContext{Now: base.Add(2 * time.Minute)})
+	if tr.HistoryEntry == nil || tr.HistoryEntry.Output != "err-2" || tr.HistoryEntry.State != "DOWN" || len(tr.Notifications) != 0 {
+		t.Fatalf("expected stalking history entry without notification, got %+v", tr)
+	}
+
+	// Service stalking only on "c" (not "w" or "o").
+	sCfg := domain.Service{
+		HostName:             "h1",
+		Description:          "svc-stalk",
+		MaxCheckAttempts:     1,
+		NotificationsEnabled: true,
+		NotificationInterval: time.Hour,
+		StalkingOptions:      []string{"c"},
+	}
+	sSt := &domain.ServiceStatus{
+		HostName: "h1", Description: "svc-stalk", State: domain.ServiceWarning, StateType: domain.StateHard,
+		LastHardState: domain.ServiceWarning, Output: "w-1", NotificationsEnabled: true,
+		NotificationNumber: 1, LastNotification: &base,
+	}
+	// WARNING is NOT stalked => no history entry.
+	tr = EvaluateServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 1, Output: "w-2", CheckTime: base.Add(time.Minute)}, nil, EvalContext{Now: base.Add(time.Minute)})
+	if tr.HistoryEntry != nil || len(tr.Notifications) != 0 {
+		t.Fatalf("unstalked WARNING must not emit history entry: %+v", tr)
+	}
+	// Transition to CRITICAL emits normal transition history entry.
+	tr = EvaluateServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 2, Output: "c-1", CheckTime: base.Add(2 * time.Minute)}, nil, EvalContext{Now: base.Add(2 * time.Minute)})
+	if tr.HistoryEntry == nil || tr.HistoryEntry.State != "CRITICAL" {
+		t.Fatalf("expected transition history entry to CRITICAL, got %+v", tr)
+	}
+	// Stay CRITICAL with new output => stalked history entry emitted, NO notification.
+	tr = EvaluateServiceCheck(sSt, sCfg, domain.CheckResult{ExitCode: 2, Output: "c-2", CheckTime: base.Add(3 * time.Minute)}, nil, EvalContext{Now: base.Add(3 * time.Minute)})
+	if tr.HistoryEntry == nil || tr.HistoryEntry.Output != "c-2" || tr.HistoryEntry.ServiceDesc != "svc-stalk" || len(tr.Notifications) != 0 {
+		t.Fatalf("expected service stalking history entry without notification, got %+v", tr)
+	}
+	// Empty StalkingOptions does NOT stalk.
+	sCfgNoStalk := sCfg
+	sCfgNoStalk.StalkingOptions = nil
+	tr = EvaluateServiceCheck(sSt, sCfgNoStalk, domain.CheckResult{ExitCode: 2, Output: "c-3", CheckTime: base.Add(4 * time.Minute)}, nil, EvalContext{Now: base.Add(4 * time.Minute)})
+	if tr.HistoryEntry != nil {
+		t.Fatalf("empty StalkingOptions must not stalk, got %+v", tr.HistoryEntry)
+	}
+}
+
+func TestFSM_InitialStateHelpers(t *testing.T) {
+	if s, ok := InitialHostState("o"); !ok || s != domain.HostUp {
+		t.Fatalf("InitialHostState(o) = %v, %v", s, ok)
+	}
+	if s, ok := InitialHostState("D"); !ok || s != domain.HostDown {
+		t.Fatalf("InitialHostState(D) = %v, %v", s, ok)
+	}
+	if s, ok := InitialHostState("u"); !ok || s != domain.HostUnreachable {
+		t.Fatalf("InitialHostState(u) = %v, %v", s, ok)
+	}
+	if _, ok := InitialHostState("invalid"); ok {
+		t.Fatal("expected invalid host initial_state rejected")
+	}
+
+	if s, ok := InitialServiceState("o"); !ok || s != domain.ServiceOK {
+		t.Fatalf("InitialServiceState(o) = %v, %v", s, ok)
+	}
+	if s, ok := InitialServiceState("w"); !ok || s != domain.ServiceWarning {
+		t.Fatalf("InitialServiceState(w) = %v, %v", s, ok)
+	}
+	if s, ok := InitialServiceState("C"); !ok || s != domain.ServiceCritical {
+		t.Fatalf("InitialServiceState(C) = %v, %v", s, ok)
+	}
+	if s, ok := InitialServiceState("u"); !ok || s != domain.ServiceUnknown {
+		t.Fatalf("InitialServiceState(u) = %v, %v", s, ok)
+	}
+	if _, ok := InitialServiceState(""); ok {
+		t.Fatal("expected empty service initial_state rejected")
+	}
+
+	// ApplyInitialHostState updates PENDING only.
+	hSt := &domain.HostStatus{Name: "h1", State: domain.HostPending, LastHardState: domain.HostPending}
+	hCfg := domain.Host{Name: "h1", InitialState: "d", MaxCheckAttempts: 3}
+	if !ApplyInitialHostState(hSt, hCfg) || hSt.State != domain.HostDown || hSt.LastHardState != domain.HostDown || hSt.StateType != domain.StateHard || hSt.Attempt != 3 {
+		t.Fatalf("unexpected ApplyInitialHostState result: %+v", hSt)
+	}
+	if ApplyInitialHostState(hSt, domain.Host{Name: "h1", InitialState: "o"}) || hSt.State != domain.HostDown {
+		t.Fatalf("ApplyInitialHostState must not overwrite non-PENDING host state: %+v", hSt)
+	}
+
+	// ApplyInitialServiceState updates PENDING only.
+	sSt := &domain.ServiceStatus{HostName: "h1", Description: "s1", State: domain.ServicePending, LastHardState: domain.ServicePending}
+	sCfg := domain.Service{HostName: "h1", Description: "s1", InitialState: "w", MaxCheckAttempts: 4}
+	if !ApplyInitialServiceState(sSt, sCfg) || sSt.State != domain.ServiceWarning || sSt.LastHardState != domain.ServiceWarning || sSt.StateType != domain.StateHard || sSt.Attempt != 4 {
+		t.Fatalf("unexpected ApplyInitialServiceState result: %+v", sSt)
+	}
+	if ApplyInitialServiceState(sSt, domain.Service{HostName: "h1", Description: "s1", InitialState: "o"}) || sSt.State != domain.ServiceWarning {
+		t.Fatalf("ApplyInitialServiceState must not overwrite non-PENDING service state: %+v", sSt)
 	}
 }

@@ -17,8 +17,12 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint) {
-	defer d.releaseSchedulerLease(s.Name)
+func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, stopCh <-chan struct{}) {
+	defer func() {
+		lock := d.schedulerLock(s.Name)
+		d.releaseSchedulerLease(s.Name)
+		d.pruneSchedulerLock(s.Name, lock)
+	}()
 
 	ticker := time.NewTicker(defaultBrokPollPeriod)
 	defer ticker.Stop()
@@ -26,6 +30,21 @@ func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint) {
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-stopCh:
+			drainCtx, cancel := context.WithTimeout(ctx, finalDrainTimeout)
+			d.drainSchedulerBroks(drainCtx, s)
+			cancel()
+			return
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-stopCh:
+			drainCtx, cancel := context.WithTimeout(ctx, finalDrainTimeout)
+			d.drainSchedulerBroks(drainCtx, s)
+			cancel()
 			return
 		case <-ticker.C:
 			d.drainSchedulerBroks(ctx, s)
@@ -149,6 +168,9 @@ func (d *Daemon) releaseAllHeldLeases() {
 }
 
 func (d *Daemon) pollBroks(ctx context.Context) {
+	if d.isStandby() {
+		return
+	}
 	d.mu.RLock()
 	scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
 	d.mu.RUnlock()
@@ -173,6 +195,338 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 	}
 }
 
+type ingestSession struct {
+	sched              rpc.PeerEndpoint
+	leaseStore         store.LeaseStore
+	hasLeaseStore      bool
+	cursorStore        store.BrokCursorStore
+	hasCursorStore     bool
+	brokBatchStore     store.BrokBatchStore
+	hasBrokBatchStore  bool
+	legacyBatchApplier batchBrokApplier
+	hasLegacyBatch     bool
+	leaseKey           string
+	holder             string
+	ingestLeaseKey     string
+	leaseEpoch         int64
+	lastLeaseRenew     time.Time
+}
+
+func (d *Daemon) newIngestSession(s rpc.PeerEndpoint) *ingestSession {
+	leaseStore, hasLeaseStore := d.store.(store.LeaseStore)
+	cursorStore, hasCursorStore := d.store.(store.BrokCursorStore)
+	brokBatchStore, hasBrokBatchStore := d.store.(store.BrokBatchStore)
+	legacyBatchApplier, hasLegacyBatch := d.store.(batchBrokApplier)
+	return &ingestSession{
+		sched:              s,
+		leaseStore:         leaseStore,
+		hasLeaseStore:      hasLeaseStore,
+		cursorStore:        cursorStore,
+		hasCursorStore:     hasCursorStore,
+		brokBatchStore:     brokBatchStore,
+		hasBrokBatchStore:  hasBrokBatchStore,
+		legacyBatchApplier: legacyBatchApplier,
+		hasLegacyBatch:     hasLegacyBatch,
+		leaseKey:           "broker:ingest:" + s.Name,
+		holder:             d.ingestHolder(),
+	}
+}
+
+func (d *Daemon) acquireOrRenewIngestLease(ctx context.Context, sess *ingestSession) bool {
+	if !sess.hasLeaseStore {
+		sess.ingestLeaseKey = ""
+		sess.leaseEpoch = 0
+		return true
+	}
+	lease, held, err := sess.leaseStore.AcquireOrRenewLease(ctx, sess.leaseKey, sess.holder, d.opts.IngestLeaseTTL)
+	if err != nil {
+		if ctx.Err() == nil {
+			d.errors.Add(1)
+			d.logger.Warn("broker ingest lease acquire/renew failed", "scheduler", sess.sched.Name, "key", sess.leaseKey, "err", err)
+		}
+		d.clearSchedulerState(sess.sched.Name)
+		return false
+	}
+	if !held || lease.Epoch <= 0 {
+		d.clearSchedulerState(sess.sched.Name)
+		return false
+	}
+	sess.ingestLeaseKey = sess.leaseKey
+	sess.leaseEpoch = lease.Epoch
+	d.mu.Lock()
+	d.heldLeases[sess.sched.Name] = sess.leaseKey
+	d.mu.Unlock()
+	sess.lastLeaseRenew = d.clk.Now()
+	return true
+}
+
+func (d *Daemon) ensureBrokCursorLoaded(ctx context.Context, sess *ingestSession) bool {
+	if !sess.hasCursorStore || d.isCursorLoaded(sess.sched.Name) {
+		return true
+	}
+	cur, err := sess.cursorStore.GetBrokCursor(ctx, sess.sched.Name)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		if ctx.Err() == nil {
+			d.errors.Add(1)
+			d.logger.Warn("load durable brok cursor failed", "scheduler", sess.sched.Name, "err", err)
+		}
+		return false
+	}
+	d.mu.Lock()
+	if cur != nil {
+		if cur.LastSeq > 0 {
+			d.lastSeq[sess.sched.Name] = uint64(cur.LastSeq)
+		} else {
+			d.lastSeq[sess.sched.Name] = 0
+		}
+		d.schedulerEpoch[sess.sched.Name] = cur.SchedulerEpoch
+	}
+	d.cursorLoaded[sess.sched.Name] = true
+	d.mu.Unlock()
+	return true
+}
+
+func (d *Daemon) persistBrokCursor(ctx context.Context, sess *ingestSession, nextEpoch int64, nextSeq uint64, useFenced bool, errMsg string) bool {
+	if useFenced {
+		if cerr := sess.brokBatchStore.ApplyBroksBatchFenced(ctx, sess.sched.Name, nextEpoch, sess.ingestLeaseKey, sess.leaseEpoch, nil, int64(nextSeq)); cerr != nil {
+			if errors.Is(cerr, store.ErrLeaseNotHeld) {
+				d.logger.Warn("broker ingest lease lost during cursor update; stepping down", "scheduler", sess.sched.Name, "lease_epoch", sess.leaseEpoch)
+				d.clearSchedulerState(sess.sched.Name)
+				return false
+			}
+			if errors.Is(cerr, store.ErrStaleEpoch) {
+				d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
+				return false
+			}
+			if ctx.Err() == nil {
+				d.errors.Add(1)
+				d.logger.Warn(errMsg, "scheduler", sess.sched.Name, "seq", nextSeq, "err", cerr)
+			}
+			return false
+		}
+		return true
+	}
+	if sess.hasCursorStore {
+		if cerr := sess.cursorStore.SaveBrokCursor(ctx, store.BrokCursor{
+			SchedulerName:  sess.sched.Name,
+			SchedulerEpoch: nextEpoch,
+			LastSeq:        int64(nextSeq),
+			UpdatedAt:      d.clk.Now(),
+		}); cerr != nil {
+			if errors.Is(cerr, store.ErrStaleEpoch) {
+				d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
+				return false
+			}
+			if ctx.Err() == nil {
+				d.errors.Add(1)
+				d.logger.Warn(errMsg, "scheduler", sess.sched.Name, "seq", nextSeq, "err", cerr)
+			}
+			return false
+		}
+	}
+	return true
+}
+
+func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, after uint64, curEpoch int64, resp rpc.BrokBatchResponse) bool {
+	// If the Scheduler bumped its epoch (e.g. fast BootID restart where new brokSeq
+	// happens to equal or exceed our old cursor), force a fresh after=0 InitialSync
+	// on the next poll instead of silently skipping the new epoch's state.
+	if !resp.Reset && resp.LastSeq >= after && resp.SchedulerEpoch > 0 && curEpoch > 0 && resp.SchedulerEpoch > curEpoch {
+		d.logger.Info("detected scheduler epoch advance with empty brok batch; forcing initial sync",
+			"scheduler", sess.sched.Name, "cur_epoch", curEpoch, "resp_epoch", resp.SchedulerEpoch, "after", after)
+		d.mu.Lock()
+		d.lastSeq[sess.sched.Name] = 0
+		d.mu.Unlock()
+		return true
+	}
+	if resp.Reset || resp.LastSeq < after {
+		nextEpoch := max(curEpoch, resp.SchedulerEpoch)
+		useFenced := sess.hasBrokBatchStore && sess.ingestLeaseKey != "" && (!resp.Reset || resp.SchedulerEpoch != 0 || curEpoch != 0)
+		errMsg := "save reset brok cursor failed"
+		if useFenced {
+			errMsg = "fenced reset brok cursor failed"
+		}
+		if !d.persistBrokCursor(ctx, sess, nextEpoch, resp.LastSeq, useFenced, errMsg) {
+			return false
+		}
+		d.mu.Lock()
+		d.lastSeq[sess.sched.Name] = resp.LastSeq
+		if nextEpoch > 0 {
+			d.schedulerEpoch[sess.sched.Name] = nextEpoch
+		}
+		delete(d.brokFailures, sess.sched.Name)
+		d.mu.Unlock()
+	}
+	return false
+}
+
+func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, curEpoch int64, resp rpc.BrokBatchResponse, fetchLimit int) (handled, cont bool) {
+	batchLastSeq := resp.Broks[len(resp.Broks)-1].Seq
+
+	// Fast path 1: transactional bulk persistence + durable cursor + HA ingest lease fence
+	// in ONE DB transaction.
+	if sess.hasBrokBatchStore {
+		err := sess.brokBatchStore.ApplyBroksBatchFenced(ctx, sess.sched.Name, resp.SchedulerEpoch, sess.ingestLeaseKey, sess.leaseEpoch, resp.Broks, int64(batchLastSeq))
+		if err == nil {
+			d.processed.Add(int64(len(resp.Broks)))
+			d.mu.Lock()
+			d.lastSeq[sess.sched.Name] = batchLastSeq
+			if resp.SchedulerEpoch > d.schedulerEpoch[sess.sched.Name] {
+				d.schedulerEpoch[sess.sched.Name] = resp.SchedulerEpoch
+			}
+			delete(d.brokFailures, sess.sched.Name)
+			d.mu.Unlock()
+			d.fanoutAndDispatch(resp.Broks)
+			return true, len(resp.Broks) >= fetchLimit
+		}
+		if errors.Is(err, store.ErrLeaseNotHeld) {
+			d.logger.Warn("broker ingest lease lost during batch persist; stepping down without fanout",
+				"scheduler", sess.sched.Name, "lease_key", sess.ingestLeaseKey, "lease_epoch", sess.leaseEpoch)
+			d.clearSchedulerState(sess.sched.Name)
+			return true, false
+		}
+		if errors.Is(err, store.ErrStaleEpoch) {
+			d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
+			return true, false
+		}
+		if ctx.Err() != nil || isContextErr(err) {
+			return true, false
+		}
+		// Fall back to individual fenced brok application to isolate poison-pill broks.
+		return false, false
+	}
+
+	if sess.hasLegacyBatch && len(resp.Broks) > 1 {
+		if err := sess.legacyBatchApplier.ApplyBroksBatch(ctx, resp.Broks); err == nil {
+			nextEpoch := max(curEpoch, resp.SchedulerEpoch)
+			if !d.persistBrokCursor(ctx, sess, nextEpoch, batchLastSeq, false, "save brok cursor failed after batch apply") {
+				return true, false
+			}
+			d.processed.Add(int64(len(resp.Broks)))
+			d.mu.Lock()
+			d.lastSeq[sess.sched.Name] = batchLastSeq
+			if nextEpoch > 0 {
+				d.schedulerEpoch[sess.sched.Name] = nextEpoch
+			}
+			delete(d.brokFailures, sess.sched.Name)
+			d.mu.Unlock()
+			d.fanoutAndDispatch(resp.Broks)
+			return true, len(resp.Broks) >= fetchLimit
+		}
+	}
+	return false, false
+}
+
+func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession, after uint64, curEpoch int64, resp rpc.BrokBatchResponse, fetchLimit int) bool {
+	epochReset := resp.Reset || (resp.SchedulerEpoch > 0 && curEpoch > 0 && resp.SchedulerEpoch > curEpoch)
+	contiguousSeq := after
+	if epochReset {
+		contiguousSeq = 0
+	}
+	failed := false
+	staleEpoch := false
+	leaseLost := false
+	var appliedBroks []domain.Brok
+
+	for _, b := range resp.Broks {
+		if ctx.Err() != nil {
+			failed = true
+			break
+		}
+		if err := d.applySingleBrok(ctx, sess.sched.Name, resp.SchedulerEpoch, sess.ingestLeaseKey, sess.leaseEpoch, b); err != nil {
+			if errors.Is(err, store.ErrLeaseNotHeld) {
+				leaseLost = true
+				d.logger.Warn("broker ingest lease lost during single-brok persist; stepping down",
+					"scheduler", sess.sched.Name, "seq", b.Seq, "lease_epoch", sess.leaseEpoch)
+				d.clearSchedulerState(sess.sched.Name)
+				break
+			}
+			if errors.Is(err, store.ErrStaleEpoch) {
+				staleEpoch = true
+				d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
+				break
+			}
+			if ctx.Err() != nil || isContextErr(err) {
+				failed = true
+				break
+			}
+			d.errors.Add(1)
+			if !isPermanentBrokError(err) {
+				d.logger.Warn("transient apply brok error; halting batch for retry without dead-lettering",
+					"scheduler", sess.sched.Name, "seq", b.Seq, "type", b.Type, "source", b.Source, "err", err)
+				failed = true
+				break
+			}
+			attempts := d.recordBrokFailure(sess.sched.Name, b.Seq)
+			if attempts >= maxBrokRetries {
+				d.clearBrokFailure(sess.sched.Name)
+				d.deadLettered.Add(1)
+				d.logger.Error("dead-lettering poison brok after max retries",
+					"scheduler", sess.sched.Name, "seq", b.Seq, "type", b.Type, "source", b.Source,
+					"attempts", attempts, "err", err)
+				if b.Seq > contiguousSeq {
+					contiguousSeq = b.Seq
+				}
+				continue
+			}
+			d.logger.Warn("apply brok failed; halting batch for retry",
+				"scheduler", sess.sched.Name, "seq", b.Seq, "type", b.Type, "source", b.Source,
+				"attempt", attempts, "max_retries", maxBrokRetries, "err", err)
+			failed = true
+			break
+		}
+
+		d.clearBrokFailure(sess.sched.Name)
+		d.processed.Add(1)
+		if b.Seq > contiguousSeq {
+			contiguousSeq = b.Seq
+		}
+		d.publish(StreamEvent{
+			Type:      string(b.Type),
+			Source:    b.Source,
+			Timestamp: b.Timestamp,
+			Data:      b.Payload,
+		})
+		appliedBroks = append(appliedBroks, b)
+	}
+
+	if len(appliedBroks) > 0 {
+		d.dispatchModules(appliedBroks)
+	}
+	if leaseLost || staleEpoch {
+		return false
+	}
+
+	nextSeq := contiguousSeq
+	advance := false
+	if epochReset {
+		if nextSeq == 0 && !failed {
+			nextSeq = resp.LastSeq
+		}
+		advance = true
+	} else if contiguousSeq > after {
+		advance = true
+	}
+	if advance {
+		nextEpoch := max(curEpoch, resp.SchedulerEpoch)
+		useFenced := sess.hasBrokBatchStore && sess.ingestLeaseKey != ""
+		errMsg := "save brok cursor failed"
+		if useFenced {
+			errMsg = "save fenced brok cursor failed"
+		}
+		if !d.persistBrokCursor(ctx, sess, nextEpoch, nextSeq, useFenced, errMsg) {
+			return false
+		}
+		d.mu.Lock()
+		d.lastSeq[sess.sched.Name] = nextSeq
+		if nextEpoch > 0 {
+			d.schedulerEpoch[sess.sched.Name] = nextEpoch
+		}
+		d.mu.Unlock()
+	}
+	return len(resp.Broks) >= fetchLimit && !failed
+}
+
 func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
 	const (
 		fetchLimit = 1000
@@ -186,79 +540,20 @@ func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
 	schedLock.Lock()
 	defer schedLock.Unlock()
 
-	leaseStore, hasLeaseStore := d.store.(store.LeaseStore)
-	leaseKey := "broker:ingest:" + s.Name
-	holder := d.ingestHolder()
-	var (
-		lastLeaseRenew time.Time
-		ingestLeaseKey string
-		leaseEpoch     int64
-	)
-
-	acquireOrRenew := func() bool {
-		if !hasLeaseStore {
-			ingestLeaseKey = ""
-			leaseEpoch = 0
-			return true
-		}
-		lease, held, err := leaseStore.AcquireOrRenewLease(ctx, leaseKey, holder, d.opts.IngestLeaseTTL)
-		if err != nil {
-			if ctx.Err() == nil {
-				d.errors.Add(1)
-				d.logger.Warn("broker ingest lease acquire/renew failed", "scheduler", s.Name, "key", leaseKey, "err", err)
-			}
-			d.clearSchedulerState(s.Name)
-			return false
-		}
-		if !held || lease.Epoch <= 0 {
-			d.clearSchedulerState(s.Name)
-			return false
-		}
-		ingestLeaseKey = leaseKey
-		leaseEpoch = lease.Epoch
-		d.mu.Lock()
-		d.heldLeases[s.Name] = leaseKey
-		d.mu.Unlock()
-		lastLeaseRenew = d.clk.Now()
-		return true
-	}
-
-	if !acquireOrRenew() {
+	sess := d.newIngestSession(s)
+	if !d.acquireOrRenewIngestLease(ctx, sess) {
 		return
 	}
-
-	cursorStore, hasCursorStore := d.store.(store.BrokCursorStore)
-	if hasCursorStore && !d.isCursorLoaded(s.Name) {
-		cur, err := cursorStore.GetBrokCursor(ctx, s.Name)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			if ctx.Err() == nil {
-				d.errors.Add(1)
-				d.logger.Warn("load durable brok cursor failed", "scheduler", s.Name, "err", err)
-			}
-			return
-		}
-		d.mu.Lock()
-		if cur != nil {
-			if cur.LastSeq > 0 {
-				d.lastSeq[s.Name] = uint64(cur.LastSeq)
-			} else {
-				d.lastSeq[s.Name] = 0
-			}
-			d.schedulerEpoch[s.Name] = cur.SchedulerEpoch
-		}
-		d.cursorLoaded[s.Name] = true
-		d.mu.Unlock()
+	if !d.ensureBrokCursorLoaded(ctx, sess) {
+		return
 	}
-
-	brokBatchStore, hasBrokBatchStore := d.store.(store.BrokBatchStore)
-	legacyBatchApplier, hasLegacyBatch := d.store.(batchBrokApplier)
 
 	for round := range maxRounds {
 		if ctx.Err() != nil {
 			return
 		}
-		if round > 0 && hasLeaseStore && d.clk.Now().Sub(lastLeaseRenew) >= d.opts.IngestLeaseTTL/3 {
-			if !acquireOrRenew() {
+		if round > 0 && sess.hasLeaseStore && d.clk.Now().Sub(sess.lastLeaseRenew) >= d.opts.IngestLeaseTTL/3 {
+			if !d.acquireOrRenewIngestLease(ctx, sess) {
 				return
 			}
 		}
@@ -275,283 +570,24 @@ func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
 			}
 			return
 		}
-
 		if resp.SchedulerEpoch > 0 && curEpoch > 0 && resp.SchedulerEpoch < curEpoch {
 			d.logger.Warn("ignoring stale scheduler epoch brok response",
 				"scheduler", s.Name, "resp_epoch", resp.SchedulerEpoch, "cur_epoch", curEpoch)
 			return
 		}
-
 		if len(resp.Broks) == 0 {
-			// If the Scheduler bumped its epoch (e.g. fast BootID restart where new brokSeq
-			// happens to equal or exceed our old cursor), force a fresh after=0 InitialSync
-			// on the next poll instead of silently skipping the new epoch's state.
-			if !resp.Reset && resp.LastSeq >= after && resp.SchedulerEpoch > 0 && curEpoch > 0 && resp.SchedulerEpoch > curEpoch {
-				d.logger.Info("detected scheduler epoch advance with empty brok batch; forcing initial sync",
-					"scheduler", s.Name, "cur_epoch", curEpoch, "resp_epoch", resp.SchedulerEpoch, "after", after)
-				d.mu.Lock()
-				d.lastSeq[s.Name] = 0
-				d.mu.Unlock()
+			if d.handleEmptyBrokBatch(ctx, sess, after, curEpoch, resp) {
 				continue
-			}
-			if resp.Reset || resp.LastSeq < after {
-				nextEpoch := curEpoch
-				if resp.SchedulerEpoch > nextEpoch {
-					nextEpoch = resp.SchedulerEpoch
-				}
-				if hasBrokBatchStore && ingestLeaseKey != "" && (!resp.Reset || resp.SchedulerEpoch != 0 || curEpoch != 0) {
-					if cerr := brokBatchStore.ApplyBroksBatchFenced(ctx, s.Name, nextEpoch, ingestLeaseKey, leaseEpoch, nil, int64(resp.LastSeq)); cerr != nil {
-						if errors.Is(cerr, store.ErrLeaseNotHeld) {
-							d.logger.Warn("broker ingest lease lost during cursor reset; stepping down", "scheduler", s.Name, "lease_epoch", leaseEpoch)
-							d.clearSchedulerState(s.Name)
-							return
-						}
-						if errors.Is(cerr, store.ErrStaleEpoch) {
-							d.handleStaleEpoch(ctx, s.Name, cursorStore)
-							return
-						}
-						if ctx.Err() == nil {
-							d.errors.Add(1)
-							d.logger.Warn("fenced reset brok cursor failed", "scheduler", s.Name, "err", cerr)
-						}
-						return
-					}
-				} else if hasCursorStore {
-					if cerr := cursorStore.SaveBrokCursor(ctx, store.BrokCursor{
-						SchedulerName:  s.Name,
-						SchedulerEpoch: nextEpoch,
-						LastSeq:        int64(resp.LastSeq),
-						UpdatedAt:      d.clk.Now(),
-					}); cerr != nil {
-						if errors.Is(cerr, store.ErrStaleEpoch) {
-							d.handleStaleEpoch(ctx, s.Name, cursorStore)
-							return
-						}
-						if ctx.Err() == nil {
-							d.errors.Add(1)
-							d.logger.Warn("save reset brok cursor failed", "scheduler", s.Name, "err", cerr)
-						}
-						return
-					}
-				}
-				d.mu.Lock()
-				d.lastSeq[s.Name] = resp.LastSeq
-				if nextEpoch > 0 {
-					d.schedulerEpoch[s.Name] = nextEpoch
-				}
-				delete(d.brokFailures, s.Name)
-				d.mu.Unlock()
 			}
 			return
 		}
-
-		batchLastSeq := resp.Broks[len(resp.Broks)-1].Seq
-
-		// Fast path 1: transactional bulk persistence + durable cursor + HA ingest lease fence
-		// in ONE DB transaction.
-		if hasBrokBatchStore {
-			err := brokBatchStore.ApplyBroksBatchFenced(ctx, s.Name, resp.SchedulerEpoch, ingestLeaseKey, leaseEpoch, resp.Broks, int64(batchLastSeq))
-			if err == nil {
-				d.processed.Add(int64(len(resp.Broks)))
-				d.mu.Lock()
-				d.lastSeq[s.Name] = batchLastSeq
-				if resp.SchedulerEpoch > d.schedulerEpoch[s.Name] {
-					d.schedulerEpoch[s.Name] = resp.SchedulerEpoch
-				}
-				delete(d.brokFailures, s.Name)
-				d.mu.Unlock()
-				d.fanoutAndDispatch(resp.Broks)
-				if len(resp.Broks) < fetchLimit {
-					return
-				}
+		if handled, cont := d.tryFastApplyBroks(ctx, sess, curEpoch, resp, fetchLimit); handled {
+			if cont {
 				continue
 			}
-			if errors.Is(err, store.ErrLeaseNotHeld) {
-				d.logger.Warn("broker ingest lease lost during batch persist; stepping down without fanout",
-					"scheduler", s.Name, "lease_key", ingestLeaseKey, "lease_epoch", leaseEpoch)
-				d.clearSchedulerState(s.Name)
-				return
-			}
-			if errors.Is(err, store.ErrStaleEpoch) {
-				d.handleStaleEpoch(ctx, s.Name, cursorStore)
-				return
-			}
-			if ctx.Err() != nil || isContextErr(err) {
-				return
-			}
-			// Fall back to individual fenced brok application to isolate poison-pill broks.
-		} else if hasLegacyBatch && len(resp.Broks) > 1 {
-			if err := legacyBatchApplier.ApplyBroksBatch(ctx, resp.Broks); err == nil {
-				nextEpoch := curEpoch
-				if resp.SchedulerEpoch > nextEpoch {
-					nextEpoch = resp.SchedulerEpoch
-				}
-				if hasCursorStore {
-					if cerr := cursorStore.SaveBrokCursor(ctx, store.BrokCursor{
-						SchedulerName:  s.Name,
-						SchedulerEpoch: nextEpoch,
-						LastSeq:        int64(batchLastSeq),
-						UpdatedAt:      d.clk.Now(),
-					}); cerr != nil {
-						if errors.Is(cerr, store.ErrStaleEpoch) {
-							d.handleStaleEpoch(ctx, s.Name, cursorStore)
-							return
-						}
-						if ctx.Err() == nil {
-							d.errors.Add(1)
-							d.logger.Warn("save brok cursor failed after batch apply", "scheduler", s.Name, "err", cerr)
-						}
-					}
-				}
-				d.processed.Add(int64(len(resp.Broks)))
-				d.mu.Lock()
-				d.lastSeq[s.Name] = batchLastSeq
-				if nextEpoch > 0 {
-					d.schedulerEpoch[s.Name] = nextEpoch
-				}
-				delete(d.brokFailures, s.Name)
-				d.mu.Unlock()
-				d.fanoutAndDispatch(resp.Broks)
-				if len(resp.Broks) < fetchLimit {
-					return
-				}
-				continue
-			}
-		}
-
-		// Individual fallback path: persist each brok through ApplyBroksBatchFenced
-		// whenever BrokBatchStore is available so epoch & ingest lease fencing always apply.
-		epochReset := resp.Reset || (resp.SchedulerEpoch > 0 && curEpoch > 0 && resp.SchedulerEpoch > curEpoch)
-		contiguousSeq := after
-		if epochReset {
-			contiguousSeq = 0
-		}
-		failed := false
-		staleEpoch := false
-		leaseLost := false
-		var appliedBroks []domain.Brok
-
-		for _, b := range resp.Broks {
-			if ctx.Err() != nil {
-				failed = true
-				break
-			}
-			if err := d.applySingleBrok(ctx, s.Name, resp.SchedulerEpoch, ingestLeaseKey, leaseEpoch, b); err != nil {
-				if errors.Is(err, store.ErrLeaseNotHeld) {
-					leaseLost = true
-					d.logger.Warn("broker ingest lease lost during single-brok persist; stepping down",
-						"scheduler", s.Name, "seq", b.Seq, "lease_epoch", leaseEpoch)
-					d.clearSchedulerState(s.Name)
-					break
-				}
-				if errors.Is(err, store.ErrStaleEpoch) {
-					staleEpoch = true
-					d.handleStaleEpoch(ctx, s.Name, cursorStore)
-					break
-				}
-				if ctx.Err() != nil || isContextErr(err) {
-					failed = true
-					break
-				}
-				d.errors.Add(1)
-				attempts := d.recordBrokFailure(s.Name, b.Seq)
-				if attempts >= maxBrokRetries {
-					d.clearBrokFailure(s.Name)
-					d.deadLettered.Add(1)
-					d.logger.Error("dead-lettering poison brok after max retries",
-						"scheduler", s.Name, "seq", b.Seq, "type", b.Type, "source", b.Source,
-						"attempts", attempts, "err", err)
-					if b.Seq > contiguousSeq {
-						contiguousSeq = b.Seq
-					}
-					continue
-				}
-				d.logger.Warn("apply brok failed; halting batch for retry",
-					"scheduler", s.Name, "seq", b.Seq, "type", b.Type, "source", b.Source,
-					"attempt", attempts, "max_retries", maxBrokRetries, "err", err)
-				failed = true
-				break
-			}
-
-			d.clearBrokFailure(s.Name)
-			d.processed.Add(1)
-			if b.Seq > contiguousSeq {
-				contiguousSeq = b.Seq
-			}
-			d.publish(StreamEvent{
-				Type:      string(b.Type),
-				Source:    b.Source,
-				Timestamp: b.Timestamp,
-				Data:      b.Payload,
-			})
-			appliedBroks = append(appliedBroks, b)
-		}
-
-		if len(appliedBroks) > 0 {
-			d.dispatchModules(appliedBroks)
-		}
-
-		if leaseLost || staleEpoch {
 			return
 		}
-
-		nextSeq := contiguousSeq
-		advance := false
-		if epochReset {
-			if nextSeq == 0 && !failed {
-				nextSeq = resp.LastSeq
-			}
-			advance = true
-		} else if contiguousSeq > after {
-			advance = true
-		}
-
-		if advance {
-			nextEpoch := curEpoch
-			if resp.SchedulerEpoch > nextEpoch {
-				nextEpoch = resp.SchedulerEpoch
-			}
-			if hasBrokBatchStore && ingestLeaseKey != "" {
-				if cerr := brokBatchStore.ApplyBroksBatchFenced(ctx, s.Name, nextEpoch, ingestLeaseKey, leaseEpoch, nil, int64(nextSeq)); cerr != nil {
-					if errors.Is(cerr, store.ErrLeaseNotHeld) {
-						d.clearSchedulerState(s.Name)
-						return
-					}
-					if errors.Is(cerr, store.ErrStaleEpoch) {
-						d.handleStaleEpoch(ctx, s.Name, cursorStore)
-						return
-					}
-					if ctx.Err() == nil {
-						d.errors.Add(1)
-						d.logger.Warn("save fenced brok cursor failed", "scheduler", s.Name, "seq", nextSeq, "err", cerr)
-					}
-				}
-			} else if hasCursorStore {
-				if cerr := cursorStore.SaveBrokCursor(ctx, store.BrokCursor{
-					SchedulerName:  s.Name,
-					SchedulerEpoch: nextEpoch,
-					LastSeq:        int64(nextSeq),
-					UpdatedAt:      d.clk.Now(),
-				}); cerr != nil {
-					if errors.Is(cerr, store.ErrStaleEpoch) {
-						d.handleStaleEpoch(ctx, s.Name, cursorStore)
-						return
-					}
-					if ctx.Err() == nil {
-						d.errors.Add(1)
-						d.logger.Warn("save brok cursor failed", "scheduler", s.Name, "seq", nextSeq, "err", cerr)
-					}
-				}
-			}
-			d.mu.Lock()
-			d.lastSeq[s.Name] = nextSeq
-			if nextEpoch > 0 {
-				d.schedulerEpoch[s.Name] = nextEpoch
-			}
-			d.mu.Unlock()
-		}
-
-		if len(resp.Broks) < fetchLimit || failed {
+		if !d.applyBroksIndividually(ctx, sess, after, curEpoch, resp, fetchLimit) {
 			return
 		}
 	}
@@ -637,4 +673,37 @@ func (d *Daemon) handleStaleEpoch(ctx context.Context, schedName string, cursorS
 
 func isContextErr(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// isPermanentBrokError classifies errors that will never succeed on retry
+// (malformed JSON, domain/store validation failures, and PostgreSQL SQLSTATE
+// classes 22xxx data exceptions / 23xxx integrity constraint violations).
+// Transient errors (network, pool exhaustion, deadlocks, serialization/lock
+// timeouts, failover, or unrecognized errors) return false so broks are never
+// dead-lettered during outages.
+func isPermanentBrokError(err error) bool {
+	if err == nil || isContextErr(err) {
+		return false
+	}
+	if errors.Is(err, domain.ErrValidation) || errors.Is(err, store.ErrValidation) {
+		return true
+	}
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	var unsupportedTypeErr *json.UnsupportedTypeError
+	var unsupportedValErr *json.UnsupportedValueError
+	if errors.As(err, &syntaxErr) ||
+		errors.As(err, &typeErr) ||
+		errors.As(err, &unsupportedTypeErr) ||
+		errors.As(err, &unsupportedValErr) {
+		return true
+	}
+	var sqlErr interface{ SQLState() string }
+	if errors.As(err, &sqlErr) && sqlErr != nil {
+		code := sqlErr.SQLState()
+		if strings.HasPrefix(code, "22") || strings.HasPrefix(code, "23") {
+			return true
+		}
+	}
+	return false
 }

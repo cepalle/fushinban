@@ -42,7 +42,7 @@ const (
 	defaultOIDCStateTTL     = 10 * time.Minute
 	defaultOIDCDiscoveryTTL = 15 * time.Minute
 	defaultOIDCJWKSTTL      = 15 * time.Minute
-	minForcedJWKSRefresh    = 10 * time.Second
+	minForcedJWKSRefresh    = time.Minute
 	defaultOIDCMaxStates    = 4096
 	maxOIDCCallbackBody     = 64 << 10
 	oidcPasswordPlaceholder = "!oidc-managed"
@@ -141,6 +141,15 @@ func (c OIDCConfig) normalized() OIDCConfig {
 	return out
 }
 
+func parseEnvBool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // OIDCConfigFromEnv builds an OIDCConfig from SHINKEN_OIDC_* environment variables.
 func OIDCConfigFromEnv() OIDCConfig {
 	splitCSV := func(raw string) []string {
@@ -157,16 +166,19 @@ func OIDCConfigFromEnv() OIDCConfig {
 		slog.Warn("invalid SHINKEN_OIDC_ALLOWED_CIDRS ignored", "err", err)
 	}
 	return OIDCConfig{
-		IssuerURL:      strings.TrimSpace(os.Getenv("SHINKEN_OIDC_ISSUER_URL")),
-		ClientID:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_ID")),
-		ClientSecret:   strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_SECRET")),
-		RedirectURL:    strings.TrimSpace(os.Getenv("SHINKEN_OIDC_REDIRECT_URL")),
-		Scopes:         strings.TrimSpace(os.Getenv("SHINKEN_OIDC_SCOPES")),
-		AdminGroups:    splitCSV(os.Getenv("SHINKEN_OIDC_ADMIN_GROUPS")),
-		OperatorGroups: splitCSV(os.Getenv("SHINKEN_OIDC_OPERATOR_GROUPS")),
-		DefaultRole:    strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DEFAULT_ROLE")),
-		DisplayName:    strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DISPLAY_NAME")),
-		AllowedCIDRs:   allowedCIDRs,
+		IssuerURL:         strings.TrimSpace(os.Getenv("SHINKEN_OIDC_ISSUER_URL")),
+		ClientID:          strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_ID")),
+		ClientSecret:      strings.TrimSpace(os.Getenv("SHINKEN_OIDC_CLIENT_SECRET")),
+		RedirectURL:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_REDIRECT_URL")),
+		Scopes:            strings.TrimSpace(os.Getenv("SHINKEN_OIDC_SCOPES")),
+		AdminGroups:       splitCSV(os.Getenv("SHINKEN_OIDC_ADMIN_GROUPS")),
+		OperatorGroups:    splitCSV(os.Getenv("SHINKEN_OIDC_OPERATOR_GROUPS")),
+		DefaultRole:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DEFAULT_ROLE")),
+		DisplayName:       strings.TrimSpace(os.Getenv("SHINKEN_OIDC_DISPLAY_NAME")),
+		AllowFormPost:     parseEnvBool("SHINKEN_OIDC_ALLOW_FORM_POST"),
+		AllowHS256:        parseEnvBool("SHINKEN_OIDC_ALLOW_HS256"),
+		AllowInsecureHTTP: parseEnvBool("SHINKEN_OIDC_ALLOW_INSECURE_HTTP"),
+		AllowedCIDRs:      allowedCIDRs,
 	}.normalized()
 }
 
@@ -274,6 +286,7 @@ type OIDCProvider struct {
 	jwksTTL      time.Duration
 	stateTTL     time.Duration
 	nowFn        func() time.Time
+	isHTTPS      func(*http.Request) bool
 
 	cacheMu       sync.RWMutex
 	discovery     *oidcDiscoveryDoc
@@ -466,6 +479,7 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 // verifies the ID token JWT, auto-provisions/updates the OIDC user (without overwriting local
 // password accounts), audits OIDC_LOGIN, and sets an HttpOnly session cookie.
 func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if !p.Enabled() {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "oidc_disabled", "OIDC authentication is not configured")
 		return
@@ -573,6 +587,13 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	if len(groups) == 0 && len(claims.Roles) > 0 {
 		groups = claims.Roles
 	}
+	if len(groups) == 0 && strings.TrimSpace(doc.UserInfoEndpoint) != "" && strings.TrimSpace(tokResp.AccessToken) != "" {
+		if uiGroups, uiErr := p.fetchUserInfoGroups(r.Context(), doc.UserInfoEndpoint, tokResp.AccessToken, claims.Sub); uiErr != nil {
+			p.logger.Warn("oidc userinfo lookup failed", "request_id", RequestIDFromContext(r.Context()), "err", uiErr)
+		} else {
+			groups = uiGroups
+		}
+	}
 	role := p.mapGroupsToRole(groups)
 
 	user, err := p.provisionOrUpdateUser(r.Context(), claims.Iss, claims.Sub, username, displayName, role)
@@ -616,7 +637,11 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Deliver session via HttpOnly cookie rather than URL fragment.
-	setSessionCookie(w, sessionToken, exp, p.cfg.AllowInsecureCookies)
+	isHTTPS := r.TLS != nil
+	if p.isHTTPS != nil {
+		isHTTPS = p.isHTTPS(r)
+	}
+	setSessionCookieForRequest(w, sessionToken, exp, p.cfg.AllowInsecureCookies, isHTTPS)
 
 	if wantsJSONResponse(r) {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -718,7 +743,10 @@ func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, err
 	}
 	p.cacheMu.RUnlock()
 
-	v, err, _ := p.discoverySF.Do("discovery", func() (any, error) {
+	ch := p.discoverySF.DoChan("discovery", func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
+		defer cancel()
+
 		nowInner := p.nowFn()
 		p.cacheMu.RLock()
 		if p.discovery != nil && nowInner.Before(p.discoveryExp) {
@@ -729,7 +757,7 @@ func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, err
 		p.cacheMu.RUnlock()
 
 		discoveryURL := strings.TrimRight(p.cfg.IssuerURL, "/") + "/.well-known/openid-configuration"
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, discoveryURL, nil)
+		req, reqErr := http.NewRequestWithContext(sfCtx, http.MethodGet, discoveryURL, nil)
 		if reqErr != nil {
 			return nil, fmt.Errorf("build discovery request: %w", reqErr)
 		}
@@ -766,6 +794,11 @@ func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, err
 				return nil, vErr
 			}
 		}
+		if strings.TrimSpace(doc.UserInfoEndpoint) != "" {
+			if _, vErr := p.validateEndpointURL(doc.UserInfoEndpoint, "userinfo_endpoint"); vErr != nil {
+				return nil, vErr
+			}
+		}
 
 		p.cacheMu.Lock()
 		p.discovery = &doc
@@ -775,11 +808,16 @@ func (p *OIDCProvider) getDiscovery(ctx context.Context) (*oidcDiscoveryDoc, err
 		cp := doc
 		return &cp, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		cp := *res.Val.(*oidcDiscoveryDoc)
+		return &cp, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	cp := *v.(*oidcDiscoveryDoc)
-	return &cp, nil
 }
 
 func (p *OIDCProvider) getJWKS(ctx context.Context, jwksURI string, forceRefresh bool) (*oidcJWKS, error) {
@@ -800,7 +838,10 @@ func (p *OIDCProvider) getJWKS(ctx context.Context, jwksURI string, forceRefresh
 	}
 	p.cacheMu.RUnlock()
 
-	v, err, _ := p.jwksSF.Do(jwksURI, func() (any, error) {
+	ch := p.jwksSF.DoChan(jwksURI, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), singleflightQueryTimeout)
+		defer cancel()
+
 		nowInner := p.nowFn()
 		p.cacheMu.RLock()
 		if p.jwks != nil && p.jwksURI == jwksURI {
@@ -812,7 +853,7 @@ func (p *OIDCProvider) getJWKS(ctx context.Context, jwksURI string, forceRefresh
 		}
 		p.cacheMu.RUnlock()
 
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, jwksURI, nil)
+		req, reqErr := http.NewRequestWithContext(sfCtx, http.MethodGet, jwksURI, nil)
 		if reqErr != nil {
 			return nil, fmt.Errorf("build jwks request: %w", reqErr)
 		}
@@ -842,62 +883,135 @@ func (p *OIDCProvider) getJWKS(ctx context.Context, jwksURI string, forceRefresh
 
 		return &oidcJWKS{Keys: append([]oidcJWK(nil), jwks.Keys...)}, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		jwks := res.Val.(*oidcJWKS)
+		return &oidcJWKS{Keys: append([]oidcJWK(nil), jwks.Keys...)}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	res := v.(*oidcJWKS)
-	return &oidcJWKS{Keys: append([]oidcJWK(nil), res.Keys...)}, nil
 }
 
-func (p *OIDCProvider) exchangeCode(ctx context.Context, tokenEndpoint, code, codeVerifier string) (*oidcTokenResponse, error) {
-	form := url.Values{}
-	form.Set("grant_type", "authorization_code")
-	form.Set("code", code)
-	form.Set("redirect_uri", p.cfg.RedirectURL)
-	form.Set("client_id", p.cfg.ClientID)
-	form.Set("code_verifier", codeVerifier)
-	if p.cfg.ClientSecret != "" {
-		form.Set("client_secret", p.cfg.ClientSecret)
+func (p *OIDCProvider) fetchUserInfoGroups(ctx context.Context, userInfoEndpoint, accessToken, expectedSub string) ([]string, error) {
+	if _, err := p.validateEndpointURL(userInfoEndpoint, "userinfo_endpoint"); err != nil {
+		return nil, err
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, userInfoEndpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("build token request: %w", err)
+		return nil, fmt.Errorf("build userinfo request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("request token endpoint: %w", err)
+		return nil, fmt.Errorf("fetch userinfo: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("userinfo endpoint returned HTTP %d", resp.StatusCode)
+	}
+	var ui struct {
+		Sub    string         `json:"sub"`
+		Groups oidcStringList `json:"groups"`
+		Roles  oidcStringList `json:"roles"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ui); err != nil {
+		return nil, fmt.Errorf("decode userinfo response: %w", err)
+	}
+	if expectedSub != "" && (ui.Sub == "" || subtle.ConstantTimeCompare([]byte(ui.Sub), []byte(expectedSub)) != 1) {
+		return nil, errors.New("userinfo subject mismatch")
+	}
+	if len(ui.Groups) > 0 {
+		return []string(ui.Groups), nil
+	}
+	if len(ui.Roles) > 0 {
+		return []string(ui.Roles), nil
+	}
+	return nil, nil
+}
+
+func (p *OIDCProvider) exchangeCode(ctx context.Context, tokenEndpoint, code, codeVerifier string) (*oidcTokenResponse, error) {
+	tokResp, status, oauthErr, err := p.doTokenExchange(ctx, tokenEndpoint, code, codeVerifier, false)
+	if err == nil {
+		return tokResp, nil
+	}
+	if p.cfg.ClientSecret != "" && shouldFallbackToBasicAuth(status, oauthErr) {
+		if basicResp, _, _, basicErr := p.doTokenExchange(ctx, tokenEndpoint, code, codeVerifier, true); basicErr == nil {
+			return basicResp, nil
+		}
+	}
+	return nil, err
+}
+
+func shouldFallbackToBasicAuth(status int, oauthErr string) bool {
+	if status == http.StatusUnauthorized || status == http.StatusBadRequest {
+		switch strings.ToLower(strings.TrimSpace(oauthErr)) {
+		case "", "invalid_client", "unauthorized_client", "invalid_request":
+			return true
+		}
+	}
+	return false
+}
+
+func (p *OIDCProvider) doTokenExchange(ctx context.Context, tokenEndpoint, code, codeVerifier string, useBasicAuth bool) (*oidcTokenResponse, int, string, error) {
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("code", code)
+	form.Set("redirect_uri", p.cfg.RedirectURL)
+	form.Set("code_verifier", codeVerifier)
+	if !useBasicAuth {
+		form.Set("client_id", p.cfg.ClientID)
+		if p.cfg.ClientSecret != "" {
+			form.Set("client_secret", p.cfg.ClientSecret)
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenEndpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("build token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	if useBasicAuth {
+		req.SetBasicAuth(url.QueryEscape(p.cfg.ClientID), url.QueryEscape(p.cfg.ClientSecret))
+	}
+
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, 0, "", fmt.Errorf("request token endpoint: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, fmt.Errorf("read token response: %w", err)
+		return nil, resp.StatusCode, "", fmt.Errorf("read token response: %w", err)
 	}
 
 	var tokResp oidcTokenResponse
 	if err := json.Unmarshal(body, &tokResp); err != nil {
 		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
+			return nil, resp.StatusCode, "", fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
 		}
-		return nil, fmt.Errorf("decode token response: %w", err)
+		return nil, resp.StatusCode, "", fmt.Errorf("decode token response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		if tokResp.Error != "" {
 			if tokResp.ErrorDesc != "" {
-				return nil, fmt.Errorf("%s: %s", tokResp.Error, tokResp.ErrorDesc)
+				return nil, resp.StatusCode, tokResp.Error, fmt.Errorf("%s: %s", tokResp.Error, tokResp.ErrorDesc)
 			}
-			return nil, errors.New(tokResp.Error)
+			return nil, resp.StatusCode, tokResp.Error, errors.New(tokResp.Error)
 		}
-		return nil, fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
+		return nil, resp.StatusCode, "", fmt.Errorf("token endpoint returned HTTP %d", resp.StatusCode)
 	}
 	if strings.TrimSpace(tokResp.IDToken) == "" {
-		return nil, errors.New("token response missing id_token")
+		return nil, resp.StatusCode, "", errors.New("token response missing id_token")
 	}
-	return &tokResp, nil
+	return &tokResp, resp.StatusCode, "", nil
 }
 
 func (p *OIDCProvider) verifyIDToken(ctx context.Context, doc *oidcDiscoveryDoc, rawToken, expectedNonce string) (*oidcIDTokenClaims, error) {
@@ -922,11 +1036,11 @@ func (p *OIDCProvider) verifyIDToken(ctx context.Context, doc *oidcDiscoveryDoc,
 
 	switch hdr.Alg {
 	case "RS256":
-		if err := p.verifyJWKS(ctx, doc.JWKSURI, "RSA", hdr.Kid, signingInput, sigBytes); err != nil {
+		if err := p.verifyJWKS(ctx, doc.JWKSURI, "RSA", hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
 			return nil, err
 		}
 	case "ES256":
-		if err := p.verifyJWKS(ctx, doc.JWKSURI, "EC", hdr.Kid, signingInput, sigBytes); err != nil {
+		if err := p.verifyJWKS(ctx, doc.JWKSURI, "EC", hdr.Alg, hdr.Kid, signingInput, sigBytes); err != nil {
 			return nil, err
 		}
 	case "HS256":
@@ -960,53 +1074,79 @@ func (p *OIDCProvider) verifyIDToken(ctx context.Context, doc *oidcDiscoveryDoc,
 	return &claims, nil
 }
 
-func (p *OIDCProvider) verifyJWKS(ctx context.Context, jwksURI, kty, kid, signingInput string, sigBytes []byte) error {
+func (p *OIDCProvider) verifyJWKS(ctx context.Context, jwksURI, kty, alg, kid, signingInput string, sigBytes []byte) error {
+	digest := sha256.Sum256([]byte(signingInput))
+	tryVerify := func(keys []oidcJWK) (bool, error) {
+		candidates := matchJWKs(keys, kty, alg, kid)
+		if len(candidates) == 0 {
+			return false, nil
+		}
+		var lastErr error
+		for _, jwk := range candidates {
+			switch kty {
+			case "RSA":
+				pub, err := parseRSAPublicKey(jwk)
+				if err != nil {
+					lastErr = err
+					continue
+				}
+				if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigBytes); err != nil {
+					lastErr = fmt.Errorf("invalid RS256 signature: %w", err)
+					continue
+				}
+				return true, nil
+			case "EC":
+				pub, err := parseECP256PublicKey(jwk)
+				if err != nil {
+					lastErr = err
+					continue
+				}
+				if verifyES256Signature(pub, digest[:], sigBytes) {
+					return true, nil
+				}
+				lastErr = errors.New("invalid ES256 signature")
+			}
+		}
+		return true, lastErr
+	}
+
+	p.cacheMu.RLock()
+	prevFetch := p.lastJWKSFetch
+	p.cacheMu.RUnlock()
+
 	jwks, err := p.getJWKS(ctx, jwksURI, false)
 	if err != nil {
 		return err
 	}
-	candidates := matchJWKs(jwks.Keys, kty, kid)
-	if len(candidates) == 0 {
-		// Retry once with forced JWKS refresh in case the IdP rotated signing keys.
-		jwks, err = p.getJWKS(ctx, jwksURI, true)
-		if err != nil {
-			return err
-		}
-		candidates = matchJWKs(jwks.Keys, kty, kid)
-	}
-	if len(candidates) == 0 {
-		return fmt.Errorf("no matching %s signing key found in JWKS (kid=%q)", kty, kid)
+	hadCandidates, verifyErr := tryVerify(jwks.Keys)
+	if hadCandidates && verifyErr == nil {
+		return nil
 	}
 
-	digest := sha256.Sum256([]byte(signingInput))
-	var lastErr error
-	for _, jwk := range candidates {
-		switch kty {
-		case "RSA":
-			pub, err := parseRSAPublicKey(jwk)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			if err := rsa.VerifyPKCS1v15(pub, crypto.SHA256, digest[:], sigBytes); err != nil {
-				lastErr = fmt.Errorf("invalid RS256 signature: %w", err)
-				continue
-			}
-			return nil
-		case "EC":
-			pub, err := parseECP256PublicKey(jwk)
-			if err != nil {
-				lastErr = err
-				continue
-			}
-			if verifyES256Signature(pub, digest[:], sigBytes) {
-				return nil
-			}
-			lastErr = errors.New("invalid ES256 signature")
-		}
+	// Force a throttled JWKS refresh (at most 1/min) on missing kid OR signature failure
+	// so key rotation under the same kid recovers immediately without DoS amplification.
+	jwksRefreshed, refreshErr := p.getJWKS(ctx, jwksURI, true)
+	if refreshErr != nil {
+		return refreshErr
 	}
-	if lastErr != nil {
-		return lastErr
+	p.cacheMu.RLock()
+	newFetch := p.lastJWKSFetch
+	p.cacheMu.RUnlock()
+	if !newFetch.Equal(prevFetch) || !hadCandidates {
+		hadRefreshed, refVerifyErr := tryVerify(jwksRefreshed.Keys)
+		if hadRefreshed && refVerifyErr == nil {
+			return nil
+		}
+		if hadRefreshed {
+			verifyErr = refVerifyErr
+		}
+		hadCandidates = hadRefreshed
+	}
+	if !hadCandidates {
+		return fmt.Errorf("no matching %s signing key found in JWKS (kid=%q)", kty, kid)
+	}
+	if verifyErr != nil {
+		return verifyErr
 	}
 	return errors.New("JWT signature verification failed")
 }
@@ -1042,7 +1182,7 @@ func (p *OIDCProvider) validateClaims(claims *oidcIDTokenClaims, doc *oidcDiscov
 		return fmt.Errorf("token azp %q does not match client_id %q", claims.Azp, p.cfg.ClientID)
 	}
 
-	if claims.Exp <= 0 || nowUnix >= claims.Exp {
+	if claims.Exp <= 0 || nowUnix >= claims.Exp+jwtClockSkewSeconds {
 		return errors.New("token expired")
 	}
 	if claims.Nbf > 0 && nowUnix+jwtClockSkewSeconds < claims.Nbf {
@@ -1116,13 +1256,16 @@ func (p *OIDCProvider) provisionOrUpdateUser(ctx context.Context, issuer, subjec
 	return existing, nil
 }
 
-func matchJWKs(keys []oidcJWK, kty, kid string) []oidcJWK {
+func matchJWKs(keys []oidcJWK, kty, alg, kid string) []oidcJWK {
 	var out []oidcJWK
 	for _, k := range keys {
 		if k.Kty != kty {
 			continue
 		}
 		if k.Use != "" && k.Use != "sig" {
+			continue
+		}
+		if k.Alg != "" && alg != "" && k.Alg != alg {
 			continue
 		}
 		if kid != "" && k.Kid != kid {
@@ -1151,8 +1294,8 @@ func parseRSAPublicKey(jwk oidcJWK) (*rsa.PublicKey, error) {
 		return nil, errors.New("invalid RSA JWK exponent value")
 	}
 	nBig := new(big.Int).SetBytes(nBytes)
-	if nBig.BitLen() < 1024 {
-		return nil, errors.New("RSA JWK modulus too small")
+	if nBig.BitLen() < 2048 {
+		return nil, errors.New("RSA JWK modulus too small (minimum 2048 bits)")
 	}
 	return &rsa.PublicKey{N: nBig, E: int(eVal)}, nil
 }

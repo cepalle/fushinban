@@ -5,7 +5,9 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -33,40 +35,146 @@ func (s *Store) DroppedDispatch() int64 {
 	return s.droppedDispatch.Load()
 }
 
-// compactOversizedEnvelope builds a small resync pointer envelope when a payload
-// exceeds PostgreSQL's NOTIFY size limit so peer Brokers know to refresh rather
-// than silently missing an event.
+// truncateUTF8 truncates s to at most maxRunes valid UTF-8 runes without splitting multibyte sequences.
+func truncateUTF8(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+func sanitizeTruncateUTF8(s string, maxRunes int) string {
+	if !utf8.ValidString(s) {
+		var out []rune
+		for i := 0; i < len(s) && len(out) < maxRunes; {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				out = append(out, '\uFFFD')
+			} else {
+				out = append(out, r)
+			}
+			i += size
+		}
+		return string(out)
+	}
+	return truncateUTF8(s, maxRunes)
+}
+
+// compactOversizedEnvelope builds a Broker-compatible resync_object batch envelope
+// preserving "origin" when a payload exceeds PostgreSQL's NOTIFY size limit so peer
+// Brokers fan it out to SSE clients instead of silently dropping the event.
 func compactOversizedEnvelope(payload []byte) string {
 	var meta struct {
+		Origin string `json:"origin"`
 		Type   string `json:"type"`
 		Source string `json:"source"`
+		Event  *struct {
+			Type   string `json:"type"`
+			Source string `json:"source"`
+		} `json:"event,omitempty"`
+		Events []struct {
+			Type   string `json:"type"`
+			Source string `json:"source"`
+		} `json:"events,omitempty"`
 	}
 	if err := json.Unmarshal(payload, &meta); err != nil {
+		meta.Origin = ""
 		meta.Type = ""
 		meta.Source = ""
 	}
-	if len(meta.Source) > 128 {
-		meta.Source = meta.Source[:128]
+	origType := meta.Type
+	source := meta.Source
+	if meta.Event != nil {
+		if origType == "" {
+			origType = meta.Event.Type
+		}
+		if source == "" {
+			source = meta.Event.Source
+		}
 	}
-	if len(meta.Type) > 64 {
-		meta.Type = meta.Type[:64]
+	if len(meta.Events) > 0 {
+		if origType == "" {
+			origType = meta.Events[0].Type
+		}
+		if source == "" {
+			source = meta.Events[0].Source
+		}
 	}
-	env := struct {
-		Type         string `json:"type"`
-		Source       string `json:"source"`
+	origin := sanitizeTruncateUTF8(meta.Origin, 128)
+	if origin == "" {
+		origin = "unknown"
+	}
+	source = sanitizeTruncateUTF8(source, 128)
+	origType = sanitizeTruncateUTF8(origType, 64)
+	type resyncData struct {
 		OriginalType string `json:"original_type,omitempty"`
 		Truncated    bool   `json:"truncated"`
+	}
+	type resyncEvent struct {
+		Type      string     `json:"type"`
+		Source    string     `json:"source"`
+		Timestamp time.Time  `json:"timestamp"`
+		Data      resyncData `json:"data"`
+	}
+	env := struct {
+		Origin string        `json:"origin"`
+		Events []resyncEvent `json:"events"`
 	}{
-		Type:         "resync_object",
-		Source:       meta.Source,
-		OriginalType: meta.Type,
-		Truncated:    true,
+		Origin: origin,
+		Events: []resyncEvent{{
+			Type:      "resync_object",
+			Source:    source,
+			Timestamp: time.Now().UTC(),
+			Data: resyncData{
+				OriginalType: origType,
+				Truncated:    true,
+			},
+		}},
 	}
 	b, err := json.Marshal(env)
 	if err != nil {
-		return `{"type":"resync_object","truncated":true}`
+		return `{"origin":"unknown","events":[{"type":"resync_object","data":{"truncated":true}}]}`
 	}
 	return string(b)
+}
+
+func syntheticResyncEnvelope(origin, reason string) []byte {
+	type resyncData struct {
+		Reason    string `json:"reason"`
+		Truncated bool   `json:"truncated"`
+	}
+	type resyncEvent struct {
+		Type      string     `json:"type"`
+		Source    string     `json:"source"`
+		Timestamp time.Time  `json:"timestamp"`
+		Data      resyncData `json:"data"`
+	}
+	b, err := json.Marshal(struct {
+		Origin string        `json:"origin"`
+		Events []resyncEvent `json:"events"`
+	}{
+		Origin: origin,
+		Events: []resyncEvent{{
+			Type:      "resync_object",
+			Source:    origin,
+			Timestamp: time.Now().UTC(),
+			Data: resyncData{
+				Reason:    reason,
+				Truncated: true,
+			},
+		}},
+	})
+	if err != nil {
+		return []byte(`{"origin":"local_reconnect","events":[{"type":"resync_object","data":{"truncated":true}}]}`)
+	}
+	return b
 }
 
 // PublishEvent broadcasts a brok/SSE payload to peer Brokers via PostgreSQL NOTIFY.
@@ -90,11 +198,12 @@ func (s *Store) PublishEvent(ctx context.Context, payload []byte) error {
 // bounded non-blocking channel so PG socket reads never stall, and exits cleanly on cancel.
 func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte)) error {
 	backoff := initialListenBackoff
+	everListened := false
 	for {
 		if ctx.Err() != nil {
 			return nil //nolint:nilerr // clean unsubscribe on context cancellation
 		}
-		err := s.listenOnce(ctx, handler, &backoff)
+		err := s.listenOnce(ctx, handler, &backoff, &everListened)
 		if ctx.Err() != nil {
 			return nil //nolint:nilerr // clean unsubscribe on context cancellation
 		}
@@ -115,7 +224,7 @@ func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte
 	}
 }
 
-func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), backoff *time.Duration) error {
+func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), backoff *time.Duration, everListened *bool) error {
 	var (
 		rawConn *pgx.Conn
 		release func()
@@ -156,13 +265,16 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 	if _, err := rawConn.Exec(ctx, "LISTEN "+EventChannel); err != nil {
 		return err
 	}
+	isReconnect := *everListened
+	*everListened = true
 	*backoff = initialListenBackoff
 
 	// Decouple handler execution onto a bounded channel so slow local consumers
 	// never stall WaitForNotification and back up PostgreSQL's NOTIFY queue.
 	var (
-		dispatchCh chan []byte
-		doneCh     chan struct{}
+		dispatchCh    chan []byte
+		doneCh        chan struct{}
+		resyncPending atomic.Bool
 	)
 	if handler != nil {
 		dispatchCh = make(chan []byte, 256)
@@ -171,12 +283,25 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 			defer close(doneCh)
 			for payload := range dispatchCh {
 				handler(payload)
+				if resyncPending.Swap(false) {
+					handler(syntheticResyncEnvelope("local_reconnect", "dispatch_overflow"))
+				}
+			}
+			if ctx.Err() == nil && resyncPending.Swap(false) {
+				handler(syntheticResyncEnvelope("local_reconnect", "dispatch_overflow"))
 			}
 		}()
 		defer func() {
 			close(dispatchCh)
 			<-doneCh
 		}()
+		if isReconnect {
+			select {
+			case dispatchCh <- syntheticResyncEnvelope("local_reconnect", "listen_reconnect"):
+			default:
+				resyncPending.Store(true)
+			}
+		}
 	}
 
 	for {
@@ -195,6 +320,7 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 			case dispatchCh <- []byte(n.Payload):
 			default:
 				s.droppedDispatch.Add(1)
+				resyncPending.Store(true)
 			}
 		}
 	}

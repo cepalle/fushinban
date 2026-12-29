@@ -250,12 +250,12 @@ func (s *Store) queryPerfdataHourly(ctx context.Context, hostName, serviceDesc, 
 			SELECT bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit, 0 AS is_live
 			FROM perfdata_hourly
 			WHERE host_name = $1 AND service_desc = $2 AND metric = $3
-			  AND bucket >= date_trunc('hour', $4::timestamptz)
-			  AND bucket < date_trunc('hour', NOW())
+			  AND bucket >= date_trunc('hour', $4::timestamptz, 'UTC')
+			  AND bucket < date_trunc('hour', NOW(), 'UTC')
 			  AND bucket <= $5
 			UNION ALL
 			SELECT
-				date_trunc('hour', time) AS bucket,
+				date_trunc('hour', time, 'UTC') AS bucket,
 				host_name,
 				service_desc,
 				metric,
@@ -269,9 +269,9 @@ func (s *Store) queryPerfdataHourly(ctx context.Context, hostName, serviceDesc, 
 				1 AS is_live
 			FROM perfdata_points
 			WHERE host_name = $1 AND service_desc = $2 AND metric = $3
-			  AND time >= GREATEST(date_trunc('hour', $4::timestamptz), date_trunc('hour', NOW()))
+			  AND time >= GREATEST(date_trunc('hour', $4::timestamptz, 'UTC'), date_trunc('hour', NOW(), 'UTC'))
 			  AND time <= $5
-			GROUP BY date_trunc('hour', time), host_name, service_desc, metric
+			GROUP BY date_trunc('hour', time, 'UTC'), host_name, service_desc, metric
 		)
 		SELECT bucket, host_name, service_desc, metric, avg_val, uom, warn, crit, min_val, max_val, is_live
 		FROM hourly
@@ -325,11 +325,11 @@ func (s *Store) queryPerfdataHourly(ctx context.Context, hostName, serviceDesc, 
 			FROM perfdata_hourly
 			WHERE host_name = $1 AND service_desc = $2 AND metric = $3
 			  AND bucket >= $4
-			  AND bucket < date_trunc('hour', NOW())
+			  AND bucket < date_trunc('hour', NOW(), 'UTC')
 			  AND bucket <= $5
 			UNION ALL
 			SELECT
-				date_trunc('hour', time) AS bucket,
+				date_trunc('hour', time, 'UTC') AS bucket,
 				AVG(value) AS avg_val,
 				MIN(value) AS min_val,
 				MAX(value) AS max_val,
@@ -339,9 +339,9 @@ func (s *Store) queryPerfdataHourly(ctx context.Context, hostName, serviceDesc, 
 				MAX(crit) AS crit
 			FROM perfdata_points
 			WHERE host_name = $1 AND service_desc = $2 AND metric = $3
-			  AND time >= GREATEST($4, date_trunc('hour', NOW()))
+			  AND time >= GREATEST($4, date_trunc('hour', NOW(), 'UTC'))
 			  AND time <= $5
-			GROUP BY date_trunc('hour', time), host_name, service_desc, metric
+			GROUP BY date_trunc('hour', time, 'UTC'), host_name, service_desc, metric
 		)
 		SELECT
 			MIN(bucket) AS bucket_time,

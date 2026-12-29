@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +19,17 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
+
+func outboxClaimer(schedulerName string) string {
+	if s := strings.TrimSpace(schedulerName); s != "" {
+		return s
+	}
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		return fmt.Sprintf("pid:%d", os.Getpid())
+	}
+	return fmt.Sprintf("%s:%d", host, os.Getpid())
+}
 
 const canonicalSeedAdvisoryLockID int64 = 776877707783
 
@@ -173,12 +186,13 @@ func (s *Store) ListCanonicalConfigFiles(ctx context.Context) ([]store.Canonical
 }
 
 func (s *Store) GetCanonicalConfigFile(ctx context.Context, path string) (*store.CanonicalConfigFile, error) {
+	p := textenc.SanitizeUTF8(strings.TrimSpace(path))
 	var f store.CanonicalConfigFile
 	err := s.pool.QueryRow(ctx, `
 		SELECT path, content, sha256, version, updated_by, updated_at
 		FROM canonical_config_files
 		WHERE path = $1
-	`, path).Scan(&f.Path, &f.Content, &f.SHA256, &f.Version, &f.UpdatedBy, &f.UpdatedAt)
+	`, p).Scan(&f.Path, &f.Content, &f.SHA256, &f.Version, &f.UpdatedBy, &f.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
@@ -231,12 +245,23 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 			    updated_by = $4,
 			    updated_at = $5,
 			    leader_epoch = $7
-			WHERE path = $1 AND sha256 = $6
+			WHERE path = $1 AND sha256 = $6 AND (leader_epoch <= $7 OR leader_epoch = 0)
 			RETURNING path, content, sha256, version, updated_by, updated_at
 		`, pg(path), content, sum, pg(file.UpdatedBy), updatedAt, expectedSHA256, leaderEpoch).Scan(
 			&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
 		)
 		if errors.Is(err, pgx.ErrNoRows) {
+			var actualEpoch int64
+			qErr := tx.QueryRow(ctx,
+				"SELECT leader_epoch FROM canonical_config_files WHERE path = $1",
+				pg(path),
+			).Scan(&actualEpoch)
+			if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
+				return nil, qErr
+			}
+			if qErr == nil && actualEpoch > 0 && actualEpoch > leaderEpoch {
+				return nil, store.ErrStaleEpoch
+			}
 			return nil, store.ErrConflict
 		}
 	} else {
@@ -250,10 +275,14 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 				updated_by = EXCLUDED.updated_by,
 				updated_at = EXCLUDED.updated_at,
 				leader_epoch = EXCLUDED.leader_epoch
+			WHERE canonical_config_files.leader_epoch <= EXCLUDED.leader_epoch OR canonical_config_files.leader_epoch = 0
 			RETURNING path, content, sha256, version, updated_by, updated_at
 		`, pg(path), content, sum, pg(file.UpdatedBy), updatedAt, leaderEpoch).Scan(
 			&out.Path, &out.Content, &out.SHA256, &out.Version, &out.UpdatedBy, &out.UpdatedAt,
 		)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrStaleEpoch
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -269,6 +298,7 @@ func (s *Store) DeleteCanonicalConfigFile(ctx context.Context, path string) erro
 }
 
 func (s *Store) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expectedSHA256, leaseKey string, leaderEpoch int64) error {
+	p := textenc.SanitizeUTF8(strings.TrimSpace(path))
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -283,7 +313,7 @@ func (s *Store) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expec
 
 	if expectedSHA256 != "" {
 		var actualSHA string
-		err := tx.QueryRow(ctx, "SELECT sha256 FROM canonical_config_files WHERE path = $1 FOR UPDATE", path).Scan(&actualSHA)
+		err := tx.QueryRow(ctx, "SELECT sha256 FROM canonical_config_files WHERE path = $1 FOR UPDATE", p).Scan(&actualSHA)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return store.ErrNotFound
@@ -295,11 +325,24 @@ func (s *Store) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expec
 		}
 	}
 
-	tag, err := tx.Exec(ctx, "DELETE FROM canonical_config_files WHERE path = $1", path)
+	tag, err := tx.Exec(ctx,
+		"DELETE FROM canonical_config_files WHERE path = $1 AND (leader_epoch <= $2 OR leader_epoch = 0)",
+		p, leaderEpoch,
+	)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
+		if expectedSHA256 != "" {
+			return store.ErrStaleEpoch
+		}
+		var exists bool
+		if qErr := tx.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM canonical_config_files WHERE path = $1)", p).Scan(&exists); qErr != nil {
+			return qErr
+		}
+		if exists {
+			return store.ErrStaleEpoch
+		}
 		return store.ErrNotFound
 	}
 	return tx.Commit(ctx)
@@ -423,7 +466,7 @@ func (s *Store) EnqueueOutbox(ctx context.Context, entry store.OutboxEntry) erro
 func (s *Store) MarkOutboxDelivered(ctx context.Context, id string) error {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE notification_outbox
-		SET status = 'delivered', updated_at = NOW()
+		SET status = 'delivered', claimed_by = '', claimed_until = NULL, updated_at = NOW()
 		WHERE id = $1
 	`, id)
 	if err != nil {
@@ -446,8 +489,10 @@ func (s *Store) MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAtt
 		    last_error = $2,
 		    next_attempt_at = $3,
 		    status = CASE WHEN $4 OR attempts + 1 >= max_attempts THEN 'dead_letter' ELSE 'pending' END,
+		    claimed_by = '',
+		    claimed_until = NULL,
 		    updated_at = NOW()
-		WHERE id = $1
+		WHERE id = $1 AND status = 'pending'
 	`, id, pg(lastErr), nextAttempt, deadLetter)
 	if err != nil {
 		return err
@@ -477,31 +522,62 @@ func scanOutboxRows(rows pgx.Rows) ([]store.OutboxEntry, error) {
 		}
 		out = append(out, e)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].NextAttemptAt.Equal(out[j].NextAttemptAt) {
+			return out[i].NextAttemptAt.Before(out[j].NextAttemptAt)
+		}
+		return out[i].CreatedAt.Before(out[j].CreatedAt)
+	})
+	return out, nil
 }
 
 func (s *Store) LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]store.OutboxEntry, error) {
 	limit = clampHistoryLimit(limit)
+	claimer := outboxClaimer(schedulerName)
 	var (
 		rows pgx.Rows
 		err  error
 	)
 	if schedulerName != "" {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
-			FROM notification_outbox
-			WHERE status = 'pending' AND scheduler_name = $1 AND next_attempt_at <= NOW()
-			ORDER BY next_attempt_at ASC, created_at ASC
-			LIMIT $2
-		`, schedulerName, limit)
+			UPDATE notification_outbox
+			SET claimed_by = $1,
+			    claimed_until = NOW() + interval '60 seconds',
+			    updated_at = NOW()
+			WHERE id IN (
+				SELECT id
+				FROM notification_outbox
+				WHERE status = 'pending'
+				  AND scheduler_name = $2
+				  AND next_attempt_at <= NOW()
+				  AND (claimed_until IS NULL OR claimed_until <= NOW())
+				ORDER BY next_attempt_at ASC, created_at ASC
+				LIMIT $3
+				FOR UPDATE SKIP LOCKED
+			)
+			RETURNING id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
+		`, claimer, schedulerName, limit)
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
-			FROM notification_outbox
-			WHERE status = 'pending' AND next_attempt_at <= NOW()
-			ORDER BY next_attempt_at ASC, created_at ASC
-			LIMIT $1
-		`, limit)
+			UPDATE notification_outbox
+			SET claimed_by = $1,
+			    claimed_until = NOW() + interval '60 seconds',
+			    updated_at = NOW()
+			WHERE id IN (
+				SELECT id
+				FROM notification_outbox
+				WHERE status = 'pending'
+				  AND next_attempt_at <= NOW()
+				  AND (claimed_until IS NULL OR claimed_until <= NOW())
+				ORDER BY next_attempt_at ASC, created_at ASC
+				LIMIT $2
+				FOR UPDATE SKIP LOCKED
+			)
+			RETURNING id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
+		`, claimer, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -510,22 +586,33 @@ func (s *Store) LoadPendingOutbox(ctx context.Context, schedulerName string, lim
 	return scanOutboxRows(rows)
 }
 
-// LoadPendingOutboxForHosts returns pending due outbox entries whose target host_name
-// belongs to hostNames, allowing spare Schedulers to recover orphaned alerts after failover.
+// LoadPendingOutboxForHosts atomically claims and returns pending due outbox entries
+// whose target host_name belongs to hostNames, allowing spare Schedulers to recover
+// orphaned alerts after failover without double-delivery.
 func (s *Store) LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]store.OutboxEntry, error) {
 	if len(hostNames) == 0 {
 		return nil, nil
 	}
 	limit = clampHistoryLimit(limit)
+	claimer := outboxClaimer("")
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
-		FROM notification_outbox
-		WHERE status = 'pending'
-		  AND next_attempt_at <= NOW()
-		  AND (request_json->>'host_name') = ANY($1)
-		ORDER BY next_attempt_at ASC, created_at ASC
-		LIMIT $2
-	`, hostNames, limit)
+		UPDATE notification_outbox
+		SET claimed_by = $1,
+		    claimed_until = NOW() + interval '60 seconds',
+		    updated_at = NOW()
+		WHERE id IN (
+			SELECT id
+			FROM notification_outbox
+			WHERE status = 'pending'
+			  AND next_attempt_at <= NOW()
+			  AND (claimed_until IS NULL OR claimed_until <= NOW())
+			  AND (request_json->>'host_name') = ANY($2)
+			ORDER BY next_attempt_at ASC, created_at ASC
+			LIMIT $3
+			FOR UPDATE SKIP LOCKED
+		)
+		RETURNING id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
+	`, claimer, hostNames, limit)
 	if err != nil {
 		return nil, err
 	}

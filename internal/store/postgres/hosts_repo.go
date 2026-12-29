@@ -18,6 +18,11 @@ import (
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
+// hostHotUpsertSQL writes only hot runtime columns on host_states for PostgreSQL HOT updates.
+// scheduler_epoch is cluster-wide monotonic (bumped by Arbiter on cross-scheduler reassignment,
+// failover, and BootID restarts), so a higher epoch takes ownership cleanly while direct epoch=0
+// writes are accepted only while the existing row also has scheduler_epoch=0 (preventing unfenced
+// regression of epoch-fenced rows).
 const hostHotUpsertSQL = `
 INSERT INTO host_states (
 	name, realm,
@@ -296,7 +301,7 @@ func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
 	if f.Query != "" {
 		needsMeta = true
 		p := arg(escapeLikePattern(f.Query))
-		conds = append(conds, fmt.Sprintf(`(hs.name ILIKE %s ESCAPE '\' OR hm.alias ILIKE %s ESCAPE '\' OR hm.address ILIKE %s ESCAPE '\' OR hs.output ILIKE %s ESCAPE '\')`, p, p, p, p))
+		conds = append(conds, fmt.Sprintf(`(hm.name ILIKE %s ESCAPE '\' OR hm.alias ILIKE %s ESCAPE '\' OR hm.address ILIKE %s ESCAPE '\' OR hs.output ILIKE %s ESCAPE '\')`, p, p, p, p))
 	}
 	if len(conds) == 0 {
 		return "", args, needsMeta
@@ -313,12 +318,27 @@ func normalizeHostSort(sortBy string) string {
 	}
 }
 
+const hostSeverityExpr = "CASE hs.state WHEN 1 THEN 3 WHEN 2 THEN 2 WHEN 0 THEN 1 ELSE 0 END"
+
+func hostStateSeverity(st domain.HostState) int {
+	switch st {
+	case domain.HostDown:
+		return 3
+	case domain.HostUnreachable:
+		return 2
+	case domain.HostUp:
+		return 1
+	default:
+		return 0
+	}
+}
+
 func hostOrderSQL(sortBy string) string {
 	switch normalizeHostSort(sortBy) {
 	case "impact":
 		return " ORDER BY hs.effective_business_impact DESC, hs.state DESC, hs.name ASC"
 	case "state":
-		return " ORDER BY hs.state DESC, hs.effective_business_impact DESC, hs.name ASC"
+		return " ORDER BY " + hostSeverityExpr + " DESC, hs.effective_business_impact DESC, hs.name ASC"
 	default:
 		return " ORDER BY hs.name ASC"
 	}
@@ -497,17 +517,17 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 			nIdx := len(args) + 3
 			args = append(args, cur.Impact, cur.State, cur.Name)
 			curCond = fmt.Sprintf(
-				"(hs.effective_business_impact < $%d OR (hs.effective_business_impact = $%d AND hs.state < $%d) OR (hs.effective_business_impact = $%d AND hs.state = $%d AND hs.name > $%d))",
-				biIdx, biIdx, stIdx, biIdx, stIdx, nIdx,
+				"(hs.effective_business_impact <= $%d AND (hs.effective_business_impact < $%d OR (hs.effective_business_impact = $%d AND hs.state < $%d) OR (hs.effective_business_impact = $%d AND hs.state = $%d AND hs.name > $%d)))",
+				biIdx, biIdx, biIdx, stIdx, biIdx, stIdx, nIdx,
 			)
 		case "state":
-			stIdx := len(args) + 1
+			sevIdx := len(args) + 1
 			biIdx := len(args) + 2
 			nIdx := len(args) + 3
-			args = append(args, cur.State, cur.Impact, cur.Name)
+			args = append(args, hostStateSeverity(domain.HostState(cur.State)), cur.Impact, cur.Name)
 			curCond = fmt.Sprintf(
-				"(hs.state < $%d OR (hs.state = $%d AND hs.effective_business_impact < $%d) OR (hs.state = $%d AND hs.effective_business_impact = $%d AND hs.name > $%d))",
-				stIdx, stIdx, biIdx, stIdx, biIdx, nIdx,
+				"(("+hostSeverityExpr+") <= $%d AND (("+hostSeverityExpr+") < $%d OR (("+hostSeverityExpr+") = $%d AND hs.effective_business_impact < $%d) OR (("+hostSeverityExpr+") = $%d AND hs.effective_business_impact = $%d AND hs.name > $%d)))",
+				sevIdx, sevIdx, sevIdx, biIdx, sevIdx, biIdx, nIdx,
 			)
 		default:
 			nIdx := len(args) + 1
@@ -738,12 +758,12 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, root string, max
 			}
 			rows.Close()
 
-			// Follow static parent->child links when expanding a host subgraph.
+			// Follow static parent->child links via GIN jsonb_ops index on host_metadata(parents).
 			if len(loadedNames) > 0 && len(hosts)+len(svcs) < maxNodes {
 				childRows, err := tx.Query(ctx, `
-					SELECT DISTINCT hm.name
-					FROM host_metadata hm, jsonb_array_elements_text(hm.parents) AS p(parent_name)
-					WHERE p.parent_name = ANY($1)
+					SELECT hm.name
+					FROM host_metadata hm
+					WHERE hm.parents ?| $1::text[]
 					ORDER BY hm.name ASC
 					LIMIT $2
 				`, loadedNames, maxNodes-(len(hosts)+len(svcs)))

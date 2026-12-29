@@ -183,6 +183,7 @@ async function apiRequestWithResponse<T>(
     !path.includes('/auth/login') &&
     !path.includes('/auth/logout') &&
     !path.includes('/auth/oidc/config') &&
+    !path.includes('/auth/session') &&
     !path.includes('/auth/me')
   ) {
     clearSession();
@@ -215,6 +216,9 @@ async function apiRequestWithResponse<T>(
       // ignore non-JSON error body
     }
     throw new ApiError(resp.status, detail, errors, problem);
+  }
+  if (resp.status === 204) {
+    return { data: undefined as T, response: resp };
   }
   return { data: (await resp.json()) as T, response: resp };
 }
@@ -360,7 +364,7 @@ export const api = {
     next_cursor?: string;
     total?: number;
   }> => {
-    const qs = new URLSearchParams({ type, limit: String(limit) });
+    const qs = new URLSearchParams({ type, limit: String(limit), envelope: 'true' });
     if (params.cursor) {
       qs.set('cursor', params.cursor);
     } else if (params.offset && params.offset > 0) {

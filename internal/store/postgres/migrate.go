@@ -56,17 +56,33 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 		}
 	}()
 
-	if _, err := conn.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS schema_migrations (
-			version    TEXT PRIMARY KEY,
-			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-			checksum   TEXT        NOT NULL DEFAULT '',
-			dirty      BOOLEAN     NOT NULL DEFAULT FALSE
-		);
-		ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT NOT NULL DEFAULT '';
-		ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS dirty BOOLEAN NOT NULL DEFAULT FALSE;
-	`); err != nil {
-		return fmt.Errorf("prepare schema_migrations: %w", err)
+	if _, err := conn.Exec(ctx, "SET lock_timeout = '"+migrationLockTimeout+"'"); err != nil {
+		return fmt.Errorf("set lock_timeout for schema_migrations: %w", err)
+	}
+	prepErr := func() error {
+		defer func() {
+			resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if _, err := conn.Exec(resetCtx, "RESET lock_timeout"); err != nil {
+				_ = conn.Conn().Close(resetCtx)
+			}
+		}()
+		if _, err := conn.Exec(ctx, `
+			CREATE TABLE IF NOT EXISTS schema_migrations (
+				version    TEXT PRIMARY KEY,
+				applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+				checksum   TEXT        NOT NULL DEFAULT '',
+				dirty      BOOLEAN     NOT NULL DEFAULT FALSE
+			);
+			ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT NOT NULL DEFAULT '';
+			ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS dirty BOOLEAN NOT NULL DEFAULT FALSE;
+		`); err != nil {
+			return fmt.Errorf("prepare schema_migrations: %w", err)
+		}
+		return nil
+	}()
+	if prepErr != nil {
+		return prepErr
 	}
 
 	entries, err := fs.ReadDir(fsys, dir)
@@ -75,11 +91,29 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
+	var migrationVersions []string
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
 			continue
 		}
-		version := entry.Name()
+		migrationVersions = append(migrationVersions, entry.Name())
+	}
+	if len(migrationVersions) > 0 {
+		latestEmbedded := migrationVersions[len(migrationVersions)-1]
+		var newerVersion string
+		err := conn.QueryRow(ctx,
+			"SELECT version FROM schema_migrations WHERE version > $1 ORDER BY version DESC LIMIT 1",
+			latestEmbedded,
+		).Scan(&newerVersion)
+		if err == nil {
+			return fmt.Errorf("database schema version %s is newer than latest embedded migration %s; upgrade binary before starting", newerVersion, latestEmbedded)
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("check newer schema_migrations versions: %w", err)
+		}
+	}
+
+	for _, version := range migrationVersions {
 		sqlBytes, err := fs.ReadFile(fsys, dir+"/"+version)
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", version, err)
@@ -100,7 +134,14 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 					return fmt.Errorf("backfill checksum for migration %s: %w", version, upErr)
 				}
 			} else if storedChecksum != checksum {
-				return fmt.Errorf("migration %s checksum mismatch: applied=%s embedded=%s", version, storedChecksum, checksum)
+				lfText := strings.ReplaceAll(string(sqlBytes), "\r\n", "\n")
+				lfSum := sha256.Sum256([]byte(lfText))
+				lfChecksum := hex.EncodeToString(lfSum[:])
+				crlfSum := sha256.Sum256([]byte(strings.ReplaceAll(lfText, "\n", "\r\n")))
+				crlfChecksum := hex.EncodeToString(crlfSum[:])
+				if storedChecksum != lfChecksum && storedChecksum != crlfChecksum {
+					return fmt.Errorf("migration %s checksum mismatch: applied=%s embedded=%s", version, storedChecksum, checksum)
+				}
 			}
 			continue
 		}

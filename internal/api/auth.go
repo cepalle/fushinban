@@ -44,6 +44,8 @@ const (
 
 	// SessionCookieName is the HttpOnly session cookie carrying the signed JWT.
 	SessionCookieName = "shinken_session"
+	// HostSessionCookieName is the __Host- prefixed HttpOnly cookie used on HTTPS/Secure origins.
+	HostSessionCookieName = "__Host-shinken_session"
 
 	deprecatedWeakDevSecret = "shinken-go-dev-secret-change-in-production" // #nosec G101 -- blocklist constant rejecting legacy insecure dev secret
 	minProdSecretBytes      = 32
@@ -53,6 +55,8 @@ const (
 	sseTicketTTL            = 30 * time.Second
 	maxSSETickets           = 8192
 )
+
+var errTokenRevoked = errors.New("token revoked")
 
 type authSource int
 
@@ -117,8 +121,10 @@ func ValidateSecret(secret string, devMode bool) error {
 
 // AuthManager handles bcrypt passwords, JWT issuance/verification, and RBAC.
 type AuthManager struct {
-	secret []byte
-	ttl    time.Duration
+	secret         []byte
+	mu             sync.RWMutex
+	previousSecret []byte
+	ttl            time.Duration
 }
 
 func NewAuthManager(secret string, ttl time.Duration) *AuthManager {
@@ -136,6 +142,19 @@ func NewAuthManager(secret string, ttl time.Duration) *AuthManager {
 		ttl = 24 * time.Hour
 	}
 	return &AuthManager{secret: secretBytes, ttl: ttl}
+}
+
+// SetPreviousSecret configures an optional prior JWT signing secret accepted
+// during verification for zero-downtime key rotation. New tokens are always
+// signed with the primary secret.
+func (a *AuthManager) SetPreviousSecret(secret string) {
+	a.mu.Lock()
+	if secret == "" {
+		a.previousSecret = nil
+	} else {
+		a.previousSecret = []byte(secret)
+	}
+	a.mu.Unlock()
 }
 
 func (a *AuthManager) SeedDefaultAdmin(ctx context.Context, st store.AuthStore, username, password string) error {
@@ -176,7 +195,11 @@ func (a *AuthManager) SeedDefaultAdmin(ctx context.Context, st store.AuthStore, 
 }
 
 func (a *AuthManager) IssueToken(u *store.User) (string, time.Time, error) {
-	return a.IssueTokenWithVersion(u, 0)
+	ver := u.TokenVersion
+	if ver == 0 {
+		ver = 1
+	}
+	return a.IssueTokenWithVersion(u, ver)
 }
 
 func (a *AuthManager) IssueTokenWithVersion(u *store.User, tokenVersion int64) (string, time.Time, error) {
@@ -226,7 +249,16 @@ func (a *AuthManager) VerifyToken(token string) (*Claims, error) {
 
 	signing := parts[0] + "." + parts[1]
 	expected := a.sign(signing)
-	if !hmac.Equal([]byte(parts[2]), []byte(expected)) {
+	sigOK := hmac.Equal([]byte(parts[2]), []byte(expected))
+	if !sigOK {
+		a.mu.RLock()
+		prev := a.previousSecret
+		a.mu.RUnlock()
+		if len(prev) > 0 {
+			sigOK = hmac.Equal([]byte(parts[2]), []byte(signWithSecret(prev, signing)))
+		}
+	}
+	if !sigOK {
 		return nil, fmt.Errorf("invalid token signature")
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -251,19 +283,27 @@ func (a *AuthManager) VerifyToken(token string) (*Claims, error) {
 }
 
 func (a *AuthManager) sign(input string) string {
-	mac := hmac.New(sha256.New, a.secret)
+	return signWithSecret(a.secret, input)
+}
+
+func signWithSecret(secret []byte, input string) string {
+	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(input))
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func setSessionCookie(w http.ResponseWriter, token string, exp time.Time, allowInsecure bool) {
+func setSessionCookieForRequest(w http.ResponseWriter, token string, exp time.Time, allowInsecure, isHTTPS bool) {
 	maxAge := int(time.Until(exp).Seconds())
 	if maxAge < 0 {
 		maxAge = 0
 	}
+	name := SessionCookieName
+	if !allowInsecure && isHTTPS {
+		name = HostSessionCookieName
+	}
 	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies/dev-mode
 	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookieName,
+		Name:     name,
 		Value:    token,
 		Path:     "/",
 		Expires:  exp.UTC(),
@@ -274,7 +314,19 @@ func setSessionCookie(w http.ResponseWriter, token string, exp time.Time, allowI
 	})
 }
 
-func clearSessionCookie(w http.ResponseWriter, allowInsecure bool) {
+func clearSessionCookieForRequest(w http.ResponseWriter, allowInsecure, isHTTPS bool) {
+	if !allowInsecure && isHTTPS {
+		http.SetCookie(w, &http.Cookie{
+			Name:     HostSessionCookieName,
+			Value:    "",
+			Path:     "/",
+			Expires:  time.Unix(0, 0).UTC(),
+			MaxAge:   -1,
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
 	// #nosec G124 -- Secure defaults to true and is disabled only via explicit AllowInsecureCookies/dev-mode
 	http.SetCookie(w, &http.Cookie{
 		Name:     SessionCookieName,
@@ -289,7 +341,7 @@ func clearSessionCookie(w http.ResponseWriter, allowInsecure bool) {
 }
 
 // extractAuthToken reads JWT strictly from Authorization: Bearer header or the
-// HttpOnly shinken_session cookie (NEVER from ?token= query parameters).
+// HttpOnly __Host-shinken_session / shinken_session cookie (NEVER from ?token= query parameters).
 func extractAuthToken(r *http.Request) (string, authSource) {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
@@ -297,9 +349,11 @@ func extractAuthToken(r *http.Request) (string, authSource) {
 			return tok, authSourceBearer
 		}
 	}
-	if c, err := r.Cookie(SessionCookieName); err == nil {
-		if tok := strings.TrimSpace(c.Value); tok != "" {
-			return tok, authSourceCookie
+	for _, name := range []string{HostSessionCookieName, SessionCookieName} {
+		if c, err := r.Cookie(name); err == nil {
+			if tok := strings.TrimSpace(c.Value); tok != "" {
+				return tok, authSourceCookie
+			}
 		}
 	}
 	return "", authSourceNone
@@ -312,15 +366,42 @@ func isSafeHTTPMethod(method string) bool {
 func (s *Server) effectiveRequestHost(r *http.Request) string {
 	if len(s.trustedProxies) > 0 {
 		if addr, ok := parseAddrCandidate(r.RemoteAddr); ok && ipInPrefixes(addr, s.trustedProxies) {
-			if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
-				first := strings.TrimSpace(strings.Split(xfh, ",")[0])
-				if isValidHostCandidate(first) {
-					return strings.ToLower(first)
-				}
+			if last := lastCommaToken(r.Header.Values("X-Forwarded-Host")); isValidHostCandidate(last) {
+				return strings.ToLower(last)
 			}
 		}
 	}
 	return strings.ToLower(strings.TrimSpace(r.Host))
+}
+
+func (s *Server) effectiveRequestScheme(r *http.Request) string {
+	if s.isHTTPSRequest(r) {
+		return "https"
+	}
+	if len(s.trustedProxies) > 0 {
+		if addr, ok := parseAddrCandidate(r.RemoteAddr); ok && ipInPrefixes(addr, s.trustedProxies) {
+			if last := strings.ToLower(lastCommaToken(r.Header.Values("X-Forwarded-Proto"))); last == "https" || last == "http" {
+				return last
+			}
+		}
+	}
+	if r.URL != nil && r.URL.Scheme != "" {
+		if sc := strings.ToLower(strings.TrimSpace(r.URL.Scheme)); sc == "https" || sc == "http" {
+			return sc
+		}
+	}
+	return "http"
+}
+
+func normalizeOriginHost(scheme, host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "https":
+		h = strings.TrimSuffix(h, ":443")
+	case "http":
+		h = strings.TrimSuffix(h, ":80")
+	}
+	return h
 }
 
 func isValidHostCandidate(host string) bool {
@@ -340,19 +421,29 @@ func (s *Server) verifyCookieCSRF(r *http.Request) error {
 	if isSafeHTTPMethod(r.Method) {
 		return nil
 	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	// Evaluate explicit CORS origin allowlist BEFORE rejecting Sec-Fetch-Site so
+	// trusted cross-origin frontends with cookie auth continue to work.
+	if origin != "" {
+		if u, err := url.Parse(origin); err == nil && u.Scheme != "" && u.Host != "" && s.isExplicitCORSOrigin(origin) {
+			return nil
+		}
+	}
+
 	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if sfs != "" && sfs != "same-origin" && sfs != "none" {
 		return fmt.Errorf("CSRF check failed: cross-site request rejected")
 	}
 
-	reqHost := s.effectiveRequestHost(r)
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	reqScheme := s.effectiveRequestScheme(r)
+	reqHost := normalizeOriginHost(reqScheme, s.effectiveRequestHost(r))
 	if origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || u.Host == "" {
+		if err != nil || u.Scheme == "" || u.Host == "" {
 			return fmt.Errorf("CSRF check failed: invalid Origin header")
 		}
-		if strings.ToLower(u.Host) != reqHost && !s.isExplicitCORSOrigin(origin) {
+		originScheme := strings.ToLower(u.Scheme)
+		if originScheme != reqScheme || normalizeOriginHost(originScheme, u.Host) != reqHost {
 			return fmt.Errorf("CSRF check failed: origin mismatch")
 		}
 		return nil
@@ -360,7 +451,11 @@ func (s *Server) verifyCookieCSRF(r *http.Request) error {
 
 	if ref := strings.TrimSpace(r.Header.Get("Referer")); ref != "" {
 		u, err := url.Parse(ref)
-		if err != nil || u.Host == "" || strings.ToLower(u.Host) != reqHost {
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return fmt.Errorf("CSRF check failed: referer mismatch")
+		}
+		refScheme := strings.ToLower(u.Scheme)
+		if refScheme != reqScheme || normalizeOriginHost(refScheme, u.Host) != reqHost {
 			return fmt.Errorf("CSRF check failed: referer mismatch")
 		}
 		return nil
@@ -383,14 +478,23 @@ func (s *Server) verifyTokenVersion(ctx context.Context, claims *Claims) error {
 	ver, err := tvr.GetUserTokenVersion(ctx, claims.Sub)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			return errors.New("token revoked")
+			return errTokenRevoked
 		}
 		return fmt.Errorf("verify token version: %w", err)
 	}
 	if ver != claims.TokenVersion {
-		return errors.New("token revoked")
+		return errTokenRevoked
 	}
 	return nil
+}
+
+func (s *Server) writeVerifyTokenVersionError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errTokenRevoked) {
+		writeProblemReq(w, r, http.StatusUnauthorized, "token_revoked", "token revoked")
+		return
+	}
+	s.logger.Error("token version verification backend failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+	writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "authentication backend temporarily unavailable")
 }
 
 func (s *Server) issueSessionToken(ctx context.Context, u *store.User) (string, time.Time, error) {
@@ -426,7 +530,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if err := s.verifyTokenVersion(r.Context(), claims); err != nil {
-			writeProblemReq(w, r, http.StatusUnauthorized, "token_revoked", "token revoked")
+			s.writeVerifyTokenVersionError(w, r, err)
 			return
 		}
 		ctx := context.WithValue(r.Context(), claimsKey, claims)
@@ -435,7 +539,7 @@ func (s *Server) requireAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 // requireStreamAuth authenticates SSE connections via Authorization header,
-// HttpOnly shinken_session cookie, OR a short-lived single-use ?ticket= issued
+// HttpOnly __Host-shinken_session / shinken_session cookie, OR a short-lived single-use ?ticket= issued
 // by POST /api/v1/stream/ticket (never raw 24h JWTs in URLs).
 func (s *Server) requireStreamAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -446,7 +550,7 @@ func (s *Server) requireStreamAuth(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			if err := s.verifyTokenVersion(r.Context(), claims); err != nil {
-				writeProblemReq(w, r, http.StatusUnauthorized, "token_revoked", "token revoked")
+				s.writeVerifyTokenVersionError(w, r, err)
 				return
 			}
 			ctx := context.WithValue(r.Context(), claimsKey, claims)
@@ -469,7 +573,7 @@ func (s *Server) requireStreamAuth(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if err := s.verifyTokenVersion(r.Context(), claims); err != nil {
-			writeProblemReq(w, r, http.StatusUnauthorized, "token_revoked", "token revoked")
+			s.writeVerifyTokenVersionError(w, r, err)
 			return
 		}
 		ctx := context.WithValue(r.Context(), claimsKey, claims)
@@ -498,16 +602,22 @@ func currentClaims(r *http.Request) *Claims {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.authStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "auth store is not initialized")
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 	username := strings.TrimSpace(req.Username)
-	if blocked, retryAfter := s.loginBackoff.Check(username); blocked {
+	clientIP := ClientIPWithTrustedProxies(r, s.trustedProxies)
+	if blocked, retryAfter := s.loginBackoff.Check(username, clientIP); blocked {
 		retrySecs := int(math.Ceil(retryAfter.Seconds()))
 		if retrySecs < 1 {
 			retrySecs = 1
@@ -518,7 +628,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(req.Password) > maxPasswordBytes {
-		s.loginBackoff.RecordFailure(username)
+		s.loginBackoff.RecordFailure(username, clientIP)
 		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
 		return
 	}
@@ -527,7 +637,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(req.Password)) //nolint:errcheck // intentional constant-time dummy compare to hide user existence
-			s.loginBackoff.RecordFailure(username)
+			s.loginBackoff.RecordFailure(username, clientIP)
 			writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
 			return
 		}
@@ -536,23 +646,23 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	if !strings.HasPrefix(u.PasswordHash, "$2") {
 		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(req.Password)) //nolint:errcheck // intentional constant-time dummy compare for non-bcrypt accounts
-		s.loginBackoff.RecordFailure(username)
+		s.loginBackoff.RecordFailure(username, clientIP)
 		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
-		s.loginBackoff.RecordFailure(username)
+		s.loginBackoff.RecordFailure(username, clientIP)
 		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
 		return
 	}
-	s.loginBackoff.RecordSuccess(username)
+	s.loginBackoff.RecordSuccess(username, clientIP)
 
 	tok, exp, err := s.issueSessionToken(r.Context(), u)
 	if err != nil {
 		s.writeInternalError(w, r, "failed to issue session token", err)
 		return
 	}
-	setSessionCookie(w, tok, exp, s.allowInsecureCookies)
+	setSessionCookieForRequest(w, tok, exp, s.allowInsecureCookies, s.isHTTPSRequest(r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token":      tok,
 		"expires_at": exp,
@@ -566,6 +676,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	tok, src := extractAuthToken(r)
 	if src == authSourceCookie {
 		if err := s.verifyCookieCSRF(r); err != nil {
@@ -575,7 +686,7 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if tok != "" {
 		if claims, err := s.auth.VerifyToken(tok); err == nil {
-			if err := s.verifyTokenVersion(r.Context(), claims); err == nil {
+			if tvErr := s.verifyTokenVersion(r.Context(), claims); tvErr == nil {
 				if bumper, ok := s.authStore.(TokenVersionBumper); ok {
 					if bumpErr := bumper.BumpUserTokenVersion(r.Context(), claims.Sub); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
 						s.logger.Warn("logout token version bump failed",
@@ -586,14 +697,21 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				s.audit(r.Context(), claims.Username, "LOGOUT", claims.Username, mustJSON(map[string]any{"user_id": claims.Sub}))
+			} else if !errors.Is(tvErr, errTokenRevoked) {
+				s.logger.Warn("logout token version check failed",
+					"request_id", RequestIDFromContext(r.Context()),
+					"user_id", claims.Sub,
+					"err", tvErr,
+				)
 			}
 		}
 	}
-	clearSessionCookie(w, s.allowInsecureCookies)
+	clearSessionCookieForRequest(w, s.allowInsecureCookies, s.isHTTPSRequest(r))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleCreateStreamTicket(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	claims := currentClaims(r)
 	if claims == nil {
 		writeProblemReq(w, r, http.StatusUnauthorized, "unauthorized", "missing authentication")
@@ -625,6 +743,9 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.verifyTokenVersion(r.Context(), claims); err != nil {
+		if !errors.Is(err, errTokenRevoked) {
+			s.logger.Warn("auth session token version check failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "user": nil})
 		return
 	}
@@ -640,6 +761,7 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	claims := currentClaims(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":           claims.Sub,
@@ -650,6 +772,10 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	if s.authStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "auth store is not initialized")
+		return
+	}
 	users, err := s.authStore.ListUsers(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "list users failed", err)
@@ -684,6 +810,10 @@ func validatePasswordLength(password string) error {
 }
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	if s.authStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "auth store is not initialized")
+		return
+	}
 	var req struct {
 		Username    string `json:"username"`
 		Password    string `json:"password"`
@@ -691,7 +821,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		DisplayName string `json:"display_name"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
@@ -733,6 +863,10 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	if s.authStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "auth store is not initialized")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid user id")
@@ -744,41 +878,22 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Password    *string `json:"password"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 
-	target, err := s.authStore.GetUserByID(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
-			return
-		}
-		s.writeInternalError(w, r, "get user by id failed", err)
-		return
-	}
-
-	newRole := target.Role
+	var requestedRole string
 	if req.Role != nil && strings.TrimSpace(*req.Role) != "" {
 		normalized := strings.ToLower(strings.TrimSpace(*req.Role))
 		if !isValidRole(normalized) {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_role", "role must be admin, operator, or viewer")
 			return
 		}
-		newRole = normalized
-	}
-
-	newDisplayName := target.DisplayName
-	if req.DisplayName != nil {
-		newDisplayName = *req.DisplayName
+		requestedRole = normalized
 	}
 
 	var passwordHash string
 	if req.Password != nil && *req.Password != "" {
-		if strings.EqualFold(target.AuthSource, "oidc") || target.PasswordHash == oidcPasswordPlaceholder {
-			writeProblemReq(w, r, http.StatusConflict, "oidc_user_password_forbidden", "cannot set a local password on an OIDC-managed user")
-			return
-		}
 		if err := validatePasswordLength(*req.Password); err != nil {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", err.Error())
 			return
@@ -791,19 +906,50 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		passwordHash = string(hash)
 	}
 
+	// Serialize role/admin checks with user mutations to prevent concurrent last-admin removal TOCTOU.
+	s.adminOpMu.Lock()
+	target, err := s.authStore.GetUserByID(r.Context(), id)
+	if err != nil {
+		s.adminOpMu.Unlock()
+		if errors.Is(err, store.ErrNotFound) {
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
+			return
+		}
+		s.writeInternalError(w, r, "get user by id failed", err)
+		return
+	}
+
+	if passwordHash != "" && (strings.EqualFold(target.AuthSource, "oidc") || target.PasswordHash == oidcPasswordPlaceholder) {
+		s.adminOpMu.Unlock()
+		writeProblemReq(w, r, http.StatusConflict, "oidc_user_password_forbidden", "cannot set a local password on an OIDC-managed user")
+		return
+	}
+
+	newRole := target.Role
+	if requestedRole != "" {
+		newRole = requestedRole
+	}
+	newDisplayName := target.DisplayName
+	if req.DisplayName != nil {
+		newDisplayName = *req.DisplayName
+	}
+
 	if target.Role == "admin" && newRole != "admin" {
 		admins, err := s.countAdmins(r.Context())
 		if err != nil {
+			s.adminOpMu.Unlock()
 			s.writeInternalError(w, r, "count admins failed", err)
 			return
 		}
 		if admins <= 1 {
+			s.adminOpMu.Unlock()
 			writeProblemReq(w, r, http.StatusBadRequest, "last_admin_protected", "cannot demote the last admin user")
 			return
 		}
 	}
 
 	updated, err := s.authStore.UpdateUser(r.Context(), id, newRole, newDisplayName, passwordHash)
+	s.adminOpMu.Unlock()
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
@@ -823,6 +969,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	if s.authStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "auth store is not initialized")
+		return
+	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid user id")
@@ -834,8 +984,11 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Serialize role/admin checks with deletion to prevent concurrent last-admin removal TOCTOU.
+	s.adminOpMu.Lock()
 	target, err := s.authStore.GetUserByID(r.Context(), id)
 	if err != nil {
+		s.adminOpMu.Unlock()
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
 			return
@@ -846,16 +999,20 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 	if target.Role == "admin" {
 		admins, err := s.countAdmins(r.Context())
 		if err != nil {
+			s.adminOpMu.Unlock()
 			s.writeInternalError(w, r, "count admins failed", err)
 			return
 		}
 		if admins <= 1 {
+			s.adminOpMu.Unlock()
 			writeProblemReq(w, r, http.StatusBadRequest, "last_admin_protected", "cannot delete the last admin user")
 			return
 		}
 	}
 
-	if err := s.authStore.DeleteUser(r.Context(), id); err != nil {
+	err = s.authStore.DeleteUser(r.Context(), id)
+	s.adminOpMu.Unlock()
+	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
 			return
@@ -951,12 +1108,17 @@ func (t *sseTicketStore) Issue(ctx context.Context, c *Claims) (string, time.Tim
 		if err != nil {
 			return "", time.Time{}, err
 		}
+		var sessionExp time.Time
+		if c.Exp > 0 {
+			sessionExp = time.Unix(c.Exp, 0).UTC()
+		}
 		if err := t.secStore.SaveSSETicket(ctx, hashSSETicket(tok), store.SSETicket{
 			UserID:       c.Sub,
 			Username:     c.Username,
 			Role:         c.Role,
 			TokenVersion: c.TokenVersion,
 			ExpiresAt:    exp,
+			SessionExp:   sessionExp,
 		}); err != nil {
 			return "", time.Time{}, err
 		}
@@ -995,13 +1157,16 @@ func (t *sseTicketStore) Consume(ctx context.Context, tok string) (*Claims, bool
 		if err != nil || !ok || !entry.ExpiresAt.After(now) {
 			return nil, false
 		}
-		// Keep Exp=0 so the 30s ticket TTL does not close a live stream;
-		// token revocation is enforced on connect and every SSE heartbeat.
+		var sessionExpUnix int64
+		if !entry.SessionExp.IsZero() {
+			sessionExpUnix = entry.SessionExp.Unix()
+		}
 		return &Claims{
 			Sub:          entry.UserID,
 			Username:     entry.Username,
 			Role:         entry.Role,
 			TokenVersion: entry.TokenVersion,
+			Exp:          sessionExpUnix,
 		}, true
 	}
 

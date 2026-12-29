@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -54,9 +53,11 @@ func isNotFoundErr(err error) bool {
 	if errors.Is(err, store.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 		return true
 	}
+	if code := rpc.HTTPStatusCode(err); code != 0 {
+		return code == http.StatusNotFound
+	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "http 404") ||
-		strings.Contains(msg, "not found") ||
+	return strings.Contains(msg, "not found") ||
 		strings.Contains(msg, "no such file")
 }
 
@@ -67,25 +68,34 @@ func extractErrorDetail(err error, fallback string) string {
 	if err == nil {
 		return "configuration rejected"
 	}
-	raw := err.Error()
-	if idx := strings.Index(raw, ": {"); idx >= 0 {
-		var body struct {
-			Message string `json:"message"`
-			Error   string `json:"error"`
-			Detail  string `json:"detail"`
-		}
-		if json.Unmarshal([]byte(raw[idx+2:]), &body) == nil {
-			switch {
-			case strings.TrimSpace(body.Message) != "":
-				return strings.TrimSpace(body.Message)
-			case strings.TrimSpace(body.Error) != "":
-				return strings.TrimSpace(body.Error)
-			case strings.TrimSpace(body.Detail) != "":
-				return strings.TrimSpace(body.Detail)
-			}
+	var httpErr *rpc.HTTPError
+	if errors.As(err, &httpErr) && strings.TrimSpace(httpErr.Body) != "" {
+		if _, detail, _ := decodeValidationErrorJSON(httpErr.Body); detail != "" {
+			return detail
 		}
 	}
-	return raw
+	return err.Error()
+}
+
+func extractExpectedSHA256(r *http.Request, bodySHA string) (expectedSHA string, fromHeader bool) {
+	expectedSHA = strings.TrimSpace(bodySHA)
+	ifMatch := normalizeETag(r.Header.Get("If-Match"))
+	if expectedSHA == "" && ifMatch != "" && ifMatch != "*" {
+		return ifMatch, true
+	}
+	return expectedSHA, false
+}
+
+func (s *Server) saveConfigRevisionBestEffort(r *http.Request, rev domain.ConfigRevision, label string) {
+	if s.configRevStore == nil {
+		return
+	}
+	if rev.CreatedAt.IsZero() {
+		rev.CreatedAt = time.Now().UTC()
+	}
+	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), rev); revErr != nil {
+		s.logger.Warn("save "+label+" revision failed", "request_id", RequestIDFromContext(r.Context()), "path", rev.Path, "err", revErr)
+	}
 }
 
 func normalizeETag(raw string) string {
@@ -94,8 +104,6 @@ func normalizeETag(raw string) string {
 	s = strings.Trim(s, `"`)
 	return strings.TrimSpace(s)
 }
-
-var rpcHTTPStatusRe = regexp.MustCompile(`returned HTTP (\d{3})(?::\s*(.*))?$`)
 
 func isTransportError(err error) bool {
 	if err == nil {
@@ -196,18 +204,12 @@ func (s *Server) writeConfigRPCError(w http.ResponseWriter, r *http.Request, obj
 		writeProblemReq(w, r, status, code, extractErrorDetail(err, fallbackMsg))
 		return
 	}
-	// 3. Structured HTTP status embedded in rpc.Client errors ("returned HTTP NNN: {...}").
+	// 3. Structured *rpc.HTTPError returned by internal/rpc.Client.
 	if err != nil {
-		if m := rpcHTTPStatusRe.FindStringSubmatch(err.Error()); len(m) >= 2 {
-			status, pErr := strconv.Atoi(m[1])
-			if pErr != nil {
-				status = http.StatusUnprocessableEntity
-			}
-			rawBody := ""
-			if len(m) >= 3 {
-				rawBody = m[2]
-			}
-			code, detail, issues := decodeValidationErrorJSON(rawBody)
+		var httpErr *rpc.HTTPError
+		if errors.As(err, &httpErr) && httpErr != nil {
+			status := httpErr.StatusCode
+			code, detail, issues := decodeValidationErrorJSON(httpErr.Body)
 			if detail == "" {
 				detail = extractErrorDetail(err, fallbackMsg)
 			}
@@ -280,6 +282,10 @@ func (s *Server) writeConfigRPCError(w http.ResponseWriter, r *http.Request, obj
 // --- Contact Downtimes ---
 
 func (s *Server) handleListContactDowntimes(w http.ResponseWriter, r *http.Request) {
+	if s.contactDTStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	q := r.URL.Query()
 	contact := strings.TrimSpace(q.Get("contact"))
 	activeParam := strings.ToLower(strings.TrimSpace(q.Get("active")))
@@ -301,7 +307,7 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		EndTime     *time.Time `json:"end_time"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 	req.ContactName = strings.TrimSpace(req.ContactName)
@@ -370,7 +376,7 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 		Command string `json:"command"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 	actor := currentActor(r)
@@ -470,7 +476,7 @@ func (s *Server) handleGetConfigFile(w http.ResponseWriter, r *http.Request) {
 			writeProblemReq(w, r, http.StatusNotFound, "not_found", "config file not found")
 			return
 		}
-		if strings.Contains(strings.ToLower(err.Error()), "http 400") {
+		if rpc.IsHTTPStatus(err, http.StatusBadRequest) {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_path", extractErrorDetail(err, "invalid config path"))
 			return
 		}
@@ -500,7 +506,7 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		ExpectedSHA256 string `json:"expected_sha256"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 	req.Path = strings.TrimSpace(req.Path)
@@ -510,13 +516,7 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Optimistic concurrency check via If-Match header or expected_sha256 body field.
-	ifMatch := normalizeETag(r.Header.Get("If-Match"))
-	expectedSHA := strings.TrimSpace(req.ExpectedSHA256)
-	fromHeader := false
-	if expectedSHA == "" && ifMatch != "" && ifMatch != "*" {
-		expectedSHA = ifMatch
-		fromHeader = true
-	}
+	expectedSHA, fromHeader := extractExpectedSHA256(r, req.ExpectedSHA256)
 	if expectedSHA != "" && expectedSHA != "*" {
 		current, getErr := cf.GetConfigFile(r.Context(), req.Path)
 		if getErr == nil && current != nil {
@@ -567,18 +567,14 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 	if savedPath == "" {
 		savedPath = req.Path
 	}
-	now := time.Now().UTC()
-	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         req.Content,
 		PreviousContent: resp.PreviousContent,
 		Author:          actor,
 		Message:         msg,
 		SHA256:          resp.SHA256,
-		CreatedAt:       now,
-	}); revErr != nil {
-		s.logger.Warn("save config revision failed", "request_id", RequestIDFromContext(r.Context()), "path", savedPath, "err", revErr)
-	}
+	}, "config")
 	s.audit(r.Context(), actor, "SAVE_CONFIG_FILE", savedPath, mustJSON(map[string]any{
 		"sha256":      resp.SHA256,
 		"config_hash": resp.ConfigHash,
@@ -608,13 +604,7 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	ifMatch := normalizeETag(r.Header.Get("If-Match"))
-	expectedSHA := strings.TrimSpace(r.URL.Query().Get("expected_sha256"))
-	fromHeader := false
-	if expectedSHA == "" && ifMatch != "" && ifMatch != "*" {
-		expectedSHA = ifMatch
-		fromHeader = true
-	}
+	expectedSHA, fromHeader := extractExpectedSHA256(r, r.URL.Query().Get("expected_sha256"))
 
 	var prevContent string
 	existing, getErr := cf.GetConfigFile(r.Context(), relPath)
@@ -665,29 +655,29 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if prevContent != "" {
-		if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+		s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
 			Path:            relPath,
 			Content:         "",
 			PreviousContent: prevContent,
 			Author:          actor,
 			Message:         "Delete " + relPath,
-			CreatedAt:       time.Now().UTC(),
-		}); revErr != nil {
-			s.logger.Warn("save config delete revision failed", "request_id", RequestIDFromContext(r.Context()), "path", relPath, "err", revErr)
-		}
+		}, "config delete")
 	}
 	s.audit(r.Context(), actor, "DELETE_CONFIG_FILE", relPath, nil)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListConfigRevisions(w http.ResponseWriter, r *http.Request) {
+	if s.configRevStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	q := r.URL.Query()
 	relPath := strings.TrimSpace(q.Get("path"))
-	limit := 50
-	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
-		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
-			limit = parsed
-		}
+	limit, err := parseLimitParamMax(r, 50, maxRevisionsLim)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
 	}
 	revs, err := s.configRevStore.ListConfigRevisions(r.Context(), relPath, limit)
 	if err != nil {
@@ -698,6 +688,10 @@ func (s *Server) handleListConfigRevisions(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Request) {
+	if s.configRevStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	cf := s.configFileClient()
 	if cf == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
@@ -713,17 +707,11 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 	}
 	if r.Body != nil {
 		if decErr := decodeJSONWithWriter(w, r, &optBody); decErr != nil && !errors.Is(decErr, io.EOF) {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+			writeDecodeError(w, r, decErr, "invalid request body")
 			return
 		}
 	}
-	ifMatch := normalizeETag(r.Header.Get("If-Match"))
-	expectedSHA := strings.TrimSpace(optBody.ExpectedSHA256)
-	fromHeader := false
-	if expectedSHA == "" && ifMatch != "" && ifMatch != "*" {
-		expectedSHA = ifMatch
-		fromHeader = true
-	}
+	expectedSHA, fromHeader := extractExpectedSHA256(r, optBody.ExpectedSHA256)
 
 	rev, err := s.configRevStore.GetConfigRevision(r.Context(), id)
 	if err != nil {
@@ -792,17 +780,14 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 	if savedPath == "" {
 		savedPath = rev.Path
 	}
-	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         targetContent,
 		PreviousContent: resp.PreviousContent,
 		Author:          actor,
 		Message:         rollbackMsg,
 		SHA256:          resp.SHA256,
-		CreatedAt:       time.Now().UTC(),
-	}); revErr != nil {
-		s.logger.Warn("save rollback revision failed", "request_id", RequestIDFromContext(r.Context()), "path", savedPath, "err", revErr)
-	}
+	}, "rollback")
 	s.audit(r.Context(), actor, "ROLLBACK_CONFIG_FILE", savedPath, mustJSON(map[string]any{
 		"revision_id": rev.ID,
 		"sha256":      resp.SHA256,
@@ -830,7 +815,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		Message        string            `json:"message"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 
@@ -923,17 +908,14 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 	if savedPath == "" {
 		savedPath = targetPath
 	}
-	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         report.CombinedCfg,
 		PreviousContent: resp.PreviousContent,
 		Author:          actor,
 		Message:         msg,
 		SHA256:          resp.SHA256,
-		CreatedAt:       time.Now().UTC(),
-	}); revErr != nil {
-		s.logger.Warn("save migration revision failed", "request_id", RequestIDFromContext(r.Context()), "path", savedPath, "err", revErr)
-	}
+	}, "migration")
 	s.audit(r.Context(), actor, "MIGRATE_LEGACY_CONFIG", savedPath, mustJSON(map[string]any{
 		"source_format": report.SourceFormat,
 		"conversions":   len(report.Conversions),
@@ -1017,17 +999,14 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 	if savedPath == "" {
 		savedPath = relPath
 	}
-	if _, revErr := s.configRevStore.SaveConfigRevision(r.Context(), domain.ConfigRevision{
+	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
 		Path:            savedPath,
 		Content:         content,
 		PreviousContent: resp.PreviousContent,
 		Author:          actor,
 		Message:         msg,
 		SHA256:          resp.SHA256,
-		CreatedAt:       time.Now().UTC(),
-	}); revErr != nil {
-		s.logger.Warn("save pack install revision failed", "request_id", RequestIDFromContext(r.Context()), "path", savedPath, "err", revErr)
-	}
+	}, "pack install")
 	s.audit(r.Context(), actor, "INSTALL_PACK", name, mustJSON(map[string]any{
 		"pack":        name,
 		"path":        savedPath,
@@ -1045,6 +1024,10 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 // --- Storage Retention & Maintenance ---
 
 func (s *Server) handleMaintenanceStats(w http.ResponseWriter, r *http.Request) {
+	if s.maintStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	stats, err := s.maintStore.GetRetentionStats(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "get retention stats failed", err)
@@ -1054,6 +1037,10 @@ func (s *Server) handleMaintenanceStats(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) {
+	if s.maintStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	var req struct {
 		PerfdataDays     int `json:"perfdata_days"`
 		HourlyRollupDays int `json:"hourly_rollup_days"`
@@ -1063,26 +1050,31 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 	}
 	if r.Body != nil {
 		if err := decodeJSONWithWriter(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+			writeDecodeError(w, r, err, "invalid request body")
 			return
 		}
 	}
 
 	policy := store.DefaultRetentionPolicy()
-	if req.PerfdataDays > 0 {
-		policy.PerfdataDays = req.PerfdataDays
+	overrides := []struct {
+		name string
+		val  int
+		dst  *int
+	}{
+		{"perfdata_days", req.PerfdataDays, &policy.PerfdataDays},
+		{"hourly_rollup_days", req.HourlyRollupDays, &policy.HourlyRollupDays},
+		{"history_days", req.HistoryDays, &policy.HistoryDays},
+		{"notification_days", req.NotificationDays, &policy.NotificationDays},
+		{"audit_days", req.AuditDays, &policy.AuditDays},
 	}
-	if req.HourlyRollupDays > 0 {
-		policy.HourlyRollupDays = req.HourlyRollupDays
-	}
-	if req.HistoryDays > 0 {
-		policy.HistoryDays = req.HistoryDays
-	}
-	if req.NotificationDays > 0 {
-		policy.NotificationDays = req.NotificationDays
-	}
-	if req.AuditDays > 0 {
-		policy.AuditDays = req.AuditDays
+	for _, ov := range overrides {
+		if ov.val < 0 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", fmt.Sprintf("%s must be >= 0", ov.name))
+			return
+		}
+		if ov.val > 0 {
+			*ov.dst = ov.val
+		}
 	}
 
 	stats, err := s.maintStore.RunRetentionMaintenance(r.Context(), policy)

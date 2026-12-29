@@ -9,6 +9,7 @@ import { api } from '../api/client';
 import type { AuthUser, ConfigObjectsResponse, DiscoveryRun } from '../api/types';
 import { UsersPage } from '../pages/UsersPage';
 import { DiscoveryPage } from '../pages/DiscoveryPage';
+import { HistoryPage } from '../pages/HistoryPage';
 import { ConfigPage } from '../pages/ConfigPage';
 import { HostDetailPage } from '../pages/HostDetailPage';
 import { ServiceDetailPage } from '../pages/ServiceDetailPage';
@@ -93,13 +94,16 @@ describe('UsersPage (Users & RBAC)', () => {
     const adminRow = screen.getByText('Cluster Admin').closest('tr')!;
     expect(within(adminRow).getByRole('button', { name: /Delete/i })).toBeDisabled();
 
-    // Create new user
+    // Create new user modal enforces minLength=8 and maxLength=72 on password inputs
     fireEvent.click(screen.getByRole('button', { name: /New User/i }));
     const createDialog = screen.getByRole('dialog');
+    const createPwd = within(createDialog).getByLabelText('Password');
+    expect(createPwd).toHaveAttribute('minLength', '8');
+    expect(createPwd).toHaveAttribute('maxLength', '72');
     fireEvent.change(within(createDialog).getByLabelText('Username'), { target: { value: 'alice' } });
     fireEvent.change(within(createDialog).getByLabelText('Display Name'), { target: { value: 'Alice SRE' } });
     fireEvent.change(within(createDialog).getByLabelText('Role'), { target: { value: 'operator' } });
-    fireEvent.change(within(createDialog).getByLabelText('Password'), { target: { value: 'supersecret' } });
+    fireEvent.change(createPwd, { target: { value: 'supersecret' } });
     fireEvent.click(within(createDialog).getByRole('button', { name: 'Create User' }));
 
     await waitFor(() => {
@@ -111,10 +115,13 @@ describe('UsersPage (Users & RBAC)', () => {
       });
     });
 
-    // Edit operator user without resetting password
+    // Edit operator user without resetting password; reset input also enforces 8..72 bounds
     const opsRow = screen.getByText('On-Call Operator').closest('tr')!;
     fireEvent.click(within(opsRow).getByRole('button', { name: /Edit/i }));
     const editDialog = screen.getByRole('dialog');
+    const editPwd = within(editDialog).getByLabelText(/Reset Password/i);
+    expect(editPwd).toHaveAttribute('minLength', '8');
+    expect(editPwd).toHaveAttribute('maxLength', '72');
     fireEvent.change(within(editDialog).getByLabelText('Display Name'), { target: { value: 'Lead Operator' } });
     fireEvent.change(within(editDialog).getByLabelText('Role'), { target: { value: 'admin' } });
     fireEvent.click(within(editDialog).getByRole('button', { name: 'Save Changes' }));
@@ -248,13 +255,20 @@ describe('DiscoveryPage (Network Discovery)', () => {
     });
   });
 
-  it('disables Run Scan for operator and viewer users (admin-only gate) and cleans up clipboard timer', async () => {
-    vi.spyOn(api, 'listDiscoveryRuns').mockResolvedValue([historicalRun]);
+  it('disables Run Scan and skips listDiscoveryRuns for operator and viewer users (admin-only gate), and cleans up clipboard timer', async () => {
+    const listSpy = vi.spyOn(api, 'listDiscoveryRuns').mockResolvedValue([historicalRun]);
     const { unmount } = renderWithProviders(<DiscoveryPage user={operatorUser} />);
 
     expect(screen.getByRole('button', { name: /Run Scan/i })).toBeDisabled();
     expect(screen.getByText(/Admin role required to run scans/i)).toBeInTheDocument();
+    expect(listSpy).not.toHaveBeenCalled();
     unmount();
+
+    const viewerView = renderWithProviders(<DiscoveryPage user={viewerUser} />);
+    expect(screen.getByRole('button', { name: /Run Scan/i })).toBeDisabled();
+    expect(screen.getByText(/Admin role required to run scans/i)).toBeInTheDocument();
+    expect(listSpy).not.toHaveBeenCalled();
+    viewerView.unmount();
 
     const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -266,14 +280,11 @@ describe('DiscoveryPage (Network Discovery)', () => {
     await waitFor(() => {
       expect(screen.getByText('db-legacy-01')).toBeInTheDocument();
     });
+    expect(listSpy).toHaveBeenCalledTimes(1);
     fireEvent.click(screen.getByRole('button', { name: /^Copy$/i }));
     await waitFor(() => expect(writeText).toHaveBeenCalled());
     adminView.unmount();
     expect(clearSpy).toHaveBeenCalled();
-
-    renderWithProviders(<DiscoveryPage user={viewerUser} />);
-    expect(screen.getByRole('button', { name: /Run Scan/i })).toBeDisabled();
-    expect(screen.getByText(/Admin role required to run scans/i)).toBeInTheDocument();
   });
 
   it('shows QueryStateGuard error banner when discovery history fails to load', async () => {
@@ -390,13 +401,18 @@ describe('ConfigPage (Validator & Compiled Object Browser)', () => {
     expect(screen.getByRole('button', { name: /Hot Reload Arbiter/i })).toBeInTheDocument();
     expect(screen.getByText('db-01')).toBeInTheDocument();
 
-    // Live search filtering on Hosts
+    // Live debounced search filtering on Hosts
     const searchInput = screen.getByLabelText('Filter compiled objects');
     fireEvent.change(searchInput, { target: { value: 'db-01' } });
-    expect(screen.queryByText('web-01')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByText('web-01')).not.toBeInTheDocument();
+    });
     expect(screen.getByText('db-01')).toBeInTheDocument();
 
     fireEvent.change(searchInput, { target: { value: '' } });
+    await waitFor(() => {
+      expect(screen.getByText('web-01')).toBeInTheDocument();
+    });
 
     // Services tab
     fireEvent.click(screen.getByRole('tab', { name: /Services/i }));
@@ -437,6 +453,23 @@ describe('ConfigPage (Validator & Compiled Object Browser)', () => {
     expect(screen.getByText('core-gw')).toBeInTheDocument();
     expect(screen.getByText('db-01/Postgres')).toBeInTheDocument();
     expect(screen.getByText(/web-01\/Checkout BP \(#2\.\.#5\)/)).toBeInTheDocument();
+  });
+
+  it('renders reload errors with role="alert" instead of role="status"', async () => {
+    vi.spyOn(api, 'configObjects').mockResolvedValue(sampleConfig);
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({ files: [] });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+    vi.spyOn(api, 'reloadConfig').mockRejectedValueOnce(new Error('arbiter reload refused'));
+
+    renderWithProviders(<ConfigPage user={adminUser} />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Hot Reload Arbiter/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Hot Reload Arbiter/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('arbiter reload refused');
+    });
   });
 });
 
@@ -725,8 +758,58 @@ describe('HostDetailPage & ServiceDetailPage v2 upgrades', () => {
   });
 });
 
-describe('Layout navigation RBAC', () => {
-  it('shows Discovery to all users and Users & RBAC only to admins', () => {
+describe('HistoryPage RBAC, exact-page-size pagination & audit details', () => {
+  it('hides Audit Log tab for non-admins and does not treat exact page-size without next_cursor as hasNext', async () => {
+    const exactPage = Array.from({ length: 100 }, (_, i) => ({
+      id: i + 1,
+      object_type: 'host' as const,
+      host_name: `host-${i + 1}`,
+      state: 'UP',
+      state_type: 1,
+      attempt: 1,
+      output: 'OK',
+      occurred_at: '2026-12-28T10:00:00Z',
+    }));
+    const historySpy = vi.spyOn(api, 'historyPage').mockResolvedValue({
+      items: exactPage,
+      next_cursor: undefined,
+    });
+
+    const { unmount } = renderWithProviders(<HistoryPage user={viewerUser} />);
+    await waitFor(() => {
+      expect(historySpy).toHaveBeenCalledWith('state', '', 100, { cursor: undefined, offset: 0 });
+    });
+    expect(screen.queryByRole('tab', { name: 'Audit Log' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Next history page' })).toBeDisabled();
+    unmount();
+
+    historySpy.mockResolvedValueOnce({ items: exactPage, next_cursor: undefined });
+    historySpy.mockResolvedValueOnce({
+      items: [
+        {
+          id: 900,
+          actor: 'admin',
+          action: 'config.reload',
+          target: 'arbiter',
+          details: { config_hash: 'sha256-xyz' },
+          occurred_at: '2026-12-28T12:00:00Z',
+        },
+      ],
+      next_cursor: undefined,
+    });
+    renderWithProviders(<HistoryPage user={adminUser} />);
+    const auditTab = screen.getByRole('tab', { name: 'Audit Log' });
+    expect(auditTab).toBeInTheDocument();
+    fireEvent.click(auditTab);
+    await waitFor(() => {
+      expect(screen.getByText('config.reload')).toBeInTheDocument();
+    });
+    expect(screen.getByText('{"config_hash":"sha256-xyz"}')).toBeInTheDocument();
+  });
+});
+
+describe('Layout navigation RBAC & About modal', () => {
+  it('shows Discovery to all users, Users & RBAC only to admins, and opens accessible About modal', () => {
     vi.spyOn(api, 'overview').mockResolvedValue({
       hosts_by_state: {},
       services_by_state: {},
@@ -761,5 +844,18 @@ describe('Layout navigation RBAC', () => {
     );
     expect(screen.getByRole('link', { name: 'Discovery' })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Users & RBAC' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'About Shinken-Go' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveAttribute('aria-modal', 'true');
+    expect(within(dialog).getByText(/AGPL-3\.0-or-later/)).toBeInTheDocument();
+    expect(within(dialog).getByRole('link', { name: /github\.com\/cepalle\/shinken-go/i })).toHaveAttribute(
+      'href',
+      'https://github.com/cepalle/shinken-go',
+    );
+    expect(within(dialog).getByText(/Nagios 3\/4 & Shinken 2\.x Compatibility/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/NSCA v3/i)).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 });

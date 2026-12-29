@@ -80,6 +80,15 @@ type BrokerReadiness interface {
 	Ready(ctx context.Context) error
 }
 
+// BrokerDropMetrics is an optional interface implemented by brokers exposing
+// EventBus, module dispatch, dead-letter, and local SSE drop counters for /metrics.
+type BrokerDropMetrics interface {
+	DroppedPublish() int64
+	DroppedDispatch() int64
+	DroppedLocalSSE() int64
+	DeadLettered() int64
+}
+
 // BrokerBackend is the composite consumer-owned broker contract satisfied by
 // broker implementations (e.g., *broker.Daemon).
 type BrokerBackend interface {

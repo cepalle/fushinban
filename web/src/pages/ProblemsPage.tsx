@@ -2,7 +2,7 @@
 
 import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Check, ChevronDown, ChevronRight, Clock, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
@@ -13,40 +13,58 @@ import { CommandModal, type ModalKind } from '../components/CommandModals';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useVirtualList } from '../hooks/useVirtualList';
 
 const DEFAULT_PAGE_SIZE = 100;
+const getProblemKey = (p: ProblemSummary) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`;
 
 export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const refetchInterval = useFallbackRefetchInterval(15_000);
-  const [cursorStack, setCursorStack] = useState<string[]>(['']);
-  const [pageIndex, setPageIndex] = useState(0);
-  const [appendedItems, setAppendedItems] = useState<ProblemSummary[]>([]);
-  const [appendedNextCursor, setAppendedNextCursor] = useState<string | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const currentCursor = cursorStack[pageIndex] ?? '';
 
-  const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
-    queryKey: ['problems', currentCursor, DEFAULT_PAGE_SIZE],
-    queryFn: () => api.problemsPage({ limit: DEFAULT_PAGE_SIZE, cursor: currentCursor || undefined }),
+  const {
+    data,
+    isLoading,
+    isError,
+    error,
+    isFetching,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    hasNextPage,
+    fetchNextPage,
+    refetch,
+  } = useInfiniteQuery({
+    queryKey: ['problems', { limit: DEFAULT_PAGE_SIZE }],
+    initialPageParam: '',
+    queryFn: ({ pageParam }) =>
+      api.problemsPage({ limit: DEFAULT_PAGE_SIZE, cursor: pageParam || undefined }),
+    getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
     refetchInterval,
   });
 
-  const problems = useMemo(() => {
-    const base = data?.items ?? [];
-    if (pageIndex !== 0 || appendedItems.length === 0) return base;
-    const seen = new Set(base.map((p) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`));
-    const extras = appendedItems.filter(
-      (p) => !seen.has(`${p.object_type}:${p.host_name}/${p.service_desc || ''}`),
-    );
-    return [...base, ...extras];
-  }, [data?.items, pageIndex, appendedItems]);
-  const total = data?.total ?? 0;
-  const effectiveNextCursor =
-    pageIndex === 0 && appendedNextCursor !== null
-      ? appendedNextCursor
-      : (data?.next_cursor ?? '');
+  const pages = useMemo(() => data?.pages ?? [], [data?.pages]);
+  const {
+    items: problems,
+    total,
+    pageIndex,
+    hasPrev,
+    hasNext,
+    canLoadMore,
+    loadMoreError,
+    handleNext,
+    handlePrev,
+    handleLoadMore,
+  } = useCursorPaginatedList({
+    pages,
+    getKey: getProblemKey,
+    hasNextPage: Boolean(hasNextPage),
+    isFetchingNextPage,
+    isFetchNextPageError,
+    error,
+    fallbackErrorMessage: 'Failed to load more root problems',
+    fetchNextPage,
+  });
 
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [modal, setModal] = useState<{ kind: ModalKind; target: ProblemSummary } | null>(null);
@@ -55,8 +73,6 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const didMountRef = useRef(false);
 
   const refresh = () => {
-    setAppendedItems([]);
-    setAppendedNextCursor(null);
     void qc.invalidateQueries({ queryKey: ['problems'] });
     void qc.invalidateQueries({ queryKey: ['overview'] });
   };
@@ -90,45 +106,6 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     virtualizer.measure();
   }, [expanded, virtualizer]);
 
-  const handleNext = () => {
-    if (!effectiveNextCursor) return;
-    setAppendedItems([]);
-    setAppendedNextCursor(null);
-    setCursorStack((prev) => {
-      const copy = prev.slice(0, pageIndex + 1);
-      copy.push(effectiveNextCursor);
-      return copy;
-    });
-    setPageIndex((i) => i + 1);
-  };
-
-  const handlePrev = () => {
-    if (pageIndex <= 0) return;
-    setAppendedItems([]);
-    setAppendedNextCursor(null);
-    setPageIndex((i) => i - 1);
-  };
-
-  const handleLoadMore = async () => {
-    if (!effectiveNextCursor || loadingMore) return;
-    setLoadingMore(true);
-    try {
-      const nextPage = await api.problemsPage({
-        limit: DEFAULT_PAGE_SIZE,
-        cursor: effectiveNextCursor,
-      });
-      setAppendedItems((prev) => [...prev, ...(nextPage.items ?? [])]);
-      setAppendedNextCursor(nextPage.next_cursor ?? '');
-    } catch (err) {
-      setNotice({
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'Failed to load more root problems',
-      });
-    } finally {
-      setLoadingMore(false);
-    }
-  };
-
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -152,7 +129,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       <QueryStateGuard
         isLoading={isLoading}
-        isError={isError}
+        isError={isError && !data}
         error={error}
         hasData={data !== undefined}
         loadingLabel="Analyzing causal graph…"
@@ -165,15 +142,23 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               loadedCount={problems.length}
               total={total}
               pageIndex={pageIndex}
-              hasPrev={pageIndex > 0}
-              hasNext={Boolean(effectiveNextCursor)}
-              canLoadMore={Boolean(effectiveNextCursor) && pageIndex === 0}
-              isFetching={isFetching || loadingMore}
+              hasPrev={hasPrev}
+              hasNext={hasNext}
+              canLoadMore={canLoadMore}
+              isFetching={isFetching || isFetchingNextPage}
               onPrev={handlePrev}
-              onNext={handleNext}
-              onLoadMore={() => void handleLoadMore()}
+              onNext={() => void handleNext()}
+              onLoadMore={handleLoadMore}
               label="root problems"
             />
+            {loadMoreError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+              >
+                {loadMoreError}
+              </div>
+            )}
 
             {problems.length === 0 ? (
               <div className="rounded-2xl border border-emerald-500/30 bg-emerald-500/5 p-12 text-center text-emerald-500 dark:text-emerald-400">

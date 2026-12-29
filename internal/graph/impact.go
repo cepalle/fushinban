@@ -6,9 +6,13 @@ import (
 	"cmp"
 	"slices"
 	"sort"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
 
 // GraphNodeID canonically identifies a host ("host:<name>") or service ("service:<host>/<desc>").
@@ -40,8 +44,19 @@ type Edge struct {
 	Kind domain.EdgeKind `json:"kind"` // "parent", "host_service", "host_dependency", "service_dependency", "bp_rule"
 }
 
+type depEdgeCond struct {
+	period          string
+	failureCriteria []string
+}
+
+type tarjanFrame struct {
+	node    uint32
+	edgePos int
+}
+
 // DependencyGraph stores dense integer-indexed upstream and downstream adjacency
 // lists compiled once at configuration load for O(U + E_U) impact analysis.
+// Reusable scratch buffers are guarded by mu for concurrent Analyze/AnalyzeAt calls.
 type DependencyGraph struct {
 	nodeIndex   map[GraphNodeID]uint32
 	nodeIDs     []GraphNodeID
@@ -49,9 +64,34 @@ type DependencyGraph struct {
 	nodeSvcKeys []domain.ServiceKey // valid when nodeIDs[i].ObjectType == ObjectService
 	upIdx       [][]uint32          // dense upstream adjacency (node -> incoming nodes)
 	downIdx     [][]uint32          // dense downstream adjacency (node -> outgoing nodes)
+	upMeta      [][]int32           // parallel index into depMeta (-1 for non-dep edges); nil if !hasDepMeta
+	downMeta    [][]int32           // parallel index into depMeta (-1 for non-dep edges); nil if !hasDepMeta
+	depMeta     [][]depEdgeCond     // OR-list of dependency edge conditions per (from, to, kind)
+	hasDepMeta  bool
 	parents     map[string][]string // child host -> parent hosts
 	edges       []Edge
-	edgeSet     map[Edge]struct{}
+	edgeSet     map[Edge]int32
+
+	// Reusable scratch state protected by mu.
+	mu          sync.Mutex
+	isProbNode  []bool
+	isRoot      []bool
+	reachable   []bool
+	inCycleCand []bool
+	visitedGen  []uint32
+	gen         uint32
+	unhealthy   []uint32
+	roots       []uint32
+	queue       []uint32
+	impactedBuf []uint32
+	cycleCand   []uint32
+	// Lazily allocated Tarjan SCC buffers (only touched when pure cycles exist).
+	sccIndex   []int32
+	sccLow     []int32
+	sccOnStack []bool
+	sccStack   []uint32
+	sccID      []int32
+	sccFrames  []tarjanFrame
 }
 
 // New builds a DependencyGraph from compiled config objects and parsed bp_rule dependencies.
@@ -72,7 +112,7 @@ func New(
 		downIdx:     make([][]uint32, 0, estNodes),
 		parents:     make(map[string][]string, len(hosts)),
 		edges:       make([]Edge, 0, estNodes),
-		edgeSet:     make(map[Edge]struct{}, estNodes),
+		edgeSet:     make(map[Edge]int32, estNodes),
 	}
 
 	for _, h := range hosts {
@@ -81,7 +121,7 @@ func New(
 		if len(h.Parents) > 0 {
 			g.parents[h.Name] = append(g.parents[h.Name], h.Parents...)
 			for _, p := range h.Parents {
-				g.addEdge(HostNode(p), id, domain.EdgeKindParent)
+				g.addEdge(HostNode(p), id, domain.EdgeKindParent, nil)
 			}
 		}
 	}
@@ -90,19 +130,28 @@ func New(
 		sid := ServiceNode(s.HostName, s.Description)
 		g.internNode(sid)
 		if s.BPRule == "" {
-			g.addEdge(HostNode(s.HostName), sid, domain.EdgeKindHostService)
+			g.addEdge(HostNode(s.HostName), sid, domain.EdgeKindHostService, nil)
 		}
 	}
 
 	for _, hd := range hostDeps {
-		g.addEdge(HostNode(hd.HostName), HostNode(hd.DependentHostName), domain.EdgeKindHostDependency)
+		cond := depEdgeCond{
+			period:          hd.DependencyPeriod,
+			failureCriteria: slices.Clone(hd.NotificationFailureCriteria),
+		}
+		g.addEdge(HostNode(hd.HostName), HostNode(hd.DependentHostName), domain.EdgeKindHostDependency, &cond)
 	}
 
 	for _, sd := range svcDeps {
+		cond := depEdgeCond{
+			period:          sd.DependencyPeriod,
+			failureCriteria: slices.Clone(sd.NotificationFailureCriteria),
+		}
 		g.addEdge(
 			ServiceNode(sd.HostName, sd.ServiceDescription),
 			ServiceNode(sd.DependentHostName, sd.DependentServiceDescription),
 			domain.EdgeKindServiceDependency,
+			&cond,
 		)
 	}
 
@@ -115,12 +164,17 @@ func New(
 			} else {
 				src = HostNode(ref.HostName)
 			}
-			g.addEdge(src, target, domain.EdgeKindBPRule)
+			g.addEdge(src, target, domain.EdgeKindBPRule, nil)
 		}
 	}
 
 	// Free edgeSet after construction; edges slice holds canonical edge list.
 	g.edgeSet = nil
+	nNodes := len(g.nodeIDs)
+	g.isProbNode = make([]bool, nNodes)
+	g.isRoot = make([]bool, nNodes)
+	g.reachable = make([]bool, nNodes)
+	g.visitedGen = make([]uint32, nNodes)
 	return g
 }
 
@@ -139,23 +193,66 @@ func (g *DependencyGraph) internNode(id GraphNodeID) uint32 {
 	}
 	g.upIdx = append(g.upIdx, nil)
 	g.downIdx = append(g.downIdx, nil)
+	if g.hasDepMeta {
+		g.upMeta = append(g.upMeta, nil)
+		g.downMeta = append(g.downMeta, nil)
+	}
 	return idx
 }
 
-func (g *DependencyGraph) addEdge(from, to GraphNodeID, kind domain.EdgeKind) {
+func (g *DependencyGraph) ensureDepMetaSlices() {
+	if g.hasDepMeta {
+		return
+	}
+	g.hasDepMeta = true
+	n := len(g.nodeIDs)
+	g.upMeta = make([][]int32, n)
+	g.downMeta = make([][]int32, n)
+	for i := 0; i < n; i++ {
+		if l := len(g.upIdx[i]); l > 0 {
+			m := make([]int32, l)
+			for j := range m {
+				m[j] = -1
+			}
+			g.upMeta[i] = m
+		}
+		if l := len(g.downIdx[i]); l > 0 {
+			m := make([]int32, l)
+			for j := range m {
+				m[j] = -1
+			}
+			g.downMeta[i] = m
+		}
+	}
+}
+
+func (g *DependencyGraph) addEdge(from, to GraphNodeID, kind domain.EdgeKind, cond *depEdgeCond) {
 	if from == to {
 		return
 	}
 	e := Edge{From: from, To: to, Kind: kind}
-	if _, exists := g.edgeSet[e]; exists {
+	if metaIdx, exists := g.edgeSet[e]; exists {
+		if cond != nil && metaIdx >= 0 {
+			g.depMeta[metaIdx] = append(g.depMeta[metaIdx], *cond)
+		}
 		return
 	}
-	g.edgeSet[e] = struct{}{}
+	metaIdx := int32(-1)
+	if cond != nil {
+		g.ensureDepMetaSlices()
+		metaIdx = int32(len(g.depMeta))
+		g.depMeta = append(g.depMeta, []depEdgeCond{*cond})
+	}
+	g.edgeSet[e] = metaIdx
 	u := g.internNode(from)
 	v := g.internNode(to)
 	g.edges = append(g.edges, e)
 	g.downIdx[u] = append(g.downIdx[u], v)
 	g.upIdx[v] = append(g.upIdx[v], u)
+	if g.hasDepMeta {
+		g.downMeta[u] = append(g.downMeta[u], metaIdx)
+		g.upMeta[v] = append(g.upMeta[v], metaIdx)
+	}
 }
 
 // Edges returns a copy of all directed edges in the graph.
@@ -183,45 +280,201 @@ type AnalysisResult struct {
 }
 
 // Analyze updates IsProblem, IsImpact, SourceProblems, Impacts, EffectiveBusinessImpact,
-// and host UNREACHABLE reachability across all hosts and services in O(V + U + E_U) time
-// (with an O(V) zero-allocation fast path when all nodes are healthy and clean).
+// and host UNREACHABLE reachability across all hosts and services without filtering
+// dependency edges by DependencyPeriod or NotificationFailureCriteria.
 func Analyze(
 	g *DependencyGraph,
 	hosts map[string]*domain.HostStatus,
 	services map[domain.ServiceKey]*domain.ServiceStatus,
 ) AnalysisResult {
+	return AnalyzeAt(g, hosts, services, nil, time.Time{})
+}
+
+// AnalyzeAt updates reachability and impact analysis while honoring DependencyPeriod
+// and NotificationFailureCriteria on host_dependency and service_dependency edges.
+func AnalyzeAt(
+	g *DependencyGraph,
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	periods *timeperiod.Evaluator,
+	now time.Time,
+) AnalysisResult {
 	if g == nil {
 		return AnalysisResult{}
 	}
+	filterDeps := periods != nil || !now.IsZero()
+	return g.analyze(hosts, services, periods, now, filterDeps)
+}
 
-	// Fast-path scan: collect only unhealthy hosts/services AND any objects that
-	// currently hold stale impact/problem metadata needing cleanup or diffing.
-	type hostSnap struct {
-		state   domain.HostState
-		isProb  bool
-		isImp   bool
-		effBI   domain.BusinessImpact
-		sources []string
-		impacts []string
+func optionAllowed(opts []string, code string) bool {
+	if len(opts) == 0 {
+		return true
 	}
-	type svcSnap struct {
-		isProb  bool
-		isImp   bool
-		effBI   domain.BusinessImpact
-		sources []string
-		impacts []string
-	}
-
-	var unhealthyHostNames []string
-	var touchedHosts map[string]hostSnap
-	var touchedSvcs map[domain.ServiceKey]svcSnap
-
-	recordHost := func(name string, h *domain.HostStatus) {
-		if touchedHosts == nil {
-			touchedHosts = make(map[string]hostSnap, 16)
+	allowed := false
+	for _, o := range opts {
+		s := strings.TrimSpace(o)
+		if strings.EqualFold(s, "n") || strings.EqualFold(s, "none") {
+			return false
 		}
-		if _, exists := touchedHosts[name]; !exists {
-			touchedHosts[name] = hostSnap{
+		if strings.EqualFold(s, "a") || strings.EqualFold(s, "all") || strings.EqualFold(s, code) {
+			allowed = true
+		}
+	}
+	return allowed
+}
+
+func (g *DependencyGraph) nodeCriteriaCode(idx uint32, hosts map[string]*domain.HostStatus, services map[domain.ServiceKey]*domain.ServiceStatus) string {
+	id := g.nodeIDs[idx]
+	if id.ObjectType == domain.ObjectHost {
+		if h, ok := hosts[id.HostName]; ok && h != nil {
+			switch h.State {
+			case domain.HostUp:
+				return "o"
+			case domain.HostDown:
+				return "d"
+			case domain.HostUnreachable:
+				return "u"
+			default:
+				return "p"
+			}
+		}
+		return "p"
+	}
+	if s, ok := services[g.nodeSvcKeys[idx]]; ok && s != nil {
+		switch s.State {
+		case domain.ServiceOK:
+			return "o"
+		case domain.ServiceWarning:
+			return "w"
+		case domain.ServiceCritical:
+			return "c"
+		case domain.ServiceUnknown:
+			return "u"
+		default:
+			return "p"
+		}
+	}
+	return "p"
+}
+
+func (g *DependencyGraph) edgeActive(
+	metaIdx int32,
+	srcIdx uint32,
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	periods *timeperiod.Evaluator,
+	now time.Time,
+	filterDeps bool,
+) bool {
+	if !filterDeps || !g.hasDepMeta || metaIdx < 0 {
+		return true
+	}
+	conds := g.depMeta[metaIdx]
+	if len(conds) == 0 {
+		return true
+	}
+	code := g.nodeCriteriaCode(srcIdx, hosts, services)
+	for i := range conds {
+		c := &conds[i]
+		if c.period != "" && periods != nil && !now.IsZero() && !periods.IsActive(c.period, now) {
+			continue
+		}
+		if optionAllowed(c.failureCriteria, code) {
+			return true
+		}
+	}
+	return false
+}
+
+type hostImpactSnap struct {
+	state   domain.HostState
+	isProb  bool
+	isImp   bool
+	effBI   domain.BusinessImpact
+	sources []string
+	impacts []string
+}
+
+type svcImpactSnap struct {
+	isProb  bool
+	isImp   bool
+	effBI   domain.BusinessImpact
+	sources []string
+	impacts []string
+}
+
+func (g *DependencyGraph) analyze(
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	periods *timeperiod.Evaluator,
+	now time.Time,
+	filterDeps bool,
+) AnalysisResult {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	unhealthyHostNames, touchedHosts, touchedSvcs, hasAnyUnhealthySvc := collectDirtyAndUnhealthy(hosts, services)
+
+	// Zero-allocation steady-state exit when everything is healthy and already clean.
+	if len(touchedHosts) == 0 && len(touchedSvcs) == 0 {
+		return AnalysisResult{}
+	}
+
+	g.updateHostReachability(hosts, unhealthyHostNames)
+	resetTouchedNodes(hosts, services, touchedHosts, touchedSvcs)
+
+	g.unhealthy = g.unhealthy[:0]
+	g.roots = g.roots[:0]
+	g.queue = g.queue[:0]
+	g.cycleCand = g.cycleCand[:0]
+
+	if len(unhealthyHostNames) > 0 || hasAnyUnhealthySvc {
+		g.collectUnhealthyIndices(hosts, services, unhealthyHostNames, touchedSvcs)
+		// Ensure scratch flags are always cleared before returning so subsequent
+		// calls never observe stale bits even if graph has 110k+ nodes.
+		defer g.clearScratchFlags()
+
+		g.findDirectRootsAndBFS(hosts, services, periods, now, filterDeps)
+
+		// Deterministic Tarjan SCC condensation for pure cycles (nodes unreachable
+		// from any direct root). Elect the lexicographically smallest node in each source SCC.
+		for _, u := range g.unhealthy {
+			if !g.reachable[u] {
+				g.cycleCand = append(g.cycleCand, u)
+			}
+		}
+		if len(g.cycleCand) > 0 {
+			g.electCycleRoots(hosts, services, periods, now, filterDeps)
+		}
+
+		slices.SortFunc(g.roots, func(a, b uint32) int {
+			return cmp.Compare(g.nodeStrs[a], g.nodeStrs[b])
+		})
+
+		g.propagateRootImpacts(hosts, services, touchedHosts, touchedSvcs, periods, now, filterDeps)
+	}
+
+	return diffTouchedNodes(hosts, services, touchedHosts, touchedSvcs)
+}
+
+func collectDirtyAndUnhealthy(
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+) ([]string, map[string]hostImpactSnap, map[domain.ServiceKey]svcImpactSnap, bool) {
+	var unhealthyHostNames []string
+	var touchedHosts map[string]hostImpactSnap
+	var touchedSvcs map[domain.ServiceKey]svcImpactSnap
+	hasAnyUnhealthySvc := false
+
+	for name, h := range hosts {
+		isProb := h.State.IsProblem()
+		isDirty := isProb || h.IsProblem || h.IsImpact || len(h.SourceProblems) > 0 ||
+			len(h.Impacts) > 0 || h.EffectiveBusinessImpact != h.BusinessImpact
+		if isDirty {
+			if touchedHosts == nil {
+				touchedHosts = make(map[string]hostImpactSnap, 16)
+			}
+			touchedHosts[name] = hostImpactSnap{
 				state:   h.State,
 				isProb:  h.IsProblem,
 				isImp:   h.IsImpact,
@@ -229,30 +482,6 @@ func Analyze(
 				sources: h.SourceProblems,
 				impacts: h.Impacts,
 			}
-		}
-	}
-	recordSvc := func(k domain.ServiceKey, s *domain.ServiceStatus) {
-		if touchedSvcs == nil {
-			touchedSvcs = make(map[domain.ServiceKey]svcSnap, 32)
-		}
-		if _, exists := touchedSvcs[k]; !exists {
-			touchedSvcs[k] = svcSnap{
-				isProb:  s.IsProblem,
-				isImp:   s.IsImpact,
-				effBI:   s.EffectiveBusinessImpact,
-				sources: s.SourceProblems,
-				impacts: s.Impacts,
-			}
-		}
-	}
-
-	hasAnyUnhealthySvc := false
-	for name, h := range hosts {
-		isProb := h.State.IsProblem()
-		isDirty := isProb || h.IsProblem || h.IsImpact || len(h.SourceProblems) > 0 ||
-			len(h.Impacts) > 0 || h.EffectiveBusinessImpact != h.BusinessImpact
-		if isDirty {
-			recordHost(name, h)
 		}
 		if isProb {
 			unhealthyHostNames = append(unhealthyHostNames, name)
@@ -263,61 +492,70 @@ func Analyze(
 		isDirty := isProb || s.IsProblem || s.IsImpact || len(s.SourceProblems) > 0 ||
 			len(s.Impacts) > 0 || s.EffectiveBusinessImpact != s.BusinessImpact
 		if isDirty {
-			recordSvc(k, s)
+			if touchedSvcs == nil {
+				touchedSvcs = make(map[domain.ServiceKey]svcImpactSnap, 32)
+			}
+			touchedSvcs[k] = svcImpactSnap{
+				isProb:  s.IsProblem,
+				isImp:   s.IsImpact,
+				effBI:   s.EffectiveBusinessImpact,
+				sources: s.SourceProblems,
+				impacts: s.Impacts,
+			}
 		}
 		if isProb {
 			hasAnyUnhealthySvc = true
 		}
 	}
+	return unhealthyHostNames, touchedHosts, touchedSvcs, hasAnyUnhealthySvc
+}
 
-	// Zero-allocation steady-state exit when everything is healthy and already clean.
-	if len(touchedHosts) == 0 && len(touchedSvcs) == 0 {
-		return AnalysisResult{}
+// updateHostReachability detects host UNREACHABLE state ONLY when ALL listed parents
+// are present in hosts and DOWN/UNREACHABLE (absent parents may live on another scheduler).
+func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostStatus, unhealthyHostNames []string) {
+	if len(unhealthyHostNames) == 0 {
+		return
 	}
-
-	// Step 1: Detect host UNREACHABLE state when all parents are DOWN or UNREACHABLE.
-	// Only iterates over unhealthyHostNames (O(U_h * deg) instead of O(H^2)).
-	if len(unhealthyHostNames) > 0 {
-		for range len(unhealthyHostNames) + 1 {
-			changed := false
-			for _, name := range unhealthyHostNames {
-				h := hosts[name]
-				parents := g.parents[name]
-				if len(parents) == 0 {
-					if h.State == domain.HostUnreachable {
-						h.State = domain.HostDown
-						changed = true
-					}
-					continue
-				}
-				allParentsDown := true
-				hasKnownParent := false
-				for _, p := range parents {
-					ps, ok := hosts[p]
-					if !ok {
-						continue
-					}
-					hasKnownParent = true
-					if !ps.State.IsProblem() {
-						allParentsDown = false
-						break
-					}
-				}
-				if hasKnownParent && allParentsDown && h.State != domain.HostUnreachable {
-					h.State = domain.HostUnreachable
-					changed = true
-				} else if !allParentsDown && h.State == domain.HostUnreachable {
+	for range len(unhealthyHostNames) + 1 {
+		changed := false
+		for _, name := range unhealthyHostNames {
+			h := hosts[name]
+			parents := g.parents[name]
+			if len(parents) == 0 {
+				if h.State == domain.HostUnreachable {
 					h.State = domain.HostDown
 					changed = true
 				}
+				continue
 			}
-			if !changed {
-				break
+			allParentsDown := true
+			for _, p := range parents {
+				ps, ok := hosts[p]
+				if !ok || ps == nil || !ps.State.IsProblem() {
+					allParentsDown = false
+					break
+				}
+			}
+			if allParentsDown && h.State != domain.HostUnreachable {
+				h.State = domain.HostUnreachable
+				changed = true
+			} else if !allParentsDown && h.State == domain.HostUnreachable {
+				h.State = domain.HostDown
+				changed = true
 			}
 		}
+		if !changed {
+			break
+		}
 	}
+}
 
-	// Reset impact fields ONLY on touched hosts/services.
+func resetTouchedNodes(
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	touchedHosts map[string]hostImpactSnap,
+	touchedSvcs map[domain.ServiceKey]svcImpactSnap,
+) {
 	for name := range touchedHosts {
 		h := hosts[name]
 		h.IsProblem = false
@@ -334,159 +572,223 @@ func Analyze(
 		s.Impacts = nil
 		s.EffectiveBusinessImpact = s.BusinessImpact
 	}
+}
 
-	if len(unhealthyHostNames) > 0 || hasAnyUnhealthySvc {
-		nNodes := len(g.nodeIDs)
-		// Bitset/byte-array flags over dense node indices (O(1) array lookup, zero map hashing).
-		isProbNode := make([]bool, nNodes)
-		unhealthyIdx := make([]uint32, 0, len(unhealthyHostNames)+len(touchedSvcs))
-
-		for _, name := range unhealthyHostNames {
-			if idx, ok := g.nodeIndex[HostNode(name)]; ok {
-				isProbNode[idx] = true
-				unhealthyIdx = append(unhealthyIdx, idx)
-			}
+func (g *DependencyGraph) collectUnhealthyIndices(
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	unhealthyHostNames []string,
+	touchedSvcs map[domain.ServiceKey]svcImpactSnap,
+) {
+	for _, name := range unhealthyHostNames {
+		if idx, ok := g.nodeIndex[HostNode(name)]; ok && !g.isProbNode[idx] {
+			g.isProbNode[idx] = true
+			g.unhealthy = append(g.unhealthy, idx)
 		}
-		for k := range touchedSvcs {
-			if s := services[k]; s != nil && s.State.IsProblem() {
-				if idx, ok := g.nodeIndex[ServiceNode(k.HostName, k.Description)]; ok {
-					isProbNode[idx] = true
-					unhealthyIdx = append(unhealthyIdx, idx)
-				}
-			}
-		}
-
-		// Step 2: Classify Root Problems vs Impacts in strict O(U + E_U) time.
-		// Phase 2a: Direct roots = unhealthy nodes with no unhealthy direct upstream neighbor.
-		isRoot := make([]bool, nNodes)
-		var roots []uint32
-		queue := make([]uint32, 0, len(unhealthyIdx))
-		reachableFromRoot := make([]bool, nNodes)
-
-		for _, u := range unhealthyIdx {
-			hasUpProb := false
-			for _, up := range g.upIdx[u] {
-				if isProbNode[up] {
-					hasUpProb = true
-					break
-				}
-			}
-			if !hasUpProb {
-				isRoot[u] = true
-				roots = append(roots, u)
-				reachableFromRoot[u] = true
-				queue = append(queue, u)
-			}
-		}
-
-		// Phase 2b: Single multi-source forward BFS from direct roots in O(U + E_U).
-		// Any unhealthy node NOT reached cannot reach any direct root upstream (i.e. pure cycle
-		// or downstream of a pure cycle) — mathematically identical to len(findUpstreamRoots)==0!
-		for head := 0; head < len(queue); head++ {
-			cur := queue[head]
-			for _, nxt := range g.downIdx[cur] {
-				if isProbNode[nxt] && !reachableFromRoot[nxt] {
-					reachableFromRoot[nxt] = true
-					queue = append(queue, nxt)
-				}
-			}
-		}
-		for _, u := range unhealthyIdx {
-			if !reachableFromRoot[u] {
-				isRoot[u] = true
-				roots = append(roots, u)
-			}
-		}
-
-		// Step 3: Downstream propagation per root using generation-stamped scratch arrays (zero map allocs).
-		baseBI := func(idx uint32) domain.BusinessImpact {
-			id := g.nodeIDs[idx]
-			if id.ObjectType == domain.ObjectHost {
-				if h, ok := hosts[id.HostName]; ok {
-					return h.BusinessImpact
-				}
-			} else if s, ok := services[g.nodeSvcKeys[idx]]; ok {
-				return s.BusinessImpact
-			}
-			return domain.ImpactMinimal
-		}
-
-		visitedGen := make([]uint32, nNodes)
-		var gen uint32
-		impactedBuf := make([]uint32, 0, 32)
-
-		for _, root := range roots {
-			gen++
-			visitedGen[root] = gen
-			queue = queue[:0]
-			queue = append(queue, root)
-			impactedBuf = impactedBuf[:0]
-
-			for head := 0; head < len(queue); head++ {
-				cur := queue[head]
-				for _, nxt := range g.downIdx[cur] {
-					if visitedGen[nxt] == gen || !isProbNode[nxt] {
-						continue
-					}
-					visitedGen[nxt] = gen
-					impactedBuf = append(impactedBuf, nxt)
-					queue = append(queue, nxt)
-				}
-			}
-
-			rootStr := g.nodeStrs[root]
-			maxBI := baseBI(root)
-			var impactNames []string
-			if len(impactedBuf) > 0 {
-				impactNames = make([]string, 0, len(impactedBuf))
-				for _, imp := range impactedBuf {
-					impactNames = append(impactNames, g.nodeStrs[imp])
-					if bi := baseBI(imp); bi > maxBI {
-						maxBI = bi
-					}
-					impID := g.nodeIDs[imp]
-					if impID.ObjectType == domain.ObjectHost {
-						if h, ok := hosts[impID.HostName]; ok {
-							h.IsImpact = true
-							h.SourceProblems = appendUnique(h.SourceProblems, rootStr)
-						}
-					} else if s, ok := services[g.nodeSvcKeys[imp]]; ok {
-						s.IsImpact = true
-						s.SourceProblems = appendUnique(s.SourceProblems, rootStr)
-					}
-				}
-				sort.Strings(impactNames)
-			}
-
-			rootID := g.nodeIDs[root]
-			if rootID.ObjectType == domain.ObjectHost {
-				if h, ok := hosts[rootID.HostName]; ok {
-					h.IsProblem = true
-					h.IsImpact = false
-					h.Impacts = impactNames
-					h.EffectiveBusinessImpact = maxBI
-				}
-			} else if s, ok := services[g.nodeSvcKeys[root]]; ok {
-				s.IsProblem = true
-				s.IsImpact = false
-				s.Impacts = impactNames
-				s.EffectiveBusinessImpact = maxBI
-			}
-		}
-
-		// Sort SourceProblems only on touched objects that have >1 source.
-		for name := range touchedHosts {
-			if h := hosts[name]; len(h.SourceProblems) > 1 {
-				sort.Strings(h.SourceProblems)
-			}
-		}
-		for k := range touchedSvcs {
-			if s := services[k]; len(s.SourceProblems) > 1 {
-				sort.Strings(s.SourceProblems)
+	}
+	for k := range touchedSvcs {
+		if s := services[k]; s != nil && s.State.IsProblem() {
+			if idx, ok := g.nodeIndex[ServiceNode(k.HostName, k.Description)]; ok && !g.isProbNode[idx] {
+				g.isProbNode[idx] = true
+				g.unhealthy = append(g.unhealthy, idx)
 			}
 		}
 	}
+}
 
+func (g *DependencyGraph) clearScratchFlags() {
+	for _, u := range g.unhealthy {
+		g.isProbNode[u] = false
+		g.isRoot[u] = false
+		g.reachable[u] = false
+	}
+	for _, u := range g.cycleCand {
+		if g.inCycleCand != nil {
+			g.inCycleCand[u] = false
+		}
+	}
+}
+
+func (g *DependencyGraph) findDirectRootsAndBFS(
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	periods *timeperiod.Evaluator,
+	now time.Time,
+	filterDeps bool,
+) {
+	for _, u := range g.unhealthy {
+		hasUpProb := false
+		ups := g.upIdx[u]
+		var upM []int32
+		if g.hasDepMeta {
+			upM = g.upMeta[u]
+		}
+		for i, up := range ups {
+			if !g.isProbNode[up] {
+				continue
+			}
+			metaIdx := int32(-1)
+			if upM != nil {
+				metaIdx = upM[i]
+			}
+			if g.edgeActive(metaIdx, up, hosts, services, periods, now, filterDeps) {
+				hasUpProb = true
+				break
+			}
+		}
+		if !hasUpProb {
+			g.isRoot[u] = true
+			g.roots = append(g.roots, u)
+			g.reachable[u] = true
+			g.queue = append(g.queue, u)
+		}
+	}
+
+	for head := 0; head < len(g.queue); head++ {
+		cur := g.queue[head]
+		downs := g.downIdx[cur]
+		var downM []int32
+		if g.hasDepMeta {
+			downM = g.downMeta[cur]
+		}
+		for i, nxt := range downs {
+			if !g.isProbNode[nxt] || g.reachable[nxt] {
+				continue
+			}
+			metaIdx := int32(-1)
+			if downM != nil {
+				metaIdx = downM[i]
+			}
+			if !g.edgeActive(metaIdx, cur, hosts, services, periods, now, filterDeps) {
+				continue
+			}
+			g.reachable[nxt] = true
+			g.queue = append(g.queue, nxt)
+		}
+	}
+}
+
+func (g *DependencyGraph) propagateRootImpacts(
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	touchedHosts map[string]hostImpactSnap,
+	touchedSvcs map[domain.ServiceKey]svcImpactSnap,
+	periods *timeperiod.Evaluator,
+	now time.Time,
+	filterDeps bool,
+) {
+	baseBI := func(idx uint32) domain.BusinessImpact {
+		id := g.nodeIDs[idx]
+		if id.ObjectType == domain.ObjectHost {
+			if h, ok := hosts[id.HostName]; ok {
+				return h.BusinessImpact
+			}
+		} else if s, ok := services[g.nodeSvcKeys[idx]]; ok {
+			return s.BusinessImpact
+		}
+		return domain.ImpactMinimal
+	}
+
+	for _, root := range g.roots {
+		g.gen++
+		if g.gen == 0 {
+			clear(g.visitedGen)
+			g.gen = 1
+		}
+		gen := g.gen
+		g.visitedGen[root] = gen
+		g.queue = g.queue[:0]
+		g.queue = append(g.queue, root)
+		g.impactedBuf = g.impactedBuf[:0]
+
+		for head := 0; head < len(g.queue); head++ {
+			cur := g.queue[head]
+			downs := g.downIdx[cur]
+			var downM []int32
+			if g.hasDepMeta {
+				downM = g.downMeta[cur]
+			}
+			for i, nxt := range downs {
+				if g.visitedGen[nxt] == gen || !g.isProbNode[nxt] {
+					continue
+				}
+				metaIdx := int32(-1)
+				if downM != nil {
+					metaIdx = downM[i]
+				}
+				if !g.edgeActive(metaIdx, cur, hosts, services, periods, now, filterDeps) {
+					continue
+				}
+				g.visitedGen[nxt] = gen
+				if g.isRoot[nxt] {
+					continue
+				}
+				g.impactedBuf = append(g.impactedBuf, nxt)
+				g.queue = append(g.queue, nxt)
+			}
+		}
+
+		rootStr := g.nodeStrs[root]
+		maxBI := baseBI(root)
+		var impactNames []string
+		if len(g.impactedBuf) > 0 {
+			impactNames = make([]string, 0, len(g.impactedBuf))
+			for _, imp := range g.impactedBuf {
+				impactNames = append(impactNames, g.nodeStrs[imp])
+				if bi := baseBI(imp); bi > maxBI {
+					maxBI = bi
+				}
+				impID := g.nodeIDs[imp]
+				if impID.ObjectType == domain.ObjectHost {
+					if h, ok := hosts[impID.HostName]; ok {
+						h.IsImpact = true
+						h.SourceProblems = appendUnique(h.SourceProblems, rootStr)
+					}
+				} else if s, ok := services[g.nodeSvcKeys[imp]]; ok {
+					s.IsImpact = true
+					s.SourceProblems = appendUnique(s.SourceProblems, rootStr)
+				}
+			}
+			sort.Strings(impactNames)
+		}
+
+		rootID := g.nodeIDs[root]
+		if rootID.ObjectType == domain.ObjectHost {
+			if h, ok := hosts[rootID.HostName]; ok {
+				h.IsProblem = true
+				h.IsImpact = false
+				h.SourceProblems = nil
+				h.Impacts = impactNames
+				h.EffectiveBusinessImpact = maxBI
+			}
+		} else if s, ok := services[g.nodeSvcKeys[root]]; ok {
+			s.IsProblem = true
+			s.IsImpact = false
+			s.SourceProblems = nil
+			s.Impacts = impactNames
+			s.EffectiveBusinessImpact = maxBI
+		}
+	}
+
+	// Sort SourceProblems only on touched objects that have >1 source.
+	for name := range touchedHosts {
+		if h := hosts[name]; len(h.SourceProblems) > 1 {
+			sort.Strings(h.SourceProblems)
+		}
+	}
+	for k := range touchedSvcs {
+		if s := services[k]; len(s.SourceProblems) > 1 {
+			sort.Strings(s.SourceProblems)
+		}
+	}
+}
+
+func diffTouchedNodes(
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	touchedHosts map[string]hostImpactSnap,
+	touchedSvcs map[domain.ServiceKey]svcImpactSnap,
+) AnalysisResult {
 	var res AnalysisResult
 	for name, prev := range touchedHosts {
 		h := hosts[name]
@@ -512,6 +814,161 @@ func Analyze(
 		return cmp.Compare(a.Description, b.Description)
 	})
 	return res
+}
+
+// electCycleRoots computes Tarjan SCC condensation over g.cycleCand and elects the
+// lexicographically smallest node in every source SCC as a deterministic root problem.
+func (g *DependencyGraph) electCycleRoots(
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	periods *timeperiod.Evaluator,
+	now time.Time,
+	filterDeps bool,
+) {
+	nNodes := len(g.nodeIDs)
+	if len(g.inCycleCand) < nNodes {
+		g.inCycleCand = make([]bool, nNodes)
+		g.sccIndex = make([]int32, nNodes)
+		g.sccLow = make([]int32, nNodes)
+		g.sccOnStack = make([]bool, nNodes)
+		g.sccID = make([]int32, nNodes)
+	}
+	for _, u := range g.cycleCand {
+		g.inCycleCand[u] = true
+		g.sccIndex[u] = -1
+		g.sccLow[u] = -1
+		g.sccOnStack[u] = false
+		g.sccID[u] = -1
+	}
+
+	g.sccStack = g.sccStack[:0]
+	var nextIndex int32
+	var sccCount int32
+	var sccMinNode []uint32
+
+	// Sort candidates deterministically before Tarjan traversal.
+	slices.SortFunc(g.cycleCand, func(a, b uint32) int {
+		return cmp.Compare(g.nodeStrs[a], g.nodeStrs[b])
+	})
+
+	for _, start := range g.cycleCand {
+		if g.sccIndex[start] != -1 {
+			continue
+		}
+		g.sccIndex[start] = nextIndex
+		g.sccLow[start] = nextIndex
+		nextIndex++
+		g.sccStack = append(g.sccStack, start)
+		g.sccOnStack[start] = true
+		g.sccFrames = append(g.sccFrames[:0], tarjanFrame{node: start, edgePos: 0})
+
+		for len(g.sccFrames) > 0 {
+			top := &g.sccFrames[len(g.sccFrames)-1]
+			u := top.node
+			downs := g.downIdx[u]
+			var downM []int32
+			if g.hasDepMeta {
+				downM = g.downMeta[u]
+			}
+			advanced := false
+			for top.edgePos < len(downs) {
+				ei := top.edgePos
+				top.edgePos++
+				v := downs[ei]
+				if !g.inCycleCand[v] {
+					continue
+				}
+				metaIdx := int32(-1)
+				if downM != nil {
+					metaIdx = downM[ei]
+				}
+				if !g.edgeActive(metaIdx, u, hosts, services, periods, now, filterDeps) {
+					continue
+				}
+				if g.sccIndex[v] == -1 {
+					g.sccIndex[v] = nextIndex
+					g.sccLow[v] = nextIndex
+					nextIndex++
+					g.sccStack = append(g.sccStack, v)
+					g.sccOnStack[v] = true
+					g.sccFrames = append(g.sccFrames, tarjanFrame{node: v, edgePos: 0})
+					advanced = true
+					break
+				} else if g.sccOnStack[v] && g.sccIndex[v] < g.sccLow[u] {
+					g.sccLow[u] = g.sccIndex[v]
+				}
+			}
+			if advanced {
+				continue
+			}
+
+			// Finished exploring u.
+			if g.sccLow[u] == g.sccIndex[u] {
+				id := sccCount
+				sccCount++
+				minNode := u
+				for {
+					w := g.sccStack[len(g.sccStack)-1]
+					g.sccStack = g.sccStack[:len(g.sccStack)-1]
+					g.sccOnStack[w] = false
+					g.sccID[w] = id
+					if g.nodeStrs[w] < g.nodeStrs[minNode] {
+						minNode = w
+					}
+					if w == u {
+						break
+					}
+				}
+				sccMinNode = append(sccMinNode, minNode)
+			}
+
+			g.sccFrames = g.sccFrames[:len(g.sccFrames)-1]
+			if len(g.sccFrames) > 0 {
+				parent := g.sccFrames[len(g.sccFrames)-1].node
+				if g.sccLow[u] < g.sccLow[parent] {
+					g.sccLow[parent] = g.sccLow[u]
+				}
+			}
+		}
+	}
+
+	// Mark SCCs that have an incoming active edge from a different SCC in cycleCand.
+	hasIncoming := make([]bool, sccCount)
+	for _, u := range g.cycleCand {
+		su := g.sccID[u]
+		downs := g.downIdx[u]
+		var downM []int32
+		if g.hasDepMeta {
+			downM = g.downMeta[u]
+		}
+		for i, v := range downs {
+			if !g.inCycleCand[v] {
+				continue
+			}
+			sv := g.sccID[v]
+			if su == sv {
+				continue
+			}
+			metaIdx := int32(-1)
+			if downM != nil {
+				metaIdx = downM[i]
+			}
+			if g.edgeActive(metaIdx, u, hosts, services, periods, now, filterDeps) {
+				hasIncoming[sv] = true
+			}
+		}
+	}
+
+	for id := int32(0); id < sccCount; id++ {
+		if hasIncoming[id] {
+			continue
+		}
+		r := sccMinNode[id]
+		if !g.isRoot[r] {
+			g.isRoot[r] = true
+			g.roots = append(g.roots, r)
+		}
+	}
 }
 
 func appendUnique(slice []string, item string) []string {

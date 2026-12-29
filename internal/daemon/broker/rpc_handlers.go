@@ -4,7 +4,6 @@ package broker
 
 import (
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -17,53 +16,23 @@ func (d *Daemon) Handler() http.Handler {
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 	schedulerOnly := []string{string(domain.RoleScheduler)}
 
-	mux.Handle("GET /rpc/ping", d.wrapAuth(http.HandlerFunc(d.handlePing)))
-	mux.Handle("POST /rpc/config", d.wrapAuth(http.HandlerFunc(d.handlePushConfig), arbiterOnly...))
-	mux.Handle("POST /rpc/retention", d.wrapAuth(http.HandlerFunc(d.handleRetention), schedulerOnly...))
+	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
+	mux.Handle("POST /rpc/retention", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, schedulerOnly...)(http.HandlerFunc(d.handleRetention)))
 	return rpc.RequestIDMiddleware(mux)
-}
-
-func envAllowInsecureRPC() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_ALLOW_INSECURE_RPC")))
-	return v == "1" || v == "true" || v == "yes"
-}
-
-func (d *Daemon) wrapAuth(next http.Handler, allowedRoles ...string) http.Handler {
-	opts := d.opts.AuthOptions
-	if d.opts.Token == "" && len(opts.RoleTokens) == 0 && !opts.RequireMTLS && !opts.AllowInsecure && !opts.AllowLoopback {
-		opts.AllowLoopback = true
-		if envAllowInsecureRPC() {
-			opts.AllowInsecure = true
-		}
-	}
-
-	enforceRoles := len(allowedRoles) > 0 && (len(opts.RoleTokens) > 0 || opts.RequireMTLS || len(opts.AllowedRoles) > 0)
-	if enforceRoles {
-		opts.AllowedRoles = allowedRoles
-		return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, next)
-	}
-
-	inner := next
-	if len(allowedRoles) > 0 {
-		roleGuard := rpc.RoleAuthMiddleware(allowedRoles...)(next)
-		inner = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.TrimSpace(r.Header.Get(rpc.RoleHeader)) != "" || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0) {
-				roleGuard.ServeHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-	return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, inner)
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
 	info := d.Info()
+	d.mu.RLock()
+	maxSchedEpoch := d.maxSchedulerEpochLocked()
+	d.mu.RUnlock()
 	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-		Info:        info,
-		ConfigHash:  info.ConfigHash,
-		Stats:       info.Stats,
-		LeaderEpoch: d.leaderEpoch.Load(),
+		Info:           info,
+		ConfigHash:     info.ConfigHash,
+		Stats:          info.Stats,
+		LeaderEpoch:    d.leaderEpoch.Load(),
+		SchedulerEpoch: maxSchedEpoch,
 	})
 }
 
@@ -74,8 +43,23 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	curLeader := d.leaderEpoch.Load()
+	if curLeader > 0 && req.LeaderEpoch == 0 {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing leader epoch"})
+		return
+	}
 	if req.LeaderEpoch > 0 && req.LeaderEpoch < curLeader {
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return
+	}
+	d.mu.RLock()
+	curMaxSched := d.maxSchedulerEpochLocked()
+	d.mu.RUnlock()
+	if curMaxSched > 0 && req.SchedulerEpoch == 0 {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing scheduler epoch"})
+		return
+	}
+	if req.SchedulerEpoch > 0 && curMaxSched > 0 && req.SchedulerEpoch < curMaxSched {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale scheduler epoch"})
 		return
 	}
 	if req.LeaderEpoch > curLeader {
@@ -88,20 +72,38 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	d.configHash = req.ConfigHash
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	d.receivers = append([]rpc.PeerEndpoint(nil), req.Peers.Receivers...)
-	if req.Peers.ArbiterURL != "" {
+	if len(req.Peers.Arbiters) > 0 {
+		var peerArbs []string
+		for _, a := range req.Peers.Arbiters {
+			peerArbs = append(peerArbs, a.BaseURL())
+		}
+		primary := strings.TrimRight(strings.TrimSpace(req.Peers.ArbiterURL), "/")
+		d.arbiterURLs = mergeArbiterURLs(nil, primary, peerArbs...)
+		if primary != "" {
+			if primary != d.arbiterURL {
+				d.arbiterURL = primary
+				d.arbiterVerifiedAt = time.Time{}
+			}
+		} else if len(d.arbiterURLs) > 0 {
+			found := false
+			for _, u := range d.arbiterURLs {
+				if u == d.arbiterURL {
+					found = true
+					break
+				}
+			}
+			if !found {
+				d.arbiterURL = d.arbiterURLs[0]
+				d.arbiterVerifiedAt = time.Time{}
+			}
+		}
+	} else if req.Peers.ArbiterURL != "" {
 		newArb := strings.TrimRight(strings.TrimSpace(req.Peers.ArbiterURL), "/")
 		if newArb != d.arbiterURL {
 			d.arbiterURL = newArb
 			d.arbiterVerifiedAt = time.Time{}
 		}
 		d.arbiterURLs = mergeArbiterURLs(d.arbiterURLs, d.arbiterURL)
-	}
-	if len(req.Peers.Arbiters) > 0 {
-		var peerArbs []string
-		for _, a := range req.Peers.Arbiters {
-			peerArbs = append(peerArbs, a.BaseURL())
-		}
-		d.arbiterURLs = mergeArbiterURLs(d.arbiterURLs, d.arbiterURL, peerArbs...)
 	}
 	if req.Peers.HostRoutes != nil {
 		d.hostRoutes = req.Peers.HostRoutes
@@ -122,6 +124,28 @@ func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	curLeader := d.leaderEpoch.Load()
+	if curLeader > 0 && req.LeaderEpoch == 0 {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing leader epoch"})
+		return
+	}
+	if req.LeaderEpoch > 0 && req.LeaderEpoch < curLeader {
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return
+	}
+	if req.SchedulerName != "" {
+		d.mu.RLock()
+		curSchedEpoch := d.schedulerEpoch[req.SchedulerName]
+		d.mu.RUnlock()
+		if curSchedEpoch > 0 && req.SchedulerEpoch == 0 {
+			rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing scheduler epoch"})
+			return
+		}
+		if req.SchedulerEpoch > 0 && curSchedEpoch > 0 && req.SchedulerEpoch < curSchedEpoch {
+			rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale scheduler epoch"})
+			return
+		}
 	}
 	if d.store == nil {
 		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "store not configured"})

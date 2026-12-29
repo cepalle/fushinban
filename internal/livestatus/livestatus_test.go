@@ -8,6 +8,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"strconv"
 	"strings"
@@ -217,6 +218,165 @@ func TestExecute_TablesFiltersStatsAndFormats(t *testing.T) {
 	}
 }
 
+type narrowQueryStore struct {
+	QueryStore
+}
+
+func TestExecute_OperatorsHeadersCustomVarsLogAndStatus(t *testing.T) {
+	ctx := context.Background()
+	st := seedTestStore(t)
+	now := time.Unix(1700001000, 0).UTC()
+
+	// Seed custom vars on a host and service plus state history for log table.
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "db-01", Alias: "Primary DB", Address: "10.0.3.10", Realm: "Europe",
+		HostGroups: []string{"Databases", "prod"}, State: domain.HostUp, StateType: domain.StateHard,
+		Output: "OK - db up", BusinessImpact: domain.ImpactCritical, EffectiveBusinessImpact: domain.ImpactCritical,
+		CustomVars: map[string]string{"ENV": "prod", "TOKEN": "s3cr3t"},
+		LastCheck:  &now, UpdatedAt: now,
+	})
+	_ = st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "db-01", Description: "Postgres", Realm: "Europe",
+		ServiceGroups: []string{"db-tier"}, State: domain.ServiceOK, StateType: domain.StateHard,
+		Output: "OK", CustomVars: map[string]string{"PORT": "5432"},
+		LastCheck: &now, UpdatedAt: now,
+	})
+	_ = st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: "payment-gw-01", State: "DOWN",
+		StateType: domain.StateHard, Attempt: 3, Output: "CRITICAL - link down", OccurredAt: now.Add(-time.Minute),
+	})
+	_ = st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectService, HostName: "db-01", ServiceDesc: "Postgres", State: "WARNING",
+		StateType: domain.StateSoft, Attempt: 1, Output: "slow query token=abc", OccurredAt: now,
+	})
+
+	// 1. New operators: ~~, !~~, =~, !=~ (including slice column groups).
+	res, err := Execute(ctx, st, strings.Join([]string{
+		"GET hosts",
+		"Columns: name",
+		"Filter: alias ~~ ^primary",
+		"Filter: realm =~ europe",
+		"Filter: groups =~ databases",
+		"Filter: name !=~ web-01",
+		"Filter: alias !~~ gateway",
+	}, "\n"))
+	if err != nil || res.Count != 1 || res.Rows[0][0] != "db-01" {
+		t.Fatalf("new operators failed: res=%+v err=%v", res, err)
+	}
+
+	// 2. Negate and double Negate.
+	negRes, err := Execute(ctx, st, strings.Join([]string{
+		"GET hosts",
+		"Columns: name",
+		"Filter: realm =~ europe",
+		"Negate:",
+		"Sort: name asc",
+	}, "\n"))
+	if err != nil || negRes.Count != 2 || negRes.Rows[0][0] != "checkout-01" || negRes.Rows[1][0] != "payment-gw-01" {
+		t.Fatalf("Negate+Sort failed: res=%+v err=%v", negRes, err)
+	}
+	dblNegRes, err := Execute(ctx, st, "GET hosts\nColumns: name\nFilter: name = db-01\nNegate:\nNegate:\n")
+	if err != nil || dblNegRes.Count != 1 || dblNegRes.Rows[0][0] != "db-01" {
+		t.Fatalf("double Negate failed: res=%+v err=%v", dblNegRes, err)
+	}
+
+	// 3. StatsNegate.
+	snRes, err := Execute(ctx, st, "GET hosts\nStats: state = 0\nStatsNegate:\n")
+	if err != nil || snRes.Count != 1 || snRes.Rows[0][0] != 2 {
+		t.Fatalf("StatsNegate expected 2 non-UP hosts, got res=%+v err=%v", snRes, err)
+	}
+
+	// 4. Sort + Offset + Limit (multi-column sort tie-breaker).
+	pageRes, err := Execute(ctx, st, strings.Join([]string{
+		"GET hosts",
+		"Columns: name state",
+		"Sort: state desc",
+		"Sort: name asc",
+		"Offset: 1",
+		"Limit: 2",
+	}, "\n"))
+	if err != nil || pageRes.Count != 2 || pageRes.Rows[0][0] != "payment-gw-01" || pageRes.Rows[1][0] != "db-01" {
+		t.Fatalf("Sort+Offset+Limit failed: res=%+v err=%v", pageRes, err)
+	}
+	// Offset past end returns 0 rows cleanly.
+	emptyRes, err := Execute(ctx, st, "GET hosts\nColumns: name\nOffset: 99\n")
+	if err != nil || emptyRes.Count != 0 {
+		t.Fatalf("Offset past end expected 0 rows, got res=%+v err=%v", emptyRes, err)
+	}
+
+	// 5. Separators header in CSV mode (dataset=\n(10), field=|(124), list=,(44), hostsvc=:(58)).
+	sepRes, err := Execute(ctx, st, strings.Join([]string{
+		"GET hosts",
+		"Columns: name groups",
+		"Filter: name = db-01",
+		"OutputFormat: csv",
+		"ColumnHeaders: on",
+		"Separators: 10 124 44 58",
+	}, "\n"))
+	if err != nil {
+		t.Fatalf("Separators query failed: %v", err)
+	}
+	sepWire := string(FormatResponse(sepRes, "csv", false))
+	wantWire := "name|groups\ndb-01|Databases,prod\n"
+	if sepWire != wantWire {
+		t.Fatalf("Separators output = %q, want %q", sepWire, wantWire)
+	}
+
+	// 6. custom_variables on hosts & services for admin (unredacted + filterable).
+	cvRes, err := ExecuteWithOptions(ctx, st,
+		"GET hosts\nColumns: name custom_variables\nFilter: custom_variables ~~ token=s3cr3t\n",
+		ExecuteOptions{Role: "admin"},
+	)
+	if err != nil || cvRes.Count != 1 || cvRes.Rows[0][0] != "db-01" {
+		t.Fatalf("admin host custom_variables query failed: res=%+v err=%v", cvRes, err)
+	}
+	cvMap, ok := cvRes.Rows[0][1].(map[string]string)
+	if !ok || cvMap["ENV"] != "prod" || cvMap["TOKEN"] != "s3cr3t" {
+		t.Fatalf("unexpected admin custom_variables value: %#v", cvRes.Rows[0][1])
+	}
+	svcCV, err := ExecuteWithOptions(ctx, st,
+		"GET services\nColumns: host_name description custom_variables\nFilter: description = Postgres\n",
+		ExecuteOptions{Role: "admin"},
+	)
+	if err != nil || svcCV.Count != 1 {
+		t.Fatalf("admin service custom_variables query failed: res=%+v err=%v", svcCV, err)
+	}
+	if sm, ok := svcCV.Rows[0][2].(map[string]string); !ok || sm["PORT"] != "5432" {
+		t.Fatalf("unexpected admin service custom_variables: %#v", svcCV.Rows[0][2])
+	}
+
+	// 7. status table extended MK-Livestatus columns.
+	stRes, err := Execute(ctx, st, "GET status\nColumns: program_start num_hosts num_services enable_notifications accept_passive_host_checks accept_passive_service_checks livestatus_version\n")
+	if err != nil || stRes.Count != 1 {
+		t.Fatalf("status extended query failed: res=%+v err=%v", stRes, err)
+	}
+	row := stRes.Rows[0]
+	if row[0].(int64) <= 0 || row[1] != 4 || row[2] != 4 || row[3] != 1 || row[4] != 1 || row[5] != 1 || row[6] == "" {
+		t.Fatalf("unexpected status extended row: %#v", row)
+	}
+
+	// 8. log table backed by HistoryStore (and empty when store lacks HistoryStore).
+	logRes, err := ExecuteWithOptions(ctx, st,
+		"GET log\nColumns: type host_name service_description state plugin_output\nSort: time asc\n",
+		ExecuteOptions{Role: "admin"},
+	)
+	if err != nil || logRes.Count != 2 {
+		t.Fatalf("log query failed: res=%+v err=%v", logRes, err)
+	}
+	if logRes.Rows[0][0] != "HOST ALERT" || logRes.Rows[0][1] != "payment-gw-01" || logRes.Rows[0][4] != "CRITICAL - link down" {
+		t.Fatalf("unexpected first log row: %#v", logRes.Rows[0])
+	}
+	if logRes.Rows[1][0] != "SERVICE ALERT" || logRes.Rows[1][2] != "Postgres" || logRes.Rows[1][4] != "slow query token=abc" {
+		t.Fatalf("unexpected second log row: %#v", logRes.Rows[1])
+	}
+
+	narrow := narrowQueryStore{QueryStore: st}
+	narrowLog, err := Execute(ctx, narrow, "GET log\nColumns: host_name\n")
+	if err != nil || narrowLog.Count != 0 {
+		t.Fatalf("narrow store without HistoryStore expected 0 log rows, got res=%+v err=%v", narrowLog, err)
+	}
+}
+
 func readFixed16Response(t *testing.T, r *bufio.Reader) (int, []byte) {
 	t.Helper()
 	hdr := make([]byte, 16)
@@ -374,5 +534,58 @@ func TestTCPServer_KeepAliveConcurrentAndErrors(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("TCPServer did not shut down promptly on context cancel")
+	}
+}
+
+func TestExactNumericSortComparison(t *testing.T) {
+	t0 := time.Date(2026, 12, 29, 10, 0, 0, 1, time.UTC)
+	t1 := time.Date(2026, 12, 29, 10, 0, 0, 2, time.UTC)
+	cases := []struct {
+		name string
+		a, b any
+		want int
+	}{
+		{"int64 max vs max-1", int64(math.MaxInt64 - 1), int64(math.MaxInt64), -1},
+		{"uint64 max vs max-1", uint64(math.MaxUint64), uint64(math.MaxUint64 - 1), 1},
+		{"int64 neg vs uint64", int64(-1), uint64(0), -1},
+		{"int64 max vs float64(max)", int64(math.MaxInt64), float64(math.MaxInt64), -1},
+		{"uint64 max vs float64(max)", uint64(math.MaxUint64), float64(math.MaxUint64), -1},
+		{"int64 vs fractional float", int64(5), 5.5, -1},
+		{"time 1ns apart", t0, t1, -1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := compareSortValues(tc.a, tc.b); got != tc.want {
+				t.Fatalf("compareSortValues(%v, %v) = %d, want %d", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCustomSeparatorsSanitizeDelimiters(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name:       "inj|host",
+		Output:     "line1\nline2|col2",
+		HostGroups: []string{"grp,a", "grp|b\nc"},
+		State:      domain.HostUp,
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ExecuteWithOptions(ctx, st, strings.Join([]string{
+		"GET hosts",
+		"Columns: name output groups",
+		"OutputFormat: csv",
+		"Separators: 10 124 44 58",
+	}, "\n"), ExecuteOptions{Role: "admin"})
+	if err != nil {
+		t.Fatalf("ExecuteWithOptions failed: %v", err)
+	}
+	wire := string(FormatResponse(res, "csv", false))
+	want := "inj host|line1 line2 col2|grp a,grp b c\n"
+	if wire != want {
+		t.Fatalf("sanitized CSV wire = %q, want %q", wire, want)
 	}
 }

@@ -17,6 +17,8 @@ import {
 import { api } from '../api/client';
 import type { AuthUser, MigrationReport } from '../api/types';
 
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+
 const LEGACY_SAMPLE_CFG = `# Legacy Shinken 2.x / Nagios 3.4 Client Configuration Sample
 interval_length=60
 
@@ -94,12 +96,38 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
+    const encoder = new TextEncoder();
     const next: Record<string, string> = { ...uploadedFiles };
+    let totalBytes = Object.values(next).reduce((sum, txt) => sum + encoder.encode(txt).byteLength, 0);
+    const errors: string[] = [];
+
     for (const file of Array.from(fileList)) {
-      next[file.name] = await file.text();
+      if (!file.name.toLowerCase().endsWith('.cfg')) {
+        errors.push(`${file.name}: only .cfg files are supported`);
+        continue;
+      }
+      if (file.size > MAX_UPLOAD_BYTES || totalBytes + file.size > MAX_UPLOAD_BYTES) {
+        errors.push(`${file.name}: exceeds 4 MB upload limit`);
+        continue;
+      }
+      try {
+        const text = await file.text();
+        const byteLen = encoder.encode(text).byteLength;
+        if (totalBytes + byteLen > MAX_UPLOAD_BYTES) {
+          errors.push(`${file.name}: exceeds 4 MB upload limit`);
+          continue;
+        }
+        next[file.name] = text;
+        totalBytes += byteLen;
+      } catch (err) {
+        errors.push(
+          `${file.name}: failed to read file (${err instanceof Error ? err.message : 'read error'})`,
+        );
+      }
     }
+
     setUploadedFiles(next);
-    setErrorMsg('');
+    setErrorMsg(errors.join('; '));
     setSuccessMsg('');
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -143,6 +171,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
         void qc.invalidateQueries({ queryKey: ['config'] });
         void qc.invalidateQueries({ queryKey: ['config-files'] });
         void qc.invalidateQueries({ queryKey: ['config-revisions'] });
+        void qc.invalidateQueries({ queryKey: ['topology'] });
         void qc.invalidateQueries({ queryKey: ['overview'] });
         void qc.invalidateQueries({ queryKey: ['hosts'] });
         void qc.invalidateQueries({ queryKey: ['services'] });
@@ -186,7 +215,7 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
             ref={fileInputRef}
             type="file"
             multiple
-            accept=".cfg,.conf,.txt"
+            accept=".cfg"
             onChange={handleFileUpload}
             className="hidden"
             aria-label="Upload legacy cfg files"
@@ -293,7 +322,10 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
           </div>
 
           {errorMsg && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-700 dark:text-rose-300">
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-700 dark:text-rose-300"
+            >
               {errorMsg}
             </div>
           )}

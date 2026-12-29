@@ -620,11 +620,16 @@ define host {
 	}
 	mu.Unlock()
 
-	// Primary recovers -> spare stands down cleanly without pushing.
+	// Primary recovers -> 1st healthy ping holds spare active (failback hysteresis);
+	// 2nd consecutive healthy ping stands spare down cleanly without pushing.
 	primaryDown.Store(false)
 	spareArb.Reconcile(ctx)
+	if !spareArb.Active() {
+		t.Fatal("expected spare arbiter to remain active after only 1 healthy ping (failback hysteresis)")
+	}
+	spareArb.Reconcile(ctx)
 	if spareArb.Active() {
-		t.Fatal("expected spare arbiter to stand down active=false when primary recovers")
+		t.Fatal("expected spare arbiter to stand down active=false after 2 consecutive healthy pings")
 	}
 	mu.Lock()
 	if len(pushedArbiters) != 2 {

@@ -24,16 +24,22 @@ type TimeRange struct {
 	EndMin   int `json:"end_min"`
 }
 
-// DateException models specific calendar dates, month-days, or nth weekdays.
+// DateException models specific calendar dates, ranges, month-days, day-of-month, or nth weekdays.
 type DateException struct {
-	Kind    DateExceptionKind `json:"kind"` // DateExceptionExactDate, DateExceptionMonthDay, DateExceptionNthWeekday
-	Year    int               `json:"year,omitempty"`
-	Month   time.Month        `json:"month,omitempty"`
-	Day     int               `json:"day,omitempty"`
-	Weekday time.Weekday      `json:"weekday,omitempty"`
-	Nth     int               `json:"nth,omitempty"` // positive (1st..5th) or negative (-1 last)
-	Ranges  []TimeRange       `json:"ranges"`
-	Raw     string            `json:"raw"`
+	Kind         DateExceptionKind `json:"kind"` // exact_date, month_day, nth_weekday, date_range, month_day_range, day_of_month, day_range, nth_weekday_any_month
+	Year         int               `json:"year,omitempty"`
+	Month        time.Month        `json:"month,omitempty"`
+	Day          int               `json:"day,omitempty"`
+	Weekday      time.Weekday      `json:"weekday,omitempty"`
+	Nth          int               `json:"nth,omitempty"` // positive (1st..5th) or negative (-1 last)
+	EndYear      int               `json:"end_year,omitempty"`
+	EndMonth     time.Month        `json:"end_month,omitempty"`
+	EndDay       int               `json:"end_day,omitempty"`
+	EndWeekday   time.Weekday      `json:"end_weekday,omitempty"`
+	EndNth       int               `json:"end_nth,omitempty"`
+	SkipInterval int               `json:"skip_interval,omitempty"`
+	Ranges       []TimeRange       `json:"ranges"`
+	Raw          string            `json:"raw"`
 }
 
 // TimePeriod defines active monitoring or notification windows.
@@ -56,6 +62,7 @@ type Contact struct {
 	Name                        string            `json:"name"`
 	Alias                       string            `json:"alias"`
 	Email                       string            `json:"email"`
+	Pager                       string            `json:"pager,omitempty"`
 	HostNotificationPeriod      string            `json:"host_notification_period"`
 	ServiceNotificationPeriod   string            `json:"service_notification_period"`
 	HostNotificationOptions     []string          `json:"host_notification_options,omitempty"`
@@ -84,28 +91,32 @@ type NotificationWay struct {
 
 // ContactGroup groups contacts together.
 type ContactGroup struct {
-	Name    string   `json:"name"`
-	Alias   string   `json:"alias"`
-	Members []string `json:"members,omitempty"`
+	Name                string   `json:"name"`
+	Alias               string   `json:"alias"`
+	Members             []string `json:"members,omitempty"`
+	ContactGroupMembers []string `json:"contactgroup_members,omitempty"`
 }
 
 // HostGroup groups hosts together.
 type HostGroup struct {
-	Name    string   `json:"name"`
-	Alias   string   `json:"alias"`
-	Members []string `json:"members,omitempty"`
+	Name             string   `json:"name"`
+	Alias            string   `json:"alias"`
+	Members          []string `json:"members,omitempty"`
+	HostGroupMembers []string `json:"hostgroup_members,omitempty"`
 }
 
 // ServiceGroup groups services together.
 type ServiceGroup struct {
-	Name    string       `json:"name"`
-	Alias   string       `json:"alias"`
-	Members []ServiceKey `json:"members,omitempty"`
+	Name                string       `json:"name"`
+	Alias               string       `json:"alias"`
+	Members             []ServiceKey `json:"members,omitempty"`
+	ServiceGroupMembers []string     `json:"servicegroup_members,omitempty"`
 }
 
 // Host defines the immutable compiled configuration of a monitored host.
 type Host struct {
 	Name                 string            `json:"name"`
+	DisplayName          string            `json:"display_name,omitempty"`
 	Alias                string            `json:"alias"`
 	Address              string            `json:"address"`
 	Parents              []string          `json:"parents,omitempty"`
@@ -116,6 +127,8 @@ type Host struct {
 	RetryInterval        time.Duration     `json:"retry_interval"`
 	MaxCheckAttempts     int               `json:"max_check_attempts"`
 	CheckTimeout         time.Duration     `json:"check_timeout"`
+	CheckFreshness       bool              `json:"check_freshness,omitempty"`
+	FreshnessThreshold   time.Duration     `json:"freshness_threshold,omitempty"`
 	ActiveChecksEnabled  bool              `json:"active_checks_enabled"`
 	PassiveChecksEnabled bool              `json:"passive_checks_enabled"`
 	NotificationsEnabled bool              `json:"notifications_enabled"`
@@ -126,6 +139,9 @@ type Host struct {
 	Contacts             []string          `json:"contacts,omitempty"`
 	ContactGroups        []string          `json:"contact_groups,omitempty"`
 	FlapDetectionEnabled bool              `json:"flap_detection_enabled"`
+	FlapDetectionOptions []string          `json:"flap_detection_options,omitempty"`
+	StalkingOptions      []string          `json:"stalking_options,omitempty"`
+	InitialState         string            `json:"initial_state,omitempty"`
 	LowFlapThreshold     float64           `json:"low_flap_threshold"`
 	HighFlapThreshold    float64           `json:"high_flap_threshold"`
 	BusinessImpact       BusinessImpact    `json:"business_impact"`
@@ -160,6 +176,8 @@ type Service struct {
 	RetryInterval        time.Duration     `json:"retry_interval"`
 	MaxCheckAttempts     int               `json:"max_check_attempts"`
 	CheckTimeout         time.Duration     `json:"check_timeout"`
+	CheckFreshness       bool              `json:"check_freshness,omitempty"`
+	FreshnessThreshold   time.Duration     `json:"freshness_threshold,omitempty"`
 	ActiveChecksEnabled  bool              `json:"active_checks_enabled"`
 	PassiveChecksEnabled bool              `json:"passive_checks_enabled"`
 	IsVolatile           bool              `json:"is_volatile"`
@@ -171,6 +189,9 @@ type Service struct {
 	Contacts             []string          `json:"contacts,omitempty"`
 	ContactGroups        []string          `json:"contact_groups,omitempty"`
 	FlapDetectionEnabled bool              `json:"flap_detection_enabled"`
+	FlapDetectionOptions []string          `json:"flap_detection_options,omitempty"`
+	StalkingOptions      []string          `json:"stalking_options,omitempty"`
+	InitialState         string            `json:"initial_state,omitempty"`
 	LowFlapThreshold     float64           `json:"low_flap_threshold"`
 	HighFlapThreshold    float64           `json:"high_flap_threshold"`
 	BusinessImpact       BusinessImpact    `json:"business_impact"`

@@ -5,6 +5,7 @@ package packs
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -56,7 +58,8 @@ func NewEmbeddedRegistry() (*Registry, error) {
 const maxPackFileBytes = 1 << 20 // 1 MiB per pack file
 
 // LoadDir loads monitoring pack subdirectories from an on-disk directory into r,
-// merging with (or overriding) existing entries by canonical lowercase pack name.
+// failing with domain.ErrConflict if any pack name collides with an already
+// registered entry (canonical lowercase pack name).
 // It uses os.OpenRoot to prevent symlink escapes and bounds every file read to 1 MiB.
 func (r *Registry) LoadDir(dir string) error {
 	info, err := os.Stat(dir)
@@ -91,52 +94,75 @@ func readLimitedFile(fsys fs.FS, filePath string, maxBytes int64) ([]byte, error
 }
 
 func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
-	entries, err := fs.ReadDir(fsys, root)
-	if err != nil {
-		return err
+	loaded := make(map[string]domain.PackManifest)
+	walkRoot := root
+	if walkRoot == "" {
+		walkRoot = "."
 	}
 
-	loaded := make(map[string]domain.PackManifest, len(entries))
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
+	err := fs.WalkDir(fsys, walkRoot, func(curPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		dirName := entry.Name()
-		dirPath := dirName
-		if root != "." && root != "" {
-			dirPath = path.Join(root, dirName)
+		if !d.IsDir() {
+			return nil
+		}
+		metaPath := "pack.json"
+		if curPath != "." {
+			metaPath = path.Join(curPath, "pack.json")
+		}
+		if _, statErr := fs.Stat(fsys, metaPath); statErr != nil {
+			// Not a pack directory itself; continue descending to support nested subdirectories.
+			if errors.Is(statErr, fs.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("stat %s: %w", metaPath, statErr)
 		}
 
-		metaBytes, err := readLimitedFile(fsys, path.Join(dirPath, "pack.json"), maxPackFileBytes)
+		dirName := path.Base(curPath)
+		if curPath == "." {
+			dirName = "."
+		}
+		metaBytes, err := readLimitedFile(fsys, metaPath, maxPackFileBytes)
 		if err != nil {
-			return fmt.Errorf("read %s/pack.json: %w", dirName, err)
+			return fmt.Errorf("read %s: %w", metaPath, err)
 		}
 		var meta packMeta
 		if err := json.Unmarshal(metaBytes, &meta); err != nil {
-			return fmt.Errorf("parse %s/pack.json: %w", dirName, err)
+			return fmt.Errorf("parse %s: %w", metaPath, err)
 		}
 		name := strings.ToLower(strings.TrimSpace(meta.Name))
-		if name == "" {
+		if name == "" && dirName != "." {
 			name = strings.ToLower(dirName)
 		}
 		if !isValidPackName(name) {
-			return fmt.Errorf("invalid pack name %q in %s/pack.json", name, dirName)
+			return fmt.Errorf("invalid pack name %q in %s", name, metaPath)
+		}
+		if _, dup := loaded[name]; dup {
+			return fmt.Errorf("duplicate pack name %q in %s", name, curPath)
 		}
 
-		fileEntries, err := fs.ReadDir(fsys, dirPath)
-		if err != nil {
-			return fmt.Errorf("read dir %s: %w", dirPath, err)
-		}
 		files := make(map[string]string)
-		for _, fe := range fileEntries {
+		err = fs.WalkDir(fsys, curPath, func(fp string, fe fs.DirEntry, feErr error) error {
+			if feErr != nil {
+				return feErr
+			}
 			if fe.IsDir() || !strings.HasSuffix(strings.ToLower(fe.Name()), ".cfg") {
-				continue
+				return nil
 			}
-			content, err := readLimitedFile(fsys, path.Join(dirPath, fe.Name()), maxPackFileBytes)
-			if err != nil {
-				return fmt.Errorf("read %s/%s: %w", dirName, fe.Name(), err)
+			content, readErr := readLimitedFile(fsys, fp, maxPackFileBytes)
+			if readErr != nil {
+				return fmt.Errorf("read %s: %w", fp, readErr)
 			}
-			files[fe.Name()] = string(content)
+			relKey := fp
+			if curPath != "." {
+				relKey = strings.TrimPrefix(fp, curPath+"/")
+			}
+			files[relKey] = string(content)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 
 		loaded[name] = domain.PackManifest{
@@ -147,12 +173,21 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 			Tags:        append([]string(nil), meta.Tags...),
 			Files:       files,
 		}
+		return fs.SkipDir
+	})
+	if err != nil {
+		return err
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.packs == nil {
 		r.packs = make(map[string]domain.PackManifest, len(loaded))
+	}
+	for k := range loaded {
+		if _, exists := r.packs[k]; exists {
+			return fmt.Errorf("pack name collision: %q is already registered: %w", k, domain.ErrConflict)
+		}
 	}
 	for k, v := range loaded {
 		r.packs[k] = v
@@ -242,8 +277,9 @@ func (r *Registry) RenderPackFile(name string) (filename, content string, ok boo
 	return fmt.Sprintf("pack-%s.cfg", m.Name), buf.String(), true
 }
 
-// Install renders pack name and writes it as pack-<name>.cfg inside destDir,
-// creating destDir if needed and returning the written file path.
+// Install renders pack name and writes it atomically as pack-<name>.cfg inside destDir
+// using os.OpenRoot, rejecting symlinks and detecting object/command/template collisions
+// with existing .cfg files in destDir.
 func (r *Registry) Install(name, destDir string) (string, error) {
 	if r == nil {
 		return "", fmt.Errorf("pack registry not initialized: %w", domain.ErrInvalidConfig)
@@ -261,11 +297,142 @@ func (r *Registry) Install(name, destDir string) (string, error) {
 	if err := os.MkdirAll(destDir, 0o750); err != nil {
 		return "", fmt.Errorf("create pack destination %s: %w", destDir, err)
 	}
-	target := filepath.Join(destDir, filename)
-	if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
-		return "", fmt.Errorf("write pack file %s: %w", target, err)
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return "", fmt.Errorf("open pack destination %s: %w", destDir, err)
 	}
-	return target, nil
+	defer func() { _ = root.Close() }()
+
+	if info, lerr := root.Lstat(filename); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("pack target %q is a symlink: %w", filename, domain.ErrValidation)
+		}
+		if info.IsDir() {
+			return "", fmt.Errorf("pack target %q is a directory: %w", filename, domain.ErrValidation)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return "", fmt.Errorf("stat pack target %s: %w", filename, lerr)
+	}
+
+	if err := checkInstallCollisions(root.FS(), name, filename, content); err != nil {
+		return "", err
+	}
+	if err := writePackFileAtomic(root, filename, []byte(content), 0o600); err != nil {
+		return "", fmt.Errorf("write pack file %s: %w", filepath.Join(destDir, filename), err)
+	}
+	return filepath.Join(destDir, filename), nil
+}
+
+func checkInstallCollisions(fsys fs.FS, packName, targetFilename, content string) error {
+	parsed, err := config.ParseText(targetFilename, content)
+	if err != nil {
+		return fmt.Errorf("parse pack %q: %w", packName, err)
+	}
+	newKeys := make(map[string]string, len(parsed.Blocks))
+	for _, blk := range parsed.Blocks {
+		if key, label, ok := blockCollisionKey(blk); ok {
+			newKeys[key] = label
+		}
+	}
+	if len(newKeys) == 0 {
+		return nil
+	}
+
+	return fs.WalkDir(fsys, ".", func(curPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".cfg") {
+			return nil
+		}
+		if curPath == targetFilename {
+			return nil
+		}
+		data, readErr := readLimitedFile(fsys, curPath, maxPackFileBytes)
+		if readErr != nil {
+			return fmt.Errorf("read existing config %s: %w", curPath, readErr)
+		}
+		existing, parseErr := config.ParseBytes(curPath, data)
+		if parseErr != nil {
+			return nil //nolint:nilerr // intentionally skip unparseable existing .cfg during collision scan
+		}
+		for _, blk := range existing.Blocks {
+			key, _, ok := blockCollisionKey(blk)
+			if !ok {
+				continue
+			}
+			if label, collides := newKeys[key]; collides {
+				return fmt.Errorf("pack %q collides with existing %s in %s: %w", packName, label, curPath, domain.ErrConflict)
+			}
+		}
+		return nil
+	})
+}
+
+func blockCollisionKey(blk *config.RawBlock) (key, label string, ok bool) {
+	if blk == nil {
+		return "", "", false
+	}
+	if nameDir, hasName := blk.Directives["name"]; hasName && strings.TrimSpace(nameDir.Value) != "" {
+		tname := strings.TrimSpace(nameDir.Value)
+		return blk.Type + "\x00tpl\x00" + tname, blk.Type + " template " + fmt.Sprintf("%q", tname), true
+	}
+	spec, found := config.LookupObjectSpec(blk.Type)
+	if !found || !spec.DeduplicateByKey || len(spec.PrimaryKeys) == 0 {
+		return "", "", false
+	}
+	vals := make([]string, 0, len(spec.PrimaryKeys))
+	for _, pk := range spec.PrimaryKeys {
+		d, exists := blk.Directives[pk]
+		v := strings.TrimSpace(d.Value)
+		if !exists || v == "" {
+			return "", "", false
+		}
+		vals = append(vals, v)
+	}
+	joined := strings.Join(vals, "/")
+	return blk.Type + "\x00obj\x00" + joined, blk.Type + " " + fmt.Sprintf("%q", joined), true
+}
+
+func writePackFileAtomic(root *os.Root, filename string, data []byte, perm os.FileMode) error {
+	var tmpName string
+	var f *os.File
+	for attempt := 0; attempt < 16; attempt++ {
+		tmpName = fmt.Sprintf(".%s.tmp.%d.%d", filename, os.Getpid(), attempt)
+		var err error
+		f, err = root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	if f == nil {
+		return fmt.Errorf("failed to create temporary file for %s", filename)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = root.Remove(tmpName) //nolint:errcheck // best-effort cleanup of temp file on error
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpName, filename); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // Lazy-initialized default embedded registry for package-level backward compatibility.

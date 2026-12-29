@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -557,6 +558,16 @@ func TestReloadableTLS_ClientCARotationAndStrictVerification(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var clockMu sync.Mutex
+	fakeNow := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	cli.tlsRel.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return fakeNow
+	}
+	cli.tlsRel.mu.Lock()
+	cli.tlsRel.lastCACheck = fakeNow
+	cli.tlsRel.mu.Unlock()
 	ctx := context.Background()
 
 	// Initially trusts CA1 only.
@@ -567,13 +578,22 @@ func TestReloadableTLS_ClientCARotationAndStrictVerification(t *testing.T) {
 		t.Fatal("expected CA2 server to fail verification before CA rotation")
 	}
 
-	// Rotate CA file on disk to CA2 (bumped mtime) and verify same client picks it up live.
+	// Rotate CA file on disk to CA2 (bumped mtime). Within the 1s debounce window,
+	// ReloadableTLS does not re-stat on every handshake; once the interval elapses,
+	// the next connection automatically picks up CA2.
 	if err := os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca2DER}), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	future := time.Now().Add(5 * time.Second)
 	_ = os.Chtimes(caFile, future, future)
 	cli.CloseIdleConnections()
+
+	if _, err := cli.Ping(ctx, srv2.URL); err == nil {
+		t.Fatal("expected CA2 handshake to remain debounced immediately after rotation")
+	}
+	clockMu.Lock()
+	fakeNow = fakeNow.Add(defaultTLSStatInterval + 100*time.Millisecond)
+	clockMu.Unlock()
 
 	if resp, err := cli.Ping(ctx, srv2.URL); err != nil || resp.ConfigHash != "rotated" {
 		t.Fatalf("expected CA2 ping success after dynamic CA rotation, got resp=%+v err=%v", resp, err)
@@ -594,4 +614,62 @@ func TestReloadableTLS_ClientCARotationAndStrictVerification(t *testing.T) {
 	if err := verifyServerCertificateForHost(tls.ConnectionState{PeerCertificates: []*x509.Certificate{expiredCert}}, "", ca1Pool); err == nil {
 		t.Fatal("expected empty ServerName to fail verification")
 	}
+}
+
+func TestReloadableTLS_ConcurrentReloadAndDebounce(t *testing.T) {
+	pki := generateTestPKI(t)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	curNow := now
+
+	rel, err := NewReloadableTLSConfig(TLSConfig{
+		CertFile: pki.serverCertFile,
+		KeyFile:  pki.serverKeyFile,
+		CAFile:   pki.caFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%4 == 0 {
+				_ = rel.Reload()
+				return
+			}
+			if _, err := rel.getCert(); err != nil {
+				t.Errorf("getCert failed: %v", err)
+			}
+			if rel.getCAPool() == nil {
+				t.Error("getCAPool returned nil")
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Advance clock past statInterval and confirm concurrent callers remain race-free.
+	clockMu.Lock()
+	curNow = curNow.Add(2 * time.Second)
+	clockMu.Unlock()
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := rel.getCert(); err != nil {
+				t.Errorf("getCert after advance failed: %v", err)
+			}
+			if rel.getCAPool() == nil {
+				t.Error("getCAPool after advance returned nil")
+			}
+		}()
+	}
+	wg.Wait()
 }

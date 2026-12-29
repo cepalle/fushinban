@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -108,11 +109,16 @@ func Compile(raw *RawConfig) (*CompiledConfig, ValidationResult, error) {
 	valErrs, valWarns := Validate(cfg)
 
 	errs := make([]ValidationIssue, 0, len(inhIssues)+len(objIssues)+len(valErrs))
-	errs = append(errs, inhIssues...)
+	warns := make([]ValidationIssue, 0, len(objWarns)+len(valWarns))
+	for _, issue := range inhIssues {
+		if issue.Severity == "warning" {
+			warns = append(warns, issue)
+		} else {
+			errs = append(errs, issue)
+		}
+	}
 	errs = append(errs, objIssues...)
 	errs = append(errs, valErrs...)
-
-	warns := make([]ValidationIssue, 0, len(objWarns)+len(valWarns))
 	warns = append(warns, objWarns...)
 	warns = append(warns, valWarns...)
 
@@ -289,13 +295,16 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	for _, s := range allSchedulers {
 		sl := baseMeta.Clone()
 		sl.Realm = s.Realm
+		if sl.Realm == "" {
+			sl.Realm = c.DefaultRealm
+		}
 		sl.SchedulerName = s.Name
 		sl.Hosts = make([]domain.Host, 0, estHostsPerSched)
 		sl.Services = make([]domain.Service, 0, estSvcsPerSched)
 		planPtrs[s.Name] = &sl
 	}
 
-	// Precompute realm -> scheduler pool and consistent ring with deterministic parent realm order.
+	// Precompute realm parent adjacency and resolve pools via multi-level BFS.
 	realmPool := make(map[string][]domain.SatelliteConfig, len(c.Realms)+2)
 	poolRings := make(map[string]*consistentRing, len(c.Realms)+2)
 	realmNames := make([]string, 0, len(c.Realms))
@@ -303,6 +312,14 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 		realmNames = append(realmNames, rn)
 	}
 	sort.Strings(realmNames)
+
+	parentRealms := make(map[string][]string, len(c.Realms))
+	for _, parentName := range realmNames {
+		r := c.Realms[parentName]
+		for _, child := range r.RealmMembers {
+			parentRealms[child] = append(parentRealms[child], parentName)
+		}
+	}
 
 	resolvePool := func(realm string) ([]domain.SatelliteConfig, *consistentRing) {
 		if p, ok := realmPool[realm]; ok {
@@ -312,19 +329,20 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 		if direct := byRealm[realm]; len(direct) > 0 {
 			p = direct
 		} else {
-			for _, parentName := range realmNames {
-				r := c.Realms[parentName]
-				for _, m := range r.RealmMembers {
-					if m == realm {
-						if parentPool := byRealm[parentName]; len(parentPool) > 0 {
-							p = parentPool
-							break
-						}
-					}
+			visited := map[string]bool{realm: true}
+			queue := append([]string(nil), parentRealms[realm]...)
+			for len(queue) > 0 {
+				anc := queue[0]
+				queue = queue[1:]
+				if visited[anc] {
+					continue
 				}
-				if len(p) > 0 {
+				visited[anc] = true
+				if ancPool := byRealm[anc]; len(ancPool) > 0 {
+					p = ancPool
 					break
 				}
+				queue = append(queue, parentRealms[anc]...)
 			}
 		}
 		if len(p) == 0 {
@@ -351,6 +369,94 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	}
 	sort.Strings(hostNames)
 
+	// Group interdependent hosts (Parents, HostDeps, ServiceDeps, cross-host BPRule refs)
+	// within the same resolved scheduler pool using a Union-Find (DSU) keyed by each
+	// component's lexicographically smallest host name so they land on the same Scheduler.
+	hostPoolKey := make(map[string]string, len(hostNames))
+	parentDSU := make(map[string]string, len(hostNames))
+	for _, name := range hostNames {
+		pool, _ := resolvePool(c.Hosts[name].Realm)
+		hostPoolKey[name] = poolKey(pool)
+		parentDSU[name] = name
+	}
+	findDSU := func(x string) string {
+		for parentDSU[x] != x {
+			parentDSU[x] = parentDSU[parentDSU[x]]
+			x = parentDSU[x]
+		}
+		return x
+	}
+	unionHosts := func(a, b string) {
+		if a == b {
+			return
+		}
+		pa, okA := hostPoolKey[a]
+		pb, okB := hostPoolKey[b]
+		if !okA || !okB || pa != pb {
+			return
+		}
+		ra, rb := findDSU(a), findDSU(b)
+		if ra == rb {
+			return
+		}
+		// Keep the lexicographically smallest host name as the canonical component root.
+		if rb < ra {
+			ra, rb = rb, ra
+		}
+		parentDSU[rb] = ra
+	}
+
+	for _, name := range hostNames {
+		for _, p := range c.Hosts[name].Parents {
+			unionHosts(name, p)
+		}
+	}
+	for _, hd := range c.HostDeps {
+		unionHosts(hd.HostName, hd.DependentHostName)
+	}
+	for _, sd := range c.ServiceDeps {
+		unionHosts(sd.HostName, sd.DependentHostName)
+	}
+	var collectBPHosts func(node bprule.Node, srcHost string)
+	collectBPHosts = func(node bprule.Node, srcHost string) {
+		switch n := node.(type) {
+		case bprule.RefNode:
+			if strings.ContainsAny(n.HostPattern, "*?") {
+				for _, cand := range hostNames {
+					if bprule.MatchGlob(n.HostPattern, cand) {
+						unionHosts(srcHost, cand)
+					}
+				}
+				return
+			}
+			unionHosts(srcHost, n.HostPattern)
+		case bprule.NotNode:
+			collectBPHosts(n.Inner, srcHost)
+		case bprule.AndNode:
+			for _, it := range n.Items {
+				collectBPHosts(it, srcHost)
+			}
+		case bprule.OrNode:
+			for _, it := range n.Items {
+				collectBPHosts(it, srcHost)
+			}
+		case bprule.ThresholdNode:
+			for _, it := range n.Items {
+				collectBPHosts(it, srcHost)
+			}
+		}
+	}
+	for _, svc := range c.Services {
+		if strings.TrimSpace(svc.BPRule) == "" {
+			continue
+		}
+		node, err := bprule.Parse(svc.BPRule)
+		if err != nil {
+			continue
+		}
+		collectBPHosts(node, svc.HostName)
+	}
+
 	for _, name := range hostNames {
 		h := c.Hosts[name]
 		pool, ring := resolvePool(h.Realm)
@@ -358,7 +464,7 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 		if len(pool) == 1 || ring == nil {
 			owner = pool[0].Name
 		} else {
-			owner = ring.owner(name)
+			owner = ring.owner(findDSU(name))
 		}
 		hostOwner[name] = owner
 		sl := planPtrs[owner]
@@ -634,6 +740,46 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		return slices.Compare(a.AddServices, b.AddServices)
 	})
 
+	hostGroups := sortedMapValues(c.HostGrp)
+	for i := range hostGroups {
+		if len(hostGroups[i].Members) > 1 {
+			members := append([]string(nil), hostGroups[i].Members...)
+			sort.Strings(members)
+			hostGroups[i].Members = members
+		}
+		if len(hostGroups[i].HostGroupMembers) > 1 {
+			sub := append([]string(nil), hostGroups[i].HostGroupMembers...)
+			sort.Strings(sub)
+			hostGroups[i].HostGroupMembers = sub
+		}
+	}
+	svcGroups := sortedMapValues(c.ServiceGrp)
+	for i := range svcGroups {
+		if len(svcGroups[i].Members) > 1 {
+			members := append([]domain.ServiceKey(nil), svcGroups[i].Members...)
+			slices.SortFunc(members, compareServiceKeys)
+			svcGroups[i].Members = members
+		}
+		if len(svcGroups[i].ServiceGroupMembers) > 1 {
+			sub := append([]string(nil), svcGroups[i].ServiceGroupMembers...)
+			sort.Strings(sub)
+			svcGroups[i].ServiceGroupMembers = sub
+		}
+	}
+	contactGroups := sortedMapValues(c.ContactGrp)
+	for i := range contactGroups {
+		if len(contactGroups[i].Members) > 1 {
+			members := append([]string(nil), contactGroups[i].Members...)
+			sort.Strings(members)
+			contactGroups[i].Members = members
+		}
+		if len(contactGroups[i].ContactGroupMembers) > 1 {
+			sub := append([]string(nil), contactGroups[i].ContactGroupMembers...)
+			sort.Strings(sub)
+			contactGroups[i].ContactGroupMembers = sub
+		}
+	}
+
 	if err := writeTag("M\n"); err != nil {
 		return "", err
 	}
@@ -641,9 +787,9 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		sortedMapValues(c.Commands),
 		sortedMapValues(c.Contacts),
 		sortedMapValues(c.NotificationWays),
-		sortedMapValues(c.ContactGrp),
-		sortedMapValues(c.HostGrp),
-		sortedMapValues(c.ServiceGrp),
+		contactGroups,
+		hostGroups,
+		svcGroups,
 		sortedMapValues(c.TimePeriod),
 		hostDeps,
 		svcDeps,

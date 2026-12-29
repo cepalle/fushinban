@@ -157,7 +157,7 @@ func TestReactionner_LeaseDispatchNotificationsAndEventHandlers(t *testing.T) {
 	defer reactSrv.Close()
 
 	sh, sp := hostPortOf(t, schedSrv)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), reactSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "hash-react",
 		Active:     true,
@@ -314,7 +314,7 @@ func TestReactionner_PerSchedulerFlushIsolation(t *testing.T) {
 
 	sh, sp := hostPortOf(t, schedSlow)
 	fh, fp := hostPortOf(t, schedFast)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), reactSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "iso-1",
 		Active:     true,
@@ -454,7 +454,7 @@ func TestReactionner_GracefulDrain_CompletesInFlightAndDiscardsQueued(t *testing
 	defer reactSrv.Close()
 
 	sh, sp := hostPortOf(t, sched)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), reactSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "drain-1",
 		Active:     true,
@@ -556,7 +556,7 @@ func TestReactionner_GracefulDrain_NeverSubmitsAbortedNotificationOnTimeout(t *t
 	defer reactSrv.Close()
 
 	sh, sp := hostPortOf(t, sched)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), reactSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "abort-1",
 		Active:     true,
@@ -737,5 +737,203 @@ func TestReactionner_CommandArgsWired(t *testing.T) {
 	if !resReal.Success || resReal.RequestID != "eh-argv-1" ||
 		!strings.Contains(resReal.Output, "remediated app-01/API (CRITICAL): restart worker pool-1") {
 		t.Fatalf("unexpected MultiNotifier SendArgs result: %+v", resReal)
+	}
+}
+
+func TestReactionner_AuthFailClosedAndLeaderEpochZeroRejected(t *testing.T) {
+	const tok = "react-acl-tok"
+	r, err := New(Options{
+		Name:   "react-acl",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("reactionner.New: %v", err)
+	}
+	srv := httptest.NewServer(r.Handler())
+	defer srv.Close()
+
+	noRoleCli := rpc.NewClient(tok, 3*time.Second)
+	err = noRoleCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 3})
+	if !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 without X-Shinken-Role, got %v", err)
+	}
+
+	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})
+	if err := arbCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{
+		ConfigHash:  "h1",
+		Active:      true,
+		LeaderEpoch: 3,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "s1", Role: domain.RoleScheduler, Address: "127.0.0.1", Port: 7771, Active: true, SchedulerEpoch: 7},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig with arbiter role failed: %v", err)
+	}
+
+	ping, err := arbCli.Ping(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if ping.LeaderEpoch != 3 || ping.SchedulerEpoch != 7 {
+		t.Fatalf("expected LeaderEpoch=3 SchedulerEpoch=7 in ping, got %+v", ping)
+	}
+
+	err = arbCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h2", Active: true, LeaderEpoch: 0})
+	if !rpc.IsHTTPStatus(err, http.StatusConflict) {
+		t.Fatalf("expected 409 for LeaderEpoch=0 once promoted, got %v", err)
+	}
+}
+
+func TestReactionner_PrunedSchedulerOneShotNoFlusherLeak(t *testing.T) {
+	const tok = "react-prune-tok"
+	gotPruned := make(chan domain.NotificationResult, 4)
+	schedPruned := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpc.SubmitActionResultsRequest
+		_ = rpc.DecodeJSON(r, &req)
+		for _, res := range req.Results {
+			gotPruned <- res
+		}
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer schedPruned.Close()
+
+	d, err := New(Options{
+		Name:   "react-prune",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("reactionner.New: %v", err)
+	}
+	hub := newSchedulerActionHub(d, context.Background(), context.Background(), actionQueueCapacity)
+
+	if !hub.enqueue(schedPruned.URL, domain.NotificationResult{RequestID: "pre-prune", Success: true}) {
+		t.Fatal("expected pre-prune enqueue to succeed")
+	}
+	hub.prune(map[string]bool{"http://127.0.0.1:1": true})
+
+	select {
+	case res := <-gotPruned:
+		if res.RequestID != "pre-prune" {
+			t.Fatalf("unexpected pre-prune result: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pre-prune flush")
+	}
+
+	if !hub.enqueue(schedPruned.URL, domain.NotificationResult{RequestID: "post-prune", Success: true}) {
+		t.Fatal("expected post-prune one-shot enqueue to succeed")
+	}
+	select {
+	case res := <-gotPruned:
+		if res.RequestID != "post-prune" {
+			t.Fatalf("unexpected post-prune result: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-prune one-shot submit")
+	}
+
+	if hub.HasQueue(schedPruned.URL) {
+		t.Fatal("expected pruned scheduler NOT to recreate a permanent flusher entry in hub.queues")
+	}
+	hub.closeAndWait()
+}
+
+func TestReactionner_SubmitActionResultsTransientRetry(t *testing.T) {
+	const tok = "react-retry-tok"
+	var attempts atomic.Int32
+	delivered := make(chan []domain.NotificationResult, 1)
+
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n <= 2 {
+			rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "transient"})
+			return
+		}
+		var req rpc.SubmitActionResultsRequest
+		_ = rpc.DecodeJSON(r, &req)
+		delivered <- req.Results
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer sched.Close()
+
+	d, err := New(Options{
+		Name:   "react-retry",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("reactionner.New: %v", err)
+	}
+	hub := newSchedulerActionHub(d, context.Background(), context.Background(), actionQueueCapacity)
+	hub.enqueue(sched.URL, domain.NotificationResult{RequestID: "act-retry-1", Success: true})
+
+	select {
+	case batch := <-delivered:
+		if len(batch) != 1 || batch[0].RequestID != "act-retry-1" {
+			t.Fatalf("unexpected retried batch: %+v", batch)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for retried SubmitActionResults batch")
+	}
+	hub.closeAndWait()
+
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts (1 initial + 2 retries), got %d", attempts.Load())
+	}
+	if d.Info().Stats.Errors != 0 {
+		t.Fatalf("expected 0 errors after transient retry succeeded, got %d", d.Info().Stats.Errors)
+	}
+}
+
+func TestReactionner_DecoupledPollingBlackholedScheduler(t *testing.T) {
+	const tok = "react-decoupled-tok"
+	var healthyHits atomic.Int64
+	stopBH := make(chan struct{})
+
+	schedBlackhole := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-stopBH:
+		case <-r.Context().Done():
+		}
+	})))
+	defer schedBlackhole.Close()
+	defer close(stopBH)
+
+	schedHealthy := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		healthyHits.Add(1)
+		rpc.WriteJSON(w, http.StatusOK, rpc.LeaseActionsResponse{})
+	})))
+	defer schedHealthy.Close()
+
+	d, err := New(Options{
+		Name:    "react-decoupled",
+		Token:   tok,
+		Workers: 4,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("reactionner.New: %v", err)
+	}
+	bh, bp := hostPortOf(t, schedBlackhole)
+	hh, hp := hostPortOf(t, schedHealthy)
+	d.mu.Lock()
+	d.active = true
+	d.schedulers = []rpc.PeerEndpoint{
+		{Name: "bh", Role: domain.RoleScheduler, Realm: "All", Address: bh, Port: bp, Active: true},
+		{Name: "ok", Role: domain.RoleScheduler, Realm: "All", Address: hh, Port: hp, Active: true},
+	}
+	d.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1100*time.Millisecond)
+	defer cancel()
+	if err := d.Run(ctx); err != nil {
+		t.Fatalf("reactionner.Run: %v", err)
+	}
+	if hits := healthyHits.Load(); hits < 3 {
+		t.Fatalf("expected healthy scheduler polled >=3 times in 1.1s despite blackholed peer, got %d", hits)
 	}
 }

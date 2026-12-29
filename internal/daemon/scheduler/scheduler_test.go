@@ -1101,3 +1101,561 @@ func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
 		t.Fatalf("expected hydrated contact downtime to suppress alice, got %+v", acts)
 	}
 }
+
+func TestScheduler_CheckFreshness(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+	s, err := New(Options{Name: "sched-fresh", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	slice := &domain.RealmConfigSlice{
+		Realm: "All",
+		Commands: []domain.Command{
+			{Name: "chk_stale", CommandLine: "builtin://check_dummy 2 STALE"},
+			{Name: "chk_active", CommandLine: "builtin://check_dummy 0 OK"},
+		},
+		Hosts: []domain.Host{
+			{
+				Name: "passive-host", Address: "10.0.0.1", CheckCommand: "chk_stale",
+				CheckInterval: 5 * time.Minute, CheckTimeout: 90 * time.Second, MaxCheckAttempts: 1,
+				ActiveChecksEnabled: false, PassiveChecksEnabled: true,
+				CheckFreshness: true, FreshnessThreshold: 60 * time.Second, Realm: "All",
+			},
+			{
+				Name: "active-host", Address: "10.0.0.2", CheckCommand: "chk_active",
+				CheckInterval: 5 * time.Minute, MaxCheckAttempts: 1,
+				ActiveChecksEnabled: true, CheckFreshness: true, FreshnessThreshold: 60 * time.Second, Realm: "All",
+			},
+		},
+		Services: []domain.Service{
+			{
+				HostName: "passive-host", Description: "Backup", CheckCommand: "chk_stale",
+				CheckInterval: 5 * time.Minute, CheckTimeout: 90 * time.Second, MaxCheckAttempts: 1,
+				ActiveChecksEnabled: false, PassiveChecksEnabled: true,
+				CheckFreshness: true, FreshnessThreshold: 60 * time.Second, Realm: "All",
+			},
+		},
+	}
+	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h-fresh", Active: true, Slice: slice}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	// Lease and complete the initial active-host check so it is rescheduled 5m out.
+	clk.Advance(2 * time.Second)
+	initChecks := s.LeaseChecks("poller-1", 10)
+	if len(initChecks) != 1 || initChecks[0].HostName != "active-host" {
+		t.Fatalf("expected only active-host initial check, got %+v", initChecks)
+	}
+	s.SubmitResults([]domain.CheckResult{{
+		RequestID: initChecks[0].ID, ObjectType: domain.ObjectHost, HostName: "active-host",
+		ExitCode: 0, Output: "OK", CheckTime: clk.Now(),
+	}})
+
+	// At +50s (within 60s threshold), tick() must not trigger freshness checks.
+	clk.Set(now.Add(50 * time.Second))
+	s.tick()
+	if got := s.LeaseChecks("poller-1", 10); len(got) != 0 {
+		t.Fatalf("expected no freshness checks before threshold, got %+v", got)
+	}
+
+	// At +61s, passive-host and passive-host/Backup exceed threshold from activation.
+	// active-host has LastCheck at +2s so elapsed is 59s <= 60s (not yet stale).
+	clk.Set(now.Add(61 * time.Second))
+	cursor := s.FetchBroks(0, 10).LastSeq
+	s.tick()
+
+	// Calling tick() again 1s later must be throttled (no duplicate status broks).
+	clk.Advance(time.Second)
+	s.tick()
+	if b := s.FetchBroks(cursor, 50); len(b.Broks) != 2 {
+		t.Fatalf("expected exactly 2 freshness status broks (throttled), got %d", len(b.Broks))
+	}
+
+	due := s.LeaseChecks("poller-1", 10)
+	if len(due) != 2 {
+		t.Fatalf("expected 2 freshness checks leased (passive-host + Backup), got %+v", due)
+	}
+
+	// While those 2 checks are in-flight, advancing past another threshold must not re-queue them.
+	clk.Advance(65 * time.Second)
+	s.tick()
+	due2 := s.LeaseChecks("poller-1", 10)
+	// Only active-host is now stale (LastCheck was +2s, now is +127s) and not in-flight.
+	if len(due2) != 1 || due2[0].HostName != "active-host" {
+		t.Fatalf("expected only active-host stale while passive checks are in-flight, got %+v", due2)
+	}
+
+	// Finish passive checks and active check; a fresh check resets LastCheck so +30s doesn't re-trigger,
+	// while +61s after LastCheck DOES re-trigger.
+	for _, c := range append(due, due2...) {
+		s.SubmitResults([]domain.CheckResult{{
+			RequestID: c.ID, ObjectType: c.ObjectType, HostName: c.HostName, ServiceDesc: c.ServiceDesc,
+			ExitCode: 0, Output: "FRESH", CheckTime: clk.Now(),
+		}})
+	}
+	clk.Advance(30 * time.Second)
+	s.tick()
+	if got := s.LeaseChecks("poller-1", 10); len(got) != 0 {
+		t.Fatalf("expected no re-trigger within threshold after fresh result, got %+v", got)
+	}
+	clk.Advance(31 * time.Second)
+	s.tick()
+	if got := s.LeaseChecks("poller-1", 10); len(got) != 3 {
+		t.Fatalf("expected 3 freshness checks after exceeding threshold from LastCheck (active-host, passive-host, Backup), got %+v", got)
+	}
+}
+
+func TestScheduler_MacroOnDemandLookup(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+	s, err := New(Options{Name: "sched-od", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	slice := &domain.RealmConfigSlice{
+		Realm: "All",
+		Commands: []domain.Command{
+			{Name: "chk_web", CommandLine: "builtin://check_dummy 0 $HOSTSTATE:db-01$|$SERVICESTATE:db-01:PG$|$_HOSTENV:db-01$"},
+			{Name: "notify_od", CommandLine: "builtin://notify_log $HOSTSTATE:db-01$|$SERVICESTATE:db-01:PG$|$_HOSTENV:db-01$"},
+			{Name: "eh_od", CommandLine: "builtin://event_handler $HOSTSTATE:db-01$|$SERVICESTATE:db-01:PG$|$_HOSTENV:db-01$"},
+		},
+		Contacts: []domain.Contact{
+			{
+				Name: "ops", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true,
+				HostNotificationCommands: []string{"notify_od"}, ServiceNotificationCommands: []string{"notify_od"},
+			},
+		},
+		Hosts: []domain.Host{
+			{
+				Name: "db-01", Address: "10.0.0.10", CheckCommand: "chk_web",
+				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+				CustomVars: map[string]string{"_ENV": "prod"}, Realm: "All",
+			},
+			{
+				Name: "web-01", Address: "10.0.0.20", CheckCommand: "chk_web",
+				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+				NotificationsEnabled: true, Contacts: []string{"ops"},
+				EventHandler: "eh_od", EventHandlerEnabled: true, Realm: "All",
+			},
+		},
+		Services: []domain.Service{
+			{
+				HostName: "db-01", Description: "PG", CheckCommand: "chk_web",
+				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All",
+			},
+		},
+	}
+	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h-od", Active: true, Slice: slice}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	// Set db-01 UP and db-01/PG CRITICAL.
+	s.SubmitResults([]domain.CheckResult{
+		{ObjectType: domain.ObjectHost, HostName: "db-01", ExitCode: 0, Output: "UP", CheckTime: now, Passive: true},
+		{ObjectType: domain.ObjectService, HostName: "db-01", ServiceDesc: "PG", ExitCode: 2, Output: "CRIT", CheckTime: now, Passive: true},
+	})
+
+	// Force check on web-01 and verify check CommandLine resolves live on-demand macros.
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "web-01",
+	}); err != nil {
+		t.Fatalf("CmdForceCheck: %v", err)
+	}
+	checks := s.LeaseChecks("poller-1", 10)
+	var webChk *domain.CheckRequest
+	for i := range checks {
+		if checks[i].HostName == "web-01" {
+			webChk = &checks[i]
+			break
+		}
+	}
+	if webChk == nil {
+		t.Fatalf("expected web-01 check leased, got %+v", checks)
+	}
+	want := "UP|CRITICAL|prod"
+	if !strings.Contains(webChk.CommandLine, want) {
+		t.Fatalf("expected check CommandLine to contain %q, got %q", want, webChk.CommandLine)
+	}
+
+	// Fail web-01 -> verify BOTH notification and event handler resolve on-demand macros.
+	s.SubmitResults([]domain.CheckResult{{
+		RequestID: webChk.ID, ObjectType: domain.ObjectHost, HostName: "web-01",
+		ExitCode: 2, Output: "DOWN", CheckTime: now,
+	}})
+	acts := s.LeaseActions("react-1", 10)
+	if len(acts) != 2 {
+		t.Fatalf("expected notification + event handler actions, got %+v", acts)
+	}
+	for _, a := range acts {
+		if !strings.Contains(a.CommandLine, want) {
+			t.Fatalf("expected %s CommandLine to contain %q, got %q", a.Kind, want, a.CommandLine)
+		}
+	}
+}
+
+func TestScheduler_InitialStateAndHydrationOverride(t *testing.T) {
+	ctx := context.Background()
+	const tok = "init-state-tok"
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+
+	slice := &domain.RealmConfigSlice{
+		Realm: "All",
+		Commands: []domain.Command{
+			{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"},
+		},
+		Hosts: []domain.Host{
+			{Name: "h-init", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 3, ActiveChecksEnabled: true, InitialState: "d", Realm: "All"},
+		},
+		Services: []domain.Service{
+			{HostName: "h-init", Description: "Svc", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 3, ActiveChecksEnabled: true, InitialState: "w", Realm: "All"},
+		},
+	}
+
+	s, err := New(Options{Name: "sched-init", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h-init-1", Active: true, Slice: slice}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+	if h := s.hosts["h-init"]; h.State != domain.HostDown || h.StateType != domain.StateHard || h.LastHardState != domain.HostDown {
+		t.Fatalf("expected InitialState=d applied to host, got state=%s type=%s hard=%s", h.State, h.StateType, h.LastHardState)
+	}
+	svcKey := domain.ServiceKey{HostName: "h-init", Description: "Svc"}
+	if svc := s.svcs[svcKey]; svc.State != domain.ServiceWarning || svc.StateType != domain.StateHard || svc.LastHardState != domain.ServiceWarning {
+		t.Fatalf("expected InitialState=w applied to service, got state=%s type=%s hard=%s", svc.State, svc.StateType, svc.LastHardState)
+	}
+
+	// Hydration must override InitialState when retained state exists in Broker store.
+	st := memory.New()
+	_ = st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "h-init", State: domain.HostUp, StateType: domain.StateHard, LastHardState: domain.HostUp,
+		ActiveChecksEnabled: true, NotificationsEnabled: true, UpdatedAt: now,
+	})
+	_ = st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "h-init", Description: "Svc", State: domain.ServiceOK, StateType: domain.StateHard, LastHardState: domain.ServiceOK,
+		ActiveChecksEnabled: true, NotificationsEnabled: true, UpdatedAt: now,
+	})
+	brk, err := broker.New(broker.Options{Name: "brk-init", Token: tok, Store: st, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	s2, err := New(Options{Name: "sched-init-2", Token: tok, Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New s2: %v", err)
+	}
+	if err := s2.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash: "h-init-2", Active: true, Slice: slice,
+		Peers: rpc.PeerDirectory{BrokerURL: brkSrv.URL},
+	}); err != nil {
+		t.Fatalf("ApplyConfig s2: %v", err)
+	}
+	if s2.hosts["h-init"].State != domain.HostUp || s2.svcs[svcKey].State != domain.ServiceOK {
+		t.Fatalf("expected hydration to override InitialState, got host=%s svc=%s",
+			s2.hosts["h-init"].State, s2.svcs[svcKey].State)
+	}
+}
+
+func TestScheduler_NewNagiosExternalCommands(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(now)
+	s, err := New(Options{Name: "sched-nag", Realm: "All", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	slice := &domain.RealmConfigSlice{
+		Realm: "All",
+		Commands: []domain.Command{
+			{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"},
+			{Name: "notify", CommandLine: "builtin://notify_log $NOTIFICATIONTYPE$|$NOTIFICATIONAUTHOR$|$NOTIFICATIONCOMMENT$"},
+			{Name: "eh", CommandLine: "builtin://event_handler $HOSTSTATE$"},
+		},
+		Contacts: []domain.Contact{
+			{
+				Name: "alice", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true,
+				HostNotificationCommands: []string{"notify"}, ServiceNotificationCommands: []string{"notify"},
+			},
+			{
+				Name: "esc-bob", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true,
+				HostNotificationCommands: []string{"notify"}, ServiceNotificationCommands: []string{"notify"},
+			},
+		},
+		Hosts: []domain.Host{
+			{
+				Name: "web-01", Address: "10.0.0.1", HostGroups: []string{"web"}, CheckCommand: "chk",
+				CheckInterval: 5 * time.Minute, MaxCheckAttempts: 1,
+				ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true,
+				FlapDetectionEnabled: true, EventHandler: "eh", EventHandlerEnabled: true,
+				Contacts: []string{"alice"}, Realm: "All",
+			},
+			{
+				Name: "db-01", Address: "10.0.0.2", HostGroups: []string{"db"}, CheckCommand: "chk",
+				CheckInterval: 5 * time.Minute, MaxCheckAttempts: 1,
+				ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true,
+				Contacts: []string{"alice"}, Realm: "All",
+			},
+		},
+		Services: []domain.Service{
+			{
+				HostName: "web-01", Description: "HTTP", CheckCommand: "chk",
+				CheckInterval: 5 * time.Minute, MaxCheckAttempts: 1,
+				ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true,
+				FlapDetectionEnabled: true, EventHandler: "eh", EventHandlerEnabled: true,
+				Contacts: []string{"alice"}, Realm: "All",
+			},
+			{
+				HostName: "web-01", Description: "TLS", CheckCommand: "chk",
+				CheckInterval: 5 * time.Minute, MaxCheckAttempts: 1,
+				ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true,
+				Contacts: []string{"alice"}, Realm: "All",
+			},
+		},
+		HostEscalations: []domain.HostEscalation{
+			{HostName: "web-01", FirstNotification: 1, LastNotification: 0, Contacts: []string{"esc-bob"}},
+		},
+	}
+	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h-nag", Active: true, Slice: slice}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+	httpKey := domain.ServiceKey{HostName: "web-01", Description: "HTTP"}
+	tlsKey := domain.ServiceKey{HostName: "web-01", Description: "TLS"}
+
+	// 1. CmdScheduleCheck honors StartTime and Forced.
+	fut := now.Add(30 * time.Second)
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdScheduleCheck, ObjectType: domain.ObjectHost, HostName: "web-01",
+		StartTime: &fut, Forced: true,
+	}); err != nil {
+		t.Fatalf("CmdScheduleCheck: %v", err)
+	}
+	if got := s.hosts["web-01"].NextCheck; got == nil || !got.Equal(fut) {
+		t.Fatalf("expected web-01 NextCheck=%v, got %v", fut, got)
+	}
+
+	// 2. CmdScheduleHostSvcChecks schedules all services on web-01.
+	svcFut := now.Add(45 * time.Second)
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdScheduleHostSvcChecks, ObjectType: domain.ObjectHost, HostName: "web-01",
+		StartTime: &svcFut, Forced: true,
+	}); err != nil {
+		t.Fatalf("CmdScheduleHostSvcChecks: %v", err)
+	}
+	if !s.svcs[httpKey].NextCheck.Equal(svcFut) || !s.svcs[tlsKey].NextCheck.Equal(svcFut) {
+		t.Fatalf("expected both services rescheduled to %v, got HTTP=%v TLS=%v",
+			svcFut, s.svcs[httpKey].NextCheck, s.svcs[tlsKey].NextCheck)
+	}
+
+	// 3. CmdEnable/DisablePassiveChecks.
+	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdDisablePassiveChecks, ObjectType: domain.ObjectHost, HostName: "web-01"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.hosts["web-01"].PassiveChecksEnabled {
+		t.Fatal("expected web-01 PassiveChecksEnabled=false")
+	}
+	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdEnablePassiveChecks, ObjectType: domain.ObjectHost, HostName: "web-01"}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.hosts["web-01"].PassiveChecksEnabled {
+		t.Fatal("expected web-01 PassiveChecksEnabled=true")
+	}
+	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdDisablePassiveChecks, ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.svcs[httpKey].PassiveChecksEnabled {
+		t.Fatal("expected HTTP PassiveChecksEnabled=false")
+	}
+
+	// 4. CmdEnable/DisableEventHandler persists across check results.
+	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdDisableEventHandler, ObjectType: domain.ObjectHost, HostName: "web-01"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.hosts["web-01"].EventHandlerEnabled {
+		t.Fatal("expected web-01 EventHandlerEnabled=false")
+	}
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdPassiveCheckResult, ObjectType: domain.ObjectHost, HostName: "web-01",
+		ExitCode: 2, Output: "DOWN", LongOutput: "line1\nline2",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.hosts["web-01"].EventHandlerEnabled {
+		t.Fatal("expected check evaluation NOT to overwrite disabled EventHandlerEnabled")
+	}
+	if s.hosts["web-01"].LongOutput != "line1\nline2" {
+		t.Fatalf("expected LongOutput preserved on passive check, got %q", s.hosts["web-01"].LongOutput)
+	}
+	acts := s.LeaseActions("react-1", 10)
+	if len(acts) != 1 || acts[0].Kind != domain.NotificationKindNotification {
+		t.Fatalf("expected only notification (no event handler), got %+v", acts)
+	}
+	s.SubmitActionResults([]domain.NotificationResult{{
+		RequestID: acts[0].ID, Kind: acts[0].Kind, ObjectType: acts[0].ObjectType,
+		HostName: acts[0].HostName, NotificationType: acts[0].NotificationType,
+		State: acts[0].State, ContactName: acts[0].ContactName, CommandName: acts[0].CommandName,
+		Success: true, SentAt: clk.Now(),
+	}})
+	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdEnableEventHandler, ObjectType: domain.ObjectHost, HostName: "web-01"}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.hosts["web-01"].EventHandlerEnabled {
+		t.Fatal("expected web-01 EventHandlerEnabled=true")
+	}
+
+	// 5. CmdDisable/EnableFlapDetection clears Flapping and PercentStateChange.
+	s.hosts["web-01"].Flapping = true
+	s.hosts["web-01"].PercentStateChange = 42.5
+	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdDisableFlapDetection, ObjectType: domain.ObjectHost, HostName: "web-01"}); err != nil {
+		t.Fatal(err)
+	}
+	if s.hostCfg["web-01"].FlapDetectionEnabled || s.hosts["web-01"].Flapping || s.hosts["web-01"].PercentStateChange != 0 {
+		t.Fatalf("expected flap detection disabled & cleared, cfg=%v status=%+v", s.hostCfg["web-01"].FlapDetectionEnabled, s.hosts["web-01"])
+	}
+	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdEnableFlapDetection, ObjectType: domain.ObjectHost, HostName: "web-01"}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.hostCfg["web-01"].FlapDetectionEnabled {
+		t.Fatal("expected flap detection re-enabled")
+	}
+
+	// 6. CmdChangeCheckInterval updates cfg and reschedules both shorter & longer intervals.
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdChangeCheckInterval, ObjectType: domain.ObjectHost, HostName: "web-01", IntervalSec: 0,
+	}); err == nil {
+		t.Fatal("expected error for zero interval_sec")
+	}
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdChangeCheckInterval, ObjectType: domain.ObjectHost, HostName: "web-01", IntervalSec: 120,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.hostCfg["web-01"].CheckInterval != 120*time.Second || !s.hosts["web-01"].NextCheck.Equal(now.Add(120*time.Second)) {
+		t.Fatalf("expected interval=120s and NextCheck=%v, got %v / %v",
+			now.Add(120*time.Second), s.hostCfg["web-01"].CheckInterval, s.hosts["web-01"].NextCheck)
+	}
+
+	// 7. CmdAcknowledge honors ExpiresAt and expires on tick().
+	ackExp := now.Add(10 * time.Minute)
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdAcknowledge, ObjectType: domain.ObjectHost, HostName: "web-01",
+		Author: "ops", Comment: "investigating", ExpiresAt: &ackExp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var ackFound bool
+	for _, a := range s.acks {
+		if a.HostName == "web-01" && a.ExpiresAt != nil && a.ExpiresAt.Equal(ackExp) {
+			ackFound = true
+		}
+	}
+	if !ackFound || !s.hosts["web-01"].Acknowledged {
+		t.Fatalf("expected ack with ExpiresAt=%v stored and host acknowledged, got %+v", ackExp, s.acks)
+	}
+	clk.Set(ackExp.Add(time.Second))
+	s.tick()
+	if s.hosts["web-01"].Acknowledged || len(s.acks) != 0 {
+		t.Fatalf("expected ack expired after tick, acked=%v acks=%+v", s.hosts["web-01"].Acknowledged, s.acks)
+	}
+
+	// 8. CmdScheduleHostSvcDowntime & CmdScheduleHostgroupDowntime.
+	dtStart := clk.Now().Add(-time.Minute)
+	dtEnd := clk.Now().Add(time.Hour)
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdScheduleHostSvcDowntime, ObjectType: domain.ObjectHost, HostName: "web-01",
+		Author: "ops", Comment: "patch", StartTime: &dtStart, EndTime: &dtEnd, TargetID: "hsdt-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.hosts["web-01"].InDowntime || !s.svcs[httpKey].InDowntime || !s.svcs[tlsKey].InDowntime {
+		t.Fatal("expected web-01 and all services in downtime after CmdScheduleHostSvcDowntime")
+	}
+
+	// Unknown hostgroup succeeds (broadcast-safe).
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdScheduleHostgroupDowntime, HostGroup: "nonexistent",
+		StartTime: &dtStart, EndTime: &dtEnd, TargetID: "hg-none",
+	}); err != nil {
+		t.Fatalf("expected nil for unowned/empty hostgroup, got %v", err)
+	}
+
+	// Hostgroup "web" with Host+Services creates deterministic IDs on web-01 only (not db-01).
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdScheduleHostgroupDowntime, ObjectType: domain.ObjectHost, HostGroup: "web",
+		IncludeServices: true, Author: "ops", Comment: "hg maint",
+		StartTime: &dtStart, EndTime: &dtEnd, TargetID: "hg-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.downtimes["hg-1:host:web-01"]; !ok {
+		t.Fatalf("expected deterministic host downtime hg-1:host:web-01, got %+v", s.downtimes)
+	}
+	if _, ok := s.downtimes["hg-1:svc:web-01:HTTP"]; !ok {
+		t.Fatalf("expected deterministic svc downtime hg-1:svc:web-01:HTTP, got %+v", s.downtimes)
+	}
+	if s.hosts["db-01"].InDowntime {
+		t.Fatal("expected db-01 NOT affected by hostgroup web downtime")
+	}
+
+	// 9. CmdSendCustomNotification: non-forced suppressed in downtime; forced+broadcast sends to alice + esc-bob.
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdSendCustomNotification, ObjectType: domain.ObjectHost, HostName: "web-01",
+		Author: "ops", Comment: "quiet check", Forced: false, Broadcast: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if acts := s.LeaseActions("react-1", 10); len(acts) != 0 {
+		t.Fatalf("expected non-forced custom notification suppressed during downtime, got %+v", acts)
+	}
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdSendCustomNotification, ObjectType: domain.ObjectHost, HostName: "web-01",
+		Author: "ops", Comment: "urgent", Forced: true, Broadcast: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	acts = s.LeaseActions("react-1", 10)
+	if len(acts) != 2 {
+		t.Fatalf("expected forced+broadcast custom notification to alice and esc-bob, got %+v", acts)
+	}
+	for _, a := range acts {
+		if a.NotificationType != "CUSTOM" || a.Author != "ops" || a.Comment != "urgent" || !strings.Contains(a.CommandLine, "CUSTOM|ops|urgent") {
+			t.Fatalf("unexpected custom notification payload: %+v", a)
+		}
+	}
+
+	// 10. CmdDeleteAllComments removes only targeted host/service comments and emits BrokCommentDelete.
+	for _, c := range []domain.ExternalCommand{
+		{Kind: domain.CmdAddComment, ObjectType: domain.ObjectHost, HostName: "web-01", Author: "a", Comment: "c1"},
+		{Kind: domain.CmdAddComment, ObjectType: domain.ObjectHost, HostName: "web-01", Author: "a", Comment: "c2"},
+		{Kind: domain.CmdAddComment, ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP", Author: "a", Comment: "c3"},
+		{Kind: domain.CmdAddComment, ObjectType: domain.ObjectHost, HostName: "db-01", Author: "a", Comment: "c4"},
+	} {
+		if err := s.ExecuteCommand(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cursor := s.FetchBroks(0, 10).LastSeq
+	if err := s.ExecuteCommand(domain.ExternalCommand{
+		Kind: domain.CmdDeleteAllComments, ObjectType: domain.ObjectHost, HostName: "web-01",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.comments) != 2 {
+		t.Fatalf("expected 2 remaining comments (HTTP + db-01), got %+v", s.comments)
+	}
+	delCount := 0
+	for _, b := range s.FetchBroks(cursor, 50).Broks {
+		if b.Type == domain.BrokCommentDelete {
+			delCount++
+		}
+	}
+	if delCount != 2 {
+		t.Fatalf("expected 2 BrokCommentDelete broks emitted, got %d", delCount)
+	}
+}

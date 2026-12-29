@@ -152,7 +152,7 @@ func TestPoller_LeaseExecuteSubmitAndStats(t *testing.T) {
 	euHost, euPort := hostPortOf(t, schedEU)
 	usHost, usPort := hostPortOf(t, schedUS)
 
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), pollerSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "hash-eu",
 		Active:     true,
@@ -312,7 +312,7 @@ func TestPoller_PerSchedulerFlushIsolation(t *testing.T) {
 
 	sh, sp := hostPortOf(t, schedSlow)
 	fh, fp := hostPortOf(t, schedFast)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), pollerSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "iso-1",
 		Active:     true,
@@ -458,7 +458,7 @@ func TestPoller_GracefulDrain_CompletesInFlightAndDiscardsQueued(t *testing.T) {
 	defer pollerSrv.Close()
 
 	sh, sp := hostPortOf(t, sched)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), pollerSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "drain-1",
 		Active:     true,
@@ -564,7 +564,7 @@ func TestPoller_GracefulDrain_NeverSubmitsAbortedProbeOnTimeout(t *testing.T) {
 	defer pollerSrv.Close()
 
 	sh, sp := hostPortOf(t, sched)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), pollerSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "abort-1",
 		Active:     true,
@@ -786,5 +786,215 @@ func TestPoller_CommandArgsWired(t *testing.T) {
 	if resReal.RequestID != "argv-1" || resReal.HostName != "db-01" || resReal.ServiceDesc != "Replication" ||
 		resReal.ExitCode != 0 || !strings.Contains(resReal.Output, "OK - arg with spaces") || resReal.LatencyMs <= 0 {
 		t.Fatalf("unexpected HybridRunner ExecuteArgs result: %+v", resReal)
+	}
+}
+
+func TestPoller_AuthFailClosedAndLeaderEpochZeroRejected(t *testing.T) {
+	const tok = "poller-acl-tok"
+	p, err := New(Options{
+		Name:   "poller-acl",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	srv := httptest.NewServer(p.Handler())
+	defer srv.Close()
+
+	// Shared token with omitted X-Shinken-Role must fail closed (403).
+	noRoleCli := rpc.NewClient(tok, 3*time.Second)
+	err = noRoleCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 2})
+	if !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 without X-Shinken-Role, got %v", err)
+	}
+
+	// Wrong role must fail closed (403).
+	wrongRoleCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RolePoller)})
+	err = wrongRoleCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h1", Active: true, LeaderEpoch: 2})
+	if !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+		t.Fatalf("expected 403 with wrong X-Shinken-Role=poller, got %v", err)
+	}
+
+	// Valid arbiter role promotes LeaderEpoch=2 and SchedulerEpoch=5.
+	arbCli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 3 * time.Second, Role: string(domain.RoleArbiter)})
+	if err := arbCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{
+		ConfigHash:  "h1",
+		Active:      true,
+		LeaderEpoch: 2,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{
+				{Name: "s1", Role: domain.RoleScheduler, Address: "127.0.0.1", Port: 7771, Active: true, SchedulerEpoch: 5},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig with arbiter role failed: %v", err)
+	}
+
+	ping, err := arbCli.Ping(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	if ping.LeaderEpoch != 2 || ping.SchedulerEpoch != 5 {
+		t.Fatalf("expected LeaderEpoch=2 SchedulerEpoch=5 in ping, got %+v", ping)
+	}
+
+	// Once curLeader > 0, LeaderEpoch == 0 must be rejected with 409 Conflict.
+	err = arbCli.PushConfig(context.Background(), srv.URL, rpc.PushConfigRequest{ConfigHash: "h2", Active: true, LeaderEpoch: 0})
+	if !rpc.IsHTTPStatus(err, http.StatusConflict) {
+		t.Fatalf("expected 409 for LeaderEpoch=0 once promoted, got %v", err)
+	}
+}
+
+func TestPoller_PrunedSchedulerOneShotNoFlusherLeak(t *testing.T) {
+	const tok = "poller-prune-tok"
+	gotPruned := make(chan domain.CheckResult, 4)
+	schedPruned := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpc.SubmitResultsRequest
+		_ = rpc.DecodeJSON(r, &req)
+		for _, res := range req.Results {
+			gotPruned <- res
+		}
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer schedPruned.Close()
+
+	d, err := New(Options{
+		Name:   "poller-prune",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	hub := newSchedulerResultHub(d, context.Background(), context.Background(), resultQueueCapacity)
+
+	// Start flusher for schedPruned, then prune it away.
+	if !hub.enqueue(schedPruned.URL, domain.CheckResult{RequestID: "pre-prune"}) {
+		t.Fatal("expected pre-prune enqueue to succeed")
+	}
+	hub.prune(map[string]bool{"http://127.0.0.1:1": true})
+
+	select {
+	case res := <-gotPruned:
+		if res.RequestID != "pre-prune" {
+			t.Fatalf("unexpected pre-prune result: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pre-prune flush")
+	}
+
+	// Enqueue after prune: must deliver one-shot WITHOUT recreating a queue/flusher entry.
+	if !hub.enqueue(schedPruned.URL, domain.CheckResult{RequestID: "post-prune"}) {
+		t.Fatal("expected post-prune one-shot enqueue to succeed")
+	}
+	select {
+	case res := <-gotPruned:
+		if res.RequestID != "post-prune" {
+			t.Fatalf("unexpected post-prune result: %+v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-prune one-shot submit")
+	}
+
+	if hub.HasQueue(schedPruned.URL) {
+		t.Fatal("expected pruned scheduler NOT to recreate a permanent flusher entry in hub.queues")
+	}
+	hub.closeAndWait()
+}
+
+func TestPoller_SubmitResultsTransientRetry(t *testing.T) {
+	const tok = "poller-retry-tok"
+	var attempts atomic.Int32
+	delivered := make(chan []domain.CheckResult, 1)
+
+	sched := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		if n <= 2 {
+			rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "transient"})
+			return
+		}
+		var req rpc.SubmitResultsRequest
+		_ = rpc.DecodeJSON(r, &req)
+		delivered <- req.Results
+		rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})))
+	defer sched.Close()
+
+	d, err := New(Options{
+		Name:   "poller-retry",
+		Token:  tok,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	hub := newSchedulerResultHub(d, context.Background(), context.Background(), resultQueueCapacity)
+	hub.enqueue(sched.URL, domain.CheckResult{RequestID: "retry-1", ExitCode: 0})
+
+	select {
+	case batch := <-delivered:
+		if len(batch) != 1 || batch[0].RequestID != "retry-1" {
+			t.Fatalf("unexpected retried batch: %+v", batch)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for retried SubmitResults batch")
+	}
+	hub.closeAndWait()
+
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts (1 initial + 2 retries), got %d", attempts.Load())
+	}
+	if d.Info().Stats.Errors != 0 {
+		t.Fatalf("expected 0 errors after transient retry succeeded, got %d", d.Info().Stats.Errors)
+	}
+}
+
+func TestPoller_DecoupledPollingBlackholedScheduler(t *testing.T) {
+	const tok = "poller-decoupled-tok"
+	var healthyHits atomic.Int64
+	stopBH := make(chan struct{})
+
+	schedBlackhole := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-stopBH:
+		case <-r.Context().Done():
+		}
+	})))
+	defer schedBlackhole.Close()
+	defer close(stopBH)
+
+	schedHealthy := httptest.NewServer(rpc.AuthMiddleware(tok, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		healthyHits.Add(1)
+		rpc.WriteJSON(w, http.StatusOK, rpc.LeaseChecksResponse{})
+	})))
+	defer schedHealthy.Close()
+
+	d, err := New(Options{
+		Name:    "poller-decoupled",
+		Token:   tok,
+		Workers: 4,
+		Logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("poller.New: %v", err)
+	}
+	bh, bp := hostPortOf(t, schedBlackhole)
+	hh, hp := hostPortOf(t, schedHealthy)
+	d.mu.Lock()
+	d.active = true
+	d.schedulers = []rpc.PeerEndpoint{
+		{Name: "bh", Role: domain.RoleScheduler, Realm: "All", Address: bh, Port: bp, Active: true},
+		{Name: "ok", Role: domain.RoleScheduler, Realm: "All", Address: hh, Port: hp, Active: true},
+	}
+	d.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+	defer cancel()
+	if err := d.Run(ctx); err != nil {
+		t.Fatalf("poller.Run: %v", err)
+	}
+	if hits := healthyHits.Load(); hits < 3 {
+		t.Fatalf("expected healthy scheduler polled >=3 times in 900ms despite blackholed peer, got %d", hits)
 	}
 }

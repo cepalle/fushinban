@@ -5,8 +5,11 @@ package postgres
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"math"
 	"os"
@@ -90,10 +93,120 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 
 	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 52, 40, 16,
 		[]string{"alias", "address", "host_groups", "parents", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 53, 42, 17,
-		[]string{"display_name", "service_groups", "bp_rule", "bp_explanation", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	if !strings.Contains(serviceHotUpsertSQL, "has_bp_rule") {
-		t.Fatal("serviceHotUpsertSQL missing has_bp_rule")
+	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 53, 43, 17,
+		[]string{"display_name", "service_groups", "bp_rule", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
+	for _, wantCol := range []string{"has_bp_rule", "bp_explanation"} {
+		if !strings.Contains(serviceHotUpsertSQL, wantCol) {
+			t.Fatalf("serviceHotUpsertSQL missing %s", wantCol)
+		}
+	}
+	if !strings.Contains(serviceMetadataUpsertSQL, "bp_explanation") || !strings.Contains(serviceSelectCols, "ss.bp_explanation") {
+		t.Fatal("service bp_explanation must remain in serviceMetadataUpsertSQL and be read from ss.bp_explanation")
+	}
+	if !strings.Contains(hostHotUpsertReturningSQL, "RETURNING (xmax = 0)") || !strings.Contains(serviceHotUpsertReturningSQL, "RETURNING (xmax = 0)") {
+		t.Fatal("brok batch hot upserts must use RETURNING (xmax = 0)")
+	}
+}
+
+func TestCompactOversizedEnvelope_OriginAndUTF8(t *testing.T) {
+	longSource := strings.Repeat("é", 200)
+	longType := strings.Repeat("ж", 100)
+	payload, err := json.Marshal(map[string]any{
+		"origin": "broker-east-1",
+		"events": []map[string]any{
+			{"type": longType, "source": longSource},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	compacted := compactOversizedEnvelope(payload)
+	var env struct {
+		Origin string `json:"origin"`
+		Events []struct {
+			Type      string    `json:"type"`
+			Source    string    `json:"source"`
+			Timestamp time.Time `json:"timestamp"`
+			Data      struct {
+				OriginalType string `json:"original_type"`
+				Truncated    bool   `json:"truncated"`
+			} `json:"data"`
+		} `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(compacted), &env); err != nil {
+		t.Fatalf("unmarshal compacted envelope: %v (raw=%s)", err, compacted)
+	}
+	if env.Origin != "broker-east-1" {
+		t.Fatalf("origin = %q, want broker-east-1", env.Origin)
+	}
+	if len(env.Events) != 1 || env.Events[0].Type != "resync_object" || !env.Events[0].Data.Truncated {
+		t.Fatalf("unexpected resync event: %+v", env)
+	}
+	if env.Events[0].Timestamp.IsZero() {
+		t.Fatal("expected non-zero timestamp in compacted envelope")
+	}
+	if gotRunes := len([]rune(env.Events[0].Source)); gotRunes != 128 {
+		t.Fatalf("source runes = %d, want 128", gotRunes)
+	}
+	if gotRunes := len([]rune(env.Events[0].Data.OriginalType)); gotRunes != 64 {
+		t.Fatalf("original_type runes = %d, want 64", gotRunes)
+	}
+
+	invalid := sanitizeTruncateUTF8("ab\xff\xfecd", 5)
+	if invalid != "ab\uFFFD\uFFFDc" {
+		t.Fatalf("sanitizeTruncateUTF8 invalid = %q", invalid)
+	}
+}
+
+func TestMigration0007_StaticChecks(t *testing.T) {
+	b, err := fs.ReadFile(migrationsFS, "migrations/0007_review_hardening.sql")
+	if err != nil {
+		t.Fatalf("ReadFile 0007: %v", err)
+	}
+	sql := string(b)
+	if strings.Contains(strings.ToLower(sql), "isfinite(") {
+		t.Fatal("0007 migration must not use PostgreSQL-invalid isfinite()")
+	}
+	for _, want := range []string{
+		"bp_explanation",
+		"service_hot_states",
+		"session_exp",
+		"claimed_by",
+		"claimed_until",
+		"idx_notification_outbox_pending_host",
+		"DROP INDEX IF EXISTS idx_host_states_name_trgm",
+		"DROP INDEX IF EXISTS idx_service_states_host_trgm",
+		"DROP INDEX IF EXISTS idx_service_states_desc_trgm",
+		"idx_host_metadata_name_trgm",
+		"idx_service_metadata_host_trgm",
+		"idx_service_metadata_desc_trgm",
+		"WHERE is_problem = TRUE AND state IN (1, 2)",
+		"WHERE is_problem = TRUE AND state IN (1, 2, 3)",
+		"USING gin (parents jsonb_ops)",
+		"idx_perfdata_metric_catalog_last_seen",
+		"idx_downtimes_prune",
+		"idx_contact_downtimes_prune",
+		"idx_acknowledgements_prune",
+		"idx_notification_outbox_prune",
+		"value <> 'NaN'::float8 AND value <> 'Infinity'::float8 AND value <> '-Infinity'::float8",
+	} {
+		if !strings.Contains(sql, want) {
+			t.Fatalf("0007 migration missing expected snippet %q", want)
+		}
+	}
+}
+
+func TestSeverityOrderingHelpers(t *testing.T) {
+	if hostStateSeverity(domain.HostDown) <= hostStateSeverity(domain.HostUnreachable) ||
+		hostStateSeverity(domain.HostUnreachable) <= hostStateSeverity(domain.HostUp) ||
+		hostStateSeverity(domain.HostUp) <= hostStateSeverity(domain.HostPending) {
+		t.Fatal("host severity ordering invariant violated")
+	}
+	if serviceStateSeverity(domain.ServiceCritical) <= serviceStateSeverity(domain.ServiceWarning) ||
+		serviceStateSeverity(domain.ServiceWarning) <= serviceStateSeverity(domain.ServiceUnknown) ||
+		serviceStateSeverity(domain.ServiceUnknown) <= serviceStateSeverity(domain.ServiceOK) ||
+		serviceStateSeverity(domain.ServiceOK) <= serviceStateSeverity(domain.ServicePending) {
+		t.Fatal("service severity ordering invariant violated")
 	}
 }
 
@@ -159,7 +272,7 @@ func TestPostgresStore_Integration(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Re-run migrate to prove idempotency (including 0002_v2_features.sql and 0003_v3_complete.sql).
+	// Re-run migrate to prove idempotency across all embedded migrations.
 	if err := Migrate(ctx, st.pool); err != nil {
 		t.Fatalf("idempotent Migrate: %v", err)
 	}
@@ -1016,9 +1129,9 @@ func runV3StoreContractSuite(t *testing.T, st store.Store, prefix string) {
 		t.Fatalf("expected hourly UOM=ms, got %q", foundBucket.UOM)
 	}
 
-	// 5. EventBus: SubscribeEvents + PublishEvent + oversized payload guard + clean cancel.
+	// 5. EventBus: SubscribeEvents + PublishEvent + oversized payload compaction + clean cancel.
 	if err := st.PublishEvent(ctx, bytes.Repeat([]byte("x"), 8000)); err != nil {
-		t.Fatalf("PublishEvent oversized payload should skip safely, got err=%v", err)
+		t.Fatalf("PublishEvent oversized payload should compact into resync envelope, got err=%v", err)
 	}
 
 	subCtx, cancelSub := context.WithCancel(ctx)
@@ -1085,7 +1198,7 @@ func TestPostgresStore_ContractSuite(t *testing.T) {
 			"downtimes", "contact_downtimes", "acknowledgements", "comments",
 			"discovery_runs", "config_revisions", "config_snapshots", "daemons",
 			"ha_leases", "brok_cursors", "canonical_config_files", "oidc_states",
-			"notification_outbox", "maintenance_runs", "users",
+			"sse_tickets", "notification_outbox", "maintenance_runs", "users",
 		}
 		for _, tbl := range tables {
 			if _, err := st.pool.Exec(ctx, "TRUNCATE TABLE "+tbl+" RESTART IDENTITY CASCADE"); err != nil {
@@ -1110,7 +1223,11 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 	}
 	defer basePool.Close()
 
-	schema := "shinken_mig_test"
+	var randBuf [4]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	schema := fmt.Sprintf("shinken_mig_test_%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
 	if _, err := basePool.Exec(ctx, "DROP SCHEMA IF EXISTS "+schema+" CASCADE; CREATE SCHEMA "+schema); err != nil {
 		t.Fatalf("prepare schema: %v", err)
 	}
@@ -1137,7 +1254,7 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("ReadDir migrations: %v", err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "0005_") || strings.HasPrefix(e.Name(), "0006_") {
+		if strings.HasPrefix(e.Name(), "0005_") || strings.HasPrefix(e.Name(), "0006_") || strings.HasPrefix(e.Name(), "0007_") {
 			continue
 		}
 		b, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
@@ -1164,14 +1281,14 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("seed legacy host: %v", err)
 	}
 	if _, err := stNoAuto.pool.Exec(ctx,
-		`INSERT INTO service_states (host_name, description, display_name, realm, bp_rule, notes) VALUES ('legacy-host', 'BP', 'BP Display', 'All', 'a,b & c,d', 'BP Note')`,
+		`INSERT INTO service_states (host_name, description, display_name, realm, bp_rule, bp_explanation, notes) VALUES ('legacy-host', 'BP', 'BP Display', 'All', 'a,b & c,d', 'BP rule explanation', 'BP Note')`,
 	); err != nil {
 		t.Fatalf("seed legacy service: %v", err)
 	}
 
-	// Now upgrade through full embedded migrations (including 0005 partitioning + 0006 physical HOT split!).
+	// Now upgrade through full embedded migrations (0005 partitioning + 0006 HOT split + 0007 review hardening).
 	if err := stNoAuto.Migrate(ctx); err != nil {
-		t.Fatalf("upgrade 0005+0006: %v", err)
+		t.Fatalf("upgrade 0005..0007: %v", err)
 	}
 	if err := stNoAuto.EnsurePerfdataPartitions(ctx, now, 7); err != nil {
 		t.Fatalf("EnsurePerfdataPartitions: %v", err)
@@ -1196,8 +1313,8 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("0006 host_metadata backfill mismatch: %+v err=%v", gotH, err)
 	}
 	gotS, err := stNoAuto.GetService(ctx, "legacy-host", "BP")
-	if err != nil || gotS.DisplayName != "BP Display" || gotS.BPRule != "a,b & c,d" || gotS.Notes != "BP Note" {
-		t.Fatalf("0006 service_metadata backfill mismatch: %+v err=%v", gotS, err)
+	if err != nil || gotS.DisplayName != "BP Display" || gotS.BPRule != "a,b & c,d" || gotS.BPExplanation != "BP rule explanation" || gotS.Notes != "BP Note" {
+		t.Fatalf("0006/0007 service backfill mismatch: %+v err=%v", gotS, err)
 	}
 	hotTickRaw, _ := json.Marshal(domain.HostStatus{
 		Name: "legacy-host", Alias: "SHOULD-NOT-OVERWRITE", Realm: "All", State: domain.HostDown, Output: "tick", UpdatedAt: now,
@@ -1226,6 +1343,67 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 	}
 	if staleIdx != 0 {
 		t.Fatalf("expected 3 redundant indexes dropped, found %d", staleIdx)
+	}
+
+	// Verify 0007 review hardening schema artifacts.
+	var colCount int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema = $1 AND (
+			(table_name = 'service_states' AND column_name = 'bp_explanation') OR
+			(table_name = 'service_hot_states' AND column_name = 'bp_explanation') OR
+			(table_name = 'sse_tickets' AND column_name = 'session_exp') OR
+			(table_name = 'notification_outbox' AND column_name IN ('claimed_by', 'claimed_until'))
+		)
+	`, schema).Scan(&colCount); err != nil {
+		t.Fatalf("check 0007 columns: %v", err)
+	}
+	if colCount != 5 {
+		t.Fatalf("expected 5 columns from 0007 (bp_explanation on service_states & service_hot_states, session_exp, claimed_by, claimed_until), got %d", colCount)
+	}
+
+	var hotTrgmCount int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_indexes
+		WHERE schemaname = $1 AND indexname IN ('idx_host_states_name_trgm', 'idx_service_states_host_trgm', 'idx_service_states_desc_trgm')
+	`, schema).Scan(&hotTrgmCount); err != nil {
+		t.Fatalf("check dropped hot trgm indexes: %v", err)
+	}
+	if hotTrgmCount != 0 {
+		t.Fatalf("expected 0 hot trgm indexes remaining after 0007, found %d", hotTrgmCount)
+	}
+
+	var parentsGinCount int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_indexes
+		WHERE schemaname = $1 AND indexname = 'idx_host_metadata_parents_gin'
+	`, schema).Scan(&parentsGinCount); err != nil {
+		t.Fatalf("check idx_host_metadata_parents_gin: %v", err)
+	}
+	if parentsGinCount != 1 {
+		t.Fatalf("expected idx_host_metadata_parents_gin to exist after 0007, found %d", parentsGinCount)
+	}
+
+	var finiteConstraintCount int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_constraint con
+		JOIN pg_namespace n ON n.oid = con.connamespace
+		JOIN pg_class c ON c.oid = con.conrelid
+		WHERE n.nspname = $1 AND c.relname = 'perfdata_points' AND con.conname = 'chk_perfdata_points_value_finite'
+	`, schema).Scan(&finiteConstraintCount); err != nil {
+		t.Fatalf("check chk_perfdata_points_value_finite: %v", err)
+	}
+	if finiteConstraintCount != 1 {
+		t.Fatalf("expected chk_perfdata_points_value_finite on %s.perfdata_points, found %d", schema, finiteConstraintCount)
+	}
+	for _, badVal := range []string{"'NaN'::float8", "'Infinity'::float8", "'-Infinity'::float8"} {
+		_, err := stNoAuto.pool.Exec(ctx,
+			`INSERT INTO perfdata_points (time, host_name, service_desc, metric, value, uom) VALUES ($1, 'legacy-host', 'HTTP', 'bad', `+badVal+`, 'ms')`,
+			now,
+		)
+		if err == nil {
+			t.Fatalf("expected chk_perfdata_points_value_finite to reject %s", badVal)
+		}
 	}
 
 	// Verify legacy row survived partitioning migration intact!

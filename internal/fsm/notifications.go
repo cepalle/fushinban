@@ -34,7 +34,9 @@ type notifEvalInput struct {
 	serviceDesc          string
 	stateStr             string
 	isHealthy            bool
+	stateChanged         bool
 	prevHardProblem      bool
+	prevNotifNumber      int
 	hardChange           bool
 	stateType            domain.StateType
 	optCode              string
@@ -54,18 +56,46 @@ type notifEvalInput struct {
 	notificationNumber   *int
 }
 
+func appendEscalationTargets(targets []string, esc *escalationSpec, cgs map[string]*domain.ContactGroup) []string {
+	for _, c := range esc.contacts {
+		if c != "" {
+			targets = appendUniqueString(targets, c)
+		}
+	}
+	if cgs != nil {
+		for _, cgName := range esc.contactGroups {
+			if cg := cgs[cgName]; cg != nil {
+				for _, member := range cg.Members {
+					if member != "" {
+						targets = appendUniqueString(targets, member)
+					}
+				}
+			}
+		}
+	}
+	return targets
+}
+
 func evalNotification(
 	in notifEvalInput,
 	escalations []escalationSpec,
 	ctx EvalContext,
 	now time.Time,
 ) *NotificationEvent {
+	// On recovery, always reset NotificationNumber (moved out of Phase 1 so
+	// ApplyHostCheck/ApplyServiceCheck never mutate NotificationNumber).
+	if in.isHealthy && in.stateChanged {
+		*in.notificationNumber = 0
+	}
+
 	// Cheap O(1) fast-path guards BEFORE timeperiod evaluation (skips 99%+ of healthy checks).
 	if !in.notificationsEnabled || in.inDowntime || in.flapping {
 		return nil
 	}
 	if in.isHealthy {
-		if !in.hardChange || !in.prevHardProblem || *in.lastNotification == nil {
+		// Ghost-recovery guard: only emit RECOVERY when a problem notification
+		// was actually sent for this incident (prevNotifNumber > 0).
+		if !in.hardChange || !in.prevHardProblem || in.prevNotifNumber <= 0 {
 			return nil
 		}
 		if !OptionAllowed(in.notificationOptions, "r") {
@@ -75,10 +105,24 @@ func evalNotification(
 			return nil
 		}
 		*in.lastNotification = &now
+
+		var escTargets []string
+		var useEsc bool
+		for i := range escalations {
+			esc := &escalations[i]
+			if !matchesEscalation(in.prevNotifNumber, esc.firstNotification, esc.lastNotification, esc.escalationPeriod, esc.escalationOptions, "r", ctx, now) {
+				continue
+			}
+			useEsc = true
+			escTargets = appendEscalationTargets(escTargets, esc, ctx.ContactGroups)
+		}
 		return &NotificationEvent{
-			Type:   domain.NotificationRecovery,
-			State:  in.stateStr,
-			Output: in.output,
+			Type:    domain.NotificationRecovery,
+			State:   in.stateStr,
+			Output:  in.output,
+			Number:  in.prevNotifNumber,
+			Targets: escTargets,
+			UseEsc:  useEsc,
 		}
 	}
 
@@ -88,6 +132,11 @@ func evalNotification(
 	}
 	if ctx.SuppressImpactAlerts && in.isImpact && !in.isProblem {
 		return nil
+	}
+	if in.objectType == domain.ObjectService && ctx.HostStates != nil {
+		if hs := ctx.HostStates[in.hostName]; hs != nil && hs.State.IsProblem() {
+			return nil
+		}
 	}
 	if ctx.IsNotificationSuppressed(in.objectType, in.hostName, in.serviceDesc, now) {
 		return nil
@@ -107,31 +156,27 @@ func evalNotification(
 	var escTargets []string
 	var useEsc bool
 	var escInterval time.Duration
+	var hasPositiveEscInterval bool
 	for i := range escalations {
 		esc := &escalations[i]
 		if !matchesEscalation(nextNum, esc.firstNotification, esc.lastNotification, esc.escalationPeriod, esc.escalationOptions, in.optCode, ctx, now) {
 			continue
 		}
 		useEsc = true
-		if esc.notificationInterval > 0 && (escInterval == 0 || esc.notificationInterval < escInterval) {
-			escInterval = esc.notificationInterval
-			interval = esc.notificationInterval
-		}
-		for _, c := range esc.contacts {
-			if c != "" {
-				escTargets = appendUniqueString(escTargets, c)
+		if esc.notificationInterval > 0 {
+			hasPositiveEscInterval = true
+			if escInterval == 0 || esc.notificationInterval < escInterval {
+				escInterval = esc.notificationInterval
 			}
 		}
-		if ctx.ContactGroups != nil {
-			for _, cgName := range esc.contactGroups {
-				if cg := ctx.ContactGroups[cgName]; cg != nil {
-					for _, member := range cg.Members {
-						if member != "" {
-							escTargets = appendUniqueString(escTargets, member)
-						}
-					}
-				}
-			}
+		escTargets = appendEscalationTargets(escTargets, esc, ctx.ContactGroups)
+	}
+	if useEsc {
+		if hasPositiveEscInterval {
+			interval = escInterval
+		} else {
+			// Escalation notification_interval == 0 means notify once, stop re-notifying.
+			interval = 0
 		}
 	}
 
@@ -164,15 +209,29 @@ func evalNotification(
 	return nil
 }
 
-func evalHostNotification(
+// EvaluateHostNotifications executes Phase 2 of host check evaluation (called after graph.Analyze).
+func EvaluateHostNotifications(
 	status *domain.HostStatus,
 	cfg domain.Host,
-	prevHardState domain.HostState,
-	hardChange bool,
+	outcome CheckOutcome,
 	escalations []domain.HostEscalation,
 	ctx EvalContext,
-	now time.Time,
-) *NotificationEvent {
+) []NotificationEvent {
+	now := outcome.Now
+	if now.IsZero() {
+		now = ctx.Now
+	}
+
+	var notifs []NotificationEvent
+	if outcome.FlapEvent != "" && OptionAllowed(cfg.NotificationOptions, "f") &&
+		canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx, now) {
+		notifs = append(notifs, NotificationEvent{
+			Type:   outcome.FlapEvent,
+			State:  status.State.String(),
+			Output: status.Output,
+		})
+	}
+
 	optCode := "d"
 	if status.State == domain.HostUnreachable {
 		optCode = "u"
@@ -192,13 +251,15 @@ func evalHostNotification(
 			}
 		}
 	}
-	return evalNotification(notifEvalInput{
+	if notif := evalNotification(notifEvalInput{
 		objectType:           domain.ObjectHost,
 		hostName:             cfg.Name,
 		stateStr:             status.State.String(),
 		isHealthy:            status.State == domain.HostUp,
-		prevHardProblem:      prevHardState.IsProblem(),
-		hardChange:           hardChange,
+		stateChanged:         outcome.StateChanged,
+		prevHardProblem:      outcome.PrevHardProblem,
+		prevNotifNumber:      outcome.PrevNotifNumber,
+		hardChange:           outcome.HardChange,
 		stateType:            status.StateType,
 		optCode:              optCode,
 		output:               status.Output,
@@ -215,18 +276,35 @@ func evalHostNotification(
 		problemStartedAt:     status.ProblemStartedAt,
 		lastNotification:     &status.LastNotification,
 		notificationNumber:   &status.NotificationNumber,
-	}, specs, ctx, now)
+	}, specs, ctx, now); notif != nil {
+		notifs = append(notifs, *notif)
+	}
+	return notifs
 }
 
-func evalServiceNotification(
+// EvaluateServiceNotifications executes Phase 2 of service check evaluation (called after graph.Analyze).
+func EvaluateServiceNotifications(
 	status *domain.ServiceStatus,
 	cfg domain.Service,
-	prevHardState domain.ServiceState,
-	hardChange bool,
+	outcome CheckOutcome,
 	escalations []domain.ServiceEscalation,
 	ctx EvalContext,
-	now time.Time,
-) *NotificationEvent {
+) []NotificationEvent {
+	now := outcome.Now
+	if now.IsZero() {
+		now = ctx.Now
+	}
+
+	var notifs []NotificationEvent
+	if outcome.FlapEvent != "" && OptionAllowed(cfg.NotificationOptions, "f") &&
+		canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx, now) {
+		notifs = append(notifs, NotificationEvent{
+			Type:   outcome.FlapEvent,
+			State:  status.State.String(),
+			Output: status.Output,
+		})
+	}
+
 	optCode := "w"
 	switch status.State {
 	case domain.ServiceCritical:
@@ -249,14 +327,16 @@ func evalServiceNotification(
 			}
 		}
 	}
-	return evalNotification(notifEvalInput{
+	if notif := evalNotification(notifEvalInput{
 		objectType:           domain.ObjectService,
 		hostName:             cfg.HostName,
 		serviceDesc:          cfg.Description,
 		stateStr:             status.State.String(),
 		isHealthy:            status.State == domain.ServiceOK,
-		prevHardProblem:      prevHardState.IsProblem(),
-		hardChange:           hardChange,
+		stateChanged:         outcome.StateChanged,
+		prevHardProblem:      outcome.PrevHardProblem,
+		prevNotifNumber:      outcome.PrevNotifNumber,
+		hardChange:           outcome.HardChange,
 		stateType:            status.StateType,
 		optCode:              optCode,
 		output:               status.Output,
@@ -273,7 +353,10 @@ func evalServiceNotification(
 		problemStartedAt:     status.ProblemStartedAt,
 		lastNotification:     &status.LastNotification,
 		notificationNumber:   &status.NotificationNumber,
-	}, specs, ctx, now)
+	}, specs, ctx, now); notif != nil {
+		notifs = append(notifs, *notif)
+	}
+	return notifs
 }
 
 func matchesEscalation(notifNum, first, last int, period string, options []string, code string, ctx EvalContext, now time.Time) bool {

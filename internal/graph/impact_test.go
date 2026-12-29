@@ -3,10 +3,13 @@
 package graph
 
 import (
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
 
 func TestAnalyze_RootCauseAndBusinessImpactPropagation(t *testing.T) {
@@ -75,9 +78,138 @@ func TestAnalyze_CycleSafety(t *testing.T) {
 		"b": {Name: "b", State: domain.HostDown, BusinessImpact: domain.ImpactMedium},
 	}
 	Analyze(g, hosts, nil)
-	if !hosts["a"].IsProblem || !hosts["b"].IsProblem {
-		t.Fatalf("expected cycle nodes without healthy root to surface as problems: a=%+v b=%+v", hosts["a"], hosts["b"])
+	// Tarjan SCC condensation elects the deterministic lexicographically smallest root ("a").
+	if !hosts["a"].IsProblem || hosts["a"].IsImpact || len(hosts["a"].SourceProblems) != 0 {
+		t.Fatalf("expected 'a' as sole deterministic root problem, got %+v", hosts["a"])
 	}
+	if hosts["b"].IsProblem || !hosts["b"].IsImpact || len(hosts["b"].SourceProblems) != 1 || hosts["b"].SourceProblems[0] != "a" {
+		t.Fatalf("expected 'b' as impact of 'a', got %+v", hosts["b"])
+	}
+}
+
+func TestAnalyze_MultiSCCInvariants(t *testing.T) {
+	// Two source SCCs {a,b} and {c,d} both feeding shared downstream node z.
+	hostsCfg := []domain.Host{
+		{Name: "b", Parents: []string{"a"}},
+		{Name: "a", Parents: []string{"b"}},
+		{Name: "d", Parents: []string{"c"}},
+		{Name: "c", Parents: []string{"d"}},
+		{Name: "z", Parents: []string{"b", "d"}},
+	}
+	g := New(hostsCfg, nil, nil, nil, nil)
+	hosts := map[string]*domain.HostStatus{
+		"a": {Name: "a", State: domain.HostDown},
+		"b": {Name: "b", State: domain.HostDown},
+		"c": {Name: "c", State: domain.HostDown},
+		"d": {Name: "d", State: domain.HostDown},
+		"z": {Name: "z", State: domain.HostDown},
+	}
+	Analyze(g, hosts, nil)
+	for name, h := range hosts {
+		if h.IsProblem && h.IsImpact {
+			t.Fatalf("node %s violates !(IsProblem && IsImpact): %+v", name, h)
+		}
+		if h.IsProblem && len(h.SourceProblems) != 0 {
+			t.Fatalf("node %s violates IsProblem => len(SourceProblems)==0: %+v", name, h)
+		}
+	}
+	if !hosts["a"].IsProblem || !hosts["c"].IsProblem {
+		t.Fatalf("expected a and c elected roots: a=%+v c=%+v", hosts["a"], hosts["c"])
+	}
+	if !hosts["z"].IsImpact || len(hosts["z"].SourceProblems) != 2 || hosts["z"].SourceProblems[0] != "a" || hosts["z"].SourceProblems[1] != "c" {
+		t.Fatalf("expected z impacted by [a c], got %+v", hosts["z"])
+	}
+}
+
+func TestAnalyze_CrossSchedulerRedundantParents(t *testing.T) {
+	hostsCfg := []domain.Host{
+		{Name: "p-local"},
+		{Name: "p-remote"},
+		{Name: "child", Parents: []string{"p-local", "p-remote"}},
+	}
+	g := New(hostsCfg, nil, nil, nil, nil)
+
+	// p-remote is absent (owned by another scheduler): child must NOT be marked UNREACHABLE.
+	hosts := map[string]*domain.HostStatus{
+		"p-local": {Name: "p-local", State: domain.HostDown},
+		"child":   {Name: "child", State: domain.HostDown},
+	}
+	Analyze(g, hosts, nil)
+	if hosts["child"].State != domain.HostDown {
+		t.Fatalf("expected child to stay DOWN when redundant parent p-remote is absent, got %s", hosts["child"].State)
+	}
+
+	// Once both parents are present and DOWN, child becomes UNREACHABLE.
+	hosts["p-remote"] = &domain.HostStatus{Name: "p-remote", State: domain.HostDown}
+	Analyze(g, hosts, nil)
+	if hosts["child"].State != domain.HostUnreachable {
+		t.Fatalf("expected child UNREACHABLE when all parents present and DOWN, got %s", hosts["child"].State)
+	}
+}
+
+func TestAnalyzeAt_HonorsPeriodAndCriteria(t *testing.T) {
+	periods := timeperiod.NewEvaluator([]domain.TimePeriod{
+		{
+			Name: "workhours",
+			Weekdays: map[time.Weekday][]domain.TimeRange{
+				time.Wednesday: {{StartMin: 9 * 60, EndMin: 17 * 60}},
+			},
+		},
+	})
+	workTime := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)  // Wednesday 11:00
+	nightTime := time.Date(2026, 7, 1, 22, 0, 0, 0, time.UTC) // Wednesday 22:00
+
+	hostsCfg := []domain.Host{{Name: "master"}, {Name: "dep-period"}, {Name: "dep-crit"}}
+	hostDeps := []domain.HostDependency{
+		{HostName: "master", DependentHostName: "dep-period", DependencyPeriod: "workhours", NotificationFailureCriteria: []string{"d"}},
+		{HostName: "master", DependentHostName: "dep-crit", NotificationFailureCriteria: []string{"u"}}, // does NOT match DOWN ("d")
+	}
+	g := New(hostsCfg, nil, hostDeps, nil, nil)
+	hosts := map[string]*domain.HostStatus{
+		"master":     {Name: "master", State: domain.HostDown},
+		"dep-period": {Name: "dep-period", State: domain.HostDown},
+		"dep-crit":   {Name: "dep-crit", State: domain.HostDown},
+	}
+
+	// During workhours: dep-period IS impacted; dep-crit is NOT impacted (criteria="u", master="d").
+	AnalyzeAt(g, hosts, nil, periods, workTime)
+	if !hosts["dep-period"].IsImpact || hosts["dep-period"].IsProblem {
+		t.Fatalf("expected dep-period impacted during workhours, got %+v", hosts["dep-period"])
+	}
+	if !hosts["dep-crit"].IsProblem || hosts["dep-crit"].IsImpact {
+		t.Fatalf("expected dep-crit NOT impacted when failure criteria mismatches, got %+v", hosts["dep-crit"])
+	}
+
+	// Outside workhours: dep-period is NO longer impacted!
+	AnalyzeAt(g, hosts, nil, periods, nightTime)
+	if !hosts["dep-period"].IsProblem || hosts["dep-period"].IsImpact {
+		t.Fatalf("expected dep-period to become root problem outside workhours, got %+v", hosts["dep-period"])
+	}
+
+	// Recovery cleanup works cleanly.
+	hosts["master"].State = domain.HostUp
+	hosts["dep-period"].State = domain.HostUp
+	hosts["dep-crit"].State = domain.HostUp
+	res := AnalyzeAt(g, hosts, nil, periods, nightTime)
+	if len(res.ChangedHosts) != 3 {
+		t.Fatalf("expected 3 hosts changed on recovery, got %v", res.ChangedHosts)
+	}
+
+	// Concurrent Analyze calls must be race-free.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			hCopy := map[string]*domain.HostStatus{
+				"master":     {Name: "master", State: domain.HostDown},
+				"dep-period": {Name: "dep-period", State: domain.HostDown},
+				"dep-crit":   {Name: "dep-crit", State: domain.HostUp},
+			}
+			AnalyzeAt(g, hCopy, nil, periods, workTime)
+		}()
+	}
+	wg.Wait()
 }
 
 func TestParentsOf_DefensiveCopy(t *testing.T) {

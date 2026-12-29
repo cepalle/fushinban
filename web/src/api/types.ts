@@ -17,13 +17,13 @@ export interface AuthUser {
 
 export interface LoginResponse {
   token?: string;
-  expires_at?: string;
+  expires_at?: string | null;
   user: AuthUser;
 }
 
 export interface StreamTicketResponse {
   ticket: string;
-  expires_at?: string;
+  expires_at?: string | null;
 }
 
 export interface CommandOkResponse {
@@ -93,10 +93,10 @@ export interface PerfMetric {
   label: string;
   value: number;
   uom?: string;
-  warn?: number;
-  crit?: number;
-  min?: number;
-  max?: number;
+  warn?: number | null;
+  crit?: number | null;
+  min?: number | null;
+  max?: number | null;
   warn_raw?: string;
   crit_raw?: string;
 }
@@ -118,14 +118,14 @@ export interface HostStatus {
   perfdata_raw?: string;
   latency_ms: number;
   execution_time_ms: number;
-  last_check?: string;
-  next_check?: string;
-  last_state_change?: string;
-  last_hard_state_change?: string;
+  last_check?: string | null;
+  next_check?: string | null;
+  last_state_change?: string | null;
+  last_hard_state_change?: string | null;
   last_hard_state?: number;
-  last_notification?: string;
+  last_notification?: string | null;
   notification_number?: number;
-  problem_started_at?: string;
+  problem_started_at?: string | null;
   flapping: boolean;
   percent_state_change: number;
   state_history?: number[];
@@ -172,14 +172,14 @@ export interface ServiceStatus {
   perfdata_raw?: string;
   latency_ms: number;
   execution_time_ms: number;
-  last_check?: string;
-  next_check?: string;
-  last_state_change?: string;
-  last_hard_state_change?: string;
+  last_check?: string | null;
+  next_check?: string | null;
+  last_state_change?: string | null;
+  last_hard_state_change?: string | null;
   last_hard_state?: number;
-  last_notification?: string;
+  last_notification?: string | null;
   notification_number?: number;
-  problem_started_at?: string;
+  problem_started_at?: string | null;
   flapping: boolean;
   percent_state_change: number;
   state_history?: number[];
@@ -225,8 +225,8 @@ export interface ProblemSummary {
   in_downtime: boolean;
   flapping: boolean;
   impacts?: string[];
-  problem_started_at?: string;
-  last_check?: string;
+  problem_started_at?: string | null;
+  last_check?: string | null;
   realm: string;
 }
 
@@ -319,10 +319,10 @@ export interface PerfdataPoint {
   metric: string;
   value: number;
   uom?: string;
-  warn?: number;
-  crit?: number;
-  min?: number;
-  max?: number;
+  warn?: number | null;
+  crit?: number | null;
+  min?: number | null;
+  max?: number | null;
 }
 
 export interface Downtime {
@@ -351,7 +351,7 @@ export interface Acknowledgement {
   notify?: boolean;
   active?: boolean;
   created_at: string;
-  expires_at?: string;
+  expires_at?: string | null;
 }
 
 export interface Comment {
@@ -396,7 +396,7 @@ export interface AuditEntry {
   actor: string;
   action: string;
   target: string;
-  details?: Record<string, unknown>;
+  details?: Record<string, unknown> | unknown[] | string | number | boolean | null;
   occurred_at: string;
 }
 
@@ -564,7 +564,7 @@ export interface RetentionStats {
   audit_rows: number;
   pruned_last_run: number;
   rolled_up_last_run: number;
-  last_run_at?: string;
+  last_run_at?: string | null;
 }
 
 export interface RetentionPruneRequest {

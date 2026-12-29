@@ -1,0 +1,599 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package livestatus
+
+import (
+	"cmp"
+	"fmt"
+	"math"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type filterNode interface {
+	match(rec map[string]any) bool
+	label() string
+}
+
+type leafFilter struct {
+	field string
+	op    string
+	value string
+	re    *regexp.Regexp
+}
+
+func (f leafFilter) match(rec map[string]any) bool {
+	return matchValue(rec[f.field], f.op, f.value, f.re)
+}
+
+func (f leafFilter) label() string {
+	return fmt.Sprintf("%s %s %s", f.field, f.op, f.value)
+}
+
+type compoundFilter struct {
+	op    string // "and" | "or"
+	nodes []filterNode
+}
+
+func (c compoundFilter) match(rec map[string]any) bool {
+	if len(c.nodes) == 0 {
+		return true
+	}
+	if c.op == "or" {
+		for _, n := range c.nodes {
+			if n.match(rec) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, n := range c.nodes {
+		if !n.match(rec) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c compoundFilter) label() string {
+	parts := make([]string, len(c.nodes))
+	for i, n := range c.nodes {
+		parts[i] = n.label()
+	}
+	return "(" + strings.Join(parts, " "+strings.ToUpper(c.op)+" ") + ")"
+}
+
+type notFilter struct {
+	node filterNode
+}
+
+func (n notFilter) match(rec map[string]any) bool {
+	return !n.node.match(rec)
+}
+
+func (n notFilter) label() string {
+	return "NOT (" + n.node.label() + ")"
+}
+
+func validateFilterFields(table string, schema map[string]bool, nodes []filterNode) error {
+	for _, n := range nodes {
+		switch v := n.(type) {
+		case leafFilter:
+			if !schema[v.field] {
+				return badQuery("unknown filter column %q for table %q", v.field, table)
+			}
+		case compoundFilter:
+			if err := validateFilterFields(table, schema, v.nodes); err != nil {
+				return err
+			}
+		case notFilter:
+			if err := validateFilterFields(table, schema, []filterNode{v.node}); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isTruthyFilterValue(v string) bool {
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func isFalsyFilterValue(v string) bool {
+	return v == "0" || strings.EqualFold(v, "false")
+}
+
+func matchValue(actual any, op, want string, re *regexp.Regexp) bool {
+	if list, ok := actual.([]string); ok {
+		return matchStringSlice(list, op, want, re)
+	}
+	// Fast typed numeric path avoids fmt.Sprintf("%v") reflection on 500k+ records.
+	if op == "<" || op == "<=" || op == ">" || op == ">=" {
+		wf, errW := strconv.ParseFloat(want, 64)
+		if errW != nil {
+			return false
+		}
+		af, ok := toFloat64Fast(actual)
+		if !ok {
+			return false
+		}
+		switch op {
+		case "<":
+			return af < wf
+		case "<=":
+			return af <= wf
+		case ">":
+			return af > wf
+		case ">=":
+			return af >= wf
+		}
+	}
+
+	actStr := toStringFast(actual)
+	switch op {
+	case "=", "==", "=~":
+		return strings.EqualFold(actStr, want)
+	case "!=", "!=~":
+		return !strings.EqualFold(actStr, want)
+	case "~", "~~":
+		return re != nil && re.MatchString(actStr)
+	case "!~", "!~~":
+		return re != nil && !re.MatchString(actStr)
+	}
+	return false
+}
+
+func sortRecords(records []map[string]any, sorts []sortSpec) {
+	sort.SliceStable(records, func(i, j int) bool {
+		for _, sp := range sorts {
+			c := compareSortValues(records[i][sp.column], records[j][sp.column])
+			if c == 0 {
+				continue
+			}
+			if sp.desc {
+				return c > 0
+			}
+			return c < 0
+		}
+		return false
+	})
+}
+
+func compareSortValues(a, b any) int {
+	if a == nil && b == nil {
+		return 0
+	}
+	if a == nil {
+		return -1
+	}
+	if b == nil {
+		return 1
+	}
+	if c, ok := compareNumericValues(a, b); ok {
+		return c
+	}
+	as := toStringFast(a)
+	bs := toStringFast(b)
+	al := strings.ToLower(as)
+	bl := strings.ToLower(bs)
+	if al < bl {
+		return -1
+	}
+	if al > bl {
+		return 1
+	}
+	return cmp.Compare(as, bs)
+}
+
+type numKind uint8
+
+const (
+	numNone numKind = iota
+	numInt64
+	numUint64
+	numFloat64
+	numTime
+)
+
+type sortNum struct {
+	kind numKind
+	i64  int64
+	u64  uint64
+	f64  float64
+	t    time.Time
+}
+
+func asSortNum(v any) sortNum {
+	switch x := v.(type) {
+	case int:
+		return sortNum{kind: numInt64, i64: int64(x)}
+	case int64:
+		return sortNum{kind: numInt64, i64: x}
+	case uint64:
+		return sortNum{kind: numUint64, u64: x}
+	case float64:
+		return sortNum{kind: numFloat64, f64: x}
+	case time.Time:
+		if x.IsZero() {
+			return sortNum{kind: numInt64, i64: 0}
+		}
+		return sortNum{kind: numTime, t: x}
+	default:
+		return sortNum{}
+	}
+}
+
+// compareNumericValues compares int/int64/uint64/float64/time.Time values
+// without losing precision through float64 conversion on 64-bit integers or timestamps.
+func compareNumericValues(a, b any) (int, bool) {
+	na := asSortNum(a)
+	if na.kind == numNone {
+		return 0, false
+	}
+	nb := asSortNum(b)
+	if nb.kind == numNone {
+		return 0, false
+	}
+	switch na.kind {
+	case numInt64:
+		switch nb.kind {
+		case numInt64:
+			return cmp.Compare(na.i64, nb.i64), true
+		case numUint64:
+			if na.i64 < 0 {
+				return -1, true
+			}
+			return cmp.Compare(uint64(na.i64), nb.u64), true
+		case numFloat64:
+			return compareInt64Float64(na.i64, nb.f64), true
+		case numTime:
+			return -compareTimeInt64(nb.t, na.i64), true
+		}
+	case numUint64:
+		switch nb.kind {
+		case numInt64:
+			if nb.i64 < 0 {
+				return 1, true
+			}
+			return cmp.Compare(na.u64, uint64(nb.i64)), true
+		case numUint64:
+			return cmp.Compare(na.u64, nb.u64), true
+		case numFloat64:
+			return compareUint64Float64(na.u64, nb.f64), true
+		case numTime:
+			return -compareTimeUint64(nb.t, na.u64), true
+		}
+	case numFloat64:
+		switch nb.kind {
+		case numInt64:
+			return -compareInt64Float64(nb.i64, na.f64), true
+		case numUint64:
+			return -compareUint64Float64(nb.u64, na.f64), true
+		case numFloat64:
+			if math.IsNaN(na.f64) || math.IsNaN(nb.f64) {
+				return 0, true
+			}
+			return cmp.Compare(na.f64, nb.f64), true
+		case numTime:
+			return -compareTimeFloat64(nb.t, na.f64), true
+		}
+	case numTime:
+		switch nb.kind {
+		case numInt64:
+			return compareTimeInt64(na.t, nb.i64), true
+		case numUint64:
+			return compareTimeUint64(na.t, nb.u64), true
+		case numFloat64:
+			return compareTimeFloat64(na.t, nb.f64), true
+		case numTime:
+			return na.t.Compare(nb.t), true
+		}
+	}
+	return 0, false
+}
+
+func compareInt64Float64(i int64, f float64) int {
+	if math.IsNaN(f) {
+		return 0
+	}
+	const maxExact = float64(1 << 63) // 2^63 is exact in IEEE-754 float64
+	if f < -maxExact {
+		return 1
+	}
+	if f >= maxExact {
+		return -1
+	}
+	trunc := math.Trunc(f)
+	ti := int64(trunc)
+	if i < ti {
+		return -1
+	}
+	if i > ti {
+		return 1
+	}
+	if frac := f - trunc; frac > 0 {
+		return -1
+	} else if frac < 0 {
+		return 1
+	}
+	return 0
+}
+
+func compareUint64Float64(u uint64, f float64) int {
+	if math.IsNaN(f) {
+		return 0
+	}
+	if f < 0 {
+		return 1
+	}
+	const maxExact = float64(1 << 64) // 2^64 is exact in IEEE-754 float64
+	if f >= maxExact {
+		return -1
+	}
+	trunc := math.Trunc(f)
+	tu := uint64(trunc)
+	if u < tu {
+		return -1
+	}
+	if u > tu {
+		return 1
+	}
+	if f-trunc > 0 {
+		return -1
+	}
+	return 0
+}
+
+func compareTimeInt64(t time.Time, ns int64) int {
+	const secNs = int64(time.Second)
+	sec := ns / secNs
+	rem := ns % secNs
+	if rem < 0 {
+		sec--
+		rem += secNs
+	}
+	if c := cmp.Compare(t.Unix(), sec); c != 0 {
+		return c
+	}
+	return cmp.Compare(int64(t.Nanosecond()), rem)
+}
+
+func compareTimeUint64(t time.Time, ns uint64) int {
+	tSec := t.Unix()
+	if tSec < 0 {
+		return -1
+	}
+	const secNs = uint64(time.Second)
+	sec := ns / secNs
+	rem := ns % secNs
+	if c := cmp.Compare(uint64(tSec), sec); c != 0 {
+		return c
+	}
+	return cmp.Compare(uint64(t.Nanosecond()), rem)
+}
+
+func compareTimeFloat64(t time.Time, ns float64) int {
+	if math.IsNaN(ns) {
+		return 0
+	}
+	tSec := t.Unix()
+	tNs := t.Nanosecond()
+	secFloat := float64(tSec)*1e9 + float64(tNs)
+	return cmp.Compare(secFloat, ns)
+}
+
+func toFloat64Fast(v any) (float64, bool) {
+	switch x := v.(type) {
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case uint64:
+		return float64(x), true
+	case float64:
+		return x, true
+	case time.Time:
+		if x.IsZero() {
+			return 0, false
+		}
+		return float64(x.Unix()), true
+	case string:
+		f, err := strconv.ParseFloat(x, 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func toStringFast(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case uint64:
+		return strconv.FormatUint(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'g', -1, 64)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case time.Time:
+		if x.IsZero() {
+			return ""
+		}
+		return strconv.FormatInt(x.Unix(), 10)
+	case []string:
+		return strings.Join(x, ",")
+	case map[string]string:
+		return formatCustomVarsSorted(x, ",")
+	default:
+		return fmt.Sprintf("%v", v)
+	}
+}
+
+func matchStringSlice(list []string, op, want string, re *regexp.Regexp) bool {
+	containsFold := func() bool {
+		if want == "" {
+			return len(list) == 0
+		}
+		for _, item := range list {
+			if strings.EqualFold(item, want) {
+				return true
+			}
+		}
+		return false
+	}
+	switch op {
+	case "=", "==", "=~", ">=":
+		return containsFold()
+	case "!=", "!=~":
+		return !containsFold()
+	case "~", "~~":
+		if re == nil {
+			return false
+		}
+		for _, item := range list {
+			if re.MatchString(item) {
+				return true
+			}
+		}
+		return re.MatchString(strings.Join(list, ","))
+	case "!~", "!~~":
+		if re == nil {
+			return false
+		}
+		for _, item := range list {
+			if re.MatchString(item) {
+				return false
+			}
+		}
+		return !re.MatchString(strings.Join(list, ","))
+	default:
+		return false
+	}
+}
+
+func formatCustomVarsSorted(m map[string]string, sep string) string {
+	if len(m) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = k + "=" + m[k]
+	}
+	return strings.Join(parts, sep)
+}
+
+func formatCSVCell(v any) string {
+	return formatCSVCellWithSep(v, ";")
+}
+
+func formatCSVCellWithSep(v any, listSep string) string {
+	if v == nil {
+		return ""
+	}
+	switch val := v.(type) {
+	case string:
+		return val
+	case []string:
+		return strings.Join(val, listSep)
+	case map[string]string:
+		return formatCustomVarsSorted(val, listSep)
+	case time.Time:
+		if val.IsZero() {
+			return ""
+		}
+		return val.UTC().Format(time.RFC3339)
+	case *time.Time:
+		if val == nil || val.IsZero() {
+			return ""
+		}
+		return val.UTC().Format(time.RFC3339)
+	default:
+		return fmt.Sprintf("%v", val)
+	}
+}
+
+func formatCSVCellWithCustomSeps(v any, datasetSep, fieldSep, listSep byte) string {
+	if v == nil {
+		return ""
+	}
+	switch val := v.(type) {
+	case []string:
+		parts := make([]string, len(val))
+		for i, item := range val {
+			parts[i] = sanitizeSepText(item, datasetSep, fieldSep, listSep)
+		}
+		return strings.Join(parts, string(listSep))
+	case map[string]string:
+		if len(val) == 0 {
+			return ""
+		}
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			sk := sanitizeSepText(k, datasetSep, fieldSep, listSep)
+			sv := sanitizeSepText(val[k], datasetSep, fieldSep, listSep)
+			parts[i] = sk + "=" + sv
+		}
+		return strings.Join(parts, string(listSep))
+	default:
+		return sanitizeSepText(formatCSVCellWithSep(v, string(listSep)), datasetSep, fieldSep)
+	}
+}
+
+// sanitizeSepText prevents delimiter/row injection in custom-separator CSV wire
+// responses by replacing active separator bytes with a safe non-separator byte.
+func sanitizeSepText(s string, seps ...byte) string {
+	needsReplace := false
+	for i := 0; i < len(s); i++ {
+		for _, sep := range seps {
+			if s[i] == sep {
+				needsReplace = true
+				break
+			}
+		}
+		if needsReplace {
+			break
+		}
+	}
+	if !needsReplace {
+		return s
+	}
+	repl := byte(' ')
+	for _, sep := range seps {
+		if sep == ' ' {
+			repl = '_'
+			break
+		}
+	}
+	b := []byte(s)
+	for i := range b {
+		for _, sep := range seps {
+			if b[i] == sep {
+				b[i] = repl
+				break
+			}
+		}
+	}
+	return string(b)
+}

@@ -37,27 +37,42 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
 
   const handleRunPrune = async () => {
     if (!isAdmin) return;
-    setPruning(true);
     setPruneError('');
     setPruneBanner('');
     const payload: RetentionPruneRequest = {};
-    const parseOpt = (raw: string): number | undefined => {
+    const invalidFields: string[] = [];
+    const parseOpt = (raw: string, label: string): number | undefined => {
       const trimmed = raw.trim();
       if (!trimmed) return undefined;
+      if (!/^\d+$/.test(trimmed)) {
+        invalidFields.push(label);
+        return undefined;
+      }
       const n = Number(trimmed);
-      return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+      if (!Number.isSafeInteger(n) || n <= 0) {
+        invalidFields.push(label);
+        return undefined;
+      }
+      return n;
     };
-    const pDays = parseOpt(perfdataDays);
-    const rDays = parseOpt(rollupDays);
-    const hDays = parseOpt(historyDays);
-    const nDays = parseOpt(notifDays);
-    const aDays = parseOpt(auditDays);
+    const pDays = parseOpt(perfdataDays, 'Perfdata Days');
+    const rDays = parseOpt(rollupDays, 'Hourly Rollup Days');
+    const hDays = parseOpt(historyDays, 'State History Days');
+    const nDays = parseOpt(notifDays, 'Notification Days');
+    const aDays = parseOpt(auditDays, 'Audit Log Days');
+    if (invalidFields.length > 0) {
+      setPruneError(
+        `TTL overrides must be positive whole numbers (invalid: ${invalidFields.join(', ')}).`,
+      );
+      return;
+    }
     if (pDays !== undefined) payload.perfdata_days = pDays;
     if (rDays !== undefined) payload.hourly_rollup_days = rDays;
     if (hDays !== undefined) payload.history_days = hDays;
     if (nDays !== undefined) payload.notification_days = nDays;
     if (aDays !== undefined) payload.audit_days = aDays;
 
+    setPruning(true);
     try {
       const updated: RetentionStats = await api.runMaintenancePrune(payload);
       qc.setQueryData(['maintenance-stats'], updated);

@@ -4,10 +4,26 @@ import type React from 'react';
 import { useId, useMemo, useState } from 'react';
 import type { PerfdataPoint } from '../api/types';
 
+const CHART_WIDTH = 760;
+const CHART_PAD = { top: 20, right: 24, bottom: 32, left: 54 } as const;
+
 interface Props {
   points: PerfdataPoint[];
   metric: string;
   height?: number;
+}
+
+function finiteMinMax(values: number[]): { min: number; max: number } | null {
+  let min = Infinity;
+  let max = -Infinity;
+  let found = false;
+  for (const v of values) {
+    if (!Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+    found = true;
+  }
+  return found ? { min, max } : null;
 }
 
 export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 }) => {
@@ -16,49 +32,80 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
   // React useId() can contain colons; strip non-alphanumerics so url(#id) is always CSS/SVG safe.
   const gradId = `perfgrad-${rawGradId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
 
-  const width = 760;
-  const pad = { top: 20, right: 24, bottom: 32, left: 54 };
+  const width = CHART_WIDTH;
+  const pad = CHART_PAD;
+  const plotW = width - pad.left - pad.right;
+  const plotH = height - pad.top - pad.bottom;
+
+  const formattedTimes = useMemo(
+    () => points.map((p) => new Date(p.time).toLocaleString()),
+    [points],
+  );
 
   const stats = useMemo(() => {
     if (points.length === 0) return null;
-    const vals = points.map((p) => p.value);
-    const warns = points
-      .map((p) => p.warn)
-      .filter((v): v is number => v !== undefined && v !== null);
-    const crits = points
-      .map((p) => p.crit)
-      .filter((v): v is number => v !== undefined && v !== null);
-    const mins = points
-      .map((p) => p.min)
-      .filter((v): v is number => v !== undefined && v !== null);
-    const maxs = points
-      .map((p) => p.max)
-      .filter((v): v is number => v !== undefined && v !== null);
+    const vals = points.map((p) => p.value).filter((v) => Number.isFinite(v));
+    const warns = points.map((p) => p.warn).filter((v): v is number => v != null && Number.isFinite(v));
+    const crits = points.map((p) => p.crit).filter((v): v is number => v != null && Number.isFinite(v));
+    const mins = points.map((p) => p.min).filter((v): v is number => v != null && Number.isFinite(v));
+    const maxs = points.map((p) => p.max).filter((v): v is number => v != null && Number.isFinite(v));
 
-    const all = [...vals, ...warns, ...crits, ...mins, ...maxs];
-    const minVal = Math.min(0, ...all);
-    const maxRaw = Math.max(...all, 1);
-    const maxVal = maxRaw * 1.12;
+    const bounds = finiteMinMax([...vals, ...warns, ...crits, ...mins, ...maxs]);
+    const rawMin = bounds ? bounds.min : 0;
+    const rawMax = bounds ? bounds.max : 1;
+    const dataSpan = rawMax - rawMin;
+
+    let minVal: number;
+    let maxVal: number;
+    if (dataSpan === 0) {
+      const padY = Math.max(Math.abs(rawMax) * 0.1, 1);
+      minVal = rawMin >= 0 ? Math.max(0, rawMin - padY) : rawMin - padY;
+      maxVal = rawMax + padY;
+    } else {
+      const padY = dataSpan * 0.12;
+      // Preserve high-baseline series detail instead of clamping down to 0 unless data/min warrants it.
+      minVal = rawMin >= 0 && rawMin - padY <= 0 ? 0 : rawMin - padY;
+      maxVal = rawMax + padY;
+    }
+
+    const timestamps = points.map((p) => Date.parse(p.time));
+    const allValidTs = timestamps.every((t) => Number.isFinite(t));
+    const tsBounds = allValidTs ? finiteMinMax(timestamps) : null;
+    const minTs = tsBounds ? tsBounds.min : 0;
+    const maxTs = tsBounds ? tsBounds.max : Math.max(points.length - 1, 0);
+    const tsSpan = maxTs - minTs;
+
+    const xCoords = points.map((_, i) => {
+      if (points.length === 1 || (allValidTs && tsSpan === 0)) {
+        return CHART_PAD.left + plotW / 2;
+      }
+      const ts = timestamps[i];
+      if (allValidTs && ts !== undefined) {
+        return CHART_PAD.left + ((ts - minTs) / tsSpan) * plotW;
+      }
+      return CHART_PAD.left + (i / (points.length - 1)) * plotW;
+    });
+
     const lastPoint = points[points.length - 1];
     const uom = lastPoint?.uom ?? '';
     const warn = warns.length > 0 ? warns[warns.length - 1] : undefined;
     const crit = crits.length > 0 ? crits[crits.length - 1] : undefined;
+    const valBounds = finiteMinMax(vals);
     const last = vals[vals.length - 1] ?? 0;
-    const hasBand = points.some(
-      (p) => p.min !== undefined && p.min !== null && p.max !== undefined && p.max !== null,
-    );
+    const hasBand = points.some((p) => p.min != null && p.max != null);
     return {
       minVal,
       maxVal,
+      xCoords,
       uom,
       warn,
       crit,
       last,
       hasBand,
-      max: Math.max(...vals),
-      avg: vals.reduce((a, b) => a + b, 0) / vals.length,
+      max: valBounds ? valBounds.max : 0,
+      avg: vals.length > 0 ? vals.reduce((a, b) => a + b, 0) / vals.length : 0,
     };
-  }, [points]);
+  }, [points, plotW]);
 
   if (!stats || points.length === 0) {
     return (
@@ -70,12 +117,27 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
 
   const firstPoint = points[0];
   const lastPoint = points[points.length - 1];
-  const plotW = width - pad.left - pad.right;
-  const plotH = height - pad.top - pad.bottom;
   const spanY = stats.maxVal - stats.minVal || 1;
-  const xFor = (i: number) =>
-    pad.left + (points.length === 1 ? plotW / 2 : (i / (points.length - 1)) * plotW);
+  const xFor = (i: number) => stats.xCoords[i] ?? pad.left + plotW / 2;
   const yFor = (v: number) => pad.top + plotH - ((v - stats.minVal) / spanY) * plotH;
+
+  const handleOverlayMouseMove = (e: React.MouseEvent<SVGRectElement>) => {
+    const svg = e.currentTarget.ownerSVGElement;
+    if (!svg || points.length === 0) return;
+    const bounds = svg.getBoundingClientRect();
+    if (bounds.width <= 0) return;
+    const svgX = ((e.clientX - bounds.left) / bounds.width) * width;
+    let nearest = 0;
+    let bestDist = Math.abs(xFor(0) - svgX);
+    for (let i = 1; i < points.length; i += 1) {
+      const dist = Math.abs(xFor(i) - svgX);
+      if (dist < bestDist) {
+        bestDist = dist;
+        nearest = i;
+      }
+    }
+    setHoverIdx(nearest);
+  };
 
   const linePath = points
     .map((p, i) => `${i === 0 ? 'M' : 'L'}${xFor(i).toFixed(1)},${yFor(p.value).toFixed(1)}`)
@@ -171,13 +233,17 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
                   textAnchor="end"
                   className="fill-slate-400 text-[10px] font-mono tabular-nums"
                 >
-                  {val.toFixed(val >= 100 ? 0 : 1)}
+                  {Math.abs(val) >= 100
+                    ? val.toFixed(0)
+                    : Math.abs(val) < 10
+                      ? val.toFixed(2)
+                      : val.toFixed(1)}
                 </text>
               </g>
             );
           })}
 
-          {stats.warn !== undefined && (
+          {stats.warn != null && (
             <line
               x1={pad.left}
               x2={width - pad.right}
@@ -188,7 +254,7 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
               strokeWidth="1.2"
             />
           )}
-          {stats.crit !== undefined && (
+          {stats.crit != null && (
             <line
               x1={pad.left}
               x2={width - pad.right}
@@ -237,21 +303,20 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
             </g>
           )}
 
-          {points.map((_, i) => (
-            <rect
-              key={i}
-              x={xFor(i) - Math.max(plotW / Math.max(points.length, 1) / 2, 4)}
-              y={pad.top}
-              width={Math.max(plotW / Math.max(points.length, 1), 8)}
-              height={plotH}
-              fill="transparent"
-              onMouseEnter={() => setHoverIdx(i)}
-            />
-          ))}
+          <rect
+            data-testid="perfdata-hover-overlay"
+            x={pad.left}
+            y={pad.top}
+            width={plotW}
+            height={plotH}
+            fill="transparent"
+            onMouseMove={handleOverlayMouseMove}
+            onMouseLeave={() => setHoverIdx(null)}
+          />
 
           {firstPoint && (
             <text x={pad.left} y={height - 8} className="fill-slate-400 text-[10px] font-mono">
-              {new Date(firstPoint.time).toLocaleString()}
+              {formattedTimes[0] ?? ''}
             </text>
           )}
           {lastPoint && (
@@ -261,19 +326,19 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
               textAnchor="end"
               className="fill-slate-400 text-[10px] font-mono"
             >
-              {new Date(lastPoint.time).toLocaleString()}
+              {formattedTimes[points.length - 1] ?? ''}
             </text>
           )}
         </svg>
 
-        {hoverPoint && (
+        {hoverPoint && hoverIdx !== null && (
           <div className="pointer-events-none absolute top-3 right-4 rounded-lg border border-slate-700 bg-slate-900/95 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 shadow-lg">
-            <div>{new Date(hoverPoint.time).toLocaleString()}</div>
+            <div>{formattedTimes[hoverIdx] ?? ''}</div>
             <div className="text-sky-400 font-bold tabular-nums">
               {hoverPoint.value.toFixed(2)}
               {stats.uom}
             </div>
-            {hoverPoint.min !== undefined && hoverPoint.max !== undefined && (
+            {hoverPoint.min != null && hoverPoint.max != null && (
               <div className="text-[10px] text-indigo-300 tabular-nums">
                 min {hoverPoint.min.toFixed(2)} · max {hoverPoint.max.toFixed(2)}
                 {stats.uom}

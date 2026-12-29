@@ -211,14 +211,15 @@ func DecodeSNMPOctetString(raw []byte) (string, bool) {
 	return flattenSingleLine(decoded), true
 }
 
-// SanitizeUTF8 ensures s is valid UTF-8 with no NUL bytes (PostgreSQL UTF-8 safe).
-// Zero-allocation fast path when s is already clean UTF-8 without BOM or NUL.
+// SanitizeUTF8 ensures s is valid UTF-8 with no NUL bytes and normalized LF
+// line endings (PostgreSQL UTF-8 safe).
+// Zero-allocation fast path when s is already clean UTF-8 without BOM, NUL, or CR.
 func SanitizeUTF8(s string) string {
 	if s == "" {
 		return ""
 	}
 	if utf8.ValidString(s) && !strings.ContainsRune(s, 0) && !strings.HasPrefix(s, "\uFEFF") {
-		return s
+		return cleanUTF8String(s)
 	}
 	return DecodeBytes([]byte(s))
 }
@@ -441,7 +442,7 @@ func isLikelyHumanText(s string) bool {
 	for _, r := range s {
 		total++
 		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsSpace(r) ||
-			strings.ContainsRune(`-_:.,/\\()[]{}%'"=+*?!@#&—–€`, r) {
+			strings.ContainsRune(`-_:.,/\()[]{}%'"=+*?!@#&—–€`, r) {
 			lettersOrSpace++
 		}
 	}

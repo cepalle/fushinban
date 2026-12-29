@@ -47,17 +47,17 @@ func beforeTimeID(ts time.Time, id int64, cur timeIDCursor) bool {
 }
 
 func (s *Store) appendStateHistoryLocked(entry domain.StateHistoryEntry, idemp *brokIdempKey) {
+	if entry.OccurredAt.IsZero() {
+		entry.OccurredAt = time.Now().UTC()
+	}
 	if idemp != nil {
 		if _, exists := s.historyIdemp[*idemp]; exists {
 			return
 		}
-		s.historyIdemp[*idemp] = struct{}{}
+		s.historyIdemp[*idemp] = entry.OccurredAt.UTC()
 	}
 	s.nextID++
 	entry.ID = s.nextID
-	if entry.OccurredAt.IsZero() {
-		entry.OccurredAt = time.Now().UTC()
-	}
 	s.history = append(s.history, entry)
 }
 
@@ -146,17 +146,17 @@ func (s *Store) ListStateHistoryKeyset(_ context.Context, f store.HistoryFilter)
 }
 
 func (s *Store) appendNotificationLocked(entry store.NotificationLogEntry, idemp *brokIdempKey) {
+	if entry.OccurredAt.IsZero() {
+		entry.OccurredAt = time.Now().UTC()
+	}
 	if idemp != nil {
 		if _, exists := s.notifIdemp[*idemp]; exists {
 			return
 		}
-		s.notifIdemp[*idemp] = struct{}{}
+		s.notifIdemp[*idemp] = entry.OccurredAt.UTC()
 	}
 	s.nextID++
 	entry.ID = s.nextID
-	if entry.OccurredAt.IsZero() {
-		entry.OccurredAt = time.Now().UTC()
-	}
 	s.notifications = append(s.notifications, entry)
 }
 

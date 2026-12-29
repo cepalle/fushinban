@@ -24,14 +24,14 @@ var (
 	validServiceDepCrit   = map[string]bool{"o": true, "w": true, "u": true, "c": true, "p": true, "n": true, "none": true, "a": true, "all": true}
 )
 
-func validateOptionLetters(opts []string, allowed map[string]bool, field, obj string, pushErr func(obj, msg string)) {
+func validateOptionLetters(opts []string, allowed map[string]bool, field string, getObj func() string, pushErr func(obj, msg string)) {
 	for _, raw := range opts {
 		tok := strings.ToLower(strings.TrimSpace(raw))
 		if tok == "" {
 			continue
 		}
 		if !allowed[tok] {
-			pushErr(obj, fmt.Sprintf("invalid %s option %q", field, raw))
+			pushErr(getObj(), fmt.Sprintf("invalid %s option %q", field, raw))
 		}
 	}
 }
@@ -53,7 +53,23 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		warns = append(warns, ValidationIssue{Severity: "warning", Object: obj, Message: msg})
 	}
 
-	// Validate hosts (parallelized across cores on large topologies).
+	workers := runtime.GOMAXPROCS(0)
+	validateHosts(cfg, workers, &errs, &warns, addErr, addWarn)
+	validateServices(cfg, workers, &errs, &warns, addErr, addWarn)
+	validateContactsAndWays(cfg, addErr)
+	validateTimePeriods(cfg, addErr)
+	validateCommandsAndRules(cfg, addErr, addWarn)
+	validateDependencies(cfg, addErr, addWarn)
+	validateGroupsAndRealms(cfg, addErr)
+	validateEscalations(cfg, addErr)
+
+	if len(cfg.Hosts) == 0 {
+		addWarn("config", "configuration contains no hosts")
+	}
+	return errs, warns
+}
+
+func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue, addErr, addWarn func(obj, msg string)) {
 	validateHost := func(name string, h domain.Host, pushErr, pushWarn func(obj, msg string)) {
 		if h.CheckCommand != "" {
 			cmdName := commandNameOf(h.CheckCommand)
@@ -93,7 +109,13 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		if h.MaxCheckAttempts < 1 {
 			pushErr("host:"+name, "max_check_attempts must be >= 1")
 		}
-		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", "host:"+name, pushErr)
+		if h.ActiveChecksEnabled && h.CheckInterval <= 0 {
+			pushErr("host:"+name, "check_interval must be > 0 when active_checks_enabled=1")
+		}
+		if h.LowFlapThreshold < 0 || h.HighFlapThreshold < 0 || h.LowFlapThreshold > h.HighFlapThreshold {
+			pushErr("host:"+name, fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", h.LowFlapThreshold, h.HighFlapThreshold))
+		}
+		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", func() string { return "host:" + name }, pushErr)
 		if _, ok := cfg.Realms[h.Realm]; !ok {
 			pushErr("host:"+name, fmt.Sprintf("unknown realm %q", h.Realm))
 		}
@@ -130,7 +152,6 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 	}
 
-	workers := runtime.GOMAXPROCS(0)
 	if len(cfg.Hosts) < 1024 || workers <= 1 {
 		for name, h := range cfg.Hosts {
 			validateHost(name, h, addErr, addWarn)
@@ -149,10 +170,7 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 			if lo >= len(hostNames) {
 				break
 			}
-			hi := lo + chunk
-			if hi > len(hostNames) {
-				hi = len(hostNames)
-			}
+			hi := min(lo+chunk, len(hostNames))
 			wg.Add(1)
 			go func(id, start, end int) {
 				defer wg.Done()
@@ -170,8 +188,8 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 		wg.Wait()
 		for w := range workers {
-			errs = append(errs, wErrs[w]...)
-			warns = append(warns, wWarns[w]...)
+			*errs = append(*errs, wErrs[w]...)
+			*warns = append(*warns, wWarns[w]...)
 		}
 	}
 
@@ -179,8 +197,9 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 	if cycle := detectParentCycle(cfg.Hosts); len(cycle) > 0 {
 		addErr("hosts", fmt.Sprintf("circular host parent relationship: %s", strings.Join(cycle, " -> ")))
 	}
+}
 
-	// Validate services (parallelized across cores; lazy object label avoids 2M+ heap allocs on valid services).
+func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue, addErr, addWarn func(obj, msg string)) {
 	validateService := func(key domain.ServiceKey, s domain.Service, pushErr, pushWarn func(obj, msg string)) {
 		obj := ""
 		getObj := func() string {
@@ -227,12 +246,18 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		if s.MaxCheckAttempts < 1 {
 			pushErr(getObj(), "max_check_attempts must be >= 1")
 		}
+		if s.ActiveChecksEnabled && s.CheckInterval <= 0 {
+			pushErr(getObj(), "check_interval must be > 0 when active_checks_enabled=1")
+		}
+		if s.LowFlapThreshold < 0 || s.HighFlapThreshold < 0 || s.LowFlapThreshold > s.HighFlapThreshold {
+			pushErr(getObj(), fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", s.LowFlapThreshold, s.HighFlapThreshold))
+		}
 		if s.Realm != "" {
 			if _, ok := cfg.Realms[s.Realm]; !ok {
 				pushErr(getObj(), fmt.Sprintf("unknown realm %q", s.Realm))
 			}
 		}
-		validateOptionLetters(s.NotificationOptions, validServiceNotifOpts, "notification_options", getObj(), pushErr)
+		validateOptionLetters(s.NotificationOptions, validServiceNotifOpts, "notification_options", getObj, pushErr)
 		if s.EventHandler != "" {
 			cmdName := commandNameOf(s.EventHandler)
 			if _, ok := cfg.Commands[cmdName]; !ok {
@@ -284,10 +309,7 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 			if lo >= len(svcKeys) {
 				break
 			}
-			hi := lo + chunk
-			if hi > len(svcKeys) {
-				hi = len(svcKeys)
-			}
+			hi := min(lo+chunk, len(svcKeys))
 			wg.Add(1)
 			go func(id, start, end int) {
 				defer wg.Done()
@@ -305,12 +327,13 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 		wg.Wait()
 		for w := range workers {
-			errs = append(errs, wErrs[w]...)
-			warns = append(warns, wWarns[w]...)
+			*errs = append(*errs, wErrs[w]...)
+			*warns = append(*warns, wWarns[w]...)
 		}
 	}
+}
 
-	// Validate contacts notification periods, options, commands, and notificationways.
+func validateContactsAndWays(cfg *CompiledConfig, addErr func(obj, msg string)) {
 	for cname, c := range cfg.Contacts {
 		obj := "contact:" + cname
 		if c.HostNotificationPeriod != "" {
@@ -323,8 +346,8 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr(obj, fmt.Sprintf("unknown service_notification_period %q", c.ServiceNotificationPeriod))
 			}
 		}
-		validateOptionLetters(c.HostNotificationOptions, validHostNotifOpts, "host_notification_options", obj, addErr)
-		validateOptionLetters(c.ServiceNotificationOptions, validServiceNotifOpts, "service_notification_options", obj, addErr)
+		validateOptionLetters(c.HostNotificationOptions, validHostNotifOpts, "host_notification_options", func() string { return obj }, addErr)
+		validateOptionLetters(c.ServiceNotificationOptions, validServiceNotifOpts, "service_notification_options", func() string { return obj }, addErr)
 		for _, cmd := range c.HostNotificationCommands {
 			cmdName := commandNameOf(cmd)
 			if _, ok := cfg.Commands[cmdName]; !ok {
@@ -344,22 +367,6 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 	}
 
-	// Validate timeperiod exclusions and detect exclusion cycles.
-	for name, tp := range cfg.TimePeriod {
-		obj := "timeperiod:" + name
-		for _, ex := range tp.Exclude {
-			if ex == name {
-				addErr(obj, "timeperiod cannot exclude itself")
-			} else if _, ok := cfg.TimePeriod[ex]; !ok {
-				addErr(obj, fmt.Sprintf("unknown excluded timeperiod %q", ex))
-			}
-		}
-	}
-	if cycle := detectTimePeriodCycle(cfg.TimePeriod); len(cycle) > 0 {
-		addErr("timeperiods", fmt.Sprintf("circular timeperiod exclusion: %s", strings.Join(cycle, " -> ")))
-	}
-
-	// Validate notificationways.
 	for name, nw := range cfg.NotificationWays {
 		obj := "notificationway:" + name
 		if nw.HostNotificationPeriod != "" {
@@ -372,8 +379,8 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr(obj, fmt.Sprintf("unknown service_notification_period %q", nw.ServiceNotificationPeriod))
 			}
 		}
-		validateOptionLetters(nw.HostNotificationOptions, validHostNotifOpts, "host_notification_options", obj, addErr)
-		validateOptionLetters(nw.ServiceNotificationOptions, validServiceNotifOpts, "service_notification_options", obj, addErr)
+		validateOptionLetters(nw.HostNotificationOptions, validHostNotifOpts, "host_notification_options", func() string { return obj }, addErr)
+		validateOptionLetters(nw.ServiceNotificationOptions, validServiceNotifOpts, "service_notification_options", func() string { return obj }, addErr)
 		for _, cmd := range nw.HostNotificationCommands {
 			cmdName := commandNameOf(cmd)
 			if _, ok := cfg.Commands[cmdName]; !ok {
@@ -390,15 +397,31 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 			addErr(obj, fmt.Sprintf("min_business_impact %d out of range (0..5)", nw.MinBusinessImpact))
 		}
 	}
+}
 
-	// Validate command_line quoting/tokenization syntax at compile time.
+func validateTimePeriods(cfg *CompiledConfig, addErr func(obj, msg string)) {
+	for name, tp := range cfg.TimePeriod {
+		obj := "timeperiod:" + name
+		for _, ex := range tp.Exclude {
+			if ex == name {
+				addErr(obj, "timeperiod cannot exclude itself")
+			} else if _, ok := cfg.TimePeriod[ex]; !ok {
+				addErr(obj, fmt.Sprintf("unknown excluded timeperiod %q", ex))
+			}
+		}
+	}
+	if cycle := detectTimePeriodCycle(cfg.TimePeriod); len(cycle) > 0 {
+		addErr("timeperiods", fmt.Sprintf("circular timeperiod exclusion: %s", strings.Join(cycle, " -> ")))
+	}
+}
+
+func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg string)) {
 	for name, cmd := range cfg.Commands {
 		if _, err := macro.SplitCommandLine(cmd.CommandLine); err != nil {
 			addErr("command:"+name, fmt.Sprintf("invalid command_line syntax: %v", err))
 		}
 	}
 
-	// Validate triggers.
 	for name, tr := range cfg.Triggers {
 		obj := "trigger:" + name
 		if err := trigger.ValidateTrigger(tr); err != nil {
@@ -406,7 +429,6 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 	}
 
-	// Validate modulations.
 	for name, cm := range cfg.CheckMods {
 		obj := "checkmodulation:" + name
 		if cm.CheckCommand == "" {
@@ -457,7 +479,6 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 		}
 	}
 
-	// Validate discovery rules.
 	for _, dr := range cfg.DiscoveryRules {
 		obj := "discoveryrule:" + dr.Name
 		if dr.HostTemplate != "" && !cfg.HostTemplates[dr.HostTemplate] {
@@ -469,8 +490,75 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 			}
 		}
 	}
+}
 
-	// Validate host dependencies.
+func validateGroupsAndRealms(cfg *CompiledConfig, addErr func(obj, msg string)) {
+	for hgName, hg := range cfg.HostGrp {
+		for _, m := range hg.Members {
+			if _, ok := cfg.Hosts[m]; !ok {
+				addErr("hostgroup:"+hgName, fmt.Sprintf("unknown member host %q", m))
+			}
+		}
+		for _, sub := range hg.HostGroupMembers {
+			if sub == hgName {
+				addErr("hostgroup:"+hgName, "hostgroup cannot list itself in hostgroup_members")
+			} else if _, ok := cfg.HostGrp[sub]; !ok {
+				addErr("hostgroup:"+hgName, fmt.Sprintf("unknown hostgroup_members entry %q", sub))
+			}
+		}
+	}
+	if cycle := detectHostGroupCycle(cfg.HostGrp); len(cycle) > 0 {
+		addErr("hostgroups", fmt.Sprintf("circular hostgroup_members hierarchy: %s", strings.Join(cycle, " -> ")))
+	}
+	for sgName, sg := range cfg.ServiceGrp {
+		for _, m := range sg.Members {
+			if _, ok := cfg.Services[m]; !ok {
+				addErr("servicegroup:"+sgName, fmt.Sprintf("unknown member service %s", m.String()))
+			}
+		}
+		for _, sub := range sg.ServiceGroupMembers {
+			if sub == sgName {
+				addErr("servicegroup:"+sgName, "servicegroup cannot list itself in servicegroup_members")
+			} else if _, ok := cfg.ServiceGrp[sub]; !ok {
+				addErr("servicegroup:"+sgName, fmt.Sprintf("unknown servicegroup_members entry %q", sub))
+			}
+		}
+	}
+	if cycle := detectServiceGroupCycle(cfg.ServiceGrp); len(cycle) > 0 {
+		addErr("servicegroups", fmt.Sprintf("circular servicegroup_members hierarchy: %s", strings.Join(cycle, " -> ")))
+	}
+	for cgName, cg := range cfg.ContactGrp {
+		for _, m := range cg.Members {
+			if _, ok := cfg.Contacts[m]; !ok {
+				addErr("contactgroup:"+cgName, fmt.Sprintf("unknown member contact %q", m))
+			}
+		}
+		for _, sub := range cg.ContactGroupMembers {
+			if sub == cgName {
+				addErr("contactgroup:"+cgName, "contactgroup cannot list itself in contactgroup_members")
+			} else if _, ok := cfg.ContactGrp[sub]; !ok {
+				addErr("contactgroup:"+cgName, fmt.Sprintf("unknown contactgroup_members entry %q", sub))
+			}
+		}
+	}
+	if cycle := detectContactGroupCycle(cfg.ContactGrp); len(cycle) > 0 {
+		addErr("contactgroups", fmt.Sprintf("circular contactgroup_members hierarchy: %s", strings.Join(cycle, " -> ")))
+	}
+	for rName, r := range cfg.Realms {
+		for _, m := range r.RealmMembers {
+			if m == rName {
+				addErr("realm:"+rName, "realm cannot list itself in realm_members")
+			} else if _, ok := cfg.Realms[m]; !ok {
+				addErr("realm:"+rName, fmt.Sprintf("unknown realm_members entry %q", m))
+			}
+		}
+	}
+	if cycle := detectRealmCycle(cfg.Realms); len(cycle) > 0 {
+		addErr("realms", fmt.Sprintf("circular realm_members hierarchy: %s", strings.Join(cycle, " -> ")))
+	}
+}
+
+func validateDependencies(cfg *CompiledConfig, addErr, addWarn func(obj, msg string)) {
 	for _, hd := range cfg.HostDeps {
 		obj := fmt.Sprintf("hostdependency:%s->%s", hd.HostName, hd.DependentHostName)
 		if _, ok := cfg.Hosts[hd.HostName]; !ok {
@@ -484,11 +572,13 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr(obj, fmt.Sprintf("unknown dependency_period %q", hd.DependencyPeriod))
 			}
 		}
-		validateOptionLetters(hd.ExecutionFailureCriteria, validHostDepCrit, "execution_failure_criteria", obj, addErr)
-		validateOptionLetters(hd.NotificationFailureCriteria, validHostDepCrit, "notification_failure_criteria", obj, addErr)
+		validateOptionLetters(hd.ExecutionFailureCriteria, validHostDepCrit, "execution_failure_criteria", func() string { return obj }, addErr)
+		validateOptionLetters(hd.NotificationFailureCriteria, validHostDepCrit, "notification_failure_criteria", func() string { return obj }, addErr)
+	}
+	if cycle := detectHostDepCycle(cfg.HostDeps); len(cycle) > 0 {
+		addErr("hostdependencies", fmt.Sprintf("circular hostdependency: %s", strings.Join(cycle, " -> ")))
 	}
 
-	// Validate service dependencies.
 	for _, sd := range cfg.ServiceDeps {
 		obj := fmt.Sprintf("servicedependency:%s/%s->%s/%s", sd.HostName, sd.ServiceDescription, sd.DependentHostName, sd.DependentServiceDescription)
 		if _, ok := cfg.Services[domain.ServiceKey{HostName: sd.HostName, Description: sd.ServiceDescription}]; !ok {
@@ -502,11 +592,18 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr(obj, fmt.Sprintf("unknown dependency_period %q", sd.DependencyPeriod))
 			}
 		}
-		validateOptionLetters(sd.ExecutionFailureCriteria, validServiceDepCrit, "execution_failure_criteria", obj, addErr)
-		validateOptionLetters(sd.NotificationFailureCriteria, validServiceDepCrit, "notification_failure_criteria", obj, addErr)
+		validateOptionLetters(sd.ExecutionFailureCriteria, validServiceDepCrit, "execution_failure_criteria", func() string { return obj }, addErr)
+		validateOptionLetters(sd.NotificationFailureCriteria, validServiceDepCrit, "notification_failure_criteria", func() string { return obj }, addErr)
 	}
+	if cycle := detectServiceDepCycle(cfg.ServiceDeps); len(cycle) > 0 {
+		addErr("servicedependencies", fmt.Sprintf("circular servicedependency: %s", strings.Join(cycle, " -> ")))
+	}
+	if cycle := detectBPRuleCycle(cfg.Services); len(cycle) > 0 {
+		addErr("bp_rules", fmt.Sprintf("circular bp_rule dependency: %s", strings.Join(cycle, " -> ")))
+	}
+}
 
-	// Validate host escalations.
+func validateEscalations(cfg *CompiledConfig, addErr func(obj, msg string)) {
 	for _, he := range cfg.HostEscs {
 		obj := "hostescalation:" + he.HostName
 		if _, ok := cfg.Hosts[he.HostName]; !ok {
@@ -533,10 +630,9 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr(obj, fmt.Sprintf("unknown contact_group %q", cg))
 			}
 		}
-		validateOptionLetters(he.EscalationOptions, validHostEscOpts, "escalation_options", obj, addErr)
+		validateOptionLetters(he.EscalationOptions, validHostEscOpts, "escalation_options", func() string { return obj }, addErr)
 	}
 
-	// Validate service escalations.
 	for _, se := range cfg.ServiceEscs {
 		obj := fmt.Sprintf("serviceescalation:%s/%s", se.HostName, se.ServiceDescription)
 		if _, ok := cfg.Hosts[se.HostName]; !ok {
@@ -565,37 +661,47 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 				addErr(obj, fmt.Sprintf("unknown contact_group %q", cg))
 			}
 		}
-		validateOptionLetters(se.EscalationOptions, validServiceEscOpts, "escalation_options", obj, addErr)
+		validateOptionLetters(se.EscalationOptions, validServiceEscOpts, "escalation_options", func() string { return obj }, addErr)
 	}
-
-	if len(cfg.Hosts) == 0 {
-		addWarn("config", "configuration contains no hosts")
-	}
-	return errs, warns
 }
 
 func detectParentCycle(hosts map[string]domain.Host) []string {
-	// 0=unvisited, 1=visiting, 2=visited
-	state := make(map[string]int, len(hosts))
+	if len(hosts) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string, len(hosts))
+	for name, h := range hosts {
+		for _, p := range h.Parents {
+			if _, ok := hosts[p]; ok {
+				adj[name] = append(adj[name], p)
+			}
+		}
+		sort.Strings(adj[name])
+	}
+	return detectStringGraphCycle(adj, false)
+}
+
+func detectStringGraphCycle(adj map[string][]string, skipSelf bool) []string {
+	state := make(map[string]int, len(adj))
 	var stack []string
 
 	var dfs func(name string) []string
 	dfs = func(name string) []string {
 		state[name] = 1
 		stack = append(stack, name)
-		for _, p := range hosts[name].Parents {
-			if _, ok := hosts[p]; !ok {
+		for _, next := range adj[name] {
+			if skipSelf && next == name {
 				continue
 			}
-			if state[p] == 1 {
+			if state[next] == 1 {
 				for i, s := range stack {
-					if s == p {
-						return append(append([]string(nil), stack[i:]...), p)
+					if s == next {
+						return append(append([]string(nil), stack[i:]...), next)
 					}
 				}
 			}
-			if state[p] == 0 {
-				if cycle := dfs(p); len(cycle) > 0 {
+			if state[next] == 0 {
+				if cycle := dfs(next); len(cycle) > 0 {
 					return cycle
 				}
 			}
@@ -605,12 +711,12 @@ func detectParentCycle(hosts map[string]domain.Host) []string {
 		return nil
 	}
 
-	names := make([]string, 0, len(hosts))
-	for name := range hosts {
-		names = append(names, name)
+	nodes := make([]string, 0, len(adj))
+	for name := range adj {
+		nodes = append(nodes, name)
 	}
-	sort.Strings(names)
-	for _, name := range names {
+	sort.Strings(nodes)
+	for _, name := range nodes {
 		if state[name] == 0 {
 			if cycle := dfs(name); len(cycle) > 0 {
 				return cycle
@@ -620,51 +726,239 @@ func detectParentCycle(hosts map[string]domain.Host) []string {
 	return nil
 }
 
-func detectTimePeriodCycle(periods map[string]domain.TimePeriod) []string {
-	// 0=unvisited, 1=visiting, 2=visited
-	state := make(map[string]int, len(periods))
-	var stack []string
+func detectRealmCycle(realms map[string]domain.Realm) []string {
+	if len(realms) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string, len(realms))
+	for name, r := range realms {
+		for _, m := range r.RealmMembers {
+			if m == name {
+				continue // self-membership reported directly
+			}
+			if _, ok := realms[m]; ok {
+				adj[name] = append(adj[name], m)
+			}
+		}
+		sort.Strings(adj[name])
+	}
+	return detectStringGraphCycle(adj, true)
+}
 
-	var dfs func(name string) []string
-	dfs = func(name string) []string {
-		state[name] = 1
-		stack = append(stack, name)
-		for _, ex := range periods[name].Exclude {
-			if ex == name {
-				continue // self-exclusion reported directly
+func detectHostGroupCycle(groups map[string]domain.HostGroup) []string {
+	if len(groups) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string, len(groups))
+	for name, g := range groups {
+		for _, sub := range g.HostGroupMembers {
+			if sub == name {
+				continue // self-membership reported directly
 			}
-			if _, ok := periods[ex]; !ok {
-				continue
+			if _, ok := groups[sub]; ok {
+				adj[name] = append(adj[name], sub)
 			}
-			if state[ex] == 1 {
-				for i, s := range stack {
-					if s == ex {
-						return append(append([]string(nil), stack[i:]...), ex)
+		}
+		sort.Strings(adj[name])
+	}
+	return detectStringGraphCycle(adj, true)
+}
+
+func detectServiceGroupCycle(groups map[string]domain.ServiceGroup) []string {
+	if len(groups) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string, len(groups))
+	for name, g := range groups {
+		for _, sub := range g.ServiceGroupMembers {
+			if sub == name {
+				continue // self-membership reported directly
+			}
+			if _, ok := groups[sub]; ok {
+				adj[name] = append(adj[name], sub)
+			}
+		}
+		sort.Strings(adj[name])
+	}
+	return detectStringGraphCycle(adj, true)
+}
+
+func detectContactGroupCycle(groups map[string]domain.ContactGroup) []string {
+	if len(groups) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string, len(groups))
+	for name, g := range groups {
+		for _, sub := range g.ContactGroupMembers {
+			if sub == name {
+				continue // self-membership reported directly
+			}
+			if _, ok := groups[sub]; ok {
+				adj[name] = append(adj[name], sub)
+			}
+		}
+		sort.Strings(adj[name])
+	}
+	return detectStringGraphCycle(adj, true)
+}
+
+func detectHostDepCycle(deps []domain.HostDependency) []string {
+	if len(deps) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string)
+	for _, hd := range deps {
+		adj[hd.DependentHostName] = append(adj[hd.DependentHostName], hd.HostName)
+	}
+	for k := range adj {
+		sort.Strings(adj[k])
+	}
+	return detectStringGraphCycle(adj, false)
+}
+
+func detectServiceDepCycle(deps []domain.ServiceDependency) []string {
+	if len(deps) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string)
+	for _, sd := range deps {
+		from := domain.ServiceKey{HostName: sd.DependentHostName, Description: sd.DependentServiceDescription}.String()
+		to := domain.ServiceKey{HostName: sd.HostName, Description: sd.ServiceDescription}.String()
+		adj[from] = append(adj[from], to)
+	}
+	for k := range adj {
+		sort.Strings(adj[k])
+	}
+	return detectStringGraphCycle(adj, false)
+}
+
+func detectBPRuleCycle(services map[domain.ServiceKey]domain.Service) []string {
+	var bpServices []domain.ServiceKey
+	for k, s := range services {
+		if strings.TrimSpace(s.BPRule) != "" {
+			bpServices = append(bpServices, k)
+		}
+	}
+	if len(bpServices) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string, len(bpServices))
+	var byHost map[string][]string
+	getByHost := func() map[string][]string {
+		if byHost == nil {
+			byHost = make(map[string][]string)
+			for k := range services {
+				byHost[k.HostName] = append(byHost[k.HostName], k.Description)
+			}
+			for h := range byHost {
+				sort.Strings(byHost[h])
+			}
+		}
+		return byHost
+	}
+	var allHosts []string
+	getAllHosts := func() []string {
+		if allHosts == nil {
+			allHosts = make([]string, 0, len(getByHost()))
+			for h := range getByHost() {
+				allHosts = append(allHosts, h)
+			}
+			sort.Strings(allHosts)
+		}
+		return allHosts
+	}
+
+	var collectRefs func(node bprule.Node, out map[string]struct{})
+	collectRefs = func(node bprule.Node, out map[string]struct{}) {
+		switch n := node.(type) {
+		case bprule.RefNode:
+			if n.ServicePattern == "" {
+				return
+			}
+			hasWildHost := strings.ContainsAny(n.HostPattern, "*?")
+			hasWildSvc := strings.ContainsAny(n.ServicePattern, "*?")
+			if !hasWildHost && !hasWildSvc {
+				key := domain.ServiceKey{HostName: n.HostPattern, Description: n.ServicePattern}
+				if _, ok := services[key]; ok {
+					out[key.String()] = struct{}{}
+				}
+				return
+			}
+			var hosts []string
+			if hasWildHost {
+				for _, h := range getAllHosts() {
+					if bprule.MatchGlob(n.HostPattern, h) {
+						hosts = append(hosts, h)
+					}
+				}
+			} else {
+				hosts = []string{n.HostPattern}
+			}
+			bh := getByHost()
+			for _, h := range hosts {
+				for _, desc := range bh[h] {
+					if !hasWildSvc {
+						if desc == n.ServicePattern {
+							out[domain.ServiceKey{HostName: h, Description: desc}.String()] = struct{}{}
+						}
+					} else if bprule.MatchGlob(n.ServicePattern, desc) {
+						out[domain.ServiceKey{HostName: h, Description: desc}.String()] = struct{}{}
 					}
 				}
 			}
-			if state[ex] == 0 {
-				if cycle := dfs(ex); len(cycle) > 0 {
-					return cycle
-				}
+		case bprule.NotNode:
+			collectRefs(n.Inner, out)
+		case bprule.AndNode:
+			for _, it := range n.Items {
+				collectRefs(it, out)
+			}
+		case bprule.OrNode:
+			for _, it := range n.Items {
+				collectRefs(it, out)
+			}
+		case bprule.ThresholdNode:
+			for _, it := range n.Items {
+				collectRefs(it, out)
 			}
 		}
-		stack = stack[:len(stack)-1]
-		state[name] = 2
-		return nil
 	}
 
-	names := make([]string, 0, len(periods))
-	for name := range periods {
-		names = append(names, name)
+	for _, k := range bpServices {
+		node, err := bprule.Parse(services[k].BPRule)
+		if err != nil {
+			continue // syntax error already reported
+		}
+		refs := make(map[string]struct{})
+		collectRefs(node, refs)
+		if len(refs) == 0 {
+			continue
+		}
+		from := k.String()
+		list := make([]string, 0, len(refs))
+		for r := range refs {
+			list = append(list, r)
+		}
+		sort.Strings(list)
+		adj[from] = list
 	}
-	sort.Strings(names)
-	for _, name := range names {
-		if state[name] == 0 {
-			if cycle := dfs(name); len(cycle) > 0 {
-				return cycle
+	return detectStringGraphCycle(adj, false)
+}
+
+func detectTimePeriodCycle(periods map[string]domain.TimePeriod) []string {
+	if len(periods) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string, len(periods))
+	for name, tp := range periods {
+		for _, ex := range tp.Exclude {
+			if ex == name {
+				continue // self-exclusion reported directly
+			}
+			if _, ok := periods[ex]; ok {
+				adj[name] = append(adj[name], ex)
 			}
 		}
+		sort.Strings(adj[name])
 	}
-	return nil
+	return detectStringGraphCycle(adj, true)
 }

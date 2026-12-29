@@ -2,122 +2,284 @@
 
 package domain
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
+
+// CloneStrings returns a deep copy of in, preserving nil vs empty non-nil slices.
+func CloneStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+// CloneInts returns a deep copy of in, preserving nil vs empty non-nil slices.
+func CloneInts(in []int) []int {
+	if in == nil {
+		return nil
+	}
+	out := make([]int, len(in))
+	copy(out, in)
+	return out
+}
+
+// CloneStringMap returns a deep copy of in, preserving nil vs empty non-nil maps.
+func CloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+// ClonePerfMetrics returns a deep copy of in, preserving nil vs empty non-nil slices.
+func ClonePerfMetrics(in []PerfMetric) []PerfMetric {
+	if in == nil {
+		return nil
+	}
+	out := make([]PerfMetric, len(in))
+	for i, m := range in {
+		cp := m
+		cp.Warn = cloneFloat(m.Warn)
+		cp.Crit = cloneFloat(m.Crit)
+		cp.Min = cloneFloat(m.Min)
+		cp.Max = cloneFloat(m.Max)
+		out[i] = cp
+	}
+	return out
+}
+
+// CloneTimePtr returns a deep copy of t, or nil if t is nil.
+func CloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	c := *t
+	return &c
+}
+
+func cloneRawJSON(in json.RawMessage) json.RawMessage {
+	if in == nil {
+		return nil
+	}
+	out := make(json.RawMessage, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneSlice[T any](in []T) []T {
+	if in == nil {
+		return nil
+	}
+	out := make([]T, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneSliceFunc[T any](in []T, fn func(T) T) []T {
+	if in == nil {
+		return nil
+	}
+	out := make([]T, len(in))
+	for i, v := range in {
+		out[i] = fn(v)
+	}
+	return out
+}
 
 // Clone returns a deep copy of Realm.
 func (r Realm) Clone() Realm {
 	cp := r
-	cp.RealmMembers = cloneStrings(r.RealmMembers)
+	cp.RealmMembers = CloneStrings(r.RealmMembers)
 	return cp
 }
 
 // Clone returns a deep copy of SatelliteConfig.
 func (s SatelliteConfig) Clone() SatelliteConfig {
 	cp := s
-	cp.Modules = cloneStrings(s.Modules)
+	cp.Modules = CloneStrings(s.Modules)
 	return cp
 }
 
 // Clone returns a deep copy of CheckRequest.
 func (r CheckRequest) Clone() CheckRequest {
 	cp := r
-	cp.CommandArgs = cloneStrings(r.CommandArgs)
+	cp.CommandArgs = CloneStrings(r.CommandArgs)
+	return cp
+}
+
+// Clone returns a deep copy of CheckResult.
+func (r CheckResult) Clone() CheckResult {
+	cp := r
+	cp.Perfdata = ClonePerfMetrics(r.Perfdata)
 	return cp
 }
 
 // Clone returns a deep copy of NotificationRequest.
 func (r NotificationRequest) Clone() NotificationRequest {
 	cp := r
-	cp.CommandArgs = cloneStrings(r.CommandArgs)
+	cp.CommandArgs = CloneStrings(r.CommandArgs)
 	return cp
 }
 
 // Clone returns a deep copy of Acknowledgement.
 func (a Acknowledgement) Clone() Acknowledgement {
 	cp := a
-	cp.ExpiresAt = cloneTime(a.ExpiresAt)
+	cp.ExpiresAt = CloneTimePtr(a.ExpiresAt)
+	return cp
+}
+
+// Clone returns a deep copy of ExternalCommand.
+func (c ExternalCommand) Clone() ExternalCommand {
+	cp := c
+	cp.StartTime = CloneTimePtr(c.StartTime)
+	cp.EndTime = CloneTimePtr(c.EndTime)
+	cp.ExpiresAt = CloneTimePtr(c.ExpiresAt)
+	return cp
+}
+
+// Clone returns a deep copy of PerfdataPoint.
+func (p PerfdataPoint) Clone() PerfdataPoint {
+	cp := p
+	cp.Warn = cloneFloat(p.Warn)
+	cp.Crit = cloneFloat(p.Crit)
+	cp.Min = cloneFloat(p.Min)
+	cp.Max = cloneFloat(p.Max)
+	return cp
+}
+
+// Clone returns a deep copy of PerfdataBatchPayload.
+func (p PerfdataBatchPayload) Clone() PerfdataBatchPayload {
+	cp := p
+	cp.Points = cloneSliceFunc(p.Points, PerfdataPoint.Clone)
+	return cp
+}
+
+// Clone returns a deep copy of Brok.
+func (b Brok) Clone() Brok {
+	cp := b
+	cp.Payload = cloneRawJSON(b.Payload)
+	return cp
+}
+
+// Clone returns a deep copy of AuditEntry.
+func (a AuditEntry) Clone() AuditEntry {
+	cp := a
+	cp.Details = cloneRawJSON(a.Details)
+	return cp
+}
+
+// Clone returns a deep copy of ConfigSnapshot.
+func (c ConfigSnapshot) Clone() ConfigSnapshot {
+	cp := c
+	cp.RawSummary = cloneRawJSON(c.RawSummary)
+	return cp
+}
+
+// Clone returns a deep copy of InitialSyncPayload (and its alias RetentionSnapshot).
+func (p InitialSyncPayload) Clone() InitialSyncPayload {
+	cp := p
+	cp.Hosts = cloneSliceFunc(p.Hosts, func(h HostStatus) HostStatus {
+		return *h.Clone()
+	})
+	cp.Services = cloneSliceFunc(p.Services, func(s ServiceStatus) ServiceStatus {
+		return *s.Clone()
+	})
+	cp.Downtimes = cloneSlice(p.Downtimes)
+	cp.Acknowledgements = cloneSliceFunc(p.Acknowledgements, Acknowledgement.Clone)
+	cp.Comments = cloneSlice(p.Comments)
+	cp.ContactDowntimes = cloneSlice(p.ContactDowntimes)
 	return cp
 }
 
 // Clone returns a deep copy of Host with all slices and maps independently allocated.
 func (h Host) Clone() Host {
 	cp := h
-	cp.Parents = cloneStrings(h.Parents)
-	cp.HostGroups = cloneStrings(h.HostGroups)
-	cp.NotificationOptions = cloneStrings(h.NotificationOptions)
-	cp.Contacts = cloneStrings(h.Contacts)
-	cp.ContactGroups = cloneStrings(h.ContactGroups)
-	cp.CheckModulations = cloneStrings(h.CheckModulations)
-	cp.ResultModulations = cloneStrings(h.ResultModulations)
-	cp.BIModulations = cloneStrings(h.BIModulations)
-	cp.MacroModulations = cloneStrings(h.MacroModulations)
-	cp.Triggers = cloneStrings(h.Triggers)
-	cp.CustomVars = cloneMap(h.CustomVars)
+	cp.Parents = CloneStrings(h.Parents)
+	cp.HostGroups = CloneStrings(h.HostGroups)
+	cp.NotificationOptions = CloneStrings(h.NotificationOptions)
+	cp.FlapDetectionOptions = CloneStrings(h.FlapDetectionOptions)
+	cp.StalkingOptions = CloneStrings(h.StalkingOptions)
+	cp.Contacts = CloneStrings(h.Contacts)
+	cp.ContactGroups = CloneStrings(h.ContactGroups)
+	cp.CheckModulations = CloneStrings(h.CheckModulations)
+	cp.ResultModulations = CloneStrings(h.ResultModulations)
+	cp.BIModulations = CloneStrings(h.BIModulations)
+	cp.MacroModulations = CloneStrings(h.MacroModulations)
+	cp.Triggers = CloneStrings(h.Triggers)
+	cp.CustomVars = CloneStringMap(h.CustomVars)
 	return cp
 }
 
 // Clone returns a deep copy of Service with all slices and maps independently allocated.
 func (s Service) Clone() Service {
 	cp := s
-	cp.ServiceGroups = cloneStrings(s.ServiceGroups)
-	cp.NotificationOptions = cloneStrings(s.NotificationOptions)
-	cp.Contacts = cloneStrings(s.Contacts)
-	cp.ContactGroups = cloneStrings(s.ContactGroups)
-	cp.CheckModulations = cloneStrings(s.CheckModulations)
-	cp.ResultModulations = cloneStrings(s.ResultModulations)
-	cp.BIModulations = cloneStrings(s.BIModulations)
-	cp.MacroModulations = cloneStrings(s.MacroModulations)
-	cp.Triggers = cloneStrings(s.Triggers)
-	cp.CustomVars = cloneMap(s.CustomVars)
+	cp.ServiceGroups = CloneStrings(s.ServiceGroups)
+	cp.NotificationOptions = CloneStrings(s.NotificationOptions)
+	cp.FlapDetectionOptions = CloneStrings(s.FlapDetectionOptions)
+	cp.StalkingOptions = CloneStrings(s.StalkingOptions)
+	cp.Contacts = CloneStrings(s.Contacts)
+	cp.ContactGroups = CloneStrings(s.ContactGroups)
+	cp.CheckModulations = CloneStrings(s.CheckModulations)
+	cp.ResultModulations = CloneStrings(s.ResultModulations)
+	cp.BIModulations = CloneStrings(s.BIModulations)
+	cp.MacroModulations = CloneStrings(s.MacroModulations)
+	cp.Triggers = CloneStrings(s.Triggers)
+	cp.CustomVars = CloneStringMap(s.CustomVars)
 	return cp
 }
 
 // Clone returns a deep copy of Contact.
 func (c Contact) Clone() Contact {
 	cp := c
-	cp.HostNotificationOptions = cloneStrings(c.HostNotificationOptions)
-	cp.ServiceNotificationOptions = cloneStrings(c.ServiceNotificationOptions)
-	cp.HostNotificationCommands = cloneStrings(c.HostNotificationCommands)
-	cp.ServiceNotificationCommands = cloneStrings(c.ServiceNotificationCommands)
-	cp.NotificationWays = cloneStrings(c.NotificationWays)
-	cp.ContactGroups = cloneStrings(c.ContactGroups)
-	cp.CustomVars = cloneMap(c.CustomVars)
+	cp.HostNotificationOptions = CloneStrings(c.HostNotificationOptions)
+	cp.ServiceNotificationOptions = CloneStrings(c.ServiceNotificationOptions)
+	cp.HostNotificationCommands = CloneStrings(c.HostNotificationCommands)
+	cp.ServiceNotificationCommands = CloneStrings(c.ServiceNotificationCommands)
+	cp.NotificationWays = CloneStrings(c.NotificationWays)
+	cp.ContactGroups = CloneStrings(c.ContactGroups)
+	cp.CustomVars = CloneStringMap(c.CustomVars)
 	return cp
 }
 
 // Clone returns a deep copy of NotificationWay.
 func (n NotificationWay) Clone() NotificationWay {
 	cp := n
-	cp.HostNotificationOptions = cloneStrings(n.HostNotificationOptions)
-	cp.ServiceNotificationOptions = cloneStrings(n.ServiceNotificationOptions)
-	cp.HostNotificationCommands = cloneStrings(n.HostNotificationCommands)
-	cp.ServiceNotificationCommands = cloneStrings(n.ServiceNotificationCommands)
+	cp.HostNotificationOptions = CloneStrings(n.HostNotificationOptions)
+	cp.ServiceNotificationOptions = CloneStrings(n.ServiceNotificationOptions)
+	cp.HostNotificationCommands = CloneStrings(n.HostNotificationCommands)
+	cp.ServiceNotificationCommands = CloneStrings(n.ServiceNotificationCommands)
 	return cp
 }
 
 // Clone returns a deep copy of ContactGroup.
 func (g ContactGroup) Clone() ContactGroup {
 	cp := g
-	cp.Members = cloneStrings(g.Members)
+	cp.Members = CloneStrings(g.Members)
+	cp.ContactGroupMembers = CloneStrings(g.ContactGroupMembers)
 	return cp
 }
 
 // Clone returns a deep copy of HostGroup.
 func (g HostGroup) Clone() HostGroup {
 	cp := g
-	cp.Members = cloneStrings(g.Members)
+	cp.Members = CloneStrings(g.Members)
+	cp.HostGroupMembers = CloneStrings(g.HostGroupMembers)
 	return cp
 }
 
 // Clone returns a deep copy of ServiceGroup.
 func (g ServiceGroup) Clone() ServiceGroup {
 	cp := g
-	if len(g.Members) > 0 {
-		cp.Members = make([]ServiceKey, len(g.Members))
-		copy(cp.Members, g.Members)
-	} else {
-		cp.Members = nil
-	}
+	cp.Members = cloneSlice(g.Members)
+	cp.ServiceGroupMembers = CloneStrings(g.ServiceGroupMembers)
 	return cp
 }
 
@@ -131,7 +293,7 @@ func (e DateException) Clone() DateException {
 // Clone returns a deep copy of TimePeriod.
 func (t TimePeriod) Clone() TimePeriod {
 	cp := t
-	if len(t.Weekdays) > 0 {
+	if t.Weekdays != nil {
 		cp.Weekdays = make(map[time.Weekday][]TimeRange, len(t.Weekdays))
 		for wd, ranges := range t.Weekdays {
 			cp.Weekdays[wd] = cloneTimeRanges(ranges)
@@ -139,72 +301,91 @@ func (t TimePeriod) Clone() TimePeriod {
 	} else {
 		cp.Weekdays = nil
 	}
-	if len(t.Exceptions) > 0 {
-		cp.Exceptions = make([]DateException, len(t.Exceptions))
-		for i, exc := range t.Exceptions {
-			cp.Exceptions[i] = exc.Clone()
-		}
-	} else {
-		cp.Exceptions = nil
-	}
-	cp.Exclude = cloneStrings(t.Exclude)
+	cp.Exceptions = cloneSliceFunc(t.Exceptions, DateException.Clone)
+	cp.Exclude = CloneStrings(t.Exclude)
 	return cp
 }
 
 // Clone returns a deep copy of HostDependency.
 func (d HostDependency) Clone() HostDependency {
 	cp := d
-	cp.ExecutionFailureCriteria = cloneStrings(d.ExecutionFailureCriteria)
-	cp.NotificationFailureCriteria = cloneStrings(d.NotificationFailureCriteria)
+	cp.ExecutionFailureCriteria = CloneStrings(d.ExecutionFailureCriteria)
+	cp.NotificationFailureCriteria = CloneStrings(d.NotificationFailureCriteria)
 	return cp
 }
 
 // Clone returns a deep copy of ServiceDependency.
 func (d ServiceDependency) Clone() ServiceDependency {
 	cp := d
-	cp.ExecutionFailureCriteria = cloneStrings(d.ExecutionFailureCriteria)
-	cp.NotificationFailureCriteria = cloneStrings(d.NotificationFailureCriteria)
+	cp.ExecutionFailureCriteria = CloneStrings(d.ExecutionFailureCriteria)
+	cp.NotificationFailureCriteria = CloneStrings(d.NotificationFailureCriteria)
 	return cp
 }
 
 // Clone returns a deep copy of HostEscalation.
 func (e HostEscalation) Clone() HostEscalation {
 	cp := e
-	cp.EscalationOptions = cloneStrings(e.EscalationOptions)
-	cp.Contacts = cloneStrings(e.Contacts)
-	cp.ContactGroups = cloneStrings(e.ContactGroups)
+	cp.EscalationOptions = CloneStrings(e.EscalationOptions)
+	cp.Contacts = CloneStrings(e.Contacts)
+	cp.ContactGroups = CloneStrings(e.ContactGroups)
 	return cp
 }
 
 // Clone returns a deep copy of ServiceEscalation.
 func (e ServiceEscalation) Clone() ServiceEscalation {
 	cp := e
-	cp.EscalationOptions = cloneStrings(e.EscalationOptions)
-	cp.Contacts = cloneStrings(e.Contacts)
-	cp.ContactGroups = cloneStrings(e.ContactGroups)
+	cp.EscalationOptions = CloneStrings(e.EscalationOptions)
+	cp.Contacts = CloneStrings(e.Contacts)
+	cp.ContactGroups = CloneStrings(e.ContactGroups)
 	return cp
 }
 
 // Clone returns a deep copy of ResultModulation.
 func (m ResultModulation) Clone() ResultModulation {
 	cp := m
-	cp.ExitCodesMatch = cloneInts(m.ExitCodesMatch)
+	cp.ExitCodesMatch = CloneInts(m.ExitCodesMatch)
 	return cp
 }
 
 // Clone returns a deep copy of MacroModulation.
 func (m MacroModulation) Clone() MacroModulation {
 	cp := m
-	cp.Macros = cloneMap(m.Macros)
+	cp.Macros = CloneStringMap(m.Macros)
 	return cp
 }
 
 // Clone returns a deep copy of DiscoveryRule.
 func (r DiscoveryRule) Clone() DiscoveryRule {
 	cp := r
-	cp.MatchesPorts = cloneInts(r.MatchesPorts)
-	cp.AddHostGroups = cloneStrings(r.AddHostGroups)
-	cp.AddServices = cloneStrings(r.AddServices)
+	cp.MatchesPorts = CloneInts(r.MatchesPorts)
+	cp.AddHostGroups = CloneStrings(r.AddHostGroups)
+	cp.AddServices = CloneStrings(r.AddServices)
+	return cp
+}
+
+// Clone returns a deep copy of DiscoveryHostResult.
+func (r DiscoveryHostResult) Clone() DiscoveryHostResult {
+	cp := r
+	cp.OpenPorts = CloneInts(r.OpenPorts)
+	cp.MatchedRules = CloneStrings(r.MatchedRules)
+	cp.SuggestedGroups = CloneStrings(r.SuggestedGroups)
+	cp.SuggestedService = CloneStrings(r.SuggestedService)
+	return cp
+}
+
+// Clone returns a deep copy of DiscoveryRun.
+func (r DiscoveryRun) Clone() DiscoveryRun {
+	cp := r
+	cp.Ports = CloneInts(r.Ports)
+	cp.Results = cloneSliceFunc(r.Results, DiscoveryHostResult.Clone)
+	return cp
+}
+
+// Clone returns a deep copy of PackManifest.
+func (m PackManifest) Clone() PackManifest {
+	cp := m
+	cp.Tags = CloneStrings(m.Tags)
+	cp.Files = CloneStringMap(m.Files)
 	return cp
 }
 
@@ -212,179 +393,29 @@ func (r DiscoveryRule) Clone() DiscoveryRule {
 // mutable backing slices or maps.
 func (r RealmConfigSlice) Clone() RealmConfigSlice {
 	cp := r
-
-	if len(r.Hosts) > 0 {
-		cp.Hosts = make([]Host, len(r.Hosts))
-		for i, h := range r.Hosts {
-			cp.Hosts[i] = h.Clone()
-		}
-	} else {
-		cp.Hosts = nil
-	}
-
-	if len(r.Services) > 0 {
-		cp.Services = make([]Service, len(r.Services))
-		for i, s := range r.Services {
-			cp.Services[i] = s.Clone()
-		}
-	} else {
-		cp.Services = nil
-	}
-
-	if len(r.Commands) > 0 {
-		cp.Commands = make([]Command, len(r.Commands))
-		copy(cp.Commands, r.Commands)
-	} else {
-		cp.Commands = nil
-	}
-
-	if len(r.Contacts) > 0 {
-		cp.Contacts = make([]Contact, len(r.Contacts))
-		for i, c := range r.Contacts {
-			cp.Contacts[i] = c.Clone()
-		}
-	} else {
-		cp.Contacts = nil
-	}
-
-	if len(r.ContactGroups) > 0 {
-		cp.ContactGroups = make([]ContactGroup, len(r.ContactGroups))
-		for i, cg := range r.ContactGroups {
-			cp.ContactGroups[i] = cg.Clone()
-		}
-	} else {
-		cp.ContactGroups = nil
-	}
-
-	if len(r.HostGroups) > 0 {
-		cp.HostGroups = make([]HostGroup, len(r.HostGroups))
-		for i, hg := range r.HostGroups {
-			cp.HostGroups[i] = hg.Clone()
-		}
-	} else {
-		cp.HostGroups = nil
-	}
-
-	if len(r.ServiceGroups) > 0 {
-		cp.ServiceGroups = make([]ServiceGroup, len(r.ServiceGroups))
-		for i, sg := range r.ServiceGroups {
-			cp.ServiceGroups[i] = sg.Clone()
-		}
-	} else {
-		cp.ServiceGroups = nil
-	}
-
-	if len(r.TimePeriods) > 0 {
-		cp.TimePeriods = make([]TimePeriod, len(r.TimePeriods))
-		for i, tp := range r.TimePeriods {
-			cp.TimePeriods[i] = tp.Clone()
-		}
-	} else {
-		cp.TimePeriods = nil
-	}
-
-	if len(r.HostDependencies) > 0 {
-		cp.HostDependencies = make([]HostDependency, len(r.HostDependencies))
-		for i, d := range r.HostDependencies {
-			cp.HostDependencies[i] = d.Clone()
-		}
-	} else {
-		cp.HostDependencies = nil
-	}
-
-	if len(r.ServiceDependencies) > 0 {
-		cp.ServiceDependencies = make([]ServiceDependency, len(r.ServiceDependencies))
-		for i, d := range r.ServiceDependencies {
-			cp.ServiceDependencies[i] = d.Clone()
-		}
-	} else {
-		cp.ServiceDependencies = nil
-	}
-
-	if len(r.HostEscalations) > 0 {
-		cp.HostEscalations = make([]HostEscalation, len(r.HostEscalations))
-		for i, e := range r.HostEscalations {
-			cp.HostEscalations[i] = e.Clone()
-		}
-	} else {
-		cp.HostEscalations = nil
-	}
-
-	if len(r.ServiceEscalations) > 0 {
-		cp.ServiceEscalations = make([]ServiceEscalation, len(r.ServiceEscalations))
-		for i, e := range r.ServiceEscalations {
-			cp.ServiceEscalations[i] = e.Clone()
-		}
-	} else {
-		cp.ServiceEscalations = nil
-	}
-
-	if len(r.CheckModulations) > 0 {
-		cp.CheckModulations = make([]CheckModulation, len(r.CheckModulations))
-		copy(cp.CheckModulations, r.CheckModulations)
-	} else {
-		cp.CheckModulations = nil
-	}
-
-	if len(r.ResultModulations) > 0 {
-		cp.ResultModulations = make([]ResultModulation, len(r.ResultModulations))
-		for i, m := range r.ResultModulations {
-			cp.ResultModulations[i] = m.Clone()
-		}
-	} else {
-		cp.ResultModulations = nil
-	}
-
-	if len(r.BIModulations) > 0 {
-		cp.BIModulations = make([]BusinessImpactModulation, len(r.BIModulations))
-		copy(cp.BIModulations, r.BIModulations)
-	} else {
-		cp.BIModulations = nil
-	}
-
-	if len(r.MacroModulations) > 0 {
-		cp.MacroModulations = make([]MacroModulation, len(r.MacroModulations))
-		for i, m := range r.MacroModulations {
-			cp.MacroModulations[i] = m.Clone()
-		}
-	} else {
-		cp.MacroModulations = nil
-	}
-
-	if len(r.DiscoveryRules) > 0 {
-		cp.DiscoveryRules = make([]DiscoveryRule, len(r.DiscoveryRules))
-		for i, dr := range r.DiscoveryRules {
-			cp.DiscoveryRules[i] = dr.Clone()
-		}
-	} else {
-		cp.DiscoveryRules = nil
-	}
-
-	if len(r.NotificationWays) > 0 {
-		cp.NotificationWays = make([]NotificationWay, len(r.NotificationWays))
-		for i, nw := range r.NotificationWays {
-			cp.NotificationWays[i] = nw.Clone()
-		}
-	} else {
-		cp.NotificationWays = nil
-	}
-
-	if len(r.Triggers) > 0 {
-		cp.Triggers = make([]Trigger, len(r.Triggers))
-		copy(cp.Triggers, r.Triggers)
-	} else {
-		cp.Triggers = nil
-	}
-
-	cp.UserMacros = cloneMap(r.UserMacros)
+	cp.Hosts = cloneSliceFunc(r.Hosts, Host.Clone)
+	cp.Services = cloneSliceFunc(r.Services, Service.Clone)
+	cp.Commands = cloneSlice(r.Commands)
+	cp.Contacts = cloneSliceFunc(r.Contacts, Contact.Clone)
+	cp.ContactGroups = cloneSliceFunc(r.ContactGroups, ContactGroup.Clone)
+	cp.HostGroups = cloneSliceFunc(r.HostGroups, HostGroup.Clone)
+	cp.ServiceGroups = cloneSliceFunc(r.ServiceGroups, ServiceGroup.Clone)
+	cp.TimePeriods = cloneSliceFunc(r.TimePeriods, TimePeriod.Clone)
+	cp.HostDependencies = cloneSliceFunc(r.HostDependencies, HostDependency.Clone)
+	cp.ServiceDependencies = cloneSliceFunc(r.ServiceDependencies, ServiceDependency.Clone)
+	cp.HostEscalations = cloneSliceFunc(r.HostEscalations, HostEscalation.Clone)
+	cp.ServiceEscalations = cloneSliceFunc(r.ServiceEscalations, ServiceEscalation.Clone)
+	cp.CheckModulations = cloneSlice(r.CheckModulations)
+	cp.ResultModulations = cloneSliceFunc(r.ResultModulations, ResultModulation.Clone)
+	cp.BIModulations = cloneSlice(r.BIModulations)
+	cp.MacroModulations = cloneSliceFunc(r.MacroModulations, MacroModulation.Clone)
+	cp.DiscoveryRules = cloneSliceFunc(r.DiscoveryRules, DiscoveryRule.Clone)
+	cp.NotificationWays = cloneSliceFunc(r.NotificationWays, NotificationWay.Clone)
+	cp.Triggers = cloneSlice(r.Triggers)
+	cp.UserMacros = CloneStringMap(r.UserMacros)
 	return cp
 }
 
 func cloneTimeRanges(in []TimeRange) []TimeRange {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]TimeRange, len(in))
-	copy(out, in)
-	return out
+	return cloneSlice(in)
 }

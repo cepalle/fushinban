@@ -277,14 +277,363 @@ func TestParseExternalCommand_AllFamilies(t *testing.T) {
 		"[1700000000]",
 		"[notanumber] ENABLE_HOST_CHECK;web-01",
 		"[1700000000] UNKNOWN_COMMAND;foo",
+		"[1700000000] PROCESS_HOST_CHECK_RESULT;web-01;3;unknown not valid for hosts",
 		"[1700000000] PROCESS_SERVICE_CHECK_RESULT;web-01;HTTP;9;bad code",
+		"[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;3;1;1;alice;invalid sticky",
 		"[1700000000] SCHEDULE_HOST_DOWNTIME;web-01;1700003700;1700000100;1;0;3600;alice;inverted",
+		"[1700000000] SCHEDULE_HOST_DOWNTIME;web-01;1700000100;1700003700;2;0;3600;alice;bad fixed",
+		"[1700000000] SCHEDULE_HOST_DOWNTIME;web-01;1700000100;1700003700;1;-1;3600;alice;bad trigger",
+		"[1700000000] SCHEDULE_SVC_DOWNTIME;web-01;HTTP;1700000100;1700003700;1;0;abc;alice;bad duration",
 		"[1700000000] SCHEDULE_CONTACT_DOWNTIME;oncall-sre;1700003700;1700000100;alice;inverted",
 		"[1700000000] ADD_HOST_COMMENT;web-01;1;alice;",
 	}
 	for _, line := range badLines {
 		if _, err := ParseExternalCommand(line, "pipe"); err == nil {
 			t.Errorf("expected error for invalid command line %q, got nil", line)
+		}
+	}
+
+	// Nagios sticky=1 is NORMAL (false); sticky=2 is STICKY (true).
+	ackNormal, err := ParseExternalCommand("[1700000010] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;1;alice;normal ack", "pipe")
+	if err != nil || ackNormal.Sticky {
+		t.Fatalf("expected sticky=1 -> Sticky=false, got err=%v sticky=%v", err, ackNormal.Sticky)
+	}
+	ackSvcNormal, err := ParseExternalCommand("[1700000011] ACKNOWLEDGE_SVC_PROBLEM;web-01;HTTP;1;0;0;bob;normal svc ack", "pipe")
+	if err != nil || ackSvcNormal.Sticky {
+		t.Fatalf("expected svc sticky=1 -> Sticky=false, got err=%v sticky=%v", err, ackSvcNormal.Sticky)
+	}
+
+	// Multiline longOutput is preserved alongside perfdata and populates LongOutput.
+	mlHost, err := ParseExternalCommand("[1700000042] PROCESS_HOST_CHECK_RESULT;web-01;2;DOWN\nline2 detail|rta=99ms", "pipe")
+	if err != nil {
+		t.Fatalf("multiline host passive result error: %v", err)
+	}
+	if mlHost.Output != "DOWN\nline2 detail" || mlHost.LongOutput != "line2 detail" || mlHost.PerfdataRaw != "rta=99ms" {
+		t.Fatalf("expected longOutput preserved, got output=%q long=%q perf=%q", mlHost.Output, mlHost.LongOutput, mlHost.PerfdataRaw)
+	}
+	mlSvc, err := ParseExternalCommand("[1700000043] PROCESS_SERVICE_CHECK_RESULT;web-01;HTTP;3;UNKNOWN\nstack trace|lat=10ms", "pipe")
+	if err != nil {
+		t.Fatalf("multiline svc passive result error: %v", err)
+	}
+	if mlSvc.Output != "UNKNOWN\nstack trace" || mlSvc.LongOutput != "stack trace" || mlSvc.PerfdataRaw != "lat=10ms" {
+		t.Fatalf("expected svc longOutput preserved, got output=%q long=%q perf=%q", mlSvc.Output, mlSvc.LongOutput, mlSvc.PerfdataRaw)
+	}
+}
+
+func TestParseExternalCommand_Nagios34Commands(t *testing.T) {
+	cases := []struct {
+		name  string
+		line  string
+		check func(t *testing.T, c domain.ExternalCommand)
+	}{
+		{
+			name: "SCHEDULE_HOST_CHECK",
+			line: "[1700000000] SCHEDULE_HOST_CHECK;web-01;1700000090",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdScheduleCheck || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || c.StartTime == nil || c.StartTime.Unix() != 1700000090 {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "SCHEDULE_SVC_CHECK",
+			line: "[1700000000] SCHEDULE_SVC_CHECK;web-01;HTTP;1700000091",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdScheduleCheck || c.ObjectType != domain.ObjectService || c.HostName != "web-01" || c.ServiceDesc != "HTTP" || c.StartTime == nil || c.StartTime.Unix() != 1700000091 {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "SCHEDULE_HOST_SVC_CHECKS",
+			line: "[1700000000] SCHEDULE_HOST_SVC_CHECKS;web-01;1700000092",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdScheduleHostSvcChecks || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || c.Forced || c.StartTime == nil || c.StartTime.Unix() != 1700000092 {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "SCHEDULE_FORCED_HOST_SVC_CHECKS",
+			line: "[1700000000] SCHEDULE_FORCED_HOST_SVC_CHECKS;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdScheduleHostSvcChecks || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || !c.Forced || c.StartTime != nil {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "SCHEDULE_HOST_SVC_DOWNTIME",
+			line: "[1700000000] SCHEDULE_HOST_SVC_DOWNTIME;web-01;1700000100;1700003700;1;0;3600;alice;Patch; all",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdScheduleHostSvcDowntime || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || c.StartTime.Unix() != 1700000100 || c.EndTime.Unix() != 1700003700 || c.Author != "alice" || c.Comment != "Patch; all" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "SCHEDULE_HOSTGROUP_HOST_DOWNTIME",
+			line: "[1700000000] SCHEDULE_HOSTGROUP_HOST_DOWNTIME;web-servers;1700000100;1700003700;1;0;3600;alice;Rack move",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdScheduleHostgroupDowntime || c.ObjectType != domain.ObjectHost || c.HostGroup != "web-servers" || c.IncludeServices || c.Author != "alice" || c.Comment != "Rack move" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "SCHEDULE_HOSTGROUP_SVC_DOWNTIME",
+			line: "[1700000000] SCHEDULE_HOSTGROUP_SVC_DOWNTIME;web-servers;1700000100;1700003700;1;0;3600;alice;Rolling restart",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdScheduleHostgroupDowntime || c.ObjectType != domain.ObjectService || c.HostGroup != "web-servers" || !c.IncludeServices || c.Author != "alice" || c.Comment != "Rolling restart" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ACKNOWLEDGE_HOST_PROBLEM_EXPIRE",
+			line: "[1700000000] ACKNOWLEDGE_HOST_PROBLEM_EXPIRE;web-01;2;1;1;1700086400;alice;Ticket #9",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdAcknowledge || c.ObjectType != domain.ObjectHost || !c.Sticky || !c.Notify || !c.Persistent || c.ExpiresAt == nil || c.ExpiresAt.Unix() != 1700086400 || c.Author != "alice" || c.Comment != "Ticket #9" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ACKNOWLEDGE_SVC_PROBLEM_EXPIRE",
+			line: "[1700000000] ACKNOWLEDGE_SVC_PROBLEM_EXPIRE;web-01;HTTP;1;0;1;1700086400;bob;Temp ack; 24h",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdAcknowledge || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" || c.Sticky || c.Notify || !c.Persistent || c.ExpiresAt == nil || c.ExpiresAt.Unix() != 1700086400 || c.Author != "bob" || c.Comment != "Temp ack; 24h" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ENABLE_PASSIVE_HOST_CHECKS",
+			line: "[1700000000] ENABLE_PASSIVE_HOST_CHECKS;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdEnablePassiveChecks || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DISABLE_PASSIVE_HOST_CHECKS",
+			line: "[1700000000] DISABLE_PASSIVE_HOST_CHECKS;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDisablePassiveChecks || c.ObjectType != domain.ObjectHost {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ENABLE_PASSIVE_SVC_CHECKS",
+			line: "[1700000000] ENABLE_PASSIVE_SVC_CHECKS;web-01;HTTP",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdEnablePassiveChecks || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DISABLE_PASSIVE_SVC_CHECKS",
+			line: "[1700000000] DISABLE_PASSIVE_SVC_CHECKS;web-01;HTTP",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDisablePassiveChecks || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ENABLE_HOST_EVENT_HANDLER",
+			line: "[1700000000] ENABLE_HOST_EVENT_HANDLER;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdEnableEventHandler || c.ObjectType != domain.ObjectHost {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DISABLE_HOST_EVENT_HANDLER",
+			line: "[1700000000] DISABLE_HOST_EVENT_HANDLER;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDisableEventHandler || c.ObjectType != domain.ObjectHost {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ENABLE_SVC_EVENT_HANDLER",
+			line: "[1700000000] ENABLE_SVC_EVENT_HANDLER;web-01;HTTP",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdEnableEventHandler || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DISABLE_SVC_EVENT_HANDLER",
+			line: "[1700000000] DISABLE_SVC_EVENT_HANDLER;web-01;HTTP",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDisableEventHandler || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ENABLE_HOST_FLAP_DETECTION",
+			line: "[1700000000] ENABLE_HOST_FLAP_DETECTION;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdEnableFlapDetection || c.ObjectType != domain.ObjectHost {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DISABLE_HOST_FLAP_DETECTION",
+			line: "[1700000000] DISABLE_HOST_FLAP_DETECTION;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDisableFlapDetection || c.ObjectType != domain.ObjectHost {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ENABLE_SVC_FLAP_DETECTION",
+			line: "[1700000000] ENABLE_SVC_FLAP_DETECTION;web-01;HTTP",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdEnableFlapDetection || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DISABLE_SVC_FLAP_DETECTION",
+			line: "[1700000000] DISABLE_SVC_FLAP_DETECTION;web-01;HTTP",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDisableFlapDetection || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ENABLE_HOST_SVC_CHECKS",
+			line: "[1700000000] ENABLE_HOST_SVC_CHECKS;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdEnableChecks || c.ObjectType != domain.ObjectHost || !c.IncludeServices {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DISABLE_HOST_SVC_CHECKS",
+			line: "[1700000000] DISABLE_HOST_SVC_CHECKS;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDisableChecks || c.ObjectType != domain.ObjectHost || !c.IncludeServices {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "ENABLE_HOST_SVC_NOTIFICATIONS",
+			line: "[1700000000] ENABLE_HOST_SVC_NOTIFICATIONS;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdEnableNotifications || c.ObjectType != domain.ObjectHost || !c.IncludeServices {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DISABLE_HOST_SVC_NOTIFICATIONS",
+			line: "[1700000000] DISABLE_HOST_SVC_NOTIFICATIONS;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDisableNotifications || c.ObjectType != domain.ObjectHost || !c.IncludeServices {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "SEND_CUSTOM_HOST_NOTIFICATION",
+			line: "[1700000000] SEND_CUSTOM_HOST_NOTIFICATION;web-01;3;alice;Testing pager; urgent",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdSendCustomNotification || c.ObjectType != domain.ObjectHost || !c.Broadcast || !c.Forced || c.Author != "alice" || c.Comment != "Testing pager; urgent" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "SEND_CUSTOM_SVC_NOTIFICATION",
+			line: "[1700000000] SEND_CUSTOM_SVC_NOTIFICATION;web-01;HTTP;2;bob;Forced test",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdSendCustomNotification || c.ObjectType != domain.ObjectService || c.ServiceDesc != "HTTP" || c.Broadcast || !c.Forced || c.Author != "bob" || c.Comment != "Forced test" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DEL_ALL_HOST_COMMENTS",
+			line: "[1700000000] DEL_ALL_HOST_COMMENTS;web-01",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDeleteAllComments || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "DEL_ALL_SVC_COMMENTS",
+			line: "[1700000000] DEL_ALL_SVC_COMMENTS;web-01;HTTP",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdDeleteAllComments || c.ObjectType != domain.ObjectService || c.HostName != "web-01" || c.ServiceDesc != "HTTP" {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "CHANGE_NORMAL_HOST_CHECK_INTERVAL",
+			line: "[1700000000] CHANGE_NORMAL_HOST_CHECK_INTERVAL;web-01;5",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdChangeCheckInterval || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || c.IntervalSec != 300 {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+		{
+			name: "CHANGE_NORMAL_SVC_CHECK_INTERVAL",
+			line: "[1700000000] CHANGE_NORMAL_SVC_CHECK_INTERVAL;web-01;HTTP;0.5",
+			check: func(t *testing.T, c domain.ExternalCommand) {
+				if c.Kind != domain.CmdChangeCheckInterval || c.ObjectType != domain.ObjectService || c.HostName != "web-01" || c.ServiceDesc != "HTTP" || c.IntervalSec != 30 {
+					t.Fatalf("unexpected: %+v", c)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, err := ParseExternalCommand(tc.line, "pipe")
+			if err != nil {
+				t.Fatalf("ParseExternalCommand(%q) error: %v", tc.line, err)
+			}
+			tc.check(t, cmd)
+		})
+	}
+
+	badLines := []string{
+		"SCHEDULE_HOST_CHECK;",
+		"SCHEDULE_SVC_CHECK;web-01",
+		"SCHEDULE_HOST_SVC_CHECKS;web-01;notats",
+		"SCHEDULE_HOSTGROUP_HOST_DOWNTIME;grp;1700003700;1700000100;1;0;3600;alice;inverted",
+		"ACKNOWLEDGE_HOST_PROBLEM_EXPIRE;web-01;2;1;1;notats;alice;msg",
+		"SEND_CUSTOM_HOST_NOTIFICATION;web-01;-1;alice;msg",
+		"SEND_CUSTOM_SVC_NOTIFICATION;web-01;HTTP;1;alice;",
+		"DEL_ALL_SVC_COMMENTS;web-01",
+		"CHANGE_NORMAL_HOST_CHECK_INTERVAL;web-01;0",
+		"CHANGE_NORMAL_SVC_CHECK_INTERVAL;web-01;HTTP;-5",
+		"CHANGE_NORMAL_HOST_CHECK_INTERVAL;web-01;NaN",
+		"CHANGE_NORMAL_HOST_CHECK_INTERVAL;web-01;Inf",
+	}
+	for _, line := range badLines {
+		if _, err := ParseExternalCommand(line, "pipe"); err == nil {
+			t.Errorf("expected error for invalid command %q, got nil", line)
 		}
 	}
 }

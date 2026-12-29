@@ -3,6 +3,7 @@
 package migration
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -94,7 +95,8 @@ func MigrateLegacyFiles(files map[string]string, opts MigrateOptions) (*Migratio
 }
 
 // WriteMigratedDirectory writes all generated canonical .cfg files from report into outDir
-// (strictly confining every target path inside outDir) and verifies via config.LoadDirectory.
+// using os.OpenRoot, symlink rejection, and atomic temp-file + rename writes, then verifies
+// the written directory via config.LoadDirectory.
 func WriteMigratedDirectory(outDir string, report *MigrationReport) (config.ValidationResult, error) {
 	if report == nil || len(report.Files) == 0 {
 		return config.ValidationResult{}, fmt.Errorf("migration report contains no output files")
@@ -111,32 +113,42 @@ func WriteMigratedDirectory(outDir string, report *MigrationReport) (config.Vali
 	}
 	absOut = filepath.Clean(absOut)
 
+	root, err := os.OpenRoot(absOut)
+	if err != nil {
+		return config.ValidationResult{}, fmt.Errorf("open output root %s: %w", absOut, err)
+	}
+	defer func() { _ = root.Close() }()
+
 	for _, f := range report.Files {
-		target, err := confinedTargetPath(absOut, f.Path)
+		relPath, err := confinedRelativePath(absOut, f.Path)
 		if err != nil {
 			return config.ValidationResult{}, err
 		}
-		parent := filepath.Dir(target)
-		if err := os.MkdirAll(parent, 0o750); err != nil {
+		if err := ensureRootDir(root, filepath.Dir(relPath)); err != nil {
 			return config.ValidationResult{}, fmt.Errorf("create directory for %s: %w", f.Path, err)
 		}
-		if resolvedParent, evalErr := filepath.EvalSymlinks(parent); evalErr == nil {
-			if rel, relErr := filepath.Rel(absOut, resolvedParent); relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
-				return config.ValidationResult{}, fmt.Errorf("migrated output path %q escapes output directory via symlink", f.Path)
+		if info, lerr := root.Lstat(relPath); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return config.ValidationResult{}, fmt.Errorf("migrated output path %q is a symlink", f.Path)
 			}
+			if info.IsDir() {
+				return config.ValidationResult{}, fmt.Errorf("migrated output path %q is a directory", f.Path)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return config.ValidationResult{}, fmt.Errorf("stat %s: %w", f.Path, lerr)
 		}
-		if err := os.WriteFile(target, []byte(f.Content), 0o600); err != nil {
+		if err := writeRootFileAtomic(root, relPath, []byte(f.Content), 0o600); err != nil {
 			return config.ValidationResult{}, fmt.Errorf("write %s: %w", f.Path, err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Join(absOut, "packs"), 0o750); err != nil {
+	if err := ensureRootDir(root, "packs"); err != nil {
 		return config.ValidationResult{}, fmt.Errorf("create packs directory: %w", err)
 	}
 	_, val, err := config.LoadDirectory(absOut)
 	return val, err
 }
 
-func confinedTargetPath(absOut, relPath string) (string, error) {
+func confinedRelativePath(absOut, relPath string) (string, error) {
 	trimmed := strings.TrimSpace(relPath)
 	if trimmed == "" || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, `\`) {
 		return "", fmt.Errorf("invalid migrated output path %q", relPath)
@@ -150,7 +162,89 @@ func confinedTargetPath(absOut, relPath string) (string, error) {
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("migrated output path %q escapes output directory", relPath)
 	}
-	return target, nil
+	return rel, nil
+}
+
+func ensureRootDir(root *os.Root, relDir string) error {
+	clean := filepath.Clean(relDir)
+	if clean == "." || clean == "" {
+		return nil
+	}
+	parts := strings.Split(clean, string(os.PathSeparator))
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = filepath.Join(cur, p)
+		}
+		if info, err := root.Lstat(cur); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("directory %q is a symlink", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("path %q is not a directory", cur)
+			}
+			continue
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := root.Mkdir(cur, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func writeRootFileAtomic(root *os.Root, relPath string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(relPath)
+	base := filepath.Base(relPath)
+	var tmpRel string
+	var f *os.File
+	for attempt := 0; attempt < 16; attempt++ {
+		name := fmt.Sprintf(".%s.tmp.%d.%d", base, os.Getpid(), attempt)
+		if dir == "." || dir == "" {
+			tmpRel = name
+		} else {
+			tmpRel = filepath.Join(dir, name)
+		}
+		var err error
+		f, err = root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	if f == nil {
+		return fmt.Errorf("failed to create temporary file for %s", relPath)
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = root.Remove(tmpRel) //nolint:errcheck // best-effort cleanup of temp file on error
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 const default24x7TimeperiodBlock = `define timeperiod {
@@ -195,6 +289,18 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 			Before:   fmt.Sprintf("interval_length=%d", raw.IntervalLength),
 			After:    "explicit durations (e.g. 5m, 60s)",
 			Message:  fmt.Sprintf("Normalized numeric check/retry/notification intervals by interval_length=%ds into explicit Shinken-Go durations.", raw.IntervalLength),
+		})
+	} else if raw.IntervalLength == 0 && report.SourceFormat != "shinken-go" {
+		// Legacy Nagios/Shinken configs default interval_length to 60 seconds when omitted.
+		intervalScale = 60
+		report.IntervalLength = 60
+		report.Conversions = append(report.Conversions, MigrationItem{
+			Severity: "converted",
+			Category: "interval",
+			Object:   "global",
+			Before:   "interval_length (omitted; Nagios default=60)",
+			After:    "explicit durations scaled by 60s",
+			Message:  "Defaulted omitted legacy interval_length to 60s and normalized numeric intervals into explicit Shinken-Go durations.",
 		})
 	}
 

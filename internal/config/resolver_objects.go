@@ -65,6 +65,12 @@ func (b *objectBuilder) buildCoreObjects(blocks []*RawBlock) {
 			b.hostExtBlocks = append(b.hostExtBlocks, blk)
 		case "serviceextinfo":
 			b.svcExtBlocks = append(b.svcExtBlocks, blk)
+		default:
+			if spec, ok := LookupObjectSpec(blk.Type); ok && spec.LegacyOnly {
+				b.addWarn(blk.Type, blk, fmt.Sprintf("legacy object type %q is ignored during compilation", blk.Type))
+			} else {
+				b.addErr(blk.Type, blk, fmt.Sprintf("unknown object type %q", blk.Type))
+			}
 		}
 	}
 }
@@ -131,6 +137,7 @@ func (b *objectBuilder) buildContact(blk *RawBlock) {
 		Name:                        name,
 		Alias:                       defaultStr(getStr(blk, "alias"), name),
 		Email:                       getStr(blk, "email"),
+		Pager:                       getStr(blk, "pager"),
 		HostNotificationPeriod:      getStr(blk, "host_notification_period"),
 		ServiceNotificationPeriod:   getStr(blk, "service_notification_period"),
 		HostNotificationOptions:     getList(blk, "host_notification_options"),
@@ -208,9 +215,10 @@ func (b *objectBuilder) buildContactGroup(blk *RawBlock) {
 		return
 	}
 	b.cfg.ContactGrp[name] = domain.ContactGroup{
-		Name:    name,
-		Alias:   defaultStr(getStr(blk, "alias"), name),
-		Members: getList(blk, "members"),
+		Name:                name,
+		Alias:               defaultStr(getStr(blk, "alias"), name),
+		Members:             getList(blk, "members"),
+		ContactGroupMembers: getList(blk, "contactgroup_members"),
 	}
 }
 
@@ -225,9 +233,10 @@ func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
 		return
 	}
 	b.cfg.HostGrp[name] = domain.HostGroup{
-		Name:    name,
-		Alias:   defaultStr(getStr(blk, "alias"), name),
-		Members: getList(blk, "members"),
+		Name:             name,
+		Alias:            defaultStr(getStr(blk, "alias"), name),
+		Members:          getList(blk, "members"),
+		HostGroupMembers: getList(blk, "hostgroup_members"),
 	}
 }
 
@@ -251,9 +260,10 @@ func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
 		members = append(members, domain.ServiceKey{HostName: membersRaw[i], Description: membersRaw[i+1]})
 	}
 	b.cfg.ServiceGrp[name] = domain.ServiceGroup{
-		Name:    name,
-		Alias:   defaultStr(getStr(blk, "alias"), name),
-		Members: members,
+		Name:                name,
+		Alias:               defaultStr(getStr(blk, "alias"), name),
+		Members:             members,
+		ServiceGroupMembers: getList(blk, "servicegroup_members"),
 	}
 }
 
@@ -472,8 +482,10 @@ func (b *objectBuilder) buildHosts() {
 		b.buildHost(blk, hgMemberSets, hostGroupSets)
 	}
 
+	b.expandNestedHostGroups()
 	b.linkHostGroupMembers(hostGroupSets)
 	b.linkContactGroupMembers()
+	b.expandNestedContactGroups()
 
 	// Inherit host realms from parents in O(H + E) via deterministic multi-source BFS.
 	resolveHostRealms(b.cfg)
@@ -499,6 +511,7 @@ func (b *objectBuilder) buildHost(
 	biVal := parseIntDirAny(blk, []string{"business_impact", "criticity"}, int(domain.ImpactMedium), hostErr)
 	h := domain.Host{
 		Name:                 name,
+		DisplayName:          getStr(blk, "display_name"),
 		Alias:                defaultStr(getStr(blk, "alias"), name),
 		Address:              defaultStr(getStr(blk, "address"), name),
 		Parents:              getList(blk, "parents"),
@@ -509,6 +522,8 @@ func (b *objectBuilder) buildHost(
 		RetryInterval:        parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, hostErr),
 		MaxCheckAttempts:     parseIntDir(blk, "max_check_attempts", 3, hostErr),
 		CheckTimeout:         parseDurationSecDir(blk, "check_timeout", 10*time.Second, hostErr),
+		CheckFreshness:       getBool(blk, "check_freshness", false, hostErr),
+		FreshnessThreshold:   parseDurationSecDir(blk, "freshness_threshold", 0, hostErr),
 		ActiveChecksEnabled:  getBool(blk, "active_checks_enabled", true, hostErr),
 		PassiveChecksEnabled: getBool(blk, "passive_checks_enabled", true, hostErr),
 		NotificationsEnabled: getBool(blk, "notifications_enabled", true, hostErr),
@@ -519,6 +534,9 @@ func (b *objectBuilder) buildHost(
 		Contacts:             getList(blk, "contacts"),
 		ContactGroups:        mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
 		FlapDetectionEnabled: getBool(blk, "flap_detection_enabled", true, hostErr),
+		FlapDetectionOptions: getList(blk, "flap_detection_options"),
+		StalkingOptions:      getList(blk, "stalking_options"),
+		InitialState:         strings.ToLower(getStr(blk, "initial_state")),
 		LowFlapThreshold:     parseFloatDir(blk, "low_flap_threshold", 5, hostErr),
 		HighFlapThreshold:    parseFloatDir(blk, "high_flap_threshold", 20, hostErr),
 		BusinessImpact:       domain.BusinessImpact(biVal).Clamp(),
@@ -638,6 +656,112 @@ func (b *objectBuilder) linkContactGroupMembers() {
 	}
 }
 
+// expandNestedGroupMembers transitively expands nested group references using
+// a cycle-safe BFS over immutable snapshots of direct members, returning
+// deduplicated and sorted resolved members per group.
+func expandNestedGroupMembers[M comparable](
+	names []string,
+	direct map[string][]M,
+	children map[string][]string,
+	sortFn func([]M),
+) map[string][]M {
+	resolved := make(map[string][]M, len(names))
+	for _, name := range names {
+		seenGroups := map[string]bool{name: true}
+		memberSet := make(map[M]struct{}, len(direct[name]))
+		for _, m := range direct[name] {
+			memberSet[m] = struct{}{}
+		}
+		queue := append([]string(nil), children[name]...)
+		for head := 0; head < len(queue); head++ {
+			sub := queue[head]
+			if seenGroups[sub] {
+				continue
+			}
+			seenGroups[sub] = true
+			for _, m := range direct[sub] {
+				memberSet[m] = struct{}{}
+			}
+			queue = append(queue, children[sub]...)
+		}
+		if len(memberSet) == 0 {
+			resolved[name] = nil
+			continue
+		}
+		members := make([]M, 0, len(memberSet))
+		for m := range memberSet {
+			members = append(members, m)
+		}
+		sortFn(members)
+		resolved[name] = members
+	}
+	return resolved
+}
+
+func (b *objectBuilder) expandNestedHostGroups() {
+	if len(b.cfg.HostGrp) == 0 {
+		return
+	}
+	names := make([]string, 0, len(b.cfg.HostGrp))
+	direct := make(map[string][]string, len(b.cfg.HostGrp))
+	children := make(map[string][]string, len(b.cfg.HostGrp))
+	for name, hg := range b.cfg.HostGrp {
+		names = append(names, name)
+		direct[name] = hg.Members
+		children[name] = hg.HostGroupMembers
+	}
+	resolved := expandNestedGroupMembers(names, direct, children, sort.Strings)
+	for _, name := range names {
+		hg := b.cfg.HostGrp[name]
+		hg.Members = resolved[name]
+		b.cfg.HostGrp[name] = hg
+	}
+}
+
+func (b *objectBuilder) expandNestedContactGroups() {
+	if len(b.cfg.ContactGrp) == 0 {
+		return
+	}
+	names := make([]string, 0, len(b.cfg.ContactGrp))
+	direct := make(map[string][]string, len(b.cfg.ContactGrp))
+	children := make(map[string][]string, len(b.cfg.ContactGrp))
+	for name, cg := range b.cfg.ContactGrp {
+		names = append(names, name)
+		direct[name] = cg.Members
+		children[name] = cg.ContactGroupMembers
+	}
+	resolved := expandNestedGroupMembers(names, direct, children, sort.Strings)
+	for _, name := range names {
+		cg := b.cfg.ContactGrp[name]
+		cg.Members = resolved[name]
+		b.cfg.ContactGrp[name] = cg
+	}
+}
+
+func (b *objectBuilder) expandNestedServiceGroups() {
+	if len(b.cfg.ServiceGrp) == 0 {
+		return
+	}
+	names := make([]string, 0, len(b.cfg.ServiceGrp))
+	direct := make(map[string][]domain.ServiceKey, len(b.cfg.ServiceGrp))
+	children := make(map[string][]string, len(b.cfg.ServiceGrp))
+	for name, sg := range b.cfg.ServiceGrp {
+		names = append(names, name)
+		direct[name] = sg.Members
+		children[name] = sg.ServiceGroupMembers
+	}
+	resolved := expandNestedGroupMembers(names, direct, children, func(ms []domain.ServiceKey) {
+		sort.Slice(ms, func(i, j int) bool {
+			return compareServiceKeys(ms[i], ms[j]) < 0
+		})
+	})
+	for _, name := range names {
+		sg := b.cfg.ServiceGrp[name]
+		sg.Members = resolved[name]
+		b.cfg.ServiceGrp[name] = sg
+	}
+}
+
 // resolveHostRealms propagates explicit host realms down the parent graph in O(H + E)
 // using a deterministic multi-source BFS.
 func resolveHostRealms(cfg *CompiledConfig) {
@@ -687,6 +811,67 @@ func resolveHostRealms(cfg *CompiledConfig) {
 	}
 }
 
+var tpMonthMap = map[string]time.Month{
+	"january":   time.January,
+	"february":  time.February,
+	"march":     time.March,
+	"april":     time.April,
+	"may":       time.May,
+	"june":      time.June,
+	"july":      time.July,
+	"august":    time.August,
+	"september": time.September,
+	"october":   time.October,
+	"november":  time.November,
+	"december":  time.December,
+}
+
+func parseEmptyRangeDateException(key string) (domain.DateException, bool) {
+	trimmed := strings.TrimSpace(key)
+	if len(trimmed) == 10 && trimmed[4] == '-' && trimmed[7] == '-' {
+		dt, err := time.Parse("2006-01-02", trimmed)
+		if err != nil {
+			return domain.DateException{}, false
+		}
+		return domain.DateException{
+			Kind:  domain.DateExceptionExactDate,
+			Year:  dt.Year(),
+			Month: dt.Month(),
+			Day:   dt.Day(),
+			Raw:   trimmed,
+		}, true
+	}
+	fields := strings.Fields(strings.ToLower(trimmed))
+	if len(fields) == 2 {
+		if mon, ok := tpMonthMap[fields[0]]; ok {
+			if day, err := strconv.Atoi(fields[1]); err == nil && day >= 1 && day <= 31 {
+				return domain.DateException{
+					Kind:  domain.DateExceptionMonthDay,
+					Month: mon,
+					Day:   day,
+					Raw:   trimmed,
+				}, true
+			}
+		}
+	}
+	if len(fields) == 3 {
+		if wd, okW := timeperiod.IsWeekdayDirective(fields[0]); okW {
+			nth, errN := strconv.Atoi(fields[1])
+			mon, okM := tpMonthMap[fields[2]]
+			if errN == nil && nth != 0 && nth >= -5 && nth <= 5 && okM {
+				return domain.DateException{
+					Kind:    domain.DateExceptionNthWeekday,
+					Weekday: wd,
+					Nth:     nth,
+					Month:   mon,
+					Raw:     trimmed,
+				}, true
+			}
+		}
+	}
+	return domain.DateException{}, false
+}
+
 func parseTimePeriodBlock(b *RawBlock) (domain.TimePeriod, []string, error) {
 	name := getStr(b, "timeperiod_name")
 	if name == "" {
@@ -714,6 +899,12 @@ func parseTimePeriodBlock(b *RawBlock) (domain.TimePeriod, []string, error) {
 			}
 			tp.Weekdays[wd] = ranges
 			continue
+		}
+		if strings.TrimSpace(d.Value) == "" {
+			if exc, ok := parseEmptyRangeDateException(d.Key); ok {
+				tp.Exceptions = append(tp.Exceptions, exc)
+				continue
+			}
 		}
 		exc, err := timeperiod.ParseException(d.Key, d.Value)
 		if err != nil {

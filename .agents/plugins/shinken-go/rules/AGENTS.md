@@ -13,7 +13,7 @@ Apply these invariants whenever working on Shinken-Go configurations, customizat
 2. **Zero-loss legacy migration rule**:
    - Never overwrite, mutate, or delete a client's original legacy Shinken 2.x / Nagios 3/4 directory in place.
    - Always create an immutable timestamped backup archive + SHA-256 checksum manifest BEFORE running `shinken migrate-config` or `shinken import-legacy-data`.
-   - Always verify object-count parity (hosts, services, contacts, groups, dependencies) and run `shinken import-legacy-data --dry-run` before writing into PostgreSQL 16.
+   - Always verify object-count parity (hosts, services, contacts, groups, dependencies) and run `shinken import-legacy-data --dry-run` before writing into the database.
 3. **Prefer pure-Go built-in plugins & safe declarative triggers**:
    - Use `builtin://check_http`, `builtin://check_tcp`, `builtin://check_dns`, `builtin://check_tls`, `builtin://check_icmp`, `builtin://check_snmp`, `builtin://check_nrpe`, `builtin://check_dummy`, `builtin://check_self`, and `builtin://notify_smtp` / `builtin://notify_webhook` / `builtin://notify_log` whenever possible.
    - Only enable external plugin execution with BOTH `--allow-external-plugins` AND a strictly confined `--plugin-dir <dir>`.

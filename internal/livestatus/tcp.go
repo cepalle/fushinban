@@ -23,6 +23,8 @@ const (
 	defaultWriteTimeout   = 15 * time.Second
 	defaultMaxQuerySize   = 64 * 1024
 	defaultMaxConnections = 512
+	defaultMaxConnsPerIP  = 32
+	defaultTCPRole        = "viewer"
 )
 
 // TCPServerOptions configures a TCPServer via NewTCPServer.
@@ -34,6 +36,8 @@ type TCPServerOptions struct {
 	WriteTimeout   time.Duration
 	MaxQuerySize   int
 	MaxConnections int
+	MaxConnsPerIP  int
+	Role           string
 	TLSConfig      *tls.Config
 	AllowedCIDRs   []netip.Prefix
 }
@@ -47,6 +51,8 @@ type TCPServer struct {
 	WriteTimeout   time.Duration
 	MaxQuerySize   int
 	MaxConnections int
+	MaxConnsPerIP  int
+	Role           string
 	TLSConfig      *tls.Config
 	AllowedCIDRs   []netip.Prefix
 }
@@ -61,6 +67,8 @@ func NewTCPServer(opts TCPServerOptions) *TCPServer {
 		WriteTimeout:   opts.WriteTimeout,
 		MaxQuerySize:   opts.MaxQuerySize,
 		MaxConnections: opts.MaxConnections,
+		MaxConnsPerIP:  opts.MaxConnsPerIP,
+		Role:           opts.Role,
 		TLSConfig:      opts.TLSConfig,
 		AllowedCIDRs:   append([]netip.Prefix(nil), opts.AllowedCIDRs...),
 	}
@@ -80,12 +88,9 @@ func (s *TCPServer) ListenAndServe(ctx context.Context) error {
 	return s.Serve(ctx, ln)
 }
 
-func (s *TCPServer) isPeerAllowed(remote net.Addr) bool {
-	if len(s.AllowedCIDRs) == 0 {
-		return true
-	}
+func parseRemoteIP(remote net.Addr) (netip.Addr, bool) {
 	if remote == nil {
-		return false
+		return netip.Addr{}, false
 	}
 	raw := strings.TrimSpace(remote.String())
 	if host, _, err := net.SplitHostPort(raw); err == nil {
@@ -95,9 +100,19 @@ func (s *TCPServer) isPeerAllowed(remote net.Addr) bool {
 	raw = strings.TrimSuffix(raw, "]")
 	addr, err := netip.ParseAddr(raw)
 	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func (s *TCPServer) isPeerAllowed(remote net.Addr) bool {
+	if len(s.AllowedCIDRs) == 0 {
+		return true
+	}
+	addr, ok := parseRemoteIP(remote)
+	if !ok {
 		return false
 	}
-	addr = addr.Unmap()
 	for _, pfx := range s.AllowedCIDRs {
 		if pfx.Contains(addr) {
 			return true
@@ -113,30 +128,41 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 	if s.TLSConfig != nil {
-		ln = tls.NewListener(ln, s.TLSConfig)
+		tlsCfg := s.TLSConfig.Clone()
+		if tlsCfg.MinVersion < tls.VersionTLS12 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		ln = tls.NewListener(ln, tlsCfg)
 	}
 
 	maxConns := s.MaxConnections
 	if maxConns <= 0 {
 		maxConns = defaultMaxConnections
 	}
+	maxConnsPerIP := s.MaxConnsPerIP
+	if maxConnsPerIP <= 0 {
+		maxConnsPerIP = defaultMaxConnsPerIP
+	}
 	sem := make(chan struct{}, maxConns)
 
 	var (
-		mu    sync.Mutex
-		conns = make(map[net.Conn]struct{})
-		wg    sync.WaitGroup
+		mu       sync.Mutex
+		conns    = make(map[net.Conn]struct{})
+		ipCounts = make(map[string]int)
+		wg       sync.WaitGroup
 	)
 
-	// Close listener and interrupt idle connections immediately on context cancellation.
+	// Close listener and interrupt active/idle connections immediately on context cancellation.
 	shutdownDone := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
 			_ = ln.Close()
+			now := time.Now()
 			mu.Lock()
 			for c := range conns {
-				_ = c.SetReadDeadline(time.Now())
+				_ = c.SetReadDeadline(now)
+				_ = c.SetWriteDeadline(now)
 			}
 			mu.Unlock()
 		case <-shutdownDone:
@@ -144,7 +170,12 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 	}()
 	defer close(shutdownDone)
 
-	logger.Info("livestatus tcp server listening", "addr", ln.Addr().String(), "tls", s.TLSConfig != nil, "max_connections", maxConns)
+	logger.Info("livestatus tcp server listening",
+		"addr", ln.Addr().String(),
+		"tls", s.TLSConfig != nil,
+		"max_connections", maxConns,
+		"max_conns_per_ip", maxConnsPerIP,
+	)
 
 	for {
 		conn, err := ln.Accept()
@@ -174,22 +205,46 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 
+		ipKey := ""
+		if addr, ok := parseRemoteIP(conn.RemoteAddr()); ok {
+			ipKey = addr.String()
+		}
 		mu.Lock()
+		if ipKey != "" && ipCounts[ipKey] >= maxConnsPerIP {
+			mu.Unlock()
+			<-sem
+			logger.Warn("livestatus per-IP connection limit reached; rejecting client",
+				"remote", conn.RemoteAddr().String(), "max_conns_per_ip", maxConnsPerIP)
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			_, _ = conn.Write(FormatError(http.StatusServiceUnavailable, "livestatus per-IP connection limit reached", true)) //nolint:errcheck // best-effort error response before closing rejected connection
+			_ = conn.Close()
+			continue
+		}
+		if ipKey != "" {
+			ipCounts[ipKey]++
+		}
 		conns[conn] = struct{}{}
 		mu.Unlock()
 
 		wg.Add(1)
-		go func(c net.Conn) {
+		go func(c net.Conn, key string) {
 			defer wg.Done()
 			defer func() {
 				<-sem
 				mu.Lock()
 				delete(conns, c)
+				if key != "" {
+					if ipCounts[key] <= 1 {
+						delete(ipCounts, key)
+					} else {
+						ipCounts[key]--
+					}
+				}
 				mu.Unlock()
 				_ = c.Close()
 			}()
 			s.handleConn(ctx, c, logger)
-		}(conn)
+		}(conn, ipKey)
 	}
 }
 
@@ -206,14 +261,19 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.
 	if maxQuerySize <= 0 {
 		maxQuerySize = defaultMaxQuerySize
 	}
+	role := strings.TrimSpace(s.Role)
+	if role == "" {
+		role = defaultTCPRole
+	}
 
-	lr := &io.LimitedReader{R: conn, N: int64(maxQuerySize) + 1}
-	reader := bufio.NewReaderSize(lr, 8192)
+	// Do not wrap conn in a shared io.LimitedReader under bufio.Reader: read-ahead
+	// across KeepAlive boundaries corrupts the byte budget. readQueryBlock enforces
+	// maxQuerySize independently per request using bounded line-by-line reads.
+	reader := bufio.NewReaderSize(conn, 8192)
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		lr.N = int64(maxQuerySize) + 1
 		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
 
 		rawQuery, hitEOF, err := readQueryBlock(reader, maxQuerySize)
@@ -237,7 +297,7 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.
 		}
 
 		reqCtx, cancel := context.WithTimeout(ctx, readTimeout)
-		res, execErr := Execute(reqCtx, s.Store, rawQuery)
+		res, execErr := ExecuteWithOptions(reqCtx, s.Store, rawQuery, ExecuteOptions{Role: role})
 		cancel()
 
 		var (

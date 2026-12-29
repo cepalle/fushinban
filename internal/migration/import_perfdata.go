@@ -17,7 +17,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
-func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun bool, now time.Time, seen *boundedLRU, report *LegacyDataImportReport) error {
+func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun bool, seen *boundedLRU, report *LegacyDataImportReport) error {
 	sc, closer, err := openStreamingScanner(path)
 	if err != nil {
 		return fmt.Errorf("open perfdata file %s: %w", path, err)
@@ -58,13 +58,14 @@ func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun 
 	}
 
 	lineNo := 0
+	kv := make(map[string]string)
 	for sc.Scan() {
 		lineNo++
 		line := strings.TrimSpace(textenc.DecodeBytes(sc.Bytes()))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		kv := make(map[string]string)
+		clear(kv)
 		for _, tok := range strings.Split(line, "\t") {
 			if sep := strings.Index(tok, "::"); sep > 0 {
 				kv[strings.ToUpper(strings.TrimSpace(tok[:sep]))] = strings.TrimSpace(tok[sep+2:])
@@ -74,7 +75,20 @@ func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun 
 		if host == "" {
 			continue
 		}
-		ts := parseUnixVal(kv["TIMET"], now).UTC()
+		tsPtr := parseUnixPtr(kv["TIMET"])
+		var ts time.Time
+		timeKey := ""
+		if tsPtr != nil {
+			ts = tsPtr.UTC()
+			timeKey = strconv.FormatInt(ts.Unix(), 10)
+		} else {
+			// Use deterministic epoch timestamp alongside a stable file/line hash so
+			// re-imports across different wall-clock times deduplicate identically
+			// in both memory and time-partitioned PostgreSQL idempotency indexes.
+			ts = time.Unix(0, 0).UTC()
+			timeKey = "missing-timet:" + stableLegacyID("perfline", filepath.Base(path), strconv.Itoa(lineNo), line)
+			report.addWarning(fmt.Sprintf("%s:%d: missing TIMET; using epoch timestamp and stable file/line hash for idempotency", filepath.Base(path), lineNo))
+		}
 		svc := kv["SERVICEDESC"]
 		rawPerf := kv["SERVICEPERFDATA"]
 		if rawPerf == "" {
@@ -90,7 +104,7 @@ func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun 
 		for _, m := range metrics {
 			seq := deterministicBrokSeq(
 				"perf",
-				strconv.FormatInt(ts.Unix(), 10),
+				timeKey,
 				host,
 				svc,
 				m.Label,

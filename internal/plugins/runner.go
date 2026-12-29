@@ -90,26 +90,28 @@ type BuiltinEnvFunc func(ctx context.Context, env PluginEnv, args []string) (exi
 
 // RunnerOptions configures a HybridRunner via a single struct.
 type RunnerOptions struct {
-	AllowExternal         bool
-	AllowedPluginDir      string
-	DefaultTimeout        time.Duration
-	NetPolicy             *netguard.Policy
-	Clock                 clock.Clock
-	AllowPowerShellBypass bool
-	ExtraEnv              []string
+	AllowExternal           bool
+	AllowUnconfinedExternal bool
+	AllowedPluginDir        string
+	DefaultTimeout          time.Duration
+	NetPolicy               *netguard.Policy
+	Clock                   clock.Clock
+	AllowPowerShellBypass   bool
+	ExtraEnv                []string
 }
 
 // HybridRunner executes built-in Go plugins natively and external binaries safely
 // via the unified process-tree-isolated executor (no shell invocation).
 type HybridRunner struct {
-	mu                    sync.RWMutex
-	builtins              map[string]BuiltinEnvFunc
-	env                   PluginEnv
-	allowedDir            string
-	allowExternal         bool
-	allowPowerShellBypass bool
-	extraEnv              []string
-	defaultTimeout        time.Duration
+	mu                      sync.RWMutex
+	builtins                map[string]BuiltinEnvFunc
+	env                     PluginEnv
+	allowedDir              string
+	allowExternal           bool
+	allowUnconfinedExternal bool
+	allowPowerShellBypass   bool
+	extraEnv                []string
+	defaultTimeout          time.Duration
 }
 
 // Option configures a HybridRunner.
@@ -119,6 +121,7 @@ type Option func(*HybridRunner)
 func WithRunnerOptions(opts RunnerOptions) Option {
 	return func(r *HybridRunner) {
 		r.allowExternal = opts.AllowExternal
+		r.allowUnconfinedExternal = opts.AllowUnconfinedExternal
 		if opts.AllowedPluginDir != "" {
 			r.allowedDir = opts.AllowedPluginDir
 			r.allowExternal = true
@@ -158,6 +161,14 @@ func WithAllowedPluginDir(dir string) Option {
 func WithAllowExternal(allow bool) Option {
 	return func(r *HybridRunner) {
 		r.allowExternal = allow
+	}
+}
+
+// WithAllowUnconfinedExternal explicitly permits running external OS binaries when
+// AllowedPluginDir is empty. By default external execution fails closed without AllowedPluginDir.
+func WithAllowUnconfinedExternal(allow bool) Option {
+	return func(r *HybridRunner) {
+		r.allowUnconfinedExternal = allow
 	}
 }
 
@@ -330,21 +341,40 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 	env := r.env
 	defaultTimeout := r.defaultTimeout
 	execCfg := externalExecConfig{
-		AllowExternal:         r.allowExternal,
-		AllowedDir:            r.allowedDir,
-		AllowPowerShellBypass: r.allowPowerShellBypass,
-		ExtraEnv:              append([]string(nil), r.extraEnv...),
+		AllowExternal:           r.allowExternal,
+		AllowUnconfinedExternal: r.allowUnconfinedExternal,
+		AllowedDir:              r.allowedDir,
+		AllowPowerShellBypass:   r.allowPowerShellBypass,
+		ExtraEnv:                append([]string(nil), r.extraEnv...),
 	}
 	cmdName := tokens[0]
 	args := tokens[1:]
 	lookup := strings.ToLower(cmdName)
+	var (
+		builtinFn      BuiltinEnvFunc
+		isBuiltin      bool
+		checkDirBypass bool
+	)
 	if strings.HasPrefix(lookup, "builtin://") {
 		lookup = strings.TrimPrefix(lookup, "builtin://")
+		builtinFn, isBuiltin = r.builtins[lookup]
+	} else if strings.ContainsAny(cmdName, `/\`) || filepath.IsAbs(cmdName) {
+		base := strings.ToLower(filepath.Base(cmdName))
+		if fn, ok := r.builtins[base]; ok {
+			builtinFn, isBuiltin = fn, true
+			checkDirBypass = execCfg.AllowExternal && execCfg.AllowedDir != ""
+		}
 	} else {
-		lookup = strings.ToLower(filepath.Base(cmdName))
+		builtinFn, isBuiltin = r.builtins[lookup]
 	}
-	builtinFn, isBuiltin := r.builtins[lookup]
 	r.mu.RUnlock()
+
+	if checkDirBypass {
+		if _, err := confineToDir(execCfg.AllowedDir, cmdName); err == nil {
+			// Explicit path inside AllowedDir overrides a built-in sharing the same basename.
+			builtinFn, isBuiltin = nil, false
+		}
+	}
 
 	clk := env.clockOrReal()
 	start := clk.Now()

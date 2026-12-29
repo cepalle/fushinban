@@ -3,7 +3,8 @@
 package rpc
 
 import (
-	"github.com/cepalle/shinken-go/internal/config"
+	"time"
+
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -33,13 +34,6 @@ type PeerEndpoint struct {
 
 func (p PeerEndpoint) BaseURL() string {
 	return FormatBaseURLWithScheme(p.Scheme, p.Address, p.Port)
-}
-
-// DaemonInfo extends domain.DaemonInfo with HA fencing epochs for RPC transport.
-type DaemonInfo struct {
-	domain.DaemonInfo
-	LeaderEpoch    int64 `json:"leader_epoch,omitempty"`
-	SchedulerEpoch int64 `json:"scheduler_epoch,omitempty"`
 }
 
 // PeerDirectory informs satellites of their active peers.
@@ -76,14 +70,15 @@ type PingResponse struct {
 
 // PushConfigRequest delivers a config slice (for Schedulers) and peer directory (for all satellites).
 type PushConfigRequest struct {
-	ConfigHash     string                   `json:"config_hash"`
-	Active         bool                     `json:"active"`
-	Drain          bool                     `json:"drain,omitempty"`
-	Modules        []string                 `json:"modules,omitempty"`
-	Slice          *domain.RealmConfigSlice `json:"slice,omitempty"`
-	Peers          PeerDirectory            `json:"peers"`
-	LeaderEpoch    int64                    `json:"leader_epoch,omitempty"`
-	SchedulerEpoch int64                    `json:"scheduler_epoch,omitempty"`
+	ConfigHash        string                   `json:"config_hash"`
+	Active            bool                     `json:"active"`
+	Drain             bool                     `json:"drain,omitempty"`
+	Modules           []string                 `json:"modules,omitempty"`
+	Slice             *domain.RealmConfigSlice `json:"slice,omitempty"`
+	Peers             PeerDirectory            `json:"peers"`
+	HeartbeatLeaseTTL time.Duration            `json:"heartbeat_lease_ttl,omitempty"`
+	LeaderEpoch       int64                    `json:"leader_epoch,omitempty"`
+	SchedulerEpoch    int64                    `json:"scheduler_epoch,omitempty"`
 }
 
 // LeaseChecksRequest requests up to Max due checks from a Scheduler.
@@ -198,7 +193,7 @@ type DeleteConfigFileRequest struct {
 type ValidationErrorResponse struct {
 	Error  string                   `json:"error"`
 	Code   string                   `json:"code,omitempty"`
-	Issues []config.ValidationIssue `json:"issues,omitempty"`
+	Issues []domain.ValidationIssue `json:"issues,omitempty"`
 }
 
 // SaveConfigFileResponse returns previous content (for revision tracking) and reload result.

@@ -122,6 +122,40 @@ describe('LoginPage OIDC SSO', () => {
     expect(localStorage.getItem('shinken_token')).toBeNull();
     expect(localStorage.getItem('shinken_user')).toBeNull();
   });
+
+  it('displays OIDC callback errors from URL query params and redirects back to deep link after login', async () => {
+    vi.spyOn(api, 'oidcConfig').mockResolvedValue({
+      enabled: true,
+      provider_name: 'Keycloak',
+      login_url: '/api/v1/auth/oidc/login',
+    });
+    vi.spyOn(api, 'login').mockResolvedValue({ user: adminUser });
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/login" element={<LoginPage onLogin={vi.fn()} />} />
+        <Route path="/hosts/:name" element={<div>Deep-linked host view</div>} />
+      </Routes>,
+      [
+        {
+          pathname: '/login',
+          search: '?error=access_denied&error_description=User+cancelled',
+          state: { from: '/hosts/web-01?tab=metrics' },
+        } as unknown as string,
+      ],
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'SSO sign-in failed (access_denied): User cancelled',
+    );
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'admin' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Deep-linked host view')).toBeInTheDocument();
+    });
+  });
 });
 
 describe('PacksPage (Monitoring Packs)', () => {
@@ -303,6 +337,44 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
     expect(screen.getByRole('button', { name: 'Execute Command' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: /Run Rollup & Prune Now/i })).not.toBeInTheDocument();
   });
+
+  it('shows an error alert instead of empty state when contact downtimes fail to load', async () => {
+    vi.spyOn(api, 'listContactDowntimes').mockRejectedValue(new Error('broker offline'));
+    vi.spyOn(api, 'getConfigContacts').mockResolvedValue([]);
+    vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
+
+    renderWithProviders(<OperationsPage user={adminUser} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('broker offline');
+    });
+    expect(screen.queryByText('No contact downtimes scheduled.')).not.toBeInTheDocument();
+  });
+
+  it('validates TTL override inputs and blocks prune submit on zero, negative, or non-numeric values', async () => {
+    vi.spyOn(api, 'listContactDowntimes').mockResolvedValue([]);
+    vi.spyOn(api, 'getConfigContacts').mockResolvedValue([]);
+    vi.spyOn(api, 'maintenanceStats').mockResolvedValue(initialStats);
+    const pruneSpy = vi.spyOn(api, 'runMaintenancePrune').mockResolvedValue(initialStats);
+
+    renderWithProviders(<OperationsPage user={adminUser} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('perfdata_points')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'TTL Overrides' }));
+    fireEvent.change(screen.getByLabelText('Perfdata Days'), { target: { value: '0' } });
+    fireEvent.change(screen.getByLabelText('Audit Log Days'), { target: { value: '-5' } });
+    fireEvent.click(screen.getByRole('button', { name: /Run Rollup & Prune Now/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/positive whole numbers/i);
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('Perfdata Days');
+    expect(screen.getByRole('alert')).toHaveTextContent('Audit Log Days');
+    expect(pruneSpy).not.toHaveBeenCalled();
+  });
 });
 
 describe('ConfigPage v3 (File Editor, Revisions, Notification Ways & Triggers)', () => {
@@ -437,6 +509,38 @@ describe('ConfigPage v3 (File Editor, Revisions, Notification Ways & Triggers)',
     fireEvent.click(screen.getByRole('tab', { name: /Triggers/i }));
     expect(screen.getByText('high-latency-annotate')).toBeInTheDocument();
     expect(screen.getByText('metric("http_ms") > 150')).toBeInTheDocument();
+  });
+
+  it('shows Reload Latest Version button on HTTP 409 code="conflict"', async () => {
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({
+      files: [{ path: 'hosts.cfg', sha256: 'sha-1', size: 10, updated_at: '2026-12-28T12:00:00Z' }],
+    });
+    vi.spyOn(api, 'getConfigFile').mockResolvedValue({
+      path: 'hosts.cfg',
+      content: '# v1',
+      sha256: 'sha-1',
+      size: 4,
+      updated_at: '2026-12-28T12:00:00Z',
+    });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
+    vi.spyOn(api, 'saveConfigFile').mockRejectedValueOnce(
+      new ApiError(409, 'file changed remotely', undefined, {
+        status: 409,
+        detail: 'file changed remotely',
+        code: 'conflict',
+      }),
+    );
+
+    const { ConfigFileEditor } = await import('../components/ConfigFileEditor');
+    renderWithProviders(<ConfigFileEditor user={adminUser} />);
+    await waitFor(() => {
+      expect(screen.getByLabelText('Config file content')).toHaveValue('# v1');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Save & Hot Reload' }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Reload Latest Version' })).toBeInTheDocument();
+    });
   });
 });
 

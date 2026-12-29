@@ -11,21 +11,41 @@ const I18N = {
     nav_skills: 'AI Skills',
     nav_github: 'GitHub',
     hero_eyebrow: 'Open-Source Distributed Monitoring · AGPL-3.0-or-later',
+    badge_compat: 'Nagios 3/4 & Shinken 2.x Compatible',
     hero_title_1: 'Distributed monitoring, engineered for ',
     hero_title_2: 'speed, HA & security',
     hero_sub:
-      'Shinken-Go brings Shinken’s proven 6-daemon monitoring architecture to a single static Go 1.26 binary, a modern React 19 NOC Console, and high-scale PostgreSQL 16 storage — with seamless Nagios & Shinken 2.x compatibility.',
+      'Shinken-Go brings Shinken’s proven 6-daemon monitoring architecture to a single static Go binary, a modern NOC Web Console, and high-scale persistent storage — with full Nagios 3/4 & Shinken 2.x drop-in compatibility and automatic migration.',
     cta_start: 'Get Started',
+    cta_releases: 'GitHub Releases',
     cta_docs: 'Read Docs',
     cta_skills: 'Download AI Skills',
     stat_daemons: 'HA Daemons',
     stat_packs: 'Built-In Packs',
     stat_skills: 'AI Agent Skills',
-    stat_ci: 'CI Gates Green',
+    stat_extcmd: 'nagios.cmd Orders',
     stat_stars: 'GitHub Stars',
     stat_forks: 'GitHub Forks',
     adv_title: 'Key Advantages of Shinken-Go',
     adv_sub: 'Built on Shinken’s proven distributed model with modern performance, reliability, and operational clarity.',
+    card_compat_title: 'Nagios 3/4 & Shinken 2.x Drop-In',
+    card_compat_desc:
+      'Loads existing Nagios 3/4 and Shinken 2.x `.cfg` topologies directly, supports 57 `nagios.cmd` commands, Livestatus LQL & range thresholds, converts configs via CLI/REST/WebUI, and imports historical data.',
+    compat_title: 'Nagios 3/4 & Shinken 2.x Drop-In Compatibility',
+    compat_sub:
+      'Keep your existing checks, templates, timeperiods, macros, external command scripts, and historical data while upgrading to Go.',
+    compat_cfg_t: 'Config & Inheritance',
+    compat_cfg_p:
+      '`nagios.cfg`, `shinken.cfg`, multiple `resource_file`, recursive `cfg_dir`, `\\` continuations, nested `*_members` with cycle detection, `web-*`/`!staging-*` globs, and `duplicate_foreach`.',
+    compat_tp_t: 'Timeperiods & Macros',
+    compat_tp_p:
+      'Full date exceptions (ranges, wrap-around, negative month-days, `day -1`, nth weekdays, `/ N` skips, DST-safe), standard macros, and live on-demand macros (`$HOSTSTATE:other$`, `$SERVICESTATE:h:s$`).',
+    compat_cmd_t: 'Engine, Plugins & Protocols',
+    compat_cmd_p:
+      '`check_freshness`, stalking, flap options, sticky acks (`1` vs `2`), Nagios threshold ranges (`10:`, `~:10`, `@10:20`), `U` perfdata, 57 `nagios.cmd` commands, Livestatus LQL, NRPE v2 & NSCA v3.',
+    compat_matrix_cta: 'View Full Compatibility Matrix →',
+    releases_cta: 'Pre-Compiled Binaries (GitHub Releases) ↗',
+    tab_releases: 'Pre-Compiled Releases',
     arch_title: '6-Daemon High-Availability Architecture',
     arch_sub: 'Run all 6 real daemons in all-in-one mode or scale horizontally as an epoch-fenced 12-container / Kubernetes HA cluster.',
     qs_title: 'Quickstart in Minutes',
@@ -41,7 +61,7 @@ const I18N = {
       'Ready-to-use skills, reference docs, operational rules, and zero-loss migration scripts — packaged cleanly as .zip, .tar.gz, and raw Markdown files.',
     docs_page_title: 'Documentation',
     docs_page_sub:
-      'Deployment guides, 6-daemon HA fencing internals, PostgreSQL 16 scaling, migration workflows, security hardening, and full API/CLI reference.',
+      'Nagios 3/4 & Shinken 2.x compatibility matrix, deployment guides, pre-compiled GitHub Releases, 6-daemon HA fencing internals, storage scaling, migration workflows, security hardening, and full API/CLI reference.',
     docs_search_placeholder: 'Search docs (e.g. mTLS, Helm, keyset)…',
     bundle_title: 'Complete Plugin Bundle',
     bundle_sub: 'Contains plugin.json, rules/AGENTS.md, all 5 skills, directive references, and Bash/PowerShell migration scripts.',
@@ -62,6 +82,10 @@ const I18N = {
     toc_sections: 'Sections',
     pan_hint: 'Swipe horizontally to explore the diagram →',
     back_to_top: 'Back to top',
+    bundle_skills_unit: 'skills',
+    bundle_files_unit: 'files',
+    rules_desc: 'Always-on operational invariants for Shinken-Go AI agents.',
+    script_desc_suffix: 'Zero-loss backup, config parity & database import automation.',
   },
   fr: {
     nav_home: 'Présentation',
@@ -69,21 +93,41 @@ const I18N = {
     nav_skills: 'Skills IA',
     nav_github: 'GitHub',
     hero_eyebrow: 'Supervision distribuée open source · AGPL-3.0-or-later',
+    badge_compat: 'Compatible Nagios 3/4 & Shinken 2.x',
     hero_title_1: 'La supervision distribuée pensée pour la ',
     hero_title_2: 'vitesse, la HA et la sécurité',
     hero_sub:
-      'Shinken-Go transpose l’architecture éprouvée à 6 daemons de Shinken dans un binaire Go 1.26 unique, une console NOC React 19 moderne et PostgreSQL 16 haute échelle — avec compatibilité native Nagios et Shinken 2.x.',
+      'Shinken-Go transpose l’architecture éprouvée à 6 daemons de Shinken dans un binaire Go unique, une console NOC moderne et un stockage haute échelle — avec compatibilité native Nagios 3/4 & Shinken 2.x et migration automatique.',
     cta_start: 'Démarrer',
+    cta_releases: 'Releases GitHub',
     cta_docs: 'Lire la doc',
     cta_skills: 'Télécharger les Skills',
     stat_daemons: 'Daemons HA',
     stat_packs: 'Packs intégrés',
     stat_skills: 'Skills IA',
-    stat_ci: 'Jobs CI verts',
+    stat_extcmd: 'Ordres nagios.cmd',
     stat_stars: 'Étoiles GitHub',
     stat_forks: 'Forks GitHub',
     adv_title: 'Les avantages clés de Shinken-Go',
     adv_sub: 'Appuyé sur le modèle distribué de Shinken, enrichi pour la performance, la résilience et l’exploitation moderne.',
+    card_compat_title: 'Drop-in Nagios 3/4 & Shinken 2.x',
+    card_compat_desc:
+      'Charge directement vos configurations Nagios 3/4 et Shinken 2.x (`.cfg`), gère 57 commandes `nagios.cmd`, Livestatus LQL et les plages de seuils, convertit via CLI/REST/WebUI et importe l’historique.',
+    compat_title: 'Compatibilité drop-in Nagios 3/4 & Shinken 2.x',
+    compat_sub:
+      'Conservez vos sondes, modèles, périodes temporelles, macros, commandes externes et historiques tout en passant à Go.',
+    compat_cfg_t: 'Config & héritage',
+    compat_cfg_p:
+      '`nagios.cfg`, `shinken.cfg`, plusieurs `resource_file`, `cfg_dir` récursif, continuations `\\`, `*_members` imbriqués avec détection de cycles, globs `web-*`/`!staging-*` et `duplicate_foreach`.',
+    compat_tp_t: 'Timeperiods & macros',
+    compat_tp_p:
+      'Exceptions de dates complètes (plages, passage d’année, jours négatifs, `day -1`, nième jour, `/ N`, sûr DST), macros standard et macros à la demande (`$HOSTSTATE:other$`, `$SERVICESTATE:h:s$`).',
+    compat_cmd_t: 'Moteur, plugins & protocoles',
+    compat_cmd_p:
+      '`check_freshness`, stalking, options de flap, acks collants (`1` vs `2`), plages de seuils Nagios (`10:`, `~:10`, `@10:20`), perfdata `U`, 57 commandes `nagios.cmd`, Livestatus LQL, NRPE v2 & NSCA v3.',
+    compat_matrix_cta: 'Voir la matrice de compatibilité →',
+    releases_cta: 'Binaires précompilés (GitHub Releases) ↗',
+    tab_releases: 'Binaires précompilés',
     arch_title: 'Architecture Haute Disponibilité à 6 Daemons',
     arch_sub: 'Exécutez les 6 daemons en mode all-in-one ou déployez un cluster HA 12 conteneurs / Kubernetes avec fencing par époque.',
     qs_title: 'Démarrage rapide en quelques minutes',
@@ -99,7 +143,7 @@ const I18N = {
       'Skills prêts à l’emploi, références, règles opérationnelles et scripts de migration sans perte — empaquetés en .zip, .tar.gz et Markdown brut.',
     docs_page_title: 'Documentation',
     docs_page_sub:
-      'Guides de déploiement, internals HA 6 daemons, scalabilité PostgreSQL 16, migration, sécurité et référence API/CLI complète.',
+      'Matrice de compatibilité Nagios 3/4 & Shinken 2.x, guides de déploiement, releases GitHub précompilées, internals HA 6 daemons, scalabilité du stockage, migration, sécurité et référence API/CLI complète.',
     docs_search_placeholder: 'Rechercher (ex. mTLS, Helm, keyset)…',
     bundle_title: 'Archive complète du plugin',
     bundle_sub: 'Contient plugin.json, rules/AGENTS.md, les 5 skills, les références et les scripts Bash/PowerShell.',
@@ -120,6 +164,10 @@ const I18N = {
     toc_sections: 'Sommaire',
     pan_hint: 'Glissez horizontalement pour parcourir le schéma →',
     back_to_top: 'Haut de page',
+    bundle_skills_unit: 'skills',
+    bundle_files_unit: 'fichiers',
+    rules_desc: 'Invariants opérationnels permanents pour les agents IA Shinken-Go.',
+    script_desc_suffix: 'Sauvegarde sans perte, parité de configuration et automatisation d’import en base.',
   },
 };
 
@@ -162,13 +210,32 @@ function applyTheme(theme) {
   }
 }
 
+function setTextWithInlineCode(el, text) {
+  if (!text.includes('`')) {
+    el.textContent = text;
+    return;
+  }
+  const parts = text.split(/`([^`]+)`/);
+  el.textContent = '';
+  parts.forEach((part, idx) => {
+    if (!part) return;
+    if (idx % 2 === 1) {
+      const code = document.createElement('code');
+      code.textContent = part;
+      el.appendChild(code);
+    } else {
+      el.appendChild(document.createTextNode(part));
+    }
+  });
+}
+
 function applyLang(lang) {
   const normalized = lang === 'fr' ? 'fr' : 'en';
   document.documentElement.lang = normalized;
   for (const el of document.querySelectorAll('[data-i18n]')) {
     const k = el.getAttribute('data-i18n');
     if (k && I18N[normalized][k]) {
-      el.textContent = I18N[normalized][k];
+      setTextWithInlineCode(el, I18N[normalized][k]);
     }
   }
   for (const el of document.querySelectorAll('[data-i18n-placeholder]')) {
@@ -634,7 +701,7 @@ function renderSkillsHub(manifest) {
     bundleTgzLink.textContent = `${t('download_tgz')} (${formatBytes(manifest.plugin.tarGz.size)})`;
   }
   if (bundleStats && manifest.plugin) {
-    bundleStats.textContent = `${manifest.skills.length} skills · ${manifest.plugin.fileCount} files`;
+    bundleStats.textContent = `${manifest.skills.length} ${t('bundle_skills_unit')} · ${manifest.plugin.fileCount} ${t('bundle_files_unit')}`;
   }
   if (bundleChecksum && manifest.plugin?.zip) {
     bundleChecksum.innerHTML =
@@ -695,7 +762,7 @@ function renderSkillsHub(manifest) {
       ruleCard.innerHTML = `
         <div class="card-icon cyan">RULE</div>
         <h3>rules/AGENTS.md</h3>
-        <p>${escapeHtml(formatBytes(manifest.rules.size))} · Always-on operational invariants for Shinken-Go AI agents.</p>
+        <p>${escapeHtml(formatBytes(manifest.rules.size))} · ${escapeHtml(t('rules_desc'))}</p>
         <div class="skill-actions" style="margin-top:14px">
           <a class="btn btn-secondary btn-sm" href="${safeHref(manifest.rules.url)}" download="AGENTS.md">Download AGENTS.md</a>
           <button type="button" class="btn btn-ghost btn-sm" id="preview-rules-btn">${escapeHtml(t('preview_btn'))}</button>
@@ -713,7 +780,7 @@ function renderSkillsHub(manifest) {
       scCard.innerHTML = `
         <div class="card-icon">${sc.name.endsWith('.ps1') ? 'PS1' : 'SH'}</div>
         <h3 class="mono">${escapeHtml(sc.name)}</h3>
-        <p>${escapeHtml(sc.platform)} · ${escapeHtml(formatBytes(sc.size))} · Zero-loss backup, config parity &amp; PostgreSQL import automation.</p>
+        <p>${escapeHtml(sc.platform)} · ${escapeHtml(formatBytes(sc.size))} · ${escapeHtml(t('script_desc_suffix'))}</p>
         <div class="skill-actions" style="margin-top:14px">
           <a class="btn btn-secondary btn-sm" href="${safeHref(sc.rawUrl)}" download="${escapeHtml(sc.name)}">Download ${escapeHtml(sc.name)}</a>
         </div>

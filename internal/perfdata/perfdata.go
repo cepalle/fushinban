@@ -3,6 +3,7 @@
 package perfdata
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -11,6 +12,8 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
+
+var errUndetermined = errors.New("undetermined perfdata value")
 
 // SplitOutput splits Nagios/Shinken plugin stdout into single-line output,
 // long multiline output, raw perfdata string, and parsed metrics.
@@ -116,6 +119,12 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 
 	i := 0
 	n := len(raw)
+	var firstErr error
+	recordErr := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
 
 	for i < n {
 		for i < n && (raw[i] == ' ' || raw[i] == '\t') {
@@ -147,7 +156,8 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 				i++
 			}
 			if !closed {
-				return out, fmt.Errorf("unterminated quote in perfdata label at offset %d", start)
+				recordErr(fmt.Errorf("unterminated quote in perfdata label at offset %d", start))
+				break
 			}
 			inner := raw[start : i-1]
 			if !hasEscaped {
@@ -172,7 +182,11 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 		}
 
 		if i >= n || raw[i] != '=' {
-			return out, fmt.Errorf("expected '=' after label %q", label)
+			recordErr(fmt.Errorf("expected '=' after label %q", label))
+			for i < n && raw[i] != ' ' && raw[i] != '\t' {
+				i++
+			}
+			continue
 		}
 		i++ // skip '='
 
@@ -183,11 +197,14 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 		body := raw[startVal:i]
 		metric, err := parseMetricBody(label, body, allocFloat)
 		if err != nil {
-			return out, err
+			if !errors.Is(err, errUndetermined) {
+				recordErr(err)
+			}
+			continue
 		}
 		out = append(out, metric)
 	}
-	return out, nil
+	return out, firstErr
 }
 
 func parseMetricBody(label, body string, allocFloat func(float64) *float64) (domain.PerfMetric, error) {
@@ -195,6 +212,9 @@ func parseMetricBody(label, body string, allocFloat func(float64) *float64) (dom
 	p0, rem, has1 := strings.Cut(body, ";")
 	valStr, uom := splitValueAndUOM(p0)
 	if valStr == "" {
+		if uom == "U" {
+			return domain.PerfMetric{}, errUndetermined
+		}
 		return domain.PerfMetric{}, fmt.Errorf("empty value for metric %q", label)
 	}
 	val, err := parseLocaleFloat(valStr)
@@ -318,4 +338,22 @@ func parseThresholdValue(raw string) (float64, bool) {
 		return v, true
 	}
 	return 0, false
+}
+
+// CheckRange evaluates value against a Nagios Plugin Development Guidelines
+// threshold range specification:
+//   - "10"     -> alert if value < 0 or value > 10
+//   - "10:"    -> alert if value < 10
+//   - "~:10"   -> alert if value > 10
+//   - "10:20"  -> alert if value < 10 or value > 20
+//   - "@10:20" -> alert if value >= 10 and value <= 20
+func CheckRange(spec string, value float64) (alert bool, err error) {
+	if math.IsNaN(value) {
+		return false, fmt.Errorf("non-finite value %v", value)
+	}
+	r, err := parseRange(spec, true)
+	if err != nil {
+		return false, err
+	}
+	return r.Alerts(value), nil
 }

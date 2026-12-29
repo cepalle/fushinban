@@ -3,7 +3,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,7 +16,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/reactionner"
 	"github.com/cepalle/shinken-go/internal/daemon/receiver"
 	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
-	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -29,6 +27,8 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
 	name := fs.String("name", envStr("SHINKEN_NAME", "arbiter-1"), "daemon name")
 	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/cluster"), "config directory")
+	satellitesFile := fs.String("satellites-file", envStr("SHINKEN_SATELLITES_FILE", ""), "optional external satellites.cfg path loaded alongside --config-dir")
+	excludeCanonical := fs.String("exclude-canonical-files", envStr("SHINKEN_EXCLUDE_CANONICAL_FILES", ""), "comma-separated filenames or relative paths excluded from canonical config sync and CRUD")
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7770"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "arbiter"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7770), "advertised port")
@@ -73,23 +73,25 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	}
 
 	arb, err := arbiter.New(arbiter.Options{
-		Name:               *name,
-		ConfigDir:          *cfgDir,
-		Address:            *advAddr,
-		Port:               *advPort,
-		Spare:              *spare,
-		PeerArbiterURL:     *peerArb,
-		ReadOnlyConfig:     *readOnlyCfg,
-		Store:              arbStore,
-		Token:              rpcSec.Token,
-		TLS:                *rpcSec.TLS,
-		AuthOptions:        authOpts,
-		Version:            version,
-		HeartbeatInterval:  *hb,
-		MaxMissed:          *maxMissed,
-		LeaseTTL:           *leaseTTL,
-		FailoverDrainDelay: *failoverDrainDelay,
-		Logger:             logger,
+		Name:                  *name,
+		ConfigDir:             *cfgDir,
+		SatellitesFile:        *satellitesFile,
+		ExcludeCanonicalFiles: splitCSV(*excludeCanonical),
+		Address:               *advAddr,
+		Port:                  *advPort,
+		Spare:                 *spare,
+		PeerArbiterURL:        *peerArb,
+		ReadOnlyConfig:        *readOnlyCfg,
+		Store:                 arbStore,
+		Token:                 rpcSec.Token,
+		TLS:                   *rpcSec.TLS,
+		AuthOptions:           authOpts,
+		Version:               version,
+		HeartbeatInterval:     *hb,
+		MaxMissed:             *maxMissed,
+		LeaseTTL:              *leaseTTL,
+		FailoverDrainDelay:    *failoverDrainDelay,
+		Logger:                logger,
 	})
 	if err != nil {
 		return err
@@ -190,6 +192,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
+	warnIfUnconfinedExternalPlugins(*allowExt, *pluginDir, logger, "poller")
 
 	rOpts := []plugins.Option{plugins.WithAllowExternal(*allowExt)}
 	if *pluginDir != "" {
@@ -238,6 +241,7 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	rpcSec := addRPCSecurityFlags(fs)
 	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external notification/remediation binaries")
 	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
+	notifierCfg := addNotifierFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
@@ -255,10 +259,18 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	if err != nil {
 		return err
 	}
+	notifierPolicy, notifierConfigured, err := notifierCfg.buildPolicy()
+	if err != nil {
+		return err
+	}
+	warnIfUnconfinedExternalPlugins(*allowExt, *pluginDir, logger, "reactionner")
 
 	nOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(*allowExt)}
 	if *pluginDir != "" {
 		nOpts = append(nOpts, plugins.WithNotifierAllowedPluginDir(*pluginDir))
+	}
+	if notifierConfigured {
+		nOpts = append(nOpts, plugins.WithNotifierNetPolicy(notifierPolicy))
 	}
 	notifier := plugins.NewMultiNotifier(logger, nOpts...)
 	defer notifier.Close()
@@ -313,26 +325,27 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	nscaTLS, err := nscaCfg.prepareTLS()
+	nscaAllowedCIDRs, nscaTLS, err := nscaCfg.prepareWithLogger(logger)
 	if err != nil {
 		return err
 	}
 
 	recv, err := receiver.New(receiver.Options{
-		Name:           *name,
-		Realm:          *realm,
-		Address:        *advAddr,
-		Port:           *advPort,
-		NSCAAddr:       nscaCfg.Addr,
-		NSCAPassword:   nscaCfg.Password,
-		NSCAEncryption: resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password),
-		NSCATLSConfig:  nscaTLS,
-		CommandFile:    *cmdFile,
-		Token:          rpcSec.Token,
-		TLS:            *rpcSec.TLS,
-		AuthOptions:    authOpts,
-		Version:        version,
-		Logger:         logger,
+		Name:             *name,
+		Realm:            *realm,
+		Address:          *advAddr,
+		Port:             *advPort,
+		NSCAAddr:         nscaCfg.Addr,
+		NSCAPassword:     nscaCfg.Password,
+		NSCAEncryption:   resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password),
+		NSCAAllowedCIDRs: nscaAllowedCIDRs,
+		NSCATLSConfig:    nscaTLS,
+		CommandFile:      *cmdFile,
+		Token:            rpcSec.Token,
+		TLS:              *rpcSec.TLS,
+		AuthOptions:      authOpts,
+		Version:          version,
+		Logger:           logger,
 	})
 	if err != nil {
 		return err
@@ -433,6 +446,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 
 	apiSrv := apiCfg.buildServer(brk, st, trustedProxies, packReg, logger)
+	defer apiSrv.Close()
 	if err := apiCfg.seedAdmin(ctx, apiSrv, st, logger); err != nil {
 		return err
 	}
@@ -460,24 +474,11 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	cleanupListeners = append(cleanupListeners, apiLn)
 
 	var auxListeners []managedAuxListener
-	if strings.TrimSpace(lsCfg.Addr) != "" {
-		lsLn, err := listenTCP(ctx, lsCfg.Addr)
-		if err != nil {
-			return fmt.Errorf("listen livestatus %s: %w", lsCfg.Addr, err)
-		}
+	if lsLn, lsAux, err := setupLivestatusAuxListener(ctx, lsCfg, lsAllowedCIDRs, lsTLS, st, logger); err != nil {
+		return err
+	} else if lsAux != nil {
 		cleanupListeners = append(cleanupListeners, lsLn)
-		lsSrv := livestatus.NewTCPServer(livestatus.TCPServerOptions{
-			ListenAddr:   lsCfg.Addr,
-			Store:        st,
-			Logger:       logger,
-			TLSConfig:    lsTLS,
-			AllowedCIDRs: lsAllowedCIDRs,
-		})
-		auxListeners = append(auxListeners, managedAuxListener{
-			run: func(auxCtx context.Context) error {
-				return lsSrv.Serve(auxCtx, lsLn)
-			},
-		})
+		auxListeners = append(auxListeners, *lsAux)
 	}
 
 	rpcSrv := newHTTPServer(*listen, brk.Handler(), serverTLS, false)

@@ -13,3 +13,12 @@ var (
 	ErrForbidden     = errors.New("forbidden")
 	ErrInvalidConfig = errors.New("invalid configuration")
 )
+
+// ValidationIssue describes a configuration parsing, resolution, or validation diagnostic.
+type ValidationIssue struct {
+	Severity string `json:"severity"` // "error" | "warning"
+	Object   string `json:"object"`
+	File     string `json:"file,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Message  string `json:"message"`
+}

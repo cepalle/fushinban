@@ -72,25 +72,39 @@ func envStrAllowEmpty(key, fallback string) string {
 
 func envInt(key string, fallback int) int {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
+		n, err := strconv.Atoi(v)
+		if err == nil {
 			return n
 		}
+		slog.Warn("invalid integer environment variable; using default", "key", key, "value", v, "default", fallback, "err", err)
 	}
 	return fallback
 }
 
 func envBool(key string, fallback bool) bool {
-	if v := strings.ToLower(strings.TrimSpace(os.Getenv(key))); v != "" {
-		return v == "1" || v == "true" || v == "yes"
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		switch strings.ToLower(v) {
+		case "yes", "on":
+			return true
+		case "no", "off":
+			return false
+		}
+		b, err := strconv.ParseBool(v)
+		if err == nil {
+			return b
+		}
+		slog.Warn("invalid boolean environment variable; using default", "key", key, "value", v, "default", fallback, "err", err)
 	}
 	return fallback
 }
 
 func envDuration(key string, fallback time.Duration) time.Duration {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		d, err := time.ParseDuration(v)
+		if err == nil {
 			return d
 		}
+		slog.Warn("invalid duration environment variable; using default", "key", key, "value", v, "default", fallback, "err", err)
 	}
 	return fallback
 }
@@ -270,6 +284,7 @@ type apiFlags struct {
 	MetricsToken          string
 	ProtectMetrics        bool
 	JWTSecret             string
+	JWTPreviousSecret     string
 	AdminUser             string
 	AdminPassword         string
 	MaxSSEPerUser         int
@@ -307,6 +322,7 @@ func addAPIFlags(fs *flag.FlagSet) *apiFlags {
 	fs.StringVar(&cfg.MetricsToken, "metrics-token", envStr("SHINKEN_METRICS_TOKEN", ""), "bearer/X-Metrics-Token secret required for GET /metrics")
 	fs.BoolVar(&cfg.ProtectMetrics, "protect-metrics", envBool("SHINKEN_PROTECT_METRICS", false), "require authentication for GET /metrics")
 	fs.StringVar(&cfg.JWTSecret, "jwt-secret", envStr("SHINKEN_JWT_SECRET", ""), "JWT signing secret (>=32 bytes required unless --dev-mode)")
+	fs.StringVar(&cfg.JWTPreviousSecret, "jwt-previous-secret", envStr("SHINKEN_JWT_PREVIOUS_SECRET", ""), "optional previous JWT signing secret accepted during key rotation")
 	fs.StringVar(&cfg.AdminUser, "admin-user", envStr("SHINKEN_ADMIN_USER", "admin"), "initial admin username")
 	fs.StringVar(&cfg.AdminPassword, "admin-password", envStr("SHINKEN_ADMIN_PASSWORD", defaultAdminPassword), "initial admin password")
 	fs.IntVar(&cfg.MaxSSEPerUser, "max-sse-per-user", envInt("SHINKEN_MAX_SSE_PER_USER", 0), "maximum concurrent SSE streams per authenticated user (0=default)")
@@ -351,13 +367,24 @@ func (c *apiFlags) oidcConfig() *api.OIDCConfig {
 		DisplayName:          c.OIDCDisplayName,
 		AllowInsecureHTTP:    c.OIDCAllowInsecureHTTP,
 		AllowInsecureCookies: c.effectiveAllowInsecureCookies(),
-		AllowedCIDRs:         append([]netip.Prefix(nil), allowedCIDRs...),
+		// Preserve OIDC env pass-through flags (also read by api.OIDCConfigFromEnv).
+		AllowFormPost: envBool("SHINKEN_OIDC_ALLOW_FORM_POST", false),
+		AllowHS256:    envBool("SHINKEN_OIDC_ALLOW_HS256", false),
+		AllowedCIDRs:  append([]netip.Prefix(nil), allowedCIDRs...),
 	}
 }
+
+const maxAdminPasswordBytes = 72
 
 func (c *apiFlags) validateAndPrepare(logger *slog.Logger) ([]netip.Prefix, *tls.Config, *packs.Registry, error) {
 	if err := api.ValidateSecret(c.JWTSecret, c.DevMode); err != nil {
 		return nil, nil, nil, fmt.Errorf("invalid JWT secret: %w (set --jwt-secret / SHINKEN_JWT_SECRET >=32 bytes or pass --dev-mode for local development)", err)
+	}
+	if len(c.AdminPassword) > maxAdminPasswordBytes {
+		return nil, nil, nil, fmt.Errorf("invalid --admin-password / SHINKEN_ADMIN_PASSWORD: password exceeds bcrypt maximum of %d bytes", maxAdminPasswordBytes)
+	}
+	if !c.DevMode && (c.AdminPassword == defaultAdminPassword || len(c.AdminPassword) < 8) {
+		return nil, nil, nil, fmt.Errorf("invalid --admin-password / SHINKEN_ADMIN_PASSWORD: default password %q and passwords shorter than 8 bytes are rejected unless --dev-mode is enabled", defaultAdminPassword)
 	}
 	if c.MaxSSEPerUser < 0 {
 		return nil, nil, nil, fmt.Errorf("invalid --max-sse-per-user %d: must be >= 0", c.MaxSSEPerUser)
@@ -425,6 +452,7 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 		Store:                st,
 		Packs:                packReg,
 		JWTSecret:            c.JWTSecret,
+		PreviousJWTSecret:    c.JWTPreviousSecret,
 		CORSOrigins:          splitCSV(c.CORSOrigins),
 		TrustedProxies:       trustedProxies,
 		DiscoveryPolicy:      discoveryPolicy,
@@ -545,11 +573,14 @@ func (c *livestatusFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs [
 }
 
 type nscaFlags struct {
-	Addr       string
-	Password   string
-	Encryption int
-	TLSCert    string
-	TLSKey     string
+	Addr              string
+	Password          string
+	Encryption        int
+	AllowedCIDRs      string
+	TLSCert           string
+	TLSKey            string
+	TLSCA             string
+	AllowInsecureNSCA bool
 }
 
 func addNSCAFlags(fs *flag.FlagSet) *nscaFlags {
@@ -557,13 +588,77 @@ func addNSCAFlags(fs *flag.FlagSet) *nscaFlags {
 	fs.StringVar(&cfg.Addr, "nsca-addr", envStrAllowEmpty("SHINKEN_NSCA_ADDR", ":5667"), "NSCA v3 TCP listen address (empty disables)")
 	fs.StringVar(&cfg.Password, "nsca-password", envStr("SHINKEN_NSCA_PASSWORD", ""), "NSCA v3 shared password")
 	fs.IntVar(&cfg.Encryption, "nsca-encryption", envInt("SHINKEN_NSCA_ENCRYPTION", -1), "NSCA v3 encryption mode (0=none, 1=XOR; default 1 when password set else 0)")
+	fs.StringVar(&cfg.AllowedCIDRs, "nsca-allowed-cidrs", envStr("SHINKEN_NSCA_ALLOWED_CIDRS", ""), "comma-separated CIDR prefixes/IPs allowed to connect to NSCA v3")
 	fs.StringVar(&cfg.TLSCert, "nsca-tls-cert", envStr("SHINKEN_NSCA_TLS_CERT", ""), "path to NSCA v3 TLS certificate PEM")
 	fs.StringVar(&cfg.TLSKey, "nsca-tls-key", envStr("SHINKEN_NSCA_TLS_KEY", ""), "path to NSCA v3 TLS private key PEM")
+	fs.StringVar(&cfg.TLSCA, "nsca-tls-ca", envStr("SHINKEN_NSCA_TLS_CA", ""), "path to NSCA v3 client CA PEM (enables mTLS when set)")
+	fs.BoolVar(&cfg.AllowInsecureNSCA, "allow-insecure-nsca", envBool("SHINKEN_ALLOW_INSECURE_NSCA", false), "allow unauthenticated NSCA v3 without CIDR allowlist or mTLS CA on non-loopback addresses (unsafe in production)")
 	return cfg
 }
 
 func (c *nscaFlags) prepareTLS() (*tls.Config, error) {
-	return prepareOptionalServerTLS(c.TLSCert, c.TLSKey, "", "nsca")
+	return prepareOptionalServerTLS(c.TLSCert, c.TLSKey, c.TLSCA, "nsca")
+}
+
+func (c *nscaFlags) prepare() (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, err error) {
+	return c.prepareWithLogger(nil)
+}
+
+func (c *nscaFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, err error) {
+	if strings.TrimSpace(c.Addr) == "" {
+		return nil, nil, nil
+	}
+	allowedCIDRs, err = parseCIDRList(c.AllowedCIDRs)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse --nsca-allowed-cidrs: %w", err)
+	}
+	tlsCfg, err = c.prepareTLS()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !isLoopbackListenAddr(c.Addr) && len(allowedCIDRs) == 0 && strings.TrimSpace(c.TLSCA) == "" {
+		if !c.AllowInsecureNSCA {
+			return nil, nil, fmt.Errorf("refusing to start NSCA listener on non-loopback address %q without --nsca-allowed-cidrs, --nsca-tls-ca (mTLS), or explicit --allow-insecure-nsca / SHINKEN_ALLOW_INSECURE_NSCA=true", c.Addr)
+		}
+		if logger != nil {
+			logger.Warn("starting non-loopback NSCA listener without CIDR allowlist or mTLS CA (explicitly permitted)",
+				"addr", c.Addr, "allow_insecure_nsca", true)
+		}
+	}
+	return allowedCIDRs, tlsCfg, nil
+}
+
+type notifierFlags struct {
+	AllowedCIDRs string
+	AllowPrivate bool
+}
+
+func addNotifierFlags(fs *flag.FlagSet) *notifierFlags {
+	cfg := &notifierFlags{}
+	fs.StringVar(&cfg.AllowedCIDRs, "notifier-allowed-cidrs", envStr("SHINKEN_NOTIFIER_ALLOWED_CIDRS", ""), "comma-separated CIDR prefixes/IPs permitted for outbound webhook/SMTP notifications")
+	fs.BoolVar(&cfg.AllowPrivate, "allow-private-notifiers", envBool("SHINKEN_ALLOW_PRIVATE_NOTIFIERS", false), "allow outbound webhook/SMTP notifications to private RFC1918/ULA addresses")
+	return cfg
+}
+
+func (c *notifierFlags) buildPolicy() (policy netguard.Policy, configured bool, err error) {
+	cidrs, err := parseCIDRList(c.AllowedCIDRs)
+	if err != nil {
+		return netguard.Policy{}, false, fmt.Errorf("parse --notifier-allowed-cidrs: %w", err)
+	}
+	if !c.AllowPrivate && len(cidrs) == 0 {
+		return netguard.DefaultStrictPolicy(), false, nil
+	}
+	p := netguard.DefaultStrictPolicy()
+	p.AllowPrivate = c.AllowPrivate
+	p.AllowedCIDRs = cidrs
+	return p, true, nil
+}
+
+func warnIfUnconfinedExternalPlugins(allowExt bool, pluginDir string, logger *slog.Logger, component string) {
+	if allowExt && strings.TrimSpace(pluginDir) == "" && logger != nil {
+		logger.Warn("allow-external-plugins is set without --plugin-dir / SHINKEN_PLUGIN_DIR; external binary execution fails closed unless confined to a plugin directory",
+			"component", component)
+	}
 }
 
 func resolveNSCAEncryption(flagVal int, password string) int {

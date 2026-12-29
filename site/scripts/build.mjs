@@ -272,12 +272,17 @@ function parseFrontmatter(markdown) {
   const lines = yamlBlock.split(/\r?\n/);
   const data = {};
   let currentKey = null;
+  let currentStyle = 'folded';
   let folded = [];
 
   const flush = () => {
     if (currentKey) {
-      data[currentKey] = folded.join(' ').replace(/\s+/g, ' ').trim();
+      data[currentKey] =
+        currentStyle === 'literal'
+          ? folded.join('\n').trim()
+          : folded.join(' ').replace(/\s+/g, ' ').trim();
       currentKey = null;
+      currentStyle = 'folded';
       folded = [];
     }
   };
@@ -290,6 +295,7 @@ function parseFrontmatter(markdown) {
       const val = kv[2].trim();
       if (val === '>-' || val === '>' || val === '|-' || val === '|') {
         currentKey = key;
+        currentStyle = val.startsWith('|') ? 'literal' : 'folded';
         folded = [];
       } else {
         data[key] = val.replace(/^["']|["']$/g, '');

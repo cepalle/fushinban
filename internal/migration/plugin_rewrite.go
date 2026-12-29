@@ -65,7 +65,16 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 	args := tokens[1:]
 
 	rewrite := func(builtin string, specs map[string]flagSpec, dropWithArg map[string]bool, msg string) (string, *MigrationItem, *MigrationItem) {
-		clean, argBundle := filterPluginFlags(args, specs, dropWithArg)
+		clean, argBundle, unknownFlag := filterPluginFlags(args, specs, dropWithArg)
+		if unknownFlag != "" {
+			return trimmed, nil, &MigrationItem{
+				Severity: "warning",
+				Category: "plugin",
+				Object:   objLabel,
+				Before:   trimmed,
+				Message:  fmt.Sprintf("Unsupported flag %q on legacy plugin %q; preserved original command unchanged. Enable --allow-external-plugins --plugin-dir or rewrite manually.", unknownFlag, base),
+			}
+		}
 		after := strings.TrimSpace(builtin + " " + formatCommandArgs(clean))
 		var warn *MigrationItem
 		if argBundle != "" {
@@ -95,7 +104,7 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 				Message: "Converted legacy `check_http -C` TLS expiry check to pure-Go `builtin://check_tls`.",
 			}, nil
 		}
-		return rewrite("builtin://check_http", map[string]flagSpec{
+		httpSpecs := map[string]flagSpec{
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
 			"-I": {rename: "-H", takeArg: true}, "--IP-address": {rename: "-H", takeArg: true},
 			"-u": {takeArg: true}, "--url": {rename: "-u", takeArg: true},
@@ -105,9 +114,16 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
 			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
 			"-S": {takeArg: false}, "--ssl": {rename: "-S", takeArg: false},
-			"-k": {takeArg: false},
-		}, map[string]bool{"-t": true, "--timeout": true, "-f": true, "--onredirect": true},
+		}
+		httpDrops := map[string]bool{"-t": true, "--timeout": true, "-f": true, "--onredirect": true}
+		after, conv, warn := rewrite("builtin://check_http", httpSpecs, httpDrops,
 			"Converted legacy `check_http` plugin to pure-Go `builtin://check_http`.")
+		if conv == nil && warn != nil {
+			if _, _, unknownFlag := filterPluginFlags(args, httpSpecs, httpDrops); strings.HasPrefix(unknownFlag, "-k") || unknownFlag == "--header" || strings.HasPrefix(unknownFlag, "--header=") {
+				warn.Message = "Nagios `check_http -k/--header` sends a custom HTTP header and takes an argument (unlike `builtin://check_http -k`, which skips TLS verification); preserved original command unchanged. Rewrite manually or enable --allow-external-plugins --plugin-dir."
+			}
+		}
+		return after, conv, warn
 
 	case "check_tcp":
 		return rewrite("builtin://check_tcp", map[string]flagSpec{
@@ -220,6 +236,16 @@ func convertCheckHTTPToTLS(args []string) ([]string, bool) {
 				i++
 				port = args[i]
 			}
+		case "-S", "--ssl":
+			// implicit TLS flag is implied by builtin://check_tls
+		case "-t", "--timeout":
+			if i+1 < len(args) {
+				i++
+			}
+		default:
+			if strings.HasPrefix(tok, "-") && tok != "-" {
+				return nil, false
+			}
 		}
 	}
 	if !hasCert {
@@ -241,7 +267,7 @@ func convertCheckHTTPToTLS(args []string) ([]string, bool) {
 	return out, true
 }
 
-func filterPluginFlags(args []string, allowed map[string]flagSpec, dropWithArg map[string]bool) ([]string, string) {
+func filterPluginFlags(args []string, allowed map[string]flagSpec, dropWithArg map[string]bool) ([]string, string, string) {
 	var out []string
 	var standaloneArg string
 	for i := 0; i < len(args); i++ {
@@ -284,14 +310,15 @@ func filterPluginFlags(args []string, allowed map[string]flagSpec, dropWithArg m
 			}
 			continue
 		}
-		if !strings.HasPrefix(tok, "-") {
-			if standaloneArg == "" && standaloneArgRe.MatchString(tok) {
-				standaloneArg = tok
-			}
-			out = append(out, tok)
+		if strings.HasPrefix(tok, "-") && tok != "-" {
+			return nil, "", tok
 		}
+		if standaloneArg == "" && standaloneArgRe.MatchString(tok) {
+			standaloneArg = tok
+		}
+		out = append(out, tok)
 	}
-	return out, standaloneArg
+	return out, standaloneArg, ""
 }
 
 // formatCommandArgs joins argv tokens back into a command_line string, quoting

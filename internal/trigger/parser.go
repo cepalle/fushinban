@@ -37,9 +37,27 @@ func ParseCondition(expr string) (Condition, error) {
 	return node, nil
 }
 
+const (
+	maxASTDepth        = 64
+	maxTriggerRegexLen = 256
+)
+
 type condParser struct {
 	tokens []token
 	pos    int
+	depth  int
+}
+
+func (p *condParser) enterDepth() error {
+	p.depth++
+	if p.depth > maxASTDepth {
+		return fmt.Errorf("trigger condition nesting depth exceeds maximum of %d", maxASTDepth)
+	}
+	return nil
+}
+
+func (p *condParser) leaveDepth() {
+	p.depth--
 }
 
 func (p *condParser) peek() token {
@@ -91,6 +109,10 @@ func (p *condParser) parseAnd() (Condition, error) {
 
 func (p *condParser) parseUnary() (Condition, error) {
 	if p.peek().kind == tokNot {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		p.next()
 		inner, err := p.parseUnary()
 		if err != nil {
@@ -104,6 +126,10 @@ func (p *condParser) parseUnary() (Condition, error) {
 func (p *condParser) parsePrimary() (Condition, error) {
 	tok := p.peek()
 	if tok.kind == tokLParen {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
 		p.next()
 		inner, err := p.parseOr()
 		if err != nil {
@@ -221,6 +247,9 @@ func (p *condParser) parseComparison() (Condition, error) {
 
 	node.strVal = rhsTok.text
 	if op == opRegex || op == opNotRegex {
+		if len(node.strVal) > maxTriggerRegexLen {
+			return nil, fmt.Errorf("regex pattern exceeds maximum length of %d bytes at position %d", maxTriggerRegexLen, rhsTok.pos)
+		}
 		re, err := regexp.Compile(node.strVal)
 		if err != nil {
 			return nil, fmt.Errorf("invalid regex %q at position %d: %w", node.strVal, rhsTok.pos, err)

@@ -32,22 +32,54 @@ function computeLineDiff(before: string, after: string): DiffLine[] {
   if (a.length === 0) return b.map((text) => ({ kind: 'add', text }));
   if (b.length === 0) return a.map((text) => ({ kind: 'del', text }));
 
-  if (a.length * b.length > 250_000) {
+  // Trim shared leading/trailing lines so the LCS matrix only spans the changed hunk.
+  let prefix = 0;
+  while (prefix < a.length && prefix < b.length && a[prefix] === b[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < a.length - prefix &&
+    suffix < b.length - prefix &&
+    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const aMid = a.slice(prefix, a.length - suffix);
+  const bMid = b.slice(prefix, b.length - suffix);
+  const prefixLines: DiffLine[] = a.slice(0, prefix).map((text) => ({ kind: 'same', text }));
+  const suffixLines: DiffLine[] =
+    suffix > 0 ? a.slice(a.length - suffix).map((text) => ({ kind: 'same', text })) : [];
+
+  if (aMid.length === 0 && bMid.length === 0) {
+    return prefixLines;
+  }
+  if (aMid.length === 0) {
+    return [...prefixLines, ...bMid.map((text) => ({ kind: 'add' as const, text })), ...suffixLines];
+  }
+  if (bMid.length === 0) {
+    return [...prefixLines, ...aMid.map((text) => ({ kind: 'del' as const, text })), ...suffixLines];
+  }
+
+  if (aMid.length * bMid.length > 250_000) {
     return [
-      ...a.map((text) => ({ kind: 'del' as const, text })),
-      ...b.map((text) => ({ kind: 'add' as const, text })),
+      ...prefixLines,
+      ...aMid.map((text) => ({ kind: 'del' as const, text })),
+      ...bMid.map((text) => ({ kind: 'add' as const, text })),
+      ...suffixLines,
     ];
   }
 
-  const m = a.length;
-  const n = b.length;
+  const m = aMid.length;
+  const n = bMid.length;
   const dp: number[][] = Array.from({ length: m + 1 }, () => new Array<number>(n + 1).fill(0));
   for (let i = m - 1; i >= 0; i -= 1) {
     const row = dp[i];
     const nextRow = dp[i + 1];
     if (!row || !nextRow) continue;
     for (let j = n - 1; j >= 0; j -= 1) {
-      if (a[i] === b[j]) {
+      if (aMid[i] === bMid[j]) {
         row[j] = (nextRow[j + 1] ?? 0) + 1;
       } else {
         row[j] = Math.max(nextRow[j] ?? 0, row[j + 1] ?? 0);
@@ -55,12 +87,12 @@ function computeLineDiff(before: string, after: string): DiffLine[] {
     }
   }
 
-  const out: DiffLine[] = [];
+  const out: DiffLine[] = [...prefixLines];
   let i = 0;
   let j = 0;
   while (i < m && j < n) {
-    const ai = a[i] ?? '';
-    const bj = b[j] ?? '';
+    const ai = aMid[i] ?? '';
+    const bj = bMid[j] ?? '';
     if (ai === bj) {
       out.push({ kind: 'same', text: ai });
       i += 1;
@@ -74,14 +106,14 @@ function computeLineDiff(before: string, after: string): DiffLine[] {
     }
   }
   while (i < m) {
-    out.push({ kind: 'del', text: a[i] ?? '' });
+    out.push({ kind: 'del', text: aMid[i] ?? '' });
     i += 1;
   }
   while (j < n) {
-    out.push({ kind: 'add', text: b[j] ?? '' });
+    out.push({ kind: 'add', text: bMid[j] ?? '' });
     j += 1;
   }
-  return out;
+  return [...out, ...suffixLines];
 }
 
 const newFileTemplate = `# Custom Shinken configuration
@@ -112,6 +144,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [creatingNew, setCreatingNew] = useState(false);
   const [newFilePath, setNewFilePath] = useState('');
   const [editorContent, setEditorContent] = useState('');
+  const [savedContent, setSavedContent] = useState('');
   const [loadedSha, setLoadedSha] = useState('');
   const [loadedUpdatedAt, setLoadedUpdatedAt] = useState('');
   const [commitMessage, setCommitMessage] = useState('');
@@ -130,6 +163,37 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [rollbackBanner, setRollbackBanner] = useState('');
   const [rollbackError, setRollbackError] = useState('');
   const loadReqIdRef = useRef(0);
+  const saveReqIdRef = useRef(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const gutterRef = useRef<HTMLDivElement | null>(null);
+
+  const isDirty = creatingNew
+    ? newFilePath.trim() !== '' || editorContent !== savedContent
+    : Boolean(selectedPath) && editorContent !== savedContent;
+  const isConflictError =
+    saveErrorCode === 'conflict' ||
+    saveErrorCode === 'sha256_mismatch' ||
+    saveErrorCode === 'precondition_failed';
+
+  const lineCount = useMemo(
+    () => Math.max(1, editorContent ? editorContent.replace(/\r\n/g, '\n').split('\n').length : 1),
+    [editorContent],
+  );
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
+
+  const confirmDiscardIfDirty = useCallback((): boolean => {
+    if (!isDirty) return true;
+    return window.confirm('You have unsaved changes. Discard them and continue?');
+  }, [isDirty]);
 
   const revFilterPath =
     filterRevsBySelected && selectedPath && !creatingNew ? selectedPath : undefined;
@@ -140,6 +204,12 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     enabled: isAdmin,
     retry: false,
   });
+
+  const activeDiffLines = useMemo(() => {
+    if (expandedDiffId === null) return [];
+    const rev = revisions.find((r) => r.id === expandedDiffId);
+    return rev ? computeLineDiff(rev.previous_content, rev.content) : [];
+  }, [revisions, expandedDiffId]);
 
   const loadFile = useCallback(async (path: string) => {
     const reqId = ++loadReqIdRef.current;
@@ -153,7 +223,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     try {
       const entry = await api.getConfigFile(path);
       if (reqId !== loadReqIdRef.current) return;
-      setEditorContent(entry.content ?? '');
+      const content = entry.content ?? '';
+      setEditorContent(content);
+      setSavedContent(content);
       setLoadedSha(entry.sha256);
       setLoadedUpdatedAt(entry.updated_at);
     } catch (err) {
@@ -166,6 +238,15 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     }
   }, []);
 
+  const handleSelectFile = useCallback(
+    (path: string) => {
+      if (!creatingNew && path === selectedPath) return;
+      if (!confirmDiscardIfDirty()) return;
+      void loadFile(path);
+    },
+    [creatingNew, selectedPath, confirmDiscardIfDirty, loadFile],
+  );
+
   useEffect(() => {
     const firstFile = files[0];
     if (!creatingNew && !selectedPath && firstFile) {
@@ -174,12 +255,14 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   }, [files, creatingNew, selectedPath, loadFile]);
 
   const startNewFile = () => {
+    if (!confirmDiscardIfDirty()) return;
     loadReqIdRef.current += 1;
     setLoadingFile(false);
     setCreatingNew(true);
     setSelectedPath('');
     setNewFilePath('');
     setEditorContent(newFileTemplate);
+    setSavedContent(newFileTemplate);
     setLoadedSha('');
     setLoadedUpdatedAt('');
     setCommitMessage('');
@@ -188,6 +271,28 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     setSaveError('');
     setSaveErrorCode('');
     setSaveIssues([]);
+  };
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key !== 'Tab' || e.shiftKey || !isAdmin) return;
+    e.preventDefault();
+    const ta = e.currentTarget;
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    const next = `${editorContent.slice(0, start)}  ${editorContent.slice(end)}`;
+    setEditorContent(next);
+    window.requestAnimationFrame(() => {
+      if (textareaRef.current) {
+        textareaRef.current.selectionStart = start + 2;
+        textareaRef.current.selectionEnd = start + 2;
+      }
+    });
+  };
+
+  const handleEditorScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
+    if (gutterRef.current) {
+      gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+    }
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -203,6 +308,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
       return;
     }
 
+    const editorEpoch = ++loadReqIdRef.current;
+    const activeSaveId = ++saveReqIdRef.current;
     setSaving(true);
     setSaveSuccess('');
     setSaveError('');
@@ -217,8 +324,16 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         // Optimistic concurrency lock when updating an existing file.
         ...(!creatingNew && loadedSha ? { expected_sha256: loadedSha } : {}),
       });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['config-files'] }),
+        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
+        qc.invalidateQueries({ queryKey: ['config'] }),
+        qc.invalidateQueries({ queryKey: ['topology'] }),
+      ]);
+      if (editorEpoch !== loadReqIdRef.current) return;
       setCreatingNew(false);
       setSelectedPath(res.path || targetPath);
+      setSavedContent(editorContent);
       setLoadedSha(res.sha256);
       setLoadedUpdatedAt(new Date().toISOString());
       setCommitMessage('');
@@ -227,13 +342,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           res.config_hash ? ` · config ${res.config_hash}` : ''
         }${res.message ? ` · ${res.message}` : ''}`,
       );
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['config-files'] }),
-        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
-        qc.invalidateQueries({ queryKey: ['config'] }),
-        qc.invalidateQueries({ queryKey: ['topology'] }),
-      ]);
     } catch (err) {
+      if (editorEpoch !== loadReqIdRef.current) return;
       if (err instanceof ApiError) {
         setSaveError(err.message);
         setSaveErrorCode(err.code ?? '');
@@ -242,7 +352,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         setSaveError(err instanceof Error ? err.message : 'Failed to save configuration file');
       }
     } finally {
-      setSaving(false);
+      if (activeSaveId === saveReqIdRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -259,6 +371,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
       setConfirmDelete(false);
       setSelectedPath('');
       setEditorContent('');
+      setSavedContent('');
       setLoadedSha('');
       setLoadedUpdatedAt('');
       setSaveSuccess(`Deleted ${deletedPath} and reloaded configuration.`);
@@ -266,6 +379,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         qc.invalidateQueries({ queryKey: ['config-files'] }),
         qc.invalidateQueries({ queryKey: ['config-revisions'] }),
         qc.invalidateQueries({ queryKey: ['config'] }),
+        qc.invalidateQueries({ queryKey: ['topology'] }),
       ]);
     } catch (err) {
       if (err instanceof ApiError) {
@@ -282,6 +396,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const handleRollback = async (rev: ConfigRevision) => {
     if (!isAdmin) return;
+    if (!confirmDiscardIfDirty()) return;
     setRollingBackId(rev.id);
     setRollbackBanner('');
     setRollbackError('');
@@ -296,6 +411,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         qc.invalidateQueries({ queryKey: ['config-files'] }),
         qc.invalidateQueries({ queryKey: ['config-revisions'] }),
         qc.invalidateQueries({ queryKey: ['config'] }),
+        qc.invalidateQueries({ queryKey: ['topology'] }),
       ]);
       if (selectedPath === rev.path) {
         await loadFile(rev.path);
@@ -379,7 +495,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <button
                     key={f.path}
                     type="button"
-                    onClick={() => void loadFile(f.path)}
+                    onClick={() => handleSelectFile(f.path)}
                     className={`w-full rounded-xl border px-3 py-2 text-left transition-colors ${
                       isSelected
                         ? 'border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300'
@@ -466,20 +582,35 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             )}
           </div>
 
-          <textarea
-            aria-label="Config file content"
-            rows={14}
-            value={editorContent}
-            onChange={(e) => setEditorContent(e.target.value)}
-            readOnly={!isAdmin}
-            disabled={loadingFile || (!creatingNew && !selectedPath)}
-            placeholder={
-              loadingFile
-                ? 'Loading file content…'
-                : 'Select a file on the left or click New .cfg File.'
-            }
-            className="w-full rounded-xl border border-slate-700 bg-slate-950 p-3 font-mono text-xs text-slate-200 focus:border-sky-500 focus:outline-none disabled:opacity-60"
-          />
+          <div className="flex overflow-hidden rounded-xl border border-slate-700 bg-slate-950 focus-within:border-sky-500">
+            <div
+              ref={gutterRef}
+              aria-hidden="true"
+              className="select-none overflow-hidden border-r border-slate-800 bg-slate-900/70 px-2.5 py-3 text-right font-mono text-xs leading-5 text-slate-500 tabular-nums"
+              style={{ maxHeight: 'calc(14 * 1.25rem + 1.5rem)' }}
+            >
+              {Array.from({ length: lineCount }, (_, idx) => (
+                <div key={idx}>{idx + 1}</div>
+              ))}
+            </div>
+            <textarea
+              ref={textareaRef}
+              aria-label="Config file content"
+              rows={14}
+              value={editorContent}
+              onChange={(e) => setEditorContent(e.target.value)}
+              onKeyDown={handleEditorKeyDown}
+              onScroll={handleEditorScroll}
+              readOnly={!isAdmin}
+              disabled={loadingFile || (!creatingNew && !selectedPath)}
+              placeholder={
+                loadingFile
+                  ? 'Loading file content…'
+                  : 'Select a file on the left or click New .cfg File.'
+              }
+              className="w-full resize-y bg-transparent p-3 font-mono text-xs leading-5 text-slate-200 focus:outline-none disabled:opacity-60"
+            />
+          </div>
 
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[220px]">
@@ -532,21 +663,20 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                 <div className="flex items-center gap-2">
                   <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
-                    {saveErrorCode === 'sha256_mismatch' || saveErrorCode === 'precondition_failed'
+                    {isConflictError
                       ? 'Concurrent modification conflict detected'
                       : 'Arbiter rejected configuration change'}
                   </span>
                 </div>
-                {(saveErrorCode === 'sha256_mismatch' || saveErrorCode === 'precondition_failed') &&
-                  selectedPath && (
-                    <button
-                      type="button"
-                      onClick={() => void loadFile(selectedPath)}
-                      className="rounded-md border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/30"
-                    >
-                      Reload Latest Version
-                    </button>
-                  )}
+                {isConflictError && selectedPath && (
+                  <button
+                    type="button"
+                    onClick={() => void loadFile(selectedPath)}
+                    className="rounded-md border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold hover:bg-rose-500/30"
+                  >
+                    Reload Latest Version
+                  </button>
+                )}
               </div>
               {saveError && (
                 <div className="whitespace-pre-wrap font-mono text-[11px]">{saveError}</div>
@@ -633,7 +763,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           <div className="space-y-2.5 max-h-[420px] overflow-y-auto pr-1">
             {revisions.map((rev) => {
               const isDiffOpen = expandedDiffId === rev.id;
-              const diffLines = isDiffOpen ? computeLineDiff(rev.previous_content, rev.content) : [];
+              const diffLines = isDiffOpen ? activeDiffLines : [];
               return (
                 <div
                   key={rev.id}

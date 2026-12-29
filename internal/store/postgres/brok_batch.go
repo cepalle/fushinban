@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sort"
 	"time"
 
@@ -14,6 +15,11 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
+)
+
+const (
+	hostHotUpsertReturningSQL    = hostHotUpsertSQL + "\nRETURNING (xmax = 0)"
+	serviceHotUpsertReturningSQL = serviceHotUpsertSQL + "\nRETURNING (xmax = 0)"
 )
 
 // ApplyBrok decodes and persists a single domain.Brok via the shared store.ApplyBrokTo
@@ -183,6 +189,15 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 	svcs := make(map[domain.ServiceKey]fencedService)
 	var perfRows []idempPerfPoint
 	var other []domain.Brok
+	var zeroPerfTSCount int
+	var zeroPerfSample struct {
+		source string
+		epoch  int64
+		seq    int64
+		host   string
+		svc    string
+		metric string
+	}
 	var fallbackNow time.Time
 	getFallbackNow := func() time.Time {
 		if fallbackNow.IsZero() {
@@ -205,17 +220,41 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 					batch := &pgx.Batch{}
 					for i := start; i < end; i++ {
 						fh := hosts[hNames[i]]
-						batch.Queue(hostHotUpsertSQL, hostHotArgs(fh.status, epoch, fh.seq)...)
+						batch.Queue(hostHotUpsertReturningSQL, hostHotArgs(fh.status, epoch, fh.seq)...)
 					}
 					br := tx.SendBatch(ctx, batch)
+					var newMetaIdx []int
 					for i := start; i < end; i++ {
-						if _, execErr := br.Exec(); execErr != nil {
+						var inserted bool
+						if execErr := br.QueryRow().Scan(&inserted); execErr != nil {
+							if errors.Is(execErr, pgx.ErrNoRows) {
+								continue
+							}
 							_ = br.Close()
 							return execErr
+						}
+						if inserted {
+							newMetaIdx = append(newMetaIdx, i)
 						}
 					}
 					if err := br.Close(); err != nil {
 						return err
+					}
+					if len(newMetaIdx) > 0 {
+						metaBatch := &pgx.Batch{}
+						for _, i := range newMetaIdx {
+							metaBatch.Queue(hostMetadataUpsertSQL, hostMetadataArgs(hosts[hNames[i]].status)...)
+						}
+						mbr := tx.SendBatch(ctx, metaBatch)
+						for range newMetaIdx {
+							if _, execErr := mbr.Exec(); execErr != nil {
+								_ = mbr.Close()
+								return execErr
+							}
+						}
+						if err := mbr.Close(); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -235,17 +274,41 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 					batch := &pgx.Batch{}
 					for i := start; i < end; i++ {
 						fs := svcs[sKeys[i]]
-						batch.Queue(serviceHotUpsertSQL, serviceHotArgs(fs.status, epoch, fs.seq)...)
+						batch.Queue(serviceHotUpsertReturningSQL, serviceHotArgs(fs.status, epoch, fs.seq)...)
 					}
 					br := tx.SendBatch(ctx, batch)
+					var newMetaIdx []int
 					for i := start; i < end; i++ {
-						if _, execErr := br.Exec(); execErr != nil {
+						var inserted bool
+						if execErr := br.QueryRow().Scan(&inserted); execErr != nil {
+							if errors.Is(execErr, pgx.ErrNoRows) {
+								continue
+							}
 							_ = br.Close()
 							return execErr
+						}
+						if inserted {
+							newMetaIdx = append(newMetaIdx, i)
 						}
 					}
 					if err := br.Close(); err != nil {
 						return err
+					}
+					if len(newMetaIdx) > 0 {
+						metaBatch := &pgx.Batch{}
+						for _, i := range newMetaIdx {
+							metaBatch.Queue(serviceMetadataUpsertSQL, serviceMetadataArgs(svcs[sKeys[i]].status)...)
+						}
+						mbr := tx.SendBatch(ctx, metaBatch)
+						for range newMetaIdx {
+							if _, execErr := mbr.Exec(); execErr != nil {
+								_ = mbr.Close()
+								return execErr
+							}
+						}
+						if err := mbr.Close(); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -330,6 +393,19 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 				if pt.Time.IsZero() {
 					if !b.Timestamp.IsZero() {
 						pt.Time = b.Timestamp
+					} else if srcPtr != nil {
+						// Use deterministic epoch timestamp so idx_perfdata_points_brok_idemp
+						// deduplicates replays even when both point and brok timestamps are zero.
+						pt.Time = time.Unix(0, 0).UTC()
+						if zeroPerfTSCount == 0 {
+							zeroPerfSample.source = src
+							zeroPerfSample.epoch = epoch
+							zeroPerfSample.seq = seq
+							zeroPerfSample.host = pt.HostName
+							zeroPerfSample.svc = pt.ServiceDesc
+							zeroPerfSample.metric = pt.Metric
+						}
+						zeroPerfTSCount++
 					} else {
 						pt.Time = getFallbackNow()
 					}
@@ -372,7 +448,20 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 		}
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if zeroPerfTSCount > 0 {
+		slog.Warn("idempotent perfdata points missing timestamp; using Unix epoch for deterministic dedup",
+			"count", zeroPerfTSCount,
+			"sample_source", zeroPerfSample.source,
+			"sample_epoch", zeroPerfSample.epoch,
+			"sample_seq", zeroPerfSample.seq,
+			"sample_host", zeroPerfSample.host,
+			"sample_service", zeroPerfSample.svc,
+			"sample_metric", zeroPerfSample.metric)
+	}
+	return nil
 }
 
 func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint, fallbackNow time.Time) error {
@@ -420,7 +509,11 @@ func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint
 	for i, r := range rows {
 		ts := r.point.Time
 		if ts.IsZero() {
-			ts = getFallback()
+			if r.source != nil {
+				ts = time.Unix(0, 0).UTC()
+			} else {
+				ts = getFallback()
+			}
 		}
 		times[i] = ts
 		hosts[i] = pg(r.point.HostName)
@@ -484,13 +577,37 @@ func (t *txBrokTarget) ApplyInitialSync(ctx context.Context, p domain.InitialSyn
 }
 
 func (t *txBrokTarget) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {
-	_, err := t.tx.Exec(ctx, hostHotUpsertSQL, hostHotArgs(h, t.epoch, t.brokSeq)...)
-	return err
+	var inserted bool
+	err := t.tx.QueryRow(ctx, hostHotUpsertReturningSQL, hostHotArgs(h, t.epoch, t.brokSeq)...).Scan(&inserted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if inserted {
+		if _, err := t.tx.Exec(ctx, hostMetadataUpsertSQL, hostMetadataArgs(h)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *txBrokTarget) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatus) error {
-	_, err := t.tx.Exec(ctx, serviceHotUpsertSQL, serviceHotArgs(svc, t.epoch, t.brokSeq)...)
-	return err
+	var inserted bool
+	err := t.tx.QueryRow(ctx, serviceHotUpsertReturningSQL, serviceHotArgs(svc, t.epoch, t.brokSeq)...).Scan(&inserted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if inserted {
+		if _, err := t.tx.Exec(ctx, serviceMetadataUpsertSQL, serviceMetadataArgs(svc)...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *txBrokTarget) SyncSchedulerState(ctx context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
@@ -511,8 +628,12 @@ func (t *txBrokTarget) InsertPerfdata(ctx context.Context, points []domain.Perfd
 	}
 	rows := make([]idempPerfPoint, len(points))
 	for i, pt := range points {
-		if pt.Time.IsZero() && !t.brokTime.IsZero() {
-			pt.Time = t.brokTime
+		if pt.Time.IsZero() {
+			if !t.brokTime.IsZero() {
+				pt.Time = t.brokTime
+			} else {
+				pt.Time = time.Unix(0, 0).UTC()
+			}
 		}
 		rows[i] = idempPerfPoint{
 			point:   pt,

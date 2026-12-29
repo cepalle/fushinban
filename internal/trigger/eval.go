@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/perfdata"
@@ -30,18 +31,22 @@ type triggerCacheKey struct {
 	enabled   bool
 }
 
-const maxTriggerCacheSize = 256
+const (
+	maxTriggerCacheSize = 4096
+	maxOutputLen        = 8192
+)
 
 type triggerLRUEntry struct {
 	key triggerCacheKey
-	val *CompiledTrigger
+	val *CompiledTrigger // nil indicates a negatively cached compile failure
 }
 
 type triggerCache struct {
-	mu    sync.Mutex
-	cap   int
-	order *list.List
-	items map[triggerCacheKey]*list.Element
+	mu           sync.Mutex
+	cap          int
+	order        *list.List
+	items        map[triggerCacheKey]*list.Element
+	compileCalls int64
 }
 
 func newTriggerCache(capacity int) *triggerCache {
@@ -73,11 +78,13 @@ func (c *triggerCache) getOrCompile(t domain.Trigger) *CompiledTrigger {
 
 	ct, err := Compile(t)
 	if err != nil {
-		return nil
+		// Negatively cache invalid trigger expressions so they are not recompiled on every check.
+		ct = nil
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.compileCalls++
 	if elem, ok := c.items[key]; ok {
 		c.order.MoveToFront(elem)
 		return elem.Value.(*triggerLRUEntry).val
@@ -227,17 +234,19 @@ func EvaluateCompiled(triggers []*CompiledTrigger, input EvalInput) EvalOutput {
 		case ActionSetOutput:
 			replaced := ct.OutputTemplate
 			if ct.HasOutputVar {
-				replaced = strings.ReplaceAll(ct.OutputTemplate, "$OUTPUT$", out.Output)
+				replaced = replaceBounded(ct.OutputTemplate, "$OUTPUT$", out.Output, maxOutputLen)
+			} else if len(replaced) > maxOutputLen {
+				replaced = truncateUTF8(replaced, maxOutputLen)
 			}
 			out.Output = replaced
 			cur.Output = replaced
 		case ActionAddMetric:
 			if len(ct.AddMetrics) > 0 {
 				if !perfCloned {
-					out.Perfdata = clonePerfMetrics(input.Perfdata)
+					out.Perfdata = domain.ClonePerfMetrics(input.Perfdata)
 					perfCloned = true
 				}
-				out.Perfdata = append(out.Perfdata, clonePerfMetrics(ct.AddMetrics)...)
+				out.Perfdata = append(out.Perfdata, domain.ClonePerfMetrics(ct.AddMetrics)...)
 				cur.Perfdata = out.Perfdata
 			}
 		case ActionSetBusinessImpact:
@@ -257,32 +266,46 @@ func deriveStateName(isHost bool, exitCode int) string {
 	return domain.ServiceStateFromExitCode(exitCode).String()
 }
 
-func clonePerfMetrics(in []domain.PerfMetric) []domain.PerfMetric {
-	if len(in) == 0 {
-		return nil
+func replaceBounded(tmpl, old, repl string, maxBytes int) string {
+	var b strings.Builder
+	s := tmpl
+	for {
+		idx := strings.Index(s, old)
+		if idx < 0 {
+			rem := maxBytes - b.Len()
+			if rem > 0 {
+				if len(s) <= rem {
+					b.WriteString(s)
+				} else {
+					b.WriteString(truncateUTF8(s, rem))
+				}
+			}
+			break
+		}
+		prefix := s[:idx]
+		if len(prefix) >= maxBytes-b.Len() {
+			b.WriteString(truncateUTF8(prefix, maxBytes-b.Len()))
+			break
+		}
+		b.WriteString(prefix)
+		if len(repl) >= maxBytes-b.Len() {
+			b.WriteString(truncateUTF8(repl, maxBytes-b.Len()))
+			break
+		}
+		b.WriteString(repl)
+		s = s[idx+len(old):]
 	}
-	out := make([]domain.PerfMetric, len(in))
-	for i, m := range in {
-		cp := m
-		if m.Warn != nil {
-			v := *m.Warn
-			cp.Warn = &v
-		}
-		if m.Crit != nil {
-			v := *m.Crit
-			cp.Crit = &v
-		}
-		if m.Min != nil {
-			v := *m.Min
-			cp.Min = &v
-		}
-		if m.Max != nil {
-			v := *m.Max
-			cp.Max = &v
-		}
-		out[i] = cp
+	return b.String()
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
 	}
-	return out
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return s[:maxBytes]
 }
 
 func parseTriggerMetrics(target, value string) ([]domain.PerfMetric, error) {

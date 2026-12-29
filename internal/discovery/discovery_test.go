@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -131,7 +132,11 @@ func TestScan_RealSocketsHTTPTitleRulesAndValidCfg(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	run, err := Scan(ctx, ScanRequest{
+	pol := DefaultPolicy()
+	pol.AllowLoopback = true
+	loopbackScanner := NewScanner(ScannerOptions{Policy: &pol})
+
+	run, err := loopbackScanner.Scan(ctx, ScanRequest{
 		Targets:      "127.0.0.1",
 		Ports:        []int{tcpPort, httpPort, closedPort},
 		Timeout:      500 * time.Millisecond,
@@ -229,7 +234,11 @@ func TestScan_HTTPServerHeaderFallback(t *testing.T) {
 	u, _ := url.Parse(httpSrv.URL)
 	port, _ := strconv.Atoi(u.Port())
 
-	run, err := Scan(context.Background(), ScanRequest{
+	pol := DefaultPolicy()
+	pol.AllowLoopback = true
+	loopbackScanner := NewScanner(ScannerOptions{Policy: &pol})
+
+	run, err := loopbackScanner.Scan(context.Background(), ScanRequest{
 		Targets:      "127.0.0.1",
 		Ports:        []int{port},
 		Timeout:      500 * time.Millisecond,
@@ -276,7 +285,11 @@ func TestScan_HTTPTitleWindows1252Decoding(t *testing.T) {
 	u, _ := url.Parse(httpSrv.URL)
 	port, _ := strconv.Atoi(u.Port())
 
-	run, err := Scan(context.Background(), ScanRequest{
+	pol := DefaultPolicy()
+	pol.AllowLoopback = true
+	loopbackScanner := NewScanner(ScannerOptions{Policy: &pol})
+
+	run, err := loopbackScanner.Scan(context.Background(), ScanRequest{
 		Targets:      "127.0.0.1",
 		Ports:        []int{port},
 		Timeout:      500 * time.Millisecond,
@@ -459,5 +472,66 @@ func TestScanner_ConcurrencySemaphoreAndTimeoutCaps(t *testing.T) {
 	})
 	if !errors.Is(errTimeout, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded when scan exceeds MaxScanTimeout, got %v", errTimeout)
+	}
+}
+
+func TestScanner_AllowedCIDRsCannotWidenPolicy(t *testing.T) {
+	// Default strict policy must reject request attempting to widen to loopback or RFC1918.
+	scStrict := NewScanner(ScannerOptions{})
+	for _, widen := range []string{"127.0.0.1/32", "10.0.0.0/24", "192.168.1.0/24", "0.0.0.0/0"} {
+		_, err := scStrict.Scan(context.Background(), ScanRequest{
+			Targets:      "127.0.0.1",
+			Ports:        []int{80},
+			AllowedCIDRs: []string{widen},
+		})
+		if !errors.Is(err, netguard.ErrBlockedAddress) {
+			t.Errorf("expected ErrBlockedAddress when request attempts to widen with %q, got %v", widen, err)
+		}
+	}
+
+	// Narrowing an allowed /16 down to /24 must succeed; requesting outside /16 must fail.
+	pol := DefaultPolicy()
+	pol.AllowedCIDRs = []netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")}
+	scNarrow := NewScanner(ScannerOptions{Policy: &pol})
+	if _, err := scNarrow.effectivePolicy(ScanRequest{AllowedCIDRs: []string{"10.10.1.0/24"}}); err != nil {
+		t.Fatalf("expected narrowing 10.10.0.0/16 -> 10.10.1.0/24 allowed, got %v", err)
+	}
+	if _, err := scNarrow.effectivePolicy(ScanRequest{AllowedCIDRs: []string{"10.11.0.0/16"}}); !errors.Is(err, netguard.ErrBlockedAddress) {
+		t.Fatalf("expected widening outside 10.10.0.0/16 rejected, got %v", err)
+	}
+}
+
+func TestExpandTargets_DeduplicatesBeforeMaxTargets(t *testing.T) {
+	hosts, err := ExpandTargets("10.0.0.0/24 10.0.0.1 10.0.0.2 10.0.0.0/24")
+	if err != nil {
+		t.Fatalf("expected duplicate targets deduplicated before MaxTargets check, got %v", err)
+	}
+	if len(hosts) != 254 {
+		t.Fatalf("expected 254 unique hosts, got %d", len(hosts))
+	}
+}
+
+func TestSanitizeCfgValue_AndRenderHostDedupAndOmitDefaults(t *testing.T) {
+	got := sanitizeCfgValue(`foo\bar $HOSTADDRESS$ ;#{}`, 100)
+	if strings.ContainsRune(got, '\\') {
+		t.Fatalf("expected backslash stripped, got %q", got)
+	}
+	if !strings.Contains(got, "$$HOSTADDRESS$$") {
+		t.Fatalf("expected '$' escaped as '$$', got %q", got)
+	}
+
+	hosts := []discoveredHost{
+		{result: domain.DiscoveryHostResult{Address: "10.0.0.1", Hostname: "dup-host", OpenPorts: []int{80}, HTTPTitle: "Title $SECRET$", HostTemplate: "generic-host", SuggestedService: []string{"HTTP"}}},
+		{result: domain.DiscoveryHostResult{Address: "10.0.0.2", Hostname: "dup-host", OpenPorts: []int{22}, HostTemplate: "generic-host", SuggestedService: []string{"SSH"}}},
+	}
+	cfg := renderNagiosCfg("10.0.0.0/24", hosts, true)
+	if strings.Contains(cfg, "timeperiod_name 24x7") || strings.Contains(cfg, "name               generic-host") || strings.Contains(cfg, "name               generic-service") {
+		t.Fatalf("expected OmitDefaults to skip 24x7/generic-host/generic-service:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "dup-host\n") || !strings.Contains(cfg, "dup-host-10-0-0-2") {
+		t.Fatalf("expected colliding host_name deduplicated with IP suffix:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, "Title $$SECRET$$") || strings.Contains(cfg, "$$$$") {
+		t.Fatalf("expected single '$' escaping without double-escaping:\n%s", cfg)
 	}
 }

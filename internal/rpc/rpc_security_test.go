@@ -24,10 +24,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -500,7 +500,7 @@ func TestProtocolContract_NewFieldsRoundTrip(t *testing.T) {
 	verr := ValidationErrorResponse{
 		Error:  "validation failed",
 		Code:   "validation_failed",
-		Issues: []config.ValidationIssue{{Severity: "error", Object: "host/web-01", File: "hosts.cfg", Line: 12, Message: "missing check_command"}},
+		Issues: []domain.ValidationIssue{{Severity: "error", Object: "host/web-01", File: "hosts.cfg", Line: 12, Message: "missing check_command"}},
 	}
 	var verrOut ValidationErrorResponse
 	raw, _ = json.Marshal(verr)
@@ -553,9 +553,22 @@ func TestClient_GzipProtocolHeaderAndEOFFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	if err := cli.PushConfig(context.Background(), srv.URL, PushConfigRequest{
+	// Small payloads remain uncompressed when GzipMinBytes defaults to 1024.
+	if err := cli.PushConfig(context.Background(), srv.URL+"/", PushConfigRequest{
 		ConfigHash:     "abc",
+		Active:         true,
+		LeaderEpoch:    7,
+		SchedulerEpoch: 3,
+	}); err != nil {
+		t.Fatalf("small PushConfig failed: %v", err)
+	}
+	if seenEncoding != "" {
+		t.Fatalf("expected small payload to skip gzip with default GzipMinBytes=%d, got encoding=%q", defaultGzipMinBytes, seenEncoding)
+	}
+
+	// Payloads >= 1024 bytes are gzip-compressed by default.
+	if err := cli.PushConfig(context.Background(), srv.URL+"/", PushConfigRequest{
+		ConfigHash:     strings.Repeat("a", 1200),
 		Active:         true,
 		LeaderEpoch:    7,
 		SchedulerEpoch: 3,
@@ -687,13 +700,382 @@ func TestReloadableTLS_HotRotatesCertWithoutRestart(t *testing.T) {
 		t.Fatalf("expected initial server cert CN srv-v1, got %q", cn)
 	}
 
-	// Rotate certificate on disk with bumped mtime and verify live reload without restarting srv.
+	// Rotate certificate on disk with bumped mtime and expire the stat debounce
+	// interval so the next handshake reloads immediately without waiting 1s.
 	writeServerCert(200, "srv-v2")
 	future := time.Now().Add(5 * time.Second)
 	_ = os.Chtimes(certFile, future, future)
 	_ = os.Chtimes(keyFile, future, future)
+	rel.mu.Lock()
+	rel.lastCertCheck = time.Time{}
+	rel.mu.Unlock()
 
 	if cn := dialCN(); cn != "srv-v2" {
 		t.Fatalf("expected rotated server cert CN srv-v2, got %q", cn)
+	}
+}
+
+func TestHTTPErrorHelpersAndSendCommandRequest(t *testing.T) {
+	var seenCmd CommandRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/command":
+			if err := DecodeJSON(r, &seenCmd); err != nil {
+				WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		case "/rpc/fail":
+			WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale epoch"})
+		case "/rpc/empty-fail":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient("tok", 5*time.Second)
+	if cli.httpClient.Timeout != 0 {
+		t.Fatalf("expected http.Client.Timeout == 0 to avoid truncating longer ctx deadlines, got %v", cli.httpClient.Timeout)
+	}
+
+	req := CommandRequest{
+		ExternalCommand: domain.ExternalCommand{Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "web-01"},
+		LeaderEpoch:     9,
+		SchedulerEpoch:  4,
+	}
+	if err := cli.SendCommandRequest(context.Background(), srv.URL, req); err != nil {
+		t.Fatalf("SendCommandRequest failed: %v", err)
+	}
+	if seenCmd.HostName != "web-01" || seenCmd.LeaderEpoch != 9 || seenCmd.SchedulerEpoch != 4 {
+		t.Fatalf("unexpected CommandRequest received: %+v", seenCmd)
+	}
+
+	err := cli.GetJSON(context.Background(), srv.URL+"/rpc/fail", nil)
+	if !IsHTTPStatus(err, http.StatusConflict) || HTTPStatusCode(err) != http.StatusConflict {
+		t.Fatalf("expected HTTP 409 error, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "returned HTTP 409: ") {
+		t.Fatalf("unexpected HTTPError text: %q", err.Error())
+	}
+
+	emptyErr := cli.GetJSON(context.Background(), srv.URL+"/rpc/empty-fail", nil)
+	if !IsHTTPStatus(emptyErr, http.StatusServiceUnavailable) {
+		t.Fatalf("expected HTTP 503 error, got: %v", emptyErr)
+	}
+	if HTTPStatusCode(errors.New("plain")) != 0 || IsHTTPStatus(nil, http.StatusNotFound) {
+		t.Fatal("HTTPStatusCode/IsHTTPStatus returned unexpected value for non-HTTPError")
+	}
+
+	// PushConfigRequest.HeartbeatLeaseTTL round-trip.
+	push := PushConfigRequest{ConfigHash: "h1", HeartbeatLeaseTTL: 15 * time.Second}
+	raw, _ := json.Marshal(push)
+	var pushOut PushConfigRequest
+	if err := json.Unmarshal(raw, &pushOut); err != nil || pushOut.HeartbeatLeaseTTL != 15*time.Second {
+		t.Fatalf("HeartbeatLeaseTTL round-trip failed: %+v err=%v", pushOut, err)
+	}
+}
+
+func TestMatchesAllowedRole_ExactURIAndRolePrefix(t *testing.T) {
+	allowed := map[string]bool{"arbiter": true, "scheduler": true}
+
+	// URI and role: forms must match strictly (no prefix matching).
+	for _, reject := range []string{
+		"spiffe://shinken.local/role/arbiter-readonly",
+		"spiffe://shinken.local/ns/prod/role/arbiter.reader",
+		"role:arbiter-readonly",
+		"role:scheduler-1",
+		"poller-1",
+		"arbiterx",
+	} {
+		if matchesAllowedRole(reject, allowed) {
+			t.Fatalf("matchesAllowedRole(%q) unexpectedly returned true", reject)
+		}
+	}
+
+	// Exact URI/role: and bare CN/DNS instance names must match.
+	for _, accept := range []string{
+		"spiffe://shinken.local/role/arbiter",
+		"role:arbiter",
+		"arbiter",
+		"scheduler-1",
+		"scheduler.shinken.local",
+		"shinken-scheduler-1",
+	} {
+		if !matchesAllowedRole(accept, allowed) {
+			t.Fatalf("matchesAllowedRole(%q) unexpectedly returned false", accept)
+		}
+	}
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+	h := RoleAuthMiddleware("arbiter")(okHandler)
+
+	roSpiffe, _ := url.Parse("spiffe://shinken.local/role/arbiter-readonly")
+	roRoleURI, _ := url.Parse("role:arbiter-readonly")
+	for _, tc := range []struct {
+		name string
+		cert *x509.Certificate
+		want int
+	}{
+		{"spiffe arbiter-readonly rejected", &x509.Certificate{URIs: []*url.URL{roSpiffe}}, http.StatusForbidden},
+		{"role URI arbiter-readonly rejected", &x509.Certificate{URIs: []*url.URL{roRoleURI}}, http.StatusForbidden},
+		{"CN role:arbiter-readonly rejected", &x509.Certificate{Subject: pkix.Name{CommonName: "role:arbiter-readonly"}}, http.StatusForbidden},
+		{"OU role:arbiter-readonly rejected", &x509.Certificate{Subject: pkix.Name{OrganizationalUnit: []string{"role:arbiter-readonly"}}}, http.StatusForbidden},
+		{"CN shinken-arbiter-1 allowed", &x509.Certificate{Subject: pkix.Name{CommonName: "shinken-arbiter-1"}}, http.StatusOK},
+		{"DNS arbiter-2.local allowed", &x509.Certificate{DNSNames: []string{"arbiter-2.local"}}, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+			req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{tc.cert}}}
+			req.Header.Set(RoleHeader, "arbiter") // must not override cert role
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("%s: got %d, want %d (%s)", tc.name, rec.Code, tc.want, rec.Body.String())
+			}
+		})
+	}
+
+	// Per-role token "arbiter-readonly" must NOT match "arbiter".
+	rtHandler := AuthMiddlewareWithOptions("", AuthOptions{
+		RoleTokens:   map[string]string{"arbiter-readonly": "tok-ro", "arbiter": "tok-rw"},
+		AllowedRoles: []string{"arbiter"},
+	}, okHandler)
+	reqRO := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqRO.Header.Set(TokenHeader, "tok-ro")
+	recRO := httptest.NewRecorder()
+	rtHandler.ServeHTTP(recRO, reqRO)
+	if recRO.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for arbiter-readonly role token, got %d", recRO.Code)
+	}
+}
+
+func TestDaemonAuthMiddleware_FailClosedWithSharedToken(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	})
+
+	h := DaemonAuthMiddleware("shared-secret", AuthOptions{}, "arbiter")(okHandler)
+
+	// Shared token with omitted X-Shinken-Role MUST fail closed (403).
+	reqNoRole := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqNoRole.Header.Set(TokenHeader, "shared-secret")
+	recNoRole := httptest.NewRecorder()
+	h.ServeHTTP(recNoRole, reqNoRole)
+	if recNoRole.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when X-Shinken-Role omitted with shared token, got %d (%s)", recNoRole.Code, recNoRole.Body.String())
+	}
+
+	// Shared token with wrong role -> 403.
+	reqBadRole := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqBadRole.Header.Set(TokenHeader, "shared-secret")
+	reqBadRole.Header.Set(RoleHeader, "poller")
+	recBadRole := httptest.NewRecorder()
+	h.ServeHTTP(recBadRole, reqBadRole)
+	if recBadRole.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for disallowed role with shared token, got %d", recBadRole.Code)
+	}
+
+	// Shared token with allowed role -> 200.
+	reqOK := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqOK.Header.Set(TokenHeader, "shared-secret")
+	reqOK.Header.Set(RoleHeader, "arbiter")
+	recOK := httptest.NewRecorder()
+	h.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for allowed role with shared token, got %d", recOK.Code)
+	}
+
+	// Unauthenticated loopback mode still allows loopback without role header.
+	hLoop := DaemonAuthMiddleware("", AuthOptions{}, "arbiter")(okHandler)
+	reqLoop := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqLoop.RemoteAddr = "127.0.0.1:4242"
+	recLoop := httptest.NewRecorder()
+	hLoop.ServeHTTP(recLoop, reqLoop)
+	if recLoop.Code != http.StatusOK {
+		t.Fatalf("expected 200 for unauthenticated loopback default, got %d", recLoop.Code)
+	}
+
+	// Invalid RPC protocol version rejected with 400 before auth.
+	reqVer := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqVer.Header.Set(ProtocolVersionHeader, "2")
+	recVer := httptest.NewRecorder()
+	h.ServeHTTP(recVer, reqVer)
+	if recVer.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unsupported RPC version, got %d", recVer.Code)
+	}
+}
+
+func TestProtocolVersionMiddleware(t *testing.T) {
+	h := RequestIDMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	for _, tc := range []struct {
+		version string
+		want    int
+	}{
+		{"", http.StatusOK},
+		{"1", http.StatusOK},
+		{"1.0", http.StatusOK},
+		{"1.2", http.StatusOK},
+		{"0", http.StatusBadRequest},
+		{"2", http.StatusBadRequest},
+		{"2.0", http.StatusBadRequest},
+		{"1.", http.StatusBadRequest},
+		{"1.beta", http.StatusBadRequest},
+		{"invalid", http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/rpc/ping", nil)
+		if tc.version != "" {
+			req.Header.Set(ProtocolVersionHeader, tc.version)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != tc.want {
+			t.Fatalf("version %q: got %d, want %d (%s)", tc.version, rec.Code, tc.want, rec.Body.String())
+		}
+	}
+}
+
+func TestWriteJSONForRequest_GzipThreshold(t *testing.T) {
+	small := map[string]string{"msg": "hello"}
+	large := map[string]string{"msg": strings.Repeat("A", 5000)}
+
+	// Small payload stays uncompressed even with Accept-Encoding: gzip.
+	reqSmall := httptest.NewRequest(http.MethodGet, "/rpc/ping", nil)
+	reqSmall.Header.Set("Accept-Encoding", "gzip")
+	recSmall := httptest.NewRecorder()
+	WriteJSONForRequest(recSmall, reqSmall, http.StatusOK, small)
+	if recSmall.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("expected small payload uncompressed, got %q", recSmall.Header().Get("Content-Encoding"))
+	}
+
+	// Large payload (> 4 KiB) compresses with Accept-Encoding: gzip.
+	reqLarge := httptest.NewRequest(http.MethodGet, "/rpc/big", nil)
+	reqLarge.Header.Set("Accept-Encoding", "deflate, gzip")
+	recLarge := httptest.NewRecorder()
+	WriteJSONForRequest(recLarge, reqLarge, http.StatusOK, large)
+	if recLarge.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected large payload gzip-compressed, got %q", recLarge.Header().Get("Content-Encoding"))
+	}
+	gr, err := gzip.NewReader(recLarge.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader failed: %v", err)
+	}
+	defer gr.Close()
+	var decoded map[string]string
+	if err := json.NewDecoder(gr).Decode(&decoded); err != nil {
+		t.Fatalf("decode gzipped response failed: %v", err)
+	}
+	if len(decoded["msg"]) != 5000 {
+		t.Fatalf("unexpected decoded length: %d", len(decoded["msg"]))
+	}
+
+	// q=0 disables gzip.
+	reqNoGzip := httptest.NewRequest(http.MethodGet, "/rpc/big", nil)
+	reqNoGzip.Header.Set("Accept-Encoding", "gzip;q=0")
+	recNoGzip := httptest.NewRecorder()
+	WriteJSONForRequest(recNoGzip, reqNoGzip, http.StatusOK, large)
+	if recNoGzip.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("expected gzip;q=0 to disable compression, got %q", recNoGzip.Header().Get("Content-Encoding"))
+	}
+}
+
+func TestClient_MidWriteCancelPoolSafetyAndLongContextDeadline(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rpc/slow-write":
+			// Delay reading body so client cancels context mid-write.
+			time.Sleep(15 * time.Millisecond)
+			_, _ = io.Copy(io.Discard, r.Body)
+			WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		case "/rpc/slow-body":
+			// Send headers promptly (< 50ms client default timeout), then stream body slowly (> 50ms).
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte(`{"config_hash":"`))
+			if fl != nil {
+				fl.Flush()
+			}
+			time.Sleep(120 * time.Millisecond)
+			_, _ = w.Write([]byte(`long-transfer-ok"}`))
+		default:
+			_, _ = io.Copy(io.Discard, r.Body)
+			WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		}
+	}))
+	defer srv.Close()
+
+	// Concurrent mid-write cancellations mixed with healthy POSTs and concurrent
+	// SetGzipRequests/SetRole updates sharing rpcReqBufPool under -race.
+	cli, err := NewClientWithOptions(ClientOptions{
+		Token:        "tok",
+		Timeout:      2 * time.Second,
+		GzipRequests: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]string{"data": strings.Repeat("x", 64<<10)}
+	var wg sync.WaitGroup
+	for i := range 24 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%6 == 0 {
+				cli.SetGzipRequests(idx%12 == 0)
+				cli.SetRole("arbiter")
+			}
+			if idx%2 == 0 {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+				defer cancel()
+				_ = cli.PostJSON(ctx, srv.URL+"/rpc/slow-write", payload, nil)
+				return
+			}
+			var out map[string]bool
+			if err := cli.PostJSON(context.Background(), srv.URL+"/rpc/ok", payload, &out); err != nil {
+				t.Errorf("healthy concurrent POST failed: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Verify gzip bomb MaxBytesError carries the configured Limit.
+	var bombBuf bytes.Buffer
+	gwBomb := gzip.NewWriter(&bombBuf)
+	_, _ = gwBomb.Write([]byte(`{"data":"` + strings.Repeat("z", 4096) + `"}`))
+	_ = gwBomb.Close()
+	bombReq := httptest.NewRequest(http.MethodPost, "/rpc/config", bytes.NewReader(bombBuf.Bytes()))
+	bombReq.Header.Set("Content-Encoding", "gzip")
+	var bombDst map[string]string
+	bombErr := DecodeJSONWithLimit(httptest.NewRecorder(), bombReq, &bombDst, 512)
+	var maxBytesErr *http.MaxBytesError
+	if !errors.As(bombErr, &maxBytesErr) || maxBytesErr.Limit != 512 {
+		t.Fatalf("expected *http.MaxBytesError{Limit: 512}, got %v", bombErr)
+	}
+
+	// Verify DaemonAuthMiddleware does not mutate caller's opts.AllowedRoles.
+	origAllowed := []string{"broker"}
+	opts := AuthOptions{AllowedRoles: origAllowed}
+	_ = DaemonAuthMiddleware("secret", opts, "arbiter")(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	if len(opts.AllowedRoles) != 1 || opts.AllowedRoles[0] != "broker" {
+		t.Fatalf("DaemonAuthMiddleware mutated opts.AllowedRoles: %+v", opts.AllowedRoles)
+	}
+
+	// Client with short default timeout (50ms) must NOT truncate a caller passing a 1s ctx deadline.
+	shortCli := NewClient("tok", 50*time.Millisecond)
+	longCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var ping PingResponse
+	if err := shortCli.GetJSON(longCtx, srv.URL+"/rpc/slow-body", &ping); err != nil {
+		t.Fatalf("expected long ctx deadline to complete body transfer past client timeout, got: %v", err)
+	}
+	if ping.ConfigHash != "long-transfer-ok" {
+		t.Fatalf("unexpected response body: %+v", ping)
 	}
 }

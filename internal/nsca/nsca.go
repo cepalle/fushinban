@@ -11,10 +11,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"hash/crc32"
 	"io"
 	"log/slog"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,12 +67,25 @@ const (
 	// DefaultMaxConnections bounds concurrent NSCA TCP client handlers.
 	DefaultMaxConnections = 2048
 
+	// DefaultMaxConnsPerIP bounds concurrent NSCA connections from a single client IP.
+	DefaultMaxConnsPerIP = 64
+
+	// DefaultMaxConnLifetime bounds total wall-clock lifetime of a single NSCA TCP connection.
+	DefaultMaxConnLifetime = 5 * time.Minute
+
+	// DefaultMaxPacketsPerConn bounds packets processed per single NSCA TCP connection.
+	DefaultMaxPacketsPerConn = 1000
+
+	// DefaultHandlerTimeout bounds per-packet OnCheck handler execution duration.
+	DefaultHandlerTimeout = 10 * time.Second
+
 	// DefaultReplayCacheSize caps entries tracked in the anti-replay cache.
 	DefaultReplayCacheSize = 16384
 )
 
 var (
 	ErrUnsupportedEncryption = errors.New("nsca: unsupported encryption mode")
+	ErrInvalidMaxPacketAge   = errors.New("nsca: max packet age must not be negative")
 	ErrInvalidVersion        = errors.New("nsca: invalid packet version")
 	ErrInvalidCRC            = errors.New("nsca: invalid packet CRC32")
 	ErrTimestampOutOfRange   = errors.New("nsca: packet timestamp outside allowed replay window")
@@ -103,39 +118,48 @@ type Stats struct {
 
 // Options configures a new NSCA Server.
 type Options struct {
-	ListenAddr      string
-	Password        string
-	Encryption      int
-	MaxPacketAge    time.Duration
-	ConnTimeout     time.Duration
-	MaxConnections  int
-	ReplayCacheSize int
-	TLSConfig       *tls.Config
-	OnCheck         func(ctx context.Context, pkt Packet) error
-	Clock           clock.Clock
-	Logger          *slog.Logger
+	ListenAddr        string
+	Password          string
+	Encryption        int
+	MaxPacketAge      time.Duration
+	ConnTimeout       time.Duration
+	MaxConnections    int
+	MaxConnsPerIP     int
+	MaxConnLifetime   time.Duration
+	MaxPacketsPerConn int
+	HandlerTimeout    time.Duration
+	AllowedCIDRs      []netip.Prefix
+	ReplayCacheSize   int
+	TLSConfig         *tls.Config
+	OnCheck           func(ctx context.Context, pkt Packet) error
+	Clock             clock.Clock
+	Logger            *slog.Logger
 }
 
 // NewServer constructs an NSCA v3 Server from Options.
 func NewServer(opts Options) *Server {
 	return &Server{
-		ListenAddr:      opts.ListenAddr,
-		Password:        opts.Password,
-		Encryption:      opts.Encryption,
-		MaxPacketAge:    opts.MaxPacketAge,
-		ConnTimeout:     opts.ConnTimeout,
-		MaxConnections:  opts.MaxConnections,
-		ReplayCacheSize: opts.ReplayCacheSize,
-		TLSConfig:       opts.TLSConfig,
-		OnCheck:         opts.OnCheck,
-		Clock:           opts.Clock,
-		Logger:          opts.Logger,
+		ListenAddr:        opts.ListenAddr,
+		Password:          opts.Password,
+		Encryption:        opts.Encryption,
+		MaxPacketAge:      opts.MaxPacketAge,
+		ConnTimeout:       opts.ConnTimeout,
+		MaxConnections:    opts.MaxConnections,
+		MaxConnsPerIP:     opts.MaxConnsPerIP,
+		MaxConnLifetime:   opts.MaxConnLifetime,
+		MaxPacketsPerConn: opts.MaxPacketsPerConn,
+		HandlerTimeout:    opts.HandlerTimeout,
+		AllowedCIDRs:      append([]netip.Prefix(nil), opts.AllowedCIDRs...),
+		ReplayCacheSize:   opts.ReplayCacheSize,
+		TLSConfig:         opts.TLSConfig,
+		OnCheck:           opts.OnCheck,
+		Clock:             opts.Clock,
+		Logger:            opts.Logger,
 	}
 }
 
 type replayKey struct {
 	timestamp   uint32
-	crc32       uint32
 	payloadHash [sha256.Size]byte
 }
 
@@ -145,7 +169,7 @@ type replayEntry struct {
 }
 
 // replayCache is a bounded FIFO ring+map deduplication window rejecting replayed
-// (timestamp, crc32, payloadHash) packets in O(1) amortized time per operation.
+// (timestamp, payloadHash) packets in O(1) amortized time per operation.
 type replayCache struct {
 	mu      sync.Mutex
 	maxSize int
@@ -230,17 +254,22 @@ func (c *replayCache) checkAndRecord(key replayKey, now time.Time, window time.D
 // supporting optional TLS transport wrapping, per-packet IV derivation on
 // multi-packet connections, and bounded replay deduplication.
 type Server struct {
-	ListenAddr      string
-	Password        string
-	Encryption      int
-	MaxPacketAge    time.Duration
-	ConnTimeout     time.Duration
-	MaxConnections  int
-	ReplayCacheSize int
-	TLSConfig       *tls.Config
-	OnCheck         func(ctx context.Context, pkt Packet) error
-	Clock           clock.Clock
-	Logger          *slog.Logger
+	ListenAddr        string
+	Password          string
+	Encryption        int
+	MaxPacketAge      time.Duration
+	ConnTimeout       time.Duration
+	MaxConnections    int
+	MaxConnsPerIP     int
+	MaxConnLifetime   time.Duration
+	MaxPacketsPerConn int
+	HandlerTimeout    time.Duration
+	AllowedCIDRs      []netip.Prefix
+	ReplayCacheSize   int
+	TLSConfig         *tls.Config
+	OnCheck           func(ctx context.Context, pkt Packet) error
+	Clock             clock.Clock
+	Logger            *slog.Logger
 
 	replayOnce sync.Once
 	replay     *replayCache
@@ -299,16 +328,90 @@ func (s *Server) connTimeout() time.Duration {
 }
 
 func (s *Server) maxPacketAge() time.Duration {
-	if s.MaxPacketAge == 0 {
+	if s.MaxPacketAge <= 0 {
 		return DefaultMaxPacketAge
 	}
 	return s.MaxPacketAge
 }
 
+func (s *Server) maxConnsPerIP() int {
+	if s.MaxConnsPerIP <= 0 {
+		return DefaultMaxConnsPerIP
+	}
+	return s.MaxConnsPerIP
+}
+
+func (s *Server) maxConnLifetime() time.Duration {
+	if s.MaxConnLifetime <= 0 {
+		return DefaultMaxConnLifetime
+	}
+	return s.MaxConnLifetime
+}
+
+func (s *Server) maxPacketsPerConn() int {
+	if s.MaxPacketsPerConn <= 0 {
+		return DefaultMaxPacketsPerConn
+	}
+	return s.MaxPacketsPerConn
+}
+
+func (s *Server) handlerTimeout() time.Duration {
+	if s.HandlerTimeout <= 0 {
+		return DefaultHandlerTimeout
+	}
+	return s.HandlerTimeout
+}
+
+func (s *Server) validateConfig() error {
+	if err := validateEncryption(s.Encryption); err != nil {
+		return err
+	}
+	if s.MaxPacketAge < 0 {
+		return fmt.Errorf("%w: %v", ErrInvalidMaxPacketAge, s.MaxPacketAge)
+	}
+	return nil
+}
+
+func remoteAddrIP(addr net.Addr) (netip.Addr, bool) {
+	if addr == nil {
+		return netip.Addr{}, false
+	}
+	if ta, ok := addr.(*net.TCPAddr); ok {
+		if ip, ok := netip.AddrFromSlice(ta.IP); ok {
+			return ip.WithZone("").Unmap(), true
+		}
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		host = addr.String()
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ip.WithZone("").Unmap(), true
+}
+
+func (s *Server) isIPAllowed(addr net.Addr) bool {
+	if len(s.AllowedCIDRs) == 0 {
+		return true
+	}
+	ip, ok := remoteAddrIP(addr)
+	if !ok {
+		return false
+	}
+	for _, pfx := range s.AllowedCIDRs {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // ListenAndServe opens a TCP listener on ListenAddr (default ":5667") and serves
 // NSCA v3 clients (optionally wrapped in TLS when TLSConfig is set) until ctx is canceled.
 func (s *Server) ListenAndServe(ctx context.Context) error {
-	if err := validateEncryption(s.Encryption); err != nil {
+	if err := s.validateConfig(); err != nil {
 		return err
 	}
 	addr := s.ListenAddr
@@ -327,13 +430,13 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // connections and waits for all handlers to exit cleanly. When s.TLSConfig is set,
 // accepted connections are wrapped with TLS >= 1.2.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
-	if err := validateEncryption(s.Encryption); err != nil {
+	if err := s.validateConfig(); err != nil {
 		return err
 	}
 
 	if s.TLSConfig != nil {
 		tlsCfg := s.TLSConfig.Clone()
-		if tlsCfg.MinVersion == 0 {
+		if tlsCfg.MinVersion < tls.VersionTLS12 {
 			tlsCfg.MinVersion = tls.VersionTLS12
 		}
 		ln = tls.NewListener(ln, tlsCfg)
@@ -343,11 +446,13 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	if maxConns <= 0 {
 		maxConns = DefaultMaxConnections
 	}
+	maxPerIP := s.maxConnsPerIP()
 	sem := make(chan struct{}, maxConns)
 
 	var (
 		mu      sync.Mutex
 		conns   = make(map[net.Conn]struct{})
+		perIP   = make(map[string]int)
 		wg      sync.WaitGroup
 		closing atomic.Bool
 	)
@@ -369,15 +474,37 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		}
 	}()
 
-	var serveErr error
+	var acceptDelay time.Duration
 	for {
-		conn, err := ln.Accept()
-		if err != nil {
-			if closing.Load() || ctx.Err() != nil {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			if closing.Load() || ctx.Err() != nil || errors.Is(acceptErr, net.ErrClosed) {
 				break
 			}
-			serveErr = err
-			break
+			if acceptDelay == 0 {
+				acceptDelay = 5 * time.Millisecond
+			} else {
+				acceptDelay = min(acceptDelay*2, time.Second)
+			}
+			s.logger().Warn("nsca transient accept error; retrying", "err", acceptErr, "backoff", acceptDelay)
+			timer := time.NewTimer(acceptDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+			case <-timer.C:
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		acceptDelay = 0
+
+		if !s.isIPAllowed(conn.RemoteAddr()) {
+			s.rejected.Add(1)
+			s.logger().Warn("nsca connection rejected by CIDR allowlist", "remote", conn.RemoteAddr())
+			_ = conn.Close()
+			continue
 		}
 
 		// Bound active goroutines/FDs so cron-aligned passive storms never OOM the receiver.
@@ -392,6 +519,13 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			continue
 		}
 
+		ipKey := ""
+		if ip, ok := remoteAddrIP(conn.RemoteAddr()); ok {
+			ipKey = ip.String()
+		} else if conn.RemoteAddr() != nil {
+			ipKey = conn.RemoteAddr().String()
+		}
+
 		mu.Lock()
 		if closing.Load() {
 			mu.Unlock()
@@ -399,35 +533,63 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			_ = conn.Close()
 			break
 		}
+		if perIP[ipKey] >= maxPerIP {
+			mu.Unlock()
+			<-sem
+			s.rejected.Add(1)
+			s.logger().Warn("nsca connection rejected by per-IP limit", "remote", conn.RemoteAddr(), "limit", maxPerIP)
+			_ = conn.Close()
+			continue
+		}
+		perIP[ipKey]++
 		conns[conn] = struct{}{}
 		mu.Unlock()
 
 		s.totalConns.Add(1)
 		s.activeConns.Add(1)
 		wg.Add(1)
-		go func(c net.Conn) {
+		go func(c net.Conn, key string) {
 			defer wg.Done()
 			defer func() {
 				s.activeConns.Add(-1)
 				<-sem
 				mu.Lock()
 				delete(conns, c)
+				perIP[key]--
+				if perIP[key] <= 0 {
+					delete(perIP, key)
+				}
 				mu.Unlock()
 				_ = c.Close()
 			}()
 			s.handleConn(ctx, c)
-		}(conn)
+		}(conn, ipKey)
 	}
 
 	close(serveDone)
 	<-stopDone
 	wg.Wait()
-	return serveErr
+	return nil //nolint:nilerr // accept loop returns cleanly after context cancellation and listener shutdown
 }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	timeout := s.connTimeout()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	lifetimeDeadline := time.Now().Add(s.maxConnLifetime())
+	setBoundedDeadline := func() bool {
+		now := time.Now()
+		if !now.Before(lifetimeDeadline) {
+			return false
+		}
+		dl := now.Add(timeout)
+		if lifetimeDeadline.Before(dl) {
+			dl = lifetimeDeadline
+		}
+		_ = conn.SetDeadline(dl)
+		return true
+	}
+	if !setBoundedDeadline() {
+		return
+	}
 
 	// Explicitly drive TLS handshake under timeout so non-TLS or invalid clients fail fast.
 	if tlsConn, ok := conn.(*tls.Conn); ok {
@@ -457,13 +619,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 
 	baseIV := initPkt[:IVSize]
 	maxAge := s.maxPacketAge()
-	replayWindow := maxAge
-	if replayWindow <= 0 {
-		replayWindow = DefaultMaxPacketAge
-	}
+	// The timestamp check accepts |now - ts| <= maxAge (a full 2*maxAge span),
+	// so replay entries must live for 2*maxAge to prevent replays at T+maxAge+1s.
+	replayWindow := 2 * maxAge
+	maxPackets := uint64(s.maxPacketsPerConn())
+	handlerTimeout := s.handlerTimeout()
 
-	for pktIdx := uint64(0); ; pktIdx++ {
-		_ = conn.SetDeadline(time.Now().Add(timeout))
+	for pktIdx := uint64(0); pktIdx < maxPackets; pktIdx++ {
+		if !setBoundedDeadline() {
+			return
+		}
 		var raw [DataPacketSize]byte
 		if _, err := io.ReadFull(conn, raw[:]); err != nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
@@ -489,30 +654,24 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 
 		pktNow := s.clockOrReal().Now()
-		if maxAge > 0 {
-			delta := pktNow.Sub(pkt.Timestamp)
-			if delta < 0 {
-				delta = -delta
-			}
-			if delta > maxAge {
-				s.staleTimestamp.Add(1)
-				s.rejected.Add(1)
-				s.logger().Warn("nsca packet outside replay window",
-					"remote", conn.RemoteAddr(),
-					"delta", delta,
-					"max_age", maxAge,
-					"err", ErrTimestampOutOfRange,
-				)
-				return
-			}
+		delta := pktNow.Sub(pkt.Timestamp)
+		if delta < 0 {
+			delta = -delta
+		}
+		if delta > maxAge {
+			s.staleTimestamp.Add(1)
+			s.rejected.Add(1)
+			s.logger().Warn("nsca packet outside replay window",
+				"remote", conn.RemoteAddr(),
+				"delta", delta,
+				"max_age", maxAge,
+				"err", ErrTimestampOutOfRange,
+			)
+			return
 		}
 
-		// Reject duplicate (timestamp, crc32, payloadHash) replays within the replay window.
-		rKey := replayKey{
-			timestamp:   binary.BigEndian.Uint32(raw[8:12]),
-			crc32:       binary.BigEndian.Uint32(raw[4:8]),
-			payloadHash: sha256.Sum256(raw[:]),
-		}
+		// Hash canonical decoded fields so padding/post-NUL byte tampering cannot bypass replay protection.
+		rKey := computeReplayKey(pkt, binary.BigEndian.Uint32(raw[8:12]))
 		if s.replayGuard().checkAndRecord(rKey, pktNow, replayWindow) {
 			s.replayed.Add(1)
 			s.rejected.Add(1)
@@ -526,7 +685,10 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 
 		if s.OnCheck != nil {
-			if err := s.OnCheck(ctx, pkt); err != nil {
+			hCtx, hCancel := context.WithTimeout(ctx, handlerTimeout)
+			err := s.OnCheck(hCtx, pkt)
+			hCancel()
+			if err != nil {
 				s.rejected.Add(1)
 				s.logger().Warn("nsca OnCheck handler failed", "host", pkt.HostName, "service", pkt.ServiceDesc, "err", err)
 				continue
@@ -534,6 +696,30 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 		s.accepted.Add(1)
 	}
+}
+
+func computeReplayKey(pkt Packet, wireTS uint32) replayKey {
+	h := sha256.New()
+	var hdr [6]byte
+	binary.BigEndian.PutUint32(hdr[0:4], wireTS)
+	binary.BigEndian.PutUint16(hdr[4:6], uint16(int16(pkt.ReturnCode)))
+	h.Write(hdr[:])
+	writeLenPrefixed(h, pkt.HostName)
+	writeLenPrefixed(h, pkt.ServiceDesc)
+	writeLenPrefixed(h, pkt.PluginOutput)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return replayKey{
+		timestamp:   wireTS,
+		payloadHash: sum,
+	}
+}
+
+func writeLenPrefixed(w hash.Hash, s string) {
+	var lenBuf [4]byte
+	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
+	w.Write(lenBuf[:])
+	w.Write([]byte(s))
 }
 
 // Send connects to an NSCA v3 server at addr, reads its 132-byte init packet,

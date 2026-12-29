@@ -26,5 +26,10 @@ func runCommandWithTreeCleanup(_ context.Context, cmd *exec.Cmd) error {
 		}
 		return err
 	}
-	return cmd.Run()
+	err := cmd.Run()
+	if cmd.Process != nil {
+		// Kill the entire process group even after normal exit for parity with Windows KILL_ON_JOB_CLOSE.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) //nolint:errcheck // best-effort SIGKILL on process group during timeout/cleanup
+	}
+	return err
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 
@@ -17,51 +16,19 @@ import (
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	arbiterOrBroker := []string{string(domain.RoleArbiter), string(domain.RoleBroker)}
+	anyAuth := rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)
+	roleAuth := rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOrBroker...)
 
-	mux.Handle("GET /rpc/ping", d.wrapAuth(http.HandlerFunc(d.handlePing)))
-	mux.Handle("GET /rpc/topology", d.wrapAuth(http.HandlerFunc(d.handleTopology), arbiterOrBroker...))
-	mux.Handle("POST /rpc/reload", d.wrapAuth(http.HandlerFunc(d.handleReload), arbiterOrBroker...))
-	mux.Handle("GET /rpc/impact-graph", d.wrapAuth(http.HandlerFunc(d.handleImpactGraph), arbiterOrBroker...))
-	mux.Handle("GET /rpc/config-objects", d.wrapAuth(http.HandlerFunc(d.handleConfigObjects), arbiterOrBroker...))
-	mux.Handle("GET /rpc/discovery-rules", d.wrapAuth(http.HandlerFunc(d.handleDiscoveryRules), arbiterOrBroker...))
-	mux.Handle("GET /rpc/files", d.wrapAuth(http.HandlerFunc(d.handleGetFiles), arbiterOrBroker...))
-	mux.Handle("PUT /rpc/files", d.wrapAuth(http.HandlerFunc(d.handlePutFile), arbiterOrBroker...))
-	mux.Handle("DELETE /rpc/files", d.wrapAuth(http.HandlerFunc(d.handleDeleteFile), arbiterOrBroker...))
+	mux.Handle("GET /rpc/ping", anyAuth(http.HandlerFunc(d.handlePing)))
+	mux.Handle("GET /rpc/topology", roleAuth(http.HandlerFunc(d.handleTopology)))
+	mux.Handle("POST /rpc/reload", roleAuth(http.HandlerFunc(d.handleReload)))
+	mux.Handle("GET /rpc/impact-graph", roleAuth(http.HandlerFunc(d.handleImpactGraph)))
+	mux.Handle("GET /rpc/config-objects", roleAuth(http.HandlerFunc(d.handleConfigObjects)))
+	mux.Handle("GET /rpc/discovery-rules", roleAuth(http.HandlerFunc(d.handleDiscoveryRules)))
+	mux.Handle("GET /rpc/files", roleAuth(http.HandlerFunc(d.handleGetFiles)))
+	mux.Handle("PUT /rpc/files", roleAuth(http.HandlerFunc(d.handlePutFile)))
+	mux.Handle("DELETE /rpc/files", roleAuth(http.HandlerFunc(d.handleDeleteFile)))
 	return rpc.RequestIDMiddleware(mux)
-}
-
-func envAllowInsecureRPC() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("SHINKEN_ALLOW_INSECURE_RPC")))
-	return v == "1" || v == "true" || v == "yes"
-}
-
-func (d *Daemon) wrapAuth(next http.Handler, allowedRoles ...string) http.Handler {
-	opts := d.opts.AuthOptions
-	if d.opts.Token == "" && len(opts.RoleTokens) == 0 && !opts.RequireMTLS && !opts.AllowInsecure && !opts.AllowLoopback {
-		opts.AllowLoopback = true
-		if envAllowInsecureRPC() {
-			opts.AllowInsecure = true
-		}
-	}
-
-	enforceRoles := len(allowedRoles) > 0 && (len(opts.RoleTokens) > 0 || opts.RequireMTLS || len(opts.AllowedRoles) > 0)
-	if enforceRoles {
-		opts.AllowedRoles = allowedRoles
-		return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, next)
-	}
-
-	inner := next
-	if len(allowedRoles) > 0 {
-		roleGuard := rpc.RoleAuthMiddleware(allowedRoles...)(next)
-		inner = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.TrimSpace(r.Header.Get(rpc.RoleHeader)) != "" || (r.TLS != nil && len(r.TLS.VerifiedChains) > 0) {
-				roleGuard.ServeHTTP(w, r)
-				return
-			}
-			next.ServeHTTP(w, r)
-		})
-	}
-	return rpc.AuthMiddlewareWithOptions(d.opts.Token, opts, inner)
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {

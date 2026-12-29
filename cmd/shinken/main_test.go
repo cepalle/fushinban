@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"math/big"
 	"net"
 	"net/http"
@@ -907,12 +908,18 @@ func TestOutboxAdapter_ForwardsAllMethods(t *testing.T) {
 	if err != nil || len(pending) != 1 || pending[0].ID != "ob-1" || pending[0].Request.HostName != "web-01" {
 		t.Fatalf("LoadPendingOutbox = (%+v, %v)", pending, err)
 	}
-	forHosts, err := adapter.LoadPendingOutboxForHosts(ctx, []string{"web-01"}, 10)
-	if err != nil || len(forHosts) != 1 || forHosts[0].ID != "ob-1" {
-		t.Fatalf("LoadPendingOutboxForHosts = (%+v, %v)", forHosts, err)
+	// Claim semantics: ob-1 is already claimed and must not be returned again while its claim is active.
+	claimedAgain, err := adapter.LoadPendingOutboxForHosts(ctx, []string{"web-01"}, 10)
+	if err != nil || len(claimedAgain) != 0 {
+		t.Fatalf("expected ob-1 to stay claimed across immediate LoadPendingOutboxForHosts, got (%+v, %v)", claimedAgain, err)
 	}
+	// MarkOutboxRetry releases the claim so LoadPendingOutboxForHosts can pick ob-1 back up.
 	if err := adapter.MarkOutboxRetry(ctx, "ob-1", "transient smtp error", time.Now().Add(-time.Second), false); err != nil {
 		t.Fatalf("MarkOutboxRetry: %v", err)
+	}
+	forHosts, err := adapter.LoadPendingOutboxForHosts(ctx, []string{"web-01"}, 10)
+	if err != nil || len(forHosts) != 1 || forHosts[0].ID != "ob-1" {
+		t.Fatalf("LoadPendingOutboxForHosts after retry release = (%+v, %v)", forHosts, err)
 	}
 	if err := adapter.MarkOutboxDelivered(ctx, "ob-1"); err != nil {
 		t.Fatalf("MarkOutboxDelivered: %v", err)
@@ -927,7 +934,7 @@ func TestNewHTTPServer_Timeouts(t *testing.T) {
 	h := http.NewServeMux()
 	sseSrv := newHTTPServer(":8090", h, nil, true)
 	if sseSrv.ReadHeaderTimeout != 5*time.Second || sseSrv.ReadTimeout != 30*time.Second ||
-		sseSrv.IdleTimeout != 60*time.Second || sseSrv.MaxHeaderBytes != 1<<20 || sseSrv.WriteTimeout != 0 {
+		sseSrv.IdleTimeout != 60*time.Second || sseSrv.MaxHeaderBytes != 1<<20 || sseSrv.WriteTimeout != 60*time.Second {
 		t.Fatalf("unexpected SSE server timeouts: %+v", sseSrv)
 	}
 
@@ -1224,4 +1231,442 @@ func TestAPIFlags_PacksDirOverlayWiredToServer(t *testing.T) {
 	if !found {
 		t.Fatalf("expected cli-overlay pack from --packs-dir in GET /api/v1/packs, got %+v", listed)
 	}
+}
+
+func TestFailClosed_NSCANonLoopback(t *testing.T) {
+	t.Setenv("SHINKEN_NSCA_ALLOWED_CIDRS", "")
+	t.Setenv("SHINKEN_NSCA_TLS_CERT", "")
+	t.Setenv("SHINKEN_NSCA_TLS_KEY", "")
+	t.Setenv("SHINKEN_NSCA_TLS_CA", "")
+	t.Setenv("SHINKEN_ALLOW_INSECURE_NSCA", "false")
+
+	// Rejected non-loopback addresses without CIDRs, mTLS CA, or explicit allow-insecure flag.
+	for _, addr := range []string{"0.0.0.0:5667", ":5667", "[::]:5667", "10.0.0.5:5667"} {
+		cfg := &nscaFlags{Addr: addr}
+		if _, _, err := cfg.prepare(); err == nil || !strings.Contains(err.Error(), "SHINKEN_ALLOW_INSECURE_NSCA") {
+			t.Fatalf("addr %q: expected fail-closed NSCA error, got %v", addr, err)
+		}
+	}
+
+	// Loopback and disabled addresses allowed without CIDRs/CA.
+	for _, addr := range []string{"", "127.0.0.1:5667", "[::1]:5667", "localhost:5667"} {
+		cfg := &nscaFlags{Addr: addr}
+		if _, _, err := cfg.prepare(); err != nil {
+			t.Fatalf("addr %q: unexpected error: %v", addr, err)
+		}
+	}
+
+	// Non-loopback allowed when AllowedCIDRs is set.
+	if cidrs, _, err := (&nscaFlags{Addr: "0.0.0.0:5667", AllowedCIDRs: "10.0.0.0/8,192.168.1.10"}).prepare(); err != nil || len(cidrs) != 2 {
+		t.Fatalf("expected non-loopback allowed with CIDR list, got cidrs=%v err=%v", cidrs, err)
+	}
+
+	// Invalid CIDR fails closed.
+	if _, _, err := (&nscaFlags{Addr: "127.0.0.1:5667", AllowedCIDRs: "not-a-cidr"}).prepare(); err == nil || !strings.Contains(err.Error(), "nsca-allowed-cidrs") {
+		t.Fatalf("expected invalid --nsca-allowed-cidrs error, got %v", err)
+	}
+
+	// Non-loopback allowed with mTLS CA + cert/key.
+	certPath, keyPath := writeSelfSignedTestCert(t)
+	if _, tlsCfg, err := (&nscaFlags{Addr: "0.0.0.0:5667", TLSCert: certPath, TLSKey: keyPath, TLSCA: certPath}).prepare(); err != nil || tlsCfg == nil {
+		t.Fatalf("expected non-loopback allowed with mTLS CA, got tlsCfg=%v err=%v", tlsCfg, err)
+	}
+
+	// Non-loopback allowed with explicit AllowInsecureNSCA.
+	if _, _, err := (&nscaFlags{Addr: "0.0.0.0:5667", AllowInsecureNSCA: true}).prepare(); err != nil {
+		t.Fatalf("expected non-loopback allowed with AllowInsecureNSCA=true, got %v", err)
+	}
+
+	// End-to-end receiver & all-in-one CLIs fail closed on non-loopback --nsca-addr.
+	t.Setenv("SHINKEN_JWT_SECRET", strings.Repeat("n", 32))
+	for _, args := range [][]string{
+		{"receiver", "--listen", "127.0.0.1:0", "--nsca-addr", "0.0.0.0:5667"},
+		{"all-in-one", "--dev-mode", "--nsca-addr", "0.0.0.0:5667"},
+	} {
+		var stdout, stderr bytes.Buffer
+		err := run(args, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "SHINKEN_ALLOW_INSECURE_NSCA") {
+			t.Fatalf("run(%v): expected fail-closed NSCA error, got %v", args, err)
+		}
+	}
+}
+
+func TestFailClosed_DefaultOrShortAdminPassword(t *testing.T) {
+	t.Setenv("SHINKEN_DEV_MODE", "false")
+	t.Setenv("SHINKEN_JWT_SECRET", strings.Repeat("a", 32))
+
+	for _, bad := range []string{"", defaultAdminPassword, "short7"} {
+		cfg := &apiFlags{
+			DevMode:       false,
+			JWTSecret:     strings.Repeat("a", 32),
+			AdminPassword: bad,
+		}
+		if _, _, _, err := cfg.validateAndPrepare(nil); err == nil || !strings.Contains(err.Error(), "SHINKEN_ADMIN_PASSWORD") {
+			t.Fatalf("password %q: expected fail-closed admin password error when !DevMode, got %v", bad, err)
+		}
+	}
+
+	// Valid non-default >= 8-byte password succeeds when !DevMode.
+	cfg := &apiFlags{
+		DevMode:       false,
+		JWTSecret:     strings.Repeat("a", 32),
+		AdminPassword: "StrongPassword!1",
+	}
+	if _, _, _, err := cfg.validateAndPrepare(nil); err != nil {
+		t.Fatalf("expected strong password to succeed when !DevMode, got %v", err)
+	}
+
+	// DevMode permits defaultAdminPassword for local development.
+	devCfg := &apiFlags{
+		DevMode:       true,
+		JWTSecret:     strings.Repeat("a", 32),
+		AdminPassword: defaultAdminPassword,
+	}
+	if _, _, _, err := devCfg.validateAndPrepare(nil); err != nil {
+		t.Fatalf("expected default password allowed when DevMode=true, got %v", err)
+	}
+
+	// Passwords > 72 bytes rejected before bcrypt in both production and DevMode.
+	for _, devMode := range []bool{false, true} {
+		tooLong := &apiFlags{
+			DevMode:       devMode,
+			JWTSecret:     strings.Repeat("a", 32),
+			AdminPassword: strings.Repeat("p", 73),
+		}
+		if _, _, _, err := tooLong.validateAndPrepare(nil); err == nil || !strings.Contains(err.Error(), "72 bytes") {
+			t.Fatalf("devMode=%v: expected >72-byte admin password error, got %v", devMode, err)
+		}
+	}
+}
+
+func TestEnvHelpers_InvalidValuesPreserveFallbackAndWarn(t *testing.T) {
+	var logBuf bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	defer slog.SetDefault(orig)
+
+	// envBool preserves fallback=true on invalid input and parses valid ParseBool + yes/no/on/off values.
+	t.Setenv("SHINKEN_TEST_BOOL", "maybe")
+	if got := envBool("SHINKEN_TEST_BOOL", true); !got {
+		t.Fatal("expected envBool to preserve fallback=true on invalid value")
+	}
+	for _, tc := range []struct {
+		val  string
+		fb   bool
+		want bool
+	}{
+		{"false", true, false},
+		{"TRUE", false, true},
+		{"0", true, false},
+		{"yes", false, true},
+		{"YES", false, true},
+		{"on", false, true},
+		{"ON", false, true},
+		{"no", true, false},
+		{"No", true, false},
+		{"off", true, false},
+		{"OFF", true, false},
+	} {
+		t.Setenv("SHINKEN_TEST_BOOL", tc.val)
+		if got := envBool("SHINKEN_TEST_BOOL", tc.fb); got != tc.want {
+			t.Fatalf("envBool(%q, %v) = %v, want %v", tc.val, tc.fb, got, tc.want)
+		}
+	}
+
+	t.Setenv("SHINKEN_TEST_INT", "notanint")
+	if got := envInt("SHINKEN_TEST_INT", 42); got != 42 {
+		t.Fatalf("envInt fallback = %d, want 42", got)
+	}
+	t.Setenv("SHINKEN_TEST_DUR", "notadur")
+	if got := envDuration("SHINKEN_TEST_DUR", 5*time.Second); got != 5*time.Second {
+		t.Fatalf("envDuration fallback = %v, want 5s", got)
+	}
+
+	out := logBuf.String()
+	for _, want := range []string{"SHINKEN_TEST_BOOL", "SHINKEN_TEST_INT", "SHINKEN_TEST_DUR"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected warning log mentioning %s, got:\n%s", want, out)
+		}
+	}
+}
+
+func TestAPIFlags_OIDCAllowHS256WiredFromEnv(t *testing.T) {
+	cfg := &apiFlags{}
+	t.Setenv("SHINKEN_OIDC_ALLOW_HS256", "")
+	if cfg.oidcConfig().AllowHS256 {
+		t.Fatal("expected AllowHS256 default false")
+	}
+	t.Setenv("SHINKEN_OIDC_ALLOW_HS256", "yes")
+	if !cfg.oidcConfig().AllowHS256 {
+		t.Fatal("expected AllowHS256=true when SHINKEN_OIDC_ALLOW_HS256=yes")
+	}
+}
+
+func TestArbiterAndReactionnerNewFlags(t *testing.T) {
+	t.Setenv("SHINKEN_SATELLITES_FILE", "/tmp/satellites.cfg")
+	t.Setenv("SHINKEN_EXCLUDE_CANONICAL_FILES", "local.cfg, extra/node.cfg")
+	t.Setenv("SHINKEN_RPC_TOKEN", "arbiter-token")
+	t.Setenv("SHINKEN_RPC_TLS_CA", "/nonexistent/ca.pem")
+
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"arbiter", "--listen", "0.0.0.0:17779", "--satellites-file", "/tmp/override-sat.cfg", "--exclude-canonical-files", "a.cfg,b.cfg"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "rpc tls") {
+		t.Fatalf("expected arbiter flag parse to succeed and fail at rpc tls, got: %v", err)
+	}
+
+	// reactionner validates --notifier-allowed-cidrs and accepts --allow-private-notifiers.
+	t.Setenv("SHINKEN_RPC_TLS_CA", "")
+	stdout.Reset()
+	stderr.Reset()
+	err = run([]string{"reactionner", "--listen", "127.0.0.1:0", "--notifier-allowed-cidrs", "bad-cidr"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "notifier-allowed-cidrs") {
+		t.Fatalf("expected invalid --notifier-allowed-cidrs error, got: %v", err)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	err = run([]string{"reactionner", "--listen", "127.0.0.1:0", "--notifier-allowed-cidrs", "10.0.0.0/8", "--allow-private-notifiers", "--log-format", "invalid"}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "invalid log format") {
+		t.Fatalf("expected reactionner notifier flags to parse cleanly, got: %v", err)
+	}
+}
+
+func TestRunDiscover_AllowedCIDRsAndAllowLoopback(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	// Invalid --allowed-cidrs rejected as usageError.
+	var stdout, stderr bytes.Buffer
+	err = run([]string{"discover", "--targets", "127.0.0.1", "--allowed-cidrs", "not-a-cidr"}, &stdout, &stderr)
+	var uErr usageError
+	if err == nil || !errors.As(err, &uErr) || !strings.Contains(err.Error(), "allowed-cidrs") {
+		t.Fatalf("expected usageError for invalid --allowed-cidrs, got %T: %v", err, err)
+	}
+
+	// Explicit --allowed-cidrs permits scanning 127.0.0.1.
+	stdout.Reset()
+	stderr.Reset()
+	err = run([]string{"discover", "--targets", "127.0.0.1", "--ports", strings.TrimSpace(strings.TrimPrefix(ln.Addr().String(), "127.0.0.1:")), "--allowed-cidrs", "127.0.0.1/32"}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("discover with --allowed-cidrs 127.0.0.1/32 failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "127.0.0.1") {
+		t.Fatalf("expected discovered host 127.0.0.1 in output:\n%s", stdout.String())
+	}
+
+	// --allow-loopback combined with --allowed-cidrs does not clobber AllowLoopback.
+	stdout.Reset()
+	stderr.Reset()
+	portStr := strings.TrimSpace(strings.TrimPrefix(ln.Addr().String(), "127.0.0.1:"))
+	if port <= 0 || portStr == "" {
+		t.Fatal("invalid ephemeral port")
+	}
+	err = run([]string{"discover", "--targets", "127.0.0.1", "--ports", portStr, "--allowed-cidrs", "10.0.0.0/8", "--allow-loopback"}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("discover with --allowed-cidrs + --allow-loopback failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "127.0.0.1") {
+		t.Fatalf("expected discovered host 127.0.0.1 with --allow-loopback:\n%s", stdout.String())
+	}
+}
+
+func TestRunMigrateConfig_TargetModeAndJSONOnValidationError(t *testing.T) {
+	srcDir := t.TempDir()
+	brokenLegacy := `
+define host {
+	host_name     legacy-web
+	address       10.0.0.10
+	check_command missing_check_cmd
+}
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "hosts.cfg"), []byte(brokenLegacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Invalid --target-mode rejected with usageError.
+	var stdout, stderr bytes.Buffer
+	err := run([]string{"migrate-config", "--from", srcDir, "--target-mode", "standalone"}, &stdout, &stderr)
+	var uErr usageError
+	if err == nil || !errors.As(err, &uErr) || !strings.Contains(err.Error(), "target-mode") {
+		t.Fatalf("expected usageError for invalid --target-mode, got %T: %v", err, err)
+	}
+
+	// Valid --target-mode with validation error still writes --json report AND returns error.
+	outDir := filepath.Join(t.TempDir(), "migrated")
+	stdout.Reset()
+	stderr.Reset()
+	err = run([]string{"migrate-config", "--from", srcDir, "--to", outDir, "--target-mode", "cluster", "--json"}, &stdout, &stderr)
+	if err == nil {
+		t.Fatal("expected migrate-config to return validation error")
+	}
+	var report struct {
+		Validation struct {
+			Valid bool `json:"valid"`
+		} `json:"validation"`
+	}
+	if decErr := json.Unmarshal(stdout.Bytes(), &report); decErr != nil {
+		t.Fatalf("expected JSON report emitted even on validation error, got decode error %v, stdout=%q", decErr, stdout.String())
+	}
+	if report.Validation.Valid {
+		t.Fatalf("expected report.validation.valid=false, got stdout=%s", stdout.String())
+	}
+}
+
+func TestRunOrderedLifecycle_EarlyNilExitAndInstantSSEShutdownAndDrainBound(t *testing.T) {
+	// 1. Early nil exit from daemonRun triggers shutdown promptly.
+	t.Run("daemon_early_nil_exit", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := newHTTPServer(ln.Addr().String(), http.NewServeMux(), nil, false)
+		auxCanceled := make(chan struct{})
+		t0 := time.Now()
+		err = runOrderedLifecycle(
+			context.Background(),
+			[]managedHTTPServer{{srv: srv, ln: ln}},
+			[]managedAuxListener{{
+				run: func(auxCtx context.Context) error {
+					<-auxCtx.Done()
+					close(auxCanceled)
+					return nil
+				},
+			}},
+			func(context.Context) error { return nil },
+			time.Second,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		select {
+		case <-auxCanceled:
+		default:
+			t.Fatal("expected aux listener canceled on daemonRun early nil exit")
+		}
+		if time.Since(t0) > time.Second {
+			t.Fatalf("expected prompt exit, took %v", time.Since(t0))
+		}
+	})
+
+	// 2. Early nil exit from auxListener triggers shutdown promptly.
+	t.Run("aux_early_nil_exit", func(t *testing.T) {
+		daemonCanceled := make(chan struct{})
+		t0 := time.Now()
+		err := runOrderedLifecycle(
+			context.Background(),
+			nil,
+			[]managedAuxListener{{
+				run: func(context.Context) error { return nil },
+			}},
+			func(daemonCtx context.Context) error {
+				<-daemonCtx.Done()
+				close(daemonCanceled)
+				return nil
+			},
+			time.Second,
+		)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		select {
+		case <-daemonCanceled:
+		default:
+			t.Fatal("expected daemon canceled on auxListener early nil exit")
+		}
+		if time.Since(t0) > time.Second {
+			t.Fatalf("expected prompt exit, took %v", time.Since(t0))
+		}
+	})
+
+	// 3. BaseContext canceled at Phase 1 start makes SSE handler exit immediately (not after 5s timeout).
+	t.Run("base_context_instant_sse_shutdown", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqStarted := make(chan struct{})
+		reqDone := make(chan struct{})
+		srv := newHTTPServer(ln.Addr().String(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			close(reqStarted)
+			<-r.Context().Done()
+			close(reqDone)
+		}), nil, true)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- runOrderedLifecycle(ctx, []managedHTTPServer{{srv: srv, ln: ln}}, nil, nil, 5*time.Second)
+		}()
+
+		clientDone := make(chan struct{})
+		go func() {
+			defer close(clientDone)
+			resp, err := http.Get("http://" + ln.Addr().String())
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+
+		<-reqStarted
+		t0 := time.Now()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatalf("runOrderedLifecycle error: %v", err)
+		}
+		elapsed := time.Since(t0)
+		<-reqDone
+		<-clientDone
+		if elapsed > time.Second {
+			t.Fatalf("expected instant BaseContext SSE cancellation, took %v (shutdownTimeout=5s)", elapsed)
+		}
+	})
+
+	// 4. Phase 2 daemonWG.Wait is bounded by daemonDrainTimeout.
+	t.Run("phase2_drain_timeout_bounded", func(t *testing.T) {
+		orig := daemonDrainTimeout
+		daemonDrainTimeout = 80 * time.Millisecond
+		defer func() { daemonDrainTimeout = orig }()
+
+		release := make(chan struct{})
+		defer close(release)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		t0 := time.Now()
+		err := runOrderedLifecycle(
+			ctx,
+			nil,
+			nil,
+			func(context.Context) error {
+				<-release
+				return nil
+			},
+			50*time.Millisecond,
+		)
+		elapsed := time.Since(t0)
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("expected bounded drain timeout error, got %v", err)
+		}
+		if elapsed > time.Second {
+			t.Fatalf("expected drain timeout ~80ms, took %v", elapsed)
+		}
+	})
 }

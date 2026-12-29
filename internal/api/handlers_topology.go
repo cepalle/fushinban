@@ -6,8 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"reflect"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,7 +18,7 @@ import (
 
 const (
 	defaultImpactMaxNodes = 500
-	maxImpactMaxNodes     = 5000
+	maxImpactMaxNodes     = 1000
 	defaultImpactRadius   = 2
 	maxImpactRadius       = 10
 )
@@ -41,6 +39,10 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
+	if s.stateStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
 	q := r.URL.Query()
 	rootParam := strings.TrimSpace(q.Get("root"))
 
@@ -80,11 +82,13 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		hosts    []domain.HostStatus
-		services []domain.ServiceStatus
-		err      error
+		hosts           []domain.HostStatus
+		services        []domain.ServiceStatus
+		err             error
+		isSubgraphStore bool
 	)
-	if ks, ok := s.stateStore.(store.KeysetStateStore); ok {
+	if ks, ok := s.stateStore.(store.ImpactSubgraphStore); ok {
+		isSubgraphStore = true
 		hosts, services, err = ks.ListImpactSubgraph(r.Context(), rootParam, maxNodes)
 		if err != nil {
 			s.writeInternalError(w, r, "impact graph subgraph query failed", err)
@@ -230,6 +234,9 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			if len(queue) > 0 && len(kept) >= maxNodes {
+				truncated = true
+			}
 
 			keptSet := make(map[string]bool, len(kept))
 			for _, n := range kept {
@@ -272,6 +279,8 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		}
 		nodes = kept
 		edgeList = filteredEdges
+	} else if isSubgraphStore && len(nodes) >= maxNodes {
+		truncated = true
 	}
 
 	resp := map[string]any{
@@ -284,18 +293,6 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
-
-var (
-	secretFlagRe     = regexp.MustCompile(`(?i)(\s|^)(-[PuAa]|--(?:password|passwd|pass|token|secret|api-key|apikey|auth-token|auth-pass|priv-pass|auth|bearer|community))(\s+|=)([^\s'"]+|'[^']*'|"[^"]*")`)
-	snmpSecretFlagRe = regexp.MustCompile(`(\s|^)(-[CAX])(\s+|=)([^\s'"]+|'[^']*'|"[^"]*")`)
-	secretKVRe       = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|client_secret|auth[_-]?token|passphrase|community|webhook|x-api-key|x-auth-token)\s*([:=])\s*([^\s,'";]+)`)
-	secretURLCreds   = regexp.MustCompile(`(://[^/\s:@]+:)([^/\s@]+)(@)`)
-	bearerTokenRe    = regexp.MustCompile(`(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{6,})`)
-	basicAuthRe      = regexp.MustCompile(`(?i)(basic\s+)([A-Za-z0-9+/=]{4,})`)
-	nagiosBangArgsRe = regexp.MustCompile(`^([A-Za-z0-9_.:/-]+)(![^\r\n]+)$`)
-	secretPassKeyRe  = regexp.MustCompile(`(?i)(?:^|[^a-z])pass(?:[^a-z]|$)|pass(?:wd|word|phrase)|[a-z0-9]Pass(?:$|[A-Z_])`)
-	secretAuthKeyRe  = regexp.MustCompile(`(?i)auth`)
-)
 
 func (s *Server) expandRootedSubgraphFromEdges(
 	r *http.Request,
@@ -380,261 +377,6 @@ func (s *Server) expandRootedSubgraphFromEdges(
 		}
 	}
 	return hosts, services
-}
-
-func isViewerRole(role string) bool {
-	return role != "admin" && role != "operator"
-}
-
-func isSecretKey(k string) bool {
-	lk := strings.ToLower(strings.TrimSpace(k))
-	if lk == "" {
-		return false
-	}
-	for _, marker := range []string{
-		"community", "password", "passwd", "pwd", "secret", "token",
-		"webhook", "access_key", "accesskey", "private_key", "privatekey",
-		"api_key", "apikey", "passphrase", "credential", "authorization",
-	} {
-		if strings.Contains(lk, marker) {
-			return true
-		}
-	}
-	if secretPassKeyRe.MatchString(strings.TrimSpace(k)) {
-		return true
-	}
-	if secretAuthKeyRe.MatchString(lk) && lk != "author" && lk != "authority" {
-		return true
-	}
-	return false
-}
-
-func redactSecretString(s string) string {
-	if s == "" {
-		return s
-	}
-	if m := nagiosBangArgsRe.FindStringSubmatch(s); len(m) == 3 {
-		parts := strings.Split(m[2], "!")
-		var b strings.Builder
-		b.WriteString(m[1])
-		for _, part := range parts[1:] {
-			b.WriteByte('!')
-			if part != "" {
-				b.WriteString("[REDACTED]")
-			}
-		}
-		return b.String()
-	}
-	out := secretURLCreds.ReplaceAllString(s, "${1}[REDACTED]${3}")
-	out = snmpSecretFlagRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")
-	out = secretFlagRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")
-	out = secretKVRe.ReplaceAllString(out, "${1}${2}[REDACTED]")
-	out = bearerTokenRe.ReplaceAllString(out, "${1}[REDACTED]")
-	out = basicAuthRe.ReplaceAllString(out, "${1}[REDACTED]")
-	return out
-}
-
-func redactCustomVars(vars map[string]string) map[string]string {
-	if len(vars) == 0 {
-		return vars
-	}
-	cp := make(map[string]string, len(vars))
-	for k, v := range vars {
-		if isSecretKey(k) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(k)), "$USER") {
-			cp[k] = "[REDACTED]"
-		} else {
-			cp[k] = redactSecretString(v)
-		}
-	}
-	return cp
-}
-
-func redactHostForRole(h domain.HostStatus, role string) domain.HostStatus {
-	if !isViewerRole(role) {
-		return h
-	}
-	if h.CheckCommand != "" {
-		h.CheckCommand = "[REDACTED]"
-	}
-	if h.EventHandler != "" {
-		h.EventHandler = "[REDACTED]"
-	}
-	if len(h.CustomVars) > 0 {
-		h.CustomVars = redactCustomVars(h.CustomVars)
-	}
-	return h
-}
-
-func redactHostsForRole(hosts []domain.HostStatus, role string) []domain.HostStatus {
-	if !isViewerRole(role) || len(hosts) == 0 {
-		return hosts
-	}
-	out := make([]domain.HostStatus, len(hosts))
-	for i, h := range hosts {
-		out[i] = redactHostForRole(h, role)
-	}
-	return out
-}
-
-func redactServiceForRole(svc domain.ServiceStatus, role string) domain.ServiceStatus {
-	if !isViewerRole(role) {
-		return svc
-	}
-	if svc.CheckCommand != "" {
-		svc.CheckCommand = "[REDACTED]"
-	}
-	if svc.EventHandler != "" {
-		svc.EventHandler = "[REDACTED]"
-	}
-	if len(svc.CustomVars) > 0 {
-		svc.CustomVars = redactCustomVars(svc.CustomVars)
-	}
-	return svc
-}
-
-func redactServicesForRole(svcs []domain.ServiceStatus, role string) []domain.ServiceStatus {
-	if !isViewerRole(role) || len(svcs) == 0 {
-		return svcs
-	}
-	out := make([]domain.ServiceStatus, len(svcs))
-	for i, svc := range svcs {
-		out[i] = redactServiceForRole(svc, role)
-	}
-	return out
-}
-
-func redactStreamValue(key string, v any) any {
-	lk := strings.ToLower(strings.TrimSpace(key))
-	if lk == "check_command" || lk == "event_handler" {
-		if s, ok := v.(string); ok && s != "" {
-			return "[REDACTED]"
-		}
-	}
-	if lk == "custom_vars" {
-		if m, ok := v.(map[string]any); ok {
-			cp := make(map[string]any, len(m))
-			for mk, mv := range m {
-				if isSecretKey(mk) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(mk)), "$USER") {
-					cp[mk] = "[REDACTED]"
-				} else if s, ok := mv.(string); ok {
-					cp[mk] = redactSecretString(s)
-				} else {
-					cp[mk] = redactStreamValue(mk, mv)
-				}
-			}
-			return cp
-		}
-	}
-	if isSecretKey(key) {
-		return "[REDACTED]"
-	}
-	switch val := v.(type) {
-	case map[string]any:
-		cp := make(map[string]any, len(val))
-		for k, item := range val {
-			cp[k] = redactStreamValue(k, item)
-		}
-		return cp
-	case []any:
-		cp := make([]any, len(val))
-		for i, item := range val {
-			cp[i] = redactStreamValue("", item)
-		}
-		return cp
-	case string:
-		return redactSecretString(val)
-	default:
-		return v
-	}
-}
-
-func redactStreamEventJSON(raw []byte) []byte {
-	var ev domain.StreamEvent
-	if err := json.Unmarshal(raw, &ev); err != nil {
-		return raw
-	}
-	if len(ev.Data) == 0 {
-		return raw
-	}
-	var payload any
-	if err := json.Unmarshal(ev.Data, &payload); err != nil {
-		return raw
-	}
-	ev.Data = mustJSON(redactStreamValue("", payload))
-	out, err := json.Marshal(ev)
-	if err != nil {
-		return raw
-	}
-	return out
-}
-
-func redactConfigValue(key string, v any) any {
-	if strings.EqualFold(key, "user_macros") {
-		if m, ok := v.(map[string]any); ok {
-			cp := make(map[string]any, len(m))
-			for mk := range m {
-				cp[mk] = "[REDACTED]"
-			}
-			return cp
-		}
-		if m, ok := v.(map[string]string); ok {
-			cp := make(map[string]string, len(m))
-			for mk := range m {
-				cp[mk] = "[REDACTED]"
-			}
-			return cp
-		}
-	}
-	if isSecretKey(key) {
-		return "[REDACTED]"
-	}
-	switch val := v.(type) {
-	case map[string]any:
-		cp := make(map[string]any, len(val))
-		for k, item := range val {
-			cp[k] = redactConfigValue(k, item)
-		}
-		return cp
-	case map[string]string:
-		cp := make(map[string]string, len(val))
-		for k, item := range val {
-			if isSecretKey(k) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(k)), "$USER") {
-				cp[k] = "[REDACTED]"
-			} else {
-				cp[k] = redactSecretString(item)
-			}
-		}
-		return cp
-	case []any:
-		cp := make([]any, len(val))
-		for i, item := range val {
-			cp[i] = redactConfigValue("", item)
-		}
-		return cp
-	case string:
-		return redactSecretString(val)
-	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
-		return val
-	default:
-		rv := reflect.ValueOf(val)
-		if rv.Kind() == reflect.Pointer && rv.IsNil() {
-			return nil
-		}
-		switch rv.Kind() {
-		case reflect.Struct, reflect.Slice, reflect.Array, reflect.Map, reflect.Pointer:
-			raw, err := json.Marshal(val)
-			if err != nil {
-				return "[REDACTED]"
-			}
-			var normalized any
-			if err := json.Unmarshal(raw, &normalized); err != nil {
-				return "[REDACTED]"
-			}
-			return redactConfigValue("", normalized)
-		default:
-			return val
-		}
-	}
 }
 
 func extractContactNames(raw any) []string {
@@ -725,7 +467,7 @@ func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {
 		Content  string `json:"content"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_json", "invalid request body")
+		writeDecodeError(w, r, err, "invalid request body")
 		return
 	}
 	if req.Filename == "" {

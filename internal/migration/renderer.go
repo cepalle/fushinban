@@ -4,9 +4,11 @@ package migration
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/config"
 )
@@ -18,22 +20,16 @@ var legacyNoopDirectives = map[string]bool{
 	"failure_prediction_enabled":     true,
 	"obsess_over_host":               true,
 	"obsess_over_service":            true,
-	"check_freshness":                true,
-	"freshness_threshold":            true,
-	"flap_detection_options":         true,
-	"stalking_options":               true,
 	"parallelize_check":              true,
 	"can_submit_commands":            true,
 	"is_admin":                       true,
 	"password":                       true,
-	"pager":                          true,
 	"icon_set":                       true,
 	"poller_tag":                     true,
 	"reactionner_tag":                true,
 	"max_plugins_output_length":      true,
 	"manage_sub_realms":              true,
 	"manage_arbiters":                true,
-	"modules":                        true,
 	"use_ssl":                        true,
 	"hard_ssl_name_check":            true,
 	"data_timeout":                   true,
@@ -65,6 +61,42 @@ func renderNormalizedBlock(
 		}
 		seen[k] = len(entries)
 		entries = append(entries, kv{key: k, val: v})
+	}
+	mergeListEntry := func(k, v string) {
+		idx, ok := seen[k]
+		if !ok {
+			seen[k] = len(entries)
+			entries = append(entries, kv{key: k, val: v})
+			return
+		}
+		cur := strings.TrimSpace(entries[idx].val)
+		nv := strings.TrimSpace(v)
+		if nv == "" {
+			return
+		}
+		if cur == "" || strings.EqualFold(cur, "null") || strings.EqualFold(nv, "null") {
+			entries[idx].val = nv
+			return
+		}
+		keepPlus := strings.HasPrefix(cur, "+")
+		cur = strings.TrimSpace(strings.TrimPrefix(cur, "+"))
+		nv = strings.TrimSpace(strings.TrimPrefix(nv, "+"))
+		seenItem := make(map[string]bool)
+		var combined []string
+		for _, rawList := range []string{cur, nv} {
+			for _, part := range strings.Split(rawList, ",") {
+				item := strings.TrimSpace(part)
+				if item != "" && !seenItem[item] {
+					seenItem[item] = true
+					combined = append(combined, item)
+				}
+			}
+		}
+		joined := strings.Join(combined, ",")
+		if keepPlus && joined != "" {
+			joined = "+" + joined
+		}
+		entries[idx].val = joined
 	}
 
 	orderedDirs := b.Ordered
@@ -173,25 +205,37 @@ func renderNormalizedBlock(
 			continue
 		case "hostgroup_name":
 			if b.Type == "host" {
-				setEntry("hostgroups", v)
+				mergeListEntry("hostgroups", v)
 				continue
 			}
 		case "hostgroups":
-			if b.Type == "service" || b.Type == "hostdependency" || b.Type == "servicedependency" || b.Type == "hostescalation" || b.Type == "serviceescalation" {
-				setEntry("hostgroup_name", v)
+			if b.Type == "host" {
+				mergeListEntry("hostgroups", v)
 				continue
 			}
-		case "service_groups":
-			setEntry("servicegroups", v)
+			if b.Type == "service" || b.Type == "hostdependency" || b.Type == "servicedependency" || b.Type == "hostescalation" || b.Type == "serviceescalation" {
+				mergeListEntry("hostgroup_name", v)
+				continue
+			}
+		case "service_groups", "servicegroups":
+			mergeListEntry("servicegroups", v)
 			continue
 		case "contactgroups":
 			if b.Type == "host" || b.Type == "service" || b.Type == "hostescalation" || b.Type == "serviceescalation" {
-				setEntry("contact_groups", v)
+				mergeListEntry("contact_groups", v)
+				continue
+			}
+			if b.Type == "contact" {
+				mergeListEntry("contactgroups", v)
 				continue
 			}
 		case "contact_groups":
 			if b.Type == "contact" {
-				setEntry("contactgroups", v)
+				mergeListEntry("contactgroups", v)
+				continue
+			}
+			if b.Type == "host" || b.Type == "service" || b.Type == "hostescalation" || b.Type == "serviceescalation" {
+				mergeListEntry("contact_groups", v)
 				continue
 			}
 		}
@@ -249,27 +293,34 @@ func renderNormalizedBlock(
 
 func scaleIntervalValue(val string, intervalScale int) string {
 	v := strings.TrimSpace(val)
-	if v == "" || strings.EqualFold(v, "null") || strings.ContainsAny(v, "smh") {
+	if v == "" || strings.EqualFold(v, "null") || strings.ContainsAny(v, "smhuµn") {
 		return v
 	}
 	n, err := strconv.ParseFloat(v, 64)
-	if err != nil {
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
 		return v
 	}
-	totalSecs := int(n * float64(intervalScale))
 	if intervalScale <= 1 {
 		return v
 	}
-	if totalSecs == 0 {
+	if n == 0 {
 		return "0s"
 	}
-	if totalSecs%3600 == 0 {
-		return fmt.Sprintf("%dh", totalSecs/3600)
+	secs := n * float64(intervalScale)
+	dur := time.Duration(math.Round(secs * float64(time.Second)))
+	if dur <= 0 {
+		return "1ms"
 	}
-	if totalSecs%60 == 0 {
-		return fmt.Sprintf("%dm", totalSecs/60)
+	if dur%time.Hour == 0 {
+		return fmt.Sprintf("%dh", dur/time.Hour)
 	}
-	return fmt.Sprintf("%ds", totalSecs)
+	if dur%time.Minute == 0 {
+		return fmt.Sprintf("%dm", dur/time.Minute)
+	}
+	if dur%time.Second == 0 {
+		return fmt.Sprintf("%ds", dur/time.Second)
+	}
+	return dur.String()
 }
 
 func blockLabel(b *config.RawBlock) string {

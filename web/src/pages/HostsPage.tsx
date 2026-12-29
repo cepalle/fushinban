@@ -2,7 +2,7 @@
 
 import type React from 'react';
 import { useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { Search } from 'lucide-react';
 import { api } from '../api/client';
@@ -11,10 +11,12 @@ import { hostStateName, type HostStatus } from '../api/types';
 import { BusinessImpactBar, ImpactTag, StateBadge, StateTypePill } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { PaginationBar } from '../components/PaginationBar';
+import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useVirtualList } from '../hooks/useVirtualList';
 
 const DEFAULT_PAGE_SIZE = 100;
+const getHostKey = (h: HostStatus) => h.name;
 
 export const HostsPage: React.FC = () => {
   const [q, setQ] = useState('');
@@ -22,111 +24,64 @@ export const HostsPage: React.FC = () => {
   const [unhandled, setUnhandled] = useState(false);
   const debouncedQ = useDebouncedValue(q, 250);
 
-  const [cursorStack, setCursorStack] = useState<string[]>(['']);
-  const [pageIndex, setPageIndex] = useState(0);
-  const [appendedItems, setAppendedItems] = useState<HostStatus[]>([]);
-  const [appendedNextCursor, setAppendedNextCursor] = useState<string | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
-  const [loadMoreError, setLoadMoreError] = useState('');
-
-  const resetPaging = () => {
-    setCursorStack((prev) => (prev.length === 1 && prev[0] === '' ? prev : ['']));
-    setPageIndex((p) => (p === 0 ? p : 0));
-    setAppendedItems((prev) => (prev.length === 0 ? prev : []));
-    setAppendedNextCursor((prev) => (prev === null ? prev : null));
-    setLoadMoreError('');
-  };
-
-  const handleQueryChange = (value: string) => {
-    resetPaging();
-    setQ(value);
-  };
-
-  const handleStateChange = (value: string) => {
-    resetPaging();
-    setState(value);
-  };
-
-  const handleUnhandledChange = (checked: boolean) => {
-    resetPaging();
-    setUnhandled(checked);
-  };
-
-  const currentCursor = cursorStack[pageIndex] ?? '';
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
-  const { data, isLoading, isError, error, isFetching, refetch } = useQuery({
-    queryKey: ['hosts', { q: debouncedQ, state, unhandled, sort: 'impact', limit: DEFAULT_PAGE_SIZE, cursor: currentCursor }],
-    queryFn: () =>
+  const {
+    data,
+    isLoading,
+    isError,
+    error,
+    isFetching,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    hasNextPage,
+    fetchNextPage,
+    refetch,
+  } = useInfiniteQuery({
+    queryKey: ['hosts', { q: debouncedQ, state, unhandled, sort: 'impact', limit: DEFAULT_PAGE_SIZE }],
+    initialPageParam: '',
+    queryFn: ({ pageParam }) =>
       api.hostsPage({
         q: debouncedQ || undefined,
         state: state || undefined,
         unhandled: unhandled || undefined,
         sort: 'impact',
         limit: DEFAULT_PAGE_SIZE,
-        cursor: currentCursor || undefined,
+        cursor: pageParam || undefined,
       }),
+    getNextPageParam: (lastPage) => lastPage.next_cursor || undefined,
     refetchInterval,
   });
 
-  const hosts = useMemo(() => {
-    const base = data?.items ?? [];
-    if (pageIndex !== 0 || appendedItems.length === 0) return base;
-    const seen = new Set(base.map((h) => h.name));
-    return [...base, ...appendedItems.filter((h) => !seen.has(h.name))];
-  }, [data?.items, pageIndex, appendedItems]);
-  const total = data?.total ?? 0;
-  const effectiveNextCursor =
-    pageIndex === 0 && appendedNextCursor !== null
-      ? appendedNextCursor
-      : (data?.next_cursor ?? '');
+  const pages = useMemo(() => data?.pages ?? [], [data?.pages]);
+  const {
+    items: hosts,
+    total,
+    pageIndex,
+    hasPrev,
+    hasNext,
+    canLoadMore,
+    loadMoreError,
+    handleNext,
+    handlePrev,
+    handleLoadMore,
+  } = useCursorPaginatedList({
+    pages,
+    getKey: getHostKey,
+    resetKey: JSON.stringify([debouncedQ, state, unhandled]),
+    hasNextPage: Boolean(hasNextPage),
+    isFetchingNextPage,
+    isFetchNextPageError,
+    error,
+    fallbackErrorMessage: 'Failed to load more hosts',
+    fetchNextPage,
+  });
 
   const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
     count: hosts.length,
     estimateSize: 56,
     overscan: 8,
   });
-
-  const handleNext = () => {
-    if (!effectiveNextCursor) return;
-    setAppendedItems([]);
-    setAppendedNextCursor(null);
-    setCursorStack((prev) => {
-      const copy = prev.slice(0, pageIndex + 1);
-      copy.push(effectiveNextCursor);
-      return copy;
-    });
-    setPageIndex((i) => i + 1);
-  };
-
-  const handlePrev = () => {
-    if (pageIndex <= 0) return;
-    setAppendedItems([]);
-    setAppendedNextCursor(null);
-    setPageIndex((i) => i - 1);
-  };
-
-  const handleLoadMore = async () => {
-    if (!effectiveNextCursor || loadingMore) return;
-    setLoadingMore(true);
-    setLoadMoreError('');
-    try {
-      const nextPage = await api.hostsPage({
-        q: debouncedQ || undefined,
-        state: state || undefined,
-        unhandled: unhandled || undefined,
-        sort: 'impact',
-        limit: DEFAULT_PAGE_SIZE,
-        cursor: effectiveNextCursor,
-      });
-      setAppendedItems((prev) => [...prev, ...(nextPage.items ?? [])]);
-      setAppendedNextCursor(nextPage.next_cursor ?? '');
-    } catch (err) {
-      setLoadMoreError(err instanceof Error ? err.message : 'Failed to load more hosts');
-    } finally {
-      setLoadingMore(false);
-    }
-  };
 
   return (
     <div className="space-y-5">
@@ -143,7 +98,7 @@ export const HostsPage: React.FC = () => {
           <input
             aria-label="Filter hosts"
             value={q}
-            onChange={(e) => handleQueryChange(e.target.value)}
+            onChange={(e) => setQ(e.target.value)}
             placeholder="Filter by host, alias, IP, output…"
             className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent pl-9 pr-3 py-1.5 text-sm focus:border-sky-500 focus:outline-none"
           />
@@ -151,7 +106,7 @@ export const HostsPage: React.FC = () => {
         <select
           aria-label="Filter hosts by state"
           value={state}
-          onChange={(e) => handleStateChange(e.target.value)}
+          onChange={(e) => setState(e.target.value)}
           className="rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-sm"
         >
           <option value="">All states</option>
@@ -164,7 +119,7 @@ export const HostsPage: React.FC = () => {
           <input
             type="checkbox"
             checked={unhandled}
-            onChange={(e) => handleUnhandledChange(e.target.checked)}
+            onChange={(e) => setUnhandled(e.target.checked)}
           />{' '}
           Unhandled only
         </label>
@@ -172,7 +127,7 @@ export const HostsPage: React.FC = () => {
 
       <QueryStateGuard
         isLoading={isLoading}
-        isError={isError}
+        isError={isError && !data}
         error={error}
         hasData={data !== undefined}
         loadingLabel="Loading hosts…"
@@ -185,13 +140,13 @@ export const HostsPage: React.FC = () => {
               loadedCount={hosts.length}
               total={total}
               pageIndex={pageIndex}
-              hasPrev={pageIndex > 0}
-              hasNext={Boolean(effectiveNextCursor)}
-              canLoadMore={Boolean(effectiveNextCursor) && pageIndex === 0}
-              isFetching={isFetching || loadingMore}
+              hasPrev={hasPrev}
+              hasNext={hasNext}
+              canLoadMore={canLoadMore}
+              isFetching={isFetching || isFetchingNextPage}
               onPrev={handlePrev}
-              onNext={handleNext}
-              onLoadMore={() => void handleLoadMore()}
+              onNext={() => void handleNext()}
+              onLoadMore={handleLoadMore}
               label="hosts"
             />
             {loadMoreError && (

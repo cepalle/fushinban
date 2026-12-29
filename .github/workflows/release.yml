@@ -2,21 +2,36 @@ name: Release
 
 on:
   push:
+    branches: [main]
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
+      bump:
+        description: 'SemVer bump when auto-versioning (ignored if version is provided)'
+        required: false
+        type: choice
+        default: 'auto'
+        options:
+          - auto
+          - patch
+          - minor
+          - major
       version:
-        description: 'Release version (e.g. v1.0.0; defaults to git SHA if empty)'
+        description: 'Optional explicit release version override (e.g. v1.2.3 or 1.2.3)'
         required: false
         default: ''
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
-    name: Verify (Lint, Vulncheck, PG16 Tests, Frontend, Helm & Kubeconform)
+    name: Verify (Lint, Configs, Fuzz, Vulncheck, PG16 Tests, Frontend, Helm & Kubeconform)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -66,18 +81,56 @@ jobs:
       - name: Vulnerability scan (govulncheck)
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
-      - name: Run Go race tests (including PG16 integration)
-        env:
-          SHINKEN_TEST_DATABASE_URL: postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable
-        run: go test -race -count=1 ./...
+      - name: Validate configs & packs
+        run: |
+          go run ./cmd/shinken check-config --config-dir ./configs/demo
+          go run ./cmd/shinken check-config --config-dir ./configs/cluster
+          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-shinken
+          go run ./cmd/shinken check-config --config-dir ./internal/config/testdata/legacy-nagios
+          go run ./cmd/shinken packs list
 
-      - name: Lint, typecheck, test, and build Web UI
+      - name: Run Go race tests (including serialized PG16 integration)
+        shell: bash
+        run: |
+          go test -race -count=1 ./...
+          SHINKEN_TEST_DATABASE_URL="postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable" \
+            go test -race -count=1 -p=1 ./internal/store/postgres/... ./internal/daemon/cluster/...
+
+      - name: Fuzz smoke pass (parser packages)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ran=0
+          for pkg in \
+            ./internal/config \
+            ./internal/extcmd \
+            ./internal/bprule \
+            ./internal/trigger \
+            ./internal/livestatus \
+            ./internal/nsca \
+            ./internal/plugins \
+            ./internal/perfdata; do
+            targets="$(go test -list '^Fuzz' "${pkg}" | grep '^Fuzz' || true)"
+            if [[ -z "${targets}" ]]; then
+              echo "ERROR: no Fuzz* targets found in ${pkg}" >&2
+              exit 1
+            fi
+            for target in ${targets}; do
+              echo "==> Fuzzing ${pkg} (${target})"
+              go test -run='^$' -fuzz="^${target}$" -fuzztime=2s "${pkg}"
+              ran=$((ran + 1))
+            done
+          done
+          echo "Completed ${ran} fuzz smoke target(s) cleanly."
+
+      - name: Lint, typecheck, test, audit, and build Web UI
         working-directory: web
         run: |
           npm ci
           npm run lint
           npm run typecheck
           npm test
+          npm audit --omit=dev --audit-level=high
           npm run build
 
       - name: Install kubeconform (SHA-256 verified)
@@ -108,19 +161,135 @@ jobs:
             --set oidc.enabled=true \
             --set oidc.clientSecret=release-verify-oidc-secret \
             --set rpcTLS.enabled=true \
-            --set networkPolicy.enabled=true > /tmp/release-rendered.yaml
+            --set networkPolicy.enabled=true \
+            --set receiver.nsca.enabled=true \
+            --set receiver.nsca.password=release-verify-nsca-pass > /tmp/release-rendered.yaml
           kubeconform -strict -summary /tmp/release-rendered.yaml
+
+  version:
+    name: Determine & Tag SemVer Release
+    runs-on: ubuntu-latest
+    needs: [verify]
+    permissions:
+      contents: write
+    outputs:
+      should_release: ${{ steps.ver.outputs.should_release }}
+      create_tag: ${{ steps.ver.outputs.create_tag }}
+      tag: ${{ steps.ver.outputs.tag }}
+      chart_version: ${{ steps.ver.outputs.chart_version }}
+      repo_lower: ${{ steps.ver.outputs.repo_lower }}
+    steps:
+      - name: Checkout full git history & tags
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next SemVer tag & push when needed
+        id: ver
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUMP: ${{ inputs.bump || 'auto' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          git fetch --tags --force origin
+
+          SHOULD_RELEASE="true"
+          CREATE_TAG="false"
+          TAG=""
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            CREATE_TAG="false"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            raw="$(echo "${INPUT_VERSION}" | tr -d '[:space:]')"
+            TAG="v${raw#v}"
+            if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "ERROR: invalid version override '${INPUT_VERSION}' (expected SemVer like v1.2.3 or 1.2.3)" >&2
+              exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+              tag_commit="$(git rev-list -n 1 "refs/tags/${TAG}")"
+              head_commit="$(git rev-parse HEAD)"
+              if [[ "${tag_commit}" != "${head_commit}" ]]; then
+                echo "ERROR: tag ${TAG} already exists on ${tag_commit}, not HEAD (${head_commit})" >&2
+                exit 1
+              fi
+              CREATE_TAG="false"
+            else
+              CREATE_TAG="true"
+            fi
+          else
+            existing_tag="$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+            if [[ -n "${existing_tag}" ]]; then
+              echo "HEAD already tagged as ${existing_tag}; skipping duplicate release."
+              SHOULD_RELEASE="false"
+              TAG="${existing_tag}"
+              CREATE_TAG="false"
+            else
+              latest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
+              if [[ -z "${latest}" ]]; then
+                TAG="v1.0.0"
+                echo "No existing SemVer tag found; starting at ${TAG}."
+              else
+                IFS='.' read -r major minor patch <<< "${latest#v}"
+                bump="${INPUT_BUMP}"
+                if [[ "${bump}" == "auto" ]]; then
+                  log_msg="$(git log "${latest}..HEAD" --format='%s%n%b')"
+                  if echo "${log_msg}" | grep -qE '^BREAKING[ -]CHANGE:|^(feat|fix|refactor|perf|chore|docs|style|test|build|ci)(\([^)]+\))?!:'; then
+                    bump="major"
+                  elif echo "${log_msg}" | grep -qE '^feat(\([^)]+\))?:'; then
+                    bump="minor"
+                  else
+                    bump="patch"
+                  fi
+                fi
+                case "${bump}" in
+                  major) TAG="v$((major + 1)).0.0" ;;
+                  minor) TAG="v${major}.$((minor + 1)).0" ;;
+                  patch) TAG="v${major}.${minor}.$((patch + 1))" ;;
+                  *)
+                    echo "ERROR: unsupported bump mode '${bump}'" >&2
+                    exit 1
+                    ;;
+                esac
+                echo "Bumping ${latest} -> ${TAG} (${bump})."
+              fi
+              CREATE_TAG="true"
+            fi
+          fi
+
+          CHART_VERSION="${TAG#v}"
+          if [[ "${CREATE_TAG}" == "true" ]]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+          {
+            echo "should_release=${SHOULD_RELEASE}"
+            echo "create_tag=${CREATE_TAG}"
+            echo "tag=${TAG}"
+            echo "chart_version=${CHART_VERSION}"
+            echo "repo_lower=${REPO_LOWER}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "Resolved: should_release=${SHOULD_RELEASE} create_tag=${CREATE_TAG} tag=${TAG} chart_version=${CHART_VERSION}"
 
   images:
     name: Build, Scan & Push Multi-Arch Images (${{ matrix.component }})
     runs-on: ubuntu-latest
-    needs: [verify]
+    needs: [verify, version]
+    if: needs.version.outputs.should_release == 'true'
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
       security-events: write
+    env:
+      GH_ACTOR: ${{ github.actor }}
     strategy:
       fail-fast: false
       matrix:
@@ -128,27 +297,14 @@ jobs:
           - component: backend
             dockerfile: Dockerfile
             image_suffix: ''
+            title: shinken-go
           - component: web
             dockerfile: Dockerfile.web
             image_suffix: '-web'
+            title: shinken-go-web
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - name: Resolve version & image repository
-        id: ver
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            VERSION="${{ inputs.version }}"
-          else
-            VERSION="v0.0.0-${GITHUB_SHA::7}"
-          fi
-          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "repo_lower=${REPO_LOWER}" >> "${GITHUB_OUTPUT}"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -160,23 +316,49 @@ jobs:
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
-          username: ${{ github.actor }}
+          username: ${{ env.GH_ACTOR }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract image metadata
+      - name: Compute image refs & OCI labels
         id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
-        with:
-          images: |
-            ghcr.io/${{ steps.ver.outputs.repo_lower }}${{ matrix.image_suffix }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
-            type=raw,value=${{ inputs.version }},enable=${{ github.event_name == 'workflow_dispatch' && inputs.version != '' }}
-            type=sha,prefix=sha-
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          CHART_VERSION: ${{ needs.version.outputs.chart_version }}
+          REPO_LOWER: ${{ needs.version.outputs.repo_lower }}
+          IMAGE_SUFFIX: ${{ matrix.image_suffix }}
+          TITLE: ${{ matrix.title }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${REPO_LOWER}${IMAGE_SUFFIX}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          AMD64_TAG="${IMAGE}:${CHART_VERSION}-amd64"
+          ARM64_TAG="${IMAGE}:${CHART_VERSION}-arm64"
+          echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
+          echo "amd64_tag=${AMD64_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "arm64_tag=${ARM64_TAG}" >> "${GITHUB_OUTPUT}"
+          {
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.title=${TITLE}"
+            echo "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+            echo "org.opencontainers.image.version=${CHART_VERSION}"
+            echo "org.opencontainers.image.revision=${GITHUB_SHA}"
+            echo "org.opencontainers.image.licenses=AGPL-3.0-or-later"
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+          {
+            echo "manifest_tags<<EOF"
+            echo "${IMAGE}:${CHART_VERSION}"
+            echo "${IMAGE}:sha-${SHORT_SHA}"
+            if [[ "${CHART_VERSION}" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+              echo "${IMAGE}:${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+              echo "${IMAGE}:latest"
+            fi
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
 
-      - name: Build local image for pre-push Trivy gate
+      - name: Build local linux/amd64 image (single build, zero TOCTOU)
+        id: build_amd64
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -184,74 +366,140 @@ jobs:
           platforms: linux/amd64
           load: true
           push: false
-          tags: shinken-release-scan:${{ matrix.component }}
+          provenance: false
+          tags: ${{ steps.meta.outputs.amd64_tag }}
+          labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ steps.ver.outputs.version }}
-          cache-from: type=gha,scope=${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+            VERSION=${{ needs.version.outputs.tag }}
+          cache-from: type=gha,scope=${{ matrix.component }}-amd64
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}-amd64
 
-      - name: Trivy CRITICAL vulnerability gate (blocks push)
+      - name: Trivy gate linux/amd64 (HIGH,CRITICAL block push)
         uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
         with:
-          image-ref: shinken-release-scan:${{ matrix.component }}
+          image-ref: ${{ steps.meta.outputs.amd64_tag }}
           format: table
-          severity: CRITICAL
+          severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: '1'
 
-      - name: Trivy vulnerability scan (SARIF report)
+      - name: Trivy SARIF linux/amd64
+        if: always() && steps.build_amd64.outcome == 'success'
         uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
         with:
-          image-ref: shinken-release-scan:${{ matrix.component }}
+          image-ref: ${{ steps.meta.outputs.amd64_tag }}
           format: sarif
-          output: trivy-${{ matrix.component }}.sarif
+          output: trivy-${{ matrix.component }}-amd64.sarif
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: '0'
 
-      - name: Upload Trivy SARIF to GitHub Security
-        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
-        continue-on-error: true
-        with:
-          sarif_file: trivy-${{ matrix.component }}.sarif
-          category: trivy-${{ matrix.component }}
-
-      - name: Upload Trivy SARIF artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: trivy-sarif-${{ matrix.component }}-${{ steps.ver.outputs.version }}
-          path: trivy-${{ matrix.component }}.sarif
-          retention-days: 30
-
-      - name: Build and push multi-arch image
-        id: build
+      - name: Build local linux/arm64 image (single build, zero TOCTOU)
+        id: build_arm64
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ${{ matrix.dockerfile }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/arm64
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.meta.outputs.arm64_tag }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            VERSION=${{ steps.ver.outputs.version }}
-          provenance: true
-          sbom: true
-          cache-from: type=gha,scope=${{ matrix.component }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.component }}
+            VERSION=${{ needs.version.outputs.tag }}
+          cache-from: type=gha,scope=${{ matrix.component }}-arm64
+          cache-to: type=gha,mode=max,scope=${{ matrix.component }}-arm64
+
+      - name: Trivy gate linux/arm64 (HIGH,CRITICAL block push)
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        with:
+          image-ref: ${{ steps.meta.outputs.arm64_tag }}
+          format: table
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+
+      - name: Trivy SARIF linux/arm64
+        if: always() && steps.build_arm64.outcome == 'success'
+        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
+        with:
+          image-ref: ${{ steps.meta.outputs.arm64_tag }}
+          format: sarif
+          output: trivy-${{ matrix.component }}-arm64.sarif
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '0'
+
+      - name: Upload Trivy amd64 SARIF report to GitHub Security
+        if: always() && steps.build_amd64.outcome == 'success'
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        continue-on-error: true
+        with:
+          sarif_file: trivy-${{ matrix.component }}-amd64.sarif
+          category: trivy-${{ matrix.component }}-amd64
+
+      - name: Upload Trivy arm64 SARIF report to GitHub Security
+        if: always() && steps.build_arm64.outcome == 'success'
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        continue-on-error: true
+        with:
+          sarif_file: trivy-${{ matrix.component }}-arm64.sarif
+          category: trivy-${{ matrix.component }}-arm64
+
+      - name: Upload Trivy SARIF artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: trivy-sarif-${{ matrix.component }}-${{ needs.version.outputs.tag }}
+          path: trivy-${{ matrix.component }}-*.sarif
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Push scanned per-arch images & assemble multi-arch manifest list
+        id: push
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          AMD64_TAG: ${{ steps.meta.outputs.amd64_tag }}
+          ARM64_TAG: ${{ steps.meta.outputs.arm64_tag }}
+          CHART_VERSION: ${{ needs.version.outputs.chart_version }}
+          MANIFEST_TAGS: ${{ steps.meta.outputs.manifest_tags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker push "${AMD64_TAG}"
+          docker push "${ARM64_TAG}"
+          amd64_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "${AMD64_TAG}")"
+          arm64_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "${ARM64_TAG}")"
+          test -n "${amd64_ref}"
+          test -n "${arm64_ref}"
+
+          tag_args=()
+          while IFS= read -r t; do
+            [[ -n "${t}" ]] && tag_args+=(--tag "${t}")
+          done <<< "${MANIFEST_TAGS}"
+
+          docker buildx imagetools create "${tag_args[@]}" "${amd64_ref}" "${arm64_ref}"
+          manifest_digest="$(docker buildx imagetools inspect "${IMAGE}:${CHART_VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          test -n "${manifest_digest}"
+          echo "digest=${manifest_digest}" >> "${GITHUB_OUTPUT}"
+          echo "Published multi-arch manifest ${IMAGE}@${manifest_digest} from scanned digests:"
+          echo "  - ${amd64_ref}"
+          echo "  - ${arm64_ref}"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
 
-      - name: Sign pushed image digest with Cosign (keyless)
+      - name: Sign multi-arch manifest digest with Cosign (keyless)
         env:
-          IMAGE_REF: ghcr.io/${{ steps.ver.outputs.repo_lower }}${{ matrix.image_suffix }}@${{ steps.build.outputs.digest }}
+          IMAGE_REF: ${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}
         run: cosign sign --yes "${IMAGE_REF}"
 
   binaries:
-    name: Build Cross-Platform CLI Binaries
+    name: Build Cross-Platform CLI Binaries & Web Bundle
     runs-on: ubuntu-latest
-    needs: [verify]
+    needs: [verify, version]
+    if: needs.version.outputs.should_release == 'true'
     permissions:
       contents: read
     steps:
@@ -263,22 +511,16 @@ jobs:
         with:
           go-version: '1.26'
 
-      - name: Resolve release version
-        id: ver
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            TAG="${{ inputs.version }}"
-          else
-            TAG="v0.0.0-${GITHUB_SHA::7}"
-          fi
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
 
-      - name: Build standalone shinken binaries
+      - name: Build 6 static shinken binaries
         env:
-          TAG: ${{ steps.ver.outputs.tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
@@ -287,6 +529,7 @@ jobs:
             "linux amd64"
             "linux arm64"
             "windows amd64"
+            "windows arm64"
             "darwin amd64"
             "darwin arm64"
           )
@@ -306,18 +549,28 @@ jobs:
 
           # Smoke-test native linux/amd64 binary version injection
           "./dist/shinken-${TAG}-linux-amd64" version | grep -F "shinken-go ${TAG}"
+
+      - name: Build & package compiled Web UI bundle
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd web && npm ci && npm run build)
+          tar -czf "dist/shinken-web-${TAG}.tar.gz" -C web dist nginx.conf
           ls -la dist
 
-      - name: Upload CLI binaries artifact
+      - name: Upload CLI binaries & web bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: shinken-cli-binaries-${{ steps.ver.outputs.tag }}
+          name: shinken-cli-binaries-${{ needs.version.outputs.tag }}
           path: dist/
 
   helm-and-release:
-    name: Package Helm Chart & Publish GitHub Release
+    name: Package & Sign Helm Chart, Checksums & GitHub Release
     runs-on: ubuntu-latest
-    needs: [verify, images, binaries]
+    needs: [verify, version, images, binaries]
+    if: needs.version.outputs.should_release == 'true'
     permissions:
       contents: write
       packages: write
@@ -331,30 +584,18 @@ jobs:
       - name: Set up Helm
         uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
 
-      - name: Resolve release version
-        id: ver
-        shell: bash
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-          elif [[ -n "${{ inputs.version }}" ]]; then
-            TAG="${{ inputs.version }}"
-          else
-            TAG="v0.0.0-${GITHUB_SHA::7}"
-          fi
-          CHART_VERSION="${TAG#v}"
-          REPO_LOWER="$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
-          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
-          echo "chart_version=${CHART_VERSION}" >> "${GITHUB_OUTPUT}"
-          echo "repo_lower=${REPO_LOWER}" >> "${GITHUB_OUTPUT}"
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
 
-      - name: Download cross-platform CLI binaries
+      - name: Download cross-platform CLI binaries & web bundle
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: shinken-cli-binaries-${{ steps.ver.outputs.tag }}
+          name: shinken-cli-binaries-${{ needs.version.outputs.tag }}
           path: dist
 
-      - name: Lint, verify, and package Helm chart + SHA256SUMS
+      - name: Lint, verify, package Helm chart & generate SHA256SUMS
+        env:
+          CHART_VERSION: ${{ needs.version.outputs.chart_version }}
         shell: bash
         run: |
           set -euo pipefail
@@ -370,78 +611,99 @@ jobs:
             --set oidc.enabled=true \
             --set oidc.clientSecret=release-verify-oidc-secret \
             --set rpcTLS.enabled=true \
-            --set networkPolicy.enabled=true > /dev/null
+            --set networkPolicy.enabled=true \
+            --set receiver.nsca.enabled=true \
+            --set receiver.nsca.password=release-verify-nsca-pass > /dev/null
           helm package deploy/helm/shinken-go \
-            --version "${{ steps.ver.outputs.chart_version }}" \
-            --app-version "${{ steps.ver.outputs.chart_version }}" \
+            --version "${CHART_VERSION}" \
+            --app-version "${CHART_VERSION}" \
             --destination dist
           (cd dist && LC_ALL=C sha256sum shinken-* | sort -k2 > SHA256SUMS.txt)
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.txt.bundle dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
           ls -la dist
 
-      - name: Push OCI Helm chart to GHCR
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Push & Cosign-sign OCI Helm chart to GHCR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CHART_VERSION: ${{ steps.ver.outputs.chart_version }}
-          REPO_LOWER: ${{ steps.ver.outputs.repo_lower }}
+          GH_ACTOR: ${{ github.actor }}
+          CHART_VERSION: ${{ needs.version.outputs.chart_version }}
+          REPO_LOWER: ${{ needs.version.outputs.repo_lower }}
         shell: bash
         run: |
           set -euo pipefail
-          echo "${GH_TOKEN}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "dist/shinken-go-${CHART_VERSION}.tgz" "oci://ghcr.io/${REPO_LOWER}/charts"
+          echo "${GH_TOKEN}" | helm registry login ghcr.io -u "${GH_ACTOR}" --password-stdin
+          push_out="$(helm push "dist/shinken-go-${CHART_VERSION}.tgz" "oci://ghcr.io/${REPO_LOWER}/charts" 2>&1 | tee /dev/stderr)"
+          chart_digest="$(echo "${push_out}" | awk '/^Digest:/ {print $2}' | tr -d '\r')"
+          test -n "${chart_digest}"
+          cosign sign --yes "ghcr.io/${REPO_LOWER}/charts/shinken-go@${chart_digest}"
 
       - name: Upload release bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: shinken-go-release-bundle-${{ steps.ver.outputs.tag }}
+          name: shinken-go-release-bundle-${{ needs.version.outputs.tag }}
           path: dist/
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.ver.outputs.tag }}
-          CHART_VERSION: ${{ steps.ver.outputs.chart_version }}
-          REPO_LOWER: ${{ steps.ver.outputs.repo_lower }}
+          TAG: ${{ needs.version.outputs.tag }}
+          CHART_VERSION: ${{ needs.version.outputs.chart_version }}
+          REPO_LOWER: ${{ needs.version.outputs.repo_lower }}
         shell: bash
         run: |
           set -euo pipefail
           cat > release-notes.md <<EOF
           ## Shinken-Go ${TAG}
 
+          **Drop-in compatible with Nagios 3/4 and Shinken 2.x** (\`.cfg\` syntax, templates, timeperiod exceptions, macros, plugin range thresholds, 57 classic \`nagios.cmd\` commands, Livestatus LQL, NSCA v3, plus \`shinken migrate-config\` & \`shinken import-legacy-data\`).
+
           ### Multi-Arch Container Images (\`linux/amd64\`, \`linux/arm64\`)
+          Both architectures are Trivy-scanned (blocking \`HIGH,CRITICAL\`) before push and Cosign-signed (keyless):
           \`\`\`bash
           docker pull ghcr.io/${REPO_LOWER}:${CHART_VERSION}
           docker pull ghcr.io/${REPO_LOWER}-web:${CHART_VERSION}
           \`\`\`
 
-          ### Standalone \`shinken\` CLI Binaries
+          ### Standalone \`shinken\` CLI Binaries & Compiled Web UI
           Pre-built static binaries are attached below for:
           - \`linux/amd64\`, \`linux/arm64\`
-          - \`windows/amd64\`
+          - \`windows/amd64\`, \`windows/arm64\`
           - \`darwin/amd64\`, \`darwin/arm64\`
+          - Compiled frontend bundle: \`shinken-web-${TAG}.tar.gz\` (\`dist/\` + \`nginx.conf\`)
 
-          Verify downloads against \`SHA256SUMS.txt\`:
+          Verify checksums and keyless Cosign signature:
           \`\`\`bash
+          cosign verify-blob \\
+            --bundle SHA256SUMS.txt.bundle \\
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/" \\
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \\
+            SHA256SUMS.txt
           sha256sum -c --ignore-missing SHA256SUMS.txt
           \`\`\`
 
-          ### Kubernetes Helm Chart
-          Download \`shinken-go-${CHART_VERSION}.tgz\` from the release assets below and install with Helm v3:
+          ### Kubernetes Helm Chart (OCI & Archive)
+          Install directly from GHCR OCI (Cosign-signed) or the attached \`shinken-go-${CHART_VERSION}.tgz\`:
           \`\`\`bash
-          helm upgrade --install shinken-go ./shinken-go-${CHART_VERSION}.tgz \\
+          helm upgrade --install shinken-go oci://ghcr.io/${REPO_LOWER}/charts/shinken-go \\
+            --version ${CHART_VERSION} \\
             --namespace monitoring --create-namespace
           \`\`\`
           EOF
 
-          assets=(dist/shinken-go-*.tgz dist/shinken-${TAG}-* dist/SHA256SUMS.txt)
+          assets=(
+            "dist/shinken-go-${CHART_VERSION}.tgz"
+            dist/shinken-${TAG}-*
+            "dist/shinken-web-${TAG}.tar.gz"
+            dist/SHA256SUMS.txt
+            dist/SHA256SUMS.txt.bundle
+          )
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" "${assets[@]}" --clobber
             gh release edit "${TAG}" --notes-file release-notes.md
           else
             gh release create "${TAG}" "${assets[@]}" \
               --title "Shinken-Go ${TAG}" \
-              --notes "$(cat release-notes.md)" \
+              --notes-file release-notes.md \
               --generate-notes
           fi

@@ -113,6 +113,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/auth/login:
     post:
@@ -121,8 +123,9 @@ paths:
       summary: Authenticate with local username and password
       description: >-
         Issues a signed HS256 JWT in the response body and sets the HttpOnly
-        `shinken_session` cookie. Enforces IP rate limiting and per-account
-        exponential backoff on repeated failures.
+        `__Host-shinken_session` cookie on HTTPS (or `shinken_session` on HTTP).
+        Enforces IP rate limiting and per-`(username, clientIP)` exponential
+        backoff on repeated failures.
       operationId: login
       security: []
       requestBody:
@@ -142,10 +145,14 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/auth/logout:
     post:
@@ -153,8 +160,9 @@ paths:
         - Auth
       summary: Clear session cookie
       description: >-
-        Clears the HttpOnly `shinken_session` cookie. Enforces CSRF checks when
-        invoked with cookie authentication.
+        Clears the HttpOnly `shinken_session` (and `__Host-shinken_session` on HTTPS)
+        cookie and revokes active tokens. Enforces CSRF checks when invoked with
+        cookie authentication.
       operationId: logout
       security:
         - {}
@@ -165,6 +173,8 @@ paths:
           $ref: "#/components/responses/OkAck"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/auth/oidc/config:
     get:
@@ -212,8 +222,9 @@ paths:
       description: >-
         Validates browser-bound state cookie, exchanges authorization code with
         PKCE, verifies the ID token signature and claims, provisions/updates the
-        OIDC user, sets the `shinken_session` HttpOnly cookie, and redirects to
-        `/` (or returns JSON when `Accept: application/json`).
+        OIDC user, sets the `__Host-shinken_session` (HTTPS) or `shinken_session`
+        (HTTP) HttpOnly cookie, and redirects to `/` (or returns JSON when
+        `Accept: application/json`).
       operationId: oidcCallbackGet
       security: []
       parameters:
@@ -243,7 +254,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LoginResponse"
         "302":
-          description: Redirect to `/` with `shinken_session` cookie set
+          description: Redirect to `/` with `__Host-shinken_session` (HTTPS) or `shinken_session` (HTTP) cookie set
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -285,7 +296,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/LoginResponse"
         "302":
-          description: Redirect to `/` with `shinken_session` cookie set
+          description: Redirect to `/` with `__Host-shinken_session` (HTTPS) or `shinken_session` (HTTP) cookie set
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -329,6 +340,8 @@ paths:
                     oneOf:
                       - $ref: "#/components/schemas/UserSummary"
                       - type: "null"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/auth/me:
     get:
@@ -393,6 +406,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "409":
           $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -434,6 +449,10 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "500":
           $ref: "#/components/responses/InternalError"
     patch:
@@ -470,6 +489,10 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "500":
           $ref: "#/components/responses/InternalError"
     delete:
@@ -840,7 +863,14 @@ paths:
           in: query
           schema:
             type: string
-        - $ref: "#/components/parameters/LimitParam"
+        - name: limit
+          in: query
+          description: Maximum items per page (1..500, default 200)
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 200
         - $ref: "#/components/parameters/CursorParam"
         - $ref: "#/components/parameters/OffsetParam"
         - $ref: "#/components/parameters/EnvelopeParam"
@@ -901,6 +931,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/livestatus:
     post:
@@ -925,12 +957,14 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
-        "404":
-          $ref: "#/components/responses/NotFound"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/stream/ticket:
     post:
@@ -964,7 +998,8 @@ paths:
         Streams real-time `StreamEvent` frames (`event: update`) with instance-scoped
         `<instanceID>:<seq>` IDs, bounded replay via `Last-Event-ID` or
         `?last_event_id=`, deterministic `event: resync` on cross-Broker instance
-        mismatch, zero-client subscription gaps, or buffer overflow, role-aware
+        mismatch, zero-client subscription gaps, buffer overflow, or
+        `slow_consumer` client queue overflow, role-aware
         redaction for `viewer` callers, periodic keepalive pings with live
         token-version revocation checks, and graceful `event: session_expired`
         termination when the JWT expires or is revoked.
@@ -1053,8 +1088,12 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/config:
     get:
@@ -1063,8 +1102,8 @@ paths:
       summary: Inspect compiled configuration objects
       description: >-
         Returns compiled Shinken objects grouped by type. Secret flags,
-        passwords, tokens, and `user_macros` are automatically redacted for
-        non-admin users.
+        passwords, tokens, webhook URLs, and `user_macros` are automatically
+        redacted for non-admin users.
       operationId: getConfig
       responses:
         "200":
@@ -1073,9 +1112,56 @@ paths:
             application/json:
               schema:
                 type: object
+                properties:
+                  hosts:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  services:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  commands:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  contacts:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  contactgroups:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  hostgroups:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  servicegroups:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  timeperiods:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  user_macros:
+                    type: object
+                    additionalProperties:
+                      type: string
                 additionalProperties: true
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -1104,6 +1190,10 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
 
   /api/v1/config/migrate:
     post:
@@ -1134,8 +1224,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -1280,6 +1374,8 @@ paths:
           $ref: "#/components/responses/Conflict"
         "412":
           $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/ValidationError"
         "502":
@@ -1340,9 +1436,11 @@ paths:
             type: string
         - name: limit
           in: query
+          description: Maximum revisions returned (1..200, default 50)
           schema:
             type: integer
             minimum: 1
+            maximum: 200
             default: 50
       responses:
         "200":
@@ -1353,12 +1451,16 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/ConfigRevision"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/config/revisions/{id}/rollback:
     post:
@@ -1374,6 +1476,16 @@ paths:
             type: integer
             format: int64
             minimum: 1
+        - $ref: "#/components/parameters/IfMatchParam"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expected_sha256:
+                  type: string
       responses:
         "200":
           description: Config file rolled back and Arbiter reloaded
@@ -1393,6 +1505,8 @@ paths:
           $ref: "#/components/responses/Conflict"
         "412":
           $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/ValidationError"
         "500":
@@ -1495,8 +1609,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
 
   /api/v1/commands/force-check:
     post:
@@ -1519,6 +1637,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1547,6 +1667,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1575,6 +1697,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1603,6 +1727,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1662,6 +1788,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1714,6 +1842,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1773,6 +1903,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1808,6 +1940,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1836,6 +1970,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "502":
@@ -1872,10 +2008,14 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
         "504":
           $ref: "#/components/responses/GatewayTimeout"
 
@@ -1912,7 +2052,7 @@ components:
       type: apiKey
       in: cookie
       name: shinken_session
-      description: HttpOnly SameSite=Lax session cookie issued on login or OIDC callback. Unsafe methods require matching Origin/Referer or Sec-Fetch-Site.
+      description: HttpOnly SameSite=Lax session cookie issued on login or OIDC callback (`__Host-shinken_session` on HTTPS, `shinken_session` on HTTP). Unsafe methods require matching Origin/Referer or Sec-Fetch-Site.
     streamTicket:
       type: apiKey
       in: query
@@ -1973,11 +2113,11 @@ components:
     ImpactMaxNodesParam:
       name: max_nodes
       in: query
-      description: Maximum graph nodes returned (1..5000, default 500)
+      description: Maximum graph nodes returned (1..1000, default 500)
       schema:
         type: integer
         minimum: 1
-        maximum: 5000
+        maximum: 1000
         default: 500
     ConfigPathParam:
       name: path
@@ -2062,6 +2202,12 @@ components:
             $ref: "#/components/schemas/ProblemDetails"
     PreconditionFailed:
       description: Optimistic concurrency `If-Match` ETag mismatch
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    PayloadTooLarge:
+      description: Request body exceeds maximum allowed size
       content:
         application/problem+json:
           schema:
@@ -3310,7 +3456,8 @@ components:
         password:
           type: string
           format: password
-          minLength: 6
+          minLength: 8
+          maxLength: 72
         role:
           type: string
           enum:
@@ -3334,7 +3481,8 @@ components:
         password:
           type: string
           format: password
-          minLength: 6
+          minLength: 8
+          maxLength: 72
 
     OIDCConfigResponse:
       type: object
@@ -4071,8 +4219,11 @@ components:
           type: string
         exit_code:
           type: integer
+          minimum: 0
+          maximum: 3
         output:
           type: string
+          minLength: 1
         perfdata_raw:
           type: string
         author:

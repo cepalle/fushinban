@@ -30,6 +30,7 @@ services:
       SHINKEN_ADMIN_USER: ${SHINKEN_ADMIN_USER:-admin}
       SHINKEN_ADMIN_PASSWORD: ${SHINKEN_ADMIN_PASSWORD:-shinken-admin}
       SHINKEN_NSCA_PASSWORD: ${SHINKEN_NSCA_PASSWORD:-shinken-nsca-dev}
+      SHINKEN_NSCA_ALLOWED_CIDRS: ${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
       SHINKEN_LIVESTATUS_ALLOWED_CIDRS: ${SHINKEN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
     ports:
       - "127.0.0.1:8090:8090"
@@ -112,6 +113,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 7768"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
 
   scheduler-spare:
     profiles: ["cluster"]
@@ -123,6 +129,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 7768"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
 
   poller-1:
     profiles: ["cluster"]
@@ -130,6 +141,11 @@ services:
     command: ["poller", "--name", "poller-1", "--realm", "All", "--listen", ":7771", "--advertise", "poller-1", "--port", "7771"]
     environment:
       SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 7771"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
 
   poller-2:
     profiles: ["cluster"]
@@ -137,6 +153,11 @@ services:
     command: ["poller", "--name", "poller-2", "--realm", "All", "--listen", ":7771", "--advertise", "poller-2", "--port", "7771"]
     environment:
       SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 7771"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
 
   reactionner-1:
     profiles: ["cluster"]
@@ -144,6 +165,11 @@ services:
     command: ["reactionner", "--name", "reactionner-1", "--realm", "All", "--listen", ":7769", "--advertise", "reactionner-1", "--port", "7769"]
     environment:
       SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 7769"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
 
   receiver-1:
     profiles: ["cluster"]
@@ -154,6 +180,12 @@ services:
     environment:
       SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-shinken-cluster-rpc-7f9e2a4c8b1d6e3f0a5c9b2e4d7a1c8f}
       SHINKEN_NSCA_PASSWORD: ${SHINKEN_CLUSTER_NSCA_PASSWORD:-shinken-cluster-nsca-4e8a1c6f9b2d7e3a5c1f8b4d}
+      SHINKEN_NSCA_ALLOWED_CIDRS: ${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 7773"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
 
   broker-1:
     profiles: ["cluster"]
@@ -176,7 +208,7 @@ services:
       postgres:
         condition: service_healthy
       arbiter:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/readyz"]
       interval: 5s
@@ -203,7 +235,7 @@ services:
       postgres:
         condition: service_healthy
       arbiter:
-        condition: service_started
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/readyz"]
       interval: 5s

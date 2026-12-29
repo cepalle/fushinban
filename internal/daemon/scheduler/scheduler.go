@@ -31,6 +31,7 @@ const (
 	defaultMaxActionQueue       = 65536
 	defaultMaxNotificationTries = 5
 	defaultOutboxOpTimeout      = 3 * time.Second
+	defaultOutboxSweepInterval  = 5 * time.Second
 	perBrokerHydrationTimeout   = 4 * time.Second
 )
 
@@ -107,7 +108,9 @@ type Daemon struct {
 	// mu protects scheduler runtime state, config maps, scheduling heap, leases, and action queue.
 	// Never perform JSON marshaling or network I/O while holding mu.
 	mu               sync.Mutex
+	baseCtx          context.Context
 	active           bool
+	activatedAt      time.Time
 	configHash       string
 	userMacros       map[string]string
 	commands         map[string]domain.Command
@@ -130,16 +133,21 @@ type Daemon struct {
 	macroMods        map[string]domain.MacroModulation
 	checkActiveMods  map[string][]string
 
-	hostCfg      map[string]domain.Host
-	svcCfg       map[domain.ServiceKey]domain.Service
-	hosts        map[string]*domain.HostStatus
-	svcs         map[domain.ServiceKey]*domain.ServiceStatus
-	sortedHosts  []string
-	hostServices map[string][]string
-	bpASTs       map[domain.ServiceKey]bprule.Node
-	bpCompiled   map[domain.ServiceKey]*bprule.CompiledRule
-	bpByDep      map[bprule.NodeID][]domain.ServiceKey
-	depGraph     *graph.DependencyGraph
+	hostCfg              map[string]domain.Host
+	svcCfg               map[domain.ServiceKey]domain.Service
+	hosts                map[string]*domain.HostStatus
+	svcs                 map[domain.ServiceKey]*domain.ServiceStatus
+	sortedHosts          []string
+	hostServices         map[string][]string
+	freshHosts           []string
+	freshSvcs            []domain.ServiceKey
+	lastFreshnessTrigger map[string]time.Time
+	bpASTs               map[domain.ServiceKey]bprule.Node
+	bpCompiled           map[domain.ServiceKey]*bprule.CompiledRule
+	bpByDep              map[bprule.NodeID][]domain.ServiceKey
+	bpOrder              []domain.ServiceKey
+	bpCyclic             bool
+	depGraph             *graph.DependencyGraph
 
 	downtimes           map[string]domain.Downtime
 	contactDowntimes    map[string]domain.ContactDowntime
@@ -149,18 +157,25 @@ type Daemon struct {
 	activeSvcDowntimes  map[domain.ServiceKey]int
 	hasActiveDowntime   bool
 
-	heap            checkHeap
+	heaps           map[string]*checkHeap
 	queuedKeys      map[string]*scheduledItem
 	inflight        map[string]*inflightLease
 	inflightHeap    leaseHeap
-	actionBuf       []queuedAction
-	actionHead      int
+	actionQueues    map[string]*realmActionQueue
 	actionCount     int
+	actionRRIdx     int
 	inflightAct     map[string]*inflightAction
 	inflightActHeap actionLeaseHeap
+	lastOutboxSweep time.Time
 
 	// lastBrokDone orders off-lock brok marshaling commits strictly in mu-release order.
-	lastBrokDone chan struct{}
+	lastBrokDone *brokSlot
+
+	// outboxMu protects outboxQueue (leaf lock; may be acquired under mu or outboxDrainMu).
+	// outboxDrainMu serializes durable outbox RPC/SQL execution in strict FIFO order without holding mu.
+	outboxMu      sync.Mutex
+	outboxQueue   []outboxOp
+	outboxDrainMu sync.Mutex
 
 	// brokMu protects ONLY the circular brok ring buffer (separate from mu; never acquires mu).
 	brokMu      sync.Mutex
@@ -174,6 +189,7 @@ type Daemon struct {
 	activeAtomic           atomic.Bool
 	draining               atomic.Bool
 	watchdogArmed          atomic.Bool
+	heartbeatLeaseTTLNano  atomic.Int64
 	configHashVal          atomic.Value // string
 	leaderEpoch            atomic.Int64
 	schedulerEpoch         atomic.Int64
@@ -242,49 +258,53 @@ func New(opts Options) (*Daemon, error) {
 	}
 
 	d := &Daemon{
-		opts:                opts,
-		bootID:              generateBootID(),
-		clk:                 opts.Clock,
-		logger:              logger,
-		client:              client,
-		startedAt:           opts.Clock.Now(),
-		commands:            make(map[string]domain.Command),
-		contacts:            make(map[string]domain.Contact),
-		contactGrps:         make(map[string]domain.ContactGroup),
-		contactGrpPtrs:      make(map[string]*domain.ContactGroup),
-		notificationWays:    make(map[string]domain.NotificationWay),
-		triggers:            make(map[string]domain.Trigger),
-		compiledTriggers:    make(map[string]*trigger.CompiledTrigger),
-		hostDepsByDep:       make(map[string][]domain.HostDependency),
-		svcDepsByDep:        make(map[domain.ServiceKey][]domain.ServiceDependency),
-		hostEscs:            make(map[string][]domain.HostEscalation),
-		svcEscs:             make(map[domain.ServiceKey][]domain.ServiceEscalation),
-		checkMods:           make(map[string]domain.CheckModulation),
-		resultMods:          make(map[string]domain.ResultModulation),
-		biMods:              make(map[string]domain.BusinessImpactModulation),
-		macroMods:           make(map[string]domain.MacroModulation),
-		checkActiveMods:     make(map[string][]string),
-		hostCfg:             make(map[string]domain.Host),
-		svcCfg:              make(map[domain.ServiceKey]domain.Service),
-		hosts:               make(map[string]*domain.HostStatus),
-		svcs:                make(map[domain.ServiceKey]*domain.ServiceStatus),
-		hostServices:        make(map[string][]string),
-		bpASTs:              make(map[domain.ServiceKey]bprule.Node),
-		bpCompiled:          make(map[domain.ServiceKey]*bprule.CompiledRule),
-		bpByDep:             make(map[bprule.NodeID][]domain.ServiceKey),
-		downtimes:           make(map[string]domain.Downtime),
-		contactDowntimes:    make(map[string]domain.ContactDowntime),
-		acks:                make(map[string]domain.Acknowledgement),
-		comments:            make(map[string]domain.Comment),
-		activeHostDowntimes: make(map[string]int),
-		activeSvcDowntimes:  make(map[domain.ServiceKey]int),
-		queuedKeys:          make(map[string]*scheduledItem),
-		inflight:            make(map[string]*inflightLease),
-		inflightAct:         make(map[string]*inflightAction),
-		brokRing:            make([]domain.Brok, opts.MaxBroks),
+		opts:                 opts,
+		bootID:               generateBootID(),
+		clk:                  opts.Clock,
+		logger:               logger,
+		client:               client,
+		startedAt:            opts.Clock.Now(),
+		commands:             make(map[string]domain.Command),
+		contacts:             make(map[string]domain.Contact),
+		contactGrps:          make(map[string]domain.ContactGroup),
+		contactGrpPtrs:       make(map[string]*domain.ContactGroup),
+		notificationWays:     make(map[string]domain.NotificationWay),
+		triggers:             make(map[string]domain.Trigger),
+		compiledTriggers:     make(map[string]*trigger.CompiledTrigger),
+		hostDepsByDep:        make(map[string][]domain.HostDependency),
+		svcDepsByDep:         make(map[domain.ServiceKey][]domain.ServiceDependency),
+		hostEscs:             make(map[string][]domain.HostEscalation),
+		svcEscs:              make(map[domain.ServiceKey][]domain.ServiceEscalation),
+		checkMods:            make(map[string]domain.CheckModulation),
+		resultMods:           make(map[string]domain.ResultModulation),
+		biMods:               make(map[string]domain.BusinessImpactModulation),
+		macroMods:            make(map[string]domain.MacroModulation),
+		checkActiveMods:      make(map[string][]string),
+		hostCfg:              make(map[string]domain.Host),
+		svcCfg:               make(map[domain.ServiceKey]domain.Service),
+		hosts:                make(map[string]*domain.HostStatus),
+		svcs:                 make(map[domain.ServiceKey]*domain.ServiceStatus),
+		hostServices:         make(map[string][]string),
+		lastFreshnessTrigger: make(map[string]time.Time),
+		bpASTs:               make(map[domain.ServiceKey]bprule.Node),
+		bpCompiled:           make(map[domain.ServiceKey]*bprule.CompiledRule),
+		bpByDep:              make(map[bprule.NodeID][]domain.ServiceKey),
+		downtimes:            make(map[string]domain.Downtime),
+		contactDowntimes:     make(map[string]domain.ContactDowntime),
+		acks:                 make(map[string]domain.Acknowledgement),
+		comments:             make(map[string]domain.Comment),
+		activeHostDowntimes:  make(map[string]int),
+		activeSvcDowntimes:   make(map[domain.ServiceKey]int),
+		heaps:                make(map[string]*checkHeap),
+		queuedKeys:           make(map[string]*scheduledItem),
+		inflight:             make(map[string]*inflightLease),
+		actionQueues:         make(map[string]*realmActionQueue),
+		inflightAct:          make(map[string]*inflightAction),
+		brokRing:             make([]domain.Brok, opts.MaxBroks),
 	}
 	d.configHashVal.Store("")
 	if opts.HeartbeatLeaseTTL > 0 {
+		d.heartbeatLeaseTTLNano.Store(int64(opts.HeartbeatLeaseTTL))
 		d.watchdogArmed.Store(true)
 	}
 	return d, nil
@@ -319,6 +339,9 @@ func (d *Daemon) touchArbiterContact() {
 }
 
 func (d *Daemon) effectiveHeartbeatLeaseTTL() time.Duration {
+	if ttl := time.Duration(d.heartbeatLeaseTTLNano.Load()); ttl > 0 {
+		return ttl
+	}
 	if d.opts.HeartbeatLeaseTTL > 0 {
 		return d.opts.HeartbeatLeaseTTL
 	}
@@ -331,6 +354,14 @@ func (d *Daemon) effectiveHeartbeatLeaseTTL() time.Duration {
 // Run ticks maintenance (self-fencing watchdog, expired leases, downtimes) until ctx is cancelled.
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
+	d.mu.Lock()
+	d.baseCtx = ctx
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		d.baseCtx = nil
+		d.mu.Unlock()
+	}()
 	ticker := d.clk.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -378,34 +409,196 @@ func (d *Daemon) tick() {
 	d.requeueExpiredCheckLeasesLocked(now)
 	outboxOps = d.requeueExpiredActionLeasesLocked(now, &pending)
 	d.refreshDowntimesLocked(now, &pending)
+	d.refreshExpiredAcksLocked(now, &pending)
+	d.checkFreshnessLocked(now, &pending)
 	d.syncQueueStatsLocked()
+	d.enqueueOutboxOpsLocked(outboxOps)
 	commit = d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
 	d.finishBrokCommit(commit)
-	d.runOutboxOps(outboxOps)
+	d.drainOutboxQueue()
+	d.maybeSweepOutbox()
+}
+
+func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
+	if len(d.freshHosts) == 0 && len(d.freshSvcs) == 0 {
+		return
+	}
+	baseRef := d.activatedAt
+	if baseRef.IsZero() {
+		baseRef = d.startedAt
+	}
+	var inflightBuilt bool
+	var inflightKeys map[string]struct{}
+	isInFlight := func(key string) bool {
+		if len(d.inflight) == 0 {
+			return false
+		}
+		if !inflightBuilt {
+			inflightBuilt = true
+			inflightKeys = make(map[string]struct{}, len(d.inflight))
+			for _, lease := range d.inflight {
+				inflightKeys[checkItemKey(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc)] = struct{}{}
+			}
+		}
+		_, ok := inflightKeys[key]
+		return ok
+	}
+
+	if d.lastFreshnessTrigger == nil {
+		d.lastFreshnessTrigger = make(map[string]time.Time)
+	}
+
+	for _, name := range d.freshHosts {
+		cfg, okC := d.hostCfg[name]
+		st, okS := d.hosts[name]
+		if !okC || !okS || !cfg.CheckFreshness || cfg.FreshnessThreshold <= 0 || cfg.CheckCommand == "" {
+			continue
+		}
+		ref := baseRef
+		if st.LastCheck != nil && !st.LastCheck.IsZero() {
+			ref = *st.LastCheck
+		}
+		if now.Sub(ref) <= cfg.FreshnessThreshold {
+			continue
+		}
+		key := checkItemKey(domain.ObjectHost, name, "")
+		if last, ok := d.lastFreshnessTrigger[key]; ok && now.Sub(last) < cfg.FreshnessThreshold {
+			continue
+		}
+		if q, ok := d.queuedKeys[key]; ok && !q.dueAt.After(now) {
+			continue
+		}
+		if isInFlight(key) {
+			continue
+		}
+		d.lastFreshnessTrigger[key] = now
+		d.scheduleItemLocked(domain.ObjectHost, name, "", cfg.Realm, now, true)
+		due := now
+		st.NextCheck = &due
+		st.UpdatedAt = now
+		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+	}
+
+	for _, sk := range d.freshSvcs {
+		cfg, okC := d.svcCfg[sk]
+		st, okS := d.svcs[sk]
+		if !okC || !okS || cfg.BPRule != "" || !cfg.CheckFreshness || cfg.FreshnessThreshold <= 0 || cfg.CheckCommand == "" {
+			continue
+		}
+		ref := baseRef
+		if st.LastCheck != nil && !st.LastCheck.IsZero() {
+			ref = *st.LastCheck
+		}
+		if now.Sub(ref) <= cfg.FreshnessThreshold {
+			continue
+		}
+		key := checkItemKey(domain.ObjectService, sk.HostName, sk.Description)
+		if last, ok := d.lastFreshnessTrigger[key]; ok && now.Sub(last) < cfg.FreshnessThreshold {
+			continue
+		}
+		if q, ok := d.queuedKeys[key]; ok && !q.dueAt.After(now) {
+			continue
+		}
+		if isInFlight(key) {
+			continue
+		}
+		d.lastFreshnessTrigger[key] = now
+		d.scheduleItemLocked(domain.ObjectService, sk.HostName, sk.Description, cfg.Realm, now, true)
+		due := now
+		st.NextCheck = &due
+		st.UpdatedAt = now
+		*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+	}
+}
+
+func (d *Daemon) baseContext() context.Context {
+	d.mu.Lock()
+	ctx := d.baseCtx
+	d.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (d *Daemon) maybeSweepOutbox() {
+	if d.opts.Outbox == nil || !d.activeAtomic.Load() || d.draining.Load() {
+		return
+	}
+	d.mu.Lock()
+	if !d.active || d.draining.Load() {
+		d.mu.Unlock()
+		return
+	}
+	now := d.clk.Now()
+	if !d.lastOutboxSweep.IsZero() && now.Sub(d.lastOutboxSweep) < defaultOutboxSweepInterval {
+		d.mu.Unlock()
+		return
+	}
+	ownedHosts := domain.CloneStrings(d.sortedHosts)
+	if len(ownedHosts) == 0 {
+		d.lastOutboxSweep = now
+		d.mu.Unlock()
+		return
+	}
+	leaderEpoch := d.leaderEpoch.Load()
+	schedEpoch := d.schedulerEpoch.Load()
+	d.mu.Unlock()
+
+	obCtx, cancel := context.WithTimeout(context.Background(), defaultOutboxOpTimeout)
+	entries, err := d.opts.Outbox.LoadPendingOutboxForHosts(obCtx, ownedHosts, 1000)
+	cancel()
+	if err != nil {
+		d.statErrors.Add(1)
+		d.logger.Error("periodic outbox sweep failed; will retry on next tick", "hosts", len(ownedHosts), "err", err)
+		return
+	}
+
+	d.mu.Lock()
+	if !d.active || d.draining.Load() || d.leaderEpoch.Load() != leaderEpoch || d.schedulerEpoch.Load() != schedEpoch {
+		d.mu.Unlock()
+		return
+	}
+	d.lastOutboxSweep = now
+	if len(entries) > 0 {
+		d.enqueueLoadedOutboxEntriesLocked(entries)
+		d.syncQueueStatsLocked()
+	}
+	d.mu.Unlock()
 }
 
 func (d *Daemon) demoteLocked() {
 	d.active = false
 	d.activeAtomic.Store(false)
+	d.activatedAt = time.Time{}
+	d.freshHosts = nil
+	d.freshSvcs = nil
+	d.lastFreshnessTrigger = make(map[string]time.Time)
 
-	d.heap = nil
+	d.heaps = make(map[string]*checkHeap)
 	d.queuedKeys = make(map[string]*scheduledItem)
 	d.inflight = make(map[string]*inflightLease)
 	d.inflightHeap = nil
 
-	d.actionBuf = nil
-	d.actionHead = 0
+	d.actionQueues = make(map[string]*realmActionQueue)
 	d.actionCount = 0
+	d.actionRRIdx = 0
 	d.inflightAct = make(map[string]*inflightAction)
 	d.inflightActHeap = nil
+	d.lastOutboxSweep = time.Time{}
+
+	d.clearOutboxQueue()
+	if !d.draining.Load() {
+		d.clearBrokRingLocked()
+	}
 
 	d.syncQueueStatsLocked()
 }
 
 func (d *Daemon) syncQueueStatsLocked() {
-	d.statChecksScheduled.Store(int64(d.heap.Len()))
+	d.statChecksScheduled.Store(int64(d.checkHeapCountLocked()))
 	d.statChecksInFlight.Store(int64(len(d.inflight)))
 	d.statActionsQueued.Store(int64(d.actionCount))
 }
@@ -461,67 +654,6 @@ func mergeUniqueStrings(a, b []string) []string {
 	}
 	for _, s := range b {
 		out = appendUniqueString(out, s)
-	}
-	return out
-}
-
-func cloneStrings(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]string, len(in))
-	copy(out, in)
-	return out
-}
-
-func cloneInts(in []int) []int {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]int, len(in))
-	copy(out, in)
-	return out
-}
-
-func cloneStringMap(in map[string]string) map[string]string {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
-	return out
-}
-
-func cloneTimePtr(t *time.Time) *time.Time {
-	if t == nil {
-		return nil
-	}
-	c := *t
-	return &c
-}
-
-func cloneFloatPtr(v *float64) *float64 {
-	if v == nil {
-		return nil
-	}
-	c := *v
-	return &c
-}
-
-func clonePerfMetrics(in []domain.PerfMetric) []domain.PerfMetric {
-	if len(in) == 0 {
-		return nil
-	}
-	out := make([]domain.PerfMetric, len(in))
-	for i, m := range in {
-		cp := m
-		cp.Warn = cloneFloatPtr(m.Warn)
-		cp.Crit = cloneFloatPtr(m.Crit)
-		cp.Min = cloneFloatPtr(m.Min)
-		cp.Max = cloneFloatPtr(m.Max)
-		out[i] = cp
 	}
 	return out
 }

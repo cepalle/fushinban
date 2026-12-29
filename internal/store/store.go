@@ -291,14 +291,34 @@ type PaginatedStateStore interface {
 	ListServicesPage(ctx context.Context, f ServiceFilter) (items []domain.ServiceStatus, total int, err error)
 }
 
-// KeysetStateStore provides O(limit) cursor-based keyset pagination and bounded impact subgraph queries.
-type KeysetStateStore interface {
+// HostKeysetStore provides O(limit) cursor-based keyset pagination for hosts.
+type HostKeysetStore interface {
 	ListHostsKeyset(ctx context.Context, f HostFilter) (items []domain.HostStatus, nextCursor string, total int, err error)
+}
+
+// ServiceKeysetStore provides O(limit) cursor-based keyset pagination for services.
+type ServiceKeysetStore interface {
 	ListServicesKeyset(ctx context.Context, f ServiceFilter) (items []domain.ServiceStatus, nextCursor string, total int, err error)
+}
+
+// HistoryKeysetStore provides O(limit) cursor-based keyset pagination for history, notification, and audit logs.
+type HistoryKeysetStore interface {
 	ListStateHistoryKeyset(ctx context.Context, f HistoryFilter) (items []domain.StateHistoryEntry, nextCursor string, err error)
 	ListNotificationsKeyset(ctx context.Context, f HistoryFilter) (items []NotificationLogEntry, nextCursor string, err error)
 	ListAuditKeyset(ctx context.Context, f HistoryFilter) (items []domain.AuditEntry, nextCursor string, err error)
+}
+
+// ImpactSubgraphStore provides bounded impact subgraph queries.
+type ImpactSubgraphStore interface {
 	ListImpactSubgraph(ctx context.Context, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error)
+}
+
+// KeysetStateStore provides O(limit) cursor-based keyset pagination and bounded impact subgraph queries.
+type KeysetStateStore interface {
+	HostKeysetStore
+	ServiceKeysetStore
+	HistoryKeysetStore
+	ImpactSubgraphStore
 }
 
 // CanonicalConfigFile stores a versioned canonical .cfg file shared across HA Arbiters.
@@ -337,6 +357,7 @@ type SSETicket struct {
 	Role         string
 	TokenVersion int64
 	ExpiresAt    time.Time
+	SessionExp   time.Time
 }
 
 // AuthSecurityStore extends AuthStore with token revocation, immutable OIDC subject binding, HA OIDC state, and SSE tickets.

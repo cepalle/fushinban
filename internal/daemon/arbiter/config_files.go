@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -27,6 +28,136 @@ import (
 )
 
 const maxSymlinkDepth = 40
+
+type canonicalExclusions struct {
+	exact     map[string]bool
+	baseNames map[string]bool
+}
+
+func buildCanonicalExclusions(satellitesFile string, extra []string) canonicalExclusions {
+	ex := canonicalExclusions{
+		exact:     make(map[string]bool),
+		baseNames: map[string]bool{"satellites.cfg": true},
+	}
+	if sf := strings.TrimSpace(satellitesFile); sf != "" {
+		base := strings.ToLower(filepath.Base(sf))
+		if base != "" && base != "." && base != string(filepath.Separator) && base != "/" {
+			ex.baseNames[base] = true
+		}
+	}
+	for _, raw := range extra {
+		norm := normalizeExclusionEntry(raw)
+		if norm == "" {
+			continue
+		}
+		if strings.Contains(norm, "/") {
+			ex.exact[norm] = true
+		} else {
+			ex.baseNames[norm] = true
+		}
+	}
+	return ex
+}
+
+func normalizeExclusionEntry(raw string) string {
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	norm = strings.TrimLeft(norm, "/")
+	if norm == "" {
+		return ""
+	}
+	cleaned := strings.ToLower(path.Clean(norm))
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return ""
+	}
+	return cleaned
+}
+
+func isExcludedCanonicalPath(relPath string, ex canonicalExclusions) bool {
+	norm := normalizeExclusionEntry(relPath)
+	if norm == "" {
+		return false
+	}
+	if ex.exact[norm] {
+		return true
+	}
+	return ex.baseNames[path.Base(norm)]
+}
+
+func (d *Daemon) isExcludedCanonicalPath(relPath string) bool {
+	return isExcludedCanonicalPath(relPath, d.excludedCanonical)
+}
+
+func loadDirectoryWithSatellites(dir, satFile string) (*config.CompiledConfig, config.ValidationResult, error) {
+	satFile = strings.TrimSpace(satFile)
+	if satFile == "" {
+		return config.LoadDirectory(dir)
+	}
+	raw, err := config.LoadRawDirectory(dir)
+	if err != nil {
+		return nil, config.ValidationResult{
+			Valid:  false,
+			Errors: []config.ValidationIssue{{Severity: "error", Object: "config", Message: err.Error()}},
+		}, err
+	}
+	satAbs, err := filepath.Abs(satFile)
+	if err != nil {
+		return nil, config.ValidationResult{
+			Valid:  false,
+			Errors: []config.ValidationIssue{{Severity: "error", Object: "satellites", File: satFile, Message: err.Error()}},
+		}, err
+	}
+	satInfo, statErr := os.Stat(satAbs)
+	if statErr != nil {
+		err = fmt.Errorf("read satellites file %q: %w", satFile, statErr)
+		return nil, config.ValidationResult{
+			Valid:  false,
+			Errors: []config.ValidationIssue{{Severity: "error", Object: "satellites", File: satFile, Message: err.Error()}},
+		}, err
+	}
+	alreadyLoaded := false
+	for _, loaded := range raw.Files {
+		candidate := loaded
+		if !filepath.IsAbs(candidate) {
+			candidate = filepath.Join(dir, candidate)
+		}
+		if fi, fiErr := os.Stat(candidate); fiErr == nil && os.SameFile(satInfo, fi) {
+			alreadyLoaded = true
+			break
+		}
+		if absLoaded, absErr := filepath.Abs(candidate); absErr == nil {
+			if runtime.GOOS == "windows" {
+				if strings.EqualFold(filepath.Clean(absLoaded), filepath.Clean(satAbs)) {
+					alreadyLoaded = true
+					break
+				}
+			} else if filepath.Clean(absLoaded) == filepath.Clean(satAbs) {
+				alreadyLoaded = true
+				break
+			}
+		}
+	}
+	if !alreadyLoaded {
+		satBytes, readErr := os.ReadFile(satAbs)
+		if readErr != nil {
+			err = fmt.Errorf("read satellites file %q: %w", satFile, readErr)
+			return nil, config.ValidationResult{
+				Valid:  false,
+				Errors: []config.ValidationIssue{{Severity: "error", Object: "satellites", File: satFile, Message: err.Error()}},
+			}, err
+		}
+		satRaw, parseErr := config.ParseBytes(satAbs, satBytes)
+		if parseErr != nil {
+			err = fmt.Errorf("parse satellites file %q: %w", satFile, parseErr)
+			return nil, config.ValidationResult{
+				Valid:  false,
+				Errors: []config.ValidationIssue{{Severity: "error", Object: "satellites", File: satFile, Message: err.Error()}},
+			}, err
+		}
+		raw.Blocks = append(raw.Blocks, satRaw.Blocks...)
+		raw.Files = append(raw.Files, satRaw.Files...)
+	}
+	return config.Compile(raw)
+}
 
 // Typed sentinel errors returned by Arbiter config-file operations.
 var (
@@ -77,7 +208,7 @@ func newValidationError(loadErr error, val config.ValidationResult) *ValidationE
 // If the canonical store contains files, they are materialized to local ConfigDir
 // and reloaded; if empty and writable, local ConfigDir files are atomically seeded.
 func (d *Daemon) syncCanonicalConfigOnTakeover(ctx context.Context) error {
-	if d.canonicalStore == nil {
+	if d.canonicalStore == nil || d.opts.ReadOnlyConfig {
 		return nil
 	}
 	files, err := d.canonicalStore.ListCanonicalConfigFiles(ctx)
@@ -85,15 +216,9 @@ func (d *Daemon) syncCanonicalConfigOnTakeover(ctx context.Context) error {
 		return err
 	}
 	if len(files) == 0 {
-		if d.opts.ReadOnlyConfig {
-			return nil
-		}
 		d.fileMu.Lock()
 		defer d.fileMu.Unlock()
 		return d.seedCanonicalConfigLocked(ctx)
-	}
-	if d.opts.ReadOnlyConfig {
-		return nil
 	}
 
 	d.fileMu.Lock()
@@ -102,7 +227,7 @@ func (d *Daemon) syncCanonicalConfigOnTakeover(ctx context.Context) error {
 	if err := os.MkdirAll(d.opts.ConfigDir, 0o750); err != nil {
 		return err
 	}
-	changed, err := materializeCanonicalFiles(d.opts.ConfigDir, files, d.syncedCanonical, d.loadDir)
+	changed, err := materializeCanonicalFiles(d.opts.ConfigDir, files, d.syncedCanonical, d.excludedCanonical, d.loadDir, d.logger)
 	if err != nil {
 		return err
 	}
@@ -118,7 +243,7 @@ func (d *Daemon) seedCanonicalConfigLocked(ctx context.Context) error {
 	if d.opts.ReadOnlyConfig || d.canonicalStore == nil {
 		return nil
 	}
-	entries, err := listConfigFilesLocked(d.opts.ConfigDir, true)
+	entries, err := listConfigFilesLocked(d.opts.ConfigDir, true, d.excludedCanonical)
 	if err != nil {
 		return err
 	}
@@ -152,7 +277,7 @@ func (d *Daemon) syncDiskConfigToCanonicalLocked(ctx context.Context) error {
 	if d.opts.ReadOnlyConfig || d.canonicalStore == nil {
 		return nil
 	}
-	entries, err := listConfigFilesLocked(d.opts.ConfigDir, true)
+	entries, err := listConfigFilesLocked(d.opts.ConfigDir, true, d.excludedCanonical)
 	if err != nil {
 		return err
 	}
@@ -164,8 +289,10 @@ func (d *Daemon) syncDiskConfigToCanonicalLocked(ctx context.Context) error {
 	for _, f := range existingList {
 		existingByPath[f.Path] = f
 	}
+	diskPaths := make(map[string]bool, len(entries))
 	now := d.clk.Now().UTC()
 	for _, entry := range entries {
+		diskPaths[entry.Path] = true
 		ex, exists := existingByPath[entry.Path]
 		expectedSHA := ""
 		if exists {
@@ -190,6 +317,23 @@ func (d *Daemon) syncDiskConfigToCanonicalLocked(ctx context.Context) error {
 			return putErr
 		}
 		d.syncedCanonical[entry.Path] = true
+	}
+	for _, ex := range existingList {
+		if isExcludedCanonicalPath(ex.Path, d.excludedCanonical) || diskPaths[ex.Path] {
+			continue
+		}
+		if delErr := d.deleteCanonical(ctx, ex.Path, ex.SHA256); delErr != nil {
+			if errors.Is(delErr, store.ErrNotFound) {
+				delete(d.syncedCanonical, ex.Path)
+				continue
+			}
+			if errors.Is(delErr, store.ErrLeaseNotHeld) {
+				d.handleLostLeaseOnConfigWrite()
+				return delErr
+			}
+			return delErr
+		}
+		delete(d.syncedCanonical, ex.Path)
 	}
 	return nil
 }
@@ -222,8 +366,13 @@ func materializeCanonicalFiles(
 	baseDir string,
 	files []store.CanonicalConfigFile,
 	tracked map[string]bool,
+	excluded canonicalExclusions,
 	loadFn func(string) (*config.CompiledConfig, config.ValidationResult, error),
+	logger *slog.Logger,
 ) (bool, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
 	absBase, err := filepath.Abs(baseDir)
 	if err != nil {
 		return false, err
@@ -234,21 +383,33 @@ func materializeCanonicalFiles(
 	}
 	defer func() { _ = root.Close() }()
 
+	resolvedBase, err := evalSymlinksWithMissingTail(absBase, 0)
+	if err != nil {
+		return false, fmt.Errorf("%w: resolve config directory: %w", errInvalidConfigPath, err)
+	}
+
 	canonicalSet := make(map[string]store.CanonicalConfigFile, len(files))
 	for _, f := range files {
-		cleaned, _, cerr := confineConfigPath(absBase, f.Path)
+		cleaned, _, cerr := confineConfigPathWithBase(absBase, resolvedBase, f.Path)
 		if cerr != nil {
 			return false, fmt.Errorf("canonical config path %q: %w", f.Path, cerr)
+		}
+		if isExcludedCanonicalPath(cleaned, excluded) {
+			continue
 		}
 		canonicalSet[cleaned] = f
 	}
 
 	pruneUntracked := false
 	if loadFn != nil && len(canonicalSet) > 0 {
-		if stageDir, mkErr := os.MkdirTemp("", "shinken-canonical-check-*"); mkErr == nil {
+		stageDir, mkErr := os.MkdirTemp("", "shinken-canonical-check-*")
+		if mkErr != nil {
+			logger.Warn("failed to create canonical config staging dir; skipping untracked prune", "err", mkErr)
+		} else {
 			okStage := true
 			stageRoot, rErr := os.OpenRoot(stageDir)
 			if rErr != nil {
+				logger.Warn("failed to open canonical config staging root; skipping untracked prune", "err", rErr)
 				okStage = false
 			} else {
 				for cleaned, f := range canonicalSet {
@@ -256,17 +417,20 @@ func materializeCanonicalFiles(
 					osDir := filepath.Dir(osRel)
 					if osDir != "." {
 						if mkDirErr := stageRoot.MkdirAll(osDir, 0o750); mkDirErr != nil {
+							logger.Warn("failed to mkdir in canonical staging dir; skipping untracked prune", "path", cleaned, "err", mkDirErr)
 							okStage = false
 							break
 						}
 					}
 					if wErr := stageRoot.WriteFile(osRel, []byte(f.Content), 0o600); wErr != nil {
+						logger.Warn("failed to write canonical staging file; skipping untracked prune", "path", cleaned, "err", wErr)
 						okStage = false
 						break
 					}
 				}
 				if okStage {
 					if incErr := rejectExternalStagingIncludes(absBase, stageRoot); incErr != nil {
+						logger.Warn("canonical staging config references external include; skipping untracked prune", "err", incErr)
 						okStage = false
 					}
 				}
@@ -275,9 +439,13 @@ func materializeCanonicalFiles(
 			if okStage {
 				if _, val, loadErr := loadFn(stageDir); loadErr == nil && val.Valid {
 					pruneUntracked = true
+				} else if loadErr != nil {
+					logger.Warn("canonical staging config failed to load; skipping untracked prune", "err", loadErr)
 				}
 			}
-			_ = os.RemoveAll(stageDir)
+			if rmErr := os.RemoveAll(stageDir); rmErr != nil {
+				logger.Warn("failed to remove canonical config staging dir", "dir", stageDir, "err", rmErr)
+			}
 		}
 	}
 
@@ -306,25 +474,30 @@ func materializeCanonicalFiles(
 		}
 	}
 
-	localEntries, err := listConfigFilesLocked(absBase, false)
-	if err == nil {
-		for _, le := range localEntries {
-			if _, exists := canonicalSet[le.Path]; exists {
-				continue
-			}
-			wasTracked := tracked != nil && tracked[le.Path]
-			if !pruneUntracked && !wasTracked {
-				continue
-			}
-			if _, _, cerr := confineConfigPath(absBase, le.Path); cerr != nil {
-				continue
-			}
-			if rmErr := root.Remove(filepath.FromSlash(le.Path)); rmErr == nil {
-				changed = true
-			}
-			if tracked != nil {
-				delete(tracked, le.Path)
-			}
+	localEntries, err := listConfigFilesLocked(absBase, false, excluded)
+	if err != nil {
+		logger.Warn("failed to list local config files while pruning canonical deletions", "dir", absBase, "err", err)
+		return changed, nil
+	}
+	for _, le := range localEntries {
+		if _, exists := canonicalSet[le.Path]; exists {
+			continue
+		}
+		wasTracked := tracked != nil && tracked[le.Path]
+		if !pruneUntracked && !wasTracked {
+			continue
+		}
+		if _, _, cerr := confineConfigPathWithBase(absBase, resolvedBase, le.Path); cerr != nil {
+			logger.Warn("skipping prune of unconfined local config file", "path", le.Path, "err", cerr)
+			continue
+		}
+		if rmErr := root.Remove(filepath.FromSlash(le.Path)); rmErr != nil {
+			logger.Warn("failed to remove stale local config file", "path", le.Path, "err", rmErr)
+			continue
+		}
+		changed = true
+		if tracked != nil {
+			delete(tracked, le.Path)
 		}
 	}
 
@@ -335,10 +508,10 @@ func materializeCanonicalFiles(
 func (d *Daemon) ListConfigFiles() ([]domain.ConfigFileEntry, error) {
 	d.fileMu.RLock()
 	defer d.fileMu.RUnlock()
-	return listConfigFilesLocked(d.opts.ConfigDir, false)
+	return listConfigFilesLocked(d.opts.ConfigDir, false, d.excludedCanonical)
 }
 
-func listConfigFilesLocked(configDir string, includeContent bool) ([]domain.ConfigFileEntry, error) {
+func listConfigFilesLocked(configDir string, includeContent bool, excluded canonicalExclusions) ([]domain.ConfigFileEntry, error) {
 	absBase, err := filepath.Abs(configDir)
 	if err != nil {
 		return nil, err
@@ -348,6 +521,11 @@ func listConfigFilesLocked(configDir string, includeContent bool) ([]domain.Conf
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
+
+	resolvedBase, err := evalSymlinksWithMissingTail(absBase, 0)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve config directory: %w", errInvalidConfigPath, err)
+	}
 
 	files := make([]domain.ConfigFileEntry, 0)
 	err = filepath.WalkDir(absBase, func(p string, entry fs.DirEntry, walkErr error) error {
@@ -364,10 +542,13 @@ func listConfigFilesLocked(configDir string, includeContent bool) ([]domain.Conf
 		if err != nil {
 			return err
 		}
-		cleaned, _, err := confineConfigPath(absBase, filepath.ToSlash(rel))
+		cleaned, _, err := confineConfigPathWithBase(absBase, resolvedBase, filepath.ToSlash(rel))
 		if err != nil {
 			// Skip symlinks that escape ConfigDir instead of leaking external files.
 			return nil //nolint:nilerr // intentionally skip escaping/invalid .cfg entries during walk
+		}
+		if isExcludedCanonicalPath(cleaned, excluded) {
+			return nil
 		}
 		osRel := filepath.FromSlash(cleaned)
 		info, err := root.Stat(osRel)
@@ -467,6 +648,10 @@ func (d *Daemon) SaveConfigFile(ctx context.Context, req rpc.SaveConfigFileReque
 	cleaned, _, err := confineConfigPath(absBase, req.Path)
 	if err != nil {
 		return rpc.SaveConfigFileResponse{OK: false, Path: req.Path, Message: err.Error()}, err
+	}
+	if d.isExcludedCanonicalPath(cleaned) {
+		err := fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, cleaned)
+		return rpc.SaveConfigFileResponse{OK: false, Path: cleaned, Message: err.Error()}, err
 	}
 
 	saveResp, err := d.saveConfigFileLocked(ctx, absBase, cleaned, req)
@@ -694,6 +879,10 @@ func (d *Daemon) DeleteConfigFileWithRequest(ctx context.Context, req rpc.Delete
 		err := fmt.Errorf("%w: cannot delete shinken.cfg", errInvalidConfigPath)
 		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
 	}
+	if d.isExcludedCanonicalPath(cleaned) {
+		err := fmt.Errorf("%w: %s is excluded from canonical config management", errInvalidConfigPath, cleaned)
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
 
 	reloadResp, err := d.deleteConfigFileLocked(ctx, absBase, cleaned, strings.TrimSpace(req.ExpectedSHA256), req.LeaderEpoch)
 	if err != nil {
@@ -832,21 +1021,27 @@ func (d *Daemon) deleteConfigFileLocked(ctx context.Context, absBase, cleaned, e
 func isWithinBase(base, target string) bool {
 	rel, err := filepath.Rel(base, target)
 	if err != nil {
-		if runtime.GOOS == "windows" {
-			return false
-		}
 		return false
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return false
-	}
-	if runtime.GOOS == "windows" && strings.HasPrefix(strings.ToLower(rel), "..") && len(rel) == 2 {
 		return false
 	}
 	return true
 }
 
 func confineConfigPath(baseDir, rel string) (string, string, error) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", "", err
+	}
+	resolvedBase, err := evalSymlinksWithMissingTail(absBase, 0)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: resolve config directory: %w", errInvalidConfigPath, err)
+	}
+	return confineConfigPathWithBase(absBase, resolvedBase, rel)
+}
+
+func confineConfigPathWithBase(absBase, resolvedBase, rel string) (string, string, error) {
 	trimmed := strings.TrimSpace(rel)
 	if trimmed == "" {
 		return "", "", fmt.Errorf("%w: path is required", errInvalidConfigPath)
@@ -871,10 +1066,6 @@ func confineConfigPath(baseDir, rel string) (string, string, error) {
 		return "", "", fmt.Errorf("%w: only .cfg files are permitted", errInvalidConfigPath)
 	}
 
-	absBase, err := filepath.Abs(baseDir)
-	if err != nil {
-		return "", "", err
-	}
 	absTarget := filepath.Join(absBase, filepath.FromSlash(cleaned))
 	if !isWithinBase(absBase, absTarget) || strings.EqualFold(filepath.Clean(absBase), filepath.Clean(absTarget)) {
 		return "", "", fmt.Errorf("%w: path escapes config directory", errInvalidConfigPath)
@@ -882,10 +1073,6 @@ func confineConfigPath(baseDir, rel string) (string, string, error) {
 
 	// Also verify resolved symlinks / NTFS directory junctions stay inside baseDir
 	// (including missing leaf tails or dangling links before os.OpenRoot is used).
-	resolvedBase, err := evalSymlinksWithMissingTail(absBase, 0)
-	if err != nil {
-		return "", "", fmt.Errorf("%w: resolve config directory: %w", errInvalidConfigPath, err)
-	}
 	resolvedTarget, err := evalSymlinksWithMissingTail(absTarget, 0)
 	if err != nil {
 		return "", "", fmt.Errorf("%w: resolve config target: %w", errInvalidConfigPath, err)

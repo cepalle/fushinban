@@ -33,7 +33,7 @@ export function useFocusTrap(
     const getFocusable = (): HTMLElement[] => {
       if (!container) return [];
       return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-        (el) => el.offsetParent !== null || el.getAttribute('aria-hidden') !== 'true',
+        (el) => el.offsetParent !== null && el.getAttribute('aria-hidden') !== 'true',
       );
     };
 

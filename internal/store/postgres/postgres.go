@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 	"sync"
@@ -21,9 +22,11 @@ import (
 
 // OpenOptions configures PostgreSQL connection pooling and startup migrations.
 type OpenOptions struct {
-	AutoMigrate bool
-	MaxConns    int32
-	MinConns    int32
+	AutoMigrate              bool
+	MaxConns                 int32
+	MinConns                 int32
+	StatementTimeout         time.Duration
+	IdleInTransactionTimeout time.Duration
 }
 
 // Store implements store.Store and all coordination, fencing, keyset pagination,
@@ -95,6 +98,20 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 		cfg.HealthCheckPeriod = 30 * time.Second
 	}
 
+	if cfg.ConnConfig.RuntimeParams == nil {
+		cfg.ConnConfig.RuntimeParams = make(map[string]string)
+	}
+	if opts.StatementTimeout > 0 {
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = fmt.Sprintf("%d", opts.StatementTimeout.Milliseconds())
+	} else if _, ok := cfg.ConnConfig.RuntimeParams["statement_timeout"]; !ok && !dsnHasParam(databaseURL, "statement_timeout") {
+		cfg.ConnConfig.RuntimeParams["statement_timeout"] = "30000"
+	}
+	if opts.IdleInTransactionTimeout > 0 {
+		cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = fmt.Sprintf("%d", opts.IdleInTransactionTimeout.Milliseconds())
+	} else if _, ok := cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"]; !ok && !dsnHasParam(databaseURL, "idle_in_transaction_session_timeout") {
+		cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "60000"
+	}
+
 	listenCfg := cfg.ConnConfig.Copy()
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
@@ -114,6 +131,11 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 		if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), 7); err != nil {
 			pool.Close()
 			return nil, fmt.Errorf("ensure startup perfdata partitions: %w", err)
+		}
+	} else {
+		// Best-effort partition pre-creation on non-migrating replicas (advisory-locked).
+		if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), 7); err != nil {
+			slog.Warn("best-effort startup perfdata partition creation failed", "error", err)
 		}
 	}
 	return st, nil

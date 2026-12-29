@@ -49,7 +49,7 @@ func TestReceiver_POSIXFIFOWatcherStreamsAndReopensOnEOF(t *testing.T) {
 	defer recvSrv.Close()
 
 	sh, sp := hostPortOf(t, sched)
-	cli := rpc.NewClient(tok, 5*time.Second)
+	cli, _ := rpc.NewClientWithOptions(rpc.ClientOptions{Token: tok, Timeout: 5 * time.Second, Role: string(domain.RoleArbiter)})
 	if err := cli.PushConfig(context.Background(), recvSrv.URL, rpc.PushConfigRequest{
 		ConfigHash: "fifo-1",
 		Active:     true,

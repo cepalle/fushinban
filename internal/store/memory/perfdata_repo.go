@@ -4,6 +4,7 @@ package memory
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sort"
 	"time"
@@ -12,10 +13,21 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource string, epoch, seq int64, fallbackNow time.Time) {
+func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource string, epoch, seq int64, fallbackNow time.Time) error {
+	for _, p := range points {
+		if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) {
+			return fmt.Errorf("%w: perfdata value must be finite (got %v)", store.ErrValidation, p.Value)
+		}
+	}
 	for idx, p := range points {
 		if p.Time.IsZero() {
-			p.Time = fallbackNow
+			if brokSource != "" && seq > 0 && fallbackNow.IsZero() {
+				p.Time = time.Unix(0, 0).UTC()
+			} else if !fallbackNow.IsZero() {
+				p.Time = fallbackNow
+			} else {
+				p.Time = time.Now().UTC()
+			}
 		}
 		if brokSource != "" && seq > 0 {
 			ik := perfIdempKey{
@@ -36,6 +48,7 @@ func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource s
 			s.metricCatalog[mk] = p.Time
 		}
 	}
+	return nil
 }
 
 func (s *Store) InsertPerfdata(_ context.Context, points []domain.PerfdataPoint) error {
@@ -44,8 +57,7 @@ func (s *Store) InsertPerfdata(_ context.Context, points []domain.PerfdataPoint)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.insertPerfdataLocked(points, "", 0, 0, time.Now().UTC())
-	return nil
+	return s.insertPerfdataLocked(points, "", 0, 0, time.Now().UTC())
 }
 
 func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int) []domain.PerfdataPoint {
@@ -83,14 +95,9 @@ func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int
 		if idx >= maxPts {
 			idx = maxPts - 1
 		}
+		// Use actual sample values (not Nagios metric range bounds *p.Min/*p.Max) to match PostgreSQL MIN/MAX(value).
 		pMin := p.Value
-		if p.Min != nil && *p.Min < pMin {
-			pMin = *p.Min
-		}
 		pMax := p.Value
-		if p.Max != nil && *p.Max > pMax {
-			pMax = *p.Max
-		}
 		g, ok := buckets[idx]
 		if !ok {
 			buckets[idx] = &agg{
@@ -538,6 +545,9 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 			if k.bucket.Before(safeUpdateBoundary) {
 				continue
 			}
+			if nextBucket.samples < prev.samples {
+				continue
+			}
 			if prev.samples == nextBucket.samples && prev.avgVal == nextBucket.avgVal {
 				continue
 			}
@@ -547,16 +557,19 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 	}
 
 	var pruned int64
+	var n int64
 
-	keptPerf := s.perfdata[:0]
-	for _, p := range s.perfdata {
-		if p.Time.Before(perfdataCutoff) {
-			pruned++
-			continue
+	s.perfdata, n = compactSlice(s.perfdata, func(p domain.PerfdataPoint) bool {
+		return !p.Time.Before(perfdataCutoff)
+	})
+	pruned += n
+
+	perfCutoffNano := perfdataCutoff.UnixNano()
+	for ik := range s.perfIdemp {
+		if ik.timeUnixNano < perfCutoffNano {
+			delete(s.perfIdemp, ik)
 		}
-		keptPerf = append(keptPerf, p)
 	}
-	s.perfdata = keptPerf
 
 	for k := range s.perfdataHourly {
 		if k.bucket.Before(hourlyCutoff) {
@@ -571,35 +584,30 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 		}
 	}
 
-	keptHist := s.history[:0]
-	for _, e := range s.history {
-		if e.OccurredAt.Before(historyCutoff) {
-			pruned++
-			continue
+	s.history, n = compactSlice(s.history, func(e domain.StateHistoryEntry) bool {
+		return !e.OccurredAt.Before(historyCutoff)
+	})
+	pruned += n
+	for ik, occ := range s.historyIdemp {
+		if occ.Before(historyCutoff) {
+			delete(s.historyIdemp, ik)
 		}
-		keptHist = append(keptHist, e)
 	}
-	s.history = keptHist
 
-	keptNotif := s.notifications[:0]
-	for _, n := range s.notifications {
-		if n.OccurredAt.Before(notifCutoff) {
-			pruned++
-			continue
+	s.notifications, n = compactSlice(s.notifications, func(entry store.NotificationLogEntry) bool {
+		return !entry.OccurredAt.Before(notifCutoff)
+	})
+	pruned += n
+	for ik, occ := range s.notifIdemp {
+		if occ.Before(notifCutoff) {
+			delete(s.notifIdemp, ik)
 		}
-		keptNotif = append(keptNotif, n)
 	}
-	s.notifications = keptNotif
 
-	keptAudit := s.audit[:0]
-	for _, a := range s.audit {
-		if a.OccurredAt.Before(auditCutoff) {
-			pruned++
-			continue
-		}
-		keptAudit = append(keptAudit, a)
-	}
-	s.audit = keptAudit
+	s.audit, n = compactSlice(s.audit, func(a domain.AuditEntry) bool {
+		return !a.OccurredAt.Before(auditCutoff)
+	})
+	pruned += n
 
 	for id, d := range s.downtimes {
 		if d.EndTime.Before(historyCutoff) && (d.Cancelled || !d.Active) {
@@ -635,6 +643,7 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 		if (ob.Status == "delivered" || ob.Status == "dead_letter") && ob.UpdatedAt.Before(notifCutoff) {
 			delete(s.outbox, id)
 			delete(s.outboxByIdemp, ob.IdempotencyKey)
+			delete(s.outboxClaims, id)
 			pruned++
 		}
 	}
@@ -649,6 +658,29 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 	s.rolledUpLastRun = rolledUp
 
 	return s.retentionStatsLocked(), nil
+}
+
+func compactSlice[T any](src []T, keep func(T) bool) ([]T, int64) {
+	kept := src[:0]
+	var pruned int64
+	for _, item := range src {
+		if !keep(item) {
+			pruned++
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if len(kept) == 0 {
+		clear(src)
+		return nil, pruned
+	}
+	if cap(src) > 64 && len(kept)*2 < cap(src) {
+		shrunk := make([]T, len(kept))
+		copy(shrunk, kept)
+		return shrunk, pruned
+	}
+	clear(src[len(kept):])
+	return kept, pruned
 }
 
 func (s *Store) GetRetentionStats(_ context.Context) (domain.RetentionStats, error) {

@@ -98,19 +98,52 @@ Comma-separated primary (+ spare when enabled) Arbiter RPC URLs.
 {{- end }}
 
 {{/*
+SHA-256 digest of rendered secret.yaml (empty when security.existingSecret is used).
+Never exposes plaintext secret values in Pod annotations.
+*/}}
+{{- define "shinken-go.secretChecksum" -}}
+{{- if not .Values.security.existingSecret -}}
+{{- include (print .Template.BasePath "/secret.yaml") . | sha256sum -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+URL-encoded bundled PostgreSQL DSN (RFC 3986 safe for spaces and reserved characters).
+*/}}
+{{- define "shinken-go.bundledDatabaseURL" -}}
+{{- $user := replace "+" "%20" (urlquery .Values.postgresql.auth.username) -}}
+{{- $pass := replace "+" "%20" (urlquery .Values.postgresql.auth.password) -}}
+{{- $db := replace "+" "%20" (urlquery .Values.postgresql.auth.database) -}}
+{{- printf "postgres://%s:%s@%s-postgres:%v/%s?sslmode=%s" $user $pass (include "shinken-go.fullname" .) .Values.postgresql.port $db .Values.postgresql.sslMode -}}
+{{- end }}
+
+{{/*
 PostgreSQL connection environment variables (supports bundled PG, externalSecretRef, or externalUrl).
+When bundled PG is used without security.existingSecret, SHINKEN_DATABASE_URL is read from the
+URL-encoded `database-url` key inside the generated Secret (zero plaintext password in Pod specs).
+When security.existingSecret is used, `postgres-password` is expanded via $(POSTGRES_PASSWORD):
+ensure it contains only RFC 3986 unreserved characters (or percent-encode it), or prefer
+postgresql.enabled=false with postgresql.externalSecretRef pointing to a pre-encoded database-url.
 */}}
 {{- define "shinken-go.databaseEnv" -}}
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $secretName := include "shinken-go.secretName" . -}}
 {{- if .Values.postgresql.enabled }}
+{{- if .Values.security.existingSecret }}
 - name: POSTGRES_PASSWORD
   valueFrom:
     secretKeyRef:
       name: {{ $secretName }}
       key: postgres-password
 - name: SHINKEN_DATABASE_URL
-  value: {{ printf "postgres://%s:$(POSTGRES_PASSWORD)@%s-postgres:%v/%s?sslmode=%s" .Values.postgresql.auth.username $fullname .Values.postgresql.port .Values.postgresql.auth.database .Values.postgresql.sslMode | quote }}
+  value: {{ printf "postgres://%s:$(POSTGRES_PASSWORD)@%s-postgres:%v/%s?sslmode=%s" (replace "+" "%20" (urlquery .Values.postgresql.auth.username)) $fullname .Values.postgresql.port (replace "+" "%20" (urlquery .Values.postgresql.auth.database)) .Values.postgresql.sslMode | quote }}
+{{- else }}
+- name: SHINKEN_DATABASE_URL
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: database-url
+{{- end }}
 {{- else if and .Values.postgresql.externalSecretRef .Values.postgresql.externalSecretRef.name }}
 - name: SHINKEN_DATABASE_URL
   valueFrom:
@@ -127,11 +160,26 @@ PostgreSQL connection environment variables (supports bundled PG, externalSecret
 Common inter-daemon RPC auth & TLS environment variables.
 */}}
 {{- define "shinken-go.rpcEnv" -}}
+{{- $secretName := include "shinken-go.secretName" . -}}
 - name: SHINKEN_RPC_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ include "shinken-go.secretName" . }}
+      name: {{ $secretName }}
       key: rpc-token
+{{- if .Values.security.rpcRoleTokens }}
+- name: SHINKEN_RPC_ROLE_TOKENS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: rpc-role-tokens
+{{- else if .Values.security.existingSecret }}
+- name: SHINKEN_RPC_ROLE_TOKENS
+  valueFrom:
+    secretKeyRef:
+      name: {{ $secretName }}
+      key: rpc-role-tokens
+      optional: true
+{{- end }}
 {{- if .Values.rpcTLS.enabled }}
 - name: SHINKEN_RPC_TLS_CERT
   value: {{ printf "%s/%s" .Values.rpcTLS.mountPath .Values.rpcTLS.certFile | quote }}
@@ -251,7 +299,41 @@ Fail rendering when security.strictSecrets is true and insecure default credenti
 {{- end }}
 
 {{/*
-Enforce single-replica invariant for active/spare Arbiter and Scheduler Deployments.
+Return "true" when migrateJob.enabled is unset or true, and "" when explicitly false.
+Avoids Sprig `default true` treating boolean false as falsy.
+*/}}
+{{- define "shinken-go.migrateJobEnabled" -}}
+{{- $mj := .Values.migrateJob | default dict -}}
+{{- if hasKey $mj "enabled" -}}
+  {{- if ne (toString $mj.enabled) "false" -}}true{{- end -}}
+{{- else -}}true{{- end -}}
+{{- end }}
+
+{{/*
+Shared seed-config initContainer script for primary and spare Arbiter pods.
+*/}}
+{{- define "shinken-go.arbiterSeedConfigScript" -}}
+for f in /etc/shinken/config-cm/*; do
+  [ -e "$f" ] || continue
+  base="$(basename "$f")"
+  [ "$base" = "satellites.cfg" ] && continue
+  dst="/etc/shinken/config/$base"
+{{- if .Values.arbiter.readOnlyConfig }}
+  tmp="/etc/shinken/config/.${base}.tmp.$$"
+  cp -L "$f" "$tmp" && mv -f "$tmp" "$dst"
+{{- else }}
+  if [ ! -e "$dst" ]; then
+    tmp="/etc/shinken/config/.${base}.tmp.$$"
+    cp -L "$f" "$tmp" && mv -f "$tmp" "$dst"
+  fi
+{{- end }}
+done
+mkdir -p /etc/shinken/config/packs
+{{- end }}
+
+{{/*
+Enforce single-replica invariant for active/spare Arbiter and Scheduler Deployments,
+and prevent Multi-Attach deadlocks when sharing a ReadWriteOnce PVC with arbiter spare.
 */}}
 {{- define "shinken-go.validateReplicas" -}}
 {{- if gt (int .Values.arbiter.primary.replicas) 1 -}}
@@ -259,6 +341,9 @@ Enforce single-replica invariant for active/spare Arbiter and Scheduler Deployme
 {{- end -}}
 {{- if and .Values.arbiter.spare.enabled (gt (int .Values.arbiter.spare.replicas) 1) -}}
 {{- fail (printf "arbiter.spare.replicas must be <= 1 (got %v)." .Values.arbiter.spare.replicas) -}}
+{{- end -}}
+{{- if and (not .Values.arbiter.readOnlyConfig) .Values.arbiter.persistence.enabled (has "ReadWriteOnce" .Values.arbiter.persistence.accessModes) .Values.arbiter.spare.enabled -}}
+{{- fail "arbiter.spare.enabled=true cannot share a ReadWriteOnce PVC when arbiter.readOnlyConfig=false (Multi-Attach deadlock). Use ReadWriteMany accessModes, set arbiter.readOnlyConfig=true, or disable arbiter.spare.enabled." -}}
 {{- end -}}
 {{- if gt (int .Values.scheduler.primary.replicas) 1 -}}
 {{- fail (printf "scheduler.primary.replicas must be <= 1 (got %v); use scheduler.spare.enabled=true for HA failover." .Values.scheduler.primary.replicas) -}}

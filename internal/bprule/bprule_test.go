@@ -104,12 +104,23 @@ func TestParse_Errors(t *testing.T) {
 		"(web-01 & db-01",
 		"0 of: web-01, db-01",
 		"3 of: web-01, db-01",
+		"999999999999999999999 of: a",
+		"1 of: 999999999999999999999 of: a",
 		"web-01 &",
 	}
 	for _, expr := range bad {
 		if _, err := Parse(expr); err == nil {
 			t.Fatalf("expected error for %q", expr)
 		}
+	}
+	// Multi-byte UTF-8 runes containing bytes 0xA0/0x85 must not be misread as spaces.
+	node, err := Parse("café-à & hôte-…")
+	if err != nil {
+		t.Fatalf("unexpected error parsing UTF-8 host names: %v", err)
+	}
+	and, ok := node.(AndNode)
+	if !ok || len(and.Items) != 2 {
+		t.Fatalf("unexpected AST for UTF-8 host names: %#v", node)
 	}
 }
 
@@ -152,4 +163,132 @@ func (s sortedFakeLookup) Hosts() []string {
 	h := s.fakeLookup.Hosts()
 	sort.Strings(h)
 	return h
+}
+
+func TestParse_DepthLimit(t *testing.T) {
+	expr := strings.Repeat("(", 70) + "web-01" + strings.Repeat(")", 70)
+	if _, err := Parse(expr); err == nil {
+		t.Fatalf("expected nesting depth error for 70 parens")
+	}
+}
+
+func TestMatchGlob_SlashAgnosticAndLiteralBrackets(t *testing.T) {
+	lookup := fakeLookup{
+		hosts: map[string]domain.HostState{
+			"web-01":        domain.HostUp,
+			"[prod] web-02": domain.HostUp,
+		},
+		services: map[string]map[string]domain.ServiceState{
+			"web-01": {
+				"Disk /var":     domain.ServiceOK,
+				"HTTP /healthz": domain.ServiceOK,
+			},
+			"[prod] web-02": {
+				"Disk /data": domain.ServiceOK,
+			},
+		},
+	}
+
+	for _, expr := range []string{"web-01,Disk *", "web-01,HTTP /*", "[prod]*,Disk *"} {
+		ast, err := Parse(expr)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", expr, err)
+		}
+		res := Evaluate(ast, lookup)
+		if res.State != domain.ServiceOK || len(res.Dependencies) != 1 {
+			t.Fatalf("Evaluate(%q) = %s deps=%v, want OK with 1 dep", expr, res.State, res.Dependencies)
+		}
+	}
+}
+
+func TestTopologicalOrder_OrderAndCycleDetection(t *testing.T) {
+	nLeaf, _ := Parse("web-01,HTTP")
+	nMid, _ := Parse("biz,Leaf")
+	nTop, _ := Parse("biz,Mid & biz,Leaf")
+	rules := map[domain.ServiceKey]Node{
+		{HostName: "biz", Description: "Top"}:  nTop,
+		{HostName: "biz", Description: "Mid"}:  nMid,
+		{HostName: "biz", Description: "Leaf"}: nLeaf,
+	}
+	order, err := TopologicalOrder(rules)
+	if err != nil {
+		t.Fatalf("TopologicalOrder unexpected error: %v", err)
+	}
+	want := []domain.ServiceKey{
+		{HostName: "biz", Description: "Leaf"},
+		{HostName: "biz", Description: "Mid"},
+		{HostName: "biz", Description: "Top"},
+	}
+	if len(order) != len(want) {
+		t.Fatalf("order = %v, want %v", order, want)
+	}
+	for i := range want {
+		if order[i] != want[i] {
+			t.Fatalf("order[%d] = %v, want %v", i, order[i], want[i])
+		}
+	}
+
+	// Cross-service cycle detection.
+	nA, _ := Parse("biz,B")
+	nB, _ := Parse("biz,A")
+	if _, err := TopologicalOrder(map[domain.ServiceKey]Node{
+		{HostName: "biz", Description: "A"}: nA,
+		{HostName: "biz", Description: "B"}: nB,
+	}); err == nil {
+		t.Fatal("expected cycle error for A <-> B")
+	}
+
+	// Self-cycle detection.
+	nSelf, _ := Parse("biz,Self")
+	if _, err := TopologicalOrder(map[domain.ServiceKey]Node{
+		{HostName: "biz", Description: "Self"}: nSelf,
+	}); err == nil {
+		t.Fatal("expected cycle error for Self -> Self")
+	}
+}
+
+func TestThreshold_WildcardExpansionAndUnknownVsCritical(t *testing.T) {
+	lookup := sortedFakeLookup{fakeLookup: fakeLookup{
+		hosts: map[string]domain.HostState{
+			"web-01": domain.HostUp,
+			"web-02": domain.HostUp,
+			"web-03": domain.HostDown,
+		},
+		services: map[string]map[string]domain.ServiceState{
+			"web-01": {"HTTP": domain.ServiceOK},
+			"web-02": {"HTTP": domain.ServiceOK},
+			"web-03": {"HTTP": domain.ServiceCritical},
+		},
+	}}
+
+	ast, err := Parse("2 of: (web*,HTTP)")
+	if err != nil {
+		t.Fatalf("Parse wildcard threshold failed: %v", err)
+	}
+	res := Evaluate(ast, lookup)
+	if res.State != domain.ServiceOK || len(res.Dependencies) != 3 {
+		t.Fatalf("Evaluate(2 of: (web*,HTTP)) = %s deps=%v, want OK with 3 deps", res.State, res.Dependencies)
+	}
+
+	// UNKNOWN must be distinguished from CRITICAL in cKindThreshold.
+	astUnk, err := Parse("2 of: web-01, missing-host, web-03")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	resUnk := Evaluate(astUnk, lookup)
+	if resUnk.State != domain.ServiceUnknown {
+		t.Fatalf("expected UNKNOWN for (OK, UNKNOWN, CRIT) need 2, got %s (%s)", resUnk.State, resUnk.Explanation)
+	}
+	compiledUnk := Compile(astUnk, lookup)
+	if st := compiledUnk.EvalState(lookup); st != domain.ServiceUnknown {
+		t.Fatalf("EvalState mismatch: got %s, want UNKNOWN", st)
+	}
+
+	lookup2 := fakeLookup{
+		hosts: map[string]domain.HostState{"h1": domain.HostUp, "h2": domain.HostDown, "h3": domain.HostDown},
+	}
+	astAllDef, _ := Parse("2 of: h1, h2, h3")
+	if got := Evaluate(astAllDef, lookup2).State; got != domain.ServiceCritical {
+		t.Fatalf("expected CRITICAL for (OK, CRIT, CRIT) need 2, got %s", got)
+	}
 }

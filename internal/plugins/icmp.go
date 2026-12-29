@@ -36,7 +36,6 @@ const (
 	icmpFallbackPort443    = 443
 	icmpMaxFallbackTimeout = 1 * time.Second
 	icmpMaxProbeTimeoutSec = 60.0
-	icmpMaxReadPackets     = 64
 )
 
 var (
@@ -151,7 +150,16 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 
 	if *port > 0 {
 		mode = fmt.Sprintf("tcp:%d", *port)
-		received, totalMs = probeTCPConnect(ctx, dialer, clk, target, *port, *count, perProbe)
+		ip, resolveErr := resolveTargetIP(ctx, dialer, target)
+		if resolveErr != nil {
+			if errors.Is(resolveErr, netguard.ErrBlockedAddress) {
+				return 2, fmt.Sprintf("ICMP CRITICAL - %s blocked: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
+					target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
+			}
+			return 2, fmt.Sprintf("ICMP CRITICAL - %s resolve failed: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
+				target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
+		}
+		received, totalMs = probeTCPConnect(ctx, dialer, clk, ip.String(), *port, *count, perProbe)
 	} else {
 		ip, resolveErr := resolveTargetIP(ctx, dialer, target)
 		if resolveErr != nil {
@@ -232,6 +240,9 @@ func resolveTargetIP(ctx context.Context, dialer *netguard.SafeDialer, host stri
 	// Validate every returned A/AAAA record before picking a candidate (matches SafeDialer).
 	if dialer != nil {
 		for _, a := range addrs {
+			if a.Zone != "" {
+				return nil, fmt.Errorf("host %q resolved to blocked IP: %w: IPv6 zone identifier forbidden", host, netguard.ErrBlockedAddress)
+			}
 			if addr, ok := netip.AddrFromSlice(a.IP); ok {
 				if err := dialer.Policy.ValidateIP(addr.Unmap()); err != nil {
 					return nil, fmt.Errorf("host %q resolved to blocked IP: %w", host, err)
@@ -349,13 +360,21 @@ func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, pe
 			deadline = ctxDeadline
 		}
 		_ = conn.SetDeadline(deadline)
+		probeCtx, cancelProbe := context.WithDeadline(ctx, deadline)
+		stopRead := context.AfterFunc(probeCtx, func() {
+			_ = conn.SetReadDeadline(time.Now())
+		})
 
 		start := clk.Now()
 		if _, err := conn.Write(pkt); err != nil {
+			stopRead()
+			cancelProbe()
 			continue
 		}
 
-		for readCount := 0; readCount < icmpMaxReadPackets; readCount++ {
+		// Loop until deadline or context cancellation so unrelated ICMP replies from
+		// concurrent workers never exhaust an arbitrary packet count cap.
+		for probeCtx.Err() == nil {
 			n, err := conn.Read(readBuf)
 			if err != nil {
 				break
@@ -390,6 +409,8 @@ func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, pe
 				break
 			}
 		}
+		stopRead()
+		cancelProbe()
 	}
 	return received, totalMs, nil
 }
