@@ -86,8 +86,9 @@ const LoginRoute: React.FC<{ user: AuthUser | null; onLogin: (user: AuthUser) =>
 const RequireAuth: React.FC<{
   checkingSession: boolean;
   user: AuthUser | null;
+  signedOut: boolean;
   onLogout: () => Promise<void>;
-}> = ({ checkingSession, user, onLogout }) => {
+}> = ({ checkingSession, user, signedOut, onLogout }) => {
   const location = useLocation();
   if (checkingSession) {
     return (
@@ -97,7 +98,10 @@ const RequireAuth: React.FC<{
     );
   }
   if (!user) {
-    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
+    // An expired session comes back to the same page. After a sign-out, the next user starts at
+    // the overview, not on the page the previous one left.
+    const state = signedOut ? undefined : { from: location.pathname + location.search };
+    return <Navigate to="/login" replace state={state} />;
   }
   return <AppShell user={user} onLogout={onLogout} />;
 };
@@ -233,6 +237,7 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
 export const App: React.FC = () => {
   const [user, setUser] = useState<AuthUser | null>(() => getSessionUser());
   const [checkingSession, setCheckingSession] = useState<boolean>(() => getSessionUser() === null);
+  const [signedOut, setSignedOut] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -275,6 +280,7 @@ export const App: React.FC = () => {
 
   const handleLogin = useCallback((loggedInUser: AuthUser) => {
     setUser(loggedInUser);
+    setSignedOut(false);
     setCheckingSession(false);
   }, []);
 
@@ -286,6 +292,7 @@ export const App: React.FC = () => {
     }
     clearSession();
     queryClient.clear();
+    setSignedOut(true);
     setUser(null);
   }, []);
 
@@ -302,6 +309,7 @@ export const App: React.FC = () => {
                   <RequireAuth
                     checkingSession={checkingSession}
                     user={user}
+                    signedOut={signedOut}
                     onLogout={handleLogout}
                   />
                 }
