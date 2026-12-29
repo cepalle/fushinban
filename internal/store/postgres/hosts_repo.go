@@ -14,20 +14,28 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
+
+const hostLongOutputKeepCond = `$44::bool` +
+	` OR (EXCLUDED.long_output_sha256 <> '' AND EXCLUDED.long_output_sha256 = host_states.long_output_sha256 AND (` +
+	`(length(host_states.long_output_blob) > 0 AND (EXCLUDED.long_output_dict_id = host_states.long_output_dict_id OR (host_states.long_output_dict_id > 0 AND EXCLUDED.long_output_dict_id = 0)))` +
+	` OR (length(EXCLUDED.long_output_blob) = 0 AND length(host_states.long_output_blob) = 0)))`
 
 // hostHotUpsertSQL writes only hot runtime columns on host_states for PostgreSQL HOT updates.
 // scheduler_epoch is cluster-wide monotonic (bumped by Arbiter on cross-scheduler reassignment,
 // failover, and BootID restarts), so a higher epoch takes ownership cleanly while direct epoch=0
 // writes are accepted only while the existing row also has scheduler_epoch=0 (preventing unfenced
 // regression of epoch-fenced rows).
+// Parameter $44 (bool) signals BrokLongOutputUnchanged so INSERT never poisons long_output_sha256
+// and ON CONFLICT preserves all existing long_output columns intact.
 const hostHotUpsertSQL = `
 INSERT INTO host_states (
 	name, realm,
 	state, state_type, attempt, max_attempts,
-	output, long_output, perfdata, perfdata_raw,
+	output, long_output, long_output_dict_id, long_output_blob, long_output_sha256, perfdata, perfdata_raw,
 	latency_ms, execution_time_ms,
 	last_check, next_check, last_state_change, last_hard_state_change,
 	last_hard_state, last_notification, notification_number, problem_started_at,
@@ -41,26 +49,29 @@ INSERT INTO host_states (
 ) VALUES (
 	$1,$2,
 	$3,$4,$5,$6,
-	$7,$8,$9,$10,
-	$11,$12,
-	$13,$14,$15,$16,
-	$17,$18,$19,$20,
-	$21,$22,$23,
+	$7,$8,$9,$10,CASE WHEN $44::bool THEN '' ELSE $11::text END,$12,$13,
+	$14,$15,
+	$16,$17,$18,$19,
+	$20,$21,$22,$23,
 	$24,$25,$26,
 	$27,$28,$29,
-	$30,$31,
-	$32,$33,$34,$35,
-	$36,$37,$38,
-	$39,$40
+	$30,$31,$32,
+	$33,$34,
+	$35,$36,$37,$38,
+	$39,$40,$41,
+	$42,$43
 )
 ON CONFLICT (name) DO UPDATE SET
 	realm=EXCLUDED.realm,
 	state=EXCLUDED.state, state_type=EXCLUDED.state_type,
 	attempt=EXCLUDED.attempt, max_attempts=EXCLUDED.max_attempts,
-	output=EXCLUDED.output,
-	long_output=CASE WHEN host_states.long_output IS DISTINCT FROM EXCLUDED.long_output THEN EXCLUDED.long_output ELSE host_states.long_output END,
+	output=CASE WHEN host_states.output IS DISTINCT FROM EXCLUDED.output THEN EXCLUDED.output ELSE host_states.output END,
+	long_output=CASE WHEN ` + hostLongOutputKeepCond + ` THEN host_states.long_output ELSE EXCLUDED.long_output END,
+	long_output_dict_id=CASE WHEN ` + hostLongOutputKeepCond + ` THEN host_states.long_output_dict_id ELSE EXCLUDED.long_output_dict_id END,
+	long_output_blob=CASE WHEN ` + hostLongOutputKeepCond + ` THEN host_states.long_output_blob ELSE EXCLUDED.long_output_blob END,
+	long_output_sha256=CASE WHEN $44::bool THEN host_states.long_output_sha256 WHEN host_states.long_output_sha256 IS DISTINCT FROM EXCLUDED.long_output_sha256 THEN EXCLUDED.long_output_sha256 ELSE host_states.long_output_sha256 END,
 	perfdata=CASE WHEN host_states.perfdata IS DISTINCT FROM EXCLUDED.perfdata THEN EXCLUDED.perfdata ELSE host_states.perfdata END,
-	perfdata_raw=EXCLUDED.perfdata_raw,
+	perfdata_raw=CASE WHEN host_states.perfdata_raw IS DISTINCT FROM EXCLUDED.perfdata_raw THEN EXCLUDED.perfdata_raw ELSE host_states.perfdata_raw END,
 	latency_ms=EXCLUDED.latency_ms, execution_time_ms=EXCLUDED.execution_time_ms,
 	last_check=EXCLUDED.last_check, next_check=EXCLUDED.next_check,
 	last_state_change=EXCLUDED.last_state_change, last_hard_state_change=EXCLUDED.last_hard_state_change,
@@ -136,17 +147,22 @@ WHERE host_metadata.alias IS DISTINCT FROM EXCLUDED.alias
    OR host_metadata.custom_vars IS DISTINCT FROM EXCLUDED.custom_vars
 `
 
-// hostHotArgs builds the 40-column parameter slice for hostHotUpsertSQL (zero cold metadata/JSONB).
-func hostHotArgs(h domain.HostStatus, epoch, brokSeq int64) []any {
+// hostHotArgs builds the 44-column parameter slice for hostHotUpsertSQL (pre-encoding outside tx).
+func hostHotArgs(ctx context.Context, codecStore *Store, h domain.HostStatus, epoch, brokSeq int64, pre *preEncodedLongOutput) ([]any, error) {
 	updated := h.UpdatedAt
 	if updated.IsZero() {
 		updated = time.Now().UTC()
+	}
+	familyKey := outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, "")
+	plainLongOut, longOutDictID, longOutBlob, longOutSHA, isUnchanged, err := codecStore.encodeLongOutputForWrite(ctx, familyKey, h.LongOutput, pre)
+	if err != nil {
+		return nil, err
 	}
 	pg := textenc.SanitizeUTF8
 	return []any{
 		pg(h.Name), pg(h.Realm),
 		int(h.State), int(h.StateType), h.Attempt, h.MaxAttempts,
-		pg(h.Output), pg(h.LongOutput), mustJSON(h.Perfdata, "[]"), pg(h.PerfdataRaw),
+		pg(h.Output), plainLongOut, longOutDictID, nonNilBytes(longOutBlob), pg(longOutSHA), mustJSON(h.Perfdata, "[]"), pg(h.PerfdataRaw),
 		h.LatencyMs, h.ExecutionTimeMs,
 		h.LastCheck, h.NextCheck, h.LastStateChange, h.LastHardStateChange,
 		int(h.LastHardState), h.LastNotification, h.NotificationNumber, h.ProblemStartedAt,
@@ -156,8 +172,8 @@ func hostHotArgs(h domain.HostStatus, epoch, brokSeq int64) []any {
 		int(h.BusinessImpact), int(h.EffectiveBusinessImpact),
 		h.IsProblem, h.IsImpact, mustJSON(h.SourceProblems, "[]"), mustJSON(h.Impacts, "[]"),
 		mustJSON(h.ActiveModulations, "[]"), pg(h.SchedulerName), updated,
-		epoch, brokSeq,
-	}
+		epoch, brokSeq, isUnchanged,
+	}, nil
 }
 
 // hostMetadataArgs builds the 16-column parameter slice for hostMetadataUpsertSQL.
@@ -179,7 +195,7 @@ const hostSelectCols = `
 	hs.name, COALESCE(hm.alias, ''), COALESCE(hm.address, ''), hs.realm,
 	COALESCE(hm.host_groups, '[]'::jsonb), COALESCE(hm.parents, '[]'::jsonb),
 	hs.state, hs.state_type, hs.attempt, hs.max_attempts,
-	hs.output, hs.long_output, hs.perfdata, hs.perfdata_raw,
+	hs.output, hs.long_output, hs.long_output_dict_id, hs.long_output_blob, hs.long_output_sha256, hs.perfdata, hs.perfdata_raw,
 	hs.latency_ms, hs.execution_time_ms,
 	hs.last_check, hs.next_check, hs.last_state_change, hs.last_hard_state_change,
 	hs.last_hard_state, hs.last_notification, hs.notification_number, hs.problem_started_at,
@@ -195,77 +211,170 @@ const hostSelectCols = `
 	hs.scheduler_name, COALESCE(hm.custom_vars, '{}'::jsonb), hs.updated_at
 `
 
+const hostListSelectCols = `
+	hs.name, COALESCE(hm.alias, ''), COALESCE(hm.address, ''), hs.realm,
+	COALESCE(hm.host_groups, '[]'::jsonb), COALESCE(hm.parents, '[]'::jsonb),
+	hs.state, hs.state_type, hs.attempt, hs.max_attempts,
+	hs.output, ''::text, 0::int, ''::bytea, hs.long_output_sha256, hs.perfdata, hs.perfdata_raw,
+	hs.latency_ms, hs.execution_time_ms,
+	hs.last_check, hs.next_check, hs.last_state_change, hs.last_hard_state_change,
+	hs.last_hard_state, hs.last_notification, hs.notification_number, hs.problem_started_at,
+	hs.flapping, hs.percent_state_change, hs.state_history,
+	hs.acknowledged, hs.in_downtime, hs.downtime_depth,
+	hs.active_checks_enabled, hs.passive_checks_enabled, hs.notifications_enabled,
+	hs.business_impact, hs.effective_business_impact,
+	hs.is_problem, hs.is_impact, hs.source_problems, hs.impacts,
+	COALESCE(hm.check_command, ''), COALESCE(hm.event_handler, ''),
+	COALESCE(hm.event_handler_enabled, FALSE), hs.active_modulations,
+	COALESCE(hm.notes, ''), COALESCE(hm.notes_url, ''), COALESCE(hm.action_url, ''),
+	COALESCE(hm.icon_image, ''), COALESCE(hm.icon_image_alt, ''), COALESCE(hm.coords_2d, ''),
+	hs.scheduler_name, COALESCE(hm.custom_vars, '{}'::jsonb), hs.updated_at
+`
+
+func hostCols(omitLongOutput bool) string {
+	if omitLongOutput {
+		return hostListSelectCols
+	}
+	return hostSelectCols
+}
+
 const hostFromSQL = " FROM host_states hs LEFT JOIN host_metadata hm ON hm.name = hs.name"
 
-func scanHost(row pgx.Row) (domain.HostStatus, error) {
-	var h domain.HostStatus
+type rawHostRow struct {
+	host   domain.HostStatus
+	dictID int32
+	blob   []byte
+	sha    string
+}
+
+func scanHostRaw(row pgx.Row) (rawHostRow, error) {
+	var rh rawHostRow
 	var hgroups, parents, perf, hist, sources, impacts, activeMods, cv []byte
 	var state, stType, lastHard, bi, effBI int
 	err := row.Scan(
-		&h.Name, &h.Alias, &h.Address, &h.Realm, &hgroups, &parents,
-		&state, &stType, &h.Attempt, &h.MaxAttempts,
-		&h.Output, &h.LongOutput, &perf, &h.PerfdataRaw,
-		&h.LatencyMs, &h.ExecutionTimeMs,
-		&h.LastCheck, &h.NextCheck, &h.LastStateChange, &h.LastHardStateChange,
-		&lastHard, &h.LastNotification, &h.NotificationNumber, &h.ProblemStartedAt,
-		&h.Flapping, &h.PercentStateChange, &hist,
-		&h.Acknowledged, &h.InDowntime, &h.DowntimeDepth,
-		&h.ActiveChecksEnabled, &h.PassiveChecksEnabled, &h.NotificationsEnabled,
+		&rh.host.Name, &rh.host.Alias, &rh.host.Address, &rh.host.Realm, &hgroups, &parents,
+		&state, &stType, &rh.host.Attempt, &rh.host.MaxAttempts,
+		&rh.host.Output, &rh.host.LongOutput, &rh.dictID, &rh.blob, &rh.sha, &perf, &rh.host.PerfdataRaw,
+		&rh.host.LatencyMs, &rh.host.ExecutionTimeMs,
+		&rh.host.LastCheck, &rh.host.NextCheck, &rh.host.LastStateChange, &rh.host.LastHardStateChange,
+		&lastHard, &rh.host.LastNotification, &rh.host.NotificationNumber, &rh.host.ProblemStartedAt,
+		&rh.host.Flapping, &rh.host.PercentStateChange, &hist,
+		&rh.host.Acknowledged, &rh.host.InDowntime, &rh.host.DowntimeDepth,
+		&rh.host.ActiveChecksEnabled, &rh.host.PassiveChecksEnabled, &rh.host.NotificationsEnabled,
 		&bi, &effBI,
-		&h.IsProblem, &h.IsImpact, &sources, &impacts,
-		&h.CheckCommand, &h.EventHandler, &h.EventHandlerEnabled, &activeMods,
-		&h.Notes, &h.NotesURL, &h.ActionURL, &h.IconImage, &h.IconImageAlt, &h.Coords2D,
-		&h.SchedulerName, &cv, &h.UpdatedAt,
+		&rh.host.IsProblem, &rh.host.IsImpact, &sources, &impacts,
+		&rh.host.CheckCommand, &rh.host.EventHandler, &rh.host.EventHandlerEnabled, &activeMods,
+		&rh.host.Notes, &rh.host.NotesURL, &rh.host.ActionURL, &rh.host.IconImage, &rh.host.IconImageAlt, &rh.host.Coords2D,
+		&rh.host.SchedulerName, &cv, &rh.host.UpdatedAt,
 	)
 	if err != nil {
-		return h, err
+		return rh, err
 	}
-	h.State = domain.HostState(state)
-	h.StateType = domain.StateType(stType)
-	h.LastHardState = domain.HostState(lastHard)
-	h.BusinessImpact = domain.BusinessImpact(bi)
-	h.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
-	if err := unmarshalJSONB(hgroups, &h.HostGroups); err != nil {
-		return h, fmt.Errorf("decode host %s host_groups: %w", h.Name, err)
+	rh.host.State = domain.HostState(state)
+	rh.host.StateType = domain.StateType(stType)
+	rh.host.LastHardState = domain.HostState(lastHard)
+	rh.host.BusinessImpact = domain.BusinessImpact(bi)
+	rh.host.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
+	if err := unmarshalJSONB(hgroups, &rh.host.HostGroups); err != nil {
+		return rh, fmt.Errorf("decode host %s host_groups: %w", rh.host.Name, err)
 	}
-	if err := unmarshalJSONB(parents, &h.Parents); err != nil {
-		return h, fmt.Errorf("decode host %s parents: %w", h.Name, err)
+	if err := unmarshalJSONB(parents, &rh.host.Parents); err != nil {
+		return rh, fmt.Errorf("decode host %s parents: %w", rh.host.Name, err)
 	}
-	if err := unmarshalJSONB(perf, &h.Perfdata); err != nil {
-		return h, fmt.Errorf("decode host %s perfdata: %w", h.Name, err)
+	if err := unmarshalJSONB(perf, &rh.host.Perfdata); err != nil {
+		return rh, fmt.Errorf("decode host %s perfdata: %w", rh.host.Name, err)
 	}
-	if err := unmarshalJSONB(hist, &h.StateHistory); err != nil {
-		return h, fmt.Errorf("decode host %s state_history: %w", h.Name, err)
+	if err := unmarshalJSONB(hist, &rh.host.StateHistory); err != nil {
+		return rh, fmt.Errorf("decode host %s state_history: %w", rh.host.Name, err)
 	}
-	if err := unmarshalJSONB(sources, &h.SourceProblems); err != nil {
-		return h, fmt.Errorf("decode host %s source_problems: %w", h.Name, err)
+	if err := unmarshalJSONB(sources, &rh.host.SourceProblems); err != nil {
+		return rh, fmt.Errorf("decode host %s source_problems: %w", rh.host.Name, err)
 	}
-	if err := unmarshalJSONB(impacts, &h.Impacts); err != nil {
-		return h, fmt.Errorf("decode host %s impacts: %w", h.Name, err)
+	if err := unmarshalJSONB(impacts, &rh.host.Impacts); err != nil {
+		return rh, fmt.Errorf("decode host %s impacts: %w", rh.host.Name, err)
 	}
-	if err := unmarshalJSONB(activeMods, &h.ActiveModulations); err != nil {
-		return h, fmt.Errorf("decode host %s active_modulations: %w", h.Name, err)
+	if err := unmarshalJSONB(activeMods, &rh.host.ActiveModulations); err != nil {
+		return rh, fmt.Errorf("decode host %s active_modulations: %w", rh.host.Name, err)
 	}
-	if err := unmarshalJSONB(cv, &h.CustomVars); err != nil {
-		return h, fmt.Errorf("decode host %s custom_vars: %w", h.Name, err)
+	if err := unmarshalJSONB(cv, &rh.host.CustomVars); err != nil {
+		return rh, fmt.Errorf("decode host %s custom_vars: %w", rh.host.Name, err)
 	}
-	return h, nil
+	return rh, nil
+}
+
+func hydrateHostsLongOutputs(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, raw []rawHostRow) ([]domain.HostStatus, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var needIDs []int32
+	for i := range raw {
+		if len(raw[i].blob) > 0 && raw[i].dictID > 0 {
+			if codec == nil {
+				return nil, fmt.Errorf("decode host %s long_output: output codec unavailable for dict %d", raw[i].host.Name, raw[i].dictID)
+			}
+			needIDs = append(needIDs, raw[i].dictID)
+		}
+	}
+	if len(needIDs) > 0 {
+		if err := fetchMissingDictsQ(ctx, q, codec, needIDs); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]domain.HostStatus, len(raw))
+	for i := range raw {
+		h := raw[i].host
+		if len(raw[i].blob) > 0 {
+			if codec == nil {
+				return nil, fmt.Errorf("decode host %s long_output: output codec unavailable for dict %d", h.Name, raw[i].dictID)
+			}
+			decoded, err := codec.Decode(ctx, raw[i].dictID, raw[i].blob)
+			if err != nil {
+				return nil, fmt.Errorf("decode host %s long_output (dict %d): %w", h.Name, raw[i].dictID, err)
+			}
+			h.LongOutput = decoded
+		}
+		out[i] = h
+	}
+	return out, nil
+}
+
+func scanHostsFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.HostStatus, error) {
+	var raw []rawHostRow
+	for rows.Next() {
+		rh, err := scanHostRaw(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		raw = append(raw, rh)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	return hydrateHostsLongOutputs(ctx, q, codec, raw)
 }
 
 // UpsertHostStatus writes both hot runtime state and cold metadata atomically.
 func (s *Store) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {
+	hotArgs, err := hostHotArgs(ctx, s, h, 0, 0, nil)
+	if err != nil {
+		return err
+	}
+	metaArgs := hostMetadataArgs(h)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, hostHotUpsertSQL, hostHotArgs(h, 0, 0)...)
+	tag, err := tx.Exec(ctx, hostHotUpsertSQL, hotArgs...)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() > 0 {
-		if _, err := tx.Exec(ctx, hostMetadataUpsertSQL, hostMetadataArgs(h)...); err != nil {
+		if _, err := tx.Exec(ctx, hostMetadataUpsertSQL, metaArgs...); err != nil {
 			return err
 		}
 	}
@@ -383,7 +492,7 @@ func decodeHostCursor(raw, sortBy string) (hostCursor, error) {
 
 func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
 	where, args, _ := buildHostFilterWhere(f)
-	sql := "SELECT " + hostSelectCols + hostFromSQL + where + hostOrderSQL(f.Sort)
+	sql := "SELECT " + hostCols(f.OmitLongOutput) + hostFromSQL + where + hostOrderSQL(f.Sort)
 	if f.Limit > 0 {
 		args = append(args, f.Limit)
 		sql += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -396,17 +505,7 @@ func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.Hos
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []domain.HostStatus
-	for rows.Next() {
-		h, err := scanHost(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, h)
-	}
-	return out, rows.Err()
+	return scanHostsFromQuery(ctx, s.pool, s.outputCodec, rows)
 }
 
 // ListHostsPage executes SQL-side pagination and exact total counting inside a
@@ -438,7 +537,7 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 	}
 
 	args := append([]any(nil), baseArgs...)
-	sql := "SELECT " + hostSelectCols + hostFromSQL + where + hostOrderSQL(f.Sort)
+	sql := "SELECT " + hostCols(f.OmitLongOutput) + hostFromSQL + where + hostOrderSQL(f.Sort)
 	if f.Limit > 0 {
 		args = append(args, f.Limit)
 		sql += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -452,17 +551,8 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-
-	var out []domain.HostStatus
-	for rows.Next() {
-		h, err := scanHost(rows)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, h)
-	}
-	if err := rows.Err(); err != nil {
+	out, err := scanHostsFromQuery(ctx, tx, s.outputCodec, rows)
+	if err != nil {
 		return nil, 0, err
 	}
 	return out, total, nil
@@ -543,7 +633,7 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 		}
 	}
 
-	sql := "SELECT " + hostSelectCols + hostFromSQL + pageWhere + hostOrderSQL(sortKey)
+	sql := "SELECT " + hostCols(f.OmitLongOutput) + hostFromSQL + pageWhere + hostOrderSQL(sortKey)
 	if f.Limit > 0 {
 		args = append(args, f.Limit+1)
 		sql += fmt.Sprintf(" LIMIT $%d", len(args))
@@ -553,17 +643,8 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 	if err != nil {
 		return nil, "", 0, err
 	}
-	defer rows.Close()
-
-	var out []domain.HostStatus
-	for rows.Next() {
-		h, scanErr := scanHost(rows)
-		if scanErr != nil {
-			return nil, "", 0, scanErr
-		}
-		out = append(out, h)
-	}
-	if err := rows.Err(); err != nil {
+	out, err := scanHostsFromQuery(ctx, tx, s.outputCodec, rows)
+	if err != nil {
 		return nil, "", 0, err
 	}
 
@@ -576,14 +657,18 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 }
 
 func (s *Store) GetHost(ctx context.Context, name string) (*domain.HostStatus, error) {
-	h, err := scanHost(s.pool.QueryRow(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = $1", textenc.SanitizeUTF8(name)))
+	rh, err := scanHostRaw(s.pool.QueryRow(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = $1", textenc.SanitizeUTF8(name)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
 		return nil, err
 	}
-	return &h, nil
+	out, err := hydrateHostsLongOutputs(ctx, s.pool, s.outputCodec, []rawHostRow{rh})
+	if err != nil {
+		return nil, err
+	}
+	return &out[0], nil
 }
 
 // ListImpactSubgraph returns a bounded host/service subgraph (<= maxNodes) scoped
@@ -607,12 +692,12 @@ func (s *Store) ListImpactSubgraph(ctx context.Context, root string, maxNodes in
 
 	trimmedRoot := textenc.SanitizeUTF8(strings.TrimSpace(root))
 	if trimmedRoot == "" {
-		return listTopImpactSubgraphTx(ctx, tx, maxNodes)
+		return listTopImpactSubgraphTx(ctx, tx, s.outputCodec, maxNodes)
 	}
-	return listRootedImpactSubgraphTx(ctx, tx, trimmedRoot, maxNodes)
+	return listRootedImpactSubgraphTx(ctx, tx, s.outputCodec, trimmedRoot, maxNodes)
 }
 
-func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
+func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.Codec, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
 	var hosts []domain.HostStatus
 	var svcs []domain.ServiceStatus
 
@@ -621,21 +706,18 @@ func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, maxNodes int) ([]do
 			return nil
 		}
 		rows, err := tx.Query(ctx,
-			"SELECT "+hostSelectCols+hostFromSQL+where+" ORDER BY hs.is_problem DESC, hs.effective_business_impact DESC, hs.state DESC, hs.name ASC LIMIT $1",
+			"SELECT "+hostListSelectCols+hostFromSQL+where+" ORDER BY hs.is_problem DESC, hs.effective_business_impact DESC, hs.state DESC, hs.name ASC LIMIT $1",
 			limit,
 		)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			h, err := scanHost(rows)
-			if err != nil {
-				return err
-			}
-			hosts = append(hosts, h)
+		batch, err := scanHostsFromQuery(ctx, tx, nil, rows)
+		if err != nil {
+			return err
 		}
-		return rows.Err()
+		hosts = append(hosts, batch...)
+		return nil
 	}
 
 	querySvcs := func(where string, limit int) error {
@@ -643,21 +725,18 @@ func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, maxNodes int) ([]do
 			return nil
 		}
 		rows, err := tx.Query(ctx,
-			"SELECT "+serviceSelectCols+serviceFromSQL+where+" ORDER BY ss.is_problem DESC, ss.effective_business_impact DESC, ss.state DESC, ss.host_name ASC, ss.description ASC LIMIT $1",
+			"SELECT "+serviceListSelectCols+serviceFromSQL+where+" ORDER BY ss.is_problem DESC, ss.effective_business_impact DESC, ss.state DESC, ss.host_name ASC, ss.description ASC LIMIT $1",
 			limit,
 		)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
-		for rows.Next() {
-			svc, err := scanService(rows)
-			if err != nil {
-				return err
-			}
-			svcs = append(svcs, svc)
+		batch, err := scanServicesFromQuery(ctx, tx, nil, rows)
+		if err != nil {
+			return err
 		}
-		return rows.Err()
+		svcs = append(svcs, batch...)
+		return nil
 	}
 
 	if err := queryHosts(" WHERE hs.is_problem = TRUE OR hs.is_impact = TRUE", maxNodes); err != nil {
@@ -695,7 +774,7 @@ func parseSubgraphRef(ref string) (hostName, svcDesc string, isSvc bool) {
 	return trimmed, "", false
 }
 
-func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
+func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.Codec, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
 	visitedHosts := make(map[string]bool)
 	visitedSvcs := make(map[domain.ServiceKey]bool)
 	var hostFrontier []string
@@ -733,19 +812,18 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, root string, max
 			hostFrontier = nil
 
 			rows, err := tx.Query(ctx,
-				"SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = ANY($1) ORDER BY hs.name ASC LIMIT $2",
+				"SELECT "+hostListSelectCols+hostFromSQL+" WHERE hs.name = ANY($1) ORDER BY hs.name ASC LIMIT $2",
 				batchHosts, remaining,
 			)
 			if err != nil {
 				return nil, nil, err
 			}
+			batch, err := scanHostsFromQuery(ctx, tx, nil, rows)
+			if err != nil {
+				return nil, nil, err
+			}
 			var loadedNames []string
-			for rows.Next() {
-				h, scanErr := scanHost(rows)
-				if scanErr != nil {
-					rows.Close()
-					return nil, nil, scanErr
-				}
+			for _, h := range batch {
 				hosts = append(hosts, h)
 				loadedNames = append(loadedNames, h.Name)
 				for _, imp := range h.Impacts {
@@ -755,11 +833,6 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, root string, max
 					enqueueRef(sp)
 				}
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, nil, err
-			}
-			rows.Close()
 
 			// Follow static parent->child links via GIN jsonb_ops index on host_metadata(parents),
 			// excluding already-visited hosts so unvisited children are never displaced by LIMIT.
@@ -807,7 +880,7 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, root string, max
 				descs[i] = k.Description
 			}
 			rows, err := tx.Query(ctx,
-				"SELECT "+serviceSelectCols+serviceFromSQL+
+				"SELECT "+serviceListSelectCols+serviceFromSQL+
 					" JOIN UNNEST($1::text[], $2::text[]) AS req(h, d) ON ss.host_name = req.h AND ss.description = req.d"+
 					" ORDER BY ss.host_name ASC, ss.description ASC LIMIT $3",
 				hNames, descs, remaining,
@@ -815,12 +888,11 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, root string, max
 			if err != nil {
 				return nil, nil, err
 			}
-			for rows.Next() {
-				svc, scanErr := scanService(rows)
-				if scanErr != nil {
-					rows.Close()
-					return nil, nil, scanErr
-				}
+			batch, err := scanServicesFromQuery(ctx, tx, nil, rows)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, svc := range batch {
 				svcs = append(svcs, svc)
 				for _, imp := range svc.Impacts {
 					enqueueRef(imp)
@@ -829,11 +901,6 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, root string, max
 					enqueueRef(sp)
 				}
 			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return nil, nil, err
-			}
-			rows.Close()
 		}
 	}
 

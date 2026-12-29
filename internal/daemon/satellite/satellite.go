@@ -330,6 +330,7 @@ type ResultHubConfig[T any] struct {
 	QueueCap       int
 	MinQueueCap    int
 	BatchMaxSize   int
+	BatchMaxBytes  int
 	BatchFlushTime time.Duration
 	OneShotCap     int
 	OneShotTimeout time.Duration
@@ -343,6 +344,7 @@ type ResultHubConfig[T any] struct {
 	OneShotErrMsg  string
 	BatchErrMsg    string
 	RequestID      func(T) string
+	ItemSize       func(T) int
 	Submit         func(ctx context.Context, schedURL string, batch []T) error
 }
 
@@ -532,7 +534,8 @@ func (h *ResultHub[T]) CloseAndWait() {
 	h.wg.Wait()
 }
 
-// SubmitBatchWithRetry sends send to schedURL retrying transient failures with backoff.
+// SubmitBatchWithRetry sends send to schedURL retrying transient failures with backoff
+// and bisecting multi-item batches on HTTP 413 Request Entity Too Large.
 func (h *ResultHub[T]) SubmitBatchWithRetry(schedURL string, send []T) {
 	var err error
 	for attempt := 0; ; attempt++ {
@@ -543,6 +546,12 @@ func (h *ResultHub[T]) SubmitBatchWithRetry(schedURL string, send []T) {
 		err = h.cfg.Submit(rpcCtx, schedURL, send)
 		cancel()
 		if err == nil {
+			return
+		}
+		if rpc.IsHTTPStatus(err, http.StatusRequestEntityTooLarge) && len(send) > 1 {
+			mid := len(send) / 2
+			h.SubmitBatchWithRetry(schedURL, send[:mid])
+			h.SubmitBatchWithRetry(schedURL, send[mid:])
 			return
 		}
 		if !IsTransientSubmitError(err) || attempt >= len(TransientSubmitBackoffs) || h.cfg.FlushCtx.Err() != nil {
@@ -570,6 +579,7 @@ func (h *ResultHub[T]) runSchedulerFlusher(schedURL string, ch <-chan T) {
 	defer h.wg.Done()
 
 	batch := make([]T, 0, h.cfg.BatchMaxSize)
+	batchBytes := 0
 	ticker := time.NewTicker(h.cfg.BatchFlushTime)
 	defer ticker.Stop()
 
@@ -579,6 +589,7 @@ func (h *ResultHub[T]) runSchedulerFlusher(schedURL string, ch <-chan T) {
 		}
 		send := batch
 		batch = make([]T, 0, h.cfg.BatchMaxSize)
+		batchBytes = 0
 		h.SubmitBatchWithRetry(schedURL, send)
 	}
 
@@ -589,8 +600,16 @@ func (h *ResultHub[T]) runSchedulerFlusher(schedURL string, ch <-chan T) {
 				flush()
 				return
 			}
+			var sz int
+			if h.cfg.BatchMaxBytes > 0 && h.cfg.ItemSize != nil {
+				sz = h.cfg.ItemSize(item)
+				if len(batch) > 0 && batchBytes+sz > h.cfg.BatchMaxBytes {
+					flush()
+				}
+			}
 			batch = append(batch, item)
-			if len(batch) >= h.cfg.BatchMaxSize {
+			batchBytes += sz
+			if len(batch) >= h.cfg.BatchMaxSize || (h.cfg.BatchMaxBytes > 0 && batchBytes >= h.cfg.BatchMaxBytes) {
 				flush()
 			}
 		case <-ticker.C:

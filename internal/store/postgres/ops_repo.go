@@ -339,6 +339,16 @@ func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.Disc
 // LoadRetention hydrates a Scheduler's full state snapshot across 6 tables inside a single
 // RepeatableRead read-only transaction to eliminate torn snapshots under concurrent writes.
 func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	return s.loadRetention(ctx, hostNames, false)
+}
+
+// LoadRetentionSidecar behaves like LoadRetention but returns dictionary-compressed long_output
+// sidecar blobs without decoding them to plaintext, eliminating failover CPU/RAM spikes.
+func (s *Store) LoadRetentionSidecar(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	return s.loadRetention(ctx, hostNames, true)
+}
+
+func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar bool) (domain.RetentionSnapshot, error) {
 	var snap domain.RetentionSnapshot
 
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
@@ -363,19 +373,47 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 	if err != nil {
 		return snap, err
 	}
-	for rows.Next() {
-		h, scanErr := scanHost(rows)
-		if scanErr != nil {
+	if sidecar {
+		var rawH []rawHostRow
+		for rows.Next() {
+			rh, scanErr := scanHostRaw(rows)
+			if scanErr != nil {
+				rows.Close()
+				return snap, scanErr
+			}
+			rawH = append(rawH, rh)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
+			return snap, err
+		}
+		rows.Close()
+		if len(rawH) > 0 {
+			snap.Hosts = make([]domain.HostStatus, len(rawH))
+			var hostSC []domain.LongOutputSidecar
+			for i := range rawH {
+				snap.Hosts[i] = rawH[i].host
+				if len(rawH[i].blob) > 0 {
+					if hostSC == nil {
+						hostSC = make([]domain.LongOutputSidecar, len(rawH))
+					}
+					hostSC[i] = domain.LongOutputSidecar{
+						Mode:   domain.BrokLongOutputZstd,
+						DictID: rawH[i].dictID,
+						SHA256: rawH[i].sha,
+						Blob:   rawH[i].blob,
+					}
+				}
+			}
+			snap.HostLongSidecars = hostSC
+		}
+	} else {
+		hosts, scanErr := scanHostsFromQuery(ctx, tx, s.outputCodec, rows)
+		if scanErr != nil {
 			return snap, scanErr
 		}
-		snap.Hosts = append(snap.Hosts, h)
+		snap.Hosts = hosts
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return snap, err
-	}
-	rows.Close()
 
 	if len(cleanHosts) > 0 {
 		rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = ANY($1) ORDER BY ss.host_name ASC, ss.description ASC", cleanHosts)
@@ -385,19 +423,47 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 	if err != nil {
 		return snap, err
 	}
-	for rows.Next() {
-		svc, scanErr := scanService(rows)
-		if scanErr != nil {
+	if sidecar {
+		var rawS []rawServiceRow
+		for rows.Next() {
+			rs, scanErr := scanServiceRaw(rows)
+			if scanErr != nil {
+				rows.Close()
+				return snap, scanErr
+			}
+			rawS = append(rawS, rs)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
+			return snap, err
+		}
+		rows.Close()
+		if len(rawS) > 0 {
+			snap.Services = make([]domain.ServiceStatus, len(rawS))
+			var svcSC []domain.LongOutputSidecar
+			for i := range rawS {
+				snap.Services[i] = rawS[i].svc
+				if len(rawS[i].blob) > 0 {
+					if svcSC == nil {
+						svcSC = make([]domain.LongOutputSidecar, len(rawS))
+					}
+					svcSC[i] = domain.LongOutputSidecar{
+						Mode:   domain.BrokLongOutputZstd,
+						DictID: rawS[i].dictID,
+						SHA256: rawS[i].sha,
+						Blob:   rawS[i].blob,
+					}
+				}
+			}
+			snap.ServiceLongSidecars = svcSC
+		}
+	} else {
+		svcs, scanErr := scanServicesFromQuery(ctx, tx, s.outputCodec, rows)
+		if scanErr != nil {
 			return snap, scanErr
 		}
-		snap.Services = append(snap.Services, svc)
+		snap.Services = svcs
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return snap, err
-	}
-	rows.Close()
 
 	if len(cleanHosts) > 0 {
 		rows, err = tx.Query(ctx, `

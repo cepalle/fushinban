@@ -18,6 +18,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 )
@@ -509,6 +510,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 func (d *Daemon) Info() domain.DaemonInfo {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
+	var cs outputcodec.CodecStats
+	if cp, ok := d.store.(store.OutputCodecProvider); ok && cp.OutputCodec() != nil {
+		cs = cp.OutputCodec().Stats()
+	}
 	return domain.DaemonInfo{
 		Name:          d.opts.Name,
 		Role:          domain.RoleBroker,
@@ -522,9 +527,16 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		LastHeartbeat: d.clk.Now(),
 		StartedAt:     d.startedAt,
 		Stats: domain.DaemonStats{
-			BroksProcessed:   d.processed.Load(),
-			IngestLagSeconds: d.IngestLag().Seconds(),
-			Errors:           d.errors.Load(),
+			BroksProcessed:              d.processed.Load(),
+			IngestLagSeconds:            d.IngestLag().Seconds(),
+			Errors:                      d.errors.Load(),
+			OutputDictCount:             cs.DictCount,
+			OutputEncodeDictTotal:       cs.EncodeDictHits,
+			OutputEncodeStandaloneTotal: cs.EncodeStandalone,
+			OutputBytesInTotal:          cs.BytesIn,
+			OutputBytesOutTotal:         cs.BytesOut,
+			OutputDictTrainTotal:        cs.TrainSuccess,
+			OutputDictTrainFailures:     cs.TrainFailures,
 		},
 	}
 }

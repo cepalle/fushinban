@@ -277,12 +277,12 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 			hosts, services = s.expandRootedSubgraphFromEdges(r, rootParam, radius, fetchLimit, edges, hosts, services)
 		}
 	} else {
-		hosts, err = s.stateStore.ListHosts(r.Context(), store.HostFilter{})
+		hosts, err = s.stateStore.ListHosts(r.Context(), store.HostFilter{OmitLongOutput: true})
 		if err != nil {
 			s.writeInternalError(w, r, "impact graph list hosts failed", err)
 			return
 		}
-		services, err = s.stateStore.ListServices(r.Context(), store.ServiceFilter{})
+		services, err = s.stateStore.ListServices(r.Context(), store.ServiceFilter{OmitLongOutput: true})
 		if err != nil {
 			s.writeInternalError(w, r, "impact graph list services failed", err)
 			return

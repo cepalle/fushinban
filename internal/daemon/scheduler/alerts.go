@@ -115,13 +115,13 @@ func (d *Daemon) recordRaisedLocked(raised []*queuedAlert) {
 		key := domain.ServiceKey{HostName: req.HostName, Description: req.ServiceDesc}
 		if req.ServiceDesc == "" {
 			if st := d.hosts[req.HostName]; st != nil && hosts[req.HostName] == nil {
-				hosts[req.HostName] = st.Clone()
+				hosts[req.HostName] = d.materializedHostCopyLocked(st, true, true).Clone()
 				hosts[req.HostName].UpdatedAt = a.entry.CreatedAt
 			}
 			a.entry.HostStatus = hosts[req.HostName]
 		} else {
 			if st := d.svcs[key]; st != nil && svcs[key] == nil {
-				svcs[key] = st.Clone()
+				svcs[key] = d.materializedSvcCopyLocked(st, true, true).Clone()
 				svcs[key].UpdatedAt = a.entry.CreatedAt
 			}
 			a.entry.ServiceStatus = svcs[key]

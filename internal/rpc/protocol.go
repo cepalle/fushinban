@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 )
 
 const (
@@ -15,6 +16,10 @@ const (
 	ProtocolVersionHeader = "X-Shinken-RPC-Version"
 	// RoleHeader carries the caller daemon role for RPC authorization checks.
 	RoleHeader = "X-Shinken-Role"
+	// CapabilitiesHeader advertises optional wire capabilities supported by the caller.
+	CapabilitiesHeader = "X-Shinken-Capabilities"
+	// CapabilityOutputSidecar indicates support for dictionary-compressed/unchanged long_output sidecars.
+	CapabilityOutputSidecar = "output-sidecar-v1"
 )
 
 // PeerEndpoint describes a reachable daemon peer.
@@ -213,4 +218,9 @@ type SaveConfigFileResponse struct {
 	PreviousContent string `json:"previous_content"`
 	ConfigHash      string `json:"config_hash,omitempty"`
 	Message         string `json:"message,omitempty"`
+}
+
+// OutputDictionariesResponse returns shared Zstd dictionaries for cross-check output mutualization.
+type OutputDictionariesResponse struct {
+	Dictionaries []outputcodec.Dictionary `json:"dictionaries"`
 }

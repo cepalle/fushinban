@@ -164,6 +164,7 @@ func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactVi
 		"is_problem", "is_impact", "realm",
 	}
 	hf, exactPushdown := pushdownHostFilter(q.filters)
+	hf.OmitLongOutput = !queryNeedsLongOutput(q)
 	if col.earlyLimit > 0 && exactPushdown {
 		hf.Limit = col.earlyLimit
 	}
@@ -199,6 +200,7 @@ func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redac
 		"effective_business_impact", "is_problem", "is_impact", "realm",
 	}
 	sf, exactPushdown := pushdownServiceFilter(q.filters)
+	sf.OmitLongOutput = !queryNeedsLongOutput(q)
 	if col.earlyLimit > 0 && exactPushdown {
 		sf.Limit = col.earlyLimit
 	}
@@ -233,7 +235,7 @@ func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col
 		"num_hosts_up", "num_hosts_down", "num_hosts_unreach", "num_hosts_pending",
 		"worst_host_state",
 	}
-	hosts, err := st.ListHosts(ctx, store.HostFilter{})
+	hosts, err := st.ListHosts(ctx, store.HostFilter{OmitLongOutput: true})
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +244,7 @@ func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col
 	}
 	var svcs []domain.ServiceStatus
 	if hostgroupNeedsServices(q) {
-		svcs, err = st.ListServices(ctx, store.ServiceFilter{})
+		svcs, err = st.ListServices(ctx, store.ServiceFilter{OmitLongOutput: true})
 		if err != nil {
 			return nil, err
 		}
@@ -262,7 +264,7 @@ func queryServiceGroupsTable(ctx context.Context, st QueryStore, col *recordColl
 		"num_services_ok", "num_services_warn", "num_services_crit",
 		"num_services_unknown", "num_services_pending", "worst_service_state",
 	}
-	svcs, err := st.ListServices(ctx, store.ServiceFilter{})
+	svcs, err := st.ListServices(ctx, store.ServiceFilter{OmitLongOutput: true})
 	if err != nil {
 		return nil, err
 	}

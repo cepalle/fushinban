@@ -24,6 +24,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -31,33 +32,34 @@ import (
 
 // AllInOneOptions configures a local 6-daemon Shinken cluster running over real loopback RPC.
 type AllInOneOptions struct {
-	ConfigDir            string
-	StateDir             string // where to record the alerts sent during a database outage, default <ConfigDir>/.shinken
-	Token                string
-	TLS                  rpc.TLSConfig
-	AuthOptions          rpc.AuthOptions
-	LivestatusAddr       string
-	NSCAAddr             string
-	NSCAPassword         string
-	NSCAEncryption       int
-	NSCATLSConfig        *tls.Config
-	CommandFile          string
-	ArbiterURLs          []string
-	RetentionPolicy      store.RetentionPolicy
-	RetentionInterval    time.Duration
-	EnabledModules       []string
-	ModuleConfigs        map[string]map[string]any
-	Outbox               store.NotificationOutboxStore
-	Version              string
-	RPCBasePort          int // 0 selects ephemeral free ports automatically
-	Workers              int
-	AllowExternalPlugins bool
-	AllowedPluginDir     string
-	AllowLoopbackProbes  bool
-	NotifierNetPolicy    *netguard.Policy
-	SuppressImpactAlerts bool
-	Store                store.Store
-	Logger               *slog.Logger
+	ConfigDir                  string
+	StateDir                   string // where to record the alerts sent during a database outage, default <ConfigDir>/.shinken
+	Token                      string
+	TLS                        rpc.TLSConfig
+	AuthOptions                rpc.AuthOptions
+	LivestatusAddr             string
+	NSCAAddr                   string
+	NSCAPassword               string
+	NSCAEncryption             int
+	NSCATLSConfig              *tls.Config
+	CommandFile                string
+	ArbiterURLs                []string
+	RetentionPolicy            store.RetentionPolicy
+	RetentionInterval          time.Duration
+	EnabledModules             []string
+	ModuleConfigs              map[string]map[string]any
+	Outbox                     store.NotificationOutboxStore
+	Version                    string
+	RPCBasePort                int // 0 selects ephemeral free ports automatically
+	Workers                    int
+	AllowExternalPlugins       bool
+	AllowedPluginDir           string
+	AllowLoopbackProbes        bool
+	NotifierNetPolicy          *netguard.Policy
+	SuppressImpactAlerts       bool
+	DisableOutputMutualization bool
+	Store                      store.Store
+	Logger                     *slog.Logger
 }
 
 // AllInOne composes all six real Shinken daemons communicating via HTTP/HTTPS RPC.
@@ -236,20 +238,26 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if outbox == nil {
 		outbox, _ = opts.Store.(store.NotificationOutboxStore)
 	}
+	var sharedCodec *outputcodec.Codec
+	if provider, ok := opts.Store.(store.OutputCodecProvider); ok {
+		sharedCodec = provider.OutputCodec()
+	}
 
 	sched, err := scheduler.New(scheduler.Options{
-		Name:                 "scheduler-1",
-		Realm:                "All",
-		Address:              "127.0.0.1",
-		Port:                 ports[1],
-		Token:                tokenForRole(domain.RoleScheduler),
-		TLS:                  opts.TLS,
-		AuthOptions:          opts.AuthOptions,
-		Version:              opts.Version,
-		SuppressImpactAlerts: opts.SuppressImpactAlerts,
-		Outbox:               outbox,
-		StateDir:             opts.StateDir,
-		Logger:               opts.Logger,
+		Name:                       "scheduler-1",
+		Realm:                      "All",
+		Address:                    "127.0.0.1",
+		Port:                       ports[1],
+		Token:                      tokenForRole(domain.RoleScheduler),
+		TLS:                        opts.TLS,
+		AuthOptions:                opts.AuthOptions,
+		Version:                    opts.Version,
+		SuppressImpactAlerts:       opts.SuppressImpactAlerts,
+		Outbox:                     outbox,
+		StateDir:                   opts.StateDir,
+		OutputCodec:                sharedCodec,
+		DisableOutputMutualization: opts.DisableOutputMutualization,
+		Logger:                     opts.Logger,
 	})
 	if err != nil {
 		cleanup()
@@ -547,7 +555,7 @@ func (a *AllInOne) waitForBrokerDrain(timeout time.Duration) {
 	if !a.Broker.Info().Active {
 		return
 	}
-	targetSeq := a.Scheduler.FetchBroks(0, 1).LastSeq
+	targetSeq := a.Scheduler.LastBrokSeq()
 	if targetSeq == 0 {
 		return
 	}

@@ -86,6 +86,7 @@ type Server struct {
 	contactDTStore       store.ContactDowntimeStore
 	configRevStore       store.ConfigRevisionStore
 	maintStore           store.MaintenanceStore
+	dictStore            store.OutputDictionaryStore
 	packs                *packs.Registry
 	auth                 *AuthManager
 	oidc                 *OIDCProvider
@@ -327,6 +328,9 @@ func NewServer(opts Options) *Server {
 		s.contactDTStore = st
 		s.configRevStore = st
 		s.maintStore = st
+		if ds, ok := any(st).(store.OutputDictionaryStore); ok {
+			s.dictStore = ds
+		}
 	}
 
 	if !isNilInterface(opts.Broker) {
@@ -431,6 +435,7 @@ func (s *Server) routes() {
 	// Storage retention & maintenance (admin-only).
 	m.HandleFunc("GET /api/v1/admin/maintenance/stats", s.requireRole(adminOnly, s.handleMaintenanceStats))
 	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.requireRole(adminOnly, s.handleMaintenancePrune))
+	m.HandleFunc("DELETE /api/v1/admin/output-dictionaries/{id}", s.requireRole(adminOnly, s.handleDeleteOutputDictionary))
 
 	// Operator commands (operator+, rate limited).
 	opRoles := []string{"operator", "admin"}

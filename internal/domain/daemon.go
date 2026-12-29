@@ -31,12 +31,19 @@ type DaemonStats struct {
 	BroksEmitted      int64 `json:"broks_emitted,omitempty"`
 	BroksProcessed    int64 `json:"broks_processed,omitempty"`
 	// IngestLagSeconds is the age of the data a Broker stores from the Schedulers.
-	IngestLagSeconds float64 `json:"ingest_lag_seconds,omitempty"`
-	HostCount        int     `json:"host_count,omitempty"`
-	ServiceCount     int     `json:"service_count,omitempty"`
-	AvgExecMs        float64 `json:"avg_exec_ms,omitempty"`
-	Errors           int64   `json:"errors,omitempty"`
-	MissedHeartbeats int     `json:"missed_heartbeats,omitempty"`
+	IngestLagSeconds            float64 `json:"ingest_lag_seconds,omitempty"`
+	HostCount                   int     `json:"host_count,omitempty"`
+	ServiceCount                int     `json:"service_count,omitempty"`
+	AvgExecMs                   float64 `json:"avg_exec_ms,omitempty"`
+	Errors                      int64   `json:"errors,omitempty"`
+	MissedHeartbeats            int     `json:"missed_heartbeats,omitempty"`
+	OutputDictCount             int     `json:"output_dict_count,omitempty"`
+	OutputEncodeDictTotal       int64   `json:"output_encode_dict_total,omitempty"`
+	OutputEncodeStandaloneTotal int64   `json:"output_encode_standalone_total,omitempty"`
+	OutputBytesInTotal          int64   `json:"output_bytes_in_total,omitempty"`
+	OutputBytesOutTotal         int64   `json:"output_bytes_out_total,omitempty"`
+	OutputDictTrainTotal        int64   `json:"output_dict_train_total,omitempty"`
+	OutputDictTrainFailures     int64   `json:"output_dict_train_failures,omitempty"`
 }
 
 // DaemonInfo captures metadata and live state for a Shinken daemon.

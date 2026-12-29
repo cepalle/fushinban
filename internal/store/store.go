@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 )
 
 // Sentinel persistence errors aligned with domain sentinels.
@@ -20,6 +21,9 @@ var (
 	ErrLeaseNotHeld = errors.New("lease not held")
 	// ErrNotOwner is returned when a process records an alert for a host it does not own.
 	ErrNotOwner = errors.New("host alerts owned by another process")
+	// ErrLongOutputDesync is returned when an unchanged brok references a missing or mismatched
+	// long_output baseline or a pruned dictionary, signaling the Broker to request an InitialSync.
+	ErrLongOutputDesync = errors.New("long output unchanged hash mismatch or missing dictionary")
 )
 
 // User represents an authenticated console/API user.
@@ -39,32 +43,34 @@ type User struct {
 
 // HostFilter filters host listings.
 type HostFilter struct {
-	State     string
-	Realm     string
-	HostGroup string
-	Problem   bool
-	Unhandled bool
-	Query     string
-	Sort      string
-	Cursor    string
-	Limit     int
-	Offset    int
+	State          string
+	Realm          string
+	HostGroup      string
+	Problem        bool
+	Unhandled      bool
+	OmitLongOutput bool
+	Query          string
+	Sort           string
+	Cursor         string
+	Limit          int
+	Offset         int
 }
 
 // ServiceFilter filters service listings.
 type ServiceFilter struct {
-	State        string
-	HostName     string
-	Realm        string
-	ServiceGroup string
-	BPOnly       bool
-	Problem      bool
-	Unhandled    bool
-	Query        string
-	Sort         string
-	Cursor       string
-	Limit        int
-	Offset       int
+	State          string
+	HostName       string
+	Realm          string
+	ServiceGroup   string
+	BPOnly         bool
+	Problem        bool
+	Unhandled      bool
+	OmitLongOutput bool
+	Query          string
+	Sort           string
+	Cursor         string
+	Limit          int
+	Offset         int
 }
 
 // HistoryFilter queries state/notification/audit logs.
@@ -202,6 +208,7 @@ type RetentionPolicy struct {
 	HistoryDays      int
 	NotificationDays int
 	AuditDays        int
+	OutputDictDays   int
 	BackfillRollups  bool
 }
 
@@ -213,6 +220,7 @@ func DefaultRetentionPolicy() RetentionPolicy {
 		HistoryDays:      90,
 		NotificationDays: 90,
 		AuditDays:        365,
+		OutputDictDays:   30,
 	}
 }
 
@@ -244,6 +252,12 @@ type EventBus interface {
 // RetentionStore hydrates Scheduler state after cold restarts or HA spare failover.
 type RetentionStore interface {
 	LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error)
+}
+
+// CompactRetentionStore is optionally implemented by stores that can serve retention snapshots
+// with sidecar dictionary-compressed long_output blobs instead of decoding to plaintext.
+type CompactRetentionStore interface {
+	LoadRetentionSidecar(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error)
 }
 
 // Lease represents a distributed HA ownership lease with a monotonic fencing epoch.
@@ -411,6 +425,20 @@ type NotificationOutboxStore interface {
 // starts from scratch never reuses an epoch handed out before it was restarted.
 type FencingEpochStore interface {
 	MaxFencingEpochs(ctx context.Context) (leaderEpoch, schedulerEpoch int64, err error)
+}
+
+// OutputDictionaryStore persists shared Zstd dictionaries used for cross-check output mutualization.
+type OutputDictionaryStore interface {
+	SaveOutputDictionary(ctx context.Context, dict outputcodec.Dictionary) error
+	GetOutputDictionary(ctx context.Context, dictID int32) (*outputcodec.Dictionary, error)
+	ListOutputDictionaries(ctx context.Context) ([]outputcodec.Dictionary, error)
+	TouchOutputDictionary(ctx context.Context, dictID int32) error
+	DeleteOutputDictionary(ctx context.Context, dictID int32) error
+}
+
+// OutputCodecProvider exposes the store's shared output codec when available.
+type OutputCodecProvider interface {
+	OutputCodec() *outputcodec.Codec
 }
 
 // Store aggregates all persistence capabilities required by Broker and API.

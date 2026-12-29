@@ -13,10 +13,36 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 )
 
 // ExecuteCommand executes an operator external command atomically.
 func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
+	var pre *precomputedResult
+	if cmd.Kind == domain.CmdPassiveCheckResult {
+		if len(cmd.LongOutput) > outputcodec.MaxDecompressedBytes {
+			return fmt.Errorf("%w: long_output exceeds %d bytes", domain.ErrValidation, outputcodec.MaxDecompressedBytes)
+		}
+		objType := cmd.ObjectType
+		if objType == "" {
+			if cmd.ServiceDesc != "" {
+				objType = domain.ObjectService
+			} else {
+				objType = domain.ObjectHost
+			}
+		}
+		var m outputMeta
+		d.outputMetaMu.RLock()
+		if objType == domain.ObjectHost {
+			m = d.hostOutMeta[cmd.HostName]
+		} else {
+			m = d.svcOutMeta[domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}]
+		}
+		d.outputMetaMu.RUnlock()
+		p := d.precomputeOutputs(cmd.HostName, string(objType), m.realm, m.checkCommand, cmd.ServiceDesc, m.sha256, m.dictID, cmd.Output, cmd.LongOutput)
+		pre = &p
+	}
+
 	var (
 		pending  []pendingBrok
 		raised   []*queuedAlert
@@ -34,7 +60,7 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 		now = cmd.Timestamp
 	}
 
-	execErr := d.dispatchCommandLocked(cmd, now, &pending, &raised, &outcomes)
+	execErr := d.dispatchCommandLocked(cmd, pre, now, &pending, &raised, &outcomes)
 	d.syncQueueStatsLocked()
 	if execErr == nil {
 		d.recordRaisedLocked(raised)
@@ -50,7 +76,7 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	return nil
 }
 
-func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
+func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, pre *precomputedResult, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
 	switch cmd.Kind {
 	case domain.CmdForceCheck:
 		return d.cmdForceCheckLocked(cmd, now, pending, raised, outcomes)
@@ -105,7 +131,7 @@ func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, now time.Time
 	case domain.CmdChangeCheckInterval:
 		return d.cmdChangeCheckIntervalLocked(cmd, now, pending)
 	case domain.CmdPassiveCheckResult:
-		return d.cmdPassiveCheckResultLocked(cmd, now, pending, raised, outcomes)
+		return d.cmdPassiveCheckResultLocked(cmd, pre, now, pending, raised, outcomes)
 	default:
 		return fmt.Errorf("unsupported command %q", cmd.Kind)
 	}
@@ -127,7 +153,7 @@ func (d *Daemon) cmdForceCheckLocked(cmd domain.ExternalCommand, now time.Time, 
 	if cmd.ObjectType == domain.ObjectHost {
 		d.scheduleItemLocked(domain.ObjectHost, cmd.HostName, "", cfg.Realm, now, true)
 		d.hosts[cmd.HostName].NextCheck = &now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: d.hosts[cmd.HostName].Clone()})
+		*pending = append(*pending, d.prepareHostBrokLocked(d.hosts[cmd.HostName], now))
 		return nil
 	}
 	key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
@@ -143,7 +169,7 @@ func (d *Daemon) cmdForceCheckLocked(cmd domain.ExternalCommand, now time.Time, 
 	}
 	d.scheduleItemLocked(domain.ObjectService, cmd.HostName, cmd.ServiceDesc, svcCfg.Realm, now, true)
 	d.svcs[key].NextCheck = &now
-	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: d.svcs[key].Clone()})
+	*pending = append(*pending, d.prepareServiceBrokLocked(d.svcs[key], now))
 	return nil
 }
 
@@ -165,7 +191,7 @@ func (d *Daemon) cmdScheduleCheckLocked(cmd domain.ExternalCommand, now time.Tim
 		}
 		st.NextCheck = &actualDue
 		st.UpdatedAt = now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
 	}
 	key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
@@ -189,7 +215,7 @@ func (d *Daemon) cmdScheduleCheckLocked(cmd domain.ExternalCommand, now time.Tim
 	}
 	st.NextCheck = &actualDue
 	st.UpdatedAt = now
-	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
 }
 
@@ -222,7 +248,7 @@ func (d *Daemon) cmdScheduleHostSvcChecksLocked(cmd domain.ExternalCommand, now 
 		}
 		st.NextCheck = &actualDue
 		st.UpdatedAt = now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	}
 	if evalBP {
 		changed := d.evaluateBPRulesLocked(now, pending, raised, outcomes)
@@ -262,10 +288,10 @@ func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time,
 		st.UpdatedAt = now
 		d.acks[ack.ID] = ack
 		*pending = append(*pending, pendingBrok{typ: domain.BrokAcknowledgement, ts: now, payload: ack})
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		if cmd.Notify {
 			d.enqueueHostNotificationsLocked(cfg, st, fsm.NotificationEvent{
-				Type: domain.NotificationAcknowledgement, State: st.State.String(), Output: st.Output,
+				Type: domain.NotificationAcknowledgement, State: st.State.String(), Output: d.hostOutputLocked(cmd.HostName, st),
 			}, cmd.Author, cmd.Comment, now, raised)
 		}
 		return nil
@@ -279,10 +305,10 @@ func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time,
 	st.UpdatedAt = now
 	d.acks[ack.ID] = ack
 	*pending = append(*pending, pendingBrok{typ: domain.BrokAcknowledgement, ts: now, payload: ack})
-	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	if cmd.Notify {
 		d.enqueueServiceNotificationsLocked(d.svcCfg[key], st, fsm.NotificationEvent{
-			Type: domain.NotificationAcknowledgement, State: st.State.String(), Output: st.Output,
+			Type: domain.NotificationAcknowledgement, State: st.State.String(), Output: d.svcOutputLocked(key, st),
 		}, cmd.Author, cmd.Comment, now, raised)
 	}
 	return nil
@@ -305,12 +331,12 @@ func (d *Daemon) cmdRemoveAckLocked(cmd domain.ExternalCommand, now time.Time, p
 		if st, ok := d.hosts[cmd.HostName]; ok {
 			st.Acknowledged = false
 			st.UpdatedAt = now
-			*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+			*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		}
 	} else if st, ok := d.svcs[domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}]; ok {
 		st.Acknowledged = false
 		st.UpdatedAt = now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	}
 	return nil
 }
@@ -565,7 +591,7 @@ func (d *Daemon) cmdSetChecksEnabledLocked(cmd domain.ExternalCommand, enabled b
 		if enabled && cfg.CheckCommand != "" {
 			d.scheduleItemLocked(domain.ObjectHost, cmd.HostName, "", cfg.Realm, now, false)
 		}
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
 	}
 	key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
@@ -578,7 +604,7 @@ func (d *Daemon) cmdSetChecksEnabledLocked(cmd domain.ExternalCommand, enabled b
 	if enabled && d.svcCfg[key].CheckCommand != "" && d.svcCfg[key].BPRule == "" {
 		d.scheduleItemLocked(domain.ObjectService, cmd.HostName, cmd.ServiceDesc, d.svcCfg[key].Realm, now, false)
 	}
-	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
 }
 
@@ -590,7 +616,7 @@ func (d *Daemon) cmdSetBoolFlagLocked(cmd domain.ExternalCommand, now time.Time,
 		st := d.hosts[cmd.HostName]
 		setHost(st)
 		st.UpdatedAt = now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
 	}
 	key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
@@ -600,7 +626,7 @@ func (d *Daemon) cmdSetBoolFlagLocked(cmd domain.ExternalCommand, now time.Time,
 	}
 	setSvc(st)
 	st.UpdatedAt = now
-	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
 }
 
@@ -618,7 +644,7 @@ func (d *Daemon) cmdSetFlapDetectionLocked(cmd domain.ExternalCommand, enabled b
 			st.PercentStateChange = 0
 		}
 		st.UpdatedAt = now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
 	}
 	key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
@@ -634,7 +660,7 @@ func (d *Daemon) cmdSetFlapDetectionLocked(cmd domain.ExternalCommand, enabled b
 		st.PercentStateChange = 0
 	}
 	st.UpdatedAt = now
-	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
 }
 
@@ -679,7 +705,7 @@ func (d *Daemon) cmdChangeCheckIntervalLocked(cmd domain.ExternalCommand, now ti
 			st.NextCheck = &due
 		}
 		st.UpdatedAt = now
-		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
 	}
 	key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
@@ -696,11 +722,11 @@ func (d *Daemon) cmdChangeCheckIntervalLocked(cmd domain.ExternalCommand, now ti
 		st.NextCheck = &due
 	}
 	st.UpdatedAt = now
-	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
 }
 
-func (d *Daemon) cmdPassiveCheckResultLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
+func (d *Daemon) cmdPassiveCheckResultLocked(cmd domain.ExternalCommand, pre *precomputedResult, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
 	if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
 		return err
 	}
@@ -724,7 +750,7 @@ func (d *Daemon) cmdPassiveCheckResultLocked(cmd domain.ExternalCommand, now tim
 		Passive:     true,
 	}
 	var dirtyBPs map[domain.ServiceKey]struct{}
-	stateChanged := d.applyCheckResultLocked(res, nil, now, pending, raised, outcomes)
+	stateChanged := d.applyCheckResultLocked(res, pre, nil, now, pending, raised, outcomes)
 	if stateChanged {
 		d.markDirtyBPsLocked(&dirtyBPs, objType, cmd.HostName, cmd.ServiceDesc)
 		if len(dirtyBPs) > 0 {
@@ -791,7 +817,7 @@ func (d *Daemon) refreshExpiredAcksLocked(now time.Time, pending *[]pendingBrok)
 			if st, ok := d.hosts[hName]; ok && st.Acknowledged {
 				st.Acknowledged = false
 				st.UpdatedAt = now
-				*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
+				*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 			}
 		}
 	}
@@ -807,7 +833,7 @@ func (d *Daemon) refreshExpiredAcksLocked(now time.Time, pending *[]pendingBrok)
 			if st, ok := d.svcs[sk]; ok && st.Acknowledged {
 				st.Acknowledged = false
 				st.UpdatedAt = now
-				*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
+				*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 			}
 		}
 	}
@@ -868,7 +894,7 @@ func (d *Daemon) refreshDowntimesLocked(now time.Time, pending *[]pendingBrok) {
 			h.DowntimeDepth = depth
 			h.InDowntime = depth > 0
 			h.UpdatedAt = now
-			*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: h.Clone()})
+			*pending = append(*pending, d.prepareHostBrokLocked(h, now))
 		}
 	}
 	for name := range d.activeHostDowntimes {
@@ -879,7 +905,7 @@ func (d *Daemon) refreshDowntimesLocked(now time.Time, pending *[]pendingBrok) {
 			h.DowntimeDepth = 0
 			h.InDowntime = false
 			h.UpdatedAt = now
-			*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: h.Clone()})
+			*pending = append(*pending, d.prepareHostBrokLocked(h, now))
 		}
 	}
 
@@ -888,7 +914,7 @@ func (d *Daemon) refreshDowntimesLocked(now time.Time, pending *[]pendingBrok) {
 			s.DowntimeDepth = depth
 			s.InDowntime = depth > 0
 			s.UpdatedAt = now
-			*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: s.Clone()})
+			*pending = append(*pending, d.prepareServiceBrokLocked(s, now))
 		}
 	}
 	for key := range d.activeSvcDowntimes {
@@ -899,7 +925,7 @@ func (d *Daemon) refreshDowntimesLocked(now time.Time, pending *[]pendingBrok) {
 			s.DowntimeDepth = 0
 			s.InDowntime = false
 			s.UpdatedAt = now
-			*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: s.Clone()})
+			*pending = append(*pending, d.prepareServiceBrokLocked(s, now))
 		}
 	}
 

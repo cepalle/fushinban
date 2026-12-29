@@ -4,6 +4,7 @@ package broker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 const (
@@ -288,9 +290,9 @@ func (d *Daemon) Modules() []string {
 	return out
 }
 
-// dispatchModules fans out a deep-cloned brok batch non-blockingly to every registered
-// BrokerModule's bounded queue so slow/failing/mutating modules never block or corrupt
-// brok ingestion or sibling modules.
+// dispatchModules fans out a deep-cloned (and sidecar-materialized) brok batch non-blockingly
+// to every registered BrokerModule's bounded queue so slow/failing/mutating modules never block
+// brok ingestion, corrupt sibling modules, or emit opaque compressed blobs.
 func (d *Daemon) dispatchModules(broks []domain.Brok) {
 	if len(broks) == 0 {
 		return
@@ -300,9 +302,10 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 		d.modMu.RUnlock()
 		return
 	}
+	materialized := d.materializeBroksForModules(broks)
 	for _, r := range d.modules {
-		batch := make([]domain.Brok, len(broks))
-		for i, b := range broks {
+		batch := make([]domain.Brok, len(materialized))
+		for i, b := range materialized {
 			batch[i] = b.Clone()
 		}
 		select {
@@ -314,6 +317,113 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 		}
 	}
 	d.modMu.RUnlock()
+}
+
+func (d *Daemon) materializeBroksForModules(broks []domain.Brok) []domain.Brok {
+	needs := false
+	for i := range broks {
+		if broks[i].LongOutputMode != "" || broks[i].Type == domain.BrokInitialSync {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return broks
+	}
+	var codecProvider store.OutputCodecProvider
+	if cp, ok := d.store.(store.OutputCodecProvider); ok {
+		codecProvider = cp
+	}
+	out := make([]domain.Brok, len(broks))
+	for i, b := range broks {
+		cp := b.Clone()
+		if cp.Type == domain.BrokInitialSync {
+			var p domain.InitialSyncPayload
+			if err := json.Unmarshal(cp.Payload, &p); err == nil && (len(p.HostLongSidecars) > 0 || len(p.ServiceLongSidecars) > 0) {
+				if codecProvider != nil && codecProvider.OutputCodec() != nil {
+					codec := codecProvider.OutputCodec()
+					for idx, sc := range p.HostLongSidecars {
+						if idx < len(p.Hosts) && sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 {
+							if plain, derr := codec.Decode(d.modCtx, sc.DictID, sc.Blob); derr == nil {
+								p.Hosts[idx].LongOutput = plain
+							}
+						}
+					}
+					for idx, sc := range p.ServiceLongSidecars {
+						if idx < len(p.Services) && sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 {
+							if plain, derr := codec.Decode(d.modCtx, sc.DictID, sc.Blob); derr == nil {
+								p.Services[idx].LongOutput = plain
+							}
+						}
+					}
+				}
+				p.HostLongSidecars = nil
+				p.ServiceLongSidecars = nil
+				if raw, merr := json.Marshal(p); merr == nil {
+					cp.Payload = raw
+				}
+			}
+			out[i] = cp
+			continue
+		}
+		if cp.LongOutputMode == "" {
+			out[i] = cp
+			continue
+		}
+		var plain string
+		var ok bool
+		if cp.LongOutputMode == domain.BrokLongOutputZstd && len(cp.LongOutputBlob) > 0 && codecProvider != nil && codecProvider.OutputCodec() != nil {
+			if dec, derr := codecProvider.OutputCodec().Decode(d.modCtx, cp.LongOutputDictID, cp.LongOutputBlob); derr == nil {
+				plain = dec
+				ok = true
+			}
+		} else if cp.LongOutputMode == domain.BrokLongOutputUnchanged && d.store != nil {
+			switch cp.Type {
+			case domain.BrokHostStatus:
+				var h domain.HostStatus
+				if err := json.Unmarshal(cp.Payload, &h); err == nil {
+					if stored, gerr := d.store.GetHost(d.modCtx, h.Name); gerr == nil && stored != nil {
+						plain = stored.LongOutput
+						ok = true
+					}
+				}
+			case domain.BrokServiceStatus:
+				var s domain.ServiceStatus
+				if err := json.Unmarshal(cp.Payload, &s); err == nil {
+					if stored, gerr := d.store.GetService(d.modCtx, s.HostName, s.Description); gerr == nil && stored != nil {
+						plain = stored.LongOutput
+						ok = true
+					}
+				}
+			}
+		}
+		if ok {
+			switch cp.Type {
+			case domain.BrokHostStatus:
+				var h domain.HostStatus
+				if err := json.Unmarshal(cp.Payload, &h); err == nil {
+					h.LongOutput = plain
+					if raw, merr := json.Marshal(h); merr == nil {
+						cp.Payload = raw
+					}
+				}
+			case domain.BrokServiceStatus:
+				var s domain.ServiceStatus
+				if err := json.Unmarshal(cp.Payload, &s); err == nil {
+					s.LongOutput = plain
+					if raw, merr := json.Marshal(s); merr == nil {
+						cp.Payload = raw
+					}
+				}
+			}
+		}
+		cp.LongOutputMode = ""
+		cp.LongOutputDictID = 0
+		cp.LongOutputSHA256 = ""
+		cp.LongOutputBlob = nil
+		out[i] = cp
+	}
+	return out
 }
 
 // CloseModules cancels all BrokerModule worker goroutines and waits for each module's

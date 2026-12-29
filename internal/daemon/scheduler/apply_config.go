@@ -84,9 +84,14 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		}
 	}
 	compiledTrigs := d.compileSliceTriggers(req.Slice)
+	brokerURLs := collectBrokerURLs(req.Peers)
+	d.setBrokerURLs(brokerURLs)
+	d.prefetchRetentionDicts(ctx, brokerURLs, hydrated)
+	retHostPre, retSvcPre, takenHostPre, takenSvcPre := d.precomputeRetentionOutputs(hydrated, &taken)
 
 	var commit brokCommit
 	d.mu.Lock()
+	d.brokerURLs = brokerURLs
 
 	if req.HeartbeatLeaseTTL > 0 {
 		d.heartbeatLeaseTTLNano.Store(int64(req.HeartbeatLeaseTTL))
@@ -113,6 +118,9 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 			d.configHashVal.Store(req.ConfigHash)
 		}
 		d.mu.Unlock()
+		if len(brokerURLs) > 0 {
+			d.triggerDictSync()
+		}
 		return nil
 	}
 
@@ -131,10 +139,10 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	d.configHashVal.Store(req.ConfigHash)
 	d.applySliceMetadataLocked(slice, compiledTrigs)
 
-	newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs := d.applySliceHostsAndServicesLocked(slice, fullHydrate, retainedHosts, retainedSvcs, &taken, now)
+	newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs := d.applySliceHostsAndServicesLocked(slice, fullHydrate, retainedHosts, retainedSvcs, &taken, retHostPre, retSvcPre, takenHostPre, takenSvcPre, now)
 
-	// Always prune dropped hosts' downtimes/acks/comments on partial reload, even when
-	// hydrated is nil (e.g. losing hosts without acquiring new ones or no brokers configured).
+	// Always prune dropped hosts' downtimes/acks/comments and compacted outputs on reload.
+	d.pruneCompactedOutputsLocked(newHostCfg, newSvcCfg)
 	if !fullHydrate {
 		d.pruneDroppedObjectsLocked(newHostCfg)
 	}
@@ -147,6 +155,7 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	d.svcCfg = newSvcCfg
 	d.svcs = newSvcs
 	d.bpASTs = newBPs
+	d.syncOutputMetaLocked(newHostCfg, newSvcCfg)
 
 	d.rebuildFreshnessIndexLocked(newHostCfg, newSvcCfg)
 	d.rebuildActiveDowntimeIndexLocked()
@@ -165,9 +174,9 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	d.syncQueueStatsLocked()
 
 	pending := []pendingBrok{{
-		typ:     domain.BrokInitialSync,
-		ts:      now,
-		payload: d.buildInitialSyncPayloadLocked(),
+		typ:      domain.BrokInitialSync,
+		ts:       now,
+		initSync: d.buildInitialSyncSnapshotLocked(),
 	}}
 	for i := range d.recovered {
 		d.reportUnconfirmedLocked(&d.recovered[i], store.OutboxOwnerLostReason, now, &pending)
@@ -177,6 +186,9 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	d.mu.Unlock()
 
 	d.finishBrokCommit(commit)
+	if len(brokerURLs) > 0 {
+		d.triggerDictSync()
+	}
 	return nil
 }
 
@@ -338,6 +350,10 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 	retainedHosts map[string]*domain.HostStatus,
 	retainedSvcs map[domain.ServiceKey]*domain.ServiceStatus,
 	recorded *takeover,
+	retHostPre map[string]precomputedResult,
+	retSvcPre map[domain.ServiceKey]precomputedResult,
+	takenHostPre map[string]precomputedResult,
+	takenSvcPre map[domain.ServiceKey]precomputedResult,
 	now time.Time,
 ) (
 	map[string]domain.Host,
@@ -375,11 +391,21 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			if fullHydrate {
 				if rh, okR := retainedHosts[h.Name]; okR {
 					applyRetainedHostFields(existing, rh)
+					if pre, okP := retHostPre[h.Name]; okP {
+						d.storeHostOutputsLocked(h.Name, existing, &pre, false)
+					} else {
+						d.clearHostOutputsLocked(h.Name)
+					}
 					restored = rh.UpdatedAt
 				}
 			}
 			if snap := recorded.hosts[h.Name]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
 				applyRetainedHostFields(existing, snap)
+				if pre, okP := takenHostPre[h.Name]; okP {
+					d.storeHostOutputsLocked(h.Name, existing, &pre, false)
+				} else {
+					d.clearHostOutputsLocked(h.Name)
+				}
 			}
 			newHosts[h.Name] = existing
 		} else {
@@ -414,13 +440,22 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				UpdatedAt:               now,
 			}
 			fsm.ApplyInitialHostState(st, h)
+			d.clearHostOutputsLocked(h.Name)
 			var restored time.Time
 			if rh, okR := retainedHosts[h.Name]; okR {
 				applyRetainedHostFields(st, rh)
+				if pre, okP := retHostPre[h.Name]; okP {
+					d.storeHostOutputsLocked(h.Name, st, &pre, false)
+				}
 				restored = rh.UpdatedAt
 			}
 			if snap := recorded.hosts[h.Name]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
 				applyRetainedHostFields(st, snap)
+				if pre, okP := takenHostPre[h.Name]; okP {
+					d.storeHostOutputsLocked(h.Name, st, &pre, false)
+				} else {
+					d.clearHostOutputsLocked(h.Name)
+				}
 			}
 			newHosts[h.Name] = st
 		}
@@ -461,11 +496,21 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			if fullHydrate {
 				if rs, okR := retainedSvcs[k]; okR {
 					applyRetainedServiceFields(existing, rs)
+					if pre, okP := retSvcPre[k]; okP {
+						d.storeSvcOutputsLocked(k, existing, &pre, false)
+					} else {
+						d.clearSvcOutputsLocked(k)
+					}
 					restored = rs.UpdatedAt
 				}
 			}
 			if snap := recorded.services[k]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
 				applyRetainedServiceFields(existing, snap)
+				if pre, okP := takenSvcPre[k]; okP {
+					d.storeSvcOutputsLocked(k, existing, &pre, false)
+				} else {
+					d.clearSvcOutputsLocked(k)
+				}
 			}
 			newSvcs[k] = existing
 		} else {
@@ -500,13 +545,22 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				UpdatedAt:               now,
 			}
 			fsm.ApplyInitialServiceState(st, s)
+			d.clearSvcOutputsLocked(k)
 			var restored time.Time
 			if rs, okR := retainedSvcs[k]; okR {
 				applyRetainedServiceFields(st, rs)
+				if pre, okP := retSvcPre[k]; okP {
+					d.storeSvcOutputsLocked(k, st, &pre, false)
+				}
 				restored = rs.UpdatedAt
 			}
 			if snap := recorded.services[k]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
 				applyRetainedServiceFields(st, snap)
+				if pre, okP := takenSvcPre[k]; okP {
+					d.storeSvcOutputsLocked(k, st, &pre, false)
+				} else {
+					d.clearSvcOutputsLocked(k)
+				}
 			}
 			newSvcs[k] = st
 		}
@@ -533,6 +587,7 @@ func (d *Daemon) forgetHostsLocked(hosts []string) {
 			delete(d.svcs, k)
 		}
 	}
+	d.forgetHostOutputsLocked(forget)
 	d.pruneDroppedObjectsLocked(kept)
 	d.alerts.retainHosts(func(host string) bool { return !forget[host] })
 }

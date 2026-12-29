@@ -26,6 +26,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -1741,5 +1742,406 @@ func TestAuth_NarrowAuthStoreInterface(t *testing.T) {
 	provisioned, err := provider.provisionOrUpdateUser(ctx, "https://idp.example.com", "sub-1", "oidc-alice", "Alice", "operator")
 	if err != nil || provisioned == nil || provisioned.Role != "operator" {
 		t.Fatalf("provisionOrUpdateUser with AuthStore-only failed: user=%+v err=%v", provisioned, err)
+	}
+}
+
+type omitLongOutputSpyStore struct {
+	*memory.Store
+	mu          sync.Mutex
+	hostFilters []store.HostFilter
+	svcFilters  []store.ServiceFilter
+}
+
+func (s *omitLongOutputSpyStore) recordHost(f store.HostFilter) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.hostFilters = append(s.hostFilters, f)
+}
+
+func (s *omitLongOutputSpyStore) recordService(f store.ServiceFilter) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.svcFilters = append(s.svcFilters, f)
+}
+
+func (s *omitLongOutputSpyStore) lastHostOmit() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hostFilters[len(s.hostFilters)-1].OmitLongOutput
+}
+
+func (s *omitLongOutputSpyStore) lastServiceOmit() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.svcFilters[len(s.svcFilters)-1].OmitLongOutput
+}
+
+func stripHostLongOutputs(items []domain.HostStatus, omit bool) []domain.HostStatus {
+	if !omit {
+		return items
+	}
+	for i := range items {
+		items[i].LongOutput = ""
+	}
+	return items
+}
+
+func stripServiceLongOutputs(items []domain.ServiceStatus, omit bool) []domain.ServiceStatus {
+	if !omit {
+		return items
+	}
+	for i := range items {
+		items[i].LongOutput = ""
+	}
+	return items
+}
+
+func (s *omitLongOutputSpyStore) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
+	s.recordHost(f)
+	items, err := s.Store.ListHosts(ctx, f)
+	return stripHostLongOutputs(items, f.OmitLongOutput), err
+}
+
+func (s *omitLongOutputSpyStore) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, int, error) {
+	s.recordHost(f)
+	items, total, err := s.Store.ListHostsPage(ctx, f)
+	return stripHostLongOutputs(items, f.OmitLongOutput), total, err
+}
+
+func (s *omitLongOutputSpyStore) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, string, int, error) {
+	s.recordHost(f)
+	items, next, total, err := s.Store.ListHostsKeyset(ctx, f)
+	return stripHostLongOutputs(items, f.OmitLongOutput), next, total, err
+}
+
+func (s *omitLongOutputSpyStore) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
+	s.recordService(f)
+	items, err := s.Store.ListServices(ctx, f)
+	return stripServiceLongOutputs(items, f.OmitLongOutput), err
+}
+
+func (s *omitLongOutputSpyStore) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, int, error) {
+	s.recordService(f)
+	items, total, err := s.Store.ListServicesPage(ctx, f)
+	return stripServiceLongOutputs(items, f.OmitLongOutput), total, err
+}
+
+func (s *omitLongOutputSpyStore) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, string, int, error) {
+	s.recordService(f)
+	items, next, total, err := s.Store.ListServicesKeyset(ctx, f)
+	return stripServiceLongOutputs(items, f.OmitLongOutput), next, total, err
+}
+
+func TestAPI_IncludeLongOutput(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.New()
+	spy := &omitLongOutputSpyStore{Store: mem}
+	now := time.Now().UTC()
+
+	const (
+		hostSecret = "HostLongSecret99"
+		hostLong   = "line1 host detail\ntoken=" + hostSecret
+		svcSecret  = "SvcLongSecret88"
+		svcLong    = "line1 service detail\npassword=" + svcSecret
+	)
+	if err := mem.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "app-01", Alias: "App 01", Address: "10.0.2.1", Realm: "All",
+		State: domain.HostUp, StateType: domain.StateHard,
+		Output: "OK", LongOutput: hostLong, LastCheck: &now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "app-01", Description: "HTTP", Realm: "All",
+		State: domain.ServiceOK, StateType: domain.StateHard,
+		Output: "OK", LongOutput: svcLong, LastCheck: &now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{
+		Store:          spy,
+		JWTSecret:      strings.Repeat("l", 32),
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	adminTok, _, viewerTok := seedTestUsers(t, srv, mem)
+	h := srv.Handler()
+
+	// 1. List endpoints omit long_output by default (and when explicitly false), across keyset & paginated paths.
+	for _, path := range []string{"/api/v1/hosts", "/api/v1/hosts?include_long_output=false", "/api/v1/hosts?offset=0"} {
+		rec := doAPIReq(h, http.MethodGet, path, adminTok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: %d %s", path, rec.Code, rec.Body.String())
+		}
+		if !spy.lastHostOmit() {
+			t.Fatalf("GET %s: expected OmitLongOutput=true", path)
+		}
+		var items []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil || len(items) != 1 {
+			t.Fatalf("GET %s: unexpected body %s (err=%v)", path, rec.Body.String(), err)
+		}
+		if _, exists := items[0]["long_output"]; exists {
+			t.Fatalf("GET %s: expected long_output omitted, got %v", path, items[0]["long_output"])
+		}
+	}
+	for _, path := range []string{"/api/v1/services", "/api/v1/services?include_long_output=false", "/api/v1/services?offset=0"} {
+		rec := doAPIReq(h, http.MethodGet, path, adminTok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s failed: %d %s", path, rec.Code, rec.Body.String())
+		}
+		if !spy.lastServiceOmit() {
+			t.Fatalf("GET %s: expected OmitLongOutput=true", path)
+		}
+		var items []map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &items); err != nil || len(items) != 1 {
+			t.Fatalf("GET %s: unexpected body %s (err=%v)", path, rec.Body.String(), err)
+		}
+		if _, exists := items[0]["long_output"]; exists {
+			t.Fatalf("GET %s: expected long_output omitted, got %v", path, items[0]["long_output"])
+		}
+	}
+
+	// 2. include_long_output=true and =1 include long_output, redacted for viewer and unredacted for admin.
+	for _, q := range []string{"include_long_output=true", "include_long_output=1", "include_long_output=true&offset=0"} {
+		for _, tc := range []struct {
+			role, tok  string
+			wantRedact bool
+		}{
+			{"viewer", viewerTok, true},
+			{"admin", adminTok, false},
+		} {
+			hPath := "/api/v1/hosts?" + q
+			hRec := doAPIReq(h, http.MethodGet, hPath, tc.tok, nil)
+			if hRec.Code != http.StatusOK {
+				t.Fatalf("%s GET %s failed: %d %s", tc.role, hPath, hRec.Code, hRec.Body.String())
+			}
+			if spy.lastHostOmit() {
+				t.Fatalf("%s GET %s: expected OmitLongOutput=false", tc.role, hPath)
+			}
+			var hosts []map[string]any
+			if err := json.Unmarshal(hRec.Body.Bytes(), &hosts); err != nil || len(hosts) != 1 {
+				t.Fatalf("%s GET %s: unexpected body %s (err=%v)", tc.role, hPath, hRec.Body.String(), err)
+			}
+			gotHostLong, _ := hosts[0]["long_output"].(string)
+			if tc.wantRedact {
+				if !strings.Contains(gotHostLong, "[REDACTED]") || strings.Contains(gotHostLong, hostSecret) {
+					t.Fatalf("viewer GET %s: expected redacted long_output, got %q", hPath, gotHostLong)
+				}
+			} else if gotHostLong != hostLong {
+				t.Fatalf("admin GET %s: expected %q, got %q", hPath, hostLong, gotHostLong)
+			}
+
+			sPath := "/api/v1/services?" + q
+			sRec := doAPIReq(h, http.MethodGet, sPath, tc.tok, nil)
+			if sRec.Code != http.StatusOK {
+				t.Fatalf("%s GET %s failed: %d %s", tc.role, sPath, sRec.Code, sRec.Body.String())
+			}
+			if spy.lastServiceOmit() {
+				t.Fatalf("%s GET %s: expected OmitLongOutput=false", tc.role, sPath)
+			}
+			var svcs []map[string]any
+			if err := json.Unmarshal(sRec.Body.Bytes(), &svcs); err != nil || len(svcs) != 1 {
+				t.Fatalf("%s GET %s: unexpected body %s (err=%v)", tc.role, sPath, sRec.Body.String(), err)
+			}
+			gotSvcLong, _ := svcs[0]["long_output"].(string)
+			if tc.wantRedact {
+				if !strings.Contains(gotSvcLong, "[REDACTED]") || strings.Contains(gotSvcLong, svcSecret) {
+					t.Fatalf("viewer GET %s: expected redacted long_output, got %q", sPath, gotSvcLong)
+				}
+			} else if gotSvcLong != svcLong {
+				t.Fatalf("admin GET %s: expected %q, got %q", sPath, svcLong, gotSvcLong)
+			}
+		}
+	}
+
+	// 3. GET /api/v1/hosts/{name} returns full host.long_output (redacted for viewer, unredacted for admin)
+	// while nested services[*].long_output is omitted.
+	for _, tc := range []struct {
+		role, tok  string
+		wantRedact bool
+	}{
+		{"viewer", viewerTok, true},
+		{"admin", adminTok, false},
+	} {
+		rec := doAPIReq(h, http.MethodGet, "/api/v1/hosts/app-01", tc.tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s GET /api/v1/hosts/app-01 failed: %d %s", tc.role, rec.Code, rec.Body.String())
+		}
+		if !spy.lastServiceOmit() {
+			t.Fatalf("%s GET /api/v1/hosts/app-01: expected nested ListServices OmitLongOutput=true", tc.role)
+		}
+		var detail struct {
+			Host     map[string]any   `json:"host"`
+			Services []map[string]any `json:"services"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatalf("decode host detail: %v", err)
+		}
+		gotHostLong, _ := detail.Host["long_output"].(string)
+		if tc.wantRedact {
+			if !strings.Contains(gotHostLong, "[REDACTED]") || strings.Contains(gotHostLong, hostSecret) {
+				t.Fatalf("viewer host detail: expected redacted host.long_output, got %q", gotHostLong)
+			}
+		} else if gotHostLong != hostLong {
+			t.Fatalf("admin host detail: expected %q, got %q", hostLong, gotHostLong)
+		}
+		if len(detail.Services) != 1 {
+			t.Fatalf("expected 1 nested service, got %d", len(detail.Services))
+		}
+		if _, exists := detail.Services[0]["long_output"]; exists {
+			t.Fatalf("%s host detail: expected nested services[0].long_output omitted, got %v", tc.role, detail.Services[0]["long_output"])
+		}
+
+		// ?include_long_output=true includes nested services[*].long_output (still RBAC-redacted for viewer).
+		recFull := doAPIReq(h, http.MethodGet, "/api/v1/hosts/app-01?include_long_output=true", tc.tok, nil)
+		if recFull.Code != http.StatusOK {
+			t.Fatalf("%s GET /api/v1/hosts/app-01?include_long_output=true failed: %d %s", tc.role, recFull.Code, recFull.Body.String())
+		}
+		if spy.lastServiceOmit() {
+			t.Fatalf("%s GET /api/v1/hosts/app-01?include_long_output=true: expected OmitLongOutput=false", tc.role)
+		}
+		var detailFull struct {
+			Services []map[string]any `json:"services"`
+		}
+		if err := json.Unmarshal(recFull.Body.Bytes(), &detailFull); err != nil {
+			t.Fatalf("decode full host detail: %v", err)
+		}
+		gotNestedLong, _ := detailFull.Services[0]["long_output"].(string)
+		if tc.wantRedact {
+			if !strings.Contains(gotNestedLong, "[REDACTED]") || strings.Contains(gotNestedLong, svcSecret) {
+				t.Fatalf("viewer full host detail: expected redacted nested service long_output, got %q", gotNestedLong)
+			}
+		} else if gotNestedLong != svcLong {
+			t.Fatalf("admin full host detail: expected %q, got %q", svcLong, gotNestedLong)
+		}
+	}
+
+	// 4. GET /api/v1/services/{host}/{service} returns full service.long_output (redacted for viewer, unredacted for admin).
+	for _, tc := range []struct {
+		role, tok  string
+		wantRedact bool
+	}{
+		{"viewer", viewerTok, true},
+		{"admin", adminTok, false},
+	} {
+		rec := doAPIReq(h, http.MethodGet, "/api/v1/services/app-01/HTTP", tc.tok, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s GET /api/v1/services/app-01/HTTP failed: %d %s", tc.role, rec.Code, rec.Body.String())
+		}
+		var detail struct {
+			Service map[string]any `json:"service"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+			t.Fatalf("decode service detail: %v", err)
+		}
+		gotSvcLong, _ := detail.Service["long_output"].(string)
+		if tc.wantRedact {
+			if !strings.Contains(gotSvcLong, "[REDACTED]") || strings.Contains(gotSvcLong, svcSecret) {
+				t.Fatalf("viewer service detail: expected redacted service.long_output, got %q", gotSvcLong)
+			}
+		} else if gotSvcLong != svcLong {
+			t.Fatalf("admin service detail: expected %q, got %q", svcLong, gotSvcLong)
+		}
+	}
+}
+
+func TestDeleteOutputDictionaryRBACAndAudit(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.New()
+	defer mem.Close()
+
+	srv := NewServer(Options{
+		Store:          mem,
+		JWTSecret:      strings.Repeat("d", 32),
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	adminTok, opTok, viewerTok := seedTestUsers(t, srv, mem)
+	h := srv.Handler()
+
+	// Unused dict.
+	rawUnused := []byte("unused-api-dict-bytes-01234567890123456789")
+	unusedDict := outputcodec.Dictionary{
+		ID:            72001,
+		FamilyKey:     "cmd:check_api_del_unused",
+		Kind:          outputcodec.DictKindRaw,
+		ContentSHA256: outputcodec.SHA256Hex(string(rawUnused)),
+		Bytes:         rawUnused,
+		SampleCount:   4,
+	}
+	if err := mem.SaveOutputDictionary(ctx, unusedDict); err != nil {
+		t.Fatal(err)
+	}
+
+	// Viewer and operator get 403.
+	for _, tc := range []struct{ role, tok string }{{"viewer", viewerTok}, {"operator", opTok}} {
+		rec := doAPIReq(h, http.MethodDelete, "/api/v1/admin/output-dictionaries/72001", tc.tok, nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s DELETE output dict expected 403, got %d %s", tc.role, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Admin gets 200 and audit log entry is recorded.
+	rec := doAPIReq(h, http.MethodDelete, "/api/v1/admin/output-dictionaries/72001", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin DELETE unused dict expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	audits, err := mem.ListAudit(ctx, store.HistoryFilter{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawAudit bool
+	for _, a := range audits {
+		if a.Action == "DELETE_OUTPUT_DICTIONARY" && strings.Contains(a.Target, "72001") {
+			sawAudit = true
+			break
+		}
+	}
+	if !sawAudit {
+		t.Fatalf("expected DELETE_OUTPUT_DICTIONARY audit log entry, got %+v", audits)
+	}
+
+	// Deleting missing dict returns 404.
+	if rec := doAPIReq(h, http.MethodDelete, "/api/v1/admin/output-dictionaries/72001", adminTok, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE missing dict expected 404, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Deleting invalid ID returns 400.
+	if rec := doAPIReq(h, http.MethodDelete, "/api/v1/admin/output-dictionaries/notanint", adminTok, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE invalid dict ID expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Deleting in-use dict returns 409.
+	fam := outputcodec.FamilyKey(string(domain.ObjectHost), "check_api_del_used", "")
+	makeOut := func(i int) string {
+		var b strings.Builder
+		for line := range 50 {
+			fmt.Fprintf(&b, "[OK] host=api-%02d line=%d status=steady_state latency=%d.5ms detail=replicating_wal_segment\n", i, line, line+i)
+		}
+		return b.String()
+	}
+	samples := make([][]byte, 20)
+	for i := range samples {
+		samples[i] = []byte(makeOut(i))
+	}
+	usedDict, err := outputcodec.TrainDictionary(fam, samples)
+	if err != nil {
+		t.Fatalf("TrainDictionary: %v", err)
+	}
+	if err := mem.SaveOutputDictionary(ctx, usedDict); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.OutputCodec().RegisterDictionary(usedDict); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "api-used-host", Realm: "All", State: domain.HostUp, Output: "OK",
+		LongOutput: makeOut(1), CheckCommand: "check_api_del_used", UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doAPIReq(h, http.MethodDelete, fmt.Sprintf("/api/v1/admin/output-dictionaries/%d", usedDict.ID), adminTok, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("DELETE in-use dict expected 409, got %d %s", rec.Code, rec.Body.String())
 	}
 }

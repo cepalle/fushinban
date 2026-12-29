@@ -755,13 +755,14 @@ func (s *Store) GetRetentionStats(_ context.Context) (domain.RetentionStats, err
 
 func (s *Store) retentionStatsLocked() domain.RetentionStats {
 	stats := domain.RetentionStats{
-		PerfdataRows:     int64(len(s.perfdata)),
-		HourlyRollupRows: int64(len(s.perfdataHourly)),
-		HistoryRows:      int64(len(s.history)),
-		NotificationRows: int64(len(s.notifications)),
-		AuditRows:        int64(len(s.audit)),
-		PrunedLastRun:    s.prunedLastRun,
-		RolledUpLastRun:  s.rolledUpLastRun,
+		PerfdataRows:         int64(len(s.perfdata)),
+		HourlyRollupRows:     int64(len(s.perfdataHourly)),
+		HistoryRows:          int64(len(s.history)),
+		NotificationRows:     int64(len(s.notifications)),
+		AuditRows:            int64(len(s.audit)),
+		OutputDictionaryRows: int64(len(s.outputDicts)),
+		PrunedLastRun:        s.prunedLastRun,
+		RolledUpLastRun:      s.rolledUpLastRun,
 	}
 	if s.lastRunAt != nil {
 		t := *s.lastRunAt

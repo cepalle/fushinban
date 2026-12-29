@@ -5,25 +5,14 @@ package api
 import (
 	"encoding/json"
 	"reflect"
-	"regexp"
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/redact"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
 var (
-	secretFlagRe     = regexp.MustCompile(`(?i)(\s|^)(-[PuAa]|--(?:password|passwd|pass|token|secret|api-key|apikey|auth-token|auth-pass|authpasswd|authpassword|priv-pass|privpasswd|privpassword|client-secret|access-token|auth|bearer|community))(\s+|=)([^\s'"]+|'[^']*'|"[^"]*")`)
-	snmpSecretFlagRe = regexp.MustCompile(`(\s|^)(-[CAX])(\s+|=)([^\s'"]+|'[^']*'|"[^"]*")`)
-	secretKVRe       = regexp.MustCompile(`(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|access[_-]?token|private[_-]?key|client[_-]?secret|auth[_-]?token|auth[_-]?pass(?:wd|word)?|priv[_-]?pass(?:wd|word)?|passphrase|community|webhook(?:[_-]?url)?|x-api-key|x-auth-token)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,'";]+)`)
-	secretURLCreds   = regexp.MustCompile(`(://[^/\s:@]+:)([^/\s@]+)(@)`)
-	webhookURLRe     = regexp.MustCompile(`(?i)(https?://)(hooks\.slack\.com|(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks|[a-z0-9.-]*(?:webhook\.office\.com|logic\.azure\.com)|events\.pagerduty\.com|(?:hooks|webhooks?)\.[a-z0-9.-]+|[^/\s'"<>?#]+/webhooks?)([/?#][^\s'"<>]*)`)
-	bearerTokenRe    = regexp.MustCompile(`(?i)(bearer\s+)([A-Za-z0-9._~+/=-]{6,})`)
-	basicAuthRe      = regexp.MustCompile(`(?i)(basic\s+)([A-Za-z0-9+/=]{4,})`)
-	nagiosBangArgsRe = regexp.MustCompile(`^([A-Za-z0-9_.:/-]+)(![^\r\n]+)$`)
-	secretPassKeyRe  = regexp.MustCompile(`(?i)(?:^|[^a-z])pass(?:[^a-z]|$)|pass(?:wd|word|phrase)|[a-z0-9]Pass(?:$|[A-Z_])`)
-	secretAuthKeyRe  = regexp.MustCompile(`(?i)auth`)
-
 	redactedStreamEnvelope = []byte(`{"type":"redacted","source":"unknown","data":{"redacted":true}}`)
 )
 
@@ -32,67 +21,15 @@ func isViewerRole(role string) bool {
 }
 
 func isSecretKey(k string) bool {
-	lk := strings.ToLower(strings.TrimSpace(k))
-	if lk == "" {
-		return false
-	}
-	for _, marker := range []string{
-		"community", "password", "passwd", "pwd", "secret", "token",
-		"webhook", "access_key", "accesskey", "private_key", "privatekey",
-		"api_key", "apikey", "passphrase", "credential", "authorization",
-	} {
-		if strings.Contains(lk, marker) {
-			return true
-		}
-	}
-	if secretPassKeyRe.MatchString(strings.TrimSpace(k)) {
-		return true
-	}
-	if secretAuthKeyRe.MatchString(lk) && lk != "author" && lk != "authority" {
-		return true
-	}
-	return false
+	return redact.IsSecretKey(k)
 }
 
 func redactSecretString(s string) string {
-	if s == "" {
-		return s
-	}
-	if m := nagiosBangArgsRe.FindStringSubmatch(s); len(m) == 3 {
-		parts := strings.Split(m[2], "!")
-		var b strings.Builder
-		b.WriteString(m[1])
-		for _, part := range parts[1:] {
-			b.WriteByte('!')
-			if part != "" {
-				b.WriteString("[REDACTED]")
-			}
-		}
-		return b.String()
-	}
-	out := secretURLCreds.ReplaceAllString(s, "${1}[REDACTED]${3}")
-	out = webhookURLRe.ReplaceAllString(out, "${1}${2}/[REDACTED]")
-	out = snmpSecretFlagRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")
-	out = secretFlagRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")
-	out = secretKVRe.ReplaceAllString(out, "${1}${2}[REDACTED]")
-	out = bearerTokenRe.ReplaceAllString(out, "${1}[REDACTED]")
-	out = basicAuthRe.ReplaceAllString(out, "${1}[REDACTED]")
-	return out
+	return redact.SecretString(s)
 }
 
 func redactCustomVars(vars map[string]string) map[string]string {
-	if len(vars) == 0 {
-		return vars
-	}
-	cp := make(map[string]string, len(vars))
-	for k, v := range vars {
-		if isSecretKey(k) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(k)), "$USER") {
-			cp[k] = "[REDACTED]"
-		} else {
-			cp[k] = redactSecretString(v)
-		}
-	}
-	return cp
+	return redact.CustomVars(vars)
 }
 
 type statusSecretFields struct {

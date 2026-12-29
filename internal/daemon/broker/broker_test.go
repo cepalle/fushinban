@@ -3,6 +3,8 @@
 package broker
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"io"
@@ -11,12 +13,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
 
@@ -843,4 +848,232 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 		t.Fatalf("expected hostless CmdDeleteComment broadcast to 2 schedulers, got %d", len(gotCmds))
 	}
 	mu.Unlock()
+}
+
+type fakeDictStore struct {
+	store.Store
+	dicts []outputcodec.Dictionary
+}
+
+func (f *fakeDictStore) SaveOutputDictionary(_ context.Context, d outputcodec.Dictionary) error {
+	f.dicts = append(f.dicts, d)
+	return nil
+}
+
+func (f *fakeDictStore) GetOutputDictionary(_ context.Context, id int32) (*outputcodec.Dictionary, error) {
+	for i := range f.dicts {
+		if f.dicts[i].ID == id {
+			cp := f.dicts[i]
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+func (f *fakeDictStore) ListOutputDictionaries(_ context.Context) ([]outputcodec.Dictionary, error) {
+	out := make([]outputcodec.Dictionary, len(f.dicts))
+	copy(out, f.dicts)
+	return out, nil
+}
+
+func (f *fakeDictStore) TouchOutputDictionary(_ context.Context, _ int32) error { return nil }
+
+func (f *fakeDictStore) DeleteOutputDictionary(_ context.Context, id int32) error {
+	for i := range f.dicts {
+		if f.dicts[i].ID == id {
+			f.dicts = append(f.dicts[:i], f.dicts[i+1:]...)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
+type plainStoreWrapper struct {
+	store.Store
+}
+
+func TestBroker_RetentionGzipAndOutputDictsRPC(t *testing.T) {
+	const tok = "dict-rpc-tok"
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	longOut := strings.Repeat("line=ok detail=steady_state latency=1.2ms\n", 300)
+
+	mem := memory.New()
+	_ = mem.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "web-01", State: domain.HostUp, StateType: domain.StateHard,
+		Output: "UP", LongOutput: longOut, UpdatedAt: now,
+	})
+
+	// 1. Store without OutputDictionaryStore returns empty non-nil slice.
+	brkPlain := mustNew(t, Options{
+		Name:   "broker-plain",
+		Token:  tok,
+		Store:  plainStoreWrapper{Store: mem},
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	plainSrv := httptest.NewServer(brkPlain.Handler())
+	defer plainSrv.Close()
+
+	schedCli := newRoleClient(tok, domain.RoleScheduler)
+	respPlain, err := schedCli.FetchOutputDictionaries(ctx, plainSrv.URL)
+	if err != nil {
+		t.Fatalf("FetchOutputDictionaries plain: %v", err)
+	}
+	if respPlain.Dictionaries == nil || len(respPlain.Dictionaries) != 0 {
+		t.Fatalf("expected non-nil empty dictionary slice, got %#v", respPlain.Dictionaries)
+	}
+
+	// 2. Store implementing OutputDictionaryStore serves dicts with role auth + gzip on /rpc/retention.
+	dictBytes := bytes.Repeat([]byte("shared-template-bytes-0123456789\n"), 200)
+	ds := &fakeDictStore{
+		Store: mem,
+		dicts: []outputcodec.Dictionary{{
+			ID:            42000,
+			FamilyKey:     "cmd:check_app",
+			Kind:          outputcodec.DictKindRaw,
+			ContentSHA256: outputcodec.SHA256Hex(string(dictBytes)),
+			Bytes:         dictBytes,
+			SampleCount:   24,
+			CreatedAt:     now,
+			LastUsedAt:    now,
+		}},
+	}
+	brk := mustNew(t, Options{
+		Name:   "broker-dict",
+		Token:  tok,
+		Store:  ds,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	srv := httptest.NewServer(brk.Handler())
+	defer srv.Close()
+
+	// Poller role must be forbidden (403).
+	pollerCli := newRoleClient(tok, domain.RolePoller)
+	if _, err := pollerCli.FetchOutputDictionaries(ctx, srv.URL); rpc.HTTPStatusCode(err) != http.StatusForbidden {
+		t.Fatalf("expected 403 for poller on /rpc/output-dicts, got %v", err)
+	}
+
+	// Scheduler and Broker roles are allowed.
+	for _, role := range []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker} {
+		cli := newRoleClient(tok, role)
+		out, err := cli.FetchOutputDictionaries(ctx, srv.URL)
+		if err != nil {
+			t.Fatalf("FetchOutputDictionaries as %s: %v", role, err)
+		}
+		if len(out.Dictionaries) != 1 || out.Dictionaries[0].ID != 42000 || out.Dictionaries[0].FamilyKey != "cmd:check_app" {
+			t.Fatalf("unexpected dicts for %s: %+v", role, out.Dictionaries)
+		}
+	}
+
+	// /rpc/retention negotiates gzip when Accept-Encoding: gzip is advertised.
+	bodyBytes, _ := json.Marshal(rpc.RetentionRequest{SchedulerName: "sched-1", HostNames: []string{"web-01"}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/rpc/retention", bytes.NewReader(bodyBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(rpc.TokenHeader, tok)
+	req.Header.Set(rpc.RoleHeader, string(domain.RoleScheduler))
+	req.Header.Set("Accept-Encoding", "gzip")
+	httpResp, err := (&http.Transport{}).RoundTrip(req)
+	if err != nil {
+		t.Fatalf("raw retention request: %v", err)
+	}
+	defer httpResp.Body.Close()
+	if httpResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /rpc/retention, got %d", httpResp.StatusCode)
+	}
+	if !strings.EqualFold(httpResp.Header.Get("Content-Encoding"), "gzip") {
+		t.Fatalf("expected Content-Encoding: gzip on large /rpc/retention response, got %q", httpResp.Header.Get("Content-Encoding"))
+	}
+	gz, err := gzip.NewReader(httpResp.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer gz.Close()
+	var snap domain.RetentionSnapshot
+	if err := json.NewDecoder(gz).Decode(&snap); err != nil {
+		t.Fatalf("decode gzipped retention: %v", err)
+	}
+	if len(snap.Hosts) != 1 || snap.Hosts[0].LongOutput != longOut {
+		t.Fatalf("gzipped retention host LongOutput mismatch (len=%d want=%d)", len(snap.Hosts[0].LongOutput), len(longOut))
+	}
+
+	// 3. active_only, realm isolation, dict_id lookup, and ETag/304 behavior.
+	ds.dicts = append(ds.dicts,
+		outputcodec.Dictionary{
+			ID:            42001,
+			FamilyKey:     "cmd:check_app",
+			Kind:          outputcodec.DictKindRaw,
+			ContentSHA256: outputcodec.SHA256Hex("newer-" + string(dictBytes)),
+			Bytes:         dictBytes,
+			SampleCount:   30,
+			CreatedAt:     now.Add(time.Minute),
+			LastUsedAt:    now.Add(time.Minute),
+		},
+		outputcodec.Dictionary{
+			ID:            43000,
+			FamilyKey:     "r:eu:cmd:check_app",
+			Kind:          outputcodec.DictKindRaw,
+			ContentSHA256: outputcodec.SHA256Hex("eu-" + string(dictBytes)),
+			Bytes:         dictBytes,
+			SampleCount:   12,
+			CreatedAt:     now,
+			LastUsedAt:    now,
+		},
+	)
+	activeResp, etag1, notMod1, err := schedCli.FetchOutputDictionariesWithOptions(ctx, srv.URL, "All", true, "")
+	if err != nil || notMod1 || etag1 == "" {
+		t.Fatalf("active_only fetch failed: err=%v notMod=%v etag=%q", err, notMod1, etag1)
+	}
+	if len(activeResp.Dictionaries) != 2 {
+		t.Fatalf("expected 2 active dicts (global + eu), got %+v", activeResp.Dictionaries)
+	}
+	var sawNewest bool
+	for _, d := range activeResp.Dictionaries {
+		if d.ID == 42001 {
+			sawNewest = true
+		}
+		if d.ID == 42000 {
+			t.Fatalf("stale dict 42000 must be omitted when active_only=true")
+		}
+	}
+	if !sawNewest {
+		t.Fatalf("expected newest dict 42001 in active_only response: %+v", activeResp.Dictionaries)
+	}
+	_, _, notMod2, err := schedCli.FetchOutputDictionariesWithOptions(ctx, srv.URL, "All", true, etag1)
+	if err != nil || !notMod2 {
+		t.Fatalf("expected HTTP 304 for matching ETag, got notMod=%v err=%v", notMod2, err)
+	}
+	// Changing dict ID with identical family/sha/kind MUST change ETag.
+	ds.dicts[1].ID = 42002
+	_, etag2, notMod3, err := schedCli.FetchOutputDictionariesWithOptions(ctx, srv.URL, "All", true, etag1)
+	if err != nil || notMod3 || etag2 == "" || etag2 == etag1 {
+		t.Fatalf("expected ETag change when dict.ID changes: etag1=%q etag2=%q notMod=%v err=%v", etag1, etag2, notMod3, err)
+	}
+	euResp, _, _, err := schedCli.FetchOutputDictionariesWithOptions(ctx, srv.URL, "EU", false, "")
+	if err != nil || len(euResp.Dictionaries) != 1 || euResp.Dictionaries[0].ID != 43000 {
+		t.Fatalf("realm EU isolation failed: resp=%+v err=%v", euResp.Dictionaries, err)
+	}
+	byID, err := schedCli.FetchOutputDictionaryByID(ctx, srv.URL, "EU", 43000)
+	if err != nil || byID.ID != 43000 {
+		t.Fatalf("FetchOutputDictionaryByID(EU, 43000): got %+v err=%v", byID, err)
+	}
+	if _, err := schedCli.FetchOutputDictionaryByID(ctx, srv.URL, "EU", 42000); err == nil {
+		t.Fatal("expected cross-realm dict_id lookup to fail")
+	}
+	if _, err := schedCli.FetchOutputDictionaryByID(ctx, srv.URL, "", 99999); err == nil {
+		t.Fatal("expected missing dict_id lookup to fail")
+	}
+	badReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/rpc/output-dicts?dict_id=abc", nil)
+	badReq.Header.Set(rpc.TokenHeader, tok)
+	badReq.Header.Set(rpc.RoleHeader, string(domain.RoleScheduler))
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid dict_id, got %d", badResp.StatusCode)
+	}
 }

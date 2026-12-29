@@ -50,14 +50,16 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
 	filter := store.HostFilter{
-		State:     q.Get("state"),
-		Realm:     q.Get("realm"),
-		HostGroup: q.Get("hostgroup"),
-		Problem:   q.Get("problem") == "true" || q.Get("problem") == "1",
-		Unhandled: q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
-		Query:     q.Get("q"),
-		Sort:      q.Get("sort"),
+		State:          q.Get("state"),
+		Realm:          q.Get("realm"),
+		HostGroup:      q.Get("hostgroup"),
+		Problem:        q.Get("problem") == "true" || q.Get("problem") == "1",
+		Unhandled:      q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
+		Query:          q.Get("q"),
+		Sort:           q.Get("sort"),
+		OmitLongOutput: !includeLong,
 	}
 	role := currentRole(r)
 	rawCursor := strings.TrimSpace(q.Get("cursor"))
@@ -147,10 +149,12 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		history   []domain.StateHistoryEntry
 		metrics   []string
 	)
+	q := r.URL.Query()
+	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
 	g, gCtx := errgroup.WithContext(r.Context())
 	g.Go(func() error {
 		var qErr error
-		services, qErr = s.stateStore.ListServices(gCtx, store.ServiceFilter{HostName: name})
+		services, qErr = s.stateStore.ListServices(gCtx, store.ServiceFilter{HostName: name, OmitLongOutput: !includeLong})
 		return qErr
 	})
 	g.Go(func() error {
@@ -208,16 +212,18 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
 	filter := store.ServiceFilter{
-		State:        q.Get("state"),
-		HostName:     q.Get("host"),
-		Realm:        q.Get("realm"),
-		ServiceGroup: q.Get("servicegroup"),
-		BPOnly:       q.Get("bp_only") == "true" || q.Get("bp_only") == "1",
-		Problem:      q.Get("problem") == "true" || q.Get("problem") == "1",
-		Unhandled:    q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
-		Query:        q.Get("q"),
-		Sort:         q.Get("sort"),
+		State:          q.Get("state"),
+		HostName:       q.Get("host"),
+		Realm:          q.Get("realm"),
+		ServiceGroup:   q.Get("servicegroup"),
+		BPOnly:         q.Get("bp_only") == "true" || q.Get("bp_only") == "1",
+		Problem:        q.Get("problem") == "true" || q.Get("problem") == "1",
+		Unhandled:      q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
+		Query:          q.Get("q"),
+		Sort:           q.Get("sort"),
+		OmitLongOutput: !includeLong,
 	}
 	role := currentRole(r)
 	rawCursor := strings.TrimSpace(q.Get("cursor"))

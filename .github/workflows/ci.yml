@@ -71,7 +71,8 @@ jobs:
             ./internal/livestatus \
             ./internal/nsca \
             ./internal/plugins \
-            ./internal/perfdata; do
+            ./internal/perfdata \
+            ./internal/outputcodec; do
             targets="$(go test -list '^Fuzz' "${pkg}" | grep '^Fuzz' || true)"
             if [[ -z "${targets}" ]]; then
               echo "ERROR: no Fuzz* targets found in ${pkg}" >&2
@@ -85,7 +86,7 @@ jobs:
           done
           echo "Completed ${ran} fuzz smoke target(s) cleanly."
       - name: Go benchmark sanity check
-        run: go test -run='^$' -bench=. -benchtime=100ms ./internal/api ./internal/config ./internal/graph ./internal/macro ./internal/perfdata ./internal/trigger
+        run: go test -run='^$' -bench=. -benchtime=100ms ./internal/api ./internal/config ./internal/graph ./internal/macro ./internal/perfdata ./internal/trigger ./internal/outputcodec
 
   backend-windows:
     runs-on: windows-latest

@@ -1093,3 +1093,32 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 	}))
 	writeJSON(w, http.StatusOK, stats)
 }
+
+func (s *Server) handleDeleteOutputDictionary(w http.ResponseWriter, r *http.Request) {
+	if s.dictStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "output dictionary store is not initialized")
+		return
+	}
+	rawID := strings.TrimSpace(r.PathValue("id"))
+	parsed, err := strconv.ParseInt(rawID, 10, 32)
+	if err != nil || parsed <= 0 {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "dictionary id must be a positive 32-bit integer")
+		return
+	}
+	dictID := int32(parsed)
+	if err := s.dictStore.DeleteOutputDictionary(r.Context(), dictID); err != nil {
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			writeProblemReq(w, r, http.StatusNotFound, "not_found", "output dictionary not found")
+		case errors.Is(err, store.ErrConflict):
+			writeProblemReq(w, r, http.StatusConflict, "conflict", err.Error())
+		case errors.Is(err, store.ErrValidation):
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", err.Error())
+		default:
+			s.writeInternalError(w, r, "delete output dictionary failed", err)
+		}
+		return
+	}
+	s.audit(r.Context(), currentActor(r), "DELETE_OUTPUT_DICTIONARY", fmt.Sprintf("output_dictionary:%d", dictID), nil)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "dict_id": dictID})
+}

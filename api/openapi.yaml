@@ -582,6 +582,12 @@ paths:
           in: query
           schema:
             type: string
+        - name: include_long_output
+          in: query
+          description: Include full long_output field in list responses (omitted by default on list endpoints; always returned on detail endpoints or when include_long_output=true)
+          schema:
+            type: boolean
+            default: false
         - $ref: "#/components/parameters/LimitParam"
         - $ref: "#/components/parameters/CursorParam"
         - $ref: "#/components/parameters/OffsetParam"
@@ -621,6 +627,12 @@ paths:
           required: true
           schema:
             type: string
+        - name: include_long_output
+          in: query
+          description: Include full long_output on nested services (host.long_output is always returned)
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Host status and related operational records
@@ -685,6 +697,12 @@ paths:
           in: query
           schema:
             type: string
+        - name: include_long_output
+          in: query
+          description: Include full long_output field in list responses (omitted by default on list endpoints; always returned on detail endpoints or when include_long_output=true)
+          schema:
+            type: boolean
+            default: false
         - $ref: "#/components/parameters/LimitParam"
         - $ref: "#/components/parameters/CursorParam"
         - $ref: "#/components/parameters/OffsetParam"
@@ -1548,6 +1566,12 @@ paths:
           required: true
           schema:
             type: string
+        - name: include_long_output
+          in: query
+          description: Include full long_output on nested services (host.long_output is always returned)
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Pack installed and Arbiter reloaded
@@ -1565,6 +1589,35 @@ paths:
           $ref: "#/components/responses/ValidationError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/admin/output-dictionaries/{id}:
+    delete:
+      tags:
+        - Admin
+      summary: Delete an unreferenced output mutualization dictionary
+      operationId: deleteOutputDictionary
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+            format: int32
+      responses:
+        "200":
+          description: Dictionary deleted
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
 
   /api/v1/admin/maintenance/stats:
     get:
@@ -3339,6 +3392,10 @@ components:
           format: date-time
         data:
           description: Event-specific JSON payload
+        long_output_sha256:
+          type: string
+        long_output_changed:
+          type: boolean
 
     StreamTicketResponse:
       type: object
@@ -3558,6 +3615,27 @@ components:
           format: int64
         missed_heartbeats:
           type: integer
+        output_dict_count:
+          type: integer
+          format: int64
+        output_encode_standalone_total:
+          type: integer
+          format: int64
+        output_encode_dict_total:
+          type: integer
+          format: int64
+        output_dict_train_total:
+          type: integer
+          format: int64
+        output_bytes_in_total:
+          type: integer
+          format: int64
+        output_bytes_out_total:
+          type: integer
+          format: int64
+        output_dict_train_failures:
+          type: integer
+          format: int64
 
     DaemonInfo:
       type: object
@@ -4030,6 +4108,7 @@ components:
         - history_rows
         - notification_rows
         - audit_rows
+        - output_dictionary_rows
         - pruned_last_run
         - rolled_up_last_run
       properties:
@@ -4046,6 +4125,9 @@ components:
           type: integer
           format: int64
         audit_rows:
+          type: integer
+          format: int64
+        output_dictionary_rows:
           type: integer
           format: int64
         pruned_last_run:

@@ -58,6 +58,20 @@ var daemonMetrics = []daemonMetric{
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.HostCount) }},
 	{"shinken_services", "gauge", "Services known by this daemon.", []domain.DaemonRole{domain.RoleArbiter, domain.RoleScheduler},
 		func(i domain.DaemonInfo) float64 { return float64(i.Stats.ServiceCount) }},
+	{"shinken_output_dict_count", "gauge", "Number of cached output mutualization dictionaries.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputDictCount) }},
+	{"shinken_output_encode_dict_total", "counter", "Long outputs compressed using a shared family dictionary.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputEncodeDictTotal) }},
+	{"shinken_output_encode_standalone_total", "counter", "Long outputs compressed using standalone Zstd.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputEncodeStandaloneTotal) }},
+	{"shinken_output_bytes_in_total", "counter", "Uncompressed long output bytes fed to the codec.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputBytesInTotal) }},
+	{"shinken_output_bytes_out_total", "counter", "Compressed long output bytes emitted by the codec.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputBytesOutTotal) }},
+	{"shinken_output_dict_train_total", "counter", "Successful output dictionary trainings.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputDictTrainTotal) }},
+	{"shinken_output_dict_train_failures_total", "counter", "Failed output dictionary trainings.", []domain.DaemonRole{domain.RoleScheduler, domain.RoleBroker},
+		func(i domain.DaemonInfo) float64 { return float64(i.Stats.OutputDictTrainFailures) }},
 }
 
 // FormatMetrics writes what a daemon knows about itself in the Prometheus text format.

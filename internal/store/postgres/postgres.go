@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -29,6 +30,9 @@ type OpenOptions struct {
 	MinConns                 int32
 	StatementTimeout         time.Duration
 	IdleInTransactionTimeout time.Duration
+	// DisableOutputCodec skips initializing the shared Zstd codec, loading dicts, and
+	// running trainer/touch loops (used by Arbiter and Scheduler, which do not ingest broks).
+	DisableOutputCodec bool
 }
 
 // Store implements store.Store and all coordination, fencing, keyset pagination,
@@ -44,6 +48,13 @@ type Store struct {
 
 	droppedPublish  atomic.Int64
 	droppedDispatch atomic.Int64
+
+	outputCodec *outputcodec.Codec
+	trainCh     chan outputTrainJob
+	trainCancel context.CancelFunc
+	trainWG     sync.WaitGroup
+	dictSyncMu  sync.Mutex
+	dictSyncAt  time.Time
 }
 
 var (
@@ -58,6 +69,9 @@ var (
 	_ store.AuthSecurityStore       = (*Store)(nil)
 	_ store.NotificationOutboxStore = (*Store)(nil)
 	_ store.FencingEpochStore       = (*Store)(nil)
+	_ store.OutputDictionaryStore   = (*Store)(nil)
+	_ store.OutputCodecProvider     = (*Store)(nil)
+	_ store.CompactRetentionStore   = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL with tuned pool defaults, verifies connectivity,
@@ -126,20 +140,66 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
 	st := &Store{pool: pool, listenCfg: listenCfg}
+	if !opts.DisableOutputCodec {
+		codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+		if err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("init output codec: %w", err)
+		}
+		st.outputCodec = codec
+		codec.SetLoader(st.GetOutputDictionary)
+	}
 	if opts.AutoMigrate {
 		if err := Migrate(ctx, pool); err != nil {
+			if st.outputCodec != nil {
+				st.outputCodec.Close()
+			}
 			pool.Close()
 			return nil, err
 		}
 		if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), 7); err != nil {
+			if st.outputCodec != nil {
+				st.outputCodec.Close()
+			}
 			pool.Close()
 			return nil, fmt.Errorf("ensure startup perfdata partitions: %w", err)
+		}
+		if st.outputCodec != nil {
+			dicts, err := st.ListOutputDictionaries(ctx)
+			if err != nil {
+				st.outputCodec.Close()
+				pool.Close()
+				return nil, fmt.Errorf("load output dictionaries: %w", err)
+			}
+			st.outputCodec.LoadDictionaries(dicts)
+			if len(dicts) > 0 {
+				st.dictSyncAt = dicts[len(dicts)-1].CreatedAt
+			}
 		}
 	} else {
 		// Best-effort partition pre-creation on non-migrating replicas (advisory-locked).
 		if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), 7); err != nil {
 			slog.Warn("best-effort startup perfdata partition creation failed", "error", err)
 		}
+		if st.outputCodec != nil {
+			dicts, err := st.ListOutputDictionaries(ctx)
+			if err != nil {
+				slog.Warn("best-effort startup output dictionary load failed", "error", err)
+			} else {
+				st.outputCodec.LoadDictionaries(dicts)
+				if len(dicts) > 0 {
+					st.dictSyncAt = dicts[len(dicts)-1].CreatedAt
+				}
+			}
+		}
+	}
+	if st.outputCodec != nil {
+		trainCtx, trainCancel := context.WithCancel(context.Background())
+		st.trainCh = make(chan outputTrainJob, outputTrainQueueCap)
+		st.trainCancel = trainCancel
+		st.trainWG.Add(2)
+		go st.runOutputDictTrainer(trainCtx)
+		go st.runOutputDictMaintenance(trainCtx)
 	}
 	return st, nil
 }
@@ -171,7 +231,18 @@ func dsnHasParam(dsn, key string) bool {
 // Pool exposes the underlying pgxpool.Pool for advanced CLI/migration tooling.
 func (s *Store) Pool() *pgxpool.Pool            { return s.pool }
 func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
-func (s *Store) Close()                         { s.pool.Close() }
+func (s *Store) Close() {
+	if s.trainCancel != nil {
+		s.trainCancel()
+	}
+	s.trainWG.Wait()
+	if s.outputCodec != nil {
+		s.outputCodec.Close()
+	}
+	if s.pool != nil {
+		s.pool.Close()
+	}
+}
 
 func unmarshalJSONB(raw []byte, dst any) error {
 	if len(raw) == 0 {

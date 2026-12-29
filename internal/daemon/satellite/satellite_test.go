@@ -6,12 +6,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
 func TestUpdateMaxEpoch(t *testing.T) {
@@ -180,4 +184,115 @@ func TestRunWorkerPool_DrainsQueuedAndCancelsOnTimeout(t *testing.T) {
 			t.Fatal("expected closeFlusher called")
 		}
 	})
+}
+
+func TestResultHub_BatchMaxBytesSplitsAndDeliversAll(t *testing.T) {
+	const (
+		totalItems  = 64
+		itemPayload = 100 << 10 // 100 KiB
+		maxBytes    = 2 << 20   // 2 MiB
+	)
+	var (
+		mu         sync.Mutex
+		batchSizes []int
+		batchBytes []int
+		got        = make(map[string]int, totalItems)
+	)
+	hub := NewResultHub(ResultHubConfig[string]{
+		RunCtx:         context.Background(),
+		FlushCtx:       context.Background(),
+		QueueCap:       128,
+		MinQueueCap:    128,
+		BatchMaxSize:   64,
+		BatchMaxBytes:  maxBytes,
+		BatchFlushTime: 500 * time.Millisecond,
+		ItemSize:       func(s string) int { return len(s) },
+		Submit: func(_ context.Context, _ string, batch []string) error {
+			sum := 0
+			mu.Lock()
+			for _, s := range batch {
+				sum += len(s)
+				id, _, _ := strings.Cut(s, ":")
+				got[id] = len(s)
+			}
+			batchSizes = append(batchSizes, len(batch))
+			batchBytes = append(batchBytes, sum)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	for i := range totalItems {
+		prefix := fmt.Sprintf("item-%02d:", i)
+		item := prefix + strings.Repeat("A", itemPayload-len(prefix))
+		if !hub.Enqueue("http://sched-1", item) {
+			t.Fatalf("failed to enqueue item %d", i)
+		}
+	}
+	hub.CloseAndWait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != totalItems {
+		t.Fatalf("expected %d delivered items, got %d", totalItems, len(got))
+	}
+	if len(batchSizes) < 4 {
+		t.Fatalf("expected 64 x 100 KiB to split into at least 4 batches under 2 MiB, got %v", batchSizes)
+	}
+	for i, b := range batchBytes {
+		if b > maxBytes {
+			t.Fatalf("batch %d exceeded maxBytes: %d > %d (size=%d)", i, b, maxBytes, batchSizes[i])
+		}
+	}
+}
+
+func TestResultHub413BisectsBatch(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		delivered []string
+		attempts  int
+	)
+	hub := NewResultHub(ResultHubConfig[string]{
+		RunCtx:         context.Background(),
+		FlushCtx:       context.Background(),
+		QueueCap:       32,
+		MinQueueCap:    32,
+		BatchMaxSize:   8,
+		BatchFlushTime: 50 * time.Millisecond,
+		Submit: func(_ context.Context, _ string, batch []string) error {
+			mu.Lock()
+			attempts++
+			mu.Unlock()
+			total := 0
+			for _, item := range batch {
+				total += len(item)
+			}
+			// Simulate HTTP 413 whenever encoded batch exceeds 100 bytes.
+			if total > 100 {
+				return &rpc.HTTPError{StatusCode: http.StatusRequestEntityTooLarge, Method: http.MethodPost, URL: "http://sched-1/rpc/checks/results", Body: "too large"}
+			}
+			mu.Lock()
+			delivered = append(delivered, batch...)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	// 4 normal items (40 B each -> bisected into single items <= 100 B) + 1 oversized single item (150 B -> dropped cleanly).
+	hub.SubmitBatchWithRetry("http://sched-1", []string{
+		"a:" + strings.Repeat("1", 38),
+		"b:" + strings.Repeat("2", 38),
+		"huge:" + strings.Repeat("X", 145),
+		"c:" + strings.Repeat("3", 38),
+		"d:" + strings.Repeat("4", 38),
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(delivered) != 4 {
+		t.Fatalf("expected 4 normal items delivered after 413 bisection, got %d (%v)", len(delivered), delivered)
+	}
+	if attempts < 5 {
+		t.Fatalf("expected bisected retry attempts >= 5, got %d", attempts)
+	}
 }

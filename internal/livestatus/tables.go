@@ -564,6 +564,50 @@ func pushdownServiceFilter(filters []filterNode) (f store.ServiceFilter, exact b
 	return f, exact
 }
 
+func queryNeedsLongOutput(q parsedQuery) bool {
+	isLong := func(col string) bool {
+		lc := strings.ToLower(strings.TrimSpace(col))
+		return lc == "long_output" || lc == "long_plugin_output"
+	}
+	for _, c := range q.columns {
+		if isLong(c) {
+			return true
+		}
+	}
+	for _, sp := range q.sorts {
+		if isLong(sp.column) {
+			return true
+		}
+	}
+	var checkNode func(n filterNode) bool
+	checkNode = func(n filterNode) bool {
+		switch v := n.(type) {
+		case leafFilter:
+			return isLong(v.field)
+		case compoundFilter:
+			for _, child := range v.nodes {
+				if checkNode(child) {
+					return true
+				}
+			}
+		case notFilter:
+			return checkNode(v.node)
+		}
+		return false
+	}
+	for _, f := range q.filters {
+		if checkNode(f) {
+			return true
+		}
+	}
+	for _, st := range q.stats {
+		if checkNode(st) {
+			return true
+		}
+	}
+	return false
+}
+
 func hostgroupNeedsServices(q parsedQuery) bool {
 	if len(q.columns) == 0 && len(q.filters) == 0 && len(q.stats) == 0 {
 		// Default hostgroup columns don't include service counts!

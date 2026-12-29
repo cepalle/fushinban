@@ -21,6 +21,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
 
 func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -65,7 +66,10 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 
 	var arbStore store.Store
 	if strings.TrimSpace(dbCfg.DatabaseURL) != "" {
-		pgStore, err := openPostgresWithRetry(ctx, dbCfg.DatabaseURL, dbCfg.AutoMigrate, logger)
+		pgStore, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, postgres.OpenOptions{
+			AutoMigrate:        dbCfg.AutoMigrate,
+			DisableOutputCodec: true,
+		}, logger)
 		if err != nil {
 			return err
 		}
@@ -109,6 +113,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "scheduler-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7768), "advertised port")
 	heartbeatLeaseTTL := fs.Duration("heartbeat-lease-ttl", envDuration("SHINKEN_HEARTBEAT_LEASE_TTL", 0), "arbiter heartbeat lease TTL before passive step-down (0=daemon default)")
+	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
 	dbCfg := addDBFlags(fs, false)
 	rpcSec := addRPCSecurityFlags(fs)
 
@@ -136,25 +141,29 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	pgStore, err := openPostgresWithRetry(ctx, dbCfg.DatabaseURL, dbCfg.AutoMigrate, logger)
+	pgStore, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, postgres.OpenOptions{
+		AutoMigrate:        dbCfg.AutoMigrate,
+		DisableOutputCodec: true,
+	}, logger)
 	if err != nil {
 		return err
 	}
 	defer pgStore.Close()
 
 	sched, err := scheduler.New(scheduler.Options{
-		Name:                 *name,
-		Realm:                *realm,
-		Address:              *advAddr,
-		Port:                 *advPort,
-		Token:                rpcSec.Token,
-		TLS:                  *rpcSec.TLS,
-		AuthOptions:          authOpts,
-		Version:              version,
-		HeartbeatLeaseTTL:    *heartbeatLeaseTTL,
-		Outbox:               pgStore,
-		SuppressImpactAlerts: true,
-		Logger:               logger,
+		Name:                       *name,
+		Realm:                      *realm,
+		Address:                    *advAddr,
+		Port:                       *advPort,
+		Token:                      rpcSec.Token,
+		TLS:                        *rpcSec.TLS,
+		AuthOptions:                authOpts,
+		Version:                    version,
+		HeartbeatLeaseTTL:          *heartbeatLeaseTTL,
+		Outbox:                     pgStore,
+		SuppressImpactAlerts:       true,
+		DisableOutputMutualization: !*outputMut,
+		Logger:                     logger,
 	})
 	if err != nil {
 		return err
@@ -369,6 +378,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
 	modulesRaw := fs.String("modules", envStr("SHINKEN_BROKER_MODULES", ""), "comma-separated BrokerModule names to enable")
 	ingestLeaseTTL := fs.Duration("ingest-lease-ttl", envDuration("SHINKEN_INGEST_LEASE_TTL", 0), "distributed broker ingestion lease TTL (0=daemon default)")
+	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization codec on PostgreSQL")
 	dbCfg := addDBFlags(fs, true)
 	rpcSec := addRPCTokenAndTLSFlags(fs)
 	apiCfg := addAPIFlags(fs)
@@ -419,7 +429,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithOptions(ctx, *dbCfg, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, !*outputMut, logger)
 	if err != nil {
 		return err
 	}
