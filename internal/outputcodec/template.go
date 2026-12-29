@@ -636,7 +636,8 @@ func matchIPv4(s string, i int) int {
 // matchIPv6 matches standard and :: compressed IPv6 addresses containing at least two colons.
 func matchIPv6(s string, i int) int {
 	pos := i
-	if pos >= len(s) || (!isHex(s[pos]) && !(s[pos] == ':' && pos+1 < len(s) && s[pos+1] == ':')) {
+	leadingDoubleColon := pos+1 < len(s) && s[pos] == ':' && s[pos+1] == ':'
+	if pos >= len(s) || (!isHex(s[pos]) && !leadingDoubleColon) {
 		return i
 	}
 	colons := 0

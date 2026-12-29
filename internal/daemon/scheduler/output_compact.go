@@ -1270,7 +1270,9 @@ func (d *Daemon) prefetchRetentionDicts(ctx context.Context, brokerURLs []string
 			dict, err := d.client.FetchOutputDictionaryByID(fetchCtx, u, d.opts.Realm, dictID)
 			cancel()
 			if err == nil {
-				_ = d.outputCodec.RegisterForDecode(dict)
+				if rerr := d.outputCodec.RegisterForDecode(dict); rerr != nil {
+					d.logger.Warn("failed to cache prefetched output dictionary", "dict_id", dictID, "err", rerr)
+				}
 				break
 			}
 		}

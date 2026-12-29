@@ -271,7 +271,11 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 		if res.CheckTime.IsZero() {
 			res.CheckTime = now
 		}
-		if stateChanged := d.applyCheckResultLocked(res, &precomp[i], checkMods, now, &pending, &raised, &outcomes); stateChanged {
+		var pre *precomputedResult
+		if i < len(precomp) {
+			pre = &precomp[i]
+		}
+		if stateChanged := d.applyCheckResultLocked(res, pre, checkMods, now, &pending, &raised, &outcomes); stateChanged {
 			anyStateChanged = true
 			executed++
 			d.markDirtyBPsLocked(&dirtyBPs, res.ObjectType, res.HostName, res.ServiceDesc)

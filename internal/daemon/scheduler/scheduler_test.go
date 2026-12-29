@@ -2214,3 +2214,67 @@ func TestLegacyBrokerRollingUpgradeMaterialization(t *testing.T) {
 			sawInitHost, sawInitSvc, sawHostZstdOrUnch, sawSvcZstdOrUnch)
 	}
 }
+
+func TestScheduler_DisableOutputMutualizationSubmitResults(t *testing.T) {
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(base)
+	s, err := New(Options{
+		Name:                       "sched-nomut",
+		Realm:                      "All",
+		Clock:                      clk,
+		SuppressImpactAlerts:       true,
+		DisableOutputMutualization: true,
+	})
+	if err != nil {
+		t.Fatalf("New scheduler: %v", err)
+	}
+
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash: "nomut-v1",
+		Active:     true,
+		Slice: &domain.RealmConfigSlice{
+			Realm: "All",
+			Hosts: []domain.Host{{
+				Name: "nomut-h1", Alias: "nomut-h1", Address: "10.70.0.1",
+				CheckCommand: "chk_nomut", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All",
+			}},
+			Commands: []domain.Command{{Name: "chk_nomut", CommandLine: "builtin://dummy"}},
+		},
+	}); err != nil {
+		t.Fatalf("ApplyConfig: %v", err)
+	}
+
+	cursor := s.FetchBroks(0, 1).LastSeq
+	wantLong := makeRepeatingLongOutput("nomut-h1", 7)
+	// Must not panic when precomputeCheckResults returns nil.
+	s.SubmitResults([]domain.CheckResult{{
+		ObjectType: domain.ObjectHost,
+		HostName:   "nomut-h1",
+		ExitCode:   0,
+		Output:     "OK - inline",
+		LongOutput: wantLong,
+		Passive:    true,
+		CheckTime:  base,
+	}})
+
+	batch := s.FetchBroks(cursor, 20)
+	var sawInline bool
+	for _, b := range batch.Broks {
+		if b.Type != domain.BrokHostStatus {
+			continue
+		}
+		if b.LongOutputMode != "" || len(b.LongOutputBlob) != 0 {
+			t.Fatalf("expected plain inline brok when mutualization is disabled, got mode=%q blob=%d", b.LongOutputMode, len(b.LongOutputBlob))
+		}
+		var hs domain.HostStatus
+		if err := json.Unmarshal(b.Payload, &hs); err != nil {
+			t.Fatal(err)
+		}
+		if hs.Name == "nomut-h1" && hs.LongOutput == wantLong {
+			sawInline = true
+		}
+	}
+	if !sawInline {
+		t.Fatalf("expected inline host LongOutput in brok stream (got %d broks)", len(batch.Broks))
+	}
+}

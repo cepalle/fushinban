@@ -279,10 +279,6 @@ func serveDaemonWithContext(
 
 // --- Store & Outbox Adapter Helpers ---
 
-func openStoreWithOptions(ctx context.Context, cfg dbFlags, logger *slog.Logger) (store.Store, error) {
-	return openStoreWithCodecOption(ctx, cfg, false, logger)
-}
-
 func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, disableOutputCodec bool, logger *slog.Logger) (store.Store, error) {
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		logger.Warn("SHINKEN_DATABASE_URL is empty; running with ephemeral in-memory store")

@@ -357,7 +357,7 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 			if b.LongOutputDictID == 0 && (sha == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0) {
 				plain, err := s.outputCodec.Decode(ctx, 0, b.LongOutputBlob)
 				if err != nil {
-					return d, fmt.Errorf("%w: decode standalone zstd long_output: %v", store.ErrValidation, err)
+					return d, fmt.Errorf("%w: decode standalone zstd long_output: %w", store.ErrValidation, err)
 				}
 				if sha == "" {
 					sha = outputcodec.SHA256Hex(plain)
@@ -405,7 +405,7 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 			if b.LongOutputDictID == 0 && (sha == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0) {
 				plain, err := s.outputCodec.Decode(ctx, 0, b.LongOutputBlob)
 				if err != nil {
-					return d, fmt.Errorf("%w: decode standalone zstd long_output: %v", store.ErrValidation, err)
+					return d, fmt.Errorf("%w: decode standalone zstd long_output: %w", store.ErrValidation, err)
 				}
 				if sha == "" {
 					sha = outputcodec.SHA256Hex(plain)
@@ -510,7 +510,7 @@ func (s *Store) validateSidecar(ctx context.Context, familyKey string, dictID in
 		return fmt.Errorf("%w: negative long_output dict_id %d", store.ErrValidation, dictID)
 	}
 	if err := outputcodec.ValidateZstdFrame(blob, dictID); err != nil {
-		return fmt.Errorf("%w: %v", store.ErrValidation, err)
+		return fmt.Errorf("%w: %w", store.ErrValidation, err)
 	}
 	if dictID > 0 {
 		d, err := s.GetOutputDictionary(ctx, dictID)

@@ -1113,7 +1113,9 @@ func (c *Codec) ReconcileDictionaries(dicts []Dictionary, pinnedIDs map[int32]st
 		}
 		_, isNewest := newestByFamily[d.FamilyKey]
 		activate := isNewest && newestByFamily[d.FamilyKey].ID == d.ID
-		_, _ = c.register(d, activate, activate, false)
+		if _, err := c.register(d, activate, activate, false); err != nil {
+			continue
+		}
 	}
 }
 

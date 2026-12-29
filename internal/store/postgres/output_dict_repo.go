@@ -369,11 +369,14 @@ func (s *Store) refreshNewOutputDicts(ctx context.Context) {
 	}
 	maxCreated := since
 	for _, d := range loaded {
+		if !s.outputCodec.HasDict(d.ID) {
+			if err := s.outputCodec.RegisterDictionary(d); err != nil {
+				slog.Warn("failed to register refreshed output dictionary", "dict_id", d.ID, "family", d.FamilyKey, "err", err)
+				continue
+			}
+		}
 		if d.CreatedAt.After(maxCreated) {
 			maxCreated = d.CreatedAt
-		}
-		if !s.outputCodec.HasDict(d.ID) {
-			_ = s.outputCodec.RegisterDictionary(d)
 		}
 	}
 	s.dictSyncMu.Lock()
@@ -476,7 +479,7 @@ func (s *Store) encodeLongOutputForWrite(ctx context.Context, familyKey, longOut
 				return "", 0, []byte{}, "", false, fmt.Errorf("%w: negative long_output dict_id %d", store.ErrValidation, pre.dictID)
 			}
 			if ferr := outputcodec.ValidateZstdFrame(pre.blob, pre.dictID); ferr != nil {
-				return "", 0, []byte{}, "", false, fmt.Errorf("%w: %v", store.ErrValidation, ferr)
+				return "", 0, []byte{}, "", false, fmt.Errorf("%w: %w", store.ErrValidation, ferr)
 			}
 			if pre.dictID > 0 {
 				var dictFamily string
@@ -494,7 +497,9 @@ func (s *Store) encodeLongOutputForWrite(ctx context.Context, familyKey, longOut
 					}
 					dictFamily = d.FamilyKey
 					if s != nil && s.outputCodec != nil {
-						_ = s.outputCodec.RegisterForDecode(*d)
+						if rerr := s.outputCodec.RegisterForDecode(*d); rerr != nil {
+							slog.Warn("failed to cache output dictionary for decode", "dict_id", pre.dictID, "err", rerr)
+						}
 					}
 				}
 				if dictFamily != familyKey {
@@ -508,7 +513,7 @@ func (s *Store) encodeLongOutputForWrite(ctx context.Context, familyKey, longOut
 				if needDecode {
 					decoded, derr := s.outputCodec.Decode(ctx, 0, pre.blob)
 					if derr != nil {
-						return "", 0, []byte{}, "", false, fmt.Errorf("%w: decode standalone zstd long_output: %v", store.ErrValidation, derr)
+						return "", 0, []byte{}, "", false, fmt.Errorf("%w: decode standalone zstd long_output: %w", store.ErrValidation, derr)
 					}
 					if preSHA == "" {
 						preSHA = outputcodec.SHA256Hex(decoded)
