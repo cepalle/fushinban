@@ -201,10 +201,13 @@ func expectStored(t *testing.T, st *postgres.Store, host string, want domain.Hos
 func expectRegister(t *testing.T, st *postgres.Store, delivered int) {
 	t.Helper()
 	waitUntil(t, "record the alerts", func() (bool, string) {
-		var ok, others int
-		err := st.Pool().QueryRow(t.Context(),
-			`SELECT count(*) FILTER (WHERE status = 'delivered'), count(*) FILTER (WHERE status <> 'delivered') FROM notification_outbox`).Scan(&ok, &others)
-		return err == nil && ok == delivered && others == 0, fmt.Sprintf("%d delivered and %d others, want %d and 0, err=%v", ok, others, delivered, err)
+		var ok int
+		var others []string
+		err := st.Pool().QueryRow(t.Context(), `
+			SELECT count(*) FILTER (WHERE status = 'delivered'),
+			       COALESCE(array_agg((request_json->>'host_name') || ' ' || status) FILTER (WHERE status <> 'delivered'), '{}')
+			FROM notification_outbox`).Scan(&ok, &others)
+		return err == nil && ok == delivered && len(others) == 0, fmt.Sprintf("%d delivered, want %d, and others %v, err=%v", ok, delivered, others, err)
 	})
 }
 
@@ -413,6 +416,8 @@ func TestOutage_ClusterLosesEachPart(t *testing.T) {
 	setHost(t, s1, "h3", 1)
 	expectStored(t, direct, "h3", domain.HostDown)
 	sink.expect(t, "arbiter back", "PROBLEM h1", "PROBLEM h2", "PROBLEM h3")
+	// Killed before it notes that an alert left, a Scheduler leaves it unconfirmed.
+	expectRegister(t, direct, 3)
 
 	s1Run.kill()
 	setHost(t, s2, "h4", 1)
