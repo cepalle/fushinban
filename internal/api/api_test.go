@@ -26,6 +26,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/netguard"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -1991,6 +1992,29 @@ func TestAPI_IncludeLongOutput(t *testing.T) {
 		if _, exists := detail.Services[0]["long_output"]; exists {
 			t.Fatalf("%s host detail: expected nested services[0].long_output omitted, got %v", tc.role, detail.Services[0]["long_output"])
 		}
+
+		// ?include_long_output=true includes nested services[*].long_output (still RBAC-redacted for viewer).
+		recFull := doAPIReq(h, http.MethodGet, "/api/v1/hosts/app-01?include_long_output=true", tc.tok, nil)
+		if recFull.Code != http.StatusOK {
+			t.Fatalf("%s GET /api/v1/hosts/app-01?include_long_output=true failed: %d %s", tc.role, recFull.Code, recFull.Body.String())
+		}
+		if spy.lastServiceOmit() {
+			t.Fatalf("%s GET /api/v1/hosts/app-01?include_long_output=true: expected OmitLongOutput=false", tc.role)
+		}
+		var detailFull struct {
+			Services []map[string]any `json:"services"`
+		}
+		if err := json.Unmarshal(recFull.Body.Bytes(), &detailFull); err != nil {
+			t.Fatalf("decode full host detail: %v", err)
+		}
+		gotNestedLong, _ := detailFull.Services[0]["long_output"].(string)
+		if tc.wantRedact {
+			if !strings.Contains(gotNestedLong, "[REDACTED]") || strings.Contains(gotNestedLong, svcSecret) {
+				t.Fatalf("viewer full host detail: expected redacted nested service long_output, got %q", gotNestedLong)
+			}
+		} else if gotNestedLong != svcLong {
+			t.Fatalf("admin full host detail: expected %q, got %q", svcLong, gotNestedLong)
+		}
 	}
 
 	// 4. GET /api/v1/services/{host}/{service} returns full service.long_output (redacted for viewer, unredacted for admin).
@@ -2019,5 +2043,105 @@ func TestAPI_IncludeLongOutput(t *testing.T) {
 		} else if gotSvcLong != svcLong {
 			t.Fatalf("admin service detail: expected %q, got %q", svcLong, gotSvcLong)
 		}
+	}
+}
+
+func TestDeleteOutputDictionaryRBACAndAudit(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.New()
+	defer mem.Close()
+
+	srv := NewServer(Options{
+		Store:          mem,
+		JWTSecret:      strings.Repeat("d", 32),
+		LoginRateLimit: NewRateLimiter(100, time.Minute),
+		OIDC:           &OIDCConfig{},
+	})
+	adminTok, opTok, viewerTok := seedTestUsers(t, srv, mem)
+	h := srv.Handler()
+
+	// Unused dict.
+	rawUnused := []byte("unused-api-dict-bytes-01234567890123456789")
+	unusedDict := outputcodec.Dictionary{
+		ID:            72001,
+		FamilyKey:     "cmd:check_api_del_unused",
+		Kind:          outputcodec.DictKindRaw,
+		ContentSHA256: outputcodec.SHA256Hex(string(rawUnused)),
+		Bytes:         rawUnused,
+		SampleCount:   4,
+	}
+	if err := mem.SaveOutputDictionary(ctx, unusedDict); err != nil {
+		t.Fatal(err)
+	}
+
+	// Viewer and operator get 403.
+	for _, tc := range []struct{ role, tok string }{{"viewer", viewerTok}, {"operator", opTok}} {
+		rec := doAPIReq(h, http.MethodDelete, "/api/v1/admin/output-dictionaries/72001", tc.tok, nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("%s DELETE output dict expected 403, got %d %s", tc.role, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Admin gets 200 and audit log entry is recorded.
+	rec := doAPIReq(h, http.MethodDelete, "/api/v1/admin/output-dictionaries/72001", adminTok, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin DELETE unused dict expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	audits, err := mem.ListAudit(ctx, store.HistoryFilter{Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawAudit bool
+	for _, a := range audits {
+		if a.Action == "DELETE_OUTPUT_DICTIONARY" && strings.Contains(a.Target, "72001") {
+			sawAudit = true
+			break
+		}
+	}
+	if !sawAudit {
+		t.Fatalf("expected DELETE_OUTPUT_DICTIONARY audit log entry, got %+v", audits)
+	}
+
+	// Deleting missing dict returns 404.
+	if rec := doAPIReq(h, http.MethodDelete, "/api/v1/admin/output-dictionaries/72001", adminTok, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE missing dict expected 404, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Deleting invalid ID returns 400.
+	if rec := doAPIReq(h, http.MethodDelete, "/api/v1/admin/output-dictionaries/notanint", adminTok, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE invalid dict ID expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Deleting in-use dict returns 409.
+	fam := outputcodec.FamilyKey(string(domain.ObjectHost), "check_api_del_used", "")
+	makeOut := func(i int) string {
+		var b strings.Builder
+		for line := range 50 {
+			fmt.Fprintf(&b, "[OK] host=api-%02d line=%d status=steady_state latency=%d.5ms detail=replicating_wal_segment\n", i, line, line+i)
+		}
+		return b.String()
+	}
+	samples := make([][]byte, 20)
+	for i := range samples {
+		samples[i] = []byte(makeOut(i))
+	}
+	usedDict, err := outputcodec.TrainDictionary(fam, samples)
+	if err != nil {
+		t.Fatalf("TrainDictionary: %v", err)
+	}
+	if err := mem.SaveOutputDictionary(ctx, usedDict); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.OutputCodec().RegisterDictionary(usedDict); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "api-used-host", Realm: "All", State: domain.HostUp, Output: "OK",
+		LongOutput: makeOut(1), CheckCommand: "check_api_del_used", UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec := doAPIReq(h, http.MethodDelete, fmt.Sprintf("/api/v1/admin/output-dictionaries/%d", usedDict.ID), adminTok, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("DELETE in-use dict expected 409, got %d %s", rec.Code, rec.Body.String())
 	}
 }

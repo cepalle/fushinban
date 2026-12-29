@@ -280,19 +280,30 @@ func serveDaemonWithContext(
 // --- Store & Outbox Adapter Helpers ---
 
 func openStoreWithOptions(ctx context.Context, cfg dbFlags, logger *slog.Logger) (store.Store, error) {
+	return openStoreWithCodecOption(ctx, cfg, false, logger)
+}
+
+func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, disableOutputCodec bool, logger *slog.Logger) (store.Store, error) {
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		logger.Warn("SHINKEN_DATABASE_URL is empty; running with ephemeral in-memory store")
-		return memory.New(), nil
+		return memory.NewWithOptions(memory.Options{DisableOutputCodec: disableOutputCodec}), nil
 	}
-	return openPostgresWithRetry(ctx, cfg.DatabaseURL, cfg.AutoMigrate, logger)
+	return openPostgresWithRetryOpts(ctx, cfg.DatabaseURL, postgres.OpenOptions{
+		AutoMigrate:        cfg.AutoMigrate,
+		DisableOutputCodec: disableOutputCodec,
+	}, logger)
 }
 
 func openPostgresWithRetry(ctx context.Context, dbURL string, autoMigrate bool, logger *slog.Logger) (*postgres.Store, error) {
+	return openPostgresWithRetryOpts(ctx, dbURL, postgres.OpenOptions{AutoMigrate: autoMigrate}, logger)
+}
+
+func openPostgresWithRetryOpts(ctx context.Context, dbURL string, opts postgres.OpenOptions, logger *slog.Logger) (*postgres.Store, error) {
 	var lastErr error
 	for attempt := range 15 {
-		st, err := postgres.OpenWithOptions(ctx, dbURL, postgres.OpenOptions{AutoMigrate: autoMigrate})
+		st, err := postgres.OpenWithOptions(ctx, dbURL, opts)
 		if err == nil {
-			logger.Info("connected to PostgreSQL", "auto_migrate", autoMigrate)
+			logger.Info("connected to PostgreSQL", "auto_migrate", opts.AutoMigrate)
 			return st, nil
 		}
 		lastErr = err

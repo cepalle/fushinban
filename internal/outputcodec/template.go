@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"unique"
 )
@@ -28,6 +29,7 @@ const (
 	giantLineMinBytes    = 1024
 	giantLineMaxBytes    = 2048
 	minHostHintLen       = 4
+	minLongHostHintLen   = 8
 )
 
 // CompactText stores a string either verbatim or as deduplicated interned template chunks
@@ -45,8 +47,26 @@ func Compact(s, hostHint string) CompactText {
 	return CompactWithMin(s, hostHint, MinCompactBytes)
 }
 
+func isUsefulHostHint(hostHint string) bool {
+	if len(hostHint) < minHostHintLen {
+		return false
+	}
+	if len(hostHint) >= minLongHostHintLen {
+		return true
+	}
+	for i := range len(hostHint) {
+		b := hostHint[i]
+		if b == '-' || b == '.' || b == '_' || isDigit(b) {
+			return true
+		}
+	}
+	return false
+}
+
 // CompactWithMin converts s into a CompactText when len(s) >= minBytes and the compacted
 // representation uses strictly fewer private bytes than len(s).
+// Candidate template chunks are accumulated locally and only interned via unique.Make after
+// verifying strict memory savings, preventing global intern-table thrashing on incompressible data.
 func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 	if minBytes < 0 {
 		minBytes = 0
@@ -55,23 +75,38 @@ func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 		return CompactText{raw: s, origLen: len(s)}
 	}
 
-	if len(hostHint) < minHostHintLen {
+	if !isUsefulHostHint(hostHint) {
 		hostHint = ""
 	}
 
+	type span struct {
+		start int
+		end   int
+	}
+
 	var (
-		chunks        []unique.Handle[string]
+		arena         []byte
+		spans         []span
 		params        []byte
 		lineBuf       []byte
 		pendingBuf    []byte
 		pendingRawLen int
 	)
 
+	recordChunk := func(b []byte) {
+		if len(b) == 0 {
+			return
+		}
+		start := len(arena)
+		arena = append(arena, b...)
+		spans = append(spans, span{start: start, end: len(arena)})
+	}
+
 	flushPending := func() {
 		if len(pendingBuf) == 0 {
 			return
 		}
-		chunks = append(chunks, unique.Make(string(pendingBuf)))
+		recordChunk(pendingBuf)
 		pendingBuf = pendingBuf[:0]
 		pendingRawLen = 0
 	}
@@ -89,7 +124,7 @@ func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 			for pos := 0; pos < len(line); {
 				splitEnd := findGiantSplit(line, pos)
 				lineBuf, params = tokenizeInto(line[pos:splitEnd], hostHint, lineBuf[:0], params)
-				chunks = append(chunks, unique.Make(string(lineBuf)))
+				recordChunk(lineBuf)
 				pos = splitEnd
 			}
 			continue
@@ -109,18 +144,23 @@ func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 
 		flushPending()
 		lineBuf, params = tokenizeInto(line, hostHint, lineBuf[:0], params)
-		chunks = append(chunks, unique.Make(string(lineBuf)))
+		recordChunk(lineBuf)
 	}
 	flushPending()
 
-	if len(chunks)*8+len(params) >= len(s) {
+	if len(spans)*8+len(params) >= len(s) {
 		return CompactText{raw: s, origLen: len(s)}
+	}
+
+	chunks := make([]unique.Handle[string], len(spans))
+	for i, sp := range spans {
+		chunks[i] = unique.Make(string(arena[sp.start:sp.end]))
 	}
 
 	return CompactText{
 		host:    hostHint,
-		chunks:  chunks,
-		params:  params,
+		chunks:  slices.Clip(chunks),
+		params:  slices.Clip(params),
 		origLen: len(s),
 	}
 }
@@ -344,7 +384,15 @@ func tokenizeInto(line, hostHint string, tpl, params []byte) ([]byte, []byte) {
 				continue
 			}
 
-			// 4. IPv4 (d.d.d.d, 1-3 digits per octet).
+			// 4. MAC address (xx:xx:xx:xx:xx:xx).
+			if end := matchMAC(line, i); end > i {
+				tpl = append(tpl, escSentinel, escParam)
+				params = appendParam(params, line[i:end])
+				i = end
+				continue
+			}
+
+			// 5. IPv4 (d.d.d.d, 1-3 digits per octet).
 			if end := matchIPv4(line, i); end > i {
 				tpl = append(tpl, escSentinel, escParam)
 				params = appendParam(params, line[i:end])
@@ -352,8 +400,25 @@ func tokenizeInto(line, hostHint string, tpl, params []byte) ([]byte, []byte) {
 				continue
 			}
 
-			// 5. Hex literals / hashes.
-			if end := matchHex(line, i); end > i {
+			// 6. IPv6 addresses.
+			if end := matchIPv6(line, i); end > i {
+				tpl = append(tpl, escSentinel, escParam)
+				params = appendParam(params, line[i:end])
+				i = end
+				continue
+			}
+
+			// 7. Prefixed 0x/0X hex literals before numbers so 0xdeadbeef isn't split at 'x'.
+			if end := matchPrefixedHex(line, i); end > i {
+				tpl = append(tpl, escSentinel, escParam)
+				params = appendParam(params, line[i:end])
+				i = end
+				continue
+			}
+
+			// 8. Bare hex literals / hashes (before numbers ONLY when containing hex letters mid-token,
+			// so values with unit suffixes like 12345678B or scientific 1234567e-3 stay numeric).
+			if end := matchBareHex(line, i); end > i {
 				tpl = append(tpl, escSentinel, escParam)
 				params = appendParam(params, line[i:end])
 				i = end
@@ -361,7 +426,7 @@ func tokenizeInto(line, hostHint string, tpl, params []byte) ([]byte, []byte) {
 			}
 		}
 
-		// 6. Numbers (integers, signed after delimiter, floats incl. French comma, scientific).
+		// 9. Numbers (integers, signed after delimiter, floats incl. French comma, scientific).
 		if end := matchNumber(line, i); end > i {
 			tpl = append(tpl, escSentinel, escParam)
 			params = appendParam(params, line[i:end])
@@ -513,6 +578,27 @@ func matchUUID(s string, i int) int {
 	return end
 }
 
+// matchMAC matches xx:xx:xx:xx:xx:xx hexadecimal MAC addresses at token boundaries.
+func matchMAC(s string, i int) int {
+	if i+17 > len(s) {
+		return i
+	}
+	for g := range 6 {
+		pos := i + g*3
+		if !isHex(s[pos]) || !isHex(s[pos+1]) {
+			return i
+		}
+		if g < 5 && s[pos+2] != ':' {
+			return i
+		}
+	}
+	end := i + 17
+	if !isTokenEndBoundary(s, end) {
+		return i
+	}
+	return end
+}
+
 // matchIPv4 matches d.d.d.d where each octet is 1-3 decimal digits in [0, 255].
 func matchIPv4(s string, i int) int {
 	pos := i
@@ -547,9 +633,66 @@ func matchIPv4(s string, i int) int {
 	return pos
 }
 
-// matchHex matches 0x[0-9a-fA-F]+ or standalone [0-9a-fA-F]{8,} containing either
-// both a digit and a hex letter, or length >= 12.
-func matchHex(s string, i int) int {
+// matchIPv6 matches standard and :: compressed IPv6 addresses containing at least two colons.
+func matchIPv6(s string, i int) int {
+	pos := i
+	if pos >= len(s) || (!isHex(s[pos]) && !(s[pos] == ':' && pos+1 < len(s) && s[pos+1] == ':')) {
+		return i
+	}
+	colons := 0
+	doubleColon := false
+	groups := 0
+	for pos < len(s) {
+		if s[pos] == ':' {
+			if pos+1 < len(s) && s[pos+1] == ':' {
+				if doubleColon {
+					return i
+				}
+				doubleColon = true
+				colons += 2
+				pos += 2
+				if pos >= len(s) || !isHex(s[pos]) {
+					break
+				}
+				continue
+			}
+			if groups == 0 && !doubleColon {
+				return i
+			}
+			if pos+1 >= len(s) || !isHex(s[pos+1]) {
+				break
+			}
+			colons++
+			pos++
+			continue
+		}
+		gStart := pos
+		for pos < len(s) && isHex(s[pos]) && pos-gStart < 4 {
+			pos++
+		}
+		if pos == gStart {
+			break
+		}
+		// A 5th hex character rejects this as an IPv6 group.
+		if pos < len(s) && isHex(s[pos]) {
+			return i
+		}
+		groups++
+		if groups > 8 {
+			return i
+		}
+	}
+	if colons < 2 || (!doubleColon && groups != 8) || (doubleColon && groups > 7) {
+		return i
+	}
+	if !isTokenEndBoundary(s, pos) {
+		return i
+	}
+	return pos
+}
+
+// matchPrefixedHex matches 0x[0-9a-fA-F]+ literals.
+func matchPrefixedHex(s string, i int) int {
 	if i+3 <= len(s) && s[i] == '0' && (s[i+1] == 'x' || s[i+1] == 'X') && isHex(s[i+2]) {
 		end := i + 2
 		for end < len(s) && isHex(s[end]) {
@@ -560,18 +703,26 @@ func matchHex(s string, i int) int {
 		}
 		return end
 	}
+	return i
+}
 
+// matchBareHex matches standalone [0-9a-fA-F]{8,} hashes containing both digits and hex letters
+// (never treating pure digits followed by a single Nagios unit letter like 12345678B or
+// scientific notation like 1234567e-3 as hex) or pure hex strings of length >= 16.
+func matchBareHex(s string, i int) int {
 	if !isHex(s[i]) {
 		return i
 	}
 	end := i
 	hasDig := false
 	hasLet := false
+	letCount := 0
 	for end < len(s) && isHex(s[end]) {
 		if isDigit(s[end]) {
 			hasDig = true
 		} else if isHexLetter(s[end]) {
 			hasLet = true
+			letCount++
 		}
 		end++
 	}
@@ -579,14 +730,22 @@ func matchHex(s string, i int) int {
 	if length < 8 || !isTokenEndBoundary(s, end) {
 		return i
 	}
-	if (hasDig && hasLet) || length >= 12 {
+	// Do not swallow scientific notation like 1234567e-3 or 1234567E+2.
+	if hasDig && letCount == 1 && (s[end-1] == 'e' || s[end-1] == 'E') && end < len(s) && (s[end] == '+' || s[end] == '-') {
+		return i
+	}
+	// Do not swallow a trailing single unit letter (B, b, c, C, F, d) after pure digits.
+	if hasDig && letCount == 1 && isHexLetter(s[end-1]) {
+		return i
+	}
+	if (hasDig && hasLet) || length >= 16 {
 		return end
 	}
 	return i
 }
 
 // matchNumber matches integers, signed numbers after a delimiter, floats (incl. French decimal comma),
-// and scientific notation, leaving unit suffixes (ms, MB, %, s) in the template.
+// and scientific notation, leaving unit suffixes (ms, MB, %, s, B, c, C) in the template.
 func matchNumber(s string, i int) int {
 	pos := i
 	b := s[pos]
@@ -595,17 +754,15 @@ func matchNumber(s string, i int) int {
 			return i
 		}
 		pos++
-	} else {
-		if !isTokenStartBoundary(s, i) || !isDigit(b) {
-			return i
-		}
+	} else if !isTokenStartBoundary(s, i) || !isDigit(b) {
+		return i
 	}
 
 	for pos < len(s) && isDigit(s[pos]) {
 		pos++
 	}
 
-	// Optional fractional part: '.' or French decimal ',' (avoid collapsing CSV "1,2,3").
+	// Optional fractional part: '.' or French decimal ',' (avoid collapsing CSV/JSON "1,2,3" or "[10,20]").
 	if pos+1 < len(s) && isDigit(s[pos+1]) {
 		switch s[pos] {
 		case '.':
@@ -614,12 +771,16 @@ func matchNumber(s string, i int) int {
 				pos++
 			}
 		case ',':
-			fracEnd := pos + 1
-			for fracEnd < len(s) && isDigit(s[fracEnd]) {
-				fracEnd++
-			}
-			if fracEnd >= len(s) || s[fracEnd] != ',' {
-				pos = fracEnd
+			prevIsList := i > 0 && (s[i-1] == ',' || s[i-1] == '[' || s[i-1] == '{')
+			if !prevIsList {
+				fracEnd := pos + 1
+				for fracEnd < len(s) && isDigit(s[fracEnd]) {
+					fracEnd++
+				}
+				nextIsList := fracEnd < len(s) && (s[fracEnd] == ',' || s[fracEnd] == ']' || s[fracEnd] == '}')
+				if !nextIsList {
+					pos = fracEnd
+				}
 			}
 		}
 	}

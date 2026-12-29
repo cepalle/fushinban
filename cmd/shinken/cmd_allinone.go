@@ -37,6 +37,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external plugin binaries")
 	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
 	allowLoopbackProbes := fs.Bool("allow-loopback-probes", envBool("SHINKEN_ALLOW_LOOPBACK_PROBES", false), "allow built-in checks to probe loopback addresses (auto-enabled with --dev-mode)")
+	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
@@ -82,7 +83,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithOptions(ctx, *dbCfg, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, !*outputMut, logger)
 	if err != nil {
 		return err
 	}
@@ -90,31 +91,32 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 
 	nscaEnc := resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password)
 	aio, err := cluster.NewAllInOne(cluster.AllInOneOptions{
-		ConfigDir:            *cfgDir,
-		StateDir:             *stateDir,
-		Token:                rpcSec.Token,
-		TLS:                  *rpcSec.TLS,
-		AuthOptions:          authOpts,
-		LivestatusAddr:       "", // managed below via livestatus.NewTCPServer with AllowedCIDRs & optional TLS
-		NSCAAddr:             "", // managed below via nsca.NewServer with AllowedCIDRs & optional TLS/mTLS
-		NSCAPassword:         nscaCfg.Password,
-		NSCAEncryption:       nscaEnc,
-		NSCATLSConfig:        nscaTLS,
-		CommandFile:          *cmdFile,
-		ArbiterURLs:          splitCSV(*arbURLsRaw),
-		EnabledModules:       splitCSV(*modulesRaw),
-		RetentionPolicy:      retCfg.Policy(),
-		RetentionInterval:    retCfg.Interval,
-		Version:              version,
-		RPCBasePort:          *rpcBase,
-		Workers:              *workers,
-		AllowExternalPlugins: *allowExt,
-		AllowedPluginDir:     *pluginDir,
-		AllowLoopbackProbes:  *allowLoopbackProbes || apiCfg.DevMode,
-		NotifierNetPolicy:    notifierNetPolicy,
-		SuppressImpactAlerts: true,
-		Store:                st,
-		Logger:               logger,
+		ConfigDir:                  *cfgDir,
+		StateDir:                   *stateDir,
+		Token:                      rpcSec.Token,
+		TLS:                        *rpcSec.TLS,
+		AuthOptions:                authOpts,
+		LivestatusAddr:             "", // managed below via livestatus.NewTCPServer with AllowedCIDRs & optional TLS
+		NSCAAddr:                   "", // managed below via nsca.NewServer with AllowedCIDRs & optional TLS/mTLS
+		NSCAPassword:               nscaCfg.Password,
+		NSCAEncryption:             nscaEnc,
+		NSCATLSConfig:              nscaTLS,
+		CommandFile:                *cmdFile,
+		ArbiterURLs:                splitCSV(*arbURLsRaw),
+		EnabledModules:             splitCSV(*modulesRaw),
+		RetentionPolicy:            retCfg.Policy(),
+		RetentionInterval:          retCfg.Interval,
+		Version:                    version,
+		RPCBasePort:                *rpcBase,
+		Workers:                    *workers,
+		AllowExternalPlugins:       *allowExt,
+		AllowedPluginDir:           *pluginDir,
+		AllowLoopbackProbes:        *allowLoopbackProbes || apiCfg.DevMode,
+		NotifierNetPolicy:          notifierNetPolicy,
+		SuppressImpactAlerts:       true,
+		DisableOutputMutualization: !*outputMut,
+		Store:                      st,
+		Logger:                     logger,
 	})
 	if err != nil {
 		return err

@@ -221,6 +221,10 @@ export function patchCacheFromStreamEvent(
     case 'host_status': {
       const hostName = typeof data.name === 'string' ? data.name : '';
       const { transitioned: rawTransitioned, ...statusPatch } = data;
+      const longChanged = event.long_output_changed === true;
+      if ((longChanged || event.long_output_sha256) && (statusPatch.long_output === '' || statusPatch.long_output === undefined)) {
+        delete statusPatch.long_output;
+      }
       let transitioned = rawTransitioned === true;
       if (hostName) {
         const patch = statusPatch as Partial<HostStatus>;
@@ -237,15 +241,23 @@ export function patchCacheFromStreamEvent(
           transitioned = true;
         }
       }
-      return transitioned
+      const keys: string[][] = transitioned
         ? [['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]
         : [];
+      if (longChanged && hostName) {
+        keys.push(['host', hostName]);
+      }
+      return keys;
     }
 
     case 'service_status': {
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const desc = typeof data.description === 'string' ? data.description : '';
       const { transitioned: rawTransitioned, ...statusPatch } = data;
+      const longChanged = event.long_output_changed === true;
+      if ((longChanged || event.long_output_sha256) && (statusPatch.long_output === '' || statusPatch.long_output === undefined)) {
+        delete statusPatch.long_output;
+      }
       let transitioned = rawTransitioned === true;
       if (hostName && desc) {
         const patch = statusPatch as Partial<ServiceStatus>;
@@ -286,9 +298,13 @@ export function patchCacheFromStreamEvent(
           },
         );
       }
-      return transitioned
+      const keys: string[][] = transitioned
         ? [['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]
         : [];
+      if (longChanged && hostName && desc) {
+        keys.push(['service', hostName, desc]);
+      }
+      return keys;
     }
 
     case 'perfdata':

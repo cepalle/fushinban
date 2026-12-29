@@ -8,9 +8,12 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
+
+const maxCheckResultsBodyBytes int64 = 16 << 20
 
 // Handler returns the authenticated HTTP RPC handler for this Scheduler.
 func (d *Daemon) Handler() http.Handler {
@@ -149,8 +152,8 @@ func (d *Daemon) handleSubmitResults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req rpc.SubmitResultsRequest
-	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
-		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := rpc.DecodeJSONWithLimit(w, r, &req, maxCheckResultsBodyBytes); err != nil {
+		satellite.WriteDecodeError(w, err)
 		return
 	}
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
@@ -216,7 +219,11 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = v
 	}
-	rpc.WriteJSONForRequest(w, r, http.StatusOK, d.FetchBroks(after, limit))
+	resp := d.FetchBroks(after, limit)
+	if !strings.Contains(r.Header.Get(rpc.CapabilitiesHeader), rpc.CapabilityOutputSidecar) {
+		resp = d.materializeBrokBatchForLegacyBroker(resp)
+	}
+	rpc.WriteJSONForRequest(w, r, http.StatusOK, resp)
 }
 
 func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {

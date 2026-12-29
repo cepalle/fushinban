@@ -396,8 +396,14 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 	pruned += revPruned
 
-	// Prune stale unreferenced output_dictionaries while preserving the newest dictionary per family.
-	dictPruned, err := pruneOutputDictionariesConn(ctx, lockConn, perfdataCutoff)
+	// Prune stale unreferenced output_dictionaries using a TTL decoupled from perfdataCutoff.
+	dictDays := policy.OutputDictDays
+	if dictDays < 7 {
+		dictDays = 30
+	}
+	dictCutoff := time.Now().UTC().AddDate(0, 0, -dictDays)
+	maxAgeCutoff := time.Now().UTC().AddDate(0, 0, -90)
+	dictPruned, err := pruneOutputDictionariesConn(ctx, lockConn, dictCutoff, maxAgeCutoff)
 	if err != nil {
 		return domain.RetentionStats{}, fmt.Errorf("prune output_dictionaries: %w", err)
 	}
@@ -432,9 +438,21 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	return s.getRetentionStatsQ(ctx, lockConn)
 }
 
-func pruneOutputDictionariesConn(ctx context.Context, conn *pgxpool.Conn, cutoff time.Time) (int64, error) {
+func pruneOutputDictionariesConn(ctx context.Context, conn *pgxpool.Conn, cutoff, maxAgeCutoff time.Time) (int64, error) {
 	var hasOld bool
-	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM output_dictionaries WHERE last_used_at < $1)", cutoff).Scan(&hasOld); err != nil {
+	if err := conn.QueryRow(ctx, `
+		WITH newest AS (
+			SELECT DISTINCT ON (family_key) dict_id
+			FROM output_dictionaries
+			ORDER BY family_key, created_at DESC, dict_id DESC
+		)
+		SELECT EXISTS (
+			SELECT 1
+			FROM output_dictionaries od
+			WHERE (od.last_used_at < $1 AND NOT EXISTS (SELECT 1 FROM newest n WHERE n.dict_id = od.dict_id))
+			   OR od.last_used_at < $2
+		)
+	`, cutoff, maxAgeCutoff).Scan(&hasOld); err != nil {
 		return 0, err
 	}
 	if !hasOld {
@@ -443,24 +461,24 @@ func pruneOutputDictionariesConn(ctx context.Context, conn *pgxpool.Conn, cutoff
 	var total int64
 	for {
 		tag, err := conn.Exec(ctx, `
+			WITH newest AS (
+				SELECT DISTINCT ON (family_key) dict_id
+				FROM output_dictionaries
+				ORDER BY family_key, created_at DESC, dict_id DESC
+			)
 			DELETE FROM output_dictionaries
 			WHERE dict_id IN (
 				SELECT od.dict_id
 				FROM output_dictionaries od
-				WHERE od.last_used_at < $1
-				  AND od.dict_id NOT IN (
-					SELECT DISTINCT long_output_dict_id FROM host_states WHERE long_output_dict_id > 0
-					UNION
-					SELECT DISTINCT long_output_dict_id FROM service_states WHERE long_output_dict_id > 0
-				  )
-				  AND od.dict_id NOT IN (
-					SELECT DISTINCT ON (family_key) dict_id
-					FROM output_dictionaries
-					ORDER BY family_key, created_at DESC, dict_id DESC
-				  )
-				LIMIT $2
+				WHERE (
+					(od.last_used_at < $1 AND NOT EXISTS (SELECT 1 FROM newest n WHERE n.dict_id = od.dict_id))
+					OR od.last_used_at < $2
+				)
+				  AND NOT EXISTS (SELECT 1 FROM host_states hs WHERE hs.long_output_dict_id = od.dict_id)
+				  AND NOT EXISTS (SELECT 1 FROM service_states ss WHERE ss.long_output_dict_id = od.dict_id)
+				LIMIT $3
 			)
-		`, cutoff, retentionBatchSize)
+		`, cutoff, maxAgeCutoff, retentionBatchSize)
 		if err != nil {
 			return total, err
 		}
@@ -698,6 +716,12 @@ func (s *Store) getRetentionStatsQ(ctx context.Context, q retentionQuerier) (dom
 		return stats, err
 	}
 	rows.Close()
+
+	// output_dictionaries is small (bounded by families/history); use an exact count
+	// so newly saved dictionaries are immediately visible without waiting for pgstat flush.
+	if err := q.QueryRow(ctx, "SELECT COUNT(*) FROM output_dictionaries").Scan(&stats.OutputDictionaryRows); err != nil {
+		return stats, err
+	}
 
 	var (
 		lastRun  time.Time

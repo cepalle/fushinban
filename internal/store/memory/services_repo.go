@@ -15,10 +15,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-func (s *Store) upsertServiceLocked(svc domain.ServiceStatus, epoch, seq int64) {
-	s.upsertServiceWithPreparedLocked(svc, epoch, seq, nil)
-}
-
 func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch, seq int64, prep *preparedOutput) {
 	k := svc.Key()
 	if prev, ok := s.serviceFences[k]; ok && !allowFencedUpdate(prev, epoch, seq) {
@@ -32,7 +28,7 @@ func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch,
 	if prep != nil {
 		p = *prep
 	} else {
-		p = prepareServiceOutput(stored)
+		p = s.prepareServiceOutput(stored)
 	}
 
 	if len(stored.Output) >= outputcodec.MinCompactOutputBytes {
@@ -47,19 +43,15 @@ func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch,
 	}
 
 	if p.longUnchanged {
-		if p.longSHA256 != "" && s.svcLongHashes[k] == p.longSHA256 {
-			if _, compacted := s.svcLongOutputs[k]; compacted {
-				stored.LongOutput = ""
-			} else if existing, ok := s.services[k]; ok {
-				stored.LongOutput = existing.LongOutput
-			} else {
-				stored.LongOutput = ""
-			}
-		} else {
-			delete(s.svcLongOutputs, k)
-			delete(s.svcLongHashes, k)
+		if _, ok := s.svcLongOutputs[k]; ok {
 			stored.LongOutput = ""
+		} else if existing, ok := s.services[k]; ok {
+			stored.LongOutput = existing.LongOutput
 		}
+	} else if p.hasLongStored {
+		s.svcLongHashes[k] = p.longSHA256
+		s.svcLongOutputs[k] = p.longStored
+		stored.LongOutput = ""
 	} else if stored.LongOutput == "" {
 		delete(s.svcLongOutputs, k)
 		delete(s.svcLongHashes, k)
@@ -69,16 +61,7 @@ func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch,
 			longHash = outputcodec.SHA256Hex(stored.LongOutput)
 		}
 		s.svcLongHashes[k] = longHash
-		if len(stored.LongOutput) >= outputcodec.MinCompactBytes {
-			c := p.longCompact
-			if !p.hasLongCompact {
-				c = outputcodec.Compact(stored.LongOutput, stored.HostName)
-			}
-			s.svcLongOutputs[k] = c
-			stored.LongOutput = ""
-		} else {
-			delete(s.svcLongOutputs, k)
-		}
+		delete(s.svcLongOutputs, k)
 	}
 
 	s.services[k] = stored
@@ -86,7 +69,7 @@ func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch,
 }
 
 func (s *Store) UpsertServiceStatus(_ context.Context, svc domain.ServiceStatus) error {
-	prep := prepareServiceOutput(svc)
+	prep := s.prepareServiceOutput(svc)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.upsertServiceWithPreparedLocked(svc, 0, 0, &prep)
@@ -100,11 +83,11 @@ func (s *Store) SyncSchedulerState(ctx context.Context, schedulerName string, ho
 func (s *Store) SyncSchedulerStateFenced(_ context.Context, schedulerName string, epoch int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
 	hostPreps := make([]preparedOutput, len(hosts))
 	for i, h := range hosts {
-		hostPreps[i] = prepareHostOutput(h)
+		hostPreps[i] = s.prepareHostOutput(h)
 	}
 	svcPreps := make([]preparedOutput, len(services))
 	for i, svc := range services {
-		svcPreps[i] = prepareServiceOutput(svc)
+		svcPreps[i] = s.prepareServiceOutput(svc)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -305,8 +288,8 @@ func (s *Store) filterServicesLocked(f store.ServiceFilter) []domain.ServiceStat
 		cp.Output = output
 		if f.OmitLongOutput {
 			cp.LongOutput = ""
-		} else if c, ok := s.svcLongOutputs[k]; ok {
-			cp.LongOutput = c.String()
+		} else if sl, ok := s.svcLongOutputs[k]; ok && sl.isStored() {
+			cp.LongOutput = s.decodeStoredLong(sl)
 		}
 		out = append(out, cp)
 	}

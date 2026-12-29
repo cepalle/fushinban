@@ -13,13 +13,33 @@ import (
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 )
 
 // ExecuteCommand executes an operator external command atomically.
 func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	var pre *precomputedResult
 	if cmd.Kind == domain.CmdPassiveCheckResult {
-		p := precomputeOutputs(cmd.HostName, cmd.Output, cmd.LongOutput)
+		if len(cmd.LongOutput) > outputcodec.MaxDecompressedBytes {
+			return fmt.Errorf("%w: long_output exceeds %d bytes", domain.ErrValidation, outputcodec.MaxDecompressedBytes)
+		}
+		objType := cmd.ObjectType
+		if objType == "" {
+			if cmd.ServiceDesc != "" {
+				objType = domain.ObjectService
+			} else {
+				objType = domain.ObjectHost
+			}
+		}
+		var m outputMeta
+		d.outputMetaMu.RLock()
+		if objType == domain.ObjectHost {
+			m = d.hostOutMeta[cmd.HostName]
+		} else {
+			m = d.svcOutMeta[domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}]
+		}
+		d.outputMetaMu.RUnlock()
+		p := d.precomputeOutputs(cmd.HostName, string(objType), m.realm, m.checkCommand, cmd.ServiceDesc, m.sha256, m.dictID, cmd.Output, cmd.LongOutput)
 		pre = &p
 	}
 

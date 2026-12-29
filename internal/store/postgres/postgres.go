@@ -30,6 +30,9 @@ type OpenOptions struct {
 	MinConns                 int32
 	StatementTimeout         time.Duration
 	IdleInTransactionTimeout time.Duration
+	// DisableOutputCodec skips initializing the shared Zstd codec, loading dicts, and
+	// running trainer/touch loops (used by Arbiter and Scheduler, which do not ingest broks).
+	DisableOutputCodec bool
 }
 
 // Store implements store.Store and all coordination, fencing, keyset pagination,
@@ -50,6 +53,8 @@ type Store struct {
 	trainCh     chan outputTrainJob
 	trainCancel context.CancelFunc
 	trainWG     sync.WaitGroup
+	dictSyncMu  sync.Mutex
+	dictSyncAt  time.Time
 }
 
 var (
@@ -66,6 +71,7 @@ var (
 	_ store.FencingEpochStore       = (*Store)(nil)
 	_ store.OutputDictionaryStore   = (*Store)(nil)
 	_ store.OutputCodecProvider     = (*Store)(nil)
+	_ store.CompactRetentionStore   = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL with tuned pool defaults, verifies connectivity,
@@ -133,48 +139,68 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 		pool.Close()
 		return nil, fmt.Errorf("ping postgres: %w", err)
 	}
-	codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
-	if err != nil {
-		pool.Close()
-		return nil, fmt.Errorf("init output codec: %w", err)
+	st := &Store{pool: pool, listenCfg: listenCfg}
+	if !opts.DisableOutputCodec {
+		codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+		if err != nil {
+			pool.Close()
+			return nil, fmt.Errorf("init output codec: %w", err)
+		}
+		st.outputCodec = codec
+		codec.SetLoader(st.GetOutputDictionary)
 	}
-	st := &Store{pool: pool, listenCfg: listenCfg, outputCodec: codec}
-	codec.SetLoader(st.GetOutputDictionary)
 	if opts.AutoMigrate {
 		if err := Migrate(ctx, pool); err != nil {
-			codec.Close()
+			if st.outputCodec != nil {
+				st.outputCodec.Close()
+			}
 			pool.Close()
 			return nil, err
 		}
 		if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), 7); err != nil {
-			codec.Close()
+			if st.outputCodec != nil {
+				st.outputCodec.Close()
+			}
 			pool.Close()
 			return nil, fmt.Errorf("ensure startup perfdata partitions: %w", err)
 		}
-		dicts, err := st.ListOutputDictionaries(ctx)
-		if err != nil {
-			codec.Close()
-			pool.Close()
-			return nil, fmt.Errorf("load output dictionaries: %w", err)
+		if st.outputCodec != nil {
+			dicts, err := st.ListOutputDictionaries(ctx)
+			if err != nil {
+				st.outputCodec.Close()
+				pool.Close()
+				return nil, fmt.Errorf("load output dictionaries: %w", err)
+			}
+			st.outputCodec.LoadDictionaries(dicts)
+			if len(dicts) > 0 {
+				st.dictSyncAt = dicts[len(dicts)-1].CreatedAt
+			}
 		}
-		codec.LoadDictionaries(dicts)
 	} else {
 		// Best-effort partition pre-creation on non-migrating replicas (advisory-locked).
 		if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), 7); err != nil {
 			slog.Warn("best-effort startup perfdata partition creation failed", "error", err)
 		}
-		dicts, err := st.ListOutputDictionaries(ctx)
-		if err != nil {
-			slog.Warn("best-effort startup output dictionary load failed", "error", err)
-		} else {
-			codec.LoadDictionaries(dicts)
+		if st.outputCodec != nil {
+			dicts, err := st.ListOutputDictionaries(ctx)
+			if err != nil {
+				slog.Warn("best-effort startup output dictionary load failed", "error", err)
+			} else {
+				st.outputCodec.LoadDictionaries(dicts)
+				if len(dicts) > 0 {
+					st.dictSyncAt = dicts[len(dicts)-1].CreatedAt
+				}
+			}
 		}
 	}
-	trainCtx, trainCancel := context.WithCancel(context.Background())
-	st.trainCh = make(chan outputTrainJob, outputTrainQueueCap)
-	st.trainCancel = trainCancel
-	st.trainWG.Add(1)
-	go st.runOutputDictTrainer(trainCtx)
+	if st.outputCodec != nil {
+		trainCtx, trainCancel := context.WithCancel(context.Background())
+		st.trainCh = make(chan outputTrainJob, outputTrainQueueCap)
+		st.trainCancel = trainCancel
+		st.trainWG.Add(2)
+		go st.runOutputDictTrainer(trainCtx)
+		go st.runOutputDictMaintenance(trainCtx)
+	}
 	return st, nil
 }
 

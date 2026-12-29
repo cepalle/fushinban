@@ -256,6 +256,7 @@ describe('OperationsPage (Contact Downtimes, Raw Pipe, Retention)', () => {
     history_rows: 132,
     notification_rows: 18,
     audit_rows: 64,
+    output_dictionary_rows: 0,
     pruned_last_run: 5,
     rolled_up_last_run: 12,
     last_run_at: '2026-12-28T12:00:00Z',

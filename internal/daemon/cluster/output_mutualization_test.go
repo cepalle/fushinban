@@ -10,18 +10,23 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/api"
+	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
+	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
@@ -459,5 +464,259 @@ define service {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("aio.Run did not shut down cleanly")
+	}
+}
+
+func peerEndpointFromURL(t *testing.T, name string, role domain.DaemonRole, rawURL string) rpc.PeerEndpoint {
+	t.Helper()
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		t.Fatalf("parse url %s: %v", rawURL, err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatalf("parse port from %s: %v", rawURL, err)
+	}
+	return rpc.PeerEndpoint{Name: name, Role: role, Address: u.Hostname(), Port: port, Active: true}
+}
+
+func TestBrokerHealsOnLongOutputDesync(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mem := memory.New()
+	defer mem.Close()
+
+	wantLong := buildDiagReport("heal-h1", "HOST", 1)
+	wantSHA := outputcodec.SHA256Hex(wantLong)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	_, blob, ok := mem.OutputCodec().Encode(outputcodec.FamilyKey("host", "check_heal", ""), wantLong)
+	if !ok {
+		t.Fatal("encode zstd failed")
+	}
+
+	var calls atomic.Int32
+	var afterZeros atomic.Int32
+	schedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rpc/broks" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("after") == "0" {
+			afterZeros.Add(1)
+		}
+		n := calls.Add(1)
+		if n == 1 {
+			// Emit an orphaned BrokLongOutputUnchanged referencing a non-existent row to trigger ErrLongOutputDesync.
+			hp, _ := json.Marshal(domain.HostStatus{
+				Name: "heal-h1", Realm: "All", State: domain.HostDown, Output: "orphaned",
+				CheckCommand: "check_heal", SchedulerName: "sched-heal", UpdatedAt: now,
+			})
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				LastSeq:        5,
+				SchedulerEpoch: 1,
+				Broks: []domain.Brok{{
+					Seq: 5, Type: domain.BrokHostStatus, Source: "sched-heal", Timestamp: now, Payload: hp,
+					LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: wantSHA,
+				}},
+			})
+			return
+		}
+		if n == 2 {
+			// Healing replay starting at after=0 returns full InitialSync sidecar.
+			initP, _ := json.Marshal(domain.InitialSyncPayload{
+				SchedulerName: "sched-heal",
+				Hosts: []domain.HostStatus{{
+					Name: "heal-h1", Realm: "All", State: domain.HostUp, Output: "healed",
+					CheckCommand: "check_heal", SchedulerName: "sched-heal", UpdatedAt: now,
+				}},
+				HostLongSidecars: []domain.LongOutputSidecar{{
+					Mode: domain.BrokLongOutputZstd, DictID: 0, SHA256: wantSHA, Blob: blob,
+				}},
+			})
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				LastSeq:        6,
+				SchedulerEpoch: 1,
+				Broks: []domain.Brok{{
+					Seq: 6, Type: domain.BrokInitialSync, Source: "sched-heal", Timestamp: now, Payload: initP,
+				}},
+			})
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{LastSeq: 6, SchedulerEpoch: 1})
+	}))
+	defer schedSrv.Close()
+
+	brk, err := broker.New(broker.Options{
+		Name:   "brk-heal",
+		Token:  "heal-tok",
+		Store:  mem,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	cli := rpc.NewClient("heal-tok", 5*time.Second)
+	cli.SetRole(string(domain.RoleArbiter))
+	if err := cli.PushConfig(ctx, brkSrv.URL, rpc.PushConfigRequest{
+		Active:      true,
+		ConfigHash:  "heal-v1",
+		LeaderEpoch: 1,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{peerEndpointFromURL(t, "sched-heal", domain.RoleScheduler, schedSrv.URL)},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- brk.Run(ctx) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if h, err := mem.GetHost(ctx, "heal-h1"); err == nil && h.Output == "healed" && h.LongOutput == wantLong {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-runDone
+
+	h, err := mem.GetHost(ctx, "heal-h1")
+	if err != nil || h.Output != "healed" || h.LongOutput != wantLong {
+		t.Fatalf("expected healed host with full LongOutput, got h=%+v err=%v (calls=%d afterZeros=%d)", h, err, calls.Load(), afterZeros.Load())
+	}
+	if afterZeros.Load() < 2 {
+		t.Fatalf("expected broker to reset cursor and re-request after=0 at least twice, got %d", afterZeros.Load())
+	}
+}
+
+type capturingBrokModule struct {
+	mu    sync.Mutex
+	broks []domain.Brok
+}
+
+func (m *capturingBrokModule) Name() string                               { return "capture-plain" }
+func (m *capturingBrokModule) Init(context.Context, map[string]any) error { return nil }
+func (m *capturingBrokModule) Close() error                               { return nil }
+func (m *capturingBrokModule) HandleBroks(_ context.Context, broks []domain.Brok) error {
+	m.mu.Lock()
+	m.broks = append(m.broks, broks...)
+	m.mu.Unlock()
+	return nil
+}
+
+func TestBrokerJsonFileModuleReceivesPlainLongOutput(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	mem := memory.New()
+	defer mem.Close()
+
+	wantLong := buildDiagReport("mod-h1", "HOST", 1)
+	wantSHA := outputcodec.SHA256Hex(wantLong)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	_, blob, ok := mem.OutputCodec().Encode(outputcodec.FamilyKey("host", "check_mod", ""), wantLong)
+	if !ok {
+		t.Fatal("encode zstd failed")
+	}
+
+	var sent atomic.Bool
+	schedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/rpc/broks" {
+			http.NotFound(w, r)
+			return
+		}
+		if sent.CompareAndSwap(false, true) {
+			hp1, _ := json.Marshal(domain.HostStatus{
+				Name: "mod-h1", Realm: "All", State: domain.HostUp, Output: "out-1",
+				CheckCommand: "check_mod", SchedulerName: "sched-mod", UpdatedAt: now,
+			})
+			hp2, _ := json.Marshal(domain.HostStatus{
+				Name: "mod-h1", Realm: "All", State: domain.HostDown, Output: "out-2",
+				CheckCommand: "check_mod", SchedulerName: "sched-mod", UpdatedAt: now.Add(time.Second),
+			})
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				LastSeq:        2,
+				SchedulerEpoch: 1,
+				Broks: []domain.Brok{
+					{Seq: 1, Type: domain.BrokHostStatus, Source: "sched-mod", Timestamp: now, Payload: hp1,
+						LongOutputMode: domain.BrokLongOutputZstd, LongOutputDictID: 0, LongOutputSHA256: wantSHA, LongOutputBlob: blob},
+					{Seq: 2, Type: domain.BrokHostStatus, Source: "sched-mod", Timestamp: now.Add(time.Second), Payload: hp2,
+						LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: wantSHA},
+				},
+			})
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{LastSeq: 2, SchedulerEpoch: 1})
+	}))
+	defer schedSrv.Close()
+
+	mod := &capturingBrokModule{}
+	brk, err := broker.New(broker.Options{
+		Name:   "brk-mod",
+		Token:  "mod-tok",
+		Store:  mem,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := brk.RegisterModule(mod); err != nil {
+		t.Fatalf("RegisterModule: %v", err)
+	}
+	brkSrv := httptest.NewServer(brk.Handler())
+	defer brkSrv.Close()
+
+	cli := rpc.NewClient("mod-tok", 5*time.Second)
+	cli.SetRole(string(domain.RoleArbiter))
+	if err := cli.PushConfig(ctx, brkSrv.URL, rpc.PushConfigRequest{
+		Active:      true,
+		ConfigHash:  "mod-v1",
+		LeaderEpoch: 1,
+		Peers: rpc.PeerDirectory{
+			Schedulers: []rpc.PeerEndpoint{peerEndpointFromURL(t, "sched-mod", domain.RoleScheduler, schedSrv.URL)},
+		},
+	}); err != nil {
+		t.Fatalf("PushConfig: %v", err)
+	}
+
+	runDone := make(chan error, 1)
+	go func() { runDone <- brk.Run(ctx) }()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		mod.mu.Lock()
+		n := len(mod.broks)
+		mod.mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	cancel()
+	<-runDone
+
+	mod.mu.Lock()
+	defer mod.mu.Unlock()
+	if len(mod.broks) < 2 {
+		t.Fatalf("expected module to receive 2 broks, got %d", len(mod.broks))
+	}
+	for i, b := range mod.broks[:2] {
+		if b.LongOutputMode != "" || len(b.LongOutputBlob) != 0 {
+			t.Fatalf("module brok %d still had sidecar metadata: mode=%q blob=%d", i, b.LongOutputMode, len(b.LongOutputBlob))
+		}
+		var hs domain.HostStatus
+		if err := json.Unmarshal(b.Payload, &hs); err != nil {
+			t.Fatal(err)
+		}
+		if hs.LongOutput != wantLong {
+			t.Fatalf("module brok %d LongOutput mismatch: got len=%d want len=%d", i, len(hs.LongOutput), len(wantLong))
+		}
 	}
 }

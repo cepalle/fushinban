@@ -584,4 +584,235 @@ func TestOutputMutualizationContract(t *testing.T, newStore func() (store.Store,
 			t.Fatalf("kept service mismatch: err=%v len=%d/%d", err, len(got.LongOutput), len(keepLong))
 		}
 	})
+
+	t.Run("UnchangedDesyncDoesNotWipeOrPoison", func(t *testing.T) {
+		ctx := context.Background()
+		st := open(t)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		// 1. Unchanged on a missing row returns ErrLongOutputDesync and must not insert a poisoned row.
+		missingPayload, _ := json.Marshal(domain.HostStatus{
+			Name: "desync-missing", Realm: "All", State: domain.HostUp, Output: "up",
+			CheckCommand: "check_desync", SchedulerName: "sched-d", UpdatedAt: now,
+		})
+		err := st.ApplyBrok(ctx, domain.Brok{
+			Seq: 1, Type: domain.BrokHostStatus, Source: "sched-d", Timestamp: now, Payload: missingPayload,
+			LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: outputcodec.SHA256Hex("missing"),
+		})
+		if !errors.Is(err, store.ErrLongOutputDesync) {
+			t.Fatalf("expected ErrLongOutputDesync on missing host row, got %v", err)
+		}
+		if _, gerr := st.GetHost(ctx, "desync-missing"); !errors.Is(gerr, store.ErrNotFound) {
+			t.Fatalf("missing host row must not be inserted on desync, got err=%v", gerr)
+		}
+
+		// 2. Unchanged with mismatched SHA returns ErrLongOutputDesync and preserves existing LongOutput.
+		origLong := buildRepeatingCheckOutput("desync-exist", 3, 45)
+		if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: "desync-exist", Realm: "All", State: domain.HostUp, Output: "orig",
+			LongOutput: origLong, CheckCommand: "check_desync", SchedulerName: "sched-d", UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("UpsertHostStatus desync-exist: %v", err)
+		}
+		mismatchPayload, _ := json.Marshal(domain.HostStatus{
+			Name: "desync-exist", Realm: "All", State: domain.HostDown, Output: "down",
+			CheckCommand: "check_desync", SchedulerName: "sched-d", UpdatedAt: now.Add(time.Second),
+		})
+		err = st.ApplyBrok(ctx, domain.Brok{
+			Seq: 2, Type: domain.BrokHostStatus, Source: "sched-d", Timestamp: now.Add(time.Second), Payload: mismatchPayload,
+			LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: outputcodec.SHA256Hex("different-payload"),
+		})
+		if !errors.Is(err, store.ErrLongOutputDesync) {
+			t.Fatalf("expected ErrLongOutputDesync on SHA mismatch, got %v", err)
+		}
+		got, gerr := st.GetHost(ctx, "desync-exist")
+		if gerr != nil || got.LongOutput != origLong {
+			t.Fatalf("existing LongOutput must be preserved on desync: err=%v len=%d/%d", gerr, len(got.LongOutput), len(origLong))
+		}
+	})
+
+	t.Run("CrossFamilyAndCrossRealmDictIDRejected", func(t *testing.T) {
+		ctx := context.Background()
+		st := open(t)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		dictStore, ok := st.(store.OutputDictionaryStore)
+		if !ok {
+			t.Fatalf("store %T does not implement store.OutputDictionaryStore", st)
+		}
+		encCodec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer encCodec.Close()
+
+		famEU := outputcodec.FamilyKeyForRealm("EU", string(domain.ObjectHost), "check_cf", "")
+		samples := make([][]byte, 20)
+		for i := range samples {
+			samples[i] = []byte(buildRepeatingCheckOutput(fmt.Sprintf("eu-%02d", i), i, 55))
+		}
+		dictEU, err := outputcodec.TrainDictionary(famEU, samples)
+		if err != nil {
+			t.Fatalf("TrainDictionary: %v", err)
+		}
+		if err := dictStore.SaveOutputDictionary(ctx, dictEU); err != nil {
+			t.Fatalf("SaveOutputDictionary: %v", err)
+		}
+		if err := encCodec.RegisterDictionary(dictEU); err != nil {
+			t.Fatalf("RegisterDictionary: %v", err)
+		}
+
+		txt := buildRepeatingCheckOutput("eu-01", 1, 55)
+		dID, blob, ok := encCodec.Encode(famEU, txt)
+		if !ok || dID != dictEU.ID {
+			t.Fatalf("encode failed: ok=%v id=%d want=%d", ok, dID, dictEU.ID)
+		}
+
+		// Wrong realm (US vs EU).
+		usPayload, _ := json.Marshal(domain.HostStatus{
+			Name: "us-node", Realm: "US", State: domain.HostUp, Output: "ok",
+			CheckCommand: "check_cf", SchedulerName: "sched-cf", UpdatedAt: now,
+		})
+		if err := st.ApplyBrok(ctx, domain.Brok{
+			Seq: 1, Type: domain.BrokHostStatus, Source: "sched-cf", Timestamp: now, Payload: usPayload,
+			LongOutputMode: domain.BrokLongOutputZstd, LongOutputDictID: dID, LongOutputSHA256: outputcodec.SHA256Hex(txt), LongOutputBlob: blob,
+		}); err == nil {
+			t.Fatal("expected cross-realm dict_id rejection")
+		}
+
+		// Wrong command family in same realm.
+		otherCmdPayload, _ := json.Marshal(domain.HostStatus{
+			Name: "eu-other", Realm: "EU", State: domain.HostUp, Output: "ok",
+			CheckCommand: "check_other_cmd", SchedulerName: "sched-cf", UpdatedAt: now,
+		})
+		if err := st.ApplyBrok(ctx, domain.Brok{
+			Seq: 2, Type: domain.BrokHostStatus, Source: "sched-cf", Timestamp: now, Payload: otherCmdPayload,
+			LongOutputMode: domain.BrokLongOutputZstd, LongOutputDictID: dID, LongOutputSHA256: outputcodec.SHA256Hex(txt), LongOutputBlob: blob,
+		}); err == nil {
+			t.Fatal("expected cross-family dict_id rejection")
+		}
+	})
+
+	t.Run("InvalidModeAndCorruptBlobRejected", func(t *testing.T) {
+		ctx := context.Background()
+		st := open(t)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		hPayload, _ := json.Marshal(domain.HostStatus{
+			Name: "bad-brok-host", Realm: "All", State: domain.HostUp, Output: "ok",
+			CheckCommand: "check_bad", SchedulerName: "sched-bad", UpdatedAt: now,
+		})
+		if err := st.ApplyBrok(ctx, domain.Brok{
+			Seq: 1, Type: domain.BrokHostStatus, Source: "sched-bad", Timestamp: now, Payload: hPayload,
+			LongOutputMode: "bogus_mode", LongOutputSHA256: outputcodec.SHA256Hex("x"),
+		}); err == nil {
+			t.Fatal("expected unknown LongOutputMode to be rejected")
+		}
+		if err := st.ApplyBrok(ctx, domain.Brok{
+			Seq: 2, Type: domain.BrokHostStatus, Source: "sched-bad", Timestamp: now, Payload: hPayload,
+			LongOutputMode: domain.BrokLongOutputZstd, LongOutputDictID: 0, LongOutputSHA256: outputcodec.SHA256Hex("x"), LongOutputBlob: []byte("not-a-zstd-frame"),
+		}); err == nil {
+			t.Fatal("expected corrupt zstd blob to be rejected")
+		}
+		// Standalone frame submitted with mismatched nonzero dictID must fail.
+		encCodec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer encCodec.Close()
+		_, standaloneBlob, ok := encCodec.Encode("cmd:check_bad", buildRepeatingCheckOutput("bad-h", 1, 45))
+		if !ok {
+			t.Fatal("encode standalone failed")
+		}
+		if err := st.ApplyBrok(ctx, domain.Brok{
+			Seq: 3, Type: domain.BrokHostStatus, Source: "sched-bad", Timestamp: now, Payload: hPayload,
+			LongOutputMode: domain.BrokLongOutputZstd, LongOutputDictID: 55555, LongOutputSHA256: outputcodec.SHA256Hex("x"), LongOutputBlob: standaloneBlob,
+		}); err == nil {
+			t.Fatal("expected dictID mismatch against frame header to be rejected")
+		}
+	})
+
+	t.Run("DeleteOutputDictionaryAndRetentionStats", func(t *testing.T) {
+		ctx := context.Background()
+		st := open(t)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		dictStore, ok := st.(store.OutputDictionaryStore)
+		if !ok {
+			t.Fatalf("store %T does not implement store.OutputDictionaryStore", st)
+		}
+		statsStore, ok := st.(store.MaintenanceStore)
+		if !ok {
+			t.Fatalf("store %T does not implement store.MaintenanceStore", st)
+		}
+		if err := dictStore.DeleteOutputDictionary(ctx, 777777); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("DeleteOutputDictionary missing expected ErrNotFound, got %v", err)
+		}
+
+		// Save an unused dictionary and confirm stats count + delete success.
+		unusedBytes := []byte("unused-dict-bytes-for-delete-contract-test-0123456789")
+		unusedDict := outputcodec.Dictionary{
+			ID:            61001,
+			FamilyKey:     "cmd:check_del_unused",
+			Kind:          outputcodec.DictKindRaw,
+			ContentSHA256: outputcodec.SHA256Hex(string(unusedBytes)),
+			Bytes:         unusedBytes,
+			SampleCount:   4,
+			CreatedAt:     now,
+			LastUsedAt:    now,
+		}
+		if err := dictStore.SaveOutputDictionary(ctx, unusedDict); err != nil {
+			t.Fatalf("SaveOutputDictionary unused: %v", err)
+		}
+		rStats, err := statsStore.GetRetentionStats(ctx)
+		if err != nil {
+			t.Fatalf("GetRetentionStats: %v", err)
+		}
+		if rStats.OutputDictionaryRows < 1 {
+			t.Fatalf("expected OutputDictionaryRows >= 1, got %d", rStats.OutputDictionaryRows)
+		}
+		if err := dictStore.DeleteOutputDictionary(ctx, unusedDict.ID); err != nil {
+			t.Fatalf("DeleteOutputDictionary unused: %v", err)
+		}
+
+		// Train an in-use dictionary and verify deleting it returns ErrConflict.
+		fam := outputcodec.FamilyKey(string(domain.ObjectHost), "check_del_used", "")
+		samples := make([][]byte, 20)
+		for i := range samples {
+			samples[i] = []byte(buildRepeatingCheckOutput(fmt.Sprintf("used-%02d", i), i, 55))
+		}
+		usedDict, err := outputcodec.TrainDictionary(fam, samples)
+		if err != nil {
+			t.Fatalf("TrainDictionary used: %v", err)
+		}
+		if err := dictStore.SaveOutputDictionary(ctx, usedDict); err != nil {
+			t.Fatalf("SaveOutputDictionary used: %v", err)
+		}
+		encCodec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer encCodec.Close()
+		if err := encCodec.RegisterDictionary(usedDict); err != nil {
+			t.Fatal(err)
+		}
+		txt := buildRepeatingCheckOutput("used-01", 1, 55)
+		dID, blob, ok := encCodec.Encode(fam, txt)
+		if !ok || dID != usedDict.ID {
+			t.Fatalf("encode used failed: ok=%v id=%d want=%d", ok, dID, usedDict.ID)
+		}
+		p, _ := json.Marshal(domain.HostStatus{
+			Name: "used-host", Realm: "All", State: domain.HostUp, Output: "ok",
+			CheckCommand: "check_del_used", SchedulerName: "sched-del", UpdatedAt: now,
+		})
+		if err := st.ApplyBrok(ctx, domain.Brok{
+			Seq: 1, Type: domain.BrokHostStatus, Source: "sched-del", Timestamp: now, Payload: p,
+			LongOutputMode: domain.BrokLongOutputZstd, LongOutputDictID: dID, LongOutputSHA256: outputcodec.SHA256Hex(txt), LongOutputBlob: blob,
+		}); err != nil {
+			t.Fatalf("ApplyBrok used: %v", err)
+		}
+		if err := dictStore.DeleteOutputDictionary(ctx, usedDict.ID); !errors.Is(err, store.ErrConflict) {
+			t.Fatalf("expected ErrConflict deleting in-use dict %d, got %v", usedDict.ID, err)
+		}
+	})
 }

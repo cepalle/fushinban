@@ -76,16 +76,19 @@ type Store struct {
 	mu               sync.RWMutex
 	hosts            map[string]domain.HostStatus
 	hostFences       map[string]fenceMark
-	hostLongOutputs  map[string]outputcodec.CompactText
+	hostLongOutputs  map[string]storedLongOutput
 	hostLongHashes   map[string]string
 	hostOutputs      map[string]outputcodec.CompactText
 	services         map[domain.ServiceKey]domain.ServiceStatus
 	serviceFences    map[domain.ServiceKey]fenceMark
-	svcLongOutputs   map[domain.ServiceKey]outputcodec.CompactText
+	svcLongOutputs   map[domain.ServiceKey]storedLongOutput
 	svcLongHashes    map[domain.ServiceKey]string
 	svcOutputs       map[domain.ServiceKey]outputcodec.CompactText
 	outputDicts      map[int32]outputcodec.Dictionary
 	outputCodec      *outputcodec.Codec
+	trainCh          chan outputTrainJob
+	trainCancel      context.CancelFunc
+	trainWG          sync.WaitGroup
 	history          []domain.StateHistoryEntry
 	historyIdemp     map[brokIdempKey]time.Time
 	perfdata         []domain.PerfdataPoint
@@ -144,26 +147,47 @@ var (
 	_ store.FencingEpochStore       = (*Store)(nil)
 	_ store.OutputDictionaryStore   = (*Store)(nil)
 	_ store.OutputCodecProvider     = (*Store)(nil)
+	_ store.CompactRetentionStore   = (*Store)(nil)
 )
 
+// Options configures an in-memory Store.
+type Options struct {
+	DisableOutputCodec bool
+}
+
 func New() *Store {
-	codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
-	if err != nil {
-		panic("memory.New: init outputcodec: " + err.Error())
+	return NewWithOptions(Options{})
+}
+
+func NewWithOptions(opts Options) *Store {
+	var codec *outputcodec.Codec
+	var trainCtx context.Context
+	var trainCancel context.CancelFunc
+	var trainCh chan outputTrainJob
+	if !opts.DisableOutputCodec {
+		var err error
+		codec, err = outputcodec.NewCodec(outputcodec.CodecOptions{})
+		if err != nil {
+			panic("memory.New: init outputcodec: " + err.Error())
+		}
+		trainCtx, trainCancel = context.WithCancel(context.Background())
+		trainCh = make(chan outputTrainJob, outputTrainQueueCap)
 	}
 	s := &Store{
 		hosts:            make(map[string]domain.HostStatus),
 		hostFences:       make(map[string]fenceMark),
-		hostLongOutputs:  make(map[string]outputcodec.CompactText),
+		hostLongOutputs:  make(map[string]storedLongOutput),
 		hostLongHashes:   make(map[string]string),
 		hostOutputs:      make(map[string]outputcodec.CompactText),
 		services:         make(map[domain.ServiceKey]domain.ServiceStatus),
 		serviceFences:    make(map[domain.ServiceKey]fenceMark),
-		svcLongOutputs:   make(map[domain.ServiceKey]outputcodec.CompactText),
+		svcLongOutputs:   make(map[domain.ServiceKey]storedLongOutput),
 		svcLongHashes:    make(map[domain.ServiceKey]string),
 		svcOutputs:       make(map[domain.ServiceKey]outputcodec.CompactText),
 		outputDicts:      make(map[int32]outputcodec.Dictionary),
 		outputCodec:      codec,
+		trainCh:          trainCh,
+		trainCancel:      trainCancel,
 		historyIdemp:     make(map[brokIdempKey]time.Time),
 		perfIdemp:        make(map[perfIdempKey]struct{}),
 		metricCatalog:    make(map[metricCatalogKey]time.Time),
@@ -188,12 +212,20 @@ func New() *Store {
 		alertTerms:       make(map[string]int64),
 		eventSubs:        make(map[uint64]*eventSub),
 	}
-	s.outputCodec.SetLoader(s.GetOutputDictionary)
+	if s.outputCodec != nil {
+		s.outputCodec.SetLoader(s.GetOutputDictionary)
+		s.trainWG.Add(1)
+		go s.runOutputDictTrainer(trainCtx)
+	}
 	return s
 }
 
 func (s *Store) Ping(context.Context) error { return nil }
 func (s *Store) Close() {
+	if s.trainCancel != nil {
+		s.trainCancel()
+	}
+	s.trainWG.Wait()
 	if s.outputCodec != nil {
 		s.outputCodec.Close()
 	}

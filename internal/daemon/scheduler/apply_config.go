@@ -85,7 +85,9 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	}
 	compiledTrigs := d.compileSliceTriggers(req.Slice)
 	brokerURLs := collectBrokerURLs(req.Peers)
-	retHostPre, retSvcPre, takenHostPre, takenSvcPre := precomputeRetentionOutputs(hydrated, &taken)
+	d.setBrokerURLs(brokerURLs)
+	d.prefetchRetentionDicts(ctx, brokerURLs, hydrated)
+	retHostPre, retSvcPre, takenHostPre, takenSvcPre := d.precomputeRetentionOutputs(hydrated, &taken)
 
 	var commit brokCommit
 	d.mu.Lock()
@@ -153,6 +155,7 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	d.svcCfg = newSvcCfg
 	d.svcs = newSvcs
 	d.bpASTs = newBPs
+	d.syncOutputMetaLocked(newHostCfg, newSvcCfg)
 
 	d.rebuildFreshnessIndexLocked(newHostCfg, newSvcCfg)
 	d.rebuildActiveDowntimeIndexLocked()

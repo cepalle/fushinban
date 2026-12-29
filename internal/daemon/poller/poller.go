@@ -174,7 +174,7 @@ func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 		BatchErrMsg:    "submit check result batch failed",
 		RequestID:      func(res domain.CheckResult) string { return res.RequestID },
 		ItemSize: func(res domain.CheckResult) int {
-			return 256 + len(res.Output) + len(res.LongOutput) + len(res.PerfdataRaw) + len(res.Perfdata)*96
+			return 512 + 2*(len(res.Output)+len(res.LongOutput)+len(res.PerfdataRaw)+len(res.Error)) + len(res.HostName) + len(res.ServiceDesc) + len(res.Perfdata)*128
 		},
 		Submit: func(ctx context.Context, schedURL string, batch []domain.CheckResult) error {
 			le, se := d.epochsForSchedulerURL(schedURL)

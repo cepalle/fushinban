@@ -795,3 +795,362 @@ func TestCodecConcurrentCloseAndEncodeDecode(t *testing.T) {
 	codec.Close() // Idempotent.
 	wg.Wait()
 }
+
+func TestCodecEncoderMemoryBounded(t *testing.T) {
+	codec, err := NewCodec(CodecOptions{MaxCachedDicts: 64})
+	if err != nil {
+		t.Fatalf("NewCodec: %v", err)
+	}
+	defer codec.Close()
+
+	// 1. Oversized payloads > MaxDecompressedBytes must be rejected.
+	oversized := strings.Repeat("A", MaxDecompressedBytes+1)
+	if _, _, ok := codec.Encode("cmd:big", oversized); ok {
+		t.Fatal("expected Encode to reject payload > MaxDecompressedBytes")
+	}
+
+	// 2. Output slices are cloned independently of pooled scratch buffers (>= 8 KiB).
+	sample := makeSyntheticCustomOutput("clip-01", 1)
+	_, blob, ok := codec.Encode("cmd:clip", sample)
+	if !ok {
+		t.Fatal("expected standalone Encode success")
+	}
+	// bytes.Clone rounds up to Go's malloc size class (e.g. 4913 -> 5376), never retaining the pooled scratch buffer.
+	if maxCap := len(blob) + len(blob)/4 + 64; cap(blob) > maxCap {
+		t.Fatalf("expected cloned standalone blob not to retain scratch buffer: cap=%d len=%d maxCap=%d", cap(blob), len(blob), maxCap)
+	}
+
+	// 3. Caching 64 dictionaries encodes clipped blobs and keeps encoder pool bounded.
+	for i := range 64 {
+		fk := fmt.Sprintf("cmd:bounded_%02d", i)
+		raw := []byte(makeSyntheticCustomOutput(fmt.Sprintf("bnd-%02d", i), i))
+		d := Dictionary{
+			ID:            DeterministicDictID(fk, raw),
+			FamilyKey:     fk,
+			Kind:          DictKindRaw,
+			ContentSHA256: SHA256Hex(string(raw)),
+			Bytes:         raw,
+			SampleCount:   8,
+		}
+		if err := codec.RegisterDictionary(d); err != nil {
+			t.Fatalf("RegisterDictionary %d: %v", i, err)
+		}
+		id, dBlob, ok := codec.Encode(fk, string(raw))
+		if !ok || id != d.ID {
+			t.Fatalf("Encode %d failed: ok=%v id=%d want=%d", i, ok, id, d.ID)
+		}
+		if maxCap := len(dBlob) + len(dBlob)/4 + 64; cap(dBlob) > maxCap {
+			t.Fatalf("expected cloned dict blob not to retain scratch buffer for dict %d: cap=%d len=%d maxCap=%d", i, cap(dBlob), len(dBlob), maxCap)
+		}
+	}
+	stats := codec.Stats()
+	if stats.DictCount != 64 || stats.EncodeDictHits != 64 {
+		t.Fatalf("unexpected codec stats: %+v", stats)
+	}
+}
+
+func TestTrainDictionaryRedactsSecrets(t *testing.T) {
+	secrets := []string{
+		"SuperSecretPassword123!",
+		"eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturepart123456",
+		"AKIAIOSFODNN7EXAMPLE",
+		"ghp_1234567890abcdefghijklmnopqrstuvwx",
+		"userpass987654",
+		"bearer-secret-token-xyz",
+		"MIIEowIBAAKCAQEAsecretkeymaterial",
+	}
+	samples := make([][]byte, 20)
+	for i := range samples {
+		var b strings.Builder
+		b.WriteString(makeSyntheticCustomOutput(fmt.Sprintf("sec-%02d", i), i))
+		fmt.Fprintf(&b, "\npassword=%s\n", secrets[0])
+		fmt.Fprintf(&b, "Authorization: Bearer %s\n", secrets[5])
+		fmt.Fprintf(&b, "dsn=postgres://appuser:%s@db.internal:5432/prod\n", secrets[4])
+		fmt.Fprintf(&b, "jwt=%s\n", secrets[1])
+		fmt.Fprintf(&b, "aws_key=%s\n", secrets[2])
+		fmt.Fprintf(&b, "gh_token=%s\n", secrets[3])
+		fmt.Fprintf(&b, "-----BEGIN RSA PRIVATE KEY-----\n%s\n-----END RSA PRIVATE KEY-----\n", secrets[6])
+		samples[i] = []byte(b.String())
+	}
+
+	fk := FamilyKey("service", "check_secrets", "Secrets")
+	d, err := TrainDictionary(fk, samples)
+	if err != nil {
+		t.Fatalf("TrainDictionary: %v", err)
+	}
+	rawDictStr := string(d.Bytes)
+	for _, sec := range secrets {
+		if strings.Contains(rawDictStr, sec) {
+			t.Fatalf("trained dictionary (%s) leaked secret %q", d.Kind, sec)
+		}
+	}
+}
+
+func TestFamilyKeyRealmIsolationAndEdgeCases(t *testing.T) {
+	tests := []struct {
+		realm, obj, cmd, desc, want string
+	}{
+		{"", "service", "/usr/lib/nagios/plugins/check_http -H web", "HTTP", "cmd:check_http"},
+		{"All", "service", "/usr/lib/nagios/plugins/check_http -H web", "HTTP", "cmd:check_http"},
+		{"all", "host", "check_ping!100,20%", "PING", "cmd:check_ping"},
+		{"EU-West", "service", "check_http!-H web", "HTTP", "r:eu-west:cmd:check_http"},
+		{"US", "host", "check_nrpe!check_load", "LOAD", "r:us:host:check_nrpe"},
+		{"EU", "service", "python3 /opt/checks/app.py --flag", "App Health", "r:eu:svc:python3:app health"},
+		{"", "service", "sudo /usr/bin/env bash /opt/checks/run.sh", "Disk Check", "svc:sudo:disk check"},
+	}
+	for _, tc := range tests {
+		got := FamilyKeyForRealm(tc.realm, tc.obj, tc.cmd, tc.desc)
+		if got != tc.want {
+			t.Errorf("FamilyKeyForRealm(%q, %q, %q, %q) = %q, want %q", tc.realm, tc.obj, tc.cmd, tc.desc, got, tc.want)
+		}
+	}
+
+	// Ensure 128-byte truncation never splits a multi-byte UTF-8 rune.
+	longUTF8Desc := strings.Repeat("é", 120)
+	fk := FamilyKeyForRealm("eu", "service", "check_nrpe!x", longUTF8Desc)
+	if len(fk) > maxFamilyKeyBytes {
+		t.Fatalf("FamilyKeyForRealm exceeded %d bytes: %d", maxFamilyKeyBytes, len(fk))
+	}
+	if !strings.HasPrefix(fk, "r:eu:svc:check_nrpe:") {
+		t.Fatalf("unexpected prefix: %q", fk)
+	}
+	for i := 0; i < len(fk); {
+		r, sz := []rune(fk[i:])[0], len(string([]rune(fk[i:])[0]))
+		if r == '\uFFFD' || sz == 0 {
+			t.Fatalf("invalid UTF-8 after truncation in %q", fk)
+		}
+		i += sz
+	}
+}
+
+func TestCodecLoadDictContextCancellationNoPoison(t *testing.T) {
+	raw := []byte(makeSyntheticCustomOutput("sf-01", 1))
+	dictID := DeterministicDictID("cmd:sf", raw)
+	expectedDict := Dictionary{
+		ID:            dictID,
+		FamilyKey:     "cmd:sf",
+		Kind:          DictKindRaw,
+		ContentSHA256: SHA256Hex(string(raw)),
+		Bytes:         raw,
+		SampleCount:   8,
+	}
+
+	encCodec, err := NewCodec(CodecOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encCodec.Close()
+	if err := encCodec.RegisterDictionary(expectedDict); err != nil {
+		t.Fatal(err)
+	}
+	_, blob, ok := encCodec.Encode("cmd:sf", string(raw))
+	if !ok {
+		t.Fatal("encode failed")
+	}
+
+	decCodec, err := NewCodec(CodecOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decCodec.Close()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var loads atomic.Int32
+	decCodec.SetLoader(func(ctx context.Context, id int32) (*Dictionary, error) {
+		if loads.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			cp := expectedDict
+			return &cp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	err1Ch := make(chan error, 1)
+	go func() {
+		_, err := decCodec.Decode(ctx1, dictID, blob)
+		err1Ch <- err
+	}()
+	<-started
+
+	err2Ch := make(chan error, 1)
+	val2Ch := make(chan string, 1)
+	go func() {
+		got, err := decCodec.Decode(context.Background(), dictID, blob)
+		val2Ch <- got
+		err2Ch <- err
+	}()
+
+	// Cancel the first caller while loader is in flight; sibling MUST still succeed.
+	cancel1()
+	if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected caller 1 context.Canceled, got %v", err)
+	}
+	close(release)
+	if err := <-err2Ch; err != nil {
+		t.Fatalf("expected caller 2 to succeed despite caller 1 cancellation, got %v", err)
+	}
+	if got := <-val2Ch; got != string(raw) {
+		t.Fatalf("caller 2 decoded mismatch")
+	}
+	if loads.Load() != 1 {
+		t.Fatalf("expected singleflight loader call count 1, got %d", loads.Load())
+	}
+}
+
+func TestCodecDriftDetectionAndBackoff(t *testing.T) {
+	fk := FamilyKey("service", "check_drift_probe", "Drift")
+	samples := make([][]byte, 20)
+	for i := range samples {
+		samples[i] = []byte(makeSyntheticCustomOutput(fmt.Sprintf("drift-%02d", i), i))
+	}
+	d, err := TrainDictionary(fk, samples)
+	if err != nil {
+		t.Fatalf("TrainDictionary: %v", err)
+	}
+
+	codec, err := NewCodec(CodecOptions{
+		TrainMinSamples: 2,
+		RetrainCooldown: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer codec.Close()
+	if err := codec.RegisterDictionary(d); err != nil {
+		t.Fatal(err)
+	}
+	if codec.NeedsSample(fk) {
+		t.Fatal("freshly registered dict should not need samples")
+	}
+
+	// Encode completely unrelated repeating data: dict offers no >=5% win over standalone,
+	// so after driftFailThreshold probes (driftProbeInterval * driftFailThreshold encodes)
+	// NeedsSample flips back to true.
+	drifted := strings.Repeat("ZZZZ-UNRELATED-DRIFT-LINE-9876543210\n", 80)
+	for range driftProbeInterval * driftFailThreshold {
+		codec.Encode(fk, drifted)
+	}
+	if !codec.NeedsSample(fk) {
+		t.Fatal("expected NeedsSample=true after consecutive drift probe failures")
+	}
+
+	// Verify exponential backoff grows on repeated MarkTrainingDone(false).
+	codec.MarkTrainingDone(fk, false)
+	codec.mu.Lock()
+	c1 := time.Until(codec.samples[fk].cooldownUntil)
+	codec.mu.Unlock()
+	codec.MarkTrainingDone(fk, false)
+	codec.mu.Lock()
+	c2 := time.Until(codec.samples[fk].cooldownUntil)
+	codec.mu.Unlock()
+	if c2 <= c1 {
+		t.Fatalf("expected exponential backoff cooldown growth: first=%v second=%v", c1, c2)
+	}
+}
+
+func TestTokenizerEdgeCases(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		host  string
+	}{
+		{
+			name:  "bytes suffix and scientific notation not swallowed as hex",
+			input: strings.Repeat("size=12345678B delta=1234567e-3 steady_state=ok ", 25),
+			host:  "srv-01",
+		},
+		{
+			name:  "CSV and JSON arrays preserve punctuation",
+			input: strings.Repeat("csv=1,2,3 json=[10,20] fr=42,5ms ", 25),
+			host:  "srv-01",
+		},
+		{
+			name:  "IPv6 and MAC addresses",
+			input: strings.Repeat("peer=fe80::1ff:fe23:4567:890a mac=aa:bb:cc:dd:ee:ff ok ", 25),
+			host:  "srv-01",
+		},
+		{
+			name:  "generic hostHint ignored without corrupting output",
+			input: strings.Repeat("status=ok app=ok host=ok state=ok ", 30),
+			host:  "ok",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Compact(tc.input, tc.host)
+			if got := c.String(); got != tc.input || !c.EqualString(tc.input) {
+				t.Fatalf("round-trip mismatch for %s", tc.name)
+			}
+			if tc.name == "bytes suffix and scientific notation not swallowed as hex" {
+				tpl := strings.Join(func() []string {
+					out := make([]string, len(c.chunks))
+					for i, ch := range c.chunks {
+						out[i] = ch.Value()
+					}
+					return out
+				}(), "|")
+				if !strings.Contains(tpl, "B ") || !strings.Contains(tpl, "delta=") {
+					t.Fatalf("expected unit B and label preserved, got template %q", tpl)
+				}
+			}
+			if tc.name == "CSV and JSON arrays preserve punctuation" {
+				tpl := c.chunks[0].Value()
+				if !strings.Contains(tpl, "csv=") || !strings.Contains(tpl, "[") || !strings.Contains(tpl, "]") || !strings.Contains(tpl, ",") {
+					t.Fatalf("expected CSV/JSON punctuation preserved, got template %q", tpl)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileDictionariesPinnedKeptForDecode(t *testing.T) {
+	fk := FamilyKey("service", "check_pin", "Pin")
+	raw1 := []byte(makeSyntheticCustomOutput("pin-v1", 1))
+	raw2 := []byte(makeSyntheticCustomOutput("pin-v2", 2))
+	t1 := time.Now().UTC().Add(-time.Hour)
+	t2 := time.Now().UTC()
+	d1 := Dictionary{ID: DeterministicDictID(fk, raw1), FamilyKey: fk, Kind: DictKindRaw, ContentSHA256: SHA256Hex(string(raw1)), Bytes: raw1, CreatedAt: t1, LastUsedAt: t1}
+	d2 := Dictionary{ID: DeterministicDictID(fk, raw2), FamilyKey: fk, Kind: DictKindRaw, ContentSHA256: SHA256Hex(string(raw2)), Bytes: raw2, CreatedAt: t2, LastUsedAt: t2}
+
+	codec, err := NewCodec(CodecOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer codec.Close()
+	if err := codec.RegisterDictionary(d1); err != nil {
+		t.Fatal(err)
+	}
+	encID, blob1, ok := codec.Encode(fk, string(raw1))
+	if !ok || encID != d1.ID {
+		t.Fatalf("encode with d1 failed: ok=%v id=%d", ok, encID)
+	}
+
+	// Reconcile active_only with d2 while d1 is pinned by live blobs:
+	// ActiveDictID switches to d2, yet d1 remains cached & decodable.
+	codec.ReconcileDictionaries([]Dictionary{d2}, map[int32]struct{}{d1.ID: {}})
+	if got := codec.ActiveDictID(fk); got != d2.ID {
+		t.Fatalf("expected ActiveDictID=%d, got %d", d2.ID, got)
+	}
+	if !codec.HasDict(d1.ID) {
+		t.Fatal("expected pinned dict d1 to remain cached for decoding")
+	}
+	dec1, err := codec.Decode(context.Background(), d1.ID, blob1)
+	if err != nil || dec1 != string(raw1) {
+		t.Fatalf("decode with pinned d1 failed: err=%v", err)
+	}
+
+	// Reconcile with empty desired and no pins: clears ActiveDictID and evicts d1 & d2.
+	codec.ReconcileDictionaries(nil, nil)
+	if got := codec.ActiveDictID(fk); got != 0 {
+		t.Fatalf("expected ActiveDictID=0 after empty reconcile, got %d", got)
+	}
+	if codec.HasDict(d1.ID) || codec.HasDict(d2.ID) {
+		t.Fatal("expected unpinned dicts evicted after empty reconcile")
+	}
+}

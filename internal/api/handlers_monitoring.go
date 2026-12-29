@@ -149,10 +149,12 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		history   []domain.StateHistoryEntry
 		metrics   []string
 	)
+	q := r.URL.Query()
+	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
 	g, gCtx := errgroup.WithContext(r.Context())
 	g.Go(func() error {
 		var qErr error
-		services, qErr = s.stateStore.ListServices(gCtx, store.ServiceFilter{HostName: name, OmitLongOutput: true})
+		services, qErr = s.stateStore.ListServices(gCtx, store.ServiceFilter{HostName: name, OmitLongOutput: !includeLong})
 		return qErr
 	})
 	g.Go(func() error {

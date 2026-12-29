@@ -83,10 +83,18 @@ type pendingBrok struct {
 	longOutputSHA256     string
 	longOutputFamily     string
 	longOutputPlain      string
+	longOutputDictID     int32
+	longOutputBlob       []byte
 	longOutputCompact    outputcodec.CompactText
 	longOutputHasCompact bool
 	outputCompact        outputcodec.CompactText
 	outputHasCompact     bool
+	hasCommitLongMeta    bool
+	clearCommitLongMeta  bool
+	commitObjType        domain.ObjectType
+	commitHost           string
+	commitSvc            string
+	commitLongMeta       lastBrokLongMeta
 }
 
 type brokSlot struct {
@@ -114,20 +122,55 @@ func (d *Daemon) beginBrokCommitLocked(items []pendingBrok) brokCommit {
 }
 
 // finishBrokCommit marshals JSON completely outside all locks, waits for prior
-// commits in exact causal order, and appends into brokRing under brokMu.
+// commits in exact causal order, appends into brokRing under brokMu, and updates
+// lastBrokLong metadata ONLY after the brok is actually committed to brokRing.
 func (d *Daemon) finishBrokCommit(c brokCommit) {
 	if c.slot == nil {
 		return
 	}
 
+	type commitUpdate struct {
+		objType domain.ObjectType
+		host    string
+		svc     string
+		meta    lastBrokLongMeta
+		set     bool
+		clear   bool
+	}
 	marshaled := make([]domain.Brok, 0, len(c.items))
+	updates := make([]commitUpdate, 0, len(c.items))
+	failedClears := make([]commitUpdate, 0)
 	for _, item := range c.items {
-		brok, err := d.marshalPendingBrok(item)
+		brok, actualMeta, hasMeta, err := d.marshalPendingBrok(item)
 		if err != nil {
 			d.logger.Error("failed to marshal brok payload", "type", item.typ, "err", err)
+			if item.hasCommitLongMeta || item.clearCommitLongMeta {
+				failedClears = append(failedClears, commitUpdate{
+					objType: item.commitObjType,
+					host:    item.commitHost,
+					svc:     item.commitSvc,
+					clear:   true,
+				})
+			}
 			continue
 		}
 		marshaled = append(marshaled, brok)
+		if hasMeta {
+			updates = append(updates, commitUpdate{
+				objType: item.commitObjType,
+				host:    item.commitHost,
+				svc:     item.commitSvc,
+				meta:    actualMeta,
+				set:     true,
+			})
+		} else if item.clearCommitLongMeta {
+			updates = append(updates, commitUpdate{
+				objType: item.commitObjType,
+				host:    item.commitHost,
+				svc:     item.commitSvc,
+				clear:   true,
+			})
+		}
 	}
 
 	var endSeq uint64
@@ -135,6 +178,7 @@ func (d *Daemon) finishBrokCommit(c brokCommit) {
 		<-c.prev.done
 		endSeq = c.prev.endSeq
 	}
+	committed := false
 	if len(marshaled) > 0 && d.activeGen.Load() == c.gen && (d.activeAtomic.Load() || d.draining.Load()) {
 		d.brokMu.Lock()
 		for i := range marshaled {
@@ -143,8 +187,38 @@ func (d *Daemon) finishBrokCommit(c brokCommit) {
 		endSeq = d.brokSeq
 		d.brokMu.Unlock()
 		d.statBroksEmitted.Add(int64(len(marshaled)))
+		committed = true
 	} else if c.prev == nil {
 		endSeq = d.lastBrokSeq()
+	}
+
+	if len(failedClears) > 0 || (committed && len(updates) > 0) {
+		d.brokMetaMu.Lock()
+		for _, u := range failedClears {
+			if u.objType == domain.ObjectHost {
+				delete(d.hostLastBrokLong, u.host)
+			} else {
+				delete(d.svcLastBrokLong, domain.ServiceKey{HostName: u.host, Description: u.svc})
+			}
+		}
+		if committed {
+			for _, u := range updates {
+				if u.set {
+					if u.objType == domain.ObjectHost {
+						d.hostLastBrokLong[u.host] = u.meta
+					} else {
+						d.svcLastBrokLong[domain.ServiceKey{HostName: u.host, Description: u.svc}] = u.meta
+					}
+				} else if u.clear {
+					if u.objType == domain.ObjectHost {
+						delete(d.hostLastBrokLong, u.host)
+					} else {
+						delete(d.svcLastBrokLong, domain.ServiceKey{HostName: u.host, Description: u.svc})
+					}
+				}
+			}
+		}
+		d.brokMetaMu.Unlock()
 	}
 	c.slot.endSeq = endSeq
 	close(c.slot.done)
@@ -184,6 +258,11 @@ func appendPerfdataPending(pending *[]pendingBrok, hostName, svcDesc string, met
 		ts:      ts,
 		payload: domain.PerfdataBatchPayload{Points: pts},
 	})
+}
+
+// LastBrokSeq returns the latest emitted brok sequence number without building an InitialSync snapshot.
+func (d *Daemon) LastBrokSeq() uint64 {
+	return d.lastBrokSeq()
 }
 
 // FetchBroks returns broks strictly after seq in O(returned) time using brokMu (without blocking
@@ -288,7 +367,7 @@ func (d *Daemon) buildInitialSyncBatch() rpc.BrokBatchResponse {
 	}
 	d.mu.Unlock()
 
-	materializeInitialSync(initJob)
+	d.finalizeInitialSyncPayload(initJob)
 	raw, err := json.Marshal(initJob.payload)
 	var seq uint64
 	if prev != nil {

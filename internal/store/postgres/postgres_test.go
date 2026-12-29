@@ -61,11 +61,23 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 		if len(cols) != expectedSelect {
 			t.Fatalf("%s selectCols has %d columns, want %d", name, len(cols), expectedSelect)
 		}
-		if got := len(placeholderRe.FindAllString(hotSQL, -1)); got != expectedHot {
-			t.Fatalf("%s hot upsert has %d placeholders, want %d", name, got, expectedHot)
+		distinctPlaceholders := func(sql string) int {
+			seen := make(map[string]struct{})
+			for _, m := range placeholderRe.FindAllString(sql, -1) {
+				seen[m] = struct{}{}
+			}
+			for i := 1; i <= len(seen); i++ {
+				if _, ok := seen[fmt.Sprintf("$%d", i)]; !ok {
+					t.Fatalf("%s SQL placeholder sequence missing $%d (seen=%d)", name, i, len(seen))
+				}
+			}
+			return len(seen)
 		}
-		if got := len(placeholderRe.FindAllString(metaSQL, -1)); got != expectedMeta {
-			t.Fatalf("%s metadata upsert has %d placeholders, want %d", name, got, expectedMeta)
+		if got := distinctPlaceholders(hotSQL); got != expectedHot {
+			t.Fatalf("%s hot upsert has %d distinct placeholders, want %d", name, got, expectedHot)
+		}
+		if got := distinctPlaceholders(metaSQL); got != expectedMeta {
+			t.Fatalf("%s metadata upsert has %d distinct placeholders, want %d", name, got, expectedMeta)
 		}
 		for _, wantCol := range metaCols {
 			colRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(wantCol) + `\b`)
@@ -92,9 +104,9 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 		}
 	}
 
-	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 55, 43, 16,
+	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 55, 44, 16,
 		[]string{"alias", "address", "host_groups", "parents", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 56, 46, 16,
+	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 56, 47, 16,
 		[]string{"display_name", "service_groups", "bp_rule", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
 	if got := len(splitTopLevelCols(hostListSelectCols)); got != 55 {
 		t.Fatalf("hostListSelectCols has %d columns, want 55", got)
@@ -363,26 +375,25 @@ func TestEncodeLongOutputForWrite_AndNilClose(t *testing.T) {
 	defer s.Close()
 
 	// Empty string clears all columns.
-	if p, id, blob, sha := s.encodeLongOutputForWrite(ctx, "cmd:test", "", nil); p != "" || id != 0 || len(blob) != 0 || sha != "" {
-		t.Fatalf("empty encode mismatch: p=%q id=%d blob=%d sha=%q", p, id, len(blob), sha)
+	if p, id, blob, sha, unch, err := s.encodeLongOutputForWrite(ctx, "cmd:test", "", nil); err != nil || unch || p != "" || id != 0 || len(blob) != 0 || sha != "" {
+		t.Fatalf("empty encode mismatch: p=%q id=%d blob=%d sha=%q unch=%v err=%v", p, id, len(blob), sha, unch, err)
 	}
 
 	// Short text stays plaintext with non-nil empty blob slice.
 	short := "short detail"
-	if p, id, blob, sha := s.encodeLongOutputForWrite(ctx, "cmd:test", short, nil); p != short || id != 0 || blob == nil || len(blob) != 0 || sha != outputcodec.SHA256Hex(short) {
-		t.Fatalf("short encode mismatch: p=%q id=%d blobNil=%v len=%d sha=%q", p, id, blob == nil, len(blob), sha)
+	if p, id, blob, sha, unch, err := s.encodeLongOutputForWrite(ctx, "cmd:test", short, nil); err != nil || unch || p != short || id != 0 || blob == nil || len(blob) != 0 || sha != outputcodec.SHA256Hex(short) {
+		t.Fatalf("short encode mismatch: p=%q id=%d blobNil=%v len=%d sha=%q unch=%v err=%v", p, id, blob == nil, len(blob), sha, unch, err)
 	}
 
-	// Unchanged sidecar returns empty plaintext/blob with hash.
+	// Unchanged sidecar returns isUnchanged=true with empty plaintext/blob and hash.
 	wantSHA := outputcodec.SHA256Hex("sample")
-	if p, id, blob, sha := s.encodeLongOutputForWrite(ctx, "cmd:test", "ignored", &preEncodedLongOutput{mode: domain.BrokLongOutputUnchanged, sha256: wantSHA}); p != "" || id != 0 || blob == nil || len(blob) != 0 || sha != wantSHA {
-		t.Fatalf("unchanged encode mismatch: p=%q id=%d blobNil=%v sha=%q", p, id, blob == nil, sha)
+	if p, id, blob, sha, unch, err := s.encodeLongOutputForWrite(ctx, "cmd:test", "ignored", &preEncodedLongOutput{mode: domain.BrokLongOutputUnchanged, sha256: wantSHA}); err != nil || !unch || p != "" || id != 0 || blob == nil || len(blob) != 0 || sha != wantSHA {
+		t.Fatalf("unchanged encode mismatch: p=%q id=%d blobNil=%v sha=%q unch=%v err=%v", p, id, blob == nil, sha, unch, err)
 	}
 
-	// Pre-encoded dictID > 0 passes through untouched without decompressing.
-	opaque := []byte("opaque-not-zstd")
-	if p, id, blob, sha := s.encodeLongOutputForWrite(ctx, "cmd:test", "", &preEncodedLongOutput{mode: domain.BrokLongOutputZstd, dictID: 54321, sha256: wantSHA, blob: opaque}); p != "" || id != 54321 || !bytes.Equal(blob, opaque) || sha != wantSHA {
-		t.Fatalf("dict passthrough mismatch: p=%q id=%d blob=%q sha=%q", p, id, blob, sha)
+	// Corrupt non-Zstd blob is rejected with ErrValidation.
+	if _, _, _, _, _, err := s.encodeLongOutputForWrite(ctx, "cmd:test", "", &preEncodedLongOutput{mode: domain.BrokLongOutputZstd, dictID: 54321, sha256: wantSHA, blob: []byte("opaque-not-zstd")}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("expected ErrValidation for invalid zstd frame, got %v", err)
 	}
 
 	// Standalone zstd blob is upgraded to active family dictionary when available.
@@ -409,18 +420,38 @@ func TestEncodeLongOutputForWrite_AndNilClose(t *testing.T) {
 	if !ok {
 		t.Fatal("expected standalone compression to shrink target")
 	}
-	p, id, upgradedBlob, sha := s.encodeLongOutputForWrite(ctx, fam, "", &preEncodedLongOutput{
+	p, id, upgradedBlob, sha, unch, err := s.encodeLongOutputForWrite(ctx, fam, "", &preEncodedLongOutput{
 		mode:   domain.BrokLongOutputZstd,
 		dictID: 0,
 		sha256: targetSHA,
 		blob:   standaloneBlob,
 	})
-	if p != "" || id != dict.ID || sha != targetSHA || len(upgradedBlob) == 0 {
-		t.Fatalf("expected standalone upgrade to dict %d, got p=%q id=%d len=%d sha=%q", dict.ID, p, id, len(upgradedBlob), sha)
+	if err != nil || unch || p != "" || id != dict.ID || sha != targetSHA || len(upgradedBlob) == 0 {
+		t.Fatalf("expected standalone upgrade to dict %d, got p=%q id=%d len=%d sha=%q unch=%v err=%v", dict.ID, p, id, len(upgradedBlob), sha, unch, err)
 	}
 	decoded, err := codec.Decode(ctx, id, upgradedBlob)
 	if err != nil || decoded != target {
 		t.Fatalf("upgraded blob decode mismatch: err=%v eq=%v", err, decoded == target)
+	}
+
+	// Pre-encoded dictID > 0 matching cached family passes through untouched.
+	if p2, id2, blob2, sha2, unch2, err2 := s.encodeLongOutputForWrite(ctx, fam, "", &preEncodedLongOutput{
+		mode:   domain.BrokLongOutputZstd,
+		dictID: dict.ID,
+		sha256: targetSHA,
+		blob:   upgradedBlob,
+	}); err2 != nil || unch2 || p2 != "" || id2 != dict.ID || !bytes.Equal(blob2, upgradedBlob) || sha2 != targetSHA {
+		t.Fatalf("dict passthrough mismatch: p=%q id=%d blobLen=%d sha=%q unch=%v err=%v", p2, id2, len(blob2), sha2, unch2, err2)
+	}
+
+	// Cross-family dictID is rejected with ErrValidation.
+	if _, _, _, _, _, err := s.encodeLongOutputForWrite(ctx, "cmd:other_family", "", &preEncodedLongOutput{
+		mode:   domain.BrokLongOutputZstd,
+		dictID: dict.ID,
+		sha256: targetSHA,
+		blob:   upgradedBlob,
+	}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("expected ErrValidation for cross-family dict, got %v", err)
 	}
 }
 
@@ -2002,5 +2033,187 @@ func TestPostgresStore_OutputDictionaryLazyLoadAndRetention(t *testing.T) {
 	}
 	if _, err := stA.GetOutputDictionary(ctx, dict2.ID); err != nil {
 		t.Fatalf("expected newest dict2 (%d) to be kept, err=%v", dict2.ID, err)
+	}
+}
+
+func TestPoolMaxConns1NoDeadlockOnLazyDictDecode(t *testing.T) {
+	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var suffix [4]byte
+	_, _ = rand.Read(suffix[:])
+	schema := "test_pool1_" + hex.EncodeToString(suffix[:])
+
+	adminPool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("admin pgxpool.New: %v", err)
+	}
+	defer adminPool.Close()
+	if _, err := adminPool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("CREATE SCHEMA %s: %v", schema, err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+	}()
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	scopedDSN := dsn + sep + "search_path=" + schema
+
+	stWriter, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open stWriter: %v", err)
+	}
+	defer stWriter.Close()
+
+	makeReport := func(i int) string {
+		var b strings.Builder
+		for line := range 60 {
+			fmt.Fprintf(&b, "[OK] node-%02d subsystem=pool1 line=%d rss=%dMB status=steady_state_replication\n", i, line, 200+line)
+		}
+		return b.String()
+	}
+	fk := outputcodec.FamilyKey(string(domain.ObjectHost), "check_pool1", "")
+	samples := make([][]byte, 20)
+	for i := range samples {
+		samples[i] = []byte(makeReport(i))
+	}
+	d, err := outputcodec.TrainDictionary(fk, samples)
+	if err != nil {
+		t.Fatalf("TrainDictionary: %v", err)
+	}
+	if err := stWriter.SaveOutputDictionary(ctx, d); err != nil {
+		t.Fatalf("SaveOutputDictionary: %v", err)
+	}
+	if err := stWriter.OutputCodec().RegisterDictionary(d); err != nil {
+		t.Fatalf("RegisterDictionary: %v", err)
+	}
+	wantText := makeReport(99)
+	if err := stWriter.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "pool1-host", Realm: "All", State: domain.HostUp, Output: "OK",
+		LongOutput: wantText, CheckCommand: "check_pool1", UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("UpsertHostStatus: %v", err)
+	}
+
+	// Open a separate pool strictly capped at MaxConns = 1 with an empty codec cache.
+	cfg, err := pgxpool.ParseConfig(scopedDSN)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v", err)
+	}
+	cfg.MaxConns = 1
+	pool1, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("pgxpool.NewWithConfig(MaxConns=1): %v", err)
+	}
+	defer pool1.Close()
+
+	freshCodec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer freshCodec.Close()
+	stReader := &Store{pool: pool1, outputCodec: freshCodec}
+	freshCodec.SetLoader(stReader.GetOutputDictionary)
+
+	// Must NOT deadlock even with MaxConns=1 and cold codec cache.
+	hosts, err := stReader.ListHosts(ctx, store.HostFilter{OmitLongOutput: false})
+	if err != nil {
+		t.Fatalf("ListHosts on MaxConns=1: %v", err)
+	}
+	if len(hosts) != 1 || hosts[0].LongOutput != wantText {
+		t.Fatalf("ListHosts decode mismatch: len=%d gotLen=%d wantLen=%d", len(hosts), len(hosts[0].LongOutput), len(wantText))
+	}
+
+	freshCodec.EvictDictionary(d.ID)
+	snap, err := stReader.LoadRetention(ctx, nil)
+	if err != nil {
+		t.Fatalf("LoadRetention on MaxConns=1: %v", err)
+	}
+	if len(snap.Hosts) != 1 || snap.Hosts[0].LongOutput != wantText {
+		t.Fatalf("LoadRetention decode mismatch: len=%d", len(snap.Hosts))
+	}
+}
+
+func TestPruneOutputDictionariesDecoupledFromPerfdata(t *testing.T) {
+	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	var suffix [4]byte
+	_, _ = rand.Read(suffix[:])
+	schema := "test_prunedec_" + hex.EncodeToString(suffix[:])
+
+	adminPool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("admin pgxpool.New: %v", err)
+	}
+	defer adminPool.Close()
+	if _, err := adminPool.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatalf("CREATE SCHEMA %s: %v", schema, err)
+	}
+	defer func() {
+		_, _ = adminPool.Exec(context.Background(), "DROP SCHEMA IF EXISTS "+schema+" CASCADE")
+	}()
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	scopedDSN := dsn + sep + "search_path=" + schema
+
+	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	fam := "cmd:check_decoupled"
+	saveOld := func(tag string, age time.Duration) int32 {
+		b := []byte("decoupled-dict-" + tag + strings.Repeat("-padding", 10))
+		d := outputcodec.Dictionary{
+			ID:            outputcodec.DeterministicDictID(fam, b),
+			FamilyKey:     fam,
+			Kind:          outputcodec.DictKindRaw,
+			ContentSHA256: outputcodec.SHA256Hex(string(b)),
+			Bytes:         b,
+			SampleCount:   4,
+			CreatedAt:     now.Add(-age),
+			LastUsedAt:    now.Add(-age),
+		}
+		if err := st.SaveOutputDictionary(ctx, d); err != nil {
+			t.Fatalf("SaveOutputDictionary %s: %v", tag, err)
+		}
+		if _, err := st.pool.Exec(ctx, "UPDATE output_dictionaries SET created_at=$1, last_used_at=$1 WHERE dict_id=$2", now.Add(-age), d.ID); err != nil {
+			t.Fatalf("backdate %s: %v", tag, err)
+		}
+		return d.ID
+	}
+
+	id50d := saveOld("50d", 50*24*time.Hour)
+	id20d := saveOld("20d", 20*24*time.Hour)
+	idNewest := saveOld("newest", 1*24*time.Hour)
+
+	// PerfdataDays=7, OutputDictDays=45 -> 20d dict MUST survive, 50d unreferenced non-newest MUST be pruned.
+	pol := store.DefaultRetentionPolicy()
+	pol.PerfdataDays = 7
+	pol.OutputDictDays = 45
+	if _, err := st.RunRetentionMaintenance(ctx, pol); err != nil {
+		t.Fatalf("RunRetentionMaintenance: %v", err)
+	}
+	if _, err := st.GetOutputDictionary(ctx, id50d); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected 50d dict pruned under OutputDictDays=45, got err=%v", err)
+	}
+	if _, err := st.GetOutputDictionary(ctx, id20d); err != nil {
+		t.Fatalf("expected 20d dict kept despite PerfdataDays=7 (OutputDictDays=45), got err=%v", err)
+	}
+	if _, err := st.GetOutputDictionary(ctx, idNewest); err != nil {
+		t.Fatalf("expected newest dict kept, got err=%v", err)
 	}
 }

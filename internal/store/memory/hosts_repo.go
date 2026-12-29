@@ -15,10 +15,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-func (s *Store) upsertHostLocked(h domain.HostStatus, epoch, seq int64) {
-	s.upsertHostWithPreparedLocked(h, epoch, seq, nil)
-}
-
 func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int64, prep *preparedOutput) {
 	if prev, ok := s.hostFences[h.Name]; ok && !allowFencedUpdate(prev, epoch, seq) {
 		return
@@ -31,7 +27,7 @@ func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int
 	if prep != nil {
 		p = *prep
 	} else {
-		p = prepareHostOutput(stored)
+		p = s.prepareHostOutput(stored)
 	}
 
 	if len(stored.Output) >= outputcodec.MinCompactOutputBytes {
@@ -46,19 +42,16 @@ func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int
 	}
 
 	if p.longUnchanged {
-		if p.longSHA256 != "" && s.hostLongHashes[stored.Name] == p.longSHA256 {
-			if _, compacted := s.hostLongOutputs[stored.Name]; compacted {
-				stored.LongOutput = ""
-			} else if existing, ok := s.hosts[stored.Name]; ok {
-				stored.LongOutput = existing.LongOutput
-			} else {
-				stored.LongOutput = ""
-			}
-		} else {
-			delete(s.hostLongOutputs, stored.Name)
-			delete(s.hostLongHashes, stored.Name)
+		// Pre-checked for ErrLongOutputDesync in applyBroksBatchAtomic; keep existing intact.
+		if _, ok := s.hostLongOutputs[stored.Name]; ok {
 			stored.LongOutput = ""
+		} else if existing, ok := s.hosts[stored.Name]; ok {
+			stored.LongOutput = existing.LongOutput
 		}
+	} else if p.hasLongStored {
+		s.hostLongHashes[stored.Name] = p.longSHA256
+		s.hostLongOutputs[stored.Name] = p.longStored
+		stored.LongOutput = ""
 	} else if stored.LongOutput == "" {
 		delete(s.hostLongOutputs, stored.Name)
 		delete(s.hostLongHashes, stored.Name)
@@ -68,16 +61,7 @@ func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int
 			longHash = outputcodec.SHA256Hex(stored.LongOutput)
 		}
 		s.hostLongHashes[stored.Name] = longHash
-		if len(stored.LongOutput) >= outputcodec.MinCompactBytes {
-			c := p.longCompact
-			if !p.hasLongCompact {
-				c = outputcodec.Compact(stored.LongOutput, stored.Name)
-			}
-			s.hostLongOutputs[stored.Name] = c
-			stored.LongOutput = ""
-		} else {
-			delete(s.hostLongOutputs, stored.Name)
-		}
+		delete(s.hostLongOutputs, stored.Name)
 	}
 
 	s.hosts[stored.Name] = stored
@@ -85,7 +69,7 @@ func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int
 }
 
 func (s *Store) UpsertHostStatus(_ context.Context, h domain.HostStatus) error {
-	prep := prepareHostOutput(h)
+	prep := s.prepareHostOutput(h)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.upsertHostWithPreparedLocked(h, 0, 0, &prep)
@@ -195,8 +179,8 @@ func (s *Store) filterHostsLocked(f store.HostFilter) []domain.HostStatus {
 		cp.Output = output
 		if f.OmitLongOutput {
 			cp.LongOutput = ""
-		} else if c, ok := s.hostLongOutputs[h.Name]; ok {
-			cp.LongOutput = c.String()
+		} else if sl, ok := s.hostLongOutputs[h.Name]; ok && sl.isStored() {
+			cp.LongOutput = s.decodeStoredLong(sl)
 		}
 		out = append(out, cp)
 	}
@@ -362,7 +346,7 @@ func (s *Store) listTopImpactSubgraphLocked(maxNodes int) []domain.HostStatus {
 	}
 	all := make([]domain.HostStatus, 0, len(s.hosts))
 	for _, h := range s.hosts {
-		all = append(all, s.materializeHostLocked(h, false))
+		all = append(all, s.materializeHostLocked(h, true))
 	}
 	sortSubgraphHosts(all)
 	if len(all) > maxNodes {
@@ -380,7 +364,7 @@ func (s *Store) listTopImpactServicesLocked(maxNodes int) []domain.ServiceStatus
 	var flagged []domain.ServiceStatus
 	for _, svc := range s.services {
 		if svc.IsProblem || svc.IsImpact || svc.BPRule != "" {
-			flagged = append(flagged, s.materializeServiceLocked(svc, false))
+			flagged = append(flagged, s.materializeServiceLocked(svc, true))
 		}
 	}
 	sortSubgraphServices(flagged)
@@ -397,7 +381,7 @@ func (s *Store) listTopImpactServicesLocked(maxNodes int) []domain.ServiceStatus
 	}
 	all := make([]domain.ServiceStatus, 0, len(s.services))
 	for _, svc := range s.services {
-		all = append(all, s.materializeServiceLocked(svc, false))
+		all = append(all, s.materializeServiceLocked(svc, true))
 	}
 	sortSubgraphServices(all)
 	if len(all) > remaining {
@@ -483,7 +467,7 @@ func (s *Store) listRootedImpactSubgraphLocked(root string, maxNodes int) ([]dom
 				if !ok {
 					continue
 				}
-				hosts = append(hosts, s.materializeHostLocked(h, false))
+				hosts = append(hosts, s.materializeHostLocked(h, true))
 				loadedNames = append(loadedNames, name)
 				for _, imp := range h.Impacts {
 					enqueueRef(imp)
@@ -530,7 +514,7 @@ func (s *Store) listRootedImpactSubgraphLocked(root string, maxNodes int) ([]dom
 				if !ok {
 					continue
 				}
-				svcs = append(svcs, s.materializeServiceLocked(svc, false))
+				svcs = append(svcs, s.materializeServiceLocked(svc, true))
 				for _, imp := range svc.Impacts {
 					enqueueRef(imp)
 				}

@@ -275,6 +275,13 @@ export interface DaemonInfo {
     avg_exec_ms?: number;
     errors?: number;
     missed_heartbeats?: number;
+    output_dict_count?: number;
+    output_encode_standalone_total?: number;
+    output_encode_dict_total?: number;
+    output_dict_train_total?: number;
+    output_bytes_in_total?: number;
+    output_bytes_out_total?: number;
+    output_dict_train_failures?: number;
   };
 }
 
@@ -565,6 +572,7 @@ export interface RetentionStats {
   history_rows: number;
   notification_rows: number;
   audit_rows: number;
+  output_dictionary_rows: number;
   pruned_last_run: number;
   rolled_up_last_run: number;
   last_run_at?: string | null;
@@ -597,6 +605,8 @@ export interface StreamEvent {
   source: string;
   timestamp: string;
   data: Record<string, unknown>;
+  long_output_sha256?: string;
+  long_output_changed?: boolean;
 }
 
 export interface ConfigTimeRange {

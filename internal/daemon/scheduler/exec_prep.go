@@ -299,7 +299,7 @@ func (d *Daemon) applyCheckResultLocked(
 	if st.Acknowledged {
 		ctx.AckSticky = d.hasStickyAckLocked(domain.ObjectService, cfg.HostName, cfg.Description)
 	}
-	if len(evalCfg.StalkingOptions) > 0 && st.Output == "" {
+	if len(cfg.StalkingOptions) > 0 && st.Output == "" {
 		if c, ok := d.svcOutputs[key]; ok && !c.IsEmpty() {
 			st.Output = c.String()
 		}
@@ -411,6 +411,11 @@ func (d *Daemon) evalSingleBPRuleLocked(
 	)
 	if st.Acknowledged {
 		ctx.AckSticky = d.hasStickyAckLocked(domain.ObjectService, cfg.HostName, cfg.Description)
+	}
+	if len(cfg.StalkingOptions) > 0 && st.Output == "" {
+		if c, ok := d.svcOutputs[key]; ok && !c.IsEmpty() {
+			st.Output = c.String()
+		}
 	}
 	outcome := fsm.ApplyServiceCheck(st, cfg, res, ctx)
 	d.clearSvcOutputsLocked(key)
@@ -681,7 +686,7 @@ type lockedOnDemandLookup struct {
 }
 
 func (l lockedOnDemandLookup) LookupHost(name string) (*domain.Host, *domain.HostStatus) {
-	st := l.d.materializedHostCopyLocked(l.d.hosts[name])
+	st := l.d.materializedHostCopyLocked(l.d.hosts[name], true, true)
 	if h, ok := l.d.hostCfg[name]; ok {
 		return &h, st
 	}
@@ -690,11 +695,30 @@ func (l lockedOnDemandLookup) LookupHost(name string) (*domain.Host, *domain.Hos
 
 func (l lockedOnDemandLookup) LookupService(host, desc string) (*domain.Service, *domain.ServiceStatus) {
 	key := domain.ServiceKey{HostName: host, Description: desc}
-	st := l.d.materializedSvcCopyLocked(l.d.svcs[key])
+	st := l.d.materializedSvcCopyLocked(l.d.svcs[key], true, true)
 	if s, ok := l.d.svcCfg[key]; ok {
 		return &s, st
 	}
 	return nil, st
+}
+
+func commandOutputNeeds(cmdLine string) (needHostOut, needHostLong, needSvcOut, needSvcLong bool) {
+	if !strings.ContainsRune(cmdLine, '$') {
+		return false, false, false, false
+	}
+	upper := strings.ToUpper(cmdLine)
+	if !strings.Contains(upper, "OUTPUT") {
+		return false, false, false, false
+	}
+	needHostOut = strings.Contains(upper, "$HOSTOUTPUT$") || strings.Contains(upper, "$HOSTOUTPUT:")
+	needHostLong = strings.Contains(upper, "$LONGHOSTOUTPUT$") || strings.Contains(upper, "$LONGHOSTOUTPUT:")
+	needSvcOut = strings.Contains(upper, "$SERVICEOUTPUT$") || strings.Contains(upper, "$SERVICEOUTPUT:")
+	needSvcLong = strings.Contains(upper, "$LONGSERVICEOUTPUT$") || strings.Contains(upper, "$LONGSERVICEOUTPUT:")
+	if !needHostOut && !needHostLong && !needSvcOut && !needSvcLong {
+		// Unknown macro containing OUTPUT: materialize conservatively.
+		return true, true, true, true
+	}
+	return needHostOut, needHostLong, needSvcOut, needSvcLong
 }
 
 // resolveCommandStrictLocked resolves macros and tokenizes argv strictly.
@@ -720,11 +744,12 @@ func (d *Daemon) resolveCommandStrictLocked(
 			contact = &c
 		}
 	}
+	needHOut, needHLong, needSOut, needSLong := commandOutputNeeds(cmd.CommandLine)
 	mctx := macro.Context{
 		Host:                host,
-		HostStatus:          d.materializedHostCopyLocked(hostSt),
+		HostStatus:          d.materializedHostCopyLocked(hostSt, needHOut, needHLong),
 		Service:             svc,
-		ServiceStatus:       d.materializedSvcCopyLocked(svcSt),
+		ServiceStatus:       d.materializedSvcCopyLocked(svcSt, needSOut, needSLong),
 		Contact:             contact,
 		OnDemand:            lockedOnDemandLookup{d: d},
 		NotificationType:    notifType,
@@ -770,6 +795,26 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 		effectiveBI = st.BusinessImpact
 	}
 	optCode := hostNotificationOptionCode(ev, st)
+	if len(contacts) == 0 {
+		return
+	}
+	// Pre-materialize once outside the per-contact/per-command loop when any contact command needs output.
+	needOut, needLong := false, false
+	for _, cname := range contacts {
+		c, ok := d.contacts[cname]
+		if !ok || !c.HostNotificationsEnabled || d.isContactInDowntimeLocked(cname, now) {
+			continue
+		}
+		for _, spec := range d.selectHostNotificationCommandsLocked(c, effectiveBI, optCode, now) {
+			cmdName, _ := macro.SplitCommandCall(spec)
+			if cmd, exists := d.commands[cmdName]; exists {
+				ho, hl, _, _ := commandOutputNeeds(cmd.CommandLine)
+				needOut = needOut || ho
+				needLong = needLong || hl
+			}
+		}
+	}
+	matHostSt := d.materializedHostCopyLocked(st, needOut, needLong)
 
 	for _, cname := range contacts {
 		c, ok := d.contacts[cname]
@@ -782,7 +827,7 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 
 		cmdSpecs := d.selectHostNotificationCommandsLocked(c, effectiveBI, optCode, now)
 		for _, cmdSpec := range cmdSpecs {
-			cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(cmdSpec, &cfg, st, nil, nil, cname, ev.Type, comment, author, now)
+			cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(cmdSpec, &cfg, matHostSt, nil, nil, cname, ev.Type, comment, author, now)
 			if err != nil {
 				continue
 			}
@@ -833,6 +878,28 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 
 	hCfg := d.hostCfg[cfg.HostName]
 	hSt := d.hosts[cfg.HostName]
+	if len(contacts) == 0 {
+		return
+	}
+	needHOut, needHLong, needSOut, needSLong := false, false, false, false
+	for _, cname := range contacts {
+		c, ok := d.contacts[cname]
+		if !ok || !c.ServiceNotificationsEnabled || d.isContactInDowntimeLocked(cname, now) {
+			continue
+		}
+		for _, spec := range d.selectServiceNotificationCommandsLocked(c, effectiveBI, optCode, now) {
+			cmdName, _ := macro.SplitCommandCall(spec)
+			if cmd, exists := d.commands[cmdName]; exists {
+				ho, hl, so, sl := commandOutputNeeds(cmd.CommandLine)
+				needHOut = needHOut || ho
+				needHLong = needHLong || hl
+				needSOut = needSOut || so
+				needSLong = needSLong || sl
+			}
+		}
+	}
+	matHostSt := d.materializedHostCopyLocked(hSt, needHOut, needHLong)
+	matSvcSt := d.materializedSvcCopyLocked(st, needSOut, needSLong)
 	for _, cname := range contacts {
 		c, ok := d.contacts[cname]
 		if !ok || !c.ServiceNotificationsEnabled {
@@ -844,7 +911,7 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 
 		cmdSpecs := d.selectServiceNotificationCommandsLocked(c, effectiveBI, optCode, now)
 		for _, cmdSpec := range cmdSpecs {
-			cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(cmdSpec, &hCfg, hSt, &cfg, st, cname, ev.Type, comment, author, now)
+			cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(cmdSpec, &hCfg, matHostSt, &cfg, matSvcSt, cname, ev.Type, comment, author, now)
 			if err != nil {
 				continue
 			}
@@ -995,7 +1062,7 @@ func (d *Daemon) enqueueHostEventHandlerLocked(cfg domain.Host, st *domain.HostS
 		if strings.HasPrefix(ev.CommandSpec, "builtin://") {
 			mctx := macro.Context{
 				Host:             &hostCopy,
-				HostStatus:       d.materializedHostCopyLocked(st),
+				HostStatus:       d.materializedHostCopyLocked(st, true, true),
 				OnDemand:         lockedOnDemandLookup{d: d},
 				NotificationType: domain.NotificationEventHandler,
 				UserMacros:       d.userMacros,
@@ -1058,9 +1125,9 @@ func (d *Daemon) enqueueServiceEventHandlerLocked(cfg domain.Service, st *domain
 		if strings.HasPrefix(ev.CommandSpec, "builtin://") {
 			mctx := macro.Context{
 				Host:             &hCfgCopy,
-				HostStatus:       d.materializedHostCopyLocked(hSt),
+				HostStatus:       d.materializedHostCopyLocked(hSt, true, true),
 				Service:          &svcCopy,
-				ServiceStatus:    d.materializedSvcCopyLocked(st),
+				ServiceStatus:    d.materializedSvcCopyLocked(st, true, true),
 				OnDemand:         lockedOnDemandLookup{d: d},
 				NotificationType: domain.NotificationEventHandler,
 				UserMacros:       d.userMacros,

@@ -409,6 +409,13 @@ func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, cur
 			d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
 			return ingestRetry
 		}
+		if errors.Is(err, store.ErrLongOutputDesync) {
+			d.warnIngest(sess.sched.Name, "long_output desync detected during batch persist; requesting healing initial sync", "err", err)
+			d.mu.Lock()
+			d.lastSeq[sess.sched.Name] = 0
+			d.mu.Unlock()
+			return ingestMore
+		}
 		if ctx.Err() != nil || isContextErr(err) {
 			return ingestRetry
 		}
@@ -466,6 +473,13 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 				d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
 				break
 			}
+			if errors.Is(err, store.ErrLongOutputDesync) {
+				d.warnIngest(sess.sched.Name, "long_output desync detected during single-brok persist; requesting healing initial sync", "seq", b.Seq, "err", err)
+				d.mu.Lock()
+				d.lastSeq[sess.sched.Name] = 0
+				d.mu.Unlock()
+				return ingestMore
+			}
 			if ctx.Err() != nil || isContextErr(err) {
 				failed = true
 				break
@@ -501,12 +515,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 		if b.Seq > contiguousSeq {
 			contiguousSeq = b.Seq
 		}
-		d.publish(StreamEvent{
-			Type:      string(b.Type),
-			Source:    b.Source,
-			Timestamp: b.Timestamp,
-			Data:      b.Payload,
-		})
+		d.publish(brokToStreamEvent(b))
 		appliedBroks = append(appliedBroks, b)
 	}
 
@@ -617,14 +626,25 @@ func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
 	}
 }
 
+func brokToStreamEvent(b domain.Brok) StreamEvent {
+	ev := StreamEvent{
+		Type:      string(b.Type),
+		Source:    b.Source,
+		Timestamp: b.Timestamp,
+		Data:      b.Payload,
+	}
+	if b.LongOutputSHA256 != "" {
+		ev.LongOutputSHA256 = b.LongOutputSHA256
+	}
+	if b.LongOutputMode == domain.BrokLongOutputZstd {
+		ev.LongOutputChanged = true
+	}
+	return ev
+}
+
 func (d *Daemon) fanoutAndDispatch(broks []domain.Brok) {
 	for _, b := range broks {
-		d.publish(StreamEvent{
-			Type:      string(b.Type),
-			Source:    b.Source,
-			Timestamp: b.Timestamp,
-			Data:      b.Payload,
-		})
+		d.publish(brokToStreamEvent(b))
 	}
 	d.dispatchModules(broks)
 }

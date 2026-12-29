@@ -20,14 +20,17 @@ import (
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
-const serviceLongOutputKeepCond = `(EXCLUDED.long_output_sha256 <> '' AND EXCLUDED.long_output_sha256 = service_states.long_output_sha256 AND EXCLUDED.long_output = '' AND length(EXCLUDED.long_output_blob) = 0)` +
-	` OR (EXCLUDED.long_output_sha256 <> '' AND EXCLUDED.long_output_sha256 = service_states.long_output_sha256 AND length(EXCLUDED.long_output_blob) > 0 AND length(service_states.long_output_blob) > 0 AND EXCLUDED.long_output_dict_id = service_states.long_output_dict_id)` +
-	` OR (EXCLUDED.long_output_sha256 = service_states.long_output_sha256 AND EXCLUDED.long_output = service_states.long_output AND length(EXCLUDED.long_output_blob) = 0 AND length(service_states.long_output_blob) = 0)`
+const serviceLongOutputKeepCond = `$47::bool` +
+	` OR (EXCLUDED.long_output_sha256 <> '' AND EXCLUDED.long_output_sha256 = service_states.long_output_sha256 AND (` +
+	`(length(service_states.long_output_blob) > 0 AND (EXCLUDED.long_output_dict_id = service_states.long_output_dict_id OR (service_states.long_output_dict_id > 0 AND EXCLUDED.long_output_dict_id = 0)))` +
+	` OR (length(EXCLUDED.long_output_blob) = 0 AND length(service_states.long_output_blob) = 0)))`
 
 // serviceHotUpsertSQL writes only hot runtime columns (plus bp_explanation) on service_states
 // for PostgreSQL HOT updates. scheduler_epoch is cluster-wide monotonic (bumped by Arbiter on
 // cross-scheduler reassignment, failover, and BootID restarts); direct epoch=0 writes are accepted
 // only while the existing row also has scheduler_epoch=0.
+// Parameter $47 (bool) signals BrokLongOutputUnchanged so INSERT never poisons long_output_sha256
+// and ON CONFLICT preserves all existing long_output columns intact.
 const serviceHotUpsertSQL = `
 INSERT INTO service_states (
 	host_name, description, realm,
@@ -46,7 +49,7 @@ INSERT INTO service_states (
 ) VALUES (
 	$1,$2,$3,
 	$4,$5,$6,$7,
-	$8,$9,$10,$11,$12,$13,$14,
+	$8,$9,$10,$11,CASE WHEN $47::bool THEN '' ELSE $12::text END,$13,$14,
 	$15,$16,
 	$17,$18,$19,$20,
 	$21,$22,$23,$24,
@@ -66,7 +69,7 @@ ON CONFLICT (host_name, description) DO UPDATE SET
 	long_output=CASE WHEN ` + serviceLongOutputKeepCond + ` THEN service_states.long_output ELSE EXCLUDED.long_output END,
 	long_output_dict_id=CASE WHEN ` + serviceLongOutputKeepCond + ` THEN service_states.long_output_dict_id ELSE EXCLUDED.long_output_dict_id END,
 	long_output_blob=CASE WHEN ` + serviceLongOutputKeepCond + ` THEN service_states.long_output_blob ELSE EXCLUDED.long_output_blob END,
-	long_output_sha256=CASE WHEN service_states.long_output_sha256 IS DISTINCT FROM EXCLUDED.long_output_sha256 THEN EXCLUDED.long_output_sha256 ELSE service_states.long_output_sha256 END,
+	long_output_sha256=CASE WHEN $47::bool THEN service_states.long_output_sha256 WHEN service_states.long_output_sha256 IS DISTINCT FROM EXCLUDED.long_output_sha256 THEN EXCLUDED.long_output_sha256 ELSE service_states.long_output_sha256 END,
 	perfdata=CASE WHEN service_states.perfdata IS DISTINCT FROM EXCLUDED.perfdata THEN EXCLUDED.perfdata ELSE service_states.perfdata END,
 	perfdata_raw=CASE WHEN service_states.perfdata_raw IS DISTINCT FROM EXCLUDED.perfdata_raw THEN EXCLUDED.perfdata_raw ELSE service_states.perfdata_raw END,
 	latency_ms=EXCLUDED.latency_ms, execution_time_ms=EXCLUDED.execution_time_ms,
@@ -144,14 +147,17 @@ WHERE service_metadata.display_name IS DISTINCT FROM EXCLUDED.display_name
    OR service_metadata.custom_vars IS DISTINCT FROM EXCLUDED.custom_vars
 `
 
-// serviceHotArgs builds the 46-column parameter slice for serviceHotUpsertSQL (zero cold metadata except bp_explanation).
-func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceStatus, epoch, brokSeq int64, pre *preEncodedLongOutput) []any {
+// serviceHotArgs builds the 47-column parameter slice for serviceHotUpsertSQL (pre-encoding outside tx).
+func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceStatus, epoch, brokSeq int64, pre *preEncodedLongOutput) ([]any, error) {
 	updated := svc.UpdatedAt
 	if updated.IsZero() {
 		updated = time.Now().UTC()
 	}
-	familyKey := outputcodec.FamilyKey("service", svc.CheckCommand, svc.Description)
-	plainLongOut, longOutDictID, longOutBlob, longOutSHA := codecStore.encodeLongOutputForWrite(ctx, familyKey, svc.LongOutput, pre)
+	familyKey := outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description)
+	plainLongOut, longOutDictID, longOutBlob, longOutSHA, isUnchanged, err := codecStore.encodeLongOutputForWrite(ctx, familyKey, svc.LongOutput, pre)
+	if err != nil {
+		return nil, err
+	}
 	pg := textenc.SanitizeUTF8
 	return []any{
 		pg(svc.HostName), pg(svc.Description), pg(svc.Realm),
@@ -166,8 +172,8 @@ func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceSt
 		int(svc.BusinessImpact), int(svc.EffectiveBusinessImpact),
 		svc.IsProblem, svc.IsImpact, mustJSON(svc.SourceProblems, "[]"), mustJSON(svc.Impacts, "[]"),
 		svc.BPRule != "", pg(svc.BPExplanation), mustJSON(svc.ActiveModulations, "[]"), pg(svc.SchedulerName), updated,
-		epoch, brokSeq,
-	}
+		epoch, brokSeq, isUnchanged,
+	}, nil
 }
 
 // serviceMetadataArgs builds the 16-column parameter slice for serviceMetadataUpsertSQL.
@@ -236,84 +242,138 @@ func serviceCols(omitLongOutput bool) string {
 
 const serviceFromSQL = " FROM service_states ss LEFT JOIN service_metadata sm ON sm.host_name = ss.host_name AND sm.description = ss.description"
 
-func scanService(ctx context.Context, codec *outputcodec.Codec, row pgx.Row) (domain.ServiceStatus, error) {
-	var svc domain.ServiceStatus
-	var sgroups, longOutBlob, perf, hist, sources, impacts, activeMods, cv []byte
-	var longOutDictID int32
-	var longOutSHA string
+type rawServiceRow struct {
+	svc    domain.ServiceStatus
+	dictID int32
+	blob   []byte
+	sha    string
+}
+
+func scanServiceRaw(row pgx.Row) (rawServiceRow, error) {
+	var rs rawServiceRow
+	var sgroups, perf, hist, sources, impacts, activeMods, cv []byte
 	var state, stType, lastHard, bi, effBI int
 	err := row.Scan(
-		&svc.HostName, &svc.Description, &svc.DisplayName, &svc.Realm, &sgroups,
-		&state, &stType, &svc.Attempt, &svc.MaxAttempts,
-		&svc.Output, &svc.LongOutput, &longOutDictID, &longOutBlob, &longOutSHA, &perf, &svc.PerfdataRaw,
-		&svc.LatencyMs, &svc.ExecutionTimeMs,
-		&svc.LastCheck, &svc.NextCheck, &svc.LastStateChange, &svc.LastHardStateChange,
-		&lastHard, &svc.LastNotification, &svc.NotificationNumber, &svc.ProblemStartedAt,
-		&svc.Flapping, &svc.PercentStateChange, &hist,
-		&svc.Acknowledged, &svc.InDowntime, &svc.DowntimeDepth,
-		&svc.ActiveChecksEnabled, &svc.PassiveChecksEnabled, &svc.NotificationsEnabled,
+		&rs.svc.HostName, &rs.svc.Description, &rs.svc.DisplayName, &rs.svc.Realm, &sgroups,
+		&state, &stType, &rs.svc.Attempt, &rs.svc.MaxAttempts,
+		&rs.svc.Output, &rs.svc.LongOutput, &rs.dictID, &rs.blob, &rs.sha, &perf, &rs.svc.PerfdataRaw,
+		&rs.svc.LatencyMs, &rs.svc.ExecutionTimeMs,
+		&rs.svc.LastCheck, &rs.svc.NextCheck, &rs.svc.LastStateChange, &rs.svc.LastHardStateChange,
+		&lastHard, &rs.svc.LastNotification, &rs.svc.NotificationNumber, &rs.svc.ProblemStartedAt,
+		&rs.svc.Flapping, &rs.svc.PercentStateChange, &hist,
+		&rs.svc.Acknowledged, &rs.svc.InDowntime, &rs.svc.DowntimeDepth,
+		&rs.svc.ActiveChecksEnabled, &rs.svc.PassiveChecksEnabled, &rs.svc.NotificationsEnabled,
 		&bi, &effBI,
-		&svc.IsProblem, &svc.IsImpact, &sources, &impacts,
-		&svc.BPRule, &svc.BPExplanation, &svc.CheckCommand, &svc.EventHandler, &svc.EventHandlerEnabled, &activeMods,
-		&svc.Notes, &svc.NotesURL, &svc.ActionURL, &svc.IconImage, &svc.IconImageAlt, &svc.Coords2D,
-		&svc.SchedulerName, &cv, &svc.UpdatedAt,
+		&rs.svc.IsProblem, &rs.svc.IsImpact, &sources, &impacts,
+		&rs.svc.BPRule, &rs.svc.BPExplanation, &rs.svc.CheckCommand, &rs.svc.EventHandler, &rs.svc.EventHandlerEnabled, &activeMods,
+		&rs.svc.Notes, &rs.svc.NotesURL, &rs.svc.ActionURL, &rs.svc.IconImage, &rs.svc.IconImageAlt, &rs.svc.Coords2D,
+		&rs.svc.SchedulerName, &cv, &rs.svc.UpdatedAt,
 	)
 	if err != nil {
-		return svc, err
+		return rs, err
 	}
-	if len(longOutBlob) > 0 {
-		if codec == nil {
-			return svc, fmt.Errorf("decode service %s/%s long_output: output codec unavailable for dict %d", svc.HostName, svc.Description, longOutDictID)
+	rs.svc.State = domain.ServiceState(state)
+	rs.svc.StateType = domain.StateType(stType)
+	rs.svc.LastHardState = domain.ServiceState(lastHard)
+	rs.svc.BusinessImpact = domain.BusinessImpact(bi)
+	rs.svc.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
+	if err := unmarshalJSONB(sgroups, &rs.svc.ServiceGroups); err != nil {
+		return rs, fmt.Errorf("decode service %s/%s service_groups: %w", rs.svc.HostName, rs.svc.Description, err)
+	}
+	if err := unmarshalJSONB(perf, &rs.svc.Perfdata); err != nil {
+		return rs, fmt.Errorf("decode service %s/%s perfdata: %w", rs.svc.HostName, rs.svc.Description, err)
+	}
+	if err := unmarshalJSONB(hist, &rs.svc.StateHistory); err != nil {
+		return rs, fmt.Errorf("decode service %s/%s state_history: %w", rs.svc.HostName, rs.svc.Description, err)
+	}
+	if err := unmarshalJSONB(sources, &rs.svc.SourceProblems); err != nil {
+		return rs, fmt.Errorf("decode service %s/%s source_problems: %w", rs.svc.HostName, rs.svc.Description, err)
+	}
+	if err := unmarshalJSONB(impacts, &rs.svc.Impacts); err != nil {
+		return rs, fmt.Errorf("decode service %s/%s impacts: %w", rs.svc.HostName, rs.svc.Description, err)
+	}
+	if err := unmarshalJSONB(activeMods, &rs.svc.ActiveModulations); err != nil {
+		return rs, fmt.Errorf("decode service %s/%s active_modulations: %w", rs.svc.HostName, rs.svc.Description, err)
+	}
+	if err := unmarshalJSONB(cv, &rs.svc.CustomVars); err != nil {
+		return rs, fmt.Errorf("decode service %s/%s custom_vars: %w", rs.svc.HostName, rs.svc.Description, err)
+	}
+	return rs, nil
+}
+
+func hydrateServicesLongOutputs(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, raw []rawServiceRow) ([]domain.ServiceStatus, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var needIDs []int32
+	for i := range raw {
+		if len(raw[i].blob) > 0 && raw[i].dictID > 0 {
+			if codec == nil {
+				return nil, fmt.Errorf("decode service %s/%s long_output: output codec unavailable for dict %d", raw[i].svc.HostName, raw[i].svc.Description, raw[i].dictID)
+			}
+			needIDs = append(needIDs, raw[i].dictID)
 		}
-		decoded, err := codec.Decode(ctx, longOutDictID, longOutBlob)
+	}
+	if len(needIDs) > 0 {
+		if err := fetchMissingDictsQ(ctx, q, codec, needIDs); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]domain.ServiceStatus, len(raw))
+	for i := range raw {
+		svc := raw[i].svc
+		if len(raw[i].blob) > 0 {
+			if codec == nil {
+				return nil, fmt.Errorf("decode service %s/%s long_output: output codec unavailable for dict %d", svc.HostName, svc.Description, raw[i].dictID)
+			}
+			decoded, err := codec.Decode(ctx, raw[i].dictID, raw[i].blob)
+			if err != nil {
+				return nil, fmt.Errorf("decode service %s/%s long_output (dict %d): %w", svc.HostName, svc.Description, raw[i].dictID, err)
+			}
+			svc.LongOutput = decoded
+		}
+		out[i] = svc
+	}
+	return out, nil
+}
+
+func scanServicesFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.ServiceStatus, error) {
+	var raw []rawServiceRow
+	for rows.Next() {
+		rs, err := scanServiceRaw(rows)
 		if err != nil {
-			return svc, fmt.Errorf("decode service %s/%s long_output (dict %d): %w", svc.HostName, svc.Description, longOutDictID, err)
+			rows.Close()
+			return nil, err
 		}
-		svc.LongOutput = decoded
+		raw = append(raw, rs)
 	}
-	svc.State = domain.ServiceState(state)
-	svc.StateType = domain.StateType(stType)
-	svc.LastHardState = domain.ServiceState(lastHard)
-	svc.BusinessImpact = domain.BusinessImpact(bi)
-	svc.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
-	if err := unmarshalJSONB(sgroups, &svc.ServiceGroups); err != nil {
-		return svc, fmt.Errorf("decode service %s/%s service_groups: %w", svc.HostName, svc.Description, err)
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
-	if err := unmarshalJSONB(perf, &svc.Perfdata); err != nil {
-		return svc, fmt.Errorf("decode service %s/%s perfdata: %w", svc.HostName, svc.Description, err)
-	}
-	if err := unmarshalJSONB(hist, &svc.StateHistory); err != nil {
-		return svc, fmt.Errorf("decode service %s/%s state_history: %w", svc.HostName, svc.Description, err)
-	}
-	if err := unmarshalJSONB(sources, &svc.SourceProblems); err != nil {
-		return svc, fmt.Errorf("decode service %s/%s source_problems: %w", svc.HostName, svc.Description, err)
-	}
-	if err := unmarshalJSONB(impacts, &svc.Impacts); err != nil {
-		return svc, fmt.Errorf("decode service %s/%s impacts: %w", svc.HostName, svc.Description, err)
-	}
-	if err := unmarshalJSONB(activeMods, &svc.ActiveModulations); err != nil {
-		return svc, fmt.Errorf("decode service %s/%s active_modulations: %w", svc.HostName, svc.Description, err)
-	}
-	if err := unmarshalJSONB(cv, &svc.CustomVars); err != nil {
-		return svc, fmt.Errorf("decode service %s/%s custom_vars: %w", svc.HostName, svc.Description, err)
-	}
-	return svc, nil
+	rows.Close()
+	return hydrateServicesLongOutputs(ctx, q, codec, raw)
 }
 
 // UpsertServiceStatus writes both hot runtime state and cold metadata atomically.
 func (s *Store) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatus) error {
+	hotArgs, err := serviceHotArgs(ctx, s, svc, 0, 0, nil)
+	if err != nil {
+		return err
+	}
+	metaArgs := serviceMetadataArgs(svc)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	tag, err := tx.Exec(ctx, serviceHotUpsertSQL, serviceHotArgs(ctx, s, svc, 0, 0, nil)...)
+	tag, err := tx.Exec(ctx, serviceHotUpsertSQL, hotArgs...)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() > 0 {
-		if _, err := tx.Exec(ctx, serviceMetadataUpsertSQL, serviceMetadataArgs(svc)...); err != nil {
+		if _, err := tx.Exec(ctx, serviceMetadataUpsertSQL, metaArgs...); err != nil {
 			return err
 		}
 	}
@@ -328,19 +388,113 @@ func (s *Store) SyncSchedulerState(ctx context.Context, schedulerName string, ho
 // guarded by monotonic scheduler_epoch fencing so stale/zombie Schedulers cannot regress
 // newer state or delete rows owned by a newer epoch.
 func (s *Store) SyncSchedulerStateFenced(ctx context.Context, schedulerName string, epoch int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
+	sortedHosts, hostHot, sortedSvcs, svcHot, err := preEncodeSyncState(ctx, s, schedulerName, epoch, 0, hosts, nil, services, nil)
+	if err != nil {
+		return err
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if err := syncSchedulerStateTx(ctx, tx, s, schedulerName, epoch, 0, hosts, services); err != nil {
+	if err := syncSchedulerStatePreparedTx(ctx, tx, schedulerName, epoch, 0, sortedHosts, hostHot, sortedSvcs, svcHot); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-func syncSchedulerStateTx(ctx context.Context, tx pgx.Tx, codecStore *Store, schedulerName string, epoch, brokSeq int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
+func preEncodeSyncState(
+	ctx context.Context,
+	codecStore *Store,
+	schedulerName string,
+	epoch, brokSeq int64,
+	hosts []domain.HostStatus,
+	hostSidecars []domain.LongOutputSidecar,
+	services []domain.ServiceStatus,
+	svcSidecars []domain.LongOutputSidecar,
+) ([]domain.HostStatus, [][]any, []domain.ServiceStatus, [][]any, error) {
+	type hEntry struct {
+		h  domain.HostStatus
+		sc *preEncodedLongOutput
+	}
+	hEntries := make([]hEntry, len(hosts))
+	hasHSC := len(hostSidecars) == len(hosts)
+	for i, h := range hosts {
+		h.SchedulerName = schedulerName
+		var sc *preEncodedLongOutput
+		if hasHSC && hostSidecars[i].Mode != "" {
+			sc = &preEncodedLongOutput{
+				mode:   hostSidecars[i].Mode,
+				dictID: hostSidecars[i].DictID,
+				sha256: hostSidecars[i].SHA256,
+				blob:   hostSidecars[i].Blob,
+			}
+		}
+		hEntries[i] = hEntry{h: h, sc: sc}
+	}
+	sort.Slice(hEntries, func(i, j int) bool { return hEntries[i].h.Name < hEntries[j].h.Name })
+
+	sortedHosts := make([]domain.HostStatus, len(hEntries))
+	hostHot := make([][]any, len(hEntries))
+	for i, he := range hEntries {
+		sortedHosts[i] = he.h
+		args, err := hostHotArgs(ctx, codecStore, he.h, epoch, brokSeq, he.sc)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		hostHot[i] = args
+	}
+
+	type sEntry struct {
+		s  domain.ServiceStatus
+		sc *preEncodedLongOutput
+	}
+	sEntries := make([]sEntry, len(services))
+	hasSSC := len(svcSidecars) == len(services)
+	for i, svc := range services {
+		svc.SchedulerName = schedulerName
+		var sc *preEncodedLongOutput
+		if hasSSC && svcSidecars[i].Mode != "" {
+			sc = &preEncodedLongOutput{
+				mode:   svcSidecars[i].Mode,
+				dictID: svcSidecars[i].DictID,
+				sha256: svcSidecars[i].SHA256,
+				blob:   svcSidecars[i].Blob,
+			}
+		}
+		sEntries[i] = sEntry{s: svc, sc: sc}
+	}
+	sort.Slice(sEntries, func(i, j int) bool {
+		if sEntries[i].s.HostName != sEntries[j].s.HostName {
+			return sEntries[i].s.HostName < sEntries[j].s.HostName
+		}
+		return sEntries[i].s.Description < sEntries[j].s.Description
+	})
+
+	sortedSvcs := make([]domain.ServiceStatus, len(sEntries))
+	svcHot := make([][]any, len(sEntries))
+	for i, se := range sEntries {
+		sortedSvcs[i] = se.s
+		args, err := serviceHotArgs(ctx, codecStore, se.s, epoch, brokSeq, se.sc)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		svcHot[i] = args
+	}
+	return sortedHosts, hostHot, sortedSvcs, svcHot, nil
+}
+
+func syncSchedulerStatePreparedTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	schedulerName string,
+	epoch, brokSeq int64,
+	sortedHosts []domain.HostStatus,
+	hostHot [][]any,
+	sortedSvcs []domain.ServiceStatus,
+	svcHot [][]any,
+) error {
 	if schedulerName != "" && epoch > 0 {
 		var cursorEpoch int64
 		err := tx.QueryRow(ctx,
@@ -364,28 +518,12 @@ func syncSchedulerStateTx(ctx context.Context, tx pgx.Tx, codecStore *Store, sch
 		}
 	}
 
-	// Sort by primary key before batched upserts to guarantee deadlock-free lock acquisition.
-	sortedHosts := make([]domain.HostStatus, len(hosts))
-	copy(sortedHosts, hosts)
-	sort.Slice(sortedHosts, func(i, j int) bool { return sortedHosts[i].Name < sortedHosts[j].Name })
-
-	sortedSvcs := make([]domain.ServiceStatus, len(services))
-	copy(sortedSvcs, services)
-	sort.Slice(sortedSvcs, func(i, j int) bool {
-		if sortedSvcs[i].HostName != sortedSvcs[j].HostName {
-			return sortedSvcs[i].HostName < sortedSvcs[j].HostName
-		}
-		return sortedSvcs[i].Description < sortedSvcs[j].Description
-	})
-
 	const batchChunk = 500
 	for start := 0; start < len(sortedHosts); start += batchChunk {
 		end := min(start+batchChunk, len(sortedHosts))
 		batch := &pgx.Batch{}
 		for i := start; i < end; i++ {
-			h := sortedHosts[i]
-			h.SchedulerName = schedulerName
-			batch.Queue(hostHotUpsertSQL, hostHotArgs(ctx, codecStore, h, epoch, brokSeq, nil)...)
+			batch.Queue(hostHotUpsertSQL, hostHot[i]...)
 		}
 		br := tx.SendBatch(ctx, batch)
 		var metaIdx []int
@@ -424,9 +562,7 @@ func syncSchedulerStateTx(ctx context.Context, tx pgx.Tx, codecStore *Store, sch
 		end := min(start+batchChunk, len(sortedSvcs))
 		batch := &pgx.Batch{}
 		for i := start; i < end; i++ {
-			svc := sortedSvcs[i]
-			svc.SchedulerName = schedulerName
-			batch.Queue(serviceHotUpsertSQL, serviceHotArgs(ctx, codecStore, svc, epoch, brokSeq, nil)...)
+			batch.Queue(serviceHotUpsertSQL, svcHot[i]...)
 		}
 		br := tx.SendBatch(ctx, batch)
 		var metaIdx []int
@@ -660,17 +796,7 @@ func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]doma
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []domain.ServiceStatus
-	for rows.Next() {
-		svc, err := scanService(ctx, s.outputCodec, rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, svc)
-	}
-	return out, rows.Err()
+	return scanServicesFromQuery(ctx, s.pool, s.outputCodec, rows)
 }
 
 // ListServicesPage executes SQL-side pagination and exact total counting inside a
@@ -716,17 +842,8 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 	if err != nil {
 		return nil, 0, err
 	}
-	defer rows.Close()
-
-	var out []domain.ServiceStatus
-	for rows.Next() {
-		svc, err := scanService(ctx, s.outputCodec, rows)
-		if err != nil {
-			return nil, 0, err
-		}
-		out = append(out, svc)
-	}
-	if err := rows.Err(); err != nil {
+	out, err := scanServicesFromQuery(ctx, tx, s.outputCodec, rows)
+	if err != nil {
 		return nil, 0, err
 	}
 	return out, total, nil
@@ -820,17 +937,8 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 	if err != nil {
 		return nil, "", 0, err
 	}
-	defer rows.Close()
-
-	var out []domain.ServiceStatus
-	for rows.Next() {
-		svc, scanErr := scanService(ctx, s.outputCodec, rows)
-		if scanErr != nil {
-			return nil, "", 0, scanErr
-		}
-		out = append(out, svc)
-	}
-	if err := rows.Err(); err != nil {
+	out, err := scanServicesFromQuery(ctx, tx, s.outputCodec, rows)
+	if err != nil {
 		return nil, "", 0, err
 	}
 
@@ -844,14 +952,18 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 
 func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.ServiceStatus, error) {
 	pg := textenc.SanitizeUTF8
-	svc, err := scanService(ctx, s.outputCodec, s.pool.QueryRow(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = $1 AND ss.description = $2", pg(hostName), pg(desc)))
+	rs, err := scanServiceRaw(s.pool.QueryRow(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = $1 AND ss.description = $2", pg(hostName), pg(desc)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
 		return nil, err
 	}
-	return &svc, nil
+	out, err := hydrateServicesLongOutputs(ctx, s.pool, s.outputCodec, []rawServiceRow{rs})
+	if err != nil {
+		return nil, err
+	}
+	return &out[0], nil
 }
 
 type rowQuerier interface {

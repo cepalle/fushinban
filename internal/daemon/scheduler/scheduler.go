@@ -73,6 +73,8 @@ type Options struct {
 	// OutputCodec optionally injects a shared outputcodec.Codec (e.g. in AllInOne clusters).
 	// When nil, the Scheduler creates and owns its own codec instance.
 	OutputCodec *outputcodec.Codec
+	// DisableOutputMutualization acts as a runtime kill-switch disabling Zstd/template output compaction and sidecars.
+	DisableOutputMutualization bool
 }
 
 // Daemon implements the Shinken Scheduler role: owns scheduling queues, FSM,
@@ -121,15 +123,20 @@ type Daemon struct {
 	svcCfg               map[domain.ServiceKey]domain.Service
 	hosts                map[string]*domain.HostStatus
 	svcs                 map[domain.ServiceKey]*domain.ServiceStatus
-	hostLongOutputs      map[string]outputcodec.CompactText
-	hostLongHashes       map[string]string
+	hostLongOutputs      map[string]storedLongOutput
 	hostOutputs          map[string]outputcodec.CompactText
-	svcLongOutputs       map[domain.ServiceKey]outputcodec.CompactText
-	svcLongHashes        map[domain.ServiceKey]string
+	svcLongOutputs       map[domain.ServiceKey]storedLongOutput
 	svcOutputs           map[domain.ServiceKey]outputcodec.CompactText
+	outputMetaMu         sync.RWMutex
+	hostOutMeta          map[string]outputMeta
+	svcOutMeta           map[domain.ServiceKey]outputMeta
+	brokMetaMu           sync.Mutex
 	hostLastBrokLong     map[string]lastBrokLongMeta
 	svcLastBrokLong      map[domain.ServiceKey]lastBrokLongMeta
+	lastDictETag         string
+	dictSyncWarnAt       map[string]time.Time
 	brokerURLs           []string
+	brokerURLsVal        atomic.Pointer[[]string]
 	sortedHosts          []string
 	hostServices         map[string][]string
 	freshHosts           []string
@@ -246,10 +253,11 @@ func New(opts Options) (*Daemon, error) {
 	logger := opts.Logger.With("daemon", opts.Name, "role", "scheduler")
 
 	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
-		Token:   opts.Token,
-		Timeout: opts.HydrationTimeout,
-		TLS:     opts.TLS,
-		Role:    string(domain.RoleScheduler),
+		Token:                opts.Token,
+		Timeout:              opts.HydrationTimeout,
+		TLS:                  opts.TLS,
+		Role:                 string(domain.RoleScheduler),
+		DisableOutputSidecar: opts.DisableOutputMutualization,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init scheduler rpc tls client: %w", err)
@@ -257,7 +265,7 @@ func New(opts Options) (*Daemon, error) {
 
 	codec := opts.OutputCodec
 	ownsCodec := false
-	if codec == nil {
+	if codec == nil && !opts.DisableOutputMutualization {
 		var codecErr error
 		codec, codecErr = outputcodec.NewCodec(outputcodec.CodecOptions{})
 		if codecErr != nil {
@@ -293,14 +301,15 @@ func New(opts Options) (*Daemon, error) {
 		svcCfg:               make(map[domain.ServiceKey]domain.Service),
 		hosts:                make(map[string]*domain.HostStatus),
 		svcs:                 make(map[domain.ServiceKey]*domain.ServiceStatus),
-		hostLongOutputs:      make(map[string]outputcodec.CompactText),
-		hostLongHashes:       make(map[string]string),
+		hostLongOutputs:      make(map[string]storedLongOutput),
 		hostOutputs:          make(map[string]outputcodec.CompactText),
-		svcLongOutputs:       make(map[domain.ServiceKey]outputcodec.CompactText),
-		svcLongHashes:        make(map[domain.ServiceKey]string),
+		svcLongOutputs:       make(map[domain.ServiceKey]storedLongOutput),
 		svcOutputs:           make(map[domain.ServiceKey]outputcodec.CompactText),
+		hostOutMeta:          make(map[string]outputMeta),
+		svcOutMeta:           make(map[domain.ServiceKey]outputMeta),
 		hostLastBrokLong:     make(map[string]lastBrokLongMeta),
 		svcLastBrokLong:      make(map[domain.ServiceKey]lastBrokLongMeta),
+		dictSyncWarnAt:       make(map[string]time.Time),
 		hostServices:         make(map[string][]string),
 		lastFreshnessTrigger: make(map[string]time.Time),
 		bpASTs:               make(map[domain.ServiceKey]bprule.Node),
@@ -336,7 +345,22 @@ func New(opts Options) (*Daemon, error) {
 		d.heartbeatLeaseTTLNano.Store(int64(opts.HeartbeatLeaseTTL))
 		d.watchdogArmed.Store(true)
 	}
+	if d.ownsCodec && d.outputCodec != nil {
+		d.outputCodec.SetLoader(d.fetchOutputDictLazy)
+	}
 	return d, nil
+}
+
+func (d *Daemon) setBrokerURLs(urls []string) {
+	cp := append([]string(nil), urls...)
+	d.brokerURLsVal.Store(&cp)
+}
+
+func (d *Daemon) getBrokerURLs() []string {
+	if p := d.brokerURLsVal.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // BootID returns the unique random process boot identifier of this Scheduler instance.
@@ -603,6 +627,12 @@ func (d *Daemon) demoteLocked() {
 	d.disowned = false
 	d.clearLastBrokLongLocked()
 	if !d.draining.Load() {
+		d.hostCfg = make(map[string]domain.Host)
+		d.svcCfg = make(map[domain.ServiceKey]domain.Service)
+		d.hosts = make(map[string]*domain.HostStatus)
+		d.svcs = make(map[domain.ServiceKey]*domain.ServiceStatus)
+		d.statHostCount.Store(0)
+		d.statServiceCount.Store(0)
 		d.clearCompactedOutputsLocked()
 		d.clearBrokRing()
 	}
@@ -625,6 +655,10 @@ func (d *Daemon) syncQueueStatsLocked() {
 // Info returns lock-free daemon metadata and live counters so /rpc/ping never blocks behind state locks.
 func (d *Daemon) Info() domain.DaemonInfo {
 	cfgHash, _ := d.configHashVal.Load().(string)
+	var cs outputcodec.CodecStats
+	if d.outputCodec != nil {
+		cs = d.outputCodec.Stats()
+	}
 	return domain.DaemonInfo{
 		Name:          d.opts.Name,
 		Role:          domain.RoleScheduler,
@@ -638,17 +672,24 @@ func (d *Daemon) Info() domain.DaemonInfo {
 		LastHeartbeat: d.clk.Now(),
 		StartedAt:     d.startedAt,
 		Stats: domain.DaemonStats{
-			ChecksScheduled:   d.statChecksScheduled.Load(),
-			ChecksExecuted:    d.statChecksExecuted.Load(),
-			ChecksInFlight:    d.statChecksInFlight.Load(),
-			ActionsQueued:     d.statActionsQueued.Load(),
-			ActionsSent:       d.statActionsSent.Load(),
-			AlertsHeld:        d.statAlertsHeld.Load(),
-			AlertsUnconfirmed: d.statUnconfirmedActions.Load(),
-			BroksEmitted:      d.statBroksEmitted.Load(),
-			HostCount:         int(d.statHostCount.Load()),
-			ServiceCount:      int(d.statServiceCount.Load()),
-			Errors:            d.statErrors.Load(),
+			ChecksScheduled:             d.statChecksScheduled.Load(),
+			ChecksExecuted:              d.statChecksExecuted.Load(),
+			ChecksInFlight:              d.statChecksInFlight.Load(),
+			ActionsQueued:               d.statActionsQueued.Load(),
+			ActionsSent:                 d.statActionsSent.Load(),
+			AlertsHeld:                  d.statAlertsHeld.Load(),
+			AlertsUnconfirmed:           d.statUnconfirmedActions.Load(),
+			BroksEmitted:                d.statBroksEmitted.Load(),
+			HostCount:                   int(d.statHostCount.Load()),
+			ServiceCount:                int(d.statServiceCount.Load()),
+			OutputDictCount:             cs.DictCount,
+			OutputEncodeDictTotal:       cs.EncodeDictHits,
+			OutputEncodeStandaloneTotal: cs.EncodeStandalone,
+			OutputBytesInTotal:          cs.BytesIn,
+			OutputBytesOutTotal:         cs.BytesOut,
+			OutputDictTrainTotal:        cs.TrainSuccess,
+			OutputDictTrainFailures:     cs.TrainFailures,
+			Errors:                      d.statErrors.Load(),
 		},
 	}
 }

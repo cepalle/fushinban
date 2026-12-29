@@ -12,11 +12,16 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 )
 
 // HTTPError represents a non-2xx HTTP response returned by an RPC peer.
@@ -50,9 +55,10 @@ func IsHTTPStatus(err error, code int) bool {
 }
 
 const (
-	maxRPCResponseBytes = 128 << 20 // 128 MiB cap prevents silent truncation on large retention/config snapshots
-	maxPooledReqBufSize = 256 << 10 // Don't retain giant buffers in sync.Pool
-	defaultGzipMinBytes = 1024      // Avoid compressing tiny RPC payloads when GzipRequests is enabled with 0
+	maxRPCResponseBytes   = 128 << 20 // 128 MiB cap prevents silent truncation on standard RPC payloads
+	largeRPCResponseBytes = 512 << 20 // 512 MiB cap for InitialSync / RetentionSnapshot on huge clusters
+	maxPooledReqBufSize   = 256 << 10 // Don't retain giant buffers in sync.Pool
+	defaultGzipMinBytes   = 1024      // Avoid compressing tiny RPC payloads when GzipRequests is enabled with 0
 )
 
 func joinURL(baseURL, path string) string {
@@ -86,24 +92,26 @@ func newPooledTransport(timeout time.Duration) *http.Transport {
 
 // ClientOptions configures an RPC Client including optional TLS, role header, and gzip compression.
 type ClientOptions struct {
-	Token        string
-	Timeout      time.Duration
-	TLS          TLSConfig
-	Role         string
-	GzipRequests bool
-	GzipMinBytes int
+	Token                string
+	Timeout              time.Duration
+	TLS                  TLSConfig
+	Role                 string
+	GzipRequests         bool
+	GzipMinBytes         int
+	DisableOutputSidecar bool
 }
 
 // Client sends authenticated JSON requests between Shinken daemons.
 type Client struct {
-	mu           sync.RWMutex
-	token        string
-	role         string
-	timeout      time.Duration
-	gzipRequests bool
-	gzipMinBytes int
-	httpClient   *http.Client
-	tlsRel       *ReloadableTLS
+	mu                   sync.RWMutex
+	token                string
+	role                 string
+	timeout              time.Duration
+	gzipRequests         bool
+	gzipMinBytes         int
+	disableOutputSidecar bool
+	httpClient           *http.Client
+	tlsRel               *ReloadableTLS
 }
 
 // NewClient constructs a high-throughput pooled RPC Client.
@@ -190,11 +198,12 @@ func NewClientWithOptions(opts ClientOptions) (*Client, error) {
 		gzipMinBytes = defaultGzipMinBytes
 	}
 	return &Client{
-		token:        opts.Token,
-		role:         strings.TrimSpace(opts.Role),
-		timeout:      timeout,
-		gzipRequests: opts.GzipRequests,
-		gzipMinBytes: gzipMinBytes,
+		token:                opts.Token,
+		role:                 strings.TrimSpace(opts.Role),
+		timeout:              timeout,
+		gzipRequests:         opts.GzipRequests,
+		gzipMinBytes:         gzipMinBytes,
+		disableOutputSidecar: opts.DisableOutputSidecar,
 		httpClient: &http.Client{
 			// Leave Timeout unset so callers passing a longer context deadline
 			// for large PushConfig/FetchRetention transfers are never truncated.
@@ -260,8 +269,12 @@ func (c *Client) SubmitActionResults(ctx context.Context, baseURL string, req Su
 
 func (c *Client) FetchBroks(ctx context.Context, baseURL string, after uint64, limit int) (BrokBatchResponse, error) {
 	var out BrokBatchResponse
-	url := fmt.Sprintf("%s?after=%d&limit=%d", joinURL(baseURL, "/rpc/broks"), after, limit)
-	err := c.doJSON(ctx, http.MethodGet, url, nil, &out)
+	u := fmt.Sprintf("%s?after=%d&limit=%d", joinURL(baseURL, "/rpc/broks"), after, limit)
+	var headers map[string]string
+	if !c.disableOutputSidecar {
+		headers = map[string]string{CapabilitiesHeader: CapabilityOutputSidecar}
+	}
+	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, largeRPCResponseBytes, false)
 	return out, err
 }
 
@@ -292,15 +305,61 @@ func (c *Client) TriggerReload(ctx context.Context, baseURL string) (ReloadRespo
 // FetchRetention requests persisted state from a Broker for scheduler hydration.
 func (c *Client) FetchRetention(ctx context.Context, brokerURL string, req RetentionRequest) (domain.RetentionSnapshot, error) {
 	var out domain.RetentionSnapshot
-	err := c.doJSON(ctx, http.MethodPost, joinURL(brokerURL, "/rpc/retention"), req, &out)
+	var headers map[string]string
+	if !c.disableOutputSidecar {
+		headers = map[string]string{CapabilitiesHeader: CapabilityOutputSidecar}
+	}
+	_, _, err := c.doJSONWithOptions(ctx, http.MethodPost, joinURL(brokerURL, "/rpc/retention"), req, &out, headers, largeRPCResponseBytes, false)
 	return out, err
+}
+
+// FetchOutputDictionaryByID retrieves a single shared Zstd dictionary by ID from a Broker.
+func (c *Client) FetchOutputDictionaryByID(ctx context.Context, baseURL, realm string, dictID int32) (outputcodec.Dictionary, error) {
+	var out OutputDictionariesResponse
+	u := joinURL(baseURL, "/rpc/output-dicts") + "?dict_id=" + strconv.FormatInt(int64(dictID), 10)
+	if r := strings.TrimSpace(realm); r != "" && !strings.EqualFold(r, "all") {
+		u += "&realm=" + url.QueryEscape(r)
+	}
+	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, nil, maxRPCResponseBytes, false)
+	if err != nil {
+		if IsHTTPStatus(err, http.StatusNotFound) {
+			return outputcodec.Dictionary{}, fmt.Errorf("%w: %d", zstd.ErrUnknownDictionary, dictID)
+		}
+		return outputcodec.Dictionary{}, err
+	}
+	if len(out.Dictionaries) == 0 {
+		return outputcodec.Dictionary{}, fmt.Errorf("%w: %d", zstd.ErrUnknownDictionary, dictID)
+	}
+	return out.Dictionaries[0], nil
 }
 
 // FetchOutputDictionaries retrieves shared Zstd dictionaries from a Broker.
 func (c *Client) FetchOutputDictionaries(ctx context.Context, baseURL string) (OutputDictionariesResponse, error) {
+	resp, _, _, err := c.FetchOutputDictionariesWithOptions(ctx, baseURL, "", false, "")
+	return resp, err
+}
+
+// FetchOutputDictionariesWithOptions retrieves shared Zstd dictionaries with optional realm filtering,
+// active-only projection, and ETag conditional requests (returning notModified=true on HTTP 304).
+func (c *Client) FetchOutputDictionariesWithOptions(ctx context.Context, baseURL, realm string, activeOnly bool, etag string) (OutputDictionariesResponse, string, bool, error) {
 	var out OutputDictionariesResponse
-	err := c.doJSON(ctx, http.MethodGet, joinURL(baseURL, "/rpc/output-dicts"), nil, &out)
-	return out, err
+	u := joinURL(baseURL, "/rpc/output-dicts")
+	var qs []string
+	if activeOnly {
+		qs = append(qs, "active_only=true")
+	}
+	if r := strings.TrimSpace(realm); r != "" && !strings.EqualFold(r, "all") {
+		qs = append(qs, "realm="+url.QueryEscape(r))
+	}
+	if len(qs) > 0 {
+		u += "?" + strings.Join(qs, "&")
+	}
+	var headers map[string]string
+	if strings.TrimSpace(etag) != "" {
+		headers = map[string]string{"If-None-Match": strings.TrimSpace(etag)}
+	}
+	respETag, notMod, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, maxRPCResponseBytes, true)
+	return out, respETag, notMod, err
 }
 
 // GetJSON performs an authenticated GET request and decodes the JSON response into dst.
@@ -331,6 +390,14 @@ func recycleReqBuf(b *bytes.Buffer) {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst any) error {
+	_, _, err := c.doJSONWithOptions(ctx, method, url, body, dst, nil, maxRPCResponseBytes, false)
+	return err
+}
+
+func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body any, dst any, extraHeaders map[string]string, maxRespBytes int64, allowNotModified bool) (respETag string, notModified bool, err error) {
+	if maxRespBytes <= 0 {
+		maxRespBytes = maxRPCResponseBytes
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, c.timeout)
@@ -361,7 +428,7 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(body); err != nil {
 			recycleReqBuf(buf)
-			return err
+			return "", false, err
 		}
 		if gzipRequests && buf.Len() >= gzipMinBytes {
 			gzBuf := rpcReqBufPool.Get().(*bytes.Buffer)
@@ -373,11 +440,11 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 			recycleReqBuf(buf)
 			if writeErr != nil {
 				recycleReqBuf(gzBuf)
-				return writeErr
+				return "", false, writeErr
 			}
 			if closeErr != nil {
 				recycleReqBuf(gzBuf)
-				return closeErr
+				return "", false, closeErr
 			}
 			reqBuf = gzBuf
 			reader = bytes.NewReader(gzBuf.Bytes())
@@ -390,7 +457,7 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 
 	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	if reqBuf != nil {
 		// Prevent http.Transport/Client from retaining or replaying the pooled
@@ -410,6 +477,11 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 	if role != "" {
 		req.Header.Set(RoleHeader, role)
 	}
+	for k, v := range extraHeaders {
+		if k != "" && v != "" {
+			req.Header.Set(k, v)
+		}
+	}
 	if reqID := sanitizeTraceHeader(RequestIDFromContext(ctx)); reqID != "" {
 		req.Header.Set(RequestIDHeader, reqID)
 	}
@@ -424,9 +496,15 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 	safeToRecycle = false
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return err
+		return "", false, err
 	}
 	defer resp.Body.Close()
+
+	respETag = strings.TrimSpace(resp.Header.Get("ETag"))
+	if allowNotModified && resp.StatusCode == http.StatusNotModified {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)) //nolint:errcheck // best-effort drain
+		return respETag, true, nil
+	}
 
 	canRecycleAfterDrain := reqBuf != nil &&
 		resp.StatusCode >= 200 && resp.StatusCode < 300 &&
@@ -441,7 +519,7 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 		if readErr != nil && len(errBody) == 0 {
 			bodyStr = fmt.Sprintf("(read body: %v)", readErr)
 		}
-		return &HTTPError{
+		return "", false, &HTTPError{
 			StatusCode: resp.StatusCode,
 			Method:     method,
 			URL:        url,
@@ -454,29 +532,29 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 		if canRecycleAfterDrain && drainErr == nil && ctx.Err() == nil {
 			safeToRecycle = true
 		}
-		return nil
+		return respETag, false, nil
 	}
 
 	var respReader io.Reader = resp.Body
 	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := acquireGzipReader(io.LimitReader(resp.Body, maxRPCResponseBytes))
+		gz, err := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes))
 		if err != nil {
-			return fmt.Errorf("decode gzip rpc response from %s: %w", url, err)
+			return "", false, fmt.Errorf("decode gzip rpc response from %s: %w", url, err)
 		}
 		defer releaseGzipReader(gz)
 		respReader = gz
 	}
 
-	dec := json.NewDecoder(io.LimitReader(respReader, maxRPCResponseBytes))
+	dec := json.NewDecoder(io.LimitReader(respReader, maxRespBytes))
 	if err := dec.Decode(dst); err != nil {
 		if errors.Is(err, io.EOF) {
-			return fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
+			return "", false, fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
 		}
-		return fmt.Errorf("decode rpc response from %s: %w", url, err)
+		return "", false, fmt.Errorf("decode rpc response from %s: %w", url, err)
 	}
 	_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if canRecycleAfterDrain && drainErr == nil && ctx.Err() == nil {
 		safeToRecycle = true
 	}
-	return nil
+	return respETag, false, nil
 }

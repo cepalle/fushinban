@@ -18,8 +18,11 @@ import (
 )
 
 const (
-	outputTrainQueueCap   = 16
-	outputDictSaveTimeout = 10 * time.Second
+	outputTrainQueueCap       = 16
+	outputDictSaveTimeout     = 10 * time.Second
+	outputDictTouchInterval   = 2 * time.Minute
+	outputDictRefreshInterval = 60 * time.Second
+	maxDictIDCollisionRetries = 4
 )
 
 type outputTrainJob struct {
@@ -107,6 +110,24 @@ func (s *Store) GetOutputDictionary(ctx context.Context, dictID int32) (*outputc
 	return &d, nil
 }
 
+func (s *Store) latestOutputDictionaryForFamily(ctx context.Context, familyKey string) (*outputcodec.Dictionary, error) {
+	var d outputcodec.Dictionary
+	err := s.pool.QueryRow(ctx, `
+		SELECT dict_id, family_key, kind, content_sha256, dict_bytes, sample_count, created_at, last_used_at
+		FROM output_dictionaries
+		WHERE family_key = $1
+		ORDER BY created_at DESC, dict_id DESC
+		LIMIT 1
+	`, familyKey).Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, err
+	}
+	return &d, nil
+}
+
 // ListOutputDictionaries returns all persisted output dictionaries ordered from oldest to newest
 // so Codec.LoadDictionaries activates the newest dictionary per family.
 func (s *Store) ListOutputDictionaries(ctx context.Context) ([]outputcodec.Dictionary, error) {
@@ -137,6 +158,101 @@ func (s *Store) TouchOutputDictionary(ctx context.Context, dictID int32) error {
 	return err
 }
 
+// DeleteOutputDictionary deletes an unreferenced output dictionary (returning ErrConflict if still
+// referenced by host_states or service_states, or ErrNotFound if absent) and evicts it from cache.
+func (s *Store) DeleteOutputDictionary(ctx context.Context, dictID int32) error {
+	if dictID <= 0 {
+		return fmt.Errorf("%w: output dictionary id must be positive, got %d", store.ErrValidation, dictID)
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var exists int
+	if err := tx.QueryRow(ctx, "SELECT 1 FROM output_dictionaries WHERE dict_id = $1 FOR UPDATE", dictID).Scan(&exists); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return store.ErrNotFound
+		}
+		return err
+	}
+	var referenced bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM host_states WHERE long_output_dict_id = $1)
+		    OR EXISTS (SELECT 1 FROM service_states WHERE long_output_dict_id = $1)
+	`, dictID).Scan(&referenced); err != nil {
+		return err
+	}
+	if referenced {
+		return fmt.Errorf("%w: output dictionary %d is still referenced by live status rows", store.ErrConflict, dictID)
+	}
+	if _, err := tx.Exec(ctx, "DELETE FROM output_dictionaries WHERE dict_id = $1", dictID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if s.outputCodec != nil {
+		s.outputCodec.EvictDictionary(dictID)
+	}
+	return nil
+}
+
+// fetchMissingDictsQ batch-fetches any dictionary IDs missing from codec using q (same tx/pool)
+// so scanning rows never deadlocks the connection pool or escapes RepeatableRead snapshots.
+func fetchMissingDictsQ(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, ids []int32) error {
+	if len(ids) == 0 || codec == nil {
+		return nil
+	}
+	seen := make(map[int32]struct{}, len(ids))
+	missing := make([]int32, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if !codec.HasDict(id) {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	rows, err := q.Query(ctx, `
+		SELECT dict_id, family_key, kind, content_sha256, dict_bytes, sample_count, created_at, last_used_at
+		FROM output_dictionaries
+		WHERE dict_id = ANY($1)
+	`, missing)
+	if err != nil {
+		return err
+	}
+	var loaded []outputcodec.Dictionary
+	for rows.Next() {
+		var d outputcodec.Dictionary
+		if err := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		loaded = append(loaded, d)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
+	for _, d := range loaded {
+		if err := codec.RegisterForDecode(d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) maybeSampleLongOutput(familyKey, plaintext string) {
 	if s == nil || s.outputCodec == nil || s.trainCh == nil {
 		return
@@ -148,6 +264,7 @@ func (s *Store) maybeSampleLongOutput(familyKey, plaintext string) {
 	select {
 	case s.trainCh <- outputTrainJob{familyKey: familyKey, samples: samples}:
 	default:
+		s.outputCodec.RecordTrainDropped()
 		s.outputCodec.MarkTrainingDone(familyKey, false)
 	}
 }
@@ -164,6 +281,108 @@ func (s *Store) runOutputDictTrainer(ctx context.Context) {
 	}
 }
 
+func (s *Store) runOutputDictMaintenance(ctx context.Context) {
+	defer s.trainWG.Done()
+	touchTicker := time.NewTicker(outputDictTouchInterval)
+	refreshTicker := time.NewTicker(outputDictRefreshInterval)
+	defer touchTicker.Stop()
+	defer refreshTicker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-touchTicker.C:
+			s.flushTouchedOutputDicts(ctx)
+		case <-refreshTicker.C:
+			s.refreshNewOutputDicts(ctx)
+		}
+	}
+}
+
+func (s *Store) flushTouchedOutputDicts(ctx context.Context) {
+	if s.outputCodec == nil || ctx.Err() != nil {
+		return
+	}
+	ids := s.outputCodec.DrainTouchedDictIDs()
+	if len(ids) == 0 {
+		return
+	}
+	tctx, cancel := context.WithTimeout(ctx, outputDictSaveTimeout)
+	defer cancel()
+	if _, err := s.pool.Exec(tctx, "UPDATE output_dictionaries SET last_used_at = NOW() WHERE dict_id = ANY($1)", ids); err != nil && ctx.Err() == nil {
+		slog.Warn("touch output dictionaries failed", "count", len(ids), "error", err)
+	}
+}
+
+func (s *Store) refreshNewOutputDicts(ctx context.Context) {
+	if s.outputCodec == nil || ctx.Err() != nil {
+		return
+	}
+	s.dictSyncMu.Lock()
+	since := s.dictSyncAt
+	s.dictSyncMu.Unlock()
+
+	rctx, cancel := context.WithTimeout(ctx, outputDictSaveTimeout)
+	defer cancel()
+
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if since.IsZero() {
+		rows, err = s.pool.Query(rctx, `
+			SELECT dict_id, family_key, kind, content_sha256, dict_bytes, sample_count, created_at, last_used_at
+			FROM output_dictionaries
+			ORDER BY created_at ASC, dict_id ASC
+		`)
+	} else {
+		rows, err = s.pool.Query(rctx, `
+			SELECT dict_id, family_key, kind, content_sha256, dict_bytes, sample_count, created_at, last_used_at
+			FROM output_dictionaries
+			WHERE created_at >= $1
+			ORDER BY created_at ASC, dict_id ASC
+		`, since.Add(-1*time.Second))
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("incremental output dictionary refresh failed", "error", err)
+		}
+		return
+	}
+	var loaded []outputcodec.Dictionary
+	for rows.Next() {
+		var d outputcodec.Dictionary
+		if scanErr := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt); scanErr != nil {
+			rows.Close()
+			return
+		}
+		loaded = append(loaded, d)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return
+	}
+	rows.Close()
+
+	if len(loaded) == 0 {
+		return
+	}
+	maxCreated := since
+	for _, d := range loaded {
+		if d.CreatedAt.After(maxCreated) {
+			maxCreated = d.CreatedAt
+		}
+		if !s.outputCodec.HasDict(d.ID) {
+			_ = s.outputCodec.RegisterDictionary(d)
+		}
+	}
+	s.dictSyncMu.Lock()
+	if maxCreated.After(s.dictSyncAt) {
+		s.dictSyncAt = maxCreated
+	}
+	s.dictSyncMu.Unlock()
+}
+
 func (s *Store) trainAndPersistOutputDict(ctx context.Context, job outputTrainJob) {
 	ok := false
 	defer func() {
@@ -174,32 +393,60 @@ func (s *Store) trainAndPersistOutputDict(ctx context.Context, job outputTrainJo
 	if ctx.Err() != nil {
 		return
 	}
-	dict, err := outputcodec.TrainDictionary(job.familyKey, job.samples)
-	if err != nil {
-		if !errors.Is(err, outputcodec.ErrDictNoImprovement) && !errors.Is(err, outputcodec.ErrInsufficientSamples) {
-			slog.Warn("output dictionary training failed", "family_key", job.familyKey, "error", err)
+
+	// Coordinate across HA Brokers: reuse an existing fresh dictionary created by a peer
+	// if we simply haven't loaded it yet.
+	checkCtx, checkCancel := context.WithTimeout(ctx, outputDictSaveTimeout)
+	existing, checkErr := s.latestOutputDictionaryForFamily(checkCtx, job.familyKey)
+	checkCancel()
+	if checkErr == nil && existing != nil && !s.outputCodec.HasDict(existing.ID) && time.Since(existing.CreatedAt) < outputcodec.DefaultDictMaxAge {
+		if err := s.outputCodec.RegisterDictionary(*existing); err == nil {
+			ok = true
+			return
 		}
-		return
 	}
-	if ctx.Err() != nil {
-		return
-	}
-	saveCtx, cancel := context.WithTimeout(ctx, outputDictSaveTimeout)
-	err = s.SaveOutputDictionary(saveCtx, dict)
-	cancel()
-	if err != nil {
-		if ctx.Err() == nil {
-			slog.Warn("persist output dictionary failed", "family_key", job.familyKey, "dict_id", dict.ID, "error", err)
+
+	for salt := range maxDictIDCollisionRetries {
+		if ctx.Err() != nil {
+			return
 		}
-		return
-	}
-	if err := s.outputCodec.RegisterDictionary(dict); err != nil {
-		if ctx.Err() == nil {
-			slog.Warn("register output dictionary failed", "family_key", job.familyKey, "dict_id", dict.ID, "error", err)
+		dict, err := outputcodec.TrainDictionaryWithSalt(job.familyKey, job.samples, salt)
+		if err != nil {
+			if !errors.Is(err, outputcodec.ErrDictNoImprovement) && !errors.Is(err, outputcodec.ErrInsufficientSamples) {
+				slog.Warn("output dictionary training failed", "family_key", job.familyKey, "error", err)
+			}
+			return
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		saveCtx, cancel := context.WithTimeout(ctx, outputDictSaveTimeout)
+		err = s.SaveOutputDictionary(saveCtx, dict)
+		cancel()
+		if errors.Is(err, store.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("persist output dictionary failed", "family_key", job.familyKey, "dict_id", dict.ID, "error", err)
+			}
+			return
+		}
+		if err := s.outputCodec.RegisterDictionary(dict); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("register output dictionary failed", "family_key", job.familyKey, "dict_id", dict.ID, "error", err)
+			}
+			return
+		}
+		s.dictSyncMu.Lock()
+		if dict.CreatedAt.After(s.dictSyncAt) {
+			s.dictSyncAt = dict.CreatedAt
+		}
+		s.dictSyncMu.Unlock()
+		ok = true
 		return
 	}
-	ok = true
+	slog.Warn("output dictionary id collision exhausted retries", "family_key", job.familyKey)
 }
 
 func nonNilBytes(b []byte) []byte {
@@ -209,43 +456,86 @@ func nonNilBytes(b []byte) []byte {
 	return b
 }
 
-func (s *Store) encodeLongOutputForWrite(ctx context.Context, familyKey, longOut string, pre *preEncodedLongOutput) (plainText string, dictID int32, blob []byte, shaHex string) {
+// encodeLongOutputForWrite validates and pre-encodes long_output OUTSIDE database transactions.
+func (s *Store) encodeLongOutputForWrite(ctx context.Context, familyKey, longOut string, pre *preEncodedLongOutput) (plainText string, dictID int32, blob []byte, shaHex string, isUnchanged bool, err error) {
 	if pre != nil {
 		preSHA := textenc.SanitizeUTF8(pre.sha256)
 		switch pre.mode {
+		case "":
+			// Fall through to plaintext handling.
 		case domain.BrokLongOutputUnchanged:
-			return "", 0, []byte{}, preSHA
-		case domain.BrokLongOutputZstd:
-			if pre.dictID > 0 {
-				return "", pre.dictID, nonNilBytes(pre.blob), preSHA
+			if preSHA == "" {
+				return "", 0, []byte{}, "", false, fmt.Errorf("%w: unchanged long_output missing sha256", store.ErrValidation)
 			}
-			if s != nil && s.outputCodec != nil && len(pre.blob) > 0 {
-				decoded, err := s.outputCodec.Decode(ctx, 0, pre.blob)
-				if err == nil {
+			return "", 0, []byte{}, preSHA, true, nil
+		case domain.BrokLongOutputZstd:
+			if len(pre.blob) == 0 {
+				return "", 0, []byte{}, "", false, fmt.Errorf("%w: zstd long_output missing blob", store.ErrValidation)
+			}
+			if pre.dictID < 0 {
+				return "", 0, []byte{}, "", false, fmt.Errorf("%w: negative long_output dict_id %d", store.ErrValidation, pre.dictID)
+			}
+			if ferr := outputcodec.ValidateZstdFrame(pre.blob, pre.dictID); ferr != nil {
+				return "", 0, []byte{}, "", false, fmt.Errorf("%w: %v", store.ErrValidation, ferr)
+			}
+			if pre.dictID > 0 {
+				var dictFamily string
+				var cached bool
+				if s != nil && s.outputCodec != nil {
+					dictFamily, cached = s.outputCodec.GetCachedDictFamily(pre.dictID)
+				}
+				if !cached {
+					d, derr := s.GetOutputDictionary(ctx, pre.dictID)
+					if derr != nil {
+						if errors.Is(derr, store.ErrNotFound) {
+							return "", 0, []byte{}, "", false, fmt.Errorf("%w: dictionary %d missing", store.ErrLongOutputDesync, pre.dictID)
+						}
+						return "", 0, []byte{}, "", false, derr
+					}
+					dictFamily = d.FamilyKey
+					if s != nil && s.outputCodec != nil {
+						_ = s.outputCodec.RegisterForDecode(*d)
+					}
+				}
+				if dictFamily != familyKey {
+					return "", 0, []byte{}, "", false, fmt.Errorf("%w: dictionary %d belongs to family %q, expected %q", store.ErrValidation, pre.dictID, dictFamily, familyKey)
+				}
+				return "", pre.dictID, nonNilBytes(pre.blob), preSHA, false, nil
+			}
+			// Standalone Zstd (dictID == 0): only decode when needed for SHA, sampling, or re-encoding.
+			if s != nil && s.outputCodec != nil {
+				needDecode := preSHA == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0
+				if needDecode {
+					decoded, derr := s.outputCodec.Decode(ctx, 0, pre.blob)
+					if derr != nil {
+						return "", 0, []byte{}, "", false, fmt.Errorf("%w: decode standalone zstd long_output: %v", store.ErrValidation, derr)
+					}
 					if preSHA == "" {
 						preSHA = outputcodec.SHA256Hex(decoded)
 					}
 					s.maybeSampleLongOutput(familyKey, decoded)
 					if s.outputCodec.ActiveDictID(familyKey) > 0 {
 						if reDictID, reBlob, ok := s.outputCodec.Encode(familyKey, decoded); ok && reDictID > 0 {
-							return "", reDictID, nonNilBytes(reBlob), preSHA
+							return "", reDictID, nonNilBytes(reBlob), preSHA, false, nil
 						}
 					}
 				}
 			}
-			return "", 0, nonNilBytes(pre.blob), preSHA
+			return "", 0, nonNilBytes(pre.blob), preSHA, false, nil
+		default:
+			return "", 0, []byte{}, "", false, fmt.Errorf("%w: unsupported long_output_mode %q", store.ErrValidation, pre.mode)
 		}
 	}
 
 	if longOut == "" {
-		return "", 0, []byte{}, ""
+		return "", 0, []byte{}, "", false, nil
 	}
 	shaHex = outputcodec.SHA256Hex(longOut)
 	if s != nil && s.outputCodec != nil && len(longOut) >= outputcodec.MinCompressBytes {
 		s.maybeSampleLongOutput(familyKey, longOut)
 		if encodedDictID, encodedBlob, ok := s.outputCodec.Encode(familyKey, longOut); ok {
-			return "", encodedDictID, nonNilBytes(encodedBlob), shaHex
+			return "", encodedDictID, nonNilBytes(encodedBlob), shaHex, false, nil
 		}
 	}
-	return textenc.SanitizeUTF8(longOut), 0, []byte{}, shaHex
+	return textenc.SanitizeUTF8(longOut), 0, []byte{}, shaHex, false, nil
 }

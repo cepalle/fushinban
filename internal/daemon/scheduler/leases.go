@@ -231,7 +231,7 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 	if !d.activeAtomic.Load() {
 		return
 	}
-	precomp := precomputeCheckResults(results)
+	precomp := d.precomputeCheckResults(results)
 
 	var (
 		pending  []pendingBrok

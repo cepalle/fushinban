@@ -292,14 +292,15 @@ type ContactDowntime struct {
 
 // RetentionStats summarizes PostgreSQL storage counts and retention maintenance runs.
 type RetentionStats struct {
-	PerfdataRows     int64      `json:"perfdata_rows"`
-	HourlyRollupRows int64      `json:"hourly_rollup_rows"`
-	HistoryRows      int64      `json:"history_rows"`
-	NotificationRows int64      `json:"notification_rows"`
-	AuditRows        int64      `json:"audit_rows"`
-	PrunedLastRun    int64      `json:"pruned_last_run"`
-	RolledUpLastRun  int64      `json:"rolled_up_last_run"`
-	LastRunAt        *time.Time `json:"last_run_at,omitempty"`
+	PerfdataRows         int64      `json:"perfdata_rows"`
+	HourlyRollupRows     int64      `json:"hourly_rollup_rows"`
+	HistoryRows          int64      `json:"history_rows"`
+	NotificationRows     int64      `json:"notification_rows"`
+	AuditRows            int64      `json:"audit_rows"`
+	OutputDictionaryRows int64      `json:"output_dictionary_rows"`
+	PrunedLastRun        int64      `json:"pruned_last_run"`
+	RolledUpLastRun      int64      `json:"rolled_up_last_run"`
+	LastRunAt            *time.Time `json:"last_run_at,omitempty"`
 }
 
 // Downtime models scheduled maintenance silencing notifications.
@@ -492,15 +493,26 @@ type Brok struct {
 	LongOutputBlob   []byte          `json:"long_output_blob,omitempty"`
 }
 
+// LongOutputSidecar carries compressed or unchanged metadata for a host/service LongOutput
+// parallel to InitialSyncPayload/RetentionSnapshot slices so large snapshots never materialize plaintext.
+type LongOutputSidecar struct {
+	Mode   string `json:"mode,omitempty"`
+	DictID int32  `json:"dict_id,omitempty"`
+	SHA256 string `json:"sha256,omitempty"`
+	Blob   []byte `json:"blob,omitempty"`
+}
+
 // InitialSyncPayload carries a full state snapshot when a Broker connects or resets.
 type InitialSyncPayload struct {
-	SchedulerName    string            `json:"scheduler_name"`
-	Hosts            []HostStatus      `json:"hosts"`
-	Services         []ServiceStatus   `json:"services"`
-	Downtimes        []Downtime        `json:"downtimes"`
-	Acknowledgements []Acknowledgement `json:"acknowledgements"`
-	Comments         []Comment         `json:"comments"`
-	ContactDowntimes []ContactDowntime `json:"contact_downtimes,omitempty"`
+	SchedulerName       string              `json:"scheduler_name"`
+	Hosts               []HostStatus        `json:"hosts"`
+	Services            []ServiceStatus     `json:"services"`
+	HostLongSidecars    []LongOutputSidecar `json:"host_long_sidecars,omitempty"`
+	ServiceLongSidecars []LongOutputSidecar `json:"service_long_sidecars,omitempty"`
+	Downtimes           []Downtime          `json:"downtimes"`
+	Acknowledgements    []Acknowledgement   `json:"acknowledgements"`
+	Comments            []Comment           `json:"comments"`
+	ContactDowntimes    []ContactDowntime   `json:"contact_downtimes,omitempty"`
 }
 
 // PerfdataBatchPayload carries time-series samples from a check result.

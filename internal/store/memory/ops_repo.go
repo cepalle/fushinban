@@ -3,6 +3,7 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"sort"
 	"time"
@@ -252,6 +253,15 @@ func (s *Store) ListDiscoveryRuns(_ context.Context, limit int) ([]domain.Discov
 }
 
 func (s *Store) LoadRetention(_ context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	return s.loadRetention(hostNames, false)
+}
+
+// LoadRetentionSidecar returns dictionary-compressed long_output sidecars without decoding to plaintext.
+func (s *Store) LoadRetentionSidecar(_ context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	return s.loadRetention(hostNames, true)
+}
+
+func (s *Store) loadRetention(hostNames []string, sidecar bool) (domain.RetentionSnapshot, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var wanted map[string]bool
@@ -269,14 +279,45 @@ func (s *Store) LoadRetention(_ context.Context, hostNames []string) (domain.Ret
 
 	for _, h := range s.hosts {
 		if matchHost(h.Name) {
-			snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h, false))
+			if sidecar {
+				snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h, true))
+			} else {
+				snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h, false))
+			}
 		}
 	}
 	sort.Slice(snap.Hosts, func(i, j int) bool { return snap.Hosts[i].Name < snap.Hosts[j].Name })
+	if sidecar && len(snap.Hosts) > 0 {
+		var hSC []domain.LongOutputSidecar
+		for i, h := range snap.Hosts {
+			if sl, ok := s.hostLongOutputs[h.Name]; ok {
+				if len(sl.blob) > 0 {
+					if hSC == nil {
+						hSC = make([]domain.LongOutputSidecar, len(snap.Hosts))
+					}
+					hSC[i] = domain.LongOutputSidecar{
+						Mode:   domain.BrokLongOutputZstd,
+						DictID: sl.dictID,
+						SHA256: sl.sha256,
+						Blob:   bytes.Clone(sl.blob),
+					}
+				} else if sl.compact.IsCompacted() {
+					snap.Hosts[i].LongOutput = sl.compact.String()
+				}
+			} else if orig, ok := s.hosts[h.Name]; ok && orig.LongOutput != "" {
+				snap.Hosts[i].LongOutput = orig.LongOutput
+			}
+		}
+		snap.HostLongSidecars = hSC
+	}
 
 	for _, svc := range s.services {
 		if matchHost(svc.HostName) {
-			snap.Services = append(snap.Services, s.materializeServiceLocked(svc, false))
+			if sidecar {
+				snap.Services = append(snap.Services, s.materializeServiceLocked(svc, true))
+			} else {
+				snap.Services = append(snap.Services, s.materializeServiceLocked(svc, false))
+			}
 		}
 	}
 	sort.Slice(snap.Services, func(i, j int) bool {
@@ -285,6 +326,29 @@ func (s *Store) LoadRetention(_ context.Context, hostNames []string) (domain.Ret
 		}
 		return snap.Services[i].Description < snap.Services[j].Description
 	})
+	if sidecar && len(snap.Services) > 0 {
+		var sSC []domain.LongOutputSidecar
+		for i, svc := range snap.Services {
+			if sl, ok := s.svcLongOutputs[svc.Key()]; ok {
+				if len(sl.blob) > 0 {
+					if sSC == nil {
+						sSC = make([]domain.LongOutputSidecar, len(snap.Services))
+					}
+					sSC[i] = domain.LongOutputSidecar{
+						Mode:   domain.BrokLongOutputZstd,
+						DictID: sl.dictID,
+						SHA256: sl.sha256,
+						Blob:   bytes.Clone(sl.blob),
+					}
+				} else if sl.compact.IsCompacted() {
+					snap.Services[i].LongOutput = sl.compact.String()
+				}
+			} else if orig, ok := s.services[svc.Key()]; ok && orig.LongOutput != "" {
+				snap.Services[i].LongOutput = orig.LongOutput
+			}
+		}
+		snap.ServiceLongSidecars = sSC
+	}
 
 	for _, d := range s.downtimes {
 		if matchHost(d.HostName) && !d.Cancelled && d.EndTime.After(now) {

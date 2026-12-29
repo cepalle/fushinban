@@ -3,7 +3,6 @@
 package rpc
 
 import (
-	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -712,31 +711,106 @@ func acceptsGzip(r *http.Request) bool {
 	return false
 }
 
-// WriteJSONForRequest serializes v as JSON, compressing responses larger than
-// 4 KiB with gzip when the client advertises Accept-Encoding: gzip.
+// gzipThresholdWriter buffers at most gzipResponseMinBytes before deciding whether
+// to stream the response through gzip or plain HTTP, avoiding full-snapshot buffering.
+type gzipThresholdWriter struct {
+	w          http.ResponseWriter
+	status     int
+	useGzip    bool
+	started    bool
+	gz         *gzip.Writer
+	buf        []byte
+	minBytes   int
+	wroteError bool
+}
+
+func (tw *gzipThresholdWriter) Write(p []byte) (int, error) {
+	if tw.started {
+		if tw.gz != nil {
+			return tw.gz.Write(p)
+		}
+		return tw.w.Write(p)
+	}
+	if len(tw.buf)+len(p) <= tw.minBytes {
+		tw.buf = append(tw.buf, p...)
+		return len(p), nil
+	}
+	tw.started = true
+	tw.w.Header().Set("Content-Type", "application/json")
+	if tw.useGzip {
+		tw.w.Header().Set("Content-Encoding", "gzip")
+		tw.w.Header().Add("Vary", "Accept-Encoding")
+		tw.w.WriteHeader(tw.status)
+		tw.gz = acquireGzipWriter(tw.w)
+		if len(tw.buf) > 0 {
+			if _, err := tw.gz.Write(tw.buf); err != nil {
+				tw.wroteError = true
+				return 0, err
+			}
+			tw.buf = nil
+		}
+		n, err := tw.gz.Write(p)
+		if err != nil {
+			tw.wroteError = true
+		}
+		return n, err
+	}
+	tw.w.WriteHeader(tw.status)
+	if len(tw.buf) > 0 {
+		if _, err := tw.w.Write(tw.buf); err != nil {
+			tw.wroteError = true
+			return 0, err
+		}
+		tw.buf = nil
+	}
+	n, err := tw.w.Write(p)
+	if err != nil {
+		tw.wroteError = true
+	}
+	return n, err
+}
+
+func (tw *gzipThresholdWriter) finish() {
+	if !tw.started {
+		tw.started = true
+		tw.w.Header().Set("Content-Type", "application/json")
+		tw.w.WriteHeader(tw.status)
+		if len(tw.buf) > 0 {
+			_, _ = tw.w.Write(tw.buf) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+		}
+		return
+	}
+	if tw.gz != nil {
+		_ = tw.gz.Close()
+		releaseGzipWriter(tw.gz)
+		tw.gz = nil
+	}
+}
+
+// WriteJSONForRequest streams v as JSON without HTML escaping, compressing responses larger than
+// 4 KiB on the fly with gzip when the client advertises Accept-Encoding: gzip.
 func WriteJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v any) {
-	buf := rpcReqBufPool.Get().(*bytes.Buffer)
-	buf.Reset()
-	defer recycleReqBuf(buf)
-
-	if err := json.NewEncoder(buf).Encode(v); err != nil {
-		WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to encode json response"})
+	tw := &gzipThresholdWriter{
+		w:        w,
+		status:   status,
+		useGzip:  acceptsGzip(r),
+		minBytes: gzipResponseMinBytes,
+		buf:      make([]byte, 0, min(512, gzipResponseMinBytes)),
+	}
+	enc := json.NewEncoder(tw)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		if tw.gz != nil {
+			_ = tw.gz.Close()
+			releaseGzipWriter(tw.gz)
+			tw.gz = nil
+		}
+		if !tw.started {
+			WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to encode json response"})
+		}
 		return
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	if buf.Len() > gzipResponseMinBytes && acceptsGzip(r) {
-		w.Header().Set("Content-Encoding", "gzip")
-		w.Header().Add("Vary", "Accept-Encoding")
-		w.WriteHeader(status)
-		gw := acquireGzipWriter(w)
-		_, _ = gw.Write(buf.Bytes()) //nolint:errcheck // best-effort HTTP gzip response write after status sent
-		_ = gw.Close()
-		releaseGzipWriter(gw)
-		return
-	}
-	w.WriteHeader(status)
-	_, _ = w.Write(buf.Bytes()) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+	tw.finish()
 }
 
 // DecodeJSON decodes a bounded JSON request body (supporting optional gzip compression)

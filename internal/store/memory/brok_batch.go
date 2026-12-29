@@ -23,12 +23,24 @@ func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
 
 func (s *Store) ApplyInitialSync(_ context.Context, p domain.InitialSyncPayload) error {
 	hostPreps := make([]preparedOutput, len(p.Hosts))
+	hasHSC := len(p.HostLongSidecars) == len(p.Hosts)
 	for i, h := range p.Hosts {
-		hostPreps[i] = prepareHostOutput(h)
+		if hasHSC && p.HostLongSidecars[i].Mode == domain.BrokLongOutputZstd {
+			sc := p.HostLongSidecars[i]
+			hostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
+		} else {
+			hostPreps[i] = s.prepareHostOutput(h)
+		}
 	}
 	svcPreps := make([]preparedOutput, len(p.Services))
+	hasSSC := len(p.ServiceLongSidecars) == len(p.Services)
 	for i, svc := range p.Services {
-		svcPreps[i] = prepareServiceOutput(svc)
+		if hasSSC && p.ServiceLongSidecars[i].Mode == domain.BrokLongOutputZstd {
+			sc := p.ServiceLongSidecars[i]
+			svcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
+		} else {
+			svcPreps[i] = s.prepareServiceOutput(svc)
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -137,13 +149,64 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 		}
 	}
 
-	// Pre-check all fallible epoch guards before applying any mutation so batch failures
-	// remain strictly atomic (zero partial mutations).
+	// Pre-check all fallible epoch guards and unchanged-hash invariants before applying any
+	// mutation so batch failures remain strictly atomic (zero partial mutations or wipes).
+	seenHostSHA := make(map[string]string)
+	seenSvcSHA := make(map[domain.ServiceKey]string)
 	for _, d := range decoded {
-		if d.brok.Type == domain.BrokInitialSync && epoch > 0 {
-			if err := s.checkSchedulerSyncEpochLocked(d.initialSync.SchedulerName, epoch); err != nil {
-				s.mu.Unlock()
-				return err
+		switch d.brok.Type {
+		case domain.BrokInitialSync:
+			if epoch > 0 {
+				if err := s.checkSchedulerSyncEpochLocked(d.initialSync.SchedulerName, epoch); err != nil {
+					s.mu.Unlock()
+					return err
+				}
+			}
+			for i, h := range d.initialSync.Hosts {
+				if i < len(d.initHostPreps) && d.initHostPreps[i].longSHA256 != "" {
+					seenHostSHA[h.Name] = d.initHostPreps[i].longSHA256
+				} else {
+					delete(seenHostSHA, h.Name)
+				}
+			}
+			for i, svc := range d.initialSync.Services {
+				k := svc.Key()
+				if i < len(d.initSvcPreps) && d.initSvcPreps[i].longSHA256 != "" {
+					seenSvcSHA[k] = d.initSvcPreps[i].longSHA256
+				} else {
+					delete(seenSvcSHA, k)
+				}
+			}
+		case domain.BrokHostStatus:
+			if d.hostPrep.longUnchanged {
+				sha, hasSeen := seenHostSHA[d.host.Name]
+				if !hasSeen {
+					sha = s.hostLongHashes[d.host.Name]
+				}
+				if d.hostPrep.longSHA256 == "" || sha != d.hostPrep.longSHA256 {
+					s.mu.Unlock()
+					return fmt.Errorf("%w: host %s", store.ErrLongOutputDesync, d.host.Name)
+				}
+			} else if d.hostPrep.longSHA256 != "" {
+				seenHostSHA[d.host.Name] = d.hostPrep.longSHA256
+			} else {
+				seenHostSHA[d.host.Name] = ""
+			}
+		case domain.BrokServiceStatus:
+			k := d.service.Key()
+			if d.svcPrep.longUnchanged {
+				sha, hasSeen := seenSvcSHA[k]
+				if !hasSeen {
+					sha = s.svcLongHashes[k]
+				}
+				if d.svcPrep.longSHA256 == "" || sha != d.svcPrep.longSHA256 {
+					s.mu.Unlock()
+					return fmt.Errorf("%w: service %s/%s", store.ErrLongOutputDesync, k.HostName, k.Description)
+				}
+			} else if d.svcPrep.longSHA256 != "" {
+				seenSvcSHA[k] = d.svcPrep.longSHA256
+			} else {
+				seenSvcSHA[k] = ""
 			}
 		}
 	}
@@ -182,7 +245,7 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 
 	for _, d := range decoded {
 		if d.trainFamily != "" && d.trainPlain != "" {
-			s.maybeTrainOutputDict(ctx, d.trainFamily, d.trainPlain)
+			s.maybeEnqueueTrainOutputDict(d.trainFamily, d.trainPlain)
 		}
 	}
 	return nil
@@ -243,12 +306,30 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 			return d, err
 		}
 		d.initHostPreps = make([]preparedOutput, len(d.initialSync.Hosts))
+		hasHSC := len(d.initialSync.HostLongSidecars) == len(d.initialSync.Hosts)
 		for i, h := range d.initialSync.Hosts {
-			d.initHostPreps[i] = prepareHostOutput(h)
+			if hasHSC && d.initialSync.HostLongSidecars[i].Mode == domain.BrokLongOutputZstd {
+				sc := d.initialSync.HostLongSidecars[i]
+				if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, ""), sc.DictID, sc.Blob); err != nil {
+					return d, err
+				}
+				d.initHostPreps[i] = s.prepareHostOutputWithSidecar(h, false, sc.SHA256, sc.DictID, sc.Blob)
+			} else {
+				d.initHostPreps[i] = s.prepareHostOutput(h)
+			}
 		}
 		d.initSvcPreps = make([]preparedOutput, len(d.initialSync.Services))
+		hasSSC := len(d.initialSync.ServiceLongSidecars) == len(d.initialSync.Services)
 		for i, svc := range d.initialSync.Services {
-			d.initSvcPreps[i] = prepareServiceOutput(svc)
+			if hasSSC && d.initialSync.ServiceLongSidecars[i].Mode == domain.BrokLongOutputZstd {
+				sc := d.initialSync.ServiceLongSidecars[i]
+				if err := s.validateSidecar(ctx, outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description), sc.DictID, sc.Blob); err != nil {
+					return d, err
+				}
+				d.initSvcPreps[i] = s.prepareServiceOutputWithSidecar(svc, false, sc.SHA256, sc.DictID, sc.Blob)
+			} else {
+				d.initSvcPreps[i] = s.prepareServiceOutput(svc)
+			}
 		}
 		return d, nil
 	case domain.BrokContactDowntime:
@@ -257,26 +338,46 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 		if err := json.Unmarshal(b.Payload, &d.host); err != nil {
 			return d, err
 		}
+		familyKey := outputcodec.FamilyKeyForRealm(d.host.Realm, string(domain.ObjectHost), d.host.CheckCommand, "")
 		switch b.LongOutputMode {
 		case "":
-			d.hostPrep = prepareHostOutput(d.host)
+			d.hostPrep = s.prepareHostOutput(d.host)
+			if d.host.LongOutput != "" && len(d.host.LongOutput) >= outputcodec.MinCompressBytes {
+				d.trainFamily = familyKey
+				d.trainPlain = d.host.LongOutput
+			}
 		case domain.BrokLongOutputZstd:
 			if s.outputCodec == nil {
 				return d, errors.New("output codec not initialized")
 			}
-			plain, err := s.outputCodec.Decode(ctx, b.LongOutputDictID, b.LongOutputBlob)
-			if err != nil {
+			if err := s.validateSidecar(ctx, familyKey, b.LongOutputDictID, b.LongOutputBlob); err != nil {
 				return d, err
 			}
-			d.host.LongOutput = plain
-			d.hostPrep = prepareHostOutput(d.host)
-			if b.LongOutputDictID == 0 {
-				d.trainFamily = outputcodec.FamilyKey(string(domain.ObjectHost), d.host.CheckCommand, "")
+			sha := b.LongOutputSHA256
+			if b.LongOutputDictID == 0 && (sha == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0) {
+				plain, err := s.outputCodec.Decode(ctx, 0, b.LongOutputBlob)
+				if err != nil {
+					return d, fmt.Errorf("%w: decode standalone zstd long_output: %v", store.ErrValidation, err)
+				}
+				if sha == "" {
+					sha = outputcodec.SHA256Hex(plain)
+				}
+				d.trainFamily = familyKey
 				d.trainPlain = plain
+				if s.outputCodec.ActiveDictID(familyKey) > 0 {
+					if reID, reBlob, ok := s.outputCodec.Encode(familyKey, plain); ok && reID > 0 {
+						d.hostPrep = s.prepareHostOutputWithSidecar(d.host, false, sha, reID, reBlob)
+						return d, nil
+					}
+				}
 			}
+			d.hostPrep = s.prepareHostOutputWithSidecar(d.host, false, sha, b.LongOutputDictID, b.LongOutputBlob)
 		case domain.BrokLongOutputUnchanged:
+			if b.LongOutputSHA256 == "" {
+				return d, fmt.Errorf("%w: unchanged long_output missing sha256", store.ErrValidation)
+			}
 			d.host.LongOutput = ""
-			d.hostPrep = prepareHostOutputWithSidecar(d.host, true, b.LongOutputSHA256)
+			d.hostPrep = s.prepareHostOutputWithSidecar(d.host, true, b.LongOutputSHA256, 0, nil)
 		default:
 			return d, fmt.Errorf("%w: unsupported long_output_mode %q", store.ErrValidation, b.LongOutputMode)
 		}
@@ -285,26 +386,46 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 		if err := json.Unmarshal(b.Payload, &d.service); err != nil {
 			return d, err
 		}
+		familyKey := outputcodec.FamilyKeyForRealm(d.service.Realm, string(domain.ObjectService), d.service.CheckCommand, d.service.Description)
 		switch b.LongOutputMode {
 		case "":
-			d.svcPrep = prepareServiceOutput(d.service)
+			d.svcPrep = s.prepareServiceOutput(d.service)
+			if d.service.LongOutput != "" && len(d.service.LongOutput) >= outputcodec.MinCompressBytes {
+				d.trainFamily = familyKey
+				d.trainPlain = d.service.LongOutput
+			}
 		case domain.BrokLongOutputZstd:
 			if s.outputCodec == nil {
 				return d, errors.New("output codec not initialized")
 			}
-			plain, err := s.outputCodec.Decode(ctx, b.LongOutputDictID, b.LongOutputBlob)
-			if err != nil {
+			if err := s.validateSidecar(ctx, familyKey, b.LongOutputDictID, b.LongOutputBlob); err != nil {
 				return d, err
 			}
-			d.service.LongOutput = plain
-			d.svcPrep = prepareServiceOutput(d.service)
-			if b.LongOutputDictID == 0 {
-				d.trainFamily = outputcodec.FamilyKey(string(domain.ObjectService), d.service.CheckCommand, d.service.Description)
+			sha := b.LongOutputSHA256
+			if b.LongOutputDictID == 0 && (sha == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0) {
+				plain, err := s.outputCodec.Decode(ctx, 0, b.LongOutputBlob)
+				if err != nil {
+					return d, fmt.Errorf("%w: decode standalone zstd long_output: %v", store.ErrValidation, err)
+				}
+				if sha == "" {
+					sha = outputcodec.SHA256Hex(plain)
+				}
+				d.trainFamily = familyKey
 				d.trainPlain = plain
+				if s.outputCodec.ActiveDictID(familyKey) > 0 {
+					if reID, reBlob, ok := s.outputCodec.Encode(familyKey, plain); ok && reID > 0 {
+						d.svcPrep = s.prepareServiceOutputWithSidecar(d.service, false, sha, reID, reBlob)
+						return d, nil
+					}
+				}
 			}
+			d.svcPrep = s.prepareServiceOutputWithSidecar(d.service, false, sha, b.LongOutputDictID, b.LongOutputBlob)
 		case domain.BrokLongOutputUnchanged:
+			if b.LongOutputSHA256 == "" {
+				return d, fmt.Errorf("%w: unchanged long_output missing sha256", store.ErrValidation)
+			}
 			d.service.LongOutput = ""
-			d.svcPrep = prepareServiceOutputWithSidecar(d.service, true, b.LongOutputSHA256)
+			d.svcPrep = s.prepareServiceOutputWithSidecar(d.service, true, b.LongOutputSHA256, 0, nil)
 		default:
 			return d, fmt.Errorf("%w: unsupported long_output_mode %q", store.ErrValidation, b.LongOutputMode)
 		}
@@ -381,6 +502,31 @@ type lockedBrokTarget struct {
 	now        time.Time
 }
 
+func (s *Store) validateSidecar(ctx context.Context, familyKey string, dictID int32, blob []byte) error {
+	if len(blob) == 0 {
+		return fmt.Errorf("%w: zstd long_output missing blob", store.ErrValidation)
+	}
+	if dictID < 0 {
+		return fmt.Errorf("%w: negative long_output dict_id %d", store.ErrValidation, dictID)
+	}
+	if err := outputcodec.ValidateZstdFrame(blob, dictID); err != nil {
+		return fmt.Errorf("%w: %v", store.ErrValidation, err)
+	}
+	if dictID > 0 {
+		d, err := s.GetOutputDictionary(ctx, dictID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return fmt.Errorf("%w: dictionary %d missing", store.ErrLongOutputDesync, dictID)
+			}
+			return err
+		}
+		if d.FamilyKey != familyKey {
+			return fmt.Errorf("%w: dictionary %d belongs to family %q, expected %q", store.ErrValidation, dictID, d.FamilyKey, familyKey)
+		}
+	}
+	return nil
+}
+
 func (t *lockedBrokTarget) idempKey(idx int) *brokIdempKey {
 	if t.brokSource != "" && t.brokSeq > 0 {
 		return &brokIdempKey{
@@ -391,24 +537,6 @@ func (t *lockedBrokTarget) idempKey(idx int) *brokIdempKey {
 		}
 	}
 	return nil
-}
-
-func (t *lockedBrokTarget) ApplyInitialSync(_ context.Context, p domain.InitialSyncPayload) error {
-	return t.s.applyInitialSyncWithPrepsLocked(p, nil, nil, t.epoch, t.brokSeq)
-}
-
-func (t *lockedBrokTarget) UpsertHostStatus(_ context.Context, h domain.HostStatus) error {
-	t.s.upsertHostLocked(h, t.epoch, t.brokSeq)
-	return nil
-}
-
-func (t *lockedBrokTarget) UpsertServiceStatus(_ context.Context, svc domain.ServiceStatus) error {
-	t.s.upsertServiceLocked(svc, t.epoch, t.brokSeq)
-	return nil
-}
-
-func (t *lockedBrokTarget) SyncSchedulerState(_ context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
-	return t.s.syncSchedulerStateWithPrepsLocked(schedulerName, t.epoch, t.brokSeq, hosts, nil, services, nil)
 }
 
 func (t *lockedBrokTarget) AppendStateHistory(_ context.Context, entry domain.StateHistoryEntry) error {

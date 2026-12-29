@@ -3,8 +3,13 @@
 package broker
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -157,7 +162,17 @@ func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
 		rpc.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "store not configured"})
 		return
 	}
-	snap, err := d.store.LoadRetention(r.Context(), req.HostNames)
+	var snap domain.RetentionSnapshot
+	var err error
+	if strings.Contains(r.Header.Get(rpc.CapabilitiesHeader), rpc.CapabilityOutputSidecar) {
+		if cs, ok := d.store.(store.CompactRetentionStore); ok {
+			snap, err = cs.LoadRetentionSidecar(r.Context(), req.HostNames)
+		} else {
+			snap, err = d.store.LoadRetention(r.Context(), req.HostNames)
+		}
+	} else {
+		snap, err = d.store.LoadRetention(r.Context(), req.HostNames)
+	}
 	if err != nil {
 		d.errors.Add(1)
 		rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -169,6 +184,40 @@ func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
 
 func (d *Daemon) handleOutputDictionaries(w http.ResponseWriter, r *http.Request) {
 	dicts := []outputcodec.Dictionary{}
+	q := r.URL.Query()
+	activeOnly := q.Get("active_only") == "true" || q.Get("active_only") == "1"
+	realm := strings.ToLower(strings.TrimSpace(q.Get("realm")))
+	if realm == "all" {
+		realm = ""
+	}
+	if dictIDRaw := strings.TrimSpace(q.Get("dict_id")); dictIDRaw != "" {
+		parsed, err := strconv.ParseInt(dictIDRaw, 10, 32)
+		if err != nil || parsed <= 0 {
+			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid dict_id"})
+			return
+		}
+		ds, ok := d.store.(store.OutputDictionaryStore)
+		if !ok {
+			rpc.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "dictionary not found"})
+			return
+		}
+		dict, err := ds.GetOutputDictionary(r.Context(), int32(parsed))
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				rpc.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "dictionary not found"})
+				return
+			}
+			d.errors.Add(1)
+			rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		if dict == nil || (realm != "" && !strings.HasPrefix(dict.FamilyKey, "r:"+realm+":")) {
+			rpc.WriteJSON(w, http.StatusNotFound, map[string]string{"error": "dictionary not found"})
+			return
+		}
+		rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.OutputDictionariesResponse{Dictionaries: []outputcodec.Dictionary{*dict}})
+		return
+	}
 	if ds, ok := d.store.(store.OutputDictionaryStore); ok {
 		loaded, err := ds.ListOutputDictionaries(r.Context())
 		if err != nil {
@@ -176,8 +225,56 @@ func (d *Daemon) handleOutputDictionaries(w http.ResponseWriter, r *http.Request
 			rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		if realm != "" {
+			prefix := "r:" + realm + ":"
+			filtered := make([]outputcodec.Dictionary, 0, len(loaded))
+			for _, dict := range loaded {
+				if strings.HasPrefix(dict.FamilyKey, prefix) {
+					filtered = append(filtered, dict)
+				}
+			}
+			loaded = filtered
+		}
+		if activeOnly && len(loaded) > 0 {
+			// loaded is ordered CreatedAt ASC, ID ASC: keep newest dictionary per family_key.
+			latest := make(map[string]int, len(loaded))
+			for i, dict := range loaded {
+				latest[dict.FamilyKey] = i
+			}
+			active := make([]outputcodec.Dictionary, 0, len(latest))
+			for i, dict := range loaded {
+				if latest[dict.FamilyKey] == i {
+					active = append(active, dict)
+				}
+			}
+			loaded = active
+		}
 		if len(loaded) > 0 {
 			dicts = loaded
+		}
+	}
+	h := sha256.New()
+	var idBuf [4]byte
+	for _, dict := range dicts {
+		binary.BigEndian.PutUint32(idBuf[:], uint32(dict.ID))
+		h.Write(idBuf[:])
+		h.Write([]byte{0})
+		h.Write([]byte(dict.FamilyKey))
+		h.Write([]byte{0})
+		h.Write([]byte(dict.ContentSHA256))
+		h.Write([]byte{0})
+		h.Write([]byte(dict.Kind))
+		h.Write([]byte{0})
+	}
+	etag := `"` + hex.EncodeToString(h.Sum(nil)[:16]) + `"`
+	w.Header().Set("ETag", etag)
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" {
+		for _, candidate := range strings.Split(inm, ",") {
+			c := strings.TrimSpace(candidate)
+			if c == etag || c == "*" || strings.TrimPrefix(c, "W/") == etag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
 		}
 	}
 	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.OutputDictionariesResponse{Dictionaries: dicts})

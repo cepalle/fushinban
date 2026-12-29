@@ -16,6 +16,10 @@ const (
 	ProtocolVersionHeader = "X-Shinken-RPC-Version"
 	// RoleHeader carries the caller daemon role for RPC authorization checks.
 	RoleHeader = "X-Shinken-Role"
+	// CapabilitiesHeader advertises optional wire capabilities supported by the caller.
+	CapabilitiesHeader = "X-Shinken-Capabilities"
+	// CapabilityOutputSidecar indicates support for dictionary-compressed/unchanged long_output sidecars.
+	CapabilityOutputSidecar = "output-sidecar-v1"
 )
 
 // PeerEndpoint describes a reachable daemon peer.

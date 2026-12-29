@@ -878,6 +878,16 @@ func (f *fakeDictStore) ListOutputDictionaries(_ context.Context) ([]outputcodec
 
 func (f *fakeDictStore) TouchOutputDictionary(_ context.Context, _ int32) error { return nil }
 
+func (f *fakeDictStore) DeleteOutputDictionary(_ context.Context, id int32) error {
+	for i := range f.dicts {
+		if f.dicts[i].ID == id {
+			f.dicts = append(f.dicts[:i], f.dicts[i+1:]...)
+			return nil
+		}
+	}
+	return store.ErrNotFound
+}
+
 type plainStoreWrapper struct {
 	store.Store
 }
@@ -987,5 +997,83 @@ func TestBroker_RetentionGzipAndOutputDictsRPC(t *testing.T) {
 	}
 	if len(snap.Hosts) != 1 || snap.Hosts[0].LongOutput != longOut {
 		t.Fatalf("gzipped retention host LongOutput mismatch (len=%d want=%d)", len(snap.Hosts[0].LongOutput), len(longOut))
+	}
+
+	// 3. active_only, realm isolation, dict_id lookup, and ETag/304 behavior.
+	ds.dicts = append(ds.dicts,
+		outputcodec.Dictionary{
+			ID:            42001,
+			FamilyKey:     "cmd:check_app",
+			Kind:          outputcodec.DictKindRaw,
+			ContentSHA256: outputcodec.SHA256Hex("newer-" + string(dictBytes)),
+			Bytes:         dictBytes,
+			SampleCount:   30,
+			CreatedAt:     now.Add(time.Minute),
+			LastUsedAt:    now.Add(time.Minute),
+		},
+		outputcodec.Dictionary{
+			ID:            43000,
+			FamilyKey:     "r:eu:cmd:check_app",
+			Kind:          outputcodec.DictKindRaw,
+			ContentSHA256: outputcodec.SHA256Hex("eu-" + string(dictBytes)),
+			Bytes:         dictBytes,
+			SampleCount:   12,
+			CreatedAt:     now,
+			LastUsedAt:    now,
+		},
+	)
+	activeResp, etag1, notMod1, err := schedCli.FetchOutputDictionariesWithOptions(ctx, srv.URL, "All", true, "")
+	if err != nil || notMod1 || etag1 == "" {
+		t.Fatalf("active_only fetch failed: err=%v notMod=%v etag=%q", err, notMod1, etag1)
+	}
+	if len(activeResp.Dictionaries) != 2 {
+		t.Fatalf("expected 2 active dicts (global + eu), got %+v", activeResp.Dictionaries)
+	}
+	var sawNewest bool
+	for _, d := range activeResp.Dictionaries {
+		if d.ID == 42001 {
+			sawNewest = true
+		}
+		if d.ID == 42000 {
+			t.Fatalf("stale dict 42000 must be omitted when active_only=true")
+		}
+	}
+	if !sawNewest {
+		t.Fatalf("expected newest dict 42001 in active_only response: %+v", activeResp.Dictionaries)
+	}
+	_, _, notMod2, err := schedCli.FetchOutputDictionariesWithOptions(ctx, srv.URL, "All", true, etag1)
+	if err != nil || !notMod2 {
+		t.Fatalf("expected HTTP 304 for matching ETag, got notMod=%v err=%v", notMod2, err)
+	}
+	// Changing dict ID with identical family/sha/kind MUST change ETag.
+	ds.dicts[1].ID = 42002
+	_, etag2, notMod3, err := schedCli.FetchOutputDictionariesWithOptions(ctx, srv.URL, "All", true, etag1)
+	if err != nil || notMod3 || etag2 == "" || etag2 == etag1 {
+		t.Fatalf("expected ETag change when dict.ID changes: etag1=%q etag2=%q notMod=%v err=%v", etag1, etag2, notMod3, err)
+	}
+	euResp, _, _, err := schedCli.FetchOutputDictionariesWithOptions(ctx, srv.URL, "EU", false, "")
+	if err != nil || len(euResp.Dictionaries) != 1 || euResp.Dictionaries[0].ID != 43000 {
+		t.Fatalf("realm EU isolation failed: resp=%+v err=%v", euResp.Dictionaries, err)
+	}
+	byID, err := schedCli.FetchOutputDictionaryByID(ctx, srv.URL, "EU", 43000)
+	if err != nil || byID.ID != 43000 {
+		t.Fatalf("FetchOutputDictionaryByID(EU, 43000): got %+v err=%v", byID, err)
+	}
+	if _, err := schedCli.FetchOutputDictionaryByID(ctx, srv.URL, "EU", 42000); err == nil {
+		t.Fatal("expected cross-realm dict_id lookup to fail")
+	}
+	if _, err := schedCli.FetchOutputDictionaryByID(ctx, srv.URL, "", 99999); err == nil {
+		t.Fatal("expected missing dict_id lookup to fail")
+	}
+	badReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/rpc/output-dicts?dict_id=abc", nil)
+	badReq.Header.Set(rpc.TokenHeader, tok)
+	badReq.Header.Set(rpc.RoleHeader, string(domain.RoleScheduler))
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid dict_id, got %d", badResp.StatusCode)
 	}
 }

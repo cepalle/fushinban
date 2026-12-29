@@ -534,7 +534,8 @@ func (h *ResultHub[T]) CloseAndWait() {
 	h.wg.Wait()
 }
 
-// SubmitBatchWithRetry sends send to schedURL retrying transient failures with backoff.
+// SubmitBatchWithRetry sends send to schedURL retrying transient failures with backoff
+// and bisecting multi-item batches on HTTP 413 Request Entity Too Large.
 func (h *ResultHub[T]) SubmitBatchWithRetry(schedURL string, send []T) {
 	var err error
 	for attempt := 0; ; attempt++ {
@@ -545,6 +546,12 @@ func (h *ResultHub[T]) SubmitBatchWithRetry(schedURL string, send []T) {
 		err = h.cfg.Submit(rpcCtx, schedURL, send)
 		cancel()
 		if err == nil {
+			return
+		}
+		if rpc.IsHTTPStatus(err, http.StatusRequestEntityTooLarge) && len(send) > 1 {
+			mid := len(send) / 2
+			h.SubmitBatchWithRetry(schedURL, send[:mid])
+			h.SubmitBatchWithRetry(schedURL, send[mid:])
 			return
 		}
 		if !IsTransientSubmitError(err) || attempt >= len(TransientSubmitBackoffs) || h.cfg.FlushCtx.Err() != nil {

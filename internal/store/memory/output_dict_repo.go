@@ -3,9 +3,12 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -13,13 +16,41 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
+const (
+	outputTrainQueueCap       = 16
+	maxDictIDCollisionRetries = 4
+)
+
+type outputTrainJob struct {
+	familyKey string
+	samples   [][]byte
+}
+
+type storedLongOutput struct {
+	sha256  string
+	dictID  int32
+	blob    []byte
+	compact outputcodec.CompactText
+}
+
+func (sl storedLongOutput) isStored() bool {
+	return len(sl.blob) > 0 || sl.compact.IsCompacted()
+}
+
+func (sl storedLongOutput) privateBytes() int {
+	if len(sl.blob) > 0 {
+		return len(sl.blob)
+	}
+	return sl.compact.PrivateBytes()
+}
+
 type preparedOutput struct {
-	hasLongCompact bool
-	longCompact    outputcodec.CompactText
-	longSHA256     string
-	hasOutCompact  bool
-	outCompact     outputcodec.CompactText
-	longUnchanged  bool
+	hasLongStored bool
+	longStored    storedLongOutput
+	longSHA256    string
+	hasOutCompact bool
+	outCompact    outputcodec.CompactText
+	longUnchanged bool
 }
 
 func cloneOutputDict(d outputcodec.Dictionary) outputcodec.Dictionary {
@@ -31,23 +62,27 @@ func cloneOutputDict(d outputcodec.Dictionary) outputcodec.Dictionary {
 	return cp
 }
 
-func prepareHostOutput(h domain.HostStatus) preparedOutput {
-	return prepareOutput(h.Name, h.Output, h.LongOutput, false, "")
+func (s *Store) prepareHostOutput(h domain.HostStatus) preparedOutput {
+	fk := outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, "")
+	return s.prepareOutput(h.Name, fk, h.Output, h.LongOutput, false, "", 0, nil)
 }
 
-func prepareHostOutputWithSidecar(h domain.HostStatus, unchanged bool, sha string) preparedOutput {
-	return prepareOutput(h.Name, h.Output, h.LongOutput, unchanged, sha)
+func (s *Store) prepareHostOutputWithSidecar(h domain.HostStatus, unchanged bool, sha string, dictID int32, blob []byte) preparedOutput {
+	fk := outputcodec.FamilyKeyForRealm(h.Realm, string(domain.ObjectHost), h.CheckCommand, "")
+	return s.prepareOutput(h.Name, fk, h.Output, h.LongOutput, unchanged, sha, dictID, blob)
 }
 
-func prepareServiceOutput(svc domain.ServiceStatus) preparedOutput {
-	return prepareOutput(svc.HostName, svc.Output, svc.LongOutput, false, "")
+func (s *Store) prepareServiceOutput(svc domain.ServiceStatus) preparedOutput {
+	fk := outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description)
+	return s.prepareOutput(svc.HostName, fk, svc.Output, svc.LongOutput, false, "", 0, nil)
 }
 
-func prepareServiceOutputWithSidecar(svc domain.ServiceStatus, unchanged bool, sha string) preparedOutput {
-	return prepareOutput(svc.HostName, svc.Output, svc.LongOutput, unchanged, sha)
+func (s *Store) prepareServiceOutputWithSidecar(svc domain.ServiceStatus, unchanged bool, sha string, dictID int32, blob []byte) preparedOutput {
+	fk := outputcodec.FamilyKeyForRealm(svc.Realm, string(domain.ObjectService), svc.CheckCommand, svc.Description)
+	return s.prepareOutput(svc.HostName, fk, svc.Output, svc.LongOutput, unchanged, sha, dictID, blob)
 }
 
-func prepareOutput(hostHint, out, longOut string, unchanged bool, sha string) preparedOutput {
+func (s *Store) prepareOutput(hostHint, familyKey, out, longOut string, unchanged bool, sha string, dictID int32, blob []byte) preparedOutput {
 	var p preparedOutput
 	if len(out) >= outputcodec.MinCompactOutputBytes {
 		p.hasOutCompact = true
@@ -58,14 +93,61 @@ func prepareOutput(hostHint, out, longOut string, unchanged bool, sha string) pr
 		p.longSHA256 = sha
 		return p
 	}
+	if len(blob) > 0 {
+		p.hasLongStored = true
+		p.longSHA256 = sha
+		p.longStored = storedLongOutput{
+			sha256: sha,
+			dictID: dictID,
+			blob:   bytes.Clone(blob),
+		}
+		return p
+	}
 	if longOut != "" {
 		p.longSHA256 = outputcodec.SHA256Hex(longOut)
+		if len(longOut) >= outputcodec.MinCompressBytes {
+			if s != nil && s.outputCodec != nil {
+				if encID, encBlob, ok := s.outputCodec.Encode(familyKey, longOut); ok {
+					p.hasLongStored = true
+					p.longStored = storedLongOutput{
+						sha256: p.longSHA256,
+						dictID: encID,
+						blob:   encBlob,
+					}
+					return p
+				}
+			}
+			return p
+		}
 		if len(longOut) >= outputcodec.MinCompactBytes {
-			p.hasLongCompact = true
-			p.longCompact = outputcodec.Compact(longOut, hostHint)
+			c := outputcodec.Compact(longOut, hostHint)
+			if c.IsCompacted() {
+				p.hasLongStored = true
+				p.longStored = storedLongOutput{
+					sha256:  p.longSHA256,
+					compact: c,
+				}
+			}
 		}
 	}
 	return p
+}
+
+func (s *Store) decodeStoredLong(sl storedLongOutput) string {
+	if len(sl.blob) > 0 {
+		if s.outputCodec == nil {
+			return ""
+		}
+		decoded, err := s.outputCodec.Decode(context.Background(), sl.dictID, sl.blob)
+		if err != nil {
+			return ""
+		}
+		return decoded
+	}
+	if sl.compact.IsCompacted() {
+		return sl.compact.String()
+	}
+	return ""
 }
 
 func (s *Store) materializeHostLocked(h domain.HostStatus, omitLongOutput bool) domain.HostStatus {
@@ -75,8 +157,8 @@ func (s *Store) materializeHostLocked(h domain.HostStatus, omitLongOutput bool) 
 	}
 	if omitLongOutput {
 		out.LongOutput = ""
-	} else if c, ok := s.hostLongOutputs[out.Name]; ok {
-		out.LongOutput = c.String()
+	} else if sl, ok := s.hostLongOutputs[out.Name]; ok && sl.isStored() {
+		out.LongOutput = s.decodeStoredLong(sl)
 	}
 	return out
 }
@@ -89,8 +171,8 @@ func (s *Store) materializeServiceLocked(svc domain.ServiceStatus, omitLongOutpu
 	}
 	if omitLongOutput {
 		out.LongOutput = ""
-	} else if c, ok := s.svcLongOutputs[k]; ok {
-		out.LongOutput = c.String()
+	} else if sl, ok := s.svcLongOutputs[k]; ok && sl.isStored() {
+		out.LongOutput = s.decodeStoredLong(sl)
 	}
 	return out
 }
@@ -115,20 +197,20 @@ func (s *Store) OutputCodec() *outputcodec.Codec {
 }
 
 // CompactedOutputPrivateBytes returns the total private bytes retained for host and service
-// outputs and long outputs across compacted template entries and inline strings.
+// outputs and long outputs across compressed blobs, compacted template entries, and inline strings.
 func (s *Store) CompactedOutputPrivateBytes() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	total := 0
-	for _, c := range s.hostLongOutputs {
-		total += c.PrivateBytes()
+	for _, sl := range s.hostLongOutputs {
+		total += sl.privateBytes()
 	}
 	for _, c := range s.hostOutputs {
 		total += c.PrivateBytes()
 	}
-	for _, c := range s.svcLongOutputs {
-		total += c.PrivateBytes()
+	for _, sl := range s.svcLongOutputs {
+		total += sl.privateBytes()
 	}
 	for _, c := range s.svcOutputs {
 		total += c.PrivateBytes()
@@ -142,26 +224,69 @@ func (s *Store) CompactedOutputPrivateBytes() int {
 	return total
 }
 
-// SaveOutputDictionary stores a cloned copy of dict and registers it with the codec outside s.mu.
+// SaveOutputDictionary validates, registers with codec (before inserting to avoid dirty-read
+// rollback windows), and stores a cloned copy of dict.
 // Saving an existing ID with a different ContentSHA256 returns store.ErrConflict; saving the same
 // hash refreshes LastUsedAt while preserving CreatedAt.
 func (s *Store) SaveOutputDictionary(_ context.Context, dict outputcodec.Dictionary) error {
+	if dict.ID <= 0 {
+		return fmt.Errorf("%w: output dictionary id must be positive, got %d", store.ErrValidation, dict.ID)
+	}
+	familyKey := strings.ToValidUTF8(strings.TrimSpace(dict.FamilyKey), "")
+	if familyKey == "" {
+		return fmt.Errorf("%w: output dictionary family_key is required", store.ErrValidation)
+	}
+	if dict.Kind != outputcodec.DictKindZstd && dict.Kind != outputcodec.DictKindRaw {
+		return fmt.Errorf("%w: unsupported output dictionary kind %q", store.ErrValidation, dict.Kind)
+	}
+	if len(dict.Bytes) == 0 {
+		return fmt.Errorf("%w: output dictionary %d bytes are empty", store.ErrValidation, dict.ID)
+	}
+
 	cp := cloneOutputDict(dict)
-	if cp.ContentSHA256 == "" && len(cp.Bytes) > 0 {
+	cp.FamilyKey = familyKey
+	if cp.ContentSHA256 == "" {
 		cp.ContentSHA256 = outputcodec.SHA256Hex(string(cp.Bytes))
+	} else {
+		cp.ContentSHA256 = strings.ToValidUTF8(cp.ContentSHA256, "")
 	}
 	now := time.Now().UTC()
 	if cp.CreatedAt.IsZero() {
 		cp.CreatedAt = now
 	}
 	if cp.LastUsedAt.IsZero() {
-		cp.LastUsedAt = now
+		cp.LastUsedAt = cp.CreatedAt
 	}
 
-	var (
-		existed    bool
-		toRegister outputcodec.Dictionary
-	)
+	// Pre-check conflict before touching codec.
+	s.mu.RLock()
+	if existing, ok := s.outputDicts[cp.ID]; ok {
+		if existing.ContentSHA256 != cp.ContentSHA256 {
+			s.mu.RUnlock()
+			return store.ErrConflict
+		}
+		s.mu.RUnlock()
+		s.mu.Lock()
+		if cur, ok2 := s.outputDicts[cp.ID]; ok2 {
+			if cur.ContentSHA256 != cp.ContentSHA256 {
+				s.mu.Unlock()
+				return store.ErrConflict
+			}
+			cur.LastUsedAt = now
+			s.outputDicts[cp.ID] = cur
+		}
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.RUnlock()
+
+	// Validate and register with codec BEFORE making the dictionary visible in s.outputDicts.
+	if s.outputCodec != nil {
+		if err := s.outputCodec.RegisterDictionary(cp); err != nil {
+			return err
+		}
+	}
+
 	s.mu.Lock()
 	if s.outputDicts == nil {
 		s.outputDicts = make(map[int32]outputcodec.Dictionary)
@@ -171,26 +296,13 @@ func (s *Store) SaveOutputDictionary(_ context.Context, dict outputcodec.Diction
 			s.mu.Unlock()
 			return store.ErrConflict
 		}
-		existed = true
 		existing.LastUsedAt = now
 		s.outputDicts[cp.ID] = existing
-		toRegister = cloneOutputDict(existing)
-	} else {
-		s.outputDicts[cp.ID] = cloneOutputDict(cp)
-		toRegister = cloneOutputDict(cp)
+		s.mu.Unlock()
+		return nil
 	}
+	s.outputDicts[cp.ID] = cp
 	s.mu.Unlock()
-
-	if s.outputCodec != nil && !existed {
-		if err := s.outputCodec.RegisterDictionary(toRegister); err != nil {
-			s.mu.Lock()
-			if cur, ok := s.outputDicts[toRegister.ID]; ok && cur.ContentSHA256 == toRegister.ContentSHA256 {
-				delete(s.outputDicts, toRegister.ID)
-			}
-			s.mu.Unlock()
-			return err
-		}
-	}
 	return nil
 }
 
@@ -241,27 +353,88 @@ func (s *Store) TouchOutputDictionary(_ context.Context, dictID int32) error {
 	return nil
 }
 
-// maybeTrainOutputDict records a sample for familyKey and synchronously trains and saves a
-// dictionary outside s.mu when the codec's reservoir reaches the training threshold.
-func (s *Store) maybeTrainOutputDict(ctx context.Context, familyKey, plaintext string) {
-	if s.outputCodec == nil || familyKey == "" || len(plaintext) < outputcodec.MinCompressBytes {
+// DeleteOutputDictionary deletes an unreferenced dictionary (returning ErrConflict if referenced
+// by live host/service status entries, or ErrNotFound if absent) and evicts it from codec cache.
+func (s *Store) DeleteOutputDictionary(_ context.Context, dictID int32) error {
+	if dictID <= 0 {
+		return fmt.Errorf("%w: output dictionary id must be positive, got %d", store.ErrValidation, dictID)
+	}
+	s.mu.Lock()
+	if _, ok := s.outputDicts[dictID]; !ok {
+		s.mu.Unlock()
+		return store.ErrNotFound
+	}
+	for _, sl := range s.hostLongOutputs {
+		if len(sl.blob) > 0 && sl.dictID == dictID {
+			s.mu.Unlock()
+			return fmt.Errorf("%w: output dictionary %d is still referenced by live host status", store.ErrConflict, dictID)
+		}
+	}
+	for _, sl := range s.svcLongOutputs {
+		if len(sl.blob) > 0 && sl.dictID == dictID {
+			s.mu.Unlock()
+			return fmt.Errorf("%w: output dictionary %d is still referenced by live service status", store.ErrConflict, dictID)
+		}
+	}
+	delete(s.outputDicts, dictID)
+	s.mu.Unlock()
+	if s.outputCodec != nil {
+		s.outputCodec.EvictDictionary(dictID)
+	}
+	return nil
+}
+
+func (s *Store) maybeEnqueueTrainOutputDict(familyKey, plaintext string) {
+	if s.outputCodec == nil || s.trainCh == nil || familyKey == "" || len(plaintext) < outputcodec.MinCompressBytes {
 		return
 	}
 	samples, shouldTrain := s.outputCodec.RecordSample(familyKey, plaintext)
 	if !shouldTrain {
 		return
 	}
+	select {
+	case s.trainCh <- outputTrainJob{familyKey: familyKey, samples: samples}:
+	default:
+		s.outputCodec.RecordTrainDropped()
+		s.outputCodec.MarkTrainingDone(familyKey, false)
+	}
+}
+
+func (s *Store) runOutputDictTrainer(ctx context.Context) {
+	defer s.trainWG.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case job := <-s.trainCh:
+			s.trainAndSaveOutputDict(ctx, job)
+		}
+	}
+}
+
+func (s *Store) trainAndSaveOutputDict(ctx context.Context, job outputTrainJob) {
 	succeeded := false
 	defer func() {
-		s.outputCodec.MarkTrainingDone(familyKey, succeeded)
+		if s.outputCodec != nil {
+			s.outputCodec.MarkTrainingDone(job.familyKey, succeeded)
+		}
 	}()
-
-	dict, err := outputcodec.TrainDictionary(familyKey, samples)
-	if err != nil {
+	for salt := range maxDictIDCollisionRetries {
+		if ctx.Err() != nil {
+			return
+		}
+		dict, err := outputcodec.TrainDictionaryWithSalt(job.familyKey, job.samples, salt)
+		if err != nil {
+			return
+		}
+		err = s.SaveOutputDictionary(ctx, dict)
+		if errors.Is(err, store.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return
+		}
+		succeeded = true
 		return
 	}
-	if err := s.SaveOutputDictionary(ctx, dict); err != nil && !errors.Is(err, store.ErrConflict) {
-		return
-	}
-	succeeded = true
 }
