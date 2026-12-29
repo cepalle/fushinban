@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/macro"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
@@ -272,6 +273,83 @@ host {
 	for state, want := range wantTypes {
 		if got := byState[state]; got != want {
 			t.Errorf("notification state %q classified as %q, want %q", state, got, want)
+		}
+	}
+}
+
+func TestPluginRewrite_FixPass2EdgeCases(t *testing.T) {
+	// 1. check_snmp -v must NOT swallow -H.
+	after, conv, warn := convertLegacyCommandLine("command:snmp_v", `/usr/lib/nagios/plugins/check_snmp -v -H 10.0.0.1 -C public -o 1.3.6.1.2.1.1.3.0`)
+	if conv == nil || warn != nil || !strings.Contains(after, "-H 10.0.0.1") {
+		t.Fatalf("expected check_snmp -v to preserve -H 10.0.0.1: after=%q conv=%+v warn=%+v", after, conv, warn)
+	}
+
+	// 2. check_snmp -P 3 / --protocol=3 preserved unchanged with explicit warning.
+	for _, cmd := range []string{
+		`/usr/lib/nagios/plugins/check_snmp -H 10.0.0.1 -P 3 -o 1.3.6.1.2.1.1.3.0`,
+		`/usr/lib/nagios/plugins/check_snmp -H 10.0.0.1 --protocol=3 -o 1.3.6.1.2.1.1.3.0`,
+	} {
+		after, conv, warn := convertLegacyCommandLine("command:snmp_v3", cmd)
+		if conv != nil || warn == nil || after != cmd || !strings.Contains(warn.Message, "SNMPv3") {
+			t.Fatalf("expected SNMPv3 preserved+warned for %q: after=%q conv=%+v warn=%+v", cmd, after, conv, warn)
+		}
+	}
+
+	// 3. check_dns -s and check_nrpe -3 emit explicit warnings.
+	afterDNS, convDNS, warnDNS := convertLegacyCommandLine("command:dns", `/usr/lib/nagios/plugins/check_dns -H example.com -s 8.8.8.8`)
+	if convDNS == nil || warnDNS == nil || !strings.Contains(warnDNS.Message, "-s/--server") || !strings.HasPrefix(afterDNS, "builtin://check_dns") {
+		t.Fatalf("expected check_dns -s warning: after=%q conv=%+v warn=%+v", afterDNS, convDNS, warnDNS)
+	}
+	afterNRPE, convNRPE, warnNRPE := convertLegacyCommandLine("command:nrpe3", `/usr/lib/nagios/plugins/check_nrpe -H 10.0.0.1 -3 -c check_load`)
+	if convNRPE == nil || warnNRPE == nil || !strings.Contains(warnNRPE.Message, "-3") || !strings.HasPrefix(afterNRPE, "builtin://check_nrpe") {
+		t.Fatalf("expected check_nrpe -3 warning: after=%q conv=%+v warn=%+v", afterNRPE, convNRPE, warnNRPE)
+	}
+
+	// 4. Mail-pipe heuristic must NOT rewrite log-file or check_mailq pipelines.
+	for _, cmd := range []string{
+		`/usr/bin/grep err /var/log/mail.log | wc -l`,
+		`/usr/lib/nagios/plugins/check_mailq -w 10 | grep mail`,
+	} {
+		after, conv, _ := convertLegacyCommandLine("command:not_mail", cmd)
+		if after == "builtin://notify_smtp" || conv != nil {
+			t.Fatalf("false positive mail rewrite for %q -> %q", cmd, after)
+		}
+	}
+	for _, cmd := range []string{
+		`/usr/bin/printf "%b" "Host" | /usr/bin/mail -s "Alert" ops@example.com`,
+		`echo hi | mailx -s "Alert" ops@example.com`,
+		`echo hi | /usr/sbin/sendmail -t`,
+	} {
+		after, conv, _ := convertLegacyCommandLine("command:mail", cmd)
+		if after != "builtin://notify_smtp" || conv == nil {
+			t.Fatalf("expected mail pipeline rewrite for %q, got %q", cmd, after)
+		}
+	}
+
+	// 5. Inline value on boolean flag (--ssl=1.2) and dangling takeArg flag (-H) preserved with warning.
+	for _, cmd := range []string{
+		`/usr/lib/nagios/plugins/check_http -H 10.0.0.1 --ssl=1.2 -u /health`,
+		`/usr/lib/nagios/plugins/check_http -u /health -H`,
+	} {
+		after, conv, warn := convertLegacyCommandLine("command:badflag", cmd)
+		if conv != nil || warn == nil || after != cmd {
+			t.Fatalf("expected %q preserved+warned, got after=%q conv=%+v warn=%+v", cmd, after, conv, warn)
+		}
+	}
+
+	// 6. formatCommandArgs escapes backslash before quote so SplitCommandLine round-trips trailing \ and \".
+	orig := []string{`foo bar\`, `say "hi"`, `both "\`}
+	formatted := formatCommandArgs(orig)
+	got, err := macro.SplitCommandLine(formatted)
+	if err != nil {
+		t.Fatalf("SplitCommandLine(%q) failed: %v", formatted, err)
+	}
+	if len(got) != len(orig) {
+		t.Fatalf("round-trip len mismatch: formatted=%q got=%#v want=%#v", formatted, got, orig)
+	}
+	for i := range orig {
+		if got[i] != orig[i] {
+			t.Fatalf("round-trip[%d] mismatch: formatted=%q got=%#v want=%#v", i, formatted, got, orig)
 		}
 	}
 }

@@ -93,8 +93,10 @@ paths:
       summary: Prometheus scrape metrics
       description: >-
         Exports monitoring state counts, root problems, impacted nodes, and
-        daemon health gauges in Prometheus exposition format 0.0.4. Protected by
-        SHINKEN_METRICS_TOKEN (Bearer or X-Metrics-Token) or user authentication
+        daemon health gauges in Prometheus exposition format 0.0.4. While the
+        database does not answer, `shinken_database_up` is 0 and only what the
+        broker knows by itself is exported, such as `shinken_ingest_lag_seconds`.
+        Protected by SHINKEN_METRICS_TOKEN (Bearer or X-Metrics-Token) or user authentication
         when SHINKEN_PROTECT_METRICS is enabled.
       operationId: getMetrics
       security:
@@ -111,8 +113,6 @@ paths:
                 type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
-        "500":
-          $ref: "#/components/responses/InternalError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -815,6 +815,8 @@ paths:
           schema:
             type: integer
             minimum: 1
+            maximum: 1000
+            default: 240
       responses:
         "200":
           description: Selected metric name, available metrics, and time-series samples
@@ -1133,22 +1135,22 @@ paths:
                     items:
                       type: object
                       additionalProperties: true
-                  contactgroups:
+                  contact_groups:
                     type: array
                     items:
                       type: object
                       additionalProperties: true
-                  hostgroups:
+                  host_groups:
                     type: array
                     items:
                       type: object
                       additionalProperties: true
-                  servicegroups:
+                  service_groups:
                     type: array
                     items:
                       type: object
                       additionalProperties: true
-                  timeperiods:
+                  time_periods:
                     type: array
                     items:
                       type: object
@@ -3065,7 +3067,6 @@ components:
         - end_time
         - active
         - cancelled
-        - created_at
       properties:
         id:
           type: string
@@ -3132,14 +3133,10 @@ components:
       type: object
       required:
         - id
-        - object_type
-        - host_name
         - author
         - comment
         - sticky
         - persistent
-        - notify
-        - active
         - created_at
       properties:
         id:
@@ -3175,8 +3172,6 @@ components:
       type: object
       required:
         - id
-        - object_type
-        - host_name
         - author
         - content
         - persistent
@@ -3349,12 +3344,13 @@ components:
       type: object
       required:
         - ticket
-        - expires_at
       properties:
         ticket:
           type: string
         expires_at:
-          type: string
+          type:
+            - string
+            - "null"
           format: date-time
 
     User:
@@ -3432,14 +3428,14 @@ components:
     LoginResponse:
       type: object
       required:
-        - token
-        - expires_at
         - user
       properties:
         token:
           type: string
         expires_at:
-          type: string
+          type:
+            - string
+            - "null"
           format: date-time
         user:
           $ref: "#/components/schemas/UserSummary"
@@ -3531,6 +3527,14 @@ components:
         actions_sent:
           type: integer
           format: int64
+        alerts_held:
+          type: integer
+          format: int64
+          description: Queued alerts that wait because another scheduler could send them too.
+        alerts_unconfirmed:
+          type: integer
+          format: int64
+          description: Alerts that may not have been sent, and were not sent again.
         passive_received:
           type: integer
           format: int64
@@ -3540,6 +3544,9 @@ components:
         broks_processed:
           type: integer
           format: int64
+        ingest_lag_seconds:
+          type: number
+          description: Age of the data a broker stores from the schedulers.
         host_count:
           type: integer
         service_count:
@@ -4058,19 +4065,19 @@ components:
       properties:
         perfdata_days:
           type: integer
-          minimum: 1
+          minimum: 0
         hourly_rollup_days:
           type: integer
-          minimum: 1
+          minimum: 0
         history_days:
           type: integer
-          minimum: 1
+          minimum: 0
         notification_days:
           type: integer
-          minimum: 1
+          minimum: 0
         audit_days:
           type: integer
-          minimum: 1
+          minimum: 0
 
     TargetRequest:
       type: object

@@ -2,7 +2,7 @@
 
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
@@ -93,7 +93,6 @@ const StreamStatusPill: React.FC<{ override?: StreamStatus }> = ({ override }) =
 };
 
 export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
-  const navigate = useNavigate();
   const location = useLocation();
   const [dark, setDark] = useState<boolean>(resolveInitialDarkTheme);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -139,7 +138,6 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       await onLogout();
     } finally {
       setLoggingOut(false);
-      navigate('/login');
     }
   };
 
@@ -218,6 +216,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       {/* Responsive mobile drawer */}
       {mobileNavOpen && (
         <div
+          id="mobile-nav-drawer"
           ref={mobileDrawerRef}
           className="fixed inset-0 z-40 flex lg:hidden"
           role="dialog"
@@ -244,6 +243,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
               onClick={() => setMobileNavOpen((open) => !open)}
               aria-label="Open navigation menu"
               aria-expanded={mobileNavOpen}
+              aria-controls="mobile-nav-drawer"
               className="rounded-lg border border-slate-200 dark:border-slate-800 p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 lg:hidden"
             >
               <Menu className="h-4 w-4" />
@@ -319,7 +319,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
                     Shinken-Go
                   </h2>
                   <p className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                    v1.0.0 · AGPL-3.0-or-later
+                    {import.meta.env.VITE_APP_VERSION || 'dev'} · AGPL-3.0-or-later
                   </p>
                 </div>
               </div>

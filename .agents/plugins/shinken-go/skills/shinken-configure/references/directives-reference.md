@@ -1,5 +1,7 @@
 # Shinken-Go `.cfg` Directives Quick Reference
 
+The examples are fragments: the commands, timeperiods, contacts and hosts they name must exist in your configuration.
+
 ## 1. Template Inheritance (`register 0`, `use`, `+`, `null`, `_CUSTOM_VARS`)
 
 - Leftmost template in `use a,b` wins on directive conflict.

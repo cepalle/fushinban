@@ -13,10 +13,33 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
+func validateFiniteFloatPtr(field string, p *float64) error {
+	if p != nil && (math.IsNaN(*p) || math.IsInf(*p, 0)) {
+		return fmt.Errorf("%w: perfdata %s must be finite (got %v)", store.ErrValidation, field, *p)
+	}
+	return nil
+}
+
+func secondsBetween(a, b time.Time) float64 {
+	return float64(b.Unix()-a.Unix()) + float64(b.Nanosecond()-a.Nanosecond())/1e9
+}
+
 func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource string, epoch, seq int64, fallbackNow time.Time) error {
 	for _, p := range points {
 		if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) {
 			return fmt.Errorf("%w: perfdata value must be finite (got %v)", store.ErrValidation, p.Value)
+		}
+		if err := validateFiniteFloatPtr("warn", p.Warn); err != nil {
+			return err
+		}
+		if err := validateFiniteFloatPtr("crit", p.Crit); err != nil {
+			return err
+		}
+		if err := validateFiniteFloatPtr("min", p.Min); err != nil {
+			return err
+		}
+		if err := validateFiniteFloatPtr("max", p.Max); err != nil {
+			return err
 		}
 	}
 	for idx, p := range points {
@@ -42,7 +65,7 @@ func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource s
 			}
 			s.perfIdemp[ik] = struct{}{}
 		}
-		s.perfdata = append(s.perfdata, p)
+		s.perfdata = append(s.perfdata, clonePerfdataPoint(p))
 		mk := metricCatalogKey{hostName: p.HostName, serviceDesc: p.ServiceDesc, metric: p.Metric}
 		if prev, ok := s.metricCatalog[mk]; !ok || p.Time.After(prev) {
 			s.metricCatalog[mk] = p.Time
@@ -64,7 +87,7 @@ func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int
 	if len(pts) <= maxPts || maxPts <= 0 {
 		return pts
 	}
-	spanSec := to.Sub(from).Seconds()
+	spanSec := secondsBetween(from, to)
 	if spanSec <= 0 {
 		spanSec = 1
 	}
@@ -88,7 +111,7 @@ func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int
 	}
 	buckets := make(map[int]*agg, maxPts)
 	for _, p := range pts {
-		idx := int(math.Floor(p.Time.Sub(from).Seconds() / bucketSec))
+		idx := int(math.Floor(secondsBetween(from, p.Time) / bucketSec))
 		if idx < 0 {
 			idx = 0
 		}
@@ -167,7 +190,7 @@ func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int
 // downsampleHourlyBuckets aggregates hourly buckets using sample-weighted average,
 // MIN(min_val), and MAX(max_val) to match postgres.Store.queryPerfdataHourly.
 func downsampleHourlyBuckets(bucketsIn []hourlyBucket, from, to time.Time, maxPts int) []domain.PerfdataPoint {
-	spanSec := to.Sub(from).Seconds()
+	spanSec := secondsBetween(from, to)
 	if spanSec <= 0 {
 		spanSec = 3600
 	}
@@ -191,7 +214,7 @@ func downsampleHourlyBuckets(bucketsIn []hourlyBucket, from, to time.Time, maxPt
 	}
 	groups := make(map[int]*agg, maxPts)
 	for _, b := range bucketsIn {
-		idx := int(math.Floor(b.bucket.Sub(from).Seconds() / bucketSec))
+		idx := int(math.Floor(secondsBetween(from, b.bucket) / bucketSec))
 		if idx < 0 {
 			idx = 0
 		}
@@ -285,7 +308,7 @@ func (s *Store) QueryPerfdata(_ context.Context, q store.PerfdataQuery) ([]domai
 		from = to.Add(-1 * time.Hour)
 	}
 
-	if to.Sub(from) > 24*time.Hour && len(s.perfdataHourly) > 0 {
+	if secondsBetween(from, to) > 86400 && len(s.perfdataHourly) > 0 {
 		fromBucket := from.UTC().Truncate(time.Hour)
 		currentHour := now.Truncate(time.Hour)
 		var buckets []hourlyBucket
@@ -389,7 +412,7 @@ func (s *Store) QueryPerfdata(_ context.Context, q store.PerfdataQuery) ([]domai
 		if p.Time.Before(from) || p.Time.After(to) {
 			continue
 		}
-		out = append(out, p)
+		out = append(out, clonePerfdataPoint(p))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
 	if len(out) > maxPts {
@@ -639,13 +662,54 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 			pruned++
 		}
 	}
-	for id, ob := range s.outbox {
-		if (ob.Status == "delivered" || ob.Status == "dead_letter") && ob.UpdatedAt.Before(notifCutoff) {
-			delete(s.outbox, id)
-			delete(s.outboxByIdemp, ob.IdempotencyKey)
-			delete(s.outboxClaims, id)
-			pruned++
+	pruned += s.pruneOutboxLocked(notifCutoff)
+
+	s.discoveryRuns, n = compactSlice(s.discoveryRuns, func(r domain.DiscoveryRun) bool {
+		return !r.StartedAt.Before(historyCutoff)
+	})
+	pruned += n
+
+	if len(s.snapshots) > 0 {
+		latestIdx := 0
+		for i := 1; i < len(s.snapshots); i++ {
+			cur := s.snapshots[i]
+			best := s.snapshots[latestIdx]
+			if cur.LoadedAt.After(best.LoadedAt) || (cur.LoadedAt.Equal(best.LoadedAt) && cur.ID > best.ID) {
+				latestIdx = i
+			}
 		}
+		latestID := s.snapshots[latestIdx].ID
+		s.snapshots, n = compactSlice(s.snapshots, func(sn domain.ConfigSnapshot) bool {
+			return sn.ID == latestID || !sn.LoadedAt.Before(historyCutoff)
+		})
+		pruned += n
+	}
+
+	if len(s.configRevisions) > 0 {
+		const keepPerPath = 5
+		keepIDs := make(map[int64]struct{}, len(s.configRevisions))
+		byPath := make(map[string][]domain.ConfigRevision)
+		for _, rev := range s.configRevisions {
+			byPath[rev.Path] = append(byPath[rev.Path], rev)
+		}
+		for _, revs := range byPath {
+			sort.Slice(revs, func(i, j int) bool {
+				if !revs[i].CreatedAt.Equal(revs[j].CreatedAt) {
+					return revs[i].CreatedAt.After(revs[j].CreatedAt)
+				}
+				return revs[i].ID > revs[j].ID
+			})
+			for i, rev := range revs {
+				if i < keepPerPath || !rev.CreatedAt.Before(historyCutoff) {
+					keepIDs[rev.ID] = struct{}{}
+				}
+			}
+		}
+		s.configRevisions, n = compactSlice(s.configRevisions, func(rev domain.ConfigRevision) bool {
+			_, keep := keepIDs[rev.ID]
+			return keep
+		})
+		pruned += n
 	}
 
 	runAt := time.Now().UTC()

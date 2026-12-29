@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -154,6 +155,7 @@ func (d *Daemon) Handler() http.Handler {
 	ingestRoles := []string{string(domain.RoleBroker), string(domain.RoleReceiver), string(domain.RoleArbiter)}
 
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
 	mux.Handle("POST /rpc/passive", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handlePassive)))
 	mux.Handle("POST /rpc/command", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handleCommand)))
@@ -367,14 +369,27 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	readAny := false
-	for scanner.Scan() {
-		readAny = true
+	for {
 		if ctx.Err() != nil || !d.isActive() {
 			return readAny, nil //nolint:nilerr // clean shutdown or standby pause
 		}
+		if !scanner.Scan() {
+			break
+		}
+		readAny = true
 		line := strings.TrimSpace(textenc.DecodeBytes(scanner.Bytes()))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
+		}
+		if ctx.Err() != nil || !d.isActive() {
+			if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
+				procPath := d.nextProcessingPath(cmdFile)
+				if err := atomicWriteFile(procPath, []byte(line+"\n"), 0o600); err != nil {
+					d.errors.Add(1)
+					d.logger.Warn("failed to spool command line during standby transition", "path", procPath, "err", err)
+				}
+			}
+			return readAny, nil
 		}
 		cmd, err := extcmd.ParseExternalCommand(line, "cmdfile")
 		if err != nil {
@@ -442,7 +457,11 @@ func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
 	}
 	if err := scanner.Err(); err != nil {
 		d.errors.Add(1)
-		d.logger.Warn("command file scan error", "path", procPath, "err", err)
+		dlPath := procPath + ".deadletter"
+		d.logger.Warn("command file scan error; quarantining spool file", "path", procPath, "quarantine", dlPath, "err", err)
+		if rnErr := os.Rename(procPath, dlPath); rnErr != nil && !errors.Is(rnErr, os.ErrNotExist) {
+			d.logger.Warn("failed to quarantine command spool file", "path", procPath, "quarantine", dlPath, "err", rnErr)
+		}
 		return
 	}
 
@@ -930,25 +949,27 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	curLeader := d.leaderEpoch.Load()
-	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
-		return
-	}
-	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
 	maxSchedEpoch := req.SchedulerEpoch
 	for _, s := range req.Peers.Schedulers {
 		if s.SchedulerEpoch > maxSchedEpoch {
 			maxSchedEpoch = s.SchedulerEpoch
 		}
 	}
-	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
+
 	d.mu.Lock()
+	curLeader := d.leaderEpoch.Load()
+	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
+		d.mu.Unlock()
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return
+	}
+	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
+	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
 	d.active = req.Active
 	d.configHash = req.ConfigHash
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	if req.Peers.HostRoutes != nil {
-		d.hostRoutes = req.Peers.HostRoutes
+		d.hostRoutes = maps.Clone(req.Peers.HostRoutes)
 	}
 	d.rebuildRoutingSnapshotLocked()
 	d.mu.Unlock()

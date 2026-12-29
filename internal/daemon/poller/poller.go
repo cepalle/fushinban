@@ -63,10 +63,13 @@ type Daemon struct {
 	active         bool
 	configured     bool
 	configHash     string
+	configGen      uint64
 	schedulers     []rpc.PeerEndpoint
 	leaderEpoch    atomic.Int64
 	schedulerEpoch atomic.Int64
 	flusher        atomic.Pointer[schedulerResultHub]
+	pruneMu        sync.Mutex
+	prunedGen      uint64
 
 	pollCursor atomic.Uint64
 	executed   atomic.Int64
@@ -125,6 +128,7 @@ func (d *Daemon) Handler() http.Handler {
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
 	return rpc.RequestIDMiddleware(mux)
 }
@@ -218,6 +222,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		func(_ context.Context, j job) {
 			d.executeJob(execCtx, j, flusher)
 		},
+		func(job) {}, // the Scheduler reschedules a check it gets no result for
 		flusher.closeAndWait,
 		flushCancel,
 		execCancel,
@@ -378,12 +383,6 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		satellite.WriteDecodeError(w, err)
 		return
 	}
-	curLeader := d.leaderEpoch.Load()
-	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
-		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
-		return
-	}
-	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
 	maxSchedEpoch := req.SchedulerEpoch
 	activeURLs := make(map[string]bool, len(req.Peers.Schedulers))
 	for _, s := range req.Peers.Schedulers {
@@ -394,15 +393,31 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 			activeURLs[s.BaseURL()] = true
 		}
 	}
-	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
+
 	d.mu.Lock()
+	curLeader := d.leaderEpoch.Load()
+	if (curLeader > 0 && req.LeaderEpoch <= 0) || req.LeaderEpoch < curLeader {
+		d.mu.Unlock()
+		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
+		return
+	}
+	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
+	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
 	d.active = req.Active
 	d.configured = true
 	d.configHash = req.ConfigHash
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
+	d.configGen++
+	gen := d.configGen
+	hub := d.flusher.Load()
 	d.mu.Unlock()
-	if hub := d.flusher.Load(); hub != nil {
-		hub.prune(activeURLs)
+	if hub != nil {
+		d.pruneMu.Lock()
+		if gen >= d.prunedGen {
+			d.prunedGen = gen
+			hub.prune(activeURLs)
+		}
+		d.pruneMu.Unlock()
 	}
 	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

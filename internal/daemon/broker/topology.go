@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -276,13 +277,22 @@ func (d *Daemon) SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest)
 	d.mu.RLock()
 	receivers := append([]rpc.PeerEndpoint(nil), d.receivers...)
 	d.mu.RUnlock()
+	var lastRecvErr error
 	for _, rv := range receivers {
-		if rv.Active {
-			return d.client.SubmitPassive(ctx, rv.BaseURL(), req)
+		if !rv.Active || rv.BaseURL() == "" {
+			continue
+		}
+		if err := d.client.SubmitPassive(ctx, rv.BaseURL(), req); err == nil {
+			return nil
+		} else {
+			lastRecvErr = err
 		}
 	}
 	targetURL, err := d.schedulerForHost(req.HostName)
 	if err != nil {
+		if lastRecvErr != nil {
+			return errors.Join(lastRecvErr, err)
+		}
 		return err
 	}
 	if req.SchedulerEpoch == 0 {
@@ -323,6 +333,9 @@ func (d *Daemon) GetTopology(ctx context.Context) (rpc.TopologySnapshot, error) 
 			return topo, nil
 		}
 	}
+	if d.store == nil {
+		return rpc.TopologySnapshot{}, fmt.Errorf("store not configured")
+	}
 	daemons, err := d.store.ListDaemons(ctx)
 	if err != nil {
 		return rpc.TopologySnapshot{}, err
@@ -354,7 +367,7 @@ func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 	d.mu.RLock()
 	curHash := d.configHash
 	if curHash != "" && curHash == d.edgesCacheHash && d.edgesCache != nil {
-		cached := d.edgesCache
+		cached := slices.Clone(d.edgesCache)
 		d.mu.RUnlock()
 		return cached, nil
 	}
@@ -377,8 +390,10 @@ func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 		}
 		if curHash != "" {
 			d.mu.Lock()
-			d.edgesCacheHash = curHash
-			d.edgesCache = body.Edges
+			if d.configHash == curHash {
+				d.edgesCacheHash = curHash
+				d.edgesCache = slices.Clone(body.Edges)
+			}
 			d.mu.Unlock()
 		}
 		return body.Edges, nil
@@ -390,8 +405,37 @@ func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 		if res.Err != nil {
 			return nil, res.Err
 		}
-		return res.Val.([]graph.Edge), nil
+		return slices.Clone(res.Val.([]graph.Edge)), nil
 	}
+}
+
+func cloneAnyValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(tv)
+	case []any:
+		if tv == nil {
+			return nil
+		}
+		cp := make([]any, len(tv))
+		for i, item := range tv {
+			cp[i] = cloneAnyValue(item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func cloneAnyMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	cp := make(map[string]any, len(src))
+	for k, v := range src {
+		cp[k] = cloneAnyValue(v)
+	}
+	return cp
 }
 
 // GetConfigObjects fetches compiled objects from Arbiter for the Config Browser UI.
@@ -405,7 +449,7 @@ func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
 	d.mu.RLock()
 	curHash := d.configHash
 	if curHash != "" && curHash == d.cfgCacheHash && d.cfgCache != nil {
-		cached := d.cfgCache
+		cached := cloneAnyMap(d.cfgCache)
 		d.mu.RUnlock()
 		return cached, nil
 	}
@@ -426,8 +470,10 @@ func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
 		}
 		if curHash != "" {
 			d.mu.Lock()
-			d.cfgCacheHash = curHash
-			d.cfgCache = body
+			if d.configHash == curHash {
+				d.cfgCacheHash = curHash
+				d.cfgCache = cloneAnyMap(body)
+			}
 			d.mu.Unlock()
 		}
 		return body, nil
@@ -439,7 +485,7 @@ func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
 		if res.Err != nil {
 			return nil, res.Err
 		}
-		return res.Val.(map[string]any), nil
+		return cloneAnyMap(res.Val.(map[string]any)), nil
 	}
 }
 

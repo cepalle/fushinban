@@ -406,7 +406,7 @@ func TestExecute_FailClosedRedaction(t *testing.T) {
 		StateType: domain.StateHard, Attempt: 1, Output: "FAIL token=logsecret", OccurredAt: time.Now().UTC(),
 	})
 
-	for _, role := range []string{"", "viewer", "operator"} {
+	for _, role := range []string{"", "viewer"} {
 		res, err := ExecuteWithOptions(ctx, st,
 			"GET hosts\nColumns: name check_command event_handler output plugin_output long_plugin_output perf_data custom_variables\nFilter: name = secret-h\n",
 			ExecuteOptions{Role: role},
@@ -417,10 +417,13 @@ func TestExecute_FailClosedRedaction(t *testing.T) {
 		if res.Count != 1 {
 			t.Fatalf("role=%q expected 1 row, got %d", role, res.Count)
 		}
-		for colIdx := 1; colIdx <= 7; colIdx++ {
+		for colIdx := 1; colIdx <= 6; colIdx++ {
 			if res.Rows[0][colIdx] != "[REDACTED]" {
 				t.Fatalf("role=%q col %s expected [REDACTED], got %v", role, res.Columns[colIdx], res.Rows[0][colIdx])
 			}
+		}
+		if m, ok := res.Rows[0][7].(map[string]string); !ok || m["API_KEY"] != "[REDACTED]" {
+			t.Fatalf("role=%q expected custom_variables map[string]string with redacted values, got %#v", role, res.Rows[0][7])
 		}
 		oracle, err := ExecuteWithOptions(ctx, st, "GET hosts\nColumns: name\nFilter: output ~ token=abc\n", ExecuteOptions{Role: role})
 		if err != nil || oracle.Count != 0 {
@@ -434,8 +437,11 @@ func TestExecute_FailClosedRedaction(t *testing.T) {
 			"GET services\nColumns: custom_variables\nFilter: description = SecretSvc\n",
 			ExecuteOptions{Role: role},
 		)
-		if err != nil || svcRes.Count != 1 || svcRes.Rows[0][0] != "[REDACTED]" {
-			t.Fatalf("role=%q expected service custom_variables redacted, got res=%+v err=%v", role, svcRes, err)
+		if err != nil || svcRes.Count != 1 {
+			t.Fatalf("role=%q expected service custom_variables row, got res=%+v err=%v", role, svcRes, err)
+		}
+		if m, ok := svcRes.Rows[0][0].(map[string]string); !ok || m["DB_PASS"] != "[REDACTED]" {
+			t.Fatalf("role=%q expected service custom_variables map[string]string redacted, got %#v", role, svcRes.Rows[0][0])
 		}
 		logRes, err := ExecuteWithOptions(ctx, st,
 			"GET log\nColumns: output plugin_output message\nFilter: host_name = secret-h\n",
@@ -450,18 +456,20 @@ func TestExecute_FailClosedRedaction(t *testing.T) {
 		}
 	}
 
-	adminRes, err := ExecuteWithOptions(ctx, st,
-		"GET hosts\nColumns: check_command event_handler output long_plugin_output perf_data custom_variables\nFilter: name = secret-h\n",
-		ExecuteOptions{Role: "admin"},
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if adminRes.Rows[0][0] != "check_http!-p secret" || adminRes.Rows[0][2] != "OK token=abc" {
-		t.Fatalf("expected admin to see raw fields, got %+v", adminRes.Rows[0])
-	}
-	if m, ok := adminRes.Rows[0][5].(map[string]string); !ok || m["API_KEY"] != "super-secret-val" {
-		t.Fatalf("expected admin to see raw custom_variables, got %#v", adminRes.Rows[0][5])
+	for _, role := range []string{"operator", "admin"} {
+		roleRes, err := ExecuteWithOptions(ctx, st,
+			"GET hosts\nColumns: check_command event_handler output long_plugin_output perf_data custom_variables\nFilter: name = secret-h\n",
+			ExecuteOptions{Role: role},
+		)
+		if err != nil {
+			t.Fatalf("role=%q err=%v", role, err)
+		}
+		if roleRes.Rows[0][0] != "check_http!-p secret" || roleRes.Rows[0][2] != "OK token=abc" || roleRes.Rows[0][4] != "p=1" {
+			t.Fatalf("expected %s to see raw fields, got %+v", role, roleRes.Rows[0])
+		}
+		if m, ok := roleRes.Rows[0][5].(map[string]string); !ok || m["API_KEY"] != "super-secret-val" {
+			t.Fatalf("expected %s to see raw custom_variables, got %#v", role, roleRes.Rows[0][5])
+		}
 	}
 }
 

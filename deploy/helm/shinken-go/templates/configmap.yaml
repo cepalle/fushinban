@@ -1,3 +1,8 @@
+{{- range $filename, $_ := .Values.config.extraFiles }}
+{{- if or (contains "/" $filename) (contains "\\" $filename) (eq $filename "satellites.cfg") (eq $filename "shinken.cfg") }}
+{{- fail (printf "Invalid config.extraFiles key %q: paths containing '/' or '\\' and reserved filenames (satellites.cfg, shinken.cfg) are not allowed." $filename) }}
+{{- end }}
+{{- end }}
 {{- $fullname := include "shinken-go.fullname" . -}}
 apiVersion: v1
 kind: ConfigMap

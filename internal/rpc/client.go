@@ -403,10 +403,10 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 	if role != "" {
 		req.Header.Set(RoleHeader, role)
 	}
-	if reqID := sanitizeTraceHeader(RequestIDFromContext(ctx), maxTraceHeaderLen); reqID != "" {
+	if reqID := sanitizeTraceHeader(RequestIDFromContext(ctx)); reqID != "" {
 		req.Header.Set(RequestIDHeader, reqID)
 	}
-	if tp := sanitizeTraceHeader(TraceparentFromContext(ctx), maxTraceHeaderLen); tp != "" {
+	if tp := sanitizeTraceHeader(TraceparentFromContext(ctx)); tp != "" {
 		req.Header.Set(TraceparentHeader, tp)
 	}
 

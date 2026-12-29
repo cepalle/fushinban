@@ -2,7 +2,7 @@
 # Zero-loss migration helper for Windows PowerShell 5.1+:
 # Archives original legacy Shinken/Nagios config, retention, logs & perfdata untouched,
 # converts to canonical Shinken-Go config, enforces strict object-count parity, and
-# imports retention/logs/perfdata into PostgreSQL 16 via SHINKEN_DATABASE_URL.
+# imports retention/logs/perfdata into the SQL database via SHINKEN_DATABASE_URL.
 
 param(
     [Parameter(Mandatory = $true)][string]$From,
@@ -197,7 +197,7 @@ if ($RetentionFile -or $LogFiles -or $PerfdataFiles) {
         if (-not $DatabaseUrl) {
             throw "SHINKEN_DATABASE_URL (or -DatabaseUrl) is required unless -DryRunData is set."
         }
-        # Pass PostgreSQL DSN strictly via environment variable (never CLI argv).
+        # Pass database DSN strictly via environment variable (never CLI argv).
         $hadPrevDbEnv = Test-Path Env:SHINKEN_DATABASE_URL
         $prevDbEnv = $env:SHINKEN_DATABASE_URL
         try {

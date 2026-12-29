@@ -292,3 +292,53 @@ func TestThreshold_WildcardExpansionAndUnknownVsCritical(t *testing.T) {
 		t.Fatalf("expected CRITICAL for (OK, CRIT, CRIT) need 2, got %s", got)
 	}
 }
+
+func TestEvaluate_ExplanationByteBudgetAndTopologicalHeapOrder(t *testing.T) {
+	// Deep nested rule with wide fan-out must cap explanation cleanly to maxExplBytes.
+	var sb strings.Builder
+	for i := range 12 {
+		if i > 0 {
+			sb.WriteString(" & ")
+		}
+		sb.WriteString("(")
+		for j := range 15 {
+			if j > 0 {
+				sb.WriteString(" | ")
+			}
+			fmt.Fprintf(&sb, "very-long-hostname-prefix-%02d-%02d,service-name-%02d", i, j, j)
+		}
+		sb.WriteString(")")
+	}
+	ast, err := Parse(sb.String())
+	if err != nil {
+		t.Fatalf("Parse deep wide rule: %v", err)
+	}
+	res := Evaluate(ast, fakeLookup{})
+	if len(res.Explanation) > maxExplBytes {
+		t.Fatalf("explanation len=%d exceeded maxExplBytes=%d", len(res.Explanation), maxExplBytes)
+	}
+	if !strings.Contains(res.Explanation, "...") {
+		t.Fatalf("expected truncated explanation to contain '...', got %q", res.Explanation)
+	}
+
+	// Deterministic TopologicalOrder with min-heap over a chain.
+	rules := make(map[domain.ServiceKey]Node, 50)
+	for i := range 50 {
+		key := domain.ServiceKey{HostName: "biz", Description: fmt.Sprintf("S%02d", i)}
+		if i == 0 {
+			rules[key], _ = Parse("leaf,HTTP")
+		} else {
+			rules[key], _ = Parse(fmt.Sprintf("biz,S%02d", i-1))
+		}
+	}
+	order, err := TopologicalOrder(rules)
+	if err != nil {
+		t.Fatalf("TopologicalOrder: %v", err)
+	}
+	for i := range 50 {
+		want := fmt.Sprintf("S%02d", i)
+		if order[i].Description != want {
+			t.Fatalf("order[%d] = %q, want %q", i, order[i].Description, want)
+		}
+	}
+}

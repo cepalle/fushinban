@@ -141,17 +141,17 @@ func (c *FakeClock) fireLocked() {
 			}
 			// Advance t.next past c.now in O(1) arithmetic instead of stepping one tick at a time
 			// (outer loop only repeats if the jump exceeds ~292 years, avoiding int64 overflow).
-			maxSteps := time.Duration(math.MaxInt64) / t.interval
+			maxSteps := int64(math.MaxInt64) / int64(t.interval)
 			if maxSteps < 1 {
 				maxSteps = 1
 			}
 			for !t.next.After(c.now) {
 				diff := c.now.Sub(t.next)
-				steps := diff/t.interval + 1
+				steps := int64(diff/t.interval) + 1
 				if steps > maxSteps {
 					steps = maxSteps
 				}
-				t.next = t.next.Add(steps * t.interval)
+				t.next = t.next.Add(time.Duration(steps * int64(t.interval)))
 			}
 		}
 		remTickers = append(remTickers, t)

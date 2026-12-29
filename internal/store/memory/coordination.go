@@ -125,9 +125,10 @@ func (s *Store) ListCanonicalConfigFiles(_ context.Context) ([]store.CanonicalCo
 }
 
 func (s *Store) GetCanonicalConfigFile(_ context.Context, path string) (*store.CanonicalConfigFile, error) {
+	p := strings.TrimSpace(path)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	f, ok := s.canonicalConfigs[path]
+	f, ok := s.canonicalConfigs[p]
 	if !ok {
 		return nil, store.ErrNotFound
 	}
@@ -194,6 +195,7 @@ func (s *Store) DeleteCanonicalConfigFile(ctx context.Context, path string) erro
 }
 
 func (s *Store) DeleteCanonicalConfigFileFenced(_ context.Context, path, expectedSHA256, leaseKey string, leaderEpoch int64) error {
+	p := strings.TrimSpace(path)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
@@ -202,18 +204,18 @@ func (s *Store) DeleteCanonicalConfigFileFenced(_ context.Context, path, expecte
 			return err
 		}
 	}
-	existing, ok := s.canonicalConfigs[path]
+	existing, ok := s.canonicalConfigs[p]
 	if !ok {
 		return store.ErrNotFound
+	}
+	if existingEpoch := s.canonicalEpochs[p]; existingEpoch > 0 && existingEpoch > leaderEpoch {
+		return store.ErrStaleEpoch
 	}
 	if expectedSHA256 != "" && existing.SHA256 != expectedSHA256 {
 		return store.ErrConflict
 	}
-	if existingEpoch := s.canonicalEpochs[path]; existingEpoch > 0 && existingEpoch > leaderEpoch {
-		return store.ErrStaleEpoch
-	}
-	delete(s.canonicalConfigs, path)
-	delete(s.canonicalEpochs, path)
+	delete(s.canonicalConfigs, p)
+	delete(s.canonicalEpochs, p)
 	return nil
 }
 
@@ -232,6 +234,9 @@ func (s *Store) SeedCanonicalConfigFiles(_ context.Context, files []store.Canoni
 		p := strings.TrimSpace(f.Path)
 		if p == "" {
 			return false, store.ErrValidation
+		}
+		if _, dup := staged[p]; dup {
+			continue
 		}
 		sum := f.SHA256
 		if sum == "" {
@@ -254,172 +259,4 @@ func (s *Store) SeedCanonicalConfigFiles(_ context.Context, files []store.Canoni
 	s.canonicalConfigs = staged
 	s.canonicalEpochs = make(map[string]int64, len(staged))
 	return true, nil
-}
-
-// --- NotificationOutboxStore ---
-
-func (s *Store) EnqueueOutbox(_ context.Context, entry store.OutboxEntry) error {
-	if strings.TrimSpace(entry.ID) == "" || strings.TrimSpace(entry.IdempotencyKey) == "" || strings.TrimSpace(entry.SchedulerName) == "" {
-		return store.ErrValidation
-	}
-	now := time.Now().UTC()
-	if entry.MaxAttempts <= 0 {
-		entry.MaxAttempts = 5
-	}
-	if entry.Status == "" {
-		entry.Status = "pending"
-	}
-	if entry.NextAttemptAt.IsZero() {
-		entry.NextAttemptAt = now
-	}
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = now
-	}
-	if entry.UpdatedAt.IsZero() {
-		entry.UpdatedAt = now
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.outbox[entry.ID]; exists {
-		return nil
-	}
-	if _, exists := s.outboxByIdemp[entry.IdempotencyKey]; exists {
-		return nil
-	}
-	s.outbox[entry.ID] = cloneOutboxEntry(entry)
-	s.outboxByIdemp[entry.IdempotencyKey] = entry.ID
-	return nil
-}
-
-const outboxClaimTTL = 60 * time.Second
-
-func (s *Store) MarkOutboxDelivered(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.outbox[id]
-	if !ok {
-		return store.ErrNotFound
-	}
-	e.Status = "delivered"
-	e.UpdatedAt = time.Now().UTC()
-	s.outbox[id] = e
-	delete(s.outboxClaims, id)
-	return nil
-}
-
-func (s *Store) MarkOutboxRetry(_ context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error {
-	if nextAttempt.IsZero() {
-		nextAttempt = time.Now().UTC()
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	e, ok := s.outbox[id]
-	if !ok || e.Status != "pending" {
-		return store.ErrNotFound
-	}
-	e.Attempts++
-	e.LastError = lastErr
-	e.NextAttemptAt = nextAttempt
-	if deadLetter || e.Attempts >= e.MaxAttempts {
-		e.Status = "dead_letter"
-	} else {
-		e.Status = "pending"
-	}
-	e.UpdatedAt = time.Now().UTC()
-	s.outbox[id] = e
-	delete(s.outboxClaims, id)
-	return nil
-}
-
-func (s *Store) LoadPendingOutbox(_ context.Context, schedulerName string, limit int) ([]store.OutboxEntry, error) {
-	limit = clampHistoryLimit(limit)
-	now := time.Now().UTC()
-	claimer := schedulerName
-	if claimer == "" {
-		claimer = "memory"
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []store.OutboxEntry
-	for id, e := range s.outbox {
-		if e.Status != "pending" {
-			continue
-		}
-		if schedulerName != "" && e.SchedulerName != schedulerName {
-			continue
-		}
-		if e.NextAttemptAt.After(now) {
-			continue
-		}
-		if claim, claimed := s.outboxClaims[id]; claimed && claim.until.After(now) {
-			continue
-		}
-		out = append(out, cloneOutboxEntry(e))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].NextAttemptAt.Equal(out[j].NextAttemptAt) {
-			return out[i].NextAttemptAt.Before(out[j].NextAttemptAt)
-		}
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	claimUntil := now.Add(outboxClaimTTL)
-	for _, e := range out {
-		s.outboxClaims[e.ID] = outboxClaim{by: claimer, until: claimUntil}
-	}
-	return out, nil
-}
-
-func (s *Store) LoadPendingOutboxForHosts(_ context.Context, hostNames []string, limit int) ([]store.OutboxEntry, error) {
-	if len(hostNames) == 0 {
-		return nil, nil
-	}
-	limit = clampHistoryLimit(limit)
-	now := time.Now().UTC()
-	wanted := make(map[string]bool, len(hostNames))
-	for _, h := range hostNames {
-		wanted[h] = true
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var out []store.OutboxEntry
-	for id, e := range s.outbox {
-		if e.Status != "pending" {
-			continue
-		}
-		if !wanted[e.Request.HostName] {
-			continue
-		}
-		if e.NextAttemptAt.After(now) {
-			continue
-		}
-		if claim, claimed := s.outboxClaims[id]; claimed && claim.until.After(now) {
-			continue
-		}
-		out = append(out, cloneOutboxEntry(e))
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].NextAttemptAt.Equal(out[j].NextAttemptAt) {
-			return out[i].NextAttemptAt.Before(out[j].NextAttemptAt)
-		}
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	claimUntil := now.Add(outboxClaimTTL)
-	for _, e := range out {
-		s.outboxClaims[e.ID] = outboxClaim{by: "memory", until: claimUntil}
-	}
-	return out, nil
-}
-
-func cloneOutboxEntry(in store.OutboxEntry) store.OutboxEntry {
-	out := in
-	if len(in.Request.CommandArgs) > 0 {
-		out.Request.CommandArgs = append([]string(nil), in.Request.CommandArgs...)
-	}
-	return out
 }

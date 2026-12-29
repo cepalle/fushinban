@@ -280,17 +280,18 @@ func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	pg := textenc.SanitizeUTF8
 	if f.State != "" {
 		if st, ok := domain.ParseHostState(f.State); ok {
 			conds = append(conds, "hs.state = "+arg(int(st)))
 		}
 	}
 	if f.Realm != "" {
-		conds = append(conds, "hs.realm = "+arg(f.Realm))
+		conds = append(conds, "hs.realm = "+arg(pg(f.Realm)))
 	}
 	if f.HostGroup != "" {
 		needsMeta = true
-		conds = append(conds, "hm.host_groups @> "+arg(mustJSON([]string{f.HostGroup}, "[]"))+"::jsonb")
+		conds = append(conds, "hm.host_groups @> "+arg(mustJSON([]string{pg(f.HostGroup)}, "[]"))+"::jsonb")
 	}
 	if f.Problem {
 		conds = append(conds, "hs.state IN (1, 2)")
@@ -300,7 +301,7 @@ func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
 	}
 	if f.Query != "" {
 		needsMeta = true
-		p := arg(escapeLikePattern(f.Query))
+		p := arg(escapeLikePattern(pg(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(hm.name ILIKE %s ESCAPE '\' OR hm.alias ILIKE %s ESCAPE '\' OR hm.address ILIKE %s ESCAPE '\' OR hs.output ILIKE %s ESCAPE '\')`, p, p, p, p))
 	}
 	if len(conds) == 0 {
@@ -376,6 +377,7 @@ func decodeHostCursor(raw, sortBy string) (hostCursor, error) {
 	if normalizeHostSort(c.Sort) != normalizeHostSort(sortBy) {
 		return hostCursor{}, store.ErrValidation
 	}
+	c.Name = textenc.SanitizeUTF8(c.Name)
 	return c, nil
 }
 
@@ -574,7 +576,7 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 }
 
 func (s *Store) GetHost(ctx context.Context, name string) (*domain.HostStatus, error) {
-	h, err := scanHost(s.pool.QueryRow(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = $1", name))
+	h, err := scanHost(s.pool.QueryRow(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = $1", textenc.SanitizeUTF8(name)))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
@@ -603,10 +605,11 @@ func (s *Store) ListImpactSubgraph(ctx context.Context, root string, maxNodes in
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if strings.TrimSpace(root) == "" {
+	trimmedRoot := textenc.SanitizeUTF8(strings.TrimSpace(root))
+	if trimmedRoot == "" {
 		return listTopImpactSubgraphTx(ctx, tx, maxNodes)
 	}
-	return listRootedImpactSubgraphTx(ctx, tx, strings.TrimSpace(root), maxNodes)
+	return listRootedImpactSubgraphTx(ctx, tx, trimmedRoot, maxNodes)
 }
 
 func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
@@ -758,15 +761,21 @@ func listRootedImpactSubgraphTx(ctx context.Context, tx pgx.Tx, root string, max
 			}
 			rows.Close()
 
-			// Follow static parent->child links via GIN jsonb_ops index on host_metadata(parents).
+			// Follow static parent->child links via GIN jsonb_ops index on host_metadata(parents),
+			// excluding already-visited hosts so unvisited children are never displaced by LIMIT.
 			if len(loadedNames) > 0 && len(hosts)+len(svcs) < maxNodes {
+				visitedNames := make([]string, 0, len(visitedHosts))
+				for name := range visitedHosts {
+					visitedNames = append(visitedNames, name)
+				}
 				childRows, err := tx.Query(ctx, `
 					SELECT hm.name
 					FROM host_metadata hm
 					WHERE hm.parents ?| $1::text[]
+					  AND NOT (hm.name = ANY($3::text[]))
 					ORDER BY hm.name ASC
 					LIMIT $2
-				`, loadedNames, maxNodes-(len(hosts)+len(svcs)))
+				`, loadedNames, maxNodes-(len(hosts)+len(svcs)), visitedNames)
 				if err != nil {
 					return nil, nil, err
 				}

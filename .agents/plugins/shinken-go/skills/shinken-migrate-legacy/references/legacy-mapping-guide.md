@@ -39,7 +39,7 @@
 | `webui` / `webui2` / `thruk` | Built-in NOC Web Console (`web` container `:8085`) |
 | `pickle-retention-file` / `sqlitedb` / `mongodb` | Built-in persistent state + Scheduler retention hydration (`POST /rpc/retention`) |
 | `nsca` / `nsca_server` | Built-in Receiver binary NSCA v3 server (`--nsca-addr :5667`, `SHINKEN_NSCA_PASSWORD`) |
-| `named-pipe` / `commandfile` | Built-in Receiver `--command-file` watcher + `POST /api/v1/commands/raw` (26 classic commands) |
+| `named-pipe` / `commandfile` | Built-in Receiver `--command-file` watcher + `POST /api/v1/commands/raw` (57 classic commands) |
 | `graphite` / `influxdb` / `npcdmod` / `pnp` | Built-in `perfdata_points` + `perfdata_hourly` rollups + Prometheus `/metrics` |
 | `simple-log` / `syslog` | Structured `slog` + `state_history`, `notifications`, `audit_log` |
 | `ldap` / `active-directory-ui` / `auth-cfg-password` | Built-in JWT/RBAC Users CRUD + OIDC/OAuth2 SSO (`SHINKEN_OIDC_*`) |

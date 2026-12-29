@@ -3,10 +3,12 @@
 package broker
 
 import (
+	"maps"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
@@ -17,6 +19,7 @@ func (d *Daemon) Handler() http.Handler {
 	schedulerOnly := []string{string(domain.RoleScheduler)}
 
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
 	mux.Handle("POST /rpc/retention", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, schedulerOnly...)(http.HandlerFunc(d.handleRetention)))
 	return rpc.RequestIDMiddleware(mux)
@@ -42,31 +45,30 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	d.mu.Lock()
 	curLeader := d.leaderEpoch.Load()
-	if curLeader > 0 && req.LeaderEpoch == 0 {
+	if curLeader > 0 && req.LeaderEpoch <= 0 {
+		d.mu.Unlock()
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing leader epoch"})
 		return
 	}
-	if req.LeaderEpoch > 0 && req.LeaderEpoch < curLeader {
+	if req.LeaderEpoch < curLeader {
+		d.mu.Unlock()
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale leader epoch"})
 		return
 	}
-	d.mu.RLock()
 	curMaxSched := d.maxSchedulerEpochLocked()
-	d.mu.RUnlock()
-	if curMaxSched > 0 && req.SchedulerEpoch == 0 {
+	if curMaxSched > 0 && req.SchedulerEpoch <= 0 {
+		d.mu.Unlock()
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "missing scheduler epoch"})
 		return
 	}
 	if req.SchedulerEpoch > 0 && curMaxSched > 0 && req.SchedulerEpoch < curMaxSched {
+		d.mu.Unlock()
 		rpc.WriteJSON(w, http.StatusConflict, map[string]string{"error": "stale scheduler epoch"})
 		return
 	}
-	if req.LeaderEpoch > curLeader {
-		d.leaderEpoch.Store(req.LeaderEpoch)
-	}
-
-	d.mu.Lock()
+	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
 	d.active = req.Active
 	d.configPushed = true
 	d.configHash = req.ConfigHash
@@ -106,7 +108,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		d.arbiterURLs = mergeArbiterURLs(d.arbiterURLs, d.arbiterURL)
 	}
 	if req.Peers.HostRoutes != nil {
-		d.hostRoutes = req.Peers.HostRoutes
+		d.hostRoutes = maps.Clone(req.Peers.HostRoutes)
 	}
 	d.mu.Unlock()
 

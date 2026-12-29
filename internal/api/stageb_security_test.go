@@ -130,12 +130,12 @@ func TestStageB_ViewerRedactionAndAuditLockdown(t *testing.T) {
 	if lsOracle.Code != http.StatusOK || !strings.Contains(lsOracle.Body.String(), `"count":0`) {
 		t.Fatalf("expected viewer livestatus blind oracle blocked (count=0), got %d %s", lsOracle.Code, lsOracle.Body.String())
 	}
-	// Operator is also redacted in Livestatus (fail-closed: only explicit admin receives sensitive fields).
+	// Operator matches REST API (viewer-only redaction: explicit admin and operator see operational fields).
 	lsOp := doAPIReq(h, http.MethodPost, "/api/v1/livestatus", opTok, map[string]string{
 		"query": "GET hosts\nColumns: name check_command\n",
 	})
-	if lsOp.Code != http.StatusOK || strings.Contains(lsOp.Body.String(), "TopSecretPgPwd") || !strings.Contains(lsOp.Body.String(), "[REDACTED]") {
-		t.Fatalf("expected fail-closed operator livestatus redaction, got %d %s", lsOp.Code, lsOp.Body.String())
+	if lsOp.Code != http.StatusOK || !strings.Contains(lsOp.Body.String(), "TopSecretPgPwd") {
+		t.Fatalf("expected operator livestatus unredacted matching REST API, got %d %s", lsOp.Code, lsOp.Body.String())
 	}
 	lsAdmin := doAPIReq(h, http.MethodPost, "/api/v1/livestatus", adminTok, map[string]string{
 		"query": "GET hosts\nColumns: name check_command\n",

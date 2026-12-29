@@ -328,38 +328,41 @@ func (s *Store) GetService(_ context.Context, hostName, desc string) (*domain.Se
 	return svc.Clone(), nil
 }
 
-func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
-	hosts, err := s.ListHosts(ctx, store.HostFilter{Problem: true})
-	if err != nil {
-		return nil, err
-	}
-	services, err := s.ListServices(ctx, store.ServiceFilter{Problem: true})
-	if err != nil {
-		return nil, err
+func (s *Store) listRootProblemsLocked(limit int) []store.ProblemSummary {
+	if limit <= 0 {
+		limit = 1000
 	}
 	out := []store.ProblemSummary{}
-	for _, h := range hosts {
-		if !h.IsProblem {
+	for _, h := range s.hosts {
+		if !h.State.IsProblem() || !h.IsProblem {
 			continue
+		}
+		var impacts []string
+		if len(h.Impacts) > 0 {
+			impacts = append([]string(nil), h.Impacts...)
 		}
 		out = append(out, store.ProblemSummary{
 			ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
 			StateType: h.StateType, Output: h.Output, BusinessImpact: h.BusinessImpact,
 			EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
-			InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: h.Impacts,
+			InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: impacts,
 			ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
 		})
 	}
-	for _, svc := range services {
-		if !svc.IsProblem {
+	for _, svc := range s.services {
+		if !svc.State.IsProblem() || !svc.IsProblem {
 			continue
+		}
+		var impacts []string
+		if len(svc.Impacts) > 0 {
+			impacts = append([]string(nil), svc.Impacts...)
 		}
 		out = append(out, store.ProblemSummary{
 			ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
 			State: svc.State.String(), StateType: svc.StateType, Output: svc.Output,
 			BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
 			Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
-			Impacts: svc.Impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
+			Impacts: impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -371,10 +374,19 @@ func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, e
 		}
 		return out[i].ServiceDesc < out[j].ServiceDesc
 	})
-	return out, nil
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
 }
 
-func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
+func (s *Store) ListRootProblems(_ context.Context) ([]store.ProblemSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.listRootProblemsLocked(1000), nil
+}
+
+func (s *Store) GetOverview(_ context.Context) (store.OverviewStats, error) {
 	stats := store.OverviewStats{
 		HostsByState:    map[string]int{"UP": 0, "DOWN": 0, "UNREACHABLE": 0, "PENDING": 0},
 		ServicesByState: map[string]int{"OK": 0, "WARNING": 0, "CRITICAL": 0, "UNKNOWN": 0, "PENDING": 0},
@@ -382,6 +394,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		TopImpacts:      []store.ProblemSummary{},
 	}
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	stats.TotalHosts = len(s.hosts)
 	for _, h := range s.hosts {
 		stats.HostsByState[h.State.String()]++
@@ -417,14 +430,7 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 			stats.DaemonsHealthy++
 		}
 	}
-	s.mu.RUnlock()
-	probs, err := s.ListRootProblems(ctx)
-	if err != nil {
-		return stats, err
-	}
-	if len(probs) > 10 {
-		probs = probs[:10]
-	}
+	probs := s.listRootProblemsLocked(10)
 	if probs != nil {
 		stats.TopImpacts = probs
 	}

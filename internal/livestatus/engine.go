@@ -96,449 +96,403 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 	return ExecuteWithOptions(ctx, st, raw, ExecuteOptions{})
 }
 
-// ExecuteWithOptions evaluates a MK-Livestatus query with optional caller-role redaction.
-func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts ExecuteOptions) (Result, error) {
-	start := time.Now()
-	q, err := parseQuery(raw)
-	if err != nil {
-		return Result{}, err
-	}
-	if st == nil {
-		return Result{}, errors.New("livestatus store is nil")
-	}
+type recordCollector struct {
+	ctx        context.Context
+	rootFilter compoundFilter
+	earlyLimit int
+	scanned    int
+	filtered   []map[string]any
+}
 
+func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
+	if err := c.ctx.Err(); err != nil {
+		return false, err
+	}
+	c.scanned++
+	if c.scanned > maxScanRows {
+		return false, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+	}
+	if !c.rootFilter.match(rec) {
+		return false, nil
+	}
+	c.filtered = append(c.filtered, rec)
+	return c.earlyLimit > 0 && len(c.filtered) >= c.earlyLimit, nil
+}
+
+func (c *recordCollector) collectAll(records []map[string]any, redact bool) error {
+	c.filtered = make([]map[string]any, 0, len(records))
+	for _, rec := range records {
+		if redact {
+			redactRecordSecrets(rec)
+		}
+		stop, err := c.append(rec)
+		if err != nil {
+			return err
+		}
+		if stop {
+			break
+		}
+	}
+	return nil
+}
+
+func validateLivestatusQuery(q parsedQuery) error {
 	schema, ok := validTableColumns[q.table]
 	if !ok {
-		return Result{}, badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons, log)", q.table)
+		return badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons, log)", q.table)
 	}
 	for _, col := range q.columns {
 		if !schema[strings.ToLower(col)] {
-			return Result{}, badQuery("unknown column %q for table %q", col, q.table)
+			return badQuery("unknown column %q for table %q", col, q.table)
 		}
 	}
 	for _, sp := range q.sorts {
 		if !schema[sp.column] {
-			return Result{}, badQuery("unknown sort column %q for table %q", sp.column, q.table)
+			return badQuery("unknown sort column %q for table %q", sp.column, q.table)
 		}
 	}
 	if err := validateFilterFields(q.table, schema, q.filters); err != nil {
-		return Result{}, err
+		return err
 	}
-	if err := validateFilterFields(q.table, schema, q.stats); err != nil {
-		return Result{}, err
+	return validateFilterFields(q.table, schema, q.stats)
+}
+
+func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactViewer bool, col *recordCollector) ([]string, error) {
+	defaultCols := []string{
+		"name", "state", "state_type", "alias", "address", "output",
+		"acknowledged", "in_downtime", "business_impact", "effective_business_impact",
+		"is_problem", "is_impact", "realm",
 	}
-
-	// Fail-closed: only explicit admin role receives unredacted sensitive fields.
-	redactViewer := !strings.EqualFold(strings.TrimSpace(opts.Role), "admin")
-	rootFilter := compoundFilter{op: "and", nodes: q.filters}
-	earlyLimit := 0
-	if len(q.stats) == 0 && len(q.sorts) == 0 && q.offset == 0 && q.limit > 0 {
-		earlyLimit = q.limit
+	hf, exactPushdown := pushdownHostFilter(q.filters)
+	if col.earlyLimit > 0 && exactPushdown {
+		hf.Limit = col.earlyLimit
 	}
-
-	var defaultCols []string
-	var filtered []map[string]any
-
-	scanned := 0
-	appendMatched := func(rec map[string]any) (stop bool, scanErr error) {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		scanned++
-		if scanned > maxScanRows {
-			return false, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
-		}
-		if !rootFilter.match(rec) {
-			return false, nil
-		}
-		filtered = append(filtered, rec)
-		return earlyLimit > 0 && len(filtered) >= earlyLimit, nil
+	hosts, err := st.ListHosts(ctx, hf)
+	if err != nil {
+		return nil, err
 	}
+	capHint := len(hosts)
+	if col.earlyLimit > 0 && col.earlyLimit < capHint {
+		capHint = col.earlyLimit
+	}
+	col.filtered = make([]map[string]any, 0, capHint)
+	for _, h := range hosts {
+		rec := hostRecord(h)
+		if redactViewer {
+			redactRecordSecrets(rec)
+		}
+		stop, scanErr := col.append(rec)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		if stop {
+			break
+		}
+	}
+	return defaultCols, nil
+}
 
-	switch q.table {
-	case "hosts":
-		defaultCols = []string{
-			"name", "state", "state_type", "alias", "address", "output",
-			"acknowledged", "in_downtime", "business_impact", "effective_business_impact",
-			"is_problem", "is_impact", "realm",
+func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redactViewer bool, col *recordCollector) ([]string, error) {
+	defaultCols := []string{
+		"host_name", "description", "state", "state_type", "output",
+		"acknowledged", "in_downtime", "bp_rule", "business_impact",
+		"effective_business_impact", "is_problem", "is_impact", "realm",
+	}
+	sf, exactPushdown := pushdownServiceFilter(q.filters)
+	if col.earlyLimit > 0 && exactPushdown {
+		sf.Limit = col.earlyLimit
+	}
+	svcs, err := st.ListServices(ctx, sf)
+	if err != nil {
+		return nil, err
+	}
+	capHint := len(svcs)
+	if col.earlyLimit > 0 && col.earlyLimit < capHint {
+		capHint = col.earlyLimit
+	}
+	col.filtered = make([]map[string]any, 0, capHint)
+	for _, svc := range svcs {
+		rec := serviceRecord(svc)
+		if redactViewer {
+			redactRecordSecrets(rec)
 		}
-		hf, exactPushdown := pushdownHostFilter(q.filters)
-		if earlyLimit > 0 && exactPushdown {
-			hf.Limit = earlyLimit
+		stop, scanErr := col.append(rec)
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		hosts, err := st.ListHosts(ctx, hf)
-		if err != nil {
-			return Result{}, err
+		if stop {
+			break
 		}
-		capHint := len(hosts)
-		if earlyLimit > 0 && earlyLimit < capHint {
-			capHint = earlyLimit
-		}
-		filtered = make([]map[string]any, 0, capHint)
-		for _, h := range hosts {
-			rec := hostRecord(h)
-			if redactViewer {
-				redactRecordSecrets(rec)
-			}
-			stop, scanErr := appendMatched(rec)
-			if scanErr != nil {
-				return Result{}, scanErr
-			}
-			if stop {
-				break
-			}
-		}
+	}
+	return defaultCols, nil
+}
 
-	case "services":
-		defaultCols = []string{
-			"host_name", "description", "state", "state_type", "output",
-			"acknowledged", "in_downtime", "bp_rule", "business_impact",
-			"effective_business_impact", "is_problem", "is_impact", "realm",
-		}
-		sf, exactPushdown := pushdownServiceFilter(q.filters)
-		if earlyLimit > 0 && exactPushdown {
-			sf.Limit = earlyLimit
-		}
-		svcs, err := st.ListServices(ctx, sf)
+func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col *recordCollector) ([]string, error) {
+	defaultCols := []string{
+		"name", "alias", "members", "num_hosts",
+		"num_hosts_up", "num_hosts_down", "num_hosts_unreach", "num_hosts_pending",
+		"worst_host_state",
+	}
+	hosts, err := st.ListHosts(ctx, store.HostFilter{})
+	if err != nil {
+		return nil, err
+	}
+	if len(hosts) > maxScanRows {
+		return nil, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+	}
+	var svcs []domain.ServiceStatus
+	if hostgroupNeedsServices(q) {
+		svcs, err = st.ListServices(ctx, store.ServiceFilter{})
 		if err != nil {
-			return Result{}, err
-		}
-		capHint := len(svcs)
-		if earlyLimit > 0 && earlyLimit < capHint {
-			capHint = earlyLimit
-		}
-		filtered = make([]map[string]any, 0, capHint)
-		for _, svc := range svcs {
-			rec := serviceRecord(svc)
-			if redactViewer {
-				redactRecordSecrets(rec)
-			}
-			stop, scanErr := appendMatched(rec)
-			if scanErr != nil {
-				return Result{}, scanErr
-			}
-			if stop {
-				break
-			}
-		}
-
-	case "hostgroups":
-		defaultCols = []string{
-			"name", "alias", "members", "num_hosts",
-			"num_hosts_up", "num_hosts_down", "num_hosts_unreach", "num_hosts_pending",
-			"worst_host_state",
-		}
-		hosts, err := st.ListHosts(ctx, store.HostFilter{})
-		if err != nil {
-			return Result{}, err
-		}
-		if len(hosts) > maxScanRows {
-			return Result{}, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
-		}
-		var svcs []domain.ServiceStatus
-		if hostgroupNeedsServices(q) {
-			svcs, err = st.ListServices(ctx, store.ServiceFilter{})
-			if err != nil {
-				return Result{}, err
-			}
-			if len(svcs) > maxScanRows {
-				return Result{}, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
-			}
-		}
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
-		all := buildHostGroupRecords(hosts, svcs)
-		filtered = make([]map[string]any, 0, len(all))
-		for _, rec := range all {
-			stop, scanErr := appendMatched(rec)
-			if scanErr != nil {
-				return Result{}, scanErr
-			}
-			if stop {
-				break
-			}
-		}
-
-	case "servicegroups":
-		defaultCols = []string{
-			"name", "alias", "members", "num_services",
-			"num_services_ok", "num_services_warn", "num_services_crit",
-			"num_services_unknown", "num_services_pending", "worst_service_state",
-		}
-		svcs, err := st.ListServices(ctx, store.ServiceFilter{})
-		if err != nil {
-			return Result{}, err
+			return nil, err
 		}
 		if len(svcs) > maxScanRows {
-			return Result{}, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+			return nil, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return defaultCols, col.collectAll(buildHostGroupRecords(hosts, svcs), false)
+}
+
+func queryServiceGroupsTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
+	defaultCols := []string{
+		"name", "alias", "members", "num_services",
+		"num_services_ok", "num_services_warn", "num_services_crit",
+		"num_services_unknown", "num_services_pending", "worst_service_state",
+	}
+	svcs, err := st.ListServices(ctx, store.ServiceFilter{})
+	if err != nil {
+		return nil, err
+	}
+	if len(svcs) > maxScanRows {
+		return nil, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return defaultCols, col.collectAll(buildServiceGroupRecords(svcs), false)
+}
+
+func queryDowntimesTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
+	defaultCols := []string{
+		"id", "host_name", "service_desc", "author", "comment",
+		"active", "cancelled", "start_time", "end_time",
+	}
+	dts, err := st.ListDowntimes(ctx, "", "", false)
+	if err != nil {
+		return nil, err
+	}
+	records := make([]map[string]any, 0, len(dts))
+	for _, d := range dts {
+		records = append(records, map[string]any{
+			"id":                  d.ID,
+			"object_type":         string(d.ObjectType),
+			"is_service":          boolInt(d.ObjectType == domain.ObjectService),
+			"host_name":           d.HostName,
+			"service_desc":        d.ServiceDesc,
+			"service_description": d.ServiceDesc,
+			"author":              d.Author,
+			"comment":             d.Comment,
+			"active":              boolInt(d.Active),
+			"cancelled":           boolInt(d.Cancelled),
+			"start_time":          d.StartTime,
+			"end_time":            d.EndTime,
+			"entry_time":          d.CreatedAt,
+			"created_at":          d.CreatedAt,
+		})
+	}
+	return defaultCols, col.collectAll(records, false)
+}
+
+func queryCommentsTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
+	defaultCols := []string{"id", "host_name", "service_desc", "author", "content", "persistent", "created_at"}
+	cs, err := st.ListComments(ctx, "", "")
+	if err != nil {
+		return nil, err
+	}
+	records := make([]map[string]any, 0, len(cs))
+	for _, c := range cs {
+		records = append(records, map[string]any{
+			"id":                  c.ID,
+			"object_type":         string(c.ObjectType),
+			"is_service":          boolInt(c.ObjectType == domain.ObjectService),
+			"host_name":           c.HostName,
+			"service_desc":        c.ServiceDesc,
+			"service_description": c.ServiceDesc,
+			"author":              c.Author,
+			"content":             c.Content,
+			"comment":             c.Content,
+			"persistent":          boolInt(c.Persistent),
+			"entry_time":          c.CreatedAt,
+			"created_at":          c.CreatedAt,
+		})
+	}
+	return defaultCols, col.collectAll(records, false)
+}
+
+func queryStatusTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
+	defaultCols := []string{
+		"total_hosts", "total_services", "root_problems", "impacted_nodes",
+		"unhandled_problems", "bp_rule_services", "daemons_healthy", "daemons_total",
+	}
+	ov, err := st.GetOverview(ctx)
+	if err != nil {
+		return nil, err
+	}
+	progStart := programStartUnix
+	if daemons, dErr := st.ListDaemons(ctx); dErr == nil {
+		var earliest int64
+		for _, d := range daemons {
+			if !d.StartedAt.IsZero() {
+				ts := d.StartedAt.Unix()
+				if earliest == 0 || ts < earliest {
+					earliest = ts
+				}
+			}
+		}
+		if earliest > 0 {
+			progStart = earliest
+		}
+	}
+	rec := map[string]any{
+		"program_start":                 progStart,
+		"total_hosts":                   ov.TotalHosts,
+		"num_hosts":                     ov.TotalHosts,
+		"total_services":                ov.TotalServices,
+		"num_services":                  ov.TotalServices,
+		"root_problems":                 ov.RootProblems,
+		"impacted_nodes":                ov.ImpactedNodes,
+		"unhandled_problems":            ov.UnhandledProblems,
+		"bp_rule_services":              ov.BPRuleServices,
+		"daemons_healthy":               ov.DaemonsHealthy,
+		"daemons_total":                 ov.DaemonsTotal,
+		"enable_notifications":          1,
+		"accept_passive_host_checks":    1,
+		"accept_passive_service_checks": 1,
+		"execute_host_checks":           1,
+		"execute_service_checks":        1,
+		"enable_event_handlers":         1,
+		"enable_flap_detection":         1,
+		"interval_length":               60,
+		"storage_backend":               ov.StorageBackend,
+		"livestatus_version":            "shinken-go-2.0",
+		"program_version":               "shinken-go-2.0",
+	}
+	_, err = col.append(rec)
+	return defaultCols, err
+}
+
+func queryLogTable(ctx context.Context, st QueryStore, redactViewer bool, col *recordCollector) ([]string, error) {
+	defaultCols := []string{
+		"time", "type", "host_name", "service_description", "state", "state_type", "attempt", "plugin_output",
+	}
+	hs, ok := st.(store.HistoryStore)
+	if !ok {
+		return defaultCols, nil
+	}
+	histLimit := maxLogFetchRows
+	if col.earlyLimit > 0 && col.earlyLimit < histLimit {
+		histLimit = col.earlyLimit
+	}
+	entries, err := hs.ListStateHistory(ctx, store.HistoryFilter{Limit: histLimit})
+	if err != nil {
+		return nil, err
+	}
+	records := make([]map[string]any, 0, len(entries))
+	for _, e := range entries {
+		logType := "HOST ALERT"
+		if e.ObjectType == domain.ObjectService {
+			logType = "SERVICE ALERT"
+		}
+		ts := int64(0)
+		if !e.OccurredAt.IsZero() {
+			ts = e.OccurredAt.Unix()
+		}
+		records = append(records, map[string]any{
+			"id":                  e.ID,
+			"time":                ts,
+			"occurred_at":         e.OccurredAt,
+			"object_type":         string(e.ObjectType),
+			"type":                logType,
+			"host_name":           e.HostName,
+			"service_desc":        e.ServiceDesc,
+			"service_description": e.ServiceDesc,
+			"state":               e.State,
+			"state_type":          e.StateType.String(),
+			"attempt":             e.Attempt,
+			"output":              e.Output,
+			"plugin_output":       e.Output,
+			"message":             e.Output,
+		})
+	}
+	return defaultCols, col.collectAll(records, redactViewer)
+}
+
+func queryDaemonsTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
+	defaultCols := []string{
+		"name", "role", "realm", "address", "port", "spare", "active", "healthy",
+		"config_hash", "version", "last_heartbeat", "started_at",
+	}
+	daemons, err := st.ListDaemons(ctx)
+	if err != nil {
+		return nil, err
+	}
+	records := make([]map[string]any, 0, len(daemons))
+	for _, d := range daemons {
+		records = append(records, map[string]any{
+			"name":             d.Name,
+			"role":             string(d.Role),
+			"realm":            d.Realm,
+			"address":          d.Address,
+			"port":             d.Port,
+			"spare":            boolInt(d.Spare),
+			"active":           boolInt(d.Active),
+			"healthy":          boolInt(d.Healthy),
+			"config_hash":      d.ConfigHash,
+			"version":          d.Version,
+			"last_heartbeat":   d.LastHeartbeat,
+			"started_at":       d.StartedAt,
+			"checks_scheduled": d.Stats.ChecksScheduled,
+			"checks_executed":  d.Stats.ChecksExecuted,
+			"checks_in_flight": d.Stats.ChecksInFlight,
+			"host_count":       d.Stats.HostCount,
+			"service_count":    d.Stats.ServiceCount,
+			"errors":           d.Stats.Errors,
+		})
+	}
+	return defaultCols, col.collectAll(records, false)
+}
+
+func buildStatsResult(ctx context.Context, baseRes Result, stats []filterNode, filtered []map[string]any, start time.Time) (Result, error) {
+	cols := make([]string, len(stats))
+	counts := make([]int, len(stats))
+	for i, sf := range stats {
+		cols[i] = fmt.Sprintf("stats(%s)", sf.label())
+	}
+	for _, rec := range filtered {
 		if err := ctx.Err(); err != nil {
 			return Result{}, err
 		}
-		all := buildServiceGroupRecords(svcs)
-		filtered = make([]map[string]any, 0, len(all))
-		for _, rec := range all {
-			stop, scanErr := appendMatched(rec)
-			if scanErr != nil {
-				return Result{}, scanErr
-			}
-			if stop {
-				break
-			}
-		}
-
-	case "downtimes":
-		defaultCols = []string{
-			"id", "host_name", "service_desc", "author", "comment",
-			"active", "cancelled", "start_time", "end_time",
-		}
-		dts, err := st.ListDowntimes(ctx, "", "", false)
-		if err != nil {
-			return Result{}, err
-		}
-		filtered = make([]map[string]any, 0, len(dts))
-		for _, d := range dts {
-			rec := map[string]any{
-				"id":                  d.ID,
-				"object_type":         string(d.ObjectType),
-				"is_service":          boolInt(d.ObjectType == domain.ObjectService),
-				"host_name":           d.HostName,
-				"service_desc":        d.ServiceDesc,
-				"service_description": d.ServiceDesc,
-				"author":              d.Author,
-				"comment":             d.Comment,
-				"active":              boolInt(d.Active),
-				"cancelled":           boolInt(d.Cancelled),
-				"start_time":          d.StartTime,
-				"end_time":            d.EndTime,
-				"entry_time":          d.CreatedAt,
-				"created_at":          d.CreatedAt,
-			}
-			stop, scanErr := appendMatched(rec)
-			if scanErr != nil {
-				return Result{}, scanErr
-			}
-			if stop {
-				break
-			}
-		}
-
-	case "comments":
-		defaultCols = []string{"id", "host_name", "service_desc", "author", "content", "persistent", "created_at"}
-		cs, err := st.ListComments(ctx, "", "")
-		if err != nil {
-			return Result{}, err
-		}
-		filtered = make([]map[string]any, 0, len(cs))
-		for _, c := range cs {
-			rec := map[string]any{
-				"id":                  c.ID,
-				"object_type":         string(c.ObjectType),
-				"is_service":          boolInt(c.ObjectType == domain.ObjectService),
-				"host_name":           c.HostName,
-				"service_desc":        c.ServiceDesc,
-				"service_description": c.ServiceDesc,
-				"author":              c.Author,
-				"content":             c.Content,
-				"comment":             c.Content,
-				"persistent":          boolInt(c.Persistent),
-				"entry_time":          c.CreatedAt,
-				"created_at":          c.CreatedAt,
-			}
-			stop, scanErr := appendMatched(rec)
-			if scanErr != nil {
-				return Result{}, scanErr
-			}
-			if stop {
-				break
-			}
-		}
-
-	case "status":
-		defaultCols = []string{
-			"total_hosts", "total_services", "root_problems", "impacted_nodes",
-			"unhandled_problems", "bp_rule_services", "daemons_healthy", "daemons_total",
-		}
-		ov, err := st.GetOverview(ctx)
-		if err != nil {
-			return Result{}, err
-		}
-		progStart := programStartUnix
-		if daemons, dErr := st.ListDaemons(ctx); dErr == nil {
-			var earliest int64
-			for _, d := range daemons {
-				if !d.StartedAt.IsZero() {
-					ts := d.StartedAt.Unix()
-					if earliest == 0 || ts < earliest {
-						earliest = ts
-					}
-				}
-			}
-			if earliest > 0 {
-				progStart = earliest
-			}
-		}
-		rec := map[string]any{
-			"program_start":                 progStart,
-			"total_hosts":                   ov.TotalHosts,
-			"num_hosts":                     ov.TotalHosts,
-			"total_services":                ov.TotalServices,
-			"num_services":                  ov.TotalServices,
-			"root_problems":                 ov.RootProblems,
-			"impacted_nodes":                ov.ImpactedNodes,
-			"unhandled_problems":            ov.UnhandledProblems,
-			"bp_rule_services":              ov.BPRuleServices,
-			"daemons_healthy":               ov.DaemonsHealthy,
-			"daemons_total":                 ov.DaemonsTotal,
-			"enable_notifications":          1,
-			"accept_passive_host_checks":    1,
-			"accept_passive_service_checks": 1,
-			"execute_host_checks":           1,
-			"execute_service_checks":        1,
-			"enable_event_handlers":         1,
-			"enable_flap_detection":         1,
-			"interval_length":               60,
-			"storage_backend":               ov.StorageBackend,
-			"livestatus_version":            "shinken-go-2.0",
-			"program_version":               "shinken-go-2.0",
-		}
-		if _, scanErr := appendMatched(rec); scanErr != nil {
-			return Result{}, scanErr
-		}
-
-	case "log":
-		defaultCols = []string{
-			"time", "type", "host_name", "service_description", "state", "state_type", "attempt", "plugin_output",
-		}
-		if hs, ok := st.(store.HistoryStore); ok {
-			histLimit := maxLogFetchRows
-			if earlyLimit > 0 && earlyLimit < histLimit {
-				histLimit = earlyLimit
-			}
-			entries, err := hs.ListStateHistory(ctx, store.HistoryFilter{Limit: histLimit})
-			if err != nil {
-				return Result{}, err
-			}
-			filtered = make([]map[string]any, 0, len(entries))
-			for _, e := range entries {
-				logType := "HOST ALERT"
-				if e.ObjectType == domain.ObjectService {
-					logType = "SERVICE ALERT"
-				}
-				ts := int64(0)
-				if !e.OccurredAt.IsZero() {
-					ts = e.OccurredAt.Unix()
-				}
-				rec := map[string]any{
-					"id":                  e.ID,
-					"time":                ts,
-					"occurred_at":         e.OccurredAt,
-					"object_type":         string(e.ObjectType),
-					"type":                logType,
-					"host_name":           e.HostName,
-					"service_desc":        e.ServiceDesc,
-					"service_description": e.ServiceDesc,
-					"state":               e.State,
-					"state_type":          e.StateType.String(),
-					"attempt":             e.Attempt,
-					"output":              e.Output,
-					"plugin_output":       e.Output,
-					"message":             e.Output,
-				}
-				if redactViewer {
-					redactRecordSecrets(rec)
-				}
-				stop, scanErr := appendMatched(rec)
-				if scanErr != nil {
-					return Result{}, scanErr
-				}
-				if stop {
-					break
-				}
-			}
-		}
-
-	case "daemons":
-		defaultCols = []string{
-			"name", "role", "realm", "address", "port", "spare", "active", "healthy",
-			"config_hash", "version", "last_heartbeat", "started_at",
-		}
-		daemons, err := st.ListDaemons(ctx)
-		if err != nil {
-			return Result{}, err
-		}
-		filtered = make([]map[string]any, 0, len(daemons))
-		for _, d := range daemons {
-			rec := map[string]any{
-				"name":             d.Name,
-				"role":             string(d.Role),
-				"realm":            d.Realm,
-				"address":          d.Address,
-				"port":             d.Port,
-				"spare":            boolInt(d.Spare),
-				"active":           boolInt(d.Active),
-				"healthy":          boolInt(d.Healthy),
-				"config_hash":      d.ConfigHash,
-				"version":          d.Version,
-				"last_heartbeat":   d.LastHeartbeat,
-				"started_at":       d.StartedAt,
-				"checks_scheduled": d.Stats.ChecksScheduled,
-				"checks_executed":  d.Stats.ChecksExecuted,
-				"checks_in_flight": d.Stats.ChecksInFlight,
-				"host_count":       d.Stats.HostCount,
-				"service_count":    d.Stats.ServiceCount,
-				"errors":           d.Stats.Errors,
-			}
-			stop, scanErr := appendMatched(rec)
-			if scanErr != nil {
-				return Result{}, scanErr
-			}
-			if stop {
-				break
+		for i, sf := range stats {
+			if sf.match(rec) {
+				counts[i]++
 			}
 		}
 	}
-
-	baseRes := Result{
-		StatusCode:     http.StatusOK,
-		OutputFormat:   q.outputFormat,
-		ResponseHeader: q.responseHeader,
-		Fixed16:        q.fixed16,
-		KeepAlive:      q.keepAlive,
-		ColumnHeaders:  q.columnHeaders,
-		HasSeparators:  q.hasSeparators,
-		Separators:     q.separators,
+	row := make([]any, len(stats))
+	for i, c := range counts {
+		row[i] = c
 	}
+	baseRes.Columns = cols
+	baseRes.Rows = [][]any{row}
+	baseRes.Count = 1
+	baseRes.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
+	return baseRes, nil
+}
 
-	// Single-pass Stats aggregation mode (better cache locality over large filtered sets).
-	if len(q.stats) > 0 {
-		cols := make([]string, len(q.stats))
-		counts := make([]int, len(q.stats))
-		for i, sf := range q.stats {
-			cols[i] = fmt.Sprintf("stats(%s)", sf.label())
-		}
-		for _, rec := range filtered {
-			if err := ctx.Err(); err != nil {
-				return Result{}, err
-			}
-			for i, sf := range q.stats {
-				if sf.match(rec) {
-					counts[i]++
-				}
-			}
-		}
-		row := make([]any, len(q.stats))
-		for i, c := range counts {
-			row[i] = c
-		}
-		baseRes.Columns = cols
-		baseRes.Rows = [][]any{row}
-		baseRes.Count = 1
-		baseRes.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
-		return baseRes, nil
-	}
-
+func projectTableResult(ctx context.Context, baseRes Result, q parsedQuery, defaultCols []string, filtered []map[string]any, start time.Time) (Result, error) {
 	if len(q.sorts) > 0 {
 		sortRecords(filtered, q.sorts)
 	}
@@ -579,6 +533,76 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 	baseRes.Count = len(rows)
 	baseRes.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return baseRes, nil
+}
+
+// ExecuteWithOptions evaluates a MK-Livestatus query with optional caller-role redaction.
+func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts ExecuteOptions) (Result, error) {
+	start := time.Now()
+	q, err := parseQuery(raw)
+	if err != nil {
+		return Result{}, err
+	}
+	if st == nil {
+		return Result{}, errors.New("livestatus store is nil")
+	}
+	if err := validateLivestatusQuery(q); err != nil {
+		return Result{}, err
+	}
+
+	// Align with REST API (isViewerRole): fail closed on empty/unknown roles, while allowing
+	// explicit admin and operator roles to view unredacted operational fields.
+	role := strings.ToLower(strings.TrimSpace(opts.Role))
+	redactViewer := role != "admin" && role != "operator"
+
+	earlyLimit := 0
+	if len(q.stats) == 0 && len(q.sorts) == 0 && q.offset == 0 && q.limit > 0 {
+		earlyLimit = q.limit
+	}
+	col := &recordCollector{
+		ctx:        ctx,
+		rootFilter: compoundFilter{op: "and", nodes: q.filters},
+		earlyLimit: earlyLimit,
+	}
+
+	var defaultCols []string
+	switch q.table {
+	case "hosts":
+		defaultCols, err = queryHostsTable(ctx, st, q, redactViewer, col)
+	case "services":
+		defaultCols, err = queryServicesTable(ctx, st, q, redactViewer, col)
+	case "hostgroups":
+		defaultCols, err = queryHostGroupsTable(ctx, st, q, col)
+	case "servicegroups":
+		defaultCols, err = queryServiceGroupsTable(ctx, st, col)
+	case "downtimes":
+		defaultCols, err = queryDowntimesTable(ctx, st, col)
+	case "comments":
+		defaultCols, err = queryCommentsTable(ctx, st, col)
+	case "status":
+		defaultCols, err = queryStatusTable(ctx, st, col)
+	case "log":
+		defaultCols, err = queryLogTable(ctx, st, redactViewer, col)
+	case "daemons":
+		defaultCols, err = queryDaemonsTable(ctx, st, col)
+	}
+	if err != nil {
+		return Result{}, err
+	}
+
+	baseRes := Result{
+		StatusCode:     http.StatusOK,
+		OutputFormat:   q.outputFormat,
+		ResponseHeader: q.responseHeader,
+		Fixed16:        q.fixed16,
+		KeepAlive:      q.keepAlive,
+		ColumnHeaders:  q.columnHeaders,
+		HasSeparators:  q.hasSeparators,
+		Separators:     q.separators,
+	}
+	if len(q.stats) > 0 {
+		return buildStatsResult(ctx, baseRes, q.stats, col.filtered, start)
+	}
+	return projectTableResult(ctx, baseRes, q, defaultCols, col.filtered, start)
 }
 
 // FormatResponse serializes a Result as JSON or CSV, optionally prepending the

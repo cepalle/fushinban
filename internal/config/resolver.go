@@ -263,7 +263,14 @@ func parseDurationDirAny(b *RawBlock, keys []string, fallback, unit time.Duratio
 			}
 			return fallback
 		}
-		return time.Duration(n * float64(unit))
+		product := n * float64(unit)
+		if math.IsNaN(product) || math.IsInf(product, 0) || product >= float64(math.MaxInt64) {
+			if onErr != nil {
+				onErr(fmt.Sprintf("duration overflow for %s: %q", k, v))
+			}
+			return fallback
+		}
+		return time.Duration(product)
 	}
 	return fallback
 }

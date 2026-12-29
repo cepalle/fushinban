@@ -4,6 +4,7 @@ package bprule
 
 import (
 	"cmp"
+	"container/heap"
 	"fmt"
 	"slices"
 	"strconv"
@@ -355,14 +356,21 @@ func evalCompiledState(n *compiledNode, lookup StateLookup) domain.ServiceState 
 	}
 }
 
-const maxExplParts = 16
+const (
+	maxExplParts = 16
+	maxExplBytes = 4096
+)
 
 // Evaluate evaluates a precompiled rule returning state, bounded explanation, and cached dependencies.
 func (c *CompiledRule) Evaluate(lookup StateLookup) EvalResult {
 	if c == nil {
 		return EvalResult{State: domain.ServiceUnknown, Explanation: "nil compiled bp_rule"}
 	}
-	st, expl := evalCompiledWithExpl(&c.root, lookup)
+	budget := maxExplBytes
+	st, expl := evalCompiledWithExpl(&c.root, lookup, &budget)
+	if len(expl) > maxExplBytes {
+		expl = truncateUTF8(expl, maxExplBytes-3) + "..."
+	}
 	return EvalResult{
 		State:        st,
 		Explanation:  expl,
@@ -370,41 +378,79 @@ func (c *CompiledRule) Evaluate(lookup StateLookup) EvalResult {
 	}
 }
 
-func evalCompiledWithExpl(n *compiledNode, lookup StateLookup) (domain.ServiceState, string) {
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func consumeExplBudget(budget *int, s string) (string, bool) {
+	if *budget <= 0 {
+		return "...", true
+	}
+	if len(s) > *budget {
+		keep := *budget
+		*budget = 0
+		if keep <= 3 {
+			return "...", true
+		}
+		return truncateUTF8(s, keep-3) + "...", true
+	}
+	*budget -= len(s)
+	return s, false
+}
+
+func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (domain.ServiceState, string) {
+	if *budget <= 0 {
+		return evalCompiledState(n, lookup), "..."
+	}
 	switch n.kind {
 	case cKindRef:
 		if len(n.refs) == 0 {
-			return domain.ServiceUnknown, fmt.Sprintf("no match for %s", n.label)
+			s, _ := consumeExplBudget(budget, fmt.Sprintf("no match for %s", n.label))
+			return domain.ServiceUnknown, s
 		}
 		if len(n.refs) == 1 {
 			id := n.refs[0]
 			st := lookupNodeState(id, lookup)
-			return st, id.String() + "=" + st.String()
+			s, _ := consumeExplBudget(budget, id.String()+"="+st.String())
+			return st, s
 		}
 		worst := domain.ServiceOK
-		capParts := len(n.refs)
-		if capParts > maxExplParts {
-			capParts = maxExplParts
-		}
+		capParts := min(len(n.refs), maxExplParts)
 		parts := make([]string, 0, capParts+1)
+		truncated := false
 		for i, id := range n.refs {
 			st := lookupNodeState(id, lookup)
 			if st.Severity() > worst.Severity() {
 				worst = st
 			}
-			if i < maxExplParts {
-				parts = append(parts, id.String()+"="+st.String())
+			if i < maxExplParts && !truncated {
+				part, trunc := consumeExplBudget(budget, id.String()+"="+st.String())
+				parts = append(parts, part)
+				if trunc {
+					truncated = true
+				}
 			}
 		}
-		if len(n.refs) > maxExplParts {
+		if len(n.refs) > maxExplParts && !truncated {
 			parts = append(parts, fmt.Sprintf("+%d more", len(n.refs)-maxExplParts))
 		}
 		return worst, fmt.Sprintf("%s -> %s (%s)", n.label, worst.String(), strings.Join(parts, ", "))
 	case cKindNot:
 		if len(n.children) == 0 {
-			return domain.ServiceUnknown, "NOT()=UNKNOWN"
+			s, _ := consumeExplBudget(budget, "NOT()=UNKNOWN")
+			return domain.ServiceUnknown, s
 		}
-		st, expl := evalCompiledWithExpl(&n.children[0], lookup)
+		st, expl := evalCompiledWithExpl(&n.children[0], lookup, budget)
 		var inv domain.ServiceState
 		switch st {
 		case domain.ServiceOK:
@@ -418,48 +464,77 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup) (domain.ServiceSt
 	case cKindAnd:
 		worst := domain.ServiceOK
 		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
+		truncated := false
 		for i := range n.children {
-			st, expl := evalCompiledWithExpl(&n.children[i], lookup)
+			var st domain.ServiceState
+			if i < maxExplParts && !truncated {
+				var expl string
+				st, expl = evalCompiledWithExpl(&n.children[i], lookup, budget)
+				parts = append(parts, expl)
+				if *budget <= 0 {
+					truncated = true
+				}
+			} else {
+				st = evalCompiledState(&n.children[i], lookup)
+			}
 			if st.Severity() > worst.Severity() {
 				worst = st
 			}
-			if i < maxExplParts {
-				parts = append(parts, expl)
-			}
 		}
-		if len(n.children) > maxExplParts {
+		if len(n.children) > maxExplParts && !truncated {
 			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
 		}
 		return worst, fmt.Sprintf("AND(%s)=%s", strings.Join(parts, " & "), worst.String())
 	case cKindOr:
 		if len(n.children) == 0 {
-			return domain.ServiceUnknown, "OR()=UNKNOWN"
+			s, _ := consumeExplBudget(budget, "OR()=UNKNOWN")
+			return domain.ServiceUnknown, s
 		}
 		best := domain.ServiceCritical
 		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
+		truncated := false
 		for i := range n.children {
-			st, expl := evalCompiledWithExpl(&n.children[i], lookup)
+			var st domain.ServiceState
+			if i < maxExplParts && !truncated {
+				var expl string
+				st, expl = evalCompiledWithExpl(&n.children[i], lookup, budget)
+				parts = append(parts, expl)
+				if *budget <= 0 {
+					truncated = true
+				}
+			} else {
+				st = evalCompiledState(&n.children[i], lookup)
+			}
 			if i == 0 || st.Severity() < best.Severity() {
 				best = st
 			}
-			if i < maxExplParts {
-				parts = append(parts, expl)
-			}
 		}
-		if len(n.children) > maxExplParts {
+		if len(n.children) > maxExplParts && !truncated {
 			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
 		}
 		return best, fmt.Sprintf("OR(%s)=%s", strings.Join(parts, " | "), best.String())
 	case cKindThreshold:
 		if len(n.children) == 0 {
-			return domain.ServiceUnknown, fmt.Sprintf("0 of 0 OK (need %d): []=UNKNOWN", n.minOK)
+			s, _ := consumeExplBudget(budget, fmt.Sprintf("0 of 0 OK (need %d): []=UNKNOWN", n.minOK))
+			return domain.ServiceUnknown, s
 		}
 		okCount := 0
 		warnCount := 0
 		unknownCount := 0
 		parts := make([]string, 0, min(len(n.children), maxExplParts)+1)
+		truncated := false
 		for i := range n.children {
-			st, expl := evalCompiledWithExpl(&n.children[i], lookup)
+			var st domain.ServiceState
+			if i < maxExplParts && !truncated {
+				var expl string
+				st, expl = evalCompiledWithExpl(&n.children[i], lookup, budget)
+				parts = append(parts, expl)
+				if *budget <= 0 {
+					truncated = true
+				}
+			} else {
+				st = evalCompiledState(&n.children[i], lookup)
+			}
 			switch st {
 			case domain.ServiceOK:
 				okCount++
@@ -468,11 +543,8 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup) (domain.ServiceSt
 			case domain.ServiceUnknown, domain.ServicePending:
 				unknownCount++
 			}
-			if i < maxExplParts {
-				parts = append(parts, expl)
-			}
 		}
-		if len(n.children) > maxExplParts {
+		if len(n.children) > maxExplParts && !truncated {
 			parts = append(parts, fmt.Sprintf("+%d more", len(n.children)-maxExplParts))
 		}
 		var result domain.ServiceState
@@ -488,7 +560,8 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup) (domain.ServiceSt
 		}
 		return result, fmt.Sprintf("%d of %d OK (need %d): [%s]=%s", okCount, len(n.children), n.minOK, strings.Join(parts, ", "), result.String())
 	default:
-		return domain.ServiceUnknown, "unsupported bp_rule node"
+		s, _ := consumeExplBudget(budget, "unsupported bp_rule node")
+		return domain.ServiceUnknown, s
 	}
 }
 
@@ -566,23 +639,38 @@ func MatchGlob(pattern, value string) bool {
 	return pi == pn
 }
 
+type serviceKeyMinHeap []domain.ServiceKey
+
+func cmpServiceKey(a, b domain.ServiceKey) int {
+	if c := cmp.Compare(a.HostName, b.HostName); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Description, b.Description)
+}
+
+func (h serviceKeyMinHeap) Len() int           { return len(h) }
+func (h serviceKeyMinHeap) Less(i, j int) bool { return cmpServiceKey(h[i], h[j]) < 0 }
+func (h serviceKeyMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *serviceKeyMinHeap) Push(x any)        { *h = append(*h, x.(domain.ServiceKey)) }
+func (h *serviceKeyMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
 // TopologicalOrder detects cross-service BP cycles and returns a deterministic
 // evaluation order (leaves before dependents).
 func TopologicalOrder(rules map[domain.ServiceKey]Node) ([]domain.ServiceKey, error) {
 	if len(rules) == 0 {
 		return nil, nil
 	}
-	cmpKey := func(a, b domain.ServiceKey) int {
-		if c := cmp.Compare(a.HostName, b.HostName); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Description, b.Description)
-	}
 	keys := make([]domain.ServiceKey, 0, len(rules))
 	for k := range rules {
 		keys = append(keys, k)
 	}
-	slices.SortFunc(keys, cmpKey)
+	slices.SortFunc(keys, cmpServiceKey)
 
 	inDeg := make(map[domain.ServiceKey]int, len(keys))
 	dependents := make(map[domain.ServiceKey][]domain.ServiceKey, len(keys))
@@ -603,28 +691,23 @@ func TopologicalOrder(rules map[domain.ServiceKey]Node) ([]domain.ServiceKey, er
 		}
 	}
 
-	var ready []domain.ServiceKey
+	var ready serviceKeyMinHeap
 	for _, k := range keys {
 		if inDeg[k] == 0 {
 			ready = append(ready, k)
 		}
 	}
+	heap.Init(&ready)
 
 	order := make([]domain.ServiceKey, 0, len(keys))
 	for len(ready) > 0 {
-		cur := ready[0]
-		ready = ready[1:]
+		cur := heap.Pop(&ready).(domain.ServiceKey)
 		order = append(order, cur)
-		deps := dependents[cur]
-		slices.SortFunc(deps, cmpKey)
-		for _, nxt := range deps {
+		for _, nxt := range dependents[cur] {
 			inDeg[nxt]--
 			if inDeg[nxt] == 0 {
-				ready = append(ready, nxt)
+				heap.Push(&ready, nxt)
 			}
-		}
-		if len(ready) > 1 {
-			slices.SortFunc(ready, cmpKey)
 		}
 	}
 

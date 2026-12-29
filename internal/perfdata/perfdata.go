@@ -105,7 +105,7 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 		return nil, nil
 	}
 
-	estMetrics := strings.Count(raw, "=")
+	estMetrics := min(strings.Count(raw, "="), 64)
 	if estMetrics <= 0 {
 		estMetrics = 1
 	}

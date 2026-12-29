@@ -4,11 +4,74 @@ package scheduler
 
 import (
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
+
+// brokStream is the bounded buffer of events Brokers read. It has its own lock, never taken
+// together with another one, so serving Brokers does not slow checks down.
+//
+// Sequence numbers only ever grow, even across restarts: a Broker remembers the last one it
+// processed and ignores what comes before.
+type brokStream struct {
+	brokMu      sync.Mutex
+	brokSeq     uint64
+	brokRing    []domain.Brok
+	brokHead    int
+	brokCount   int
+	brokBaseSeq uint64 // number of the last event dropped from the buffer
+	brokCap     int
+}
+
+// newBrokStream numbers events from the current time in microseconds. A process would have to
+// emit more than a million events per second for its successor to start below it.
+func newBrokStream(capacity int, now time.Time) brokStream {
+	first := uint64(max(now.UnixMicro(), 0))
+	return brokStream{brokCap: capacity, brokRing: make([]domain.Brok, capacity), brokSeq: first, brokBaseSeq: first}
+}
+
+func (b *brokStream) lastBrokSeq() uint64 {
+	b.brokMu.Lock()
+	defer b.brokMu.Unlock()
+	return b.brokSeq
+}
+
+func (b *brokStream) bufferEmpty() bool {
+	b.brokMu.Lock()
+	defer b.brokMu.Unlock()
+	return b.brokCount == 0
+}
+
+// clearBrokRing drops the buffered events and keeps the numbering.
+func (b *brokStream) clearBrokRing() {
+	b.brokMu.Lock()
+	b.brokRing = nil
+	b.brokHead = 0
+	b.brokCount = 0
+	b.brokBaseSeq = b.brokSeq
+	b.brokMu.Unlock()
+}
+
+// appendBrokLocked numbers and stores an event. The caller holds brokMu.
+func (b *brokStream) appendBrokLocked(brok domain.Brok) {
+	b.brokSeq++
+	brok.Seq = b.brokSeq
+	if b.brokRing == nil {
+		b.brokRing = make([]domain.Brok, b.brokCap)
+	}
+	ringCap := len(b.brokRing)
+	if b.brokCount < ringCap {
+		b.brokRing[(b.brokHead+b.brokCount)%ringCap] = brok
+		b.brokCount++
+		return
+	}
+	b.brokRing[b.brokHead] = brok
+	b.brokHead = (b.brokHead + 1) % ringCap
+	b.brokBaseSeq = b.brokRing[b.brokHead].Seq - 1
+}
 
 type pendingBrok struct {
 	typ     domain.BrokType
@@ -25,6 +88,7 @@ type brokCommit struct {
 	items []pendingBrok
 	prev  *brokSlot
 	slot  *brokSlot
+	gen   uint64
 }
 
 // beginBrokCommitLocked reserves a causal commit slot while holding d.mu.
@@ -36,7 +100,7 @@ func (d *Daemon) beginBrokCommitLocked(items []pendingBrok) brokCommit {
 	slot := &brokSlot{done: make(chan struct{})}
 	prev := d.lastBrokDone
 	d.lastBrokDone = slot
-	return brokCommit{items: items, prev: prev, slot: slot}
+	return brokCommit{items: items, prev: prev, slot: slot, gen: d.activeGen.Load()}
 }
 
 // finishBrokCommit marshals JSON completely outside all locks, waits for prior
@@ -66,33 +130,19 @@ func (d *Daemon) finishBrokCommit(c brokCommit) {
 		<-c.prev.done
 		endSeq = c.prev.endSeq
 	}
-	if len(marshaled) > 0 && (d.activeAtomic.Load() || d.draining.Load()) {
+	if len(marshaled) > 0 && d.activeGen.Load() == c.gen && (d.activeAtomic.Load() || d.draining.Load()) {
 		d.brokMu.Lock()
 		for i := range marshaled {
-			d.brokSeq++
-			marshaled[i].Seq = d.brokSeq
-			d.appendBrokRingLocked(marshaled[i])
+			d.appendBrokLocked(marshaled[i])
 		}
 		endSeq = d.brokSeq
 		d.brokMu.Unlock()
 		d.statBroksEmitted.Add(int64(len(marshaled)))
 	} else if c.prev == nil {
-		d.brokMu.Lock()
-		endSeq = d.brokSeq
-		d.brokMu.Unlock()
+		endSeq = d.lastBrokSeq()
 	}
 	c.slot.endSeq = endSeq
 	close(c.slot.done)
-}
-
-func (d *Daemon) clearBrokRingLocked() {
-	d.brokMu.Lock()
-	d.brokRing = nil
-	d.brokHead = 0
-	d.brokCount = 0
-	d.brokBaseSeq = 0
-	d.brokSeq = 0
-	d.brokMu.Unlock()
 }
 
 // emitDirectBrok marshals outside all locks and commits directly to brokRing (used by benchmarks).
@@ -103,35 +153,16 @@ func (d *Daemon) emitDirectBrok(typ domain.BrokType, ts time.Time, payload any) 
 		return 0
 	}
 	d.brokMu.Lock()
-	d.brokSeq++
-	seq := d.brokSeq
-	d.appendBrokRingLocked(domain.Brok{
-		Seq:       seq,
+	d.appendBrokLocked(domain.Brok{
 		Type:      typ,
 		Timestamp: ts,
 		Source:    d.opts.Name,
 		Payload:   raw,
 	})
+	seq := d.brokSeq
 	d.brokMu.Unlock()
 	d.statBroksEmitted.Add(1)
 	return seq
-}
-
-func (d *Daemon) appendBrokRingLocked(b domain.Brok) {
-	ringCap := len(d.brokRing)
-	if ringCap == 0 {
-		ringCap = defaultMaxBroks
-		d.brokRing = make([]domain.Brok, ringCap)
-	}
-	if d.brokCount < ringCap {
-		idx := (d.brokHead + d.brokCount) % ringCap
-		d.brokRing[idx] = b
-		d.brokCount++
-	} else {
-		d.brokRing[d.brokHead] = b
-		d.brokHead = (d.brokHead + 1) % ringCap
-		d.brokBaseSeq = d.brokRing[d.brokHead].Seq - 1
-	}
 }
 
 func appendPerfdataPending(pending *[]pendingBrok, hostName, svcDesc string, metrics []domain.PerfMetric, ts time.Time) {
@@ -190,20 +221,7 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	draining := d.draining.Load()
 
 	if !d.activeAtomic.Load() && !draining {
-		d.brokMu.Lock()
-		seq := d.brokSeq
-		d.brokMu.Unlock()
-		if after > 0 && seq == 0 {
-			return rpc.BrokBatchResponse{
-				Reset:          true,
-				LastSeq:        0,
-				Draining:       false,
-				LeaderEpoch:    leaderEpoch,
-				SchedulerEpoch: schedEpoch,
-			}
-		}
 		return rpc.BrokBatchResponse{
-			LastSeq:        0,
 			Draining:       false,
 			LeaderEpoch:    leaderEpoch,
 			SchedulerEpoch: schedEpoch,
@@ -223,18 +241,8 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	}
 
 	d.brokMu.Lock()
-	if d.brokSeq == 0 {
-		d.brokMu.Unlock()
-		return rpc.BrokBatchResponse{
-			Reset:          true,
-			LastSeq:        0,
-			Draining:       draining,
-			LeaderEpoch:    leaderEpoch,
-			SchedulerEpoch: schedEpoch,
-		}
-	}
 	if after < d.brokBaseSeq || after > d.brokSeq {
-		// Slow broker fell behind bounded ring buffer, or scheduler restarted with lower brokSeq.
+		// The Broker fell behind the bounded buffer, or last read another process.
 		d.brokMu.Unlock()
 		return d.buildInitialSyncBatch()
 	}
@@ -302,9 +310,7 @@ func (d *Daemon) buildInitialSyncBatch() rpc.BrokBatchResponse {
 	prev := d.lastBrokDone
 	var baseSeq uint64
 	if prev == nil {
-		d.brokMu.Lock()
-		baseSeq = d.brokSeq
-		d.brokMu.Unlock()
+		baseSeq = d.lastBrokSeq()
 	}
 	d.mu.Unlock()
 
@@ -333,9 +339,9 @@ func (d *Daemon) buildInitialSyncBatch() rpc.BrokBatchResponse {
 			SchedulerEpoch: d.schedulerEpoch.Load(),
 		}
 	}
-	if seq == 0 && len(payload.Hosts) == 0 && len(payload.Services) == 0 {
+	if len(payload.Hosts) == 0 && len(payload.Services) == 0 && d.bufferEmpty() {
+		// Nothing was assigned yet: an empty snapshot would only erase what the Broker knows.
 		return rpc.BrokBatchResponse{
-			LastSeq:        0,
 			Draining:       draining,
 			LeaderEpoch:    d.leaderEpoch.Load(),
 			SchedulerEpoch: d.schedulerEpoch.Load(),

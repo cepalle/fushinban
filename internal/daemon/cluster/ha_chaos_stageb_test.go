@@ -1097,7 +1097,6 @@ func TestHAChaos_StageB_TwoSchedulerRebalancePreservesState(t *testing.T) {
 
 func TestHAChaos_StageB_MultiSchedulerOutboxNoCollisionAndRetryOnRestart(t *testing.T) {
 	st := memory.New()
-	adapter := storeOutboxAdapter{store: st}
 	ctx := context.Background()
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -1144,11 +1143,11 @@ func TestHAChaos_StageB_MultiSchedulerOutboxNoCollisionAndRetryOnRestart(t *test
 		}
 	}
 
-	s1, err := scheduler.New(scheduler.Options{Name: "sched-1", Outbox: adapter, Logger: discard})
+	s1, err := scheduler.New(scheduler.Options{Name: "sched-1", Outbox: st, Logger: discard})
 	if err != nil {
 		t.Fatalf("sched-1 New: %v", err)
 	}
-	s2, err := scheduler.New(scheduler.Options{Name: "sched-2", Outbox: adapter, Logger: discard})
+	s2, err := scheduler.New(scheduler.Options{Name: "sched-2", Outbox: st, Logger: discard})
 	if err != nil {
 		t.Fatalf("sched-2 New: %v", err)
 	}
@@ -1181,10 +1180,10 @@ func TestHAChaos_StageB_MultiSchedulerOutboxNoCollisionAndRetryOnRestart(t *test
 		t.Fatalf("expected distinct non-'act-' UUID outbox IDs, got s1=%q s2=%q", acts1[0].ID, acts2[0].ID)
 	}
 
-	// Fail action on s1 so it enters retry backoff in memory.Store, then simulate restart.
+	// The alert of s1 provably did not leave, so it is retried even if s1 restarts.
 	s1.SubmitActionResults([]domain.NotificationResult{{
 		RequestID: acts1[0].ID, Kind: acts1[0].Kind, HostName: acts1[0].HostName,
-		Success: false, Error: "smtp timeout",
+		Success: false, NotSent: true, Error: "smtp refused",
 	}})
 	// Deliver s2's action cleanly.
 	s2.SubmitActionResults([]domain.NotificationResult{{
@@ -1192,24 +1191,12 @@ func TestHAChaos_StageB_MultiSchedulerOutboxNoCollisionAndRetryOnRestart(t *test
 		Success: true, Output: "sent",
 	}})
 
-	// Confirm the failed entry is pending in store and survives restart of sched-1.
 	pending, err := st.LoadPendingOutboxForHosts(ctx, []string{"ob-host-1"}, 10)
 	if err != nil || len(pending) != 1 {
-		// Retry entry may have NextAttemptAt slightly in the future; make it due via MarkOutboxRetry.
-		if err := st.MarkOutboxRetry(ctx, acts1[0].ID, "smtp timeout", time.Now().UTC().Add(-time.Second), false); err != nil {
-			t.Fatalf("MarkOutboxRetry: %v (initial load err=%v len=%d)", err, err, len(pending))
-		}
-		pending, err = st.LoadPendingOutboxForHosts(ctx, []string{"ob-host-1"}, 10)
-		if err != nil || len(pending) != 1 {
-			t.Fatalf("expected 1 pending outbox retry for ob-host-1, got len=%d err=%v", len(pending), err)
-		}
-	}
-	// Release claim so restarted sched-1 can claim it immediately.
-	if err := st.MarkOutboxRetry(ctx, pending[0].ID, "smtp timeout", time.Now().UTC().Add(-time.Second), false); err != nil {
-		t.Fatalf("release claim: %v", err)
+		t.Fatalf("expected 1 pending outbox retry for ob-host-1, got len=%d err=%v", len(pending), err)
 	}
 
-	s1Restarted, err := scheduler.New(scheduler.Options{Name: "sched-1", Outbox: adapter, Logger: discard})
+	s1Restarted, err := scheduler.New(scheduler.Options{Name: "sched-1", Outbox: st, Logger: discard})
 	if err != nil {
 		t.Fatalf("s1Restarted New: %v", err)
 	}
@@ -1217,7 +1204,10 @@ func TestHAChaos_StageB_MultiSchedulerOutboxNoCollisionAndRetryOnRestart(t *test
 		t.Fatalf("s1Restarted ApplyConfig: %v", err)
 	}
 
-	reclaimed := s1Restarted.LeaseActions("react-1", 10)
+	var reclaimed []domain.NotificationRequest
+	for deadline := time.Now().Add(10 * time.Second); len(reclaimed) == 0 && time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		reclaimed = s1Restarted.LeaseActions("react-1", 10) // empty until the retry delay is over
+	}
 	if len(reclaimed) != 1 || reclaimed[0].ID != pending[0].ID {
 		t.Fatalf("expected restarted sched-1 to recover pending retry %q with zero orphan, got %+v", pending[0].ID, reclaimed)
 	}

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/daemon/cluster"
+	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -20,6 +21,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	fs := newFlagSet("all-in-one", stderr)
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
 	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "config directory")
+	stateDir := fs.String("state-dir", envStr("SHINKEN_STATE_DIR", ""), "directory recording the alerts sent while the database is unreachable (default <config-dir>/.shinken)")
 	dbCfg := addDBFlags(fs, true)
 	apiCfg := addAPIFlags(fs)
 	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
@@ -43,6 +45,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	}
 	rpcSec.DevMode = apiCfg.DevMode
 	rpcSec.AllowInsecureRPC = apiCfg.AllowInsecureRPC
+	apiCfg.MetricsToken = rpcSec.MetricsToken
 
 	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
 	if err != nil {
@@ -66,10 +69,13 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
-	if _, notifierConfigured, err := notifierCfg.buildPolicy(); err != nil {
+	notifierPolicy, notifierConfigured, err := notifierCfg.buildPolicy()
+	if err != nil {
 		return err
-	} else if notifierConfigured {
-		logger.Warn("all-in-one mode does not yet apply --notifier-allowed-cidrs / --allow-private-notifiers via cluster.AllInOneOptions; use standalone reactionner for custom notifier netguard policy")
+	}
+	var notifierNetPolicy *netguard.Policy
+	if notifierConfigured {
+		notifierNetPolicy = &notifierPolicy
 	}
 	warnIfUnconfinedExternalPlugins(*allowExt, *pluginDir, logger, "all-in-one")
 
@@ -85,6 +91,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	nscaEnc := resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password)
 	aio, err := cluster.NewAllInOne(cluster.AllInOneOptions{
 		ConfigDir:            *cfgDir,
+		StateDir:             *stateDir,
 		Token:                rpcSec.Token,
 		TLS:                  *rpcSec.TLS,
 		AuthOptions:          authOpts,
@@ -104,8 +111,8 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		AllowExternalPlugins: *allowExt,
 		AllowedPluginDir:     *pluginDir,
 		AllowLoopbackProbes:  *allowLoopbackProbes || apiCfg.DevMode,
+		NotifierNetPolicy:    notifierNetPolicy,
 		SuppressImpactAlerts: true,
-		Outbox:               wrapOutbox(st),
 		Store:                st,
 		Logger:               logger,
 	})
@@ -173,7 +180,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		})
 	}
 
-	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS, true)
+	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS)
 	cleanupOnErr = false
 
 	return runOrderedLifecycle(

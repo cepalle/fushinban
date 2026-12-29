@@ -2,7 +2,17 @@
 .github
 web/node_modules
 web/dist
+web/e2e/
+web/test-results/
+web/playwright-report/
+web/src/__tests__/
+site/
+.agents/
+deploy/
+api/
+**/.shinken/
 *.exe
+*.test.exe
 *.test
 *.out
 .env

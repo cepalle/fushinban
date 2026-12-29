@@ -267,7 +267,7 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 	}
 	isReconnect := *everListened
 	*everListened = true
-	*backoff = initialListenBackoff
+	listenStart := time.Now()
 
 	// Decouple handler execution onto a bounded channel so slow local consumers
 	// never stall WaitForNotification and back up PostgreSQL's NOTIFY queue.
@@ -310,11 +310,15 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 			if ctx.Err() != nil {
 				return nil
 			}
+			if time.Since(listenStart) >= maxListenBackoff {
+				*backoff = initialListenBackoff
+			}
 			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = rawConn.Close(closeCtx)
 			cancel()
 			return err
 		}
+		*backoff = initialListenBackoff
 		if dispatchCh != nil && n != nil {
 			select {
 			case dispatchCh <- []byte(n.Payload):

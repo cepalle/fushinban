@@ -433,14 +433,14 @@ func runPacks(args []string, stdout, stderr io.Writer) error {
 		targetPath := filepath.Join(destPacksDir, filename)
 		prevBytes, prevErr := os.ReadFile(targetPath)
 		existed := prevErr == nil
-		if err := os.WriteFile(targetPath, []byte(content), 0o600); err != nil {
+		if err := writeFileAtomic(targetPath, []byte(content), 0o600); err != nil {
 			return fmt.Errorf("write pack file %s: %w", targetPath, err)
 		}
 
 		_, res, err := config.LoadDirectory(*cfgDir)
 		if err != nil {
 			if existed {
-				if rbErr := os.WriteFile(targetPath, prevBytes, 0o600); rbErr != nil { // #nosec G703 -- targetPath is CLI --config-dir/packs/<validated pack filename> rolled back on validation failure
+				if rbErr := writeFileAtomic(targetPath, prevBytes, 0o600); rbErr != nil {
 					return fmt.Errorf("installed pack failed validation (%w) and rollback failed: %w", err, rbErr)
 				}
 			} else if rbErr := os.Remove(targetPath); rbErr != nil && !errors.Is(rbErr, os.ErrNotExist) {
@@ -456,6 +456,41 @@ func runPacks(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintln(stderr, err)
 		return err
 	}
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".shinken-pack-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func runMigrate(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {

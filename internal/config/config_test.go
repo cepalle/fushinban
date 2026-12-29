@@ -291,6 +291,16 @@ define service {
 	notification_period         24x7
 }
 
+define hostgroup {
+	hostgroup_name web
+	alias          Web Servers
+}
+
+define hostgroup {
+	hostgroup_name linux
+	alias          Linux Servers
+}
+
 define discoveryrule {
 	discoveryrule_name  web_linux
 	matches_ports       22, 80, 443

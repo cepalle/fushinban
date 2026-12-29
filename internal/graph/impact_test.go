@@ -264,3 +264,24 @@ func TestAnalyze_ChangedServicesSortedDeterministically(t *testing.T) {
 		}
 	}
 }
+
+func TestAnalyzeAt_PeriodsWithZeroNow(t *testing.T) {
+	periods := timeperiod.NewEvaluator([]domain.TimePeriod{
+		{Name: "never"},
+	})
+	g := New(
+		[]domain.Host{{Name: "master"}, {Name: "dep"}},
+		nil,
+		[]domain.HostDependency{{HostName: "master", DependentHostName: "dep", DependencyPeriod: "never"}},
+		nil,
+		nil,
+	)
+	hosts := map[string]*domain.HostStatus{
+		"master": {Name: "master", State: domain.HostDown},
+		"dep":    {Name: "dep", State: domain.HostDown},
+	}
+	AnalyzeAt(g, hosts, nil, periods, time.Time{})
+	if !hosts["dep"].IsProblem || hosts["dep"].IsImpact {
+		t.Fatalf("expected inactive period to be honored when periods!=nil && now.IsZero(), got %+v", hosts["dep"])
+	}
+}

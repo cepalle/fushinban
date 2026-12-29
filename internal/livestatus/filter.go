@@ -347,42 +347,20 @@ func compareUint64Float64(u uint64, f float64) int {
 	return 0
 }
 
-func compareTimeInt64(t time.Time, ns int64) int {
-	const secNs = int64(time.Second)
-	sec := ns / secNs
-	rem := ns % secNs
-	if rem < 0 {
-		sec--
-		rem += secNs
-	}
-	if c := cmp.Compare(t.Unix(), sec); c != 0 {
-		return c
-	}
-	return cmp.Compare(int64(t.Nanosecond()), rem)
+func compareTimeInt64(t time.Time, unixSec int64) int {
+	return cmp.Compare(t.Unix(), unixSec)
 }
 
-func compareTimeUint64(t time.Time, ns uint64) int {
+func compareTimeUint64(t time.Time, unixSec uint64) int {
 	tSec := t.Unix()
 	if tSec < 0 {
 		return -1
 	}
-	const secNs = uint64(time.Second)
-	sec := ns / secNs
-	rem := ns % secNs
-	if c := cmp.Compare(uint64(tSec), sec); c != 0 {
-		return c
-	}
-	return cmp.Compare(uint64(t.Nanosecond()), rem)
+	return cmp.Compare(uint64(tSec), unixSec)
 }
 
-func compareTimeFloat64(t time.Time, ns float64) int {
-	if math.IsNaN(ns) {
-		return 0
-	}
-	tSec := t.Unix()
-	tNs := t.Nanosecond()
-	secFloat := float64(tSec)*1e9 + float64(tNs)
-	return cmp.Compare(secFloat, ns)
+func compareTimeFloat64(t time.Time, unixSec float64) int {
+	return compareInt64Float64(t.Unix(), unixSec)
 }
 
 func toFloat64Fast(v any) (float64, bool) {

@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package rpc
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+)
+
+func TestMetricsHandler(t *testing.T) {
+	info := func() domain.DaemonInfo {
+		return domain.DaemonInfo{Name: "s1", Role: domain.RoleScheduler, Realm: "All", Active: true,
+			Stats: domain.DaemonStats{ActionsQueued: 5, AlertsHeld: 4, AlertsUnconfirmed: 2, ActionsSent: 12345678}}
+	}
+	get := func(h http.Handler, header, value string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		req.RemoteAddr = "203.0.113.9:1234"
+		if header != "" {
+			req.Header.Set(header, value)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	h := MetricsHandler("rpc-secret", AuthOptions{MetricsToken: "scrape"}, info)
+
+	for _, tc := range []struct{ header, value string }{{"Authorization", "Bearer scrape"}, {"X-Metrics-Token", "scrape"}, {TokenHeader, "rpc-secret"}} {
+		rec := get(h, tc.header, tc.value)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: got %d", tc.header, rec.Code)
+		}
+		for _, want := range []string{
+			`shinken_daemon_info{name="s1",role="scheduler",realm="All",version=""} 1`,
+			`shinken_active{role="scheduler"} 1`,
+			`shinken_alerts_waiting{role="scheduler"} 5`,
+			`shinken_alerts_held{role="scheduler"} 4`,
+			`shinken_alerts_unconfirmed_total{role="scheduler"} 2`,
+			`shinken_alerts_sent_total{role="scheduler"} 12345678`,
+		} {
+			if !strings.Contains(rec.Body.String(), want+"\n") {
+				t.Errorf("missing %q in:\n%s", want, rec.Body.String())
+			}
+		}
+		if strings.Contains(rec.Body.String(), "shinken_ingest_lag_seconds") {
+			t.Error("a scheduler has no ingestion lag")
+		}
+	}
+	for _, tc := range []struct{ header, value string }{{"", ""}, {"Authorization", "Bearer wrong"}, {"X-Metrics-Token", "rpc"}} {
+		if rec := get(h, tc.header, tc.value); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %q: got %d, want 401", tc.header, tc.value, rec.Code)
+		}
+	}
+	// Without a metrics token, an empty one must not open the door.
+	if rec := get(MetricsHandler("rpc-secret", AuthOptions{}, info), "X-Metrics-Token", ""); rec.Code != http.StatusUnauthorized {
+		t.Errorf("no metrics token configured: got %d, want 401", rec.Code)
+	}
+}

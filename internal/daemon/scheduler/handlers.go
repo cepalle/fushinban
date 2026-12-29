@@ -22,6 +22,7 @@ func (d *Daemon) Handler() http.Handler {
 	cmdRoles := []string{string(domain.RoleBroker), string(domain.RoleReceiver), string(domain.RoleArbiter)}
 
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
+	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
 	mux.Handle("POST /rpc/checks/lease", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, pollerOnly...)(http.HandlerFunc(d.handleLeaseChecks)))
 	mux.Handle("POST /rpc/checks/results", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, pollerOnly...)(http.HandlerFunc(d.handleSubmitResults)))
@@ -88,13 +89,14 @@ func (d *Daemon) handlePing(w http.ResponseWriter, r *http.Request) {
 	}
 	info := d.Info()
 	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
+		NeedsConfig:    d.needsConfig.Load(),
 		Info:           info,
 		ConfigHash:     info.ConfigHash,
 		Stats:          info.Stats,
 		BootID:         d.bootID,
 		Draining:       d.draining.Load(),
-		LeaderEpoch:    d.leaderEpoch.Load(),
-		SchedulerEpoch: d.schedulerEpoch.Load(),
+		LeaderEpoch:    max(d.leaderEpoch.Load(), d.recordedLeaderEpoch.Load()),
+		SchedulerEpoch: max(d.schedulerEpoch.Load(), d.recordedSchedulerEpoch.Load()),
 	})
 }
 
@@ -170,7 +172,7 @@ func (d *Daemon) handleLeaseActions(w http.ResponseWriter, r *http.Request) {
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
 		return
 	}
-	actions := d.LeaseActionsForRealm(req.ReactionnerName, req.Realm, req.Max)
+	actions := d.leaseActions(r.Context(), req)
 	rpc.WriteJSON(w, http.StatusOK, rpc.LeaseActionsResponse{
 		Actions:        actions,
 		LeaderEpoch:    d.leaderEpoch.Load(),
@@ -178,16 +180,12 @@ func (d *Daemon) handleLeaseActions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleSubmitActionResults accepts reports whatever the state or the epoch of this Scheduler:
+// they are matched to the alerts it handed over, and nobody else could make use of them.
 func (d *Daemon) handleSubmitActionResults(w http.ResponseWriter, r *http.Request) {
-	if d.rejectIfInactive(w) {
-		return
-	}
 	var req rpc.SubmitActionResultsRequest
 	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.SmallMaxRPCBodyBytes); err != nil {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
 		return
 	}
 	d.SubmitActionResults(req.Results)
@@ -202,15 +200,21 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 	}
 	var after uint64
 	if rawAfter := strings.TrimSpace(r.URL.Query().Get("after")); rawAfter != "" {
-		if v, err := strconv.ParseUint(rawAfter, 10, 64); err == nil {
-			after = v
+		v, err := strconv.ParseUint(rawAfter, 10, 64)
+		if err != nil {
+			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid after query parameter"})
+			return
 		}
+		after = v
 	}
 	var limit int
 	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
-		if v, err := strconv.Atoi(rawLimit); err == nil {
-			limit = v
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v < 0 {
+			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid limit query parameter"})
+			return
 		}
+		limit = v
 	}
 	rpc.WriteJSON(w, http.StatusOK, d.FetchBroks(after, limit))
 }
@@ -251,6 +255,10 @@ func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
+		return
+	}
+	if req.ExitCode < 0 || req.ExitCode > 3 {
+		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "exit_code must be between 0 and 3"})
 		return
 	}
 	objType := domain.ObjectHost

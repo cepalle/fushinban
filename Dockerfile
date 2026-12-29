@@ -12,7 +12,8 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o /out/shinken ./cmd/shinken
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata && adduser -D -H -u 1000 -s /sbin/nologin shinken
+RUN apk add --no-cache ca-certificates tzdata && adduser -D -H -u 1000 -s /sbin/nologin shinken && \
+    install -d -o shinken -g shinken /app/state
 WORKDIR /app
 COPY --from=builder /out/shinken /app/shinken
 COPY --chown=shinken:shinken configs /app/configs

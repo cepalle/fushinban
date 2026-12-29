@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -128,18 +129,18 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 		return err
 	}
 
+	if strings.TrimSpace(dbCfg.DatabaseURL) == "" {
+		return errors.New("scheduler needs --database-url: schedulers record there who sends each alert, so that none is sent twice")
+	}
+
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	var outbox scheduler.NotificationOutbox
-	if strings.TrimSpace(dbCfg.DatabaseURL) != "" {
-		pgStore, err := openPostgresWithRetry(ctx, dbCfg.DatabaseURL, dbCfg.AutoMigrate, logger)
-		if err != nil {
-			return err
-		}
-		defer pgStore.Close()
-		outbox = wrapOutbox(pgStore)
+	pgStore, err := openPostgresWithRetry(ctx, dbCfg.DatabaseURL, dbCfg.AutoMigrate, logger)
+	if err != nil {
+		return err
 	}
+	defer pgStore.Close()
 
 	sched, err := scheduler.New(scheduler.Options{
 		Name:                 *name,
@@ -151,7 +152,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 		AuthOptions:          authOpts,
 		Version:              version,
 		HeartbeatLeaseTTL:    *heartbeatLeaseTTL,
-		Outbox:               outbox,
+		Outbox:               pgStore,
 		SuppressImpactAlerts: true,
 		Logger:               logger,
 	})
@@ -381,6 +382,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 	rpcSec.DevMode = apiCfg.DevMode
 	rpcSec.AllowInsecureRPC = apiCfg.AllowInsecureRPC
+	apiCfg.MetricsToken = rpcSec.MetricsToken
 
 	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
 	if err != nil {
@@ -481,8 +483,8 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		auxListeners = append(auxListeners, *lsAux)
 	}
 
-	rpcSrv := newHTTPServer(*listen, brk.Handler(), serverTLS, false)
-	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS, true)
+	rpcSrv := newHTTPServer(*listen, brk.Handler(), serverTLS)
+	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS)
 	cleanupOnErr = false
 
 	return runOrderedLifecycle(

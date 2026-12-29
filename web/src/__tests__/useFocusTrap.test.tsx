@@ -80,4 +80,43 @@ describe('useFocusTrap', () => {
       }
     }
   });
+
+  it('does not reset focus when onEscape callback identity changes while dialog stays open', () => {
+    const origOffsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetParent');
+    Object.defineProperty(HTMLElement.prototype, 'offsetParent', {
+      configurable: true,
+      get() {
+        return this.textContent === 'Hidden Offscreen' ? null : document.body;
+      },
+    });
+
+    try {
+      const firstEscape = vi.fn();
+      const secondEscape = vi.fn();
+      const { rerender } = render(<TrapHarness onEscape={firstEscape} />);
+
+      fireEvent.click(screen.getByRole('button', { name: 'Open Dialog' }));
+      const firstVisible = screen.getByRole('button', { name: 'First Visible' });
+      const lastVisible = screen.getByRole('button', { name: 'Last Visible' });
+      expect(firstVisible).toHaveFocus();
+
+      // Move focus to the last visible control, then pass a brand-new onEscape function identity.
+      lastVisible.focus();
+      expect(lastVisible).toHaveFocus();
+
+      rerender(<TrapHarness onEscape={secondEscape} />);
+      expect(lastVisible).toHaveFocus();
+
+      // Escape must invoke the latest callback reference.
+      fireEvent.keyDown(document, { key: 'Escape' });
+      expect(firstEscape).not.toHaveBeenCalled();
+      expect(secondEscape).toHaveBeenCalledTimes(1);
+    } finally {
+      if (origOffsetParent) {
+        Object.defineProperty(HTMLElement.prototype, 'offsetParent', origOffsetParent);
+      } else {
+        delete (HTMLElement.prototype as { offsetParent?: unknown }).offsetParent;
+      }
+    }
+  });
 });

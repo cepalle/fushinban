@@ -15,7 +15,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/daemon/scheduler"
 	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -27,7 +26,7 @@ var daemonDrainTimeout = 10 * time.Second
 
 // --- Hardened HTTP Server & Ordered Graceful Shutdown ---
 
-func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config, _ bool) *http.Server {
+func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
@@ -262,7 +261,7 @@ func serveDaemonWithContext(
 	if err != nil {
 		return err
 	}
-	srv := newHTTPServer(addr, handler, serverTLS, false)
+	srv := newHTTPServer(addr, handler, serverTLS)
 	return runOrderedLifecycle(
 		ctx,
 		[]managedHTTPServer{{
@@ -309,91 +308,4 @@ func openPostgresWithRetry(ctx context.Context, dbURL string, autoMigrate bool, 
 
 func listenTCP(ctx context.Context, addr string) (net.Listener, error) {
 	return (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
-}
-
-// outboxAdapter adapts store.NotificationOutboxStore to scheduler.NotificationOutbox.
-type outboxAdapter struct {
-	store store.NotificationOutboxStore
-}
-
-func wrapOutbox(st any) scheduler.NotificationOutbox {
-	if st == nil {
-		return nil
-	}
-	ob, ok := st.(store.NotificationOutboxStore)
-	if !ok {
-		return nil
-	}
-	return &outboxAdapter{store: ob}
-}
-
-func toStoreOutboxEntry(e scheduler.OutboxEntry) store.OutboxEntry {
-	return store.OutboxEntry{
-		ID:             e.ID,
-		IdempotencyKey: e.IdempotencyKey,
-		SchedulerName:  e.SchedulerName,
-		Request:        e.Request,
-		Attempts:       e.Attempts,
-		MaxAttempts:    e.MaxAttempts,
-		NextAttemptAt:  e.NextAttemptAt,
-		Status:         e.Status,
-		LastError:      e.LastError,
-		CreatedAt:      e.CreatedAt,
-		UpdatedAt:      e.UpdatedAt,
-	}
-}
-
-func toSchedulerOutboxEntry(e store.OutboxEntry) scheduler.OutboxEntry {
-	return scheduler.OutboxEntry{
-		ID:             e.ID,
-		IdempotencyKey: e.IdempotencyKey,
-		SchedulerName:  e.SchedulerName,
-		Request:        e.Request,
-		Attempts:       e.Attempts,
-		MaxAttempts:    e.MaxAttempts,
-		NextAttemptAt:  e.NextAttemptAt,
-		Status:         e.Status,
-		LastError:      e.LastError,
-		CreatedAt:      e.CreatedAt,
-		UpdatedAt:      e.UpdatedAt,
-	}
-}
-
-func toSchedulerOutboxEntries(entries []store.OutboxEntry) []scheduler.OutboxEntry {
-	if len(entries) == 0 {
-		return nil
-	}
-	out := make([]scheduler.OutboxEntry, len(entries))
-	for i, e := range entries {
-		out[i] = toSchedulerOutboxEntry(e)
-	}
-	return out
-}
-
-func (a *outboxAdapter) EnqueueOutbox(ctx context.Context, entry scheduler.OutboxEntry) error {
-	return a.store.EnqueueOutbox(ctx, toStoreOutboxEntry(entry))
-}
-
-func (a *outboxAdapter) MarkOutboxDelivered(ctx context.Context, id string) error {
-	return a.store.MarkOutboxDelivered(ctx, id)
-}
-
-func (a *outboxAdapter) MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error {
-	return a.store.MarkOutboxRetry(ctx, id, lastErr, nextAttempt, deadLetter)
-}
-
-func (a *outboxAdapter) LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]scheduler.OutboxEntry, error) {
-	entries, err := a.store.LoadPendingOutbox(ctx, schedulerName, limit)
-	if err != nil {
-		return nil, err
-	}
-	return toSchedulerOutboxEntries(entries), nil
-}
-
-func (a *outboxAdapter) LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]scheduler.OutboxEntry, error) {
-	entries, err := a.store.LoadPendingOutboxForHosts(ctx, hostNames, limit)
-	if err != nil {
-		return nil, err
-	}
-	return toSchedulerOutboxEntries(entries), nil
 }

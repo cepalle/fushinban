@@ -38,20 +38,43 @@ func (s *Server) handleTopology(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, topo)
 }
 
-func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
-	if s.stateStore == nil {
-		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
-		return
-	}
-	q := r.URL.Query()
-	rootParam := strings.TrimSpace(q.Get("root"))
+type impactNodeDTO struct {
+	ID                      string `json:"id"`
+	ObjectType              string `json:"object_type"`
+	HostName                string `json:"host_name"`
+	ServiceDesc             string `json:"service_desc,omitempty"`
+	Label                   string `json:"label"`
+	State                   string `json:"state"`
+	IsProblem               bool   `json:"is_problem"`
+	IsImpact                bool   `json:"is_impact"`
+	IsBPRule                bool   `json:"is_bp_rule"`
+	BusinessImpact          int    `json:"business_impact"`
+	EffectiveBusinessImpact int    `json:"effective_business_impact"`
+	Realm                   string `json:"realm"`
+}
 
-	radius := defaultImpactRadius
+type impactEdgeDTO struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Kind string `json:"kind"`
+}
+
+func impactEdgeNodeID(obj, host, svc string) string {
+	if obj == "service" {
+		return "service:" + host + "/" + svc
+	}
+	return "host:" + host
+}
+
+func parseImpactGraphParams(r *http.Request) (rootParam string, radius, maxNodes int, errMsg string) {
+	q := r.URL.Query()
+	rootParam = strings.TrimSpace(q.Get("root"))
+
+	radius = defaultImpactRadius
 	if rawR := strings.TrimSpace(q.Get("radius")); rawR != "" {
 		parsed, err := strconv.Atoi(rawR)
 		if err != nil || parsed < 0 {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "radius must be a non-negative integer")
-			return
+			return "", 0, 0, "radius must be a non-negative integer"
 		}
 		if parsed > maxImpactRadius {
 			parsed = maxImpactRadius
@@ -59,78 +82,27 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		radius = parsed
 	}
 
-	maxNodes := defaultImpactMaxNodes
+	maxNodes = defaultImpactMaxNodes
 	if rawMax := strings.TrimSpace(q.Get("max_nodes")); rawMax != "" {
 		parsed, err := strconv.Atoi(rawMax)
 		if err != nil || parsed <= 0 {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "max_nodes must be a positive integer")
-			return
+			return "", 0, 0, "max_nodes must be a positive integer"
 		}
 		if parsed > maxImpactMaxNodes {
 			parsed = maxImpactMaxNodes
 		}
 		maxNodes = parsed
 	}
+	return rootParam, radius, maxNodes, ""
+}
 
-	var edges []graph.Edge
-	if s.topology != nil {
-		if fetched, edgeErr := s.topology.GetEdges(r.Context()); edgeErr != nil {
-			s.logger.Warn("impact graph get edges failed; returning nodes without edges", "request_id", RequestIDFromContext(r.Context()), "err", edgeErr)
-		} else {
-			edges = fetched
-		}
-	}
-
-	var (
-		hosts           []domain.HostStatus
-		services        []domain.ServiceStatus
-		err             error
-		isSubgraphStore bool
-	)
-	if ks, ok := s.stateStore.(store.ImpactSubgraphStore); ok {
-		isSubgraphStore = true
-		hosts, services, err = ks.ListImpactSubgraph(r.Context(), rootParam, maxNodes)
-		if err != nil {
-			s.writeInternalError(w, r, "impact graph subgraph query failed", err)
-			return
-		}
-		if rootParam != "" && len(edges) > 0 && len(hosts)+len(services) < maxNodes {
-			hosts, services = s.expandRootedSubgraphFromEdges(r, rootParam, radius, maxNodes, edges, hosts, services)
-		}
-	} else {
-		hosts, err = s.stateStore.ListHosts(r.Context(), store.HostFilter{})
-		if err != nil {
-			s.writeInternalError(w, r, "impact graph list hosts failed", err)
-			return
-		}
-		services, err = s.stateStore.ListServices(r.Context(), store.ServiceFilter{})
-		if err != nil {
-			s.writeInternalError(w, r, "impact graph list services failed", err)
-			return
-		}
-	}
-
-	type nodeDTO struct {
-		ID                      string `json:"id"`
-		ObjectType              string `json:"object_type"`
-		HostName                string `json:"host_name"`
-		ServiceDesc             string `json:"service_desc,omitempty"`
-		Label                   string `json:"label"`
-		State                   string `json:"state"`
-		IsProblem               bool   `json:"is_problem"`
-		IsImpact                bool   `json:"is_impact"`
-		IsBPRule                bool   `json:"is_bp_rule"`
-		BusinessImpact          int    `json:"business_impact"`
-		EffectiveBusinessImpact int    `json:"effective_business_impact"`
-		Realm                   string `json:"realm"`
-	}
-
-	nodes := make([]nodeDTO, 0, len(hosts)+len(services))
+func buildImpactGraphDTOs(hosts []domain.HostStatus, services []domain.ServiceStatus, edges []graph.Edge) ([]impactNodeDTO, map[string]int, []impactEdgeDTO) {
+	nodes := make([]impactNodeDTO, 0, len(hosts)+len(services))
 	nodeIndex := make(map[string]int, len(hosts)+len(services))
 	for _, h := range hosts {
 		id := "host:" + h.Name
 		nodeIndex[id] = len(nodes)
-		nodes = append(nodes, nodeDTO{
+		nodes = append(nodes, impactNodeDTO{
 			ID:                      id,
 			ObjectType:              "host",
 			HostName:                h.Name,
@@ -146,7 +118,7 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 	for _, svc := range services {
 		id := "service:" + svc.HostName + "/" + svc.Description
 		nodeIndex[id] = len(nodes)
-		nodes = append(nodes, nodeDTO{
+		nodes = append(nodes, impactNodeDTO{
 			ID:                      id,
 			ObjectType:              "service",
 			HostName:                svc.HostName,
@@ -161,126 +133,172 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 			Realm:                   svc.Realm,
 		})
 	}
-
-	type edgeDTO struct {
-		From string `json:"from"`
-		To   string `json:"to"`
-		Kind string `json:"kind"`
-	}
-	edgeID := func(obj, host, svc string) string {
-		if obj == "service" {
-			return "service:" + host + "/" + svc
-		}
-		return "host:" + host
-	}
-	edgeList := make([]edgeDTO, 0, len(edges))
+	edgeList := make([]impactEdgeDTO, 0, len(edges))
 	for _, e := range edges {
-		edgeList = append(edgeList, edgeDTO{
-			From: edgeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc),
-			To:   edgeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc),
+		edgeList = append(edgeList, impactEdgeDTO{
+			From: impactEdgeNodeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc),
+			To:   impactEdgeNodeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc),
 			Kind: e.Kind,
 		})
 	}
+	return nodes, nodeIndex, edgeList
+}
 
+func filterEdgesByNodes(edgeList []impactEdgeDTO, kept []impactNodeDTO) []impactEdgeDTO {
+	keptSet := make(map[string]bool, len(kept))
+	for _, n := range kept {
+		keptSet[n.ID] = true
+	}
+	filtered := make([]impactEdgeDTO, 0)
+	for _, e := range edgeList {
+		if keptSet[e.From] && keptSet[e.To] {
+			filtered = append(filtered, e)
+		}
+	}
+	return filtered
+}
+
+func resolveImpactRootID(rootParam string, nodeIndex map[string]int) (string, bool) {
+	if _, ok := nodeIndex[rootParam]; ok {
+		return rootParam, true
+	}
+	if _, ok := nodeIndex["host:"+rootParam]; ok {
+		return "host:" + rootParam, true
+	}
+	if _, ok := nodeIndex["service:"+rootParam]; ok {
+		return "service:" + rootParam, true
+	}
+	return "", false
+}
+
+func selectRootedImpactSubgraph(
+	rootParam string,
+	radius, maxNodes int,
+	nodes []impactNodeDTO,
+	nodeIndex map[string]int,
+	edgeList []impactEdgeDTO,
+) ([]impactNodeDTO, []impactEdgeDTO, bool) {
+	rootID, ok := resolveImpactRootID(rootParam, nodeIndex)
+	if !ok {
+		return []impactNodeDTO{}, []impactEdgeDTO{}, false
+	}
+	adj := make(map[string][]string, len(edgeList))
+	for _, e := range edgeList {
+		adj[e.From] = append(adj[e.From], e.To)
+		adj[e.To] = append(adj[e.To], e.From)
+	}
+	type bfsItem struct {
+		id    string
+		depth int
+	}
+	visited := map[string]bool{rootID: true}
+	queue := []bfsItem{{id: rootID, depth: 0}}
+	kept := make([]impactNodeDTO, 0, min(maxNodes, len(nodes)))
+	truncated := false
+
+	for len(queue) > 0 && len(kept) < maxNodes {
+		cur := queue[0]
+		queue = queue[1:]
+		if idx, exists := nodeIndex[cur.id]; exists {
+			kept = append(kept, nodes[idx])
+		}
+		if cur.depth >= radius {
+			continue
+		}
+		for _, nb := range adj[cur.id] {
+			if visited[nb] {
+				continue
+			}
+			visited[nb] = true
+			if len(kept)+len(queue) >= maxNodes {
+				truncated = true
+				continue
+			}
+			queue = append(queue, bfsItem{id: nb, depth: cur.depth + 1})
+		}
+	}
+	if len(queue) > 0 && len(kept) >= maxNodes {
+		truncated = true
+	}
+	return kept, filterEdgesByNodes(edgeList, kept), truncated
+}
+
+func truncateUnrootedImpactGraph(maxNodes int, nodes []impactNodeDTO, edgeList []impactEdgeDTO) ([]impactNodeDTO, []impactEdgeDTO) {
+	// Prioritize active problems and impacted nodes when truncating large graphs.
+	kept := make([]impactNodeDTO, 0, maxNodes)
+	for _, n := range nodes {
+		if (n.IsProblem || n.IsImpact) && len(kept) < maxNodes {
+			kept = append(kept, n)
+		}
+	}
+	if len(kept) < maxNodes {
+		for _, n := range nodes {
+			if !n.IsProblem && !n.IsImpact && len(kept) < maxNodes {
+				kept = append(kept, n)
+			}
+		}
+	}
+	return kept, filterEdgesByNodes(edgeList, kept)
+}
+
+func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
+	if s.stateStore == nil {
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
+		return
+	}
+	rootParam, radius, maxNodes, errMsg := parseImpactGraphParams(r)
+	if errMsg != "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", errMsg)
+		return
+	}
+
+	var edges []graph.Edge
+	if s.topology != nil {
+		if fetched, edgeErr := s.topology.GetEdges(r.Context()); edgeErr != nil {
+			s.logger.Warn("impact graph get edges failed; returning nodes without edges", "request_id", RequestIDFromContext(r.Context()), "err", edgeErr)
+		} else {
+			edges = fetched
+		}
+	}
+
+	var (
+		hosts    []domain.HostStatus
+		services []domain.ServiceStatus
+		err      error
+	)
+	if ks, ok := s.stateStore.(store.ImpactSubgraphStore); ok {
+		fetchLimit := maxNodes + 1
+		hosts, services, err = ks.ListImpactSubgraph(r.Context(), rootParam, fetchLimit)
+		if err != nil {
+			s.writeInternalError(w, r, "impact graph subgraph query failed", err)
+			return
+		}
+		if rootParam != "" && len(edges) > 0 && len(hosts)+len(services) < fetchLimit {
+			hosts, services = s.expandRootedSubgraphFromEdges(r, rootParam, radius, fetchLimit, edges, hosts, services)
+		}
+	} else {
+		hosts, err = s.stateStore.ListHosts(r.Context(), store.HostFilter{})
+		if err != nil {
+			s.writeInternalError(w, r, "impact graph list hosts failed", err)
+			return
+		}
+		services, err = s.stateStore.ListServices(r.Context(), store.ServiceFilter{})
+		if err != nil {
+			s.writeInternalError(w, r, "impact graph list services failed", err)
+			return
+		}
+	}
+
+	nodes, nodeIndex, edgeList := buildImpactGraphDTOs(hosts, services, edges)
 	totalNodes := len(nodes)
 	w.Header().Set("X-Total-Count", strconv.Itoa(totalNodes))
 
 	truncated := false
 	if rootParam != "" {
-		rootID := rootParam
-		if _, ok := nodeIndex[rootID]; !ok {
-			if _, okHost := nodeIndex["host:"+rootParam]; okHost {
-				rootID = "host:" + rootParam
-			} else if _, okSvc := nodeIndex["service:"+rootParam]; okSvc {
-				rootID = "service:" + rootParam
-			}
-		}
-
-		if _, ok := nodeIndex[rootID]; !ok {
-			nodes = []nodeDTO{}
-			edgeList = []edgeDTO{}
-		} else {
-			adj := make(map[string][]string, len(edgeList))
-			for _, e := range edgeList {
-				adj[e.From] = append(adj[e.From], e.To)
-				adj[e.To] = append(adj[e.To], e.From)
-			}
-
-			type bfsItem struct {
-				id    string
-				depth int
-			}
-			visited := map[string]bool{rootID: true}
-			queue := []bfsItem{{id: rootID, depth: 0}}
-			kept := make([]nodeDTO, 0, min(maxNodes, len(nodes)))
-
-			for len(queue) > 0 && len(kept) < maxNodes {
-				cur := queue[0]
-				queue = queue[1:]
-				if idx, exists := nodeIndex[cur.id]; exists {
-					kept = append(kept, nodes[idx])
-				}
-				if cur.depth >= radius {
-					continue
-				}
-				for _, nb := range adj[cur.id] {
-					if !visited[nb] {
-						visited[nb] = true
-						if len(kept)+len(queue) >= maxNodes {
-							truncated = true
-							continue
-						}
-						queue = append(queue, bfsItem{id: nb, depth: cur.depth + 1})
-					}
-				}
-			}
-			if len(queue) > 0 && len(kept) >= maxNodes {
-				truncated = true
-			}
-
-			keptSet := make(map[string]bool, len(kept))
-			for _, n := range kept {
-				keptSet[n.ID] = true
-			}
-			filteredEdges := make([]edgeDTO, 0)
-			for _, e := range edgeList {
-				if keptSet[e.From] && keptSet[e.To] {
-					filteredEdges = append(filteredEdges, e)
-				}
-			}
-			nodes = kept
-			edgeList = filteredEdges
-		}
+		nodes, edgeList, truncated = selectRootedImpactSubgraph(rootParam, radius, maxNodes, nodes, nodeIndex, edgeList)
 	} else if len(nodes) > maxNodes {
 		truncated = true
-		// Prioritize active problems and impacted nodes when truncating large graphs.
-		kept := make([]nodeDTO, 0, maxNodes)
-		for _, n := range nodes {
-			if (n.IsProblem || n.IsImpact) && len(kept) < maxNodes {
-				kept = append(kept, n)
-			}
-		}
-		if len(kept) < maxNodes {
-			for _, n := range nodes {
-				if !n.IsProblem && !n.IsImpact && len(kept) < maxNodes {
-					kept = append(kept, n)
-				}
-			}
-		}
-		keptSet := make(map[string]bool, len(kept))
-		for _, n := range kept {
-			keptSet[n.ID] = true
-		}
-		filteredEdges := make([]edgeDTO, 0)
-		for _, e := range edgeList {
-			if keptSet[e.From] && keptSet[e.To] {
-				filteredEdges = append(filteredEdges, e)
-			}
-		}
-		nodes = kept
-		edgeList = filteredEdges
-	} else if isSubgraphStore && len(nodes) >= maxNodes {
-		truncated = true
+		nodes, edgeList = truncateUnrootedImpactGraph(maxNodes, nodes, edgeList)
 	}
 
 	resp := map[string]any{
@@ -467,7 +485,7 @@ func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {
 		Content  string `json:"content"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 	if req.Filename == "" {

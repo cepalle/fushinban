@@ -214,6 +214,15 @@ func (s *Store) SaveOIDCState(ctx context.Context, state string, data store.OIDC
 		return store.ErrValidation
 	}
 	_, err := s.pool.Exec(ctx, `
+		WITH pruned AS (
+			DELETE FROM oidc_states
+			WHERE state IN (
+				SELECT state FROM oidc_states
+				WHERE expires_at <= NOW() AND state <> $1
+				LIMIT 64
+				FOR UPDATE SKIP LOCKED
+			)
+		)
 		INSERT INTO oidc_states (state, code_verifier, nonce, cookie_binding, expires_at)
 		VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (state) DO UPDATE SET
@@ -260,6 +269,15 @@ func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SS
 		sessionExpPtr = &v
 	}
 	_, err := s.pool.Exec(ctx, `
+		WITH pruned AS (
+			DELETE FROM sse_tickets
+			WHERE ticket_hash IN (
+				SELECT ticket_hash FROM sse_tickets
+				WHERE expires_at <= NOW() AND ticket_hash <> $1
+				LIMIT 64
+				FOR UPDATE SKIP LOCKED
+			)
+		)
 		INSERT INTO sse_tickets (ticket_hash, user_id, username, role, token_version, expires_at, session_exp)
 		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		ON CONFLICT (ticket_hash) DO UPDATE SET

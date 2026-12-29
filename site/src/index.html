@@ -94,7 +94,7 @@
           </div>
           <div class="repo-meta-bar">
             <span><strong data-i18n="meta_license">License</strong>: <span id="gh-license">AGPL-3.0</span></span>
-            <span><strong data-i18n="meta_updated">Last push</strong>: <span id="gh-updated" class="tabular">2026-12-28</span></span>
+            <span><strong data-i18n="meta_updated">Last push</strong>: <span id="gh-updated" class="tabular">—</span></span>
             <span><strong data-i18n="meta_issues">Open issues</strong>: <span id="gh-issues" class="tabular">—</span></span>
             <span><strong data-i18n="meta_runtime">Stack</strong>: Go · OpenAPI 3.1</span>
           </div>
@@ -116,7 +116,7 @@
             <article class="card">
               <div class="card-icon cyan">HA</div>
               <h3>Epoch-Fenced 6-Daemon HA</h3>
-              <p>Database-backed leader and ingestor leases, 2-phase ordered failover draining, <code>BootID</code> restart detection, consistent-hash dispatch, and durable <code>NotificationOutbox</code>.</p>
+              <p>Database-backed leader and ingestor leases, 2-phase ordered failover draining, <code>BootID</code> restart detection, balanced dispatch, and alerts that are never sent twice, even when a server or the database goes down.</p>
             </article>
             <article class="card">
               <div class="card-icon">DB</div>
@@ -344,7 +344,7 @@ helm install shinken deploy/helm/shinken-go \
 sha256sum -c --ignore-missing SHA256SUMS.txt
 cosign verify-blob --bundle SHA256SUMS.txt.bundle \
   --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
-  --certificate-identity-regexp="https://github.com/cepalle/shinken-go/.github/workflows/release.yml@.*" \
+  --certificate-identity-regexp="^https://github.com/cepalle/shinken-go/.github/workflows/release\.yml@" \
   SHA256SUMS.txt</code></pre>
               </div>
             </div>
@@ -368,7 +368,7 @@ go run ./cmd/shinken all-in-one --config-dir ./configs/demo --api-addr :8090 --l
           <div class="pack-grid">
             <article class="pack-card"><div class="pack-head"><strong>linux</strong><span class="pill">OS</span></div><p>ICMP reachability, SSH TCP probe, NRPE CPU/memory/disk checks, port 22 discovery.</p></article>
             <article class="pack-card"><div class="pack-head"><strong>http</strong><span class="pill">Web</span></div><p>HTTP/HTTPS latency probes, TLS cert expiry, declarative high-latency trigger, port 80/443 discovery.</p></article>
-            <article class="pack-card"><div class="pack-head"><strong>postgresql</strong><span class="pill">Database</span></div><p>TCP port 5432 probe, connection pool &amp; replication lag checks, PostgreSQL discovery.</p></article>
+            <article class="pack-card"><div class="pack-head"><strong>postgresql</strong><span class="pill">Database</span></div><p>TCP port 5432 probe, connection pool &amp; replication lag checks, port 5432 discovery.</p></article>
             <article class="pack-card"><div class="pack-head"><strong>redis</strong><span class="pill">Cache</span></div><p>TCP latency probe, memory &amp; client utilization checks, port 6379 discovery.</p></article>
             <article class="pack-card"><div class="pack-head"><strong>kubernetes</strong><span class="pill">Cloud</span></div><p><code>/healthz</code>, <code>/readyz</code>, <code>/livez</code> HTTPS probes, API TLS expiry, port 6443 discovery.</p></article>
             <article class="pack-card"><div class="pack-head"><strong>snmp-network</strong><span class="pill">Network</span></div><p>Pure-Go <code>builtin://check_snmp</code> (SNMPv2c) uptime/interface/CPU checks, ICMP, port 161 discovery.</p></article>

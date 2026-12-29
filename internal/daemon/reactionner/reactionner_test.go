@@ -499,8 +499,12 @@ func TestReactionner_GracefulDrain_CompletesInFlightAndDiscardsQueued(t *testing
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(submitted) != 1 || submitted[0].RequestID != "act-1" || !submitted[0].Success {
-		t.Fatalf("expected only cleanly-finished act-1 submitted, got %+v", submitted)
+	byID := make(map[string]domain.NotificationResult)
+	for _, r := range submitted {
+		byID[r.RequestID] = r
+	}
+	if len(submitted) != 2 || !byID["act-1"].Success || byID["act-2"].Success || !byID["act-2"].NotSent {
+		t.Fatalf("expected act-1 sent and act-2 returned unsent, got %+v", submitted)
 	}
 }
 

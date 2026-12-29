@@ -11,7 +11,10 @@ import (
 	"github.com/cepalle/shinken-go/internal/macro"
 )
 
-var standaloneArgRe = regexp.MustCompile(`^\$ARG\d+\$$`)
+var (
+	standaloneArgRe = regexp.MustCompile(`^\$ARG\d+\$$`)
+	mailPipeSinkRe  = regexp.MustCompile(`(?i)\|\s*"?(?:[^\s"|;&]*/)?(?:mail|mailx|sendmail)"?(?:$|[\s|;&])`)
+)
 
 type flagSpec struct {
 	rename  string
@@ -26,10 +29,8 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 		return trimmed, nil, nil
 	}
 
-	lower := strings.ToLower(trimmed)
-
 	// Detect classic Nagios shell mail notification pipelines (printf ... | mail ...).
-	if strings.Contains(lower, "|") && (strings.Contains(lower, "/mail") || strings.Contains(lower, " mail ") || strings.Contains(lower, "mailx") || strings.Contains(lower, "sendmail")) {
+	if mailPipeSinkRe.MatchString(trimmed) {
 		converted := "builtin://notify_smtp"
 		return converted, &MigrationItem{
 			Severity: "converted",
@@ -135,11 +136,16 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"Converted legacy `check_tcp` plugin to pure-Go `builtin://check_tcp`.")
 
 	case "check_dns":
-		return rewrite("builtin://check_dns", map[string]flagSpec{
+		after, conv, warn := rewrite("builtin://check_dns", map[string]flagSpec{
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
 			"-a": {takeArg: true}, "--expected-address": {rename: "-a", takeArg: true},
 		}, map[string]bool{"-t": true, "--timeout": true, "-s": true, "--server": true},
 			"Converted legacy `check_dns` plugin to pure-Go `builtin://check_dns`.")
+		if conv != nil && hasPluginFlag(args, "-s", "--server", true) {
+			warn = mergeMigrationWarning(warn, objLabel, trimmed, after,
+				"Dropped `-s/--server` on legacy `check_dns`: pure-Go `builtin://check_dns` uses the system DNS resolver; verify resolver behavior or keep external `check_dns`.")
+		}
+		return after, conv, warn
 
 	case "check_ping", "check_icmp":
 		specs := map[string]flagSpec{
@@ -159,6 +165,15 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			fmt.Sprintf("Converted legacy `%s` plugin to pure-Go `builtin://check_icmp`.", base))
 
 	case "check_snmp":
+		if hasSNMPv3ProtocolFlag(args) {
+			return trimmed, nil, &MigrationItem{
+				Severity: "warning",
+				Category: "plugin",
+				Object:   objLabel,
+				Before:   trimmed,
+				Message:  "SNMPv3 (`-P 3` / `--protocol 3`) is not supported by pure-Go SNMPv2c `builtin://check_snmp`; preserved original command unchanged. Enable --allow-external-plugins --plugin-dir or switch to SNMPv2c.",
+			}
+		}
 		return rewrite("builtin://check_snmp", map[string]flagSpec{
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
 			"-p": {takeArg: true}, "--port": {rename: "-p", takeArg: true},
@@ -168,11 +183,11 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
 			"-s": {takeArg: true}, "--string": {rename: "-s", takeArg: true},
 			"-l": {takeArg: true}, "--label": {rename: "-l", takeArg: true},
-		}, map[string]bool{"-P": true, "--protocol": true, "-v": true, "-t": true, "--timeout": true},
+		}, map[string]bool{"-P": true, "--protocol": true, "-v": false, "--verbose": false, "-t": true, "--timeout": true},
 			"Converted legacy `check_snmp` plugin to pure-Go SNMPv2c `builtin://check_snmp`.")
 
 	case "check_nrpe":
-		return rewrite("builtin://check_nrpe", map[string]flagSpec{
+		after, conv, warn := rewrite("builtin://check_nrpe", map[string]flagSpec{
 			"-H": {takeArg: true}, "--host": {rename: "-H", takeArg: true},
 			"-p": {takeArg: true}, "--port": {rename: "-p", takeArg: true},
 			"-c": {takeArg: true}, "--command": {rename: "-c", takeArg: true},
@@ -182,6 +197,11 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			"-k": {takeArg: false},
 		}, map[string]bool{"-t": true, "--timeout": true, "-2": false, "-3": false},
 			"Converted legacy `check_nrpe` plugin to pure-Go binary NRPE v2 `builtin://check_nrpe`.")
+		if conv != nil && hasPluginFlag(args, "-3", "", false) {
+			warn = mergeMigrationWarning(warn, objLabel, trimmed, after,
+				"Dropped `-3` (NRPE v3) on legacy `check_nrpe`: pure-Go `builtin://check_nrpe` uses binary NRPE v2; verify the target daemon accepts NRPE v2 or keep external `check_nrpe`.")
+		}
+		return after, conv, warn
 
 	case "check_ssl_cert":
 		return rewrite("builtin://check_tls", map[string]flagSpec{
@@ -289,18 +309,24 @@ func filterPluginFlags(args []string, allowed map[string]flagSpec, dropWithArg m
 			}
 		}
 		if spec, ok := allowed[flagName]; ok {
+			if hasInline && !spec.takeArg {
+				return nil, "", tok
+			}
 			name := flagName
 			if spec.rename != "" {
 				name = spec.rename
 			}
-			out = append(out, name)
 			if spec.takeArg {
 				if hasInline {
-					out = append(out, inlineVal)
+					out = append(out, name, inlineVal)
 				} else if i+1 < len(args) {
 					i++
-					out = append(out, args[i])
+					out = append(out, name, args[i])
+				} else {
+					return nil, "", tok
 				}
+			} else {
+				out = append(out, name)
 			}
 			continue
 		}
@@ -330,11 +356,63 @@ func formatCommandArgs(args []string) string {
 	parts := make([]string, len(args))
 	for i, a := range args {
 		if a == "" || strings.ContainsAny(a, " \t\r\n\"'") {
-			escaped := strings.ReplaceAll(a, `"`, `\"`)
+			escaped := strings.ReplaceAll(a, `\`, `\\`)
+			escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 			parts[i] = `"` + escaped + `"`
 		} else {
 			parts[i] = a
 		}
 	}
 	return strings.Join(parts, " ")
+}
+
+func hasSNMPv3ProtocolFlag(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "-P" || tok == "--protocol" {
+			if i+1 < len(args) && strings.TrimSpace(args[i+1]) == "3" {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(tok, "-P") && strings.TrimSpace(tok[2:]) == "3" {
+			return true
+		}
+		if strings.HasPrefix(tok, "--protocol=") && strings.TrimSpace(strings.TrimPrefix(tok, "--protocol=")) == "3" {
+			return true
+		}
+	}
+	return false
+}
+
+func hasPluginFlag(args []string, shortFlag, longFlag string, takesArg bool) bool {
+	for _, tok := range args {
+		if tok == shortFlag || (longFlag != "" && tok == longFlag) {
+			return true
+		}
+		if takesArg {
+			if shortFlag != "" && len(tok) > len(shortFlag) && strings.HasPrefix(tok, shortFlag) {
+				return true
+			}
+			if longFlag != "" && strings.HasPrefix(tok, longFlag+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mergeMigrationWarning(existing *MigrationItem, objLabel, before, after, msg string) *MigrationItem {
+	if existing == nil {
+		return &MigrationItem{
+			Severity: "warning",
+			Category: "plugin",
+			Object:   objLabel,
+			Before:   before,
+			After:    after,
+			Message:  msg,
+		}
+	}
+	existing.Message = existing.Message + " " + msg
+	return existing
 }

@@ -206,6 +206,33 @@ func redactNotificationsForRole(items []domain.NotificationLogEntry, role string
 	})
 }
 
+func redactDowntimesForRole(items []domain.Downtime, role string) []domain.Downtime {
+	return redactSliceForRole(items, role, func(item domain.Downtime, _ string) domain.Downtime {
+		if item.Comment != "" {
+			item.Comment = redactSecretString(item.Comment)
+		}
+		return item
+	})
+}
+
+func redactAcknowledgementsForRole(items []domain.Acknowledgement, role string) []domain.Acknowledgement {
+	return redactSliceForRole(items, role, func(item domain.Acknowledgement, _ string) domain.Acknowledgement {
+		if item.Comment != "" {
+			item.Comment = redactSecretString(item.Comment)
+		}
+		return item
+	})
+}
+
+func redactCommentsForRole(items []domain.Comment, role string) []domain.Comment {
+	return redactSliceForRole(items, role, func(item domain.Comment, _ string) domain.Comment {
+		if item.Content != "" {
+			item.Content = redactSecretString(item.Content)
+		}
+		return item
+	})
+}
+
 func redactStreamValue(key string, v any) any {
 	lk := strings.ToLower(strings.TrimSpace(key))
 	if lk == "check_command" || lk == "event_handler" {

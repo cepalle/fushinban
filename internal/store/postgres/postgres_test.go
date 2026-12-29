@@ -93,15 +93,15 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 
 	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 52, 40, 16,
 		[]string{"alias", "address", "host_groups", "parents", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 53, 43, 17,
+	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 53, 43, 16,
 		[]string{"display_name", "service_groups", "bp_rule", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
 	for _, wantCol := range []string{"has_bp_rule", "bp_explanation"} {
 		if !strings.Contains(serviceHotUpsertSQL, wantCol) {
 			t.Fatalf("serviceHotUpsertSQL missing %s", wantCol)
 		}
 	}
-	if !strings.Contains(serviceMetadataUpsertSQL, "bp_explanation") || !strings.Contains(serviceSelectCols, "ss.bp_explanation") {
-		t.Fatal("service bp_explanation must remain in serviceMetadataUpsertSQL and be read from ss.bp_explanation")
+	if strings.Contains(serviceMetadataUpsertSQL, "bp_explanation") || !strings.Contains(serviceSelectCols, "ss.bp_explanation") {
+		t.Fatal("service bp_explanation must not be written to service_metadata and must be read from ss.bp_explanation")
 	}
 	if !strings.Contains(hostHotUpsertReturningSQL, "RETURNING (xmax = 0)") || !strings.Contains(serviceHotUpsertReturningSQL, "RETURNING (xmax = 0)") {
 		t.Fatal("brok batch hot upserts must use RETURNING (xmax = 0)")
@@ -213,7 +213,7 @@ func TestSeverityOrderingHelpers(t *testing.T) {
 func TestSplitSQLStatements_EscapesAndBlockComments(t *testing.T) {
 	script := `
 		/* leading block comment */
-		SELECT E'semi\;inside\'escape;still-string';
+		SELECT E'semi\;inside\'escape;still-string', foo$bar$baz;
 		/* only comment; not a statement */
 		SELECT $$dollar;quote$$;
 		/* outer /* nested */ comment */
@@ -227,6 +227,34 @@ func TestSplitSQLStatements_EscapesAndBlockComments(t *testing.T) {
 	}
 	if isCommentsOnly("/* a */ SELECT 1") {
 		t.Fatal("expected statement after block comment not to be comments only")
+	}
+}
+
+func TestStripJSONNullEscapesAndMustJSON(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{`{"a":"ok\u0000clean"}`, `{"a":"okclean"}`},
+		{`{"a":"\\u0000"}`, `{"a":"\\u0000"}`},
+		{`{"a":"\\\u0000"}`, `{"a":"\\"}`},
+		{`{"a":"\\\\u0000"}`, `{"a":"\\\\u0000"}`},
+		{`{"a":"no-null"}`, `{"a":"no-null"}`},
+	}
+	for _, tc := range cases {
+		if got := stripJSONNullEscapes(tc.in); got != tc.want {
+			t.Fatalf("stripJSONNullEscapes(%s) = %s, want %s", tc.in, got, tc.want)
+		}
+	}
+	nanVal := math.NaN()
+	gotMetrics := mustJSON([]domain.PerfMetric{
+		{Label: "cpu", Value: math.Inf(1), Warn: &nanVal},
+		{Label: "mem", Value: 42.5},
+	}, "[]")
+	if !strings.Contains(gotMetrics, `"label":"cpu"`) || !strings.Contains(gotMetrics, `"label":"mem"`) {
+		t.Fatalf("mustJSON non-finite PerfMetric dropped entire slice: %s", gotMetrics)
+	}
+	if clampOutboxLimit(1000) != 1000 || clampOutboxLimit(1500) != 1000 || clampOutboxLimit(0) != 100 {
+		t.Fatal("clampOutboxLimit invariant failed")
 	}
 }
 
@@ -1082,8 +1110,21 @@ func runV3StoreContractSuite(t *testing.T, st store.Store, prefix string) {
 	if retStats.RolledUpLastRun < 2 {
 		t.Fatalf("expected RolledUpLastRun >= 2, got %d", retStats.RolledUpLastRun)
 	}
-	if retStats.PrunedLastRun < 4 {
-		t.Fatalf("expected PrunedLastRun >= 4 (2 raw perfdata + 1 history + 1 notification), got %d", retStats.PrunedLastRun)
+	// Partition drop row counts come from O(1) pg_class.reltuples / pg_stat_user_tables.n_live_tup
+	// estimates (never SELECT COUNT(*)), which can lag on a brand-new partition; assert the exact
+	// batch-deleted history+notification count and verify raw perfdata rows are gone.
+	if retStats.PrunedLastRun < 2 {
+		t.Fatalf("expected PrunedLastRun >= 2 (1 history + 1 notification), got %d", retStats.PrunedLastRun)
+	}
+	rawExpired, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName:    perfHost,
+		ServiceDesc: "HTTP",
+		Metric:      "latency",
+		From:        baseHour,
+		To:          baseHour.Add(time.Hour),
+	})
+	if err != nil || len(rawExpired) != 0 {
+		t.Fatalf("expected expired raw perfdata partition dropped, got pts=%+v err=%v", rawExpired, err)
 	}
 	if retStats.HourlyRollupRows < 2 {
 		t.Fatalf("expected HourlyRollupRows >= 2, got %d", retStats.HourlyRollupRows)
@@ -1198,7 +1239,7 @@ func TestPostgresStore_ContractSuite(t *testing.T) {
 			"downtimes", "contact_downtimes", "acknowledgements", "comments",
 			"discovery_runs", "config_revisions", "config_snapshots", "daemons",
 			"ha_leases", "brok_cursors", "canonical_config_files", "oidc_states",
-			"sse_tickets", "notification_outbox", "maintenance_runs", "users",
+			"sse_tickets", "notification_outbox", "alert_owners", "maintenance_runs", "users",
 		}
 		for _, tbl := range tables {
 			if _, err := st.pool.Exec(ctx, "TRUNCATE TABLE "+tbl+" RESTART IDENTITY CASCADE"); err != nil {
@@ -1254,7 +1295,7 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("ReadDir migrations: %v", err)
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "0005_") || strings.HasPrefix(e.Name(), "0006_") || strings.HasPrefix(e.Name(), "0007_") {
+		if strings.HasPrefix(e.Name(), "0005_") || strings.HasPrefix(e.Name(), "0006_") || strings.HasPrefix(e.Name(), "0007_") || strings.HasPrefix(e.Name(), "0008_") || strings.HasPrefix(e.Name(), "0009_") {
 			continue
 		}
 		b, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
@@ -1442,5 +1483,83 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 	}
 	if err := migrateFromFS(ctx, stNoAuto.pool, tamperedFS, "migrations"); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
 		t.Fatalf("expected checksum mismatch error, got %v", err)
+	}
+}
+
+func TestPostgresStore_Migration0008MultiSchemaConstraints(t *testing.T) {
+	dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("SHINKEN_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	basePool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer basePool.Close()
+
+	var randBuf [4]byte
+	if _, err := rand.Read(randBuf[:]); err != nil {
+		t.Fatalf("rand.Read: %v", err)
+	}
+	suffix := fmt.Sprintf("%d_%s", time.Now().UnixNano(), hex.EncodeToString(randBuf[:]))
+	schema1 := "shinken_ms1_" + suffix
+	schema2 := "shinken_ms2_" + suffix
+	if _, err := basePool.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s; CREATE SCHEMA %s", schema1, schema2)); err != nil {
+		t.Fatalf("create schemas: %v", err)
+	}
+	defer func() {
+		_, _ = basePool.Exec(context.Background(), fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE; DROP SCHEMA IF EXISTS %s CASCADE", schema1, schema2))
+	}()
+
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	st1, err := OpenWithOptions(ctx, dsn+sep+"search_path="+schema1, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open schema1: %v", err)
+	}
+	defer st1.Close()
+
+	st2, err := OpenWithOptions(ctx, dsn+sep+"search_path="+schema2, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open schema2: %v", err)
+	}
+	defer st2.Close()
+
+	wantConstraints := []string{
+		"chk_downtimes_time_order",
+		"chk_contact_downtimes_time_order",
+		"chk_host_states_ranges",
+		"chk_service_states_ranges",
+		"chk_users_auth_source",
+		"chk_perfdata_points_value_finite",
+	}
+	for _, sc := range []string{schema1, schema2} {
+		for _, con := range wantConstraints {
+			var validated bool
+			err := basePool.QueryRow(ctx, `
+				SELECT con.convalidated
+				FROM pg_constraint con
+				JOIN pg_namespace n ON n.oid = con.connamespace
+				WHERE n.nspname = $1 AND con.conname = $2
+			`, sc, con).Scan(&validated)
+			if err != nil {
+				t.Fatalf("schema %s missing constraint %s: %v", sc, con, err)
+			}
+			if !validated {
+				t.Fatalf("schema %s constraint %s is NOT validated", sc, con)
+			}
+		}
+	}
+
+	// Verify re-running Migrate on schema2 is idempotent and StorageBackend reports "SQL Database".
+	if err := st2.Migrate(ctx); err != nil {
+		t.Fatalf("idempotent Migrate schema2: %v", err)
+	}
+	ov, err := st2.GetOverview(ctx)
+	if err != nil || ov.StorageBackend != "SQL Database" {
+		t.Fatalf("expected StorageBackend='SQL Database', got %+v err=%v", ov, err)
 	}
 }

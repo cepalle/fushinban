@@ -164,8 +164,14 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [rollbackError, setRollbackError] = useState('');
   const loadReqIdRef = useRef(0);
   const saveReqIdRef = useRef(0);
+  const deleteReqIdRef = useRef(0);
+  const selectedPathRef = useRef(selectedPath);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    selectedPathRef.current = selectedPath;
+  }, [selectedPath]);
 
   const isDirty = creatingNew
     ? newFilePath.trim() !== '' || editorContent !== savedContent
@@ -178,6 +184,10 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const lineCount = useMemo(
     () => Math.max(1, editorContent ? editorContent.replace(/\r\n/g, '\n').split('\n').length : 1),
     [editorContent],
+  );
+  const lineNumbers = useMemo(
+    () => Array.from({ length: lineCount }, (_, idx) => idx + 1),
+    [lineCount],
   );
 
   useEffect(() => {
@@ -274,6 +284,10 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   };
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape') {
+      e.currentTarget.blur();
+      return;
+    }
     if (e.key !== 'Tab' || e.shiftKey || !isAdmin) return;
     e.preventDefault();
     const ta = e.currentTarget;
@@ -324,7 +338,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         // Optimistic concurrency lock when updating an existing file.
         ...(!creatingNew && loadedSha ? { expected_sha256: loadedSha } : {}),
       });
-      await Promise.all([
+      void Promise.all([
         qc.invalidateQueries({ queryKey: ['config-files'] }),
         qc.invalidateQueries({ queryKey: ['config-revisions'] }),
         qc.invalidateQueries({ queryKey: ['config'] }),
@@ -360,28 +374,31 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
 
   const handleDelete = async () => {
     if (!isAdmin || !selectedPath || creatingNew) return;
-    loadReqIdRef.current += 1;
+    const targetPath = selectedPath;
+    const editorEpoch = ++loadReqIdRef.current;
+    const activeDeleteId = ++deleteReqIdRef.current;
     setDeleting(true);
     setSaveError('');
     setSaveErrorCode('');
     setSaveSuccess('');
     try {
-      await api.deleteConfigFile(selectedPath, loadedSha || undefined);
-      const deletedPath = selectedPath;
+      await api.deleteConfigFile(targetPath, loadedSha || undefined);
+      void Promise.all([
+        qc.invalidateQueries({ queryKey: ['config-files'] }),
+        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
+        qc.invalidateQueries({ queryKey: ['config'] }),
+        qc.invalidateQueries({ queryKey: ['topology'] }),
+      ]);
+      if (editorEpoch !== loadReqIdRef.current) return;
       setConfirmDelete(false);
       setSelectedPath('');
       setEditorContent('');
       setSavedContent('');
       setLoadedSha('');
       setLoadedUpdatedAt('');
-      setSaveSuccess(`Deleted ${deletedPath} and reloaded configuration.`);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['config-files'] }),
-        qc.invalidateQueries({ queryKey: ['config-revisions'] }),
-        qc.invalidateQueries({ queryKey: ['config'] }),
-        qc.invalidateQueries({ queryKey: ['topology'] }),
-      ]);
+      setSaveSuccess(`Deleted ${targetPath} and reloaded configuration.`);
     } catch (err) {
+      if (editorEpoch !== loadReqIdRef.current) return;
       if (err instanceof ApiError) {
         setSaveError(err.message);
         setSaveErrorCode(err.code ?? '');
@@ -390,13 +407,17 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         setSaveError(err instanceof Error ? err.message : 'Failed to delete file');
       }
     } finally {
-      setDeleting(false);
+      if (activeDeleteId === deleteReqIdRef.current) {
+        setDeleting(false);
+      }
     }
   };
 
   const handleRollback = async (rev: ConfigRevision) => {
     if (!isAdmin) return;
     if (!confirmDiscardIfDirty()) return;
+    const revPath = rev.path;
+    const expectedEpoch = loadReqIdRef.current;
     setRollingBackId(rev.id);
     setRollbackBanner('');
     setRollbackError('');
@@ -407,14 +428,14 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           res.config_hash ? ` · config ${res.config_hash}` : ''
         }${res.message ? ` · ${res.message}` : ''}`,
       );
-      await Promise.all([
+      void Promise.all([
         qc.invalidateQueries({ queryKey: ['config-files'] }),
         qc.invalidateQueries({ queryKey: ['config-revisions'] }),
         qc.invalidateQueries({ queryKey: ['config'] }),
         qc.invalidateQueries({ queryKey: ['topology'] }),
       ]);
-      if (selectedPath === rev.path) {
-        await loadFile(rev.path);
+      if (selectedPathRef.current === revPath && expectedEpoch === loadReqIdRef.current) {
+        await loadFile(revPath);
       }
     } catch (err) {
       setRollbackError(
@@ -458,8 +479,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
           {isAdmin && (
             <button
               type="button"
+              disabled={saving || deleting}
               onClick={startNewFile}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" /> New .cfg File
             </button>
@@ -495,8 +517,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <button
                     key={f.path}
                     type="button"
+                    disabled={saving || deleting}
                     onClick={() => handleSelectFile(f.path)}
-                    className={`w-full rounded-xl border px-3 py-2 text-left transition-colors ${
+                    className={`w-full rounded-xl border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                       isSelected
                         ? 'border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                         : 'border-transparent hover:bg-slate-200/60 dark:hover:bg-slate-800/70 text-slate-700 dark:text-slate-300'
@@ -563,8 +586,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                     </button>
                     <button
                       type="button"
+                      disabled={deleting}
                       onClick={() => setConfirmDelete(false)}
-                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs"
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1.5 text-xs disabled:opacity-50"
                     >
                       Cancel
                     </button>
@@ -572,8 +596,9 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                 ) : (
                   <button
                     type="button"
+                    disabled={saving || deleting}
                     onClick={() => setConfirmDelete(true)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20"
+                    className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" /> Delete File
                   </button>
@@ -589,13 +614,15 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               className="select-none overflow-hidden border-r border-slate-800 bg-slate-900/70 px-2.5 py-3 text-right font-mono text-xs leading-5 text-slate-500 tabular-nums"
               style={{ maxHeight: 'calc(14 * 1.25rem + 1.5rem)' }}
             >
-              {Array.from({ length: lineCount }, (_, idx) => (
-                <div key={idx}>{idx + 1}</div>
+              {lineNumbers.map((num) => (
+                <div key={num}>{num}</div>
               ))}
             </div>
             <textarea
               ref={textareaRef}
               aria-label="Config file content"
+              aria-describedby={isAdmin ? 'cfg-editor-kbd-hint' : undefined}
+              wrap="off"
               rows={14}
               value={editorContent}
               onChange={(e) => setEditorContent(e.target.value)}
@@ -611,6 +638,12 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
               className="w-full resize-y bg-transparent p-3 font-mono text-xs leading-5 text-slate-200 focus:outline-none disabled:opacity-60"
             />
           </div>
+          {isAdmin && (
+            <p id="cfg-editor-kbd-hint" className="text-[11px] text-slate-500 dark:text-slate-400">
+              Keyboard: press <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">Tab</kbd> to insert 2 spaces, or{' '}
+              <kbd className="rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px]">Esc</kbd> to exit the editor.
+            </p>
+          )}
 
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[220px]">
@@ -804,7 +837,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                       {isAdmin && (
                         <button
                           type="button"
-                          disabled={rollingBackId !== null}
+                          disabled={rollingBackId !== null || saving || deleting}
                           onClick={() => void handleRollback(rev)}
                           className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
                         >

@@ -6,10 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
 	"sort"
 	"strings"
 	"time"
@@ -19,17 +16,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
-
-func outboxClaimer(schedulerName string) string {
-	if s := strings.TrimSpace(schedulerName); s != "" {
-		return s
-	}
-	host, err := os.Hostname()
-	if err != nil || host == "" {
-		return fmt.Sprintf("pid:%d", os.Getpid())
-	}
-	return fmt.Sprintf("%s:%d", host, os.Getpid())
-}
 
 const canonicalSeedAdvisoryLockID int64 = 776877707783
 
@@ -312,13 +298,19 @@ func (s *Store) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expec
 	}
 
 	if expectedSHA256 != "" {
-		var actualSHA string
-		err := tx.QueryRow(ctx, "SELECT sha256 FROM canonical_config_files WHERE path = $1 FOR UPDATE", p).Scan(&actualSHA)
+		var (
+			actualSHA   string
+			actualEpoch int64
+		)
+		err := tx.QueryRow(ctx, "SELECT sha256, leader_epoch FROM canonical_config_files WHERE path = $1 FOR UPDATE", p).Scan(&actualSHA, &actualEpoch)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return store.ErrNotFound
 			}
 			return err
+		}
+		if actualEpoch > 0 && actualEpoch > leaderEpoch {
+			return store.ErrStaleEpoch
 		}
 		if actualSHA != expectedSHA256 {
 			return store.ErrConflict
@@ -375,7 +367,7 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 
 	sorted := make([]store.CanonicalConfigFile, len(files))
 	copy(sorted, files)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	sort.SliceStable(sorted, func(i, j int) bool { return strings.TrimSpace(sorted[i].Path) < strings.TrimSpace(sorted[j].Path) })
 
 	pg := textenc.SanitizeUTF8
 	now := time.Now().UTC()
@@ -417,205 +409,4 @@ func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.Cano
 		return false, err
 	}
 	return true, nil
-}
-
-// --- NotificationOutboxStore ---
-
-func (s *Store) EnqueueOutbox(ctx context.Context, entry store.OutboxEntry) error {
-	if strings.TrimSpace(entry.ID) == "" || strings.TrimSpace(entry.IdempotencyKey) == "" || strings.TrimSpace(entry.SchedulerName) == "" {
-		return store.ErrValidation
-	}
-	now := time.Now().UTC()
-	maxAttempts := entry.MaxAttempts
-	if maxAttempts <= 0 {
-		maxAttempts = 5
-	}
-	nextAttempt := entry.NextAttemptAt
-	if nextAttempt.IsZero() {
-		nextAttempt = now
-	}
-	createdAt := entry.CreatedAt
-	if createdAt.IsZero() {
-		createdAt = now
-	}
-	updatedAt := entry.UpdatedAt
-	if updatedAt.IsZero() {
-		updatedAt = now
-	}
-	status := entry.Status
-	if status == "" {
-		status = "pending"
-	}
-	reqRaw, err := json.Marshal(entry.Request)
-	if err != nil {
-		return err
-	}
-	pg := textenc.SanitizeUTF8
-	cleanReq := strings.ReplaceAll(pg(string(reqRaw)), `\u0000`, "")
-	_, err = s.pool.Exec(ctx, `
-		INSERT INTO notification_outbox (
-			id, idempotency_key, scheduler_name, request_json,
-			attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-		ON CONFLICT DO NOTHING
-	`, pg(entry.ID), pg(entry.IdempotencyKey), pg(entry.SchedulerName), json.RawMessage(cleanReq),
-		entry.Attempts, maxAttempts, nextAttempt, status, pg(entry.LastError), createdAt, updatedAt)
-	return err
-}
-
-func (s *Store) MarkOutboxDelivered(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE notification_outbox
-		SET status = 'delivered', claimed_by = '', claimed_until = NULL, updated_at = NOW()
-		WHERE id = $1
-	`, id)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return store.ErrNotFound
-	}
-	return nil
-}
-
-func (s *Store) MarkOutboxRetry(ctx context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error {
-	if nextAttempt.IsZero() {
-		nextAttempt = time.Now().UTC()
-	}
-	pg := textenc.SanitizeUTF8
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE notification_outbox
-		SET attempts = attempts + 1,
-		    last_error = $2,
-		    next_attempt_at = $3,
-		    status = CASE WHEN $4 OR attempts + 1 >= max_attempts THEN 'dead_letter' ELSE 'pending' END,
-		    claimed_by = '',
-		    claimed_until = NULL,
-		    updated_at = NOW()
-		WHERE id = $1 AND status = 'pending'
-	`, id, pg(lastErr), nextAttempt, deadLetter)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return store.ErrNotFound
-	}
-	return nil
-}
-
-func scanOutboxRows(rows pgx.Rows) ([]store.OutboxEntry, error) {
-	var out []store.OutboxEntry
-	for rows.Next() {
-		var (
-			e      store.OutboxEntry
-			reqRaw []byte
-		)
-		if err := rows.Scan(
-			&e.ID, &e.IdempotencyKey, &e.SchedulerName, &reqRaw,
-			&e.Attempts, &e.MaxAttempts, &e.NextAttemptAt, &e.Status, &e.LastError,
-			&e.CreatedAt, &e.UpdatedAt,
-		); err != nil {
-			return nil, err
-		}
-		if err := json.Unmarshal(reqRaw, &e.Request); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].NextAttemptAt.Equal(out[j].NextAttemptAt) {
-			return out[i].NextAttemptAt.Before(out[j].NextAttemptAt)
-		}
-		return out[i].CreatedAt.Before(out[j].CreatedAt)
-	})
-	return out, nil
-}
-
-func (s *Store) LoadPendingOutbox(ctx context.Context, schedulerName string, limit int) ([]store.OutboxEntry, error) {
-	limit = clampHistoryLimit(limit)
-	claimer := outboxClaimer(schedulerName)
-	var (
-		rows pgx.Rows
-		err  error
-	)
-	if schedulerName != "" {
-		rows, err = s.pool.Query(ctx, `
-			UPDATE notification_outbox
-			SET claimed_by = $1,
-			    claimed_until = NOW() + interval '60 seconds',
-			    updated_at = NOW()
-			WHERE id IN (
-				SELECT id
-				FROM notification_outbox
-				WHERE status = 'pending'
-				  AND scheduler_name = $2
-				  AND next_attempt_at <= NOW()
-				  AND (claimed_until IS NULL OR claimed_until <= NOW())
-				ORDER BY next_attempt_at ASC, created_at ASC
-				LIMIT $3
-				FOR UPDATE SKIP LOCKED
-			)
-			RETURNING id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
-		`, claimer, schedulerName, limit)
-	} else {
-		rows, err = s.pool.Query(ctx, `
-			UPDATE notification_outbox
-			SET claimed_by = $1,
-			    claimed_until = NOW() + interval '60 seconds',
-			    updated_at = NOW()
-			WHERE id IN (
-				SELECT id
-				FROM notification_outbox
-				WHERE status = 'pending'
-				  AND next_attempt_at <= NOW()
-				  AND (claimed_until IS NULL OR claimed_until <= NOW())
-				ORDER BY next_attempt_at ASC, created_at ASC
-				LIMIT $2
-				FOR UPDATE SKIP LOCKED
-			)
-			RETURNING id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
-		`, claimer, limit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanOutboxRows(rows)
-}
-
-// LoadPendingOutboxForHosts atomically claims and returns pending due outbox entries
-// whose target host_name belongs to hostNames, allowing spare Schedulers to recover
-// orphaned alerts after failover without double-delivery.
-func (s *Store) LoadPendingOutboxForHosts(ctx context.Context, hostNames []string, limit int) ([]store.OutboxEntry, error) {
-	if len(hostNames) == 0 {
-		return nil, nil
-	}
-	limit = clampHistoryLimit(limit)
-	claimer := outboxClaimer("")
-	rows, err := s.pool.Query(ctx, `
-		UPDATE notification_outbox
-		SET claimed_by = $1,
-		    claimed_until = NOW() + interval '60 seconds',
-		    updated_at = NOW()
-		WHERE id IN (
-			SELECT id
-			FROM notification_outbox
-			WHERE status = 'pending'
-			  AND next_attempt_at <= NOW()
-			  AND (claimed_until IS NULL OR claimed_until <= NOW())
-			  AND (request_json->>'host_name') = ANY($2)
-			ORDER BY next_attempt_at ASC, created_at ASC
-			LIMIT $3
-			FOR UPDATE SKIP LOCKED
-		)
-		RETURNING id, idempotency_key, scheduler_name, request_json, attempts, max_attempts, next_attempt_at, status, last_error, created_at, updated_at
-	`, claimer, hostNames, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanOutboxRows(rows)
 }

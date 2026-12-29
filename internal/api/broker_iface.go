@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"reflect"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -81,12 +82,14 @@ type BrokerReadiness interface {
 }
 
 // BrokerDropMetrics is an optional interface implemented by brokers exposing
-// EventBus, module dispatch, dead-letter, and local SSE drop counters for /metrics.
+// what they dropped or skipped, and how late their data is, for /metrics.
 type BrokerDropMetrics interface {
 	DroppedPublish() int64
 	DroppedDispatch() int64
 	DroppedLocalSSE() int64
 	DeadLettered() int64
+	UnknownBroks() int64
+	IngestLag() time.Duration
 }
 
 // BrokerBackend is the composite consumer-owned broker contract satisfied by

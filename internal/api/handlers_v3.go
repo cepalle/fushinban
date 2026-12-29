@@ -307,7 +307,7 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		EndTime     *time.Time `json:"end_time"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 	req.ContactName = strings.TrimSpace(req.ContactName)
@@ -376,7 +376,7 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 		Command string `json:"command"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 	actor := currentActor(r)
@@ -506,7 +506,7 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		ExpectedSHA256 string `json:"expected_sha256"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 	req.Path = strings.TrimSpace(req.Path)
@@ -606,9 +606,13 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 
 	expectedSHA, fromHeader := extractExpectedSHA256(r, r.URL.Query().Get("expected_sha256"))
 
-	var prevContent string
+	var (
+		prevContent   string
+		foundExisting bool
+	)
 	existing, getErr := cf.GetConfigFile(r.Context(), relPath)
 	if getErr == nil && existing != nil {
+		foundExisting = true
 		prevContent = existing.Content
 		if expectedSHA != "" && expectedSHA != "*" && !strings.EqualFold(strings.TrimSpace(existing.SHA256), expectedSHA) {
 			status := http.StatusConflict
@@ -654,7 +658,7 @@ func (s *Server) handleDeleteConfigFile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if prevContent != "" {
+	if foundExisting {
 		s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
 			Path:            relPath,
 			Content:         "",
@@ -707,7 +711,7 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 	}
 	if r.Body != nil {
 		if decErr := decodeJSONWithWriter(w, r, &optBody); decErr != nil && !errors.Is(decErr, io.EOF) {
-			writeDecodeError(w, r, decErr, "invalid request body")
+			writeDecodeError(w, r, decErr)
 			return
 		}
 	}
@@ -815,7 +819,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		Message        string            `json:"message"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 
@@ -1050,7 +1054,7 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 	}
 	if r.Body != nil {
 		if err := decodeJSONWithWriter(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
-			writeDecodeError(w, r, err, "invalid request body")
+			writeDecodeError(w, r, err)
 			return
 		}
 	}

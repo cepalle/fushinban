@@ -225,7 +225,7 @@ func PollOnce(
 }
 
 // RunWorkerPool runs workers consuming jobs until ctx is canceled, then drains
-// unstarted queued items, waits up to drainTimeout for in-flight work before
+// unstarted queued items into discardFn, waits up to drainTimeout for in-flight work before
 // canceling execCtx, and finally flushes results with a bounded grace window.
 func RunWorkerPool[J any](
 	ctx context.Context,
@@ -235,6 +235,7 @@ func RunWorkerPool[J any](
 	drainTimeout time.Duration,
 	tickFn func(ctx context.Context, jobs chan J, ps *PollState),
 	execFn func(execCtx context.Context, job J),
+	discardFn func(job J),
 	closeFlusher func(),
 	cancelFlush func(),
 	cancelExec func(),
@@ -258,6 +259,7 @@ func RunWorkerPool[J any](
 					// Re-check ctx because select chooses pseudo-randomly when
 					// both ctx.Done() and jobs are ready simultaneously.
 					if ctx.Err() != nil {
+						discardFn(j)
 						return
 					}
 					execFn(ctx, j)
@@ -286,7 +288,8 @@ loop:
 drainJobs:
 	for {
 		select {
-		case <-jobs:
+		case j := <-jobs:
+			discardFn(j)
 		default:
 			break drainJobs
 		}

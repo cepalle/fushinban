@@ -55,6 +55,8 @@ linters:
     presets:
       - common-false-positives
       - std-error-handling
+    paths:
+      - web
     rules:
       - path: (_test\.go|internal/store/storetest/)
         linters:

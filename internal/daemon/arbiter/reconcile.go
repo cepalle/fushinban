@@ -7,15 +7,18 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 const (
@@ -26,61 +29,43 @@ const (
 )
 
 type satState struct {
-	cfg              domain.SatelliteConfig
-	info             domain.DaemonInfo
-	active           bool
-	healthy          bool
-	everHealthy      bool
-	healthyStreak    int
-	missed           int
-	bootID           string
-	configHash       string
-	leaderEpoch      int64
-	schedEpoch       int64
-	pushed           bool
-	pushedHash       string
-	pushedPeersHash  string
-	pushedActive     bool
-	pushedEpoch      int64
-	pushedSchedEpoch int64
+	cfg           domain.SatelliteConfig
+	info          domain.DaemonInfo
+	active        bool
+	healthy       bool
+	everHealthy   bool
+	healthyStreak int
+	missed        int
+	bootID        string
+	configHash    string
+	leaderEpoch   int64
+	schedEpoch    int64
+	needsConfig   bool
+	// epoch numbers the last time this Scheduler was given its hosts, or lost them. It is 0
+	// until the current leader decides. The other Schedulers keep theirs, so one failover does
+	// not make every daemon load its configuration again.
+	epoch int64
+	// pushed is what the satellite last accepted, nil when that is not known.
+	pushed *pushedConfig
 }
 
-func (s *satState) clearPushed() {
-	s.pushed = false
-	s.pushedHash = ""
-	s.pushedPeersHash = ""
-	s.pushedActive = false
-	s.pushedEpoch = 0
-	s.pushedSchedEpoch = 0
+// pushedConfig sums up a configuration push: a satellite is pushed to again when it changes.
+type pushedConfig struct {
+	hash        string
+	peersHash   string
+	active      bool
+	sole        bool
+	leaderEpoch int64
+	schedEpoch  int64
 }
 
-func (s *satState) needsPush(cfgHash, peersHash string, leaderEpoch, schedEpoch int64) bool {
-	if !s.healthy {
-		return false
-	}
-	if !s.pushed {
-		return true
-	}
-	if s.pushedHash != cfgHash || s.configHash != cfgHash {
-		return true
-	}
-	if s.pushedPeersHash != peersHash {
-		return true
-	}
-	if s.pushedActive != s.active {
-		return true
-	}
-	if s.pushedEpoch != leaderEpoch {
-		return true
-	}
-	if s.pushedSchedEpoch != schedEpoch {
-		return true
-	}
-	return false
+func (s *satState) clearPushed() { s.pushed = nil }
+
+func (s *satState) needsPush(want pushedConfig) bool {
+	return s.healthy && (s.pushed == nil || *s.pushed != want || s.configHash != want.hash)
 }
 
 type failoverTransition struct {
-	changed                bool
 	demotedScheds          []string
 	promotedScheds         []string
 	reachableDemotedScheds []string
@@ -91,6 +76,7 @@ type pushJob struct {
 	role domain.DaemonRole
 	url  string
 	req  rpc.PushConfigRequest
+	want pushedConfig
 }
 
 func (d *Daemon) heartbeatLeaseTTL() time.Duration {
@@ -233,7 +219,7 @@ type pingOutcome struct {
 }
 
 type phase2Plan struct {
-	peersHash    string
+	hostRoutes   map[string]string
 	lostTo       map[string]map[string]bool
 	phase2a      []pushJob
 	phase2b      []pushJob
@@ -255,12 +241,12 @@ func (d *Daemon) Reconcile(ctx context.Context) {
 	}
 
 	outcomes := d.pingPeers(ctx)
-	oldSchedEpoch, leaderEpoch, schedRestarted, failover, demoteJobs := d.applyPingOutcomes(outcomes)
+	leaderEpoch, failover, demoteJobs := d.applyPingOutcomes(outcomes)
 	if !d.executePhase1Demotions(ctx, demoteJobs, leaderEpoch) {
 		return
 	}
 
-	plan := d.planPhase2Pushes(oldSchedEpoch, leaderEpoch, schedRestarted, failover)
+	plan := d.planPhase2Pushes(leaderEpoch, failover)
 	if len(plan.phase2a) == 0 && len(plan.phase2b) == 0 && len(plan.brokerPushes) == 0 {
 		return
 	}
@@ -293,13 +279,15 @@ func (d *Daemon) reconcileLeadership(ctx context.Context) (active, promotedToLea
 		}
 
 		d.heldLease.Store(true)
+		promotedToLeader = !d.Active()
+		if promotedToLeader && !d.seedSchedulerEpoch(ctx) {
+			return false, false
+		}
 		d.mu.Lock()
-		wasActive := d.active
 		d.leaderEpoch.Store(lease.Epoch)
 		d.setActiveLocked(true)
-		if !wasActive {
-			promotedToLeader = true
-			d.clearPushedMarkersLocked()
+		if promotedToLeader {
+			d.forgetAssignmentsLocked()
 			d.logger.Info("arbiter acquired leader lease", "epoch", lease.Epoch)
 		}
 		d.mu.Unlock()
@@ -313,6 +301,34 @@ func (d *Daemon) reconcileLeadership(ctx context.Context) (active, promotedToLea
 		d.reconcileLegacyPrimary(ctx)
 	}
 	return true, false
+}
+
+// seedSchedulerEpoch raises the epoch counter above every epoch ever used for alerts or saved
+// state. The counter is only kept in memory: starting again from a lower one would have the
+// configuration of this Arbiter refused, or saved state ignored, until it caught up.
+func (d *Daemon) seedSchedulerEpoch(ctx context.Context) bool {
+	fs, ok := d.opts.Store.(store.FencingEpochStore)
+	if !ok {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, d.pingTimeout())
+	defer cancel()
+	_, recorded, err := fs.MaxFencingEpochs(ctx)
+	if err != nil {
+		d.logger.Warn("cannot read the recorded scheduler epochs, will retry", "err", err)
+		return false
+	}
+	d.schedulerEpoch.Store(max(d.schedulerEpoch.Load(), recorded))
+	return true
+}
+
+// forgetAssignmentsLocked is called by a new leader: the previous one may have given the hosts
+// to other Schedulers.
+func (d *Daemon) forgetAssignmentsLocked() {
+	d.clearPushedMarkersLocked()
+	for _, sat := range d.satellites {
+		sat.epoch = 0
+	}
 }
 
 func (d *Daemon) reconcileLegacySpare(ctx context.Context) (active, promotedToLeader bool) {
@@ -364,7 +380,7 @@ func (d *Daemon) reconcileLegacySpare(ctx context.Context) (active, promotedToLe
 			d.leaderEpoch.Store(nextEpoch)
 			d.logger.Warn("primary arbiter unreachable; promoting spare arbiter to active", "peer", d.opts.PeerArbiterURL, "missed", d.peerMissed, "epoch", nextEpoch)
 			d.setActiveLocked(true)
-			d.clearPushedMarkersLocked()
+			d.forgetAssignmentsLocked()
 			promotedToLeader = true
 		}
 	}
@@ -499,35 +515,31 @@ func (d *Daemon) pingPeers(ctx context.Context) []pingOutcome {
 	return outcomes
 }
 
-func (d *Daemon) applyPingOutcomes(outcomes []pingOutcome) (oldSchedEpoch, leaderEpoch int64, schedRestarted bool, failover failoverTransition, demoteJobs []pushJob) {
+func (d *Daemon) applyPingOutcomes(outcomes []pingOutcome) (leaderEpoch int64, failover failoverTransition, demoteJobs []pushJob) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	now := d.clk.Now()
-	maxSchedEpoch := d.schedulerEpoch.Load()
+	schedEpoch, seenLeaderEpoch := d.schedulerEpoch.Load(), int64(1)
 	for _, oc := range outcomes {
-		if oc.err == nil && oc.resp.SchedulerEpoch > maxSchedEpoch {
-			maxSchedEpoch = oc.resp.SchedulerEpoch
+		if oc.err == nil {
+			schedEpoch = max(schedEpoch, oc.resp.SchedulerEpoch)
 		}
 		if oc.isArbiter {
 			d.applyArbiterOutcomeLocked(oc, now)
 			continue
 		}
-		if d.applySatelliteOutcomeLocked(oc, now) {
-			schedRestarted = true
+		if oc.err == nil {
+			seenLeaderEpoch = max(seenLeaderEpoch, oc.resp.LeaderEpoch)
 		}
+		d.applySatelliteOutcomeLocked(oc, now)
 	}
-
-	if maxSchedEpoch < 1 {
-		maxSchedEpoch = 1
+	d.schedulerEpoch.Store(schedEpoch)
+	if d.leaseStore == nil && seenLeaderEpoch > d.leaderEpoch.Load() {
+		// Without a database, only the satellites remember how far a previous Arbiter counted.
+		d.leaderEpoch.Store(seenLeaderEpoch)
 	}
-	d.schedulerEpoch.Store(maxSchedEpoch)
-	oldSchedEpoch = maxSchedEpoch
 	leaderEpoch = d.leaderEpoch.Load()
-	if d.leaseStore == nil && leaderEpoch < 1 {
-		leaderEpoch = 1
-		d.leaderEpoch.Store(leaderEpoch)
-	}
 
 	failover = d.applyFailoverLocked()
 	cfg := d.cfg
@@ -539,7 +551,7 @@ func (d *Daemon) applyPingOutcomes(outcomes []pingOutcome) (oldSchedEpoch, leade
 	// wait max(FailoverDrainDelay, 400ms) for Broker to drain remaining broks, then
 	// promote replacements (Phase 2a), finalize demotions / losers (Phase 2b), and update Brokers (Phase 2c).
 	if len(failover.reachableDemotedScheds) > 0 {
-		demotePeers := d.buildPeerDirectoryLocked(d.hostRoutes, leaderEpoch, oldSchedEpoch)
+		demotePeers := d.buildPeerDirectoryLocked(d.hostRoutes, leaderEpoch)
 		for _, name := range failover.reachableDemotedScheds {
 			sat, ok := d.satellites[name]
 			if !ok || !sat.healthy {
@@ -557,12 +569,12 @@ func (d *Daemon) applyPingOutcomes(outcomes []pingOutcome) (oldSchedEpoch, leade
 					Peers:             demotePeers,
 					HeartbeatLeaseTTL: hbLeaseTTL,
 					LeaderEpoch:       leaderEpoch,
-					SchedulerEpoch:    oldSchedEpoch,
+					SchedulerEpoch:    max(sat.epoch, sat.schedEpoch, 1),
 				},
 			})
 		}
 	}
-	return oldSchedEpoch, leaderEpoch, schedRestarted, failover, demoteJobs
+	return leaderEpoch, failover, demoteJobs
 }
 
 func (d *Daemon) applyArbiterOutcomeLocked(oc pingOutcome, now time.Time) {
@@ -608,10 +620,10 @@ func (d *Daemon) applyArbiterOutcomeLocked(oc pingOutcome, now time.Time) {
 	arb.info = info
 }
 
-func (d *Daemon) applySatelliteOutcomeLocked(oc pingOutcome, now time.Time) (schedRestarted bool) {
+func (d *Daemon) applySatelliteOutcomeLocked(oc pingOutcome, now time.Time) {
 	sat, ok := d.satellites[oc.name]
 	if !ok {
-		return false
+		return
 	}
 	if oc.err != nil {
 		sat.healthyStreak = 0
@@ -624,11 +636,11 @@ func (d *Daemon) applySatelliteOutcomeLocked(oc pingOutcome, now time.Time) (sch
 			sat.info.Healthy = false
 			sat.info.Stats.MissedHeartbeats = sat.missed
 		}
-		return false
+		return
 	}
 	wasUnhealthy := !sat.healthy
 	restarted := (sat.bootID != "" && oc.resp.BootID != "" && sat.bootID != oc.resp.BootID) ||
-		(sat.pushedHash != "" && oc.resp.ConfigHash == "")
+		(sat.pushed != nil && sat.pushed.hash != "" && oc.resp.ConfigHash == "")
 	if oc.resp.BootID != "" {
 		sat.bootID = oc.resp.BootID
 	}
@@ -639,6 +651,7 @@ func (d *Daemon) applySatelliteOutcomeLocked(oc pingOutcome, now time.Time) (sch
 	sat.configHash = oc.resp.ConfigHash
 	sat.leaderEpoch = oc.resp.LeaderEpoch
 	sat.schedEpoch = oc.resp.SchedulerEpoch
+	sat.needsConfig = oc.resp.NeedsConfig
 	info := oc.resp.Info
 	info.Name = sat.cfg.Name
 	info.Role = sat.cfg.Role
@@ -655,13 +668,32 @@ func (d *Daemon) applySatelliteOutcomeLocked(oc pingOutcome, now time.Time) (sch
 		if restarted {
 			d.logger.Info("detected satellite restart; clearing pushed markers for re-sync",
 				"satellite", sat.cfg.Name, "role", sat.cfg.Role, "boot_id", oc.resp.BootID)
-			if sat.cfg.Role == domain.RoleScheduler {
-				schedRestarted = true
-			}
+			sat.epoch = 0
 		}
 		sat.clearPushed()
 	}
-	return schedRestarted
+}
+
+// assignEpochsLocked gives a new epoch to the Schedulers whose hosts change hands, and to those
+// that report being out of step: just started, or refused by the database because it knows a
+// more recent owner.
+func (d *Daemon) assignEpochsLocked(failover failoverTransition) {
+	changed := make(map[string]bool)
+	for _, name := range slices.Concat(failover.demotedScheds, failover.promotedScheds) {
+		changed[name] = true
+	}
+	next := d.schedulerEpoch.Load() + 1
+	for name, sat := range d.satellites {
+		if sat.cfg.Role != domain.RoleScheduler {
+			continue
+		}
+		outOfStep := sat.healthy && (sat.epoch == 0 || sat.needsConfig || sat.schedEpoch > sat.epoch)
+		if changed[name] || outOfStep {
+			sat.epoch = next
+			sat.needsConfig = false
+			d.schedulerEpoch.Store(next)
+		}
+	}
 }
 
 func (d *Daemon) executePhase1Demotions(ctx context.Context, demoteJobs []pushJob, leaderEpoch int64) bool {
@@ -705,38 +737,29 @@ func (d *Daemon) executePhase1Demotions(ctx context.Context, demoteJobs []pushJo
 	return true
 }
 
-func (d *Daemon) planPhase2Pushes(oldSchedEpoch, leaderEpoch int64, schedRestarted bool, failover failoverTransition) phase2Plan {
+func (d *Daemon) planPhase2Pushes(leaderEpoch int64, failover failoverTransition) phase2Plan {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	schedEpoch := d.schedulerEpoch.Load()
-	if len(failover.demotedScheds) > 0 || len(failover.promotedScheds) > 0 || schedRestarted {
-		if schedEpoch <= oldSchedEpoch {
-			schedEpoch = oldSchedEpoch + 1
-		}
-		d.schedulerEpoch.Store(schedEpoch)
-	}
+	d.assignEpochsLocked(failover)
 
 	cfg := d.cfg
 	hbLeaseTTL := d.heartbeatLeaseTTL()
 	activeScheds := d.activeSatellitesByRoleLocked(domain.RoleScheduler)
-	plan := buildConsistentDispatchPlan(cfg, activeScheds)
+	newHostOwners := d.hostOwnersLocked(activeScheds)
+	slicesOf := sync.OnceValue(func() map[string]domain.RealmConfigSlice { return cfg.BuildDispatchPlan(activeScheds) })
 	hostRoutes := make(map[string]string, len(cfg.Hosts))
-	newHostOwners := make(map[string]string, len(cfg.Hosts))
 	schedURLs := make(map[string]string, len(activeScheds))
 	for _, sc := range activeScheds {
 		schedURLs[sc.Name] = d.peerBaseURL(sc.Name, sc.Address, sc.Port)
 	}
-	for owner, slice := range plan {
-		u := schedURLs[owner]
-		for _, h := range slice.Hosts {
-			hostRoutes[h.Name] = u
-			newHostOwners[h.Name] = owner
-		}
+	for host, owner := range newHostOwners {
+		hostRoutes[host] = schedURLs[owner]
 	}
-	d.hostRoutes = hostRoutes
-	peers := d.buildPeerDirectoryLocked(hostRoutes, leaderEpoch, schedEpoch)
+	peers := d.buildPeerDirectoryLocked(hostRoutes, leaderEpoch)
 	peersHash := hashPeerDirectory(peers)
+	schedulerPeersHash := hashPeerDirectory(schedulerPeers(peers))
+	sole := d.opts.SingleInstance && d.countSchedulersLocked() == 1
 
 	gainedScheds := make(map[string]bool)
 	lostScheds := make(map[string]bool)
@@ -770,10 +793,19 @@ func (d *Daemon) planPhase2Pushes(oldSchedEpoch, leaderEpoch int64, schedRestart
 	}
 	sort.Strings(satNames)
 
-	out := phase2Plan{peersHash: peersHash, lostTo: lostTo}
+	out := phase2Plan{hostRoutes: hostRoutes, lostTo: lostTo}
 	for _, name := range satNames {
 		sat := d.satellites[name]
-		if !sat.needsPush(cfg.Hash, peersHash, leaderEpoch, schedEpoch) {
+		want := pushedConfig{
+			hash: cfg.Hash, peersHash: peersHash, active: sat.active,
+			leaderEpoch: leaderEpoch, schedEpoch: d.schedulerEpoch.Load(),
+		}
+		rebalanced := false
+		if sat.cfg.Role == domain.RoleScheduler {
+			want.peersHash, want.schedEpoch, want.sole = schedulerPeersHash, sat.epoch, sole
+			rebalanced = sat.healthy && (gainedScheds[name] || lostScheds[name])
+		}
+		if !rebalanced && !sat.needsPush(want) {
 			continue
 		}
 		req := rpc.PushConfigRequest{
@@ -783,11 +815,12 @@ func (d *Daemon) planPhase2Pushes(oldSchedEpoch, leaderEpoch int64, schedRestart
 			Modules:           cloneModuleNames(sat.cfg.Modules),
 			Peers:             peers,
 			HeartbeatLeaseTTL: hbLeaseTTL,
-			LeaderEpoch:       leaderEpoch,
-			SchedulerEpoch:    schedEpoch,
+			LeaderEpoch:       want.leaderEpoch,
+			SchedulerEpoch:    want.schedEpoch,
+			SoleScheduler:     want.sole,
 		}
 		if sat.cfg.Role == domain.RoleScheduler && sat.active {
-			if slice, ok := plan[sat.cfg.Name]; ok {
+			if slice, ok := slicesOf()[sat.cfg.Name]; ok {
 				sl := slice
 				req.Slice = &sl
 			}
@@ -797,6 +830,7 @@ func (d *Daemon) planPhase2Pushes(oldSchedEpoch, leaderEpoch int64, schedRestart
 			role: sat.cfg.Role,
 			url:  d.peerBaseURL(sat.cfg.Name, sat.cfg.Address, sat.cfg.Port),
 			req:  req,
+			want: want,
 		}
 		switch sat.cfg.Role {
 		case domain.RoleBroker:
@@ -814,8 +848,37 @@ func (d *Daemon) planPhase2Pushes(oldSchedEpoch, leaderEpoch int64, schedRestart
 	return out
 }
 
+func (d *Daemon) countSchedulersLocked() int {
+	n := 0
+	for _, sat := range d.satellites {
+		if sat.cfg.Role == domain.RoleScheduler {
+			n++
+		}
+	}
+	return n
+}
+
+// schedulerPeers is the part of the directory a Scheduler uses: where to read saved state.
+func schedulerPeers(all rpc.PeerDirectory) rpc.PeerDirectory {
+	out := rpc.PeerDirectory{BrokerURL: all.BrokerURL, Brokers: slices.Clone(all.Brokers)}
+	for i := range out.Brokers {
+		out.Brokers[i].LeaderEpoch, out.Brokers[i].SchedulerEpoch = 0, 0
+	}
+	return out
+}
+
+func allSucceeded(flags []bool) bool {
+	for _, ok := range flags {
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, plan phase2Plan) {
 	failedGainers := make(map[string]bool)
+	allOK := true
 
 	// Phase 2a: push FIRST to Schedulers that are gaining hosts so they hydrate
 	// retained state from Broker before any losing Scheduler issues a Postgres DELETE.
@@ -824,10 +887,11 @@ func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, pla
 			return
 		}
 		ok2a, _ := d.executePushJobs(ctx, plan.phase2a)
-		d.recordSucceededPushes(plan.phase2a, ok2a, plan.peersHash)
+		d.recordSucceededPushes(plan.phase2a, ok2a)
 		for i, ok := range ok2a {
 			if !ok {
 				failedGainers[plan.phase2a[i].name] = true
+				allOK = false
 			}
 		}
 	}
@@ -849,6 +913,7 @@ func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, pla
 				if blockedBy != "" {
 					d.logger.Warn("deferring scheduler push because gaining scheduler failed in phase 2a",
 						"scheduler", job.name, "gainer", blockedBy)
+					allOK = false
 					continue
 				}
 			}
@@ -859,7 +924,10 @@ func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, pla
 				return
 			}
 			ok2b, _ := d.executePushJobs(ctx, runnable2b)
-			d.recordSucceededPushes(runnable2b, ok2b, plan.peersHash)
+			d.recordSucceededPushes(runnable2b, ok2b)
+			if !allSucceeded(ok2b) {
+				allOK = false
+			}
 		}
 	}
 
@@ -873,11 +941,20 @@ func (d *Daemon) executePhase2Pushes(ctx context.Context, leaderEpoch int64, pla
 			return
 		}
 		okBrk, _ := d.executePushJobs(ctx, plan.brokerPushes)
-		d.recordSucceededPushes(plan.brokerPushes, okBrk, plan.peersHash)
+		d.recordSucceededPushes(plan.brokerPushes, okBrk)
+		if !allSucceeded(okBrk) {
+			allOK = false
+		}
+	}
+
+	if allOK && plan.hostRoutes != nil {
+		d.mu.Lock()
+		d.hostRoutes = plan.hostRoutes
+		d.mu.Unlock()
 	}
 }
 
-func (d *Daemon) recordSucceededPushes(jobs []pushJob, succeeded []bool, peersHash string) {
+func (d *Daemon) recordSucceededPushes(jobs []pushJob, succeeded []bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for i, p := range jobs {
@@ -885,13 +962,8 @@ func (d *Daemon) recordSucceededPushes(jobs []pushJob, succeeded []bool, peersHa
 			continue
 		}
 		if sat, ok := d.satellites[p.name]; ok {
-			sat.pushed = true
+			sat.pushed = &p.want
 			sat.configHash = p.req.ConfigHash
-			sat.pushedHash = p.req.ConfigHash
-			sat.pushedPeersHash = peersHash
-			sat.pushedActive = p.req.Active
-			sat.pushedEpoch = p.req.LeaderEpoch
-			sat.pushedSchedEpoch = p.req.SchedulerEpoch
 			sat.info.Active = p.req.Active
 			sat.info.ConfigHash = p.req.ConfigHash
 		}
@@ -941,9 +1013,12 @@ func (d *Daemon) executePushJobs(ctx context.Context, jobs []pushJob) ([]bool, [
 }
 
 // applyFailoverLocked promotes 1 healthy spare per unhealthy primary in each (role, realm)
-// and demotes excess spares when primaries recover.
+// and demotes excess spares when primaries recover. Schedulers that nobody can replace keep
+// their role even when they do not answer: they may well be working, and taking their hosts
+// away would only stop them.
 func (d *Daemon) applyFailoverLocked() failoverTransition {
 	var res failoverTransition
+	want := make(map[string]bool, len(d.satellites))
 	type groupKey struct {
 		role  domain.DaemonRole
 		realm string
@@ -1010,12 +1085,24 @@ func (d *Daemon) applyFailoverLocked() failoverTransition {
 		}
 
 		for _, m := range members {
-			var wantActive bool
-			if !m.cfg.Spare {
-				wantActive = primaryWantActive[m.cfg.Name]
+			if m.cfg.Spare {
+				want[m.cfg.Name] = promoteSpares[m.cfg.Name]
 			} else {
-				wantActive = promoteSpares[m.cfg.Name]
+				want[m.cfg.Name] = primaryWantActive[m.cfg.Name]
 			}
+		}
+	}
+
+	schedulerLeft := false
+	for name, sat := range d.satellites {
+		schedulerLeft = schedulerLeft || (sat.cfg.Role == domain.RoleScheduler && sat.healthy && want[name])
+	}
+	for _, k := range groupKeys {
+		if k.role == domain.RoleScheduler && !schedulerLeft {
+			continue
+		}
+		for _, m := range groups[k] {
+			wantActive := want[m.cfg.Name]
 			if m.active != wantActive {
 				d.logger.Info("satellite role state changed", "satellite", m.cfg.Name, "role", m.cfg.Role, "realm", m.cfg.Realm, "spare", m.cfg.Spare, "active", wantActive)
 				if m.cfg.Role == domain.RoleScheduler {
@@ -1031,7 +1118,6 @@ func (d *Daemon) applyFailoverLocked() failoverTransition {
 				m.active = wantActive
 				m.info.Active = wantActive
 				m.clearPushed()
-				res.changed = true
 			}
 		}
 	}
@@ -1045,10 +1131,10 @@ func (d *Daemon) activeSatellitesByRoleLocked(role domain.DaemonRole) []domain.S
 			out = append(out, sat.cfg)
 		}
 	}
-	// Fallback on initial boot before first failed ping so config dispatch still knows primaries.
+	// Before the first answers, or when none answers and nobody can replace them.
 	if len(out) == 0 {
 		for _, sat := range d.satellites {
-			if sat.cfg.Role == role && !sat.cfg.Spare {
+			if sat.cfg.Role == role && sat.active {
 				out = append(out, sat.cfg)
 			}
 		}
@@ -1095,7 +1181,8 @@ func (d *Daemon) updatePeerArbiterStateLocked(peerURL string, resp *rpc.PingResp
 	}
 }
 
-func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string, leaderEpoch, schedEpoch int64) rpc.PeerDirectory {
+func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string, leaderEpoch int64) rpc.PeerDirectory {
+	schedEpoch := d.schedulerEpoch.Load()
 	routesCopy := make(map[string]string, len(hostRoutes))
 	for k, v := range hostRoutes {
 		routesCopy[k] = v
@@ -1170,6 +1257,9 @@ func (d *Daemon) buildPeerDirectoryLocked(hostRoutes map[string]string, leaderEp
 		}
 		switch sat.cfg.Role {
 		case domain.RoleScheduler:
+			// One that nobody replaces stays the one to ask, even if the Arbiter cannot reach it.
+			ep.Active = sat.active && (sat.healthy || sat.everHealthy)
+			ep.SchedulerEpoch = sat.epoch
 			dir.Schedulers = append(dir.Schedulers, ep)
 		case domain.RolePoller:
 			dir.Pollers = append(dir.Pollers, ep)

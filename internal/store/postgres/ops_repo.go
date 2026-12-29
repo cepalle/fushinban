@@ -44,11 +44,12 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	pg := textenc.SanitizeUTF8
 	if hostName != "" {
-		conds = append(conds, "host_name = "+arg(hostName))
+		conds = append(conds, "host_name = "+arg(pg(hostName)))
 	}
 	if serviceDesc != "" {
-		conds = append(conds, "service_desc = "+arg(serviceDesc))
+		conds = append(conds, "service_desc = "+arg(pg(serviceDesc)))
 	}
 	if activeOnly {
 		conds = append(conds, "cancelled = FALSE AND end_time > NOW()")
@@ -102,11 +103,12 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	pg := textenc.SanitizeUTF8
 	if hostName != "" {
-		conds = append(conds, "host_name = "+arg(hostName))
+		conds = append(conds, "host_name = "+arg(pg(hostName)))
 	}
 	if serviceDesc != "" {
-		conds = append(conds, "service_desc = "+arg(serviceDesc))
+		conds = append(conds, "service_desc = "+arg(pg(serviceDesc)))
 	}
 	if activeOnly {
 		conds = append(conds, "active = TRUE AND (expires_at IS NULL OR expires_at > NOW())")
@@ -154,7 +156,7 @@ func upsertCommentExec(ctx context.Context, execFn execFunc, c domain.Comment) e
 }
 
 func (s *Store) DeleteComment(ctx context.Context, id string) error {
-	_, err := s.pool.Exec(ctx, "DELETE FROM comments WHERE id = $1", id)
+	_, err := s.pool.Exec(ctx, "DELETE FROM comments WHERE id = $1", textenc.SanitizeUTF8(id))
 	return err
 }
 
@@ -165,11 +167,12 @@ func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) 
 		args = append(args, v)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	pg := textenc.SanitizeUTF8
 	if hostName != "" {
-		conds = append(conds, "host_name = "+arg(hostName))
+		conds = append(conds, "host_name = "+arg(pg(hostName)))
 	}
 	if serviceDesc != "" {
-		conds = append(conds, "service_desc = "+arg(serviceDesc))
+		conds = append(conds, "service_desc = "+arg(pg(serviceDesc)))
 	}
 	sql := "SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at FROM comments"
 	if len(conds) > 0 {
@@ -347,9 +350,13 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	cleanHosts := make([]string, len(hostNames))
+	for i, h := range hostNames {
+		cleanHosts[i] = textenc.SanitizeUTF8(h)
+	}
 	var rows pgx.Rows
-	if len(hostNames) > 0 {
-		rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = ANY($1) ORDER BY hs.name ASC", hostNames)
+	if len(cleanHosts) > 0 {
+		rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = ANY($1) ORDER BY hs.name ASC", cleanHosts)
 	} else {
 		rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" ORDER BY hs.name ASC")
 	}
@@ -370,8 +377,8 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 	}
 	rows.Close()
 
-	if len(hostNames) > 0 {
-		rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = ANY($1) ORDER BY ss.host_name ASC, ss.description ASC", hostNames)
+	if len(cleanHosts) > 0 {
+		rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = ANY($1) ORDER BY ss.host_name ASC, ss.description ASC", cleanHosts)
 	} else {
 		rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" ORDER BY ss.host_name ASC, ss.description ASC")
 	}
@@ -392,13 +399,13 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 	}
 	rows.Close()
 
-	if len(hostNames) > 0 {
+	if len(cleanHosts) > 0 {
 		rows, err = tx.Query(ctx, `
 			SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
 			FROM downtimes
 			WHERE cancelled = FALSE AND end_time > NOW() AND host_name = ANY($1)
 			ORDER BY start_time DESC, id ASC
-		`, hostNames)
+		`, cleanHosts)
 	} else {
 		rows, err = tx.Query(ctx, `
 			SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
@@ -426,13 +433,13 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 	}
 	rows.Close()
 
-	if len(hostNames) > 0 {
+	if len(cleanHosts) > 0 {
 		rows, err = tx.Query(ctx, `
 			SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
 			FROM acknowledgements
 			WHERE active = TRUE AND (expires_at IS NULL OR expires_at > NOW()) AND host_name = ANY($1)
 			ORDER BY created_at DESC, id ASC
-		`, hostNames)
+		`, cleanHosts)
 	} else {
 		rows, err = tx.Query(ctx, `
 			SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
@@ -460,13 +467,13 @@ func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.R
 	}
 	rows.Close()
 
-	if len(hostNames) > 0 {
+	if len(cleanHosts) > 0 {
 		rows, err = tx.Query(ctx, `
 			SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
 			FROM comments
 			WHERE host_name = ANY($1)
 			ORDER BY created_at DESC, id ASC
-		`, hostNames)
+		`, cleanHosts)
 	} else {
 		rows, err = tx.Query(ctx, `
 			SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
@@ -552,7 +559,7 @@ func (s *Store) ListContactDowntimes(ctx context.Context, contactName string, ac
 		return fmt.Sprintf("$%d", len(args))
 	}
 	if contactName != "" {
-		conds = append(conds, "contact_name = "+arg(contactName))
+		conds = append(conds, "contact_name = "+arg(textenc.SanitizeUTF8(contactName)))
 	}
 	if activeOnly {
 		conds = append(conds, "cancelled = FALSE AND end_time > NOW()")
@@ -617,7 +624,7 @@ func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int)
 			WHERE path = $1
 			ORDER BY created_at DESC, id DESC
 			LIMIT $2
-		`, path, limit)
+		`, textenc.SanitizeUTF8(path), limit)
 	} else {
 		rows, err = s.pool.Query(ctx, `
 			SELECT id, path, content, previous_content, author, message, sha256, created_at

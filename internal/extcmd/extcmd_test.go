@@ -656,4 +656,23 @@ func TestParseExternalCommandWithTime(t *testing.T) {
 	if cmd2.Timestamp.IsZero() {
 		t.Fatal("expected non-zero Timestamp when now is zero")
 	}
+
+	// Regression checks: interval overflow/range, unix timestamp bounds, strict 0/1 bools, forced svc check time.
+	forced, err := ParseExternalCommand("[1700000000] SCHEDULE_FORCED_SVC_CHECK;web-01;HTTP;1700000120", "pipe")
+	if err != nil || forced.StartTime == nil || forced.StartTime.Unix() != 1700000120 {
+		t.Fatalf("SCHEDULE_FORCED_SVC_CHECK check_time mismatch: err=%v cmd=%+v", err, forced)
+	}
+	for _, bad := range []string{
+		"CHANGE_NORMAL_HOST_CHECK_INTERVAL;web-01;1e308",
+		"CHANGE_NORMAL_HOST_CHECK_INTERVAL;web-01;99999999",
+		"[-1] ENABLE_HOST_CHECK;web-01",
+		"[253402300800] ENABLE_HOST_CHECK;web-01",
+		"[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;true;1;alice;msg",
+		"[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;2;1;alice;msg",
+		"[1700000000] ADD_HOST_COMMENT;web-01;yes;alice;msg",
+	} {
+		if _, err := ParseExternalCommand(bad, "pipe"); err == nil {
+			t.Errorf("expected error for invalid command %q", bad)
+		}
+	}
 }

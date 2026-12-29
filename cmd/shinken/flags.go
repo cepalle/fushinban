@@ -219,6 +219,7 @@ func addTLSFlags(fs *flag.FlagSet) *rpc.TLSConfig {
 type rpcSecurityFlags struct {
 	Token            string
 	RoleTokensRaw    string
+	MetricsToken     string
 	AllowLoopback    bool
 	TLS              *rpc.TLSConfig
 	DevMode          bool
@@ -233,6 +234,7 @@ func addRPCTokenAndTLSFlags(fs *flag.FlagSet) *rpcSecurityFlags {
 	}
 	fs.StringVar(&cfg.Token, "token", envStr("SHINKEN_RPC_TOKEN", ""), "shared inter-daemon RPC token")
 	fs.StringVar(&cfg.RoleTokensRaw, "rpc-role-tokens", envStr("SHINKEN_RPC_ROLE_TOKENS", ""), "comma-separated per-role RPC tokens (arbiter=tok1,scheduler=tok2,...)")
+	fs.StringVar(&cfg.MetricsToken, "metrics-token", envStr("SHINKEN_METRICS_TOKEN", ""), "secret accepted by GET /metrics, as a bearer token or X-Metrics-Token (required on the public API when set)")
 	fs.BoolVar(&cfg.AllowLoopback, "rpc-allow-loopback", envBool("SHINKEN_RPC_ALLOW_LOOPBACK", true), "allow unauthenticated RPC from loopback when no tokens or mTLS CA are configured")
 	return cfg
 }
@@ -254,6 +256,7 @@ func (c *rpcSecurityFlags) buildAuthOptions() (rpc.AuthOptions, error) {
 		AllowLoopback: c.AllowLoopback,
 		RequireMTLS:   strings.TrimSpace(c.TLS.CAFile) != "",
 		RoleTokens:    roleTokens,
+		MetricsToken:  strings.TrimSpace(c.MetricsToken),
 	}, nil
 }
 
@@ -299,18 +302,21 @@ type apiFlags struct {
 	OIDCOperatorGroups    string
 	OIDCDefaultRole       string
 	OIDCDisplayName       string
+	OIDCAllowFormPost     bool
+	OIDCAllowHS256        bool
 	OIDCAllowInsecureHTTP bool
 	OIDCAllowedCIDRs      string
 	PacksDir              string
 	DiscoveryAllowedCIDRs string
 
+	oidcFlagsBound bool
 	discoveryCIDRs []netip.Prefix
 	oidcCIDRs      []netip.Prefix
 	cidrsValidated bool
 }
 
 func addAPIFlags(fs *flag.FlagSet) *apiFlags {
-	cfg := &apiFlags{}
+	cfg := &apiFlags{oidcFlagsBound: true}
 	fs.StringVar(&cfg.Addr, "api-addr", envStr("SHINKEN_API_ADDR", ":8090"), "public HTTP API listen address")
 	fs.StringVar(&cfg.TLSCert, "api-tls-cert", envStr("SHINKEN_API_TLS_CERT", ""), "path to public API TLS certificate PEM")
 	fs.StringVar(&cfg.TLSKey, "api-tls-key", envStr("SHINKEN_API_TLS_KEY", ""), "path to public API TLS private key PEM")
@@ -319,7 +325,6 @@ func addAPIFlags(fs *flag.FlagSet) *apiFlags {
 	fs.BoolVar(&cfg.DevMode, "dev-mode", envBool("SHINKEN_DEV_MODE", false), "enable development mode (relaxes JWT secret, cookie, and RPC checks)")
 	fs.BoolVar(&cfg.AllowInsecureRPC, "allow-insecure-rpc", envBool("SHINKEN_ALLOW_INSECURE_RPC", false), "allow unauthenticated RPC on non-loopback addresses (unsafe in production)")
 	fs.BoolVar(&cfg.AllowInsecureCookies, "allow-insecure-cookies", envBool("SHINKEN_ALLOW_INSECURE_COOKIES", false), "omit Secure attribute on session/OIDC cookies (auto-enabled with --dev-mode)")
-	fs.StringVar(&cfg.MetricsToken, "metrics-token", envStr("SHINKEN_METRICS_TOKEN", ""), "bearer/X-Metrics-Token secret required for GET /metrics")
 	fs.BoolVar(&cfg.ProtectMetrics, "protect-metrics", envBool("SHINKEN_PROTECT_METRICS", false), "require authentication for GET /metrics")
 	fs.StringVar(&cfg.JWTSecret, "jwt-secret", envStr("SHINKEN_JWT_SECRET", ""), "JWT signing secret (>=32 bytes required unless --dev-mode)")
 	fs.StringVar(&cfg.JWTPreviousSecret, "jwt-previous-secret", envStr("SHINKEN_JWT_PREVIOUS_SECRET", ""), "optional previous JWT signing secret accepted during key rotation")
@@ -337,6 +342,8 @@ func addAPIFlags(fs *flag.FlagSet) *apiFlags {
 	fs.StringVar(&cfg.OIDCOperatorGroups, "oidc-operator-groups", envStr("SHINKEN_OIDC_OPERATOR_GROUPS", ""), "comma-separated OIDC groups mapped to operator role")
 	fs.StringVar(&cfg.OIDCDefaultRole, "oidc-default-role", envStr("SHINKEN_OIDC_DEFAULT_ROLE", ""), "default role for OIDC users without matching groups")
 	fs.StringVar(&cfg.OIDCDisplayName, "oidc-display-name", envStr("SHINKEN_OIDC_DISPLAY_NAME", ""), "OIDC provider display name in login UI")
+	fs.BoolVar(&cfg.OIDCAllowFormPost, "oidc-allow-form-post", envBool("SHINKEN_OIDC_ALLOW_FORM_POST", false), "allow cross-site form_post OIDC callbacks (sets SameSite=None; Secure)")
+	fs.BoolVar(&cfg.OIDCAllowHS256, "oidc-allow-hs256", envBool("SHINKEN_OIDC_ALLOW_HS256", false), "allow HS256-signed OIDC ID tokens (requires client secret; default requires RS256/ES256)")
 	fs.BoolVar(&cfg.OIDCAllowInsecureHTTP, "oidc-allow-insecure-http", envBool("SHINKEN_OIDC_ALLOW_INSECURE_HTTP", false), "allow http:// OIDC provider endpoints (development only)")
 	fs.StringVar(&cfg.OIDCAllowedCIDRs, "oidc-allowed-cidrs", envStr("SHINKEN_OIDC_ALLOWED_CIDRS", ""), "comma-separated CIDRs permitted for outbound OIDC provider requests")
 	fs.StringVar(&cfg.PacksDir, "packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs overlaid onto built-in packs")
@@ -355,6 +362,12 @@ func (c *apiFlags) oidcConfig() *api.OIDCConfig {
 			allowedCIDRs = parsed
 		}
 	}
+	allowFormPost := c.OIDCAllowFormPost
+	allowHS256 := c.OIDCAllowHS256
+	if !c.oidcFlagsBound {
+		allowFormPost = allowFormPost || envBool("SHINKEN_OIDC_ALLOW_FORM_POST", false)
+		allowHS256 = allowHS256 || envBool("SHINKEN_OIDC_ALLOW_HS256", false)
+	}
 	return &api.OIDCConfig{
 		IssuerURL:            c.OIDCIssuerURL,
 		ClientID:             c.OIDCClientID,
@@ -367,10 +380,9 @@ func (c *apiFlags) oidcConfig() *api.OIDCConfig {
 		DisplayName:          c.OIDCDisplayName,
 		AllowInsecureHTTP:    c.OIDCAllowInsecureHTTP,
 		AllowInsecureCookies: c.effectiveAllowInsecureCookies(),
-		// Preserve OIDC env pass-through flags (also read by api.OIDCConfigFromEnv).
-		AllowFormPost: envBool("SHINKEN_OIDC_ALLOW_FORM_POST", false),
-		AllowHS256:    envBool("SHINKEN_OIDC_ALLOW_HS256", false),
-		AllowedCIDRs:  append([]netip.Prefix(nil), allowedCIDRs...),
+		AllowFormPost:        allowFormPost,
+		AllowHS256:           allowHS256,
+		AllowedCIDRs:         append([]netip.Prefix(nil), allowedCIDRs...),
 	}
 }
 
@@ -607,6 +619,12 @@ func (c *nscaFlags) prepare() (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, 
 func (c *nscaFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, err error) {
 	if strings.TrimSpace(c.Addr) == "" {
 		return nil, nil, nil
+	}
+	if c.Encryption == nsca.EncryptXOR && strings.TrimSpace(c.Password) == "" {
+		return nil, nil, fmt.Errorf("refusing to start NSCA listener with --nsca-encryption=%d (XOR) and empty --nsca-password / SHINKEN_NSCA_PASSWORD", nsca.EncryptXOR)
+	}
+	if c.Encryption == nsca.EncryptXOR && strings.TrimSpace(c.Password) == "" {
+		return nil, nil, fmt.Errorf("refusing to start NSCA listener with --nsca-encryption=%d (XOR) and empty --nsca-password / SHINKEN_NSCA_PASSWORD", nsca.EncryptXOR)
 	}
 	allowedCIDRs, err = parseCIDRList(c.AllowedCIDRs)
 	if err != nil {

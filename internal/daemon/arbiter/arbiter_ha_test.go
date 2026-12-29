@@ -473,8 +473,8 @@ func TestArbiter_LeaseFencingMonotonicEpochsAndReleaseOnShutdown(t *testing.T) {
 	lastPush := pushes[len(pushes)-1]
 	pushCountAfterTakeover := len(pushes)
 	mu.Unlock()
-	if lastPush.LeaderEpoch != 2 || lastPush.SchedulerEpoch != 7 {
-		t.Fatalf("expected arb2 takeover push LeaderEpoch=2 SchedulerEpoch=7, got %d/%d", lastPush.LeaderEpoch, lastPush.SchedulerEpoch)
+	if lastPush.LeaderEpoch != 2 || lastPush.SchedulerEpoch != 8 {
+		t.Fatalf("expected arb2 takeover push LeaderEpoch=2 SchedulerEpoch=8, got %d/%d", lastPush.LeaderEpoch, lastPush.SchedulerEpoch)
 	}
 
 	// arb1 reconciling while arb2 holds lease stays stepped down and does not push.
@@ -805,10 +805,10 @@ func TestArbiter_ConfineConfigPathSymlinkEscapeAndCopyDir(t *testing.T) {
 			}
 			defer func() { _ = os.Remove(escapeDir) }()
 
-			if _, _, cerr := confineConfigPath(cfgDir, "escape_dir/secret.cfg"); !errors.Is(cerr, errInvalidConfigPath) {
+			if _, cerr := confineConfigPath(cfgDir, "escape_dir/secret.cfg"); !errors.Is(cerr, errInvalidConfigPath) {
 				t.Fatalf("expected errInvalidConfigPath for existing file via escaping junction, got %v", cerr)
 			}
-			if _, _, cerr := confineConfigPath(cfgDir, "escape_dir/new_pwn.cfg"); !errors.Is(cerr, errInvalidConfigPath) {
+			if _, cerr := confineConfigPath(cfgDir, "escape_dir/new_pwn.cfg"); !errors.Is(cerr, errInvalidConfigPath) {
 				t.Fatalf("expected errInvalidConfigPath for non-existent file via escaping junction, got %v", cerr)
 			}
 			stageErrDir := t.TempDir()
@@ -826,7 +826,7 @@ func TestArbiter_ConfineConfigPathSymlinkEscapeAndCopyDir(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outsideDir, "secret.cfg"), escapeFile); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := confineConfigPath(cfgDir, "escape.cfg"); !errors.Is(err, errInvalidConfigPath) {
+	if _, err := confineConfigPath(cfgDir, "escape.cfg"); !errors.Is(err, errInvalidConfigPath) {
 		t.Fatalf("expected errInvalidConfigPath for escaping file symlink, got %v", err)
 	}
 
@@ -835,7 +835,7 @@ func TestArbiter_ConfineConfigPathSymlinkEscapeAndCopyDir(t *testing.T) {
 	if err := os.Symlink(outsideDir, escapeDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := confineConfigPath(cfgDir, "escape_dir/new_pwn.cfg"); !errors.Is(err, errInvalidConfigPath) {
+	if _, err := confineConfigPath(cfgDir, "escape_dir/new_pwn.cfg"); !errors.Is(err, errInvalidConfigPath) {
 		t.Fatalf("expected errInvalidConfigPath for non-existent file under escaping dir symlink, got %v", err)
 	}
 
@@ -844,7 +844,7 @@ func TestArbiter_ConfineConfigPathSymlinkEscapeAndCopyDir(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outsideDir, "does_not_exist.cfg"), danglingLink); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := confineConfigPath(cfgDir, "dangling.cfg"); !errors.Is(err, errInvalidConfigPath) {
+	if _, err := confineConfigPath(cfgDir, "dangling.cfg"); !errors.Is(err, errInvalidConfigPath) {
 		t.Fatalf("expected errInvalidConfigPath for dangling escaping symlink, got %v", err)
 	}
 
@@ -877,7 +877,7 @@ define host {
 		t.Fatal(err)
 	}
 
-	if _, _, err := confineConfigPath(cfgDir, "extra/linked.cfg"); err != nil {
+	if _, err := confineConfigPath(cfgDir, "extra/linked.cfg"); err != nil {
 		t.Fatalf("expected valid intra-ConfigDir symlink to be accepted, got %v", err)
 	}
 
@@ -1341,7 +1341,7 @@ define hostescalation {
 		{Name: "sched-2", Role: domain.RoleScheduler, Realm: "Global"},
 		{Name: "sched-3", Role: domain.RoleScheduler, Realm: "Global"},
 	}
-	plan3 := buildConsistentDispatchPlan(compiled, scheds3)
+	plan3 := compiled.BuildDispatchPlan(scheds3)
 	owners3 := make(map[string]string, numHosts)
 	totalHosts := 0
 	totalSvcs := 0
@@ -1382,7 +1382,7 @@ define hostescalation {
 
 	// Remove sched-3: ZERO hosts on sched-1 or sched-2 may reshuffle to each other!
 	scheds2 := scheds3[:2]
-	plan2 := buildConsistentDispatchPlan(compiled, scheds2)
+	plan2 := compiled.BuildDispatchPlan(scheds2)
 	owners2 := make(map[string]string, numHosts)
 	for sName, sl := range plan2 {
 		for _, h := range sl.Hosts {
@@ -1402,7 +1402,7 @@ define hostescalation {
 	scheds4 := append(append([]domain.SatelliteConfig(nil), scheds3...), domain.SatelliteConfig{
 		Name: "sched-4", Role: domain.RoleScheduler, Realm: "Global",
 	})
-	plan4 := buildConsistentDispatchPlan(compiled, scheds4)
+	plan4 := compiled.BuildDispatchPlan(scheds4)
 	owners4 := make(map[string]string, numHosts)
 	for sName, sl := range plan4 {
 		for _, h := range sl.Hosts {
@@ -2298,13 +2298,13 @@ func TestArbiter_LegacyPeerArbiterEpochAdoption(t *testing.T) {
 	}
 
 	primary.Reconcile(ctx)
-	if primary.LeaderEpoch() != 5 || primary.SchedulerEpoch() != 9 {
-		t.Fatalf("expected primary to adopt peer epochs 5/9, got %d/%d", primary.LeaderEpoch(), primary.SchedulerEpoch())
+	if primary.LeaderEpoch() != 5 || primary.SchedulerEpoch() != 10 {
+		t.Fatalf("expected primary to continue above peer epochs 5/9, got %d/%d", primary.LeaderEpoch(), primary.SchedulerEpoch())
 	}
 	mu.Lock()
-	if len(pushes) != 1 || pushes[0].LeaderEpoch != 5 || pushes[0].SchedulerEpoch != 9 {
+	if len(pushes) != 1 || pushes[0].LeaderEpoch != 5 || pushes[0].SchedulerEpoch != 10 {
 		mu.Unlock()
-		t.Fatalf("expected satellite push with adopted epochs 5/9, got %+v", pushes)
+		t.Fatalf("expected satellite push with epochs 5/10, got %+v", pushes)
 	}
 	mu.Unlock()
 }

@@ -20,6 +20,7 @@ func (d *Daemon) Handler() http.Handler {
 	roleAuth := rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOrBroker...)
 
 	mux.Handle("GET /rpc/ping", anyAuth(http.HandlerFunc(d.handlePing)))
+	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("GET /rpc/topology", roleAuth(http.HandlerFunc(d.handleTopology)))
 	mux.Handle("POST /rpc/reload", roleAuth(http.HandlerFunc(d.handleReload)))
 	mux.Handle("GET /rpc/impact-graph", roleAuth(http.HandlerFunc(d.handleImpactGraph)))
@@ -32,34 +33,13 @@ func (d *Daemon) Handler() http.Handler {
 }
 
 func (d *Daemon) handlePing(w http.ResponseWriter, _ *http.Request) {
-	snap := d.snapshot.Load()
-	active := d.activeAtomic.Load()
-	leaderEpoch := d.leaderEpoch.Load()
-	schedEpoch := d.schedulerEpoch.Load()
-	info := domain.DaemonInfo{
-		Name:          d.opts.Name,
-		Role:          domain.RoleArbiter,
-		Realm:         "All",
-		Address:       d.opts.Address,
-		Port:          d.opts.Port,
-		Spare:         d.opts.Spare,
-		Active:        active,
-		Healthy:       true,
-		ConfigHash:    snap.cfg.Hash,
-		Version:       d.opts.Version,
-		LastHeartbeat: d.clk.Now(),
-		StartedAt:     d.startedAt,
-		Stats: domain.DaemonStats{
-			HostCount:    len(snap.cfg.Hosts),
-			ServiceCount: len(snap.cfg.Services),
-		},
-	}
+	info := d.Info()
 	rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
 		Info:           info,
-		ConfigHash:     snap.cfg.Hash,
+		ConfigHash:     info.ConfigHash,
 		Stats:          info.Stats,
-		LeaderEpoch:    leaderEpoch,
-		SchedulerEpoch: schedEpoch,
+		LeaderEpoch:    d.leaderEpoch.Load(),
+		SchedulerEpoch: d.schedulerEpoch.Load(),
 	})
 }
 
@@ -154,9 +134,12 @@ func (d *Daemon) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.LeaderEpoch == 0 {
 		if rawEpoch := strings.TrimSpace(r.URL.Query().Get("leader_epoch")); rawEpoch != "" {
-			if ep, err := strconv.ParseInt(rawEpoch, 10, 64); err == nil {
-				req.LeaderEpoch = ep
+			ep, err := strconv.ParseInt(rawEpoch, 10, 64)
+			if err != nil {
+				rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid leader_epoch query parameter"})
+				return
 			}
+			req.LeaderEpoch = ep
 		}
 	}
 	resp, err := d.DeleteConfigFileWithRequest(r.Context(), req)

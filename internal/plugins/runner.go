@@ -108,6 +108,7 @@ type HybridRunner struct {
 	env                     PluginEnv
 	allowedDir              string
 	allowExternal           bool
+	allowExternalSet        bool
 	allowUnconfinedExternal bool
 	allowPowerShellBypass   bool
 	extraEnv                []string
@@ -153,7 +154,9 @@ func WithRunnerOptions(opts RunnerOptions) Option {
 func WithAllowedPluginDir(dir string) Option {
 	return func(r *HybridRunner) {
 		r.allowedDir = dir
-		r.allowExternal = dir != ""
+		if !r.allowExternalSet {
+			r.allowExternal = dir != ""
+		}
 	}
 }
 
@@ -161,6 +164,7 @@ func WithAllowedPluginDir(dir string) Option {
 func WithAllowExternal(allow bool) Option {
 	return func(r *HybridRunner) {
 		r.allowExternal = allow
+		r.allowExternalSet = true
 	}
 }
 

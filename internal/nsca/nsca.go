@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/textenc"
@@ -221,6 +222,14 @@ func (c *replayCache) pushBack(e replayEntry) {
 
 // checkAndRecord returns true if key was already seen and has not expired.
 func (c *replayCache) checkAndRecord(key replayKey, now time.Time, window time.Duration) bool {
+	replayed, _ := c.checkAndReserve(key, now, window)
+	return replayed
+}
+
+// checkAndReserve returns (true, zero) if key was already seen and has not expired.
+// Otherwise it records key and returns (false, recordedExp) so callers can roll back
+// on transient handler failure without creating a TOCTOU race.
+func (c *replayCache) checkAndReserve(key replayKey, now time.Time, window time.Duration) (bool, time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -233,7 +242,7 @@ func (c *replayCache) checkAndRecord(key replayKey, now time.Time, window time.D
 	}
 
 	if exp, exists := c.entries[key]; exists && now.Before(exp) {
-		return true
+		return true, time.Time{}
 	}
 
 	// Enforce hard memory cap by evicting oldest entries in O(1) each.
@@ -247,7 +256,15 @@ func (c *replayCache) checkAndRecord(key replayKey, now time.Time, window time.D
 	exp := now.Add(window)
 	c.entries[key] = exp
 	c.pushBack(replayEntry{key: key, expiresAt: exp})
-	return false
+	return false, exp
+}
+
+func (c *replayCache) rollback(key replayKey, exp time.Time) {
+	c.mu.Lock()
+	if curExp, ok := c.entries[key]; ok && curExp.Equal(exp) {
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
 }
 
 // Server implements the Nagios/Shinken NSCA v3 binary TCP passive check daemon,
@@ -672,7 +689,8 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 
 		// Hash canonical decoded fields so padding/post-NUL byte tampering cannot bypass replay protection.
 		rKey := computeReplayKey(pkt, binary.BigEndian.Uint32(raw[8:12]))
-		if s.replayGuard().checkAndRecord(rKey, pktNow, replayWindow) {
+		replayed, recordedExp := s.replayGuard().checkAndReserve(rKey, pktNow, replayWindow)
+		if replayed {
 			s.replayed.Add(1)
 			s.rejected.Add(1)
 			s.logger().Warn("nsca duplicate/replayed packet rejected",
@@ -689,6 +707,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			err := s.OnCheck(hCtx, pkt)
 			hCancel()
 			if err != nil {
+				s.replayGuard().rollback(rKey, recordedExp)
 				s.rejected.Add(1)
 				s.logger().Warn("nsca OnCheck handler failed", "host", pkt.HostName, "service", pkt.ServiceDesc, "err", err)
 				continue
@@ -739,8 +758,9 @@ func SendBatch(ctx context.Context, addr, password string, encryption int, pkts 
 	return SendBatchWithTLS(ctx, addr, password, encryption, nil, pkts)
 }
 
-// SendBatchWithTLS transmits multiple NSCA v3 packets over a single TCP or TLS connection
+// SendBatchWithTLS transmits multiple NSCA v3 packets over TCP or TLS connections
 // using derived per-packet IVs so the XOR keystream is never reused across packets.
+// Batches larger than DefaultMaxPacketsPerConn are chunked across fresh connections.
 func SendBatchWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
 	if err := validateEncryption(encryption); err != nil {
 		return err
@@ -757,6 +777,16 @@ func SendBatchWithTLS(ctx context.Context, addr, password string, encryption int
 		return nil
 	}
 
+	for start := 0; start < len(pkts); start += DefaultMaxPacketsPerConn {
+		end := min(start+DefaultMaxPacketsPerConn, len(pkts))
+		if err := sendChunkWithTLS(ctx, addr, password, encryption, tlsCfg, pkts[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sendChunkWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
 	var (
 		conn net.Conn
 		err  error
@@ -931,7 +961,11 @@ func copyNullTerminated(dst []byte, s string) {
 	}
 	maxLen := len(dst) - 1
 	if len(s) > maxLen {
-		s = s[:maxLen]
+		cut := maxLen
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut]
 	}
 	copy(dst, s)
 	dst[len(s)] = 0

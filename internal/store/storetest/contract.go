@@ -28,6 +28,7 @@ type FullStore interface {
 	store.CanonicalConfigStore
 	store.AuthSecurityStore
 	store.NotificationOutboxStore
+	store.FencingEpochStore
 }
 
 // Factory creates an isolated, clean store instance for a subtest and registers any
@@ -63,6 +64,12 @@ func RunContractSuite(t *testing.T, factory Factory) {
 	t.Run("NotificationOutbox", func(t *testing.T) {
 		testNotificationOutbox(t, factory(t))
 	})
+	t.Run("AlertOwnership", func(t *testing.T) {
+		testAlertOwnership(t, factory(t))
+	})
+	t.Run("AlertClaimRace", func(t *testing.T) {
+		testAlertClaimRace(t, factory(t))
+	})
 	t.Run("PerfdataDownsamplingCatalogAndRetention", func(t *testing.T) {
 		testPerfdataAndRetention(t, factory(t))
 	})
@@ -74,6 +81,9 @@ func RunContractSuite(t *testing.T, factory Factory) {
 	})
 	t.Run("SSETicketsCanonicalFencedSeedAndOutboxForHosts", func(t *testing.T) {
 		testTicketsCanonicalSeedAndOutboxHosts(t, factory(t))
+	})
+	t.Run("LiteralBackslashU0000AndUnsanitizedFilters", func(t *testing.T) {
+		testJSONNullAndUnsanitizedFilters(t, factory(t))
 	})
 }
 
@@ -703,99 +713,6 @@ func testCanonicalConfig(t *testing.T, st FullStore) {
 	}
 }
 
-func testNotificationOutbox(t *testing.T, st FullStore) {
-	ctx := context.Background()
-	now := time.Now().UTC()
-
-	req := domain.NotificationRequest{
-		ID:               "nreq-1",
-		ObjectType:       domain.ObjectHost,
-		HostName:         "db-1",
-		NotificationType: domain.NotificationProblem,
-		State:            "DOWN",
-		ContactName:      "oncall",
-		CommandName:      "notify-email",
-		CommandArgs:      []string{"/usr/bin/mail", "-s", "Alert"},
-	}
-
-	entry := store.OutboxEntry{
-		ID:             "ob-1",
-		IdempotencyKey: "sched-1:db-1:problem:1",
-		SchedulerName:  "sched-1",
-		Request:        req,
-		MaxAttempts:    2,
-		NextAttemptAt:  now.Add(-time.Second),
-	}
-	if err := st.EnqueueOutbox(ctx, entry); err != nil {
-		t.Fatalf("EnqueueOutbox: %v", err)
-	}
-	// Duplicate idempotency key must succeed idempotently without duplicating.
-	dup := entry
-	dup.ID = "ob-1-dup"
-	if err := st.EnqueueOutbox(ctx, dup); err != nil {
-		t.Fatalf("EnqueueOutbox duplicate idempotency_key: %v", err)
-	}
-
-	// Future entry should not be returned by LoadPendingOutbox yet.
-	if err := st.EnqueueOutbox(ctx, store.OutboxEntry{
-		ID:             "ob-future",
-		IdempotencyKey: "sched-1:db-1:problem:2",
-		SchedulerName:  "sched-1",
-		Request:        req,
-		MaxAttempts:    3,
-		NextAttemptAt:  now.Add(10 * time.Minute),
-	}); err != nil {
-		t.Fatalf("EnqueueOutbox future: %v", err)
-	}
-
-	pending, err := st.LoadPendingOutbox(ctx, "sched-1", 10)
-	if err != nil || len(pending) != 1 || pending[0].ID != "ob-1" {
-		t.Fatalf("LoadPendingOutbox mismatch: %+v err=%v", pending, err)
-	}
-	if !reflect.DeepEqual(pending[0].Request.CommandArgs, []string{"/usr/bin/mail", "-s", "Alert"}) {
-		t.Fatalf("outbox request CommandArgs round-trip mismatch: %+v", pending[0].Request)
-	}
-
-	// Attempt 1 fails -> still pending, attempts=1.
-	if err := st.MarkOutboxRetry(ctx, "ob-1", "smtp timeout", now.Add(-time.Second), false); err != nil {
-		t.Fatalf("MarkOutboxRetry 1: %v", err)
-	}
-	pending2, err := st.LoadPendingOutbox(ctx, "sched-1", 10)
-	if err != nil || len(pending2) != 1 || pending2[0].Attempts != 1 || pending2[0].LastError != "smtp timeout" {
-		t.Fatalf("LoadPendingOutbox after retry 1 mismatch: %+v err=%v", pending2, err)
-	}
-
-	// Attempt 2 fails -> hits max_attempts=2 -> automatically moves to dead_letter!
-	if err := st.MarkOutboxRetry(ctx, "ob-1", "smtp refused", now.Add(-time.Second), false); err != nil {
-		t.Fatalf("MarkOutboxRetry 2: %v", err)
-	}
-	pending3, err := st.LoadPendingOutbox(ctx, "sched-1", 10)
-	if err != nil || len(pending3) != 0 {
-		t.Fatalf("LoadPendingOutbox expected 0 after dead_letter, got %+v err=%v", pending3, err)
-	}
-
-	// Deliver another entry.
-	if err := st.EnqueueOutbox(ctx, store.OutboxEntry{
-		ID:             "ob-deliver",
-		IdempotencyKey: "sched-1:db-1:recovery:1",
-		SchedulerName:  "sched-1",
-		Request:        req,
-		NextAttemptAt:  now.Add(-time.Second),
-	}); err != nil {
-		t.Fatalf("EnqueueOutbox deliver: %v", err)
-	}
-	if err := st.MarkOutboxDelivered(ctx, "ob-deliver"); err != nil {
-		t.Fatalf("MarkOutboxDelivered: %v", err)
-	}
-	pending4, err := st.LoadPendingOutbox(ctx, "sched-1", 10)
-	if err != nil || len(pending4) != 0 {
-		t.Fatalf("LoadPendingOutbox expected 0 after delivered, got %+v err=%v", pending4, err)
-	}
-	if err := st.MarkOutboxDelivered(ctx, "ob-missing"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("MarkOutboxDelivered missing expected ErrNotFound, got %v", err)
-	}
-}
-
 func testPerfdataAndRetention(t *testing.T, st FullStore) {
 	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Second)
@@ -821,12 +738,22 @@ func testPerfdataAndRetention(t *testing.T, st FullStore) {
 	if err := st.InsertPerfdata(ctx, pts); err != nil {
 		t.Fatalf("InsertPerfdata 501 points: %v", err)
 	}
-	// Non-finite values must be rejected (memory ErrValidation, PG chk_perfdata_points_value_finite).
+	// Non-finite values in Value/Warn/Crit/Min/Max must all fail with store.ErrValidation.
 	for _, badVal := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
-		if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
-			{Time: now, HostName: "perf-ds-host", ServiceDesc: "CPU", Metric: "bad", Value: badVal, UOM: "%"},
-		}); err == nil {
-			t.Fatalf("InsertPerfdata(%v) expected error for non-finite value, got nil", badVal)
+		v := badVal
+		for _, tc := range []struct {
+			name string
+			pt   domain.PerfdataPoint
+		}{
+			{"value", domain.PerfdataPoint{Time: now, HostName: "perf-ds-host", ServiceDesc: "CPU", Metric: "bad", Value: badVal, UOM: "%"}},
+			{"warn", domain.PerfdataPoint{Time: now, HostName: "perf-ds-host", ServiceDesc: "CPU", Metric: "bad", Value: 1, Warn: &v, UOM: "%"}},
+			{"crit", domain.PerfdataPoint{Time: now, HostName: "perf-ds-host", ServiceDesc: "CPU", Metric: "bad", Value: 1, Crit: &v, UOM: "%"}},
+			{"min", domain.PerfdataPoint{Time: now, HostName: "perf-ds-host", ServiceDesc: "CPU", Metric: "bad", Value: 1, Min: &v, UOM: "%"}},
+			{"max", domain.PerfdataPoint{Time: now, HostName: "perf-ds-host", ServiceDesc: "CPU", Metric: "bad", Value: 1, Max: &v, UOM: "%"}},
+		} {
+			if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{tc.pt}); !errors.Is(err, store.ErrValidation) {
+				t.Fatalf("InsertPerfdata(%s=%v) expected ErrValidation, got %v", tc.name, badVal, err)
+			}
 		}
 	}
 
@@ -891,6 +818,37 @@ func testPerfdataAndRetention(t *testing.T, st FullStore) {
 		t.Fatalf("UpsertAcknowledgement old: %v", err)
 	}
 
+	if err := st.SaveDiscoveryRun(ctx, domain.DiscoveryRun{
+		ID: "disc-prune-old", Targets: "10.0.0.1", TriggeredBy: "ops",
+		StartedAt: oldStart, CompletedAt: oldStart,
+	}); err != nil {
+		t.Fatalf("SaveDiscoveryRun old: %v", err)
+	}
+	if err := st.SaveDiscoveryRun(ctx, domain.DiscoveryRun{
+		ID: "disc-prune-new", Targets: "10.0.0.2", TriggeredBy: "ops",
+		StartedAt: now, CompletedAt: now,
+	}); err != nil {
+		t.Fatalf("SaveDiscoveryRun new: %v", err)
+	}
+	if err := st.SaveConfigSnapshot(ctx, domain.ConfigSnapshot{
+		Hash: "snap-old-1", Source: "test", LoadedAt: oldStart.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("SaveConfigSnapshot old1: %v", err)
+	}
+	if err := st.SaveConfigSnapshot(ctx, domain.ConfigSnapshot{
+		Hash: "snap-old-latest", Source: "test", LoadedAt: oldStart,
+	}); err != nil {
+		t.Fatalf("SaveConfigSnapshot old-latest: %v", err)
+	}
+	for i := range 7 {
+		if _, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{
+			Path: "hosts/rev-prune.cfg", Content: fmt.Sprintf("v%d", i), Author: "ops",
+			SHA256: fmt.Sprintf("sha-%d", i), CreatedAt: oldStart.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatalf("SaveConfigRevision %d: %v", i, err)
+		}
+	}
+
 	stats, err := st.RunRetentionMaintenance(ctx, store.RetentionPolicy{
 		PerfdataDays:     1,
 		HourlyRollupDays: 30,
@@ -901,8 +859,26 @@ func testPerfdataAndRetention(t *testing.T, st FullStore) {
 	if err != nil {
 		t.Fatalf("RunRetentionMaintenance: %v", err)
 	}
-	if stats.LastRunAt == nil || stats.PrunedLastRun < 5 {
-		t.Fatalf("expected LastRunAt set and PrunedLastRun >= 5 (2 perf + 3 ops), got %+v", stats)
+	// Partition drop uses O(1) metadata estimates (which may lag in PG), so assert the exact
+	// batch-deleted rows (3 ops + 1 discovery + 1 snapshot + 2 revisions = 7) and verify raw perfdata is gone.
+	if stats.LastRunAt == nil || stats.PrunedLastRun < 7 {
+		t.Fatalf("expected LastRunAt set and PrunedLastRun >= 7 (3 ops + 1 disc + 1 snap + 2 revs), got %+v", stats)
+	}
+	rawExpired, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "ret-host", ServiceDesc: "PING", Metric: "rta",
+		From: closedHour, To: closedHour.Add(time.Hour),
+	})
+	if err != nil || len(rawExpired) != 0 {
+		t.Fatalf("expected expired raw perfdata pruned, got %+v err=%v", rawExpired, err)
+	}
+	if runs, err := st.ListDiscoveryRuns(ctx, 10); err != nil || len(runs) != 1 || runs[0].ID != "disc-prune-new" {
+		t.Fatalf("expected old discovery run pruned, got %+v err=%v", runs, err)
+	}
+	if snap, err := st.LatestConfigSnapshot(ctx); err != nil || snap.Hash != "snap-old-latest" {
+		t.Fatalf("expected latest config snapshot preserved, got %+v err=%v", snap, err)
+	}
+	if revs, err := st.ListConfigRevisions(ctx, "hosts/rev-prune.cfg", 20); err != nil || len(revs) != 5 {
+		t.Fatalf("expected latest 5 config revisions preserved per path, got len=%d err=%v", len(revs), err)
 	}
 
 	// Verify closed hour rolled up to avg=20, min=10, max=30 even after raw rows were pruned!
@@ -1088,6 +1064,29 @@ func testKeysetAndSubgraph(t *testing.T, st FullStore) {
 	if err != nil || len(capH)+len(capS) != 2 {
 		t.Fatalf("ListImpactSubgraph(maxNodes=2) mismatch: hosts=%d svcs=%d err=%v", len(capH), len(capS), err)
 	}
+
+	// Visited-child exclusion: parent lists "vc-a-child" in Impacts and also has static children
+	// "vc-a-child" and "vc-z-child". With maxNodes=3, "vc-z-child" must not be displaced by already-visited "vc-a-child".
+	for _, h := range []domain.HostStatus{
+		{Name: "vc-parent", Realm: "All", State: domain.HostDown, IsProblem: true, Impacts: []string{"vc-a-child"}, UpdatedAt: now},
+		{Name: "vc-a-child", Realm: "All", State: domain.HostUnreachable, Parents: []string{"vc-parent"}, UpdatedAt: now},
+		{Name: "vc-z-child", Realm: "All", State: domain.HostUnreachable, Parents: []string{"vc-parent"}, UpdatedAt: now},
+	} {
+		if err := st.UpsertHostStatus(ctx, h); err != nil {
+			t.Fatalf("UpsertHostStatus %s: %v", h.Name, err)
+		}
+	}
+	vcH, _, err := st.ListImpactSubgraph(ctx, "host:vc-parent", 3)
+	if err != nil {
+		t.Fatalf("ListImpactSubgraph visited-child: %v", err)
+	}
+	seenVC := map[string]bool{}
+	for _, h := range vcH {
+		seenVC[h.Name] = true
+	}
+	if !seenVC["vc-parent"] || !seenVC["vc-a-child"] || !seenVC["vc-z-child"] {
+		t.Fatalf("ListImpactSubgraph dropped unvisited child: got %+v", seenVC)
+	}
 }
 
 func testFencedBatchLeaseAndStrictSeq(t *testing.T, st FullStore) {
@@ -1159,9 +1158,10 @@ func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
 		t.Fatalf("ConsumeSSETicket expired expected ok=false, got ok=%v err=%v", okExp, err)
 	}
 
-	// Atomic SeedCanonicalConfigFiles + fenced Put/Delete.
+	// Atomic SeedCanonicalConfigFiles (including duplicate path first-wins) + fenced Put/Delete + TrimSpace parity.
 	seeded, err := st.SeedCanonicalConfigFiles(ctx, []store.CanonicalConfigFile{
-		{Path: "hosts/a.cfg", Content: "a", UpdatedBy: "arb-1"},
+		{Path: " hosts/a.cfg ", Content: "a-first", UpdatedBy: "arb-1"},
+		{Path: "hosts/a.cfg", Content: "a-second", UpdatedBy: "arb-1"},
 	})
 	if err != nil || !seeded {
 		t.Fatalf("first SeedCanonicalConfigFiles expected seeded=true, got %v err=%v", seeded, err)
@@ -1172,9 +1172,9 @@ func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
 	if err != nil || seeded2 {
 		t.Fatalf("second SeedCanonicalConfigFiles expected seeded=false, got %v err=%v", seeded2, err)
 	}
-	existing, err := st.GetCanonicalConfigFile(ctx, "hosts/a.cfg")
-	if err != nil {
-		t.Fatalf("GetCanonicalConfigFile hosts/a.cfg: %v", err)
+	existing, err := st.GetCanonicalConfigFile(ctx, " hosts/a.cfg ")
+	if err != nil || existing.Content != "a-first" {
+		t.Fatalf("GetCanonicalConfigFile hosts/a.cfg mismatch (want first-wins 'a-first'): %+v err=%v", existing, err)
 	}
 
 	lease, _, err := st.AcquireOrRenewLease(ctx, "arbiter:leader", "arb-1", 5*time.Second)
@@ -1198,10 +1198,13 @@ func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
 	}, "wrong-stale-sha", "", lease.Epoch-1); !errors.Is(err, store.ErrStaleEpoch) {
 		t.Fatalf("PutCanonicalConfigFileFenced dual stale-SHA+stale-epoch expected ErrStaleEpoch, got %v", err)
 	}
+	if err := st.DeleteCanonicalConfigFileFenced(ctx, "hosts/a.cfg", "wrong-stale-sha", "", lease.Epoch-1); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("DeleteCanonicalConfigFileFenced dual stale-SHA+stale-epoch expected ErrStaleEpoch, got %v", err)
+	}
 	if err := st.DeleteCanonicalConfigFileFenced(ctx, "hosts/a.cfg", "wrong-sha", "arbiter:leader", lease.Epoch); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("DeleteCanonicalConfigFileFenced wrong sha expected ErrConflict, got %v", err)
 	}
-	if err := st.DeleteCanonicalConfigFileFenced(ctx, "hosts/a.cfg", updated.SHA256, "arbiter:leader", lease.Epoch); err != nil {
+	if err := st.DeleteCanonicalConfigFileFenced(ctx, " hosts/a.cfg ", updated.SHA256, "arbiter:leader", lease.Epoch); err != nil {
 		t.Fatalf("DeleteCanonicalConfigFileFenced valid: %v", err)
 	}
 
@@ -1214,7 +1217,7 @@ func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
 		{"obh-2", "beta"},
 		{"obh-3", "gamma"},
 	} {
-		if err := st.EnqueueOutbox(ctx, store.OutboxEntry{
+		if err := st.EnqueueOutbox(ctx, "", store.OutboxEntry{
 			ID: tc.id, IdempotencyKey: "k-" + tc.id, SchedulerName: "dead-sched",
 			Request:       domain.NotificationRequest{ID: tc.id, HostName: tc.host, ObjectType: domain.ObjectHost},
 			NextAttemptAt: now.Add(-time.Second),
@@ -1228,5 +1231,107 @@ func testTicketsCanonicalSeedAndOutboxHosts(t *testing.T, st FullStore) {
 	forHosts, err := st.LoadPendingOutboxForHosts(ctx, []string{"alpha", "gamma"}, 10)
 	if err != nil || len(forHosts) != 2 {
 		t.Fatalf("LoadPendingOutboxForHosts mismatch: %+v err=%v", forHosts, err)
+	}
+}
+
+func testJSONNullAndUnsanitizedFilters(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Literal \u0000 (marshaled as \\u0000), escaped backslash + literal \u0000,
+	// and double-backslash + \u0000 must round-trip cleanly through JSONB without corrupting syntax.
+	litNull := `prefix \u0000 mid \\u0000 end`
+	if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name:       "json-null-host",
+		Realm:      "All",
+		State:      domain.HostUp,
+		Output:     "ok",
+		CustomVars: map[string]string{"ESC": litNull},
+		UpdatedAt:  now,
+	}); err != nil {
+		t.Fatalf("UpsertHostStatus literal \\u0000: %v", err)
+	}
+	gotH, err := st.GetHost(ctx, "json-null-host")
+	if err != nil || gotH.CustomVars["ESC"] != litNull {
+		t.Fatalf("HostStatus CustomVars literal \\u0000 round-trip mismatch: got=%q err=%v", gotH.CustomVars["ESC"], err)
+	}
+
+	// Audit JSONB with literal \\u0000 (preserved) and raw \u0000 (stripped) and \\\u0000 (stripped to \\).
+	rawAudit := json.RawMessage(`{"lit":"\\u0000","raw":"a\u0000b","odd":"x\\\u0000y","even":"z\\\\u0000w"}`)
+	if err := st.AppendAudit(ctx, "tester", "JSON_NULL", "json-null-host", rawAudit); err != nil {
+		t.Fatalf("AppendAudit literal \\\\u0000: %v", err)
+	}
+	auditRows, err := st.ListAudit(ctx, store.HistoryFilter{Query: "JSON_NULL", Limit: 5})
+	if err != nil || len(auditRows) != 1 {
+		t.Fatalf("ListAudit JSON_NULL failed: len=%d err=%v", len(auditRows), err)
+	}
+	var decoded map[string]string
+	if err := json.Unmarshal(auditRows[0].Details, &decoded); err != nil {
+		t.Fatalf("unmarshal audit details: %v (raw=%s)", err, string(auditRows[0].Details))
+	}
+	if decoded["lit"] != `\u0000` || decoded["even"] != `z\\u0000w` {
+		t.Fatalf("audit JSON literal \\\\u0000 semantics mismatch: %+v", decoded)
+	}
+	if decoded["raw"] != "ab" && decoded["raw"] != "a\x00b" {
+		t.Fatalf("audit JSON raw \\u0000 mismatch: %q", decoded["raw"])
+	}
+	if decoded["odd"] != `x\y` && decoded["odd"] != "x\\\x00y" {
+		t.Fatalf("audit JSON odd \\\\\\u0000 mismatch: %q", decoded["odd"])
+	}
+
+	// Outbox JSONB with literal \u0000 inside CommandArgs/Output.
+	if err := st.EnqueueOutbox(ctx, "", store.OutboxEntry{
+		ID:             "ob-json-null",
+		IdempotencyKey: "k-json-null",
+		SchedulerName:  "sched-json",
+		Request: domain.NotificationRequest{
+			ID:         "req-json-null",
+			ObjectType: domain.ObjectHost,
+			HostName:   "json-null-host",
+			Output:     litNull,
+		},
+		NextAttemptAt: now.Add(-time.Second),
+	}); err != nil {
+		t.Fatalf("EnqueueOutbox literal \\u0000: %v", err)
+	}
+	claimed, err := st.LoadPendingOutboxForHosts(ctx, []string{"json-null-host"}, 10)
+	if err != nil || len(claimed) != 1 || claimed[0].Request.Output != litNull {
+		t.Fatalf("LoadPendingOutboxForHosts literal \\u0000 mismatch: %+v err=%v", claimed, err)
+	}
+
+	// Unsanitized filter parameters containing NUL and invalid UTF-8 must never error (no PG 22021).
+	bad := string([]byte{'a', 0x00, 0xff, 'b'})
+	if _, err := st.ListHosts(ctx, store.HostFilter{Realm: bad, HostGroup: bad, Query: bad}); err != nil {
+		t.Fatalf("ListHosts unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListServices(ctx, store.ServiceFilter{HostName: bad, Realm: bad, ServiceGroup: bad, Query: bad}); err != nil {
+		t.Fatalf("ListServices unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListStateHistory(ctx, store.HistoryFilter{HostName: bad, ServiceDesc: bad, Query: bad}); err != nil {
+		t.Fatalf("ListStateHistory unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListNotifications(ctx, store.HistoryFilter{HostName: bad, ServiceDesc: bad, Query: bad}); err != nil {
+		t.Fatalf("ListNotifications unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListAudit(ctx, store.HistoryFilter{Query: bad}); err != nil {
+		t.Fatalf("ListAudit unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListDowntimes(ctx, bad, bad, false); err != nil {
+		t.Fatalf("ListDowntimes unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListAcknowledgements(ctx, bad, bad, false); err != nil {
+		t.Fatalf("ListAcknowledgements unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListComments(ctx, bad, bad); err != nil {
+		t.Fatalf("ListComments unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListContactDowntimes(ctx, bad, false); err != nil {
+		t.Fatalf("ListContactDowntimes unsanitized filter error: %v", err)
+	}
+	if _, err := st.ListConfigRevisions(ctx, bad, 10); err != nil {
+		t.Fatalf("ListConfigRevisions unsanitized filter error: %v", err)
+	}
+	if _, _, err := st.ListImpactSubgraph(ctx, bad, 10); err != nil {
+		t.Fatalf("ListImpactSubgraph unsanitized root error: %v", err)
 	}
 }

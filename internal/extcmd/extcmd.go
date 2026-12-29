@@ -96,15 +96,15 @@ func stripCommandTimestamp(line string, now time.Time) (string, time.Time, error
 		return "", time.Time{}, fmt.Errorf("malformed timestamp prefix: missing ']'")
 	}
 	tsStr := strings.TrimSpace(raw[1:closeIdx])
-	unixSec, err := strconv.ParseInt(tsStr, 10, 64)
+	ts, err := parseUnixTime(tsStr, "timestamp")
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("invalid unix timestamp %q: %w", tsStr, err)
+		return "", time.Time{}, err
 	}
 	body := strings.TrimSpace(raw[closeIdx+1:])
 	if body == "" {
 		return "", time.Time{}, fmt.Errorf("missing command name after timestamp")
 	}
-	return body, time.Unix(unixSec, 0).UTC(), nil
+	return body, ts, nil
 }
 
 func parseScheduleCommand(cmdName string, args []string, base domain.ExternalCommand) (domain.ExternalCommand, error) {
@@ -171,11 +171,9 @@ func parseScheduleCommand(cmdName string, args []string, base domain.ExternalCom
 		base.ObjectType = domain.ObjectService
 		base.HostName = strings.TrimSpace(args[0])
 		base.ServiceDesc = strings.TrimSpace(args[1])
-		if len(args) >= 3 && strings.TrimSpace(args[2]) != "" {
-			t, err := parseUnixTime(args[2], "check_time")
-			if err != nil {
-				return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
-			}
+		if t, ok, err := parseOptionalCheckTime(args, 2); err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		} else if ok {
 			base.StartTime = &t
 		}
 		return base, nil
@@ -711,28 +709,32 @@ func defaultStr(v, fallback string) string {
 	return v
 }
 
+const (
+	minUnixTime        int64   = 0               // 1970-01-01T00:00:00Z
+	maxUnixTime        int64   = 253402300799    // 9999-12-31T23:59:59Z (RFC3339 & timestamptz safe)
+	maxIntervalSeconds float64 = 365 * 24 * 3600 // 1 year cap
+)
+
 func parseUnixTime(raw, field string) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	sec, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("invalid %s %q: %w", field, raw, err)
 	}
+	if sec < minUnixTime || sec > maxUnixTime {
+		return time.Time{}, fmt.Errorf("invalid %s %q: out of supported range [%d, %d]", field, raw, minUnixTime, maxUnixTime)
+	}
 	return time.Unix(sec, 0).UTC(), nil
 }
 
 func parseExtBool(raw, field string) (bool, error) {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	switch s {
-	case "0", "false", "no", "off":
+	switch strings.TrimSpace(raw) {
+	case "0":
 		return false, nil
-	case "1", "2", "true", "yes", "on":
+	case "1":
 		return true, nil
 	default:
-		n, err := strconv.Atoi(s)
-		if err != nil {
-			return false, fmt.Errorf("invalid %s %q", field, raw)
-		}
-		return n != 0, nil
+		return false, fmt.Errorf("invalid %s %q (must be 0 or 1)", field, raw)
 	}
 }
 
@@ -825,5 +827,9 @@ func parseIntervalSeconds(raw string) (float64, error) {
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
 		return 0, fmt.Errorf("invalid check_interval %q (must be positive finite number)", raw)
 	}
-	return v * 60, nil
+	sec := v * 60
+	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec <= 0 || sec > maxIntervalSeconds {
+		return 0, fmt.Errorf("invalid check_interval %q (must be finite and <= %.0f seconds)", raw, maxIntervalSeconds)
+	}
+	return sec, nil
 }

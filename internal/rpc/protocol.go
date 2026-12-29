@@ -66,6 +66,9 @@ type PingResponse struct {
 	Draining       bool               `json:"draining,omitempty"`
 	LeaderEpoch    int64              `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64              `json:"scheduler_epoch,omitempty"`
+	// NeedsConfig asks the Arbiter to assign its hosts again to a Scheduler that lost the right
+	// to send their alerts.
+	NeedsConfig bool `json:"needs_config,omitempty"`
 }
 
 // PushConfigRequest delivers a config slice (for Schedulers) and peer directory (for all satellites).
@@ -79,6 +82,9 @@ type PushConfigRequest struct {
 	HeartbeatLeaseTTL time.Duration            `json:"heartbeat_lease_ttl,omitempty"`
 	LeaderEpoch       int64                    `json:"leader_epoch,omitempty"`
 	SchedulerEpoch    int64                    `json:"scheduler_epoch,omitempty"`
+	// SoleScheduler guarantees to a Scheduler that no other one can ever send alerts for its
+	// hosts, even when the database is unreachable.
+	SoleScheduler bool `json:"sole_scheduler,omitempty"`
 }
 
 // LeaseChecksRequest requests up to Max due checks from a Scheduler.
@@ -105,10 +111,13 @@ type SubmitResultsRequest struct {
 
 type LeaseActionsRequest struct {
 	ReactionnerName string `json:"reactionner_name"`
-	Realm           string `json:"realm"`
-	Max             int    `json:"max"`
-	LeaderEpoch     int64  `json:"leader_epoch,omitempty"`
-	SchedulerEpoch  int64  `json:"scheduler_epoch,omitempty"`
+	// InstanceID identifies the Reactionner process. A process remembers the alerts it received,
+	// so the Scheduler may offer it again an alert it did not hear back about.
+	InstanceID     string `json:"instance_id,omitempty"`
+	Realm          string `json:"realm"`
+	Max            int    `json:"max"`
+	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
 }
 
 type LeaseActionsResponse struct {

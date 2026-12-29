@@ -38,25 +38,24 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     ? (['state', 'notification', 'audit'] as const)
     : (['state', 'notification'] as const);
   const [q, setQ] = useState('');
-  const [cursorStack, setCursorStack] = useState<HistoryCursorEntry[]>(INITIAL_STACK);
-  const [pageIndex, setPageIndex] = useState(0);
   const debouncedQ = useDebouncedValue(q, 250);
+  const [paging, setPaging] = useState<{ q: string; stack: HistoryCursorEntry[]; pageIndex: number }>({
+    q: '',
+    stack: INITIAL_STACK,
+    pageIndex: 0,
+  });
   const refetchInterval = useFallbackRefetchInterval(15_000, 30_000);
 
-  const resetPaging = () => {
-    setCursorStack((prev) =>
-      prev.length === 1 && prev[0]?.cursor === '' && prev[0]?.offset === 0 ? prev : INITIAL_STACK,
-    );
-    setPageIndex((p) => (p === 0 ? p : 0));
-  };
+  // Tie paging state to debouncedQ so typing never resets page ahead of debounce or fires a stale-cursor query.
+  const cursorStack = paging.q === debouncedQ ? paging.stack : INITIAL_STACK;
+  const pageIndex = paging.q === debouncedQ ? paging.pageIndex : 0;
 
   const handleTabChange = (nextTab: 'state' | 'notification' | 'audit') => {
-    resetPaging();
+    setPaging({ q: debouncedQ, stack: INITIAL_STACK, pageIndex: 0 });
     setTab(nextTab);
   };
 
   const handleQueryChange = (value: string) => {
-    resetPaging();
     setQ(value);
   };
 
@@ -86,12 +85,9 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     const nextEntry: HistoryCursorEntry = nextCursor
       ? { cursor: nextCursor, offset: 0 }
       : { cursor: '', offset: currentEntry.offset + PAGE_SIZE };
-    setCursorStack((prev) => {
-      const copy = prev.slice(0, pageIndex + 1);
-      copy.push(nextEntry);
-      return copy;
-    });
-    setPageIndex((p) => p + 1);
+    const nextStack = cursorStack.slice(0, pageIndex + 1);
+    nextStack.push(nextEntry);
+    setPaging({ q: debouncedQ, stack: nextStack, pageIndex: pageIndex + 1 });
   };
 
   const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
@@ -147,7 +143,9 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <button
             type="button"
             disabled={pageIndex === 0 || isFetching}
-            onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
+            onClick={() =>
+              setPaging({ q: debouncedQ, stack: cursorStack, pageIndex: Math.max(0, pageIndex - 1) })
+            }
             aria-label="Previous history page"
             className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
           >

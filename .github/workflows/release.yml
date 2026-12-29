@@ -51,22 +51,22 @@ jobs:
           --health-retries=10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
           cache-dependency-path: web/package-lock.json
 
       - name: Set up Helm
-        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
       - name: Check Go formatting and vet
         run: |
@@ -159,7 +159,10 @@ jobs:
             --set postgresql.auth.password=release-verify-pg-pass \
             --set ingress.enabled=true \
             --set oidc.enabled=true \
+            --set oidc.issuerURL=https://idp.example.com \
+            --set oidc.clientID=shinken-web \
             --set oidc.clientSecret=release-verify-oidc-secret \
+            --set oidc.redirectURL=https://shinken.example.com/api/v1/auth/oidc/callback \
             --set rpcTLS.enabled=true \
             --set networkPolicy.enabled=true \
             --set receiver.nsca.enabled=true \
@@ -167,11 +170,11 @@ jobs:
           kubeconform -strict -summary /tmp/release-rendered.yaml
 
   version:
-    name: Determine & Tag SemVer Release
+    name: Determine SemVer Release
     runs-on: ubuntu-latest
     needs: [verify]
     permissions:
-      contents: write
+      contents: read
     outputs:
       should_release: ${{ steps.ver.outputs.should_release }}
       create_tag: ${{ steps.ver.outputs.create_tag }}
@@ -180,13 +183,14 @@ jobs:
       repo_lower: ${{ steps.ver.outputs.repo_lower }}
     steps:
       - name: Checkout full git history & tags
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - name: Compute next SemVer tag & push when needed
+      - name: Compute next SemVer tag
         id: ver
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_BUMP: ${{ inputs.bump || 'auto' }}
         shell: bash
@@ -223,10 +227,15 @@ jobs:
           else
             existing_tag="$(git tag --points-at HEAD 'v[0-9]*.[0-9]*.[0-9]*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
             if [[ -n "${existing_tag}" ]]; then
-              echo "HEAD already tagged as ${existing_tag}; skipping duplicate release."
-              SHOULD_RELEASE="false"
               TAG="${existing_tag}"
               CREATE_TAG="false"
+              if gh release view "${existing_tag}" >/dev/null 2>&1; then
+                echo "HEAD already tagged as ${existing_tag} and GitHub Release exists; skipping duplicate release."
+                SHOULD_RELEASE="false"
+              else
+                echo "HEAD tagged as ${existing_tag} without a GitHub Release (orphan tag); resuming release without re-creating tag."
+                SHOULD_RELEASE="true"
+              fi
             else
               latest="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1 || true)"
               if [[ -z "${latest}" ]]; then
@@ -261,12 +270,6 @@ jobs:
           fi
 
           CHART_VERSION="${TAG#v}"
-          if [[ "${CREATE_TAG}" == "true" ]]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a "${TAG}" -m "Release ${TAG}"
-            git push origin "refs/tags/${TAG}"
-          fi
 
           {
             echo "should_release=${SHOULD_RELEASE}"
@@ -286,7 +289,6 @@ jobs:
       contents: read
       packages: write
       id-token: write
-      attestations: write
       security-events: write
     env:
       GH_ACTOR: ${{ github.actor }}
@@ -304,20 +306,34 @@ jobs:
             title: shinken-go-web
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ env.GH_ACTOR }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Trivy (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TRIVY_VERSION="0.77.0"
+          TRIVY_SHA256="c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
+          TARBALL="/tmp/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" -o "${TARBALL}"
+          echo "${TRIVY_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xz -C /tmp -f "${TARBALL}" trivy
+          sudo install -m 0755 /tmp/trivy /usr/local/bin/trivy
+          mkdir -p "${RUNNER_TEMP}/trivy-cache"
+          trivy --version
 
       - name: Compute image refs & OCI labels
         id: meta
@@ -359,7 +375,7 @@ jobs:
 
       - name: Build local linux/amd64 image (single build, zero TOCTOU)
         id: build_amd64
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -374,29 +390,32 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.component }}-amd64
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-amd64
 
-      - name: Trivy gate linux/amd64 (HIGH,CRITICAL block push)
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
-        with:
-          image-ref: ${{ steps.meta.outputs.amd64_tag }}
-          format: table
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '1'
-
-      - name: Trivy SARIF linux/amd64
-        if: always() && steps.build_amd64.outcome == 'success'
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
-        with:
-          image-ref: ${{ steps.meta.outputs.amd64_tag }}
-          format: sarif
-          output: trivy-${{ matrix.component }}-amd64.sarif
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '0'
+      - name: Trivy scan linux/amd64 (table + SARIF, defer gate)
+        id: scan_amd64
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.amd64_tag }}
+          COMPONENT: ${{ matrix.component }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
+            --severity CRITICAL,HIGH --ignore-unfixed --format table --exit-code 1 \
+            "${IMAGE_REF}"
+          gate_rc=$?
+          trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
+            --severity CRITICAL,HIGH --ignore-unfixed --format sarif \
+            --output "trivy-${COMPONENT}-amd64.sarif" --exit-code 0 \
+            "${IMAGE_REF}"
+          sarif_rc=$?
+          set -e
+          echo "gate_exit_code=${gate_rc}" >> "${GITHUB_OUTPUT}"
+          echo "sarif_exit_code=${sarif_rc}" >> "${GITHUB_OUTPUT}"
+          echo "linux/amd64 Trivy gate_exit_code=${gate_rc} sarif_exit_code=${sarif_rc}"
 
       - name: Build local linux/arm64 image (single build, zero TOCTOU)
         id: build_arm64
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           file: ${{ matrix.dockerfile }}
@@ -411,37 +430,40 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.component }}-arm64
           cache-to: type=gha,mode=max,scope=${{ matrix.component }}-arm64
 
-      - name: Trivy gate linux/arm64 (HIGH,CRITICAL block push)
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
-        with:
-          image-ref: ${{ steps.meta.outputs.arm64_tag }}
-          format: table
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '1'
-
-      - name: Trivy SARIF linux/arm64
-        if: always() && steps.build_arm64.outcome == 'success'
-        uses: aquasecurity/trivy-action@915b19bbe73b92a6cf82a1bc12b087c9a19a5fe2 # v0.28.0
-        with:
-          image-ref: ${{ steps.meta.outputs.arm64_tag }}
-          format: sarif
-          output: trivy-${{ matrix.component }}-arm64.sarif
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: '0'
+      - name: Trivy scan linux/arm64 (table + SARIF, defer gate)
+        id: scan_arm64
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.arm64_tag }}
+          COMPONENT: ${{ matrix.component }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
+            --severity CRITICAL,HIGH --ignore-unfixed --format table --exit-code 1 \
+            "${IMAGE_REF}"
+          gate_rc=$?
+          trivy image --cache-dir "${RUNNER_TEMP}/trivy-cache" \
+            --severity CRITICAL,HIGH --ignore-unfixed --format sarif \
+            --output "trivy-${COMPONENT}-arm64.sarif" --exit-code 0 \
+            "${IMAGE_REF}"
+          sarif_rc=$?
+          set -e
+          echo "gate_exit_code=${gate_rc}" >> "${GITHUB_OUTPUT}"
+          echo "sarif_exit_code=${sarif_rc}" >> "${GITHUB_OUTPUT}"
+          echo "linux/arm64 Trivy gate_exit_code=${gate_rc} sarif_exit_code=${sarif_rc}"
 
       - name: Upload Trivy amd64 SARIF report to GitHub Security
-        if: always() && steps.build_amd64.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        if: always() && steps.build_amd64.outcome == 'success' && steps.scan_amd64.outputs.sarif_exit_code == '0'
+        uses: github/codeql-action/upload-sarif@19b2f06db2b6f5108140aeb04014ef02b648f789 # v4.31.11
         continue-on-error: true
         with:
           sarif_file: trivy-${{ matrix.component }}-amd64.sarif
           category: trivy-${{ matrix.component }}-amd64
 
       - name: Upload Trivy arm64 SARIF report to GitHub Security
-        if: always() && steps.build_arm64.outcome == 'success'
-        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
+        if: always() && steps.build_arm64.outcome == 'success' && steps.scan_arm64.outputs.sarif_exit_code == '0'
+        uses: github/codeql-action/upload-sarif@19b2f06db2b6f5108140aeb04014ef02b648f789 # v4.31.11
         continue-on-error: true
         with:
           sarif_file: trivy-${{ matrix.component }}-arm64.sarif
@@ -449,12 +471,36 @@ jobs:
 
       - name: Upload Trivy SARIF artifacts
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trivy-sarif-${{ matrix.component }}-${{ needs.version.outputs.tag }}
           path: trivy-${{ matrix.component }}-*.sarif
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Enforce Trivy vulnerability gate (CRITICAL,HIGH block push)
+        env:
+          AMD64_GATE_RC: ${{ steps.scan_amd64.outputs.gate_exit_code }}
+          AMD64_SARIF_RC: ${{ steps.scan_amd64.outputs.sarif_exit_code }}
+          ARM64_GATE_RC: ${{ steps.scan_arm64.outputs.gate_exit_code }}
+          ARM64_SARIF_RC: ${{ steps.scan_arm64.outputs.sarif_exit_code }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          if [[ "${AMD64_GATE_RC}" != "0" || "${AMD64_SARIF_RC}" != "0" ]]; then
+            echo "ERROR: linux/amd64 failed Trivy gate (gate_rc=${AMD64_GATE_RC}, sarif_rc=${AMD64_SARIF_RC})." >&2
+            failed=1
+          fi
+          if [[ "${ARM64_GATE_RC}" != "0" || "${ARM64_SARIF_RC}" != "0" ]]; then
+            echo "ERROR: linux/arm64 failed Trivy gate (gate_rc=${ARM64_GATE_RC}, sarif_rc=${ARM64_SARIF_RC})." >&2
+            failed=1
+          fi
+          if [[ "${failed}" -ne 0 ]]; then
+            echo "ERROR: Refusing to push container images due to Trivy gate failure." >&2
+            exit 1
+          fi
+          echo "Both linux/amd64 and linux/arm64 passed Trivy CRITICAL,HIGH gate."
 
       - name: Push scanned per-arch images & assemble multi-arch manifest list
         id: push
@@ -488,7 +534,7 @@ jobs:
           echo "  - ${arm64_ref}"
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign multi-arch manifest digest with Cosign (keyless)
         env:
@@ -504,15 +550,15 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
 
       - name: Set up Node.js
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
           cache: npm
@@ -556,12 +602,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          (cd web && npm ci && npm run build)
+          (cd web && npm ci && VITE_APP_VERSION="${TAG}" npm run build)
           tar -czf "dist/shinken-web-${TAG}.tar.gz" -C web dist nginx.conf
           ls -la dist
 
       - name: Upload CLI binaries & web bundle artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: shinken-cli-binaries-${{ needs.version.outputs.tag }}
           path: dist/
@@ -577,18 +623,18 @@ jobs:
       id-token: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Set up Helm
-        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
 
       - name: Install Cosign
-        uses: sigstore/cosign-installer@d7d6bc7722e3daa8354c50bcb52f4837da5e9b6a # v3.8.1
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Download cross-platform CLI binaries & web bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: shinken-cli-binaries-${{ needs.version.outputs.tag }}
           path: dist
@@ -609,7 +655,10 @@ jobs:
             --set postgresql.auth.password=release-verify-pg-pass \
             --set ingress.enabled=true \
             --set oidc.enabled=true \
+            --set oidc.issuerURL=https://idp.example.com \
+            --set oidc.clientID=shinken-web \
             --set oidc.clientSecret=release-verify-oidc-secret \
+            --set oidc.redirectURL=https://shinken.example.com/api/v1/auth/oidc/callback \
             --set rpcTLS.enabled=true \
             --set networkPolicy.enabled=true \
             --set receiver.nsca.enabled=true \
@@ -639,10 +688,37 @@ jobs:
           cosign sign --yes "ghcr.io/${REPO_LOWER}/charts/shinken-go@${chart_digest}"
 
       - name: Upload release bundle artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: shinken-go-release-bundle-${{ needs.version.outputs.tag }}
           path: dist/
+
+      - name: Create & push SemVer git tag when needed
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          CREATE_TAG: ${{ needs.version.outputs.create_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${CREATE_TAG}" != "true" ]]; then
+            echo "Tag creation not required for ${TAG} (create_tag=${CREATE_TAG})."
+            exit 0
+          fi
+          git fetch --tags --force origin
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+            tag_commit="$(git rev-list -n 1 "refs/tags/${TAG}")"
+            head_commit="$(git rev-parse HEAD)"
+            if [[ "${tag_commit}" != "${head_commit}" ]]; then
+              echo "ERROR: tag ${TAG} already exists on ${tag_commit}, not HEAD (${head_commit})" >&2
+              exit 1
+            fi
+            echo "Tag ${TAG} already exists on HEAD; skipping tag creation."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
 
       - name: Publish GitHub Release
         env:
@@ -670,13 +746,13 @@ jobs:
           - \`linux/amd64\`, \`linux/arm64\`
           - \`windows/amd64\`, \`windows/arm64\`
           - \`darwin/amd64\`, \`darwin/arm64\`
-          - Compiled frontend bundle: \`shinken-web-${TAG}.tar.gz\` (\`dist/\` + \`nginx.conf\`)
+          - Compiled frontend bundle: \`shinken-web-${TAG}.tar.gz\` (\`dist/\` + \`nginx.conf\` template; render \`\${API_UPSTREAM}\` with \`envsubst '\${API_UPSTREAM}'\` before starting Nginx)
 
           Verify checksums and keyless Cosign signature:
           \`\`\`bash
           cosign verify-blob \\
             --bundle SHA256SUMS.txt.bundle \\
-            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/" \\
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release\\.yml@" \\
             --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \\
             SHA256SUMS.txt
           sha256sum -c --ignore-missing SHA256SUMS.txt

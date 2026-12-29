@@ -1,4 +1,5 @@
 {{- include "shinken-go.validateReplicas" . -}}
+{{- include "shinken-go.validateDatabase" . -}}
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
@@ -76,9 +77,7 @@ spec:
               containerPort: {{ .Values.scheduler.primary.port }}
               protocol: TCP
           env:
-            {{- if .Values.scheduler.database.enabled }}
             {{- include "shinken-go.databaseEnv" . | nindent 12 }}
-            {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
@@ -182,9 +181,7 @@ spec:
               containerPort: {{ .Values.scheduler.spare.port }}
               protocol: TCP
           env:
-            {{- if .Values.scheduler.database.enabled }}
             {{- include "shinken-go.databaseEnv" . | nindent 12 }}
-            {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:

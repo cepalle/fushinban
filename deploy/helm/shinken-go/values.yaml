@@ -173,6 +173,12 @@ serviceMonitor:
   additionalLabels: {}
   # Optional SecretKeySelector for authenticated /metrics endpoints (e.g., { name: shinken-metrics, key: token }).
   bearerTokenSecret: {}
+  # Also scrape /metrics on the RPC port of every daemon (PodMonitor). These answer when the database does not,
+  # but only to security.metricsToken: set bearerTokenSecret to the same token.
+  daemons:
+    enabled: false
+    # TLS settings of the scraper when rpcTLS.enabled is true (it needs a client certificate).
+    tlsConfig: {}
 
 arbiter:
   # When true (GitOps default), Arbiters mount config read-only and set SHINKEN_READ_ONLY_CONFIG=true
@@ -215,9 +221,8 @@ arbiter:
 
 scheduler:
   realm: "All"
-  database:
-    # Pass SHINKEN_DATABASE_URL to Schedulers when PostgreSQL is configured so NotificationOutbox runs.
-    enabled: true
+  # Schedulers always use the database: it is where they agree on who sends each alert, so that
+  # none is sent twice.
   primary:
     replicas: 1
     port: 7768

@@ -27,7 +27,12 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
   - Primary runs normally (`--name arbiter-1`); spare runs with `--spare --peer-arbiter http://arbiter:7770` (env: `SHINKEN_SPARE=true`, `SHINKEN_PEER_ARBITER=http://...`).
   - Brokers configure `--arbiter-urls http://arbiter:7770,http://arbiter-spare:7770` so topology, reload, and config CRUD automatically fail over when primary Arbiter stops and stand back down on recovery.
   - In Kubernetes, `arbiter` and `scheduler` Deployments run `strategy: Recreate` with `replicas <= 1` (`arbiter.spare.enabled=true` / `scheduler.spare.enabled=true` for HA failover). `satellites.cfg` is mounted read-only from the ConfigMap so PVC upgrades immediately reflect scaled StatefulSet satellites. `arbiter.readOnlyConfig=true` enforces GitOps read-only config (`SHINKEN_READ_ONLY_CONFIG=true`); for live WebUI/API editing across failover, set `arbiter.readOnlyConfig=false` with a shared RWX PVC (`arbiter.persistence.enabled=true`) or DB-backed config (`SHINKEN_DATABASE_URL`).
-  - Schedulers also receive `SHINKEN_DATABASE_URL` (`scheduler.database.enabled=true` in Helm and configured in `docker-compose.yml --profile cluster`) so durable `NotificationOutbox` delivery runs across restarts/failovers.
+  - Schedulers **require** `SHINKEN_DATABASE_URL` (Helm and `docker-compose.yml --profile cluster` set it): it is where they agree on who sends each alert, so that none is sent twice.
+- **Configuration files** may be changed on disk while Shinken-Go is stopped: they are merged with the database at startup. If a file changed on both sides, the Web Console version wins and the other one is kept in `<config-dir>/.shinken/backup` (the last 20).
+- **During an outage** checks go on. Never "fix" missing alerts by running a second Scheduler or `all-in-one` on another database: that is how alerts get duplicated.
+  - Database down, separate roles: alerts are held (`shinken_alerts_held`) and leave when it is back. Database down, `all-in-one`: alerts leave at once and are recorded in `--state-dir` (`SHINKEN_STATE_DIR`, default `<config-dir>/.shinken`). Do not delete this directory. Run one `all-in-one` per database.
+  - Arbiter down: checks and alerts go on with the last configuration; there is no failover until an Arbiter is back.
+  - An alert whose outcome is unknown is reported as *unconfirmed* (`shinken_alerts_unconfirmed_total`, notification history) and is not sent again.
 - **Scheduler Primary ↔ Spare HA + Retention Hydration**:
   - When primary Scheduler misses `max-missed` heartbeats, Arbiter promotes `scheduler-spare` in the same realm.
   - On promotion, `scheduler-spare` hydrates host/service state, 21-sample flapping history, active acknowledgements, host/service downtimes, **contact downtimes**, and comments from persistent storage via Broker (`POST /rpc/retention`).
@@ -40,7 +45,7 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 - **Contact Downtimes** (silence alerts for an on-call person without silencing hosts):
   - `POST /api/v1/commands/contact-downtime` (`{contact_name, comment, start_time, end_time}`)
   - `DELETE /api/v1/commands/contact-downtime/{id}`
-- **Classic Nagios/Shinken External Commands (26 supported)**:
+- **Classic Nagios/Shinken External Commands (57 supported)**:
   - API: `POST /api/v1/commands/raw` with `{"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;admin;Investigating"}`.
   - Receiver file pipe: start Receiver with `--command-file /var/run/shinken/nagios.cmd`.
 - **Binary NSCA v3 Passive Ingestion (`:5667`)**:
@@ -67,5 +72,7 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 ## 4. Health Verification Checklist
 
 - `GET /healthz` and `GET /readyz` return `200 OK` on every Broker; `GET /nginx-health` returns `200 OK` on Web pods.
+- `shinken_ingest_lag_seconds` stays near 0: `/readyz` does not check it, since a late console is better than none.
+- Every daemon serves `GET /metrics` on its RPC port, even without the database, to the bearer of `SHINKEN_METRICS_TOKEN` (Helm: `serviceMonitor.daemons.enabled=true`).
 - `GET /metrics` (scraped internally on Broker `:8090`, e.g. via Prometheus `ServiceMonitor`) exposes Prometheus gauges (`shinken_hosts_by_state`, `shinken_services_by_state`, `shinken_root_problems`, `shinken_daemons_healthy`).
 - All active daemons share the identical `config_hash`.

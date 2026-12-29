@@ -17,97 +17,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
-
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
-
-type mockOutbox struct {
-	mu         sync.Mutex
-	entries    map[string]OutboxEntry
-	delivered  []string
-	deadLetter []string
-	retries    int
-}
-
-func newMockOutbox() *mockOutbox {
-	return &mockOutbox{entries: make(map[string]OutboxEntry)}
-}
-
-func (m *mockOutbox) EnqueueOutbox(_ context.Context, entry OutboxEntry) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.entries[entry.ID] = entry
-	return nil
-}
-
-func (m *mockOutbox) MarkOutboxDelivered(_ context.Context, id string) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if e, ok := m.entries[id]; ok {
-		e.Status = "delivered"
-		m.entries[id] = e
-	}
-	m.delivered = append(m.delivered, id)
-	return nil
-}
-
-func (m *mockOutbox) MarkOutboxRetry(_ context.Context, id, lastErr string, nextAttempt time.Time, deadLetter bool) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.retries++
-	if e, ok := m.entries[id]; ok {
-		e.Attempts++
-		e.LastError = lastErr
-		e.NextAttemptAt = nextAttempt
-		if deadLetter {
-			e.Status = "dead_letter"
-		}
-		m.entries[id] = e
-	}
-	if deadLetter {
-		m.deadLetter = append(m.deadLetter, id)
-	}
-	return nil
-}
-
-func (m *mockOutbox) LoadPendingOutbox(_ context.Context, schedulerName string, limit int) ([]OutboxEntry, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []OutboxEntry
-	for _, e := range m.entries {
-		if e.Status == "pending" && (schedulerName == "" || e.SchedulerName == schedulerName) {
-			out = append(out, e)
-			if limit > 0 && len(out) >= limit {
-				break
-			}
-		}
-	}
-	return out, nil
-}
-
-func (m *mockOutbox) LoadPendingOutboxForHosts(_ context.Context, hostNames []string, limit int) ([]OutboxEntry, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	want := make(map[string]bool, len(hostNames))
-	for _, h := range hostNames {
-		want[h] = true
-	}
-	var out []OutboxEntry
-	for _, e := range m.entries {
-		if e.Status == "pending" && want[e.Request.HostName] {
-			out = append(out, e)
-			if limit > 0 && len(out) >= limit {
-				break
-			}
-		}
-	}
-	return out, nil
-}
 
 func TestScheduler_FailClosedTLS(t *testing.T) {
 	_, err := New(Options{
@@ -245,11 +160,19 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 	h.ServeHTTP(staleNoEpoch, staleNoEpochReq)
 	clk.Advance(3 * time.Second) // 11s since last valid epoch-2 ping (>10s TTL)
 	s.tick()
-	if s.Active() {
-		t.Fatal("expected missing ?leader_epoch= ping NOT to keep watchdog alive past TTL")
+	if !s.arbiterSilent {
+		t.Fatal("expected missing ?leader_epoch= ping NOT to count as news from the arbiter")
 	}
-	if s.Info().Stats.ChecksScheduled != 0 || s.Info().Stats.ChecksInFlight != 0 {
-		t.Fatalf("expected demotion to clear active queues, got %+v", s.Info().Stats)
+	// Checks go on without the arbiter. Alerts do not: nothing proves that no other scheduler
+	// took over, and this one has no register to ask.
+	if !s.Active() || len(s.LeaseChecks("p1", 10)) != 1 {
+		t.Fatal("expected checks to go on while the arbiter is silent")
+	}
+	s.mu.Lock()
+	mayAlert := s.mayAlertLocked(clk.Now())
+	s.mu.Unlock()
+	if mayAlert {
+		t.Fatal("expected alerts to be held while the arbiter is silent")
 	}
 
 	// Re-promote with PushConfigRequest.HeartbeatLeaseTTL=20s (when Options.HeartbeatLeaseTTL is unset).
@@ -274,13 +197,13 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 	}
 	clk.Advance(16 * time.Second) // > 15s default, < 20s adopted TTL
 	s2.tick()
-	if !s2.Active() {
-		t.Fatal("expected scheduler to remain active within adopted 20s HeartbeatLeaseTTL")
+	if s2.arbiterSilent {
+		t.Fatal("expected the adopted 20s HeartbeatLeaseTTL to replace the default")
 	}
 	clk.Advance(5 * time.Second) // 21s >= 20s adopted TTL
 	s2.tick()
-	if s2.Active() {
-		t.Fatal("expected scheduler to self-fence after adopted 20s HeartbeatLeaseTTL expired")
+	if !s2.arbiterSilent || !s2.Active() {
+		t.Fatal("expected the arbiter to be reported silent after 20s, without stopping checks")
 	}
 
 	// Verify DaemonAuthMiddleware fails closed when shared token is configured and X-Shinken-Role is omitted.
@@ -296,7 +219,11 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 		t.Fatalf("expected 401/403 when X-Shinken-Role omitted with shared token, got %d", authRec.Code)
 	}
 
-	// Verify ALL live handlers reject requests with 503 when inactive!
+	// Verify live handlers reject requests with 503 when inactive. Reports about alerts are the
+	// exception: only the scheduler that handed them over knows what they are about.
+	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h1", LeaderEpoch: 2, SchedulerEpoch: 6}); err != nil {
+		t.Fatalf("demote: %v", err)
+	}
 	endpoints := []struct {
 		method string
 		path   string
@@ -305,7 +232,6 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 		{http.MethodPost, "/rpc/checks/lease", rpc.LeaseChecksRequest{PollerName: "p1", Max: 5}},
 		{http.MethodPost, "/rpc/checks/results", rpc.SubmitResultsRequest{PollerName: "p1"}},
 		{http.MethodPost, "/rpc/actions/lease", rpc.LeaseActionsRequest{ReactionnerName: "r1", Max: 5}},
-		{http.MethodPost, "/rpc/actions/results", rpc.SubmitActionResultsRequest{ReactionnerName: "r1"}},
 		{http.MethodPost, "/rpc/command", domain.ExternalCommand{Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "h1"}},
 		{http.MethodPost, "/rpc/passive", rpc.PassiveCheckRequest{HostName: "h1", ExitCode: 0, Output: "OK"}},
 		{http.MethodGet, "/rpc/broks?after=0&limit=10", nil},
@@ -603,7 +529,7 @@ func TestScheduler_FetchBroksAfterZeroAndPassive421AndFSMDepsAndArgs(t *testing.
 func TestScheduler_PerCheckLeaseDeadlineStaleRejectionAndBoundedNotificationRetries(t *testing.T) {
 	base := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	clk := clock.NewFake(base)
-	ob := newMockOutbox()
+	ob := memory.New()
 
 	s, err := New(Options{
 		Name:                    "sched-leases",
@@ -669,11 +595,15 @@ func TestScheduler_PerCheckLeaseDeadlineStaleRejectionAndBoundedNotificationRetr
 		t.Fatalf("expected slow-h DOWN, got %s", s.hosts["slow-h"].State)
 	}
 
-	// Let notification lease expire 5 times -> must dead-letter on 5th attempt and STOP spamming!
+	// An alert that provably did not leave is tried 5 times, then given up.
 	for attempt := 1; attempt <= 5; attempt++ {
 		acts := s.LeaseActions("react-1", 10)
-		if len(acts) != 1 {
-			t.Fatalf("attempt %d: expected 1 leased action, got %d", attempt, len(acts))
+		if len(acts) != 1 || acts[0].Attempt != attempt {
+			t.Fatalf("attempt %d: expected 1 leased action, got %+v", attempt, acts)
+		}
+		s.SubmitActionResults([]domain.NotificationResult{{RequestID: acts[0].ID, Attempt: attempt, NotSent: true, Error: "smtp refused"}})
+		if again := s.LeaseActions("react-1", 10); len(again) != 0 {
+			t.Fatalf("attempt %d: retried without waiting: %+v", attempt, again)
 		}
 		clk.Advance(35 * time.Second)
 		s.tick()
@@ -684,11 +614,9 @@ func TestScheduler_PerCheckLeaseDeadlineStaleRejectionAndBoundedNotificationRetr
 	if acts := s.LeaseActions("react-1", 10); len(acts) != 0 {
 		t.Fatalf("dead-lettered notification was re-queued! got %+v", acts)
 	}
-	ob.mu.Lock()
-	if len(ob.deadLetter) != 1 {
-		t.Fatalf("expected 1 outbox dead-letter callback, got %v", ob.deadLetter)
+	if got := ob.OutboxEntries(); len(got) != 1 || got[0].Status != domain.OutboxDeadLetter || got[0].Attempts != 5 {
+		t.Fatalf("expected the register to close the alert after 5 attempts, got %+v", got)
 	}
-	ob.mu.Unlock()
 
 	// Verify bounded MaxActionQueue=2 sheds excess actions cleanly.
 	for range 4 {
@@ -918,258 +846,6 @@ func TestScheduler_BPTopologicalOrderAndCyclicFallback(t *testing.T) {
 	}
 }
 
-type orderedOutbox struct {
-	mu           sync.Mutex
-	events       []string
-	enqueued     []OutboxEntry
-	enqueueDelay time.Duration
-	sweepCalls   atomic.Int32
-	sweepErr     error
-	sweepEntries []OutboxEntry
-}
-
-func (o *orderedOutbox) EnqueueOutbox(_ context.Context, entry OutboxEntry) error {
-	if o.enqueueDelay > 0 {
-		time.Sleep(o.enqueueDelay)
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.enqueued = append(o.enqueued, entry)
-	o.events = append(o.events, "enqueue:"+entry.ID)
-	return nil
-}
-
-func (o *orderedOutbox) MarkOutboxDelivered(_ context.Context, id string) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.events = append(o.events, "delivered:"+id)
-	return nil
-}
-
-func (o *orderedOutbox) MarkOutboxRetry(_ context.Context, id, _ string, _ time.Time, _ bool) error {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.events = append(o.events, "retry:"+id)
-	return nil
-}
-
-func (o *orderedOutbox) LoadPendingOutbox(_ context.Context, _ string, _ int) ([]OutboxEntry, error) {
-	return nil, nil
-}
-
-func (o *orderedOutbox) LoadPendingOutboxForHosts(_ context.Context, _ []string, _ int) ([]OutboxEntry, error) {
-	o.sweepCalls.Add(1)
-	o.mu.Lock()
-	err := o.sweepErr
-	entries := append([]OutboxEntry(nil), o.sweepEntries...)
-	o.sweepErr = nil
-	o.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	return entries, nil
-}
-
-func TestScheduler_OutboxUUID_DeterministicIdemKey_UnleasedIgnored_FIFO_AndSweep(t *testing.T) {
-	t1 := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
-	t2 := t1.Add(47 * time.Second)
-	obA := &orderedOutbox{enqueueDelay: 25 * time.Millisecond}
-	obB := &orderedOutbox{}
-
-	makeSched := func(name string, ts time.Time, ob NotificationOutbox) *Daemon {
-		t.Helper()
-		s, err := New(Options{
-			Name:   name,
-			Clock:  clock.NewFake(ts),
-			Outbox: ob,
-			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		})
-		if err != nil {
-			t.Fatalf("New %s: %v", name, err)
-		}
-		if err := s.ApplyConfig(rpc.PushConfigRequest{
-			ConfigHash: "cfg-ob",
-			Active:     true,
-			Slice: &domain.RealmConfigSlice{
-				Realm: "All",
-				Commands: []domain.Command{
-					{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"},
-					{Name: "notify", CommandLine: "builtin://notify_log"},
-				},
-				Contacts: []domain.Contact{
-					{Name: "c1", HostNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}},
-				},
-				Hosts: []domain.Host{
-					{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "All"},
-				},
-			},
-		}); err != nil {
-			t.Fatalf("ApplyConfig %s: %v", name, err)
-		}
-		return s
-	}
-
-	sA := makeSched("sched-alpha", t1, obA)
-	sB := makeSched("sched-beta", t2, obB)
-
-	sA.SubmitResults([]domain.CheckResult{{ObjectType: domain.ObjectHost, HostName: "h1", ExitCode: 2, Output: "DOWN", CheckTime: t1, Passive: true}})
-	sB.SubmitResults([]domain.CheckResult{{ObjectType: domain.ObjectHost, HostName: "h1", ExitCode: 2, Output: "DOWN", CheckTime: t2, Passive: true}})
-
-	obA.mu.Lock()
-	obB.mu.Lock()
-	if len(obA.enqueued) != 1 || len(obB.enqueued) != 1 {
-		t.Fatalf("expected 1 outbox entry on each scheduler, got A=%d B=%d", len(obA.enqueued), len(obB.enqueued))
-	}
-	eA, eB := obA.enqueued[0], obB.enqueued[0]
-	obB.mu.Unlock()
-	obA.mu.Unlock()
-
-	if _, err := uuid.Parse(eA.ID); err != nil {
-		t.Fatalf("expected UUID OutboxEntry.ID, got %q: %v", eA.ID, err)
-	}
-	if _, err := uuid.Parse(eB.ID); err != nil {
-		t.Fatalf("expected UUID OutboxEntry.ID, got %q: %v", eB.ID, err)
-	}
-	if eA.ID == eB.ID {
-		t.Fatalf("expected distinct UUID IDs across schedulers, both got %q", eA.ID)
-	}
-	if eA.IdempotencyKey != eB.IdempotencyKey {
-		t.Fatalf("expected deterministic IdempotencyKey independent of name & time, got A=%q B=%q", eA.IdempotencyKey, eB.IdempotencyKey)
-	}
-
-	// Unleased / unknown SubmitActionResults must be ignored completely.
-	cursor := sA.FetchBroks(0, 10).LastSeq
-	sA.SubmitActionResults([]domain.NotificationResult{
-		{RequestID: "", ObjectType: domain.ObjectHost, HostName: "h1", Success: true},
-		{RequestID: "not-leased-id", ObjectType: domain.ObjectHost, HostName: "h1", Success: true},
-	})
-	if sA.StaleResults() != 2 || sA.Info().Stats.ActionsSent != 0 {
-		t.Fatalf("expected 2 unleased action results rejected, stale=%d sent=%d", sA.StaleResults(), sA.Info().Stats.ActionsSent)
-	}
-	if got := sA.FetchBroks(cursor, 10); len(got.Broks) != 0 {
-		t.Fatalf("expected no BrokNotification for unleased action results, got %+v", got.Broks)
-	}
-
-	// FIFO ordering: even when EnqueueOutbox is slow, MarkOutboxDelivered must NEVER overtake it.
-	obFIFO := &orderedOutbox{enqueueDelay: 40 * time.Millisecond}
-	clkF := clock.NewFake(t1)
-	sF, err := New(Options{Name: "sched-fifo", Clock: clkF, Outbox: obFIFO, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	if err != nil {
-		t.Fatalf("New sF: %v", err)
-	}
-	_ = sF.ApplyConfig(rpc.PushConfigRequest{
-		ConfigHash: "cfg-fifo",
-		Active:     true,
-		Slice: &domain.RealmConfigSlice{
-			Realm:    "All",
-			Commands: []domain.Command{{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"}, {Name: "notify", CommandLine: "builtin://notify_log"}},
-			Contacts: []domain.Contact{{Name: "c1", HostNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}}},
-			Hosts:    []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "All"}},
-		},
-	})
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		sF.SubmitResults([]domain.CheckResult{{ObjectType: domain.ObjectHost, HostName: "h1", ExitCode: 2, Output: "DOWN", CheckTime: t1, Passive: true}})
-	}()
-	// Wait until action is pushed into actionQueues (mu released, enqueue still sleeping in drainOutboxQueue).
-	var leased []domain.NotificationRequest
-	for range 100 {
-		leased = sF.LeaseActions("r1", 1)
-		if len(leased) == 1 {
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
-	if len(leased) != 1 {
-		t.Fatal("failed to lease action while EnqueueOutbox was in flight")
-	}
-	sF.SubmitActionResults([]domain.NotificationResult{{
-		RequestID: leased[0].ID, ObjectType: domain.ObjectHost, HostName: "h1", Success: true, SentAt: t1,
-	}})
-	wg.Wait()
-	obFIFO.mu.Lock()
-	wantEnq := "enqueue:" + leased[0].ID
-	wantDel := "delivered:" + leased[0].ID
-	if len(obFIFO.events) != 2 || obFIFO.events[0] != wantEnq || obFIFO.events[1] != wantDel {
-		t.Fatalf("FIFO order violated! got=%v want=[%s %s]", obFIFO.events, wantEnq, wantDel)
-	}
-	obFIFO.mu.Unlock()
-
-	// Duplicate SubmitActionResults for already-completed RequestID must be ignored.
-	sF.SubmitActionResults([]domain.NotificationResult{{
-		RequestID: leased[0].ID, ObjectType: domain.ObjectHost, HostName: "h1", Success: true, SentAt: t1,
-	}})
-	if sF.StaleResults() != 1 || sF.Info().Stats.ActionsSent != 1 {
-		t.Fatalf("expected duplicate action result ignored, stale=%d sent=%d", sF.StaleResults(), sF.Info().Stats.ActionsSent)
-	}
-
-	// Trailing queued outbox ops must NOT run once demoted (!activeAtomic).
-	sF.mu.Lock()
-	sF.enqueueOutboxOpsLocked([]outboxOp{{kind: outboxDelivered, id: "should-not-run"}})
-	sF.active = false
-	sF.activeAtomic.Store(false)
-	sF.mu.Unlock()
-	sF.drainOutboxQueue()
-	obFIFO.mu.Lock()
-	if len(obFIFO.events) != 2 {
-		t.Fatalf("expected trailing outbox op skipped after demotion, got %v", obFIFO.events)
-	}
-	obFIFO.mu.Unlock()
-
-	// Periodic 5s outbox sweep surfaces errors and retries on next tick to recover pending entries.
-	obSweep := &orderedOutbox{
-		sweepErr: errors.New("db blip"),
-		sweepEntries: []OutboxEntry{{
-			ID:             uuid.NewString(),
-			IdempotencyKey: "h1||PROBLEM|DOWN|1|c1|notify",
-			SchedulerName:  "dead-sched",
-			Request: domain.NotificationRequest{
-				ObjectType: domain.ObjectHost,
-				HostName:   "h1",
-				State:      "DOWN",
-				Realm:      "All",
-			},
-			MaxAttempts:   5,
-			NextAttemptAt: t1,
-			Status:        "pending",
-		}},
-	}
-	clkS := clock.NewFake(t1)
-	sS, err := New(Options{Name: "sched-sweep", Clock: clkS, Outbox: obSweep, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
-	if err != nil {
-		t.Fatalf("New sS: %v", err)
-	}
-	_ = sS.ApplyConfig(rpc.PushConfigRequest{
-		ConfigHash: "cfg-sw",
-		Active:     true,
-		Slice: &domain.RealmConfigSlice{
-			Realm: "All",
-			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, Realm: "All"}},
-		},
-	})
-	if sS.Info().Stats.Errors != 1 {
-		t.Fatalf("expected ApplyConfig outbox load error surfaced in Stats.Errors, got %d", sS.Info().Stats.Errors)
-	}
-	// First tick retries immediately because lastOutboxSweep was left zero after error.
-	sS.tick()
-	if acts := sS.LeaseActions("r1", 10); len(acts) != 1 || acts[0].HostName != "h1" {
-		t.Fatalf("expected sweep retry to recover pending outbox entry, got %+v", acts)
-	}
-	callsAfterRecovery := obSweep.sweepCalls.Load()
-	clkS.Advance(3 * time.Second)
-	sS.tick()
-	if obSweep.sweepCalls.Load() != callsAfterRecovery {
-		t.Fatal("expected sweep not to run again before 5s interval")
-	}
-	clkS.Advance(3 * time.Second) // 6s since last successful sweep
-	sS.tick()
-	if obSweep.sweepCalls.Load() != callsAfterRecovery+1 {
-		t.Fatal("expected periodic sweep to run after 5s interval")
-	}
-}
-
 func TestScheduler_ReloadPreservesNextCheck_MultiRealmNonStarvation_RemoveAck_AndDemoteBrokRing(t *testing.T) {
 	base := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	clk := clock.NewFake(base)
@@ -1283,7 +959,7 @@ func TestScheduler_ReloadPreservesNextCheck_MultiRealmNonStarvation_RemoveAck_An
 		t.Fatalf("ApplyConfig Phase 1 drain: %v", err)
 	}
 	s.brokMu.Lock()
-	phase1Len := len(s.brokRing)
+	phase1Len, phase1Seq := s.brokCount, s.brokSeq
 	s.brokMu.Unlock()
 	if phase1Len == 0 {
 		t.Fatal("expected Phase 1 drain to preserve brokRing")
@@ -1292,10 +968,10 @@ func TestScheduler_ReloadPreservesNextCheck_MultiRealmNonStarvation_RemoveAck_An
 		t.Fatalf("ApplyConfig Phase 2 demote: %v", err)
 	}
 	s.brokMu.Lock()
-	phase2Len, phase2Seq := len(s.brokRing), s.brokSeq
+	phase2Len, phase2Seq := s.brokCount, s.brokSeq
 	s.brokMu.Unlock()
-	if phase2Len != 0 || phase2Seq != 0 {
-		t.Fatalf("expected Phase 2 demotion to clear brokRing and reset brokSeq, got len=%d seq=%d", phase2Len, phase2Seq)
+	if phase2Len != 0 || phase2Seq != phase1Seq {
+		t.Fatalf("expected Phase 2 demotion to clear brokRing and keep the numbering, got len=%d seq=%d (was %d)", phase2Len, phase2Seq, phase1Seq)
 	}
 }
 

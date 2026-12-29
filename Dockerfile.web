@@ -5,6 +5,8 @@ WORKDIR /web
 COPY web/package*.json ./
 RUN npm ci
 COPY web ./
+ARG VERSION=dev
+ENV VITE_APP_VERSION=${VERSION}
 RUN npm run build
 
 FROM nginxinc/nginx-unprivileged:1.27-alpine

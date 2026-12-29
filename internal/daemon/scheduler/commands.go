@@ -18,10 +18,10 @@ import (
 // ExecuteCommand executes an operator external command atomically.
 func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	var (
-		pending   []pendingBrok
-		outboxOps []outboxOp
-		outcomes  []pendingOutcome
-		commit    brokCommit
+		pending  []pendingBrok
+		raised   []*queuedAlert
+		outcomes []pendingOutcome
+		commit   brokCommit
 	)
 
 	d.mu.Lock()
@@ -34,10 +34,10 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 		now = cmd.Timestamp
 	}
 
-	execErr := d.dispatchCommandLocked(cmd, now, &pending, &outboxOps, &outcomes)
+	execErr := d.dispatchCommandLocked(cmd, now, &pending, &raised, &outcomes)
 	d.syncQueueStatsLocked()
 	if execErr == nil {
-		d.enqueueOutboxOpsLocked(outboxOps)
+		d.recordRaisedLocked(raised)
 		commit = d.beginBrokCommitLocked(pending)
 	}
 	d.mu.Unlock()
@@ -46,20 +46,20 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 		return execErr
 	}
 	d.finishBrokCommit(commit)
-	d.drainOutboxQueue()
+	d.writeRegister()
 	return nil
 }
 
-func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) error {
+func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
 	switch cmd.Kind {
 	case domain.CmdForceCheck:
-		return d.cmdForceCheckLocked(cmd, now, pending, outboxOps, outcomes)
+		return d.cmdForceCheckLocked(cmd, now, pending, raised, outcomes)
 	case domain.CmdScheduleCheck:
-		return d.cmdScheduleCheckLocked(cmd, now, pending, outboxOps, outcomes)
+		return d.cmdScheduleCheckLocked(cmd, now, pending, raised, outcomes)
 	case domain.CmdScheduleHostSvcChecks:
-		return d.cmdScheduleHostSvcChecksLocked(cmd, now, pending, outboxOps, outcomes)
+		return d.cmdScheduleHostSvcChecksLocked(cmd, now, pending, raised, outcomes)
 	case domain.CmdAcknowledge:
-		return d.cmdAcknowledgeLocked(cmd, now, pending, outboxOps)
+		return d.cmdAcknowledgeLocked(cmd, now, pending, raised)
 	case domain.CmdRemoveAck:
 		return d.cmdRemoveAckLocked(cmd, now, pending)
 	case domain.CmdScheduleDowntime:
@@ -77,6 +77,14 @@ func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, now time.Time
 	case domain.CmdAddComment:
 		return d.cmdAddCommentLocked(cmd, now, pending)
 	case domain.CmdDeleteComment:
+		if strings.TrimSpace(cmd.TargetID) == "" {
+			return fmt.Errorf("comment id is required")
+		}
+		if cmd.HostName != "" {
+			if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
+				return err
+			}
+		}
 		delete(d.comments, cmd.TargetID)
 		*pending = append(*pending, pendingBrok{typ: domain.BrokCommentDelete, ts: now, payload: map[string]string{"id": cmd.TargetID}})
 		return nil
@@ -93,11 +101,11 @@ func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, now time.Time
 	case domain.CmdEnableFlapDetection, domain.CmdDisableFlapDetection:
 		return d.cmdSetFlapDetectionLocked(cmd, cmd.Kind == domain.CmdEnableFlapDetection, now, pending)
 	case domain.CmdSendCustomNotification:
-		return d.cmdSendCustomNotificationLocked(cmd, now, outboxOps)
+		return d.cmdSendCustomNotificationLocked(cmd, now, raised)
 	case domain.CmdChangeCheckInterval:
 		return d.cmdChangeCheckIntervalLocked(cmd, now, pending)
 	case domain.CmdPassiveCheckResult:
-		return d.cmdPassiveCheckResultLocked(cmd, now, pending, outboxOps, outcomes)
+		return d.cmdPassiveCheckResultLocked(cmd, now, pending, raised, outcomes)
 	default:
 		return fmt.Errorf("unsupported command %q", cmd.Kind)
 	}
@@ -111,7 +119,7 @@ func (d *Daemon) requireOwnedHostLocked(hostName string) (domain.Host, error) {
 	return cfg, nil
 }
 
-func (d *Daemon) cmdForceCheckLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) error {
+func (d *Daemon) cmdForceCheckLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
 	cfg, err := d.requireOwnedHostLocked(cmd.HostName)
 	if err != nil {
 		return err
@@ -128,8 +136,8 @@ func (d *Daemon) cmdForceCheckLocked(cmd domain.ExternalCommand, now time.Time, 
 		return fmt.Errorf("unknown service %s", key.String())
 	}
 	if svcCfg.BPRule != "" {
-		changed := d.evaluateBPRulesLocked(now, pending, outboxOps, outcomes)
-		d.finalizeCheckPipelineLocked(changed, *outcomes, now, pending, outboxOps)
+		changed := d.evaluateBPRulesLocked(now, pending, raised, outcomes)
+		d.finalizeCheckPipelineLocked(changed, *outcomes, now, pending, raised)
 		*outcomes = nil
 		return nil
 	}
@@ -139,7 +147,7 @@ func (d *Daemon) cmdForceCheckLocked(cmd domain.ExternalCommand, now time.Time, 
 	return nil
 }
 
-func (d *Daemon) cmdScheduleCheckLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) error {
+func (d *Daemon) cmdScheduleCheckLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
 	cfg, err := d.requireOwnedHostLocked(cmd.HostName)
 	if err != nil {
 		return err
@@ -167,8 +175,8 @@ func (d *Daemon) cmdScheduleCheckLocked(cmd domain.ExternalCommand, now time.Tim
 	}
 	if svcCfg.BPRule != "" {
 		if cmd.Forced || !due.After(now) {
-			changed := d.evaluateBPRulesLocked(now, pending, outboxOps, outcomes)
-			d.finalizeCheckPipelineLocked(changed, *outcomes, now, pending, outboxOps)
+			changed := d.evaluateBPRulesLocked(now, pending, raised, outcomes)
+			d.finalizeCheckPipelineLocked(changed, *outcomes, now, pending, raised)
 			*outcomes = nil
 		}
 		return nil
@@ -185,7 +193,7 @@ func (d *Daemon) cmdScheduleCheckLocked(cmd domain.ExternalCommand, now time.Tim
 	return nil
 }
 
-func (d *Daemon) cmdScheduleHostSvcChecksLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) error {
+func (d *Daemon) cmdScheduleHostSvcChecksLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
 	if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
 		return err
 	}
@@ -217,14 +225,14 @@ func (d *Daemon) cmdScheduleHostSvcChecksLocked(cmd domain.ExternalCommand, now 
 		*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
 	}
 	if evalBP {
-		changed := d.evaluateBPRulesLocked(now, pending, outboxOps, outcomes)
-		d.finalizeCheckPipelineLocked(changed, *outcomes, now, pending, outboxOps)
+		changed := d.evaluateBPRulesLocked(now, pending, raised, outcomes)
+		d.finalizeCheckPipelineLocked(changed, *outcomes, now, pending, raised)
 		*outcomes = nil
 	}
 	return nil
 }
 
-func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp) error {
+func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert) error {
 	cfg, err := d.requireOwnedHostLocked(cmd.HostName)
 	if err != nil {
 		return err
@@ -258,7 +266,7 @@ func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time,
 		if cmd.Notify {
 			d.enqueueHostNotificationsLocked(cfg, st, fsm.NotificationEvent{
 				Type: domain.NotificationAcknowledgement, State: st.State.String(), Output: st.Output,
-			}, cmd.Author, cmd.Comment, now, outboxOps)
+			}, cmd.Author, cmd.Comment, now, raised)
 		}
 		return nil
 	}
@@ -275,7 +283,7 @@ func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time,
 	if cmd.Notify {
 		d.enqueueServiceNotificationsLocked(d.svcCfg[key], st, fsm.NotificationEvent{
 			Type: domain.NotificationAcknowledgement, State: st.State.String(), Output: st.Output,
-		}, cmd.Author, cmd.Comment, now, outboxOps)
+		}, cmd.Author, cmd.Comment, now, raised)
 	}
 	return nil
 }
@@ -554,7 +562,7 @@ func (d *Daemon) cmdSetChecksEnabledLocked(cmd domain.ExternalCommand, enabled b
 		st := d.hosts[cmd.HostName]
 		st.ActiveChecksEnabled = enabled
 		st.UpdatedAt = now
-		if enabled {
+		if enabled && cfg.CheckCommand != "" {
 			d.scheduleItemLocked(domain.ObjectHost, cmd.HostName, "", cfg.Realm, now, false)
 		}
 		*pending = append(*pending, pendingBrok{typ: domain.BrokHostStatus, ts: now, payload: st.Clone()})
@@ -567,7 +575,7 @@ func (d *Daemon) cmdSetChecksEnabledLocked(cmd domain.ExternalCommand, enabled b
 	}
 	st.ActiveChecksEnabled = enabled
 	st.UpdatedAt = now
-	if enabled && d.svcCfg[key].BPRule == "" {
+	if enabled && d.svcCfg[key].CheckCommand != "" && d.svcCfg[key].BPRule == "" {
 		d.scheduleItemLocked(domain.ObjectService, cmd.HostName, cmd.ServiceDesc, d.svcCfg[key].Realm, now, false)
 	}
 	*pending = append(*pending, pendingBrok{typ: domain.BrokServiceStatus, ts: now, payload: st.Clone()})
@@ -630,13 +638,13 @@ func (d *Daemon) cmdSetFlapDetectionLocked(cmd domain.ExternalCommand, enabled b
 	return nil
 }
 
-func (d *Daemon) cmdSendCustomNotificationLocked(cmd domain.ExternalCommand, now time.Time, outboxOps *[]outboxOp) error {
+func (d *Daemon) cmdSendCustomNotificationLocked(cmd domain.ExternalCommand, now time.Time, raised *[]*queuedAlert) error {
 	cfg, err := d.requireOwnedHostLocked(cmd.HostName)
 	if err != nil {
 		return err
 	}
 	if cmd.ObjectType == domain.ObjectHost {
-		d.enqueueHostCustomNotificationLocked(cfg, d.hosts[cmd.HostName], cmd.Author, cmd.Comment, cmd.Forced, cmd.Broadcast, now, outboxOps)
+		d.enqueueHostCustomNotificationLocked(cfg, d.hosts[cmd.HostName], cmd.Author, cmd.Comment, cmd.Forced, cmd.Broadcast, now, raised)
 		return nil
 	}
 	key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
@@ -645,7 +653,7 @@ func (d *Daemon) cmdSendCustomNotificationLocked(cmd domain.ExternalCommand, now
 	if !ok || !okS {
 		return fmt.Errorf("unknown service %s", key.String())
 	}
-	d.enqueueServiceCustomNotificationLocked(svcCfg, st, cmd.Author, cmd.Comment, cmd.Forced, cmd.Broadcast, now, outboxOps)
+	d.enqueueServiceCustomNotificationLocked(svcCfg, st, cmd.Author, cmd.Comment, cmd.Forced, cmd.Broadcast, now, raised)
 	return nil
 }
 
@@ -692,7 +700,7 @@ func (d *Daemon) cmdChangeCheckIntervalLocked(cmd domain.ExternalCommand, now ti
 	return nil
 }
 
-func (d *Daemon) cmdPassiveCheckResultLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, outboxOps *[]outboxOp, outcomes *[]pendingOutcome) error {
+func (d *Daemon) cmdPassiveCheckResultLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert, outcomes *[]pendingOutcome) error {
 	if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
 		return err
 	}
@@ -716,16 +724,16 @@ func (d *Daemon) cmdPassiveCheckResultLocked(cmd domain.ExternalCommand, now tim
 		Passive:     true,
 	}
 	var dirtyBPs map[domain.ServiceKey]struct{}
-	stateChanged := d.applyCheckResultLocked(res, nil, now, pending, outboxOps, outcomes)
+	stateChanged := d.applyCheckResultLocked(res, nil, now, pending, raised, outcomes)
 	if stateChanged {
 		d.markDirtyBPsLocked(&dirtyBPs, objType, cmd.HostName, cmd.ServiceDesc)
 		if len(dirtyBPs) > 0 {
-			if d.evaluateDirtyBPRulesLocked(dirtyBPs, now, pending, outboxOps, outcomes) {
+			if d.evaluateDirtyBPRulesLocked(dirtyBPs, now, pending, raised, outcomes) {
 				stateChanged = true
 			}
 		}
 	}
-	d.finalizeCheckPipelineLocked(stateChanged, *outcomes, now, pending, outboxOps)
+	d.finalizeCheckPipelineLocked(stateChanged, *outcomes, now, pending, raised)
 	return nil
 }
 

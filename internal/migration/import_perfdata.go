@@ -77,7 +77,7 @@ func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun 
 		}
 		tsPtr := parseUnixPtr(kv["TIMET"])
 		var ts time.Time
-		timeKey := ""
+		var timeKey string
 		if tsPtr != nil {
 			ts = tsPtr.UTC()
 			timeKey = strconv.FormatInt(ts.Unix(), 10)

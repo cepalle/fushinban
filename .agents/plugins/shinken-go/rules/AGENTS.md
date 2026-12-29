@@ -22,3 +22,7 @@ Apply these invariants whenever working on Shinken-Go configurations, customizat
    - Keep `SHINKEN_RPC_TOKEN` set across all 6 daemons (`arbiter`, `scheduler`, `poller`, `reactionner`, `receiver`, `broker`); enable mTLS (`--rpc-tls-cert`/`--rpc-tls-key`/`--rpc-tls-ca`) and API HTTPS (`--api-tls-cert`/`--api-tls-key`) in production.
    - Never store plaintext secrets or production passwords in committed `.cfg` files; pass secrets via environment variables or Kubernetes Secrets.
    - Ensure `cfg_dir=packs` exists in `shinken.cfg` so Monitoring Packs and WebUI-imported legacy configs hot-load cleanly.
+5. **Never cause a duplicate alert**:
+   - Give every `scheduler` the same `SHINKEN_DATABASE_URL`, and run a single `all-in-one` per database. Never start another one, on another database, to work around an outage.
+   - Never delete `<config-dir>/.shinken` (or `SHINKEN_STATE_DIR`): it records the alerts sent while the database was down. Keep it out of version control.
+   - An *unconfirmed* alert may already have been received. Check with the recipient before sending it again by hand.

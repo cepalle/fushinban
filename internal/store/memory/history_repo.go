@@ -264,6 +264,7 @@ func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
 		if q != "" && !strings.Contains(strings.ToLower(e.Actor+" "+e.Action+" "+e.Target), q) {
 			continue
 		}
+		e.Details = append(json.RawMessage(nil), e.Details...)
 		matched = append(matched, e)
 	}
 	sort.Slice(matched, func(i, j int) bool {

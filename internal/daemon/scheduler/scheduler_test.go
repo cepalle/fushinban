@@ -604,14 +604,13 @@ func TestScheduler_FetchBroksResetAfterRestartAndStandbyRepromotion(t *testing.T
 	const tok = "repro-secret"
 	now := time.Now().UTC().Truncate(time.Second)
 
-	// 1. Fresh scheduler before ApplyConfig: cursor ahead of brokSeq=0 returns Reset=true, LastSeq=0.
+	// 1. Fresh scheduler before ApplyConfig: nothing to read, nothing to forget.
 	fresh, err := New(Options{Name: "sched-fresh", Clock: clock.NewFake(now), Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatalf("New fresh: %v", err)
 	}
-	emptyReset := fresh.FetchBroks(500, 100)
-	if !emptyReset.Reset || emptyReset.LastSeq != 0 || len(emptyReset.Broks) != 0 {
-		t.Fatalf("expected empty Reset=true LastSeq=0 before config, got %+v", emptyReset)
+	if empty := fresh.FetchBroks(500, 100); empty.Reset || len(empty.Broks) != 0 {
+		t.Fatalf("expected an empty batch before config, got %+v", empty)
 	}
 
 	// 2. After ApplyConfig (brokSeq=1), stale broker cursor after=500 triggers Reset=true + fresh initial_sync.

@@ -227,8 +227,16 @@ func (b *objectBuilder) buildServiceDependencies() {
 		inheritsParent := getBool(blk, "inherits_parent", false, func(msg string) { b.addErr("servicedependency", blk, msg) })
 
 		var singleMaster [1]string
+		rem := maxRelationExpansion - len(b.cfg.ServiceDeps)
+		if rem <= 0 {
+			b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationExpansion))
+			return
+		}
 		for _, m := range masters {
 			mSvcs := expandServiceDescriptions(m, msPatterns, getServicesByHost)
+			if len(mSvcs) == 0 {
+				continue
+			}
 			depHosts := dependents
 			if sameHost {
 				singleMaster[0] = m
@@ -236,6 +244,13 @@ func (b *objectBuilder) buildServiceDependencies() {
 			}
 			for _, d := range depHosts {
 				dSvcs := expandServiceDescriptions(d, dsPatterns, getServicesByHost)
+				if len(dSvcs) == 0 {
+					continue
+				}
+				if len(mSvcs) > maxRelationExpansion || len(dSvcs) > maxRelationExpansion || len(mSvcs) > maxRelationExpansion/len(dSvcs) {
+					b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationExpansion))
+					return
+				}
 				for _, ms := range mSvcs {
 					for _, ds := range dSvcs {
 						if m == d && ms == ds {

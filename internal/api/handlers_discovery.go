@@ -31,7 +31,7 @@ func (s *Server) handleDiscoveryScan(w http.ResponseWriter, r *http.Request) {
 		TimeoutMs int    `json:"timeout_ms"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
-		writeDecodeError(w, r, err, "invalid request body")
+		writeDecodeError(w, r, err)
 		return
 	}
 	req.Targets = strings.TrimSpace(req.Targets)

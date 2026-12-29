@@ -22,6 +22,7 @@ func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, sto
 		lock := d.schedulerLock(s.Name)
 		d.releaseSchedulerLease(s.Name)
 		d.pruneSchedulerLock(s.Name, lock)
+		d.ingest.forget(s.Name)
 	}()
 
 	ticker := time.NewTicker(defaultBrokPollPeriod)
@@ -195,6 +196,23 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 	}
 }
 
+// ingestStep tells what to do after a batch of events.
+type ingestStep int
+
+const (
+	ingestRetry    ingestStep = iota // not all of it could be stored: try again at the next poll
+	ingestMore                       // stored, and the Scheduler has more
+	ingestUpToDate                   // stored, and that was all
+	ingestOneByOne                   // could not be stored at once
+)
+
+func stepAfter(stored, limit int) ingestStep {
+	if stored >= limit {
+		return ingestMore
+	}
+	return ingestUpToDate
+}
+
 type ingestSession struct {
 	sched              rpc.PeerEndpoint
 	leaseStore         store.LeaseStore
@@ -242,13 +260,14 @@ func (d *Daemon) acquireOrRenewIngestLease(ctx context.Context, sess *ingestSess
 	if err != nil {
 		if ctx.Err() == nil {
 			d.errors.Add(1)
-			d.logger.Warn("broker ingest lease acquire/renew failed", "scheduler", sess.sched.Name, "key", sess.leaseKey, "err", err)
+			d.warnIngest(sess.sched.Name, "broker ingest lease acquire/renew failed", "key", sess.leaseKey, "err", err)
 		}
 		d.clearSchedulerState(sess.sched.Name)
 		return false
 	}
 	if !held || lease.Epoch <= 0 {
 		d.clearSchedulerState(sess.sched.Name)
+		d.ingest.forget(sess.sched.Name) // another Broker reads it
 		return false
 	}
 	sess.ingestLeaseKey = sess.leaseKey
@@ -268,7 +287,7 @@ func (d *Daemon) ensureBrokCursorLoaded(ctx context.Context, sess *ingestSession
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		if ctx.Err() == nil {
 			d.errors.Add(1)
-			d.logger.Warn("load durable brok cursor failed", "scheduler", sess.sched.Name, "err", err)
+			d.warnIngest(sess.sched.Name, "load durable brok cursor failed", "err", err)
 		}
 		return false
 	}
@@ -300,7 +319,7 @@ func (d *Daemon) persistBrokCursor(ctx context.Context, sess *ingestSession, nex
 			}
 			if ctx.Err() == nil {
 				d.errors.Add(1)
-				d.logger.Warn(errMsg, "scheduler", sess.sched.Name, "seq", nextSeq, "err", cerr)
+				d.warnIngest(sess.sched.Name, errMsg, "seq", nextSeq, "err", cerr)
 			}
 			return false
 		}
@@ -319,7 +338,7 @@ func (d *Daemon) persistBrokCursor(ctx context.Context, sess *ingestSession, nex
 			}
 			if ctx.Err() == nil {
 				d.errors.Add(1)
-				d.logger.Warn(errMsg, "scheduler", sess.sched.Name, "seq", nextSeq, "err", cerr)
+				d.warnIngest(sess.sched.Name, errMsg, "seq", nextSeq, "err", cerr)
 			}
 			return false
 		}
@@ -327,7 +346,7 @@ func (d *Daemon) persistBrokCursor(ctx context.Context, sess *ingestSession, nex
 	return true
 }
 
-func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, after uint64, curEpoch int64, resp rpc.BrokBatchResponse) bool {
+func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, after uint64, curEpoch int64, resp rpc.BrokBatchResponse) ingestStep {
 	// If the Scheduler bumped its epoch (e.g. fast BootID restart where new brokSeq
 	// happens to equal or exceed our old cursor), force a fresh after=0 InitialSync
 	// on the next poll instead of silently skipping the new epoch's state.
@@ -336,8 +355,9 @@ func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, 
 			"scheduler", sess.sched.Name, "cur_epoch", curEpoch, "resp_epoch", resp.SchedulerEpoch, "after", after)
 		d.mu.Lock()
 		d.lastSeq[sess.sched.Name] = 0
+		d.schedulerEpoch[sess.sched.Name] = resp.SchedulerEpoch
 		d.mu.Unlock()
-		return true
+		return ingestMore
 	}
 	if resp.Reset || resp.LastSeq < after {
 		nextEpoch := max(curEpoch, resp.SchedulerEpoch)
@@ -347,7 +367,7 @@ func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, 
 			errMsg = "fenced reset brok cursor failed"
 		}
 		if !d.persistBrokCursor(ctx, sess, nextEpoch, resp.LastSeq, useFenced, errMsg) {
-			return false
+			return ingestRetry
 		}
 		d.mu.Lock()
 		d.lastSeq[sess.sched.Name] = resp.LastSeq
@@ -357,10 +377,10 @@ func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, 
 		delete(d.brokFailures, sess.sched.Name)
 		d.mu.Unlock()
 	}
-	return false
+	return ingestUpToDate
 }
 
-func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, curEpoch int64, resp rpc.BrokBatchResponse, fetchLimit int) (handled, cont bool) {
+func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, curEpoch int64, resp rpc.BrokBatchResponse, fetchLimit int) ingestStep {
 	batchLastSeq := resp.Broks[len(resp.Broks)-1].Seq
 
 	// Fast path 1: transactional bulk persistence + durable cursor + HA ingest lease fence
@@ -368,7 +388,7 @@ func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, cur
 	if sess.hasBrokBatchStore {
 		err := sess.brokBatchStore.ApplyBroksBatchFenced(ctx, sess.sched.Name, resp.SchedulerEpoch, sess.ingestLeaseKey, sess.leaseEpoch, resp.Broks, int64(batchLastSeq))
 		if err == nil {
-			d.processed.Add(int64(len(resp.Broks)))
+			d.countProcessed(resp.Broks...)
 			d.mu.Lock()
 			d.lastSeq[sess.sched.Name] = batchLastSeq
 			if resp.SchedulerEpoch > d.schedulerEpoch[sess.sched.Name] {
@@ -377,32 +397,32 @@ func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, cur
 			delete(d.brokFailures, sess.sched.Name)
 			d.mu.Unlock()
 			d.fanoutAndDispatch(resp.Broks)
-			return true, len(resp.Broks) >= fetchLimit
+			return stepAfter(len(resp.Broks), fetchLimit)
 		}
 		if errors.Is(err, store.ErrLeaseNotHeld) {
 			d.logger.Warn("broker ingest lease lost during batch persist; stepping down without fanout",
 				"scheduler", sess.sched.Name, "lease_key", sess.ingestLeaseKey, "lease_epoch", sess.leaseEpoch)
 			d.clearSchedulerState(sess.sched.Name)
-			return true, false
+			return ingestRetry
 		}
 		if errors.Is(err, store.ErrStaleEpoch) {
 			d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
-			return true, false
+			return ingestRetry
 		}
 		if ctx.Err() != nil || isContextErr(err) {
-			return true, false
+			return ingestRetry
 		}
 		// Fall back to individual fenced brok application to isolate poison-pill broks.
-		return false, false
+		return ingestOneByOne
 	}
 
 	if sess.hasLegacyBatch && len(resp.Broks) > 1 {
 		if err := sess.legacyBatchApplier.ApplyBroksBatch(ctx, resp.Broks); err == nil {
 			nextEpoch := max(curEpoch, resp.SchedulerEpoch)
 			if !d.persistBrokCursor(ctx, sess, nextEpoch, batchLastSeq, false, "save brok cursor failed after batch apply") {
-				return true, false
+				return ingestRetry
 			}
-			d.processed.Add(int64(len(resp.Broks)))
+			d.countProcessed(resp.Broks...)
 			d.mu.Lock()
 			d.lastSeq[sess.sched.Name] = batchLastSeq
 			if nextEpoch > 0 {
@@ -411,13 +431,13 @@ func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, cur
 			delete(d.brokFailures, sess.sched.Name)
 			d.mu.Unlock()
 			d.fanoutAndDispatch(resp.Broks)
-			return true, len(resp.Broks) >= fetchLimit
+			return stepAfter(len(resp.Broks), fetchLimit)
 		}
 	}
-	return false, false
+	return ingestOneByOne
 }
 
-func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession, after uint64, curEpoch int64, resp rpc.BrokBatchResponse, fetchLimit int) bool {
+func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession, after uint64, curEpoch int64, resp rpc.BrokBatchResponse, fetchLimit int) ingestStep {
 	epochReset := resp.Reset || (resp.SchedulerEpoch > 0 && curEpoch > 0 && resp.SchedulerEpoch > curEpoch)
 	contiguousSeq := after
 	if epochReset {
@@ -452,8 +472,8 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 			}
 			d.errors.Add(1)
 			if !isPermanentBrokError(err) {
-				d.logger.Warn("transient apply brok error; halting batch for retry without dead-lettering",
-					"scheduler", sess.sched.Name, "seq", b.Seq, "type", b.Type, "source", b.Source, "err", err)
+				d.warnIngest(sess.sched.Name, "transient apply brok error; halting batch for retry without dead-lettering",
+					"seq", b.Seq, "type", b.Type, "source", b.Source, "err", err)
 				failed = true
 				break
 			}
@@ -477,7 +497,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 		}
 
 		d.clearBrokFailure(sess.sched.Name)
-		d.processed.Add(1)
+		d.countProcessed(b)
 		if b.Seq > contiguousSeq {
 			contiguousSeq = b.Seq
 		}
@@ -494,7 +514,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 		d.dispatchModules(appliedBroks)
 	}
 	if leaseLost || staleEpoch {
-		return false
+		return ingestRetry
 	}
 
 	nextSeq := contiguousSeq
@@ -515,7 +535,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 			errMsg = "save fenced brok cursor failed"
 		}
 		if !d.persistBrokCursor(ctx, sess, nextEpoch, nextSeq, useFenced, errMsg) {
-			return false
+			return ingestRetry
 		}
 		d.mu.Lock()
 		d.lastSeq[sess.sched.Name] = nextSeq
@@ -524,7 +544,10 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 		}
 		d.mu.Unlock()
 	}
-	return len(resp.Broks) >= fetchLimit && !failed
+	if failed {
+		return ingestRetry
+	}
+	return stepAfter(len(resp.Broks), fetchLimit)
 }
 
 func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
@@ -540,6 +563,7 @@ func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
 	schedLock.Lock()
 	defer schedLock.Unlock()
 
+	d.ingest.start(s.Name, d.clk.Now())
 	sess := d.newIngestSession(s)
 	if !d.acquireOrRenewIngestLease(ctx, sess) {
 		return
@@ -567,27 +591,27 @@ func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
 		if err != nil {
 			if ctx.Err() == nil {
 				d.errors.Add(1)
+				d.warnIngest(s.Name, "cannot read the events of a scheduler", "err", err)
 			}
 			return
 		}
-		if resp.SchedulerEpoch > 0 && curEpoch > 0 && resp.SchedulerEpoch < curEpoch {
-			d.logger.Warn("ignoring stale scheduler epoch brok response",
-				"scheduler", s.Name, "resp_epoch", resp.SchedulerEpoch, "cur_epoch", curEpoch)
+		if (curEpoch > 0 && resp.SchedulerEpoch <= 0) || resp.SchedulerEpoch < curEpoch {
+			d.warnIngest(s.Name, "ignoring stale scheduler epoch brok response",
+				"resp_epoch", resp.SchedulerEpoch, "cur_epoch", curEpoch)
 			return
 		}
+		var step ingestStep
 		if len(resp.Broks) == 0 {
-			if d.handleEmptyBrokBatch(ctx, sess, after, curEpoch, resp) {
-				continue
-			}
-			return
+			step = d.handleEmptyBrokBatch(ctx, sess, after, curEpoch, resp)
+		} else if step = d.tryFastApplyBroks(ctx, sess, curEpoch, resp, fetchLimit); step == ingestOneByOne {
+			step = d.applyBroksIndividually(ctx, sess, after, curEpoch, resp, fetchLimit)
 		}
-		if handled, cont := d.tryFastApplyBroks(ctx, sess, curEpoch, resp, fetchLimit); handled {
-			if cont {
-				continue
+		if step == ingestUpToDate {
+			if lag := d.ingest.caughtUp(s.Name, d.clk.Now()); lag >= notableIngestLag {
+				d.logger.Info("up to date again with a scheduler", "scheduler", s.Name, "lag", lag.Round(time.Second))
 			}
-			return
 		}
-		if !d.applyBroksIndividually(ctx, sess, after, curEpoch, resp, fetchLimit) {
+		if step != ingestMore {
 			return
 		}
 	}
@@ -649,7 +673,7 @@ func (d *Daemon) applySingleBrok(ctx context.Context, schedName string, epoch in
 }
 
 func (d *Daemon) handleStaleEpoch(ctx context.Context, schedName string, cursorStore store.BrokCursorStore) {
-	d.logger.Warn("stale scheduler epoch rejected; preserving cursor without regression", "scheduler", schedName)
+	d.warnIngest(schedName, "stale scheduler epoch rejected; preserving cursor without regression")
 	if cursorStore == nil {
 		return
 	}

@@ -24,6 +24,7 @@ services:
     environment:
       SHINKEN_DEV_MODE: ${SHINKEN_DEV_MODE:-true}
       SHINKEN_ALLOW_INSECURE_RPC: ${SHINKEN_ALLOW_INSECURE_RPC:-true}
+      SHINKEN_STATE_DIR: /app/state
       SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
       SHINKEN_RPC_TOKEN: ${SHINKEN_RPC_TOKEN:-dev-cluster-token}
       SHINKEN_JWT_SECRET: ${SHINKEN_JWT_SECRET:-dev-jwt-secret-change-in-production}
@@ -36,6 +37,8 @@ services:
       - "127.0.0.1:8090:8090"
       - "127.0.0.1:6557:6557"
       - "127.0.0.1:5667:5667"
+    volumes:
+      - shinken_state:/app/state
     depends_on:
       postgres:
         condition: service_healthy
@@ -274,4 +277,5 @@ configs:
 
 volumes:
   shinken_pgdata:
+  shinken_state:
   shinken_cluster_config:
