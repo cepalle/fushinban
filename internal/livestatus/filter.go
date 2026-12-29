@@ -110,25 +110,30 @@ func matchValue(actual any, op, want string, re *regexp.Regexp) bool {
 	if list, ok := actual.([]string); ok {
 		return matchStringSlice(list, op, want, re)
 	}
-	// Fast typed numeric path avoids fmt.Sprintf("%v") reflection on 500k+ records.
 	if op == "<" || op == "<=" || op == ">" || op == ">=" {
 		wf, errW := strconv.ParseFloat(want, 64)
 		if errW != nil {
 			return false
 		}
-		af, ok := toFloat64Fast(actual)
+		c, ok := compareNumericValues(actual, wf)
 		if !ok {
+			return false
+		}
+		if math.IsNaN(wf) {
+			return false
+		}
+		if af, okF := actual.(float64); okF && math.IsNaN(af) {
 			return false
 		}
 		switch op {
 		case "<":
-			return af < wf
+			return c < 0
 		case "<=":
-			return af <= wf
+			return c <= 0
 		case ">":
-			return af > wf
+			return c > 0
 		case ">=":
-			return af >= wf
+			return c >= 0
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -38,7 +39,10 @@ func statStamp(path string) (fileStamp, error) {
 	return fileStamp{modTime: info.ModTime(), size: info.Size()}, nil
 }
 
-const defaultTLSStatInterval = time.Second
+const (
+	defaultTLSStatInterval = time.Second
+	tlsReloadWarnInterval  = time.Minute
+)
 
 // ReloadableTLS manages hot-reloadable X.509 keypairs and CA pools backed by
 // debounced file mtime/size checks as well as explicit Reload() calls so
@@ -50,14 +54,16 @@ type ReloadableTLS struct {
 
 	reloadMu sync.Mutex // serializes disk reads/parses and prevents thundering-herd reloads
 
-	mu            sync.RWMutex
-	cert          *tls.Certificate
-	certStamp     fileStamp
-	keyStamp      fileStamp
-	lastCertCheck time.Time
-	caPool        *x509.CertPool
-	caStamp       fileStamp
-	lastCACheck   time.Time
+	mu             sync.RWMutex
+	cert           *tls.Certificate
+	certStamp      fileStamp
+	keyStamp       fileStamp
+	lastCertCheck  time.Time
+	caPool         *x509.CertPool
+	caStamp        fileStamp
+	lastCACheck    time.Time
+	lastCertWarnAt time.Time
+	lastCAWarnAt   time.Time
 }
 
 func (r *ReloadableTLS) now() time.Time {
@@ -189,6 +195,8 @@ func (r *ReloadableTLS) getCert() (*tls.Certificate, error) {
 					r.mu.RLock()
 					curCert = r.cert
 					r.mu.RUnlock()
+				} else {
+					r.warnReloadError(true, now, err)
 				}
 			}
 		}
@@ -230,11 +238,33 @@ func (r *ReloadableTLS) getCAPool() *x509.CertPool {
 					r.mu.RLock()
 					curPool = r.caPool
 					r.mu.RUnlock()
+				} else {
+					r.warnReloadError(false, now, err)
 				}
 			}
 		}
 	}
 	return curPool
+}
+
+func (r *ReloadableTLS) warnReloadError(isCert bool, now time.Time, err error) {
+	r.mu.Lock()
+	var last *time.Time
+	kind := "ca"
+	if isCert {
+		last = &r.lastCertWarnAt
+		kind = "cert"
+	} else {
+		last = &r.lastCAWarnAt
+	}
+	shouldWarn := last.IsZero() || now.Sub(*last) >= tlsReloadWarnInterval
+	if shouldWarn {
+		*last = now
+	}
+	r.mu.Unlock()
+	if shouldWarn {
+		slog.Warn("rpc tls hot-reload failed; retaining previous credentials", "kind", kind, "err", err)
+	}
 }
 
 // ServerTLSConfig returns a hot-reloadable server *tls.Config enforcing TLS >= 1.2.

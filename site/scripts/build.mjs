@@ -167,7 +167,7 @@ function buildZip(entries) {
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
-function verifyZipBuffer(zipBuf, label) {
+function verifyZipBuffer(zipBuf, label, expectedCount) {
   if (zipBuf.length < 22) {
     throw new Error(`Invalid zip ${label}: buffer too small (${zipBuf.length} bytes)`);
   }
@@ -177,6 +177,38 @@ function verifyZipBuffer(zipBuf, label) {
   const eocdPos = zipBuf.length - 22;
   if (zipBuf.readUInt32LE(eocdPos) !== 0x06054b50) {
     throw new Error(`Invalid zip ${label}: bad EOCD signature`);
+  }
+  const totalDisk = zipBuf.readUInt16LE(eocdPos + 8);
+  const totalEntries = zipBuf.readUInt16LE(eocdPos + 10);
+  const cdSize = zipBuf.readUInt32LE(eocdPos + 12);
+  const cdOffset = zipBuf.readUInt32LE(eocdPos + 16);
+  if (totalDisk !== totalEntries) {
+    throw new Error(`Invalid zip ${label}: entry count mismatch (${totalDisk} vs ${totalEntries})`);
+  }
+  if (typeof expectedCount === 'number' && totalEntries !== expectedCount) {
+    throw new Error(`Invalid zip ${label}: expected ${expectedCount} entries, found ${totalEntries}`);
+  }
+  if (cdOffset + cdSize !== eocdPos) {
+    throw new Error(`Invalid zip ${label}: central directory bounds mismatch`);
+  }
+  let pos = cdOffset;
+  let seen = 0;
+  while (pos < eocdPos) {
+    if (pos + 46 > eocdPos || zipBuf.readUInt32LE(pos) !== 0x02014b50) {
+      throw new Error(`Invalid zip ${label}: bad central directory header at offset ${pos}`);
+    }
+    const nameLen = zipBuf.readUInt16LE(pos + 28);
+    const extraLen = zipBuf.readUInt16LE(pos + 30);
+    const commentLen = zipBuf.readUInt16LE(pos + 32);
+    const entryName = zipBuf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8');
+    if (!entryName) {
+      throw new Error(`Invalid zip ${label}: empty entry filename at index ${seen}`);
+    }
+    pos += 46 + nameLen + extraLen + commentLen;
+    seen += 1;
+  }
+  if (seen !== totalEntries) {
+    throw new Error(`Invalid zip ${label}: parsed ${seen} central directory entries, EOCD claims ${totalEntries}`);
   }
 }
 
@@ -197,10 +229,16 @@ function buildTarGz(entries) {
     let namePart = fullName;
     let prefixPart = '';
     if (Buffer.byteLength(fullName, 'utf8') > 100) {
-      const idx = fullName.lastIndexOf('/');
-      if (idx > 0) {
-        prefixPart = fullName.slice(0, idx);
-        namePart = fullName.slice(idx + 1);
+      let splitIdx = fullName.lastIndexOf('/');
+      while (splitIdx > 0) {
+        const p = fullName.slice(0, splitIdx);
+        const n = fullName.slice(splitIdx + 1);
+        if (Buffer.byteLength(n, 'utf8') <= 100 && Buffer.byteLength(p, 'utf8') <= 155) {
+          prefixPart = p;
+          namePart = n;
+          break;
+        }
+        splitIdx = fullName.lastIndexOf('/', splitIdx - 1);
       }
     }
     if (Buffer.byteLength(namePart, 'utf8') > 100 || Buffer.byteLength(prefixPart, 'utf8') > 155) {
@@ -362,7 +400,7 @@ function main() {
   }));
 
   const pluginZip = buildZip(pluginEntries);
-  verifyZipBuffer(pluginZip, 'shinken-go-agent-plugin.zip');
+  verifyZipBuffer(pluginZip, 'shinken-go-agent-plugin.zip', pluginEntries.length);
   writeFileEnsure(path.join(DOWNLOADS_DIR, 'shinken-go-agent-plugin.zip'), pluginZip);
 
   const pluginTgz = buildTarGz(pluginEntries);
@@ -405,12 +443,10 @@ function main() {
     const skillMdPath = path.join(dir, 'SKILL.md');
     const skillMdRaw = fs.readFileSync(skillMdPath, 'utf8');
     const parsed = parseFrontmatter(skillMdRaw);
-    const meta = SKILL_META[name] || {
-      title: name,
-      titleFr: name,
-      summary: '',
-      summaryFr: '',
-    };
+    const meta = SKILL_META[name];
+    if (!meta) {
+      throw new Error(`Missing SKILL_META entry for skill "${name}" in site/scripts/build.mjs`);
+    }
 
     const entries = [];
     const fileList = [];
@@ -454,7 +490,7 @@ function main() {
 
     const zipName = `skill-${name}.zip`;
     const zipBuf = buildZip(entries);
-    verifyZipBuffer(zipBuf, zipName);
+    verifyZipBuffer(zipBuf, zipName, entries.length);
     writeFileEnsure(path.join(DOWNLOADS_DIR, zipName), zipBuf);
 
     skills.push({

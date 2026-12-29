@@ -477,3 +477,19 @@ func TestTimeperiod_DiamondMemoDaysBetweenAndWrappedError(t *testing.T) {
 		t.Fatal("expected L1A active for odd 23-layer alternating diamond DAG")
 	}
 }
+
+func TestNextValidTime_MissingExcludedPeriodShortCircuits(t *testing.T) {
+	ev := NewEvaluator([]domain.TimePeriod{
+		{
+			Name: "workhours",
+			Weekdays: map[time.Weekday][]domain.TimeRange{
+				time.Monday: {{StartMin: 0, EndMin: 1440}},
+			},
+			Exclude: []string{"nonexistent-holiday"},
+		},
+	})
+	ts := time.Date(2026, 5, 4, 10, 0, 0, 0, time.UTC)
+	if next, ok := ev.NextValidTime("workhours", ts); ok || !next.IsZero() {
+		t.Fatalf("expected (zero, false) for permanently blocked missing exclusion, got (%v, %v)", next, ok)
+	}
+}

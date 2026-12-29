@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -87,17 +88,21 @@ func readJournal(r io.Reader) (left []journalRecord, torn bool, err error) {
 		}
 		complete := err == nil
 		var rec journalRecord
-		if complete && len(bytes.TrimSpace(line)) > 0 && json.Unmarshal(line, &rec) == nil {
-			switch {
-			case rec.Dispatch != nil:
-				if byID[rec.Dispatch.ID] == nil {
-					order = append(order, rec.Dispatch.ID)
-				}
-				byID[rec.Dispatch.ID] = &journalRecord{Dispatch: rec.Dispatch, Status: domain.OutboxDispatched, Attempt: rec.Dispatch.Attempts}
-			case byID[rec.ID] != nil:
-				// The outcome of an attempt may be written after the next attempt began.
-				if cur := byID[rec.ID]; rec.Attempt == 0 || rec.Attempt >= cur.Attempt {
-					cur.Status, cur.Error = rec.Status, rec.Error
+		if complete && len(bytes.TrimSpace(line)) > 0 {
+			if jerr := json.Unmarshal(line, &rec); jerr != nil {
+				slog.Warn("skipping corrupt line in scheduler alert journal", "err", jerr)
+			} else {
+				switch {
+				case rec.Dispatch != nil:
+					if byID[rec.Dispatch.ID] == nil {
+						order = append(order, rec.Dispatch.ID)
+					}
+					byID[rec.Dispatch.ID] = &journalRecord{Dispatch: rec.Dispatch, Status: domain.OutboxDispatched, Attempt: rec.Dispatch.Attempts}
+				case byID[rec.ID] != nil:
+					// The outcome of an attempt may be written after the next attempt began.
+					if cur := byID[rec.ID]; rec.Attempt == 0 || rec.Attempt >= cur.Attempt {
+						cur.Status, cur.Error = rec.Status, rec.Error
+					}
 				}
 			}
 		}

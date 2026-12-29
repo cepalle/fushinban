@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/fsutil"
 )
 
 // MigrateOptions controls automatic legacy Shinken 2.x / Nagios 3/4 conversion.
@@ -200,51 +201,7 @@ func ensureRootDir(root *os.Root, relDir string) error {
 }
 
 func writeRootFileAtomic(root *os.Root, relPath string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(relPath)
-	base := filepath.Base(relPath)
-	var tmpRel string
-	var f *os.File
-	for attempt := 0; attempt < 16; attempt++ {
-		name := fmt.Sprintf(".%s.tmp.%d.%d", base, os.Getpid(), attempt)
-		if dir == "." || dir == "" {
-			tmpRel = name
-		} else {
-			tmpRel = filepath.Join(dir, name)
-		}
-		var err error
-		f, err = root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return err
-		}
-	}
-	if f == nil {
-		return fmt.Errorf("failed to create temporary file for %s", relPath)
-	}
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = root.Remove(tmpRel) //nolint:errcheck // best-effort cleanup of temp file on error
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := root.Rename(tmpRel, relPath); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return fsutil.WriteFileAtomicInRoot(root, relPath, data, perm)
 }
 
 const default24x7TimeperiodBlock = `define timeperiod {

@@ -121,11 +121,15 @@ type Option func(*HybridRunner)
 // WithRunnerOptions applies a RunnerOptions struct to a HybridRunner.
 func WithRunnerOptions(opts RunnerOptions) Option {
 	return func(r *HybridRunner) {
-		r.allowExternal = opts.AllowExternal
+		if !r.allowExternalSet {
+			r.allowExternal = opts.AllowExternal
+		}
 		r.allowUnconfinedExternal = opts.AllowUnconfinedExternal
 		if opts.AllowedPluginDir != "" {
 			r.allowedDir = opts.AllowedPluginDir
-			r.allowExternal = true
+			if !r.allowExternalSet {
+				r.allowExternal = true
+			}
 		}
 		if opts.DefaultTimeout > 0 {
 			r.defaultTimeout = opts.DefaultTimeout
@@ -145,6 +149,7 @@ func WithRunnerOptions(opts RunnerOptions) Option {
 			clk = opts.Clock
 		}
 		if opts.NetPolicy != nil || opts.Clock != nil {
+			r.closeIdleLocked()
 			r.env = newPluginEnv(policy, clk)
 		}
 	}

@@ -302,7 +302,17 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 		d.modMu.RUnlock()
 		return
 	}
+	d.modMu.RUnlock()
+
+	// Materialize sidecars/DB lookups OUTSIDE modMu.RLock() so RegisterModule/EnableModules/CloseModules
+	// are never blocked by slow store reads or Zstd decompression.
 	materialized := d.materializeBroksForModules(broks)
+
+	d.modMu.RLock()
+	if d.modClosed || len(d.modules) == 0 {
+		d.modMu.RUnlock()
+		return
+	}
 	for _, r := range d.modules {
 		batch := make([]domain.Brok, len(materialized))
 		for i, b := range materialized {

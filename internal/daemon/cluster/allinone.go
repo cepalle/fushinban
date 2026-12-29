@@ -568,7 +568,7 @@ func (a *AllInOne) waitForBrokerDrain(timeout time.Duration) {
 	for time.Now().Before(deadline) {
 		if hasCursorStore {
 			drainCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			cur, err := cursorStore.GetBrokCursor(drainCtx, "scheduler-1")
+			cur, err := cursorStore.GetBrokCursor(drainCtx, a.Scheduler.Info().Name)
 			cancel()
 			if err == nil && cur != nil && uint64(cur.LastSeq) >= targetSeq {
 				return

@@ -360,6 +360,8 @@ func (c *apiFlags) oidcConfig() *api.OIDCConfig {
 	if !c.cidrsValidated && strings.TrimSpace(c.OIDCAllowedCIDRs) != "" {
 		if parsed, err := parseCIDRList(c.OIDCAllowedCIDRs); err == nil {
 			allowedCIDRs = parsed
+		} else {
+			slog.Warn("ignoring invalid --oidc-allowed-cidrs / SHINKEN_OIDC_ALLOWED_CIDRS", "value", c.OIDCAllowedCIDRs, "err", err)
 		}
 	}
 	allowFormPost := c.OIDCAllowFormPost
@@ -619,9 +621,6 @@ func (c *nscaFlags) prepare() (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, 
 func (c *nscaFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs []netip.Prefix, tlsCfg *tls.Config, err error) {
 	if strings.TrimSpace(c.Addr) == "" {
 		return nil, nil, nil
-	}
-	if c.Encryption == nsca.EncryptXOR && strings.TrimSpace(c.Password) == "" {
-		return nil, nil, fmt.Errorf("refusing to start NSCA listener with --nsca-encryption=%d (XOR) and empty --nsca-password / SHINKEN_NSCA_PASSWORD", nsca.EncryptXOR)
 	}
 	if c.Encryption == nsca.EncryptXOR && strings.TrimSpace(c.Password) == "" {
 		return nil, nil, fmt.Errorf("refusing to start NSCA listener with --nsca-encryption=%d (XOR) and empty --nsca-password / SHINKEN_NSCA_PASSWORD", nsca.EncryptXOR)

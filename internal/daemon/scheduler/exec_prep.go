@@ -184,7 +184,7 @@ func (d *Daemon) applyCheckResultLocked(
 	pending *[]pendingBrok,
 	raised *[]*queuedAlert,
 	outcomes *[]pendingOutcome,
-) bool {
+) (applied, stateChanged bool) {
 	if len(res.Perfdata) == 0 && strings.TrimSpace(res.PerfdataRaw) != "" {
 		if parsed, err := perfdata.Parse(res.PerfdataRaw); err == nil {
 			res.Perfdata = parsed
@@ -195,7 +195,7 @@ func (d *Daemon) applyCheckResultLocked(
 		cfg, okC := d.hostCfg[res.HostName]
 		st, okS := d.hosts[res.HostName]
 		if !okC || !okS {
-			return false
+			return false, false
 		}
 		prevState := st.State
 		evalCfg := cfg
@@ -262,14 +262,14 @@ func (d *Daemon) applyCheckResultLocked(
 			st.NextCheck = &due
 			d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", cfg.Realm, due, false)
 		}
-		return prevState != st.State || outcome.StateChanged
+		return true, prevState != st.State || outcome.StateChanged
 	}
 
 	key := domain.ServiceKey{HostName: res.HostName, Description: res.ServiceDesc}
 	cfg, okC := d.svcCfg[key]
 	st, okS := d.svcs[key]
 	if !okC || !okS {
-		return false
+		return false, false
 	}
 	prevState := st.State
 	evalCfg := cfg
@@ -299,7 +299,7 @@ func (d *Daemon) applyCheckResultLocked(
 	if st.Acknowledged {
 		ctx.AckSticky = d.hasStickyAckLocked(domain.ObjectService, cfg.HostName, cfg.Description)
 	}
-	if len(cfg.StalkingOptions) > 0 && st.Output == "" {
+	if len(evalCfg.StalkingOptions) > 0 && st.Output == "" {
 		if c, ok := d.svcOutputs[key]; ok && !c.IsEmpty() {
 			st.Output = c.String()
 		}
@@ -338,7 +338,7 @@ func (d *Daemon) applyCheckResultLocked(
 		st.NextCheck = &due
 		d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, due, false)
 	}
-	return prevState != st.State || outcome.StateChanged
+	return true, prevState != st.State || outcome.StateChanged
 }
 
 func (d *Daemon) markDirtyBPsLocked(dirtyBPs *map[domain.ServiceKey]struct{}, objType domain.ObjectType, hostName, svcDesc string) {
@@ -798,14 +798,25 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 	if len(contacts) == 0 {
 		return
 	}
-	// Pre-materialize once outside the per-contact/per-command loop when any contact command needs output.
+	// Select commands once per contact and pre-materialize output once outside the loop.
+	type resolvedContact struct {
+		name    string
+		contact domain.Contact
+		cmds    []string
+	}
+	selected := make([]resolvedContact, 0, len(contacts))
 	needOut, needLong := false, false
 	for _, cname := range contacts {
 		c, ok := d.contacts[cname]
 		if !ok || !c.HostNotificationsEnabled || d.isContactInDowntimeLocked(cname, now) {
 			continue
 		}
-		for _, spec := range d.selectHostNotificationCommandsLocked(c, effectiveBI, optCode, now) {
+		cmds := d.selectHostNotificationCommandsLocked(c, effectiveBI, optCode, now)
+		if len(cmds) == 0 {
+			continue
+		}
+		selected = append(selected, resolvedContact{name: cname, contact: c, cmds: cmds})
+		for _, spec := range cmds {
 			cmdName, _ := macro.SplitCommandCall(spec)
 			if cmd, exists := d.commands[cmdName]; exists {
 				ho, hl, _, _ := commandOutputNeeds(cmd.CommandLine)
@@ -816,16 +827,8 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 	}
 	matHostSt := d.materializedHostCopyLocked(st, needOut, needLong)
 
-	for _, cname := range contacts {
-		c, ok := d.contacts[cname]
-		if !ok || !c.HostNotificationsEnabled {
-			continue
-		}
-		if d.isContactInDowntimeLocked(cname, now) {
-			continue
-		}
-
-		cmdSpecs := d.selectHostNotificationCommandsLocked(c, effectiveBI, optCode, now)
+	for _, rc := range selected {
+		cname, c, cmdSpecs := rc.name, rc.contact, rc.cmds
 		for _, cmdSpec := range cmdSpecs {
 			cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(cmdSpec, &cfg, matHostSt, nil, nil, cname, ev.Type, comment, author, now)
 			if err != nil {
@@ -881,13 +884,24 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 	if len(contacts) == 0 {
 		return
 	}
+	type resolvedContact struct {
+		name    string
+		contact domain.Contact
+		cmds    []string
+	}
+	selected := make([]resolvedContact, 0, len(contacts))
 	needHOut, needHLong, needSOut, needSLong := false, false, false, false
 	for _, cname := range contacts {
 		c, ok := d.contacts[cname]
 		if !ok || !c.ServiceNotificationsEnabled || d.isContactInDowntimeLocked(cname, now) {
 			continue
 		}
-		for _, spec := range d.selectServiceNotificationCommandsLocked(c, effectiveBI, optCode, now) {
+		cmds := d.selectServiceNotificationCommandsLocked(c, effectiveBI, optCode, now)
+		if len(cmds) == 0 {
+			continue
+		}
+		selected = append(selected, resolvedContact{name: cname, contact: c, cmds: cmds})
+		for _, spec := range cmds {
 			cmdName, _ := macro.SplitCommandCall(spec)
 			if cmd, exists := d.commands[cmdName]; exists {
 				ho, hl, so, sl := commandOutputNeeds(cmd.CommandLine)
@@ -900,16 +914,8 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 	}
 	matHostSt := d.materializedHostCopyLocked(hSt, needHOut, needHLong)
 	matSvcSt := d.materializedSvcCopyLocked(st, needSOut, needSLong)
-	for _, cname := range contacts {
-		c, ok := d.contacts[cname]
-		if !ok || !c.ServiceNotificationsEnabled {
-			continue
-		}
-		if d.isContactInDowntimeLocked(cname, now) {
-			continue
-		}
-
-		cmdSpecs := d.selectServiceNotificationCommandsLocked(c, effectiveBI, optCode, now)
+	for _, rc := range selected {
+		cname, c, cmdSpecs := rc.name, rc.contact, rc.cmds
 		for _, cmdSpec := range cmdSpecs {
 			cmdLine, cmdArgs, found, err := d.resolveCommandStrictLocked(cmdSpec, &hCfg, matHostSt, &cfg, matSvcSt, cname, ev.Type, comment, author, now)
 			if err != nil {

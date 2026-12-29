@@ -320,7 +320,8 @@ func (s *Store) ListImpactSubgraph(_ context.Context, root string, maxNodes int)
 	defer s.mu.RUnlock()
 
 	if strings.TrimSpace(root) == "" {
-		return s.listTopImpactSubgraphLocked(maxNodes), s.listTopImpactServicesLocked(maxNodes), nil
+		hosts := s.listTopImpactSubgraphLocked(maxNodes)
+		return hosts, s.listTopImpactServicesLocked(maxNodes - len(hosts)), nil
 	}
 	return s.listRootedImpactSubgraphLocked(strings.TrimSpace(root), maxNodes)
 }
@@ -329,7 +330,7 @@ func (s *Store) listTopImpactSubgraphLocked(maxNodes int) []domain.HostStatus {
 	var flagged []domain.HostStatus
 	for _, h := range s.hosts {
 		if h.IsProblem || h.IsImpact {
-			flagged = append(flagged, s.materializeHostLocked(h, false))
+			flagged = append(flagged, s.materializeHostLocked(h, true))
 		}
 	}
 	sortSubgraphHosts(flagged)
@@ -355,9 +356,7 @@ func (s *Store) listTopImpactSubgraphLocked(maxNodes int) []domain.HostStatus {
 	return all
 }
 
-func (s *Store) listTopImpactServicesLocked(maxNodes int) []domain.ServiceStatus {
-	hostCount := len(s.listTopImpactSubgraphLocked(maxNodes))
-	remaining := maxNodes - hostCount
+func (s *Store) listTopImpactServicesLocked(remaining int) []domain.ServiceStatus {
 	if remaining <= 0 {
 		return nil
 	}

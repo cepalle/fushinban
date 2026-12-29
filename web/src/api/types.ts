@@ -907,6 +907,7 @@ export interface ConfigObjectsResponse {
   discovery_rules?: DiscoveryRule[];
   notification_ways?: NotificationWay[];
   triggers?: ConfigTrigger[];
+  user_macros?: Record<string, string>;
 }
 
 export function hostStateName(state: number): string {

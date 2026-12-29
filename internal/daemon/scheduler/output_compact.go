@@ -486,10 +486,13 @@ func (d *Daemon) decodeStoredLong(s storedLongOutput) string {
 			d.logger.Error("cannot decode stored long_output: codec unavailable", "dict_id", s.dictID)
 			return ""
 		}
-		decoded, err := d.outputCodec.Decode(context.Background(), s.dictID, s.blob)
+		decoded, err := d.outputCodec.DecodeCached(s.dictID, s.blob)
 		if err != nil {
+			if s.dictID > 0 {
+				d.triggerDictSync()
+			}
 			d.statErrors.Add(1)
-			d.logger.Error("failed to decode stored long_output", "dict_id", s.dictID, "err", err)
+			d.logger.Warn("stored long_output dict cache miss or decode failure", "dict_id", s.dictID, "err", err)
 			return ""
 		}
 		return decoded
@@ -1026,6 +1029,7 @@ func (d *Daemon) materializeBrokBatchForLegacyBroker(resp rpc.BrokBatchResponse)
 	if len(resp.Broks) == 0 {
 		return resp
 	}
+	baseCtx := d.baseContext()
 	out := make([]domain.Brok, len(resp.Broks))
 	copy(out, resp.Broks)
 	for i := range out {
@@ -1039,7 +1043,7 @@ func (d *Daemon) materializeBrokBatchForLegacyBroker(resp rpc.BrokBatchResponse)
 			if len(p.HostLongSidecars) == len(p.Hosts) {
 				for idx, sc := range p.HostLongSidecars {
 					if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && d.outputCodec != nil {
-						if dec, err := d.outputCodec.Decode(context.Background(), sc.DictID, sc.Blob); err == nil {
+						if dec, err := d.outputCodec.Decode(baseCtx, sc.DictID, sc.Blob); err == nil {
 							p.Hosts[idx].LongOutput = dec
 						}
 					}
@@ -1050,7 +1054,7 @@ func (d *Daemon) materializeBrokBatchForLegacyBroker(resp rpc.BrokBatchResponse)
 			if len(p.ServiceLongSidecars) == len(p.Services) {
 				for idx, sc := range p.ServiceLongSidecars {
 					if sc.Mode == domain.BrokLongOutputZstd && len(sc.Blob) > 0 && d.outputCodec != nil {
-						if dec, err := d.outputCodec.Decode(context.Background(), sc.DictID, sc.Blob); err == nil {
+						if dec, err := d.outputCodec.Decode(baseCtx, sc.DictID, sc.Blob); err == nil {
 							p.Services[idx].LongOutput = dec
 						}
 					}
@@ -1071,7 +1075,7 @@ func (d *Daemon) materializeBrokBatchForLegacyBroker(resp rpc.BrokBatchResponse)
 		var plain string
 		var ok bool
 		if b.LongOutputMode == domain.BrokLongOutputZstd && len(b.LongOutputBlob) > 0 && d.outputCodec != nil {
-			if dec, err := d.outputCodec.Decode(context.Background(), b.LongOutputDictID, b.LongOutputBlob); err == nil {
+			if dec, err := d.outputCodec.Decode(baseCtx, b.LongOutputDictID, b.LongOutputBlob); err == nil {
 				plain = dec
 				ok = true
 			}

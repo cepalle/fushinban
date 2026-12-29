@@ -457,6 +457,12 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			tlsCfg.MinVersion = tls.VersionTLS12
 		}
 		ln = tls.NewListener(ln, tlsCfg)
+	} else if s.Encryption == EncryptNone || s.Encryption == EncryptXOR {
+		mode := "none"
+		if s.Encryption == EncryptXOR {
+			mode = "xor"
+		}
+		s.logger().Warn("nsca server running without TLS; traffic is not strongly encrypted", "encryption", mode)
 	}
 
 	maxConns := s.MaxConnections
@@ -591,6 +597,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	timeout := s.connTimeout()
+	// net.Conn deadlines always compare against OS wall time, not an injected fake clock.
 	lifetimeDeadline := time.Now().Add(s.maxConnLifetime())
 	setBoundedDeadline := func() bool {
 		now := time.Now()

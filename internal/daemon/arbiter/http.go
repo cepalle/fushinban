@@ -50,7 +50,11 @@ func (d *Daemon) handleTopology(w http.ResponseWriter, _ *http.Request) {
 func (d *Daemon) handleReload(w http.ResponseWriter, r *http.Request) {
 	resp, err := d.Reload(r.Context())
 	if err != nil {
-		rpc.WriteJSON(w, http.StatusUnprocessableEntity, resp)
+		status := http.StatusUnprocessableEntity
+		if mapped := configFileErrorStatus(err); mapped != http.StatusInternalServerError {
+			status = mapped
+		}
+		rpc.WriteJSON(w, status, resp)
 		return
 	}
 	rpc.WriteJSON(w, http.StatusOK, resp)

@@ -333,7 +333,12 @@ func (d *Daemon) cmdRemoveAckLocked(cmd domain.ExternalCommand, now time.Time, p
 			st.UpdatedAt = now
 			*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		}
-	} else if st, ok := d.svcs[domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}]; ok {
+	} else {
+		key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
+		st, ok := d.svcs[key]
+		if !ok {
+			return fmt.Errorf("unknown service %s", key.String())
+		}
 		st.Acknowledged = false
 		st.UpdatedAt = now
 		*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
@@ -750,7 +755,7 @@ func (d *Daemon) cmdPassiveCheckResultLocked(cmd domain.ExternalCommand, pre *pr
 		Passive:     true,
 	}
 	var dirtyBPs map[domain.ServiceKey]struct{}
-	stateChanged := d.applyCheckResultLocked(res, pre, nil, now, pending, raised, outcomes)
+	_, stateChanged := d.applyCheckResultLocked(res, pre, nil, now, pending, raised, outcomes)
 	if stateChanged {
 		d.markDirtyBPsLocked(&dirtyBPs, objType, cmd.HostName, cmd.ServiceDesc)
 		if len(dirtyBPs) > 0 {

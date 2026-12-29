@@ -311,6 +311,9 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="create-user-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeCreate();
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
         >
           <div
@@ -398,7 +401,10 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
 
               {modalError && (
-                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+                >
                   {modalError}
                 </div>
               )}
@@ -431,6 +437,9 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="edit-user-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeEdit();
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
         >
           <div
@@ -505,7 +514,10 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               </div>
 
               {modalError && (
-                <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+                <div
+                  role="alert"
+                  className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+                >
                   {modalError}
                 </div>
               )}
@@ -538,6 +550,9 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           role="dialog"
           aria-modal="true"
           aria-labelledby="delete-user-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) closeDelete();
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs"
         >
           <div
@@ -562,7 +577,10 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               Permanently remove user <span className="font-mono font-semibold">{deleting.username}</span>? Their active sessions will no longer be valid.
             </p>
             {modalError && (
-              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-300"
+              >
                 {modalError}
               </div>
             )}

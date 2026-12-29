@@ -144,7 +144,152 @@ var (
 		netip.MustParsePrefix("198.51.100.0/24"),    // TEST-NET-2
 		netip.MustParsePrefix("203.0.113.0/24"),     // TEST-NET-3
 	}
+
+	prefixNonUnicastCIDRs = []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("ff00::/8"),
+	}
+	prefixLoopbackCIDRs = []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("::1/128"),
+	}
+	prefixPrivateCIDRs = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("fc00::/7"),
+		cgnatPrefix,
+	}
+	prefixLinkLocalCIDRs = []netip.Prefix{
+		ipv4MappedIMDS,
+		netip.MustParsePrefix("fe80::/10"),
+	}
+	ipv6LoopbackPrefix = netip.MustParsePrefix("::1/128")
+	ipv4MappedPrefix   = netip.MustParsePrefix("::ffff:0:0:0/96")
 )
+
+func normalizePrefix(pfx netip.Prefix) netip.Prefix {
+	addr := pfx.Addr().WithZone("")
+	if addr.Is4In6() {
+		bits := pfx.Bits() - 96
+		if bits < 0 {
+			bits = 0
+		}
+		return netip.PrefixFrom(addr.Unmap(), bits).Masked()
+	}
+	return netip.PrefixFrom(addr, pfx.Bits()).Masked()
+}
+
+func prefixLastAddr(pfx netip.Prefix) netip.Addr {
+	pfx = pfx.Masked()
+	addr := pfx.Addr()
+	if addr.Is4() {
+		b := addr.As4()
+		hostBits := 32 - pfx.Bits()
+		for i := 3; i >= 0 && hostBits > 0; i-- {
+			if hostBits >= 8 {
+				b[i] = 0xff
+				hostBits -= 8
+			} else {
+				b[i] |= byte((1 << hostBits) - 1)
+				hostBits = 0
+			}
+		}
+		return netip.AddrFrom4(b)
+	}
+	b := addr.As16()
+	hostBits := 128 - pfx.Bits()
+	for i := 15; i >= 0 && hostBits > 0; i-- {
+		if hostBits >= 8 {
+			b[i] = 0xff
+			hostBits -= 8
+		} else {
+			b[i] |= byte((1 << hostBits) - 1)
+			hostBits = 0
+		}
+	}
+	return netip.AddrFrom16(b)
+}
+
+func prefixContainsPrefix(outer, inner netip.Prefix) bool {
+	outer = normalizePrefix(outer)
+	inner = normalizePrefix(inner)
+	if outer.Addr().Is4() != inner.Addr().Is4() {
+		return false
+	}
+	return outer.Bits() <= inner.Bits() && outer.Contains(inner.Addr())
+}
+
+// AllowsPrefix checks whether the entire CIDR prefix pfx is permitted under policy,
+// rejecting any overlap with mandatory denied CIDRs, policy DeniedCIDRs, non-unicast
+// ranges, or disallowed loopback/private/link-local ranges.
+func (p Policy) AllowsPrefix(pfx netip.Prefix) error {
+	if !pfx.IsValid() {
+		return fmt.Errorf("%w: invalid prefix", ErrBlockedAddress)
+	}
+	if pfx.Addr().Zone() != "" {
+		return fmt.Errorf("%w: IPv6 zone identifier forbidden in %s", ErrBlockedAddress, pfx)
+	}
+	norm := normalizePrefix(pfx)
+	for _, d := range defaultDeniedCIDRs {
+		if d == ipv4CompatV6 && norm == ipv6LoopbackPrefix {
+			continue
+		}
+		if d == ipv4MappedPrefix {
+			// IPv4-mapped prefixes have already been unmapped by normalizePrefix.
+			continue
+		}
+		if norm.Overlaps(d) {
+			return fmt.Errorf("%w: prefix %s overlaps mandatory denied CIDR %s", ErrBlockedAddress, norm, d)
+		}
+	}
+	for _, d := range p.DeniedCIDRs {
+		if !d.IsValid() {
+			continue
+		}
+		nd := normalizePrefix(d)
+		if norm.Overlaps(nd) {
+			return fmt.Errorf("%w: prefix %s overlaps denied CIDR %s", ErrBlockedAddress, norm, nd)
+		}
+	}
+	for _, nu := range prefixNonUnicastCIDRs {
+		if norm.Overlaps(nu) {
+			return fmt.Errorf("%w: prefix %s overlaps non-unicast/unspecified CIDR %s", ErrBlockedAddress, norm, nu)
+		}
+	}
+	for _, allowed := range p.AllowedCIDRs {
+		if allowed.IsValid() && prefixContainsPrefix(allowed, norm) {
+			return nil
+		}
+	}
+	if !p.AllowLinkLocal {
+		for _, ll := range prefixLinkLocalCIDRs {
+			if norm.Overlaps(ll) {
+				return fmt.Errorf("%w: prefix %s overlaps link-local/IMDS CIDR %s", ErrBlockedAddress, norm, ll)
+			}
+		}
+	}
+	if !p.AllowLoopback {
+		for _, lb := range prefixLoopbackCIDRs {
+			if norm.Overlaps(lb) {
+				return fmt.Errorf("%w: prefix %s overlaps loopback CIDR %s", ErrBlockedAddress, norm, lb)
+			}
+		}
+	}
+	if !p.AllowPrivate {
+		for _, priv := range prefixPrivateCIDRs {
+			if norm.Overlaps(priv) {
+				return fmt.Errorf("%w: prefix %s overlaps private CIDR %s", ErrBlockedAddress, norm, priv)
+			}
+		}
+	}
+	if err := p.ValidateIP(norm.Addr()); err != nil {
+		return err
+	}
+	return p.ValidateIP(prefixLastAddr(norm))
+}
 
 // ValidateIP checks whether addr is permitted under policy.
 func (p Policy) ValidateIP(addr netip.Addr) error {

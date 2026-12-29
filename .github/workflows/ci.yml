@@ -16,6 +16,7 @@ concurrency:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:16-alpine
@@ -32,6 +33,8 @@ jobs:
           --health-retries=10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
@@ -58,40 +61,43 @@ jobs:
           go test -race -count=1 ./...
           SHINKEN_TEST_DATABASE_URL="postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable" \
             go test -race -count=1 -p=1 ./internal/store/postgres/... ./internal/daemon/cluster/...
-      - name: Fuzz smoke pass (parser packages)
+      - name: Fuzz smoke pass (all packages with Fuzz* targets)
         shell: bash
         run: |
           set -euo pipefail
+          targets_out="$(go test -p=1 -list '^Fuzz' ./...)"
           ran=0
-          for pkg in \
-            ./internal/config \
-            ./internal/extcmd \
-            ./internal/bprule \
-            ./internal/trigger \
-            ./internal/livestatus \
-            ./internal/nsca \
-            ./internal/plugins \
-            ./internal/perfdata \
-            ./internal/outputcodec; do
-            targets="$(go test -list '^Fuzz' "${pkg}" | grep '^Fuzz' || true)"
-            if [[ -z "${targets}" ]]; then
-              echo "ERROR: no Fuzz* targets found in ${pkg}" >&2
-              exit 1
+          cur_targets=()
+          while IFS= read -r line; do
+            if [[ "${line}" =~ ^Fuzz ]]; then
+              cur_targets+=("${line}")
+            elif [[ "${line}" =~ ^ok[[:space:]]+([^[:space:]]+) ]]; then
+              pkg="${BASH_REMATCH[1]}"
+              for target in "${cur_targets[@]}"; do
+                echo "==> Fuzzing ${pkg} (${target})"
+                go test -run='^$' -fuzz="^${target}$" -fuzztime=2s "${pkg}"
+                ran=$((ran + 1))
+              done
+              cur_targets=()
+            elif [[ "${line}" =~ ^\?[[:space:]]+ ]]; then
+              cur_targets=()
             fi
-            for target in ${targets}; do
-              echo "==> Fuzzing ${pkg} (${target})"
-              go test -run='^$' -fuzz="^${target}$" -fuzztime=2s "${pkg}"
-              ran=$((ran + 1))
-            done
-          done
+          done <<< "${targets_out}"
+          if [[ "${ran}" -eq 0 ]]; then
+            echo "ERROR: no Fuzz* targets discovered" >&2
+            exit 1
+          fi
           echo "Completed ${ran} fuzz smoke target(s) cleanly."
       - name: Go benchmark sanity check
-        run: go test -run='^$' -bench=. -benchtime=100ms ./internal/api ./internal/config ./internal/graph ./internal/macro ./internal/perfdata ./internal/trigger ./internal/outputcodec
+        run: go test -run='^$' -bench=. -benchtime=100ms ./internal/api ./internal/config ./internal/graph ./internal/macro ./internal/perfdata ./internal/trigger ./internal/outputcodec ./internal/daemon/scheduler
 
   backend-windows:
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26'
@@ -109,11 +115,14 @@ jobs:
 
   frontend:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'
@@ -190,8 +199,11 @@ jobs:
 
   helm:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Install kubeconform (SHA-256 verified)
         shell: bash
@@ -244,10 +256,12 @@ jobs:
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.daemons.enabled=true \
             --set networkPolicy.enabled=true \
+            --set networkPolicy.prometheusNamespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring \
+            --set 'networkPolicy.externalPostgresPeers[0].ipBlock.cidr=10.20.0.0/24' \
             > /tmp/rendered-strict-ext.yaml
           test -s /tmp/rendered-strict-ext.yaml
 
-          # 4. Negative guard: strictSecrets=true must reject default placeholder secrets and short jwtSecret
+          # 4. Negative guards: strictSecrets=true must reject defaults, short jwtSecret, missing Prometheus selector, and missing daemon tlsConfig under rpcTLS
           if helm template shinken-fail deploy/helm/shinken-go --set security.strictSecrets=true >/dev/null 2>&1; then
             echo "ERROR: strictSecrets=true unexpectedly succeeded with default placeholder secrets" >&2
             exit 1
@@ -261,6 +275,30 @@ jobs:
             echo "ERROR: strictSecrets=true unexpectedly succeeded with <32 byte jwtSecret" >&2
             exit 1
           fi
+          if helm template shinken-fail-prom deploy/helm/shinken-go \
+            --set security.strictSecrets=true \
+            --set security.existingSecret=shinken-external-secrets \
+            --set postgresql.enabled=false \
+            --set postgresql.externalSecretRef.name=shinken-pg-secret \
+            --set serviceMonitor.enabled=true \
+            --set serviceMonitor.daemons.enabled=true \
+            --set networkPolicy.enabled=true >/dev/null 2>&1; then
+            echo "ERROR: strictSecrets=true unexpectedly succeeded without networkPolicy.prometheusNamespaceSelector" >&2
+            exit 1
+          fi
+          if helm template shinken-fail-tls deploy/helm/shinken-go \
+            --set security.strictSecrets=true \
+            --set security.existingSecret=shinken-external-secrets \
+            --set postgresql.enabled=false \
+            --set postgresql.externalSecretRef.name=shinken-pg-secret \
+            --set rpcTLS.enabled=true \
+            --set serviceMonitor.enabled=true \
+            --set serviceMonitor.daemons.enabled=true \
+            --set networkPolicy.enabled=true \
+            --set networkPolicy.prometheusNamespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring >/dev/null 2>&1; then
+            echo "ERROR: strictSecrets=true unexpectedly succeeded with rpcTLS+daemons ServiceMonitor without tlsConfig" >&2
+            exit 1
+          fi
       - name: Validate manifests with kubeconform
         shell: bash
         run: |
@@ -271,8 +309,11 @@ jobs:
 
   helm-kind-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -348,8 +389,17 @@ jobs:
 
   compose-cluster-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SHINKEN_CLUSTER_RPC_TOKEN: ci-cluster-rpc-token-0123456789abcdef0123456789abcdef
+      SHINKEN_CLUSTER_JWT_SECRET: ci-cluster-jwt-secret-0123456789abcdef0123456789abcdef
+      SHINKEN_CLUSTER_ADMIN_PASSWORD: ci-cluster-admin-pass-123456
+      SHINKEN_CLUSTER_NSCA_PASSWORD: ci-cluster-nsca-pass-123456
+      SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Validate docker compose cluster profile config
         run: docker compose --profile cluster config --quiet
       - name: Set up Docker Buildx
@@ -408,8 +458,11 @@ jobs:
 
   e2e-playwright:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '22'

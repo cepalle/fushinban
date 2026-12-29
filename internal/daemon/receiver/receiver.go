@@ -31,6 +31,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/extcmd"
+	"github.com/cepalle/shinken-go/internal/fsutil"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -549,40 +550,8 @@ func findProcessingFiles(filePath string) []string {
 	return files
 }
 
-func atomicWriteFile(target string, data []byte, perm os.FileMode) (retErr error) {
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".shinken-spool-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				retErr = errors.Join(retErr, rmErr)
-			}
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpPath, perm); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
+	return fsutil.WriteFileAtomic(target, data, perm)
 }
 
 func isMisdirectedErr(err error) bool {

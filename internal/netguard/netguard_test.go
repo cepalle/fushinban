@@ -242,3 +242,45 @@ func TestPolicy_RejectsIPv6ZoneIDsAndNewIMDSAndNonUnicastUnderAllowlist(t *testi
 		}
 	}
 }
+
+func TestPolicyAllowsPrefix(t *testing.T) {
+	priv := MonitoringPolicy()
+	priv.AllowLoopback = true
+
+	// Valid private prefix allowed under MonitoringPolicy.
+	if err := priv.AllowsPrefix(netip.MustParsePrefix("10.10.0.0/24")); err != nil {
+		t.Errorf("expected 10.10.0.0/24 allowed, got %v", err)
+	}
+	// Exact IPv6 loopback allowed when AllowLoopback=true (exempt from ::/96).
+	if err := priv.AllowsPrefix(netip.MustParsePrefix("::1/128")); err != nil {
+		t.Errorf("expected ::1/128 allowed with AllowLoopback=true, got %v", err)
+	}
+	// Mandatory denied CIDRs and overlapping supernets must be rejected even with 0.0.0.0/0 allowed.
+	permissive := Policy{
+		AllowLoopback:  true,
+		AllowPrivate:   true,
+		AllowLinkLocal: true,
+		AllowedCIDRs:   []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")},
+	}
+	blockedPrefixes := []string{
+		"168.63.129.16/32",
+		"168.63.129.0/24",
+		"169.254.170.2/32",
+		"169.254.0.0/16",
+		"64:ff9b::/96",
+		"64:ff9b:1::/48",
+		"2002::/16",
+		"2001::/32",
+		"::ffff:169.254.169.254/128",
+	}
+	for _, s := range blockedPrefixes {
+		if err := permissive.AllowsPrefix(netip.MustParsePrefix(s)); !errors.Is(err, ErrBlockedAddress) {
+			t.Errorf("permissive policy must block prefix %s, got %v", s, err)
+		}
+	}
+	// Non-matching private prefix blocked when AllowPrivate=false.
+	strict := DefaultStrictPolicy()
+	if err := strict.AllowsPrefix(netip.MustParsePrefix("192.168.1.0/24")); !errors.Is(err, ErrBlockedAddress) {
+		t.Errorf("strict policy must block 192.168.1.0/24, got %v", err)
+	}
+}

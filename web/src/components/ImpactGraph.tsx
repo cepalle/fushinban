@@ -152,6 +152,26 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
     return () => obs.disconnect();
   }, []);
 
+  // Re-sample devicePixelRatio when moving the browser window across monitors.
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    let mql: MediaQueryList | null = null;
+    const onChange = () => {
+      const nextDpr = window.devicePixelRatio || 1;
+      setDpr((prev) => (prev === nextDpr ? prev : nextDpr));
+      listen();
+    };
+    const listen = () => {
+      mql?.removeEventListener('change', onChange);
+      mql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      mql.addEventListener('change', onChange);
+    };
+    listen();
+    return () => {
+      mql?.removeEventListener('change', onChange);
+    };
+  }, []);
+
   // O(N + E) topological depth layering supporting arbitrary multi-hop hierarchies.
   const layout = useMemo(() => {
     const nodeById = new Map<string, ImpactGraphNode>();

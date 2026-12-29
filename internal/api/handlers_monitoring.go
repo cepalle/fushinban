@@ -421,7 +421,15 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", "'to' must not be before 'from'")
 		return
 	}
-	maxPts := parseOptionalIntQuery(q.Get("points"))
+	maxPts := 0
+	if rawPts := strings.TrimSpace(q.Get("points")); rawPts != "" {
+		parsed, pErr := strconv.Atoi(rawPts)
+		if pErr != nil || parsed < 1 || parsed > 1000 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "points must be an integer between 1 and 1000")
+			return
+		}
+		maxPts = parsed
+	}
 	pts, err := s.perfdataStore.QueryPerfdata(r.Context(), store.PerfdataQuery{
 		HostName:    host,
 		ServiceDesc: svc,
@@ -449,18 +457,6 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func parseOptionalIntQuery(raw string) int {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	n, err := strconv.Atoi(raw)
-	if err != nil {
-		return 0
-	}
-	return n
-}
-
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	if s.historyStore == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
@@ -468,6 +464,12 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	histType := strings.ToLower(strings.TrimSpace(q.Get("type")))
+	switch histType {
+	case "", "state", "state_history", "notification", "notifications", "audit":
+	default:
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid history type; must be state, notification, or audit")
+		return
+	}
 	if histType == "audit" {
 		if claims := currentClaims(r); claims == nil || claims.Role != "admin" {
 			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "admin role required to view audit log")
@@ -484,7 +486,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	offset := 0
-	if rawOffset != "" {
+	if rawCursor == "" && rawOffset != "" {
 		parsed, oErr := strconv.Atoi(rawOffset)
 		if oErr != nil || parsed < 0 {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "offset must be a non-negative integer")

@@ -10,14 +10,12 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
 func validateFiniteFloatPtr(field string, p *float64) error {
-	if p != nil && (math.IsNaN(*p) || math.IsInf(*p, 0)) {
-		return fmt.Errorf("%w: perfdata %s must be finite (got %v)", store.ErrValidation, field, *p)
-	}
-	return nil
+	return store.ValidateFiniteFloatPtr(p, field)
 }
 
 func secondsBetween(a, b time.Time) float64 {
@@ -451,23 +449,7 @@ func (s *Store) ListPerfdataMetrics(_ context.Context, hostName, serviceDesc str
 }
 
 func normalizeRetentionPolicy(policy store.RetentionPolicy) store.RetentionPolicy {
-	def := store.DefaultRetentionPolicy()
-	if policy.PerfdataDays <= 0 {
-		policy.PerfdataDays = def.PerfdataDays
-	}
-	if policy.HourlyRollupDays <= 0 {
-		policy.HourlyRollupDays = def.HourlyRollupDays
-	}
-	if policy.HistoryDays <= 0 {
-		policy.HistoryDays = def.HistoryDays
-	}
-	if policy.NotificationDays <= 0 {
-		policy.NotificationDays = def.NotificationDays
-	}
-	if policy.AuditDays <= 0 {
-		policy.AuditDays = def.AuditDays
-	}
-	return policy
+	return store.NormalizeRetentionPolicy(policy)
 }
 
 func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
@@ -710,6 +692,43 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 			return keep
 		})
 		pruned += n
+	}
+
+	// Prune stale unreferenced non-newest output dictionaries using policy.OutputDictDays.
+	dictCutoff := now.AddDate(0, 0, -policy.OutputDictDays)
+	maxAgeCutoff := now.AddDate(0, 0, -90)
+	if len(s.outputDicts) > 0 {
+		newestByFamily := make(map[string]outputcodec.Dictionary)
+		for _, d := range s.outputDicts {
+			cur, ok := newestByFamily[d.FamilyKey]
+			if !ok || d.CreatedAt.After(cur.CreatedAt) || (d.CreatedAt.Equal(cur.CreatedAt) && d.ID > cur.ID) {
+				newestByFamily[d.FamilyKey] = d
+			}
+		}
+		referenced := make(map[int32]struct{})
+		for _, sl := range s.hostLongOutputs {
+			if len(sl.blob) > 0 && sl.dictID > 0 {
+				referenced[sl.dictID] = struct{}{}
+			}
+		}
+		for _, sl := range s.svcLongOutputs {
+			if len(sl.blob) > 0 && sl.dictID > 0 {
+				referenced[sl.dictID] = struct{}{}
+			}
+		}
+		for id, d := range s.outputDicts {
+			if _, ref := referenced[id]; ref {
+				continue
+			}
+			isNewest := newestByFamily[d.FamilyKey].ID == id
+			if (d.LastUsedAt.Before(dictCutoff) && !isNewest) || d.LastUsedAt.Before(maxAgeCutoff) {
+				delete(s.outputDicts, id)
+				if s.outputCodec != nil {
+					s.outputCodec.EvictDictionary(id)
+				}
+				pruned++
+			}
+		}
 	}
 
 	runAt := time.Now().UTC()

@@ -33,6 +33,7 @@ jobs:
   verify:
     name: Verify (Lint, Configs, Fuzz, Vulncheck, PG16 Tests, Frontend, Helm & Kubeconform)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
     services:
@@ -52,6 +53,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -96,32 +99,35 @@ jobs:
           SHINKEN_TEST_DATABASE_URL="postgres://shinken:shinken@127.0.0.1:5432/shinken?sslmode=disable" \
             go test -race -count=1 -p=1 ./internal/store/postgres/... ./internal/daemon/cluster/...
 
-      - name: Fuzz smoke pass (parser packages)
+      - name: Fuzz smoke pass (all packages with Fuzz* targets)
         shell: bash
         run: |
           set -euo pipefail
+          targets_out="$(go test -p=1 -list '^Fuzz' ./...)"
           ran=0
-          for pkg in \
-            ./internal/config \
-            ./internal/extcmd \
-            ./internal/bprule \
-            ./internal/trigger \
-            ./internal/livestatus \
-            ./internal/nsca \
-            ./internal/plugins \
-            ./internal/perfdata; do
-            targets="$(go test -list '^Fuzz' "${pkg}" | grep '^Fuzz' || true)"
-            if [[ -z "${targets}" ]]; then
-              echo "ERROR: no Fuzz* targets found in ${pkg}" >&2
-              exit 1
+          cur_targets=()
+          while IFS= read -r line; do
+            if [[ "${line}" =~ ^Fuzz ]]; then
+              cur_targets+=("${line}")
+            elif [[ "${line}" =~ ^ok[[:space:]]+([^[:space:]]+) ]]; then
+              pkg="${BASH_REMATCH[1]}"
+              for target in "${cur_targets[@]}"; do
+                echo "==> Fuzzing ${pkg} (${target})"
+                go test -run='^$' -fuzz="^${target}$" -fuzztime=2s "${pkg}"
+                ran=$((ran + 1))
+              done
+              cur_targets=()
+            elif [[ "${line}" =~ ^\?[[:space:]]+ ]]; then
+              cur_targets=()
             fi
-            for target in ${targets}; do
-              echo "==> Fuzzing ${pkg} (${target})"
-              go test -run='^$' -fuzz="^${target}$" -fuzztime=2s "${pkg}"
-              ran=$((ran + 1))
-            done
-          done
+          done <<< "${targets_out}"
+          if [[ "${ran}" -eq 0 ]]; then
+            echo "ERROR: no Fuzz* targets discovered" >&2
+            exit 1
+          fi
           echo "Completed ${ran} fuzz smoke target(s) cleanly."
+      - name: Go benchmark sanity check
+        run: go test -run='^$' -bench=. -benchtime=100ms ./internal/api ./internal/config ./internal/graph ./internal/macro ./internal/perfdata ./internal/trigger ./internal/outputcodec ./internal/daemon/scheduler
 
       - name: Lint, typecheck, test, audit, and build Web UI
         working-directory: web
@@ -132,6 +138,8 @@ jobs:
           npm test
           npm audit --omit=dev --audit-level=high
           npm run build
+      - name: Build & verify GitHub Pages site
+        run: node site/scripts/build.mjs
 
       - name: Install kubeconform (SHA-256 verified)
         shell: bash
@@ -172,6 +180,7 @@ jobs:
   version:
     name: Determine SemVer Release
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     needs: [verify]
     permissions:
       contents: read
@@ -186,6 +195,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Compute next SemVer tag
         id: ver
@@ -283,6 +293,7 @@ jobs:
   images:
     name: Build, Scan & Push Multi-Arch Images (${{ matrix.component }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [verify, version]
     if: needs.version.outputs.should_release == 'true'
     permissions:
@@ -307,6 +318,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -546,6 +559,7 @@ jobs:
   binaries:
     name: Build Cross-Platform CLI Binaries & Web Bundle
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: [verify, version]
     if: needs.version.outputs.should_release == 'true'
     permissions:
@@ -553,6 +567,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -617,6 +633,7 @@ jobs:
   helm-and-release:
     name: Package & Sign Helm Chart, Checksums & GitHub Release
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [verify, version, images, binaries]
     if: needs.version.outputs.should_release == 'true'
     permissions:

@@ -4,12 +4,12 @@ package postgres
 
 import (
 	"context"
-	"encoding/json"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 const (
@@ -35,146 +35,12 @@ func (s *Store) DroppedDispatch() int64 {
 	return s.droppedDispatch.Load()
 }
 
-// truncateUTF8 truncates s to at most maxRunes valid UTF-8 runes without splitting multibyte sequences.
-func truncateUTF8(s string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
-	}
-	count := 0
-	for i := range s {
-		if count == maxRunes {
-			return s[:i]
-		}
-		count++
-	}
-	return s
-}
-
-func sanitizeTruncateUTF8(s string, maxRunes int) string {
-	if !utf8.ValidString(s) {
-		var out []rune
-		for i := 0; i < len(s) && len(out) < maxRunes; {
-			r, size := utf8.DecodeRuneInString(s[i:])
-			if r == utf8.RuneError && size == 1 {
-				out = append(out, '\uFFFD')
-			} else {
-				out = append(out, r)
-			}
-			i += size
-		}
-		return string(out)
-	}
-	return truncateUTF8(s, maxRunes)
-}
-
-// compactOversizedEnvelope builds a Broker-compatible resync_object batch envelope
-// preserving "origin" when a payload exceeds PostgreSQL's NOTIFY size limit so peer
-// Brokers fan it out to SSE clients instead of silently dropping the event.
 func compactOversizedEnvelope(payload []byte) string {
-	var meta struct {
-		Origin string `json:"origin"`
-		Type   string `json:"type"`
-		Source string `json:"source"`
-		Event  *struct {
-			Type   string `json:"type"`
-			Source string `json:"source"`
-		} `json:"event,omitempty"`
-		Events []struct {
-			Type   string `json:"type"`
-			Source string `json:"source"`
-		} `json:"events,omitempty"`
-	}
-	if err := json.Unmarshal(payload, &meta); err != nil {
-		meta.Origin = ""
-		meta.Type = ""
-		meta.Source = ""
-	}
-	origType := meta.Type
-	source := meta.Source
-	if meta.Event != nil {
-		if origType == "" {
-			origType = meta.Event.Type
-		}
-		if source == "" {
-			source = meta.Event.Source
-		}
-	}
-	if len(meta.Events) > 0 {
-		if origType == "" {
-			origType = meta.Events[0].Type
-		}
-		if source == "" {
-			source = meta.Events[0].Source
-		}
-	}
-	origin := sanitizeTruncateUTF8(meta.Origin, 128)
-	if origin == "" {
-		origin = "unknown"
-	}
-	source = sanitizeTruncateUTF8(source, 128)
-	origType = sanitizeTruncateUTF8(origType, 64)
-	type resyncData struct {
-		OriginalType string `json:"original_type,omitempty"`
-		Truncated    bool   `json:"truncated"`
-	}
-	type resyncEvent struct {
-		Type      string     `json:"type"`
-		Source    string     `json:"source"`
-		Timestamp time.Time  `json:"timestamp"`
-		Data      resyncData `json:"data"`
-	}
-	env := struct {
-		Origin string        `json:"origin"`
-		Events []resyncEvent `json:"events"`
-	}{
-		Origin: origin,
-		Events: []resyncEvent{{
-			Type:      "resync_object",
-			Source:    source,
-			Timestamp: time.Now().UTC(),
-			Data: resyncData{
-				OriginalType: origType,
-				Truncated:    true,
-			},
-		}},
-	}
-	b, err := json.Marshal(env)
-	if err != nil {
-		return `{"origin":"unknown","events":[{"type":"resync_object","data":{"truncated":true}}]}`
-	}
-	return string(b)
+	return string(store.CompactOversizedEnvelope(payload))
 }
 
 func syntheticResyncEnvelope(origin, reason string) []byte {
-	type resyncData struct {
-		Reason    string `json:"reason"`
-		Truncated bool   `json:"truncated"`
-	}
-	type resyncEvent struct {
-		Type      string     `json:"type"`
-		Source    string     `json:"source"`
-		Timestamp time.Time  `json:"timestamp"`
-		Data      resyncData `json:"data"`
-	}
-	b, err := json.Marshal(struct {
-		Origin string        `json:"origin"`
-		Events []resyncEvent `json:"events"`
-	}{
-		Origin: origin,
-		Events: []resyncEvent{{
-			Type:      "resync_object",
-			Source:    origin,
-			Timestamp: time.Now().UTC(),
-			Data: resyncData{
-				Reason:    reason,
-				Truncated: true,
-			},
-		}},
-	})
-	if err != nil {
-		return []byte(`{"origin":"local_reconnect","events":[{"type":"resync_object","data":{"truncated":true}}]}`)
-	}
-	return b
+	return store.SyntheticResyncEnvelope(origin, reason)
 }
 
 // PublishEvent broadcasts a brok/SSE payload to peer Brokers via PostgreSQL NOTIFY.

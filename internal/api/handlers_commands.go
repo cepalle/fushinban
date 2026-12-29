@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/redact"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
@@ -152,8 +153,12 @@ func (s *Server) handleCancelDowntime(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureCommandsReady(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	host := r.URL.Query().Get("host")
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "downtime id is required")
+		return
+	}
+	host := strings.TrimSpace(r.URL.Query().Get("host"))
 	cmd := domain.ExternalCommand{
 		Kind: domain.CmdCancelDowntime, HostName: host, TargetID: id,
 	}
@@ -186,8 +191,12 @@ func (s *Server) handleDeleteComment(w http.ResponseWriter, r *http.Request) {
 	if !s.ensureCommandsReady(w, r) {
 		return
 	}
-	id := r.PathValue("id")
-	host := r.URL.Query().Get("host")
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "comment id is required")
+		return
+	}
+	host := strings.TrimSpace(r.URL.Query().Get("host"))
 	cmd := domain.ExternalCommand{
 		Kind: domain.CmdDeleteComment, HostName: host, TargetID: id,
 	}
@@ -259,6 +268,13 @@ func (s *Server) handlePassive(w http.ResponseWriter, r *http.Request) {
 	if req.ServiceDesc != "" {
 		target += "/" + req.ServiceDesc
 	}
-	s.audit(r.Context(), actor, "PASSIVE_CHECK_RESULT", target, mustJSON(req))
+	s.audit(r.Context(), actor, "PASSIVE_CHECK_RESULT", target, mustJSON(map[string]any{
+		"host_name":    req.HostName,
+		"service_desc": req.ServiceDesc,
+		"exit_code":    req.ExitCode,
+		"output":       redact.SecretOutputString(req.Output),
+		"perfdata_raw": redact.SecretOutputString(req.PerfdataRaw),
+		"author":       actor,
+	}))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -26,12 +26,20 @@ type sseRecord struct {
 	ID          uint64
 	Type        string
 	Raw         []byte
-	RedactedRaw []byte
+	redactOnce  sync.Once
+	redactedRaw []byte
 	Perfdata    bool
 }
 
+func (r *sseRecord) RedactedRaw() []byte {
+	r.redactOnce.Do(func() {
+		r.redactedRaw = redactStreamEventJSON(r.Raw)
+	})
+	return r.redactedRaw
+}
+
 type sseClient struct {
-	ch              chan sseRecord
+	ch              chan *sseRecord
 	resyncCh        chan struct{}
 	done            chan struct{}
 	doneOnce        sync.Once
@@ -54,7 +62,7 @@ type sseHub struct {
 	maxGlobal  int
 
 	mu             sync.Mutex
-	ring           []sseRecord
+	ring           []*sseRecord
 	ringHead       int // next write index in ring
 	ringCount      int // number of valid elements in ring (<= sseRingCapacity)
 	nextID         uint64
@@ -84,7 +92,7 @@ func newSSEHub(events EventSubscriber, maxPerUser, maxGlobal int) *sseHub {
 		events:     events,
 		maxPerUser: maxPerUser,
 		maxGlobal:  maxGlobal,
-		ring:       make([]sseRecord, sseRingCapacity),
+		ring:       make([]*sseRecord, sseRingCapacity),
 		clients:    make(map[*sseClient]struct{}),
 		byUser:     make(map[string]int),
 	}
@@ -178,34 +186,32 @@ func isPerfdataEvent(evType string) bool {
 }
 
 // Record stores non-perfdata events into the bounded replay ring buffer with a monotonic ID,
-// pre-computes the redacted viewer payload once, and broadcasts to all active SSE clients
-// without blocking. Slow clients whose buffers overflow are marked for resync.
+// and broadcasts to all active SSE clients without blocking. Viewer redaction is computed
+// lazily at most once per record when consumed by a viewer. Slow clients whose buffers
+// overflow are marked for resync.
 func (h *sseHub) Record(ev domain.StreamEvent) uint64 {
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return 0
 	}
-	redactedRaw := redactStreamEventJSON(raw)
 	perf := isPerfdataEvent(ev.Type)
 
 	h.mu.Lock()
-	var rec sseRecord
+	var rec *sseRecord
 	if perf {
 		// Exclude high-volume perfdata from the 4096-entry state replay ring so
 		// perfdata floods never evict state events or advance state event IDs.
-		rec = sseRecord{
-			Type:        ev.Type,
-			Raw:         raw,
-			RedactedRaw: redactedRaw,
-			Perfdata:    true,
+		rec = &sseRecord{
+			Type:     ev.Type,
+			Raw:      raw,
+			Perfdata: true,
 		}
 	} else {
 		h.nextID++
-		rec = sseRecord{
-			ID:          h.nextID,
-			Type:        ev.Type,
-			Raw:         raw,
-			RedactedRaw: redactedRaw,
+		rec = &sseRecord{
+			ID:   h.nextID,
+			Type: ev.Type,
+			Raw:  raw,
 		}
 		h.ring[h.ringHead] = rec
 		h.ringHead = (h.ringHead + 1) % sseRingCapacity
@@ -236,7 +242,7 @@ func (h *sseHub) Record(ev domain.StreamEvent) uint64 {
 // If lastEventID is malformed, belongs to a different Broker instance, precedes a
 // zero-client subscription gap, falls before the oldest retained ID (ring overflow),
 // or is ahead of latestID (sequence reset), needResync is true along with the reason.
-func (h *sseHub) Replay(lastEventID string, _ bool) (items []sseRecord, needResync bool, reason string, oldestID, latestID uint64) {
+func (h *sseHub) Replay(lastEventID string) (items []*sseRecord, needResync bool, reason string, oldestID, latestID uint64) {
 	inst, lastID, ok := parseSSEEventID(lastEventID)
 	if !ok {
 		return nil, true, "invalid_last_event_id", 0, 0
@@ -265,7 +271,7 @@ func (h *sseHub) Replay(lastEventID string, _ bool) (items []sseRecord, needResy
 	if lastID > latestID {
 		return nil, true, "sequence_reset", oldestID, latestID
 	}
-	if lastID < oldestID-1 {
+	if oldestID > 0 && lastID < oldestID-1 {
 		return nil, true, "buffer_overflow", oldestID, latestID
 	}
 	if h.hasGap && lastID <= h.gapSeq {
@@ -301,7 +307,7 @@ func (h *sseHub) SubscribeWithRole(username, role string, includePerfdata bool) 
 	}
 
 	cli := &sseClient{
-		ch:              make(chan sseRecord, 256),
+		ch:              make(chan *sseRecord, 256),
 		resyncCh:        make(chan struct{}, 1),
 		done:            make(chan struct{}),
 		includePerfdata: includePerfdata,
@@ -390,10 +396,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
-	emitRecord := func(rec sseRecord) bool {
+	emitRecord := func(rec *sseRecord) bool {
 		payload := rec.Raw
 		if redactForViewer {
-			payload = rec.RedactedRaw
+			payload = rec.RedactedRaw()
 		}
 		if rec.Perfdata || rec.ID == 0 {
 			// Omit id: on unbuffered live perfdata so the browser's Last-Event-ID
@@ -415,7 +421,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 	var lastEmitted uint64
 	if lastIDHeader != "" {
-		replayed, needResync, reason, oldestID, latestID := s.sseHub.Replay(lastIDHeader, includePerfdata)
+		replayed, needResync, reason, oldestID, latestID := s.sseHub.Replay(lastIDHeader)
 		if needResync {
 			if !writeFrame("event: resync\ndata: {\"reason\":%q,\"oldest_id\":%d,\"latest_id\":%d}\n\n", reason, oldestID, latestID) {
 				return

@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -150,19 +151,19 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 		conns    = make(map[net.Conn]struct{})
 		ipCounts = make(map[string]int)
 		wg       sync.WaitGroup
+		closing  atomic.Bool
 	)
 
-	// Close listener and interrupt active/idle connections immediately on context cancellation.
+	// Close listener and active connections immediately on context cancellation.
 	shutdownDone := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
+			closing.Store(true)
 			_ = ln.Close()
-			now := time.Now()
 			mu.Lock()
 			for c := range conns {
-				_ = c.SetReadDeadline(now)
-				_ = c.SetWriteDeadline(now)
+				_ = c.Close()
 			}
 			mu.Unlock()
 		case <-shutdownDone:
@@ -177,16 +178,31 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 		"max_conns_per_ip", maxConnsPerIP,
 	)
 
+	var acceptDelay time.Duration
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if closing.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				wg.Wait()
 				return nil
 			}
-			logger.Warn("livestatus tcp accept error", "err", err)
+			if acceptDelay == 0 {
+				acceptDelay = 5 * time.Millisecond
+			} else {
+				acceptDelay = min(acceptDelay*2, time.Second)
+			}
+			logger.Warn("livestatus tcp accept error; retrying", "err", err, "backoff", acceptDelay)
+			timer := time.NewTimer(acceptDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				wg.Wait()
+				return nil
+			case <-timer.C:
+			}
 			continue
 		}
+		acceptDelay = 0
 
 		if !s.isPeerAllowed(conn.RemoteAddr()) {
 			logger.Warn("livestatus rejected unauthorized peer", "remote", conn.RemoteAddr().String())
@@ -196,6 +212,10 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 
 		select {
 		case sem <- struct{}{}:
+		case <-ctx.Done():
+			_ = conn.Close()
+			wg.Wait()
+			return nil
 		default:
 			logger.Warn("livestatus connection limit reached; rejecting client",
 				"remote", conn.RemoteAddr().String(), "max_connections", maxConns)
@@ -210,6 +230,13 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 			ipKey = addr.String()
 		}
 		mu.Lock()
+		if closing.Load() {
+			mu.Unlock()
+			<-sem
+			_ = conn.Close()
+			wg.Wait()
+			return nil
+		}
 		if ipKey != "" && ipCounts[ipKey] >= maxConnsPerIP {
 			mu.Unlock()
 			<-sem

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
@@ -328,7 +329,7 @@ func expandServiceDescriptions(hostName string, patterns []string, getByHost fun
 		}
 		if hasGlobPattern(pat) {
 			for _, s := range hostSvcs {
-				if matchGlob(pat, s) {
+				if bprule.MatchGlob(pat, s) {
 					if neg {
 						addExcl(s)
 					} else {

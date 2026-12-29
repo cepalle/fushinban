@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import type { AuthUser } from '../api/types';
 import { api } from '../api/client';
+import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval, useStreamStatus, type StreamStatus } from '../api/sse';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 
@@ -109,8 +110,8 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   useFocusTrap(mobileDrawerRef, mobileNavOpen, closeMobileNav);
   useFocusTrap(aboutModalRef, aboutOpen, closeAbout);
 
-  const { data: overview } = useQuery({
-    queryKey: ['overview'],
+  const { data: overview, isError: overviewError } = useQuery({
+    queryKey: queryKeys.overview,
     queryFn: api.overview,
     refetchInterval: fallbackInterval,
     staleTime: 10_000,
@@ -148,7 +149,9 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       : []),
   ];
 
-  const storageBackend = overview?.storage_backend || 'Storage Connected';
+  const storageBackend = overviewError
+    ? 'API unreachable'
+    : overview?.storage_backend || 'Storage Connected';
 
   const renderSidebarBody = (onNavigate?: () => void) => (
     <>
@@ -198,8 +201,19 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       </nav>
 
       <div className="border-t border-slate-200 dark:border-slate-800 p-3 text-xs text-slate-500 dark:text-slate-400">
-        <div className="flex items-center gap-2 px-2 py-1" data-testid="storage-backend-label">
-          <Database className="h-3.5 w-3.5 text-emerald-500 shrink-0" aria-hidden="true" />
+        <div
+          className={`flex items-center gap-2 px-2 py-1 ${
+            overviewError ? 'text-amber-600 dark:text-amber-400' : ''
+          }`}
+          data-testid="storage-backend-label"
+          role={overviewError ? 'status' : undefined}
+        >
+          <Database
+            className={`h-3.5 w-3.5 shrink-0 ${
+              overviewError ? 'text-amber-500' : 'text-emerald-500'
+            }`}
+            aria-hidden="true"
+          />
           <span className="truncate font-mono">{storageBackend}</span>
         </div>
       </div>

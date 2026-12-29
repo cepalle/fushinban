@@ -18,23 +18,7 @@ import (
 )
 
 func normalizeRetentionPolicy(policy store.RetentionPolicy) store.RetentionPolicy {
-	def := store.DefaultRetentionPolicy()
-	if policy.PerfdataDays <= 0 {
-		policy.PerfdataDays = def.PerfdataDays
-	}
-	if policy.HourlyRollupDays <= 0 {
-		policy.HourlyRollupDays = def.HourlyRollupDays
-	}
-	if policy.HistoryDays <= 0 {
-		policy.HistoryDays = def.HistoryDays
-	}
-	if policy.NotificationDays <= 0 {
-		policy.NotificationDays = def.NotificationDays
-	}
-	if policy.AuditDays <= 0 {
-		policy.AuditDays = def.AuditDays
-	}
-	return policy
+	return store.NormalizeRetentionPolicy(policy)
 }
 
 const (
@@ -265,8 +249,21 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}()
 
-	if err := ensurePerfdataPartitionsConn(ctx, lockConn, now, 7); err != nil {
-		return domain.RetentionStats{}, fmt.Errorf("ensure perfdata partitions: %w", err)
+	// Acquire partitionAdvisoryLockID around partition creation so concurrent EnsurePerfdataPartitions
+	// calls never race with RunRetentionMaintenance.
+	if _, err := lockConn.Exec(ctx, "SELECT pg_advisory_lock($1)", partitionAdvisoryLockID); err != nil {
+		return domain.RetentionStats{}, fmt.Errorf("acquire partition advisory lock: %w", err)
+	}
+	partErr := ensurePerfdataPartitionsConn(ctx, lockConn, now, 7)
+	unlockPartCtx, unlockPartCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, unlockPartErr := lockConn.Exec(unlockPartCtx, "SELECT pg_advisory_unlock($1)", partitionAdvisoryLockID)
+	unlockPartCancel()
+	if unlockPartErr != nil {
+		_ = lockConn.Conn().Close(context.Background())
+		return domain.RetentionStats{}, fmt.Errorf("release partition advisory lock: %w", unlockPartErr)
+	}
+	if partErr != nil {
+		return domain.RetentionStats{}, fmt.Errorf("ensure perfdata partitions: %w", partErr)
 	}
 
 	perfdataCutoff := now.Add(-time.Duration(policy.PerfdataDays) * 24 * time.Hour)
@@ -397,11 +394,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	pruned += revPruned
 
 	// Prune stale unreferenced output_dictionaries using a TTL decoupled from perfdataCutoff.
-	dictDays := policy.OutputDictDays
-	if dictDays < 7 {
-		dictDays = 30
-	}
-	dictCutoff := time.Now().UTC().AddDate(0, 0, -dictDays)
+	dictCutoff := time.Now().UTC().AddDate(0, 0, -policy.OutputDictDays)
 	maxAgeCutoff := time.Now().UTC().AddDate(0, 0, -90)
 	dictPruned, err := pruneOutputDictionariesConn(ctx, lockConn, dictCutoff, maxAgeCutoff)
 	if err != nil {
@@ -637,6 +630,35 @@ func dropExpiredPerfdataPartitionsConn(ctx context.Context, conn *pgxpool.Conn, 
 			continue
 		}
 		droppedRows += max(pi.estRows, 0)
+	}
+	// Sweep previously detached-but-undropped orphan daily partitions older than perfdataCutoff.
+	if orphRows, oerr := conn.Query(ctx, `
+		SELECT c.relname
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = current_schema()
+		  AND c.relkind = 'r'
+		  AND c.relname ~ '^perfdata_points_[0-9]{8}$'
+		  AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid)
+	`); oerr == nil {
+		var orphans []string
+		for orphRows.Next() {
+			var rel string
+			if serr := orphRows.Scan(&rel); serr == nil {
+				m := dailyPerfdataPartitionRe.FindStringSubmatch(rel)
+				if len(m) == 2 {
+					if dayStart, perr := time.Parse("20060102", m[1]); perr == nil && !dayStart.UTC().AddDate(0, 0, 1).After(perfdataCutoff) {
+						orphans = append(orphans, rel)
+					}
+				}
+			}
+		}
+		orphRows.Close()
+		for _, rel := range orphans {
+			if _, derr := conn.Exec(ctx, "DROP TABLE IF EXISTS "+pgx.Identifier{rel}.Sanitize()); derr != nil && ctx.Err() == nil {
+				slog.Warn("failed to sweep detached orphan perfdata partition", "partition", rel, "error", derr)
+			}
+		}
 	}
 	return droppedRows, nil
 }

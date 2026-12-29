@@ -394,6 +394,65 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 	return err
 }
 
+func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int) (reader io.Reader, reqBuf *bytes.Buffer, compressed bool, err error) {
+	if body == nil {
+		return nil, nil, false, nil
+	}
+	buf := rpcReqBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(body); err != nil {
+		recycleReqBuf(buf)
+		return nil, nil, false, err
+	}
+	if gzipRequests && buf.Len() >= gzipMinBytes {
+		gzBuf := rpcReqBufPool.Get().(*bytes.Buffer)
+		gzBuf.Reset()
+		gw := acquireGzipWriter(gzBuf)
+		_, writeErr := gw.Write(buf.Bytes())
+		closeErr := gw.Close()
+		releaseGzipWriter(gw)
+		recycleReqBuf(buf)
+		if writeErr != nil {
+			recycleReqBuf(gzBuf)
+			return nil, nil, false, writeErr
+		}
+		if closeErr != nil {
+			recycleReqBuf(gzBuf)
+			return nil, nil, false, closeErr
+		}
+		return bytes.NewReader(gzBuf.Bytes()), gzBuf, true, nil
+	}
+	return bytes.NewReader(buf.Bytes()), buf, false, nil
+}
+
+func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes int64) (drainErr error, err error) {
+	if dst == nil {
+		// Drain body so net/http reuses the persistent keep-alive TCP socket.
+		_, drainErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		return drainErr, nil
+	}
+	var respReader io.Reader = resp.Body
+	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+		gz, gzErr := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes))
+		if gzErr != nil {
+			return nil, fmt.Errorf("decode gzip rpc response from %s: %w", url, gzErr)
+		}
+		defer releaseGzipReader(gz)
+		respReader = gz
+	}
+	dec := json.NewDecoder(io.LimitReader(respReader, maxRespBytes))
+	if decErr := dec.Decode(dst); decErr != nil {
+		if errors.Is(decErr, io.EOF) {
+			return nil, fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
+		}
+		return nil, fmt.Errorf("decode rpc response from %s: %w", url, decErr)
+	}
+	_, drainErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	return drainErr, nil
+}
+
 func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body any, dst any, extraHeaders map[string]string, maxRespBytes int64, allowNotModified bool) (respETag string, notModified bool, err error) {
 	if maxRespBytes <= 0 {
 		maxRespBytes = maxRPCResponseBytes
@@ -410,50 +469,19 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 	gzipMinBytes := c.gzipMinBytes
 	c.mu.RUnlock()
 
-	var reader io.Reader
-	var reqBuf *bytes.Buffer
 	safeToRecycle := true
-	compressed := false
-
+	var reqBuf *bytes.Buffer
 	defer func() {
 		if safeToRecycle {
 			recycleReqBuf(reqBuf)
 		}
 	}()
 
-	if body != nil {
-		buf := rpcReqBufPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		enc := json.NewEncoder(buf)
-		enc.SetEscapeHTML(false)
-		if err := enc.Encode(body); err != nil {
-			recycleReqBuf(buf)
-			return "", false, err
-		}
-		if gzipRequests && buf.Len() >= gzipMinBytes {
-			gzBuf := rpcReqBufPool.Get().(*bytes.Buffer)
-			gzBuf.Reset()
-			gw := acquireGzipWriter(gzBuf)
-			_, writeErr := gw.Write(buf.Bytes())
-			closeErr := gw.Close()
-			releaseGzipWriter(gw)
-			recycleReqBuf(buf)
-			if writeErr != nil {
-				recycleReqBuf(gzBuf)
-				return "", false, writeErr
-			}
-			if closeErr != nil {
-				recycleReqBuf(gzBuf)
-				return "", false, closeErr
-			}
-			reqBuf = gzBuf
-			reader = bytes.NewReader(gzBuf.Bytes())
-			compressed = true
-		} else {
-			reqBuf = buf
-			reader = bytes.NewReader(buf.Bytes())
-		}
+	reader, buf, compressed, err := c.encodeRequestBody(body, gzipRequests, gzipMinBytes)
+	if err != nil {
+		return "", false, err
 	}
+	reqBuf = buf
 
 	req, err := http.NewRequestWithContext(ctx, method, url, reader)
 	if err != nil {
@@ -526,33 +554,10 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 			Body:       bodyStr,
 		}
 	}
-	if dst == nil {
-		// Drain body so net/http reuses the persistent keep-alive TCP socket.
-		_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		if canRecycleAfterDrain && drainErr == nil && ctx.Err() == nil {
-			safeToRecycle = true
-		}
-		return respETag, false, nil
+	drainErr, decErr := decodeResponseBody(resp, url, dst, maxRespBytes)
+	if decErr != nil {
+		return "", false, decErr
 	}
-
-	var respReader io.Reader = resp.Body
-	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
-		gz, err := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes))
-		if err != nil {
-			return "", false, fmt.Errorf("decode gzip rpc response from %s: %w", url, err)
-		}
-		defer releaseGzipReader(gz)
-		respReader = gz
-	}
-
-	dec := json.NewDecoder(io.LimitReader(respReader, maxRespBytes))
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return "", false, fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
-		}
-		return "", false, fmt.Errorf("decode rpc response from %s: %w", url, err)
-	}
-	_, drainErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	if canRecycleAfterDrain && drainErr == nil && ctx.Err() == nil {
 		safeToRecycle = true
 	}

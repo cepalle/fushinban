@@ -285,3 +285,36 @@ func TestAnalyzeAt_PeriodsWithZeroNow(t *testing.T) {
 		t.Fatalf("expected inactive period to be honored when periods!=nil && now.IsZero(), got %+v", hosts["dep"])
 	}
 }
+
+func TestCompareNodeID_SlashHostVsServiceNoCollision(t *testing.T) {
+	h := HostNode("a/b")
+	s := ServiceNode("a", "b")
+	if h.String() != s.String() {
+		t.Fatalf("precondition failed: expected identical String() %q vs %q", h.String(), s.String())
+	}
+	if compareNodeID(h, s) == 0 {
+		t.Fatalf("compareNodeID must distinguish host %+v from service %+v", h, s)
+	}
+	if compareNodeID(h, s) != -compareNodeID(s, h) {
+		t.Fatalf("compareNodeID must be antisymmetric")
+	}
+
+	// Verify reachability BFS propagates DOWN -> UNREACHABLE through multi-level chain.
+	g := New(
+		[]domain.Host{
+			{Name: "gw"},
+			{Name: "sw", Parents: []string{"gw"}},
+			{Name: "srv", Parents: []string{"sw"}},
+		},
+		nil, nil, nil, nil,
+	)
+	hosts := map[string]*domain.HostStatus{
+		"gw":  {Name: "gw", State: domain.HostDown},
+		"sw":  {Name: "sw", State: domain.HostDown},
+		"srv": {Name: "srv", State: domain.HostDown},
+	}
+	AnalyzeAt(g, hosts, nil, nil, time.Now())
+	if hosts["gw"].State != domain.HostDown || hosts["sw"].State != domain.HostUnreachable || hosts["srv"].State != domain.HostUnreachable {
+		t.Fatalf("unexpected reachability states: gw=%v sw=%v srv=%v", hosts["gw"].State, hosts["sw"].State, hosts["srv"].State)
+	}
+}

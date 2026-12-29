@@ -138,6 +138,9 @@ spec:
               app.kubernetes.io/name: {{ $name }}
               app.kubernetes.io/instance: {{ $instance }}
               app.kubernetes.io/component: postgres
+      {{- else if .Values.networkPolicy.externalPostgresPeers }}
+      to:
+        {{- toYaml .Values.networkPolicy.externalPostgresPeers | nindent 8 }}
       {{- end }}
       ports:
         - protocol: TCP
@@ -210,6 +213,9 @@ spec:
               app.kubernetes.io/name: {{ $name }}
               app.kubernetes.io/instance: {{ $instance }}
               app.kubernetes.io/component: postgres
+      {{- else if .Values.networkPolicy.externalPostgresPeers }}
+      to:
+        {{- toYaml .Values.networkPolicy.externalPostgresPeers | nindent 8 }}
       {{- end }}
       ports:
         - protocol: TCP
@@ -487,6 +493,9 @@ spec:
               app.kubernetes.io/name: {{ $name }}
               app.kubernetes.io/instance: {{ $instance }}
               app.kubernetes.io/component: postgres
+      {{- else if .Values.networkPolicy.externalPostgresPeers }}
+      to:
+        {{- toYaml .Values.networkPolicy.externalPostgresPeers | nindent 8 }}
       {{- end }}
       ports:
         - protocol: TCP
@@ -573,6 +582,9 @@ spec:
               app.kubernetes.io/name: {{ $name }}
               app.kubernetes.io/instance: {{ $instance }}
               app.kubernetes.io/component: postgres
+      {{- else if .Values.networkPolicy.externalPostgresPeers }}
+      to:
+        {{- toYaml .Values.networkPolicy.externalPostgresPeers | nindent 8 }}
       {{- end }}
       ports:
         - protocol: TCP
