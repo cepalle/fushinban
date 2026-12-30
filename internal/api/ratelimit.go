@@ -4,7 +4,6 @@ package api
 
 import (
 	"container/list"
-	"hash/fnv"
 	"math"
 	"net"
 	"net/http"
@@ -106,15 +105,62 @@ func (rl *RateLimiter) getTrustedProxies() []netip.Prefix {
 }
 
 func (rl *RateLimiter) shardFor(ip string) *rateShard {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(ip))
-	return &rl.shards[h.Sum32()%rateLimiterShards]
+	var h uint32 = 2166136261
+	for i := 0; i < len(ip); i++ {
+		h ^= uint32(ip[i])
+		h *= 16777619
+	}
+	return &rl.shards[h&(rateLimiterShards-1)]
+}
+
+func isCanonicalIPv4(s string) bool {
+	if len(s) < 7 || len(s) > 15 {
+		return false
+	}
+	octets := 0
+	i := 0
+	for i < len(s) {
+		if octets == 4 {
+			return false
+		}
+		start := i
+		val := 0
+		for i < len(s) && s[i] != '.' {
+			c := s[i]
+			if c < '0' || c > '9' {
+				return false
+			}
+			val = val*10 + int(c-'0')
+			if val > 255 {
+				return false
+			}
+			i++
+		}
+		digits := i - start
+		if digits == 0 || digits > 3 || (digits > 1 && s[start] == '0') {
+			return false
+		}
+		octets++
+		if i < len(s) {
+			if s[i] != '.' || i == len(s)-1 {
+				return false
+			}
+			i++
+		}
+	}
+	return octets == 4
 }
 
 func normalizeRateLimitKey(raw string) string {
+	if isCanonicalIPv4(raw) {
+		return raw
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "unknown"
+	}
+	if isCanonicalIPv4(s) {
+		return s
 	}
 	if addr, ok := parseAddrCandidate(s); ok {
 		if addr.Is6() {

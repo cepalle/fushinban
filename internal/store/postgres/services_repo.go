@@ -337,7 +337,7 @@ func hydrateServicesLongOutputs(ctx context.Context, q rowQuerier, codec *output
 	return out, nil
 }
 
-func scanServicesFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.ServiceStatus, error) {
+func scanRawServicesFromQuery(rows pgx.Rows) ([]rawServiceRow, error) {
 	var raw []rawServiceRow
 	for rows.Next() {
 		rs, err := scanServiceRaw(rows)
@@ -352,6 +352,14 @@ func scanServicesFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec
 		return nil, err
 	}
 	rows.Close()
+	return raw, nil
+}
+
+func scanServicesFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.ServiceStatus, error) {
+	raw, err := scanRawServicesFromQuery(rows)
+	if err != nil {
+		return nil, err
+	}
 	return hydrateServicesLongOutputs(ctx, q, codec, raw)
 }
 
@@ -842,7 +850,12 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 	if err != nil {
 		return nil, 0, err
 	}
-	out, err := scanServicesFromQuery(ctx, tx, s.outputCodec, rows)
+	raw, err := scanRawServicesFromQuery(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	_ = tx.Rollback(ctx)
+	out, err := hydrateServicesLongOutputs(ctx, s.pool, s.outputCodec, raw)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -937,7 +950,12 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 	if err != nil {
 		return nil, "", 0, err
 	}
-	out, err := scanServicesFromQuery(ctx, tx, s.outputCodec, rows)
+	raw, err := scanRawServicesFromQuery(rows)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	_ = tx.Rollback(ctx)
+	out, err := hydrateServicesLongOutputs(ctx, s.pool, s.outputCodec, raw)
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -983,17 +1001,25 @@ func listRootProblemsLimitQ(ctx context.Context, q rowQuerier, limit int) ([]sto
 		       business_impact, effective_business_impact, acknowledged, in_downtime,
 		       flapping, impacts, problem_started_at, last_check, realm
 		FROM (
-			SELECT 'host'::TEXT AS object_type, name AS host_name, ''::TEXT AS service_desc,
-			       state AS state_code, state_type, output, business_impact, effective_business_impact,
-			       acknowledged, in_downtime, flapping, impacts, problem_started_at, last_check, realm
-			FROM host_states
-			WHERE is_problem = TRUE AND state IN (1, 2)
+			(
+				SELECT 'host'::TEXT AS object_type, name AS host_name, ''::TEXT AS service_desc,
+				       state AS state_code, state_type, output, business_impact, effective_business_impact,
+				       acknowledged, in_downtime, flapping, impacts, problem_started_at, last_check, realm
+				FROM host_states
+				WHERE is_problem = TRUE AND state IN (1, 2)
+				ORDER BY effective_business_impact DESC, name ASC
+				LIMIT $1
+			)
 			UNION ALL
-			SELECT 'service'::TEXT AS object_type, host_name, description AS service_desc,
-			       state AS state_code, state_type, output, business_impact, effective_business_impact,
-			       acknowledged, in_downtime, flapping, impacts, problem_started_at, last_check, realm
-			FROM service_states
-			WHERE is_problem = TRUE AND state IN (1, 2, 3)
+			(
+				SELECT 'service'::TEXT AS object_type, host_name, description AS service_desc,
+				       state AS state_code, state_type, output, business_impact, effective_business_impact,
+				       acknowledged, in_downtime, flapping, impacts, problem_started_at, last_check, realm
+				FROM service_states
+				WHERE is_problem = TRUE AND state IN (1, 2, 3)
+				ORDER BY effective_business_impact DESC, host_name ASC, description ASC
+				LIMIT $1
+			)
 		) p
 		ORDER BY effective_business_impact DESC, host_name ASC, service_desc ASC
 		LIMIT $1
@@ -1057,8 +1083,8 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var hUp, hDown, hUnreach, hPending, hRoot, hImp, hUnhandled int
-	if err := tx.QueryRow(ctx, `
+	batch := &pgx.Batch{}
+	batch.Queue(`
 		SELECT
 			COUNT(*)::INT,
 			COUNT(*) FILTER (WHERE state = 0)::INT,
@@ -1069,16 +1095,8 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 			COUNT(*) FILTER (WHERE is_impact)::INT,
 			COUNT(*) FILTER (WHERE state IN (1, 2) AND NOT acknowledged AND NOT in_downtime AND is_problem)::INT
 		FROM host_states
-	`).Scan(&stats.TotalHosts, &hUp, &hDown, &hUnreach, &hPending, &hRoot, &hImp, &hUnhandled); err != nil {
-		return stats, err
-	}
-	stats.HostsByState["UP"] = hUp
-	stats.HostsByState["DOWN"] = hDown
-	stats.HostsByState["UNREACHABLE"] = hUnreach
-	stats.HostsByState["PENDING"] = hPending
-
-	var sOK, sWarn, sCrit, sUnk, sPend, sBP, sRoot, sImp, sUnhandled int
-	if err := tx.QueryRow(ctx, `
+	`)
+	batch.Queue(`
 		SELECT
 			COUNT(*)::INT,
 			COUNT(*) FILTER (WHERE state = 0)::INT,
@@ -1091,7 +1109,23 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 			COUNT(*) FILTER (WHERE is_impact)::INT,
 			COUNT(*) FILTER (WHERE state IN (1, 2, 3) AND NOT acknowledged AND NOT in_downtime AND is_problem)::INT
 		FROM service_states
-	`).Scan(&stats.TotalServices, &sOK, &sWarn, &sCrit, &sUnk, &sPend, &sBP, &sRoot, &sImp, &sUnhandled); err != nil {
+	`)
+	batch.Queue(`SELECT COUNT(*)::INT, COUNT(*) FILTER (WHERE healthy)::INT FROM daemons`)
+	br := tx.SendBatch(ctx, batch)
+
+	var hUp, hDown, hUnreach, hPending, hRoot, hImp, hUnhandled int
+	if err := br.QueryRow().Scan(&stats.TotalHosts, &hUp, &hDown, &hUnreach, &hPending, &hRoot, &hImp, &hUnhandled); err != nil {
+		_ = br.Close()
+		return stats, err
+	}
+	stats.HostsByState["UP"] = hUp
+	stats.HostsByState["DOWN"] = hDown
+	stats.HostsByState["UNREACHABLE"] = hUnreach
+	stats.HostsByState["PENDING"] = hPending
+
+	var sOK, sWarn, sCrit, sUnk, sPend, sBP, sRoot, sImp, sUnhandled int
+	if err := br.QueryRow().Scan(&stats.TotalServices, &sOK, &sWarn, &sCrit, &sUnk, &sPend, &sBP, &sRoot, &sImp, &sUnhandled); err != nil {
+		_ = br.Close()
 		return stats, err
 	}
 	stats.ServicesByState["OK"] = sOK
@@ -1104,9 +1138,11 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 	stats.ImpactedNodes = hImp + sImp
 	stats.UnhandledProblems = hUnhandled + sUnhandled
 
-	if err := tx.QueryRow(ctx, `
-		SELECT COUNT(*)::INT, COUNT(*) FILTER (WHERE healthy)::INT FROM daemons
-	`).Scan(&stats.DaemonsTotal, &stats.DaemonsHealthy); err != nil {
+	if err := br.QueryRow().Scan(&stats.DaemonsTotal, &stats.DaemonsHealthy); err != nil {
+		_ = br.Close()
+		return stats, err
+	}
+	if err := br.Close(); err != nil {
 		return stats, err
 	}
 

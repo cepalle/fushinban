@@ -12,6 +12,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
 	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/macro"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/timeperiod"
@@ -274,8 +275,12 @@ func indexRetainedStatuses(hydrated *domain.RetentionSnapshot) (map[string]*doma
 func (d *Daemon) applySliceMetadataLocked(slice *domain.RealmConfigSlice, compiledTrigs map[string]*trigger.CompiledTrigger) {
 	d.userMacros = domain.CloneStringMap(slice.UserMacros)
 	d.commands = make(map[string]domain.Command, len(slice.Commands))
+	d.compiledCmds = make(map[string]*macro.CompiledCommand, len(slice.Commands))
 	for _, c := range slice.Commands {
 		d.commands[c.Name] = c
+		if cc, err := macro.CompileCommand(c.CommandLine); err == nil {
+			d.compiledCmds[c.Name] = cc
+		}
 	}
 	d.contacts = make(map[string]domain.Contact, len(slice.Contacts))
 	for _, c := range slice.Contacts {
@@ -600,7 +605,7 @@ func (d *Daemon) pruneDroppedObjectsLocked(newHostCfg map[string]domain.Host) {
 	}
 	for id, ack := range d.acks {
 		if _, ok := newHostCfg[ack.HostName]; !ok {
-			delete(d.acks, id)
+			d.deleteAckLocked(id)
 		}
 	}
 	for id, c := range d.comments {
@@ -622,6 +627,7 @@ func (d *Daemon) applyHydratedRetentionLocked(
 	if fullHydrate {
 		d.downtimes = make(map[string]domain.Downtime, len(hydrated.Downtimes))
 		d.acks = make(map[string]domain.Acknowledgement, len(hydrated.Acknowledgements))
+		d.acksByObj = make(map[checkKey]map[string]struct{}, len(hydrated.Acknowledgements))
 		d.comments = make(map[string]domain.Comment, len(hydrated.Comments))
 		d.contactDowntimes = make(map[string]domain.ContactDowntime, len(hydrated.ContactDowntimes))
 	}
@@ -671,7 +677,7 @@ func (d *Daemon) applyHydratedRetentionLocked(
 		if !fullHydrate && !newlyAcquiredHosts[ack.HostName] {
 			continue
 		}
-		d.acks[ack.ID] = ack
+		d.putAckLocked(ack)
 		if ack.ObjectType == domain.ObjectHost {
 			if st, ok := newHosts[ack.HostName]; ok {
 				st.Acknowledged = true
@@ -703,18 +709,18 @@ func (d *Daemon) applyHydratedRetentionLocked(
 func (d *Daemon) rebuildFreshnessIndexLocked(newHostCfg map[string]domain.Host, newSvcCfg map[domain.ServiceKey]domain.Service) {
 	var freshHosts []string
 	var freshSvcs []domain.ServiceKey
-	activeFreshKeys := make(map[string]struct{})
+	activeFreshKeys := make(map[checkKey]struct{})
 	for name, h := range newHostCfg {
 		if h.CheckFreshness && h.FreshnessThreshold > 0 && h.CheckCommand != "" {
 			freshHosts = append(freshHosts, name)
-			activeFreshKeys[checkItemKey(domain.ObjectHost, name, "")] = struct{}{}
+			activeFreshKeys[makeCheckKey(domain.ObjectHost, name, "")] = struct{}{}
 		}
 	}
 	sort.Strings(freshHosts)
 	for k, s := range newSvcCfg {
 		if s.CheckFreshness && s.FreshnessThreshold > 0 && s.CheckCommand != "" && s.BPRule == "" {
 			freshSvcs = append(freshSvcs, k)
-			activeFreshKeys[checkItemKey(domain.ObjectService, k.HostName, k.Description)] = struct{}{}
+			activeFreshKeys[makeCheckKey(domain.ObjectService, k.HostName, k.Description)] = struct{}{}
 		}
 	}
 	sort.Slice(freshSvcs, func(i, j int) bool {
@@ -735,7 +741,6 @@ func (d *Daemon) rebuildFreshnessIndexLocked(newHostCfg map[string]domain.Host, 
 func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fullHydrate bool, now time.Time) {
 	if fullHydrate {
 		d.checkQueue = newCheckQueue()
-		d.checkActiveMods = make(map[string][]string)
 
 		idx := 0
 		total := len(slice.Hosts) + len(slice.Services)
@@ -770,9 +775,9 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fu
 	}
 
 	// Reload/rebalance while active: preserve existing NextCheck and keep in-flight checks intact.
-	inflightKeys := make(map[string]struct{}, len(d.inflight))
+	inflightKeys := make(map[checkKey]struct{}, len(d.inflight))
 	for _, lease := range d.inflight {
-		inflightKeys[checkItemKey(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc)] = struct{}{}
+		inflightKeys[makeCheckKey(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc)] = struct{}{}
 	}
 
 	for key, item := range d.queuedKeys {
@@ -795,15 +800,6 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fu
 			d.removeScheduledItemLocked(key)
 		}
 	}
-	for key := range d.checkActiveMods {
-		if _, queued := d.queuedKeys[key]; queued {
-			continue
-		}
-		if _, flying := inflightKeys[key]; flying {
-			continue
-		}
-		delete(d.checkActiveMods, key)
-	}
 
 	var needSchedule []scheduledItem
 	for _, h := range slice.Hosts {
@@ -811,7 +807,7 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fu
 		if !st.ActiveChecksEnabled || h.CheckCommand == "" {
 			continue
 		}
-		key := checkItemKey(domain.ObjectHost, h.Name, "")
+		key := makeCheckKey(domain.ObjectHost, h.Name, "")
 		if existing, ok := d.queuedKeys[key]; ok {
 			d.updateItemRealmLocked(existing, h.Realm)
 			continue
@@ -834,7 +830,7 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fu
 		if !st.ActiveChecksEnabled || s.CheckCommand == "" {
 			continue
 		}
-		key := checkItemKey(domain.ObjectService, s.HostName, s.Description)
+		key := makeCheckKey(domain.ObjectService, s.HostName, s.Description)
 		if existing, ok := d.queuedKeys[key]; ok {
 			d.updateItemRealmLocked(existing, s.Realm)
 			continue
@@ -935,7 +931,7 @@ func (d *Daemon) rebuildGraphLocked() {
 			bpByDep[dep] = append(bpByDep[dep], k)
 		}
 	}
-	order, err := bprule.TopologicalOrder(d.bpASTs)
+	order, err := bprule.TopologicalOrderCompiled(bpCompiled)
 	if err != nil {
 		d.bpOrder = nil
 		d.bpCyclic = true
@@ -947,6 +943,14 @@ func (d *Daemon) rebuildGraphLocked() {
 	d.bpCompiled = bpCompiled
 	d.bpByDep = bpByDep
 	d.depGraph = graph.New(hosts, svcs, d.hostDeps, d.svcDeps, bpDeps)
+	d.dirtyGraphHosts = make(map[string]struct{})
+	d.dirtyGraphSvcs = make(map[domain.ServiceKey]struct{})
+	for name, h := range d.hosts {
+		d.updateDirtyGraphHostLocked(name, h)
+	}
+	for k, s := range d.svcs {
+		d.updateDirtyGraphSvcLocked(k, s)
+	}
 }
 
 type schedLookup struct {

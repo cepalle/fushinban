@@ -64,6 +64,92 @@ func Resolve(template string, ctx Context) string {
 	return resolvePtr(template, &ctx, true)
 }
 
+// CommandOutputNeeds reports which host/service output macros appear in a command line.
+type CommandOutputNeeds struct {
+	HostOutput        bool
+	HostLongOutput    bool
+	ServiceOutput     bool
+	ServiceLongOutput bool
+	HasOnDemand       bool
+}
+
+// CompiledCommand stores a pre-tokenized command line and macro metadata compiled once
+// at configuration load so hot check dispatches avoid re-splitting and uppercasing.
+type CompiledCommand struct {
+	Raw      string
+	tokens   []string
+	hasMacro []bool
+	anyMacro bool
+	needs    CommandOutputNeeds
+}
+
+// CompileCommand pre-tokenizes cmdLine and analyzes referenced output/on-demand macros.
+func CompileCommand(cmdLine string) (*CompiledCommand, error) {
+	tokens, err := SplitCommandLine(cmdLine)
+	if err != nil {
+		return nil, err
+	}
+	hasMacro := make([]bool, len(tokens))
+	anyMacro := false
+	for i, tok := range tokens {
+		if strings.IndexByte(tok, '$') >= 0 {
+			hasMacro[i] = true
+			anyMacro = true
+		}
+	}
+	return &CompiledCommand{
+		Raw:      cmdLine,
+		tokens:   tokens,
+		hasMacro: hasMacro,
+		anyMacro: anyMacro,
+		needs:    scanCommandOutputNeeds(cmdLine),
+	}, nil
+}
+
+// OutputNeeds returns the precomputed output macro requirements.
+func (c *CompiledCommand) OutputNeeds() CommandOutputNeeds {
+	if c == nil {
+		return CommandOutputNeeds{}
+	}
+	return c.needs
+}
+
+// ResolveArgs expands macros independently inside each pre-tokenized argv slot.
+func (c *CompiledCommand) ResolveArgs(ctx *Context) []string {
+	out := make([]string, len(c.tokens))
+	if !c.anyMacro {
+		copy(out, c.tokens)
+		return out
+	}
+	for i, tok := range c.tokens {
+		if c.hasMacro[i] {
+			out[i] = resolvePtr(tok, ctx, true)
+		} else {
+			out[i] = tok
+		}
+	}
+	return out
+}
+
+func scanCommandOutputNeeds(cmdLine string) CommandOutputNeeds {
+	var needs CommandOutputNeeds
+	if strings.IndexByte(cmdLine, '$') < 0 {
+		return needs
+	}
+	upper := strings.ToUpper(cmdLine)
+	if strings.Contains(upper, ":") {
+		needs.HasOnDemand = true
+	}
+	if !strings.Contains(upper, "OUTPUT") {
+		return needs
+	}
+	needs.HostLongOutput = strings.Contains(upper, "LONGHOSTOUTPUT")
+	needs.HostOutput = strings.Contains(upper, "HOSTOUTPUT")
+	needs.ServiceLongOutput = strings.Contains(upper, "LONGSERVICEOUTPUT")
+	needs.ServiceOutput = strings.Contains(upper, "SERVICEOUTPUT")
+	return needs
+}
+
 // ResolveArgs tokenizes commandLine FIRST via SplitCommandLine while $MACRO$
 // placeholders are literal tokens, then expands macros independently inside
 // each resulting argv element. This structurally prevents untrusted macro
@@ -111,6 +197,24 @@ func resolvePtr(template string, ctx *Context, allowArgs bool) string {
 	if first < 0 {
 		return template
 	}
+	n := len(template)
+	// Zero-alloc fast path for exact single-macro tokens like "$HOSTADDRESS$" or "$ARG1$".
+	if first == 0 && n >= 3 && template[n-1] == '$' && template[1] != '$' {
+		j := 1
+		for j < n && isMacroByte(template[j]) {
+			j++
+		}
+		if j > 1 && j < n && template[j] == ':' {
+			j = scanOnDemandArg(template, j+1)
+		}
+		if j == n-1 && template[j] == '$' {
+			key := template[1:j]
+			if repl, ok := expandToken(template, key, ctx, allowArgs); ok {
+				return repl
+			}
+			return template
+		}
+	}
 
 	sb := macroBuilderPool.Get().(*strings.Builder)
 	sb.Reset()
@@ -120,7 +224,6 @@ func resolvePtr(template string, ctx *Context, allowArgs bool) string {
 		}
 	}()
 
-	n := len(template)
 	i := 0
 	for i < n {
 		rel := strings.IndexByte(template[i:], '$')
@@ -197,8 +300,25 @@ func expandToken(token, key string, ctx *Context, allowArgs bool) (string, bool)
 	var upperBuf [64]byte
 	upper := toUpperStack(key, &upperBuf)
 
-	if val, ok := lookupStandard(upper, ctx); ok {
-		return val, true
+	if len(upper) > 5 && upper[0] == '_' {
+		if upper[:5] == "_HOST" && ctx.Host != nil {
+			if val, ok := lookupCustomVar(ctx.Host.CustomVars, key[5:], upper[5:]); ok {
+				return val, true
+			}
+			return "", false
+		}
+		if len(upper) > 8 && upper[:8] == "_SERVICE" && ctx.Service != nil {
+			if val, ok := lookupCustomVar(ctx.Service.CustomVars, key[8:], upper[8:]); ok {
+				return val, true
+			}
+			return "", false
+		}
+		if len(upper) > 8 && upper[:8] == "_CONTACT" && ctx.Contact != nil {
+			if val, ok := lookupCustomVar(ctx.Contact.CustomVars, key[8:], upper[8:]); ok {
+				return val, true
+			}
+			return "", false
+		}
 	}
 	if allowArgs && len(upper) > 3 && upper[:3] == "ARG" {
 		if idx, err := strconv.Atoi(upper[3:]); err == nil && idx >= 1 && idx <= len(ctx.Args) {
@@ -214,20 +334,8 @@ func expandToken(token, key string, ctx *Context, allowArgs bool) (string, bool)
 			return val, true
 		}
 	}
-	if len(upper) > 5 && upper[:5] == "_HOST" && ctx.Host != nil {
-		if val, ok := lookupCustomVar(ctx.Host.CustomVars, key[5:], upper[5:]); ok {
-			return val, true
-		}
-	}
-	if len(upper) > 8 && upper[:8] == "_SERVICE" && ctx.Service != nil {
-		if val, ok := lookupCustomVar(ctx.Service.CustomVars, key[8:], upper[8:]); ok {
-			return val, true
-		}
-	}
-	if len(upper) > 8 && upper[:8] == "_CONTACT" && ctx.Contact != nil {
-		if val, ok := lookupCustomVar(ctx.Contact.CustomVars, key[8:], upper[8:]); ok {
-			return val, true
-		}
+	if val, ok := lookupStandard(upper, ctx); ok {
+		return val, true
 	}
 	return "", false
 }
@@ -347,7 +455,16 @@ func formatNagiosDuration(d time.Duration) string {
 	rem %= 3600
 	mins := rem / 60
 	secs := rem % 60
-	return fmt.Sprintf("%dd %dh %dm %ds", days, hours, mins, secs)
+	var buf [48]byte
+	b := strconv.AppendInt(buf[:0], days, 10)
+	b = append(b, 'd', ' ')
+	b = strconv.AppendInt(b, hours, 10)
+	b = append(b, 'h', ' ')
+	b = strconv.AppendInt(b, mins, 10)
+	b = append(b, 'm', ' ')
+	b = strconv.AppendInt(b, secs, 10)
+	b = append(b, 's')
+	return string(b)
 }
 
 func lookupStandard(upper string, ctx *Context) (string, bool) {
@@ -793,10 +910,20 @@ func lookupUserMacro(m map[string]string, token, upper string) (string, bool) {
 func SplitCommandLine(cmd string) ([]string, error) {
 	n := len(cmd)
 	args := make([]string, 0, 8)
-	var cur []byte
+	var stackBuf [128]byte
+	cur := stackBuf[:0]
 	inSingle := false
 	inDouble := false
 	hasToken := false
+	tokStart := -1
+	dirty := false
+
+	materialize := func(end int) {
+		if !dirty && tokStart >= 0 {
+			cur = append(cur[:0], cmd[tokStart:end]...)
+			dirty = true
+		}
+	}
 
 	for i := 0; i < n; i++ {
 		b := cmd[i]
@@ -844,52 +971,79 @@ func SplitCommandLine(cmd string) ([]string, error) {
 		if b == '\\' && i+1 < n {
 			next := cmd[i+1]
 			if next == '\'' || next == '"' {
+				materialize(i)
 				cur = append(cur, next)
 				i++
 				hasToken = true
 				continue
 			}
-			if next == '\\' && !looksLikeWindowsPathBytes(cur) &&
-				(i+2 >= n || cmd[i+2] == ' ' || cmd[i+2] == '\t' || cmd[i+2] == '\r' || cmd[i+2] == '\n' || cmd[i+2] == '\\') {
-				cur = append(cur, '\\')
-				i++
-				hasToken = true
-				continue
+			if next == '\\' {
+				isWin := (!dirty && tokStart >= 0 && looksLikeWindowsPathBytes([]byte(cmd[tokStart:i]))) ||
+					(dirty && looksLikeWindowsPathBytes(cur))
+				if !isWin && (i+2 >= n || cmd[i+2] == ' ' || cmd[i+2] == '\t' || cmd[i+2] == '\r' || cmd[i+2] == '\n' || cmd[i+2] == '\\') {
+					materialize(i)
+					cur = append(cur, '\\')
+					i++
+					hasToken = true
+					continue
+				}
 			}
-			if (next == ' ' || next == '\t') && !looksLikeWindowsPathBytes(cur) {
-				cur = append(cur, next)
-				i++
-				hasToken = true
-				continue
+			if next == ' ' || next == '\t' {
+				isWin := (!dirty && tokStart >= 0 && looksLikeWindowsPathBytes([]byte(cmd[tokStart:i]))) ||
+					(dirty && looksLikeWindowsPathBytes(cur))
+				if !isWin {
+					materialize(i)
+					cur = append(cur, next)
+					i++
+					hasToken = true
+					continue
+				}
 			}
 		}
 		if b == '\'' {
+			materialize(i)
 			inSingle = true
 			hasToken = true
 			continue
 		}
 		if b == '"' {
+			materialize(i)
 			inDouble = true
 			hasToken = true
 			continue
 		}
 		if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
 			if hasToken {
-				args = append(args, string(cur))
+				if !dirty && tokStart >= 0 {
+					args = append(args, cmd[tokStart:i])
+				} else {
+					args = append(args, string(cur))
+				}
 				cur = cur[:0]
 				hasToken = false
+				tokStart = -1
+				dirty = false
 			}
 			continue
 		}
-		cur = append(cur, b)
-		hasToken = true
+		if !hasToken {
+			tokStart = i
+			hasToken = true
+			dirty = false
+		} else if dirty {
+			cur = append(cur, b)
+		}
 	}
 
 	if inSingle || inDouble {
 		return nil, fmt.Errorf("unterminated quote in command line")
 	}
 	if hasToken {
-		args = append(args, string(cur))
+		if !dirty && tokStart >= 0 {
+			args = append(args, cmd[tokStart:n])
+		} else {
+			args = append(args, string(cur))
+		}
 	}
 	return args, nil
 }

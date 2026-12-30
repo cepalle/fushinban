@@ -3,12 +3,14 @@
 package outputcodec
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
-	"slices"
 	"strings"
+	"sync"
 	"unique"
+	"unsafe"
 )
 
 const (
@@ -63,6 +65,54 @@ func isUsefulHostHint(hostHint string) bool {
 	return false
 }
 
+type compactSpan struct {
+	start int
+	end   int
+}
+
+type compactScratch struct {
+	arena      []byte
+	spans      []compactSpan
+	params     []byte
+	lineBuf    []byte
+	pendingBuf []byte
+}
+
+var compactScratchPool = sync.Pool{
+	New: func() any {
+		return &compactScratch{}
+	},
+}
+
+func (sc *compactScratch) reset() {
+	sc.arena = sc.arena[:0]
+	sc.spans = sc.spans[:0]
+	sc.params = sc.params[:0]
+	sc.lineBuf = sc.lineBuf[:0]
+	sc.pendingBuf = sc.pendingBuf[:0]
+}
+
+func releaseCompactScratch(sc *compactScratch) {
+	if cap(sc.arena) > maxPoolScratchBytes || cap(sc.params) > maxPoolScratchBytes ||
+		cap(sc.lineBuf) > maxPoolScratchBytes || cap(sc.pendingBuf) > maxPoolScratchBytes ||
+		cap(sc.spans) > 8192 {
+		return
+	}
+	sc.reset()
+	compactScratchPool.Put(sc)
+}
+
+var tokenTriggerMask = func() [256]bool {
+	var m [256]bool
+	for i := range 256 {
+		b := byte(i)
+		if isHex(b) || b == ':' || b == '+' || b == '-' || b == escSentinel {
+			m[i] = true
+		}
+	}
+	return m
+}()
+
 // CompactWithMin converts s into a CompactText when len(s) >= minBytes and the compacted
 // representation uses strictly fewer private bytes than len(s).
 // Candidate template chunks are accumulated locally and only interned via unique.Make after
@@ -79,35 +129,27 @@ func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 		hostHint = ""
 	}
 
-	type span struct {
-		start int
-		end   int
-	}
+	sc := compactScratchPool.Get().(*compactScratch)
+	sc.reset()
+	defer releaseCompactScratch(sc)
 
-	var (
-		arena         []byte
-		spans         []span
-		params        []byte
-		lineBuf       []byte
-		pendingBuf    []byte
-		pendingRawLen int
-	)
+	pendingRawLen := 0
 
 	recordChunk := func(b []byte) {
 		if len(b) == 0 {
 			return
 		}
-		start := len(arena)
-		arena = append(arena, b...)
-		spans = append(spans, span{start: start, end: len(arena)})
+		start := len(sc.arena)
+		sc.arena = append(sc.arena, b...)
+		sc.spans = append(sc.spans, compactSpan{start: start, end: len(sc.arena)})
 	}
 
 	flushPending := func() {
-		if len(pendingBuf) == 0 {
+		if len(sc.pendingBuf) == 0 {
 			return
 		}
-		recordChunk(pendingBuf)
-		pendingBuf = pendingBuf[:0]
+		recordChunk(sc.pendingBuf)
+		sc.pendingBuf = sc.pendingBuf[:0]
 		pendingRawLen = 0
 	}
 
@@ -123,8 +165,8 @@ func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 			flushPending()
 			for pos := 0; pos < len(line); {
 				splitEnd := findGiantSplit(line, pos)
-				lineBuf, params = tokenizeInto(line[pos:splitEnd], hostHint, lineBuf[:0], params)
-				recordChunk(lineBuf)
+				sc.lineBuf, sc.params = tokenizeInto(line[pos:splitEnd], hostHint, sc.lineBuf[:0], sc.params)
+				recordChunk(sc.lineBuf)
 				pos = splitEnd
 			}
 			continue
@@ -134,7 +176,7 @@ func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 			if pendingRawLen > 0 && pendingRawLen+len(line) > coalesceTargetBytes {
 				flushPending()
 			}
-			pendingBuf, params = tokenizeInto(line, hostHint, pendingBuf, params)
+			sc.pendingBuf, sc.params = tokenizeInto(line, hostHint, sc.pendingBuf, sc.params)
 			pendingRawLen += len(line)
 			if pendingRawLen >= coalesceTargetBytes {
 				flushPending()
@@ -143,24 +185,24 @@ func CompactWithMin(s, hostHint string, minBytes int) CompactText {
 		}
 
 		flushPending()
-		lineBuf, params = tokenizeInto(line, hostHint, lineBuf[:0], params)
-		recordChunk(lineBuf)
+		sc.lineBuf, sc.params = tokenizeInto(line, hostHint, sc.lineBuf[:0], sc.params)
+		recordChunk(sc.lineBuf)
 	}
 	flushPending()
 
-	if len(spans)*8+len(params) >= len(s) {
+	if len(sc.spans)*8+len(sc.params) >= len(s) {
 		return CompactText{raw: s, origLen: len(s)}
 	}
 
-	chunks := make([]unique.Handle[string], len(spans))
-	for i, sp := range spans {
-		chunks[i] = unique.Make(string(arena[sp.start:sp.end]))
+	chunks := make([]unique.Handle[string], len(sc.spans))
+	for i, sp := range sc.spans {
+		chunks[i] = unique.Make(unsafe.String(&sc.arena[sp.start], sp.end-sp.start))
 	}
 
 	return CompactText{
 		host:    hostHint,
-		chunks:  slices.Clip(chunks),
-		params:  slices.Clip(params),
+		chunks:  chunks,
+		params:  bytes.Clone(sc.params),
 		origLen: len(s),
 	}
 }
@@ -303,8 +345,15 @@ func (c CompactText) EqualString(s string) bool {
 
 // SHA256Hex returns the lowercase hexadecimal SHA-256 digest of s.
 func SHA256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
+	var sum [sha256.Size]byte
+	if len(s) > 0 {
+		sum = sha256.Sum256(unsafe.Slice(unsafe.StringData(s), len(s)))
+	} else {
+		sum = sha256.Sum256(nil)
+	}
+	var dst [sha256.Size * 2]byte
+	hex.Encode(dst[:], sum[:])
+	return string(dst[:])
 }
 
 func findGiantSplit(line string, pos int) int {
@@ -350,92 +399,158 @@ func isSplitDelimiter(line string, i int) bool {
 func tokenizeInto(line, hostHint string, tpl, params []byte) ([]byte, []byte) {
 	n := len(line)
 	hl := len(hostHint)
+	var hostFirst byte
+	if hl > 0 {
+		hostFirst = hostHint[0]
+	}
+	litStart := 0
 
 	for i := 0; i < n; {
-		// 1. Exact hostHint match at [A-Za-z0-9_-] token boundary.
-		if hl > 0 && i+hl <= n &&
-			(i == 0 || !isIdentByte(line[i-1])) &&
-			(i+hl == n || !isIdentByte(line[i+hl])) &&
-			line[i:i+hl] == hostHint {
-			tpl = append(tpl, escSentinel, escHost)
-			i += hl
+		b := line[i]
+		// Fast O(1) skip for bytes that cannot start a sentinel, hostHint, or dynamic token.
+		if !tokenTriggerMask[b] && (hl == 0 || b != hostFirst) {
+			i++
 			continue
 		}
 
-		if isTokenStartBoundary(line, i) {
+		// 1. Exact hostHint match at [A-Za-z0-9_-] token boundary.
+		if hl > 0 && b == hostFirst && i+hl <= n &&
+			(i == 0 || !isIdentByte(line[i-1])) &&
+			(i+hl == n || !isIdentByte(line[i+hl])) &&
+			line[i:i+hl] == hostHint {
+			if i > litStart {
+				tpl = append(tpl, line[litStart:i]...)
+			}
+			tpl = append(tpl, escSentinel, escHost)
+			i += hl
+			litStart = i
+			continue
+		}
+
+		if isTokenStartBoundary(line, i) && (isHex(b) || b == ':') {
 			// 2. ISO-8601 / RFC3339 / slash date-time.
-			if end := matchDateTime(line, i); end > i {
-				tpl = append(tpl, escSentinel, escParam)
-				params = appendParam(params, line[i:end])
-				i = end
-				continue
+			if isDigit(b) {
+				if end := matchDateTime(line, i); end > i {
+					if i > litStart {
+						tpl = append(tpl, line[litStart:i]...)
+					}
+					tpl = append(tpl, escSentinel, escParam)
+					params = appendParam(params, line[i:end])
+					i = end
+					litStart = i
+					continue
+				}
 			}
 
 			// 3. UUID (8-4-4-4-12 hex).
-			if end := matchUUID(line, i); end > i {
-				tpl = append(tpl, escSentinel, escParam)
-				params = appendParam(params, line[i:end])
-				i = end
-				continue
-			}
+			if isHex(b) {
+				if end := matchUUID(line, i); end > i {
+					if i > litStart {
+						tpl = append(tpl, line[litStart:i]...)
+					}
+					tpl = append(tpl, escSentinel, escParam)
+					params = appendParam(params, line[i:end])
+					i = end
+					litStart = i
+					continue
+				}
 
-			// 4. MAC address (xx:xx:xx:xx:xx:xx).
-			if end := matchMAC(line, i); end > i {
-				tpl = append(tpl, escSentinel, escParam)
-				params = appendParam(params, line[i:end])
-				i = end
-				continue
+				// 4. MAC address (xx:xx:xx:xx:xx:xx).
+				if end := matchMAC(line, i); end > i {
+					if i > litStart {
+						tpl = append(tpl, line[litStart:i]...)
+					}
+					tpl = append(tpl, escSentinel, escParam)
+					params = appendParam(params, line[i:end])
+					i = end
+					litStart = i
+					continue
+				}
 			}
 
 			// 5. IPv4 (d.d.d.d, 1-3 digits per octet).
-			if end := matchIPv4(line, i); end > i {
-				tpl = append(tpl, escSentinel, escParam)
-				params = appendParam(params, line[i:end])
-				i = end
-				continue
+			if isDigit(b) {
+				if end := matchIPv4(line, i); end > i {
+					if i > litStart {
+						tpl = append(tpl, line[litStart:i]...)
+					}
+					tpl = append(tpl, escSentinel, escParam)
+					params = appendParam(params, line[i:end])
+					i = end
+					litStart = i
+					continue
+				}
 			}
 
 			// 6. IPv6 addresses.
 			if end := matchIPv6(line, i); end > i {
+				if i > litStart {
+					tpl = append(tpl, line[litStart:i]...)
+				}
 				tpl = append(tpl, escSentinel, escParam)
 				params = appendParam(params, line[i:end])
 				i = end
+				litStart = i
 				continue
 			}
 
 			// 7. Prefixed 0x/0X hex literals before numbers so 0xdeadbeef isn't split at 'x'.
-			if end := matchPrefixedHex(line, i); end > i {
-				tpl = append(tpl, escSentinel, escParam)
-				params = appendParam(params, line[i:end])
-				i = end
-				continue
+			if b == '0' {
+				if end := matchPrefixedHex(line, i); end > i {
+					if i > litStart {
+						tpl = append(tpl, line[litStart:i]...)
+					}
+					tpl = append(tpl, escSentinel, escParam)
+					params = appendParam(params, line[i:end])
+					i = end
+					litStart = i
+					continue
+				}
 			}
 
 			// 8. Bare hex literals / hashes (before numbers ONLY when containing hex letters mid-token,
 			// so values with unit suffixes like 12345678B or scientific 1234567e-3 stay numeric).
-			if end := matchBareHex(line, i); end > i {
-				tpl = append(tpl, escSentinel, escParam)
-				params = appendParam(params, line[i:end])
-				i = end
-				continue
+			if isHex(b) {
+				if end := matchBareHex(line, i); end > i {
+					if i > litStart {
+						tpl = append(tpl, line[litStart:i]...)
+					}
+					tpl = append(tpl, escSentinel, escParam)
+					params = appendParam(params, line[i:end])
+					i = end
+					litStart = i
+					continue
+				}
 			}
 		}
 
 		// 9. Numbers (integers, signed after delimiter, floats incl. French comma, scientific).
-		if end := matchNumber(line, i); end > i {
-			tpl = append(tpl, escSentinel, escParam)
-			params = appendParam(params, line[i:end])
-			i = end
-			continue
+		if isDigit(b) || b == '+' || b == '-' {
+			if end := matchNumber(line, i); end > i {
+				if i > litStart {
+					tpl = append(tpl, line[litStart:i]...)
+				}
+				tpl = append(tpl, escSentinel, escParam)
+				params = appendParam(params, line[i:end])
+				i = end
+				litStart = i
+				continue
+			}
 		}
 
-		b := line[i]
 		if b == escSentinel {
+			if i > litStart {
+				tpl = append(tpl, line[litStart:i]...)
+			}
 			tpl = append(tpl, escSentinel, escLiteral)
-		} else {
-			tpl = append(tpl, b)
+			i++
+			litStart = i
+			continue
 		}
 		i++
+	}
+	if litStart < n {
+		tpl = append(tpl, line[litStart:n]...)
 	}
 	return tpl, params
 }

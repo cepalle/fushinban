@@ -373,7 +373,7 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 		switch b.LongOutputMode {
 		case "":
 			d.hostPrep = s.prepareHostOutput(d.host)
-			if d.host.LongOutput != "" && len(d.host.LongOutput) >= outputcodec.MinCompressBytes {
+			if d.host.LongOutput != "" && len(d.host.LongOutput) >= outputcodec.MinCompressBytes && s.outputCodec != nil && s.outputCodec.NeedsSample(familyKey) {
 				d.trainFamily = familyKey
 				d.trainPlain = d.host.LongOutput
 			}
@@ -421,7 +421,7 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 		switch b.LongOutputMode {
 		case "":
 			d.svcPrep = s.prepareServiceOutput(d.service)
-			if d.service.LongOutput != "" && len(d.service.LongOutput) >= outputcodec.MinCompressBytes {
+			if d.service.LongOutput != "" && len(d.service.LongOutput) >= outputcodec.MinCompressBytes && s.outputCodec != nil && s.outputCodec.NeedsSample(familyKey) {
 				d.trainFamily = familyKey
 				d.trainPlain = d.service.LongOutput
 			}

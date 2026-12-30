@@ -356,13 +356,26 @@ func (s *Server) handleProblems(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
+	limit, offset, err := parsePaginationParams(r, defaultPageLimit)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
+		return
+	}
 	probs, err := s.stateStore.ListRootProblems(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "list root problems failed", err)
 		return
 	}
-	probs = redactProblemsForRole(probs, currentRole(r))
-	writePaginatedJSON(w, r, probs, defaultPageLimit)
+	total := len(probs)
+	var page []store.ProblemSummary
+	if offset < total {
+		end := offset + limit
+		if end > total {
+			end = total
+		}
+		page = redactProblemsForRole(probs[offset:end], currentRole(r))
+	}
+	writePrePaginatedJSON(w, r, page, total, limit, offset)
 }
 
 func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
@@ -430,23 +443,42 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 		}
 		maxPts = parsed
 	}
-	pts, err := s.perfdataStore.QueryPerfdata(r.Context(), store.PerfdataQuery{
-		HostName:    host,
-		ServiceDesc: svc,
-		Metric:      metric,
-		From:        from,
-		To:          to,
-		MaxPoints:   maxPts,
-	})
-	if err != nil {
-		s.writeInternalError(w, r, "query perfdata failed", err)
-		return
-	}
-	if !haveMetrics {
-		var mErr error
-		metrics, mErr = s.perfdataStore.ListPerfdataMetrics(r.Context(), host, svc)
-		if mErr != nil {
-			s.writeInternalError(w, r, "list perfdata metrics failed", mErr)
+	var pts []domain.PerfdataPoint
+	if haveMetrics {
+		var err error
+		pts, err = s.perfdataStore.QueryPerfdata(r.Context(), store.PerfdataQuery{
+			HostName:    host,
+			ServiceDesc: svc,
+			Metric:      metric,
+			From:        from,
+			To:          to,
+			MaxPoints:   maxPts,
+		})
+		if err != nil {
+			s.writeInternalError(w, r, "query perfdata failed", err)
+			return
+		}
+	} else {
+		g, gCtx := errgroup.WithContext(r.Context())
+		g.Go(func() error {
+			var qErr error
+			pts, qErr = s.perfdataStore.QueryPerfdata(gCtx, store.PerfdataQuery{
+				HostName:    host,
+				ServiceDesc: svc,
+				Metric:      metric,
+				From:        from,
+				To:          to,
+				MaxPoints:   maxPts,
+			})
+			return qErr
+		})
+		g.Go(func() error {
+			var mErr error
+			metrics, mErr = s.perfdataStore.ListPerfdataMetrics(gCtx, host, svc)
+			return mErr
+		})
+		if err := g.Wait(); err != nil {
+			s.writeInternalError(w, r, "query perfdata failed", err)
 			return
 		}
 	}

@@ -294,43 +294,56 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}
 
-	// Step 1: Roll up complete closed hours (time < currentHour) BEFORE any DETACH/DROP/DELETE.
+	// Step 1: Roll up complete closed hours (time < currentHour) in 24h chunks BEFORE any DETACH/DROP/DELETE.
 	var rolledUp int64
 	if rollupFrom.Before(currentHour) {
-		rollupTag, err := lockConn.Exec(ctx, `
-			INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
-			SELECT
-				date_trunc('hour', time, 'UTC') AS bucket,
-				host_name,
-				service_desc,
-				metric,
-				AVG(value) AS avg_val,
-				MIN(value) AS min_val,
-				MAX(value) AS max_val,
-				COUNT(*)::INT AS samples,
-				MAX(uom) AS uom,
-				MAX(warn) AS warn,
-				MAX(crit) AS crit
-			FROM perfdata_points
-			WHERE time >= $1 AND time < $2
-			GROUP BY date_trunc('hour', time, 'UTC'), host_name, service_desc, metric
-			ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
-				avg_val = EXCLUDED.avg_val,
-				min_val = EXCLUDED.min_val,
-				max_val = EXCLUDED.max_val,
-				samples = EXCLUDED.samples,
-				uom = EXCLUDED.uom,
-				warn = EXCLUDED.warn,
-				crit = EXCLUDED.crit
-			WHERE perfdata_hourly.bucket >= $3
-			  AND EXCLUDED.samples >= perfdata_hourly.samples
-			  AND (perfdata_hourly.samples IS DISTINCT FROM EXCLUDED.samples
-			       OR perfdata_hourly.avg_val IS DISTINCT FROM EXCLUDED.avg_val)
-		`, rollupFrom, currentHour, safeUpdateBoundary)
-		if err != nil {
-			return domain.RetentionStats{}, fmt.Errorf("rollup perfdata_hourly: %w", err)
+		const rollupChunk = 24 * time.Hour
+		for wStart := rollupFrom; wStart.Before(currentHour); {
+			wEnd := wStart.Add(rollupChunk)
+			if wEnd.After(currentHour) {
+				wEnd = currentHour
+			}
+			rollupTag, err := lockConn.Exec(ctx, `
+				INSERT INTO perfdata_hourly (bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit)
+				SELECT
+					date_trunc('hour', time, 'UTC') AS bucket,
+					host_name,
+					service_desc,
+					metric,
+					AVG(value) AS avg_val,
+					MIN(value) AS min_val,
+					MAX(value) AS max_val,
+					COUNT(*)::INT AS samples,
+					MAX(uom) AS uom,
+					MAX(warn) AS warn,
+					MAX(crit) AS crit
+				FROM perfdata_points
+				WHERE time >= $1 AND time < $2
+				GROUP BY date_trunc('hour', time, 'UTC'), host_name, service_desc, metric
+				ON CONFLICT (bucket, host_name, service_desc, metric) DO UPDATE SET
+					avg_val = EXCLUDED.avg_val,
+					min_val = EXCLUDED.min_val,
+					max_val = EXCLUDED.max_val,
+					samples = EXCLUDED.samples,
+					uom = EXCLUDED.uom,
+					warn = EXCLUDED.warn,
+					crit = EXCLUDED.crit
+				WHERE perfdata_hourly.bucket >= $3
+				  AND EXCLUDED.samples >= perfdata_hourly.samples
+				  AND (perfdata_hourly.samples IS DISTINCT FROM EXCLUDED.samples
+				       OR perfdata_hourly.avg_val IS DISTINCT FROM EXCLUDED.avg_val)
+			`, wStart, wEnd, safeUpdateBoundary)
+			if err != nil {
+				return domain.RetentionStats{}, fmt.Errorf("rollup perfdata_hourly: %w", err)
+			}
+			rolledUp += rollupTag.RowsAffected()
+			wStart = wEnd
 		}
-		rolledUp = rollupTag.RowsAffected()
+	}
+
+	changedTables := make(map[string]bool, 6)
+	if rolledUp > 0 {
+		changedTables["perfdata_hourly"] = true
 	}
 
 	// Step 2: DETACH PARTITION (non-concurrent under lock_timeout='5s') + DROP TABLE for fully-expired daily perfdata partitions.
@@ -340,6 +353,9 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		return domain.RetentionStats{}, fmt.Errorf("drop expired perfdata partitions: %w", err)
 	}
 	pruned += droppedRows
+	if droppedRows > 0 {
+		changedTables["perfdata_points"] = true
+	}
 
 	// Step 3: Batched 10,000-row deletes (default partition only when perfdata_points is partitioned).
 	var perfRelkind string
@@ -384,6 +400,13 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 			return domain.RetentionStats{}, fmt.Errorf("prune %s: %w", stp.table, err)
 		}
 		pruned += deleted
+		if deleted > 0 {
+			if stp.table == "perfdata_points_default" {
+				changedTables["perfdata_points"] = true
+			} else {
+				changedTables[stp.table] = true
+			}
+		}
 	}
 
 	// Prune old config_revisions while always preserving the latest 5 revisions per path.
@@ -403,6 +426,9 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	pruned += dictPruned
 
 	for _, tbl := range []string{"perfdata_points", "perfdata_hourly", "perfdata_metric_catalog", "state_history", "notifications", "audit_log"} {
+		if !changedTables[tbl] {
+			continue
+		}
 		if _, err := lockConn.Exec(ctx, "ANALYZE "+tbl); err != nil && ctx.Err() == nil {
 			slog.Warn("retention ANALYZE failed", "table", tbl, "error", err)
 		}

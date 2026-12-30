@@ -27,6 +27,7 @@ func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, sto
 
 	ticker := time.NewTicker(defaultBrokPollPeriod)
 	defer ticker.Stop()
+	var sess *ingestSession
 
 	for {
 		select {
@@ -34,7 +35,7 @@ func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, sto
 			return
 		case <-stopCh:
 			drainCtx, cancel := context.WithTimeout(ctx, finalDrainTimeout)
-			d.drainSchedulerBroks(drainCtx, s)
+			d.drainSchedulerBroksWithSession(drainCtx, s, sess)
 			cancel()
 			return
 		default:
@@ -44,11 +45,11 @@ func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, sto
 			return
 		case <-stopCh:
 			drainCtx, cancel := context.WithTimeout(ctx, finalDrainTimeout)
-			d.drainSchedulerBroks(drainCtx, s)
+			d.drainSchedulerBroksWithSession(drainCtx, s, sess)
 			cancel()
 			return
 		case <-ticker.C:
-			d.drainSchedulerBroks(ctx, s)
+			sess = d.drainSchedulerBroksWithSession(ctx, s, sess)
 		}
 	}
 }
@@ -83,6 +84,7 @@ func (d *Daemon) clearSchedulerState(name string) {
 	delete(d.lastSeq, name)
 	delete(d.schedulerEpoch, name)
 	delete(d.cursorLoaded, name)
+	delete(d.coldStart, name)
 	delete(d.heldLeases, name)
 	delete(d.brokFailures, name)
 	d.mu.Unlock()
@@ -125,6 +127,7 @@ func (d *Daemon) releaseSchedulerLease(schedName string) {
 	delete(d.lastSeq, schedName)
 	delete(d.schedulerEpoch, schedName)
 	delete(d.cursorLoaded, schedName)
+	delete(d.coldStart, schedName)
 	delete(d.brokFailures, schedName)
 	d.mu.Unlock()
 	if !held || leaseKey == "" {
@@ -154,6 +157,7 @@ func (d *Daemon) releaseAllHeldLeases() {
 		delete(d.lastSeq, schedName)
 		delete(d.schedulerEpoch, schedName)
 		delete(d.cursorLoaded, schedName)
+		delete(d.coldStart, schedName)
 		delete(d.brokFailures, schedName)
 	}
 	d.mu.Unlock()
@@ -280,7 +284,16 @@ func (d *Daemon) acquireOrRenewIngestLease(ctx context.Context, sess *ingestSess
 }
 
 func (d *Daemon) ensureBrokCursorLoaded(ctx context.Context, sess *ingestSession) bool {
-	if !sess.hasCursorStore || d.isCursorLoaded(sess.sched.Name) {
+	if !sess.hasCursorStore {
+		d.mu.Lock()
+		if !d.cursorLoaded[sess.sched.Name] {
+			d.coldStart[sess.sched.Name] = true
+			d.cursorLoaded[sess.sched.Name] = true
+		}
+		d.mu.Unlock()
+		return true
+	}
+	if d.isCursorLoaded(sess.sched.Name) {
 		return true
 	}
 	cur, err := sess.cursorStore.GetBrokCursor(ctx, sess.sched.Name)
@@ -299,6 +312,9 @@ func (d *Daemon) ensureBrokCursorLoaded(ctx context.Context, sess *ingestSession
 			d.lastSeq[sess.sched.Name] = 0
 		}
 		d.schedulerEpoch[sess.sched.Name] = cur.SchedulerEpoch
+		d.coldStart[sess.sched.Name] = false
+	} else {
+		d.coldStart[sess.sched.Name] = true
 	}
 	d.cursorLoaded[sess.sched.Name] = true
 	d.mu.Unlock()
@@ -356,6 +372,7 @@ func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, 
 		d.mu.Lock()
 		d.lastSeq[sess.sched.Name] = 0
 		d.schedulerEpoch[sess.sched.Name] = resp.SchedulerEpoch
+		d.coldStart[sess.sched.Name] = false
 		d.mu.Unlock()
 		return ingestMore
 	}
@@ -374,6 +391,7 @@ func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, 
 		if nextEpoch > 0 {
 			d.schedulerEpoch[sess.sched.Name] = nextEpoch
 		}
+		delete(d.coldStart, sess.sched.Name)
 		delete(d.brokFailures, sess.sched.Name)
 		d.mu.Unlock()
 	}
@@ -394,6 +412,7 @@ func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, cur
 			if resp.SchedulerEpoch > d.schedulerEpoch[sess.sched.Name] {
 				d.schedulerEpoch[sess.sched.Name] = resp.SchedulerEpoch
 			}
+			delete(d.coldStart, sess.sched.Name)
 			delete(d.brokFailures, sess.sched.Name)
 			d.mu.Unlock()
 			d.fanoutAndDispatch(resp.Broks)
@@ -413,6 +432,7 @@ func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, cur
 			d.warnIngest(sess.sched.Name, "long_output desync detected during batch persist; requesting healing initial sync", "err", err)
 			d.mu.Lock()
 			d.lastSeq[sess.sched.Name] = 0
+			d.coldStart[sess.sched.Name] = false
 			d.mu.Unlock()
 			return ingestMore
 		}
@@ -435,6 +455,7 @@ func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, cur
 			if nextEpoch > 0 {
 				d.schedulerEpoch[sess.sched.Name] = nextEpoch
 			}
+			delete(d.coldStart, sess.sched.Name)
 			delete(d.brokFailures, sess.sched.Name)
 			d.mu.Unlock()
 			d.fanoutAndDispatch(resp.Broks)
@@ -477,6 +498,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 				d.warnIngest(sess.sched.Name, "long_output desync detected during single-brok persist; requesting healing initial sync", "seq", b.Seq, "err", err)
 				d.mu.Lock()
 				d.lastSeq[sess.sched.Name] = 0
+				d.coldStart[sess.sched.Name] = false
 				d.mu.Unlock()
 				return ingestMore
 			}
@@ -551,6 +573,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 		if nextEpoch > 0 {
 			d.schedulerEpoch[sess.sched.Name] = nextEpoch
 		}
+		delete(d.coldStart, sess.sched.Name)
 		d.mu.Unlock()
 	}
 	if failed {
@@ -560,12 +583,16 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 }
 
 func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
+	d.drainSchedulerBroksWithSession(ctx, s, nil)
+}
+
+func (d *Daemon) drainSchedulerBroksWithSession(ctx context.Context, s rpc.PeerEndpoint, sess *ingestSession) *ingestSession {
 	const (
-		fetchLimit = 1000
-		maxRounds  = 8
+		fetchLimit = 2000
+		maxRounds  = 16
 	)
 	if d.store == nil {
-		return
+		return nil
 	}
 
 	schedLock := d.schedulerLock(s.Name)
@@ -573,41 +600,54 @@ func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
 	defer schedLock.Unlock()
 
 	d.ingest.start(s.Name, d.clk.Now())
-	sess := d.newIngestSession(s)
-	if !d.acquireOrRenewIngestLease(ctx, sess) {
-		return
+	if sess == nil {
+		sess = d.newIngestSession(s)
+	}
+	if !sess.hasLeaseStore || sess.leaseEpoch == 0 || d.clk.Now().Sub(sess.lastLeaseRenew) >= d.opts.IngestLeaseTTL/3 {
+		if !d.acquireOrRenewIngestLease(ctx, sess) {
+			return nil
+		}
 	}
 	if !d.ensureBrokCursorLoaded(ctx, sess) {
-		return
+		return nil
 	}
 
 	for round := range maxRounds {
 		if ctx.Err() != nil {
-			return
+			return sess
 		}
 		if round > 0 && sess.hasLeaseStore && d.clk.Now().Sub(sess.lastLeaseRenew) >= d.opts.IngestLeaseTTL/3 {
 			if !d.acquireOrRenewIngestLease(ctx, sess) {
-				return
+				return nil
 			}
 		}
 
 		d.mu.RLock()
 		after := d.lastSeq[s.Name]
 		curEpoch := d.schedulerEpoch[s.Name]
+		coldStart := d.coldStart[s.Name]
 		d.mu.RUnlock()
 
-		resp, err := d.client.FetchBroks(ctx, s.BaseURL(), after, fetchLimit)
+		var (
+			resp rpc.BrokBatchResponse
+			err  error
+		)
+		if after == 0 && coldStart {
+			resp, err = d.client.FetchBroksColdStart(ctx, s.BaseURL(), fetchLimit)
+		} else {
+			resp, err = d.client.FetchBroks(ctx, s.BaseURL(), after, fetchLimit)
+		}
 		if err != nil {
 			if ctx.Err() == nil {
 				d.errors.Add(1)
 				d.warnIngest(s.Name, "cannot read the events of a scheduler", "err", err)
 			}
-			return
+			return nil
 		}
 		if (curEpoch > 0 && resp.SchedulerEpoch <= 0) || resp.SchedulerEpoch < curEpoch {
 			d.warnIngest(s.Name, "ignoring stale scheduler epoch brok response",
 				"resp_epoch", resp.SchedulerEpoch, "cur_epoch", curEpoch)
-			return
+			return sess
 		}
 		var step ingestStep
 		if len(resp.Broks) == 0 {
@@ -621,9 +661,13 @@ func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
 			}
 		}
 		if step != ingestMore {
-			return
+			if step == ingestRetry {
+				return nil
+			}
+			return sess
 		}
 	}
+	return sess
 }
 
 func brokToStreamEvent(b domain.Brok) StreamEvent {

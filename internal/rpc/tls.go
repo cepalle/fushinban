@@ -310,7 +310,8 @@ func (r *ReloadableTLS) ServerTLSConfig() (*tls.Config, error) {
 // against the dynamically hot-reloaded CA pool.
 func (r *ReloadableTLS) ClientTLSConfig() (*tls.Config, error) {
 	cfg := &tls.Config{
-		MinVersion: tls.VersionTLS12,
+		MinVersion:         tls.VersionTLS12,
+		ClientSessionCache: tls.NewLRUClientSessionCache(1024),
 	}
 	if r.cfg.InsecureSkipVerify {
 		cfg.InsecureSkipVerify = true // #nosec G402 -- explicit opt-in via TLSConfig.InsecureSkipVerify

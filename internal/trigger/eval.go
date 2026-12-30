@@ -42,7 +42,7 @@ type triggerLRUEntry struct {
 }
 
 type triggerCache struct {
-	mu           sync.Mutex
+	mu           sync.RWMutex
 	cap          int
 	order        *list.List
 	items        map[triggerCacheKey]*list.Element
@@ -67,14 +67,13 @@ func (c *triggerCache) getOrCompile(t domain.Trigger) *CompiledTrigger {
 		enabled:   t.Enabled,
 	}
 
-	c.mu.Lock()
+	c.mu.RLock()
 	if elem, ok := c.items[key]; ok {
-		c.order.MoveToFront(elem)
 		ct := elem.Value.(*triggerLRUEntry).val
-		c.mu.Unlock()
+		c.mu.RUnlock()
 		return ct
 	}
-	c.mu.Unlock()
+	c.mu.RUnlock()
 
 	ct, err := Compile(t)
 	if err != nil {
@@ -102,8 +101,8 @@ func (c *triggerCache) getOrCompile(t domain.Trigger) *CompiledTrigger {
 }
 
 func (c *triggerCache) len() int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return len(c.items)
 }
 
@@ -220,7 +219,7 @@ func EvaluateCompiled(triggers []*CompiledTrigger, input EvalInput) EvalOutput {
 		if ct == nil || !ct.Enabled || ct.Condition == nil {
 			continue
 		}
-		if !ct.Condition.Eval(cur) {
+		if !ct.Condition.evalPtr(&cur) {
 			continue
 		}
 		out.MatchedTriggers = append(out.MatchedTriggers, ct.Name)
@@ -268,6 +267,14 @@ func deriveStateName(isHost bool, exitCode int) string {
 
 func replaceBounded(tmpl, old, repl string, maxBytes int) string {
 	var b strings.Builder
+	est := len(tmpl)
+	if len(repl) > 0 && len(old) > 0 {
+		est += len(repl)
+	}
+	if est > maxBytes {
+		est = maxBytes
+	}
+	b.Grow(est)
 	s := tmpl
 	for {
 		idx := strings.Index(s, old)

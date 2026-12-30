@@ -240,6 +240,8 @@ func RunWorkerPool[J any](
 	cancelFlush func(),
 	cancelExec func(),
 ) {
+	refillCh := make(chan struct{}, 1)
+	halfWorkers := workers / 2
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
@@ -263,6 +265,12 @@ func RunWorkerPool[J any](
 						return
 					}
 					execFn(ctx, j)
+					if len(jobs) <= halfWorkers {
+						select {
+						case refillCh <- struct{}{}:
+						default:
+						}
+					}
 				}
 			}
 		}()
@@ -272,13 +280,22 @@ func RunWorkerPool[J any](
 	ticker := time.NewTicker(pollPeriod)
 	defer ticker.Stop()
 
+	const minRefillGap = 20 * time.Millisecond
+	var lastTick time.Time
+
 loop:
 	for {
 		select {
 		case <-ctx.Done():
 			break loop
 		case <-ticker.C:
+			lastTick = time.Now()
 			tickFn(ctx, jobs, ps)
+		case <-refillCh:
+			if now := time.Now(); now.Sub(lastTick) >= minRefillGap {
+				lastTick = now
+				tickFn(ctx, jobs, ps)
+			}
 		}
 	}
 
@@ -335,6 +352,7 @@ type ResultHubConfig[T any] struct {
 	OneShotCap     int
 	OneShotTimeout time.Duration
 	SubmitTimeout  time.Duration
+	FlushWorkers   int
 	Logger         *slog.Logger
 	Errors         *atomic.Int64
 	Configured     bool
@@ -376,6 +394,9 @@ func NewResultHub[T any](cfg ResultHubConfig[T]) *ResultHub[T] {
 	}
 	if cfg.SubmitTimeout <= 0 {
 		cfg.SubmitTimeout = SubmitRPCTimeout
+	}
+	if cfg.FlushWorkers <= 0 {
+		cfg.FlushWorkers = 1
 	}
 	activeCopy := make(map[string]bool, len(cfg.ActiveURLs))
 	for u, ok := range cfg.ActiveURLs {
@@ -439,8 +460,10 @@ func (h *ResultHub[T]) Enqueue(schedURL string, item T) bool {
 		}
 		ch = make(chan T, h.cfg.QueueCap)
 		h.queues[schedURL] = ch
-		h.wg.Add(1)
-		go h.runSchedulerFlusher(schedURL, ch)
+		for range h.cfg.FlushWorkers {
+			h.wg.Add(1)
+			go h.runSchedulerFlusher(schedURL, ch)
+		}
 	}
 	select {
 	case ch <- item:

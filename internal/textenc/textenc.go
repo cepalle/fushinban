@@ -213,10 +213,21 @@ func DecodeSNMPOctetString(raw []byte) (string, bool) {
 
 // SanitizeUTF8 ensures s is valid UTF-8 with no NUL bytes and normalized LF
 // line endings (PostgreSQL UTF-8 safe).
-// Zero-allocation fast path when s is already clean UTF-8 without BOM, NUL, or CR.
+// Zero-allocation single-pass fast path when s is clean ASCII without NUL or CR.
 func SanitizeUTF8(s string) string {
 	if s == "" {
 		return ""
+	}
+	cleanASCII := true
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if (b < 0x20 && b != '\n' && b != '\t') || b >= 0x80 {
+			cleanASCII = false
+			break
+		}
+	}
+	if cleanASCII {
+		return s
 	}
 	if utf8.ValidString(s) && !strings.ContainsRune(s, 0) && !strings.HasPrefix(s, "\uFEFF") {
 		return cleanUTF8String(s)

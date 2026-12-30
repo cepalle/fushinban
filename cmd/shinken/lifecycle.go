@@ -34,7 +34,7 @@ func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config) *http.
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
 }

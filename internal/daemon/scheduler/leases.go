@@ -109,11 +109,6 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 			hostCopy.CustomVars = mergedVars
 			activeMods = mergeUniqueStrings(activeMods, modNames)
 		}
-		if len(activeMods) > 0 {
-			d.checkActiveMods[item.key] = activeMods
-		} else {
-			delete(d.checkActiveMods, item.key)
-		}
 
 		cmdLine, cmdArgs, okCmd := d.resolveCommandLocked(cmdSpec, &hostCopy, st, nil, nil, "", "", "", "", now)
 		if !okCmd {
@@ -186,11 +181,6 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 	if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
 		svcCopy.CustomVars = mergedVars
 		activeMods = mergeUniqueStrings(activeMods, modNames)
-	}
-	if len(activeMods) > 0 {
-		d.checkActiveMods[item.key] = activeMods
-	} else {
-		delete(d.checkActiveMods, item.key)
 	}
 
 	hSt := d.hosts[cfg.HostName]

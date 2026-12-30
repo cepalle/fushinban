@@ -82,6 +82,7 @@ type Store struct {
 	svcLongOutputs   map[domain.ServiceKey]storedLongOutput
 	svcLongHashes    map[domain.ServiceKey]string
 	svcOutputs       map[domain.ServiceKey]outputcodec.CompactText
+	dictMu           sync.RWMutex
 	outputDicts      map[int32]outputcodec.Dictionary
 	outputCodec      *outputcodec.Codec
 	trainCh          chan outputTrainJob
@@ -89,7 +90,8 @@ type Store struct {
 	trainWG          sync.WaitGroup
 	history          []domain.StateHistoryEntry
 	historyIdemp     map[brokIdempKey]time.Time
-	perfdata         []domain.PerfdataPoint
+	perfSeries       map[domain.ServiceKey]map[string][]domain.PerfdataPoint
+	perfdataCount    int64
 	perfIdemp        map[perfIdempKey]struct{}
 	metricCatalog    map[metricCatalogKey]time.Time
 	perfdataHourly   map[hourlyKey]hourlyBucket
@@ -187,6 +189,7 @@ func NewWithOptions(opts Options) *Store {
 		trainCh:          trainCh,
 		trainCancel:      trainCancel,
 		historyIdemp:     make(map[brokIdempKey]time.Time),
+		perfSeries:       make(map[domain.ServiceKey]map[string][]domain.PerfdataPoint),
 		perfIdemp:        make(map[perfIdempKey]struct{}),
 		metricCatalog:    make(map[metricCatalogKey]time.Time),
 		perfdataHourly:   make(map[hourlyKey]hourlyBucket),

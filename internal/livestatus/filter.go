@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,14 +20,18 @@ type filterNode interface {
 }
 
 type leafFilter struct {
-	field string
-	op    string
-	value string
-	re    *regexp.Regexp
+	field           string
+	op              string
+	value           string
+	re              *regexp.Regexp
+	wantFloat       float64
+	hasFloat        bool
+	wantInt         int64
+	hasCanonicalInt bool
 }
 
 func (f leafFilter) match(rec map[string]any) bool {
-	return matchValue(rec[f.field], f.op, f.value, f.re)
+	return matchLeafValue(rec[f.field], &f)
 }
 
 func (f leafFilter) label() string {
@@ -106,6 +111,52 @@ func isFalsyFilterValue(v string) bool {
 	return v == "0" || strings.EqualFold(v, "false")
 }
 
+func matchLeafValue(actual any, f *leafFilter) bool {
+	if list, ok := actual.([]string); ok {
+		return matchStringSlice(list, f.op, f.value, f.re)
+	}
+	op := f.op
+	if op == "<" || op == "<=" || op == ">" || op == ">=" {
+		if !f.hasFloat || math.IsNaN(f.wantFloat) {
+			return false
+		}
+		if af, okF := actual.(float64); okF && math.IsNaN(af) {
+			return false
+		}
+		c, ok := compareNumericValues(actual, f.wantFloat)
+		if !ok {
+			return false
+		}
+		switch op {
+		case "<":
+			return c < 0
+		case "<=":
+			return c <= 0
+		case ">":
+			return c > 0
+		case ">=":
+			return c >= 0
+		}
+	}
+	if f.hasCanonicalInt && (op == "=" || op == "==" || op == "=~" || op == "!=" || op == "!=~") {
+		switch av := actual.(type) {
+		case int:
+			eq := int64(av) == f.wantInt
+			if op[0] == '!' {
+				return !eq
+			}
+			return eq
+		case int64:
+			eq := av == f.wantInt
+			if op[0] == '!' {
+				return !eq
+			}
+			return eq
+		}
+	}
+	return matchValue(actual, op, f.value, f.re)
+}
+
 func matchValue(actual any, op, want string, re *regexp.Regexp) bool {
 	if list, ok := actual.([]string); ok {
 		return matchStringSlice(list, op, want, re)
@@ -151,19 +202,54 @@ func matchValue(actual any, op, want string, re *regexp.Regexp) bool {
 	return false
 }
 
+func compareFoldASCII(a, b string) int {
+	na, nb := len(a), len(b)
+	n := min(na, nb)
+	for i := range n {
+		ca, cb := a[i], b[i]
+		if ca >= 0x80 || cb >= 0x80 {
+			al := strings.ToLower(a)
+			bl := strings.ToLower(b)
+			if c := cmp.Compare(al, bl); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		}
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			if ca < cb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if na != nb {
+		if na < nb {
+			return -1
+		}
+		return 1
+	}
+	return cmp.Compare(a, b)
+}
+
 func sortRecords(records []map[string]any, sorts []sortSpec) {
-	sort.SliceStable(records, func(i, j int) bool {
+	slices.SortStableFunc(records, func(a, b map[string]any) int {
 		for _, sp := range sorts {
-			c := compareSortValues(records[i][sp.column], records[j][sp.column])
+			c := compareSortValues(a[sp.column], b[sp.column])
 			if c == 0 {
 				continue
 			}
 			if sp.desc {
-				return c > 0
+				return -c
 			}
-			return c < 0
+			return c
 		}
-		return false
+		return 0
 	})
 }
 
@@ -180,17 +266,7 @@ func compareSortValues(a, b any) int {
 	if c, ok := compareNumericValues(a, b); ok {
 		return c
 	}
-	as := toStringFast(a)
-	bs := toStringFast(b)
-	al := strings.ToLower(as)
-	bl := strings.ToLower(bs)
-	if al < bl {
-		return -1
-	}
-	if al > bl {
-		return 1
-	}
-	return cmp.Compare(as, bs)
+	return compareFoldASCII(toStringFast(a), toStringFast(b))
 }
 
 type numKind uint8
@@ -493,6 +569,14 @@ func formatCSVCellWithSep(v any, listSep string) string {
 	switch val := v.(type) {
 	case string:
 		return val
+	case int:
+		return strconv.Itoa(val)
+	case int64:
+		return strconv.FormatInt(val, 10)
+	case uint64:
+		return strconv.FormatUint(val, 10)
+	case float64:
+		return strconv.FormatFloat(val, 'g', -1, 64)
 	case []string:
 		return strings.Join(val, listSep)
 	case map[string]string:

@@ -251,15 +251,30 @@ func serviceAfterCursor(svc domain.ServiceStatus, cur serviceCursor, sortKey str
 	}
 }
 
-func (s *Store) filterServicesLocked(f store.ServiceFilter) []domain.ServiceStatus {
+type serviceSortStub struct {
+	key    domain.ServiceKey
+	impact domain.BusinessImpact
+	state  domain.ServiceState
+	sev    int
+}
+
+func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur serviceCursor) (out []domain.ServiceStatus, total int, hasMore bool) {
 	q := strings.ToLower(f.Query)
 	sortKey := normalizeServiceSort(f.Sort)
-	var out []domain.ServiceStatus
-	for _, svc := range s.services {
-		if f.State != "" {
-			if st, ok := domain.ParseServiceState(f.State); ok && svc.State != st {
-				continue
-			}
+	var filterState domain.ServiceState
+	hasStateFilter := false
+	if f.State != "" {
+		if st, ok := domain.ParseServiceState(f.State); ok {
+			filterState = st
+			hasStateFilter = true
+		}
+	}
+
+	s.mu.RLock()
+	stubs := make([]serviceSortStub, 0, min(len(s.services), 1024))
+	for k, svc := range s.services {
+		if hasStateFilter && svc.State != filterState {
+			continue
 		}
 		if f.HostName != "" && svc.HostName != f.HostName {
 			continue
@@ -279,77 +294,112 @@ func (s *Store) filterServicesLocked(f store.ServiceFilter) []domain.ServiceStat
 		if f.Unhandled && (!svc.IsProblem || !svc.State.IsProblem() || svc.Acknowledged || svc.InDowntime) {
 			continue
 		}
-		k := svc.Key()
-		output := s.materializeServiceOutputLocked(k, svc.Output)
-		if q != "" && !strings.Contains(strings.ToLower(svc.HostName+" "+svc.Description+" "+output), q) {
+		if q != "" {
+			if !strings.Contains(strings.ToLower(svc.HostName), q) &&
+				!strings.Contains(strings.ToLower(svc.Description), q) {
+				output := s.materializeServiceOutputLocked(k, svc.Output)
+				if !strings.Contains(strings.ToLower(output), q) {
+					continue
+				}
+			}
+		}
+		total++
+		if hasCursor {
+			stubSvc := domain.ServiceStatus{
+				HostName:                k.HostName,
+				Description:             k.Description,
+				EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
+				State:                   svc.State,
+			}
+			if !serviceAfterCursor(stubSvc, cur, sortKey) {
+				continue
+			}
+		}
+		stubs = append(stubs, serviceSortStub{
+			key:    k,
+			impact: svc.EffectiveBusinessImpact,
+			state:  svc.State,
+			sev:    serviceStateSeverity(svc.State),
+		})
+	}
+	if len(stubs) == 0 {
+		s.mu.RUnlock()
+		return nil, total, false
+	}
+	sort.Slice(stubs, func(i, j int) bool {
+		switch sortKey {
+		case "impact":
+			if stubs[i].impact != stubs[j].impact {
+				return stubs[i].impact > stubs[j].impact
+			}
+			if stubs[i].state != stubs[j].state {
+				return stubs[i].state > stubs[j].state
+			}
+		case "state":
+			if stubs[i].sev != stubs[j].sev {
+				return stubs[i].sev > stubs[j].sev
+			}
+			if stubs[i].impact != stubs[j].impact {
+				return stubs[i].impact > stubs[j].impact
+			}
+		}
+		if stubs[i].key.HostName != stubs[j].key.HostName {
+			return stubs[i].key.HostName < stubs[j].key.HostName
+		}
+		return stubs[i].key.Description < stubs[j].key.Description
+	})
+
+	start := max(f.Offset, 0)
+	if hasCursor {
+		start = 0
+	}
+	if start >= len(stubs) {
+		s.mu.RUnlock()
+		return nil, total, false
+	}
+	end := len(stubs)
+	if f.Limit > 0 && start+f.Limit < end {
+		end = start + f.Limit
+		hasMore = true
+	}
+	selected := stubs[start:end]
+	out = make([]domain.ServiceStatus, 0, len(selected))
+	var pendingLong []storedLongOutput
+	if !f.OmitLongOutput {
+		pendingLong = make([]storedLongOutput, len(selected))
+	}
+	for _, st := range selected {
+		svc, ok := s.services[st.key]
+		if !ok {
 			continue
 		}
 		cp := *svc.Clone()
-		cp.Output = output
+		cp.Output = s.materializeServiceOutputLocked(st.key, svc.Output)
 		if f.OmitLongOutput {
 			cp.LongOutput = ""
-		} else if sl, ok := s.svcLongOutputs[k]; ok && sl.isStored() {
-			cp.LongOutput = s.decodeStoredLong(sl)
+		} else if sl, ok := s.svcLongOutputs[st.key]; ok && sl.isStored() {
+			pendingLong[len(out)] = sl
 		}
 		out = append(out, cp)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		switch sortKey {
-		case "impact":
-			if out[i].EffectiveBusinessImpact != out[j].EffectiveBusinessImpact {
-				return out[i].EffectiveBusinessImpact > out[j].EffectiveBusinessImpact
-			}
-			if out[i].State != out[j].State {
-				return out[i].State > out[j].State
-			}
-		case "state":
-			si := serviceStateSeverity(out[i].State)
-			sj := serviceStateSeverity(out[j].State)
-			if si != sj {
-				return si > sj
-			}
-			if out[i].EffectiveBusinessImpact != out[j].EffectiveBusinessImpact {
-				return out[i].EffectiveBusinessImpact > out[j].EffectiveBusinessImpact
-			}
+	s.mu.RUnlock()
+
+	for i := range pendingLong {
+		if i < len(out) && pendingLong[i].isStored() {
+			out[i].LongOutput = s.decodeStoredLong(pendingLong[i])
 		}
-		if out[i].HostName != out[j].HostName {
-			return out[i].HostName < out[j].HostName
-		}
-		return out[i].Description < out[j].Description
-	})
-	return out
+	}
+	return out, total, hasMore
 }
 
 func (s *Store) ListServices(_ context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := s.filterServicesLocked(f)
-	if f.Offset > 0 {
-		if f.Offset >= len(out) {
-			return nil, nil
-		}
-		out = out[f.Offset:]
-	}
-	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[:f.Limit]
-	}
+	out, _, _ := s.selectServicesPage(f, false, serviceCursor{})
 	return out, nil
 }
 
 func (s *Store) ListServicesPage(_ context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, int, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	all := s.filterServicesLocked(f)
-	total := len(all)
-	offset := max(f.Offset, 0)
-	if total == 0 || offset >= total {
-		return nil, total, nil
-	}
-	page := all[offset:]
-	if f.Limit > 0 && len(page) > f.Limit {
-		page = page[:f.Limit]
-	}
-	return page, total, nil
+	out, total, _ := s.selectServicesPage(f, false, serviceCursor{})
+	return out, total, nil
 }
 
 func (s *Store) ListServicesKeyset(_ context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, string, int, error) {
@@ -366,30 +416,12 @@ func (s *Store) ListServicesKeyset(_ context.Context, f store.ServiceFilter) ([]
 		}
 		hasCursor = true
 	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	all := s.filterServicesLocked(f)
-	total := len(all)
-	if total == 0 {
-		return nil, "", 0, nil
-	}
-	var filtered []domain.ServiceStatus
-	if hasCursor {
-		for _, svc := range all {
-			if serviceAfterCursor(svc, cur, sortKey) {
-				filtered = append(filtered, svc)
-			}
-		}
-	} else {
-		filtered = all
-	}
+	out, total, hasMore := s.selectServicesPage(f, hasCursor, cur)
 	var nextCursor string
-	if f.Limit > 0 && len(filtered) > f.Limit {
-		filtered = filtered[:f.Limit]
-		nextCursor = encodeServiceCursor(sortKey, filtered[len(filtered)-1])
+	if hasMore && len(out) > 0 {
+		nextCursor = encodeServiceCursor(sortKey, out[len(out)-1])
 	}
-	return filtered, nextCursor, total, nil
+	return out, nextCursor, total, nil
 }
 
 func (s *Store) GetService(_ context.Context, hostName, desc string) (*domain.ServiceStatus, error) {
@@ -470,13 +502,27 @@ func (s *Store) GetOverview(_ context.Context) (store.OverviewStats, error) {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	var probs []store.ProblemSummary
 	stats.TotalHosts = len(s.hosts)
 	for _, h := range s.hosts {
 		stats.HostsByState[h.State.String()]++
 		if h.IsProblem {
 			stats.RootProblems++
-			if h.State.IsProblem() && !h.Acknowledged && !h.InDowntime {
-				stats.UnhandledProblems++
+			if h.State.IsProblem() {
+				if !h.Acknowledged && !h.InDowntime {
+					stats.UnhandledProblems++
+				}
+				var impacts []string
+				if len(h.Impacts) > 0 {
+					impacts = append([]string(nil), h.Impacts...)
+				}
+				probs = append(probs, store.ProblemSummary{
+					ObjectType: domain.ObjectHost, HostName: h.Name, State: h.State.String(),
+					StateType: h.StateType, Output: s.materializeHostOutputLocked(h.Name, h.Output), BusinessImpact: h.BusinessImpact,
+					EffectiveBusinessImpact: h.EffectiveBusinessImpact, Acknowledged: h.Acknowledged,
+					InDowntime: h.InDowntime, Flapping: h.Flapping, Impacts: impacts,
+					ProblemStartedAt: h.ProblemStartedAt, LastCheck: h.LastCheck, Realm: h.Realm,
+				})
 			}
 		}
 		if h.IsImpact {
@@ -491,8 +537,21 @@ func (s *Store) GetOverview(_ context.Context) (store.OverviewStats, error) {
 		}
 		if svc.IsProblem {
 			stats.RootProblems++
-			if svc.State.IsProblem() && !svc.Acknowledged && !svc.InDowntime {
-				stats.UnhandledProblems++
+			if svc.State.IsProblem() {
+				if !svc.Acknowledged && !svc.InDowntime {
+					stats.UnhandledProblems++
+				}
+				var impacts []string
+				if len(svc.Impacts) > 0 {
+					impacts = append([]string(nil), svc.Impacts...)
+				}
+				probs = append(probs, store.ProblemSummary{
+					ObjectType: domain.ObjectService, HostName: svc.HostName, ServiceDesc: svc.Description,
+					State: svc.State.String(), StateType: svc.StateType, Output: s.materializeServiceOutputLocked(svc.Key(), svc.Output),
+					BusinessImpact: svc.BusinessImpact, EffectiveBusinessImpact: svc.EffectiveBusinessImpact,
+					Acknowledged: svc.Acknowledged, InDowntime: svc.InDowntime, Flapping: svc.Flapping,
+					Impacts: impacts, ProblemStartedAt: svc.ProblemStartedAt, LastCheck: svc.LastCheck, Realm: svc.Realm,
+				})
 			}
 		}
 		if svc.IsImpact {
@@ -505,8 +564,19 @@ func (s *Store) GetOverview(_ context.Context) (store.OverviewStats, error) {
 			stats.DaemonsHealthy++
 		}
 	}
-	probs := s.listRootProblemsLocked(10)
-	if probs != nil {
+	if len(probs) > 0 {
+		sort.Slice(probs, func(i, j int) bool {
+			if probs[i].EffectiveBusinessImpact != probs[j].EffectiveBusinessImpact {
+				return probs[i].EffectiveBusinessImpact > probs[j].EffectiveBusinessImpact
+			}
+			if probs[i].HostName != probs[j].HostName {
+				return probs[i].HostName < probs[j].HostName
+			}
+			return probs[i].ServiceDesc < probs[j].ServiceDesc
+		})
+		if len(probs) > 10 {
+			probs = probs[:10]
+		}
 		stats.TopImpacts = probs
 	}
 	return stats, nil

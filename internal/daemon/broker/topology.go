@@ -374,12 +374,15 @@ func cachedArbiterGet[T any](
 	}
 	d.mu.RLock()
 	curHash := d.configHash
-	if curHash != "" && curHash == *cacheHash && isPresent(*cacheVal) {
-		cached := cloneFn(*cacheVal)
-		d.mu.RUnlock()
-		return cached, nil
+	hasCached := curHash != "" && curHash == *cacheHash && isPresent(*cacheVal)
+	var rawCached T
+	if hasCached {
+		rawCached = *cacheVal
 	}
 	d.mu.RUnlock()
+	if hasCached {
+		return cloneFn(rawCached), nil
+	}
 
 	if err := ctx.Err(); err != nil {
 		var zero T

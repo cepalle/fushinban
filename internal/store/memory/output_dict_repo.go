@@ -260,27 +260,28 @@ func (s *Store) SaveOutputDictionary(_ context.Context, dict outputcodec.Diction
 		cp.LastUsedAt = cp.CreatedAt
 	}
 
-	// Pre-check conflict before touching codec.
-	s.mu.RLock()
+	// Pre-check conflict before touching codec. Uses dictMu exclusively so codec lazy
+	// reloads never acquire Store.mu (eliminating writer-starvation deadlock).
+	s.dictMu.RLock()
 	if existing, ok := s.outputDicts[cp.ID]; ok {
 		if existing.ContentSHA256 != cp.ContentSHA256 {
-			s.mu.RUnlock()
+			s.dictMu.RUnlock()
 			return store.ErrConflict
 		}
-		s.mu.RUnlock()
-		s.mu.Lock()
+		s.dictMu.RUnlock()
+		s.dictMu.Lock()
 		if cur, ok2 := s.outputDicts[cp.ID]; ok2 {
 			if cur.ContentSHA256 != cp.ContentSHA256 {
-				s.mu.Unlock()
+				s.dictMu.Unlock()
 				return store.ErrConflict
 			}
 			cur.LastUsedAt = now
 			s.outputDicts[cp.ID] = cur
 		}
-		s.mu.Unlock()
+		s.dictMu.Unlock()
 		return nil
 	}
-	s.mu.RUnlock()
+	s.dictMu.RUnlock()
 
 	// Validate dictionary bytes and cache strictly for decoding BEFORE making it visible in s.outputDicts
 	// so SaveOutputDictionary matches postgres (never unexpectedly changing familyActive on historical inserts).
@@ -293,30 +294,30 @@ func (s *Store) SaveOutputDictionary(_ context.Context, dict outputcodec.Diction
 		}
 	}
 
-	s.mu.Lock()
+	s.dictMu.Lock()
 	if s.outputDicts == nil {
 		s.outputDicts = make(map[int32]outputcodec.Dictionary)
 	}
 	if existing, ok := s.outputDicts[cp.ID]; ok {
 		if existing.ContentSHA256 != cp.ContentSHA256 {
-			s.mu.Unlock()
+			s.dictMu.Unlock()
 			return store.ErrConflict
 		}
 		existing.LastUsedAt = now
 		s.outputDicts[cp.ID] = existing
-		s.mu.Unlock()
+		s.dictMu.Unlock()
 		return nil
 	}
 	s.outputDicts[cp.ID] = cp
-	s.mu.Unlock()
+	s.dictMu.Unlock()
 	return nil
 }
 
 // GetOutputDictionary returns a cloned copy of the stored dictionary for dictID, or store.ErrNotFound.
 func (s *Store) GetOutputDictionary(_ context.Context, dictID int32) (*outputcodec.Dictionary, error) {
-	s.mu.RLock()
+	s.dictMu.RLock()
 	d, ok := s.outputDicts[dictID]
-	s.mu.RUnlock()
+	s.dictMu.RUnlock()
 	if !ok {
 		return nil, store.ErrNotFound
 	}
@@ -326,12 +327,37 @@ func (s *Store) GetOutputDictionary(_ context.Context, dictID int32) (*outputcod
 
 // ListOutputDictionaries returns cloned dictionaries ordered by CreatedAt ASC, ID ASC.
 func (s *Store) ListOutputDictionaries(_ context.Context) ([]outputcodec.Dictionary, error) {
-	s.mu.RLock()
+	s.dictMu.RLock()
 	out := make([]outputcodec.Dictionary, 0, len(s.outputDicts))
 	for _, d := range s.outputDicts {
 		out = append(out, cloneOutputDict(d))
 	}
-	s.mu.RUnlock()
+	s.dictMu.RUnlock()
+
+	slices.SortFunc(out, func(a, b outputcodec.Dictionary) int {
+		if cmp := a.CreatedAt.Compare(b.CreatedAt); cmp != 0 {
+			return cmp
+		}
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
+	return out, nil
+}
+
+// ListOutputDictionaryMeta returns dictionary metadata (without copying Bytes) ordered by CreatedAt ASC, ID ASC.
+func (s *Store) ListOutputDictionaryMeta(_ context.Context) ([]outputcodec.Dictionary, error) {
+	s.dictMu.RLock()
+	out := make([]outputcodec.Dictionary, 0, len(s.outputDicts))
+	for _, d := range s.outputDicts {
+		d.Bytes = nil
+		out = append(out, d)
+	}
+	s.dictMu.RUnlock()
 
 	slices.SortFunc(out, func(a, b outputcodec.Dictionary) int {
 		if cmp := a.CreatedAt.Compare(b.CreatedAt); cmp != 0 {
@@ -350,12 +376,12 @@ func (s *Store) ListOutputDictionaries(_ context.Context) ([]outputcodec.Diction
 
 // TouchOutputDictionary refreshes LastUsedAt for dictID if present. Missing IDs are a no-op.
 func (s *Store) TouchOutputDictionary(_ context.Context, dictID int32) error {
-	s.mu.Lock()
+	s.dictMu.Lock()
 	if d, ok := s.outputDicts[dictID]; ok {
 		d.LastUsedAt = time.Now().UTC()
 		s.outputDicts[dictID] = d
 	}
-	s.mu.Unlock()
+	s.dictMu.Unlock()
 	return nil
 }
 
@@ -365,25 +391,31 @@ func (s *Store) DeleteOutputDictionary(_ context.Context, dictID int32) error {
 	if dictID <= 0 {
 		return fmt.Errorf("%w: output dictionary id must be positive, got %d", store.ErrValidation, dictID)
 	}
-	s.mu.Lock()
+	// Lock order invariant: always acquire s.mu before s.dictMu.
+	s.mu.RLock()
+	s.dictMu.Lock()
 	if _, ok := s.outputDicts[dictID]; !ok {
-		s.mu.Unlock()
+		s.dictMu.Unlock()
+		s.mu.RUnlock()
 		return store.ErrNotFound
 	}
 	for _, sl := range s.hostLongOutputs {
 		if len(sl.blob) > 0 && sl.dictID == dictID {
-			s.mu.Unlock()
+			s.dictMu.Unlock()
+			s.mu.RUnlock()
 			return fmt.Errorf("%w: output dictionary %d is still referenced by live host status", store.ErrConflict, dictID)
 		}
 	}
 	for _, sl := range s.svcLongOutputs {
 		if len(sl.blob) > 0 && sl.dictID == dictID {
-			s.mu.Unlock()
+			s.dictMu.Unlock()
+			s.mu.RUnlock()
 			return fmt.Errorf("%w: output dictionary %d is still referenced by live service status", store.ErrConflict, dictID)
 		}
 	}
 	delete(s.outputDicts, dictID)
-	s.mu.Unlock()
+	s.dictMu.Unlock()
+	s.mu.RUnlock()
 	if s.outputCodec != nil {
 		s.outputCodec.EvictDictionary(dictID)
 	}

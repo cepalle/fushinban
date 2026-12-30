@@ -100,6 +100,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
     typeof document !== 'undefined' ? document.documentElement.classList.contains('dark') : true,
   );
   const viewRef = useRef({ zoom: 1, pan: { x: 0, y: 0 } });
+  const sizeRef = useRef({ canvasWidth: 980, viewportHeight: 420 });
   const hoveredIdRef = useRef<string | null>(null);
   const drawFnRef = useRef<(() => void) | null>(null);
   const dragRafRef = useRef<number | null>(null);
@@ -316,6 +317,9 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
   }, [data]);
 
   const viewportHeight = Math.min(Math.max(layout.worldHeight, 420), 640);
+  useEffect(() => {
+    sizeRef.current = { canvasWidth, viewportHeight };
+  }, [canvasWidth, viewportHeight]);
 
   const hoveredRect = hoveredId ? layout.positions.get(hoveredId) ?? null : null;
 
@@ -507,19 +511,20 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
     };
   }, [canvasWidth, viewportHeight, dpr, data.edges, layout, hoveredId, zoom, pan, isDark]);
 
-  // Attach native non-passive wheel listener to zoom smoothly around the cursor position.
+  // Attach native non-passive wheel listener once to zoom smoothly around the cursor position.
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const bounds = canvas.getBoundingClientRect();
+      const { canvasWidth: cw, viewportHeight: vh } = sizeRef.current;
       const { canvasX, canvasY } = screenToWorldCoords(
         e.clientX,
         e.clientY,
         bounds,
-        canvasWidth,
-        viewportHeight,
+        cw,
+        vh,
         viewRef.current.pan,
         viewRef.current.zoom,
       );
@@ -538,7 +543,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
     return () => {
       canvas.removeEventListener('wheel', onWheel);
     };
-  }, [canvasWidth, viewportHeight]);
+  }, []);
 
   const scheduleDragDraw = useCallback(() => {
     if (dragRafRef.current !== null) return;
@@ -562,19 +567,19 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
         viewRef.current.pan,
         viewRef.current.zoom,
       );
-      for (const rect of layout.rects) {
-        if (
-          worldX >= rect.x &&
-          worldX <= rect.x + rect.w &&
-          worldY >= rect.y &&
-          worldY <= rect.y + rect.h
-        ) {
-          return rect.node;
-        }
-      }
-      return null;
+      // O(1) column/row bucket lookup matching layout grid geometry.
+      const colIdx = Math.floor((worldX - COL_START_X) / COL_GAP);
+      if (colIdx < 0 || colIdx >= layout.columns.length) return null;
+      const col = layout.columns[colIdx];
+      if (!col || worldX < col.x || worldX > col.x + NODE_W) return null;
+      const rowOffset = worldY - 52;
+      if (rowOffset < 0) return null;
+      const rowIdx = Math.floor(rowOffset / ROW_STEP);
+      if (rowIdx < 0 || rowIdx >= col.nodes.length) return null;
+      if (rowOffset - rowIdx * ROW_STEP > NODE_H) return null;
+      return col.nodes[rowIdx] ?? null;
     },
-    [canvasWidth, viewportHeight, layout.rects],
+    [canvasWidth, viewportHeight, layout.columns],
   );
 
   // Clean up any pending rAF + window pointer listeners on unmount.

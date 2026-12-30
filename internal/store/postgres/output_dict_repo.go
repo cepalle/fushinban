@@ -156,6 +156,29 @@ func (s *Store) ListOutputDictionaries(ctx context.Context) ([]outputcodec.Dicti
 	return out, rows.Err()
 }
 
+// ListOutputDictionaryMeta returns dictionary metadata (omitting dict_bytes) ordered from oldest to newest.
+func (s *Store) ListOutputDictionaryMeta(ctx context.Context) ([]outputcodec.Dictionary, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT dict_id, family_key, kind, content_sha256, created_at, last_used_at
+		FROM output_dictionaries
+		ORDER BY created_at ASC, dict_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []outputcodec.Dictionary
+	for rows.Next() {
+		var d outputcodec.Dictionary
+		if err := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.CreatedAt, &d.LastUsedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
 // TouchOutputDictionary refreshes last_used_at for dictID to protect active dictionaries from pruning.
 func (s *Store) TouchOutputDictionary(ctx context.Context, dictID int32) error {
 	_, err := s.pool.Exec(ctx, "UPDATE output_dictionaries SET last_used_at = NOW() WHERE dict_id = $1", dictID)
@@ -520,7 +543,8 @@ func (s *Store) encodeLongOutputForWrite(ctx context.Context, familyKey, longOut
 			}
 			// Standalone Zstd (dictID == 0): only decode when needed for SHA, sampling, or re-encoding.
 			if s != nil && s.outputCodec != nil {
-				needDecode := preSHA == "" || s.outputCodec.NeedsSample(familyKey) || s.outputCodec.ActiveDictID(familyKey) > 0
+				activeID := s.outputCodec.ActiveDictID(familyKey)
+				needDecode := preSHA == "" || s.outputCodec.NeedsSample(familyKey) || activeID > 0
 				if needDecode {
 					decoded, derr := s.outputCodec.Decode(ctx, 0, pre.blob)
 					if derr != nil {
@@ -530,7 +554,7 @@ func (s *Store) encodeLongOutputForWrite(ctx context.Context, familyKey, longOut
 						preSHA = outputcodec.SHA256Hex(decoded)
 					}
 					s.maybeSampleLongOutput(familyKey, decoded)
-					if s.outputCodec.ActiveDictID(familyKey) > 0 {
+					if activeID > 0 {
 						if reDictID, reBlob, ok := s.outputCodec.Encode(familyKey, decoded); ok && reDictID > 0 {
 							return "", reDictID, nonNilBytes(reBlob), preSHA, false, nil
 						}

@@ -61,19 +61,20 @@ type sseHub struct {
 	maxPerUser int
 	maxGlobal  int
 
-	mu             sync.Mutex
-	ring           []*sseRecord
-	ringHead       int // next write index in ring
-	ringCount      int // number of valid elements in ring (<= sseRingCapacity)
-	nextID         uint64
-	gapEpoch       uint64
-	gapSeq         uint64
-	hasGap         bool
-	closed         bool
-	clients        map[*sseClient]struct{}
-	byUser         map[string]int
-	upstreamCancel func()
-	droppedClients atomic.Int64
+	mu              sync.Mutex
+	ring            []*sseRecord
+	ringHead        int // next write index in ring
+	ringCount       int // number of valid elements in ring (<= sseRingCapacity)
+	nextID          uint64
+	gapEpoch        uint64
+	gapSeq          uint64
+	hasGap          bool
+	closed          bool
+	clients         map[*sseClient]struct{}
+	byUser          map[string]int
+	perfdataClients atomic.Int32
+	upstreamCancel  func()
+	droppedClients  atomic.Int64
 }
 
 func newSSEHub(events EventSubscriber, maxPerUser, maxGlobal int) *sseHub {
@@ -127,6 +128,7 @@ func (h *sseHub) drainAndCloseClientsLocked() []*sseClient {
 		delete(h.clients, cli)
 	}
 	clear(h.byUser)
+	h.perfdataClients.Store(0)
 	return toClose
 }
 
@@ -190,11 +192,14 @@ func isPerfdataEvent(evType string) bool {
 // lazily at most once per record when consumed by a viewer. Slow clients whose buffers
 // overflow are marked for resync.
 func (h *sseHub) Record(ev domain.StreamEvent) uint64 {
+	perf := isPerfdataEvent(ev.Type)
+	if perf && h.perfdataClients.Load() == 0 {
+		return 0
+	}
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return 0
 	}
-	perf := isPerfdataEvent(ev.Type)
 
 	h.mu.Lock()
 	var rec *sseRecord
@@ -316,6 +321,9 @@ func (h *sseHub) SubscribeWithRole(username, role string, includePerfdata bool) 
 	}
 	h.clients[cli] = struct{}{}
 	h.byUser[username]++
+	if includePerfdata {
+		h.perfdataClients.Add(1)
+	}
 
 	// Lazily start a single shared upstream broker subscription and keep it alive
 	// across brief zero-client windows (e.g., single user pressing F5) until Close().
@@ -336,6 +344,9 @@ func (h *sseHub) SubscribeWithRole(username, role string, includePerfdata bool) 
 			h.mu.Lock()
 			if _, ok := h.clients[cli]; ok {
 				delete(h.clients, cli)
+				if cli.includePerfdata {
+					h.perfdataClients.Add(-1)
+				}
 				if h.byUser[cli.username] <= 1 {
 					delete(h.byUser, cli.username)
 				} else {
@@ -396,7 +407,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		return true
 	}
-	emitRecord := func(rec *sseRecord) bool {
+	writeRecordNoFlush := func(rec *sseRecord) bool {
 		payload := rec.Raw
 		if redactForViewer {
 			payload = rec.RedactedRaw()
@@ -404,9 +415,19 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		if rec.Perfdata || rec.ID == 0 {
 			// Omit id: on unbuffered live perfdata so the browser's Last-Event-ID
 			// stays pinned to the latest replayable state event.
-			return writeFrame("event: update\ndata: %s\n\n", payload)
+			_, err := fmt.Fprintf(w, "event: update\ndata: %s\n\n", payload)
+			return err == nil
 		}
-		return writeFrame("id: %s\nevent: update\ndata: %s\n\n", s.sseHub.formatEventID(rec.ID), payload)
+		_, err := fmt.Fprintf(w, "id: %s\nevent: update\ndata: %s\n\n", s.sseHub.formatEventID(rec.ID), payload)
+		return err == nil
+	}
+	emitRecord := func(rec *sseRecord) bool {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if !writeRecordNoFlush(rec) {
+			return false
+		}
+		flusher.Flush()
+		return true
 	}
 
 	// Send retry hint and immediate connected frame so clients transition to LIVE right away.
@@ -504,14 +525,37 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case rec := <-cli.ch:
-			if !rec.Perfdata && rec.ID <= lastEmitted {
-				continue
+			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			wrote := false
+			if rec.Perfdata || rec.ID > lastEmitted {
+				if !writeRecordNoFlush(rec) {
+					return
+				}
+				if !rec.Perfdata {
+					lastEmitted = rec.ID
+				}
+				wrote = true
 			}
-			if !emitRecord(rec) {
-				return
+			for range 31 {
+				select {
+				case next := <-cli.ch:
+					if !next.Perfdata && next.ID <= lastEmitted {
+						continue
+					}
+					if !writeRecordNoFlush(next) {
+						return
+					}
+					if !next.Perfdata {
+						lastEmitted = next.ID
+					}
+					wrote = true
+				default:
+					goto flushBatch
+				}
 			}
-			if !rec.Perfdata {
-				lastEmitted = rec.ID
+		flushBatch:
+			if wrote {
+				flusher.Flush()
 			}
 		}
 	}

@@ -51,6 +51,7 @@ type EvalOutput struct {
 // Condition is a compiled declarative boolean expression over EvalInput.
 type Condition interface {
 	Eval(input EvalInput) bool
+	evalPtr(input *EvalInput) bool
 	String() string
 }
 
@@ -60,22 +61,25 @@ type orNode struct {
 	left, right Condition
 }
 
-func (n *orNode) Eval(in EvalInput) bool { return n.left.Eval(in) || n.right.Eval(in) }
-func (n *orNode) String() string         { return fmt.Sprintf("(%s || %s)", n.left, n.right) }
+func (n *orNode) Eval(in EvalInput) bool     { return n.evalPtr(&in) }
+func (n *orNode) evalPtr(in *EvalInput) bool { return n.left.evalPtr(in) || n.right.evalPtr(in) }
+func (n *orNode) String() string             { return fmt.Sprintf("(%s || %s)", n.left, n.right) }
 
 type andNode struct {
 	left, right Condition
 }
 
-func (n *andNode) Eval(in EvalInput) bool { return n.left.Eval(in) && n.right.Eval(in) }
-func (n *andNode) String() string         { return fmt.Sprintf("(%s && %s)", n.left, n.right) }
+func (n *andNode) Eval(in EvalInput) bool     { return n.evalPtr(&in) }
+func (n *andNode) evalPtr(in *EvalInput) bool { return n.left.evalPtr(in) && n.right.evalPtr(in) }
+func (n *andNode) String() string             { return fmt.Sprintf("(%s && %s)", n.left, n.right) }
 
 type notNode struct {
 	inner Condition
 }
 
-func (n *notNode) Eval(in EvalInput) bool { return !n.inner.Eval(in) }
-func (n *notNode) String() string         { return fmt.Sprintf("!(%s)", n.inner) }
+func (n *notNode) Eval(in EvalInput) bool     { return n.evalPtr(&in) }
+func (n *notNode) evalPtr(in *EvalInput) bool { return !n.inner.evalPtr(in) }
+func (n *notNode) String() string             { return fmt.Sprintf("!(%s)", n.inner) }
 
 type fieldKind int
 
@@ -168,6 +172,10 @@ func (c *cmpNode) lhsName() string {
 }
 
 func (c *cmpNode) Eval(in EvalInput) bool {
+	return c.evalPtr(&in)
+}
+
+func (c *cmpNode) evalPtr(in *EvalInput) bool {
 	if c.field.isNumeric() {
 		lhs, ok := c.resolveNumber(in)
 		if !ok {
@@ -220,7 +228,7 @@ func (c *cmpNode) Eval(in EvalInput) bool {
 	}
 }
 
-func (c *cmpNode) resolveNumber(in EvalInput) (float64, bool) {
+func (c *cmpNode) resolveNumber(in *EvalInput) (float64, bool) {
 	switch c.field {
 	case fieldExitCode:
 		return float64(in.ExitCode), true
@@ -238,11 +246,11 @@ func (c *cmpNode) resolveNumber(in EvalInput) (float64, bool) {
 	}
 }
 
-func (c *cmpNode) resolveString(in EvalInput) string {
+func (c *cmpNode) resolveString(in *EvalInput) string {
 	switch c.field {
 	case fieldState:
-		if s := strings.TrimSpace(in.State); s != "" {
-			return strings.ToUpper(s)
+		if in.State != "" {
+			return in.State
 		}
 		return deriveStateName(in.ObjectType == domain.ObjectHost, in.ExitCode)
 	case fieldOutput:

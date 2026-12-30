@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -118,12 +119,23 @@ func sanitizeTraceHeader(val string) string {
 	return val
 }
 
+var (
+	reqIDPrefix = func() string {
+		var buf [8]byte
+		if _, err := rand.Read(buf[:]); err != nil {
+			return fmt.Sprintf("r%x", time.Now().UnixNano())
+		}
+		return hex.EncodeToString(buf[:])
+	}()
+	reqIDCounter atomic.Uint64
+)
+
 func generateRequestID() string {
-	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		return fmt.Sprintf("req-%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(buf[:])
+	var buf [32]byte
+	b := append(buf[:0], reqIDPrefix...)
+	b = append(b, '-')
+	b = strconv.AppendUint(b, reqIDCounter.Add(1), 16)
+	return string(b)
 }
 
 type verifiedRole struct {
@@ -139,7 +151,11 @@ func (emptyFlateReader) ReadByte() (byte, error)  { return 0, io.EOF }
 var (
 	gzipWriterPool = sync.Pool{
 		New: func() any {
-			return gzip.NewWriter(io.Discard)
+			gw, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			if err != nil {
+				panic(err)
+			}
+			return gw
 		},
 	}
 	gzipReaderPool sync.Pool
@@ -544,7 +560,16 @@ func RoleAuthMiddleware(allowedRoles ...string) func(http.Handler) http.Handler 
 }
 
 func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
-	// 1. Verified mTLS client certificate role takes strict precedence.
+	// 1. Verified role bound in context by AuthMiddlewareWithOptions (mTLS cert
+	// role takes precedence over per-role token role).
+	if vr, ok := r.Context().Value(rpcVerifiedRoleKey).(verifiedRole); ok && vr.name != "" {
+		if vr.exactOnly {
+			return allowed[strings.ToLower(strings.TrimSpace(vr.name))]
+		}
+		return matchesAllowedRole(vr.name, allowed)
+	}
+
+	// 2. Direct mTLS cert check fallback when RoleAuthMiddleware runs standalone.
 	if leaf := verifiedLeafCert(r); leaf != nil {
 		if certRole, exactOnly := extractCertRoleInfo(leaf); certRole != "" {
 			if exactOnly {
@@ -552,14 +577,6 @@ func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
 			}
 			return matchesAllowedRole(certRole, allowed)
 		}
-	}
-
-	// 2. Verified role bound in context (from cert or per-role token).
-	if vr, ok := r.Context().Value(rpcVerifiedRoleKey).(verifiedRole); ok && vr.name != "" {
-		if vr.exactOnly {
-			return allowed[strings.ToLower(strings.TrimSpace(vr.name))]
-		}
-		return matchesAllowedRole(vr.name, allowed)
 	}
 
 	// 3. Explicit X-Shinken-Role header (role-less mTLS cert or shared-token without mTLS).
@@ -677,6 +694,15 @@ func matchesAllowedRole(candidate string, allowed map[string]bool) bool {
 }
 
 // WriteJSON serializes v as JSON with status code.
+var okJSONBytes = []byte("{\"ok\":true}\n")
+
+// WriteOK writes a static HTTP 200 {"ok":true} JSON response with zero allocations.
+func WriteOK(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(okJSONBytes) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+}
+
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)

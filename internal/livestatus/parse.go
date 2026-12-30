@@ -247,7 +247,16 @@ func parseLeafFilter(raw string) (leafFilter, error) {
 	}
 	switch op {
 	case "=", "==", "!=", "=~", "!=~", "<", "<=", ">", ">=":
-		return leafFilter{field: field, op: op, value: val}, nil
+		lf := leafFilter{field: field, op: op, value: val}
+		if wf, errW := strconv.ParseFloat(val, 64); errW == nil {
+			lf.wantFloat = wf
+			lf.hasFloat = true
+		}
+		if wi, errI := strconv.ParseInt(val, 10, 64); errI == nil && strconv.FormatInt(wi, 10) == val {
+			lf.wantInt = wi
+			lf.hasCanonicalInt = true
+		}
+		return lf, nil
 	case "~", "!~", "~~", "!~~":
 		if len(val) > maxFilterRegexLen {
 			return leafFilter{}, badQuery("filter regex exceeds maximum length of %d characters", maxFilterRegexLen)

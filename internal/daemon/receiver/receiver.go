@@ -70,6 +70,7 @@ type Options struct {
 
 type routingSnapshot struct {
 	hostRoutes    map[string]string
+	overrides     sync.Map // host -> string ("" means evicted)
 	activeScheds  []string
 	schedEpochs   map[string]int64
 	fallbackSched string
@@ -87,7 +88,7 @@ type Daemon struct {
 	batchSem  chan struct{}
 
 	mu             sync.RWMutex
-	active         bool
+	active         atomic.Bool
 	configHash     string
 	leaderEpoch    atomic.Int64
 	schedulerEpoch atomic.Int64
@@ -122,32 +123,31 @@ func New(opts Options) (*Daemon, error) {
 
 	// Fail closed when TLS is configured but cannot be initialized.
 	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
-		Token:   opts.Token,
-		Timeout: 10 * time.Second,
-		TLS:     opts.TLS,
-		Role:    string(domain.RoleReceiver),
+		Token:        opts.Token,
+		Timeout:      10 * time.Second,
+		TLS:          opts.TLS,
+		Role:         string(domain.RoleReceiver),
+		GzipRequests: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("receiver rpc tls client: %w", err)
 	}
 
-	return &Daemon{
+	d := &Daemon{
 		opts:       opts,
 		clk:        opts.Clock,
 		logger:     logger,
 		client:     client,
 		startedAt:  opts.Clock.Now(),
-		active:     true, // default active at boot until explicitly placed on standby via PushConfig
 		batchSem:   make(chan struct{}, opts.MaxConcurrentForwards),
 		hostRoutes: make(map[string]string),
-	}, nil
+	}
+	d.active.Store(true) // default active at boot until explicitly placed on standby via PushConfig
+	return d, nil
 }
 
 func (d *Daemon) isActive() bool {
-	d.mu.RLock()
-	active := d.active
-	d.mu.RUnlock()
-	return active
+	return d.active.Load()
 }
 
 func (d *Daemon) Handler() http.Handler {
@@ -797,6 +797,15 @@ func (d *Daemon) activeSchedulerURLs() []string {
 
 func (d *Daemon) routeHost(hostName string) (string, error) {
 	if snap := d.routes.Load(); snap != nil {
+		if ov, ok := snap.overrides.Load(hostName); ok {
+			if u, _ := ov.(string); u != "" {
+				return u, nil
+			}
+			if snap.fallbackSched != "" {
+				return snap.fallbackSched, nil
+			}
+			return "", fmt.Errorf("no active scheduler available for host %q", hostName)
+		}
 		if url, ok := snap.hostRoutes[hostName]; ok && url != "" {
 			return url, nil
 		}
@@ -811,11 +820,16 @@ func (d *Daemon) evictHostRoute(hostName, staleURL string) {
 	if hostName == "" {
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if cur, ok := d.hostRoutes[hostName]; ok && (staleURL == "" || cur == staleURL) {
-		delete(d.hostRoutes, hostName)
-		d.rebuildRoutingSnapshotLocked()
+	if snap := d.routes.Load(); snap != nil {
+		var cur string
+		if ov, ok := snap.overrides.Load(hostName); ok {
+			cur, _ = ov.(string)
+		} else {
+			cur = snap.hostRoutes[hostName]
+		}
+		if cur != "" && (staleURL == "" || cur == staleURL) {
+			snap.overrides.Store(hostName, "")
+		}
 	}
 }
 
@@ -823,16 +837,16 @@ func (d *Daemon) updateHostRoute(hostName, schedURL string) {
 	if hostName == "" || schedURL == "" {
 		return
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.hostRoutes == nil {
-		d.hostRoutes = make(map[string]string)
+	if snap := d.routes.Load(); snap != nil {
+		if ov, ok := snap.overrides.Load(hostName); ok {
+			if cur, _ := ov.(string); cur == schedURL {
+				return
+			}
+		} else if snap.hostRoutes[hostName] == schedURL {
+			return
+		}
+		snap.overrides.Store(hostName, schedURL)
 	}
-	if d.hostRoutes[hostName] == schedURL {
-		return
-	}
-	d.hostRoutes[hostName] = schedURL
-	d.rebuildRoutingSnapshotLocked()
 }
 
 func (d *Daemon) rebuildRoutingSnapshotLocked() {
@@ -871,7 +885,7 @@ func (d *Daemon) rebuildRoutingSnapshotLocked() {
 
 func (d *Daemon) Info() domain.DaemonInfo {
 	d.mu.RLock()
-	active := d.active
+	active := d.active.Load()
 	configHash := d.configHash
 	d.mu.RUnlock()
 
@@ -934,7 +948,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
 	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
-	d.active = req.Active
+	d.active.Store(req.Active)
 	d.configHash = req.ConfigHash
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	if req.Peers.HostRoutes != nil {

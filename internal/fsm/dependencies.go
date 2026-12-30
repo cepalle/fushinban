@@ -15,8 +15,9 @@ func (ctx EvalContext) IsExecutionSuppressed(objType domain.ObjectType, hostName
 	if now.IsZero() {
 		now = ctx.Now
 	}
-	var visited map[string]struct{}
-	return ctx.isDependencySuppressed(objType, hostName, serviceDesc, now, false, &visited)
+	var visitedHosts map[string]struct{}
+	var visitedSvcs map[domain.ServiceKey]struct{}
+	return ctx.isDependencySuppressed(objType, hostName, serviceDesc, now, false, &visitedHosts, &visitedSvcs)
 }
 
 // IsNotificationSuppressed reports whether notifications for the target host
@@ -26,8 +27,9 @@ func (ctx EvalContext) IsNotificationSuppressed(objType domain.ObjectType, hostN
 	if now.IsZero() {
 		now = ctx.Now
 	}
-	var visited map[string]struct{}
-	return ctx.isDependencySuppressed(objType, hostName, serviceDesc, now, true, &visited)
+	var visitedHosts map[string]struct{}
+	var visitedSvcs map[domain.ServiceKey]struct{}
+	return ctx.isDependencySuppressed(objType, hostName, serviceDesc, now, true, &visitedHosts, &visitedSvcs)
 }
 
 func (ctx EvalContext) isDependencySuppressed(
@@ -35,16 +37,9 @@ func (ctx EvalContext) isDependencySuppressed(
 	hostName, serviceDesc string,
 	now time.Time,
 	forNotif bool,
-	visited *map[string]struct{},
+	visitedHosts *map[string]struct{},
+	visitedSvcs *map[domain.ServiceKey]struct{},
 ) bool {
-	key := domain.ObjectID(objType, hostName, serviceDesc)
-	if *visited != nil {
-		if _, seen := (*visited)[key]; seen {
-			return false
-		}
-		(*visited)[key] = struct{}{}
-	}
-
 	if objType == domain.ObjectHost {
 		if len(ctx.HostStates) == 0 {
 			return false
@@ -56,6 +51,12 @@ func (ctx EvalContext) isDependencySuppressed(
 		}
 		if len(deps) == 0 {
 			return false
+		}
+		if *visitedHosts != nil {
+			if _, seen := (*visitedHosts)[hostName]; seen {
+				return false
+			}
+			(*visitedHosts)[hostName] = struct{}{}
 		}
 		for i := range deps {
 			dep := &deps[i]
@@ -78,10 +79,10 @@ func (ctx EvalContext) isDependencySuppressed(
 				}
 			}
 			if dep.InheritsParent {
-				if *visited == nil {
-					*visited = map[string]struct{}{key: {}}
+				if *visitedHosts == nil {
+					*visitedHosts = map[string]struct{}{hostName: {}}
 				}
-				if ctx.isDependencySuppressed(domain.ObjectHost, dep.HostName, "", now, forNotif, visited) {
+				if ctx.isDependencySuppressed(domain.ObjectHost, dep.HostName, "", now, forNotif, visitedHosts, visitedSvcs) {
 					return true
 				}
 			}
@@ -92,13 +93,20 @@ func (ctx EvalContext) isDependencySuppressed(
 	if len(ctx.ServiceStates) == 0 {
 		return false
 	}
+	svcKey := domain.ServiceKey{HostName: hostName, Description: serviceDesc}
 	deps := ctx.ServiceDependencies
 	indexed := ctx.SvcDepsByDependent != nil
 	if indexed {
-		deps = ctx.SvcDepsByDependent[domain.ServiceKey{HostName: hostName, Description: serviceDesc}]
+		deps = ctx.SvcDepsByDependent[svcKey]
 	}
 	if len(deps) == 0 {
 		return false
+	}
+	if *visitedSvcs != nil {
+		if _, seen := (*visitedSvcs)[svcKey]; seen {
+			return false
+		}
+		(*visitedSvcs)[svcKey] = struct{}{}
 	}
 	for i := range deps {
 		dep := &deps[i]
@@ -121,10 +129,10 @@ func (ctx EvalContext) isDependencySuppressed(
 			}
 		}
 		if dep.InheritsParent {
-			if *visited == nil {
-				*visited = map[string]struct{}{key: {}}
+			if *visitedSvcs == nil {
+				*visitedSvcs = map[domain.ServiceKey]struct{}{svcKey: {}}
 			}
-			if ctx.isDependencySuppressed(domain.ObjectService, dep.HostName, dep.ServiceDescription, now, forNotif, visited) {
+			if ctx.isDependencySuppressed(domain.ObjectService, dep.HostName, dep.ServiceDescription, now, forNotif, visitedHosts, visitedSvcs) {
 				return true
 			}
 		}

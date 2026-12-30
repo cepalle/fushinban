@@ -3,10 +3,12 @@
 package api
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/netip"
@@ -116,8 +118,16 @@ type Server struct {
 	logger               *slog.Logger
 	mux                  *http.ServeMux
 	overviewSF           singleflight.Group
+	configCacheMu        sync.RWMutex
+	configCache          [2]configCacheEntry
 	adminOpMu            sync.Mutex
 	httpMetrics          httpRequestMetrics
+}
+
+type configCacheEntry struct {
+	hash  string
+	body  []byte
+	valid bool
 }
 
 type httpMetricKey struct {
@@ -472,6 +482,7 @@ func (s *Server) routes() {
 
 func (s *Server) Handler() http.Handler {
 	var h http.Handler = s.mux
+	h = gzipResponseMiddleware(h)
 	h = s.recoverMiddleware(h)
 	h = s.metricsMiddleware(h)
 	h = s.writeDeadlineMiddleware(h)
@@ -479,6 +490,169 @@ func (s *Server) Handler() http.Handler {
 	h = s.securityHeadersMiddleware(h)
 	h = s.requestIDMiddleware(h)
 	return h
+}
+
+const gzipMinBytes = 4096
+
+var apiGzipWriterPool = sync.Pool{
+	New: func() any {
+		gw, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return gw
+	},
+}
+
+func acceptsGzip(header string) bool {
+	if header == "" {
+		return false
+	}
+	for _, part := range strings.Split(header, ",") {
+		enc, params, _ := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
+			continue
+		}
+		if strings.Contains(strings.ReplaceAll(strings.ToLower(params), " ", ""), "q=0") &&
+			!strings.Contains(strings.ReplaceAll(strings.ToLower(params), " ", ""), "q=0.") {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+	decided     bool
+	useGzip     bool
+	gw          *gzip.Writer
+	buf         []byte
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.status = code
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200) {
+		g.decided = true
+		g.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (g *gzipResponseWriter) shouldCompress() bool {
+	if g.ResponseWriter.Header().Get("Content-Encoding") != "" {
+		return false
+	}
+	ct := strings.ToLower(g.ResponseWriter.Header().Get("Content-Type"))
+	return strings.HasPrefix(ct, "application/json")
+}
+
+func (g *gzipResponseWriter) startPlain() {
+	g.decided = true
+	g.useGzip = false
+	if g.wroteHeader {
+		g.ResponseWriter.WriteHeader(g.status)
+	} else {
+		g.wroteHeader = true
+		g.ResponseWriter.WriteHeader(http.StatusOK)
+	}
+}
+
+func (g *gzipResponseWriter) startGzip() {
+	g.decided = true
+	g.useGzip = true
+	h := g.ResponseWriter.Header()
+	h.Set("Content-Encoding", "gzip")
+	h.Add("Vary", "Accept-Encoding")
+	h.Del("Content-Length")
+	if !g.wroteHeader {
+		g.status = http.StatusOK
+		g.wroteHeader = true
+	}
+	g.ResponseWriter.WriteHeader(g.status)
+	gw := apiGzipWriterPool.Get().(*gzip.Writer)
+	gw.Reset(g.ResponseWriter)
+	g.gw = gw
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.decided {
+		if !g.shouldCompress() {
+			g.startPlain()
+			return g.ResponseWriter.Write(p)
+		}
+		if len(g.buf)+len(p) < gzipMinBytes {
+			g.buf = append(g.buf, p...)
+			return len(p), nil
+		}
+		g.startGzip()
+		if len(g.buf) > 0 {
+			if _, err := g.gw.Write(g.buf); err != nil {
+				return 0, err
+			}
+			g.buf = g.buf[:0]
+		}
+		return g.gw.Write(p)
+	}
+	if g.useGzip {
+		return g.gw.Write(p)
+	}
+	return g.ResponseWriter.Write(p)
+}
+
+func (g *gzipResponseWriter) Flush() {
+	if !g.decided {
+		g.startPlain()
+		if len(g.buf) > 0 {
+			_, _ = g.ResponseWriter.Write(g.buf) //nolint:errcheck // best-effort HTTP response flush
+			g.buf = g.buf[:0]
+		}
+	} else if g.useGzip && g.gw != nil {
+		_ = g.gw.Flush() //nolint:errcheck // best-effort HTTP gzip flush
+	}
+	if f, ok := g.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (g *gzipResponseWriter) finish() {
+	if !g.decided {
+		if g.wroteHeader {
+			g.ResponseWriter.WriteHeader(g.status)
+		}
+		if len(g.buf) > 0 {
+			_, _ = g.ResponseWriter.Write(g.buf) //nolint:errcheck // best-effort HTTP response write
+			g.buf = g.buf[:0]
+		}
+		return
+	}
+	if g.useGzip && g.gw != nil {
+		_ = g.gw.Close()
+		g.gw.Reset(io.Discard)
+		apiGzipWriterPool.Put(g.gw)
+		g.gw = nil
+	}
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func gzipResponseMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead || r.URL.Path == "/api/v1/stream" || !acceptsGzip(r.Header.Get("Accept-Encoding")) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		gw := &gzipResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		defer gw.finish()
+		next.ServeHTTP(gw, r)
+	})
 }
 
 func (s *Server) metricsMiddleware(next http.Handler) http.Handler {

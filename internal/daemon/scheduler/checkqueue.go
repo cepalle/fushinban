@@ -10,11 +10,17 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
+type checkKey struct {
+	objectType domain.ObjectType
+	hostName   string
+	svcDesc    string
+}
+
 // checkQueue holds the checks waiting for their due time, per realm, and those leased to
 // Pollers. It is guarded by Daemon.mu.
 type checkQueue struct {
 	heaps        map[string]*checkHeap
-	queuedKeys   map[string]*scheduledItem
+	queuedKeys   map[checkKey]*scheduledItem
 	inflight     map[string]*inflightLease
 	inflightHeap leaseHeap
 }
@@ -22,13 +28,13 @@ type checkQueue struct {
 func newCheckQueue() checkQueue {
 	return checkQueue{
 		heaps:      make(map[string]*checkHeap),
-		queuedKeys: make(map[string]*scheduledItem),
+		queuedKeys: make(map[checkKey]*scheduledItem),
 		inflight:   make(map[string]*inflightLease),
 	}
 }
 
 type scheduledItem struct {
-	key        string
+	key        checkKey
 	objectType domain.ObjectType
 	hostName   string
 	svcDesc    string
@@ -47,8 +53,8 @@ func normalizeRealmKey(realm string) string {
 	return r
 }
 
-func checkItemKey(obj domain.ObjectType, hostName, svcDesc string) string {
-	return string(obj) + ":" + hostName + "\x00" + svcDesc
+func makeCheckKey(obj domain.ObjectType, hostName, svcDesc string) checkKey {
+	return checkKey{objectType: obj, hostName: hostName, svcDesc: svcDesc}
 }
 
 type checkHeap []*scheduledItem
@@ -148,7 +154,7 @@ func (q *checkQueue) detachLocked(it *scheduledItem) {
 }
 
 func (q *checkQueue) scheduleItemLocked(obj domain.ObjectType, hostName, svcDesc, realm string, due time.Time, forced bool) {
-	key := checkItemKey(obj, hostName, svcDesc)
+	key := makeCheckKey(obj, hostName, svcDesc)
 	newRK := normalizeRealmKey(realm)
 	if existing, ok := q.queuedKeys[key]; ok {
 		changedDue := forced || due.Before(existing.dueAt)
@@ -181,7 +187,7 @@ func (q *checkQueue) scheduleItemLocked(obj domain.ObjectType, hostName, svcDesc
 }
 
 func (q *checkQueue) rescheduleCheckDueLocked(obj domain.ObjectType, hostName, svcDesc, realm string, due time.Time) {
-	key := checkItemKey(obj, hostName, svcDesc)
+	key := makeCheckKey(obj, hostName, svcDesc)
 	existing, ok := q.queuedKeys[key]
 	if !ok {
 		q.scheduleItemLocked(obj, hostName, svcDesc, realm, due, false)
@@ -197,7 +203,7 @@ func (q *checkQueue) rescheduleCheckDueLocked(obj domain.ObjectType, hostName, s
 	heap.Fix(q.heaps[newRK], existing.index)
 }
 
-func (q *checkQueue) removeScheduledItemLocked(key string) {
+func (q *checkQueue) removeScheduledItemLocked(key checkKey) {
 	if item, ok := q.queuedKeys[key]; ok {
 		delete(q.queuedKeys, key)
 		q.detachLocked(item)

@@ -341,7 +341,7 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		Timestamp:   now,
 	}
 	if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-		s.writeBadGatewayError(w, r, "schedule contact downtime failed", err)
+		s.writeCommandError(w, r, "schedule contact downtime failed", err)
 		return
 	}
 	s.audit(r.Context(), actor, string(domain.CmdScheduleContactDowntime), req.ContactName, mustJSON(req))
@@ -362,7 +362,7 @@ func (s *Server) handleCancelContactDowntime(w http.ResponseWriter, r *http.Requ
 		Timestamp: time.Now().UTC(),
 	}
 	if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-		s.writeBadGatewayError(w, r, "cancel contact downtime failed", err)
+		s.writeCommandError(w, r, "cancel contact downtime failed", err)
 		return
 	}
 	s.audit(r.Context(), actor, string(domain.CmdCancelContactDowntime), id, nil)
@@ -402,12 +402,12 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 			PerfdataRaw: cmd.PerfdataRaw,
 			Author:      actor,
 		}); err != nil {
-			s.writeBadGatewayError(w, r, "raw passive check submission failed", err)
+			s.writeCommandError(w, r, "raw passive check submission failed", err)
 			return
 		}
 	case cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdCancelContactDowntime || cmd.HostName == "":
 		if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-			s.writeBadGatewayError(w, r, "raw global command failed", err)
+			s.writeCommandError(w, r, "raw global command failed", err)
 			return
 		}
 	default:
@@ -416,7 +416,7 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if err := s.commands.SendCommand(r.Context(), cmd); err != nil {
-			s.writeBadGatewayError(w, r, "raw command dispatch failed", err)
+			s.writeCommandError(w, r, "raw command dispatch failed", err)
 			return
 		}
 	}

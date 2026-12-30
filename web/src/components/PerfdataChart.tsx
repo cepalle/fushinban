@@ -37,11 +37,6 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
-  const formattedTimes = useMemo(
-    () => points.map((p) => new Date(p.time).toLocaleString()),
-    [points],
-  );
-
   const stats = useMemo(() => {
     if (points.length === 0) return null;
     const vals = points.map((p) => p.value).filter((v) => Number.isFinite(v));
@@ -107,7 +102,50 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
     };
   }, [points, plotW]);
 
-  if (!stats || points.length === 0) {
+  const plotMetrics = useMemo(() => {
+    if (!stats || points.length === 0) return null;
+    const spanY = stats.maxVal - stats.minVal || 1;
+    const xFor = (i: number) => stats.xCoords[i] ?? pad.left + plotW / 2;
+    const yFor = (v: number) => pad.top + plotH - ((v - stats.minVal) / spanY) * plotH;
+
+    const linePath = points
+      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xFor(i).toFixed(1)},${yFor(p.value).toFixed(1)}`)
+      .join(' ');
+    const areaPath = `${linePath} L${xFor(points.length - 1).toFixed(1)},${(pad.top + plotH).toFixed(1)} L${xFor(0).toFixed(1)},${(pad.top + plotH).toFixed(1)} Z`;
+
+    // Hourly rollup min/max envelope polygon when rollup min/max bounds exist.
+    let bandPath = '';
+    if (stats.hasBand && points.length > 1) {
+      const upper = points
+        .map((p, i) => `${i === 0 ? 'M' : 'L'}${xFor(i).toFixed(1)},${yFor(p.max ?? p.value).toFixed(1)}`)
+        .join(' ');
+      const lower = [...points]
+        .reverse()
+        .map((p, revIdx) => {
+          const i = points.length - 1 - revIdx;
+          return `L${xFor(i).toFixed(1)},${yFor(p.min ?? p.value).toFixed(1)}`;
+        })
+        .join(' ');
+      bandPath = `${upper} ${lower} Z`;
+    }
+    return { spanY, linePath, areaPath, bandPath };
+  }, [stats, points, pad.left, pad.top, plotW, plotH]);
+
+  const firstTimeLabel = useMemo(
+    () => (points[0] ? new Date(points[0].time).toLocaleString() : ''),
+    [points],
+  );
+  const lastTimeLabel = useMemo(() => {
+    const last = points[points.length - 1];
+    return last ? new Date(last.time).toLocaleString() : '';
+  }, [points]);
+  const hoverTimeLabel = useMemo(() => {
+    if (hoverIdx === null) return '';
+    const p = points[hoverIdx];
+    return p ? new Date(p.time).toLocaleString() : '';
+  }, [points, hoverIdx]);
+
+  if (!stats || !plotMetrics || points.length === 0) {
     return (
       <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-slate-300 dark:border-slate-800 text-sm text-slate-500">
         Waiting for perfdata samples for <span className="ml-1 font-mono">{metric || 'metric'}</span>…
@@ -117,7 +155,7 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
 
   const firstPoint = points[0];
   const lastPoint = points[points.length - 1];
-  const spanY = stats.maxVal - stats.minVal || 1;
+  const { spanY, linePath, areaPath, bandPath } = plotMetrics;
   const xFor = (i: number) => stats.xCoords[i] ?? pad.left + plotW / 2;
   const yFor = (v: number) => pad.top + plotH - ((v - stats.minVal) / spanY) * plotH;
 
@@ -136,29 +174,8 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
         nearest = i;
       }
     }
-    setHoverIdx(nearest);
+    setHoverIdx((prev) => (prev === nearest ? prev : nearest));
   };
-
-  const linePath = points
-    .map((p, i) => `${i === 0 ? 'M' : 'L'}${xFor(i).toFixed(1)},${yFor(p.value).toFixed(1)}`)
-    .join(' ');
-  const areaPath = `${linePath} L${xFor(points.length - 1).toFixed(1)},${(pad.top + plotH).toFixed(1)} L${xFor(0).toFixed(1)},${(pad.top + plotH).toFixed(1)} Z`;
-
-  // Hourly rollup min/max envelope polygon when rollup min/max bounds exist.
-  let bandPath = '';
-  if (stats.hasBand && points.length > 1) {
-    const upper = points
-      .map((p, i) => `${i === 0 ? 'M' : 'L'}${xFor(i).toFixed(1)},${yFor(p.max ?? p.value).toFixed(1)}`)
-      .join(' ');
-    const lower = [...points]
-      .reverse()
-      .map((p, revIdx) => {
-        const i = points.length - 1 - revIdx;
-        return `L${xFor(i).toFixed(1)},${yFor(p.min ?? p.value).toFixed(1)}`;
-      })
-      .join(' ');
-    bandPath = `${upper} ${lower} Z`;
-  }
 
   const hoverPoint = hoverIdx !== null ? points[hoverIdx] ?? null : null;
 
@@ -316,7 +333,7 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
 
           {firstPoint && (
             <text x={pad.left} y={height - 8} className="fill-slate-400 text-[10px] font-mono">
-              {formattedTimes[0] ?? ''}
+              {firstTimeLabel}
             </text>
           )}
           {lastPoint && (
@@ -326,14 +343,14 @@ export const PerfdataChart: React.FC<Props> = ({ points, metric, height = 220 })
               textAnchor="end"
               className="fill-slate-400 text-[10px] font-mono"
             >
-              {formattedTimes[points.length - 1] ?? ''}
+              {lastTimeLabel}
             </text>
           )}
         </svg>
 
         {hoverPoint && hoverIdx !== null && (
           <div className="pointer-events-none absolute top-3 right-4 rounded-lg border border-slate-700 bg-slate-900/95 px-2.5 py-1.5 text-[11px] font-mono text-slate-200 shadow-lg">
-            <div>{formattedTimes[hoverIdx] ?? ''}</div>
+            <div>{hoverTimeLabel}</div>
             <div className="text-sky-400 font-bold tabular-nums">
               {hoverPoint.value.toFixed(2)}
               {stats.uom}

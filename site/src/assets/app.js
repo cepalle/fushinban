@@ -135,7 +135,7 @@ const TEXT = {
     tab_cluster: 'Cluster de 12 conteneurs',
     tab_releases: 'Binaires',
     tab_cli: 'Depuis les sources',
-    packs_title: 'Six packs de surveillance inclus',
+    packs_title: 'Douze packs de surveillance inclus',
     packs_sub:
       'Installez-en un depuis la Console web ou avec `shinken packs install`, et ajoutez les vôtres avec `--packs-dir`.',
     packs_name: 'Pack',
@@ -146,6 +146,12 @@ const TEXT = {
     pack_redis: 'Latence, mémoire et clients',
     pack_kubernetes: 'Santé du serveur d’API et expiration du certificat',
     pack_snmp_network: 'Durée de marche, interfaces et processeur des équipements réseau, par SNMP',
+    pack_cloud_aws: 'AWS STS, EC2, RDS, CloudWatch et S3 via SigV4',
+    pack_cloud_gcp: 'Statut GCP, Monitoring, GCE, Cloud SQL et GCS',
+    pack_cloud_ovh: 'Statut OVHcloud, Public Cloud, DBaaS, Kube, serveurs dédiés, VPS et domaines',
+    pack_cloud_azure: 'Azure Resource Health, VM, Monitor et AKS via Entra ID',
+    pack_cloud_scaleway: 'Statut Scaleway, Instances, RDB et Kapsule',
+    pack_cloud_cloudflare: 'Statut Cloudflare, validité du jeton, zones et pools Load Balancer',
     skills_cta_title: 'Des skills pour votre assistant IA',
     skills_cta_sub:
       'Cinq jeux d’instructions pour configurer, étendre, migrer, exploiter et sécuriser Shinken-Go, avec les scripts de migration.',

@@ -647,7 +647,12 @@ func FormatResponse(res Result, format string, fixed16 bool) []byte {
 				writeRow(hdr)
 			}
 			for _, row := range res.Rows {
-				rec := make([]string, len(row))
+				var rec []string
+				if cap(rec) < len(row) {
+					rec = make([]string, len(row))
+				} else {
+					rec = rec[:len(row)]
+				}
 				for i, cell := range row {
 					rec[i] = formatCSVCellWithCustomSeps(cell, datasetSep, fieldSep, listSep)
 				}
@@ -661,8 +666,13 @@ func FormatResponse(res Result, format string, fixed16 bool) []byte {
 					return FormatError(http.StatusInternalServerError, err.Error(), fixed16)
 				}
 			}
+			var rec []string
 			for _, row := range res.Rows {
-				rec := make([]string, len(row))
+				if cap(rec) < len(row) {
+					rec = make([]string, len(row))
+				} else {
+					rec = rec[:len(row)]
+				}
 				for i, cell := range row {
 					rec[i] = formatCSVCell(cell)
 				}

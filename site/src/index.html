@@ -306,7 +306,7 @@ go run ./cmd/shinken all-in-one --config-dir ./configs/demo --api-addr :8090 --l
       <section class="section" id="packs">
         <div class="container">
           <div class="section-header">
-            <h2 data-i18n="packs_title">Six monitoring packs included</h2>
+            <h2 data-i18n="packs_title">Twelve monitoring packs included</h2>
             <p data-i18n="packs_sub">Install one from the Web Console or with <code>shinken packs install</code>, and add your own with <code>--packs-dir</code>.</p>
           </div>
           <div class="docs-table-wrap">
@@ -319,6 +319,12 @@ go run ./cmd/shinken all-in-one --config-dir ./configs/demo --api-addr :8090 --l
                 <tr><td><code>redis</code></td><td data-i18n="pack_redis">Latency, memory and clients</td></tr>
                 <tr><td><code>kubernetes</code></td><td data-i18n="pack_kubernetes">API server health and certificate expiry</td></tr>
                 <tr><td><code>snmp-network</code></td><td data-i18n="pack_snmp_network">Uptime, interfaces and CPU of network devices, over SNMP</td></tr>
+                <tr><td><code>cloud-aws</code></td><td data-i18n="pack_cloud_aws">AWS STS, EC2, RDS, CloudWatch and S3 via SigV4</td></tr>
+                <tr><td><code>cloud-gcp</code></td><td data-i18n="pack_cloud_gcp">GCP status feed, Monitoring, GCE, Cloud SQL and GCS</td></tr>
+                <tr><td><code>cloud-ovh</code></td><td data-i18n="pack_cloud_ovh">OVHcloud status, Public Cloud, DBaaS, Kube, dedicated servers, VPS and domains</td></tr>
+                <tr><td><code>cloud-azure</code></td><td data-i18n="pack_cloud_azure">Azure Resource Health, VMs, Monitor and AKS via Entra ID</td></tr>
+                <tr><td><code>cloud-scaleway</code></td><td data-i18n="pack_cloud_scaleway">Scaleway status, Instances, RDB and Kapsule</td></tr>
+                <tr><td><code>cloud-cloudflare</code></td><td data-i18n="pack_cloud_cloudflare">Cloudflare status, token health, zones and Load Balancer pools</td></tr>
               </tbody>
             </table>
           </div>

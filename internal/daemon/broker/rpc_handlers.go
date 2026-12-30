@@ -211,6 +211,24 @@ func (d *Daemon) handleOutputDictionaries(w http.ResponseWriter, r *http.Request
 		rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.OutputDictionariesResponse{Dictionaries: []outputcodec.Dictionary{*dict}})
 		return
 	}
+	inm := strings.TrimSpace(r.Header.Get("If-None-Match"))
+	if inm != "" {
+		if ms, ok := d.store.(store.OutputDictionaryMetaStore); ok {
+			meta, err := ms.ListOutputDictionaryMeta(r.Context())
+			if err != nil {
+				d.errors.Add(1)
+				rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+				return
+			}
+			meta = filterOutputDicts(meta, realm, activeOnly)
+			etag := computeOutputDictsETag(meta)
+			if matchIfNoneMatch(inm, etag) {
+				w.Header().Set("ETag", etag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+		}
+	}
 	if ds, ok := d.store.(store.OutputDictionaryStore); ok {
 		loaded, err := ds.ListOutputDictionaries(r.Context())
 		if err != nil {
@@ -218,34 +236,49 @@ func (d *Daemon) handleOutputDictionaries(w http.ResponseWriter, r *http.Request
 			rpc.WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
-		if realm != "" {
-			prefix := "r:" + realm + ":"
-			filtered := make([]outputcodec.Dictionary, 0, len(loaded))
-			for _, dict := range loaded {
-				if strings.HasPrefix(dict.FamilyKey, prefix) {
-					filtered = append(filtered, dict)
-				}
-			}
-			loaded = filtered
-		}
-		if activeOnly && len(loaded) > 0 {
-			// loaded is ordered CreatedAt ASC, ID ASC: keep newest dictionary per family_key.
-			latest := make(map[string]int, len(loaded))
-			for i, dict := range loaded {
-				latest[dict.FamilyKey] = i
-			}
-			active := make([]outputcodec.Dictionary, 0, len(latest))
-			for i, dict := range loaded {
-				if latest[dict.FamilyKey] == i {
-					active = append(active, dict)
-				}
-			}
-			loaded = active
-		}
+		loaded = filterOutputDicts(loaded, realm, activeOnly)
 		if len(loaded) > 0 {
 			dicts = loaded
 		}
 	}
+	etag := computeOutputDictsETag(dicts)
+	w.Header().Set("ETag", etag)
+	if matchIfNoneMatch(inm, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.OutputDictionariesResponse{Dictionaries: dicts})
+}
+
+func filterOutputDicts(loaded []outputcodec.Dictionary, realm string, activeOnly bool) []outputcodec.Dictionary {
+	if realm != "" {
+		prefix := "r:" + realm + ":"
+		filtered := make([]outputcodec.Dictionary, 0, len(loaded))
+		for _, dict := range loaded {
+			if strings.HasPrefix(dict.FamilyKey, prefix) {
+				filtered = append(filtered, dict)
+			}
+		}
+		loaded = filtered
+	}
+	if activeOnly && len(loaded) > 0 {
+		// loaded is ordered CreatedAt ASC, ID ASC: keep newest dictionary per family_key.
+		latest := make(map[string]int, len(loaded))
+		for i, dict := range loaded {
+			latest[dict.FamilyKey] = i
+		}
+		active := make([]outputcodec.Dictionary, 0, len(latest))
+		for i, dict := range loaded {
+			if latest[dict.FamilyKey] == i {
+				active = append(active, dict)
+			}
+		}
+		loaded = active
+	}
+	return loaded
+}
+
+func computeOutputDictsETag(dicts []outputcodec.Dictionary) string {
 	h := sha256.New()
 	var idBuf [4]byte
 	for _, dict := range dicts {
@@ -259,16 +292,18 @@ func (d *Daemon) handleOutputDictionaries(w http.ResponseWriter, r *http.Request
 		h.Write([]byte(dict.Kind))
 		h.Write([]byte{0})
 	}
-	etag := `"` + hex.EncodeToString(h.Sum(nil)[:16]) + `"`
-	w.Header().Set("ETag", etag)
-	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm != "" {
-		for _, candidate := range strings.Split(inm, ",") {
-			c := strings.TrimSpace(candidate)
-			if c == etag || c == "*" || strings.TrimPrefix(c, "W/") == etag {
-				w.WriteHeader(http.StatusNotModified)
-				return
-			}
+	return `"` + hex.EncodeToString(h.Sum(nil)[:16]) + `"`
+}
+
+func matchIfNoneMatch(inm, etag string) bool {
+	if inm == "" {
+		return false
+	}
+	for _, candidate := range strings.Split(inm, ",") {
+		c := strings.TrimSpace(candidate)
+		if c == etag || c == "*" || strings.TrimPrefix(c, "W/") == etag {
+			return true
 		}
 	}
-	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.OutputDictionariesResponse{Dictionaries: dicts})
+	return false
 }

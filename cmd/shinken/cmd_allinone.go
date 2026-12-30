@@ -25,7 +25,8 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	dbCfg := addDBFlags(fs, true)
 	apiCfg := addAPIFlags(fs)
 	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
-	modulesRaw := fs.String("modules", envStr("SHINKEN_BROKER_MODULES", ""), "comma-separated BrokerModule names to enable")
+	modCfg := addBrokerModuleFlags(fs)
+	readOnlyCfg := fs.Bool("read-only-config", envBool("SHINKEN_READ_ONLY_CONFIG", false), "reject runtime config writes (GitOps / read-only ConfigMap mode)")
 	lsCfg := addLivestatusFlags(fs)
 	nscaCfg := addNSCAFlags(fs)
 	notifierCfg := addNotifierFlags(fs)
@@ -53,6 +54,11 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return err
 	}
 	slog.SetDefault(logger)
+
+	enabledModules, moduleConfigs, err := modCfg.parse()
+	if err != nil {
+		return err
+	}
 
 	authOpts, err := rpcSec.buildAuthOptions()
 	if err != nil {
@@ -103,7 +109,9 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		NSCATLSConfig:              nscaTLS,
 		CommandFile:                *cmdFile,
 		ArbiterURLs:                splitCSV(*arbURLsRaw),
-		EnabledModules:             splitCSV(*modulesRaw),
+		EnabledModules:             enabledModules,
+		ModuleConfigs:              moduleConfigs,
+		ReadOnlyConfig:             *readOnlyCfg,
 		RetentionPolicy:            retCfg.Policy(),
 		RetentionInterval:          retCfg.Interval,
 		Version:                    version,

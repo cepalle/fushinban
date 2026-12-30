@@ -225,8 +225,11 @@ func buildHostGroupRecords(hosts []domain.HostStatus, svcs []domain.ServiceStatu
 		}
 	}
 
-	byHost := make(map[string][]string, len(hosts))
 	groups := make(map[string]*hgAgg)
+	var byHost map[string][]string
+	if len(svcs) > 0 {
+		byHost = make(map[string][]string, len(hosts))
+	}
 	for _, h := range hosts {
 		for _, g := range h.HostGroups {
 			if g == "" {
@@ -241,7 +244,9 @@ func buildHostGroupRecords(hosts []domain.HostStatus, svcs []domain.ServiceStatu
 				continue
 			}
 			agg.members[h.Name] = true
-			byHost[h.Name] = append(byHost[h.Name], g)
+			if byHost != nil {
+				byHost[h.Name] = append(byHost[h.Name], g)
+			}
 			switch h.State {
 			case domain.HostUp:
 				agg.up++

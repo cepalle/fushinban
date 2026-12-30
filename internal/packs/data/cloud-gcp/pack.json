@@ -1,0 +1,7 @@
+{
+  "name": "cloud-gcp",
+  "version": "1.0.0",
+  "description": "Google Cloud Platform (GCP) monitoring pack with zero-credential status feed and RS256 service-account probes for Monitoring, GCE, Cloud SQL, and GCS.",
+  "category": "cloud",
+  "tags": ["gcp", "google", "cloud", "gce", "cloudsql", "gcs", "monitoring"]
+}

@@ -436,6 +436,11 @@ type OutputDictionaryStore interface {
 	DeleteOutputDictionary(ctx context.Context, dictID int32) error
 }
 
+// OutputDictionaryMetaStore optionally lists dictionary metadata without loading DictBytes.
+type OutputDictionaryMetaStore interface {
+	ListOutputDictionaryMeta(ctx context.Context) ([]outputcodec.Dictionary, error)
+}
+
 // OutputCodecProvider exposes the store's shared output codec when available.
 type OutputCodecProvider interface {
 	OutputCodec() *outputcodec.Codec

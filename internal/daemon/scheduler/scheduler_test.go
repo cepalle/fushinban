@@ -3,6 +3,7 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -2276,5 +2277,55 @@ func TestScheduler_DisableOutputMutualizationSubmitResults(t *testing.T) {
 	}
 	if !sawInline {
 		t.Fatalf("expected inline host LongOutput in brok stream (got %d broks)", len(batch.Broks))
+	}
+}
+
+func TestScheduler_CommandUnknownDowntimeReturns404(t *testing.T) {
+	s, err := New(Options{
+		Name:   "sched-404",
+		Token:  "tok-404",
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash:     "cfg-404",
+		Active:         true,
+		LeaderEpoch:    1,
+		SchedulerEpoch: 1,
+		Slice: &domain.RealmConfigSlice{
+			Realm: "All",
+			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+
+	body, err := json.Marshal(rpc.CommandRequest{
+		ExternalCommand: domain.ExternalCommand{Kind: domain.CmdCancelDowntime, TargetID: "missing-dt"},
+		LeaderEpoch:     1,
+		SchedulerEpoch:  1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, srv.URL+"/rpc/command", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Shinken-Token", "tok-404")
+	req.Header.Set("X-Shinken-Role", string(domain.RoleBroker))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 404 for unknown downtime, got %d: %s", resp.StatusCode, string(raw))
 	}
 }

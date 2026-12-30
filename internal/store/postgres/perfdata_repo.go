@@ -63,29 +63,52 @@ func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoin
 	return tx.Commit(ctx)
 }
 
+type perfdataCopySource struct {
+	points []domain.PerfdataPoint
+	now    time.Time
+	idx    int
+	buf    [10]any
+}
+
+func (c *perfdataCopySource) Next() bool {
+	c.idx++
+	return c.idx < len(c.points)
+}
+
+func (c *perfdataCopySource) Values() ([]any, error) {
+	p := c.points[c.idx]
+	ts := p.Time
+	if ts.IsZero() {
+		ts = c.now
+	}
+	c.buf[0] = ts
+	c.buf[1] = textenc.SanitizeUTF8(p.HostName)
+	c.buf[2] = textenc.SanitizeUTF8(p.ServiceDesc)
+	c.buf[3] = textenc.SanitizeUTF8(p.Metric)
+	c.buf[4] = p.Value
+	c.buf[5] = textenc.SanitizeUTF8(p.UOM)
+	c.buf[6] = p.Warn
+	c.buf[7] = p.Crit
+	c.buf[8] = p.Min
+	c.buf[9] = p.Max
+	return c.buf[:], nil
+}
+
+func (c *perfdataCopySource) Err() error { return nil }
+
 func insertPerfdataTx(ctx context.Context, tx pgx.Tx, points []domain.PerfdataPoint) error {
 	if len(points) == 0 {
 		return nil
 	}
-	if err := validatePerfdataPoints(points); err != nil {
-		return err
-	}
 	pg := textenc.SanitizeUTF8
 	now := time.Now().UTC()
 	if len(points) >= 8 {
-		rows := make([][]any, len(points))
-		for i, p := range points {
-			ts := p.Time
-			if ts.IsZero() {
-				ts = now
-			}
-			rows[i] = []any{ts, pg(p.HostName), pg(p.ServiceDesc), pg(p.Metric), p.Value, pg(p.UOM), p.Warn, p.Crit, p.Min, p.Max}
-		}
+		src := &perfdataCopySource{points: points, now: now, idx: -1}
 		if _, err := tx.CopyFrom(
 			ctx,
 			pgx.Identifier{"perfdata_points"},
 			[]string{"time", "host_name", "service_desc", "metric", "value", "uom", "warn", "crit", "min_val", "max_val"},
-			pgx.CopyFromRows(rows),
+			src,
 		); err != nil {
 			return err
 		}
@@ -171,6 +194,7 @@ func upsertMetricCatalogTx(ctx context.Context, tx pgx.Tx, points []domain.Perfd
 		SELECT * FROM UNNEST($1::text[], $2::text[], $3::text[], $4::timestamptz[])
 		ON CONFLICT (host_name, service_desc, metric) DO UPDATE
 			SET last_seen = GREATEST(perfdata_metric_catalog.last_seen, EXCLUDED.last_seen)
+			WHERE perfdata_metric_catalog.last_seen < EXCLUDED.last_seen - INTERVAL '15 minutes'
 	`, hosts, svcs, metrics, seen)
 	return err
 }
@@ -281,39 +305,55 @@ func (s *Store) QueryPerfdata(ctx context.Context, q store.PerfdataQuery) ([]dom
 // the current open hour from perfdata_points so >24h charts never suffer a 60m tail gap.
 // Returns nil if perfdata_hourly has no rows in range so callers can fall back to raw points.
 func (s *Store) queryPerfdataHourly(ctx context.Context, hostName, serviceDesc, metric string, from, to time.Time, maxPts int) ([]domain.PerfdataPoint, error) {
-	rows, err := s.pool.Query(ctx, `
-		WITH hourly AS (
-			SELECT bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit, 0 AS is_live
+	currentHour := time.Now().UTC().Truncate(time.Hour)
+	includeLive := !to.Before(currentHour)
+	var rows pgx.Rows
+	var err error
+	if includeLive {
+		rows, err = s.pool.Query(ctx, `
+			WITH hourly AS (
+				SELECT bucket, host_name, service_desc, metric, avg_val, min_val, max_val, samples, uom, warn, crit, 0 AS is_live
+				FROM perfdata_hourly
+				WHERE host_name = $1 AND service_desc = $2 AND metric = $3
+				  AND bucket >= date_trunc('hour', $4::timestamptz, 'UTC')
+				  AND bucket < date_trunc('hour', NOW(), 'UTC')
+				  AND bucket <= $5
+				UNION ALL
+				SELECT
+					date_trunc('hour', time, 'UTC') AS bucket,
+					host_name,
+					service_desc,
+					metric,
+					AVG(value) AS avg_val,
+					MIN(value) AS min_val,
+					MAX(value) AS max_val,
+					COUNT(*)::INT AS samples,
+					MAX(uom) AS uom,
+					MAX(warn) AS warn,
+					MAX(crit) AS crit,
+					1 AS is_live
+				FROM perfdata_points
+				WHERE host_name = $1 AND service_desc = $2 AND metric = $3
+				  AND time >= GREATEST(date_trunc('hour', $4::timestamptz, 'UTC'), date_trunc('hour', NOW(), 'UTC'))
+				  AND time <= $5
+				GROUP BY date_trunc('hour', time, 'UTC'), host_name, service_desc, metric
+			)
+			SELECT bucket, host_name, service_desc, metric, avg_val, uom, warn, crit, min_val, max_val, is_live
+			FROM hourly
+			ORDER BY bucket ASC
+			LIMIT $6
+		`, hostName, serviceDesc, metric, from, to, maxPts+1)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT bucket, host_name, service_desc, metric, avg_val, uom, warn, crit, min_val, max_val, 0 AS is_live
 			FROM perfdata_hourly
 			WHERE host_name = $1 AND service_desc = $2 AND metric = $3
 			  AND bucket >= date_trunc('hour', $4::timestamptz, 'UTC')
-			  AND bucket < date_trunc('hour', NOW(), 'UTC')
 			  AND bucket <= $5
-			UNION ALL
-			SELECT
-				date_trunc('hour', time, 'UTC') AS bucket,
-				host_name,
-				service_desc,
-				metric,
-				AVG(value) AS avg_val,
-				MIN(value) AS min_val,
-				MAX(value) AS max_val,
-				COUNT(*)::INT AS samples,
-				MAX(uom) AS uom,
-				MAX(warn) AS warn,
-				MAX(crit) AS crit,
-				1 AS is_live
-			FROM perfdata_points
-			WHERE host_name = $1 AND service_desc = $2 AND metric = $3
-			  AND time >= GREATEST(date_trunc('hour', $4::timestamptz, 'UTC'), date_trunc('hour', NOW(), 'UTC'))
-			  AND time <= $5
-			GROUP BY date_trunc('hour', time, 'UTC'), host_name, service_desc, metric
-		)
-		SELECT bucket, host_name, service_desc, metric, avg_val, uom, warn, crit, min_val, max_val, is_live
-		FROM hourly
-		ORDER BY bucket ASC
-		LIMIT $6
-	`, hostName, serviceDesc, metric, from, to, maxPts+1)
+			ORDER BY bucket ASC
+			LIMIT $6
+		`, hostName, serviceDesc, metric, from, to, maxPts+1)
+	}
 	if err != nil {
 		return nil, err
 	}

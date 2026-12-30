@@ -41,6 +41,18 @@ func registerBuiltins(r *HybridRunner) {
 	r.RegisterWithEnv("check_dummy", checkDummy)
 	r.RegisterWithEnv("check_self", checkSelf)
 	r.RegisterWithEnv("check_sim", checkSim)
+	r.RegisterWithEnv("check_json", checkJSON)
+	r.RegisterWithEnv("check_smtp", checkSMTP)
+	r.RegisterWithEnv("check_ssh", checkSSH)
+	r.RegisterWithEnv("check_redis", checkRedis)
+	r.RegisterWithEnv("check_postgres", checkPostgres)
+	r.RegisterWithEnv("check_statuspage", checkStatuspage)
+	r.RegisterWithEnv("check_aws", checkAWS)
+	r.RegisterWithEnv("check_gcp", checkGCP)
+	r.RegisterWithEnv("check_ovh", checkOVH)
+	r.RegisterWithEnv("check_azure", checkAzure)
+	r.RegisterWithEnv("check_scaleway", checkScaleway)
+	r.RegisterWithEnv("check_cloudflare", checkCloudflare)
 }
 
 func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) {

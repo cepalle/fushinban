@@ -246,6 +246,9 @@ func (p *condParser) parseComparison() (Condition, error) {
 	}
 
 	node.strVal = rhsTok.text
+	if field == fieldState && (op == opEq || op == opNeq) {
+		node.strVal = strings.ToUpper(strings.TrimSpace(rhsTok.text))
+	}
 	if op == opRegex || op == opNotRegex {
 		if len(node.strVal) > maxTriggerRegexLen {
 			return nil, fmt.Errorf("regex pattern exceeds maximum length of %d bytes at position %d", maxTriggerRegexLen, rhsTok.pos)

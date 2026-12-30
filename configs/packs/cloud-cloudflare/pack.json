@@ -1,0 +1,7 @@
+{
+  "name": "cloud-cloudflare",
+  "version": "1.0.0",
+  "description": "Cloudflare monitoring pack with zero-credential status page and Bearer API token probes for token verification, zones, and Load Balancer pools.",
+  "category": "cloud",
+  "tags": ["cloudflare", "cloud", "cdn", "dns", "waf", "loadbalancer"]
+}

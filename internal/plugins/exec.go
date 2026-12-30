@@ -137,6 +137,7 @@ type externalExecConfig struct {
 	AllowedDir              string
 	AllowPowerShellBypass   bool
 	ExtraEnv                []string
+	CachedEnv               []string
 }
 
 type externalExecResult struct {
@@ -178,7 +179,11 @@ func executeExternal(ctx context.Context, cfg externalExecConfig, cmdName string
 	}
 
 	cmd := buildExternalCommand(ctx, execPath, args, cfg.AllowPowerShellBypass)
-	cmd.Env = sanitizedEnv(cfg.ExtraEnv...)
+	if len(cfg.CachedEnv) > 0 {
+		cmd.Env = cfg.CachedEnv
+	} else {
+		cmd.Env = sanitizedEnv(cfg.ExtraEnv...)
+	}
 	cmd.WaitDelay = externalWaitDelay
 
 	stdout := &limitedBuffer{max: maxExternalPluginOutputBytes}

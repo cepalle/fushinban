@@ -1,0 +1,7 @@
+{
+  "name": "cloud-ovh",
+  "version": "1.0.0",
+  "description": "OVHcloud monitoring pack with zero-credential status page and signed API v1 probes for Public Cloud, DBaaS, Managed Kubernetes, Dedicated Servers, VPS, and Domains.",
+  "category": "cloud",
+  "tags": ["ovh", "ovhcloud", "cloud", "vps", "dedicated", "dbaas", "kube", "domain"]
+}

@@ -140,7 +140,7 @@ func (d *Daemon) handleLeaseChecks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	checks := d.LeaseChecksForRealm(req.PollerName, req.Realm, req.Max)
-	rpc.WriteJSON(w, http.StatusOK, rpc.LeaseChecksResponse{
+	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.LeaseChecksResponse{
 		Checks:         checks,
 		LeaderEpoch:    d.leaderEpoch.Load(),
 		SchedulerEpoch: d.schedulerEpoch.Load(),
@@ -160,7 +160,7 @@ func (d *Daemon) handleSubmitResults(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.SubmitResults(req.Results)
-	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	rpc.WriteOK(w)
 }
 
 func (d *Daemon) handleLeaseActions(w http.ResponseWriter, r *http.Request) {
@@ -219,7 +219,12 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = v
 	}
-	resp := d.FetchBroks(after, limit)
+	var resp rpc.BrokBatchResponse
+	if after == 0 && r.URL.Query().Get("cold_start") == "1" {
+		resp = d.FetchBroksColdStart(limit)
+	} else {
+		resp = d.FetchBroks(after, limit)
+	}
 	if !strings.Contains(r.Header.Get(rpc.CapabilitiesHeader), rpc.CapabilityOutputSidecar) {
 		resp = d.materializeBrokBatchForLegacyBroker(resp)
 	}
@@ -245,6 +250,8 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusServiceUnavailable
 		case errors.Is(err, ErrHostNotOwned):
 			status = http.StatusMisdirectedRequest
+		case errors.Is(err, ErrNotFound):
+			status = http.StatusNotFound
 		}
 		rpc.WriteJSON(w, status, map[string]string{"error": err.Error()})
 		return
@@ -290,6 +297,8 @@ func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
 			status = http.StatusServiceUnavailable
 		case errors.Is(err, ErrHostNotOwned):
 			status = http.StatusMisdirectedRequest
+		case errors.Is(err, ErrNotFound):
+			status = http.StatusNotFound
 		}
 		rpc.WriteJSON(w, status, map[string]string{"error": err.Error()})
 		return

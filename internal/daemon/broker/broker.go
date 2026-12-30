@@ -130,6 +130,7 @@ type Daemon struct {
 	lastSeq           map[string]uint64
 	schedulerEpoch    map[string]int64
 	cursorLoaded      map[string]bool
+	coldStart         map[string]bool
 	heldLeases        map[string]string
 	brokFailures      map[string]brokFailureState
 	schedLocks        map[string]*sync.Mutex
@@ -144,6 +145,7 @@ type Daemon struct {
 
 	subMu           sync.RWMutex
 	subscribers     map[chan StreamEvent]struct{}
+	subCount        atomic.Int32
 	subsClosed      bool
 	localSSEDropped atomic.Int64
 
@@ -228,6 +230,7 @@ func New(opts Options) (*Daemon, error) {
 		lastSeq:          make(map[string]uint64),
 		schedulerEpoch:   make(map[string]int64),
 		cursorLoaded:     make(map[string]bool),
+		coldStart:        make(map[string]bool),
 		heldLeases:       make(map[string]string),
 		brokFailures:     make(map[string]brokFailureState),
 		schedLocks:       make(map[string]*sync.Mutex),

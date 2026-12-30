@@ -1,0 +1,7 @@
+{
+  "name": "cloud-azure",
+  "version": "1.0.0",
+  "description": "Microsoft Azure monitoring pack using Entra ID OAuth2 client-credentials probes for Resource Health, Virtual Machines, Azure Monitor, and AKS.",
+  "category": "cloud",
+  "tags": ["azure", "microsoft", "cloud", "vm", "aks", "monitor", "oauth2"]
+}

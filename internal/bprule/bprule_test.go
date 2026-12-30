@@ -342,3 +342,38 @@ func TestEvaluate_ExplanationByteBudgetAndTopologicalHeapOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluate_NestedExplanationPreservesOuterPrefix(t *testing.T) {
+	lookup := sortedFakeLookup{fakeLookup: fakeLookup{
+		hosts: map[string]domain.HostState{
+			"h1":   domain.HostUp,
+			"web1": domain.HostUp,
+			"web2": domain.HostUp,
+			"web3": domain.HostDown,
+			"db1":  domain.HostUp,
+			"db2":  domain.HostUp,
+		},
+	}}
+	cases := []struct {
+		expr       string
+		wantState  domain.ServiceState
+		wantPrefix string
+	}{
+		{"(2 of: web1, web2, web3) & db*", domain.ServiceOK, "AND(2 of 3 OK (need 2): [web1=OK, web2=OK, web3=CRITICAL]=OK & db* -> OK (db1=OK, db2=OK))=OK"},
+		{"!(2 of: web1, web2)", domain.ServiceCritical, "NOT(2 of 2 OK (need 2): [web1=OK, web2=OK]=OK)=CRITICAL"},
+		{"h1 | db*", domain.ServiceOK, "OR(h1=OK | db* -> OK (db1=OK, db2=OK))=OK"},
+	}
+	for _, tc := range cases {
+		ast, err := Parse(tc.expr)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.expr, err)
+		}
+		res := Evaluate(ast, lookup)
+		if res.State != tc.wantState {
+			t.Fatalf("Evaluate(%q) state=%s, want %s (%s)", tc.expr, res.State, tc.wantState, res.Explanation)
+		}
+		if res.Explanation != tc.wantPrefix {
+			t.Fatalf("Evaluate(%q) explanation:\n got:  %q\n want: %q", tc.expr, res.Explanation, tc.wantPrefix)
+		}
+	}
+}

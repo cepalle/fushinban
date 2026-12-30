@@ -17,6 +17,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/macro"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -42,6 +43,8 @@ var (
 	ErrInactive = errors.New("scheduler is inactive")
 	// ErrHostNotOwned is returned when a host-scoped command or passive check targets a host not assigned to this Scheduler.
 	ErrHostNotOwned = errors.New("host not owned by this scheduler")
+	// ErrNotFound is returned when a command references a missing service, downtime, or contact downtime.
+	ErrNotFound = errors.New("not found")
 	// ErrHydrationFailed is returned when retention hydration fails across all configured Brokers.
 	ErrHydrationFailed = errors.New("retention hydration failed across all configured brokers")
 )
@@ -106,6 +109,7 @@ type Daemon struct {
 	notificationWays map[string]domain.NotificationWay
 	triggers         map[string]domain.Trigger
 	compiledTriggers map[string]*trigger.CompiledTrigger
+	compiledCmds     map[string]*macro.CompiledCommand
 	periods          *timeperiod.Evaluator
 	hostDeps         []domain.HostDependency
 	svcDeps          []domain.ServiceDependency
@@ -117,7 +121,6 @@ type Daemon struct {
 	resultMods       map[string]domain.ResultModulation
 	biMods           map[string]domain.BusinessImpactModulation
 	macroMods        map[string]domain.MacroModulation
-	checkActiveMods  map[string][]string
 
 	hostCfg              map[string]domain.Host
 	svcCfg               map[domain.ServiceKey]domain.Service
@@ -141,17 +144,20 @@ type Daemon struct {
 	hostServices         map[string][]string
 	freshHosts           []string
 	freshSvcs            []domain.ServiceKey
-	lastFreshnessTrigger map[string]time.Time
+	lastFreshnessTrigger map[checkKey]time.Time
 	bpASTs               map[domain.ServiceKey]bprule.Node
 	bpCompiled           map[domain.ServiceKey]*bprule.CompiledRule
 	bpByDep              map[bprule.NodeID][]domain.ServiceKey
 	bpOrder              []domain.ServiceKey
 	bpCyclic             bool
 	depGraph             *graph.DependencyGraph
+	dirtyGraphHosts      map[string]struct{}
+	dirtyGraphSvcs       map[domain.ServiceKey]struct{}
 
 	downtimes           map[string]domain.Downtime
 	contactDowntimes    map[string]domain.ContactDowntime
 	acks                map[string]domain.Acknowledgement
+	acksByObj           map[checkKey]map[string]struct{}
 	comments            map[string]domain.Comment
 	activeHostDowntimes map[string]int
 	activeSvcDowntimes  map[domain.ServiceKey]int
@@ -296,7 +302,7 @@ func New(opts Options) (*Daemon, error) {
 		resultMods:           make(map[string]domain.ResultModulation),
 		biMods:               make(map[string]domain.BusinessImpactModulation),
 		macroMods:            make(map[string]domain.MacroModulation),
-		checkActiveMods:      make(map[string][]string),
+		compiledCmds:         make(map[string]*macro.CompiledCommand),
 		hostCfg:              make(map[string]domain.Host),
 		svcCfg:               make(map[domain.ServiceKey]domain.Service),
 		hosts:                make(map[string]*domain.HostStatus),
@@ -311,13 +317,16 @@ func New(opts Options) (*Daemon, error) {
 		svcLastBrokLong:      make(map[domain.ServiceKey]lastBrokLongMeta),
 		dictSyncWarnAt:       make(map[string]time.Time),
 		hostServices:         make(map[string][]string),
-		lastFreshnessTrigger: make(map[string]time.Time),
+		lastFreshnessTrigger: make(map[checkKey]time.Time),
 		bpASTs:               make(map[domain.ServiceKey]bprule.Node),
 		bpCompiled:           make(map[domain.ServiceKey]*bprule.CompiledRule),
 		bpByDep:              make(map[bprule.NodeID][]domain.ServiceKey),
+		dirtyGraphHosts:      make(map[string]struct{}),
+		dirtyGraphSvcs:       make(map[domain.ServiceKey]struct{}),
 		downtimes:            make(map[string]domain.Downtime),
 		contactDowntimes:     make(map[string]domain.ContactDowntime),
 		acks:                 make(map[string]domain.Acknowledgement),
+		acksByObj:            make(map[checkKey]map[string]struct{}),
 		comments:             make(map[string]domain.Comment),
 		activeHostDowntimes:  make(map[string]int),
 		activeSvcDowntimes:   make(map[domain.ServiceKey]int),
@@ -514,16 +523,16 @@ func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 		baseRef = d.startedAt
 	}
 	var inflightBuilt bool
-	var inflightKeys map[string]struct{}
-	isInFlight := func(key string) bool {
+	var inflightKeys map[checkKey]struct{}
+	isInFlight := func(key checkKey) bool {
 		if len(d.inflight) == 0 {
 			return false
 		}
 		if !inflightBuilt {
 			inflightBuilt = true
-			inflightKeys = make(map[string]struct{}, len(d.inflight))
+			inflightKeys = make(map[checkKey]struct{}, len(d.inflight))
 			for _, lease := range d.inflight {
-				inflightKeys[checkItemKey(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc)] = struct{}{}
+				inflightKeys[makeCheckKey(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc)] = struct{}{}
 			}
 		}
 		_, ok := inflightKeys[key]
@@ -531,7 +540,7 @@ func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 	}
 
 	if d.lastFreshnessTrigger == nil {
-		d.lastFreshnessTrigger = make(map[string]time.Time)
+		d.lastFreshnessTrigger = make(map[checkKey]time.Time)
 	}
 
 	for _, name := range d.freshHosts {
@@ -547,7 +556,7 @@ func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 		if now.Sub(ref) <= cfg.FreshnessThreshold {
 			continue
 		}
-		key := checkItemKey(domain.ObjectHost, name, "")
+		key := makeCheckKey(domain.ObjectHost, name, "")
 		if last, ok := d.lastFreshnessTrigger[key]; ok && now.Sub(last) < cfg.FreshnessThreshold {
 			continue
 		}
@@ -578,7 +587,7 @@ func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 		if now.Sub(ref) <= cfg.FreshnessThreshold {
 			continue
 		}
-		key := checkItemKey(domain.ObjectService, sk.HostName, sk.Description)
+		key := makeCheckKey(domain.ObjectService, sk.HostName, sk.Description)
 		if last, ok := d.lastFreshnessTrigger[key]; ok && now.Sub(last) < cfg.FreshnessThreshold {
 			continue
 		}
@@ -618,7 +627,7 @@ func (d *Daemon) demoteLocked() {
 	d.arbiterSilent = false
 	d.freshHosts = nil
 	d.freshSvcs = nil
-	d.lastFreshnessTrigger = make(map[string]time.Time)
+	d.lastFreshnessTrigger = make(map[checkKey]time.Time)
 
 	d.checkQueue = newCheckQueue()
 	d.alerts.clearWaiting()

@@ -1,0 +1,7 @@
+{
+  "name": "cloud-aws",
+  "version": "1.0.0",
+  "description": "Amazon Web Services (AWS) monitoring pack using pure-Go SigV4 probes for STS, EC2, RDS, CloudWatch, and S3.",
+  "category": "cloud",
+  "tags": ["aws", "amazon", "cloud", "ec2", "rds", "cloudwatch", "s3", "sigv4"]
+}

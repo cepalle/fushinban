@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -117,6 +118,113 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string {
+	return strings.Join(*m, ",")
+}
+
+func (m *multiStringFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+type brokerModuleFlags struct {
+	ModulesRaw   string
+	ConfigsEnv   string
+	ConfigsCLI   multiStringFlag
+	JSONFilePath string
+}
+
+func addBrokerModuleFlags(fs *flag.FlagSet) *brokerModuleFlags {
+	cfg := &brokerModuleFlags{
+		ConfigsEnv: envStr("SHINKEN_BROKER_MODULE_CONFIGS", ""),
+	}
+	fs.StringVar(&cfg.ModulesRaw, "modules", envStr("SHINKEN_BROKER_MODULES", ""), "comma-separated BrokerModule names to enable")
+	fs.Var(&cfg.ConfigsCLI, "module-config", "broker module config entry module.key=value (repeatable; env: SHINKEN_BROKER_MODULE_CONFIGS)")
+	fs.StringVar(&cfg.JSONFilePath, "json-file-path", envStr("SHINKEN_BROKER_JSON_FILE_PATH", ""), "output path for built-in json-file broker module")
+	return cfg
+}
+
+func applyModuleConfigKV(dst map[string]map[string]any, entry string) error {
+	lhs, val, ok := strings.Cut(entry, "=")
+	if !ok {
+		return fmt.Errorf("invalid broker module config %q (expected module.key=value)", entry)
+	}
+	modName, key, ok := strings.Cut(strings.TrimSpace(lhs), ".")
+	if !ok {
+		return fmt.Errorf("invalid broker module config %q (expected module.key=value)", entry)
+	}
+	modName = strings.TrimSpace(modName)
+	key = strings.TrimSpace(key)
+	if modName == "" || key == "" {
+		return fmt.Errorf("invalid broker module config %q: empty module or key", entry)
+	}
+	if dst[modName] == nil {
+		dst[modName] = make(map[string]any)
+	}
+	dst[modName][key] = strings.TrimSpace(val)
+	return nil
+}
+
+func (c *brokerModuleFlags) parse() (enabled []string, configs map[string]map[string]any, err error) {
+	enabled = splitCSV(c.ModulesRaw)
+	configs = make(map[string]map[string]any)
+
+	rawEnv := strings.TrimSpace(c.ConfigsEnv)
+	if rawEnv != "" {
+		if strings.HasPrefix(rawEnv, "{") {
+			var parsed map[string]map[string]any
+			if err := json.Unmarshal([]byte(rawEnv), &parsed); err != nil {
+				return nil, nil, fmt.Errorf("parse SHINKEN_BROKER_MODULE_CONFIGS JSON: %w", err)
+			}
+			for modName, kvs := range parsed {
+				modName = strings.TrimSpace(modName)
+				if modName == "" {
+					continue
+				}
+				if configs[modName] == nil {
+					configs[modName] = make(map[string]any, len(kvs))
+				}
+				for k, v := range kvs {
+					configs[modName][k] = v
+				}
+			}
+		} else {
+			for _, part := range strings.Split(rawEnv, ",") {
+				entry := strings.TrimSpace(part)
+				if entry == "" {
+					continue
+				}
+				if err := applyModuleConfigKV(configs, entry); err != nil {
+					return nil, nil, err
+				}
+			}
+		}
+	}
+
+	for _, raw := range c.ConfigsCLI {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if err := applyModuleConfigKV(configs, entry); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	if p := strings.TrimSpace(c.JSONFilePath); p != "" {
+		if configs["json-file"] == nil {
+			configs["json-file"] = make(map[string]any)
+		}
+		configs["json-file"]["path"] = p
+	}
+	if len(configs) == 0 {
+		configs = nil
+	}
+	return enabled, configs, nil
 }
 
 // parseCIDRList parses a comma-separated list of CIDR prefixes or bare IP addresses.

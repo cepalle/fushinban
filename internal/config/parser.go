@@ -583,19 +583,25 @@ func appendRawBlock(rc *RawConfig, cur *RawBlock) error {
 }
 
 func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
-	rawLines := strings.Split(content, "\n")
+	var cur *RawBlock
+	var pendingDefineType string
+	var pendingDefineLine int
 
-	// Join classic Nagios/Shinken backslash line continuations while preserving line numbers.
-	type logicalLine struct {
-		text string
-		line int
-	}
-	lines := make([]logicalLine, 0, len(rawLines))
-	for i := 0; i < len(rawLines); i++ {
-		startLine := i + 1
-		combined := rawLines[i]
-		for strings.HasSuffix(strings.TrimRight(combined, " \t"), `\`) && i+1 < len(rawLines) {
+	rest := content
+	nextLineNo := 1
+	for rest != "" {
+		rawLine, afterNL, found := strings.Cut(rest, "\n")
+		rest = afterNL
+		lineNo := nextLineNo
+		nextLineNo++
+
+		// Join classic Nagios/Shinken backslash line continuations while preserving line numbers.
+		combined := rawLine
+		for found {
 			trimmedRight := strings.TrimRight(combined, " \t")
+			if !strings.HasSuffix(trimmedRight, `\`) {
+				break
+			}
 			trailing := 0
 			for j := len(trimmedRight) - 1; j >= 0 && trimmedRight[j] == '\\'; j-- {
 				trailing++
@@ -603,19 +609,13 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 			if trailing%2 == 0 {
 				break
 			}
-			i++
-			combined = trimmedRight[:len(trimmedRight)-1] + strings.TrimLeft(rawLines[i], " \t")
+			var cont string
+			cont, rest, found = strings.Cut(rest, "\n")
+			nextLineNo++
+			combined = trimmedRight[:len(trimmedRight)-1] + strings.TrimLeft(cont, " \t")
 		}
-		lines = append(lines, logicalLine{text: combined, line: startLine})
-	}
 
-	var cur *RawBlock
-	var pendingDefineType string
-	var pendingDefineLine int
-
-	for _, entry := range lines {
-		lineNo := entry.line
-		line := stripComment(entry.text)
+		line := stripComment(combined)
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -627,7 +627,7 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 					Type:       pendingDefineType,
 					File:       file,
 					Line:       pendingDefineLine,
-					Directives: make(map[string]Directive),
+					Directives: make(map[string]Directive, 8),
 				}
 				pendingDefineType = ""
 				after := strings.TrimSpace(line[1:])

@@ -19,9 +19,9 @@ import (
 )
 
 const (
-	resultBatchMaxSize   = 64
+	resultBatchMaxSize   = 128
 	resultBatchFlushTime = 35 * time.Millisecond
-	resultQueueCapacity  = 256
+	resultQueueCapacity  = 1024
 	defaultDrainTimeout  = satellite.DefaultDrainTimeout
 	pollTickPeriod       = 200 * time.Millisecond
 )
@@ -162,8 +162,9 @@ func newSchedulerResultHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 		QueueCap:       queueCap,
 		MinQueueCap:    resultQueueCapacity,
 		BatchMaxSize:   resultBatchMaxSize,
-		BatchMaxBytes:  2 << 20, // 2 MiB budget keeps batches under the 4 MiB server limit
+		BatchMaxBytes:  4 << 20, // 4 MiB budget stays safely under the 16 MiB scheduler limit
 		BatchFlushTime: resultBatchFlushTime,
+		FlushWorkers:   2,
 		Logger:         d.logger,
 		Errors:         &d.errors,
 		Configured:     configured,
@@ -213,7 +214,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer flushCancel()
 
 	jobs := make(chan job, d.opts.Workers*2)
-	flusher := newSchedulerResultHub(d, ctx, flushCtx, max(resultQueueCapacity, d.opts.Workers*2))
+	flusher := newSchedulerResultHub(d, ctx, flushCtx, max(resultQueueCapacity, d.opts.Workers*4))
 	d.flusher.Store(flusher)
 	defer d.flusher.Store(nil)
 

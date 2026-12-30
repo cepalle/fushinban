@@ -3,6 +3,8 @@
 package api
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -55,6 +57,83 @@ func (s *Server) decodeTargetCommand(w http.ResponseWriter, r *http.Request, dst
 	return true
 }
 
+func extractRPCCommandErrorDetail(httpErr *rpc.HTTPError, fallback string) string {
+	if httpErr != nil {
+		if body := strings.TrimSpace(httpErr.Body); body != "" {
+			var payload struct {
+				Error  string `json:"error"`
+				Detail string `json:"detail"`
+			}
+			if err := json.Unmarshal([]byte(body), &payload); err == nil {
+				if d := strings.TrimSpace(payload.Detail); d != "" {
+					return d
+				}
+				if e := strings.TrimSpace(payload.Error); e != "" {
+					return e
+				}
+			}
+		}
+		if errMsg := strings.TrimSpace(httpErr.Error()); errMsg != "" {
+			return errMsg
+		}
+	}
+	return fallback
+}
+
+func collectCommandErrorLeaves(err error, out *[]error) {
+	if err == nil {
+		return
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, sub := range multi.Unwrap() {
+			collectCommandErrorLeaves(sub, out)
+		}
+		return
+	}
+	*out = append(*out, err)
+}
+
+func (s *Server) writeCommandError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	var leaves []error
+	collectCommandErrorLeaves(err, &leaves)
+	if len(leaves) > 0 {
+		var (
+			selected *rpc.HTTPError
+			all4xx   = true
+		)
+		for _, leaf := range leaves {
+			var httpErr *rpc.HTTPError
+			if !errors.As(leaf, &httpErr) || httpErr == nil {
+				all4xx = false
+				break
+			}
+			switch httpErr.StatusCode {
+			case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
+				if selected == nil || (selected.StatusCode == http.StatusNotFound && httpErr.StatusCode != http.StatusNotFound) {
+					selected = httpErr
+				}
+			default:
+				all4xx = false
+			}
+			if !all4xx {
+				break
+			}
+		}
+		if all4xx && selected != nil {
+			code := "invalid_input"
+			switch selected.StatusCode {
+			case http.StatusNotFound:
+				code = "not_found"
+			case http.StatusConflict:
+				code = "conflict"
+			}
+			writeProblemReq(w, r, selected.StatusCode, code, extractRPCCommandErrorDetail(selected, msg))
+			return
+		}
+	}
+	s.writeBadGatewayError(w, r, msg, err)
+}
+
 func (s *Server) executeCommand(w http.ResponseWriter, r *http.Request, cmd domain.ExternalCommand, auditTarget string, auditPayload any, errMsg string) {
 	if cmd.Author == "" {
 		cmd.Author = currentClaims(r).Username
@@ -63,7 +142,7 @@ func (s *Server) executeCommand(w http.ResponseWriter, r *http.Request, cmd doma
 		cmd.Timestamp = time.Now().UTC()
 	}
 	if err := s.commands.SendCommand(r.Context(), cmd); err != nil {
-		s.writeBadGatewayError(w, r, errMsg, err)
+		s.writeCommandError(w, r, errMsg, err)
 		return
 	}
 	s.audit(r.Context(), cmd.Author, string(cmd.Kind), auditTarget, mustJSON(auditPayload))
@@ -261,7 +340,7 @@ func (s *Server) handlePassive(w http.ResponseWriter, r *http.Request) {
 	actor := currentClaims(r).Username
 	req.Author = actor
 	if err := s.commands.SubmitPassive(r.Context(), req); err != nil {
-		s.writeBadGatewayError(w, r, "passive check submission failed", err)
+		s.writeCommandError(w, r, "passive check submission failed", err)
 		return
 	}
 	target := req.HostName
