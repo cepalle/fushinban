@@ -186,6 +186,9 @@ func (d *Daemon) RegisterModule(mod BrokerModule) error {
 	cfg := d.moduleConfigLocked(name)
 	d.modMu.Unlock()
 
+	if aware, ok := mod.(brokerAwareModule); ok {
+		aware.setBroker(d)
+	}
 	if err := safeInitModule(modCtx, mod, cfg); err != nil {
 		d.errors.Add(1)
 		d.logger.Error("broker module init failed", "module", name, "err", err)

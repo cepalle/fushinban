@@ -38,6 +38,7 @@ type ProgramStatus struct {
 	TranslatePassiveHostChecks bool          `json:"translate_passive_host_checks"`
 	HostCheckTimeout           time.Duration `json:"host_check_timeout,omitempty"`
 	ServiceCheckTimeout        time.Duration `json:"service_check_timeout,omitempty"`
+	ServiceCheckTimeoutState   string        `json:"service_check_timeout_state,omitempty"`
 	NotificationTimeout        time.Duration `json:"notification_timeout,omitempty"`
 	EventHandlerTimeout        time.Duration `json:"event_handler_timeout,omitempty"`
 	CachedHostCheckHorizon     time.Duration `json:"cached_host_check_horizon,omitempty"`
@@ -79,6 +80,7 @@ func newProgramStatus(gs domain.GlobalSettings, intervalLength int) ProgramStatu
 		TranslatePassiveHostChecks: boolOrDefault(gs.TranslatePassiveHostChecks, false),
 		HostCheckTimeout:           gs.HostCheckTimeout,
 		ServiceCheckTimeout:        gs.ServiceCheckTimeout,
+		ServiceCheckTimeoutState:   gs.ServiceCheckTimeoutState,
 		NotificationTimeout:        gs.NotificationTimeout,
 		EventHandlerTimeout:        gs.EventHandlerTimeout,
 		CachedHostCheckHorizon:     gs.CachedHostCheckHorizon,
@@ -627,11 +629,13 @@ func (d *Daemon) clearAcksOnRecoveryLocked(obj domain.ObjectType, hostName, svcD
 	}
 	if obj == domain.ObjectHost {
 		if st := d.hosts[hostName]; st != nil {
+			st.AckType = 0
 			st.AckAuthor = ""
 			st.AckComment = ""
 		}
 	} else {
 		if st := d.svcs[domain.ServiceKey{HostName: hostName, Description: svcDesc}]; st != nil {
+			st.AckType = 0
 			st.AckAuthor = ""
 			st.AckComment = ""
 		}
@@ -1226,6 +1230,7 @@ func (d *Daemon) cmdChangeRetryIntervalLocked(cmd domain.ExternalCommand, now ti
 		cfg.RetryInterval = dur
 		d.hostCfg[cmd.HostName] = cfg
 		st := d.hosts[cmd.HostName]
+		st.ModifiedAttributes |= modAttrRetryCheckInterval
 		st.UpdatedAt = now
 		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
@@ -1238,6 +1243,7 @@ func (d *Daemon) cmdChangeRetryIntervalLocked(cmd domain.ExternalCommand, now ti
 	}
 	svcCfg.RetryInterval = dur
 	d.svcCfg[key] = svcCfg
+	st.ModifiedAttributes |= modAttrRetryCheckInterval
 	st.UpdatedAt = now
 	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
@@ -1256,6 +1262,7 @@ func (d *Daemon) cmdChangeMaxAttemptsLocked(cmd domain.ExternalCommand, now time
 		d.hostCfg[cmd.HostName] = cfg
 		st := d.hosts[cmd.HostName]
 		st.MaxAttempts = cmd.MaxAttempts
+		st.ModifiedAttributes |= modAttrMaxCheckAttempts
 		st.UpdatedAt = now
 		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
@@ -1269,6 +1276,7 @@ func (d *Daemon) cmdChangeMaxAttemptsLocked(cmd domain.ExternalCommand, now time
 	svcCfg.MaxCheckAttempts = cmd.MaxAttempts
 	d.svcCfg[key] = svcCfg
 	st.MaxAttempts = cmd.MaxAttempts
+	st.ModifiedAttributes |= modAttrMaxCheckAttempts
 	st.UpdatedAt = now
 	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
@@ -1294,6 +1302,7 @@ func (d *Daemon) cmdChangeCustomVarLocked(cmd domain.ExternalCommand, now time.T
 		d.hostCfg[cmd.HostName] = cfg
 		st := d.hosts[cmd.HostName]
 		st.CustomVars = domain.CloneStringMap(cfg.CustomVars)
+		st.ModifiedAttributes |= modAttrCustomVariable
 		st.UpdatedAt = now
 		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
@@ -1310,6 +1319,7 @@ func (d *Daemon) cmdChangeCustomVarLocked(cmd domain.ExternalCommand, now time.T
 	svcCfg.CustomVars[varName] = cmd.VarValue
 	d.svcCfg[key] = svcCfg
 	st.CustomVars = domain.CloneStringMap(svcCfg.CustomVars)
+	st.ModifiedAttributes |= modAttrCustomVariable
 	st.UpdatedAt = now
 	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
@@ -1325,6 +1335,7 @@ func (d *Daemon) cmdChangeEventHandlerLocked(cmd domain.ExternalCommand, now tim
 		d.hostCfg[cmd.HostName] = cfg
 		st := d.hosts[cmd.HostName]
 		st.EventHandler = cfg.EventHandler
+		st.ModifiedAttributes |= modAttrEventHandlerCommand
 		st.UpdatedAt = now
 		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
@@ -1338,6 +1349,7 @@ func (d *Daemon) cmdChangeEventHandlerLocked(cmd domain.ExternalCommand, now tim
 	svcCfg.EventHandler = strings.TrimSpace(cmd.CommandName)
 	d.svcCfg[key] = svcCfg
 	st.EventHandler = svcCfg.EventHandler
+	st.ModifiedAttributes |= modAttrEventHandlerCommand
 	st.UpdatedAt = now
 	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil

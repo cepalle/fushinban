@@ -633,10 +633,37 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	filter := store.HistoryFilter{
 		HostName:    q.Get("host"),
 		ServiceDesc: q.Get("service"),
+		State:       strings.TrimSpace(q.Get("state")),
+		StateType:   strings.TrimSpace(q.Get("state_type")),
 		Query:       q.Get("q"),
 		Cursor:      rawCursor,
 		Limit:       limit,
 		Offset:      offset,
+	}
+	now := time.Now().UTC()
+	if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
+		parsed, pErr := parseFlexibleTime(rawTo, now)
+		if pErr != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid 'to' timestamp")
+			return
+		}
+		filter.To = &parsed
+	}
+	if rawFrom := strings.TrimSpace(q.Get("from")); rawFrom != "" {
+		ref := now
+		if filter.To != nil {
+			ref = *filter.To
+		}
+		parsed, pErr := parseFlexibleTime(rawFrom, ref)
+		if pErr != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid 'from' timestamp")
+			return
+		}
+		filter.From = &parsed
+	}
+	if filter.From != nil && filter.To != nil && filter.To.Before(*filter.From) {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", "'to' must not be before 'from'")
+		return
 	}
 
 	filterStateHistory := func(items []domain.StateHistoryEntry) []domain.StateHistoryEntry {

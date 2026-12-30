@@ -79,6 +79,22 @@ func buildStateHistoryWhere(f store.HistoryFilter) ([]string, []any) {
 	if f.ServiceDesc != "" {
 		conds = append(conds, "service_desc = "+arg(pg(f.ServiceDesc)))
 	}
+	if st := strings.TrimSpace(f.State); st != "" {
+		conds = append(conds, "LOWER(state) = LOWER("+arg(pg(st))+")")
+	}
+	if stRaw := strings.TrimSpace(f.StateType); stRaw != "" {
+		if want, ok := store.ParseStateTypeFilter(stRaw); ok {
+			conds = append(conds, "state_type = "+arg(int(want)))
+		} else {
+			conds = append(conds, "1 = 0")
+		}
+	}
+	if f.From != nil && !f.From.IsZero() {
+		conds = append(conds, "occurred_at >= "+arg(f.From.UTC()))
+	}
+	if f.To != nil && !f.To.IsZero() {
+		conds = append(conds, "occurred_at <= "+arg(f.To.UTC()))
+	}
 	if f.Query != "" {
 		p := arg(escapeLikePattern(pg(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(host_name ILIKE %s ESCAPE '\' OR service_desc ILIKE %s ESCAPE '\' OR output ILIKE %s ESCAPE '\')`, p, p, p))
@@ -206,6 +222,15 @@ func buildNotificationWhere(f store.HistoryFilter) ([]string, []any) {
 	if f.ServiceDesc != "" {
 		conds = append(conds, "service_desc = "+arg(pg(f.ServiceDesc)))
 	}
+	if st := strings.TrimSpace(f.State); st != "" {
+		conds = append(conds, "LOWER(state) = LOWER("+arg(pg(st))+")")
+	}
+	if f.From != nil && !f.From.IsZero() {
+		conds = append(conds, "occurred_at >= "+arg(f.From.UTC()))
+	}
+	if f.To != nil && !f.To.IsZero() {
+		conds = append(conds, "occurred_at <= "+arg(f.To.UTC()))
+	}
 	if f.Query != "" {
 		p := arg(escapeLikePattern(pg(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(host_name ILIKE %s ESCAPE '\' OR contact_name ILIKE %s ESCAPE '\' OR output ILIKE %s ESCAPE '\')`, p, p, p))
@@ -305,9 +330,18 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 func buildAuditWhere(f store.HistoryFilter) ([]string, []any) {
 	var conds []string
 	var args []any
+	arg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if f.From != nil && !f.From.IsZero() {
+		conds = append(conds, "occurred_at >= "+arg(f.From.UTC()))
+	}
+	if f.To != nil && !f.To.IsZero() {
+		conds = append(conds, "occurred_at <= "+arg(f.To.UTC()))
+	}
 	if f.Query != "" {
-		args = append(args, escapeLikePattern(textenc.SanitizeUTF8(f.Query)))
-		p := fmt.Sprintf("$%d", len(args))
+		p := arg(escapeLikePattern(textenc.SanitizeUTF8(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(actor ILIKE %s ESCAPE '\' OR action ILIKE %s ESCAPE '\' OR target ILIKE %s ESCAPE '\')`, p, p, p))
 	}
 	return conds, args

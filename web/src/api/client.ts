@@ -47,8 +47,12 @@ import {
   parseProblemDetails,
 } from './schemas';
 import type {
+  Acknowledgement,
+  AlertSummaryReport,
   AuthUser,
+  AvailabilityReport,
   CommandOkResponse,
+  Comment,
   ConfigFileEntry,
   ConfigFilesResponse,
   ConfigObjectsResponse,
@@ -57,6 +61,8 @@ import type {
   CreateUserRequest,
   DiscoveryRun,
   DiscoveryScanRequest,
+  Downtime,
+  HistogramReport,
   HistoryEntry,
   HostDetailResponse,
   HostStatus,
@@ -716,4 +722,39 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload ?? {}),
     }),
+  // Wave 7: Global Downtimes / Comments / Acknowledgements & Nagios 4 Reports
+  listDowntimes: (params: { host?: string; service?: string; active?: boolean } = {}): Promise<Downtime[]> => {
+    const qs = buildQuery({ host: params.host, service: params.service, active: params.active });
+    return apiRequest<Downtime[]>(`/api/v1/downtimes${qs ? `?${qs}` : ''}`);
+  },
+  listComments: (params: { host?: string; service?: string } = {}): Promise<Comment[]> => {
+    const qs = buildQuery({ host: params.host, service: params.service });
+    return apiRequest<Comment[]>(`/api/v1/comments${qs ? `?${qs}` : ''}`);
+  },
+  listAcknowledgements: (params: { host?: string; service?: string; active?: boolean } = {}): Promise<Acknowledgement[]> => {
+    const qs = new URLSearchParams();
+    if (params.host) qs.set('host', params.host);
+    if (params.service) qs.set('service', params.service);
+    if (params.active !== undefined) qs.set('active', String(params.active));
+    const s = qs.toString();
+    return apiRequest<Acknowledgement[]>(`/api/v1/acknowledgements${s ? `?${s}` : ''}`);
+  },
+  availabilityReport: (params: { from?: string; to?: string; host?: string; service?: string; include_soft?: boolean } = {}): Promise<AvailabilityReport> => {
+    const qs = buildQuery({
+      from: params.from,
+      to: params.to,
+      host: params.host,
+      service: params.service,
+      include_soft: params.include_soft,
+    });
+    return apiRequest<AvailabilityReport>(`/api/v1/reports/availability${qs ? `?${qs}` : ''}`);
+  },
+  alertSummaryReport: (params: { from?: string; to?: string; limit?: number } = {}): Promise<AlertSummaryReport> => {
+    const qs = buildQuery({ from: params.from, to: params.to, limit: params.limit });
+    return apiRequest<AlertSummaryReport>(`/api/v1/reports/summary${qs ? `?${qs}` : ''}`);
+  },
+  histogramReport: (params: { from?: string; to?: string; bucket?: 'hour' | 'day' } = {}): Promise<HistogramReport> => {
+    const qs = buildQuery({ from: params.from, to: params.to, bucket: params.bucket });
+    return apiRequest<HistogramReport>(`/api/v1/reports/histogram${qs ? `?${qs}` : ''}`);
+  },
 };

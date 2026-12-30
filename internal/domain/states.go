@@ -328,6 +328,7 @@ const (
 	NotificationAcknowledgement   NotificationType = "ACKNOWLEDGEMENT"
 	NotificationFlappingStart     NotificationType = "FLAPPING_START"
 	NotificationFlappingStop      NotificationType = "FLAPPING_STOP"
+	NotificationFlappingDisabled  NotificationType = "FLAPPING_DISABLED"
 	NotificationDowntimeStart     NotificationType = "DOWNTIME_START"
 	NotificationDowntimeEnd       NotificationType = "DOWNTIME_END"
 	NotificationDowntimeCancelled NotificationType = "DOWNTIME_CANCELLED"
@@ -393,6 +394,43 @@ func OptionAllowed(opts []string, code string) bool {
 			return false
 		}
 		if strings.EqualFold(s, "all") || strings.EqualFold(s, code) {
+			allowed = true
+		}
+	}
+	return allowed
+}
+
+// StalkingOptionAllowed evaluates Nagios 4.4+ stalking_options / stalk_on tokens
+// while preserving the case distinction between uppercase "N" (stalk on
+// notifications) and lowercase "n"/"none" (disable stalking).
+func StalkingOptionAllowed(opts []string, opt string) bool {
+	if len(opts) == 0 {
+		return false
+	}
+	wantUpperN := opt == "N"
+	allowed := false
+	for _, raw := range opts {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if s == "n" || strings.EqualFold(s, "none") {
+			return false
+		}
+		if s == "a" || strings.EqualFold(s, "all") {
+			allowed = true
+			continue
+		}
+		if wantUpperN {
+			if s == "N" {
+				allowed = true
+			}
+			continue
+		}
+		if s == "N" {
+			continue
+		}
+		if strings.EqualFold(s, opt) {
 			allowed = true
 		}
 	}

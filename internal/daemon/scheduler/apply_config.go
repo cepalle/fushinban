@@ -42,6 +42,7 @@ type precompiledSlice struct {
 	svcDepsByDep     map[domain.ServiceKey][]domain.ServiceDependency
 	hostEscs         map[string][]domain.HostEscalation
 	svcEscs          map[domain.ServiceKey][]domain.ServiceEscalation
+	serviceParents   map[domain.ServiceKey][]domain.ServiceKey
 	checkMods        map[string]domain.CheckModulation
 	resultMods       map[string]domain.ResultModulation
 	biMods           map[string]domain.BusinessImpactModulation
@@ -255,7 +256,9 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 		out.bpOrder = order
 		out.bpCyclic = false
 	}
+	out.serviceParents = buildServiceParentsIndex(out.svcCfg)
 	out.depGraph = graph.New(hostsList, svcsList, out.hostDeps, out.svcDeps, bpDeps)
+	out.depGraph.SetSoftStateDependencies(out.globalSettings.SoftStateDependencies)
 	return out
 }
 
@@ -498,6 +501,7 @@ func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 	d.svcDepsByDep = c.svcDepsByDep
 	d.hostEscs = c.hostEscs
 	d.svcEscs = c.svcEscs
+	d.serviceParents = c.serviceParents
 	d.checkMods = c.checkMods
 	d.resultMods = c.resultMods
 	d.biMods = c.biMods
@@ -645,7 +649,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			if fullHydrate && (h.RetainStatusInformation == nil || *h.RetainStatusInformation) {
 				if rh, okR := retainedHosts[h.Name]; okR {
 					if shouldApplyRetainedOverExisting(existing.LastCheck, existing.State == domain.HostPending, rh.UpdatedAt, wasDegraded) {
-						applyRetainedHostFields(existing, rh)
+						applyRetainedHostFieldsWithMask(existing, rh, d.globalSettings.RetainedHostAttributeMask)
 						if pre, okP := retHostPre[h.Name]; okP {
 							d.storeHostOutputsLocked(h.Name, existing, &pre, false)
 						} else {
@@ -663,7 +667,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				}
 			}
 			if snap := recorded.hosts[h.Name]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
-				applyRetainedHostFields(existing, snap)
+				applyRetainedHostFieldsWithMask(existing, snap, d.globalSettings.RetainedHostAttributeMask)
 				if pre, okP := takenHostPre[h.Name]; okP {
 					d.storeHostOutputsLocked(h.Name, existing, &pre, false)
 				} else {
@@ -707,7 +711,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			d.clearHostOutputsLocked(h.Name)
 			var restored time.Time
 			if rh, okR := retainedHosts[h.Name]; okR && (h.RetainStatusInformation == nil || *h.RetainStatusInformation) {
-				applyRetainedHostFields(st, rh)
+				applyRetainedHostFieldsWithMask(st, rh, d.globalSettings.RetainedHostAttributeMask)
 				if pre, okP := retHostPre[h.Name]; okP {
 					d.storeHostOutputsLocked(h.Name, st, &pre, false)
 				}
@@ -752,7 +756,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			if fullHydrate && (s.RetainStatusInformation == nil || *s.RetainStatusInformation) {
 				if rs, okR := retainedSvcs[k]; okR {
 					if shouldApplyRetainedOverExisting(existing.LastCheck, existing.State == domain.ServicePending, rs.UpdatedAt, wasDegraded) {
-						applyRetainedServiceFields(existing, rs)
+						applyRetainedServiceFieldsWithMask(existing, rs, d.globalSettings.RetainedServiceAttributeMask)
 						if pre, okP := retSvcPre[k]; okP {
 							d.storeSvcOutputsLocked(k, existing, &pre, false)
 						} else {
@@ -812,7 +816,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			d.clearSvcOutputsLocked(k)
 			var restored time.Time
 			if rs, okR := retainedSvcs[k]; okR && (s.RetainStatusInformation == nil || *s.RetainStatusInformation) {
-				applyRetainedServiceFields(st, rs)
+				applyRetainedServiceFieldsWithMask(st, rs, d.globalSettings.RetainedServiceAttributeMask)
 				if pre, okP := retSvcPre[k]; okP {
 					d.storeSvcOutputsLocked(k, st, &pre, false)
 				}
@@ -1027,6 +1031,9 @@ func (d *Daemon) rebuildFreshnessIndexLocked(newHostCfg map[string]domain.Host, 
 
 func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fullHydrate bool, now time.Time) {
 	if fullHydrate {
+		if d.globalSettings.UseRetainedSchedulingInfo != nil && !*d.globalSettings.UseRetainedSchedulingInfo {
+			d.checkQueue = newCheckQueue()
+		}
 		d.checkQueue = newCheckQueue()
 
 		idx := 0
@@ -1265,5 +1272,47 @@ func (d *Daemon) buildFSMEvalContextLocked(now time.Time, resultMods []domain.Re
 		EnableNotifications:        &notifEn,
 		PassiveHostChecksAreSoft:   ps.PassiveHostChecksAreSoft,
 		TranslatePassiveHostChecks: ps.TranslatePassiveHostChecks,
+		SoftStateDependencies:      d.globalSettings.SoftStateDependencies,
+		ServiceParents:             d.serviceParents,
+	}
+}
+
+func applyRetainedHostFieldsWithMask(dst, src *domain.HostStatus, mask int) {
+	prevNotif, prevActive, prevPassive, prevEH := dst.NotificationsEnabled, dst.ActiveChecksEnabled, dst.PassiveChecksEnabled, dst.EventHandlerEnabled
+	applyRetainedHostFields(dst, src)
+	if mask == 0 {
+		return
+	}
+	if mask&retainMaskNotificationsEnabled != 0 {
+		dst.NotificationsEnabled = prevNotif
+	}
+	if mask&retainMaskActiveChecksEnabled != 0 {
+		dst.ActiveChecksEnabled = prevActive
+	}
+	if mask&retainMaskPassiveChecksEnabled != 0 {
+		dst.PassiveChecksEnabled = prevPassive
+	}
+	if mask&retainMaskEventHandlerEnabled != 0 {
+		dst.EventHandlerEnabled = prevEH
+	}
+}
+
+func applyRetainedServiceFieldsWithMask(dst, src *domain.ServiceStatus, mask int) {
+	prevNotif, prevActive, prevPassive, prevEH := dst.NotificationsEnabled, dst.ActiveChecksEnabled, dst.PassiveChecksEnabled, dst.EventHandlerEnabled
+	applyRetainedServiceFields(dst, src)
+	if mask == 0 {
+		return
+	}
+	if mask&retainMaskNotificationsEnabled != 0 {
+		dst.NotificationsEnabled = prevNotif
+	}
+	if mask&retainMaskActiveChecksEnabled != 0 {
+		dst.ActiveChecksEnabled = prevActive
+	}
+	if mask&retainMaskPassiveChecksEnabled != 0 {
+		dst.PassiveChecksEnabled = prevPassive
+	}
+	if mask&retainMaskEventHandlerEnabled != 0 {
+		dst.EventHandlerEnabled = prevEH
 	}
 }

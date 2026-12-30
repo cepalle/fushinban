@@ -718,6 +718,38 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 	return time.Time{}, false
 }
 
+// ResolveTimezone resolves a Nagios use_timezone string into a *time.Location.
+// Empty string defaults to time.UTC; "local" resolves to time.Local.
+func ResolveTimezone(tz string) (*time.Location, error) {
+	s := strings.TrimSpace(tz)
+	if s == "" {
+		return time.UTC, nil
+	}
+	if strings.EqualFold(s, "local") {
+		return time.Local, nil
+	}
+	return time.LoadLocation(s)
+}
+
+// IsActiveInLocation evaluates periodName at timestamp t converted into loc
+// (when loc is non-nil). Keeps IsActive(periodName, t) unchanged.
+func (e *Evaluator) IsActiveInLocation(periodName string, t time.Time, loc *time.Location) bool {
+	if loc != nil {
+		t = t.In(loc)
+	}
+	return e.IsActive(periodName, t)
+}
+
+// NextValidTimeInLocation returns the earliest minute >= after where periodName
+// is active in loc (bounded to 366 days ahead). Keeps NextValidTime(periodName, after)
+// unchanged for backwards compatibility with existing callers.
+func (e *Evaluator) NextValidTimeInLocation(periodName string, after time.Time, loc *time.Location) (time.Time, bool) {
+	if loc != nil {
+		after = after.In(loc)
+	}
+	return e.NextValidTime(periodName, after)
+}
+
 // nextAfterExclusion computes the earliest time > cur when an active exclusion
 // blocking tp could end, avoiding 1-minute stepping over long excluded intervals.
 // Returns permanent=true when a missing excluded period permanently blocks tp.

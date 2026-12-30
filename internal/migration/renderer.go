@@ -192,6 +192,33 @@ func renderNormalizedBlock(
 			})
 			setEntry("business_impact_modulations", v)
 			continue
+		case "hourly_value":
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted", Category: "directive", Object: objLabel,
+				Before: "hourly_value " + v, After: "importance " + v,
+				Message: "Renamed deprecated Nagios 4 `hourly_value` to `importance`.",
+			})
+			setEntry("importance", v)
+			continue
+		case "minimum_value":
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted", Category: "directive", Object: objLabel,
+				Before: "minimum_value " + v, After: "minimum_importance " + v,
+				Message: "Renamed deprecated Nagios 4 `minimum_value` to `minimum_importance`.",
+			})
+			setEntry("minimum_importance", v)
+			continue
+		case "stalk_on":
+			report.Conversions = append(report.Conversions, MigrationItem{
+				Severity: "converted", Category: "directive", Object: objLabel,
+				Before: "stalk_on " + v, After: "stalking_options " + v,
+				Message: "Normalized Nagios 4.4 `stalk_on` alias to `stalking_options` (preserving uppercase `N` casing).",
+			})
+			mergeListEntry("stalking_options", v)
+			continue
+		case "stalking_options":
+			mergeListEntry("stalking_options", v)
+			continue
 		case "check_interval", "retry_interval", "notification_interval", "first_notification_delay":
 			nv := scaleIntervalValue(v, intervalScale)
 			setEntry(lk, nv)

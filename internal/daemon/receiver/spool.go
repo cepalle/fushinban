@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/textenc"
@@ -25,6 +26,54 @@ const (
 	maxCheckResultFileBytes = 2 << 20 // 2 MiB cap per Nagios check_result_path spool file
 	checkResultPollInterval = 250 * time.Millisecond
 )
+
+type spoolCheckResult struct {
+	HostName        string
+	ServiceDesc     string
+	ExitCode        int
+	Output          string
+	LongOutput      string
+	PerfdataRaw     string
+	StartTime       time.Time
+	FinishTime      time.Time
+	Latency         float64
+	EarlyTimeout    bool
+	ExitedOK        bool
+	CheckType       int
+	ScheduledCheck  bool
+	RescheduleCheck bool
+}
+
+func (s spoolCheckResult) toPassiveRequest() rpc.PassiveCheckRequest {
+	return rpc.PassiveCheckRequest{
+		HostName:    s.HostName,
+		ServiceDesc: s.ServiceDesc,
+		ExitCode:    s.ExitCode,
+		Output:      s.Output,
+		LongOutput:  s.LongOutput,
+		PerfdataRaw: s.PerfdataRaw,
+		Author:      "check_result_path",
+	}
+}
+
+func (s spoolCheckResult) toExternalCommand() domain.ExternalCommand {
+	objType := domain.ObjectHost
+	if s.ServiceDesc != "" {
+		objType = domain.ObjectService
+	}
+	return domain.ExternalCommand{
+		Kind:        domain.CmdPassiveCheckResult,
+		ObjectType:  objType,
+		HostName:    s.HostName,
+		ServiceDesc: s.ServiceDesc,
+		ExitCode:    s.ExitCode,
+		Output:      s.Output,
+		LongOutput:  s.LongOutput,
+		PerfdataRaw: s.PerfdataRaw,
+		Author:      "check_result_path",
+		Timestamp:   s.FinishTime.UTC(),
+	}
+}
 
 func (d *Daemon) watchCheckResultPath(ctx context.Context, dir string) error {
 	d.logger.Info("receiver check_result_path watcher started", "dir", dir)
@@ -99,6 +148,16 @@ func (d *Daemon) processCheckResultSpoolFile(ctx context.Context, root *os.Root,
 	if err != nil || !info.Mode().IsRegular() {
 		return
 	}
+	if maxAge := d.opts.MaxCheckResultFileAge; maxAge > 0 {
+		if age := d.clk.Now().Sub(info.ModTime()); age > maxAge {
+			d.errors.Add(1)
+			d.logger.Warn("check_result_path file exceeds max_check_result_file_age; discarding",
+				"file", name, "age", age, "max_age", maxAge)
+			_ = root.Remove(name)
+			_ = root.Remove(name + ".ok")
+			return
+		}
+	}
 	f, err := root.Open(name)
 	if err != nil {
 		return
@@ -113,7 +172,7 @@ func (d *Daemon) processCheckResultSpoolFile(ctx context.Context, root *os.Root,
 		return
 	}
 
-	checks, parseErr := parseCheckResultSpool(textenc.DecodeBytes(raw))
+	checks, parseErr := parseCheckResultSpoolEntries(textenc.DecodeBytes(raw))
 	if parseErr != nil {
 		d.errors.Add(1)
 		d.logger.Warn("invalid check_result_path file; removing", "file", name, "err", parseErr)
@@ -123,13 +182,19 @@ func (d *Daemon) processCheckResultSpoolFile(ctx context.Context, root *os.Root,
 	}
 
 	retry := false
-	for _, req := range checks {
-		if err := d.SubmitPassive(ctx, req); err != nil {
-			if isTransientRouteErr(err) {
+	for _, entry := range checks {
+		var subErr error
+		if !entry.FinishTime.IsZero() {
+			subErr = d.ForwardCommand(ctx, entry.toExternalCommand())
+		} else {
+			subErr = d.SubmitPassive(ctx, entry.toPassiveRequest())
+		}
+		if subErr != nil {
+			if isTransientRouteErr(subErr) {
 				retry = true
 			} else {
 				d.errors.Add(1)
-				d.logger.Warn("check_result_path passive submit rejected", "file", name, "host", req.HostName, "service", req.ServiceDesc, "err", err)
+				d.logger.Warn("check_result_path passive submit rejected", "file", name, "host", entry.HostName, "service", entry.ServiceDesc, "err", subErr)
 			}
 		}
 	}
@@ -139,11 +204,35 @@ func (d *Daemon) processCheckResultSpoolFile(ctx context.Context, root *os.Root,
 	}
 }
 
-// parseCheckResultSpool parses a classic Nagios check_result_path file containing
-// one or more stanza blocks separated by blank lines with key=value pairs.
+func parseSpoolUnixFloat(raw string) (time.Time, bool) {
+	sec, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || sec <= 0 {
+		return time.Time{}, false
+	}
+	whole := int64(sec)
+	nsec := int64((sec - float64(whole)) * 1e9)
+	return time.Unix(whole, nsec).UTC(), true
+}
+
+// parseCheckResultSpool parses a classic Nagios check_result_path file into RPC PassiveCheckRequests.
 func parseCheckResultSpool(content string) ([]rpc.PassiveCheckRequest, error) {
+	entries, err := parseCheckResultSpoolEntries(content)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]rpc.PassiveCheckRequest, len(entries))
+	for i, e := range entries {
+		out[i] = e.toPassiveRequest()
+	}
+	return out, nil
+}
+
+// parseCheckResultSpoolEntries parses Nagios 4 check_result_path stanzas preserving
+// finish_time, start_time, latency, early_timeout, exited_ok, check_type, scheduled_check,
+// and reschedule_check metadata.
+func parseCheckResultSpoolEntries(content string) ([]spoolCheckResult, error) {
 	var (
-		out     []rpc.PassiveCheckRequest
+		out     []spoolCheckResult
 		cur     map[string]string
 		inBlock bool
 	)
@@ -159,31 +248,73 @@ func parseCheckResultSpool(content string) ([]rpc.PassiveCheckRequest, error) {
 			inBlock = false
 			return nil
 		}
-		rcStr := strings.TrimSpace(cur["return_code"])
-		if rcStr == "" {
+		rc := 0
+		if rcStr := strings.TrimSpace(cur["return_code"]); rcStr != "" {
+			parsed, err := strconv.Atoi(rcStr)
+			if err != nil || parsed < 0 || parsed > 3 {
+				return fmt.Errorf("invalid return_code %q for host %q", rcStr, host)
+			}
+			rc = parsed
+		} else {
 			return fmt.Errorf("missing return_code for host %q", host)
 		}
-		rc, err := strconv.Atoi(rcStr)
-		if err != nil || rc < 0 || rc > 3 {
-			return fmt.Errorf("invalid return_code %q for host %q", rcStr, host)
-		}
+
 		rawOut := strings.ReplaceAll(cur["output"], `\n`, "\n")
 		outLine, longOut, perfRaw, _ := perfdata.SplitOutput(rawOut)
-		req := rpc.PassiveCheckRequest{
+
+		entry := spoolCheckResult{
 			HostName:    host,
 			ServiceDesc: strings.TrimSpace(cur["service_description"]),
 			ExitCode:    rc,
 			Output:      outLine,
 			LongOutput:  longOut,
 			PerfdataRaw: perfRaw,
-			Author:      "check_result_path",
+			ExitedOK:    true,
 		}
-		if ftStr := strings.TrimSpace(cur["finish_time"]); ftStr != "" {
-			if sec, fErr := strconv.ParseFloat(ftStr, 64); fErr == nil && sec > 0 {
-				_ = sec // timestamp kept in CheckResult pipeline when supported
+		if st, ok := parseSpoolUnixFloat(cur["start_time"]); ok {
+			entry.StartTime = st
+		}
+		if ft, ok := parseSpoolUnixFloat(cur["finish_time"]); ok {
+			entry.FinishTime = ft
+		}
+		if latStr := strings.TrimSpace(cur["latency"]); latStr != "" {
+			if lat, err := strconv.ParseFloat(latStr, 64); err == nil && lat >= 0 {
+				entry.Latency = lat
 			}
 		}
-		out = append(out, req)
+		if ctStr := strings.TrimSpace(cur["check_type"]); ctStr != "" {
+			if ct, err := strconv.Atoi(ctStr); err == nil {
+				entry.CheckType = ct
+			}
+		}
+		if v := strings.TrimSpace(cur["scheduled_check"]); v == "1" {
+			entry.ScheduledCheck = true
+		}
+		if v := strings.TrimSpace(cur["reschedule_check"]); v == "1" {
+			entry.RescheduleCheck = true
+		}
+		if v := strings.TrimSpace(cur["early_timeout"]); v == "1" {
+			entry.EarlyTimeout = true
+			entry.ExitCode = 2
+			if entry.Output == "" {
+				entry.Output = "CRITICAL - check timed out (early_timeout=1)"
+			} else if !strings.Contains(strings.ToLower(entry.Output), "timeout") && !strings.Contains(strings.ToLower(entry.Output), "timed out") {
+				entry.Output = "CRITICAL - check timed out (early_timeout=1): " + entry.Output
+			}
+		}
+		if v := strings.TrimSpace(cur["exited_ok"]); v == "0" {
+			entry.ExitedOK = false
+			if !entry.EarlyTimeout {
+				entry.ExitCode = 3
+				if entry.Output == "" {
+					entry.Output = "UNKNOWN - check did not exit cleanly (exited_ok=0)"
+				} else {
+					entry.Output = "UNKNOWN - check did not exit cleanly (exited_ok=0): " + entry.Output
+				}
+			}
+		}
+
+		out = append(out, entry)
 		cur = nil
 		inBlock = false
 		return nil

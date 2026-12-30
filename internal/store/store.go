@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -97,10 +98,27 @@ type ServiceFilter struct {
 type HistoryFilter struct {
 	HostName    string
 	ServiceDesc string
+	State       string     // optional case-insensitive state filter (state_history, notifications)
+	StateType   string     // optional case-insensitive "soft" | "hard" filter (state_history)
+	From        *time.Time // optional inclusive lower bound on occurred_at
+	To          *time.Time // optional inclusive upper bound on occurred_at
 	Query       string
 	Cursor      string
 	Limit       int
 	Offset      int
+}
+
+// ParseStateTypeFilter parses a HistoryFilter.StateType value ("soft" or "hard",
+// case-insensitive) into a domain.StateType.
+func ParseStateTypeFilter(raw string) (domain.StateType, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "soft":
+		return domain.StateSoft, true
+	case "hard":
+		return domain.StateHard, true
+	default:
+		return 0, false
+	}
 }
 
 // PerfdataQuery queries time-series samples for a host or service metric.

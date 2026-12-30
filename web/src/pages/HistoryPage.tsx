@@ -3,7 +3,7 @@
 import type React from 'react';
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download } from 'lucide-react';
 import { api } from '../api/client';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuditEntry, AuthUser, NotificationLogEntry, StateHistoryEntry } from '../api/types';
@@ -12,6 +12,8 @@ import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { assertNever } from '../utils/assertNever';
+import { buildHistoryCsv, downloadCsvFile } from '../utils/bulkActions';
+import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 const PAGE_SIZE = 100;
 
@@ -60,6 +62,7 @@ function formatAuditDetails(details: AuditEntry['details']): string {
 }
 
 export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
+  const [dateFormat] = useDateFormat();
   const isAdmin = user.role === 'admin';
   const [tab, setTab] = useState<HistoryTab>('state');
   const effectiveTab = !isAdmin && tab === 'audit' ? 'state' : tab;
@@ -171,6 +174,17 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </span>
           <button
             type="button"
+            disabled={rows.length === 0}
+            onClick={() => {
+              const csv = buildHistoryCsv(effectiveTab, rows);
+              downloadCsvFile(`shinken-history-${effectiveTab}.csv`, csv);
+            }}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2.5 py-1 font-sans font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+          </button>
+          <button
+            type="button"
             disabled={pageIndex === 0 || isFetching}
             onClick={() =>
               setPaging({ q: debouncedQ, stack: cursorStack, pageIndex: Math.max(0, pageIndex - 1) })
@@ -239,7 +253,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         return (
                           <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
                             <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
-                              {new Date(e.occurred_at).toLocaleString()}
+                              {formatNagiosDate(e.occurred_at, dateFormat)}
                             </td>
                             <td className="px-4 py-2 font-semibold text-sky-600 dark:text-sky-400 truncate">
                               {e.host_name}
@@ -294,7 +308,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         return (
                           <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
                             <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
-                              {new Date(e.occurred_at).toLocaleString()}
+                              {formatNagiosDate(e.occurred_at, dateFormat)}
                             </td>
                             <td className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
                             <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">
@@ -346,7 +360,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         return (
                           <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
                             <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
-                              {new Date(e.occurred_at).toLocaleString()}
+                              {formatNagiosDate(e.occurred_at, dateFormat)}
                             </td>
                             <td className="px-4 py-2 font-semibold text-emerald-600 dark:text-emerald-400 truncate">
                               {e.actor}

@@ -5,6 +5,7 @@ package nsca
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
 	"encoding/binary"
 	"io"
 	"log/slog"
@@ -12,6 +13,45 @@ import (
 	"testing"
 	"time"
 )
+
+// TestNSCA_AES128_CFB8_BitExactVector verifies CFB8 shift behavior matches
+// an independent reference implementation (and libmcrypt rijndael-128 cfb).
+func TestNSCA_AES128_CFB8_BitExactVector(t *testing.T) {
+	password := "nagios-secret"
+	iv := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	plain := []byte("HELLO-NSCA-CFB8-1234567890")
+
+	// Independent byte-by-byte CFB8 encryption reference.
+	key := make([]byte, 16)
+	copy(key, password)
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCT := make([]byte, len(plain))
+	shift := append([]byte(nil), iv...)
+	var out [16]byte
+	for i, b := range plain {
+		blk.Encrypt(out[:], shift)
+		c := b ^ out[0]
+		wantCT[i] = c
+		shift = append(shift[1:], c)
+	}
+
+	got := append([]byte(nil), plain...)
+	if err := encryptPacketBytes(EncryptRijndael128, got, iv, password); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, wantCT) {
+		t.Fatalf("CFB8 ciphertext mismatch:\n got=%x\nwant=%x", got, wantCT)
+	}
+	if err := decryptPacketBytes(EncryptRijndael128, got, iv, password); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatalf("CFB8 decrypt mismatch: got=%q want=%q", got, plain)
+	}
+}
 
 func TestNSCA_AES_Modes_RoundTripAndBadKey(t *testing.T) {
 	modes := []struct {

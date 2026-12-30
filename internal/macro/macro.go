@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
 
 const maxPooledBuilderCap = 64 * 1024
@@ -44,19 +45,27 @@ type SummaryProvider interface {
 
 // SummaryStats holds aggregate host/service counts for Nagios summary macros.
 type SummaryStats struct {
-	TotalHostsUp          int
-	TotalHostsDown        int
-	TotalHostsUnreachable int
-	TotalHostProblems     int
-	TotalServicesOK       int
-	TotalServicesWarning  int
-	TotalServicesCritical int
-	TotalServicesUnknown  int
-	TotalServiceProblems  int
+	TotalHostsUp                   int
+	TotalHostsDown                 int
+	TotalHostsUnreachable          int
+	TotalHostProblems              int
+	TotalHostProblemsUnhandled     int
+	TotalHostsDownUnhandled        int
+	TotalHostsUnreachableUnhandled int
+	TotalServicesOK                int
+	TotalServicesWarning           int
+	TotalServicesCritical          int
+	TotalServicesUnknown           int
+	TotalServiceProblems           int
+	TotalServiceProblemsUnhandled  int
+	TotalServicesWarningUnhandled  int
+	TotalServicesCriticalUnhandled int
+	TotalServicesUnknownUnhandled  int
 }
 
 // Context supplies object values during macro expansion.
 type Context struct {
+	GlobalSettings          *domain.GlobalSettings
 	Host                    *domain.Host
 	HostStatus              *domain.HostStatus
 	Service                 *domain.Service
@@ -68,9 +77,19 @@ type Context struct {
 	ContactGroups           []string
 	Summary                 *SummaryStats
 	OnDemand                OnDemandLookup
+	TimePeriods             *timeperiod.Evaluator
+	Location                *time.Location
+	DateFormat              string
+	KeepUnknownMacros       *bool
+	ProgramStartTime        time.Time
+	EventStartTime          time.Time
 	NotificationType        string
 	NotificationComment     string
 	NotificationAuthor      string
+	NotificationAuthorName  string
+	NotificationAuthorAlias string
+	AckAuthorName           string
+	AckAuthorAlias          string
 	NotificationIsEscalated bool
 	NotificationRecipients  string
 	Args                    []string
@@ -287,6 +306,9 @@ func resolvePtr(template string, ctx *Context, allowArgs bool) string {
 			if repl, ok := expandToken(template, key, ctx, allowArgs); ok {
 				return repl
 			}
+			if !shouldKeepUnknownMacros(ctx) {
+				return ""
+			}
 			return template
 		}
 	}
@@ -324,6 +346,9 @@ func resolvePtr(template string, ctx *Context, allowArgs bool) string {
 			key := template[dollar+1 : j]
 			if repl, ok := expandToken(token, key, ctx, allowArgs); ok {
 				buf = append(buf, repl...)
+				i = j + 1
+			} else if !shouldKeepUnknownMacros(ctx) {
+				// Nagios keep_unknown_macros=0: strip unresolved macro tokens.
 				i = j + 1
 			} else {
 				// Leave the closing '$' unconsumed so adjacent macros like $UNKNOWN$HOSTNAME$ still expand.
@@ -416,11 +441,47 @@ func expandToken(token, key string, ctx *Context, allowArgs bool) (string, bool)
 }
 
 func expandOnDemand(prefix, target string, ctx *Context) (string, bool) {
-	if ctx.OnDemand == nil || target == "" {
+	if target == "" {
 		return "", false
 	}
 	var upperBuf [64]byte
 	upper := toUpperStack(prefix, &upperBuf)
+
+	if upper == "ISVALIDTIME" || upper == "NEXTVALIDTIME" {
+		if ctx.TimePeriods == nil {
+			return "", false
+		}
+		tpName, tsStr, hasTS := strings.Cut(target, ":")
+		tpName = strings.TrimSpace(tpName)
+		if tpName == "" {
+			return "", false
+		}
+		ref := ctx.Now
+		if hasTS && strings.TrimSpace(tsStr) != "" {
+			if sec, err := strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64); err == nil && sec > 0 {
+				ref = time.Unix(sec, 0).UTC()
+			}
+		}
+		if ref.IsZero() {
+			return "", false
+		}
+		loc := effectiveLocation(ctx)
+		if upper == "ISVALIDTIME" {
+			if ctx.TimePeriods.IsActiveInLocation(tpName, ref, loc) {
+				return "1", true
+			}
+			return "0", true
+		}
+		next, ok := ctx.TimePeriods.NextValidTimeInLocation(tpName, ref, loc)
+		if !ok {
+			return "0", true
+		}
+		return strconv.FormatInt(next.Unix(), 10), true
+	}
+
+	if ctx.OnDemand == nil {
+		return "", false
+	}
 
 	if strings.HasPrefix(upper, "_SERVICE") && len(upper) > 8 {
 		hostName, svcDesc, ok := strings.Cut(target, ":")
@@ -785,6 +846,12 @@ func lookupSummaryMacro(upper string, ctx *Context) (string, bool) {
 		return strconv.Itoa(s.TotalHostsUnreachable), true
 	case "TOTALHOSTPROBLEMS":
 		return strconv.Itoa(s.TotalHostProblems), true
+	case "TOTALHOSTPROBLEMSUNHANDLED":
+		return strconv.Itoa(s.TotalHostProblemsUnhandled), true
+	case "TOTALHOSTSDOWNUNHANDLED":
+		return strconv.Itoa(s.TotalHostsDownUnhandled), true
+	case "TOTALHOSTSUNREACHABLEUNHANDLED":
+		return strconv.Itoa(s.TotalHostsUnreachableUnhandled), true
 	case "TOTALSERVICESOK":
 		return strconv.Itoa(s.TotalServicesOK), true
 	case "TOTALSERVICESWARNING":
@@ -795,6 +862,14 @@ func lookupSummaryMacro(upper string, ctx *Context) (string, bool) {
 		return strconv.Itoa(s.TotalServicesUnknown), true
 	case "TOTALSERVICEPROBLEMS":
 		return strconv.Itoa(s.TotalServiceProblems), true
+	case "TOTALSERVICEPROBLEMSUNHANDLED":
+		return strconv.Itoa(s.TotalServiceProblemsUnhandled), true
+	case "TOTALSERVICESWARNINGUNHANDLED":
+		return strconv.Itoa(s.TotalServicesWarningUnhandled), true
+	case "TOTALSERVICESCRITICALUNHANDLED":
+		return strconv.Itoa(s.TotalServicesCriticalUnhandled), true
+	case "TOTALSERVICESUNKNOWNUNHANDLED":
+		return strconv.Itoa(s.TotalServicesUnknownUnhandled), true
 	}
 	return "", false
 }
@@ -832,11 +907,77 @@ func lookupHostMacro(upper string, ctx *Context) (string, bool) {
 		}
 	case "LASTHOSTSTATE":
 		if ctx.HostStatus != nil {
+			if ctx.HostStatus.LastState != domain.HostUp && ctx.HostStatus.LastState != domain.HostPending {
+				return ctx.HostStatus.LastState.String(), true
+			}
 			return ctx.HostStatus.LastHardState.String(), true
 		}
 	case "LASTHOSTSTATEID":
 		if ctx.HostStatus != nil {
+			if ctx.HostStatus.LastState != domain.HostUp && ctx.HostStatus.LastState != domain.HostPending {
+				return strconv.Itoa(int(ctx.HostStatus.LastState)), true
+			}
 			return strconv.Itoa(int(ctx.HostStatus.LastHardState)), true
+		}
+	case "LASTHOSTHARDSTATE":
+		if ctx.HostStatus != nil {
+			return ctx.HostStatus.LastHardState.String(), true
+		}
+	case "LASTHOSTHARDSTATEID":
+		if ctx.HostStatus != nil {
+			return strconv.Itoa(int(ctx.HostStatus.LastHardState)), true
+		}
+	case "HOSTEVENTID":
+		if ctx.HostStatus != nil {
+			return strconv.FormatUint(ctx.HostStatus.EventID, 10), true
+		}
+	case "LASTHOSTEVENTID":
+		if ctx.HostStatus != nil {
+			return strconv.FormatUint(ctx.HostStatus.LastEventID, 10), true
+		}
+	case "HOSTPROBLEMID":
+		if ctx.HostStatus != nil {
+			return strconv.FormatUint(ctx.HostStatus.ProblemID, 10), true
+		}
+	case "LASTHOSTPROBLEMID":
+		if ctx.HostStatus != nil {
+			return strconv.FormatUint(ctx.HostStatus.LastProblemID, 10), true
+		}
+	case "HOSTCHECKCOMMAND":
+		if ctx.Host != nil && ctx.Host.CheckCommand != "" {
+			return ctx.Host.CheckCommand, true
+		}
+		if ctx.HostStatus != nil {
+			return ctx.HostStatus.CheckCommand, true
+		}
+	case "HOSTCHECKTYPE":
+		if ctx.HostStatus != nil {
+			if ctx.HostStatus.CheckType == 1 {
+				return "PASSIVE", true
+			}
+			return "ACTIVE", true
+		}
+	case "HOSTPERCENTCHANGE":
+		if ctx.HostStatus != nil {
+			return strconv.FormatFloat(ctx.HostStatus.PercentStateChange, 'f', 2, 64), true
+		}
+	case "HOSTVALUE":
+		if ctx.Host != nil {
+			return strconv.Itoa(ctx.Host.Importance), true
+		}
+	case "HOSTACKAUTHORNAME":
+		if ctx.AckAuthorName != "" {
+			return ctx.AckAuthorName, true
+		}
+		if ctx.HostStatus != nil {
+			return ctx.HostStatus.AckAuthor, true
+		}
+	case "HOSTACKAUTHORALIAS":
+		if ctx.AckAuthorAlias != "" {
+			return ctx.AckAuthorAlias, true
+		}
+		if ctx.HostStatus != nil {
+			return ctx.HostStatus.AckAuthor, true
 		}
 	case "HOSTDURATION":
 		if ctx.HostStatus != nil && ctx.HostStatus.LastStateChange != nil && !ctx.Now.IsZero() {
@@ -1011,6 +1152,39 @@ func lookupHostMacro(upper string, ctx *Context) (string, bool) {
 				}
 			}
 		}
+	case "HOSTGROUPNOTES":
+		if ctx.HostGroup != nil {
+			return ctx.HostGroup.Notes, true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if hgName, okName := firstHostGroup(ctx); okName {
+				if hg, _ := gl.LookupHostGroup(hgName); hg != nil {
+					return hg.Notes, true
+				}
+			}
+		}
+	case "HOSTGROUPNOTESURL":
+		if ctx.HostGroup != nil {
+			return ctx.HostGroup.NotesURL, true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if hgName, okName := firstHostGroup(ctx); okName {
+				if hg, _ := gl.LookupHostGroup(hgName); hg != nil {
+					return hg.NotesURL, true
+				}
+			}
+		}
+	case "HOSTGROUPACTIONURL":
+		if ctx.HostGroup != nil {
+			return ctx.HostGroup.ActionURL, true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if hgName, okName := firstHostGroup(ctx); okName {
+				if hg, _ := gl.LookupHostGroup(hgName); hg != nil {
+					return hg.ActionURL, true
+				}
+			}
+		}
 	case "HOSTSTATETYPE":
 		if ctx.HostStatus != nil {
 			return ctx.HostStatus.StateType.String(), true
@@ -1051,11 +1225,84 @@ func lookupServiceMacro(upper string, ctx *Context) (string, bool) {
 		}
 	case "LASTSERVICESTATE":
 		if ctx.ServiceStatus != nil {
+			if ctx.ServiceStatus.LastState != domain.ServiceOK && ctx.ServiceStatus.LastState != domain.ServicePending {
+				return ctx.ServiceStatus.LastState.String(), true
+			}
 			return ctx.ServiceStatus.LastHardState.String(), true
 		}
 	case "LASTSERVICESTATEID":
 		if ctx.ServiceStatus != nil {
+			if ctx.ServiceStatus.LastState != domain.ServiceOK && ctx.ServiceStatus.LastState != domain.ServicePending {
+				return strconv.Itoa(int(ctx.ServiceStatus.LastState)), true
+			}
 			return strconv.Itoa(int(ctx.ServiceStatus.LastHardState)), true
+		}
+	case "LASTSERVICEHARDSTATE":
+		if ctx.ServiceStatus != nil {
+			return ctx.ServiceStatus.LastHardState.String(), true
+		}
+	case "LASTSERVICEHARDSTATEID":
+		if ctx.ServiceStatus != nil {
+			return strconv.Itoa(int(ctx.ServiceStatus.LastHardState)), true
+		}
+	case "SERVICEEVENTID":
+		if ctx.ServiceStatus != nil {
+			return strconv.FormatUint(ctx.ServiceStatus.EventID, 10), true
+		}
+	case "LASTSERVICEEVENTID":
+		if ctx.ServiceStatus != nil {
+			return strconv.FormatUint(ctx.ServiceStatus.LastEventID, 10), true
+		}
+	case "SERVICEPROBLEMID":
+		if ctx.ServiceStatus != nil {
+			return strconv.FormatUint(ctx.ServiceStatus.ProblemID, 10), true
+		}
+	case "LASTSERVICEPROBLEMID":
+		if ctx.ServiceStatus != nil {
+			return strconv.FormatUint(ctx.ServiceStatus.LastProblemID, 10), true
+		}
+	case "SERVICECHECKCOMMAND":
+		if ctx.Service != nil && ctx.Service.CheckCommand != "" {
+			return ctx.Service.CheckCommand, true
+		}
+		if ctx.ServiceStatus != nil {
+			return ctx.ServiceStatus.CheckCommand, true
+		}
+	case "SERVICECHECKTYPE":
+		if ctx.ServiceStatus != nil {
+			if ctx.ServiceStatus.CheckType == 1 {
+				return "PASSIVE", true
+			}
+			return "ACTIVE", true
+		}
+	case "SERVICEISVOLATILE":
+		if ctx.Service != nil {
+			if ctx.Service.IsVolatile {
+				return "1", true
+			}
+			return "0", true
+		}
+	case "SERVICEPERCENTCHANGE":
+		if ctx.ServiceStatus != nil {
+			return strconv.FormatFloat(ctx.ServiceStatus.PercentStateChange, 'f', 2, 64), true
+		}
+	case "SERVICEVALUE":
+		if ctx.Service != nil {
+			return strconv.Itoa(ctx.Service.Importance), true
+		}
+	case "SERVICEACKAUTHORNAME":
+		if ctx.AckAuthorName != "" {
+			return ctx.AckAuthorName, true
+		}
+		if ctx.ServiceStatus != nil {
+			return ctx.ServiceStatus.AckAuthor, true
+		}
+	case "SERVICEACKAUTHORALIAS":
+		if ctx.AckAuthorAlias != "" {
+			return ctx.AckAuthorAlias, true
+		}
+		if ctx.ServiceStatus != nil {
+			return ctx.ServiceStatus.AckAuthor, true
 		}
 	case "SERVICEDURATION":
 		if ctx.ServiceStatus != nil && ctx.ServiceStatus.LastStateChange != nil && !ctx.Now.IsZero() {
@@ -1211,6 +1458,39 @@ func lookupServiceMacro(upper string, ctx *Context) (string, bool) {
 				}
 			}
 		}
+	case "SERVICEGROUPNOTES":
+		if ctx.ServiceGroup != nil {
+			return ctx.ServiceGroup.Notes, true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if sgName, okName := firstServiceGroup(ctx); okName {
+				if sg, _ := gl.LookupServiceGroup(sgName); sg != nil {
+					return sg.Notes, true
+				}
+			}
+		}
+	case "SERVICEGROUPNOTESURL":
+		if ctx.ServiceGroup != nil {
+			return ctx.ServiceGroup.NotesURL, true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if sgName, okName := firstServiceGroup(ctx); okName {
+				if sg, _ := gl.LookupServiceGroup(sgName); sg != nil {
+					return sg.NotesURL, true
+				}
+			}
+		}
+	case "SERVICEGROUPACTIONURL":
+		if ctx.ServiceGroup != nil {
+			return ctx.ServiceGroup.ActionURL, true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if sgName, okName := firstServiceGroup(ctx); okName {
+				if sg, _ := gl.LookupServiceGroup(sgName); sg != nil {
+					return sg.ActionURL, true
+				}
+			}
+		}
 	case "SERVICESTATETYPE":
 		if ctx.ServiceStatus != nil {
 			return ctx.ServiceStatus.StateType.String(), true
@@ -1236,6 +1516,22 @@ func lookupContactOrMiscMacro(upper string, ctx *Context) (string, bool) {
 	case "CONTACTPAGER":
 		if ctx.Contact != nil {
 			return ctx.Contact.Pager, true
+		}
+	case "CONTACTADDRESS1", "CONTACTADDRESS2", "CONTACTADDRESS3", "CONTACTADDRESS4", "CONTACTADDRESS5", "CONTACTADDRESS6":
+		if ctx.Contact != nil {
+			idx := int(upper[len(upper)-1] - '1')
+			if idx >= 0 && idx < len(ctx.Contact.Addresses) {
+				return ctx.Contact.Addresses[idx], true
+			}
+			return "", true
+		}
+	case "ADMINEMAIL":
+		if ctx.GlobalSettings != nil {
+			return ctx.GlobalSettings.AdminEmail, true
+		}
+	case "ADMINPAGER":
+		if ctx.GlobalSettings != nil {
+			return ctx.GlobalSettings.AdminPager, true
 		}
 	case "CONTACTGROUPNAME":
 		if ctx.ContactGroup != nil {
@@ -1272,6 +1568,23 @@ func lookupContactOrMiscMacro(upper string, ctx *Context) (string, bool) {
 		return ctx.NotificationComment, true
 	case "NOTIFICATIONAUTHOR":
 		return ctx.NotificationAuthor, true
+	case "NOTIFICATIONAUTHORNAME":
+		if ctx.NotificationAuthorName != "" {
+			return ctx.NotificationAuthorName, true
+		}
+		return ctx.NotificationAuthor, true
+	case "NOTIFICATIONAUTHORALIAS":
+		if ctx.NotificationAuthorAlias != "" {
+			return ctx.NotificationAuthorAlias, true
+		}
+		return ctx.NotificationAuthor, true
+	case "NOTIFICATIONNUMBER":
+		if ctx.ServiceStatus != nil {
+			return strconv.Itoa(ctx.ServiceStatus.NotificationNumber), true
+		}
+		if ctx.HostStatus != nil {
+			return strconv.Itoa(ctx.HostStatus.NotificationNumber), true
+		}
 	case "NOTIFICATIONISESCALATED":
 		if ctx.NotificationIsEscalated {
 			return "1", true
@@ -1279,21 +1592,29 @@ func lookupContactOrMiscMacro(upper string, ctx *Context) (string, bool) {
 		return "0", true
 	case "NOTIFICATIONRECIPIENTS":
 		return ctx.NotificationRecipients, true
+	case "PROCESSSTARTTIME":
+		if !ctx.ProgramStartTime.IsZero() {
+			return strconv.FormatInt(ctx.ProgramStartTime.Unix(), 10), true
+		}
+	case "EVENTSTARTTIME":
+		if !ctx.EventStartTime.IsZero() {
+			return strconv.FormatInt(ctx.EventStartTime.Unix(), 10), true
+		}
 	case "LONGDATETIME":
 		if !ctx.Now.IsZero() {
-			return ctx.Now.UTC().Format(time.RFC3339), true
+			return formatDate(ctx, "long"), true
 		}
 	case "SHORTDATETIME":
 		if !ctx.Now.IsZero() {
-			return ctx.Now.UTC().Format("2006-01-02 15:04:05"), true
+			return formatDate(ctx, "short"), true
 		}
 	case "DATE":
 		if !ctx.Now.IsZero() {
-			return ctx.Now.UTC().Format("2006-01-02"), true
+			return formatDate(ctx, "date"), true
 		}
 	case "TIME":
 		if !ctx.Now.IsZero() {
-			return ctx.Now.UTC().Format("15:04:05"), true
+			return formatDate(ctx, "time"), true
 		}
 	case "TIMET":
 		if !ctx.Now.IsZero() {
@@ -1519,6 +1840,91 @@ func looksLikeWindowsPathBytes(tok []byte) bool {
 		}
 	}
 	return false
+}
+
+func shouldKeepUnknownMacros(ctx *Context) bool {
+	if ctx == nil {
+		return true
+	}
+	if ctx.KeepUnknownMacros != nil {
+		return *ctx.KeepUnknownMacros
+	}
+	if ctx.GlobalSettings != nil && ctx.GlobalSettings.KeepUnknownMacros != nil {
+		return *ctx.GlobalSettings.KeepUnknownMacros
+	}
+	return true
+}
+
+func effectiveLocation(ctx *Context) *time.Location {
+	if ctx != nil {
+		if ctx.Location != nil {
+			return ctx.Location
+		}
+		if ctx.GlobalSettings != nil && strings.TrimSpace(ctx.GlobalSettings.UseTimezone) != "" {
+			if loc, err := timeperiod.ResolveTimezone(ctx.GlobalSettings.UseTimezone); err == nil {
+				return loc
+			}
+		}
+	}
+	return time.UTC
+}
+
+func effectiveDateFormat(ctx *Context) string {
+	if ctx != nil {
+		if s := strings.ToLower(strings.TrimSpace(ctx.DateFormat)); s != "" {
+			return s
+		}
+		if ctx.GlobalSettings != nil {
+			if s := strings.ToLower(strings.TrimSpace(ctx.GlobalSettings.DateFormat)); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func formatDate(ctx *Context, kind string) string {
+	t := ctx.Now.In(effectiveLocation(ctx))
+	df := effectiveDateFormat(ctx)
+	switch kind {
+	case "long":
+		switch df {
+		case "us":
+			return t.Format("Mon Jan 2 15:04:05 MST 2006")
+		case "euro":
+			return t.Format("Mon 2 Jan 15:04:05 MST 2006")
+		case "iso8601":
+			return t.Format("2006-01-02 15:04:05")
+		case "strict-iso8601":
+			return t.Format(time.RFC3339)
+		default:
+			return t.Format(time.RFC3339)
+		}
+	case "short":
+		switch df {
+		case "us":
+			return t.Format("01-02-2006 15:04:05")
+		case "euro":
+			return t.Format("02-01-2006 15:04:05")
+		case "strict-iso8601":
+			return t.Format(time.RFC3339)
+		default:
+			return t.Format("2006-01-02 15:04:05")
+		}
+	case "date":
+		switch df {
+		case "us":
+			return t.Format("01-02-2006")
+		case "euro":
+			return t.Format("02-01-2006")
+		default:
+			return t.Format("2006-01-02")
+		}
+	case "time":
+		return t.Format("15:04:05")
+	default:
+		return t.Format(time.RFC3339)
+	}
 }
 
 func firstHostGroup(ctx *Context) (string, bool) {

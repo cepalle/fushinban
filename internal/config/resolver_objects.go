@@ -133,11 +133,21 @@ func (b *objectBuilder) buildContact(blk *RawBlock) {
 		return
 	}
 	contactErr := func(msg string) { b.addErr("contact:"+name, blk, msg) }
+	var addrs []string
+	for _, key := range []string{"address1", "address2", "address3", "address4", "address5", "address6"} {
+		if v := getStr(blk, key); v != "" {
+			addrs = append(addrs, v)
+		}
+	}
 	b.cfg.Contacts[name] = domain.Contact{
 		Name:                        name,
 		Alias:                       defaultStr(getStr(blk, "alias"), name),
 		Email:                       getStr(blk, "email"),
 		Pager:                       getStr(blk, "pager"),
+		Addresses:                   addrs,
+		MinimumImportance:           parseIntDirAny(blk, []string{"minimum_importance", "minimum_value"}, 0, contactErr),
+		RetainStatusInformation:     getBoolPtr(blk, "retain_status_information", contactErr),
+		RetainNonStatusInformation:  getBoolPtr(blk, "retain_nonstatus_information", contactErr),
 		HostNotificationPeriod:      getStr(blk, "host_notification_period"),
 		ServiceNotificationPeriod:   getStr(blk, "service_notification_period"),
 		HostNotificationOptions:     getList(blk, "host_notification_options"),
@@ -237,6 +247,9 @@ func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
 		Alias:            defaultStr(getStr(blk, "alias"), name),
 		Members:          getList(blk, "members"),
 		HostGroupMembers: getList(blk, "hostgroup_members"),
+		Notes:            getStr(blk, "notes"),
+		NotesURL:         getStr(blk, "notes_url"),
+		ActionURL:        getStr(blk, "action_url"),
 	}
 }
 
@@ -264,6 +277,9 @@ func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
 		Alias:               defaultStr(getStr(blk, "alias"), name),
 		Members:             members,
 		ServiceGroupMembers: getList(blk, "servicegroup_members"),
+		Notes:               getStr(blk, "notes"),
+		NotesURL:            getStr(blk, "notes_url"),
+		ActionURL:           getStr(blk, "action_url"),
 	}
 }
 
@@ -599,11 +615,12 @@ func (b *objectBuilder) buildHost(
 		ContactGroups:              mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
 		FlapDetectionEnabled:       getBool(blk, "flap_detection_enabled", true, hostErr),
 		FlapDetectionOptions:       getList(blk, "flap_detection_options"),
-		StalkingOptions:            getList(blk, "stalking_options"),
+		StalkingOptions:            mergeUniqueLists(getList(blk, "stalking_options"), getList(blk, "stalk_on")),
 		InitialState:               strings.ToLower(getStr(blk, "initial_state")),
 		LowFlapThreshold:           parseFloatDir(blk, "low_flap_threshold", 5, hostErr),
 		HighFlapThreshold:          parseFloatDir(blk, "high_flap_threshold", 20, hostErr),
 		BusinessImpact:             domain.BusinessImpact(biVal).Clamp(),
+		Importance:                 parseIntDirAny(blk, []string{"importance", "hourly_value"}, 0, hostErr),
 		Realm:                      getStr(blk, "realm"),
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),

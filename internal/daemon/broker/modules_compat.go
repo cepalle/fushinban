@@ -271,13 +271,25 @@ func (w *rotatingAppendFile) writeLines(lines []string) error {
 }
 
 func (w *rotatingAppendFile) rotateLocked() error {
+	return w.rotateToLocked(w.base + ".1")
+}
+
+func (w *rotatingAppendFile) rotateTo(archiveName string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.buf == nil {
+		return errors.New("append file is closed")
+	}
+	return w.rotateToLocked(archiveName)
+}
+
+func (w *rotatingAppendFile) rotateToLocked(backup string) error {
 	if err := w.buf.Flush(); err != nil {
 		return err
 	}
 	if err := w.file.Close(); err != nil {
 		return err
 	}
-	backup := w.base + ".1"
 	if err := w.root.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -321,10 +333,49 @@ func (w *rotatingAppendFile) close() error {
 	return errors.Join(errs...)
 }
 
-// --- 1. status-dat module (Nagios 3/4 status.dat snapshot writer) ---
+// --- 1. status-dat module (Nagios 4.5 status.dat snapshot writer) ---
+
+// ProgramStatusSnapshot holds live global engine fields rendered into
+// status.dat programstatus {} and retention.dat program {}.
+type ProgramStatusSnapshot struct {
+	PID                         int
+	ProgramStart                time.Time
+	LastCommandCheck            time.Time
+	EnableNotifications         bool
+	ActiveServiceChecksEnabled  bool
+	PassiveServiceChecksEnabled bool
+	ActiveHostChecksEnabled     bool
+	PassiveHostChecksEnabled    bool
+	EnableEventHandlers         bool
+	EnableFlapDetection         bool
+	ProcessPerformanceData      bool
+	ObsessOverHosts             bool
+	ObsessOverServices          bool
+	CheckHostFreshness          bool
+	CheckServiceFreshness       bool
+	GlobalHostEventHandler      string
+	GlobalServiceEventHandler   string
+	CheckWorkers                int
+}
+
+func defaultProgramStatusSnapshot(startedAt, _ time.Time) ProgramStatusSnapshot {
+	return ProgramStatusSnapshot{
+		PID:                         os.Getpid(),
+		ProgramStart:                startedAt,
+		EnableNotifications:         true,
+		ActiveServiceChecksEnabled:  true,
+		PassiveServiceChecksEnabled: true,
+		ActiveHostChecksEnabled:     true,
+		PassiveHostChecksEnabled:    true,
+		EnableEventHandlers:         true,
+		EnableFlapDetection:         true,
+		ProcessPerformanceData:      true,
+	}
+}
 
 type statusDatModule struct {
 	mu        sync.Mutex
+	broker    *Daemon
 	root      *os.Root
 	base      string
 	version   string
@@ -333,13 +384,24 @@ type statusDatModule struct {
 	lastFlush time.Time
 	dirty     bool
 	nowFn     func() time.Time
+	programFn func() ProgramStatusSnapshot
+	contacts  []domain.Contact
 	hosts     map[string]domain.HostStatus
 	services  map[domain.ServiceKey]domain.ServiceStatus
 	downtimes map[string]domain.Downtime
 	comments  map[string]domain.Comment
+
+	stopCh chan struct{}
+	wg     sync.WaitGroup
 }
 
 func (m *statusDatModule) Name() string { return "status-dat" }
+
+func (m *statusDatModule) setBroker(d *Daemon) {
+	m.mu.Lock()
+	m.broker = d
+	m.mu.Unlock()
+}
 
 func (m *statusDatModule) now() time.Time {
 	if m.nowFn != nil {
@@ -348,7 +410,7 @@ func (m *statusDatModule) now() time.Time {
 	return time.Now().UTC()
 }
 
-func (m *statusDatModule) Init(_ context.Context, cfg map[string]any) error {
+func (m *statusDatModule) Init(ctx context.Context, cfg map[string]any) error {
 	root, base, err := openConfinedPath(cfgString(cfg, "path"), m.Name())
 	if err != nil {
 		return err
@@ -378,11 +440,47 @@ func (m *statusDatModule) Init(_ context.Context, cfg map[string]any) error {
 	m.services = make(map[domain.ServiceKey]domain.ServiceStatus)
 	m.downtimes = make(map[string]domain.Downtime)
 	m.comments = make(map[string]domain.Comment)
+	brk := m.broker
+	if interval > 0 {
+		stopCh := make(chan struct{})
+		m.stopCh = stopCh
+		m.wg.Add(1)
+		go m.runTicker(interval, stopCh)
+	}
 	m.mu.Unlock()
+
+	if brk != nil {
+		fetchCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		obj, ferr := brk.GetConfigObjects(fetchCtx)
+		cancel()
+		if ferr == nil && len(obj) > 0 {
+			m.mu.Lock()
+			m.contacts = decodeConfigSlice[domain.Contact](obj, "contacts")
+			m.mu.Unlock()
+		}
+	}
 	return nil
 }
 
-func (m *statusDatModule) HandleBroks(_ context.Context, broks []domain.Brok) error {
+func (m *statusDatModule) runTicker(interval time.Duration, stopCh <-chan struct{}) {
+	defer m.wg.Done()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-t.C:
+			m.mu.Lock()
+			if m.root != nil {
+				_ = m.flushLocked(m.now())
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *statusDatModule) HandleBroks(ctx context.Context, broks []domain.Brok) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.root == nil {
@@ -453,6 +551,19 @@ func (m *statusDatModule) HandleBroks(_ context.Context, broks []domain.Brok) er
 				delete(m.comments, del.ID)
 				changed = true
 			}
+		case domain.BrokConfigSnapshot:
+			if m.broker != nil {
+				brk := m.broker
+				m.mu.Unlock()
+				fetchCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+				obj, ferr := brk.GetConfigObjects(fetchCtx)
+				cancel()
+				m.mu.Lock()
+				if ferr == nil && len(obj) > 0 {
+					m.contacts = decodeConfigSlice[domain.Contact](obj, "contacts")
+					changed = true
+				}
+			}
 		default:
 		}
 	}
@@ -483,10 +594,67 @@ func (m *statusDatModule) flushLocked(now time.Time) error {
 func (m *statusDatModule) renderLocked(now time.Time) []byte {
 	var buf bytes.Buffer
 	nowUnix := now.Unix()
+	ps := defaultProgramStatusSnapshot(m.startedAt, now)
+	if m.programFn != nil {
+		ps = m.programFn()
+	}
+	if ps.ProgramStart.IsZero() {
+		ps.ProgramStart = m.startedAt
+	}
+	if ps.PID <= 0 {
+		ps.PID = os.Getpid()
+	}
+	lastCmdCheck := int64(0)
+	if !ps.LastCommandCheck.IsZero() {
+		lastCmdCheck = ps.LastCommandCheck.UTC().Unix()
+	}
 	fmt.Fprintf(&buf, "info {\n\tcreated=%d\n\tversion=%s\n\tlast_update_check=%d\n\t}\n\n",
 		nowUnix, m.version, nowUnix)
-	fmt.Fprintf(&buf, "programstatus {\n\tmodified_host_attributes=0\n\tmodified_service_attributes=0\n\tdaemon_mode=1\n\tprogram_start=%d\n\tlast_alive=%d\n\tis_currently_running=1\n\tenable_notifications=1\n\tactive_service_checks_enabled=1\n\tpassive_service_checks_enabled=1\n\tactive_host_checks_enabled=1\n\tpassive_host_checks_enabled=1\n\tenable_event_handlers=1\n\tenable_flap_detection=1\n\tprocess_performance_data=1\n\t}\n\n",
-		m.startedAt.Unix(), nowUnix)
+	fmt.Fprintf(&buf, "programstatus {\n"+
+		"\tmodified_host_attributes=0\n"+
+		"\tmodified_service_attributes=0\n"+
+		"\tnagios_pid=%d\n"+
+		"\tdaemon_mode=1\n"+
+		"\tprogram_start=%d\n"+
+		"\tlast_alive=%d\n"+
+		"\tlast_command_check=%d\n"+
+		"\tis_currently_running=1\n"+
+		"\tenable_notifications=%d\n"+
+		"\tactive_service_checks_enabled=%d\n"+
+		"\tpassive_service_checks_enabled=%d\n"+
+		"\tactive_host_checks_enabled=%d\n"+
+		"\tpassive_host_checks_enabled=%d\n"+
+		"\tenable_event_handlers=%d\n"+
+		"\tenable_flap_detection=%d\n"+
+		"\tprocess_performance_data=%d\n"+
+		"\tobsess_over_hosts=%d\n"+
+		"\tobsess_over_services=%d\n"+
+		"\tcheck_host_freshness=%d\n"+
+		"\tcheck_service_freshness=%d\n"+
+		"\tglobal_host_event_handler=%s\n"+
+		"\tglobal_service_event_handler=%s\n"+
+		"\tcheck_workers=%d\n"+
+		"\t}\n\n",
+		ps.PID,
+		ps.ProgramStart.UTC().Unix(),
+		nowUnix,
+		lastCmdCheck,
+		boolInt(ps.EnableNotifications),
+		boolInt(ps.ActiveServiceChecksEnabled),
+		boolInt(ps.PassiveServiceChecksEnabled),
+		boolInt(ps.ActiveHostChecksEnabled),
+		boolInt(ps.PassiveHostChecksEnabled),
+		boolInt(ps.EnableEventHandlers),
+		boolInt(ps.EnableFlapDetection),
+		boolInt(ps.ProcessPerformanceData),
+		boolInt(ps.ObsessOverHosts),
+		boolInt(ps.ObsessOverServices),
+		boolInt(ps.CheckHostFreshness),
+		boolInt(ps.CheckServiceFreshness),
+		sanitizeOneLine(ps.GlobalHostEventHandler),
+		sanitizeOneLine(ps.GlobalServiceEventHandler),
+		ps.CheckWorkers,
+	)
 
 	hostNames := make([]string, 0, len(m.hosts))
 	for name := range m.hosts {
@@ -495,13 +663,25 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 	sort.Strings(hostNames)
 	for _, name := range hostNames {
 		h := m.hosts[name]
+		ackType := h.AckType
+		if h.Acknowledged && ackType == 0 {
+			ackType = 1
+		}
 		fmt.Fprintf(&buf, "hoststatus {\n"+
 			"\thost_name=%s\n"+
+			"\tmodified_attributes=%d\n"+
+			"\tcheck_command=%s\n"+
+			"\tevent_handler=%s\n"+
 			"\tcurrent_state=%d\n"+
 			"\tstate_type=%d\n"+
+			"\tcheck_type=%d\n"+
 			"\tcurrent_attempt=%d\n"+
 			"\tmax_attempts=%d\n"+
 			"\thas_been_checked=%d\n"+
+			"\tcurrent_event_id=%d\n"+
+			"\tlast_event_id=%d\n"+
+			"\tcurrent_problem_id=%d\n"+
+			"\tlast_problem_id=%d\n"+
 			"\tlast_check=%d\n"+
 			"\tnext_check=%d\n"+
 			"\tlast_state_change=%d\n"+
@@ -510,6 +690,7 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 			"\tlast_notification=%d\n"+
 			"\tcurrent_notification_number=%d\n"+
 			"\tproblem_has_been_acknowledged=%d\n"+
+			"\tacknowledgement_type=%d\n"+
 			"\tscheduled_downtime_depth=%d\n"+
 			"\tactive_checks_enabled=%d\n"+
 			"\tpassive_checks_enabled=%d\n"+
@@ -525,11 +706,19 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 			"\tlast_update=%d\n"+
 			"\t}\n\n",
 			sanitizeOneLine(h.Name),
+			h.ModifiedAttributes,
+			sanitizeOneLine(h.CheckCommand),
+			sanitizeOneLine(h.EventHandler),
 			int(h.State),
 			int(h.StateType),
+			h.CheckType,
 			h.Attempt,
 			h.MaxAttempts,
 			boolInt(h.LastCheck != nil && !h.LastCheck.IsZero()),
+			h.EventID,
+			h.LastEventID,
+			h.ProblemID,
+			h.LastProblemID,
 			unixOrZero(h.LastCheck),
 			unixOrZero(h.NextCheck),
 			unixOrZero(h.LastStateChange),
@@ -538,6 +727,7 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 			unixOrZero(h.LastNotification),
 			h.NotificationNumber,
 			boolInt(h.Acknowledged),
+			ackType,
 			h.DowntimeDepth,
 			boolInt(h.ActiveChecksEnabled),
 			boolInt(h.PassiveChecksEnabled),
@@ -566,15 +756,27 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 	})
 	for _, k := range svcKeys {
 		s := m.services[k]
+		ackType := s.AckType
+		if s.Acknowledged && ackType == 0 {
+			ackType = 1
+		}
 		fmt.Fprintf(&buf, "servicestatus {\n"+
 			"\thost_name=%s\n"+
 			"\tservice_description=%s\n"+
 			"\tdisplay_name=%s\n"+
+			"\tmodified_attributes=%d\n"+
+			"\tcheck_command=%s\n"+
+			"\tevent_handler=%s\n"+
 			"\tcurrent_state=%d\n"+
 			"\tstate_type=%d\n"+
+			"\tcheck_type=%d\n"+
 			"\tcurrent_attempt=%d\n"+
 			"\tmax_attempts=%d\n"+
 			"\thas_been_checked=%d\n"+
+			"\tcurrent_event_id=%d\n"+
+			"\tlast_event_id=%d\n"+
+			"\tcurrent_problem_id=%d\n"+
+			"\tlast_problem_id=%d\n"+
 			"\tlast_check=%d\n"+
 			"\tnext_check=%d\n"+
 			"\tlast_state_change=%d\n"+
@@ -583,6 +785,7 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 			"\tlast_notification=%d\n"+
 			"\tcurrent_notification_number=%d\n"+
 			"\tproblem_has_been_acknowledged=%d\n"+
+			"\tacknowledgement_type=%d\n"+
 			"\tscheduled_downtime_depth=%d\n"+
 			"\tactive_checks_enabled=%d\n"+
 			"\tpassive_checks_enabled=%d\n"+
@@ -600,11 +803,19 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 			sanitizeOneLine(s.HostName),
 			sanitizeOneLine(s.Description),
 			sanitizeOneLine(s.DisplayName),
+			s.ModifiedAttributes,
+			sanitizeOneLine(s.CheckCommand),
+			sanitizeOneLine(s.EventHandler),
 			int(s.State),
 			int(s.StateType),
+			s.CheckType,
 			s.Attempt,
 			s.MaxAttempts,
 			boolInt(s.LastCheck != nil && !s.LastCheck.IsZero()),
+			s.EventID,
+			s.LastEventID,
+			s.ProblemID,
+			s.LastProblemID,
 			unixOrZero(s.LastCheck),
 			unixOrZero(s.NextCheck),
 			unixOrZero(s.LastStateChange),
@@ -613,6 +824,7 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 			unixOrZero(s.LastNotification),
 			s.NotificationNumber,
 			boolInt(s.Acknowledged),
+			ackType,
 			s.DowntimeDepth,
 			boolInt(s.ActiveChecksEnabled),
 			boolInt(s.PassiveChecksEnabled),
@@ -626,6 +838,29 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 			escapeStatusLongOutput(s.LongOutput),
 			sanitizeOneLine(s.PerfdataRaw),
 			nowUnix,
+		)
+	}
+
+	contacts := append([]domain.Contact(nil), m.contacts...)
+	sort.Slice(contacts, func(i, j int) bool { return contacts[i].Name < contacts[j].Name })
+	for _, c := range contacts {
+		fmt.Fprintf(&buf, "contactstatus {\n"+
+			"\tcontact_name=%s\n"+
+			"\tmodified_attributes=0\n"+
+			"\tmodified_host_attributes=0\n"+
+			"\tmodified_service_attributes=0\n"+
+			"\thost_notification_period=%s\n"+
+			"\tservice_notification_period=%s\n"+
+			"\tlast_host_notification=0\n"+
+			"\tlast_service_notification=0\n"+
+			"\thost_notifications_enabled=%d\n"+
+			"\tservice_notifications_enabled=%d\n"+
+			"\t}\n\n",
+			sanitizeOneLine(c.Name),
+			sanitizeOneLine(c.HostNotificationPeriod),
+			sanitizeOneLine(c.ServiceNotificationPeriod),
+			boolInt(c.HostNotificationsEnabled),
+			boolInt(c.ServiceNotificationsEnabled),
 		)
 	}
 
@@ -671,6 +906,15 @@ func (m *statusDatModule) renderLocked(now time.Time) []byte {
 
 func (m *statusDatModule) Close() error {
 	m.mu.Lock()
+	stopCh := m.stopCh
+	m.stopCh = nil
+	m.mu.Unlock()
+	if stopCh != nil {
+		close(stopCh)
+	}
+	m.wg.Wait()
+
+	m.mu.Lock()
 	defer m.mu.Unlock()
 	var errs []error
 	if m.root != nil && m.dirty {
@@ -687,11 +931,20 @@ func (m *statusDatModule) Close() error {
 	return errors.Join(errs...)
 }
 
-// --- 2. nagios-log / simple-log module ---
+// --- 2. nagios-log / simple-log module (Nagios 4.5 format + time-based rotation) ---
 
 type nagiosLogModule struct {
-	name string
-	out  *rotatingAppendFile
+	mu              sync.Mutex
+	name            string
+	out             *rotatingAppendFile
+	rotationMethod  string // "n" | "h" | "d" | "w" | "m"
+	lastBucket      string
+	initialLogged   bool
+	nowFn           func() time.Time
+	hosts           map[string]domain.HostStatus
+	services        map[domain.ServiceKey]domain.ServiceStatus
+	lastPassiveHost map[string]int64
+	lastPassiveSvc  map[domain.ServiceKey]int64
 }
 
 func (m *nagiosLogModule) Name() string {
@@ -699,6 +952,62 @@ func (m *nagiosLogModule) Name() string {
 		return m.name
 	}
 	return "nagios-log"
+}
+
+func (m *nagiosLogModule) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func normalizeLogRotationMethod(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "n", "none":
+		return "n", nil
+	case "h", "hourly":
+		return "h", nil
+	case "d", "daily":
+		return "d", nil
+	case "w", "weekly":
+		return "w", nil
+	case "m", "monthly":
+		return "m", nil
+	default:
+		return "", fmt.Errorf("invalid log_rotation_method %q (expected n, h, d, w, or m)", raw)
+	}
+}
+
+func logRotationBucket(method string, t time.Time) string {
+	u := t.UTC()
+	switch method {
+	case "h":
+		return u.Format("2006-01-02-15")
+	case "d":
+		return u.Format("2006-01-02")
+	case "w":
+		y, w := u.ISOWeek()
+		return fmt.Sprintf("%04d-W%02d", y, w)
+	case "m":
+		return u.Format("2006-01")
+	default:
+		return ""
+	}
+}
+
+func logRotationLabel(method string) string {
+	switch method {
+	case "h":
+		return "HOURLY"
+	case "d":
+		return "DAILY"
+	case "w":
+		return "WEEKLY"
+	case "m":
+		return "MONTHLY"
+	default:
+		return "NONE"
+	}
 }
 
 func (m *nagiosLogModule) Init(_ context.Context, cfg map[string]any) error {
@@ -709,22 +1018,198 @@ func (m *nagiosLogModule) Init(_ context.Context, cfg map[string]any) error {
 	if maxBytes < 0 {
 		return errors.New("nagios-log module max_bytes must be >= 0")
 	}
+	rotMethod, err := normalizeLogRotationMethod(cfgString(cfg, "log_rotation_method", "rotation_method"))
+	if err != nil {
+		return err
+	}
 	out, err := openRotatingAppendFile(cfgString(cfg, "path"), m.Name(), maxBytes)
 	if err != nil {
 		return err
 	}
+	m.mu.Lock()
 	m.out = out
+	m.rotationMethod = rotMethod
+	m.lastBucket = logRotationBucket(rotMethod, m.now())
+	m.initialLogged = false
+	m.hosts = make(map[string]domain.HostStatus)
+	m.services = make(map[domain.ServiceKey]domain.ServiceStatus)
+	m.lastPassiveHost = make(map[string]int64)
+	m.lastPassiveSvc = make(map[domain.ServiceKey]int64)
+	m.mu.Unlock()
 	return nil
 }
 
-func (m *nagiosLogModule) HandleBroks(_ context.Context, broks []domain.Brok) error {
+func (m *nagiosLogModule) maybeRotateByTimeLocked(ts time.Time) error {
+	if m.rotationMethod == "n" || m.out == nil {
+		return nil
+	}
+	bucket := logRotationBucket(m.rotationMethod, ts)
+	if m.lastBucket == "" {
+		m.lastBucket = bucket
+		return nil
+	}
+	if bucket == m.lastBucket {
+		return nil
+	}
+	archiveName := fmt.Sprintf("nagios-%s.log", ts.UTC().Format("01-02-2006-15"))
+	if err := m.out.rotateTo(archiveName); err != nil {
+		return err
+	}
+	m.lastBucket = bucket
+
+	var lines []string
+	lines = append(lines, fmt.Sprintf("[%d] LOG ROTATION: %s", ts.UTC().Unix(), logRotationLabel(m.rotationMethod)))
+	lines = append(lines, m.snapshotStateLinesLocked("CURRENT", ts)...)
+	return m.out.writeLines(lines)
+}
+
+func (m *nagiosLogModule) snapshotStateLinesLocked(prefix string, ts time.Time) []string {
+	var lines []string
+	unix := ts.UTC().Unix()
+	hostNames := make([]string, 0, len(m.hosts))
+	for name := range m.hosts {
+		hostNames = append(hostNames, name)
+	}
+	sort.Strings(hostNames)
+	for _, name := range hostNames {
+		h := m.hosts[name]
+		lines = append(lines, fmt.Sprintf("[%d] %s HOST STATE: %s;%s;%s;%d;%s",
+			unix, prefix,
+			sanitizeLogField(h.Name),
+			sanitizeLogField(strings.ToUpper(h.State.String())),
+			h.StateType.String(),
+			h.Attempt,
+			sanitizeOneLine(h.Output),
+		))
+	}
+	svcKeys := make([]domain.ServiceKey, 0, len(m.services))
+	for k := range m.services {
+		svcKeys = append(svcKeys, k)
+	}
+	sort.Slice(svcKeys, func(i, j int) bool {
+		if svcKeys[i].HostName != svcKeys[j].HostName {
+			return svcKeys[i].HostName < svcKeys[j].HostName
+		}
+		return svcKeys[i].Description < svcKeys[j].Description
+	})
+	for _, k := range svcKeys {
+		s := m.services[k]
+		lines = append(lines, fmt.Sprintf("[%d] %s SERVICE STATE: %s;%s;%s;%s;%d;%s",
+			unix, prefix,
+			sanitizeLogField(s.HostName),
+			sanitizeLogField(s.Description),
+			sanitizeLogField(strings.ToUpper(s.State.String())),
+			s.StateType.String(),
+			s.Attempt,
+			sanitizeOneLine(s.Output),
+		))
+	}
+	return lines
+}
+
+// LogExternalCommand appends a Nagios 4 EXTERNAL COMMAND line.
+func (m *nagiosLogModule) LogExternalCommand(raw string, ts time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if m.out == nil {
 		return errors.New("nagios-log module not initialized")
 	}
+	if ts.IsZero() {
+		ts = m.now()
+	}
+	if err := m.maybeRotateByTimeLocked(ts); err != nil {
+		return err
+	}
+	line := fmt.Sprintf("[%d] EXTERNAL COMMAND: %s", ts.UTC().Unix(), sanitizeOneLine(strings.TrimSpace(raw)))
+	return m.out.writeLines([]string{line})
+}
+
+// LogLifecycle appends a Nagios 4 RESTART / SHUTDOWN lifecycle message.
+func (m *nagiosLogModule) LogLifecycle(kind string, ts time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.out == nil {
+		return errors.New("nagios-log module not initialized")
+	}
+	if ts.IsZero() {
+		ts = m.now()
+	}
+	if err := m.maybeRotateByTimeLocked(ts); err != nil {
+		return err
+	}
+	label := strings.ToUpper(strings.TrimSpace(kind))
+	line := fmt.Sprintf("[%d] %s", ts.UTC().Unix(), sanitizeOneLine(label))
+	return m.out.writeLines([]string{line})
+}
+
+func (m *nagiosLogModule) HandleBroks(_ context.Context, broks []domain.Brok) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.out == nil {
+		return errors.New("nagios-log module not initialized")
+	}
+	if len(broks) == 0 {
+		return nil
+	}
+	nowTS := m.now()
+	if err := m.maybeRotateByTimeLocked(nowTS); err != nil {
+		return err
+	}
 	var lines []string
 	for _, b := range broks {
-		if line, ok := formatNagiosLogLine(b); ok {
-			lines = append(lines, line)
+		switch b.Type {
+		case domain.BrokInitialSync:
+			var p domain.InitialSyncPayload
+			if err := json.Unmarshal(b.Payload, &p); err != nil {
+				continue
+			}
+			for _, h := range p.Hosts {
+				m.hosts[h.Name] = h
+			}
+			for _, s := range p.Services {
+				m.services[s.Key()] = s
+			}
+			if !m.initialLogged {
+				ts := b.Timestamp
+				if ts.IsZero() {
+					ts = nowTS
+				}
+				lines = append(lines, m.snapshotStateLinesLocked("INITIAL", ts)...)
+				m.initialLogged = true
+			}
+		case domain.BrokHostStatus:
+			var h domain.HostStatus
+			if err := json.Unmarshal(b.Payload, &h); err != nil || h.Name == "" {
+				continue
+			}
+			m.hosts[h.Name] = h
+			if h.CheckType == 1 && h.LastCheck != nil && !h.LastCheck.IsZero() {
+				lc := h.LastCheck.UTC().Unix()
+				if prev, ok := m.lastPassiveHost[h.Name]; !ok || prev != lc {
+					m.lastPassiveHost[h.Name] = lc
+					lines = append(lines, fmt.Sprintf("[%d] PASSIVE HOST CHECK: %s;%d;%s",
+						lc, sanitizeLogField(h.Name), int(h.State), sanitizeOneLine(h.Output)))
+				}
+			}
+		case domain.BrokServiceStatus:
+			var s domain.ServiceStatus
+			if err := json.Unmarshal(b.Payload, &s); err != nil || s.HostName == "" || s.Description == "" {
+				continue
+			}
+			k := s.Key()
+			m.services[k] = s
+			if s.CheckType == 1 && s.LastCheck != nil && !s.LastCheck.IsZero() {
+				lc := s.LastCheck.UTC().Unix()
+				if prev, ok := m.lastPassiveSvc[k]; !ok || prev != lc {
+					m.lastPassiveSvc[k] = lc
+					lines = append(lines, fmt.Sprintf("[%d] PASSIVE SERVICE CHECK: %s;%s;%d;%s",
+						lc, sanitizeLogField(s.HostName), sanitizeLogField(s.Description), int(s.State), sanitizeOneLine(s.Output)))
+				}
+			}
+		default:
+			if line, ok := formatNagiosLogLine(b); ok {
+				lines = append(lines, line)
+			}
 		}
 	}
 	return m.out.writeLines(lines)
@@ -769,6 +1254,31 @@ func formatNagiosLogLine(b domain.Brok) (string, bool) {
 		ts := n.OccurredAt
 		if ts.IsZero() {
 			ts = b.Timestamp
+		}
+		switch strings.ToUpper(strings.TrimSpace(n.NotificationType)) {
+		case domain.NotificationFlappingStart, domain.NotificationFlappingStop, domain.NotificationFlappingDisabled:
+			action := "STARTED"
+			switch strings.ToUpper(strings.TrimSpace(n.NotificationType)) {
+			case domain.NotificationFlappingStop:
+				action = "STOPPED"
+			case domain.NotificationFlappingDisabled:
+				action = "DISABLED"
+			}
+			if n.ObjectType == domain.ObjectService || n.ServiceDesc != "" {
+				return fmt.Sprintf("[%d] SERVICE FLAPPING ALERT: %s;%s;%s;%s",
+					ts.UTC().Unix(),
+					sanitizeLogField(n.HostName),
+					sanitizeLogField(n.ServiceDesc),
+					action,
+					sanitizeOneLine(n.Output),
+				), true
+			}
+			return fmt.Sprintf("[%d] HOST FLAPPING ALERT: %s;%s;%s",
+				ts.UTC().Unix(),
+				sanitizeLogField(n.HostName),
+				action,
+				sanitizeOneLine(n.Output),
+			), true
 		}
 		stateLabel := sanitizeLogField(strings.ToUpper(n.State))
 		if n.NotificationType != "" && n.NotificationType != domain.NotificationProblem {

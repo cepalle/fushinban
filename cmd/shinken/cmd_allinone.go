@@ -28,6 +28,8 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	notifierCfg := addNotifierFlags(fs)
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	checkResultPath := fs.String("check-result-path", envStr("SHINKEN_CHECK_RESULT_PATH", ""), "optional Nagios check_result_path spool directory to watch")
+	querySocket := fs.String("query-socket", envStr("SHINKEN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path (nagios.qh)")
+	useTimezone := fs.String("use-timezone", envStr("SHINKEN_USE_TIMEZONE", ""), "optional IANA timezone override (Nagios use_timezone)")
 	rpcBase := fs.Int("rpc-base-port", envInt("SHINKEN_RPC_BASE_PORT", 17770), "base loopback RPC port (0=ephemeral)")
 	retCfg := addRetentionFlags(fs)
 	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "poller worker count")
@@ -48,6 +50,9 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return err
 	}
 	slog.SetDefault(logger)
+	if err := applyTimezoneOverride(*useTimezone, logger); err != nil {
+		return err
+	}
 
 	enabledModules, moduleConfigs, err := modCfg.parse()
 	if err != nil {
@@ -179,10 +184,15 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		httpServers = append(httpServers, *pprofSrv)
 	}
 
+	var auxListeners []managedAuxListener
+	if qhAux := setupQueryHandlerAuxListener(*querySocket, aio.Broker, logger); qhAux != nil {
+		auxListeners = append(auxListeners, *qhAux)
+	}
+
 	return runOrderedLifecycle(
 		ctx,
 		httpServers,
-		nil,
+		auxListeners,
 		func(runCtx context.Context) error {
 			stopSIGHUP := startSIGHUPReloader(runCtx, logger, func(rCtx context.Context) (string, error) {
 				resp, rErr := aio.Arbiter.Reload(rCtx)

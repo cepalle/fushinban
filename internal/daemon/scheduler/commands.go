@@ -62,6 +62,10 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	}
 
 	execErr := d.dispatchCommandLocked(cmd, pre, now, &pending, &raised, &outcomes)
+	if len(d.pendingNotifStalk) > 0 {
+		pending = append(pending, d.pendingNotifStalk...)
+		d.pendingNotifStalk = nil
+	}
 	shedLogs := d.collectShedAlertLogsLocked(raised)
 	d.syncQueueStatsLocked()
 	var restartHook, shutdownHook func()
@@ -150,7 +154,7 @@ func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, pre *precompu
 	case domain.CmdEnableEventHandler, domain.CmdDisableEventHandler:
 		return d.cmdSetBoolFlagLocked(cmd, now, pending, func(st *domain.HostStatus) { st.EventHandlerEnabled = cmd.Kind == domain.CmdEnableEventHandler }, func(st *domain.ServiceStatus) { st.EventHandlerEnabled = cmd.Kind == domain.CmdEnableEventHandler })
 	case domain.CmdEnableFlapDetection, domain.CmdDisableFlapDetection:
-		return d.cmdSetFlapDetectionLocked(cmd, cmd.Kind == domain.CmdEnableFlapDetection, now, pending)
+		return d.cmdSetFlapDetectionWithAlertsLocked(cmd, cmd.Kind == domain.CmdEnableFlapDetection, now, pending, raised)
 	case domain.CmdSendCustomNotification:
 		return d.cmdSendCustomNotificationLocked(cmd, now, raised)
 	case domain.CmdChangeCheckInterval:
@@ -159,6 +163,9 @@ func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, pre *precompu
 		return d.cmdPassiveCheckResultLocked(cmd, pre, now, pending, raised, outcomes)
 	default:
 		if handled, err := d.dispatchExtendedCommandLocked(cmd, now, pending, raised, outcomes); handled {
+			return err
+		}
+		if handled, err := d.dispatchNagios4CommandLocked(cmd, now, pending, raised); handled {
 			return err
 		}
 		return fmt.Errorf("unsupported command %q", cmd.Kind)
@@ -314,9 +321,14 @@ func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time,
 		CreatedAt:   now,
 		ExpiresAt:   expiresAt,
 	}
+	ackType := 1
+	if cmd.Sticky {
+		ackType = 2
+	}
 	if cmd.ObjectType == domain.ObjectHost {
 		st := d.hosts[cmd.HostName]
 		st.Acknowledged = true
+		st.AckType = ackType
 		st.AckAuthor = cmd.Author
 		st.AckComment = cmd.Comment
 		st.UpdatedAt = now
@@ -336,6 +348,7 @@ func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time,
 		return fmt.Errorf("%w: unknown service %s", ErrNotFound, key.String())
 	}
 	st.Acknowledged = true
+	st.AckType = ackType
 	st.AckAuthor = cmd.Author
 	st.AckComment = cmd.Comment
 	st.UpdatedAt = now
@@ -406,6 +419,7 @@ func (d *Daemon) cmdRemoveAckLocked(cmd domain.ExternalCommand, now time.Time, p
 	if cmd.ObjectType == domain.ObjectHost {
 		if st, ok := d.hosts[cmd.HostName]; ok {
 			st.Acknowledged = false
+			st.AckType = 0
 			st.AckAuthor = ""
 			st.AckComment = ""
 			st.UpdatedAt = now
@@ -418,6 +432,7 @@ func (d *Daemon) cmdRemoveAckLocked(cmd domain.ExternalCommand, now time.Time, p
 			return fmt.Errorf("%w: unknown service %s", ErrNotFound, key.String())
 		}
 		st.Acknowledged = false
+		st.AckType = 0
 		st.AckAuthor = ""
 		st.AckComment = ""
 		st.UpdatedAt = now
@@ -831,7 +846,7 @@ func (d *Daemon) cmdSetBoolFlagLocked(cmd domain.ExternalCommand, now time.Time,
 	return nil
 }
 
-func (d *Daemon) cmdSetFlapDetectionLocked(cmd domain.ExternalCommand, enabled bool, now time.Time, pending *[]pendingBrok) error {
+func (d *Daemon) cmdSetFlapDetectionWithAlertsLocked(cmd domain.ExternalCommand, enabled bool, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert) error {
 	cfg, err := d.requireOwnedHostLocked(cmd.HostName)
 	if err != nil {
 		return err
@@ -840,12 +855,21 @@ func (d *Daemon) cmdSetFlapDetectionLocked(cmd domain.ExternalCommand, enabled b
 		cfg.FlapDetectionEnabled = enabled
 		d.hostCfg[cmd.HostName] = cfg
 		st := d.hosts[cmd.HostName]
+		wasFlapping := st.Flapping
 		if !enabled {
 			st.Flapping = false
 			st.PercentStateChange = 0
 		}
+		st.ModifiedAttributes |= modAttrFlapDetectionEnabled
 		st.UpdatedAt = now
 		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
+		if !enabled && wasFlapping && raised != nil && st.NotificationsEnabled && !st.InDowntime &&
+			(cfg.NotificationPeriod == "" || d.periods == nil || d.periods.IsActive(cfg.NotificationPeriod, now)) &&
+			fsm.OptionAllowed(cfg.NotificationOptions, "f") {
+			d.enqueueHostNotificationsLocked(cfg, st, fsm.NotificationEvent{
+				Type: domain.NotificationFlappingDisabled, State: st.State.String(), Output: "Flap detection disabled",
+			}, "", "", now, raised)
+		}
 		return nil
 	}
 	key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
@@ -856,12 +880,21 @@ func (d *Daemon) cmdSetFlapDetectionLocked(cmd domain.ExternalCommand, enabled b
 	}
 	svcCfg.FlapDetectionEnabled = enabled
 	d.svcCfg[key] = svcCfg
+	wasFlapping := st.Flapping
 	if !enabled {
 		st.Flapping = false
 		st.PercentStateChange = 0
 	}
+	st.ModifiedAttributes |= modAttrFlapDetectionEnabled
 	st.UpdatedAt = now
 	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
+	if !enabled && wasFlapping && raised != nil && st.NotificationsEnabled && !st.InDowntime &&
+		(svcCfg.NotificationPeriod == "" || d.periods == nil || d.periods.IsActive(svcCfg.NotificationPeriod, now)) &&
+		fsm.OptionAllowed(svcCfg.NotificationOptions, "f") {
+		d.enqueueServiceNotificationsLocked(svcCfg, st, fsm.NotificationEvent{
+			Type: domain.NotificationFlappingDisabled, State: st.State.String(), Output: "Flap detection disabled",
+		}, "", "", now, raised)
+	}
 	return nil
 }
 

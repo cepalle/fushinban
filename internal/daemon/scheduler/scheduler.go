@@ -111,6 +111,7 @@ type configCatalog struct {
 	svcDepsByDep     map[domain.ServiceKey][]domain.ServiceDependency
 	hostEscs         map[string][]domain.HostEscalation
 	svcEscs          map[domain.ServiceKey][]domain.ServiceEscalation
+	serviceParents   map[domain.ServiceKey][]domain.ServiceKey
 	checkMods        map[string]domain.CheckModulation
 	resultMods       map[string]domain.ResultModulation
 	biMods           map[string]domain.BusinessImpactModulation
@@ -160,6 +161,12 @@ type checkEngine struct {
 	hostNotifDelayUntil       map[string]time.Time
 	svcNotifDelayUntil        map[domain.ServiceKey]time.Time
 	lastNotifTimerCheck       time.Time
+	nextEventID               atomic.Uint64
+	nextProblemID             atomic.Uint64
+	eventStartTime            time.Time
+	lastHostFreshnessRun      time.Time
+	lastSvcFreshnessRun       time.Time
+	pendingNotifStalk         []pendingBrok
 	checkWakeCh               chan struct{}
 }
 
@@ -664,6 +671,10 @@ func (d *Daemon) tick() {
 		d.refreshExpiredAcksLocked(now, &pending)
 		d.checkFreshnessLocked(now, &pending)
 		d.checkNotificationTimersLocked(now, &pending, &raised)
+		if len(d.pendingNotifStalk) > 0 {
+			pending = append(pending, d.pendingNotifStalk...)
+			d.pendingNotifStalk = nil
+		}
 		if len(d.biModHosts) > 0 || len(d.biModSvcs) > 0 {
 			curMin := now.Unix() / 60
 			if curMin != d.lastBIModMinute {
@@ -734,19 +745,34 @@ func (d *Daemon) logArbiterSilence(ev arbiterSilenceLog) {
 
 func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 	ps := d.programStatusLocked()
-	if (!ps.CheckHostFreshness || len(d.freshHosts) == 0) && (!ps.CheckServiceFreshness || len(d.freshSvcs) == 0) {
+	gs := d.globalSettings
+	runHosts := ps.CheckHostFreshness && len(d.freshHosts) > 0
+	if runHosts && gs.HostFreshnessCheckInterval > 0 && !d.lastHostFreshnessRun.IsZero() && now.Sub(d.lastHostFreshnessRun) < gs.HostFreshnessCheckInterval {
+		runHosts = false
+	}
+	runSvcs := ps.CheckServiceFreshness && len(d.freshSvcs) > 0
+	if runSvcs && gs.ServiceFreshnessCheckInterval > 0 && !d.lastSvcFreshnessRun.IsZero() && now.Sub(d.lastSvcFreshnessRun) < gs.ServiceFreshnessCheckInterval {
+		runSvcs = false
+	}
+	if !runHosts && !runSvcs {
 		return
 	}
-	freshHosts := d.freshHosts
-	if !ps.CheckHostFreshness {
-		freshHosts = nil
+	var freshHosts []string
+	if runHosts {
+		freshHosts = d.freshHosts
+		d.lastHostFreshnessRun = now
 	}
-	freshSvcs := d.freshSvcs
-	if !ps.CheckServiceFreshness {
-		freshSvcs = nil
+	var freshSvcs []domain.ServiceKey
+	if runSvcs {
+		freshSvcs = d.freshSvcs
+		d.lastSvcFreshnessRun = now
+	}
+	evalNow := now
+	if gs.AdditionalFreshnessLatency > 0 {
+		evalNow = now.Add(-gs.AdditionalFreshnessLatency)
 	}
 	candidates := evaluateFreshnessCandidates(&freshnessEvalInput{
-		now:                  now,
+		now:                  evalNow,
 		activatedAt:          d.activatedAt,
 		startedAt:            d.startedAt,
 		freshHosts:           freshHosts,

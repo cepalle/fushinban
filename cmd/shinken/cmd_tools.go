@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/discovery"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsutil"
@@ -39,13 +40,14 @@ func runVersion(args []string, stdout, stderr io.Writer) error {
 func runCheckConfig(args []string, stdout, stderr io.Writer) error {
 	fs := newFlagSet("check-config", stderr)
 	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "config directory")
+	schedInfo := fs.Bool("s", false, "print Nagios-style scheduling info summary")
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
 	} else if handled {
 		return nil
 	}
 
-	_, res, err := config.LoadDirectory(*cfgDir)
+	compiled, res, err := config.LoadDirectory(*cfgDir)
 	fmt.Fprintf(stdout, "Configuration directory: %s\n", *cfgDir)
 	fmt.Fprintf(stdout, "Config SHA-256 hash:     %s\n", res.Hash)
 	if len(res.Counts) > 0 {
@@ -58,6 +60,9 @@ func runCheckConfig(args []string, stdout, stderr io.Writer) error {
 			res.Counts["business_impact_modulations"], res.Counts["macro_modulations"],
 			res.Counts["discovery_rules"], res.Counts["notification_ways"], res.Counts["triggers"])
 	}
+	if *schedInfo && compiled != nil {
+		printSchedulingSummary(stdout, compiled)
+	}
 	for _, w := range res.Warnings {
 		fmt.Fprintf(stdout, "WARNING [%s] %s\n", w.Object, w.Message)
 	}
@@ -68,6 +73,153 @@ func runCheckConfig(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprintln(stdout, "Configuration OK — zero errors.")
+	return nil
+}
+
+func printSchedulingSummary(w io.Writer, compiled *config.CompiledConfig) {
+	var (
+		activeHosts, activeSvcs   int
+		hostMin, hostMax, hostSum time.Duration
+		svcMin, svcMax, svcSum    time.Duration
+		checksPerMin              float64
+	)
+	for _, h := range compiled.Hosts {
+		if !h.ActiveChecksEnabled || h.CheckInterval <= 0 {
+			continue
+		}
+		activeHosts++
+		if hostMin == 0 || h.CheckInterval < hostMin {
+			hostMin = h.CheckInterval
+		}
+		if h.CheckInterval > hostMax {
+			hostMax = h.CheckInterval
+		}
+		hostSum += h.CheckInterval
+		checksPerMin += 60.0 / h.CheckInterval.Seconds()
+	}
+	for _, s := range compiled.Services {
+		if !s.ActiveChecksEnabled || s.CheckInterval <= 0 {
+			continue
+		}
+		activeSvcs++
+		if svcMin == 0 || s.CheckInterval < svcMin {
+			svcMin = s.CheckInterval
+		}
+		if s.CheckInterval > svcMax {
+			svcMax = s.CheckInterval
+		}
+		svcSum += s.CheckInterval
+		checksPerMin += 60.0 / s.CheckInterval.Seconds()
+	}
+	var hostAvg, svcAvg time.Duration
+	if activeHosts > 0 {
+		hostAvg = hostSum / time.Duration(activeHosts)
+	}
+	if activeSvcs > 0 {
+		svcAvg = svcSum / time.Duration(activeSvcs)
+	}
+	fmt.Fprintln(w, "Scheduling Info Summary:")
+	fmt.Fprintf(w, "  Total hosts:             %d (active: %d)\n", len(compiled.Hosts), activeHosts)
+	fmt.Fprintf(w, "  Total services:          %d (active: %d)\n", len(compiled.Services), activeSvcs)
+	fmt.Fprintf(w, "  Host check interval:     min=%s avg=%s max=%s\n", hostMin, hostAvg, hostMax)
+	fmt.Fprintf(w, "  Service check interval:  min=%s avg=%s max=%s\n", svcMin, svcAvg, svcMax)
+	fmt.Fprintf(w, "  Estimated checks/minute: %.2f\n", checksPerMin)
+}
+
+func runObjectsCache(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("objects-cache", stderr)
+	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "config directory")
+	outPath := fs.String("output", envStr("SHINKEN_OBJECTS_CACHE", ""), "output path for Nagios 4 objects.cache file (required)")
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+	if strings.TrimSpace(*outPath) == "" {
+		return newUsageError("--output <path> is required")
+	}
+	compiled, _, err := config.LoadDirectory(*cfgDir)
+	if err != nil {
+		return err
+	}
+	obj := compiledToObjectsMap(compiled)
+	data := broker.RenderObjectsCache(obj)
+	if err := broker.WriteObjectsCache(*outPath, data); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Wrote objects.cache (%d bytes) to %s (hosts=%d services=%d)\n",
+		len(data), *outPath, len(compiled.Hosts), len(compiled.Services))
+	return nil
+}
+
+func compiledToObjectsMap(c *config.CompiledConfig) map[string]any {
+	hosts := make([]domain.Host, 0, len(c.Hosts))
+	for _, h := range c.Hosts {
+		hosts = append(hosts, h)
+	}
+	services := make([]domain.Service, 0, len(c.Services))
+	for _, s := range c.Services {
+		services = append(services, s)
+	}
+	commands := make([]domain.Command, 0, len(c.Commands))
+	for _, cmd := range c.Commands {
+		commands = append(commands, cmd)
+	}
+	contacts := make([]domain.Contact, 0, len(c.Contacts))
+	for _, ct := range c.Contacts {
+		contacts = append(contacts, ct)
+	}
+	contactGroups := make([]domain.ContactGroup, 0, len(c.ContactGrp))
+	for _, g := range c.ContactGrp {
+		contactGroups = append(contactGroups, g)
+	}
+	hostGroups := make([]domain.HostGroup, 0, len(c.HostGrp))
+	for _, g := range c.HostGrp {
+		hostGroups = append(hostGroups, g)
+	}
+	serviceGroups := make([]domain.ServiceGroup, 0, len(c.ServiceGrp))
+	for _, g := range c.ServiceGrp {
+		serviceGroups = append(serviceGroups, g)
+	}
+	periods := make([]domain.TimePeriod, 0, len(c.TimePeriod))
+	for _, p := range c.TimePeriod {
+		periods = append(periods, p)
+	}
+	return map[string]any{
+		"hash":                 c.Hash,
+		"source":               c.Source,
+		"hosts":                hosts,
+		"services":             services,
+		"commands":             commands,
+		"contacts":             contacts,
+		"contact_groups":       contactGroups,
+		"host_groups":          hostGroups,
+		"service_groups":       serviceGroups,
+		"time_periods":         periods,
+		"host_dependencies":    c.HostDeps,
+		"service_dependencies": c.ServiceDeps,
+		"host_escalations":     c.HostEscs,
+		"service_escalations":  c.ServiceEscs,
+	}
+}
+
+func runStatusDat(args []string, stdout, stderr io.Writer) error {
+	fs := newFlagSet("status-dat", stderr)
+	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
+		return err
+	} else if handled {
+		return nil
+	}
+	fmt.Fprintln(stdout, `status.dat is emitted live by the Broker built-in "status-dat" module.
+
+Enable it on broker or all-in-one:
+  shinken broker --modules status-dat --module-config status-dat.path=/var/lib/shinken/status.dat --module-config status-dat.interval=5s
+  shinken all-in-one --modules status-dat --module-config status-dat.path=/var/lib/shinken/status.dat
+
+Related Nagios 4.5 Broker modules:
+  retention-dat  (--modules retention-dat --module-config retention-dat.path=/var/lib/shinken/retention.dat)
+  objects-cache  (--modules objects-cache --module-config objects-cache.path=/var/lib/shinken/objects.cache)
+  nagios-log     (--modules nagios-log --module-config nagios-log.path=/var/log/shinken/nagios.log --module-config nagios-log.log_rotation_method=d)`)
 	return nil
 }
 

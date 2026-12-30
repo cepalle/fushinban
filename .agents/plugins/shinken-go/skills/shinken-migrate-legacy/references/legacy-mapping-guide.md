@@ -28,7 +28,7 @@
 | `check_smtp` | `builtin://check_smtp` | Supports `-H`, `-p`, `-S` (`--starttls`), `-A`, `-U`, `-P`, `-C`, `-e`, `-w`, `-c` |
 | `check_ssh` | `builtin://check_ssh` | Supports `-H`, `-p`, `-e`, `-r`, `-w`, `-c` |
 | `check_snmp` | `builtin://check_snmp` | Pure-Go SNMPv1/v2c/v3 USM UDP/BER (`-P 1\|2c\|3`, `-H`, `-p`, `-C`, `-U`, `-L noAuthNoPriv\|authNoPriv\|authPriv`, `-a MD5\|SHA\|SHA256`, `-A`, `-x AES\|DES`, `-X`, `-E`, `-n`, `-o`, `-w`, `-c`, `-s`, `-l`, `-r`) |
-| `check_nrpe` | `builtin://check_nrpe` | Pure-Go binary NRPE v2 TCP/TLS >= 1.2 (`-H`, `-p`, `-c`, `-a`, `-n`, `-S`, `-k`) |
+| `check_nrpe` | `builtin://check_nrpe` | Pure-Go binary NRPE v2/v3/v4 TCP/TLS >= 1.2 (variable payload up to 64 KiB, `-2`, `-3`, auto v3→v2 fallback, `-H`, `-p`, `-c`, `-a`, `-n`, `-S`, `-k`) |
 | `check_dummy` | `builtin://check_dummy` | Literal exit code & output |
 | `printf ... \| mail / sendmail` | `builtin://notify_smtp` | Configure `SHINKEN_SMTP_HOST`, `SHINKEN_SMTP_PORT`, `SHINKEN_SMTP_FROM` (`PLAIN`/`LOGIN`, optional `--html`) |
 | Custom scripts (`check_oracle.sh`, etc.) | Preserved unchanged | Stage inside `--plugin-dir` and enable `--allow-external-plugins` |
@@ -37,14 +37,14 @@
 
 | Legacy `define module` | Shinken-Go Native Replacement |
 | --- | --- |
-| `livestatus` | Built-in Broker HTTP `POST /api/v1/livestatus`, TCP `:6557` (`--livestatus-addr`), or Unix socket (`--livestatus-socket`) — 17 tables |
+| `livestatus` | Built-in Broker HTTP `POST /api/v1/livestatus`, TCP `:6557` (`--livestatus-addr`), or Unix socket (`--livestatus-socket`) — 18 tables incl. `statehist`, `python3`, `Wait*` |
 | `webui` / `webui2` / `thruk` | Built-in NOC Web Console (`web` container `:8085`) |
 | `pickle-retention-file` / `sqlitedb` / `mongodb` | Built-in persistent state + Scheduler retention hydration (`POST /rpc/retention`) |
 | `nsca` / `nsca_server` | Built-in Receiver binary NSCA v2/v3 server (`--nsca-addr :5667`, `SHINKEN_NSCA_PASSWORD`, modes `0`/`1` + opt-in Rijndael/AES-CFB `14`/`15`/`16`, optional `--nsca-legacy-static-xor-iv`, TLS >= 1.2 recommended) |
-| `named-pipe` / `commandfile` | Built-in Receiver `--command-file` watcher + `POST /api/v1/commands/raw` (118 classic commands) + `--check-result-path` spool |
+| `named-pipe` / `commandfile` | Built-in Receiver `--command-file` watcher + `POST /api/v1/commands/raw` (160 classic commands) + `--check-result-path` spool + `SHINKEN_QUERY_SOCKET` (`nagios.qh`) |
 | `ws-arbiter` | Built-in Receiver `POST /push_check_result` & `POST /push_host_status` |
 | `graphite` / `influxdb` / `npcdmod` / `pnp` | Built-in `perfdata_points` + `perfdata_hourly` rollups + Prometheus `/metrics` + `perfdata-file` / `service-perfdata` / `host-perfdata` Broker modules |
-| `status-dat` / `nagios-log` / `simple-log` / `syslog` | Built-in Broker modules via `SHINKEN_BROKER_MODULES` (`status-dat`, `nagios-log`/`simple-log`, `syslog`, `audit-log`, `json-file`) |
+| `status-dat` / `objects-cache` / `retention-dat` / `nagios-log` / `simple-log` / `syslog` | Built-in Broker modules via `SHINKEN_BROKER_MODULES` (11 built-ins: `status-dat`, `objects-cache`, `retention-dat`, `nagios-log`/`simple-log`, `perfdata-file`/`service-perfdata`/`host-perfdata`, `syslog`, `audit-log`, `json-file`) |
 | `ldap` / `active-directory-ui` / `auth-cfg-password` / `auth-htpasswd` | Built-in JWT/RBAC Users CRUD (with optional `contact_name` scoping), legacy `htpasswd` (`SHINKEN_HTPASSWD_FILE` / `--htpasswd-file`), and OIDC/OAuth2 SSO (`SHINKEN_OIDC_*`) |
 
 ## 4. Legacy Runtime & Historical Data Sources (`shinken import-legacy-data`)

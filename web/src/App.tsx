@@ -51,6 +51,12 @@ const PacksPage = lazy(() => import('./pages/PacksPage').then((m) => ({ default:
 const OperationsPage = lazy(() =>
   import('./pages/OperationsPage').then((m) => ({ default: m.OperationsPage })),
 );
+const ReportsPage = lazy(() =>
+  import('./pages/ReportsPage').then((m) => ({ default: m.ReportsPage })),
+);
+const DowntimesPage = lazy(() =>
+  import('./pages/DowntimesPage').then((m) => ({ default: m.DowntimesPage })),
+);
 const UsersPage = lazy(() => import('./pages/UsersPage').then((m) => ({ default: m.UsersPage })));
 
 const queryClient = new QueryClient({
@@ -239,6 +245,22 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
           element={
             <RouteGuard>
               <HistoryPage user={user} />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="reports"
+          element={
+            <RouteGuard>
+              <ReportsPage />
+            </RouteGuard>
+          }
+        />
+        <Route
+          path="downtimes"
+          element={
+            <RouteGuard>
+              <DowntimesPage user={user} />
             </RouteGuard>
           }
         />

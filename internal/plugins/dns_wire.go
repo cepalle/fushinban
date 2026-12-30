@@ -260,6 +260,10 @@ func reverseAddrPTR(raw string) string {
 }
 
 func queryDNSWire(ctx context.Context, dialer *netguard.SafeDialer, serverAddr, name string, qtype uint16) (dnsWireResult, error) {
+	return queryDNSWireNet(ctx, dialer, "udp", "tcp", serverAddr, name, qtype)
+}
+
+func queryDNSWireNet(ctx context.Context, dialer *netguard.SafeDialer, udpNet, tcpNet, serverAddr, name string, qtype uint16) (dnsWireResult, error) {
 	if qtype == dnsTypePTR {
 		name = reverseAddrPTR(name)
 	}
@@ -273,7 +277,7 @@ func queryDNSWire(ctx context.Context, dialer *netguard.SafeDialer, serverAddr, 
 		return dnsWireResult{}, err
 	}
 
-	udpConn, err := dialer.DialContext(ctx, "udp", serverAddr)
+	udpConn, err := dialer.DialContext(ctx, udpNet, serverAddr)
 	if err != nil {
 		return dnsWireResult{}, err
 	}
@@ -294,7 +298,7 @@ func queryDNSWire(ctx context.Context, dialer *netguard.SafeDialer, serverAddr, 
 	rawResp := buf[:n]
 	// Fall back to TCP when the TC (truncated) bit is set.
 	if len(rawResp) >= 4 && binary.BigEndian.Uint16(rawResp[2:4])&0x0200 != 0 {
-		tcpConn, tErr := dialer.DialContext(ctx, "tcp", serverAddr)
+		tcpConn, tErr := dialer.DialContext(ctx, tcpNet, serverAddr)
 		if tErr != nil {
 			return dnsWireResult{}, tErr
 		}

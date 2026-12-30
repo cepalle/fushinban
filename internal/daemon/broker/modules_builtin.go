@@ -26,6 +26,8 @@ func init() {
 	RegisterModuleFactory("service-perfdata", func() BrokerModule { return &perfdataFileModule{name: "service-perfdata", mode: "service"} })
 	RegisterModuleFactory("host-perfdata", func() BrokerModule { return &perfdataFileModule{name: "host-perfdata", mode: "host"} })
 	RegisterModuleFactory("syslog", func() BrokerModule { return &syslogModule{} })
+	RegisterModuleFactory("objects-cache", func() BrokerModule { return &objectsCacheModule{} })
+	RegisterModuleFactory("retention-dat", func() BrokerModule { return &retentionDatModule{} })
 }
 
 type auditLogModule struct {

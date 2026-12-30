@@ -1553,6 +1553,14 @@ func TestScheduler_NewNagiosExternalCommands(t *testing.T) {
 	if s.hostCfg["web-01"].FlapDetectionEnabled || s.hosts["web-01"].Flapping || s.hosts["web-01"].PercentStateChange != 0 {
 		t.Fatalf("expected flap detection disabled & cleared, cfg=%v status=%+v", s.hostCfg["web-01"].FlapDetectionEnabled, s.hosts["web-01"])
 	}
+	// Nagios 4 parity: disabling flap detection on a flapping host emits FLAPPING_DISABLED.
+	if flapActs := s.LeaseActions("react-1", 10); len(flapActs) != 1 || flapActs[0].NotificationType != domain.NotificationFlappingDisabled {
+		t.Fatalf("expected FLAPPING_DISABLED notification after disabling flap detection, got %+v", flapActs)
+	} else {
+		s.SubmitActionResults([]domain.NotificationResult{{
+			RequestID: flapActs[0].ID, Attempt: flapActs[0].Attempt, HostName: flapActs[0].HostName, Success: true, SentAt: clk.Now(),
+		}})
+	}
 	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdEnableFlapDetection, ObjectType: domain.ObjectHost, HostName: "web-01"}); err != nil {
 		t.Fatal(err)
 	}

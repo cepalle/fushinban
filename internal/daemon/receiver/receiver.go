@@ -68,6 +68,7 @@ type Options struct {
 	LegacyStaticXORIV     bool
 	CommandFile           string
 	CheckResultPath       string
+	MaxCheckResultFileAge time.Duration
 	MaxConcurrentForwards int
 	Clock                 clock.Clock
 	Logger                *slog.Logger

@@ -7,6 +7,8 @@ import { useQuery } from '@tanstack/react-query';
 import {
   Activity,
   AlertTriangle,
+  BarChart3,
+  Clock,
   Database,
   ExternalLink,
   FileCode2,
@@ -33,6 +35,11 @@ import { api } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval, useStreamStatus, type StreamStatus } from '../api/sse';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import {
+  NAGIOS_DATE_FORMATS,
+  useDateFormat,
+  type NagiosDateFormat,
+} from '../utils/dateFormat';
 import { GlobalSearchModal } from './GlobalSearchModal';
 
 const THEME_STORAGE_KEY = 'shinken_theme';
@@ -66,6 +73,8 @@ const navItems = [
   { to: '/topology', label: 'Topology & Graph', icon: Network, end: false },
   { to: '/discovery', label: 'Discovery', icon: Radar, end: false },
   { to: '/history', label: 'History & Audit', icon: History, end: false },
+  { to: '/reports', label: 'Reports & SLA', icon: BarChart3, end: false },
+  { to: '/downtimes', label: 'Downtimes & Comments', icon: Clock, end: false },
   { to: '/config', label: 'Config & Validator', icon: FileCode2, end: false },
   { to: '/packs', label: 'Monitoring Packs', icon: Package, end: false },
   { to: '/operations', label: 'Operations', icon: Wrench, end: false },
@@ -129,6 +138,7 @@ const StorageBackendLabel: React.FC = memo(() => {
 export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const location = useLocation();
   const [dark, setDark] = useState<boolean>(resolveInitialDarkTheme);
+  const [dateFormat, setDateFormat] = useDateFormat();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -316,6 +326,23 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
                 Ctrl+K
               </kbd>
             </button>
+            <select
+              aria-label="Date format"
+              title="Nagios date_format"
+              value={dateFormat}
+              onChange={(e) => setDateFormat(e.target.value as NagiosDateFormat)}
+              className="hidden md:block rounded-lg border border-slate-200 dark:border-slate-800 bg-transparent px-2 py-1 font-mono text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 focus:border-sky-500 focus:outline-none"
+            >
+              {NAGIOS_DATE_FORMATS.map((fmt) => (
+                <option
+                  key={fmt.value}
+                  value={fmt.value}
+                  className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+                >
+                  {fmt.label}
+                </option>
+              ))}
+            </select>
             <button
               type="button"
               onClick={() => setAboutOpen(true)}

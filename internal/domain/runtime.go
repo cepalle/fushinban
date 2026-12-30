@@ -44,6 +44,14 @@ type HostStatus struct {
 	LastStateChange         *time.Time        `json:"last_state_change,omitempty"`
 	LastHardStateChange     *time.Time        `json:"last_hard_state_change,omitempty"`
 	LastHardState           HostState         `json:"last_hard_state"`
+	LastState               HostState         `json:"last_state,omitempty"`
+	EventID                 uint64            `json:"event_id,omitempty"`
+	LastEventID             uint64            `json:"last_event_id,omitempty"`
+	ProblemID               uint64            `json:"problem_id,omitempty"`
+	LastProblemID           uint64            `json:"last_problem_id,omitempty"`
+	CheckType               int               `json:"check_type,omitempty"`
+	AckType                 int               `json:"ack_type,omitempty"`
+	ModifiedAttributes      uint64            `json:"modified_attributes,omitempty"`
 	LastNotification        *time.Time        `json:"last_notification,omitempty"`
 	NotificationNumber      int               `json:"notification_number"`
 	ProblemStartedAt        *time.Time        `json:"problem_started_at,omitempty"`
@@ -123,6 +131,14 @@ type ServiceStatus struct {
 	LastStateChange         *time.Time        `json:"last_state_change,omitempty"`
 	LastHardStateChange     *time.Time        `json:"last_hard_state_change,omitempty"`
 	LastHardState           ServiceState      `json:"last_hard_state"`
+	LastState               ServiceState      `json:"last_state,omitempty"`
+	EventID                 uint64            `json:"event_id,omitempty"`
+	LastEventID             uint64            `json:"last_event_id,omitempty"`
+	ProblemID               uint64            `json:"problem_id,omitempty"`
+	LastProblemID           uint64            `json:"last_problem_id,omitempty"`
+	CheckType               int               `json:"check_type,omitempty"`
+	AckType                 int               `json:"ack_type,omitempty"`
+	ModifiedAttributes      uint64            `json:"modified_attributes,omitempty"`
 	LastNotification        *time.Time        `json:"last_notification,omitempty"`
 	NotificationNumber      int               `json:"notification_number"`
 	ProblemStartedAt        *time.Time        `json:"problem_started_at,omitempty"`
@@ -400,81 +416,113 @@ type AuditEntry struct {
 type ExternalCommandKind string
 
 const (
-	CmdForceCheck                       ExternalCommandKind = "FORCE_CHECK"
-	CmdAcknowledge                      ExternalCommandKind = "ACKNOWLEDGE"
-	CmdRemoveAck                        ExternalCommandKind = "REMOVE_ACK"
-	CmdScheduleDowntime                 ExternalCommandKind = "SCHEDULE_DOWNTIME"
-	CmdCancelDowntime                   ExternalCommandKind = "CANCEL_DOWNTIME"
-	CmdAddComment                       ExternalCommandKind = "ADD_COMMENT"
-	CmdDeleteComment                    ExternalCommandKind = "DELETE_COMMENT"
-	CmdEnableChecks                     ExternalCommandKind = "ENABLE_CHECKS"
-	CmdDisableChecks                    ExternalCommandKind = "DISABLE_CHECKS"
-	CmdEnableNotifications              ExternalCommandKind = "ENABLE_NOTIFICATIONS"
-	CmdDisableNotifications             ExternalCommandKind = "DISABLE_NOTIFICATIONS"
-	CmdPassiveCheckResult               ExternalCommandKind = "PASSIVE_CHECK_RESULT"
-	CmdScheduleContactDowntime          ExternalCommandKind = "SCHEDULE_CONTACT_DOWNTIME"
-	CmdCancelContactDowntime            ExternalCommandKind = "CANCEL_CONTACT_DOWNTIME"
-	CmdScheduleCheck                    ExternalCommandKind = "SCHEDULE_CHECK"
-	CmdScheduleHostSvcChecks            ExternalCommandKind = "SCHEDULE_HOST_SVC_CHECKS"
-	CmdScheduleHostSvcDowntime          ExternalCommandKind = "SCHEDULE_HOST_SVC_DOWNTIME"
-	CmdScheduleHostgroupDowntime        ExternalCommandKind = "SCHEDULE_HOSTGROUP_DOWNTIME"
-	CmdEnablePassiveChecks              ExternalCommandKind = "ENABLE_PASSIVE_CHECKS"
-	CmdDisablePassiveChecks             ExternalCommandKind = "DISABLE_PASSIVE_CHECKS"
-	CmdEnableEventHandler               ExternalCommandKind = "ENABLE_EVENT_HANDLER"
-	CmdDisableEventHandler              ExternalCommandKind = "DISABLE_EVENT_HANDLER"
-	CmdEnableFlapDetection              ExternalCommandKind = "ENABLE_FLAP_DETECTION"
-	CmdDisableFlapDetection             ExternalCommandKind = "DISABLE_FLAP_DETECTION"
-	CmdSendCustomNotification           ExternalCommandKind = "SEND_CUSTOM_NOTIFICATION"
-	CmdDeleteAllComments                ExternalCommandKind = "DELETE_ALL_COMMENTS"
-	CmdChangeCheckInterval              ExternalCommandKind = "CHANGE_CHECK_INTERVAL"
-	CmdEnableGlobalNotifications        ExternalCommandKind = "ENABLE_GLOBAL_NOTIFICATIONS"
-	CmdDisableGlobalNotifications       ExternalCommandKind = "DISABLE_GLOBAL_NOTIFICATIONS"
-	CmdStartExecutingSvcChecks          ExternalCommandKind = "START_EXECUTING_SVC_CHECKS"
-	CmdStopExecutingSvcChecks           ExternalCommandKind = "STOP_EXECUTING_SVC_CHECKS"
-	CmdStartExecutingHostChecks         ExternalCommandKind = "START_EXECUTING_HOST_CHECKS"
-	CmdStopExecutingHostChecks          ExternalCommandKind = "STOP_EXECUTING_HOST_CHECKS"
-	CmdStartAcceptingPassiveSvcChecks   ExternalCommandKind = "START_ACCEPTING_PASSIVE_SVC_CHECKS"
-	CmdStopAcceptingPassiveSvcChecks    ExternalCommandKind = "STOP_ACCEPTING_PASSIVE_SVC_CHECKS"
-	CmdStartAcceptingPassiveHostChecks  ExternalCommandKind = "START_ACCEPTING_PASSIVE_HOST_CHECKS"
-	CmdStopAcceptingPassiveHostChecks   ExternalCommandKind = "STOP_ACCEPTING_PASSIVE_HOST_CHECKS"
-	CmdEnableGlobalEventHandlers        ExternalCommandKind = "ENABLE_GLOBAL_EVENT_HANDLERS"
-	CmdDisableGlobalEventHandlers       ExternalCommandKind = "DISABLE_GLOBAL_EVENT_HANDLERS"
-	CmdEnableGlobalFlapDetection        ExternalCommandKind = "ENABLE_GLOBAL_FLAP_DETECTION"
-	CmdDisableGlobalFlapDetection       ExternalCommandKind = "DISABLE_GLOBAL_FLAP_DETECTION"
-	CmdEnablePerformanceData            ExternalCommandKind = "ENABLE_PERFORMANCE_DATA"
-	CmdDisablePerformanceData           ExternalCommandKind = "DISABLE_PERFORMANCE_DATA"
-	CmdEnableHostFreshnessChecks        ExternalCommandKind = "ENABLE_HOST_FRESHNESS_CHECKS"
-	CmdDisableHostFreshnessChecks       ExternalCommandKind = "DISABLE_HOST_FRESHNESS_CHECKS"
-	CmdEnableServiceFreshnessChecks     ExternalCommandKind = "ENABLE_SERVICE_FRESHNESS_CHECKS"
-	CmdDisableServiceFreshnessChecks    ExternalCommandKind = "DISABLE_SERVICE_FRESHNESS_CHECKS"
-	CmdStartObsessingSvcChecks          ExternalCommandKind = "START_OBSESSING_SVC_CHECKS"
-	CmdStopObsessingSvcChecks           ExternalCommandKind = "STOP_OBSESSING_SVC_CHECKS"
-	CmdStartObsessingHostChecks         ExternalCommandKind = "START_OBSESSING_HOST_CHECKS"
-	CmdStopObsessingHostChecks          ExternalCommandKind = "STOP_OBSESSING_HOST_CHECKS"
-	CmdScheduleHostgroupChecks          ExternalCommandKind = "SCHEDULE_HOSTGROUP_CHECKS"
-	CmdEnableHostgroupChecks            ExternalCommandKind = "ENABLE_HOSTGROUP_CHECKS"
-	CmdDisableHostgroupChecks           ExternalCommandKind = "DISABLE_HOSTGROUP_CHECKS"
-	CmdEnableHostgroupNotifications     ExternalCommandKind = "ENABLE_HOSTGROUP_NOTIFICATIONS"
-	CmdDisableHostgroupNotifications    ExternalCommandKind = "DISABLE_HOSTGROUP_NOTIFICATIONS"
-	CmdScheduleServicegroupChecks       ExternalCommandKind = "SCHEDULE_SERVICEGROUP_CHECKS"
-	CmdScheduleServicegroupDowntime     ExternalCommandKind = "SCHEDULE_SERVICEGROUP_DOWNTIME"
-	CmdEnableServicegroupChecks         ExternalCommandKind = "ENABLE_SERVICEGROUP_CHECKS"
-	CmdDisableServicegroupChecks        ExternalCommandKind = "DISABLE_SERVICEGROUP_CHECKS"
-	CmdEnableServicegroupNotifications  ExternalCommandKind = "ENABLE_SERVICEGROUP_NOTIFICATIONS"
-	CmdDisableServicegroupNotifications ExternalCommandKind = "DISABLE_SERVICEGROUP_NOTIFICATIONS"
-	CmdScheduleAndPropagateHostDowntime ExternalCommandKind = "SCHEDULE_AND_PROPAGATE_HOST_DOWNTIME"
-	CmdChangeRetryCheckInterval         ExternalCommandKind = "CHANGE_RETRY_CHECK_INTERVAL"
-	CmdChangeMaxCheckAttempts           ExternalCommandKind = "CHANGE_MAX_CHECK_ATTEMPTS"
-	CmdChangeCustomVar                  ExternalCommandKind = "CHANGE_CUSTOM_VAR"
-	CmdChangeEventHandler               ExternalCommandKind = "CHANGE_EVENT_HANDLER"
-	CmdChangeGlobalEventHandler         ExternalCommandKind = "CHANGE_GLOBAL_EVENT_HANDLER"
-	CmdDelayNotification                ExternalCommandKind = "DELAY_NOTIFICATION"
-	CmdSetNotificationNumber            ExternalCommandKind = "SET_NOTIFICATION_NUMBER"
-	CmdDelDowntimeByHostName            ExternalCommandKind = "DEL_DOWNTIME_BY_HOST_NAME"
-	CmdDelDowntimeByHostgroupName       ExternalCommandKind = "DEL_DOWNTIME_BY_HOSTGROUP_NAME"
-	CmdDelDowntimeByStartTimeComment    ExternalCommandKind = "DEL_DOWNTIME_BY_START_TIME_COMMENT"
-	CmdRestartProgram                   ExternalCommandKind = "RESTART_PROGRAM"
-	CmdShutdownProgram                  ExternalCommandKind = "SHUTDOWN_PROGRAM"
+	CmdForceCheck                           ExternalCommandKind = "FORCE_CHECK"
+	CmdAcknowledge                          ExternalCommandKind = "ACKNOWLEDGE"
+	CmdRemoveAck                            ExternalCommandKind = "REMOVE_ACK"
+	CmdScheduleDowntime                     ExternalCommandKind = "SCHEDULE_DOWNTIME"
+	CmdCancelDowntime                       ExternalCommandKind = "CANCEL_DOWNTIME"
+	CmdAddComment                           ExternalCommandKind = "ADD_COMMENT"
+	CmdDeleteComment                        ExternalCommandKind = "DELETE_COMMENT"
+	CmdEnableChecks                         ExternalCommandKind = "ENABLE_CHECKS"
+	CmdDisableChecks                        ExternalCommandKind = "DISABLE_CHECKS"
+	CmdEnableNotifications                  ExternalCommandKind = "ENABLE_NOTIFICATIONS"
+	CmdDisableNotifications                 ExternalCommandKind = "DISABLE_NOTIFICATIONS"
+	CmdPassiveCheckResult                   ExternalCommandKind = "PASSIVE_CHECK_RESULT"
+	CmdScheduleContactDowntime              ExternalCommandKind = "SCHEDULE_CONTACT_DOWNTIME"
+	CmdCancelContactDowntime                ExternalCommandKind = "CANCEL_CONTACT_DOWNTIME"
+	CmdScheduleCheck                        ExternalCommandKind = "SCHEDULE_CHECK"
+	CmdScheduleHostSvcChecks                ExternalCommandKind = "SCHEDULE_HOST_SVC_CHECKS"
+	CmdScheduleHostSvcDowntime              ExternalCommandKind = "SCHEDULE_HOST_SVC_DOWNTIME"
+	CmdScheduleHostgroupDowntime            ExternalCommandKind = "SCHEDULE_HOSTGROUP_DOWNTIME"
+	CmdEnablePassiveChecks                  ExternalCommandKind = "ENABLE_PASSIVE_CHECKS"
+	CmdDisablePassiveChecks                 ExternalCommandKind = "DISABLE_PASSIVE_CHECKS"
+	CmdEnableEventHandler                   ExternalCommandKind = "ENABLE_EVENT_HANDLER"
+	CmdDisableEventHandler                  ExternalCommandKind = "DISABLE_EVENT_HANDLER"
+	CmdEnableFlapDetection                  ExternalCommandKind = "ENABLE_FLAP_DETECTION"
+	CmdDisableFlapDetection                 ExternalCommandKind = "DISABLE_FLAP_DETECTION"
+	CmdSendCustomNotification               ExternalCommandKind = "SEND_CUSTOM_NOTIFICATION"
+	CmdDeleteAllComments                    ExternalCommandKind = "DELETE_ALL_COMMENTS"
+	CmdChangeCheckInterval                  ExternalCommandKind = "CHANGE_CHECK_INTERVAL"
+	CmdEnableGlobalNotifications            ExternalCommandKind = "ENABLE_GLOBAL_NOTIFICATIONS"
+	CmdDisableGlobalNotifications           ExternalCommandKind = "DISABLE_GLOBAL_NOTIFICATIONS"
+	CmdStartExecutingSvcChecks              ExternalCommandKind = "START_EXECUTING_SVC_CHECKS"
+	CmdStopExecutingSvcChecks               ExternalCommandKind = "STOP_EXECUTING_SVC_CHECKS"
+	CmdStartExecutingHostChecks             ExternalCommandKind = "START_EXECUTING_HOST_CHECKS"
+	CmdStopExecutingHostChecks              ExternalCommandKind = "STOP_EXECUTING_HOST_CHECKS"
+	CmdStartAcceptingPassiveSvcChecks       ExternalCommandKind = "START_ACCEPTING_PASSIVE_SVC_CHECKS"
+	CmdStopAcceptingPassiveSvcChecks        ExternalCommandKind = "STOP_ACCEPTING_PASSIVE_SVC_CHECKS"
+	CmdStartAcceptingPassiveHostChecks      ExternalCommandKind = "START_ACCEPTING_PASSIVE_HOST_CHECKS"
+	CmdStopAcceptingPassiveHostChecks       ExternalCommandKind = "STOP_ACCEPTING_PASSIVE_HOST_CHECKS"
+	CmdEnableGlobalEventHandlers            ExternalCommandKind = "ENABLE_GLOBAL_EVENT_HANDLERS"
+	CmdDisableGlobalEventHandlers           ExternalCommandKind = "DISABLE_GLOBAL_EVENT_HANDLERS"
+	CmdEnableGlobalFlapDetection            ExternalCommandKind = "ENABLE_GLOBAL_FLAP_DETECTION"
+	CmdDisableGlobalFlapDetection           ExternalCommandKind = "DISABLE_GLOBAL_FLAP_DETECTION"
+	CmdEnablePerformanceData                ExternalCommandKind = "ENABLE_PERFORMANCE_DATA"
+	CmdDisablePerformanceData               ExternalCommandKind = "DISABLE_PERFORMANCE_DATA"
+	CmdEnableHostFreshnessChecks            ExternalCommandKind = "ENABLE_HOST_FRESHNESS_CHECKS"
+	CmdDisableHostFreshnessChecks           ExternalCommandKind = "DISABLE_HOST_FRESHNESS_CHECKS"
+	CmdEnableServiceFreshnessChecks         ExternalCommandKind = "ENABLE_SERVICE_FRESHNESS_CHECKS"
+	CmdDisableServiceFreshnessChecks        ExternalCommandKind = "DISABLE_SERVICE_FRESHNESS_CHECKS"
+	CmdStartObsessingSvcChecks              ExternalCommandKind = "START_OBSESSING_SVC_CHECKS"
+	CmdStopObsessingSvcChecks               ExternalCommandKind = "STOP_OBSESSING_SVC_CHECKS"
+	CmdStartObsessingHostChecks             ExternalCommandKind = "START_OBSESSING_HOST_CHECKS"
+	CmdStopObsessingHostChecks              ExternalCommandKind = "STOP_OBSESSING_HOST_CHECKS"
+	CmdScheduleHostgroupChecks              ExternalCommandKind = "SCHEDULE_HOSTGROUP_CHECKS"
+	CmdEnableHostgroupChecks                ExternalCommandKind = "ENABLE_HOSTGROUP_CHECKS"
+	CmdDisableHostgroupChecks               ExternalCommandKind = "DISABLE_HOSTGROUP_CHECKS"
+	CmdEnableHostgroupNotifications         ExternalCommandKind = "ENABLE_HOSTGROUP_NOTIFICATIONS"
+	CmdDisableHostgroupNotifications        ExternalCommandKind = "DISABLE_HOSTGROUP_NOTIFICATIONS"
+	CmdScheduleServicegroupChecks           ExternalCommandKind = "SCHEDULE_SERVICEGROUP_CHECKS"
+	CmdScheduleServicegroupDowntime         ExternalCommandKind = "SCHEDULE_SERVICEGROUP_DOWNTIME"
+	CmdEnableServicegroupChecks             ExternalCommandKind = "ENABLE_SERVICEGROUP_CHECKS"
+	CmdDisableServicegroupChecks            ExternalCommandKind = "DISABLE_SERVICEGROUP_CHECKS"
+	CmdEnableServicegroupNotifications      ExternalCommandKind = "ENABLE_SERVICEGROUP_NOTIFICATIONS"
+	CmdDisableServicegroupNotifications     ExternalCommandKind = "DISABLE_SERVICEGROUP_NOTIFICATIONS"
+	CmdScheduleAndPropagateHostDowntime     ExternalCommandKind = "SCHEDULE_AND_PROPAGATE_HOST_DOWNTIME"
+	CmdChangeRetryCheckInterval             ExternalCommandKind = "CHANGE_RETRY_CHECK_INTERVAL"
+	CmdChangeMaxCheckAttempts               ExternalCommandKind = "CHANGE_MAX_CHECK_ATTEMPTS"
+	CmdChangeCustomVar                      ExternalCommandKind = "CHANGE_CUSTOM_VAR"
+	CmdChangeEventHandler                   ExternalCommandKind = "CHANGE_EVENT_HANDLER"
+	CmdChangeGlobalEventHandler             ExternalCommandKind = "CHANGE_GLOBAL_EVENT_HANDLER"
+	CmdDelayNotification                    ExternalCommandKind = "DELAY_NOTIFICATION"
+	CmdSetNotificationNumber                ExternalCommandKind = "SET_NOTIFICATION_NUMBER"
+	CmdDelDowntimeByHostName                ExternalCommandKind = "DEL_DOWNTIME_BY_HOST_NAME"
+	CmdDelDowntimeByHostgroupName           ExternalCommandKind = "DEL_DOWNTIME_BY_HOSTGROUP_NAME"
+	CmdDelDowntimeByStartTimeComment        ExternalCommandKind = "DEL_DOWNTIME_BY_START_TIME_COMMENT"
+	CmdRestartProgram                       ExternalCommandKind = "RESTART_PROGRAM"
+	CmdShutdownProgram                      ExternalCommandKind = "SHUTDOWN_PROGRAM"
+	CmdEnableContactHostNotifications       ExternalCommandKind = "ENABLE_CONTACT_HOST_NOTIFICATIONS"
+	CmdDisableContactHostNotifications      ExternalCommandKind = "DISABLE_CONTACT_HOST_NOTIFICATIONS"
+	CmdEnableContactSvcNotifications        ExternalCommandKind = "ENABLE_CONTACT_SVC_NOTIFICATIONS"
+	CmdDisableContactSvcNotifications       ExternalCommandKind = "DISABLE_CONTACT_SVC_NOTIFICATIONS"
+	CmdEnableContactGroupHostNotifications  ExternalCommandKind = "ENABLE_CONTACTGROUP_HOST_NOTIFICATIONS"
+	CmdDisableContactGroupHostNotifications ExternalCommandKind = "DISABLE_CONTACTGROUP_HOST_NOTIFICATIONS"
+	CmdEnableContactGroupSvcNotifications   ExternalCommandKind = "ENABLE_CONTACTGROUP_SVC_NOTIFICATIONS"
+	CmdDisableContactGroupSvcNotifications  ExternalCommandKind = "DISABLE_CONTACTGROUP_SVC_NOTIFICATIONS"
+	CmdEnableHostAndChildNotifications      ExternalCommandKind = "ENABLE_HOST_AND_CHILD_NOTIFICATIONS"
+	CmdDisableHostAndChildNotifications     ExternalCommandKind = "DISABLE_HOST_AND_CHILD_NOTIFICATIONS"
+	CmdEnableAllNotificationsBeyondHost     ExternalCommandKind = "ENABLE_ALL_NOTIFICATIONS_BEYOND_HOST"
+	CmdDisableAllNotificationsBeyondHost    ExternalCommandKind = "DISABLE_ALL_NOTIFICATIONS_BEYOND_HOST"
+	CmdEnableHostgroupPassiveChecks         ExternalCommandKind = "ENABLE_HOSTGROUP_PASSIVE_CHECKS"
+	CmdDisableHostgroupPassiveChecks        ExternalCommandKind = "DISABLE_HOSTGROUP_PASSIVE_CHECKS"
+	CmdEnableServicegroupPassiveChecks      ExternalCommandKind = "ENABLE_SERVICEGROUP_PASSIVE_CHECKS"
+	CmdDisableServicegroupPassiveChecks     ExternalCommandKind = "DISABLE_SERVICEGROUP_PASSIVE_CHECKS"
+	CmdEnableServicegroupHostChecks         ExternalCommandKind = "ENABLE_SERVICEGROUP_HOST_CHECKS"
+	CmdDisableServicegroupHostChecks        ExternalCommandKind = "DISABLE_SERVICEGROUP_HOST_CHECKS"
+	CmdEnableServicegroupHostNotifications  ExternalCommandKind = "ENABLE_SERVICEGROUP_HOST_NOTIFICATIONS"
+	CmdDisableServicegroupHostNotifications ExternalCommandKind = "DISABLE_SERVICEGROUP_HOST_NOTIFICATIONS"
+	CmdChangeCheckCommand                   ExternalCommandKind = "CHANGE_CHECK_COMMAND"
+	CmdChangeCheckTimeperiod                ExternalCommandKind = "CHANGE_CHECK_TIMEPERIOD"
+	CmdChangeNotificationTimeperiod         ExternalCommandKind = "CHANGE_NOTIFICATION_TIMEPERIOD"
+	CmdChangeContactNotificationTimeperiod  ExternalCommandKind = "CHANGE_CONTACT_NOTIFICATION_TIMEPERIOD"
+	CmdChangeCustomContactVar               ExternalCommandKind = "CHANGE_CUSTOM_CONTACT_VAR"
+	CmdChangeModAttr                        ExternalCommandKind = "CHANGE_MODATTR"
+	CmdChangeContactModAttr                 ExternalCommandKind = "CHANGE_CONTACT_MODATTR"
+	CmdChangeNotificationOptions            ExternalCommandKind = "CHANGE_NOTIFICATION_OPTIONS"
+	CmdProcessFile                          ExternalCommandKind = "PROCESS_FILE"
+	CmdSaveStateInformation                 ExternalCommandKind = "SAVE_STATE_INFORMATION"
+	CmdReadStateInformation                 ExternalCommandKind = "READ_STATE_INFORMATION"
+	CmdLogRotation                          ExternalCommandKind = "LOG_ROTATION"
 )
 
 // ExternalCommand carries an operator or receiver command to a Scheduler.
@@ -486,6 +534,12 @@ type ExternalCommand struct {
 	HostGroup        string              `json:"host_group,omitempty"`
 	ServiceGroup     string              `json:"service_group,omitempty"`
 	ContactName      string              `json:"contact_name,omitempty"`
+	ContactGroup     string              `json:"contact_group,omitempty"`
+	TimePeriodName   string              `json:"time_period_name,omitempty"`
+	ModAttr          uint64              `json:"mod_attr,omitempty"`
+	ModAttrTarget    string              `json:"mod_attr_target,omitempty"`
+	Options          string              `json:"options,omitempty"`
+	FilePath         string              `json:"file_path,omitempty"`
 	VarName          string              `json:"var_name,omitempty"`
 	VarValue         string              `json:"var_value,omitempty"`
 	CommandName      string              `json:"command_name,omitempty"`

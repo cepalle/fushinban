@@ -4,7 +4,7 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Check, ChevronDown, ChevronRight, Clock, Maximize2, Minimize2, RefreshCw } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Clock, Download, Maximize2, Minimize2, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser, ProblemSummary } from '../api/types';
@@ -16,6 +16,7 @@ import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useVirtualList } from '../hooks/useVirtualList';
 import { useWallMode } from '../hooks/useWallMode';
+import { buildProblemsCsv, downloadCsvFile } from '../utils/bulkActions';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getProblemKey = (p: ProblemSummary) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`;
@@ -119,6 +120,14 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={problems.length === 0}
+            onClick={() => downloadCsvFile('shinken-problems.csv', buildProblemsCsv(problems))}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+          </button>
           <button
             type="button"
             aria-pressed={wallMode}

@@ -375,6 +375,210 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/downtimes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List all host and service downtimes (contact-scoped) */
+        get: operations["listDowntimes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List all host and service comments (contact-scoped) */
+        get: operations["listComments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/acknowledgements": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List host and service acknowledgements (contact-scoped) */
+        get: operations["listAcknowledgements"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reports/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Availability / SLA report (avail.cgi equivalent, contact-scoped) */
+        get: operations["getAvailabilityReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reports/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Top alert producers summary (summary.cgi equivalent, contact-scoped) */
+        get: operations["getAlertSummaryReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reports/histogram": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** State transition histogram (histogram.cgi equivalent, contact-scoped) */
+        get: operations["getHistogramReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/cgi-bin/statusjson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Nagios Core 4 statusjson.cgi compatible endpoint */
+        get: operations["nagiosStatusJsonCgi"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/cgi-bin/objectjson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Nagios Core 4 objectjson.cgi compatible endpoint */
+        get: operations["nagiosObjectJsonCgi"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/cgi-bin/archivejson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Nagios Core 4 archivejson.cgi compatible endpoint */
+        get: operations["nagiosArchiveJsonCgi"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nagios/cgi-bin/statusjson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Nagios Core 4 statusjson.cgi alias */
+        get: operations["nagiosStatusJsonCgiAlias"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nagios/cgi-bin/objectjson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Nagios Core 4 objectjson.cgi alias */
+        get: operations["nagiosObjectJsonCgiAlias"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nagios/cgi-bin/archivejson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Nagios Core 4 archivejson.cgi alias */
+        get: operations["nagiosArchiveJsonCgiAlias"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/contact-downtimes": {
         parameters: {
             query?: never;
@@ -1149,6 +1353,19 @@ export interface components {
             custom_vars?: {
                 [key: string]: string;
             };
+            last_state?: components["schemas"]["HostState"];
+            /** Format: int64 */
+            event_id?: number;
+            /** Format: int64 */
+            last_event_id?: number;
+            /** Format: int64 */
+            problem_id?: number;
+            /** Format: int64 */
+            last_problem_id?: number;
+            check_type?: number;
+            ack_type?: number;
+            /** Format: int64 */
+            modified_attributes?: number;
             /** Format: date-time */
             updated_at: string;
         };
@@ -1215,6 +1432,19 @@ export interface components {
             custom_vars?: {
                 [key: string]: string;
             };
+            last_state?: components["schemas"]["ServiceState"];
+            /** Format: int64 */
+            event_id?: number;
+            /** Format: int64 */
+            last_event_id?: number;
+            /** Format: int64 */
+            problem_id?: number;
+            /** Format: int64 */
+            last_problem_id?: number;
+            check_type?: number;
+            ack_type?: number;
+            /** Format: int64 */
+            modified_attributes?: number;
             /** Format: date-time */
             updated_at: string;
         };
@@ -1769,6 +1999,8 @@ export interface components {
             sticky?: boolean;
             persistent?: boolean;
             notify?: boolean;
+            /** Format: date-time */
+            expire_time?: string | null;
         };
         ScheduleDowntimeRequest: {
             object_type?: components["schemas"]["ObjectType"];
@@ -1779,6 +2011,11 @@ export interface components {
             start_time?: string | null;
             /** Format: date-time */
             end_time?: string | null;
+            fixed?: boolean;
+            /** Format: int64 */
+            duration_sec?: number;
+            trigger_id?: string;
+            host_and_services?: boolean;
         };
         ScheduleContactDowntimeRequest: {
             contact_name: string;
@@ -1800,8 +2037,82 @@ export interface components {
             host_name: string;
             service_desc?: string;
             /** @enum {string} */
-            feature: "checks" | "notifications";
+            feature: "checks" | "notifications" | "passive_checks" | "event_handler" | "flap_detection";
             enabled: boolean;
+        };
+        AvailabilityEntry: {
+            object_type: components["schemas"]["ObjectType"];
+            host_name: string;
+            service_desc?: string;
+            total_seconds: number;
+            state_seconds: {
+                [key: string]: number;
+            };
+            state_percent: {
+                [key: string]: number;
+            };
+            scheduled_downtime_seconds: number;
+            scheduled_downtime_percent: number;
+            indeterminate_seconds: number;
+            indeterminate_percent: number;
+            availability_percent: number;
+            transitions: number;
+        };
+        AvailabilityReport: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            include_soft: boolean;
+            items: components["schemas"]["AvailabilityEntry"][];
+        };
+        AlertSummaryEntry: {
+            object_type: components["schemas"]["ObjectType"];
+            host_name: string;
+            service_desc?: string;
+            total_alerts: number;
+            hard_alerts: number;
+            soft_alerts: number;
+            counts: {
+                [key: string]: number;
+            };
+            /** Format: date-time */
+            last_alert_at?: string | null;
+        };
+        AlertSummaryReport: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            total: number;
+            items: components["schemas"]["AlertSummaryEntry"][];
+        };
+        HistogramBucket: {
+            /** Format: date-time */
+            timestamp: string;
+            label: string;
+            total: number;
+            counts: {
+                [key: string]: number;
+            };
+        };
+        HistogramReport: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            bucket: string;
+            total: number;
+            buckets: components["schemas"]["HistogramBucket"][];
+        };
+        NagiosJSONResponse: {
+            format_version: number;
+            result: {
+                [key: string]: unknown;
+            };
+            data: {
+                [key: string]: unknown;
+            };
         };
         RawExternalCommandRequest: {
             /** @description Classic Nagios/Shinken external command line */
@@ -2712,6 +3023,12 @@ export interface operations {
                 type?: "state" | "state_history" | "notification" | "notifications" | "audit";
                 host?: string;
                 service?: string;
+                /** @description Inclusive lower bound (RFC3339, Unix seconds, or relative duration e.g. 24h, 7d) */
+                from?: string;
+                /** @description Inclusive upper bound (RFC3339, Unix seconds, or relative duration) */
+                to?: string;
+                state?: string;
+                state_type?: "soft" | "hard";
                 q?: string;
                 /** @description Maximum items per page (1..500, default 200) */
                 limit?: number;
@@ -2742,6 +3059,317 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
+        };
+    };
+    listDowntimes: {
+        parameters: {
+            query?: {
+                host?: string;
+                service?: string;
+                active?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of downtimes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Downtime"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listComments: {
+        parameters: {
+            query?: {
+                host?: string;
+                service?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of comments */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Comment"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listAcknowledgements: {
+        parameters: {
+            query?: {
+                host?: string;
+                service?: string;
+                active?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of acknowledgements */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Acknowledgement"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getAvailabilityReport: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                host?: string;
+                service?: string;
+                include_soft?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Availability report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AvailabilityReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getAlertSummaryReport: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Alert summary report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertSummaryReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getHistogramReport: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                bucket?: "hour" | "day";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Histogram report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistogramReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    nagiosStatusJsonCgi: {
+        parameters: {
+            query: {
+                query: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nagios 4 JSON CGI response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NagiosJSONResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    nagiosObjectJsonCgi: {
+        parameters: {
+            query: {
+                query: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nagios 4 JSON CGI response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NagiosJSONResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    nagiosArchiveJsonCgi: {
+        parameters: {
+            query: {
+                query: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nagios 4 JSON CGI response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NagiosJSONResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    nagiosStatusJsonCgiAlias: {
+        parameters: {
+            query: {
+                query: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nagios 4 JSON CGI response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NagiosJSONResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    nagiosObjectJsonCgiAlias: {
+        parameters: {
+            query: {
+                query: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nagios 4 JSON CGI response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NagiosJSONResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+        };
+    };
+    nagiosArchiveJsonCgiAlias: {
+        parameters: {
+            query: {
+                query: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Nagios 4 JSON CGI response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NagiosJSONResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
         };
     };
     listContactDowntimes: {

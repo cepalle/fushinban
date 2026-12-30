@@ -320,20 +320,28 @@ func snmpDecryptScopedPDU(proto string, privKul []byte, engineBoots, engineTime 
 }
 
 func encodeScopedPDU(ctxEngineID []byte, ctxName string, pduTag byte, reqID int32, errStatus, errIndex int64, oid string, valTLV []byte) ([]byte, error) {
-	var vbList []byte
+	var oids []string
 	if oid != "" {
+		oids = []string{oid}
+	}
+	return encodeScopedPDUMulti(ctxEngineID, ctxName, pduTag, reqID, errStatus, errIndex, oids, valTLV)
+}
+
+func encodeScopedPDUMulti(ctxEngineID []byte, ctxName string, pduTag byte, reqID int32, errStatus, errIndex int64, oids []string, valTLV []byte) ([]byte, error) {
+	var vbItems []byte
+	for _, oid := range oids {
 		oidTLV, err := encodeBEROID(oid)
 		if err != nil {
 			return nil, err
 		}
-		if valTLV == nil {
-			valTLV = encodeBERTLV(asn1Null, nil)
+		v := valTLV
+		if v == nil {
+			v = encodeBERTLV(asn1Null, nil)
 		}
-		varBind := encodeBERTLV(asn1Sequence, append(oidTLV, valTLV...))
-		vbList = encodeBERTLV(asn1Sequence, varBind)
-	} else {
-		vbList = encodeBERTLV(asn1Sequence, nil)
+		varBind := encodeBERTLV(asn1Sequence, append(oidTLV, v...))
+		vbItems = append(vbItems, varBind...)
 	}
+	vbList := encodeBERTLV(asn1Sequence, vbItems)
 	var pduBody []byte
 	pduBody = append(pduBody, encodeBERInt(int64(reqID))...)
 	pduBody = append(pduBody, encodeBERInt(errStatus)...)
@@ -795,7 +803,7 @@ func runSNMPv3Get(ctx context.Context, env PluginEnv, cfg snmpCheckConfig) (snmp
 	if err != nil {
 		return snmpResponse{}, err
 	}
-	plainPDU, err := encodeScopedPDU(ctxEngineID, cfg.v3.ContextName, snmpPDUGetRequest, reqID, 0, 0, cfg.oid, nil)
+	plainPDU, err := encodeScopedPDUMulti(ctxEngineID, cfg.v3.ContextName, snmpPDUGetRequest, reqID, 0, 0, cfg.targetOIDs(), nil)
 	if err != nil {
 		return snmpResponse{}, err
 	}

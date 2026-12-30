@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/big"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,7 +88,12 @@ type snmpCheckConfig struct {
 	version   int64
 	community string
 	oid       string
+	oids      []string
 	substring string
+	regex     *regexp.Regexp
+	regexRaw  string
+	unit      string
+	mib       string
 	label     string
 	retries   int
 	hasWarn   bool
@@ -106,10 +112,15 @@ func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
 	port := fs.Int("p", 161, "SNMP UDP port")
 	proto := fs.String("P", "2c", "SNMP protocol version: 1, 2c, or 3")
 	community := fs.String("C", "public", "SNMP community string")
-	oid := fs.String("o", "", "OID to query (e.g. 1.3.6.1.2.1.1.3.0)")
+	var oidFlags multiStringFlag
+	fs.Var(&oidFlags, "o", "OID(s) to query (repeatable or comma-separated, e.g. 1.3.6.1.2.1.1.3.0)")
 	warnRaw := fs.String("w", "", "warning threshold (numeric or Nagios range)")
 	critRaw := fs.String("c", "", "critical threshold (numeric or Nagios range)")
 	substring := fs.String("s", "", "expected substring match")
+	regexRaw := fs.String("regex", "", "case-sensitive regex match on varbind string value")
+	eregexRaw := fs.String("eregex", "", "case-insensitive regex match on varbind string value")
+	unit := fs.String("u", "", "unit string appended to numeric perfdata values")
+	mib := fs.String("m", "", "MIB name(s) (accepted for Nagios compatibility; numeric OIDs are required)")
 	label := fs.String("l", "snmp", "metric label")
 	retries := fs.Int("r", snmpDefaultRetries, "number of UDP retries on timeout (0..5)")
 	v3User := fs.String("U", "", "SNMPv3 USM security name (username)")
@@ -137,16 +148,47 @@ func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
 		return snmpCheckConfig{}, fmt.Errorf("unsupported SNMP protocol version %q (supported: 1, 2c, 3)", *proto)
 	}
 
+	var oids []string
+	for _, raw := range oidFlags {
+		for _, part := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				oids = append(oids, s)
+			}
+		}
+	}
 	targetHost := strings.TrimSpace(*host)
-	targetOID := strings.TrimSpace(*oid)
-	if targetHost == "" || targetOID == "" {
+	if targetHost == "" || len(oids) == 0 {
 		return snmpCheckConfig{}, errors.New("check_snmp requires -H <host> and -o <oid>")
+	}
+	if len(oids) > snmpMaxVarBinds {
+		return snmpCheckConfig{}, fmt.Errorf("too many OIDs (%d, max %d)", len(oids), snmpMaxVarBinds)
 	}
 	if *port <= 0 || *port > 65535 {
 		return snmpCheckConfig{}, fmt.Errorf("invalid port %d", *port)
 	}
 	if *retries < 0 {
 		return snmpCheckConfig{}, fmt.Errorf("invalid -r retries %d (must be >= 0)", *retries)
+	}
+	if *regexRaw != "" && *eregexRaw != "" {
+		return snmpCheckConfig{}, errors.New("check_snmp cannot combine --regex and --eregex")
+	}
+	var compiledRe *regexp.Regexp
+	rePattern := ""
+	if *regexRaw != "" || *eregexRaw != "" {
+		rePattern = *regexRaw
+		compilePat := *regexRaw
+		if *eregexRaw != "" {
+			rePattern = *eregexRaw
+			compilePat = "(?i)" + *eregexRaw
+		}
+		if len(compilePat) > maxHTTPRegexLen {
+			return snmpCheckConfig{}, fmt.Errorf("regex exceeds %d bytes", maxHTTPRegexLen)
+		}
+		var err error
+		compiledRe, err = regexp.Compile(compilePat)
+		if err != nil {
+			return snmpCheckConfig{}, fmt.Errorf("invalid regex %q: %w", rePattern, err)
+		}
 	}
 	retryCount := min(*retries, snmpMaxRetries)
 	metricLabel := strings.TrimSpace(*label)
@@ -159,8 +201,13 @@ func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
 		port:      *port,
 		version:   snmpVer,
 		community: *community,
-		oid:       targetOID,
+		oid:       oids[0],
+		oids:      oids,
 		substring: *substring,
+		regex:     compiledRe,
+		regexRaw:  rePattern,
+		unit:      strings.TrimSpace(*unit),
+		mib:       strings.TrimSpace(*mib),
 		label:     metricLabel,
 		retries:   retryCount,
 	}
@@ -322,72 +369,167 @@ func sendSNMPGetWithRetries(ctx context.Context, env PluginEnv, cfg snmpCheckCon
 	return snmpResponse{}, fmt.Errorf("no response from %s: %w", addr, lastErr)
 }
 
-func evaluateSNMPResponse(cfg snmpCheckConfig, resp snmpResponse) (int, string) {
-	if resp.ErrorStatus != 0 {
-		return 3, fmt.Sprintf("SNMP UNKNOWN - agent error %s(%d) at index %d for OID %s",
-			snmpErrorStatusName(resp.ErrorStatus), resp.ErrorStatus, resp.ErrorIndex, cfg.oid)
-	}
-	if len(resp.VarBinds) == 0 {
-		return 3, fmt.Sprintf("SNMP UNKNOWN - empty varbind list for OID %s", cfg.oid)
-	}
-
-	vb := resp.VarBinds[0]
-	wantOID := strings.TrimPrefix(cfg.oid, ".")
-	gotOID := strings.TrimPrefix(strings.TrimSpace(vb.OID), ".")
-	if gotOID != wantOID {
-		return 3, fmt.Sprintf("SNMP UNKNOWN - response OID %s does not match requested OID %s", vb.OID, wantOID)
-	}
-
-	val := vb.Value
-	if val.Missing {
-		return 3, fmt.Sprintf("SNMP UNKNOWN - OID %s: %s", vb.OID, val.TypeName)
-	}
-
-	isNum := val.IsNumeric
-	numVal := val.NumValue
-	if !isNum && (cfg.hasWarn || cfg.hasCrit) {
-		parsed, parseErr := strconv.ParseFloat(strings.TrimSpace(val.StrValue), 64)
-		if parseErr != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
-			return 3, fmt.Sprintf("SNMP UNKNOWN - %s=%q is not numeric for threshold comparison", cfg.label, val.StrValue)
-		}
-		isNum = true
-		numVal = parsed
-	}
-
-	perf := ""
-	if isNum {
-		perf = fmt.Sprintf("%s=%s;%s;%s;;", formatPerfLabel(cfg.label), val.StrValue, cfg.warnPerf, cfg.critPerf)
-	}
-	withPerf := func(msg string) string {
-		if perf != "" {
-			return msg + " | " + perf
-		}
-		return msg
-	}
-
-	if cfg.substring != "" && !strings.Contains(val.StrValue, cfg.substring) {
-		return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%q (expected substring %q)", cfg.label, val.StrValue, cfg.substring))
-	}
-	if isNum {
-		if code, msg, alerted := evalSNMPThresholds(cfg, val, numVal, withPerf); alerted {
-			return code, msg
+func worseSNMPCode(cur, next int) int {
+	// Severity precedence: CRITICAL (2) > WARNING (1) > UNKNOWN (3) > OK (0)
+	rank := func(c int) int {
+		switch c {
+		case 2:
+			return 3
+		case 1:
+			return 2
+		case 3:
+			return 1
+		default:
+			return 0
 		}
 	}
-	return 0, withPerf(fmt.Sprintf("SNMP OK - %s=%s", cfg.label, val.StrValue))
+	if rank(next) > rank(cur) {
+		return next
+	}
+	return cur
 }
 
-func evalSNMPThresholds(cfg snmpCheckConfig, val snmpValue, numVal float64, withPerf func(string) string) (int, string, bool) {
+func (c snmpCheckConfig) targetOIDs() []string {
+	if len(c.oids) > 0 {
+		return c.oids
+	}
+	if c.oid != "" {
+		return []string{c.oid}
+	}
+	return nil
+}
+
+func evaluateSNMPResponse(cfg snmpCheckConfig, resp snmpResponse) (int, string) {
+	wantOIDs := cfg.targetOIDs()
+	if resp.ErrorStatus != 0 {
+		return 3, fmt.Sprintf("SNMP UNKNOWN - agent error %s(%d) at index %d for OID %s",
+			snmpErrorStatusName(resp.ErrorStatus), resp.ErrorStatus, resp.ErrorIndex, strings.Join(wantOIDs, ","))
+	}
+	if len(resp.VarBinds) == 0 {
+		return 3, fmt.Sprintf("SNMP UNKNOWN - empty varbind list for OID %s", strings.Join(wantOIDs, ","))
+	}
+
+	byOID := make(map[string]snmpVarBind, len(resp.VarBinds))
+	for _, vb := range resp.VarBinds {
+		byOID[strings.TrimPrefix(strings.TrimSpace(vb.OID), ".")] = vb
+	}
+
+	multi := len(wantOIDs) > 1
+	worst := 0
+	var summaryParts []string
+	var perfParts []string
+	var notes []string
+
+	for idx, rawWant := range wantOIDs {
+		wantOID := strings.TrimPrefix(strings.TrimSpace(rawWant), ".")
+		itemLabel := cfg.label
+		if multi {
+			itemLabel = fmt.Sprintf("%s_%d", cfg.label, idx+1)
+		}
+
+		vb, ok := byOID[wantOID]
+		if !ok {
+			if !multi && len(resp.VarBinds) > 0 {
+				return 3, fmt.Sprintf("SNMP UNKNOWN - response OID %s does not match requested OID %s", resp.VarBinds[0].OID, wantOID)
+			}
+			worst = worseSNMPCode(worst, 3)
+			notes = append(notes, fmt.Sprintf("missing OID %s", wantOID))
+			continue
+		}
+
+		val := vb.Value
+		if val.Missing {
+			if !multi {
+				return 3, fmt.Sprintf("SNMP UNKNOWN - OID %s: %s", vb.OID, val.TypeName)
+			}
+			worst = worseSNMPCode(worst, 3)
+			notes = append(notes, fmt.Sprintf("OID %s: %s", vb.OID, val.TypeName))
+			continue
+		}
+
+		isNum := val.IsNumeric
+		numVal := val.NumValue
+		if !isNum && (cfg.hasWarn || cfg.hasCrit) {
+			parsed, parseErr := strconv.ParseFloat(strings.TrimSpace(val.StrValue), 64)
+			if parseErr != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+				mibHint := ""
+				if cfg.mib != "" {
+					mibHint = fmt.Sprintf(" (MIB %q is not loaded; use numeric values for thresholds)", cfg.mib)
+				}
+				if !multi {
+					return 3, fmt.Sprintf("SNMP UNKNOWN - %s=%q is not numeric for threshold comparison%s", itemLabel, val.StrValue, mibHint)
+				}
+				worst = worseSNMPCode(worst, 3)
+				notes = append(notes, fmt.Sprintf("%s=%q is not numeric%s", itemLabel, val.StrValue, mibHint))
+				continue
+			}
+			isNum = true
+			numVal = parsed
+		}
+
+		if isNum {
+			perfParts = append(perfParts, fmt.Sprintf("%s=%s%s;%s;%s;;", formatPerfLabel(itemLabel), val.StrValue, cfg.unit, cfg.warnPerf, cfg.critPerf))
+		}
+		summaryParts = append(summaryParts, fmt.Sprintf("%s=%s%s", itemLabel, val.StrValue, func() string {
+			if isNum {
+				return cfg.unit
+			}
+			return ""
+		}()))
+
+		if cfg.substring != "" && !strings.Contains(val.StrValue, cfg.substring) {
+			worst = worseSNMPCode(worst, 2)
+			notes = append(notes, fmt.Sprintf("%s=%q (expected substring %q)", itemLabel, val.StrValue, cfg.substring))
+			continue
+		}
+		if cfg.regex != nil && !cfg.regex.MatchString(val.StrValue) {
+			worst = worseSNMPCode(worst, 2)
+			notes = append(notes, fmt.Sprintf("%s=%q (does not match regex %q)", itemLabel, val.StrValue, cfg.regexRaw))
+			continue
+		}
+		if isNum {
+			if code, note, alerted := evalSNMPThresholdsNote(cfg, itemLabel, val, numVal); alerted {
+				worst = worseSNMPCode(worst, code)
+				notes = append(notes, note)
+			}
+		}
+	}
+
+	statusWord := "OK"
+	switch worst {
+	case 1:
+		statusWord = "WARNING"
+	case 2:
+		statusWord = "CRITICAL"
+	case 3:
+		statusWord = "UNKNOWN"
+	}
+	msg := ""
+	if len(notes) > 0 && !multi {
+		msg = fmt.Sprintf("SNMP %s - %s", statusWord, notes[0])
+	} else if len(notes) > 0 {
+		msg = fmt.Sprintf("SNMP %s - %s (%s)", statusWord, strings.Join(summaryParts, ", "), strings.Join(notes, "; "))
+	} else {
+		msg = fmt.Sprintf("SNMP %s - %s", statusWord, strings.Join(summaryParts, ", "))
+	}
+	if len(perfParts) > 0 {
+		return worst, msg + " | " + strings.Join(perfParts, " ")
+	}
+	return worst, msg
+}
+
+func evalSNMPThresholdsNote(cfg snmpCheckConfig, label string, val snmpValue, numVal float64) (int, string, bool) {
 	if cfg.hasCrit && snmpValueAlertsRange(val, numVal, cfg.critRange) {
 		if cfg.critRange.IsSimple {
-			return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%s (threshold >= %s)", cfg.label, val.StrValue, cfg.critPerf)), true
+			return 2, fmt.Sprintf("%s=%s%s (threshold >= %s)", label, val.StrValue, cfg.unit, cfg.critPerf), true
 		}
-		return 2, withPerf(fmt.Sprintf("SNMP CRITICAL - %s=%s (threshold %s)", cfg.label, val.StrValue, cfg.critPerf)), true
+		return 2, fmt.Sprintf("%s=%s%s (threshold %s)", label, val.StrValue, cfg.unit, cfg.critPerf), true
 	}
 	if cfg.hasWarn && snmpValueAlertsRange(val, numVal, cfg.warnRange) {
 		if cfg.warnRange.IsSimple {
-			return 1, withPerf(fmt.Sprintf("SNMP WARNING - %s=%s (threshold >= %s)", cfg.label, val.StrValue, cfg.warnPerf)), true
+			return 1, fmt.Sprintf("%s=%s%s (threshold >= %s)", label, val.StrValue, cfg.unit, cfg.warnPerf), true
 		}
-		return 1, withPerf(fmt.Sprintf("SNMP WARNING - %s=%s (threshold %s)", cfg.label, val.StrValue, cfg.warnPerf)), true
+		return 1, fmt.Sprintf("%s=%s%s (threshold %s)", label, val.StrValue, cfg.unit, cfg.warnPerf), true
 	}
 	return 0, "", false
 }
@@ -408,7 +550,7 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	if err != nil {
 		return 3, fmt.Sprintf("SNMP UNKNOWN - failed to generate request ID: %v", err)
 	}
-	reqPacket, err := encodeSNMPGetRequest(cfg.version, cfg.community, reqID, cfg.oid)
+	reqPacket, err := encodeSNMPGetRequestMulti(cfg.version, cfg.community, reqID, cfg.targetOIDs())
 	if err != nil {
 		return 3, fmt.Sprintf("SNMP UNKNOWN - encode request failed: %v", err)
 	}
@@ -728,13 +870,21 @@ func encodeSNMPv2cGetRequest(community string, reqID int32, oid string) ([]byte,
 }
 
 func encodeSNMPGetRequest(version int64, community string, reqID int32, oid string) ([]byte, error) {
-	oidTLV, err := encodeBEROID(oid)
-	if err != nil {
-		return nil, err
-	}
+	return encodeSNMPGetRequestMulti(version, community, reqID, []string{oid})
+}
+
+func encodeSNMPGetRequestMulti(version int64, community string, reqID int32, oids []string) ([]byte, error) {
 	nullTLV := encodeBERTLV(asn1Null, nil)
-	varBind := encodeBERTLV(asn1Sequence, append(oidTLV, nullTLV...))
-	varBindList := encodeBERTLV(asn1Sequence, varBind)
+	var vbItems []byte
+	for _, oid := range oids {
+		oidTLV, err := encodeBEROID(oid)
+		if err != nil {
+			return nil, err
+		}
+		varBind := encodeBERTLV(asn1Sequence, append(oidTLV, nullTLV...))
+		vbItems = append(vbItems, varBind...)
+	}
+	varBindList := encodeBERTLV(asn1Sequence, vbItems)
 
 	var pduBody []byte
 	pduBody = append(pduBody, encodeBERInt(int64(reqID))...)

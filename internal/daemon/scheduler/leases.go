@@ -35,8 +35,8 @@ func (d *Daemon) LeaseChecksForRealm(pollerName, realm string, max int) []domain
 // LeaseChecksForRealmAndTags pops up to max due checks matching realm and worker tags.
 func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []string, max int) []domain.CheckRequest {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if !d.active {
+		d.mu.Unlock()
 		return nil
 	}
 	if max <= 0 {
@@ -47,6 +47,7 @@ func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []str
 
 	reqRK := normalizeRealmKey(realm)
 	out := make([]domain.CheckRequest, 0, max)
+	var skipPending []pendingBrok
 
 	tagOf := func(item *scheduledItem) string {
 		if item.objectType == domain.ObjectHost {
@@ -61,7 +62,7 @@ func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []str
 		}
 		delete(d.queuedKeys, item.key)
 
-		req, activeMods, ok := d.buildCheckRequestLocked(item, now)
+		req, activeMods, ok := d.buildCheckRequestLocked(item, now, &skipPending)
 		if !ok {
 			continue
 		}
@@ -81,11 +82,18 @@ func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []str
 		out = append(out, req)
 	}
 	d.syncQueueStatsLocked()
+	commit := d.beginBrokCommitLocked(skipPending)
+	d.mu.Unlock()
+	d.finishBrokCommit(commit)
 	return out
 }
 
-func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (domain.CheckRequest, []string, bool) {
+func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time, skipPending *[]pendingBrok) (domain.CheckRequest, []string, bool) {
 	ps := d.programStatusLocked()
+	var localSkip []pendingBrok
+	if skipPending == nil {
+		skipPending = &localSkip
+	}
 	if item.objectType == domain.ObjectHost {
 		cfg, ok := d.hostCfg[item.hostName]
 		st, okS := d.hosts[item.hostName]
@@ -108,6 +116,7 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 		if !item.forced {
 			evalCtx := d.buildFSMEvalContextLocked(now, nil, nil)
 			if evalCtx.IsExecutionSuppressed(domain.ObjectHost, cfg.Name, "", now) {
+				d.applySkipStatusLocked(domain.ObjectHost, cfg.Name, "", d.globalSettings.HostSkipCheckDependencyStatus, now, skipPending)
 				interval := cfg.CheckInterval
 				if interval <= 0 {
 					interval = time.Minute
@@ -192,8 +201,33 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 		return domain.CheckRequest{}, nil, false
 	}
 	if !item.forced {
+		if d.globalSettings.HostDownDisableServiceChecks != nil && *d.globalSettings.HostDownDisableServiceChecks {
+			if hs := d.hosts[cfg.HostName]; hs != nil && hs.State.IsProblem() {
+				d.applySkipStatusLocked(domain.ObjectService, cfg.HostName, cfg.Description, d.globalSettings.ServiceSkipCheckHostDownStatus, now, skipPending)
+				interval := cfg.CheckInterval
+				if interval <= 0 {
+					interval = time.Minute
+				}
+				next := now.Add(interval)
+				st.NextCheck = &next
+				d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, next, false)
+				return domain.CheckRequest{}, nil, false
+			}
+		}
 		evalCtx := d.buildFSMEvalContextLocked(now, nil, nil)
+		if evalCtx.IsServiceParentSuppressed(cfg.HostName, cfg.Description) {
+			d.applySkipStatusLocked(domain.ObjectService, cfg.HostName, cfg.Description, d.globalSettings.ServiceSkipCheckParentStatus, now, skipPending)
+			interval := cfg.CheckInterval
+			if interval <= 0 {
+				interval = time.Minute
+			}
+			next := now.Add(interval)
+			st.NextCheck = &next
+			d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, next, false)
+			return domain.CheckRequest{}, nil, false
+		}
 		if evalCtx.IsExecutionSuppressed(domain.ObjectService, cfg.HostName, cfg.Description, now) {
+			d.applySkipStatusLocked(domain.ObjectService, cfg.HostName, cfg.Description, d.globalSettings.ServiceSkipCheckDependencyStatus, now, skipPending)
 			interval := cfg.CheckInterval
 			if interval <= 0 {
 				interval = time.Minute

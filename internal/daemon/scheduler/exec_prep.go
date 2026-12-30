@@ -284,7 +284,15 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 	}
 
 	if len(outcomes) == 0 && len(graphRes.ChangedHosts) == 0 && len(graphRes.ChangedServices) == 0 {
+		if len(d.pendingNotifStalk) > 0 {
+			*pending = append(*pending, d.pendingNotifStalk...)
+			d.pendingNotifStalk = nil
+		}
 		return
+	}
+	if len(d.pendingNotifStalk) > 0 {
+		*pending = append(*pending, d.pendingNotifStalk...)
+		d.pendingNotifStalk = nil
 	}
 	if len(outcomes) == 1 && len(graphRes.ChangedHosts) == 0 && len(graphRes.ChangedServices) == 0 {
 		po := outcomes[0]
@@ -351,6 +359,7 @@ func (d *Daemon) applyCheckResultLocked(
 	raised *[]*queuedAlert,
 	outcomes *[]pendingOutcome,
 ) (applied, stateChanged bool) {
+	d.applyServiceCheckTimeoutStateLocked(&res)
 	if len(res.Perfdata) == 0 && strings.TrimSpace(res.PerfdataRaw) != "" {
 		if parsed, err := perfdata.Parse(res.PerfdataRaw); err == nil {
 			res.Perfdata = parsed
@@ -401,6 +410,7 @@ func (d *Daemon) applyCheckResultLocked(
 			}
 		}
 		outcome := fsm.ApplyHostCheck(st, evalCfg, res, ctx)
+		d.updateHostEventAndProblemIDsLocked(st, prevState, res.Passive, now)
 		d.storeHostOutputsLocked(cfg.Name, st, pre, res.Output != origOutput)
 		st.EventHandler = cfg.EventHandler
 		st.ActiveModulations = mergeUniqueStrings(checkMods, st.ActiveModulations)
@@ -494,6 +504,7 @@ func (d *Daemon) applyCheckResultLocked(
 		}
 	}
 	outcome := fsm.ApplyServiceCheck(st, evalCfg, res, ctx)
+	d.updateSvcEventAndProblemIDsLocked(st, prevState, res.Passive, now)
 	d.storeSvcOutputsLocked(key, st, pre, res.Output != origOutput)
 	st.EventHandler = cfg.EventHandler
 	st.ActiveModulations = mergeUniqueStrings(checkMods, st.ActiveModulations)
@@ -978,7 +989,7 @@ func hostNotificationOptionCode(ev fsm.NotificationEvent, st *domain.HostStatus)
 	switch strings.ToUpper(strings.TrimSpace(ev.Type)) {
 	case domain.NotificationRecovery:
 		return "r"
-	case domain.NotificationFlappingStart, domain.NotificationFlappingStop:
+	case domain.NotificationFlappingStart, domain.NotificationFlappingStop, domain.NotificationFlappingDisabled:
 		return "f"
 	case domain.NotificationDowntimeStart, domain.NotificationDowntimeEnd, domain.NotificationDowntimeCancelled:
 		return "s"
@@ -996,7 +1007,7 @@ func serviceNotificationOptionCode(ev fsm.NotificationEvent, st *domain.ServiceS
 	switch strings.ToUpper(strings.TrimSpace(ev.Type)) {
 	case domain.NotificationRecovery:
 		return "r"
-	case domain.NotificationFlappingStart, domain.NotificationFlappingStop:
+	case domain.NotificationFlappingStart, domain.NotificationFlappingStop, domain.NotificationFlappingDisabled:
 		return "f"
 	case domain.NotificationDowntimeStart, domain.NotificationDowntimeEnd, domain.NotificationDowntimeCancelled:
 		return "s"
@@ -1164,19 +1175,49 @@ func (d *Daemon) resolveCommandStrictLocked(
 			matSvc = &cp
 		}
 	}
+	var ackAuthorName, ackAuthorAlias, notifAuthorName, notifAuthorAlias string
+	if hostSt != nil && hostSt.AckAuthor != "" {
+		ackAuthorName = hostSt.AckAuthor
+		if ac, okA := d.contacts[hostSt.AckAuthor]; okA {
+			ackAuthorAlias = ac.Alias
+		}
+	} else if svcSt != nil && svcSt.AckAuthor != "" {
+		ackAuthorName = svcSt.AckAuthor
+		if ac, okA := d.contacts[svcSt.AckAuthor]; okA {
+			ackAuthorAlias = ac.Alias
+		}
+	}
+	if notifAuthor != "" {
+		notifAuthorName = notifAuthor
+		if nc, okN := d.contacts[notifAuthor]; okN {
+			notifAuthorAlias = nc.Alias
+		}
+	}
+	gsCopy := d.globalSettings
 	mctx := macro.Context{
-		Host:                host,
-		HostStatus:          matHost,
-		Service:             svc,
-		ServiceStatus:       matSvc,
-		Contact:             contact,
-		OnDemand:            lockedOnDemandLookup{d: d},
-		NotificationType:    notifType,
-		NotificationComment: d.sanitizeMacroOutputLocked(notifComment),
-		NotificationAuthor:  notifAuthor,
-		Args:                args,
-		UserMacros:          d.userMacros,
-		Now:                 now,
+		Host:                    host,
+		HostStatus:              matHost,
+		Service:                 svc,
+		ServiceStatus:           matSvc,
+		Contact:                 contact,
+		OnDemand:                lockedOnDemandLookup{d: d},
+		GlobalSettings:          &gsCopy,
+		TimePeriods:             d.periods,
+		Location:                d.resolveTimezoneLocationLocked(),
+		DateFormat:              gsCopy.DateFormat,
+		KeepUnknownMacros:       gsCopy.KeepUnknownMacros,
+		ProgramStartTime:        d.startedAt,
+		EventStartTime:          d.eventStartTime,
+		NotificationType:        notifType,
+		NotificationComment:     d.sanitizeMacroOutputLocked(notifComment),
+		NotificationAuthor:      notifAuthor,
+		NotificationAuthorName:  notifAuthorName,
+		NotificationAuthorAlias: notifAuthorAlias,
+		AckAuthorName:           ackAuthorName,
+		AckAuthorAlias:          ackAuthorAlias,
+		Args:                    args,
+		UserMacros:              d.userMacros,
+		Now:                     now,
 	}
 	if cc != nil {
 		cmdArgs = cc.ResolveArgs(&mctx)
@@ -1246,6 +1287,9 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 		if !ok || !c.HostNotificationsEnabled || d.isContactInDowntimeLocked(cname, now) {
 			continue
 		}
+		if c.MinimumImportance > 0 && cfg.Importance < c.MinimumImportance {
+			continue
+		}
 		cmds := d.selectHostNotificationCommandsLocked(c, effectiveBI, optCode, now)
 		if len(cmds) == 0 {
 			continue
@@ -1301,6 +1345,9 @@ func (d *Daemon) enqueueHostNotificationsLocked(cfg domain.Host, st *domain.Host
 			d.raiseAlertLocked(req, ev.Number, st.LastHardStateChange, now, raised)
 		}
 	}
+	if len(selected) > 0 {
+		d.emitStalkingNotificationHistoryLocked(domain.ObjectHost, cfg.Name, "", cfg.StalkingOptions, ev.State, st.StateType, st.Attempt, ev.Output, now)
+	}
 	d.statActionsQueued.Store(int64(d.alerts.waitingCount()))
 }
 
@@ -1341,6 +1388,9 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 	for _, cname := range contacts {
 		c, ok := d.contacts[cname]
 		if !ok || !c.ServiceNotificationsEnabled || d.isContactInDowntimeLocked(cname, now) {
+			continue
+		}
+		if c.MinimumImportance > 0 && cfg.Importance < c.MinimumImportance {
 			continue
 		}
 		cmds := d.selectServiceNotificationCommandsLocked(c, effectiveBI, optCode, now)
@@ -1400,6 +1450,9 @@ func (d *Daemon) enqueueServiceNotificationsLocked(cfg domain.Service, st *domai
 			}
 			d.raiseAlertLocked(req, ev.Number, st.LastHardStateChange, now, raised)
 		}
+	}
+	if len(selected) > 0 {
+		d.emitStalkingNotificationHistoryLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.StalkingOptions, ev.State, st.StateType, st.Attempt, ev.Output, now)
 	}
 	d.statActionsQueued.Store(int64(d.alerts.waitingCount()))
 }

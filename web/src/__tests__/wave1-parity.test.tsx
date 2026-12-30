@@ -211,7 +211,7 @@ describe('HostsPage & ServicesPage filters and bulk actions', () => {
     });
 
     // Select all and bulk recheck
-    fireEvent.click(screen.getByLabelText('Select all visible hosts'));
+    fireEvent.click(await screen.findByLabelText('Select all visible hosts'));
     expect(screen.getByText('2 host(s) selected')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /Bulk Recheck/i }));
     await waitFor(() => {

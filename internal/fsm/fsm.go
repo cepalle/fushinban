@@ -29,12 +29,14 @@ type EvalContext struct {
 	SvcDepsByDependent         map[domain.ServiceKey][]domain.ServiceDependency
 	HostStates                 map[string]*domain.HostStatus
 	ServiceStates              map[domain.ServiceKey]*domain.ServiceStatus
-	AckSticky                  bool  // true when the target's active acknowledgement is sticky
-	EnableFlapDetection        *bool // optional global override
-	EnableEventHandlers        *bool // optional global override
-	EnableNotifications        *bool // optional global override
-	PassiveHostChecksAreSoft   bool  // when true, passive host checks follow SOFT/HARD retry transitions
-	TranslatePassiveHostChecks bool  // when true, passive host DOWN translates to UNREACHABLE if all parents are down
+	AckSticky                  bool                                      // true when the target's active acknowledgement is sticky
+	EnableFlapDetection        *bool                                     // optional global override
+	EnableEventHandlers        *bool                                     // optional global override
+	EnableNotifications        *bool                                     // optional global override
+	PassiveHostChecksAreSoft   bool                                      // when true, passive host checks follow SOFT/HARD retry transitions
+	TranslatePassiveHostChecks bool                                      // when true, passive host DOWN translates to UNREACHABLE if all parents are down
+	SoftStateDependencies      *bool                                     // when explicitly false, evaluate dependencies on LastHardState only
+	ServiceParents             map[domain.ServiceKey][]domain.ServiceKey // Nagios 4.0 service parent links
 }
 
 // NotificationEvent describes a notification emitted by a state evaluation.
@@ -436,7 +438,7 @@ func ApplyHostCheck(
 			OccurredAt: now,
 		}
 	} else if len(cfg.StalkingOptions) > 0 && status.Output != prevOutput &&
-		OptionAllowed(cfg.StalkingOptions, hostStateOptionCode(status.State)) {
+		domain.StalkingOptionAllowed(cfg.StalkingOptions, hostStateOptionCode(status.State)) {
 		outcome.HistoryEntry = &domain.StateHistoryEntry{
 			ObjectType: domain.ObjectHost,
 			HostName:   cfg.Name,
@@ -573,7 +575,7 @@ func ApplyServiceCheck(
 			OccurredAt:  now,
 		}
 	} else if len(cfg.StalkingOptions) > 0 && status.Output != prevOutput &&
-		OptionAllowed(cfg.StalkingOptions, serviceStateOptionCode(status.State)) {
+		domain.StalkingOptionAllowed(cfg.StalkingOptions, serviceStateOptionCode(status.State)) {
 		outcome.HistoryEntry = &domain.StateHistoryEntry{
 			ObjectType:  domain.ObjectService,
 			HostName:    cfg.HostName,

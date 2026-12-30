@@ -447,6 +447,8 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	rpcSec, apiCfg := addRPCAndAPIFlags(fs)
 	retCfg := addRetentionFlags(fs)
 	lsCfg := addLivestatusFlags(fs)
+	querySocket := fs.String("query-socket", envStr("SHINKEN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path (nagios.qh)")
+	useTimezone := fs.String("use-timezone", envStr("SHINKEN_USE_TIMEZONE", ""), "optional IANA timezone override (Nagios use_timezone)")
 	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
@@ -460,6 +462,9 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		return err
 	}
 	slog.SetDefault(logger)
+	if err := applyTimezoneOverride(*useTimezone, logger); err != nil {
+		return err
+	}
 
 	enabledModules, moduleConfigs, err := modCfg.parse()
 	if err != nil {
@@ -571,6 +576,9 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 	if lsUnixAux := setupLivestatusUnixAuxListener(lsCfg, lsStore, lsCmdExec, logger); lsUnixAux != nil {
 		auxListeners = append(auxListeners, *lsUnixAux)
+	}
+	if qhAux := setupQueryHandlerAuxListener(*querySocket, brk, logger); qhAux != nil {
+		auxListeners = append(auxListeners, *qhAux)
 	}
 
 	rpcSrv := newHTTPServer(*listen, brk.Handler(), serverTLS)

@@ -74,6 +74,15 @@ func CloneBoolPtr(b *bool) *bool {
 	return &c
 }
 
+// CloneIntPtr returns a deep copy of v, or nil if v is nil.
+func CloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
 // CloneIntMap returns a deep copy of in, preserving nil vs empty non-nil maps.
 func CloneIntMap(in map[int]int) map[int]int {
 	if in == nil {
@@ -266,6 +275,7 @@ func (h Host) Clone() Host {
 // Clone returns a deep copy of Service with all slices and maps independently allocated.
 func (s Service) Clone() Service {
 	cp := s
+	cp.Parents = CloneStrings(s.Parents)
 	cp.ServiceGroups = CloneStrings(s.ServiceGroups)
 	cp.NotificationOptions = CloneStrings(s.NotificationOptions)
 	cp.FlapDetectionOptions = CloneStrings(s.FlapDetectionOptions)
@@ -287,6 +297,9 @@ func (s Service) Clone() Service {
 // Clone returns a deep copy of Contact.
 func (c Contact) Clone() Contact {
 	cp := c
+	cp.Addresses = CloneStrings(c.Addresses)
+	cp.RetainStatusInformation = CloneBoolPtr(c.RetainStatusInformation)
+	cp.RetainNonStatusInformation = CloneBoolPtr(c.RetainNonStatusInformation)
 	cp.HostNotificationOptions = CloneStrings(c.HostNotificationOptions)
 	cp.ServiceNotificationOptions = CloneStrings(c.ServiceNotificationOptions)
 	cp.HostNotificationCommands = CloneStrings(c.HostNotificationCommands)

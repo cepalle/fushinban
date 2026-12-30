@@ -28,7 +28,9 @@ type serviceBlockTemplate struct {
 	hasExplicitBI      bool
 	explicitBI         int
 	baseCustomVars     map[string]string
+	parents            []string
 	svcGroups          []string
+	importance         int
 	checkPeriod        string
 	checkInterval      time.Duration
 	retryInterval      time.Duration
@@ -104,6 +106,20 @@ func (b *objectBuilder) expandServiceBlock(blk *RawBlock, sgMemberSets map[strin
 	hostGroups := mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups"))
 	targets := b.targetIdx.expand(hostNames, hostGroups)
 	if len(targets) == 0 {
+		if b.cfg.GlobalSettings.AllowEmptyHostgroupAssignment != nil && *b.cfg.GlobalSettings.AllowEmptyHostgroupAssignment && len(hostGroups) > 0 && len(hostNames) == 0 {
+			allKnownEmpty := true
+			for _, hg := range hostGroups {
+				name := strings.TrimPrefix(hg, "!")
+				if _, exists := b.cfg.HostGrp[name]; !exists {
+					allKnownEmpty = false
+					break
+				}
+			}
+			if allKnownEmpty {
+				b.addWarn("service:"+rawDesc, blk, fmt.Sprintf("service assigned to empty hostgroup(s): %s (allowed by allow_empty_hostgroup_assignment)", strings.Join(hostGroups, ",")))
+				return
+			}
+		}
 		// In Shinken packs, a service attached to an unused host template is benign;
 		// warn instead of erroring when all referenced host_names are declared templates.
 		if allTargetsAreTemplates(hostNames, b.cfg) && len(hostGroups) == 0 {
@@ -189,7 +205,9 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		blockRealm:         getStr(blk, "realm"),
 		hasExplicitBI:      hasExplicitBI,
 		explicitBI:         parseIntDirAny(blk, []string{"business_impact", "criticity"}, 0, svcErr),
+		importance:         parseIntDirAny(blk, []string{"importance", "hourly_value"}, 0, svcErr),
 		baseCustomVars:     getCustomVars(blk),
+		parents:            getList(blk, "parents"),
 		svcGroups:          mergeUniqueLists(getList(blk, "servicegroups"), getList(blk, "service_groups")),
 		checkPeriod:        defaultStr(getStr(blk, "check_period"), b.defaultTP),
 		checkInterval:      parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 60*time.Second, b.intervalUnit, svcErr),
@@ -212,7 +230,7 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		blockContactGroups: mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
 		flapEnabled:        getBool(blk, "flap_detection_enabled", true, svcErr),
 		flapOptions:        getList(blk, "flap_detection_options"),
-		stalkingOptions:    getList(blk, "stalking_options"),
+		stalkingOptions:    mergeUniqueLists(getList(blk, "stalking_options"), getList(blk, "stalk_on")),
 		initialState:       strings.ToLower(getStr(blk, "initial_state")),
 		lowFlap:            parseFloatDir(blk, "low_flap_threshold", 5, svcErr),
 		highFlap:           parseFloatDir(blk, "high_flap_threshold", 20, svcErr),
@@ -288,6 +306,7 @@ func (b *objectBuilder) materializeServiceInstance(
 		HostName:                   hostName,
 		Description:                desc,
 		DisplayName:                defaultStr(applyDuplicateVars(tpl.rawDisplayName, inst), desc),
+		Parents:                    cloneStringSlice(tpl.parents),
 		ServiceGroups:              cloneStringSlice(tpl.svcGroups),
 		CheckCommand:               checkCmd,
 		BPRule:                     bpRuleExpr,
@@ -315,6 +334,7 @@ func (b *objectBuilder) materializeServiceInstance(
 		LowFlapThreshold:           tpl.lowFlap,
 		HighFlapThreshold:          tpl.highFlap,
 		BusinessImpact:             domain.BusinessImpact(svcBI).Clamp(),
+		Importance:                 tpl.importance,
 		Realm:                      realm,
 		EventHandler:               eventHandler,
 		EventHandlerEnabled:        ehEnabled,

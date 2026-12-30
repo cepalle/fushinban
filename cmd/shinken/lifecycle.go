@@ -16,10 +16,12 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 	"github.com/cepalle/shinken-go/internal/store/postgres"
+	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
 
 // daemonDrainTimeout bounds Phase 2 shutdown waiting on daemon loops.
@@ -336,6 +338,38 @@ func setupLivestatusUnixAuxListener(
 			return lsSrv.ListenAndServeUnix(auxCtx, sockPath)
 		},
 	}
+}
+
+func setupQueryHandlerAuxListener(sockPath string, brk *broker.Daemon, logger *slog.Logger) *managedAuxListener {
+	sockPath = strings.TrimSpace(sockPath)
+	if sockPath == "" || brk == nil {
+		return nil
+	}
+	qh := broker.NewQueryHandler(brk)
+	return &managedAuxListener{
+		run: func(auxCtx context.Context) error {
+			if logger != nil {
+				logger.Info("query handler Unix socket listening", "socket", sockPath)
+			}
+			return qh.ListenAndServeUnix(auxCtx, sockPath)
+		},
+	}
+}
+
+func applyTimezoneOverride(tz string, logger *slog.Logger) error {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		return nil
+	}
+	loc, err := timeperiod.ResolveTimezone(tz)
+	if err != nil {
+		return fmt.Errorf("invalid --use-timezone %q: %w", tz, err)
+	}
+	time.Local = loc
+	if logger != nil {
+		logger.Info("applied timezone override", "use_timezone", loc.String())
+	}
+	return nil
 }
 
 func serveDaemonWithContext(

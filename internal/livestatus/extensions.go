@@ -4,9 +4,12 @@ package livestatus
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -428,4 +431,447 @@ func queryColumnsTable(_ context.Context, col *recordCollector) ([]string, error
 		}
 	}
 	return defaultCols, col.collectAll(records, false)
+}
+
+func stateHistNumericState(objType domain.ObjectType, st string) int {
+	switch strings.ToUpper(strings.TrimSpace(st)) {
+	case "UP", "OK":
+		return 0
+	case "DOWN", "WARNING":
+		return 1
+	case "UNREACHABLE", "CRITICAL":
+		return 2
+	case "UNKNOWN":
+		return 3
+	default:
+		if objType == domain.ObjectHost {
+			return int(domain.HostPending)
+		}
+		return int(domain.ServicePending)
+	}
+}
+
+func extractStateHistBounds(filters []filterNode) (from, until *time.Time, hostName, svcDesc string) {
+	var check func(n filterNode)
+	check = func(n filterNode) {
+		switch v := n.(type) {
+		case leafFilter:
+			switch v.field {
+			case "host_name":
+				if (v.op == "=" || v.op == "==") && hostName == "" {
+					hostName = v.value
+				}
+			case "service_description":
+				if (v.op == "=" || v.op == "==") && svcDesc == "" {
+					svcDesc = v.value
+				}
+			case "time", "from":
+				if ts, err := strconv.ParseInt(v.value, 10, 64); err == nil && ts >= 0 {
+					t := time.Unix(ts, 0).UTC()
+					switch v.op {
+					case ">=", ">":
+						if from == nil || t.After(*from) {
+							from = &t
+						}
+					case "<=", "<":
+						if until == nil || t.Before(*until) {
+							until = &t
+						}
+					}
+				}
+			case "until":
+				if ts, err := strconv.ParseInt(v.value, 10, 64); err == nil && ts >= 0 {
+					t := time.Unix(ts, 0).UTC()
+					if v.op == "<=" || v.op == "<" {
+						if until == nil || t.Before(*until) {
+							until = &t
+						}
+					}
+				}
+			}
+		case compoundFilter:
+			if v.op == "and" {
+				for _, child := range v.nodes {
+					check(child)
+				}
+			}
+		}
+	}
+	for _, f := range filters {
+		check(f)
+	}
+	return from, until, hostName, svcDesc
+}
+
+func queryStateHistTable(ctx context.Context, st QueryStore, q parsedQuery, redactViewer bool, col *recordCollector) ([]string, error) {
+	defaultCols := []string{"host_name", "service_description", "time", "state", "state_type", "duration", "duration_part", "log_output", "from", "until"}
+	hs, ok := st.(store.HistoryStore)
+	if !ok {
+		return defaultCols, nil
+	}
+	winFrom, winUntil, hostName, svcDesc := extractStateHistBounds(q.filters)
+	entries, err := hs.ListStateHistory(ctx, store.HistoryFilter{
+		HostName:    hostName,
+		ServiceDesc: svcDesc,
+		From:        winFrom,
+		To:          winUntil,
+		Limit:       col.maxLogRows,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(entries) == 0 {
+		return defaultCols, nil
+	}
+
+	type objKey struct {
+		host string
+		svc  string
+	}
+	grouped := make(map[objKey][]domain.StateHistoryEntry)
+	var keys []objKey
+	var minT, maxT time.Time
+	for _, e := range entries {
+		if e.ObjectType == domain.ObjectService {
+			if !col.isServiceVisible(e.HostName, e.ServiceDesc) {
+				continue
+			}
+		} else if !col.isHostVisible(e.HostName) {
+			continue
+		}
+		k := objKey{host: e.HostName, svc: e.ServiceDesc}
+		if _, exists := grouped[k]; !exists {
+			keys = append(keys, k)
+		}
+		grouped[k] = append(grouped[k], e)
+		if minT.IsZero() || e.OccurredAt.Before(minT) {
+			minT = e.OccurredAt
+		}
+		if maxT.IsZero() || e.OccurredAt.After(maxT) {
+			maxT = e.OccurredAt
+		}
+	}
+	if len(keys) == 0 {
+		return defaultCols, nil
+	}
+
+	startBound := minT
+	if winFrom != nil && !winFrom.IsZero() {
+		startBound = *winFrom
+	}
+	endBound := maxT
+	if winUntil != nil && !winUntil.IsZero() {
+		endBound = *winUntil
+	} else if now := time.Now().UTC(); now.After(endBound) {
+		endBound = now
+	}
+	totalWindow := endBound.Sub(startBound).Seconds()
+	if totalWindow < 0 {
+		totalWindow = 0
+	}
+
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].host != keys[j].host {
+			return keys[i].host < keys[j].host
+		}
+		return keys[i].svc < keys[j].svc
+	})
+
+	var records []map[string]any
+	for _, k := range keys {
+		list := grouped[k]
+		sort.Slice(list, func(i, j int) bool {
+			if list[i].OccurredAt.Equal(list[j].OccurredAt) {
+				return list[i].ID < list[j].ID
+			}
+			return list[i].OccurredAt.Before(list[j].OccurredAt)
+		})
+		for i, e := range list {
+			segFrom := e.OccurredAt
+			if segFrom.Before(startBound) {
+				segFrom = startBound
+			}
+			segUntil := endBound
+			if i+1 < len(list) {
+				segUntil = list[i+1].OccurredAt
+			}
+			if segUntil.After(endBound) {
+				segUntil = endBound
+			}
+			dur := segUntil.Sub(segFrom).Seconds()
+			if dur < 0 {
+				dur = 0
+			}
+			part := 0.0
+			if totalWindow > 0 {
+				part = dur / totalWindow
+			}
+			out := e.Output
+			if redactViewer && out != "" {
+				out = "[REDACTED]"
+			}
+			stType := 1
+			if e.StateType == domain.StateSoft {
+				stType = 0
+			}
+			records = append(records, map[string]any{
+				"host_name":           e.HostName,
+				"service_description": e.ServiceDesc,
+				"time":                e.OccurredAt.Unix(),
+				"state":               stateHistNumericState(e.ObjectType, e.State),
+				"state_type":          stType,
+				"duration":            int64(dur),
+				"duration_part":       part,
+				"log_output":          out,
+				"from":                segFrom.Unix(),
+				"until":               segUntil.Unix(),
+			})
+		}
+	}
+	return defaultCols, col.collectAll(records, false)
+}
+
+func waitForLivestatusCondition(ctx context.Context, st QueryStore, q parsedQuery, col *recordCollector, redactViewer bool) error {
+	if !q.hasWait || len(q.waitConditions) == 0 {
+		return nil
+	}
+	cond := compoundFilter{op: "and", nodes: q.waitConditions}
+	hostName, svcDesc, hasSvc := strings.Cut(q.waitObject, ";")
+	hostName = strings.TrimSpace(hostName)
+	svcDesc = strings.TrimSpace(svcDesc)
+	if hostName == "" {
+		return nil
+	}
+	check := func() (bool, error) {
+		if hasSvc && svcDesc != "" {
+			if !col.isServiceVisible(hostName, svcDesc) {
+				return true, nil // do not leak existence/timing of hidden objects
+			}
+			s, err := st.GetService(ctx, hostName, svcDesc)
+			if err != nil {
+				return false, err
+			}
+			if s == nil {
+				return false, nil
+			}
+			rec := serviceRecord(*s, false)
+			if redactViewer {
+				redactRecordSecrets(rec)
+			}
+			return cond.match(rec), nil
+		}
+		if !col.isHostVisible(hostName) {
+			return true, nil
+		}
+		h, err := st.GetHost(ctx, hostName)
+		if err != nil {
+			return false, err
+		}
+		if h == nil {
+			return false, nil
+		}
+		rec := hostRecord(*h, false)
+		if redactViewer {
+			redactRecordSecrets(rec)
+		}
+		return cond.match(rec), nil
+	}
+
+	if matched, err := check(); err != nil || matched {
+		return err
+	}
+	timeout := defaultWaitTimeout
+	if q.hasWaitTimeout {
+		timeout = q.waitTimeout
+	}
+	if timeout <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		case <-ticker.C:
+			if matched, err := check(); err != nil || matched {
+				return err
+			}
+		}
+	}
+}
+
+func writePythonLiteral(lb *limitedBuffer, v any) error {
+	switch x := v.(type) {
+	case nil:
+		_, err := lb.WriteString("None")
+		return err
+	case bool:
+		if x {
+			_, err := lb.WriteString("True")
+			return err
+		}
+		_, err := lb.WriteString("False")
+		return err
+	case int:
+		_, err := lb.WriteString(strconv.Itoa(x))
+		return err
+	case int64:
+		_, err := lb.WriteString(strconv.FormatInt(x, 10))
+		return err
+	case uint64:
+		_, err := lb.WriteString(strconv.FormatUint(x, 10))
+		return err
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			_, err := lb.WriteString("None")
+			return err
+		}
+		_, err := lb.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+		return err
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			_, err := lb.WriteString("None")
+			return err
+		}
+		_, err := lb.WriteString(strconv.FormatFloat(f, 'g', -1, 32))
+		return err
+	case string:
+		return writePythonString(lb, x)
+	case []string:
+		if err := lb.WriteByte('['); err != nil {
+			return err
+		}
+		for i, item := range x {
+			if i > 0 {
+				if _, err := lb.WriteString(", "); err != nil {
+					return err
+				}
+			}
+			if err := writePythonString(lb, item); err != nil {
+				return err
+			}
+		}
+		return lb.WriteByte(']')
+	case []int:
+		if err := lb.WriteByte('['); err != nil {
+			return err
+		}
+		for i, item := range x {
+			if i > 0 {
+				if _, err := lb.WriteString(", "); err != nil {
+					return err
+				}
+			}
+			if _, err := lb.WriteString(strconv.Itoa(item)); err != nil {
+				return err
+			}
+		}
+		return lb.WriteByte(']')
+	case []any:
+		if err := lb.WriteByte('['); err != nil {
+			return err
+		}
+		for i, item := range x {
+			if i > 0 {
+				if _, err := lb.WriteString(", "); err != nil {
+					return err
+				}
+			}
+			if err := writePythonLiteral(lb, item); err != nil {
+				return err
+			}
+		}
+		return lb.WriteByte(']')
+	case map[string]string:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if err := lb.WriteByte('{'); err != nil {
+			return err
+		}
+		for i, k := range keys {
+			if i > 0 {
+				if _, err := lb.WriteString(", "); err != nil {
+					return err
+				}
+			}
+			if err := writePythonString(lb, k); err != nil {
+				return err
+			}
+			if _, err := lb.WriteString(": "); err != nil {
+				return err
+			}
+			if err := writePythonString(lb, x[k]); err != nil {
+				return err
+			}
+		}
+		return lb.WriteByte('}')
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if err := lb.WriteByte('{'); err != nil {
+			return err
+		}
+		for i, k := range keys {
+			if i > 0 {
+				if _, err := lb.WriteString(", "); err != nil {
+					return err
+				}
+			}
+			if err := writePythonString(lb, k); err != nil {
+				return err
+			}
+			if _, err := lb.WriteString(": "); err != nil {
+				return err
+			}
+			if err := writePythonLiteral(lb, x[k]); err != nil {
+				return err
+			}
+		}
+		return lb.WriteByte('}')
+	default:
+		return writePythonString(lb, fmt.Sprint(v))
+	}
+}
+
+func writePythonString(lb *limitedBuffer, s string) error {
+	if err := lb.WriteByte('\''); err != nil {
+		return err
+	}
+	for _, r := range s {
+		var err error
+		switch r {
+		case '\\':
+			_, err = lb.WriteString(`\\`)
+		case '\'':
+			_, err = lb.WriteString(`\'`)
+		case '\n':
+			_, err = lb.WriteString(`\n`)
+		case '\r':
+			_, err = lb.WriteString(`\r`)
+		case '\t':
+			_, err = lb.WriteString(`\t`)
+		default:
+			if r >= 0 && r < 0x20 {
+				_, err = lb.WriteString(fmt.Sprintf(`\x%02x`, r))
+			} else {
+				_, err = lb.WriteString(string(r))
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return lb.WriteByte('\'')
 }

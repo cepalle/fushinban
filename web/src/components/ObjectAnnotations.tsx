@@ -18,6 +18,7 @@ import {
 import { api } from '../api/client';
 import type { Acknowledgement, Comment, Downtime, ObjectType } from '../api/types';
 import { sanitizeCommandField } from '../utils/bulkActions';
+import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 interface RuntimeControlsProps {
   objectType: ObjectType;
@@ -304,6 +305,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
   comments,
   onRefresh,
 }) => {
+  const [dateFormat] = useDateFormat();
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState('');
 
@@ -378,7 +380,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                   </div>
                   <p className="text-slate-700 dark:text-slate-300">{ack.comment || 'Acknowledged'}</p>
                   <div className="font-mono text-[10px] text-slate-500 tabular-nums">
-                    {new Date(ack.created_at).toLocaleString()}
+                    {formatNagiosDate(ack.created_at, dateFormat)}
                   </div>
                 </div>
               ))}
@@ -434,7 +436,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                     </div>
                     <p className="text-slate-700 dark:text-slate-300">{dt.comment || 'Scheduled maintenance'}</p>
                     <div className="font-mono text-[10px] text-slate-500 tabular-nums">
-                      {new Date(dt.start_time).toLocaleString()} → {new Date(dt.end_time).toLocaleString()}
+                      {formatNagiosDate(dt.start_time, dateFormat)} → {formatNagiosDate(dt.end_time, dateFormat)}
                     </div>
                   </div>
                 );
@@ -483,7 +485,7 @@ export const ObjectAnnotationsSection: React.FC<ObjectAnnotationsProps> = ({
                   </div>
                   <p className="text-slate-700 dark:text-slate-300">{c.content}</p>
                   <div className="font-mono text-[10px] text-slate-500 tabular-nums">
-                    {new Date(c.created_at).toLocaleString()}
+                    {formatNagiosDate(c.created_at, dateFormat)}
                   </div>
                 </div>
               ))}

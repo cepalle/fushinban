@@ -63,6 +63,10 @@ type Contact struct {
 	Alias                       string            `json:"alias"`
 	Email                       string            `json:"email"`
 	Pager                       string            `json:"pager,omitempty"`
+	Addresses                   []string          `json:"addresses,omitempty"`
+	MinimumImportance           int               `json:"minimum_importance,omitempty"`
+	RetainStatusInformation     *bool             `json:"retain_status_information,omitempty"`
+	RetainNonStatusInformation  *bool             `json:"retain_nonstatus_information,omitempty"`
 	HostNotificationPeriod      string            `json:"host_notification_period"`
 	ServiceNotificationPeriod   string            `json:"service_notification_period"`
 	HostNotificationOptions     []string          `json:"host_notification_options,omitempty"`
@@ -103,6 +107,9 @@ type HostGroup struct {
 	Alias            string   `json:"alias"`
 	Members          []string `json:"members,omitempty"`
 	HostGroupMembers []string `json:"hostgroup_members,omitempty"`
+	Notes            string   `json:"notes,omitempty"`
+	NotesURL         string   `json:"notes_url,omitempty"`
+	ActionURL        string   `json:"action_url,omitempty"`
 }
 
 // ServiceGroup groups services together.
@@ -111,6 +118,9 @@ type ServiceGroup struct {
 	Alias               string       `json:"alias"`
 	Members             []ServiceKey `json:"members,omitempty"`
 	ServiceGroupMembers []string     `json:"servicegroup_members,omitempty"`
+	Notes               string       `json:"notes,omitempty"`
+	NotesURL            string       `json:"notes_url,omitempty"`
+	ActionURL           string       `json:"action_url,omitempty"`
 }
 
 // Host defines the immutable compiled configuration of a monitored host.
@@ -145,6 +155,7 @@ type Host struct {
 	LowFlapThreshold           float64           `json:"low_flap_threshold"`
 	HighFlapThreshold          float64           `json:"high_flap_threshold"`
 	BusinessImpact             BusinessImpact    `json:"business_impact"`
+	Importance                 int               `json:"importance,omitempty"`
 	Realm                      string            `json:"realm"`
 	EventHandler               string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled        bool              `json:"event_handler_enabled"`
@@ -174,6 +185,7 @@ type Service struct {
 	HostName                   string            `json:"host_name"`
 	Description                string            `json:"description"`
 	DisplayName                string            `json:"display_name"`
+	Parents                    []string          `json:"parents,omitempty"`
 	ServiceGroups              []string          `json:"service_groups,omitempty"`
 	CheckCommand               string            `json:"check_command"`
 	BPRule                     string            `json:"bp_rule,omitempty"`
@@ -201,6 +213,7 @@ type Service struct {
 	LowFlapThreshold           float64           `json:"low_flap_threshold"`
 	HighFlapThreshold          float64           `json:"high_flap_threshold"`
 	BusinessImpact             BusinessImpact    `json:"business_impact"`
+	Importance                 int               `json:"importance,omitempty"`
 	Realm                      string            `json:"realm"`
 	EventHandler               string            `json:"event_handler,omitempty"`
 	EventHandlerEnabled        bool              `json:"event_handler_enabled"`

@@ -180,13 +180,19 @@ func (s *Server) handleForceCheck(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAcknowledge(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		targetRequest
-		Comment    string `json:"comment"`
-		Sticky     bool   `json:"sticky"`
-		Persistent bool   `json:"persistent"`
-		Notify     bool   `json:"notify"`
+		Comment    string     `json:"comment"`
+		Sticky     bool       `json:"sticky"`
+		Persistent bool       `json:"persistent"`
+		Notify     bool       `json:"notify"`
+		ExpireTime *time.Time `json:"expire_time"`
 	}
 	if !s.decodeTargetCommand(w, r, &req, &req.targetRequest) {
 		return
+	}
+	var expiresAt *time.Time
+	if req.ExpireTime != nil {
+		t := req.ExpireTime.UTC()
+		expiresAt = &t
 	}
 	obj := normalizeObjectType(req.targetRequest)
 	cmd := domain.ExternalCommand{
@@ -194,6 +200,7 @@ func (s *Server) handleAcknowledge(w http.ResponseWriter, r *http.Request) {
 		HostName: req.HostName, ServiceDesc: req.ServiceDesc,
 		Comment: req.Comment, Sticky: req.Sticky,
 		Persistent: req.Persistent, Notify: req.Notify,
+		ExpiresAt: expiresAt,
 	}
 	s.executeCommand(w, r, cmd, targetLabel(obj, req.HostName, req.ServiceDesc), req, "acknowledge command failed")
 }
@@ -214,9 +221,13 @@ func (s *Server) handleRemoveAck(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleScheduleDowntime(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		targetRequest
-		Comment   string     `json:"comment"`
-		StartTime *time.Time `json:"start_time"`
-		EndTime   *time.Time `json:"end_time"`
+		Comment         string     `json:"comment"`
+		StartTime       *time.Time `json:"start_time"`
+		EndTime         *time.Time `json:"end_time"`
+		Fixed           *bool      `json:"fixed"`
+		DurationSec     int64      `json:"duration_sec"`
+		TriggerID       string     `json:"trigger_id"`
+		HostAndServices bool       `json:"host_and_services"`
 	}
 	if !s.decodeTargetCommand(w, r, &req, &req.targetRequest) {
 		return
@@ -234,11 +245,25 @@ func (s *Server) handleScheduleDowntime(w http.ResponseWriter, r *http.Request) 
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", "end_time must be after start_time")
 		return
 	}
+	if req.DurationSec < 0 {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "duration_sec must be non-negative")
+		return
+	}
 	obj := normalizeObjectType(req.targetRequest)
+	kind := domain.CmdScheduleDowntime
+	if obj == domain.ObjectHost && req.HostAndServices {
+		kind = domain.CmdScheduleHostSvcDowntime
+	}
 	cmd := domain.ExternalCommand{
-		Kind: domain.CmdScheduleDowntime, ObjectType: obj,
+		Kind: kind, ObjectType: obj,
 		HostName: req.HostName, ServiceDesc: req.ServiceDesc,
 		Comment: req.Comment, StartTime: &start, EndTime: &end, Timestamp: now,
+		Fixed: req.Fixed, TriggerID: strings.TrimSpace(req.TriggerID),
+		IncludeServices: req.HostAndServices,
+		Propagate:       req.HostAndServices,
+	}
+	if req.DurationSec > 0 {
+		cmd.Duration = time.Duration(req.DurationSec) * time.Second
 	}
 	s.executeCommand(w, r, cmd, targetLabel(obj, req.HostName, req.ServiceDesc), req, "schedule downtime command failed")
 }
@@ -300,7 +325,7 @@ func (s *Server) handleDeleteComment(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleToggle(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		targetRequest
-		Feature string `json:"feature"` // "checks" | "notifications"
+		Feature string `json:"feature"` // "checks" | "notifications" | "passive_checks" | "event_handler" | "flap_detection"
 		Enabled bool   `json:"enabled"`
 	}
 	if !s.decodeTargetCommand(w, r, &req, &req.targetRequest) {
@@ -320,8 +345,26 @@ func (s *Server) handleToggle(w http.ResponseWriter, r *http.Request) {
 		} else {
 			kind = domain.CmdDisableNotifications
 		}
+	case "passive_checks":
+		if req.Enabled {
+			kind = domain.CmdEnablePassiveChecks
+		} else {
+			kind = domain.CmdDisablePassiveChecks
+		}
+	case "event_handler":
+		if req.Enabled {
+			kind = domain.CmdEnableEventHandler
+		} else {
+			kind = domain.CmdDisableEventHandler
+		}
+	case "flap_detection":
+		if req.Enabled {
+			kind = domain.CmdEnableFlapDetection
+		} else {
+			kind = domain.CmdDisableFlapDetection
+		}
 	default:
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "feature must be 'checks' or 'notifications'")
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "feature must be 'checks', 'notifications', 'passive_checks', 'event_handler', or 'flap_detection'")
 		return
 	}
 	obj := normalizeObjectType(req.targetRequest)

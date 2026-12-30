@@ -6,6 +6,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	defaultWaitTimeout = 30 * time.Second
+	maxWaitTimeout     = 30 * time.Second
 )
 
 type sortSpec struct {
@@ -34,6 +40,12 @@ type parsedQuery struct {
 	authUser       string
 	localTime      int64
 	hasLocalTime   bool
+	waitObject     string
+	waitTrigger    string
+	waitConditions []filterNode
+	waitTimeout    time.Duration
+	hasWaitTimeout bool
+	hasWait        bool
 }
 
 func parseQuery(raw string) (parsedQuery, error) {
@@ -182,6 +194,68 @@ func parseQuery(raw string) (parsedQuery, error) {
 			q.localTime = ts
 			q.hasLocalTime = true
 
+		case "waitobject":
+			if val == "" {
+				return q, badQuery("empty WaitObject header")
+			}
+			q.waitObject = val
+			q.hasWait = true
+
+		case "waittrigger":
+			tr := strings.ToLower(val)
+			switch tr {
+			case "all", "check", "state", "downtime", "comment", "command", "program", "eventhandler", "notification", "flapping":
+				q.waitTrigger = tr
+				q.hasWait = true
+			default:
+				return q, badQuery("unsupported WaitTrigger %q", val)
+			}
+
+		case "waitcondition":
+			if len(q.waitConditions) >= maxQueryFilters {
+				return q, badQuery("too many WaitCondition clauses (max %d)", maxQueryFilters)
+			}
+			node, err := parseLeafFilter(val)
+			if err != nil {
+				return q, err
+			}
+			q.waitConditions = append(q.waitConditions, node)
+			q.hasWait = true
+
+		case "waitconditionand", "waitconditionor":
+			op := "and"
+			if key == "waitconditionor" {
+				op = "or"
+			}
+			var err error
+			q.waitConditions, err = combineFilterStack(q.waitConditions, op, val)
+			if err != nil {
+				return q, err
+			}
+
+		case "waitconditionnegate":
+			if val != "" {
+				return q, badQuery("WaitConditionNegate header takes no argument, got %q", val)
+			}
+			var err error
+			q.waitConditions, err = negateFilterStack(q.waitConditions, "WaitConditionNegate")
+			if err != nil {
+				return q, err
+			}
+
+		case "waittimeout":
+			ms, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || ms < 0 {
+				return q, badQuery("invalid WaitTimeout %q (expected non-negative milliseconds)", val)
+			}
+			d := time.Duration(ms) * time.Millisecond
+			if d > maxWaitTimeout {
+				d = maxWaitTimeout
+			}
+			q.waitTimeout = d
+			q.hasWaitTimeout = true
+			q.hasWait = true
+
 		case "sort":
 			if len(q.sorts) >= maxQueryColumns {
 				return q, badQuery("too many Sort headers (max %d)", maxQueryColumns)
@@ -217,10 +291,10 @@ func parseQuery(raw string) (parsedQuery, error) {
 		case "outputformat":
 			fmtVal := strings.ToLower(val)
 			switch fmtVal {
-			case "json", "csv", "wrapped_json":
+			case "json", "csv", "wrapped_json", "python3":
 				q.outputFormat = fmtVal
 			default:
-				return q, badQuery("unsupported OutputFormat %q (supported: json, csv, wrapped_json)", val)
+				return q, badQuery("unsupported OutputFormat %q (supported: json, csv, wrapped_json, python3)", val)
 			}
 
 		case "responseheader":

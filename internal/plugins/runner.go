@@ -34,6 +34,7 @@ type PluginEnv struct {
 	Policy                  netguard.Policy
 	Clock                   clock.Clock
 	CredentialsDir          string
+	TimeoutExitCode         *int
 	cloudCache              *cloudPluginCache
 }
 
@@ -162,6 +163,7 @@ type RunnerOptions struct {
 	AllowedPluginDir        string
 	CredentialsDir          string
 	DefaultTimeout          time.Duration
+	TimeoutExitCode         *int
 	NetPolicy               *netguard.Policy
 	Clock                   clock.Clock
 	AllowPowerShellBypass   bool
@@ -210,6 +212,10 @@ func WithRunnerOptions(opts RunnerOptions) Option {
 		if opts.DefaultTimeout > 0 {
 			r.defaultTimeout = opts.DefaultTimeout
 		}
+		if opts.TimeoutExitCode != nil && *opts.TimeoutExitCode >= 0 && *opts.TimeoutExitCode <= 3 {
+			v := *opts.TimeoutExitCode
+			r.env.TimeoutExitCode = &v
+		}
 		if opts.AllowPowerShellBypass {
 			r.allowPowerShellBypass = true
 		}
@@ -226,8 +232,10 @@ func WithRunnerOptions(opts RunnerOptions) Option {
 			clk = opts.Clock
 		}
 		if opts.NetPolicy != nil || opts.Clock != nil {
+			prevTimeoutCode := r.env.TimeoutExitCode
 			r.closeIdleLocked()
 			r.env = newPluginEnvWithState(policy, clk, r.env.CredentialsDir, r.env.cloudCache)
+			r.env.TimeoutExitCode = prevTimeoutCode
 		}
 	}
 }
@@ -289,6 +297,34 @@ func WithDefaultTimeout(d time.Duration) Option {
 	return func(r *HybridRunner) {
 		if d > 0 {
 			r.defaultTimeout = d
+		}
+	}
+}
+
+// ParseTimeoutState maps Nagios service_check_timeout_state ("o","w","c","u" or full names)
+// to exit codes 0..3.
+func ParseTimeoutState(raw string) (int, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "o", "ok", "0":
+		return 0, nil
+	case "w", "warning", "1":
+		return 1, nil
+	case "c", "critical", "2":
+		return 2, nil
+	case "u", "unknown", "3":
+		return 3, nil
+	default:
+		return 2, fmt.Errorf("invalid timeout state %q (expected o, w, c, or u)", raw)
+	}
+}
+
+// WithTimeoutExitCode sets the exit code (0..3) returned when an external plugin times out
+// (default 2 = CRITICAL).
+func WithTimeoutExitCode(code int) Option {
+	return func(r *HybridRunner) {
+		if code >= 0 && code <= 3 {
+			v := code
+			r.env.TimeoutExitCode = &v
 		}
 	}
 }
@@ -520,6 +556,11 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 
 	if isBuiltin {
 		code, stdout := builtinFn(checkCtx, env, args)
+		if errors.Is(checkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && env.TimeoutExitCode != nil && *env.TimeoutExitCode >= 0 && *env.TimeoutExitCode <= 3 {
+			code = *env.TimeoutExitCode
+			stdout = fmt.Sprintf("%s - plugin timed out after %s", severityWord(code), timeout)
+			res.Error = "timeout"
+		}
 		res.ExitCode = code
 		out, longOut, perfRaw, metrics := perfdata.SplitOutput(stdout)
 		res.Output = out
@@ -549,8 +590,21 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 	res.ExecutionTimeMs = elapsedMs()
 
 	if execRes.TimedOut {
-		res.ExitCode = 2
-		res.Output = fmt.Sprintf("CRITICAL - plugin timed out after %s", timeout)
+		code := 2
+		if env.TimeoutExitCode != nil && *env.TimeoutExitCode >= 0 && *env.TimeoutExitCode <= 3 {
+			code = *env.TimeoutExitCode
+		}
+		word := "CRITICAL"
+		switch code {
+		case 0:
+			word = "OK"
+		case 1:
+			word = "WARNING"
+		case 3:
+			word = "UNKNOWN"
+		}
+		res.ExitCode = code
+		res.Output = fmt.Sprintf("%s - plugin timed out after %s", word, timeout)
 		res.Error = "timeout"
 		return res
 	}

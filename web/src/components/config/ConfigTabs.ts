@@ -5,6 +5,8 @@ import type { ConfigTimePeriod, ConfigTimeRange } from '../../api/types';
 export type BrowserTab =
   | 'hosts'
   | 'services'
+  | 'host_groups'
+  | 'service_groups'
   | 'commands'
   | 'time_periods'
   | 'contacts'

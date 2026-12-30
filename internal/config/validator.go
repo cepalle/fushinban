@@ -28,6 +28,22 @@ var (
 	validServiceDepCrit   = map[string]bool{"o": true, "w": true, "u": true, "c": true, "p": true, "n": true, "none": true, "a": true, "all": true}
 )
 
+func validateStalkingOptionLetters(opts []string, allowed map[string]bool, field string, getObj func() string, pushErr func(obj, msg string)) {
+	for _, raw := range opts {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			continue
+		}
+		if tok == "N" {
+			// Nagios 4.4 uppercase 'N' means stalk on notifications (distinct from lowercase 'n' = none).
+			continue
+		}
+		if !allowed[strings.ToLower(tok)] {
+			pushErr(getObj(), fmt.Sprintf("invalid %s option %q", field, raw))
+		}
+	}
+}
+
 func validateOptionLetters(opts []string, allowed map[string]bool, field string, getObj func() string, pushErr func(obj, msg string)) {
 	for _, raw := range opts {
 		tok := strings.ToLower(strings.TrimSpace(raw))
@@ -176,7 +192,7 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 		}
 		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", func() string { return "host:" + name }, pushErr)
 		validateOptionLetters(h.FlapDetectionOptions, validHostStateOpts, "flap_detection_options", func() string { return "host:" + name }, pushErr)
-		validateOptionLetters(h.StalkingOptions, validHostStateOpts, "stalking_options", func() string { return "host:" + name }, pushErr)
+		validateStalkingOptionLetters(h.StalkingOptions, validHostStateOpts, "stalking_options", func() string { return "host:" + name }, pushErr)
 		if h.InitialState != "" && !validHostInitialState[strings.ToLower(strings.TrimSpace(h.InitialState))] {
 			pushErr("host:"+name, fmt.Sprintf("invalid initial_state %q", h.InitialState))
 		}
@@ -338,7 +354,15 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 		}
 		validateOptionLetters(s.NotificationOptions, validServiceNotifOpts, "notification_options", getObj, pushErr)
 		validateOptionLetters(s.FlapDetectionOptions, validServiceStateOpts, "flap_detection_options", getObj, pushErr)
-		validateOptionLetters(s.StalkingOptions, validServiceStateOpts, "stalking_options", getObj, pushErr)
+		validateStalkingOptionLetters(s.StalkingOptions, validServiceStateOpts, "stalking_options", getObj, pushErr)
+		for _, p := range s.Parents {
+			pKey := parseServiceParentKey(s.HostName, p)
+			if pKey == key {
+				pushErr(getObj(), "service cannot list itself as a parent")
+			} else if _, ok := cfg.Services[pKey]; !ok {
+				pushErr(getObj(), fmt.Sprintf("unknown parent service %q", p))
+			}
+		}
 		if s.InitialState != "" && !validSvcInitialState[strings.ToLower(strings.TrimSpace(s.InitialState))] {
 			pushErr(getObj(), fmt.Sprintf("invalid initial_state %q", s.InitialState))
 		}
@@ -716,6 +740,40 @@ func validateDependencies(cfg *CompiledConfig, addErr, addWarn func(obj, msg str
 	if cycle := detectBPRuleCycle(cfg.Services); len(cycle) > 0 {
 		addErr("bp_rules", fmt.Sprintf("circular bp_rule dependency: %s", strings.Join(cycle, " -> ")))
 	}
+	if cycle := detectServiceParentCycle(cfg.Services); len(cycle) > 0 {
+		addErr("services", fmt.Sprintf("circular service parent relationship: %s", strings.Join(cycle, " -> ")))
+	}
+}
+
+func parseServiceParentKey(defaultHost, raw string) domain.ServiceKey {
+	if h, d, ok := strings.Cut(raw, "/"); ok && strings.TrimSpace(h) != "" && strings.TrimSpace(d) != "" {
+		return domain.ServiceKey{HostName: strings.TrimSpace(h), Description: strings.TrimSpace(d)}
+	}
+	return domain.ServiceKey{HostName: defaultHost, Description: strings.TrimSpace(raw)}
+}
+
+func detectServiceParentCycle(services map[domain.ServiceKey]domain.Service) []string {
+	if len(services) == 0 {
+		return nil
+	}
+	adj := make(map[string][]string)
+	for k, s := range services {
+		if len(s.Parents) == 0 {
+			continue
+		}
+		from := k.String()
+		for _, p := range s.Parents {
+			pk := parseServiceParentKey(s.HostName, p)
+			if _, ok := services[pk]; ok {
+				adj[from] = append(adj[from], pk.String())
+			}
+		}
+		sort.Strings(adj[from])
+	}
+	if len(adj) == 0 {
+		return nil
+	}
+	return detectStringGraphCycle(adj, false)
 }
 
 func validateEscalations(cfg *CompiledConfig, addErr func(obj, msg string)) {

@@ -3,8 +3,8 @@
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { Check, Clock, RefreshCw, Search } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Check, Clock, Download, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { invalidateAfterCommand } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
@@ -22,7 +22,8 @@ import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useVirtualList } from '../hooks/useVirtualList';
-import { runBounded, type BulkResult } from '../utils/bulkActions';
+import { buildServicesCsv, downloadCsvFile, runBounded, type BulkResult } from '../utils/bulkActions';
+import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getServiceKey = (s: ServiceStatus) => `${s.host_name}/${s.description}`;
@@ -40,12 +41,14 @@ function formatBulkNotice(action: string, res: BulkResult): ToastNotice {
 
 export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [searchParams] = useSearchParams();
+  const [dateFormat] = useDateFormat();
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
   const [q, setQ] = useState('');
   const [state, setState] = useState('');
-  const [realm, setRealm] = useState('');
-  const [servicegroup, setServicegroup] = useState('');
+  const [realm, setRealm] = useState(() => searchParams.get('realm') ?? '');
+  const [servicegroup, setServicegroup] = useState(() => searchParams.get('servicegroup') ?? '');
   const [bpOnly, setBpOnly] = useState(false);
   const debouncedQ = useDebouncedValue(q, 250);
   const debouncedRealm = useDebouncedValue(realm.trim(), 250);
@@ -246,11 +249,21 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">Services</h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400">
-          Active checks, passive checks, and composite Shinken Business Process rules.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">Services</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Active checks, passive checks, and composite Shinken Business Process rules.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={services.length === 0}
+          onClick={() => downloadCsvFile('shinken-services.csv', buildServicesCsv(services))}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+        </button>
       </div>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
@@ -500,7 +513,7 @@ export const ServicesPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                               {s.output}
                             </td>
                             <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500">
-                              {s.last_check ? new Date(s.last_check).toLocaleTimeString() : '—'}
+                              {s.last_check ? formatNagiosDate(s.last_check, dateFormat) : '—'}
                             </td>
                           </tr>
                         );

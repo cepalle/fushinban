@@ -45,11 +45,13 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 - **Contact Downtimes** (silence alerts for an on-call person without silencing hosts):
   - `POST /api/v1/commands/contact-downtime` (`{contact_name, comment, start_time, end_time}`)
   - `DELETE /api/v1/commands/contact-downtime/{id}`
-- **Classic Nagios/Shinken External Commands (118 supported)**:
+- **Classic Nagios/Shinken External Commands (160 supported)**:
   - API: `POST /api/v1/commands/raw` with `{"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;admin;Investigating"}`.
   - Receiver file pipe: start Receiver with `--command-file /var/run/shinken/nagios.cmd` (or `--check-result-path` for Nagios check-result spool files).
+- **Nagios 4 Query Handler (`nagios.qh`)**:
+  - Enable with `--query-socket` / `SHINKEN_QUERY_SOCKET` (`@echo`, `@core`, `@wproc`, `@nerd`).
 - **Binary NSCA v2/v3 Passive Ingestion (`:5667`)**:
-  - In Helm, NSCA is **disabled by default** (`receiver.nsca.enabled=false`, emitting `SHINKEN_NSCA_ADDR=""`). When enabled (`receiver.nsca.enabled=true` or `--nsca-addr :5667`), configure `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION=1` (XOR + CRC32), optional `--nsca-legacy-static-xor-iv`, and TLS >= 1.2 recommended (`SHINKEN_NSCA_TLS_CERT`, `SHINKEN_NSCA_TLS_KEY`).
+  - In Helm, NSCA is **disabled by default** (`receiver.nsca.enabled=false`, emitting `SHINKEN_NSCA_ADDR=""`). When enabled (`receiver.nsca.enabled=true` or `--nsca-addr :5667`), configure `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION=1` (XOR + CRC32) or opt-in Rijndael/AES-CFB8 modes `14`/`15`/`16` (mode `14` matches `send_nsca`/`libmcrypt` CFB8 16B blocks), optional `--nsca-legacy-static-xor-iv`, and TLS >= 1.2 recommended (`SHINKEN_NSCA_TLS_CERT`, `SHINKEN_NSCA_TLS_KEY`).
 - **Operational Security & Observability Env Vars**:
   - Proxy/metrics: `SHINKEN_TRUSTED_PROXIES`, `SHINKEN_ALLOW_INSECURE_COOKIES`, `SHINKEN_PROTECT_METRICS`, `SHINKEN_METRICS_TOKEN`.
   - Livestatus security: `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, `SHINKEN_LIVESTATUS_TLS_CERT`, `SHINKEN_LIVESTATUS_TLS_KEY`, `SHINKEN_LIVESTATUS_TLS_CA`.

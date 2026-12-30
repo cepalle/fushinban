@@ -202,7 +202,7 @@ func (c *recordCollector) collectAll(records []map[string]any, redact bool) erro
 func validateLivestatusQuery(q parsedQuery) error {
 	schema, ok := validTableColumns[q.table]
 	if !ok {
-		return badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons, log, contacts, contactgroups, commands, timeperiods, hostsbygroup, servicesbygroup, servicesbyhostgroup, columns)", q.table)
+		return badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons, log, contacts, contactgroups, commands, timeperiods, hostsbygroup, servicesbygroup, servicesbyhostgroup, statehist, columns)", q.table)
 	}
 	for _, col := range q.columns {
 		if !schema[strings.ToLower(col)] {
@@ -761,6 +761,12 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		}
 	}
 
+	if q.hasWait {
+		if err := waitForLivestatusCondition(ctx, st, q, col, redactViewer); err != nil {
+			return Result{}, err
+		}
+	}
+
 	var defaultCols []string
 	switch q.table {
 	case "hosts":
@@ -795,6 +801,8 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		defaultCols, err = queryServicesByGroupTable(ctx, st, q, redactViewer, col)
 	case "servicesbyhostgroup":
 		defaultCols, err = queryServicesByHostGroupTable(ctx, st, q, redactViewer, col)
+	case "statehist":
+		defaultCols, err = queryStateHistTable(ctx, st, q, redactViewer, col)
 	case "columns":
 		defaultCols, err = queryColumnsTable(ctx, col)
 	}
@@ -945,6 +953,45 @@ func formatResponsePartsWithLimit(res Result, format string, limit int) (int, []
 				return tooLarge()
 			}
 			return formatErrorParts(http.StatusInternalServerError, err.Error())
+		}
+		return statusCode, lb.buf.Bytes()
+
+	case "python3":
+		if err := lb.WriteByte('['); err != nil {
+			return tooLarge()
+		}
+		first := true
+		writePyRow := func(row []any) error {
+			if !first {
+				if _, err := lb.WriteString(", "); err != nil {
+					return err
+				}
+			}
+			first = false
+			return writePythonLiteral(&lb, row)
+		}
+		if res.ColumnHeaders && len(res.Columns) > 0 {
+			hdr := make([]any, len(res.Columns))
+			for i, col := range res.Columns {
+				hdr[i] = col
+			}
+			if err := writePyRow(hdr); err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return tooLarge()
+				}
+				return formatErrorParts(http.StatusInternalServerError, err.Error())
+			}
+		}
+		for _, row := range res.Rows {
+			if err := writePyRow(row); err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return tooLarge()
+				}
+				return formatErrorParts(http.StatusInternalServerError, err.Error())
+			}
+		}
+		if _, err := lb.WriteString("]\n"); err != nil {
+			return tooLarge()
 		}
 		return statusCode, lb.buf.Bytes()
 

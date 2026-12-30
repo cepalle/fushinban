@@ -1,6 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type { PerfdataPoint } from '../api/types';
+import {
+  hostStateName,
+  serviceStateName,
+  type AuditEntry,
+  type AvailabilityEntry,
+  type HistoryEntry,
+  type HostStatus,
+  type NotificationLogEntry,
+  type PerfdataPoint,
+  type ProblemSummary,
+  type ServiceStatus,
+  type StateHistoryEntry,
+} from '../api/types';
 
 export interface BulkResult {
   succeeded: number;
@@ -80,6 +92,182 @@ export function buildPerfdataCsv(metric: string, points: readonly PerfdataPoint[
     ].join(','),
   );
   return [header, ...lines].join('\r\n');
+}
+
+function buildCsv(headers: readonly string[], rows: readonly (readonly (string | number | boolean | null | undefined)[])[]): string {
+  return [
+    headers.map((h) => csvEscapeCell(h)).join(','),
+    ...rows.map((r) => r.map((cell) => csvEscapeCell(cell)).join(',')),
+  ].join('\r\n');
+}
+
+/**
+ * Builds an RFC 4180 formula-safe CSV export for loaded hosts.
+ */
+export function buildHostsCsv(hosts: readonly HostStatus[]): string {
+  return buildCsv(
+    ['name', 'alias', 'address', 'realm', 'state', 'state_type', 'business_impact', 'effective_business_impact', 'acknowledged', 'in_downtime', 'flapping', 'output', 'last_check'],
+    hosts.map((h) => [
+      h.name,
+      h.alias,
+      h.address,
+      h.realm,
+      hostStateName(h.state),
+      h.state_type === 1 ? 'HARD' : 'SOFT',
+      h.business_impact,
+      h.effective_business_impact,
+      h.acknowledged,
+      h.in_downtime,
+      h.flapping,
+      h.output,
+      h.last_check,
+    ]),
+  );
+}
+
+/**
+ * Builds an RFC 4180 formula-safe CSV export for loaded services.
+ */
+export function buildServicesCsv(services: readonly ServiceStatus[]): string {
+  return buildCsv(
+    ['host_name', 'description', 'realm', 'state', 'state_type', 'bp_rule', 'business_impact', 'effective_business_impact', 'acknowledged', 'in_downtime', 'flapping', 'output', 'last_check'],
+    services.map((s) => [
+      s.host_name,
+      s.description,
+      s.realm,
+      serviceStateName(s.state),
+      s.state_type === 1 ? 'HARD' : 'SOFT',
+      s.bp_rule ?? '',
+      s.business_impact,
+      s.effective_business_impact,
+      s.acknowledged,
+      s.in_downtime,
+      s.flapping,
+      s.output,
+      s.last_check,
+    ]),
+  );
+}
+
+/**
+ * Builds an RFC 4180 formula-safe CSV export for loaded root problems.
+ */
+export function buildProblemsCsv(problems: readonly ProblemSummary[]): string {
+  return buildCsv(
+    ['object_type', 'host_name', 'service_desc', 'realm', 'state', 'state_type', 'effective_business_impact', 'impacted_count', 'acknowledged', 'in_downtime', 'flapping', 'output'],
+    problems.map((p) => [
+      p.object_type,
+      p.host_name,
+      p.service_desc ?? '',
+      p.realm,
+      p.state,
+      p.state_type === 1 ? 'HARD' : 'SOFT',
+      p.effective_business_impact,
+      p.impacts?.length ?? 0,
+      p.acknowledged,
+      p.in_downtime,
+      p.flapping,
+      p.output,
+    ]),
+  );
+}
+
+/**
+ * Builds an RFC 4180 formula-safe CSV export for History & Audit tabs.
+ */
+export function buildHistoryCsv(
+  tab: 'state' | 'notification' | 'audit',
+  rows: readonly HistoryEntry[],
+): string {
+  if (tab === 'notification') {
+    const entries = rows.filter(
+      (r): r is NotificationLogEntry => 'notification_type' in r && 'contact_name' in r,
+    );
+    return buildCsv(
+      ['occurred_at', 'notification_type', 'object_type', 'host_name', 'service_desc', 'contact_name', 'command_name', 'output'],
+      entries.map((e) => [
+        e.occurred_at,
+        e.notification_type,
+        e.object_type,
+        e.host_name,
+        e.service_desc ?? '',
+        e.contact_name,
+        e.command_name,
+        e.output,
+      ]),
+    );
+  }
+  if (tab === 'audit') {
+    const entries = rows.filter((r): r is AuditEntry => 'actor' in r && 'action' in r);
+    return buildCsv(
+      ['occurred_at', 'actor', 'action', 'target', 'details'],
+      entries.map((e) => [
+        e.occurred_at,
+        e.actor,
+        e.action,
+        e.target,
+        e.details === null || e.details === undefined
+          ? ''
+          : typeof e.details === 'string'
+            ? e.details
+            : JSON.stringify(e.details),
+      ]),
+    );
+  }
+  const entries = rows.filter((r): r is StateHistoryEntry => 'attempt' in r && 'state_type' in r);
+  return buildCsv(
+    ['occurred_at', 'object_type', 'host_name', 'service_desc', 'state', 'state_type', 'attempt', 'output'],
+    entries.map((e) => [
+      e.occurred_at,
+      e.object_type,
+      e.host_name,
+      e.service_desc ?? '',
+      e.state,
+      e.state_type === 1 ? 'HARD' : 'SOFT',
+      e.attempt,
+      e.output,
+    ]),
+  );
+}
+
+/**
+ * Builds an RFC 4180 formula-safe CSV export for SLA availability report rows.
+ */
+export function buildAvailabilityCsv(items: readonly AvailabilityEntry[]): string {
+  return buildCsv(
+    [
+      'object_type',
+      'host_name',
+      'service_desc',
+      'availability_percent',
+      'ok_up_percent',
+      'warning_percent',
+      'critical_down_percent',
+      'unknown_unreachable_percent',
+      'scheduled_downtime_percent',
+      'indeterminate_percent',
+      'transitions',
+    ],
+    items.map((item) => [
+      item.object_type,
+      item.host_name,
+      item.service_desc ?? '',
+      item.availability_percent,
+      item.object_type === 'host'
+        ? (item.state_percent.UP ?? 0)
+        : (item.state_percent.OK ?? 0),
+      item.state_percent.WARNING ?? 0,
+      item.object_type === 'host'
+        ? (item.state_percent.DOWN ?? 0)
+        : (item.state_percent.CRITICAL ?? 0),
+      item.object_type === 'host'
+        ? (item.state_percent.UNREACHABLE ?? 0)
+        : (item.state_percent.UNKNOWN ?? 0),
+      item.scheduled_downtime_percent,
+      item.indeterminate_percent,
+      item.transitions,
+    ]),
+  );
 }
 
 /**

@@ -55,6 +55,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		stderr = io.Discard
 	}
 
+	if len(args) > 0 && (args[0] == "-v" || args[0] == "--verify-config") {
+		return runCheckConfig(args[1:], stdout, stderr)
+	}
+
 	globalFS := newFlagSet("shinken", stderr)
 	globalFS.Usage = func() { printUsage(stderr) }
 	logDefaults := addLogFlags(globalFS, envStr("SHINKEN_LOG_FORMAT", "text"), envStr("SHINKEN_LOG_LEVEL", "info"))
@@ -91,6 +95,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return runBroker(subArgs, *logDefaults, stdout, stderr)
 	case "check-config":
 		return runCheckConfig(subArgs, stdout, stderr)
+	case "objects-cache":
+		return runObjectsCache(subArgs, stdout, stderr)
+	case "status-dat":
+		return runStatusDat(subArgs, stdout, stderr)
 	case "migrate-config":
 		return runMigrateConfig(subArgs, stdout, stderr)
 	case "import-legacy-data":
@@ -133,13 +141,18 @@ Subcommands:
   reactionner        Run Reactionner daemon (alert notification & event handler dispatcher)
   receiver           Run Receiver daemon (passive check & command ingestion)
   broker             Run Broker daemon (brok persistence, SSE stream, HTTP API, TCP Livestatus)
-  check-config       Validate Nagios/Shinken configuration directory and print summary
+  check-config       Validate Nagios/Shinken configuration directory and print summary (-s for scheduling stats)
+  objects-cache      Compile configuration and write Nagios 4 objects.cache file
+  status-dat         Print instructions for enabling the Broker status-dat module
   migrate-config     Auto-convert legacy Shinken 2.x / Nagios 3/4 .cfg directory into canonical Shinken-Go config
   import-legacy-data Import legacy retention.dat/status.dat, nagios.log archives, and perfdata logs into PostgreSQL
   discover           Scan network targets for open services and generate Nagios/Shinken .cfg
   packs              List or install built-in monitoring packs into a config directory
   migrate            Apply embedded PostgreSQL schema migrations
-  version            Print version`)
+  version            Print version
+
+Nagios 4 CLI aliases:
+  -v, --verify-config [flags]  Alias for check-config`)
 }
 
 func signalContext() (context.Context, context.CancelFunc) {

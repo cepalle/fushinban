@@ -3,8 +3,8 @@
 import type React from 'react';
 import { useEffect, useMemo, useState } from 'react';
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
-import { Link } from 'react-router-dom';
-import { Check, Clock, RefreshCw, Search } from 'lucide-react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { Check, Clock, Download, RefreshCw, Search } from 'lucide-react';
 import { api } from '../api/client';
 import { invalidateAfterCommand } from '../api/queryKeys';
 import { useFallbackRefetchInterval } from '../api/sse';
@@ -22,7 +22,8 @@ import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useVirtualList } from '../hooks/useVirtualList';
-import { runBounded, type BulkResult } from '../utils/bulkActions';
+import { buildHostsCsv, downloadCsvFile, runBounded, type BulkResult } from '../utils/bulkActions';
+import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getHostKey = (h: HostStatus) => h.name;
@@ -40,12 +41,14 @@ function formatBulkNotice(action: string, res: BulkResult): ToastNotice {
 
 export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const [searchParams] = useSearchParams();
+  const [dateFormat] = useDateFormat();
   const canOperate = Boolean(user && (user.role === 'admin' || user.role === 'operator'));
 
   const [q, setQ] = useState('');
   const [state, setState] = useState('');
-  const [realm, setRealm] = useState('');
-  const [hostgroup, setHostgroup] = useState('');
+  const [realm, setRealm] = useState(() => searchParams.get('realm') ?? '');
+  const [hostgroup, setHostgroup] = useState(() => searchParams.get('hostgroup') ?? '');
   const [unhandled, setUnhandled] = useState(false);
   const debouncedQ = useDebouncedValue(q, 250);
   const debouncedRealm = useDebouncedValue(realm.trim(), 250);
@@ -237,11 +240,21 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
 
   return (
     <div className="space-y-5">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">Hosts</h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400">
-          Live inventory with parent reachability, realms, and business impact.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">Hosts</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Live inventory with parent reachability, realms, and business impact.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={hosts.length === 0}
+          onClick={() => downloadCsvFile('shinken-hosts.csv', buildHostsCsv(hosts))}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40"
+        >
+          <Download className="h-3.5 w-3.5" aria-hidden="true" /> Export CSV
+        </button>
       </div>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
@@ -488,7 +501,7 @@ export const HostsPage: React.FC<{ user?: AuthUser }> = ({ user }) => {
                               {h.output}
                             </td>
                             <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500">
-                              {h.last_check ? new Date(h.last_check).toLocaleTimeString() : '—'}
+                              {h.last_check ? formatNagiosDate(h.last_check, dateFormat) : '—'}
                             </td>
                           </tr>
                         );

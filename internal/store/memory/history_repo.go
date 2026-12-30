@@ -89,12 +89,40 @@ func (s *Store) AppendStateHistory(ctx context.Context, entry domain.StateHistor
 
 func (s *Store) filterHistoryLocked(f store.HistoryFilter) []domain.StateHistoryEntry {
 	q := strings.ToLower(f.Query)
+	stateFilter := strings.TrimSpace(f.State)
+	stateTypeRaw := strings.TrimSpace(f.StateType)
+	var (
+		hasStateType bool
+		wantType     domain.StateType
+	)
+	if stateTypeRaw != "" {
+		var ok bool
+		wantType, ok = store.ParseStateTypeFilter(stateTypeRaw)
+		if !ok {
+			return nil
+		}
+		hasStateType = true
+	}
+	hasFrom := f.From != nil && !f.From.IsZero()
+	hasTo := f.To != nil && !f.To.IsZero()
 	var matched []domain.StateHistoryEntry
 	for _, e := range s.history {
 		if f.HostName != "" && e.HostName != f.HostName {
 			continue
 		}
 		if f.ServiceDesc != "" && e.ServiceDesc != f.ServiceDesc {
+			continue
+		}
+		if stateFilter != "" && !strings.EqualFold(e.State, stateFilter) {
+			continue
+		}
+		if hasStateType && e.StateType != wantType {
+			continue
+		}
+		if hasFrom && e.OccurredAt.Before(*f.From) {
+			continue
+		}
+		if hasTo && e.OccurredAt.After(*f.To) {
 			continue
 		}
 		if q != "" &&
@@ -213,12 +241,24 @@ func (s *Store) AppendNotification(ctx context.Context, entry store.Notification
 
 func (s *Store) filterNotificationsLocked(f store.HistoryFilter) []store.NotificationLogEntry {
 	q := strings.ToLower(f.Query)
+	stateFilter := strings.TrimSpace(f.State)
+	hasFrom := f.From != nil && !f.From.IsZero()
+	hasTo := f.To != nil && !f.To.IsZero()
 	var matched []store.NotificationLogEntry
 	for _, e := range s.notifications {
 		if f.HostName != "" && e.HostName != f.HostName {
 			continue
 		}
 		if f.ServiceDesc != "" && e.ServiceDesc != f.ServiceDesc {
+			continue
+		}
+		if stateFilter != "" && !strings.EqualFold(e.State, stateFilter) {
+			continue
+		}
+		if hasFrom && e.OccurredAt.Before(*f.From) {
+			continue
+		}
+		if hasTo && e.OccurredAt.After(*f.To) {
 			continue
 		}
 		if q != "" &&
@@ -314,8 +354,16 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 
 func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
 	q := strings.ToLower(f.Query)
+	hasFrom := f.From != nil && !f.From.IsZero()
+	hasTo := f.To != nil && !f.To.IsZero()
 	var matched []domain.AuditEntry
 	for _, e := range s.audit {
+		if hasFrom && e.OccurredAt.Before(*f.From) {
+			continue
+		}
+		if hasTo && e.OccurredAt.After(*f.To) {
+			continue
+		}
 		if q != "" &&
 			!strings.Contains(strings.ToLower(e.Actor), q) &&
 			!strings.Contains(strings.ToLower(e.Action), q) &&

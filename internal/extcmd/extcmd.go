@@ -108,6 +108,27 @@ func ParseExternalCommandWithTime(line string, defaultAuthor string, now time.Ti
 		"DELAY_HOST_NOTIFICATION", "DELAY_SVC_NOTIFICATION",
 		"SET_HOST_NOTIFICATION_NUMBER", "SET_SVC_NOTIFICATION_NUMBER":
 		return parseAdaptiveCommand(cmdName, args, base)
+	case "ENABLE_CONTACT_HOST_NOTIFICATIONS", "DISABLE_CONTACT_HOST_NOTIFICATIONS",
+		"ENABLE_CONTACT_SVC_NOTIFICATIONS", "DISABLE_CONTACT_SVC_NOTIFICATIONS",
+		"ENABLE_CONTACTGROUP_HOST_NOTIFICATIONS", "DISABLE_CONTACTGROUP_HOST_NOTIFICATIONS",
+		"ENABLE_CONTACTGROUP_SVC_NOTIFICATIONS", "DISABLE_CONTACTGROUP_SVC_NOTIFICATIONS",
+		"ENABLE_HOST_AND_CHILD_NOTIFICATIONS", "DISABLE_HOST_AND_CHILD_NOTIFICATIONS",
+		"ENABLE_ALL_NOTIFICATIONS_BEYOND_HOST", "DISABLE_ALL_NOTIFICATIONS_BEYOND_HOST",
+		"ENABLE_HOSTGROUP_PASSIVE_HOST_CHECKS", "DISABLE_HOSTGROUP_PASSIVE_HOST_CHECKS",
+		"ENABLE_HOSTGROUP_PASSIVE_SVC_CHECKS", "DISABLE_HOSTGROUP_PASSIVE_SVC_CHECKS",
+		"ENABLE_SERVICEGROUP_PASSIVE_SVC_CHECKS", "DISABLE_SERVICEGROUP_PASSIVE_SVC_CHECKS",
+		"ENABLE_SERVICEGROUP_HOST_CHECKS", "DISABLE_SERVICEGROUP_HOST_CHECKS",
+		"ENABLE_SERVICEGROUP_HOST_NOTIFICATIONS", "DISABLE_SERVICEGROUP_HOST_NOTIFICATIONS",
+		"CHANGE_HOST_CHECK_COMMAND", "CHANGE_SVC_CHECK_COMMAND",
+		"CHANGE_HOST_CHECK_TIMEPERIOD", "CHANGE_SVC_CHECK_TIMEPERIOD",
+		"CHANGE_HOST_NOTIFICATION_TIMEPERIOD", "CHANGE_SVC_NOTIFICATION_TIMEPERIOD",
+		"CHANGE_CONTACT_HOST_NOTIFICATION_TIMEPERIOD", "CHANGE_CONTACT_SVC_NOTIFICATION_TIMEPERIOD",
+		"CHANGE_CUSTOM_CONTACT_VAR",
+		"CHANGE_HOST_MODATTR", "CHANGE_SVC_MODATTR",
+		"CHANGE_CONTACT_MODATTR", "CHANGE_CONTACT_MODHATTR", "CHANGE_CONTACT_MODSATTR",
+		"CHANGE_HOST_NOTIFICATION_OPTIONS", "CHANGE_SVC_NOTIFICATION_OPTIONS",
+		"PROCESS_FILE", "SAVE_STATE_INFORMATION", "READ_STATE_INFORMATION", "LOG_ROTATION":
+		return parseNagios45Command(cmdName, args, base)
 	default:
 		return domain.ExternalCommand{}, fmt.Errorf("unsupported external command %q", cmdName)
 	}
@@ -1281,6 +1302,277 @@ func parseAdaptiveCommand(cmdName string, args []string, base domain.ExternalCom
 		base.HostName = strings.TrimSpace(args[0])
 		base.ServiceDesc = strings.TrimSpace(args[1])
 		base.NotifNumber = n
+		return base, nil
+	}
+}
+
+func parseNagios45Command(cmdName string, args []string, base domain.ExternalCommand) (domain.ExternalCommand, error) {
+	switch cmdName {
+	case "ENABLE_CONTACT_HOST_NOTIFICATIONS", "DISABLE_CONTACT_HOST_NOTIFICATIONS",
+		"ENABLE_CONTACT_SVC_NOTIFICATIONS", "DISABLE_CONTACT_SVC_NOTIFICATIONS":
+		if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <contact_name>", cmdName)
+		}
+		base.ContactName = strings.TrimSpace(args[0])
+		switch cmdName {
+		case "ENABLE_CONTACT_HOST_NOTIFICATIONS":
+			base.Kind, base.ObjectType = domain.CmdEnableContactHostNotifications, domain.ObjectHost
+		case "DISABLE_CONTACT_HOST_NOTIFICATIONS":
+			base.Kind, base.ObjectType = domain.CmdDisableContactHostNotifications, domain.ObjectHost
+		case "ENABLE_CONTACT_SVC_NOTIFICATIONS":
+			base.Kind, base.ObjectType = domain.CmdEnableContactSvcNotifications, domain.ObjectService
+		default:
+			base.Kind, base.ObjectType = domain.CmdDisableContactSvcNotifications, domain.ObjectService
+		}
+		return base, nil
+
+	case "ENABLE_CONTACTGROUP_HOST_NOTIFICATIONS", "DISABLE_CONTACTGROUP_HOST_NOTIFICATIONS",
+		"ENABLE_CONTACTGROUP_SVC_NOTIFICATIONS", "DISABLE_CONTACTGROUP_SVC_NOTIFICATIONS":
+		if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <contactgroup_name>", cmdName)
+		}
+		base.ContactGroup = strings.TrimSpace(args[0])
+		switch cmdName {
+		case "ENABLE_CONTACTGROUP_HOST_NOTIFICATIONS":
+			base.Kind, base.ObjectType = domain.CmdEnableContactGroupHostNotifications, domain.ObjectHost
+		case "DISABLE_CONTACTGROUP_HOST_NOTIFICATIONS":
+			base.Kind, base.ObjectType = domain.CmdDisableContactGroupHostNotifications, domain.ObjectHost
+		case "ENABLE_CONTACTGROUP_SVC_NOTIFICATIONS":
+			base.Kind, base.ObjectType = domain.CmdEnableContactGroupSvcNotifications, domain.ObjectService
+		default:
+			base.Kind, base.ObjectType = domain.CmdDisableContactGroupSvcNotifications, domain.ObjectService
+		}
+		return base, nil
+
+	case "ENABLE_HOST_AND_CHILD_NOTIFICATIONS", "DISABLE_HOST_AND_CHILD_NOTIFICATIONS",
+		"ENABLE_ALL_NOTIFICATIONS_BEYOND_HOST", "DISABLE_ALL_NOTIFICATIONS_BEYOND_HOST":
+		if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>", cmdName)
+		}
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		switch cmdName {
+		case "ENABLE_HOST_AND_CHILD_NOTIFICATIONS":
+			base.Kind = domain.CmdEnableHostAndChildNotifications
+		case "DISABLE_HOST_AND_CHILD_NOTIFICATIONS":
+			base.Kind = domain.CmdDisableHostAndChildNotifications
+		case "ENABLE_ALL_NOTIFICATIONS_BEYOND_HOST":
+			base.Kind = domain.CmdEnableAllNotificationsBeyondHost
+		default:
+			base.Kind = domain.CmdDisableAllNotificationsBeyondHost
+		}
+		return base, nil
+
+	case "ENABLE_HOSTGROUP_PASSIVE_HOST_CHECKS", "DISABLE_HOSTGROUP_PASSIVE_HOST_CHECKS",
+		"ENABLE_HOSTGROUP_PASSIVE_SVC_CHECKS", "DISABLE_HOSTGROUP_PASSIVE_SVC_CHECKS":
+		if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <hostgroup_name>", cmdName)
+		}
+		base.HostGroup = strings.TrimSpace(args[0])
+		switch cmdName {
+		case "ENABLE_HOSTGROUP_PASSIVE_HOST_CHECKS":
+			base.Kind, base.ObjectType = domain.CmdEnableHostgroupPassiveChecks, domain.ObjectHost
+		case "DISABLE_HOSTGROUP_PASSIVE_HOST_CHECKS":
+			base.Kind, base.ObjectType = domain.CmdDisableHostgroupPassiveChecks, domain.ObjectHost
+		case "ENABLE_HOSTGROUP_PASSIVE_SVC_CHECKS":
+			base.Kind, base.ObjectType, base.IncludeServices = domain.CmdEnableHostgroupPassiveChecks, domain.ObjectService, true
+		default:
+			base.Kind, base.ObjectType, base.IncludeServices = domain.CmdDisableHostgroupPassiveChecks, domain.ObjectService, true
+		}
+		return base, nil
+
+	case "ENABLE_SERVICEGROUP_PASSIVE_SVC_CHECKS", "DISABLE_SERVICEGROUP_PASSIVE_SVC_CHECKS",
+		"ENABLE_SERVICEGROUP_HOST_CHECKS", "DISABLE_SERVICEGROUP_HOST_CHECKS",
+		"ENABLE_SERVICEGROUP_HOST_NOTIFICATIONS", "DISABLE_SERVICEGROUP_HOST_NOTIFICATIONS":
+		if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <servicegroup_name>", cmdName)
+		}
+		base.ServiceGroup = strings.TrimSpace(args[0])
+		switch cmdName {
+		case "ENABLE_SERVICEGROUP_PASSIVE_SVC_CHECKS":
+			base.Kind, base.ObjectType = domain.CmdEnableServicegroupPassiveChecks, domain.ObjectService
+		case "DISABLE_SERVICEGROUP_PASSIVE_SVC_CHECKS":
+			base.Kind, base.ObjectType = domain.CmdDisableServicegroupPassiveChecks, domain.ObjectService
+		case "ENABLE_SERVICEGROUP_HOST_CHECKS":
+			base.Kind, base.ObjectType = domain.CmdEnableServicegroupHostChecks, domain.ObjectHost
+		case "DISABLE_SERVICEGROUP_HOST_CHECKS":
+			base.Kind, base.ObjectType = domain.CmdDisableServicegroupHostChecks, domain.ObjectHost
+		case "ENABLE_SERVICEGROUP_HOST_NOTIFICATIONS":
+			base.Kind, base.ObjectType = domain.CmdEnableServicegroupHostNotifications, domain.ObjectHost
+		default:
+			base.Kind, base.ObjectType = domain.CmdDisableServicegroupHostNotifications, domain.ObjectHost
+		}
+		return base, nil
+
+	case "CHANGE_HOST_CHECK_COMMAND":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<check_command>", cmdName)
+		}
+		base.Kind = domain.CmdChangeCheckCommand
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.CommandName = strings.TrimSpace(strings.Join(args[1:], ";"))
+		return base, nil
+	case "CHANGE_SVC_CHECK_COMMAND":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<check_command>", cmdName)
+		}
+		base.Kind = domain.CmdChangeCheckCommand
+		base.ObjectType = domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.CommandName = strings.TrimSpace(strings.Join(args[2:], ";"))
+		return base, nil
+
+	case "CHANGE_HOST_CHECK_TIMEPERIOD":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<check_timeperiod>", cmdName)
+		}
+		base.Kind, base.ObjectType = domain.CmdChangeCheckTimeperiod, domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.TimePeriodName = strings.TrimSpace(args[1])
+		return base, nil
+	case "CHANGE_SVC_CHECK_TIMEPERIOD":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<check_timeperiod>", cmdName)
+		}
+		base.Kind, base.ObjectType = domain.CmdChangeCheckTimeperiod, domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.TimePeriodName = strings.TrimSpace(args[2])
+		return base, nil
+
+	case "CHANGE_HOST_NOTIFICATION_TIMEPERIOD":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<notification_timeperiod>", cmdName)
+		}
+		base.Kind, base.ObjectType = domain.CmdChangeNotificationTimeperiod, domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.TimePeriodName = strings.TrimSpace(args[1])
+		return base, nil
+	case "CHANGE_SVC_NOTIFICATION_TIMEPERIOD":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<notification_timeperiod>", cmdName)
+		}
+		base.Kind, base.ObjectType = domain.CmdChangeNotificationTimeperiod, domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.TimePeriodName = strings.TrimSpace(args[2])
+		return base, nil
+
+	case "CHANGE_CONTACT_HOST_NOTIFICATION_TIMEPERIOD", "CHANGE_CONTACT_SVC_NOTIFICATION_TIMEPERIOD":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <contact_name>;<notification_timeperiod>", cmdName)
+		}
+		base.Kind = domain.CmdChangeContactNotificationTimeperiod
+		if cmdName == "CHANGE_CONTACT_HOST_NOTIFICATION_TIMEPERIOD" {
+			base.ObjectType = domain.ObjectHost
+		} else {
+			base.ObjectType = domain.ObjectService
+		}
+		base.ContactName = strings.TrimSpace(args[0])
+		base.TimePeriodName = strings.TrimSpace(args[1])
+		return base, nil
+
+	case "CHANGE_CUSTOM_CONTACT_VAR":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <contact_name>;<varname>;<varvalue>", cmdName)
+		}
+		base.Kind = domain.CmdChangeCustomContactVar
+		base.ContactName = strings.TrimSpace(args[0])
+		base.VarName = strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(args[1]), "_"))
+		base.VarValue = strings.Join(args[2:], ";")
+		return base, nil
+
+	case "CHANGE_HOST_MODATTR":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<value>", cmdName)
+		}
+		v, err := strconv.ParseUint(strings.TrimSpace(args[1]), 10, 64)
+		if err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: invalid modattr %q", cmdName, args[1])
+		}
+		base.Kind, base.ObjectType = domain.CmdChangeModAttr, domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.ModAttr = v
+		base.ModAttrTarget = "host"
+		return base, nil
+	case "CHANGE_SVC_MODATTR":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<value>", cmdName)
+		}
+		v, err := strconv.ParseUint(strings.TrimSpace(args[2]), 10, 64)
+		if err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: invalid modattr %q", cmdName, args[2])
+		}
+		base.Kind, base.ObjectType = domain.CmdChangeModAttr, domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.ModAttr = v
+		base.ModAttrTarget = "service"
+		return base, nil
+
+	case "CHANGE_CONTACT_MODATTR", "CHANGE_CONTACT_MODHATTR", "CHANGE_CONTACT_MODSATTR":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <contact_name>;<value>", cmdName)
+		}
+		v, err := strconv.ParseUint(strings.TrimSpace(args[1]), 10, 64)
+		if err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: invalid modattr %q", cmdName, args[1])
+		}
+		base.Kind = domain.CmdChangeContactModAttr
+		base.ContactName = strings.TrimSpace(args[0])
+		base.ModAttr = v
+		switch cmdName {
+		case "CHANGE_CONTACT_MODHATTR":
+			base.ModAttrTarget = "host"
+			base.ObjectType = domain.ObjectHost
+		case "CHANGE_CONTACT_MODSATTR":
+			base.ModAttrTarget = "service"
+			base.ObjectType = domain.ObjectService
+		default:
+			base.ModAttrTarget = "contact"
+		}
+		return base, nil
+
+	case "CHANGE_HOST_NOTIFICATION_OPTIONS":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<options>", cmdName)
+		}
+		base.Kind, base.ObjectType = domain.CmdChangeNotificationOptions, domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.Options = strings.TrimSpace(args[1])
+		return base, nil
+	case "CHANGE_SVC_NOTIFICATION_OPTIONS":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<options>", cmdName)
+		}
+		base.Kind, base.ObjectType = domain.CmdChangeNotificationOptions, domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.Options = strings.TrimSpace(args[2])
+		return base, nil
+
+	case "PROCESS_FILE":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <file_name>;<delete>", cmdName)
+		}
+		del, err := parseExtBool(args[1], "delete")
+		if err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		}
+		base.Kind = domain.CmdProcessFile
+		base.FilePath = strings.TrimSpace(args[0])
+		base.Forced = del
+		return base, nil
+	case "SAVE_STATE_INFORMATION":
+		base.Kind = domain.CmdSaveStateInformation
+		return base, nil
+	case "READ_STATE_INFORMATION":
+		base.Kind = domain.CmdReadStateInformation
+		return base, nil
+	default: // LOG_ROTATION
+		base.Kind = domain.CmdLogRotation
 		return base, nil
 	}
 }

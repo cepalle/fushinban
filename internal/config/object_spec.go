@@ -160,6 +160,7 @@ var objectSpecs = []ObjectSpec{
 		PrimaryKeys: []string{"host_name", "service_description"},
 		AdditiveKeys: []string{
 			"host_name",
+			"parents",
 			"hostgroups",
 			"hostgroup_name",
 			"servicegroups",

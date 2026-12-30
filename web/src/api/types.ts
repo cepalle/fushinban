@@ -174,6 +174,18 @@ export type RetentionStats = Schemas['RetentionStats'];
 
 export type RetentionPruneRequest = Schemas['MaintenancePruneRequest'];
 
+export type AvailabilityEntry = Schemas['AvailabilityEntry'];
+
+export type AvailabilityReport = Schemas['AvailabilityReport'];
+
+export type AlertSummaryEntry = Schemas['AlertSummaryEntry'];
+
+export type AlertSummaryReport = Schemas['AlertSummaryReport'];
+
+export type HistogramBucket = Schemas['HistogramBucket'];
+
+export type HistogramReport = Schemas['HistogramReport'];
+
 export type PassiveCheckRequest = Schemas['PassiveCheckRequest'];
 
 export type LivestatusCell =
