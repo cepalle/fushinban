@@ -103,16 +103,7 @@ spec:
             {{- with .Values.poller.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          livenessProbe:
-            tcpSocket:
-              port: rpc
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          readinessProbe:
-            tcpSocket:
-              port: rpc
-            initialDelaySeconds: 3
-            periodSeconds: 5
+          {{- include "shinken-go.rpcProbes" . | nindent 10 }}
           resources:
             {{- toYaml .Values.poller.resources | nindent 12 }}
       volumes:

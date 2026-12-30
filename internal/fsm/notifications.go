@@ -51,6 +51,7 @@ type notifEvalInput struct {
 	notificationPeriod   string
 	notificationInterval time.Duration
 	firstNotifDelay      time.Duration
+	lastHardStateChange  *time.Time
 	problemStartedAt     *time.Time
 	lastNotification     **time.Time
 	notificationNumber   *int
@@ -182,8 +183,14 @@ func evalNotification(
 	if !OptionAllowed(in.notificationOptions, in.optCode) {
 		return nil
 	}
-	if in.firstNotifDelay > 0 && in.problemStartedAt != nil && now.Sub(*in.problemStartedAt) < in.firstNotifDelay {
-		return nil
+	if in.firstNotifDelay > 0 && *in.notificationNumber == 0 {
+		delayRef := in.lastHardStateChange
+		if delayRef == nil || delayRef.IsZero() {
+			delayRef = in.problemStartedAt
+		}
+		if delayRef != nil && !delayRef.IsZero() && now.Sub(*delayRef) < in.firstNotifDelay {
+			return nil
+		}
 	}
 	if !canSendBaseNotification(in.notificationsEnabled, in.inDowntime, in.notificationPeriod, ctx, now) {
 		return nil
@@ -305,6 +312,7 @@ func EvaluateHostNotifications(
 		notificationPeriod:   cfg.NotificationPeriod,
 		notificationInterval: cfg.NotificationInterval,
 		firstNotifDelay:      cfg.FirstNotifDelay,
+		lastHardStateChange:  status.LastHardStateChange,
 		problemStartedAt:     status.ProblemStartedAt,
 		lastNotification:     &status.LastNotification,
 		notificationNumber:   &status.NotificationNumber,
@@ -343,6 +351,7 @@ func EvaluateServiceNotifications(
 		optCode = "c"
 	case domain.ServiceUnknown:
 		optCode = "u"
+	default:
 	}
 	if notif := evalNotification(notifEvalInput{
 		objectType:           domain.ObjectService,
@@ -367,6 +376,7 @@ func EvaluateServiceNotifications(
 		notificationPeriod:   cfg.NotificationPeriod,
 		notificationInterval: cfg.NotificationInterval,
 		firstNotifDelay:      cfg.FirstNotifDelay,
+		lastHardStateChange:  status.LastHardStateChange,
 		problemStartedAt:     status.ProblemStartedAt,
 		lastNotification:     &status.LastNotification,
 		notificationNumber:   &status.NotificationNumber,

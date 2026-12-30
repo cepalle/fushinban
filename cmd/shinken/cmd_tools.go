@@ -192,7 +192,11 @@ func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.
 		if strings.TrimSpace(dbCfg.DatabaseURL) == "" {
 			return newUsageError("--database-url or SHINKEN_DATABASE_URL is required unless --dry-run is set")
 		}
-		opened, err := openPostgresWithRetry(ctx, dbCfg.DatabaseURL, dbCfg.AutoMigrate, logger)
+		pgOpts, err := dbCfg.openOptions(dbRoleAllInOne, false)
+		if err != nil {
+			return err
+		}
+		opened, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, pgOpts, logger)
 		if err != nil {
 			return err
 		}
@@ -418,29 +422,38 @@ func runPacks(args []string, stdout, stderr io.Writer) error {
 		if err != nil {
 			return err
 		}
-		filename, content, ok := reg.RenderPackFile(packName)
-		if !ok {
-			var names []string
-			for _, p := range reg.List() {
-				names = append(names, p.Name)
-			}
-			return fmt.Errorf("unknown monitoring pack %q (available: %s)", packName, strings.Join(names, ", "))
-		}
 
 		destPacksDir := filepath.Join(*cfgDir, "packs")
-		if err := os.MkdirAll(destPacksDir, 0o750); err != nil {
-			return fmt.Errorf("create packs directory %s: %w", destPacksDir, err)
+		var (
+			prevTarget string
+			prevBytes  []byte
+			existed    bool
+		)
+		if m, ok := reg.Get(packName); ok {
+			prevTarget = filepath.Join(destPacksDir, fmt.Sprintf("pack-%s.cfg", m.Name))
+			if info, lerr := os.Lstat(prevTarget); lerr == nil && info.Mode().IsRegular() {
+				if b, rerr := os.ReadFile(prevTarget); rerr == nil {
+					prevBytes = b
+					existed = true
+				}
+			}
 		}
-		targetPath := filepath.Join(destPacksDir, filename)
-		prevBytes, prevErr := os.ReadFile(targetPath)
-		existed := prevErr == nil
-		if err := writeFileAtomic(targetPath, []byte(content), 0o600); err != nil {
-			return fmt.Errorf("write pack file %s: %w", targetPath, err)
+
+		targetPath, err := reg.Install(packName, destPacksDir)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				var names []string
+				for _, p := range reg.List() {
+					names = append(names, p.Name)
+				}
+				return fmt.Errorf("%w (available: %s)", err, strings.Join(names, ", "))
+			}
+			return err
 		}
 
 		_, res, err := config.LoadDirectory(*cfgDir)
 		if err != nil {
-			if existed {
+			if existed && prevTarget == targetPath {
 				if rbErr := writeFileAtomic(targetPath, prevBytes, 0o600); rbErr != nil {
 					return fmt.Errorf("installed pack failed validation (%w) and rollback failed: %w", err, rbErr)
 				}

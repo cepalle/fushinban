@@ -613,12 +613,28 @@ describe('updateSseModel transitions', () => {
     );
     expect(tResync2.effects).toEqual([]);
 
-    // Resync timer fires -> invalidates RESYNC_QUERY_KEYS
+    // Resync timer fires -> invalidates RESYNC_QUERY_KEYS (covering detail, topology, config, contact-downtimes, and perfdata views)
     const tFired = updateSseModel(tResync.model, { type: 'resync_timer_fired' });
     expect(tFired.model.resyncTimerActive).toBe(false);
     expect(tFired.effects).toEqual([
       { type: 'invalidate_queries', queryKeys: RESYNC_QUERY_KEYS },
     ]);
+    for (const expectedKey of [
+      ['overview'],
+      ['problems'],
+      ['hosts'],
+      ['host'],
+      ['services'],
+      ['service'],
+      ['history'],
+      ['impact-graph'],
+      ['topology'],
+      ['contact-downtimes'],
+      ['config'],
+      ['perfdata'],
+    ]) {
+      expect(RESYNC_QUERY_KEYS).toContainEqual(expectedKey);
+    }
   });
 
   it('handles source_error backoff/reconnect and cookie-fallback session verification', () => {

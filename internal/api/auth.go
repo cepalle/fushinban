@@ -603,6 +603,30 @@ func currentClaims(r *http.Request) *Claims {
 	return c
 }
 
+// verifyLocalCredentials looks up a local user and validates the password in constant time.
+// Returns (user, authenticated, backendErr).
+func (s *Server) verifyLocalCredentials(ctx context.Context, username, password string) (*store.User, bool, error) {
+	if len(password) > maxPasswordBytes {
+		return nil, false, nil
+	}
+	u, err := s.authStore.GetUserByUsername(ctx, username)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password)) //nolint:errcheck // intentional constant-time dummy compare to hide user existence
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if !strings.HasPrefix(u.PasswordHash, "$2") {
+		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password)) //nolint:errcheck // intentional constant-time dummy compare for non-bcrypt accounts
+		return nil, false, nil
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {
+		return nil, false, nil //nolint:nilerr // password mismatch is an authentication failure, not an internal error
+	}
+	return u, true, nil
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if s.authStore == nil {
@@ -636,30 +660,12 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if len(req.Password) > maxPasswordBytes {
-		s.loginBackoff.RecordFailure(username, clientIP)
-		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
-		return
-	}
-
-	u, err := s.authStore.GetUserByUsername(r.Context(), username)
+	u, ok, err := s.verifyLocalCredentials(r.Context(), username, req.Password)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(req.Password)) //nolint:errcheck // intentional constant-time dummy compare to hide user existence
-			s.loginBackoff.RecordFailure(username, clientIP)
-			writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
-			return
-		}
 		s.writeInternalError(w, r, "login lookup failed", err)
 		return
 	}
-	if !strings.HasPrefix(u.PasswordHash, "$2") {
-		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(req.Password)) //nolint:errcheck // intentional constant-time dummy compare for non-bcrypt accounts
-		s.loginBackoff.RecordFailure(username, clientIP)
-		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
-		return
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
+	if !ok {
 		s.loginBackoff.RecordFailure(username, clientIP)
 		writeProblemReq(w, r, http.StatusUnauthorized, "invalid_credentials", "invalid credentials")
 		return
@@ -818,6 +824,40 @@ func validatePasswordLength(password string) error {
 	return nil
 }
 
+func validateCreateUserInput(username, displayName, password, role string) (code, detail string) {
+	if username == "" {
+		return "invalid_input", "username is required"
+	}
+	if utf8.RuneCountInString(username) > 64 {
+		return "invalid_input", "username must not exceed 64 characters"
+	}
+	if utf8.RuneCountInString(displayName) > 128 {
+		return "invalid_input", "display_name must not exceed 128 characters"
+	}
+	if err := validatePasswordLength(password); err != nil {
+		return "invalid_input", err.Error()
+	}
+	if !isValidRole(role) {
+		return "invalid_role", "role must be admin, operator, or viewer"
+	}
+	return "", ""
+}
+
+func (s *Server) writeUserStoreError(w http.ResponseWriter, r *http.Request, err error, lastAdminDetail, logMsg string) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
+	case errors.Is(err, store.ErrLastAdmin):
+		writeProblemReq(w, r, http.StatusConflict, "last_admin_protected", lastAdminDetail)
+	case errors.Is(err, store.ErrValidation):
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid user attributes")
+	case isConflictErr(err):
+		writeProblemReq(w, r, http.StatusConflict, "user_exists", "username already exists")
+	default:
+		s.writeInternalError(w, r, logMsg, err)
+	}
+}
+
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	if s.authStore == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "auth store is not initialized")
@@ -835,24 +875,8 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	req.Role = strings.ToLower(strings.TrimSpace(req.Role))
-	if req.Username == "" {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "username is required")
-		return
-	}
-	if utf8.RuneCountInString(req.Username) > 64 {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "username must not exceed 64 characters")
-		return
-	}
-	if utf8.RuneCountInString(req.DisplayName) > 128 {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "display_name must not exceed 128 characters")
-		return
-	}
-	if err := validatePasswordLength(req.Password); err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", err.Error())
-		return
-	}
-	if !isValidRole(req.Role) {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_role", "role must be admin, operator, or viewer")
+	if code, detail := validateCreateUserInput(req.Username, req.DisplayName, req.Password, req.Role); code != "" {
+		writeProblemReq(w, r, http.StatusBadRequest, code, detail)
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
@@ -867,11 +891,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		DisplayName:  req.DisplayName,
 	})
 	if err != nil {
-		if isConflictErr(err) {
-			writeProblemReq(w, r, http.StatusConflict, "user_exists", "username already exists")
-			return
-		}
-		s.writeInternalError(w, r, "create user failed", err)
+		s.writeUserStoreError(w, r, err, "", "create user failed")
 		return
 	}
 	u.PasswordHash = ""
@@ -930,21 +950,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Serialize role/admin checks with user mutations to prevent concurrent last-admin removal TOCTOU.
-	s.adminOpMu.Lock()
 	target, err := s.authStore.GetUserByID(r.Context(), id)
 	if err != nil {
-		s.adminOpMu.Unlock()
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
-			return
-		}
-		s.writeInternalError(w, r, "get user by id failed", err)
+		s.writeUserStoreError(w, r, err, "", "get user by id failed")
 		return
 	}
 
 	if passwordHash != "" && (strings.EqualFold(target.AuthSource, "oidc") || target.PasswordHash == oidcPasswordPlaceholder) {
-		s.adminOpMu.Unlock()
 		writeProblemReq(w, r, http.StatusConflict, "oidc_user_password_forbidden", "cannot set a local password on an OIDC-managed user")
 		return
 	}
@@ -958,28 +970,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		newDisplayName = *req.DisplayName
 	}
 
-	if target.Role == "admin" && newRole != "admin" {
-		admins, err := s.countAdmins(r.Context())
-		if err != nil {
-			s.adminOpMu.Unlock()
-			s.writeInternalError(w, r, "count admins failed", err)
-			return
-		}
-		if admins <= 1 {
-			s.adminOpMu.Unlock()
-			writeProblemReq(w, r, http.StatusBadRequest, "last_admin_protected", "cannot demote the last admin user")
-			return
-		}
-	}
-
+	// Rely on store.UpdateUser's transactional multi-Broker last-admin guard (store.ErrLastAdmin).
 	updated, err := s.authStore.UpdateUser(r.Context(), id, newRole, newDisplayName, passwordHash)
-	s.adminOpMu.Unlock()
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
-			return
-		}
-		s.writeInternalError(w, r, "update user failed", err)
+		s.writeUserStoreError(w, r, err, "cannot demote the last admin user", "update user failed")
 		return
 	}
 	updated.PasswordHash = ""
@@ -1008,40 +1002,15 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Serialize role/admin checks with deletion to prevent concurrent last-admin removal TOCTOU.
-	s.adminOpMu.Lock()
 	target, err := s.authStore.GetUserByID(r.Context(), id)
 	if err != nil {
-		s.adminOpMu.Unlock()
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
-			return
-		}
-		s.writeInternalError(w, r, "get user by id failed", err)
+		s.writeUserStoreError(w, r, err, "", "get user by id failed")
 		return
 	}
-	if target.Role == "admin" {
-		admins, err := s.countAdmins(r.Context())
-		if err != nil {
-			s.adminOpMu.Unlock()
-			s.writeInternalError(w, r, "count admins failed", err)
-			return
-		}
-		if admins <= 1 {
-			s.adminOpMu.Unlock()
-			writeProblemReq(w, r, http.StatusBadRequest, "last_admin_protected", "cannot delete the last admin user")
-			return
-		}
-	}
 
-	err = s.authStore.DeleteUser(r.Context(), id)
-	s.adminOpMu.Unlock()
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeProblemReq(w, r, http.StatusNotFound, "not_found", "user not found")
-			return
-		}
-		s.writeInternalError(w, r, "delete user failed", err)
+	// Rely on store.DeleteUser's transactional multi-Broker last-admin guard (store.ErrLastAdmin).
+	if err := s.authStore.DeleteUser(r.Context(), id); err != nil {
+		s.writeUserStoreError(w, r, err, "cannot delete the last admin user", "delete user failed")
 		return
 	}
 	s.audit(r.Context(), claims.Username, "DELETE_USER", target.Username, mustJSON(map[string]any{
@@ -1053,20 +1022,6 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
 
 func isValidRole(role string) bool {
 	return role == "admin" || role == "operator" || role == "viewer"
-}
-
-func (s *Server) countAdmins(ctx context.Context) (int, error) {
-	users, err := s.authStore.ListUsers(ctx)
-	if err != nil {
-		return 0, err
-	}
-	count := 0
-	for _, u := range users {
-		if u.Role == "admin" {
-			count++
-		}
-	}
-	return count, nil
 }
 
 type sseTicketPayload struct {

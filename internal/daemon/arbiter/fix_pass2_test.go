@@ -52,13 +52,8 @@ func TestArbiter_RejectExternalStagingIncludesRecursively(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(subDir, "inner.cfg"), []byte("resource_file=../../outside.cfg\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	root, err := os.OpenRoot(stageDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = root.Close() }()
-	if err := rejectExternalStagingIncludes(stageDir, root); err == nil {
-		t.Fatal("expected recursive staging include check to reject external path in sub-config")
+	if _, err := collectVirtualConfigFiles(stageDir, fileOverlay{}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("expected recursive virtual include check to reject external path in sub-config with ErrValidation, got %v", err)
 	}
 }
 
@@ -99,8 +94,25 @@ func TestArbiter_ReloadSurfacesCanonicalSyncError(t *testing.T) {
 	arb.mu.Lock()
 	arb.setActiveLocked(true)
 	arb.mu.Unlock()
+	origHash := arb.Topology().ConfigHash
+	newHost := `
+define host {
+	host_name h-unsynced
+	address 10.99.99.99
+	check_command chk
+	check_period 24x7
+	notification_period 24x7
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "extra", "unsynced.cfg"), []byte(newHost), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	resp, reloadErr := arb.Reload(context.Background())
 	if !errors.Is(reloadErr, store.ErrLeaseNotHeld) || resp.OK || !strings.Contains(resp.Message, "canonical") {
 		t.Fatalf("expected Reload to surface ErrLeaseNotHeld, got resp=%+v err=%v", resp, reloadErr)
+	}
+	if arb.Topology().ConfigHash != origHash || arb.Topology().Counts["hosts"] != 1 {
+		t.Fatalf("expected live config preserved when canonical sync fails on Reload, got hash=%s hosts=%d",
+			arb.Topology().ConfigHash, arb.Topology().Counts["hosts"])
 	}
 }

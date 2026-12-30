@@ -86,6 +86,8 @@ func (d *Daemon) pushAlertLocked(a *queuedAlert) bool {
 			"contact", a.entry.Request.ContactName,
 			"type", a.entry.Request.NotificationType,
 		)
+	} else {
+		d.notifyActionWaitersLocked()
 	}
 	return ok
 }
@@ -142,7 +144,7 @@ func (d *Daemon) writeRegister() {
 		d.register.kick()
 		return
 	}
-	d.register.flush(context.Background())
+	d.register.flush(d.register.bgCtx)
 }
 
 func (d *Daemon) runRegisterWriter(ctx context.Context) {
@@ -165,12 +167,28 @@ func (d *Daemon) arbiterLeaseExpiredLocked(now time.Time) bool {
 	return ttl > 0 && last > 0 && now.Sub(time.Unix(0, last)) >= ttl
 }
 
-// mayAlertLocked reports whether asking to send alerts makes sense. With a register, the
-// register decides alert by alert. Without one, only a recent word from the Arbiter tells that
-// no other Scheduler took over.
+func (d *Daemon) hasUnownedHostsLocked() bool {
+	for h := range d.hostCfg {
+		if d.owned.terms[h] <= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// mayAlertLocked reports whether asking to send alerts makes sense. While running in degraded
+// check-only mode awaiting Broker retention hydration or initial outbox takeover, alerts stay
+// safely held. With a register, the register decides alert by alert. Without one, only a recent
+// word from the Arbiter tells that no other Scheduler took over.
 func (d *Daemon) mayAlertLocked(now time.Time) bool {
+	if d.needsHydration {
+		return false
+	}
 	if d.register == nil {
 		return !d.arbiterLeaseExpiredLocked(now)
+	}
+	if d.owned.stale && d.hasUnownedHostsLocked() {
+		return false
 	}
 	return d.register.canClaim(d.alone)
 }
@@ -515,8 +533,14 @@ func (d *Daemon) takeOverAlerts(ctx context.Context, req rpc.PushConfigRequest, 
 		d.adoptRecordedEpochs(ctx)
 		return out, fmt.Errorf("%w: a more recent scheduler owns some of the hosts", ErrStaleEpoch)
 	case len(newHosts) > 0:
+		// Activate in degraded check-only / alerts-held mode instead of stopping active checks.
+		// Newly acquired hosts remain without a valid term (owned.stale = true) so alerts stay
+		// safely held until the outbox recovers and Arbiter reconciles ownership.
 		d.statErrors.Add(1)
-		return out, fmt.Errorf("%w: take over alerts: %w", ErrHydrationFailed, err)
+		d.logger.Warn("cannot take over alert ownership; activating in degraded check-only mode with alerts held",
+			"new_hosts", len(newHosts), "err", err)
+		out.stale = true
+		return out, nil
 	default:
 		// This process already had all the hosts. If it lost some, its claims are refused.
 		d.logger.Warn("cannot refresh alert ownership, will retry", "err", err)
@@ -553,9 +577,10 @@ func (d *Daemon) hostTermLocked(host string) int64 {
 }
 
 // needsConfigLocked reports whether the Arbiter should push the configuration again, with
-// fresher epochs, because the register does not know this Scheduler as the owner of its hosts.
+// fresher epochs, because retention hydration is pending or the register does not know this
+// Scheduler as the owner of its hosts.
 func (d *Daemon) needsConfigLocked() bool {
-	return d.active && d.register != nil && (d.owned.stale || d.disowned)
+	return d.active && (d.needsHydration || (d.register != nil && (d.owned.stale || d.disowned)))
 }
 
 // adoptRecordedEpochs learns the epochs already used for alerts. Reported in the answer to the

@@ -287,14 +287,15 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 		t.Fatalf("unexpected initial_sync payload after hydration: %+v", syncPayload)
 	}
 
-	// Unavailable Broker must FAIL CLOSED (return ErrHydrationFailed / HTTP 503) rather than
-	// wiping PostgreSQL state to PENDING.
+	// Unavailable Broker activates in degraded check-only / alerts-held mode (H5) so active checks
+	// keep running, alerts stay safely held, and BrokInitialSync is withheld until Broker recovers
+	// (preventing PostgreSQL state from being wiped to PENDING).
 	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 	}))
 	defer deadSrv.Close()
 
-	freshSched, err := New(Options{Name: "sched-fresh", Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	freshSched, err := New(Options{Name: "sched-fresh", Token: tok, Clock: clk, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	if err != nil {
 		t.Fatalf("New freshSched: %v", err)
 	}
@@ -303,11 +304,39 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 		Active:     true,
 		Slice:      slice,
 		Peers:      rpc.PeerDirectory{BrokerURL: deadSrv.URL},
-	}); err == nil {
-		t.Fatal("expected ApplyConfig to fail closed when all configured brokers fail retention hydration")
+	}); err != nil {
+		t.Fatalf("expected degraded check-only activation when broker is unreachable, got err: %v", err)
 	}
-	if len(freshSched.hosts) != 0 {
-		t.Fatalf("expected failed hydration not to populate PENDING hosts, got %d", len(freshSched.hosts))
+	if !freshSched.Active() || !freshSched.Degraded() || !freshSched.needsConfig.Load() {
+		t.Fatalf("expected active degraded scheduler awaiting hydration, got active=%v degraded=%v needsConfig=%v",
+			freshSched.Active(), freshSched.Degraded(), freshSched.needsConfig.Load())
+	}
+	// Active checks keep running in degraded mode.
+	if chks := freshSched.LeaseChecks("poller-1", 10); len(chks) == 0 {
+		t.Fatal("expected active checks to keep running during degraded check-only activation")
+	}
+	// Destructive BrokInitialSync must be withheld while needsHydration is true.
+	if degBatch := freshSched.FetchBroks(0, 10); len(degBatch.Broks) != 0 {
+		t.Fatalf("expected no BrokInitialSync while degraded/unhydrated, got %d broks", len(degBatch.Broks))
+	}
+	// Once a healthy Broker returns and Arbiter re-pushes, hydration succeeds and clears degraded mode.
+	if err := freshSched.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash: "h-fresh",
+		Active:     true,
+		Slice:      slice,
+		Peers:      rpc.PeerDirectory{BrokerURL: brkSrv.URL},
+	}); err != nil {
+		t.Fatalf("ApplyConfig recovery after broker return: %v", err)
+	}
+	if freshSched.Degraded() || freshSched.needsConfig.Load() {
+		t.Fatalf("expected degraded flag cleared after recovery, got degraded=%v needsConfig=%v",
+			freshSched.Degraded(), freshSched.needsConfig.Load())
+	}
+	if freshSched.hosts["web-01"].State != domain.HostDown || !freshSched.hosts["web-01"].InDowntime || !freshSched.hosts["web-01"].Acknowledged {
+		t.Fatalf("expected hydrated state restored after recovery, got %+v", freshSched.hosts["web-01"])
+	}
+	if recBatch := freshSched.FetchBroks(0, 10); len(recBatch.Broks) != 1 || recBatch.Broks[0].Type != domain.BrokInitialSync {
+		t.Fatalf("expected clean BrokInitialSync once hydrated, got %+v", recBatch)
 	}
 }
 

@@ -203,9 +203,23 @@ paths:
       description: >-
         Generates state, nonce, PKCE S256 verifier, and a browser-bound
         `shinken_oidc_state` cookie, then redirects to the IdP authorization
-        endpoint.
+        endpoint. Accepts an optional safe relative `returnTo` (or `return_to`)
+        post-login redirect path stored server-side with the OIDC state.
       operationId: oidcLogin
       security: []
+      parameters:
+        - name: returnTo
+          in: query
+          required: false
+          description: Optional safe relative application path to redirect to after callback (defaults to `/`)
+          schema:
+            type: string
+        - name: return_to
+          in: query
+          required: false
+          description: Alias for `returnTo`
+          schema:
+            type: string
       responses:
         "302":
           description: Redirect to OIDC identity provider authorization URL
@@ -227,8 +241,9 @@ paths:
         Validates browser-bound state cookie, exchanges authorization code with
         PKCE, verifies the ID token signature and claims, provisions/updates the
         OIDC user, sets the `__Host-shinken_session` (HTTPS) or `shinken_session`
-        (HTTP) HttpOnly cookie, and redirects to `/` (or returns JSON when
-        `Accept: application/json`).
+        (HTTP) HttpOnly cookie, and redirects to the validated `returnTo` path
+        (default `/`), or returns JSON when `Accept` prefers `application/json`
+        over HTML.
       operationId: oidcCallbackGet
       security: []
       parameters:
@@ -404,6 +419,8 @@ paths:
           $ref: "#/components/responses/Conflict"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -414,7 +431,7 @@ paths:
       summary: Update a user account (admin)
       description: >-
         Updates role, display_name, and/or password. Prevents demoting the last
-        remaining admin account.
+        remaining admin account (409 Conflict).
       operationId: putUser
       parameters:
         - name: id
@@ -449,6 +466,8 @@ paths:
           $ref: "#/components/responses/Conflict"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
     patch:
@@ -489,13 +508,15 @@ paths:
           $ref: "#/components/responses/Conflict"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
     delete:
       tags:
         - Users
       summary: Delete a user account (admin)
-      description: Prevents self-deletion and deletion of the last admin user.
+      description: Prevents self-deletion (400) and deletion of the last admin user (409 Conflict).
       operationId: deleteUser
       parameters:
         - name: id
@@ -516,6 +537,10 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
 
@@ -1016,10 +1041,11 @@ paths:
         `<instanceID>:<seq>` IDs, bounded replay via `Last-Event-ID` or
         `?last_event_id=`, deterministic `event: resync` on cross-Broker instance
         mismatch, zero-client subscription gaps, buffer overflow, or
-        `slow_consumer` client queue overflow, role-aware
-        redaction for `viewer` callers, periodic keepalive pings with live
-        token-version revocation checks, and graceful `event: session_expired`
-        termination when the JWT expires or is revoked.
+        `slow_consumer` client queue overflow, role-aware secret redaction for
+        `operator` and `viewer` callers, periodic keepalive pings with live
+        token-version revocation checks (failing closed after 3 consecutive
+        verification errors), and graceful `event: session_expired` termination
+        when the JWT expires or is revoked.
       operationId: subscribeStream
       security:
         - bearerAuth: []
@@ -1290,9 +1316,12 @@ paths:
       summary: Convert legacy Shinken 2.x / Nagios 3/4 configuration
       description: >-
         Dry-runs conversion for any authenticated user. Setting `apply: true`
-        requires admin role and writes the migrated configuration into the live
-        Arbiter with revision tracking.
+        requires admin role, supports optimistic concurrency via `If-Match` (412)
+        or `expected_sha256` (409), and writes the migrated configuration into
+        the live Arbiter with revision tracking.
       operationId: migrateConfig
+      parameters:
+        - $ref: "#/components/parameters/IfMatchParam"
       requestBody:
         required: true
         content:
@@ -1302,6 +1331,9 @@ paths:
       responses:
         "200":
           description: Migration report and optional live-apply metadata
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
           content:
             application/json:
               schema:
@@ -1312,12 +1344,18 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/ValidationError"
         "429":
           $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -1328,7 +1366,8 @@ paths:
       summary: List sorted configured contact names (viewer+)
       description: >-
         Returns only sorted contact names as a JSON string array without
-        exposing emails, pagers, commands, or custom variables.
+        exposing emails, pagers, commands, or custom variables. Backed by the
+        shared hash-keyed config cache and rate-limited.
       operationId: listConfigContacts
       responses:
         "200":
@@ -1341,6 +1380,8 @@ paths:
                   type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -1367,6 +1408,8 @@ paths:
           $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -1389,6 +1432,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -1420,6 +1465,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -1466,6 +1513,8 @@ paths:
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -1505,6 +1554,8 @@ paths:
           $ref: "#/components/responses/PreconditionFailed"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "502":
           $ref: "#/components/responses/BadGateway"
         "503":
@@ -1545,6 +1596,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
         "503":
@@ -1577,6 +1630,9 @@ paths:
       responses:
         "200":
           description: Config file rolled back and Arbiter reloaded
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
           content:
             application/json:
               schema:
@@ -1597,6 +1653,8 @@ paths:
           $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
         "502":
@@ -1627,6 +1685,11 @@ paths:
       tags:
         - Packs
       summary: Install a monitoring pack into the Arbiter config directory (admin)
+      description: >-
+        Writes the rendered pack configuration into the Arbiter and triggers a
+        live reload. Supports optimistic concurrency via `If-Match` (412
+        Precondition Failed) or optional `expected_sha256` request body field
+        (409 Conflict).
       operationId: installPack
       parameters:
         - name: name
@@ -1634,21 +1697,47 @@ paths:
           required: true
           schema:
             type: string
+        - $ref: "#/components/parameters/IfMatchParam"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                expected_sha256:
+                  type: string
+                  description: Optional SHA-256 hash precondition matching existing pack file contents
       responses:
         "200":
           description: Pack installed and Arbiter reloaded
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/InstallPackResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
         "422":
           $ref: "#/components/responses/ValidationError"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -1692,6 +1781,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
         "503":
@@ -1746,6 +1837,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
         "500":
           $ref: "#/components/responses/InternalError"
         "503":
@@ -2282,7 +2375,7 @@ components:
       schema:
         type: string
     XTotalCount:
-      description: Total matching items before pagination or truncation
+      description: Total matching items before pagination or truncation (omitted on keyset cursor page 2+ when exact COUNT(*) is skipped)
       schema:
         type: integer
     XNextCursor:
@@ -3955,6 +4048,9 @@ components:
           default: packs/imported-legacy.cfg
         message:
           type: string
+        expected_sha256:
+          type: string
+          description: Expected SHA-256 of existing target file when `apply` is true (returns 409 Conflict on mismatch)
 
     MigrationItem:
       type: object
@@ -4048,6 +4144,8 @@ components:
         applied:
           type: boolean
         path:
+          type: string
+        sha256:
           type: string
         config_hash:
           type: string
@@ -4220,6 +4318,8 @@ components:
           type: string
         path:
           type: string
+        sha256:
+          type: string
         config_hash:
           type: string
         message:
@@ -4285,6 +4385,10 @@ components:
         audit_days:
           type: integer
           minimum: 0
+        comments_days:
+          type: integer
+          minimum: 0
+          description: Retention window in days for non-persistent comments (default 90)
 
     TargetRequest:
       type: object
@@ -4438,6 +4542,8 @@ components:
         output:
           type: string
           minLength: 1
+        long_output:
+          type: string
         perfdata_raw:
           type: string
         author:

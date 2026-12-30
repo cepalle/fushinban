@@ -27,8 +27,9 @@ import (
 )
 
 const (
-	// DefaultListenAddr is the standard Nagios/Shinken NSCA TCP port.
-	DefaultListenAddr = ":5667"
+	// DefaultListenAddr is the loopback-safe default Nagios/Shinken NSCA TCP port.
+	// Non-loopback bindings must enable TLS (TLSConfig) to protect check traffic.
+	DefaultListenAddr = "127.0.0.1:5667"
 
 	// PacketVersion3 is the standard NSCA v3 protocol version.
 	PacketVersion3 = 3
@@ -425,7 +426,7 @@ func (s *Server) isIPAllowed(addr net.Addr) bool {
 	return false
 }
 
-// ListenAndServe opens a TCP listener on ListenAddr (default ":5667") and serves
+// ListenAndServe opens a TCP listener on ListenAddr (default "127.0.0.1:5667") and serves
 // NSCA v3 clients (optionally wrapped in TLS when TLSConfig is set) until ctx is canceled.
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err := s.validateConfig(); err != nil {
@@ -851,6 +852,8 @@ func sendChunkWithTLS(ctx context.Context, addr, password string, encryption int
 // Packet 0 uses baseIV verbatim for full wire compatibility with standard single-packet
 // Nagios send_nsca clients; subsequent packets (pktIdx >= 1) derive an independent
 // 128-byte IV via SHA-256(baseIV || pktIdx || blockIdx) so XOR keystream is never reused.
+// Standard Nagios send_nsca clients sending multiple checks should send one packet per
+// connection or connect over TLS with EncryptNone.
 func derivePacketIV(baseIV []byte, pktIdx uint64) [IVSize]byte {
 	var out [IVSize]byte
 	if pktIdx == 0 {

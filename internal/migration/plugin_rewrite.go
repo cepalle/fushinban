@@ -68,13 +68,18 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 	rewrite := func(builtin string, specs map[string]flagSpec, dropWithArg map[string]bool, msg string) (string, *MigrationItem, *MigrationItem) {
 		clean, argBundle, unknownFlag := filterPluginFlags(args, specs, dropWithArg)
 		if unknownFlag != "" {
-			return trimmed, nil, &MigrationItem{
+			warn := &MigrationItem{
 				Severity: "warning",
 				Category: "plugin",
 				Object:   objLabel,
 				Before:   trimmed,
 				Message:  fmt.Sprintf("Unsupported flag %q on legacy plugin %q; preserved original command unchanged. Enable --allow-external-plugins --plugin-dir or rewrite manually.", unknownFlag, base),
 			}
+			if bundle := findStandaloneArgBundle(args); bundle != "" {
+				warn = mergeMigrationWarning(warn, objLabel, trimmed, "",
+					standaloneArgBundleWarningMessage(bundle, base))
+			}
+			return trimmed, nil, warn
 		}
 		after := strings.TrimSpace(builtin + " " + formatCommandArgs(clean))
 		var warn *MigrationItem
@@ -166,13 +171,18 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 
 	case "check_snmp":
 		if hasSNMPv3ProtocolFlag(args) {
-			return trimmed, nil, &MigrationItem{
+			warn := &MigrationItem{
 				Severity: "warning",
 				Category: "plugin",
 				Object:   objLabel,
 				Before:   trimmed,
 				Message:  "SNMPv3 (`-P 3` / `--protocol 3`) is not supported by pure-Go SNMPv2c `builtin://check_snmp`; preserved original command unchanged. Enable --allow-external-plugins --plugin-dir or switch to SNMPv2c.",
 			}
+			if bundle := findStandaloneArgBundle(args); bundle != "" {
+				warn = mergeMigrationWarning(warn, objLabel, trimmed, "",
+					standaloneArgBundleWarningMessage(bundle, base))
+			}
+			return trimmed, nil, warn
 		}
 		return rewrite("builtin://check_snmp", map[string]flagSpec{
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
@@ -221,12 +231,63 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 		}, nil
 	}
 
-	return trimmed, nil, &MigrationItem{
+	warn := &MigrationItem{
 		Severity: "warning",
 		Category: "plugin",
 		Object:   objLabel,
 		Before:   trimmed,
 		Message:  fmt.Sprintf("Custom external plugin %q preserved as-is; enable --allow-external-plugins --plugin-dir or replace with a builtin:// check.", base),
+	}
+	if bundle := findStandaloneArgBundle(args); bundle != "" {
+		warn = mergeMigrationWarning(warn, objLabel, trimmed, "",
+			standaloneArgBundleWarningMessage(bundle, base))
+	}
+	return trimmed, nil, warn
+}
+
+func standaloneArgBundleWarningMessage(bundle, pluginBase string) string {
+	return fmt.Sprintf("Standalone %s flag bundle detected in preserved external plugin %q: Shinken-Go tokenizes command_line before expanding macros (macro.ResolveArgs), so multi-flag values passed via %s remain a single argv token and must be split into explicit flags in command_line.", bundle, pluginBase, bundle)
+}
+
+// findStandaloneArgBundle detects a standalone $ARGn$ token that is not an argument
+// to a preceding -flag/--flag (e.g. "check_custom -H $HOSTADDRESS$ $ARG1$" or
+// "check_custom --host=$HOSTADDRESS$ $ARG1$").
+func findStandaloneArgBundle(args []string) string {
+	for i, tok := range args {
+		if !standaloneArgRe.MatchString(tok) {
+			continue
+		}
+		if i == 0 {
+			return tok
+		}
+		prev := args[i-1]
+		if !strings.HasPrefix(prev, "-") || prev == "-" || strings.ContainsRune(prev, '=') {
+			return tok
+		}
+	}
+	return ""
+}
+
+func warnPreservedExternalArgBundle(objLabel, cmdLine string) *MigrationItem {
+	tokens, err := macro.SplitCommandLine(strings.TrimSpace(cmdLine))
+	if err != nil || len(tokens) < 2 {
+		return nil
+	}
+	execTok := tokens[0]
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(execTok, `\`, "/")))
+	if base == "check_dummy" {
+		return nil
+	}
+	bundle := findStandaloneArgBundle(tokens[1:])
+	if bundle == "" {
+		return nil
+	}
+	return &MigrationItem{
+		Severity: "warning",
+		Category: "macro",
+		Object:   objLabel,
+		Before:   strings.TrimSpace(cmdLine),
+		Message:  standaloneArgBundleWarningMessage(bundle, base),
 	}
 }
 

@@ -12,21 +12,31 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
+func (d *Daemon) brokLongPollWait() time.Duration {
+	wait := satellite.LongPollWait(d.opts.PollInterval)
+	if maxWait := finalDrainTimeout / 2; wait > maxWait {
+		return maxWait
+	}
+	return wait
+}
+
 func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, stopCh <-chan struct{}) {
 	defer func() {
 		lock := d.schedulerLock(s.Name)
-		d.releaseSchedulerLease(s.Name)
+		d.releaseSchedulerLease(context.WithoutCancel(ctx), s.Name)
 		d.pruneSchedulerLock(s.Name, lock)
 		d.ingest.forget(s.Name)
 	}()
 
-	ticker := time.NewTicker(defaultBrokPollPeriod)
-	defer ticker.Stop()
+	backoff := satellite.NewAdaptivePollBackoff(d.opts.PollInterval, 0)
+	timer := time.NewTimer(backoff.Current())
+	defer timer.Stop()
 	var sess *ingestSession
 
 	for {
@@ -35,7 +45,7 @@ func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, sto
 			return
 		case <-stopCh:
 			drainCtx, cancel := context.WithTimeout(ctx, finalDrainTimeout)
-			d.drainSchedulerBroksWithSession(drainCtx, s, sess)
+			d.drainSchedulerBroksWithSession(drainCtx, s, sess, 0)
 			cancel()
 			return
 		default:
@@ -45,11 +55,18 @@ func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, sto
 			return
 		case <-stopCh:
 			drainCtx, cancel := context.WithTimeout(ctx, finalDrainTimeout)
-			d.drainSchedulerBroksWithSession(drainCtx, s, sess)
+			d.drainSchedulerBroksWithSession(drainCtx, s, sess, 0)
 			cancel()
 			return
-		case <-ticker.C:
-			sess = d.drainSchedulerBroksWithSession(ctx, s, sess)
+		case <-timer.C:
+			var gotWork bool
+			sess, gotWork = d.drainSchedulerBroksWithSession(ctx, s, sess, d.brokLongPollWait())
+			if gotWork {
+				backoff.Reset()
+			} else {
+				backoff.RecordIdle()
+			}
+			timer.Reset(backoff.Current())
 		}
 	}
 }
@@ -116,9 +133,8 @@ func (d *Daemon) clearBrokFailure(schedName string) {
 	d.mu.Unlock()
 }
 
-func (d *Daemon) releaseSchedulerLease(schedName string) {
-	leaseStore, ok := d.store.(store.LeaseStore)
-	if !ok {
+func (d *Daemon) releaseSchedulerLease(ctx context.Context, schedName string) {
+	if d.store == nil {
 		return
 	}
 	d.mu.Lock()
@@ -133,16 +149,15 @@ func (d *Daemon) releaseSchedulerLease(schedName string) {
 	if !held || leaseKey == "" {
 		return
 	}
-	relCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
 	defer cancel()
-	if err := leaseStore.ReleaseLease(relCtx, leaseKey, d.ingestHolder()); err != nil {
+	if err := d.store.ReleaseLease(relCtx, leaseKey, d.ingestHolder()); err != nil {
 		d.logger.Warn("failed to release broker ingest lease", "scheduler", schedName, "key", leaseKey, "err", err)
 	}
 }
 
-func (d *Daemon) releaseAllHeldLeases() {
-	leaseStore, ok := d.store.(store.LeaseStore)
-	if !ok {
+func (d *Daemon) releaseAllHeldLeases(ctx context.Context) {
+	if d.store == nil {
 		return
 	}
 	d.mu.Lock()
@@ -163,10 +178,10 @@ func (d *Daemon) releaseAllHeldLeases() {
 	d.mu.Unlock()
 
 	holder := d.ingestHolder()
-	relCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
 	defer cancel()
 	for schedName, key := range keys {
-		if err := leaseStore.ReleaseLease(relCtx, key, holder); err != nil {
+		if err := d.store.ReleaseLease(relCtx, key, holder); err != nil {
 			d.logger.Warn("failed to release broker ingest lease on shutdown", "scheduler", schedName, "key", key, "err", err)
 		}
 	}
@@ -218,49 +233,24 @@ func stepAfter(stored, limit int) ingestStep {
 }
 
 type ingestSession struct {
-	sched              rpc.PeerEndpoint
-	leaseStore         store.LeaseStore
-	hasLeaseStore      bool
-	cursorStore        store.BrokCursorStore
-	hasCursorStore     bool
-	brokBatchStore     store.BrokBatchStore
-	hasBrokBatchStore  bool
-	legacyBatchApplier batchBrokApplier
-	hasLegacyBatch     bool
-	leaseKey           string
-	holder             string
-	ingestLeaseKey     string
-	leaseEpoch         int64
-	lastLeaseRenew     time.Time
+	sched          rpc.PeerEndpoint
+	leaseKey       string
+	holder         string
+	ingestLeaseKey string
+	leaseEpoch     int64
+	lastLeaseRenew time.Time
 }
 
 func (d *Daemon) newIngestSession(s rpc.PeerEndpoint) *ingestSession {
-	leaseStore, hasLeaseStore := d.store.(store.LeaseStore)
-	cursorStore, hasCursorStore := d.store.(store.BrokCursorStore)
-	brokBatchStore, hasBrokBatchStore := d.store.(store.BrokBatchStore)
-	legacyBatchApplier, hasLegacyBatch := d.store.(batchBrokApplier)
 	return &ingestSession{
-		sched:              s,
-		leaseStore:         leaseStore,
-		hasLeaseStore:      hasLeaseStore,
-		cursorStore:        cursorStore,
-		hasCursorStore:     hasCursorStore,
-		brokBatchStore:     brokBatchStore,
-		hasBrokBatchStore:  hasBrokBatchStore,
-		legacyBatchApplier: legacyBatchApplier,
-		hasLegacyBatch:     hasLegacyBatch,
-		leaseKey:           "broker:ingest:" + s.Name,
-		holder:             d.ingestHolder(),
+		sched:    s,
+		leaseKey: "broker:ingest:" + s.Name,
+		holder:   d.ingestHolder(),
 	}
 }
 
 func (d *Daemon) acquireOrRenewIngestLease(ctx context.Context, sess *ingestSession) bool {
-	if !sess.hasLeaseStore {
-		sess.ingestLeaseKey = ""
-		sess.leaseEpoch = 0
-		return true
-	}
-	lease, held, err := sess.leaseStore.AcquireOrRenewLease(ctx, sess.leaseKey, sess.holder, d.opts.IngestLeaseTTL)
+	lease, held, err := d.store.AcquireOrRenewLease(ctx, sess.leaseKey, sess.holder, d.opts.IngestLeaseTTL)
 	if err != nil {
 		if ctx.Err() == nil {
 			d.errors.Add(1)
@@ -284,19 +274,10 @@ func (d *Daemon) acquireOrRenewIngestLease(ctx context.Context, sess *ingestSess
 }
 
 func (d *Daemon) ensureBrokCursorLoaded(ctx context.Context, sess *ingestSession) bool {
-	if !sess.hasCursorStore {
-		d.mu.Lock()
-		if !d.cursorLoaded[sess.sched.Name] {
-			d.coldStart[sess.sched.Name] = true
-			d.cursorLoaded[sess.sched.Name] = true
-		}
-		d.mu.Unlock()
-		return true
-	}
 	if d.isCursorLoaded(sess.sched.Name) {
 		return true
 	}
-	cur, err := sess.cursorStore.GetBrokCursor(ctx, sess.sched.Name)
+	cur, err := d.store.GetBrokCursor(ctx, sess.sched.Name)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		if ctx.Err() == nil {
 			d.errors.Add(1)
@@ -321,43 +302,22 @@ func (d *Daemon) ensureBrokCursorLoaded(ctx context.Context, sess *ingestSession
 	return true
 }
 
-func (d *Daemon) persistBrokCursor(ctx context.Context, sess *ingestSession, nextEpoch int64, nextSeq uint64, useFenced bool, errMsg string) bool {
-	if useFenced {
-		if cerr := sess.brokBatchStore.ApplyBroksBatchFenced(ctx, sess.sched.Name, nextEpoch, sess.ingestLeaseKey, sess.leaseEpoch, nil, int64(nextSeq)); cerr != nil {
-			if errors.Is(cerr, store.ErrLeaseNotHeld) {
-				d.logger.Warn("broker ingest lease lost during cursor update; stepping down", "scheduler", sess.sched.Name, "lease_epoch", sess.leaseEpoch)
-				d.clearSchedulerState(sess.sched.Name)
-				return false
-			}
-			if errors.Is(cerr, store.ErrStaleEpoch) {
-				d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
-				return false
-			}
-			if ctx.Err() == nil {
-				d.errors.Add(1)
-				d.warnIngest(sess.sched.Name, errMsg, "seq", nextSeq, "err", cerr)
-			}
+func (d *Daemon) persistBrokCursor(ctx context.Context, sess *ingestSession, nextEpoch int64, nextSeq uint64, errMsg string) bool {
+	if cerr := d.store.ApplyBroksBatchFenced(ctx, sess.sched.Name, nextEpoch, sess.ingestLeaseKey, sess.leaseEpoch, nil, int64(nextSeq)); cerr != nil {
+		if errors.Is(cerr, store.ErrLeaseNotHeld) {
+			d.logger.Warn("broker ingest lease lost during cursor update; stepping down", "scheduler", sess.sched.Name, "lease_epoch", sess.leaseEpoch)
+			d.clearSchedulerState(sess.sched.Name)
 			return false
 		}
-		return true
-	}
-	if sess.hasCursorStore {
-		if cerr := sess.cursorStore.SaveBrokCursor(ctx, store.BrokCursor{
-			SchedulerName:  sess.sched.Name,
-			SchedulerEpoch: nextEpoch,
-			LastSeq:        int64(nextSeq),
-			UpdatedAt:      d.clk.Now(),
-		}); cerr != nil {
-			if errors.Is(cerr, store.ErrStaleEpoch) {
-				d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
-				return false
-			}
-			if ctx.Err() == nil {
-				d.errors.Add(1)
-				d.warnIngest(sess.sched.Name, errMsg, "seq", nextSeq, "err", cerr)
-			}
+		if errors.Is(cerr, store.ErrStaleEpoch) {
+			d.handleStaleEpoch(ctx, sess.sched.Name)
 			return false
 		}
+		if ctx.Err() == nil {
+			d.errors.Add(1)
+			d.warnIngest(sess.sched.Name, errMsg, "seq", nextSeq, "err", cerr)
+		}
+		return false
 	}
 	return true
 }
@@ -378,12 +338,7 @@ func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, 
 	}
 	if resp.Reset || resp.LastSeq < after {
 		nextEpoch := max(curEpoch, resp.SchedulerEpoch)
-		useFenced := sess.hasBrokBatchStore && sess.ingestLeaseKey != "" && (!resp.Reset || resp.SchedulerEpoch != 0 || curEpoch != 0)
-		errMsg := "save reset brok cursor failed"
-		if useFenced {
-			errMsg = "fenced reset brok cursor failed"
-		}
-		if !d.persistBrokCursor(ctx, sess, nextEpoch, resp.LastSeq, useFenced, errMsg) {
+		if !d.persistBrokCursor(ctx, sess, nextEpoch, resp.LastSeq, "fenced reset brok cursor failed") {
 			return ingestRetry
 		}
 		d.mu.Lock()
@@ -398,70 +353,52 @@ func (d *Daemon) handleEmptyBrokBatch(ctx context.Context, sess *ingestSession, 
 	return ingestUpToDate
 }
 
-func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, curEpoch int64, resp rpc.BrokBatchResponse, fetchLimit int) ingestStep {
+func (d *Daemon) tryFastApplyBroks(ctx context.Context, sess *ingestSession, resp rpc.BrokBatchResponse, fetchLimit int) ingestStep {
 	batchLastSeq := resp.Broks[len(resp.Broks)-1].Seq
 
-	// Fast path 1: transactional bulk persistence + durable cursor + HA ingest lease fence
-	// in ONE DB transaction.
-	if sess.hasBrokBatchStore {
-		err := sess.brokBatchStore.ApplyBroksBatchFenced(ctx, sess.sched.Name, resp.SchedulerEpoch, sess.ingestLeaseKey, sess.leaseEpoch, resp.Broks, int64(batchLastSeq))
-		if err == nil {
-			d.countProcessed(resp.Broks...)
-			d.mu.Lock()
-			d.lastSeq[sess.sched.Name] = batchLastSeq
-			if resp.SchedulerEpoch > d.schedulerEpoch[sess.sched.Name] {
-				d.schedulerEpoch[sess.sched.Name] = resp.SchedulerEpoch
-			}
-			delete(d.coldStart, sess.sched.Name)
-			delete(d.brokFailures, sess.sched.Name)
-			d.mu.Unlock()
-			d.fanoutAndDispatch(resp.Broks)
-			return stepAfter(len(resp.Broks), fetchLimit)
+	// Transactional bulk persistence + durable cursor + HA ingest lease fence in ONE DB transaction.
+	err := d.store.ApplyBroksBatchFenced(ctx, sess.sched.Name, resp.SchedulerEpoch, sess.ingestLeaseKey, sess.leaseEpoch, resp.Broks, int64(batchLastSeq))
+	if err == nil {
+		d.countProcessed(resp.Broks...)
+		d.mu.Lock()
+		d.lastSeq[sess.sched.Name] = batchLastSeq
+		if resp.SchedulerEpoch > d.schedulerEpoch[sess.sched.Name] {
+			d.schedulerEpoch[sess.sched.Name] = resp.SchedulerEpoch
 		}
-		if errors.Is(err, store.ErrLeaseNotHeld) {
-			d.logger.Warn("broker ingest lease lost during batch persist; stepping down without fanout",
-				"scheduler", sess.sched.Name, "lease_key", sess.ingestLeaseKey, "lease_epoch", sess.leaseEpoch)
-			d.clearSchedulerState(sess.sched.Name)
-			return ingestRetry
-		}
-		if errors.Is(err, store.ErrStaleEpoch) {
-			d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
-			return ingestRetry
-		}
-		if errors.Is(err, store.ErrLongOutputDesync) {
-			d.warnIngest(sess.sched.Name, "long_output desync detected during batch persist; requesting healing initial sync", "err", err)
-			d.mu.Lock()
-			d.lastSeq[sess.sched.Name] = 0
-			d.coldStart[sess.sched.Name] = false
-			d.mu.Unlock()
-			return ingestMore
-		}
-		if ctx.Err() != nil || isContextErr(err) {
-			return ingestRetry
-		}
-		// Fall back to individual fenced brok application to isolate poison-pill broks.
-		return ingestOneByOne
+		delete(d.coldStart, sess.sched.Name)
+		delete(d.brokFailures, sess.sched.Name)
+		d.mu.Unlock()
+		d.fanoutAndDispatch(resp.Broks)
+		return stepAfter(len(resp.Broks), fetchLimit)
 	}
-
-	if sess.hasLegacyBatch && len(resp.Broks) > 1 {
-		if err := sess.legacyBatchApplier.ApplyBroksBatch(ctx, resp.Broks); err == nil {
-			nextEpoch := max(curEpoch, resp.SchedulerEpoch)
-			if !d.persistBrokCursor(ctx, sess, nextEpoch, batchLastSeq, false, "save brok cursor failed after batch apply") {
-				return ingestRetry
-			}
-			d.countProcessed(resp.Broks...)
-			d.mu.Lock()
-			d.lastSeq[sess.sched.Name] = batchLastSeq
-			if nextEpoch > 0 {
-				d.schedulerEpoch[sess.sched.Name] = nextEpoch
-			}
-			delete(d.coldStart, sess.sched.Name)
-			delete(d.brokFailures, sess.sched.Name)
-			d.mu.Unlock()
-			d.fanoutAndDispatch(resp.Broks)
-			return stepAfter(len(resp.Broks), fetchLimit)
-		}
+	if errors.Is(err, store.ErrLeaseNotHeld) {
+		d.logger.Warn("broker ingest lease lost during batch persist; stepping down without fanout",
+			"scheduler", sess.sched.Name, "lease_key", sess.ingestLeaseKey, "lease_epoch", sess.leaseEpoch)
+		d.clearSchedulerState(sess.sched.Name)
+		return ingestRetry
 	}
+	if errors.Is(err, store.ErrStaleEpoch) {
+		d.handleStaleEpoch(ctx, sess.sched.Name)
+		return ingestRetry
+	}
+	if errors.Is(err, store.ErrLongOutputDesync) {
+		d.warnIngest(sess.sched.Name, "long_output desync detected during batch persist; requesting healing initial sync", "err", err)
+		d.mu.Lock()
+		d.lastSeq[sess.sched.Name] = 0
+		d.coldStart[sess.sched.Name] = false
+		d.mu.Unlock()
+		return ingestMore
+	}
+	if ctx.Err() != nil || isContextErr(err) {
+		return ingestRetry
+	}
+	if isTransientDBError(err) {
+		d.errors.Add(1)
+		d.warnIngest(sess.sched.Name, "transient batch persist error; retrying without one-by-one fallback",
+			"count", len(resp.Broks), "err", err)
+		return ingestRetry
+	}
+	// Permanent poison-pill brok error: fall back to individual fenced brok application to isolate it.
 	return ingestOneByOne
 }
 
@@ -491,7 +428,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 			}
 			if errors.Is(err, store.ErrStaleEpoch) {
 				staleEpoch = true
-				d.handleStaleEpoch(ctx, sess.sched.Name, sess.cursorStore)
+				d.handleStaleEpoch(ctx, sess.sched.Name)
 				break
 			}
 			if errors.Is(err, store.ErrLongOutputDesync) {
@@ -507,7 +444,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 				break
 			}
 			d.errors.Add(1)
-			if !isPermanentBrokError(err) {
+			if isTransientDBError(err) {
 				d.warnIngest(sess.sched.Name, "transient apply brok error; halting batch for retry without dead-lettering",
 					"seq", b.Seq, "type", b.Type, "source", b.Source, "err", err)
 				failed = true
@@ -560,12 +497,7 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 	}
 	if advance {
 		nextEpoch := max(curEpoch, resp.SchedulerEpoch)
-		useFenced := sess.hasBrokBatchStore && sess.ingestLeaseKey != ""
-		errMsg := "save brok cursor failed"
-		if useFenced {
-			errMsg = "save fenced brok cursor failed"
-		}
-		if !d.persistBrokCursor(ctx, sess, nextEpoch, nextSeq, useFenced, errMsg) {
+		if !d.persistBrokCursor(ctx, sess, nextEpoch, nextSeq, "save fenced brok cursor failed") {
 			return ingestRetry
 		}
 		d.mu.Lock()
@@ -583,42 +515,46 @@ func (d *Daemon) applyBroksIndividually(ctx context.Context, sess *ingestSession
 }
 
 func (d *Daemon) drainSchedulerBroks(ctx context.Context, s rpc.PeerEndpoint) {
-	d.drainSchedulerBroksWithSession(ctx, s, nil)
+	d.drainSchedulerBroksWithSession(ctx, s, nil, 0)
 }
 
-func (d *Daemon) drainSchedulerBroksWithSession(ctx context.Context, s rpc.PeerEndpoint, sess *ingestSession) *ingestSession {
+func (d *Daemon) drainSchedulerBroksWithSession(ctx context.Context, s rpc.PeerEndpoint, sess *ingestSession, wait time.Duration) (*ingestSession, bool) {
 	const (
 		fetchLimit = 2000
 		maxRounds  = 16
 	)
-	if d.store == nil {
-		return nil
+	if d.store == nil || ctx.Err() != nil {
+		return nil, false
 	}
 
 	schedLock := d.schedulerLock(s.Name)
 	schedLock.Lock()
 	defer schedLock.Unlock()
+	if ctx.Err() != nil {
+		return sess, false
+	}
 
 	d.ingest.start(s.Name, d.clk.Now())
 	if sess == nil {
 		sess = d.newIngestSession(s)
 	}
-	if !sess.hasLeaseStore || sess.leaseEpoch == 0 || d.clk.Now().Sub(sess.lastLeaseRenew) >= d.opts.IngestLeaseTTL/3 {
+	if sess.leaseEpoch == 0 || d.clk.Now().Sub(sess.lastLeaseRenew) >= d.opts.IngestLeaseTTL/3 {
 		if !d.acquireOrRenewIngestLease(ctx, sess) {
-			return nil
+			return nil, false
 		}
 	}
 	if !d.ensureBrokCursorLoaded(ctx, sess) {
-		return nil
+		return nil, false
 	}
 
+	gotWork := false
 	for round := range maxRounds {
 		if ctx.Err() != nil {
-			return sess
+			return sess, gotWork
 		}
-		if round > 0 && sess.hasLeaseStore && d.clk.Now().Sub(sess.lastLeaseRenew) >= d.opts.IngestLeaseTTL/3 {
+		if round > 0 && d.clk.Now().Sub(sess.lastLeaseRenew) >= d.opts.IngestLeaseTTL/3 {
 			if !d.acquireOrRenewIngestLease(ctx, sess) {
-				return nil
+				return nil, gotWork
 			}
 		}
 
@@ -634,6 +570,8 @@ func (d *Daemon) drainSchedulerBroksWithSession(ctx context.Context, s rpc.PeerE
 		)
 		if after == 0 && coldStart {
 			resp, err = d.client.FetchBroksColdStart(ctx, s.BaseURL(), fetchLimit)
+		} else if round == 0 && wait > 0 {
+			resp, err = d.client.FetchBroksWithWait(ctx, s.BaseURL(), after, fetchLimit, wait)
 		} else {
 			resp, err = d.client.FetchBroks(ctx, s.BaseURL(), after, fetchLimit)
 		}
@@ -642,17 +580,20 @@ func (d *Daemon) drainSchedulerBroksWithSession(ctx context.Context, s rpc.PeerE
 				d.errors.Add(1)
 				d.warnIngest(s.Name, "cannot read the events of a scheduler", "err", err)
 			}
-			return nil
+			return nil, gotWork
 		}
 		if (curEpoch > 0 && resp.SchedulerEpoch <= 0) || resp.SchedulerEpoch < curEpoch {
 			d.warnIngest(s.Name, "ignoring stale scheduler epoch brok response",
 				"resp_epoch", resp.SchedulerEpoch, "cur_epoch", curEpoch)
-			return sess
+			return sess, gotWork
+		}
+		if len(resp.Broks) > 0 {
+			gotWork = true
 		}
 		var step ingestStep
 		if len(resp.Broks) == 0 {
 			step = d.handleEmptyBrokBatch(ctx, sess, after, curEpoch, resp)
-		} else if step = d.tryFastApplyBroks(ctx, sess, curEpoch, resp, fetchLimit); step == ingestOneByOne {
+		} else if step = d.tryFastApplyBroks(ctx, sess, resp, fetchLimit); step == ingestOneByOne {
 			step = d.applyBroksIndividually(ctx, sess, after, curEpoch, resp, fetchLimit)
 		}
 		if step == ingestUpToDate {
@@ -662,12 +603,12 @@ func (d *Daemon) drainSchedulerBroksWithSession(ctx context.Context, s rpc.PeerE
 		}
 		if step != ingestMore {
 			if step == ingestRetry {
-				return nil
+				return nil, gotWork
 			}
-			return sess
+			return sess, gotWork
 		}
 	}
-	return sess
+	return sess, gotWork
 }
 
 func brokToStreamEvent(b domain.Brok) StreamEvent {
@@ -694,54 +635,15 @@ func (d *Daemon) fanoutAndDispatch(broks []domain.Brok) {
 }
 
 func (d *Daemon) applySingleBrok(ctx context.Context, schedName string, epoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, b domain.Brok) error {
-	if brokBatchStore, ok := d.store.(store.BrokBatchStore); ok {
-		return brokBatchStore.ApplyBroksBatchFenced(ctx, schedName, epoch, ingestLeaseKey, ingestLeaseEpoch, []domain.Brok{b}, int64(b.Seq))
-	}
-	if b.Type == domain.BrokInitialSync && epoch > 0 {
-		if fenced, ok := d.store.(store.FencedStateStore); ok {
-			var p domain.InitialSyncPayload
-			if err := json.Unmarshal(b.Payload, &p); err != nil {
-				return err
-			}
-			targetSched := p.SchedulerName
-			if targetSched == "" {
-				targetSched = schedName
-			}
-			if err := fenced.SyncSchedulerStateFenced(ctx, targetSched, epoch, p.Hosts, p.Services); err != nil {
-				return err
-			}
-			for _, dt := range p.Downtimes {
-				if err := d.store.UpsertDowntime(ctx, dt); err != nil {
-					return err
-				}
-			}
-			for _, a := range p.Acknowledgements {
-				if err := d.store.UpsertAcknowledgement(ctx, a); err != nil {
-					return err
-				}
-			}
-			for _, c := range p.Comments {
-				if err := d.store.UpsertComment(ctx, c); err != nil {
-					return err
-				}
-			}
-			for _, cd := range p.ContactDowntimes {
-				if err := d.store.UpsertContactDowntime(ctx, cd); err != nil {
-					return err
-				}
-			}
-			return nil
-		}
-	}
-	return d.store.ApplyBrok(ctx, b)
+	return d.store.ApplyBroksBatchFenced(ctx, schedName, epoch, ingestLeaseKey, ingestLeaseEpoch, []domain.Brok{b}, int64(b.Seq))
 }
 
-func (d *Daemon) handleStaleEpoch(ctx context.Context, schedName string, cursorStore store.BrokCursorStore) {
+func (d *Daemon) handleStaleEpoch(ctx context.Context, schedName string) {
 	d.warnIngest(schedName, "stale scheduler epoch rejected; preserving cursor without regression")
-	if cursorStore == nil {
+	if d.store == nil {
 		return
 	}
-	cur, err := cursorStore.GetBrokCursor(ctx, schedName)
+	cur, err := d.store.GetBrokCursor(ctx, schedName)
 	if err != nil || cur == nil {
 		return
 	}
@@ -763,6 +665,20 @@ func isContextErr(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
+// isTransientDBError reports whether err represents a transient persistence failure
+// (including store.IsRetryable errors such as disconnects, deadlocks, lock timeouts,
+// or non-permanent DB failures) that should be retried as a whole batch without
+// triggering poison-pill one-by-one fallback or dead-lettering.
+func isTransientDBError(err error) bool {
+	if err == nil || isContextErr(err) {
+		return false
+	}
+	if store.IsRetryable(err) {
+		return true
+	}
+	return !isPermanentBrokError(err)
+}
+
 // isPermanentBrokError classifies errors that will never succeed on retry
 // (malformed JSON, domain/store validation failures, and PostgreSQL SQLSTATE
 // classes 22xxx data exceptions / 23xxx integrity constraint violations).
@@ -770,7 +686,7 @@ func isContextErr(err error) bool {
 // timeouts, failover, or unrecognized errors) return false so broks are never
 // dead-lettered during outages.
 func isPermanentBrokError(err error) bool {
-	if err == nil || isContextErr(err) {
+	if err == nil || isContextErr(err) || store.IsRetryable(err) {
 		return false
 	}
 	if errors.Is(err, domain.ErrValidation) || errors.Is(err, store.ErrValidation) {

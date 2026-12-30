@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/netip"
 	"os"
@@ -19,22 +20,13 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/api"
-	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
-
-var validDaemonRoles = map[string]bool{
-	string(domain.RoleArbiter):     true,
-	string(domain.RoleScheduler):   true,
-	string(domain.RolePoller):      true,
-	string(domain.RoleReactionner): true,
-	string(domain.RoleBroker):      true,
-	string(domain.RoleReceiver):    true,
-}
 
 func newFlagSet(name string, stderr io.Writer) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
@@ -232,43 +224,6 @@ func parseCIDRList(raw string) ([]netip.Prefix, error) {
 	return netguard.ParseCIDRs(raw)
 }
 
-// parseRoleTokens parses per-role RPC bearer tokens in the form "arbiter=tok1,scheduler=tok2,...".
-func parseRoleTokens(raw string) (map[string]string, error) {
-	if strings.TrimSpace(raw) == "" {
-		return nil, nil
-	}
-	out := make(map[string]string)
-	for _, part := range strings.Split(raw, ",") {
-		entry := strings.TrimSpace(part)
-		if entry == "" {
-			continue
-		}
-		roleRaw, tok, ok := strings.Cut(entry, "=")
-		if !ok {
-			return nil, fmt.Errorf("invalid role token entry %q (expected role=token)", entry)
-		}
-		role := strings.ToLower(strings.TrimSpace(roleRaw))
-		tok = strings.TrimSpace(tok)
-		if role == "" {
-			return nil, fmt.Errorf("invalid role token entry %q: empty role", entry)
-		}
-		if !validDaemonRoles[role] {
-			return nil, fmt.Errorf("invalid role token entry %q: unknown daemon role %q", entry, role)
-		}
-		if tok == "" {
-			return nil, fmt.Errorf("invalid role token entry %q: empty token for role %q", entry, role)
-		}
-		if _, dup := out[role]; dup {
-			return nil, fmt.Errorf("duplicate role token entry for role %q", role)
-		}
-		out[role] = tok
-	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	return out, nil
-}
-
 // --- Structured Logging ---
 
 type logFlags struct {
@@ -334,9 +289,7 @@ type rpcSecurityFlags struct {
 	AllowInsecureRPC bool
 }
 
-// addRPCTokenAndTLSFlags registers RPC token, per-role tokens, loopback toggle, and TLS flags
-// without registering --dev-mode or --allow-insecure-rpc (for subcommands that also call addAPIFlags).
-func addRPCTokenAndTLSFlags(fs *flag.FlagSet) *rpcSecurityFlags {
+func addRPCSecurityFlags(fs *flag.FlagSet) *rpcSecurityFlags {
 	cfg := &rpcSecurityFlags{
 		TLS: addTLSFlags(fs),
 	}
@@ -344,18 +297,13 @@ func addRPCTokenAndTLSFlags(fs *flag.FlagSet) *rpcSecurityFlags {
 	fs.StringVar(&cfg.RoleTokensRaw, "rpc-role-tokens", envStr("SHINKEN_RPC_ROLE_TOKENS", ""), "comma-separated per-role RPC tokens (arbiter=tok1,scheduler=tok2,...)")
 	fs.StringVar(&cfg.MetricsToken, "metrics-token", envStr("SHINKEN_METRICS_TOKEN", ""), "secret accepted by GET /metrics, as a bearer token or X-Metrics-Token (required on the public API when set)")
 	fs.BoolVar(&cfg.AllowLoopback, "rpc-allow-loopback", envBool("SHINKEN_RPC_ALLOW_LOOPBACK", true), "allow unauthenticated RPC from loopback when no tokens or mTLS CA are configured")
-	return cfg
-}
-
-func addRPCSecurityFlags(fs *flag.FlagSet) *rpcSecurityFlags {
-	cfg := addRPCTokenAndTLSFlags(fs)
 	fs.BoolVar(&cfg.DevMode, "dev-mode", envBool("SHINKEN_DEV_MODE", false), "enable development mode (relaxes production security checks)")
 	fs.BoolVar(&cfg.AllowInsecureRPC, "allow-insecure-rpc", envBool("SHINKEN_ALLOW_INSECURE_RPC", false), "allow unauthenticated RPC on non-loopback addresses (unsafe in production)")
 	return cfg
 }
 
 func (c *rpcSecurityFlags) buildAuthOptions() (rpc.AuthOptions, error) {
-	roleTokens, err := parseRoleTokens(c.RoleTokensRaw)
+	roleTokens, err := rpc.ParseRoleTokens(c.RoleTokensRaw)
 	if err != nil {
 		return rpc.AuthOptions{}, fmt.Errorf("parse --rpc-role-tokens: %w", err)
 	}
@@ -390,7 +338,6 @@ type apiFlags struct {
 	CORSOrigins           string
 	TrustedProxies        string
 	DevMode               bool
-	AllowInsecureRPC      bool
 	AllowInsecureCookies  bool
 	MetricsToken          string
 	ProtectMetrics        bool
@@ -417,21 +364,38 @@ type apiFlags struct {
 	PacksDir              string
 	DiscoveryAllowedCIDRs string
 
+	rpcSec         *rpcSecurityFlags
 	oidcFlagsBound bool
 	discoveryCIDRs []netip.Prefix
 	oidcCIDRs      []netip.Prefix
 	cidrsValidated bool
 }
 
+// addRPCAndAPIFlags registers both inter-daemon RPC security flags and public HTTP API flags
+// on fs, sharing --dev-mode and --metrics-token cleanly without duplicate registration or manual copying.
+func addRPCAndAPIFlags(fs *flag.FlagSet) (*rpcSecurityFlags, *apiFlags) {
+	rpcSec := addRPCSecurityFlags(fs)
+	apiCfg := addAPIFlagsWithShared(fs, rpcSec)
+	return rpcSec, apiCfg
+}
+
 func addAPIFlags(fs *flag.FlagSet) *apiFlags {
-	cfg := &apiFlags{oidcFlagsBound: true}
+	return addAPIFlagsWithShared(fs, nil)
+}
+
+func addAPIFlagsWithShared(fs *flag.FlagSet, rpcSec *rpcSecurityFlags) *apiFlags {
+	cfg := &apiFlags{
+		rpcSec:         rpcSec,
+		oidcFlagsBound: true,
+	}
 	fs.StringVar(&cfg.Addr, "api-addr", envStr("SHINKEN_API_ADDR", ":8090"), "public HTTP API listen address")
 	fs.StringVar(&cfg.TLSCert, "api-tls-cert", envStr("SHINKEN_API_TLS_CERT", ""), "path to public API TLS certificate PEM")
 	fs.StringVar(&cfg.TLSKey, "api-tls-key", envStr("SHINKEN_API_TLS_KEY", ""), "path to public API TLS private key PEM")
 	fs.StringVar(&cfg.CORSOrigins, "cors-origins", envStr("SHINKEN_CORS_ORIGINS", ""), "comma-separated allowed CORS origins")
 	fs.StringVar(&cfg.TrustedProxies, "trusted-proxies", envStr("SHINKEN_TRUSTED_PROXIES", ""), "comma-separated trusted reverse-proxy CIDRs or IPs")
-	fs.BoolVar(&cfg.DevMode, "dev-mode", envBool("SHINKEN_DEV_MODE", false), "enable development mode (relaxes JWT secret, cookie, and RPC checks)")
-	fs.BoolVar(&cfg.AllowInsecureRPC, "allow-insecure-rpc", envBool("SHINKEN_ALLOW_INSECURE_RPC", false), "allow unauthenticated RPC on non-loopback addresses (unsafe in production)")
+	if rpcSec == nil {
+		fs.BoolVar(&cfg.DevMode, "dev-mode", envBool("SHINKEN_DEV_MODE", false), "enable development mode (relaxes JWT secret, cookie, and RPC checks)")
+	}
 	fs.BoolVar(&cfg.AllowInsecureCookies, "allow-insecure-cookies", envBool("SHINKEN_ALLOW_INSECURE_COOKIES", false), "omit Secure attribute on session/OIDC cookies (auto-enabled with --dev-mode)")
 	fs.BoolVar(&cfg.ProtectMetrics, "protect-metrics", envBool("SHINKEN_PROTECT_METRICS", false), "require authentication for GET /metrics")
 	fs.StringVar(&cfg.JWTSecret, "jwt-secret", envStr("SHINKEN_JWT_SECRET", ""), "JWT signing secret (>=32 bytes required unless --dev-mode)")
@@ -459,8 +423,22 @@ func addAPIFlags(fs *flag.FlagSet) *apiFlags {
 	return cfg
 }
 
+func (c *apiFlags) isDevMode() bool {
+	if c.rpcSec != nil {
+		return c.rpcSec.DevMode
+	}
+	return c.DevMode
+}
+
+func (c *apiFlags) effectiveMetricsToken() string {
+	if c.rpcSec != nil {
+		return c.rpcSec.MetricsToken
+	}
+	return c.MetricsToken
+}
+
 func (c *apiFlags) effectiveAllowInsecureCookies() bool {
-	return c.AllowInsecureCookies || c.DevMode
+	return c.AllowInsecureCookies || c.isDevMode()
 }
 
 func (c *apiFlags) oidcConfig() *api.OIDCConfig {
@@ -499,13 +477,14 @@ func (c *apiFlags) oidcConfig() *api.OIDCConfig {
 const maxAdminPasswordBytes = 72
 
 func (c *apiFlags) validateAndPrepare(logger *slog.Logger) ([]netip.Prefix, *tls.Config, *packs.Registry, error) {
-	if err := api.ValidateSecret(c.JWTSecret, c.DevMode); err != nil {
+	devMode := c.isDevMode()
+	if err := api.ValidateSecret(c.JWTSecret, devMode); err != nil {
 		return nil, nil, nil, fmt.Errorf("invalid JWT secret: %w (set --jwt-secret / SHINKEN_JWT_SECRET >=32 bytes or pass --dev-mode for local development)", err)
 	}
 	if len(c.AdminPassword) > maxAdminPasswordBytes {
 		return nil, nil, nil, fmt.Errorf("invalid --admin-password / SHINKEN_ADMIN_PASSWORD: password exceeds bcrypt maximum of %d bytes", maxAdminPasswordBytes)
 	}
-	if !c.DevMode && (c.AdminPassword == defaultAdminPassword || len(c.AdminPassword) < 8) {
+	if !devMode && (c.AdminPassword == defaultAdminPassword || len(c.AdminPassword) < 8) {
 		return nil, nil, nil, fmt.Errorf("invalid --admin-password / SHINKEN_ADMIN_PASSWORD: default password %q and passwords shorter than 8 bytes are rejected unless --dev-mode is enabled", defaultAdminPassword)
 	}
 	if c.MaxSSEPerUser < 0 {
@@ -562,7 +541,7 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 		p := netguard.DefaultStrictPolicy()
 		p.AllowedCIDRs = append([]netip.Prefix(nil), discoveryCIDRs...)
 		discoveryPolicy = &p
-	} else if c.DevMode {
+	} else if c.isDevMode() {
 		p := netguard.DefaultStrictPolicy()
 		p.AllowLoopback = true
 		p.AllowPrivate = true
@@ -578,7 +557,7 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 		CORSOrigins:          splitCSV(c.CORSOrigins),
 		TrustedProxies:       trustedProxies,
 		DiscoveryPolicy:      discoveryPolicy,
-		MetricsToken:         c.MetricsToken,
+		MetricsToken:         c.effectiveMetricsToken(),
 		ProtectMetrics:       c.ProtectMetrics,
 		AllowInsecureCookies: c.effectiveAllowInsecureCookies(),
 		MaxSSEPerUser:        c.MaxSSEPerUser,
@@ -605,6 +584,7 @@ type retentionFlags struct {
 	HistoryDays      int
 	NotificationDays int
 	AuditDays        int
+	CommentsDays     int
 	Interval         time.Duration
 }
 
@@ -616,6 +596,7 @@ func addRetentionFlags(fs *flag.FlagSet) *retentionFlags {
 	fs.IntVar(&r.HistoryDays, "retention-history-days", envInt("SHINKEN_RETENTION_HISTORY_DAYS", def.HistoryDays), "days to retain state history")
 	fs.IntVar(&r.NotificationDays, "retention-notification-days", envInt("SHINKEN_RETENTION_NOTIFICATION_DAYS", -1), "days to retain notification history (defaults to --retention-history-days)")
 	fs.IntVar(&r.AuditDays, "retention-audit-days", envInt("SHINKEN_RETENTION_AUDIT_DAYS", def.AuditDays), "days to retain audit logs")
+	fs.IntVar(&r.CommentsDays, "retention-comments-days", envInt("SHINKEN_RETENTION_COMMENTS_DAYS", def.CommentsDays), "days to retain expired comments")
 	fs.DurationVar(&r.Interval, "retention-interval", envDuration("SHINKEN_RETENTION_INTERVAL", time.Hour), "periodic retention maintenance interval")
 	return r
 }
@@ -631,18 +612,82 @@ func (r *retentionFlags) Policy() store.RetentionPolicy {
 		HistoryDays:      r.HistoryDays,
 		NotificationDays: notifDays,
 		AuditDays:        r.AuditDays,
+		CommentsDays:     r.CommentsDays,
 	}
 }
 
+type dbRoleDefaults struct {
+	MaxConns         int32
+	MinConns         int32
+	ManagePartitions bool
+}
+
+var (
+	dbRoleArbiter   = dbRoleDefaults{MaxConns: 4, MinConns: 1, ManagePartitions: false}
+	dbRoleScheduler = dbRoleDefaults{MaxConns: 6, MinConns: 1, ManagePartitions: false}
+	dbRoleBroker    = dbRoleDefaults{MaxConns: 16, MinConns: 4, ManagePartitions: true}
+	dbRoleAllInOne  = dbRoleDefaults{MaxConns: 0, MinConns: 0, ManagePartitions: true}
+)
+
 type dbFlags struct {
-	DatabaseURL string
-	AutoMigrate bool
+	DatabaseURL              string
+	AutoMigrate              bool
+	MaxConns                 int
+	MinConns                 int
+	PgBouncerTransactionPool bool
 }
 
 func addDBFlags(fs *flag.FlagSet, defaultAutoMigrate bool) *dbFlags {
 	cfg := &dbFlags{}
 	fs.StringVar(&cfg.DatabaseURL, "database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
 	fs.BoolVar(&cfg.AutoMigrate, "auto-migrate", envBool("SHINKEN_AUTO_MIGRATE", defaultAutoMigrate), "automatically apply embedded PostgreSQL migrations on startup")
+	fs.IntVar(&cfg.MaxConns, "db-max-conns", envInt("SHINKEN_DB_MAX_CONNS", 0), "PostgreSQL connection pool max connections (0=role default or DSN pool_max_conns)")
+	fs.IntVar(&cfg.MinConns, "db-min-conns", envInt("SHINKEN_DB_MIN_CONNS", 0), "PostgreSQL connection pool min warm connections (0=role default or DSN pool_min_conns)")
+	fs.BoolVar(&cfg.PgBouncerTransactionPool, "db-pgbouncer-tx-pool", envBool("SHINKEN_DB_PGBOUNCER_TX_POOL", false), "enable pgx simple protocol mode for PgBouncer transaction pooling")
+	return cfg
+}
+
+func (c *dbFlags) openOptions(defaults dbRoleDefaults, disableOutputCodec bool) (postgres.OpenOptions, error) {
+	if c.MaxConns < 0 || c.MaxConns > math.MaxInt32 {
+		return postgres.OpenOptions{}, fmt.Errorf("invalid --db-max-conns %d: must be between 0 and %d", c.MaxConns, math.MaxInt32)
+	}
+	if c.MinConns < 0 || c.MinConns > math.MaxInt32 {
+		return postgres.OpenOptions{}, fmt.Errorf("invalid --db-min-conns %d: must be between 0 and %d", c.MinConns, math.MaxInt32)
+	}
+	maxConns := defaults.MaxConns
+	if c.MaxConns > 0 {
+		maxConns = int32(c.MaxConns)
+	}
+	minConns := defaults.MinConns
+	if c.MinConns > 0 {
+		minConns = int32(c.MinConns)
+	}
+	if maxConns > 0 && minConns > maxConns {
+		minConns = maxConns
+	}
+	return postgres.OpenOptions{
+		AutoMigrate:              c.AutoMigrate,
+		MaxConns:                 maxConns,
+		MinConns:                 minConns,
+		DisableOutputCodec:       disableOutputCodec,
+		ManagePartitions:         postgres.BoolPtr(defaults.ManagePartitions),
+		PgBouncerTransactionPool: c.PgBouncerTransactionPool,
+	}, nil
+}
+
+type pluginExecutionFlags struct {
+	AllowExternal       bool
+	PluginDir           string
+	CredentialsDir      string
+	AllowLoopbackProbes bool
+}
+
+func addPluginExecutionFlags(fs *flag.FlagSet) *pluginExecutionFlags {
+	cfg := &pluginExecutionFlags{}
+	fs.BoolVar(&cfg.AllowExternal, "allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external plugin binaries")
+	fs.StringVar(&cfg.PluginDir, "plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
+	fs.StringVar(&cfg.CredentialsDir, "credentials-dir", envStr("SHINKEN_CREDENTIALS_DIR", ""), "confined directory for file-based cloud plugin credentials (e.g. GCP service account JSON; disabled when empty)")
+	fs.BoolVar(&cfg.AllowLoopbackProbes, "allow-loopback-probes", envBool("SHINKEN_ALLOW_LOOPBACK_PROBES", false), "allow built-in checks to probe loopback addresses (auto-enabled with --dev-mode)")
 	return cfg
 }
 
@@ -707,14 +752,14 @@ type nscaFlags struct {
 
 func addNSCAFlags(fs *flag.FlagSet) *nscaFlags {
 	cfg := &nscaFlags{}
-	fs.StringVar(&cfg.Addr, "nsca-addr", envStrAllowEmpty("SHINKEN_NSCA_ADDR", ":5667"), "NSCA v3 TCP listen address (empty disables)")
+	fs.StringVar(&cfg.Addr, "nsca-addr", envStrAllowEmpty("SHINKEN_NSCA_ADDR", nsca.DefaultListenAddr), "NSCA v3 TCP listen address (empty disables)")
 	fs.StringVar(&cfg.Password, "nsca-password", envStr("SHINKEN_NSCA_PASSWORD", ""), "NSCA v3 shared password")
 	fs.IntVar(&cfg.Encryption, "nsca-encryption", envInt("SHINKEN_NSCA_ENCRYPTION", -1), "NSCA v3 encryption mode (0=none, 1=XOR; default 1 when password set else 0)")
 	fs.StringVar(&cfg.AllowedCIDRs, "nsca-allowed-cidrs", envStr("SHINKEN_NSCA_ALLOWED_CIDRS", ""), "comma-separated CIDR prefixes/IPs allowed to connect to NSCA v3")
 	fs.StringVar(&cfg.TLSCert, "nsca-tls-cert", envStr("SHINKEN_NSCA_TLS_CERT", ""), "path to NSCA v3 TLS certificate PEM")
 	fs.StringVar(&cfg.TLSKey, "nsca-tls-key", envStr("SHINKEN_NSCA_TLS_KEY", ""), "path to NSCA v3 TLS private key PEM")
 	fs.StringVar(&cfg.TLSCA, "nsca-tls-ca", envStr("SHINKEN_NSCA_TLS_CA", ""), "path to NSCA v3 client CA PEM (enables mTLS when set)")
-	fs.BoolVar(&cfg.AllowInsecureNSCA, "allow-insecure-nsca", envBool("SHINKEN_ALLOW_INSECURE_NSCA", false), "allow unauthenticated NSCA v3 without CIDR allowlist or mTLS CA on non-loopback addresses (unsafe in production)")
+	fs.BoolVar(&cfg.AllowInsecureNSCA, "allow-insecure-nsca", envBool("SHINKEN_ALLOW_INSECURE_NSCA", false), "allow plaintext (non-TLS) NSCA v3 on non-loopback addresses (unsafe in production)")
 	return cfg
 }
 
@@ -741,12 +786,12 @@ func (c *nscaFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs []netip
 	if err != nil {
 		return nil, nil, err
 	}
-	if !isLoopbackListenAddr(c.Addr) && len(allowedCIDRs) == 0 && strings.TrimSpace(c.TLSCA) == "" {
+	if !isLoopbackListenAddr(c.Addr) && tlsCfg == nil {
 		if !c.AllowInsecureNSCA {
-			return nil, nil, fmt.Errorf("refusing to start NSCA listener on non-loopback address %q without --nsca-allowed-cidrs, --nsca-tls-ca (mTLS), or explicit --allow-insecure-nsca / SHINKEN_ALLOW_INSECURE_NSCA=true", c.Addr)
+			return nil, nil, fmt.Errorf("refusing to start NSCA listener on non-loopback address %q without TLS (--nsca-tls-cert and --nsca-tls-key) or explicit --allow-insecure-nsca / SHINKEN_ALLOW_INSECURE_NSCA=true (--nsca-allowed-cidrs alone does not encrypt NSCA transport)", c.Addr)
 		}
 		if logger != nil {
-			logger.Warn("starting non-loopback NSCA listener without CIDR allowlist or mTLS CA (explicitly permitted)",
+			logger.Warn("starting non-loopback NSCA listener without TLS (explicitly permitted; NSCA XOR does not provide transport encryption)",
 				"addr", c.Addr, "allow_insecure_nsca", true)
 		}
 	}
@@ -828,7 +873,7 @@ func prepareOptionalServerTLS(certFile, keyFile, caFile, component string) (*tls
 	if certFile == "" || keyFile == "" {
 		return nil, fmt.Errorf("both --%s-tls-cert and --%s-tls-key must be provided together", component, component)
 	}
-	cfg, err := rpc.TLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: caFile}.ServerTLSConfig()
+	cfg, err := rpc.TLSConfig{CertFile: certFile, KeyFile: keyFile, CAFile: caFile}.StrictServerTLSConfig()
 	if err != nil {
 		return nil, fmt.Errorf("init %s TLS: %w", component, err)
 	}

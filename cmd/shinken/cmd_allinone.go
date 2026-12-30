@@ -7,14 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
-	"strings"
 
 	"github.com/cepalle/shinken-go/internal/daemon/cluster"
 	"github.com/cepalle/shinken-go/internal/netguard"
-	"github.com/cepalle/shinken-go/internal/nsca"
-	"github.com/cepalle/shinken-go/internal/perfdata"
-	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
 func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -23,7 +18,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "config directory")
 	stateDir := fs.String("state-dir", envStr("SHINKEN_STATE_DIR", ""), "directory recording the alerts sent while the database is unreachable (default <config-dir>/.shinken)")
 	dbCfg := addDBFlags(fs, true)
-	apiCfg := addAPIFlags(fs)
+	rpcSec, apiCfg := addRPCAndAPIFlags(fs)
 	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
 	modCfg := addBrokerModuleFlags(fs)
 	readOnlyCfg := fs.Bool("read-only-config", envBool("SHINKEN_READ_ONLY_CONFIG", false), "reject runtime config writes (GitOps / read-only ConfigMap mode)")
@@ -32,12 +27,9 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	notifierCfg := addNotifierFlags(fs)
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	rpcBase := fs.Int("rpc-base-port", envInt("SHINKEN_RPC_BASE_PORT", 17770), "base loopback RPC port (0=ephemeral)")
-	rpcSec := addRPCTokenAndTLSFlags(fs)
 	retCfg := addRetentionFlags(fs)
 	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "poller worker count")
-	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external plugin binaries")
-	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
-	allowLoopbackProbes := fs.Bool("allow-loopback-probes", envBool("SHINKEN_ALLOW_LOOPBACK_PROBES", false), "allow built-in checks to probe loopback addresses (auto-enabled with --dev-mode)")
+	plugCfg := addPluginExecutionFlags(fs)
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
@@ -45,9 +37,6 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	} else if handled {
 		return nil
 	}
-	rpcSec.DevMode = apiCfg.DevMode
-	rpcSec.AllowInsecureRPC = apiCfg.AllowInsecureRPC
-	apiCfg.MetricsToken = rpcSec.MetricsToken
 
 	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
 	if err != nil {
@@ -80,16 +69,19 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
+	if _, err := dbCfg.openOptions(dbRoleAllInOne, !*outputMut); err != nil {
+		return err
+	}
 	var notifierNetPolicy *netguard.Policy
 	if notifierConfigured {
 		notifierNetPolicy = &notifierPolicy
 	}
-	warnIfUnconfinedExternalPlugins(*allowExt, *pluginDir, logger, "all-in-one")
+	warnIfUnconfinedExternalPlugins(plugCfg.AllowExternal, plugCfg.PluginDir, logger, "all-in-one")
 
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithCodecOption(ctx, *dbCfg, !*outputMut, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, dbRoleAllInOne, !*outputMut, logger)
 	if err != nil {
 		return err
 	}
@@ -102,11 +94,15 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		Token:                      rpcSec.Token,
 		TLS:                        *rpcSec.TLS,
 		AuthOptions:                authOpts,
-		LivestatusAddr:             "", // managed below via livestatus.NewTCPServer with AllowedCIDRs & optional TLS
-		NSCAAddr:                   "", // managed below via nsca.NewServer with AllowedCIDRs & optional TLS/mTLS
+		LivestatusAddr:             lsCfg.Addr,
+		LivestatusAllowedCIDRs:     lsAllowedCIDRs,
+		LivestatusTLSConfig:        lsTLS,
+		NSCAAddr:                   nscaCfg.Addr,
 		NSCAPassword:               nscaCfg.Password,
 		NSCAEncryption:             nscaEnc,
+		NSCAAllowedCIDRs:           nscaAllowedCIDRs,
 		NSCATLSConfig:              nscaTLS,
+		NSCAAllowInsecure:          nscaCfg.AllowInsecureNSCA,
 		CommandFile:                *cmdFile,
 		ArbiterURLs:                splitCSV(*arbURLsRaw),
 		EnabledModules:             enabledModules,
@@ -117,9 +113,10 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		Version:                    version,
 		RPCBasePort:                *rpcBase,
 		Workers:                    *workers,
-		AllowExternalPlugins:       *allowExt,
-		AllowedPluginDir:           *pluginDir,
-		AllowLoopbackProbes:        *allowLoopbackProbes || apiCfg.DevMode,
+		AllowExternalPlugins:       plugCfg.AllowExternal,
+		AllowedPluginDir:           plugCfg.PluginDir,
+		CredentialsDir:             plugCfg.CredentialsDir,
+		AllowLoopbackProbes:        plugCfg.AllowLoopbackProbes || rpcSec.DevMode,
 		NotifierNetPolicy:          notifierNetPolicy,
 		SuppressImpactAlerts:       true,
 		DisableOutputMutualization: !*outputMut,
@@ -129,6 +126,12 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
+	defer func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultShutdownTimeout)
+		defer shutdownCancel()
+		aio.ReleaseSingletonLease(shutdownCtx)
+		aio.Close() //nolint:contextcheck // singleton lease already released above with shutdownCtx; Close releases local resources
+	}()
 
 	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, packReg, logger)
 	defer apiSrv.Close()
@@ -140,58 +143,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return fmt.Errorf("listen API %s: %w", apiCfg.Addr, err)
 	}
-	cleanupListeners := []net.Listener{apiLn}
-	cleanupOnErr := true
-	defer func() {
-		if cleanupOnErr {
-			for _, ln := range cleanupListeners {
-				_ = ln.Close()
-			}
-		}
-	}()
-
-	var auxListeners []managedAuxListener
-	if lsLn, lsAux, err := setupLivestatusAuxListener(ctx, lsCfg, lsAllowedCIDRs, lsTLS, st, logger); err != nil {
-		return err
-	} else if lsAux != nil {
-		cleanupListeners = append(cleanupListeners, lsLn)
-		auxListeners = append(auxListeners, *lsAux)
-	}
-	if strings.TrimSpace(nscaCfg.Addr) != "" {
-		nscaLn, err := listenTCP(ctx, nscaCfg.Addr)
-		if err != nil {
-			return fmt.Errorf("listen NSCA %s: %w", nscaCfg.Addr, err)
-		}
-		cleanupListeners = append(cleanupListeners, nscaLn)
-		nscaSrv := nsca.NewServer(nsca.Options{
-			ListenAddr:   nscaCfg.Addr,
-			Password:     nscaCfg.Password,
-			Encryption:   nscaEnc,
-			AllowedCIDRs: nscaAllowedCIDRs,
-			TLSConfig:    nscaTLS,
-			Logger:       logger,
-			OnCheck: func(checkCtx context.Context, pkt nsca.Packet) error {
-				output, _, perfRaw, _ := perfdata.SplitOutput(pkt.PluginOutput)
-				return aio.Receiver.SubmitPassive(checkCtx, rpc.PassiveCheckRequest{
-					HostName:    pkt.HostName,
-					ServiceDesc: pkt.ServiceDesc,
-					ExitCode:    pkt.ReturnCode,
-					Output:      output,
-					PerfdataRaw: perfRaw,
-					Author:      "nsca",
-				})
-			},
-		})
-		auxListeners = append(auxListeners, managedAuxListener{
-			run: func(auxCtx context.Context) error {
-				logger.Info("Shinken all-in-one NSCA v3 listener started", "addr", nscaLn.Addr().String(), "encryption", nscaEnc, "tls", nscaTLS != nil)
-				return nscaSrv.Serve(auxCtx, nscaLn)
-			},
-		})
-	}
-
 	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS)
-	cleanupOnErr = false
 
 	return runOrderedLifecycle(
 		ctx,
@@ -203,14 +155,15 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 					"addr", apiCfg.Addr,
 					"tls", apiTLS != nil,
 					"config_dir", *cfgDir,
-					"livestatus_addr", lsCfg.Addr,
+					"livestatus_addr", aio.LivestatusAddr(),
 					"nsca_addr", nscaCfg.Addr,
 					"nsca_tls", nscaTLS != nil,
 				)
 			},
 		}},
-		auxListeners,
+		nil,
 		aio.Run,
+		nil,
 		defaultShutdownTimeout,
 	)
 }

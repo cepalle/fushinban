@@ -15,6 +15,7 @@ import (
 
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
+	rpc.RegisterHealthEndpoints(mux, nil)
 	arbiterOrBroker := []string{string(domain.RoleArbiter), string(domain.RoleBroker)}
 	anyAuth := rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)
 	roleAuth := rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOrBroker...)

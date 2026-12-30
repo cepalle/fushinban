@@ -127,7 +127,7 @@ export interface paths {
         };
         /**
          * Initiate OIDC Authorization Code + PKCE (S256) login
-         * @description Generates state, nonce, PKCE S256 verifier, and a browser-bound `shinken_oidc_state` cookie, then redirects to the IdP authorization endpoint.
+         * @description Generates state, nonce, PKCE S256 verifier, and a browser-bound `shinken_oidc_state` cookie, then redirects to the IdP authorization endpoint. Accepts an optional safe relative `returnTo` (or `return_to`) post-login redirect path stored server-side with the OIDC state.
          */
         get: operations["oidcLogin"];
         put?: never;
@@ -147,7 +147,7 @@ export interface paths {
         };
         /**
          * OIDC redirect callback (query response mode)
-         * @description Validates browser-bound state cookie, exchanges authorization code with PKCE, verifies the ID token signature and claims, provisions/updates the OIDC user, sets the `__Host-shinken_session` (HTTPS) or `shinken_session` (HTTP) HttpOnly cookie, and redirects to `/` (or returns JSON when `Accept: application/json`).
+         * @description Validates browser-bound state cookie, exchanges authorization code with PKCE, verifies the ID token signature and claims, provisions/updates the OIDC user, sets the `__Host-shinken_session` (HTTPS) or `shinken_session` (HTTP) HttpOnly cookie, and redirects to the validated `returnTo` path (default `/`), or returns JSON when `Accept` prefers `application/json` over HTML.
          */
         get: operations["oidcCallbackGet"];
         put?: never;
@@ -221,13 +221,13 @@ export interface paths {
         get?: never;
         /**
          * Update a user account (admin)
-         * @description Updates role, display_name, and/or password. Prevents demoting the last remaining admin account.
+         * @description Updates role, display_name, and/or password. Prevents demoting the last remaining admin account (409 Conflict).
          */
         put: operations["putUser"];
         post?: never;
         /**
          * Delete a user account (admin)
-         * @description Prevents self-deletion and deletion of the last admin user.
+         * @description Prevents self-deletion (400) and deletion of the last admin user (409 Conflict).
          */
         delete: operations["deleteUser"];
         options?: never;
@@ -438,7 +438,7 @@ export interface paths {
         };
         /**
          * Subscribe to live Server-Sent Events (SSE) monitoring stream
-         * @description Streams real-time `StreamEvent` frames (`event: update`) with instance-scoped `<instanceID>:<seq>` IDs, bounded replay via `Last-Event-ID` or `?last_event_id=`, deterministic `event: resync` on cross-Broker instance mismatch, zero-client subscription gaps, buffer overflow, or `slow_consumer` client queue overflow, role-aware redaction for `viewer` callers, periodic keepalive pings with live token-version revocation checks, and graceful `event: session_expired` termination when the JWT expires or is revoked.
+         * @description Streams real-time `StreamEvent` frames (`event: update`) with instance-scoped `<instanceID>:<seq>` IDs, bounded replay via `Last-Event-ID` or `?last_event_id=`, deterministic `event: resync` on cross-Broker instance mismatch, zero-client subscription gaps, buffer overflow, or `slow_consumer` client queue overflow, role-aware secret redaction for `operator` and `viewer` callers, periodic keepalive pings with live token-version revocation checks (failing closed after 3 consecutive verification errors), and graceful `event: session_expired` termination when the JWT expires or is revoked.
          */
         get: operations["subscribeStream"];
         put?: never;
@@ -534,7 +534,7 @@ export interface paths {
         put?: never;
         /**
          * Convert legacy Shinken 2.x / Nagios 3/4 configuration
-         * @description Dry-runs conversion for any authenticated user. Setting `apply: true` requires admin role and writes the migrated configuration into the live Arbiter with revision tracking.
+         * @description Dry-runs conversion for any authenticated user. Setting `apply: true` requires admin role, supports optimistic concurrency via `If-Match` (412) or `expected_sha256` (409), and writes the migrated configuration into the live Arbiter with revision tracking.
          */
         post: operations["migrateConfig"];
         delete?: never;
@@ -552,7 +552,7 @@ export interface paths {
         };
         /**
          * List sorted configured contact names (viewer+)
-         * @description Returns only sorted contact names as a JSON string array without exposing emails, pagers, commands, or custom variables.
+         * @description Returns only sorted contact names as a JSON string array without exposing emails, pagers, commands, or custom variables. Backed by the shared hash-keyed config cache and rate-limited.
          */
         get: operations["listConfigContacts"];
         put?: never;
@@ -682,7 +682,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Install a monitoring pack into the Arbiter config directory (admin) */
+        /**
+         * Install a monitoring pack into the Arbiter config directory (admin)
+         * @description Writes the rendered pack configuration into the Arbiter and triggers a live reload. Supports optimistic concurrency via `If-Match` (412 Precondition Failed) or optional `expected_sha256` request body field (409 Conflict).
+         */
         post: operations["installPack"];
         delete?: never;
         options?: never;
@@ -1595,6 +1598,8 @@ export interface components {
             /** @default packs/imported-legacy.cfg */
             target_path: string;
             message?: string;
+            /** @description Expected SHA-256 of existing target file when `apply` is true (returns 409 Conflict on mismatch) */
+            expected_sha256?: string;
         };
         MigrationItem: {
             /** @enum {string} */
@@ -1627,6 +1632,7 @@ export interface components {
             ok: boolean;
             applied: boolean;
             path?: string;
+            sha256?: string;
             config_hash?: string;
             message?: string;
             report: components["schemas"]["MigrationReport"];
@@ -1695,6 +1701,7 @@ export interface components {
             ok: boolean;
             pack: string;
             path: string;
+            sha256?: string;
             config_hash?: string;
             message?: string;
         };
@@ -1724,6 +1731,8 @@ export interface components {
             history_days?: number;
             notification_days?: number;
             audit_days?: number;
+            /** @description Retention window in days for non-persistent comments (default 90) */
+            comments_days?: number;
         };
         TargetRequest: {
             object_type?: components["schemas"]["ObjectType"];
@@ -1785,6 +1794,7 @@ export interface components {
             service_desc?: string;
             exit_code: number;
             output: string;
+            long_output?: string;
             perfdata_raw?: string;
             author?: string;
             /** Format: int64 */
@@ -1986,7 +1996,7 @@ export interface components {
     headers: {
         /** @description Request correlation UUID echoed from `X-Request-ID` or generated server-side */
         XRequestID: string;
-        /** @description Total matching items before pagination or truncation */
+        /** @description Total matching items before pagination or truncation (omitted on keyset cursor page 2+ when exact COUNT(*) is skipped) */
         XTotalCount: number;
         /** @description Opaque pagination cursor for the next page, omitted on the final page */
         XNextCursor: string;
@@ -2137,7 +2147,12 @@ export interface operations {
     };
     oidcLogin: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Optional safe relative application path to redirect to after callback (defaults to `/`) */
+                returnTo?: string;
+                /** @description Alias for `returnTo` */
+                return_to?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -2341,6 +2356,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             409: components["responses"]["Conflict"];
             413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -2374,6 +2390,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -2393,6 +2410,8 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -2426,6 +2445,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
         };
     };
@@ -2998,7 +3018,10 @@ export interface operations {
     migrateConfig: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Quoted or unquoted SHA-256 ETag for optimistic concurrency (returns 412 Precondition Failed on mismatch) */
+                "If-Match"?: components["parameters"]["IfMatchParam"];
+            };
             path?: never;
             cookie?: never;
         };
@@ -3011,6 +3034,7 @@ export interface operations {
             /** @description Migration report and optional live-apply metadata */
             200: {
                 headers: {
+                    ETag: components["headers"]["ETag"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -3020,9 +3044,12 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["ValidationError"];
             429: components["responses"]["TooManyRequests"];
+            502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -3045,6 +3072,7 @@ export interface operations {
                 };
             };
             401: components["responses"]["Unauthorized"];
+            429: components["responses"]["TooManyRequests"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -3071,6 +3099,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationError"];
+            429: components["responses"]["TooManyRequests"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -3095,6 +3124,7 @@ export interface operations {
             };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -3125,6 +3155,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -3162,6 +3193,7 @@ export interface operations {
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["ValidationError"];
+            429: components["responses"]["TooManyRequests"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -3191,6 +3223,7 @@ export interface operations {
             409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["ValidationError"];
+            429: components["responses"]["TooManyRequests"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -3221,6 +3254,7 @@ export interface operations {
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -3248,6 +3282,7 @@ export interface operations {
             /** @description Config file rolled back and Arbiter reloaded */
             200: {
                 headers: {
+                    ETag: components["headers"]["ETag"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -3262,6 +3297,7 @@ export interface operations {
             412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["ValidationError"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
             502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
@@ -3291,27 +3327,44 @@ export interface operations {
     installPack: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description Quoted or unquoted SHA-256 ETag for optimistic concurrency (returns 412 Precondition Failed on mismatch) */
+                "If-Match"?: components["parameters"]["IfMatchParam"];
+            };
             path: {
                 name: string;
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Optional SHA-256 hash precondition matching existing pack file contents */
+                    expected_sha256?: string;
+                };
+            };
+        };
         responses: {
             /** @description Pack installed and Arbiter reloaded */
             200: {
                 headers: {
+                    ETag: components["headers"]["ETag"];
                     [name: string]: unknown;
                 };
                 content: {
                     "application/json": components["schemas"]["InstallPackResponse"];
                 };
             };
+            400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["ValidationError"];
+            429: components["responses"]["TooManyRequests"];
+            502: components["responses"]["BadGateway"];
             503: components["responses"]["ServiceUnavailable"];
         };
     };
@@ -3344,6 +3397,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -3398,6 +3452,7 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["ServiceUnavailable"];
         };

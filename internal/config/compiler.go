@@ -20,6 +20,7 @@ type CompiledConfig struct {
 	Source                 string
 	Hash                   string
 	DefaultRealm           string
+	IntervalLength         int
 	UserMacros             map[string]string
 	Hosts                  map[string]domain.Host
 	Services               map[domain.ServiceKey]domain.Service
@@ -192,6 +193,14 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 	}
 	if err := encodeVal(c.DefaultRealm); err != nil {
 		return "", err
+	}
+	if c.IntervalLength > 1 {
+		if err := writeTag("IL\n"); err != nil {
+			return "", err
+		}
+		if err := encodeVal(c.IntervalLength); err != nil {
+			return "", err
+		}
 	}
 
 	hNames := make([]string, 0, len(c.Hosts))

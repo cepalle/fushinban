@@ -24,13 +24,14 @@ import (
 )
 
 const (
-	defaultIngestLeaseTTL = 10 * time.Second
-	defaultBrokPollPeriod = 200 * time.Millisecond
-	defaultArbiterVerify  = 5 * time.Second
-	arbiterProbeTimeout   = 2 * time.Second
-	finalDrainTimeout     = 500 * time.Millisecond
-	maxBrokRetries        = 3
-	leaseReleaseTimeout   = 2 * time.Second
+	defaultIngestLeaseTTL       = 10 * time.Second
+	defaultBrokPollPeriod       = 200 * time.Millisecond
+	defaultArbiterVerify        = 5 * time.Second
+	arbiterProbeTimeout         = 2 * time.Second
+	finalDrainTimeout           = 500 * time.Millisecond
+	defaultShutdownDrainTimeout = 5 * time.Second
+	maxBrokRetries              = 3
+	leaseReleaseTimeout         = 2 * time.Second
 )
 
 // Options configures a Broker daemon.
@@ -45,6 +46,7 @@ type Options struct {
 	Version           string
 	ArbiterURL        string
 	ArbiterURLs       []string
+	PollInterval      time.Duration
 	IngestLeaseTTL    time.Duration
 	RetentionPolicy   store.RetentionPolicy
 	RetentionInterval time.Duration
@@ -54,13 +56,6 @@ type Options struct {
 	Store             store.Store
 	Clock             clock.Clock
 	Logger            *slog.Logger
-}
-
-// batchBrokApplier is a legacy optional bulk persistence extension without
-// transactional cursor advancement. Stores implementing store.BrokBatchStore
-// are preferred whenever available.
-type batchBrokApplier interface {
-	ApplyBroksBatch(ctx context.Context, broks []domain.Brok) error
 }
 
 type brokFailureState struct {
@@ -162,6 +157,8 @@ type Daemon struct {
 	dispatchDropped atomic.Int64
 
 	topoSynced   atomic.Bool
+	running      atomic.Bool
+	draining     atomic.Bool
 	processed    atomic.Int64
 	errors       atomic.Int64
 	deadLettered atomic.Int64
@@ -186,6 +183,9 @@ func New(opts Options) (*Daemon, error) {
 	if opts.RetentionInterval == 0 {
 		opts.RetentionInterval = time.Hour
 	}
+	if opts.PollInterval <= 0 {
+		opts.PollInterval = defaultBrokPollPeriod
+	}
 	if opts.IngestLeaseTTL <= 0 {
 		opts.IngestLeaseTTL = defaultIngestLeaseTTL
 	}
@@ -196,11 +196,13 @@ func New(opts Options) (*Daemon, error) {
 	logger := opts.Logger.With("daemon", opts.Name, "role", "broker")
 
 	// Fail closed on TLS configuration errors; never fall back to plaintext HTTP.
+	clientToken := rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleBroker), opts.Token)
 	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
-		Token:   opts.Token,
-		Timeout: 10 * time.Second,
-		TLS:     opts.TLS,
-		Role:    string(domain.RoleBroker),
+		Token:        clientToken,
+		Timeout:      10 * time.Second,
+		TLS:          opts.TLS,
+		Role:         string(domain.RoleBroker),
+		GzipRequests: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("initialize broker RPC TLS client: %w", err)
@@ -313,14 +315,11 @@ func (d *Daemon) DroppedLocalSSE() int64 { return d.localSSEDropped.Load() }
 
 // Ready checks whether the Broker is ready to serve traffic (satisfies api.BrokerReadiness).
 func (d *Daemon) Ready(ctx context.Context) error {
-	if d.isStopped() {
+	if d.isStopped() || d.draining.Load() {
 		return errors.New("broker has shut down")
 	}
 	if d.store == nil {
 		return errors.New("broker store not configured")
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -340,14 +339,73 @@ func (d *Daemon) Ready(ctx context.Context) error {
 	return nil
 }
 
+// rpcReady reports liveness/readiness for the Broker's RPC /readyz probe.
+// It stays ready (200 OK) whenever initialized and not draining/stopped (and
+// when a Store is configured, checks store Ping).
+func (d *Daemon) rpcReady() bool {
+	if d.isStopped() || d.draining.Load() {
+		return false
+	}
+	if d.store != nil {
+		pingCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		err := d.store.Ping(pingCtx)
+		cancel()
+		return err == nil
+	}
+	return true
+}
+
+// DrainForShutdown marks the Broker as draining and performs a bounded final
+// poll/flush across all active Schedulers (waiting behind any in-flight ingest
+// cycles via per-scheduler locks) up to timeout before HTTP/RPC shutdown.
+func (d *Daemon) DrainForShutdown(ctx context.Context, timeout time.Duration) error {
+	d.draining.Store(true)
+	if timeout <= 0 {
+		timeout = defaultShutdownDrainTimeout
+	}
+	drainCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.pollBroks(drainCtx)
+	}()
+
+	select {
+	case <-done:
+	case <-drainCtx.Done():
+		return drainCtx.Err()
+	}
+
+	if d.running.Load() && d.store != nil && len(d.busQueue) > 0 {
+		busDeadline := time.Now().Add(100 * time.Millisecond)
+		if dl, ok := drainCtx.Deadline(); ok && dl.Before(busDeadline) {
+			busDeadline = dl
+		}
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for len(d.busQueue) > 0 && time.Now().Before(busDeadline) {
+			select {
+			case <-drainCtx.Done():
+				return drainCtx.Err()
+			case <-ticker.C:
+			}
+		}
+	}
+	return drainCtx.Err()
+}
+
 // Run polls broks from each active Scheduler on its own independent goroutine,
 // runs the coalesced multi-Broker EventBus publisher & subscriber, polls topology
 // from the active Arbiter, and runs periodic retention maintenance.
 func (d *Daemon) Run(ctx context.Context) error {
+	d.running.Store(true)
+	defer d.running.Store(false)
 	defer d.client.CloseIdleConnections()
 	defer d.closeAllSubscribers()
 	defer d.CloseModules()
-	defer d.releaseAllHeldLeases()
+	defer d.releaseAllHeldLeases(context.WithoutCancel(ctx))
 
 	var wg sync.WaitGroup
 	if d.store != nil {

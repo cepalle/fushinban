@@ -71,6 +71,8 @@ func (d *Daemon) updateDirtyGraphSvcLocked(key domain.ServiceKey, s *domain.Serv
 // finalizeCheckPipelineLocked executes Steps 2 and 3 of the 3-step pipeline:
 //   - Step 2: graph.AnalyzeAffected (falling back to graph.AnalyzeAt if needed)
 //   - Step 3: fsm.EvaluateHostNotifications / fsm.EvaluateServiceNotifications
+//     (including deferred notifications for graph-promoted hosts/services that transitioned
+//     from suppressed IsImpact=true to root-cause IsProblem=true while HARD with NotificationNumber==0)
 //
 // and emits the final post-graph/post-notification BrokHostStatus / BrokServiceStatus snapshots.
 func (d *Daemon) finalizeCheckPipelineLocked(
@@ -80,8 +82,31 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 	pending *[]pendingBrok,
 	raised *[]*queuedAlert,
 ) {
-	var graphRes graph.AnalysisResult
+	var (
+		graphRes       graph.AnalysisResult
+		wasImpactHosts map[string]bool
+		wasImpactSvcs  map[domain.ServiceKey]bool
+	)
 	if anyStateChanged && d.depGraph != nil {
+		// Snapshot objects currently suppressed as impacts before graph.AnalyzeAffected
+		// so we detect IsImpact -> IsProblem promotion when an upstream parent recovers.
+		for hName := range d.dirtyGraphHosts {
+			if h := d.hosts[hName]; h != nil && h.IsImpact && !h.IsProblem {
+				if wasImpactHosts == nil {
+					wasImpactHosts = make(map[string]bool, len(d.dirtyGraphHosts))
+				}
+				wasImpactHosts[hName] = true
+			}
+		}
+		for sk := range d.dirtyGraphSvcs {
+			if s := d.svcs[sk]; s != nil && s.IsImpact && !s.IsProblem {
+				if wasImpactSvcs == nil {
+					wasImpactSvcs = make(map[domain.ServiceKey]bool, len(d.dirtyGraphSvcs))
+				}
+				wasImpactSvcs[sk] = true
+			}
+		}
+
 		var changedHosts []string
 		var changedSvcs []domain.ServiceKey
 		for _, po := range outcomes {
@@ -116,8 +141,20 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 		}
 	}
 
+	var evaluatedHosts map[string]struct{}
+	var evaluatedSvcs map[domain.ServiceKey]struct{}
+	if len(graphRes.ChangedHosts) > 0 {
+		evaluatedHosts = make(map[string]struct{}, len(outcomes))
+	}
+	if len(graphRes.ChangedServices) > 0 {
+		evaluatedSvcs = make(map[domain.ServiceKey]struct{}, len(outcomes))
+	}
+
 	for _, po := range outcomes {
 		if po.objectType == domain.ObjectHost {
+			if evaluatedHosts != nil {
+				evaluatedHosts[po.hostName] = struct{}{}
+			}
 			cfg, okC := d.hostCfg[po.hostName]
 			st, okS := d.hosts[po.hostName]
 			if !okC || !okS {
@@ -145,6 +182,9 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 			continue
 		}
 		key := domain.ServiceKey{HostName: po.hostName, Description: po.serviceDesc}
+		if evaluatedSvcs != nil {
+			evaluatedSvcs[key] = struct{}{}
+		}
 		cfg, okC := d.svcCfg[key]
 		st, okS := d.svcs[key]
 		if !okC || !okS {
@@ -168,6 +208,78 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 		}
 		for _, ev := range events {
 			d.enqueueServiceNotificationsLocked(cfg, st, ev, "", "", now, raised)
+		}
+	}
+
+	// Deferred root-cause promotion alerts (H2): when an upstream parent/dependency recovers,
+	// evaluate notifications for child hosts/services that transitioned from IsImpact=true to
+	// IsProblem=true while already in HARD problem with NotificationNumber == 0.
+	if len(wasImpactHosts) > 0 {
+		for _, hName := range graphRes.ChangedHosts {
+			if !wasImpactHosts[hName] {
+				continue
+			}
+			if _, done := evaluatedHosts[hName]; done {
+				continue
+			}
+			cfg, okC := d.hostCfg[hName]
+			st, okS := d.hosts[hName]
+			if !okC || !okS || !st.IsProblem || st.IsImpact || !st.State.IsProblem() || st.StateType != domain.StateHard || st.NotificationNumber != 0 {
+				continue
+			}
+			clearOut := false
+			if st.Output == "" {
+				if c, ok := d.hostOutputs[hName]; ok && !c.IsEmpty() {
+					st.Output = c.String()
+					clearOut = true
+				}
+			}
+			ctx := d.buildFSMEvalContextLocked(
+				now,
+				d.resolveResultModsLocked(cfg.ResultModulations),
+				d.resolveBIModsLocked(cfg.BIModulations),
+			)
+			events := fsm.EvaluateHostNotifications(st, cfg, fsm.CheckOutcome{Now: now, HardChange: true}, d.hostEscs[cfg.Name], ctx)
+			if clearOut {
+				st.Output = ""
+			}
+			for _, ev := range events {
+				d.enqueueHostNotificationsLocked(cfg, st, ev, "", "", now, raised)
+			}
+		}
+	}
+	if len(wasImpactSvcs) > 0 {
+		for _, key := range graphRes.ChangedServices {
+			if !wasImpactSvcs[key] {
+				continue
+			}
+			if _, done := evaluatedSvcs[key]; done {
+				continue
+			}
+			cfg, okC := d.svcCfg[key]
+			st, okS := d.svcs[key]
+			if !okC || !okS || !st.IsProblem || st.IsImpact || !st.State.IsProblem() || st.StateType != domain.StateHard || st.NotificationNumber != 0 {
+				continue
+			}
+			clearOut := false
+			if st.Output == "" {
+				if c, ok := d.svcOutputs[key]; ok && !c.IsEmpty() {
+					st.Output = c.String()
+					clearOut = true
+				}
+			}
+			ctx := d.buildFSMEvalContextLocked(
+				now,
+				d.resolveResultModsLocked(cfg.ResultModulations),
+				d.resolveBIModsLocked(cfg.BIModulations),
+			)
+			events := fsm.EvaluateServiceNotifications(st, cfg, fsm.CheckOutcome{Now: now, HardChange: true}, d.svcEscs[key], ctx)
+			if clearOut {
+				st.Output = ""
+			}
+			for _, ev := range events {
+				d.enqueueServiceNotificationsLocked(cfg, st, ev, "", "", now, raised)
+			}
 		}
 	}
 
@@ -261,12 +373,14 @@ func (d *Daemon) applyCheckResultLocked(
 				ExitCode:       res.ExitCode,
 				Output:         res.Output,
 				Perfdata:       res.Perfdata,
+				PerfdataRaw:    res.PerfdataRaw,
 				BusinessImpact: cfg.BusinessImpact,
 			})
 			if len(tout.MatchedTriggers) > 0 {
 				res.ExitCode = tout.ExitCode
 				res.Output = tout.Output
 				res.Perfdata = tout.Perfdata
+				res.PerfdataRaw = tout.PerfdataRaw
 				evalCfg.BusinessImpact = tout.BusinessImpact.Clamp()
 			}
 		}
@@ -338,12 +452,14 @@ func (d *Daemon) applyCheckResultLocked(
 			ExitCode:       res.ExitCode,
 			Output:         res.Output,
 			Perfdata:       res.Perfdata,
+			PerfdataRaw:    res.PerfdataRaw,
 			BusinessImpact: cfg.BusinessImpact,
 		})
 		if len(tout.MatchedTriggers) > 0 {
 			res.ExitCode = tout.ExitCode
 			res.Output = tout.Output
 			res.Perfdata = tout.Perfdata
+			res.PerfdataRaw = tout.PerfdataRaw
 			evalCfg.BusinessImpact = tout.BusinessImpact.Clamp()
 		}
 	}
@@ -661,9 +777,166 @@ func (d *Daemon) resolveCompiledTriggersLocked(names []string) []*trigger.Compil
 	return out
 }
 
+func (d *Daemon) activeBIModulationLocked(baseBI domain.BusinessImpact, modNames []string, now time.Time) (domain.BusinessImpact, string) {
+	if len(modNames) == 0 || d.periods == nil {
+		return baseBI, ""
+	}
+	for _, name := range modNames {
+		m, ok := d.biMods[name]
+		if !ok {
+			continue
+		}
+		if d.periods.IsActive(m.ModulationPeriod, now) {
+			return m.BusinessImpact.Clamp(), m.Name
+		}
+	}
+	return baseBI, ""
+}
+
+func (d *Daemon) updateActiveBIModNameLocked(existing []string, modNames []string, activeName string) ([]string, bool) {
+	isBIMod := make(map[string]bool, len(modNames))
+	for _, name := range modNames {
+		isBIMod[name] = true
+	}
+	next := make([]string, 0, len(existing)+1)
+	for _, cur := range existing {
+		if !isBIMod[cur] {
+			next = append(next, cur)
+		}
+	}
+	if activeName != "" {
+		next = appendUniqueString(next, activeName)
+	}
+	if len(next) == len(existing) {
+		same := true
+		for i := range next {
+			if next[i] != existing[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return existing, false
+		}
+	}
+	return next, true
+}
+
+// refreshBIModulationsLocked re-evaluates active BusinessImpactModulations at timeperiod
+// minute boundaries for objects that configure BIModulations, propagating EffectiveBusinessImpact
+// through the dependency graph without waiting for the next check execution.
+func (d *Daemon) refreshBIModulationsLocked(now time.Time, pending *[]pendingBrok) {
+	if d.periods == nil || (len(d.biModHosts) == 0 && len(d.biModSvcs) == 0) {
+		return
+	}
+	var (
+		changedHosts []string
+		changedSvcs  []domain.ServiceKey
+	)
+	for _, hName := range d.biModHosts {
+		cfg, okC := d.hostCfg[hName]
+		st, okS := d.hosts[hName]
+		if !okC || !okS || len(cfg.BIModulations) == 0 {
+			continue
+		}
+		newBI, activeMod := d.activeBIModulationLocked(cfg.BusinessImpact, cfg.BIModulations, now)
+		nextMods, modsChanged := d.updateActiveBIModNameLocked(st.ActiveModulations, cfg.BIModulations, activeMod)
+		if newBI == st.BusinessImpact && !modsChanged {
+			continue
+		}
+		st.BusinessImpact = newBI
+		st.ActiveModulations = nextMods
+		if len(st.Impacts) == 0 {
+			st.EffectiveBusinessImpact = newBI
+		}
+		st.UpdatedAt = now
+		d.updateDirtyGraphHostLocked(hName, st)
+		changedHosts = append(changedHosts, hName)
+	}
+	for _, sk := range d.biModSvcs {
+		cfg, okC := d.svcCfg[sk]
+		st, okS := d.svcs[sk]
+		if !okC || !okS || len(cfg.BIModulations) == 0 {
+			continue
+		}
+		newBI, activeMod := d.activeBIModulationLocked(cfg.BusinessImpact, cfg.BIModulations, now)
+		nextMods, modsChanged := d.updateActiveBIModNameLocked(st.ActiveModulations, cfg.BIModulations, activeMod)
+		if newBI == st.BusinessImpact && !modsChanged {
+			continue
+		}
+		st.BusinessImpact = newBI
+		st.ActiveModulations = nextMods
+		if len(st.Impacts) == 0 {
+			st.EffectiveBusinessImpact = newBI
+		}
+		st.UpdatedAt = now
+		d.updateDirtyGraphSvcLocked(sk, st)
+		changedSvcs = append(changedSvcs, sk)
+	}
+	if len(changedHosts) == 0 && len(changedSvcs) == 0 {
+		return
+	}
+
+	var graphRes graph.AnalysisResult
+	if d.depGraph != nil {
+		graphRes = graph.AnalyzeAffected(d.depGraph, d.hosts, d.svcs, d.periods, now, changedHosts, changedSvcs, d.dirtyGraphHosts, d.dirtyGraphSvcs)
+		for _, hName := range graphRes.ChangedHosts {
+			if h, ok := d.hosts[hName]; ok {
+				h.UpdatedAt = now
+				d.updateDirtyGraphHostLocked(hName, h)
+			}
+		}
+		for _, sk := range graphRes.ChangedServices {
+			if s, ok := d.svcs[sk]; ok {
+				s.UpdatedAt = now
+				d.updateDirtyGraphSvcLocked(sk, s)
+			}
+		}
+	}
+
+	emittedHosts := make(map[string]struct{}, len(changedHosts)+len(graphRes.ChangedHosts))
+	for _, hName := range changedHosts {
+		emittedHosts[hName] = struct{}{}
+		if h, ok := d.hosts[hName]; ok {
+			*pending = append(*pending, d.prepareHostBrokLocked(h, now))
+		}
+	}
+	for _, hName := range graphRes.ChangedHosts {
+		if _, done := emittedHosts[hName]; done {
+			continue
+		}
+		emittedHosts[hName] = struct{}{}
+		if h, ok := d.hosts[hName]; ok {
+			*pending = append(*pending, d.prepareHostBrokLocked(h, now))
+		}
+	}
+
+	emittedSvcs := make(map[domain.ServiceKey]struct{}, len(changedSvcs)+len(graphRes.ChangedServices))
+	for _, sk := range changedSvcs {
+		emittedSvcs[sk] = struct{}{}
+		if s, ok := d.svcs[sk]; ok {
+			*pending = append(*pending, d.prepareServiceBrokLocked(s, now))
+		}
+	}
+	for _, sk := range graphRes.ChangedServices {
+		if _, done := emittedSvcs[sk]; done {
+			continue
+		}
+		emittedSvcs[sk] = struct{}{}
+		if s, ok := d.svcs[sk]; ok {
+			*pending = append(*pending, d.prepareServiceBrokLocked(s, now))
+		}
+	}
+}
+
 func (d *Daemon) isContactInDowntimeLocked(contactName string, now time.Time) bool {
-	for _, cd := range d.contactDowntimes {
-		if cd.ContactName != contactName || cd.Cancelled {
+	ids := d.contactDowntimesByContact[contactName]
+	if len(ids) == 0 {
+		return false
+	}
+	for id := range ids {
+		cd, ok := d.contactDowntimes[id]
+		if !ok || cd.Cancelled {
 			continue
 		}
 		if !now.Before(cd.StartTime) && now.Before(cd.EndTime) {
@@ -726,18 +999,18 @@ func serviceNotificationOptionCode(ev fsm.NotificationEvent, st *domain.ServiceS
 
 func contactOptionAllowed(opts []string, code string) bool {
 	if code != "" {
-		return fsm.OptionAllowed(opts, code)
+		return domain.OptionAllowed(opts, code)
 	}
 	if len(opts) == 0 {
 		return true
 	}
-	return fsm.OptionAllowed(opts, "d") ||
-		fsm.OptionAllowed(opts, "u") ||
-		fsm.OptionAllowed(opts, "r") ||
-		fsm.OptionAllowed(opts, "w") ||
-		fsm.OptionAllowed(opts, "c") ||
-		fsm.OptionAllowed(opts, "f") ||
-		fsm.OptionAllowed(opts, "s")
+	return domain.OptionAllowed(opts, "d") ||
+		domain.OptionAllowed(opts, "u") ||
+		domain.OptionAllowed(opts, "r") ||
+		domain.OptionAllowed(opts, "w") ||
+		domain.OptionAllowed(opts, "c") ||
+		domain.OptionAllowed(opts, "f") ||
+		domain.OptionAllowed(opts, "s")
 }
 
 type lockedOnDemandLookup struct {
@@ -778,6 +1051,10 @@ func commandOutputNeeds(cmdLine string) (needHostOut, needHostLong, needSvcOut, 
 		return true, true, true, true
 	}
 	return needHostOut, needHostLong, needSvcOut, needSvcLong
+}
+
+func formatCommandLineFromArgs(args []string) string {
+	return strings.Join(args, " ")
 }
 
 // resolveCommandStrictLocked resolves macros and tokenizes argv strictly.
@@ -836,7 +1113,7 @@ func (d *Daemon) resolveCommandStrictLocked(
 			return "", nil, true, err
 		}
 	}
-	cmdLine = macro.Resolve(cmd.CommandLine, mctx)
+	cmdLine = formatCommandLineFromArgs(cmdArgs)
 	return cmdLine, cmdArgs, true, nil
 }
 

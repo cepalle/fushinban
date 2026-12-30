@@ -523,13 +523,6 @@ func parsePassiveCheckCommand(cmdName string, args []string, base domain.Externa
 			return domain.ExternalCommand{}, fmt.Errorf("%s: invalid status_code %q (must be 0..2)", cmdName, args[1])
 		}
 		output, longOutput, perfRaw, _ := perfdata.SplitOutput(strings.Join(args[2:], ";"))
-		if longOutput != "" {
-			if output != "" {
-				output += "\n" + longOutput
-			} else {
-				output = longOutput
-			}
-		}
 		base.Kind = domain.CmdPassiveCheckResult
 		base.ObjectType = domain.ObjectHost
 		base.HostName = strings.TrimSpace(args[0])
@@ -547,13 +540,6 @@ func parsePassiveCheckCommand(cmdName string, args []string, base domain.Externa
 		return domain.ExternalCommand{}, fmt.Errorf("%s: invalid return_code %q (must be 0..3)", cmdName, args[2])
 	}
 	output, longOutput, perfRaw, _ := perfdata.SplitOutput(strings.Join(args[3:], ";"))
-	if longOutput != "" {
-		if output != "" {
-			output += "\n" + longOutput
-		} else {
-			output = longOutput
-		}
-	}
 	base.Kind = domain.CmdPassiveCheckResult
 	base.ObjectType = domain.ObjectService
 	base.HostName = strings.TrimSpace(args[0])
@@ -677,20 +663,20 @@ func parseCheckIntervalCommand(cmdName string, args []string, base domain.Extern
 		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
 			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<check_interval>", cmdName)
 		}
-		intervalSec, err := parseIntervalSeconds(args[1])
+		intervalUnits, err := parseIntervalUnits(args[1])
 		if err != nil {
 			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
 		}
 		base.Kind = domain.CmdChangeCheckInterval
 		base.ObjectType = domain.ObjectHost
 		base.HostName = strings.TrimSpace(args[0])
-		base.IntervalSec = intervalSec
+		base.IntervalUnits = intervalUnits
 		return base, nil
 	}
 	if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
 		return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<check_interval>", cmdName)
 	}
-	intervalSec, err := parseIntervalSeconds(args[2])
+	intervalUnits, err := parseIntervalUnits(args[2])
 	if err != nil {
 		return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
 	}
@@ -698,7 +684,7 @@ func parseCheckIntervalCommand(cmdName string, args []string, base domain.Extern
 	base.ObjectType = domain.ObjectService
 	base.HostName = strings.TrimSpace(args[0])
 	base.ServiceDesc = strings.TrimSpace(args[1])
-	base.IntervalSec = intervalSec
+	base.IntervalUnits = intervalUnits
 	return base, nil
 }
 
@@ -826,16 +812,16 @@ func hostSvcToggleKind(cmdName string) domain.ExternalCommandKind {
 	}
 }
 
-// parseIntervalSeconds parses a Nagios interval value (in default interval_length=60s units)
-// and returns the interval in seconds.
-func parseIntervalSeconds(raw string) (float64, error) {
+// parseIntervalUnits parses a Nagios interval value in configured interval_length
+// units without assuming interval_length=60; the Scheduler multiplies IntervalUnits
+// by its compiled config's IntervalLength (default 1s, or 60s when interval_length=60).
+func parseIntervalUnits(raw string) (float64, error) {
 	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
 	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
 		return 0, fmt.Errorf("invalid check_interval %q (must be positive finite number)", raw)
 	}
-	sec := v * 60
-	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec <= 0 || sec > maxIntervalSeconds {
-		return 0, fmt.Errorf("invalid check_interval %q (must be finite and <= %.0f seconds)", raw, maxIntervalSeconds)
+	if v > maxIntervalSeconds {
+		return 0, fmt.Errorf("invalid check_interval %q (must be finite and <= %.0f units)", raw, maxIntervalSeconds)
 	}
-	return sec, nil
+	return v, nil
 }

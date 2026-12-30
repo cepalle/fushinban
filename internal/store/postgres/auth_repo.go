@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/cepalle/shinken-go/internal/store"
 )
@@ -30,21 +29,22 @@ func scanUser(row pgx.Row) (store.User, error) {
 	return u, err
 }
 
-func isUniqueViolation(err error) bool {
-	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && pgErr.Code == "23505"
-}
-
 func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	var n int
 	err := s.pool.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&n)
-	return n, err
+	return n, mapPGError(err)
 }
 
 func (s *Store) CreateUser(ctx context.Context, u store.User) (*store.User, error) {
+	if !store.ValidateUserRole(u.Role) {
+		return nil, store.ErrValidation
+	}
 	authSrc := u.AuthSource
 	if authSrc == "" {
 		authSrc = "local"
+	}
+	if authSrc != "local" && authSrc != "oidc" {
+		return nil, store.ErrValidation
 	}
 	var issuerPtr, subjectPtr *string
 	if u.OIDCIssuer != "" {
@@ -65,7 +65,7 @@ func (s *Store) CreateUser(ctx context.Context, u store.User) (*store.User, erro
 		if isUniqueViolation(err) {
 			return nil, store.ErrConflict
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &out, nil
 }
@@ -76,7 +76,7 @@ func (s *Store) GetUserByUsername(ctx context.Context, username string) (*store.
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &out, nil
 }
@@ -87,13 +87,47 @@ func (s *Store) GetUserByID(ctx context.Context, id int64) (*store.User, error) 
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &out, nil
 }
 
+// lockAdminIDsTx locks every current admin row in ascending ID order so concurrent
+// demotions/deletions across multiple Broker replicas strictly serialize and cannot
+// leave the system with zero administrators.
+func lockAdminIDsTx(ctx context.Context, tx pgx.Tx) ([]int64, error) {
+	rows, err := tx.Query(ctx, "SELECT id FROM users WHERE role = 'admin' ORDER BY id ASC FOR UPDATE")
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	ids, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	return ids, nil
+}
+
 func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, passwordHash string) (*store.User, error) {
-	out, err := scanUser(s.pool.QueryRow(ctx, `
+	if role != "" && !store.ValidateUserRole(role) {
+		return nil, store.ErrValidation
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if role != "" && role != "admin" {
+		adminIDs, err := lockAdminIDsTx(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		if len(adminIDs) == 1 && adminIDs[0] == id {
+			return nil, store.ErrLastAdmin
+		}
+	}
+
+	out, err := scanUser(tx.QueryRow(ctx, `
 		UPDATE users
 		SET role = CASE WHEN $2 <> '' THEN $2 ELSE role END,
 		    display_name = $3,
@@ -114,20 +148,37 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, pas
 		if isUniqueViolation(err) {
 			return nil, store.ErrConflict
 		}
-		return nil, err
+		return nil, mapPGError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, mapPGError(err)
 	}
 	return &out, nil
 }
 
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return mapPGError(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	adminIDs, err := lockAdminIDsTx(ctx, tx)
 	if err != nil {
 		return err
+	}
+	if len(adminIDs) == 1 && adminIDs[0] == id {
+		return store.ErrLastAdmin
+	}
+
+	tag, err := tx.Exec(ctx, `DELETE FROM users WHERE id = $1`, id)
+	if err != nil {
+		return mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return store.ErrNotFound
 	}
-	return nil
+	return mapPGError(tx.Commit(ctx))
 }
 
 func (s *Store) ListUsers(ctx context.Context) ([]store.User, error) {
@@ -191,7 +242,7 @@ func (s *Store) GetUserByOIDC(ctx context.Context, issuer, subject string) (*sto
 }
 
 func (s *Store) CreateOIDCUser(ctx context.Context, u store.User, issuer, subject string) (*store.User, error) {
-	if strings.TrimSpace(u.Username) == "" || strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" {
+	if strings.TrimSpace(u.Username) == "" || strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" || !store.ValidateUserRole(u.Role) {
 		return nil, store.ErrValidation
 	}
 	out, err := scanUser(s.pool.QueryRow(ctx, `
@@ -204,7 +255,7 @@ func (s *Store) CreateOIDCUser(ctx context.Context, u store.User, issuer, subjec
 		if isUniqueViolation(err) {
 			return nil, store.ErrConflict
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &out, nil
 }

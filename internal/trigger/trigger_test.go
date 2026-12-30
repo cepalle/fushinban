@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/perfdata"
 )
 
 func TestParseCondition_SyntaxErrors(t *testing.T) {
@@ -411,5 +412,60 @@ func TestTrigger_LimitsNegativeCacheAndOutputAmplification(t *testing.T) {
 	}
 	if cache.compileCalls != 1 {
 		t.Fatalf("expected invalid trigger compiled exactly once (negative cache), got %d calls", cache.compileCalls)
+	}
+}
+
+func TestEvaluate_AddMetricUpdatesPerfdataRaw(t *testing.T) {
+	triggers := []domain.Trigger{
+		{
+			Name:      "add-sla",
+			Condition: `state == CRITICAL`,
+			Action:    ActionAddMetric,
+			Value:     "sla_breach=1;@10:20;50;0;100",
+			Enabled:   true,
+		},
+		{
+			Name:      "add-spaced-label",
+			Condition: `metric("sla_breach") == 1`,
+			Action:    ActionAddMetric,
+			Target:    "resp time",
+			Value:     "42.5ms",
+			Enabled:   true,
+		},
+	}
+
+	// 1. Appending to existing PerfdataRaw.
+	out := Evaluate(triggers, EvalInput{
+		ObjectType:  domain.ObjectService,
+		HostName:    "web-01",
+		ServiceDesc: "HTTP",
+		ExitCode:    2,
+		Output:      "CRIT",
+		Perfdata:    []domain.PerfMetric{{Label: "http_ms", Value: 450, UOM: "ms"}},
+		PerfdataRaw: "http_ms=450ms",
+	})
+	wantRaw := "http_ms=450ms sla_breach=1;@10:20;50;0;100 'resp time'=42.5ms"
+	if out.PerfdataRaw != wantRaw {
+		t.Fatalf("PerfdataRaw = %q, want %q", out.PerfdataRaw, wantRaw)
+	}
+	parsed, err := perfdata.Parse(out.PerfdataRaw)
+	if err != nil {
+		t.Fatalf("perfdata.Parse(%q) failed: %v", out.PerfdataRaw, err)
+	}
+	if len(parsed) != 3 || parsed[1].Label != "sla_breach" || parsed[1].WarnRaw != "@10:20" || parsed[2].Label != "resp time" || parsed[2].UOM != "ms" {
+		t.Fatalf("round-tripped perfdata mismatch: %+v", parsed)
+	}
+
+	// 2. Appending when initial PerfdataRaw is empty produces no leading space.
+	outEmpty := Evaluate(triggers, EvalInput{
+		ObjectType:  domain.ObjectService,
+		HostName:    "web-01",
+		ServiceDesc: "HTTP",
+		ExitCode:    2,
+		Output:      "CRIT",
+	})
+	wantEmpty := "sla_breach=1;@10:20;50;0;100 'resp time'=42.5ms"
+	if outEmpty.PerfdataRaw != wantEmpty {
+		t.Fatalf("PerfdataRaw from empty = %q, want %q", outEmpty.PerfdataRaw, wantEmpty)
 	}
 }

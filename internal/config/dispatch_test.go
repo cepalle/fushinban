@@ -4,6 +4,8 @@ package config
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -179,4 +181,148 @@ define host {
 		}
 	}
 	t.Fatalf("no warning about the parent in another realm: %+v", res.Warnings)
+}
+
+func TestDispatch_DisjointSiblingRealmFailsClosedAndAncestorFallbackWorks(t *testing.T) {
+	// 1. Disjoint sibling realm failover: Paris scheduler alive, Lyon scheduler dead, NO All scheduler.
+	// Lyon hosts & services MUST fail closed (remain unassigned) instead of being stranded on Paris scheduler.
+	c := dispatchConfig(
+		domain.Host{Name: "web-paris", Realm: "Paris"},
+		domain.Host{Name: "db-lyon", Realm: "Lyon"},
+	)
+	c.addServices("web-paris", 2, "")
+	c.addServices("db-lyon", 3, "")
+
+	parisOnly := []domain.SatelliteConfig{
+		{Name: "s-paris", Role: domain.RoleScheduler, Realm: "Paris"},
+	}
+
+	owners := c.HostOwners(parisOnly)
+	if owners["web-paris"] != "s-paris" {
+		t.Fatalf("expected web-paris owned by s-paris, got %q", owners["web-paris"])
+	}
+	if owner, assigned := owners["db-lyon"]; assigned || owner != "" {
+		t.Fatalf("expected disjoint Lyon host db-lyon to remain unassigned when only Paris scheduler is active, got %q", owner)
+	}
+
+	plan := c.BuildDispatchPlan(parisOnly)
+	sl := plan["s-paris"]
+	if len(sl.Hosts) != 1 || sl.Hosts[0].Name != "web-paris" {
+		t.Fatalf("expected s-paris slice to contain only Paris hosts, got %+v", sl.Hosts)
+	}
+	if len(sl.Services) != 2 {
+		t.Fatalf("expected s-paris slice to contain only Paris services (2), got %d (%+v)", len(sl.Services), sl.Services)
+	}
+	for _, svc := range sl.Services {
+		if svc.HostName == "db-lyon" {
+			t.Fatalf("unassigned Lyon service leaked onto Paris scheduler: %+v", svc)
+		}
+	}
+
+	warns := c.DispatchWarnings(parisOnly)
+	foundLyonWarn := false
+	for _, w := range warns {
+		if w.Object == "realm:Lyon" && strings.Contains(w.Message, "no active scheduler") {
+			foundLyonWarn = true
+		}
+	}
+	if !foundLyonWarn {
+		t.Fatalf("expected DispatchWarnings to report unassigned realm:Lyon, got %+v", warns)
+	}
+
+	// 2. Ancestor fallback: child -> parent -> All still works cleanly.
+	hier := &CompiledConfig{
+		DefaultRealm:   "All",
+		IntervalLength: 60,
+		Realms: map[string]domain.Realm{
+			"All": {Name: "All", Default: true, RealmMembers: []string{"EU", "US"}},
+			"EU":  {Name: "EU", RealmMembers: []string{"FR"}},
+			"FR":  {Name: "FR"},
+			"US":  {Name: "US"},
+		},
+		Hosts: map[string]domain.Host{
+			"fr-1": {Name: "fr-1", Realm: "FR"},
+			"us-1": {Name: "us-1", Realm: "US"},
+		},
+		Services: make(map[domain.ServiceKey]domain.Service),
+	}
+	// With EU + All active: FR falls back to EU; US falls back to All.
+	schedsEUAll := []domain.SatelliteConfig{
+		{Name: "s-eu", Role: domain.RoleScheduler, Realm: "EU"},
+		{Name: "s-all", Role: domain.RoleScheduler, Realm: "All"},
+	}
+	ownersHier := hier.HostOwners(schedsEUAll)
+	if ownersHier["fr-1"] != "s-eu" || ownersHier["us-1"] != "s-all" {
+		t.Fatalf("ancestor fallback mismatch: %v", ownersHier)
+	}
+	// With only All active: FR walks FR -> EU -> All.
+	ownersAll := hier.HostOwners([]domain.SatelliteConfig{{Name: "s-all", Role: domain.RoleScheduler, Realm: "All"}})
+	if ownersAll["fr-1"] != "s-all" || ownersAll["us-1"] != "s-all" {
+		t.Fatalf("2-hop All ancestor fallback mismatch: %v", ownersAll)
+	}
+	// IntervalLength propagates onto RealmConfigSlice.
+	hierPlan := hier.BuildDispatchPlan(schedsEUAll)
+	if hierPlan["s-eu"].IntervalLength != 60 || hierPlan["s-all"].IntervalLength != 60 {
+		t.Fatalf("expected IntervalLength=60 on dispatched slices, got eu=%d all=%d", hierPlan["s-eu"].IntervalLength, hierPlan["s-all"].IntervalLength)
+	}
+
+	// 3. Non-"All" custom DefaultRealm only catches descendants via realm_members, NOT disjoint realms.
+	custom := &CompiledConfig{
+		DefaultRealm: "Global",
+		Realms: map[string]domain.Realm{
+			"Global": {Name: "Global", Default: true, RealmMembers: []string{"SubA"}},
+			"SubA":   {Name: "SubA"},
+			"DMZ":    {Name: "DMZ"},
+		},
+		Hosts: map[string]domain.Host{
+			"a-1":   {Name: "a-1", Realm: "SubA"},
+			"dmz-1": {Name: "dmz-1", Realm: "DMZ"},
+		},
+		Services: make(map[domain.ServiceKey]domain.Service),
+	}
+	globalSched := []domain.SatelliteConfig{{Name: "s-global", Role: domain.RoleScheduler, Realm: "Global"}}
+	customOwners := custom.HostOwners(globalSched)
+	if customOwners["a-1"] != "s-global" {
+		t.Fatalf("expected descendant SubA host to fall back to ancestor Global, got %v", customOwners)
+	}
+	if owner, ok := customOwners["dmz-1"]; ok || owner != "" {
+		t.Fatalf("expected disjoint DMZ host not to fall back to non-ancestor custom DefaultRealm Global, got %q", owner)
+	}
+}
+
+func TestLoadRawDirectory_SkipsDotShinkenMetadataDir(t *testing.T) {
+	dir := t.TempDir()
+	validCfg := `
+define command {
+	command_name chk_ok
+	command_line builtin://check_dummy 0 OK
+}
+define host {
+	host_name web-01
+	address 10.0.0.1
+	check_command chk_ok
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "hosts.cfg"), []byte(validCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	shinkenMeta := filepath.Join(dir, ".shinken", "backup")
+	if err := os.MkdirAll(shinkenMeta, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Put an intentionally broken .cfg inside .shinken; parser must skip .shinken completely.
+	if err := os.WriteFile(filepath.Join(shinkenMeta, "stale.cfg"), []byte("define host { unclosed garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	compiled, res, err := LoadDirectory(dir)
+	if err != nil || !res.Valid {
+		t.Fatalf("LoadDirectory must ignore .shinken dir, got err=%v errors=%+v", err, res.Errors)
+	}
+	if compiled.IntervalLength != 1 {
+		t.Fatalf("expected default IntervalLength=1, got %d", compiled.IntervalLength)
+	}
+	if _, ok := compiled.Hosts["web-01"]; !ok {
+		t.Fatalf("expected web-01 loaded, got hosts=%v", compiled.Hosts)
+	}
 }

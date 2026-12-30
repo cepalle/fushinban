@@ -13,12 +13,13 @@ x-cluster-db-env: &cluster-db-env
 
 x-cluster-rpc-env: &cluster-rpc-env
   SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-}
+  SHINKEN_RPC_ROLE_TOKENS: ${SHINKEN_CLUSTER_RPC_ROLE_TOKENS:-}
 
 x-cluster-broker-env: &cluster-broker-env
   <<: [*cluster-db-env, *cluster-rpc-env]
   SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
   SHINKEN_ALLOW_INSECURE_COOKIES: ${SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES:-false}
-  SHINKEN_TRUSTED_PROXIES: ${SHINKEN_CLUSTER_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+  SHINKEN_TRUSTED_PROXIES: ${SHINKEN_CLUSTER_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128,fc00::/7}
   SHINKEN_LIVESTATUS_ALLOWED_CIDRS: ${SHINKEN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
   SHINKEN_JWT_SECRET: ${SHINKEN_CLUSTER_JWT_SECRET:-}
   SHINKEN_ADMIN_USER: ${SHINKEN_CLUSTER_ADMIN_USER:-admin}
@@ -57,6 +58,7 @@ services:
       SHINKEN_ADMIN_PASSWORD: ${SHINKEN_ADMIN_PASSWORD:-shinken-admin}
       SHINKEN_NSCA_PASSWORD: ${SHINKEN_NSCA_PASSWORD:-shinken-nsca-dev}
       SHINKEN_NSCA_ALLOWED_CIDRS: ${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      SHINKEN_ALLOW_INSECURE_NSCA: ${SHINKEN_ALLOW_INSECURE_NSCA:-true}
       SHINKEN_LIVESTATUS_ALLOWED_CIDRS: ${SHINKEN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
     ports:
       - "127.0.0.1:8090:8090"
@@ -100,7 +102,7 @@ services:
       <<: [*cluster-db-env, *cluster-rpc-env]
       SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
     volumes:
-      - shinken_cluster_config:/app/configs/cluster
+      - shinken_arbiter_config:/app/configs/cluster
     depends_on:
       postgres:
         condition: service_healthy
@@ -113,12 +115,12 @@ services:
   arbiter-spare:
     <<: *backend-base
     profiles: ["cluster"]
-    command: ["arbiter", "--name", "arbiter-spare", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter-spare", "--port", "7770", "--spare", "--peer-arbiter", "http://arbiter:7770"]
+    command: ["arbiter", "--name", "arbiter-spare", "--config-dir", "/app/configs/cluster", "--listen", ":7770", "--advertise", "arbiter-spare", "--port", "7770", "--spare"]
     environment:
       <<: [*cluster-db-env, *cluster-rpc-env]
       SHINKEN_DEV_MODE: ${SHINKEN_CLUSTER_DEV_MODE:-false}
     volumes:
-      - shinken_cluster_config:/app/configs/cluster
+      - shinken_arbiter_spare_config:/app/configs/cluster
     depends_on:
       postgres:
         condition: service_healthy
@@ -207,6 +209,7 @@ services:
       SHINKEN_NSCA_PASSWORD: ${SHINKEN_CLUSTER_NSCA_PASSWORD:-}
       SHINKEN_NSCA_ENCRYPTION: ${SHINKEN_CLUSTER_NSCA_ENCRYPTION:-1}
       SHINKEN_NSCA_ALLOWED_CIDRS: ${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+      SHINKEN_ALLOW_INSECURE_NSCA: ${SHINKEN_ALLOW_INSECURE_NSCA:-true}
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 7773"]
       interval: 5s
@@ -285,4 +288,5 @@ configs:
 volumes:
   shinken_pgdata:
   shinken_state:
-  shinken_cluster_config:
+  shinken_arbiter_config:
+  shinken_arbiter_spare_config:

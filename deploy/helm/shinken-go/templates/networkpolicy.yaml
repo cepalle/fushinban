@@ -1,4 +1,10 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- if and .Values.serviceMonitor.daemons.enabled (not .Values.networkPolicy.prometheusNamespaceSelector) -}}
+{{- fail "networkPolicy.prometheusNamespaceSelector is required when networkPolicy.enabled=true and serviceMonitor.daemons.enabled=true (an empty selector would expose daemon RPC ports to every namespace)." -}}
+{{- end -}}
+{{- if and (not .Values.postgresql.enabled) (eq (len (.Values.networkPolicy.externalPostgresPeers | default list)) 0) -}}
+{{- fail "networkPolicy.externalPostgresPeers must be configured when networkPolicy.enabled=true and postgresql.enabled=false (otherwise port 5432 egress would be open to 0.0.0.0/0)." -}}
+{{- end -}}
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $name := include "shinken-go.name" . -}}
@@ -518,7 +524,16 @@ spec:
         {{- end }}
     {{- end }}
     {{- if .Values.networkPolicy.brokerDiscoveryEgress }}
-    - {}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fe80::/10
+              - fd00:ec2::254/128
     {{- end }}
 ---
 apiVersion: networking.k8s.io/v1

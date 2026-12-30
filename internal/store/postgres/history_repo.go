@@ -62,7 +62,7 @@ func appendStateHistoryExec(ctx context.Context, execFn execFunc, entry domain.S
 		INSERT INTO state_history (object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
 	`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.State), int(entry.StateType), entry.Attempt, pg(entry.Output), occ)
-	return err
+	return mapPGError(err)
 }
 
 func buildStateHistoryWhere(f store.HistoryFilter) ([]string, []any) {
@@ -189,7 +189,7 @@ func appendNotificationExec(ctx context.Context, execFn execFunc, entry store.No
 		INSERT INTO notifications (object_type, host_name, service_desc, notification_type, state, contact_name, command_name, output, success, occurred_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 	`, string(entry.ObjectType), pg(entry.HostName), pg(entry.ServiceDesc), pg(entry.NotificationType), pg(entry.State), pg(entry.ContactName), pg(entry.CommandName), pg(entry.Output), entry.Success, occ)
-	return err
+	return mapPGError(err)
 }
 
 func buildNotificationWhere(f store.HistoryFilter) ([]string, []any) {
@@ -299,7 +299,7 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO audit_log (actor, action, target, details) VALUES ($1,$2,$3,$4)
 	`, pg(actor), pg(action), pg(target), json.RawMessage(cleanDetails))
-	return err
+	return mapPGError(err)
 }
 
 func buildAuditWhere(f store.HistoryFilter) ([]string, []any) {

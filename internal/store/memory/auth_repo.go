@@ -11,15 +11,30 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-func (s *Store) CountUsers(_ context.Context) (int, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) CountUsers(ctx context.Context) (int, error) {
+	if err := checkCtx(ctx); err != nil {
+		return 0, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	return len(s.users), nil
 }
 
-func (s *Store) CreateUser(_ context.Context, u store.User) (*store.User, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) CreateUser(ctx context.Context, u store.User) (*store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	if !store.ValidateUserRole(u.Role) {
+		return nil, store.ErrValidation
+	}
+	if u.AuthSource == "" {
+		u.AuthSource = "local"
+	}
+	if u.AuthSource != "local" && u.AuthSource != "oidc" {
+		return nil, store.ErrValidation
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if _, exists := s.users[u.Username]; exists {
 		return nil, store.ErrConflict
 	}
@@ -31,11 +46,7 @@ func (s *Store) CreateUser(_ context.Context, u store.User) (*store.User, error)
 		}
 	}
 	now := time.Now().UTC()
-	s.nextID++
-	u.ID = s.nextID
-	if u.AuthSource == "" {
-		u.AuthSource = "local"
-	}
+	u.ID = s.nextID.Add(1)
 	u.TokenVersion = 1
 	u.CreatedAt = now
 	u.UpdatedAt = now
@@ -44,9 +55,12 @@ func (s *Store) CreateUser(_ context.Context, u store.User) (*store.User, error)
 	return &cp, nil
 }
 
-func (s *Store) GetUserByUsername(_ context.Context, username string) (*store.User, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) GetUserByUsername(ctx context.Context, username string) (*store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	u, ok := s.users[username]
 	if !ok {
 		return nil, store.ErrNotFound
@@ -55,9 +69,12 @@ func (s *Store) GetUserByUsername(_ context.Context, username string) (*store.Us
 	return &cp, nil
 }
 
-func (s *Store) GetUserByID(_ context.Context, id int64) (*store.User, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) GetUserByID(ctx context.Context, id int64) (*store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	for _, u := range s.users {
 		if u.ID == id {
 			cp := u
@@ -67,11 +84,30 @@ func (s *Store) GetUserByID(_ context.Context, id int64) (*store.User, error) {
 	return nil, store.ErrNotFound
 }
 
-func (s *Store) UpdateUser(_ context.Context, id int64, role, displayName, passwordHash string) (*store.User, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) countAdminsLocked() int {
+	n := 0
+	for _, u := range s.users {
+		if u.Role == "admin" {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, passwordHash string) (*store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	if role != "" && !store.ValidateUserRole(role) {
+		return nil, store.ErrValidation
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	for uname, u := range s.users {
 		if u.ID == id {
+			if u.Role == "admin" && role != "" && role != "admin" && s.countAdminsLocked() <= 1 {
+				return nil, store.ErrLastAdmin
+			}
 			bump := false
 			if role != "" && role != u.Role {
 				u.Role = role
@@ -94,11 +130,17 @@ func (s *Store) UpdateUser(_ context.Context, id int64, role, displayName, passw
 	return nil, store.ErrNotFound
 }
 
-func (s *Store) DeleteUser(_ context.Context, id int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) DeleteUser(ctx context.Context, id int64) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	for uname, u := range s.users {
 		if u.ID == id {
+			if u.Role == "admin" && s.countAdminsLocked() <= 1 {
+				return store.ErrLastAdmin
+			}
 			delete(s.users, uname)
 			return nil
 		}
@@ -106,9 +148,12 @@ func (s *Store) DeleteUser(_ context.Context, id int64) error {
 	return store.ErrNotFound
 }
 
-func (s *Store) ListUsers(_ context.Context) ([]store.User, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListUsers(ctx context.Context) ([]store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	out := make([]store.User, 0, len(s.users))
 	for _, u := range s.users {
 		u.PasswordHash = ""
@@ -118,9 +163,12 @@ func (s *Store) ListUsers(_ context.Context) ([]store.User, error) {
 	return out, nil
 }
 
-func (s *Store) GetUserTokenVersion(_ context.Context, userID int64) (int64, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) GetUserTokenVersion(ctx context.Context, userID int64) (int64, error) {
+	if err := checkCtx(ctx); err != nil {
+		return 0, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	for _, u := range s.users {
 		if u.ID == userID {
 			return u.TokenVersion, nil
@@ -129,9 +177,12 @@ func (s *Store) GetUserTokenVersion(_ context.Context, userID int64) (int64, err
 	return 0, store.ErrNotFound
 }
 
-func (s *Store) BumpUserTokenVersion(_ context.Context, userID int64) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) BumpUserTokenVersion(ctx context.Context, userID int64) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	for uname, u := range s.users {
 		if u.ID == userID {
 			u.TokenVersion++
@@ -143,12 +194,15 @@ func (s *Store) BumpUserTokenVersion(_ context.Context, userID int64) error {
 	return store.ErrNotFound
 }
 
-func (s *Store) GetUserByOIDC(_ context.Context, issuer, subject string) (*store.User, error) {
+func (s *Store) GetUserByOIDC(ctx context.Context, issuer, subject string) (*store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	if issuer == "" || subject == "" {
 		return nil, store.ErrNotFound
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	for _, u := range s.users {
 		if u.OIDCIssuer == issuer && u.OIDCSubject == subject {
 			cp := u
@@ -158,12 +212,15 @@ func (s *Store) GetUserByOIDC(_ context.Context, issuer, subject string) (*store
 	return nil, store.ErrNotFound
 }
 
-func (s *Store) CreateOIDCUser(_ context.Context, u store.User, issuer, subject string) (*store.User, error) {
-	if strings.TrimSpace(u.Username) == "" || strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" {
+func (s *Store) CreateOIDCUser(ctx context.Context, u store.User, issuer, subject string) (*store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(u.Username) == "" || strings.TrimSpace(issuer) == "" || strings.TrimSpace(subject) == "" || !store.ValidateUserRole(u.Role) {
 		return nil, store.ErrValidation
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if _, exists := s.users[u.Username]; exists {
 		return nil, store.ErrConflict
 	}
@@ -173,8 +230,7 @@ func (s *Store) CreateOIDCUser(_ context.Context, u store.User, issuer, subject 
 		}
 	}
 	now := time.Now().UTC()
-	s.nextID++
-	u.ID = s.nextID
+	u.ID = s.nextID.Add(1)
 	u.AuthSource = "oidc"
 	u.OIDCIssuer = issuer
 	u.OIDCSubject = subject
@@ -218,13 +274,16 @@ func evictBoundedMap[V any](m map[string]V, maxSize int, now time.Time, expiresA
 	}
 }
 
-func (s *Store) SaveOIDCState(_ context.Context, state string, data store.OIDCState) error {
+func (s *Store) SaveOIDCState(ctx context.Context, state string, data store.OIDCState) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	if strings.TrimSpace(state) == "" {
 		return store.ErrValidation
 	}
 	now := time.Now().UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if _, exists := s.oidcStates[state]; !exists {
 		evictBoundedMap(s.oidcStates, maxOIDCStates, now, func(v store.OIDCState) time.Time { return v.ExpiresAt })
 	}
@@ -233,12 +292,15 @@ func (s *Store) SaveOIDCState(_ context.Context, state string, data store.OIDCSt
 	return nil
 }
 
-func (s *Store) ConsumeOIDCState(_ context.Context, state string) (store.OIDCState, bool, error) {
+func (s *Store) ConsumeOIDCState(ctx context.Context, state string) (store.OIDCState, bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return store.OIDCState{}, false, err
+	}
 	if strings.TrimSpace(state) == "" {
 		return store.OIDCState{}, false, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	data, ok := s.oidcStates[state]
 	if !ok {
 		return store.OIDCState{}, false, nil
@@ -250,13 +312,16 @@ func (s *Store) ConsumeOIDCState(_ context.Context, state string) (store.OIDCSta
 	return data, true, nil
 }
 
-func (s *Store) SaveSSETicket(_ context.Context, ticketHash string, t store.SSETicket) error {
+func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SSETicket) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	if strings.TrimSpace(ticketHash) == "" || strings.TrimSpace(t.Username) == "" {
 		return store.ErrValidation
 	}
 	now := time.Now().UTC()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if _, exists := s.sseTickets[ticketHash]; !exists {
 		evictBoundedMap(s.sseTickets, maxSSETickets, now, func(v store.SSETicket) time.Time { return v.ExpiresAt })
 	}
@@ -268,12 +333,15 @@ func (s *Store) SaveSSETicket(_ context.Context, ticketHash string, t store.SSET
 	return nil
 }
 
-func (s *Store) ConsumeSSETicket(_ context.Context, ticketHash string) (store.SSETicket, bool, error) {
+func (s *Store) ConsumeSSETicket(ctx context.Context, ticketHash string) (store.SSETicket, bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return store.SSETicket{}, false, err
+	}
 	if strings.TrimSpace(ticketHash) == "" {
 		return store.SSETicket{}, false, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	t, ok := s.sseTickets[ticketHash]
 	if !ok {
 		return store.SSETicket{}, false, nil

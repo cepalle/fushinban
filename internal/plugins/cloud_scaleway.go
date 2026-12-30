@@ -60,9 +60,12 @@ func checkScaleway(ctx context.Context, env PluginEnv, args []string) (int, stri
 		return api.reachable(ctx, base+"/", "", "")
 	}
 
-	secretKey := envFallback(*secretKeyFlag, "SCW_SECRET_KEY")
+	secretKey, fromEnv := envFallbackWithSource(*secretKeyFlag, "SCW_SECRET_KEY")
 	if secretKey == "" {
 		return 3, "UNKNOWN - check_scaleway requires --secret-key or SCW_SECRET_KEY"
+	}
+	if fromEnv && custom != "" && !strings.EqualFold(custom, scalewayAPIURL) {
+		return 3, "UNKNOWN - check_scaleway refuses custom --endpoint when using ambient environment credentials"
 	}
 	api.headers = func(string) map[string]string {
 		return map[string]string{"X-Auth-Token": secretKey, "Accept": "application/json"}

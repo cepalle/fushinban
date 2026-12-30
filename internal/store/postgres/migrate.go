@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"sort"
 	"strings"
 	"time"
@@ -24,6 +25,7 @@ var migrationsFS embed.FS
 const (
 	migrationAdvisoryLockID int64 = 776877707772
 	noTransactionMarker           = "-- shinken:no-transaction"
+	pgTrgmOpClassMarker           = "/*shinken:pg_trgm*/gin_trgm_ops"
 	migrationLockTimeout          = "10s"
 )
 
@@ -43,12 +45,44 @@ func disableStatementTimeout(ctx context.Context, conn *pgxpool.Conn) (func(), e
 		return nil, fmt.Errorf("disable statement_timeout: %w", err)
 	}
 	return func() {
-		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, err := conn.Exec(resetCtx, "RESET statement_timeout"); err != nil {
 			_ = conn.Conn().Close(resetCtx)
 		}
 	}, nil
+}
+
+// acquireAdvisoryLockPolling acquires a session-level PostgreSQL advisory lock
+// via non-blocking pg_try_advisory_lock polling instead of blocking pg_advisory_lock.
+// Blocking pg_advisory_lock holds an open VirtualXid while waiting, which deadlocks
+// (SQLSTATE 40P01) against concurrent CREATE INDEX CONCURRENTLY or DETACH PARTITION
+// CONCURRENTLY statements running under the same lock in another session.
+func acquireAdvisoryLockPolling(ctx context.Context, conn *pgxpool.Conn, lockID int64) error {
+	backoff := 25 * time.Millisecond
+	const maxBackoff = 200 * time.Millisecond
+	for {
+		var locked bool
+		if err := conn.QueryRow(ctx, "SELECT pg_try_advisory_lock($1)", lockID).Scan(&locked); err != nil {
+			return err
+		}
+		if locked {
+			return nil
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
 }
 
 func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir string) error {
@@ -64,11 +98,11 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 	}
 	defer resetStmtTimeout()
 
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", migrationAdvisoryLockID); err != nil {
+	if err := acquireAdvisoryLockPolling(ctx, conn, migrationAdvisoryLockID); err != nil {
 		return fmt.Errorf("acquire advisory lock: %w", err)
 	}
 	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, err := conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", migrationAdvisoryLockID); err != nil {
 			_ = conn.Conn().Close(unlockCtx)
@@ -80,7 +114,7 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 	}
 	prepErr := func() error {
 		defer func() {
-			resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancel()
 			if _, err := conn.Exec(resetCtx, "RESET lock_timeout"); err != nil {
 				_ = conn.Conn().Close(resetCtx)
@@ -241,7 +275,7 @@ func execNoTxMigration(ctx context.Context, conn *pgxpool.Conn, version, checksu
 		return fmt.Errorf("set lock_timeout for migration %s: %w", version, err)
 	}
 	defer func() {
-		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, err := conn.Exec(resetCtx, "RESET lock_timeout"); err != nil {
 			_ = conn.Conn().Close(resetCtx)
@@ -252,7 +286,30 @@ func execNoTxMigration(ctx context.Context, conn *pgxpool.Conn, version, checksu
 	}
 
 	stmts := splitSQLStatements(sqlText)
+	var (
+		trgmChecked bool
+		trgmSchema  string
+	)
 	for _, stmt := range stmts {
+		if strings.Contains(stmt, pgTrgmOpClassMarker) {
+			if !trgmChecked {
+				trgmChecked = true
+				qErr := conn.QueryRow(ctx, `
+					SELECT n.nspname
+					FROM pg_extension e
+					JOIN pg_namespace n ON n.oid = e.extnamespace
+					WHERE e.extname = 'pg_trgm'
+				`).Scan(&trgmSchema)
+				if qErr != nil && !errors.Is(qErr, pgx.ErrNoRows) {
+					return fmt.Errorf("check pg_trgm extension for migration %s: %w", version, qErr)
+				}
+			}
+			if trgmSchema == "" {
+				slog.Warn("skipping pg_trgm concurrent index statement because pg_trgm extension is not installed", "migration", version)
+				continue
+			}
+			stmt = strings.ReplaceAll(stmt, pgTrgmOpClassMarker, pgx.Identifier{trgmSchema}.Sanitize()+".gin_trgm_ops")
+		}
 		if _, err := conn.Exec(ctx, stmt); err != nil {
 			return fmt.Errorf("exec no-tx migration %s: %w", version, err)
 		}

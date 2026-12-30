@@ -19,9 +19,238 @@ import (
 	"github.com/cepalle/shinken-go/internal/trigger"
 )
 
+// precompiledSlice holds all CPU-intensive compiled artifacts derived strictly from an
+// immutable RealmConfigSlice so they are constructed completely outside Daemon.mu.
+type precompiledSlice struct {
+	intervalLength   int
+	userMacros       map[string]string
+	commands         map[string]domain.Command
+	compiledCmds     map[string]*macro.CompiledCommand
+	contacts         map[string]domain.Contact
+	contactGrps      map[string]domain.ContactGroup
+	contactGrpPtrs   map[string]*domain.ContactGroup
+	notificationWays map[string]domain.NotificationWay
+	triggers         map[string]domain.Trigger
+	compiledTriggers map[string]*trigger.CompiledTrigger
+	periods          *timeperiod.Evaluator
+	hostDeps         []domain.HostDependency
+	svcDeps          []domain.ServiceDependency
+	hostDepsByDep    map[string][]domain.HostDependency
+	svcDepsByDep     map[domain.ServiceKey][]domain.ServiceDependency
+	hostEscs         map[string][]domain.HostEscalation
+	svcEscs          map[domain.ServiceKey][]domain.ServiceEscalation
+	checkMods        map[string]domain.CheckModulation
+	resultMods       map[string]domain.ResultModulation
+	biMods           map[string]domain.BusinessImpactModulation
+	macroMods        map[string]domain.MacroModulation
+	hostCfg          map[string]domain.Host
+	svcCfg           map[domain.ServiceKey]domain.Service
+	sortedHosts      []string
+	hostServices     map[string][]string
+	biModHosts       []string
+	biModSvcs        []domain.ServiceKey
+	bpASTs           map[domain.ServiceKey]bprule.Node
+	bpCompiled       map[domain.ServiceKey]*bprule.CompiledRule
+	bpByDep          map[bprule.NodeID][]domain.ServiceKey
+	bpOrder          []domain.ServiceKey
+	bpCyclic         bool
+	depGraph         *graph.DependencyGraph
+}
+
+type sliceTopologyLookup struct {
+	sortedHosts  []string
+	hostServices map[string][]string
+}
+
+func (l sliceTopologyLookup) Hosts() []string                   { return l.sortedHosts }
+func (l sliceTopologyLookup) Services(hostName string) []string { return l.hostServices[hostName] }
+func (l sliceTopologyLookup) HostState(string) (domain.HostState, bool) {
+	return domain.HostPending, false
+}
+func (l sliceTopologyLookup) ServiceState(string, string) (domain.ServiceState, bool) {
+	return domain.ServicePending, false
+}
+
+// precompileSlice clones config objects and compiles commands, triggers, timeperiods, BP rules,
+// and the dependency graph completely outside Daemon.mu.
+func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSlice {
+	if slice == nil {
+		return nil
+	}
+	il := slice.IntervalLength
+	if il <= 0 {
+		il = 1
+	}
+	out := &precompiledSlice{
+		intervalLength:   il,
+		userMacros:       domain.CloneStringMap(slice.UserMacros),
+		commands:         make(map[string]domain.Command, len(slice.Commands)),
+		compiledCmds:     make(map[string]*macro.CompiledCommand, len(slice.Commands)),
+		contacts:         make(map[string]domain.Contact, len(slice.Contacts)),
+		contactGrps:      make(map[string]domain.ContactGroup, len(slice.ContactGroups)),
+		contactGrpPtrs:   make(map[string]*domain.ContactGroup, len(slice.ContactGroups)),
+		notificationWays: make(map[string]domain.NotificationWay, len(slice.NotificationWays)),
+		triggers:         make(map[string]domain.Trigger, len(slice.Triggers)),
+		compiledTriggers: make(map[string]*trigger.CompiledTrigger, len(slice.Triggers)),
+		periods:          timeperiod.NewEvaluator(slice.TimePeriods),
+		hostDeps:         make([]domain.HostDependency, len(slice.HostDependencies)),
+		hostDepsByDep:    make(map[string][]domain.HostDependency, len(slice.HostDependencies)),
+		svcDeps:          make([]domain.ServiceDependency, len(slice.ServiceDependencies)),
+		svcDepsByDep:     make(map[domain.ServiceKey][]domain.ServiceDependency, len(slice.ServiceDependencies)),
+		hostEscs:         make(map[string][]domain.HostEscalation),
+		svcEscs:          make(map[domain.ServiceKey][]domain.ServiceEscalation),
+		checkMods:        make(map[string]domain.CheckModulation, len(slice.CheckModulations)),
+		resultMods:       make(map[string]domain.ResultModulation, len(slice.ResultModulations)),
+		biMods:           make(map[string]domain.BusinessImpactModulation, len(slice.BIModulations)),
+		macroMods:        make(map[string]domain.MacroModulation, len(slice.MacroModulations)),
+		hostCfg:          make(map[string]domain.Host, len(slice.Hosts)),
+		svcCfg:           make(map[domain.ServiceKey]domain.Service, len(slice.Services)),
+		sortedHosts:      make([]string, 0, len(slice.Hosts)),
+		hostServices:     make(map[string][]string, len(slice.Hosts)),
+		bpASTs:           make(map[domain.ServiceKey]bprule.Node),
+	}
+
+	for _, c := range slice.Commands {
+		out.commands[c.Name] = c
+		if cc, err := macro.CompileCommand(c.CommandLine); err == nil {
+			out.compiledCmds[c.Name] = cc
+		}
+	}
+	for _, c := range slice.Contacts {
+		out.contacts[c.Name] = c.Clone()
+	}
+	for _, cg := range slice.ContactGroups {
+		cloned := cg.Clone()
+		out.contactGrps[cloned.Name] = cloned
+		cgCopy := cloned
+		out.contactGrpPtrs[cloned.Name] = &cgCopy
+	}
+	for _, nw := range slice.NotificationWays {
+		out.notificationWays[nw.Name] = nw.Clone()
+	}
+	for _, tr := range slice.Triggers {
+		out.triggers[tr.Name] = tr
+		ct, err := trigger.Compile(tr)
+		if err != nil {
+			d.logger.Warn("ignoring invalid trigger", "trigger", tr.Name, "err", err)
+			continue
+		}
+		out.compiledTriggers[tr.Name] = ct
+	}
+	for i, dep := range slice.HostDependencies {
+		cp := dep.Clone()
+		out.hostDeps[i] = cp
+		out.hostDepsByDep[cp.DependentHostName] = append(out.hostDepsByDep[cp.DependentHostName], cp)
+	}
+	for i, dep := range slice.ServiceDependencies {
+		cp := dep.Clone()
+		out.svcDeps[i] = cp
+		k := domain.ServiceKey{HostName: cp.DependentHostName, Description: cp.DependentServiceDescription}
+		out.svcDepsByDep[k] = append(out.svcDepsByDep[k], cp)
+	}
+	for _, he := range slice.HostEscalations {
+		out.hostEscs[he.HostName] = append(out.hostEscs[he.HostName], he.Clone())
+	}
+	for _, se := range slice.ServiceEscalations {
+		k := domain.ServiceKey{HostName: se.HostName, Description: se.ServiceDescription}
+		out.svcEscs[k] = append(out.svcEscs[k], se.Clone())
+	}
+	for _, m := range slice.CheckModulations {
+		out.checkMods[m.Name] = m
+	}
+	for _, m := range slice.ResultModulations {
+		out.resultMods[m.Name] = m.Clone()
+	}
+	for _, m := range slice.BIModulations {
+		out.biMods[m.Name] = m
+	}
+	for _, m := range slice.MacroModulations {
+		out.macroMods[m.Name] = m.Clone()
+	}
+
+	hostsList := make([]domain.Host, 0, len(slice.Hosts))
+	for _, rawH := range slice.Hosts {
+		h := rawH.Clone()
+		if _, dup := out.hostCfg[h.Name]; !dup {
+			out.sortedHosts = append(out.sortedHosts, h.Name)
+		}
+		out.hostCfg[h.Name] = h
+	}
+	sort.Strings(out.sortedHosts)
+	for _, name := range out.sortedHosts {
+		h := out.hostCfg[name]
+		hostsList = append(hostsList, h)
+		if len(h.BIModulations) > 0 {
+			out.biModHosts = append(out.biModHosts, name)
+		}
+	}
+
+	svcsList := make([]domain.Service, 0, len(slice.Services))
+	for _, rawS := range slice.Services {
+		s := rawS.Clone()
+		k := s.Key()
+		if _, dup := out.svcCfg[k]; !dup {
+			out.hostServices[s.HostName] = append(out.hostServices[s.HostName], s.Description)
+		}
+		out.svcCfg[k] = s
+		if s.BPRule != "" {
+			if ast, err := bprule.Parse(s.BPRule); err == nil {
+				out.bpASTs[k] = ast
+			}
+		}
+	}
+	for h := range out.hostServices {
+		sort.Strings(out.hostServices[h])
+	}
+	for _, hName := range out.sortedHosts {
+		for _, desc := range out.hostServices[hName] {
+			k := domain.ServiceKey{HostName: hName, Description: desc}
+			s := out.svcCfg[k]
+			svcsList = append(svcsList, s)
+			if len(s.BIModulations) > 0 {
+				out.biModSvcs = append(out.biModSvcs, k)
+			}
+		}
+	}
+	// Include any services whose HostName wasn't in sortedHosts (defensive).
+	for k, s := range out.svcCfg {
+		if _, inHosts := out.hostCfg[k.HostName]; !inHosts {
+			svcsList = append(svcsList, s)
+			if len(s.BIModulations) > 0 {
+				out.biModSvcs = append(out.biModSvcs, k)
+			}
+		}
+	}
+
+	lookup := sliceTopologyLookup{sortedHosts: out.sortedHosts, hostServices: out.hostServices}
+	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(out.bpASTs))
+	out.bpCompiled = make(map[domain.ServiceKey]*bprule.CompiledRule, len(out.bpASTs))
+	out.bpByDep = make(map[bprule.NodeID][]domain.ServiceKey, len(out.bpASTs)*2)
+	for k, ast := range out.bpASTs {
+		compiled := bprule.Compile(ast, lookup)
+		out.bpCompiled[k] = compiled
+		bpDeps[k] = compiled.Dependencies
+		for _, dep := range compiled.Dependencies {
+			out.bpByDep[dep] = append(out.bpByDep[dep], k)
+		}
+	}
+	order, err := bprule.TopologicalOrderCompiled(out.bpCompiled)
+	if err != nil {
+		out.bpOrder = nil
+		out.bpCyclic = true
+		d.logger.Warn("bp_rule dependency cycle detected; falling back to bounded iterative evaluation", "err", err)
+	} else {
+		out.bpOrder = order
+		out.bpCyclic = false
+	}
+	out.depGraph = graph.New(hostsList, svcsList, out.hostDeps, out.svcDeps, bpDeps)
+	return out
+}
+
 // ApplyConfig loads a RealmConfigSlice while preserving existing runtime state across reloads.
 // Serialized via configMu with monotonic LeaderEpoch/SchedulerEpoch fencing, 2-phase ordered drain,
-// and fail-closed multi-Broker retention hydration for cold starts, failovers, and rebalances.
+// off-lock compilation, parallel/hedged multi-Broker retention hydration, and degraded check-only
+// activation (holding alerts safely) when Brokers or PostgreSQL are temporarily unreachable.
 func (d *Daemon) ApplyConfig(req rpc.PushConfigRequest) error {
 	return d.applyConfig(d.baseContext(), req)
 }
@@ -61,18 +290,24 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	// Surviving active schedulers NEVER overwrite live state on already-owned hosts during peer failover.
 	d.mu.Lock()
 	wasActive := d.active
+	wasDegraded := d.needsHydration
 	fullHydrate, allSliceHosts, hostsToHydrate, newlyAcquiredHosts := d.planHydrationHostsLocked(req)
 	d.mu.Unlock()
 
-	// Fetch retention OUTSIDE d.mu across ALL configured Brokers; FAIL CLOSED if all fail.
+	// Fetch retention OUTSIDE d.mu across ALL configured Brokers (hedged parallel probing).
+	// If all configured Brokers are unreachable, activate in degraded check-only / alerts-held mode
+	// so active checks keep running while alerts stay held and destructive InitialSync is withheld.
+	degradedHydration := false
 	hydrated, err := d.fetchRetentionFromBrokers(ctx, req, fullHydrate, hostsToHydrate)
 	if err != nil {
-		return err
+		degradedHydration = true
+		d.logger.Warn("broker retention hydration unreachable; activating in degraded check-only mode with alerts held",
+			"hosts", len(hostsToHydrate), "err", err)
 	}
 
 	taken, err := d.takeOverAlerts(ctx, req, allSliceHosts, hostsToHydrate)
 	if err != nil {
-		return err
+		return err // ErrStaleEpoch still fails closed strictly!
 	}
 	if len(taken.regained) > 0 {
 		d.logger.Info("another scheduler handled some hosts in the meantime, reloading their state", "hosts", len(taken.regained))
@@ -80,15 +315,23 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		for _, h := range taken.regained {
 			newlyAcquiredHosts[h] = true
 		}
-		if hydrated, err = d.fetchRetentionFromBrokers(ctx, req, fullHydrate, hostsToHydrate); err != nil {
-			return err
+		regainedSnap, regErr := d.fetchRetentionFromBrokers(ctx, req, fullHydrate, hostsToHydrate)
+		if regErr != nil {
+			degradedHydration = true
+			d.logger.Warn("broker retention reload for regained hosts unreachable; remaining in degraded check-only mode with alerts held",
+				"hosts", len(hostsToHydrate), "err", regErr)
+		} else {
+			hydrated = regainedSnap
 		}
 	}
-	compiledTrigs := d.compileSliceTriggers(req.Slice)
+
+	// Pre-compile all commands, triggers, timeperiods, BP rules, and dependency graph OUTSIDE d.mu.
+	compiled := d.precompileSlice(req.Slice)
 	brokerURLs := collectBrokerURLs(req.Peers)
 	d.setBrokerURLs(brokerURLs)
 	d.prefetchRetentionDicts(ctx, brokerURLs, hydrated)
 	retHostPre, retSvcPre, takenHostPre, takenSvcPre := d.precomputeRetentionOutputs(hydrated, &taken)
+	retainedHosts, retainedSvcs := indexRetainedStatuses(hydrated)
 
 	var commit brokCommit
 	d.mu.Lock()
@@ -111,13 +354,16 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	}
 	d.active = true
 	d.activeAtomic.Store(true)
+	d.needsHydration = degradedHydration
+	d.needsHydrationAtomic.Store(degradedHydration)
 	d.touchArbiterContact()
 
-	if req.Slice == nil {
+	if req.Slice == nil || compiled == nil {
 		if req.ConfigHash != "" {
 			d.configHash = req.ConfigHash
 			d.configHashVal.Store(req.ConfigHash)
 		}
+		d.syncQueueStatsLocked()
 		d.mu.Unlock()
 		if len(brokerURLs) > 0 {
 			d.triggerDictSync()
@@ -130,60 +376,58 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	if !wasActive || d.activatedAt.IsZero() {
 		d.activatedAt = now
 	}
+	d.lastBIModMinute = now.Unix() / 60
 
 	d.owned = taken.ownership
 	d.disowned = false
 	d.forgetHostsLocked(taken.regained)
-	retainedHosts, retainedSvcs := indexRetainedStatuses(hydrated)
 
 	d.configHash = req.ConfigHash
 	d.configHashVal.Store(req.ConfigHash)
-	d.applySliceMetadataLocked(slice, compiledTrigs)
+	d.swapCompiledCatalogLocked(compiled)
 
-	newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs := d.applySliceHostsAndServicesLocked(slice, fullHydrate, retainedHosts, retainedSvcs, &taken, retHostPre, retSvcPre, takenHostPre, takenSvcPre, now)
+	newHosts, newSvcs := d.applySliceHostsAndServicesLocked(slice, compiled, fullHydrate, wasDegraded, retainedHosts, retainedSvcs, &taken, retHostPre, retSvcPre, takenHostPre, takenSvcPre, now)
 
 	// Always prune dropped hosts' downtimes/acks/comments and compacted outputs on reload.
-	d.pruneCompactedOutputsLocked(newHostCfg, newSvcCfg)
+	d.pruneCompactedOutputsLocked(compiled.hostCfg, compiled.svcCfg)
 	if !fullHydrate {
-		d.pruneDroppedObjectsLocked(newHostCfg)
+		d.pruneDroppedObjectsLocked(compiled.hostCfg)
 	}
 	if hydrated != nil {
-		d.applyHydratedRetentionLocked(hydrated, fullHydrate, newlyAcquiredHosts, newHostCfg, newHosts, newSvcs, now)
+		d.applyHydratedRetentionLocked(hydrated, fullHydrate, newlyAcquiredHosts, compiled.hostCfg, newHosts, newSvcs, now)
 	}
 
-	d.hostCfg = newHostCfg
 	d.hosts = newHosts
-	d.svcCfg = newSvcCfg
 	d.svcs = newSvcs
-	d.bpASTs = newBPs
-	d.syncOutputMetaLocked(newHostCfg, newSvcCfg)
+	d.syncOutputMetaLocked(compiled.hostCfg, compiled.svcCfg)
 
-	d.rebuildFreshnessIndexLocked(newHostCfg, newSvcCfg)
+	d.rebuildFreshnessIndexLocked(compiled.hostCfg, compiled.svcCfg)
 	d.rebuildActiveDowntimeIndexLocked()
-	d.rebuildGraphLocked()
+	d.syncDirtyGraphSetsLocked()
 	if hydrated != nil {
 		graph.AnalyzeAt(d.depGraph, d.hosts, d.svcs, d.periods, now)
+		d.syncDirtyGraphSetsLocked()
 	}
 
-	d.reconcileCheckScheduleLocked(slice, fullHydrate, now)
+	d.reconcileCheckScheduleLocked(slice, fullHydrate && !wasDegraded, now)
 
-	d.alerts.retainHosts(func(host string) bool { _, ok := newHostCfg[host]; return ok })
+	d.alerts.retainHosts(func(host string) bool { _, ok := compiled.hostCfg[host]; return ok })
 	d.queueRecordedAlertsLocked(taken.pending, nil)
 
 	d.statHostCount.Store(int64(len(d.hosts)))
 	d.statServiceCount.Store(int64(len(d.svcs)))
 	d.syncQueueStatsLocked()
+	d.notifyCheckWaitersLocked()
+	d.notifyActionWaitersLocked()
 
-	pending := []pendingBrok{{
-		typ:      domain.BrokInitialSync,
-		ts:       now,
-		initSync: d.buildInitialSyncSnapshotLocked(),
-	}}
+	var pending []pendingBrok
 	for i := range d.recovered {
 		d.reportUnconfirmedLocked(&d.recovered[i], store.OutboxOwnerLostReason, now, &pending)
 	}
 	d.recovered = nil
-	commit = d.beginBrokCommitLocked(pending)
+	// Keep BrokInitialSync OUT of lastBrokDone and brokRing: when not degraded, advance the
+	// lightweight syncResetSeq watermark so Brokers build a fresh point-in-time snapshot directly.
+	commit = d.beginBrokCommitWithResetLocked(pending, !degradedHydration)
 	d.mu.Unlock()
 
 	d.finishBrokCommit(commit)
@@ -191,6 +435,53 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		d.triggerDictSync()
 	}
 	return nil
+}
+
+func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
+	d.intervalLength = c.intervalLength
+	d.userMacros = c.userMacros
+	d.commands = c.commands
+	d.compiledCmds = c.compiledCmds
+	d.contacts = c.contacts
+	d.contactGrps = c.contactGrps
+	d.contactGrpPtrs = c.contactGrpPtrs
+	d.notificationWays = c.notificationWays
+	d.triggers = c.triggers
+	d.compiledTriggers = c.compiledTriggers
+	d.periods = c.periods
+	d.hostDeps = c.hostDeps
+	d.svcDeps = c.svcDeps
+	d.hostDepsByDep = c.hostDepsByDep
+	d.svcDepsByDep = c.svcDepsByDep
+	d.hostEscs = c.hostEscs
+	d.svcEscs = c.svcEscs
+	d.checkMods = c.checkMods
+	d.resultMods = c.resultMods
+	d.biMods = c.biMods
+	d.macroMods = c.macroMods
+	d.hostCfg = c.hostCfg
+	d.svcCfg = c.svcCfg
+	d.sortedHosts = c.sortedHosts
+	d.hostServices = c.hostServices
+	d.biModHosts = c.biModHosts
+	d.biModSvcs = c.biModSvcs
+	d.bpASTs = c.bpASTs
+	d.bpCompiled = c.bpCompiled
+	d.bpByDep = c.bpByDep
+	d.bpOrder = c.bpOrder
+	d.bpCyclic = c.bpCyclic
+	d.depGraph = c.depGraph
+}
+
+func (d *Daemon) syncDirtyGraphSetsLocked() {
+	d.dirtyGraphHosts = make(map[string]struct{})
+	d.dirtyGraphSvcs = make(map[domain.ServiceKey]struct{})
+	for name, h := range d.hosts {
+		d.updateDirtyGraphHostLocked(name, h)
+	}
+	for k, s := range d.svcs {
+		d.updateDirtyGraphSvcLocked(k, s)
+	}
 }
 
 func (d *Daemon) applyDemotionLocked(req rpc.PushConfigRequest, curLeader, curSched int64) {
@@ -213,7 +504,7 @@ func (d *Daemon) applyDemotionLocked(req rpc.PushConfigRequest, curLeader, curSc
 }
 
 func (d *Daemon) planHydrationHostsLocked(req rpc.PushConfigRequest) (fullHydrate bool, allSliceHosts, hostsToHydrate []string, newlyAcquiredHosts map[string]bool) {
-	fullHydrate = !d.active || len(d.hosts) == 0
+	fullHydrate = !d.active || len(d.hosts) == 0 || d.needsHydration
 	newlyAcquiredHosts = make(map[string]bool)
 	if req.Slice == nil {
 		return fullHydrate, nil, nil, newlyAcquiredHosts
@@ -239,22 +530,6 @@ func (d *Daemon) planHydrationHostsLocked(req rpc.PushConfigRequest) (fullHydrat
 	return fullHydrate, allSliceHosts, hostsToHydrate, newlyAcquiredHosts
 }
 
-func (d *Daemon) compileSliceTriggers(slice *domain.RealmConfigSlice) map[string]*trigger.CompiledTrigger {
-	if slice == nil {
-		return nil
-	}
-	compiledTrigs := make(map[string]*trigger.CompiledTrigger, len(slice.Triggers))
-	for _, tr := range slice.Triggers {
-		ct, err := trigger.Compile(tr)
-		if err != nil {
-			d.logger.Warn("ignoring invalid trigger", "trigger", tr.Name, "err", err)
-			continue
-		}
-		compiledTrigs[tr.Name] = ct
-	}
-	return compiledTrigs
-}
-
 func indexRetainedStatuses(hydrated *domain.RetentionSnapshot) (map[string]*domain.HostStatus, map[domain.ServiceKey]*domain.ServiceStatus) {
 	if hydrated == nil {
 		return nil, nil
@@ -272,86 +547,21 @@ func indexRetainedStatuses(hydrated *domain.RetentionSnapshot) (map[string]*doma
 	return retainedHosts, retainedSvcs
 }
 
-func (d *Daemon) applySliceMetadataLocked(slice *domain.RealmConfigSlice, compiledTrigs map[string]*trigger.CompiledTrigger) {
-	d.userMacros = domain.CloneStringMap(slice.UserMacros)
-	d.commands = make(map[string]domain.Command, len(slice.Commands))
-	d.compiledCmds = make(map[string]*macro.CompiledCommand, len(slice.Commands))
-	for _, c := range slice.Commands {
-		d.commands[c.Name] = c
-		if cc, err := macro.CompileCommand(c.CommandLine); err == nil {
-			d.compiledCmds[c.Name] = cc
-		}
+func shouldApplyRetainedOverExisting(existingLastCheck *time.Time, existingPending bool, retainedUpdatedAt time.Time, wasDegraded bool) bool {
+	if !wasDegraded {
+		return true
 	}
-	d.contacts = make(map[string]domain.Contact, len(slice.Contacts))
-	for _, c := range slice.Contacts {
-		d.contacts[c.Name] = c.Clone()
+	if existingPending || existingLastCheck == nil || existingLastCheck.IsZero() {
+		return true
 	}
-	d.contactGrps = make(map[string]domain.ContactGroup, len(slice.ContactGroups))
-	d.contactGrpPtrs = make(map[string]*domain.ContactGroup, len(slice.ContactGroups))
-	for _, cg := range slice.ContactGroups {
-		cloned := cg.Clone()
-		d.contactGrps[cloned.Name] = cloned
-		cgCopy := cloned
-		d.contactGrpPtrs[cloned.Name] = &cgCopy
-	}
-	d.notificationWays = make(map[string]domain.NotificationWay, len(slice.NotificationWays))
-	for _, nw := range slice.NotificationWays {
-		d.notificationWays[nw.Name] = nw.Clone()
-	}
-	d.triggers = make(map[string]domain.Trigger, len(slice.Triggers))
-	for _, tr := range slice.Triggers {
-		d.triggers[tr.Name] = tr
-	}
-	d.compiledTriggers = compiledTrigs
-	d.periods = timeperiod.NewEvaluator(slice.TimePeriods)
-
-	d.hostDeps = make([]domain.HostDependency, len(slice.HostDependencies))
-	d.hostDepsByDep = make(map[string][]domain.HostDependency, len(slice.HostDependencies))
-	for i, dep := range slice.HostDependencies {
-		cp := dep.Clone()
-		d.hostDeps[i] = cp
-		d.hostDepsByDep[cp.DependentHostName] = append(d.hostDepsByDep[cp.DependentHostName], cp)
-	}
-	d.svcDeps = make([]domain.ServiceDependency, len(slice.ServiceDependencies))
-	d.svcDepsByDep = make(map[domain.ServiceKey][]domain.ServiceDependency, len(slice.ServiceDependencies))
-	for i, dep := range slice.ServiceDependencies {
-		cp := dep.Clone()
-		d.svcDeps[i] = cp
-		k := domain.ServiceKey{HostName: cp.DependentHostName, Description: cp.DependentServiceDescription}
-		d.svcDepsByDep[k] = append(d.svcDepsByDep[k], cp)
-	}
-
-	d.hostEscs = make(map[string][]domain.HostEscalation)
-	for _, he := range slice.HostEscalations {
-		d.hostEscs[he.HostName] = append(d.hostEscs[he.HostName], he.Clone())
-	}
-	d.svcEscs = make(map[domain.ServiceKey][]domain.ServiceEscalation)
-	for _, se := range slice.ServiceEscalations {
-		k := domain.ServiceKey{HostName: se.HostName, Description: se.ServiceDescription}
-		d.svcEscs[k] = append(d.svcEscs[k], se.Clone())
-	}
-
-	d.checkMods = make(map[string]domain.CheckModulation, len(slice.CheckModulations))
-	for _, m := range slice.CheckModulations {
-		d.checkMods[m.Name] = m
-	}
-	d.resultMods = make(map[string]domain.ResultModulation, len(slice.ResultModulations))
-	for _, m := range slice.ResultModulations {
-		d.resultMods[m.Name] = m.Clone()
-	}
-	d.biMods = make(map[string]domain.BusinessImpactModulation, len(slice.BIModulations))
-	for _, m := range slice.BIModulations {
-		d.biMods[m.Name] = m
-	}
-	d.macroMods = make(map[string]domain.MacroModulation, len(slice.MacroModulations))
-	for _, m := range slice.MacroModulations {
-		d.macroMods[m.Name] = m.Clone()
-	}
+	return retainedUpdatedAt.After(*existingLastCheck)
 }
 
 func (d *Daemon) applySliceHostsAndServicesLocked(
 	slice *domain.RealmConfigSlice,
+	compiled *precompiledSlice,
 	fullHydrate bool,
+	wasDegraded bool,
 	retainedHosts map[string]*domain.HostStatus,
 	retainedSvcs map[domain.ServiceKey]*domain.ServiceStatus,
 	recorded *takeover,
@@ -361,17 +571,12 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 	takenSvcPre map[domain.ServiceKey]precomputedResult,
 	now time.Time,
 ) (
-	map[string]domain.Host,
 	map[string]*domain.HostStatus,
-	map[domain.ServiceKey]domain.Service,
 	map[domain.ServiceKey]*domain.ServiceStatus,
-	map[domain.ServiceKey]bprule.Node,
 ) {
-	newHostCfg := make(map[string]domain.Host, len(slice.Hosts))
-	newHosts := make(map[string]*domain.HostStatus, len(slice.Hosts))
+	newHosts := make(map[string]*domain.HostStatus, len(compiled.hostCfg))
 	for _, rawH := range slice.Hosts {
-		h := rawH.Clone()
-		newHostCfg[h.Name] = h
+		h := compiled.hostCfg[rawH.Name]
 		if existing, ok := d.hosts[h.Name]; ok {
 			existing.Alias = h.Alias
 			existing.Address = h.Address
@@ -395,13 +600,22 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.UpdatedAt = now
 			if fullHydrate {
 				if rh, okR := retainedHosts[h.Name]; okR {
-					applyRetainedHostFields(existing, rh)
-					if pre, okP := retHostPre[h.Name]; okP {
-						d.storeHostOutputsLocked(h.Name, existing, &pre, false)
-					} else {
-						d.clearHostOutputsLocked(h.Name)
+					if shouldApplyRetainedOverExisting(existing.LastCheck, existing.State == domain.HostPending, rh.UpdatedAt, wasDegraded) {
+						applyRetainedHostFields(existing, rh)
+						if pre, okP := retHostPre[h.Name]; okP {
+							d.storeHostOutputsLocked(h.Name, existing, &pre, false)
+						} else {
+							d.clearHostOutputsLocked(h.Name)
+						}
+						restored = rh.UpdatedAt
+					} else if existing.State.IsProblem() && rh.State.IsProblem() && existing.NotificationNumber == 0 && rh.NotificationNumber > 0 {
+						// Live check during outage was fresher, but preserve prior notification count so we don't re-alert.
+						existing.NotificationNumber = rh.NotificationNumber
+						existing.LastNotification = domain.CloneTimePtr(rh.LastNotification)
+						if rh.ProblemStartedAt != nil {
+							existing.ProblemStartedAt = domain.CloneTimePtr(rh.ProblemStartedAt)
+						}
 					}
-					restored = rh.UpdatedAt
 				}
 			}
 			if snap := recorded.hosts[h.Name]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
@@ -466,18 +680,10 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 		}
 	}
 
-	newSvcCfg := make(map[domain.ServiceKey]domain.Service, len(slice.Services))
-	newSvcs := make(map[domain.ServiceKey]*domain.ServiceStatus, len(slice.Services))
-	newBPs := make(map[domain.ServiceKey]bprule.Node)
+	newSvcs := make(map[domain.ServiceKey]*domain.ServiceStatus, len(compiled.svcCfg))
 	for _, rawS := range slice.Services {
-		s := rawS.Clone()
-		k := s.Key()
-		newSvcCfg[k] = s
-		if s.BPRule != "" {
-			if ast, err := bprule.Parse(s.BPRule); err == nil {
-				newBPs[k] = ast
-			}
-		}
+		k := rawS.Key()
+		s := compiled.svcCfg[k]
 		if existing, ok := d.svcs[k]; ok {
 			existing.DisplayName = s.DisplayName
 			existing.Realm = s.Realm
@@ -500,13 +706,21 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.UpdatedAt = now
 			if fullHydrate {
 				if rs, okR := retainedSvcs[k]; okR {
-					applyRetainedServiceFields(existing, rs)
-					if pre, okP := retSvcPre[k]; okP {
-						d.storeSvcOutputsLocked(k, existing, &pre, false)
-					} else {
-						d.clearSvcOutputsLocked(k)
+					if shouldApplyRetainedOverExisting(existing.LastCheck, existing.State == domain.ServicePending, rs.UpdatedAt, wasDegraded) {
+						applyRetainedServiceFields(existing, rs)
+						if pre, okP := retSvcPre[k]; okP {
+							d.storeSvcOutputsLocked(k, existing, &pre, false)
+						} else {
+							d.clearSvcOutputsLocked(k)
+						}
+						restored = rs.UpdatedAt
+					} else if existing.State.IsProblem() && rs.State.IsProblem() && existing.NotificationNumber == 0 && rs.NotificationNumber > 0 {
+						existing.NotificationNumber = rs.NotificationNumber
+						existing.LastNotification = domain.CloneTimePtr(rs.LastNotification)
+						if rs.ProblemStartedAt != nil {
+							existing.ProblemStartedAt = domain.CloneTimePtr(rs.ProblemStartedAt)
+						}
 					}
-					restored = rs.UpdatedAt
 				}
 			}
 			if snap := recorded.services[k]; snap != nil && newerSnapshot(snap.UpdatedAt, restored) {
@@ -570,7 +784,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			newSvcs[k] = st
 		}
 	}
-	return newHostCfg, newHosts, newSvcCfg, newSvcs, newBPs
+	return newHosts, newSvcs
 }
 
 // forgetHostsLocked drops what is known about hosts, as if they had never been assigned.
@@ -630,6 +844,7 @@ func (d *Daemon) applyHydratedRetentionLocked(
 		d.acksByObj = make(map[checkKey]map[string]struct{}, len(hydrated.Acknowledgements))
 		d.comments = make(map[string]domain.Comment, len(hydrated.Comments))
 		d.contactDowntimes = make(map[string]domain.ContactDowntime, len(hydrated.ContactDowntimes))
+		d.contactDowntimesByContact = make(map[string]map[string]struct{}, len(hydrated.ContactDowntimes))
 	}
 
 	hostDTDepth := make(map[string]int)
@@ -702,7 +917,7 @@ func (d *Daemon) applyHydratedRetentionLocked(
 			continue
 		}
 		cd.Active = !now.Before(cd.StartTime) && now.Before(cd.EndTime)
-		d.contactDowntimes[cd.ID] = cd
+		d.putContactDowntimeLocked(cd)
 	}
 }
 
@@ -895,62 +1110,6 @@ func (d *Daemon) rebuildActiveDowntimeIndexLocked() {
 		}
 	}
 	d.hasActiveDowntime = len(d.activeHostDowntimes) > 0 || len(d.activeSvcDowntimes) > 0 || len(d.downtimes) > 0
-}
-
-func (d *Daemon) rebuildGraphLocked() {
-	hosts := make([]domain.Host, 0, len(d.hostCfg))
-	sortedHosts := make([]string, 0, len(d.hostCfg))
-	for name, h := range d.hostCfg {
-		hosts = append(hosts, h)
-		sortedHosts = append(sortedHosts, name)
-	}
-	sort.Strings(sortedHosts)
-	d.sortedHosts = sortedHosts
-
-	svcs := make([]domain.Service, 0, len(d.svcCfg))
-	hostServices := make(map[string][]string, len(d.hostCfg))
-	for _, s := range d.svcCfg {
-		svcs = append(svcs, s)
-		hostServices[s.HostName] = append(hostServices[s.HostName], s.Description)
-	}
-	for h := range hostServices {
-		sort.Strings(hostServices[h])
-	}
-	d.hostServices = hostServices
-
-	lookup := d.stateLookupLocked()
-	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(d.bpASTs))
-	bpCompiled := make(map[domain.ServiceKey]*bprule.CompiledRule, len(d.bpASTs))
-	bpByDep := make(map[bprule.NodeID][]domain.ServiceKey, len(d.bpASTs)*2)
-
-	for k, ast := range d.bpASTs {
-		compiled := bprule.Compile(ast, lookup)
-		bpCompiled[k] = compiled
-		bpDeps[k] = compiled.Dependencies
-		for _, dep := range compiled.Dependencies {
-			bpByDep[dep] = append(bpByDep[dep], k)
-		}
-	}
-	order, err := bprule.TopologicalOrderCompiled(bpCompiled)
-	if err != nil {
-		d.bpOrder = nil
-		d.bpCyclic = true
-		d.logger.Warn("bp_rule dependency cycle detected; falling back to bounded iterative evaluation", "err", err)
-	} else {
-		d.bpOrder = order
-		d.bpCyclic = false
-	}
-	d.bpCompiled = bpCompiled
-	d.bpByDep = bpByDep
-	d.depGraph = graph.New(hosts, svcs, d.hostDeps, d.svcDeps, bpDeps)
-	d.dirtyGraphHosts = make(map[string]struct{})
-	d.dirtyGraphSvcs = make(map[domain.ServiceKey]struct{})
-	for name, h := range d.hosts {
-		d.updateDirtyGraphHostLocked(name, h)
-	}
-	for k, s := range d.svcs {
-		d.updateDirtyGraphSvcLocked(k, s)
-	}
 }
 
 type schedLookup struct {

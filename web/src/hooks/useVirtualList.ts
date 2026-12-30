@@ -47,6 +47,10 @@ export function useVirtualList<TScroll extends HTMLElement = HTMLDivElement>({
     count,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => estimateSize,
+    measureElement: (element) => {
+      const height = element.getBoundingClientRect().height;
+      return height > 0 ? height : estimateSize;
+    },
     overscan,
     initialRect: DEFAULT_FALLBACK_RECT,
     observeElementRect: observeElementRectWithFallback,

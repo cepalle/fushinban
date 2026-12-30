@@ -3,6 +3,7 @@
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
+{{- $needWaitMigrate := and .Values.postgresql.enabled (include "shinken-go.migrateJobEnabled" .) -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -29,7 +30,10 @@ metadata:
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler") | nindent 4 }}
 spec:
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   replicas: {{ .Values.scheduler.primary.replicas }}
   selector:
     matchLabels:
@@ -53,7 +57,13 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/role" "matchValue" "scheduler") | nindent 6 }}
+      {{- if .Values.scheduler.spare.enabled }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "scheduler-spare") | nindent 6 }}
+      {{- end }}
+      {{- if $needWaitMigrate }}
+      initContainers:
+        {{- include "shinken-go.waitAndMigrateInitContainer" . | nindent 8 }}
+      {{- end }}
       containers:
         - name: scheduler
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -84,21 +94,7 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          startupProbe:
-            tcpSocket:
-              port: rpc
-            periodSeconds: 2
-            failureThreshold: 30
-          livenessProbe:
-            tcpSocket:
-              port: rpc
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          readinessProbe:
-            tcpSocket:
-              port: rpc
-            initialDelaySeconds: 3
-            periodSeconds: 5
+          {{- include "shinken-go.rpcProbes" . | nindent 10 }}
           resources:
             {{- toYaml .Values.scheduler.primary.resources | nindent 12 }}
       volumes:
@@ -133,7 +129,10 @@ metadata:
     {{- include "shinken-go.selectorLabels" (dict "root" . "component" "scheduler-spare") | nindent 4 }}
 spec:
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   replicas: {{ .Values.scheduler.spare.replicas }}
   selector:
     matchLabels:
@@ -157,7 +156,11 @@ spec:
       {{- end }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/role" "matchValue" "scheduler") | nindent 6 }}
+      {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "scheduler") | nindent 6 }}
+      {{- if $needWaitMigrate }}
+      initContainers:
+        {{- include "shinken-go.waitAndMigrateInitContainer" . | nindent 8 }}
+      {{- end }}
       containers:
         - name: scheduler-spare
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -188,21 +191,7 @@ spec:
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          startupProbe:
-            tcpSocket:
-              port: rpc
-            periodSeconds: 2
-            failureThreshold: 30
-          livenessProbe:
-            tcpSocket:
-              port: rpc
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          readinessProbe:
-            tcpSocket:
-              port: rpc
-            initialDelaySeconds: 3
-            periodSeconds: 5
+          {{- include "shinken-go.rpcProbes" . | nindent 10 }}
           resources:
             {{- toYaml .Values.scheduler.spare.resources | nindent 12 }}
       volumes:

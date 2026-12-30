@@ -4,7 +4,9 @@ package plugins
 
 import (
 	"bytes"
+	"container/list"
 	"context"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -21,15 +24,180 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 )
 
 const (
-	maxOAuthCacheEntries = 128
-	oauthExpirySkew      = 60 * time.Second
-	ovhClockCacheTTL     = 10 * time.Minute
+	maxOAuthCacheEntries     = 128
+	maxGCPCredCacheEntries   = 64
+	maxOVHClockCacheEntries  = 64
+	oauthExpirySkew          = 60 * time.Second
+	ovhClockCacheTTL         = 10 * time.Minute
+	cloudTokenRefreshTimeout = 15 * time.Second
 )
+
+// cloudPluginCache holds per-PluginEnv OAuth token caches, parsed GCP SA credentials,
+// OVH clock offsets, and singleflight groups (zero package-global mutable state).
+type cloudPluginCache struct {
+	gcpTokens   *oauthTokenCache
+	azureTokens *oauthTokenCache
+	gcpCreds    *gcpCredCache
+	ovhClocks   *ovhClockCache
+	tokenSF     singleflight.Group
+	ovhClockSF  singleflight.Group
+}
+
+func newCloudPluginCache() *cloudPluginCache {
+	return &cloudPluginCache{
+		gcpTokens:   newOAuthTokenCache(),
+		azureTokens: newOAuthTokenCache(),
+		gcpCreds:    newGCPCredCache(maxGCPCredCacheEntries),
+		ovhClocks:   newOVHClockCache(maxOVHClockCacheEntries),
+	}
+}
+
+type gcpCredCacheKey struct {
+	path        string
+	modTimeNano int64
+	size        int64
+}
+
+type parsedGCPServiceAccount struct {
+	sa      gcpServiceAccount
+	privKey *rsa.PrivateKey
+}
+
+type gcpCredCacheEntry struct {
+	key   gcpCredCacheKey
+	value parsedGCPServiceAccount
+}
+
+type gcpCredCache struct {
+	mu      sync.Mutex
+	maxSize int
+	order   *list.List
+	entries map[gcpCredCacheKey]*list.Element
+}
+
+func newGCPCredCache(maxSize int) *gcpCredCache {
+	if maxSize <= 0 {
+		maxSize = maxGCPCredCacheEntries
+	}
+	return &gcpCredCache{
+		maxSize: maxSize,
+		order:   list.New(),
+		entries: make(map[gcpCredCacheKey]*list.Element),
+	}
+}
+
+func (c *gcpCredCache) get(key gcpCredCacheKey) (parsedGCPServiceAccount, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.entries[key]
+	if !ok {
+		return parsedGCPServiceAccount{}, false
+	}
+	c.order.MoveToFront(elem)
+	return elem.Value.(gcpCredCacheEntry).value, true
+}
+
+func (c *gcpCredCache) put(key gcpCredCacheKey, val parsedGCPServiceAccount) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[key]; ok {
+		elem.Value = gcpCredCacheEntry{key: key, value: val}
+		c.order.MoveToFront(elem)
+		return
+	}
+	for len(c.entries) >= c.maxSize && c.order.Len() > 0 {
+		back := c.order.Back()
+		c.order.Remove(back)
+		delete(c.entries, back.Value.(gcpCredCacheEntry).key)
+	}
+	elem := c.order.PushFront(gcpCredCacheEntry{key: key, value: val})
+	c.entries[key] = elem
+}
+
+type ovhClockCacheEntry struct {
+	baseURL   string
+	delta     int64
+	expiresAt time.Time
+}
+
+type ovhClockCache struct {
+	mu      sync.Mutex
+	maxSize int
+	order   *list.List
+	entries map[string]*list.Element
+}
+
+func newOVHClockCache(maxSize int) *ovhClockCache {
+	if maxSize <= 0 {
+		maxSize = maxOVHClockCacheEntries
+	}
+	return &ovhClockCache{
+		maxSize: maxSize,
+		order:   list.New(),
+		entries: make(map[string]*list.Element),
+	}
+}
+
+func (c *ovhClockCache) get(baseURL string, now time.Time) (int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.entries[baseURL]
+	if !ok {
+		return 0, false
+	}
+	ent := elem.Value.(ovhClockCacheEntry)
+	if !now.Before(ent.expiresAt) {
+		c.order.Remove(elem)
+		delete(c.entries, baseURL)
+		return 0, false
+	}
+	c.order.MoveToFront(elem)
+	return ent.delta, true
+}
+
+func (c *ovhClockCache) set(baseURL string, delta int64, expiresAt time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if elem, ok := c.entries[baseURL]; ok {
+		elem.Value = ovhClockCacheEntry{baseURL: baseURL, delta: delta, expiresAt: expiresAt}
+		c.order.MoveToFront(elem)
+		return
+	}
+	for len(c.entries) >= c.maxSize && c.order.Len() > 0 {
+		back := c.order.Back()
+		c.order.Remove(back)
+		delete(c.entries, back.Value.(ovhClockCacheEntry).baseURL)
+	}
+	elem := c.order.PushFront(ovhClockCacheEntry{baseURL: baseURL, delta: delta, expiresAt: expiresAt})
+	c.entries[baseURL] = elem
+}
+
+func singleflightString(ctx context.Context, sf *singleflight.Group, key string, fn func(context.Context) (string, error)) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", &cloudTransportError{err: err}
+	}
+	ch := sf.DoChan(key, func() (any, error) {
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cloudTokenRefreshTimeout)
+		defer cancel()
+		return fn(sfCtx)
+	})
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Val.(string), nil
+	case <-ctx.Done():
+		return "", &cloudTransportError{err: ctx.Err()}
+	}
+}
 
 type multiStringFlag []string
 
@@ -43,25 +211,130 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 func envFallback(val string, keys ...string) string {
+	resolved, _ := envFallbackWithSource(val, keys...)
+	return resolved
+}
+
+func envFallbackWithSource(val string, keys ...string) (resolved string, fromEnv bool) {
 	if s := strings.TrimSpace(val); s != "" {
-		return s
+		return s, false
 	}
 	for _, k := range keys {
 		if s := strings.TrimSpace(os.Getenv(k)); s != "" {
-			return s
+			return s, true
 		}
 	}
-	return ""
+	return "", false
+}
+
+// cloudLoopbackSchemeTransport routes HTTPS cloud traffic through httpsTr and
+// permits plain HTTP strictly for loopback targets via a loopback-only dialer.
+type cloudLoopbackSchemeTransport struct {
+	httpsPolicy    netguard.Policy
+	httpsTr        *http.Transport
+	loopbackHTTPTr *http.Transport
+}
+
+func (t *cloudLoopbackSchemeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("%w: empty request URL", netguard.ErrBlockedAddress)
+	}
+	scheme := strings.ToLower(req.URL.Scheme)
+	switch scheme {
+	case "https":
+		if _, err := t.httpsPolicy.ValidateURL(req.URL.String()); err != nil {
+			return nil, err
+		}
+		return t.httpsTr.RoundTrip(req)
+	case "http":
+		if !isLoopbackHost(req.URL.Hostname()) {
+			return nil, fmt.Errorf("%w: scheme %q forbidden (https required for non-loopback cloud endpoints)", netguard.ErrBlockedAddress, scheme)
+		}
+		return t.loopbackHTTPTr.RoundTrip(req)
+	default:
+		return nil, fmt.Errorf("%w: scheme %q forbidden (https required)", netguard.ErrBlockedAddress, scheme)
+	}
+}
+
+func (t *cloudLoopbackSchemeTransport) CloseIdleConnections() {
+	t.httpsTr.CloseIdleConnections()
+	t.loopbackHTTPTr.CloseIdleConnections()
+}
+
+func newLoopbackOnlyDialContext(sd *netguard.SafeDialer) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
+			if ip.Zone() != "" || !ip.WithZone("").Unmap().IsLoopback() {
+				return nil, fmt.Errorf("%w: plain HTTP cloud endpoint restricted to loopback (got %s)", netguard.ErrBlockedAddress, host)
+			}
+			return sd.DialContext(ctx, network, address)
+		}
+		resolver := sd.Resolver
+		if resolver == nil {
+			resolver = net.DefaultResolver
+		}
+		ips, err := resolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("netguard: no IPs resolved for %q", host)
+		}
+		for _, ip := range ips {
+			if ip.Zone() != "" || !ip.WithZone("").Unmap().IsLoopback() {
+				return nil, fmt.Errorf("%w: plain HTTP cloud host %q resolved to non-loopback IP %s", netguard.ErrBlockedAddress, host, ip)
+			}
+		}
+		var lastErr error
+		for _, ip := range ips {
+			conn, dErr := sd.DialContext(ctx, network, net.JoinHostPort(ip.WithZone("").Unmap().String(), port))
+			if dErr == nil {
+				return conn, nil
+			}
+			lastErr = dErr
+		}
+		return nil, lastErr
+	}
+}
+
+func validateCloudURL(policy netguard.Policy, rawURL string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("invalid URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	cloudPolicy := policy
+	cloudPolicy.DisableRedirects = true
+	if scheme == "http" && policy.AllowLoopback && isLoopbackHost(u.Hostname()) {
+		cloudPolicy.RequireHTTPS = false
+		return cloudPolicy.ValidateURL(rawURL)
+	}
+	cloudPolicy.RequireHTTPS = true
+	return cloudPolicy.ValidateURL(rawURL)
 }
 
 func cloudHTTPClient(env PluginEnv, insecure bool) *http.Client {
+	client := env.CloudHTTPClient
+	if insecure {
+		client = env.InsecureCloudHTTPClient
+	}
+	if client == nil {
+		client = buildCloudHTTPClient(env.Policy, env.dialerOrDefault(), env.TLSSessionCache, insecure)
+	}
+	return client
+}
+
+func pluginHTTPClient(env PluginEnv, insecure bool) *http.Client {
 	client := env.HTTPClient
 	if insecure {
 		client = env.InsecureHTTPClient
 	}
 	if client == nil {
-		client = netguard.NewHTTPClient(env.Policy, 0, insecure)
-		client.Timeout = 0
+		client = buildPluginHTTPClient(env.Policy, env.dialerOrDefault(), env.TLSSessionCache, insecure)
 	}
 	return client
 }
@@ -115,11 +388,44 @@ func doCloudRequest(
 	headers map[string]string,
 	body []byte,
 ) (statusCode int, respHeaders http.Header, respBody []byte, elapsedMs float64, err error) {
+	return doHTTPRequest(ctx, env, insecure, true, method, rawURL, headers, body)
+}
+
+func doPluginHTTPRequest(
+	ctx context.Context,
+	env PluginEnv,
+	insecure bool,
+	method string,
+	rawURL string,
+	headers map[string]string,
+	body []byte,
+) (statusCode int, respHeaders http.Header, respBody []byte, elapsedMs float64, err error) {
+	return doHTTPRequest(ctx, env, insecure, false, method, rawURL, headers, body)
+}
+
+func doHTTPRequest(
+	ctx context.Context,
+	env PluginEnv,
+	insecure bool,
+	cloudStrict bool,
+	method string,
+	rawURL string,
+	headers map[string]string,
+	body []byte,
+) (statusCode int, respHeaders http.Header, respBody []byte, elapsedMs float64, err error) {
 	safeTarget := sanitizeTargetURL(rawURL)
-	if _, err := env.Policy.ValidateURL(rawURL); err != nil {
-		return 0, nil, nil, 0, &cloudTransportError{err: fmt.Errorf("%s: %s", safeTarget, sanitizeHTTPError(err))}
+	var client *http.Client
+	if cloudStrict {
+		if _, err := validateCloudURL(env.Policy, rawURL); err != nil {
+			return 0, nil, nil, 0, &cloudTransportError{err: fmt.Errorf("%s: %s", safeTarget, sanitizeHTTPError(err))}
+		}
+		client = cloudHTTPClient(env, insecure)
+	} else {
+		if _, err := env.Policy.ValidateURL(rawURL); err != nil {
+			return 0, nil, nil, 0, &cloudTransportError{err: fmt.Errorf("%s: %s", safeTarget, sanitizeHTTPError(err))}
+		}
+		client = pluginHTTPClient(env, insecure)
 	}
-	client := cloudHTTPClient(env, insecure)
 
 	var reader io.Reader
 	if len(body) > 0 {

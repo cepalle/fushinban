@@ -7,15 +7,21 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
-const maxCheckResultsBodyBytes int64 = 16 << 20
+const (
+	maxCheckResultsBodyBytes int64 = 16 << 20
+	maxRPCLongPollWait             = 5 * time.Second
+)
 
-// Handler returns the authenticated HTTP RPC handler for this Scheduler.
+// Handler returns the authenticated HTTP RPC handler for this Scheduler, including
+// unauthenticated /healthz and /readyz probes (returning 200 OK for healthy active and
+// standby spare Schedulers alike).
 func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	arbiterOnly := []string{string(domain.RoleArbiter)}
@@ -24,6 +30,7 @@ func (d *Daemon) Handler() http.Handler {
 	brokerOnly := []string{string(domain.RoleBroker)}
 	cmdRoles := []string{string(domain.RoleBroker), string(domain.RoleReceiver), string(domain.RoleArbiter)}
 
+	rpc.RegisterHealthEndpoints(mux, nil)
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
 	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
@@ -85,6 +92,20 @@ func (discardResponseWriter) Header() http.Header         { return http.Header{}
 func (discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
 func (discardResponseWriter) WriteHeader(int)             {}
 
+func effectiveLongPollWait(r *http.Request, waitMs int) time.Duration {
+	if d := rpc.ParseWaitParam(r, maxRPCLongPollWait); d > 0 {
+		return d
+	}
+	if waitMs <= 0 {
+		return 0
+	}
+	d := time.Duration(waitMs) * time.Millisecond
+	if d > maxRPCLongPollWait {
+		return maxRPCLongPollWait
+	}
+	return d
+}
+
 func (d *Daemon) handlePing(w http.ResponseWriter, r *http.Request) {
 	// Only a verified Arbiter carrying leader_epoch >= current may refresh the watchdog contact.
 	if d.isVerifiedArbiterPing(r) {
@@ -140,6 +161,39 @@ func (d *Daemon) handleLeaseChecks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	checks := d.LeaseChecksForRealm(req.PollerName, req.Realm, req.Max)
+	if wait := effectiveLongPollWait(r, req.WaitMs); len(checks) == 0 && wait > 0 && d.activeAtomic.Load() {
+		reqRK := normalizeRealmKey(req.Realm)
+		d.mu.Lock()
+		ch := d.checkWakeCh
+		if ch == nil {
+			ch = make(chan struct{})
+			d.checkWakeCh = ch
+		}
+		nextDue, hasDue := d.nextDueTimeLocked(reqRK)
+		now := d.clk.Now()
+		d.mu.Unlock()
+
+		sleepFor := wait
+		if hasDue {
+			if delta := nextDue.Sub(now); delta <= 0 {
+				sleepFor = 0
+			} else if delta < sleepFor {
+				sleepFor = delta
+			}
+		}
+		if sleepFor > 0 {
+			timer := time.NewTimer(sleepFor)
+			select {
+			case <-ch:
+			case <-timer.C:
+			case <-r.Context().Done():
+			}
+			timer.Stop()
+		}
+		if r.Context().Err() == nil && d.activeAtomic.Load() {
+			checks = d.LeaseChecksForRealm(req.PollerName, req.Realm, req.Max)
+		}
+	}
 	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.LeaseChecksResponse{
 		Checks:         checks,
 		LeaderEpoch:    d.leaderEpoch.Load(),
@@ -176,6 +230,38 @@ func (d *Daemon) handleLeaseActions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actions := d.leaseActions(r.Context(), req)
+	if wait := effectiveLongPollWait(r, req.WaitMs); len(actions) == 0 && wait > 0 && d.activeAtomic.Load() {
+		d.mu.Lock()
+		ch := d.actionWakeCh
+		if ch == nil {
+			ch = make(chan struct{})
+			d.actionWakeCh = ch
+		}
+		nextDue, hasDue := d.alerts.nextDelayedDue(req.Realm)
+		now := d.clk.Now()
+		d.mu.Unlock()
+
+		sleepFor := wait
+		if hasDue {
+			if delta := nextDue.Sub(now); delta <= 0 {
+				sleepFor = 0
+			} else if delta < sleepFor {
+				sleepFor = delta
+			}
+		}
+		if sleepFor > 0 {
+			timer := time.NewTimer(sleepFor)
+			select {
+			case <-ch:
+			case <-timer.C:
+			case <-r.Context().Done():
+			}
+			timer.Stop()
+		}
+		if r.Context().Err() == nil && d.activeAtomic.Load() {
+			actions = d.leaseActions(r.Context(), req)
+		}
+	}
 	rpc.WriteJSON(w, http.StatusOK, rpc.LeaseActionsResponse{
 		Actions:        actions,
 		LeaderEpoch:    d.leaderEpoch.Load(),
@@ -219,14 +305,33 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = v
 	}
+	wait := rpc.ParseWaitParam(r, maxRPCLongPollWait)
+
 	var resp rpc.BrokBatchResponse
 	if after == 0 && r.URL.Query().Get("cold_start") == "1" {
 		resp = d.FetchBroksColdStart(limit)
 	} else {
+		// Subscribe to wake channel before checking so no brok commit can race with wait.
+		var wakeCh <-chan struct{}
+		if wait > 0 && after > 0 {
+			wakeCh = d.brokWaitChan()
+		}
 		resp = d.FetchBroks(after, limit)
+		if wait > 0 && after > 0 && len(resp.Broks) == 0 && !resp.Reset && !resp.Draining && (d.activeAtomic.Load() || d.draining.Load()) {
+			timer := time.NewTimer(wait)
+			select {
+			case <-wakeCh:
+			case <-timer.C:
+			case <-r.Context().Done():
+			}
+			timer.Stop()
+			if r.Context().Err() == nil && (d.activeAtomic.Load() || d.draining.Load()) {
+				resp = d.FetchBroks(after, limit)
+			}
+		}
 	}
 	if !strings.Contains(r.Header.Get(rpc.CapabilitiesHeader), rpc.CapabilityOutputSidecar) {
-		resp = d.materializeBrokBatchForLegacyBroker(resp)
+		resp = d.materializeBrokBatchForLegacyBroker(r.Context(), resp)
 	}
 	rpc.WriteJSONForRequest(w, r, http.StatusOK, resp)
 }
@@ -287,6 +392,7 @@ func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
 		Author:      req.Author,
 		ExitCode:    req.ExitCode,
 		Output:      req.Output,
+		LongOutput:  req.LongOutput,
 		PerfdataRaw: req.PerfdataRaw,
 		Timestamp:   d.clk.Now(),
 	})

@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,15 +20,98 @@ import (
 )
 
 const (
-	DefaultDrainTimeout  = 5 * time.Second
-	SubmitRPCTimeout     = 10 * time.Second
-	OneShotSubmitTimeout = 3 * time.Second
-	MaxOneShotSubmits    = 16
-	minFlushGrace        = 250 * time.Millisecond
-	maxFlushGrace        = 2 * time.Second
+	DefaultDrainTimeout         = 5 * time.Second
+	SubmitRPCTimeout            = 10 * time.Second
+	OneShotSubmitTimeout        = 3 * time.Second
+	MaxOneShotSubmits           = 16
+	minFlushGrace               = 250 * time.Millisecond
+	maxFlushGrace               = 2 * time.Second
+	defaultIdleBackoffThreshold = 3
 )
 
-var TransientSubmitBackoffs = []time.Duration{100 * time.Millisecond, 300 * time.Millisecond}
+var (
+	TransientSubmitBackoffs       = []time.Duration{100 * time.Millisecond, 300 * time.Millisecond}
+	ActionTransientSubmitBackoffs = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
+)
+
+// JitterBackoff applies +/-25% random jitter to d to avoid synchronized retry storms.
+func JitterBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	factor := 0.75 + rand.Float64()*0.5 // #nosec G404 -- non-cryptographic retry backoff jitter
+	jittered := time.Duration(float64(d) * factor)
+	if jittered <= 0 {
+		return 1
+	}
+	return jittered
+}
+
+// LongPollWait returns a bounded long-poll hint derived from pollInterval.
+// When pollInterval < 100ms (e.g. fast unit tests), it returns 0 so mock-server tests stay instant.
+func LongPollWait(pollInterval time.Duration) time.Duration {
+	if pollInterval < 100*time.Millisecond {
+		return 0
+	}
+	return min(pollInterval, 500*time.Millisecond)
+}
+
+// AdaptivePollBackoff smoothly expands an idle polling interval up to maxInterval
+// after a small number of consecutive idle ticks, resetting immediately to base
+// as soon as work is observed.
+type AdaptivePollBackoff struct {
+	base        time.Duration
+	maxInterval time.Duration
+	current     time.Duration
+	idleTicks   int
+	threshold   int
+}
+
+// NewAdaptivePollBackoff creates an AdaptivePollBackoff starting at base and capping at maxInterval.
+// When maxInterval <= 0, it defaults to min(4*base, 2*time.Second) (never less than base).
+func NewAdaptivePollBackoff(base, maxInterval time.Duration) *AdaptivePollBackoff {
+	if base <= 0 {
+		base = 200 * time.Millisecond
+	}
+	if maxInterval <= 0 {
+		maxInterval = min(4*base, 2*time.Second)
+	}
+	if maxInterval < base {
+		maxInterval = base
+	}
+	return &AdaptivePollBackoff{
+		base:        base,
+		maxInterval: maxInterval,
+		current:     base,
+		threshold:   defaultIdleBackoffThreshold,
+	}
+}
+
+// Current returns the active poll delay.
+func (b *AdaptivePollBackoff) Current() time.Duration {
+	return b.current
+}
+
+// Reset restores the poll delay immediately to base upon observing work.
+func (b *AdaptivePollBackoff) Reset() time.Duration {
+	b.idleTicks = 0
+	b.current = b.base
+	return b.current
+}
+
+// RecordIdle notes an idle poll cycle and increases the delay once consecutive
+// idle polls reach the threshold, capping smoothly at maxInterval.
+func (b *AdaptivePollBackoff) RecordIdle() time.Duration {
+	b.idleTicks++
+	if b.idleTicks >= b.threshold && b.current < b.maxInterval {
+		next := b.current * 2
+		if next > b.maxInterval || next <= 0 {
+			next = b.maxInterval
+		}
+		b.current = next
+	}
+	return b.current
+}
 
 // IsTransientSubmitError reports whether err represents a retryable RPC transport
 // or server-side failure when submitting check or action results.
@@ -91,6 +177,24 @@ func DistributeSlots(freeSlots, workers, n int, offset uint64) []int {
 	return quotas
 }
 
+func schedulerMatchesRealm(s rpc.PeerEndpoint, realm string) bool {
+	r := strings.TrimSpace(realm)
+	if r == "" || strings.EqualFold(r, "All") {
+		return true
+	}
+	sr := strings.TrimSpace(s.Realm)
+	if sr == "" || strings.EqualFold(sr, "All") || strings.EqualFold(sr, r) {
+		return true
+	}
+	for _, hr := range s.HostedRealms {
+		h := strings.TrimSpace(hr)
+		if strings.EqualFold(h, r) || strings.EqualFold(h, "All") {
+			return true
+		}
+	}
+	return false
+}
+
 // ActivePollTargets returns the base URLs of active schedulers eligible for realm.
 func ActivePollTargets(active bool, schedulers []rpc.PeerEndpoint, realm string) []string {
 	if !active || len(schedulers) == 0 {
@@ -101,7 +205,7 @@ func ActivePollTargets(active bool, schedulers []rpc.PeerEndpoint, realm string)
 		if !s.Active {
 			continue
 		}
-		if realm != "All" && s.Realm != "" && s.Realm != "All" && s.Realm != realm {
+		if !schedulerMatchesRealm(s, realm) {
 			continue
 		}
 		targets = append(targets, s.BaseURL())
@@ -242,6 +346,7 @@ func RunWorkerPool[J any](
 ) {
 	refillCh := make(chan struct{}, 1)
 	halfWorkers := workers / 2
+	var jobsConsumed atomic.Uint64
 	var wg sync.WaitGroup
 	for range workers {
 		wg.Add(1)
@@ -264,6 +369,7 @@ func RunWorkerPool[J any](
 						discardFn(j)
 						return
 					}
+					jobsConsumed.Add(1)
 					execFn(ctx, j)
 					if len(jobs) <= halfWorkers {
 						select {
@@ -277,24 +383,50 @@ func RunWorkerPool[J any](
 	}
 
 	ps := NewPollState()
-	ticker := time.NewTicker(pollPeriod)
-	defer ticker.Stop()
+	backoff := NewAdaptivePollBackoff(pollPeriod, 0)
+	timer := time.NewTimer(backoff.Current())
+	defer timer.Stop()
+
+	resetTimer := func(d time.Duration) {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(d)
+	}
 
 	const minRefillGap = 20 * time.Millisecond
-	var lastTick time.Time
+	var (
+		lastTick     time.Time
+		lastConsumed uint64
+	)
 
 loop:
 	for {
 		select {
 		case <-ctx.Done():
 			break loop
-		case <-ticker.C:
+		case <-timer.C:
+			consumed := jobsConsumed.Load()
+			hadWork := consumed != lastConsumed || len(jobs) > 0
+			lastConsumed = consumed
+			if hadWork {
+				backoff.Reset()
+			} else {
+				backoff.RecordIdle()
+			}
 			lastTick = time.Now()
 			tickFn(ctx, jobs, ps)
+			timer.Reset(backoff.Current())
 		case <-refillCh:
+			lastConsumed = jobsConsumed.Load()
+			backoff.Reset()
 			if now := time.Now(); now.Sub(lastTick) >= minRefillGap {
 				lastTick = now
 				tickFn(ctx, jobs, ps)
+				resetTimer(backoff.Current())
 			}
 		}
 	}
@@ -351,7 +483,10 @@ type ResultHubConfig[T any] struct {
 	BatchFlushTime time.Duration
 	OneShotCap     int
 	OneShotTimeout time.Duration
+	OneShotRetries int
 	SubmitTimeout  time.Duration
+	RetryBackoffs  []time.Duration
+	JitterFn       func(time.Duration) time.Duration
 	FlushWorkers   int
 	Logger         *slog.Logger
 	Errors         *atomic.Int64
@@ -397,6 +532,12 @@ func NewResultHub[T any](cfg ResultHubConfig[T]) *ResultHub[T] {
 	}
 	if cfg.FlushWorkers <= 0 {
 		cfg.FlushWorkers = 1
+	}
+	if len(cfg.RetryBackoffs) > 0 {
+		cfg.RetryBackoffs = slices.Clone(cfg.RetryBackoffs)
+	}
+	if cfg.JitterFn == nil {
+		cfg.JitterFn = JitterBackoff
 	}
 	activeCopy := make(map[string]bool, len(cfg.ActiveURLs))
 	for u, ok := range cfg.ActiveURLs {
@@ -492,15 +633,57 @@ func (h *ResultHub[T]) requestID(item T) string {
 	return h.cfg.RequestID(item)
 }
 
+func (h *ResultHub[T]) retryBackoffs() []time.Duration {
+	if len(h.cfg.RetryBackoffs) > 0 {
+		return h.cfg.RetryBackoffs
+	}
+	return TransientSubmitBackoffs
+}
+
+func (h *ResultHub[T]) backoffDelay(backoffs []time.Duration, attempt int) time.Duration {
+	if len(backoffs) == 0 {
+		return 0
+	}
+	idx := attempt
+	if idx >= len(backoffs) {
+		idx = len(backoffs) - 1
+	}
+	base := backoffs[idx]
+	if h.cfg.JitterFn != nil {
+		return h.cfg.JitterFn(base)
+	}
+	return JitterBackoff(base)
+}
+
 func (h *ResultHub[T]) submitOneShot(schedURL string, item T) {
 	defer h.wg.Done()
 	defer func() { <-h.oneShotSem }()
-	if h.cfg.FlushCtx.Err() != nil {
-		return
+	backoffs := h.retryBackoffs()
+	var err error
+	for attempt := 0; ; attempt++ {
+		if h.cfg.FlushCtx.Err() != nil {
+			return
+		}
+		rpcCtx, cancel := context.WithTimeout(h.cfg.FlushCtx, h.cfg.OneShotTimeout)
+		err = h.cfg.Submit(rpcCtx, schedURL, []T{item})
+		cancel()
+		if err == nil {
+			return
+		}
+		if !IsTransientSubmitError(err) || attempt >= h.cfg.OneShotRetries || h.cfg.FlushCtx.Err() != nil {
+			break
+		}
+		delay := h.backoffDelay(backoffs, attempt)
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-h.cfg.FlushCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
 	}
-	rpcCtx, cancel := context.WithTimeout(h.cfg.FlushCtx, h.cfg.OneShotTimeout)
-	err := h.cfg.Submit(rpcCtx, schedURL, []T{item})
-	cancel()
 	if err != nil && h.cfg.RunCtx.Err() == nil {
 		if h.cfg.Errors != nil {
 			h.cfg.Errors.Add(1)
@@ -557,9 +740,10 @@ func (h *ResultHub[T]) CloseAndWait() {
 	h.wg.Wait()
 }
 
-// SubmitBatchWithRetry sends send to schedURL retrying transient failures with backoff
-// and bisecting multi-item batches on HTTP 413 Request Entity Too Large.
+// SubmitBatchWithRetry sends send to schedURL retrying transient failures with jittered
+// backoff and bisecting multi-item batches on HTTP 413 Request Entity Too Large.
 func (h *ResultHub[T]) SubmitBatchWithRetry(schedURL string, send []T) {
+	backoffs := h.retryBackoffs()
 	var err error
 	for attempt := 0; ; attempt++ {
 		if h.cfg.FlushCtx.Err() != nil {
@@ -577,15 +761,18 @@ func (h *ResultHub[T]) SubmitBatchWithRetry(schedURL string, send []T) {
 			h.SubmitBatchWithRetry(schedURL, send[mid:])
 			return
 		}
-		if !IsTransientSubmitError(err) || attempt >= len(TransientSubmitBackoffs) || h.cfg.FlushCtx.Err() != nil {
+		if !IsTransientSubmitError(err) || attempt >= len(backoffs) || h.cfg.FlushCtx.Err() != nil {
 			break
 		}
-		timer := time.NewTimer(TransientSubmitBackoffs[attempt])
-		select {
-		case <-h.cfg.FlushCtx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
+		delay := h.backoffDelay(backoffs, attempt)
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-h.cfg.FlushCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 	}
 	if err != nil && h.cfg.RunCtx.Err() == nil {

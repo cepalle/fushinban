@@ -41,8 +41,12 @@ import (
 const (
 	defaultMaxConcurrentForwards       = 64
 	fifoIdleRetryDelay                 = 50 * time.Millisecond
+	fifoSpillRetryInterval             = 500 * time.Millisecond
 	maxRawCommandBytes           int64 = 4 << 20
 	maxRawCommandLines                 = 500
+	maxSpoolLineBytes                  = 1 << 20
+	defaultMaxDeadLetterBytes    int64 = 10 << 20
+	deadLetterFlushBatch               = 64
 )
 
 var errReceiverStandby = errors.New("receiver is in standby mode")
@@ -80,12 +84,14 @@ type routingSnapshot struct {
 // and external commands (HTTP, NSCA v3 binary TCP, and Nagios command pipe/file)
 // and routes them to the owning Scheduler using a lock-free routing table.
 type Daemon struct {
-	opts      Options
-	clk       clock.Clock
-	logger    *slog.Logger
-	client    *rpc.Client
-	startedAt time.Time
-	batchSem  chan struct{}
+	opts               Options
+	clk                clock.Clock
+	logger             *slog.Logger
+	client             *rpc.Client
+	startedAt          time.Time
+	batchSem           chan struct{}
+	spoolMu            sync.Mutex
+	maxDeadLetterBytes int64
 
 	mu             sync.RWMutex
 	active         atomic.Bool
@@ -122,8 +128,9 @@ func New(opts Options) (*Daemon, error) {
 	logger := opts.Logger.With("daemon", opts.Name, "role", "receiver")
 
 	// Fail closed when TLS is configured but cannot be initialized.
+	clientToken := rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleReceiver), opts.Token)
 	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
-		Token:        opts.Token,
+		Token:        clientToken,
 		Timeout:      10 * time.Second,
 		TLS:          opts.TLS,
 		Role:         string(domain.RoleReceiver),
@@ -134,13 +141,14 @@ func New(opts Options) (*Daemon, error) {
 	}
 
 	d := &Daemon{
-		opts:       opts,
-		clk:        opts.Clock,
-		logger:     logger,
-		client:     client,
-		startedAt:  opts.Clock.Now(),
-		batchSem:   make(chan struct{}, opts.MaxConcurrentForwards),
-		hostRoutes: make(map[string]string),
+		opts:               opts,
+		clk:                opts.Clock,
+		logger:             logger,
+		client:             client,
+		startedAt:          opts.Clock.Now(),
+		batchSem:           make(chan struct{}, opts.MaxConcurrentForwards),
+		maxDeadLetterBytes: defaultMaxDeadLetterBytes,
+		hostRoutes:         make(map[string]string),
 	}
 	d.active.Store(true) // default active at boot until explicitly placed on standby via PushConfig
 	return d, nil
@@ -155,6 +163,7 @@ func (d *Daemon) Handler() http.Handler {
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 	ingestRoles := []string{string(domain.RoleBroker), string(domain.RoleReceiver), string(domain.RoleArbiter)}
 
+	rpc.RegisterHealthEndpoints(mux, nil)
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
 	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
@@ -216,12 +225,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 				if !d.isActive() {
 					return errReceiverStandby
 				}
-				output, _, perfRaw, _ := perfdata.SplitOutput(pkt.PluginOutput)
+				output, longOutput, perfRaw, _ := perfdata.SplitOutput(pkt.PluginOutput)
 				return d.SubmitPassive(checkCtx, rpc.PassiveCheckRequest{
 					HostName:    pkt.HostName,
 					ServiceDesc: pkt.ServiceDesc,
 					ExitCode:    pkt.ReturnCode,
 					Output:      output,
+					LongOutput:  longOutput,
 					PerfdataRaw: perfRaw,
 					Author:      "nsca",
 				})
@@ -260,7 +270,25 @@ func (d *Daemon) watchCommandFile(ctx context.Context, filePath string) error {
 	}
 }
 
+func (d *Daemon) retryProcessingFiles(ctx context.Context, filePath string) {
+	d.spoolMu.Lock()
+	defer d.spoolMu.Unlock()
+	for _, procPath := range findProcessingFiles(filePath) {
+		if ctx.Err() != nil || !d.isActive() {
+			return
+		}
+		d.processSpoolFile(ctx, procPath)
+	}
+}
+
 func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
+	if ctx.Err() != nil || !d.isActive() {
+		return
+	}
+
+	// 1. Pick up and retry any leftover .processing spool files from prior failed attempts,
+	// FIFO spills, or crashes before reading new input.
+	d.retryProcessingFiles(ctx, filePath)
 	if ctx.Err() != nil || !d.isActive() {
 		return
 	}
@@ -272,44 +300,66 @@ func (d *Daemon) pollCommandFile(ctx context.Context, filePath string) {
 		return
 	}
 
-	// 1. Pick up and retry any leftover .processing spool files from prior failed attempts or crashes.
-	for _, procPath := range findProcessingFiles(filePath) {
-		if ctx.Err() != nil {
-			return
-		}
-		d.processSpoolFile(ctx, procPath)
-	}
-
-	if ctx.Err() != nil {
-		return
-	}
-
 	// 2. Atomically claim the current regular spool file by renaming it to a .processing file.
+	d.spoolMu.Lock()
 	info, err := os.Stat(filePath)
 	if err != nil || info.IsDir() {
+		d.spoolMu.Unlock()
 		return
 	}
 	if info.Mode()&os.ModeNamedPipe != 0 {
+		d.spoolMu.Unlock()
 		d.streamCommandFIFO(ctx, filePath)
 		return
 	}
 	if info.Size() == 0 {
+		d.spoolMu.Unlock()
 		return
 	}
 
 	procPath := d.nextProcessingPath(filePath)
 	if err := os.Rename(filePath, procPath); err != nil {
+		d.spoolMu.Unlock()
 		if !errors.Is(err, os.ErrNotExist) {
 			d.logger.Debug("command file rename deferred", "path", filePath, "err", err)
 		}
 		return
 	}
 	d.processSpoolFile(ctx, procPath)
+	d.spoolMu.Unlock()
 }
 
 func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
+	retryStop := make(chan struct{})
+	retryDone := make(chan struct{})
+	go func() {
+		defer close(retryDone)
+		ticker := time.NewTicker(fifoSpillRetryInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-retryStop:
+				return
+			case <-ticker.C:
+				if d.isActive() {
+					d.retryProcessingFiles(ctx, filePath)
+				}
+			}
+		}
+	}()
+	defer func() {
+		close(retryStop)
+		<-retryDone
+	}()
+
 	for ctx.Err() == nil {
 		if !d.isActive() {
+			return
+		}
+		d.retryProcessingFiles(ctx, filePath)
+		if ctx.Err() != nil || !d.isActive() {
 			return
 		}
 		info, err := os.Stat(filePath)
@@ -366,10 +416,32 @@ func (d *Daemon) streamCommandFIFO(ctx context.Context, filePath string) {
 	}
 }
 
+func (d *Daemon) spillFIFOCommand(line string) {
+	cmdFile := strings.TrimSpace(d.opts.CommandFile)
+	if cmdFile == "" {
+		return
+	}
+	d.spoolMu.Lock()
+	defer d.spoolMu.Unlock()
+	procPath := d.nextProcessingPath(cmdFile)
+	if err := atomicWriteFile(procPath, []byte(line+"\n"), 0o600); err != nil {
+		d.errors.Add(1)
+		d.logger.Warn("failed to spill command line to processing spool", "path", procPath, "err", err)
+	}
+}
+
+func (d *Daemon) deadLetterLimit() int64 {
+	if d.maxDeadLetterBytes > 0 {
+		return d.maxDeadLetterBytes
+	}
+	return defaultMaxDeadLetterBytes
+}
+
 func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, error) {
 	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner.Buffer(make([]byte, 64*1024), maxSpoolLineBytes)
 	readAny := false
+	firstLine := true
 	for {
 		if ctx.Err() != nil || !d.isActive() {
 			return readAny, nil //nolint:nilerr // clean shutdown or standby pause
@@ -378,28 +450,44 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 			break
 		}
 		readAny = true
-		line := strings.TrimSpace(textenc.DecodeBytes(scanner.Bytes()))
+		line := textenc.DecodeBytes(scanner.Bytes())
+		if firstLine {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			firstLine = false
+		}
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		if ctx.Err() != nil || !d.isActive() {
-			if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
-				procPath := d.nextProcessingPath(cmdFile)
-				if err := atomicWriteFile(procPath, []byte(line+"\n"), 0o600); err != nil {
-					d.errors.Add(1)
-					d.logger.Warn("failed to spool command line during standby transition", "path", procPath, "err", err)
-				}
-			}
-			return readAny, nil
+			d.spillFIFOCommand(line)
+			return readAny, nil //nolint:nilerr // line safely spilled to disk on shutdown or deactivation
 		}
 		cmd, err := extcmd.ParseExternalCommand(line, "cmdfile")
 		if err != nil {
 			d.errors.Add(1)
 			d.logger.Warn("invalid command pipe line", "line", line, "err", err)
+			if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
+				if dlErr := appendDeadLetterFileWithLimit(cmdFile+".deadletter", []string{line}, d.deadLetterLimit()); dlErr != nil {
+					d.logger.Warn("failed to dead-letter invalid command pipe line", "err", dlErr)
+				}
+			}
 			continue
 		}
-		if err := d.ForwardCommand(ctx, cmd); err != nil && ctx.Err() == nil {
-			d.logger.Warn("forward command pipe entry failed", "kind", cmd.Kind, "err", err)
+		if err := d.ForwardCommand(ctx, cmd); err != nil {
+			if isPermanentClientErr(err) {
+				d.logger.Warn("permanent 4xx forwarding command pipe entry; dead-lettering", "kind", cmd.Kind, "err", err)
+				if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
+					if dlErr := appendDeadLetterFileWithLimit(cmdFile+".deadletter", []string{line}, d.deadLetterLimit()); dlErr != nil {
+						d.logger.Warn("failed to dead-letter rejected command pipe line", "err", dlErr)
+					}
+				}
+				continue
+			}
+			if ctx.Err() == nil {
+				d.logger.Warn("forward command pipe entry failed; spilling to processing spool", "kind", cmd.Kind, "err", err)
+			}
+			d.spillFIFOCommand(line)
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -412,82 +500,185 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 }
 
 func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
-	data, err := os.ReadFile(procPath)
+	f, err := os.Open(procPath) // #nosec G304 -- procPath is a spool file derived from configured CommandFile
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			d.logger.Warn("read command spool file failed", "path", procPath, "err", err)
+			d.logger.Warn("open command spool file failed", "path", procPath, "err", err)
 		}
 		return
 	}
+	fileClosed := false
+	closeInput := func() {
+		if !fileClosed {
+			fileClosed = true
+			_ = f.Close()
+		}
+	}
+	defer closeInput()
 
-	decoded := textenc.DecodeBytes(data)
-	scanner := bufio.NewScanner(strings.NewReader(decoded))
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), maxSpoolLineBytes)
 
 	var (
-		failedLines     []string
+		retryFile       *os.File
+		retryPath       string
+		retryWriter     *bufio.Writer
+		failedCount     int
+		retryWriteErr   error
 		deadLetterLines []string
+		firstLine       = true
 	)
+	cleanupRetry := func() {
+		if retryFile != nil {
+			_ = retryFile.Close()
+			retryFile = nil
+			retryWriter = nil
+		}
+		if retryPath != "" {
+			if rmErr := os.Remove(retryPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				d.logger.Warn("failed to remove staged command retry file", "path", retryPath, "err", rmErr)
+			}
+			retryPath = ""
+		}
+	}
+	defer cleanupRetry()
+
+	writeFailedLine := func(line string) {
+		if retryWriteErr != nil {
+			return
+		}
+		if retryFile == nil {
+			tmp, tmpErr := os.CreateTemp(filepath.Dir(procPath), ".shinken-retry-*.tmp")
+			if tmpErr != nil {
+				retryWriteErr = tmpErr
+				return
+			}
+			retryFile = tmp
+			retryPath = tmp.Name()
+			retryWriter = bufio.NewWriterSize(tmp, 32*1024)
+		}
+		if _, wErr := retryWriter.WriteString(line + "\n"); wErr != nil {
+			retryWriteErr = wErr
+			return
+		}
+		failedCount++
+	}
+
+	dlPath := procPath + ".deadletter"
+	dlLimit := d.deadLetterLimit()
+	flushDeadLetters := func() {
+		if len(deadLetterLines) == 0 {
+			return
+		}
+		if dlErr := appendDeadLetterFileWithLimit(dlPath, deadLetterLines, dlLimit); dlErr != nil {
+			d.errors.Add(1)
+			d.logger.Warn("failed to append command dead-letter file", "path", dlPath, "err", dlErr)
+			for _, dlLine := range deadLetterLines {
+				writeFailedLine(dlLine)
+			}
+		}
+		deadLetterLines = deadLetterLines[:0]
+	}
+
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+		line := textenc.DecodeBytes(scanner.Bytes())
+		if firstLine {
+			line = strings.TrimPrefix(line, "\uFEFF")
+			firstLine = false
+		}
+		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		cmd, err := extcmd.ParseExternalCommand(line, "cmdfile")
-		if err != nil {
+		cmd, parseErr := extcmd.ParseExternalCommand(line, "cmdfile")
+		if parseErr != nil {
 			d.errors.Add(1)
-			d.logger.Warn("invalid command file line; dead-lettering", "path", procPath, "line", line, "err", err)
+			d.logger.Warn("invalid command file line; dead-lettering", "path", procPath, "line", line, "err", parseErr)
 			deadLetterLines = append(deadLetterLines, line)
+			if len(deadLetterLines) >= deadLetterFlushBatch {
+				flushDeadLetters()
+			}
 			continue
 		}
 		if ctx.Err() != nil {
-			failedLines = append(failedLines, line)
+			writeFailedLine(line)
 			continue
 		}
-		if err := d.ForwardCommand(ctx, cmd); err != nil {
-			if isPermanentClientErr(err) {
+		if fwdErr := d.ForwardCommand(ctx, cmd); fwdErr != nil {
+			if isPermanentClientErr(fwdErr) {
 				d.logger.Warn("permanent 4xx forwarding command file entry; dead-lettering",
-					"path", procPath, "kind", cmd.Kind, "err", err)
+					"path", procPath, "kind", cmd.Kind, "err", fwdErr)
 				deadLetterLines = append(deadLetterLines, line)
+				if len(deadLetterLines) >= deadLetterFlushBatch {
+					flushDeadLetters()
+				}
 				continue
 			}
 			d.logger.Warn("forward command file entry failed, retaining for retry",
-				"path", procPath, "kind", cmd.Kind, "err", err)
-			failedLines = append(failedLines, line)
+				"path", procPath, "kind", cmd.Kind, "err", fwdErr)
+			writeFailedLine(line)
 		}
 	}
-	if err := scanner.Err(); err != nil {
+	scanErr := scanner.Err()
+	// Close source file before any rename/remove (required on Windows).
+	closeInput()
+
+	if scanErr != nil {
 		d.errors.Add(1)
-		dlPath := procPath + ".deadletter"
-		d.logger.Warn("command file scan error; quarantining spool file", "path", procPath, "quarantine", dlPath, "err", err)
-		if rnErr := os.Rename(procPath, dlPath); rnErr != nil && !errors.Is(rnErr, os.ErrNotExist) {
-			d.logger.Warn("failed to quarantine command spool file", "path", procPath, "quarantine", dlPath, "err", rnErr)
+		cleanupRetry()
+		d.logger.Warn("command file scan error; quarantining spool file", "path", procPath, "quarantine", dlPath, "err", scanErr)
+		if qErr := quarantineSpoolFileWithLimit(procPath, dlPath, dlLimit); qErr != nil && !errors.Is(qErr, os.ErrNotExist) {
+			d.logger.Warn("failed to quarantine command spool file", "path", procPath, "quarantine", dlPath, "err", qErr)
 		}
 		return
 	}
 
-	if len(deadLetterLines) > 0 {
-		dlPath := procPath + ".deadletter"
-		if dlErr := appendDeadLetterFile(dlPath, deadLetterLines); dlErr != nil {
-			d.errors.Add(1)
-			d.logger.Warn("failed to append command dead-letter file", "path", dlPath, "err", dlErr)
-			failedLines = append(failedLines, deadLetterLines...)
-		}
+	flushDeadLetters()
+
+	if retryWriteErr != nil {
+		d.errors.Add(1)
+		d.logger.Warn("failed to stage failed command file entries",
+			"path", procPath, "remaining", failedCount, "err", retryWriteErr)
+		return
 	}
 
-	if len(failedLines) == 0 {
-		if err := os.Remove(procPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			d.logger.Warn("failed to remove processed command file", "path", procPath, "err", err)
+	if failedCount == 0 {
+		if rmErr := os.Remove(procPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			d.logger.Warn("failed to remove processed command file", "path", procPath, "err", rmErr)
 		}
 		return
 	}
 
-	payload := []byte(strings.Join(failedLines, "\n") + "\n")
-	if err := atomicWriteFile(procPath, payload, 0o600); err != nil {
+	if err := retryWriter.Flush(); err != nil {
 		d.errors.Add(1)
-		d.logger.Warn("failed to rewrite failed command file entries",
-			"path", procPath, "remaining", len(failedLines), "err", err)
+		d.logger.Warn("failed to flush failed command file entries", "path", procPath, "err", err)
+		return
 	}
+	if err := retryFile.Chmod(0o600); err != nil {
+		d.errors.Add(1)
+		d.logger.Warn("failed to chmod staged command file", "path", procPath, "err", err)
+		return
+	}
+	if err := retryFile.Sync(); err != nil {
+		d.errors.Add(1)
+		d.logger.Warn("failed to sync staged command file", "path", procPath, "err", err)
+		return
+	}
+	if err := retryFile.Close(); err != nil {
+		retryFile = nil
+		d.errors.Add(1)
+		d.logger.Warn("failed to close staged command file", "path", procPath, "err", err)
+		return
+	}
+	retryFile = nil
+	retryWriter = nil
+	if err := os.Rename(retryPath, procPath); err != nil {
+		d.errors.Add(1)
+		d.logger.Warn("failed to replace command spool file with retry entries",
+			"path", procPath, "remaining", failedCount, "err", err)
+		return
+	}
+	retryPath = ""
 }
 
 func isPermanentClientErr(err error) bool {
@@ -495,8 +686,6 @@ func isPermanentClientErr(err error) bool {
 	case http.StatusBadRequest,
 		http.StatusForbidden,
 		http.StatusNotFound,
-		http.StatusConflict,
-		http.StatusMisdirectedRequest,
 		http.StatusUnprocessableEntity:
 		return true
 	default:
@@ -508,14 +697,71 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 	satellite.WriteDecodeError(w, err)
 }
 
-func appendDeadLetterFile(dlPath string, lines []string) error {
-	f, err := os.OpenFile(dlPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+func rotateDeadLetterIfExists(dlPath string) error {
+	if _, err := os.Stat(dlPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil //nolint:nilerr // no existing dead-letter file to rotate
+		}
+		return err
+	}
+	backup := dlPath + ".1"
+	if err := os.Remove(backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(dlPath, backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func appendDeadLetterFileWithLimit(dlPath string, lines []string, maxBytes int64) error {
+	payload := strings.Join(lines, "\n") + "\n"
+	if maxBytes > 0 {
+		if info, err := os.Stat(dlPath); err == nil && info.Size() > 0 && info.Size()+int64(len(payload)) > maxBytes {
+			if rErr := rotateDeadLetterIfExists(dlPath); rErr != nil {
+				return rErr
+			}
+		}
+		if int64(len(payload)) > maxBytes {
+			payload = payload[:maxBytes]
+		}
+	}
+	f, err := os.OpenFile(dlPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- dlPath is derived from configured CommandFile
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	_, err = f.WriteString(strings.Join(lines, "\n") + "\n")
+	_, err = f.WriteString(payload)
 	return err
+}
+
+func quarantineSpoolFileWithLimit(procPath, dlPath string, maxBytes int64) error {
+	if err := rotateDeadLetterIfExists(dlPath); err != nil {
+		return err
+	}
+	info, err := os.Stat(procPath)
+	if err != nil {
+		return err
+	}
+	if maxBytes > 0 && info.Size() > maxBytes {
+		src, openErr := os.Open(procPath) // #nosec G304 -- procPath is derived from configured CommandFile
+		if openErr != nil {
+			return openErr
+		}
+		dst, createErr := os.OpenFile(dlPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600) // #nosec G304 -- dlPath is derived from configured CommandFile
+		if createErr != nil {
+			_ = src.Close()
+			return createErr
+		}
+		_, copyErr := io.Copy(dst, io.LimitReader(src, maxBytes))
+		srcCloseErr := src.Close()
+		dstCloseErr := dst.Close()
+		if err := errors.Join(copyErr, srcCloseErr, dstCloseErr); err != nil {
+			return err
+		}
+		return os.Remove(procPath)
+	}
+	return os.Rename(procPath, dlPath)
 }
 
 func (d *Daemon) nextProcessingPath(filePath string) string {
@@ -688,6 +934,7 @@ func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand,
 		if strings.TrimSpace(cmd.HostName) == "" {
 			broadcast = true
 		}
+	default:
 	}
 	if broadcast {
 		urls := d.activeSchedulerURLs()
@@ -1032,10 +1279,10 @@ batchLoop:
 		}
 		item := req
 		wg.Add(1)
-		go func() {
+		go func(reqCtx context.Context) {
 			defer wg.Done()
 			defer func() { <-d.batchSem }()
-			if err := d.SubmitPassive(r.Context(), item); err != nil {
+			if err := d.SubmitPassive(reqCtx, item); err != nil {
 				if isInvalidStatusErr(err) {
 					invalid.Add(1)
 				}
@@ -1043,7 +1290,7 @@ batchLoop:
 				return
 			}
 			accepted.Add(1)
-		}()
+		}(r.Context())
 	}
 	wg.Wait()
 
@@ -1145,7 +1392,15 @@ func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, cmd := range cmds {
-		if err := d.ForwardCommand(r.Context(), cmd); err != nil {
+		select {
+		case d.batchSem <- struct{}{}:
+		case <-r.Context().Done():
+			rpc.WriteJSON(w, http.StatusBadGateway, map[string]string{"error": r.Context().Err().Error()})
+			return
+		}
+		err := d.ForwardCommand(r.Context(), cmd)
+		<-d.batchSem
+		if err != nil {
 			rpc.WriteJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 			return
 		}

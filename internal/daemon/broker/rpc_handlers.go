@@ -26,6 +26,7 @@ func (d *Daemon) Handler() http.Handler {
 	schedulerOnly := []string{string(domain.RoleScheduler)}
 	dictRoles := []string{string(domain.RoleScheduler), string(domain.RoleBroker)}
 
+	rpc.RegisterHealthEndpoints(mux, d.rpcReady)
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
 	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))

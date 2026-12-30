@@ -164,11 +164,17 @@ export type MigrateConfigResponse = Omit<Schemas['MigrateConfigResponse'], 'repo
 
 export type PackManifest = Schemas['PackManifest'];
 
+export type InstallPackRequest = NonNullable<
+  paths['/api/v1/packs/{name}/install']['post']['requestBody']
+>['content']['application/json'];
+
 export type InstallPackResponse = Schemas['InstallPackResponse'];
 
 export type RetentionStats = Schemas['RetentionStats'];
 
 export type RetentionPruneRequest = Schemas['MaintenancePruneRequest'];
+
+export type PassiveCheckRequest = Schemas['PassiveCheckRequest'];
 
 export type LivestatusCell =
   | string
@@ -511,7 +517,11 @@ export interface ConfigObjectsResponse {
 
 // Compile-time OpenAPI <-> TypeScript compatibility checks (zero runtime cost).
 type _AssertAssignable<From, To> = From extends To ? true : never;
+type _AssertKey<T, K extends PropertyKey> = K extends keyof T ? true : never;
 type _OpenAPIConfig200 = paths['/api/v1/config']['get']['responses']['200']['content']['application/json'];
+type _OpenAPIOIDCLoginQuery = NonNullable<
+  paths['/api/v1/auth/oidc/login']['get']['parameters']['query']
+>;
 type _OpenAPICompatibilityChecks = [
   _AssertAssignable<Schemas['User'], AuthUser>,
   _AssertAssignable<Schemas['UserSummary'], AuthUser>,
@@ -529,7 +539,19 @@ type _OpenAPICompatibilityChecks = [
   _AssertAssignable<Schemas['PaginatedProblemsResponse'], PaginatedResponse<ProblemSummary>>,
   _AssertAssignable<Schemas['StateHistoryEntry'], StateHistoryEntry>,
   _AssertAssignable<Schemas['MigrationReport'], MigrationReport>,
+  _AssertAssignable<Schemas['MigrateConfigRequest'], MigrateConfigRequest>,
   _AssertAssignable<Schemas['MigrateConfigResponse'], MigrateConfigResponse>,
+  _AssertAssignable<Schemas['InstallPackResponse'], InstallPackResponse>,
+  _AssertAssignable<Schemas['MaintenancePruneRequest'], RetentionPruneRequest>,
+  _AssertAssignable<Schemas['PassiveCheckRequest'], PassiveCheckRequest>,
+  _AssertKey<RetentionPruneRequest, 'comments_days'>,
+  _AssertKey<MigrateConfigRequest, 'expected_sha256'>,
+  _AssertKey<InstallPackRequest, 'expected_sha256'>,
+  _AssertKey<MigrateConfigResponse, 'sha256'>,
+  _AssertKey<InstallPackResponse, 'sha256'>,
+  _AssertKey<PassiveCheckRequest, 'long_output'>,
+  _AssertKey<_OpenAPIOIDCLoginQuery, 'returnTo'>,
+  _AssertKey<_OpenAPIOIDCLoginQuery, 'return_to'>,
   _AssertAssignable<AuditEntry, Schemas['AuditEntry']>,
   _AssertAssignable<LivestatusResult, Schemas['LivestatusResult']>,
   _AssertAssignable<StreamEvent, Schemas['StreamEvent']>,

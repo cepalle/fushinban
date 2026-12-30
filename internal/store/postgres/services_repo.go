@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
@@ -22,7 +23,7 @@ import (
 
 const serviceLongOutputKeepCond = `$47::bool` +
 	` OR (EXCLUDED.long_output_sha256 <> '' AND EXCLUDED.long_output_sha256 = service_states.long_output_sha256 AND (` +
-	`(length(service_states.long_output_blob) > 0 AND (EXCLUDED.long_output_dict_id = service_states.long_output_dict_id OR (service_states.long_output_dict_id > 0 AND EXCLUDED.long_output_dict_id = 0)))` +
+	`(length(service_states.long_output_blob) > 0 AND (EXCLUDED.long_output_dict_id IS NOT DISTINCT FROM service_states.long_output_dict_id OR (service_states.long_output_dict_id IS NOT NULL AND EXCLUDED.long_output_dict_id IS NULL)))` +
 	` OR (length(EXCLUDED.long_output_blob) = 0 AND length(service_states.long_output_blob) = 0)))`
 
 // serviceHotUpsertSQL writes only hot runtime columns (plus bp_explanation) on service_states
@@ -162,7 +163,7 @@ func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceSt
 	return []any{
 		pg(svc.HostName), pg(svc.Description), pg(svc.Realm),
 		int(svc.State), int(svc.StateType), svc.Attempt, svc.MaxAttempts,
-		pg(svc.Output), plainLongOut, longOutDictID, nonNilBytes(longOutBlob), pg(longOutSHA), mustJSON(svc.Perfdata, "[]"), pg(svc.PerfdataRaw),
+		pg(svc.Output), plainLongOut, nullableDictID(longOutDictID), nonNilBytes(longOutBlob), pg(longOutSHA), mustJSON(svc.Perfdata, "[]"), pg(svc.PerfdataRaw),
 		svc.LatencyMs, svc.ExecutionTimeMs,
 		svc.LastCheck, svc.NextCheck, svc.LastStateChange, svc.LastHardStateChange,
 		int(svc.LastHardState), svc.LastNotification, svc.NotificationNumber, svc.ProblemStartedAt,
@@ -195,7 +196,7 @@ const serviceSelectCols = `
 	ss.host_name, ss.description, COALESCE(sm.display_name, ''), ss.realm,
 	COALESCE(sm.service_groups, '[]'::jsonb),
 	ss.state, ss.state_type, ss.attempt, ss.max_attempts,
-	ss.output, ss.long_output, ss.long_output_dict_id, ss.long_output_blob, ss.long_output_sha256, ss.perfdata, ss.perfdata_raw,
+	ss.output, ss.long_output, COALESCE(ss.long_output_dict_id, 0), ss.long_output_blob, ss.long_output_sha256, ss.perfdata, ss.perfdata_raw,
 	ss.latency_ms, ss.execution_time_ms,
 	ss.last_check, ss.next_check, ss.last_state_change, ss.last_hard_state_change,
 	ss.last_hard_state, ss.last_notification, ss.notification_number, ss.problem_started_at,
@@ -364,52 +365,103 @@ func scanServicesFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec
 }
 
 // UpsertServiceStatus writes both hot runtime state and cold metadata atomically.
+// If a cached output dictionary was pruned mid-flight (PG 23503 FK violation), it evicts
+// the stale codec cache entry and retries once cleanly.
 func (s *Store) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatus) error {
-	hotArgs, err := serviceHotArgs(ctx, s, svc, 0, 0, nil)
-	if err != nil {
-		return err
-	}
 	metaArgs := serviceMetadataArgs(svc)
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	tag, err := tx.Exec(ctx, serviceHotUpsertSQL, hotArgs...)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() > 0 {
-		if _, err := tx.Exec(ctx, serviceMetadataUpsertSQL, metaArgs...); err != nil {
+	for attempt := range 2 {
+		hotArgs, err := serviceHotArgs(ctx, s, svc, 0, 0, nil)
+		if err != nil {
 			return err
 		}
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return mapPGError(err)
+		}
+		tag, err := tx.Exec(ctx, serviceHotUpsertSQL, hotArgs...)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			if isLongOutputDictFKViolation(err) {
+				if id, ok := hotArgs[9].(pgtype.Int4); ok && id.Valid && id.Int32 > 0 && s.outputCodec != nil {
+					s.outputCodec.EvictDictionary(id.Int32)
+				}
+				if attempt == 0 {
+					continue
+				}
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, err)
+			}
+			return mapPGError(err)
+		}
+		if tag.RowsAffected() > 0 {
+			if _, err := tx.Exec(ctx, serviceMetadataUpsertSQL, metaArgs...); err != nil {
+				_ = tx.Rollback(ctx)
+				return mapPGError(err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return mapPGError(err)
+		}
+		return nil
 	}
-	return tx.Commit(ctx)
+	return store.ErrLongOutputDesync
 }
 
 func (s *Store) SyncSchedulerState(ctx context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
 	return s.SyncSchedulerStateFenced(ctx, schedulerName, 0, hosts, services)
 }
 
+func collectHotDictIDs(hostHot, svcHot [][]any) []int32 {
+	var ids []int32
+	for _, a := range hostHot {
+		if len(a) > 8 {
+			if id, ok := a[8].(pgtype.Int4); ok && id.Valid && id.Int32 > 0 {
+				ids = append(ids, id.Int32)
+			}
+		}
+	}
+	for _, a := range svcHot {
+		if len(a) > 9 {
+			if id, ok := a[9].(pgtype.Int4); ok && id.Valid && id.Int32 > 0 {
+				ids = append(ids, id.Int32)
+			}
+		}
+	}
+	return ids
+}
+
 // SyncSchedulerStateFenced atomically synchronizes a Scheduler's host/service inventory
 // guarded by monotonic scheduler_epoch fencing so stale/zombie Schedulers cannot regress
 // newer state or delete rows owned by a newer epoch.
 func (s *Store) SyncSchedulerStateFenced(ctx context.Context, schedulerName string, epoch int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
-	sortedHosts, hostHot, sortedSvcs, svcHot, err := preEncodeSyncState(ctx, s, schedulerName, epoch, 0, hosts, nil, services, nil)
-	if err != nil {
-		return err
+	for attempt := range 2 {
+		sortedHosts, hostHot, sortedSvcs, svcHot, err := preEncodeSyncState(ctx, s, schedulerName, epoch, 0, hosts, nil, services, nil)
+		if err != nil {
+			return err
+		}
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return mapPGError(err)
+		}
+		err = syncSchedulerStatePreparedTx(ctx, tx, schedulerName, epoch, 0, sortedHosts, hostHot, sortedSvcs, svcHot)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			if isLongOutputDictFKViolation(err) {
+				if _, evictErr := s.evictMissingDicts(ctx, collectHotDictIDs(hostHot, svcHot)); evictErr != nil {
+					return mapPGError(evictErr)
+				}
+				if attempt == 0 {
+					continue
+				}
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, err)
+			}
+			return mapPGError(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return mapPGError(err)
+		}
+		return nil
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if err := syncSchedulerStatePreparedTx(ctx, tx, schedulerName, epoch, 0, sortedHosts, hostHot, sortedSvcs, svcHot); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return store.ErrLongOutputDesync
 }
 
 func preEncodeSyncState(
@@ -703,9 +755,13 @@ func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 		conds = append(conds, "ss.is_problem = TRUE AND ss.state IN (1, 2, 3) AND ss.acknowledged = FALSE AND ss.in_downtime = FALSE")
 	}
 	if f.Query != "" {
-		needsMeta = true
 		p := arg(escapeLikePattern(pg(f.Query)))
-		conds = append(conds, fmt.Sprintf(`(sm.host_name ILIKE %s ESCAPE '\' OR sm.description ILIKE %s ESCAPE '\' OR ss.output ILIKE %s ESCAPE '\')`, p, p, p))
+		// Split metadata trigram search from hot output search via UNION so PostgreSQL uses
+		// Bitmap Index Scans on service_metadata GIN pg_trgm indexes instead of a full join scan.
+		conds = append(conds, fmt.Sprintf(
+			`(ss.host_name, ss.description) IN (SELECT sm_q.host_name, sm_q.description FROM service_metadata sm_q WHERE sm_q.host_name ILIKE %s ESCAPE '\' OR sm_q.description ILIKE %s ESCAPE '\' UNION SELECT ss_q.host_name, ss_q.description FROM service_states ss_q WHERE ss_q.output ILIKE %s ESCAPE '\')`,
+			p, p, p,
+		))
 	}
 	if len(conds) == 0 {
 		return "", args, needsMeta
@@ -802,9 +858,10 @@ func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]doma
 	}
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
-	return scanServicesFromQuery(ctx, s.pool, s.outputCodec, rows)
+	out, err := scanServicesFromQuery(ctx, s.pool, s.outputCodec, rows)
+	return out, mapPGError(err)
 }
 
 // ListServicesPage executes SQL-side pagination and exact total counting inside a
@@ -817,7 +874,7 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -827,7 +884,7 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 	}
 	var total int
 	if err := tx.QueryRow(ctx, "SELECT COUNT(*)::INT"+countFrom+where, baseArgs...).Scan(&total); err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 
 	offset := max(f.Offset, 0)
@@ -848,22 +905,82 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 
 	rows, err := tx.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 	raw, err := scanRawServicesFromQuery(rows)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 	_ = tx.Rollback(ctx)
 	out, err := hydrateServicesLongOutputs(ctx, s.pool, s.outputCodec, raw)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 	return out, total, nil
 }
 
-// ListServicesKeyset performs O(limit) cursor-based pagination over service_states + service_metadata
-// inside a single RepeatableRead snapshot, returning an exact filtered total count.
+func buildServiceKeysetSQL(f store.ServiceFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur serviceCursor) (string, []any) {
+	args := append([]any(nil), baseArgs...)
+	cols := serviceCols(f.OmitLongOutput)
+
+	if !hasCursor || sortKey == "name" {
+		pageWhere := baseWhere
+		if hasCursor {
+			hIdx := len(args) + 1
+			dIdx := len(args) + 2
+			args = append(args, cur.HostName, cur.Description)
+			pageWhere = appendWhereCond(pageWhere, fmt.Sprintf("(ss.host_name, ss.description) > ($%d, $%d)", hIdx, dIdx))
+		}
+		sql := "SELECT " + cols + serviceFromSQL + pageWhere + serviceOrderSQL(sortKey)
+		if f.Limit > 0 {
+			args = append(args, f.Limit+1)
+			sql += fmt.Sprintf(" LIMIT $%d", len(args))
+		}
+		return sql, args
+	}
+
+	// Mixed-direction keyset pagination (impact DESC / state DESC / (host_name, description) ASC):
+	// 3 mutually exclusive equality-constrained branches wrapped in UNION ALL for O(log N + limit) seeks.
+	var b1, b2, b3, orderIn, orderOut string
+	if sortKey == "impact" {
+		biIdx := len(args) + 1
+		stIdx := len(args) + 2
+		hIdx := len(args) + 3
+		dIdx := len(args) + 4
+		args = append(args, cur.Impact, cur.State, cur.HostName, cur.Description)
+		b1 = fmt.Sprintf("ss.effective_business_impact = $%d AND ss.state = $%d AND (ss.host_name, ss.description) > ($%d, $%d)", biIdx, stIdx, hIdx, dIdx)
+		b2 = fmt.Sprintf("ss.effective_business_impact = $%d AND ss.state < $%d", biIdx, stIdx)
+		b3 = fmt.Sprintf("ss.effective_business_impact < $%d", biIdx)
+		orderIn = " ORDER BY ss.effective_business_impact DESC, ss.state DESC, ss.host_name ASC, ss.description ASC"
+		orderOut = " ORDER BY u.effective_business_impact DESC, u.state DESC, u.host_name ASC, u.description ASC"
+	} else {
+		sevIdx := len(args) + 1
+		biIdx := len(args) + 2
+		hIdx := len(args) + 3
+		dIdx := len(args) + 4
+		args = append(args, serviceStateSeverity(domain.ServiceState(cur.State)), cur.Impact, cur.HostName, cur.Description)
+		b1 = fmt.Sprintf("("+serviceSeverityExpr+") = $%d AND ss.effective_business_impact = $%d AND (ss.host_name, ss.description) > ($%d, $%d)", sevIdx, biIdx, hIdx, dIdx)
+		b2 = fmt.Sprintf("("+serviceSeverityExpr+") = $%d AND ss.effective_business_impact < $%d", sevIdx, biIdx)
+		b3 = fmt.Sprintf("("+serviceSeverityExpr+") < $%d", sevIdx)
+		orderIn = " ORDER BY " + serviceSeverityExpr + " DESC, ss.effective_business_impact DESC, ss.host_name ASC, ss.description ASC"
+		orderOut = " ORDER BY (CASE u.state WHEN 2 THEN 4 WHEN 1 THEN 3 WHEN 3 THEN 2 WHEN 0 THEN 1 ELSE 0 END) DESC, u.effective_business_impact DESC, u.host_name ASC, u.description ASC"
+	}
+
+	limitSQL := ""
+	if f.Limit > 0 {
+		args = append(args, f.Limit+1)
+		limitSQL = fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	branch := func(cond string) string {
+		return "(SELECT " + cols + serviceFromSQL + appendWhereCond(baseWhere, cond) + orderIn + limitSQL + ")"
+	}
+	sql := "SELECT * FROM (" + branch(b1) + " UNION ALL " + branch(b2) + " UNION ALL " + branch(b3) + ") u" + orderOut + limitSQL
+	return sql, args
+}
+
+// ListServicesKeyset performs O(log N + limit) cursor-based pagination over service_states + service_metadata.
+// When f.SkipCount is false, executes inside a RepeatableRead snapshot with exact total count;
+// when f.SkipCount is true, skips SELECT COUNT(*) and returns total = -1.
 func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, string, int, error) {
 	where, baseArgs, needsMeta := buildServiceFilterWhere(f)
 	sortKey := normalizeServiceSort(f.Sort)
@@ -881,12 +998,39 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 		hasCursor = true
 	}
 
+	sql, args := buildServiceKeysetSQL(f, sortKey, where, baseArgs, hasCursor, cur)
+
+	if f.SkipCount {
+		rows, err := s.pool.Query(ctx, sql, args...)
+		if err != nil {
+			return nil, "", -1, mapPGError(err)
+		}
+		raw, err := scanRawServicesFromQuery(rows)
+		if err != nil {
+			return nil, "", -1, mapPGError(err)
+		}
+		var codec *outputcodec.Codec
+		if !f.OmitLongOutput {
+			codec = s.outputCodec
+		}
+		out, err := hydrateServicesLongOutputs(ctx, s.pool, codec, raw)
+		if err != nil {
+			return nil, "", -1, mapPGError(err)
+		}
+		var nextCursor string
+		if f.Limit > 0 && len(out) > f.Limit {
+			out = out[:f.Limit]
+			nextCursor = encodeServiceCursor(sortKey, out[len(out)-1])
+		}
+		return out, nextCursor, -1, nil
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -896,68 +1040,28 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 	}
 	var total int
 	if err := tx.QueryRow(ctx, "SELECT COUNT(*)::INT"+countFrom+where, baseArgs...).Scan(&total); err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 	if total == 0 {
 		return nil, "", 0, nil
 	}
 
-	args := append([]any(nil), baseArgs...)
-	pageWhere := where
-	if hasCursor {
-		var curCond string
-		switch sortKey {
-		case "impact":
-			biIdx := len(args) + 1
-			stIdx := len(args) + 2
-			hIdx := len(args) + 3
-			dIdx := len(args) + 4
-			args = append(args, cur.Impact, cur.State, cur.HostName, cur.Description)
-			curCond = fmt.Sprintf(
-				"(ss.effective_business_impact <= $%d AND (ss.effective_business_impact < $%d OR (ss.effective_business_impact = $%d AND ss.state < $%d) OR (ss.effective_business_impact = $%d AND ss.state = $%d AND (ss.host_name, ss.description) > ($%d, $%d))))",
-				biIdx, biIdx, biIdx, stIdx, biIdx, stIdx, hIdx, dIdx,
-			)
-		case "state":
-			sevIdx := len(args) + 1
-			biIdx := len(args) + 2
-			hIdx := len(args) + 3
-			dIdx := len(args) + 4
-			args = append(args, serviceStateSeverity(domain.ServiceState(cur.State)), cur.Impact, cur.HostName, cur.Description)
-			curCond = fmt.Sprintf(
-				"(("+serviceSeverityExpr+") <= $%d AND (("+serviceSeverityExpr+") < $%d OR (("+serviceSeverityExpr+") = $%d AND ss.effective_business_impact < $%d) OR (("+serviceSeverityExpr+") = $%d AND ss.effective_business_impact = $%d AND (ss.host_name, ss.description) > ($%d, $%d))))",
-				sevIdx, sevIdx, sevIdx, biIdx, sevIdx, biIdx, hIdx, dIdx,
-			)
-		default:
-			hIdx := len(args) + 1
-			dIdx := len(args) + 2
-			args = append(args, cur.HostName, cur.Description)
-			curCond = fmt.Sprintf("(ss.host_name, ss.description) > ($%d, $%d)", hIdx, dIdx)
-		}
-		if pageWhere == "" {
-			pageWhere = " WHERE " + curCond
-		} else {
-			pageWhere += " AND " + curCond
-		}
-	}
-
-	sql := "SELECT " + serviceCols(f.OmitLongOutput) + serviceFromSQL + pageWhere + serviceOrderSQL(sortKey)
-	if f.Limit > 0 {
-		args = append(args, f.Limit+1)
-		sql += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
-
 	rows, err := tx.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 	raw, err := scanRawServicesFromQuery(rows)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 	_ = tx.Rollback(ctx)
-	out, err := hydrateServicesLongOutputs(ctx, s.pool, s.outputCodec, raw)
+	var codec *outputcodec.Codec
+	if !f.OmitLongOutput {
+		codec = s.outputCodec
+	}
+	out, err := hydrateServicesLongOutputs(ctx, s.pool, codec, raw)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 
 	var nextCursor string
@@ -975,13 +1079,49 @@ func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	out, err := hydrateServicesLongOutputs(ctx, s.pool, s.outputCodec, []rawServiceRow{rs})
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &out[0], nil
+}
+
+// GetServicesByKeys fetches multiple services in a single SQL query using UNNEST,
+// deduplicating input keys and returning matches ordered by (host_name ASC, description ASC).
+func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey, omitLongOutput bool) ([]domain.ServiceStatus, error) {
+	if len(keys) == 0 {
+		return nil, ctx.Err()
+	}
+	pg := textenc.SanitizeUTF8
+	seen := make(map[domain.ServiceKey]struct{}, len(keys))
+	hNames := make([]string, 0, len(keys))
+	descs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		clean := domain.ServiceKey{HostName: pg(k.HostName), Description: pg(k.Description)}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		hNames = append(hNames, clean.HostName)
+		descs = append(descs, clean.Description)
+	}
+	rows, err := s.pool.Query(ctx,
+		"SELECT "+serviceCols(omitLongOutput)+serviceFromSQL+
+			" JOIN UNNEST($1::text[], $2::text[]) AS req(h, d) ON ss.host_name = req.h AND ss.description = req.d"+
+			" ORDER BY ss.host_name ASC, ss.description ASC",
+		hNames, descs,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	var codec *outputcodec.Codec
+	if !omitLongOutput {
+		codec = s.outputCodec
+	}
+	out, err := scanServicesFromQuery(ctx, s.pool, codec, rows)
+	return out, mapPGError(err)
 }
 
 type rowQuerier interface {

@@ -75,7 +75,7 @@ func ParseCIDRs(csv string) ([]netip.Prefix, error) {
 			}
 			return nil, fmt.Errorf("invalid CIDR %q: %w", s, err)
 		}
-		out = append(out, pfx.Masked())
+		out = append(out, normalizePrefix(pfx))
 	}
 	return out, nil
 }
@@ -171,7 +171,8 @@ var (
 )
 
 func normalizePrefix(pfx netip.Prefix) netip.Prefix {
-	addr := pfx.Addr().WithZone("")
+	pfx = netip.PrefixFrom(pfx.Addr().WithZone(""), pfx.Bits()).Masked()
+	addr := pfx.Addr()
 	if addr.Is4In6() {
 		bits := pfx.Bits() - 96
 		if bits < 0 {
@@ -179,7 +180,7 @@ func normalizePrefix(pfx netip.Prefix) netip.Prefix {
 		}
 		return netip.PrefixFrom(addr.Unmap(), bits).Masked()
 	}
-	return netip.PrefixFrom(addr, pfx.Bits()).Masked()
+	return pfx
 }
 
 func prefixLastAddr(pfx netip.Prefix) netip.Addr {
@@ -310,15 +311,22 @@ func (p Policy) ValidateIP(addr netip.Addr) error {
 		}
 	}
 	for _, d := range p.DeniedCIDRs {
-		if d.Contains(addr) {
-			return fmt.Errorf("%w: %s matches denied CIDR %s", ErrBlockedAddress, addr, d)
+		if !d.IsValid() {
+			continue
+		}
+		nd := normalizePrefix(d)
+		if nd.Contains(addr) {
+			return fmt.Errorf("%w: %s matches denied CIDR %s", ErrBlockedAddress, addr, nd)
 		}
 	}
 	if addr.IsUnspecified() || addr.IsMulticast() || addr.IsInterfaceLocalMulticast() || addr.IsLinkLocalMulticast() {
 		return fmt.Errorf("%w: non-unicast/unspecified address %s", ErrBlockedAddress, addr)
 	}
 	for _, a := range p.AllowedCIDRs {
-		if a.Contains(addr) {
+		if !a.IsValid() {
+			continue
+		}
+		if normalizePrefix(a).Contains(addr) {
 			return nil
 		}
 	}
@@ -495,10 +503,101 @@ func NewTransport(p Policy, insecureSkipVerify bool) *http.Transport {
 	}
 }
 
-// NewHTTPClient creates an *http.Client using SafeDialer and redirect policy checks.
+type policyTransport struct {
+	base   http.RoundTripper
+	policy Policy
+}
+
+func (t *policyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, fmt.Errorf("%w: empty request URL", ErrBlockedAddress)
+	}
+	if _, err := t.policy.ValidateURL(req.URL.String()); err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
+}
+
+func (t *policyTransport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+func canonicalOrigin(u *url.URL) (scheme, host, port string) {
+	if u == nil {
+		return "", "", ""
+	}
+	scheme = strings.ToLower(u.Scheme)
+	host = strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.WithZone("").Unmap().String()
+	}
+	port = u.Port()
+	if port == "" {
+		switch scheme {
+		case "http":
+			port = "80"
+		case "https":
+			port = "443"
+		}
+	}
+	return scheme, host, port
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	sa, ha, pa := canonicalOrigin(a)
+	sb, hb, pb := canonicalOrigin(b)
+	return sa != "" && ha != "" && sa == sb && ha == hb && pa == pb
+}
+
+func isCrossOriginRedirect(via []*http.Request, target *url.URL) bool {
+	for _, prev := range via {
+		if prev == nil || !sameOrigin(prev.URL, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSensitiveRedirectHeader(name string) bool {
+	lk := strings.ToLower(strings.TrimSpace(name))
+	switch lk {
+	case "authorization", "proxy-authorization", "cookie", "cookie2", "x-auth-token", "x-api-key":
+		return true
+	}
+	if strings.HasPrefix(lk, "x-ovh-") || strings.HasPrefix(lk, "x-amz-") {
+		return true
+	}
+	if strings.HasPrefix(lk, "x-") &&
+		(strings.HasSuffix(lk, "-token") || strings.HasSuffix(lk, "-key") || strings.HasSuffix(lk, "-secret")) {
+		return true
+	}
+	return false
+}
+
+func stripSensitiveRedirectHeaders(h http.Header) {
+	for k := range h {
+		if isSensitiveRedirectHeader(k) {
+			delete(h, k)
+		}
+	}
+}
+
+// NewHTTPClient creates an *http.Client using SafeDialer and hardened redirect policy checks.
 func NewHTTPClient(p Policy, timeout time.Duration, insecureSkipVerify bool) *http.Client {
+	return NewHTTPClientWithTransport(p, NewTransport(p, insecureSkipVerify), timeout)
+}
+
+// NewHTTPClientWithTransport wraps base with URL policy enforcement on initial requests
+// and hardened redirect policy checks (disabling redirects when configured, unconditionally
+// rejecting HTTPS downgrades, and stripping sensitive auth headers on cross-origin redirects).
+func NewHTTPClientWithTransport(p Policy, base http.RoundTripper, timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
+	}
+	if base == nil {
+		base = NewTransport(p, false)
 	}
 	maxRedirects := p.MaxRedirects
 	if p.DisableRedirects {
@@ -507,7 +606,7 @@ func NewHTTPClient(p Policy, timeout time.Duration, insecureSkipVerify bool) *ht
 		maxRedirects = 3
 	}
 	return &http.Client{
-		Transport: NewTransport(p, insecureSkipVerify),
+		Transport: &policyTransport{base: base, policy: p},
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if maxRedirects == 0 {
@@ -516,8 +615,18 @@ func NewHTTPClient(p Policy, timeout time.Duration, insecureSkipVerify bool) *ht
 			if len(via) > maxRedirects {
 				return fmt.Errorf("netguard: stopped after %d redirects", maxRedirects)
 			}
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil &&
+					strings.EqualFold(prev.URL.Scheme, "https") &&
+					!strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("%w: HTTPS to %s redirect downgrade forbidden", ErrBlockedAddress, strings.ToLower(req.URL.Scheme))
+				}
+			}
 			if _, err := p.ValidateURL(req.URL.String()); err != nil {
 				return err
+			}
+			if isCrossOriginRedirect(via, req.URL) {
+				stripSensitiveRedirectHeaders(req.Header)
 			}
 			return nil
 		},

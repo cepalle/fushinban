@@ -8,6 +8,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
@@ -32,6 +33,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/api"
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
@@ -326,6 +328,27 @@ define command {
 	if _, err := os.Stat(filepath.Join(dir3, "packs", "pack-custom-app.cfg")); err != nil {
 		t.Fatalf("expected pack-custom-app.cfg installed: %v", err)
 	}
+
+	// 6. M7: packs install routes through reg.Install (checks shinken.cfg cfg_dir=packs and collisions).
+	dirNoInclude := makeBaseCfgDir(t)
+	if err := os.WriteFile(filepath.Join(dirNoInclude, "shinken.cfg"), []byte("cfg_file=base.cfg\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"packs", "install", "--config-dir", dirNoInclude, "linux"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "cfg_dir=packs") {
+		t.Fatalf("expected shinken.cfg cfg_dir=packs error from reg.Install, got: %v", err)
+	}
+
+	dirCollision := makeBaseCfgDir(t)
+	if err := os.WriteFile(filepath.Join(dirCollision, "existing.cfg"), []byte("define command {\n\tcommand_name check_custom_app\n\tcommand_line builtin://check_dummy 0 Dup\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"packs", "install", "--packs-dir", customPacksDir, "--config-dir", dirCollision, "custom-app"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("expected collision error from reg.Install, got: %v", err)
+	}
 }
 
 func TestFailFast_MissingOrWeakJWTSecret(t *testing.T) {
@@ -418,17 +441,23 @@ func TestFailFast_EmptyRPCTokenOnNonLoopback(t *testing.T) {
 
 func TestParseRoleTokensAndAuthOptions(t *testing.T) {
 	// Empty / whitespace returns nil, nil.
-	if got, err := parseRoleTokens("   "); err != nil || got != nil {
-		t.Fatalf("parseRoleTokens(empty) = (%v, %v), want (nil, nil)", got, err)
+	if got, err := rpc.ParseRoleTokens("   "); err != nil || got != nil {
+		t.Fatalf("rpc.ParseRoleTokens(empty) = (%v, %v), want (nil, nil)", got, err)
 	}
 
 	// Valid multi-role parsing normalizes case and whitespace.
-	toks, err := parseRoleTokens(" Arbiter=tok-arb , scheduler=tok-sched, poller=tok-poll, , reactionner=tok-react, broker=tok-brk, receiver=tok-recv ")
+	toks, err := rpc.ParseRoleTokens(" Arbiter=tok-arb , scheduler=tok-sched, poller=tok-poll, , reactionner=tok-react, broker=tok-brk, receiver=tok-recv ")
 	if err != nil {
-		t.Fatalf("parseRoleTokens valid failed: %v", err)
+		t.Fatalf("rpc.ParseRoleTokens valid failed: %v", err)
 	}
 	if len(toks) != 6 || toks["arbiter"] != "tok-arb" || toks["scheduler"] != "tok-sched" || toks["receiver"] != "tok-recv" {
 		t.Fatalf("unexpected parsed role tokens: %v", toks)
+	}
+	if got := rpc.TokenForRole(toks, "scheduler", "fallback"); got != "tok-sched" {
+		t.Fatalf("TokenForRole(scheduler) = %q, want tok-sched", got)
+	}
+	if got := rpc.TokenForRole(nil, "scheduler", "fallback"); got != "fallback" {
+		t.Fatalf("TokenForRole(nil) = %q, want fallback", got)
 	}
 
 	// Invalid cases fail closed.
@@ -445,8 +474,8 @@ func TestParseRoleTokensAndAuthOptions(t *testing.T) {
 	}
 	for _, tc := range badInputs {
 		t.Run(tc.name, func(t *testing.T) {
-			if got, err := parseRoleTokens(tc.raw); err == nil {
-				t.Fatalf("parseRoleTokens(%q) succeeded with %v, want error", tc.raw, got)
+			if got, err := rpc.ParseRoleTokens(tc.raw); err == nil {
+				t.Fatalf("rpc.ParseRoleTokens(%q) succeeded with %v, want error", tc.raw, got)
 			}
 		})
 	}
@@ -584,12 +613,13 @@ func writeSelfSignedTestCert(t *testing.T) (certPath, keyPath string) {
 }
 
 func TestAddRetentionFlags_AllEnvVarsAndDefaults(t *testing.T) {
-	// 1. All 5 retention day env vars + interval explicitly set.
+	// 1. All 6 retention day env vars + interval explicitly set.
 	t.Setenv("SHINKEN_RETENTION_PERFDATA_DAYS", "14")
 	t.Setenv("SHINKEN_RETENTION_ROLLUP_DAYS", "180")
 	t.Setenv("SHINKEN_RETENTION_HISTORY_DAYS", "60")
 	t.Setenv("SHINKEN_RETENTION_NOTIFICATION_DAYS", "45")
 	t.Setenv("SHINKEN_RETENTION_AUDIT_DAYS", "730")
+	t.Setenv("SHINKEN_RETENTION_COMMENTS_DAYS", "30")
 	t.Setenv("SHINKEN_RETENTION_INTERVAL", "30m")
 
 	fs := newFlagSet("test-ret", &bytes.Buffer{})
@@ -598,24 +628,27 @@ func TestAddRetentionFlags_AllEnvVarsAndDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	pol := ret.Policy()
-	if pol.PerfdataDays != 14 || pol.HourlyRollupDays != 180 || pol.HistoryDays != 60 || pol.NotificationDays != 45 || pol.AuditDays != 730 {
+	if pol.PerfdataDays != 14 || pol.HourlyRollupDays != 180 || pol.HistoryDays != 60 || pol.NotificationDays != 45 || pol.AuditDays != 730 || pol.CommentsDays != 30 {
 		t.Fatalf("unexpected retention policy: %+v", pol)
 	}
 	if ret.Interval != 30*time.Minute {
 		t.Fatalf("retention interval = %v, want 30m", ret.Interval)
 	}
 
-	// 2. When SHINKEN_RETENTION_NOTIFICATION_DAYS is unset, NotificationDays defaults to HistoryDays.
+	// 2. When SHINKEN_RETENTION_NOTIFICATION_DAYS is unset, NotificationDays defaults to HistoryDays
+	//    and CommentsDays defaults to 90.
 	t.Setenv("SHINKEN_RETENTION_NOTIFICATION_DAYS", "")
 	t.Setenv("SHINKEN_RETENTION_HISTORY_DAYS", "120")
+	t.Setenv("SHINKEN_RETENTION_COMMENTS_DAYS", "")
 
 	fs2 := newFlagSet("test-ret-default-notif", &bytes.Buffer{})
 	ret2 := addRetentionFlags(fs2)
 	if err := fs2.Parse(nil); err != nil {
 		t.Fatal(err)
 	}
-	if got := ret2.Policy().NotificationDays; got != 120 {
-		t.Fatalf("NotificationDays = %d, want fallback to HistoryDays=120", got)
+	pol2 := ret2.Policy()
+	if pol2.NotificationDays != 120 || pol2.CommentsDays != 90 {
+		t.Fatalf("unexpected fallback policy: %+v (want NotificationDays=120, CommentsDays=90)", pol2)
 	}
 }
 
@@ -646,8 +679,7 @@ func TestAddAPIFlags_EnvVarsAndValidation(t *testing.T) {
 	t.Setenv("SHINKEN_OIDC_DISPLAY_NAME", "Corp SSO")
 
 	fs := newFlagSet("test-api", &bytes.Buffer{})
-	cfg := addAPIFlags(fs)
-	rpcSec := addRPCTokenAndTLSFlags(fs)
+	rpcSec, cfg := addRPCAndAPIFlags(fs)
 	if err := fs.Parse(nil); err != nil {
 		t.Fatal(err)
 	}
@@ -662,11 +694,11 @@ func TestAddAPIFlags_EnvVarsAndValidation(t *testing.T) {
 		t.Fatalf("unexpected tuning limits: sseUser=%d sseGlobal=%d scans=%d", cfg.MaxSSEPerUser, cfg.MaxSSEGlobal, cfg.MaxConcurrentScans)
 	}
 	// DevMode auto-enables AllowInsecureCookies even when SHINKEN_ALLOW_INSECURE_COOKIES=false.
-	if !cfg.effectiveAllowInsecureCookies() {
-		t.Fatal("expected effectiveAllowInsecureCookies=true when DevMode=true")
+	if !cfg.effectiveAllowInsecureCookies() || !rpcSec.DevMode || !rpcSec.AllowInsecureRPC {
+		t.Fatal("expected shared DevMode/AllowInsecureRPC and effectiveAllowInsecureCookies=true")
 	}
-	if rpcSec.MetricsToken != "prom-secret" || !cfg.ProtectMetrics {
-		t.Fatalf("unexpected metrics settings: token=%q protect=%v", rpcSec.MetricsToken, cfg.ProtectMetrics)
+	if rpcSec.MetricsToken != "prom-secret" || cfg.effectiveMetricsToken() != "prom-secret" || !cfg.ProtectMetrics {
+		t.Fatalf("unexpected metrics settings: rpcToken=%q apiToken=%q protect=%v", rpcSec.MetricsToken, cfg.effectiveMetricsToken(), cfg.ProtectMetrics)
 	}
 
 	proxies, apiTLS, _, err := cfg.validateAndPrepare(nil)
@@ -735,7 +767,8 @@ func TestAddLivestatusNSCAAndDBFlags(t *testing.T) {
 		t.Fatalf("livestatus prepare failed: cidrs=%v tls=%v err=%v", cidrs, tlsCfg, err)
 	}
 
-	// Mismatched NSCA TLS cert without key fails closed.
+	// Mismatched NSCA TLS cert without key fails closed; default addr is loopback 127.0.0.1:5667.
+	t.Setenv("SHINKEN_NSCA_ADDR", "")
 	nscaFS := newFlagSet("test-nsca", &bytes.Buffer{})
 	nscaCfg := addNSCAFlags(nscaFS)
 	if err := nscaFS.Parse([]string{"--nsca-tls-cert", "/tmp/only-cert.pem"}); err != nil {
@@ -745,19 +778,66 @@ func TestAddLivestatusNSCAAndDBFlags(t *testing.T) {
 		t.Fatal("expected error when only --nsca-tls-cert is provided without --nsca-tls-key")
 	}
 
-	// DB auto-migrate default respects caller default and SHINKEN_AUTO_MIGRATE override.
+	nscaDefaultFS := newFlagSet("test-nsca-default", &bytes.Buffer{})
+	os.Unsetenv("SHINKEN_NSCA_ADDR")
+	nscaDef := addNSCAFlags(nscaDefaultFS)
+	if err := nscaDefaultFS.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if nscaDef.Addr != nsca.DefaultListenAddr {
+		t.Fatalf("default nsca addr = %q, want %q", nscaDef.Addr, nsca.DefaultListenAddr)
+	}
+
+	// DB auto-migrate default respects caller default and SHINKEN_AUTO_MIGRATE override,
+	// plus pool sizing / PgBouncer transaction pool flags and role defaults.
 	dbFS1 := newFlagSet("test-db-arbiter", &bytes.Buffer{})
 	dbArb := addDBFlags(dbFS1, false)
 	_ = dbFS1.Parse(nil)
 	if dbArb.AutoMigrate {
 		t.Fatal("expected Arbiter AutoMigrate default false")
 	}
+	arbOpts, err := dbArb.openOptions(dbRoleArbiter, true)
+	if err != nil || arbOpts.MaxConns != 4 || arbOpts.MinConns != 1 || arbOpts.ManagePartitions == nil || *arbOpts.ManagePartitions || !arbOpts.DisableOutputCodec || arbOpts.PgBouncerTransactionPool {
+		t.Fatalf("unexpected Arbiter DB options: %+v err=%v", arbOpts, err)
+	}
+	schedOpts, err := dbArb.openOptions(dbRoleScheduler, true)
+	if err != nil || schedOpts.MaxConns != 6 || schedOpts.MinConns != 1 || schedOpts.ManagePartitions == nil || *schedOpts.ManagePartitions {
+		t.Fatalf("unexpected Scheduler DB options: %+v err=%v", schedOpts, err)
+	}
+	brkOpts, err := dbArb.openOptions(dbRoleBroker, false)
+	if err != nil || brkOpts.MaxConns != 16 || brkOpts.MinConns != 4 || brkOpts.ManagePartitions == nil || !*brkOpts.ManagePartitions {
+		t.Fatalf("unexpected Broker DB options: %+v err=%v", brkOpts, err)
+	}
+	aioOpts, err := dbArb.openOptions(dbRoleAllInOne, false)
+	if err != nil || aioOpts.MaxConns != 0 || aioOpts.MinConns != 0 || aioOpts.ManagePartitions == nil || !*aioOpts.ManagePartitions {
+		t.Fatalf("unexpected AllInOne DB options: %+v err=%v", aioOpts, err)
+	}
+
 	t.Setenv("SHINKEN_AUTO_MIGRATE", "true")
+	t.Setenv("SHINKEN_DB_MAX_CONNS", "12")
+	t.Setenv("SHINKEN_DB_MIN_CONNS", "3")
+	t.Setenv("SHINKEN_DB_PGBOUNCER_TX_POOL", "true")
 	dbFS2 := newFlagSet("test-db-arbiter-env", &bytes.Buffer{})
 	dbArbEnv := addDBFlags(dbFS2, false)
 	_ = dbFS2.Parse(nil)
-	if !dbArbEnv.AutoMigrate {
-		t.Fatal("expected SHINKEN_AUTO_MIGRATE=true to override default")
+	if !dbArbEnv.AutoMigrate || dbArbEnv.MaxConns != 12 || dbArbEnv.MinConns != 3 || !dbArbEnv.PgBouncerTransactionPool {
+		t.Fatalf("unexpected env-overridden dbFlags: %+v", dbArbEnv)
+	}
+	customOpts, err := dbArbEnv.openOptions(dbRoleArbiter, true)
+	if err != nil || customOpts.MaxConns != 12 || customOpts.MinConns != 3 || !customOpts.PgBouncerTransactionPool {
+		t.Fatalf("unexpected env-overridden openOptions: %+v err=%v", customOpts, err)
+	}
+
+	// MinConns clamps to MaxConns when role default MinConns exceeds explicit MaxConns.
+	clampedOpts, err := (&dbFlags{MaxConns: 2}).openOptions(dbRoleBroker, false)
+	if err != nil || clampedOpts.MaxConns != 2 || clampedOpts.MinConns != 2 {
+		t.Fatalf("expected MinConns clamped to 2, got %+v err=%v", clampedOpts, err)
+	}
+	if _, err := (&dbFlags{MaxConns: -1}).openOptions(dbRoleArbiter, true); err == nil {
+		t.Fatal("expected error for negative --db-max-conns")
+	}
+	if _, err := (&dbFlags{MinConns: -1}).openOptions(dbRoleArbiter, true); err == nil {
+		t.Fatal("expected error for negative --db-min-conns")
 	}
 }
 
@@ -825,6 +905,31 @@ func TestFailClosed_PartialRPCAndAPITLSConfig(t *testing.T) {
 	if _, err := prepareOptionalServerTLS("/nonexistent/cert.pem", "/nonexistent/key.pem", "", "api"); err == nil {
 		t.Fatal("expected prepareOptionalServerTLS to fail closed for nonexistent files")
 	}
+
+	// H22: HTTP RPC server TLS uses VerifyClientCertIfGiven (for kubelet HTTPS health probes),
+	// whereas raw TCP optional TLS (Livestatus/NSCA) uses RequireAndVerifyClientCert when CA is set.
+	certPath, keyPath := writeSelfSignedTestCert(t)
+	rpcTLS, err := prepareServerTLS(rpc.TLSConfig{CertFile: certPath, KeyFile: keyPath, CAFile: certPath})
+	if err != nil {
+		t.Fatalf("prepareServerTLS mTLS failed: %v", err)
+	}
+	if rpcTLS.ClientAuth != tls.VerifyClientCertIfGiven {
+		t.Fatalf("prepareServerTLS ClientAuth = %v, want VerifyClientCertIfGiven", rpcTLS.ClientAuth)
+	}
+	tcpMTLS, err := prepareOptionalServerTLS(certPath, keyPath, certPath, "livestatus")
+	if err != nil {
+		t.Fatalf("prepareOptionalServerTLS mTLS failed: %v", err)
+	}
+	if tcpMTLS.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatalf("prepareOptionalServerTLS mTLS ClientAuth = %v, want RequireAndVerifyClientCert", tcpMTLS.ClientAuth)
+	}
+	apiOnlyTLS, err := prepareOptionalServerTLS(certPath, keyPath, "", "api")
+	if err != nil {
+		t.Fatalf("prepareOptionalServerTLS server-only failed: %v", err)
+	}
+	if apiOnlyTLS.ClientAuth != tls.NoClientCert {
+		t.Fatalf("prepareOptionalServerTLS server-only ClientAuth = %v, want NoClientCert", apiOnlyTLS.ClientAuth)
+	}
 }
 
 func TestArbiterFlags_EnvFallbacks(t *testing.T) {
@@ -860,16 +965,32 @@ func TestArbiterFlags_EnvFallbacks(t *testing.T) {
 	if !envBool("SHINKEN_READ_ONLY_CONFIG", false) {
 		t.Fatal("SHINKEN_READ_ONLY_CONFIG fallback not read")
 	}
+
+	// C4: --peer-arbiter flag is deleted and spare arbiter without --database-url fails fast.
+	t.Setenv("SHINKEN_RPC_TLS_CA", "")
+	t.Setenv("SHINKEN_DATABASE_URL", "")
+	stdout.Reset()
+	stderr.Reset()
+	var uErr usageError
+	if err := run([]string{"arbiter", "--listen", "127.0.0.1:0", "--peer-arbiter", "http://arbiter:7770"}, &stdout, &stderr); err == nil || !errors.As(err, &uErr) {
+		t.Fatalf("expected usageError for removed --peer-arbiter flag, got %T: %v", err, err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if err := run([]string{"arbiter", "--listen", "127.0.0.1:0", "--spare"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "--database-url") {
+		t.Fatalf("expected fail-fast --database-url error for arbiter --spare, got: %v", err)
+	}
 }
 
 func TestDaemonNewTuningFlagsParseWithoutConflict(t *testing.T) {
 	cases := [][]string{
-		{"scheduler", "--listen", "127.0.0.1:0", "--heartbeat-lease-ttl", "10s", "--database-url", "", "--rpc-role-tokens", "arbiter=tok-a", "--log-format", "invalid"},
-		{"poller", "--listen", "127.0.0.1:0", "--drain-timeout", "3s", "--allow-loopback-probes", "--rpc-role-tokens", "scheduler=tok-s", "--log-format", "invalid"},
+		{"arbiter", "--listen", "127.0.0.1:0", "--db-max-conns", "4", "--db-min-conns", "1", "--db-pgbouncer-tx-pool", "--rpc-role-tokens", "arbiter=tok-a", "--log-format", "invalid"},
+		{"scheduler", "--listen", "127.0.0.1:0", "--heartbeat-lease-ttl", "10s", "--database-url", "", "--db-max-conns", "6", "--db-min-conns", "1", "--db-pgbouncer-tx-pool", "--rpc-role-tokens", "arbiter=tok-a", "--log-format", "invalid"},
+		{"poller", "--listen", "127.0.0.1:0", "--drain-timeout", "3s", "--allow-loopback-probes", "--credentials-dir", t.TempDir(), "--rpc-role-tokens", "scheduler=tok-s", "--log-format", "invalid"},
 		{"reactionner", "--listen", "127.0.0.1:0", "--drain-timeout", "4s", "--rpc-role-tokens", "scheduler=tok-s", "--log-format", "invalid"},
 		{"receiver", "--listen", "127.0.0.1:0", "--rpc-role-tokens", "arbiter=tok-a", "--log-format", "invalid"},
-		{"broker", "--listen", "127.0.0.1:0", "--modules", "audit-log,json-file", "--json-file-path", filepath.Join(t.TempDir(), "broks.jsonl"), "--module-config", "audit-log.mode=compact", "--ingest-lease-ttl", "8s", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
-		{"all-in-one", "--modules", "audit-log,json-file", "--json-file-path", filepath.Join(t.TempDir(), "aio.jsonl"), "--read-only-config", "--allow-loopback-probes", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
+		{"broker", "--listen", "127.0.0.1:0", "--modules", "audit-log,json-file", "--json-file-path", filepath.Join(t.TempDir(), "broks.jsonl"), "--module-config", "audit-log.mode=compact", "--ingest-lease-ttl", "8s", "--db-max-conns", "16", "--db-min-conns", "4", "--db-pgbouncer-tx-pool", "--retention-comments-days", "45", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
+		{"all-in-one", "--modules", "audit-log,json-file", "--json-file-path", filepath.Join(t.TempDir(), "aio.jsonl"), "--read-only-config", "--allow-loopback-probes", "--credentials-dir", t.TempDir(), "--db-max-conns", "10", "--db-min-conns", "2", "--db-pgbouncer-tx-pool", "--retention-comments-days", "45", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -950,13 +1071,13 @@ func TestNewHTTPServer_Timeouts(t *testing.T) {
 	h := http.NewServeMux()
 	sseSrv := newHTTPServer(":8090", h, nil)
 	if sseSrv.ReadHeaderTimeout != 5*time.Second || sseSrv.ReadTimeout != 30*time.Second ||
-		sseSrv.IdleTimeout != 90*time.Second || sseSrv.MaxHeaderBytes != 1<<20 || sseSrv.WriteTimeout != 60*time.Second {
+		sseSrv.IdleTimeout != 90*time.Second || sseSrv.MaxHeaderBytes != 1<<20 || sseSrv.WriteTimeout != 0 {
 		t.Fatalf("unexpected SSE server timeouts: %+v", sseSrv)
 	}
 
 	rpcSrv := newHTTPServer(":7770", h, nil)
 	if rpcSrv.ReadHeaderTimeout != 5*time.Second || rpcSrv.ReadTimeout != 30*time.Second ||
-		rpcSrv.IdleTimeout != 90*time.Second || rpcSrv.MaxHeaderBytes != 1<<20 || rpcSrv.WriteTimeout != 60*time.Second {
+		rpcSrv.IdleTimeout != 90*time.Second || rpcSrv.MaxHeaderBytes != 1<<20 || rpcSrv.WriteTimeout != 0 {
 		t.Fatalf("unexpected RPC server timeouts: %+v", rpcSrv)
 	}
 }
@@ -993,13 +1114,14 @@ func TestShutdownServersConcurrentlyAndOrderedLifecycle(t *testing.T) {
 	<-started
 
 	t0 := time.Now()
-	shutdownServersConcurrently(150*time.Millisecond, s1, s2)
+	shutdownServersConcurrently(context.Background(), 150*time.Millisecond, s1, s2)
 	elapsed := time.Since(t0)
 	if elapsed >= 280*time.Millisecond {
 		t.Fatalf("expected concurrent shutdown in ~150ms, took %v (sequential starvation?)", elapsed)
 	}
 
-	// 2. runOrderedLifecycle stops listeners strictly BEFORE cancelling daemonCtx.
+	// 2. runOrderedLifecycle runs preShutdownDrain strictly BEFORE stopping listeners,
+	//    and stops listeners strictly BEFORE cancelling daemonCtx.
 	var (
 		mu     sync.Mutex
 		events []string
@@ -1014,7 +1136,11 @@ func TestShutdownServersConcurrentlyAndOrderedLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := newHTTPServer(ln.Addr().String(), http.NewServeMux(), nil)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := newHTTPServer(ln.Addr().String(), mux, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 
 	auxStarted := make(chan struct{})
@@ -1038,6 +1164,23 @@ func TestShutdownServersConcurrentlyAndOrderedLifecycle(t *testing.T) {
 				record("daemon_stopped")
 				return nil
 			},
+			func(drainCtx context.Context) {
+				req, reqErr := http.NewRequestWithContext(drainCtx, http.MethodGet, "http://"+ln.Addr().String()+"/ping", nil)
+				if reqErr != nil {
+					t.Errorf("build pre-shutdown ping request: %v", reqErr)
+					return
+				}
+				resp, doErr := http.DefaultClient.Do(req)
+				if doErr != nil {
+					t.Errorf("expected HTTP server still reachable during preShutdownDrain, got: %v", doErr)
+					return
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					t.Errorf("expected 200 OK during preShutdownDrain, got %d", resp.StatusCode)
+				}
+				record("pre_shutdown_drain")
+			},
 			time.Second,
 		)
 	}()
@@ -1051,8 +1194,8 @@ func TestShutdownServersConcurrentlyAndOrderedLifecycle(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(events) != 2 || events[0] != "aux_stopped" || events[1] != "daemon_stopped" {
-		t.Fatalf("expected ordered shutdown [aux_stopped daemon_stopped], got %v", events)
+	if len(events) != 3 || events[0] != "pre_shutdown_drain" || events[1] != "aux_stopped" || events[2] != "daemon_stopped" {
+		t.Fatalf("expected ordered shutdown [pre_shutdown_drain aux_stopped daemon_stopped], got %v", events)
 	}
 }
 
@@ -1272,9 +1415,9 @@ func TestFailClosed_NSCANonLoopback(t *testing.T) {
 		}
 	}
 
-	// Non-loopback allowed when AllowedCIDRs is set.
-	if cidrs, _, err := (&nscaFlags{Addr: "0.0.0.0:5667", AllowedCIDRs: "10.0.0.0/8,192.168.1.10"}).prepare(); err != nil || len(cidrs) != 2 {
-		t.Fatalf("expected non-loopback allowed with CIDR list, got cidrs=%v err=%v", cidrs, err)
+	// Non-loopback with ONLY AllowedCIDRs (no TLS, no AllowInsecureNSCA) MUST fail closed (H18).
+	if _, _, err := (&nscaFlags{Addr: "0.0.0.0:5667", AllowedCIDRs: "10.0.0.0/8,192.168.1.10"}).prepare(); err == nil || !strings.Contains(err.Error(), "SHINKEN_ALLOW_INSECURE_NSCA") {
+		t.Fatalf("expected non-loopback NSCA with CIDR allowlist alone (no TLS) to fail closed, got err=%v", err)
 	}
 
 	// Invalid CIDR fails closed.
@@ -1282,10 +1425,13 @@ func TestFailClosed_NSCANonLoopback(t *testing.T) {
 		t.Fatalf("expected invalid --nsca-allowed-cidrs error, got %v", err)
 	}
 
-	// Non-loopback allowed with mTLS CA + cert/key.
+	// Non-loopback allowed with TLS cert/key (with or without AllowedCIDRs and mTLS CA).
 	certPath, keyPath := writeSelfSignedTestCert(t)
-	if _, tlsCfg, err := (&nscaFlags{Addr: "0.0.0.0:5667", TLSCert: certPath, TLSKey: keyPath, TLSCA: certPath}).prepare(); err != nil || tlsCfg == nil {
-		t.Fatalf("expected non-loopback allowed with mTLS CA, got tlsCfg=%v err=%v", tlsCfg, err)
+	if cidrs, tlsCfg, err := (&nscaFlags{Addr: "0.0.0.0:5667", AllowedCIDRs: "10.0.0.0/8,192.168.1.10", TLSCert: certPath, TLSKey: keyPath}).prepare(); err != nil || len(cidrs) != 2 || tlsCfg == nil {
+		t.Fatalf("expected non-loopback allowed with TLS + CIDR list, got cidrs=%v tlsCfg=%v err=%v", cidrs, tlsCfg, err)
+	}
+	if _, tlsCfg, err := (&nscaFlags{Addr: "0.0.0.0:5667", TLSCert: certPath, TLSKey: keyPath, TLSCA: certPath}).prepare(); err != nil || tlsCfg == nil || tlsCfg.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatalf("expected non-loopback allowed with strict mTLS CA, got tlsCfg=%v err=%v", tlsCfg, err)
 	}
 
 	// Non-loopback allowed with explicit AllowInsecureNSCA.
@@ -1562,6 +1708,7 @@ func TestRunOrderedLifecycle_EarlyNilExitAndInstantSSEShutdownAndDrainBound(t *t
 				},
 			}},
 			func(context.Context) error { return nil },
+			nil,
 			time.Second,
 		)
 		if err != nil {
@@ -1592,6 +1739,7 @@ func TestRunOrderedLifecycle_EarlyNilExitAndInstantSSEShutdownAndDrainBound(t *t
 				close(daemonCanceled)
 				return nil
 			},
+			nil,
 			time.Second,
 		)
 		if err != nil {
@@ -1629,7 +1777,7 @@ func TestRunOrderedLifecycle_EarlyNilExitAndInstantSSEShutdownAndDrainBound(t *t
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			done <- runOrderedLifecycle(ctx, []managedHTTPServer{{srv: srv, ln: ln}}, nil, nil, 5*time.Second)
+			done <- runOrderedLifecycle(ctx, []managedHTTPServer{{srv: srv, ln: ln}}, nil, nil, nil, 5*time.Second)
 		}()
 
 		clientDone := make(chan struct{})
@@ -1675,6 +1823,7 @@ func TestRunOrderedLifecycle_EarlyNilExitAndInstantSSEShutdownAndDrainBound(t *t
 				<-release
 				return nil
 			},
+			nil,
 			50*time.Millisecond,
 		)
 		elapsed := time.Since(t0)

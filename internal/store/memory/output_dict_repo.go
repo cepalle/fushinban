@@ -134,12 +134,12 @@ func (s *Store) prepareOutput(hostHint, familyKey, out, longOut string, unchange
 	return p
 }
 
-func (s *Store) decodeStoredLong(sl storedLongOutput) string {
+func (s *Store) decodeStoredLong(ctx context.Context, sl storedLongOutput) string {
 	if len(sl.blob) > 0 {
 		if s.outputCodec == nil {
 			return ""
 		}
-		decoded, err := s.outputCodec.Decode(context.Background(), sl.dictID, sl.blob)
+		decoded, err := s.outputCodec.Decode(ctx, sl.dictID, sl.blob)
 		if err != nil {
 			slog.Warn("memory store failed to decode stored long_output", "dict_id", sl.dictID, "err", err)
 			return ""
@@ -152,30 +152,22 @@ func (s *Store) decodeStoredLong(sl storedLongOutput) string {
 	return ""
 }
 
-func (s *Store) materializeHostLocked(h domain.HostStatus, omitLongOutput bool) domain.HostStatus {
+func (s *Store) materializeHostLocked(h domain.HostStatus) domain.HostStatus {
 	out := *h.Clone()
 	if c, ok := s.hostOutputs[out.Name]; ok {
 		out.Output = c.String()
 	}
-	if omitLongOutput {
-		out.LongOutput = ""
-	} else if sl, ok := s.hostLongOutputs[out.Name]; ok && sl.isStored() {
-		out.LongOutput = s.decodeStoredLong(sl)
-	}
+	out.LongOutput = ""
 	return out
 }
 
-func (s *Store) materializeServiceLocked(svc domain.ServiceStatus, omitLongOutput bool) domain.ServiceStatus {
+func (s *Store) materializeServiceLocked(svc domain.ServiceStatus) domain.ServiceStatus {
 	out := *svc.Clone()
 	k := out.Key()
 	if c, ok := s.svcOutputs[k]; ok {
 		out.Output = c.String()
 	}
-	if omitLongOutput {
-		out.LongOutput = ""
-	} else if sl, ok := s.svcLongOutputs[k]; ok && sl.isStored() {
-		out.LongOutput = s.decodeStoredLong(sl)
-	}
+	out.LongOutput = ""
 	return out
 }
 
@@ -201,8 +193,8 @@ func (s *Store) OutputCodec() *outputcodec.Codec {
 // CompactedOutputPrivateBytes returns the total private bytes retained for host and service
 // outputs and long outputs across compressed blobs, compacted template entries, and inline strings.
 func (s *Store) CompactedOutputPrivateBytes() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 
 	total := 0
 	for _, sl := range s.hostLongOutputs {
@@ -230,7 +222,10 @@ func (s *Store) CompactedOutputPrivateBytes() int {
 // rollback windows), and stores a cloned copy of dict.
 // Saving an existing ID with a different ContentSHA256 returns store.ErrConflict; saving the same
 // hash refreshes LastUsedAt while preserving CreatedAt.
-func (s *Store) SaveOutputDictionary(_ context.Context, dict outputcodec.Dictionary) error {
+func (s *Store) SaveOutputDictionary(ctx context.Context, dict outputcodec.Dictionary) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	if dict.ID <= 0 {
 		return fmt.Errorf("%w: output dictionary id must be positive, got %d", store.ErrValidation, dict.ID)
 	}
@@ -314,7 +309,10 @@ func (s *Store) SaveOutputDictionary(_ context.Context, dict outputcodec.Diction
 }
 
 // GetOutputDictionary returns a cloned copy of the stored dictionary for dictID, or store.ErrNotFound.
-func (s *Store) GetOutputDictionary(_ context.Context, dictID int32) (*outputcodec.Dictionary, error) {
+func (s *Store) GetOutputDictionary(ctx context.Context, dictID int32) (*outputcodec.Dictionary, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	s.dictMu.RLock()
 	d, ok := s.outputDicts[dictID]
 	s.dictMu.RUnlock()
@@ -326,7 +324,10 @@ func (s *Store) GetOutputDictionary(_ context.Context, dictID int32) (*outputcod
 }
 
 // ListOutputDictionaries returns cloned dictionaries ordered by CreatedAt ASC, ID ASC.
-func (s *Store) ListOutputDictionaries(_ context.Context) ([]outputcodec.Dictionary, error) {
+func (s *Store) ListOutputDictionaries(ctx context.Context) ([]outputcodec.Dictionary, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	s.dictMu.RLock()
 	out := make([]outputcodec.Dictionary, 0, len(s.outputDicts))
 	for _, d := range s.outputDicts {
@@ -350,7 +351,10 @@ func (s *Store) ListOutputDictionaries(_ context.Context) ([]outputcodec.Diction
 }
 
 // ListOutputDictionaryMeta returns dictionary metadata (without copying Bytes) ordered by CreatedAt ASC, ID ASC.
-func (s *Store) ListOutputDictionaryMeta(_ context.Context) ([]outputcodec.Dictionary, error) {
+func (s *Store) ListOutputDictionaryMeta(ctx context.Context) ([]outputcodec.Dictionary, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	s.dictMu.RLock()
 	out := make([]outputcodec.Dictionary, 0, len(s.outputDicts))
 	for _, d := range s.outputDicts {
@@ -375,7 +379,10 @@ func (s *Store) ListOutputDictionaryMeta(_ context.Context) ([]outputcodec.Dicti
 }
 
 // TouchOutputDictionary refreshes LastUsedAt for dictID if present. Missing IDs are a no-op.
-func (s *Store) TouchOutputDictionary(_ context.Context, dictID int32) error {
+func (s *Store) TouchOutputDictionary(ctx context.Context, dictID int32) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	s.dictMu.Lock()
 	if d, ok := s.outputDicts[dictID]; ok {
 		d.LastUsedAt = time.Now().UTC()
@@ -387,35 +394,38 @@ func (s *Store) TouchOutputDictionary(_ context.Context, dictID int32) error {
 
 // DeleteOutputDictionary deletes an unreferenced dictionary (returning ErrConflict if referenced
 // by live host/service status entries, or ErrNotFound if absent) and evicts it from codec cache.
-func (s *Store) DeleteOutputDictionary(_ context.Context, dictID int32) error {
+func (s *Store) DeleteOutputDictionary(ctx context.Context, dictID int32) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	if dictID <= 0 {
 		return fmt.Errorf("%w: output dictionary id must be positive, got %d", store.ErrValidation, dictID)
 	}
-	// Lock order invariant: always acquire s.mu before s.dictMu.
-	s.mu.RLock()
+	// Lock order invariant: always acquire stateMu before dictMu.
+	s.stateMu.RLock()
 	s.dictMu.Lock()
 	if _, ok := s.outputDicts[dictID]; !ok {
 		s.dictMu.Unlock()
-		s.mu.RUnlock()
+		s.stateMu.RUnlock()
 		return store.ErrNotFound
 	}
 	for _, sl := range s.hostLongOutputs {
 		if len(sl.blob) > 0 && sl.dictID == dictID {
 			s.dictMu.Unlock()
-			s.mu.RUnlock()
+			s.stateMu.RUnlock()
 			return fmt.Errorf("%w: output dictionary %d is still referenced by live host status", store.ErrConflict, dictID)
 		}
 	}
 	for _, sl := range s.svcLongOutputs {
 		if len(sl.blob) > 0 && sl.dictID == dictID {
 			s.dictMu.Unlock()
-			s.mu.RUnlock()
+			s.stateMu.RUnlock()
 			return fmt.Errorf("%w: output dictionary %d is still referenced by live service status", store.ErrConflict, dictID)
 		}
 	}
 	delete(s.outputDicts, dictID)
 	s.dictMu.Unlock()
-	s.mu.RUnlock()
+	s.stateMu.RUnlock()
 	if s.outputCodec != nil {
 		s.outputCodec.EvictDictionary(dictID)
 	}

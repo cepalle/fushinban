@@ -84,6 +84,75 @@ Inter-daemon RPC URL scheme (http or https when mTLS is enabled).
 {{- end }}
 
 {{/*
+Kubernetes httpGet probe scheme for inter-daemon RPC ports (HTTP or HTTPS).
+*/}}
+{{- define "shinken-go.rpcProbeScheme" -}}
+{{- if .Values.rpcTLS.enabled -}}HTTPS{{- else -}}HTTP{{- end -}}
+{{- end }}
+
+{{/*
+Standard HTTP /healthz (startup/liveness) and /readyz (readiness) probes on daemon RPC port.
+*/}}
+{{- define "shinken-go.rpcProbes" -}}
+{{- $scheme := include "shinken-go.rpcProbeScheme" . -}}
+startupProbe:
+  httpGet:
+    path: /healthz
+    port: rpc
+    scheme: {{ $scheme }}
+  periodSeconds: 2
+  failureThreshold: 30
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: rpc
+    scheme: {{ $scheme }}
+  initialDelaySeconds: 5
+  periodSeconds: 10
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: rpc
+    scheme: {{ $scheme }}
+  initialDelaySeconds: 3
+  periodSeconds: 5
+{{- end }}
+
+{{/*
+Lightweight wait-and-migrate initContainer for bundled PostgreSQL fresh installs when
+migrateJob.enabled is true (prevents `helm install --wait` deadlocks while keeping
+SHINKEN_AUTO_MIGRATE="false" on runtime Brokers; `shinken migrate` is advisory-locked
+and idempotent across concurrent pod starts).
+*/}}
+{{- define "shinken-go.waitAndMigrateInitContainer" -}}
+- name: wait-and-migrate
+  image: {{ include "shinken-go.backendImage" . | quote }}
+  imagePullPolicy: {{ .Values.images.backend.pullPolicy }}
+  securityContext:
+    {{- toYaml .Values.containerSecurityContext | nindent 4 }}
+  command:
+    - /bin/sh
+    - -ec
+    - |
+      i=0
+      until /app/shinken migrate; do
+        i=$((i + 1))
+        if [ "$i" -ge 15 ]; then
+          echo "wait-and-migrate: exceeded retry limit waiting for PostgreSQL" >&2
+          exit 1
+        fi
+        sleep 2
+      done
+  env:
+    {{- include "shinken-go.databaseEnv" . | nindent 4 }}
+  volumeMounts:
+    - name: tmp
+      mountPath: /tmp
+  resources:
+    {{- toYaml .Values.migrateJob.resources | nindent 4 }}
+{{- end }}
+
+{{/*
 Comma-separated primary (+ spare when enabled) Arbiter RPC URLs.
 */}}
 {{- define "shinken-go.arbiterURLs" -}}
@@ -283,6 +352,9 @@ Returns comma-separated list of offending value paths (empty string when all sec
 {{- if or (not .Values.security.rpcToken) (hasPrefix "change-me-" .Values.security.rpcToken) -}}
   {{- $bad = append $bad "security.rpcToken" -}}
 {{- end -}}
+{{- if and .Values.security.rpcRoleTokens (contains "change-me-" .Values.security.rpcRoleTokens) -}}
+  {{- $bad = append $bad "security.rpcRoleTokens" -}}
+{{- end -}}
 {{- if or (not .Values.security.jwtSecret) (hasPrefix "change-me-" .Values.security.jwtSecret) (lt (len .Values.security.jwtSecret) 32) -}}
   {{- $bad = append $bad "security.jwtSecret" -}}
 {{- end -}}
@@ -322,6 +394,12 @@ Fail rendering when security.strictSecrets is true and insecure default credenti
     {{- $missingCfg = append $missingCfg "oidc.redirectURL" -}}
   {{- end -}}
 {{- end -}}
+{{- if and .Values.ingress.enabled (not (trim (default "" .Values.security.trustedProxies))) -}}
+  {{- $missingCfg = append $missingCfg "security.trustedProxies" -}}
+{{- end -}}
+{{- if and .Values.receiver.nsca.enabled (not (and .Values.receiver.nsca.tls.enabled .Values.receiver.nsca.tls.secretName)) -}}
+  {{- $missingCfg = append $missingCfg "receiver.nsca.tls.enabled+secretName (non-loopback NSCA requires TLS under strictSecrets)" -}}
+{{- end -}}
 {{- if and (not .Values.postgresql.enabled) (not (and .Values.postgresql.externalSecretRef .Values.postgresql.externalSecretRef.name)) (not .Values.postgresql.externalUrl) -}}
   {{- $missingCfg = append $missingCfg "postgresql.externalSecretRef.name or postgresql.externalUrl" -}}
 {{- end -}}
@@ -344,7 +422,7 @@ Fail rendering when security.strictSecrets is true and insecure default credenti
 {{- end }}
 
 {{/*
-Schedulers refuse to start without the database, which prevents alerts from being sent twice.
+Schedulers and HA/ephemeral-writable Arbiters require the database.
 */}}
 {{- define "shinken-go.validateDatabase" -}}
 {{- $old := .Values.scheduler.database | default dict -}}
@@ -353,6 +431,12 @@ Schedulers refuse to start without the database, which prevents alerts from bein
 {{- end -}}
 {{- if not (include "shinken-go.databaseEnv" .) -}}
 {{- fail "No database is configured, and Schedulers need one. Set postgresql.enabled=true, postgresql.externalSecretRef.name or postgresql.externalUrl." -}}
+{{- end -}}
+{{- if and (not .Values.arbiter.database.enabled) .Values.arbiter.spare.enabled -}}
+{{- fail "arbiter.database.enabled=false is forbidden when arbiter.spare.enabled=true: Arbiter HA leader election (PostgreSQL LeaseStore) and canonical config sync require a database. Set arbiter.database.enabled=true or disable arbiter.spare.enabled." -}}
+{{- end -}}
+{{- if and (not .Values.arbiter.database.enabled) (not .Values.arbiter.readOnlyConfig) (not .Values.arbiter.persistence.enabled) -}}
+{{- fail "arbiter.database.enabled=false is forbidden when arbiter.readOnlyConfig=false and arbiter.persistence.enabled=false: live config edits on an emptyDir volume would be lost on pod restart. Enable arbiter.database.enabled=true, arbiter.persistence.enabled=true, or set arbiter.readOnlyConfig=true." -}}
 {{- end -}}
 {{- end }}
 
@@ -391,7 +475,7 @@ mkdir -p /etc/shinken/config/packs
 
 {{/*
 Enforce single-replica invariant for active/spare Arbiter and Scheduler Deployments,
-and prevent Multi-Attach deadlocks when sharing a ReadWriteOnce PVC with arbiter spare.
+and ensure primary and spare Arbiters never share the same PVC claim.
 */}}
 {{- define "shinken-go.validateReplicas" -}}
 {{- if gt (int .Values.arbiter.primary.replicas) 1 -}}
@@ -400,8 +484,10 @@ and prevent Multi-Attach deadlocks when sharing a ReadWriteOnce PVC with arbiter
 {{- if and .Values.arbiter.spare.enabled (gt (int .Values.arbiter.spare.replicas) 1) -}}
 {{- fail (printf "arbiter.spare.replicas must be <= 1 (got %v)." .Values.arbiter.spare.replicas) -}}
 {{- end -}}
-{{- if and (not .Values.arbiter.readOnlyConfig) .Values.arbiter.persistence.enabled (has "ReadWriteOnce" .Values.arbiter.persistence.accessModes) .Values.arbiter.spare.enabled -}}
-{{- fail "arbiter.spare.enabled=true cannot share a ReadWriteOnce PVC when arbiter.readOnlyConfig=false (Multi-Attach deadlock). Use ReadWriteMany accessModes, set arbiter.readOnlyConfig=true, or disable arbiter.spare.enabled." -}}
+{{- if and (not .Values.arbiter.readOnlyConfig) .Values.arbiter.persistence.enabled .Values.arbiter.spare.enabled .Values.arbiter.persistence.existingClaim -}}
+  {{- if or (not .Values.arbiter.persistence.spareExistingClaim) (eq .Values.arbiter.persistence.spareExistingClaim .Values.arbiter.persistence.existingClaim) -}}
+  {{- fail "arbiter.persistence.spareExistingClaim must be set to a distinct PVC claim from arbiter.persistence.existingClaim when arbiter.spare.enabled=true (Arbiters must not share a PVC; PostgreSQL canonical config sync handles HA replication)." -}}
+  {{- end -}}
 {{- end -}}
 {{- if gt (int .Values.scheduler.primary.replicas) 1 -}}
 {{- fail (printf "scheduler.primary.replicas must be <= 1 (got %v); use scheduler.spare.enabled=true for HA failover." .Values.scheduler.primary.replicas) -}}

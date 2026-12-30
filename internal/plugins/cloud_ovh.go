@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -48,16 +47,6 @@ var (
 	ovhDomainStates = map[string]int{"ok": 0, "autorenewinprogress": 0, "increation": 1}
 )
 
-type ovhClockOffset struct {
-	delta     int64
-	expiresAt time.Time
-}
-
-var (
-	ovhClockMu      sync.Mutex
-	ovhClockOffsets = make(map[string]ovhClockOffset)
-)
-
 func resolveOVHEndpoint(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", "ovh-eu":
@@ -71,6 +60,18 @@ func resolveOVHEndpoint(raw string) string {
 	}
 }
 
+func isCustomOVHEndpoint(raw string) bool {
+	switch strings.ToLower(strings.TrimRight(strings.TrimSpace(raw), "/")) {
+	case "", "ovh-eu", "ovh-ca", "ovh-us",
+		"https://eu.api.ovh.com/1.0",
+		"https://ca.api.ovh.com/1.0",
+		"https://api.us.ovhcloud.com/1.0":
+		return false
+	default:
+		return true
+	}
+}
+
 func ovhSignature(appSecret, consumerKey, method, fullURL, body string, tstamp int64) string {
 	raw := fmt.Sprintf("%s+%s+%s+%s+%s+%d", appSecret, consumerKey, strings.ToUpper(method), fullURL, body, tstamp)
 	sum := sha1.Sum([]byte(raw)) // #nosec G401 -- mandated by OVHcloud API v1 spec
@@ -78,33 +79,43 @@ func ovhSignature(appSecret, consumerKey, method, fullURL, body string, tstamp i
 }
 
 func ovhTimestamp(ctx context.Context, env PluginEnv, insecure bool, baseURL string) int64 {
+	cache := env.cloudCacheOrInit()
 	now := env.clockOrReal().Now().UTC()
-	ovhClockMu.Lock()
-	if ent, ok := ovhClockOffsets[baseURL]; ok && now.Before(ent.expiresAt) {
-		delta := ent.delta
-		ovhClockMu.Unlock()
+	if delta, ok := cache.ovhClocks.get(baseURL, now); ok {
 		return now.Unix() + delta
 	}
-	ovhClockMu.Unlock()
 
-	code, _, body, _, err := doCloudRequest(ctx, env, insecure, http.MethodGet, baseURL+"/auth/time", map[string]string{
-		"Accept": "application/json",
-	}, nil)
-	if err != nil || code != http.StatusOK {
+	sfKey := baseURL + ":" + strconv.FormatBool(insecure)
+	ch := cache.ovhClockSF.DoChan(sfKey, func() (any, error) {
+		reqNow := env.clockOrReal().Now().UTC()
+		if delta, ok := cache.ovhClocks.get(baseURL, reqNow); ok {
+			return reqNow.Unix() + delta, nil
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cloudTokenRefreshTimeout)
+		defer cancel()
+		code, _, body, _, err := doCloudRequest(sfCtx, env, insecure, http.MethodGet, baseURL+"/auth/time", map[string]string{
+			"Accept": "application/json",
+		}, nil)
+		if err != nil || code != http.StatusOK {
+			return reqNow.Unix(), nil
+		}
+		serverUnix, pErr := strconv.ParseInt(strings.TrimSpace(string(body)), 10, 64)
+		if pErr != nil {
+			return reqNow.Unix(), nil
+		}
+		delta := serverUnix - reqNow.Unix()
+		cache.ovhClocks.set(baseURL, delta, reqNow.Add(ovhClockCacheTTL))
+		return serverUnix, nil
+	})
+	select {
+	case res := <-ch:
+		if ts, ok := res.Val.(int64); ok {
+			return ts
+		}
+		return now.Unix()
+	case <-ctx.Done():
 		return now.Unix()
 	}
-	serverUnix, pErr := strconv.ParseInt(strings.TrimSpace(string(body)), 10, 64)
-	if pErr != nil {
-		return now.Unix()
-	}
-	delta := serverUnix - now.Unix()
-	ovhClockMu.Lock()
-	if len(ovhClockOffsets) >= 64 {
-		clear(ovhClockOffsets)
-	}
-	ovhClockOffsets[baseURL] = ovhClockOffset{delta: delta, expiresAt: now.Add(ovhClockCacheTTL)}
-	ovhClockMu.Unlock()
-	return serverUnix
 }
 
 func ovhStatusURL(page string) (string, error) {
@@ -158,12 +169,30 @@ func checkOVH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		return api.reachable(ctx, baseURL+"/auth/time", "", "")
 	}
 
-	bearer := envFallback(*bearerFlag, "OVH_BEARER_TOKEN")
-	appKey := envFallback(*appKeyFlag, "OVH_APPLICATION_KEY")
-	appSecret := envFallback(*appSecretFlag, "OVH_APPLICATION_SECRET")
-	consumerKey := envFallback(*consumerKeyFlag, "OVH_CONSUMER_KEY")
+	var (
+		bearer, appKey, appSecret, consumerKey string
+		fromEnv                                bool
+	)
+	if explicitBearer := strings.TrimSpace(*bearerFlag); explicitBearer != "" {
+		bearer = explicitBearer
+	} else {
+		hasExplicitApp := strings.TrimSpace(*appKeyFlag) != "" || strings.TrimSpace(*appSecretFlag) != "" || strings.TrimSpace(*consumerKeyFlag) != ""
+		if !hasExplicitApp {
+			bearer, fromEnv = envFallbackWithSource("", "OVH_BEARER_TOKEN")
+		}
+		if bearer == "" {
+			var akEnv, asEnv, ckEnv bool
+			appKey, akEnv = envFallbackWithSource(*appKeyFlag, "OVH_APPLICATION_KEY")
+			appSecret, asEnv = envFallbackWithSource(*appSecretFlag, "OVH_APPLICATION_SECRET")
+			consumerKey, ckEnv = envFallbackWithSource(*consumerKeyFlag, "OVH_CONSUMER_KEY")
+			fromEnv = akEnv || asEnv || ckEnv
+		}
+	}
 	if bearer == "" && (appKey == "" || appSecret == "" || consumerKey == "") {
 		return 3, "UNKNOWN - check_ovh requires --app-key/--app-secret/--consumer-key or --bearer-token (or the OVH_* environment variables)"
+	}
+	if fromEnv && isCustomOVHEndpoint(*endpointFlag) {
+		return 3, "UNKNOWN - check_ovh refuses custom --endpoint when using ambient environment credentials"
 	}
 	api.identity = m == "me"
 	api.headers = func(rawURL string) map[string]string {

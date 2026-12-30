@@ -61,6 +61,7 @@ import type {
   HostDetailResponse,
   HostStatus,
   ImpactGraphData,
+  InstallPackRequest,
   InstallPackResponse,
   LivestatusResult,
   LoginResponse,
@@ -71,6 +72,7 @@ import type {
   OverviewStats,
   PackManifest,
   PaginatedResponse,
+  PassiveCheckRequest,
   PerfdataResponse,
   ProblemDetails,
   ProblemSummary,
@@ -616,13 +618,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  submitPassive: (payload: {
-    host_name: string;
-    service_desc?: string;
-    exit_code: number;
-    output: string;
-    perfdata_raw?: string;
-  }): Promise<CommandOkResponse> =>
+  submitPassive: (payload: PassiveCheckRequest): Promise<CommandOkResponse> =>
     requestValidated('/api/v1/passive', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -678,22 +674,40 @@ export const api = {
     requestValidated(`/api/v1/config/revisions/${id}/rollback`, RollbackRevisionResponseSchema, {
       method: 'POST',
     }),
-  migrateConfig: (payload: MigrateConfigRequest): Promise<MigrateConfigResponse> =>
-    requestValidated('/api/v1/config/migrate', MigrateConfigResponseSchema, {
+  migrateConfig: (
+    payload: MigrateConfigRequest,
+    options?: { ifMatch?: string },
+  ): Promise<MigrateConfigResponse> => {
+    const init: RequestInit = {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    };
+    if (options?.ifMatch) {
+      init.headers = { 'If-Match': options.ifMatch };
+    }
+    return requestValidated('/api/v1/config/migrate', MigrateConfigResponseSchema, init);
+  },
   // v3: Monitoring Packs
   listPacks: (): Promise<PackManifest[]> =>
     requestValidated('/api/v1/packs', PackManifestListSchema),
-  installPack: (name: string): Promise<InstallPackResponse> =>
-    requestValidated(
+  installPack: (
+    name: string,
+    payload?: InstallPackRequest,
+    options?: { ifMatch?: string },
+  ): Promise<InstallPackResponse> => {
+    const init: RequestInit = { method: 'POST' };
+    if (payload !== undefined) {
+      init.body = JSON.stringify(payload);
+    }
+    if (options?.ifMatch) {
+      init.headers = { 'If-Match': options.ifMatch };
+    }
+    return requestValidated(
       `/api/v1/packs/${encodeURIComponent(name)}/install`,
       InstallPackResponseSchema,
-      {
-        method: 'POST',
-      },
-    ),
+      init,
+    );
+  },
   // v3: PostgreSQL Retention & Maintenance
   maintenanceStats: (): Promise<RetentionStats> =>
     requestValidated('/api/v1/admin/maintenance/stats', RetentionStatsSchema),

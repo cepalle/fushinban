@@ -17,52 +17,91 @@ import (
 	"time"
 )
 
-var azureTokenCache = newOAuthTokenCache()
+const (
+	azureDefaultEndpoint     = "https://management.azure.com"
+	azureDefaultAuthEndpoint = "https://login.microsoftonline.com"
+)
 
-func resolveAzureBearerToken(ctx context.Context, env PluginEnv, insecure bool, directTok, authBase, tenantID, clientID, clientSecret string) (string, error) {
-	if tok := envFallback(directTok, "AZURE_ACCESS_TOKEN"); tok != "" {
+func resolveAzureBearerToken(
+	ctx context.Context,
+	env PluginEnv,
+	insecure bool,
+	directTok, authBase, tenantID, clientID, clientSecret string,
+	customEndpoint, customAuthEndpoint bool,
+) (string, error) {
+	if tok := strings.TrimSpace(directTok); tok != "" {
 		return tok, nil
 	}
-	tenant := envFallback(tenantID, "AZURE_TENANT_ID")
-	cid := envFallback(clientID, "AZURE_CLIENT_ID")
-	csec := envFallback(clientSecret, "AZURE_CLIENT_SECRET")
+
+	var (
+		tenant, cid, csec string
+		fromEnv           bool
+	)
+	hasExplicitSP := strings.TrimSpace(tenantID) != "" || strings.TrimSpace(clientID) != "" || strings.TrimSpace(clientSecret) != ""
+	if !hasExplicitSP {
+		if tok, tokFromEnv := envFallbackWithSource("", "AZURE_ACCESS_TOKEN"); tok != "" {
+			if tokFromEnv && (customEndpoint || customAuthEndpoint) {
+				return "", fmt.Errorf("custom --endpoint/--auth-endpoint forbidden when using ambient environment credentials")
+			}
+			return tok, nil
+		}
+	}
+
+	var tEnv, cEnv, sEnv bool
+	tenant, tEnv = envFallbackWithSource(tenantID, "AZURE_TENANT_ID")
+	cid, cEnv = envFallbackWithSource(clientID, "AZURE_CLIENT_ID")
+	csec, sEnv = envFallbackWithSource(clientSecret, "AZURE_CLIENT_SECRET")
+	fromEnv = tEnv || cEnv || sEnv
 	if tenant == "" || cid == "" || csec == "" {
 		return "", fmt.Errorf("requires --access-token or --tenant-id/--client-id/--client-secret")
 	}
+	if fromEnv && (customEndpoint || customAuthEndpoint) {
+		return "", fmt.Errorf("custom --endpoint/--auth-endpoint forbidden when using ambient environment credentials")
+	}
+
+	cache := env.cloudCacheOrInit()
 	now := env.clockOrReal().Now().UTC()
 	tokURL := fmt.Sprintf("%s/%s/oauth2/v2.0/token", strings.TrimRight(authBase, "/"), url.PathEscape(tenant))
 	cacheKey := tokenCacheKey("azure", tokURL, cid, csec)
-	if cached, ok := azureTokenCache.get(cacheKey, now); ok {
+	if cached, ok := cache.azureTokens.get(cacheKey, now); ok {
 		return cached, nil
 	}
-	form := url.Values{
-		"grant_type":    {"client_credentials"},
-		"client_id":     {cid},
-		"client_secret": {csec},
-		"scope":         {"https://management.azure.com/.default"},
-	}.Encode()
-	code, _, body, _, err := doCloudRequest(ctx, env, insecure, http.MethodPost, tokURL, map[string]string{
-		"Content-Type": "application/x-www-form-urlencoded",
-		"Accept":       "application/json",
-	}, []byte(form))
-	if err != nil {
-		return "", fmt.Errorf("token exchange: %w", err)
-	}
-	if code != http.StatusOK {
-		return "", fmt.Errorf("token endpoint HTTP %d: %s", code, shortHTTPBodyMsg(body))
-	}
-	var resp struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int64  `json:"expires_in"`
-	}
-	if err := json.Unmarshal(body, &resp); err != nil || resp.AccessToken == "" {
-		return "", fmt.Errorf("token response missing access_token")
-	}
-	if resp.ExpiresIn <= 0 {
-		resp.ExpiresIn = 3600
-	}
-	azureTokenCache.set(cacheKey, resp.AccessToken, now.Add(time.Duration(resp.ExpiresIn)*time.Second), now)
-	return resp.AccessToken, nil
+
+	sfKey := cacheKey + ":" + strconv.FormatBool(insecure)
+	return singleflightString(ctx, &cache.tokenSF, sfKey, func(sfCtx context.Context) (string, error) {
+		reqNow := env.clockOrReal().Now().UTC()
+		if cached, ok := cache.azureTokens.get(cacheKey, reqNow); ok {
+			return cached, nil
+		}
+		form := url.Values{
+			"grant_type":    {"client_credentials"},
+			"client_id":     {cid},
+			"client_secret": {csec},
+			"scope":         {"https://management.azure.com/.default"},
+		}.Encode()
+		code, _, body, _, err := doCloudRequest(sfCtx, env, insecure, http.MethodPost, tokURL, map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Accept":       "application/json",
+		}, []byte(form))
+		if err != nil {
+			return "", fmt.Errorf("token exchange: %w", err)
+		}
+		if code != http.StatusOK {
+			return "", fmt.Errorf("token endpoint HTTP %d: %s", code, shortHTTPBodyMsg(body))
+		}
+		var resp struct {
+			AccessToken string `json:"access_token"`
+			ExpiresIn   int64  `json:"expires_in"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil || resp.AccessToken == "" {
+			return "", fmt.Errorf("token response missing access_token")
+		}
+		if resp.ExpiresIn <= 0 {
+			resp.ExpiresIn = 3600
+		}
+		cache.azureTokens.set(cacheKey, resp.AccessToken, reqNow.Add(time.Duration(resp.ExpiresIn)*time.Second), reqNow)
+		return resp.AccessToken, nil
+	})
 }
 
 var (
@@ -112,8 +151,8 @@ func checkAzure(ctx context.Context, env PluginEnv, args []string) (int, string)
 	metric := fs.String("metric", "", "Azure Monitor metric name")
 	aggregation := fs.String("aggregation", "Average", "Azure Monitor aggregation (Average|Maximum|Minimum|Total|Count)")
 	timespan := fs.String("timespan", "PT15M", "Azure Monitor period: ISO 8601 duration, or start/end")
-	endpoint := fs.String("endpoint", "https://management.azure.com", "ARM API base URL")
-	authEndpoint := fs.String("auth-endpoint", "https://login.microsoftonline.com", "Entra ID base URL")
+	endpoint := fs.String("endpoint", azureDefaultEndpoint, "ARM API base URL")
+	authEndpoint := fs.String("auth-endpoint", azureDefaultAuthEndpoint, "Entra ID base URL")
 	warnRaw := fs.String("w", "", "warning threshold (Nagios range)")
 	critRaw := fs.String("c", "", "critical threshold (Nagios range)")
 	insecure := fs.Bool("k", false, "skip TLS verification")
@@ -123,12 +162,15 @@ func checkAzure(ctx context.Context, env PluginEnv, args []string) (int, string)
 
 	api := cloudAPI{env: env, label: "AZURE", insecure: *insecure}
 	base := strings.TrimRight(strings.TrimSpace(*endpoint), "/")
+	authBase := strings.TrimRight(strings.TrimSpace(*authEndpoint), "/")
 	m := strings.ToLower(strings.TrimSpace(*mode))
 	if m == "api" {
 		return api.reachable(ctx, base+"/metadata/endpoints?api-version=2022-09-01", "", "")
 	}
 
-	token, err := resolveAzureBearerToken(ctx, env, *insecure, *accessToken, *authEndpoint, *tenantID, *clientID, *clientSecret)
+	customEndpoint := !strings.EqualFold(base, azureDefaultEndpoint)
+	customAuthEndpoint := !strings.EqualFold(authBase, azureDefaultAuthEndpoint)
+	token, err := resolveAzureBearerToken(ctx, env, *insecure, *accessToken, authBase, *tenantID, *clientID, *clientSecret, customEndpoint, customAuthEndpoint)
 	if err != nil {
 		if isCloudTransportErr(err) {
 			return probeResultf(2, "", "AZURE CRITICAL - auth %v", err)

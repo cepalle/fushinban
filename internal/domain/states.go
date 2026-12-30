@@ -344,3 +344,56 @@ const (
 	EdgeKindServiceDependency EdgeKind = "service_dependency"
 	EdgeKindBPRule            EdgeKind = "bp_rule"
 )
+
+func lowerASCII(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+// OptionAllowed reports whether code is permitted by Nagios/Shinken option tokens
+// (e.g. notification_options, escalation_options, flap_detection_options,
+// stalking_options, or dependency failure criteria).
+// An empty options slice defaults to allowed; any "n"/"none" token anywhere in
+// opts denies all; otherwise "a"/"all" or a case-insensitive code match allows.
+func OptionAllowed(opts []string, code string) bool {
+	if len(opts) == 0 {
+		return true
+	}
+	allowed := false
+	codeByte := byte(0)
+	if len(code) == 1 {
+		codeByte = lowerASCII(code[0])
+	}
+	for _, o := range opts {
+		if len(o) == 1 {
+			lb := lowerASCII(o[0])
+			if lb == 'n' {
+				return false
+			}
+			if lb == 'a' || (codeByte != 0 && lb == codeByte) {
+				allowed = true
+			}
+			continue
+		}
+		s := strings.TrimSpace(o)
+		if len(s) == 1 {
+			lb := lowerASCII(s[0])
+			if lb == 'n' {
+				return false
+			}
+			if lb == 'a' || (codeByte != 0 && lb == codeByte) {
+				allowed = true
+			}
+			continue
+		}
+		if strings.EqualFold(s, "none") {
+			return false
+		}
+		if strings.EqualFold(s, "all") || strings.EqualFold(s, code) {
+			allowed = true
+		}
+	}
+	return allowed
+}

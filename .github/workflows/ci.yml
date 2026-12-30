@@ -261,6 +261,8 @@ jobs:
             --set networkPolicy.enabled=true \
             --set receiver.nsca.enabled=true \
             --set receiver.nsca.password=prod-nsca-pass-strong-123456 \
+            --set receiver.nsca.tls.enabled=true \
+            --set receiver.nsca.tls.secretName=shinken-nsca-tls \
             --set 'poller.extraEnvFrom[0].secretRef.name=shinken-cloud' \
             --set 'poller.extraVolumes[0].name=gcp-key' \
             --set 'poller.extraVolumes[0].secret.secretName=shinken-gcp-key' \
@@ -283,7 +285,7 @@ jobs:
             > /tmp/rendered-strict-ext.yaml
           test -s /tmp/rendered-strict-ext.yaml
 
-          # 4. Negative guards: strictSecrets=true must reject defaults, short jwtSecret, missing Prometheus selector, and missing daemon tlsConfig under rpcTLS
+          # 4. Negative guards: strictSecrets=true must reject defaults, short jwtSecret, empty trustedProxies under Ingress, missing daemon tlsConfig under rpcTLS; NetworkPolicy & Arbiter DB guards must fail closed unconditionally
           if helm template shinken-fail deploy/helm/shinken-go --set security.strictSecrets=true >/dev/null 2>&1; then
             echo "ERROR: strictSecrets=true unexpectedly succeeded with default placeholder secrets" >&2
             exit 1
@@ -297,15 +299,26 @@ jobs:
             echo "ERROR: strictSecrets=true unexpectedly succeeded with <32 byte jwtSecret" >&2
             exit 1
           fi
-          if helm template shinken-fail-prom deploy/helm/shinken-go \
+          if helm template shinken-fail-proxies deploy/helm/shinken-go \
             --set security.strictSecrets=true \
             --set security.existingSecret=shinken-external-secrets \
-            --set postgresql.enabled=false \
-            --set postgresql.externalSecretRef.name=shinken-pg-secret \
+            --set ingress.enabled=true \
+            --set security.trustedProxies="" >/dev/null 2>&1; then
+            echo "ERROR: strictSecrets=true + ingress.enabled=true unexpectedly succeeded with empty security.trustedProxies" >&2
+            exit 1
+          fi
+          if helm template shinken-fail-prom deploy/helm/shinken-go \
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.daemons.enabled=true \
             --set networkPolicy.enabled=true >/dev/null 2>&1; then
-            echo "ERROR: strictSecrets=true unexpectedly succeeded without networkPolicy.prometheusNamespaceSelector" >&2
+            echo "ERROR: networkPolicy.enabled + serviceMonitor.daemons.enabled unexpectedly succeeded without networkPolicy.prometheusNamespaceSelector" >&2
+            exit 1
+          fi
+          if helm template shinken-fail-extpg-np deploy/helm/shinken-go \
+            --set postgresql.enabled=false \
+            --set postgresql.externalSecretRef.name=shinken-pg-secret \
+            --set networkPolicy.enabled=true >/dev/null 2>&1; then
+            echo "ERROR: networkPolicy.enabled + postgresql.enabled=false unexpectedly succeeded without networkPolicy.externalPostgresPeers" >&2
             exit 1
           fi
           if helm template shinken-fail-tls deploy/helm/shinken-go \
@@ -317,8 +330,23 @@ jobs:
             --set serviceMonitor.enabled=true \
             --set serviceMonitor.daemons.enabled=true \
             --set networkPolicy.enabled=true \
-            --set networkPolicy.prometheusNamespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring >/dev/null 2>&1; then
+            --set networkPolicy.prometheusNamespaceSelector.matchLabels.kubernetes\\.io/metadata\\.name=monitoring \
+            --set 'networkPolicy.externalPostgresPeers[0].ipBlock.cidr=10.20.0.0/24' >/dev/null 2>&1; then
             echo "ERROR: strictSecrets=true unexpectedly succeeded with rpcTLS+daemons ServiceMonitor without tlsConfig" >&2
+            exit 1
+          fi
+          if helm template shinken-fail-arbiter-ha-nodb deploy/helm/shinken-go \
+            --set arbiter.database.enabled=false \
+            --set arbiter.spare.enabled=true >/dev/null 2>&1; then
+            echo "ERROR: arbiter.database.enabled=false unexpectedly succeeded with arbiter.spare.enabled=true" >&2
+            exit 1
+          fi
+          if helm template shinken-fail-arbiter-ephemeral-rw deploy/helm/shinken-go \
+            --set arbiter.database.enabled=false \
+            --set arbiter.spare.enabled=false \
+            --set arbiter.readOnlyConfig=false \
+            --set arbiter.persistence.enabled=false >/dev/null 2>&1; then
+            echo "ERROR: arbiter.database.enabled=false unexpectedly succeeded with readOnlyConfig=false and persistence.enabled=false" >&2
             exit 1
           fi
       - name: Validate manifests with kubeconform

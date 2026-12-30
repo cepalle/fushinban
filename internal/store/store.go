@@ -17,6 +17,8 @@ var (
 	ErrNotFound     = domain.ErrNotFound
 	ErrConflict     = domain.ErrConflict
 	ErrValidation   = domain.ErrValidation
+	ErrLastAdmin    = errors.New("cannot remove or demote last admin")
+	ErrTransient    = errors.New("transient database error")
 	ErrStaleEpoch   = errors.New("stale scheduler epoch")
 	ErrLeaseNotHeld = errors.New("lease not held")
 	// ErrNotOwner is returned when a process records an alert for a host it does not own.
@@ -25,6 +27,16 @@ var (
 	// long_output baseline or a pruned dictionary, signaling the Broker to request an InitialSync.
 	ErrLongOutputDesync = errors.New("long output unchanged hash mismatch or missing dictionary")
 )
+
+// IsRetryable reports whether err represents a transient persistence failure
+// (connectivity loss, deadlock, serialization conflict, lock timeout, or overload)
+// that callers may safely retry with backoff.
+func IsRetryable(err error) bool {
+	return errors.Is(err, ErrTransient)
+}
+
+// ServiceKey aliases domain.ServiceKey for convenience in store callers.
+type ServiceKey = domain.ServiceKey
 
 // User represents an authenticated console/API user.
 type User struct {
@@ -49,11 +61,13 @@ type HostFilter struct {
 	Problem        bool
 	Unhandled      bool
 	OmitLongOutput bool
-	Query          string
-	Sort           string
-	Cursor         string
-	Limit          int
-	Offset         int
+	// SkipCount skips the exact total COUNT(*) query in keyset pagination, returning total = -1.
+	SkipCount bool
+	Query     string
+	Sort      string
+	Cursor    string
+	Limit     int
+	Offset    int
 }
 
 // ServiceFilter filters service listings.
@@ -66,11 +80,13 @@ type ServiceFilter struct {
 	Problem        bool
 	Unhandled      bool
 	OmitLongOutput bool
-	Query          string
-	Sort           string
-	Cursor         string
-	Limit          int
-	Offset         int
+	// SkipCount skips the exact total COUNT(*) query in keyset pagination, returning total = -1.
+	SkipCount bool
+	Query     string
+	Sort      string
+	Cursor    string
+	Limit     int
+	Offset    int
 }
 
 // HistoryFilter queries state/notification/audit logs.
@@ -138,8 +154,10 @@ type StateStore interface {
 	SyncSchedulerState(ctx context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error
 	ListHosts(ctx context.Context, f HostFilter) ([]domain.HostStatus, error)
 	GetHost(ctx context.Context, name string) (*domain.HostStatus, error)
+	GetHostsByNames(ctx context.Context, names []string, omitLongOutput bool) ([]domain.HostStatus, error)
 	ListServices(ctx context.Context, f ServiceFilter) ([]domain.ServiceStatus, error)
 	GetService(ctx context.Context, hostName, desc string) (*domain.ServiceStatus, error)
+	GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey, omitLongOutput bool) ([]domain.ServiceStatus, error)
 	ListRootProblems(ctx context.Context) ([]ProblemSummary, error)
 	GetOverview(ctx context.Context) (OverviewStats, error)
 }
@@ -208,6 +226,7 @@ type RetentionPolicy struct {
 	HistoryDays      int
 	NotificationDays int
 	AuditDays        int
+	CommentsDays     int
 	OutputDictDays   int
 	BackfillRollups  bool
 }
@@ -220,7 +239,8 @@ func DefaultRetentionPolicy() RetentionPolicy {
 		HistoryDays:      90,
 		NotificationDays: 90,
 		AuditDays:        365,
-		OutputDictDays:   30,
+		CommentsDays:     90,
+		OutputDictDays:   DefaultOutputDictDays,
 	}
 }
 
@@ -308,11 +328,13 @@ type PaginatedStateStore interface {
 }
 
 // HostKeysetStore provides O(limit) cursor-based keyset pagination for hosts.
+// When f.SkipCount is true, the total count query is skipped and total is returned as -1.
 type HostKeysetStore interface {
 	ListHostsKeyset(ctx context.Context, f HostFilter) (items []domain.HostStatus, nextCursor string, total int, err error)
 }
 
 // ServiceKeysetStore provides O(limit) cursor-based keyset pagination for services.
+// When f.SkipCount is true, the total count query is skipped and total is returned as -1.
 type ServiceKeysetStore interface {
 	ListServicesKeyset(ctx context.Context, f ServiceFilter) (items []domain.ServiceStatus, nextCursor string, total int, err error)
 }
@@ -446,7 +468,82 @@ type OutputCodecProvider interface {
 	OutputCodec() *outputcodec.Codec
 }
 
-// Store aggregates all persistence capabilities required by Broker and API.
+// ArbiterStore defines the persistence contract required by the Arbiter daemon
+// for HA leader leasing, canonical config storage, fencing epoch recovery, and snapshots.
+type ArbiterStore interface {
+	LeaseStore
+	CanonicalConfigStore
+	FencingEpochStore
+	ConfigStore
+	ConfigRevisionStore
+	DaemonStore
+	Ping(ctx context.Context) error
+	Close()
+}
+
+// SchedulerStore defines the persistence contract required by the Scheduler daemon
+// for at-most-once alert ownership, notification outbox, fencing epoch recovery, and retention.
+type SchedulerStore interface {
+	NotificationOutboxStore
+	FencingEpochStore
+	RetentionStore
+	CompactRetentionStore
+	Ping(ctx context.Context) error
+	Close()
+}
+
+// BrokerStore defines the persistence contract required by the Broker daemon
+// for fenced brok ingestion, HA ingest leasing, retention serving, maintenance, and event bus.
+type BrokerStore interface {
+	StateStore
+	HistoryStore
+	PerfdataStore
+	OperationStore
+	DaemonStore
+	ConfigStore
+	DiscoveryStore
+	RetentionStore
+	CompactRetentionStore
+	ContactDowntimeStore
+	ConfigRevisionStore
+	MaintenanceStore
+	EventBus
+	LeaseStore
+	BrokCursorStore
+	BrokBatchStore
+	FencedStateStore
+	OutputDictionaryStore
+	OutputDictionaryMetaStore
+	OutputCodecProvider
+	ApplyBrok(ctx context.Context, b domain.Brok) error
+	Ping(ctx context.Context) error
+	Close()
+}
+
+// APIStore defines the persistence contract required by the HTTP API and Web Console
+// for keyset/paginated monitoring reads, operations, auth/OIDC/SSE security, and maintenance.
+type APIStore interface {
+	StateStore
+	PaginatedStateStore
+	KeysetStateStore
+	HistoryStore
+	PerfdataStore
+	OperationStore
+	DaemonStore
+	ConfigStore
+	AuthStore
+	AuthSecurityStore
+	DiscoveryStore
+	ContactDowntimeStore
+	ConfigRevisionStore
+	MaintenanceStore
+	OutputDictionaryStore
+	Ping(ctx context.Context) error
+}
+
+// Store aggregates all mandatory persistence, HA coordination, fencing, query,
+// security, outbox, and output-dictionary capabilities implemented by both
+// postgres.Store and memory.Store.
 type Store interface {
 	StateStore
 	HistoryStore
@@ -457,11 +554,29 @@ type Store interface {
 	AuthStore
 	DiscoveryStore
 	RetentionStore
+	CompactRetentionStore
 	ContactDowntimeStore
 	ConfigRevisionStore
 	MaintenanceStore
 	EventBus
+	BrokBatchStore
+	LeaseStore
+	BrokCursorStore
+	FencedStateStore
+	PaginatedStateStore
+	KeysetStateStore
+	CanonicalConfigStore
+	AuthSecurityStore
+	NotificationOutboxStore
+	FencingEpochStore
+	OutputDictionaryStore
 	ApplyBrok(ctx context.Context, b domain.Brok) error
 	Ping(ctx context.Context) error
 	Close()
 }
+
+var (
+	_ ArbiterStore   = (Store)(nil)
+	_ SchedulerStore = (Store)(nil)
+	_ APIStore       = (Store)(nil)
+)

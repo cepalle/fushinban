@@ -721,34 +721,31 @@ func TestArbiter_SaveConfigFileRollbackOnReloadFailure(t *testing.T) {
 	}
 	origHash := arb.Topology().ConfigHash
 
-	// Inject loadDirFn that passes staging validation (different temp dir) but fails on live ConfigDir.
-	arb.loadDirFn = func(path string) (*config.CompiledConfig, config.ValidationResult, error) {
-		if filepath.Clean(path) == filepath.Clean(dir) {
-			return nil, config.ValidationResult{}, errors.New("injected live reload failure")
-		}
-		return config.LoadDirectory(path)
+	// Inject disk write failure AFTER in-memory validation and canonical DB write succeed.
+	arb.writeFileFn = func(*os.Root, string, []byte) error {
+		return errors.New("injected disk write failure")
 	}
 
-	// Case 1: Updating existing file must roll back BOTH disk and canonical store.
+	// Case 1: Updating existing file must roll back canonical store and leave disk + live config untouched.
 	if _, err := arb.SaveConfigFile(ctx, rpc.SaveConfigFileRequest{
 		Path:    "base.cfg",
 		Content: minimalValidCfg + "\n# should-rollback\n",
 	}); err == nil {
-		t.Fatal("expected SaveConfigFile error on injected reload failure")
+		t.Fatal("expected SaveConfigFile error on injected disk write failure")
 	}
 	afterDisk, err := os.ReadFile(filepath.Join(dir, "base.cfg"))
 	if err != nil || string(afterDisk) != string(origDisk) {
-		t.Fatalf("expected base.cfg rolled back on disk, got err=%v content=%q", err, string(afterDisk))
+		t.Fatalf("expected base.cfg untouched on disk, got err=%v content=%q", err, string(afterDisk))
 	}
 	cf, err := st.GetCanonicalConfigFile(ctx, "base.cfg")
 	if err != nil || cf.Content != string(origDisk) {
 		t.Fatalf("expected base.cfg rolled back in canonical store, got err=%v content=%q", err, cf.Content)
 	}
 	if arb.Topology().ConfigHash != origHash {
-		t.Fatal("expected live config hash preserved after reload rollback")
+		t.Fatal("expected live config hash preserved after write failure rollback")
 	}
 
-	// Case 2: Creating a brand-new file must remove BOTH disk file and canonical store entry on rollback.
+	// Case 2: Creating a brand-new file must remove canonical store entry on rollback.
 	newCfg := `
 define host {
 	host_name h-rollback
@@ -762,10 +759,10 @@ define host {
 		Path:    "extra/new-rb.cfg",
 		Content: newCfg,
 	}); err == nil {
-		t.Fatal("expected SaveConfigFile error for new file on injected reload failure")
+		t.Fatal("expected SaveConfigFile error for new file on injected disk write failure")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "extra", "new-rb.cfg")); !os.IsNotExist(err) {
-		t.Fatalf("expected newly created file removed on rollback, stat err=%v", err)
+		t.Fatalf("expected newly created file absent on rollback, stat err=%v", err)
 	}
 	if _, err := st.GetCanonicalConfigFile(ctx, "extra/new-rb.cfg"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected newly created file removed from canonical store on rollback, got err=%v", err)
@@ -798,22 +795,21 @@ func TestArbiter_ConfineConfigPathSymlinkEscapeAndCopyDir(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outsideDir, "secret.cfg"), probeLink); err != nil {
 		if runtime.GOOS == "windows" {
 			// Verify real OS reparse-point escape rejection via NTFS directory junction.
-			escapeDir := filepath.Join(cfgDir, "escape_dir")
+			escapeDir := filepath.Join(cfgDir, "extra", "escape_dir")
 			cmd := exec.Command("cmd", "/c", "mklink", "/J", escapeDir, outsideDir)
 			if out, jerr := cmd.CombinedOutput(); jerr != nil {
 				t.Skipf("symlinks and junctions unavailable: symlink=%v junction=%v (%s)", err, jerr, string(out))
 			}
 			defer func() { _ = os.Remove(escapeDir) }()
 
-			if _, cerr := confineConfigPath(cfgDir, "escape_dir/secret.cfg"); !errors.Is(cerr, errInvalidConfigPath) {
+			if _, cerr := confineConfigPath(cfgDir, "extra/escape_dir/secret.cfg"); !errors.Is(cerr, errInvalidConfigPath) {
 				t.Fatalf("expected errInvalidConfigPath for existing file via escaping junction, got %v", cerr)
 			}
-			if _, cerr := confineConfigPath(cfgDir, "escape_dir/new_pwn.cfg"); !errors.Is(cerr, errInvalidConfigPath) {
+			if _, cerr := confineConfigPath(cfgDir, "extra/escape_dir/new_pwn.cfg"); !errors.Is(cerr, errInvalidConfigPath) {
 				t.Fatalf("expected errInvalidConfigPath for non-existent file via escaping junction, got %v", cerr)
 			}
-			stageErrDir := t.TempDir()
-			if cerr := copyDirContents(cfgDir, stageErrDir); !errors.Is(cerr, errInvalidConfigPath) {
-				t.Fatalf("expected copyDirContents to reject escaping junction, got %v", cerr)
+			if _, cerr := collectVirtualConfigFiles(cfgDir, fileOverlay{}); !errors.Is(cerr, errInvalidConfigPath) {
+				t.Fatalf("expected collectVirtualConfigFiles to reject escaping junction, got %v", cerr)
 			}
 			return
 		}
@@ -822,39 +818,38 @@ func TestArbiter_ConfineConfigPathSymlinkEscapeAndCopyDir(t *testing.T) {
 	_ = os.Remove(probeLink)
 
 	// 1. Existing symlink pointing outside ConfigDir must be rejected by confineConfigPath & HTTP API.
-	escapeFile := filepath.Join(cfgDir, "escape.cfg")
+	escapeFile := filepath.Join(cfgDir, "extra", "escape.cfg")
 	if err := os.Symlink(filepath.Join(outsideDir, "secret.cfg"), escapeFile); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confineConfigPath(cfgDir, "escape.cfg"); !errors.Is(err, errInvalidConfigPath) {
+	if _, err := confineConfigPath(cfgDir, "extra/escape.cfg"); !errors.Is(err, errInvalidConfigPath) {
 		t.Fatalf("expected errInvalidConfigPath for escaping file symlink, got %v", err)
 	}
 
 	// 2. Symlink directory pointing outside ConfigDir with a non-existent target file must be rejected!
-	escapeDir := filepath.Join(cfgDir, "escape_dir")
+	escapeDir := filepath.Join(cfgDir, "extra", "escape_dir")
 	if err := os.Symlink(outsideDir, escapeDir); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confineConfigPath(cfgDir, "escape_dir/new_pwn.cfg"); !errors.Is(err, errInvalidConfigPath) {
+	if _, err := confineConfigPath(cfgDir, "extra/escape_dir/new_pwn.cfg"); !errors.Is(err, errInvalidConfigPath) {
 		t.Fatalf("expected errInvalidConfigPath for non-existent file under escaping dir symlink, got %v", err)
 	}
 
 	// 3. Dangling symlink pointing outside ConfigDir must be rejected!
-	danglingLink := filepath.Join(cfgDir, "dangling.cfg")
+	danglingLink := filepath.Join(cfgDir, "extra", "dangling.cfg")
 	if err := os.Symlink(filepath.Join(outsideDir, "does_not_exist.cfg"), danglingLink); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confineConfigPath(cfgDir, "dangling.cfg"); !errors.Is(err, errInvalidConfigPath) {
+	if _, err := confineConfigPath(cfgDir, "extra/dangling.cfg"); !errors.Is(err, errInvalidConfigPath) {
 		t.Fatalf("expected errInvalidConfigPath for dangling escaping symlink, got %v", err)
 	}
 
-	// 4. copyDirContents must reject escaping symlinks inside srcDir.
-	stageErrDir := t.TempDir()
-	if err := copyDirContents(cfgDir, stageErrDir); !errors.Is(err, errInvalidConfigPath) {
-		t.Fatalf("expected copyDirContents to reject escaping symlink, got %v", err)
+	// 4. collectVirtualConfigFiles must reject escaping symlinks inside ConfigDir.
+	if _, err := collectVirtualConfigFiles(cfgDir, fileOverlay{}); !errors.Is(err, errInvalidConfigPath) {
+		t.Fatalf("expected collectVirtualConfigFiles to reject escaping symlink, got %v", err)
 	}
 
-	// Remove escaping symlinks; test valid internal regular-file symlink copy & confinement!
+	// Remove escaping symlinks; test valid internal regular-file symlink collection & confinement!
 	_ = os.Remove(escapeFile)
 	_ = os.Remove(escapeDir)
 	_ = os.Remove(danglingLink)
@@ -881,13 +876,12 @@ define host {
 		t.Fatalf("expected valid intra-ConfigDir symlink to be accepted, got %v", err)
 	}
 
-	stageOK := t.TempDir()
-	if err := copyDirContents(cfgDir, stageOK); err != nil {
-		t.Fatalf("copyDirContents with valid internal symlink failed: %v", err)
+	vFiles, err := collectVirtualConfigFiles(cfgDir, fileOverlay{})
+	if err != nil {
+		t.Fatalf("collectVirtualConfigFiles with valid internal symlink failed: %v", err)
 	}
-	copied, err := os.ReadFile(filepath.Join(stageOK, "extra", "linked.cfg"))
-	if err != nil || !strings.Contains(string(copied), "h-linked") {
-		t.Fatalf("expected copyDirContents to materialize internal regular-file symlink, err=%v content=%q", err, string(copied))
+	if copied, ok := vFiles["extra/linked.cfg"]; !ok || !strings.Contains(copied, "h-linked") {
+		t.Fatalf("expected collectVirtualConfigFiles to read internal regular-file symlink, got ok=%v content=%q", ok, copied)
 	}
 }
 
@@ -2241,37 +2235,38 @@ define host {
 	}
 }
 
-func TestArbiter_LegacyPeerArbiterEpochAdoption(t *testing.T) {
-	dir := writeMinimalCfgDir(t)
+func TestArbiter_LeaseStoreFailoverAndMonotonicEpochAdoption(t *testing.T) {
+	dir1 := writeMinimalCfgDir(t)
+	dir2 := writeMinimalCfgDir(t)
+	st := newHAMemoryStore()
 	ctx := context.Background()
 
-	spareSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/rpc/ping" {
-			rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-				Info:           domain.DaemonInfo{Name: "arbiter-spare", Role: domain.RoleArbiter, Realm: "All", Active: true, Healthy: true},
-				LeaderEpoch:    5,
-				SchedulerEpoch: 9,
-			})
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer spareSrv.Close()
-
 	var (
-		mu     sync.Mutex
-		pushes []rpc.PushConfigRequest
+		mu       sync.Mutex
+		pushes   []rpc.PushConfigRequest
+		satHash  string
+		satEp    int64
+		satLedEp int64
 	)
 	satSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/rpc/ping":
+			mu.Lock()
+			h, ep, lep := satHash, satEp, satLedEp
+			mu.Unlock()
 			rpc.WriteJSON(w, http.StatusOK, rpc.PingResponse{
-				Info: domain.DaemonInfo{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Healthy: true},
+				Info:           domain.DaemonInfo{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Healthy: true},
+				ConfigHash:     h,
+				LeaderEpoch:    lep,
+				SchedulerEpoch: ep,
 			})
 		case "/rpc/config":
 			var req rpc.PushConfigRequest
 			_ = rpc.DecodeJSON(r, &req)
 			mu.Lock()
+			satHash = req.ConfigHash
+			satEp = req.SchedulerEpoch
+			satLedEp = req.LeaderEpoch
 			pushes = append(pushes, req)
 			mu.Unlock()
 			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -2280,33 +2275,64 @@ func TestArbiter_LegacyPeerArbiterEpochAdoption(t *testing.T) {
 	defer satSrv.Close()
 	sh, sp := hostPort(t, satSrv)
 
+	sats := []domain.SatelliteConfig{
+		{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp},
+	}
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+
 	primary, err := New(Options{
-		Name:           "arbiter-1",
-		ConfigDir:      dir,
-		Spare:          false,
-		PeerArbiterURL: spareSrv.URL,
-		Satellites: []domain.SatelliteConfig{
-			{Name: "sched-1", Role: domain.RoleScheduler, Realm: "All", Address: sh, Port: sp},
-		},
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Name:       "arbiter-1",
+		ConfigDir:  dir1,
+		Spare:      false,
+		Store:      st,
+		LeaseTTL:   5 * time.Second,
+		Satellites: sats,
+		Logger:     discard,
 	})
 	if err != nil {
 		t.Fatalf("New primary: %v", err)
 	}
-	if primary.LeaderEpoch() != 1 {
-		t.Fatalf("expected initial primary LeaderEpoch=1, got %d", primary.LeaderEpoch())
+	spare, err := New(Options{
+		Name:       "arbiter-spare",
+		ConfigDir:  dir2,
+		Spare:      true,
+		Store:      st,
+		LeaseTTL:   5 * time.Second,
+		Satellites: sats,
+		Logger:     discard,
+	})
+	if err != nil {
+		t.Fatalf("New spare: %v", err)
 	}
 
+	// Simulate prior cluster history on the satellite (SchedulerEpoch=9) before spare acquires lease.
+	mu.Lock()
+	satEp = 9
+	mu.Unlock()
+
+	spare.Reconcile(ctx)
+	if !spare.Active() || spare.LeaderEpoch() != 1 || spare.SchedulerEpoch() != 10 {
+		t.Fatalf("expected spare active with epochs 1/10, got active=%v %d/%d", spare.Active(), spare.LeaderEpoch(), spare.SchedulerEpoch())
+	}
+
+	// Primary stays standby while spare holds the lease.
 	primary.Reconcile(ctx)
-	if primary.LeaderEpoch() != 5 || primary.SchedulerEpoch() != 10 {
-		t.Fatalf("expected primary to continue above peer epochs 5/9, got %d/%d", primary.LeaderEpoch(), primary.SchedulerEpoch())
+	if primary.Active() {
+		t.Fatal("expected primary standby while spare holds DB lease")
+	}
+
+	// Spare releases lease -> primary acquires strictly higher LeaderEpoch=2 and continues above SchedulerEpoch=10!
+	spare.releaseLeaderLease(ctx)
+	primary.Reconcile(ctx)
+	if !primary.Active() || primary.LeaderEpoch() != 2 || primary.SchedulerEpoch() != 11 {
+		t.Fatalf("expected primary to acquire lease with epochs 2/11, got active=%v %d/%d", primary.Active(), primary.LeaderEpoch(), primary.SchedulerEpoch())
 	}
 	mu.Lock()
-	if len(pushes) != 1 || pushes[0].LeaderEpoch != 5 || pushes[0].SchedulerEpoch != 10 {
-		mu.Unlock()
-		t.Fatalf("expected satellite push with epochs 5/10, got %+v", pushes)
-	}
+	last := pushes[len(pushes)-1]
 	mu.Unlock()
+	if last.LeaderEpoch != 2 || last.SchedulerEpoch != 11 {
+		t.Fatalf("expected satellite push with epochs 2/11, got %+v", last)
+	}
 }
 
 func TestArbiter_BootTick1StabilityFailbackHysteresisAndPushTimeoutCap(t *testing.T) {
@@ -2397,12 +2423,20 @@ func TestArbiter_BootTick1StabilityFailbackHysteresisAndPushTimeoutCap(t *testin
 			isSatActive("sched-1"), isSatActive("sched-spare"))
 	}
 
-	// Verify pushTimeout() is strictly below LeaseTTL/2 across TTL ranges.
-	for _, ttl := range []time.Duration{10 * time.Second, 2 * time.Second, 500 * time.Millisecond, 100 * time.Millisecond, 50 * time.Millisecond} {
-		arb.opts.LeaseTTL = ttl
-		got := arb.pushTimeout()
-		if got <= 0 || got >= ttl/2 {
-			t.Fatalf("expected 0 < pushTimeout(%v) < %v, got %v", ttl, ttl/2, got)
+	// Verify pushTimeout() equals max(20s, 2*LeaseTTL) capped at 60s (no 4s livelock cap).
+	for _, tc := range []struct {
+		ttl  time.Duration
+		want time.Duration
+	}{
+		{50 * time.Millisecond, 20 * time.Second},
+		{5 * time.Second, 20 * time.Second},
+		{10 * time.Second, 20 * time.Second},
+		{15 * time.Second, 30 * time.Second},
+		{45 * time.Second, 60 * time.Second},
+	} {
+		arb.opts.LeaseTTL = tc.ttl
+		if got := arb.pushTimeout(); got != tc.want {
+			t.Fatalf("pushTimeout(%v) = %v, want %v", tc.ttl, got, tc.want)
 		}
 	}
 }

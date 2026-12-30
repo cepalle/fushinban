@@ -319,8 +319,12 @@ func compareNumericValues(a, b any) (int, bool) {
 		return 0, false
 	}
 	switch na.kind {
+	case numNone:
+		return 0, false
 	case numInt64:
 		switch nb.kind {
+		case numNone:
+			return 0, false
 		case numInt64:
 			return cmp.Compare(na.i64, nb.i64), true
 		case numUint64:
@@ -335,6 +339,8 @@ func compareNumericValues(a, b any) (int, bool) {
 		}
 	case numUint64:
 		switch nb.kind {
+		case numNone:
+			return 0, false
 		case numInt64:
 			if nb.i64 < 0 {
 				return 1, true
@@ -349,6 +355,8 @@ func compareNumericValues(a, b any) (int, bool) {
 		}
 	case numFloat64:
 		switch nb.kind {
+		case numNone:
+			return 0, false
 		case numInt64:
 			return -compareInt64Float64(nb.i64, na.f64), true
 		case numUint64:
@@ -363,6 +371,8 @@ func compareNumericValues(a, b any) (int, bool) {
 		}
 	case numTime:
 		switch nb.kind {
+		case numNone:
+			return 0, false
 		case numInt64:
 			return compareTimeInt64(na.t, nb.i64), true
 		case numUint64:

@@ -20,6 +20,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -319,18 +320,15 @@ func TestBrokBatchCoalescing_LongOutput(t *testing.T) {
 		t.Fatalf("h-plain unexpected coalesced entry: seq=%d pre=%+v len=%d", got.seq, got.pre, len(got.status.LongOutput))
 	}
 
-	// Host: zstd -> unchanged with DIFFERENT hash does not carry forward blob1.
+	// Host: zstd -> unchanged with DIFFERENT hash must return ErrLongOutputDesync (never masked).
 	if err := st.recordHostBrok(domain.Brok{Seq: 1, Type: domain.BrokHostStatus, Payload: hostPayload("h-mismatch", ""), LongOutputMode: domain.BrokLongOutputZstd, LongOutputSHA256: plainHash, LongOutputBlob: blob1}, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.recordHostBrok(domain.Brok{Seq: 2, Type: domain.BrokHostStatus, Payload: hostPayload("h-mismatch", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: otherHash}, 2); err != nil {
-		t.Fatal(err)
-	}
-	if got := st.hosts["h-mismatch"]; got.pre == nil || got.pre.mode != domain.BrokLongOutputUnchanged || got.pre.sha256 != otherHash || len(got.pre.blob) != 0 {
-		t.Fatalf("h-mismatch unexpected coalesced entry: %+v", got.pre)
+	if err := st.recordHostBrok(domain.Brok{Seq: 2, Type: domain.BrokHostStatus, Payload: hostPayload("h-mismatch", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: otherHash}, 2); !errors.Is(err, store.ErrLongOutputDesync) {
+		t.Fatalf("h-mismatch expected ErrLongOutputDesync, got %v", err)
 	}
 
-	// Host: zstd -> clear empties pre and LongOutput.
+	// Host: zstd -> clear empties pre and LongOutput; subsequent unchanged(plainHash) fails with ErrLongOutputDesync.
 	if err := st.recordHostBrok(domain.Brok{Seq: 1, Type: domain.BrokHostStatus, Payload: hostPayload("h-clear", ""), LongOutputMode: domain.BrokLongOutputZstd, LongOutputSHA256: plainHash, LongOutputBlob: blob1}, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -339,6 +337,9 @@ func TestBrokBatchCoalescing_LongOutput(t *testing.T) {
 	}
 	if got := st.hosts["h-clear"]; got.pre != nil || got.status.LongOutput != "" {
 		t.Fatalf("h-clear expected empty state, got pre=%+v long=%q", got.pre, got.status.LongOutput)
+	}
+	if err := st.recordHostBrok(domain.Brok{Seq: 3, Type: domain.BrokHostStatus, Payload: hostPayload("h-clear", ""), LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: plainHash}, 3); !errors.Is(err, store.ErrLongOutputDesync) {
+		t.Fatalf("h-clear->unchanged expected ErrLongOutputDesync, got %v", err)
 	}
 
 	// Service: zstd -> zstd keeps newer blob; lower seq ignored.
@@ -565,6 +566,10 @@ func TestPostgresStore_Integration(t *testing.T) {
 	}
 
 	prefix := "pg-test-"
+	// Reset rollup watermark so repeated integration test runs within the same hour remain deterministic.
+	if _, err := st.pool.Exec(ctx, "DELETE FROM maintenance_runs"); err != nil {
+		t.Fatalf("reset maintenance_runs: %v", err)
+	}
 	t.Cleanup(func() {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -582,6 +587,7 @@ func TestPostgresStore_Integration(t *testing.T) {
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM discovery_runs WHERE id LIKE $1", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM config_revisions WHERE path LIKE $1", prefix+"%")
 		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM users WHERE username LIKE $1", prefix+"%")
+		_, _ = st.pool.Exec(cleanCtx, "DELETE FROM maintenance_runs")
 	})
 
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -863,6 +869,18 @@ func runV2StoreContractSuite(t *testing.T, st store.Store, prefix string) {
 	if updated2.Role != "admin" || updated2.DisplayName != "Alice Admin" || updated2.PasswordHash != "hash-v2" {
 		t.Fatalf("UpdateUser (with pw) mismatch: %+v", updated2)
 	}
+
+	// Create a second admin before deleting created (sole-admin deletion is blocked by ErrLastAdmin).
+	backupAdmin, err := st.CreateUser(ctx, store.User{
+		Username:     prefix + "backup-admin",
+		PasswordHash: "hash-backup",
+		Role:         "admin",
+		DisplayName:  "Backup Admin",
+	})
+	if err != nil {
+		t.Fatalf("CreateUser backup admin: %v", err)
+	}
+	_ = backupAdmin
 
 	if err := st.DeleteUser(ctx, created.ID); err != nil {
 		t.Fatalf("DeleteUser: %v", err)
@@ -1493,12 +1511,13 @@ func TestPostgresStore_ContractSuite(t *testing.T) {
 		t.Helper()
 		// Clean tables between subtests for strict isolation.
 		tables := []string{
-			"service_states", "host_states", "perfdata_points", "perfdata_hourly",
+			"service_states", "host_states", "output_dictionaries", "perfdata_points", "perfdata_hourly",
 			"perfdata_metric_catalog", "state_history", "notifications", "audit_log",
 			"downtimes", "contact_downtimes", "acknowledgements", "comments",
 			"discovery_runs", "config_revisions", "config_snapshots", "daemons",
 			"ha_leases", "brok_cursors", "canonical_config_files", "oidc_states",
-			"sse_tickets", "notification_outbox", "alert_owners", "maintenance_runs", "users",
+			"sse_tickets", "notification_outbox", "alert_owners", "alert_latest_object_state",
+			"maintenance_runs", "users",
 		}
 		for _, tbl := range tables {
 			if _, err := st.pool.Exec(ctx, "TRUNCATE TABLE "+tbl+" RESTART IDENTITY CASCADE"); err != nil {
@@ -1647,21 +1666,84 @@ func TestPostgresStore_MigrationUpgradeNoTxAndChecksum(t *testing.T) {
 		t.Fatalf("expected 3 redundant indexes dropped, found %d", staleIdx)
 	}
 
-	// Verify 0007 review hardening schema artifacts.
+	// Verify 0007 + 0013 review hardening schema artifacts (claimed_by & claimed_until dropped by 0013).
 	var colCount int
 	if err := stNoAuto.pool.QueryRow(ctx, `
 		SELECT COUNT(*) FROM information_schema.columns
 		WHERE table_schema = $1 AND (
 			(table_name = 'service_states' AND column_name = 'bp_explanation') OR
 			(table_name = 'service_hot_states' AND column_name = 'bp_explanation') OR
-			(table_name = 'sse_tickets' AND column_name = 'session_exp') OR
-			(table_name = 'notification_outbox' AND column_name IN ('claimed_by', 'claimed_until'))
+			(table_name = 'sse_tickets' AND column_name = 'session_exp')
 		)
 	`, schema).Scan(&colCount); err != nil {
 		t.Fatalf("check 0007 columns: %v", err)
 	}
-	if colCount != 5 {
-		t.Fatalf("expected 5 columns from 0007 (bp_explanation on service_states & service_hot_states, session_exp, claimed_by, claimed_until), got %d", colCount)
+	if colCount != 3 {
+		t.Fatalf("expected 3 live columns from 0007 (bp_explanation on service_states & service_hot_states, session_exp), got %d", colCount)
+	}
+
+	var deadOutboxCols int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM information_schema.columns
+		WHERE table_schema = $1 AND table_name = 'notification_outbox' AND column_name IN ('claimed_by', 'claimed_until')
+	`, schema).Scan(&deadOutboxCols); err != nil {
+		t.Fatalf("check dropped 0007 outbox columns: %v", err)
+	}
+	if deadOutboxCols != 0 {
+		t.Fatalf("expected dead claimed_by/claimed_until columns dropped by 0013, found %d", deadOutboxCols)
+	}
+
+	var deadIndexes int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_indexes
+		WHERE schemaname = $1 AND indexname IN (
+			'idx_notification_outbox_pending',
+			'idx_notification_outbox_global_pending',
+			'idx_perfdata_points_brok_idemp'
+		)
+	`, schema).Scan(&deadIndexes); err != nil {
+		t.Fatalf("check dropped 0013 indexes: %v", err)
+	}
+	if deadIndexes != 0 {
+		t.Fatalf("expected dead 0007/idemp indexes dropped by 0013, found %d", deadIndexes)
+	}
+
+	var defPartCount int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = $1 AND c.relname = 'perfdata_points_default'
+	`, schema).Scan(&defPartCount); err != nil {
+		t.Fatalf("check dropped perfdata_points_default: %v", err)
+	}
+	if defPartCount != 0 {
+		t.Fatalf("expected perfdata_points_default dropped by 0013, found %d", defPartCount)
+	}
+
+	var fkCount int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_constraint con JOIN pg_namespace n ON n.oid = con.connamespace
+		WHERE n.nspname = $1 AND con.conname IN ('fk_host_states_long_output_dict', 'fk_service_states_long_output_dict')
+	`, schema).Scan(&fkCount); err != nil {
+		t.Fatalf("check C6 FKs: %v", err)
+	}
+	if fkCount != 2 {
+		t.Fatalf("expected 2 output_dictionaries FKs from 0013, found %d", fkCount)
+	}
+
+	var idx0014Count int
+	if err := stNoAuto.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM pg_indexes
+		WHERE schemaname = $1 AND indexname IN (
+			'idx_comments_created_at',
+			'idx_state_history_host_trgm',
+			'idx_notifications_host_trgm',
+			'idx_audit_log_actor_target_trgm'
+		)
+	`, schema).Scan(&idx0014Count); err != nil {
+		t.Fatalf("check 0014 concurrent indexes: %v", err)
+	}
+	if idx0014Count < 1 {
+		t.Fatalf("expected at least idx_comments_created_at from 0014, found %d", idx0014Count)
 	}
 
 	var hotTrgmCount int
@@ -2144,5 +2226,346 @@ func TestPruneOutputDictionariesDecoupledFromPerfdata(t *testing.T) {
 	}
 	if _, err := st.GetOutputDictionary(ctx, idNewest); err != nil {
 		t.Fatalf("expected newest dict kept, got err=%v", err)
+	}
+}
+
+func TestPostgresStore_Migration0013HardeningUpgrade(t *testing.T) {
+	ctx := context.Background()
+	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_m0013")
+
+	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: false, ManagePartitions: BoolPtr(false)})
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	defer st.Close()
+
+	// Apply 0001..0012 first.
+	preFS := fstest.MapFS{}
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		t.Fatalf("ReadDir migrations: %v", err)
+	}
+	for _, e := range entries {
+		if e.Name() >= "0013_" {
+			continue
+		}
+		b, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
+		if err != nil {
+			t.Fatalf("ReadFile %s: %v", e.Name(), err)
+		}
+		preFS["migrations/"+e.Name()] = &fstest.MapFile{Data: b}
+	}
+	if err := migrateFromFS(ctx, st.pool, preFS, "migrations"); err != nil {
+		t.Fatalf("migrate 0001..0012: %v", err)
+	}
+
+	// Seed pre-0013 data:
+	// 1) host with dict_id=0, host with orphaned dict_id=999999, host with valid dict_id=50001
+	if _, err := st.pool.Exec(ctx, `
+		INSERT INTO output_dictionaries (dict_id, family_key, kind, content_sha256, dict_bytes, sample_count)
+		VALUES (50001, 'cmd:valid', 'raw', 'sha-valid', 'dict-payload'::bytea, 4)
+	`); err != nil {
+		t.Fatalf("seed output_dictionaries: %v", err)
+	}
+	for _, row := range []struct {
+		name   string
+		dictID int32
+		long   string
+	}{
+		{"h-zero-dict", 0, "plain-text"},
+		{"h-orphan-dict", 999999, ""},
+		{"h-valid-dict", 50001, ""},
+	} {
+		if _, err := st.pool.Exec(ctx, `INSERT INTO host_states (name, realm, long_output, long_output_dict_id, long_output_blob) VALUES ($1, 'All', $2, $3, 'blob'::bytea)`, row.name, row.long, row.dictID); err != nil {
+			t.Fatalf("seed host_states %s: %v", row.name, err)
+		}
+		if _, err := st.pool.Exec(ctx, `INSERT INTO host_metadata (name) VALUES ($1)`, row.name); err != nil {
+			t.Fatalf("seed host_metadata %s: %v", row.name, err)
+		}
+	}
+
+	// 2) valid historical row & corrupted 1950 row in perfdata_points_default
+	validHist := time.Date(2025, 6, 15, 14, 30, 0, 0, time.UTC)
+	badHist := time.Date(1950, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, err := st.pool.Exec(ctx, `INSERT INTO perfdata_points_default (time, host_name, service_desc, metric, value, uom) VALUES ($1, 'evac-h', 'CPU', 'load', 77.5, '%'), ($2, 'bad-h', 'CPU', 'load', 1.0, '%')`, validHist, badHist); err != nil {
+		t.Fatalf("seed perfdata_points_default: %v", err)
+	}
+
+	// 3) notification_outbox row with object_state for alert_latest_object_state backfill
+	stateJSON, _ := json.Marshal(outboxObjectState{
+		Host: &domain.HostStatus{Name: "h-backfill", State: domain.HostDown, NotificationNumber: 3},
+	})
+	reqJSON, _ := json.Marshal(domain.NotificationRequest{ID: "ob-bf", ObjectType: domain.ObjectHost, HostName: "h-backfill"})
+	if _, err := st.pool.Exec(ctx, `
+		INSERT INTO notification_outbox (id, idempotency_key, scheduler_name, request_json, object_state, status, created_at)
+		VALUES ('ob-bf', 'k-bf', 'sched-1', $1::jsonb, $2::jsonb, 'delivered', NOW() - INTERVAL '1 hour')
+	`, string(reqJSON), string(stateJSON)); err != nil {
+		t.Fatalf("seed notification_outbox: %v", err)
+	}
+
+	// Upgrade through 0013 + 0014.
+	if err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate 0013+0014: %v", err)
+	}
+
+	// Verify C6 nullable conversion, orphan cleanup & ON DELETE RESTRICT FK enforcement.
+	var zeroIsNull, orphanIsNull bool
+	var validDictID int32
+	if err := st.pool.QueryRow(ctx, `SELECT long_output_dict_id IS NULL FROM host_states WHERE name = 'h-zero-dict'`).Scan(&zeroIsNull); err != nil || !zeroIsNull {
+		t.Fatalf("h-zero-dict expected NULL dict_id, got %v err=%v", zeroIsNull, err)
+	}
+	if err := st.pool.QueryRow(ctx, `SELECT long_output_dict_id IS NULL FROM host_states WHERE name = 'h-orphan-dict'`).Scan(&orphanIsNull); err != nil || !orphanIsNull {
+		t.Fatalf("h-orphan-dict expected orphaned dict_id cleaned to NULL, got %v err=%v", orphanIsNull, err)
+	}
+	if err := st.pool.QueryRow(ctx, `SELECT long_output_dict_id FROM host_states WHERE name = 'h-valid-dict'`).Scan(&validDictID); err != nil || validDictID != 50001 {
+		t.Fatalf("h-valid-dict expected dict_id=50001 preserved, got %d err=%v", validDictID, err)
+	}
+	if err := st.DeleteOutputDictionary(ctx, 50001); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("DeleteOutputDictionary referenced dict expected ErrConflict (FK RESTRICT), got %v", err)
+	}
+	if _, err := st.pool.Exec(ctx, `UPDATE host_states SET long_output_dict_id = 888888 WHERE name = 'h-zero-dict'`); !isLongOutputDictFKViolation(err) {
+		t.Fatalf("expected FK 23503 violation inserting dangling dict_id, got %v", err)
+	}
+
+	// Verify C7 default evacuation, drop, and +14d partitions.
+	var defExists bool
+	if err := st.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname='perfdata_points_default')`, schema).Scan(&defExists); err != nil || defExists {
+		t.Fatalf("perfdata_points_default must be dropped, exists=%v err=%v", defExists, err)
+	}
+	var evacVal float64
+	if err := st.pool.QueryRow(ctx, `SELECT value FROM perfdata_points WHERE host_name = 'evac-h'`).Scan(&evacVal); err != nil || math.Abs(evacVal-77.5) > 1e-6 {
+		t.Fatalf("evacuated perfdata row missing: val=%v err=%v", evacVal, err)
+	}
+	var badCount int
+	if err := st.pool.QueryRow(ctx, `SELECT COUNT(*) FROM perfdata_points WHERE host_name = 'bad-h'`).Scan(&badCount); err != nil || badCount != 0 {
+		t.Fatalf("out-of-range 1950 perfdata row should have been dropped, count=%d err=%v", badCount, err)
+	}
+	day14 := "perfdata_points_" + time.Now().UTC().AddDate(0, 0, 14).Format("20060102")
+	var day14Exists bool
+	if err := st.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2)`, schema, day14).Scan(&day14Exists); err != nil || !day14Exists {
+		t.Fatalf("expected +14d partition %s to exist, exists=%v err=%v", day14, day14Exists, err)
+	}
+
+	// Verify H9 alert_latest_object_state backfill works through TakeOverAlerts.
+	taken, err := st.TakeOverAlerts(ctx, domain.AlertOwner{ID: "sched/1", LeaderEpoch: 1, SchedulerEpoch: 1}, map[string]int64{"h-backfill": 0})
+	if err != nil || len(taken.Latest) != 1 || taken.Latest[0].HostStatus == nil || taken.Latest[0].HostStatus.NotificationNumber != 3 {
+		t.Fatalf("TakeOverAlerts backfilled alert_latest_object_state mismatch: %+v err=%v", taken.Latest, err)
+	}
+}
+
+func TestPostgresStore_ConcurrentPartitionDetachAndDrop(t *testing.T) {
+	ctx := context.Background()
+	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_detach")
+
+	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	oldDay := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -45)
+	oldPart := "perfdata_points_" + oldDay.Format("20060102")
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: oldDay.Add(2 * time.Hour), HostName: "detach-h", ServiceDesc: "PING", Metric: "rta", Value: 5.5, UOM: "ms"},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata expired day: %v", err)
+	}
+	var existsBefore bool
+	if err := st.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2)`, schema, oldPart).Scan(&existsBefore); err != nil || !existsBefore {
+		t.Fatalf("expected %s to exist before retention, exists=%v err=%v", oldPart, existsBefore, err)
+	}
+
+	pol := store.DefaultRetentionPolicy()
+	pol.PerfdataDays = 7
+	if _, err := st.RunRetentionMaintenance(ctx, pol); err != nil {
+		t.Fatalf("RunRetentionMaintenance: %v", err)
+	}
+
+	var existsAfter bool
+	if err := st.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2)`, schema, oldPart).Scan(&existsAfter); err != nil || existsAfter {
+		t.Fatalf("expected %s to be detached CONCURRENTLY and dropped, exists=%v err=%v", oldPart, existsAfter, err)
+	}
+}
+
+func TestPostgresStore_OpenOptionsManagePartitionsAndPgBouncer(t *testing.T) {
+	ctx := context.Background()
+	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_opts")
+
+	// Migrate once first so schema exists, then test ManagePartitions=false on an extra future day.
+	stInit, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open init: %v", err)
+	}
+	stInit.Close()
+
+	// Opening with ManagePartitions=false and PerfdataPartitionDaysAhead=25 must NOT create day+25.
+	stNoPart, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{
+		AutoMigrate:                false,
+		ManagePartitions:           BoolPtr(false),
+		PerfdataPartitionDaysAhead: 25,
+	})
+	if err != nil {
+		t.Fatalf("Open ManagePartitions=false: %v", err)
+	}
+	day25 := "perfdata_points_" + time.Now().UTC().AddDate(0, 0, 25).Format("20060102")
+	var exists25 bool
+	if err := stNoPart.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2)`, schema, day25).Scan(&exists25); err != nil || exists25 {
+		t.Fatalf("ManagePartitions=false should not create %s, exists=%v err=%v", day25, exists25, err)
+	}
+	stNoPart.Close()
+
+	// Opening with PgBouncerTransactionPool=true uses QueryExecModeSimpleProtocol and works end-to-end.
+	stPgb, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{
+		AutoMigrate:              false,
+		ManagePartitions:         BoolPtr(false),
+		PgBouncerTransactionPool: true,
+	})
+	if err != nil {
+		t.Fatalf("Open PgBouncerTransactionPool=true: %v", err)
+	}
+	defer stPgb.Close()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := stPgb.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "pgb-host", Realm: "All", State: domain.HostUp, Output: "ok", UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("PgBouncer UpsertHostStatus: %v", err)
+	}
+	perfRaw, _ := json.Marshal(domain.PerfdataBatchPayload{
+		Points: []domain.PerfdataPoint{{Time: now, HostName: "pgb-host", Metric: "rtt", Value: 3.1, UOM: "ms"}},
+	})
+	if err := stPgb.ApplyBroksBatchWithCursor(ctx, "sched-pgb", 1, []domain.Brok{
+		{Seq: 1, Type: domain.BrokPerfdata, Source: "sched-pgb", Timestamp: now, Payload: perfRaw},
+	}, 1); err != nil {
+		t.Fatalf("PgBouncer ApplyBroksBatchWithCursor CopyFrom: %v", err)
+	}
+	pts, err := stPgb.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "pgb-host", Metric: "rtt", From: now.Add(-time.Minute), To: now.Add(time.Minute),
+	})
+	if err != nil || len(pts) != 1 {
+		t.Fatalf("PgBouncer QueryPerfdata: len=%d err=%v", len(pts), err)
+	}
+	hosts, _, total, err := stPgb.ListHostsKeyset(ctx, store.HostFilter{Sort: "impact", Limit: 5, SkipCount: true})
+	if err != nil || total != -1 || len(hosts) != 1 {
+		t.Fatalf("PgBouncer ListHostsKeyset: len=%d total=%d err=%v", len(hosts), total, err)
+	}
+}
+
+func TestPostgresStore_LoadRetentionChunked(t *testing.T) {
+	ctx := context.Background()
+	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "shinken_chunkret")
+
+	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	// Seed 2 hosts that fall in chunk 0 (index 0) and chunk 1 (index 2050).
+	for _, name := range []string{"chunk-host-first", "chunk-host-second"} {
+		if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: name, Realm: "All", State: domain.HostUp, Output: "ok", UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: name, Description: "PING", Realm: "All", State: domain.ServiceOK, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertComment(ctx, domain.Comment{
+			ID: "cmt-" + name, ObjectType: domain.ObjectHost, HostName: name, Author: "ops", Content: "hi", CreatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hostNames := make([]string, 2055)
+	hostNames[0] = "chunk-host-first"
+	for i := 1; i < 2054; i++ {
+		hostNames[i] = fmt.Sprintf("pad-missing-%04d", i)
+	}
+	hostNames[2054] = "chunk-host-second"
+
+	snap, err := st.LoadRetention(ctx, hostNames)
+	if err != nil {
+		t.Fatalf("LoadRetention(2055 hostNames): %v", err)
+	}
+	if len(snap.Hosts) != 2 || len(snap.Services) != 2 || len(snap.Comments) != 2 {
+		t.Fatalf("LoadRetention chunked mismatch: hosts=%d svcs=%d comments=%d", len(snap.Hosts), len(snap.Services), len(snap.Comments))
+	}
+}
+
+func TestPostgresStore_ErrorMappingAndRetryable(t *testing.T) {
+	if err := mapPGError(&pgconn.PgError{Code: "23514", ConstraintName: "chk_x"}); !errors.Is(err, store.ErrValidation) || store.IsRetryable(err) {
+		t.Fatalf("23514 expected ErrValidation non-retryable, got %v", err)
+	}
+	if err := mapPGError(&pgconn.PgError{Code: "23505"}); !errors.Is(err, store.ErrConflict) || store.IsRetryable(err) {
+		t.Fatalf("23505 expected ErrConflict non-retryable, got %v", err)
+	}
+	if err := mapPGError(&pgconn.PgError{Code: "23503"}); !errors.Is(err, store.ErrConflict) || store.IsRetryable(err) {
+		t.Fatalf("23503 expected ErrConflict non-retryable, got %v", err)
+	}
+	for _, code := range []string{"08000", "08006", "40001", "40P01", "53300", "55P03", "57P01", "57P02", "57P03"} {
+		err := mapPGError(&pgconn.PgError{Code: code})
+		if !errors.Is(err, store.ErrTransient) || !store.IsRetryable(err) {
+			t.Fatalf("SQLSTATE %s expected ErrTransient+IsRetryable, got %v", code, err)
+		}
+	}
+	connErr := mapPGError(&pgconn.ConnectError{})
+	if !errors.Is(connErr, store.ErrTransient) || !store.IsRetryable(connErr) {
+		t.Fatalf("ConnectError expected ErrTransient+IsRetryable, got %v", connErr)
+	}
+	for _, nonRetry := range []error{nil, store.ErrNotFound, store.ErrValidation, store.ErrConflict, store.ErrLastAdmin} {
+		if store.IsRetryable(nonRetry) {
+			t.Fatalf("expected IsRetryable(%v) == false", nonRetry)
+		}
+	}
+}
+
+func TestPostgresStore_QueryPlansTrgmAndKeysetUnion(t *testing.T) {
+	ctx := context.Background()
+	scopedDSN, _ := openIsolatedTestSchema(t, ctx, "shinken_plan")
+
+	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: true})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	// Verify ?q= splits metadata search from output search via UNION (H11).
+	whereH, argsH, _ := buildHostFilterWhere(store.HostFilter{Query: "needle"})
+	if !strings.Contains(whereH, "UNION SELECT hs_q.name FROM host_states hs_q") {
+		t.Fatalf("host ?q= filter missing UNION split: %s", whereH)
+	}
+	var planLine string
+	if err := st.pool.QueryRow(ctx, "EXPLAIN SELECT "+hostCols(true)+hostFromSQL+whereH, argsH...).Scan(&planLine); err != nil {
+		t.Fatalf("EXPLAIN host ?q= query failed: %v", err)
+	}
+
+	whereS, argsS, _ := buildServiceFilterWhere(store.ServiceFilter{Query: "needle"})
+	if !strings.Contains(whereS, "UNION SELECT ss_q.host_name, ss_q.description FROM service_states ss_q") {
+		t.Fatalf("service ?q= filter missing UNION split: %s", whereS)
+	}
+	if err := st.pool.QueryRow(ctx, "EXPLAIN SELECT "+serviceCols(true)+serviceFromSQL+whereS, argsS...).Scan(&planLine); err != nil {
+		t.Fatalf("EXPLAIN service ?q= query failed: %v", err)
+	}
+
+	// Verify mixed-direction keyset pagination emits 3-branch UNION ALL (H12).
+	for _, sortKey := range []string{"impact", "state"} {
+		sqlH, kArgsH := buildHostKeysetSQL(store.HostFilter{Sort: sortKey, Limit: 10, OmitLongOutput: true}, sortKey, "", nil, true, hostCursor{Sort: sortKey, Impact: 3, State: 1, Name: "h1"})
+		if strings.Count(sqlH, "UNION ALL") != 2 {
+			t.Fatalf("host keyset(%s) expected 3-branch UNION ALL, got: %s", sortKey, sqlH)
+		}
+		if err := st.pool.QueryRow(ctx, "EXPLAIN "+sqlH, kArgsH...).Scan(&planLine); err != nil {
+			t.Fatalf("EXPLAIN host keyset(%s) failed: %v", sortKey, err)
+		}
+		sqlS, kArgsS := buildServiceKeysetSQL(store.ServiceFilter{Sort: sortKey, Limit: 10, OmitLongOutput: true}, sortKey, "", nil, true, serviceCursor{Sort: sortKey, Impact: 3, State: 2, HostName: "h1", Description: "HTTP"})
+		if strings.Count(sqlS, "UNION ALL") != 2 {
+			t.Fatalf("service keyset(%s) expected 3-branch UNION ALL, got: %s", sortKey, sqlS)
+		}
+		if err := st.pool.QueryRow(ctx, "EXPLAIN "+sqlS, kArgsS...).Scan(&planLine); err != nil {
+			t.Fatalf("EXPLAIN service keyset(%s) failed: %v", sortKey, err)
+		}
 	}
 }

@@ -56,14 +56,16 @@ func (s *Store) appendStateHistoryLocked(entry domain.StateHistoryEntry, idemp *
 		}
 		s.historyIdemp[*idemp] = entry.OccurredAt.UTC()
 	}
-	s.nextID++
-	entry.ID = s.nextID
+	entry.ID = s.nextID.Add(1)
 	s.history = append(s.history, entry)
 }
 
-func (s *Store) AppendStateHistory(_ context.Context, entry domain.StateHistoryEntry) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.histMu.Lock()
+	defer s.histMu.Unlock()
 	s.appendStateHistoryLocked(entry, nil)
 	return nil
 }
@@ -78,7 +80,10 @@ func (s *Store) filterHistoryLocked(f store.HistoryFilter) []domain.StateHistory
 		if f.ServiceDesc != "" && e.ServiceDesc != f.ServiceDesc {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(e.HostName+" "+e.ServiceDesc+" "+e.Output), q) {
+		if q != "" &&
+			!strings.Contains(strings.ToLower(e.HostName), q) &&
+			!strings.Contains(strings.ToLower(e.ServiceDesc), q) &&
+			!strings.Contains(strings.ToLower(e.Output), q) {
 			continue
 		}
 		matched = append(matched, e)
@@ -92,9 +97,12 @@ func (s *Store) filterHistoryLocked(f store.HistoryFilter) []domain.StateHistory
 	return matched
 }
 
-func (s *Store) ListStateHistory(_ context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.histMu.RLock()
+	defer s.histMu.RUnlock()
 	limit := clampHistoryLimit(f.Limit)
 	offset := max(f.Offset, 0)
 	matched := s.filterHistoryLocked(f)
@@ -108,7 +116,10 @@ func (s *Store) ListStateHistory(_ context.Context, f store.HistoryFilter) ([]do
 	return out, nil
 }
 
-func (s *Store) ListStateHistoryKeyset(_ context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, string, error) {
+func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, "", err
+	}
 	var (
 		hasCursor bool
 		cur       timeIDCursor
@@ -123,8 +134,8 @@ func (s *Store) ListStateHistoryKeyset(_ context.Context, f store.HistoryFilter)
 	}
 	limit := clampHistoryLimit(f.Limit)
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.histMu.RLock()
+	defer s.histMu.RUnlock()
 	matched := s.filterHistoryLocked(f)
 	var out []domain.StateHistoryEntry
 	for _, e := range matched {
@@ -155,14 +166,16 @@ func (s *Store) appendNotificationLocked(entry store.NotificationLogEntry, idemp
 		}
 		s.notifIdemp[*idemp] = entry.OccurredAt.UTC()
 	}
-	s.nextID++
-	entry.ID = s.nextID
+	entry.ID = s.nextID.Add(1)
 	s.notifications = append(s.notifications, entry)
 }
 
-func (s *Store) AppendNotification(_ context.Context, entry store.NotificationLogEntry) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) AppendNotification(ctx context.Context, entry store.NotificationLogEntry) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.histMu.Lock()
+	defer s.histMu.Unlock()
 	s.appendNotificationLocked(entry, nil)
 	return nil
 }
@@ -177,7 +190,10 @@ func (s *Store) filterNotificationsLocked(f store.HistoryFilter) []store.Notific
 		if f.ServiceDesc != "" && e.ServiceDesc != f.ServiceDesc {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(e.HostName+" "+e.ContactName+" "+e.Output), q) {
+		if q != "" &&
+			!strings.Contains(strings.ToLower(e.HostName), q) &&
+			!strings.Contains(strings.ToLower(e.ContactName), q) &&
+			!strings.Contains(strings.ToLower(e.Output), q) {
 			continue
 		}
 		matched = append(matched, e)
@@ -191,9 +207,12 @@ func (s *Store) filterNotificationsLocked(f store.HistoryFilter) []store.Notific
 	return matched
 }
 
-func (s *Store) ListNotifications(_ context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListNotifications(ctx context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.histMu.RLock()
+	defer s.histMu.RUnlock()
 	limit := clampHistoryLimit(f.Limit)
 	offset := max(f.Offset, 0)
 	matched := s.filterNotificationsLocked(f)
@@ -207,7 +226,10 @@ func (s *Store) ListNotifications(_ context.Context, f store.HistoryFilter) ([]s
 	return out, nil
 }
 
-func (s *Store) ListNotificationsKeyset(_ context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, string, error) {
+func (s *Store) ListNotificationsKeyset(ctx context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, "", err
+	}
 	var (
 		hasCursor bool
 		cur       timeIDCursor
@@ -222,8 +244,8 @@ func (s *Store) ListNotificationsKeyset(_ context.Context, f store.HistoryFilter
 	}
 	limit := clampHistoryLimit(f.Limit)
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.histMu.RLock()
+	defer s.histMu.RUnlock()
 	matched := s.filterNotificationsLocked(f)
 	var out []store.NotificationLogEntry
 	for _, e := range matched {
@@ -244,15 +266,17 @@ func (s *Store) ListNotificationsKeyset(_ context.Context, f store.HistoryFilter
 	return out, nextCursor, nil
 }
 
-func (s *Store) AppendAudit(_ context.Context, actor, action, target string, details json.RawMessage) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextID++
+func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.histMu.Lock()
+	defer s.histMu.Unlock()
 	if len(details) == 0 {
 		details = json.RawMessage(`{}`)
 	}
 	s.audit = append(s.audit, domain.AuditEntry{
-		ID: s.nextID, Actor: actor, Action: action, Target: target, Details: append(json.RawMessage(nil), details...), OccurredAt: time.Now().UTC(),
+		ID: s.nextID.Add(1), Actor: actor, Action: action, Target: target, Details: append(json.RawMessage(nil), details...), OccurredAt: time.Now().UTC(),
 	})
 	return nil
 }
@@ -261,7 +285,10 @@ func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
 	q := strings.ToLower(f.Query)
 	var matched []domain.AuditEntry
 	for _, e := range s.audit {
-		if q != "" && !strings.Contains(strings.ToLower(e.Actor+" "+e.Action+" "+e.Target), q) {
+		if q != "" &&
+			!strings.Contains(strings.ToLower(e.Actor), q) &&
+			!strings.Contains(strings.ToLower(e.Action), q) &&
+			!strings.Contains(strings.ToLower(e.Target), q) {
 			continue
 		}
 		e.Details = append(json.RawMessage(nil), e.Details...)
@@ -276,9 +303,12 @@ func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
 	return matched
 }
 
-func (s *Store) ListAudit(_ context.Context, f store.HistoryFilter) ([]domain.AuditEntry, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListAudit(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.histMu.RLock()
+	defer s.histMu.RUnlock()
 	limit := clampHistoryLimit(f.Limit)
 	offset := max(f.Offset, 0)
 	matched := s.filterAuditLocked(f)
@@ -292,7 +322,10 @@ func (s *Store) ListAudit(_ context.Context, f store.HistoryFilter) ([]domain.Au
 	return out, nil
 }
 
-func (s *Store) ListAuditKeyset(_ context.Context, f store.HistoryFilter) ([]domain.AuditEntry, string, error) {
+func (s *Store) ListAuditKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, "", err
+	}
 	var (
 		hasCursor bool
 		cur       timeIDCursor
@@ -307,8 +340,8 @@ func (s *Store) ListAuditKeyset(_ context.Context, f store.HistoryFilter) ([]dom
 	}
 	limit := clampHistoryLimit(f.Limit)
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.histMu.RLock()
+	defer s.histMu.RUnlock()
 	matched := s.filterAuditLocked(f)
 	var out []domain.AuditEntry
 	for _, e := range matched {

@@ -23,23 +23,50 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-// OpenOptions configures PostgreSQL connection pooling and startup migrations.
+// OpenOptions configures PostgreSQL connection pooling, protocol mode, and startup migrations.
 type OpenOptions struct {
-	AutoMigrate              bool
-	MaxConns                 int32
+	AutoMigrate bool
+	// MaxConns overrides pgxpool maximum connections (defaults to 16 unless set in DSN).
+	// Recommended role sizing: Broker 16, Arbiter 4, Scheduler 4.
+	MaxConns int32
+	// MinConns overrides pgxpool minimum warm connections (defaults to 4 unless set in DSN).
+	// Recommended role sizing: Broker 4, Arbiter 1, Scheduler 1.
 	MinConns                 int32
 	StatementTimeout         time.Duration
 	IdleInTransactionTimeout time.Duration
 	// DisableOutputCodec skips initializing the shared Zstd codec, loading dicts, and
 	// running trainer/touch loops (used by Arbiter and Scheduler, which do not ingest broks).
 	DisableOutputCodec bool
+	// ManagePartitions controls whether OpenWithOptions pre-creates upcoming daily perfdata
+	// partitions at startup. Nil defaults to true; set to false on Arbiter/Scheduler so only
+	// Broker/migrator roles execute partition DDL.
+	ManagePartitions *bool
+	// PerfdataPartitionDaysAhead overrides how many UTC days ahead daily perfdata partitions
+	// are pre-created at startup and during retention maintenance (defaults to 14).
+	PerfdataPartitionDaysAhead int
+	// PgBouncerTransactionPool enables pgx.QueryExecModeSimpleProtocol so the pool works
+	// cleanly behind PgBouncer in transaction pooling mode (no server-side prepared statements).
+	// Note: LISTEN/NOTIFY via SubscribeEvents still requires a session-mode or direct PG connection.
+	PgBouncerTransactionPool bool
+	// SimpleProtocol explicitly enables pgx.QueryExecModeSimpleProtocol (equivalent to PgBouncerTransactionPool).
+	SimpleProtocol bool
 }
+
+// Options is an alias for OpenOptions for ergonomics.
+type Options = OpenOptions
+
+// BoolPtr returns a pointer to v for optional boolean OpenOptions fields (e.g. ManagePartitions).
+func BoolPtr(v bool) *bool { return &v }
 
 // Store implements store.Store and all coordination, fencing, keyset pagination,
 // canonical config, security, and outbox interfaces backed by PostgreSQL 16 via pgxpool.
 type Store struct {
 	pool      *pgxpool.Pool
 	listenCfg *pgx.ConnConfig
+
+	partMu             sync.RWMutex
+	knownPartDays      map[string]struct{}
+	partitionDaysAhead int
 
 	retMu           sync.RWMutex
 	lastRunAt       *time.Time
@@ -58,20 +85,25 @@ type Store struct {
 }
 
 var (
-	_ store.Store                   = (*Store)(nil)
-	_ store.BrokBatchStore          = (*Store)(nil)
-	_ store.LeaseStore              = (*Store)(nil)
-	_ store.BrokCursorStore         = (*Store)(nil)
-	_ store.FencedStateStore        = (*Store)(nil)
-	_ store.PaginatedStateStore     = (*Store)(nil)
-	_ store.KeysetStateStore        = (*Store)(nil)
-	_ store.CanonicalConfigStore    = (*Store)(nil)
-	_ store.AuthSecurityStore       = (*Store)(nil)
-	_ store.NotificationOutboxStore = (*Store)(nil)
-	_ store.FencingEpochStore       = (*Store)(nil)
-	_ store.OutputDictionaryStore   = (*Store)(nil)
-	_ store.OutputCodecProvider     = (*Store)(nil)
-	_ store.CompactRetentionStore   = (*Store)(nil)
+	_ store.Store                     = (*Store)(nil)
+	_ store.ArbiterStore              = (*Store)(nil)
+	_ store.SchedulerStore            = (*Store)(nil)
+	_ store.BrokerStore               = (*Store)(nil)
+	_ store.APIStore                  = (*Store)(nil)
+	_ store.BrokBatchStore            = (*Store)(nil)
+	_ store.LeaseStore                = (*Store)(nil)
+	_ store.BrokCursorStore           = (*Store)(nil)
+	_ store.FencedStateStore          = (*Store)(nil)
+	_ store.PaginatedStateStore       = (*Store)(nil)
+	_ store.KeysetStateStore          = (*Store)(nil)
+	_ store.CanonicalConfigStore      = (*Store)(nil)
+	_ store.AuthSecurityStore         = (*Store)(nil)
+	_ store.NotificationOutboxStore   = (*Store)(nil)
+	_ store.FencingEpochStore         = (*Store)(nil)
+	_ store.OutputDictionaryStore     = (*Store)(nil)
+	_ store.OutputDictionaryMetaStore = (*Store)(nil)
+	_ store.OutputCodecProvider       = (*Store)(nil)
+	_ store.CompactRetentionStore     = (*Store)(nil)
 )
 
 // Open connects to PostgreSQL with tuned pool defaults, verifies connectivity,
@@ -128,18 +160,31 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 	} else if _, ok := cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"]; !ok && !dsnHasParam(databaseURL, "idle_in_transaction_session_timeout") {
 		cfg.ConnConfig.RuntimeParams["idle_in_transaction_session_timeout"] = "60000"
 	}
+	if opts.PgBouncerTransactionPool || opts.SimpleProtocol {
+		cfg.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	}
 
 	listenCfg := cfg.ConnConfig.Copy()
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("open postgres pool: %w", err)
+		return nil, fmt.Errorf("open postgres pool: %w", mapPGError(err))
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("ping postgres: %w", err)
+		return nil, fmt.Errorf("ping postgres: %w", mapPGError(err))
 	}
-	st := &Store{pool: pool, listenCfg: listenCfg}
+	daysAhead := opts.PerfdataPartitionDaysAhead
+	if daysAhead <= 0 {
+		daysAhead = defaultPerfdataDaysAhead
+	}
+	managePartitions := opts.ManagePartitions == nil || *opts.ManagePartitions
+	st := &Store{
+		pool:               pool,
+		listenCfg:          listenCfg,
+		knownPartDays:      make(map[string]struct{}),
+		partitionDaysAhead: daysAhead,
+	}
 	if !opts.DisableOutputCodec {
 		codec, err := outputcodec.NewCodec(outputcodec.CodecOptions{})
 		if err != nil {
@@ -157,12 +202,14 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 			pool.Close()
 			return nil, err
 		}
-		if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), 7); err != nil {
-			if st.outputCodec != nil {
-				st.outputCodec.Close()
+		if managePartitions {
+			if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), daysAhead); err != nil {
+				if st.outputCodec != nil {
+					st.outputCodec.Close()
+				}
+				pool.Close()
+				return nil, fmt.Errorf("ensure startup perfdata partitions: %w", err)
 			}
-			pool.Close()
-			return nil, fmt.Errorf("ensure startup perfdata partitions: %w", err)
 		}
 		if st.outputCodec != nil {
 			dicts, err := st.ListOutputDictionaries(ctx)
@@ -177,9 +224,11 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 			}
 		}
 	} else {
-		// Best-effort partition pre-creation on non-migrating replicas (advisory-locked).
-		if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), 7); err != nil {
-			slog.Warn("best-effort startup perfdata partition creation failed", "error", err)
+		// Best-effort partition pre-creation on non-migrating replicas when enabled (advisory-locked).
+		if managePartitions {
+			if err := st.EnsurePerfdataPartitions(ctx, time.Now().UTC(), daysAhead); err != nil {
+				slog.Warn("best-effort startup perfdata partition creation failed", "error", err)
+			}
 		}
 		if st.outputCodec != nil {
 			dicts, err := st.ListOutputDictionaries(ctx)
@@ -194,7 +243,7 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 		}
 	}
 	if st.outputCodec != nil {
-		trainCtx, trainCancel := context.WithCancel(context.Background())
+		trainCtx, trainCancel := context.WithCancel(context.WithoutCancel(ctx))
 		st.trainCh = make(chan outputTrainJob, outputTrainQueueCap)
 		st.trainCancel = trainCancel
 		st.trainWG.Add(2)
@@ -230,7 +279,7 @@ func dsnHasParam(dsn, key string) bool {
 
 // Pool exposes the underlying pgxpool.Pool for advanced CLI/migration tooling.
 func (s *Store) Pool() *pgxpool.Pool            { return s.pool }
-func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
+func (s *Store) Ping(ctx context.Context) error { return mapPGError(s.pool.Ping(ctx)) }
 func (s *Store) Close() {
 	if s.trainCancel != nil {
 		s.trainCancel()

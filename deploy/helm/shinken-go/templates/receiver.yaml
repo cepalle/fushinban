@@ -121,6 +121,10 @@ spec:
             - name: SHINKEN_NSCA_ALLOWED_CIDRS
               value: {{ .Values.receiver.nsca.allowedCIDRs | quote }}
             {{- end }}
+            {{- if .Values.receiver.nsca.allowInsecure }}
+            - name: SHINKEN_ALLOW_INSECURE_NSCA
+              value: "true"
+            {{- end }}
             {{- if and .Values.receiver.nsca.tls.enabled .Values.receiver.nsca.tls.secretName }}
             - name: SHINKEN_NSCA_TLS_CERT
               value: {{ printf "%s/%s" .Values.receiver.nsca.tls.mountPath .Values.receiver.nsca.tls.certFile | quote }}
@@ -146,16 +150,7 @@ spec:
               readOnly: true
             {{- end }}
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
-          livenessProbe:
-            tcpSocket:
-              port: rpc
-            initialDelaySeconds: 5
-            periodSeconds: 10
-          readinessProbe:
-            tcpSocket:
-              port: rpc
-            initialDelaySeconds: 3
-            periodSeconds: 5
+          {{- include "shinken-go.rpcProbes" . | nindent 10 }}
           resources:
             {{- toYaml .Values.receiver.resources | nindent 12 }}
       volumes:

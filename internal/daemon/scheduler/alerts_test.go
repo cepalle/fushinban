@@ -370,23 +370,36 @@ func TestAlerts_FailedTakeover(t *testing.T) {
 		return b.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "c", Active: true, Slice: alertSlice("moves"), LeaderEpoch: 1, SchedulerEpoch: epoch})
 	}
 
-	// Without an answer from the register, b does not start blind and a goes on.
+	// Without an answer from the register, b activates in degraded check-only / alerts-held mode (H5):
+	// active checks keep running while alerts stay strictly held, and a continues owning the host.
 	reg.down()
-	if err := take(2); !errors.Is(err, ErrHydrationFailed) || b.Active() {
-		t.Fatalf("expected the takeover to fail, got err=%v active=%v", err, b.Active())
+	if err := take(2); err != nil || !b.Active() || !b.needsConfig.Load() {
+		t.Fatalf("expected degraded check-only activation on unreachable register, got err=%v active=%v needsConfig=%v", err, b.Active(), b.needsConfig.Load())
+	}
+	report(b, clk, "moves", 2, "DOWN")
+	if got := ask(b, "r1"); len(got) != 0 {
+		t.Fatalf("expected degraded b to hold alerts while outbox ownership is stale, got %+v", got)
 	}
 	reg.up()
 	clk.Advance(registerRetryDelay)
+	// Even after reg recovers, b still holds alerts until Arbiter re-pushes and TakeOverAlerts succeeds.
+	if got := ask(b, "r1"); len(got) != 0 {
+		t.Fatalf("expected degraded b to keep holding alerts until ownership takeover succeeds, got %+v", got)
+	}
 	report(a, clk, "moves", 2, "DOWN")
 	first := wantAlerts(t, ask(a, "r1"), 1, "after a takeover that did not happen")
 	a.SubmitActionResults([]domain.NotificationResult{{RequestID: first[0].ID, Attempt: 1, HostName: "moves", Success: true}})
 
-	// This time the takeover happens but b does not hear about it, and gives up.
+	// This time the takeover happens in DB but b does not hear about it: b stays degraded with
+	// alerts held (no duplicate alerts!) and requests config reconciliation from Arbiter.
 	reg.set(func(op string) (bool, bool) { return false, op == "takeover" })
-	if err := take(3); !errors.Is(err, ErrHydrationFailed) || b.Active() {
-		t.Fatalf("expected the takeover to fail, got err=%v active=%v", err, b.Active())
+	if err := take(3); err != nil || !b.Active() || !b.needsConfig.Load() {
+		t.Fatalf("expected degraded activation when takeover reply fails, got err=%v active=%v needsConfig=%v", err, b.Active(), b.needsConfig.Load())
 	}
 	reg.up()
+	if got := ask(b, "r1"); len(got) != 0 {
+		t.Fatalf("expected b to hold alerts after failed takeover reply, got %+v", got)
+	}
 	report(a, clk, "moves", 0, "UP")
 	report(a, clk, "stays", 2, "DOWN")
 	if got := wantAlerts(t, ask(a, "r1"), 1, "after losing a host"); got[0].HostName != "stays" {

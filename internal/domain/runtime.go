@@ -433,6 +433,7 @@ type ExternalCommand struct {
 	Broadcast       bool                `json:"broadcast,omitempty"`
 	IncludeServices bool                `json:"include_services,omitempty"`
 	IntervalSec     float64             `json:"interval_sec,omitempty"`
+	IntervalUnits   float64             `json:"interval_units,omitempty"`
 	ExpiresAt       *time.Time          `json:"expires_at,omitempty"`
 	StartTime       *time.Time          `json:"start_time,omitempty"`
 	EndTime         *time.Time          `json:"end_time,omitempty"`

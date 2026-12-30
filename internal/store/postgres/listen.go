@@ -56,7 +56,7 @@ func (s *Store) PublishEvent(ctx context.Context, payload []byte) error {
 		msg = compactOversizedEnvelope(payload)
 	}
 	_, err := s.pool.Exec(ctx, "SELECT pg_notify($1, $2)", EventChannel, msg)
-	return err
+	return mapPGError(err)
 }
 
 // SubscribeEvents opens a dedicated standalone PostgreSQL connection (never pinning
@@ -102,7 +102,7 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 			return err
 		}
 		release = func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancel()
 			if !rawConn.IsClosed() {
 				_, _ = rawConn.Exec(closeCtx, "UNLISTEN "+EventChannel) //nolint:errcheck // best-effort UNLISTEN during connection teardown
@@ -117,7 +117,7 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 		rawConn = pooled.Conn()
 		release = func() {
 			if !rawConn.IsClosed() {
-				cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 				if _, uerr := pooled.Exec(cleanupCtx, "UNLISTEN "+EventChannel); uerr != nil {
 					_ = rawConn.Close(cleanupCtx)
 				}
@@ -179,7 +179,7 @@ func (s *Store) listenOnce(ctx context.Context, handler func(payload []byte), ba
 			if time.Since(listenStart) >= maxListenBackoff {
 				*backoff = initialListenBackoff
 			}
-			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			_ = rawConn.Close(closeCtx)
 			cancel()
 			return err

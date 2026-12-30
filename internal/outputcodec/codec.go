@@ -1012,7 +1012,7 @@ func (c *Codec) loadDict(ctx context.Context, dictID int32) (*cachedDict, error)
 		return nil, fmt.Errorf("%w: %d", zstd.ErrUnknownDictionary, dictID)
 	}
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = context.Background() //nolint:contextcheck // defensive fallback for nil caller context
 	}
 
 	key := strconv.Itoa(int(dictID))

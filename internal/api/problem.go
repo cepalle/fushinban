@@ -241,7 +241,7 @@ func writeKeysetJSON[T any](w http.ResponseWriter, r *http.Request, items []T, n
 	if items == nil {
 		items = []T{}
 	}
-	if hasTotal {
+	if hasTotal && total >= 0 {
 		w.Header().Set("X-Total-Count", strconv.Itoa(total))
 	}
 	if nextCursor != "" {
@@ -254,7 +254,11 @@ func writeKeysetJSON[T any](w http.ResponseWriter, r *http.Request, items []T, n
 			"limit": limit,
 		}
 		if hasTotal {
-			resp["total"] = total
+			envTotal := total
+			if envTotal < 0 {
+				envTotal = 0
+			}
+			resp["total"] = envTotal
 		}
 		if nextCursor != "" {
 			resp["next_cursor"] = nextCursor
@@ -315,24 +319,4 @@ func parseRelativeDuration(raw string) (time.Duration, error) {
 		return time.Duration(n) * 7 * 24 * time.Hour, nil
 	}
 	return time.ParseDuration(s)
-}
-
-// writePaginatedJSON applies optional ?limit=, ?cursor=/offset=, and ?envelope=true
-// pagination while preserving default JSON array responses for existing clients.
-func writePaginatedJSON[T any](w http.ResponseWriter, r *http.Request, items []T, defaultLim int) {
-	limit, offset, err := parsePaginationParams(r, defaultLim)
-	if err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
-		return
-	}
-	total := len(items)
-	var page []T
-	if offset < total {
-		end := offset + limit
-		if end > total {
-			end = total
-		}
-		page = items[offset:end]
-	}
-	writePrePaginatedJSON(w, r, page, total, limit, offset)
 }

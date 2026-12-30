@@ -77,7 +77,7 @@ export const HostsPage: React.FC = () => {
     fetchNextPage,
   });
 
-  const { scrollRef, virtualItems, paddingTop, paddingBottom } = useVirtualList({
+  const { scrollRef, virtualizer, virtualItems, paddingTop, paddingBottom } = useVirtualList({
     count: hosts.length,
     estimateSize: 56,
     overscan: 8,
@@ -201,6 +201,7 @@ export const HostsPage: React.FC = () => {
                         return (
                           <tr
                             key={h.name}
+                            ref={virtualizer.measureElement}
                             data-index={vItem.index}
                             className="border-b border-slate-200 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40"
                           >

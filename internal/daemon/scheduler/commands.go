@@ -4,6 +4,7 @@ package scheduler
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -152,6 +153,7 @@ func (d *Daemon) cmdForceCheckLocked(cmd domain.ExternalCommand, now time.Time, 
 	}
 	if cmd.ObjectType == domain.ObjectHost {
 		d.scheduleItemLocked(domain.ObjectHost, cmd.HostName, "", cfg.Realm, now, true)
+		d.notifyCheckWaitersLocked()
 		d.hosts[cmd.HostName].NextCheck = &now
 		*pending = append(*pending, d.prepareHostBrokLocked(d.hosts[cmd.HostName], now))
 		return nil
@@ -168,6 +170,7 @@ func (d *Daemon) cmdForceCheckLocked(cmd domain.ExternalCommand, now time.Time, 
 		return nil
 	}
 	d.scheduleItemLocked(domain.ObjectService, cmd.HostName, cmd.ServiceDesc, svcCfg.Realm, now, true)
+	d.notifyCheckWaitersLocked()
 	d.svcs[key].NextCheck = &now
 	*pending = append(*pending, d.prepareServiceBrokLocked(d.svcs[key], now))
 	return nil
@@ -185,6 +188,7 @@ func (d *Daemon) cmdScheduleCheckLocked(cmd domain.ExternalCommand, now time.Tim
 	if cmd.ObjectType == domain.ObjectHost {
 		st := d.hosts[cmd.HostName]
 		d.scheduleItemLocked(domain.ObjectHost, cmd.HostName, "", cfg.Realm, due, cmd.Forced)
+		d.notifyCheckWaitersLocked()
 		actualDue := due
 		if q, ok := d.queuedKeys[makeCheckKey(domain.ObjectHost, cmd.HostName, "")]; ok {
 			actualDue = q.dueAt
@@ -209,6 +213,7 @@ func (d *Daemon) cmdScheduleCheckLocked(cmd domain.ExternalCommand, now time.Tim
 	}
 	st := d.svcs[key]
 	d.scheduleItemLocked(domain.ObjectService, cmd.HostName, cmd.ServiceDesc, svcCfg.Realm, due, cmd.Forced)
+	d.notifyCheckWaitersLocked()
 	actualDue := due
 	if q, ok := d.queuedKeys[makeCheckKey(domain.ObjectService, cmd.HostName, cmd.ServiceDesc)]; ok {
 		actualDue = q.dueAt
@@ -524,6 +529,44 @@ func (d *Daemon) cmdCancelDowntimeLocked(cmd domain.ExternalCommand, now time.Ti
 	return nil
 }
 
+func (d *Daemon) putContactDowntimeLocked(cd domain.ContactDowntime) {
+	if d.contactDowntimes == nil {
+		d.contactDowntimes = make(map[string]domain.ContactDowntime)
+	}
+	if d.contactDowntimesByContact == nil {
+		d.contactDowntimesByContact = make(map[string]map[string]struct{})
+	}
+	if prev, ok := d.contactDowntimes[cd.ID]; ok && prev.ContactName != cd.ContactName {
+		if m := d.contactDowntimesByContact[prev.ContactName]; m != nil {
+			delete(m, cd.ID)
+			if len(m) == 0 {
+				delete(d.contactDowntimesByContact, prev.ContactName)
+			}
+		}
+	}
+	d.contactDowntimes[cd.ID] = cd
+	m := d.contactDowntimesByContact[cd.ContactName]
+	if m == nil {
+		m = make(map[string]struct{}, 1)
+		d.contactDowntimesByContact[cd.ContactName] = m
+	}
+	m[cd.ID] = struct{}{}
+}
+
+func (d *Daemon) deleteContactDowntimeLocked(id string) {
+	cd, ok := d.contactDowntimes[id]
+	if !ok {
+		return
+	}
+	delete(d.contactDowntimes, id)
+	if m := d.contactDowntimesByContact[cd.ContactName]; m != nil {
+		delete(m, id)
+		if len(m) == 0 {
+			delete(d.contactDowntimesByContact, cd.ContactName)
+		}
+	}
+}
+
 func (d *Daemon) cmdScheduleContactDowntimeLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok) error {
 	contactName := strings.TrimSpace(cmd.ContactName)
 	if contactName == "" {
@@ -554,7 +597,7 @@ func (d *Daemon) cmdScheduleContactDowntimeLocked(cmd domain.ExternalCommand, no
 		Active:      !now.Before(start) && now.Before(end),
 		CreatedAt:   now,
 	}
-	d.contactDowntimes[cd.ID] = cd
+	d.putContactDowntimeLocked(cd)
 	*pending = append(*pending, pendingBrok{typ: domain.BrokContactDowntime, ts: now, payload: cd})
 	return nil
 }
@@ -566,7 +609,7 @@ func (d *Daemon) cmdCancelContactDowntimeLocked(cmd domain.ExternalCommand, now 
 	}
 	cd.Cancelled = true
 	cd.Active = false
-	d.contactDowntimes[cd.ID] = cd
+	d.putContactDowntimeLocked(cd)
 	*pending = append(*pending, pendingBrok{typ: domain.BrokContactDowntime, ts: now, payload: cd})
 	return nil
 }
@@ -635,6 +678,7 @@ func (d *Daemon) cmdSetChecksEnabledLocked(cmd domain.ExternalCommand, enabled b
 		st.UpdatedAt = now
 		if enabled && cfg.CheckCommand != "" {
 			d.scheduleItemLocked(domain.ObjectHost, cmd.HostName, "", cfg.Realm, now, false)
+			d.notifyCheckWaitersLocked()
 		}
 		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		return nil
@@ -648,6 +692,7 @@ func (d *Daemon) cmdSetChecksEnabledLocked(cmd domain.ExternalCommand, enabled b
 	st.UpdatedAt = now
 	if enabled && d.svcCfg[key].CheckCommand != "" && d.svcCfg[key].BPRule == "" {
 		d.scheduleItemLocked(domain.ObjectService, cmd.HostName, cmd.ServiceDesc, d.svcCfg[key].Realm, now, false)
+		d.notifyCheckWaitersLocked()
 	}
 	*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	return nil
@@ -728,15 +773,25 @@ func (d *Daemon) cmdSendCustomNotificationLocked(cmd domain.ExternalCommand, now
 	return nil
 }
 
+const maxCheckIntervalSec = 365 * 24 * 3600 // 1 year cap
+
 func (d *Daemon) cmdChangeCheckIntervalLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok) error {
 	cfg, err := d.requireOwnedHostLocked(cmd.HostName)
 	if err != nil {
 		return err
 	}
-	if cmd.IntervalSec <= 0 {
-		return fmt.Errorf("interval_sec must be > 0")
+	intervalSec := cmd.IntervalSec
+	if cmd.IntervalUnits > 0 {
+		il := d.intervalLength
+		if il <= 0 {
+			il = 1
+		}
+		intervalSec = cmd.IntervalUnits * float64(il)
 	}
-	newInterval := time.Duration(cmd.IntervalSec * float64(time.Second))
+	if math.IsNaN(intervalSec) || math.IsInf(intervalSec, 0) || intervalSec <= 0 || intervalSec > maxCheckIntervalSec {
+		return fmt.Errorf("interval_sec must be between > 0 and %d seconds", maxCheckIntervalSec)
+	}
+	newInterval := time.Duration(intervalSec * float64(time.Second))
 	if newInterval <= 0 {
 		return fmt.Errorf("interval_sec must be > 0")
 	}
@@ -982,11 +1037,11 @@ func (d *Daemon) refreshDowntimesLocked(now time.Time, pending *[]pendingBrok) {
 		active := !cd.Cancelled && !now.Before(cd.StartTime) && now.Before(cd.EndTime)
 		if active != cd.Active {
 			cd.Active = active
-			d.contactDowntimes[id] = cd
+			d.putContactDowntimeLocked(cd)
 			*pending = append(*pending, pendingBrok{typ: domain.BrokContactDowntime, ts: now, payload: cd})
 		}
 		if !active && (cd.Cancelled || cd.EndTime.Before(pruneCutoff)) {
-			delete(d.contactDowntimes, id)
+			d.deleteContactDowntimeLocked(id)
 		}
 	}
 }

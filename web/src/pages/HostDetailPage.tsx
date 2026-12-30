@@ -16,6 +16,7 @@ import { ObjectAnnotationsSection, RuntimeControlsStrip } from '../components/Ob
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { ObjectCommandBar } from '../components/detail/ObjectCommandBar';
+import { LongOutputPanel } from '../components/detail/LongOutputPanel';
 import { PerfdataPanel, type PerfdataRange } from '../components/detail/PerfdataPanel';
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
 
@@ -116,6 +117,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     <div className="rounded-lg bg-slate-100 dark:bg-slate-950 px-3 py-2 font-mono text-xs text-slate-800 dark:text-slate-200">
                       {h.output}
                     </div>
+                    <LongOutputPanel longOutput={h.long_output} resetKey={h.name} />
                     {h.source_problems && h.source_problems.length > 0 && (
                       <div className="text-xs text-violet-500 dark:text-violet-400">
                         Caused by root problem:{' '}

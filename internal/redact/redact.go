@@ -8,12 +8,37 @@ import (
 )
 
 var (
-	// Matches long/short secret CLI flags with whitespace, '=', or attached short-flag values (-pSecret).
-	secretFlagRe     = regexp.MustCompile(`(?i)(\s|^)(--(?:password|passwd|pass|token|secret|secret-key|app-secret|consumer-key|session-token|api-token|bearer-token|credentials-file|api-key|apikey|auth-token|auth-pass|authpasswd|authpassword|priv-pass|privpasswd|privpassword|client-secret|access-token|auth|bearer|community)|-[PuAa])(\s+|=)("(?:\\.|[^"\\])*"|'[^']*'|[^\s'"]+)`)
-	secretAttachedRe = regexp.MustCompile(`(\s|^)(-p|-C|-A|-X)([^\s='"]+)`)
-	snmpSecretFlagRe = regexp.MustCompile(`(\s|^)(-[CAX])(\s+|=)("(?:\\.|[^"\\])*"|'[^']*'|[^\s'"]+)`)
+	// secretLongFlagNames is the single canonical list of long CLI secret flags
+	// shared by IsSecretFlagArg and secretFlagRe (matching both --flag and -flag).
+	// Longer prefixes are listed first so alternation always prefers the full name.
+	secretLongFlagNames = []string{
+		"authpassword", "authpasswd", "auth-pass", "auth-token",
+		"privpassword", "privpasswd", "priv-pass",
+		"password", "passphrase", "passwd", "pass",
+		"secret-key", "app-secret", "consumer-key", "session-token",
+		"api-token", "bearer-token", "access-token", "access-key",
+		"client-secret", "credentials-file", "private-key",
+		"api-key", "apikey",
+		"token", "secret", "auth", "bearer", "community",
+	}
+
+	secretLongFlagSet = func() map[string]struct{} {
+		m := make(map[string]struct{}, len(secretLongFlagNames))
+		for _, name := range secretLongFlagNames {
+			m[name] = struct{}{}
+		}
+		return m
+	}()
+
+	// Matches long secret CLI flags (both --flag and -flag, case-insensitively) and
+	// case-sensitive short secret flags (-p, -P, -u, -a, -A, -X, -C) with whitespace or '='.
+	secretFlagRe = regexp.MustCompile(`(\s|^)(--?(?i:` + strings.Join(secretLongFlagNames, "|") + `)|-[PpuaAXC])(\s+|=)("(?:\\.|[^"\\])*"|'[^']*'|[^\s'"]+)`)
+	// Matches attached short-flag values (-pSecret, -Cpublic, -Aauthpw, -Xprivpw);
+	// runs AFTER secretFlagRe and skips multi-character flag names via ReplaceAllStringFunc.
+	secretAttachedRe = regexp.MustCompile(`(\s|^)(-[pCAX])([^\s'"]+)`)
 	// Matches plain key=val, key: val, JSON {"password":"..."}, and Python dicts {'token': '...'}.
-	secretKVRe = regexp.MustCompile(`(?i)(["']?)\b(password|passwd|pwd|secret|secret[_-]?key|app[_-]?secret|consumer[_-]?key|session[_-]?token|token|api[_-]?token|bearer[_-]?token|api[_-]?key|access[_-]?key|access[_-]?token|private[_-]?key|client[_-]?secret|auth[_-]?token|auth[_-]?pass(?:wd|word)?|priv[_-]?pass(?:wd|word)?|passphrase|community|webhook(?:[_-]?url)?|x-api-key|x-auth-token)\b(["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^']*'|[^\s,'";}\]]+)`)
+	// Matches [REDACTED] as a complete token so redacting already-redacted flag values stays idempotent.
+	secretKVRe = regexp.MustCompile(`(?i)(["']?)\b(password|passwd|pwd|secret|secret[_-]?key|app[_-]?secret|consumer[_-]?key|session[_-]?token|token|api[_-]?token|bearer[_-]?token|api[_-]?key|access[_-]?key|access[_-]?token|private[_-]?key|client[_-]?secret|auth[_-]?token|auth[_-]?pass(?:wd|word)?|priv[_-]?pass(?:wd|word)?|passphrase|community|webhook(?:[_-]?url)?|x-api-key|x-auth-token)\b(["']?\s*[:=]\s*)("(?:\\.|[^"\\])*"|'[^']*'|\[REDACTED\]|[^\s,'";}\]]+)`)
 	// Supports optional empty user (://:pass@host) and greedy password containing '@' up to the final '@' before host.
 	secretURLCreds   = regexp.MustCompile(`(://[^/\s:@]*:)([^\s/]+)(@)`)
 	webhookURLRe     = regexp.MustCompile(`(?i)(https?://)(hooks\.slack\.com|(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks|[a-z0-9.-]*(?:webhook\.office\.com|logic\.azure\.com)|events\.pagerduty\.com|(?:hooks|webhooks?)\.[a-z0-9.-]+|[^/\s'"<>?#]+/webhooks?)([/?#][^\s'"<>]*)`)
@@ -30,6 +55,48 @@ var (
 	awsAccessKeyRe  = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
 	gitTokenRe      = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})\b`)
 )
+
+// IsSecretFlagArg reports whether a standalone CLI argv flag token (with either
+// "--" or "-" prefix, without an inline "=value") expects a secret as the next argument.
+func IsSecretFlagArg(flag string) bool {
+	s := strings.TrimSpace(flag)
+	if len(s) < 2 || s[0] != '-' {
+		return false
+	}
+	if strings.ContainsRune(s, '=') {
+		return false
+	}
+	if len(s) == 2 {
+		switch s {
+		case "-p", "-P", "-u", "-a", "-A", "-X", "-C":
+			return true
+		default:
+			return false
+		}
+	}
+	name := strings.TrimPrefix(s, "--")
+	if name == s {
+		name = strings.TrimPrefix(s, "-")
+	}
+	if strings.HasPrefix(name, "-") {
+		return false
+	}
+	_, ok := secretLongFlagSet[strings.ToLower(name)]
+	return ok
+}
+
+func isKnownMultiCharFlag(flag string) bool {
+	if IsSecretFlagArg(flag) {
+		return true
+	}
+	switch strings.ToLower(flag) {
+	case "-path", "-port", "-period", "-project", "-page", "-pool-id",
+		"-product", "-phase", "-proxy", "-prefix", "-profile", "-proto",
+		"-protocol", "-pid", "-plugin", "-poll", "-persist", "-persistent":
+		return true
+	}
+	return false
+}
 
 // IsSecretKey reports whether a custom variable or metadata key likely holds a secret.
 func IsSecretKey(k string) bool {
@@ -102,9 +169,27 @@ func SecretOutputString(s string) string {
 		out = webhookURLRe.ReplaceAllString(out, "${1}${2}/[REDACTED]")
 	}
 	if hasFlagDash(out) {
-		out = snmpSecretFlagRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")
 		out = secretFlagRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")
-		out = secretAttachedRe.ReplaceAllString(out, "${1}${2}[REDACTED]")
+		out = secretAttachedRe.ReplaceAllStringFunc(out, func(match string) string {
+			leading := ""
+			tok := match
+			if len(tok) > 0 && tok[0] != '-' {
+				leading = tok[:1]
+				tok = tok[1:]
+			}
+			// -p=... was already handled by secretFlagRe.
+			if len(tok) >= 3 && tok[2] == '=' {
+				return match
+			}
+			flagPart := tok
+			if eq := strings.IndexByte(tok, '='); eq >= 0 {
+				flagPart = tok[:eq]
+			}
+			if len(flagPart) > 2 && isKnownMultiCharFlag(flagPart) {
+				return match
+			}
+			return leading + tok[:2] + "[REDACTED]"
+		})
 	}
 	if strings.IndexByte(out, ':') >= 0 || strings.IndexByte(out, '=') >= 0 {
 		out = secretKVRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")

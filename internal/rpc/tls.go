@@ -268,15 +268,30 @@ func (r *ReloadableTLS) warnReloadError(isCert bool, now time.Time, err error) {
 }
 
 // ServerTLSConfig returns a hot-reloadable server *tls.Config enforcing TLS >= 1.2.
-// When CAFile is configured, mutual TLS (RequireAndVerifyClientCert) is enforced
-// and ClientCAs hot-reloads on handshake via GetConfigForClient.
+// When CAFile is configured, client certificates are verified if presented
+// (VerifyClientCertIfGiven) so unauthenticated HTTPS liveness/readiness probes
+// (/healthz, /readyz) succeed while AuthMiddleware (RequireMTLS: true) fails
+// closed on all RPC routes and /metrics. ClientCAs hot-reloads on handshake via
+// GetConfigForClient.
 func (r *ReloadableTLS) ServerTLSConfig() (*tls.Config, error) {
+	return r.serverTLSConfig(tls.VerifyClientCertIfGiven)
+}
+
+// StrictServerTLSConfig returns a hot-reloadable server *tls.Config that enforces
+// tls.RequireAndVerifyClientCert at the TLS handshake layer when CAFile is set.
+// Use this for non-HTTP TCP listeners (such as Livestatus or NSCA) that do not
+// enforce RequireMTLS via HTTP middleware.
+func (r *ReloadableTLS) StrictServerTLSConfig() (*tls.Config, error) {
+	return r.serverTLSConfig(tls.RequireAndVerifyClientCert)
+}
+
+func (r *ReloadableTLS) serverTLSConfig(mtlsAuth tls.ClientAuthType) (*tls.Config, error) {
 	if r.cfg.CertFile == "" || r.cfg.KeyFile == "" {
 		return nil, fmt.Errorf("rpc tls: cert_file and key_file are required for server TLS")
 	}
 	clientAuth := tls.NoClientCert
 	if r.cfg.CAFile != "" {
-		clientAuth = tls.RequireAndVerifyClientCert
+		clientAuth = mtlsAuth
 	}
 	nextProtos := []string{"h2", "http/1.1"}
 	base := &tls.Config{
@@ -359,7 +374,9 @@ func verifyServerCertificateForHost(cs tls.ConnectionState, host string, roots *
 }
 
 // ServerTLSConfig builds a hot-reloadable server *tls.Config requiring TLS >= 1.2.
-// When CAFile is non-empty, mutual TLS (mTLS) is enforced via RequireAndVerifyClientCert.
+// When CAFile is non-empty, VerifyClientCertIfGiven is used so kubelet HTTPS
+// health probes (/healthz, /readyz) succeed while AuthMiddleware (RequireMTLS)
+// enforces mTLS fail-closed on all RPC routes and /metrics.
 func (c TLSConfig) ServerTLSConfig() (*tls.Config, error) {
 	if c.CertFile == "" || c.KeyFile == "" {
 		return nil, fmt.Errorf("rpc tls: cert_file and key_file are required for server TLS")
@@ -369,6 +386,19 @@ func (c TLSConfig) ServerTLSConfig() (*tls.Config, error) {
 		return nil, err
 	}
 	return rel.ServerTLSConfig()
+}
+
+// StrictServerTLSConfig builds a hot-reloadable server *tls.Config enforcing
+// RequireAndVerifyClientCert at the TLS handshake layer when CAFile is set.
+func (c TLSConfig) StrictServerTLSConfig() (*tls.Config, error) {
+	if c.CertFile == "" || c.KeyFile == "" {
+		return nil, fmt.Errorf("rpc tls: cert_file and key_file are required for server TLS")
+	}
+	rel, err := NewReloadableTLSConfig(c)
+	if err != nil {
+		return nil, err
+	}
+	return rel.StrictServerTLSConfig()
 }
 
 // ClientTLSConfig builds a hot-reloadable client *tls.Config requiring TLS >= 1.2.

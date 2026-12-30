@@ -381,9 +381,10 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 		t.Fatalf("expected 400 on replayed state, got %d", replayRec.Code)
 	}
 
-	// 4. Subsequent login with updated groups (operator) & Accept: application/json updates user role cleanly.
+	// 4. Sole-admin protection: while alice.sre is the ONLY admin, OIDC group downgrade
+	// must NOT 500 or lock out the last admin — it preserves admin role while syncing display_name.
 	state2, challenge2, nonce2, stateCookie2 := startLoginAndExtractAuthParams(t, provider)
-	idp.registerCode("auth-code-op", challenge2)
+	idp.registerCode("auth-code-sole-admin", challenge2)
 	idp.mu.Lock()
 	idp.nextClaims = map[string]any{
 		"iss":                idp.server.URL,
@@ -398,10 +399,58 @@ func TestOIDC_FullFlowRS256AutoProvisionAndRoleSync(t *testing.T) {
 	}
 	idp.mu.Unlock()
 
+	soleRec := httptest.NewRecorder()
+	soleReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=auth-code-sole-admin&state="+url.QueryEscape(state2), nil)
+	soleReq.Header.Set("Accept", "application/json")
+	soleReq.AddCookie(stateCookie2)
+	provider.HandleCallback(soleRec, soleReq)
+	if soleRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 preserving sole admin on OIDC downgrade attempt, got %d: %s", soleRec.Code, soleRec.Body.String())
+	}
+	var soleResp struct {
+		Token string `json:"token"`
+		User  struct {
+			Username    string `json:"username"`
+			Role        string `json:"role"`
+			DisplayName string `json:"display_name"`
+		} `json:"user"`
+	}
+	if err := json.Unmarshal(soleRec.Body.Bytes(), &soleResp); err != nil {
+		t.Fatalf("decode sole-admin JSON callback response: %v", err)
+	}
+	if soleResp.Token == "" || soleResp.User.Username != "alice.sre" || soleResp.User.Role != "admin" || soleResp.User.DisplayName != "Alice Operations" {
+		t.Fatalf("expected sole admin role preserved with updated display_name, got: %+v", soleResp)
+	}
+
+	// 5. Once a second admin exists, subsequent login with updated groups (operator) cleanly downgrades role.
+	if _, err := st.CreateUser(ctx, store.User{
+		Username:     "backup.admin",
+		PasswordHash: oidcPasswordPlaceholder,
+		Role:         "admin",
+		DisplayName:  "Backup Admin",
+	}); err != nil {
+		t.Fatalf("seed second admin: %v", err)
+	}
+	state3, challenge3, nonce3, stateCookie3 := startLoginAndExtractAuthParams(t, provider)
+	idp.registerCode("auth-code-op", challenge3)
+	idp.mu.Lock()
+	idp.nextClaims = map[string]any{
+		"iss":                idp.server.URL,
+		"sub":                "user-sub-001",
+		"aud":                []string{"shinken-web", "extra-aud"},
+		"azp":                "shinken-web",
+		"exp":                time.Now().UTC().Add(10 * time.Minute).Unix(),
+		"nonce":              nonce3,
+		"preferred_username": "alice.sre",
+		"name":               "Alice Operations",
+		"groups":             []string{"sre-operators"},
+	}
+	idp.mu.Unlock()
+
 	jsonRec := httptest.NewRecorder()
-	jsonReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=auth-code-op&state="+url.QueryEscape(state2), nil)
+	jsonReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/oidc/callback?code=auth-code-op&state="+url.QueryEscape(state3), nil)
 	jsonReq.Header.Set("Accept", "application/json")
-	jsonReq.AddCookie(stateCookie2)
+	jsonReq.AddCookie(stateCookie3)
 	provider.HandleCallback(jsonRec, jsonReq)
 	if jsonRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 JSON callback response, got %d: %s", jsonRec.Code, jsonRec.Body.String())

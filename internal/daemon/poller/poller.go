@@ -41,6 +41,7 @@ type Options struct {
 	AuthOptions  rpc.AuthOptions
 	Version      string
 	Workers      int
+	PollInterval time.Duration
 	DrainTimeout time.Duration
 	Runner       plugins.Runner
 	Clock        clock.Clock
@@ -94,6 +95,9 @@ func New(opts Options) (*Daemon, error) {
 	if opts.Workers <= 0 {
 		opts.Workers = 32
 	}
+	if opts.PollInterval <= 0 {
+		opts.PollInterval = pollTickPeriod
+	}
 	if opts.DrainTimeout <= 0 {
 		opts.DrainTimeout = defaultDrainTimeout
 	}
@@ -103,8 +107,9 @@ func New(opts Options) (*Daemon, error) {
 	logger := opts.Logger.With("daemon", opts.Name, "role", "poller")
 
 	// Fail closed when TLS is configured but cannot be initialized.
+	clientToken := rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RolePoller), opts.Token)
 	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
-		Token:        opts.Token,
+		Token:        clientToken,
 		Timeout:      10 * time.Second,
 		TLS:          opts.TLS,
 		Role:         string(domain.RolePoller),
@@ -128,6 +133,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 
+	rpc.RegisterHealthEndpoints(mux, nil)
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
 	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
@@ -208,9 +214,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Decouple in-flight check execution and result flushing from Run's ctx so
 	// SIGTERM lets already-running checks finish cleanly within DrainTimeout
 	// without generating synthetic CRITICAL/UNKNOWN storms.
-	execCtx, execCancel := context.WithCancel(context.Background())
+	execCtx, execCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer execCancel()
-	flushCtx, flushCancel := context.WithCancel(context.Background())
+	flushCtx, flushCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer flushCancel()
 
 	jobs := make(chan job, d.opts.Workers*2)
@@ -222,7 +228,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		ctx,
 		jobs,
 		d.opts.Workers,
-		pollTickPeriod,
+		d.opts.PollInterval,
 		d.opts.DrainTimeout,
 		d.dispatchPollTick,
 		func(_ context.Context, j job) {
@@ -300,12 +306,14 @@ func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan job, ps *satell
 
 func (d *Daemon) pollScheduler(ctx context.Context, jobs chan job, schedURL string, maxLease int) {
 	le, se := d.epochsForSchedulerURL(schedURL)
-	leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	waitDur := satellite.LongPollWait(d.opts.PollInterval)
+	leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second+waitDur)
 	defer cancel()
 	resp, err := d.client.LeaseChecks(leaseCtx, schedURL, rpc.LeaseChecksRequest{
 		PollerName:     d.opts.Name,
 		Realm:          d.opts.Realm,
 		Max:            maxLease,
+		WaitMs:         int(waitDur.Milliseconds()),
 		LeaderEpoch:    le,
 		SchedulerEpoch: se,
 	})

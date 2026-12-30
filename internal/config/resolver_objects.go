@@ -850,6 +850,7 @@ func parseEmptyRangeDateException(key string) (domain.DateException, bool) {
 				maxDay = 29
 			case time.April, time.June, time.September, time.November:
 				maxDay = 30
+			default:
 			}
 			if day, err := strconv.Atoi(fields[1]); err == nil && day >= 1 && day <= maxDay {
 				return domain.DateException{
@@ -940,6 +941,7 @@ func parseSatelliteBlock(b *RawBlock, onErr func(msg string)) (domain.SatelliteC
 		defaultPort = 7772
 	case domain.RoleReceiver:
 		defaultPort = 7773
+	default:
 	}
 	port := defaultPort
 	if rawPort := getStr(b, "port"); rawPort != "" {

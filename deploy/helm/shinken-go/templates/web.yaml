@@ -1,5 +1,6 @@
 {{- $fullname := include "shinken-go.fullname" . -}}
 {{- $labels := include "shinken-go.labels" . -}}
+{{- $nginxUpstreamChecksum := printf "%s:%v:%v" $fullname .Values.broker.replicas .Values.broker.apiPort | sha256sum -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -31,6 +32,8 @@ spec:
       {{- include "shinken-go.selectorLabels" (dict "root" . "component" "web") | nindent 6 }}
   template:
     metadata:
+      annotations:
+        checksum/nginx-upstream: {{ $nginxUpstreamChecksum }}
       labels:
         {{- $labels | nindent 8 }}
         {{- include "shinken-go.selectorLabels" (dict "root" . "component" "web") | nindent 8 }}
@@ -56,11 +59,15 @@ spec:
               protocol: TCP
           env:
             - name: API_UPSTREAM
-              value: {{ printf "%s-broker:%v" $fullname .Values.broker.apiPort | quote }}
+              value: "shinken_brokers"
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
             - name: nginx-confd
               mountPath: /etc/nginx/conf.d
+            - name: web-nginx-upstream
+              mountPath: /etc/nginx/conf.d/00-brokers-upstream.conf
+              subPath: 00-brokers-upstream.conf
+              readOnly: true
             - name: nginx-cache
               mountPath: /var/cache/nginx
             - name: nginx-run
@@ -84,6 +91,9 @@ spec:
       volumes:
         - name: nginx-confd
           emptyDir: {}
+        - name: web-nginx-upstream
+          configMap:
+            name: {{ $fullname }}-web-nginx
         - name: nginx-cache
           emptyDir: {}
         - name: nginx-run

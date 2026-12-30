@@ -67,11 +67,23 @@ type eventSub struct {
 	resync atomic.Bool
 }
 
+type alertLatestRecord struct {
+	entry     store.OutboxEntry
+	updatedAt time.Time
+}
+
 // Store is a thread-safe in-memory implementation of store.Store and all
 // coordination, fencing, keyset pagination, canonical config, auth security,
 // and outbox interfaces with full behavioral parity against postgres.Store.
+//
+// Locks are sharded by domain so RunRetentionMaintenance does not stall live
+// state reads/writes. Whenever multiple locks are acquired together, they MUST
+// follow the strict canonical order:
+//
+//	stateMu -> dictMu -> perfMu -> histMu -> outboxMu -> opsMu -> eventMu
 type Store struct {
-	mu               sync.RWMutex
+	// stateMu protects live host/service status, daemons, leases, cursors, and canonical config.
+	stateMu          sync.RWMutex
 	hosts            map[string]domain.HostStatus
 	hostFences       map[string]fenceMark
 	hostLongOutputs  map[string]storedLongOutput
@@ -82,49 +94,64 @@ type Store struct {
 	svcLongOutputs   map[domain.ServiceKey]storedLongOutput
 	svcLongHashes    map[domain.ServiceKey]string
 	svcOutputs       map[domain.ServiceKey]outputcodec.CompactText
-	dictMu           sync.RWMutex
-	outputDicts      map[int32]outputcodec.Dictionary
-	outputCodec      *outputcodec.Codec
-	trainCh          chan outputTrainJob
-	trainCancel      context.CancelFunc
-	trainWG          sync.WaitGroup
-	history          []domain.StateHistoryEntry
-	historyIdemp     map[brokIdempKey]time.Time
-	perfSeries       map[domain.ServiceKey]map[string][]domain.PerfdataPoint
-	perfdataCount    int64
-	perfIdemp        map[perfIdempKey]struct{}
-	metricCatalog    map[metricCatalogKey]time.Time
-	perfdataHourly   map[hourlyKey]hourlyBucket
-	downtimes        map[string]domain.Downtime
-	contactDowntimes map[string]domain.ContactDowntime
-	acks             map[string]domain.Acknowledgement
-	comments         map[string]domain.Comment
-	notifications    []store.NotificationLogEntry
-	notifIdemp       map[brokIdempKey]time.Time
-	audit            []domain.AuditEntry
 	daemons          map[string]domain.DaemonInfo
-	snapshots        []domain.ConfigSnapshot
-	configRevisions  []domain.ConfigRevision
-	users            map[string]store.User
-	discoveryRuns    []domain.DiscoveryRun
 	leases           map[string]store.Lease
 	brokCursors      map[string]store.BrokCursor
 	canonicalConfigs map[string]store.CanonicalConfigFile
 	canonicalEpochs  map[string]int64
-	oidcStates       map[string]store.OIDCState
-	sseTickets       map[string]store.SSETicket
+
+	// dictMu protects outputDicts (always acquired after stateMu when both are needed).
+	dictMu      sync.RWMutex
+	outputDicts map[int32]outputcodec.Dictionary
+	outputCodec *outputcodec.Codec
+	trainCh     chan outputTrainJob
+	trainCancel context.CancelFunc
+	trainWG     sync.WaitGroup
+
+	// perfMu protects perfdata time series, hourly rollups, metric catalog, and retention run metadata.
+	perfMu          sync.RWMutex
+	perfSeries      map[domain.ServiceKey]map[string][]domain.PerfdataPoint
+	perfdataCount   int64
+	perfIdemp       map[perfIdempKey]struct{}
+	metricCatalog   map[metricCatalogKey]time.Time
+	perfdataHourly  map[hourlyKey]hourlyBucket
+	lastRunAt       *time.Time
+	lastRollupHour  *time.Time
+	prunedLastRun   int64
+	rolledUpLastRun int64
+
+	// histMu protects append-only state_history, notifications, and audit_log.
+	histMu        sync.RWMutex
+	history       []domain.StateHistoryEntry
+	historyIdemp  map[brokIdempKey]time.Time
+	notifications []store.NotificationLogEntry
+	notifIdemp    map[brokIdempKey]time.Time
+	audit         []domain.AuditEntry
+
+	// outboxMu protects notification_outbox, alert_owners, and alert_latest_object_state.
+	outboxMu         sync.RWMutex
 	outbox           map[string]store.OutboxEntry
 	outboxByIdemp    map[string]string
 	outboxOrder      []string
 	outboxDispatch   map[string]outboxDispatch
 	alertOwners      map[string]domain.AlertOwner
 	alertTerms       map[string]int64
-	nextID           int64
+	alertLatestState map[domain.ServiceKey]alertLatestRecord
 
-	lastRunAt       *time.Time
-	lastRollupHour  *time.Time
-	prunedLastRun   int64
-	rolledUpLastRun int64
+	// opsMu protects operational tables (downtimes, acks, comments, discovery, revisions, snapshots) and auth/OIDC/SSE tickets.
+	opsMu            sync.RWMutex
+	downtimes        map[string]domain.Downtime
+	contactDowntimes map[string]domain.ContactDowntime
+	acks             map[string]domain.Acknowledgement
+	comments         map[string]domain.Comment
+	snapshots        []domain.ConfigSnapshot
+	configRevisions  []domain.ConfigRevision
+	users            map[string]store.User
+	discoveryRuns    []domain.DiscoveryRun
+	oidcStates       map[string]store.OIDCState
+	sseTickets       map[string]store.SSETicket
+
+	nextID atomic.Int64
 
 	eventMu         sync.RWMutex
 	eventSubs       map[uint64]*eventSub
@@ -134,21 +161,33 @@ type Store struct {
 }
 
 var (
-	_ store.Store                   = (*Store)(nil)
-	_ store.BrokBatchStore          = (*Store)(nil)
-	_ store.LeaseStore              = (*Store)(nil)
-	_ store.BrokCursorStore         = (*Store)(nil)
-	_ store.FencedStateStore        = (*Store)(nil)
-	_ store.PaginatedStateStore     = (*Store)(nil)
-	_ store.KeysetStateStore        = (*Store)(nil)
-	_ store.CanonicalConfigStore    = (*Store)(nil)
-	_ store.AuthSecurityStore       = (*Store)(nil)
-	_ store.NotificationOutboxStore = (*Store)(nil)
-	_ store.FencingEpochStore       = (*Store)(nil)
-	_ store.OutputDictionaryStore   = (*Store)(nil)
-	_ store.OutputCodecProvider     = (*Store)(nil)
-	_ store.CompactRetentionStore   = (*Store)(nil)
+	_ store.Store                     = (*Store)(nil)
+	_ store.ArbiterStore              = (*Store)(nil)
+	_ store.SchedulerStore            = (*Store)(nil)
+	_ store.BrokerStore               = (*Store)(nil)
+	_ store.APIStore                  = (*Store)(nil)
+	_ store.BrokBatchStore            = (*Store)(nil)
+	_ store.LeaseStore                = (*Store)(nil)
+	_ store.BrokCursorStore           = (*Store)(nil)
+	_ store.FencedStateStore          = (*Store)(nil)
+	_ store.PaginatedStateStore       = (*Store)(nil)
+	_ store.KeysetStateStore          = (*Store)(nil)
+	_ store.CanonicalConfigStore      = (*Store)(nil)
+	_ store.AuthSecurityStore         = (*Store)(nil)
+	_ store.NotificationOutboxStore   = (*Store)(nil)
+	_ store.FencingEpochStore         = (*Store)(nil)
+	_ store.OutputDictionaryStore     = (*Store)(nil)
+	_ store.OutputDictionaryMetaStore = (*Store)(nil)
+	_ store.OutputCodecProvider       = (*Store)(nil)
+	_ store.CompactRetentionStore     = (*Store)(nil)
 )
+
+func checkCtx(ctx context.Context) error {
+	if ctx != nil {
+		return ctx.Err()
+	}
+	return nil
+}
 
 // Options configures an in-memory Store.
 type Options struct {
@@ -211,6 +250,7 @@ func NewWithOptions(opts Options) *Store {
 		outboxDispatch:   make(map[string]outboxDispatch),
 		alertOwners:      make(map[string]domain.AlertOwner),
 		alertTerms:       make(map[string]int64),
+		alertLatestState: make(map[domain.ServiceKey]alertLatestRecord),
 		eventSubs:        make(map[uint64]*eventSub),
 	}
 	if s.outputCodec != nil {
@@ -221,7 +261,7 @@ func NewWithOptions(opts Options) *Store {
 	return s
 }
 
-func (s *Store) Ping(context.Context) error { return nil }
+func (s *Store) Ping(ctx context.Context) error { return checkCtx(ctx) }
 func (s *Store) Close() {
 	if s.trainCancel != nil {
 		s.trainCancel()

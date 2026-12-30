@@ -3,13 +3,14 @@
 package api
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/packs"
-	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
 func (s *Server) handleListPacks(w http.ResponseWriter, r *http.Request) {
@@ -43,6 +44,15 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "config file editor is not supported by broker")
 		return
 	}
+	var optBody struct {
+		ExpectedSHA256 string `json:"expected_sha256"`
+	}
+	if r.Body != nil {
+		if decErr := decodeJSONWithWriter(w, r, &optBody); decErr != nil && !errors.Is(decErr, io.EOF) {
+			writeDecodeError(w, r, decErr)
+			return
+		}
+	}
 	name := strings.ToLower(strings.TrimSpace(r.PathValue("name")))
 	var (
 		filename string
@@ -62,39 +72,33 @@ func (s *Server) handleInstallPack(w http.ResponseWriter, r *http.Request) {
 	relPath := "packs/" + filename
 	actor := currentActor(r)
 	msg := "Install monitoring pack " + name
-	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
-		Path:    relPath,
-		Content: content,
-		Author:  actor,
-		Message: msg,
+	resp, savedPath, saved := s.commitConfigFileWrite(w, r, cf, configWriteInput{
+		Path:               relPath,
+		Content:            content,
+		Author:             actor,
+		Message:            msg,
+		BodyExpectedSHA256: optBody.ExpectedSHA256,
+		ActionVerb:         "installing pack",
+		RevisionLabel:      "pack install",
 	})
-	if err != nil || !resp.OK {
-		s.writeConfigRPCError(w, r, relPath, err, resp.Message, false)
+	if !saved {
 		return
 	}
-
-	savedPath := resp.Path
-	if savedPath == "" {
-		savedPath = relPath
-	}
-	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
-		Path:            savedPath,
-		Content:         content,
-		PreviousContent: resp.PreviousContent,
-		Author:          actor,
-		Message:         msg,
-		SHA256:          resp.SHA256,
-	}, "pack install")
 	s.audit(r.Context(), actor, "INSTALL_PACK", name, mustJSON(map[string]any{
 		"pack":        name,
 		"path":        savedPath,
+		"sha256":      resp.SHA256,
 		"config_hash": resp.ConfigHash,
 	}))
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"ok":          true,
 		"pack":        name,
 		"path":        savedPath,
 		"config_hash": resp.ConfigHash,
 		"message":     resp.Message,
-	})
+	}
+	if resp.SHA256 != "" {
+		out["sha256"] = resp.SHA256
+	}
+	writeJSON(w, http.StatusOK, out)
 }

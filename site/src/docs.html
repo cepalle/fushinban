@@ -348,7 +348,7 @@ shinken discover --targets 10.0.0.0/24 --ports 22,80,443,5432 --config-dir ./con
                 </thead>
                 <tbody>
                   <tr><td>AWS</td><td><code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code>, <code>AWS_REGION</code>, and <code>AWS_SESSION_TOKEN</code> for a temporary key</td><td><code>ec2:DescribeInstanceStatus</code>, <code>rds:DescribeDBInstances</code>, <code>cloudwatch:GetMetricStatistics</code>, <code>s3:ListBucket</code> (<code>s3:GetObject</code> for one object). Nothing for <code>sts</code>.</td></tr>
-                  <tr><td>Google Cloud</td><td><code>GOOGLE_APPLICATION_CREDENTIALS</code> (path of the JSON key of a service account), <code>GOOGLE_CLOUD_PROJECT</code>. Or <code>GOOGLE_OAUTH_ACCESS_TOKEN</code>.</td><td>Roles Compute Viewer, Cloud SQL Viewer, Monitoring Viewer, and Storage Legacy Bucket Reader on the bucket. Enable the Cloud SQL Admin API to watch databases.</td></tr>
+                  <tr><td>Google Cloud</td><td><code>GOOGLE_APPLICATION_CREDENTIALS</code> (path of the JSON key of a service account, confined under <code>SHINKEN_CREDENTIALS_DIR</code> / <code>--credentials-dir</code>), <code>GOOGLE_CLOUD_PROJECT</code>. Or <code>GOOGLE_OAUTH_ACCESS_TOKEN</code>.</td><td>Roles Compute Viewer, Cloud SQL Viewer, Monitoring Viewer, and Storage Legacy Bucket Reader on the bucket. Enable the Cloud SQL Admin API to watch databases.</td></tr>
                   <tr><td>OVHcloud</td><td><code>OVH_APPLICATION_KEY</code>, <code>OVH_APPLICATION_SECRET</code>, <code>OVH_CONSUMER_KEY</code>. Or <code>OVH_BEARER_TOKEN</code>.</td><td><code>GET</code> on <code>/me</code>, <code>/cloud/project/*</code>, <code>/dedicated/server/*</code>, <code>/vps/*</code> and <code>/domain/*</code>, chosen when you create the key.</td></tr>
                   <tr><td>Azure</td><td><code>AZURE_TENANT_ID</code>, <code>AZURE_CLIENT_ID</code>, <code>AZURE_CLIENT_SECRET</code>, <code>AZURE_SUBSCRIPTION_ID</code>. Or <code>AZURE_ACCESS_TOKEN</code>.</td><td>Role Reader on the subscription or the resource group.</td></tr>
                   <tr><td>Scaleway</td><td><code>SCW_SECRET_KEY</code></td><td><code>InstancesReadOnly</code>, <code>RelationalDatabasesReadOnly</code>, <code>KubernetesReadOnly</code></td></tr>
@@ -363,7 +363,7 @@ shinken discover --targets 10.0.0.0/24 --ports 22,80,443,5432 --config-dir ./con
               </div>
               <div>
                 <dt>Kubernetes</dt>
-                <dd>Put them in a Secret and name it in <code>poller.extraEnvFrom</code>. Mount the Google Cloud key with <code>poller.extraVolumes</code> and <code>poller.extraVolumeMounts</code>.</dd>
+                <dd>Put them in a Secret and name it in <code>poller.extraEnvFrom</code>. Mount the Google Cloud key with <code>poller.extraVolumes</code> and <code>poller.extraVolumeMounts</code> and set <code>SHINKEN_CREDENTIALS_DIR</code> (<code>--credentials-dir</code>) to the mount directory.</dd>
               </div>
               <div>
                 <dt>Several accounts</dt>
@@ -441,7 +441,7 @@ GRANT pg_monitor TO shinken;</code></pre>
               </div>
               <div>
                 <dt>Livestatus and NSCA</dt>
-                <dd>TCP Livestatus (<code>:6557</code>, fail-closed on non-loopback without CIDRs/mTLS) and binary NSCA v3 (<code>:5667</code>, optional TLS, CRC32 + O(1) replay window).</dd>
+                <dd>TCP Livestatus (<code>127.0.0.1:6557</code>, fail-closed on non-loopback without CIDRs/mTLS) and binary NSCA v3 (<code>127.0.0.1:5667</code>, TLS required on non-loopback unless <code>SHINKEN_ALLOW_INSECURE_NSCA=true</code>, CRC32 + O(1) replay window).</dd>
               </div>
             </dl>
           </section>
@@ -479,6 +479,9 @@ shinken migrate | version</code></pre>
               <li><code>SHINKEN_ADMIN_USER</code></li>
               <li><code>SHINKEN_ADMIN_PASSWORD</code></li>
               <li><code>SHINKEN_AUTO_MIGRATE</code></li>
+              <li><code>SHINKEN_DB_MAX_CONNS</code></li>
+              <li><code>SHINKEN_DB_MIN_CONNS</code></li>
+              <li><code>SHINKEN_DB_PGBOUNCER_TX_POOL</code></li>
               <li><code>SHINKEN_API_ADDR</code></li>
               <li><code>SHINKEN_DEV_MODE</code></li>
               <li><code>SHINKEN_LOG_LEVEL</code></li>
@@ -487,7 +490,6 @@ shinken migrate | version</code></pre>
             <h4>Roles and high availability</h4>
             <ul class="vars">
               <li><code>SHINKEN_SPARE</code></li>
-              <li><code>SHINKEN_PEER_ARBITER</code></li>
               <li><code>SHINKEN_ARBITER_URLS</code></li>
               <li><code>SHINKEN_BROKER_MODULES</code></li>
               <li><code>SHINKEN_BROKER_MODULE_CONFIGS</code></li>
@@ -569,6 +571,7 @@ shinken migrate | version</code></pre>
               <li><code>SHINKEN_COMMAND_FILE</code></li>
               <li><code>SHINKEN_ALLOW_EXTERNAL_PLUGINS</code></li>
               <li><code>SHINKEN_PLUGIN_DIR</code></li>
+              <li><code>SHINKEN_CREDENTIALS_DIR</code></li>
             </ul>
             <h4>Notifications and retention</h4>
             <ul class="vars">
@@ -584,6 +587,7 @@ shinken migrate | version</code></pre>
               <li><code>SHINKEN_RETENTION_HISTORY_DAYS</code></li>
               <li><code>SHINKEN_RETENTION_AUDIT_DAYS</code></li>
               <li><code>SHINKEN_RETENTION_NOTIFICATION_DAYS</code></li>
+              <li><code>SHINKEN_RETENTION_COMMENTS_DAYS</code></li>
               <li><code>SHINKEN_RETENTION_INTERVAL</code></li>
             </ul>
           </section>

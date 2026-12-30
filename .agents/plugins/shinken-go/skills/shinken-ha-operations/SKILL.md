@@ -24,9 +24,9 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 
   ```
 - **Arbiter Primary ↔ Spare HA**:
-  - Primary runs normally (`--name arbiter-1`); spare runs with `--spare --peer-arbiter http://arbiter:7770` (env: `SHINKEN_SPARE=true`, `SHINKEN_PEER_ARBITER=http://...`).
+  - Primary runs normally (`--name arbiter-1`); spare runs with `--spare` (env: `SHINKEN_SPARE=true`). Both Arbiters coordinate leadership via PostgreSQL `LeaseStore` (`SHINKEN_DATABASE_URL`) and replicate live config edits via canonical DB config sync, with separate local config volumes (`shinken_arbiter_config` / `shinken_arbiter_spare_config` in Compose; separate per-pod PVCs in Helm).
   - Brokers configure `--arbiter-urls http://arbiter:7770,http://arbiter-spare:7770` so topology, reload, and config CRUD automatically fail over when primary Arbiter stops and stand back down on recovery.
-  - In Kubernetes, `arbiter` and `scheduler` Deployments run `strategy: Recreate` with `replicas <= 1` (`arbiter.spare.enabled=true` / `scheduler.spare.enabled=true` for HA failover). `satellites.cfg` is mounted read-only from the ConfigMap so PVC upgrades immediately reflect scaled StatefulSet satellites. `arbiter.readOnlyConfig=true` enforces GitOps read-only config (`SHINKEN_READ_ONLY_CONFIG=true`); for live WebUI/API editing across failover, set `arbiter.readOnlyConfig=false` with a shared RWX PVC (`arbiter.persistence.enabled=true`) or DB-backed config (`SHINKEN_DATABASE_URL`).
+  - In Kubernetes, `arbiter` and `scheduler` Deployments use `RollingUpdate` (`maxUnavailable: 0, maxSurge: 1`) with `replicas <= 1` (`arbiter.spare.enabled=true` / `scheduler.spare.enabled=true` for HA failover) and peer-component pod anti-affinity so upgrades and secret rotations never simultaneously take down active and spare. `satellites.cfg` is mounted read-only from the ConfigMap so PVC upgrades immediately reflect scaled StatefulSet satellites. `arbiter.readOnlyConfig=true` enforces GitOps read-only config (`SHINKEN_READ_ONLY_CONFIG=true`); for live WebUI/API editing across failover, keep `arbiter.database.enabled=true` with optional separate per-pod PVCs (`arbiter.persistence.enabled=true`).
   - Schedulers **require** `SHINKEN_DATABASE_URL` (Helm and `docker-compose.yml --profile cluster` set it): it is where they agree on who sends each alert, so that none is sent twice.
 - **Configuration files** may be changed on disk while Shinken-Go is stopped: they are merged with the database at startup. If a file changed on both sides, the Web Console version wins and the other one is kept in `<config-dir>/.shinken/backup` (the last 20).
 - **During an outage** checks go on. Never "fix" missing alerts by running a second Scheduler or `all-in-one` on another database: that is how alerts get duplicated.
@@ -71,7 +71,7 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 
 ## 4. Health Verification Checklist
 
-- `GET /healthz` and `GET /readyz` return `200 OK` on every Broker; `GET /nginx-health` returns `200 OK` on Web pods.
+- `GET /healthz` and `GET /readyz` return `200 OK` on every daemon RPC listener and Broker API; `GET /nginx-health` returns `200 OK` on Web pods.
 - `shinken_ingest_lag_seconds` stays near 0: `/readyz` does not check it, since a late console is better than none.
 - Every daemon serves `GET /metrics` on its RPC port, even without the database, to the bearer of `SHINKEN_METRICS_TOKEN` (Helm: `serviceMonitor.daemons.enabled=true`).
 - `GET /metrics` (scraped internally on Broker `:8090`, e.g. via Prometheus `ServiceMonitor`) exposes Prometheus gauges (`shinken_hosts_by_state`, `shinken_services_by_state`, `shinken_root_problems`, `shinken_daemons_healthy`).

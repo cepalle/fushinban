@@ -6,6 +6,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,10 +44,21 @@ func (s *countingCanonicalStore) SeedCanonicalConfigFiles(context.Context, []sto
 	return false, nil
 }
 
-func TestArbiter_UpdatePeerArbiterStateDoesNotFanOutAcrossPrimaries(t *testing.T) {
+func TestArbiter_SpareRequiresLeaseStoreAndArbiterOutcomeIsIsolated(t *testing.T) {
+	// C4: Spare Arbiter without LeaseStore must fail fast with a clear configuration error.
+	dir := writeMinimalCfgDir(t)
+	if _, err := New(Options{
+		Name:      "arb-spare-nodb",
+		ConfigDir: dir,
+		Spare:     true,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}); err == nil || !strings.Contains(err.Error(), "database-url") || !strings.Contains(err.Error(), "LeaseStore") {
+		t.Fatalf("expected clear error requiring --database-url / LeaseStore, got %v", err)
+	}
+
 	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
 	d := &Daemon{
-		opts:   Options{Name: "arb-spare", Spare: true},
+		opts:   Options{Name: "arb-leader", MaxMissed: 2},
 		clk:    clock.NewFake(now),
 		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		arbiters: map[string]*satState{
@@ -60,20 +72,24 @@ func TestArbiter_UpdatePeerArbiterStateDoesNotFanOutAcrossPrimaries(t *testing.T
 	}
 
 	d.mu.Lock()
-	d.updatePeerArbiterStateLocked("http://10.0.0.1:7770", &rpc.PingResponse{
-		Info:        domain.DaemonInfo{Active: true, Healthy: true},
-		ConfigHash:  "hash-p1",
-		LeaderEpoch: 9,
-	}, true, now)
+	d.applyArbiterOutcomeLocked(pingOutcome{
+		name:      "arb-p1",
+		isArbiter: true,
+		resp: rpc.PingResponse{
+			Info:        domain.DaemonInfo{Active: true, Healthy: true},
+			ConfigHash:  "hash-p1",
+			LeaderEpoch: 9,
+		},
+	}, now)
 	p1 := d.arbiters["arb-p1"]
 	p2 := d.arbiters["arb-p2"]
 	d.mu.Unlock()
 
 	if !p1.healthy || !p1.active || p1.configHash != "hash-p1" || p1.leaderEpoch != 9 {
-		t.Fatalf("expected matching primary arb-p1 updated, got %+v", p1)
+		t.Fatalf("expected matching peer arbiter arb-p1 updated, got %+v", p1)
 	}
 	if p2.healthy || p2.active || p2.configHash != "" || p2.leaderEpoch != 0 {
-		t.Fatalf("expected non-matching primary arb-p2 untouched, got %+v", p2)
+		t.Fatalf("expected non-matching peer arbiter arb-p2 untouched, got %+v", p2)
 	}
 }
 

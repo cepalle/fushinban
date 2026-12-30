@@ -294,12 +294,12 @@ func TestAPI_UsersCRUDAndAdminProtection(t *testing.T) {
 		t.Fatalf("expected 404 deleting already-deleted user, got %d", rec.Code)
 	}
 
-	// Now only 1 admin remains: demotion must be blocked with 400.
-	if rec := doAPIReq(handler, http.MethodPut, fmt.Sprintf("/api/v1/users/%d", adminUser.ID), adminTok, map[string]string{"role": "operator"}); rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 blocking last-admin demotion, got %d %s", rec.Code, rec.Body.String())
+	// Now only 1 admin remains: demotion must be blocked with 409 Conflict (transactional ErrLastAdmin).
+	if rec := doAPIReq(handler, http.MethodPut, fmt.Sprintf("/api/v1/users/%d", adminUser.ID), adminTok, map[string]string{"role": "operator"}); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"last_admin_protected"`) {
+		t.Fatalf("expected 409 last_admin_protected blocking last-admin demotion, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Even a different admin token (Sub != adminUser.ID) must be blocked from deleting the last remaining admin.
+	// Even a different admin token (Sub != adminUser.ID) must be blocked from deleting the last remaining admin with 409 Conflict.
 	ghostUser, err := st.CreateUser(ctx, store.User{
 		Username: "ghost-viewer", PasswordHash: "x", Role: "viewer", DisplayName: "Ghost Viewer",
 	})
@@ -312,8 +312,8 @@ func TestAPI_UsersCRUDAndAdminProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec := doAPIReq(handler, http.MethodDelete, fmt.Sprintf("/api/v1/users/%d", adminUser.ID), otherAdminTok, nil); rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 blocking last-admin deletion, got %d %s", rec.Code, rec.Body.String())
+	if rec := doAPIReq(handler, http.MethodDelete, fmt.Sprintf("/api/v1/users/%d", adminUser.ID), otherAdminTok, nil); rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"last_admin_protected"`) {
+		t.Fatalf("expected 409 last_admin_protected blocking last-admin deletion, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Verify audit trail captured CREATE_USER, UPDATE_USER, DELETE_USER.

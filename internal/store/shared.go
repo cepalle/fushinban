@@ -15,28 +15,60 @@ const (
 	MinOutputDictDays = 7
 	// DefaultOutputDictDays is the default retention window for unreferenced output dictionaries.
 	DefaultOutputDictDays = 30
+	// DefaultMaxOperationalListRows caps unbounded operational list queries (downtimes, acks, comments).
+	DefaultMaxOperationalListRows = 5000
 )
 
-// NormalizeRetentionPolicy fills defaults for unset retention fields and enforces safe bounds
-// (including MinOutputDictDays for OutputDictDays) consistently across PostgreSQL and memory stores.
+var (
+	// MinValidPerfdataTime is the earliest timestamp accepted for perfdata_points partitions.
+	MinValidPerfdataTime = time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)
+	// MaxValidPerfdataTime is the exclusive upper timestamp bound accepted for perfdata_points partitions.
+	MaxValidPerfdataTime = time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)
+)
+
+// ValidatePerfdataTimestamp ensures a perfdata point timestamp is non-zero and within
+// the valid partitionable UTC window [1970-01-01, 2100-01-01).
+func ValidatePerfdataTimestamp(ts time.Time) error {
+	if ts.IsZero() {
+		return fmt.Errorf("%w: perfdata timestamp must not be zero", ErrValidation)
+	}
+	u := ts.UTC()
+	if u.Before(MinValidPerfdataTime) || !u.Before(MaxValidPerfdataTime) {
+		return fmt.Errorf("%w: perfdata timestamp %s out of valid range [1970-01-01, 2100-01-01)", ErrValidation, u.Format(time.RFC3339))
+	}
+	return nil
+}
+
+// ValidateUserRole reports whether role is one of the allowed RBAC roles.
+func ValidateUserRole(role string) bool {
+	return role == "admin" || role == "operator" || role == "viewer"
+}
+
+// NormalizeRetentionPolicy fills defaults for unset retention fields from DefaultRetentionPolicy
+// and enforces safe bounds (including MinOutputDictDays for OutputDictDays) consistently across
+// PostgreSQL and memory stores.
 func NormalizeRetentionPolicy(p RetentionPolicy) RetentionPolicy {
+	def := DefaultRetentionPolicy()
 	if p.PerfdataDays <= 0 {
-		p.PerfdataDays = 14
+		p.PerfdataDays = def.PerfdataDays
 	}
 	if p.HourlyRollupDays <= 0 {
-		p.HourlyRollupDays = 365
+		p.HourlyRollupDays = def.HourlyRollupDays
 	}
 	if p.HistoryDays <= 0 {
-		p.HistoryDays = 90
+		p.HistoryDays = def.HistoryDays
 	}
 	if p.NotificationDays <= 0 {
-		p.NotificationDays = 90
+		p.NotificationDays = def.NotificationDays
 	}
 	if p.AuditDays <= 0 {
-		p.AuditDays = 365
+		p.AuditDays = def.AuditDays
+	}
+	if p.CommentsDays <= 0 {
+		p.CommentsDays = def.CommentsDays
 	}
 	if p.OutputDictDays < MinOutputDictDays {
-		p.OutputDictDays = DefaultOutputDictDays
+		p.OutputDictDays = def.OutputDictDays
 	}
 	return p
 }

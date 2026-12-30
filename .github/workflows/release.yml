@@ -1,8 +1,12 @@
 name: Release
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types:
+      - completed
     branches: [main]
+  push:
     tags:
       - 'v*'
   workflow_dispatch:
@@ -26,12 +30,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: false
 
 jobs:
   verify:
     name: Verify (Lint, Configs, Fuzz, Vulncheck, PG16 Tests, Frontend, Helm & Kubeconform)
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -54,6 +59,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           persist-credentials: false
 
       - name: Set up Go
@@ -138,6 +144,75 @@ jobs:
           npm test
           npm audit --omit=dev --audit-level=high
           npm run build
+      - name: Check OpenAPI <-> TypeScript types parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm --prefix web run generate:api
+          if ! git diff --exit-code -- web/src/api/openapi.generated.ts; then
+            echo "ERROR: web/src/api/openapi.generated.ts is out of date with api/openapi.yaml. Run 'npm --prefix web run generate:api' and commit the result." >&2
+            exit 1
+          fi
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const spec = fs.readFileSync('api/openapi.yaml', 'utf8');
+          const generated = fs.readFileSync('web/src/api/openapi.generated.ts', 'utf8');
+          const types = fs.readFileSync('web/src/api/types.ts', 'utf8');
+          const fail = (msg) => { console.error('ERROR:', msg); process.exit(1); };
+
+          if (!/^openapi:\s*3\./m.test(spec)) fail('api/openapi.yaml missing OpenAPI 3.x header');
+          for (const key of ['info:', 'paths:', 'components:']) {
+            if (!new RegExp('^' + key, 'm').test(spec)) fail(`api/openapi.yaml missing top-level ${key}`);
+          }
+          if (spec.includes('\t')) fail('api/openapi.yaml contains tab characters');
+          if (!/from\s+['"]\.\/openapi\.generated['"]/.test(types)) {
+            fail('web/src/api/types.ts must derive API types from ./openapi.generated');
+          }
+
+          const schemaBlock = (name) => {
+            const re = new RegExp(`^    ${name}:\\r?\\n((?:(?:      .*)?\\r?\\n)+)`, 'm');
+            const m = spec.match(re);
+            if (!m) fail(`Missing schema ${name} in api/openapi.yaml`);
+            return m[1];
+          };
+          const generatedSchemaBlock = (name) => {
+            const re = new RegExp(`^        ${name}:\\s*\\{([\\s\\S]*?)\\r?\\n        \\};`, 'm');
+            const m = generated.match(re);
+            if (!m) fail(`Missing generated schema ${name} in web/src/api/openapi.generated.ts`);
+            return m[1];
+          };
+
+          for (const schema of ['CreateUserRequest', 'UpdateUserRequest']) {
+            const block = schemaBlock(schema);
+            if (!/password:[\s\S]*?minLength:\s*8/.test(block)) {
+              fail(`${schema}.password must specify minLength: 8 in api/openapi.yaml`);
+            }
+            if (!/password:[\s\S]*?maxLength:\s*72/.test(block)) {
+              fail(`${schema}.password must specify maxLength: 72 in api/openapi.yaml`);
+            }
+            const genBlock = generatedSchemaBlock(schema);
+            if (!/password\??:\s*string;/.test(genBlock)) {
+              fail(`${schema}.password missing or unexpected type in web/src/api/openapi.generated.ts`);
+            }
+            if (!new RegExp(`export (?:type|interface) ${schema}\\b`).test(types)) {
+              fail(`Missing export ${schema} in web/src/api/types.ts`);
+            }
+          }
+
+          const dtBlock = schemaBlock('ScheduleContactDowntimeRequest');
+          const dtGen = generatedSchemaBlock('ScheduleContactDowntimeRequest');
+          for (const field of ['start_time', 'end_time']) {
+            const specNullable = new RegExp(`${field}:\\r?\\n\\s+type:\\r?\\n\\s+- string\\r?\\n\\s+- "null"`).test(dtBlock);
+            const tsNullable = new RegExp(`${field}\\??:\\s*string\\s*\\|\\s*null;`).test(dtGen);
+            if (!specNullable || !tsNullable) {
+              fail(`Nullable parity mismatch for ScheduleContactDowntimeRequest.${field} (spec=${specNullable}, ts=${tsNullable})`);
+            }
+          }
+          if (!/export (?:type|interface) ScheduleContactDowntimeRequest\b/.test(types)) {
+            fail('Missing export ScheduleContactDowntimeRequest in web/src/api/types.ts');
+          }
+          console.log('OpenAPI <-> web/src/api/openapi.generated.ts <-> web/src/api/types.ts parity check passed.');
+          EOF
       - name: Build & verify GitHub Pages site
         run: node site/scripts/build.mjs
 
@@ -194,6 +269,7 @@ jobs:
       - name: Checkout full git history & tags
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -301,6 +377,7 @@ jobs:
       packages: write
       id-token: write
       security-events: write
+      attestations: write
     env:
       GH_ACTOR: ${{ github.actor }}
     strategy:
@@ -319,6 +396,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           persist-credentials: false
 
       - name: Set up QEMU
@@ -356,11 +434,12 @@ jobs:
           REPO_LOWER: ${{ needs.version.outputs.repo_lower }}
           IMAGE_SUFFIX: ${{ matrix.image_suffix }}
           TITLE: ${{ matrix.title }}
+          TARGET_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
         shell: bash
         run: |
           set -euo pipefail
           IMAGE="ghcr.io/${REPO_LOWER}${IMAGE_SUFFIX}"
-          SHORT_SHA="${GITHUB_SHA::7}"
+          SHORT_SHA="${TARGET_SHA::7}"
           AMD64_TAG="${IMAGE}:${CHART_VERSION}-amd64"
           ARM64_TAG="${IMAGE}:${CHART_VERSION}-arm64"
           echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
@@ -371,7 +450,7 @@ jobs:
             echo "org.opencontainers.image.title=${TITLE}"
             echo "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
             echo "org.opencontainers.image.version=${CHART_VERSION}"
-            echo "org.opencontainers.image.revision=${GITHUB_SHA}"
+            echo "org.opencontainers.image.revision=${TARGET_SHA}"
             echo "org.opencontainers.image.licenses=AGPL-3.0-or-later"
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
@@ -396,7 +475,6 @@ jobs:
           load: true
           push: false
           provenance: false
-          no-cache-filters: runtime # always take the latest security fixes
           tags: ${{ steps.meta.outputs.amd64_tag }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -437,7 +515,6 @@ jobs:
           load: true
           push: false
           provenance: false
-          no-cache-filters: runtime # always take the latest security fixes
           tags: ${{ steps.meta.outputs.arm64_tag }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
@@ -517,36 +594,23 @@ jobs:
           fi
           echo "Both linux/amd64 and linux/arm64 passed Trivy CRITICAL,HIGH gate."
 
-      - name: Push scanned per-arch images & assemble multi-arch manifest list
+      - name: Push multi-arch image with SLSA provenance & SBOM attestations
         id: push
-        env:
-          IMAGE: ${{ steps.meta.outputs.image }}
-          AMD64_TAG: ${{ steps.meta.outputs.amd64_tag }}
-          ARM64_TAG: ${{ steps.meta.outputs.arm64_tag }}
-          CHART_VERSION: ${{ needs.version.outputs.chart_version }}
-          MANIFEST_TAGS: ${{ steps.meta.outputs.manifest_tags }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          docker push "${AMD64_TAG}"
-          docker push "${ARM64_TAG}"
-          amd64_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "${AMD64_TAG}")"
-          arm64_ref="$(docker inspect --format='{{index .RepoDigests 0}}' "${ARM64_TAG}")"
-          test -n "${amd64_ref}"
-          test -n "${arm64_ref}"
-
-          tag_args=()
-          while IFS= read -r t; do
-            [[ -n "${t}" ]] && tag_args+=(--tag "${t}")
-          done <<< "${MANIFEST_TAGS}"
-
-          docker buildx imagetools create "${tag_args[@]}" "${amd64_ref}" "${arm64_ref}"
-          manifest_digest="$(docker buildx imagetools inspect "${IMAGE}:${CHART_VERSION}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
-          test -n "${manifest_digest}"
-          echo "digest=${manifest_digest}" >> "${GITHUB_OUTPUT}"
-          echo "Published multi-arch manifest ${IMAGE}@${manifest_digest} from scanned digests:"
-          echo "  - ${amd64_ref}"
-          echo "  - ${arm64_ref}"
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          tags: ${{ steps.meta.outputs.manifest_tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ needs.version.outputs.tag }}
+          cache-from: |
+            type=gha,scope=${{ matrix.component }}-amd64
+            type=gha,scope=${{ matrix.component }}-arm64
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
@@ -568,6 +632,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           persist-credentials: false
 
       - name: Set up Go
@@ -621,7 +686,11 @@ jobs:
         run: |
           set -euo pipefail
           (cd web && npm ci && VITE_APP_VERSION="${TAG}" npm run build)
-          tar -czf "dist/shinken-web-${TAG}.tar.gz" -C web dist nginx.conf
+          tar -czf "dist/shinken-web-${TAG}.tar.gz" -C web dist nginx.conf nginx-security-headers.conf
+          tar_contents="$(tar -tzf "dist/shinken-web-${TAG}.tar.gz")"
+          echo "${tar_contents}" | grep -qx 'dist/index.html'
+          echo "${tar_contents}" | grep -qx 'nginx.conf'
+          echo "${tar_contents}" | grep -qx 'nginx-security-headers.conf'
           ls -la dist
 
       - name: Upload CLI binaries & web bundle artifact
@@ -644,6 +713,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
           fetch-depth: 0
 
       - name: Set up Helm
@@ -762,7 +832,7 @@ jobs:
           **Drop-in compatible with Nagios 3/4 and Shinken 2.x** (\`.cfg\` syntax, templates, timeperiod exceptions, macros, plugin range thresholds, 57 classic \`nagios.cmd\` commands, Livestatus LQL, NSCA v3, plus \`shinken migrate-config\` & \`shinken import-legacy-data\`).
 
           ### Multi-Arch Container Images (\`linux/amd64\`, \`linux/arm64\`)
-          Both architectures are Trivy-scanned (blocking \`HIGH,CRITICAL\`) before push and Cosign-signed (keyless):
+          Both architectures are Trivy-scanned (blocking \`HIGH,CRITICAL\`) before push, published with SLSA provenance + SPDX SBOM attestations, and Cosign-signed (keyless):
           \`\`\`bash
           docker pull ghcr.io/${REPO_LOWER}:${CHART_VERSION}
           docker pull ghcr.io/${REPO_LOWER}-web:${CHART_VERSION}
@@ -773,7 +843,7 @@ jobs:
           - \`linux/amd64\`, \`linux/arm64\`
           - \`windows/amd64\`, \`windows/arm64\`
           - \`darwin/amd64\`, \`darwin/arm64\`
-          - Compiled frontend bundle: \`shinken-web-${TAG}.tar.gz\` (\`dist/\` + \`nginx.conf\` template; render \`\${API_UPSTREAM}\` with \`envsubst '\${API_UPSTREAM}'\` before starting Nginx)
+          - Compiled frontend bundle: \`shinken-web-${TAG}.tar.gz\` (\`dist/\`, \`nginx.conf\` template, and \`nginx-security-headers.conf\`; install \`nginx-security-headers.conf\` to \`/etc/nginx/security-headers.conf\` and render \`\${API_UPSTREAM}\` in \`nginx.conf\` with \`envsubst '\${API_UPSTREAM}'\` before starting Nginx)
 
           Verify checksums and keyless Cosign signature:
           \`\`\`bash

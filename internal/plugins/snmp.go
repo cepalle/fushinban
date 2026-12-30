@@ -196,7 +196,8 @@ func sendSNMPGetWithRetries(ctx context.Context, env PluginEnv, cfg snmpCheckCon
 	defer func() { _ = conn.Close() }()
 
 	clk := env.clockOrReal()
-	overallDeadline := clk.Now().Add(snmpDefaultTotalDelay)
+	// Socket deadlines always compare against OS wall time, never an injected fake clock.
+	overallDeadline := time.Now().Add(snmpDefaultTotalDelay)
 	hasCtxDeadline := false
 	if dl, ok := ctx.Deadline(); ok {
 		overallDeadline = dl
@@ -214,7 +215,7 @@ func sendSNMPGetWithRetries(ctx context.Context, env PluginEnv, cfg snmpCheckCon
 			lastErr = ctx.Err()
 			break
 		}
-		now := clk.Now()
+		now := time.Now()
 		remaining := overallDeadline.Sub(now)
 		if remaining <= 0 {
 			lastErr = context.DeadlineExceeded
@@ -247,7 +248,7 @@ func sendSNMPGetWithRetries(ctx context.Context, env PluginEnv, cfg snmpCheckCon
 
 		if attempt < totalAttempts-1 {
 			backoff := snmpBaseRetryBackoff << attempt
-			rem := overallDeadline.Sub(clk.Now())
+			rem := time.Until(overallDeadline)
 			if rem <= 0 {
 				break
 			}

@@ -117,6 +117,8 @@ type placement struct {
 	pools      []*schedulerPool
 	// split maps an object to a host it depends on but that other Schedulers monitor.
 	split map[string]string
+	// unassigned maps hosts whose realm and ancestor realms have no active Scheduler to their realm.
+	unassigned map[string]string
 }
 
 func newPlacement(c *CompiledConfig, active []domain.SatelliteConfig) *placement {
@@ -125,6 +127,7 @@ func newPlacement(c *CompiledConfig, active []domain.SatelliteConfig) *placement
 		hostNames:  slices.Sorted(maps.Keys(c.Hosts)),
 		owner:      make(map[string]string, len(c.Hosts)),
 		split:      make(map[string]string),
+		unassigned: make(map[string]string),
 	}
 	poolOf := p.resolvePools(c)
 	root := p.groupHosts(c, poolOf)
@@ -135,12 +138,17 @@ func newPlacement(c *CompiledConfig, active []domain.SatelliteConfig) *placement
 	}
 	groups := make(map[string]*hostGroup)
 	for _, name := range p.hostNames {
+		hRealm := cmp.Or(c.Hosts[name].Realm, c.DefaultRealm)
+		pool := poolOf(hRealm)
+		if pool == nil {
+			p.unassigned[name] = hRealm
+			continue
+		}
 		r := root(name)
 		g := groups[r]
 		if g == nil {
 			g = &hostGroup{root: r}
 			groups[r] = g
-			pool := poolOf(c.Hosts[r].Realm)
 			pool.groups = append(pool.groups, g)
 		}
 		g.hosts++
@@ -151,13 +159,21 @@ func newPlacement(c *CompiledConfig, active []domain.SatelliteConfig) *placement
 		pool.place(groupOwner)
 	}
 	for _, name := range p.hostNames {
-		p.owner[name] = groupOwner[root(name)]
+		if _, isUnassigned := p.unassigned[name]; isUnassigned {
+			continue
+		}
+		if owner := groupOwner[root(name)]; owner != "" {
+			p.owner[name] = owner
+		}
 	}
 	return p
 }
 
 // resolvePools returns the function that gives the pool of a realm: its own Schedulers, else
-// those of its closest parent realm, else those of the default realm, else all of them.
+// those of its closest ancestor realm (walking realm_members up the hierarchy, and falling back
+// to the global catch-all "All" realm when active). When neither the realm nor any ancestor has
+// an active Scheduler, it fails closed and returns nil rather than stranding hosts on an
+// unrelated disjoint sibling-realm Scheduler whose Pollers cannot reach them.
 func (p *placement) resolvePools(c *CompiledConfig) func(realm string) *schedulerPool {
 	byRealm := make(map[string][]domain.SatelliteConfig)
 	for _, s := range p.schedulers {
@@ -171,12 +187,13 @@ func (p *placement) resolvePools(c *CompiledConfig) func(realm string) *schedule
 	}
 	servingCache := make(map[string]string, len(c.Realms)+1)
 	serving := func(realm string) string {
-		if cached, ok := servingCache[realm]; ok {
+		target := cmp.Or(realm, c.DefaultRealm)
+		if cached, ok := servingCache[target]; ok {
 			return cached
 		}
 		visited := map[string]bool{}
-		ans := c.DefaultRealm
-		for queue := []string{realm}; len(queue) > 0; queue = queue[1:] {
+		ans := ""
+		for queue := []string{target}; len(queue) > 0; queue = queue[1:] {
 			r := queue[0]
 			if visited[r] {
 				continue
@@ -188,18 +205,32 @@ func (p *placement) resolvePools(c *CompiledConfig) func(realm string) *schedule
 			}
 			queue = append(queue, parents[r]...)
 		}
-		servingCache[realm] = ans
+		if ans == "" {
+			// In Shinken, the built-in "All" root realm is the implicit catch-all ancestor
+			// of every realm even if realm_members omits a child realm. Custom non-"All"
+			// default realms only catch realms that descend from them via realm_members.
+			if strings.EqualFold(c.DefaultRealm, "All") && len(byRealm[c.DefaultRealm]) > 0 {
+				ans = c.DefaultRealm
+			} else if len(byRealm["All"]) > 0 {
+				ans = "All"
+			}
+		}
+		servingCache[target] = ans
 		return ans
 	}
 	pools := make(map[string]*schedulerPool) // by realm of the Schedulers
 	return func(realm string) *schedulerPool {
 		r := serving(realm)
+		if r == "" {
+			return nil
+		}
 		pool := pools[r]
 		if pool == nil {
-			pool = &schedulerPool{members: byRealm[r]}
-			if len(pool.members) == 0 {
-				pool.members = p.schedulers
+			members := byRealm[r]
+			if len(members) == 0 {
+				return nil
 			}
+			pool = &schedulerPool{members: members}
 			pools[r] = pool
 			p.pools = append(p.pools, pool)
 		}
@@ -379,14 +410,30 @@ func (c *CompiledConfig) HostOwners(activeSchedulers []domain.SatelliteConfig) m
 	return newPlacement(c, activeSchedulers).owner
 }
 
-// DispatchWarnings tells what sharing the hosts between schedulers cannot do well: objects that
-// depend on a host monitored elsewhere, and groups of linked hosts too big for one Scheduler.
+// DispatchWarnings tells what sharing the hosts between schedulers cannot do well: realms with
+// no serving scheduler, objects that depend on a host monitored elsewhere, and groups of linked
+// hosts too big for one Scheduler.
 func (c *CompiledConfig) DispatchWarnings(schedulers []domain.SatelliteConfig) []ValidationIssue {
-	if c == nil || len(schedulers) < 2 {
+	if c == nil || len(schedulers) == 0 {
 		return nil
 	}
 	p := newPlacement(c, schedulers)
 	var out []ValidationIssue
+	if len(p.unassigned) > 0 {
+		byRealm := make(map[string]int)
+		for _, realm := range p.unassigned {
+			byRealm[realm]++
+		}
+		for _, realm := range slices.Sorted(maps.Keys(byRealm)) {
+			out = append(out, ValidationIssue{
+				Severity: "warning",
+				Object:   "realm:" + realm,
+				Message: fmt.Sprintf(
+					"realm %q has %d host(s) with no active scheduler serving it or any ancestor realm: hosts remain unassigned instead of failing over to disjoint realms",
+					realm, byRealm[realm]),
+			})
+		}
+	}
 	for _, object := range slices.Sorted(maps.Keys(p.split)) {
 		out = append(out, ValidationIssue{Severity: "warning", Object: object, Message: fmt.Sprintf(
 			"depends on host %q, whose realm %q is monitored by other schedulers: they do not share its state",
@@ -418,6 +465,7 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	// so no two schedulers (or CompiledConfig) share mutable backing slices or maps.
 	baseMeta := domain.RealmConfigSlice{
 		ConfigHash:        c.Hash,
+		IntervalLength:    c.IntervalLength,
 		Commands:          sortedMapValues(c.Commands),
 		Contacts:          sortedMapValues(c.Contacts),
 		ContactGroups:     sortedMapValues(c.ContactGrp),
@@ -450,7 +498,11 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	}
 
 	for _, name := range place.hostNames {
-		sl := planPtrs[place.owner[name]]
+		owner := place.owner[name]
+		if owner == "" {
+			continue
+		}
+		sl := planPtrs[owner]
 		sl.Hosts = append(sl.Hosts, c.Hosts[name].Clone())
 	}
 
@@ -460,12 +512,11 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	}
 	slices.SortFunc(svcKeys, compareServiceKeys)
 
-	fallbackOwner := place.schedulers[0].Name
 	for _, k := range svcKeys {
 		svc := c.Services[k]
 		owner := place.owner[svc.HostName]
 		if owner == "" {
-			owner = fallbackOwner
+			continue
 		}
 		sl := planPtrs[owner]
 		sl.Services = append(sl.Services, svc.Clone())

@@ -612,3 +612,9 @@ func TestNSCA_TransientAcceptErrorRetries(t *testing.T) {
 		t.Fatalf("expected clean shutdown after transient accept errors, got %v", err)
 	}
 }
+
+func TestNSCA_DefaultListenAddrIsLoopback(t *testing.T) {
+	if DefaultListenAddr != "127.0.0.1:5667" {
+		t.Fatalf("expected loopback DefaultListenAddr 127.0.0.1:5667, got %q", DefaultListenAddr)
+	}
+}

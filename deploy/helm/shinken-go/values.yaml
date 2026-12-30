@@ -38,7 +38,12 @@ security:
   adminUser: "admin"
   adminPassword: "change-me-shinken-admin"
   corsOrigins: ""
-  trustedProxies: ""
+  # Comma-separated proxy CIDRs trusted for X-Forwarded-For / X-Forwarded-Proto headers
+  # (required so HTTPS Ingress / Web Nginx traffic receives Secure session cookies and real client IPs).
+  # IMPORTANT: Configure your Ingress controller / edge reverse proxy to overwrite untrusted client
+  # X-Forwarded-Proto headers (e.g. ingress-nginx `use-forwarded-headers: "false"` at the edge) so
+  # external clients cannot spoof HTTPS or client IPs.
+  trustedProxies: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32,::1/128,fc00::/7"
   allowInsecureCookies: false
   metricsToken: ""
   protectMetrics: false
@@ -127,8 +132,12 @@ pdb:
   #  scheduler: 1
   #  web: 1
 
-# One-shot Helm hook Job running `shinken migrate` (post-install,pre-upgrade for bundled PG;
-# pre-install,pre-upgrade for external PostgreSQL) so schema migrations finish cleanly.
+# Schema migrations (`shinken migrate`):
+# - External PostgreSQL (postgresql.enabled=false): runs as a pre-install,pre-upgrade Helm hook Job.
+# - Bundled PostgreSQL (postgresql.enabled=true): runs via a wait-and-migrate initContainer on
+#   broker/arbiter/scheduler (so fresh `helm install --wait` succeeds without Broker auto-migration)
+#   and via a pre-upgrade Helm hook Job on upgrades.
+# Whenever enabled, Broker sets SHINKEN_AUTO_MIGRATE="false" so Brokers never race on DDL.
 migrateJob:
   enabled: true
   resources:
@@ -186,18 +195,23 @@ serviceMonitor:
 arbiter:
   # When true (GitOps default), Arbiters mount config read-only and set SHINKEN_READ_ONLY_CONFIG=true
   # so live API/WebUI file mutations fail cleanly instead of returning unexpected EROFS errors.
-  # Set false with arbiter.persistence.enabled=true (shared RWX PVC) or DB-backed config for live editing.
+  # Set false with arbiter.database.enabled=true (canonical DB config sync) and optional per-pod
+  # PVCs (arbiter.persistence.enabled=true) for live editing across failover.
   readOnlyConfig: true
   database:
     # Pass SHINKEN_DATABASE_URL to Arbiters when PostgreSQL is configured (HA lease & DB-backed config).
+    # Must remain true whenever arbiter.spare.enabled=true or (!readOnlyConfig && !persistence.enabled).
     enabled: true
   persistence:
     enabled: false
+    # Primary Arbiter PVC override (when arbiter.spare.enabled=true, spareExistingClaim must also be set
+    # to a distinct claim so primary and spare never share a volume or race on .shinken/synced.json).
     existingClaim: ""
+    spareExistingClaim: ""
     storageClass: ""
     size: "1Gi"
     accessModes:
-      - ReadWriteMany
+      - ReadWriteOnce
   primary:
     replicas: 1
     port: 7770
@@ -304,7 +318,9 @@ receiver:
     password: "change-me-nsca-password"
     # Comma-separated CIDRs permitted to connect to non-loopback NSCA v3 :5667 (fail-closed if empty without mTLS CA).
     allowedCIDRs: "127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
-    # Optional TLS/mTLS for NSCA v3 listener (set caFile to enable client-cert verification / mTLS).
+    # Non-loopback NSCA requires TLS unless allowInsecure is explicitly enabled (forbidden under security.strictSecrets).
+    allowInsecure: false
+    # TLS/mTLS for NSCA v3 listener (required for non-loopback NSCA unless allowInsecure=true; set caFile for mTLS).
     tls:
       enabled: false
       secretName: ""
@@ -425,6 +441,10 @@ postgresql:
       cpu: 1000m
       memory: 1Gi
 
+# Ingress exposes the Web UI (Nginx) over HTTP/HTTPS.
+# IMPORTANT: Ensure the Ingress controller overwrites client-supplied X-Forwarded-Proto headers
+# (e.g. ingress-nginx default `use-forwarded-headers: "false"`) and that security.trustedProxies
+# includes your Ingress/Web pod CIDRs so Broker emits Secure session cookies accurately.
 ingress:
   enabled: false
   className: "nginx"

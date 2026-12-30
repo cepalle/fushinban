@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -588,4 +589,111 @@ define host {
 	case <-time.After(6 * time.Second):
 		t.Fatal("AllInOne per-role tokens shutdown timed out")
 	}
+}
+
+type sharedStoreWrapper struct {
+	store.Store
+}
+
+func TestAllInOne_SingletonLeaseAndSecurityOptions(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := `
+define timeperiod {
+	timeperiod_name 24x7
+	sunday 00:00-24:00
+	monday 00:00-24:00
+	tuesday 00:00-24:00
+	wednesday 00:00-24:00
+	thursday 00:00-24:00
+	friday 00:00-24:00
+	saturday 00:00-24:00
+}
+define command {
+	command_name chk_ok
+	command_line builtin://check_dummy 0 OK
+}
+define host {
+	host_name h1
+	address 127.0.0.1
+	check_command chk_ok
+	check_interval 30
+	max_check_attempts 1
+	check_period 24x7
+	notification_period 24x7
+}
+`
+	if err := os.WriteFile(filepath.Join(tmp, "base.cfg"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	credsDir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// 1. Non-loopback NSCA without TLS or explicit NSCAAllowInsecure fails closed.
+	if _, err := NewAllInOne(AllInOneOptions{
+		ConfigDir: tmp,
+		NSCAAddr:  "0.0.0.0:15667",
+		Store:     memory.New(),
+		Logger:    logger,
+	}); err == nil {
+		t.Fatal("expected NewAllInOne to reject non-loopback plaintext NSCA without NSCAAllowInsecure")
+	}
+
+	// 2. Shared non-memory store enforces allinone:singleton lease (prevents replicas: 2 split-brain).
+	shared := sharedStoreWrapper{Store: memory.New()}
+	aio1, err := NewAllInOne(AllInOneOptions{
+		ConfigDir:              tmp,
+		Token:                  "tok",
+		LivestatusAddr:         "127.0.0.1:0",
+		LivestatusAllowedCIDRs: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		NSCAAddr:               "127.0.0.1:0",
+		NSCAAllowedCIDRs:       []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		CredentialsDir:         credsDir,
+		SingletonLeaseTTL:      5 * time.Second,
+		Store:                  shared,
+		Logger:                 logger,
+	})
+	if err != nil {
+		t.Fatalf("first NewAllInOne on shared store failed: %v", err)
+	}
+
+	// Second concurrent all-in-one against the same shared store MUST fail fast!
+	if aio2, err := NewAllInOne(AllInOneOptions{
+		ConfigDir:         tmp,
+		Token:             "tok",
+		SingletonLeaseTTL: 5 * time.Second,
+		Store:             shared,
+		Logger:            logger,
+	}); err == nil {
+		aio2.ReleaseSingletonLease(context.Background())
+		t.Fatal("expected second all-in-one on same shared store to fail fast on singleton lease conflict")
+	} else if !strings.Contains(err.Error(), allInOneSingletonLeaseKey) {
+		t.Fatalf("unexpected singleton conflict error: %v", err)
+	}
+
+	// Running and cleanly shutting down aio1 releases the singleton lease so a restart succeeds immediately.
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- aio1.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("aio1 Run error: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("aio1 shutdown timed out")
+	}
+
+	aio3, err := NewAllInOne(AllInOneOptions{
+		ConfigDir:         tmp,
+		Token:             "tok",
+		SingletonLeaseTTL: 5 * time.Second,
+		Store:             shared,
+		Logger:            logger,
+	})
+	if err != nil {
+		t.Fatalf("expected restart after graceful shutdown to acquire singleton lease immediately, got: %v", err)
+	}
+	aio3.Close()
 }

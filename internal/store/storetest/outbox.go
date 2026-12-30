@@ -228,6 +228,29 @@ func testAlertOwnership(t *testing.T, st FullStore) {
 		t.Fatalf("ExpireForeignDispatches: %+v err=%v", expired, err)
 	}
 
+	// Equal (LeaderEpoch, SchedulerEpoch) by a distinct owner must fail with ErrStaleEpoch
+	// (preventing equal-epoch ping-pong), while the SAME owner may re-takeover idempotently.
+	rival := domain.AlertOwner{ID: "sched-rival/boot-9", LeaderEpoch: newOwner.LeaderEpoch, SchedulerEpoch: newOwner.SchedulerEpoch}
+	if _, err := st.TakeOverAlerts(ctx, rival, map[string]int64{"web-1": 0}); !errors.Is(err, store.ErrStaleEpoch) {
+		t.Fatalf("equal-epoch distinct owner takeover expected ErrStaleEpoch, got %v", err)
+	}
+	if sameAgain := takeOver(t, st, newOwner, map[string]int64{"web-1": 2}); sameAgain.Terms["web-1"] != 2 {
+		t.Fatalf("idempotent same-owner equal-epoch takeover bumped term: %+v", sameAgain)
+	}
+
+	// Atomic validation in ClaimOutboxDispatch: a bad entry in the batch must reject the whole
+	// batch without granting earlier valid entries.
+	if _, err := st.ClaimOutboxDispatch(ctx, newOwner.ID, []store.OutboxEntry{
+		inTerm(2, outboxAlert("atomic-valid-1", "web-1", 1)),
+		inTerm(2, outboxAlert("atomic-invalid-0", "web-1", 0)),
+	}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("mixed valid/invalid ClaimOutboxDispatch expected ErrValidation, got %v", err)
+	}
+	// If atomic-valid-1 was not mutated, claiming it cleanly now must be granted.
+	if got := claimIDs(t, st, newOwner.ID, inTerm(2, outboxAlert("atomic-valid-1", "web-1", 1))); !slices.Equal(got, []string{"atomic-valid-1"}) {
+		t.Fatalf("atomic-valid-1 should still be claimable after rejected mixed batch, got %v", got)
+	}
+
 	// Newer epochs of the same owner do not change the term, and there is nothing to catch up on.
 	newOwner.SchedulerEpoch = 9
 	if got := takeOver(t, st, newOwner, map[string]int64{"web-1": 2}); got.Terms["web-1"] != 2 || len(got.Latest)+len(got.Pending) != 0 {
@@ -253,6 +276,27 @@ func testAlertOwnership(t *testing.T, st FullStore) {
 	leaderEpoch, schedEpoch, err := st.MaxFencingEpochs(ctx)
 	if err != nil || leaderEpoch != 3 || schedEpoch != 12 {
 		t.Fatalf("MaxFencingEpochs = %d, %d, %v, want 3, 12", leaderEpoch, schedEpoch, err)
+	}
+
+	// MaxFencingEpochs must also include ha_leases and canonical_config_files leader epochs.
+	if _, err := st.PutCanonicalConfigFileFenced(ctx, store.CanonicalConfigFile{
+		Path: "hosts/epoch-check.cfg", Content: "define host {}\n", UpdatedBy: "arbiter",
+	}, "", "", 17); err != nil {
+		t.Fatalf("PutCanonicalConfigFileFenced(epoch=17): %v", err)
+	}
+	leaderEpoch, schedEpoch, err = st.MaxFencingEpochs(ctx)
+	if err != nil || leaderEpoch != 17 || schedEpoch != 12 {
+		t.Fatalf("MaxFencingEpochs after canonical config = %d, %d, %v, want 17, 12", leaderEpoch, schedEpoch, err)
+	}
+	lease, _, err := st.AcquireOrRenewLease(ctx, "arbiter:leader", "arb-epoch", 5*time.Second)
+	if err != nil {
+		t.Fatalf("AcquireOrRenewLease: %v", err)
+	}
+	if lease.Epoch > 17 {
+		leaderEpoch, _, err = st.MaxFencingEpochs(ctx)
+		if err != nil || leaderEpoch != lease.Epoch {
+			t.Fatalf("MaxFencingEpochs after lease = %d, err=%v, want %d", leaderEpoch, err, lease.Epoch)
+		}
 	}
 }
 

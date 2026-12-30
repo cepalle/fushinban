@@ -20,8 +20,7 @@ const (
 	registerClaimTimeout = 2 * time.Second
 	registerRetryDelay   = 5 * time.Second
 	registerStopTimeout  = 3 * time.Second
-	// maxQueuedRegisterOps bounds the memory used during a long outage. Beyond it, alerts that
-	// are still waiting are no longer recorded in advance: claiming them records them anyway.
+	// maxQueuedRegisterOps bounds the TOTAL in-memory pending register ops during a long DB outage.
 	maxQueuedRegisterOps = 65536
 	maxRegisterOpTries   = 50
 )
@@ -39,6 +38,17 @@ const (
 	opUnconfirmed
 	opReplaced
 )
+
+func (k registerOpKind) isTerminal(deadLetter bool) bool {
+	switch k {
+	case opDelivered, opUnconfirmed, opReplaced:
+		return true
+	case opRetry:
+		return deadLetter
+	default:
+		return false
+	}
+}
 
 // registerOp is a write to the register that does not hold anything up: it is retried until
 // the register accepts it.
@@ -63,6 +73,8 @@ type alertRegister struct {
 	clk     clock.Clock
 	logger  *slog.Logger
 	journal *alertJournal
+	bgCtx   context.Context
+	maxOps  int
 
 	// journalMu makes "write to the journal and queue the same thing" and "empty the journal
 	// when nothing is queued" exclude each other.
@@ -74,14 +86,32 @@ type alertRegister struct {
 	touched map[string]bool // alerts updated since beginSweep, nil outside a sweep
 	flushMu sync.Mutex
 
-	wake    chan struct{}
-	running atomic.Bool
-	retryAt atomic.Int64 // unix nanoseconds, 0 while the register answers
-	answers atomic.Int64
+	wake         chan struct{}
+	running      atomic.Bool
+	retryAt      atomic.Int64 // unix nanoseconds, 0 while the register answers
+	answers      atomic.Int64
+	journaledCnt atomic.Bool
+	opsDropped   atomic.Int64
+	warnedCap    atomic.Bool
 }
 
 func newAlertRegister(outbox store.NotificationOutboxStore, ownerID string, clk clock.Clock, logger *slog.Logger) *alertRegister {
-	return &alertRegister{outbox: outbox, ownerID: ownerID, clk: clk, logger: logger, wake: make(chan struct{}, 1)}
+	return &alertRegister{
+		outbox:  outbox,
+		ownerID: ownerID,
+		clk:     clk,
+		logger:  logger,
+		bgCtx:   context.Background(),
+		maxOps:  maxQueuedRegisterOps,
+		wake:    make(chan struct{}, 1),
+	}
+}
+
+func (r *alertRegister) effectiveMaxOps() int {
+	if r.maxOps > 0 {
+		return r.maxOps
+	}
+	return maxQueuedRegisterOps
 }
 
 // available reports whether the register answered last time, or is due for another try.
@@ -142,6 +172,7 @@ func (r *alertRegister) claim(ctx context.Context, entries []domain.OutboxEntry,
 		granted[i] = e.ID
 	}
 	r.journaled = true
+	r.journaledCnt.Store(true)
 	if err := r.journal.append(true, records...); err != nil {
 		r.logger.Error("cannot write the local alert journal, alerts are kept", "path", r.journal.path, "err", err)
 		return domain.OutboxClaims{}, errRegisterUnavailable
@@ -156,47 +187,138 @@ func (r *alertRegister) canClaim(alone bool) bool {
 }
 
 func (r *alertRegister) add(ops ...registerOp) {
+	if len(ops) == 0 {
+		return
+	}
+	limit := r.effectiveMaxOps()
+	journalSafe := r.journaledCnt.Load()
 	r.mu.Lock()
 	for _, op := range ops {
-		if op.kind == opEnqueue && len(r.ops) >= maxQueuedRegisterOps {
+		if r.touched != nil {
+			r.touched[op.id] = true
+		}
+		if op.kind == opEnqueue && len(r.ops) >= limit {
+			r.opsDropped.Add(1)
 			continue
 		}
 		r.ops = append(r.ops, op)
-		if r.touched != nil {
-			r.touched[op.id] = true
+		if len(r.ops) > limit {
+			r.compactOpsLocked(limit, journalSafe)
 		}
 	}
 	r.mu.Unlock()
 }
 
-// record queues the outcome of alerts. While the journal is in use it goes there too: without
-// it, a restart would report alerts sent during the outage as unconfirmed.
+// compactOpsLocked keeps len(r.ops) <= limit by:
+//  1. Coalescing redundant ops per alert ID (opEnqueue superseded by opDispatched/opReplaced,
+//     repeated opRetry collapsed to the latest attempt).
+//  2. Dropping opEnqueue ops (claiming records them anyway).
+//  3. Dropping oldest terminal ops once safely persisted in the local disk journal.
+//  4. Trimming oldest ops as a last-resort hard memory ceiling.
+func (r *alertRegister) compactOpsLocked(limit int, journalSafe bool) {
+	// Pass 1: coalesce redundant per-ID ops.
+	hasLaterDispatchOrReplace := make(map[string]bool)
+	lastRetryIdx := make(map[string]int)
+	for i := range r.ops {
+		op := &r.ops[i]
+		switch op.kind {
+		case opDispatched, opReplaced:
+			hasLaterDispatchOrReplace[op.id] = true
+		case opRetry:
+			lastRetryIdx[op.id] = i
+		default:
+		}
+	}
+	out := r.ops[:0]
+	for i, op := range r.ops {
+		if op.kind == opEnqueue && hasLaterDispatchOrReplace[op.id] {
+			continue
+		}
+		if op.kind == opRetry && lastRetryIdx[op.id] != i {
+			continue
+		}
+		out = append(out, op)
+	}
+	r.ops = out
+	if len(r.ops) <= limit {
+		return
+	}
+
+	// Pass 2: drop opEnqueue entries first.
+	excess := len(r.ops) - limit
+	out = r.ops[:0]
+	for _, op := range r.ops {
+		if excess > 0 && op.kind == opEnqueue {
+			excess--
+			r.opsDropped.Add(1)
+			continue
+		}
+		out = append(out, op)
+	}
+	r.ops = out
+	if len(r.ops) <= limit {
+		return
+	}
+
+	// Pass 3: drop oldest terminal ops once safely persisted to the local disk journal.
+	if journalSafe {
+		excess = len(r.ops) - limit
+		out = r.ops[:0]
+		for _, op := range r.ops {
+			if excess > 0 && op.kind.isTerminal(op.deadLetter) {
+				excess--
+				r.opsDropped.Add(1)
+				continue
+			}
+			out = append(out, op)
+		}
+		r.ops = out
+		if len(r.ops) <= limit {
+			return
+		}
+	}
+
+	// Pass 4: hard ceiling so in-memory ops never grow unbounded during extreme outages.
+	drop := len(r.ops) - limit
+	if drop > 0 {
+		copy(r.ops, r.ops[drop:])
+		clear(r.ops[len(r.ops)-drop:])
+		r.ops = r.ops[:limit]
+		r.opsDropped.Add(int64(drop))
+		if r.warnedCap.CompareAndSwap(false, true) {
+			r.logger.Warn("alert register queue reached hard capacity; trimmed oldest ops",
+				"limit", limit, "dropped", drop, "journaled", journalSafe)
+		}
+	}
+}
+
+// record queues the outcome of alerts. While the journal is in use it goes there FIRST so
+// outcomes are safely on disk before any in-memory queue compaction/dropping.
 func (r *alertRegister) record(ops []registerOp) {
 	if len(ops) == 0 {
 		return
 	}
 	r.journalMu.Lock()
 	defer r.journalMu.Unlock()
-	r.add(ops...)
-	if !r.journaled {
-		return
-	}
-	records := make([]journalRecord, 0, len(ops))
-	for _, op := range ops {
-		rec := journalRecord{ID: op.id, Attempt: op.attempt, Error: op.reason, Status: domain.OutboxUnconfirmed}
-		switch {
-		case op.kind == opDelivered:
-			rec.Status = domain.OutboxDelivered
-		case op.kind == opRetry && op.deadLetter:
-			rec.Status = domain.OutboxDeadLetter
-		case op.kind == opRetry:
-			rec.Status = domain.OutboxPending
+	if r.journaled && r.journal != nil {
+		records := make([]journalRecord, 0, len(ops))
+		for _, op := range ops {
+			rec := journalRecord{ID: op.id, Attempt: op.attempt, Error: op.reason, Status: domain.OutboxUnconfirmed}
+			switch {
+			case op.kind == opDelivered:
+				rec.Status = domain.OutboxDelivered
+			case op.kind == opRetry && op.deadLetter:
+				rec.Status = domain.OutboxDeadLetter
+			case op.kind == opRetry:
+				rec.Status = domain.OutboxPending
+			}
+			records = append(records, rec)
 		}
-		records = append(records, rec)
+		if err := r.journal.append(false, records...); err != nil {
+			r.logger.Warn("cannot note alert outcomes in the local journal", "err", err)
+		}
 	}
-	if err := r.journal.append(false, records...); err != nil {
-		r.logger.Warn("cannot note alert outcomes in the local journal", "err", err)
-	}
+	r.add(ops...)
 }
 
 func (r *alertRegister) idle() bool {
@@ -284,9 +406,13 @@ func (r *alertRegister) flush(ctx context.Context) bool {
 	}
 	r.mu.Lock()
 	r.ops = append(kept, r.ops...)
+	if limit := r.effectiveMaxOps(); len(r.ops) > limit {
+		r.compactOpsLocked(limit, r.journaledCnt.Load())
+	}
 	empty := len(r.ops) == 0
 	r.mu.Unlock()
 	if empty {
+		r.warnedCap.Store(false)
 		r.clearJournal()
 	}
 	return empty
@@ -318,6 +444,7 @@ func (r *alertRegister) clearJournal() {
 		return
 	}
 	r.journaled = false
+	r.journaledCnt.Store(false)
 	r.logger.Info("alerts sent while the register was unreachable are now recorded in it")
 }
 
@@ -356,6 +483,7 @@ func (r *alertRegister) recover(left []journalRecord) (unconfirmed []domain.Outb
 	r.journalMu.Lock()
 	defer r.journalMu.Unlock()
 	r.journaled = true
+	r.journaledCnt.Store(true)
 	for _, rec := range left {
 		r.add(registerOp{kind: opDispatched, id: rec.Dispatch.ID, entry: rec.Dispatch})
 		op := registerOp{id: rec.Dispatch.ID, attempt: rec.Attempt, reason: rec.Error}

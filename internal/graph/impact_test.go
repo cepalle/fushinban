@@ -272,7 +272,7 @@ func TestAnalyzeAt_PeriodsWithZeroNow(t *testing.T) {
 	g := New(
 		[]domain.Host{{Name: "master"}, {Name: "dep"}},
 		nil,
-		[]domain.HostDependency{{HostName: "master", DependentHostName: "dep", DependencyPeriod: "never"}},
+		[]domain.HostDependency{{HostName: "master", DependentHostName: "dep", DependencyPeriod: "never", NotificationFailureCriteria: []string{"d"}}},
 		nil,
 		nil,
 	)
@@ -316,5 +316,172 @@ func TestCompareNodeID_SlashHostVsServiceNoCollision(t *testing.T) {
 	AnalyzeAt(g, hosts, nil, nil, time.Now())
 	if hosts["gw"].State != domain.HostDown || hosts["sw"].State != domain.HostUnreachable || hosts["srv"].State != domain.HostUnreachable {
 		t.Fatalf("unexpected reachability states: gw=%v sw=%v srv=%v", hosts["gw"].State, hosts["sw"].State, hosts["srv"].State)
+	}
+}
+
+func TestAnalyzeAt_ExecutionOnlyDependencyDoesNotMarkImpact(t *testing.T) {
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+	hostsCfg := []domain.Host{
+		{Name: "master"},
+		{Name: "exec-only-host"},
+		{Name: "notif-host"},
+		{Name: "mixed-host"},
+	}
+	servicesCfg := []domain.Service{
+		{HostName: "master", Description: "DB"},
+		{HostName: "exec-only-host", Description: "API"},
+		{HostName: "notif-host", Description: "WEB"},
+	}
+	hostDeps := []domain.HostDependency{
+		// Execution-only dependency: empty NotificationFailureCriteria must NEVER suppress alerts / mark IsImpact.
+		{HostName: "master", DependentHostName: "exec-only-host", ExecutionFailureCriteria: []string{"d", "u"}},
+		// Notification dependency: matches DOWN ("d").
+		{HostName: "master", DependentHostName: "notif-host", NotificationFailureCriteria: []string{"d"}},
+		// Two dependencies on the same (master -> mixed-host) edge: one execution-only, one notification.
+		{HostName: "master", DependentHostName: "mixed-host", ExecutionFailureCriteria: []string{"d"}},
+		{HostName: "master", DependentHostName: "mixed-host", NotificationFailureCriteria: []string{"d"}},
+	}
+	svcDeps := []domain.ServiceDependency{
+		// Execution-only service dependency: empty NotificationFailureCriteria must NOT mark IsImpact.
+		{
+			HostName:                    "master",
+			ServiceDescription:          "DB",
+			DependentHostName:           "exec-only-host",
+			DependentServiceDescription: "API",
+			ExecutionFailureCriteria:    []string{"c", "u"},
+		},
+		// Notification service dependency: matches CRITICAL ("c").
+		{
+			HostName:                    "master",
+			ServiceDescription:          "DB",
+			DependentHostName:           "notif-host",
+			DependentServiceDescription: "WEB",
+			NotificationFailureCriteria: []string{"c"},
+		},
+	}
+
+	g := New(hostsCfg, servicesCfg, hostDeps, svcDeps, nil)
+	hosts := map[string]*domain.HostStatus{
+		"master":         {Name: "master", State: domain.HostDown, StateType: domain.StateHard, LastHardState: domain.HostDown},
+		"exec-only-host": {Name: "exec-only-host", State: domain.HostDown, StateType: domain.StateHard, LastHardState: domain.HostDown},
+		"notif-host":     {Name: "notif-host", State: domain.HostDown, StateType: domain.StateHard, LastHardState: domain.HostDown},
+		"mixed-host":     {Name: "mixed-host", State: domain.HostDown, StateType: domain.StateHard, LastHardState: domain.HostDown},
+	}
+	services := map[domain.ServiceKey]*domain.ServiceStatus{
+		{HostName: "master", Description: "DB"}:          {HostName: "master", Description: "DB", State: domain.ServiceCritical},
+		{HostName: "exec-only-host", Description: "API"}: {HostName: "exec-only-host", Description: "API", State: domain.ServiceCritical},
+		{HostName: "notif-host", Description: "WEB"}:     {HostName: "notif-host", Description: "WEB", State: domain.ServiceCritical},
+	}
+
+	AnalyzeAt(g, hosts, services, nil, now)
+
+	if hosts["exec-only-host"].IsImpact || !hosts["exec-only-host"].IsProblem {
+		t.Fatalf("execution-only host dependency must not mark dependent as IsImpact: %+v", hosts["exec-only-host"])
+	}
+	if !hosts["notif-host"].IsImpact || hosts["notif-host"].IsProblem {
+		t.Fatalf("notification host dependency should mark dependent as IsImpact: %+v", hosts["notif-host"])
+	}
+	if !hosts["mixed-host"].IsImpact || hosts["mixed-host"].IsProblem {
+		t.Fatalf("mixed host dependency with matching notification criteria should mark IsImpact: %+v", hosts["mixed-host"])
+	}
+
+	// Keep hosts UP so only service dependencies drive service impact.
+	hosts["master"].State = domain.HostUp
+	hosts["exec-only-host"].State = domain.HostUp
+	hosts["notif-host"].State = domain.HostUp
+	hosts["mixed-host"].State = domain.HostUp
+	AnalyzeAt(g, hosts, services, nil, now)
+
+	execSvc := services[domain.ServiceKey{HostName: "exec-only-host", Description: "API"}]
+	if execSvc.IsImpact || !execSvc.IsProblem {
+		t.Fatalf("execution-only service dependency must not mark dependent as IsImpact: %+v", execSvc)
+	}
+	notifSvc := services[domain.ServiceKey{HostName: "notif-host", Description: "WEB"}]
+	if !notifSvc.IsImpact || notifSvc.IsProblem {
+		t.Fatalf("notification service dependency should mark dependent as IsImpact: %+v", notifSvc)
+	}
+}
+
+func TestUpdateHostReachability_SoftVsHardInvariants(t *testing.T) {
+	t0 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(time.Minute)
+	t2 := t0.Add(2 * time.Minute)
+
+	g := New(
+		[]domain.Host{
+			{Name: "gw"},
+			{Name: "child-hard", Parents: []string{"gw"}},
+			{Name: "child-soft", Parents: []string{"gw"}},
+		},
+		nil, nil, nil, nil,
+	)
+
+	origHardChange := t0
+	hosts := map[string]*domain.HostStatus{
+		"gw": {
+			Name: "gw", State: domain.HostDown, StateType: domain.StateHard,
+			LastHardState: domain.HostDown, LastStateChange: &origHardChange, LastHardStateChange: &origHardChange,
+		},
+		"child-hard": {
+			Name: "child-hard", State: domain.HostDown, StateType: domain.StateHard,
+			LastHardState: domain.HostDown, LastStateChange: &origHardChange, LastHardStateChange: &origHardChange,
+		},
+		"child-soft": {
+			Name: "child-soft", State: domain.HostDown, StateType: domain.StateSoft, Attempt: 1, MaxAttempts: 3,
+			LastHardState: domain.HostUp, LastStateChange: &origHardChange, LastHardStateChange: &origHardChange,
+		},
+	}
+
+	// Step 1: Parent is DOWN at t1.
+	res1 := AnalyzeAt(g, hosts, nil, nil, t1)
+	if len(res1.ChangedHosts) == 0 {
+		t.Fatal("expected changed hosts on reachability update")
+	}
+
+	// HARD host transitions DOWN -> UNREACHABLE with LastHardState and timestamps aligned.
+	chHard := hosts["child-hard"]
+	if chHard.State != domain.HostUnreachable || chHard.StateType != domain.StateHard || chHard.LastHardState != domain.HostUnreachable {
+		t.Fatalf("HARD child invariants broken: state=%s type=%s lastHard=%s", chHard.State, chHard.StateType, chHard.LastHardState)
+	}
+	if chHard.LastStateChange == nil || !chHard.LastStateChange.Equal(t1) || chHard.LastHardStateChange == nil || !chHard.LastHardStateChange.Equal(t1) {
+		t.Fatalf("HARD child timestamps not updated: lastChange=%v lastHardChange=%v", chHard.LastStateChange, chHard.LastHardStateChange)
+	}
+
+	// SOFT host transitions SOFT DOWN -> SOFT UNREACHABLE while preserving StateSoft, LastHardState=HostUp, and LastHardStateChange=t0.
+	chSoft := hosts["child-soft"]
+	if chSoft.State != domain.HostUnreachable || chSoft.StateType != domain.StateSoft || chSoft.LastHardState != domain.HostUp {
+		t.Fatalf("SOFT child invariants broken: state=%s type=%s lastHard=%s", chSoft.State, chSoft.StateType, chSoft.LastHardState)
+	}
+	if chSoft.LastStateChange == nil || !chSoft.LastStateChange.Equal(t1) {
+		t.Fatalf("SOFT child LastStateChange = %v, want %v", chSoft.LastStateChange, t1)
+	}
+	if chSoft.LastHardStateChange == nil || !chSoft.LastHardStateChange.Equal(t0) {
+		t.Fatalf("SOFT child LastHardStateChange must remain %v, got %v", t0, chSoft.LastHardStateChange)
+	}
+
+	// Step 2: Parent recovers at t2 -> HARD child flips back UNREACHABLE -> DOWN and promotes to root problem.
+	hosts["gw"].State = domain.HostUp
+	hosts["gw"].LastHardState = domain.HostUp
+	res2 := AnalyzeAt(g, hosts, nil, nil, t2)
+	if chHard.State != domain.HostDown || chHard.LastHardState != domain.HostDown || !chHard.IsProblem || chHard.IsImpact {
+		t.Fatalf("HARD child failed to promote back to DOWN root problem: %+v", chHard)
+	}
+	if chHard.LastHardStateChange == nil || !chHard.LastHardStateChange.Equal(t2) {
+		t.Fatalf("HARD child LastHardStateChange = %v, want %v", chHard.LastHardStateChange, t2)
+	}
+	if chSoft.State != domain.HostDown || chSoft.StateType != domain.StateSoft || chSoft.LastHardState != domain.HostUp {
+		t.Fatalf("SOFT child invariants broken after parent recovery: state=%s type=%s lastHard=%s", chSoft.State, chSoft.StateType, chSoft.LastHardState)
+	}
+	if chSoft.LastHardStateChange == nil || !chSoft.LastHardStateChange.Equal(t0) {
+		t.Fatalf("SOFT child LastHardStateChange corrupted on parent recovery: %v", chSoft.LastHardStateChange)
+	}
+	foundHard := false
+	for _, h := range res2.ChangedHosts {
+		if h == "child-hard" {
+			foundHard = true
+		}
+	}
+	if !foundHard {
+		t.Fatalf("expected child-hard in ChangedHosts after parent recovery, got %v", res2.ChangedHosts)
 	}
 }

@@ -62,7 +62,7 @@ func (b *syncBench) run(name, dir string, during func(*Daemon)) {
 	if during != nil {
 		during(arb)
 	}
-	arb.releaseLeaderLease()
+	arb.releaseLeaderLease(context.Background())
 }
 
 // want checks the content of files both on disk and in the database; "" means absent.

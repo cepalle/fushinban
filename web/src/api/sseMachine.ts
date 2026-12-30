@@ -25,9 +25,15 @@ export const RESYNC_QUERY_KEYS: readonly (readonly string[])[] = [
   ['overview'],
   ['problems'],
   ['hosts'],
+  ['host'],
   ['services'],
+  ['service'],
   ['history'],
   ['impact-graph'],
+  ['topology'],
+  ['contact-downtimes'],
+  ['config'],
+  ['perfdata'],
 ];
 
 export interface SseModel {

@@ -101,6 +101,10 @@ func MetricsHandler(token string, opts AuthOptions, info func() domain.DaemonInf
 		return asDaemon
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if opts.RequireMTLS && !hasVerifiedMTLS(r) {
+			WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "mTLS client certificate required"})
+			return
+		}
 		if ValidMetricsToken(r, opts.MetricsToken) {
 			serve.ServeHTTP(w, r)
 			return
