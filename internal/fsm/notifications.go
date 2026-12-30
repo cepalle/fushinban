@@ -12,6 +12,9 @@ func canSendBaseNotification(enabled, inDowntime bool, period string, ctx EvalCo
 	if !enabled || inDowntime {
 		return false
 	}
+	if ctx.EnableNotifications != nil && !*ctx.EnableNotifications {
+		return false
+	}
 	if ctx.Periods != nil && !ctx.Periods.IsActive(period, now) {
 		return false
 	}
@@ -127,7 +130,7 @@ func evalNotification(
 	}
 
 	// Cheap O(1) fast-path guards BEFORE timeperiod evaluation (skips 99%+ of healthy checks).
-	if !in.notificationsEnabled || in.inDowntime || in.flapping {
+	if !in.notificationsEnabled || in.inDowntime || in.flapping || (ctx.EnableNotifications != nil && !*ctx.EnableNotifications) {
 		return nil
 	}
 	if in.isHealthy {

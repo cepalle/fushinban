@@ -111,7 +111,130 @@ func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuil
 		})
 	}
 
+	cfg.GlobalSettings = parseGlobalSettings(raw.GlobalSettings, func(msg string) {
+		b.issues = append(b.issues, ValidationIssue{
+			Severity: "error",
+			Object:   "global",
+			Message:  msg,
+		})
+	})
+
 	return b
+}
+
+func parseGlobalBool(settings map[string]string, key string, onErr func(msg string)) *bool {
+	raw, ok := settings[key]
+	if !ok {
+		return nil
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	var v bool
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes", "on":
+		v = true
+	case "0", "false", "no", "off":
+		v = false
+	default:
+		if onErr != nil {
+			onErr(fmt.Sprintf("invalid boolean for global directive %s: %q", key, raw))
+		}
+		return nil
+	}
+	return &v
+}
+
+// parseGlobalTimeout parses a Nagios/Shinken global timeout directive.
+// Per Nagios specification, numeric timeouts are always in seconds (never
+// scaled by interval_length); Go duration strings (e.g. "30s", "2m") are also accepted.
+func parseGlobalTimeout(settings map[string]string, key string, onErr func(msg string)) time.Duration {
+	raw := strings.TrimSpace(settings[key])
+	if raw == "" {
+		return 0
+	}
+	if strings.ContainsAny(raw, "smhuµn") {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < 0 {
+			if onErr != nil {
+				onErr(fmt.Sprintf("invalid duration for global directive %s: %q", key, raw))
+			}
+			return 0
+		}
+		return d
+	}
+	n, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+		if onErr != nil {
+			onErr(fmt.Sprintf("invalid seconds value for global directive %s: %q", key, raw))
+		}
+		return 0
+	}
+	product := n * float64(time.Second)
+	if math.IsNaN(product) || math.IsInf(product, 0) || product >= float64(math.MaxInt64) {
+		if onErr != nil {
+			onErr(fmt.Sprintf("duration overflow for global directive %s: %q", key, raw))
+		}
+		return 0
+	}
+	return time.Duration(product)
+}
+
+func parseGlobalSettings(settings map[string]string, onErr func(msg string)) domain.GlobalSettings {
+	if len(settings) == 0 {
+		return domain.GlobalSettings{}
+	}
+	return domain.GlobalSettings{
+		EnableNotifications:        parseGlobalBool(settings, "enable_notifications", onErr),
+		EnableEventHandlers:        parseGlobalBool(settings, "enable_event_handlers", onErr),
+		EnableFlapDetection:        parseGlobalBool(settings, "enable_flap_detection", onErr),
+		ExecuteHostChecks:          parseGlobalBool(settings, "execute_host_checks", onErr),
+		ExecuteServiceChecks:       parseGlobalBool(settings, "execute_service_checks", onErr),
+		AcceptPassiveHostChecks:    parseGlobalBool(settings, "accept_passive_host_checks", onErr),
+		AcceptPassiveServiceChecks: parseGlobalBool(settings, "accept_passive_service_checks", onErr),
+		CheckHostFreshness:         parseGlobalBool(settings, "check_host_freshness", onErr),
+		CheckServiceFreshness:      parseGlobalBool(settings, "check_service_freshness", onErr),
+		ProcessPerformanceData:     parseGlobalBool(settings, "process_performance_data", onErr),
+		ObsessOverHosts:            parseGlobalBool(settings, "obsess_over_hosts", onErr),
+		ObsessOverServices:         parseGlobalBool(settings, "obsess_over_services", onErr),
+		HostCheckTimeout:           parseGlobalTimeout(settings, "host_check_timeout", onErr),
+		ServiceCheckTimeout:        parseGlobalTimeout(settings, "service_check_timeout", onErr),
+		NotificationTimeout:        parseGlobalTimeout(settings, "notification_timeout", onErr),
+		EventHandlerTimeout:        parseGlobalTimeout(settings, "event_handler_timeout", onErr),
+		CachedHostCheckHorizon:     parseGlobalTimeout(settings, "cached_host_check_horizon", onErr),
+		IllegalObjectNameChars:     settings["illegal_object_name_chars"],
+		IllegalMacroOutputChars:    settings["illegal_macro_output_chars"],
+		UseRegexpMatching:          parseGlobalBool(settings, "use_regexp_matching", onErr),
+		UseTrueRegexpMatching:      parseGlobalBool(settings, "use_true_regexp_matching", onErr),
+		EnableEnvironmentMacros:    parseGlobalBool(settings, "enable_environment_macros", onErr),
+		PassiveHostChecksAreSoft:   parseGlobalBool(settings, "passive_host_checks_are_soft", onErr),
+		TranslatePassiveHostChecks: parseGlobalBool(settings, "translate_passive_host_checks", onErr),
+		GlobalHostEventHandler:     strings.TrimSpace(settings["global_host_event_handler"]),
+		GlobalServiceEventHandler:  strings.TrimSpace(settings["global_service_event_handler"]),
+		OCSPCommand:                strings.TrimSpace(settings["ocsp_command"]),
+		OCHPCommand:                strings.TrimSpace(settings["ochp_command"]),
+	}
+}
+
+func getBoolPtr(b *RawBlock, key string, onErr func(msg string)) *bool {
+	raw := getStr(b, key)
+	if raw == "" {
+		return nil
+	}
+	var v bool
+	switch strings.ToLower(raw) {
+	case "1", "true", "yes", "on":
+		v = true
+	case "0", "false", "no", "off":
+		v = false
+	default:
+		if onErr != nil {
+			onErr(fmt.Sprintf("invalid boolean for %s: %q", key, raw))
+		}
+		return nil
+	}
+	return &v
 }
 
 func (b *objectBuilder) build(blocks []*RawBlock) (*CompiledConfig, []ValidationIssue, []ValidationIssue) {
@@ -126,6 +249,9 @@ func (b *objectBuilder) build(blocks []*RawBlock) (*CompiledConfig, []Validation
 	// Pre-index hosts & inherited templates once for O(1)/O(|matched|) target expansion,
 	// then immediately release HostInheritedTemplates so compiled configs don't retain per-host template maps.
 	b.targetIdx = newHostTargetIndex(b.cfg)
+	b.targetIdx.onErr = func(msg string) {
+		b.issues = append(b.issues, ValidationIssue{Severity: "error", Object: "target_matcher", Message: msg})
+	}
 	b.cfg.HostInheritedTemplates = nil
 
 	// Pass 3: Services (target expansion, duplicate_foreach, bp_rule, servicegroup linking).

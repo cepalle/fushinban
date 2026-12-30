@@ -108,7 +108,14 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	return serveDaemonWithContext(ctx, *listen, arb.Handler(), serverTLS, pprofCfg, nil, arb.Run, nil, logger, "arbiter", *name)
+	return serveDaemonWithContext(ctx, *listen, arb.Handler(), serverTLS, pprofCfg, nil, func(runCtx context.Context) error {
+		stopSIGHUP := startSIGHUPReloader(runCtx, logger, func(rCtx context.Context) (string, error) {
+			resp, rErr := arb.Reload(rCtx)
+			return resp.Message, rErr
+		})
+		defer stopSIGHUP()
+		return arb.Run(runCtx)
+	}, nil, logger, "arbiter", *name)
 }
 
 func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -119,6 +126,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7768"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "scheduler-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7768), "advertised port")
+	spare := fs.Bool("spare", envBool("SHINKEN_SPARE", false), "run as standby spare scheduler (failover membership is driven by Arbiter config)")
 	heartbeatLeaseTTL := fs.Duration("heartbeat-lease-ttl", envDuration("SHINKEN_HEARTBEAT_LEASE_TTL", 0), "arbiter heartbeat lease TTL before passive step-down (0=daemon default)")
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
 	dbCfg := addDBFlags(fs, false)
@@ -163,6 +171,9 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	}
 	defer pgStore.Close()
 
+	if *spare {
+		logger.Info("scheduler started with --spare hint (active/standby failover is controlled by Arbiter config)", "name", *name, "realm", *realm)
+	}
 	sched, err := scheduler.New(scheduler.Options{
 		Name:                       *name,
 		Realm:                      *realm,
@@ -209,6 +220,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "poller-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7771), "advertised port")
 	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "worker count")
+	tags := fs.String("tags", envStr("SHINKEN_TAGS", ""), "comma-separated poller_tag values (empty=untagged checks, Any=all)")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
 	plugCfg := addPluginExecutionFlags(fs)
@@ -261,6 +273,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		AuthOptions:  authOpts,
 		Version:      version,
 		Workers:      *workers,
+		Tags:         splitCSV(*tags),
 		DrainTimeout: *drainTimeout,
 		Runner:       runner,
 		Logger:       logger,
@@ -282,6 +295,7 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "reactionner-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7769), "advertised port")
 	workers := fs.Int("workers", envInt("SHINKEN_REACTIONNER_WORKERS", 16), "worker count")
+	tags := fs.String("tags", envStr("SHINKEN_TAGS", ""), "comma-separated reactionner_tag values (empty=untagged actions, Any=all)")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
 	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external notification/remediation binaries")
@@ -335,6 +349,7 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 		AuthOptions:  authOpts,
 		Version:      version,
 		Workers:      *workers,
+		Tags:         splitCSV(*tags),
 		DrainTimeout: *drainTimeout,
 		Notifier:     notifier,
 		Logger:       logger,
@@ -357,6 +372,7 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7773), "advertised port")
 	nscaCfg := addNSCAFlags(fs)
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
+	checkResultPath := fs.String("check-result-path", envStr("SHINKEN_CHECK_RESULT_PATH", ""), "optional Nagios check_result_path spool directory to watch")
 	rpcSec := addRPCSecurityFlags(fs)
 	pprofCfg := addPprofFlags(fs)
 
@@ -386,21 +402,23 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	applyRuntimeMemLimit(logger)
 
 	recv, err := receiver.New(receiver.Options{
-		Name:             *name,
-		Realm:            *realm,
-		Address:          *advAddr,
-		Port:             *advPort,
-		NSCAAddr:         nscaCfg.Addr,
-		NSCAPassword:     nscaCfg.Password,
-		NSCAEncryption:   resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password),
-		NSCAAllowedCIDRs: nscaAllowedCIDRs,
-		NSCATLSConfig:    nscaTLS,
-		CommandFile:      *cmdFile,
-		Token:            rpcSec.Token,
-		TLS:              *rpcSec.TLS,
-		AuthOptions:      authOpts,
-		Version:          version,
-		Logger:           logger,
+		Name:              *name,
+		Realm:             *realm,
+		Address:           *advAddr,
+		Port:              *advPort,
+		NSCAAddr:          nscaCfg.Addr,
+		NSCAPassword:      nscaCfg.Password,
+		NSCAEncryption:    resolveNSCAEncryption(nscaCfg.Encryption, nscaCfg.Password),
+		NSCAAllowedCIDRs:  nscaAllowedCIDRs,
+		NSCATLSConfig:     nscaTLS,
+		LegacyStaticXORIV: nscaCfg.LegacyStaticXORIV,
+		CommandFile:       *cmdFile,
+		CheckResultPath:   *checkResultPath,
+		Token:             rpcSec.Token,
+		TLS:               *rpcSec.TLS,
+		AuthOptions:       authOpts,
+		Version:           version,
+		Logger:            logger,
 	})
 	if err != nil {
 		return err
@@ -416,6 +434,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
 	name := fs.String("name", envStr("SHINKEN_NAME", "broker-1"), "daemon name")
 	realm := fs.String("realm", envStr("SHINKEN_REALM", "All"), "realm")
+	realmFilter := fs.Bool("broker-realm-filter", envBool("SHINKEN_BROKER_REALM_FILTER", false), "restrict broker ingestion to schedulers matching --realm / HostedRealms")
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7772"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "broker-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7772), "advertised port")
@@ -490,23 +509,24 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	defer st.Close()
 
 	brk, err := broker.New(broker.Options{
-		Name:              *name,
-		Realm:             *realm,
-		Address:           *advAddr,
-		Port:              *advPort,
-		ArbiterURL:        *arbURL,
-		ArbiterURLs:       arbURLs,
-		IngestLeaseTTL:    *ingestLeaseTTL,
-		EnabledModules:    enabledModules,
-		ModuleConfigs:     moduleConfigs,
-		RetentionPolicy:   retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != ""),
-		RetentionInterval: retCfg.Interval,
-		Token:             rpcSec.Token,
-		TLS:               *rpcSec.TLS,
-		AuthOptions:       authOpts,
-		Version:           version,
-		Store:             st,
-		Logger:            logger,
+		Name:               *name,
+		Realm:              *realm,
+		RealmFilterEnabled: *realmFilter,
+		Address:            *advAddr,
+		Port:               *advPort,
+		ArbiterURL:         *arbURL,
+		ArbiterURLs:        arbURLs,
+		IngestLeaseTTL:     *ingestLeaseTTL,
+		EnabledModules:     enabledModules,
+		ModuleConfigs:      moduleConfigs,
+		RetentionPolicy:    retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != ""),
+		RetentionInterval:  retCfg.Interval,
+		Token:              rpcSec.Token,
+		TLS:                *rpcSec.TLS,
+		AuthOptions:        authOpts,
+		Version:            version,
+		Store:              st,
+		Logger:             logger,
 	})
 	if err != nil {
 		return err
@@ -541,11 +561,16 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	cleanupListeners = append(cleanupListeners, apiLn)
 
 	var auxListeners []managedAuxListener
-	if lsLn, lsAux, err := setupLivestatusAuxListener(ctx, lsCfg, lsAllowedCIDRs, lsTLS, st, logger); err != nil {
+	lsStore := brk.LivestatusStore()
+	lsCmdExec := brk.LivestatusCommandExecutor()
+	if lsLn, lsAux, err := setupLivestatusAuxListener(ctx, lsCfg, lsAllowedCIDRs, lsTLS, lsStore, lsCmdExec, logger); err != nil {
 		return err
 	} else if lsAux != nil {
 		cleanupListeners = append(cleanupListeners, lsLn)
 		auxListeners = append(auxListeners, *lsAux)
+	}
+	if lsUnixAux := setupLivestatusUnixAuxListener(lsCfg, lsStore, lsCmdExec, logger); lsUnixAux != nil {
+		auxListeners = append(auxListeners, *lsUnixAux)
 	}
 
 	rpcSrv := newHTTPServer(*listen, brk.Handler(), serverTLS)

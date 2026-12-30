@@ -20,12 +20,12 @@ Licensed under **GNU AGPL v3.0 or later (`AGPL-3.0-or-later`)** — see [LICENSE
 
 ## Why Shinken-Go?
 
-- **Drop-In Nagios 3/4 & Shinken 2.x Compatibility** — Load existing `.cfg` monitoring topologies directly (templates, nested groups, wildcards, date exceptions, macros, threshold ranges, 57 classic `nagios.cmd` commands, Livestatus, NSCA v3, NRPE v2), convert them automatically, and import legacy state, logs, and metrics without data loss.
+- **Drop-In Nagios 3/4 & Shinken 2.x Compatibility** — Load existing `.cfg` monitoring topologies directly (templates, nested groups, wildcards, regex RE2, date exceptions, macros, threshold ranges, 118 classic `nagios.cmd` commands, 17-table Livestatus with Unix socket / `StatsGroupBy` / `AuthUser` / `COMMAND`, NSCA v2/v3, NRPE v2, `check_result_path`, `ws-arbiter`), convert them automatically, and import legacy state, logs, and metrics without data loss.
 - **One Lightweight Binary & Pre-Compiled Releases** — Fast startup, low memory footprint, no runtime interpreter needed, and ready-to-run downloads for Linux, Windows, and macOS (`amd64` / `arm64`).
 - **Built-In High Availability** — Run everything on a single server or deploy an active/spare cluster with automatic failover, preserved acknowledgements and downtimes, durable alert delivery, and graceful restarts.
-- **Modern NOC Web Console** — Real-time status updates, root-cause and business-impact visualization, a live `.cfg` editor with safe validation before applying changes, diff preview, and 1-click rollback.
-- **Ready-to-Use Probes, Packs & Discovery** — Built-in checks (`http`, `tcp`, `dns`, `tls`, `icmp`, `snmp`, `nrpe`), 6 embedded monitoring packs, network discovery rules, and safe declarative triggers.
-- **Enterprise Security by Default** — Role-based access control (`admin` / `operator` / `viewer`) with secret hiding for viewers, OIDC/OAuth2 SSO, HTTPS/mTLS transport encryption, CSRF protection, and isolated plugin execution.
+- **Modern NOC Web Console** — Real-time status updates, root-cause and business-impact visualization, global search (`Ctrl+K`/`/`), NOC Wall Mode, bulk actions (recheck/ack/downtime), `hostgroup`/`servicegroup`/`realm` filters, perfdata zoom & CSV export, `hostescalations` view, live `.cfg` editor with safe validation, diff preview, 1-click rollback, and Apply-to-Config from Discovery.
+- **Ready-to-Use Probes, Packs & Discovery** — Built-in checks (`http`, `tcp`, `dns`, `tls`, `icmp`, `snmp` v1/v2c, `nrpe`, `smtp`, `ssh`), 12 embedded monitoring packs, network discovery rules, and safe declarative triggers.
+- **Enterprise Security by Default** — Role-based access control (`admin` / `operator` / `viewer`) with optional contact-scoped visibility (`contact_name`) and secret hiding for viewers, OIDC/OAuth2 SSO, HTTPS/mTLS transport encryption, CSRF protection, and isolated plugin execution.
 
 ---
 
@@ -60,7 +60,7 @@ docker compose up -d
 - **Web Console:** http://localhost:8085 (default local login: `admin` / `shinken-admin` — override with `SHINKEN_ADMIN_USER` / `SHINKEN_ADMIN_PASSWORD`)
 - **API & Health:** http://localhost:8090 (`/healthz`, `/readyz`, `/metrics`)
 - **Livestatus TCP:** `localhost:6557`
-- **NSCA v3 Passive Receiver:** `localhost:5667`
+- **NSCA v2/v3 Passive Receiver:** `localhost:5667`
 
 To launch the full multi-node High Availability cluster instead:
 
@@ -82,12 +82,12 @@ You can also install from the bundled chart directory (`deploy/helm/shinken-go`)
 ## Key Features
 
 - **Root-Cause & Business Impact Analysis** — Distinguishes true root outages from downstream impacts using host `parents`, service dependencies, and `bp_rule` expressions (`&`, `|`, `!`, `N of: ...`, globs) to cut alert noise and escalate business criticality automatically.
-- **All 4 Shinken Modulations** — Dynamically adjust monitoring behavior by timeperiod with `checkmodulation`, `resultmodulation`, `businessimpactmodulation`, and `macromodulation`.
+- **All 4 Shinken Modulations** — Dynamically adjust monitoring behavior by timeperiod with `checkmodulation` (incl. `check_interval`, `retry_interval`, `max_check_attempts`), `resultmodulation` (incl. `exit_codes_translate`, `critical_is_warning`), `businessimpactmodulation`, and `macromodulation`.
 - **Safe Declarative Triggers** — Transform check results, add metrics, or adjust business impact with simple declarative expressions — no arbitrary scripting required.
-- **Flexible Alerting & Maintenance Windows** — Route notifications through multiple `notificationway` channels per contact (email, webhook, log) filtered by timeperiod and minimum business impact, and silence alerts for an individual on-call contact with Contact Downtimes.
+- **Flexible Alerting & Maintenance Windows** — Route notifications through multiple `notificationway` channels per contact (email with `PLAIN`/`LOGIN` + `--html` multipart, webhook with custom `--header` + HMAC-SHA256 `--secret`, log) filtered by timeperiod and minimum business impact, and silence alerts for an individual on-call contact with Contact Downtimes.
 - **Auto-Remediation Event Handlers** — Trigger built-in webhook/log actions or approved external scripts automatically on state transitions and recoveries.
 - **Live Config Editor & 1-Click Rollback** — Edit `.cfg` files directly in the Web Console. Every save is validated before replacing active files, conflict-protected when multiple admins work together, diffed line by line, and reversible in one click.
-- **Built-In Checks & Standard Protocols** — Ready to use without any plugin to install: web pages, JSON APIs, ports, DNS, certificates, ping, SNMP, NRPE, mail and SSH servers, Redis, databases and status pages, plus your resources at AWS, Google Cloud, OVHcloud, Azure, Scaleway, and Cloudflare. Also receives passive results over HTTP and encrypted NSCA (`:5667`), accepts 57 classic `nagios.cmd` commands, answers Livestatus queries (HTTP and TCP `:6557`), and discovers the machines of a network.
+- **Built-In Checks & Standard Protocols** — Ready to use without any plugin to install: web pages, JSON APIs, ports, DNS, certificates, ping, SNMPv1/v2c/v3 USM, NRPE v2, mail and SSH servers, Redis, databases and status pages, plus your resources at AWS, Google Cloud, OVHcloud, Azure, Scaleway, and Cloudflare. Also receives passive results over HTTP, `ws-arbiter` (`/push_check_result`, `/push_host_status`), `check_result_path` spool files, and NSCA v2/v3 (`:5667`, XOR/CRC32 and opt-in Rijndael/AES-CFB modes `14`/`15`/`16`), accepts 118 classic `nagios.cmd` commands, answers Livestatus queries (17 tables over HTTP, TCP `:6557`, or Unix socket `--livestatus-socket`), integrates natively with Linux systemd (`sd_notify` + `deploy/systemd/`), and discovers the machines of a network.
 - **Automatic Metrics Rollups & Retention** — Keeps fine-grained recent metrics alongside automatic hourly rollups for fast multi-week/multi-month charts, with configurable retention periods for metrics, alert history, notifications, and audit logs.
 - **SSO, Access Control & Encryption** — Local login with per-IP rate limiting, OIDC/OAuth2 Single Sign-On with group-to-role mapping, `admin` / `operator` / `viewer` roles, optional HTTPS and inter-node mTLS, and safe network restrictions for probes, webhooks, discovery, Livestatus, and NSCA.
 
@@ -104,7 +104,7 @@ Twelve ready-to-use packs are included and can be extended with custom packs via
 | `postgresql` | Database | Availability, connections, replication lag, long transactions (directly or through NRPE), port 5432 discovery |
 | `redis` | Cache | Latency, connections, memory, persistence (directly or through NRPE), port 6379 discovery |
 | `kubernetes` | Cloud | `/healthz`, `/readyz`, `/livez` HTTPS probes, API server TLS cert expiry, port 6443 discovery |
-| `snmp-network` | Network | SNMPv2c uptime, interface & CPU checks, ICMP reachability, port 161 discovery |
+| `snmp-network` | Network | SNMPv1/v2c/v3 USM uptime, interface & CPU checks, ICMP reachability, port 161 discovery |
 | `cloud-aws` | Cloud | Account access, EC2 instances, RDS databases, CloudWatch metrics, and S3 buckets |
 | `cloud-gcp` | Cloud | Google Cloud incidents, Compute Engine, Cloud SQL, Cloud Storage, and Cloud Monitoring metrics |
 | `cloud-ovh` | Cloud | OVHcloud incidents, Public Cloud instances, managed databases and Kubernetes, dedicated servers, VPS, and domain expiry |
@@ -114,7 +114,10 @@ Twelve ready-to-use packs are included and can be extended with custom packs via
 
 ```bash
 shinken packs list
+shinken packs search redis
+shinken packs info redis
 shinken packs install redis --config-dir ./configs/demo
+shinken packs uninstall redis --config-dir ./configs/demo
 ```
 
 The cloud packs read their credentials from environment variables: see [Cloud checks](https://cepalle.github.io/shinken-go/docs.html#cloud-checks).
@@ -125,14 +128,22 @@ The cloud packs read their credentials from environment variables: see [Cloud ch
 
 | Area | Supported Capabilities |
 | --- | --- |
-| **Config Files & Syntax** | `nagios.cfg`, `shinken.cfg`, multiple `resource_file=`, recursive `cfg_dir=`, `\` line continuations, brace-on-next-line syntax, `interval_length=60` scaling, `display_name`, `pager`, `initial_state`, plus 19 standard global directives |
-| **Inheritance & Targeting** | Multi-template `register 0` / `use a,b`, additive `+` lists, `null` cancellations, nested `hostgroup_members` / `servicegroup_members` / `contactgroup_members` with cycle detection, wildcards (`web-*`, `db-?`, `!staging-*`), host-template service attachment, `duplicate_foreach` |
-| **Timeperiods & Exceptions** | Exact dates (`2026-12-25`), calendar ranges, month-day ranges with year wrap-around, negative month-days (`february -1`), `day 1` / `day -1`, monthless nth weekdays (`monday 1`, `friday -1`), `/ N` skip intervals, DST-safe transitions, `00:00-00:00` disabled ranges |
-| **Macros** | Standard macros (`$CONTACTPAGER$`, `$TIMET$`, `$HOSTDURATION$`/`$SERVICEDURATION$`, `$HOSTNOTES*$`, `$SERVICENOTES*$`, `$HOSTPERFDATA$`, `$SERVICEPERFDATA$`, `$LONG*OUTPUT$`, `$LAST*STATE*$`, `$HOSTDISPLAYNAME$`) and live on-demand macros (`$HOSTSTATE:other$`, `$SERVICESTATE:host:svc$`, `$_HOSTVAR:other$`, `$_SERVICEVAR:host:svc$`) |
-| **Monitoring Engine** | `check_freshness` / `freshness_threshold`, `stalking_options`, `flap_detection_options`, `notification_options` (`f`/`u`/`r`), normal (`sticky=1`) and sticky (`sticky=2`) expiring acknowledgements, `bp_rule`, all 4 modulations, declarative triggers |
-| **Plugins & Thresholds** | Standard Nagios range thresholds (`10`, `10:`, `~:10`, `10:20`, `@10:20`, floats, negatives), `check_http -e` status lists, `check_icmp`/`check_ping`, `check_snmp` (incl. `Counter64`), `check_nrpe` v2, and `U` perfdata values |
-| **Protocols & Commands** | 57 classic `nagios.cmd` external commands, Livestatus LQL (`~~`, `!~~`, `=~`, `!=~`, `Negate:`, `StatsNegate:`, `Sort:`, `Offset:`, `Separators:`, `custom_variables`, `log`, `status`), binary NSCA v3 (`:5667`) with CIDR allowlist, optional TLS/mTLS & replay protection |
-| **Zero-Loss Migration** | Automated config conversion (`shinken migrate-config`, Web Console importer, API) and idempotent import of `retention.dat`, `nagios.log` archives, and `perfdata.log` (`shinken import-legacy-data`) |
+| **Config Files & Syntax** | `nagios.cfg`, `shinken.cfg`, multiple `resource_file=`, recursive `cfg_dir=`, `\` line continuations, brace-on-next-line syntax, `interval_length=60` scaling, `display_name`, `pager`, `initial_state`, plus 28 runtime-enforced global directives (`GlobalSettings`) |
+| **Inheritance & Targeting** | Multi-template `register 0` / `use a,b`, additive `+` lists (incl. key-prefix `+dir` and cross-alias merging), `null` cancellations, nested `hostgroup_members` / `servicegroup_members` / `contactgroup_members` with cycle detection, glob wildcards (`web-*`, `db-?`, `!staging-*`) & RE2 regex (`use_regexp_matching`, `use_true_regexp_matching`), `serviceescalation` `service_description` expansion, `servicegroup_name` on deps/escalations, implicit host→service `notification_period`/`notification_interval` inheritance, host-template service attachment, `duplicate_foreach` |
+| **Timeperiods & Exceptions** | Exact dates (`2026-12-25`), calendar ranges, month-day ranges with year wrap-around, negative month-days (`february -1`), `day 1` / `day -1`, monthless nth weekdays (`monday 1`, `friday -1`), `/ N` skip intervals (incl. nth weekdays), extended empty-range exceptions, DST-safe transitions, `00:00-00:00` disabled ranges |
+| **Macros** | Standard macros (`$CONTACTPAGER$`, `$TIMET$`, `$HOSTDURATION$`/`$SERVICEDURATION$`, `$HOSTNOTES*$`, `$SERVICENOTES*$`, `$HOSTPERFDATA$`, `$SERVICEPERFDATA$`, `$LONG*OUTPUT$`, `$LAST*STATE*$`, `$HOSTDISPLAYNAME$`), summary macros (`$TOTALHOSTSUP$`, etc.), group/ack/timing/perf macros, live on-demand macros (`$HOSTSTATE:other$`, `$SERVICESTATE:host:svc$`, `$_HOSTVAR:other$`, `$_SERVICEVAR:host:svc$`, plus group aggregation `$SERVICESTATE:group:svc$`), `StripIllegalChars`, and `BuildEnvMacros` (`NAGIOS_*`/`SHINKEN_*`) |
+| **Monitoring Engine** | `check_freshness` / `freshness_threshold`, `stalking_options`, `flap_detection_options`, `notification_options` (`f`/`u`/`r`), normal (`sticky=1`) and sticky (`sticky=2`) expiring acknowledgements, custom-date downtimes, `bp_rule`, all 4 modulations (incl. `exit_codes_translate`, `critical_is_warning`, check interval overrides), declarative triggers (incl. `contains()`, `lower()`, `upper()`, `abs()`), bounded adaptive workers (`min_workers`/`max_workers`/`processes_by_worker`), `max_check_age`, `data_timeout`, `manage_arbiters`, `SIGHUP` hot reload (Unix), native Linux systemd `sd_notify` (`READY=1`/`RELOADING=1`/`STOPPING=1`/`WATCHDOG=1`) |
+| **Plugins & Thresholds** | Standard Nagios range thresholds (`10`, `10:`, `~:10`, `10:20`, `@10:20`, floats, negatives), `check_http` (`-r`/`-R`/`-P`/`-T`/`-a`/`-H`/`-I`/`--sni`/`-j`/`--header`, `-e` status lists), `check_tcp` (`-s`/`-e`/`-q`/`-S`/`-k`), `check_dns` (`-s`/`-q`/`-A`), `check_smtp` (`-A`/`-U`/`-P`/`-C`), `check_ssh` (`-r`), `check_icmp`/`check_ping`, pure-Go `check_snmp` (`-P 1\|2c\|3`, USM `noAuthNoPriv`/`authNoPriv`/`authPriv`, `MD5`/`SHA`/`SHA256`, `AES`/`DES`, `-E`, `-n`, `Counter64`), `check_nrpe` v2, and `U` perfdata values |
+| **Protocols & Commands** | 118 classic `nagios.cmd` external commands, Livestatus LQL (17 tables, `StatsGroupBy`, `sum`/`min`/`max`/`avg`, `AuthUser`, `COMMAND`, `Localtime`, `wrapped_json`, `~~`, `!~~`, `=~`, `!=~`, `Negate:`, `StatsNegate:`, `Sort:`, `Offset:`, `Separators:`, `custom_variables`, Unix socket `--livestatus-socket`), passive ingestion via HTTP / `ws-arbiter` (`/push_check_result`, `/push_host_status`) / `check_result_path`, binary NSCA v2/v3 (`:5667`, modes `0`/`1`, opt-in Rijndael/AES-CFB `14`/`15`/`16`, opt-in `--nsca-legacy-static-xor-iv`, CIDR allowlist, TLS >= 1.2 recommended & replay protection) |
+| **Zero-Loss Migration** | Automated config conversion (`shinken migrate-config`, Web Console importer, API) and idempotent import of `retention.dat`, `nagios.log` archives, `perfdata.log`, Graphite Whisper (`--whisper-files`), and RRDtool XML (`--rrd-xml-files` from `rrdtool dump`) via `shinken import-legacy-data` |
+
+### Known Limitations & Deliberate Adaptations
+
+- **No multi-hop `satellitelinks`** or **inbound-free `passive` satellite mode** (Arbiters initiate RPC HTTP/mTLS connections directly).
+- **No arbitrary Python `triggers.d` runtime** (replaced by the safe declarative trigger DSL with `contains()`, `lower()`, `upper()`, and `abs()`).
+- **No NRPE ADH ciphers** (blocked by Go `crypto/tls` for security; use TLS >= 1.2 X.509, `-k`, or `-n`).
+- **No raw binary RRD import** (convert with `rrdtool dump` and pass `--rrd-xml-files`; Graphite Whisper `.wsp` imports directly via `--whisper-files`).
+- **No native LDAP / Active Directory auth module** (replaced by local DB RBAC, legacy `htpasswd` via `--htpasswd-file` / `SHINKEN_HTPASSWD_FILE`, and OIDC/OAuth2 SSO).
 
 ---
 
@@ -165,6 +176,8 @@ shinken import-legacy-data \
   --retention-file /path/to/retention.dat \
   --log-files /path/to/nagios.log,/path/to/archives \
   --perfdata-files /path/to/perfdata \
+  --whisper-files /path/to/whisper \
+  --rrd-xml-files /path/to/rrd-dumps \
   --run-rollups=true
 ```
 
@@ -173,11 +186,12 @@ You can also upload or paste legacy `.cfg` files directly in **Web Console → C
 | Legacy Artifact | What Shinken-Go Does |
 | --- | --- |
 | `check_ping` / `check_icmp` | Converted to built-in ICMP/Ping check |
-| `check_http` / `check_http -C` / `check_ssl_cert` | Converted to built-in HTTP or TLS expiry check (commands using `-k`/`--header` are preserved with a warning) |
-| `check_tcp`, `check_dns`, `check_snmp`, `check_nrpe`, `check_dummy` | Converted to built-in native checks |
+| `check_http` / `check_http -C` / `check_ssl_cert` | Converted to built-in HTTP or TLS expiry check (legacy `-k` custom header is mapped to `--header` so it never collides with skip-TLS `-k`; `-r`/`-R`/`-P`/`-T`/`-a`/`-I`/`--sni`/`-j` are preserved) |
+| `check_tcp`, `check_dns`, `check_smtp`, `check_ssh`, `check_snmp`, `check_nrpe`, `check_dummy` | Converted to built-in native checks (`check_dns -s/-q/-A`, `check_tcp -s/-e/-q/-S`, `check_smtp -A/-U/-P/-C`, `check_ssh -r`, and pure-Go `check_snmp -P 1\|2c\|3` incl. USM `-U`/`-L`/`-a`/`-A`/`-x`/`-X`/`-E`/`-n` are converted cleanly with no blocking warning) |
 | `mail` / `sendmail` notification commands | Converted to built-in SMTP notifier |
 | Custom plugin scripts | Preserved unchanged with a warning (run with `--allow-external-plugins --plugin-dir`) |
-| Legacy modules (`livestatus`, `webui`, `nsca`, `graphite`, `ldap`, …) | Mapped cleanly in the report to built-in Shinken-Go features |
+| Legacy modules (`livestatus`, `webui`, `nsca`, `status-dat`, `nagios-log`, `perfdata-file`, `syslog`, `graphite`, `ldap`, …) | Mapped cleanly in the report to built-in Shinken-Go features and `SHINKEN_BROKER_MODULES` (`audit-log`, `json-file`, `status-dat`, `nagios-log`/`simple-log`, `perfdata-file`/`service-perfdata`/`host-perfdata`, `syslog`) |
+| Global directives (`nagios.cfg` / `shinken.cfg`) | The 28 runtime-enforced global directives are re-emitted cleanly into `shinken.cfg` (obsolete path directives like `status_file`/`log_file` are omitted) |
 | `interval_length=60`, `normal_check_interval`, `retry_check_interval` | Normalized to explicit durations (`5m`, `1m`, `30m`) |
 | `criticity`, `check_command bp_rule!...` | Normalized to `business_impact` and `bp_rule` |
 
@@ -238,13 +252,13 @@ Most settings can be passed as CLI flags or environment variables:
 
 | Area | Common Variables |
 | --- | --- |
-| **Core & Auth** | `SHINKEN_DATABASE_URL`, `SHINKEN_DB_MAX_CONNS`, `SHINKEN_DB_MIN_CONNS`, `SHINKEN_DB_PGBOUNCER_TX_POOL`, `SHINKEN_CONFIG_DIR`, `SHINKEN_STATE_DIR`, `SHINKEN_PACKS_DIR`, `SHINKEN_ADMIN_USER`, `SHINKEN_ADMIN_PASSWORD`, `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_RPC_ROLE_TOKENS`, `SHINKEN_LOG_LEVEL` |
-| **High Availability** | `SHINKEN_SPARE`, `SHINKEN_ARBITER_URLS`, `SHINKEN_REALM`, `SHINKEN_POLLER_WORKERS`, `SHINKEN_REACTIONNER_WORKERS`, `SHINKEN_READ_ONLY_CONFIG`, `SHINKEN_BROKER_MODULES`, `SHINKEN_BROKER_JSON_FILE_PATH` |
+| **Core & Auth** | `SHINKEN_DATABASE_URL`, `SHINKEN_DB_MAX_CONNS`, `SHINKEN_DB_MIN_CONNS`, `SHINKEN_DB_PGBOUNCER_TX_POOL`, `SHINKEN_CONFIG_DIR`, `SHINKEN_STATE_DIR`, `SHINKEN_PACKS_DIR`, `SHINKEN_ADMIN_USER`, `SHINKEN_ADMIN_PASSWORD`, `SHINKEN_HTPASSWD_FILE` (`--htpasswd-file`, bcrypt / `$apr1$` / `{SHA}`), `SHINKEN_HTPASSWD_DEFAULT_ROLE` (`--htpasswd-default-role`), `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_RPC_ROLE_TOKENS`, `SHINKEN_LOG_LEVEL` |
+| **High Availability** | `SHINKEN_SPARE` (`--spare`), `SHINKEN_ARBITER_URLS`, `SHINKEN_REALM`, `--tags` / `--poller-tags` / `--reactionner-tags`, `--broker-realm-filter`, `SHINKEN_POLLER_WORKERS`, `SHINKEN_REACTIONNER_WORKERS`, `SHINKEN_READ_ONLY_CONFIG`, `SHINKEN_BROKER_MODULES` (`audit-log`, `json-file`, `status-dat`, `nagios-log`/`simple-log`, `perfdata-file`/`service-perfdata`/`host-perfdata`, `syslog`), `SHINKEN_BROKER_JSON_FILE_PATH`, `SIGHUP` hot reload (Unix) |
 | **Security & TLS** | `SHINKEN_TRUSTED_PROXIES`, `SHINKEN_CORS_ORIGINS`, `SHINKEN_PROTECT_METRICS`, `SHINKEN_METRICS_TOKEN`, `SHINKEN_API_TLS_CERT`/`_KEY`, `SHINKEN_RPC_TLS_CERT`/`_KEY`/`_CA`, `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, `SHINKEN_DISCOVERY_ALLOWED_CIDRS` |
 | **OIDC / OAuth2 SSO** | `SHINKEN_OIDC_ISSUER_URL`, `SHINKEN_OIDC_CLIENT_ID`, `SHINKEN_OIDC_CLIENT_SECRET`, `SHINKEN_OIDC_REDIRECT_URL`, `SHINKEN_OIDC_ADMIN_GROUPS`, `SHINKEN_OIDC_OPERATOR_GROUPS`, `SHINKEN_OIDC_DEFAULT_ROLE`, `SHINKEN_OIDC_DISPLAY_NAME` |
-| **NSCA & Commands** | `SHINKEN_NSCA_ADDR`, `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION`, `SHINKEN_NSCA_ALLOWED_CIDRS`, `SHINKEN_NSCA_TLS_CERT`/`_KEY`/`_CA`, `SHINKEN_COMMAND_FILE`, `SHINKEN_LIVESTATUS_ADDR` |
+| **NSCA & Commands** | `SHINKEN_NSCA_ADDR`, `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION`, `--nsca-legacy-static-xor-iv`, `SHINKEN_NSCA_ALLOWED_CIDRS`, `SHINKEN_NSCA_TLS_CERT`/`_KEY`/`_CA`, `SHINKEN_COMMAND_FILE`, `--check-result-path`, `SHINKEN_LIVESTATUS_ADDR`, `--livestatus-socket` |
 | **Notifications & Plugins** | `SHINKEN_SMTP_HOST`, `SHINKEN_SMTP_PORT`, `SHINKEN_SMTP_USER`, `SHINKEN_SMTP_PASSWORD`, `SHINKEN_SMTP_FROM`, `SHINKEN_NOTIFIER_ALLOWED_CIDRS`, `SHINKEN_ALLOW_EXTERNAL_PLUGINS`, `SHINKEN_PLUGIN_DIR`, `SHINKEN_CREDENTIALS_DIR` |
-| **Retention & Rollups** | `SHINKEN_RETENTION_PERFDATA_DAYS` (`7`), `SHINKEN_RETENTION_ROLLUP_DAYS` (`90`), `SHINKEN_RETENTION_HISTORY_DAYS` (`90`), `SHINKEN_RETENTION_NOTIFICATION_DAYS` (`90`), `SHINKEN_RETENTION_COMMENTS_DAYS` (`90`), `SHINKEN_RETENTION_AUDIT_DAYS` (`365`), `SHINKEN_RETENTION_INTERVAL` (`1h`) |
+| **Retention & Rollups** | `SHINKEN_RETENTION_PERFDATA_DAYS` (`7`), `SHINKEN_RETENTION_ROLLUP_DAYS` (`90`), `SHINKEN_RETENTION_HISTORY_DAYS` (`90`), `SHINKEN_RETENTION_NOTIFICATION_DAYS` (`90`), `SHINKEN_RETENTION_COMMENTS_DAYS` (`90`), `SHINKEN_RETENTION_AUDIT_DAYS` (`365`), `--retention-output-dict-days`, `SHINKEN_RETENTION_INTERVAL` (`1h`) |
 
 For the complete reference of variables, CLI flags, API endpoints (OpenAPI 3.1), and deployment recipes, visit the **[Shinken-Go Documentation](https://cepalle.github.io/shinken-go/docs.html)**.
 

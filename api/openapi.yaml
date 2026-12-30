@@ -2778,6 +2778,8 @@ components:
       properties:
         name:
           type: string
+        display_name:
+          type: string
         alias:
           type: string
         address:
@@ -2858,6 +2860,10 @@ components:
             type: integer
         acknowledged:
           type: boolean
+        ack_author:
+          type: string
+        ack_comment:
+          type: string
         in_downtime:
           type: boolean
         downtime_depth:
@@ -3025,6 +3031,10 @@ components:
             type: integer
         acknowledged:
           type: boolean
+        ack_author:
+          type: string
+        ack_comment:
+          type: string
         in_downtime:
           type: boolean
         downtime_depth:
@@ -3349,6 +3359,23 @@ components:
           type: boolean
         cancelled:
           type: boolean
+        fixed:
+          type: boolean
+        duration:
+          type: integer
+          format: int64
+        trigger_id:
+          type: integer
+          format: int64
+        triggered_by:
+          type: string
+        started_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        propagated:
+          type: boolean
         created_at:
           type: string
           format: date-time
@@ -3638,6 +3665,9 @@ components:
             - viewer
         display_name:
           type: string
+        contact_name:
+          type: string
+          description: Optional Shinken contact name restricting visibility and actions for non-admin users.
         auth_source:
           type: string
           enum:
@@ -3675,6 +3705,9 @@ components:
             - viewer
         display_name:
           type: string
+        contact_name:
+          type: string
+          description: Optional Shinken contact name restricting visibility and actions for non-admin users.
 
     LoginRequest:
       type: object
@@ -3738,6 +3771,9 @@ components:
             - viewer
         display_name:
           type: string
+        contact_name:
+          type: string
+          description: Optional Shinken contact name restricting visibility and actions for non-admin users.
 
     UpdateUserRequest:
       type: object
@@ -3750,6 +3786,9 @@ components:
             - viewer
         display_name:
           type: string
+        contact_name:
+          type: string
+          description: Optional Shinken contact name restricting visibility and actions for non-admin users (empty string clears restriction).
         password:
           type: string
           format: password

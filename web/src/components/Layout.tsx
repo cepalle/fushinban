@@ -20,6 +20,7 @@ import {
   Network,
   Package,
   Radar,
+  Search,
   Server,
   Sun,
   Terminal,
@@ -32,6 +33,7 @@ import { api } from '../api/client';
 import { queryKeys } from '../api/queryKeys';
 import { useFallbackRefetchInterval, useStreamStatus, type StreamStatus } from '../api/sse';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { GlobalSearchModal } from './GlobalSearchModal';
 
 const THEME_STORAGE_KEY = 'shinken_theme';
 
@@ -129,6 +131,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const [dark, setDark] = useState<boolean>(resolveInitialDarkTheme);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const prevPathRef = useRef(location.pathname);
   const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
@@ -136,9 +139,38 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
 
   const closeMobileNav = useCallback(() => setMobileNavOpen(false), []);
   const closeAbout = useCallback(() => setAboutOpen(false), []);
+  const closeSearch = useCallback(() => setSearchOpen(false), []);
 
   useFocusTrap(mobileDrawerRef, mobileNavOpen, closeMobileNav);
   useFocusTrap(aboutModalRef, aboutOpen, closeAbout);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+        return;
+      }
+      if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const target = e.target;
+        if (target instanceof HTMLElement) {
+          const tag = target.tagName;
+          if (
+            tag === 'INPUT' ||
+            tag === 'TEXTAREA' ||
+            tag === 'SELECT' ||
+            target.isContentEditable
+          ) {
+            return;
+          }
+        }
+        e.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -228,7 +260,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   return (
     <div className="flex min-h-screen bg-slate-100 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       {/* Desktop persistent sidebar */}
-      <aside className="sticky top-0 hidden lg:flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
+      <aside className="shinken-app-sidebar sticky top-0 hidden lg:flex h-screen w-60 shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/80">
         {renderSidebarBody()}
       </aside>
 
@@ -255,7 +287,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       )}
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/85 px-4 sm:px-6 backdrop-blur-sm">
+        <header className="shinken-app-header sticky top-0 z-20 flex h-14 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white/90 dark:bg-slate-950/85 px-4 sm:px-6 backdrop-blur-sm">
           <div className="flex items-center gap-3">
             <button
               type="button"
@@ -271,6 +303,19 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           </div>
 
           <div className="flex items-center gap-2 sm:gap-3">
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              aria-label="Open global quick search"
+              title="Quick search (Ctrl+K or /)"
+              className="inline-flex items-center gap-2 rounded-lg border border-slate-200 dark:border-slate-800 px-2.5 py-1.5 text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+              <span className="hidden sm:inline">Search…</span>
+              <kbd className="hidden sm:inline rounded border border-slate-300 dark:border-slate-700 px-1 py-0.5 font-mono text-[10px] leading-none">
+                Ctrl+K
+              </kbd>
+            </button>
             <button
               type="button"
               onClick={() => setAboutOpen(true)}
@@ -312,6 +357,9 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
           <Outlet />
         </main>
       </div>
+
+      {/* Global Quick Search Modal (Ctrl+K / /) */}
+      <GlobalSearchModal open={searchOpen} onClose={closeSearch} navItems={links} />
 
       {/* Accessible About & Compatibility Modal */}
       {aboutOpen && (

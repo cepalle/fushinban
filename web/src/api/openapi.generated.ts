@@ -1088,6 +1088,7 @@ export interface components {
         };
         HostStatus: {
             name: string;
+            display_name?: string;
             alias: string;
             address: string;
             realm: string;
@@ -1121,6 +1122,8 @@ export interface components {
             percent_state_change: number;
             state_history?: number[];
             acknowledged: boolean;
+            ack_author?: string;
+            ack_comment?: string;
             in_downtime: boolean;
             downtime_depth: number;
             active_checks_enabled: boolean;
@@ -1183,6 +1186,8 @@ export interface components {
             percent_state_change: number;
             state_history?: number[];
             acknowledged: boolean;
+            ack_author?: string;
+            ack_comment?: string;
             in_downtime: boolean;
             downtime_depth: number;
             active_checks_enabled: boolean;
@@ -1299,6 +1304,15 @@ export interface components {
             end_time: string;
             active: boolean;
             cancelled: boolean;
+            fixed?: boolean;
+            /** Format: int64 */
+            duration?: number;
+            /** Format: int64 */
+            trigger_id?: number;
+            triggered_by?: string;
+            /** Format: date-time */
+            started_at?: string | null;
+            propagated?: boolean;
             /** Format: date-time */
             created_at?: string;
         };
@@ -1414,6 +1428,8 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name: string;
+            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            contact_name?: string;
             /** @enum {string} */
             auth_source?: "local" | "oidc";
             oidc_issuer?: string;
@@ -1430,6 +1446,8 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name: string;
+            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            contact_name?: string;
         };
         LoginRequest: {
             username: string;
@@ -1453,11 +1471,15 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name?: string;
+            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            contact_name?: string;
         };
         UpdateUserRequest: {
             /** @enum {string} */
             role?: "admin" | "operator" | "viewer";
             display_name?: string;
+            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users (empty string clears restriction). */
+            contact_name?: string;
             /** Format: password */
             password?: string;
         };

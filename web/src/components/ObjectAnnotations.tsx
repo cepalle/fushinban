@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { Acknowledgement, Comment, Downtime, ObjectType } from '../api/types';
+import { sanitizeCommandField } from '../utils/bulkActions';
 
 interface RuntimeControlsProps {
   objectType: ObjectType;
@@ -24,11 +25,42 @@ interface RuntimeControlsProps {
   serviceDesc?: string;
   canOperate: boolean;
   activeChecksEnabled: boolean;
+  passiveChecksEnabled?: boolean;
   notificationsEnabled: boolean;
   eventHandler?: string;
   eventHandlerEnabled?: boolean;
   activeModulations?: string[];
   onRefresh: () => void;
+}
+
+type RawToggleFeature = 'passive_checks' | 'event_handler' | 'flap_detection';
+
+function buildRawToggleCommand(
+  feature: RawToggleFeature,
+  enabled: boolean,
+  objectType: ObjectType,
+  hostName: string,
+  serviceDesc?: string,
+): string {
+  const ts = Math.floor(Date.now() / 1000);
+  const host = sanitizeCommandField(hostName);
+  const svc = sanitizeCommandField(serviceDesc ?? '');
+  const verb = enabled ? 'ENABLE' : 'DISABLE';
+  const isSvc = objectType === 'service' && svc.length > 0;
+  switch (feature) {
+    case 'passive_checks':
+      return isSvc
+        ? `[${ts}] ${verb}_PASSIVE_SVC_CHECKS;${host};${svc}`
+        : `[${ts}] ${verb}_PASSIVE_HOST_CHECKS;${host}`;
+    case 'event_handler':
+      return isSvc
+        ? `[${ts}] ${verb}_SVC_EVENT_HANDLER;${host};${svc}`
+        : `[${ts}] ${verb}_HOST_EVENT_HANDLER;${host}`;
+    case 'flap_detection':
+      return isSvc
+        ? `[${ts}] ${verb}_SVC_FLAP_DETECTION;${host};${svc}`
+        : `[${ts}] ${verb}_HOST_FLAP_DETECTION;${host}`;
+  }
 }
 
 export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
@@ -37,13 +69,14 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
   serviceDesc,
   canOperate,
   activeChecksEnabled,
+  passiveChecksEnabled,
   notificationsEnabled,
   eventHandler,
   eventHandlerEnabled,
   activeModulations,
   onRefresh,
 }) => {
-  const [busyFeature, setBusyFeature] = useState<'checks' | 'notifications' | null>(null);
+  const [busyFeature, setBusyFeature] = useState<string | null>(null);
   const [error, setError] = useState('');
 
   const handleToggle = async (feature: 'checks' | 'notifications', enabled: boolean) => {
@@ -57,6 +90,21 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
         feature,
         enabled,
       });
+      onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : `Failed to toggle ${feature}`);
+    } finally {
+      setBusyFeature(null);
+    }
+  };
+
+  const handleRawToggle = async (feature: RawToggleFeature, enabled: boolean) => {
+    const busyKey = `${feature}:${enabled ? 'on' : 'off'}`;
+    setBusyFeature(busyKey);
+    setError('');
+    try {
+      const cmd = buildRawToggleCommand(feature, enabled, objectType, hostName, serviceDesc);
+      await api.sendRawCommand(cmd);
       onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : `Failed to toggle ${feature}`);
@@ -102,6 +150,56 @@ export const RuntimeControlsStrip: React.FC<RuntimeControlsProps> = ({
               {notificationsEnabled ? <Bell className="h-3.5 w-3.5" /> : <BellOff className="h-3.5 w-3.5" />}
               Notifications {notificationsEnabled ? 'Enabled' : 'Disabled'}
             </button>
+            {passiveChecksEnabled !== undefined && (
+              <button
+                type="button"
+                disabled={busyFeature !== null}
+                aria-pressed={passiveChecksEnabled}
+                onClick={() => void handleRawToggle('passive_checks', !passiveChecksEnabled)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                  passiveChecksEnabled
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                    : 'border-slate-400/40 bg-slate-500/10 text-slate-600 dark:text-slate-300 hover:bg-slate-500/20'
+                }`}
+              >
+                Passive {passiveChecksEnabled ? 'Enabled' : 'Disabled'}
+              </button>
+            )}
+            {eventHandlerEnabled !== undefined && (
+              <button
+                type="button"
+                disabled={busyFeature !== null}
+                aria-pressed={eventHandlerEnabled}
+                onClick={() => void handleRawToggle('event_handler', !eventHandlerEnabled)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                  eventHandlerEnabled
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-700 dark:text-amber-300 hover:bg-amber-500/20'
+                    : 'border-slate-400/40 bg-slate-500/10 text-slate-600 dark:text-slate-300 hover:bg-slate-500/20'
+                }`}
+              >
+                <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                Event Handler {eventHandlerEnabled ? 'Enabled' : 'Disabled'}
+              </button>
+            )}
+            <div className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 px-2 py-1 text-[11px]">
+              <span className="text-slate-500 dark:text-slate-400">Flap:</span>
+              <button
+                type="button"
+                disabled={busyFeature !== null}
+                onClick={() => void handleRawToggle('flap_detection', true)}
+                className="rounded px-1.5 py-0.5 font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/15 disabled:opacity-50"
+              >
+                On
+              </button>
+              <button
+                type="button"
+                disabled={busyFeature !== null}
+                onClick={() => void handleRawToggle('flap_detection', false)}
+                className="rounded px-1.5 py-0.5 font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/15 disabled:opacity-50"
+              >
+                Off
+              </button>
+            </div>
           </>
         ) : (
           <>

@@ -281,6 +281,10 @@ func impactGraphRoleBucket(role string) string {
 }
 
 func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string, radius, maxNodes int) (impactGraphPayload, error) {
+	return s.computeImpactGraphScoped(ctx, reqID, rootParam, radius, maxNodes, nil)
+}
+
+func (s *Server) computeImpactGraphScoped(ctx context.Context, reqID, rootParam string, radius, maxNodes int, scope *contactScope) (impactGraphPayload, error) {
 	var edges []graph.Edge
 	if s.topology != nil {
 		if fetched, edgeErr := s.topology.GetEdges(ctx); edgeErr != nil {
@@ -304,6 +308,10 @@ func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string
 				return impactGraphPayload{}, err
 			}
 		}
+	}
+	if scope != nil {
+		hosts = filterHostsByScope(hosts, scope)
+		services = filterServicesByScope(services, scope)
 	}
 
 	nodes, nodeIndex := buildImpactNodeDTOs(hosts, services)
@@ -344,13 +352,21 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sfKey := impactGraphRoleBucket(currentRole(r)) + "\x00" + rootParam + "\x00" + strconv.Itoa(radius) + "\x00" + strconv.Itoa(maxNodes)
+	scope, ok := s.requireContactScope(w, r)
+	if !ok {
+		return
+	}
+	scopeKey := ""
+	if scope != nil {
+		scopeKey = scope.ContactName
+	}
+	sfKey := impactGraphRoleBucket(currentRole(r)) + "\x00" + scopeKey + "\x00" + rootParam + "\x00" + strconv.Itoa(radius) + "\x00" + strconv.Itoa(maxNodes)
 	reqID := RequestIDFromContext(r.Context())
 	sfBaseCtx := context.WithoutCancel(r.Context())
 	ch := s.impactGraphSF.DoChan(sfKey, func() (any, error) {
 		sfCtx, cancel := context.WithTimeout(sfBaseCtx, singleflightQueryTimeout)
 		defer cancel()
-		return s.computeImpactGraph(sfCtx, reqID, rootParam, radius, maxNodes)
+		return s.computeImpactGraphScoped(sfCtx, reqID, rootParam, radius, maxNodes, scope)
 	})
 
 	var payload impactGraphPayload
@@ -528,6 +544,8 @@ type configSnapshot struct {
 	hash string
 	objs map[string]any // cleared to nil immediately after eager serialization in newConfigSnapshot
 
+	scopeIndex *contactScopeIndex
+
 	adminBody []byte
 	adminErr  error
 
@@ -540,7 +558,10 @@ type configSnapshot struct {
 }
 
 func newConfigSnapshot(hash string, objs map[string]any) *configSnapshot {
-	snap := &configSnapshot{hash: hash}
+	snap := &configSnapshot{
+		hash:       hash,
+		scopeIndex: extractContactScopeIndex(objs),
+	}
 	snap.adminBody, snap.adminErr = json.Marshal(objs)
 	snap.contactsBody, snap.contactsErr = json.Marshal(extractContactNames(objs["contacts"]))
 	snap.objs = nil
@@ -632,6 +653,14 @@ func (s *Server) handleListConfigContacts(w http.ResponseWriter, r *http.Request
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
 		return
 	}
+	scope, ok := s.requireContactScope(w, r)
+	if !ok {
+		return
+	}
+	if scope != nil {
+		writeJSON(w, http.StatusOK, []string{scope.ContactName})
+		return
+	}
 	snap, err := s.getConfigSnapshot(r.Context())
 	if err != nil {
 		s.writeBadGatewayError(w, r, "get config contacts failed", err)
@@ -664,7 +693,20 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	if isAdmin {
 		body, err = snap.marshalAdmin()
 	} else {
-		body, err = snap.marshalRedacted()
+		scope, sErr := s.resolveContactScope(r.Context(), claims)
+		if sErr != nil {
+			s.writeBadGatewayError(w, r, "failed to resolve contact visibility scope", sErr)
+			return
+		}
+		if scope != nil {
+			if scoped, ok := filterConfigObjectsByScope(snap.adminBody, scope); ok {
+				body, err = json.Marshal(redactConfigValueInPlace("", scoped))
+			} else {
+				body, err = snap.marshalRedacted()
+			}
+		} else {
+			body, err = snap.marshalRedacted()
+		}
 	}
 	if err != nil {
 		s.writeInternalError(w, r, "marshal config objects failed", err)

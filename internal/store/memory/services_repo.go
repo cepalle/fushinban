@@ -390,9 +390,36 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 		}
 	}
 
+	hasScopeFilter := f.AllowedHosts != nil || f.AllowedServices != nil
+	var (
+		allowedHosts map[string]struct{}
+		allowedSvcs  map[domain.ServiceKey]struct{}
+	)
+	if hasScopeFilter {
+		if len(f.AllowedHosts) > 0 {
+			allowedHosts = make(map[string]struct{}, len(f.AllowedHosts))
+			for _, hn := range f.AllowedHosts {
+				allowedHosts[hn] = struct{}{}
+			}
+		}
+		if len(f.AllowedServices) > 0 {
+			allowedSvcs = make(map[domain.ServiceKey]struct{}, len(f.AllowedServices))
+			for _, sk := range f.AllowedServices {
+				allowedSvcs[sk] = struct{}{}
+			}
+		}
+	}
+
 	s.stateMu.RLock()
 	stubs := make([]serviceSortStub, 0, min(len(s.services), 1024))
 	for k, svc := range s.services {
+		if hasScopeFilter {
+			_, okH := allowedHosts[k.HostName]
+			_, okS := allowedSvcs[k]
+			if !okH && !okS {
+				continue
+			}
+		}
 		if hasStateFilter && svc.State != filterState {
 			continue
 		}

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -160,6 +161,8 @@ func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.
 	retFile := fs.String("retention-file", "", "path to legacy Nagios/Shinken retention.dat or status.dat")
 	logFiles := fs.String("log-files", "", "comma-separated Nagios/Shinken log files or archive directories (nagios.log, archives/)")
 	perfFiles := fs.String("perfdata-files", "", "comma-separated Nagios/Shinken perfdata spool files or directories")
+	whisperFiles := fs.String("whisper-files", "", "comma-separated Graphite Whisper (.wsp) files or directories")
+	rrdXMLFiles := fs.String("rrd-xml-files", "", "comma-separated rrdtool dump (.xml) files or directories")
 	dryRun := fs.Bool("dry-run", false, "parse inputs and print zero-loss counts without modifying PostgreSQL")
 	rollups := fs.Bool("run-rollups", true, "trigger hourly perfdata rollups after importing metrics")
 	jsonOut := fs.Bool("json", false, "output structured JSON import report")
@@ -180,8 +183,8 @@ func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.
 	}
 	slog.SetDefault(logger)
 
-	if strings.TrimSpace(*retFile) == "" && strings.TrimSpace(*logFiles) == "" && strings.TrimSpace(*perfFiles) == "" {
-		return newUsageError("specify at least one of --retention-file, --log-files, or --perfdata-files")
+	if strings.TrimSpace(*retFile) == "" && strings.TrimSpace(*logFiles) == "" && strings.TrimSpace(*perfFiles) == "" && strings.TrimSpace(*whisperFiles) == "" && strings.TrimSpace(*rrdXMLFiles) == "" {
+		return newUsageError("specify at least one of --retention-file, --log-files, --perfdata-files, --whisper-files, or --rrd-xml-files")
 	}
 
 	ctx, cancel := signalContext()
@@ -208,6 +211,8 @@ func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.
 		RetentionFile: *retFile,
 		LogFiles:      splitCSV(*logFiles),
 		PerfdataFiles: splitCSV(*perfFiles),
+		WhisperFiles:  splitCSV(*whisperFiles),
+		RRDXMLFiles:   splitCSV(*rrdXMLFiles),
 		DryRun:        *dryRun,
 		RunRollups:    *rollups,
 	})
@@ -341,7 +346,7 @@ func runDiscover(args []string, stdout, stderr io.Writer) error {
 func runPacks(args []string, stdout, stderr io.Writer) error {
 	topFS := newFlagSet("packs", stderr)
 	topFS.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: shinken packs <list|install> [flags]")
+		fmt.Fprintln(stderr, "Usage: shinken packs <list|search|info|install|uninstall> [flags]")
 	}
 	if err := topFS.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -352,7 +357,7 @@ func runPacks(args []string, stdout, stderr io.Writer) error {
 	rest := topFS.Args()
 	if len(rest) == 0 {
 		topFS.Usage()
-		return newUsageError("usage: shinken packs <list|install> [flags]")
+		return newUsageError("usage: shinken packs <list|search|info|install|uninstall> [flags]")
 	}
 
 	switch rest[0] {
@@ -465,11 +470,159 @@ func runPacks(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "Installed pack %q to %s (config hash: %s)\n", packName, targetPath, res.Hash)
 		return nil
 
+	case "search":
+		fs := newFlagSet("packs search", stderr)
+		packsDir := fs.String("packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
+		fs.Usage = func() {
+			fmt.Fprintln(stderr, "Usage: shinken packs search [flags] <query>")
+			fs.PrintDefaults()
+		}
+		query, err := parsePackSingleArg(fs, rest[1:], stderr, "packs search")
+		if err != nil {
+			return err
+		}
+		if query == "" {
+			return nil
+		}
+		reg, err := loadPacksRegistry(*packsDir)
+		if err != nil {
+			return err
+		}
+		q := strings.ToLower(strings.TrimSpace(query))
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "NAME\tVERSION\tCATEGORY\tTAGS\tDESCRIPTION")
+		matches := 0
+		for _, p := range reg.List() {
+			if strings.Contains(strings.ToLower(p.Name), q) ||
+				strings.Contains(strings.ToLower(p.Category), q) ||
+				strings.Contains(strings.ToLower(p.Description), q) ||
+				strings.Contains(strings.ToLower(strings.Join(p.Tags, " ")), q) {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n",
+					p.Name, p.Version, p.Category, strings.Join(p.Tags, ","), p.Description)
+				matches++
+			}
+		}
+		if matches == 0 {
+			fmt.Fprintf(stdout, "No packs matched %q.\n", query)
+			return nil
+		}
+		return tw.Flush()
+
+	case "info":
+		fs := newFlagSet("packs info", stderr)
+		packsDir := fs.String("packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs")
+		fs.Usage = func() {
+			fmt.Fprintln(stderr, "Usage: shinken packs info [flags] <pack-name>")
+			fs.PrintDefaults()
+		}
+		packName, err := parsePackSingleArg(fs, rest[1:], stderr, "packs info")
+		if err != nil {
+			return err
+		}
+		if packName == "" {
+			return nil
+		}
+		reg, err := loadPacksRegistry(*packsDir)
+		if err != nil {
+			return err
+		}
+		p, ok := reg.Get(packName)
+		if !ok {
+			return fmt.Errorf("%w: pack %q", domain.ErrNotFound, packName)
+		}
+		fmt.Fprintf(stdout, "Name:        %s\n", p.Name)
+		fmt.Fprintf(stdout, "Version:     %s\n", p.Version)
+		fmt.Fprintf(stdout, "Category:    %s\n", p.Category)
+		fmt.Fprintf(stdout, "Tags:        %s\n", strings.Join(p.Tags, ", "))
+		fmt.Fprintf(stdout, "Description: %s\n", p.Description)
+		if len(p.Files) > 0 {
+			keys := make([]string, 0, len(p.Files))
+			for k := range p.Files {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			fmt.Fprintln(stdout, "Files:")
+			for _, k := range keys {
+				fmt.Fprintf(stdout, "  - %s\n", k)
+			}
+		}
+		return nil
+
+	case "uninstall":
+		fs := newFlagSet("packs uninstall", stderr)
+		cfgDir := fs.String("config-dir", envStr("SHINKEN_CONFIG_DIR", "./configs/demo"), "target config directory")
+		fs.Usage = func() {
+			fmt.Fprintln(stderr, "Usage: shinken packs uninstall [flags] <pack-name>")
+			fs.PrintDefaults()
+		}
+		packName, err := parsePackSingleArg(fs, rest[1:], stderr, "packs uninstall")
+		if err != nil {
+			return err
+		}
+		if packName == "" {
+			return nil
+		}
+		norm := strings.ToLower(strings.TrimSpace(packName))
+		if strings.ContainsAny(norm, `/\`) || strings.Contains(norm, "..") || norm == "" {
+			return newUsageError("invalid pack name %q", packName)
+		}
+		targetPath := filepath.Join(*cfgDir, "packs", fmt.Sprintf("pack-%s.cfg", norm))
+		prevBytes, err := os.ReadFile(targetPath) // #nosec G304 -- sanitized pack name under cfgDir/packs
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%w: pack %q is not installed at %s", domain.ErrNotFound, norm, targetPath)
+			}
+			return err
+		}
+		if err := os.Remove(targetPath); err != nil {
+			return err
+		}
+		_, res, valErr := config.LoadDirectory(*cfgDir)
+		if valErr != nil {
+			if rbErr := writeFileAtomic(targetPath, prevBytes, 0o600); rbErr != nil {
+				return fmt.Errorf("uninstalling pack failed validation (%w) and rollback failed: %w", valErr, rbErr)
+			}
+			return fmt.Errorf("uninstalling pack failed validation (restored): %w", valErr)
+		}
+		fmt.Fprintf(stdout, "Uninstalled pack %q from %s (config hash: %s)\n", norm, targetPath, res.Hash)
+		return nil
+
 	default:
-		err := newUsageError("unknown packs subcommand %q (expected list or install)", rest[0])
+		err := newUsageError("unknown packs subcommand %q (expected list, search, info, install, or uninstall)", rest[0])
 		fmt.Fprintln(stderr, err)
 		return err
 	}
+}
+
+func parsePackSingleArg(fs *flag.FlagSet, args []string, stderr io.Writer, label string) (string, error) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return "", nil
+		}
+		return "", usageError{err: err}
+	}
+	var arg string
+	if fs.NArg() > 0 {
+		arg = fs.Arg(0)
+		if tail := fs.Args()[1:]; len(tail) > 0 {
+			if err := fs.Parse(tail); err != nil {
+				if errors.Is(err, flag.ErrHelp) {
+					return "", nil
+				}
+				return "", usageError{err: err}
+			}
+			if fs.NArg() > 0 {
+				err := newUsageError("unexpected positional argument(s) for %s: %s", label, strings.Join(fs.Args(), " "))
+				fmt.Fprintln(stderr, err)
+				return "", err
+			}
+		}
+	}
+	if strings.TrimSpace(arg) == "" {
+		fs.Usage()
+		return "", newUsageError("usage: shinken %s [flags] <arg>", label)
+	}
+	return arg, nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {

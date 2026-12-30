@@ -323,14 +323,15 @@ const (
 type NotificationType = string
 
 const (
-	NotificationProblem         NotificationType = "PROBLEM"
-	NotificationRecovery        NotificationType = "RECOVERY"
-	NotificationAcknowledgement NotificationType = "ACKNOWLEDGEMENT"
-	NotificationFlappingStart   NotificationType = "FLAPPING_START"
-	NotificationFlappingStop    NotificationType = "FLAPPING_STOP"
-	NotificationDowntimeStart   NotificationType = "DOWNTIME_START"
-	NotificationDowntimeEnd     NotificationType = "DOWNTIME_END"
-	NotificationEventHandler    NotificationType = "EVENT_HANDLER"
+	NotificationProblem           NotificationType = "PROBLEM"
+	NotificationRecovery          NotificationType = "RECOVERY"
+	NotificationAcknowledgement   NotificationType = "ACKNOWLEDGEMENT"
+	NotificationFlappingStart     NotificationType = "FLAPPING_START"
+	NotificationFlappingStop      NotificationType = "FLAPPING_STOP"
+	NotificationDowntimeStart     NotificationType = "DOWNTIME_START"
+	NotificationDowntimeEnd       NotificationType = "DOWNTIME_END"
+	NotificationDowntimeCancelled NotificationType = "DOWNTIME_CANCELLED"
+	NotificationEventHandler      NotificationType = "EVENT_HANDLER"
 )
 
 // EdgeKind classifies directed causal edges in the dependency/impact graph.

@@ -3,6 +3,7 @@
 import type React from 'react';
 import type {
   ConfigHostDependency,
+  ConfigHostEscalation,
   ConfigServiceDependency,
   ConfigServiceEscalation,
 } from '../../../api/types';
@@ -11,10 +12,16 @@ import { VirtualConfigTable } from '../VirtualConfigTable';
 interface Props {
   hostDeps: ConfigHostDependency[];
   serviceDeps: ConfigServiceDependency[];
+  hostEscs: ConfigHostEscalation[];
   serviceEscs: ConfigServiceEscalation[];
 }
 
-export const DepsEscalationsTab: React.FC<Props> = ({ hostDeps, serviceDeps, serviceEscs }) => (
+export const DepsEscalationsTab: React.FC<Props> = ({
+  hostDeps,
+  serviceDeps,
+  hostEscs,
+  serviceEscs,
+}) => (
   <div className="divide-y divide-slate-200 dark:divide-slate-800">
     <div className="p-4 space-y-2">
       <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
@@ -85,6 +92,42 @@ export const DepsEscalationsTab: React.FC<Props> = ({ hostDeps, serviceDeps, ser
               exec=[{(d.execution_failure_criteria ?? []).join(',') || '—'}] · notif=[
               {(d.notification_failure_criteria ?? []).join(',') || '—'}] · period=
               {d.dependency_period || '24x7'}
+            </td>
+          </tr>
+        )}
+      />
+    </div>
+
+    <div className="p-4 space-y-2">
+      <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+        Host Escalations ({hostEscs.length})
+      </h3>
+      <VirtualConfigTable
+        items={hostEscs}
+        colWidths={['w-[45%]', 'w-[55%]']}
+        emptyText="None matching filter."
+        estimateSize={36}
+        maxHeightClass="max-h-60"
+        headers={
+          <tr>
+            <th className="px-3 py-2">Host &amp; Range</th>
+            <th className="px-3 py-2">Period &amp; Contacts</th>
+          </tr>
+        }
+        renderRow={(e, i) => (
+          <tr
+            key={`${e.host_name}-${e.first_notification}-${i}`}
+            className="border-b border-slate-200 dark:border-slate-800/70 font-mono text-xs bg-slate-50/40 dark:bg-slate-950/40"
+          >
+            <td className="px-3 py-2 truncate font-semibold text-amber-600 dark:text-amber-300">
+              {e.host_name} (#{e.first_notification}..
+              {e.last_notification === 0 ? '∞' : `#${e.last_notification}`})
+            </td>
+            <td className="px-3 py-2 truncate text-[11px] text-slate-500">
+              period={e.escalation_period || '24x7'} · contacts=
+              {[...(e.contacts ?? []), ...(e.contact_groups ?? []).map((g) => `@${g}`)].join(
+                ', ',
+              ) || '—'}
             </td>
           </tr>
         )}

@@ -47,6 +47,7 @@ type AllInOneOptions struct {
 	TLS                        rpc.TLSConfig
 	AuthOptions                rpc.AuthOptions
 	LivestatusAddr             string
+	LivestatusSocket           string
 	LivestatusAllowedCIDRs     []netip.Prefix
 	LivestatusTLSConfig        *tls.Config
 	NSCAAddr                   string
@@ -55,7 +56,9 @@ type AllInOneOptions struct {
 	NSCAAllowedCIDRs           []netip.Prefix
 	NSCATLSConfig              *tls.Config
 	NSCAAllowInsecure          bool
+	NSCALegacyStaticXORIV      bool
 	CommandFile                string
+	CheckResultPath            string
 	ArbiterURLs                []string
 	RetentionPolicy            store.RetentionPolicy
 	RetentionInterval          time.Duration
@@ -65,6 +68,8 @@ type AllInOneOptions struct {
 	Version                    string
 	RPCBasePort                int // 0 selects ephemeral free ports automatically
 	Workers                    int
+	PollerTags                 []string
+	ReactionnerTags            []string
 	AllowExternalPlugins       bool
 	AllowedPluginDir           string
 	CredentialsDir             string
@@ -92,6 +97,8 @@ type AllInOne struct {
 	servers              []*http.Server
 	addrs                []net.Listener
 	livestatusSrv        *livestatus.TCPServer
+	livestatusUnixSrv    *livestatus.TCPServer
+	livestatusSocket     string
 	livestatusLn         net.Listener
 	singletonLeaseStore  store.LeaseStore
 	singletonLeaseHolder string
@@ -292,7 +299,6 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		ports[i] = ln.Addr().(*net.TCPAddr).Port
 	}
 
-	var lsSrv *livestatus.TCPServer
 	if opts.LivestatusAddr != "" {
 		ln, err := lc.Listen(context.Background(), "tcp", opts.LivestatusAddr)
 		if err != nil {
@@ -300,13 +306,6 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 			return nil, fmt.Errorf("listen livestatus %s: %w", opts.LivestatusAddr, err)
 		}
 		lsLn = ln
-		lsSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
-			ListenAddr:   opts.LivestatusAddr,
-			Store:        opts.Store,
-			Logger:       opts.Logger,
-			AllowedCIDRs: opts.LivestatusAllowedCIDRs,
-			TLSConfig:    opts.LivestatusTLSConfig,
-		})
 	}
 
 	sats := []domain.SatelliteConfig{
@@ -401,6 +400,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
 		Workers:     opts.Workers,
+		Tags:        append([]string(nil), opts.PollerTags...),
 		Runner:      runner,
 		Logger:      opts.Logger,
 	})
@@ -419,6 +419,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
 		Workers:     opts.Workers,
+		Tags:        append([]string(nil), opts.ReactionnerTags...),
 		Notifier:    notifier,
 		Logger:      opts.Logger,
 	})
@@ -451,21 +452,23 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	recv, err := receiver.New(receiver.Options{
-		Name:             "receiver-1",
-		Realm:            "All",
-		Address:          "127.0.0.1",
-		Port:             ports[5],
-		Token:            rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleReceiver), opts.Token),
-		TLS:              opts.TLS,
-		AuthOptions:      opts.AuthOptions,
-		Version:          opts.Version,
-		NSCAAddr:         opts.NSCAAddr,
-		NSCAPassword:     opts.NSCAPassword,
-		NSCAEncryption:   opts.NSCAEncryption,
-		NSCAAllowedCIDRs: opts.NSCAAllowedCIDRs,
-		NSCATLSConfig:    opts.NSCATLSConfig,
-		CommandFile:      opts.CommandFile,
-		Logger:           opts.Logger,
+		Name:              "receiver-1",
+		Realm:             "All",
+		Address:           "127.0.0.1",
+		Port:              ports[5],
+		Token:             rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleReceiver), opts.Token),
+		TLS:               opts.TLS,
+		AuthOptions:       opts.AuthOptions,
+		Version:           opts.Version,
+		NSCAAddr:          opts.NSCAAddr,
+		NSCAPassword:      opts.NSCAPassword,
+		NSCAEncryption:    opts.NSCAEncryption,
+		NSCAAllowedCIDRs:  opts.NSCAAllowedCIDRs,
+		NSCATLSConfig:     opts.NSCATLSConfig,
+		LegacyStaticXORIV: opts.NSCALegacyStaticXORIV,
+		CommandFile:       opts.CommandFile,
+		CheckResultPath:   opts.CheckResultPath,
+		Logger:            opts.Logger,
 	})
 	if err != nil {
 		cleanup()
@@ -495,6 +498,27 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		}
 	}
 
+	var lsSrv *livestatus.TCPServer
+	if lsLn != nil {
+		lsSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
+			ListenAddr:      opts.LivestatusAddr,
+			Store:           brk.LivestatusStore(),
+			CommandExecutor: brk.LivestatusCommandExecutor(),
+			Logger:          opts.Logger,
+			AllowedCIDRs:    opts.LivestatusAllowedCIDRs,
+			TLSConfig:       opts.LivestatusTLSConfig,
+		})
+	}
+	var lsUnixSrv *livestatus.TCPServer
+	if strings.TrimSpace(opts.LivestatusSocket) != "" {
+		lsUnixSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
+			Store:           brk.LivestatusStore(),
+			CommandExecutor: brk.LivestatusCommandExecutor(),
+			Logger:          opts.Logger,
+			Role:            "admin",
+		})
+	}
+
 	return &AllInOne{
 		Arbiter:              arb,
 		Scheduler:            sched,
@@ -507,6 +531,8 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		servers:              servers,
 		addrs:                listeners,
 		livestatusSrv:        lsSrv,
+		livestatusUnixSrv:    lsUnixSrv,
+		livestatusSocket:     strings.TrimSpace(opts.LivestatusSocket),
 		livestatusLn:         lsLn,
 		singletonLeaseStore:  singletonLeaseStore,
 		singletonLeaseHolder: singletonLeaseHolder,
@@ -624,6 +650,15 @@ func (a *AllInOne) Run(ctx context.Context) error {
 		go func() {
 			defer lsWG.Done()
 			if err := a.livestatusSrv.Serve(coreCtx, a.livestatusLn); err != nil {
+				recordErr(err)
+			}
+		}()
+	}
+	if a.livestatusUnixSrv != nil && a.livestatusSocket != "" {
+		lsWG.Add(1)
+		go func() {
+			defer lsWG.Done()
+			if err := a.livestatusUnixSrv.ListenAndServeUnix(coreCtx, a.livestatusSocket); err != nil {
 				recordErr(err)
 			}
 		}()

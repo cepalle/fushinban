@@ -65,6 +65,27 @@ func CloneTimePtr(t *time.Time) *time.Time {
 	return &c
 }
 
+// CloneBoolPtr returns a deep copy of b, or nil if b is nil.
+func CloneBoolPtr(b *bool) *bool {
+	if b == nil {
+		return nil
+	}
+	c := *b
+	return &c
+}
+
+// CloneIntMap returns a deep copy of in, preserving nil vs empty non-nil maps.
+func CloneIntMap(in map[int]int) map[int]int {
+	if in == nil {
+		return nil
+	}
+	out := make(map[int]int, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
 func cloneRawJSON(in json.RawMessage) json.RawMessage {
 	if in == nil {
 		return nil
@@ -105,6 +126,8 @@ func (r Realm) Clone() Realm {
 func (s SatelliteConfig) Clone() SatelliteConfig {
 	cp := s
 	cp.Modules = CloneStrings(s.Modules)
+	cp.PollerTags = CloneStrings(s.PollerTags)
+	cp.ReactionnerTags = CloneStrings(s.ReactionnerTags)
 	return cp
 }
 
@@ -129,6 +152,13 @@ func (r NotificationRequest) Clone() NotificationRequest {
 	return cp
 }
 
+// Clone returns a deep copy of Downtime.
+func (d Downtime) Clone() Downtime {
+	cp := d
+	cp.StartedAt = CloneTimePtr(d.StartedAt)
+	return cp
+}
+
 // Clone returns a deep copy of Acknowledgement.
 func (a Acknowledgement) Clone() Acknowledgement {
 	cp := a
@@ -139,6 +169,8 @@ func (a Acknowledgement) Clone() Acknowledgement {
 // Clone returns a deep copy of ExternalCommand.
 func (c ExternalCommand) Clone() ExternalCommand {
 	cp := c
+	cp.Fixed = CloneBoolPtr(c.Fixed)
+	cp.DelayUntil = CloneTimePtr(c.DelayUntil)
 	cp.StartTime = CloneTimePtr(c.StartTime)
 	cp.EndTime = CloneTimePtr(c.EndTime)
 	cp.ExpiresAt = CloneTimePtr(c.ExpiresAt)
@@ -202,7 +234,7 @@ func (p InitialSyncPayload) Clone() InitialSyncPayload {
 	})
 	cp.HostLongSidecars = cloneSliceFunc(p.HostLongSidecars, LongOutputSidecar.Clone)
 	cp.ServiceLongSidecars = cloneSliceFunc(p.ServiceLongSidecars, LongOutputSidecar.Clone)
-	cp.Downtimes = cloneSlice(p.Downtimes)
+	cp.Downtimes = cloneSliceFunc(p.Downtimes, Downtime.Clone)
 	cp.Acknowledgements = cloneSliceFunc(p.Acknowledgements, Acknowledgement.Clone)
 	cp.Comments = cloneSlice(p.Comments)
 	cp.ContactDowntimes = cloneSlice(p.ContactDowntimes)
@@ -224,6 +256,9 @@ func (h Host) Clone() Host {
 	cp.BIModulations = CloneStrings(h.BIModulations)
 	cp.MacroModulations = CloneStrings(h.MacroModulations)
 	cp.Triggers = CloneStrings(h.Triggers)
+	cp.ProcessPerformanceData = CloneBoolPtr(h.ProcessPerformanceData)
+	cp.RetainStatusInformation = CloneBoolPtr(h.RetainStatusInformation)
+	cp.RetainNonStatusInformation = CloneBoolPtr(h.RetainNonStatusInformation)
 	cp.CustomVars = CloneStringMap(h.CustomVars)
 	return cp
 }
@@ -242,6 +277,9 @@ func (s Service) Clone() Service {
 	cp.BIModulations = CloneStrings(s.BIModulations)
 	cp.MacroModulations = CloneStrings(s.MacroModulations)
 	cp.Triggers = CloneStrings(s.Triggers)
+	cp.ProcessPerformanceData = CloneBoolPtr(s.ProcessPerformanceData)
+	cp.RetainStatusInformation = CloneBoolPtr(s.RetainStatusInformation)
+	cp.RetainNonStatusInformation = CloneBoolPtr(s.RetainNonStatusInformation)
 	cp.CustomVars = CloneStringMap(s.CustomVars)
 	return cp
 }
@@ -354,6 +392,7 @@ func (e ServiceEscalation) Clone() ServiceEscalation {
 func (m ResultModulation) Clone() ResultModulation {
 	cp := m
 	cp.ExitCodesMatch = CloneInts(m.ExitCodesMatch)
+	cp.ExitCodesTranslate = CloneIntMap(m.ExitCodesTranslate)
 	return cp
 }
 
@@ -370,6 +409,8 @@ func (r DiscoveryRule) Clone() DiscoveryRule {
 	cp.MatchesPorts = CloneInts(r.MatchesPorts)
 	cp.AddHostGroups = CloneStrings(r.AddHostGroups)
 	cp.AddServices = CloneStrings(r.AddServices)
+	cp.IsUp = CloneBoolPtr(r.IsUp)
+	cp.UseTemplates = CloneStrings(r.UseTemplates)
 	return cp
 }
 
@@ -403,6 +444,7 @@ func (m PackManifest) Clone() PackManifest {
 // mutable backing slices or maps.
 func (r RealmConfigSlice) Clone() RealmConfigSlice {
 	cp := r
+	cp.GlobalSettings = r.GlobalSettings.Clone()
 	cp.Hosts = cloneSliceFunc(r.Hosts, Host.Clone)
 	cp.Services = cloneSliceFunc(r.Services, Service.Clone)
 	cp.Commands = cloneSlice(r.Commands)

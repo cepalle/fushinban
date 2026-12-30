@@ -30,6 +30,7 @@ var snmpBufPool = sync.Pool{
 }
 
 const (
+	snmpVersion1          = 0
 	snmpVersion2c         = 1
 	snmpDefaultRetries    = 2
 	snmpMaxRetries        = 5
@@ -83,6 +84,7 @@ type snmpResponse struct {
 type snmpCheckConfig struct {
 	host      string
 	port      int
+	version   int64
 	community string
 	oid       string
 	substring string
@@ -94,6 +96,7 @@ type snmpCheckConfig struct {
 	critRange perfdata.Range
 	warnPerf  string
 	critPerf  string
+	v3        snmpV3Config
 }
 
 func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
@@ -101,15 +104,37 @@ func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
 	fs.SetOutput(io.Discard)
 	host := fs.String("H", "", "SNMP agent host")
 	port := fs.Int("p", 161, "SNMP UDP port")
-	community := fs.String("C", "public", "SNMPv2c community string")
+	proto := fs.String("P", "2c", "SNMP protocol version: 1, 2c, or 3")
+	community := fs.String("C", "public", "SNMP community string")
 	oid := fs.String("o", "", "OID to query (e.g. 1.3.6.1.2.1.1.3.0)")
 	warnRaw := fs.String("w", "", "warning threshold (numeric or Nagios range)")
 	critRaw := fs.String("c", "", "critical threshold (numeric or Nagios range)")
 	substring := fs.String("s", "", "expected substring match")
 	label := fs.String("l", "snmp", "metric label")
 	retries := fs.Int("r", snmpDefaultRetries, "number of UDP retries on timeout (0..5)")
+	v3User := fs.String("U", "", "SNMPv3 USM security name (username)")
+	fs.StringVar(v3User, "username", "", "SNMPv3 USM security name (username)")
+	v3Level := fs.String("L", "noAuthNoPriv", "SNMPv3 security level: noAuthNoPriv, authNoPriv, authPriv")
+	v3AuthProto := fs.String("a", "SHA", "SNMPv3 auth protocol: MD5, SHA, SHA256")
+	v3AuthPass := fs.String("A", "", "SNMPv3 auth passphrase")
+	v3PrivProto := fs.String("x", "AES", "SNMPv3 privacy protocol: AES, DES")
+	v3PrivPass := fs.String("X", "", "SNMPv3 privacy passphrase")
+	v3CtxEngine := fs.String("E", "", "SNMPv3 contextEngineID (hex)")
+	v3CtxName := fs.String("n", "", "SNMPv3 contextName")
 	if err := fs.Parse(args); err != nil {
 		return snmpCheckConfig{}, fmt.Errorf("invalid args: %w", err)
+	}
+
+	var snmpVer int64
+	switch strings.ToLower(strings.TrimSpace(*proto)) {
+	case "1", "v1":
+		snmpVer = snmpVersion1
+	case "", "2", "2c", "v2c":
+		snmpVer = snmpVersion2c
+	case "3", "v3":
+		snmpVer = snmpVersion3
+	default:
+		return snmpCheckConfig{}, fmt.Errorf("unsupported SNMP protocol version %q (supported: 1, 2c, 3)", *proto)
 	}
 
 	targetHost := strings.TrimSpace(*host)
@@ -132,11 +157,43 @@ func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
 	cfg := snmpCheckConfig{
 		host:      targetHost,
 		port:      *port,
+		version:   snmpVer,
 		community: *community,
 		oid:       targetOID,
 		substring: *substring,
 		label:     metricLabel,
 		retries:   retryCount,
+	}
+	if snmpVer == snmpVersion3 {
+		secLevel, err := normalizeSNMPv3SecLevel(*v3Level)
+		if err != nil {
+			return snmpCheckConfig{}, err
+		}
+		authProto, err := normalizeSNMPv3AuthProto(*v3AuthProto)
+		if err != nil {
+			return snmpCheckConfig{}, err
+		}
+		privProto, err := normalizeSNMPv3PrivProto(*v3PrivProto)
+		if err != nil {
+			return snmpCheckConfig{}, err
+		}
+		ctxEng, err := parseHexEngineID(*v3CtxEngine)
+		if err != nil {
+			return snmpCheckConfig{}, err
+		}
+		cfg.v3 = snmpV3Config{
+			User:            strings.TrimSpace(*v3User),
+			SecLevel:        secLevel,
+			AuthProto:       authProto,
+			AuthPass:        *v3AuthPass,
+			PrivProto:       privProto,
+			PrivPass:        *v3PrivPass,
+			ContextEngineID: ctxEng,
+			ContextName:     *v3CtxName,
+		}
+		if err := cfg.v3.validate(); err != nil {
+			return snmpCheckConfig{}, err
+		}
 	}
 	if s := strings.TrimSpace(*warnRaw); s != "" {
 		r, err := perfdata.ParseRange(s)
@@ -159,7 +216,7 @@ func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
 	return cfg, nil
 }
 
-func readMatchingSNMPResponse(conn net.Conn, buf []byte, addr, community string, reqID int32) (snmpResponse, bool, error) {
+func readMatchingSNMPResponse(conn net.Conn, buf []byte, addr string, wantVersion int64, community string, reqID int32) (snmpResponse, bool, error) {
 	var lastErr error
 	for pktCount := 0; pktCount < snmpMaxReadPackets; pktCount++ {
 		n, readErr := conn.Read(buf)
@@ -169,9 +226,9 @@ func readMatchingSNMPResponse(conn net.Conn, buf []byte, addr, community string,
 		decoded, decErr := decodeSNMPv2cResponse(buf[:n])
 		if decErr != nil {
 			lastErr = decErr
-		} else if decoded.RequestID != int64(reqID) || decoded.Version != snmpVersion2c || decoded.Community != community {
+		} else if decoded.RequestID != int64(reqID) || decoded.Version != wantVersion || decoded.Community != community {
 			if decoded.RequestID == int64(reqID) {
-				if decoded.Version != snmpVersion2c {
+				if decoded.Version != wantVersion {
 					lastErr = fmt.Errorf("unexpected response version %d", decoded.Version)
 				} else {
 					// Never echo decoded.Community in errors to avoid leaking credentials/secrets.
@@ -237,7 +294,7 @@ func sendSNMPGetWithRetries(ctx context.Context, env PluginEnv, cfg snmpCheckCon
 			return snmpResponse{}, fmt.Errorf("send to %s failed: %w", addr, err)
 		}
 
-		resp, fatal, readErr := readMatchingSNMPResponse(conn, buf, addr, cfg.community, reqID)
+		resp, fatal, readErr := readMatchingSNMPResponse(conn, buf, addr, cfg.version, cfg.community, reqID)
 		if readErr == nil {
 			return resp, nil
 		}
@@ -340,11 +397,18 @@ func checkSNMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	if err != nil {
 		return 3, fmt.Sprintf("SNMP UNKNOWN - %v", err)
 	}
+	if cfg.version == snmpVersion3 {
+		resp, err := runSNMPv3Get(ctx, env, cfg)
+		if err != nil {
+			return 2, fmt.Sprintf("SNMP CRITICAL - %v", err)
+		}
+		return evaluateSNMPResponse(cfg, resp)
+	}
 	reqID, err := randomSNMPRequestID()
 	if err != nil {
 		return 3, fmt.Sprintf("SNMP UNKNOWN - failed to generate request ID: %v", err)
 	}
-	reqPacket, err := encodeSNMPv2cGetRequest(cfg.community, reqID, cfg.oid)
+	reqPacket, err := encodeSNMPGetRequest(cfg.version, cfg.community, reqID, cfg.oid)
 	if err != nil {
 		return 3, fmt.Sprintf("SNMP UNKNOWN - encode request failed: %v", err)
 	}
@@ -660,6 +724,10 @@ func readBase128(b []byte, pos int) (uint64, int, error) {
 }
 
 func encodeSNMPv2cGetRequest(community string, reqID int32, oid string) ([]byte, error) {
+	return encodeSNMPGetRequest(snmpVersion2c, community, reqID, oid)
+}
+
+func encodeSNMPGetRequest(version int64, community string, reqID int32, oid string) ([]byte, error) {
 	oidTLV, err := encodeBEROID(oid)
 	if err != nil {
 		return nil, err
@@ -676,7 +744,7 @@ func encodeSNMPv2cGetRequest(community string, reqID int32, oid string) ([]byte,
 	pdu := encodeBERTLV(snmpPDUGetRequest, pduBody)
 
 	var msgBody []byte
-	msgBody = append(msgBody, encodeBERInt(snmpVersion2c)...)
+	msgBody = append(msgBody, encodeBERInt(version)...)
 	msgBody = append(msgBody, encodeBERTLV(asn1OctetString, []byte(community))...)
 	msgBody = append(msgBody, pdu...)
 	return encodeBERTLV(asn1Sequence, msgBody), nil

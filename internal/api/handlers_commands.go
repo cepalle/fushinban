@@ -135,6 +135,21 @@ func (s *Server) writeCommandError(w http.ResponseWriter, r *http.Request, msg s
 }
 
 func (s *Server) executeCommand(w http.ResponseWriter, r *http.Request, cmd domain.ExternalCommand, auditTarget string, auditPayload any, errMsg string) {
+	scope, ok := s.requireContactScope(w, r)
+	if !ok {
+		return
+	}
+	if scope != nil {
+		if cmd.HostName == "" {
+			if cmd.Kind != domain.CmdScheduleContactDowntime || !strings.EqualFold(cmd.ContactName, scope.ContactName) {
+				writeProblemReq(w, r, http.StatusForbidden, "forbidden", "contact-scoped users cannot run global or group commands")
+				return
+			}
+		} else if !scope.allowsTarget(cmd.ObjectType, cmd.HostName, cmd.ServiceDesc) {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
+			return
+		}
+	}
 	if cmd.Author == "" {
 		cmd.Author = currentClaims(r).Username
 	}
@@ -335,6 +350,14 @@ func (s *Server) handlePassive(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Output) == "" {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "output is required")
+		return
+	}
+	scope, ok := s.requireContactScope(w, r)
+	if !ok {
+		return
+	}
+	if scope != nil && !scope.allowsTarget(domain.ObjectHost, req.HostName, req.ServiceDesc) {
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
 		return
 	}
 	actor := currentClaims(r).Username

@@ -405,8 +405,14 @@ func (r *HybridRunner) RegisterWithEnv(name string, fn BuiltinEnvFunc) {
 // Execute runs req.CommandArgs directly when provided, otherwise tokenizes
 // req.CommandLine and runs the resolved built-in or external plugin.
 func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) domain.CheckResult {
+	return r.ExecuteWithEnv(ctx, req, nil)
+}
+
+// ExecuteWithEnv executes req like Execute while additionally injecting safe
+// per-execution NAGIOS_* / SHINKEN_MACRO_* environment variables for external plugins.
+func (r *HybridRunner) ExecuteWithEnv(ctx context.Context, req domain.CheckRequest, dynamicEnv []string) domain.CheckResult {
 	if len(req.CommandArgs) > 0 {
-		return r.executeTokens(ctx, req, req.CommandArgs)
+		return r.executeTokens(ctx, req, req.CommandArgs, dynamicEnv)
 	}
 	tokens, err := macro.SplitCommandLine(req.CommandLine)
 	if err != nil || len(tokens) == 0 {
@@ -417,11 +423,17 @@ func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) dom
 		res.Error = res.Output
 		return res
 	}
-	return r.executeTokens(ctx, req, tokens)
+	return r.executeTokens(ctx, req, tokens, dynamicEnv)
 }
 
 // ExecuteArgs executes a pre-tokenized command argv directly without string re-splitting.
 func (r *HybridRunner) ExecuteArgs(ctx context.Context, argv []string, timeout time.Duration) domain.CheckResult {
+	return r.ExecuteArgsWithEnv(ctx, argv, timeout, nil)
+}
+
+// ExecuteArgsWithEnv executes a pre-tokenized command argv with safe per-call
+// NAGIOS_* / SHINKEN_MACRO_* environment variables injected into external plugins.
+func (r *HybridRunner) ExecuteArgsWithEnv(ctx context.Context, argv []string, timeout time.Duration, dynamicEnv []string) domain.CheckResult {
 	req := domain.CheckRequest{Timeout: timeout}
 	if len(argv) == 0 {
 		start := r.Env().clockOrReal().Now()
@@ -431,7 +443,7 @@ func (r *HybridRunner) ExecuteArgs(ctx context.Context, argv []string, timeout t
 		res.Error = res.Output
 		return res
 	}
-	return r.executeTokens(ctx, req, argv)
+	return r.executeTokens(ctx, req, argv, dynamicEnv)
 }
 
 func (r *HybridRunner) initResult(req domain.CheckRequest, start time.Time) domain.CheckResult {
@@ -449,7 +461,7 @@ func (r *HybridRunner) initResult(req domain.CheckRequest, start time.Time) doma
 	}
 }
 
-func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckRequest, tokens []string) domain.CheckResult {
+func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckRequest, tokens []string, dynamicEnv []string) domain.CheckResult {
 	r.mu.RLock()
 	env := r.env
 	defaultTimeout := r.defaultTimeout
@@ -530,6 +542,7 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 		AllowUnconfinedExternal: allowUnconfined,
 		AllowedDir:              allowedDir,
 		AllowPowerShellBypass:   allowPSBypass,
+		DynamicEnv:              dynamicEnv,
 		CachedEnv:               cachedEnv,
 	}
 	execRes := executeExternal(checkCtx, execCfg, cmdName, args)

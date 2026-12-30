@@ -101,6 +101,14 @@ type StateLookup interface {
 	ServiceState(hostName, serviceDesc string) (domain.ServiceState, bool)
 }
 
+// GroupLookup is an optional interface implemented by StateLookup values that
+// support Shinken hostgroup (h:group[,svc]) and servicegroup/hostgroup (g:group[,svc])
+// selectors in bp_rule expressions without changing StateLookup.
+type GroupLookup interface {
+	HostGroupMembers(groupName string) []string
+	ServiceGroupMembers(groupName string) []NodeID
+}
+
 // EvalResult contains the evaluated service state, human-readable explanation, and dependencies.
 type EvalResult struct {
 	State        domain.ServiceState `json:"state"`
@@ -804,6 +812,170 @@ func MatchGlob(pattern, value string) bool {
 	return pi == pn
 }
 
+// MatchBPGlob matches value against a bp_rule pattern where '*' matches any
+// sequence of runes (including '/'), '?' matches any single rune, '[...]'
+// matches a single rune in a bounded character class (supporting ranges like
+// 'a-z', negation via '!' or '^', and escaped characters via '\' inside
+// classes), and '\[', '\*', '\?', '\\' escape metacharacters. An unclosed or
+// malformed '[' is matched literally. Runs in O(len(pattern)*len(value))
+// worst-case time with zero allocations and no backtracking regexes.
+func MatchBPGlob(pattern, value string) bool {
+	pi, vi := 0, 0
+	starPi, starVi := -1, 0
+	pn, vn := len(pattern), len(value)
+
+	for vi < vn {
+		if pi < pn {
+			pb := pattern[pi]
+			vb := value[vi]
+			if pb == '*' {
+				starPi = pi
+				starVi = vi
+				pi++
+				continue
+			}
+			if pb == '\\' && pi+1 < pn {
+				pr, pw := utf8.DecodeRuneInString(pattern[pi+1:])
+				vr, vw := utf8.DecodeRuneInString(value[vi:])
+				if pr == vr {
+					pi += 1 + pw
+					vi += vw
+					continue
+				}
+			} else if pb == '[' {
+				vr, vw := utf8.DecodeRuneInString(value[vi:])
+				if nextPi, ok, valid := matchCharClass(pattern, pi, vr); valid {
+					if ok {
+						pi = nextPi
+						vi += vw
+						continue
+					}
+				} else if pb == vb {
+					// Unclosed/invalid '[' falls back to literal '['.
+					pi++
+					vi++
+					continue
+				}
+			} else if pb < utf8.RuneSelf && vb < utf8.RuneSelf {
+				if pb == '?' || pb == vb {
+					pi++
+					vi++
+					continue
+				}
+			} else {
+				pr, pw := utf8.DecodeRuneInString(pattern[pi:])
+				vr, vw := utf8.DecodeRuneInString(value[vi:])
+				if pr == '?' || pr == vr {
+					pi += pw
+					vi += vw
+					continue
+				}
+			}
+		}
+		if starPi >= 0 {
+			pi = starPi + 1
+			if value[starVi] < utf8.RuneSelf {
+				starVi++
+			} else {
+				_, vw := utf8.DecodeRuneInString(value[starVi:])
+				starVi += vw
+			}
+			vi = starVi
+			continue
+		}
+		return false
+	}
+	for pi < pn && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == pn
+}
+
+// matchCharClass attempts to match rune r against a glob character class starting
+// at pattern[start] == '['. It returns (nextIndex, matched, valid). When valid is
+// false (unclosed '[' or malformed range), callers should treat '[' literally.
+func matchCharClass(pattern string, start int, r rune) (int, bool, bool) {
+	pn := len(pattern)
+	i := start + 1
+	if i >= pn {
+		return start, false, false
+	}
+	negated := false
+	if pattern[i] == '!' || pattern[i] == '^' {
+		negated = true
+		i++
+	}
+	if i >= pn {
+		return start, false, false
+	}
+
+	matched := false
+	first := true
+	for i < pn {
+		if pattern[i] == ']' && !first {
+			if negated {
+				matched = !matched
+			}
+			return i + 1, matched, true
+		}
+		first = false
+
+		lo, loW, ok := readClassRune(pattern, i)
+		if !ok {
+			return start, false, false
+		}
+		i += loW
+
+		if i+1 < pn && pattern[i] == '-' && pattern[i+1] != ']' {
+			hi, hiW, ok := readClassRune(pattern, i+1)
+			if !ok {
+				return start, false, false
+			}
+			if lo > hi {
+				return start, false, false
+			}
+			i += 1 + hiW
+			if r >= lo && r <= hi {
+				matched = true
+			}
+			continue
+		}
+		if r == lo {
+			matched = true
+		}
+	}
+	return start, false, false
+}
+
+func readClassRune(pattern string, pos int) (rune, int, bool) {
+	if pos >= len(pattern) {
+		return 0, 0, false
+	}
+	if pattern[pos] == '\\' {
+		if pos+1 >= len(pattern) {
+			return 0, 0, false
+		}
+		r, w := utf8.DecodeRuneInString(pattern[pos+1:])
+		return r, 1 + w, true
+	}
+	r, w := utf8.DecodeRuneInString(pattern[pos:])
+	return r, w, true
+}
+
+func hasGlobWildcard(pattern string) bool {
+	if strings.ContainsAny(pattern, "*?\\") {
+		return true
+	}
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] == '[' {
+			if _, _, valid := matchCharClass(pattern, i, 0); valid {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 type serviceKeyMinHeap []domain.ServiceKey
 
 func cmpServiceKey(a, b domain.ServiceKey) int {
@@ -959,7 +1131,7 @@ func collectRuleServiceRefs(node Node, allKeys []domain.ServiceKey, rules map[do
 		if n.ServicePattern == "" {
 			return
 		}
-		hasWild := strings.ContainsAny(n.HostPattern, "*?") || strings.ContainsAny(n.ServicePattern, "*?")
+		hasWild := hasGlobWildcard(n.HostPattern) || hasGlobWildcard(n.ServicePattern)
 		if !hasWild {
 			sk := domain.ServiceKey{HostName: n.HostPattern, Description: n.ServicePattern}
 			if _, ok := rules[sk]; ok {
@@ -967,9 +1139,18 @@ func collectRuleServiceRefs(node Node, allKeys []domain.ServiceKey, rules map[do
 			}
 			return
 		}
+		matchedAny := false
 		for _, cand := range allKeys {
-			if MatchGlob(n.HostPattern, cand.HostName) && MatchGlob(n.ServicePattern, cand.Description) {
+			if MatchBPGlob(n.HostPattern, cand.HostName) && MatchBPGlob(n.ServicePattern, cand.Description) {
 				seen[cand] = struct{}{}
+				matchedAny = true
+			}
+		}
+		if !matchedAny && (strings.ContainsRune(n.HostPattern, '[') || strings.ContainsRune(n.ServicePattern, '[')) {
+			for _, cand := range allKeys {
+				if MatchGlob(n.HostPattern, cand.HostName) && MatchGlob(n.ServicePattern, cand.Description) {
+					seen[cand] = struct{}{}
+				}
 			}
 		}
 	case NotNode:
@@ -989,9 +1170,14 @@ func collectRuleServiceRefs(node Node, allKeys []domain.ServiceKey, rules map[do
 	}
 }
 
+func isGroupSelector(hostPattern string) bool {
+	return strings.HasPrefix(hostPattern, "g:") || strings.HasPrefix(hostPattern, "h:")
+}
+
 // unwrapThresholdWildcardRef checks whether a ThresholdNode item is a wildcard
-// RefNode (possibly wrapped in one or more NotNode layers, e.g. !(web-*,HTTP))
-// that expands into multiple sibling threshold items during Compile.
+// or group RefNode (possibly wrapped in one or more NotNode layers, e.g.
+// !(web-*,HTTP) or g:web-svcs) that expands into multiple sibling threshold items
+// during Compile.
 func unwrapThresholdWildcardRef(node Node) (RefNode, int, bool) {
 	negations := 0
 	cur := node
@@ -1007,15 +1193,98 @@ func unwrapThresholdWildcardRef(node Node) (RefNode, int, bool) {
 	if !ok {
 		return RefNode{}, 0, false
 	}
-	if !strings.ContainsAny(ref.HostPattern, "*?") && !strings.ContainsAny(ref.ServicePattern, "*?") {
+	if !hasGlobWildcard(ref.HostPattern) && !hasGlobWildcard(ref.ServicePattern) && !isGroupSelector(ref.HostPattern) {
 		return RefNode{}, 0, false
 	}
 	return ref, negations, true
 }
 
+func expandGroupRef(ref RefNode, lookup StateLookup) []NodeID {
+	gl, ok := lookup.(GroupLookup)
+	if !ok || gl == nil {
+		return nil
+	}
+	groupName := strings.TrimSpace(ref.HostPattern[2:])
+	if groupName == "" {
+		return nil
+	}
+	if strings.HasPrefix(ref.HostPattern, "h:") {
+		members := gl.HostGroupMembers(groupName)
+		if len(members) == 0 {
+			return nil
+		}
+		return expandHostsWithServicePattern(members, ref.ServicePattern, lookup)
+	}
+	if ref.ServicePattern == "" {
+		return gl.ServiceGroupMembers(groupName)
+	}
+	if hosts := gl.HostGroupMembers(groupName); len(hosts) > 0 {
+		return expandHostsWithServicePattern(hosts, ref.ServicePattern, lookup)
+	}
+	members := gl.ServiceGroupMembers(groupName)
+	if len(members) == 0 {
+		return nil
+	}
+	hasWildSvc := hasGlobWildcard(ref.ServicePattern)
+	var out []NodeID
+	for _, id := range members {
+		if !id.IsService() {
+			continue
+		}
+		if hasWildSvc {
+			if MatchBPGlob(ref.ServicePattern, id.ServiceDesc) {
+				out = append(out, id)
+			}
+		} else if id.ServiceDesc == ref.ServicePattern {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 && hasWildSvc && strings.ContainsRune(ref.ServicePattern, '[') {
+		for _, id := range members {
+			if id.IsService() && MatchGlob(ref.ServicePattern, id.ServiceDesc) {
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+func expandHostsWithServicePattern(hosts []string, servicePattern string, lookup StateLookup) []NodeID {
+	hasWildSvc := hasGlobWildcard(servicePattern)
+	var out []NodeID
+	for _, h := range hosts {
+		if servicePattern == "" {
+			out = append(out, NodeID{HostName: h})
+			continue
+		}
+		if !hasWildSvc {
+			out = append(out, NodeID{HostName: h, ServiceDesc: servicePattern})
+			continue
+		}
+		startLen := len(out)
+		svcs := lookup.Services(h)
+		for _, svc := range svcs {
+			if MatchBPGlob(servicePattern, svc) {
+				out = append(out, NodeID{HostName: h, ServiceDesc: svc})
+			}
+		}
+		if len(out) == startLen && strings.ContainsRune(servicePattern, '[') {
+			for _, svc := range svcs {
+				if MatchGlob(servicePattern, svc) {
+					out = append(out, NodeID{HostName: h, ServiceDesc: svc})
+				}
+			}
+		}
+	}
+	return out
+}
+
 func expandRef(ref RefNode, lookup StateLookup) []NodeID {
-	hasWildHost := strings.ContainsAny(ref.HostPattern, "*?")
-	hasWildSvc := strings.ContainsAny(ref.ServicePattern, "*?")
+	if isGroupSelector(ref.HostPattern) {
+		return expandGroupRef(ref, lookup)
+	}
+	hasWildHost := hasGlobWildcard(ref.HostPattern)
+	hasWildSvc := hasGlobWildcard(ref.ServicePattern)
 
 	if !hasWildHost && !hasWildSvc {
 		return []NodeID{{HostName: ref.HostPattern, ServiceDesc: ref.ServicePattern}}
@@ -1023,32 +1292,24 @@ func expandRef(ref RefNode, lookup StateLookup) []NodeID {
 
 	var matchedHosts []string
 	if hasWildHost {
-		for _, h := range lookup.Hosts() {
-			if MatchGlob(ref.HostPattern, h) {
+		allHosts := lookup.Hosts()
+		for _, h := range allHosts {
+			if MatchBPGlob(ref.HostPattern, h) {
 				matchedHosts = append(matchedHosts, h)
+			}
+		}
+		if len(matchedHosts) == 0 && strings.ContainsRune(ref.HostPattern, '[') {
+			for _, h := range allHosts {
+				if MatchGlob(ref.HostPattern, h) {
+					matchedHosts = append(matchedHosts, h)
+				}
 			}
 		}
 	} else {
 		matchedHosts = []string{ref.HostPattern}
 	}
 
-	var out []NodeID
-	for _, h := range matchedHosts {
-		if ref.ServicePattern == "" {
-			out = append(out, NodeID{HostName: h})
-			continue
-		}
-		if !hasWildSvc {
-			out = append(out, NodeID{HostName: h, ServiceDesc: ref.ServicePattern})
-			continue
-		}
-		for _, svc := range lookup.Services(h) {
-			if MatchGlob(ref.ServicePattern, svc) {
-				out = append(out, NodeID{HostName: h, ServiceDesc: svc})
-			}
-		}
-	}
-	return out
+	return expandHostsWithServicePattern(matchedHosts, ref.ServicePattern, lookup)
 }
 
 type parser struct {
@@ -1243,9 +1504,12 @@ func (p *parser) parseThresholdBody(minOK int) (Node, error) {
 
 // parseThresholdItem parses a single item inside "N of: ...":
 //
-//	item := '(' expr ')' | '!' item | thresholdExpr | singleRef
+//	item := '(' expr ')' | '!' item | thresholdExpr | tightHostSvcRef | singleRef
 //
-// Parentheses disambiguate host,service pairs from separate threshold items.
+// Unparenthesized host,svc pairs are recognized when the comma has no surrounding
+// leading space and is immediately followed by a non-whitespace service character
+// (e.g. "2 of: web-1,HTTP, web-2,HTTP, web-3,HTTP"), while ", " continues to
+// separate threshold items (e.g. "2 of: web-01, db-01, gw-01").
 func (p *parser) parseThresholdItem() (Node, error) {
 	p.skipWS()
 	if p.pos >= len(p.src) {
@@ -1290,7 +1554,44 @@ func (p *parser) parseThresholdItem() (Node, error) {
 		defer p.leaveDepth()
 		return p.parseThresholdBody(nestedMin)
 	}
-	return p.parseRef(false)
+	return p.parseThresholdRef()
+}
+
+func (p *parser) isTightServiceComma() bool {
+	if p.pos >= len(p.src) || p.src[p.pos] != ',' {
+		return false
+	}
+	if p.pos+1 >= len(p.src) {
+		return false
+	}
+	next := p.src[p.pos+1]
+	if next == ' ' || next == '\t' || next == '\n' || next == '\r' || next == '\v' || next == '\f' ||
+		next == '&' || next == '|' || next == '(' || next == ')' || next == '!' || next == ',' {
+		return false
+	}
+	if next >= utf8.RuneSelf {
+		r, _ := utf8.DecodeRuneInString(p.src[p.pos+1:])
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *parser) parseThresholdRef() (Node, error) {
+	host, err := p.readAtom()
+	if err != nil {
+		return nil, err
+	}
+	var svc string
+	if p.isTightServiceComma() {
+		p.pos++
+		svc, err = p.readAtom()
+		if err != nil {
+			return nil, fmt.Errorf("expected service name after ',' in %q: %w", host, err)
+		}
+	}
+	return RefNode{HostPattern: host, ServicePattern: svc}, nil
 }
 
 func (p *parser) parseRef(allowCommaService bool) (Node, error) {

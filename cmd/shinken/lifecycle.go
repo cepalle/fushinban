@@ -174,6 +174,10 @@ func runOrderedLifecycle(
 	}
 
 	var daemonWG sync.WaitGroup
+	stopWatchdog := startSDWatchdog(daemonCtx, slog.Default())
+	if err := sdNotifyReady(); err != nil {
+		slog.Debug("systemd READY notify failed", "err", err)
+	}
 	if daemonRun != nil {
 		daemonWG.Add(1)
 		go func() {
@@ -224,6 +228,10 @@ func runOrderedLifecycle(
 	}
 
 	<-runCtx.Done()
+	if err := sdNotifyStopping(); err != nil {
+		slog.Debug("systemd STOPPING notify failed", "err", err)
+	}
+	stopWatchdog()
 
 	// Pre-shutdown drain: give the daemon a bounded window to stop leasing new work
 	// and flush buffered broks/results while HTTP/RPC endpoints remain reachable.
@@ -278,6 +286,7 @@ func setupLivestatusAuxListener(
 	allowedCIDRs []netip.Prefix,
 	lsTLS *tls.Config,
 	st livestatus.QueryStore,
+	cmdExec livestatus.CommandExecutor,
 	logger *slog.Logger,
 ) (net.Listener, *managedAuxListener, error) {
 	if lsCfg == nil || strings.TrimSpace(lsCfg.Addr) == "" {
@@ -288,11 +297,12 @@ func setupLivestatusAuxListener(
 		return nil, nil, fmt.Errorf("listen livestatus %s: %w", lsCfg.Addr, err)
 	}
 	lsSrv := livestatus.NewTCPServer(livestatus.TCPServerOptions{
-		ListenAddr:   lsCfg.Addr,
-		Store:        st,
-		Logger:       logger,
-		TLSConfig:    lsTLS,
-		AllowedCIDRs: allowedCIDRs,
+		ListenAddr:      lsCfg.Addr,
+		Store:           st,
+		CommandExecutor: cmdExec,
+		Logger:          logger,
+		TLSConfig:       lsTLS,
+		AllowedCIDRs:    allowedCIDRs,
 	})
 	aux := &managedAuxListener{
 		run: func(auxCtx context.Context) error {
@@ -300,6 +310,32 @@ func setupLivestatusAuxListener(
 		},
 	}
 	return lsLn, aux, nil
+}
+
+func setupLivestatusUnixAuxListener(
+	lsCfg *livestatusFlags,
+	st livestatus.QueryStore,
+	cmdExec livestatus.CommandExecutor,
+	logger *slog.Logger,
+) *managedAuxListener {
+	if lsCfg == nil || strings.TrimSpace(lsCfg.SocketPath) == "" {
+		return nil
+	}
+	sockPath := strings.TrimSpace(lsCfg.SocketPath)
+	lsSrv := livestatus.NewTCPServer(livestatus.TCPServerOptions{
+		Store:           st,
+		CommandExecutor: cmdExec,
+		Logger:          logger,
+		Role:            "admin",
+	})
+	return &managedAuxListener{
+		run: func(auxCtx context.Context) error {
+			if logger != nil {
+				logger.Info("livestatus Unix socket listening", "socket", sockPath)
+			}
+			return lsSrv.ListenAndServeUnix(auxCtx, sockPath)
+		},
+	}
 }
 
 func serveDaemonWithContext(

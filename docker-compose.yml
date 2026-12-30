@@ -148,7 +148,7 @@ services:
   scheduler-spare:
     <<: *backend-base
     profiles: ["cluster"]
-    command: ["scheduler", "--name", "scheduler-spare", "--realm", "All", "--listen", ":7768", "--advertise", "scheduler-spare", "--port", "7768"]
+    command: ["scheduler", "--name", "scheduler-spare", "--realm", "All", "--listen", ":7768", "--advertise", "scheduler-spare", "--port", "7768", "--spare"]
     environment:
       <<: [*cluster-db-env, *cluster-rpc-env]
     depends_on:

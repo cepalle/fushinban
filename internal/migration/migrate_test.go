@@ -86,7 +86,7 @@ func TestMigrateLegacyDirectory_FullShinken2ConversionAndWrite(t *testing.T) {
 		"builtin://check_http -H $HOSTADDRESS$ -u $ARG1$ -S",
 		"builtin://check_tls -H $HOSTADDRESS$ -p 443 -w 30 -c 7",
 		"builtin://check_tcp -H $HOSTADDRESS$ -p $ARG1$",
-		"builtin://check_snmp -H $HOSTADDRESS$ -C $USER2$ -o 1.3.6.1.2.1.1.3.0 -l uptime",
+		"builtin://check_snmp -H $HOSTADDRESS$ -P 2c -C $USER2$ -o 1.3.6.1.2.1.1.3.0 -l uptime",
 		"builtin://check_nrpe -H $HOSTADDRESS$ -c $ARG1$ -a $ARG2$",
 		"builtin://notify_smtp",
 		"bp_rule             (app-01,HTTP | app-02,HTTP) & core-sw-01,SNMP Uptime",
@@ -104,20 +104,17 @@ func TestMigrateLegacyDirectory_FullShinken2ConversionAndWrite(t *testing.T) {
 		t.Fatal("custom external plugin should be preserved unchanged")
 	}
 	foundCustomWarn := false
-	foundPollerTagWarn := false
 	for _, w := range rep.Warnings {
 		if strings.Contains(w.Message, "check_custom_oracle.sh") {
 			foundCustomWarn = true
-		}
-		if strings.Contains(w.Message, "poller_tag") {
-			foundPollerTagWarn = true
 		}
 	}
 	if !foundCustomWarn {
 		t.Fatalf("expected warning for custom external plugin, got warnings=%+v", rep.Warnings)
 	}
-	if !foundPollerTagWarn {
-		t.Fatalf("expected warning for legacy poller_tag, got warnings=%+v", rep.Warnings)
+	// poller_tag is now preserved as a supported directive instead of emitting a warning.
+	if !strings.Contains(rep.CombinedCfg, "poller_tag") {
+		t.Fatalf("expected legacy poller_tag preserved in CombinedCfg, got:\n%s", rep.CombinedCfg)
 	}
 
 	// Verify legacy modules were mapped in report (livestatus, webui2, pickle-retention-file, nsca).
@@ -522,10 +519,15 @@ func TestPluginRewrite_StandaloneArgBundleOnPreservedExternalPlugins(t *testing.
 		t.Fatalf("unexpected standalone flag bundle warning for -p $ARG1$: %+v", warnClean)
 	}
 
-	// 3. Known plugin preserved due to unsupported flag (-a) with standalone $ARG2$ also warns.
-	_, convHTTP, warnHTTP := convertLegacyCommandLine("command:http_unsup", `/usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -a user:pass $ARG2$`)
-	if convHTTP != nil || warnHTTP == nil || !strings.Contains(warnHTTP.Message, "$ARG2$") || !strings.Contains(warnHTTP.Message, "macro.ResolveArgs") {
-		t.Fatalf("expected standalone $ARG2$ warning on preserved check_http, got conv=%+v warn=%+v", convHTTP, warnHTTP)
+	// 3. Known plugin with now-supported flag (-a) converts and still warns about standalone $ARG2$ bundle;
+	// unsupported flag (--bogus-flag on check_snmp) preserves original command and warns about macro.ResolveArgs.
+	_, convHTTP, warnHTTP := convertLegacyCommandLine("command:http_auth", `/usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -a user:pass $ARG2$`)
+	if convHTTP == nil || warnHTTP == nil || !strings.Contains(warnHTTP.Message, "$ARG2$") {
+		t.Fatalf("expected check_http -a converted with standalone $ARG2$ warning, got conv=%+v warn=%+v", convHTTP, warnHTTP)
+	}
+	_, convSNMP, warnSNMP := convertLegacyCommandLine("command:snmp_unsup", `/usr/lib/nagios/plugins/check_snmp -H $HOSTADDRESS$ --bogus-flag x $ARG2$`)
+	if convSNMP != nil || warnSNMP == nil || !strings.Contains(warnSNMP.Message, "$ARG2$") || !strings.Contains(warnSNMP.Message, "macro.ResolveArgs") {
+		t.Fatalf("expected standalone $ARG2$ warning on preserved check_snmp, got conv=%+v warn=%+v", convSNMP, warnSNMP)
 	}
 
 	// 4. ConvertPlugins=false still warns about standalone $ARGn$ on external plugins.

@@ -144,6 +144,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     hostName={h.name}
                     canOperate={canOperate}
                     activeChecksEnabled={h.active_checks_enabled}
+                    passiveChecksEnabled={h.passive_checks_enabled}
                     notificationsEnabled={h.notifications_enabled}
                     eventHandler={h.event_handler}
                     eventHandlerEnabled={h.event_handler_enabled}
@@ -212,6 +213,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   kind={modal}
                   objectType="host"
                   hostName={h.name}
+                  author={user.username}
                   onClose={() => setModal(null)}
                   onSuccess={() => {
                     setNotice({ kind: 'success', message: 'Command dispatched successfully.' });

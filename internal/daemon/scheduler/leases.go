@@ -29,6 +29,11 @@ func (d *Daemon) LeaseChecks(pollerName string, max int) []domain.CheckRequest {
 
 // LeaseChecksForRealm pops up to max due checks matching realm and returns them to a Poller.
 func (d *Daemon) LeaseChecksForRealm(pollerName, realm string, max int) []domain.CheckRequest {
+	return d.LeaseChecksForRealmAndTags(pollerName, realm, nil, max)
+}
+
+// LeaseChecksForRealmAndTags pops up to max due checks matching realm and worker tags.
+func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []string, max int) []domain.CheckRequest {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.active {
@@ -43,8 +48,14 @@ func (d *Daemon) LeaseChecksForRealm(pollerName, realm string, max int) []domain
 	reqRK := normalizeRealmKey(realm)
 	out := make([]domain.CheckRequest, 0, max)
 
+	tagOf := func(item *scheduledItem) string {
+		if item.objectType == domain.ObjectHost {
+			return d.hostCfg[item.hostName].PollerTag
+		}
+		return d.svcCfg[domain.ServiceKey{HostName: item.hostName, Description: item.svcDesc}].PollerTag
+	}
 	for len(out) < max {
-		item := d.popNextDueItemForRealmLocked(reqRK, now)
+		item := d.popNextDueItemForRealmAndTagsLocked(reqRK, tags, tagOf, now)
 		if item == nil {
 			break
 		}
@@ -74,10 +85,24 @@ func (d *Daemon) LeaseChecksForRealm(pollerName, realm string, max int) []domain
 }
 
 func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (domain.CheckRequest, []string, bool) {
+	ps := d.programStatusLocked()
 	if item.objectType == domain.ObjectHost {
 		cfg, ok := d.hostCfg[item.hostName]
 		st, okS := d.hosts[item.hostName]
-		if !ok || !okS || (!item.forced && !st.ActiveChecksEnabled) {
+		if !ok || !okS || (!item.forced && (!st.ActiveChecksEnabled || !ps.ExecuteHostChecks)) {
+			return domain.CheckRequest{}, nil, false
+		}
+		if d.opts.MaxCheckAge > 0 && !item.forced && !item.dueAt.IsZero() && now.Sub(item.dueAt) > d.opts.MaxCheckAge {
+			interval := cfg.CheckInterval
+			if interval <= 0 {
+				interval = time.Minute
+			}
+			next := now.Add(interval)
+			st.NextCheck = &next
+			d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", cfg.Realm, next, false)
+			d.statStaleResults.Add(1)
+			d.logger.Warn("skipping expired queued host check older than max_check_age",
+				"host", cfg.Name, "age", now.Sub(item.dueAt), "max_check_age", d.opts.MaxCheckAge)
 			return domain.CheckRequest{}, nil, false
 		}
 		if !item.forced {
@@ -103,9 +128,13 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 
 		cmdSpec := cfg.CheckCommand
 		var activeMods []string
-		if overridden, modName := d.applyCheckModulationsLocked(cfg.CheckModulations, now); modName != "" {
-			cmdSpec = overridden
-			activeMods = appendUniqueString(activeMods, modName)
+		if cm, okM := d.activeCheckModulationLocked(cfg.CheckModulations, now); okM {
+			if cm.CheckCommand != "" {
+				cmdSpec = cm.CheckCommand
+			}
+			if cm.Name != "" {
+				activeMods = appendUniqueString(activeMods, cm.Name)
+			}
 		}
 		hostCopy := cfg
 		if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
@@ -135,7 +164,8 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 			HostName:    cfg.Name,
 			CommandLine: cmdLine,
 			CommandArgs: cmdArgs,
-			Timeout:     cfg.CheckTimeout,
+			Env:         d.buildSafeEnvMacrosLocked(&hostCopy, st, nil, nil, nil, "", "", "", now),
+			Timeout:     d.effectiveHostCheckTimeoutLocked(cfg),
 			ScheduledAt: item.dueAt,
 			Realm:       cfg.Realm,
 			Scheduler:   d.opts.Name,
@@ -145,7 +175,20 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 	sKey := domain.ServiceKey{HostName: item.hostName, Description: item.svcDesc}
 	cfg, ok := d.svcCfg[sKey]
 	st, okS := d.svcs[sKey]
-	if !ok || !okS || (!item.forced && !st.ActiveChecksEnabled) {
+	if !ok || !okS || (!item.forced && (!st.ActiveChecksEnabled || !ps.ExecuteServiceChecks)) {
+		return domain.CheckRequest{}, nil, false
+	}
+	if d.opts.MaxCheckAge > 0 && !item.forced && !item.dueAt.IsZero() && now.Sub(item.dueAt) > d.opts.MaxCheckAge {
+		interval := cfg.CheckInterval
+		if interval <= 0 {
+			interval = time.Minute
+		}
+		next := now.Add(interval)
+		st.NextCheck = &next
+		d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, next, false)
+		d.statStaleResults.Add(1)
+		d.logger.Warn("skipping expired queued service check older than max_check_age",
+			"host", cfg.HostName, "service", cfg.Description, "age", now.Sub(item.dueAt), "max_check_age", d.opts.MaxCheckAge)
 		return domain.CheckRequest{}, nil, false
 	}
 	if !item.forced {
@@ -171,9 +214,13 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 
 	cmdSpec := cfg.CheckCommand
 	var activeMods []string
-	if overridden, modName := d.applyCheckModulationsLocked(cfg.CheckModulations, now); modName != "" {
-		cmdSpec = overridden
-		activeMods = appendUniqueString(activeMods, modName)
+	if cm, okM := d.activeCheckModulationLocked(cfg.CheckModulations, now); okM {
+		if cm.CheckCommand != "" {
+			cmdSpec = cm.CheckCommand
+		}
+		if cm.Name != "" {
+			activeMods = appendUniqueString(activeMods, cm.Name)
+		}
 	}
 
 	hCfgCopy := d.hostCfg[cfg.HostName]
@@ -210,7 +257,8 @@ func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (do
 		ServiceDesc: cfg.Description,
 		CommandLine: cmdLine,
 		CommandArgs: cmdArgs,
-		Timeout:     cfg.CheckTimeout,
+		Env:         d.buildSafeEnvMacrosLocked(&hCfgCopy, hSt, &svcCopy, st, nil, "", "", "", now),
+		Timeout:     d.effectiveSvcCheckTimeoutLocked(cfg),
 		ScheduledAt: item.dueAt,
 		Realm:       cfg.Realm,
 		Scheduler:   d.opts.Name,
@@ -260,9 +308,54 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 				heap.Remove(&d.inflightHeap, lease.heapIdx)
 			}
 			checkMods = lease.activeMods
+		} else {
+			ps := d.programStatusLocked()
+			if res.ObjectType == domain.ObjectHost {
+				if st := d.hosts[res.HostName]; !ps.AcceptPassiveHostChecks || (st != nil && !st.PassiveChecksEnabled) {
+					d.statStaleResults.Add(1)
+					continue
+				}
+			} else {
+				key := domain.ServiceKey{HostName: res.HostName, Description: res.ServiceDesc}
+				if st := d.svcs[key]; !ps.AcceptPassiveServiceChecks || (st != nil && !st.PassiveChecksEnabled) {
+					d.statStaleResults.Add(1)
+					continue
+				}
+			}
 		}
 		if res.CheckTime.IsZero() {
 			res.CheckTime = now
+		} else if d.opts.MaxCheckAge > 0 && !res.Passive && now.Sub(res.CheckTime) > d.opts.MaxCheckAge {
+			d.statStaleResults.Add(1)
+			if res.ObjectType == domain.ObjectHost {
+				if cfg, ok := d.hostCfg[res.HostName]; ok {
+					if st := d.hosts[res.HostName]; st != nil && st.ActiveChecksEnabled && cfg.CheckCommand != "" {
+						interval := cfg.CheckInterval
+						if interval <= 0 {
+							interval = time.Minute
+						}
+						next := now.Add(interval)
+						st.NextCheck = &next
+						d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", cfg.Realm, next, false)
+					}
+				}
+			} else {
+				sk := domain.ServiceKey{HostName: res.HostName, Description: res.ServiceDesc}
+				if cfg, ok := d.svcCfg[sk]; ok && cfg.BPRule == "" {
+					if st := d.svcs[sk]; st != nil && st.ActiveChecksEnabled && cfg.CheckCommand != "" {
+						interval := cfg.CheckInterval
+						if interval <= 0 {
+							interval = time.Minute
+						}
+						next := now.Add(interval)
+						st.NextCheck = &next
+						d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, next, false)
+					}
+				}
+			}
+			d.logger.Warn("dropping stale check result older than max_check_age",
+				"host", res.HostName, "service", res.ServiceDesc, "age", now.Sub(res.CheckTime), "max_check_age", d.opts.MaxCheckAge)
+			continue
 		}
 		var pre *precomputedResult
 		if i < len(precomp) {

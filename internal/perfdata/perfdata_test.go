@@ -131,6 +131,40 @@ func TestParse_UndeterminedUAndContinuesPastMalformed(t *testing.T) {
 	}
 }
 
+func TestParseAll_PreservesUndefinedU(t *testing.T) {
+	res, err := ParseAll("a=1ms;5;10 undef=U;80;90;0;100 bare_undef=U 'quoted undef'=U;@10:20;~:50;0;100 b=2.5s")
+	if err != nil {
+		t.Fatalf("ParseAll unexpected error: %v", err)
+	}
+	if len(res.Metrics) != 2 || res.Metrics[0].Label != "a" || res.Metrics[1].Label != "b" {
+		t.Fatalf("unexpected concrete metrics: %+v", res.Metrics)
+	}
+	if len(res.Undefined) != 3 {
+		t.Fatalf("expected 3 undefined metrics, got %d (%+v)", len(res.Undefined), res.Undefined)
+	}
+	u0 := res.Undefined[0]
+	if u0.Label != "undef" || u0.Warn == nil || *u0.Warn != 80 || u0.Crit == nil || *u0.Crit != 90 || u0.Min == nil || *u0.Min != 0 || u0.Max == nil || *u0.Max != 100 {
+		t.Fatalf("unexpected undefined[0]: %+v", u0)
+	}
+	u1 := res.Undefined[1]
+	if u1.Label != "bare_undef" || u1.Warn != nil || u1.Crit != nil || u1.Min != nil || u1.Max != nil {
+		t.Fatalf("unexpected undefined[1]: %+v", u1)
+	}
+	u2 := res.Undefined[2]
+	if u2.Label != "quoted undef" || u2.WarnRaw != "@10:20" || u2.CritRaw != "~:50" || u2.Warn == nil || *u2.Warn != 20 || u2.Crit == nil || *u2.Crit != 50 {
+		t.Fatalf("unexpected undefined[2]: %+v", u2)
+	}
+
+	// Ensure ParseAll still reports malformed entries alongside undefined and valid metrics.
+	partial, err := ParseAll("ok=1ms bad=xyz undef=U")
+	if err == nil {
+		t.Fatal("expected error for malformed metric")
+	}
+	if len(partial.Metrics) != 1 || len(partial.Undefined) != 1 || partial.Undefined[0].Label != "undef" {
+		t.Fatalf("unexpected partial ParseAll result: %+v", partial)
+	}
+}
+
 func TestCheckRange(t *testing.T) {
 	cases := []struct {
 		spec  string

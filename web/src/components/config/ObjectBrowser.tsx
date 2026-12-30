@@ -46,11 +46,13 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
   const realms = useMemo(() => cfg?.realms ?? [], [cfg?.realms]);
   const hostDeps = useMemo(() => cfg?.host_dependencies ?? [], [cfg?.host_dependencies]);
   const serviceDeps = useMemo(() => cfg?.service_dependencies ?? [], [cfg?.service_dependencies]);
+  const hostEscs = useMemo(() => cfg?.host_escalations ?? [], [cfg?.host_escalations]);
   const serviceEscs = useMemo(() => cfg?.service_escalations ?? [], [cfg?.service_escalations]);
 
   const totalModulations =
     checkMods.length + resultMods.length + biMods.length + macroMods.length;
-  const totalDepsEscs = hostDeps.length + serviceDeps.length + serviceEscs.length;
+  const totalDepsEscs =
+    hostDeps.length + serviceDeps.length + hostEscs.length + serviceEscs.length;
 
   const tabs: Array<{ id: BrowserTab; label: string; count: number }> = [
     { id: 'hosts', label: 'Hosts', count: hosts.length },
@@ -290,6 +292,22 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
     [activeTab, serviceDeps, q],
   );
 
+  const filteredHostEscs = useMemo(
+    () =>
+      activeTab === 'deps_escalations'
+        ? hostEscs.filter((e) =>
+            matchesSearch(q, [
+              e.host_name,
+              e.escalation_period,
+              e.escalation_options,
+              e.contacts,
+              e.contact_groups,
+            ]),
+          )
+        : [],
+    [activeTab, hostEscs, q],
+  );
+
   const filteredServiceEscs = useMemo(
     () =>
       activeTab === 'deps_escalations'
@@ -405,6 +423,7 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
                 <DepsEscalationsTab
                   hostDeps={filteredHostDeps}
                   serviceDeps={filteredServiceDeps}
+                  hostEscs={filteredHostEscs}
                   serviceEscs={filteredServiceEscs}
                 />
               );

@@ -28,7 +28,7 @@ var validTableColumns = map[string]map[string]bool{
 		"event_handler": true, "event_handler_enabled": true, "active_modulations": true,
 		"business_impact": true, "effective_business_impact": true, "is_problem": true,
 		"is_impact": true, "source_problems": true, "impacts": true, "scheduler_name": true,
-		"custom_variables": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
 	},
 	"services": {
 		"host_name": true, "description": true, "service_description": true, "display_name": true,
@@ -44,7 +44,7 @@ var validTableColumns = map[string]map[string]bool{
 		"event_handler_enabled": true, "active_modulations": true, "business_impact": true,
 		"effective_business_impact": true, "is_problem": true, "is_impact": true,
 		"source_problems": true, "impacts": true, "scheduler_name": true,
-		"custom_variables": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
 	},
 	"hostgroups": {
 		"name": true, "alias": true, "members": true, "num_hosts": true,
@@ -90,6 +90,76 @@ var validTableColumns = map[string]map[string]bool{
 		"version": true, "last_heartbeat": true, "started_at": true, "checks_scheduled": true,
 		"checks_executed": true, "checks_in_flight": true, "host_count": true,
 		"service_count": true, "errors": true,
+	},
+	"contacts": {
+		"name": true, "alias": true, "email": true, "pager": true,
+		"host_notifications_enabled": true, "service_notifications_enabled": true,
+		"host_notification_period": true, "service_notification_period": true,
+		"host_notification_options": true, "service_notification_options": true,
+		"can_submit_commands": true,
+	},
+	"contactgroups": {
+		"name": true, "alias": true, "members": true,
+	},
+	"commands": {
+		"name": true, "line": true,
+	},
+	"timeperiods": {
+		"name": true, "alias": true, "in": true, "exclude": true,
+	},
+	"hostsbygroup": {
+		"name": true, "host_name": true, "alias": true, "display_name": true,
+		"address": true, "realm": true, "groups": true, "host_groups": true,
+		"parents": true, "state": true, "state_name": true, "state_type": true,
+		"attempt": true, "current_attempt": true, "max_attempts": true, "max_check_attempts": true,
+		"output": true, "plugin_output": true, "long_plugin_output": true, "perf_data": true,
+		"latency": true, "execution_time": true, "last_check": true, "next_check": true,
+		"last_state_change": true, "last_hard_state_change": true, "last_hard_state": true,
+		"acknowledged": true, "in_downtime": true, "scheduled_downtime_depth": true,
+		"flapping": true, "is_flapping": true, "active_checks_enabled": true,
+		"passive_checks_enabled": true, "notifications_enabled": true, "check_command": true,
+		"event_handler": true, "event_handler_enabled": true, "active_modulations": true,
+		"business_impact": true, "effective_business_impact": true, "is_problem": true,
+		"is_impact": true, "source_problems": true, "impacts": true, "scheduler_name": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
+		"hostgroup_name": true, "hostgroup_alias": true,
+	},
+	"servicesbygroup": {
+		"host_name": true, "description": true, "service_description": true, "display_name": true,
+		"realm": true, "groups": true, "service_groups": true, "state": true, "state_name": true,
+		"state_type": true, "attempt": true, "current_attempt": true, "max_attempts": true,
+		"max_check_attempts": true, "output": true, "plugin_output": true, "long_plugin_output": true,
+		"perf_data": true, "latency": true, "execution_time": true, "last_check": true,
+		"next_check": true, "last_state_change": true, "last_hard_state_change": true,
+		"last_hard_state": true, "acknowledged": true, "in_downtime": true,
+		"scheduled_downtime_depth": true, "flapping": true, "is_flapping": true,
+		"active_checks_enabled": true, "passive_checks_enabled": true, "notifications_enabled": true,
+		"bp_rule": true, "bp_explanation": true, "check_command": true, "event_handler": true,
+		"event_handler_enabled": true, "active_modulations": true, "business_impact": true,
+		"effective_business_impact": true, "is_problem": true, "is_impact": true,
+		"source_problems": true, "impacts": true, "scheduler_name": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
+		"servicegroup_name": true, "servicegroup_alias": true,
+	},
+	"servicesbyhostgroup": {
+		"host_name": true, "description": true, "service_description": true, "display_name": true,
+		"realm": true, "groups": true, "service_groups": true, "state": true, "state_name": true,
+		"state_type": true, "attempt": true, "current_attempt": true, "max_attempts": true,
+		"max_check_attempts": true, "output": true, "plugin_output": true, "long_plugin_output": true,
+		"perf_data": true, "latency": true, "execution_time": true, "last_check": true,
+		"next_check": true, "last_state_change": true, "last_hard_state_change": true,
+		"last_hard_state": true, "acknowledged": true, "in_downtime": true,
+		"scheduled_downtime_depth": true, "flapping": true, "is_flapping": true,
+		"active_checks_enabled": true, "passive_checks_enabled": true, "notifications_enabled": true,
+		"bp_rule": true, "bp_explanation": true, "check_command": true, "event_handler": true,
+		"event_handler_enabled": true, "active_modulations": true, "business_impact": true,
+		"effective_business_impact": true, "is_problem": true, "is_impact": true,
+		"source_problems": true, "impacts": true, "scheduler_name": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
+		"hostgroup_name": true, "hostgroup_alias": true,
+	},
+	"columns": {
+		"table": true, "name": true, "description": true, "type": true,
 	},
 }
 
@@ -151,6 +221,8 @@ func hostRecord(h domain.HostStatus, includeCustomVars bool) map[string]any {
 		"impacts":                   h.Impacts,
 		"scheduler_name":            h.SchedulerName,
 		"custom_variables":          cv,
+		"contacts":                  []string(nil),
+		"contact_groups":            []string(nil),
 	}
 }
 
@@ -207,6 +279,8 @@ func serviceRecord(s domain.ServiceStatus, includeCustomVars bool) map[string]an
 		"impacts":                   s.Impacts,
 		"scheduler_name":            s.SchedulerName,
 		"custom_variables":          cv,
+		"contacts":                  []string(nil),
+		"contact_groups":            []string(nil),
 	}
 }
 

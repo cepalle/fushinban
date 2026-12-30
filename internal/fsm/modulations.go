@@ -27,7 +27,26 @@ func applyModulations(
 			for i := range ctx.ResultModulations {
 				m := &ctx.ResultModulations[i]
 				if m.Name == name {
-					if ctx.Periods.IsActive(m.ModulationPeriod, now) && intInSlice(exitCode, m.ExitCodesMatch) {
+					if !ctx.Periods.IsActive(m.ModulationPeriod, now) {
+						break
+					}
+					if len(m.ExitCodesTranslate) > 0 {
+						if mapped, ok := m.ExitCodesTranslate[exitCode]; ok {
+							exitCode = mapped
+							if m.Name != "" {
+								activeMods = appendUniqueString(activeMods, m.Name)
+							}
+							goto doneResultMods
+						}
+					}
+					if m.CriticalIsWarning && exitCode == int(domain.ServiceCritical) {
+						exitCode = int(domain.ServiceWarning)
+						if m.Name != "" {
+							activeMods = appendUniqueString(activeMods, m.Name)
+						}
+						goto doneResultMods
+					}
+					if intInSlice(exitCode, m.ExitCodesMatch) {
 						exitCode = m.ExitCodeModulation
 						if m.Name != "" {
 							activeMods = appendUniqueString(activeMods, m.Name)

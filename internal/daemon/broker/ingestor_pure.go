@@ -53,6 +53,31 @@ func schedulerEndpointChanged(a, b rpc.PeerEndpoint) bool {
 		a.Realm != b.Realm
 }
 
+// filterSchedulersByRealm returns a copy of schedulers eligible for ingestion by a Broker
+// assigned to realm. Filtering is opt-in (enabled == true) so default Brokers continue
+// consuming all active Schedulers regardless of realm metadata.
+func filterSchedulersByRealm(realm string, enabled bool, schedulers []rpc.PeerEndpoint) []rpc.PeerEndpoint {
+	r := strings.TrimSpace(realm)
+	if !enabled || r == "" || strings.EqualFold(r, "All") {
+		return append([]rpc.PeerEndpoint(nil), schedulers...)
+	}
+	var out []rpc.PeerEndpoint
+	for _, s := range schedulers {
+		sr := strings.TrimSpace(s.Realm)
+		if strings.EqualFold(sr, r) {
+			out = append(out, s)
+			continue
+		}
+		for _, hr := range s.HostedRealms {
+			if strings.EqualFold(strings.TrimSpace(hr), r) {
+				out = append(out, s)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // diffSchedulerWorkers computes which scheduler pollers to stop, restart, and start
 // given the currently active worker endpoints, the broker's standby flag, and the
 // configured scheduler peer list. Output slices are sorted by scheduler name.

@@ -23,6 +23,7 @@ type queuedAlert struct {
 	// Queue metadata managed exclusively by alertQueue under Daemon.mu.
 	seq       uint64
 	realmKey  string
+	tag       string
 	readyEl   *list.Element
 	delayedIx int // >= 0 when stored in realmAlertQueue.delayed, -1 otherwise
 	shed      bool
@@ -470,10 +471,39 @@ func (q *alertQueue) popRealm(rk string, limit int, now time.Time, blocked map[s
 	}
 }
 
+func (q *alertQueue) popRealmWithTags(rk string, workerTags []string, limit int, now time.Time, blocked map[string]bool, out *[]*queuedAlert) {
+	rq := q.waiting[rk]
+	if rq == nil {
+		return
+	}
+	q.promoteDueLocked(rq, now)
+	if rq.ready == nil || rq.ready.Len() == 0 {
+		return
+	}
+	for el := rq.ready.Front(); el != nil && len(*out) < limit; {
+		next := el.Next()
+		a := el.Value.(*queuedAlert)
+		target := a.target()
+		if !blocked[target] && (len(workerTags) == 0 || matchesTag(a.tag, workerTags)) {
+			if minDelSeq, hasDel := q.minDelayedSeq(target); hasDel && minDelSeq < a.seq {
+				blocked[target] = true
+			} else {
+				blocked[target] = a.isNotification()
+				*out = append(*out, q.remove(a))
+			}
+		}
+		el = next
+	}
+}
+
 // pop removes up to limit due alerts that a Reactionner of realm may send: its own realm then
 // "all", or every realm in turn when it serves "all". A contact is told about one object by one
 // alert at a time: the next one waits for the outcome of the previous one.
 func (q *alertQueue) pop(realm string, limit int, now time.Time) []*queuedAlert {
+	return q.popWithTags(realm, nil, limit, now)
+}
+
+func (q *alertQueue) popWithTags(realm string, workerTags []string, limit int, now time.Time) []*queuedAlert {
 	if len(q.byID) == 0 || limit <= 0 {
 		return nil
 	}
@@ -486,8 +516,8 @@ func (q *alertQueue) pop(realm string, limit int, now time.Time) []*queuedAlert 
 		blocked[f.target()] = f.isNotification()
 	}
 	if rk := normalizeRealmKey(realm); rk != "all" {
-		q.popRealm(rk, limit, now, blocked, &out)
-		q.popRealm("all", limit, now, blocked, &out)
+		q.popRealmWithTags(rk, workerTags, limit, now, blocked, &out)
+		q.popRealmWithTags("all", workerTags, limit, now, blocked, &out)
 		return out
 	}
 	keys := make([]string, 0, len(q.waiting))
@@ -498,7 +528,7 @@ func (q *alertQueue) pop(realm string, limit int, now time.Time) []*queuedAlert 
 	start := q.rrIdx % len(keys)
 	q.rrIdx = (q.rrIdx + 1) % len(keys)
 	for i := range keys {
-		q.popRealm(keys[(start+i)%len(keys)], limit, now, blocked, &out)
+		q.popRealmWithTags(keys[(start+i)%len(keys)], workerTags, limit, now, blocked, &out)
 	}
 	return out
 }

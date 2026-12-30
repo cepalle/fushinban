@@ -1,0 +1,482 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/memory"
+)
+
+type contactScopeBroker struct {
+	mu      sync.Mutex
+	objs    map[string]any
+	hash    string
+	cmds    []domain.ExternalCommand
+	passive []rpc.PassiveCheckRequest
+	subs    []chan domain.StreamEvent
+}
+
+func newContactScopeBroker() *contactScopeBroker {
+	return &contactScopeBroker{
+		hash: "scope-hash-v1",
+		objs: map[string]any{
+			"contacts": []domain.Contact{
+				{Name: "alice", Alias: "Alice", ContactGroups: []string{"team-a"}},
+				{Name: "bob", Alias: "Bob", ContactGroups: []string{"team-b"}},
+			},
+			"contact_groups": []domain.ContactGroup{
+				{Name: "team-a", Alias: "Team A", Members: []string{"alice"}},
+				{Name: "team-b", Alias: "Team B", Members: []string{"bob"}},
+			},
+			"commands": []domain.Command{
+				{Name: "check_dummy", CommandLine: "builtin://check_dummy 0 OK"},
+			},
+			"time_periods": []domain.TimePeriod{
+				{Name: "24x7", Alias: "Always"},
+			},
+			"hosts": []domain.Host{
+				{Name: "host-a", Contacts: []string{"alice"}},
+				{Name: "host-a-grp", ContactGroups: []string{"team-a"}},
+				{Name: "host-b", Contacts: []string{"bob"}},
+			},
+			"services": []domain.Service{
+				{HostName: "host-a", Description: "HTTP", Contacts: []string{"alice"}},
+				{HostName: "host-a-grp", Description: "PING", ContactGroups: []string{"team-a"}},
+				{HostName: "host-b", Description: "DB", Contacts: []string{"bob"}},
+				{HostName: "host-b", Description: "SHARED", Contacts: []string{"alice", "bob"}},
+			},
+		},
+	}
+}
+
+func (b *contactScopeBroker) SendCommand(_ context.Context, cmd domain.ExternalCommand) error {
+	b.mu.Lock()
+	b.cmds = append(b.cmds, cmd)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *contactScopeBroker) SendGlobalCommand(_ context.Context, cmd domain.ExternalCommand) error {
+	b.mu.Lock()
+	b.cmds = append(b.cmds, cmd)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *contactScopeBroker) SubmitPassive(_ context.Context, req rpc.PassiveCheckRequest) error {
+	b.mu.Lock()
+	b.passive = append(b.passive, req)
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *contactScopeBroker) GetTopology(_ context.Context) (rpc.TopologySnapshot, error) {
+	return rpc.TopologySnapshot{ConfigHash: b.hash}, nil
+}
+
+func (b *contactScopeBroker) GetEdges(_ context.Context) ([]graph.Edge, error) {
+	return []graph.Edge{
+		{
+			From: graph.GraphNodeID{ObjectType: domain.ObjectHost, HostName: "host-a"},
+			To:   graph.GraphNodeID{ObjectType: domain.ObjectHost, HostName: "host-b"},
+			Kind: "parent",
+		},
+	}, nil
+}
+
+func (b *contactScopeBroker) GetConfigObjects(_ context.Context) (map[string]any, error) {
+	return b.objs, nil
+}
+
+func (b *contactScopeBroker) TriggerReload(_ context.Context) (rpc.ReloadResponse, error) {
+	return rpc.ReloadResponse{OK: true, ConfigHash: b.hash}, nil
+}
+
+func (b *contactScopeBroker) Subscribe() (<-chan domain.StreamEvent, func()) {
+	ch := make(chan domain.StreamEvent, 16)
+	b.mu.Lock()
+	b.subs = append(b.subs, ch)
+	b.mu.Unlock()
+	return ch, func() {}
+}
+
+func (b *contactScopeBroker) Publish(ev domain.StreamEvent) {
+	b.mu.Lock()
+	subs := append([]chan domain.StreamEvent(nil), b.subs...)
+	b.mu.Unlock()
+	for _, ch := range subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func setupContactScopeTestServer(t *testing.T) (*Server, *memory.Store, *contactScopeBroker, map[string]string) {
+	t.Helper()
+	st := memory.New()
+	br := newContactScopeBroker()
+	srv := NewServer(Options{
+		Broker:    br,
+		Store:     st,
+		JWTSecret: "test-secret-for-contact-scope-32bytes!",
+	})
+	t.Cleanup(srv.Close)
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	for _, h := range []domain.HostStatus{
+		{Name: "host-a", State: domain.HostDown, StateType: domain.StateHard, IsProblem: true, BusinessImpact: 3, EffectiveBusinessImpact: 3, Realm: "All", Output: "down-a", UpdatedAt: now},
+		{Name: "host-a-grp", State: domain.HostUp, StateType: domain.StateHard, BusinessImpact: 2, EffectiveBusinessImpact: 2, Realm: "All", Output: "up-a-grp", UpdatedAt: now},
+		{Name: "host-b", State: domain.HostDown, StateType: domain.StateHard, IsProblem: true, BusinessImpact: 5, EffectiveBusinessImpact: 5, Realm: "All", Output: "down-b", UpdatedAt: now},
+	} {
+		if err := st.UpsertHostStatus(ctx, h); err != nil {
+			t.Fatalf("upsert host %s: %v", h.Name, err)
+		}
+	}
+	for _, s := range []domain.ServiceStatus{
+		{HostName: "host-a", Description: "HTTP", State: domain.ServiceCritical, StateType: domain.StateHard, IsProblem: true, BusinessImpact: 3, EffectiveBusinessImpact: 3, Realm: "All", Output: "crit-a", UpdatedAt: now},
+		{HostName: "host-a-grp", Description: "PING", State: domain.ServiceOK, StateType: domain.StateHard, BusinessImpact: 2, EffectiveBusinessImpact: 2, Realm: "All", Output: "ok-a-grp", UpdatedAt: now},
+		{HostName: "host-b", Description: "DB", State: domain.ServiceCritical, StateType: domain.StateHard, IsProblem: true, BusinessImpact: 5, EffectiveBusinessImpact: 5, Realm: "All", Output: "crit-b", UpdatedAt: now},
+		{HostName: "host-b", Description: "SHARED", State: domain.ServiceWarning, StateType: domain.StateHard, IsProblem: true, BusinessImpact: 2, EffectiveBusinessImpact: 2, Realm: "All", Output: "warn-shared", UpdatedAt: now},
+	} {
+		if err := st.UpsertServiceStatus(ctx, s); err != nil {
+			t.Fatalf("upsert service %s/%s: %v", s.HostName, s.Description, err)
+		}
+	}
+	_ = st.AppendStateHistory(ctx, domain.StateHistoryEntry{ObjectType: domain.ObjectHost, HostName: "host-a", State: "DOWN", Output: "a", OccurredAt: now})
+	_ = st.AppendStateHistory(ctx, domain.StateHistoryEntry{ObjectType: domain.ObjectHost, HostName: "host-b", State: "DOWN", Output: "b", OccurredAt: now})
+	_ = st.AppendNotification(ctx, store.NotificationLogEntry{ObjectType: domain.ObjectHost, HostName: "host-a", ContactName: "alice", State: "DOWN", Output: "n-a", OccurredAt: now})
+	_ = st.AppendNotification(ctx, store.NotificationLogEntry{ObjectType: domain.ObjectHost, HostName: "host-b", ContactName: "bob", State: "DOWN", Output: "n-b", OccurredAt: now})
+	_ = st.UpsertContactDowntime(ctx, domain.ContactDowntime{ID: "cdt-a", ContactName: "alice", StartTime: now, EndTime: now.Add(time.Hour), Active: true, CreatedAt: now})
+	_ = st.UpsertContactDowntime(ctx, domain.ContactDowntime{ID: "cdt-b", ContactName: "bob", StartTime: now, EndTime: now.Add(time.Hour), Active: true, CreatedAt: now})
+
+	createToken := func(username, role, contactName string) string {
+		u, err := st.CreateUser(ctx, store.User{
+			Username:    username,
+			Role:        role,
+			DisplayName: username,
+			ContactName: contactName,
+		})
+		if err != nil {
+			t.Fatalf("create user %s: %v", username, err)
+		}
+		tok, _, err := srv.issueSessionToken(ctx, u)
+		if err != nil {
+			t.Fatalf("issue token %s: %v", username, err)
+		}
+		return tok
+	}
+
+	tokens := map[string]string{
+		"admin":        createToken("admin", "admin", ""),
+		"op_global":    createToken("op_global", "operator", ""),
+		"alice_op":     createToken("alice_op", "operator", "alice"),
+		"alice_viewer": createToken("alice_viewer", "viewer", "alice"),
+	}
+	return srv, st, br, tokens
+}
+
+func doAuthedJSON(t *testing.T, srv *Server, method, path, token string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode body: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Authorization", "Bearer "+token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestContactScope_VisibilityAndBackwardsCompat(t *testing.T) {
+	srv, _, _, tokens := setupContactScopeTestServer(t)
+
+	// 1. Admin sees all 3 hosts and 4 services.
+	rec := doAuthedJSON(t, srv, http.MethodGet, "/api/v1/hosts", tokens["admin"], nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("admin hosts status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var adminHosts []domain.HostStatus
+	_ = json.Unmarshal(rec.Body.Bytes(), &adminHosts)
+	if len(adminHosts) != 3 {
+		t.Fatalf("expected 3 hosts for admin, got %d", len(adminHosts))
+	}
+
+	// 2. Non-admin WITHOUT contact_name sees all 3 hosts (backwards compat).
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/hosts", tokens["op_global"], nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("op_global hosts status=%d", rec.Code)
+	}
+	var globalHosts []domain.HostStatus
+	_ = json.Unmarshal(rec.Body.Bytes(), &globalHosts)
+	if len(globalHosts) != 3 {
+		t.Fatalf("expected 3 hosts for unrestricted operator, got %d", len(globalHosts))
+	}
+
+	// 3. Contact-scoped alice sees ONLY host-a (direct) and host-a-grp (via team-a).
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/hosts", tokens["alice_viewer"], nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice hosts status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var aliceHosts []domain.HostStatus
+	_ = json.Unmarshal(rec.Body.Bytes(), &aliceHosts)
+	if len(aliceHosts) != 2 {
+		t.Fatalf("expected 2 hosts for alice, got %d: %+v", len(aliceHosts), aliceHosts)
+	}
+
+	// 4. Alice sees HTTP (host-a), PING (host-a-grp), SHARED (host-b), NOT host-b/DB.
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/services", tokens["alice_viewer"], nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("alice services status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var aliceSvcs []domain.ServiceStatus
+	_ = json.Unmarshal(rec.Body.Bytes(), &aliceSvcs)
+	if len(aliceSvcs) != 3 {
+		t.Fatalf("expected 3 services for alice, got %d: %+v", len(aliceSvcs), aliceSvcs)
+	}
+	for _, s := range aliceSvcs {
+		if s.HostName == "host-b" && s.Description == "DB" {
+			t.Fatalf("alice must not see host-b/DB")
+		}
+	}
+
+	// 5. Direct detail access to out-of-scope host/service returns 403.
+	if rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/hosts/host-b", tokens["alice_viewer"], nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for host-b detail, got %d", rec.Code)
+	}
+	if rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/services/host-b/DB", tokens["alice_viewer"], nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for host-b/DB detail, got %d", rec.Code)
+	}
+	if rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/services/host-b/SHARED", tokens["alice_viewer"], nil); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for host-b/SHARED detail, got %d", rec.Code)
+	}
+
+	// 6. Overview, Problems, History, Notifications, ContactDowntimes, ImpactGraph, ConfigContacts are scoped.
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/overview", tokens["alice_viewer"], nil)
+	var ov store.OverviewStats
+	_ = json.Unmarshal(rec.Body.Bytes(), &ov)
+	if ov.TotalHosts != 2 || ov.TotalServices != 3 || ov.RootProblems != 3 {
+		t.Fatalf("unexpected scoped overview: %+v", ov)
+	}
+
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/problems", tokens["alice_viewer"], nil)
+	var probs []store.ProblemSummary
+	_ = json.Unmarshal(rec.Body.Bytes(), &probs)
+	for _, p := range probs {
+		if p.HostName == "host-b" && p.ServiceDesc != "SHARED" {
+			t.Fatalf("out-of-scope problem leaked: %+v", p)
+		}
+	}
+
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/history?type=state", tokens["alice_viewer"], nil)
+	if strings.Contains(rec.Body.String(), "host-b") {
+		t.Fatalf("out-of-scope state history leaked: %s", rec.Body.String())
+	}
+
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/history?type=notification", tokens["alice_viewer"], nil)
+	if strings.Contains(rec.Body.String(), "host-b") {
+		t.Fatalf("out-of-scope notification leaked: %s", rec.Body.String())
+	}
+
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/contact-downtimes", tokens["alice_viewer"], nil)
+	if strings.Contains(rec.Body.String(), "bob") || !strings.Contains(rec.Body.String(), "alice") {
+		t.Fatalf("contact downtimes not scoped properly: %s", rec.Body.String())
+	}
+
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/config/contacts", tokens["alice_viewer"], nil)
+	if strings.Contains(rec.Body.String(), "bob") || !strings.Contains(rec.Body.String(), "alice") {
+		t.Fatalf("config contacts not scoped properly: %s", rec.Body.String())
+	}
+
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/impact-graph", tokens["alice_viewer"], nil)
+	if strings.Contains(rec.Body.String(), `"host:host-b"`) {
+		t.Fatalf("impact graph leaked out-of-scope host-b: %s", rec.Body.String())
+	}
+}
+
+func TestContactScope_CommandsAndUserCRUD(t *testing.T) {
+	srv, _, _, tokens := setupContactScopeTestServer(t)
+
+	// In-scope command succeeds for alice_op.
+	rec := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/commands/force-check", tokens["alice_op"], map[string]any{
+		"object_type": "host",
+		"host_name":   "host-a",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on in-scope command, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Out-of-scope command returns 403.
+	rec = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/commands/force-check", tokens["alice_op"], map[string]any{
+		"object_type": "host",
+		"host_name":   "host-b",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on out-of-scope command, got %d", rec.Code)
+	}
+
+	// Global command via /commands/raw returns 403 for contact-scoped user.
+	rec = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/commands/raw", tokens["alice_op"], map[string]any{
+		"command": "DISABLE_NOTIFICATIONS",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on global raw command, got %d", rec.Code)
+	}
+
+	// Passive check on out-of-scope service returns 403.
+	rec = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/passive", tokens["alice_op"], map[string]any{
+		"host_name":    "host-b",
+		"service_desc": "DB",
+		"exit_code":    0,
+		"output":       "spoofed",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on out-of-scope passive check, got %d", rec.Code)
+	}
+
+	// User CRUD & /me expose contact_name.
+	rec = doAuthedJSON(t, srv, http.MethodGet, "/api/v1/auth/me", tokens["alice_op"], nil)
+	if !strings.Contains(rec.Body.String(), `"contact_name":"alice"`) {
+		t.Fatalf("expected /me to include contact_name=alice, got %s", rec.Body.String())
+	}
+	rec = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/users", tokens["admin"], map[string]any{
+		"username":     "charlie",
+		"password":     "strongpassword123",
+		"role":         "viewer",
+		"display_name": "Charlie",
+		"contact_name": "alice",
+	})
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"contact_name":"alice"`) {
+		t.Fatalf("expected 201 with contact_name=alice, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestContactScope_LivestatusAuthUserAndSpoofBlocked(t *testing.T) {
+	srv, _, _, tokens := setupContactScopeTestServer(t)
+
+	// 1. Alice querying hosts sees only host-a and host-a-grp.
+	rec := doAuthedJSON(t, srv, http.MethodPost, "/api/v1/livestatus", tokens["alice_viewer"], map[string]any{
+		"query": "GET hosts\nColumns: name",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("livestatus status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "host-b") || !strings.Contains(rec.Body.String(), "host-a") {
+		t.Fatalf("livestatus hosts not filtered by contact scope: %s", rec.Body.String())
+	}
+
+	// 2. Spoofing AuthUser: bob returns 403.
+	rec = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/livestatus", tokens["alice_viewer"], map[string]any{
+		"query": "GET hosts\nColumns: name\nAuthUser: bob",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on spoofed AuthUser, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 3. Config tables served via optional providers.
+	rec = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/livestatus", tokens["admin"], map[string]any{
+		"query": "GET contacts\nColumns: name",
+	})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "alice") || !strings.Contains(rec.Body.String(), "bob") {
+		t.Fatalf("expected admin GET contacts to include alice & bob, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Scoped operator COMMAND on out-of-scope host is rejected.
+	rec = doAuthedJSON(t, srv, http.MethodPost, "/api/v1/livestatus", tokens["alice_op"], map[string]any{
+		"query": "COMMAND [1700000000] SCHEDULE_FORCED_HOST_CHECK;host-b;1700000000",
+	})
+	if rec.Code < 400 {
+		t.Fatalf("expected error on out-of-scope Livestatus COMMAND, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestContactScope_SSEFiltered(t *testing.T) {
+	srv, _, br, tokens := setupContactScopeTestServer(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/stream", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+tokens["alice_viewer"])
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	clientReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/stream", nil)
+	clientReq.Header.Set("Authorization", "Bearer "+tokens["alice_viewer"])
+	resp, err := http.DefaultClient.Do(clientReq)
+	if err != nil {
+		t.Fatalf("SSE connect failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_ = req
+
+	reader := bufio.NewReader(resp.Body)
+	// Consume initial connected frame.
+	for range 4 {
+		if _, err := reader.ReadString('\n'); err != nil {
+			t.Fatalf("read initial SSE frame: %v", err)
+		}
+	}
+
+	// Publish out-of-scope event first, then in-scope event.
+	br.Publish(domain.StreamEvent{
+		Type:      "host_state",
+		Source:    "sched",
+		Timestamp: time.Now().UTC(),
+		Data:      json.RawMessage(`{"name":"host-b","output":"secret-b"}`),
+	})
+	br.Publish(domain.StreamEvent{
+		Type:      "host_state",
+		Source:    "sched",
+		Timestamp: time.Now().UTC(),
+		Data:      json.RawMessage(`{"name":"host-a","output":"ok-a"}`),
+	})
+
+	var received strings.Builder
+	deadline := time.After(2 * time.Second)
+	ch := make(chan string, 1)
+	go func() {
+		for {
+			line, rErr := reader.ReadString('\n')
+			if rErr != nil {
+				return
+			}
+			ch <- line
+		}
+	}()
+	for {
+		select {
+		case line := <-ch:
+			received.WriteString(line)
+			if strings.Contains(line, "host-a") {
+				if strings.Contains(received.String(), "host-b") {
+					t.Fatalf("SSE leaked out-of-scope host-b event: %s", received.String())
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for in-scope SSE event; got: %s", received.String())
+		}
+	}
+}

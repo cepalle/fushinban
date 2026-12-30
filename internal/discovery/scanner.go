@@ -651,7 +651,8 @@ func compileDiscoveryRules(rules []domain.DiscoveryRule) []compiledDiscoveryRule
 	compiled := make([]compiledDiscoveryRule, 0, len(rules))
 	for _, rule := range rules {
 		wantBanner := strings.TrimSpace(rule.MatchesBanner)
-		if len(rule.MatchesPorts) == 0 && wantBanner == "" {
+		wantOS := strings.TrimSpace(rule.OS)
+		if len(rule.MatchesPorts) == 0 && wantBanner == "" && wantOS == "" && rule.IsUp == nil && strings.TrimSpace(rule.CreationType) == "" {
 			continue
 		}
 		cr := compiledDiscoveryRule{
@@ -668,6 +669,38 @@ func compileDiscoveryRules(rules []domain.DiscoveryRule) []compiledDiscoveryRule
 	return compiled
 }
 
+func detectOSHeuristic(openPorts []int, banner string) string {
+	lb := strings.ToLower(banner)
+	switch {
+	case strings.Contains(lb, "windows") || strings.Contains(lb, "iis") || strings.Contains(lb, "microsoft"):
+		return "windows"
+	case strings.Contains(lb, "ubuntu") || strings.Contains(lb, "debian") || strings.Contains(lb, "centos") ||
+		strings.Contains(lb, "rhel") || strings.Contains(lb, "openssh") || strings.Contains(lb, "linux") ||
+		strings.Contains(lb, "nginx") || strings.Contains(lb, "apache"):
+		return "linux"
+	case strings.Contains(lb, "freebsd") || strings.Contains(lb, "openbsd"):
+		return "bsd"
+	}
+	has := func(p int) bool {
+		for _, op := range openPorts {
+			if op == p {
+				return true
+			}
+		}
+		return false
+	}
+	if has(3389) || has(445) || has(1433) {
+		return "windows"
+	}
+	if has(22) {
+		return "linux"
+	}
+	if has(161) {
+		return "network"
+	}
+	return ""
+}
+
 func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.DiscoveryRule) string {
 	return applyCompiledRules(res, banner, compileDiscoveryRules(rules))
 }
@@ -682,6 +715,8 @@ func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, rules []
 	if banner != "" {
 		bannerLower = strings.ToLower(banner)
 	}
+	detectedOS := detectOSHeuristic(res.OpenPorts, banner)
+	isUp := len(res.OpenPorts) > 0
 
 	seenRules := make(map[string]bool)
 	seenGroups := make(map[string]bool)
@@ -690,6 +725,15 @@ func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, rules []
 
 	for _, cr := range rules {
 		rule := cr.rule
+		if rule.IsUp != nil && *rule.IsUp != isUp {
+			continue
+		}
+		if rule.OS != "" {
+			wantOS := strings.ToLower(strings.TrimSpace(rule.OS))
+			if detectedOS == "" || !strings.Contains(detectedOS, wantOS) {
+				continue
+			}
+		}
 		if len(rule.MatchesPorts) > 0 {
 			portMatched := false
 			for _, p := range rule.MatchesPorts {
@@ -712,8 +756,30 @@ func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, rules []
 			seenRules[rule.Name] = true
 			res.MatchedRules = append(res.MatchedRules, rule.Name)
 		}
+		if strings.EqualFold(rule.CreationType, "service") {
+			for _, svc := range rule.AddServices {
+				svc = cleanDisplayText(svc, 80)
+				if svc != "" && !seenSvcs[svc] {
+					seenSvcs[svc] = true
+					res.SuggestedService = append(res.SuggestedService, svc)
+				}
+			}
+			continue
+		}
 		if rule.HostTemplate != "" && res.HostTemplate == "" {
 			res.HostTemplate = rule.HostTemplate
+		}
+		if len(rule.UseTemplates) > 0 && res.HostTemplate == "" {
+			var tpls []string
+			for _, tpl := range rule.UseTemplates {
+				ct := cleanDisplayText(tpl, 80)
+				if ct != "" {
+					tpls = append(tpls, ct)
+				}
+			}
+			if len(tpls) > 0 {
+				res.HostTemplate = strings.Join(tpls, ",")
+			}
 		}
 		for _, g := range rule.AddHostGroups {
 			g = cleanDisplayText(g, 80)
@@ -807,7 +873,11 @@ func renderNagiosCfg(targets string, hosts []discoveredHost, omitDefaults bool) 
 		if tpl == "" {
 			tpl = "generic-host"
 		}
-		hostTplSet[tpl] = true
+		for _, part := range strings.Split(tpl, ",") {
+			if pt := strings.TrimSpace(part); pt != "" {
+				hostTplSet[pt] = true
+			}
+		}
 
 		ipSuffix := hostAddrReplacer.Replace(h.Address)
 		hostName := sanitizeHostName(h.Hostname)

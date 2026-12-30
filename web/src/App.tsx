@@ -198,7 +198,7 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
           path="hosts"
           element={
             <RouteGuard>
-              <HostsPage />
+              <HostsPage user={user} />
             </RouteGuard>
           }
         />
@@ -214,7 +214,7 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
           path="services"
           element={
             <RouteGuard>
-              <ServicesPage />
+              <ServicesPage user={user} />
             </RouteGuard>
           }
         />

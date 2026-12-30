@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { Check, Clock, MessageSquare, RefreshCw, Send } from 'lucide-react';
+import { BellRing, Check, Clock, MessageSquare, RefreshCw, Send } from 'lucide-react';
 import type { ModalKind } from '../CommandModals';
 
 interface Props {
@@ -48,6 +48,13 @@ export const ObjectCommandBar: React.FC<Props> = ({
       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
     >
       <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" /> Comment
+    </button>
+    <button
+      type="button"
+      onClick={() => onOpenModal('custom_notification')}
+      className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/40 bg-violet-500/10 px-3 py-1.5 text-xs text-violet-700 dark:text-violet-300"
+    >
+      <BellRing className="h-3.5 w-3.5" aria-hidden="true" /> Custom Notify
     </button>
     <button
       type="button"

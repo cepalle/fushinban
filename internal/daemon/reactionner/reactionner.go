@@ -32,22 +32,43 @@ type argsNotifier interface {
 	SendArgs(ctx context.Context, argv []string, req domain.NotificationRequest) domain.NotificationResult
 }
 
+type argsEnvNotifier interface {
+	SendArgsWithEnv(ctx context.Context, argv []string, req domain.NotificationRequest, dynamicEnv []string) domain.NotificationResult
+}
+
+func envMapToSlice(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		if k != "" {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
 // Options configures a Reactionner daemon.
 type Options struct {
-	Name         string
-	Realm        string
-	Address      string
-	Port         int
-	Token        string
-	TLS          rpc.TLSConfig
-	AuthOptions  rpc.AuthOptions
-	Version      string
-	Workers      int
-	PollInterval time.Duration
-	DrainTimeout time.Duration
-	Notifier     plugins.Notifier
-	Clock        clock.Clock
-	Logger       *slog.Logger
+	Name              string
+	Realm             string
+	Tags              []string
+	Address           string
+	Port              int
+	Token             string
+	TLS               rpc.TLSConfig
+	AuthOptions       rpc.AuthOptions
+	Version           string
+	Workers           int
+	MinWorkers        int
+	MaxWorkers        int
+	ProcessesByWorker int
+	PollInterval      time.Duration
+	DrainTimeout      time.Duration
+	Notifier          plugins.Notifier
+	Clock             clock.Clock
+	Logger            *slog.Logger
 }
 
 // Daemon implements the Shinken Reactionner role: leases notification actions
@@ -73,9 +94,14 @@ type Daemon struct {
 	pruneMu        sync.Mutex
 	prunedGen      uint64
 
-	pollCursor atomic.Uint64
-	sent       atomic.Int64
-	errors     atomic.Int64
+	pollCursor    atomic.Uint64
+	sent          atomic.Int64
+	inFlight      atomic.Int64
+	errors        atomic.Int64
+	minWorkers    int
+	maxWorkers    int
+	scaleStep     int
+	targetWorkers atomic.Int32
 
 	instanceID    string
 	ledger        *ledger
@@ -122,17 +148,37 @@ func New(opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("reactionner rpc tls client: %w", err)
 	}
 
-	return &Daemon{
-		opts:      opts,
-		clk:       opts.Clock,
-		logger:    logger,
-		notifier:  opts.Notifier,
-		client:    client,
-		startedAt: opts.Clock.Now(),
+	minW, maxW, step := opts.Workers, opts.Workers, 1
+	if opts.MinWorkers > 0 || opts.MaxWorkers > 0 {
+		minW = opts.MinWorkers
+		if minW <= 0 {
+			minW = 1
+		}
+		maxW = opts.MaxWorkers
+		if maxW < minW {
+			maxW = max(minW, opts.Workers)
+		}
+		opts.Workers = maxW
+		if opts.ProcessesByWorker > 0 {
+			step = opts.ProcessesByWorker
+		}
+	}
+	d := &Daemon{
+		opts:       opts,
+		clk:        opts.Clock,
+		logger:     logger,
+		notifier:   opts.Notifier,
+		client:     client,
+		startedAt:  opts.Clock.Now(),
+		minWorkers: minW,
+		maxWorkers: maxW,
+		scaleStep:  step,
 
 		instanceID: uuid.NewString(),
 		ledger:     newLedger(opts.Clock),
-	}, nil
+	}
+	d.targetWorkers.Store(int32(minW))
+	return d, nil
 }
 
 func (d *Daemon) Handler() http.Handler {
@@ -274,6 +320,8 @@ func (d *Daemon) returnUnsent(j actionJob, flusher *schedulerActionHub) {
 }
 
 func (d *Daemon) executeAction(execCtx context.Context, j actionJob, flusher *schedulerActionHub) {
+	d.inFlight.Add(1)
+	defer d.inFlight.Add(-1)
 	res := d.sendAction(execCtx, j.act)
 	if execCtx.Err() != nil && !res.NotSent {
 		// Cut short by the shutdown drain timeout: it may or may not have left. The Scheduler
@@ -298,6 +346,11 @@ func (d *Daemon) executeAction(execCtx context.Context, j actionJob, flusher *sc
 
 func (d *Daemon) sendAction(execCtx context.Context, act domain.NotificationRequest) domain.NotificationResult {
 	if len(act.CommandArgs) > 0 {
+		if len(act.Env) > 0 {
+			if aen, ok := d.notifier.(argsEnvNotifier); ok {
+				return aen.SendArgsWithEnv(execCtx, act.CommandArgs, act, envMapToSlice(act.Env))
+			}
+		}
 		if an, ok := d.notifier.(argsNotifier); ok {
 			return an.SendArgs(execCtx, act.CommandArgs, act)
 		}
@@ -313,12 +366,40 @@ func (d *Daemon) activePollTargets() []string {
 	return satellite.ActivePollTargets(active, scheds, d.opts.Realm)
 }
 
+// CurrentWorkers returns the current adaptive target concurrency bounded in [MinWorkers, MaxWorkers].
+func (d *Daemon) CurrentWorkers() int {
+	return int(d.targetWorkers.Load())
+}
+
+func (d *Daemon) adjustWorkers(leased, requested int) {
+	if d.maxWorkers <= d.minWorkers {
+		return
+	}
+	for {
+		cur := int(d.targetWorkers.Load())
+		next := cur
+		if requested > 0 && leased >= requested {
+			next = min(cur+d.scaleStep, d.maxWorkers)
+		} else if leased == 0 {
+			next = max(cur-1, d.minWorkers)
+		}
+		if next == cur || d.targetWorkers.CompareAndSwap(int32(cur), int32(next)) {
+			return
+		}
+	}
+}
+
 // dispatchPollTick launches bounded non-blocking lease RPCs per idle active
 // scheduler so a single blackholed Scheduler cannot stall healthy peers.
 func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan actionJob, ps *satellite.PollState) {
 	d.ledger.maybeSweep()
 	targets := d.activePollTargets()
-	ps.Dispatch(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, func(pCtx context.Context, schedURL string, maxLease int) {
+	budget := int(d.targetWorkers.Load())
+	if budget <= 0 {
+		budget = d.opts.Workers
+	}
+	free := min(cap(jobs)-len(jobs), max(budget-int(d.inFlight.Load()), 0))
+	ps.Dispatch(ctx, free, budget, targets, &d.pollCursor, func(pCtx context.Context, schedURL string, maxLease int) {
 		d.pollScheduler(pCtx, jobs, schedURL, maxLease)
 	})
 }
@@ -334,6 +415,7 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedUR
 		ReactionnerName: d.opts.Name,
 		InstanceID:      d.instanceID,
 		Realm:           d.opts.Realm,
+		Tags:            d.opts.Tags,
 		Max:             maxLease,
 		WaitMs:          int(waitDur.Milliseconds()),
 		LeaderEpoch:     le,
@@ -345,6 +427,7 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedUR
 		}
 		return
 	}
+	d.adjustWorkers(len(resp.Actions), maxLease)
 	flusher := d.flusher.Load()
 	for _, act := range resp.Actions {
 		isNew, previous := d.ledger.receive(act.ID)

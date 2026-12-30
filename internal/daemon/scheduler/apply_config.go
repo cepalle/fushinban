@@ -23,12 +23,15 @@ import (
 // immutable RealmConfigSlice so they are constructed completely outside Daemon.mu.
 type precompiledSlice struct {
 	intervalLength   int
+	globalSettings   domain.GlobalSettings
 	userMacros       map[string]string
 	commands         map[string]domain.Command
 	compiledCmds     map[string]*macro.CompiledCommand
 	contacts         map[string]domain.Contact
 	contactGrps      map[string]domain.ContactGroup
 	contactGrpPtrs   map[string]*domain.ContactGroup
+	hostGroups       map[string]domain.HostGroup
+	svcGroups        map[string]domain.ServiceGroup
 	notificationWays map[string]domain.NotificationWay
 	triggers         map[string]domain.Trigger
 	compiledTriggers map[string]*trigger.CompiledTrigger
@@ -83,12 +86,15 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 	}
 	out := &precompiledSlice{
 		intervalLength:   il,
+		globalSettings:   slice.GlobalSettings.Clone(),
 		userMacros:       domain.CloneStringMap(slice.UserMacros),
 		commands:         make(map[string]domain.Command, len(slice.Commands)),
 		compiledCmds:     make(map[string]*macro.CompiledCommand, len(slice.Commands)),
 		contacts:         make(map[string]domain.Contact, len(slice.Contacts)),
 		contactGrps:      make(map[string]domain.ContactGroup, len(slice.ContactGroups)),
 		contactGrpPtrs:   make(map[string]*domain.ContactGroup, len(slice.ContactGroups)),
+		hostGroups:       make(map[string]domain.HostGroup, len(slice.HostGroups)),
+		svcGroups:        make(map[string]domain.ServiceGroup, len(slice.ServiceGroups)),
 		notificationWays: make(map[string]domain.NotificationWay, len(slice.NotificationWays)),
 		triggers:         make(map[string]domain.Trigger, len(slice.Triggers)),
 		compiledTriggers: make(map[string]*trigger.CompiledTrigger, len(slice.Triggers)),
@@ -124,6 +130,12 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 		out.contactGrps[cloned.Name] = cloned
 		cgCopy := cloned
 		out.contactGrpPtrs[cloned.Name] = &cgCopy
+	}
+	for _, hg := range slice.HostGroups {
+		out.hostGroups[hg.Name] = hg.Clone()
+	}
+	for _, sg := range slice.ServiceGroups {
+		out.svcGroups[sg.Name] = sg.Clone()
 	}
 	for _, nw := range slice.NotificationWays {
 		out.notificationWays[nw.Name] = nw.Clone()
@@ -409,7 +421,7 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		d.pruneDroppedObjectsLocked(compiled.hostCfg)
 	}
 	if hydrated != nil {
-		d.applyHydratedRetentionLocked(hydrated, fullHydrate, newlyAcquiredHosts, compiled.hostCfg, newHosts, newSvcs, now)
+		d.applyHydratedRetentionLocked(hydrated, fullHydrate, newlyAcquiredHosts, compiled.hostCfg, compiled.svcCfg, newHosts, newSvcs, now)
 	}
 
 	d.hosts = newHosts
@@ -461,12 +473,21 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 
 func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 	d.intervalLength = c.intervalLength
+	d.globalSettings = c.globalSettings
+	if !d.programStatusInit {
+		d.programStatus = newProgramStatus(c.globalSettings, c.intervalLength)
+		d.programStatusInit = true
+	} else {
+		d.programStatus.IntervalLength = c.intervalLength
+	}
 	d.userMacros = c.userMacros
 	d.commands = c.commands
 	d.compiledCmds = c.compiledCmds
 	d.contacts = c.contacts
 	d.contactGrps = c.contactGrps
 	d.contactGrpPtrs = c.contactGrpPtrs
+	d.hostGroups = c.hostGroups
+	d.svcGroups = c.svcGroups
 	d.notificationWays = c.notificationWays
 	d.triggers = c.triggers
 	d.compiledTriggers = c.compiledTriggers
@@ -600,6 +621,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 	for _, rawH := range slice.Hosts {
 		h := compiled.hostCfg[rawH.Name]
 		if existing, ok := d.hosts[h.Name]; ok {
+			existing.DisplayName = h.DisplayName
 			existing.Alias = h.Alias
 			existing.Address = h.Address
 			existing.Realm = h.Realm
@@ -620,7 +642,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.SchedulerName = d.opts.Name
 			restored := existing.UpdatedAt
 			existing.UpdatedAt = now
-			if fullHydrate {
+			if fullHydrate && (h.RetainStatusInformation == nil || *h.RetainStatusInformation) {
 				if rh, okR := retainedHosts[h.Name]; okR {
 					if shouldApplyRetainedOverExisting(existing.LastCheck, existing.State == domain.HostPending, rh.UpdatedAt, wasDegraded) {
 						applyRetainedHostFields(existing, rh)
@@ -652,6 +674,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 		} else {
 			st := &domain.HostStatus{
 				Name:                    h.Name,
+				DisplayName:             h.DisplayName,
 				Alias:                   h.Alias,
 				Address:                 h.Address,
 				Realm:                   h.Realm,
@@ -683,7 +706,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			fsm.ApplyInitialHostState(st, h)
 			d.clearHostOutputsLocked(h.Name)
 			var restored time.Time
-			if rh, okR := retainedHosts[h.Name]; okR {
+			if rh, okR := retainedHosts[h.Name]; okR && (h.RetainStatusInformation == nil || *h.RetainStatusInformation) {
 				applyRetainedHostFields(st, rh)
 				if pre, okP := retHostPre[h.Name]; okP {
 					d.storeHostOutputsLocked(h.Name, st, &pre, false)
@@ -726,7 +749,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.SchedulerName = d.opts.Name
 			restored := existing.UpdatedAt
 			existing.UpdatedAt = now
-			if fullHydrate {
+			if fullHydrate && (s.RetainStatusInformation == nil || *s.RetainStatusInformation) {
 				if rs, okR := retainedSvcs[k]; okR {
 					if shouldApplyRetainedOverExisting(existing.LastCheck, existing.State == domain.ServicePending, rs.UpdatedAt, wasDegraded) {
 						applyRetainedServiceFields(existing, rs)
@@ -788,7 +811,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			fsm.ApplyInitialServiceState(st, s)
 			d.clearSvcOutputsLocked(k)
 			var restored time.Time
-			if rs, okR := retainedSvcs[k]; okR {
+			if rs, okR := retainedSvcs[k]; okR && (s.RetainStatusInformation == nil || *s.RetainStatusInformation) {
 				applyRetainedServiceFields(st, rs)
 				if pre, okP := retSvcPre[k]; okP {
 					d.storeSvcOutputsLocked(k, st, &pre, false)
@@ -856,6 +879,7 @@ func (d *Daemon) applyHydratedRetentionLocked(
 	fullHydrate bool,
 	newlyAcquiredHosts map[string]bool,
 	newHostCfg map[string]domain.Host,
+	newSvcCfg map[domain.ServiceKey]domain.Service,
 	newHosts map[string]*domain.HostStatus,
 	newSvcs map[domain.ServiceKey]*domain.ServiceStatus,
 	now time.Time,
@@ -871,6 +895,18 @@ func (d *Daemon) applyHydratedRetentionLocked(
 
 	hostDTDepth := make(map[string]int)
 	svcDTDepth := make(map[domain.ServiceKey]int)
+	nonStatusAllowed := func(objType domain.ObjectType, hostName, svcDesc string) bool {
+		if objType == domain.ObjectService {
+			if s, ok := newSvcCfg[domain.ServiceKey{HostName: hostName, Description: svcDesc}]; ok && s.RetainNonStatusInformation != nil && !*s.RetainNonStatusInformation {
+				return false
+			}
+			return true
+		}
+		if h, ok := newHostCfg[hostName]; ok && h.RetainNonStatusInformation != nil && !*h.RetainNonStatusInformation {
+			return false
+		}
+		return true
+	}
 	for _, dt := range hydrated.Downtimes {
 		if dt.Cancelled {
 			continue
@@ -879,6 +915,9 @@ func (d *Daemon) applyHydratedRetentionLocked(
 			continue
 		}
 		if !fullHydrate && !newlyAcquiredHosts[dt.HostName] {
+			continue
+		}
+		if !nonStatusAllowed(dt.ObjectType, dt.HostName, dt.ServiceDesc) {
 			continue
 		}
 		// Compute active window strictly from now instead of trusting stale dt.Active.
@@ -915,14 +954,21 @@ func (d *Daemon) applyHydratedRetentionLocked(
 		if !fullHydrate && !newlyAcquiredHosts[ack.HostName] {
 			continue
 		}
+		if !nonStatusAllowed(ack.ObjectType, ack.HostName, ack.ServiceDesc) {
+			continue
+		}
 		d.putAckLocked(ack)
 		if ack.ObjectType == domain.ObjectHost {
 			if st, ok := newHosts[ack.HostName]; ok {
 				st.Acknowledged = true
+				st.AckAuthor = ack.Author
+				st.AckComment = ack.Comment
 			}
 		} else {
 			if st, ok := newSvcs[domain.ServiceKey{HostName: ack.HostName, Description: ack.ServiceDesc}]; ok {
 				st.Acknowledged = true
+				st.AckAuthor = ack.Author
+				st.AckComment = ack.Comment
 			}
 		}
 	}
@@ -931,6 +977,9 @@ func (d *Daemon) applyHydratedRetentionLocked(
 			continue
 		}
 		if !fullHydrate && !newlyAcquiredHosts[c.HostName] {
+			continue
+		}
+		if !nonStatusAllowed(c.ObjectType, c.HostName, c.ServiceDesc) {
 			continue
 		}
 		d.comments[c.ID] = c
@@ -1139,6 +1188,8 @@ func (d *Daemon) rebuildActiveDowntimeIndexLocked() {
 type schedLookup struct {
 	hosts        map[string]*domain.HostStatus
 	svcs         map[domain.ServiceKey]*domain.ServiceStatus
+	hostGroups   map[string]domain.HostGroup
+	svcGroups    map[string]domain.ServiceGroup
 	sortedHosts  []string
 	hostServices map[string][]string
 }
@@ -1162,28 +1213,57 @@ func (l schedLookup) ServiceState(hostName, serviceDesc string) (domain.ServiceS
 	return s.State, true
 }
 
+func (l schedLookup) HostGroupMembers(groupName string) []string {
+	if hg, ok := l.hostGroups[groupName]; ok {
+		return hg.Members
+	}
+	return nil
+}
+
+func (l schedLookup) ServiceGroupMembers(groupName string) []bprule.NodeID {
+	if sg, ok := l.svcGroups[groupName]; ok {
+		out := make([]bprule.NodeID, 0, len(sg.Members))
+		for _, m := range sg.Members {
+			out = append(out, bprule.NodeID{HostName: m.HostName, ServiceDesc: m.Description})
+		}
+		return out
+	}
+	return nil
+}
+
 func (d *Daemon) stateLookupLocked() bprule.StateLookup {
 	return schedLookup{
 		hosts:        d.hosts,
 		svcs:         d.svcs,
+		hostGroups:   d.hostGroups,
+		svcGroups:    d.svcGroups,
 		sortedHosts:  d.sortedHosts,
 		hostServices: d.hostServices,
 	}
 }
 
 func (d *Daemon) buildFSMEvalContextLocked(now time.Time, resultMods []domain.ResultModulation, biMods []domain.BusinessImpactModulation) fsm.EvalContext {
+	ps := d.programStatusLocked()
+	flapEn := ps.EnableFlapDetection
+	ehEn := ps.EnableEventHandlers
+	notifEn := ps.EnableNotifications
 	return fsm.EvalContext{
-		Now:                  now,
-		Periods:              d.periods,
-		SuppressImpactAlerts: d.opts.SuppressImpactAlerts,
-		ResultModulations:    resultMods,
-		BIModulations:        biMods,
-		ContactGroups:        d.contactGrpPtrs,
-		HostDependencies:     d.hostDeps,
-		ServiceDependencies:  d.svcDeps,
-		HostDepsByDependent:  d.hostDepsByDep,
-		SvcDepsByDependent:   d.svcDepsByDep,
-		HostStates:           d.hosts,
-		ServiceStates:        d.svcs,
+		Now:                        now,
+		Periods:                    d.periods,
+		SuppressImpactAlerts:       d.opts.SuppressImpactAlerts,
+		ResultModulations:          resultMods,
+		BIModulations:              biMods,
+		ContactGroups:              d.contactGrpPtrs,
+		HostDependencies:           d.hostDeps,
+		ServiceDependencies:        d.svcDeps,
+		HostDepsByDependent:        d.hostDepsByDep,
+		SvcDepsByDependent:         d.svcDepsByDep,
+		HostStates:                 d.hosts,
+		ServiceStates:              d.svcs,
+		EnableFlapDetection:        &flapEn,
+		EnableEventHandlers:        &ehEn,
+		EnableNotifications:        &notifEn,
+		PassiveHostChecksAreSoft:   ps.PassiveHostChecksAreSoft,
+		TranslatePassiveHostChecks: ps.TranslatePassiveHostChecks,
 	}
 }

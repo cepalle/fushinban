@@ -28,8 +28,8 @@ const (
 	maxQuerySize = 64 * 1024
 	// maxScanRows caps total rows scanned per query to bound memory/CPU use.
 	maxScanRows = 100_000
-	// maxLogFetchRows matches store HistoryFilter maximum page size.
-	maxLogFetchRows = 500
+	// maxLogFetchRows is the default max rows returned by the `log` table.
+	maxLogFetchRows = 5000
 	// maxResponseBytes caps serialized Livestatus responses (32 MiB); overflow returns 413.
 	maxResponseBytes = 32 << 20
 )
@@ -38,9 +38,13 @@ var errResponseTooLarge = errors.New("livestatus response exceeds maximum allowe
 
 var programStartUnix = time.Now().Unix()
 
-// ExecuteOptions configures per-caller execution policies (such as role-based redaction).
+// ExecuteOptions configures per-caller execution policies (such as role-based redaction,
+// AuthUser contact visibility, optional COMMAND execution, and log row limit).
 type ExecuteOptions struct {
-	Role string
+	Role            string
+	AuthUser        string
+	MaxLogRows      int
+	CommandExecutor CommandExecutor
 }
 
 // QueryStore defines the narrow store sub-interfaces required by Livestatus.
@@ -101,13 +105,38 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 }
 
 type recordCollector struct {
-	ctx         context.Context
-	rootFilter  compoundFilter
-	earlyLimit  int
-	scanned     int
-	filtered    []map[string]any
-	stats       []filterNode
-	statsCounts []int
+	ctx             context.Context
+	rootFilter      compoundFilter
+	earlyLimit      int
+	scanned         int
+	filtered        []map[string]any
+	statsSpecs      []statsAggSpec
+	statsGroupBy    []string
+	statsGroups     map[string]*statsGroupAcc
+	statsGroupKeys  map[string][]any
+	statsGroupOrder []string
+	statsDefault    *statsGroupAcc
+	authRestricted  bool
+	visibleHosts    map[string]bool
+	visibleServices map[domain.ServiceKey]bool
+	maxLogRows      int
+}
+
+func (c *recordCollector) isHostVisible(hostName string) bool {
+	if !c.authRestricted {
+		return true
+	}
+	return c.visibleHosts[hostName]
+}
+
+func (c *recordCollector) isServiceVisible(hostName, desc string) bool {
+	if !c.authRestricted {
+		return true
+	}
+	if c.visibleHosts[hostName] {
+		return true
+	}
+	return c.visibleServices[domain.ServiceKey{HostName: hostName, Description: desc}]
 }
 
 func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
@@ -121,11 +150,29 @@ func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
 	if !c.rootFilter.match(rec) {
 		return false, nil
 	}
-	if len(c.stats) > 0 {
-		for i, sf := range c.stats {
-			if sf.match(rec) {
-				c.statsCounts[i]++
+	if len(c.statsSpecs) > 0 {
+		if len(c.statsGroupBy) == 0 {
+			if c.statsDefault == nil {
+				c.statsDefault = newStatsGroupAcc(len(c.statsSpecs))
 			}
+			c.statsDefault.observe(c.statsSpecs, rec)
+		} else {
+			vals := make([]any, len(c.statsGroupBy))
+			keyParts := make([]string, len(c.statsGroupBy))
+			for i, colName := range c.statsGroupBy {
+				v := rec[colName]
+				vals[i] = v
+				keyParts[i] = toStringFast(v)
+			}
+			gk := strings.Join(keyParts, "\x00")
+			acc, ok := c.statsGroups[gk]
+			if !ok {
+				acc = newStatsGroupAcc(len(c.statsSpecs))
+				c.statsGroups[gk] = acc
+				c.statsGroupKeys[gk] = vals
+				c.statsGroupOrder = append(c.statsGroupOrder, gk)
+			}
+			acc.observe(c.statsSpecs, rec)
 		}
 		return false, nil
 	}
@@ -134,7 +181,7 @@ func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
 }
 
 func (c *recordCollector) collectAll(records []map[string]any, redact bool) error {
-	if len(c.stats) == 0 {
+	if len(c.statsSpecs) == 0 {
 		c.filtered = make([]map[string]any, 0, len(records))
 	}
 	for _, rec := range records {
@@ -155,7 +202,7 @@ func (c *recordCollector) collectAll(records []map[string]any, redact bool) erro
 func validateLivestatusQuery(q parsedQuery) error {
 	schema, ok := validTableColumns[q.table]
 	if !ok {
-		return badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons, log)", q.table)
+		return badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons, log, contacts, contactgroups, commands, timeperiods, hostsbygroup, servicesbygroup, servicesbyhostgroup, columns)", q.table)
 	}
 	for _, col := range q.columns {
 		if !schema[strings.ToLower(col)] {
@@ -165,6 +212,16 @@ func validateLivestatusQuery(q parsedQuery) error {
 	for _, sp := range q.sorts {
 		if !schema[sp.column] {
 			return badQuery("unknown sort column %q for table %q", sp.column, q.table)
+		}
+	}
+	for _, gcol := range q.statsGroupBy {
+		if !schema[gcol] {
+			return badQuery("unknown StatsGroupBy column %q for table %q", gcol, q.table)
+		}
+	}
+	for _, agg := range q.statsSpecs {
+		if agg.fn != "" && !schema[agg.column] {
+			return badQuery("unknown Stats aggregation column %q for table %q", agg.column, q.table)
 		}
 	}
 	if err := validateFilterFields(q.table, schema, q.filters); err != nil {
@@ -191,15 +248,24 @@ func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactVi
 		return nil, err
 	}
 	includeCustomVars := queryNeedsCustomVars(q)
-	if len(col.stats) == 0 {
+	if len(col.statsSpecs) == 0 {
 		capHint := len(hosts)
 		if col.earlyLimit > 0 && col.earlyLimit < capHint {
 			capHint = col.earlyLimit
 		}
 		col.filtered = make([]map[string]any, 0, capHint)
 	}
+	ocp, hasOCP := st.(ObjectContactsProvider)
 	for _, h := range hosts {
+		if !col.isHostVisible(h.Name) {
+			continue
+		}
 		rec := hostRecord(h, includeCustomVars)
+		if hasOCP {
+			c, cg := ocp.HostContacts(ctx, h.Name)
+			rec["contacts"] = c
+			rec["contact_groups"] = cg
+		}
 		if redactViewer {
 			redactRecordSecrets(rec)
 		}
@@ -232,15 +298,24 @@ func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redac
 		return nil, err
 	}
 	includeCustomVars := queryNeedsCustomVars(q)
-	if len(col.stats) == 0 {
+	if len(col.statsSpecs) == 0 {
 		capHint := len(svcs)
 		if col.earlyLimit > 0 && col.earlyLimit < capHint {
 			capHint = col.earlyLimit
 		}
 		col.filtered = make([]map[string]any, 0, capHint)
 	}
+	ocp, hasOCP := st.(ObjectContactsProvider)
 	for _, svc := range svcs {
+		if !col.isServiceVisible(svc.HostName, svc.Description) {
+			continue
+		}
 		rec := serviceRecord(svc, includeCustomVars)
+		if hasOCP {
+			c, cg := ocp.ServiceContacts(ctx, svc.HostName, svc.Description)
+			rec["contacts"] = c
+			rec["contact_groups"] = cg
+		}
 		if redactViewer {
 			redactRecordSecrets(rec)
 		}
@@ -314,6 +389,12 @@ func queryDowntimesTable(ctx context.Context, st QueryStore, redactViewer bool, 
 	}
 	records := make([]map[string]any, 0, len(dts))
 	for _, d := range dts {
+		if d.ObjectType == domain.ObjectHost && !col.isHostVisible(d.HostName) {
+			continue
+		}
+		if d.ObjectType == domain.ObjectService && !col.isServiceVisible(d.HostName, d.ServiceDesc) {
+			continue
+		}
 		records = append(records, map[string]any{
 			"id":                  d.ID,
 			"object_type":         string(d.ObjectType),
@@ -342,6 +423,12 @@ func queryCommentsTable(ctx context.Context, st QueryStore, redactViewer bool, c
 	}
 	records := make([]map[string]any, 0, len(cs))
 	for _, c := range cs {
+		if c.ObjectType == domain.ObjectHost && !col.isHostVisible(c.HostName) {
+			continue
+		}
+		if c.ObjectType == domain.ObjectService && !col.isServiceVisible(c.HostName, c.ServiceDesc) {
+			continue
+		}
 		records = append(records, map[string]any{
 			"id":                  c.ID,
 			"object_type":         string(c.ObjectType),
@@ -408,6 +495,13 @@ func queryStatusTable(ctx context.Context, st QueryStore, col *recordCollector) 
 		"livestatus_version":            "shinken-go-2.0",
 		"program_version":               "shinken-go-2.0",
 	}
+	if sp, ok := st.(StatusProvider); ok {
+		if dyn, dynErr := sp.ProgramStatus(ctx); dynErr == nil {
+			for k, v := range dyn {
+				rec[k] = v
+			}
+		}
+	}
 	_, err = col.append(rec)
 	return defaultCols, err
 }
@@ -420,7 +514,10 @@ func queryLogTable(ctx context.Context, st QueryStore, redactViewer bool, col *r
 	if !ok {
 		return defaultCols, nil
 	}
-	histLimit := maxLogFetchRows
+	histLimit := col.maxLogRows
+	if histLimit <= 0 {
+		histLimit = maxLogFetchRows
+	}
 	if col.earlyLimit > 0 && col.earlyLimit < histLimit {
 		histLimit = col.earlyLimit
 	}
@@ -430,6 +527,12 @@ func queryLogTable(ctx context.Context, st QueryStore, redactViewer bool, col *r
 	}
 	records := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
+		if e.ObjectType == domain.ObjectHost && !col.isHostVisible(e.HostName) {
+			continue
+		}
+		if e.ObjectType == domain.ObjectService && !col.isServiceVisible(e.HostName, e.ServiceDesc) {
+			continue
+		}
 		logType := "HOST ALERT"
 		if e.ObjectType == domain.ObjectService {
 			logType = "SERVICE ALERT"
@@ -454,6 +557,26 @@ func queryLogTable(ctx context.Context, st QueryStore, redactViewer bool, col *r
 			"plugin_output":       e.Output,
 			"message":             e.Output,
 		})
+	}
+	if lp, hasLP := st.(LogProvider); hasLP {
+		if extra, exErr := lp.ListExtraLogs(ctx, histLimit); exErr == nil {
+			for _, rec := range extra {
+				hn, _ := rec["host_name"].(string)
+				sd, _ := rec["service_desc"].(string)
+				if sd == "" {
+					sd, _ = rec["service_description"].(string)
+				}
+				if hn != "" {
+					if sd != "" && !col.isServiceVisible(hn, sd) {
+						continue
+					}
+					if sd == "" && !col.isHostVisible(hn) {
+						continue
+					}
+				}
+				records = append(records, rec)
+			}
+		}
 	}
 	return defaultCols, col.collectAll(records, redactViewer)
 }
@@ -493,16 +616,31 @@ func queryDaemonsTable(ctx context.Context, st QueryStore, col *recordCollector)
 	return defaultCols, col.collectAll(records, false)
 }
 
-func buildStatsResult(baseRes Result, stats []filterNode, counts []int, start time.Time) Result {
-	cols := make([]string, len(stats))
-	row := make([]any, len(stats))
-	for i, sf := range stats {
-		cols[i] = fmt.Sprintf("stats(%s)", sf.label())
-		row[i] = counts[i]
+func buildStatsResult(baseRes Result, col *recordCollector, start time.Time) Result {
+	cols := make([]string, 0, len(col.statsGroupBy)+len(col.statsSpecs))
+	cols = append(cols, col.statsGroupBy...)
+	for _, sp := range col.statsSpecs {
+		cols = append(cols, statsLabel(sp))
+	}
+	var rows [][]any
+	if len(col.statsGroupBy) == 0 {
+		acc := col.statsDefault
+		if acc == nil {
+			acc = newStatsGroupAcc(len(col.statsSpecs))
+		}
+		rows = [][]any{acc.rowValues(col.statsSpecs)}
+	} else {
+		rows = make([][]any, 0, len(col.statsGroupOrder))
+		for _, gk := range col.statsGroupOrder {
+			row := make([]any, 0, len(col.statsGroupBy)+len(col.statsSpecs))
+			row = append(row, col.statsGroupKeys[gk]...)
+			row = append(row, col.statsGroups[gk].rowValues(col.statsSpecs)...)
+			rows = append(rows, row)
+		}
 	}
 	baseRes.Columns = cols
-	baseRes.Rows = [][]any{row}
-	baseRes.Count = 1
+	baseRes.Rows = rows
+	baseRes.Count = len(rows)
 	baseRes.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return baseRes
 }
@@ -550,12 +688,32 @@ func projectTableResult(ctx context.Context, baseRes Result, q parsedQuery, defa
 	return baseRes, nil
 }
 
-// ExecuteWithOptions evaluates a MK-Livestatus query with optional caller-role redaction.
+// ExecuteWithOptions evaluates a MK-Livestatus query or COMMAND with optional caller-role redaction.
 func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts ExecuteOptions) (Result, error) {
 	start := time.Now()
 	q, err := parseQuery(raw)
 	if err != nil {
 		return Result{}, err
+	}
+	role := strings.ToLower(strings.TrimSpace(opts.Role))
+	if q.commandLine != "" {
+		if role != "admin" && role != "operator" {
+			return Result{}, &QueryError{Code: http.StatusForbidden, Message: "COMMAND requires admin or operator role"}
+		}
+		if opts.CommandExecutor == nil {
+			return Result{}, &QueryError{Code: http.StatusNotImplemented, Message: "COMMAND execution is not configured"}
+		}
+		if err := opts.CommandExecutor(ctx, q.commandLine, role); err != nil {
+			return Result{}, badQuery("COMMAND failed: %v", err)
+		}
+		return Result{
+			StatusCode:     http.StatusOK,
+			OutputFormat:   q.outputFormat,
+			ResponseHeader: q.responseHeader,
+			Fixed16:        q.fixed16,
+			KeepAlive:      q.keepAlive,
+			DurationMs:     float64(time.Since(start).Microseconds()) / 1000.0,
+		}, nil
 	}
 	if st == nil {
 		return Result{}, errors.New("livestatus store is nil")
@@ -566,23 +724,41 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 
 	// Align with REST API (isViewerRole): fail closed on empty/unknown roles, while allowing
 	// explicit admin and operator roles to view unredacted operational fields.
-	role := strings.ToLower(strings.TrimSpace(opts.Role))
 	redactViewer := role != "admin" && role != "operator"
 
 	earlyLimit := 0
-	if len(q.stats) == 0 && len(q.sorts) == 0 && q.offset == 0 && q.limit > 0 {
+	if len(q.statsSpecs) == 0 && len(q.sorts) == 0 && q.offset == 0 && q.limit > 0 {
 		earlyLimit = q.limit
 	}
-	var statsCounts []int
-	if len(q.stats) > 0 {
-		statsCounts = make([]int, len(q.stats))
+	maxLogs := opts.MaxLogRows
+	if maxLogs <= 0 {
+		maxLogs = maxLogFetchRows
 	}
 	col := &recordCollector{
-		ctx:         ctx,
-		rootFilter:  compoundFilter{op: "and", nodes: q.filters},
-		earlyLimit:  earlyLimit,
-		stats:       q.stats,
-		statsCounts: statsCounts,
+		ctx:            ctx,
+		rootFilter:     compoundFilter{op: "and", nodes: q.filters},
+		earlyLimit:     earlyLimit,
+		statsSpecs:     q.statsSpecs,
+		statsGroupBy:   q.statsGroupBy,
+		statsGroups:    make(map[string]*statsGroupAcc),
+		statsGroupKeys: make(map[string][]any),
+		maxLogRows:     maxLogs,
+	}
+
+	authUser := strings.TrimSpace(q.authUser)
+	if authUser == "" {
+		authUser = strings.TrimSpace(opts.AuthUser)
+	}
+	if authUser != "" {
+		if cf, ok := st.(ContactFilter); ok {
+			vh, vs, restricted, fErr := cf.VisibleObjectsForContact(ctx, authUser)
+			if fErr != nil {
+				return Result{}, fErr
+			}
+			col.authRestricted = restricted
+			col.visibleHosts = vh
+			col.visibleServices = vs
+		}
 	}
 
 	var defaultCols []string
@@ -605,6 +781,22 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		defaultCols, err = queryLogTable(ctx, st, redactViewer, col)
 	case "daemons":
 		defaultCols, err = queryDaemonsTable(ctx, st, col)
+	case "contacts":
+		defaultCols, err = queryContactsTable(ctx, st, col)
+	case "contactgroups":
+		defaultCols, err = queryContactGroupsTable(ctx, st, col)
+	case "commands":
+		defaultCols, err = queryCommandsTable(ctx, st, redactViewer, col)
+	case "timeperiods":
+		defaultCols, err = queryTimePeriodsTable(ctx, st, col)
+	case "hostsbygroup":
+		defaultCols, err = queryHostsByGroupTable(ctx, st, q, redactViewer, col)
+	case "servicesbygroup":
+		defaultCols, err = queryServicesByGroupTable(ctx, st, q, redactViewer, col)
+	case "servicesbyhostgroup":
+		defaultCols, err = queryServicesByHostGroupTable(ctx, st, q, redactViewer, col)
+	case "columns":
+		defaultCols, err = queryColumnsTable(ctx, col)
 	}
 	if err != nil {
 		return Result{}, err
@@ -620,8 +812,8 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		HasSeparators:  q.hasSeparators,
 		Separators:     q.separators,
 	}
-	if len(q.stats) > 0 {
-		return buildStatsResult(baseRes, q.stats, col.statsCounts, start), nil
+	if len(q.statsSpecs) > 0 {
+		return buildStatsResult(baseRes, col, start), nil
 	}
 	return projectTableResult(ctx, baseRes, q, defaultCols, col.filtered, start)
 }
@@ -753,6 +945,34 @@ func formatResponsePartsWithLimit(res Result, format string, limit int) (int, []
 				return tooLarge()
 			}
 			return formatErrorParts(http.StatusInternalServerError, err.Error())
+		}
+		return statusCode, lb.buf.Bytes()
+
+	case "wrapped_json":
+		wrapper := struct {
+			Columns    []string `json:"columns"`
+			Data       [][]any  `json:"data"`
+			TotalCount int      `json:"total_count"`
+		}{
+			Columns:    res.Columns,
+			Data:       res.Rows,
+			TotalCount: res.Count,
+		}
+		if wrapper.Columns == nil {
+			wrapper.Columns = []string{}
+		}
+		if wrapper.Data == nil {
+			wrapper.Data = [][]any{}
+		}
+		b, err := json.Marshal(wrapper)
+		if err != nil {
+			return formatErrorParts(http.StatusInternalServerError, err.Error())
+		}
+		if _, err := lb.Write(b); err != nil {
+			return tooLarge()
+		}
+		if err := lb.WriteByte('\n'); err != nil {
+			return tooLarge()
 		}
 		return statusCode, lb.buf.Bytes()
 

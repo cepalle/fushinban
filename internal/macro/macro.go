@@ -29,20 +29,53 @@ type OnDemandLookup interface {
 	LookupService(host, desc string) (*domain.Service, *domain.ServiceStatus)
 }
 
+// GroupLookup is optionally implemented by OnDemandLookup providers to support
+// group macros and on-demand group aggregation ($HOSTSTATE:group$, $SERVICESTATE:group:svc$).
+type GroupLookup interface {
+	LookupHostGroup(name string) (*domain.HostGroup, []*domain.HostStatus)
+	LookupServiceGroup(name string) (*domain.ServiceGroup, []*domain.ServiceStatus)
+}
+
+// SummaryProvider is optionally implemented by OnDemandLookup providers to supply
+// global summary macros ($TOTALHOSTSUP$, $TOTALSERVICESOK$, etc.).
+type SummaryProvider interface {
+	GetSummary() *SummaryStats
+}
+
+// SummaryStats holds aggregate host/service counts for Nagios summary macros.
+type SummaryStats struct {
+	TotalHostsUp          int
+	TotalHostsDown        int
+	TotalHostsUnreachable int
+	TotalHostProblems     int
+	TotalServicesOK       int
+	TotalServicesWarning  int
+	TotalServicesCritical int
+	TotalServicesUnknown  int
+	TotalServiceProblems  int
+}
+
 // Context supplies object values during macro expansion.
 type Context struct {
-	Host                *domain.Host
-	HostStatus          *domain.HostStatus
-	Service             *domain.Service
-	ServiceStatus       *domain.ServiceStatus
-	Contact             *domain.Contact
-	OnDemand            OnDemandLookup
-	NotificationType    string
-	NotificationComment string
-	NotificationAuthor  string
-	Args                []string
-	UserMacros          map[string]string
-	Now                 time.Time
+	Host                    *domain.Host
+	HostStatus              *domain.HostStatus
+	Service                 *domain.Service
+	ServiceStatus           *domain.ServiceStatus
+	Contact                 *domain.Contact
+	HostGroup               *domain.HostGroup
+	ServiceGroup            *domain.ServiceGroup
+	ContactGroup            *domain.ContactGroup
+	ContactGroups           []string
+	Summary                 *SummaryStats
+	OnDemand                OnDemandLookup
+	NotificationType        string
+	NotificationComment     string
+	NotificationAuthor      string
+	NotificationIsEscalated bool
+	NotificationRecipients  string
+	Args                    []string
+	UserMacros              map[string]string
+	Now                     time.Time
 }
 
 // SplitCommandCall splits "cmd_name!arg1!arg2" into command name and arguments
@@ -429,10 +462,20 @@ func expandOnDemand(prefix, target string, ctx *Context) (string, bool) {
 		if st != nil {
 			return st.State.String(), true
 		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if _, members := gl.LookupHostGroup(target); len(members) > 0 {
+				return worstHostState(members).String(), true
+			}
+		}
 	case "HOSTSTATEID":
 		_, st := ctx.OnDemand.LookupHost(target)
 		if st != nil {
 			return strconv.Itoa(int(st.State)), true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if _, members := gl.LookupHostGroup(target); len(members) > 0 {
+				return strconv.Itoa(int(worstHostState(members))), true
+			}
 		}
 	case "HOSTADDRESS":
 		h, st := ctx.OnDemand.LookupHost(target)
@@ -450,10 +493,73 @@ func expandOnDemand(prefix, target string, ctx *Context) (string, bool) {
 		if st != nil {
 			return st.Alias, true
 		}
+	case "HOSTDISPLAYNAME":
+		h, st := ctx.OnDemand.LookupHost(target)
+		if h != nil {
+			if h.DisplayName != "" {
+				return h.DisplayName, true
+			}
+			if h.Alias != "" {
+				return h.Alias, true
+			}
+			return h.Name, true
+		}
+		if st != nil {
+			if st.DisplayName != "" {
+				return st.DisplayName, true
+			}
+			if st.Alias != "" {
+				return st.Alias, true
+			}
+			return st.Name, true
+		}
 	case "HOSTOUTPUT":
 		_, st := ctx.OnDemand.LookupHost(target)
 		if st != nil {
 			return st.Output, true
+		}
+	case "LONGHOSTOUTPUT":
+		_, st := ctx.OnDemand.LookupHost(target)
+		if st != nil {
+			return st.LongOutput, true
+		}
+	case "HOSTPERFDATA":
+		_, st := ctx.OnDemand.LookupHost(target)
+		if st != nil {
+			return st.PerfdataRaw, true
+		}
+	case "HOSTNOTES":
+		h, st := ctx.OnDemand.LookupHost(target)
+		if h != nil && h.Notes != "" {
+			return h.Notes, true
+		}
+		if st != nil && st.Notes != "" {
+			return st.Notes, true
+		}
+		if h != nil || st != nil {
+			return "", true
+		}
+	case "HOSTNOTESURL":
+		h, st := ctx.OnDemand.LookupHost(target)
+		if h != nil && h.NotesURL != "" {
+			return h.NotesURL, true
+		}
+		if st != nil && st.NotesURL != "" {
+			return st.NotesURL, true
+		}
+		if h != nil || st != nil {
+			return "", true
+		}
+	case "HOSTACTIONURL":
+		h, st := ctx.OnDemand.LookupHost(target)
+		if h != nil && h.ActionURL != "" {
+			return h.ActionURL, true
+		}
+		if st != nil && st.ActionURL != "" {
+			return st.ActionURL, true
+		}
+		if h != nil || st != nil {
+			return "", true
 		}
 	case "SERVICESTATE":
 		hostName, svcDesc, ok := strings.Cut(target, ":")
@@ -464,6 +570,11 @@ func expandOnDemand(prefix, target string, ctx *Context) (string, bool) {
 		if st != nil {
 			return st.State.String(), true
 		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if st, found := aggregateGroupServiceState(gl, ctx.OnDemand, hostName, svcDesc); found {
+				return st.String(), true
+			}
+		}
 	case "SERVICESTATEID":
 		hostName, svcDesc, ok := strings.Cut(target, ":")
 		if !ok || hostName == "" || svcDesc == "" {
@@ -472,6 +583,29 @@ func expandOnDemand(prefix, target string, ctx *Context) (string, bool) {
 		_, st := ctx.OnDemand.LookupService(hostName, svcDesc)
 		if st != nil {
 			return strconv.Itoa(int(st.State)), true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if st, found := aggregateGroupServiceState(gl, ctx.OnDemand, hostName, svcDesc); found {
+				return strconv.Itoa(int(st)), true
+			}
+		}
+	case "SERVICEDISPLAYNAME":
+		hostName, svcDesc, ok := strings.Cut(target, ":")
+		if !ok || hostName == "" || svcDesc == "" {
+			return "", false
+		}
+		svc, st := ctx.OnDemand.LookupService(hostName, svcDesc)
+		if svc != nil {
+			if svc.DisplayName != "" {
+				return svc.DisplayName, true
+			}
+			return svc.Description, true
+		}
+		if st != nil {
+			if st.DisplayName != "" {
+				return st.DisplayName, true
+			}
+			return st.Description, true
 		}
 	case "SERVICEOUTPUT":
 		hostName, svcDesc, ok := strings.Cut(target, ":")
@@ -482,8 +616,111 @@ func expandOnDemand(prefix, target string, ctx *Context) (string, bool) {
 		if st != nil {
 			return st.Output, true
 		}
+	case "LONGSERVICEOUTPUT":
+		hostName, svcDesc, ok := strings.Cut(target, ":")
+		if !ok || hostName == "" || svcDesc == "" {
+			return "", false
+		}
+		_, st := ctx.OnDemand.LookupService(hostName, svcDesc)
+		if st != nil {
+			return st.LongOutput, true
+		}
+	case "SERVICEPERFDATA":
+		hostName, svcDesc, ok := strings.Cut(target, ":")
+		if !ok || hostName == "" || svcDesc == "" {
+			return "", false
+		}
+		_, st := ctx.OnDemand.LookupService(hostName, svcDesc)
+		if st != nil {
+			return st.PerfdataRaw, true
+		}
+	case "SERVICENOTES":
+		hostName, svcDesc, ok := strings.Cut(target, ":")
+		if !ok || hostName == "" || svcDesc == "" {
+			return "", false
+		}
+		svc, st := ctx.OnDemand.LookupService(hostName, svcDesc)
+		if svc != nil && svc.Notes != "" {
+			return svc.Notes, true
+		}
+		if st != nil && st.Notes != "" {
+			return st.Notes, true
+		}
+		if svc != nil || st != nil {
+			return "", true
+		}
+	case "SERVICENOTESURL":
+		hostName, svcDesc, ok := strings.Cut(target, ":")
+		if !ok || hostName == "" || svcDesc == "" {
+			return "", false
+		}
+		svc, st := ctx.OnDemand.LookupService(hostName, svcDesc)
+		if svc != nil && svc.NotesURL != "" {
+			return svc.NotesURL, true
+		}
+		if st != nil && st.NotesURL != "" {
+			return st.NotesURL, true
+		}
+		if svc != nil || st != nil {
+			return "", true
+		}
+	case "SERVICEACTIONURL":
+		hostName, svcDesc, ok := strings.Cut(target, ":")
+		if !ok || hostName == "" || svcDesc == "" {
+			return "", false
+		}
+		svc, st := ctx.OnDemand.LookupService(hostName, svcDesc)
+		if svc != nil && svc.ActionURL != "" {
+			return svc.ActionURL, true
+		}
+		if st != nil && st.ActionURL != "" {
+			return st.ActionURL, true
+		}
+		if svc != nil || st != nil {
+			return "", true
+		}
 	}
 	return "", false
+}
+
+func worstHostState(members []*domain.HostStatus) domain.HostState {
+	worst := domain.HostUp
+	for _, st := range members {
+		if st == nil {
+			continue
+		}
+		switch st.State {
+		case domain.HostDown:
+			return domain.HostDown
+		case domain.HostUnreachable:
+			worst = domain.HostUnreachable
+		case domain.HostPending:
+			if worst == domain.HostUp {
+				worst = domain.HostPending
+			}
+		}
+	}
+	return worst
+}
+
+func aggregateGroupServiceState(gl GroupLookup, od OnDemandLookup, hgName, svcDesc string) (domain.ServiceState, bool) {
+	hg, _ := gl.LookupHostGroup(hgName)
+	if hg == nil || len(hg.Members) == 0 {
+		return domain.ServicePending, false
+	}
+	found := false
+	worst := domain.ServiceOK
+	for _, hostName := range hg.Members {
+		_, st := od.LookupService(hostName, svcDesc)
+		if st == nil {
+			continue
+		}
+		if !found || st.State.Severity() > worst.Severity() {
+			worst = st.State
+			found = true
+		}
+	}
+	return worst, found
 }
 
 func formatNagiosDuration(d time.Duration) string {
@@ -509,7 +746,22 @@ func formatNagiosDuration(d time.Duration) string {
 	return string(b)
 }
 
+func lookupSummary(ctx *Context) *SummaryStats {
+	if ctx.Summary != nil {
+		return ctx.Summary
+	}
+	if sp, ok := ctx.OnDemand.(SummaryProvider); ok {
+		return sp.GetSummary()
+	}
+	return nil
+}
+
 func lookupStandard(upper string, ctx *Context) (string, bool) {
+	if strings.HasPrefix(upper, "TOTAL") {
+		if val, ok := lookupSummaryMacro(upper, ctx); ok {
+			return val, true
+		}
+	}
 	if strings.Contains(upper, "HOST") {
 		return lookupHostMacro(upper, ctx)
 	}
@@ -517,6 +769,34 @@ func lookupStandard(upper string, ctx *Context) (string, bool) {
 		return lookupServiceMacro(upper, ctx)
 	}
 	return lookupContactOrMiscMacro(upper, ctx)
+}
+
+func lookupSummaryMacro(upper string, ctx *Context) (string, bool) {
+	s := lookupSummary(ctx)
+	if s == nil {
+		return "", false
+	}
+	switch upper {
+	case "TOTALHOSTSUP":
+		return strconv.Itoa(s.TotalHostsUp), true
+	case "TOTALHOSTSDOWN":
+		return strconv.Itoa(s.TotalHostsDown), true
+	case "TOTALHOSTSUNREACHABLE":
+		return strconv.Itoa(s.TotalHostsUnreachable), true
+	case "TOTALHOSTPROBLEMS":
+		return strconv.Itoa(s.TotalHostProblems), true
+	case "TOTALSERVICESOK":
+		return strconv.Itoa(s.TotalServicesOK), true
+	case "TOTALSERVICESWARNING":
+		return strconv.Itoa(s.TotalServicesWarning), true
+	case "TOTALSERVICESCRITICAL":
+		return strconv.Itoa(s.TotalServicesCritical), true
+	case "TOTALSERVICESUNKNOWN":
+		return strconv.Itoa(s.TotalServicesUnknown), true
+	case "TOTALSERVICEPROBLEMS":
+		return strconv.Itoa(s.TotalServiceProblems), true
+	}
+	return "", false
 }
 
 func lookupHostMacro(upper string, ctx *Context) (string, bool) {
@@ -570,12 +850,35 @@ func lookupHostMacro(upper string, ctx *Context) (string, bool) {
 			}
 			return strconv.FormatInt(int64(dur/time.Second), 10), true
 		}
-	case "HOSTLASTCHECK":
+	case "HOSTLASTCHECK", "LASTHOSTCHECK":
 		if ctx.HostStatus != nil {
 			if ctx.HostStatus.LastCheck != nil && !ctx.HostStatus.LastCheck.IsZero() {
 				return strconv.FormatInt(ctx.HostStatus.LastCheck.Unix(), 10), true
 			}
 			return "0", true
+		}
+	case "LASTHOSTSTATECHANGE":
+		if ctx.HostStatus != nil {
+			if ctx.HostStatus.LastStateChange != nil && !ctx.HostStatus.LastStateChange.IsZero() {
+				return strconv.FormatInt(ctx.HostStatus.LastStateChange.Unix(), 10), true
+			}
+			return "0", true
+		}
+	case "HOSTEXECUTIONTIME":
+		if ctx.HostStatus != nil {
+			return strconv.FormatFloat(ctx.HostStatus.ExecutionTimeMs/1000.0, 'f', 3, 64), true
+		}
+	case "HOSTLATENCY":
+		if ctx.HostStatus != nil {
+			return strconv.FormatFloat(ctx.HostStatus.LatencyMs/1000.0, 'f', 3, 64), true
+		}
+	case "HOSTACKAUTHOR":
+		if ctx.HostStatus != nil {
+			return ctx.HostStatus.AckAuthor, true
+		}
+	case "HOSTACKCOMMENT":
+		if ctx.HostStatus != nil {
+			return ctx.HostStatus.AckComment, true
 		}
 	case "HOSTNOTES":
 		if ctx.Host != nil && ctx.Host.Notes != "" {
@@ -641,6 +944,9 @@ func lookupHostMacro(upper string, ctx *Context) (string, bool) {
 			return ctx.Host.Name, true
 		}
 		if ctx.HostStatus != nil {
+			if ctx.HostStatus.DisplayName != "" {
+				return ctx.HostStatus.DisplayName, true
+			}
 			if ctx.HostStatus.Alias != "" {
 				return ctx.HostStatus.Alias, true
 			}
@@ -661,6 +967,9 @@ func lookupHostMacro(upper string, ctx *Context) (string, bool) {
 			return "0", true
 		}
 	case "HOSTGROUPNAME":
+		if ctx.HostGroup != nil {
+			return ctx.HostGroup.Name, true
+		}
 		if ctx.Host != nil {
 			if len(ctx.Host.HostGroups) > 0 {
 				return ctx.Host.HostGroups[0], true
@@ -679,6 +988,28 @@ func lookupHostMacro(upper string, ctx *Context) (string, bool) {
 		}
 		if ctx.HostStatus != nil {
 			return strings.Join(ctx.HostStatus.HostGroups, ","), true
+		}
+	case "HOSTGROUPALIAS":
+		if ctx.HostGroup != nil {
+			return ctx.HostGroup.Alias, true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if hgName, okName := firstHostGroup(ctx); okName {
+				if hg, _ := gl.LookupHostGroup(hgName); hg != nil {
+					return hg.Alias, true
+				}
+			}
+		}
+	case "HOSTGROUPMEMBERS":
+		if ctx.HostGroup != nil {
+			return strings.Join(ctx.HostGroup.Members, ","), true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if hgName, okName := firstHostGroup(ctx); okName {
+				if hg, _ := gl.LookupHostGroup(hgName); hg != nil {
+					return strings.Join(hg.Members, ","), true
+				}
+			}
 		}
 	case "HOSTSTATETYPE":
 		if ctx.HostStatus != nil {
@@ -738,12 +1069,35 @@ func lookupServiceMacro(upper string, ctx *Context) (string, bool) {
 			}
 			return strconv.FormatInt(int64(dur/time.Second), 10), true
 		}
-	case "SERVICELASTCHECK":
+	case "SERVICELASTCHECK", "LASTSERVICECHECK":
 		if ctx.ServiceStatus != nil {
 			if ctx.ServiceStatus.LastCheck != nil && !ctx.ServiceStatus.LastCheck.IsZero() {
 				return strconv.FormatInt(ctx.ServiceStatus.LastCheck.Unix(), 10), true
 			}
 			return "0", true
+		}
+	case "LASTSERVICESTATECHANGE":
+		if ctx.ServiceStatus != nil {
+			if ctx.ServiceStatus.LastStateChange != nil && !ctx.ServiceStatus.LastStateChange.IsZero() {
+				return strconv.FormatInt(ctx.ServiceStatus.LastStateChange.Unix(), 10), true
+			}
+			return "0", true
+		}
+	case "SERVICEEXECUTIONTIME":
+		if ctx.ServiceStatus != nil {
+			return strconv.FormatFloat(ctx.ServiceStatus.ExecutionTimeMs/1000.0, 'f', 3, 64), true
+		}
+	case "SERVICELATENCY":
+		if ctx.ServiceStatus != nil {
+			return strconv.FormatFloat(ctx.ServiceStatus.LatencyMs/1000.0, 'f', 3, 64), true
+		}
+	case "SERVICEACKAUTHOR":
+		if ctx.ServiceStatus != nil {
+			return ctx.ServiceStatus.AckAuthor, true
+		}
+	case "SERVICEACKCOMMENT":
+		if ctx.ServiceStatus != nil {
+			return ctx.ServiceStatus.AckComment, true
 		}
 	case "SERVICENOTES":
 		if ctx.Service != nil && ctx.Service.Notes != "" {
@@ -813,6 +1167,9 @@ func lookupServiceMacro(upper string, ctx *Context) (string, bool) {
 			return "0", true
 		}
 	case "SERVICEGROUPNAME":
+		if ctx.ServiceGroup != nil {
+			return ctx.ServiceGroup.Name, true
+		}
 		if ctx.Service != nil {
 			if len(ctx.Service.ServiceGroups) > 0 {
 				return ctx.Service.ServiceGroups[0], true
@@ -831,6 +1188,28 @@ func lookupServiceMacro(upper string, ctx *Context) (string, bool) {
 		}
 		if ctx.ServiceStatus != nil {
 			return strings.Join(ctx.ServiceStatus.ServiceGroups, ","), true
+		}
+	case "SERVICEGROUPALIAS":
+		if ctx.ServiceGroup != nil {
+			return ctx.ServiceGroup.Alias, true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if sgName, okName := firstServiceGroup(ctx); okName {
+				if sg, _ := gl.LookupServiceGroup(sgName); sg != nil {
+					return sg.Alias, true
+				}
+			}
+		}
+	case "SERVICEGROUPMEMBERS":
+		if ctx.ServiceGroup != nil {
+			return formatServiceGroupMembers(ctx.ServiceGroup.Members), true
+		}
+		if gl, ok := ctx.OnDemand.(GroupLookup); ok {
+			if sgName, okName := firstServiceGroup(ctx); okName {
+				if sg, _ := gl.LookupServiceGroup(sgName); sg != nil {
+					return formatServiceGroupMembers(sg.Members), true
+				}
+			}
 		}
 	case "SERVICESTATETYPE":
 		if ctx.ServiceStatus != nil {
@@ -858,6 +1237,33 @@ func lookupContactOrMiscMacro(upper string, ctx *Context) (string, bool) {
 		if ctx.Contact != nil {
 			return ctx.Contact.Pager, true
 		}
+	case "CONTACTGROUPNAME":
+		if ctx.ContactGroup != nil {
+			return ctx.ContactGroup.Name, true
+		}
+		if len(ctx.ContactGroups) > 0 {
+			return ctx.ContactGroups[0], true
+		}
+		if ctx.Contact != nil {
+			if len(ctx.Contact.ContactGroups) > 0 {
+				return ctx.Contact.ContactGroups[0], true
+			}
+			return "", true
+		}
+	case "CONTACTGROUPNAMES":
+		if len(ctx.ContactGroups) > 0 {
+			return strings.Join(ctx.ContactGroups, ","), true
+		}
+		if ctx.Contact != nil {
+			return strings.Join(ctx.Contact.ContactGroups, ","), true
+		}
+		if ctx.ContactGroup != nil {
+			return ctx.ContactGroup.Name, true
+		}
+	case "CONTACTGROUPALIAS":
+		if ctx.ContactGroup != nil {
+			return ctx.ContactGroup.Alias, true
+		}
 	case "NOTIFICATIONTYPE":
 		if ctx.NotificationType != "" {
 			return ctx.NotificationType, true
@@ -866,6 +1272,13 @@ func lookupContactOrMiscMacro(upper string, ctx *Context) (string, bool) {
 		return ctx.NotificationComment, true
 	case "NOTIFICATIONAUTHOR":
 		return ctx.NotificationAuthor, true
+	case "NOTIFICATIONISESCALATED":
+		if ctx.NotificationIsEscalated {
+			return "1", true
+		}
+		return "0", true
+	case "NOTIFICATIONRECIPIENTS":
+		return ctx.NotificationRecipients, true
 	case "LONGDATETIME":
 		if !ctx.Now.IsZero() {
 			return ctx.Now.UTC().Format(time.RFC3339), true
@@ -1106,4 +1519,135 @@ func looksLikeWindowsPathBytes(tok []byte) bool {
 		}
 	}
 	return false
+}
+
+func firstHostGroup(ctx *Context) (string, bool) {
+	if ctx.Host != nil && len(ctx.Host.HostGroups) > 0 {
+		return ctx.Host.HostGroups[0], true
+	}
+	if ctx.HostStatus != nil && len(ctx.HostStatus.HostGroups) > 0 {
+		return ctx.HostStatus.HostGroups[0], true
+	}
+	return "", false
+}
+
+func firstServiceGroup(ctx *Context) (string, bool) {
+	if ctx.Service != nil && len(ctx.Service.ServiceGroups) > 0 {
+		return ctx.Service.ServiceGroups[0], true
+	}
+	if ctx.ServiceStatus != nil && len(ctx.ServiceStatus.ServiceGroups) > 0 {
+		return ctx.ServiceStatus.ServiceGroups[0], true
+	}
+	return "", false
+}
+
+func formatServiceGroupMembers(members []domain.ServiceKey) string {
+	if len(members) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, m := range members {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(m.HostName)
+		b.WriteByte(',')
+		b.WriteString(m.Description)
+	}
+	return b.String()
+}
+
+// StripIllegalChars removes any byte/rune appearing in illegal (e.g.
+// illegal_macro_output_chars) from s. Fast-paths when illegal is empty or s
+// contains none of the forbidden characters.
+func StripIllegalChars(s, illegal string) string {
+	if s == "" || illegal == "" {
+		return s
+	}
+	if !strings.ContainsAny(s, illegal) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if !strings.ContainsRune(illegal, r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+var envStandardMacros = []string{
+	"HOSTNAME", "HOSTDISPLAYNAME", "HOSTALIAS", "HOSTADDRESS",
+	"HOSTSTATE", "HOSTSTATEID", "HOSTSTATETYPE",
+	"LASTHOSTSTATE", "LASTHOSTSTATEID", "LASTHOSTCHECK", "LASTHOSTSTATECHANGE",
+	"HOSTDURATION", "HOSTDURATIONSEC", "HOSTLASTCHECK",
+	"HOSTOUTPUT", "LONGHOSTOUTPUT", "HOSTPERFDATA",
+	"HOSTATTEMPT", "MAXHOSTATTEMPTS", "HOSTNOTIFICATIONNUMBER", "HOSTDOWNTIME",
+	"HOSTEXECUTIONTIME", "HOSTLATENCY", "HOSTACKAUTHOR", "HOSTACKCOMMENT",
+	"HOSTNOTES", "HOSTNOTESURL", "HOSTACTIONURL",
+	"HOSTGROUPNAME", "HOSTGROUPNAMES", "HOSTGROUPALIAS", "HOSTGROUPMEMBERS",
+	"SERVICEDESC", "SERVICEDISPLAYNAME",
+	"SERVICESTATE", "SERVICESTATEID", "SERVICESTATETYPE",
+	"LASTSERVICESTATE", "LASTSERVICESTATEID", "LASTSERVICECHECK", "LASTSERVICESTATECHANGE",
+	"SERVICEDURATION", "SERVICEDURATIONSEC", "SERVICELASTCHECK",
+	"SERVICEOUTPUT", "LONGSERVICEOUTPUT", "SERVICEPERFDATA",
+	"SERVICEATTEMPT", "MAXSERVICEATTEMPTS", "SERVICENOTIFICATIONNUMBER", "SERVICEDOWNTIME",
+	"SERVICEEXECUTIONTIME", "SERVICELATENCY", "SERVICEACKAUTHOR", "SERVICEACKCOMMENT",
+	"SERVICENOTES", "SERVICENOTESURL", "SERVICEACTIONURL",
+	"SERVICEGROUPNAME", "SERVICEGROUPNAMES", "SERVICEGROUPALIAS", "SERVICEGROUPMEMBERS",
+	"CONTACTNAME", "CONTACTALIAS", "CONTACTEMAIL", "CONTACTPAGER",
+	"CONTACTGROUPNAME", "CONTACTGROUPNAMES", "CONTACTGROUPALIAS",
+	"NOTIFICATIONTYPE", "NOTIFICATIONCOMMENT", "NOTIFICATIONAUTHOR",
+	"NOTIFICATIONISESCALATED", "NOTIFICATIONRECIPIENTS",
+	"LONGDATETIME", "SHORTDATETIME", "DATE", "TIME", "TIMET",
+	"TOTALHOSTSUP", "TOTALHOSTSDOWN", "TOTALHOSTSUNREACHABLE", "TOTALHOSTPROBLEMS",
+	"TOTALSERVICESOK", "TOTALSERVICESWARNING", "TOTALSERVICESCRITICAL", "TOTALSERVICESUNKNOWN", "TOTALSERVICEPROBLEMS",
+}
+
+// BuildEnvMacros materializes standard, custom, and user macros as environment
+// variables prefixed with prefix (defaults to "NAGIOS_" when empty; e.g. "SHINKEN_").
+func BuildEnvMacros(ctx Context, prefix string) map[string]string {
+	if prefix == "" {
+		prefix = "NAGIOS_"
+	} else if !strings.HasSuffix(prefix, "_") {
+		prefix += "_"
+	}
+	env := make(map[string]string, len(envStandardMacros))
+	for _, name := range envStandardMacros {
+		if val, ok := lookupStandard(name, &ctx); ok {
+			env[prefix+name] = val
+		}
+	}
+	if ctx.Host != nil {
+		for k, v := range ctx.Host.CustomVars {
+			clean := strings.TrimPrefix(strings.ToUpper(k), "_")
+			if clean != "" {
+				env[prefix+"_HOST"+clean] = v
+			}
+		}
+	}
+	if ctx.Service != nil {
+		for k, v := range ctx.Service.CustomVars {
+			clean := strings.TrimPrefix(strings.ToUpper(k), "_")
+			if clean != "" {
+				env[prefix+"_SERVICE"+clean] = v
+			}
+		}
+	}
+	if ctx.Contact != nil {
+		for k, v := range ctx.Contact.CustomVars {
+			clean := strings.TrimPrefix(strings.ToUpper(k), "_")
+			if clean != "" {
+				env[prefix+"_CONTACT"+clean] = v
+			}
+		}
+	}
+	for k, v := range ctx.UserMacros {
+		clean := strings.ToUpper(strings.Trim(k, "$"))
+		if clean != "" {
+			env[prefix+clean] = v
+		}
+	}
+	return env
 }

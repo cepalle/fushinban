@@ -65,7 +65,9 @@ type Options struct {
 	NSCAEncryption        int
 	NSCAAllowedCIDRs      []netip.Prefix
 	NSCATLSConfig         *tls.Config
+	LegacyStaticXORIV     bool
 	CommandFile           string
+	CheckResultPath       string
 	MaxConcurrentForwards int
 	Clock                 clock.Clock
 	Logger                *slog.Logger
@@ -163,6 +165,8 @@ func (d *Daemon) Handler() http.Handler {
 	mux.Handle("POST /passive/check", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handlePassive)))
 	mux.Handle("POST /passive/batch", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handlePassiveBatch)))
 	mux.Handle("POST /command/raw", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(http.HandlerFunc(d.handleRawCommand)))
+	mux.Handle("POST /push_check_result", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(d.handleWSArbiterPush(false)))
+	mux.Handle("POST /push_host_status", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, ingestRoles...)(d.handleWSArbiterPush(true)))
 	return rpc.RequestIDMiddleware(mux)
 }
 
@@ -188,7 +192,7 @@ func (d *Daemon) NSCAStats() (nsca.Stats, bool) {
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
 
-	if d.opts.NSCAAddr == "" && d.opts.CommandFile == "" {
+	if d.opts.NSCAAddr == "" && d.opts.CommandFile == "" && d.opts.CheckResultPath == "" {
 		<-ctx.Done()
 		return nil
 	}
@@ -206,12 +210,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.logger.Info("receiver NSCA v3 listener started", "addr", ln.Addr().String(), "encryption", d.opts.NSCAEncryption)
 
 		nscaSrv := &nsca.Server{
-			ListenAddr:   d.opts.NSCAAddr,
-			Password:     d.opts.NSCAPassword,
-			Encryption:   d.opts.NSCAEncryption,
-			AllowedCIDRs: append([]netip.Prefix(nil), d.opts.NSCAAllowedCIDRs...),
-			TLSConfig:    d.opts.NSCATLSConfig,
-			Logger:       d.logger,
+			ListenAddr:        d.opts.NSCAAddr,
+			Password:          d.opts.NSCAPassword,
+			Encryption:        d.opts.NSCAEncryption,
+			AllowedCIDRs:      append([]netip.Prefix(nil), d.opts.NSCAAllowedCIDRs...),
+			TLSConfig:         d.opts.NSCATLSConfig,
+			LegacyStaticXORIV: d.opts.LegacyStaticXORIV,
+			Logger:            d.logger,
 			OnCheck: func(checkCtx context.Context, pkt nsca.Packet) error {
 				if !d.isActive() {
 					return errReceiverStandby
@@ -237,6 +242,12 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.opts.CommandFile != "" {
 		g.Go(func() error {
 			return d.watchCommandFile(gCtx, d.opts.CommandFile)
+		})
+	}
+
+	if d.opts.CheckResultPath != "" {
+		g.Go(func() error {
+			return d.watchCheckResultPath(gCtx, d.opts.CheckResultPath)
 		})
 	}
 

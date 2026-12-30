@@ -4,6 +4,7 @@ package trigger
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 
@@ -136,9 +137,76 @@ func (o compOp) String() string {
 	}
 }
 
+type strTransform int
+
+const (
+	strFnNone strTransform = iota
+	strFnLower
+	strFnUpper
+)
+
+type strExpr struct {
+	isLiteral bool
+	literal   string
+	field     fieldKind
+	fn        strTransform
+	inner     *strExpr
+}
+
+func (e *strExpr) eval(in *EvalInput) string {
+	if e == nil {
+		return ""
+	}
+	if e.isLiteral {
+		return e.literal
+	}
+	var s string
+	switch e.fn {
+	case strFnLower:
+		s = strings.ToLower(e.inner.eval(in))
+	case strFnUpper:
+		s = strings.ToUpper(e.inner.eval(in))
+	default:
+		s = resolveStringField(e.field, in)
+	}
+	return s
+}
+
+func (e *strExpr) String() string {
+	if e == nil {
+		return ""
+	}
+	if e.isLiteral {
+		return fmt.Sprintf("%q", e.literal)
+	}
+	switch e.fn {
+	case strFnLower:
+		return fmt.Sprintf("lower(%s)", e.inner)
+	case strFnUpper:
+		return fmt.Sprintf("upper(%s)", e.inner)
+	default:
+		return fieldKindName(e.field, "")
+	}
+}
+
+type containsNode struct {
+	haystack *strExpr
+	needle   *strExpr
+}
+
+func (n *containsNode) Eval(in EvalInput) bool { return n.evalPtr(&in) }
+func (n *containsNode) evalPtr(in *EvalInput) bool {
+	return strings.Contains(n.haystack.eval(in), n.needle.eval(in))
+}
+func (n *containsNode) String() string {
+	return fmt.Sprintf("contains(%s, %s)", n.haystack, n.needle)
+}
+
 type cmpNode struct {
 	field       fieldKind
 	metricLabel string
+	strFn       strTransform
+	absNum      bool
 	op          compOp
 	strVal      string
 	numVal      float64
@@ -153,8 +221,8 @@ func (c *cmpNode) String() string {
 	return fmt.Sprintf("%s %s %q", lhs, c.op, c.strVal)
 }
 
-func (c *cmpNode) lhsName() string {
-	switch c.field {
+func fieldKindName(field fieldKind, metricLabel string) string {
+	switch field {
 	case fieldState:
 		return "state"
 	case fieldExitCode:
@@ -166,11 +234,26 @@ func (c *cmpNode) lhsName() string {
 	case fieldService:
 		return "service"
 	case fieldMetric:
-		return fmt.Sprintf("metric(%q)", c.metricLabel)
+		return fmt.Sprintf("metric(%q)", metricLabel)
 	case fieldBusinessImpact:
 		return "business_impact"
 	default:
 		return "unknown"
+	}
+}
+
+func (c *cmpNode) lhsName() string {
+	base := fieldKindName(c.field, c.metricLabel)
+	if c.absNum {
+		return "abs(" + base + ")"
+	}
+	switch c.strFn {
+	case strFnLower:
+		return "lower(" + base + ")"
+	case strFnUpper:
+		return "upper(" + base + ")"
+	default:
+		return base
 	}
 }
 
@@ -183,6 +266,9 @@ func (c *cmpNode) evalPtr(in *EvalInput) bool {
 		lhs, ok := c.resolveNumber(in)
 		if !ok {
 			return false
+		}
+		if c.absNum {
+			lhs = math.Abs(lhs)
 		}
 		switch c.op {
 		case opEq:
@@ -203,14 +289,20 @@ func (c *cmpNode) evalPtr(in *EvalInput) bool {
 	}
 
 	lhs := c.resolveString(in)
+	switch c.strFn {
+	case strFnLower:
+		lhs = strings.ToLower(lhs)
+	case strFnUpper:
+		lhs = strings.ToUpper(lhs)
+	}
 	switch c.op {
 	case opEq:
-		if c.field == fieldState {
+		if c.field == fieldState && c.strFn == strFnNone {
 			return strings.EqualFold(lhs, c.strVal)
 		}
 		return lhs == c.strVal
 	case opNeq:
-		if c.field == fieldState {
+		if c.field == fieldState && c.strFn == strFnNone {
 			return !strings.EqualFold(lhs, c.strVal)
 		}
 		return lhs != c.strVal
@@ -249,8 +341,8 @@ func (c *cmpNode) resolveNumber(in *EvalInput) (float64, bool) {
 	}
 }
 
-func (c *cmpNode) resolveString(in *EvalInput) string {
-	switch c.field {
+func resolveStringField(field fieldKind, in *EvalInput) string {
+	switch field {
 	case fieldState:
 		if in.State != "" {
 			return in.State
@@ -265,4 +357,8 @@ func (c *cmpNode) resolveString(in *EvalInput) string {
 	default:
 		return ""
 	}
+}
+
+func (c *cmpNode) resolveString(in *EvalInput) string {
+	return resolveStringField(c.field, in)
 }

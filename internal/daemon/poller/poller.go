@@ -30,22 +30,44 @@ type argsRunner interface {
 	ExecuteArgs(ctx context.Context, argv []string, timeout time.Duration) domain.CheckResult
 }
 
+type argsEnvRunner interface {
+	ExecuteArgsWithEnv(ctx context.Context, argv []string, timeout time.Duration, dynamicEnv []string) domain.CheckResult
+}
+
+func envMapToSlice(env map[string]string) []string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(env))
+	for k, v := range env {
+		if k != "" {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
 // Options configures a Poller daemon.
 type Options struct {
-	Name         string
-	Realm        string
-	Address      string
-	Port         int
-	Token        string
-	TLS          rpc.TLSConfig
-	AuthOptions  rpc.AuthOptions
-	Version      string
-	Workers      int
-	PollInterval time.Duration
-	DrainTimeout time.Duration
-	Runner       plugins.Runner
-	Clock        clock.Clock
-	Logger       *slog.Logger
+	Name              string
+	Realm             string
+	Tags              []string
+	Address           string
+	Port              int
+	Token             string
+	TLS               rpc.TLSConfig
+	AuthOptions       rpc.AuthOptions
+	Version           string
+	Workers           int
+	MinWorkers        int
+	MaxWorkers        int
+	ProcessesByWorker int
+	MaxCheckAge       time.Duration
+	PollInterval      time.Duration
+	DrainTimeout      time.Duration
+	Runner            plugins.Runner
+	Clock             clock.Clock
+	Logger            *slog.Logger
 }
 
 // Daemon implements the Shinken Poller role: leases due checks from active
@@ -72,11 +94,15 @@ type Daemon struct {
 	pruneMu        sync.Mutex
 	prunedGen      uint64
 
-	pollCursor atomic.Uint64
-	executed   atomic.Int64
-	inFlight   atomic.Int64
-	errors     atomic.Int64
-	totalNs    atomic.Int64
+	pollCursor    atomic.Uint64
+	executed      atomic.Int64
+	inFlight      atomic.Int64
+	errors        atomic.Int64
+	totalNs       atomic.Int64
+	minWorkers    int
+	maxWorkers    int
+	scaleStep     int
+	targetWorkers atomic.Int32
 }
 
 func New(opts Options) (*Daemon, error) {
@@ -119,14 +145,34 @@ func New(opts Options) (*Daemon, error) {
 		return nil, fmt.Errorf("poller rpc tls client: %w", err)
 	}
 
-	return &Daemon{
-		opts:      opts,
-		clk:       opts.Clock,
-		logger:    logger,
-		runner:    opts.Runner,
-		client:    client,
-		startedAt: opts.Clock.Now(),
-	}, nil
+	minW, maxW, step := opts.Workers, opts.Workers, 1
+	if opts.MinWorkers > 0 || opts.MaxWorkers > 0 {
+		minW = opts.MinWorkers
+		if minW <= 0 {
+			minW = 1
+		}
+		maxW = opts.MaxWorkers
+		if maxW < minW {
+			maxW = max(minW, opts.Workers)
+		}
+		opts.Workers = maxW
+		if opts.ProcessesByWorker > 0 {
+			step = opts.ProcessesByWorker
+		}
+	}
+	d := &Daemon{
+		opts:       opts,
+		clk:        opts.Clock,
+		logger:     logger,
+		runner:     opts.Runner,
+		client:     client,
+		startedAt:  opts.Clock.Now(),
+		minWorkers: minW,
+		maxWorkers: maxW,
+		scaleStep:  step,
+	}
+	d.targetWorkers.Store(int32(minW))
+	return d, nil
 }
 
 func (d *Daemon) Handler() http.Handler {
@@ -264,6 +310,23 @@ func (d *Daemon) executeJob(execCtx context.Context, j job, flusher *schedulerRe
 
 func (d *Daemon) runCheck(execCtx context.Context, req domain.CheckRequest) domain.CheckResult {
 	if len(req.CommandArgs) > 0 {
+		if len(req.Env) > 0 {
+			if aer, ok := d.runner.(argsEnvRunner); ok {
+				start := d.clk.Now()
+				res := aer.ExecuteArgsWithEnv(execCtx, req.CommandArgs, req.Timeout, envMapToSlice(req.Env))
+				res.RequestID = req.ID
+				res.ObjectType = req.ObjectType
+				res.HostName = req.HostName
+				res.ServiceDesc = req.ServiceDesc
+				if res.CheckTime.IsZero() {
+					res.CheckTime = start
+				}
+				if res.LatencyMs == 0 && !req.ScheduledAt.IsZero() && res.CheckTime.After(req.ScheduledAt) {
+					res.LatencyMs = float64(res.CheckTime.Sub(req.ScheduledAt).Microseconds()) / 1000.0
+				}
+				return res
+			}
+		}
 		if ar, ok := d.runner.(argsRunner); ok {
 			start := d.clk.Now()
 			res := ar.ExecuteArgs(execCtx, req.CommandArgs, req.Timeout)
@@ -295,11 +358,39 @@ func (d *Daemon) activePollTargets() []string {
 	return satellite.ActivePollTargets(active, scheds, d.opts.Realm)
 }
 
+// CurrentWorkers returns the current adaptive target concurrency bounded in [MinWorkers, MaxWorkers].
+func (d *Daemon) CurrentWorkers() int {
+	return int(d.targetWorkers.Load())
+}
+
+func (d *Daemon) adjustWorkers(leased, requested int) {
+	if d.maxWorkers <= d.minWorkers {
+		return
+	}
+	for {
+		cur := int(d.targetWorkers.Load())
+		next := cur
+		if requested > 0 && leased >= requested {
+			next = min(cur+d.scaleStep, d.maxWorkers)
+		} else if leased == 0 {
+			next = max(cur-1, d.minWorkers)
+		}
+		if next == cur || d.targetWorkers.CompareAndSwap(int32(cur), int32(next)) {
+			return
+		}
+	}
+}
+
 // dispatchPollTick launches bounded non-blocking lease RPCs per idle active
 // scheduler so a single blackholed Scheduler cannot stall healthy peers.
 func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan job, ps *satellite.PollState) {
 	targets := d.activePollTargets()
-	ps.Dispatch(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, func(pCtx context.Context, schedURL string, maxLease int) {
+	budget := int(d.targetWorkers.Load())
+	if budget <= 0 {
+		budget = d.opts.Workers
+	}
+	free := min(cap(jobs)-len(jobs), max(budget-int(d.inFlight.Load()), 0))
+	ps.Dispatch(ctx, free, budget, targets, &d.pollCursor, func(pCtx context.Context, schedURL string, maxLease int) {
 		d.pollScheduler(pCtx, jobs, schedURL, maxLease)
 	})
 }
@@ -312,6 +403,7 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan job, schedURL stri
 	resp, err := d.client.LeaseChecks(leaseCtx, schedURL, rpc.LeaseChecksRequest{
 		PollerName:     d.opts.Name,
 		Realm:          d.opts.Realm,
+		Tags:           d.opts.Tags,
 		Max:            maxLease,
 		WaitMs:         int(waitDur.Milliseconds()),
 		LeaderEpoch:    le,
@@ -324,6 +416,7 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan job, schedURL stri
 		}
 		return
 	}
+	d.adjustWorkers(len(resp.Checks), maxLease)
 	for _, chk := range resp.Checks {
 		if ctx.Err() != nil {
 			return

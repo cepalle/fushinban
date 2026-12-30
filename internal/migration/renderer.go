@@ -14,25 +14,15 @@ import (
 )
 
 var legacyNoopDirectives = map[string]bool{
-	"retain_status_information":      true,
-	"retain_nonstatus_information":   true,
-	"process_perf_data":              true,
 	"failure_prediction_enabled":     true,
-	"obsess_over_host":               true,
-	"obsess_over_service":            true,
 	"parallelize_check":              true,
 	"can_submit_commands":            true,
 	"is_admin":                       true,
 	"password":                       true,
 	"icon_set":                       true,
-	"poller_tag":                     true,
-	"reactionner_tag":                true,
 	"max_plugins_output_length":      true,
-	"manage_sub_realms":              true,
-	"manage_arbiters":                true,
 	"use_ssl":                        true,
 	"hard_ssl_name_check":            true,
-	"data_timeout":                   true,
 	"check_interval_in_seconds":      true,
 	"status_update_interval":         true,
 	"high_flap_threshold_percentage": true,
@@ -244,13 +234,14 @@ func renderNormalizedBlock(
 		}
 
 		if b.Type != "timeperiod" && legacyNoopDirectives[lk] {
-			if lk == "poller_tag" || lk == "reactionner_tag" {
+			if lk == "can_submit_commands" || lk == "is_admin" || lk == "password" {
 				report.Warnings = append(report.Warnings, MigrationItem{
 					Severity: "warning",
 					Category: "directive",
 					Object:   objLabel,
 					Before:   fmt.Sprintf("%s %s", lk, v),
-					Message:  fmt.Sprintf("Legacy `%s` is replaced by Realms in Shinken-Go; assign `realm` instead if pollers/reactionners need segmentation.", lk),
+					After:    "local/OIDC RBAC (admin / operator / viewer)",
+					Message:  fmt.Sprintf("Legacy contact auth directive `%s` was omitted; configure permissions via Shinken-Go local users or OIDC/OAuth2 RBAC instead.", lk),
 				})
 			} else {
 				report.Conversions = append(report.Conversions, MigrationItem{

@@ -69,6 +69,7 @@ type Options struct {
 	MaxNotificationAttempts int
 	HydrationTimeout        time.Duration
 	HeartbeatLeaseTTL       time.Duration
+	MaxCheckAge             time.Duration
 	// Outbox is the register shared with the other Schedulers. Without it, alerts sent by a
 	// Scheduler that is being replaced cannot be told from those of its replacement.
 	Outbox store.NotificationOutboxStore
@@ -80,6 +81,10 @@ type Options struct {
 	OutputCodec *outputcodec.Codec
 	// DisableOutputMutualization acts as a runtime kill-switch disabling Zstd/template output compaction and sidecars.
 	DisableOutputMutualization bool
+	// OnRestart / OnShutdown are optional lifecycle hooks invoked outside Daemon.mu
+	// when RESTART_PROGRAM or SHUTDOWN_PROGRAM external commands are executed.
+	OnRestart  func()
+	OnShutdown func()
 }
 
 // configCatalog holds immutable compiled configuration objects, indexes, BP rules, and dependency
@@ -87,11 +92,14 @@ type Options struct {
 type configCatalog struct {
 	configHash       string
 	intervalLength   int
+	globalSettings   domain.GlobalSettings
 	userMacros       map[string]string
 	commands         map[string]domain.Command
 	contacts         map[string]domain.Contact
 	contactGrps      map[string]domain.ContactGroup
 	contactGrpPtrs   map[string]*domain.ContactGroup
+	hostGroups       map[string]domain.HostGroup
+	svcGroups        map[string]domain.ServiceGroup
 	notificationWays map[string]domain.NotificationWay
 	triggers         map[string]domain.Trigger
 	compiledTriggers map[string]*trigger.CompiledTrigger
@@ -145,6 +153,13 @@ type checkEngine struct {
 	activeHostDowntimes       map[string]int
 	activeSvcDowntimes        map[domain.ServiceKey]int
 	hasActiveDowntime         bool
+	downtimeTriggerSeq        atomic.Int64
+	downtimeByTriggerID       map[int64]string
+	programStatus             ProgramStatus
+	programStatusInit         bool
+	hostNotifDelayUntil       map[string]time.Time
+	svcNotifDelayUntil        map[domain.ServiceKey]time.Time
+	lastNotifTimerCheck       time.Time
 	checkWakeCh               chan struct{}
 }
 
@@ -634,6 +649,7 @@ func (d *Daemon) tick() {
 	now := d.clk.Now()
 	var (
 		pending    []pendingBrok
+		raised     []*queuedAlert
 		arbiterLog arbiterSilenceLog
 	)
 	ops, unconfirmedLogs := d.expireHandedAlertsLocked(now, &pending)
@@ -644,9 +660,10 @@ func (d *Daemon) tick() {
 		if d.checkHeapCountLocked() > prevQueued {
 			d.notifyCheckWaitersLocked()
 		}
-		d.refreshDowntimesLocked(now, &pending)
+		d.refreshDowntimesWithAlertsLocked(now, &pending, &raised)
 		d.refreshExpiredAcksLocked(now, &pending)
 		d.checkFreshnessLocked(now, &pending)
+		d.checkNotificationTimersLocked(now, &pending, &raised)
 		if len(d.biModHosts) > 0 || len(d.biModSvcs) > 0 {
 			curMin := now.Unix() / 60
 			if curMin != d.lastBIModMinute {
@@ -656,12 +673,15 @@ func (d *Daemon) tick() {
 		}
 	}
 	d.shrinkHighChurnLocked()
+	shedLogs := d.collectShedAlertLogsLocked(raised)
+	d.recordRaisedLocked(raised)
 	d.syncQueueStatsLocked()
 	commit := d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
 	d.logArbiterSilence(arbiterLog)
 	d.logUnconfirmedAlerts(unconfirmedLogs)
+	d.logShedAlerts(shedLogs)
 	d.finishBrokCommit(commit)
 	if d.register == nil {
 		return
@@ -713,15 +733,24 @@ func (d *Daemon) logArbiterSilence(ev arbiterSilenceLog) {
 }
 
 func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
-	if len(d.freshHosts) == 0 && len(d.freshSvcs) == 0 {
+	ps := d.programStatusLocked()
+	if (!ps.CheckHostFreshness || len(d.freshHosts) == 0) && (!ps.CheckServiceFreshness || len(d.freshSvcs) == 0) {
 		return
+	}
+	freshHosts := d.freshHosts
+	if !ps.CheckHostFreshness {
+		freshHosts = nil
+	}
+	freshSvcs := d.freshSvcs
+	if !ps.CheckServiceFreshness {
+		freshSvcs = nil
 	}
 	candidates := evaluateFreshnessCandidates(&freshnessEvalInput{
 		now:                  now,
 		activatedAt:          d.activatedAt,
 		startedAt:            d.startedAt,
-		freshHosts:           d.freshHosts,
-		freshSvcs:            d.freshSvcs,
+		freshHosts:           freshHosts,
+		freshSvcs:            freshSvcs,
 		hostCfg:              d.hostCfg,
 		hosts:                d.hosts,
 		svcCfg:               d.svcCfg,

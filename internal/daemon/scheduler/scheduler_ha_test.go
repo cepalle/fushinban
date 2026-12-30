@@ -394,11 +394,11 @@ func TestScheduler_FetchBroksAfterZeroAndPassive421AndFSMDepsAndArgs(t *testing.
 				{Name: "tier2", Members: []string{"c-esc"}},
 			},
 			Hosts: []domain.Host{
-				{Name: "master", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "Europe"},
-				{Name: "child", Address: "10.0.0.2", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "US"},
+				{Name: "master", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "Europe"},
+				{Name: "child", Address: "10.0.0.2", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "US"},
 			},
 			Services: []domain.Service{
-				{HostName: "master", Description: "API", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "Europe"},
+				{HostName: "master", Description: "API", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "Europe"},
 			},
 			HostDependencies: []domain.HostDependency{
 				{HostName: "master", DependentHostName: "child", ExecutionFailureCriteria: []string{"d"}, NotificationFailureCriteria: []string{"d"}},
@@ -720,8 +720,8 @@ func TestScheduler_ThreeStepPipeline_ImpactNoGhostRecovery_AndUnreachableOptionU
 				{Name: "c-no-u", HostNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}, HostNotificationOptions: []string{"d", "r"}},
 			},
 			Hosts: []domain.Host{
-				{Name: "parent", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "u", "r"}, Contacts: []string{"c1"}, Realm: "All"},
-				{Name: "child", Address: "10.0.0.2", Parents: []string{"parent"}, CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "u", "r"}, Contacts: []string{"c1"}, Realm: "All"},
+				{Name: "parent", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "u", "r"}, Contacts: []string{"c1"}, Realm: "All"},
+				{Name: "child", Address: "10.0.0.2", Parents: []string{"parent"}, CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "u", "r"}, Contacts: []string{"c1"}, Realm: "All"},
 			},
 		},
 	}); err != nil {
@@ -779,9 +779,9 @@ func TestScheduler_ThreeStepPipeline_ImpactNoGhostRecovery_AndUnreachableOptionU
 				{Name: "c-d", HostNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}, HostNotificationOptions: []string{"d"}},
 			},
 			Hosts: []domain.Host{
-				{Name: "p", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, NotificationOptions: []string{"d"}, Contacts: []string{"c-d"}, Realm: "All"},
-				{Name: "c-only-d", Address: "10.0.0.2", Parents: []string{"p"}, CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, NotificationOptions: []string{"d", "r"}, Contacts: []string{"c-d"}, Realm: "All"},
-				{Name: "c-allow-u", Address: "10.0.0.3", Parents: []string{"p"}, CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, NotificationOptions: []string{"u"}, Contacts: []string{"c-u", "c-d"}, Realm: "All"},
+				{Name: "p", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d"}, Contacts: []string{"c-d"}, Realm: "All"},
+				{Name: "c-only-d", Address: "10.0.0.2", Parents: []string{"p"}, CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "r"}, Contacts: []string{"c-d"}, Realm: "All"},
+				{Name: "c-allow-u", Address: "10.0.0.3", Parents: []string{"p"}, CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"u"}, Contacts: []string{"c-u", "c-d"}, Realm: "All"},
 			},
 		},
 	}); err != nil {
@@ -819,9 +819,9 @@ func TestScheduler_BPTopologicalOrderAndCyclicFallback(t *testing.T) {
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
 			Realm: "All",
-			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, Realm: "All"}},
+			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, Realm: "All"}},
 			Services: []domain.Service{
-				{HostName: "h1", Description: "leaf", CheckCommand: "chk", MaxCheckAttempts: 1, Realm: "All"},
+				{HostName: "h1", Description: "leaf", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, Realm: "All"},
 				{HostName: "h1", Description: "bp1", BPRule: "h1,leaf", MaxCheckAttempts: 1, Realm: "All"},
 				{HostName: "h1", Description: "bp2", BPRule: "h1,bp1", MaxCheckAttempts: 1, Realm: "All"},
 				{HostName: "h1", Description: "bp3", BPRule: "h1,bp2", MaxCheckAttempts: 1, Realm: "All"},
@@ -846,9 +846,9 @@ func TestScheduler_BPTopologicalOrderAndCyclicFallback(t *testing.T) {
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
 			Realm: "All",
-			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, Realm: "All"}},
+			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, Realm: "All"}},
 			Services: []domain.Service{
-				{HostName: "h1", Description: "leaf", CheckCommand: "chk", MaxCheckAttempts: 1, Realm: "All"},
+				{HostName: "h1", Description: "leaf", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, Realm: "All"},
 				{HostName: "h1", Description: "cycA", BPRule: "h1,leaf | h1,cycB", MaxCheckAttempts: 1, Realm: "All"},
 				{HostName: "h1", Description: "cycB", BPRule: "h1,cycA", MaxCheckAttempts: 1, Realm: "All"},
 			},
@@ -883,6 +883,7 @@ func TestScheduler_ReloadPreservesNextCheck_MultiRealmNonStarvation_RemoveAck_An
 			CheckInterval:        5 * time.Minute,
 			MaxCheckAttempts:     1,
 			ActiveChecksEnabled:  true,
+			PassiveChecksEnabled: true,
 			NotificationsEnabled: true,
 			Contacts:             []string{"c1"},
 			Realm:                "US",
@@ -895,6 +896,7 @@ func TestScheduler_ReloadPreservesNextCheck_MultiRealmNonStarvation_RemoveAck_An
 		CheckInterval:        5 * time.Minute,
 		MaxCheckAttempts:     1,
 		ActiveChecksEnabled:  true,
+		PassiveChecksEnabled: true,
 		NotificationsEnabled: true,
 		Contacts:             []string{"c1"},
 		Realm:                "Europe",
@@ -1006,10 +1008,10 @@ func TestScheduler_AckStickyAndInitialSyncLinearizableOffLockMarshal(t *testing.
 		Active:     true,
 		Slice: &domain.RealmConfigSlice{
 			Realm: "All",
-			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, Realm: "All"}},
+			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, Realm: "All"}},
 			Services: []domain.Service{
-				{HostName: "h1", Description: "s-sticky", CheckCommand: "chk", MaxCheckAttempts: 1, Realm: "All"},
-				{HostName: "h1", Description: "s-nonsticky", CheckCommand: "chk", MaxCheckAttempts: 1, Realm: "All"},
+				{HostName: "h1", Description: "s-sticky", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, Realm: "All"},
+				{HostName: "h1", Description: "s-nonsticky", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, Realm: "All"},
 			},
 			Commands: []domain.Command{{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"}},
 		},

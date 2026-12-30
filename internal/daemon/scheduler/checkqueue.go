@@ -43,6 +43,7 @@ type scheduledItem struct {
 	svcDesc    string
 	realm      string
 	realmKey   string
+	tag        string
 	dueAt      time.Time
 	forced     bool
 	index      int
@@ -281,6 +282,56 @@ func (q *checkQueue) popNextDueItemForRealmLocked(reqRK string, now time.Time) *
 		return nil
 	}
 	item := heap.Pop(bestH).(*scheduledItem)
+	if bestH.Len() == 0 {
+		delete(q.heaps, bestRK)
+	}
+	return item
+}
+
+func (q *checkQueue) popNextDueItemForRealmAndTagsLocked(reqRK string, workerTags []string, tagOf func(item *scheduledItem) string, now time.Time) *scheduledItem {
+	if len(workerTags) == 0 {
+		return q.popNextDueItemForRealmLocked(reqRK, now)
+	}
+	var bestRK string
+	var bestH *checkHeap
+	bestIdx := -1
+	var bestDue time.Time
+	consider := func(rk string) {
+		h := q.heaps[rk]
+		if h == nil || h.Len() == 0 {
+			return
+		}
+		for i, it := range *h {
+			if it.dueAt.After(now) {
+				continue
+			}
+			tag := it.tag
+			if tagOf != nil {
+				tag = tagOf(it)
+			}
+			if !matchesTag(tag, workerTags) {
+				continue
+			}
+			if bestIdx < 0 || it.dueAt.Before(bestDue) || (it.dueAt.Equal(bestDue) && rk < bestRK) {
+				bestRK = rk
+				bestH = h
+				bestIdx = i
+				bestDue = it.dueAt
+			}
+		}
+	}
+	if reqRK == "all" {
+		for rk := range q.heaps {
+			consider(rk)
+		}
+	} else {
+		consider(reqRK)
+		consider("all")
+	}
+	if bestH == nil || bestIdx < 0 {
+		return nil
+	}
+	item := heap.Remove(bestH, bestIdx).(*scheduledItem)
 	if bestH.Len() == 0 {
 		delete(q.heaps, bestRK)
 	}

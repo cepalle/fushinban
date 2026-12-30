@@ -29,3 +29,12 @@
     background: rgba(148, 163, 184, 0.4);
   }
 }
+
+html.shinken-wall-mode .shinken-app-sidebar,
+html.shinken-wall-mode .shinken-app-header {
+  display: none;
+}
+
+html.shinken-wall-mode main {
+  max-width: none;
+}

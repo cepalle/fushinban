@@ -199,7 +199,7 @@ func (d *Daemon) pollBroks(ctx context.Context) {
 		return
 	}
 	d.mu.RLock()
-	scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
+	scheds := filterSchedulersByRealm(d.opts.Realm, d.opts.RealmFilterEnabled, d.schedulers)
 	d.mu.RUnlock()
 	if len(scheds) == 0 {
 		return

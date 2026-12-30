@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -218,6 +219,10 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	startTLS := fs.Bool("starttls", false, "negotiate STARTTLS")
 	implicitTLS := fs.Bool("implicit-tls", false, "use implicit TLS from connect")
 	insecure := fs.Bool("k", false, "skip TLS certificate verification")
+	authType := fs.String("A", "", "SMTP AUTH mechanism (PLAIN or LOGIN)")
+	authUser := fs.String("U", "", "SMTP AUTH username")
+	authPass := fs.String("P", "", "SMTP AUTH password")
+	customCmd := fs.String("C", "", "custom SMTP command to send after greeting/auth")
 	expect := fs.String("e", "220", "expected greeting substring")
 	warnRaw := fs.String("w", "2.0", "warning seconds (or Nagios range)")
 	critRaw := fs.String("c", "5.0", "critical seconds (or Nagios range)")
@@ -231,6 +236,19 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 	if *startTLS && *implicitTLS {
 		return 3, "UNKNOWN - check_smtp cannot combine --starttls and --implicit-tls"
+	}
+	authMech := strings.ToUpper(strings.TrimSpace(*authType))
+	if authMech != "" && authMech != "PLAIN" && authMech != "LOGIN" {
+		return probeResultf(3, "", "UNKNOWN - check_smtp unsupported -A auth mechanism %q (PLAIN|LOGIN)", *authType)
+	}
+	if (authMech != "" || *authUser != "" || *authPass != "") && (*authUser == "" || *authPass == "") {
+		return 3, "UNKNOWN - check_smtp auth requires both -U and -P"
+	}
+	if strings.ContainsAny(*customCmd, "\r\n\x00") {
+		return 3, "UNKNOWN - check_smtp -C must not contain CR, LF, or NUL"
+	}
+	if authMech == "" && *authUser != "" {
+		authMech = "PLAIN"
 	}
 	p := *port
 	if p == 0 {
@@ -315,6 +333,59 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		st := tConn.ConnectionState()
 		tlsState = &st
 		conn = tConn
+		br = bufio.NewReaderSize(io.LimitReader(conn, 16<<10), 4096)
+	}
+	if authMech != "" || strings.TrimSpace(*customCmd) != "" {
+		if !*startTLS {
+			if _, err := fmt.Fprintf(conn, "EHLO shinken.local\r\n"); err != nil {
+				return probeResultf(2, "", "SMTP CRITICAL - %s EHLO write failed: %v", addr, err)
+			}
+			ehloResp, err := readSMTPResponse(br)
+			if err != nil || !strings.HasPrefix(ehloResp, "250") {
+				return probeResultf(2, "", "SMTP CRITICAL - %s EHLO failed: %q", addr, truncateSnippet(ehloResp, 80))
+			}
+		}
+	}
+	if authMech == "PLAIN" {
+		tok := base64.StdEncoding.EncodeToString([]byte("\x00" + *authUser + "\x00" + *authPass))
+		if _, err := fmt.Fprintf(conn, "AUTH PLAIN %s\r\n", tok); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH PLAIN write failed", addr)
+		}
+		authResp, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(authResp, "235") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH PLAIN rejected: %q", addr, truncateSnippet(authResp, 80))
+		}
+	} else if authMech == "LOGIN" {
+		if _, err := fmt.Fprintf(conn, "AUTH LOGIN\r\n"); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN write failed", addr)
+		}
+		uPrompt, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(uPrompt, "334") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN failed: %q", addr, truncateSnippet(uPrompt, 80))
+		}
+		if _, err := fmt.Fprintf(conn, "%s\r\n", base64.StdEncoding.EncodeToString([]byte(*authUser))); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN user write failed", addr)
+		}
+		pPrompt, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(pPrompt, "334") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN user rejected: %q", addr, truncateSnippet(pPrompt, 80))
+		}
+		if _, err := fmt.Fprintf(conn, "%s\r\n", base64.StdEncoding.EncodeToString([]byte(*authPass))); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN pass write failed", addr)
+		}
+		authResp, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(authResp, "235") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN rejected: %q", addr, truncateSnippet(authResp, 80))
+		}
+	}
+	if cmd := strings.TrimSpace(*customCmd); cmd != "" {
+		if _, err := fmt.Fprintf(conn, "%s\r\n", cmd); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s custom command write failed: %v", addr, err)
+		}
+		cmdResp, err := readSMTPResponse(br)
+		if err != nil || (len(cmdResp) >= 1 && (cmdResp[0] == '4' || cmdResp[0] == '5')) {
+			return probeResultf(2, "", "SMTP CRITICAL - %s command %q failed: %q", addr, cmd, truncateSnippet(cmdResp, 80))
+		}
 	}
 	_, _ = fmt.Fprintf(conn, "QUIT\r\n") //nolint:errcheck // best-effort SMTP close
 	elapsed := clk.Now().Sub(start)
@@ -377,6 +448,7 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	host := fs.String("H", "", "SSH hostname")
 	port := fs.Int("p", 22, "SSH port")
 	expect := fs.String("e", "SSH-2.0", "expected banner prefix")
+	remoteVer := fs.String("r", "", "expected remote SSH software/version substring (e.g. OpenSSH_9.6)")
 	warnRaw := fs.String("w", "2.0", "warning seconds (or Nagios range)")
 	critRaw := fs.String("c", "5.0", "critical seconds (or Nagios range)")
 	if err := fs.Parse(args); err != nil {
@@ -420,6 +492,16 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, perfdata.FormatRangePerf(warnRange, 1000), perfdata.FormatRangePerf(critRange, 1000))
 	if *expect != "" && !strings.HasPrefix(banner, *expect) {
 		return probeResultf(2, perf, "SSH CRITICAL - %s unexpected banner %q (expected prefix %q)", addr, banner, *expect)
+	}
+	if rv := strings.TrimSpace(*remoteVer); rv != "" {
+		parts := strings.SplitN(banner, "-", 3)
+		versionPart := banner
+		if len(parts) == 3 {
+			versionPart = parts[2]
+		}
+		if versionPart != rv && !strings.HasPrefix(versionPart, rv) {
+			return probeResultf(2, perf, "SSH CRITICAL - %s remote version %q (expected %q)", addr, versionPart, rv)
+		}
 	}
 	elapsedSec := elapsed.Seconds()
 	if critRange.AlertsScalarOrRange(elapsedSec, true) {

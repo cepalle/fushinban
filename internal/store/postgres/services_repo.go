@@ -746,6 +746,32 @@ func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 		needsMeta = true
 		conds = append(conds, "sm.service_groups @> "+arg(mustJSON([]string{pg(f.ServiceGroup)}, "[]"))+"::jsonb")
 	}
+	if f.AllowedHosts != nil || f.AllowedServices != nil {
+		var scope []string
+		if len(f.AllowedHosts) > 0 {
+			cleanHosts := make([]string, len(f.AllowedHosts))
+			for i, hn := range f.AllowedHosts {
+				cleanHosts[i] = pg(hn)
+			}
+			scope = append(scope, "ss.host_name = ANY("+arg(cleanHosts)+"::text[])")
+		}
+		if len(f.AllowedServices) > 0 {
+			hosts := make([]string, len(f.AllowedServices))
+			descs := make([]string, len(f.AllowedServices))
+			for i, sk := range f.AllowedServices {
+				hosts[i] = pg(sk.HostName)
+				descs[i] = pg(sk.Description)
+			}
+			hArg := arg(hosts)
+			dArg := arg(descs)
+			scope = append(scope, "(ss.host_name, ss.description) IN (SELECT * FROM unnest("+hArg+"::text[], "+dArg+"::text[]))")
+		}
+		if len(scope) == 0 {
+			conds = append(conds, "FALSE")
+		} else {
+			conds = append(conds, "("+strings.Join(scope, " OR ")+")")
+		}
+	}
 	if f.BPOnly {
 		conds = append(conds, "ss.has_bp_rule = TRUE")
 	}

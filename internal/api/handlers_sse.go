@@ -64,6 +64,7 @@ type sseClient struct {
 	includePerfdata bool
 	username        string
 	role            string
+	scope           *contactScope
 }
 
 func (c *sseClient) closeDone() {
@@ -347,6 +348,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	isAdmin := isAdminRole(role)
 	isOperator := isOperatorRole(role)
 
+	scope, sErr := s.resolveContactScope(r.Context(), claims)
+	if sErr != nil {
+		s.writeBadGatewayError(w, r, "failed to resolve contact visibility scope", sErr)
+		return
+	}
+
 	q := r.URL.Query()
 	incPerf := strings.ToLower(strings.TrimSpace(q.Get("include_perfdata")))
 	includePerfdata := incPerf == "true" || incPerf == "1"
@@ -357,6 +364,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusTooManyRequests, "sse_limit_exceeded", limitErr)
 		return
 	}
+	cli.scope = scope
 	defer unsubscribe()
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -419,6 +427,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			for _, rec := range replayed {
+				if cli.scope != nil && !cli.scope.allowsStreamEvent(rec.Type, rec.Raw) {
+					lastEmitted = rec.ID
+					continue
+				}
 				if !emitRecord(rec) {
 					return
 				}
@@ -510,13 +522,15 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			wrote := false
 			if rec.Perfdata || rec.ID > lastEmitted {
-				if !writeRecordNoFlush(rec) {
-					return
+				if cli.scope == nil || cli.scope.allowsStreamEvent(rec.Type, rec.Raw) {
+					if !writeRecordNoFlush(rec) {
+						return
+					}
+					wrote = true
 				}
 				if !rec.Perfdata {
 					lastEmitted = rec.ID
 				}
-				wrote = true
 			}
 			for range 31 {
 				select {
@@ -524,13 +538,15 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 					if !next.Perfdata && next.ID <= lastEmitted {
 						continue
 					}
-					if !writeRecordNoFlush(next) {
-						return
+					if cli.scope == nil || cli.scope.allowsStreamEvent(next.Type, next.Raw) {
+						if !writeRecordNoFlush(next) {
+							return
+						}
+						wrote = true
 					}
 					if !next.Perfdata {
 						lastEmitted = next.ID
 					}
-					wrote = true
 				default:
 					goto flushBatch
 				}

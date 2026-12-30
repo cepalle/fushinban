@@ -211,12 +211,12 @@ func TestH2_DeferredRootCauseNotificationOnParentRecovery(t *testing.T) {
 			ServiceNotificationCommands: []string{"notify"},
 		}},
 		Hosts: []domain.Host{
-			{Name: "gw-1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, NotificationOptions: []string{"d", "r"}, Contacts: []string{"oncall"}, Realm: "All"},
-			{Name: "app-1", Address: "10.0.0.2", Parents: []string{"gw-1"}, CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, NotificationOptions: []string{"d", "r"}, Contacts: []string{"oncall"}, Realm: "All"},
+			{Name: "gw-1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "r"}, Contacts: []string{"oncall"}, Realm: "All"},
+			{Name: "app-1", Address: "10.0.0.2", Parents: []string{"gw-1"}, CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"d", "r"}, Contacts: []string{"oncall"}, Realm: "All"},
 		},
 		Services: []domain.Service{
-			{HostName: "gw-1", Description: "NET", CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, NotificationOptions: []string{"c", "r"}, Contacts: []string{"oncall"}, Realm: "All"},
-			{HostName: "app-1", Description: "HTTP", CheckCommand: "chk", MaxCheckAttempts: 1, NotificationsEnabled: true, NotificationOptions: []string{"c", "r"}, Contacts: []string{"oncall"}, Realm: "All"},
+			{HostName: "gw-1", Description: "NET", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"c", "r"}, Contacts: []string{"oncall"}, Realm: "All"},
+			{HostName: "app-1", Description: "HTTP", CheckCommand: "chk", MaxCheckAttempts: 1, PassiveChecksEnabled: true, NotificationsEnabled: true, NotificationOptions: []string{"c", "r"}, Contacts: []string{"oncall"}, Realm: "All"},
 		},
 		ServiceDependencies: []domain.ServiceDependency{{
 			HostName:                    "gw-1",
@@ -429,7 +429,7 @@ func TestH7_DrainForShutdownStopsLeasesKeepsBroksAndActionResults(t *testing.T) 
 		Realm:    "All",
 		Commands: []domain.Command{{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"}, {Name: "notify", CommandLine: "builtin://notify_log"}},
 		Contacts: []domain.Contact{{Name: "c1", HostNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}}},
-		Hosts:    []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "All"}},
+		Hosts:    []domain.Host{{Name: "h1", Address: "10.0.0.1", CheckCommand: "chk", MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"c1"}, Realm: "All"}},
 	}
 	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "c1", Active: true, Slice: slice}); err != nil {
 		t.Fatal(err)
@@ -720,16 +720,17 @@ func TestM6_M8_IntervalLengthTriggerPerfdataRawAndBIModulationTick(t *testing.T)
 		}},
 		Commands: []domain.Command{{Name: "chk", CommandLine: "builtin://check_dummy 0 OK"}},
 		Hosts: []domain.Host{{
-			Name:                "h1",
-			Address:             "10.0.0.1",
-			CheckCommand:        "chk",
-			CheckInterval:       time.Minute,
-			MaxCheckAttempts:    1,
-			ActiveChecksEnabled: true,
-			BusinessImpact:      domain.ImpactMedium,
-			BIModulations:       []string{"peak_bi"},
-			Triggers:            []string{"add_extra"},
-			Realm:               "All",
+			Name:                 "h1",
+			Address:              "10.0.0.1",
+			CheckCommand:         "chk",
+			CheckInterval:        time.Minute,
+			MaxCheckAttempts:     1,
+			ActiveChecksEnabled:  true,
+			PassiveChecksEnabled: true,
+			BusinessImpact:       domain.ImpactMedium,
+			BIModulations:        []string{"peak_bi"},
+			Triggers:             []string{"add_extra"},
+			Realm:                "All",
 		}},
 	}
 	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "c1", Active: true, Slice: slice}); err != nil {
@@ -809,7 +810,7 @@ func TestH22_L15_HealthProbesPassiveLongOutputAndLongPoll(t *testing.T) {
 	// Activate and verify POST /rpc/passive preserves LongOutput.
 	if err := s.ApplyConfig(rpc.PushConfigRequest{
 		ConfigHash: "c1", Active: true,
-		Slice: &domain.RealmConfigSlice{Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", MaxCheckAttempts: 1}}},
+		Slice: &domain.RealmConfigSlice{Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", MaxCheckAttempts: 1, PassiveChecksEnabled: true}}},
 	}); err != nil {
 		t.Fatal(err)
 	}

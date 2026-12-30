@@ -45,6 +45,7 @@ type User struct {
 	PasswordHash string    `json:"-"`
 	Role         string    `json:"role"` // "admin" | "operator" | "viewer"
 	DisplayName  string    `json:"display_name"`
+	ContactName  string    `json:"contact_name,omitempty"`
 	AuthSource   string    `json:"auth_source,omitempty"` // "local" | "oidc"
 	OIDCIssuer   string    `json:"oidc_issuer,omitempty"`
 	OIDCSubject  string    `json:"oidc_subject,omitempty"`
@@ -58,6 +59,7 @@ type HostFilter struct {
 	State          string
 	Realm          string
 	HostGroup      string
+	AllowedHosts   []string // nil = no visibility restriction; non-nil = restrict to these hosts
 	Problem        bool
 	Unhandled      bool
 	OmitLongOutput bool
@@ -72,14 +74,16 @@ type HostFilter struct {
 
 // ServiceFilter filters service listings.
 type ServiceFilter struct {
-	State          string
-	HostName       string
-	Realm          string
-	ServiceGroup   string
-	BPOnly         bool
-	Problem        bool
-	Unhandled      bool
-	OmitLongOutput bool
+	State           string
+	HostName        string
+	Realm           string
+	ServiceGroup    string
+	AllowedHosts    []string            // nil = no restriction (unless AllowedServices non-nil)
+	AllowedServices []domain.ServiceKey // nil = no restriction (unless AllowedHosts non-nil)
+	BPOnly          bool
+	Problem         bool
+	Unhandled       bool
+	OmitLongOutput  bool
 	// SkipCount skips the exact total COUNT(*) query in keyset pagination, returning total = -1.
 	SkipCount bool
 	Query     string
@@ -211,6 +215,12 @@ type AuthStore interface {
 	UpdateUser(ctx context.Context, id int64, role, displayName, passwordHash string) (*User, error)
 	DeleteUser(ctx context.Context, id int64) error
 	ListUsers(ctx context.Context) ([]User, error)
+}
+
+// UserContactScopeStore optionally updates a user's bound Nagios/Shinken contact_name
+// for multi-tenant RBAC visibility filtering.
+type UserContactScopeStore interface {
+	SetUserContactName(ctx context.Context, id int64, contactName string) (*User, error)
 }
 
 // DiscoveryStore persists network discovery scan runs.

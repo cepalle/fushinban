@@ -21,6 +21,7 @@ type CompiledConfig struct {
 	Hash                   string
 	DefaultRealm           string
 	IntervalLength         int
+	GlobalSettings         domain.GlobalSettings
 	UserMacros             map[string]string
 	Hosts                  map[string]domain.Host
 	Services               map[domain.ServiceKey]domain.Service
@@ -333,6 +334,14 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			return "", err
 		}
 		if err := encodeVal(c.IntervalLength); err != nil {
+			return "", err
+		}
+	}
+	if c.GlobalSettings != (domain.GlobalSettings{}) {
+		if err := writeTag("GS\n"); err != nil {
+			return "", err
+		}
+		if err := encodeVal(c.GlobalSettings); err != nil {
 			return "", err
 		}
 	}

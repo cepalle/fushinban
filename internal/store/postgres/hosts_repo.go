@@ -429,6 +429,17 @@ func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
 		needsMeta = true
 		conds = append(conds, "hm.host_groups @> "+arg(mustJSON([]string{pg(f.HostGroup)}, "[]"))+"::jsonb")
 	}
+	if f.AllowedHosts != nil {
+		if len(f.AllowedHosts) == 0 {
+			conds = append(conds, "FALSE")
+		} else {
+			clean := make([]string, len(f.AllowedHosts))
+			for i, hn := range f.AllowedHosts {
+				clean[i] = pg(hn)
+			}
+			conds = append(conds, "hs.name = ANY("+arg(clean)+"::text[])")
+		}
+	}
 	if f.Problem {
 		conds = append(conds, "hs.state IN (1, 2)")
 	}

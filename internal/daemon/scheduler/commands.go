@@ -64,9 +64,15 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	execErr := d.dispatchCommandLocked(cmd, pre, now, &pending, &raised, &outcomes)
 	shedLogs := d.collectShedAlertLogsLocked(raised)
 	d.syncQueueStatsLocked()
+	var restartHook, shutdownHook func()
 	if execErr == nil {
 		d.recordRaisedLocked(raised)
 		commit = d.beginBrokCommitLocked(pending)
+		if cmd.Kind == domain.CmdRestartProgram {
+			restartHook = d.opts.OnRestart
+		} else if cmd.Kind == domain.CmdShutdownProgram {
+			shutdownHook = d.opts.OnShutdown
+		}
 	}
 	d.mu.Unlock()
 
@@ -76,6 +82,12 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	}
 	d.finishBrokCommit(commit)
 	d.writeRegister()
+	if restartHook != nil {
+		restartHook()
+	}
+	if shutdownHook != nil {
+		shutdownHook()
+	}
 	return nil
 }
 
@@ -92,13 +104,13 @@ func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, pre *precompu
 	case domain.CmdRemoveAck:
 		return d.cmdRemoveAckLocked(cmd, now, pending)
 	case domain.CmdScheduleDowntime:
-		return d.cmdScheduleDowntimeLocked(cmd, now, pending)
+		return d.cmdScheduleDowntimeWithAlertsLocked(cmd, now, pending, raised)
 	case domain.CmdScheduleHostSvcDowntime:
-		return d.cmdScheduleHostSvcDowntimeLocked(cmd, now, pending)
+		return d.cmdScheduleHostSvcDowntimeWithAlertsLocked(cmd, now, pending, raised)
 	case domain.CmdScheduleHostgroupDowntime:
-		return d.cmdScheduleHostgroupDowntimeLocked(cmd, now, pending)
+		return d.cmdScheduleHostgroupDowntimeWithAlertsLocked(cmd, now, pending, raised)
 	case domain.CmdCancelDowntime:
-		return d.cmdCancelDowntimeLocked(cmd, now, pending)
+		return d.cmdCancelDowntimeWithAlertsLocked(cmd, now, pending, raised)
 	case domain.CmdScheduleContactDowntime:
 		return d.cmdScheduleContactDowntimeLocked(cmd, now, pending)
 	case domain.CmdCancelContactDowntime:
@@ -113,6 +125,16 @@ func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, pre *precompu
 			if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
 				return err
 			}
+		}
+		c, exists := d.comments[cmd.TargetID]
+		if !exists {
+			return fmt.Errorf("%w: unknown comment %q", ErrNotFound, cmd.TargetID)
+		}
+		if cmd.ObjectType != "" && c.ObjectType != cmd.ObjectType {
+			return fmt.Errorf("%w: comment %q does not match object type %q", ErrNotFound, cmd.TargetID, cmd.ObjectType)
+		}
+		if cmd.HostName != "" && c.HostName != cmd.HostName {
+			return fmt.Errorf("%w: comment %q does not belong to host %q", ErrNotFound, cmd.TargetID, cmd.HostName)
 		}
 		delete(d.comments, cmd.TargetID)
 		*pending = append(*pending, pendingBrok{typ: domain.BrokCommentDelete, ts: now, payload: map[string]string{"id": cmd.TargetID}})
@@ -136,6 +158,9 @@ func (d *Daemon) dispatchCommandLocked(cmd domain.ExternalCommand, pre *precompu
 	case domain.CmdPassiveCheckResult:
 		return d.cmdPassiveCheckResultLocked(cmd, pre, now, pending, raised, outcomes)
 	default:
+		if handled, err := d.dispatchExtendedCommandLocked(cmd, now, pending, raised, outcomes); handled {
+			return err
+		}
 		return fmt.Errorf("unsupported command %q", cmd.Kind)
 	}
 }
@@ -292,6 +317,8 @@ func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time,
 	if cmd.ObjectType == domain.ObjectHost {
 		st := d.hosts[cmd.HostName]
 		st.Acknowledged = true
+		st.AckAuthor = cmd.Author
+		st.AckComment = cmd.Comment
 		st.UpdatedAt = now
 		d.putAckLocked(ack)
 		*pending = append(*pending, pendingBrok{typ: domain.BrokAcknowledgement, ts: now, payload: ack})
@@ -309,6 +336,8 @@ func (d *Daemon) cmdAcknowledgeLocked(cmd domain.ExternalCommand, now time.Time,
 		return fmt.Errorf("%w: unknown service %s", ErrNotFound, key.String())
 	}
 	st.Acknowledged = true
+	st.AckAuthor = cmd.Author
+	st.AckComment = cmd.Comment
 	st.UpdatedAt = now
 	d.putAckLocked(ack)
 	*pending = append(*pending, pendingBrok{typ: domain.BrokAcknowledgement, ts: now, payload: ack})
@@ -377,6 +406,8 @@ func (d *Daemon) cmdRemoveAckLocked(cmd domain.ExternalCommand, now time.Time, p
 	if cmd.ObjectType == domain.ObjectHost {
 		if st, ok := d.hosts[cmd.HostName]; ok {
 			st.Acknowledged = false
+			st.AckAuthor = ""
+			st.AckComment = ""
 			st.UpdatedAt = now
 			*pending = append(*pending, d.prepareHostBrokLocked(st, now))
 		}
@@ -387,13 +418,15 @@ func (d *Daemon) cmdRemoveAckLocked(cmd domain.ExternalCommand, now time.Time, p
 			return fmt.Errorf("%w: unknown service %s", ErrNotFound, key.String())
 		}
 		st.Acknowledged = false
+		st.AckAuthor = ""
+		st.AckComment = ""
 		st.UpdatedAt = now
 		*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
 	}
 	return nil
 }
 
-func (d *Daemon) cmdScheduleDowntimeLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok) error {
+func (d *Daemon) cmdScheduleDowntimeWithAlertsLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert) error {
 	if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
 		return err
 	}
@@ -407,8 +440,32 @@ func (d *Daemon) cmdScheduleDowntimeLocked(cmd domain.ExternalCommand, now time.
 	if winErr != nil {
 		return winErr
 	}
+	fixed := true
+	if cmd.Fixed != nil {
+		fixed = *cmd.Fixed
+	}
+	dur := cmd.Duration
+	if !fixed && dur <= 0 {
+		dur = end.Sub(start)
+	}
+	triggeredBy := strings.TrimSpace(cmd.TriggerID)
+	active := fixed && triggeredBy == "" && !now.Before(start) && now.Before(end)
+	if !fixed && triggeredBy == "" && !now.Before(start) && now.Before(end) {
+		// Flexible downtime activates immediately if the object is already in a problem state.
+		if cmd.ObjectType == domain.ObjectHost {
+			if st := d.hosts[cmd.HostName]; st != nil && st.State.IsProblem() {
+				active = true
+			}
+		} else if st := d.svcs[domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}]; st != nil && st.State.IsProblem() {
+			active = true
+		}
+	}
+	id := strings.TrimSpace(cmd.TargetID)
+	if id == "" {
+		id = uuid.NewString()
+	}
 	dt := domain.Downtime{
-		ID:          uuid.NewString(),
+		ID:          id,
 		ObjectType:  cmd.ObjectType,
 		HostName:    cmd.HostName,
 		ServiceDesc: cmd.ServiceDesc,
@@ -416,18 +473,28 @@ func (d *Daemon) cmdScheduleDowntimeLocked(cmd domain.ExternalCommand, now time.
 		Comment:     cmd.Comment,
 		StartTime:   start,
 		EndTime:     end,
-		Active:      !now.Before(start) && now.Before(end),
+		Fixed:       fixed,
+		Duration:    dur,
+		TriggerID:   d.downtimeTriggerSeq.Add(1),
+		TriggeredBy: triggeredBy,
+		Active:      active,
 		CreatedAt:   now,
 	}
-	d.downtimes[dt.ID] = dt
-	d.noteDowntimesPeakLocked()
+	if active {
+		ts := now
+		dt.StartedAt = &ts
+	}
+	d.putDowntimeLocked(dt)
 	d.hasActiveDowntime = true
 	*pending = append(*pending, pendingBrok{typ: domain.BrokDowntime, ts: now, payload: dt})
-	d.refreshDowntimesLocked(now, pending)
+	if active {
+		d.emitDowntimeNotificationLocked(dt, domain.NotificationDowntimeStart, now, raised)
+	}
+	d.refreshDowntimesWithAlertsLocked(now, pending, raised)
 	return nil
 }
 
-func (d *Daemon) cmdScheduleHostSvcDowntimeLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok) error {
+func (d *Daemon) cmdScheduleHostSvcDowntimeWithAlertsLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert) error {
 	if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
 		return err
 	}
@@ -442,11 +509,11 @@ func (d *Daemon) cmdScheduleHostSvcDowntimeLocked(cmd domain.ExternalCommand, no
 	}
 	d.addHostAndSvcDowntimesLocked(baseID, cmd.HostName, cmd.Author, cmd.Comment, start, end, active, true, true, now, pending)
 	d.hasActiveDowntime = true
-	d.refreshDowntimesLocked(now, pending)
+	d.refreshDowntimesWithAlertsLocked(now, pending, raised)
 	return nil
 }
 
-func (d *Daemon) cmdScheduleHostgroupDowntimeLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok) error {
+func (d *Daemon) cmdScheduleHostgroupDowntimeWithAlertsLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert) error {
 	hg := strings.TrimSpace(cmd.HostGroup)
 	if hg == "" {
 		return fmt.Errorf("host_group is required")
@@ -474,7 +541,7 @@ func (d *Daemon) cmdScheduleHostgroupDowntimeLocked(cmd domain.ExternalCommand, 
 	}
 	if created {
 		d.hasActiveDowntime = true
-		d.refreshDowntimesLocked(now, pending)
+		d.refreshDowntimesWithAlertsLocked(now, pending, raised)
 	}
 	return nil
 }
@@ -521,16 +588,23 @@ func (d *Daemon) addHostAndSvcDowntimesLocked(baseID, hostName, author, comment 
 	return created
 }
 
-func (d *Daemon) cmdCancelDowntimeLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok) error {
+func (d *Daemon) cmdCancelDowntimeWithAlertsLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert) error {
 	dt, ok := d.downtimes[cmd.TargetID]
 	if !ok {
 		return fmt.Errorf("%w: unknown downtime %q", ErrNotFound, cmd.TargetID)
 	}
+	if cmd.ObjectType != "" && dt.ObjectType != cmd.ObjectType {
+		return fmt.Errorf("%w: downtime %q does not match object type %q", ErrNotFound, cmd.TargetID, cmd.ObjectType)
+	}
+	wasActive := dt.Active
 	dt.Cancelled = true
 	dt.Active = false
 	d.downtimes[dt.ID] = dt
 	*pending = append(*pending, pendingBrok{typ: domain.BrokDowntime, ts: now, payload: dt})
-	d.refreshDowntimesLocked(now, pending)
+	if wasActive {
+		d.emitDowntimeNotificationLocked(dt, domain.NotificationDowntimeCancelled, now, raised)
+	}
+	d.refreshDowntimesWithAlertsLocked(now, pending, raised)
 	return nil
 }
 
@@ -677,6 +751,25 @@ func (d *Daemon) cmdSetChecksEnabledLocked(cmd domain.ExternalCommand, enabled b
 	if err != nil {
 		return err
 	}
+	if cmd.IncludeServices && cmd.ServiceDesc == "" {
+		for _, svcDesc := range d.hostServices[cmd.HostName] {
+			key := domain.ServiceKey{HostName: cmd.HostName, Description: svcDesc}
+			st, ok := d.svcs[key]
+			if !ok {
+				continue
+			}
+			st.ActiveChecksEnabled = enabled
+			st.UpdatedAt = now
+			if enabled && d.svcCfg[key].CheckCommand != "" && d.svcCfg[key].BPRule == "" {
+				d.scheduleItemLocked(domain.ObjectService, cmd.HostName, svcDesc, d.svcCfg[key].Realm, now, false)
+			}
+			*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
+		}
+		if enabled {
+			d.notifyCheckWaitersLocked()
+		}
+		return nil
+	}
 	if cmd.ObjectType == domain.ObjectHost {
 		st := d.hosts[cmd.HostName]
 		st.ActiveChecksEnabled = enabled
@@ -706,6 +799,19 @@ func (d *Daemon) cmdSetChecksEnabledLocked(cmd domain.ExternalCommand, enabled b
 func (d *Daemon) cmdSetBoolFlagLocked(cmd domain.ExternalCommand, now time.Time, pending *[]pendingBrok, setHost func(*domain.HostStatus), setSvc func(*domain.ServiceStatus)) error {
 	if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
 		return err
+	}
+	if cmd.IncludeServices && cmd.ServiceDesc == "" {
+		for _, svcDesc := range d.hostServices[cmd.HostName] {
+			key := domain.ServiceKey{HostName: cmd.HostName, Description: svcDesc}
+			st, ok := d.svcs[key]
+			if !ok {
+				continue
+			}
+			setSvc(st)
+			st.UpdatedAt = now
+			*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
+		}
+		return nil
 	}
 	if cmd.ObjectType == domain.ObjectHost {
 		st := d.hosts[cmd.HostName]
@@ -835,12 +941,22 @@ func (d *Daemon) cmdPassiveCheckResultLocked(cmd domain.ExternalCommand, pre *pr
 	if _, err := d.requireOwnedHostLocked(cmd.HostName); err != nil {
 		return err
 	}
+	ps := d.programStatusLocked()
 	objType := domain.ObjectHost
 	if cmd.ServiceDesc != "" {
 		objType = domain.ObjectService
 		key := domain.ServiceKey{HostName: cmd.HostName, Description: cmd.ServiceDesc}
-		if _, ok := d.svcCfg[key]; !ok {
+		st, ok := d.svcs[key]
+		if !ok {
 			return fmt.Errorf("%w: unknown service %s", ErrNotFound, key.String())
+		}
+		if !ps.AcceptPassiveServiceChecks || !st.PassiveChecksEnabled {
+			return fmt.Errorf("passive checks are disabled for service %s", key.String())
+		}
+	} else {
+		st := d.hosts[cmd.HostName]
+		if !ps.AcceptPassiveHostChecks || (st != nil && !st.PassiveChecksEnabled) {
+			return fmt.Errorf("passive checks are disabled for host %q", cmd.HostName)
 		}
 	}
 	res := domain.CheckResult{
@@ -964,9 +1080,13 @@ func (d *Daemon) clearNonPersistentAcksLocked(obj domain.ObjectType, hostName, s
 	}
 }
 
-// refreshDowntimesLocked reconciles downtime windows in O(active_downtimes) using indexed maps
-// instead of scanning all hosts and services every second.
 func (d *Daemon) refreshDowntimesLocked(now time.Time, pending *[]pendingBrok) {
+	d.refreshDowntimesWithAlertsLocked(now, pending, nil)
+}
+
+// refreshDowntimesWithAlertsLocked reconciles fixed, flexible, and triggered downtime windows
+// in O(active_downtimes) and emits DOWNTIME_START / DOWNTIME_END notifications.
+func (d *Daemon) refreshDowntimesWithAlertsLocked(now time.Time, pending *[]pendingBrok, raised *[]*queuedAlert) {
 	if len(d.downtimes) == 0 && len(d.contactDowntimes) == 0 && !d.hasActiveDowntime &&
 		len(d.activeHostDowntimes) == 0 && len(d.activeSvcDowntimes) == 0 {
 		return
@@ -976,20 +1096,100 @@ func (d *Daemon) refreshDowntimesLocked(now time.Time, pending *[]pendingBrok) {
 	nextSvcDepth := make(map[domain.ServiceKey]int)
 	pruneCutoff := now.Add(-1 * time.Hour)
 
+	// Pass 1: evaluate fixed and flexible downtimes directly from window/state.
 	for id, dt := range d.downtimes {
-		active := !dt.Cancelled && !now.Before(dt.StartTime) && now.Before(dt.EndTime)
-		if active != dt.Active {
+		prevActive := dt.Active
+		var active bool
+		if dt.Cancelled {
+			active = false
+		} else if dt.Fixed || dt.Duration <= 0 {
+			if dt.TriggeredBy == "" {
+				active = !now.Before(dt.StartTime) && now.Before(dt.EndTime)
+			} else {
+				active = prevActive && now.Before(dt.EndTime)
+			}
+		} else {
+			// Flexible downtime: starts when object is in problem state within [StartTime, EndTime]
+			// (or triggered by parent downtime in Pass 2) and lasts for dt.Duration.
+			if dt.StartedAt != nil && !dt.StartedAt.IsZero() {
+				active = now.Before(dt.StartedAt.Add(dt.Duration))
+			} else if dt.TriggeredBy == "" && !now.Before(dt.StartTime) && now.Before(dt.EndTime) {
+				isProb := false
+				if dt.ObjectType == domain.ObjectHost {
+					if st := d.hosts[dt.HostName]; st != nil && st.State.IsProblem() {
+						isProb = true
+					}
+				} else if st := d.svcs[domain.ServiceKey{HostName: dt.HostName, Description: dt.ServiceDesc}]; st != nil && st.State.IsProblem() {
+					isProb = true
+				}
+				if isProb {
+					ts := now
+					dt.StartedAt = &ts
+					active = true
+				}
+			}
+		}
+		if active != prevActive || (active && dt.StartedAt == nil) {
+			if active && dt.StartedAt == nil {
+				ts := now
+				dt.StartedAt = &ts
+			}
 			dt.Active = active
 			d.downtimes[id] = dt
 			*pending = append(*pending, pendingBrok{typ: domain.BrokDowntime, ts: now, payload: dt})
+			if raised != nil {
+				if active && !prevActive {
+					d.emitDowntimeNotificationLocked(dt, domain.NotificationDowntimeStart, now, raised)
+				} else if !active && prevActive && !dt.Cancelled {
+					d.emitDowntimeNotificationLocked(dt, domain.NotificationDowntimeEnd, now, raised)
+				}
+			}
 		}
-		if active {
+	}
+
+	// Pass 2: activate triggered downtimes whose parent downtime is active.
+	for id, dt := range d.downtimes {
+		if dt.Cancelled || dt.Active || dt.TriggeredBy == "" {
+			continue
+		}
+		parentID := dt.TriggeredBy
+		if _, ok := d.downtimes[parentID]; !ok {
+			// Also allow referencing parent by numeric trigger_id string.
+			var numID int64
+			if _, err := fmt.Sscanf(parentID, "%d", &numID); err == nil {
+				if mapped, okM := d.downtimeByTriggerID[numID]; okM {
+					parentID = mapped
+				}
+			}
+		}
+		parent, ok := d.downtimes[parentID]
+		if !ok || !parent.Active {
+			continue
+		}
+		if now.Before(dt.StartTime) || !now.Before(dt.EndTime) {
+			continue
+		}
+		ts := now
+		dt.StartedAt = &ts
+		dt.Active = true
+		d.downtimes[id] = dt
+		*pending = append(*pending, pendingBrok{typ: domain.BrokDowntime, ts: now, payload: dt})
+		if raised != nil {
+			d.emitDowntimeNotificationLocked(dt, domain.NotificationDowntimeStart, now, raised)
+		}
+	}
+
+	for id, dt := range d.downtimes {
+		if dt.Active {
 			if dt.ObjectType == domain.ObjectHost {
 				nextHostDepth[dt.HostName]++
 			} else {
 				nextSvcDepth[domain.ServiceKey{HostName: dt.HostName, Description: dt.ServiceDesc}]++
 			}
 		} else if dt.Cancelled || dt.EndTime.Before(pruneCutoff) {
+			if dt.TriggerID > 0 {
+				delete(d.downtimeByTriggerID, dt.TriggerID)
+			}
 			delete(d.downtimes, id)
 		}
 	}

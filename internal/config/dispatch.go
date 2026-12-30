@@ -466,6 +466,7 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	baseMeta := domain.RealmConfigSlice{
 		ConfigHash:        c.Hash,
 		IntervalLength:    c.IntervalLength,
+		GlobalSettings:    c.GlobalSettings,
 		Commands:          sortedMapValues(c.Commands),
 		Contacts:          sortedMapValues(c.Contacts),
 		ContactGroups:     sortedMapValues(c.ContactGrp),

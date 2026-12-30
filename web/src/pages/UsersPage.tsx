@@ -54,11 +54,13 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [newUsername, setNewUsername] = useState('');
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('viewer');
+  const [newContactName, setNewContactName] = useState('');
   const [newPassword, setNewPassword] = useState('');
 
   const [editing, setEditing] = useState<AuthUser | null>(null);
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editRole, setEditRole] = useState<UserRole>('viewer');
+  const [editContactName, setEditContactName] = useState('');
   const [editPassword, setEditPassword] = useState('');
 
   const [deleting, setDeleting] = useState<AuthUser | null>(null);
@@ -88,6 +90,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     setNewUsername('');
     setNewDisplayName('');
     setNewRole('viewer');
+    setNewContactName('');
     setNewPassword('');
     setModalError('');
     setCreateOpen(true);
@@ -97,6 +100,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     setEditing(target);
     setEditDisplayName(target.display_name);
     setEditRole(target.role);
+    setEditContactName(target.contact_name ?? '');
     setEditPassword('');
     setModalError('');
   };
@@ -115,6 +119,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         username: newUsername.trim(),
         display_name: newDisplayName.trim() || newUsername.trim(),
         role: newRole,
+        ...(newContactName.trim() ? { contact_name: newContactName.trim() } : {}),
         password: newPassword,
       });
       await qc.invalidateQueries({ queryKey: ['users'] });
@@ -132,9 +137,12 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     setBusy(true);
     setModalError('');
     try {
+      const nextContact = editContactName.trim();
+      const prevContact = editing.contact_name ?? '';
       await api.updateUser(editing.id, {
         role: editRole,
         display_name: editDisplayName.trim(),
+        ...(nextContact !== prevContact ? { contact_name: nextContact } : {}),
         ...(editPassword.trim() ? { password: editPassword } : {}),
       });
       await qc.invalidateQueries({ queryKey: ['users'] });
@@ -243,6 +251,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
               <th className="px-4 py-3">Username</th>
               <th className="px-4 py-3">Display Name</th>
               <th className="px-4 py-3">Role</th>
+              <th className="px-4 py-3">Contact Scope</th>
               <th className="px-4 py-3">Created</th>
               <th className="px-4 py-3 text-right">Actions</th>
             </tr>
@@ -250,7 +259,7 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
             {users.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-8 text-center text-slate-400">
+                <td colSpan={6} className="px-4 py-8 text-center text-slate-400">
                   No users configured.
                 </td>
               </tr>
@@ -274,6 +283,15 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     <td className="px-4 py-3 text-xs text-slate-700 dark:text-slate-300">{u.display_name || '—'}</td>
                     <td className="px-4 py-3">
                       <RoleBadge role={u.role} />
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-slate-600 dark:text-slate-300">
+                      {u.contact_name ? (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                          {u.contact_name}
+                        </span>
+                      ) : (
+                        <span className="text-slate-400">unrestricted</span>
+                      )}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs tabular-nums text-slate-500">
                       {u.created_at ? new Date(u.created_at).toLocaleString() : '—'}
@@ -392,6 +410,23 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <option value="operator">operator</option>
                   <option value="admin">admin</option>
                 </select>
+              </div>
+
+              <div>
+                <label htmlFor="new-contact-name" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Contact scope (optional)
+                </label>
+                <input
+                  id="new-contact-name"
+                  value={newContactName}
+                  onChange={(e) => setNewContactName(e.target.value)}
+                  maxLength={128}
+                  placeholder="oncall-sre"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Restrict visibility to hosts/services assigned to this Shinken contact.
+                </p>
               </div>
 
               <div>
@@ -515,6 +550,23 @@ export const UsersPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   <option value="operator">operator</option>
                   <option value="admin">admin</option>
                 </select>
+              </div>
+
+              <div>
+                <label htmlFor="edit-contact-name" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
+                  Contact scope (optional)
+                </label>
+                <input
+                  id="edit-contact-name"
+                  value={editContactName}
+                  onChange={(e) => setEditContactName(e.target.value)}
+                  maxLength={128}
+                  placeholder="oncall-sre (leave blank for unrestricted)"
+                  className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 font-mono text-sm focus:border-sky-500 focus:outline-none"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Restrict visibility to hosts/services assigned to this Shinken contact.
+                </p>
               </div>
 
               <div>

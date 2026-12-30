@@ -4,7 +4,7 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useInfiniteQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { Check, ChevronDown, ChevronRight, Clock, RefreshCw } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Clock, Maximize2, Minimize2, RefreshCw } from 'lucide-react';
 import { api } from '../api/client';
 import { useFallbackRefetchInterval } from '../api/sse';
 import type { AuthUser, ProblemSummary } from '../api/types';
@@ -15,12 +15,14 @@ import { PaginationBar } from '../components/PaginationBar';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { useCursorPaginatedList } from '../hooks/useCursorPaginatedList';
 import { useVirtualList } from '../hooks/useVirtualList';
+import { useWallMode } from '../hooks/useWallMode';
 
 const DEFAULT_PAGE_SIZE = 100;
 const getProblemKey = (p: ProblemSummary) => `${p.object_type}:${p.host_name}/${p.service_desc || ''}`;
 
 export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
+  const { wallMode, toggleWallMode } = useWallMode();
   const refetchInterval = useFallbackRefetchInterval(15_000);
 
   const {
@@ -116,13 +118,32 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
             problem and ranked by effective business impact.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={refresh}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
-        >
-          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            aria-pressed={wallMode}
+            onClick={toggleWallMode}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+              wallMode
+                ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            {wallMode ? (
+              <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            {wallMode ? 'Exit Wall Mode' : 'Wall Mode'}
+          </button>
+          <button
+            type="button"
+            onClick={refresh}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh
+          </button>
+        </div>
       </div>
 
       <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
@@ -312,6 +333,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
           objectType={modal.target.object_type}
           hostName={modal.target.host_name}
           serviceDesc={modal.target.service_desc}
+          author={user.username}
           onClose={() => setModal(null)}
           onSuccess={() => {
             setNotice({ kind: 'success', message: 'Command dispatched successfully.' });

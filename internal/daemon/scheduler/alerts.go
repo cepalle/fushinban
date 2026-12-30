@@ -57,18 +57,29 @@ func alertKey(req *domain.NotificationRequest, number int, incident *time.Time) 
 // raiseAlertLocked queues an alert. The caller passes raised to recordRaisedLocked before it
 // releases d.mu.
 func (d *Daemon) raiseAlertLocked(req domain.NotificationRequest, number int, incident *time.Time, now time.Time, raised *[]*queuedAlert) {
-	a := &queuedAlert{entry: domain.OutboxEntry{
-		ID:             req.ID,
-		IdempotencyKey: alertKey(&req, number, incident),
-		SchedulerName:  d.opts.Name,
-		Request:        req,
-		MaxAttempts:    d.opts.MaxNotificationAttempts,
-		NextAttemptAt:  now,
-		Status:         domain.OutboxPending,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		HostTerm:       d.hostTermLocked(req.HostName),
-	}}
+	var tag string
+	if req.ServiceDesc != "" {
+		if cfg, ok := d.svcCfg[domain.ServiceKey{HostName: req.HostName, Description: req.ServiceDesc}]; ok {
+			tag = cfg.ReactionnerTag
+		}
+	} else if cfg, ok := d.hostCfg[req.HostName]; ok {
+		tag = cfg.ReactionnerTag
+	}
+	a := &queuedAlert{
+		tag: tag,
+		entry: domain.OutboxEntry{
+			ID:             req.ID,
+			IdempotencyKey: alertKey(&req, number, incident),
+			SchedulerName:  d.opts.Name,
+			Request:        req,
+			MaxAttempts:    d.opts.MaxNotificationAttempts,
+			NextAttemptAt:  now,
+			Status:         domain.OutboxPending,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			HostTerm:       d.hostTermLocked(req.HostName),
+		},
+	}
 	if !d.pushAlertLocked(a) {
 		a.shed = true
 	}
@@ -243,10 +254,19 @@ func (d *Daemon) LeaseActions(reactionnerName string, max int) []domain.Notifica
 
 // LeaseActionsForRealm hands up to max alerts matching realm to a Reactionner.
 func (d *Daemon) LeaseActionsForRealm(reactionnerName, realm string, max int) []domain.NotificationRequest {
-	return d.leaseActions(context.Background(), rpc.LeaseActionsRequest{ReactionnerName: reactionnerName, Realm: realm, Max: max})
+	return d.leaseActionsWithTags(context.Background(), rpc.LeaseActionsRequest{ReactionnerName: reactionnerName, Realm: realm, Max: max}, nil)
+}
+
+// LeaseActionsForRealmAndTags hands up to max alerts matching realm and worker tags to a Reactionner.
+func (d *Daemon) LeaseActionsForRealmAndTags(reactionnerName, realm string, tags []string, max int) []domain.NotificationRequest {
+	return d.leaseActionsWithTags(context.Background(), rpc.LeaseActionsRequest{ReactionnerName: reactionnerName, Realm: realm, Max: max}, tags)
 }
 
 func (d *Daemon) leaseActions(ctx context.Context, req rpc.LeaseActionsRequest) []domain.NotificationRequest {
+	return d.leaseActionsWithTags(ctx, req, req.Tags)
+}
+
+func (d *Daemon) leaseActionsWithTags(ctx context.Context, req rpc.LeaseActionsRequest, tags []string) []domain.NotificationRequest {
 	limit := req.Max
 	if limit <= 0 {
 		limit = 16
@@ -266,7 +286,7 @@ func (d *Daemon) leaseActions(ctx context.Context, req rpc.LeaseActionsRequest) 
 		d.mu.Unlock()
 		return out
 	}
-	batch := d.alerts.pop(req.Realm, limit-len(out), now)
+	batch := d.alerts.popWithTags(req.Realm, tags, limit-len(out), now)
 	for _, a := range batch {
 		a.entry.Attempts++
 	}

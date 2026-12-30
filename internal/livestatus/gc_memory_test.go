@@ -27,10 +27,9 @@ func TestExecute_OnlineStatsNoRowBuffering(t *testing.T) {
 		t.Fatal(err)
 	}
 	col := &recordCollector{
-		ctx:         ctx,
-		rootFilter:  compoundFilter{op: "and", nodes: q.filters},
-		stats:       q.stats,
-		statsCounts: make([]int, len(q.stats)),
+		ctx:        ctx,
+		rootFilter: compoundFilter{op: "and", nodes: q.filters},
+		statsSpecs: q.statsSpecs,
 	}
 	if _, err := queryServicesTable(ctx, st, q, false, col); err != nil {
 		t.Fatalf("queryServicesTable: %v", err)
@@ -38,8 +37,8 @@ func TestExecute_OnlineStatsNoRowBuffering(t *testing.T) {
 	if len(col.filtered) != 0 || cap(col.filtered) != 0 {
 		t.Fatalf("expected online Stats accumulation to buffer 0 rows in col.filtered, got len=%d cap=%d", len(col.filtered), cap(col.filtered))
 	}
-	if col.statsCounts[0] != 1 || col.statsCounts[1] != 1 || col.statsCounts[2] != 0 {
-		t.Fatalf("unexpected online stats counts: %v", col.statsCounts)
+	if col.statsDefault == nil || col.statsDefault.counts[0] != 1 || col.statsDefault.counts[1] != 1 || col.statsDefault.counts[2] != 0 {
+		t.Fatalf("unexpected online stats counts: %+v", col.statsDefault)
 	}
 
 	// Verify Execute produces matching Stats results across hosts, services, and hostgroups.

@@ -17,19 +17,24 @@ const maxFlapSamples = 21
 // When HostDepsByDependent / SvcDepsByDependent are non-nil, dependency
 // suppression uses O(deg) indexed lookups instead of scanning the flat slices.
 type EvalContext struct {
-	Now                  time.Time
-	Periods              *timeperiod.Evaluator
-	SuppressImpactAlerts bool
-	ResultModulations    []domain.ResultModulation
-	BIModulations        []domain.BusinessImpactModulation
-	ContactGroups        map[string]*domain.ContactGroup
-	HostDependencies     []domain.HostDependency
-	ServiceDependencies  []domain.ServiceDependency
-	HostDepsByDependent  map[string][]domain.HostDependency
-	SvcDepsByDependent   map[domain.ServiceKey][]domain.ServiceDependency
-	HostStates           map[string]*domain.HostStatus
-	ServiceStates        map[domain.ServiceKey]*domain.ServiceStatus
-	AckSticky            bool // true when the target's active acknowledgement is sticky
+	Now                        time.Time
+	Periods                    *timeperiod.Evaluator
+	SuppressImpactAlerts       bool
+	ResultModulations          []domain.ResultModulation
+	BIModulations              []domain.BusinessImpactModulation
+	ContactGroups              map[string]*domain.ContactGroup
+	HostDependencies           []domain.HostDependency
+	ServiceDependencies        []domain.ServiceDependency
+	HostDepsByDependent        map[string][]domain.HostDependency
+	SvcDepsByDependent         map[domain.ServiceKey][]domain.ServiceDependency
+	HostStates                 map[string]*domain.HostStatus
+	ServiceStates              map[domain.ServiceKey]*domain.ServiceStatus
+	AckSticky                  bool  // true when the target's active acknowledgement is sticky
+	EnableFlapDetection        *bool // optional global override
+	EnableEventHandlers        *bool // optional global override
+	EnableNotifications        *bool // optional global override
+	PassiveHostChecksAreSoft   bool  // when true, passive host checks follow SOFT/HARD retry transitions
+	TranslatePassiveHostChecks bool  // when true, passive host DOWN translates to UNREACHABLE if all parents are down
 }
 
 // NotificationEvent describes a notification emitted by a state evaluation.
@@ -354,6 +359,19 @@ func ApplyHostCheck(
 	status.ActiveModulations = activeMods
 
 	newState := domain.HostStateFromExitCode(res.ExitCode)
+	if res.Passive && ctx.TranslatePassiveHostChecks && newState == domain.HostDown && len(cfg.Parents) > 0 && ctx.HostStates != nil {
+		allDown := true
+		for _, p := range cfg.Parents {
+			ps := ctx.HostStates[p]
+			if ps == nil || !ps.State.IsProblem() {
+				allDown = false
+				break
+			}
+		}
+		if allDown {
+			newState = domain.HostUnreachable
+		}
+	}
 	maxAttempts := cfg.MaxCheckAttempts
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -368,6 +386,11 @@ func ApplyHostCheck(
 	status.LatencyMs = res.LatencyMs
 	status.LastCheck = &now
 	status.UpdatedAt = now
+
+	effectivePassive := res.Passive
+	if res.Passive && ctx.PassiveHostChecksAreSoft {
+		effectivePassive = false
+	}
 
 	stateInt := int(status.State)
 	lastHardInt := int(status.LastHardState)
@@ -387,7 +410,7 @@ func ApplyHostCheck(
 		int(domain.HostUp),
 		newState.IsProblem(),
 		false,
-		res.Passive,
+		effectivePassive,
 		ctx.AckSticky,
 		maxAttempts,
 		now,
@@ -396,7 +419,8 @@ func ApplyHostCheck(
 	status.LastHardState = domain.HostState(lastHardInt)
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
-	if cfg.FlapDetectionEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
+	flapEnabled := cfg.FlapDetectionEnabled && (ctx.EnableFlapDetection == nil || *ctx.EnableFlapDetection)
+	if flapEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
 		OptionAllowed(cfg.FlapDetectionOptions, hostStateOptionCode(status.State)) {
 		outcome.FlapEvent = updateFlapState(&status.StateHistory, int(status.State), &status.Flapping, &status.PercentStateChange, cfg.LowFlapThreshold, cfg.HighFlapThreshold)
 	}
@@ -424,7 +448,8 @@ func ApplyHostCheck(
 		}
 	}
 
-	if shouldTriggerEventHandler(status.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.HostPending), int(domain.HostUp)) {
+	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)
+	if shouldTriggerEventHandler(ehEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.HostPending), int(domain.HostUp)) {
 		outcome.EventHandler = &EventHandlerEvent{
 			CommandSpec: cfg.EventHandler,
 			ObjectType:  domain.ObjectHost,
@@ -530,7 +555,8 @@ func ApplyServiceCheck(
 	status.LastHardState = domain.ServiceState(lastHardInt)
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
-	if cfg.FlapDetectionEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
+	flapEnabled := cfg.FlapDetectionEnabled && (ctx.EnableFlapDetection == nil || *ctx.EnableFlapDetection)
+	if flapEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
 		OptionAllowed(cfg.FlapDetectionOptions, serviceStateOptionCode(status.State)) {
 		outcome.FlapEvent = updateFlapState(&status.StateHistory, int(status.State), &status.Flapping, &status.PercentStateChange, cfg.LowFlapThreshold, cfg.HighFlapThreshold)
 	}
@@ -560,7 +586,8 @@ func ApplyServiceCheck(
 		}
 	}
 
-	if shouldTriggerEventHandler(status.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.ServicePending), int(domain.ServiceOK)) {
+	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)
+	if shouldTriggerEventHandler(ehEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.ServicePending), int(domain.ServiceOK)) {
 		outcome.EventHandler = &EventHandlerEvent{
 			CommandSpec: cfg.EventHandler,
 			ObjectType:  domain.ObjectService,

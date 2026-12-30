@@ -120,7 +120,7 @@
               <pre><code>docker compose up -d --build
 # WebUI: http://localhost:8085 (admin / shinken-admin)
 # API:   http://localhost:8090/healthz · /readyz · /metrics
-# TCP Livestatus: localhost:6557 · NSCA v3: localhost:5667</code></pre>
+# TCP Livestatus: localhost:6557 · NSCA v2/v3: localhost:5667</code></pre>
             </div>
 
             <h3 id="cluster">12-container cluster</h3>
@@ -193,7 +193,7 @@ helm install shinken deploy/helm/shinken-go \
               </div>
               <div>
                 <dt>Broker modules</dt>
-                <dd>The Broker accepts modules. Two are built in: <code>audit-log</code> and <code>json-file</code>. Pass <code>--json-file-path</code> (or <code>--module-config json-file.path=...</code>, repeating <code>--module-config module.key=value</code> as needed).</dd>
+                <dd>The Broker ships 9 built-in module names: <code>audit-log</code>, <code>json-file</code>, <code>status-dat</code>, <code>nagios-log</code>/<code>simple-log</code>, <code>perfdata-file</code>/<code>service-perfdata</code>/<code>host-perfdata</code>, and <code>syslog</code>. Configure them with <code>--broker-modules</code> / <code>SHINKEN_BROKER_MODULES</code>, <code>--json-file-path</code>, or repeatable <code>--module-config module.key=value</code> flags. Daemons also support <code>--spare</code>, <code>--tags</code> / <code>--poller-tags</code> / <code>--reactionner-tags</code>, <code>--broker-realm-filter</code>, and <code>SIGHUP</code> hot reload on Unix.</dd>
               </div>
             </dl>
 
@@ -282,17 +282,18 @@ helm install shinken deploy/helm/shinken-go \
                   <tr><th>Area</th><th>What is supported</th></tr>
                 </thead>
                 <tbody>
-                  <tr><td><code>.cfg</code> syntax</td><td><code>nagios.cfg</code>, <code>shinken.cfg</code>, multiple <code>resource_file=</code>, recursive <code>cfg_dir=</code>, <code>\</code> continuations, brace-on-next-line, <code>interval_length=60</code> scaling, <code>display_name</code>, <code>pager</code>, <code>initial_state</code></td></tr>
-                  <tr><td>Inheritance and targeting</td><td>Multi-template <code>register 0</code>, additive <code>+</code> lists (incl. multi-pack composition), <code>null</code> cancellations, nested <code>hostgroup_members</code> / <code>servicegroup_members</code> / <code>contactgroup_members</code> with cycle detection, glob wildcards (<code>web-*</code>, <code>!staging-*</code>), host-template service attachment, <code>duplicate_foreach</code></td></tr>
-                  <tr><td><code>timeperiod</code> exceptions</td><td>Exact dates, calendar ranges, month-day ranges with year wrap-around, negative month-days, <code>day 1</code> / <code>day -1</code> / ranges, monthless nth weekdays, <code>/ N</code> skip intervals, DST-safe <code>NextValidTime</code>, <code>00:00-00:00</code> disabled ranges</td></tr>
-                  <tr><td>Macros</td><td>Standard macros (<code>$CONTACTPAGER$</code>, <code>$TIMET$</code>, <code>$HOSTDURATION$</code>, <code>$HOSTNOTES*$</code>, <code>$SERVICENOTES*$</code>, <code>$HOSTPERFDATA$</code>, <code>$SERVICEPERFDATA$</code>, <code>$LONG*OUTPUT$</code>) and on-demand macros (<code>$HOSTSTATE:other$</code>, <code>$SERVICESTATE:host:svc$</code>, <code>$_HOSTVAR:other$</code>, <code>$_SERVICEVAR:host:svc$</code>)</td></tr>
-                  <tr><td>Engine</td><td><code>check_freshness</code> / <code>freshness_threshold</code>, <code>stalking_options</code>, <code>flap_detection_options</code>, <code>notification_options</code> (incl. <code>f</code>/<code>u</code>/<code>r</code>), <code>sticky=1</code> normal vs <code>sticky=2</code> sticky acks, <code>bp_rule</code> with slash-agnostic globs, all 4 modulations, declarative triggers</td></tr>
-                  <tr><td>Plugins and thresholds</td><td>Nagios Plugin Development Guidelines range thresholds (<code>10</code>, <code>10:</code>, <code>~:10</code>, <code>10:20</code>, <code>@10:20</code>) across <code>check_http</code>, <code>check_tcp</code>, <code>check_dns</code>, <code>check_snmp</code>, <code>check_http -e</code> status list, <code>check_icmp</code>/<code>check_ping</code>, <code>check_nrpe</code>, <code>U</code> undetermined perfdata</td></tr>
-                  <tr><td>Protocols and commands</td><td>57 classic <code>nagios.cmd</code> external commands; Livestatus LQL (<code>~~</code>, <code>!~~</code>, <code>=~</code>, <code>!=~</code>, <code>Negate:</code>, <code>StatsNegate:</code>, <code>Sort:</code>, <code>Offset:</code>, <code>Separators:</code>, <code>custom_variables</code>, <code>log</code>, <code>status</code>); NSCA v3 <code>:5667</code> with CIDR allowlist &amp; hardened replay window</td></tr>
-                  <tr><td>Migration</td><td><code>shinken migrate-config</code> &amp; idempotent <code>shinken import-legacy-data</code> for <code>retention.dat</code>, <code>nagios.log</code>, and <code>perfdata.log</code> into persistent storage (tested with <code>legacy-nagios</code>)</td></tr>
+                  <tr><td><code>.cfg</code> syntax</td><td><code>nagios.cfg</code>, <code>shinken.cfg</code>, multiple <code>resource_file=</code>, recursive <code>cfg_dir=</code>, <code>\</code> continuations, brace-on-next-line, <code>interval_length=60</code> scaling, <code>display_name</code>, <code>pager</code>, <code>initial_state</code>, plus 28 runtime-enforced global directives (<code>GlobalSettings</code>)</td></tr>
+                  <tr><td>Inheritance and targeting</td><td>Multi-template <code>register 0</code>, additive <code>+</code> lists (incl. key-prefix <code>+dir</code> and cross-alias merging), <code>null</code> cancellations, nested <code>hostgroup_members</code> / <code>servicegroup_members</code> / <code>contactgroup_members</code> with cycle detection, glob wildcards (<code>web-*</code>, <code>!staging-*</code>) &amp; RE2 regex (<code>use_regexp_matching</code>, <code>use_true_regexp_matching</code>), <code>serviceescalation</code> <code>service_description</code> expansion, <code>servicegroup_name</code> on deps/escalations, implicit host→service <code>notification_period</code>/<code>notification_interval</code> inheritance, host-template service attachment, <code>duplicate_foreach</code></td></tr>
+                  <tr><td><code>timeperiod</code> exceptions</td><td>Exact dates, calendar ranges, month-day ranges with year wrap-around, negative month-days, <code>day 1</code> / <code>day -1</code> / ranges, monthless nth weekdays, <code>/ N</code> skip intervals (incl. nth weekdays), extended empty-range exceptions, DST-safe <code>NextValidTime</code>, <code>00:00-00:00</code> disabled ranges</td></tr>
+                  <tr><td>Macros</td><td>Standard macros (<code>$CONTACTPAGER$</code>, <code>$TIMET$</code>, <code>$HOSTDURATION$</code>, <code>$HOSTNOTES*$</code>, <code>$SERVICENOTES*$</code>, <code>$HOSTPERFDATA$</code>, <code>$SERVICEPERFDATA$</code>, <code>$LONG*OUTPUT$</code>), summary macros (<code>$TOTALHOSTSUP$</code>, etc.), group/ack/timing/perf macros, on-demand macros (<code>$HOSTSTATE:other$</code>, <code>$SERVICESTATE:host:svc$</code>, <code>$_HOSTVAR:other$</code>, <code>$_SERVICEVAR:host:svc$</code>, group aggregation <code>$SERVICESTATE:group:svc$</code>), <code>StripIllegalChars</code>, and <code>BuildEnvMacros</code> (<code>NAGIOS_*</code>/<code>SHINKEN_*</code>)</td></tr>
+                  <tr><td>Engine</td><td><code>check_freshness</code> / <code>freshness_threshold</code>, <code>stalking_options</code>, <code>flap_detection_options</code>, <code>notification_options</code> (incl. <code>f</code>/<code>u</code>/<code>r</code>), <code>sticky=1</code> normal vs <code>sticky=2</code> sticky expiring acks, custom-date downtimes, <code>bp_rule</code> with slash-agnostic globs, all 4 modulations (incl. <code>exit_codes_translate</code>, <code>critical_is_warning</code>, check interval overrides), declarative triggers (incl. <code>contains()</code>, <code>lower()</code>, <code>upper()</code>, <code>abs()</code>), bounded adaptive workers (<code>min_workers</code>/<code>max_workers</code>/<code>processes_by_worker</code>), <code>max_check_age</code>, <code>data_timeout</code>, <code>manage_arbiters</code>, <code>SIGHUP</code> hot reload (Unix), native Linux systemd <code>sd_notify</code> (<code>READY=1</code>/<code>RELOADING=1</code>/<code>STOPPING=1</code>/<code>WATCHDOG=1</code>, units in <code>deploy/systemd/</code>)</td></tr>
+                  <tr><td>Plugins and thresholds</td><td>Nagios range thresholds (<code>10</code>, <code>10:</code>, <code>~:10</code>, <code>10:20</code>, <code>@10:20</code>), <code>check_http</code> (<code>-r</code>/<code>-R</code>/<code>-P</code>/<code>-T</code>/<code>-a</code>/<code>-H</code>/<code>-I</code>/<code>--sni</code>/<code>-j</code>/<code>--header</code>, <code>-e</code> status lists), <code>check_tcp</code> (<code>-s</code>/<code>-e</code>/<code>-q</code>/<code>-S</code>/<code>-k</code>), <code>check_dns</code> (<code>-s</code>/<code>-q</code>/<code>-A</code>), <code>check_smtp</code> (<code>-A</code>/<code>-U</code>/<code>-P</code>/<code>-C</code>), <code>check_ssh</code> (<code>-r</code>), pure-Go <code>check_snmp</code> (<code>-P 1|2c|3</code> USM <code>noAuthNoPriv</code>/<code>authNoPriv</code>/<code>authPriv</code>, <code>MD5</code>/<code>SHA</code>/<code>SHA256</code>, <code>AES</code>/<code>DES</code>, <code>-E</code>, <code>-n</code>), <code>check_icmp</code>/<code>check_ping</code>, <code>check_nrpe</code> v2, <code>U</code> undetermined perfdata</td></tr>
+                  <tr><td>Protocols and commands</td><td>118 classic <code>nagios.cmd</code> external commands; Livestatus LQL (17 tables, <code>StatsGroupBy</code>, <code>sum</code>/<code>min</code>/<code>max</code>/<code>avg</code>, <code>AuthUser</code>, <code>COMMAND</code>, <code>Localtime</code>, <code>wrapped_json</code>, <code>~~</code>, <code>!~~</code>, <code>=~</code>, <code>!=~</code>, <code>Negate:</code>, <code>StatsNegate:</code>, <code>Sort:</code>, <code>Offset:</code>, <code>Separators:</code>, <code>custom_variables</code>, Unix socket <code>--livestatus-socket</code>); passive ingestion via HTTP, <code>ws-arbiter</code> (<code>/push_check_result</code>, <code>/push_host_status</code>), <code>check_result_path</code>, and NSCA v2/v3 <code>:5667</code> (modes <code>0</code>/<code>1</code>, opt-in Rijndael/AES-CFB <code>14</code>/<code>15</code>/<code>16</code>, opt-in <code>--nsca-legacy-static-xor-iv</code>, CIDR allowlist, TLS &gt;= 1.2 recommended &amp; replay window)</td></tr>
+                  <tr><td>Migration</td><td><code>shinken migrate-config</code> (maps legacy <code>check_http -k</code> headers to <code>--header</code>, converts SNMPv3 <code>-P 3</code> cleanly, re-emits the 28 runtime global directives, maps broker modules to <code>SHINKEN_BROKER_MODULES</code>) &amp; idempotent <code>shinken import-legacy-data</code> for <code>retention.dat</code>, <code>nagios.log</code>, <code>perfdata.log</code>, Graphite Whisper (<code>--whisper-files</code>), and RRDtool XML (<code>--rrd-xml-files</code>)</td></tr>
                 </tbody>
               </table>
             </div>
+            <div class="callout"><strong>Known limitations &amp; deliberate adaptations:</strong> no multi-hop <code>satellitelinks</code> or inbound-free <code>passive</code> satellite mode (Arbiters initiate RPC HTTP/mTLS connections directly), no arbitrary Python <code>triggers.d</code> runtime (replaced by the safe declarative trigger DSL), no NRPE ADH ciphers (blocked by Go <code>crypto/tls</code>; use TLS &gt;= 1.2 X.509, <code>-k</code>, or <code>-n</code>), no raw binary RRD import (use <code>rrdtool dump</code> &rarr; <code>--rrd-xml-files</code>; Whisper <code>.wsp</code> imports directly), and no native LDAP/AD auth module (replaced by local DB RBAC, legacy <code>htpasswd</code> via <code>--htpasswd-file</code> / <code>SHINKEN_HTPASSWD_FILE</code>, and OIDC/OAuth2 SSO).</div>
 
             <h3 id="convert-and-import">Convert and import</h3>
             <div class="code-wrap">
@@ -309,6 +310,8 @@ shinken import-legacy-data \
   --retention-file /var/lib/shinken/retention.dat \
   --log-files /var/log/shinken/nagios.log,/var/log/shinken/archives \
   --perfdata-files /var/lib/shinken/perfdata \
+  --whisper-files /var/lib/graphite/whisper \
+  --rrd-xml-files /var/lib/shinken/rrd-dumps \
   --run-rollups=true</code></pre>
             </div>
             <p>In the Web Console, the live Config Editor validates staged edits in an isolated <code>os.OpenRoot</code> sandbox, enforces optimistic concurrency via <code>expected_sha256</code> / <code>If-Match</code>, stores full diffs in <code>config_revisions</code>, and offers 1-click rollback. Need step-by-step automation? Download the <a href="./skills.html"><code>shinken-migrate-legacy</code> skill</a>.</p>
@@ -322,11 +325,11 @@ shinken import-legacy-data \
                   <tr><th>Category</th><th>Built in</th></tr>
                 </thead>
                 <tbody>
-                  <tr><td>Active checks</td><td><code>check_http</code>, <code>check_json</code>, <code>check_tcp</code>, <code>check_dns</code>, <code>check_tls</code>, <code>check_icmp</code>/<code>check_ping</code>, <code>check_snmp</code> (SNMPv2c UDP/BER), <code>check_nrpe</code> (NRPE v2 TCP/TLS), <code>check_smtp</code>, <code>check_ssh</code>, <code>check_redis</code>, <code>check_postgres</code>, <code>check_statuspage</code>, <code>check_dummy</code>, <code>check_self</code>, <code>check_sim</code></td></tr>
+                  <tr><td>Active checks</td><td><code>check_http</code>, <code>check_json</code>, <code>check_tcp</code>, <code>check_dns</code>, <code>check_tls</code>, <code>check_icmp</code>/<code>check_ping</code>, <code>check_snmp</code> (SNMPv1/v2c/v3 USM UDP/BER), <code>check_nrpe</code> (NRPE v2 TCP/TLS), <code>check_smtp</code>, <code>check_ssh</code>, <code>check_redis</code>, <code>check_postgres</code>, <code>check_statuspage</code>, <code>check_dummy</code>, <code>check_self</code>, <code>check_sim</code></td></tr>
                   <tr><td>Cloud provider checks</td><td><code>check_aws</code> (account, EC2, RDS, CloudWatch, S3), <code>check_gcp</code> (incidents, Compute Engine, Cloud SQL, Cloud Storage, Cloud Monitoring), <code>check_ovh</code> (incidents, Public Cloud, managed databases and Kubernetes, dedicated servers, VPS, domains), <code>check_azure</code> (resource health, virtual machines, AKS, Azure Monitor), <code>check_scaleway</code> (incidents, Instances, databases, Kapsule), <code>check_cloudflare</code> (incidents, token, zones, Load Balancer pools). See <a href="#cloud-checks">Cloud checks</a>.</td></tr>
-                  <tr><td>Notifications and handlers</td><td><code>builtin://notify_smtp</code>, <code>builtin://notify_webhook</code>, <code>builtin://notify_log</code>, <code>builtin://remediate_log</code>, <code>builtin://remediate_webhook</code>, plus path-confined external scripts</td></tr>
+                  <tr><td>Notifications and handlers</td><td><code>builtin://notify_smtp</code> (<code>PLAIN</code>/<code>LOGIN</code> + <code>--html</code> multipart), <code>builtin://notify_webhook</code> (custom <code>--header</code> + HMAC-SHA256 <code>--secret</code>), <code>builtin://notify_log</code>, <code>builtin://remediate_log</code>, <code>builtin://remediate_webhook</code>, plus path-confined external scripts</td></tr>
                   <tr><td>Modulations</td><td><code>checkmodulation</code>, <code>resultmodulation</code>, <code>businessimpactmodulation</code>, <code>macromodulation</code></td></tr>
-                  <tr><td>Triggers</td><td><code>state</code>, <code>exit_code</code>, <code>output</code>, <code>host</code>, <code>service</code>, <code>business_impact</code>, <code>metric("name")</code> compared with <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&gt;</code>, <code>=~</code>, <code>!~</code> → <code>set_exit_code</code>, <code>set_output</code>, <code>add_metric</code>, <code>set_business_impact</code></td></tr>
+                  <tr><td>Triggers</td><td><code>state</code>, <code>exit_code</code>, <code>output</code>, <code>host</code>, <code>service</code>, <code>business_impact</code>, <code>metric("name")</code>, helpers <code>contains(a, b)</code>, <code>lower(s)</code>, <code>upper(s)</code>, <code>abs(n)</code>, compared with <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&gt;</code>, <code>=~</code>, <code>!~</code> → <code>set_exit_code</code>, <code>set_output</code>, <code>add_metric</code>, <code>set_business_impact</code></td></tr>
                   <tr><td>Business processes and impact</td><td><code>bp_rule</code> (<code>&amp;</code>, <code>|</code>, <code>!</code>, <code>N of:</code>, globs), root-cause reachability, <code>EffectiveBusinessImpact</code> escalation, <code>SuppressImpactAlerts</code></td></tr>
                   <tr><td>Monitoring packs</td><td><code>linux</code>, <code>http</code>, <code>postgresql</code>, <code>redis</code>, <code>kubernetes</code>, <code>snmp-network</code>, <code>cloud-aws</code>, <code>cloud-gcp</code>, <code>cloud-ovh</code>, <code>cloud-azure</code>, <code>cloud-scaleway</code>, <code>cloud-cloudflare</code> — add custom overlays with <code>--packs-dir</code> / <code>SHINKEN_PACKS_DIR</code></td></tr>
                 </tbody>
@@ -334,7 +337,10 @@ shinken import-legacy-data \
             </div>
             <div class="code-wrap">
               <pre><code>shinken packs list
+shinken packs search postgresql
+shinken packs info postgresql
 shinken packs install postgresql --config-dir ./configs/demo
+shinken packs uninstall postgresql --config-dir ./configs/demo
 shinken discover --targets 10.0.0.0/24 --ports 22,80,443,5432 --config-dir ./configs/demo</code></pre>
             </div>
 
@@ -421,7 +427,7 @@ GRANT pg_monitor TO shinken;</code></pre>
               </div>
               <div>
                 <dt>Roles and secrets</dt>
-                <dd><code>admin</code> / <code>operator</code> / <code>viewer</code>. Audit history (<code>GET /api/v1/history?type=audit</code>) and discovery scans/runs require <code>admin</code>. <code>viewer</code> callers receive redacted <code>check_command</code>, <code>event_handler</code>, and sensitive <code>custom_vars</code> across REST, SSE, and HTTP Livestatus.</dd>
+                <dd><code>admin</code> / <code>operator</code> / <code>viewer</code> with optional contact-scoped visibility (<code>contact_name</code> on users) enforced across REST, SSE, commands, and Livestatus <code>AuthUser:</code>. Optional legacy <code>htpasswd</code> authentication (<code>--htpasswd-file</code> / <code>SHINKEN_HTPASSWD_FILE</code>, <code>--htpasswd-default-role</code> / <code>SHINKEN_HTPASSWD_DEFAULT_ROLE</code>) supports bcrypt (<code>$2a$/$2b$/$2y$</code>), <code>$apr1$</code>, and <code>{SHA}</code> fail-closed, with local DB and OIDC taking precedence. Audit history (<code>GET /api/v1/history?type=audit</code>) and discovery scans/runs require <code>admin</code>. <code>viewer</code> callers receive redacted <code>check_command</code>, <code>event_handler</code>, and sensitive <code>custom_vars</code> across REST, SSE, and HTTP Livestatus.</dd>
               </div>
               <div>
                 <dt>Single sign-on</dt>
@@ -441,7 +447,7 @@ GRANT pg_monitor TO shinken;</code></pre>
               </div>
               <div>
                 <dt>Livestatus and NSCA</dt>
-                <dd>TCP Livestatus (<code>127.0.0.1:6557</code>, fail-closed on non-loopback without CIDRs/mTLS) and binary NSCA v3 (<code>127.0.0.1:5667</code>, TLS required on non-loopback unless <code>SHINKEN_ALLOW_INSECURE_NSCA=true</code>, CRC32 + O(1) replay window).</dd>
+                <dd>Livestatus serves 17 tables (with <code>StatsGroupBy</code>, <code>AuthUser</code>, <code>COMMAND</code>, <code>Localtime</code>, <code>wrapped_json</code>) over HTTP, TCP (<code>127.0.0.1:6557</code>, fail-closed on non-loopback without CIDRs/mTLS), or Unix socket (<code>--livestatus-socket</code>). Binary NSCA v2/v3 (<code>127.0.0.1:5667</code>, modes <code>0</code>/<code>1</code> plus opt-in Rijndael/AES-CFB <code>14</code>/<code>15</code>/<code>16</code>, TLS &gt;= 1.2 recommended and required on non-loopback unless <code>SHINKEN_ALLOW_INSECURE_NSCA=true</code>, optional <code>--nsca-legacy-static-xor-iv</code>, CRC32 + O(1) replay window).</dd>
               </div>
             </dl>
           </section>
@@ -460,8 +466,9 @@ shinken check-config --config-dir &lt;dir&gt;        # prints timeperiods= and 6
 shinken migrate-config --from &lt;old&gt; --to &lt;new&gt;
 shinken import-legacy-data --database-url &lt;dsn&gt; --retention-file &lt;file&gt;
 shinken discover --targets &lt;cidr&gt; --ports &lt;list&gt;
-shinken packs list | install &lt;name&gt;
-shinken migrate | version</code></pre>
+shinken packs list | search &lt;q&gt; | info &lt;name&gt; | install &lt;name&gt; | uninstall &lt;name&gt;
+shinken migrate | version
+# Unix: send SIGHUP to Arbiter or all-in-one for live hot reload</code></pre>
             </div>
 
             <h3 id="variables">Environment variables</h3>
@@ -478,6 +485,8 @@ shinken migrate | version</code></pre>
               <li><code>SHINKEN_JWT_PREVIOUS_SECRET</code></li>
               <li><code>SHINKEN_ADMIN_USER</code></li>
               <li><code>SHINKEN_ADMIN_PASSWORD</code></li>
+              <li><code>SHINKEN_HTPASSWD_FILE</code></li>
+              <li><code>SHINKEN_HTPASSWD_DEFAULT_ROLE</code></li>
               <li><code>SHINKEN_AUTO_MIGRATE</code></li>
               <li><code>SHINKEN_DB_MAX_CONNS</code></li>
               <li><code>SHINKEN_DB_MIN_CONNS</code></li>
@@ -512,6 +521,8 @@ shinken migrate | version</code></pre>
               <li><code>SHINKEN_DRAIN_TIMEOUT</code></li>
               <li><code>SHINKEN_POLLER_WORKERS</code></li>
               <li><code>SHINKEN_REACTIONNER_WORKERS</code></li>
+              <li><code>--tags</code> / <code>--poller-tags</code> / <code>--reactionner-tags</code></li>
+              <li><code>--broker-realm-filter</code></li>
             </ul>
             <h4>Access and proxy</h4>
             <ul class="vars">
@@ -565,10 +576,13 @@ shinken migrate | version</code></pre>
             <h4>Protocols and plugins</h4>
             <ul class="vars">
               <li><code>SHINKEN_LIVESTATUS_ADDR</code></li>
+              <li><code>--livestatus-socket</code></li>
               <li><code>SHINKEN_NSCA_ADDR</code></li>
               <li><code>SHINKEN_NSCA_PASSWORD</code></li>
               <li><code>SHINKEN_NSCA_ENCRYPTION</code></li>
+              <li><code>--nsca-legacy-static-xor-iv</code></li>
               <li><code>SHINKEN_COMMAND_FILE</code></li>
+              <li><code>--check-result-path</code></li>
               <li><code>SHINKEN_ALLOW_EXTERNAL_PLUGINS</code></li>
               <li><code>SHINKEN_PLUGIN_DIR</code></li>
               <li><code>SHINKEN_CREDENTIALS_DIR</code></li>
@@ -586,6 +600,7 @@ shinken migrate | version</code></pre>
               <li><code>SHINKEN_RETENTION_ROLLUP_DAYS</code></li>
               <li><code>SHINKEN_RETENTION_HISTORY_DAYS</code></li>
               <li><code>SHINKEN_RETENTION_AUDIT_DAYS</code></li>
+              <li><code>--retention-output-dict-days</code></li>
               <li><code>SHINKEN_RETENTION_NOTIFICATION_DAYS</code></li>
               <li><code>SHINKEN_RETENTION_COMMENTS_DAYS</code></li>
               <li><code>SHINKEN_RETENTION_INTERVAL</code></li>

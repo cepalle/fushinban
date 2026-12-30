@@ -428,8 +428,6 @@ func TestNagios34DateExceptions(t *testing.T) {
 		"february -30",
 		"monday 0",
 		"monday 6",
-		"monday 1 / 2",
-		"monday 1 september / 2",
 		"2026-07-01 -",
 		"- 2026-07-01",
 	} {

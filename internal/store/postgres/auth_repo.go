@@ -14,7 +14,7 @@ import (
 )
 
 const userSelectCols = `
-	id, username, password_hash, role, display_name,
+	id, username, password_hash, role, display_name, COALESCE(contact_name, ''),
 	auth_source, COALESCE(oidc_issuer, ''), COALESCE(oidc_subject, ''),
 	token_version, created_at, updated_at
 `
@@ -22,7 +22,7 @@ const userSelectCols = `
 func scanUser(row pgx.Row) (store.User, error) {
 	var u store.User
 	err := row.Scan(
-		&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.DisplayName,
+		&u.ID, &u.Username, &u.PasswordHash, &u.Role, &u.DisplayName, &u.ContactName,
 		&u.AuthSource, &u.OIDCIssuer, &u.OIDCSubject,
 		&u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
 	)
@@ -56,10 +56,10 @@ func (s *Store) CreateUser(ctx context.Context, u store.User) (*store.User, erro
 		subjectPtr = &v
 	}
 	out, err := scanUser(s.pool.QueryRow(ctx, `
-		INSERT INTO users (username, password_hash, role, display_name, auth_source, oidc_issuer, oidc_subject, token_version, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,1,NOW())
+		INSERT INTO users (username, password_hash, role, display_name, contact_name, auth_source, oidc_issuer, oidc_subject, token_version, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1,NOW())
 		RETURNING `+userSelectCols,
-		u.Username, u.PasswordHash, u.Role, u.DisplayName, authSrc, issuerPtr, subjectPtr,
+		u.Username, u.PasswordHash, u.Role, u.DisplayName, strings.TrimSpace(u.ContactName), authSrc, issuerPtr, subjectPtr,
 	))
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -156,6 +156,23 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, pas
 	return &out, nil
 }
 
+func (s *Store) SetUserContactName(ctx context.Context, id int64, contactName string) (*store.User, error) {
+	out, err := scanUser(s.pool.QueryRow(ctx, `
+		UPDATE users
+		SET contact_name = $2, updated_at = NOW()
+		WHERE id = $1
+		RETURNING `+userSelectCols,
+		id, strings.TrimSpace(contactName),
+	))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, store.ErrNotFound
+		}
+		return nil, mapPGError(err)
+	}
+	return &out, nil
+}
+
 func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -246,10 +263,10 @@ func (s *Store) CreateOIDCUser(ctx context.Context, u store.User, issuer, subjec
 		return nil, store.ErrValidation
 	}
 	out, err := scanUser(s.pool.QueryRow(ctx, `
-		INSERT INTO users (username, password_hash, role, display_name, auth_source, oidc_issuer, oidc_subject, token_version, updated_at)
-		VALUES ($1,$2,$3,$4,'oidc',$5,$6,1,NOW())
+		INSERT INTO users (username, password_hash, role, display_name, contact_name, auth_source, oidc_issuer, oidc_subject, token_version, updated_at)
+		VALUES ($1,$2,$3,$4,$5,'oidc',$6,$7,1,NOW())
 		RETURNING `+userSelectCols,
-		u.Username, u.PasswordHash, u.Role, u.DisplayName, issuer, subject,
+		u.Username, u.PasswordHash, u.Role, u.DisplayName, strings.TrimSpace(u.ContactName), issuer, subject,
 	))
 	if err != nil {
 		if isUniqueViolation(err) {

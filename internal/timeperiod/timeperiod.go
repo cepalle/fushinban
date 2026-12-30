@@ -285,15 +285,13 @@ func ParseException(key, value string) (domain.DateException, error) {
 		if wd, okW := weekdayMap[fields[0]]; okW {
 			nth, errN := strconv.Atoi(fields[1])
 			if errN == nil && nth != 0 && nth >= -5 && nth <= 5 {
-				if skipInterval > 0 {
-					return domain.DateException{}, fmt.Errorf("skip interval not supported for nth-weekday directive %q", key)
-				}
 				return domain.DateException{
-					Kind:    domain.DateExceptionNthWeekdayAnyMonth,
-					Weekday: wd,
-					Nth:     nth,
-					Ranges:  ranges,
-					Raw:     raw,
+					Kind:         domain.DateExceptionNthWeekdayAnyMonth,
+					Weekday:      wd,
+					Nth:          nth,
+					SkipInterval: skipInterval,
+					Ranges:       ranges,
+					Raw:          raw,
 				}, nil
 			}
 		}
@@ -304,16 +302,14 @@ func ParseException(key, value string) (domain.DateException, error) {
 		nth, errN := strconv.Atoi(fields[1])
 		mon, okM := monthMap[fields[2]]
 		if okW && errN == nil && nth != 0 && nth >= -5 && nth <= 5 && okM {
-			if skipInterval > 0 {
-				return domain.DateException{}, fmt.Errorf("skip interval not supported for nth-weekday directive %q", key)
-			}
 			return domain.DateException{
-				Kind:    domain.DateExceptionNthWeekday,
-				Weekday: wd,
-				Nth:     nth,
-				Month:   mon,
-				Ranges:  ranges,
-				Raw:     raw,
+				Kind:         domain.DateExceptionNthWeekday,
+				Weekday:      wd,
+				Nth:          nth,
+				Month:        mon,
+				SkipInterval: skipInterval,
+				Ranges:       ranges,
+				Raw:          raw,
 			}, nil
 		}
 	}
@@ -999,12 +995,29 @@ func matchesException(exc domain.DateException, t time.Time) bool {
 		return false
 
 	case domain.DateExceptionNthWeekday:
-		if t.Month() != exc.Month || t.Weekday() != exc.Weekday {
+		if t.Month() != exc.Month {
+			return false
+		}
+		if exc.SkipInterval > 0 {
+			anchor, ok := resolveNthWeekdayDay(t.Year(), t.Month(), exc.Weekday, exc.Nth)
+			if !ok {
+				return false
+			}
+			return t.Day() >= anchor && (t.Day()-anchor)%exc.SkipInterval == 0
+		}
+		if t.Weekday() != exc.Weekday {
 			return false
 		}
 		return matchesNthWeekday(t, exc.Nth)
 
 	case domain.DateExceptionNthWeekdayAnyMonth:
+		if exc.SkipInterval > 0 {
+			anchor, ok := resolveNthWeekdayDay(t.Year(), t.Month(), exc.Weekday, exc.Nth)
+			if !ok {
+				return false
+			}
+			return t.Day() >= anchor && (t.Day()-anchor)%exc.SkipInterval == 0
+		}
 		if t.Weekday() != exc.Weekday {
 			return false
 		}
@@ -1075,4 +1088,27 @@ func matchesNthWeekday(t time.Time, nth int) bool {
 	remaining := lastDay - t.Day()
 	fromEnd := remaining/7 + 1
 	return -fromEnd == nth
+}
+
+func resolveNthWeekdayDay(year int, month time.Month, wd time.Weekday, nth int) (int, bool) {
+	lastDay := lastDayOfMonth(year, month)
+	if nth > 0 {
+		firstWD := time.Date(year, month, 1, 0, 0, 0, 0, time.UTC).Weekday()
+		offset := (int(wd) - int(firstWD) + 7) % 7
+		day := 1 + offset + (nth-1)*7
+		if day > lastDay {
+			return 0, false
+		}
+		return day, true
+	}
+	if nth < 0 {
+		lastWD := time.Date(year, month, lastDay, 0, 0, 0, 0, time.UTC).Weekday()
+		offset := (int(lastWD) - int(wd) + 7) % 7
+		day := lastDay - offset + (nth+1)*7
+		if day < 1 {
+			return 0, false
+		}
+		return day, true
+	}
+	return 0, false
 }

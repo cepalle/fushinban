@@ -121,13 +121,71 @@ func isSafeNagiosEnvKey(upperKey string) bool {
 	if !strings.HasPrefix(upperKey, "NAGIOS_") || len(upperKey) <= len("NAGIOS_") {
 		return false
 	}
-	for i := 0; i < len(upperKey); i++ {
-		c := upperKey[i]
+	return isUpperIdent(upperKey)
+}
+
+func isUpperIdent(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
 		if (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
 			return false
 		}
 	}
 	return true
+}
+
+// isSafeDynamicEnvKey validates caller-supplied per-execution macro env keys.
+// It permits NAGIOS_* and non-secret SHINKEN_MACRO_* keys while rejecting any
+// credential/secret/auth/token/password/URL/DSN key (never used on os.Environ()).
+func isSafeDynamicEnvKey(upperKey string) bool {
+	if !isUpperIdent(upperKey) {
+		return false
+	}
+	if strings.HasPrefix(upperKey, "SHINKEN_") {
+		if !strings.HasPrefix(upperKey, "SHINKEN_MACRO_") || len(upperKey) <= len("SHINKEN_MACRO_") {
+			return false
+		}
+		for _, tok := range []string{"SECRET", "PASSWORD", "PASSWD", "TOKEN", "AUTH", "CRED", "DATABASE_URL", "DSN", "PRIVATE_KEY", "API_KEY"} {
+			if strings.Contains(upperKey, tok) {
+				return false
+			}
+		}
+		return true
+	}
+	return isSafeNagiosEnvKey(upperKey)
+}
+
+// mergeDynamicEnv returns a child environment based on base with safe per-call
+// NAGIOS_* / SHINKEN_MACRO_* overrides appended without mutating base.
+func mergeDynamicEnv(base, dynamic []string) []string {
+	if len(dynamic) == 0 {
+		return base
+	}
+	out := make([]string, len(base), len(base)+len(dynamic))
+	copy(out, base)
+	seen := make(map[string]int, len(out))
+	for i, kv := range out {
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
+			seen[strings.ToUpper(k)] = i
+		}
+	}
+	for _, kv := range dynamic {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || k == "" {
+			continue
+		}
+		upper := strings.ToUpper(k)
+		if !isSafeDynamicEnvKey(upper) {
+			continue
+		}
+		if idx, exists := seen[upper]; exists {
+			out[idx] = kv
+			continue
+		}
+		seen[upper] = len(out)
+		out = append(out, kv)
+	}
+	return out
 }
 
 // externalExecConfig holds validated parameters for unified safe external execution.
@@ -137,6 +195,7 @@ type externalExecConfig struct {
 	AllowedDir              string
 	AllowPowerShellBypass   bool
 	ExtraEnv                []string
+	DynamicEnv              []string
 	CachedEnv               []string
 }
 
@@ -180,9 +239,9 @@ func executeExternal(ctx context.Context, cfg externalExecConfig, cmdName string
 
 	cmd := buildExternalCommand(ctx, execPath, args, cfg.AllowPowerShellBypass)
 	if cfg.CachedEnv != nil {
-		cmd.Env = cfg.CachedEnv
+		cmd.Env = mergeDynamicEnv(cfg.CachedEnv, cfg.DynamicEnv)
 	} else {
-		cmd.Env = sanitizedEnv(cfg.ExtraEnv...)
+		cmd.Env = mergeDynamicEnv(sanitizedEnv(cfg.ExtraEnv...), cfg.DynamicEnv)
 	}
 	cmd.WaitDelay = externalWaitDelay
 

@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -39,7 +40,9 @@ type serviceBlockTemplate struct {
 	passiveEnabled     bool
 	isVolatile         bool
 	notifEnabled       bool
+	hasNotifInterval   bool
 	notifInterval      time.Duration
+	hasNotifPeriod     bool
 	notifPeriod        string
 	notifOptions       []string
 	firstNotifDelay    time.Duration
@@ -62,6 +65,12 @@ type serviceBlockTemplate struct {
 	iconImageAlt       string
 	statusMapImage     string
 	coords2D           string
+	pollerTag          string
+	reactionnerTag     string
+	obsessOver         bool
+	processPerfData    *bool
+	retainStatusInfo   *bool
+	retainNonStatus    *bool
 }
 
 // buildServices runs Pass 3: expands service blocks across host_name,
@@ -142,9 +151,19 @@ func (b *objectBuilder) expandServiceBlock(blk *RawBlock, sgMemberSets map[strin
 		if len(contactGroups) == 0 {
 			contactGroups = host.ContactGroups
 		}
+		// Nagios 3/4 implicit inheritance: services inherit notification_period and
+		// notification_interval from their host when not explicitly defined on the service.
+		notifPeriod := tpl.notifPeriod
+		if !tpl.hasNotifPeriod {
+			notifPeriod = defaultStr(host.NotificationPeriod, b.defaultTP)
+		}
+		notifInterval := tpl.notifInterval
+		if !tpl.hasNotifInterval {
+			notifInterval = host.NotificationInterval
+		}
 
 		for _, inst := range instances {
-			b.materializeServiceInstance(blk, &tpl, hostName, realm, svcBI, contacts, contactGroups, inst, sgMemberSets)
+			b.materializeServiceInstance(blk, &tpl, hostName, realm, svcBI, notifPeriod, notifInterval, contacts, contactGroups, inst, sgMemberSets)
 		}
 	}
 }
@@ -183,7 +202,9 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		passiveEnabled:     getBool(blk, "passive_checks_enabled", true, svcErr),
 		isVolatile:         getBool(blk, "is_volatile", false, svcErr),
 		notifEnabled:       getBool(blk, "notifications_enabled", true, svcErr),
+		hasNotifInterval:   getStr(blk, "notification_interval") != "",
 		notifInterval:      parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, svcErr),
+		hasNotifPeriod:     getStr(blk, "notification_period") != "",
 		notifPeriod:        defaultStr(getStr(blk, "notification_period"), b.defaultTP),
 		notifOptions:       defaultSlice(getList(blk, "notification_options"), []string{"w", "c", "u", "r"}),
 		firstNotifDelay:    parseDurationDirAny(blk, []string{"first_notification_delay"}, 0, b.intervalUnit, svcErr),
@@ -206,6 +227,12 @@ func (b *objectBuilder) parseServiceBlockTemplate(blk *RawBlock, rawDesc string)
 		iconImageAlt:       getStr(blk, "icon_image_alt"),
 		statusMapImage:     getStr(blk, "statusmap_image"),
 		coords2D:           getStr(blk, "2d_coords"),
+		pollerTag:          getStr(blk, "poller_tag"),
+		reactionnerTag:     getStr(blk, "reactionner_tag"),
+		obsessOver:         getBool(blk, "obsess_over_service", getBool(blk, "obsess_over", false, svcErr), svcErr),
+		processPerfData:    getBoolPtr(blk, "process_performance_data", svcErr),
+		retainStatusInfo:   getBoolPtr(blk, "retain_status_information", svcErr),
+		retainNonStatus:    getBoolPtr(blk, "retain_nonstatus_information", svcErr),
 	}
 }
 
@@ -214,6 +241,8 @@ func (b *objectBuilder) materializeServiceInstance(
 	tpl *serviceBlockTemplate,
 	hostName, realm string,
 	svcBI int,
+	notifPeriod string,
+	notifInterval time.Duration,
 	contacts, contactGroups []string,
 	inst duplicateEntry,
 	sgMemberSets map[string]map[domain.ServiceKey]struct{},
@@ -256,52 +285,58 @@ func (b *objectBuilder) materializeServiceInstance(
 	}
 
 	svc := domain.Service{
-		HostName:             hostName,
-		Description:          desc,
-		DisplayName:          defaultStr(applyDuplicateVars(tpl.rawDisplayName, inst), desc),
-		ServiceGroups:        cloneStringSlice(tpl.svcGroups),
-		CheckCommand:         checkCmd,
-		BPRule:               bpRuleExpr,
-		CheckPeriod:          tpl.checkPeriod,
-		CheckInterval:        tpl.checkInterval,
-		RetryInterval:        tpl.retryInterval,
-		MaxCheckAttempts:     tpl.maxAttempts,
-		CheckTimeout:         tpl.checkTimeout,
-		CheckFreshness:       tpl.checkFreshness,
-		FreshnessThreshold:   tpl.freshnessThreshold,
-		ActiveChecksEnabled:  tpl.activeEnabled,
-		PassiveChecksEnabled: tpl.passiveEnabled,
-		IsVolatile:           tpl.isVolatile,
-		NotificationsEnabled: tpl.notifEnabled,
-		NotificationInterval: tpl.notifInterval,
-		NotificationPeriod:   tpl.notifPeriod,
-		NotificationOptions:  cloneStringSlice(tpl.notifOptions),
-		FirstNotifDelay:      tpl.firstNotifDelay,
-		Contacts:             cloneStringSlice(contacts),
-		ContactGroups:        cloneStringSlice(contactGroups),
-		FlapDetectionEnabled: tpl.flapEnabled,
-		FlapDetectionOptions: cloneStringSlice(tpl.flapOptions),
-		StalkingOptions:      cloneStringSlice(tpl.stalkingOptions),
-		InitialState:         tpl.initialState,
-		LowFlapThreshold:     tpl.lowFlap,
-		HighFlapThreshold:    tpl.highFlap,
-		BusinessImpact:       domain.BusinessImpact(svcBI).Clamp(),
-		Realm:                realm,
-		EventHandler:         eventHandler,
-		EventHandlerEnabled:  ehEnabled,
-		CheckModulations:     cloneStringSlice(tpl.checkMods),
-		ResultModulations:    cloneStringSlice(tpl.resultMods),
-		BIModulations:        cloneStringSlice(tpl.biMods),
-		MacroModulations:     cloneStringSlice(tpl.macroMods),
-		Triggers:             cloneStringSlice(tpl.triggers),
-		Notes:                applyDuplicateVars(tpl.rawNotes, inst),
-		NotesURL:             applyDuplicateVars(tpl.rawNotesURL, inst),
-		ActionURL:            applyDuplicateVars(tpl.rawActionURL, inst),
-		IconImage:            tpl.iconImage,
-		IconImageAlt:         tpl.iconImageAlt,
-		StatusMapImage:       tpl.statusMapImage,
-		Coords2D:             tpl.coords2D,
-		CustomVars:           customVars,
+		HostName:                   hostName,
+		Description:                desc,
+		DisplayName:                defaultStr(applyDuplicateVars(tpl.rawDisplayName, inst), desc),
+		ServiceGroups:              cloneStringSlice(tpl.svcGroups),
+		CheckCommand:               checkCmd,
+		BPRule:                     bpRuleExpr,
+		CheckPeriod:                tpl.checkPeriod,
+		CheckInterval:              tpl.checkInterval,
+		RetryInterval:              tpl.retryInterval,
+		MaxCheckAttempts:           tpl.maxAttempts,
+		CheckTimeout:               tpl.checkTimeout,
+		CheckFreshness:             tpl.checkFreshness,
+		FreshnessThreshold:         tpl.freshnessThreshold,
+		ActiveChecksEnabled:        tpl.activeEnabled,
+		PassiveChecksEnabled:       tpl.passiveEnabled,
+		IsVolatile:                 tpl.isVolatile,
+		NotificationsEnabled:       tpl.notifEnabled,
+		NotificationInterval:       notifInterval,
+		NotificationPeriod:         notifPeriod,
+		NotificationOptions:        cloneStringSlice(tpl.notifOptions),
+		FirstNotifDelay:            tpl.firstNotifDelay,
+		Contacts:                   cloneStringSlice(contacts),
+		ContactGroups:              cloneStringSlice(contactGroups),
+		FlapDetectionEnabled:       tpl.flapEnabled,
+		FlapDetectionOptions:       cloneStringSlice(tpl.flapOptions),
+		StalkingOptions:            cloneStringSlice(tpl.stalkingOptions),
+		InitialState:               tpl.initialState,
+		LowFlapThreshold:           tpl.lowFlap,
+		HighFlapThreshold:          tpl.highFlap,
+		BusinessImpact:             domain.BusinessImpact(svcBI).Clamp(),
+		Realm:                      realm,
+		EventHandler:               eventHandler,
+		EventHandlerEnabled:        ehEnabled,
+		CheckModulations:           cloneStringSlice(tpl.checkMods),
+		ResultModulations:          cloneStringSlice(tpl.resultMods),
+		BIModulations:              cloneStringSlice(tpl.biMods),
+		MacroModulations:           cloneStringSlice(tpl.macroMods),
+		Triggers:                   cloneStringSlice(tpl.triggers),
+		Notes:                      applyDuplicateVars(tpl.rawNotes, inst),
+		NotesURL:                   applyDuplicateVars(tpl.rawNotesURL, inst),
+		ActionURL:                  applyDuplicateVars(tpl.rawActionURL, inst),
+		IconImage:                  tpl.iconImage,
+		IconImageAlt:               tpl.iconImageAlt,
+		StatusMapImage:             tpl.statusMapImage,
+		Coords2D:                   tpl.coords2D,
+		PollerTag:                  tpl.pollerTag,
+		ReactionnerTag:             tpl.reactionnerTag,
+		ObsessOver:                 tpl.obsessOver,
+		ProcessPerformanceData:     domain.CloneBoolPtr(tpl.processPerfData),
+		RetainStatusInformation:    domain.CloneBoolPtr(tpl.retainStatusInfo),
+		RetainNonStatusInformation: domain.CloneBoolPtr(tpl.retainNonStatus),
+		CustomVars:                 customVars,
 	}
 	b.cfg.Services[key] = svc
 
@@ -328,6 +363,45 @@ func hasGlobPattern(s string) bool {
 	return strings.ContainsAny(s, "*?")
 }
 
+func hasRegexpMeta(s string) bool {
+	return strings.ContainsAny(s, `^$()[]+|{}\.`)
+}
+
+// compileTargetMatcher compiles a Nagios/Shinken glob or RE2 regular expression
+// pattern according to use_regexp_matching / use_true_regexp_matching.
+// Returns (nil, nil) if pat should only be matched literally.
+func (idx *hostTargetIndex) matchPattern(pat string, candidates []string, onMatch func(string)) {
+	if idx.useRegexp || idx.useTrueRegexp {
+		if idx.useTrueRegexp || hasRegexpMeta(pat) || hasGlobPattern(pat) {
+			re, err := regexp.Compile(pat)
+			if err != nil {
+				// Report invalid regex cleanly without crashing compilation.
+				idx.regexErr(pat, err)
+				return
+			}
+			for _, c := range candidates {
+				if re.MatchString(c) {
+					onMatch(c)
+				}
+			}
+			return
+		}
+	}
+	if hasGlobPattern(pat) {
+		for _, c := range candidates {
+			if bprule.MatchGlob(pat, c) {
+				onMatch(c)
+			}
+		}
+	}
+}
+
+func (idx *hostTargetIndex) regexErr(pat string, err error) {
+	if idx.onErr != nil {
+		idx.onErr(fmt.Sprintf("invalid regular expression %q: %v", pat, err))
+	}
+}
+
 // hostTargetIndex pre-indexes hosts, hostgroups, and host templates once in
 // O(H * T + H log H + G log G) so service/extinfo/dependency target expansion
 // avoids O(B * H) full scans on exact lookups.
@@ -336,6 +410,9 @@ type hostTargetIndex struct {
 	allHosts        []string
 	allHostGroups   []string
 	hostsByTemplate map[string][]string
+	useRegexp       bool
+	useTrueRegexp   bool
+	onErr           func(string)
 }
 
 func newHostTargetIndex(cfg *CompiledConfig) *hostTargetIndex {
@@ -357,11 +434,15 @@ func newHostTargetIndex(cfg *CompiledConfig) *hostTargetIndex {
 			byTpl[tpl] = append(byTpl[tpl], h)
 		}
 	}
+	useRegexp := cfg.GlobalSettings.UseRegexpMatching != nil && *cfg.GlobalSettings.UseRegexpMatching
+	useTrueRegexp := cfg.GlobalSettings.UseTrueRegexpMatching != nil && *cfg.GlobalSettings.UseTrueRegexpMatching
 	return &hostTargetIndex{
 		cfg:             cfg,
 		allHosts:        allHosts,
 		allHostGroups:   allHostGroups,
 		hostsByTemplate: byTpl,
+		useRegexp:       useRegexp,
+		useTrueRegexp:   useTrueRegexp,
 	}
 }
 
@@ -372,19 +453,37 @@ func (idx *hostTargetIndex) expand(hostNames, hostGroups []string) []string {
 		if name == "*" {
 			return idx.allHosts
 		}
-		if _, ok := idx.cfg.Hosts[name]; ok {
+		if _, ok := idx.cfg.Hosts[name]; ok && !idx.useTrueRegexp {
 			return hostNames
 		}
-		if idx.cfg.HostTemplates[name] {
+		if idx.cfg.HostTemplates[name] && !idx.useTrueRegexp {
 			return idx.hostsByTemplate[name]
 		}
-		if hasGlobPattern(name) {
+		if idx.useTrueRegexp {
 			var matched []string
-			for _, h := range idx.allHosts {
-				if bprule.MatchGlob(name, h) {
+			seen := make(map[string]bool)
+			idx.matchPattern(name, idx.allHosts, func(h string) {
+				if !seen[h] {
+					seen[h] = true
 					matched = append(matched, h)
 				}
+			})
+			if len(matched) > 0 {
+				return matched
 			}
+			if _, ok := idx.cfg.Hosts[name]; ok {
+				return hostNames
+			}
+			if idx.cfg.HostTemplates[name] {
+				return idx.hostsByTemplate[name]
+			}
+			return nil
+		}
+		if hasGlobPattern(name) || (idx.useRegexp && hasRegexpMeta(name)) {
+			var matched []string
+			idx.matchPattern(name, idx.allHosts, func(h string) {
+				matched = append(matched, h)
+			})
 			return matched
 		}
 		return nil
@@ -419,17 +518,24 @@ func (idx *hostTargetIndex) expand(hostNames, hostGroups []string) []string {
 			}
 			continue
 		}
-		if group, ok := idx.cfg.HostGrp[pat]; ok {
-			addGroupMembers(group.Members, neg)
-			continue
+		if !idx.useTrueRegexp {
+			if group, ok := idx.cfg.HostGrp[pat]; ok {
+				addGroupMembers(group.Members, neg)
+				continue
+			}
 		}
-		if hasGlobPattern(pat) {
-			for _, gName := range idx.allHostGroups {
-				if bprule.MatchGlob(pat, gName) {
-					if group, ok := idx.cfg.HostGrp[gName]; ok {
-						addGroupMembers(group.Members, neg)
-					}
+		matchedAny := false
+		if hasGlobPattern(pat) || (idx.useRegexp && hasRegexpMeta(pat)) || idx.useTrueRegexp {
+			idx.matchPattern(pat, idx.allHostGroups, func(gName string) {
+				matchedAny = true
+				if group, ok := idx.cfg.HostGrp[gName]; ok {
+					addGroupMembers(group.Members, neg)
 				}
+			})
+		}
+		if !matchedAny && idx.useTrueRegexp {
+			if group, ok := idx.cfg.HostGrp[pat]; ok {
+				addGroupMembers(group.Members, neg)
 			}
 		}
 	}
@@ -442,21 +548,32 @@ func (idx *hostTargetIndex) expand(hostNames, hostGroups []string) []string {
 			}
 			continue
 		}
-		if _, ok := idx.cfg.Hosts[pat]; ok {
-			addHost(pat, neg)
-			continue
-		}
-		// Shinken Pack compatibility: host_name may reference a host template name,
-		// resolved in O(|matched|) via the inverted hostsByTemplate index.
-		if idx.cfg.HostTemplates[pat] {
-			for _, h := range idx.hostsByTemplate[pat] {
-				addHost(h, neg)
+		if !idx.useTrueRegexp {
+			if _, ok := idx.cfg.Hosts[pat]; ok {
+				addHost(pat, neg)
+				continue
 			}
-			continue
+			// Shinken Pack compatibility: host_name may reference a host template name,
+			// resolved in O(|matched|) via the inverted hostsByTemplate index.
+			if idx.cfg.HostTemplates[pat] {
+				for _, h := range idx.hostsByTemplate[pat] {
+					addHost(h, neg)
+				}
+				continue
+			}
 		}
-		if hasGlobPattern(pat) {
-			for _, h := range idx.allHosts {
-				if bprule.MatchGlob(pat, h) {
+		matchedAny := false
+		if hasGlobPattern(pat) || (idx.useRegexp && hasRegexpMeta(pat)) || idx.useTrueRegexp {
+			idx.matchPattern(pat, idx.allHosts, func(h string) {
+				matchedAny = true
+				addHost(h, neg)
+			})
+		}
+		if !matchedAny && idx.useTrueRegexp {
+			if _, ok := idx.cfg.Hosts[pat]; ok {
+				addHost(pat, neg)
+			} else if idx.cfg.HostTemplates[pat] {
+				for _, h := range idx.hostsByTemplate[pat] {
 					addHost(h, neg)
 				}
 			}

@@ -160,7 +160,7 @@ func (d *Daemon) handleLeaseChecks(w http.ResponseWriter, r *http.Request) {
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
 		return
 	}
-	checks := d.LeaseChecksForRealm(req.PollerName, req.Realm, req.Max)
+	checks := d.LeaseChecksForRealmAndTags(req.PollerName, req.Realm, req.Tags, req.Max)
 	if wait := effectiveLongPollWait(r, req.WaitMs); len(checks) == 0 && wait > 0 && d.activeAtomic.Load() {
 		reqRK := normalizeRealmKey(req.Realm)
 		d.mu.Lock()
@@ -191,7 +191,7 @@ func (d *Daemon) handleLeaseChecks(w http.ResponseWriter, r *http.Request) {
 			timer.Stop()
 		}
 		if r.Context().Err() == nil && d.activeAtomic.Load() {
-			checks = d.LeaseChecksForRealm(req.PollerName, req.Realm, req.Max)
+			checks = d.LeaseChecksForRealmAndTags(req.PollerName, req.Realm, req.Tags, req.Max)
 		}
 	}
 	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.LeaseChecksResponse{

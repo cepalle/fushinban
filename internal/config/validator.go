@@ -18,6 +18,10 @@ import (
 var (
 	validHostNotifOpts    = map[string]bool{"d": true, "u": true, "r": true, "f": true, "s": true, "n": true, "none": true, "a": true, "all": true}
 	validServiceNotifOpts = map[string]bool{"w": true, "u": true, "c": true, "r": true, "f": true, "s": true, "n": true, "none": true, "a": true, "all": true}
+	validHostStateOpts    = map[string]bool{"o": true, "d": true, "u": true, "n": true, "none": true, "a": true, "all": true}
+	validServiceStateOpts = map[string]bool{"o": true, "w": true, "u": true, "c": true, "n": true, "none": true, "a": true, "all": true}
+	validHostInitialState = map[string]bool{"o": true, "d": true, "u": true, "up": true, "down": true, "unreachable": true}
+	validSvcInitialState  = map[string]bool{"o": true, "w": true, "u": true, "c": true, "ok": true, "warning": true, "unknown": true, "critical": true}
 	validHostEscOpts      = map[string]bool{"d": true, "u": true, "r": true, "n": true, "none": true, "a": true, "all": true}
 	validServiceEscOpts   = map[string]bool{"w": true, "u": true, "c": true, "r": true, "n": true, "none": true, "a": true, "all": true}
 	validHostDepCrit      = map[string]bool{"o": true, "d": true, "u": true, "p": true, "n": true, "none": true, "a": true, "all": true}
@@ -62,11 +66,51 @@ func Validate(cfg *CompiledConfig) ([]ValidationIssue, []ValidationIssue) {
 	validateDependencies(cfg, addErr, addWarn)
 	validateGroupsAndRealms(cfg, addErr)
 	validateEscalations(cfg, addErr)
+	validateIllegalObjectNames(cfg, addErr)
 
 	if len(cfg.Hosts) == 0 {
 		addWarn("config", "configuration contains no hosts")
 	}
 	return errs, warns
+}
+
+func validateIllegalObjectNames(cfg *CompiledConfig, addErr func(obj, msg string)) {
+	illegal := cfg.GlobalSettings.IllegalObjectNameChars
+	if illegal == "" {
+		return
+	}
+	check := func(obj, name string) {
+		if idx := strings.IndexAny(name, illegal); idx >= 0 {
+			addErr(obj, fmt.Sprintf("object name %q contains illegal character %q (illegal_object_name_chars)", name, name[idx]))
+		}
+	}
+	for name := range cfg.Hosts {
+		check("host:"+name, name)
+	}
+	for k := range cfg.Services {
+		check("service:"+k.String(), k.Description)
+	}
+	for name := range cfg.Contacts {
+		check("contact:"+name, name)
+	}
+	for name := range cfg.ContactGrp {
+		check("contactgroup:"+name, name)
+	}
+	for name := range cfg.HostGrp {
+		check("hostgroup:"+name, name)
+	}
+	for name := range cfg.ServiceGrp {
+		check("servicegroup:"+name, name)
+	}
+	for name := range cfg.Commands {
+		check("command:"+name, name)
+	}
+	for name := range cfg.TimePeriod {
+		check("timeperiod:"+name, name)
+	}
+	for name := range cfg.Realms {
+		check("realm:"+name, name)
+	}
 }
 
 func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIssue, addErr, addWarn func(obj, msg string)) {
@@ -131,6 +175,11 @@ func validateHosts(cfg *CompiledConfig, workers int, errs, warns *[]ValidationIs
 			pushErr("host:"+name, fmt.Sprintf("invalid flap thresholds (low=%g, high=%g): require 0 <= low <= high", h.LowFlapThreshold, h.HighFlapThreshold))
 		}
 		validateOptionLetters(h.NotificationOptions, validHostNotifOpts, "notification_options", func() string { return "host:" + name }, pushErr)
+		validateOptionLetters(h.FlapDetectionOptions, validHostStateOpts, "flap_detection_options", func() string { return "host:" + name }, pushErr)
+		validateOptionLetters(h.StalkingOptions, validHostStateOpts, "stalking_options", func() string { return "host:" + name }, pushErr)
+		if h.InitialState != "" && !validHostInitialState[strings.ToLower(strings.TrimSpace(h.InitialState))] {
+			pushErr("host:"+name, fmt.Sprintf("invalid initial_state %q", h.InitialState))
+		}
 		if _, ok := cfg.Realms[h.Realm]; !ok {
 			pushErr("host:"+name, fmt.Sprintf("unknown realm %q", h.Realm))
 		}
@@ -288,6 +337,11 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 			}
 		}
 		validateOptionLetters(s.NotificationOptions, validServiceNotifOpts, "notification_options", getObj, pushErr)
+		validateOptionLetters(s.FlapDetectionOptions, validServiceStateOpts, "flap_detection_options", getObj, pushErr)
+		validateOptionLetters(s.StalkingOptions, validServiceStateOpts, "stalking_options", getObj, pushErr)
+		if s.InitialState != "" && !validSvcInitialState[strings.ToLower(strings.TrimSpace(s.InitialState))] {
+			pushErr(getObj(), fmt.Sprintf("invalid initial_state %q", s.InitialState))
+		}
 		if s.EventHandler != "" {
 			cmdName := commandNameOf(s.EventHandler)
 			if _, ok := cfg.Commands[cmdName]; !ok {
@@ -477,7 +531,7 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 	}
 	for name, rm := range cfg.ResultMods {
 		obj := "resultmodulation:" + name
-		if len(rm.ExitCodesMatch) == 0 {
+		if len(rm.ExitCodesMatch) == 0 && len(rm.ExitCodesTranslate) == 0 && !rm.CriticalIsWarning {
 			addErr(obj, "missing exit_codes_match")
 		}
 		if rm.ModulationPeriod != "" {
@@ -522,6 +576,32 @@ func validateCommandsAndRules(cfg *CompiledConfig, addErr, addWarn func(obj, msg
 		for _, hg := range dr.AddHostGroups {
 			if _, ok := cfg.HostGrp[hg]; !ok {
 				addErr(obj, fmt.Sprintf("unknown hostgroup %q in add_hostgroups", hg))
+			}
+		}
+		for _, svcName := range dr.AddServices {
+			if strings.TrimSpace(svcName) == "" {
+				addErr(obj, "empty service name in add_services")
+				continue
+			}
+			if len(cfg.Services) > 0 {
+				found := false
+				for k := range cfg.Services {
+					if strings.EqualFold(k.Description, svcName) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					addWarn(obj, fmt.Sprintf("add_services entry %q does not match any existing service description", svcName))
+				}
+			}
+		}
+	}
+
+	for _, sat := range cfg.Satellites {
+		if sat.Realm != "" {
+			if _, ok := cfg.Realms[sat.Realm]; !ok {
+				addErr(string(sat.Role)+":"+sat.Name, fmt.Sprintf("unknown realm %q", sat.Realm))
 			}
 		}
 	}

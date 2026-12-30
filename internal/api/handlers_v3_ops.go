@@ -295,6 +295,19 @@ func (s *Server) handleListContactDowntimes(w http.ResponseWriter, r *http.Reque
 		s.writeInternalError(w, r, "list contact downtimes failed", err)
 		return
 	}
+	scope, ok := s.requireContactScope(w, r)
+	if !ok {
+		return
+	}
+	if scope != nil {
+		filtered := make([]domain.ContactDowntime, 0, len(items))
+		for _, dt := range items {
+			if strings.EqualFold(dt.ContactName, scope.ContactName) {
+				filtered = append(filtered, dt)
+			}
+		}
+		items = filtered
+	}
 	items = redactContactDowntimesForRole(items, currentRole(r))
 	writeJSON(w, http.StatusOK, nonNilSlice(items))
 }
@@ -313,6 +326,14 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 	req.ContactName = strings.TrimSpace(req.ContactName)
 	if req.ContactName == "" {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "contact_name is required")
+		return
+	}
+	scope, ok := s.requireContactScope(w, r)
+	if !ok {
+		return
+	}
+	if scope != nil && !strings.EqualFold(req.ContactName, scope.ContactName) {
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "contact-scoped users can only schedule downtime for their own contact")
 		return
 	}
 
@@ -354,6 +375,14 @@ func (s *Server) handleCancelContactDowntime(w http.ResponseWriter, r *http.Requ
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "downtime id is required")
 		return
 	}
+	scope, ok := s.requireContactScope(w, r)
+	if !ok {
+		return
+	}
+	if scope != nil {
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "contact-scoped users cannot cancel contact downtimes by global ID")
+		return
+	}
 	actor := currentActor(r)
 	cmd := domain.ExternalCommand{
 		Kind:      domain.CmdCancelContactDowntime,
@@ -387,6 +416,22 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 	}
 	// Always bind Author unconditionally to the authenticated actor to prevent author spoofing.
 	cmd.Author = actor
+
+	scope, ok := s.requireContactScope(w, r)
+	if !ok {
+		return
+	}
+	if scope != nil {
+		if cmd.HostName == "" {
+			if cmd.Kind != domain.CmdScheduleContactDowntime || !strings.EqualFold(cmd.ContactName, scope.ContactName) {
+				writeProblemReq(w, r, http.StatusForbidden, "forbidden", "contact-scoped users cannot execute global or group commands")
+				return
+			}
+		} else if !scope.allowsTarget(cmd.ObjectType, cmd.HostName, cmd.ServiceDesc) {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
+			return
+		}
+	}
 
 	switch {
 	case cmd.Kind == domain.CmdPassiveCheckResult:

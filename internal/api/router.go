@@ -66,6 +66,8 @@ type Options struct {
 	Logger               *slog.Logger
 	LoginRateLimit       *RateLimiter
 	OIDC                 *OIDCConfig
+	HTPasswdFile         string
+	HTPasswdDefaultRole  string
 }
 
 // Server serves the REST API, SSE event stream, Livestatus endpoint, health checks, and Prometheus metrics.
@@ -93,6 +95,8 @@ type Server struct {
 	packs                *packs.Registry
 	auth                 *AuthManager
 	oidc                 *OIDCProvider
+	htpasswd             *htpasswdFile
+	htpasswdDefaultRole  string
 	loginLimiter         *RateLimiter
 	logoutLimiter        *RateLimiter
 	oidcLimiter          *RateLimiter
@@ -307,12 +311,26 @@ func NewServer(opts Options) *Server {
 		}
 	}
 
+	htpasswdRole := strings.ToLower(strings.TrimSpace(opts.HTPasswdDefaultRole))
+	if htpasswdRole == "" {
+		htpasswdRole = "viewer"
+	} else if !isValidRole(htpasswdRole) {
+		opts.Logger.Warn("invalid HTPasswdDefaultRole; falling back to viewer", "role", opts.HTPasswdDefaultRole)
+		htpasswdRole = "viewer"
+	}
+	var htpasswd *htpasswdFile
+	if strings.TrimSpace(opts.HTPasswdFile) != "" {
+		htpasswd = newHTPasswdFile(opts.HTPasswdFile, opts.Logger)
+	}
+
 	s := &Server{
 		store:                st,
 		authStore:            authSt,
 		packs:                packReg,
 		auth:                 authMgr,
 		oidc:                 NewOIDCProvider(oidcCfg, authSt, authMgr, opts.Logger),
+		htpasswd:             htpasswd,
+		htpasswdDefaultRole:  htpasswdRole,
 		loginLimiter:         loginLimiter,
 		logoutLimiter:        logoutLimiter,
 		oidcLimiter:          oidcLimiter,

@@ -40,6 +40,8 @@ type LegacyDataImportOptions struct {
 	RetentionFile string      // Nagios/Shinken retention.dat or status.dat path
 	LogFiles      []string    // nagios.log / shinken.log / archives/*.log paths (or directories)
 	PerfdataFiles []string    // Nagios/Shinken host/service perfdata spool files (or directories)
+	WhisperFiles  []string    // Graphite Whisper (.wsp) binary files (or directories)
+	RRDXMLFiles   []string    // rrdtool dump (.xml) files (or directories)
 	DryRun        bool        // Parse and report counts without mutating the store
 	RunRollups    bool        // Trigger hourly perfdata rollups with full backfill after importing perfdata
 	Clock         clock.Clock // Optional deterministic clock fallback
@@ -119,10 +121,28 @@ func ImportLegacyDataWithTime(ctx context.Context, st store.Store, opts LegacyDa
 	if err != nil {
 		return report, err
 	}
-	if len(perfPaths) > 0 {
+	whisperPaths, err := expandInputFiles(opts.WhisperFiles)
+	if err != nil {
+		return report, err
+	}
+	rrdXMLPaths, err := expandInputFiles(opts.RRDXMLFiles)
+	if err != nil {
+		return report, err
+	}
+	if len(perfPaths) > 0 || len(whisperPaths) > 0 || len(rrdXMLPaths) > 0 {
 		seenPerf := newBoundedLRU(legacyImportLRUCap)
 		for _, p := range perfPaths {
 			if err := importPerfdataLog(ctx, st, p, opts.DryRun, seenPerf, report); err != nil {
+				return report, err
+			}
+		}
+		if len(whisperPaths) > 0 {
+			if err := ImportWhisperFiles(ctx, st, whisperPaths, opts.DryRun, seenPerf, report); err != nil {
+				return report, err
+			}
+		}
+		if len(rrdXMLPaths) > 0 {
+			if err := ImportRRDXMLFiles(ctx, st, rrdXMLPaths, opts.DryRun, seenPerf, report); err != nil {
 				return report, err
 			}
 		}

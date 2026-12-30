@@ -93,6 +93,8 @@ type Claims struct {
 	Username     string `json:"username"`
 	Role         string `json:"role"`
 	DisplayName  string `json:"display_name"`
+	ContactName  string `json:"contact_name,omitempty"`
+	AuthSource   string `json:"as,omitempty"`
 	Iat          int64  `json:"iat"`
 	Nbf          int64  `json:"nbf,omitempty"`
 	Exp          int64  `json:"exp"`
@@ -208,11 +210,17 @@ func (a *AuthManager) IssueTokenWithVersion(u *store.User, tokenVersion int64) (
 	now := time.Now().UTC()
 	exp := now.Add(a.ttl)
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	var authSource string
+	if u.AuthSource == htpasswdAuthSource {
+		authSource = htpasswdAuthSource
+	}
 	payloadBytes, err := json.Marshal(Claims{
 		Sub:          u.ID,
 		Username:     u.Username,
 		Role:         u.Role,
 		DisplayName:  u.DisplayName,
+		ContactName:  strings.TrimSpace(u.ContactName),
+		AuthSource:   authSource,
 		Iat:          now.Unix(),
 		Nbf:          now.Unix(),
 		Exp:          exp.Unix(),
@@ -470,7 +478,16 @@ func (s *Server) verifyCookieCSRF(r *http.Request) error {
 }
 
 func (s *Server) verifyTokenVersion(ctx context.Context, claims *Claims) error {
-	if s.authStore == nil || claims == nil {
+	if claims == nil {
+		return nil
+	}
+	if claims.AuthSource == htpasswdAuthSource && claims.Sub == 0 {
+		if s.htpasswd == nil {
+			return errTokenRevoked
+		}
+		return nil
+	}
+	if s.authStore == nil {
 		return nil
 	}
 	tvr, ok := s.authStore.(TokenVersionReader)
@@ -501,7 +518,7 @@ func (s *Server) writeVerifyTokenVersionError(w http.ResponseWriter, r *http.Req
 
 func (s *Server) issueSessionToken(ctx context.Context, u *store.User) (string, time.Time, error) {
 	var ver int64
-	if s.authStore != nil {
+	if u.AuthSource != htpasswdAuthSource && s.authStore != nil {
 		if tvr, ok := s.authStore.(TokenVersionReader); ok {
 			v, err := tvr.GetUserTokenVersion(ctx, u.ID)
 			if err != nil {
@@ -604,32 +621,67 @@ func currentClaims(r *http.Request) *Claims {
 }
 
 // verifyLocalCredentials looks up a local user and validates the password in constant time.
-// Returns (user, authenticated, backendErr).
-func (s *Server) verifyLocalCredentials(ctx context.Context, username, password string) (*store.User, bool, error) {
-	if len(password) > maxPasswordBytes {
-		return nil, false, nil
+// Returns (user, authenticated, found, backendErr).
+// When found is false and s.htpasswd is configured, callers should delegate the
+// timing-oracle dummy bcrypt guard to s.htpasswd.Verify so valid htpasswd logins
+// do not pay two bcrypt hashes.
+func (s *Server) verifyLocalCredentials(ctx context.Context, username, password string) (*store.User, bool, bool, error) {
+	if s.authStore == nil {
+		return nil, false, false, nil
 	}
 	u, err := s.authStore.GetUserByUsername(ctx, username)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
-			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password)) //nolint:errcheck // intentional constant-time dummy compare to hide user existence
-			return nil, false, nil
+			if s.htpasswd == nil {
+				_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(truncateBcryptInput(password))) //nolint:errcheck // intentional constant-time dummy compare to hide user existence
+			}
+			return nil, false, false, nil
 		}
-		return nil, false, err
+		return nil, false, false, err
+	}
+	if len(password) > maxPasswordBytes {
+		return u, false, true, nil
 	}
 	if !strings.HasPrefix(u.PasswordHash, "$2") {
 		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password)) //nolint:errcheck // intentional constant-time dummy compare for non-bcrypt accounts
-		return nil, false, nil
+		return u, false, true, nil
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {
-		return nil, false, nil //nolint:nilerr // password mismatch is an authentication failure, not an internal error
+		return u, false, true, nil //nolint:nilerr // password mismatch is an authentication failure, not an internal error
 	}
-	return u, true, nil
+	return u, true, true, nil
+}
+
+// resolveHTPasswdContact returns the canonical contact name matching username in
+// CompiledConfig (case-insensitive exact match), or "" when no contact matches.
+func (s *Server) resolveHTPasswdContact(ctx context.Context, username string) (string, error) {
+	target := strings.TrimSpace(username)
+	if target == "" || s.config == nil {
+		return "", nil
+	}
+	snap, err := s.getConfigSnapshot(ctx)
+	if err != nil {
+		return "", err
+	}
+	if snap == nil || snap.scopeIndex == nil {
+		return "", nil
+	}
+	for _, c := range snap.scopeIndex.contacts {
+		if strings.EqualFold(strings.TrimSpace(c.Name), target) {
+			return strings.TrimSpace(c.Name), nil
+		}
+	}
+	for member := range snap.scopeIndex.groupsByUser {
+		if strings.EqualFold(strings.TrimSpace(member), target) {
+			return strings.TrimSpace(member), nil
+		}
+	}
+	return "", nil
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if s.authStore == nil {
+	if s.authStore == nil && s.htpasswd == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "auth store is not initialized")
 		return
 	}
@@ -660,10 +712,32 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	u, ok, err := s.verifyLocalCredentials(r.Context(), username, req.Password)
+	u, ok, found, err := s.verifyLocalCredentials(r.Context(), username, req.Password)
 	if err != nil {
 		s.writeInternalError(w, r, "login lookup failed", err)
 		return
+	}
+	// Fall back to htpasswd ONLY when the user does not exist in the local store,
+	// so local accounts (password changes, OIDC accounts, demotions) stay authoritative.
+	if !found && s.htpasswd != nil && s.htpasswd.Verify(username, req.Password) {
+		contactName, cErr := s.resolveHTPasswdContact(r.Context(), username)
+		if cErr != nil {
+			s.writeBadGatewayError(w, r, "failed to resolve htpasswd contact scope", cErr)
+			return
+		}
+		role := s.htpasswdDefaultRole
+		if !isValidRole(role) {
+			role = "viewer"
+		}
+		u = &store.User{
+			ID:          0,
+			Username:    username,
+			Role:        role,
+			DisplayName: username,
+			ContactName: contactName,
+			AuthSource:  htpasswdAuthSource,
+		}
+		ok = true
 	}
 	if !ok {
 		s.loginBackoff.RecordFailure(username, clientIP)
@@ -686,6 +760,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			"username":     u.Username,
 			"role":         u.Role,
 			"display_name": u.DisplayName,
+			"contact_name": u.ContactName,
 		},
 	})
 }
@@ -702,13 +777,15 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	if tok != "" {
 		if claims, err := s.auth.VerifyToken(tok); err == nil {
 			if tvErr := s.verifyTokenVersion(r.Context(), claims); tvErr == nil {
-				if bumper, ok := s.authStore.(TokenVersionBumper); ok {
-					if bumpErr := bumper.BumpUserTokenVersion(r.Context(), claims.Sub); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
-						s.logger.Warn("logout token version bump failed",
-							"request_id", RequestIDFromContext(r.Context()),
-							"user_id", claims.Sub,
-							"err", bumpErr,
-						)
+				if claims.AuthSource != htpasswdAuthSource {
+					if bumper, ok := s.authStore.(TokenVersionBumper); ok {
+						if bumpErr := bumper.BumpUserTokenVersion(r.Context(), claims.Sub); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
+							s.logger.Warn("logout token version bump failed",
+								"request_id", RequestIDFromContext(r.Context()),
+								"user_id", claims.Sub,
+								"err", bumpErr,
+							)
+						}
 					}
 				}
 				s.audit(r.Context(), claims.Username, "LOGOUT", claims.Username, mustJSON(map[string]any{"user_id": claims.Sub}))
@@ -764,6 +841,12 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"authenticated": false, "user": nil})
 		return
 	}
+	contactName := strings.TrimSpace(claims.ContactName)
+	if s.authStore != nil && claims.Sub > 0 {
+		if u, uErr := s.authStore.GetUserByID(r.Context(), claims.Sub); uErr == nil && u != nil {
+			contactName = strings.TrimSpace(u.ContactName)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"authenticated": true,
 		"user": map[string]any{
@@ -771,6 +854,7 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 			"username":     claims.Username,
 			"role":         claims.Role,
 			"display_name": claims.DisplayName,
+			"contact_name": contactName,
 		},
 	})
 }
@@ -778,11 +862,18 @@ func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	claims := currentClaims(r)
+	contactName := strings.TrimSpace(claims.ContactName)
+	if s.authStore != nil && claims.Sub > 0 {
+		if u, uErr := s.authStore.GetUserByID(r.Context(), claims.Sub); uErr == nil && u != nil {
+			contactName = strings.TrimSpace(u.ContactName)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":           claims.Sub,
 		"username":     claims.Username,
 		"role":         claims.Role,
 		"display_name": claims.DisplayName,
+		"contact_name": contactName,
 	})
 }
 
@@ -868,6 +959,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		Password    string `json:"password"`
 		Role        string `json:"role"`
 		DisplayName string `json:"display_name"`
+		ContactName string `json:"contact_name"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
 		writeDecodeError(w, r, err)
@@ -875,6 +967,11 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Username = strings.TrimSpace(req.Username)
 	req.Role = strings.ToLower(strings.TrimSpace(req.Role))
+	req.ContactName = strings.TrimSpace(req.ContactName)
+	if utf8.RuneCountInString(req.ContactName) > 128 {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "contact_name must not exceed 128 characters")
+		return
+	}
 	if code, detail := validateCreateUserInput(req.Username, req.DisplayName, req.Password, req.Role); code != "" {
 		writeProblemReq(w, r, http.StatusBadRequest, code, detail)
 		return
@@ -889,13 +986,27 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		PasswordHash: string(hash),
 		Role:         req.Role,
 		DisplayName:  req.DisplayName,
+		ContactName:  req.ContactName,
 	})
 	if err != nil {
 		s.writeUserStoreError(w, r, err, "", "create user failed")
 		return
 	}
+	if req.ContactName != "" && u.ContactName != req.ContactName {
+		if cs, ok := s.authStore.(store.UserContactScopeStore); ok {
+			if scoped, cErr := cs.SetUserContactName(r.Context(), u.ID, req.ContactName); cErr != nil {
+				s.writeUserStoreError(w, r, cErr, "", "set user contact scope failed")
+				return
+			} else if scoped != nil {
+				u = scoped
+			}
+		}
+	}
 	u.PasswordHash = ""
-	s.audit(r.Context(), currentClaims(r).Username, "CREATE_USER", u.Username, mustJSON(map[string]string{"role": u.Role}))
+	s.audit(r.Context(), currentClaims(r).Username, "CREATE_USER", u.Username, mustJSON(map[string]any{
+		"role":         u.Role,
+		"contact_name": u.ContactName,
+	}))
 	writeJSON(w, http.StatusCreated, u)
 }
 
@@ -913,6 +1024,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		Role        *string `json:"role"`
 		DisplayName *string `json:"display_name"`
 		Password    *string `json:"password"`
+		ContactName *string `json:"contact_name"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
 		writeDecodeError(w, r, err)
@@ -950,6 +1062,13 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.ContactName != nil {
+		if utf8.RuneCountInString(strings.TrimSpace(*req.ContactName)) > 128 {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "contact_name must not exceed 128 characters")
+			return
+		}
+	}
+
 	target, err := s.authStore.GetUserByID(r.Context(), id)
 	if err != nil {
 		s.writeUserStoreError(w, r, err, "", "get user by id failed")
@@ -976,11 +1095,39 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 		s.writeUserStoreError(w, r, err, "cannot demote the last admin user", "update user failed")
 		return
 	}
+	contactChanged := false
+	if req.ContactName != nil {
+		desiredContact := strings.TrimSpace(*req.ContactName)
+		if cs, ok := s.authStore.(store.UserContactScopeStore); ok {
+			if scoped, cErr := cs.SetUserContactName(r.Context(), id, desiredContact); cErr != nil {
+				s.writeUserStoreError(w, r, cErr, "", "update user contact scope failed")
+				return
+			} else if scoped != nil {
+				contactChanged = target.ContactName != scoped.ContactName
+				updated = scoped
+			}
+		} else {
+			writeProblemReq(w, r, http.StatusNotImplemented, "not_implemented", "user contact scope store is not configured")
+			return
+		}
+	}
+	if contactChanged {
+		if bumper, ok := s.authStore.(TokenVersionBumper); ok {
+			if bumpErr := bumper.BumpUserTokenVersion(r.Context(), id); bumpErr != nil && !errors.Is(bumpErr, store.ErrNotFound) {
+				s.logger.Warn("contact scope change token version bump failed",
+					"request_id", RequestIDFromContext(r.Context()),
+					"user_id", id,
+					"err", bumpErr,
+				)
+			}
+		}
+	}
 	updated.PasswordHash = ""
 	s.audit(r.Context(), currentClaims(r).Username, "UPDATE_USER", updated.Username, mustJSON(map[string]any{
 		"id":               updated.ID,
 		"role":             updated.Role,
 		"display_name":     updated.DisplayName,
+		"contact_name":     updated.ContactName,
 		"password_changed": passwordHash != "",
 	}))
 	writeJSON(w, http.StatusOK, updated)
@@ -1029,6 +1176,7 @@ type sseTicketPayload struct {
 	Sub          int64  `json:"sub"`
 	Username     string `json:"u"`
 	Role         string `json:"r"`
+	AuthSource   string `json:"as,omitempty"`
 	TokenVersion int64  `json:"tv,omitempty"`
 	SessionExp   int64  `json:"se,omitempty"`
 	TicketExp    int64  `json:"te"`
@@ -1114,6 +1262,7 @@ func (t *sseTicketStore) Issue(ctx context.Context, c *Claims) (string, time.Tim
 		Sub:          c.Sub,
 		Username:     c.Username,
 		Role:         c.Role,
+		AuthSource:   c.AuthSource,
 		TokenVersion: c.TokenVersion,
 		SessionExp:   c.Exp,
 		TicketExp:    exp.Unix(),
@@ -1198,6 +1347,7 @@ func (t *sseTicketStore) Consume(ctx context.Context, tok string) (*Claims, bool
 		Sub:          p.Sub,
 		Username:     p.Username,
 		Role:         p.Role,
+		AuthSource:   p.AuthSource,
 		TokenVersion: p.TokenVersion,
 		Exp:          p.SessionExp,
 	}, true

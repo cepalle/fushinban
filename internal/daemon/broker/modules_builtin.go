@@ -19,6 +19,13 @@ import (
 func init() {
 	RegisterModuleFactory("audit-log", func() BrokerModule { return &auditLogModule{} })
 	RegisterModuleFactory("json-file", func() BrokerModule { return &jsonFileModule{} })
+	RegisterModuleFactory("status-dat", func() BrokerModule { return &statusDatModule{} })
+	RegisterModuleFactory("nagios-log", func() BrokerModule { return &nagiosLogModule{name: "nagios-log"} })
+	RegisterModuleFactory("simple-log", func() BrokerModule { return &nagiosLogModule{name: "simple-log"} })
+	RegisterModuleFactory("perfdata-file", func() BrokerModule { return &perfdataFileModule{name: "perfdata-file", mode: "both"} })
+	RegisterModuleFactory("service-perfdata", func() BrokerModule { return &perfdataFileModule{name: "service-perfdata", mode: "service"} })
+	RegisterModuleFactory("host-perfdata", func() BrokerModule { return &perfdataFileModule{name: "host-perfdata", mode: "host"} })
+	RegisterModuleFactory("syslog", func() BrokerModule { return &syslogModule{} })
 }
 
 type auditLogModule struct {

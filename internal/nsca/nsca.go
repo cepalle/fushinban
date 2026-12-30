@@ -30,6 +30,9 @@ const (
 	// Non-loopback bindings must enable TLS (TLSConfig) to protect check traffic.
 	DefaultListenAddr = "127.0.0.1:5667"
 
+	// PacketVersion2 is the legacy NSCA v2 protocol version (service checks only).
+	PacketVersion2 = 2
+
 	// PacketVersion3 is the standard NSCA v3 protocol version.
 	PacketVersion3 = 3
 
@@ -39,9 +42,9 @@ const (
 	// InitPacketSize is the 132-byte server init packet (128-byte IV + uint32 timestamp).
 	InitPacketSize = IVSize + 4
 
-	// DataPacketSize is the 720-byte NSCA v3 binary check packet.
-	// Layout (matches C struct data_packet on 32/64-bit platforms):
-	//   [0:2]     int16   packet_version (=3)
+	// DataPacketSize is the 720-byte NSCA v2/v3 binary check packet.
+	// Layout (matches aligned C struct data_packet on 32/64-bit platforms):
+	//   [0:2]     int16   packet_version (2 or 3)
 	//   [2:4]     2 bytes alignment padding
 	//   [4:8]     uint32  crc32 (IEEE over full 720 bytes with [4:8] zeroed)
 	//   [8:12]    uint32  timestamp (big-endian Unix seconds)
@@ -50,10 +53,13 @@ const (
 	//   [78:206]  128B    svc_description (NUL-terminated; empty for host check)
 	//   [206:718] 512B    plugin_output (NUL-terminated)
 	//   [718:720] 2 bytes trailing struct alignment padding
-	DataPacketSize   = 720
-	HostNameSize     = 64
-	ServiceDescSize  = 128
-	PluginOutputSize = 512
+	DataPacketSize = 720
+	// PackedDataPacketSize is the 716-byte packed NSCA v2/v3 binary check packet
+	// (no alignment padding before crc32 or after plugin_output).
+	PackedDataPacketSize = 716
+	HostNameSize         = 64
+	ServiceDescSize      = 128
+	PluginOutputSize     = 512
 
 	// Encryption modes supported by NSCA.
 	EncryptNone = 0
@@ -132,6 +138,10 @@ type Options struct {
 	AllowedCIDRs      []netip.Prefix
 	ReplayCacheSize   int
 	TLSConfig         *tls.Config
+	// LegacyStaticXORIV reuses the connection's base init IV for every XOR packet
+	// instead of deriving per-packet IVs via SHA-256. Enable only when interoperating
+	// with standard multi-packet Nagios send_nsca clients over XOR; prefer TLS with EncryptNone.
+	LegacyStaticXORIV bool
 	OnCheck           func(ctx context.Context, pkt Packet) error
 	Clock             clock.Clock
 	Logger            *slog.Logger
@@ -153,6 +163,7 @@ func NewServer(opts Options) *Server {
 		AllowedCIDRs:      append([]netip.Prefix(nil), opts.AllowedCIDRs...),
 		ReplayCacheSize:   opts.ReplayCacheSize,
 		TLSConfig:         opts.TLSConfig,
+		LegacyStaticXORIV: opts.LegacyStaticXORIV,
 		OnCheck:           opts.OnCheck,
 		Clock:             opts.Clock,
 		Logger:            opts.Logger,
@@ -284,6 +295,9 @@ type Server struct {
 	AllowedCIDRs      []netip.Prefix
 	ReplayCacheSize   int
 	TLSConfig         *tls.Config
+	// LegacyStaticXORIV reuses the connection's base init IV for every XOR packet
+	// for multi-packet compatibility with legacy Nagios send_nsca clients.
+	LegacyStaticXORIV bool
 	OnCheck           func(ctx context.Context, pkt Packet) error
 	Clock             clock.Clock
 	Logger            *slog.Logger
@@ -464,7 +478,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		if s.Encryption == EncryptXOR {
 			mode = "xor"
 		}
-		s.logger().Warn("nsca server running without TLS; traffic is not strongly encrypted", "encryption", mode)
+		s.logger().Warn("nsca server running without TLS; traffic is not strongly encrypted", "encryption", mode, "legacy_static_xor_iv", s.LegacyStaticXORIV)
 	}
 
 	maxConns := s.MaxConnections
@@ -656,20 +670,59 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 			return
 		}
 		var raw [DataPacketSize]byte
-		if _, err := io.ReadFull(conn, raw[:]); err != nil {
-			if !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				s.rejected.Add(1)
-				s.logger().Warn("nsca packet read failed", "remote", conn.RemoteAddr(), "err", err)
+		nRead, readErr := io.ReadFull(conn, raw[:])
+		isPacked := false
+		if readErr != nil {
+			if errors.Is(readErr, io.ErrUnexpectedEOF) && nRead == PackedDataPacketSize {
+				isPacked = true
+			} else {
+				if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, net.ErrClosed) {
+					s.rejected.Add(1)
+					s.logger().Warn("nsca packet read failed", "remote", conn.RemoteAddr(), "err", readErr)
+				}
+				return
 			}
-			return
 		}
 
-		if s.Encryption == EncryptXOR {
-			pktIV := derivePacketIV(baseIV, pktIdx)
-			xorCrypt(raw[:], pktIV[:], s.Password)
+		var (
+			pkt    Packet
+			err    error
+			wireTS uint32
+		)
+		if isPacked {
+			packed := raw[:PackedDataPacketSize]
+			if s.Encryption != EncryptNone {
+				ivToUse := baseIV
+				if !s.LegacyStaticXORIV {
+					d := derivePacketIV(baseIV, pktIdx)
+					ivToUse = d[:]
+				}
+				if decErr := decryptPacketBytes(s.Encryption, packed, ivToUse, s.Password); decErr != nil {
+					s.rejected.Add(1)
+					s.logger().Warn("nsca packet decrypt failed", "remote", conn.RemoteAddr(), "err", decErr)
+					return
+				}
+			}
+			var pArr [PackedDataPacketSize]byte
+			copy(pArr[:], packed)
+			pkt, err = UnmarshalPackedDataPacket(pArr)
+			wireTS = binary.BigEndian.Uint32(pArr[6:10])
+		} else {
+			if s.Encryption != EncryptNone {
+				ivToUse := baseIV
+				if !s.LegacyStaticXORIV {
+					d := derivePacketIV(baseIV, pktIdx)
+					ivToUse = d[:]
+				}
+				if decErr := decryptPacketBytes(s.Encryption, raw[:], ivToUse, s.Password); decErr != nil {
+					s.rejected.Add(1)
+					s.logger().Warn("nsca packet decrypt failed", "remote", conn.RemoteAddr(), "err", decErr)
+					return
+				}
+			}
+			pkt, err = UnmarshalDataPacket(raw)
+			wireTS = binary.BigEndian.Uint32(raw[8:12])
 		}
-
-		pkt, err := UnmarshalDataPacket(raw)
 		if err != nil {
 			if errors.Is(err, ErrInvalidCRC) {
 				s.badCRC.Add(1)
@@ -697,7 +750,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		}
 
 		// Hash canonical decoded fields so padding/post-NUL byte tampering cannot bypass replay protection.
-		rKey := computeReplayKey(pkt, binary.BigEndian.Uint32(raw[8:12]))
+		rKey := computeReplayKey(pkt, wireTS)
 		replayed, recordedExp := s.replayGuard().checkAndReserve(rKey, pktNow, replayWindow)
 		if replayed {
 			s.replayed.Add(1)
@@ -719,10 +772,16 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 				s.replayGuard().rollback(rKey, recordedExp)
 				s.rejected.Add(1)
 				s.logger().Warn("nsca OnCheck handler failed", "host", pkt.HostName, "service", pkt.ServiceDesc, "err", err)
+				if isPacked {
+					return
+				}
 				continue
 			}
 		}
 		s.accepted.Add(1)
+		if isPacked {
+			return
+		}
 	}
 }
 
@@ -770,6 +829,22 @@ func SendBatch(ctx context.Context, addr, password string, encryption int, pkts 
 // using derived per-packet IVs so the XOR keystream is never reused across packets.
 // Batches larger than DefaultMaxPacketsPerConn are chunked across fresh connections.
 func SendBatchWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
+	return sendBatchWithOptions(ctx, addr, password, encryption, tlsCfg, pkts, false)
+}
+
+// SendBatchCompat transmits multiple NSCA v3 packets over a single TCP connection
+// reusing the connection's base IV for every packet (matching legacy send_nsca behavior).
+// Requires the server to run with LegacyStaticXORIV: true when encryption is EncryptXOR.
+func SendBatchCompat(ctx context.Context, addr, password string, encryption int, pkts []Packet) error {
+	return sendBatchWithOptions(ctx, addr, password, encryption, nil, pkts, true)
+}
+
+// SendBatchCompatWithTLS is like SendBatchCompat over an optional TLS connection.
+func SendBatchCompatWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
+	return sendBatchWithOptions(ctx, addr, password, encryption, tlsCfg, pkts, true)
+}
+
+func sendBatchWithOptions(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet, legacyStaticIV bool) error {
 	if err := validateEncryption(encryption); err != nil {
 		return err
 	}
@@ -787,14 +862,14 @@ func SendBatchWithTLS(ctx context.Context, addr, password string, encryption int
 
 	for start := 0; start < len(pkts); start += DefaultMaxPacketsPerConn {
 		end := min(start+DefaultMaxPacketsPerConn, len(pkts))
-		if err := sendChunkWithTLS(ctx, addr, password, encryption, tlsCfg, pkts[start:end]); err != nil {
+		if err := sendChunkWithTLS(ctx, addr, password, encryption, tlsCfg, pkts[start:end], legacyStaticIV); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func sendChunkWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
+func sendChunkWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet, legacyStaticIV bool) error {
 	var (
 		conn net.Conn
 		err  error
@@ -837,9 +912,15 @@ func sendChunkWithTLS(ctx context.Context, addr, password string, encryption int
 		if err != nil {
 			return err
 		}
-		if encryption == EncryptXOR {
-			pktIV := derivePacketIV(baseIV, uint64(idx))
-			xorCrypt(raw[:], pktIV[:], password)
+		if encryption != EncryptNone {
+			ivToUse := baseIV
+			if !legacyStaticIV {
+				d := derivePacketIV(baseIV, uint64(idx))
+				ivToUse = d[:]
+			}
+			if encErr := encryptPacketBytes(encryption, raw[:], ivToUse, password); encErr != nil {
+				return encErr
+			}
 		}
 		if _, err := conn.Write(raw[:]); err != nil {
 			return fmt.Errorf("nsca: write data packet %d: %w", idx, err)
@@ -882,6 +963,16 @@ func derivePacketIV(baseIV []byte, pktIdx uint64) [IVSize]byte {
 // MarshalDataPacket serializes a Packet into the 720-byte NSCA v3 wire format
 // with a valid IEEE CRC32 checksum.
 func MarshalDataPacket(pkt Packet) ([DataPacketSize]byte, error) {
+	return marshalDataPacketVersion(pkt, PacketVersion3)
+}
+
+// MarshalDataPacketV2 serializes a Packet into the 720-byte aligned NSCA v2 wire format
+// with a valid IEEE CRC32 checksum.
+func MarshalDataPacketV2(pkt Packet) ([DataPacketSize]byte, error) {
+	return marshalDataPacketVersion(pkt, PacketVersion2)
+}
+
+func marshalDataPacketVersion(pkt Packet, version uint16) ([DataPacketSize]byte, error) {
 	var raw [DataPacketSize]byte
 	if pkt.HostName == "" {
 		return raw, ErrEmptyHostName
@@ -890,7 +981,7 @@ func MarshalDataPacket(pkt Packet) ([DataPacketSize]byte, error) {
 		return raw, ErrInvalidReturnCode
 	}
 
-	binary.BigEndian.PutUint16(raw[0:2], uint16(PacketVersion3))
+	binary.BigEndian.PutUint16(raw[0:2], version)
 	// Bytes [2:4] are alignment padding (zero).
 	// Bytes [4:8] stay zero while computing CRC32.
 	ts := uint32(pkt.Timestamp.Unix())
@@ -907,8 +998,77 @@ func MarshalDataPacket(pkt Packet) ([DataPacketSize]byte, error) {
 	return raw, nil
 }
 
-// UnmarshalDataPacket validates version, CRC32, return code, and host name,
-// returning the decoded Packet.
+// MarshalPackedDataPacket serializes a Packet into the 716-byte packed NSCA wire format
+// (version 2 or 3, without C struct alignment padding).
+func MarshalPackedDataPacket(pkt Packet, version int) ([PackedDataPacketSize]byte, error) {
+	var raw [PackedDataPacketSize]byte
+	if version != PacketVersion2 && version != PacketVersion3 {
+		return raw, fmt.Errorf("%w: got %d, want %d or %d", ErrInvalidVersion, version, PacketVersion2, PacketVersion3)
+	}
+	if pkt.HostName == "" {
+		return raw, ErrEmptyHostName
+	}
+	if pkt.ReturnCode < 0 || pkt.ReturnCode > 3 {
+		return raw, ErrInvalidReturnCode
+	}
+
+	binary.BigEndian.PutUint16(raw[0:2], uint16(version))
+	// Bytes [2:6] stay zero while computing CRC32.
+	ts := uint32(pkt.Timestamp.Unix())
+	binary.BigEndian.PutUint32(raw[6:10], ts)
+	binary.BigEndian.PutUint16(raw[10:12], uint16(int16(pkt.ReturnCode)))
+
+	copyNullTerminated(raw[12:12+HostNameSize], pkt.HostName)
+	copyNullTerminated(raw[76:76+ServiceDescSize], pkt.ServiceDesc)
+	copyNullTerminated(raw[204:204+PluginOutputSize], pkt.PluginOutput)
+
+	sum := crc32.ChecksumIEEE(raw[:])
+	binary.BigEndian.PutUint32(raw[2:6], sum)
+	return raw, nil
+}
+
+// UnmarshalPackedDataPacket validates version (2 or 3), CRC32, return code, and host name
+// for a 716-byte packed NSCA packet.
+func UnmarshalPackedDataPacket(raw [PackedDataPacketSize]byte) (Packet, error) {
+	var pkt Packet
+
+	gotCRC := binary.BigEndian.Uint32(raw[2:6])
+	var checkCopy [PackedDataPacketSize]byte
+	copy(checkCopy[:], raw[:])
+	binary.BigEndian.PutUint32(checkCopy[2:6], 0)
+	wantCRC := crc32.ChecksumIEEE(checkCopy[:])
+	if gotCRC != wantCRC {
+		return pkt, fmt.Errorf("%w: got 0x%08x, expected 0x%08x", ErrInvalidCRC, gotCRC, wantCRC)
+	}
+
+	version := int16(binary.BigEndian.Uint16(raw[0:2]))
+	if version != PacketVersion2 && version != PacketVersion3 {
+		return pkt, fmt.Errorf("%w: got %d, want %d or %d", ErrInvalidVersion, version, PacketVersion2, PacketVersion3)
+	}
+
+	ts := binary.BigEndian.Uint32(raw[6:10])
+	retCode := int(int16(binary.BigEndian.Uint16(raw[10:12])))
+	if retCode < 0 || retCode > 3 {
+		return pkt, fmt.Errorf("%w: %d", ErrInvalidReturnCode, retCode)
+	}
+
+	host := readNullTerminated(raw[12 : 12+HostNameSize])
+	if host == "" {
+		return pkt, ErrEmptyHostName
+	}
+
+	pkt = Packet{
+		HostName:     host,
+		ServiceDesc:  readNullTerminated(raw[76 : 76+ServiceDescSize]),
+		ReturnCode:   retCode,
+		PluginOutput: readNullTerminated(raw[204 : 204+PluginOutputSize]),
+		Timestamp:    time.Unix(int64(ts), 0).UTC(),
+	}
+	return pkt, nil
+}
+
+// UnmarshalDataPacket validates version (2 or 3), CRC32, return code, and host name,
+// returning the decoded Packet from a 720-byte aligned NSCA packet.
 func UnmarshalDataPacket(raw [DataPacketSize]byte) (Packet, error) {
 	var pkt Packet
 
@@ -922,8 +1082,8 @@ func UnmarshalDataPacket(raw [DataPacketSize]byte) (Packet, error) {
 	}
 
 	version := int16(binary.BigEndian.Uint16(raw[0:2]))
-	if version != PacketVersion3 {
-		return pkt, fmt.Errorf("%w: got %d, want %d", ErrInvalidVersion, version, PacketVersion3)
+	if version != PacketVersion2 && version != PacketVersion3 {
+		return pkt, fmt.Errorf("%w: got %d, want %d or %d", ErrInvalidVersion, version, PacketVersion2, PacketVersion3)
 	}
 
 	ts := binary.BigEndian.Uint32(raw[8:12])
@@ -948,10 +1108,10 @@ func UnmarshalDataPacket(raw [DataPacketSize]byte) (Packet, error) {
 }
 
 func validateEncryption(mode int) error {
-	if mode != EncryptNone && mode != EncryptXOR {
-		return fmt.Errorf("%w: %d", ErrUnsupportedEncryption, mode)
+	if mode == EncryptNone || mode == EncryptXOR || isAESMode(mode) {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("%w: %d", ErrUnsupportedEncryption, mode)
 }
 
 // xorCrypt applies the standard Nagios NSCA ENCRYPT_XOR cipher:

@@ -74,6 +74,40 @@ func ParseExternalCommandWithTime(line string, defaultAuthor string, now time.Ti
 		return parseCustomNotificationCommand(cmdName, args, base, defaultAuthor)
 	case "CHANGE_NORMAL_HOST_CHECK_INTERVAL", "CHANGE_NORMAL_SVC_CHECK_INTERVAL":
 		return parseCheckIntervalCommand(cmdName, args, base)
+	case "ENABLE_NOTIFICATIONS", "DISABLE_NOTIFICATIONS",
+		"START_EXECUTING_SVC_CHECKS", "STOP_EXECUTING_SVC_CHECKS",
+		"START_EXECUTING_HOST_CHECKS", "STOP_EXECUTING_HOST_CHECKS",
+		"START_ACCEPTING_PASSIVE_SVC_CHECKS", "STOP_ACCEPTING_PASSIVE_SVC_CHECKS",
+		"START_ACCEPTING_PASSIVE_HOST_CHECKS", "STOP_ACCEPTING_PASSIVE_HOST_CHECKS",
+		"ENABLE_EVENT_HANDLERS", "DISABLE_EVENT_HANDLERS",
+		"ENABLE_FLAP_DETECTION", "DISABLE_FLAP_DETECTION",
+		"ENABLE_PERFORMANCE_DATA", "DISABLE_PERFORMANCE_DATA",
+		"ENABLE_HOST_FRESHNESS_CHECKS", "DISABLE_HOST_FRESHNESS_CHECKS",
+		"ENABLE_SERVICE_FRESHNESS_CHECKS", "DISABLE_SERVICE_FRESHNESS_CHECKS",
+		"START_OBSESSING_OVER_SVC_CHECKS", "STOP_OBSESSING_OVER_SVC_CHECKS",
+		"START_OBSESSING_OVER_HOST_CHECKS", "STOP_OBSESSING_OVER_HOST_CHECKS",
+		"RESTART_PROGRAM", "SHUTDOWN_PROGRAM":
+		return parseGlobalCommand(cmdName, base)
+	case "ENABLE_HOSTGROUP_HOST_CHECKS", "DISABLE_HOSTGROUP_HOST_CHECKS",
+		"ENABLE_HOSTGROUP_SVC_CHECKS", "DISABLE_HOSTGROUP_SVC_CHECKS",
+		"ENABLE_HOSTGROUP_HOST_NOTIFICATIONS", "DISABLE_HOSTGROUP_HOST_NOTIFICATIONS",
+		"ENABLE_HOSTGROUP_SVC_NOTIFICATIONS", "DISABLE_HOSTGROUP_SVC_NOTIFICATIONS",
+		"SCHEDULE_HOSTGROUP_HOST_CHECKS", "SCHEDULE_HOSTGROUP_SVC_CHECKS",
+		"ENABLE_SERVICEGROUP_SVC_CHECKS", "DISABLE_SERVICEGROUP_SVC_CHECKS",
+		"ENABLE_SERVICEGROUP_SVC_NOTIFICATIONS", "DISABLE_SERVICEGROUP_SVC_NOTIFICATIONS",
+		"SCHEDULE_SERVICEGROUP_SVC_CHECKS", "SCHEDULE_SERVICEGROUP_SVC_DOWNTIME":
+		return parseGroupCommand(cmdName, args, base, defaultAuthor)
+	case "SCHEDULE_AND_PROPAGATE_HOST_DOWNTIME", "SCHEDULE_AND_PROPAGATE_TRIGGERED_HOST_DOWNTIME",
+		"DEL_DOWNTIME_BY_HOST_NAME", "DEL_DOWNTIME_BY_HOSTGROUP_NAME", "DEL_DOWNTIME_BY_START_TIME_COMMENT":
+		return parseExtendedDowntimeCommand(cmdName, args, base, defaultAuthor)
+	case "CHANGE_RETRY_HOST_CHECK_INTERVAL", "CHANGE_RETRY_SVC_CHECK_INTERVAL",
+		"CHANGE_MAX_HOST_CHECK_ATTEMPTS", "CHANGE_MAX_SVC_CHECK_ATTEMPTS",
+		"CHANGE_CUSTOM_HOST_VAR", "CHANGE_CUSTOM_SVC_VAR",
+		"CHANGE_HOST_EVENT_HANDLER", "CHANGE_SVC_EVENT_HANDLER",
+		"CHANGE_GLOBAL_HOST_EVENT_HANDLER", "CHANGE_GLOBAL_SVC_EVENT_HANDLER",
+		"DELAY_HOST_NOTIFICATION", "DELAY_SVC_NOTIFICATION",
+		"SET_HOST_NOTIFICATION_NUMBER", "SET_SVC_NOTIFICATION_NUMBER":
+		return parseAdaptiveCommand(cmdName, args, base)
 	default:
 		return domain.ExternalCommand{}, fmt.Errorf("unsupported external command %q", cmdName)
 	}
@@ -320,7 +354,7 @@ func parseDowntimeCommand(cmdName string, args []string, base domain.ExternalCom
 		if len(args) < 8 || strings.TrimSpace(args[0]) == "" {
 			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<start_time>;<end_time>;<fixed>;<trigger_id>;<duration>;<author>;<comment>", cmdName)
 		}
-		start, end, author, comment, err := parseDowntimeTail(cmdName, args, 1, defaultAuthor)
+		start, end, fixed, triggerID, duration, author, comment, err := parseDowntimeTail(cmdName, args, 1, defaultAuthor)
 		if err != nil {
 			return domain.ExternalCommand{}, err
 		}
@@ -329,6 +363,9 @@ func parseDowntimeCommand(cmdName string, args []string, base domain.ExternalCom
 		base.HostName = strings.TrimSpace(args[0])
 		base.StartTime = &start
 		base.EndTime = &end
+		base.Fixed = &fixed
+		base.TriggerID = triggerID
+		base.Duration = duration
 		base.Author = author
 		base.Comment = comment
 		return base, nil
@@ -336,7 +373,7 @@ func parseDowntimeCommand(cmdName string, args []string, base domain.ExternalCom
 		if len(args) < 8 || strings.TrimSpace(args[0]) == "" {
 			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<start_time>;<end_time>;<fixed>;<trigger_id>;<duration>;<author>;<comment>", cmdName)
 		}
-		start, end, author, comment, err := parseDowntimeTail(cmdName, args, 1, defaultAuthor)
+		start, end, fixed, triggerID, duration, author, comment, err := parseDowntimeTail(cmdName, args, 1, defaultAuthor)
 		if err != nil {
 			return domain.ExternalCommand{}, err
 		}
@@ -345,6 +382,9 @@ func parseDowntimeCommand(cmdName string, args []string, base domain.ExternalCom
 		base.HostName = strings.TrimSpace(args[0])
 		base.StartTime = &start
 		base.EndTime = &end
+		base.Fixed = &fixed
+		base.TriggerID = triggerID
+		base.Duration = duration
 		base.Author = author
 		base.Comment = comment
 		return base, nil
@@ -352,7 +392,7 @@ func parseDowntimeCommand(cmdName string, args []string, base domain.ExternalCom
 		if len(args) < 8 || strings.TrimSpace(args[0]) == "" {
 			return domain.ExternalCommand{}, fmt.Errorf("%s requires <hostgroup_name>;<start_time>;<end_time>;<fixed>;<trigger_id>;<duration>;<author>;<comment>", cmdName)
 		}
-		start, end, author, comment, err := parseDowntimeTail(cmdName, args, 1, defaultAuthor)
+		start, end, fixed, triggerID, duration, author, comment, err := parseDowntimeTail(cmdName, args, 1, defaultAuthor)
 		if err != nil {
 			return domain.ExternalCommand{}, err
 		}
@@ -367,6 +407,9 @@ func parseDowntimeCommand(cmdName string, args []string, base domain.ExternalCom
 		base.HostGroup = strings.TrimSpace(args[0])
 		base.StartTime = &start
 		base.EndTime = &end
+		base.Fixed = &fixed
+		base.TriggerID = triggerID
+		base.Duration = duration
 		base.Author = author
 		base.Comment = comment
 		return base, nil
@@ -374,7 +417,7 @@ func parseDowntimeCommand(cmdName string, args []string, base domain.ExternalCom
 		if len(args) < 9 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
 			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<start_time>;<end_time>;<fixed>;<trigger_id>;<duration>;<author>;<comment>", cmdName)
 		}
-		start, end, author, comment, err := parseDowntimeTail(cmdName, args, 2, defaultAuthor)
+		start, end, fixed, triggerID, duration, author, comment, err := parseDowntimeTail(cmdName, args, 2, defaultAuthor)
 		if err != nil {
 			return domain.ExternalCommand{}, err
 		}
@@ -384,6 +427,9 @@ func parseDowntimeCommand(cmdName string, args []string, base domain.ExternalCom
 		base.ServiceDesc = strings.TrimSpace(args[1])
 		base.StartTime = &start
 		base.EndTime = &end
+		base.Fixed = &fixed
+		base.TriggerID = triggerID
+		base.Duration = duration
 		base.Author = author
 		base.Comment = comment
 		return base, nil
@@ -738,30 +784,40 @@ func parseAckSticky(raw string) (bool, error) {
 	}
 }
 
-func validateDowntimeTriplet(fixed, triggerID, duration string) error {
-	f := strings.TrimSpace(fixed)
-	if f == "0" {
-		return fmt.Errorf("flexible downtime (fixed=0) is not supported")
+func parseDowntimeTriplet(fixedRaw, triggerIDRaw, durationRaw string) (fixed bool, triggerID string, duration time.Duration, err error) {
+	f := strings.TrimSpace(fixedRaw)
+	switch f {
+	case "0":
+		fixed = false
+	case "1":
+		fixed = true
+	default:
+		return false, "", 0, fmt.Errorf("invalid fixed %q (must be 0 or 1)", fixedRaw)
 	}
-	if f != "1" {
-		return fmt.Errorf("invalid fixed %q (must be 1)", fixed)
-	}
-	trig, err := strconv.Atoi(strings.TrimSpace(triggerID))
+	trigStr := strings.TrimSpace(triggerIDRaw)
+	trig, err := strconv.ParseInt(trigStr, 10, 64)
 	if err != nil || trig < 0 {
-		return fmt.Errorf("invalid trigger_id %q (must be non-negative integer)", triggerID)
+		return false, "", 0, fmt.Errorf("invalid trigger_id %q (must be non-negative integer)", triggerIDRaw)
 	}
 	if trig > 0 {
-		return fmt.Errorf("triggered downtime (trigger_id=%d) is not supported", trig)
+		triggerID = strconv.FormatInt(trig, 10)
 	}
-	dur, err := strconv.Atoi(strings.TrimSpace(duration))
+	dur, err := strconv.ParseInt(strings.TrimSpace(durationRaw), 10, 64)
 	if err != nil || dur < 0 {
-		return fmt.Errorf("invalid duration %q (must be non-negative integer)", duration)
+		return false, "", 0, fmt.Errorf("invalid duration %q (must be non-negative integer)", durationRaw)
 	}
-	return nil
+	if !fixed && dur <= 0 {
+		return false, "", 0, fmt.Errorf("flexible downtime (fixed=0) requires duration > 0")
+	}
+	if float64(dur) > maxIntervalSeconds {
+		return false, "", 0, fmt.Errorf("invalid duration %q (exceeds maximum %.0f seconds)", durationRaw, maxIntervalSeconds)
+	}
+	return fixed, triggerID, time.Duration(dur) * time.Second, nil
 }
 
 func isNagiosDowntimeTriplet(fixed, triggerID, duration string) bool {
-	return validateDowntimeTriplet(fixed, triggerID, duration) == nil
+	_, _, _, err := parseDowntimeTriplet(fixed, triggerID, duration)
+	return err == nil
 }
 
 func parseOptionalCheckTime(args []string, idx int) (time.Time, bool, error) {
@@ -775,24 +831,25 @@ func parseOptionalCheckTime(args []string, idx int) (time.Time, bool, error) {
 	return t, true, nil
 }
 
-func parseDowntimeTail(cmdName string, args []string, startIdx int, defaultAuthor string) (start, end time.Time, author, comment string, err error) {
+func parseDowntimeTail(cmdName string, args []string, startIdx int, defaultAuthor string) (start, end time.Time, fixed bool, triggerID string, duration time.Duration, author, comment string, err error) {
 	start, err = parseUnixTime(args[startIdx], "start_time")
 	if err != nil {
-		return time.Time{}, time.Time{}, "", "", fmt.Errorf("%s: %w", cmdName, err)
+		return time.Time{}, time.Time{}, false, "", 0, "", "", fmt.Errorf("%s: %w", cmdName, err)
 	}
 	end, err = parseUnixTime(args[startIdx+1], "end_time")
 	if err != nil {
-		return time.Time{}, time.Time{}, "", "", fmt.Errorf("%s: %w", cmdName, err)
+		return time.Time{}, time.Time{}, false, "", 0, "", "", fmt.Errorf("%s: %w", cmdName, err)
 	}
 	if !end.After(start) {
-		return time.Time{}, time.Time{}, "", "", fmt.Errorf("%s: end_time must be after start_time", cmdName)
+		return time.Time{}, time.Time{}, false, "", 0, "", "", fmt.Errorf("%s: end_time must be after start_time", cmdName)
 	}
-	if err = validateDowntimeTriplet(args[startIdx+2], args[startIdx+3], args[startIdx+4]); err != nil {
-		return time.Time{}, time.Time{}, "", "", fmt.Errorf("%s: %w", cmdName, err)
+	fixed, triggerID, duration, err = parseDowntimeTriplet(args[startIdx+2], args[startIdx+3], args[startIdx+4])
+	if err != nil {
+		return time.Time{}, time.Time{}, false, "", 0, "", "", fmt.Errorf("%s: %w", cmdName, err)
 	}
 	author = defaultStr(strings.TrimSpace(args[startIdx+5]), defaultAuthor)
 	comment = strings.TrimSpace(strings.Join(args[startIdx+6:], ";"))
-	return start, end, author, comment, nil
+	return start, end, fixed, triggerID, duration, author, comment, nil
 }
 
 func hostSvcToggleKind(cmdName string) domain.ExternalCommandKind {
@@ -824,4 +881,406 @@ func parseIntervalUnits(raw string) (float64, error) {
 		return 0, fmt.Errorf("invalid check_interval %q (must be finite and <= %.0f units)", raw, maxIntervalSeconds)
 	}
 	return v, nil
+}
+
+var globalCommandKinds = map[string]domain.ExternalCommandKind{
+	"ENABLE_NOTIFICATIONS":                domain.CmdEnableGlobalNotifications,
+	"DISABLE_NOTIFICATIONS":               domain.CmdDisableGlobalNotifications,
+	"START_EXECUTING_SVC_CHECKS":          domain.CmdStartExecutingSvcChecks,
+	"STOP_EXECUTING_SVC_CHECKS":           domain.CmdStopExecutingSvcChecks,
+	"START_EXECUTING_HOST_CHECKS":         domain.CmdStartExecutingHostChecks,
+	"STOP_EXECUTING_HOST_CHECKS":          domain.CmdStopExecutingHostChecks,
+	"START_ACCEPTING_PASSIVE_SVC_CHECKS":  domain.CmdStartAcceptingPassiveSvcChecks,
+	"STOP_ACCEPTING_PASSIVE_SVC_CHECKS":   domain.CmdStopAcceptingPassiveSvcChecks,
+	"START_ACCEPTING_PASSIVE_HOST_CHECKS": domain.CmdStartAcceptingPassiveHostChecks,
+	"STOP_ACCEPTING_PASSIVE_HOST_CHECKS":  domain.CmdStopAcceptingPassiveHostChecks,
+	"ENABLE_EVENT_HANDLERS":               domain.CmdEnableGlobalEventHandlers,
+	"DISABLE_EVENT_HANDLERS":              domain.CmdDisableGlobalEventHandlers,
+	"ENABLE_FLAP_DETECTION":               domain.CmdEnableGlobalFlapDetection,
+	"DISABLE_FLAP_DETECTION":              domain.CmdDisableGlobalFlapDetection,
+	"ENABLE_PERFORMANCE_DATA":             domain.CmdEnablePerformanceData,
+	"DISABLE_PERFORMANCE_DATA":            domain.CmdDisablePerformanceData,
+	"ENABLE_HOST_FRESHNESS_CHECKS":        domain.CmdEnableHostFreshnessChecks,
+	"DISABLE_HOST_FRESHNESS_CHECKS":       domain.CmdDisableHostFreshnessChecks,
+	"ENABLE_SERVICE_FRESHNESS_CHECKS":     domain.CmdEnableServiceFreshnessChecks,
+	"DISABLE_SERVICE_FRESHNESS_CHECKS":    domain.CmdDisableServiceFreshnessChecks,
+	"START_OBSESSING_OVER_SVC_CHECKS":     domain.CmdStartObsessingSvcChecks,
+	"STOP_OBSESSING_OVER_SVC_CHECKS":      domain.CmdStopObsessingSvcChecks,
+	"START_OBSESSING_OVER_HOST_CHECKS":    domain.CmdStartObsessingHostChecks,
+	"STOP_OBSESSING_OVER_HOST_CHECKS":     domain.CmdStopObsessingHostChecks,
+	"RESTART_PROGRAM":                     domain.CmdRestartProgram,
+	"SHUTDOWN_PROGRAM":                    domain.CmdShutdownProgram,
+}
+
+func parseGlobalCommand(cmdName string, base domain.ExternalCommand) (domain.ExternalCommand, error) {
+	kind, ok := globalCommandKinds[cmdName]
+	if !ok {
+		return domain.ExternalCommand{}, fmt.Errorf("unsupported global command %q", cmdName)
+	}
+	base.Kind = kind
+	return base, nil
+}
+
+func parseGroupCommand(cmdName string, args []string, base domain.ExternalCommand, defaultAuthor string) (domain.ExternalCommand, error) {
+	if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+		return domain.ExternalCommand{}, fmt.Errorf("%s requires group name", cmdName)
+	}
+	group := strings.TrimSpace(args[0])
+	switch cmdName {
+	case "SCHEDULE_SERVICEGROUP_SVC_DOWNTIME":
+		if len(args) < 8 {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <servicegroup_name>;<start_time>;<end_time>;<fixed>;<trigger_id>;<duration>;<author>;<comment>", cmdName)
+		}
+		start, end, fixed, triggerID, duration, author, comment, err := parseDowntimeTail(cmdName, args, 1, defaultAuthor)
+		if err != nil {
+			return domain.ExternalCommand{}, err
+		}
+		base.Kind = domain.CmdScheduleServicegroupDowntime
+		base.ObjectType = domain.ObjectService
+		base.ServiceGroup = group
+		base.StartTime = &start
+		base.EndTime = &end
+		base.Fixed = &fixed
+		base.TriggerID = triggerID
+		base.Duration = duration
+		base.Author = author
+		base.Comment = comment
+		return base, nil
+	case "SCHEDULE_HOSTGROUP_HOST_CHECKS", "SCHEDULE_HOSTGROUP_SVC_CHECKS":
+		base.Kind = domain.CmdScheduleHostgroupChecks
+		base.HostGroup = group
+		if cmdName == "SCHEDULE_HOSTGROUP_SVC_CHECKS" {
+			base.ObjectType = domain.ObjectService
+			base.IncludeServices = true
+		} else {
+			base.ObjectType = domain.ObjectHost
+		}
+		if t, ok, err := parseOptionalCheckTime(args, 1); err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		} else if ok {
+			base.StartTime = &t
+		}
+		return base, nil
+	case "SCHEDULE_SERVICEGROUP_SVC_CHECKS":
+		base.Kind = domain.CmdScheduleServicegroupChecks
+		base.ObjectType = domain.ObjectService
+		base.ServiceGroup = group
+		if t, ok, err := parseOptionalCheckTime(args, 1); err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		} else if ok {
+			base.StartTime = &t
+		}
+		return base, nil
+	case "ENABLE_HOSTGROUP_HOST_CHECKS", "ENABLE_HOSTGROUP_SVC_CHECKS":
+		base.Kind = domain.CmdEnableHostgroupChecks
+		base.HostGroup = group
+		if cmdName == "ENABLE_HOSTGROUP_SVC_CHECKS" {
+			base.ObjectType = domain.ObjectService
+			base.IncludeServices = true
+		} else {
+			base.ObjectType = domain.ObjectHost
+		}
+		return base, nil
+	case "DISABLE_HOSTGROUP_HOST_CHECKS", "DISABLE_HOSTGROUP_SVC_CHECKS":
+		base.Kind = domain.CmdDisableHostgroupChecks
+		base.HostGroup = group
+		if cmdName == "DISABLE_HOSTGROUP_SVC_CHECKS" {
+			base.ObjectType = domain.ObjectService
+			base.IncludeServices = true
+		} else {
+			base.ObjectType = domain.ObjectHost
+		}
+		return base, nil
+	case "ENABLE_HOSTGROUP_HOST_NOTIFICATIONS", "ENABLE_HOSTGROUP_SVC_NOTIFICATIONS":
+		base.Kind = domain.CmdEnableHostgroupNotifications
+		base.HostGroup = group
+		if cmdName == "ENABLE_HOSTGROUP_SVC_NOTIFICATIONS" {
+			base.ObjectType = domain.ObjectService
+			base.IncludeServices = true
+		} else {
+			base.ObjectType = domain.ObjectHost
+		}
+		return base, nil
+	case "DISABLE_HOSTGROUP_HOST_NOTIFICATIONS", "DISABLE_HOSTGROUP_SVC_NOTIFICATIONS":
+		base.Kind = domain.CmdDisableHostgroupNotifications
+		base.HostGroup = group
+		if cmdName == "DISABLE_HOSTGROUP_SVC_NOTIFICATIONS" {
+			base.ObjectType = domain.ObjectService
+			base.IncludeServices = true
+		} else {
+			base.ObjectType = domain.ObjectHost
+		}
+		return base, nil
+	case "ENABLE_SERVICEGROUP_SVC_CHECKS":
+		base.Kind = domain.CmdEnableServicegroupChecks
+		base.ObjectType = domain.ObjectService
+		base.ServiceGroup = group
+		return base, nil
+	case "DISABLE_SERVICEGROUP_SVC_CHECKS":
+		base.Kind = domain.CmdDisableServicegroupChecks
+		base.ObjectType = domain.ObjectService
+		base.ServiceGroup = group
+		return base, nil
+	case "ENABLE_SERVICEGROUP_SVC_NOTIFICATIONS":
+		base.Kind = domain.CmdEnableServicegroupNotifications
+		base.ObjectType = domain.ObjectService
+		base.ServiceGroup = group
+		return base, nil
+	default: // DISABLE_SERVICEGROUP_SVC_NOTIFICATIONS
+		base.Kind = domain.CmdDisableServicegroupNotifications
+		base.ObjectType = domain.ObjectService
+		base.ServiceGroup = group
+		return base, nil
+	}
+}
+
+func parseExtendedDowntimeCommand(cmdName string, args []string, base domain.ExternalCommand, defaultAuthor string) (domain.ExternalCommand, error) {
+	switch cmdName {
+	case "SCHEDULE_AND_PROPAGATE_HOST_DOWNTIME", "SCHEDULE_AND_PROPAGATE_TRIGGERED_HOST_DOWNTIME":
+		if len(args) < 8 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<start_time>;<end_time>;<fixed>;<trigger_id>;<duration>;<author>;<comment>", cmdName)
+		}
+		start, end, fixed, triggerID, duration, author, comment, err := parseDowntimeTail(cmdName, args, 1, defaultAuthor)
+		if err != nil {
+			return domain.ExternalCommand{}, err
+		}
+		base.Kind = domain.CmdScheduleAndPropagateHostDowntime
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.StartTime = &start
+		base.EndTime = &end
+		base.Fixed = &fixed
+		base.TriggerID = triggerID
+		base.Duration = duration
+		base.Propagate = true
+		base.Author = author
+		base.Comment = comment
+		if cmdName == "SCHEDULE_AND_PROPAGATE_TRIGGERED_HOST_DOWNTIME" {
+			base.IncludeServices = true
+		}
+		return base, nil
+	case "DEL_DOWNTIME_BY_HOST_NAME":
+		if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>[;<service_description>;<start_time>;<comment>]", cmdName)
+		}
+		base.Kind = domain.CmdDelDowntimeByHostName
+		base.HostName = strings.TrimSpace(args[0])
+		base.ObjectType = domain.ObjectHost
+		if len(args) >= 2 && strings.TrimSpace(args[1]) != "" {
+			base.ServiceDesc = strings.TrimSpace(args[1])
+			base.ObjectType = domain.ObjectService
+		}
+		if t, ok, err := parseOptionalCheckTime(args, 2); err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		} else if ok {
+			base.StartTime = &t
+		}
+		if len(args) >= 4 {
+			base.Comment = strings.TrimSpace(strings.Join(args[3:], ";"))
+		}
+		return base, nil
+	case "DEL_DOWNTIME_BY_HOSTGROUP_NAME":
+		if len(args) < 1 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <hostgroup_name>[;<host_name>;<service_description>;<start_time>;<comment>]", cmdName)
+		}
+		base.Kind = domain.CmdDelDowntimeByHostgroupName
+		base.HostGroup = strings.TrimSpace(args[0])
+		if len(args) >= 2 {
+			base.HostName = strings.TrimSpace(args[1])
+		}
+		if len(args) >= 3 {
+			base.ServiceDesc = strings.TrimSpace(args[2])
+		}
+		if t, ok, err := parseOptionalCheckTime(args, 3); err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		} else if ok {
+			base.StartTime = &t
+		}
+		if len(args) >= 5 {
+			base.Comment = strings.TrimSpace(strings.Join(args[4:], ";"))
+		}
+		return base, nil
+	default: // DEL_DOWNTIME_BY_START_TIME_COMMENT
+		if len(args) < 1 {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <start_time>[;<comment>]", cmdName)
+		}
+		base.Kind = domain.CmdDelDowntimeByStartTimeComment
+		if t, ok, err := parseOptionalCheckTime(args, 0); err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		} else if ok {
+			base.StartTime = &t
+		}
+		if len(args) >= 2 {
+			base.Comment = strings.TrimSpace(strings.Join(args[1:], ";"))
+		}
+		if base.StartTime == nil && base.Comment == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires start_time or comment", cmdName)
+		}
+		return base, nil
+	}
+}
+
+func parseAdaptiveCommand(cmdName string, args []string, base domain.ExternalCommand) (domain.ExternalCommand, error) {
+	switch cmdName {
+	case "CHANGE_RETRY_HOST_CHECK_INTERVAL":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<check_interval>", cmdName)
+		}
+		u, err := parseIntervalUnits(args[1])
+		if err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		}
+		base.Kind = domain.CmdChangeRetryCheckInterval
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.IntervalUnits = u
+		return base, nil
+	case "CHANGE_RETRY_SVC_CHECK_INTERVAL":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<check_interval>", cmdName)
+		}
+		u, err := parseIntervalUnits(args[2])
+		if err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		}
+		base.Kind = domain.CmdChangeRetryCheckInterval
+		base.ObjectType = domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.IntervalUnits = u
+		return base, nil
+	case "CHANGE_MAX_HOST_CHECK_ATTEMPTS":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<check_attempts>", cmdName)
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(args[1]))
+		if err != nil || n < 1 || n > 1000 {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: invalid max_attempts %q", cmdName, args[1])
+		}
+		base.Kind = domain.CmdChangeMaxCheckAttempts
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.MaxAttempts = n
+		return base, nil
+	case "CHANGE_MAX_SVC_CHECK_ATTEMPTS":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<check_attempts>", cmdName)
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(args[2]))
+		if err != nil || n < 1 || n > 1000 {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: invalid max_attempts %q", cmdName, args[2])
+		}
+		base.Kind = domain.CmdChangeMaxCheckAttempts
+		base.ObjectType = domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.MaxAttempts = n
+		return base, nil
+	case "CHANGE_CUSTOM_HOST_VAR":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<varname>;<varvalue>", cmdName)
+		}
+		base.Kind = domain.CmdChangeCustomVar
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.VarName = strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(args[1]), "_"))
+		base.VarValue = strings.Join(args[2:], ";")
+		return base, nil
+	case "CHANGE_CUSTOM_SVC_VAR":
+		if len(args) < 4 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<varname>;<varvalue>", cmdName)
+		}
+		base.Kind = domain.CmdChangeCustomVar
+		base.ObjectType = domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.VarName = strings.ToUpper(strings.TrimPrefix(strings.TrimSpace(args[2]), "_"))
+		base.VarValue = strings.Join(args[3:], ";")
+		return base, nil
+	case "CHANGE_HOST_EVENT_HANDLER":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<event_handler_command>", cmdName)
+		}
+		base.Kind = domain.CmdChangeEventHandler
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.CommandName = strings.TrimSpace(strings.Join(args[1:], ";"))
+		return base, nil
+	case "CHANGE_SVC_EVENT_HANDLER":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<event_handler_command>", cmdName)
+		}
+		base.Kind = domain.CmdChangeEventHandler
+		base.ObjectType = domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.CommandName = strings.TrimSpace(strings.Join(args[2:], ";"))
+		return base, nil
+	case "CHANGE_GLOBAL_HOST_EVENT_HANDLER", "CHANGE_GLOBAL_SVC_EVENT_HANDLER":
+		if len(args) < 1 {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <event_handler_command>", cmdName)
+		}
+		base.Kind = domain.CmdChangeGlobalEventHandler
+		if cmdName == "CHANGE_GLOBAL_HOST_EVENT_HANDLER" {
+			base.ObjectType = domain.ObjectHost
+		} else {
+			base.ObjectType = domain.ObjectService
+		}
+		base.CommandName = strings.TrimSpace(strings.Join(args, ";"))
+		return base, nil
+	case "DELAY_HOST_NOTIFICATION":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<notification_time>", cmdName)
+		}
+		t, err := parseUnixTime(args[1], "notification_time")
+		if err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		}
+		base.Kind = domain.CmdDelayNotification
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.DelayUntil = &t
+		return base, nil
+	case "DELAY_SVC_NOTIFICATION":
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<notification_time>", cmdName)
+		}
+		t, err := parseUnixTime(args[2], "notification_time")
+		if err != nil {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: %w", cmdName, err)
+		}
+		base.Kind = domain.CmdDelayNotification
+		base.ObjectType = domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.DelayUntil = &t
+		return base, nil
+	case "SET_HOST_NOTIFICATION_NUMBER":
+		if len(args) < 2 || strings.TrimSpace(args[0]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<notification_number>", cmdName)
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(args[1]))
+		if err != nil || n < 0 {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: invalid notification_number %q", cmdName, args[1])
+		}
+		base.Kind = domain.CmdSetNotificationNumber
+		base.ObjectType = domain.ObjectHost
+		base.HostName = strings.TrimSpace(args[0])
+		base.NotifNumber = n
+		return base, nil
+	default: // SET_SVC_NOTIFICATION_NUMBER
+		if len(args) < 3 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
+			return domain.ExternalCommand{}, fmt.Errorf("%s requires <host_name>;<service_description>;<notification_number>", cmdName)
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(args[2]))
+		if err != nil || n < 0 {
+			return domain.ExternalCommand{}, fmt.Errorf("%s: invalid notification_number %q", cmdName, args[2])
+		}
+		base.Kind = domain.CmdSetNotificationNumber
+		base.ObjectType = domain.ObjectService
+		base.HostName = strings.TrimSpace(args[0])
+		base.ServiceDesc = strings.TrimSpace(args[1])
+		base.NotifNumber = n
+		return base, nil
+	}
 }
