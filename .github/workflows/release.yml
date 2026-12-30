@@ -249,7 +249,9 @@ jobs:
             --set rpcTLS.enabled=true \
             --set networkPolicy.enabled=true \
             --set receiver.nsca.enabled=true \
-            --set receiver.nsca.password=release-verify-nsca-pass > /tmp/release-rendered.yaml
+            --set receiver.nsca.password=release-verify-nsca-pass \
+            --set receiver.nsca.tls.enabled=true \
+            --set receiver.nsca.tls.secretName=shinken-nsca-tls > /tmp/release-rendered.yaml
           kubeconform -strict -summary /tmp/release-rendered.yaml
 
   version:
