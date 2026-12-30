@@ -6,6 +6,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	defaultWaitTimeout = 30 * time.Second
+	maxWaitTimeout     = 30 * time.Second
 )
 
 type sortSpec struct {
@@ -15,9 +21,12 @@ type sortSpec struct {
 
 type parsedQuery struct {
 	table          string
+	commandLine    string
 	columns        []string
 	filters        []filterNode
 	stats          []filterNode
+	statsSpecs     []statsAggSpec
+	statsGroupBy   []string
 	sorts          []sortSpec
 	limit          int
 	offset         int
@@ -28,6 +37,15 @@ type parsedQuery struct {
 	columnHeaders  bool
 	hasSeparators  bool
 	separators     [4]byte
+	authUser       string
+	localTime      int64
+	hasLocalTime   bool
+	waitObject     string
+	waitTrigger    string
+	waitConditions []filterNode
+	waitTimeout    time.Duration
+	hasWaitTimeout bool
+	hasWait        bool
 }
 
 func parseQuery(raw string) (parsedQuery, error) {
@@ -46,7 +64,15 @@ func parseQuery(raw string) (parsedQuery, error) {
 		if line == "" {
 			continue
 		}
-		if q.table == "" {
+		if q.table == "" && q.commandLine == "" {
+			if len(line) >= 8 && strings.EqualFold(line[:8], "COMMAND ") {
+				cmdLine := strings.TrimSpace(line[8:])
+				if cmdLine == "" {
+					return q, badQuery("empty COMMAND line")
+				}
+				q.commandLine = cmdLine
+				continue
+			}
 			if len(line) < 4 || !strings.EqualFold(line[:4], "GET ") {
 				return q, badQuery("expected GET <table>, got %q", line)
 			}
@@ -107,12 +133,15 @@ func parseQuery(raw string) (parsedQuery, error) {
 			if filterClauses+statsClauses >= maxQueryFilters {
 				return q, badQuery("too many Filter/Stats clauses (max %d)", maxQueryFilters)
 			}
-			node, err := parseLeafFilter(val)
+			sp, err := parseStatsSpec(val)
 			if err != nil {
 				return q, err
 			}
 			statsClauses++
-			q.stats = append(q.stats, node)
+			q.statsSpecs = append(q.statsSpecs, sp)
+			if sp.fn == "" {
+				q.stats = append(q.stats, sp.filter)
+			}
 
 		case "statsand":
 			var err error
@@ -120,6 +149,7 @@ func parseQuery(raw string) (parsedQuery, error) {
 			if err != nil {
 				return q, err
 			}
+			q.statsSpecs = syncStatsStackOp(q.statsSpecs, q.stats)
 
 		case "statsor":
 			var err error
@@ -127,16 +157,7 @@ func parseQuery(raw string) (parsedQuery, error) {
 			if err != nil {
 				return q, err
 			}
-
-		case "negate":
-			if val != "" {
-				return q, badQuery("Negate header takes no argument, got %q", val)
-			}
-			var err error
-			q.filters, err = negateFilterStack(q.filters, "Negate")
-			if err != nil {
-				return q, err
-			}
+			q.statsSpecs = syncStatsStackOp(q.statsSpecs, q.stats)
 
 		case "statsnegate":
 			if val != "" {
@@ -147,6 +168,93 @@ func parseQuery(raw string) (parsedQuery, error) {
 			if err != nil {
 				return q, err
 			}
+			q.statsSpecs = syncStatsStackOp(q.statsSpecs, q.stats)
+
+		case "statsgroupby":
+			cols := strings.Fields(val)
+			if len(cols) == 0 {
+				return q, badQuery("empty StatsGroupBy header")
+			}
+			if len(cols) > maxQueryColumns {
+				return q, badQuery("too many StatsGroupBy columns (max %d)", maxQueryColumns)
+			}
+			q.statsGroupBy = nil
+			for _, c := range cols {
+				q.statsGroupBy = append(q.statsGroupBy, strings.ToLower(c))
+			}
+
+		case "authuser":
+			q.authUser = strings.TrimSpace(val)
+
+		case "localtime":
+			ts, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || ts < 0 {
+				return q, badQuery("invalid Localtime %q", val)
+			}
+			q.localTime = ts
+			q.hasLocalTime = true
+
+		case "waitobject":
+			if val == "" {
+				return q, badQuery("empty WaitObject header")
+			}
+			q.waitObject = val
+			q.hasWait = true
+
+		case "waittrigger":
+			tr := strings.ToLower(val)
+			switch tr {
+			case "all", "check", "state", "downtime", "comment", "command", "program", "eventhandler", "notification", "flapping":
+				q.waitTrigger = tr
+				q.hasWait = true
+			default:
+				return q, badQuery("unsupported WaitTrigger %q", val)
+			}
+
+		case "waitcondition":
+			if len(q.waitConditions) >= maxQueryFilters {
+				return q, badQuery("too many WaitCondition clauses (max %d)", maxQueryFilters)
+			}
+			node, err := parseLeafFilter(val)
+			if err != nil {
+				return q, err
+			}
+			q.waitConditions = append(q.waitConditions, node)
+			q.hasWait = true
+
+		case "waitconditionand", "waitconditionor":
+			op := "and"
+			if key == "waitconditionor" {
+				op = "or"
+			}
+			var err error
+			q.waitConditions, err = combineFilterStack(q.waitConditions, op, val)
+			if err != nil {
+				return q, err
+			}
+
+		case "waitconditionnegate":
+			if val != "" {
+				return q, badQuery("WaitConditionNegate header takes no argument, got %q", val)
+			}
+			var err error
+			q.waitConditions, err = negateFilterStack(q.waitConditions, "WaitConditionNegate")
+			if err != nil {
+				return q, err
+			}
+
+		case "waittimeout":
+			ms, err := strconv.ParseInt(val, 10, 64)
+			if err != nil || ms < 0 {
+				return q, badQuery("invalid WaitTimeout %q (expected non-negative milliseconds)", val)
+			}
+			d := time.Duration(ms) * time.Millisecond
+			if d > maxWaitTimeout {
+				d = maxWaitTimeout
+			}
+			q.waitTimeout = d
+			q.hasWaitTimeout = true
+			q.hasWait = true
 
 		case "sort":
 			if len(q.sorts) >= maxQueryColumns {
@@ -183,10 +291,10 @@ func parseQuery(raw string) (parsedQuery, error) {
 		case "outputformat":
 			fmtVal := strings.ToLower(val)
 			switch fmtVal {
-			case "json", "csv":
+			case "json", "csv", "wrapped_json", "python3":
 				q.outputFormat = fmtVal
 			default:
-				return q, badQuery("unsupported OutputFormat %q (supported: json, csv)", val)
+				return q, badQuery("unsupported OutputFormat %q (supported: json, csv, wrapped_json, python3)", val)
 			}
 
 		case "responseheader":
@@ -224,14 +332,37 @@ func parseQuery(raw string) (parsedQuery, error) {
 				return q, badQuery("unsupported ColumnHeaders %q (supported: on, off)", val)
 			}
 
+		case "negate":
+			if val != "" {
+				return q, badQuery("Negate header takes no argument, got %q", val)
+			}
+			var err error
+			q.filters, err = negateFilterStack(q.filters, "Negate")
+			if err != nil {
+				return q, err
+			}
+
 		default:
 			return q, badQuery("unsupported livestatus header %q", key)
 		}
 	}
-	if q.table == "" {
+	if q.table == "" && q.commandLine == "" {
 		return q, badQuery("empty livestatus query")
 	}
 	return q, nil
+}
+
+func syncStatsStackOp(specs []statsAggSpec, filterStack []filterNode) []statsAggSpec {
+	out := make([]statsAggSpec, 0, len(specs)+len(filterStack))
+	for _, sp := range specs {
+		if sp.fn != "" {
+			out = append(out, sp)
+		}
+	}
+	for _, f := range filterStack {
+		out = append(out, statsAggSpec{filter: f})
+	}
+	return out
 }
 
 func parseLeafFilter(raw string) (leafFilter, error) {

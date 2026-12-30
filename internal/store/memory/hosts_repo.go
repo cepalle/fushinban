@@ -236,9 +236,22 @@ func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCurs
 		}
 	}
 
+	var allowedHosts map[string]struct{}
+	if f.AllowedHosts != nil {
+		allowedHosts = make(map[string]struct{}, len(f.AllowedHosts))
+		for _, hn := range f.AllowedHosts {
+			allowedHosts[hn] = struct{}{}
+		}
+	}
+
 	s.stateMu.RLock()
 	stubs := make([]hostSortStub, 0, min(len(s.hosts), 1024))
 	for name, h := range s.hosts {
+		if allowedHosts != nil {
+			if _, ok := allowedHosts[name]; !ok {
+				continue
+			}
+		}
 		if hasStateFilter && h.State != filterState {
 			continue
 		}

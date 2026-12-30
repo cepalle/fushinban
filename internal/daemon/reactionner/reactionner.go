@@ -36,6 +36,7 @@ type argsNotifier interface {
 type Options struct {
 	Name         string
 	Realm        string
+	Tags         []string
 	Address      string
 	Port         int
 	Token        string
@@ -334,6 +335,7 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedUR
 		ReactionnerName: d.opts.Name,
 		InstanceID:      d.instanceID,
 		Realm:           d.opts.Realm,
+		Tags:            d.opts.Tags,
 		Max:             maxLease,
 		WaitMs:          int(waitDur.Milliseconds()),
 		LeaderEpoch:     le,

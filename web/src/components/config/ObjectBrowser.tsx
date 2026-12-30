@@ -18,6 +18,7 @@ import { ModulationsTab } from './tabs/ModulationsTab';
 import { DiscoveryRulesTab } from './tabs/DiscoveryRulesTab';
 import { RealmsTab } from './tabs/RealmsTab';
 import { DepsEscalationsTab } from './tabs/DepsEscalationsTab';
+import { HostGroupsTab, ServiceGroupsTab } from './tabs/GroupsTab';
 
 interface Props {
   cfg: ConfigObjectsResponse | undefined;
@@ -30,6 +31,8 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
 
   const hosts = useMemo(() => cfg?.hosts ?? [], [cfg?.hosts]);
   const services = useMemo(() => cfg?.services ?? [], [cfg?.services]);
+  const hostGroups = useMemo(() => cfg?.host_groups ?? [], [cfg?.host_groups]);
+  const serviceGroups = useMemo(() => cfg?.service_groups ?? [], [cfg?.service_groups]);
   const commands = useMemo(() => cfg?.commands ?? [], [cfg?.commands]);
   const timePeriods = useMemo(() => cfg?.time_periods ?? [], [cfg?.time_periods]);
   const contacts = useMemo(() => cfg?.contacts ?? [], [cfg?.contacts]);
@@ -46,15 +49,19 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
   const realms = useMemo(() => cfg?.realms ?? [], [cfg?.realms]);
   const hostDeps = useMemo(() => cfg?.host_dependencies ?? [], [cfg?.host_dependencies]);
   const serviceDeps = useMemo(() => cfg?.service_dependencies ?? [], [cfg?.service_dependencies]);
+  const hostEscs = useMemo(() => cfg?.host_escalations ?? [], [cfg?.host_escalations]);
   const serviceEscs = useMemo(() => cfg?.service_escalations ?? [], [cfg?.service_escalations]);
 
   const totalModulations =
     checkMods.length + resultMods.length + biMods.length + macroMods.length;
-  const totalDepsEscs = hostDeps.length + serviceDeps.length + serviceEscs.length;
+  const totalDepsEscs =
+    hostDeps.length + serviceDeps.length + hostEscs.length + serviceEscs.length;
 
   const tabs: Array<{ id: BrowserTab; label: string; count: number }> = [
     { id: 'hosts', label: 'Hosts', count: hosts.length },
     { id: 'services', label: 'Services', count: services.length },
+    { id: 'host_groups', label: 'Hostgroups', count: hostGroups.length },
+    { id: 'service_groups', label: 'Servicegroups', count: serviceGroups.length },
     { id: 'commands', label: 'Commands', count: commands.length },
     { id: 'time_periods', label: 'TimePeriods', count: timePeriods.length },
     { id: 'contacts', label: 'Contacts', count: contacts.length },
@@ -110,6 +117,31 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
           )
         : [],
     [activeTab, services, q],
+  );
+
+  const filteredHostGroups = useMemo(
+    () =>
+      activeTab === 'host_groups'
+        ? hostGroups.filter((g) =>
+            matchesSearch(q, [g.name, g.alias, g.members, g.hostgroup_members]),
+          )
+        : [],
+    [activeTab, hostGroups, q],
+  );
+
+  const filteredServiceGroups = useMemo(
+    () =>
+      activeTab === 'service_groups'
+        ? serviceGroups.filter((g) =>
+            matchesSearch(q, [
+              g.name,
+              g.alias,
+              g.servicegroup_members,
+              ...(g.members?.map((m) => `${m.host_name} ${m.description}`) ?? []),
+            ]),
+          )
+        : [],
+    [activeTab, serviceGroups, q],
   );
 
   const filteredCommands = useMemo(
@@ -290,6 +322,22 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
     [activeTab, serviceDeps, q],
   );
 
+  const filteredHostEscs = useMemo(
+    () =>
+      activeTab === 'deps_escalations'
+        ? hostEscs.filter((e) =>
+            matchesSearch(q, [
+              e.host_name,
+              e.escalation_period,
+              e.escalation_options,
+              e.contacts,
+              e.contact_groups,
+            ]),
+          )
+        : [],
+    [activeTab, hostEscs, q],
+  );
+
   const filteredServiceEscs = useMemo(
     () =>
       activeTab === 'deps_escalations'
@@ -374,6 +422,10 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
               return <HostsTab items={filteredHosts} />;
             case 'services':
               return <ServicesTab items={filteredServices} />;
+            case 'host_groups':
+              return <HostGroupsTab items={filteredHostGroups} />;
+            case 'service_groups':
+              return <ServiceGroupsTab items={filteredServiceGroups} />;
             case 'commands':
               return <CommandsTab items={filteredCommands} />;
             case 'time_periods':
@@ -405,6 +457,7 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
                 <DepsEscalationsTab
                   hostDeps={filteredHostDeps}
                   serviceDeps={filteredServiceDeps}
+                  hostEscs={filteredHostEscs}
                   serviceEscs={filteredServiceEscs}
                 />
               );

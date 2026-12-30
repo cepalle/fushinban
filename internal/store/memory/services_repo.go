@@ -390,9 +390,14 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 		}
 	}
 
+	visible := visibilityOf(f.AllowedHosts, f.AllowedServices)
+
 	s.stateMu.RLock()
 	stubs := make([]serviceSortStub, 0, min(len(s.services), 1024))
 	for k, svc := range s.services {
+		if !visible.allows(k.HostName, k.Description) {
+			continue
+		}
 		if hasStateFilter && svc.State != filterState {
 			continue
 		}

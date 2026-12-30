@@ -133,11 +133,21 @@ func (b *objectBuilder) buildContact(blk *RawBlock) {
 		return
 	}
 	contactErr := func(msg string) { b.addErr("contact:"+name, blk, msg) }
+	var addrs []string
+	for _, key := range []string{"address1", "address2", "address3", "address4", "address5", "address6"} {
+		if v := getStr(blk, key); v != "" {
+			addrs = append(addrs, v)
+		}
+	}
 	b.cfg.Contacts[name] = domain.Contact{
 		Name:                        name,
 		Alias:                       defaultStr(getStr(blk, "alias"), name),
 		Email:                       getStr(blk, "email"),
 		Pager:                       getStr(blk, "pager"),
+		Addresses:                   addrs,
+		MinimumImportance:           parseIntDirAny(blk, []string{"minimum_importance", "minimum_value"}, 0, contactErr),
+		RetainStatusInformation:     getBoolPtr(blk, "retain_status_information", contactErr),
+		RetainNonStatusInformation:  getBoolPtr(blk, "retain_nonstatus_information", contactErr),
 		HostNotificationPeriod:      getStr(blk, "host_notification_period"),
 		ServiceNotificationPeriod:   getStr(blk, "service_notification_period"),
 		HostNotificationOptions:     getList(blk, "host_notification_options"),
@@ -237,6 +247,9 @@ func (b *objectBuilder) buildHostGroup(blk *RawBlock) {
 		Alias:            defaultStr(getStr(blk, "alias"), name),
 		Members:          getList(blk, "members"),
 		HostGroupMembers: getList(blk, "hostgroup_members"),
+		Notes:            getStr(blk, "notes"),
+		NotesURL:         getStr(blk, "notes_url"),
+		ActionURL:        getStr(blk, "action_url"),
 	}
 }
 
@@ -264,6 +277,9 @@ func (b *objectBuilder) buildServiceGroup(blk *RawBlock) {
 		Alias:               defaultStr(getStr(blk, "alias"), name),
 		Members:             members,
 		ServiceGroupMembers: getList(blk, "servicegroup_members"),
+		Notes:               getStr(blk, "notes"),
+		NotesURL:            getStr(blk, "notes_url"),
+		ActionURL:           getStr(blk, "action_url"),
 	}
 }
 
@@ -280,7 +296,25 @@ func (b *objectBuilder) buildSatellite(blk *RawBlock) {
 	}
 	b.seenSatellites[satKey] = true
 	b.cfg.Satellites = append(b.cfg.Satellites, sat)
+	for _, d := range satelliteDirectivesWithoutEffect {
+		if v := getStr(blk, d.key); v != "" && v != "0" {
+			b.addWarn(blk.Type+":"+sat.Name, blk, fmt.Sprintf("%s has no effect: %s", d.key, d.why))
+		}
+	}
 }
+
+// satelliteDirectivesWithoutEffect are the directives of Shinken that daemons built differently
+// have no use for. Existing configurations hold them: they are accepted, but not in silence.
+var satelliteDirectivesWithoutEffect = []struct{ key, why string }{
+	{"min_workers", workersOption},
+	{"max_workers", workersOption},
+	{"processes_by_worker", workersOption},
+	{"passive", "Pollers and Reactionners always fetch their work from the Schedulers"},
+	{"manage_arbiters", "the Arbiter writes to the database itself"},
+	{"max_check_age", "a Scheduler hands over again the checks whose result does not come"},
+}
+
+const workersOption = "the --workers option of the daemon says how many checks or actions it runs at once"
 
 func (b *objectBuilder) buildCheckModulation(blk *RawBlock) {
 	name := getStr(blk, "checkmodulation_name")
@@ -297,11 +331,42 @@ func (b *objectBuilder) buildCheckModulation(blk *RawBlock) {
 		b.addErr("checkmodulation:"+name, blk, "missing check_command")
 		return
 	}
+	cmErr := func(msg string) { b.addErr("checkmodulation:"+name, blk, msg) }
 	b.cfg.CheckMods[name] = domain.CheckModulation{
-		Name:         name,
-		CheckCommand: checkCmd,
-		CheckPeriod:  getStr(blk, "check_period"),
+		Name:             name,
+		CheckCommand:     checkCmd,
+		CheckPeriod:      getStr(blk, "check_period"),
+		CheckInterval:    parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 0, b.intervalUnit, cmErr),
+		RetryInterval:    parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 0, b.intervalUnit, cmErr),
+		MaxCheckAttempts: parseIntDir(blk, "max_check_attempts", 0, cmErr),
 	}
+}
+
+func parseExitCodeMap(raw string) (map[int]int, error) {
+	parts := splitList(raw)
+	if len(parts) == 0 {
+		return nil, nil
+	}
+	out := make(map[int]int, len(parts))
+	for _, p := range parts {
+		var fromStr, toStr string
+		var ok bool
+		if fromStr, toStr, ok = strings.Cut(p, ":"); !ok {
+			if fromStr, toStr, ok = strings.Cut(p, "="); !ok {
+				return nil, fmt.Errorf("invalid exit code mapping %q (expected from:to or from=to)", p)
+			}
+		}
+		fromCode, err := strconv.Atoi(strings.TrimSpace(fromStr))
+		if err != nil {
+			return nil, fmt.Errorf("invalid source exit code %q in %q", fromStr, p)
+		}
+		toCode, err := strconv.Atoi(strings.TrimSpace(toStr))
+		if err != nil {
+			return nil, fmt.Errorf("invalid target exit code %q in %q", toStr, p)
+		}
+		out[fromCode] = toCode
+	}
+	return out, nil
 }
 
 func (b *objectBuilder) buildResultModulation(blk *RawBlock) {
@@ -314,30 +379,50 @@ func (b *objectBuilder) buildResultModulation(blk *RawBlock) {
 		b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("duplicate resultmodulation %q", name))
 		return
 	}
+	rmErr := func(msg string) { b.addErr("resultmodulation:"+name, blk, msg) }
+	rawTranslate := getStr(blk, "exit_codes_translate")
+	var translate map[int]int
+	if rawTranslate != "" {
+		parsed, err := parseExitCodeMap(rawTranslate)
+		if err != nil {
+			b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid exit_codes_translate %q: %v", rawTranslate, err))
+			return
+		}
+		translate = parsed
+	}
+	critIsWarn := getBool(blk, "critical_is_warning", false, rmErr)
+
 	rawMatch := getStr(blk, "exit_codes_match")
-	if rawMatch == "" {
+	var matchCodes []int
+	var modCode int
+	if rawMatch != "" {
+		parsedMatch, err := parseIntList(rawMatch)
+		if err != nil || len(parsedMatch) == 0 {
+			b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid exit_codes_match %q: %v", rawMatch, err))
+			return
+		}
+		rawMod := getStr(blk, "exit_code_modulation")
+		if rawMod == "" {
+			b.addErr("resultmodulation:"+name, blk, "missing exit_code_modulation")
+			return
+		}
+		parsedMod, err := strconv.Atoi(rawMod)
+		if err != nil {
+			b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid exit_code_modulation %q: %v", rawMod, err))
+			return
+		}
+		matchCodes = parsedMatch
+		modCode = parsedMod
+	} else if len(translate) == 0 && !critIsWarn {
 		b.addErr("resultmodulation:"+name, blk, "missing exit_codes_match")
-		return
-	}
-	matchCodes, err := parseIntList(rawMatch)
-	if err != nil || len(matchCodes) == 0 {
-		b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid exit_codes_match %q: %v", rawMatch, err))
-		return
-	}
-	rawMod := getStr(blk, "exit_code_modulation")
-	if rawMod == "" {
-		b.addErr("resultmodulation:"+name, blk, "missing exit_code_modulation")
-		return
-	}
-	modCode, err := strconv.Atoi(rawMod)
-	if err != nil {
-		b.addErr("resultmodulation:"+name, blk, fmt.Sprintf("invalid exit_code_modulation %q: %v", rawMod, err))
 		return
 	}
 	b.cfg.ResultMods[name] = domain.ResultModulation{
 		Name:               name,
 		ExitCodesMatch:     matchCodes,
 		ExitCodeModulation: modCode,
+		ExitCodesTranslate: translate,
+		CriticalIsWarning:  critIsWarn,
 		ModulationPeriod:   getStr(blk, "modulation_period"),
 	}
 }
@@ -401,7 +486,11 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		return
 	}
 	var ports []int
-	if rawPorts := getStr(blk, "matches_ports"); rawPorts != "" {
+	rawPorts := getStr(blk, "matches_ports")
+	if rawPorts == "" {
+		rawPorts = getStr(blk, "openports")
+	}
+	if rawPorts != "" {
 		parsedPorts, err := parseIntList(rawPorts)
 		if err != nil {
 			b.addErr("discoveryrule:"+name, blk, fmt.Sprintf("invalid matches_ports %q: %v", rawPorts, err))
@@ -415,6 +504,11 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		}
 		ports = parsedPorts
 	}
+	drErr := func(msg string) { b.addErr("discoveryrule:"+name, blk, msg) }
+	useTemplates := getList(blk, "use_templates")
+	if len(useTemplates) == 0 {
+		useTemplates = getList(blk, "+use")
+	}
 	b.seenDiscoveryRules[name] = true
 	b.cfg.DiscoveryRules = append(b.cfg.DiscoveryRules, domain.DiscoveryRule{
 		Name:          name,
@@ -424,6 +518,10 @@ func (b *objectBuilder) buildDiscoveryRule(blk *RawBlock) {
 		AddHostGroups: getList(blk, "add_host_groups"),
 		AddServices:   getList(blk, "add_services"),
 		Realm:         getStr(blk, "realm"),
+		CreationType:  strings.ToLower(getStr(blk, "creation_type")),
+		OS:            getStr(blk, "os"),
+		IsUp:          getBoolPtr(blk, "isup", drErr),
+		UseTemplates:  useTemplates,
 	})
 }
 
@@ -510,52 +608,59 @@ func (b *objectBuilder) buildHost(
 	eventHandler := getStr(blk, "event_handler")
 	biVal := parseIntDirAny(blk, []string{"business_impact", "criticity"}, int(domain.ImpactMedium), hostErr)
 	h := domain.Host{
-		Name:                 name,
-		DisplayName:          getStr(blk, "display_name"),
-		Alias:                defaultStr(getStr(blk, "alias"), name),
-		Address:              defaultStr(getStr(blk, "address"), name),
-		Parents:              getList(blk, "parents"),
-		HostGroups:           mergeUniqueLists(getList(blk, "hostgroups"), getList(blk, "hostgroup_name")),
-		CheckCommand:         getStr(blk, "check_command"),
-		CheckPeriod:          defaultStr(getStr(blk, "check_period"), b.defaultTP),
-		CheckInterval:        parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 60*time.Second, b.intervalUnit, hostErr),
-		RetryInterval:        parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, hostErr),
-		MaxCheckAttempts:     parseIntDir(blk, "max_check_attempts", 3, hostErr),
-		CheckTimeout:         parseDurationSecDir(blk, "check_timeout", 10*time.Second, hostErr),
-		CheckFreshness:       getBool(blk, "check_freshness", false, hostErr),
-		FreshnessThreshold:   parseDurationSecDir(blk, "freshness_threshold", 0, hostErr),
-		ActiveChecksEnabled:  getBool(blk, "active_checks_enabled", true, hostErr),
-		PassiveChecksEnabled: getBool(blk, "passive_checks_enabled", true, hostErr),
-		NotificationsEnabled: getBool(blk, "notifications_enabled", true, hostErr),
-		NotificationInterval: parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, hostErr),
-		NotificationPeriod:   defaultStr(getStr(blk, "notification_period"), b.defaultTP),
-		NotificationOptions:  defaultSlice(getList(blk, "notification_options"), []string{"d", "u", "r"}),
-		FirstNotifDelay:      parseDurationDirAny(blk, []string{"first_notification_delay"}, 0, b.intervalUnit, hostErr),
-		Contacts:             getList(blk, "contacts"),
-		ContactGroups:        mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
-		FlapDetectionEnabled: getBool(blk, "flap_detection_enabled", true, hostErr),
-		FlapDetectionOptions: getList(blk, "flap_detection_options"),
-		StalkingOptions:      getList(blk, "stalking_options"),
-		InitialState:         strings.ToLower(getStr(blk, "initial_state")),
-		LowFlapThreshold:     parseFloatDir(blk, "low_flap_threshold", 5, hostErr),
-		HighFlapThreshold:    parseFloatDir(blk, "high_flap_threshold", 20, hostErr),
-		BusinessImpact:       domain.BusinessImpact(biVal).Clamp(),
-		Realm:                getStr(blk, "realm"),
-		EventHandler:         eventHandler,
-		EventHandlerEnabled:  getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),
-		CheckModulations:     getList(blk, "check_modulations"),
-		ResultModulations:    getList(blk, "result_modulations"),
-		BIModulations:        mergeUniqueLists(getList(blk, "business_impact_modulations"), getList(blk, "criticity_modulations")),
-		MacroModulations:     getList(blk, "macro_modulations"),
-		Triggers:             getList(blk, "triggers"),
-		Notes:                getStr(blk, "notes"),
-		NotesURL:             getStr(blk, "notes_url"),
-		ActionURL:            getStr(blk, "action_url"),
-		IconImage:            getStr(blk, "icon_image"),
-		IconImageAlt:         getStr(blk, "icon_image_alt"),
-		StatusMapImage:       getStr(blk, "statusmap_image"),
-		Coords2D:             getStr(blk, "2d_coords"),
-		CustomVars:           getCustomVars(blk),
+		Name:                       name,
+		DisplayName:                getStr(blk, "display_name"),
+		Alias:                      defaultStr(getStr(blk, "alias"), name),
+		Address:                    defaultStr(getStr(blk, "address"), name),
+		Parents:                    getList(blk, "parents"),
+		HostGroups:                 mergeUniqueLists(getList(blk, "hostgroups"), getList(blk, "hostgroup_name")),
+		CheckCommand:               getStr(blk, "check_command"),
+		CheckPeriod:                defaultStr(getStr(blk, "check_period"), b.defaultTP),
+		CheckInterval:              parseDurationDirAny(blk, []string{"check_interval", "normal_check_interval"}, 60*time.Second, b.intervalUnit, hostErr),
+		RetryInterval:              parseDurationDirAny(blk, []string{"retry_interval", "retry_check_interval"}, 15*time.Second, b.intervalUnit, hostErr),
+		MaxCheckAttempts:           parseIntDir(blk, "max_check_attempts", 3, hostErr),
+		CheckTimeout:               parseDurationSecDir(blk, "check_timeout", 10*time.Second, hostErr),
+		CheckFreshness:             getBool(blk, "check_freshness", false, hostErr),
+		FreshnessThreshold:         parseDurationSecDir(blk, "freshness_threshold", 0, hostErr),
+		ActiveChecksEnabled:        getBool(blk, "active_checks_enabled", true, hostErr),
+		PassiveChecksEnabled:       getBool(blk, "passive_checks_enabled", true, hostErr),
+		NotificationsEnabled:       getBool(blk, "notifications_enabled", true, hostErr),
+		NotificationInterval:       parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, hostErr),
+		NotificationPeriod:         defaultStr(getStr(blk, "notification_period"), b.defaultTP),
+		NotificationOptions:        defaultSlice(getList(blk, "notification_options"), []string{"d", "u", "r"}),
+		FirstNotifDelay:            parseDurationDirAny(blk, []string{"first_notification_delay"}, 0, b.intervalUnit, hostErr),
+		Contacts:                   getList(blk, "contacts"),
+		ContactGroups:              mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups")),
+		FlapDetectionEnabled:       getBool(blk, "flap_detection_enabled", true, hostErr),
+		FlapDetectionOptions:       getList(blk, "flap_detection_options"),
+		StalkingOptions:            mergeUniqueLists(getList(blk, "stalking_options"), getList(blk, "stalk_on")),
+		InitialState:               strings.ToLower(getStr(blk, "initial_state")),
+		LowFlapThreshold:           parseFloatDir(blk, "low_flap_threshold", 5, hostErr),
+		HighFlapThreshold:          parseFloatDir(blk, "high_flap_threshold", 20, hostErr),
+		BusinessImpact:             domain.BusinessImpact(biVal).Clamp(),
+		Importance:                 parseIntDirAny(blk, []string{"importance", "hourly_value"}, 0, hostErr),
+		Realm:                      getStr(blk, "realm"),
+		EventHandler:               eventHandler,
+		EventHandlerEnabled:        getBool(blk, "event_handler_enabled", eventHandler != "", hostErr),
+		CheckModulations:           getList(blk, "check_modulations"),
+		ResultModulations:          getList(blk, "result_modulations"),
+		BIModulations:              mergeUniqueLists(getList(blk, "business_impact_modulations"), getList(blk, "criticity_modulations")),
+		MacroModulations:           getList(blk, "macro_modulations"),
+		Triggers:                   getList(blk, "triggers"),
+		Notes:                      getStr(blk, "notes"),
+		NotesURL:                   getStr(blk, "notes_url"),
+		ActionURL:                  getStr(blk, "action_url"),
+		IconImage:                  getStr(blk, "icon_image"),
+		IconImageAlt:               getStr(blk, "icon_image_alt"),
+		StatusMapImage:             getStr(blk, "statusmap_image"),
+		Coords2D:                   getStr(blk, "2d_coords"),
+		PollerTag:                  getStr(blk, "poller_tag"),
+		ReactionnerTag:             getStr(blk, "reactionner_tag"),
+		ObsessOver:                 getBool(blk, "obsess_over_host", getBool(blk, "obsess_over", false, hostErr), hostErr),
+		ProcessPerformanceData:     getBoolPtr(blk, "process_performance_data", hostErr),
+		RetainStatusInformation:    getBoolPtr(blk, "retain_status_information", hostErr),
+		RetainNonStatusInformation: getBoolPtr(blk, "retain_nonstatus_information", hostErr),
+		CustomVars:                 getCustomVars(blk),
 	}
 	b.cfg.Hosts[name] = h
 	if len(h.HostGroups) > 0 {
@@ -811,73 +916,18 @@ func resolveHostRealms(cfg *CompiledConfig) {
 	}
 }
 
-var tpMonthMap = map[string]time.Month{
-	"january":   time.January,
-	"february":  time.February,
-	"march":     time.March,
-	"april":     time.April,
-	"may":       time.May,
-	"june":      time.June,
-	"july":      time.July,
-	"august":    time.August,
-	"september": time.September,
-	"october":   time.October,
-	"november":  time.November,
-	"december":  time.December,
-}
-
 func parseEmptyRangeDateException(key string) (domain.DateException, bool) {
 	trimmed := strings.TrimSpace(key)
-	if len(trimmed) == 10 && trimmed[4] == '-' && trimmed[7] == '-' {
-		dt, err := time.Parse("2006-01-02", trimmed)
-		if err != nil {
-			return domain.DateException{}, false
-		}
-		return domain.DateException{
-			Kind:  domain.DateExceptionExactDate,
-			Year:  dt.Year(),
-			Month: dt.Month(),
-			Day:   dt.Day(),
-			Raw:   trimmed,
-		}, true
+	if trimmed == "" {
+		return domain.DateException{}, false
 	}
-	fields := strings.Fields(strings.ToLower(trimmed))
-	if len(fields) == 2 {
-		if mon, ok := tpMonthMap[fields[0]]; ok {
-			maxDay := 31
-			switch mon {
-			case time.February:
-				maxDay = 29
-			case time.April, time.June, time.September, time.November:
-				maxDay = 30
-			default:
-			}
-			if day, err := strconv.Atoi(fields[1]); err == nil && day >= 1 && day <= maxDay {
-				return domain.DateException{
-					Kind:  domain.DateExceptionMonthDay,
-					Month: mon,
-					Day:   day,
-					Raw:   trimmed,
-				}, true
-			}
-		}
+	exc, err := timeperiod.ParseException(trimmed, "00:00-00:00")
+	if err != nil {
+		return domain.DateException{}, false
 	}
-	if len(fields) == 3 {
-		if wd, okW := timeperiod.IsWeekdayDirective(fields[0]); okW {
-			nth, errN := strconv.Atoi(fields[1])
-			mon, okM := tpMonthMap[fields[2]]
-			if errN == nil && nth != 0 && nth >= -5 && nth <= 5 && okM {
-				return domain.DateException{
-					Kind:    domain.DateExceptionNthWeekday,
-					Weekday: wd,
-					Nth:     nth,
-					Month:   mon,
-					Raw:     trimmed,
-				}, true
-			}
-		}
-	}
-	return domain.DateException{}, false
+	exc.Ranges = nil
+	exc.Raw = trimmed
+	return exc, true
 }
 
 func parseTimePeriodBlock(b *RawBlock) (domain.TimePeriod, []string, error) {
@@ -952,12 +1002,16 @@ func parseSatelliteBlock(b *RawBlock, onErr func(msg string)) (domain.SatelliteC
 		port = n
 	}
 	return domain.SatelliteConfig{
-		Name:    name,
-		Role:    domain.DaemonRole(b.Type),
-		Address: defaultStr(getStr(b, "address"), "127.0.0.1"),
-		Port:    port,
-		Realm:   defaultStr(getStr(b, "realm"), "All"),
-		Spare:   getBool(b, "spare", false, onErr),
-		Modules: getList(b, "modules"),
+		Name:            name,
+		Role:            domain.DaemonRole(b.Type),
+		Address:         defaultStr(getStr(b, "address"), "127.0.0.1"),
+		Port:            port,
+		Realm:           defaultStr(getStr(b, "realm"), "All"),
+		Spare:           getBool(b, "spare", false, onErr),
+		Modules:         getList(b, "modules"),
+		ManageSubRealms: getBool(b, "manage_sub_realms", false, onErr),
+		DataTimeout:     parseDurationSecDir(b, "data_timeout", 0, onErr),
+		PollerTags:      mergeUniqueLists(getList(b, "poller_tags"), getList(b, "poller_tag")),
+		ReactionnerTags: mergeUniqueLists(getList(b, "reactionner_tags"), getList(b, "reactionner_tag")),
 	}, nil
 }

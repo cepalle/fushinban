@@ -91,16 +91,19 @@ type PushConfigRequest struct {
 	// SoleScheduler guarantees to a Scheduler that no other one can ever send alerts for its
 	// hosts, even when the database is unreachable.
 	SoleScheduler bool `json:"sole_scheduler,omitempty"`
+	// MaxCheckResultFileAge tells a Receiver when a check_result_path file is too old to be used.
+	MaxCheckResultFileAge *time.Duration `json:"max_check_result_file_age,omitempty"`
 }
 
 // LeaseChecksRequest requests up to Max due checks from a Scheduler.
 type LeaseChecksRequest struct {
-	PollerName     string `json:"poller_name"`
-	Realm          string `json:"realm"`
-	Max            int    `json:"max"`
-	WaitMs         int    `json:"wait_ms,omitempty"`
-	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
-	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
+	PollerName     string   `json:"poller_name"`
+	Realm          string   `json:"realm"`
+	Tags           []string `json:"tags,omitempty"`
+	Max            int      `json:"max"`
+	WaitMs         int      `json:"wait_ms,omitempty"`
+	LeaderEpoch    int64    `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64    `json:"scheduler_epoch,omitempty"`
 }
 
 type LeaseChecksResponse struct {
@@ -120,12 +123,13 @@ type LeaseActionsRequest struct {
 	ReactionnerName string `json:"reactionner_name"`
 	// InstanceID identifies the Reactionner process. A process remembers the alerts it received,
 	// so the Scheduler may offer it again an alert it did not hear back about.
-	InstanceID     string `json:"instance_id,omitempty"`
-	Realm          string `json:"realm"`
-	Max            int    `json:"max"`
-	WaitMs         int    `json:"wait_ms,omitempty"`
-	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
-	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
+	InstanceID     string   `json:"instance_id,omitempty"`
+	Realm          string   `json:"realm"`
+	Tags           []string `json:"tags,omitempty"`
+	Max            int      `json:"max"`
+	WaitMs         int      `json:"wait_ms,omitempty"`
+	LeaderEpoch    int64    `json:"leader_epoch,omitempty"`
+	SchedulerEpoch int64    `json:"scheduler_epoch,omitempty"`
 }
 
 type LeaseActionsResponse struct {
@@ -165,6 +169,7 @@ type PassiveCheckRequest struct {
 	LongOutput     string `json:"long_output,omitempty"`
 	PerfdataRaw    string `json:"perfdata_raw,omitempty"`
 	Author         string `json:"author,omitempty"`
+	TimedOut       bool   `json:"timed_out,omitempty"`
 	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
 }

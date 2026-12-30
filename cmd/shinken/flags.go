@@ -410,6 +410,8 @@ type apiFlags struct {
 	OIDCAllowHS256        bool
 	OIDCAllowInsecureHTTP bool
 	OIDCAllowedCIDRs      string
+	HTPasswdFile          string
+	HTPasswdDefaultRole   string
 	PacksDir              string
 	DiscoveryAllowedCIDRs string
 
@@ -467,6 +469,8 @@ func addAPIFlagsWithShared(fs *flag.FlagSet, rpcSec *rpcSecurityFlags) *apiFlags
 	fs.BoolVar(&cfg.OIDCAllowHS256, "oidc-allow-hs256", envBool("SHINKEN_OIDC_ALLOW_HS256", false), "allow HS256-signed OIDC ID tokens (requires client secret; default requires RS256/ES256)")
 	fs.BoolVar(&cfg.OIDCAllowInsecureHTTP, "oidc-allow-insecure-http", envBool("SHINKEN_OIDC_ALLOW_INSECURE_HTTP", false), "allow http:// OIDC provider endpoints (development only)")
 	fs.StringVar(&cfg.OIDCAllowedCIDRs, "oidc-allowed-cidrs", envStr("SHINKEN_OIDC_ALLOWED_CIDRS", ""), "comma-separated CIDRs permitted for outbound OIDC provider requests")
+	fs.StringVar(&cfg.HTPasswdFile, "htpasswd-file", envStr("SHINKEN_HTPASSWD_FILE", ""), "optional Apache htpasswd file fallback for local login (bcrypt/$apr1$/{SHA})")
+	fs.StringVar(&cfg.HTPasswdDefaultRole, "htpasswd-default-role", envStr("SHINKEN_HTPASSWD_DEFAULT_ROLE", "viewer"), "default RBAC role for authenticated htpasswd users (admin|operator|viewer)")
 	fs.StringVar(&cfg.PacksDir, "packs-dir", envStr("SHINKEN_PACKS_DIR", ""), "optional directory of custom monitoring packs overlaid onto built-in packs")
 	fs.StringVar(&cfg.DiscoveryAllowedCIDRs, "discovery-allowed-cidrs", envStr("SHINKEN_DISCOVERY_ALLOWED_CIDRS", ""), "comma-separated CIDRs permitted for API network discovery scans")
 	return cfg
@@ -613,6 +617,8 @@ func (c *apiFlags) buildServer(brk api.BrokerBackend, st store.Store, trustedPro
 		MaxSSEGlobal:         c.MaxSSEGlobal,
 		MaxConcurrentScans:   c.MaxConcurrentScans,
 		OIDC:                 c.oidcConfig(),
+		HTPasswdFile:         strings.TrimSpace(c.HTPasswdFile),
+		HTPasswdDefaultRole:  strings.TrimSpace(c.HTPasswdDefaultRole),
 		Logger:               logger,
 	})
 }
@@ -635,6 +641,7 @@ type retentionFlags struct {
 	NotificationDays int
 	AuditDays        int
 	CommentsDays     int
+	OutputDictDays   int
 	Interval         time.Duration
 }
 
@@ -647,6 +654,7 @@ func addRetentionFlags(fs *flag.FlagSet) *retentionFlags {
 	fs.IntVar(&r.NotificationDays, "retention-notification-days", envInt("SHINKEN_RETENTION_NOTIFICATION_DAYS", -1), "days to retain notification history (defaults to --retention-history-days)")
 	fs.IntVar(&r.AuditDays, "retention-audit-days", envInt("SHINKEN_RETENTION_AUDIT_DAYS", def.AuditDays), "days to retain audit logs")
 	fs.IntVar(&r.CommentsDays, "retention-comments-days", envInt("SHINKEN_RETENTION_COMMENTS_DAYS", def.CommentsDays), "days to retain expired comments")
+	fs.IntVar(&r.OutputDictDays, "retention-output-dict-days", envInt("SHINKEN_RETENTION_OUTPUT_DICT_DAYS", def.OutputDictDays), "days to retain unreferenced output compression dictionaries")
 	fs.DurationVar(&r.Interval, "retention-interval", envDuration("SHINKEN_RETENTION_INTERVAL", time.Hour), "periodic retention maintenance interval")
 	return r
 }
@@ -663,6 +671,7 @@ func (r *retentionFlags) Policy() store.RetentionPolicy {
 		NotificationDays: notifDays,
 		AuditDays:        r.AuditDays,
 		CommentsDays:     r.CommentsDays,
+		OutputDictDays:   r.OutputDictDays,
 	}
 }
 
@@ -701,6 +710,9 @@ func (r *retentionFlags) PolicyForStore(hasDatabase bool) store.RetentionPolicy 
 	}
 	if explicit("retention-comments-days", "SHINKEN_RETENTION_COMMENTS_DAYS") {
 		mem.CommentsDays = r.CommentsDays
+	}
+	if explicit("retention-output-dict-days", "SHINKEN_RETENTION_OUTPUT_DICT_DAYS") {
+		mem.OutputDictDays = r.OutputDictDays
 	}
 	return mem
 }
@@ -782,6 +794,7 @@ func addPluginExecutionFlags(fs *flag.FlagSet) *pluginExecutionFlags {
 
 type livestatusFlags struct {
 	Addr                    string
+	SocketPath              string
 	AllowedCIDRs            string
 	TLSCert                 string
 	TLSKey                  string
@@ -792,6 +805,7 @@ type livestatusFlags struct {
 func addLivestatusFlags(fs *flag.FlagSet) *livestatusFlags {
 	cfg := &livestatusFlags{}
 	fs.StringVar(&cfg.Addr, "livestatus-addr", envStrAllowEmpty("SHINKEN_LIVESTATUS_ADDR", defaultLivestatusAddr), "TCP Livestatus listen address (empty disables)")
+	fs.StringVar(&cfg.SocketPath, "livestatus-socket", envStr("SHINKEN_LIVESTATUS_SOCKET", ""), "optional Unix socket path for Livestatus (empty disables)")
 	fs.StringVar(&cfg.AllowedCIDRs, "livestatus-allowed-cidrs", envStr("SHINKEN_LIVESTATUS_ALLOWED_CIDRS", ""), "comma-separated CIDR prefixes/IPs allowed to connect to TCP Livestatus")
 	fs.StringVar(&cfg.TLSCert, "livestatus-tls-cert", envStr("SHINKEN_LIVESTATUS_TLS_CERT", ""), "path to TCP Livestatus TLS certificate PEM")
 	fs.StringVar(&cfg.TLSKey, "livestatus-tls-key", envStr("SHINKEN_LIVESTATUS_TLS_KEY", ""), "path to TCP Livestatus TLS private key PEM")
@@ -837,6 +851,7 @@ type nscaFlags struct {
 	TLSKey            string
 	TLSCA             string
 	AllowInsecureNSCA bool
+	LegacyStaticXORIV bool
 }
 
 func addNSCAFlags(fs *flag.FlagSet) *nscaFlags {
@@ -849,6 +864,7 @@ func addNSCAFlags(fs *flag.FlagSet) *nscaFlags {
 	fs.StringVar(&cfg.TLSKey, "nsca-tls-key", envStr("SHINKEN_NSCA_TLS_KEY", ""), "path to NSCA v3 TLS private key PEM")
 	fs.StringVar(&cfg.TLSCA, "nsca-tls-ca", envStr("SHINKEN_NSCA_TLS_CA", ""), "path to NSCA v3 client CA PEM (enables mTLS when set)")
 	fs.BoolVar(&cfg.AllowInsecureNSCA, "allow-insecure-nsca", envBool("SHINKEN_ALLOW_INSECURE_NSCA", false), "allow plaintext (non-TLS) NSCA v3 on non-loopback addresses (unsafe in production)")
+	fs.BoolVar(&cfg.LegacyStaticXORIV, "nsca-legacy-static-xor-iv", envBool("SHINKEN_NSCA_LEGACY_STATIC_XOR_IV", false), "enable legacy send_nsca static XOR IV compatibility (weakens replay resistance)")
 	return cfg
 }
 
@@ -883,6 +899,9 @@ func (c *nscaFlags) prepareWithLogger(logger *slog.Logger) (allowedCIDRs []netip
 			logger.Warn("starting non-loopback NSCA listener without TLS (explicitly permitted; NSCA XOR does not provide transport encryption)",
 				"addr", c.Addr, "allow_insecure_nsca", true)
 		}
+	}
+	if c.LegacyStaticXORIV && logger != nil {
+		logger.Warn("NSCA legacy static XOR IV mode enabled (reuses init IV per packet for send_nsca compatibility; prefer TLS)")
 	}
 	return allowedCIDRs, tlsCfg, nil
 }

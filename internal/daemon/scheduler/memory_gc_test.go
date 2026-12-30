@@ -138,9 +138,9 @@ func TestScheduler_DemoteFullStandbyClearsCatalogAnnotationsAndWarnings(t *testi
 	}
 	if len(s.downtimes) != 0 || len(s.contactDowntimes) != 0 || len(s.contactDowntimesByContact) != 0 ||
 		len(s.acks) != 0 || len(s.acksByObj) != 0 || len(s.comments) != 0 ||
-		len(s.activeHostDowntimes) != 0 || len(s.activeSvcDowntimes) != 0 || s.hasActiveDowntime {
+		len(s.downtimeDepth) != 0 || len(s.waitingFlexible) != 0 || len(s.overrides) != 0 || len(s.counts.standings) != 0 {
 		s.mu.Unlock()
-		t.Fatal("expected checkEngine annotation maps and hasActiveDowntime cleared on standby demotion")
+		t.Fatal("expected checkEngine annotation maps cleared on standby demotion")
 	}
 	if len(s.dictSyncWarnAt) != 0 {
 		s.mu.Unlock()
@@ -495,7 +495,7 @@ func TestScheduler_HeapNilPopShrinkAndHandOverClearsStatus(t *testing.T) {
 	// 1. checkHeap.Pop and leaseHeap.Pop clear backing array tail slots and shrink when oversized.
 	var ch checkHeap
 	for i := range shrinkThreshold + 200 {
-		heap.Push(&ch, &scheduledItem{hostName: fmt.Sprintf("h-%d", i), dueAt: now.Add(time.Duration(i) * time.Second)})
+		heap.Push(&ch, &scheduledItem{key: hostCheckKey(fmt.Sprintf("h-%d", i)), dueAt: now.Add(time.Duration(i) * time.Second)})
 	}
 	origCheckCap := cap(ch)
 	for len(ch) > 10 {

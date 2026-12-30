@@ -46,7 +46,6 @@ const (
 type Options struct {
 	Broker               BrokerBackend
 	ConfigFiles          ConfigFileBroker
-	GlobalCommands       GlobalCommandRouter
 	Readiness            BrokerReadiness
 	Store                store.Store
 	AuthStore            store.AuthStore
@@ -66,12 +65,13 @@ type Options struct {
 	Logger               *slog.Logger
 	LoginRateLimit       *RateLimiter
 	OIDC                 *OIDCConfig
+	HTPasswdFile         string
+	HTPasswdDefaultRole  string
 }
 
 // Server serves the REST API, SSE event stream, Livestatus endpoint, health checks, and Prometheus metrics.
 type Server struct {
 	commands       CommandRouter
-	globalCmds     GlobalCommandRouter
 	topology       TopologyBroker
 	config         ConfigBroker
 	configFiles    ConfigFileBroker
@@ -93,6 +93,8 @@ type Server struct {
 	packs                *packs.Registry
 	auth                 *AuthManager
 	oidc                 *OIDCProvider
+	htpasswd             *htpasswdFile
+	htpasswdDefaultRole  string
 	loginLimiter         *RateLimiter
 	logoutLimiter        *RateLimiter
 	oidcLimiter          *RateLimiter
@@ -307,12 +309,26 @@ func NewServer(opts Options) *Server {
 		}
 	}
 
+	htpasswdRole := strings.ToLower(strings.TrimSpace(opts.HTPasswdDefaultRole))
+	if htpasswdRole == "" {
+		htpasswdRole = "viewer"
+	} else if !isValidRole(htpasswdRole) {
+		opts.Logger.Warn("invalid HTPasswdDefaultRole; falling back to viewer", "role", opts.HTPasswdDefaultRole)
+		htpasswdRole = "viewer"
+	}
+	var htpasswd *htpasswdFile
+	if strings.TrimSpace(opts.HTPasswdFile) != "" {
+		htpasswd = newHTPasswdFile(opts.HTPasswdFile, opts.Logger)
+	}
+
 	s := &Server{
 		store:                st,
 		authStore:            authSt,
 		packs:                packReg,
 		auth:                 authMgr,
 		oidc:                 NewOIDCProvider(oidcCfg, authSt, authMgr, opts.Logger),
+		htpasswd:             htpasswd,
+		htpasswdDefaultRole:  htpasswdRole,
 		loginLimiter:         loginLimiter,
 		logoutLimiter:        logoutLimiter,
 		oidcLimiter:          oidcLimiter,
@@ -355,9 +371,6 @@ func NewServer(opts Options) *Server {
 		s.topology = opts.Broker
 		s.config = opts.Broker
 		s.events = opts.Broker
-		if g, ok := any(opts.Broker).(GlobalCommandRouter); ok {
-			s.globalCmds = g
-		}
 		if cf, ok := any(opts.Broker).(ConfigFileBroker); ok {
 			s.configFiles = cf
 		}
@@ -370,9 +383,6 @@ func NewServer(opts Options) *Server {
 	}
 	if !isNilInterface(opts.ConfigFiles) {
 		s.configFiles = opts.ConfigFiles
-	}
-	if !isNilInterface(opts.GlobalCommands) {
-		s.globalCmds = opts.GlobalCommands
 	}
 	if !isNilInterface(opts.Readiness) {
 		s.readyChecker = opts.Readiness
@@ -415,7 +425,7 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/auth/oidc/callback", s.oidcLimiter.Middleware(s.oidc.HandleCallback))
 	m.HandleFunc("POST /api/v1/auth/oidc/callback", s.oidcLimiter.Middleware(s.oidc.HandleCallback))
 	m.HandleFunc("GET /api/v1/auth/session", s.sessionLimiter.Middleware(s.handleAuthSession))
-	m.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
+	m.HandleFunc("GET /api/v1/auth/me", s.unscoped(s.handleMe))
 	m.HandleFunc("GET /api/v1/users", s.requireRole([]string{"admin"}, s.handleListUsers))
 	m.HandleFunc("POST /api/v1/users", s.configLimiter.Middleware(s.requireRole([]string{"admin"}, s.handleCreateUser)))
 	m.HandleFunc("PUT /api/v1/users/{id}", s.configLimiter.Middleware(s.requireRole([]string{"admin"}, s.handleUpdateUser)))
@@ -423,27 +433,41 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/v1/users/{id}", s.configLimiter.Middleware(s.requireRole([]string{"admin"}, s.handleDeleteUser)))
 
 	// Monitoring reads (viewer+).
-	m.HandleFunc("GET /api/v1/overview", s.requireAuth(s.handleOverview))
-	m.HandleFunc("GET /api/v1/hosts", s.requireAuth(s.handleListHosts))
-	m.HandleFunc("GET /api/v1/hosts/{name}", s.requireAuth(s.handleGetHost))
-	m.HandleFunc("GET /api/v1/services", s.requireAuth(s.handleListServices))
-	m.HandleFunc("GET /api/v1/services/{host}/{service}", s.requireAuth(s.handleGetService))
-	m.HandleFunc("GET /api/v1/problems", s.requireAuth(s.handleProblems))
-	m.HandleFunc("GET /api/v1/perfdata", s.configReadLimiter.Middleware(s.requireAuth(s.handlePerfdata)))
-	m.HandleFunc("GET /api/v1/history", s.configReadLimiter.Middleware(s.requireAuth(s.handleHistory)))
-	m.HandleFunc("GET /api/v1/contact-downtimes", s.requireAuth(s.handleListContactDowntimes))
-	m.HandleFunc("POST /api/v1/livestatus", s.livestatusLimiter.Middleware(s.requireAuth(s.handleLivestatus)))
-	m.HandleFunc("POST /api/v1/stream/ticket", s.ticketLimiter.Middleware(s.requireAuth(s.handleCreateStreamTicket)))
+	m.HandleFunc("GET /api/v1/overview", s.scoped(s.handleOverview))
+	m.HandleFunc("GET /api/v1/hosts", s.scoped(s.handleListHosts))
+	m.HandleFunc("GET /api/v1/hosts/{name}", s.scoped(s.handleGetHost))
+	m.HandleFunc("GET /api/v1/services", s.scoped(s.handleListServices))
+	m.HandleFunc("GET /api/v1/services/{host}/{service}", s.scoped(s.handleGetService))
+	m.HandleFunc("GET /api/v1/problems", s.scoped(s.handleProblems))
+	m.HandleFunc("GET /api/v1/perfdata", s.configReadLimiter.Middleware(s.scoped(s.handlePerfdata)))
+	m.HandleFunc("GET /api/v1/history", s.configReadLimiter.Middleware(s.scoped(s.handleHistory)))
+	m.HandleFunc("GET /api/v1/downtimes", s.scoped(s.handleListDowntimes))
+	m.HandleFunc("GET /api/v1/comments", s.scoped(s.handleListComments))
+	m.HandleFunc("GET /api/v1/acknowledgements", s.scoped(s.handleListAcknowledgements))
+	m.HandleFunc("GET /api/v1/contact-downtimes", s.scoped(s.handleListContactDowntimes))
+	m.HandleFunc("GET /api/v1/reports/availability", s.configReadLimiter.Middleware(s.scoped(s.handleReportAvailability)))
+	m.HandleFunc("GET /api/v1/reports/summary", s.configReadLimiter.Middleware(s.scoped(s.handleReportSummary)))
+	m.HandleFunc("GET /api/v1/reports/histogram", s.configReadLimiter.Middleware(s.scoped(s.handleReportHistogram)))
+
+	// Nagios Core 4 compatible JSON CGIs (authenticated, contact-scoped, role-redacted).
+	m.HandleFunc("GET /cgi-bin/statusjson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(statusJSON))))
+	m.HandleFunc("GET /cgi-bin/objectjson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(objectJSON))))
+	m.HandleFunc("GET /cgi-bin/archivejson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(archiveJSON))))
+	m.HandleFunc("GET /nagios/cgi-bin/statusjson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(statusJSON))))
+	m.HandleFunc("GET /nagios/cgi-bin/objectjson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(objectJSON))))
+	m.HandleFunc("GET /nagios/cgi-bin/archivejson.cgi", s.configReadLimiter.Middleware(s.scoped(s.handleNagiosCGI(archiveJSON))))
+	m.HandleFunc("POST /api/v1/livestatus", s.livestatusLimiter.Middleware(s.scoped(s.handleLivestatus)))
+	m.HandleFunc("POST /api/v1/stream/ticket", s.ticketLimiter.Middleware(s.unscoped(s.handleCreateStreamTicket)))
 	m.HandleFunc("GET /api/v1/stream", s.streamLimiter.Middleware(s.requireStreamAuth(s.handleStream)))
 
 	// Topology, impact graph & config.
 	adminOnly := []string{"admin"}
-	m.HandleFunc("GET /api/v1/topology", s.requireAuth(s.handleTopology))
-	m.HandleFunc("GET /api/v1/impact-graph", s.impactLimiter.Middleware(s.requireAuth(s.handleImpactGraph)))
-	m.HandleFunc("GET /api/v1/config", s.configReadLimiter.Middleware(s.requireAuth(s.handleGetConfig)))
-	m.HandleFunc("GET /api/v1/config/contacts", s.configReadLimiter.Middleware(s.requireAuth(s.handleListConfigContacts)))
-	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.requireAuth(s.handleValidateConfig)))
-	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.requireAuth(s.handleMigrateConfig)))
+	m.HandleFunc("GET /api/v1/topology", s.unscoped(s.handleTopology))
+	m.HandleFunc("GET /api/v1/impact-graph", s.impactLimiter.Middleware(s.scoped(s.handleImpactGraph)))
+	m.HandleFunc("GET /api/v1/config", s.configReadLimiter.Middleware(s.scoped(s.handleGetConfig)))
+	m.HandleFunc("GET /api/v1/config/contacts", s.configReadLimiter.Middleware(s.scoped(s.handleListConfigContacts)))
+	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.unscoped(s.handleValidateConfig)))
+	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.unscoped(s.handleMigrateConfig)))
 	m.HandleFunc("POST /api/v1/config/reload", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleReloadConfig)))
 	m.HandleFunc("GET /api/v1/config/files", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleListConfigFiles)))
 	m.HandleFunc("GET /api/v1/config/file", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleGetConfigFile)))
@@ -453,7 +477,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleRollbackConfigRevision)))
 
 	// Monitoring packs.
-	m.HandleFunc("GET /api/v1/packs", s.requireAuth(s.handleListPacks))
+	m.HandleFunc("GET /api/v1/packs", s.unscoped(s.handleListPacks))
 	m.HandleFunc("POST /api/v1/packs/{name}/install", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleInstallPack)))
 
 	// Storage retention & maintenance (admin-only).
@@ -463,18 +487,18 @@ func (s *Server) routes() {
 
 	// Operator commands (operator+, rate limited).
 	opRoles := []string{"operator", "admin"}
-	m.HandleFunc("POST /api/v1/commands/force-check", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleForceCheck)))
-	m.HandleFunc("POST /api/v1/commands/acknowledge", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleAcknowledge)))
-	m.HandleFunc("POST /api/v1/commands/remove-ack", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleRemoveAck)))
-	m.HandleFunc("POST /api/v1/commands/downtime", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleScheduleDowntime)))
-	m.HandleFunc("DELETE /api/v1/commands/downtime/{id}", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleCancelDowntime)))
-	m.HandleFunc("POST /api/v1/commands/contact-downtime", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleScheduleContactDowntime)))
-	m.HandleFunc("DELETE /api/v1/commands/contact-downtime/{id}", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleCancelContactDowntime)))
-	m.HandleFunc("POST /api/v1/commands/comment", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleAddComment)))
-	m.HandleFunc("DELETE /api/v1/commands/comment/{id}", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleDeleteComment)))
-	m.HandleFunc("POST /api/v1/commands/toggle", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleToggle)))
-	m.HandleFunc("POST /api/v1/commands/raw", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handleRawExternalCommand)))
-	m.HandleFunc("POST /api/v1/passive", s.commandLimiter.Middleware(s.requireRole(opRoles, s.handlePassive)))
+	m.HandleFunc("POST /api/v1/commands/force-check", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleForceCheck)))
+	m.HandleFunc("POST /api/v1/commands/acknowledge", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleAcknowledge)))
+	m.HandleFunc("POST /api/v1/commands/remove-ack", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleRemoveAck)))
+	m.HandleFunc("POST /api/v1/commands/downtime", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleScheduleDowntime)))
+	m.HandleFunc("DELETE /api/v1/commands/downtime/{id}", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleCancelDowntime)))
+	m.HandleFunc("POST /api/v1/commands/contact-downtime", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleScheduleContactDowntime)))
+	m.HandleFunc("DELETE /api/v1/commands/contact-downtime/{id}", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleCancelContactDowntime)))
+	m.HandleFunc("POST /api/v1/commands/comment", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleAddComment)))
+	m.HandleFunc("DELETE /api/v1/commands/comment/{id}", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleDeleteComment)))
+	m.HandleFunc("POST /api/v1/commands/toggle", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleToggle)))
+	m.HandleFunc("POST /api/v1/commands/raw", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handleRawExternalCommand)))
+	m.HandleFunc("POST /api/v1/passive", s.commandLimiter.Middleware(s.scopedRole(opRoles, s.handlePassive)))
 
 	// Network discovery (admin-only + rate limited + bounded concurrency).
 	m.HandleFunc("POST /api/v1/discovery/scan", s.discoveryLimiter.Middleware(s.requireRole(adminOnly, s.handleDiscoveryScan)))

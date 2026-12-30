@@ -23,6 +23,7 @@ type PerfMetric struct {
 // HostStatus captures live runtime state for a monitored host.
 type HostStatus struct {
 	Name                    string            `json:"name"`
+	DisplayName             string            `json:"display_name,omitempty"`
 	Alias                   string            `json:"alias"`
 	Address                 string            `json:"address"`
 	Realm                   string            `json:"realm"`
@@ -43,6 +44,14 @@ type HostStatus struct {
 	LastStateChange         *time.Time        `json:"last_state_change,omitempty"`
 	LastHardStateChange     *time.Time        `json:"last_hard_state_change,omitempty"`
 	LastHardState           HostState         `json:"last_hard_state"`
+	LastState               HostState         `json:"last_state,omitempty"`
+	EventID                 uint64            `json:"event_id,omitempty"`
+	LastEventID             uint64            `json:"last_event_id,omitempty"`
+	ProblemID               uint64            `json:"problem_id,omitempty"`
+	LastProblemID           uint64            `json:"last_problem_id,omitempty"`
+	CheckType               int               `json:"check_type,omitempty"`
+	AckType                 int               `json:"ack_type,omitempty"`
+	ModifiedAttributes      uint64            `json:"modified_attributes,omitempty"`
 	LastNotification        *time.Time        `json:"last_notification,omitempty"`
 	NotificationNumber      int               `json:"notification_number"`
 	ProblemStartedAt        *time.Time        `json:"problem_started_at,omitempty"`
@@ -50,6 +59,8 @@ type HostStatus struct {
 	PercentStateChange      float64           `json:"percent_state_change"`
 	StateHistory            []int             `json:"state_history,omitempty"`
 	Acknowledged            bool              `json:"acknowledged"`
+	AckAuthor               string            `json:"ack_author,omitempty"`
+	AckComment              string            `json:"ack_comment,omitempty"`
 	InDowntime              bool              `json:"in_downtime"`
 	DowntimeDepth           int               `json:"downtime_depth"`
 	ActiveChecksEnabled     bool              `json:"active_checks_enabled"`
@@ -120,6 +131,14 @@ type ServiceStatus struct {
 	LastStateChange         *time.Time        `json:"last_state_change,omitempty"`
 	LastHardStateChange     *time.Time        `json:"last_hard_state_change,omitempty"`
 	LastHardState           ServiceState      `json:"last_hard_state"`
+	LastState               ServiceState      `json:"last_state,omitempty"`
+	EventID                 uint64            `json:"event_id,omitempty"`
+	LastEventID             uint64            `json:"last_event_id,omitempty"`
+	ProblemID               uint64            `json:"problem_id,omitempty"`
+	LastProblemID           uint64            `json:"last_problem_id,omitempty"`
+	CheckType               int               `json:"check_type,omitempty"`
+	AckType                 int               `json:"ack_type,omitempty"`
+	ModifiedAttributes      uint64            `json:"modified_attributes,omitempty"`
 	LastNotification        *time.Time        `json:"last_notification,omitempty"`
 	NotificationNumber      int               `json:"notification_number"`
 	ProblemStartedAt        *time.Time        `json:"problem_started_at,omitempty"`
@@ -127,6 +146,8 @@ type ServiceStatus struct {
 	PercentStateChange      float64           `json:"percent_state_change"`
 	StateHistory            []int             `json:"state_history,omitempty"`
 	Acknowledged            bool              `json:"acknowledged"`
+	AckAuthor               string            `json:"ack_author,omitempty"`
+	AckComment              string            `json:"ack_comment,omitempty"`
 	InDowntime              bool              `json:"in_downtime"`
 	DowntimeDepth           int               `json:"downtime_depth"`
 	ActiveChecksEnabled     bool              `json:"active_checks_enabled"`
@@ -182,16 +203,17 @@ func (s *ServiceStatus) Clone() *ServiceStatus {
 
 // CheckRequest is leased by a Poller from a Scheduler.
 type CheckRequest struct {
-	ID          string        `json:"id"`
-	ObjectType  ObjectType    `json:"object_type"`
-	HostName    string        `json:"host_name"`
-	ServiceDesc string        `json:"service_desc,omitempty"`
-	CommandLine string        `json:"command_line"`
-	CommandArgs []string      `json:"command_args,omitempty"`
-	Timeout     time.Duration `json:"timeout"`
-	ScheduledAt time.Time     `json:"scheduled_at"`
-	Realm       string        `json:"realm"`
-	Scheduler   string        `json:"scheduler"`
+	ID          string            `json:"id"`
+	ObjectType  ObjectType        `json:"object_type"`
+	HostName    string            `json:"host_name"`
+	ServiceDesc string            `json:"service_desc,omitempty"`
+	CommandLine string            `json:"command_line"`
+	CommandArgs []string          `json:"command_args,omitempty"`
+	Env         map[string]string `json:"env,omitempty"`
+	Timeout     time.Duration     `json:"timeout"`
+	ScheduledAt time.Time         `json:"scheduled_at"`
+	Realm       string            `json:"realm"`
+	Scheduler   string            `json:"scheduler"`
 }
 
 // CheckResult is returned by a Poller (or Receiver for passive checks).
@@ -209,32 +231,35 @@ type CheckResult struct {
 	ExecutionTimeMs float64      `json:"execution_time_ms"`
 	LatencyMs       float64      `json:"latency_ms"`
 	Passive         bool         `json:"passive,omitempty"`
-	PollerName      string       `json:"poller_name,omitempty"`
-	Error           string       `json:"error,omitempty"`
+	// TimedOut tells that the plugin was cut short: ExitCode is a default, not an answer.
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	PollerName string `json:"poller_name,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 // NotificationRequest is leased by a Reactionner from a Scheduler.
 // Kind is "notification" (default/empty) or "event_handler".
 type NotificationRequest struct {
-	ID               string           `json:"id"`
-	Kind             NotificationKind `json:"kind,omitempty"` // "notification" | "event_handler"
-	ObjectType       ObjectType       `json:"object_type"`
-	HostName         string           `json:"host_name"`
-	ServiceDesc      string           `json:"service_desc,omitempty"`
-	NotificationType NotificationType `json:"notification_type"` // PROBLEM, RECOVERY, ACKNOWLEDGEMENT, FLAPPING_START, FLAPPING_STOP, DOWNTIME_START, DOWNTIME_END, EVENT_HANDLER
-	State            string           `json:"state"`
-	Output           string           `json:"output"`
-	ContactName      string           `json:"contact_name"`
-	ContactEmail     string           `json:"contact_email,omitempty"`
-	CommandName      string           `json:"command_name"`
-	CommandLine      string           `json:"command_line"`
-	CommandArgs      []string         `json:"command_args,omitempty"`
-	Comment          string           `json:"comment,omitempty"`
-	Author           string           `json:"author,omitempty"`
-	Timeout          time.Duration    `json:"timeout"`
-	CreatedAt        time.Time        `json:"created_at"`
-	Realm            string           `json:"realm"`
-	Scheduler        string           `json:"scheduler"`
+	ID               string            `json:"id"`
+	Kind             NotificationKind  `json:"kind,omitempty"` // "notification" | "event_handler"
+	ObjectType       ObjectType        `json:"object_type"`
+	HostName         string            `json:"host_name"`
+	ServiceDesc      string            `json:"service_desc,omitempty"`
+	NotificationType NotificationType  `json:"notification_type"` // PROBLEM, RECOVERY, ACKNOWLEDGEMENT, FLAPPING_START, FLAPPING_STOP, DOWNTIME_START, DOWNTIME_END, EVENT_HANDLER
+	State            string            `json:"state"`
+	Output           string            `json:"output"`
+	ContactName      string            `json:"contact_name"`
+	ContactEmail     string            `json:"contact_email,omitempty"`
+	CommandName      string            `json:"command_name"`
+	CommandLine      string            `json:"command_line"`
+	CommandArgs      []string          `json:"command_args,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	Comment          string            `json:"comment,omitempty"`
+	Author           string            `json:"author,omitempty"`
+	Timeout          time.Duration     `json:"timeout"`
+	CreatedAt        time.Time         `json:"created_at"`
+	Realm            string            `json:"realm"`
+	Scheduler        string            `json:"scheduler"`
 	// Attempt numbers the hand-overs of this alert, from 1. The result carries it back, so a
 	// late report about one attempt is never mistaken for the outcome of the next.
 	Attempt int `json:"attempt,omitempty"`
@@ -313,9 +338,30 @@ type Downtime struct {
 	Comment     string     `json:"comment"`
 	StartTime   time.Time  `json:"start_time"`
 	EndTime     time.Time  `json:"end_time"`
+	// Fixed is false for a flexible downtime: it lasts Duration from the first problem seen
+	// between StartTime and EndTime.
+	Fixed    bool          `json:"fixed"`
+	Duration time.Duration `json:"duration,omitempty"`
+	// TriggerID is the number other downtimes use to be started with this one, and TriggeredBy
+	// the ID of the downtime this one starts with.
+	TriggerID   int64      `json:"trigger_id,omitempty"`
+	TriggeredBy string     `json:"triggered_by,omitempty"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	Propagated  bool       `json:"propagated,omitempty"`
 	Active      bool       `json:"active"`
 	Cancelled   bool       `json:"cancelled"`
 	CreatedAt   time.Time  `json:"created_at"`
+}
+
+// Flexible reports whether the downtime waits for a problem to start.
+func (d *Downtime) Flexible() bool { return !d.Fixed && d.Duration > 0 }
+
+// ExpiresAt returns when the downtime ends for good, whether it started or not.
+func (d *Downtime) ExpiresAt() time.Time {
+	if d.Flexible() && d.StartedAt != nil {
+		return d.StartedAt.Add(d.Duration)
+	}
+	return d.EndTime
 }
 
 // Acknowledgement records operator acknowledgement of a problem state.
@@ -383,68 +429,6 @@ type AuditEntry struct {
 	OccurredAt time.Time       `json:"occurred_at"`
 }
 
-// ExternalCommandKind enumerates supported control commands.
-type ExternalCommandKind string
-
-const (
-	CmdForceCheck                ExternalCommandKind = "FORCE_CHECK"
-	CmdAcknowledge               ExternalCommandKind = "ACKNOWLEDGE"
-	CmdRemoveAck                 ExternalCommandKind = "REMOVE_ACK"
-	CmdScheduleDowntime          ExternalCommandKind = "SCHEDULE_DOWNTIME"
-	CmdCancelDowntime            ExternalCommandKind = "CANCEL_DOWNTIME"
-	CmdAddComment                ExternalCommandKind = "ADD_COMMENT"
-	CmdDeleteComment             ExternalCommandKind = "DELETE_COMMENT"
-	CmdEnableChecks              ExternalCommandKind = "ENABLE_CHECKS"
-	CmdDisableChecks             ExternalCommandKind = "DISABLE_CHECKS"
-	CmdEnableNotifications       ExternalCommandKind = "ENABLE_NOTIFICATIONS"
-	CmdDisableNotifications      ExternalCommandKind = "DISABLE_NOTIFICATIONS"
-	CmdPassiveCheckResult        ExternalCommandKind = "PASSIVE_CHECK_RESULT"
-	CmdScheduleContactDowntime   ExternalCommandKind = "SCHEDULE_CONTACT_DOWNTIME"
-	CmdCancelContactDowntime     ExternalCommandKind = "CANCEL_CONTACT_DOWNTIME"
-	CmdScheduleCheck             ExternalCommandKind = "SCHEDULE_CHECK"
-	CmdScheduleHostSvcChecks     ExternalCommandKind = "SCHEDULE_HOST_SVC_CHECKS"
-	CmdScheduleHostSvcDowntime   ExternalCommandKind = "SCHEDULE_HOST_SVC_DOWNTIME"
-	CmdScheduleHostgroupDowntime ExternalCommandKind = "SCHEDULE_HOSTGROUP_DOWNTIME"
-	CmdEnablePassiveChecks       ExternalCommandKind = "ENABLE_PASSIVE_CHECKS"
-	CmdDisablePassiveChecks      ExternalCommandKind = "DISABLE_PASSIVE_CHECKS"
-	CmdEnableEventHandler        ExternalCommandKind = "ENABLE_EVENT_HANDLER"
-	CmdDisableEventHandler       ExternalCommandKind = "DISABLE_EVENT_HANDLER"
-	CmdEnableFlapDetection       ExternalCommandKind = "ENABLE_FLAP_DETECTION"
-	CmdDisableFlapDetection      ExternalCommandKind = "DISABLE_FLAP_DETECTION"
-	CmdSendCustomNotification    ExternalCommandKind = "SEND_CUSTOM_NOTIFICATION"
-	CmdDeleteAllComments         ExternalCommandKind = "DELETE_ALL_COMMENTS"
-	CmdChangeCheckInterval       ExternalCommandKind = "CHANGE_CHECK_INTERVAL"
-)
-
-// ExternalCommand carries an operator or receiver command to a Scheduler.
-type ExternalCommand struct {
-	Kind            ExternalCommandKind `json:"kind"`
-	ObjectType      ObjectType          `json:"object_type"`
-	HostName        string              `json:"host_name"`
-	ServiceDesc     string              `json:"service_desc,omitempty"`
-	HostGroup       string              `json:"host_group,omitempty"`
-	ContactName     string              `json:"contact_name,omitempty"`
-	Author          string              `json:"author"`
-	Comment         string              `json:"comment,omitempty"`
-	Sticky          bool                `json:"sticky,omitempty"`
-	Persistent      bool                `json:"persistent,omitempty"`
-	Notify          bool                `json:"notify,omitempty"`
-	Forced          bool                `json:"forced,omitempty"`
-	Broadcast       bool                `json:"broadcast,omitempty"`
-	IncludeServices bool                `json:"include_services,omitempty"`
-	IntervalSec     float64             `json:"interval_sec,omitempty"`
-	IntervalUnits   float64             `json:"interval_units,omitempty"`
-	ExpiresAt       *time.Time          `json:"expires_at,omitempty"`
-	StartTime       *time.Time          `json:"start_time,omitempty"`
-	EndTime         *time.Time          `json:"end_time,omitempty"`
-	TargetID        string              `json:"target_id,omitempty"`
-	ExitCode        int                 `json:"exit_code,omitempty"`
-	Output          string              `json:"output,omitempty"`
-	LongOutput      string              `json:"long_output,omitempty"`
-	PerfdataRaw     string              `json:"perfdata_raw,omitempty"`
-	Timestamp       time.Time           `json:"timestamp"`
-}
-
 // BrokType classifies events emitted by Schedulers/Arbiter toward Brokers.
 type BrokType string
 
@@ -462,6 +446,8 @@ const (
 	BrokDaemonStatus    BrokType = "daemon_status"
 	BrokConfigSnapshot  BrokType = "config_snapshot"
 	BrokContactDowntime BrokType = "contact_downtime"
+	BrokRuntimeOverride BrokType = "runtime_override"
+	BrokExternalCommand BrokType = "external_command"
 )
 
 // Known reports whether this version knows what to do with the event.
@@ -469,7 +455,7 @@ func (t BrokType) Known() bool {
 	switch t {
 	case BrokInitialSync, BrokHostStatus, BrokServiceStatus, BrokStateHistory, BrokPerfdata, BrokDowntime,
 		BrokAcknowledgement, BrokComment, BrokCommentDelete, BrokNotification, BrokDaemonStatus,
-		BrokConfigSnapshot, BrokContactDowntime:
+		BrokConfigSnapshot, BrokContactDowntime, BrokRuntimeOverride, BrokExternalCommand:
 		return true
 	}
 	return false
@@ -514,6 +500,7 @@ type InitialSyncPayload struct {
 	Acknowledgements    []Acknowledgement   `json:"acknowledgements"`
 	Comments            []Comment           `json:"comments"`
 	ContactDowntimes    []ContactDowntime   `json:"contact_downtimes,omitempty"`
+	Overrides           []RuntimeOverride   `json:"overrides,omitempty"`
 }
 
 // PerfdataBatchPayload carries time-series samples from a check result.

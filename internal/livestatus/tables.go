@@ -28,7 +28,8 @@ var validTableColumns = map[string]map[string]bool{
 		"event_handler": true, "event_handler_enabled": true, "active_modulations": true,
 		"business_impact": true, "effective_business_impact": true, "is_problem": true,
 		"is_impact": true, "source_problems": true, "impacts": true, "scheduler_name": true,
-		"custom_variables": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
+		"pnpgraph_present": true,
 	},
 	"services": {
 		"host_name": true, "description": true, "service_description": true, "display_name": true,
@@ -44,7 +45,8 @@ var validTableColumns = map[string]map[string]bool{
 		"event_handler_enabled": true, "active_modulations": true, "business_impact": true,
 		"effective_business_impact": true, "is_problem": true, "is_impact": true,
 		"source_problems": true, "impacts": true, "scheduler_name": true,
-		"custom_variables": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
+		"pnpgraph_present": true,
 	},
 	"hostgroups": {
 		"name": true, "alias": true, "members": true, "num_hosts": true,
@@ -75,7 +77,10 @@ var validTableColumns = map[string]map[string]bool{
 		"bp_rule_services": true, "daemons_healthy": true, "daemons_total": true,
 		"enable_notifications": true, "accept_passive_host_checks": true, "accept_passive_service_checks": true,
 		"execute_host_checks": true, "execute_service_checks": true, "enable_event_handlers": true,
-		"enable_flap_detection": true, "interval_length": true, "storage_backend": true,
+		"enable_flap_detection": true, "process_performance_data": true,
+		"check_host_freshness": true, "check_service_freshness": true,
+		"obsess_over_hosts": true, "obsess_over_services": true,
+		"interval_length": true, "storage_backend": true,
 		"livestatus_version": true, "program_version": true,
 	},
 	"log": {
@@ -83,6 +88,7 @@ var validTableColumns = map[string]map[string]bool{
 		"host_name": true, "service_desc": true, "service_description": true,
 		"state": true, "state_type": true, "attempt": true,
 		"output": true, "plugin_output": true, "message": true,
+		"class": true, "contact_name": true, "command_name": true,
 	},
 	"daemons": {
 		"name": true, "role": true, "realm": true, "address": true, "port": true,
@@ -90,6 +96,84 @@ var validTableColumns = map[string]map[string]bool{
 		"version": true, "last_heartbeat": true, "started_at": true, "checks_scheduled": true,
 		"checks_executed": true, "checks_in_flight": true, "host_count": true,
 		"service_count": true, "errors": true,
+	},
+	"contacts": {
+		"name": true, "alias": true, "email": true, "pager": true,
+		"host_notifications_enabled": true, "service_notifications_enabled": true,
+		"host_notification_period": true, "service_notification_period": true,
+		"host_notification_options": true, "service_notification_options": true,
+		"can_submit_commands": true,
+	},
+	"contactgroups": {
+		"name": true, "alias": true, "members": true,
+	},
+	"commands": {
+		"name": true, "line": true,
+	},
+	"timeperiods": {
+		"name": true, "alias": true, "in": true, "exclude": true,
+	},
+	"hostsbygroup": {
+		"name": true, "host_name": true, "alias": true, "display_name": true,
+		"address": true, "realm": true, "groups": true, "host_groups": true,
+		"parents": true, "state": true, "state_name": true, "state_type": true,
+		"attempt": true, "current_attempt": true, "max_attempts": true, "max_check_attempts": true,
+		"output": true, "plugin_output": true, "long_plugin_output": true, "perf_data": true,
+		"latency": true, "execution_time": true, "last_check": true, "next_check": true,
+		"last_state_change": true, "last_hard_state_change": true, "last_hard_state": true,
+		"acknowledged": true, "in_downtime": true, "scheduled_downtime_depth": true,
+		"flapping": true, "is_flapping": true, "active_checks_enabled": true,
+		"passive_checks_enabled": true, "notifications_enabled": true, "check_command": true,
+		"event_handler": true, "event_handler_enabled": true, "active_modulations": true,
+		"business_impact": true, "effective_business_impact": true, "is_problem": true,
+		"is_impact": true, "source_problems": true, "impacts": true, "scheduler_name": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
+		"pnpgraph_present": true,
+		"hostgroup_name":   true, "hostgroup_alias": true,
+	},
+	"servicesbygroup": {
+		"host_name": true, "description": true, "service_description": true, "display_name": true,
+		"realm": true, "groups": true, "service_groups": true, "state": true, "state_name": true,
+		"state_type": true, "attempt": true, "current_attempt": true, "max_attempts": true,
+		"max_check_attempts": true, "output": true, "plugin_output": true, "long_plugin_output": true,
+		"perf_data": true, "latency": true, "execution_time": true, "last_check": true,
+		"next_check": true, "last_state_change": true, "last_hard_state_change": true,
+		"last_hard_state": true, "acknowledged": true, "in_downtime": true,
+		"scheduled_downtime_depth": true, "flapping": true, "is_flapping": true,
+		"active_checks_enabled": true, "passive_checks_enabled": true, "notifications_enabled": true,
+		"bp_rule": true, "bp_explanation": true, "check_command": true, "event_handler": true,
+		"event_handler_enabled": true, "active_modulations": true, "business_impact": true,
+		"effective_business_impact": true, "is_problem": true, "is_impact": true,
+		"source_problems": true, "impacts": true, "scheduler_name": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
+		"pnpgraph_present":  true,
+		"servicegroup_name": true, "servicegroup_alias": true,
+	},
+	"servicesbyhostgroup": {
+		"host_name": true, "description": true, "service_description": true, "display_name": true,
+		"realm": true, "groups": true, "service_groups": true, "state": true, "state_name": true,
+		"state_type": true, "attempt": true, "current_attempt": true, "max_attempts": true,
+		"max_check_attempts": true, "output": true, "plugin_output": true, "long_plugin_output": true,
+		"perf_data": true, "latency": true, "execution_time": true, "last_check": true,
+		"next_check": true, "last_state_change": true, "last_hard_state_change": true,
+		"last_hard_state": true, "acknowledged": true, "in_downtime": true,
+		"scheduled_downtime_depth": true, "flapping": true, "is_flapping": true,
+		"active_checks_enabled": true, "passive_checks_enabled": true, "notifications_enabled": true,
+		"bp_rule": true, "bp_explanation": true, "check_command": true, "event_handler": true,
+		"event_handler_enabled": true, "active_modulations": true, "business_impact": true,
+		"effective_business_impact": true, "is_problem": true, "is_impact": true,
+		"source_problems": true, "impacts": true, "scheduler_name": true,
+		"custom_variables": true, "contacts": true, "contact_groups": true,
+		"pnpgraph_present": true,
+		"hostgroup_name":   true, "hostgroup_alias": true,
+	},
+	"statehist": {
+		"host_name": true, "service_description": true, "time": true,
+		"state": true, "state_type": true, "duration": true,
+		"duration_part": true, "log_output": true, "from": true, "until": true,
+	},
+	"columns": {
+		"table": true, "name": true, "description": true, "type": true,
 	},
 }
 
@@ -124,6 +208,7 @@ func hostRecord(h domain.HostStatus, includeCustomVars bool) map[string]any {
 		"plugin_output":             h.Output,
 		"long_plugin_output":        h.LongOutput,
 		"perf_data":                 h.PerfdataRaw,
+		"pnpgraph_present":          boolInt(len(h.Perfdata) > 0 || strings.TrimSpace(h.PerfdataRaw) != ""),
 		"latency":                   h.LatencyMs,
 		"execution_time":            h.ExecutionTimeMs,
 		"last_check":                timeUnix(h.LastCheck),
@@ -151,6 +236,8 @@ func hostRecord(h domain.HostStatus, includeCustomVars bool) map[string]any {
 		"impacts":                   h.Impacts,
 		"scheduler_name":            h.SchedulerName,
 		"custom_variables":          cv,
+		"contacts":                  []string(nil),
+		"contact_groups":            []string(nil),
 	}
 }
 
@@ -178,6 +265,7 @@ func serviceRecord(s domain.ServiceStatus, includeCustomVars bool) map[string]an
 		"plugin_output":             s.Output,
 		"long_plugin_output":        s.LongOutput,
 		"perf_data":                 s.PerfdataRaw,
+		"pnpgraph_present":          boolInt(len(s.Perfdata) > 0 || strings.TrimSpace(s.PerfdataRaw) != ""),
 		"latency":                   s.LatencyMs,
 		"execution_time":            s.ExecutionTimeMs,
 		"last_check":                timeUnix(s.LastCheck),
@@ -207,6 +295,8 @@ func serviceRecord(s domain.ServiceStatus, includeCustomVars bool) map[string]an
 		"impacts":                   s.Impacts,
 		"scheduler_name":            s.SchedulerName,
 		"custom_variables":          cv,
+		"contacts":                  []string(nil),
+		"contact_groups":            []string(nil),
 	}
 }
 
@@ -641,6 +731,13 @@ func queryNeedsLongOutput(q parsedQuery) bool {
 func queryNeedsCustomVars(q parsedQuery) bool {
 	return queryReferencesColumn(q, func(col string) bool {
 		return strings.EqualFold(strings.TrimSpace(col), "custom_variables")
+	})
+}
+
+func queryNeedsContacts(q parsedQuery) bool {
+	return queryReferencesColumn(q, func(col string) bool {
+		lc := strings.ToLower(strings.TrimSpace(col))
+		return lc == "contacts" || lc == "contact_groups"
 	})
 }
 

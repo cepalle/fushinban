@@ -2,7 +2,10 @@
 
 package domain
 
-import "time"
+import (
+	"cmp"
+	"time"
+)
 
 // DaemonRole enumerates the six distributed Shinken daemon roles.
 type DaemonRole string
@@ -63,12 +66,29 @@ type DaemonInfo struct {
 	Stats         DaemonStats `json:"stats"`
 }
 
+// ProgramIdentity sums up the cluster as the single program that monitoring tools expect: running
+// since its first daemon started, in the version of its Arbiter. started is zero when no daemon
+// told.
+func ProgramIdentity(daemons []DaemonInfo) (started time.Time, version string) {
+	for i := range daemons {
+		d := &daemons[i]
+		if !d.StartedAt.IsZero() && (started.IsZero() || d.StartedAt.Before(started)) {
+			started = d.StartedAt
+		}
+		if d.Version != "" && (version == "" || d.Role == RoleArbiter) {
+			version = d.Version
+		}
+	}
+	return started, "shinken-go-" + cmp.Or(version, "unknown")
+}
+
 // RealmConfigSlice holds the immutable configuration slice pushed by the Arbiter to a Scheduler.
 type RealmConfigSlice struct {
 	Realm               string                     `json:"realm"`
 	SchedulerName       string                     `json:"scheduler_name"`
 	ConfigHash          string                     `json:"config_hash"`
 	IntervalLength      int                        `json:"interval_length,omitempty"`
+	GlobalSettings      GlobalSettings             `json:"global_settings,omitempty"`
 	Hosts               []Host                     `json:"hosts"`
 	Services            []Service                  `json:"services"`
 	Commands            []Command                  `json:"commands"`

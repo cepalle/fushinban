@@ -403,7 +403,8 @@ func (r *HybridRunner) RegisterWithEnv(name string, fn BuiltinEnvFunc) {
 }
 
 // Execute runs req.CommandArgs directly when provided, otherwise tokenizes
-// req.CommandLine and runs the resolved built-in or external plugin.
+// req.CommandLine and runs the resolved built-in or external plugin. External
+// plugins also get the safe entries of req.Env.
 func (r *HybridRunner) Execute(ctx context.Context, req domain.CheckRequest) domain.CheckResult {
 	if len(req.CommandArgs) > 0 {
 		return r.executeTokens(ctx, req, req.CommandArgs)
@@ -509,6 +510,7 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 	if isBuiltin {
 		code, stdout := builtinFn(checkCtx, env, args)
 		res.ExitCode = code
+		res.TimedOut = code != 0 && errors.Is(checkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		out, longOut, perfRaw, metrics := perfdata.SplitOutput(stdout)
 		res.Output = out
 		res.LongOutput = longOut
@@ -530,6 +532,7 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 		AllowUnconfinedExternal: allowUnconfined,
 		AllowedDir:              allowedDir,
 		AllowPowerShellBypass:   allowPSBypass,
+		DynamicEnv:              req.Env,
 		CachedEnv:               cachedEnv,
 	}
 	execRes := executeExternal(checkCtx, execCfg, cmdName, args)
@@ -537,6 +540,7 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 
 	if execRes.TimedOut {
 		res.ExitCode = 2
+		res.TimedOut = true
 		res.Output = fmt.Sprintf("CRITICAL - plugin timed out after %s", timeout)
 		res.Error = "timeout"
 		return res

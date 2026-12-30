@@ -901,6 +901,27 @@ paths:
           in: query
           schema:
             type: string
+        - name: from
+          in: query
+          description: Inclusive lower bound (RFC3339, Unix seconds, or relative duration e.g. 24h, 7d)
+          schema:
+            type: string
+        - name: to
+          in: query
+          description: Inclusive upper bound (RFC3339, Unix seconds, or relative duration)
+          schema:
+            type: string
+        - name: state
+          in: query
+          schema:
+            type: string
+        - name: state_type
+          in: query
+          schema:
+            type: string
+            enum:
+              - soft
+              - hard
         - name: q
           in: query
           schema:
@@ -944,6 +965,410 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/InternalError"
+
+  /api/v1/downtimes:
+    get:
+      tags:
+        - Monitoring
+      summary: List all host and service downtimes (contact-scoped)
+      operationId: listDowntimes
+      parameters:
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: service
+          in: query
+          schema:
+            type: string
+        - name: active
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: List of downtimes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Downtime"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/comments:
+    get:
+      tags:
+        - Monitoring
+      summary: List all host and service comments (contact-scoped)
+      operationId: listComments
+      parameters:
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: service
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: List of comments
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Comment"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/acknowledgements:
+    get:
+      tags:
+        - Monitoring
+      summary: List host and service acknowledgements (contact-scoped)
+      operationId: listAcknowledgements
+      parameters:
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: service
+          in: query
+          schema:
+            type: string
+        - name: active
+          in: query
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: List of acknowledgements
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Acknowledgement"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/reports/availability:
+    get:
+      tags:
+        - Monitoring
+      summary: Availability / SLA report (avail.cgi equivalent, contact-scoped)
+      operationId: getAvailabilityReport
+      parameters:
+        - name: from
+          in: query
+          schema:
+            type: string
+        - name: to
+          in: query
+          schema:
+            type: string
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: service
+          in: query
+          schema:
+            type: string
+        - name: include_soft
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Availability report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AvailabilityReport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/reports/summary:
+    get:
+      tags:
+        - Monitoring
+      summary: Top alert producers summary (summary.cgi equivalent, contact-scoped)
+      operationId: getAlertSummaryReport
+      parameters:
+        - name: from
+          in: query
+          schema:
+            type: string
+        - name: to
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+      responses:
+        "200":
+          description: Alert summary report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AlertSummaryReport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /api/v1/reports/histogram:
+    get:
+      tags:
+        - Monitoring
+      summary: State transition histogram (histogram.cgi equivalent, contact-scoped)
+      operationId: getHistogramReport
+      parameters:
+        - name: from
+          in: query
+          schema:
+            type: string
+        - name: to
+          in: query
+          schema:
+            type: string
+        - name: bucket
+          in: query
+          schema:
+            type: string
+            enum:
+              - hour
+              - day
+            default: hour
+      responses:
+        "200":
+          description: Histogram report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HistogramReport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /cgi-bin/statusjson.cgi:
+    get:
+      tags:
+        - Monitoring
+      summary: The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4
+      description: |
+        Beside the parameters below, each query takes selectors such as `hostname` or
+        `servicestatus`. `query=help` lists them. A selector that a query does not take is
+        refused rather than ignored.
+      operationId: nagiosStatusJsonCgi
+      parameters:
+        - $ref: "#/components/parameters/NagiosQuery"
+        - $ref: "#/components/parameters/NagiosFormatOptions"
+        - $ref: "#/components/parameters/NagiosDetails"
+        - $ref: "#/components/parameters/NagiosStart"
+        - $ref: "#/components/parameters/NagiosCount"
+      responses:
+        "200":
+          $ref: "#/components/responses/NagiosJSON"
+        "400":
+          $ref: "#/components/responses/NagiosJSON"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NagiosJSON"
+        "404":
+          $ref: "#/components/responses/NagiosJSON"
+        "503":
+          $ref: "#/components/responses/NagiosJSON"
+
+  /cgi-bin/objectjson.cgi:
+    get:
+      tags:
+        - Monitoring
+      summary: The configuration objects, as objectjson.cgi of Nagios Core 4
+      description: |
+        Beside the parameters below, each query takes selectors such as `hostname` or
+        `servicestatus`. `query=help` lists them. A selector that a query does not take is
+        refused rather than ignored.
+      operationId: nagiosObjectJsonCgi
+      parameters:
+        - $ref: "#/components/parameters/NagiosQuery"
+        - $ref: "#/components/parameters/NagiosFormatOptions"
+        - $ref: "#/components/parameters/NagiosDetails"
+        - $ref: "#/components/parameters/NagiosStart"
+        - $ref: "#/components/parameters/NagiosCount"
+      responses:
+        "200":
+          $ref: "#/components/responses/NagiosJSON"
+        "400":
+          $ref: "#/components/responses/NagiosJSON"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NagiosJSON"
+        "404":
+          $ref: "#/components/responses/NagiosJSON"
+        "503":
+          $ref: "#/components/responses/NagiosJSON"
+
+  /cgi-bin/archivejson.cgi:
+    get:
+      tags:
+        - Monitoring
+      summary: The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4
+      description: |
+        Beside the parameters below, each query takes selectors such as `hostname` or
+        `servicestatus`. `query=help` lists them. A selector that a query does not take is
+        refused rather than ignored.
+      operationId: nagiosArchiveJsonCgi
+      parameters:
+        - $ref: "#/components/parameters/NagiosQuery"
+        - $ref: "#/components/parameters/NagiosFormatOptions"
+        - $ref: "#/components/parameters/NagiosDetails"
+        - $ref: "#/components/parameters/NagiosStart"
+        - $ref: "#/components/parameters/NagiosCount"
+      responses:
+        "200":
+          $ref: "#/components/responses/NagiosJSON"
+        "400":
+          $ref: "#/components/responses/NagiosJSON"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NagiosJSON"
+        "404":
+          $ref: "#/components/responses/NagiosJSON"
+        "503":
+          $ref: "#/components/responses/NagiosJSON"
+
+  /nagios/cgi-bin/statusjson.cgi:
+    get:
+      tags:
+        - Monitoring
+      summary: The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4 (alias)
+      description: |
+        Beside the parameters below, each query takes selectors such as `hostname` or
+        `servicestatus`. `query=help` lists them. A selector that a query does not take is
+        refused rather than ignored.
+      operationId: nagiosStatusJsonCgiAlias
+      parameters:
+        - $ref: "#/components/parameters/NagiosQuery"
+        - $ref: "#/components/parameters/NagiosFormatOptions"
+        - $ref: "#/components/parameters/NagiosDetails"
+        - $ref: "#/components/parameters/NagiosStart"
+        - $ref: "#/components/parameters/NagiosCount"
+      responses:
+        "200":
+          $ref: "#/components/responses/NagiosJSON"
+        "400":
+          $ref: "#/components/responses/NagiosJSON"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NagiosJSON"
+        "404":
+          $ref: "#/components/responses/NagiosJSON"
+        "503":
+          $ref: "#/components/responses/NagiosJSON"
+
+  /nagios/cgi-bin/objectjson.cgi:
+    get:
+      tags:
+        - Monitoring
+      summary: The configuration objects, as objectjson.cgi of Nagios Core 4 (alias)
+      description: |
+        Beside the parameters below, each query takes selectors such as `hostname` or
+        `servicestatus`. `query=help` lists them. A selector that a query does not take is
+        refused rather than ignored.
+      operationId: nagiosObjectJsonCgiAlias
+      parameters:
+        - $ref: "#/components/parameters/NagiosQuery"
+        - $ref: "#/components/parameters/NagiosFormatOptions"
+        - $ref: "#/components/parameters/NagiosDetails"
+        - $ref: "#/components/parameters/NagiosStart"
+        - $ref: "#/components/parameters/NagiosCount"
+      responses:
+        "200":
+          $ref: "#/components/responses/NagiosJSON"
+        "400":
+          $ref: "#/components/responses/NagiosJSON"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NagiosJSON"
+        "404":
+          $ref: "#/components/responses/NagiosJSON"
+        "503":
+          $ref: "#/components/responses/NagiosJSON"
+
+  /nagios/cgi-bin/archivejson.cgi:
+    get:
+      tags:
+        - Monitoring
+      summary: The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4 (alias)
+      description: |
+        Beside the parameters below, each query takes selectors such as `hostname` or
+        `servicestatus`. `query=help` lists them. A selector that a query does not take is
+        refused rather than ignored.
+      operationId: nagiosArchiveJsonCgiAlias
+      parameters:
+        - $ref: "#/components/parameters/NagiosQuery"
+        - $ref: "#/components/parameters/NagiosFormatOptions"
+        - $ref: "#/components/parameters/NagiosDetails"
+        - $ref: "#/components/parameters/NagiosStart"
+        - $ref: "#/components/parameters/NagiosCount"
+      responses:
+        "200":
+          $ref: "#/components/responses/NagiosJSON"
+        "400":
+          $ref: "#/components/responses/NagiosJSON"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/NagiosJSON"
+        "404":
+          $ref: "#/components/responses/NagiosJSON"
+        "503":
+          $ref: "#/components/responses/NagiosJSON"
 
   /api/v1/contact-downtimes:
     get:
@@ -2293,6 +2718,37 @@ components:
       description: Static scrape token for `/metrics` when `SHINKEN_METRICS_TOKEN` is configured.
 
   parameters:
+    NagiosQuery:
+      name: query
+      in: query
+      required: true
+      schema:
+        type: string
+    NagiosFormatOptions:
+      name: formatoptions
+      in: query
+      description: Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers
+      schema:
+        type: string
+    NagiosDetails:
+      name: details
+      in: query
+      schema:
+        type: boolean
+    NagiosStart:
+      name: start
+      in: query
+      description: The first item of a list, from 0
+      schema:
+        type: integer
+        minimum: 0
+    NagiosCount:
+      name: count
+      in: query
+      description: The most items to list
+      schema:
+        type: integer
+        minimum: 0
     LimitParam:
       name: limit
       in: query
@@ -2392,6 +2848,12 @@ components:
         type: integer
 
   responses:
+    NagiosJSON:
+      description: The answer, or what is wrong with the query
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/NagiosJSONResponse"
     OkAck:
       description: Operation accepted and completed
       content:
@@ -2778,6 +3240,8 @@ components:
       properties:
         name:
           type: string
+        display_name:
+          type: string
         alias:
           type: string
         address:
@@ -2858,6 +3322,10 @@ components:
             type: integer
         acknowledged:
           type: boolean
+        ack_author:
+          type: string
+        ack_comment:
+          type: string
         in_downtime:
           type: boolean
         downtime_depth:
@@ -2912,6 +3380,27 @@ components:
           type: object
           additionalProperties:
             type: string
+        last_state:
+          $ref: "#/components/schemas/HostState"
+        event_id:
+          type: integer
+          format: int64
+        last_event_id:
+          type: integer
+          format: int64
+        problem_id:
+          type: integer
+          format: int64
+        last_problem_id:
+          type: integer
+          format: int64
+        check_type:
+          type: integer
+        ack_type:
+          type: integer
+        modified_attributes:
+          type: integer
+          format: int64
         updated_at:
           type: string
           format: date-time
@@ -3025,6 +3514,10 @@ components:
             type: integer
         acknowledged:
           type: boolean
+        ack_author:
+          type: string
+        ack_comment:
+          type: string
         in_downtime:
           type: boolean
         downtime_depth:
@@ -3083,6 +3576,27 @@ components:
           type: object
           additionalProperties:
             type: string
+        last_state:
+          $ref: "#/components/schemas/ServiceState"
+        event_id:
+          type: integer
+          format: int64
+        last_event_id:
+          type: integer
+          format: int64
+        problem_id:
+          type: integer
+          format: int64
+        last_problem_id:
+          type: integer
+          format: int64
+        check_type:
+          type: integer
+        ack_type:
+          type: integer
+        modified_attributes:
+          type: integer
+          format: int64
         updated_at:
           type: string
           format: date-time
@@ -3348,6 +3862,23 @@ components:
         active:
           type: boolean
         cancelled:
+          type: boolean
+        fixed:
+          type: boolean
+        duration:
+          type: integer
+          format: int64
+        trigger_id:
+          type: integer
+          format: int64
+        triggered_by:
+          type: string
+        started_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+        propagated:
           type: boolean
         created_at:
           type: string
@@ -3638,6 +4169,9 @@ components:
             - viewer
         display_name:
           type: string
+        contact_name:
+          type: string
+          description: Optional Shinken contact name restricting visibility and actions for non-admin users.
         auth_source:
           type: string
           enum:
@@ -3675,6 +4209,9 @@ components:
             - viewer
         display_name:
           type: string
+        contact_name:
+          type: string
+          description: Optional Shinken contact name restricting visibility and actions for non-admin users.
 
     LoginRequest:
       type: object
@@ -3738,6 +4275,9 @@ components:
             - viewer
         display_name:
           type: string
+        contact_name:
+          type: string
+          description: Optional Shinken contact name restricting visibility and actions for non-admin users.
 
     UpdateUserRequest:
       type: object
@@ -3750,6 +4290,9 @@ components:
             - viewer
         display_name:
           type: string
+        contact_name:
+          type: string
+          description: Optional Shinken contact name restricting visibility and actions for non-admin users (empty string clears restriction).
         password:
           type: string
           format: password
@@ -4421,6 +4964,11 @@ components:
           type: boolean
         notify:
           type: boolean
+        expire_time:
+          type:
+            - string
+            - "null"
+          format: date-time
 
     ScheduleDowntimeRequest:
       type: object
@@ -4445,6 +4993,16 @@ components:
             - string
             - "null"
           format: date-time
+        fixed:
+          type: boolean
+        duration_sec:
+          type: integer
+          format: int64
+          minimum: 0
+        trigger_id:
+          type: string
+        host_and_services:
+          type: boolean
 
     ScheduleContactDowntimeRequest:
       type: object
@@ -4501,8 +5059,226 @@ components:
           enum:
             - checks
             - notifications
+            - passive_checks
+            - event_handler
+            - flap_detection
         enabled:
           type: boolean
+
+    AvailabilityEntry:
+      type: object
+      required:
+        - object_type
+        - host_name
+        - total_seconds
+        - state_seconds
+        - state_percent
+        - scheduled_downtime_seconds
+        - scheduled_downtime_percent
+        - indeterminate_seconds
+        - indeterminate_percent
+        - availability_percent
+        - transitions
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        total_seconds:
+          type: number
+        state_seconds:
+          type: object
+          additionalProperties:
+            type: number
+        state_percent:
+          type: object
+          additionalProperties:
+            type: number
+        scheduled_downtime_seconds:
+          type: number
+        scheduled_downtime_percent:
+          type: number
+        indeterminate_seconds:
+          type: number
+        indeterminate_percent:
+          type: number
+        availability_percent:
+          type: number
+        transitions:
+          type: integer
+
+    AvailabilityReport:
+      type: object
+      required:
+        - from
+        - to
+        - include_soft
+        - items
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        include_soft:
+          type: boolean
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AvailabilityEntry"
+
+    AlertSummaryEntry:
+      type: object
+      required:
+        - object_type
+        - host_name
+        - total_alerts
+        - hard_alerts
+        - soft_alerts
+        - counts
+      properties:
+        object_type:
+          $ref: "#/components/schemas/ObjectType"
+        host_name:
+          type: string
+        service_desc:
+          type: string
+        total_alerts:
+          type: integer
+        hard_alerts:
+          type: integer
+        soft_alerts:
+          type: integer
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+        last_alert_at:
+          type:
+            - string
+            - "null"
+          format: date-time
+
+    AlertSummaryReport:
+      type: object
+      required:
+        - from
+        - to
+        - total
+        - items
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        total:
+          type: integer
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/AlertSummaryEntry"
+
+    HistogramBucket:
+      type: object
+      required:
+        - timestamp
+        - label
+        - total
+        - counts
+      properties:
+        timestamp:
+          type: string
+          format: date-time
+        label:
+          type: string
+        total:
+          type: integer
+        counts:
+          type: object
+          additionalProperties:
+            type: integer
+
+    HistogramReport:
+      type: object
+      required:
+        - from
+        - to
+        - bucket
+        - total
+        - buckets
+      properties:
+        from:
+          type: string
+          format: date-time
+        to:
+          type: string
+          format: date-time
+        bucket:
+          type: string
+        total:
+          type: integer
+        buckets:
+          type: array
+          items:
+            $ref: "#/components/schemas/HistogramBucket"
+
+    NagiosJSONResponse:
+      type: object
+      required:
+        - format_version
+        - result
+        - data
+      properties:
+        format_version:
+          type: integer
+        result:
+          type: object
+          required:
+            - query_time
+            - cgi
+            - user
+            - query
+            - query_status
+            - program_start
+            - last_data_update
+            - type_code
+            - type_text
+            - message
+          properties:
+            query_time:
+              type: integer
+              format: int64
+              description: Milliseconds since the epoch, as every time in the answer
+            cgi:
+              type: string
+            user:
+              type: string
+            query:
+              type: string
+            query_status:
+              type: string
+            program_start:
+              type: integer
+              format: int64
+            last_data_update:
+              type: integer
+              format: int64
+            type_code:
+              type: integer
+              description: 0 on success
+            type_text:
+              type: string
+            message:
+              type: string
+        data:
+          type: object
+          additionalProperties: true
+          description: The selectors applied and the answer, under the name of the query
 
     RawExternalCommandRequest:
       type: object
@@ -4548,6 +5324,9 @@ components:
           type: string
         author:
           type: string
+        timed_out:
+          type: boolean
+          description: The check was stopped before it ended
         leader_epoch:
           type: integer
           format: int64

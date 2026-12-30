@@ -5,14 +5,19 @@ package plugins
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -414,7 +419,7 @@ func (n *MultiNotifier) Send(ctx context.Context, req domain.NotificationRequest
 }
 
 // SendArgs dispatches a pre-tokenized notification or event-handler argv directly
-// without re-splitting req.CommandLine.
+// without re-splitting req.CommandLine. External commands also get the safe entries of req.Env.
 func (n *MultiNotifier) SendArgs(ctx context.Context, argv []string, req domain.NotificationRequest) domain.NotificationResult {
 	n.mu.RLock()
 	env := n.env
@@ -424,6 +429,7 @@ func (n *MultiNotifier) SendArgs(ctx context.Context, argv []string, req domain.
 		AllowedDir:              n.allowedDir,
 		AllowPowerShellBypass:   n.allowPowerShellBypass,
 		ExtraEnv:                append([]string(nil), n.extraEnv...),
+		DynamicEnv:              req.Env,
 		CachedEnv:               n.cachedEnv,
 	}
 	defaultTimeout := n.defaultTimeout
@@ -598,26 +604,77 @@ func channelRemediateLog(_ context.Context, env NotifierEnv, args []string, req 
 	}
 }
 
-func channelWebhook(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
-	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
-		return domain.NotificationResult{
-			NotSent: true,
-			Error:   "webhook URL missing",
-			Output:  "webhook URL missing",
+type webhookOptions struct {
+	headers map[string]string
+	secret  string
+}
+
+func parseWebhookChannelArgs(name string, args []string) (rawURL string, opts webhookOptions, err error) {
+	if len(args) == 0 {
+		return "", opts, fmt.Errorf("%s URL missing", name)
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var hdrs multiStringFlag
+	fs.Var(&hdrs, "header", "extra HTTP header 'Key: Value' (repeatable)")
+	secret := fs.String("secret", "", "HMAC-SHA256 signing secret (sets X-Shinken-Signature-256)")
+	urlFlag := fs.String("url", "", "webhook target URL")
+
+	parseArgs := args
+	if !strings.HasPrefix(args[0], "-") {
+		rawURL = strings.TrimSpace(args[0])
+		parseArgs = args[1:]
+	}
+	if err := fs.Parse(parseArgs); err != nil {
+		return "", opts, fmt.Errorf("%s args: %w", name, err)
+	}
+	if rawURL == "" {
+		rawURL = strings.TrimSpace(*urlFlag)
+	}
+	if rawURL == "" && fs.NArg() > 0 {
+		rawURL = strings.TrimSpace(fs.Arg(0))
+	}
+	if rawURL == "" {
+		return "", opts, fmt.Errorf("%s URL missing", name)
+	}
+	if len(hdrs) > 0 {
+		opts.headers = make(map[string]string, len(hdrs))
+		for _, h := range hdrs {
+			k, v, ok := strings.Cut(h, ":")
+			if !ok || strings.TrimSpace(k) == "" {
+				return "", opts, fmt.Errorf("%s invalid --header format (expected Key: Value)", name)
+			}
+			opts.headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
 		}
 	}
-	return sendWebhook(ctx, env, args[0], req)
+	opts.secret = strings.TrimSpace(*secret)
+	return rawURL, opts, nil
+}
+
+func channelWebhook(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
+	rawURL, opts, err := parseWebhookChannelArgs("notify_webhook", args)
+	if err != nil {
+		msg := strings.Replace(err.Error(), "notify_webhook URL missing", "webhook URL missing", 1)
+		return domain.NotificationResult{
+			NotSent: true,
+			Error:   msg,
+			Output:  msg,
+		}
+	}
+	return sendWebhookWithOptions(ctx, env, rawURL, req, opts)
 }
 
 func channelRemediateWebhook(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
-	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+	rawURL, opts, err := parseWebhookChannelArgs("remediate_webhook", args)
+	if err != nil {
+		msg := strings.Replace(err.Error(), "remediate_webhook URL missing", "remediation webhook URL missing", 1)
 		return domain.NotificationResult{
 			NotSent: true,
-			Error:   "remediation webhook URL missing",
-			Output:  "remediation webhook URL missing",
+			Error:   msg,
+			Output:  msg,
 		}
 	}
-	return sendWebhook(ctx, env, args[0], req)
+	return sendWebhookWithOptions(ctx, env, rawURL, req, opts)
 }
 
 // webhookPayload is the allowlisted DTO serialized for outbound webhook requests.
@@ -640,7 +697,7 @@ type webhookPayload struct {
 
 const webhookAttempts = 3
 
-func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain.NotificationRequest) domain.NotificationResult {
+func sendWebhookWithOptions(ctx context.Context, env NotifierEnv, rawURL string, req domain.NotificationRequest, opts webhookOptions) domain.NotificationResult {
 	res := domain.NotificationResult{NotSent: true}
 	if _, err := env.Policy.ValidateURL(rawURL); err != nil {
 		res.Error = sanitizeHTTPError(err)
@@ -678,7 +735,7 @@ func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain
 	}
 
 	for attempt := 1; ; attempt++ {
-		status, notSent, err := postWebhook(ctx, client, rawURL, body)
+		status, notSent, err := postWebhookWithOptions(ctx, client, rawURL, body, opts)
 		if err == nil {
 			res.Success = true
 			res.NotSent = false
@@ -700,10 +757,10 @@ func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain
 	}
 }
 
-// postWebhook sends body once. On failure, notSent tells whether the receiver is known not to
-// have processed the request: no connection was made, or it answered that it refused it.
+// postWebhookWithOptions sends body once. On failure, notSent tells whether the receiver is known
+// not to have processed the request: no connection was made, or it answered that it refused it.
 // Other 5xx answers and broken connections are ambiguous, the message may have gone through.
-func postWebhook(ctx context.Context, client *http.Client, rawURL string, body []byte) (status int, notSent bool, err error) {
+func postWebhookWithOptions(ctx context.Context, client *http.Client, rawURL string, body []byte, opts webhookOptions) (status int, notSent bool, err error) {
 	var connected atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodPost, rawURL, bytes.NewReader(body)) // #nosec G704 -- the URL comes from the configuration, and the dialer of client enforces the network policy
@@ -713,6 +770,14 @@ func postWebhook(ctx context.Context, client *http.Client, rawURL string, body [
 	// Do not add an Idempotency-Key header: net/http would then resend the request by itself
 	// when the connection breaks, whether or not the receiver honors the key.
 	req.Header.Set("Content-Type", "application/json")
+	for k, v := range opts.headers {
+		req.Header.Set(k, v)
+	}
+	if opts.secret != "" {
+		mac := hmac.New(sha256.New, []byte(opts.secret))
+		mac.Write(body)
+		req.Header.Set("X-Shinken-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	}
 	resp, err := client.Do(req) // #nosec G704 -- same as above
 	if err != nil {
 		return 0, !connected.Load(), err
@@ -724,6 +789,15 @@ func postWebhook(ctx context.Context, client *http.Client, rawURL string, body [
 	}
 	refused := resp.StatusCode < 500 || resp.StatusCode == http.StatusServiceUnavailable
 	return resp.StatusCode, refused, fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+}
+
+func writeMIMEPart(mw *multipart.Writer, contentType string, body []byte) error {
+	part, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {contentType}})
+	if err != nil {
+		return err
+	}
+	_, err = part.Write(body)
+	return err
 }
 
 func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
@@ -738,9 +812,17 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	subjFlag := fs.String("s", "", "email subject")
 	userFlag := fs.String("u", "", "SMTP username")
 	passFlag := fs.String("P", "", "SMTP password")
+	authFlag := fs.String("A", "", "SMTP AUTH mechanism: PLAIN or LOGIN (default PLAIN)")
+	htmlFlag := fs.Bool("html", false, "send multipart/alternative email with HTML body")
 	tlsModeFlag := fs.String("tls-mode", "", "SMTP TLS mode: opportunistic, require, or implicit")
 	if err := fs.Parse(args); err != nil {
 		res.Error = fmt.Sprintf("notify_smtp args: %v", err)
+		res.Output = res.Error
+		return res
+	}
+	authMech := strings.ToUpper(strings.TrimSpace(*authFlag))
+	if authMech != "" && authMech != "PLAIN" && authMech != "LOGIN" {
+		res.Error = fmt.Sprintf("invalid SMTP auth mechanism %q (must be PLAIN or LOGIN)", *authFlag)
 		res.Output = res.Error
 		return res
 	}
@@ -798,29 +880,82 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 	}
 
 	clk := env.clockOrReal()
+	var plainBuf bytes.Buffer
+	fmt.Fprintf(&plainBuf, "Notification Type: %s\r\n", req.NotificationType)
+	fmt.Fprintf(&plainBuf, "Host: %s\r\n", req.HostName)
+	if req.ServiceDesc != "" {
+		fmt.Fprintf(&plainBuf, "Service: %s\r\n", req.ServiceDesc)
+	}
+	fmt.Fprintf(&plainBuf, "State: %s\r\n", req.State)
+	fmt.Fprintf(&plainBuf, "Output: %s\r\n", req.Output)
+	if req.Author != "" {
+		fmt.Fprintf(&plainBuf, "Author: %s\r\n", req.Author)
+	}
+	if req.Comment != "" {
+		fmt.Fprintf(&plainBuf, "Comment: %s\r\n", req.Comment)
+	}
+	extraBody := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if extraBody != "" {
+		fmt.Fprintf(&plainBuf, "\r\n%s\r\n", extraBody)
+	}
+
+	useHTML := *htmlFlag || strings.Contains(strings.ToLower(extraBody), "<html")
 	var msg bytes.Buffer
 	fmt.Fprintf(&msg, "From: %s\r\n", from)
 	fmt.Fprintf(&msg, "To: %s\r\n", strings.Join(recipients, ", "))
 	fmt.Fprintf(&msg, "Subject: %s\r\n", mime.QEncoding.Encode("UTF-8", textenc.SanitizeUTF8(subject)))
 	fmt.Fprintf(&msg, "Date: %s\r\n", clk.Now().UTC().Format(time.RFC1123Z))
 	fmt.Fprintf(&msg, "MIME-Version: 1.0\r\n")
-	fmt.Fprintf(&msg, "Content-Type: text/plain; charset=UTF-8\r\n")
-	fmt.Fprintf(&msg, "\r\n")
-	fmt.Fprintf(&msg, "Notification Type: %s\r\n", req.NotificationType)
-	fmt.Fprintf(&msg, "Host: %s\r\n", req.HostName)
-	if req.ServiceDesc != "" {
-		fmt.Fprintf(&msg, "Service: %s\r\n", req.ServiceDesc)
-	}
-	fmt.Fprintf(&msg, "State: %s\r\n", req.State)
-	fmt.Fprintf(&msg, "Output: %s\r\n", req.Output)
-	if req.Author != "" {
-		fmt.Fprintf(&msg, "Author: %s\r\n", req.Author)
-	}
-	if req.Comment != "" {
-		fmt.Fprintf(&msg, "Comment: %s\r\n", req.Comment)
-	}
-	if extra := strings.TrimSpace(strings.Join(fs.Args(), " ")); extra != "" {
-		fmt.Fprintf(&msg, "\r\n%s\r\n", extra)
+	if !useHTML {
+		fmt.Fprintf(&msg, "Content-Type: text/plain; charset=UTF-8\r\n")
+		fmt.Fprintf(&msg, "\r\n")
+		msg.Write(plainBuf.Bytes())
+	} else {
+		var altBuf bytes.Buffer
+		mw := multipart.NewWriter(&altBuf)
+		fmt.Fprintf(&msg, "Content-Type: multipart/alternative; boundary=%q\r\n", mw.Boundary())
+		fmt.Fprintf(&msg, "\r\n")
+		if err := writeMIMEPart(mw, "text/plain; charset=UTF-8", plainBuf.Bytes()); err != nil {
+			res.Error = fmt.Sprintf("build email: %v", err)
+			res.Output = res.Error
+			return res
+		}
+		htmlBody := extraBody
+		if !strings.Contains(strings.ToLower(extraBody), "<html") {
+			var hb strings.Builder
+			hb.WriteString("<!DOCTYPE html><html><body>")
+			fmt.Fprintf(&hb, "<h3>%s</h3><ul>", html.EscapeString(subject))
+			fmt.Fprintf(&hb, "<li><strong>Type:</strong> %s</li>", html.EscapeString(req.NotificationType))
+			fmt.Fprintf(&hb, "<li><strong>Host:</strong> %s</li>", html.EscapeString(req.HostName))
+			if req.ServiceDesc != "" {
+				fmt.Fprintf(&hb, "<li><strong>Service:</strong> %s</li>", html.EscapeString(req.ServiceDesc))
+			}
+			fmt.Fprintf(&hb, "<li><strong>State:</strong> %s</li>", html.EscapeString(req.State))
+			fmt.Fprintf(&hb, "<li><strong>Output:</strong> %s</li>", html.EscapeString(req.Output))
+			if req.Author != "" {
+				fmt.Fprintf(&hb, "<li><strong>Author:</strong> %s</li>", html.EscapeString(req.Author))
+			}
+			if req.Comment != "" {
+				fmt.Fprintf(&hb, "<li><strong>Comment:</strong> %s</li>", html.EscapeString(req.Comment))
+			}
+			hb.WriteString("</ul>")
+			if extraBody != "" {
+				fmt.Fprintf(&hb, "<pre>%s</pre>", html.EscapeString(extraBody))
+			}
+			hb.WriteString("</body></html>")
+			htmlBody = hb.String()
+		}
+		if err := writeMIMEPart(mw, "text/html; charset=UTF-8", []byte(htmlBody)); err != nil {
+			res.Error = fmt.Sprintf("build email: %v", err)
+			res.Output = res.Error
+			return res
+		}
+		if err := mw.Close(); err != nil {
+			res.Error = fmt.Sprintf("build email: %v", err)
+			res.Output = res.Error
+			return res
+		}
+		msg.Write(altBuf.Bytes())
 	}
 
 	timeout := req.Timeout
@@ -897,7 +1032,12 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 
 	if user != "" {
 		if ok, _ := client.Extension("AUTH"); ok {
-			auth := smtp.PlainAuth("", user, pass, host)
+			var auth smtp.Auth
+			if authMech == "LOGIN" {
+				auth = smtpLoginAuth{username: user, password: pass}
+			} else {
+				auth = smtp.PlainAuth("", user, pass, host)
+			}
 			if err := client.Auth(auth); err != nil {
 				res.Error = fmt.Sprintf("SMTP auth failed: %v", err)
 				res.Output = res.Error
@@ -1047,4 +1187,28 @@ var headerSanitizer = strings.NewReplacer("\r", "", "\n", "")
 
 func sanitizeHeader(s string) string {
 	return strings.TrimSpace(headerSanitizer.Replace(s))
+}
+
+type smtpLoginAuth struct {
+	username string
+	password string
+}
+
+func (a smtpLoginAuth) Start(_ *smtp.ServerInfo) (string, []byte, error) {
+	return "LOGIN", nil, nil
+}
+
+func (a smtpLoginAuth) Next(fromServer []byte, more bool) ([]byte, error) {
+	if !more {
+		return nil, nil
+	}
+	prompt := strings.ToLower(strings.TrimSpace(string(fromServer)))
+	switch {
+	case strings.Contains(prompt, "username"):
+		return []byte(a.username), nil
+	case strings.Contains(prompt, "password"):
+		return []byte(a.password), nil
+	default:
+		return nil, fmt.Errorf("unexpected SMTP LOGIN prompt %q", string(fromServer))
+	}
 }

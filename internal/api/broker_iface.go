@@ -19,11 +19,6 @@ type CommandRouter interface {
 	SubmitPassive(ctx context.Context, req rpc.PassiveCheckRequest) error
 }
 
-// GlobalCommandRouter broadcasts cluster-wide commands across all active Schedulers.
-type GlobalCommandRouter interface {
-	SendGlobalCommand(ctx context.Context, cmd domain.ExternalCommand) error
-}
-
 // TopologyBroker reads cluster daemon topology and dependency graph edges.
 type TopologyBroker interface {
 	GetTopology(ctx context.Context) (rpc.TopologySnapshot, error)

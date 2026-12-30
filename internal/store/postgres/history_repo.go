@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/textenc"
@@ -79,6 +81,25 @@ func buildStateHistoryWhere(f store.HistoryFilter) ([]string, []any) {
 	if f.ServiceDesc != "" {
 		conds = append(conds, "service_desc = "+arg(pg(f.ServiceDesc)))
 	}
+	if cond := visibilityCondition("host_name", "service_desc", f.AllowedHosts, f.AllowedServices, arg); cond != "" {
+		conds = append(conds, cond)
+	}
+	if st := strings.TrimSpace(f.State); st != "" {
+		conds = append(conds, "LOWER(state) = LOWER("+arg(pg(st))+")")
+	}
+	if stRaw := strings.TrimSpace(f.StateType); stRaw != "" {
+		if want, ok := store.ParseStateTypeFilter(stRaw); ok {
+			conds = append(conds, "state_type = "+arg(int(want)))
+		} else {
+			conds = append(conds, "1 = 0")
+		}
+	}
+	if f.From != nil && !f.From.IsZero() {
+		conds = append(conds, "occurred_at >= "+arg(f.From.UTC()))
+	}
+	if f.To != nil && !f.To.IsZero() {
+		conds = append(conds, "occurred_at <= "+arg(f.To.UTC()))
+	}
 	if f.Query != "" {
 		p := arg(escapeLikePattern(pg(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(host_name ILIKE %s ESCAPE '\' OR service_desc ILIKE %s ESCAPE '\' OR output ILIKE %s ESCAPE '\')`, p, p, p))
@@ -86,11 +107,81 @@ func buildStateHistoryWhere(f store.HistoryFilter) ([]string, []any) {
 	return conds, args
 }
 
+const stateHistoryColumns = "id, object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at"
+
+func scanStateHistory(rows pgx.Rows) (domain.StateHistoryEntry, error) {
+	var (
+		e         domain.StateHistoryEntry
+		objType   string
+		stateType int
+	)
+	err := rows.Scan(&e.ID, &objType, &e.HostName, &e.ServiceDesc, &e.State, &stateType, &e.Attempt, &e.Output, &e.OccurredAt)
+	e.ObjectType, e.StateType = domain.ObjectType(objType), domain.StateType(stateType)
+	return e, err
+}
+
+// EachStateChange implements store.HistoryStore.
+func (s *Store) EachStateChange(ctx context.Context, f store.HistoryFilter, fn func(*domain.StateHistoryEntry) error) error {
+	conds, args := buildStateHistoryWhere(f)
+	sql := "SELECT " + stateHistoryColumns + " FROM state_history"
+	if len(conds) > 0 {
+		sql += " WHERE " + strings.Join(conds, " AND ")
+	}
+	rows, err := s.pool.Query(ctx, sql+" ORDER BY occurred_at, id", args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		e, err := scanStateHistory(rows)
+		if err != nil {
+			return err
+		}
+		if err := fn(&e); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+// LastStateChanges implements store.HistoryStore. It looks each object up in the index on
+// (host_name, service_desc, occurred_at) rather than reading the whole history.
+func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, before time.Time) ([]domain.StateHistoryEntry, error) {
+	conds, args := buildStateHistoryWhere(f)
+	args = append(args, before.UTC())
+	conds = append(conds, "host_name = o.host", "service_desc = o.service", fmt.Sprintf("occurred_at < $%d", len(args)))
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+stateHistoryColumns+`
+		FROM (
+			SELECT name AS host, '' AS service FROM host_states
+			UNION ALL
+			SELECT host_name, description FROM service_states
+		) o CROSS JOIN LATERAL (
+			SELECT `+stateHistoryColumns+` FROM state_history
+			WHERE `+strings.Join(conds, " AND ")+`
+			ORDER BY occurred_at DESC, id DESC LIMIT 1
+		) last
+		ORDER BY host_name, service_desc`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []domain.StateHistoryEntry
+	for rows.Next() {
+		e, err := scanStateHistory(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
 	limit := clampHistoryLimit(f.Limit)
 	offset := max(f.Offset, 0)
 	conds, args := buildStateHistoryWhere(f)
-	sql := "SELECT id, object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at FROM state_history"
+	sql := "SELECT " + stateHistoryColumns + " FROM state_history"
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -105,14 +196,10 @@ func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]
 
 	var out []domain.StateHistoryEntry
 	for rows.Next() {
-		var e domain.StateHistoryEntry
-		var obj string
-		var st int
-		if err := rows.Scan(&e.ID, &obj, &e.HostName, &e.ServiceDesc, &e.State, &st, &e.Attempt, &e.Output, &e.OccurredAt); err != nil {
+		e, err := scanStateHistory(rows)
+		if err != nil {
 			return nil, err
 		}
-		e.ObjectType = domain.ObjectType(obj)
-		e.StateType = domain.StateType(st)
 		out = append(out, e)
 	}
 	return out, rows.Err()
@@ -130,7 +217,7 @@ func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilte
 		args = append(args, cur.OccurredAt, cur.ID)
 		conds = append(conds, fmt.Sprintf("(occurred_at, id) < ($%d, $%d)", len(args)-1, len(args)))
 	}
-	sql := "SELECT id, object_type, host_name, service_desc, state, state_type, attempt, output, occurred_at FROM state_history"
+	sql := "SELECT " + stateHistoryColumns + " FROM state_history"
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -145,14 +232,10 @@ func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilte
 
 	var out []domain.StateHistoryEntry
 	for rows.Next() {
-		var e domain.StateHistoryEntry
-		var obj string
-		var st int
-		if err := rows.Scan(&e.ID, &obj, &e.HostName, &e.ServiceDesc, &e.State, &st, &e.Attempt, &e.Output, &e.OccurredAt); err != nil {
+		e, err := scanStateHistory(rows)
+		if err != nil {
 			return nil, "", err
 		}
-		e.ObjectType = domain.ObjectType(obj)
-		e.StateType = domain.StateType(st)
 		out = append(out, e)
 	}
 	if err := rows.Err(); err != nil {
@@ -205,6 +288,18 @@ func buildNotificationWhere(f store.HistoryFilter) ([]string, []any) {
 	}
 	if f.ServiceDesc != "" {
 		conds = append(conds, "service_desc = "+arg(pg(f.ServiceDesc)))
+	}
+	if cond := visibilityCondition("host_name", "service_desc", f.AllowedHosts, f.AllowedServices, arg); cond != "" {
+		conds = append(conds, cond)
+	}
+	if st := strings.TrimSpace(f.State); st != "" {
+		conds = append(conds, "LOWER(state) = LOWER("+arg(pg(st))+")")
+	}
+	if f.From != nil && !f.From.IsZero() {
+		conds = append(conds, "occurred_at >= "+arg(f.From.UTC()))
+	}
+	if f.To != nil && !f.To.IsZero() {
+		conds = append(conds, "occurred_at <= "+arg(f.To.UTC()))
 	}
 	if f.Query != "" {
 		p := arg(escapeLikePattern(pg(f.Query)))
@@ -305,9 +400,18 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 func buildAuditWhere(f store.HistoryFilter) ([]string, []any) {
 	var conds []string
 	var args []any
+	arg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	if f.From != nil && !f.From.IsZero() {
+		conds = append(conds, "occurred_at >= "+arg(f.From.UTC()))
+	}
+	if f.To != nil && !f.To.IsZero() {
+		conds = append(conds, "occurred_at <= "+arg(f.To.UTC()))
+	}
 	if f.Query != "" {
-		args = append(args, escapeLikePattern(textenc.SanitizeUTF8(f.Query)))
-		p := fmt.Sprintf("$%d", len(args))
+		p := arg(escapeLikePattern(textenc.SanitizeUTF8(f.Query)))
 		conds = append(conds, fmt.Sprintf(`(actor ILIKE %s ESCAPE '\' OR action ILIKE %s ESCAPE '\' OR target ILIKE %s ESCAPE '\')`, p, p, p))
 	}
 	return conds, args

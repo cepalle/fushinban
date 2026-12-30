@@ -12,6 +12,8 @@ var (
 	ErrUnauthorized  = errors.New("unauthorized")
 	ErrForbidden     = errors.New("forbidden")
 	ErrInvalidConfig = errors.New("invalid configuration")
+	// ErrProcessFileSource refuses PROCESS_FILE where the file it names cannot be trusted or read.
+	ErrProcessFileSource = errors.New("PROCESS_FILE is only accepted from the command file of a Receiver")
 )
 
 // ValidationIssue describes a configuration parsing, resolution, or validation diagnostic.

@@ -36,26 +36,27 @@ const (
 
 // Options configures a Broker daemon.
 type Options struct {
-	Name              string
-	Realm             string
-	Address           string
-	Port              int
-	Token             string
-	TLS               rpc.TLSConfig
-	AuthOptions       rpc.AuthOptions
-	Version           string
-	ArbiterURL        string
-	ArbiterURLs       []string
-	PollInterval      time.Duration
-	IngestLeaseTTL    time.Duration
-	RetentionPolicy   store.RetentionPolicy
-	RetentionInterval time.Duration
-	Modules           []BrokerModule
-	EnabledModules    []string
-	ModuleConfigs     map[string]map[string]any
-	Store             store.Store
-	Clock             clock.Clock
-	Logger            *slog.Logger
+	Name               string
+	Realm              string
+	RealmFilterEnabled bool // when true and Realm != "All", ingest only schedulers matching Realm/HostedRealms
+	Address            string
+	Port               int
+	Token              string
+	TLS                rpc.TLSConfig
+	AuthOptions        rpc.AuthOptions
+	Version            string
+	ArbiterURL         string
+	ArbiterURLs        []string
+	PollInterval       time.Duration
+	IngestLeaseTTL     time.Duration
+	RetentionPolicy    store.RetentionPolicy
+	RetentionInterval  time.Duration
+	Modules            []BrokerModule
+	EnabledModules     []string
+	ModuleConfigs      map[string]map[string]any
+	Store              store.Store
+	Clock              clock.Clock
+	Logger             *slog.Logger
 }
 
 type schedPollerHandle struct {
@@ -129,6 +130,7 @@ type Daemon struct {
 	edgesCache     []graph.Edge
 	cfgCacheHash   string
 	cfgCache       []byte
+	catalog        catalogCache
 	sfGroup        singleflight.Group
 
 	schedCh chan struct{}
@@ -465,7 +467,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 		d.mu.RLock()
 		standby := d.configPushed && !d.active
-		scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
+		scheds := filterSchedulersByRealm(d.opts.Realm, d.opts.RealmFilterEnabled, d.schedulers)
 		d.mu.RUnlock()
 
 		current := make(map[string]rpc.PeerEndpoint, len(workers))

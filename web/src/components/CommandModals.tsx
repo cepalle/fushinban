@@ -8,16 +8,27 @@ import type { ObjectType } from '../api/types';
 import { api } from '../api/client';
 import { useFocusTrap } from '../hooks/useFocusTrap';
 import { assertNever } from '../utils/assertNever';
+import { sanitizeCommandField } from '../utils/bulkActions';
 
-export type ModalKind = 'ack' | 'downtime' | 'comment' | 'passive' | null;
+export type ModalKind = 'ack' | 'downtime' | 'comment' | 'passive' | 'custom_notification' | null;
 
 interface Props {
   kind: ModalKind;
   objectType: ObjectType;
   hostName: string;
   serviceDesc?: string;
+  author?: string;
   onClose: () => void;
   onSuccess: () => void;
+}
+
+type DowntimePreset = '0.5' | '2' | '6' | '24' | 'custom';
+
+function toLocalDateTimeInput(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(
+    date.getHours(),
+  )}:${pad(date.getMinutes())}`;
 }
 
 export const CommandModal: React.FC<Props> = ({
@@ -25,6 +36,7 @@ export const CommandModal: React.FC<Props> = ({
   objectType,
   hostName,
   serviceDesc,
+  author = 'console',
   onClose,
   onSuccess,
 }) => {
@@ -34,7 +46,15 @@ export const CommandModal: React.FC<Props> = ({
   const [sticky, setSticky] = useState(true);
   const [persistent, setPersistent] = useState(false);
   const [notify, setNotify] = useState(true);
-  const [hours, setHours] = useState(2);
+  const [ackExpire, setAckExpire] = useState('');
+  const [broadcast, setBroadcast] = useState(false);
+  const [forced, setForced] = useState(false);
+  const [durationPreset, setDurationPreset] = useState<DowntimePreset>('2');
+  const [customStart, setCustomStart] = useState(() => toLocalDateTimeInput(new Date()));
+  const [customEnd, setCustomEnd] = useState(() =>
+    toLocalDateTimeInput(new Date(Date.now() + 2 * 3600 * 1000)),
+  );
+  const [validationError, setValidationError] = useState('');
   const [exitCode, setExitCode] = useState(0);
   const [output, setOutput] = useState('OK - manual passive result');
   const [perfRaw, setPerfRaw] = useState('');
@@ -47,19 +67,50 @@ export const CommandModal: React.FC<Props> = ({
         throw new Error('CommandModal submitted without an active kind');
       }
       switch (kind) {
-        case 'ack':
+        case 'ack': {
+          const note = comment || 'Acknowledged via NOC console';
+          if (ackExpire.trim()) {
+            const expireDate = new Date(ackExpire);
+            if (Number.isNaN(expireDate.getTime()) || expireDate.getTime() <= Date.now()) {
+              throw new Error('Expiration time must be in the future.');
+            }
+            const expUnix = Math.floor(expireDate.getTime() / 1000);
+            const stickyCode = sticky ? 2 : 1;
+            const notifyCode = notify ? 1 : 0;
+            const persistCode = persistent ? 1 : 0;
+            const safeAuthor = sanitizeCommandField(author) || 'console';
+            const safeComment = sanitizeCommandField(note) || 'Acknowledged via NOC console';
+            const safeHost = sanitizeCommandField(hostName);
+            const safeSvc = sanitizeCommandField(serviceDesc ?? '');
+            const line =
+              objectType === 'service' && safeSvc
+                ? `[${Math.floor(Date.now() / 1000)}] ACKNOWLEDGE_SVC_PROBLEM_EXPIRE;${safeHost};${safeSvc};${stickyCode};${notifyCode};${persistCode};${expUnix};${safeAuthor};${safeComment}`
+                : `[${Math.floor(Date.now() / 1000)}] ACKNOWLEDGE_HOST_PROBLEM_EXPIRE;${safeHost};${stickyCode};${notifyCode};${persistCode};${expUnix};${safeAuthor};${safeComment}`;
+            return api.sendRawCommand(line);
+          }
           return api.acknowledge({
             object_type: objectType,
             host_name: hostName,
             service_desc: serviceDesc,
-            comment: comment || 'Acknowledged via NOC console',
+            comment: note,
             sticky,
             persistent,
             notify,
           });
+        }
         case 'downtime': {
-          const start = new Date();
-          const end = new Date(start.getTime() + hours * 3600 * 1000);
+          let start: Date;
+          let end: Date;
+          if (durationPreset === 'custom') {
+            start = new Date(customStart);
+            end = new Date(customEnd);
+            if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
+              throw new Error('End time must be after start time.');
+            }
+          } else {
+            start = new Date();
+            end = new Date(start.getTime() + Number(durationPreset) * 3600 * 1000);
+          }
           return api.scheduleDowntime({
             object_type: objectType,
             host_name: hostName,
@@ -77,6 +128,21 @@ export const CommandModal: React.FC<Props> = ({
             content: comment,
             persistent,
           });
+        case 'custom_notification': {
+          const safeComment = sanitizeCommandField(comment);
+          if (!safeComment) {
+            throw new Error('Comment is required for custom notifications.');
+          }
+          const opts = (broadcast ? 1 : 0) | (forced ? 2 : 0);
+          const safeAuthor = sanitizeCommandField(author) || 'console';
+          const safeHost = sanitizeCommandField(hostName);
+          const safeSvc = sanitizeCommandField(serviceDesc ?? '');
+          const line =
+            objectType === 'service' && safeSvc
+              ? `[${Math.floor(Date.now() / 1000)}] SEND_CUSTOM_SVC_NOTIFICATION;${safeHost};${safeSvc};${opts};${safeAuthor};${safeComment}`
+              : `[${Math.floor(Date.now() / 1000)}] SEND_CUSTOM_HOST_NOTIFICATION;${safeHost};${opts};${safeAuthor};${safeComment}`;
+          return api.sendRawCommand(line);
+        }
         case 'passive':
           return api.submitPassive({
             host_name: hostName,
@@ -101,6 +167,22 @@ export const CommandModal: React.FC<Props> = ({
 
   const submit = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    setValidationError('');
+    if (kind === 'downtime' && durationPreset === 'custom') {
+      const start = new Date(customStart);
+      const end = new Date(customEnd);
+      if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
+        setValidationError('End time must be after start time.');
+        return;
+      }
+    }
+    if (kind === 'ack' && ackExpire.trim()) {
+      const expireDate = new Date(ackExpire);
+      if (Number.isNaN(expireDate.getTime()) || expireDate.getTime() <= Date.now()) {
+        setValidationError('Expiration time must be in the future.');
+        return;
+      }
+    }
     mutation.mutate();
   };
 
@@ -108,10 +190,11 @@ export const CommandModal: React.FC<Props> = ({
     ack: 'Acknowledge Problem',
     downtime: 'Schedule Downtime',
     comment: 'Add Operator Comment',
+    custom_notification: 'Send Custom Notification',
     passive: 'Submit Passive Check Result',
   };
 
-  const errMsg = mutation.error ? mutation.error.message || 'Command failed' : '';
+  const errMsg = validationError || (mutation.error ? mutation.error.message || 'Command failed' : '');
 
   return (
     <div
@@ -148,23 +231,60 @@ export const CommandModal: React.FC<Props> = ({
           {kind === 'downtime' && (
             <div className="space-y-2">
               <span className="block text-xs font-medium text-slate-300">Duration</span>
-              <div className="flex gap-2" role="group" aria-label="Downtime duration">
-                {[0.5, 2, 6, 24].map((h) => (
+              <div className="flex flex-wrap gap-2" role="group" aria-label="Downtime duration">
+                {(
+                  [
+                    { id: '0.5', label: '30m' },
+                    { id: '2', label: '2h' },
+                    { id: '6', label: '6h' },
+                    { id: '24', label: '24h' },
+                    { id: 'custom', label: 'Custom' },
+                  ] as const
+                ).map((p) => (
                   <button
-                    key={h}
+                    key={p.id}
                     type="button"
-                    aria-pressed={hours === h}
-                    onClick={() => setHours(h)}
+                    aria-pressed={durationPreset === p.id}
+                    onClick={() => setDurationPreset(p.id)}
                     className={`rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                      hours === h
+                      durationPreset === p.id
                         ? 'border-sky-500 bg-sky-500/20 text-sky-300'
                         : 'border-slate-700 bg-slate-800 text-slate-300'
                     }`}
                   >
-                    {h < 1 ? '30m' : `${h}h`}
+                    {p.label}
                   </button>
                 ))}
               </div>
+
+              {durationPreset === 'custom' && (
+                <div className="grid gap-3 sm:grid-cols-2 pt-1">
+                  <div>
+                    <label htmlFor="cmd-dt-start" className="mb-1 block text-[11px] text-slate-400">
+                      Start Time
+                    </label>
+                    <input
+                      id="cmd-dt-start"
+                      type="datetime-local"
+                      value={customStart}
+                      onChange={(e) => setCustomStart(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="cmd-dt-end" className="mb-1 block text-[11px] text-slate-400">
+                      End Time
+                    </label>
+                    <input
+                      id="cmd-dt-end"
+                      type="datetime-local"
+                      value={customEnd}
+                      onChange={(e) => setCustomEnd(e.target.value)}
+                      className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -214,14 +334,14 @@ export const CommandModal: React.FC<Props> = ({
           ) : (
             <div>
               <label htmlFor="cmd-note" className="mb-1 block text-xs font-medium text-slate-300">
-                {kind === 'comment' ? 'Comment' : 'Note'}
+                {kind === 'comment' || kind === 'custom_notification' ? 'Comment' : 'Note'}
               </label>
               <textarea
                 id="cmd-note"
                 rows={3}
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
-                required={kind === 'comment'}
+                required={kind === 'comment' || kind === 'custom_notification'}
                 placeholder="Reason or ticket reference..."
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
               />
@@ -229,30 +349,65 @@ export const CommandModal: React.FC<Props> = ({
           )}
 
           {kind === 'ack' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={sticky}
+                    onChange={(e) => setSticky(e.target.checked)}
+                  />{' '}
+                  Sticky
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={persistent}
+                    onChange={(e) => setPersistent(e.target.checked)}
+                  />{' '}
+                  Persistent
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <input
+                    type="checkbox"
+                    checked={notify}
+                    onChange={(e) => setNotify(e.target.checked)}
+                  />{' '}
+                  Notify contacts
+                </label>
+              </div>
+              <div>
+                <label htmlFor="cmd-ack-expire" className="mb-1 block text-[11px] text-slate-400">
+                  Expire at (optional, uses ACKNOWLEDGE_*_EXPIRE)
+                </label>
+                <input
+                  id="cmd-ack-expire"
+                  type="datetime-local"
+                  value={ackExpire}
+                  onChange={(e) => setAckExpire(e.target.value)}
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs"
+                />
+              </div>
+            </div>
+          )}
+
+          {kind === 'custom_notification' && (
             <div className="flex flex-wrap gap-4 text-xs text-slate-300">
               <label className="flex items-center gap-1.5">
                 <input
                   type="checkbox"
-                  checked={sticky}
-                  onChange={(e) => setSticky(e.target.checked)}
+                  checked={broadcast}
+                  onChange={(e) => setBroadcast(e.target.checked)}
                 />{' '}
-                Sticky
+                Broadcast (all contacts)
               </label>
               <label className="flex items-center gap-1.5">
                 <input
                   type="checkbox"
-                  checked={persistent}
-                  onChange={(e) => setPersistent(e.target.checked)}
+                  checked={forced}
+                  onChange={(e) => setForced(e.target.checked)}
                 />{' '}
-                Persistent
-              </label>
-              <label className="flex items-center gap-1.5">
-                <input
-                  type="checkbox"
-                  checked={notify}
-                  onChange={(e) => setNotify(e.target.checked)}
-                />{' '}
-                Notify contacts
+                Forced (ignore downtime/period)
               </label>
             </div>
           )}

@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type React from 'react';
+import { useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { CheckCircle2, Clock, MessageSquare, RefreshCw, Trash2, XCircle } from 'lucide-react';
+import { api } from '../api/client';
+import type { AuthUser } from '../api/types';
+import { QueryStateGuard } from '../components/QueryStateGuard';
+import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
+import { formatNagiosDate, useDateFormat } from '../utils/dateFormat';
+
+type Tab = 'downtimes' | 'comments' | 'acknowledgements';
+
+export const DowntimesPage: React.FC<{ user: AuthUser }> = ({ user }) => {
+  const qc = useQueryClient();
+  const [dateFormat] = useDateFormat();
+  const canOperate = user.role === 'admin' || user.role === 'operator';
+  const [tab, setTab] = useState<Tab>('downtimes');
+  const [hostFilter, setHostFilter] = useState('');
+  const [activeOnly, setActiveOnly] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<ToastNotice | null>(null);
+
+  const downtimesQuery = useQuery({
+    queryKey: ['downtimes', hostFilter, activeOnly],
+    queryFn: () => api.listDowntimes({ host: hostFilter || undefined, active: activeOnly }),
+    enabled: tab === 'downtimes',
+  });
+
+  const commentsQuery = useQuery({
+    queryKey: ['comments', hostFilter],
+    queryFn: () => api.listComments({ host: hostFilter || undefined }),
+    enabled: tab === 'comments',
+  });
+
+  const acksQuery = useQuery({
+    queryKey: ['acknowledgements', hostFilter],
+    queryFn: () => api.listAcknowledgements({ host: hostFilter || undefined, active: true }),
+    enabled: tab === 'acknowledgements',
+  });
+
+  const refresh = () => {
+    void qc.invalidateQueries({ queryKey: ['downtimes'] });
+    void qc.invalidateQueries({ queryKey: ['comments'] });
+    void qc.invalidateQueries({ queryKey: ['acknowledgements'] });
+  };
+
+  const runAction = async (key: string, label: string, fn: () => Promise<unknown>) => {
+    setBusyId(key);
+    try {
+      await fn();
+      setNotice({ kind: 'success', message: `${label} succeeded.` });
+      refresh();
+    } catch (err) {
+      setNotice({ kind: 'error', message: err instanceof Error ? err.message : `${label} failed` });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">Downtimes &amp; Comments</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Global view of scheduled maintenance windows, operator comments, and active acknowledgements.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={refresh}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+        >
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" /> Refresh
+        </button>
+      </div>
+
+      <ToastBanner notice={notice} onDismiss={() => setNotice(null)} />
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div
+          role="tablist"
+          aria-label="Annotation category"
+          className="flex rounded-lg border border-slate-300 dark:border-slate-700 p-0.5 text-xs"
+        >
+          {(
+            [
+              ['downtimes', 'Downtimes', Clock],
+              ['comments', 'Comments', MessageSquare],
+              ['acknowledgements', 'Acknowledgements', CheckCircle2],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              onClick={() => setTab(id)}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium ${
+                tab === id ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" aria-hidden="true" /> {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex items-center gap-3">
+          <input
+            aria-label="Filter by host"
+            value={hostFilter}
+            onChange={(e) => setHostFilter(e.target.value)}
+            placeholder="Filter host…"
+            className="rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 font-mono text-xs"
+          />
+          {tab === 'downtimes' && (
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+              <input
+                type="checkbox"
+                checked={activeOnly}
+                onChange={(e) => setActiveOnly(e.target.checked)}
+              />
+              Active only
+            </label>
+          )}
+        </div>
+      </div>
+
+      {tab === 'downtimes' && (
+        <QueryStateGuard
+          isLoading={downtimesQuery.isLoading}
+          isError={downtimesQuery.isError}
+          error={downtimesQuery.error}
+          hasData={downtimesQuery.data !== undefined}
+          loadingLabel="Loading downtimes…"
+          title="Unable to load downtimes"
+          onRetry={() => void downtimesQuery.refetch()}
+        >
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-4 py-2.5">Target</th>
+                  <th className="px-4 py-2.5">Status</th>
+                  <th className="px-4 py-2.5">Author</th>
+                  <th className="px-4 py-2.5">Window</th>
+                  <th className="px-4 py-2.5">Comment</th>
+                  {canOperate && <th className="px-4 py-2.5">Action</th>}
+                </tr>
+              </thead>
+              <tbody className="font-mono">
+                {downtimesQuery.data?.length === 0 ? (
+                  <tr>
+                    <td colSpan={canOperate ? 6 : 5} className="py-10 text-center font-sans text-slate-500">
+                      No downtimes found.
+                    </td>
+                  </tr>
+                ) : (
+                  downtimesQuery.data?.map((dt) => (
+                    <tr key={dt.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                      <td className="px-4 py-2.5 font-semibold text-sky-600 dark:text-sky-400">
+                        {dt.host_name}
+                        {dt.service_desc ? ` / ${dt.service_desc}` : ''}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {dt.cancelled ? 'Cancelled' : dt.active ? 'Active' : 'Scheduled'}
+                      </td>
+                      <td className="px-4 py-2.5">{dt.author}</td>
+                      <td className="px-4 py-2.5 text-slate-500 tabular-nums">
+                        {formatNagiosDate(dt.start_time, dateFormat)} →{' '}
+                        {formatNagiosDate(dt.end_time, dateFormat)}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                        {dt.comment || '—'}
+                      </td>
+                      {canOperate && (
+                        <td className="px-4 py-2.5">
+                          {!dt.cancelled && (
+                            <button
+                              type="button"
+                              disabled={busyId !== null}
+                              onClick={() =>
+                                void runAction(`dt-${dt.id}`, 'Cancel downtime', () =>
+                                  api.cancelDowntime(dt.id, dt.host_name),
+                                )
+                              }
+                              className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-600 dark:text-rose-300 disabled:opacity-50"
+                            >
+                              <XCircle className="h-3 w-3" /> Cancel
+                            </button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </QueryStateGuard>
+      )}
+
+      {tab === 'comments' && (
+        <QueryStateGuard
+          isLoading={commentsQuery.isLoading}
+          isError={commentsQuery.isError}
+          error={commentsQuery.error}
+          hasData={commentsQuery.data !== undefined}
+          loadingLabel="Loading comments…"
+          title="Unable to load comments"
+          onRetry={() => void commentsQuery.refetch()}
+        >
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-4 py-2.5">Target</th>
+                  <th className="px-4 py-2.5">Author</th>
+                  <th className="px-4 py-2.5">Created</th>
+                  <th className="px-4 py-2.5">Content</th>
+                  {canOperate && <th className="px-4 py-2.5">Action</th>}
+                </tr>
+              </thead>
+              <tbody className="font-mono">
+                {commentsQuery.data?.length === 0 ? (
+                  <tr>
+                    <td colSpan={canOperate ? 5 : 4} className="py-10 text-center font-sans text-slate-500">
+                      No comments found.
+                    </td>
+                  </tr>
+                ) : (
+                  commentsQuery.data?.map((c) => (
+                    <tr key={c.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                      <td className="px-4 py-2.5 font-semibold text-sky-600 dark:text-sky-400">
+                        {c.host_name}
+                        {c.service_desc ? ` / ${c.service_desc}` : ''}
+                      </td>
+                      <td className="px-4 py-2.5">{c.author}</td>
+                      <td className="px-4 py-2.5 text-slate-500 tabular-nums">
+                        {formatNagiosDate(c.created_at, dateFormat)}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">{c.content}</td>
+                      {canOperate && (
+                        <td className="px-4 py-2.5">
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            onClick={() =>
+                              void runAction(`cmt-${c.id}`, 'Delete comment', () =>
+                                api.deleteComment(c.id, c.host_name ?? ''),
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-600 dark:text-rose-300 disabled:opacity-50"
+                          >
+                            <Trash2 className="h-3 w-3" /> Delete
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </QueryStateGuard>
+      )}
+
+      {tab === 'acknowledgements' && (
+        <QueryStateGuard
+          isLoading={acksQuery.isLoading}
+          isError={acksQuery.isError}
+          error={acksQuery.error}
+          hasData={acksQuery.data !== undefined}
+          loadingLabel="Loading acknowledgements…"
+          title="Unable to load acknowledgements"
+          onRetry={() => void acksQuery.refetch()}
+        >
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th className="px-4 py-2.5">Target</th>
+                  <th className="px-4 py-2.5">Author</th>
+                  <th className="px-4 py-2.5">Created</th>
+                  <th className="px-4 py-2.5">Comment</th>
+                  {canOperate && <th className="px-4 py-2.5">Action</th>}
+                </tr>
+              </thead>
+              <tbody className="font-mono">
+                {acksQuery.data?.length === 0 ? (
+                  <tr>
+                    <td colSpan={canOperate ? 5 : 4} className="py-10 text-center font-sans text-slate-500">
+                      No active acknowledgements.
+                    </td>
+                  </tr>
+                ) : (
+                  acksQuery.data?.map((ack) => (
+                    <tr key={ack.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                      <td className="px-4 py-2.5 font-semibold text-sky-600 dark:text-sky-400">
+                        {ack.host_name}
+                        {ack.service_desc ? ` / ${ack.service_desc}` : ''}
+                      </td>
+                      <td className="px-4 py-2.5">{ack.author}</td>
+                      <td className="px-4 py-2.5 text-slate-500 tabular-nums">
+                        {formatNagiosDate(ack.created_at, dateFormat)}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                        {ack.comment || '—'}
+                      </td>
+                      {canOperate && (
+                        <td className="px-4 py-2.5">
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            onClick={() =>
+                              void runAction(`ack-${ack.id}`, 'Remove acknowledgement', () =>
+                                api.removeAck(
+                                  ack.object_type ?? (ack.service_desc ? 'service' : 'host'),
+                                  ack.host_name ?? '',
+                                  ack.service_desc,
+                                ),
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-2 py-0.5 text-[10px] font-sans font-medium text-rose-600 dark:text-rose-300 disabled:opacity-50"
+                          >
+                            <XCircle className="h-3 w-3" /> Remove
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </QueryStateGuard>
+      )}
+    </div>
+  );
+};

@@ -170,6 +170,7 @@ export const AuthUserSchema = z.looseObject({
   username: z.string(),
   role: UserRoleSchema,
   display_name: z.string(),
+  contact_name: z.string().optional(),
   auth_source: z.enum(['local', 'oidc']).optional(),
   oidc_issuer: z.string().optional(),
   oidc_subject: z.string().optional(),

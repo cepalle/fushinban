@@ -150,6 +150,12 @@ func (b *objectBuilder) buildRelations() {
 	b.buildServiceEscalations()
 }
 
+// failureCriteria reads when a dependency holds back the "execution" of checks or the
+// "notification" of problems. Nagios accepts two names for the directive.
+func failureCriteria(blk *RawBlock, what string) []string {
+	return mergeUniqueLists(getList(blk, what+"_failure_criteria"), getList(blk, what+"_failure_options"))
+}
+
 func (b *objectBuilder) buildHostDependencies() {
 	for _, blk := range b.hdepBlocks {
 		masters := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
@@ -162,8 +168,8 @@ func (b *objectBuilder) buildHostDependencies() {
 			b.addErr("hostdependency", blk, fmt.Sprintf("hostdependency expansion exceeds limit of %d edges", maxRelationExpansion))
 			continue
 		}
-		execCrit := getList(blk, "execution_failure_criteria")
-		notifCrit := getList(blk, "notification_failure_criteria")
+		execCrit := failureCriteria(blk, "execution")
+		notifCrit := failureCriteria(blk, "notification")
 		depPeriod := getStr(blk, "dependency_period")
 		inheritsParent := getBool(blk, "inherits_parent", false, func(msg string) { b.addErr("hostdependency", blk, msg) })
 		for _, m := range masters {
@@ -204,95 +210,166 @@ func (b *objectBuilder) buildServiceDependencies() {
 	}
 
 	for _, blk := range b.sdepBlocks {
-		masters := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
-		if len(masters) == 0 {
-			b.addWarn("servicedependency", blk, "servicedependency matches no master hosts")
+		execCrit := failureCriteria(blk, "execution")
+		notifCrit := failureCriteria(blk, "notification")
+		depPeriod := getStr(blk, "dependency_period")
+		inheritsParent := getBool(blk, "inherits_parent", false, func(msg string) { b.addErr("servicedependency", blk, msg) })
+
+		masterGroups := mergeUniqueLists(getList(blk, "servicegroup_name"), getList(blk, "servicegroups"))
+		depGroups := mergeUniqueLists(getList(blk, "dependent_servicegroup_name"), getList(blk, "dependent_servicegroups"))
+		msPatterns := getList(blk, "service_description")
+		dsPatterns := getList(blk, "dependent_service_description")
+
+		var masterKeys []domain.ServiceKey
+		if len(masterGroups) > 0 {
+			masterKeys = b.expandServiceGroupKeys(masterGroups)
+		}
+		if len(msPatterns) > 0 {
+			masters := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
+			if len(masters) == 0 && len(masterKeys) == 0 {
+				b.addWarn("servicedependency", blk, "servicedependency matches no master hosts")
+				continue
+			}
+			for _, m := range masters {
+				for _, ms := range expandServiceDescriptionsWithMatcher(m, msPatterns, getServicesByHost, b.targetIdx) {
+					masterKeys = append(masterKeys, domain.ServiceKey{HostName: m, Description: ms})
+				}
+			}
+		}
+		if len(masterKeys) == 0 {
+			b.addWarn("servicedependency", blk, "servicedependency matches no master hosts or servicegroups")
 			continue
 		}
+
 		depHostNames := getList(blk, "dependent_host_name")
 		depHostGroups := mergeUniqueLists(getList(blk, "dependent_hostgroup_name"), getList(blk, "dependent_hostgroups"))
-		sameHost := len(depHostNames) == 0 && len(depHostGroups) == 0
+		sameHost := len(depHostNames) == 0 && len(depHostGroups) == 0 && len(depGroups) == 0
+		var staticDepKeys []domain.ServiceKey
+		if len(depGroups) > 0 {
+			staticDepKeys = b.expandServiceGroupKeys(depGroups)
+		}
 		var dependents []string
-		if !sameHost {
+		if !sameHost && len(dsPatterns) > 0 && (len(depHostNames) > 0 || len(depHostGroups) > 0) {
 			dependents = b.targetIdx.expand(depHostNames, depHostGroups)
-			if len(dependents) == 0 {
+			if len(dependents) == 0 && len(staticDepKeys) == 0 {
 				b.addWarn("servicedependency", blk, "servicedependency matches no dependent hosts")
 				continue
 			}
 		}
-		msPatterns := getList(blk, "service_description")
-		dsPatterns := getList(blk, "dependent_service_description")
-		execCrit := getList(blk, "execution_failure_criteria")
-		notifCrit := getList(blk, "notification_failure_criteria")
-		depPeriod := getStr(blk, "dependency_period")
-		inheritsParent := getBool(blk, "inherits_parent", false, func(msg string) { b.addErr("servicedependency", blk, msg) })
 
-		var singleMaster [1]string
 		rem := maxRelationExpansion - len(b.cfg.ServiceDeps)
 		if rem <= 0 {
 			b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationExpansion))
 			return
 		}
-		for _, m := range masters {
-			mSvcs := expandServiceDescriptions(m, msPatterns, getServicesByHost)
-			if len(mSvcs) == 0 {
-				continue
+
+		for _, mk := range masterKeys {
+			var depKeys []domain.ServiceKey
+			if len(staticDepKeys) > 0 {
+				depKeys = append(depKeys, staticDepKeys...)
 			}
-			depHosts := dependents
-			if sameHost {
-				singleMaster[0] = m
-				depHosts = singleMaster[:]
+			if sameHost && len(dsPatterns) > 0 {
+				for _, ds := range expandServiceDescriptionsWithMatcher(mk.HostName, dsPatterns, getServicesByHost, b.targetIdx) {
+					depKeys = append(depKeys, domain.ServiceKey{HostName: mk.HostName, Description: ds})
+				}
+			} else if len(dependents) > 0 && len(dsPatterns) > 0 {
+				for _, d := range dependents {
+					for _, ds := range expandServiceDescriptionsWithMatcher(d, dsPatterns, getServicesByHost, b.targetIdx) {
+						depKeys = append(depKeys, domain.ServiceKey{HostName: d, Description: ds})
+					}
+				}
 			}
-			for _, d := range depHosts {
-				dSvcs := expandServiceDescriptions(d, dsPatterns, getServicesByHost)
-				if len(dSvcs) == 0 {
+			for _, dk := range depKeys {
+				if mk == dk {
 					continue
 				}
-				if len(mSvcs) > maxRelationExpansion || len(dSvcs) > maxRelationExpansion || len(mSvcs) > maxRelationExpansion/len(dSvcs) {
+				if len(b.cfg.ServiceDeps) >= maxRelationExpansion {
 					b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationExpansion))
 					return
 				}
-				for _, ms := range mSvcs {
-					for _, ds := range dSvcs {
-						if m == d && ms == ds {
-							continue
-						}
-						if len(b.cfg.ServiceDeps) >= maxRelationExpansion {
-							b.addErr("servicedependency", blk, fmt.Sprintf("servicedependency expansion exceeds limit of %d edges", maxRelationExpansion))
-							return
-						}
-						b.cfg.ServiceDeps = append(b.cfg.ServiceDeps, domain.ServiceDependency{
-							HostName:                    m,
-							ServiceDescription:          ms,
-							DependentHostName:           d,
-							DependentServiceDescription: ds,
-							ExecutionFailureCriteria:    cloneStringSlice(execCrit),
-							NotificationFailureCriteria: cloneStringSlice(notifCrit),
-							DependencyPeriod:            depPeriod,
-							InheritsParent:              inheritsParent,
-						})
-					}
-				}
+				b.cfg.ServiceDeps = append(b.cfg.ServiceDeps, domain.ServiceDependency{
+					HostName:                    mk.HostName,
+					ServiceDescription:          mk.Description,
+					DependentHostName:           dk.HostName,
+					DependentServiceDescription: dk.Description,
+					ExecutionFailureCriteria:    cloneStringSlice(execCrit),
+					NotificationFailureCriteria: cloneStringSlice(notifCrit),
+					DependencyPeriod:            depPeriod,
+					InheritsParent:              inheritsParent,
+				})
 			}
 		}
 	}
 }
 
-func expandServiceDescriptions(hostName string, patterns []string, getByHost func() map[string][]string) []string {
+func (b *objectBuilder) expandServiceGroupKeys(patterns []string) []domain.ServiceKey {
+	allGroups := make([]string, 0, len(b.cfg.ServiceGrp))
+	for gn := range b.cfg.ServiceGrp {
+		allGroups = append(allGroups, gn)
+	}
+	sort.Strings(allGroups)
+	included := make(map[domain.ServiceKey]struct{})
+	var excluded map[domain.ServiceKey]struct{}
+	addMembers := func(members []domain.ServiceKey, neg bool) {
+		for _, m := range members {
+			if neg {
+				if excluded == nil {
+					excluded = make(map[domain.ServiceKey]struct{})
+				}
+				excluded[m] = struct{}{}
+				continue
+			}
+			included[m] = struct{}{}
+		}
+	}
+	for _, raw := range patterns {
+		neg := strings.HasPrefix(raw, "!")
+		pat := strings.TrimPrefix(raw, "!")
+		if pat == "*" {
+			for _, gn := range allGroups {
+				addMembers(b.cfg.ServiceGrp[gn].Members, neg)
+			}
+			continue
+		}
+		if b.targetIdx == nil || !b.targetIdx.useTrueRegexp {
+			if sg, ok := b.cfg.ServiceGrp[pat]; ok {
+				addMembers(sg.Members, neg)
+				continue
+			}
+		}
+		if b.targetIdx != nil && (hasGlobPattern(pat) || (b.targetIdx.useRegexp && hasRegexpMeta(pat)) || b.targetIdx.useTrueRegexp) {
+			b.targetIdx.matchPattern(pat, allGroups, func(gn string) {
+				addMembers(b.cfg.ServiceGrp[gn].Members, neg)
+			})
+		}
+	}
+	out := make([]domain.ServiceKey, 0, len(included))
+	for k := range included {
+		if _, ex := excluded[k]; !ex {
+			out = append(out, k)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return compareServiceKeys(out[i], out[j]) < 0 })
+	return out
+}
+
+func expandServiceDescriptionsWithMatcher(hostName string, patterns []string, getByHost func() map[string][]string, idx *hostTargetIndex) []string {
 	if len(patterns) == 0 {
 		return nil
 	}
-	if len(patterns) == 1 && !strings.HasPrefix(patterns[0], "!") && !strings.ContainsAny(patterns[0], "*?") {
+	useRegexp := idx != nil && (idx.useRegexp || idx.useTrueRegexp)
+	useTrueRegexp := idx != nil && idx.useTrueRegexp
+	if !useRegexp && len(patterns) == 1 && !strings.HasPrefix(patterns[0], "!") && !strings.ContainsAny(patterns[0], "*?") {
 		return patterns
 	}
-	hasWildOrNeg := false
+	hasSpecial := useTrueRegexp
 	for _, p := range patterns {
-		if strings.HasPrefix(p, "!") || strings.ContainsAny(p, "*?") {
-			hasWildOrNeg = true
+		if strings.HasPrefix(p, "!") || strings.ContainsAny(p, "*?") || (useRegexp && hasRegexpMeta(p)) {
+			hasSpecial = true
 			break
 		}
 	}
-	if !hasWildOrNeg {
+	if !hasSpecial {
 		// Preserve literal lists even when a referenced service is absent so Validate reports it.
 		seen := make(map[string]bool, len(patterns))
 		out := make([]string, 0, len(patterns))
@@ -327,14 +404,34 @@ func expandServiceDescriptions(hostName string, patterns []string, getByHost fun
 			}
 			continue
 		}
-		if hasGlobPattern(pat) {
-			for _, s := range hostSvcs {
-				if bprule.MatchGlob(pat, s) {
+		if hasGlobPattern(pat) || (useRegexp && hasRegexpMeta(pat)) || useTrueRegexp {
+			matchedAny := false
+			if idx != nil {
+				idx.matchPattern(pat, hostSvcs, func(s string) {
+					matchedAny = true
 					if neg {
 						addExcl(s)
 					} else {
 						included[s] = true
 					}
+				})
+			} else {
+				for _, s := range hostSvcs {
+					if bprule.MatchGlob(pat, s) {
+						matchedAny = true
+						if neg {
+							addExcl(s)
+						} else {
+							included[s] = true
+						}
+					}
+				}
+			}
+			if !matchedAny && useTrueRegexp {
+				if neg {
+					addExcl(pat)
+				} else {
+					included[pat] = true
 				}
 			}
 			continue
@@ -390,14 +487,45 @@ func (b *objectBuilder) buildHostEscalations() {
 }
 
 func (b *objectBuilder) buildServiceEscalations() {
+	var servicesByHost map[string][]string
+	getServicesByHost := func() map[string][]string {
+		if servicesByHost == nil {
+			servicesByHost = make(map[string][]string, len(b.cfg.Hosts))
+			for key := range b.cfg.Services {
+				servicesByHost[key.HostName] = append(servicesByHost[key.HostName], key.Description)
+			}
+			for h := range servicesByHost {
+				sort.Strings(servicesByHost[h])
+			}
+		}
+		return servicesByHost
+	}
+
 	for _, blk := range b.sescBlocks {
-		targets := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
-		sd := getStr(blk, "service_description")
-		if len(targets) == 0 {
-			b.addWarn("serviceescalation:"+sd, blk, "serviceescalation matches no hosts")
+		svcGroups := mergeUniqueLists(getList(blk, "servicegroup_name"), getList(blk, "servicegroups"))
+		sdPatterns := getList(blk, "service_description")
+		rawSD := getStr(blk, "service_description")
+		var keys []domain.ServiceKey
+		if len(svcGroups) > 0 {
+			keys = b.expandServiceGroupKeys(svcGroups)
+		}
+		if len(sdPatterns) > 0 {
+			targets := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
+			if len(targets) == 0 && len(keys) == 0 {
+				b.addWarn("serviceescalation:"+rawSD, blk, "serviceescalation matches no hosts")
+				continue
+			}
+			for _, h := range targets {
+				for _, sd := range expandServiceDescriptionsWithMatcher(h, sdPatterns, getServicesByHost, b.targetIdx) {
+					keys = append(keys, domain.ServiceKey{HostName: h, Description: sd})
+				}
+			}
+		}
+		if len(keys) == 0 {
+			b.addWarn("serviceescalation:"+rawSD, blk, "serviceescalation matches no hosts or servicegroups")
 			continue
 		}
-		sescErr := func(msg string) { b.addErr("serviceescalation:"+sd, blk, msg) }
+		sescErr := func(msg string) { b.addErr("serviceescalation:"+rawSD, blk, msg) }
 		firstN := parseIntDir(blk, "first_notification", 1, sescErr)
 		lastN := parseIntDir(blk, "last_notification", 0, sescErr)
 		notifInt := parseDurationDirAny(blk, []string{"notification_interval"}, 30*time.Minute, b.intervalUnit, sescErr)
@@ -405,14 +533,19 @@ func (b *objectBuilder) buildServiceEscalations() {
 		escOpts := getList(blk, "escalation_options")
 		contacts := getList(blk, "contacts")
 		cgroups := mergeUniqueLists(getList(blk, "contact_groups"), getList(blk, "contactgroups"))
-		for _, h := range targets {
+		seen := make(map[domain.ServiceKey]struct{}, len(keys))
+		for _, k := range keys {
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
 			if len(b.cfg.ServiceEscs) >= maxRelationExpansion {
-				b.addErr("serviceescalation:"+sd, blk, fmt.Sprintf("serviceescalation expansion exceeds limit of %d entries", maxRelationExpansion))
+				b.addErr("serviceescalation:"+rawSD, blk, fmt.Sprintf("serviceescalation expansion exceeds limit of %d entries", maxRelationExpansion))
 				return
 			}
 			b.cfg.ServiceEscs = append(b.cfg.ServiceEscs, domain.ServiceEscalation{
-				HostName:             h,
-				ServiceDescription:   sd,
+				HostName:             k.HostName,
+				ServiceDescription:   k.Description,
 				FirstNotification:    firstN,
 				LastNotification:     lastN,
 				NotificationInterval: notifInt,

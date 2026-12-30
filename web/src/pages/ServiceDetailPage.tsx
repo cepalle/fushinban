@@ -174,6 +174,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     serviceDesc={s.description}
                     canOperate={canOperate}
                     activeChecksEnabled={s.active_checks_enabled}
+                    passiveChecksEnabled={s.passive_checks_enabled}
                     notificationsEnabled={s.notifications_enabled}
                     eventHandler={s.event_handler}
                     eventHandlerEnabled={s.event_handler_enabled}
@@ -220,6 +221,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                   objectType="service"
                   hostName={s.host_name}
                   serviceDesc={s.description}
+                  author={user.username}
                   onClose={() => setModal(null)}
                   onSuccess={() => {
                     setNotice({ kind: 'success', message: 'Command dispatched successfully.' });

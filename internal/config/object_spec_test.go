@@ -134,6 +134,7 @@ func TestObjectSpecs_CoversCompiledConfigFieldsAndCounts(t *testing.T) {
 		"Hash":                   true,
 		"DefaultRealm":           true,
 		"IntervalLength":         true,
+		"GlobalSettings":         true,
 		"UserMacros":             true,
 		"HostTemplates":          true,
 		"HostInheritedTemplates": true,

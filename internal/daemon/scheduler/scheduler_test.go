@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -176,6 +177,12 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 		StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(time.Hour),
 		Active: true, CreatedAt: now.Add(-15 * time.Minute),
 	})
+	_ = st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-hyd-2", ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+		Author: "alice", Comment: "maintenance window",
+		StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(time.Hour),
+		Active: true, CreatedAt: now.Add(-15 * time.Minute),
+	})
 	_ = st.UpsertAcknowledgement(ctx, domain.Acknowledgement{
 		ID: "ack-hyd-1", ObjectType: domain.ObjectHost, HostName: "web-01",
 		Author: "alice", Comment: "tracking incident",
@@ -217,6 +224,7 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 				Name: "web-01", Alias: "Web 01", Address: "10.0.0.1", CheckCommand: "chk",
 				CheckInterval: time.Minute, MaxCheckAttempts: 3, ActiveChecksEnabled: true,
 				NotificationsEnabled: true, BusinessImpact: domain.ImpactHigh, Realm: "All",
+				FlapDetectionEnabled: true,
 			},
 		},
 		Services: []domain.Service{
@@ -283,7 +291,7 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 	if err := json.Unmarshal(batch.Broks[0].Payload, &syncPayload); err != nil {
 		t.Fatalf("unmarshal initial_sync: %v", err)
 	}
-	if len(syncPayload.Hosts) != 1 || syncPayload.Hosts[0].State != domain.HostDown || len(syncPayload.Downtimes) != 1 || len(syncPayload.Acknowledgements) != 1 || len(syncPayload.Comments) != 1 {
+	if len(syncPayload.Hosts) != 1 || syncPayload.Hosts[0].State != domain.HostDown || len(syncPayload.Downtimes) != 2 || len(syncPayload.Acknowledgements) != 1 || len(syncPayload.Comments) != 1 {
 		t.Fatalf("unexpected initial_sync payload after hydration: %+v", syncPayload)
 	}
 
@@ -921,7 +929,7 @@ func TestScheduler_NotificationWaysRouting(t *testing.T) {
 			Hosts: []domain.Host{
 				{
 					Name: "web-01", Address: "10.0.0.1", CheckCommand: "chk",
-					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true,
 					NotificationsEnabled: true, NotificationPeriod: "24x7", NotificationOptions: []string{"d", "u", "r"},
 					Contacts: []string{"oncall-sre"}, BusinessImpact: domain.ImpactCritical, Realm: "All",
 				},
@@ -929,13 +937,13 @@ func TestScheduler_NotificationWaysRouting(t *testing.T) {
 			Services: []domain.Service{
 				{
 					HostName: "web-01", Description: "LowBI", CheckCommand: "chk",
-					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true,
 					NotificationsEnabled: true, NotificationPeriod: "24x7", NotificationOptions: []string{"w", "c", "u", "r"},
 					Contacts: []string{"oncall-sre", "fallback-ops"}, BusinessImpact: domain.ImpactMedium, Realm: "All",
 				},
 				{
 					HostName: "web-01", Description: "HighBI", CheckCommand: "chk",
-					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+					CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true,
 					NotificationsEnabled: true, NotificationPeriod: "24x7", NotificationOptions: []string{"w", "c", "u", "r"},
 					Contacts: []string{"oncall-sre"}, BusinessImpact: domain.ImpactHigh, Realm: "All",
 				},
@@ -1006,11 +1014,11 @@ func TestScheduler_ContactDowntimeSuppressionAndHydration(t *testing.T) {
 			{Name: "bob", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true, HostNotificationCommands: []string{"notify"}, ServiceNotificationCommands: []string{"notify"}},
 		},
 		Hosts: []domain.Host{
-			{Name: "app-01", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
+			{Name: "app-01", Address: "10.0.0.1", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
 		},
 		Services: []domain.Service{
-			{HostName: "app-01", Description: "API", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
-			{HostName: "app-01", Description: "DB", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
+			{HostName: "app-01", Description: "API", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
+			{HostName: "app-01", Description: "DB", CheckCommand: "chk", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true, Contacts: []string{"alice", "bob"}, Realm: "All"},
 		},
 	}
 	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "h-cdt", Active: true, Slice: slice}); err != nil {
@@ -1266,12 +1274,12 @@ func TestScheduler_MacroOnDemandLookup(t *testing.T) {
 		Hosts: []domain.Host{
 			{
 				Name: "db-01", Address: "10.0.0.10", CheckCommand: "chk_web",
-				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true,
 				CustomVars: map[string]string{"_ENV": "prod"}, Realm: "All",
 			},
 			{
 				Name: "web-01", Address: "10.0.0.20", CheckCommand: "chk_web",
-				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true,
+				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true,
 				NotificationsEnabled: true, Contacts: []string{"ops"},
 				EventHandler: "eh_od", EventHandlerEnabled: true, Realm: "All",
 			},
@@ -1279,7 +1287,7 @@ func TestScheduler_MacroOnDemandLookup(t *testing.T) {
 		Services: []domain.Service{
 			{
 				HostName: "db-01", Description: "PG", CheckCommand: "chk_web",
-				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All",
+				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, Realm: "All",
 			},
 		},
 	}
@@ -1553,6 +1561,14 @@ func TestScheduler_NewNagiosExternalCommands(t *testing.T) {
 	if s.hostCfg["web-01"].FlapDetectionEnabled || s.hosts["web-01"].Flapping || s.hosts["web-01"].PercentStateChange != 0 {
 		t.Fatalf("expected flap detection disabled & cleared, cfg=%v status=%+v", s.hostCfg["web-01"].FlapDetectionEnabled, s.hosts["web-01"])
 	}
+	// Nagios 4 parity: disabling flap detection on a flapping host emits FLAPPING_DISABLED.
+	if flapActs := s.LeaseActions("react-1", 10); len(flapActs) != 1 || flapActs[0].NotificationType != domain.NotificationFlappingDisabled {
+		t.Fatalf("expected FLAPPING_DISABLED notification after disabling flap detection, got %+v", flapActs)
+	} else {
+		s.SubmitActionResults([]domain.NotificationResult{{
+			RequestID: flapActs[0].ID, Attempt: flapActs[0].Attempt, HostName: flapActs[0].HostName, Success: true, SentAt: clk.Now(),
+		}})
+	}
 	if err := s.ExecuteCommand(domain.ExternalCommand{Kind: domain.CmdEnableFlapDetection, ObjectType: domain.ObjectHost, HostName: "web-01"}); err != nil {
 		t.Fatal(err)
 	}
@@ -1612,12 +1628,12 @@ func TestScheduler_NewNagiosExternalCommands(t *testing.T) {
 		t.Fatal("expected web-01 and all services in downtime after CmdScheduleHostSvcDowntime")
 	}
 
-	// Unknown hostgroup succeeds (broadcast-safe).
+	// A hostgroup without any host here: the caller asks the other Schedulers.
 	if err := s.ExecuteCommand(domain.ExternalCommand{
 		Kind: domain.CmdScheduleHostgroupDowntime, HostGroup: "nonexistent",
 		StartTime: &dtStart, EndTime: &dtEnd, TargetID: "hg-none",
-	}); err != nil {
-		t.Fatalf("expected nil for unowned/empty hostgroup, got %v", err)
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unowned/empty hostgroup, got %v", err)
 	}
 
 	// Hostgroup "web" with Host+Services creates deterministic IDs on web-01 only (not db-01).
@@ -1636,6 +1652,14 @@ func TestScheduler_NewNagiosExternalCommands(t *testing.T) {
 	}
 	if s.hosts["db-01"].InDowntime {
 		t.Fatal("expected db-01 NOT affected by hostgroup web downtime")
+	}
+
+	// Contacts are told that each downtime starts.
+	for _, a := range s.LeaseActions("react-1", 10) {
+		if a.NotificationType != domain.NotificationDowntimeStart {
+			t.Fatalf("expected only DOWNTIME_START notifications, got %+v", a)
+		}
+		s.SubmitActionResults([]domain.NotificationResult{{RequestID: a.ID, Attempt: a.Attempt, Success: true}})
 	}
 
 	// 9. CmdSendCustomNotification: non-forced suppressed in downtime; forced+broadcast sends to alice + esc-bob.
@@ -1731,7 +1755,7 @@ func TestScheduler_OutputMutualizationAndMacros(t *testing.T) {
 		hosts = append(hosts, domain.Host{
 			Name: name, Alias: name, Address: fmt.Sprintf("10.0.0.%d", i+1),
 			CheckCommand: "chk_app", CheckInterval: time.Minute, MaxCheckAttempts: 1,
-			ActiveChecksEnabled: true, NotificationsEnabled: true,
+			ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true,
 			NotificationOptions: []string{"d", "u", "r"},
 			Contacts:            []string{"ops"},
 			Realm:               "All",
@@ -1739,7 +1763,7 @@ func TestScheduler_OutputMutualizationAndMacros(t *testing.T) {
 		svcs = append(svcs, domain.Service{
 			HostName: name, Description: "APP",
 			CheckCommand: "chk_app", CheckInterval: time.Minute, MaxCheckAttempts: 1,
-			ActiveChecksEnabled: true, NotificationsEnabled: true,
+			ActiveChecksEnabled: true, PassiveChecksEnabled: true, NotificationsEnabled: true,
 			NotificationOptions: []string{"w", "c", "u", "r"},
 			Contacts:            []string{"ops"},
 			Realm:               "All",
@@ -2153,11 +2177,11 @@ func TestLegacyBrokerRollingUpgradeMaterialization(t *testing.T) {
 			Realm: "All",
 			Hosts: []domain.Host{{
 				Name: "leg-h1", Alias: "leg-h1", Address: "10.60.0.1",
-				CheckCommand: "chk_leg", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All",
+				CheckCommand: "chk_leg", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, Realm: "All",
 			}},
 			Services: []domain.Service{{
 				HostName: "leg-h1", Description: "APP", CheckCommand: "chk_leg",
-				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All",
+				CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, Realm: "All",
 			}},
 			Commands: []domain.Command{{Name: "chk_leg", CommandLine: "builtin://dummy"}},
 		},
@@ -2266,7 +2290,7 @@ func TestScheduler_DisableOutputMutualizationSubmitResults(t *testing.T) {
 			Realm: "All",
 			Hosts: []domain.Host{{
 				Name: "nomut-h1", Alias: "nomut-h1", Address: "10.70.0.1",
-				CheckCommand: "chk_nomut", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, Realm: "All",
+				CheckCommand: "chk_nomut", CheckInterval: time.Minute, MaxCheckAttempts: 1, ActiveChecksEnabled: true, PassiveChecksEnabled: true, Realm: "All",
 			}},
 			Commands: []domain.Command{{Name: "chk_nomut", CommandLine: "builtin://dummy"}},
 		},

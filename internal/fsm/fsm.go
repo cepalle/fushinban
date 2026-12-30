@@ -17,19 +17,27 @@ const maxFlapSamples = 21
 // When HostDepsByDependent / SvcDepsByDependent are non-nil, dependency
 // suppression uses O(deg) indexed lookups instead of scanning the flat slices.
 type EvalContext struct {
-	Now                  time.Time
-	Periods              *timeperiod.Evaluator
-	SuppressImpactAlerts bool
-	ResultModulations    []domain.ResultModulation
-	BIModulations        []domain.BusinessImpactModulation
-	ContactGroups        map[string]*domain.ContactGroup
-	HostDependencies     []domain.HostDependency
-	ServiceDependencies  []domain.ServiceDependency
-	HostDepsByDependent  map[string][]domain.HostDependency
-	SvcDepsByDependent   map[domain.ServiceKey][]domain.ServiceDependency
-	HostStates           map[string]*domain.HostStatus
-	ServiceStates        map[domain.ServiceKey]*domain.ServiceStatus
-	AckSticky            bool // true when the target's active acknowledgement is sticky
+	Now                        time.Time
+	Periods                    *timeperiod.Evaluator
+	SuppressImpactAlerts       bool
+	ResultModulations          []domain.ResultModulation
+	BIModulations              []domain.BusinessImpactModulation
+	ContactGroups              map[string]*domain.ContactGroup
+	HostDependencies           []domain.HostDependency
+	ServiceDependencies        []domain.ServiceDependency
+	HostDepsByDependent        map[string][]domain.HostDependency
+	SvcDepsByDependent         map[domain.ServiceKey][]domain.ServiceDependency
+	HostStates                 map[string]*domain.HostStatus
+	ServiceStates              map[domain.ServiceKey]*domain.ServiceStatus
+	AckSticky                  bool                                      // true when the target's active acknowledgement is sticky
+	EnableFlapDetection        *bool                                     // optional global override
+	EnableEventHandlers        *bool                                     // optional global override
+	EnableNotifications        *bool                                     // optional global override
+	PassiveHostChecksAreSoft   bool                                      // when true, passive host checks follow SOFT/HARD retry transitions
+	TranslatePassiveHostChecks bool                                      // when true, passive host DOWN translates to UNREACHABLE if all parents are down
+	SoftStateDependencies      *bool                                     // when explicitly false, evaluate dependencies on LastHardState only
+	ServiceParents             map[domain.ServiceKey][]domain.ServiceKey // Nagios 4.0 service parent links
+	ProblemsHeldUntil          time.Time                                 // no PROBLEM notification before that time (DELAY_*_NOTIFICATION)
 }
 
 // NotificationEvent describes a notification emitted by a state evaluation.
@@ -68,7 +76,10 @@ type CheckOutcome struct {
 	ClearNonStickyAck bool
 	FlapEvent         string
 	HistoryEntry      *domain.StateHistoryEntry
-	EventHandler      *EventHandlerEvent
+	// EventHandlerDue tells that this transition is one event handlers react to; EventHandler is
+	// the one of the object itself, if it has any.
+	EventHandlerDue bool
+	EventHandler    *EventHandlerEvent
 }
 
 // TransitionResult summarizes what changed during a check evaluation.
@@ -133,18 +144,7 @@ func InitialHostState(raw string) (domain.HostState, bool) {
 
 // InitialServiceState parses a Nagios/Shinken service initial_state token (o/w/c/u).
 func InitialServiceState(raw string) (domain.ServiceState, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "o", "ok":
-		return domain.ServiceOK, true
-	case "w", "warning", "warn":
-		return domain.ServiceWarning, true
-	case "c", "critical", "crit":
-		return domain.ServiceCritical, true
-	case "u", "unknown":
-		return domain.ServiceUnknown, true
-	default:
-		return domain.ServicePending, false
-	}
+	return domain.ServiceStateFromOption(raw)
 }
 
 // ApplyInitialHostState applies cfg.InitialState if status is still PENDING.
@@ -354,6 +354,19 @@ func ApplyHostCheck(
 	status.ActiveModulations = activeMods
 
 	newState := domain.HostStateFromExitCode(res.ExitCode)
+	if res.Passive && ctx.TranslatePassiveHostChecks && newState == domain.HostDown && len(cfg.Parents) > 0 && ctx.HostStates != nil {
+		allDown := true
+		for _, p := range cfg.Parents {
+			ps := ctx.HostStates[p]
+			if ps == nil || !ps.State.IsProblem() {
+				allDown = false
+				break
+			}
+		}
+		if allDown {
+			newState = domain.HostUnreachable
+		}
+	}
 	maxAttempts := cfg.MaxCheckAttempts
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -368,6 +381,11 @@ func ApplyHostCheck(
 	status.LatencyMs = res.LatencyMs
 	status.LastCheck = &now
 	status.UpdatedAt = now
+
+	effectivePassive := res.Passive
+	if res.Passive && ctx.PassiveHostChecksAreSoft {
+		effectivePassive = false
+	}
 
 	stateInt := int(status.State)
 	lastHardInt := int(status.LastHardState)
@@ -387,7 +405,7 @@ func ApplyHostCheck(
 		int(domain.HostUp),
 		newState.IsProblem(),
 		false,
-		res.Passive,
+		effectivePassive,
 		ctx.AckSticky,
 		maxAttempts,
 		now,
@@ -396,7 +414,8 @@ func ApplyHostCheck(
 	status.LastHardState = domain.HostState(lastHardInt)
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
-	if cfg.FlapDetectionEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
+	flapEnabled := cfg.FlapDetectionEnabled && (ctx.EnableFlapDetection == nil || *ctx.EnableFlapDetection)
+	if flapEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
 		OptionAllowed(cfg.FlapDetectionOptions, hostStateOptionCode(status.State)) {
 		outcome.FlapEvent = updateFlapState(&status.StateHistory, int(status.State), &status.Flapping, &status.PercentStateChange, cfg.LowFlapThreshold, cfg.HighFlapThreshold)
 	}
@@ -412,7 +431,7 @@ func ApplyHostCheck(
 			OccurredAt: now,
 		}
 	} else if len(cfg.StalkingOptions) > 0 && status.Output != prevOutput &&
-		OptionAllowed(cfg.StalkingOptions, hostStateOptionCode(status.State)) {
+		domain.StalkingOptionAllowed(cfg.StalkingOptions, hostStateOptionCode(status.State)) {
 		outcome.HistoryEntry = &domain.StateHistoryEntry{
 			ObjectType: domain.ObjectHost,
 			HostName:   cfg.Name,
@@ -424,7 +443,9 @@ func ApplyHostCheck(
 		}
 	}
 
-	if shouldTriggerEventHandler(status.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.HostPending), int(domain.HostUp)) {
+	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)
+	outcome.EventHandlerDue = shouldTriggerEventHandler(ehEnabled, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.HostPending), int(domain.HostUp))
+	if outcome.EventHandlerDue && cfg.EventHandler != "" {
 		outcome.EventHandler = &EventHandlerEvent{
 			CommandSpec: cfg.EventHandler,
 			ObjectType:  domain.ObjectHost,
@@ -530,7 +551,8 @@ func ApplyServiceCheck(
 	status.LastHardState = domain.ServiceState(lastHardInt)
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
-	if cfg.FlapDetectionEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
+	flapEnabled := cfg.FlapDetectionEnabled && (ctx.EnableFlapDetection == nil || *ctx.EnableFlapDetection)
+	if flapEnabled && (!status.State.IsProblem() || status.StateType != domain.StateSoft) &&
 		OptionAllowed(cfg.FlapDetectionOptions, serviceStateOptionCode(status.State)) {
 		outcome.FlapEvent = updateFlapState(&status.StateHistory, int(status.State), &status.Flapping, &status.PercentStateChange, cfg.LowFlapThreshold, cfg.HighFlapThreshold)
 	}
@@ -547,7 +569,7 @@ func ApplyServiceCheck(
 			OccurredAt:  now,
 		}
 	} else if len(cfg.StalkingOptions) > 0 && status.Output != prevOutput &&
-		OptionAllowed(cfg.StalkingOptions, serviceStateOptionCode(status.State)) {
+		domain.StalkingOptionAllowed(cfg.StalkingOptions, serviceStateOptionCode(status.State)) {
 		outcome.HistoryEntry = &domain.StateHistoryEntry{
 			ObjectType:  domain.ObjectService,
 			HostName:    cfg.HostName,
@@ -560,7 +582,9 @@ func ApplyServiceCheck(
 		}
 	}
 
-	if shouldTriggerEventHandler(status.EventHandlerEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.ServicePending), int(domain.ServiceOK)) {
+	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)
+	outcome.EventHandlerDue = shouldTriggerEventHandler(ehEnabled, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.ServicePending), int(domain.ServiceOK))
+	if outcome.EventHandlerDue && cfg.EventHandler != "" {
 		outcome.EventHandler = &EventHandlerEvent{
 			CommandSpec: cfg.EventHandler,
 			ObjectType:  domain.ObjectService,
@@ -649,8 +673,8 @@ func updateFlapState(history *[]int, stateVal int, flapping *bool, percent *floa
 	return ""
 }
 
-func shouldTriggerEventHandler(enabled bool, cmd string, isProblem bool, stateType domain.StateType, stateChanged, hardChange bool, prevState, pendingState, healthyState int) bool {
-	if !enabled || cmd == "" {
+func shouldTriggerEventHandler(enabled, isProblem bool, stateType domain.StateType, stateChanged, hardChange bool, prevState, pendingState, healthyState int) bool {
+	if !enabled {
 		return false
 	}
 	softProblem := isProblem && stateType == domain.StateSoft

@@ -190,7 +190,7 @@ func TestMatchGlob_SlashAgnosticAndLiteralBrackets(t *testing.T) {
 		},
 	}
 
-	for _, expr := range []string{"web-01,Disk *", "web-01,HTTP /*", "[prod]*,Disk *"} {
+	for _, expr := range []string{"web-01,Disk *", "web-01,HTTP /*", `\[prod\]*,Disk *`} {
 		ast, err := Parse(expr)
 		if err != nil {
 			t.Fatalf("Parse(%q): %v", expr, err)
@@ -198,6 +198,188 @@ func TestMatchGlob_SlashAgnosticAndLiteralBrackets(t *testing.T) {
 		res := Evaluate(ast, lookup)
 		if res.State != domain.ServiceOK || len(res.Dependencies) != 1 {
 			t.Fatalf("Evaluate(%q) = %s deps=%v, want OK with 1 dep", expr, res.State, res.Dependencies)
+		}
+	}
+}
+
+func TestMatchGlob_CharClassesAndEscapes(t *testing.T) {
+	cases := []struct {
+		pattern string
+		value   string
+		want    bool
+	}{
+		{"web-[12]", "web-1", true},
+		{"web-[12]", "web-2", true},
+		{"web-[12]", "web-3", false},
+		{"web-[0-9]", "web-7", true},
+		{"web-[0-9]", "web-a", false},
+		{"web-[!0-9]", "web-a", true},
+		{"web-[!0-9]", "web-5", false},
+		{"web-[^a-z]", "web-3", true},
+		{"web-[^a-z]", "web-x", false},
+		{`web-[a\-z]`, "web--", true},
+		{`web-[a\-z]`, "web-b", false},
+		{`\[prod\]*`, "[prod] web-01", true},
+		{`\[prod\]*`, "pweb-01", false},
+		{"web-[unclosed", "web-[unclosed", true},
+		{"web-[z-a]", "web-[z-a]", true},
+		{"web-[z-a]", "web-m", false},
+		{"node-[0-9][a-f]*", "node-4c-eu", true},
+		{"node-[0-9][a-f]*", "node-4z-eu", false},
+	}
+	for _, tc := range cases {
+		if got := MatchBPGlob(tc.pattern, tc.value); got != tc.want {
+			t.Errorf("MatchBPGlob(%q, %q) = %v, want %v", tc.pattern, tc.value, got, tc.want)
+		}
+	}
+	// Literal MatchGlob must keep '[' and ']' literal for Nagios config compatibility.
+	if !MatchGlob("host-[a]", "host-[a]") || MatchGlob("host-[a]", "host-a") {
+		t.Fatal("expected MatchGlob to treat '[' and ']' literally")
+	}
+	if !hasGlobWildcard("[prod]-[0-9]") {
+		t.Fatal("expected hasGlobWildcard to detect valid class after malformed/literal bracket")
+	}
+	if hasGlobWildcard("web-[unclosed") {
+		t.Fatal("expected hasGlobWildcard to return false for unclosed bracket")
+	}
+}
+
+type groupFakeLookup struct {
+	fakeLookup
+	hostGroups map[string][]string
+	svcGroups  map[string][]NodeID
+}
+
+func (g groupFakeLookup) HostGroupMembers(name string) []string {
+	return g.hostGroups[name]
+}
+
+func (g groupFakeLookup) ServiceGroupMembers(name string) []NodeID {
+	return g.svcGroups[name]
+}
+
+func TestThreshold_UnparenthesizedHostSvcAndGroupSelectors(t *testing.T) {
+	lookup := groupFakeLookup{
+		fakeLookup: fakeLookup{
+			hosts: map[string]domain.HostState{
+				"web-1": domain.HostUp,
+				"web-2": domain.HostUp,
+				"web-3": domain.HostDown,
+				"db-1":  domain.HostUp,
+			},
+			services: map[string]map[string]domain.ServiceState{
+				"web-1": {"HTTP": domain.ServiceOK, "TLS": domain.ServiceOK},
+				"web-2": {"HTTP": domain.ServiceOK, "TLS": domain.ServiceWarning},
+				"web-3": {"HTTP": domain.ServiceCritical},
+				"db-1":  {"PostgreSQL": domain.ServiceOK},
+			},
+		},
+		hostGroups: map[string][]string{
+			"web-hosts": {"web-1", "web-2", "web-3"},
+		},
+		svcGroups: map[string][]NodeID{
+			"web-http": {
+				{HostName: "web-1", ServiceDesc: "HTTP"},
+				{HostName: "web-2", ServiceDesc: "HTTP"},
+				{HostName: "web-3", ServiceDesc: "HTTP"},
+			},
+			"web-mixed": {
+				{HostName: "web-1", ServiceDesc: "HTTP"},
+				{HostName: "web-1", ServiceDesc: "TLS"},
+				{HostName: "web-2", ServiceDesc: "TLS"},
+			},
+		},
+	}
+
+	cases := []struct {
+		name     string
+		expr     string
+		want     domain.ServiceState
+		wantDeps int
+	}{
+		{"unparenthesized host,svc list", "2 of: web-1,HTTP, web-2,HTTP, web-3,HTTP", domain.ServiceOK, 3},
+		{"unparenthesized tight separator", "2 of: web-1,HTTP,web-2,HTTP,web-3,HTTP", domain.ServiceOK, 3},
+		{"unparenthesized mixed with host", "2 of: web-1,HTTP, web-3, db-1", domain.ServiceOK, 3},
+		{"unparenthesized failing", "3 of: web-1,HTTP, web-2,HTTP, web-3,HTTP", domain.ServiceCritical, 3},
+		{"unparenthesized negated service", "2 of: !web-3,HTTP, web-1,HTTP, web-2,HTTP", domain.ServiceOK, 3},
+		{"char class wildcard", "2 of: web-[12],HTTP", domain.ServiceOK, 2},
+		{"hostgroup ref", "h:web-hosts", domain.ServiceCritical, 3},
+		{"hostgroup threshold", "2 of: h:web-hosts", domain.ServiceOK, 3},
+		{"hostgroup with service", "2 of: h:web-hosts,HTTP", domain.ServiceOK, 3},
+		{"servicegroup ref", "g:web-http", domain.ServiceCritical, 3},
+		{"servicegroup threshold", "2 of: g:web-http", domain.ServiceOK, 3},
+		{"g:hostgroup,svc selector", "2 of: g:web-hosts,HTTP", domain.ServiceOK, 3},
+		{"g:servicegroup,svc filter", "2 of: g:web-mixed,TLS", domain.ServiceWarning, 2},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ast, err := Parse(tc.expr)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", tc.expr, err)
+			}
+			compiled := Compile(ast, lookup)
+			res := compiled.Evaluate(lookup)
+			if res.State != tc.want {
+				t.Fatalf("Evaluate(%q) = %s (%s), want %s", tc.expr, res.State, res.Explanation, tc.want)
+			}
+			if len(res.Dependencies) != tc.wantDeps {
+				t.Fatalf("Dependencies(%q) = %d (%v), want %d", tc.expr, len(res.Dependencies), res.Dependencies, tc.wantDeps)
+			}
+			if fast := compiled.EvalState(lookup); fast != tc.want {
+				t.Fatalf("EvalState(%q) = %s, want %s", tc.expr, fast, tc.want)
+			}
+		})
+	}
+
+	// Lookup without GroupLookup must safely return UNKNOWN with 0 deps.
+	ast, err := Parse("g:web-http")
+	if err != nil {
+		t.Fatalf("Parse(g:web-http): %v", err)
+	}
+	res := Evaluate(ast, fakeLookup{})
+	if res.State != domain.ServiceUnknown || len(res.Dependencies) != 0 {
+		t.Fatalf("expected UNKNOWN with 0 deps without GroupLookup, got %s deps=%v", res.State, res.Dependencies)
+	}
+}
+
+func TestUnknownVsWarningSeverityConsistency(t *testing.T) {
+	lookup := fakeLookup{
+		services: map[string]map[string]domain.ServiceState{
+			"h": {
+				"warn": domain.ServiceWarning,
+				"unk":  domain.ServiceUnknown,
+				"crit": domain.ServiceCritical,
+				"ok":   domain.ServiceOK,
+			},
+		},
+	}
+	cases := []struct {
+		expr string
+		want domain.ServiceState
+	}{
+		{"h,warn & h,unk", domain.ServiceWarning},
+		{"h,warn | h,unk", domain.ServiceUnknown},
+		{"h,crit & h,unk", domain.ServiceCritical},
+		{"h,crit | h,unk", domain.ServiceUnknown},
+		{"h,ok | h,unk", domain.ServiceOK},
+		{"h,ok & h,unk", domain.ServiceUnknown},
+		{"2 of: h,ok, h,warn, h,unk", domain.ServiceWarning},
+		{"2 of: h,ok, h,unk, h,crit", domain.ServiceUnknown},
+		{"!h,unk", domain.ServiceUnknown},
+		{"!h,warn", domain.ServiceOK},
+	}
+	for _, tc := range cases {
+		ast, err := Parse(tc.expr)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.expr, err)
+		}
+		compiled := Compile(ast, lookup)
+		if got := compiled.Evaluate(lookup).State; got != tc.want {
+			t.Errorf("Evaluate(%q) = %s, want %s", tc.expr, got, tc.want)
+		}
+		if got := compiled.EvalState(lookup); got != tc.want {
+			t.Errorf("EvalState(%q) = %s, want %s", tc.expr, got, tc.want)
 		}
 	}
 }

@@ -12,10 +12,12 @@ import {
   Play,
   Radar,
   RefreshCw,
+  Save,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { ApiError, api } from '../api/client';
+import { invalidateAfterConfigChange } from '../api/queryKeys';
 import type { AuthUser, DiscoveryRun, ValidationResult } from '../api/types';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 
@@ -80,6 +82,11 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const [validating, setValidating] = useState(false);
   const [validation, setValidation] = useState<ValidationResult | null>(null);
   const [validationError, setValidationError] = useState('');
+  const [applyOpen, setApplyOpen] = useState(false);
+  const [applyPath, setApplyPath] = useState('');
+  const [applying, setApplying] = useState(false);
+  const [applySuccess, setApplySuccess] = useState('');
+  const [applyError, setApplyError] = useState('');
 
   const allRuns = useMemo(() => {
     const base = persistedRuns ?? [];
@@ -102,6 +109,9 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     setSelectedRunId(id);
     setValidation(null);
     setValidationError('');
+    setApplyOpen(false);
+    setApplySuccess('');
+    setApplyError('');
     setCopied(false);
     setCopyError('');
   };
@@ -194,6 +204,69 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
       if (reqId === validateReqIdRef.current) {
         setValidating(false);
       }
+    }
+  };
+
+  const openApplyForm = () => {
+    if (!activeRun) return;
+    const safeId = activeRun.id.replace(/[^a-zA-Z0-9._-]+/g, '-');
+    setApplyPath(`discovery-${safeId}.cfg`);
+    setApplySuccess('');
+    setApplyError('');
+    setApplyOpen((v) => !v);
+  };
+
+  const handleApplyCfg = async (e: React.SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!isAdmin || !activeRun?.generated_cfg) return;
+    const targetPath = applyPath.trim();
+    if (!targetPath || !targetPath.endsWith('.cfg')) {
+      setApplyError('Target path must end with .cfg (e.g. discovery-scan.cfg).');
+      return;
+    }
+
+    setApplying(true);
+    setApplySuccess('');
+    setApplyError('');
+    try {
+      const val = await api.validateConfig(activeRun.generated_cfg, targetPath);
+      setValidation(val);
+      if (!val.valid) {
+        setApplyError('Validation failed; generated configuration was not applied.');
+        return;
+      }
+
+      let expectedSha: string | undefined;
+      try {
+        const existing = await api.getConfigFile(targetPath);
+        if (existing.sha256) {
+          expectedSha = existing.sha256;
+        }
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 404)) {
+          throw err;
+        }
+      }
+
+      const saved = await api.saveConfigFile({
+        path: targetPath,
+        content: activeRun.generated_cfg,
+        message: `Apply discovery scan ${activeRun.id} (${activeRun.targets})`,
+        ...(expectedSha ? { expected_sha256: expectedSha } : {}),
+      });
+      await invalidateAfterConfigChange(qc, { includeRuntime: true });
+      setApplyOpen(false);
+      setApplySuccess(
+        `Applied ${saved.path || targetPath}${saved.sha256 ? ` · SHA-256 ${saved.sha256.slice(0, 12)}` : ''}${saved.config_hash ? ` · config ${saved.config_hash}` : ''}`,
+      );
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 409 || err.status === 412)) {
+        setApplyError('Config file changed concurrently; retry applying or open Config Editor.');
+      } else {
+        setApplyError(err instanceof Error ? err.message : 'Failed to apply configuration');
+      }
+    } finally {
+      setApplying(false);
     }
   };
 
@@ -449,8 +522,78 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       <ShieldCheck className="h-3.5 w-3.5" />
                       {validating ? 'Validating…' : 'Validate in Sandbox'}
                     </button>
+                    {isAdmin && (
+                      <button
+                        type="button"
+                        disabled={!activeRun.generated_cfg || applying}
+                        onClick={openApplyForm}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                      >
+                        <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                        Apply to Config
+                      </button>
+                    )}
                   </div>
                 </div>
+
+                {applySuccess && (
+                  <div
+                    role="status"
+                    className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-700 dark:text-emerald-300"
+                  >
+                    {applySuccess}
+                  </div>
+                )}
+
+                {applyError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300"
+                  >
+                    {applyError}
+                  </div>
+                )}
+
+                {isAdmin && applyOpen && (
+                  <form
+                    onSubmit={(e) => {
+                      void handleApplyCfg(e);
+                    }}
+                    className="flex flex-wrap items-end gap-3 rounded-xl border border-sky-500/35 bg-sky-500/5 p-3"
+                  >
+                    <div className="flex-1 min-w-[220px]">
+                      <label
+                        htmlFor="discovery-apply-path"
+                        className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300"
+                      >
+                        Target Config File (.cfg)
+                      </label>
+                      <input
+                        id="discovery-apply-path"
+                        value={applyPath}
+                        onChange={(e) => setApplyPath(e.target.value)}
+                        placeholder="discovery-scan.cfg"
+                        required
+                        className="w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-1.5 font-mono text-xs focus:border-sky-500 focus:outline-none"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={applying}
+                      className="rounded-lg bg-sky-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+                    >
+                      {applying ? 'Applying…' : 'Validate & Apply'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={applying}
+                      onClick={() => setApplyOpen(false)}
+                      className="rounded-lg border border-slate-300 dark:border-slate-700 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Cancel
+                    </button>
+                  </form>
+                )}
 
                 {copyError && (
                   <div

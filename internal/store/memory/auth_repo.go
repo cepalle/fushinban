@@ -45,6 +45,7 @@ func (s *Store) CreateUser(ctx context.Context, u store.User) (*store.User, erro
 			}
 		}
 	}
+	u.ContactName = strings.TrimSpace(u.ContactName)
 	now := time.Now().UTC()
 	u.ID = s.nextID.Add(1)
 	u.TokenVersion = 1
@@ -121,6 +122,24 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, pas
 			if bump {
 				u.TokenVersion++
 			}
+			u.UpdatedAt = time.Now().UTC()
+			s.users[uname] = u
+			cp := u
+			return &cp, nil
+		}
+	}
+	return nil, store.ErrNotFound
+}
+
+func (s *Store) SetUserContactName(ctx context.Context, id int64, contactName string) (*store.User, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	for uname, u := range s.users {
+		if u.ID == id {
+			u.ContactName = strings.TrimSpace(contactName)
 			u.UpdatedAt = time.Now().UTC()
 			s.users[uname] = u
 			cp := u
@@ -229,6 +248,7 @@ func (s *Store) CreateOIDCUser(ctx context.Context, u store.User, issuer, subjec
 			return nil, store.ErrConflict
 		}
 	}
+	u.ContactName = strings.TrimSpace(u.ContactName)
 	now := time.Now().UTC()
 	u.ID = s.nextID.Add(1)
 	u.AuthSource = "oidc"

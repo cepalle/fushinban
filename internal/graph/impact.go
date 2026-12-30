@@ -121,6 +121,7 @@ type DependencyGraph struct {
 	compID            []uint32            // undirected connected component ID per node
 	compNodes         [][]uint32          // node indices in each connected component
 	compHasDepPeriod  []bool              // true if component contains any dependency edge with non-empty period
+	softStateDeps     *bool               // when explicitly false, evaluate conditional dep edges on LastHardState
 
 	// Reusable scratch state protected by mu.
 	mu               sync.Mutex
@@ -217,6 +218,12 @@ func New(
 		g.internNode(sid)
 		if s.BPRule == "" {
 			g.addEdge(pairMask, HostNode(s.HostName), sid, domain.EdgeKindHostService, nil)
+		}
+		for _, p := range s.Parents {
+			pid := ServiceNode(p.HostName, p.Description)
+			if pid != sid {
+				g.addEdge(pairMask, pid, sid, domain.EdgeKindParent, nil)
+			}
 		}
 	}
 
@@ -666,11 +673,33 @@ func AnalyzeAt(
 	return g.analyze(hosts, services, periods, now, filterDeps)
 }
 
+// SetSoftStateDependencies configures whether conditional dependency edges in
+// AnalyzeAt/AnalyzeAffected evaluate live SOFT/HARD state (nil/true) or only
+// LastHardState (false, Nagios default).
+func (g *DependencyGraph) SetSoftStateDependencies(v *bool) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if v == nil {
+		g.softStateDeps = nil
+	} else {
+		cp := *v
+		g.softStateDeps = &cp
+	}
+	g.mu.Unlock()
+}
+
 func (g *DependencyGraph) nodeCriteriaCode(idx uint32, hosts map[string]*domain.HostStatus, services map[domain.ServiceKey]*domain.ServiceStatus) string {
+	hardOnly := g.softStateDeps != nil && !*g.softStateDeps
 	id := g.nodeIDs[idx]
 	if id.ObjectType == domain.ObjectHost {
 		if h, ok := hosts[id.HostName]; ok && h != nil {
-			switch h.State {
+			st := h.State
+			if hardOnly {
+				st = h.LastHardState
+			}
+			switch st {
 			case domain.HostUp:
 				return "o"
 			case domain.HostDown:
@@ -684,7 +713,11 @@ func (g *DependencyGraph) nodeCriteriaCode(idx uint32, hosts map[string]*domain.
 		return "p"
 	}
 	if s, ok := services[g.nodeSvcKeys[idx]]; ok && s != nil {
-		switch s.State {
+		st := s.State
+		if hardOnly {
+			st = s.LastHardState
+		}
+		switch st {
 		case domain.ServiceOK:
 			return "o"
 		case domain.ServiceWarning:
@@ -734,7 +767,7 @@ func (g *DependencyGraph) edgeActive(
 	if len(conds) == 0 {
 		return false
 	}
-	if !filterDeps {
+	if !filterDeps && (g.softStateDeps == nil || *g.softStateDeps) {
 		// Execution-only dependencies (empty NotificationFailureCriteria) never mark
 		// dependents as impacted even when period/state filtering is disabled.
 		for i := range conds {

@@ -20,44 +20,44 @@ import (
 func TestPluginRewrite_UnknownFlagPreservesOriginalCommand(t *testing.T) {
 	legacy := `
 define command {
-    command_name check_http_auth
-    command_line /usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -a user:pass -u /admin
+    command_name check_http_unknown
+    command_line /usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ --no-such-flag foo -u /admin
 }
 define command {
-    command_name check_snmp_v3
-    command_line /usr/lib/nagios/plugins/check_snmp -H $HOSTADDRESS$ -U readonly -o 1.3.6.1.2.1.1.3.0
+    command_name check_snmp_unknown
+    command_line /usr/lib/nagios/plugins/check_snmp -H $HOSTADDRESS$ --bogus-flag val -o 1.3.6.1.2.1.1.3.0
 }
 define host {
     host_name h1
     address 10.0.0.1
-    check_command check_http_auth
+    check_command check_http_unknown
 }
 `
 	rep, err := MigrateLegacyText("auth.cfg", legacy, DefaultMigrateOptions())
 	if err != nil {
 		t.Fatalf("MigrateLegacyText: %v", err)
 	}
-	if !strings.Contains(rep.CombinedCfg, "/usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -a user:pass -u /admin") {
-		t.Fatalf("expected check_http -a preserved unchanged, got:\n%s", rep.CombinedCfg)
+	if !strings.Contains(rep.CombinedCfg, "/usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ --no-such-flag foo -u /admin") {
+		t.Fatalf("expected check_http --no-such-flag preserved unchanged, got:\n%s", rep.CombinedCfg)
 	}
-	if !strings.Contains(rep.CombinedCfg, "/usr/lib/nagios/plugins/check_snmp -H $HOSTADDRESS$ -U readonly -o 1.3.6.1.2.1.1.3.0") {
-		t.Fatalf("expected check_snmp -U preserved unchanged, got:\n%s", rep.CombinedCfg)
+	if !strings.Contains(rep.CombinedCfg, "/usr/lib/nagios/plugins/check_snmp -H $HOSTADDRESS$ --bogus-flag val -o 1.3.6.1.2.1.1.3.0") {
+		t.Fatalf("expected check_snmp --bogus-flag preserved unchanged, got:\n%s", rep.CombinedCfg)
 	}
 	var warnHTTP, warnSNMP bool
 	for _, w := range rep.Warnings {
-		if strings.Contains(w.Message, `"-a"`) && strings.Contains(w.Object, "check_http_auth") {
+		if strings.Contains(w.Message, `"--no-such-flag"`) && strings.Contains(w.Object, "check_http_unknown") {
 			warnHTTP = true
 		}
-		if strings.Contains(w.Message, `"-U"`) && strings.Contains(w.Object, "check_snmp_v3") {
+		if strings.Contains(w.Message, `"--bogus-flag"`) && strings.Contains(w.Object, "check_snmp_unknown") {
 			warnSNMP = true
 		}
 	}
 	if !warnHTTP || !warnSNMP {
-		t.Fatalf("expected unsupported-flag warnings for -a and -U, got warnings=%+v", rep.Warnings)
+		t.Fatalf("expected unsupported-flag warnings for --no-such-flag and --bogus-flag, got warnings=%+v", rep.Warnings)
 	}
 }
 
-func TestPluginRewrite_CheckHTTPHeaderFlagNotRewrittenToInsecureTLS(t *testing.T) {
+func TestPluginRewrite_CheckHTTPHeaderFlagConvertedToLongHeader(t *testing.T) {
 	legacy := `
 define command {
     command_name check_http_hdr_short
@@ -81,35 +81,16 @@ define host {
 	if err != nil {
 		t.Fatalf("MigrateLegacyText: %v", err)
 	}
-	if strings.Contains(rep.CombinedCfg, "builtin://check_http") {
-		t.Fatalf("expected check_http with -k/--header NOT rewritten to builtin://check_http, got:\n%s", rep.CombinedCfg)
-	}
 	for _, want := range []string{
-		`/usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -S -k "X-Custom: 1" -u /health`,
-		`/usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -S -kX-Custom:1 -u /health`,
-		`/usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -S --header="X-Custom: 1" -u /health`,
+		`builtin://check_http -H $HOSTADDRESS$ -S --header "X-Custom: 1" -u /health`,
+		`builtin://check_http -H $HOSTADDRESS$ -S --header X-Custom:1 -u /health`,
 	} {
 		if !strings.Contains(rep.CombinedCfg, want) {
-			t.Fatalf("expected command preserved unchanged (%s), got:\n%s", want, rep.CombinedCfg)
+			t.Fatalf("expected legacy -k/--header rewritten to --header (%s), got:\n%s", want, rep.CombinedCfg)
 		}
 	}
-	warned := make(map[string]bool)
-	for _, w := range rep.Warnings {
-		if strings.Contains(w.Message, "-k/--header") && strings.Contains(w.Message, "header") {
-			warned[w.Object] = true
-		}
-	}
-	for _, name := range []string{"check_http_hdr_short", "check_http_hdr_attached", "check_http_hdr_long"} {
-		found := false
-		for obj := range warned {
-			if strings.Contains(obj, name) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("expected explicit -k/--header warning for %s, got warnings=%+v", name, rep.Warnings)
-		}
+	if strings.Contains(rep.CombinedCfg, " -k ") || strings.Contains(rep.CombinedCfg, " -kX-Custom") {
+		t.Fatalf("legacy -k header flag must not remain as builtin -k (skip TLS verify):\n%s", rep.CombinedCfg)
 	}
 }
 
@@ -284,21 +265,21 @@ func TestPluginRewrite_FixPass2EdgeCases(t *testing.T) {
 		t.Fatalf("expected check_snmp -v to preserve -H 10.0.0.1: after=%q conv=%+v warn=%+v", after, conv, warn)
 	}
 
-	// 2. check_snmp -P 3 / --protocol=3 preserved unchanged with explicit warning.
+	// 2. check_snmp -P 3 / --protocol=3 and SNMPv3 flags now convert cleanly to builtin://check_snmp.
 	for _, cmd := range []string{
-		`/usr/lib/nagios/plugins/check_snmp -H 10.0.0.1 -P 3 -o 1.3.6.1.2.1.1.3.0`,
-		`/usr/lib/nagios/plugins/check_snmp -H 10.0.0.1 --protocol=3 -o 1.3.6.1.2.1.1.3.0`,
+		`/usr/lib/nagios/plugins/check_snmp -H 10.0.0.1 -P 3 -U mon -L authPriv -a SHA -A pass1 -x AES -X pass2 -E 80001f88 -n ctx -o 1.3.6.1.2.1.1.3.0`,
+		`/usr/lib/nagios/plugins/check_snmp -H 10.0.0.1 --protocol=3 -U mon -o 1.3.6.1.2.1.1.3.0`,
 	} {
 		after, conv, warn := convertLegacyCommandLine("command:snmp_v3", cmd)
-		if conv != nil || warn == nil || after != cmd || !strings.Contains(warn.Message, "SNMPv3") {
-			t.Fatalf("expected SNMPv3 preserved+warned for %q: after=%q conv=%+v warn=%+v", cmd, after, conv, warn)
+		if conv == nil || warn != nil || !strings.HasPrefix(after, "builtin://check_snmp ") {
+			t.Fatalf("expected SNMPv3 converted cleanly for %q: after=%q conv=%+v warn=%+v", cmd, after, conv, warn)
 		}
 	}
 
-	// 3. check_dns -s and check_nrpe -3 emit explicit warnings.
+	// 3. check_dns -s is now supported natively (no drop warning); check_nrpe -3 still emits explicit warning.
 	afterDNS, convDNS, warnDNS := convertLegacyCommandLine("command:dns", `/usr/lib/nagios/plugins/check_dns -H example.com -s 8.8.8.8`)
-	if convDNS == nil || warnDNS == nil || !strings.Contains(warnDNS.Message, "-s/--server") || !strings.HasPrefix(afterDNS, "builtin://check_dns") {
-		t.Fatalf("expected check_dns -s warning: after=%q conv=%+v warn=%+v", afterDNS, convDNS, warnDNS)
+	if convDNS == nil || warnDNS != nil || afterDNS != "builtin://check_dns -H example.com -s 8.8.8.8" {
+		t.Fatalf("expected check_dns -s converted cleanly without warning: after=%q conv=%+v warn=%+v", afterDNS, convDNS, warnDNS)
 	}
 	afterNRPE, convNRPE, warnNRPE := convertLegacyCommandLine("command:nrpe3", `/usr/lib/nagios/plugins/check_nrpe -H 10.0.0.1 -3 -c check_load`)
 	if convNRPE == nil || warnNRPE == nil || !strings.Contains(warnNRPE.Message, "-3") || !strings.HasPrefix(afterNRPE, "builtin://check_nrpe") {

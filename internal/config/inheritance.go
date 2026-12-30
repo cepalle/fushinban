@@ -292,6 +292,34 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 
 	if useDir, ok := b.Directives["use"]; ok && strings.TrimSpace(useDir.Value) != "" {
 		names := splitList(useDir.Value)
+		// In Shinken 2.4 discoveryrule blocks, "use" / "+use" specifies the template(s)
+		// applied to discovered hosts rather than inheritance for the rule itself.
+		if b.Type == "discoveryrule" {
+			allRuleTemplates := true
+			for _, tn := range names {
+				tn = strings.TrimSpace(strings.TrimPrefix(tn, "+"))
+				if tn == "" {
+					continue
+				}
+				if _, exists := rawPool[tn]; !exists {
+					allRuleTemplates = false
+					break
+				}
+			}
+			if !allRuleTemplates {
+				cleaned := make([]string, 0, len(names))
+				for _, tn := range names {
+					tn = strings.TrimSpace(strings.TrimPrefix(tn, "+"))
+					if tn != "" {
+						cleaned = append(cleaned, tn)
+					}
+				}
+				if len(cleaned) > 0 {
+					out["use_templates"] = Directive{Key: "use_templates", Value: strings.Join(cleaned, ","), File: useDir.File, Line: useDir.Line}
+				}
+				names = nil
+			}
+		}
 		// Nagios/Shinken gives precedence to the leftmost template in "use a,b".
 		// Apply from right to left so earlier templates win when overriding.
 		// Keep leading "+" until all templates and concrete directives are merged
@@ -328,6 +356,19 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 	}
 
 	mergeDirectives(out, b.Directives, b.Type)
+
+	// In Shinken 2.4 discoveryrule blocks, "+use" sets templates applied to discovered hosts.
+	if b.Type == "discoveryrule" {
+		if plusUse, ok := b.Directives["+use"]; ok && strings.TrimSpace(plusUse.Value) != "" {
+			var existing []string
+			if cur, hasCur := out["use_templates"]; hasCur {
+				existing = splitList(cur.Value)
+			}
+			combined := mergeUniqueLists(existing, splitList(plusUse.Value))
+			out["use_templates"] = Directive{Key: "use_templates", Value: strings.Join(combined, ","), File: plusUse.File, Line: plusUse.Line}
+			delete(out, "+use")
+		}
+	}
 
 	// Remove template-only keys from concrete objects.
 	delete(out, "use")
@@ -452,6 +493,22 @@ func mergeDirectives(dst, src map[string]Directive, objType string) {
 	}
 }
 
+var additiveAliases = map[string][]string{
+	"hostgroups":                  {"hostgroup_name"},
+	"hostgroup_name":              {"hostgroups"},
+	"dependent_hostgroups":        {"dependent_hostgroup_name"},
+	"dependent_hostgroup_name":    {"dependent_hostgroups"},
+	"servicegroups":               {"service_groups", "servicegroup_name"},
+	"service_groups":              {"servicegroups", "servicegroup_name"},
+	"servicegroup_name":           {"servicegroups", "service_groups"},
+	"dependent_servicegroups":     {"dependent_servicegroup_name"},
+	"dependent_servicegroup_name": {"dependent_servicegroups"},
+	"contactgroups":               {"contact_groups"},
+	"contact_groups":              {"contactgroups"},
+	"business_impact_modulations": {"criticity_modulations"},
+	"criticity_modulations":       {"business_impact_modulations"},
+}
+
 func mergeSingleDirective(dst map[string]Directive, k string, d Directive, objType string, isTP bool) {
 	if isTP {
 		k = strings.ToLower(k)
@@ -461,13 +518,42 @@ func mergeSingleDirective(dst map[string]Directive, k string, d Directive, objTy
 		return
 	}
 	val := strings.TrimSpace(d.Value)
+	isKeyAdditive := strings.HasPrefix(k, "+")
+	if isKeyAdditive {
+		strippedKey := strings.TrimSpace(k[1:])
+		if IsAdditiveDirectiveFor(objType, strippedKey) {
+			k = strippedKey
+			d.Key = k
+			if !strings.HasPrefix(val, "+") && !strings.EqualFold(val, "null") {
+				val = "+" + val
+				d.Value = val
+			}
+		}
+	}
 	if strings.EqualFold(val, "null") {
 		dst[k] = d
+		for _, alias := range additiveAliases[k] {
+			if IsAdditiveDirectiveFor(objType, alias) {
+				delete(dst, alias)
+			}
+		}
 		return
 	}
 	if strings.HasPrefix(val, "+") && IsAdditiveDirectiveFor(objType, k) {
 		addition := strings.TrimSpace(val[1:])
-		if existing, ok := dst[k]; ok && strings.TrimSpace(existing.Value) != "" && !strings.EqualFold(strings.TrimSpace(existing.Value), "null") {
+		existingKey := k
+		existing, ok := dst[k]
+		if !ok || strings.TrimSpace(existing.Value) == "" {
+			for _, alias := range additiveAliases[k] {
+				if ae, aok := dst[alias]; aok && strings.TrimSpace(ae.Value) != "" {
+					existing = ae
+					ok = true
+					existingKey = alias
+					break
+				}
+			}
+		}
+		if ok && strings.TrimSpace(existing.Value) != "" && !strings.EqualFold(strings.TrimSpace(existing.Value), "null") {
 			exVal := strings.TrimSpace(existing.Value)
 			keepPlus := strings.HasPrefix(exVal, "+")
 			if keepPlus {
@@ -477,6 +563,9 @@ func mergeSingleDirective(dst map[string]Directive, k string, d Directive, objTy
 			joined := strings.Join(combined, ",")
 			if keepPlus && joined != "" {
 				joined = "+" + joined
+			}
+			if existingKey != k {
+				delete(dst, existingKey)
 			}
 			dst[k] = Directive{Key: k, Value: joined, File: d.File, Line: d.Line}
 			return

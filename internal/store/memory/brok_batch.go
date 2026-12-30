@@ -24,6 +24,32 @@ func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
 	return store.ApplyBrokTo(ctx, s, b)
 }
 
+// prepareOperations checks what operators left in an initial sync, before any lock is taken.
+func prepareOperations(p *domain.InitialSyncPayload) error {
+	now := time.Now().UTC()
+	downtimes := make([]domain.Downtime, len(p.Downtimes))
+	for i := range p.Downtimes {
+		var err error
+		if downtimes[i], err = store.PrepareDowntime(p.Downtimes[i], now); err != nil {
+			return err
+		}
+	}
+	overrides := make([]domain.RuntimeOverride, len(p.Overrides))
+	for i := range p.Overrides {
+		var err error
+		if overrides[i], err = store.PrepareOverride(p.Overrides[i], now); err != nil {
+			return err
+		}
+	}
+	for i := range p.ContactDowntimes {
+		if !p.ContactDowntimes[i].EndTime.After(p.ContactDowntimes[i].StartTime) {
+			return fmt.Errorf("%w: contact downtime end_time must be after start_time", store.ErrValidation)
+		}
+	}
+	p.Downtimes, p.Overrides = downtimes, overrides
+	return nil
+}
+
 func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayload) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
@@ -38,15 +64,8 @@ func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayloa
 			return err
 		}
 	}
-	for _, d := range p.Downtimes {
-		if !d.EndTime.After(d.StartTime) {
-			return fmt.Errorf("%w: downtime end_time must be after start_time", store.ErrValidation)
-		}
-	}
-	for _, cd := range p.ContactDowntimes {
-		if !cd.EndTime.After(cd.StartTime) {
-			return fmt.Errorf("%w: contact downtime end_time must be after start_time", store.ErrValidation)
-		}
+	if err := prepareOperations(&p); err != nil {
+		return err
 	}
 
 	sidecarDictIDs := make(map[int32]struct{})
@@ -141,9 +160,6 @@ func (s *Store) applyInitialSyncWithPrepsLocked(p domain.InitialSyncPayload, hos
 	}
 	now := time.Now().UTC()
 	for _, d := range p.Downtimes {
-		if d.CreatedAt.IsZero() {
-			d.CreatedAt = now
-		}
 		s.downtimes[d.ID] = d
 	}
 	for _, a := range p.Acknowledgements {
@@ -168,6 +184,9 @@ func (s *Store) applyInitialSyncWithPrepsLocked(p domain.InitialSyncPayload, hos
 			cd.CreatedAt = now
 		}
 		s.contactDowntimes[cd.ID] = cd
+	}
+	for _, o := range p.Overrides {
+		s.upsertOverrideLocked(o)
 	}
 	return nil
 }
@@ -267,7 +286,8 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 			case domain.BrokStateHistory, domain.BrokNotification:
 				needHist = true
 			case domain.BrokDowntime, domain.BrokAcknowledgement, domain.BrokComment,
-				domain.BrokCommentDelete, domain.BrokConfigSnapshot, domain.BrokContactDowntime:
+				domain.BrokCommentDelete, domain.BrokConfigSnapshot, domain.BrokContactDowntime,
+				domain.BrokRuntimeOverride:
 				needOps = true
 			default:
 			}
@@ -543,6 +563,7 @@ type decodedBrok struct {
 	initHostPreps []preparedOutput
 	initSvcPreps  []preparedOutput
 	contactDT     domain.ContactDowntime
+	override      domain.RuntimeOverride
 	host          domain.HostStatus
 	hostPrep      preparedOutput
 	service       domain.ServiceStatus
@@ -577,15 +598,8 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 				return d, err
 			}
 		}
-		for _, dt := range d.initialSync.Downtimes {
-			if !dt.EndTime.After(dt.StartTime) {
-				return d, fmt.Errorf("%w: downtime end_time must be after start_time", store.ErrValidation)
-			}
-		}
-		for _, cd := range d.initialSync.ContactDowntimes {
-			if !cd.EndTime.After(cd.StartTime) {
-				return d, fmt.Errorf("%w: contact downtime end_time must be after start_time", store.ErrValidation)
-			}
+		if err := prepareOperations(&d.initialSync); err != nil {
+			return d, err
 		}
 		d.initHostPreps = make([]preparedOutput, len(d.initialSync.Hosts))
 		hasHSC := len(d.initialSync.HostLongSidecars) == len(d.initialSync.Hosts)
@@ -757,10 +771,16 @@ func (s *Store) decodeBrok(ctx context.Context, b domain.Brok) (decodedBrok, err
 		if err := json.Unmarshal(b.Payload, &d.downtime); err != nil {
 			return d, err
 		}
-		if !d.downtime.EndTime.After(d.downtime.StartTime) {
-			return d, fmt.Errorf("%w: downtime end_time must be after start_time", store.ErrValidation)
+		var err error
+		d.downtime, err = store.PrepareDowntime(d.downtime, time.Now().UTC())
+		return d, err
+	case domain.BrokRuntimeOverride:
+		if err := json.Unmarshal(b.Payload, &d.override); err != nil {
+			return d, err
 		}
-		return d, nil
+		var err error
+		d.override, err = store.PrepareOverride(d.override, time.Now().UTC())
+		return d, err
 	case domain.BrokAcknowledgement:
 		return d, json.Unmarshal(b.Payload, &d.ack)
 	case domain.BrokComment:
@@ -789,6 +809,9 @@ func applyDecodedBrok(ctx context.Context, target *lockedBrokTarget, d decodedBr
 		return target.s.applyInitialSyncWithPrepsLocked(d.initialSync, d.initHostPreps, d.initSvcPreps, target.epoch, target.brokSeq)
 	case domain.BrokContactDowntime:
 		return target.UpsertContactDowntime(ctx, d.contactDT)
+	case domain.BrokRuntimeOverride:
+		target.s.upsertOverrideLocked(d.override)
+		return nil
 	case domain.BrokHostStatus:
 		_, exists := target.s.hosts[d.host.Name]
 		if !exists {
@@ -811,7 +834,8 @@ func applyDecodedBrok(ctx context.Context, target *lockedBrokTarget, d decodedBr
 	case domain.BrokPerfdata:
 		return target.InsertPerfdata(ctx, d.perfdata.Points)
 	case domain.BrokDowntime:
-		return target.UpsertDowntime(ctx, d.downtime)
+		target.s.downtimes[d.downtime.ID] = d.downtime
+		return nil
 	case domain.BrokAcknowledgement:
 		return target.UpsertAcknowledgement(ctx, d.ack)
 	case domain.BrokComment:
@@ -884,14 +908,6 @@ func (t *lockedBrokTarget) AppendStateHistory(_ context.Context, entry domain.St
 
 func (t *lockedBrokTarget) InsertPerfdata(_ context.Context, points []domain.PerfdataPoint) error {
 	return t.s.insertPerfdataLocked(points, t.brokSource, t.epoch, t.brokSeq)
-}
-
-func (t *lockedBrokTarget) UpsertDowntime(_ context.Context, d domain.Downtime) error {
-	if d.CreatedAt.IsZero() {
-		d.CreatedAt = t.now
-	}
-	t.s.downtimes[d.ID] = d
-	return nil
 }
 
 func (t *lockedBrokTarget) UpsertAcknowledgement(_ context.Context, a domain.Acknowledgement) error {

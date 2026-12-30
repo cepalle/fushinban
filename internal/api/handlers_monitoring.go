@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
@@ -28,6 +29,71 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
+	scope := scopeOf(r)
+	if !scope.Unrestricted() {
+		hosts, err := s.stateStore.ListHosts(r.Context(), store.HostFilter{
+			AllowedHosts:   scope.Hosts(),
+			OmitLongOutput: true,
+		})
+		if err != nil {
+			s.writeInternalError(w, r, "overview hosts query failed", err)
+			return
+		}
+		svcs, err := s.stateStore.ListServices(r.Context(), store.ServiceFilter{
+			AllowedHosts:    scope.Hosts(),
+			AllowedServices: scope.Services(),
+			OmitLongOutput:  true,
+		})
+		if err != nil {
+			s.writeInternalError(w, r, "overview services query failed", err)
+			return
+		}
+		probs, err := s.stateStore.ListRootProblems(r.Context())
+		if err != nil {
+			s.writeInternalError(w, r, "overview problems query failed", err)
+			return
+		}
+		probs = problemsInScope(scope, probs)
+		ov := store.OverviewStats{
+			HostsByState:    map[string]int{},
+			ServicesByState: map[string]int{},
+			TotalHosts:      len(hosts),
+			TotalServices:   len(svcs),
+			RootProblems:    len(probs),
+		}
+		for _, h := range hosts {
+			ov.HostsByState[h.State.String()]++
+			if h.IsImpact {
+				ov.ImpactedNodes++
+			}
+			if h.IsProblem && !h.Acknowledged && !h.InDowntime {
+				ov.UnhandledProblems++
+			}
+		}
+		for _, svc := range svcs {
+			ov.ServicesByState[svc.State.String()]++
+			if svc.BPRule != "" {
+				ov.BPRuleServices++
+			}
+			if svc.IsImpact {
+				ov.ImpactedNodes++
+			}
+			if svc.IsProblem && !svc.Acknowledged && !svc.InDowntime {
+				ov.UnhandledProblems++
+			}
+		}
+		if baseOv, bErr := s.getOverviewSingleflight(r.Context()); bErr == nil {
+			ov.DaemonsTotal = baseOv.DaemonsTotal
+			ov.DaemonsHealthy = baseOv.DaemonsHealthy
+			ov.StorageBackend = baseOv.StorageBackend
+		}
+		if len(probs) > 10 {
+			probs = probs[:10]
+		}
+		ov.TopImpacts = nonNilSlice(redactProblemsForRole(probs, currentRole(r)))
+		writeJSON(w, http.StatusOK, ov)
+		return
+	}
 	ov, err := s.getOverviewSingleflight(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "overview query failed", err)
@@ -49,6 +115,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
+	scope := scopeOf(r)
 	q := r.URL.Query()
 	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
 	filter := store.HostFilter{
@@ -59,6 +126,7 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		Unhandled:      q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
 		Query:          q.Get("q"),
 		Sort:           q.Get("sort"),
+		AllowedHosts:   scope.Hosts(),
 		OmitLongOutput: !includeLong,
 	}
 	role := currentRole(r)
@@ -122,6 +190,11 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
+	scope := scopeOf(r)
+	if !scope.AllowsHost(name) {
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "host is outside your contact scope")
+		return
+	}
 	host, err := s.stateStore.GetHost(r.Context(), name)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -202,19 +275,22 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
+	scope := scopeOf(r)
 	q := r.URL.Query()
 	includeLong := q.Get("include_long_output") == "true" || q.Get("include_long_output") == "1"
 	filter := store.ServiceFilter{
-		State:          q.Get("state"),
-		HostName:       q.Get("host"),
-		Realm:          q.Get("realm"),
-		ServiceGroup:   q.Get("servicegroup"),
-		BPOnly:         q.Get("bp_only") == "true" || q.Get("bp_only") == "1",
-		Problem:        q.Get("problem") == "true" || q.Get("problem") == "1",
-		Unhandled:      q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
-		Query:          q.Get("q"),
-		Sort:           q.Get("sort"),
-		OmitLongOutput: !includeLong,
+		State:           q.Get("state"),
+		HostName:        q.Get("host"),
+		Realm:           q.Get("realm"),
+		ServiceGroup:    q.Get("servicegroup"),
+		BPOnly:          q.Get("bp_only") == "true" || q.Get("bp_only") == "1",
+		Problem:         q.Get("problem") == "true" || q.Get("problem") == "1",
+		Unhandled:       q.Get("unhandled") == "true" || q.Get("unhandled") == "1",
+		Query:           q.Get("q"),
+		Sort:            q.Get("sort"),
+		AllowedHosts:    scope.Hosts(),
+		AllowedServices: scope.Services(),
+		OmitLongOutput:  !includeLong,
 	}
 	role := currentRole(r)
 	rawCursor := strings.TrimSpace(q.Get("cursor"))
@@ -269,6 +345,11 @@ func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
 	}
 	hostName := r.PathValue("host")
 	desc := r.PathValue("service")
+	scope := scopeOf(r)
+	if !scope.AllowsService(hostName, desc) {
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "service is outside your contact scope")
+		return
+	}
 	svc, err := s.stateStore.GetService(r.Context(), hostName, desc)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -343,11 +424,13 @@ func (s *Server) handleProblems(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
 		return
 	}
+	scope := scopeOf(r)
 	probs, err := s.stateStore.ListRootProblems(r.Context())
 	if err != nil {
 		s.writeInternalError(w, r, "list root problems failed", err)
 		return
 	}
+	probs = problemsInScope(scope, probs)
 	total := len(probs)
 	var page []store.ProblemSummary
 	if offset < total {
@@ -371,6 +454,11 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 	metric := q.Get("metric")
 	if host == "" {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "host parameter required")
+		return
+	}
+	scope := scopeOf(r)
+	if !scope.Allows(domain.ObjectHost, host, svc) {
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
 		return
 	}
 	var (
@@ -491,6 +579,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	scope := scopeOf(r)
 	role := currentRole(r)
 	rawCursor := strings.TrimSpace(q.Get("cursor"))
 	rawOffset := strings.TrimSpace(q.Get("offset"))
@@ -511,10 +600,40 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	filter := store.HistoryFilter{
 		HostName:    q.Get("host"),
 		ServiceDesc: q.Get("service"),
+		State:       strings.TrimSpace(q.Get("state")),
+		StateType:   strings.TrimSpace(q.Get("state_type")),
 		Query:       q.Get("q"),
 		Cursor:      rawCursor,
 		Limit:       limit,
 		Offset:      offset,
+	}
+	if histType != "audit" { // for administrators only, and not about objects
+		filter.AllowedHosts, filter.AllowedServices = scope.Hosts(), scope.Services()
+	}
+	now := time.Now().UTC()
+	if rawTo := strings.TrimSpace(q.Get("to")); rawTo != "" {
+		parsed, pErr := parseFlexibleTime(rawTo, now)
+		if pErr != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid 'to' timestamp")
+			return
+		}
+		filter.To = &parsed
+	}
+	if rawFrom := strings.TrimSpace(q.Get("from")); rawFrom != "" {
+		ref := now
+		if filter.To != nil {
+			ref = *filter.To
+		}
+		parsed, pErr := parseFlexibleTime(rawFrom, ref)
+		if pErr != nil {
+			writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "invalid 'from' timestamp")
+			return
+		}
+		filter.From = &parsed
+	}
+	if filter.From != nil && filter.To != nil && filter.To.Before(*filter.From) {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_time_range", "'to' must not be before 'from'")
+		return
 	}
 
 	if rawCursor != "" || rawOffset == "" {
@@ -597,7 +716,23 @@ func (s *Server) handleLivestatus(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, r, err)
 		return
 	}
-	res, err := ExecuteLivestatusWithRole(r.Context(), s.store, currentRole(r), req.Query)
+	scope := scopeOf(r)
+	role := strings.ToLower(strings.TrimSpace(currentRole(r)))
+	opts := livestatus.ExecuteOptions{Role: role}
+	if !scope.Unrestricted() {
+		if scope.Contact() == "" {
+			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "you have access to nothing")
+			return
+		}
+		opts.AuthUser = scope.Contact()
+	}
+	if isAdminRole(role) || isOperatorRole(role) {
+		opts.CommandExecutor = func(ctx context.Context, line string, _ string) error {
+			_, err := s.runRawCommand(ctx, scope, currentActor(r), line)
+			return livestatusCommandError(err)
+		}
+	}
+	res, err := livestatus.ExecuteWithOptions(r.Context(), s.livestatusStore(role), req.Query, opts)
 	if err != nil {
 		status := livestatus.StatusCode(err)
 		if status >= 500 {

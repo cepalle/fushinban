@@ -188,59 +188,6 @@ func (d *Daemon) logHydratedRetention(brokerURL string, fullHydrate bool, reques
 		"contact_downtimes", len(snap.ContactDowntimes),
 		"acks", len(snap.Acknowledgements),
 		"comments", len(snap.Comments),
+		"overrides", len(snap.Overrides),
 	)
-}
-
-func applyRetainedHostFields(dst, src *domain.HostStatus) {
-	dst.State = src.State
-	dst.StateType = src.StateType
-	dst.Attempt = src.Attempt
-	dst.LastCheck = domain.CloneTimePtr(src.LastCheck)
-	dst.LastStateChange = domain.CloneTimePtr(src.LastStateChange)
-	dst.LastHardState = src.LastHardState
-	dst.LastHardStateChange = domain.CloneTimePtr(src.LastHardStateChange)
-	dst.LastNotification = domain.CloneTimePtr(src.LastNotification)
-	dst.NotificationNumber = src.NotificationNumber
-	dst.ProblemStartedAt = domain.CloneTimePtr(src.ProblemStartedAt)
-	dst.Flapping = src.Flapping
-	dst.PercentStateChange = src.PercentStateChange
-	dst.StateHistory = domain.CloneInts(src.StateHistory)
-	dst.Acknowledged = src.Acknowledged
-	dst.InDowntime = src.InDowntime
-	dst.DowntimeDepth = src.DowntimeDepth
-	dst.ActiveChecksEnabled = src.ActiveChecksEnabled
-	dst.PassiveChecksEnabled = src.PassiveChecksEnabled
-	dst.NotificationsEnabled = src.NotificationsEnabled
-	dst.EventHandlerEnabled = src.EventHandlerEnabled
-	dst.Output = src.Output
-	dst.LongOutput = src.LongOutput
-	dst.Perfdata = domain.ClonePerfMetrics(src.Perfdata)
-	dst.PerfdataRaw = src.PerfdataRaw
-}
-
-func applyRetainedServiceFields(dst, src *domain.ServiceStatus) {
-	dst.State = src.State
-	dst.StateType = src.StateType
-	dst.Attempt = src.Attempt
-	dst.LastCheck = domain.CloneTimePtr(src.LastCheck)
-	dst.LastStateChange = domain.CloneTimePtr(src.LastStateChange)
-	dst.LastHardState = src.LastHardState
-	dst.LastHardStateChange = domain.CloneTimePtr(src.LastHardStateChange)
-	dst.LastNotification = domain.CloneTimePtr(src.LastNotification)
-	dst.NotificationNumber = src.NotificationNumber
-	dst.ProblemStartedAt = domain.CloneTimePtr(src.ProblemStartedAt)
-	dst.Flapping = src.Flapping
-	dst.PercentStateChange = src.PercentStateChange
-	dst.StateHistory = domain.CloneInts(src.StateHistory)
-	dst.Acknowledged = src.Acknowledged
-	dst.InDowntime = src.InDowntime
-	dst.DowntimeDepth = src.DowntimeDepth
-	dst.ActiveChecksEnabled = src.ActiveChecksEnabled
-	dst.PassiveChecksEnabled = src.PassiveChecksEnabled
-	dst.NotificationsEnabled = src.NotificationsEnabled
-	dst.EventHandlerEnabled = src.EventHandlerEnabled
-	dst.Output = src.Output
-	dst.LongOutput = src.LongOutput
-	dst.Perfdata = domain.ClonePerfMetrics(src.Perfdata)
-	dst.PerfdataRaw = src.PerfdataRaw
 }

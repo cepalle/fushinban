@@ -375,6 +375,240 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/downtimes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List all host and service downtimes (contact-scoped) */
+        get: operations["listDowntimes"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/comments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List all host and service comments (contact-scoped) */
+        get: operations["listComments"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/acknowledgements": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List host and service acknowledgements (contact-scoped) */
+        get: operations["listAcknowledgements"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reports/availability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Availability / SLA report (avail.cgi equivalent, contact-scoped) */
+        get: operations["getAvailabilityReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reports/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Top alert producers summary (summary.cgi equivalent, contact-scoped) */
+        get: operations["getAlertSummaryReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/reports/histogram": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** State transition histogram (histogram.cgi equivalent, contact-scoped) */
+        get: operations["getHistogramReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/cgi-bin/statusjson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
+        get: operations["nagiosStatusJsonCgi"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/cgi-bin/objectjson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The configuration objects, as objectjson.cgi of Nagios Core 4
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
+        get: operations["nagiosObjectJsonCgi"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/cgi-bin/archivejson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
+        get: operations["nagiosArchiveJsonCgi"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nagios/cgi-bin/statusjson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4 (alias)
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
+        get: operations["nagiosStatusJsonCgiAlias"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nagios/cgi-bin/objectjson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The configuration objects, as objectjson.cgi of Nagios Core 4 (alias)
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
+        get: operations["nagiosObjectJsonCgiAlias"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/nagios/cgi-bin/archivejson.cgi": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4 (alias)
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
+        get: operations["nagiosArchiveJsonCgiAlias"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/contact-downtimes": {
         parameters: {
             query?: never;
@@ -1088,6 +1322,7 @@ export interface components {
         };
         HostStatus: {
             name: string;
+            display_name?: string;
             alias: string;
             address: string;
             realm: string;
@@ -1121,6 +1356,8 @@ export interface components {
             percent_state_change: number;
             state_history?: number[];
             acknowledged: boolean;
+            ack_author?: string;
+            ack_comment?: string;
             in_downtime: boolean;
             downtime_depth: number;
             active_checks_enabled: boolean;
@@ -1146,6 +1383,19 @@ export interface components {
             custom_vars?: {
                 [key: string]: string;
             };
+            last_state?: components["schemas"]["HostState"];
+            /** Format: int64 */
+            event_id?: number;
+            /** Format: int64 */
+            last_event_id?: number;
+            /** Format: int64 */
+            problem_id?: number;
+            /** Format: int64 */
+            last_problem_id?: number;
+            check_type?: number;
+            ack_type?: number;
+            /** Format: int64 */
+            modified_attributes?: number;
             /** Format: date-time */
             updated_at: string;
         };
@@ -1183,6 +1433,8 @@ export interface components {
             percent_state_change: number;
             state_history?: number[];
             acknowledged: boolean;
+            ack_author?: string;
+            ack_comment?: string;
             in_downtime: boolean;
             downtime_depth: number;
             active_checks_enabled: boolean;
@@ -1210,6 +1462,19 @@ export interface components {
             custom_vars?: {
                 [key: string]: string;
             };
+            last_state?: components["schemas"]["ServiceState"];
+            /** Format: int64 */
+            event_id?: number;
+            /** Format: int64 */
+            last_event_id?: number;
+            /** Format: int64 */
+            problem_id?: number;
+            /** Format: int64 */
+            last_problem_id?: number;
+            check_type?: number;
+            ack_type?: number;
+            /** Format: int64 */
+            modified_attributes?: number;
             /** Format: date-time */
             updated_at: string;
         };
@@ -1299,6 +1564,15 @@ export interface components {
             end_time: string;
             active: boolean;
             cancelled: boolean;
+            fixed?: boolean;
+            /** Format: int64 */
+            duration?: number;
+            /** Format: int64 */
+            trigger_id?: number;
+            triggered_by?: string;
+            /** Format: date-time */
+            started_at?: string | null;
+            propagated?: boolean;
             /** Format: date-time */
             created_at?: string;
         };
@@ -1414,6 +1688,8 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name: string;
+            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            contact_name?: string;
             /** @enum {string} */
             auth_source?: "local" | "oidc";
             oidc_issuer?: string;
@@ -1430,6 +1706,8 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name: string;
+            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            contact_name?: string;
         };
         LoginRequest: {
             username: string;
@@ -1453,11 +1731,15 @@ export interface components {
             /** @enum {string} */
             role: "admin" | "operator" | "viewer";
             display_name?: string;
+            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users. */
+            contact_name?: string;
         };
         UpdateUserRequest: {
             /** @enum {string} */
             role?: "admin" | "operator" | "viewer";
             display_name?: string;
+            /** @description Optional Shinken contact name restricting visibility and actions for non-admin users (empty string clears restriction). */
+            contact_name?: string;
             /** Format: password */
             password?: string;
         };
@@ -1747,6 +2029,8 @@ export interface components {
             sticky?: boolean;
             persistent?: boolean;
             notify?: boolean;
+            /** Format: date-time */
+            expire_time?: string | null;
         };
         ScheduleDowntimeRequest: {
             object_type?: components["schemas"]["ObjectType"];
@@ -1757,6 +2041,11 @@ export interface components {
             start_time?: string | null;
             /** Format: date-time */
             end_time?: string | null;
+            fixed?: boolean;
+            /** Format: int64 */
+            duration_sec?: number;
+            trigger_id?: string;
+            host_and_services?: boolean;
         };
         ScheduleContactDowntimeRequest: {
             contact_name: string;
@@ -1778,8 +2067,99 @@ export interface components {
             host_name: string;
             service_desc?: string;
             /** @enum {string} */
-            feature: "checks" | "notifications";
+            feature: "checks" | "notifications" | "passive_checks" | "event_handler" | "flap_detection";
             enabled: boolean;
+        };
+        AvailabilityEntry: {
+            object_type: components["schemas"]["ObjectType"];
+            host_name: string;
+            service_desc?: string;
+            total_seconds: number;
+            state_seconds: {
+                [key: string]: number;
+            };
+            state_percent: {
+                [key: string]: number;
+            };
+            scheduled_downtime_seconds: number;
+            scheduled_downtime_percent: number;
+            indeterminate_seconds: number;
+            indeterminate_percent: number;
+            availability_percent: number;
+            transitions: number;
+        };
+        AvailabilityReport: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            include_soft: boolean;
+            items: components["schemas"]["AvailabilityEntry"][];
+        };
+        AlertSummaryEntry: {
+            object_type: components["schemas"]["ObjectType"];
+            host_name: string;
+            service_desc?: string;
+            total_alerts: number;
+            hard_alerts: number;
+            soft_alerts: number;
+            counts: {
+                [key: string]: number;
+            };
+            /** Format: date-time */
+            last_alert_at?: string | null;
+        };
+        AlertSummaryReport: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            total: number;
+            items: components["schemas"]["AlertSummaryEntry"][];
+        };
+        HistogramBucket: {
+            /** Format: date-time */
+            timestamp: string;
+            label: string;
+            total: number;
+            counts: {
+                [key: string]: number;
+            };
+        };
+        HistogramReport: {
+            /** Format: date-time */
+            from: string;
+            /** Format: date-time */
+            to: string;
+            bucket: string;
+            total: number;
+            buckets: components["schemas"]["HistogramBucket"][];
+        };
+        NagiosJSONResponse: {
+            format_version: number;
+            result: {
+                /**
+                 * Format: int64
+                 * @description Milliseconds since the epoch, as every time in the answer
+                 */
+                query_time: number;
+                cgi: string;
+                user: string;
+                query: string;
+                query_status: string;
+                /** Format: int64 */
+                program_start: number;
+                /** Format: int64 */
+                last_data_update: number;
+                /** @description 0 on success */
+                type_code: number;
+                type_text: string;
+                message: string;
+            };
+            /** @description The selectors applied and the answer, under the name of the query */
+            data: {
+                [key: string]: unknown;
+            };
         };
         RawExternalCommandRequest: {
             /** @description Classic Nagios/Shinken external command line */
@@ -1797,6 +2177,8 @@ export interface components {
             long_output?: string;
             perfdata_raw?: string;
             author?: string;
+            /** @description The check was stopped before it ended */
+            timed_out?: boolean;
             /** Format: int64 */
             leader_epoch?: number;
             /** Format: int64 */
@@ -1833,6 +2215,15 @@ export interface components {
         };
     };
     responses: {
+        /** @description The answer, or what is wrong with the query */
+        NagiosJSON: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["NagiosJSONResponse"];
+            };
+        };
         /** @description Operation accepted and completed */
         OkAck: {
             headers: {
@@ -1971,6 +2362,14 @@ export interface components {
         };
     };
     parameters: {
+        NagiosQuery: string;
+        /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+        NagiosFormatOptions: string;
+        NagiosDetails: boolean;
+        /** @description The first item of a list, from 0 */
+        NagiosStart: number;
+        /** @description The most items to list */
+        NagiosCount: number;
         /** @description Maximum items per page (1..5000, default 1000) */
         LimitParam: number;
         /** @description Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor` */
@@ -2690,6 +3089,12 @@ export interface operations {
                 type?: "state" | "state_history" | "notification" | "notifications" | "audit";
                 host?: string;
                 service?: string;
+                /** @description Inclusive lower bound (RFC3339, Unix seconds, or relative duration e.g. 24h, 7d) */
+                from?: string;
+                /** @description Inclusive upper bound (RFC3339, Unix seconds, or relative duration) */
+                to?: string;
+                state?: string;
+                state_type?: "soft" | "hard";
                 q?: string;
                 /** @description Maximum items per page (1..500, default 200) */
                 limit?: number;
@@ -2720,6 +3125,329 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             500: components["responses"]["InternalError"];
+        };
+    };
+    listDowntimes: {
+        parameters: {
+            query?: {
+                host?: string;
+                service?: string;
+                active?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of downtimes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Downtime"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listComments: {
+        parameters: {
+            query?: {
+                host?: string;
+                service?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of comments */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Comment"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    listAcknowledgements: {
+        parameters: {
+            query?: {
+                host?: string;
+                service?: string;
+                active?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description List of acknowledgements */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Acknowledgement"][];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getAvailabilityReport: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                host?: string;
+                service?: string;
+                include_soft?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Availability report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AvailabilityReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getAlertSummaryReport: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Alert summary report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AlertSummaryReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getHistogramReport: {
+        parameters: {
+            query?: {
+                from?: string;
+                to?: string;
+                bucket?: "hour" | "day";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Histogram report */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HistogramReport"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    nagiosStatusJsonCgi: {
+        parameters: {
+            query: {
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
+        };
+    };
+    nagiosObjectJsonCgi: {
+        parameters: {
+            query: {
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
+        };
+    };
+    nagiosArchiveJsonCgi: {
+        parameters: {
+            query: {
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
+        };
+    };
+    nagiosStatusJsonCgiAlias: {
+        parameters: {
+            query: {
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
+        };
+    };
+    nagiosObjectJsonCgiAlias: {
+        parameters: {
+            query: {
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
+        };
+    };
+    nagiosArchiveJsonCgiAlias: {
+        parameters: {
+            query: {
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
         };
     };
     listContactDowntimes: {

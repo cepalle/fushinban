@@ -26,7 +26,7 @@ type TimeRange struct {
 
 // DateException models specific calendar dates, ranges, month-days, day-of-month, or nth weekdays.
 type DateException struct {
-	Kind         DateExceptionKind `json:"kind"` // exact_date, month_day, nth_weekday, date_range, month_day_range, day_of_month, day_range, nth_weekday_any_month
+	Kind         DateExceptionKind `json:"kind"`
 	Year         int               `json:"year,omitempty"`
 	Month        time.Month        `json:"month,omitempty"`
 	Day          int               `json:"day,omitempty"`
@@ -63,6 +63,10 @@ type Contact struct {
 	Alias                       string            `json:"alias"`
 	Email                       string            `json:"email"`
 	Pager                       string            `json:"pager,omitempty"`
+	Addresses                   []string          `json:"addresses,omitempty"`
+	MinimumImportance           int               `json:"minimum_importance,omitempty"`
+	RetainStatusInformation     *bool             `json:"retain_status_information,omitempty"`
+	RetainNonStatusInformation  *bool             `json:"retain_nonstatus_information,omitempty"`
 	HostNotificationPeriod      string            `json:"host_notification_period"`
 	ServiceNotificationPeriod   string            `json:"service_notification_period"`
 	HostNotificationOptions     []string          `json:"host_notification_options,omitempty"`
@@ -103,6 +107,9 @@ type HostGroup struct {
 	Alias            string   `json:"alias"`
 	Members          []string `json:"members,omitempty"`
 	HostGroupMembers []string `json:"hostgroup_members,omitempty"`
+	Notes            string   `json:"notes,omitempty"`
+	NotesURL         string   `json:"notes_url,omitempty"`
+	ActionURL        string   `json:"action_url,omitempty"`
 }
 
 // ServiceGroup groups services together.
@@ -111,106 +118,124 @@ type ServiceGroup struct {
 	Alias               string       `json:"alias"`
 	Members             []ServiceKey `json:"members,omitempty"`
 	ServiceGroupMembers []string     `json:"servicegroup_members,omitempty"`
+	Notes               string       `json:"notes,omitempty"`
+	NotesURL            string       `json:"notes_url,omitempty"`
+	ActionURL           string       `json:"action_url,omitempty"`
 }
 
 // Host defines the immutable compiled configuration of a monitored host.
 type Host struct {
-	Name                 string            `json:"name"`
-	DisplayName          string            `json:"display_name,omitempty"`
-	Alias                string            `json:"alias"`
-	Address              string            `json:"address"`
-	Parents              []string          `json:"parents,omitempty"`
-	HostGroups           []string          `json:"host_groups,omitempty"`
-	CheckCommand         string            `json:"check_command"`
-	CheckPeriod          string            `json:"check_period"`
-	CheckInterval        time.Duration     `json:"check_interval"`
-	RetryInterval        time.Duration     `json:"retry_interval"`
-	MaxCheckAttempts     int               `json:"max_check_attempts"`
-	CheckTimeout         time.Duration     `json:"check_timeout"`
-	CheckFreshness       bool              `json:"check_freshness,omitempty"`
-	FreshnessThreshold   time.Duration     `json:"freshness_threshold,omitempty"`
-	ActiveChecksEnabled  bool              `json:"active_checks_enabled"`
-	PassiveChecksEnabled bool              `json:"passive_checks_enabled"`
-	NotificationsEnabled bool              `json:"notifications_enabled"`
-	NotificationInterval time.Duration     `json:"notification_interval"`
-	NotificationPeriod   string            `json:"notification_period"`
-	NotificationOptions  []string          `json:"notification_options,omitempty"`
-	FirstNotifDelay      time.Duration     `json:"first_notification_delay"`
-	Contacts             []string          `json:"contacts,omitempty"`
-	ContactGroups        []string          `json:"contact_groups,omitempty"`
-	FlapDetectionEnabled bool              `json:"flap_detection_enabled"`
-	FlapDetectionOptions []string          `json:"flap_detection_options,omitempty"`
-	StalkingOptions      []string          `json:"stalking_options,omitempty"`
-	InitialState         string            `json:"initial_state,omitempty"`
-	LowFlapThreshold     float64           `json:"low_flap_threshold"`
-	HighFlapThreshold    float64           `json:"high_flap_threshold"`
-	BusinessImpact       BusinessImpact    `json:"business_impact"`
-	Realm                string            `json:"realm"`
-	EventHandler         string            `json:"event_handler,omitempty"`
-	EventHandlerEnabled  bool              `json:"event_handler_enabled"`
-	CheckModulations     []string          `json:"check_modulations,omitempty"`
-	ResultModulations    []string          `json:"result_modulations,omitempty"`
-	BIModulations        []string          `json:"business_impact_modulations,omitempty"`
-	MacroModulations     []string          `json:"macro_modulations,omitempty"`
-	Triggers             []string          `json:"triggers,omitempty"`
-	Notes                string            `json:"notes,omitempty"`
-	NotesURL             string            `json:"notes_url,omitempty"`
-	ActionURL            string            `json:"action_url,omitempty"`
-	IconImage            string            `json:"icon_image,omitempty"`
-	IconImageAlt         string            `json:"icon_image_alt,omitempty"`
-	StatusMapImage       string            `json:"statusmap_image,omitempty"`
-	Coords2D             string            `json:"coords_2d,omitempty"`
-	CustomVars           map[string]string `json:"custom_vars,omitempty"`
+	Name                       string            `json:"name"`
+	DisplayName                string            `json:"display_name,omitempty"`
+	Alias                      string            `json:"alias"`
+	Address                    string            `json:"address"`
+	Parents                    []string          `json:"parents,omitempty"`
+	HostGroups                 []string          `json:"host_groups,omitempty"`
+	CheckCommand               string            `json:"check_command"`
+	CheckPeriod                string            `json:"check_period"`
+	CheckInterval              time.Duration     `json:"check_interval"`
+	RetryInterval              time.Duration     `json:"retry_interval"`
+	MaxCheckAttempts           int               `json:"max_check_attempts"`
+	CheckTimeout               time.Duration     `json:"check_timeout"`
+	CheckFreshness             bool              `json:"check_freshness,omitempty"`
+	FreshnessThreshold         time.Duration     `json:"freshness_threshold,omitempty"`
+	ActiveChecksEnabled        bool              `json:"active_checks_enabled"`
+	PassiveChecksEnabled       bool              `json:"passive_checks_enabled"`
+	NotificationsEnabled       bool              `json:"notifications_enabled"`
+	NotificationInterval       time.Duration     `json:"notification_interval"`
+	NotificationPeriod         string            `json:"notification_period"`
+	NotificationOptions        []string          `json:"notification_options,omitempty"`
+	FirstNotifDelay            time.Duration     `json:"first_notification_delay"`
+	Contacts                   []string          `json:"contacts,omitempty"`
+	ContactGroups              []string          `json:"contact_groups,omitempty"`
+	FlapDetectionEnabled       bool              `json:"flap_detection_enabled"`
+	FlapDetectionOptions       []string          `json:"flap_detection_options,omitempty"`
+	StalkingOptions            []string          `json:"stalking_options,omitempty"`
+	InitialState               string            `json:"initial_state,omitempty"`
+	LowFlapThreshold           float64           `json:"low_flap_threshold"`
+	HighFlapThreshold          float64           `json:"high_flap_threshold"`
+	BusinessImpact             BusinessImpact    `json:"business_impact"`
+	Importance                 int               `json:"importance,omitempty"`
+	Realm                      string            `json:"realm"`
+	EventHandler               string            `json:"event_handler,omitempty"`
+	EventHandlerEnabled        bool              `json:"event_handler_enabled"`
+	CheckModulations           []string          `json:"check_modulations,omitempty"`
+	ResultModulations          []string          `json:"result_modulations,omitempty"`
+	BIModulations              []string          `json:"business_impact_modulations,omitempty"`
+	MacroModulations           []string          `json:"macro_modulations,omitempty"`
+	Triggers                   []string          `json:"triggers,omitempty"`
+	Notes                      string            `json:"notes,omitempty"`
+	NotesURL                   string            `json:"notes_url,omitempty"`
+	ActionURL                  string            `json:"action_url,omitempty"`
+	IconImage                  string            `json:"icon_image,omitempty"`
+	IconImageAlt               string            `json:"icon_image_alt,omitempty"`
+	StatusMapImage             string            `json:"statusmap_image,omitempty"`
+	Coords2D                   string            `json:"coords_2d,omitempty"`
+	PollerTag                  string            `json:"poller_tag,omitempty"`
+	ReactionnerTag             string            `json:"reactionner_tag,omitempty"`
+	ObsessOver                 bool              `json:"obsess_over,omitempty"`
+	ProcessPerformanceData     *bool             `json:"process_performance_data,omitempty"`
+	RetainStatusInformation    *bool             `json:"retain_status_information,omitempty"`
+	RetainNonStatusInformation *bool             `json:"retain_nonstatus_information,omitempty"`
+	CustomVars                 map[string]string `json:"custom_vars,omitempty"`
 }
 
 // Service defines the immutable compiled configuration of a monitored service.
 type Service struct {
-	HostName             string            `json:"host_name"`
-	Description          string            `json:"description"`
-	DisplayName          string            `json:"display_name"`
-	ServiceGroups        []string          `json:"service_groups,omitempty"`
-	CheckCommand         string            `json:"check_command"`
-	BPRule               string            `json:"bp_rule,omitempty"`
-	CheckPeriod          string            `json:"check_period"`
-	CheckInterval        time.Duration     `json:"check_interval"`
-	RetryInterval        time.Duration     `json:"retry_interval"`
-	MaxCheckAttempts     int               `json:"max_check_attempts"`
-	CheckTimeout         time.Duration     `json:"check_timeout"`
-	CheckFreshness       bool              `json:"check_freshness,omitempty"`
-	FreshnessThreshold   time.Duration     `json:"freshness_threshold,omitempty"`
-	ActiveChecksEnabled  bool              `json:"active_checks_enabled"`
-	PassiveChecksEnabled bool              `json:"passive_checks_enabled"`
-	IsVolatile           bool              `json:"is_volatile"`
-	NotificationsEnabled bool              `json:"notifications_enabled"`
-	NotificationInterval time.Duration     `json:"notification_interval"`
-	NotificationPeriod   string            `json:"notification_period"`
-	NotificationOptions  []string          `json:"notification_options,omitempty"`
-	FirstNotifDelay      time.Duration     `json:"first_notification_delay"`
-	Contacts             []string          `json:"contacts,omitempty"`
-	ContactGroups        []string          `json:"contact_groups,omitempty"`
-	FlapDetectionEnabled bool              `json:"flap_detection_enabled"`
-	FlapDetectionOptions []string          `json:"flap_detection_options,omitempty"`
-	StalkingOptions      []string          `json:"stalking_options,omitempty"`
-	InitialState         string            `json:"initial_state,omitempty"`
-	LowFlapThreshold     float64           `json:"low_flap_threshold"`
-	HighFlapThreshold    float64           `json:"high_flap_threshold"`
-	BusinessImpact       BusinessImpact    `json:"business_impact"`
-	Realm                string            `json:"realm"`
-	EventHandler         string            `json:"event_handler,omitempty"`
-	EventHandlerEnabled  bool              `json:"event_handler_enabled"`
-	CheckModulations     []string          `json:"check_modulations,omitempty"`
-	ResultModulations    []string          `json:"result_modulations,omitempty"`
-	BIModulations        []string          `json:"business_impact_modulations,omitempty"`
-	MacroModulations     []string          `json:"macro_modulations,omitempty"`
-	Triggers             []string          `json:"triggers,omitempty"`
-	Notes                string            `json:"notes,omitempty"`
-	NotesURL             string            `json:"notes_url,omitempty"`
-	ActionURL            string            `json:"action_url,omitempty"`
-	IconImage            string            `json:"icon_image,omitempty"`
-	IconImageAlt         string            `json:"icon_image_alt,omitempty"`
-	StatusMapImage       string            `json:"statusmap_image,omitempty"`
-	Coords2D             string            `json:"coords_2d,omitempty"`
-	CustomVars           map[string]string `json:"custom_vars,omitempty"`
+	HostName                   string            `json:"host_name"`
+	Description                string            `json:"description"`
+	DisplayName                string            `json:"display_name"`
+	Parents                    []ServiceKey      `json:"parents,omitempty"`
+	ServiceGroups              []string          `json:"service_groups,omitempty"`
+	CheckCommand               string            `json:"check_command"`
+	BPRule                     string            `json:"bp_rule,omitempty"`
+	CheckPeriod                string            `json:"check_period"`
+	CheckInterval              time.Duration     `json:"check_interval"`
+	RetryInterval              time.Duration     `json:"retry_interval"`
+	MaxCheckAttempts           int               `json:"max_check_attempts"`
+	CheckTimeout               time.Duration     `json:"check_timeout"`
+	CheckFreshness             bool              `json:"check_freshness,omitempty"`
+	FreshnessThreshold         time.Duration     `json:"freshness_threshold,omitempty"`
+	ActiveChecksEnabled        bool              `json:"active_checks_enabled"`
+	PassiveChecksEnabled       bool              `json:"passive_checks_enabled"`
+	IsVolatile                 bool              `json:"is_volatile"`
+	NotificationsEnabled       bool              `json:"notifications_enabled"`
+	NotificationInterval       time.Duration     `json:"notification_interval"`
+	NotificationPeriod         string            `json:"notification_period"`
+	NotificationOptions        []string          `json:"notification_options,omitempty"`
+	FirstNotifDelay            time.Duration     `json:"first_notification_delay"`
+	Contacts                   []string          `json:"contacts,omitempty"`
+	ContactGroups              []string          `json:"contact_groups,omitempty"`
+	FlapDetectionEnabled       bool              `json:"flap_detection_enabled"`
+	FlapDetectionOptions       []string          `json:"flap_detection_options,omitempty"`
+	StalkingOptions            []string          `json:"stalking_options,omitempty"`
+	InitialState               string            `json:"initial_state,omitempty"`
+	LowFlapThreshold           float64           `json:"low_flap_threshold"`
+	HighFlapThreshold          float64           `json:"high_flap_threshold"`
+	BusinessImpact             BusinessImpact    `json:"business_impact"`
+	Importance                 int               `json:"importance,omitempty"`
+	Realm                      string            `json:"realm"`
+	EventHandler               string            `json:"event_handler,omitempty"`
+	EventHandlerEnabled        bool              `json:"event_handler_enabled"`
+	CheckModulations           []string          `json:"check_modulations,omitempty"`
+	ResultModulations          []string          `json:"result_modulations,omitempty"`
+	BIModulations              []string          `json:"business_impact_modulations,omitempty"`
+	MacroModulations           []string          `json:"macro_modulations,omitempty"`
+	Triggers                   []string          `json:"triggers,omitempty"`
+	Notes                      string            `json:"notes,omitempty"`
+	NotesURL                   string            `json:"notes_url,omitempty"`
+	ActionURL                  string            `json:"action_url,omitempty"`
+	IconImage                  string            `json:"icon_image,omitempty"`
+	IconImageAlt               string            `json:"icon_image_alt,omitempty"`
+	StatusMapImage             string            `json:"statusmap_image,omitempty"`
+	Coords2D                   string            `json:"coords_2d,omitempty"`
+	PollerTag                  string            `json:"poller_tag,omitempty"`
+	ReactionnerTag             string            `json:"reactionner_tag,omitempty"`
+	ObsessOver                 bool              `json:"obsess_over,omitempty"`
+	ProcessPerformanceData     *bool             `json:"process_performance_data,omitempty"`
+	RetainStatusInformation    *bool             `json:"retain_status_information,omitempty"`
+	RetainNonStatusInformation *bool             `json:"retain_nonstatus_information,omitempty"`
+	CustomVars                 map[string]string `json:"custom_vars,omitempty"`
 }
 
 func (s Service) Key() ServiceKey {
@@ -273,28 +298,37 @@ type Realm struct {
 
 // SatelliteConfig describes a configured Shinken daemon instance.
 type SatelliteConfig struct {
-	Name    string     `json:"name"`
-	Role    DaemonRole `json:"role"`
-	Address string     `json:"address"`
-	Port    int        `json:"port"`
-	Realm   string     `json:"realm"`
-	Spare   bool       `json:"spare"`
-	Modules []string   `json:"modules,omitempty"`
+	Name            string        `json:"name"`
+	Role            DaemonRole    `json:"role"`
+	Address         string        `json:"address"`
+	Port            int           `json:"port"`
+	Realm           string        `json:"realm"`
+	Spare           bool          `json:"spare"`
+	Modules         []string      `json:"modules,omitempty"`
+	ManageSubRealms bool          `json:"manage_sub_realms,omitempty"`
+	DataTimeout     time.Duration `json:"data_timeout,omitempty"`
+	PollerTags      []string      `json:"poller_tags,omitempty"`
+	ReactionnerTags []string      `json:"reactionner_tags,omitempty"`
 }
 
-// CheckModulation overrides a check_command during a specific timeperiod.
+// CheckModulation overrides a check_command (and optional scheduling parameters) during a specific timeperiod.
 type CheckModulation struct {
-	Name         string `json:"name"`
-	CheckCommand string `json:"check_command"`
-	CheckPeriod  string `json:"check_period"`
+	Name             string        `json:"name"`
+	CheckCommand     string        `json:"check_command"`
+	CheckPeriod      string        `json:"check_period"`
+	CheckInterval    time.Duration `json:"check_interval,omitempty"`
+	RetryInterval    time.Duration `json:"retry_interval,omitempty"`
+	MaxCheckAttempts int           `json:"max_check_attempts,omitempty"`
 }
 
 // ResultModulation remaps check exit codes during a specific timeperiod.
 type ResultModulation struct {
-	Name               string `json:"name"`
-	ExitCodesMatch     []int  `json:"exit_codes_match"`
-	ExitCodeModulation int    `json:"exit_code_modulation"`
-	ModulationPeriod   string `json:"modulation_period"`
+	Name               string      `json:"name"`
+	ExitCodesMatch     []int       `json:"exit_codes_match"`
+	ExitCodeModulation int         `json:"exit_code_modulation"`
+	ExitCodesTranslate map[int]int `json:"exit_codes_translate,omitempty"`
+	CriticalIsWarning  bool        `json:"critical_is_warning,omitempty"`
+	ModulationPeriod   string      `json:"modulation_period"`
 }
 
 // BusinessImpactModulation overrides business_impact during a specific timeperiod.
@@ -320,6 +354,10 @@ type DiscoveryRule struct {
 	AddHostGroups []string `json:"add_host_groups,omitempty"`
 	AddServices   []string `json:"add_services,omitempty"`
 	Realm         string   `json:"realm,omitempty"`
+	CreationType  string   `json:"creation_type,omitempty"`
+	OS            string   `json:"os,omitempty"`
+	IsUp          *bool    `json:"isup,omitempty"`
+	UseTemplates  []string `json:"use_templates,omitempty"`
 }
 
 // DiscoveryHostResult captures one discovered network host.

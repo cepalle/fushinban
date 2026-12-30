@@ -579,6 +579,26 @@ func normalizeRetentionPolicy(policy store.RetentionPolicy) store.RetentionPolic
 	return store.NormalizeRetentionPolicy(policy)
 }
 
+// staleOverrides returns the overrides older than cutoff that no longer serve: those taken back
+// and those of hosts that are gone.
+func (s *Store) staleOverrides(cutoff time.Time) []domain.RuntimeOverride {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
+	var out []domain.RuntimeOverride
+	for _, o := range s.overrides {
+		if !o.UpdatedAt.Before(cutoff) {
+			continue
+		}
+		_, known := s.hosts[o.HostName]
+		if o.Removed || (o.HostName != "" && !known) {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
 func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
 	if err := checkCtx(ctx); err != nil {
 		return domain.RetentionStats{}, err
@@ -844,8 +864,16 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	s.outboxMu.Unlock()
 
 	// 4. Operational, auth ticket, comment, discovery, snapshot & config revision pruning under opsMu ONLY.
+	staleOverrides := s.staleOverrides(historyCutoff)
 	s.opsMu.Lock()
 	observeMapPeak(len(s.comments), &s.peakComments)
+	observeMapPeak(len(s.overrides), &s.peakOverrides)
+	for _, stale := range staleOverrides {
+		if held, ok := s.overrides[stale.Key()]; ok && held.UpdatedAt.Equal(stale.UpdatedAt) {
+			delete(s.overrides, stale.Key())
+			pruned++
+		}
+	}
 	observeMapPeak(len(s.downtimes), &s.peakDowntimes)
 	observeMapPeak(len(s.contactDowntimes), &s.peakContactDowntimes)
 	observeMapPeak(len(s.acks), &s.peakAcks)
@@ -858,7 +886,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}
 	for id, d := range s.downtimes {
-		if d.EndTime.Before(historyCutoff) {
+		if d.EndTime.Before(historyCutoff) && d.ExpiresAt().Before(historyCutoff) {
 			delete(s.downtimes, id)
 			pruned++
 		}
@@ -938,6 +966,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	s.comments = shrinkMapIfSparse(s.comments, &s.peakComments)
 	s.downtimes = shrinkMapIfSparse(s.downtimes, &s.peakDowntimes)
 	s.contactDowntimes = shrinkMapIfSparse(s.contactDowntimes, &s.peakContactDowntimes)
+	s.overrides = shrinkMapIfSparse(s.overrides, &s.peakOverrides)
 	s.acks = shrinkMapIfSparse(s.acks, &s.peakAcks)
 	s.oidcStates = shrinkMapIfSparse(s.oidcStates, &s.peakOIDCStates)
 	s.sseTickets = shrinkMapIfSparse(s.sseTickets, &s.peakSSETickets)

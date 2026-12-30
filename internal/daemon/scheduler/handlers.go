@@ -106,6 +106,51 @@ func effectiveLongPollWait(r *http.Request, waitMs int) time.Duration {
 	return d
 }
 
+func (d *Daemon) checkWaitChan() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.checkWakeCh
+}
+
+func (d *Daemon) actionWaitChan() <-chan struct{} {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.actionWakeCh
+}
+
+// longPoll returns what lease gives. When that is nothing, it waits for as long as the request
+// allows until wakeCh is closed or until nextDueLocked, then tries once more.
+func longPoll[T any](d *Daemon, r *http.Request, waitMs int, wakeCh func() <-chan struct{}, lease func() []T, nextDueLocked func(now time.Time) (time.Time, bool)) []T {
+	wait := effectiveLongPollWait(r, waitMs)
+	if wait <= 0 {
+		return lease()
+	}
+	wake := wakeCh() // before leasing, to miss nothing
+	items := lease()
+	if len(items) > 0 || !d.activeAtomic.Load() {
+		return items
+	}
+	d.mu.Lock()
+	now := d.clk.Now()
+	if due, ok := nextDueLocked(now); ok {
+		wait = min(wait, due.Sub(now))
+	}
+	d.mu.Unlock()
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-wake:
+		case <-timer.C:
+		case <-r.Context().Done():
+		}
+	}
+	if r.Context().Err() != nil || !d.activeAtomic.Load() {
+		return items
+	}
+	return lease()
+}
+
 func (d *Daemon) handlePing(w http.ResponseWriter, r *http.Request) {
 	// Only a verified Arbiter carrying leader_epoch >= current may refresh the watchdog contact.
 	if d.isVerifiedArbiterPing(r) {
@@ -160,40 +205,14 @@ func (d *Daemon) handleLeaseChecks(w http.ResponseWriter, r *http.Request) {
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
 		return
 	}
-	checks := d.LeaseChecksForRealm(req.PollerName, req.Realm, req.Max)
-	if wait := effectiveLongPollWait(r, req.WaitMs); len(checks) == 0 && wait > 0 && d.activeAtomic.Load() {
-		reqRK := normalizeRealmKey(req.Realm)
-		d.mu.Lock()
-		ch := d.checkWakeCh
-		if ch == nil {
-			ch = make(chan struct{})
-			d.checkWakeCh = ch
+	checks := longPoll(d, r, req.WaitMs, d.checkWaitChan, func() []domain.CheckRequest {
+		return d.LeaseChecksForRealmAndTags(req.PollerName, req.Realm, req.Tags, req.Max)
+	}, func(time.Time) (time.Time, bool) {
+		if it := d.nextItemLocked(normalizeRealmKey(req.Realm), req.Tags); it != nil {
+			return it.dueAt, true
 		}
-		nextDue, hasDue := d.nextDueTimeLocked(reqRK)
-		now := d.clk.Now()
-		d.mu.Unlock()
-
-		sleepFor := wait
-		if hasDue {
-			if delta := nextDue.Sub(now); delta <= 0 {
-				sleepFor = 0
-			} else if delta < sleepFor {
-				sleepFor = delta
-			}
-		}
-		if sleepFor > 0 {
-			timer := time.NewTimer(sleepFor)
-			select {
-			case <-ch:
-			case <-timer.C:
-			case <-r.Context().Done():
-			}
-			timer.Stop()
-		}
-		if r.Context().Err() == nil && d.activeAtomic.Load() {
-			checks = d.LeaseChecksForRealm(req.PollerName, req.Realm, req.Max)
-		}
-	}
+		return time.Time{}, false
+	})
 	rpc.WriteJSONForRequest(w, r, http.StatusOK, rpc.LeaseChecksResponse{
 		Checks:         checks,
 		LeaderEpoch:    d.leaderEpoch.Load(),
@@ -229,39 +248,15 @@ func (d *Daemon) handleLeaseActions(w http.ResponseWriter, r *http.Request) {
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
 		return
 	}
-	actions := d.leaseActions(r.Context(), req)
-	if wait := effectiveLongPollWait(r, req.WaitMs); len(actions) == 0 && wait > 0 && d.activeAtomic.Load() {
-		d.mu.Lock()
-		ch := d.actionWakeCh
-		if ch == nil {
-			ch = make(chan struct{})
-			d.actionWakeCh = ch
+	ctx := r.Context()
+	actions := longPoll(d, r, req.WaitMs, d.actionWaitChan, func() []domain.NotificationRequest {
+		return d.leaseActions(ctx, req)
+	}, func(now time.Time) (time.Time, bool) {
+		if !d.mayAlertLocked(now) {
+			return time.Time{}, false
 		}
-		nextDue, hasDue := d.alerts.nextDelayedDue(req.Realm)
-		now := d.clk.Now()
-		d.mu.Unlock()
-
-		sleepFor := wait
-		if hasDue {
-			if delta := nextDue.Sub(now); delta <= 0 {
-				sleepFor = 0
-			} else if delta < sleepFor {
-				sleepFor = delta
-			}
-		}
-		if sleepFor > 0 {
-			timer := time.NewTimer(sleepFor)
-			select {
-			case <-ch:
-			case <-timer.C:
-			case <-r.Context().Done():
-			}
-			timer.Stop()
-		}
-		if r.Context().Err() == nil && d.activeAtomic.Load() {
-			actions = d.leaseActions(r.Context(), req)
-		}
-	}
+		return d.alerts.nextDelayedDue(normalizeRealmKey(req.Realm), req.Tags)
+	})
 	rpc.WriteJSON(w, http.StatusOK, rpc.LeaseActionsResponse{
 		Actions:        actions,
 		LeaderEpoch:    d.leaderEpoch.Load(),
@@ -348,20 +343,24 @@ func (d *Daemon) handleCommand(w http.ResponseWriter, r *http.Request) {
 	if d.rejectIfStaleRequestEpoch(w, req.LeaderEpoch, req.SchedulerEpoch) {
 		return
 	}
-	if err := d.ExecuteCommand(req.ExternalCommand); err != nil {
-		status := http.StatusBadRequest
-		switch {
-		case errors.Is(err, ErrInactive):
-			status = http.StatusServiceUnavailable
-		case errors.Is(err, ErrHostNotOwned):
-			status = http.StatusMisdirectedRequest
-		case errors.Is(err, ErrNotFound):
-			status = http.StatusNotFound
-		}
-		rpc.WriteJSON(w, status, map[string]string{"error": err.Error()})
+	writeCommandOutcome(w, d.ExecuteCommand(req.ExternalCommand))
+}
+
+func writeCommandOutcome(w http.ResponseWriter, err error) {
+	if err == nil {
+		rpc.WriteOK(w)
 		return
 	}
-	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	status := http.StatusBadRequest
+	switch {
+	case errors.Is(err, ErrInactive):
+		status = http.StatusServiceUnavailable
+	case errors.Is(err, ErrHostNotOwned):
+		status = http.StatusMisdirectedRequest
+	case errors.Is(err, ErrNotFound):
+		status = http.StatusNotFound
+	}
+	rpc.WriteJSON(w, status, map[string]string{"error": err.Error()})
 }
 
 func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
@@ -384,7 +383,7 @@ func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
 	if req.ServiceDesc != "" {
 		objType = domain.ObjectService
 	}
-	err := d.ExecuteCommand(domain.ExternalCommand{
+	writeCommandOutcome(w, d.ExecuteCommand(domain.ExternalCommand{
 		Kind:        domain.CmdPassiveCheckResult,
 		ObjectType:  objType,
 		HostName:    req.HostName,
@@ -394,20 +393,7 @@ func (d *Daemon) handlePassive(w http.ResponseWriter, r *http.Request) {
 		Output:      req.Output,
 		LongOutput:  req.LongOutput,
 		PerfdataRaw: req.PerfdataRaw,
+		TimedOut:    req.TimedOut,
 		Timestamp:   d.clk.Now(),
-	})
-	if err != nil {
-		status := http.StatusBadRequest
-		switch {
-		case errors.Is(err, ErrInactive):
-			status = http.StatusServiceUnavailable
-		case errors.Is(err, ErrHostNotOwned):
-			status = http.StatusMisdirectedRequest
-		case errors.Is(err, ErrNotFound):
-			status = http.StatusNotFound
-		}
-		rpc.WriteJSON(w, status, map[string]string{"error": err.Error()})
-		return
-	}
-	rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
 }

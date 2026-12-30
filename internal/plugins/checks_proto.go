@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -218,9 +219,16 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	startTLS := fs.Bool("starttls", false, "negotiate STARTTLS")
 	implicitTLS := fs.Bool("implicit-tls", false, "use implicit TLS from connect")
 	insecure := fs.Bool("k", false, "skip TLS certificate verification")
+	authType := fs.String("A", "", "SMTP AUTH mechanism (PLAIN or LOGIN)")
+	authUser := fs.String("U", "", "SMTP AUTH username")
+	authPass := fs.String("P", "", "SMTP AUTH password")
+	customCmd := fs.String("C", "", "custom SMTP command to send after greeting/auth")
+	mailFrom := fs.String("f", "", "sender email address for MAIL FROM + RSET probe")
+	fs.Bool("n", false, "accepted for compatibility: EHLO is only sent when TLS, auth, -f or -C need it")
 	expect := fs.String("e", "220", "expected greeting substring")
 	warnRaw := fs.String("w", "2.0", "warning seconds (or Nagios range)")
 	critRaw := fs.String("c", "5.0", "critical seconds (or Nagios range)")
+	certDaysRaw := fs.String("D", "", "TLS cert expiry threshold <warn>[,<crit>] days (alias for --cert-warn/--cert-crit)")
 	certWarn := fs.Float64("cert-warn", 0, "warning days before TLS cert expiry (0 disables)")
 	certCrit := fs.Float64("cert-crit", 0, "critical days before TLS cert expiry (0 disables)")
 	if err := fs.Parse(args); err != nil {
@@ -229,8 +237,31 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	if strings.TrimSpace(*host) == "" {
 		return 3, "UNKNOWN - check_smtp requires -H"
 	}
+	if *certDaysRaw != "" {
+		dw, dc, err := parseCertExpiryDaysFlag(*certDaysRaw)
+		if err != nil {
+			return probeResultf(3, "", "UNKNOWN - check_smtp -D: %v", err)
+		}
+		*certWarn, *certCrit = dw, dc
+	}
 	if *startTLS && *implicitTLS {
 		return 3, "UNKNOWN - check_smtp cannot combine --starttls and --implicit-tls"
+	}
+	authMech := strings.ToUpper(strings.TrimSpace(*authType))
+	if authMech != "" && authMech != "PLAIN" && authMech != "LOGIN" {
+		return probeResultf(3, "", "UNKNOWN - check_smtp unsupported -A auth mechanism %q (PLAIN|LOGIN)", *authType)
+	}
+	if (authMech != "" || *authUser != "" || *authPass != "") && (*authUser == "" || *authPass == "") {
+		return 3, "UNKNOWN - check_smtp auth requires both -U and -P"
+	}
+	if strings.ContainsAny(*customCmd, "\r\n\x00") {
+		return 3, "UNKNOWN - check_smtp -C must not contain CR, LF, or NUL"
+	}
+	if strings.ContainsAny(*mailFrom, "\r\n\x00<>") {
+		return 3, "UNKNOWN - check_smtp -f must not contain CR, LF, NUL, or angle brackets"
+	}
+	if authMech == "" && *authUser != "" {
+		authMech = "PLAIN"
 	}
 	p := *port
 	if p == 0 {
@@ -315,6 +346,70 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		st := tConn.ConnectionState()
 		tlsState = &st
 		conn = tConn
+		br = bufio.NewReaderSize(io.LimitReader(conn, 16<<10), 4096)
+	}
+	needEHLO := authMech != "" || strings.TrimSpace(*customCmd) != "" || strings.TrimSpace(*mailFrom) != ""
+	if needEHLO && !*startTLS {
+		if _, err := fmt.Fprintf(conn, "EHLO shinken.local\r\n"); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s EHLO write failed: %v", addr, err)
+		}
+		ehloResp, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(ehloResp, "250") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s EHLO failed: %q", addr, truncateSnippet(ehloResp, 80))
+		}
+	}
+	switch authMech {
+	case "PLAIN":
+		tok := base64.StdEncoding.EncodeToString([]byte("\x00" + *authUser + "\x00" + *authPass))
+		if _, err := fmt.Fprintf(conn, "AUTH PLAIN %s\r\n", tok); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH PLAIN write failed", addr)
+		}
+		authResp, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(authResp, "235") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH PLAIN rejected: %q", addr, truncateSnippet(authResp, 80))
+		}
+	case "LOGIN":
+		if _, err := fmt.Fprintf(conn, "AUTH LOGIN\r\n"); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN write failed", addr)
+		}
+		uPrompt, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(uPrompt, "334") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN failed: %q", addr, truncateSnippet(uPrompt, 80))
+		}
+		if _, err := fmt.Fprintf(conn, "%s\r\n", base64.StdEncoding.EncodeToString([]byte(*authUser))); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN user write failed", addr)
+		}
+		pPrompt, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(pPrompt, "334") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN user rejected: %q", addr, truncateSnippet(pPrompt, 80))
+		}
+		if _, err := fmt.Fprintf(conn, "%s\r\n", base64.StdEncoding.EncodeToString([]byte(*authPass))); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN pass write failed", addr)
+		}
+		authResp, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(authResp, "235") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN rejected: %q", addr, truncateSnippet(authResp, 80))
+		}
+	}
+	if from := strings.TrimSpace(*mailFrom); from != "" {
+		if _, err := fmt.Fprintf(conn, "MAIL FROM:<%s>\r\n", from); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s MAIL FROM write failed: %v", addr, err)
+		}
+		mfResp, err := readSMTPResponse(br)
+		if err != nil || !strings.HasPrefix(mfResp, "250") {
+			return probeResultf(2, "", "SMTP CRITICAL - %s MAIL FROM rejected: %q", addr, truncateSnippet(mfResp, 80))
+		}
+		_, _ = fmt.Fprintf(conn, "RSET\r\n") //nolint:errcheck // best-effort SMTP reset after MAIL FROM probe
+		_, _ = readSMTPResponse(br)          //nolint:errcheck // the answer to RSET changes nothing
+	}
+	if cmd := strings.TrimSpace(*customCmd); cmd != "" {
+		if _, err := fmt.Fprintf(conn, "%s\r\n", cmd); err != nil {
+			return probeResultf(2, "", "SMTP CRITICAL - %s custom command write failed: %v", addr, err)
+		}
+		cmdResp, err := readSMTPResponse(br)
+		if err != nil || (len(cmdResp) >= 1 && (cmdResp[0] == '4' || cmdResp[0] == '5')) {
+			return probeResultf(2, "", "SMTP CRITICAL - %s command %q failed: %q", addr, cmd, truncateSnippet(cmdResp, 80))
+		}
 	}
 	_, _ = fmt.Fprintf(conn, "QUIT\r\n") //nolint:errcheck // best-effort SMTP close
 	elapsed := clk.Now().Sub(start)
@@ -377,6 +472,10 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	host := fs.String("H", "", "SSH hostname")
 	port := fs.Int("p", 22, "SSH port")
 	expect := fs.String("e", "SSH-2.0", "expected banner prefix")
+	remoteVer := fs.String("r", "", "expected remote SSH software/version substring (e.g. OpenSSH_9.6)")
+	timeoutSec := fs.Float64("t", 0, "timeout in seconds (0 = inherit runner timeout)")
+	useV4 := fs.Bool("4", false, "force IPv4")
+	useV6 := fs.Bool("6", false, "force IPv6")
 	warnRaw := fs.String("w", "2.0", "warning seconds (or Nagios range)")
 	critRaw := fs.String("c", "5.0", "critical seconds (or Nagios range)")
 	if err := fs.Parse(args); err != nil {
@@ -384,6 +483,18 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	}
 	if strings.TrimSpace(*host) == "" || *port < 1 || *port > 65535 {
 		return 3, "UNKNOWN - check_ssh requires -H and -p (1..65535)"
+	}
+	tcpNet, err := forcedTCPNetwork(*useV4, *useV6)
+	if err != nil {
+		return probeResultf(3, "", "UNKNOWN - check_ssh %v", err)
+	}
+	if *timeoutSec < 0 {
+		return probeResultf(3, "", "UNKNOWN - check_ssh invalid -t timeout %g", *timeoutSec)
+	}
+	if *timeoutSec > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(*timeoutSec*float64(time.Second)))
+		defer cancel()
 	}
 	warnRange, err := perfdata.ParseRange(*warnRaw)
 	if err != nil {
@@ -397,7 +508,7 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	clk := env.clockOrReal()
 	start := clk.Now()
-	conn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
+	conn, err := env.dialerOrDefault().DialContext(ctx, tcpNet, addr)
 	if err != nil {
 		return probeResultf(2, "", "SSH CRITICAL - %s connect failed: %v", addr, err)
 	}
@@ -420,6 +531,16 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, perfdata.FormatRangePerf(warnRange, 1000), perfdata.FormatRangePerf(critRange, 1000))
 	if *expect != "" && !strings.HasPrefix(banner, *expect) {
 		return probeResultf(2, perf, "SSH CRITICAL - %s unexpected banner %q (expected prefix %q)", addr, banner, *expect)
+	}
+	if rv := strings.TrimSpace(*remoteVer); rv != "" {
+		parts := strings.SplitN(banner, "-", 3)
+		versionPart := banner
+		if len(parts) == 3 {
+			versionPart = parts[2]
+		}
+		if versionPart != rv && !strings.HasPrefix(versionPart, rv) {
+			return probeResultf(2, perf, "SSH CRITICAL - %s remote version %q (expected %q)", addr, versionPart, rv)
+		}
 	}
 	elapsedSec := elapsed.Seconds()
 	if critRange.AlertsScalarOrRange(elapsedSec, true) {

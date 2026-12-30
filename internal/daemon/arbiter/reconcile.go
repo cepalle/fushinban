@@ -379,15 +379,17 @@ func (d *Daemon) pingPeers(ctx context.Context) []pingOutcome {
 	targets := make([]pingTarget, 0, len(d.satellites)+len(d.arbiters))
 	for _, s := range d.satellites {
 		targets = append(targets, pingTarget{
-			name: s.cfg.Name,
-			url:  d.peerBaseURL(s.cfg.Name, s.cfg.Address, s.cfg.Port),
+			name:        s.cfg.Name,
+			url:         d.peerBaseURL(s.cfg.Name, s.cfg.Address, s.cfg.Port),
+			dataTimeout: s.cfg.DataTimeout,
 		})
 	}
 	for _, a := range d.arbiters {
 		targets = append(targets, pingTarget{
-			name:      a.cfg.Name,
-			url:       d.peerBaseURL(a.cfg.Name, a.cfg.Address, a.cfg.Port),
-			isArbiter: true,
+			name:        a.cfg.Name,
+			url:         d.peerBaseURL(a.cfg.Name, a.cfg.Address, a.cfg.Port),
+			isArbiter:   true,
+			dataTimeout: a.cfg.DataTimeout,
 		})
 	}
 	d.mu.RUnlock()
@@ -400,7 +402,7 @@ func (d *Daemon) pingPeers(ctx context.Context) []pingOutcome {
 	for i, tgt := range targets {
 		idx, t := i, tgt
 		g.Go(func() error {
-			pCtx, pCancel := context.WithTimeout(gCtx, pingTO)
+			pCtx, pCancel := context.WithTimeout(gCtx, effectiveSatelliteTimeout(pingTO, t.dataTimeout))
 			defer pCancel()
 			var (
 				resp rpc.PingResponse
@@ -899,7 +901,7 @@ func (d *Daemon) executePushJobs(ctx context.Context, jobs []pushJob) ([]bool, [
 	for i, p := range jobs {
 		idx, job := i, p
 		pg.Go(func() error {
-			pCtx, pCancel := context.WithTimeout(ctx, pushTO)
+			pCtx, pCancel := context.WithTimeout(ctx, effectiveSatelliteTimeout(pushTO, job.dataTimeout))
 			defer pCancel()
 			if err := d.client.PushConfig(pCtx, job.url, job.req); err != nil {
 				d.logger.Warn("push config failed", "satellite", job.name, "url", job.url, "err", err)

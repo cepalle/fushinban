@@ -552,7 +552,7 @@ func (d *Daemon) buildInitialSyncBatchWithAppendOnly(after uint64, limit int) rp
 				break
 			}
 			switch b.Type {
-			case domain.BrokNotification, domain.BrokStateHistory, domain.BrokPerfdata:
+			case domain.BrokNotification, domain.BrokStateHistory, domain.BrokPerfdata, domain.BrokExternalCommand:
 				early = append(early, b)
 			default:
 			}

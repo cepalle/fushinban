@@ -44,6 +44,9 @@ type TCPServerOptions struct {
 	MaxConnLifetime   time.Duration
 	MaxQueriesPerConn int
 	Role              string
+	AuthUser          string
+	MaxLogRows        int
+	CommandExecutor   CommandExecutor
 	TLSConfig         *tls.Config
 	AllowedCIDRs      []netip.Prefix
 }
@@ -61,6 +64,9 @@ type TCPServer struct {
 	MaxConnLifetime   time.Duration
 	MaxQueriesPerConn int
 	Role              string
+	AuthUser          string
+	MaxLogRows        int
+	CommandExecutor   CommandExecutor
 	TLSConfig         *tls.Config
 	AllowedCIDRs      []netip.Prefix
 }
@@ -79,6 +85,9 @@ func NewTCPServer(opts TCPServerOptions) *TCPServer {
 		MaxConnLifetime:   opts.MaxConnLifetime,
 		MaxQueriesPerConn: opts.MaxQueriesPerConn,
 		Role:              opts.Role,
+		AuthUser:          opts.AuthUser,
+		MaxLogRows:        opts.MaxLogRows,
+		CommandExecutor:   opts.CommandExecutor,
 		TLSConfig:         opts.TLSConfig,
 		AllowedCIDRs:      append([]netip.Prefix(nil), opts.AllowedCIDRs...),
 	}
@@ -390,7 +399,12 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.
 		queryCount++
 
 		reqCtx, cancel := context.WithTimeout(ctx, readTimeout)
-		res, execErr := ExecuteWithOptions(reqCtx, s.Store, rawQuery, ExecuteOptions{Role: role})
+		res, execErr := ExecuteWithOptions(reqCtx, s.Store, rawQuery, ExecuteOptions{
+			Role:            role,
+			AuthUser:        s.AuthUser,
+			MaxLogRows:      s.MaxLogRows,
+			CommandExecutor: s.CommandExecutor,
+		})
 		cancel()
 
 		var (

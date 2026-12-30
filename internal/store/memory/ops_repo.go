@@ -4,8 +4,10 @@ package memory
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -17,16 +19,60 @@ func (s *Store) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
-	if !d.EndTime.After(d.StartTime) {
-		return fmt.Errorf("%w: downtime end_time must be after start_time", store.ErrValidation)
+	d, err := store.PrepareDowntime(d, time.Now().UTC())
+	if err != nil {
+		return err
 	}
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()
-	if d.CreatedAt.IsZero() {
-		d.CreatedAt = time.Now().UTC()
-	}
 	s.downtimes[d.ID] = d
 	return nil
+}
+
+func (s *Store) UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	o, err := store.PrepareOverride(o, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	s.upsertOverrideLocked(o)
+	return nil
+}
+
+func (s *Store) upsertOverrideLocked(o domain.RuntimeOverride) {
+	if held, ok := s.overrides[o.Key()]; !ok || o.Supersedes(&held) {
+		s.overrides[o.Key()] = o
+	}
+}
+
+func (s *Store) ListProgramOverrides(ctx context.Context) ([]domain.RuntimeOverride, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
+	return s.overridesLocked(func(o *domain.RuntimeOverride) bool { return o.Scope == domain.ScopeProgram }), nil
+}
+
+// overridesLocked returns the overrides in force that keep selects.
+func (s *Store) overridesLocked(keep func(*domain.RuntimeOverride) bool) []domain.RuntimeOverride {
+	var out []domain.RuntimeOverride
+	for _, o := range s.overrides {
+		if !o.Removed && keep(&o) {
+			out = append(out, o)
+		}
+	}
+	slices.SortFunc(out, func(a, b domain.RuntimeOverride) int {
+		return cmp.Or(
+			cmp.Compare(a.Scope, b.Scope), cmp.Compare(a.HostName, b.HostName), cmp.Compare(a.ServiceDesc, b.ServiceDesc),
+			cmp.Compare(a.ContactName, b.ContactName), cmp.Compare(a.Attribute, b.Attribute),
+		)
+	})
+	return out
 }
 
 func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error) {
@@ -44,7 +90,7 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 		if serviceDesc != "" && d.ServiceDesc != serviceDesc {
 			continue
 		}
-		if activeOnly && (d.Cancelled || !d.EndTime.After(now)) {
+		if activeOnly && (d.Cancelled || !d.ExpiresAt().After(now)) {
 			continue
 		}
 		out = append(out, d)
@@ -464,7 +510,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 	}
 
 	for _, d := range s.downtimes {
-		if matchHost(d.HostName) && !d.Cancelled && d.EndTime.After(now) {
+		if matchHost(d.HostName) && !d.Cancelled && d.ExpiresAt().After(now) {
 			snap.Downtimes = append(snap.Downtimes, d)
 		}
 	}
@@ -514,6 +560,10 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 			return snap.ContactDowntimes[i].StartTime.After(snap.ContactDowntimes[j].StartTime)
 		}
 		return snap.ContactDowntimes[i].ID < snap.ContactDowntimes[j].ID
+	})
+	// The overrides of contacts and of the whole installation belong to every Scheduler.
+	snap.Overrides = s.overridesLocked(func(o *domain.RuntimeOverride) bool {
+		return o.HostName == "" || matchHost(o.HostName)
 	})
 
 	s.opsMu.RUnlock()

@@ -438,6 +438,19 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 
 	var mainBuf strings.Builder
 	fmt.Fprintf(&mainBuf, "# Shinken-Go configuration (auto-migrated from %s)\n", report.SourceFormat)
+	var globalKeys []string
+	for k, v := range raw.GlobalSettings {
+		if supportedRuntimeGlobalDirectives[k] && strings.TrimSpace(v) != "" {
+			globalKeys = append(globalKeys, k)
+		}
+	}
+	sort.Strings(globalKeys)
+	for _, k := range globalKeys {
+		fmt.Fprintf(&mainBuf, "%s=%s\n", k, raw.GlobalSettings[k])
+	}
+	if len(globalKeys) > 0 {
+		mainBuf.WriteString("\n")
+	}
 	macroKeys := make([]string, 0, len(userMacros))
 	for k := range userMacros {
 		macroKeys = append(macroKeys, k)
@@ -452,6 +465,12 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 
 	var combinedBuf strings.Builder
 	fmt.Fprintf(&combinedBuf, "# Shinken-Go converted configuration (source format: %s)\n", report.SourceFormat)
+	for _, k := range globalKeys {
+		fmt.Fprintf(&combinedBuf, "%s=%s\n", k, raw.GlobalSettings[k])
+	}
+	if len(globalKeys) > 0 {
+		combinedBuf.WriteString("\n")
+	}
 	for _, k := range macroKeys {
 		fmt.Fprintf(&combinedBuf, "%s=%s\n", k, userMacros[k])
 	}
@@ -477,8 +496,11 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 
 	// Validate the converted configuration immediately using the real Shinken-Go compiler.
 	valMap := make(map[string]string, len(outFiles)+2)
-	if len(macroKeys) > 0 {
+	if len(globalKeys) > 0 || len(macroKeys) > 0 {
 		var mBuf strings.Builder
+		for _, k := range globalKeys {
+			fmt.Fprintf(&mBuf, "%s=%s\n", k, raw.GlobalSettings[k])
+		}
 		for _, k := range macroKeys {
 			fmt.Fprintf(&mBuf, "%s=%s\n", k, userMacros[k])
 		}
@@ -512,6 +534,74 @@ func migrateRaw(raw *config.RawConfig, opts MigrateOptions) *MigrationReport {
 		report.ObjectCounts = valRes.Counts
 	}
 	return report
+}
+
+var supportedRuntimeGlobalDirectives = map[string]bool{
+	"enable_notifications":                        true,
+	"enable_event_handlers":                       true,
+	"enable_flap_detection":                       true,
+	"execute_host_checks":                         true,
+	"execute_service_checks":                      true,
+	"accept_passive_host_checks":                  true,
+	"accept_passive_service_checks":               true,
+	"check_host_freshness":                        true,
+	"check_service_freshness":                     true,
+	"host_freshness_check_interval":               true,
+	"service_freshness_check_interval":            true,
+	"additional_freshness_latency":                true,
+	"process_performance_data":                    true,
+	"obsess_over_hosts":                           true,
+	"obsess_over_services":                        true,
+	"host_check_timeout":                          true,
+	"service_check_timeout":                       true,
+	"service_check_timeout_state":                 true,
+	"notification_timeout":                        true,
+	"event_handler_timeout":                       true,
+	"cached_host_check_horizon":                   true,
+	"host_down_disable_service_checks":            true,
+	"service_skip_check_dependency_status":        true,
+	"service_skip_check_parent_status":            true,
+	"service_skip_check_host_down_status":         true,
+	"host_skip_check_dependency_status":           true,
+	"allow_empty_hostgroup_assignment":            true,
+	"soft_state_dependencies":                     true,
+	"auto_reschedule_checks":                      true,
+	"auto_rescheduling_interval":                  true,
+	"auto_rescheduling_window":                    true,
+	"enable_predictive_host_dependency_checks":    true,
+	"enable_predictive_service_dependency_checks": true,
+	"max_concurrent_checks":                       true,
+	"max_check_result_file_age":                   true,
+	"use_retained_program_state":                  true,
+	"use_retained_scheduling_info":                true,
+	"retained_host_attribute_mask":                true,
+	"retained_service_attribute_mask":             true,
+	"illegal_object_name_chars":                   true,
+	"illegal_macro_output_chars":                  true,
+	"use_regexp_matching":                         true,
+	"use_true_regexp_matching":                    true,
+	"enable_environment_macros":                   true,
+	"keep_unknown_macros":                         true,
+	"use_timezone":                                true,
+	"date_format":                                 true,
+	"admin_email":                                 true,
+	"admin_pager":                                 true,
+	"passive_host_checks_are_soft":                true,
+	"translate_passive_host_checks":               true,
+	"global_host_event_handler":                   true,
+	"global_service_event_handler":                true,
+	"ocsp_command":                                true,
+	"ochp_command":                                true,
+	"log_rotation_method":                         true,
+	"log_notifications":                           true,
+	"log_service_retries":                         true,
+	"log_host_retries":                            true,
+	"log_event_handlers":                          true,
+	"log_initial_states":                          true,
+	"log_external_commands":                       true,
+	"log_passive_checks":                          true,
+	"log_long_plugin_output":                      true,
+	"escape_html_tags":                            true,
 }
 
 func canonicalOutputOrder(buckets map[string][]string) []string {
@@ -617,9 +707,21 @@ func handleLegacyModule(b *config.RawBlock, report *MigrationReport) {
 		mapped = "Built-in Receiver binary NSCA v3 server (--nsca-addr :5667)"
 	case strings.Contains(modType, "named_pipe") || strings.Contains(modType, "named-pipe") || strings.Contains(lowerName, "commandfile"):
 		mapped = "Built-in Receiver --command-file watcher & POST /api/v1/commands/raw"
+	case strings.Contains(modType, "status_dat") || strings.Contains(modType, "status-dat") || strings.Contains(lowerName, "status-dat") || strings.Contains(lowerName, "status_dat"):
+		mapped = "Built-in Broker module `status-dat` (enable via SHINKEN_BROKER_MODULES=status-dat)"
+	case strings.Contains(modType, "nagios_log") || strings.Contains(modType, "nagios-log") || strings.Contains(lowerName, "nagios-log") || strings.Contains(lowerName, "nagios_log") || strings.Contains(modType, "simple_log") || strings.Contains(modType, "simple-log") || strings.Contains(lowerName, "simple-log"):
+		mapped = "Built-in Broker module `nagios-log` / `simple-log` (enable via SHINKEN_BROKER_MODULES=nagios-log)"
+	case strings.Contains(modType, "service_perfdata") || strings.Contains(modType, "service-perfdata") || strings.Contains(lowerName, "service-perfdata"):
+		mapped = "Built-in Broker module `service-perfdata` (enable via SHINKEN_BROKER_MODULES=service-perfdata)"
+	case strings.Contains(modType, "host_perfdata") || strings.Contains(modType, "host-perfdata") || strings.Contains(lowerName, "host-perfdata"):
+		mapped = "Built-in Broker module `host-perfdata` (enable via SHINKEN_BROKER_MODULES=host-perfdata)"
+	case strings.Contains(modType, "perfdata_file") || strings.Contains(modType, "perfdata-file") || strings.Contains(lowerName, "perfdata-file"):
+		mapped = "Built-in Broker module `perfdata-file` (enable via SHINKEN_BROKER_MODULES=perfdata-file)"
+	case strings.Contains(modType, "syslog") || strings.Contains(lowerName, "syslog"):
+		mapped = "Built-in Broker module `syslog` (enable via SHINKEN_BROKER_MODULES=syslog)"
 	case strings.Contains(modType, "graphite") || strings.Contains(modType, "influx") || strings.Contains(modType, "npcd") || strings.Contains(modType, "pnp"):
 		mapped = "Built-in PostgreSQL perfdata_points + hourly rollups (perfdata_hourly) + Prometheus /metrics"
-	case strings.Contains(modType, "log") || strings.Contains(modType, "syslog"):
+	case strings.Contains(modType, "log"):
 		mapped = "Built-in structured slog + PostgreSQL state_history & audit_log"
 	case strings.Contains(modType, "ldap") || strings.Contains(modType, "active_directory") || strings.Contains(modType, "auth"):
 		mapped = "Built-in JWT/RBAC Users CRUD + OIDC/OAuth2 SSO (SHINKEN_OIDC_*)"

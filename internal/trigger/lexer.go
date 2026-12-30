@@ -15,6 +15,7 @@ const (
 	tokEOF tokenKind = iota
 	tokLParen
 	tokRParen
+	tokComma
 	tokAnd
 	tokOr
 	tokNot
@@ -66,6 +67,9 @@ func tokenize(src string) ([]token, error) {
 			i++
 		case ')':
 			tokens = append(tokens, token{kind: tokRParen, text: ")", pos: start})
+			i++
+		case ',':
+			tokens = append(tokens, token{kind: tokComma, text: ",", pos: start})
 			i++
 		case '&':
 			if i+1 < n && src[i+1] == '&' {

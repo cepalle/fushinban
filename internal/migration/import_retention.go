@@ -304,7 +304,7 @@ func applyRetentionBlock(ctx context.Context, st store.Store, sourceFile string,
 			}
 			id = stableLegacyID("dt", hostName, svcDesc, author, startKey, endKey, comment, b.fields["entry_time"])
 		} else {
-			id = "legacy-dt-" + id
+			id = legacyDowntimeID(id)
 		}
 		dt := domain.Downtime{
 			ID:          id,
@@ -315,9 +315,21 @@ func applyRetentionBlock(ctx context.Context, st store.Store, sourceFile string,
 			Comment:     comment,
 			StartTime:   startT,
 			EndTime:     endT,
-			Active:      !now.Before(startT) && now.Before(endT),
-			Cancelled:   false,
-			CreatedAt:   parseUnixVal(b.fields["entry_time"], now),
+			Fixed:       parseDatBool(b.fields["fixed"], true),
+			Duration:    time.Duration(parseIntDef(b.fields["duration"], 0)) * time.Second,
+			// The number stays valid in the commands that cancel the downtime.
+			TriggerID: int64(parseIntDef(b.fields["downtime_id"], 0)),
+			CreatedAt: parseUnixVal(b.fields["entry_time"], now),
+		}
+		if by := parseIntDef(b.fields["triggered_by"], 0); by > 0 {
+			dt.TriggeredBy = legacyDowntimeID(strconv.Itoa(by))
+		}
+		if dt.Flexible() {
+			// It lasts from the problem that started it, or waits for one.
+			dt.StartedAt = parseUnixPtr(b.fields["flex_downtime_start"])
+			dt.Active = dt.StartedAt != nil && now.Before(dt.ExpiresAt())
+		} else if dt.Active = !now.Before(startT) && now.Before(endT); dt.Active {
+			dt.StartedAt = &startT
 		}
 		if !dryRun {
 			if err := st.UpsertDowntime(ctx, dt); err != nil {
@@ -416,3 +428,6 @@ func applyRetentionBlock(ctx context.Context, st store.Store, sourceFile string,
 	}
 	return nil
 }
+
+// legacyDowntimeID returns the ID given to the downtime number of a retention file.
+func legacyDowntimeID(number string) string { return "legacy-dt-" + number }

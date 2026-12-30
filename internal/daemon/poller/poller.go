@@ -34,6 +34,7 @@ type argsRunner interface {
 type Options struct {
 	Name         string
 	Realm        string
+	Tags         []string
 	Address      string
 	Port         int
 	Token        string
@@ -263,7 +264,7 @@ func (d *Daemon) executeJob(execCtx context.Context, j job, flusher *schedulerRe
 }
 
 func (d *Daemon) runCheck(execCtx context.Context, req domain.CheckRequest) domain.CheckResult {
-	if len(req.CommandArgs) > 0 {
+	if len(req.CommandArgs) > 0 && len(req.Env) == 0 {
 		if ar, ok := d.runner.(argsRunner); ok {
 			start := d.clk.Now()
 			res := ar.ExecuteArgs(execCtx, req.CommandArgs, req.Timeout)
@@ -312,6 +313,7 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan job, schedURL stri
 	resp, err := d.client.LeaseChecks(leaseCtx, schedURL, rpc.LeaseChecksRequest{
 		PollerName:     d.opts.Name,
 		Realm:          d.opts.Realm,
+		Tags:           d.opts.Tags,
 		Max:            maxLease,
 		WaitMs:         int(waitDur.Milliseconds()),
 		LeaderEpoch:    le,

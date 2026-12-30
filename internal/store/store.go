@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -45,6 +46,7 @@ type User struct {
 	PasswordHash string    `json:"-"`
 	Role         string    `json:"role"` // "admin" | "operator" | "viewer"
 	DisplayName  string    `json:"display_name"`
+	ContactName  string    `json:"contact_name,omitempty"`
 	AuthSource   string    `json:"auth_source,omitempty"` // "local" | "oidc"
 	OIDCIssuer   string    `json:"oidc_issuer,omitempty"`
 	OIDCSubject  string    `json:"oidc_subject,omitempty"`
@@ -58,6 +60,7 @@ type HostFilter struct {
 	State          string
 	Realm          string
 	HostGroup      string
+	AllowedHosts   []string // nil = no visibility restriction; non-nil = restrict to these hosts
 	Problem        bool
 	Unhandled      bool
 	OmitLongOutput bool
@@ -72,14 +75,16 @@ type HostFilter struct {
 
 // ServiceFilter filters service listings.
 type ServiceFilter struct {
-	State          string
-	HostName       string
-	Realm          string
-	ServiceGroup   string
-	BPOnly         bool
-	Problem        bool
-	Unhandled      bool
-	OmitLongOutput bool
+	State           string
+	HostName        string
+	Realm           string
+	ServiceGroup    string
+	AllowedHosts    []string            // nil = no restriction (unless AllowedServices non-nil)
+	AllowedServices []domain.ServiceKey // nil = no restriction (unless AllowedHosts non-nil)
+	BPOnly          bool
+	Problem         bool
+	Unhandled       bool
+	OmitLongOutput  bool
 	// SkipCount skips the exact total COUNT(*) query in keyset pagination, returning total = -1.
 	SkipCount bool
 	Query     string
@@ -93,10 +98,31 @@ type ServiceFilter struct {
 type HistoryFilter struct {
 	HostName    string
 	ServiceDesc string
-	Query       string
-	Cursor      string
-	Limit       int
-	Offset      int
+	// AllowedHosts and AllowedServices restrict state_history and notifications as they do in
+	// ServiceFilter: to what concerns those hosts, their services, and those services.
+	AllowedHosts    []string
+	AllowedServices []domain.ServiceKey
+	State           string     // optional case-insensitive state filter (state_history, notifications)
+	StateType       string     // optional case-insensitive "soft" | "hard" filter (state_history)
+	From            *time.Time // optional inclusive lower bound on occurred_at
+	To              *time.Time // optional inclusive upper bound on occurred_at
+	Query           string
+	Cursor          string
+	Limit           int
+	Offset          int
+}
+
+// ParseStateTypeFilter parses a HistoryFilter.StateType value ("soft" or "hard",
+// case-insensitive) into a domain.StateType.
+func ParseStateTypeFilter(raw string) (domain.StateType, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "soft":
+		return domain.StateSoft, true
+	case "hard":
+		return domain.StateHard, true
+	default:
+		return 0, false
+	}
 }
 
 // PerfdataQuery queries time-series samples for a host or service metric.
@@ -166,6 +192,13 @@ type StateStore interface {
 type HistoryStore interface {
 	AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error
 	ListStateHistory(ctx context.Context, f HistoryFilter) ([]domain.StateHistoryEntry, error)
+	// EachStateChange calls fn with every state change that matches f, oldest first. Unlike the
+	// lists it has no size limit, and ignores the pagination of f. It stops at the first error
+	// of fn, and returns it.
+	EachStateChange(ctx context.Context, f HistoryFilter, fn func(*domain.StateHistoryEntry) error) error
+	// LastStateChanges returns the last state change before a time of each host and service
+	// known at present, among those that match f.
+	LastStateChanges(ctx context.Context, f HistoryFilter, before time.Time) ([]domain.StateHistoryEntry, error)
 	AppendNotification(ctx context.Context, entry NotificationLogEntry) error
 	ListNotifications(ctx context.Context, f HistoryFilter) ([]NotificationLogEntry, error)
 	AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error
@@ -211,6 +244,8 @@ type AuthStore interface {
 	UpdateUser(ctx context.Context, id int64, role, displayName, passwordHash string) (*User, error)
 	DeleteUser(ctx context.Context, id int64) error
 	ListUsers(ctx context.Context) ([]User, error)
+	// SetUserContactName binds a user to the contact whose hosts and services they may see.
+	SetUserContactName(ctx context.Context, id int64, contactName string) (*User, error)
 }
 
 // DiscoveryStore persists network discovery scan runs.
@@ -261,6 +296,14 @@ func DefaultMemoryRetentionPolicy() RetentionPolicy {
 type ContactDowntimeStore interface {
 	UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error
 	ListContactDowntimes(ctx context.Context, contactName string, activeOnly bool) ([]domain.ContactDowntime, error)
+}
+
+// RuntimeOverrideStore persists the settings operators changed at runtime. An older copy of an
+// override never replaces a newer one.
+type RuntimeOverrideStore interface {
+	UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error
+	// ListProgramOverrides returns the overrides in force for the whole installation.
+	ListProgramOverrides(ctx context.Context) ([]domain.RuntimeOverride, error)
 }
 
 // ConfigRevisionStore tracks historical .cfg edits for diff and rollback.
@@ -518,6 +561,7 @@ type BrokerStore interface {
 	RetentionStore
 	CompactRetentionStore
 	ContactDowntimeStore
+	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore
 	EventBus
@@ -548,6 +592,7 @@ type APIStore interface {
 	AuthSecurityStore
 	DiscoveryStore
 	ContactDowntimeStore
+	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore
 	OutputDictionaryStore
@@ -569,6 +614,7 @@ type Store interface {
 	RetentionStore
 	CompactRetentionStore
 	ContactDowntimeStore
+	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore
 	EventBus

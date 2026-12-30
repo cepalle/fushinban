@@ -296,6 +296,9 @@ const (
 	DateExceptionDayOfMonth         DateExceptionKind = "day_of_month"
 	DateExceptionDayRange           DateExceptionKind = "day_range"
 	DateExceptionNthWeekdayAnyMonth DateExceptionKind = "nth_weekday_any_month"
+
+	DateExceptionNthWeekdayRange         DateExceptionKind = "nth_weekday_range"
+	DateExceptionNthWeekdayRangeAnyMonth DateExceptionKind = "nth_weekday_range_any_month"
 )
 
 // TriggerAction enumerates supported safe declarative trigger actions.
@@ -323,14 +326,16 @@ const (
 type NotificationType = string
 
 const (
-	NotificationProblem         NotificationType = "PROBLEM"
-	NotificationRecovery        NotificationType = "RECOVERY"
-	NotificationAcknowledgement NotificationType = "ACKNOWLEDGEMENT"
-	NotificationFlappingStart   NotificationType = "FLAPPING_START"
-	NotificationFlappingStop    NotificationType = "FLAPPING_STOP"
-	NotificationDowntimeStart   NotificationType = "DOWNTIME_START"
-	NotificationDowntimeEnd     NotificationType = "DOWNTIME_END"
-	NotificationEventHandler    NotificationType = "EVENT_HANDLER"
+	NotificationProblem           NotificationType = "PROBLEM"
+	NotificationRecovery          NotificationType = "RECOVERY"
+	NotificationAcknowledgement   NotificationType = "ACKNOWLEDGEMENT"
+	NotificationFlappingStart     NotificationType = "FLAPPING_START"
+	NotificationFlappingStop      NotificationType = "FLAPPING_STOP"
+	NotificationFlappingDisabled  NotificationType = "FLAPPING_DISABLED"
+	NotificationDowntimeStart     NotificationType = "DOWNTIME_START"
+	NotificationDowntimeEnd       NotificationType = "DOWNTIME_END"
+	NotificationDowntimeCancelled NotificationType = "DOWNTIME_CANCELLED"
+	NotificationEventHandler      NotificationType = "EVENT_HANDLER"
 )
 
 // EdgeKind classifies directed causal edges in the dependency/impact graph.
@@ -396,4 +401,58 @@ func OptionAllowed(opts []string, code string) bool {
 		}
 	}
 	return allowed
+}
+
+// StalkingOptionAllowed evaluates Nagios 4.4+ stalking_options / stalk_on tokens
+// while preserving the case distinction between uppercase "N" (stalk on
+// notifications) and lowercase "n"/"none" (disable stalking).
+func StalkingOptionAllowed(opts []string, opt string) bool {
+	if len(opts) == 0 {
+		return false
+	}
+	wantUpperN := opt == "N"
+	allowed := false
+	for _, raw := range opts {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if s == "n" || strings.EqualFold(s, "none") {
+			return false
+		}
+		if s == "a" || strings.EqualFold(s, "all") {
+			allowed = true
+			continue
+		}
+		if wantUpperN {
+			if s == "N" {
+				allowed = true
+			}
+			continue
+		}
+		if s == "N" {
+			continue
+		}
+		if strings.EqualFold(s, opt) {
+			allowed = true
+		}
+	}
+	return allowed
+}
+
+// ServiceStateFromOption reads a state written the way configuration options do: o, w, c, u or
+// the full name.
+func ServiceStateFromOption(raw string) (ServiceState, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "o", "ok":
+		return ServiceOK, true
+	case "w", "warning", "warn":
+		return ServiceWarning, true
+	case "c", "critical", "crit":
+		return ServiceCritical, true
+	case "u", "unknown":
+		return ServiceUnknown, true
+	default:
+		return ServicePending, false
+	}
 }

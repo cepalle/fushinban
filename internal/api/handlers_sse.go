@@ -347,6 +347,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	isAdmin := isAdminRole(role)
 	isOperator := isOperatorRole(role)
 
+	scope, sErr := s.resolveScope(r.Context(), claims)
+	if sErr != nil {
+		s.writeBadGatewayError(w, r, "failed to resolve contact visibility scope", sErr)
+		return
+	}
+
 	q := r.URL.Query()
 	incPerf := strings.ToLower(strings.TrimSpace(q.Get("include_perfdata")))
 	includePerfdata := incPerf == "true" || incPerf == "1"
@@ -419,6 +425,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			for _, rec := range replayed {
+				if !eventInScope(scope, rec.Type, rec.Raw) {
+					lastEmitted = rec.ID
+					continue
+				}
 				if !emitRecord(rec) {
 					return
 				}
@@ -484,7 +494,12 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			}
 		case <-heartbeat.C:
 			if claims != nil {
-				if err := s.verifyTokenVersion(r.Context(), claims); err != nil {
+				err := s.verifyTokenVersion(r.Context(), claims)
+				if err == nil {
+					// The contact of the user or the configuration may have changed.
+					scope, err = s.refreshScope(r.Context(), claims, scope)
+				}
+				if err != nil {
 					if errors.Is(err, errTokenRevoked) {
 						_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_revoked\"}\n\n")
 						return
@@ -510,13 +525,15 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			wrote := false
 			if rec.Perfdata || rec.ID > lastEmitted {
-				if !writeRecordNoFlush(rec) {
-					return
+				if eventInScope(scope, rec.Type, rec.Raw) {
+					if !writeRecordNoFlush(rec) {
+						return
+					}
+					wrote = true
 				}
 				if !rec.Perfdata {
 					lastEmitted = rec.ID
 				}
-				wrote = true
 			}
 			for range 31 {
 				select {
@@ -524,13 +541,15 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 					if !next.Perfdata && next.ID <= lastEmitted {
 						continue
 					}
-					if !writeRecordNoFlush(next) {
-						return
+					if eventInScope(scope, next.Type, next.Raw) {
+						if !writeRecordNoFlush(next) {
+							return
+						}
+						wrote = true
 					}
 					if !next.Perfdata {
 						lastEmitted = next.ID
 					}
-					wrote = true
 				default:
 					goto flushBatch
 				}

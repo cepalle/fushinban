@@ -112,45 +112,80 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 		}
 		httpSpecs := map[string]flagSpec{
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
-			"-I": {rename: "-H", takeArg: true}, "--IP-address": {rename: "-H", takeArg: true},
-			"-u": {takeArg: true}, "--url": {rename: "-u", takeArg: true},
+			"-I": {takeArg: true}, "--IP-address": {rename: "-I", takeArg: true},
+			"--sni": {takeArg: false},
+			"-u":    {takeArg: true}, "--url": {rename: "-u", takeArg: true},
 			"-p": {takeArg: true}, "--port": {rename: "-p", takeArg: true},
+			"-j": {takeArg: true}, "--method": {rename: "-j", takeArg: true},
+			"-P": {takeArg: true}, "--post": {rename: "-P", takeArg: true},
+			"-T": {takeArg: true}, "--content-type": {rename: "-T", takeArg: true},
+			"-a": {takeArg: true}, "--authorization": {rename: "-a", takeArg: true},
 			"-e": {takeArg: true}, "--expect": {rename: "-e", takeArg: true},
 			"-s": {takeArg: true}, "--string": {rename: "-s", takeArg: true},
+			"-r": {takeArg: true}, "--regex": {rename: "-r", takeArg: true},
+			"-R": {takeArg: true}, "--eregi": {rename: "-R", takeArg: true},
 			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
 			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
 			"-S": {takeArg: false}, "--ssl": {rename: "-S", takeArg: false},
+			// Nagios legacy `-k` sends a custom HTTP header, whereas builtin://check_http
+			// uses `-k` for skip-TLS-verify and `--header` for custom HTTP headers.
+			"-k": {rename: "--header", takeArg: true}, "--header": {takeArg: true},
 		}
 		httpDrops := map[string]bool{"-t": true, "--timeout": true, "-f": true, "--onredirect": true}
 		after, conv, warn := rewrite("builtin://check_http", httpSpecs, httpDrops,
-			"Converted legacy `check_http` plugin to pure-Go `builtin://check_http`.")
-		if conv == nil && warn != nil {
-			if _, _, unknownFlag := filterPluginFlags(args, httpSpecs, httpDrops); strings.HasPrefix(unknownFlag, "-k") || unknownFlag == "--header" || strings.HasPrefix(unknownFlag, "--header=") {
-				warn.Message = "Nagios `check_http -k/--header` sends a custom HTTP header and takes an argument (unlike `builtin://check_http -k`, which skips TLS verification); preserved original command unchanged. Rewrite manually or enable --allow-external-plugins --plugin-dir."
-			}
-		}
+			"Converted legacy `check_http` plugin to pure-Go `builtin://check_http` (legacy `-k` headers mapped to `--header`).")
 		return after, conv, warn
 
 	case "check_tcp":
 		return rewrite("builtin://check_tcp", map[string]flagSpec{
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
 			"-p": {takeArg: true}, "--port": {rename: "-p", takeArg: true},
+			"-s": {takeArg: true}, "--send": {rename: "-s", takeArg: true},
+			"-e": {takeArg: true}, "--expect": {rename: "-e", takeArg: true},
+			"-q": {takeArg: true}, "--quit": {rename: "-q", takeArg: true},
+			"-S": {takeArg: false}, "--ssl": {rename: "-S", takeArg: false},
 			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
 			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
 		}, map[string]bool{"-t": true, "--timeout": true},
 			"Converted legacy `check_tcp` plugin to pure-Go `builtin://check_tcp`.")
 
 	case "check_dns":
-		after, conv, warn := rewrite("builtin://check_dns", map[string]flagSpec{
+		return rewrite("builtin://check_dns", map[string]flagSpec{
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
+			"-s": {takeArg: true}, "--server": {rename: "-s", takeArg: true},
+			"-q": {takeArg: true}, "--querytype": {rename: "-q", takeArg: true},
+			"-A": {takeArg: false}, "--expect-authority": {rename: "-A", takeArg: false},
 			"-a": {takeArg: true}, "--expected-address": {rename: "-a", takeArg: true},
-		}, map[string]bool{"-t": true, "--timeout": true, "-s": true, "--server": true},
+			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
+			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
+		}, map[string]bool{"-t": true, "--timeout": true},
 			"Converted legacy `check_dns` plugin to pure-Go `builtin://check_dns`.")
-		if conv != nil && hasPluginFlag(args, "-s", "--server", true) {
-			warn = mergeMigrationWarning(warn, objLabel, trimmed, after,
-				"Dropped `-s/--server` on legacy `check_dns`: pure-Go `builtin://check_dns` uses the system DNS resolver; verify resolver behavior or keep external `check_dns`.")
-		}
-		return after, conv, warn
+
+	case "check_smtp":
+		return rewrite("builtin://check_smtp", map[string]flagSpec{
+			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
+			"-p": {takeArg: true}, "--port": {rename: "-p", takeArg: true},
+			"-S": {rename: "--starttls", takeArg: false}, "--starttls": {takeArg: false},
+			"-A": {takeArg: true}, "--authtype": {rename: "-A", takeArg: true},
+			"-U": {takeArg: true}, "--authuser": {rename: "-U", takeArg: true},
+			"-P": {takeArg: true}, "--authpass": {rename: "-P", takeArg: true},
+			"-C": {takeArg: true}, "--command": {rename: "-C", takeArg: true},
+			"-e": {takeArg: true}, "--expect": {rename: "-e", takeArg: true},
+			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
+			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
+		}, map[string]bool{"-t": true, "--timeout": true},
+			"Converted legacy `check_smtp` plugin to pure-Go `builtin://check_smtp`.")
+
+	case "check_ssh":
+		return rewrite("builtin://check_ssh", map[string]flagSpec{
+			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
+			"-p": {takeArg: true}, "--port": {rename: "-p", takeArg: true},
+			"-e": {takeArg: true}, "--expect": {rename: "-e", takeArg: true},
+			"-r": {takeArg: true}, "--remote-version": {rename: "-r", takeArg: true},
+			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
+			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
+		}, map[string]bool{"-t": true, "--timeout": true},
+			"Converted legacy `check_ssh` plugin to pure-Go `builtin://check_ssh`.")
 
 	case "check_ping", "check_icmp":
 		specs := map[string]flagSpec{
@@ -170,31 +205,27 @@ func convertLegacyCommandLine(objLabel, cmdLine string) (string, *MigrationItem,
 			fmt.Sprintf("Converted legacy `%s` plugin to pure-Go `builtin://check_icmp`.", base))
 
 	case "check_snmp":
-		if hasSNMPv3ProtocolFlag(args) {
-			warn := &MigrationItem{
-				Severity: "warning",
-				Category: "plugin",
-				Object:   objLabel,
-				Before:   trimmed,
-				Message:  "SNMPv3 (`-P 3` / `--protocol 3`) is not supported by pure-Go SNMPv2c `builtin://check_snmp`; preserved original command unchanged. Enable --allow-external-plugins --plugin-dir or switch to SNMPv2c.",
-			}
-			if bundle := findStandaloneArgBundle(args); bundle != "" {
-				warn = mergeMigrationWarning(warn, objLabel, trimmed, "",
-					standaloneArgBundleWarningMessage(bundle, base))
-			}
-			return trimmed, nil, warn
-		}
 		return rewrite("builtin://check_snmp", map[string]flagSpec{
 			"-H": {takeArg: true}, "--hostname": {rename: "-H", takeArg: true},
 			"-p": {takeArg: true}, "--port": {rename: "-p", takeArg: true},
+			"-P": {takeArg: true}, "--protocol": {rename: "-P", takeArg: true},
 			"-C": {takeArg: true}, "--community": {rename: "-C", takeArg: true},
+			"-U": {takeArg: true}, "--username": {rename: "-U", takeArg: true},
+			"-L": {takeArg: true}, "--seclevel": {rename: "-L", takeArg: true},
+			"-a": {takeArg: true}, "--authprotocol": {rename: "-a", takeArg: true},
+			"-A": {takeArg: true}, "--authpasswd": {rename: "-A", takeArg: true},
+			"-x": {takeArg: true}, "--privprotocol": {rename: "-x", takeArg: true},
+			"-X": {takeArg: true}, "--privpasswd": {rename: "-X", takeArg: true},
+			"-E": {takeArg: true}, "--contextengineid": {rename: "-E", takeArg: true},
+			"-n": {takeArg: true}, "--context": {rename: "-n", takeArg: true},
 			"-o": {takeArg: true}, "--oid": {rename: "-o", takeArg: true},
 			"-w": {takeArg: true}, "--warning": {rename: "-w", takeArg: true},
 			"-c": {takeArg: true}, "--critical": {rename: "-c", takeArg: true},
 			"-s": {takeArg: true}, "--string": {rename: "-s", takeArg: true},
 			"-l": {takeArg: true}, "--label": {rename: "-l", takeArg: true},
-		}, map[string]bool{"-P": true, "--protocol": true, "-v": false, "--verbose": false, "-t": true, "--timeout": true},
-			"Converted legacy `check_snmp` plugin to pure-Go SNMPv2c `builtin://check_snmp`.")
+			"-r": {takeArg: true}, "--retries": {rename: "-r", takeArg: true},
+		}, map[string]bool{"-v": false, "--verbose": false, "-t": true, "--timeout": true},
+			"Converted legacy `check_snmp` plugin to pure-Go SNMPv1/v2c/v3 `builtin://check_snmp`.")
 
 	case "check_nrpe":
 		after, conv, warn := rewrite("builtin://check_nrpe", map[string]flagSpec{
@@ -425,25 +456,6 @@ func formatCommandArgs(args []string) string {
 		}
 	}
 	return strings.Join(parts, " ")
-}
-
-func hasSNMPv3ProtocolFlag(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		tok := args[i]
-		if tok == "-P" || tok == "--protocol" {
-			if i+1 < len(args) && strings.TrimSpace(args[i+1]) == "3" {
-				return true
-			}
-			continue
-		}
-		if strings.HasPrefix(tok, "-P") && strings.TrimSpace(tok[2:]) == "3" {
-			return true
-		}
-		if strings.HasPrefix(tok, "--protocol=") && strings.TrimSpace(strings.TrimPrefix(tok, "--protocol=")) == "3" {
-			return true
-		}
-	}
-	return false
 }
 
 func hasPluginFlag(args []string, shortFlag, longFlag string, takesArg bool) bool {

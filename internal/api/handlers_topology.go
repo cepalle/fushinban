@@ -5,15 +5,18 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
+	"github.com/cepalle/shinken-go/internal/store"
 )
 
 const (
@@ -280,7 +283,7 @@ func impactGraphRoleBucket(role string) string {
 	}
 }
 
-func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string, radius, maxNodes int) (impactGraphPayload, error) {
+func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string, radius, maxNodes int, scope *catalog.Scope) (impactGraphPayload, error) {
 	var edges []graph.Edge
 	if s.topology != nil {
 		if fetched, edgeErr := s.topology.GetEdges(ctx); edgeErr != nil {
@@ -291,7 +294,17 @@ func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string
 	}
 
 	fetchLimit := maxNodes + 1
-	hosts, services, err := s.store.ListImpactSubgraph(ctx, rootParam, fetchLimit)
+	var (
+		hosts    []domain.HostStatus
+		services []domain.ServiceStatus
+		err      error
+	)
+	if rootParam == "" && !scope.Unrestricted() {
+		// The most impacted objects of the installation may all be out of reach.
+		hosts, services, err = s.listObjectsInScope(ctx, scope)
+	} else {
+		hosts, services, err = s.store.ListImpactSubgraph(ctx, rootParam, fetchLimit)
+	}
 	if err != nil {
 		return impactGraphPayload{}, err
 	}
@@ -305,6 +318,7 @@ func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string
 			}
 		}
 	}
+	hosts, services = hostsInScope(scope, hosts), servicesInScope(scope, services)
 
 	nodes, nodeIndex := buildImpactNodeDTOs(hosts, services)
 	totalNodes := len(nodes)
@@ -333,6 +347,17 @@ func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string
 	return impactGraphPayload{body: body, totalNodes: totalNodes}, nil
 }
 
+func (s *Server) listObjectsInScope(ctx context.Context, scope *catalog.Scope) ([]domain.HostStatus, []domain.ServiceStatus, error) {
+	hosts, err := s.stateStore.ListHosts(ctx, store.HostFilter{AllowedHosts: scope.Hosts(), OmitLongOutput: true})
+	if err != nil {
+		return nil, nil, err
+	}
+	services, err := s.stateStore.ListServices(ctx, store.ServiceFilter{
+		AllowedHosts: scope.Hosts(), AllowedServices: scope.Services(), OmitLongOutput: true,
+	})
+	return hosts, services, err
+}
+
 func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
@@ -344,13 +369,17 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sfKey := impactGraphRoleBucket(currentRole(r)) + "\x00" + rootParam + "\x00" + strconv.Itoa(radius) + "\x00" + strconv.Itoa(maxNodes)
+	scope := scopeOf(r)
+	sfKey := strings.Join([]string{
+		impactGraphRoleBucket(currentRole(r)), strconv.FormatBool(scope.Unrestricted()), scope.Contact(),
+		rootParam, strconv.Itoa(radius), strconv.Itoa(maxNodes),
+	}, "\x00")
 	reqID := RequestIDFromContext(r.Context())
 	sfBaseCtx := context.WithoutCancel(r.Context())
 	ch := s.impactGraphSF.DoChan(sfKey, func() (any, error) {
 		sfCtx, cancel := context.WithTimeout(sfBaseCtx, singleflightQueryTimeout)
 		defer cancel()
-		return s.computeImpactGraph(sfCtx, reqID, rootParam, radius, maxNodes)
+		return s.computeImpactGraph(sfCtx, reqID, rootParam, radius, maxNodes, scope)
 	})
 
 	var payload impactGraphPayload
@@ -520,43 +549,52 @@ func extractContactNames(raw any) []string {
 	return names
 }
 
-// configSnapshot caches a compiled Arbiter config snapshot keyed by config hash.
-// Admin and contacts JSON bodies are serialized eagerly on creation so the large raw
-// objs map graph can be released immediately; redacted JSON is computed lazily from
-// adminBody by unmarshaling and redacting in place.
+// configSnapshot caches a compiled Arbiter config snapshot keyed by config hash. The JSON bodies
+// are serialized on creation, so that the large raw object graph can be released immediately;
+// the redacted one is computed lazily.
 type configSnapshot struct {
-	hash string
-	objs map[string]any // cleared to nil immediately after eager serialization in newConfigSnapshot
+	hash    string
+	catalog *catalog.Catalog
 
 	adminBody []byte
-	adminErr  error
 
 	redactedOnce sync.Once
 	redactedBody []byte
 	redactedErr  error
 
 	contactsBody []byte
-	contactsErr  error
 }
 
-func newConfigSnapshot(hash string, objs map[string]any) *configSnapshot {
+func newConfigSnapshot(hash string, objs map[string]any) (*configSnapshot, error) {
 	snap := &configSnapshot{hash: hash}
-	snap.adminBody, snap.adminErr = json.Marshal(objs)
-	snap.contactsBody, snap.contactsErr = json.Marshal(extractContactNames(objs["contacts"]))
-	snap.objs = nil
-	return snap
+	var err error
+	if snap.adminBody, err = json.Marshal(objs); err != nil {
+		return nil, fmt.Errorf("encode configuration objects: %w", err)
+	}
+	if snap.catalog, err = catalog.Parse(snap.adminBody); err != nil {
+		return nil, err
+	}
+	if snap.contactsBody, err = json.Marshal(extractContactNames(objs["contacts"])); err != nil {
+		return nil, fmt.Errorf("encode contact names: %w", err)
+	}
+	return snap, nil
 }
 
-func (c *configSnapshot) marshalAdmin() ([]byte, error) {
-	return c.adminBody, c.adminErr
+// visibleTo returns the configuration as a caller may read it: only administrators see secrets,
+// and contacts only see what concerns them.
+func (c *configSnapshot) visibleTo(role string, scope *catalog.Scope) ([]byte, error) {
+	switch {
+	case isAdminRole(role):
+		return c.adminBody, nil
+	case scope.Unrestricted():
+		return c.marshalRedacted()
+	default:
+		return scopedConfig(c, scope)
+	}
 }
 
 func (c *configSnapshot) marshalRedacted() ([]byte, error) {
 	c.redactedOnce.Do(func() {
-		if c.adminErr != nil {
-			c.redactedErr = c.adminErr
-			return
-		}
 		var parsed any
 		if err := json.Unmarshal(c.adminBody, &parsed); err != nil {
 			c.redactedErr = err
@@ -565,10 +603,6 @@ func (c *configSnapshot) marshalRedacted() ([]byte, error) {
 		c.redactedBody, c.redactedErr = json.Marshal(redactConfigValueInPlace("", parsed))
 	})
 	return c.redactedBody, c.redactedErr
-}
-
-func (c *configSnapshot) marshalContacts() ([]byte, error) {
-	return c.contactsBody, c.contactsErr
 }
 
 func (s *Server) getConfigSnapshot(ctx context.Context) (*configSnapshot, error) {
@@ -600,13 +634,13 @@ func (s *Server) getConfigSnapshot(ctx context.Context) (*configSnapshot, error)
 			}
 		}
 
-		var snap *configSnapshot
-		{
-			objs, err := s.config.GetConfigObjects(sfCtx)
-			if err != nil {
-				return nil, err
-			}
-			snap = newConfigSnapshot(configHash, objs)
+		objs, err := s.config.GetConfigObjects(sfCtx)
+		if err != nil {
+			return nil, err
+		}
+		snap, err := newConfigSnapshot(configHash, objs)
+		if err != nil {
+			return nil, err
 		}
 		if configHash != "" {
 			s.configSnapMu.Lock()
@@ -632,19 +666,18 @@ func (s *Server) handleListConfigContacts(w http.ResponseWriter, r *http.Request
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
 		return
 	}
+	if scope := scopeOf(r); !scope.Unrestricted() {
+		writeJSON(w, http.StatusOK, []string{scope.Contact()})
+		return
+	}
 	snap, err := s.getConfigSnapshot(r.Context())
 	if err != nil {
 		s.writeBadGatewayError(w, r, "get config contacts failed", err)
 		return
 	}
-	body, err := snap.marshalContacts()
-	if err != nil {
-		s.writeInternalError(w, r, "marshal config contacts failed", err)
-		return
-	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+	_, _ = w.Write(snap.contactsBody) //nolint:errcheck // best-effort HTTP JSON response write after status sent
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
@@ -657,15 +690,7 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		s.writeBadGatewayError(w, r, "get config objects failed", err)
 		return
 	}
-	claims := currentClaims(r)
-	isAdmin := claims != nil && claims.Role == "admin"
-
-	var body []byte
-	if isAdmin {
-		body, err = snap.marshalAdmin()
-	} else {
-		body, err = snap.marshalRedacted()
-	}
+	body, err := snap.visibleTo(currentRole(r), scopeOf(r))
 	if err != nil {
 		s.writeInternalError(w, r, "marshal config objects failed", err)
 		return

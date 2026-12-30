@@ -133,6 +133,11 @@ func applyInitialSyncPreparedTx(
 			return err
 		}
 	}
+	for _, o := range p.Overrides {
+		if err := upsertRuntimeOverrideExec(ctx, tx.Exec, o); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1153,4 +1158,8 @@ func (t *txBrokTarget) SaveConfigSnapshot(ctx context.Context, snap domain.Confi
 
 func (t *txBrokTarget) UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error {
 	return upsertContactDowntimeExec(ctx, t.tx.Exec, d)
+}
+
+func (t *txBrokTarget) UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error {
+	return upsertRuntimeOverrideExec(ctx, t.tx.Exec, o)
 }

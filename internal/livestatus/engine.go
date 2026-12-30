@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 )
@@ -28,19 +30,32 @@ const (
 	maxQuerySize = 64 * 1024
 	// maxScanRows caps total rows scanned per query to bound memory/CPU use.
 	maxScanRows = 100_000
-	// maxLogFetchRows matches store HistoryFilter maximum page size.
-	maxLogFetchRows = 500
+	// maxLogFetchRows is how many events, the latest, the `log` table goes through by default.
+	maxLogFetchRows = 5000
 	// maxResponseBytes caps serialized Livestatus responses (32 MiB); overflow returns 413.
 	maxResponseBytes = 32 << 20
 )
 
-var errResponseTooLarge = errors.New("livestatus response exceeds maximum allowed size")
+var (
+	errResponseTooLarge = errors.New("livestatus response exceeds maximum allowed size")
+	errTooManyRows      = &QueryError{
+		Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows),
+	}
+)
 
-var programStartUnix = time.Now().Unix()
+var loadedAt = time.Now()
 
-// ExecuteOptions configures per-caller execution policies (such as role-based redaction).
+// CommandExecutor handles MK-Livestatus `COMMAND [<ts>] <NAME>;<args>` lines.
+type CommandExecutor func(ctx context.Context, rawCommandLine string, role string) error
+
+// ExecuteOptions configures per-caller execution policies (such as role-based redaction,
+// AuthUser contact visibility, optional COMMAND execution, and log row limit).
 type ExecuteOptions struct {
 	Role string
+	// AuthUser limits the caller to what this contact may see. A query cannot name another one.
+	AuthUser        string
+	MaxLogRows      int
+	CommandExecutor CommandExecutor
 }
 
 // QueryStore defines the narrow store sub-interfaces required by Livestatus.
@@ -49,6 +64,9 @@ type QueryStore interface {
 	store.StateStore
 	store.OperationStore
 	store.DaemonStore
+	store.HistoryStore
+	store.HistoryKeysetStore
+	store.RuntimeOverrideStore
 }
 
 var _ QueryStore = (store.Store)(nil)
@@ -101,13 +119,48 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 }
 
 type recordCollector struct {
-	ctx         context.Context
-	rootFilter  compoundFilter
-	earlyLimit  int
-	scanned     int
-	filtered    []map[string]any
-	stats       []filterNode
-	statsCounts []int
+	ctx             context.Context
+	rootFilter      compoundFilter
+	earlyLimit      int
+	scanned         int
+	filtered        []map[string]any
+	statsSpecs      []statsAggSpec
+	statsGroupBy    []string
+	statsGroups     map[string]*statsGroupAcc
+	statsGroupKeys  map[string][]any
+	statsGroupOrder []string
+	statsDefault    *statsGroupAcc
+	scope           *catalog.Scope
+	catalog         func() (*catalog.Catalog, error)
+	maxLogRows      int
+}
+
+// contactColumns fills the contacts and contact_groups columns, when a query uses them.
+type contactColumns struct {
+	catalog *catalog.Catalog
+	wanted  bool
+}
+
+func (c *recordCollector) contactColumns(q parsedQuery) (contactColumns, error) {
+	if !queryNeedsContacts(q) {
+		return contactColumns{}, nil
+	}
+	cat, err := c.catalog()
+	return contactColumns{catalog: cat, wanted: true}, err
+}
+
+func (c contactColumns) addHost(rec map[string]any, host string) {
+	if c.wanted {
+		a := c.catalog.HostAudience(host)
+		rec["contacts"], rec["contact_groups"] = c.catalog.People(a), a.ContactGroups
+	}
+}
+
+func (c contactColumns) addService(rec map[string]any, host, desc string) {
+	if c.wanted {
+		a := c.catalog.ServiceAudience(host, desc)
+		rec["contacts"], rec["contact_groups"] = c.catalog.People(a), a.ContactGroups
+	}
 }
 
 func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
@@ -116,16 +169,34 @@ func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
 	}
 	c.scanned++
 	if c.scanned > maxScanRows {
-		return false, &QueryError{Code: http.StatusRequestEntityTooLarge, Message: fmt.Sprintf("livestatus query exceeded max scan limit of %d rows", maxScanRows)}
+		return false, errTooManyRows
 	}
 	if !c.rootFilter.match(rec) {
 		return false, nil
 	}
-	if len(c.stats) > 0 {
-		for i, sf := range c.stats {
-			if sf.match(rec) {
-				c.statsCounts[i]++
+	if len(c.statsSpecs) > 0 {
+		if len(c.statsGroupBy) == 0 {
+			if c.statsDefault == nil {
+				c.statsDefault = newStatsGroupAcc(len(c.statsSpecs))
 			}
+			c.statsDefault.observe(c.statsSpecs, rec)
+		} else {
+			vals := make([]any, len(c.statsGroupBy))
+			keyParts := make([]string, len(c.statsGroupBy))
+			for i, colName := range c.statsGroupBy {
+				v := rec[colName]
+				vals[i] = v
+				keyParts[i] = toStringFast(v)
+			}
+			gk := strings.Join(keyParts, "\x00")
+			acc, ok := c.statsGroups[gk]
+			if !ok {
+				acc = newStatsGroupAcc(len(c.statsSpecs))
+				c.statsGroups[gk] = acc
+				c.statsGroupKeys[gk] = vals
+				c.statsGroupOrder = append(c.statsGroupOrder, gk)
+			}
+			acc.observe(c.statsSpecs, rec)
 		}
 		return false, nil
 	}
@@ -134,7 +205,7 @@ func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
 }
 
 func (c *recordCollector) collectAll(records []map[string]any, redact bool) error {
-	if len(c.stats) == 0 {
+	if len(c.statsSpecs) == 0 {
 		c.filtered = make([]map[string]any, 0, len(records))
 	}
 	for _, rec := range records {
@@ -155,7 +226,7 @@ func (c *recordCollector) collectAll(records []map[string]any, redact bool) erro
 func validateLivestatusQuery(q parsedQuery) error {
 	schema, ok := validTableColumns[q.table]
 	if !ok {
-		return badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons, log)", q.table)
+		return badQuery("unsupported livestatus table %q (supported: hosts, services, hostgroups, servicegroups, downtimes, comments, status, daemons, log, contacts, contactgroups, commands, timeperiods, hostsbygroup, servicesbygroup, servicesbyhostgroup, statehist, columns)", q.table)
 	}
 	for _, col := range q.columns {
 		if !schema[strings.ToLower(col)] {
@@ -165,6 +236,16 @@ func validateLivestatusQuery(q parsedQuery) error {
 	for _, sp := range q.sorts {
 		if !schema[sp.column] {
 			return badQuery("unknown sort column %q for table %q", sp.column, q.table)
+		}
+	}
+	for _, gcol := range q.statsGroupBy {
+		if !schema[gcol] {
+			return badQuery("unknown StatsGroupBy column %q for table %q", gcol, q.table)
+		}
+	}
+	for _, agg := range q.statsSpecs {
+		if agg.fn != "" && !schema[agg.column] {
+			return badQuery("unknown Stats aggregation column %q for table %q", agg.column, q.table)
 		}
 	}
 	if err := validateFilterFields(q.table, schema, q.filters); err != nil {
@@ -186,12 +267,17 @@ func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactVi
 	} else if hf.Limit == 0 {
 		hf.Limit = maxScanRows + 1
 	}
+	hf.AllowedHosts = col.scope.Hosts()
 	hosts, err := st.ListHosts(ctx, hf)
 	if err != nil {
 		return nil, err
 	}
+	contacts, err := col.contactColumns(q)
+	if err != nil {
+		return nil, err
+	}
 	includeCustomVars := queryNeedsCustomVars(q)
-	if len(col.stats) == 0 {
+	if len(col.statsSpecs) == 0 {
 		capHint := len(hosts)
 		if col.earlyLimit > 0 && col.earlyLimit < capHint {
 			capHint = col.earlyLimit
@@ -200,6 +286,7 @@ func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactVi
 	}
 	for _, h := range hosts {
 		rec := hostRecord(h, includeCustomVars)
+		contacts.addHost(rec, h.Name)
 		if redactViewer {
 			redactRecordSecrets(rec)
 		}
@@ -227,12 +314,17 @@ func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redac
 	} else if sf.Limit == 0 {
 		sf.Limit = maxScanRows + 1
 	}
+	sf.AllowedHosts, sf.AllowedServices = col.scope.Hosts(), col.scope.Services()
 	svcs, err := st.ListServices(ctx, sf)
 	if err != nil {
 		return nil, err
 	}
+	contacts, err := col.contactColumns(q)
+	if err != nil {
+		return nil, err
+	}
 	includeCustomVars := queryNeedsCustomVars(q)
-	if len(col.stats) == 0 {
+	if len(col.statsSpecs) == 0 {
 		capHint := len(svcs)
 		if col.earlyLimit > 0 && col.earlyLimit < capHint {
 			capHint = col.earlyLimit
@@ -241,6 +333,7 @@ func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redac
 	}
 	for _, svc := range svcs {
 		rec := serviceRecord(svc, includeCustomVars)
+		contacts.addService(rec, svc.HostName, svc.Description)
 		if redactViewer {
 			redactRecordSecrets(rec)
 		}
@@ -261,7 +354,7 @@ func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col
 		"num_hosts_up", "num_hosts_down", "num_hosts_unreach", "num_hosts_pending",
 		"worst_host_state",
 	}
-	hosts, err := st.ListHosts(ctx, store.HostFilter{Limit: maxScanRows + 1, OmitLongOutput: true})
+	hosts, err := st.ListHosts(ctx, store.HostFilter{AllowedHosts: col.scope.Hosts(), Limit: maxScanRows + 1, OmitLongOutput: true})
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +363,9 @@ func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col
 	}
 	var svcs []domain.ServiceStatus
 	if hostgroupNeedsServices(q) {
-		svcs, err = st.ListServices(ctx, store.ServiceFilter{Limit: maxScanRows + 1, OmitLongOutput: true})
+		svcs, err = st.ListServices(ctx, store.ServiceFilter{
+			AllowedHosts: col.scope.Hosts(), AllowedServices: col.scope.Services(), Limit: maxScanRows + 1, OmitLongOutput: true,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -290,7 +385,9 @@ func queryServiceGroupsTable(ctx context.Context, st QueryStore, col *recordColl
 		"num_services_ok", "num_services_warn", "num_services_crit",
 		"num_services_unknown", "num_services_pending", "worst_service_state",
 	}
-	svcs, err := st.ListServices(ctx, store.ServiceFilter{Limit: maxScanRows + 1, OmitLongOutput: true})
+	svcs, err := st.ListServices(ctx, store.ServiceFilter{
+		AllowedHosts: col.scope.Hosts(), AllowedServices: col.scope.Services(), Limit: maxScanRows + 1, OmitLongOutput: true,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -314,6 +411,9 @@ func queryDowntimesTable(ctx context.Context, st QueryStore, redactViewer bool, 
 	}
 	records := make([]map[string]any, 0, len(dts))
 	for _, d := range dts {
+		if !col.scope.Allows(d.ObjectType, d.HostName, d.ServiceDesc) {
+			continue
+		}
 		records = append(records, map[string]any{
 			"id":                  d.ID,
 			"object_type":         string(d.ObjectType),
@@ -342,6 +442,9 @@ func queryCommentsTable(ctx context.Context, st QueryStore, redactViewer bool, c
 	}
 	records := make([]map[string]any, 0, len(cs))
 	for _, c := range cs {
+		if !col.scope.Allows(c.ObjectType, c.HostName, c.ServiceDesc) {
+			continue
+		}
 		records = append(records, map[string]any{
 			"id":                  c.ID,
 			"object_type":         string(c.ObjectType),
@@ -369,23 +472,25 @@ func queryStatusTable(ctx context.Context, st QueryStore, col *recordCollector) 
 	if err != nil {
 		return nil, err
 	}
-	progStart := programStartUnix
-	if daemons, dErr := st.ListDaemons(ctx); dErr == nil {
-		var earliest int64
-		for _, d := range daemons {
-			if !d.StartedAt.IsZero() {
-				ts := d.StartedAt.Unix()
-				if earliest == 0 || ts < earliest {
-					earliest = ts
-				}
-			}
-		}
-		if earliest > 0 {
-			progStart = earliest
-		}
+	daemons, err := st.ListDaemons(ctx)
+	if err != nil {
+		return nil, err
 	}
-	rec := map[string]any{
-		"program_start":                 progStart,
+	cat, err := col.catalog()
+	if err != nil {
+		return nil, err
+	}
+	overrides, err := st.ListProgramOverrides(ctx)
+	if err != nil {
+		return nil, err
+	}
+	settings := cat.ProgramSettings(overrides)
+	started, version := domain.ProgramIdentity(daemons)
+	if started.IsZero() {
+		started = loadedAt
+	}
+	_, err = col.append(map[string]any{
+		"program_start":                 started.Unix(),
 		"total_hosts":                   ov.TotalHosts,
 		"num_hosts":                     ov.TotalHosts,
 		"total_services":                ov.TotalServices,
@@ -396,66 +501,24 @@ func queryStatusTable(ctx context.Context, st QueryStore, col *recordCollector) 
 		"bp_rule_services":              ov.BPRuleServices,
 		"daemons_healthy":               ov.DaemonsHealthy,
 		"daemons_total":                 ov.DaemonsTotal,
-		"enable_notifications":          1,
-		"accept_passive_host_checks":    1,
-		"accept_passive_service_checks": 1,
-		"execute_host_checks":           1,
-		"execute_service_checks":        1,
-		"enable_event_handlers":         1,
-		"enable_flap_detection":         1,
-		"interval_length":               60,
+		"enable_notifications":          boolInt(settings.Notifications),
+		"accept_passive_host_checks":    boolInt(settings.AcceptPassiveHostChecks),
+		"accept_passive_service_checks": boolInt(settings.AcceptPassiveServiceChecks),
+		"execute_host_checks":           boolInt(settings.ExecuteHostChecks),
+		"execute_service_checks":        boolInt(settings.ExecuteServiceChecks),
+		"enable_event_handlers":         boolInt(settings.EventHandlers),
+		"enable_flap_detection":         boolInt(settings.FlapDetection),
+		"process_performance_data":      boolInt(settings.PerformanceData),
+		"check_host_freshness":          boolInt(settings.CheckHostFreshness),
+		"check_service_freshness":       boolInt(settings.CheckServiceFreshness),
+		"obsess_over_hosts":             boolInt(settings.ObsessOverHosts),
+		"obsess_over_services":          boolInt(settings.ObsessOverServices),
+		"interval_length":               cat.IntervalLength(),
 		"storage_backend":               ov.StorageBackend,
-		"livestatus_version":            "shinken-go-2.0",
-		"program_version":               "shinken-go-2.0",
-	}
-	_, err = col.append(rec)
+		"livestatus_version":            version,
+		"program_version":               version,
+	})
 	return defaultCols, err
-}
-
-func queryLogTable(ctx context.Context, st QueryStore, redactViewer bool, col *recordCollector) ([]string, error) {
-	defaultCols := []string{
-		"time", "type", "host_name", "service_description", "state", "state_type", "attempt", "plugin_output",
-	}
-	hs, ok := st.(store.HistoryStore)
-	if !ok {
-		return defaultCols, nil
-	}
-	histLimit := maxLogFetchRows
-	if col.earlyLimit > 0 && col.earlyLimit < histLimit {
-		histLimit = col.earlyLimit
-	}
-	entries, err := hs.ListStateHistory(ctx, store.HistoryFilter{Limit: histLimit})
-	if err != nil {
-		return nil, err
-	}
-	records := make([]map[string]any, 0, len(entries))
-	for _, e := range entries {
-		logType := "HOST ALERT"
-		if e.ObjectType == domain.ObjectService {
-			logType = "SERVICE ALERT"
-		}
-		ts := int64(0)
-		if !e.OccurredAt.IsZero() {
-			ts = e.OccurredAt.Unix()
-		}
-		records = append(records, map[string]any{
-			"id":                  e.ID,
-			"time":                ts,
-			"occurred_at":         e.OccurredAt,
-			"object_type":         string(e.ObjectType),
-			"type":                logType,
-			"host_name":           e.HostName,
-			"service_desc":        e.ServiceDesc,
-			"service_description": e.ServiceDesc,
-			"state":               e.State,
-			"state_type":          e.StateType.String(),
-			"attempt":             e.Attempt,
-			"output":              e.Output,
-			"plugin_output":       e.Output,
-			"message":             e.Output,
-		})
-	}
-	return defaultCols, col.collectAll(records, redactViewer)
 }
 
 func queryDaemonsTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
@@ -493,16 +556,31 @@ func queryDaemonsTable(ctx context.Context, st QueryStore, col *recordCollector)
 	return defaultCols, col.collectAll(records, false)
 }
 
-func buildStatsResult(baseRes Result, stats []filterNode, counts []int, start time.Time) Result {
-	cols := make([]string, len(stats))
-	row := make([]any, len(stats))
-	for i, sf := range stats {
-		cols[i] = fmt.Sprintf("stats(%s)", sf.label())
-		row[i] = counts[i]
+func buildStatsResult(baseRes Result, col *recordCollector, start time.Time) Result {
+	cols := make([]string, 0, len(col.statsGroupBy)+len(col.statsSpecs))
+	cols = append(cols, col.statsGroupBy...)
+	for _, sp := range col.statsSpecs {
+		cols = append(cols, statsLabel(sp))
+	}
+	var rows [][]any
+	if len(col.statsGroupBy) == 0 {
+		acc := col.statsDefault
+		if acc == nil {
+			acc = newStatsGroupAcc(len(col.statsSpecs))
+		}
+		rows = [][]any{acc.rowValues(col.statsSpecs)}
+	} else {
+		rows = make([][]any, 0, len(col.statsGroupOrder))
+		for _, gk := range col.statsGroupOrder {
+			row := make([]any, 0, len(col.statsGroupBy)+len(col.statsSpecs))
+			row = append(row, col.statsGroupKeys[gk]...)
+			row = append(row, col.statsGroups[gk].rowValues(col.statsSpecs)...)
+			rows = append(rows, row)
+		}
 	}
 	baseRes.Columns = cols
-	baseRes.Rows = [][]any{row}
-	baseRes.Count = 1
+	baseRes.Rows = rows
+	baseRes.Count = len(rows)
 	baseRes.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
 	return baseRes
 }
@@ -550,12 +628,36 @@ func projectTableResult(ctx context.Context, baseRes Result, q parsedQuery, defa
 	return baseRes, nil
 }
 
-// ExecuteWithOptions evaluates a MK-Livestatus query with optional caller-role redaction.
+// ExecuteWithOptions evaluates a MK-Livestatus query or COMMAND with optional caller-role redaction.
 func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts ExecuteOptions) (Result, error) {
 	start := time.Now()
 	q, err := parseQuery(raw)
 	if err != nil {
 		return Result{}, err
+	}
+	role := strings.ToLower(strings.TrimSpace(opts.Role))
+	if q.commandLine != "" {
+		if role != "admin" && role != "operator" {
+			return Result{}, &QueryError{Code: http.StatusForbidden, Message: "COMMAND requires admin or operator role"}
+		}
+		if opts.CommandExecutor == nil {
+			return Result{}, &QueryError{Code: http.StatusNotImplemented, Message: "COMMAND execution is not configured"}
+		}
+		if err := opts.CommandExecutor(ctx, q.commandLine, role); err != nil {
+			var refused *QueryError
+			if errors.As(err, &refused) {
+				return Result{}, refused
+			}
+			return Result{}, badQuery("COMMAND failed: %v", err)
+		}
+		return Result{
+			StatusCode:     http.StatusOK,
+			OutputFormat:   q.outputFormat,
+			ResponseHeader: q.responseHeader,
+			Fixed16:        q.fixed16,
+			KeepAlive:      q.keepAlive,
+			DurationMs:     float64(time.Since(start).Microseconds()) / 1000.0,
+		}, nil
 	}
 	if st == nil {
 		return Result{}, errors.New("livestatus store is nil")
@@ -566,23 +668,52 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 
 	// Align with REST API (isViewerRole): fail closed on empty/unknown roles, while allowing
 	// explicit admin and operator roles to view unredacted operational fields.
-	role := strings.ToLower(strings.TrimSpace(opts.Role))
 	redactViewer := role != "admin" && role != "operator"
 
 	earlyLimit := 0
-	if len(q.stats) == 0 && len(q.sorts) == 0 && q.offset == 0 && q.limit > 0 {
+	if len(q.statsSpecs) == 0 && len(q.sorts) == 0 && q.offset == 0 && q.limit > 0 {
 		earlyLimit = q.limit
 	}
-	var statsCounts []int
-	if len(q.stats) > 0 {
-		statsCounts = make([]int, len(q.stats))
+	maxLogs := opts.MaxLogRows
+	if maxLogs <= 0 {
+		maxLogs = maxLogFetchRows
 	}
 	col := &recordCollector{
-		ctx:         ctx,
-		rootFilter:  compoundFilter{op: "and", nodes: q.filters},
-		earlyLimit:  earlyLimit,
-		stats:       q.stats,
-		statsCounts: statsCounts,
+		ctx:            ctx,
+		rootFilter:     compoundFilter{op: "and", nodes: q.filters},
+		earlyLimit:     earlyLimit,
+		statsSpecs:     q.statsSpecs,
+		statsGroupBy:   q.statsGroupBy,
+		statsGroups:    make(map[string]*statsGroupAcc),
+		statsGroupKeys: make(map[string][]any),
+		maxLogRows:     maxLogs,
+		scope:          catalog.Everything(),
+		catalog: sync.OnceValues(func() (*catalog.Catalog, error) {
+			if cp, ok := st.(CatalogProvider); ok {
+				return cp.Catalog(ctx)
+			}
+			return nil, nil
+		}),
+	}
+
+	if pinned := strings.TrimSpace(opts.AuthUser); pinned != "" {
+		if q.authUser != "" && !strings.EqualFold(q.authUser, pinned) {
+			return Result{}, &QueryError{Code: http.StatusForbidden, Message: "AuthUser cannot name another contact than yours"}
+		}
+		q.authUser = pinned
+	}
+	if q.authUser != "" {
+		cat, err := col.catalog()
+		if err != nil {
+			return Result{}, err
+		}
+		col.scope = cat.ScopeFor(q.authUser)
+	}
+
+	if q.hasWait {
+		if err := waitForLivestatusCondition(ctx, st, q, col, redactViewer); err != nil {
+			return Result{}, err
+		}
 	}
 
 	var defaultCols []string
@@ -602,9 +733,27 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 	case "status":
 		defaultCols, err = queryStatusTable(ctx, st, col)
 	case "log":
-		defaultCols, err = queryLogTable(ctx, st, redactViewer, col)
+		defaultCols, err = queryLogTable(ctx, st, q, redactViewer, col)
 	case "daemons":
 		defaultCols, err = queryDaemonsTable(ctx, st, col)
+	case "contacts":
+		defaultCols, err = queryContactsTable(col)
+	case "contactgroups":
+		defaultCols, err = queryContactGroupsTable(col)
+	case "commands":
+		defaultCols, err = queryCommandsTable(role, col)
+	case "timeperiods":
+		defaultCols, err = queryTimePeriodsTable(col)
+	case "hostsbygroup":
+		defaultCols, err = queryHostsByGroupTable(ctx, st, q, redactViewer, col)
+	case "servicesbygroup":
+		defaultCols, err = queryServicesByGroupTable(ctx, st, q, redactViewer, col)
+	case "servicesbyhostgroup":
+		defaultCols, err = queryServicesByHostGroupTable(ctx, st, q, redactViewer, col)
+	case "statehist":
+		defaultCols, err = queryStateHistTable(ctx, st, q, redactViewer, col)
+	case "columns":
+		defaultCols, err = queryColumnsTable(col)
 	}
 	if err != nil {
 		return Result{}, err
@@ -620,8 +769,8 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		HasSeparators:  q.hasSeparators,
 		Separators:     q.separators,
 	}
-	if len(q.stats) > 0 {
-		return buildStatsResult(baseRes, q.stats, col.statsCounts, start), nil
+	if len(q.statsSpecs) > 0 {
+		return buildStatsResult(baseRes, col, start), nil
 	}
 	return projectTableResult(ctx, baseRes, q, defaultCols, col.filtered, start)
 }
@@ -753,6 +902,73 @@ func formatResponsePartsWithLimit(res Result, format string, limit int) (int, []
 				return tooLarge()
 			}
 			return formatErrorParts(http.StatusInternalServerError, err.Error())
+		}
+		return statusCode, lb.buf.Bytes()
+
+	case "python3":
+		if err := lb.WriteByte('['); err != nil {
+			return tooLarge()
+		}
+		first := true
+		writePyRow := func(row []any) error {
+			if !first {
+				if _, err := lb.WriteString(", "); err != nil {
+					return err
+				}
+			}
+			first = false
+			return writePythonLiteral(&lb, row)
+		}
+		if res.ColumnHeaders && len(res.Columns) > 0 {
+			hdr := make([]any, len(res.Columns))
+			for i, col := range res.Columns {
+				hdr[i] = col
+			}
+			if err := writePyRow(hdr); err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return tooLarge()
+				}
+				return formatErrorParts(http.StatusInternalServerError, err.Error())
+			}
+		}
+		for _, row := range res.Rows {
+			if err := writePyRow(row); err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return tooLarge()
+				}
+				return formatErrorParts(http.StatusInternalServerError, err.Error())
+			}
+		}
+		if _, err := lb.WriteString("]\n"); err != nil {
+			return tooLarge()
+		}
+		return statusCode, lb.buf.Bytes()
+
+	case "wrapped_json":
+		wrapper := struct {
+			Columns    []string `json:"columns"`
+			Data       [][]any  `json:"data"`
+			TotalCount int      `json:"total_count"`
+		}{
+			Columns:    res.Columns,
+			Data:       res.Rows,
+			TotalCount: res.Count,
+		}
+		if wrapper.Columns == nil {
+			wrapper.Columns = []string{}
+		}
+		if wrapper.Data == nil {
+			wrapper.Data = [][]any{}
+		}
+		b, err := json.Marshal(wrapper)
+		if err != nil {
+			return formatErrorParts(http.StatusInternalServerError, err.Error())
+		}
+		if _, err := lb.Write(b); err != nil {
+			return tooLarge()
+		}
+		if err := lb.WriteByte('\n'); err != nil {
+			return tooLarge()
 		}
 		return statusCode, lb.buf.Bytes()
 

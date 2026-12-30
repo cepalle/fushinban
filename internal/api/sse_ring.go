@@ -194,6 +194,9 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:cut]
 }
 
+// resyncObjectEvent tells clients that they missed events.
+const resyncObjectEvent = "resync_object"
+
 func compactOversizedSSEEvent(ev domain.StreamEvent) (domain.StreamEvent, []byte, error) {
 	origType := truncateUTF8Bytes(ev.Type, 64)
 	source := truncateUTF8Bytes(ev.Source, 128)
@@ -210,7 +213,7 @@ func compactOversizedSSEEvent(ev domain.StreamEvent) (domain.StreamEvent, []byte
 		return domain.StreamEvent{}, nil, err
 	}
 	compactEv := domain.StreamEvent{
-		Type:      "resync_object",
+		Type:      resyncObjectEvent,
 		Source:    source,
 		Timestamp: ev.Timestamp,
 		Data:      compactData,

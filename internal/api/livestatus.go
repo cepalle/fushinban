@@ -4,8 +4,11 @@ package api
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"strings"
 
+	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/livestatus"
 	"github.com/cepalle/shinken-go/internal/store"
@@ -73,20 +76,36 @@ func (o operatorLivestatusStore) GetServicesByKeys(ctx context.Context, keys []d
 	return redactServicesForRole(svcs, "operator"), nil
 }
 
-type operatorLivestatusHistoryStore struct {
-	operatorLivestatusStore
-	store.HistoryStore
+// livestatusStore gives the Livestatus engine the state from the store and the configuration in
+// force.
+type livestatusStore struct {
+	livestatus.QueryStore
+	server *Server
 }
 
-func wrapOperatorLivestatusStore(st livestatus.QueryStore) livestatus.QueryStore {
-	if st == nil {
-		return nil
+// Catalog implements livestatus.CatalogProvider.
+func (l livestatusStore) Catalog(ctx context.Context) (*catalog.Catalog, error) {
+	return l.server.configCatalog(ctx)
+}
+
+// livestatusStore returns what the queries of a role run against.
+func (s *Server) livestatusStore(role string) livestatus.QueryStore {
+	return livestatusStore{QueryStore: queryStoreFor(s.store, role), server: s}
+}
+
+func queryStoreFor(st livestatus.QueryStore, role string) livestatus.QueryStore {
+	if st != nil && isOperatorRole(role) {
+		return operatorLivestatusStore{QueryStore: st}
 	}
-	wrapped := operatorLivestatusStore{QueryStore: st}
-	if hs, ok := st.(store.HistoryStore); ok {
-		return operatorLivestatusHistoryStore{operatorLivestatusStore: wrapped, HistoryStore: hs}
+	return st
+}
+
+// livestatusCommandError gives the refusals of a command the status the engine answers with.
+func livestatusCommandError(err error) error {
+	if errors.Is(err, errOutOfScope) {
+		return &livestatus.QueryError{Code: http.StatusForbidden, Message: err.Error()}
 	}
-	return wrapped
+	return err
 }
 
 // ExecuteLivestatus delegates Livestatus query execution to the shared
@@ -97,10 +116,6 @@ func ExecuteLivestatus(ctx context.Context, st store.Store, raw string) (lsResul
 
 // ExecuteLivestatusWithRole executes a Livestatus query with caller-role secret redaction.
 func ExecuteLivestatusWithRole(ctx context.Context, st livestatus.QueryStore, role, raw string) (lsResult, error) {
-	normRole := strings.ToLower(strings.TrimSpace(role))
-	queryStore := st
-	if isOperatorRole(normRole) {
-		queryStore = wrapOperatorLivestatusStore(st)
-	}
-	return livestatus.ExecuteWithOptions(ctx, queryStore, raw, livestatus.ExecuteOptions{Role: normRole})
+	role = strings.ToLower(strings.TrimSpace(role))
+	return livestatus.ExecuteWithOptions(ctx, queryStoreFor(st, role), raw, livestatus.ExecuteOptions{Role: role})
 }

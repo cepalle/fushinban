@@ -8,12 +8,48 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
+func (ctx EvalContext) depHostState(h *domain.HostStatus) domain.HostState {
+	if ctx.SoftStateDependencies != nil && !*ctx.SoftStateDependencies {
+		return h.LastHardState
+	}
+	return h.State
+}
+
+func (ctx EvalContext) depSvcState(s *domain.ServiceStatus) domain.ServiceState {
+	if ctx.SoftStateDependencies != nil && !*ctx.SoftStateDependencies {
+		return s.LastHardState
+	}
+	return s.State
+}
+
+// IsServiceParentSuppressed reports whether all configured Nagios 4.0 service
+// parents for (hostName, serviceDesc) are present and in a problem state.
+func (ctx EvalContext) IsServiceParentSuppressed(hostName, serviceDesc string) bool {
+	if len(ctx.ServiceParents) == 0 || len(ctx.ServiceStates) == 0 {
+		return false
+	}
+	parents := ctx.ServiceParents[domain.ServiceKey{HostName: hostName, Description: serviceDesc}]
+	if len(parents) == 0 {
+		return false
+	}
+	for _, pk := range parents {
+		ps := ctx.ServiceStates[pk]
+		if ps == nil || !ctx.depSvcState(ps).IsProblem() {
+			return false
+		}
+	}
+	return true
+}
+
 // IsExecutionSuppressed reports whether active check execution for the target host
 // or service should be suppressed because a master dependency matches
 // ExecutionFailureCriteria during its DependencyPeriod (including InheritsParent).
 func (ctx EvalContext) IsExecutionSuppressed(objType domain.ObjectType, hostName, serviceDesc string, now time.Time) bool {
 	if now.IsZero() {
 		now = ctx.Now
+	}
+	if objType == domain.ObjectService && ctx.IsServiceParentSuppressed(hostName, serviceDesc) {
+		return true
 	}
 	var visitedHosts map[string]struct{}
 	var visitedSvcs map[domain.ServiceKey]struct{}
@@ -26,6 +62,9 @@ func (ctx EvalContext) IsExecutionSuppressed(objType domain.ObjectType, hostName
 func (ctx EvalContext) IsNotificationSuppressed(objType domain.ObjectType, hostName, serviceDesc string, now time.Time) bool {
 	if now.IsZero() {
 		now = ctx.Now
+	}
+	if objType == domain.ObjectService && ctx.IsServiceParentSuppressed(hostName, serviceDesc) {
+		return true
 	}
 	var visitedHosts map[string]struct{}
 	var visitedSvcs map[domain.ServiceKey]struct{}
@@ -74,7 +113,7 @@ func (ctx EvalContext) isDependencySuppressed(
 				continue
 			}
 			if master := ctx.HostStates[dep.HostName]; master != nil {
-				if OptionAllowed(criteria, hostStateCriteriaCode(master.State)) {
+				if OptionAllowed(criteria, hostStateCriteriaCode(ctx.depHostState(master))) {
 					return true
 				}
 			}
@@ -124,7 +163,7 @@ func (ctx EvalContext) isDependencySuppressed(
 			continue
 		}
 		if master := ctx.ServiceStates[domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDescription}]; master != nil {
-			if OptionAllowed(criteria, serviceStateCriteriaCode(master.State)) {
+			if OptionAllowed(criteria, serviceStateCriteriaCode(ctx.depSvcState(master))) {
 				return true
 			}
 		}

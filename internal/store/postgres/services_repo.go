@@ -46,7 +46,9 @@ INSERT INTO service_states (
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
 	has_bp_rule, bp_explanation, active_modulations, scheduler_name, updated_at,
-	scheduler_epoch, brok_seq
+	scheduler_epoch, brok_seq,
+	last_state, event_id, last_event_id, problem_id, last_problem_id,
+	check_type, ack_type, ack_author, ack_comment, modified_attributes
 ) VALUES (
 	$1,$2,$3,
 	$4,$5,$6,$7,
@@ -60,7 +62,9 @@ INSERT INTO service_states (
 	$34,$35,
 	$36,$37,$38,$39,
 	$40,$41,$42,$43,$44,
-	$45,$46
+	$45,$46,
+	$48,$49,$50,$51,$52,
+	$53,$54,$55,$56,$57
 )
 ON CONFLICT (host_name, description) DO UPDATE SET
 	realm=EXCLUDED.realm,
@@ -87,6 +91,12 @@ ON CONFLICT (host_name, description) DO UPDATE SET
 	notifications_enabled=EXCLUDED.notifications_enabled,
 	business_impact=EXCLUDED.business_impact,
 	effective_business_impact=EXCLUDED.effective_business_impact,
+	last_state=EXCLUDED.last_state,
+	event_id=EXCLUDED.event_id, last_event_id=EXCLUDED.last_event_id,
+	problem_id=EXCLUDED.problem_id, last_problem_id=EXCLUDED.last_problem_id,
+	check_type=EXCLUDED.check_type, ack_type=EXCLUDED.ack_type,
+	ack_author=EXCLUDED.ack_author, ack_comment=EXCLUDED.ack_comment,
+	modified_attributes=EXCLUDED.modified_attributes,
 	is_problem=EXCLUDED.is_problem, is_impact=EXCLUDED.is_impact,
 	source_problems=CASE WHEN service_states.source_problems IS DISTINCT FROM EXCLUDED.source_problems THEN EXCLUDED.source_problems ELSE service_states.source_problems END,
 	impacts=CASE WHEN service_states.impacts IS DISTINCT FROM EXCLUDED.impacts THEN EXCLUDED.impacts ELSE service_states.impacts END,
@@ -148,7 +158,7 @@ WHERE service_metadata.display_name IS DISTINCT FROM EXCLUDED.display_name
    OR service_metadata.custom_vars IS DISTINCT FROM EXCLUDED.custom_vars
 `
 
-// serviceHotArgs builds the 47-column parameter slice for serviceHotUpsertSQL (pre-encoding outside tx).
+// serviceHotArgs builds the 57-column parameter slice for serviceHotUpsertSQL (pre-encoding outside tx).
 func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceStatus, epoch, brokSeq int64, pre *preEncodedLongOutput) ([]any, error) {
 	updated := svc.UpdatedAt
 	if updated.IsZero() {
@@ -174,6 +184,8 @@ func serviceHotArgs(ctx context.Context, codecStore *Store, svc domain.ServiceSt
 		svc.IsProblem, svc.IsImpact, mustJSON(svc.SourceProblems, "[]"), mustJSON(svc.Impacts, "[]"),
 		svc.BPRule != "", pg(svc.BPExplanation), mustJSON(svc.ActiveModulations, "[]"), pg(svc.SchedulerName), updated,
 		epoch, brokSeq, isUnchanged,
+		int(svc.LastState), int64(svc.EventID), int64(svc.LastEventID), int64(svc.ProblemID), int64(svc.LastProblemID),
+		svc.CheckType, svc.AckType, pg(svc.AckAuthor), pg(svc.AckComment), int64(svc.ModifiedAttributes),
 	}, nil
 }
 
@@ -210,7 +222,9 @@ const serviceSelectCols = `
 	COALESCE(sm.event_handler_enabled, FALSE), ss.active_modulations,
 	COALESCE(sm.notes, ''), COALESCE(sm.notes_url, ''), COALESCE(sm.action_url, ''),
 	COALESCE(sm.icon_image, ''), COALESCE(sm.icon_image_alt, ''), COALESCE(sm.coords_2d, ''),
-	ss.scheduler_name, COALESCE(sm.custom_vars, '{}'::jsonb), ss.updated_at
+	ss.scheduler_name, COALESCE(sm.custom_vars, '{}'::jsonb), ss.updated_at,
+	ss.last_state, ss.event_id, ss.last_event_id, ss.problem_id, ss.last_problem_id,
+	ss.check_type, ss.ack_type, ss.ack_author, ss.ack_comment, ss.modified_attributes
 `
 
 const serviceListSelectCols = `
@@ -231,7 +245,9 @@ const serviceListSelectCols = `
 	COALESCE(sm.event_handler_enabled, FALSE), ss.active_modulations,
 	COALESCE(sm.notes, ''), COALESCE(sm.notes_url, ''), COALESCE(sm.action_url, ''),
 	COALESCE(sm.icon_image, ''), COALESCE(sm.icon_image_alt, ''), COALESCE(sm.coords_2d, ''),
-	ss.scheduler_name, COALESCE(sm.custom_vars, '{}'::jsonb), ss.updated_at
+	ss.scheduler_name, COALESCE(sm.custom_vars, '{}'::jsonb), ss.updated_at,
+	ss.last_state, ss.event_id, ss.last_event_id, ss.problem_id, ss.last_problem_id,
+	ss.check_type, ss.ack_type, ss.ack_author, ss.ack_comment, ss.modified_attributes
 `
 
 func serviceCols(omitLongOutput bool) string {
@@ -253,7 +269,7 @@ type rawServiceRow struct {
 func scanServiceRaw(row pgx.Row) (rawServiceRow, error) {
 	var rs rawServiceRow
 	var sgroups, perf, hist, sources, impacts, activeMods, cv []byte
-	var state, stType, lastHard, bi, effBI int
+	var state, stType, lastHard, lastState, bi, effBI int
 	err := row.Scan(
 		&rs.svc.HostName, &rs.svc.Description, &rs.svc.DisplayName, &rs.svc.Realm, &sgroups,
 		&state, &stType, &rs.svc.Attempt, &rs.svc.MaxAttempts,
@@ -269,6 +285,8 @@ func scanServiceRaw(row pgx.Row) (rawServiceRow, error) {
 		&rs.svc.BPRule, &rs.svc.BPExplanation, &rs.svc.CheckCommand, &rs.svc.EventHandler, &rs.svc.EventHandlerEnabled, &activeMods,
 		&rs.svc.Notes, &rs.svc.NotesURL, &rs.svc.ActionURL, &rs.svc.IconImage, &rs.svc.IconImageAlt, &rs.svc.Coords2D,
 		&rs.svc.SchedulerName, &cv, &rs.svc.UpdatedAt,
+		&lastState, &rs.svc.EventID, &rs.svc.LastEventID, &rs.svc.ProblemID, &rs.svc.LastProblemID,
+		&rs.svc.CheckType, &rs.svc.AckType, &rs.svc.AckAuthor, &rs.svc.AckComment, &rs.svc.ModifiedAttributes,
 	)
 	if err != nil {
 		return rs, err
@@ -276,6 +294,7 @@ func scanServiceRaw(row pgx.Row) (rawServiceRow, error) {
 	rs.svc.State = domain.ServiceState(state)
 	rs.svc.StateType = domain.StateType(stType)
 	rs.svc.LastHardState = domain.ServiceState(lastHard)
+	rs.svc.LastState = domain.ServiceState(lastState)
 	rs.svc.BusinessImpact = domain.BusinessImpact(bi)
 	rs.svc.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
 	if err := unmarshalJSONB(sgroups, &rs.svc.ServiceGroups); err != nil {
@@ -722,6 +741,33 @@ func syncSchedulerStatePreparedTx(
 	return nil
 }
 
+// visibilityCondition limits rows to those about allowed hosts, their services, or allowed
+// services. It returns "" when both lists are nil: nothing is hidden.
+func visibilityCondition(hostCol, serviceCol string, hosts []string, services []domain.ServiceKey, arg func(any) string) string {
+	if hosts == nil && services == nil {
+		return ""
+	}
+	var either []string
+	if len(hosts) > 0 {
+		names := make([]string, len(hosts))
+		for i, h := range hosts {
+			names[i] = textenc.SanitizeUTF8(h)
+		}
+		either = append(either, hostCol+" = ANY("+arg(names)+"::text[])")
+	}
+	if len(services) > 0 {
+		names, descs := make([]string, len(services)), make([]string, len(services))
+		for i, k := range services {
+			names[i], descs[i] = textenc.SanitizeUTF8(k.HostName), textenc.SanitizeUTF8(k.Description)
+		}
+		either = append(either, "("+hostCol+", "+serviceCol+") IN (SELECT * FROM unnest("+arg(names)+"::text[], "+arg(descs)+"::text[]))")
+	}
+	if len(either) == 0 {
+		return "FALSE"
+	}
+	return "(" + strings.Join(either, " OR ") + ")"
+}
+
 func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 	var conds []string
 	var args []any
@@ -745,6 +791,9 @@ func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 	if f.ServiceGroup != "" {
 		needsMeta = true
 		conds = append(conds, "sm.service_groups @> "+arg(mustJSON([]string{pg(f.ServiceGroup)}, "[]"))+"::jsonb")
+	}
+	if cond := visibilityCondition("ss.host_name", "ss.description", f.AllowedHosts, f.AllowedServices, arg); cond != "" {
+		conds = append(conds, cond)
 	}
 	if f.BPOnly {
 		conds = append(conds, "ss.has_bp_rule = TRUE")

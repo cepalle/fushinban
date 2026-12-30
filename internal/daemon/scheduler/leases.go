@@ -3,7 +3,7 @@
 package scheduler
 
 import (
-	"container/heap"
+	"cmp"
 	"strconv"
 	"time"
 
@@ -29,192 +29,179 @@ func (d *Daemon) LeaseChecks(pollerName string, max int) []domain.CheckRequest {
 
 // LeaseChecksForRealm pops up to max due checks matching realm and returns them to a Poller.
 func (d *Daemon) LeaseChecksForRealm(pollerName, realm string, max int) []domain.CheckRequest {
+	return d.LeaseChecksForRealmAndTags(pollerName, realm, nil, max)
+}
+
+// LeaseChecksForRealmAndTags pops up to max due checks matching realm and worker tags.
+func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []string, max int) []domain.CheckRequest {
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	if !d.active {
+		d.mu.Unlock()
 		return nil
 	}
 	if max <= 0 {
 		max = 16
 	}
-	now := d.clk.Now()
-	d.requeueExpiredCheckLeasesLocked(now)
-
-	reqRK := normalizeRealmKey(realm)
+	fx := &effects{now: d.clk.Now()}
+	d.requeueExpiredCheckLeasesLocked(fx.now)
+	realmKey := normalizeRealmKey(realm)
 	out := make([]domain.CheckRequest, 0, max)
-
 	for len(out) < max {
-		item := d.popNextDueItemForRealmLocked(reqRK, now)
+		item := d.popDueItemLocked(realmKey, tags, fx.now)
 		if item == nil {
 			break
 		}
-		delete(d.queuedKeys, item.key)
-
-		req, activeMods, ok := d.buildCheckRequestLocked(item, now)
+		req, activeMods, ok := d.buildCheckRequestLocked(item, fx)
 		if !ok {
 			continue
 		}
-		lease := &inflightLease{
+		d.addLeaseLocked(&inflightLease{
 			req:        req,
-			leasedAt:   now,
-			deadline:   computeLeaseDeadline(now, req.Timeout),
+			route:      item.route,
+			leasedAt:   fx.now,
+			deadline:   computeLeaseDeadline(fx.now, req.Timeout),
 			poller:     pollerName,
 			activeMods: activeMods,
 			heapIdx:    -1,
-		}
-		d.inflight[req.ID] = lease
-		if n := len(d.inflight); n > d.inflightPeak {
-			d.inflightPeak = n
-		}
-		heap.Push(&d.inflightHeap, lease)
+		})
 		out = append(out, req)
 	}
-	d.syncQueueStatsLocked()
+	if fx.empty() {
+		d.syncQueueStatsLocked()
+		d.mu.Unlock()
+		return out
+	}
+	d.concludeAndUnlock(fx)
 	return out
 }
 
-func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, now time.Time) (domain.CheckRequest, []string, bool) {
-	if item.objectType == domain.ObjectHost {
-		cfg, ok := d.hostCfg[item.hostName]
-		st, okS := d.hosts[item.hostName]
-		if !ok || !okS || (!item.forced && !st.ActiveChecksEnabled) {
-			return domain.CheckRequest{}, nil, false
-		}
-		if !item.forced {
-			evalCtx := d.buildFSMEvalContextLocked(now, nil, nil)
-			if evalCtx.IsExecutionSuppressed(domain.ObjectHost, cfg.Name, "", now) {
-				interval := cfg.CheckInterval
-				if interval <= 0 {
-					interval = time.Minute
-				}
-				next := now.Add(interval)
-				st.NextCheck = &next
-				d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", cfg.Realm, next, false)
-				return domain.CheckRequest{}, nil, false
-			}
-			if d.periods != nil && !d.periods.IsActive(cfg.CheckPeriod, now) {
-				next, found := d.periods.NextValidTime(cfg.CheckPeriod, now.Add(time.Minute))
-				if found {
-					d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", cfg.Realm, next, false)
-				}
-				return domain.CheckRequest{}, nil, false
-			}
-		}
-
-		cmdSpec := cfg.CheckCommand
-		var activeMods []string
-		if overridden, modName := d.applyCheckModulationsLocked(cfg.CheckModulations, now); modName != "" {
-			cmdSpec = overridden
-			activeMods = appendUniqueString(activeMods, modName)
-		}
-		hostCopy := cfg
-		if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
-			hostCopy.CustomVars = mergedVars
-			activeMods = mergeUniqueStrings(activeMods, modNames)
-		}
-
-		cmdLine, cmdArgs, okCmd := d.resolveCommandLocked(cmdSpec, &hostCopy, st, nil, nil, "", "", "", "", now)
-		if !okCmd {
-			if st.ActiveChecksEnabled {
-				interval := cfg.RetryInterval
-				if interval <= 0 || st.StateType == domain.StateHard {
-					interval = cfg.CheckInterval
-				}
-				if interval <= 0 {
-					interval = time.Minute
-				}
-				next := now.Add(interval)
-				st.NextCheck = &next
-				d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", cfg.Realm, next, false)
-			}
-			return domain.CheckRequest{}, nil, false
-		}
-		return domain.CheckRequest{
-			ID:          d.nextReqID("chk-"),
-			ObjectType:  domain.ObjectHost,
-			HostName:    cfg.Name,
-			CommandLine: cmdLine,
-			CommandArgs: cmdArgs,
-			Timeout:     cfg.CheckTimeout,
-			ScheduledAt: item.dueAt,
-			Realm:       cfg.Realm,
-			Scheduler:   d.opts.Name,
-		}, activeMods, true
-	}
-
-	sKey := domain.ServiceKey{HostName: item.hostName, Description: item.svcDesc}
-	cfg, ok := d.svcCfg[sKey]
-	st, okS := d.svcs[sKey]
-	if !ok || !okS || (!item.forced && !st.ActiveChecksEnabled) {
+// buildCheckRequestLocked prepares the check of an object that is due. When the check cannot run
+// now, it plans the next try and returns false.
+func (d *Daemon) buildCheckRequestLocked(item *scheduledItem, fx *effects) (domain.CheckRequest, []string, bool) {
+	key := item.key
+	cfg, okC := d.configLocked(key)
+	st, okS := d.statusLocked(key)
+	if !okC || !okS || cfg.command == "" || (!item.forced && !*st.activeChecks) {
 		return domain.CheckRequest{}, nil, false
 	}
-	if !item.forced {
-		evalCtx := d.buildFSMEvalContextLocked(now, nil, nil)
-		if evalCtx.IsExecutionSuppressed(domain.ObjectService, cfg.HostName, cfg.Description, now) {
-			interval := cfg.CheckInterval
-			if interval <= 0 {
-				interval = time.Minute
-			}
-			next := now.Add(interval)
-			st.NextCheck = &next
-			d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, next, false)
-			return domain.CheckRequest{}, nil, false
-		}
-		if d.periods != nil && !d.periods.IsActive(cfg.CheckPeriod, now) {
-			next, found := d.periods.NextValidTime(cfg.CheckPeriod, now.Add(time.Minute))
-			if found {
-				d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, next, false)
-			}
-			return domain.CheckRequest{}, nil, false
-		}
+	if !item.forced && !d.checkAllowedLocked(key, &cfg, fx) {
+		return domain.CheckRequest{}, nil, false
 	}
 
-	cmdSpec := cfg.CheckCommand
+	command := cfg.command
 	var activeMods []string
-	if overridden, modName := d.applyCheckModulationsLocked(cfg.CheckModulations, now); modName != "" {
-		cmdSpec = overridden
-		activeMods = appendUniqueString(activeMods, modName)
+	if cm, ok := d.activeCheckModulationLocked(cfg.checkModulations, fx.now); ok {
+		command = cmp.Or(cm.CheckCommand, command)
+		activeMods = appendUniqueString(activeMods, cm.Name)
 	}
-
-	hCfgCopy := d.hostCfg[cfg.HostName]
-	if mergedHostVars, modNames := d.applyMacroModulationsLocked(hCfgCopy.CustomVars, hCfgCopy.MacroModulations, now); len(modNames) > 0 {
-		hCfgCopy.CustomVars = mergedHostVars
+	subject := d.commandSubjectLocked(key, fx.now)
+	activeMods = mergeUniqueStrings(activeMods, subject.modulations)
+	line, args, found, err := d.resolveCommandStrictLocked(command, subject.host, subject.hostStatus, subject.service, subject.serviceStatus, "", "", "", "", fx.now)
+	if err != nil {
+		fx.warn("cannot resolve the arguments of a check command, trying again later", "object", key.String(), "command", command, "err", err)
 	}
-	svcCopy := cfg
-	if mergedVars, modNames := d.applyMacroModulationsLocked(cfg.CustomVars, cfg.MacroModulations, now); len(modNames) > 0 {
-		svcCopy.CustomVars = mergedVars
-		activeMods = mergeUniqueStrings(activeMods, modNames)
-	}
-
-	hSt := d.hosts[cfg.HostName]
-	cmdLine, cmdArgs, okCmd := d.resolveCommandLocked(cmdSpec, &hCfgCopy, hSt, &svcCopy, st, "", "", "", "", now)
-	if !okCmd {
-		if st.ActiveChecksEnabled && cfg.BPRule == "" {
-			interval := cfg.RetryInterval
-			if interval <= 0 || st.StateType == domain.StateHard {
-				interval = cfg.CheckInterval
-			}
-			if interval <= 0 {
-				interval = time.Minute
-			}
-			next := now.Add(interval)
-			st.NextCheck = &next
-			d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, next, false)
+	if !found || err != nil {
+		if *st.activeChecks {
+			wait := cmp.Or(max(d.checkIntervalLocked(&cfg, &st, fx.now), 0), defaultSkippedCheckDelay)
+			d.scheduleLocked(key, cfg.route, fx.now.Add(wait), false)
 		}
 		return domain.CheckRequest{}, nil, false
+	}
+	timeout := d.globalSettings.ServiceCheckTimeout
+	if key.isHost() {
+		timeout = d.globalSettings.HostCheckTimeout
 	}
 	return domain.CheckRequest{
 		ID:          d.nextReqID("chk-"),
-		ObjectType:  domain.ObjectService,
-		HostName:    cfg.HostName,
-		ServiceDesc: cfg.Description,
-		CommandLine: cmdLine,
-		CommandArgs: cmdArgs,
-		Timeout:     cfg.CheckTimeout,
+		ObjectType:  key.objectType,
+		HostName:    key.hostName,
+		ServiceDesc: key.svcDesc,
+		CommandLine: line,
+		CommandArgs: args,
+		Env:         d.envMacrosLocked(&subject, nil, message{}, fx.now),
+		Timeout:     cmp.Or(max(cfg.checkTimeout, 0), max(timeout, 0)),
 		ScheduledAt: item.dueAt,
-		Realm:       cfg.Realm,
+		Realm:       cfg.realm,
 		Scheduler:   d.opts.Name,
 	}, activeMods, true
+}
+
+// checkAllowedLocked reports whether the check of an object may run now. If not, it plans the
+// next try and gives the object the state configured for skipped checks, if there is one.
+func (d *Daemon) checkAllowedLocked(key checkKey, cfg *objectConfig, fx *effects) bool {
+	if !d.executesChecksLocked(key.objectType) {
+		d.postponeLocked(key, cfg, fx.now)
+		return false
+	}
+	if !d.periods.IsActive(cfg.checkPeriod, fx.now) {
+		if next, ok := d.periods.NextValidTime(cfg.checkPeriod, fx.now.Add(time.Minute)); ok {
+			d.scheduleLocked(key, cfg.route, next, false)
+		}
+		return false
+	}
+	reason, state := d.skipReasonLocked(key, fx.now)
+	if reason == "" {
+		return true
+	}
+	d.imposeStateLocked(key, *cfg, state, "Check skipped: "+reason, fx)
+	d.postponeLocked(key, cfg, fx.now)
+	return false
+}
+
+// skipReasonLocked tells what makes the check of an object pointless, "" when nothing does, and
+// the state that the configuration gives to the object in this case, nil for none.
+func (d *Daemon) skipReasonLocked(key checkKey, now time.Time) (reason string, state *int) {
+	gs := &d.globalSettings
+	ctx := d.buildFSMEvalContextLocked(now, nil, nil)
+	if key.isHost() {
+		if ctx.IsExecutionSuppressed(domain.ObjectHost, key.hostName, "", now) {
+			return "a host it depends on has a problem", gs.HostSkipCheckDependencyStatus
+		}
+		return "", nil
+	}
+	host := d.hosts[key.hostName]
+	switch {
+	case gs.HostDownDisableServiceChecks != nil && *gs.HostDownDisableServiceChecks && host != nil && host.State.IsProblem():
+		return "the host is " + host.State.String(), gs.ServiceSkipCheckHostDownStatus
+	case ctx.IsServiceParentSuppressed(key.hostName, key.svcDesc):
+		return "every parent service has a problem", gs.ServiceSkipCheckParentStatus
+	case ctx.IsExecutionSuppressed(domain.ObjectService, key.hostName, key.svcDesc, now):
+		return "a service it depends on has a problem", gs.ServiceSkipCheckDependencyStatus
+	default:
+		return "", nil
+	}
+}
+
+// imposeStateLocked gives an object a state that does not come from a check: the time and the
+// duration of the last check stay what they were.
+func (d *Daemon) imposeStateLocked(key checkKey, cfg objectConfig, state *int, output string, fx *effects) {
+	if state == nil || *state < 0 || *state > int(domain.ServiceUnknown) {
+		return
+	}
+	wanted := int(domain.ServiceStateFromExitCode(*state))
+	if key.isHost() {
+		wanted = int(domain.HostStateFromExitCode(*state))
+	}
+	st, ok := d.statusLocked(key)
+	if !ok || st.code == wanted {
+		return
+	}
+	if h := st.host; h != nil {
+		lastCheck, execution, latency := h.LastCheck, h.ExecutionTimeMs, h.LatencyMs
+		defer func() { h.LastCheck, h.ExecutionTimeMs, h.LatencyMs = lastCheck, execution, latency }()
+	} else if s := st.svc; s != nil {
+		lastCheck, execution, latency := s.LastCheck, s.ExecutionTimeMs, s.LatencyMs
+		defer func() { s.LastCheck, s.ExecutionTimeMs, s.LatencyMs = lastCheck, execution, latency }()
+	}
+	cfg.maxAttempts, cfg.resultModulations = 1, nil
+	d.evaluateResultLocked(key, &cfg, &domain.CheckResult{
+		ObjectType:  key.objectType,
+		HostName:    key.hostName,
+		ServiceDesc: key.svcDesc,
+		ExitCode:    *state,
+		Output:      output,
+		CheckTime:   fx.now,
+	}, nil, fx)
 }
 
 // SubmitResults processes check results from Pollers (or passive checks).
@@ -226,72 +213,45 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 	}
 	precomp := d.precomputeCheckResults(results)
 
-	var (
-		pending  []pendingBrok
-		raised   []*queuedAlert
-		outcomes []pendingOutcome
-		commit   brokCommit
-	)
-
 	d.mu.Lock()
 	if !d.active {
 		d.mu.Unlock()
 		return
 	}
-	now := d.clk.Now()
-	anyStateChanged := false
-	var dirtyBPs map[domain.ServiceKey]struct{}
-	var executed int64
-
-	for i, res := range results {
-		var checkMods []string
-		if !res.Passive {
-			if res.RequestID == "" {
-				d.statStaleResults.Add(1)
+	fx := &effects{now: d.clk.Now()}
+	var executed, refused int64
+	for i := range results {
+		res := results[i]
+		if res.ObjectType != domain.ObjectHost {
+			res.ObjectType = domain.ObjectService
+		}
+		var activeMods []string
+		if res.Passive {
+			key := makeCheckKey(res.ObjectType, res.HostName, res.ServiceDesc)
+			if st, ok := d.statusLocked(key); ok && d.refusesPassiveLocked(key, &st) {
+				refused++
 				continue
 			}
-			lease, ok := d.inflight[res.RequestID]
-			if !ok {
-				d.statStaleResults.Add(1)
+		} else {
+			lease := d.endLeaseLocked(res.RequestID)
+			if lease == nil {
+				refused++
 				continue
 			}
-			delete(d.inflight, res.RequestID)
-			if lease.heapIdx >= 0 {
-				heap.Remove(&d.inflightHeap, lease.heapIdx)
-			}
-			checkMods = lease.activeMods
+			activeMods = lease.activeMods
 		}
 		if res.CheckTime.IsZero() {
-			res.CheckTime = now
+			res.CheckTime = fx.now
 		}
 		var pre *precomputedResult
 		if i < len(precomp) {
 			pre = &precomp[i]
 		}
-		if applied, stateChanged := d.applyCheckResultLocked(res, pre, checkMods, now, &pending, &raised, &outcomes); applied {
+		if d.applyCheckResultLocked(res, pre, activeMods, fx) {
 			executed++
-			if stateChanged {
-				anyStateChanged = true
-				d.markDirtyBPsLocked(&dirtyBPs, res.ObjectType, res.HostName, res.ServiceDesc)
-			}
 		}
 	}
-	if len(dirtyBPs) > 0 {
-		if d.evaluateDirtyBPRulesLocked(dirtyBPs, now, &pending, &raised, &outcomes) {
-			anyStateChanged = true
-		}
-	}
-	d.finalizeCheckPipelineLocked(anyStateChanged, outcomes, now, &pending, &raised)
-	if executed > 0 {
-		d.statChecksExecuted.Add(executed)
-	}
-	d.syncQueueStatsLocked()
-	shedLogs := d.collectShedAlertLogsLocked(raised)
-	d.recordRaisedLocked(raised)
-	commit = d.beginBrokCommitLocked(pending)
-	d.mu.Unlock()
-
-	d.logShedAlerts(shedLogs)
-	d.finishBrokCommit(commit)
-	d.writeRegister()
+	d.statStaleResults.Add(refused)
+	d.statChecksExecuted.Add(executed)
+	d.concludeAndUnlock(fx)
 }

@@ -3,9 +3,10 @@
 import type React from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
-import { AlertTriangle, CheckCircle2, Cpu, Radio, ShieldAlert } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Cpu, Maximize2, Minimize2, Radio, ShieldAlert } from 'lucide-react';
 import { api } from '../api/client';
 import { useFallbackRefetchInterval, useStreamEvents } from '../api/sse';
+import { useWallMode } from '../hooks/useWallMode';
 import { BusinessImpactBar, StateBadge } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 
@@ -67,6 +68,7 @@ const LiveBrokStreamPanel: React.FC = () => {
 };
 
 export const TacticalOverviewPage: React.FC = () => {
+  const { wallMode, toggleWallMode } = useWallMode();
   const refetchInterval = useFallbackRefetchInterval(15_000);
   const { data: ov, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['overview'],
@@ -83,11 +85,30 @@ export const TacticalOverviewPage: React.FC = () => {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">Tactical Overview</h1>
-        <p className="text-sm text-slate-500 dark:text-slate-400">
-          Real-time health, root-cause separation, and business impact across all realms.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">Tactical Overview</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Real-time health, root-cause separation, and business impact across all realms.
+          </p>
+        </div>
+        <button
+          type="button"
+          aria-pressed={wallMode}
+          onClick={toggleWallMode}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+            wallMode
+              ? 'border-sky-500 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+              : 'border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+          }`}
+        >
+          {wallMode ? (
+            <Minimize2 className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+          {wallMode ? 'Exit Wall Mode' : 'Wall Mode'}
+        </button>
       </div>
 
       <QueryStateGuard

@@ -218,10 +218,6 @@ func TestExecute_TablesFiltersStatsAndFormats(t *testing.T) {
 	}
 }
 
-type narrowQueryStore struct {
-	QueryStore
-}
-
 func TestExecute_OperatorsHeadersCustomVarsLogAndStatus(t *testing.T) {
 	ctx := context.Background()
 	st := seedTestStore(t)
@@ -355,9 +351,9 @@ func TestExecute_OperatorsHeadersCustomVarsLogAndStatus(t *testing.T) {
 		t.Fatalf("unexpected status extended row: %#v", row)
 	}
 
-	// 8. log table backed by HistoryStore (and empty when store lacks HistoryStore).
+	// 8. log table backed by HistoryStore .
 	logRes, err := ExecuteWithOptions(ctx, st,
-		"GET log\nColumns: type host_name service_description state plugin_output\nSort: time asc\n",
+		"GET log\nColumns: type host_name service_description state plugin_output\nFilter: state != \nSort: time asc\n",
 		ExecuteOptions{Role: "admin"},
 	)
 	if err != nil || logRes.Count != 2 {
@@ -368,12 +364,6 @@ func TestExecute_OperatorsHeadersCustomVarsLogAndStatus(t *testing.T) {
 	}
 	if logRes.Rows[1][0] != "SERVICE ALERT" || logRes.Rows[1][2] != "Postgres" || logRes.Rows[1][4] != "slow query token=abc" {
 		t.Fatalf("unexpected second log row: %#v", logRes.Rows[1])
-	}
-
-	narrow := narrowQueryStore{QueryStore: st}
-	narrowLog, err := Execute(ctx, narrow, "GET log\nColumns: host_name\n")
-	if err != nil || narrowLog.Count != 0 {
-		t.Fatalf("narrow store without HistoryStore expected 0 log rows, got res=%+v err=%v", narrowLog, err)
 	}
 }
 

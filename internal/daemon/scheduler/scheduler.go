@@ -87,11 +87,14 @@ type Options struct {
 type configCatalog struct {
 	configHash       string
 	intervalLength   int
+	globalSettings   domain.GlobalSettings
 	userMacros       map[string]string
 	commands         map[string]domain.Command
 	contacts         map[string]domain.Contact
 	contactGrps      map[string]domain.ContactGroup
 	contactGrpPtrs   map[string]*domain.ContactGroup
+	hostGroups       map[string]domain.HostGroup
+	svcGroups        map[string]domain.ServiceGroup
 	notificationWays map[string]domain.NotificationWay
 	triggers         map[string]domain.Trigger
 	compiledTriggers map[string]*trigger.CompiledTrigger
@@ -103,6 +106,9 @@ type configCatalog struct {
 	svcDepsByDep     map[domain.ServiceKey][]domain.ServiceDependency
 	hostEscs         map[string][]domain.HostEscalation
 	svcEscs          map[domain.ServiceKey][]domain.ServiceEscalation
+	serviceParents   map[domain.ServiceKey][]domain.ServiceKey
+	hostChildren     map[string][]string
+	location         *time.Location // that use_timezone designates
 	checkMods        map[string]domain.CheckModulation
 	resultMods       map[string]domain.ResultModulation
 	biMods           map[string]domain.BusinessImpactModulation
@@ -129,23 +135,26 @@ type configCatalog struct {
 // annotations (downtimes, acknowledgements, comments). Guarded by Daemon.mu.
 type checkEngine struct {
 	checkQueue
+	downtimeBook
+	ackBook
+	operatorSettings
 
-	hosts                     map[string]*domain.HostStatus
-	svcs                      map[domain.ServiceKey]*domain.ServiceStatus
-	freshHosts                []string
-	freshSvcs                 []domain.ServiceKey
-	lastFreshnessTrigger      map[checkKey]time.Time
-	downtimes                 map[string]domain.Downtime
-	downtimesPeak             int
-	contactDowntimes          map[string]domain.ContactDowntime
-	contactDowntimesByContact map[string]map[string]struct{}
-	acks                      map[string]domain.Acknowledgement
-	acksByObj                 map[checkKey]map[string]struct{}
-	comments                  map[string]domain.Comment
-	activeHostDowntimes       map[string]int
-	activeSvcDowntimes        map[domain.ServiceKey]int
-	hasActiveDowntime         bool
-	checkWakeCh               chan struct{}
+	hosts                map[string]*domain.HostStatus
+	svcs                 map[domain.ServiceKey]*domain.ServiceStatus
+	comments             map[string]domain.Comment
+	counts               stateCounts
+	ids                  idSequence
+	freshHosts           []string
+	freshSvcs            []domain.ServiceKey
+	lastFreshnessTrigger map[checkKey]time.Time
+	lastHostFreshnessRun time.Time
+	lastSvcFreshnessRun  time.Time
+	lastNotifTimerCheck  time.Time
+	unservedWarnedAt     map[workRoute]time.Time
+	// blind are the objects checked without knowing their past, because neither the Brokers nor
+	// the register answered.
+	blind       map[checkKey]bool
+	checkWakeCh chan struct{}
 }
 
 // alertCoord owns notification queuing, distributed alert fencing ownership, degraded hydration
@@ -334,6 +343,7 @@ func New(opts Options) (*Daemon, error) {
 		configCatalog: configCatalog{
 			intervalLength:   1,
 			lastBIModMinute:  -1,
+			location:         time.UTC,
 			commands:         make(map[string]domain.Command),
 			contacts:         make(map[string]domain.Contact),
 			contactGrps:      make(map[string]domain.ContactGroup),
@@ -360,19 +370,19 @@ func New(opts Options) (*Daemon, error) {
 			dirtyGraphSvcs:   make(map[domain.ServiceKey]struct{}),
 		},
 		checkEngine: checkEngine{
-			checkQueue:                newCheckQueue(),
-			hosts:                     make(map[string]*domain.HostStatus),
-			svcs:                      make(map[domain.ServiceKey]*domain.ServiceStatus),
-			lastFreshnessTrigger:      make(map[checkKey]time.Time),
-			downtimes:                 make(map[string]domain.Downtime),
-			contactDowntimes:          make(map[string]domain.ContactDowntime),
-			contactDowntimesByContact: make(map[string]map[string]struct{}),
-			acks:                      make(map[string]domain.Acknowledgement),
-			acksByObj:                 make(map[checkKey]map[string]struct{}),
-			comments:                  make(map[string]domain.Comment),
-			activeHostDowntimes:       make(map[string]int),
-			activeSvcDowntimes:        make(map[domain.ServiceKey]int),
-			checkWakeCh:               make(chan struct{}),
+			checkQueue:           newCheckQueue(),
+			downtimeBook:         newDowntimeBook(),
+			ackBook:              newAckBook(),
+			operatorSettings:     newOperatorSettings(),
+			hosts:                make(map[string]*domain.HostStatus),
+			svcs:                 make(map[domain.ServiceKey]*domain.ServiceStatus),
+			comments:             make(map[string]domain.Comment),
+			counts:               newStateCounts(),
+			ids:                  newIDSequence(opts.Name),
+			lastFreshnessTrigger: make(map[checkKey]time.Time),
+			unservedWarnedAt:     make(map[workRoute]time.Time),
+			blind:                make(map[checkKey]bool),
+			checkWakeCh:          make(chan struct{}),
 		},
 		alertCoord: alertCoord{
 			alerts:       newAlertQueue(opts.MaxActionQueue),
@@ -631,44 +641,36 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 func (d *Daemon) tick() {
 	d.mu.Lock()
-	now := d.clk.Now()
+	fx := &effects{now: d.clk.Now()}
 	var (
-		pending    []pendingBrok
 		arbiterLog arbiterSilenceLog
+		unserved   []unservedTag
 	)
-	ops, unconfirmedLogs := d.expireHandedAlertsLocked(now, &pending)
+	ops, unconfirmedLogs := d.expireHandedAlertsLocked(fx.now, &fx.pending)
+	if d.register != nil {
+		d.register.record(ops)
+	}
 	if d.active {
-		arbiterLog = d.noteArbiterSilenceLocked(now)
+		arbiterLog = d.noteArbiterSilenceLocked(fx.now)
 		prevQueued := d.checkHeapCountLocked()
-		d.requeueExpiredCheckLeasesLocked(now)
+		d.requeueExpiredCheckLeasesLocked(fx.now)
 		if d.checkHeapCountLocked() > prevQueued {
 			d.notifyCheckWaitersLocked()
 		}
-		d.refreshDowntimesLocked(now, &pending)
-		d.refreshExpiredAcksLocked(now, &pending)
-		d.checkFreshnessLocked(now, &pending)
-		if len(d.biModHosts) > 0 || len(d.biModSvcs) > 0 {
-			curMin := now.Unix() / 60
-			if curMin != d.lastBIModMinute {
-				d.lastBIModMinute = curMin
-				d.refreshBIModulationsLocked(now, &pending)
-			}
-		}
+		d.refreshDowntimesLocked(fx, true)
+		d.expireAcksLocked(fx)
+		d.checkFreshnessLocked(fx)
+		d.checkNotificationTimersLocked(fx)
+		d.refreshBIModulationsLocked(fx)
+		unserved = d.findUnservedTagsLocked(fx.now)
 	}
 	d.shrinkHighChurnLocked()
-	d.syncQueueStatsLocked()
-	commit := d.beginBrokCommitLocked(pending)
-	d.mu.Unlock()
+	d.concludeAndUnlock(fx)
 
 	d.logArbiterSilence(arbiterLog)
 	d.logUnconfirmedAlerts(unconfirmedLogs)
-	d.finishBrokCommit(commit)
-	if d.register == nil {
-		return
-	}
-	d.register.record(ops)
-	d.writeRegister()
-	if !d.register.running.Load() {
+	d.logUnservedTags(unserved)
+	if d.register != nil && !d.register.running.Load() {
 		d.maybeSweepOutbox(d.register.bgCtx)
 	}
 }
@@ -712,16 +714,29 @@ func (d *Daemon) logArbiterSilence(ev arbiterSilenceLog) {
 		"since", ev.since, "alerts_held", ev.alertsHeld)
 }
 
-func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
-	if len(d.freshHosts) == 0 && len(d.freshSvcs) == 0 {
+// checkFreshnessLocked has the objects checked whose last result is too old.
+func (d *Daemon) checkFreshnessLocked(fx *effects) {
+	gs := &d.globalSettings
+	due := func(enabled bool, last time.Time, interval time.Duration) bool {
+		return enabled && (interval <= 0 || last.IsZero() || fx.now.Sub(last) >= interval)
+	}
+	var freshHosts []string
+	if len(d.freshHosts) > 0 && due(d.program.CheckHostFreshness, d.lastHostFreshnessRun, gs.HostFreshnessCheckInterval) {
+		freshHosts, d.lastHostFreshnessRun = d.freshHosts, fx.now
+	}
+	var freshSvcs []domain.ServiceKey
+	if len(d.freshSvcs) > 0 && due(d.program.CheckServiceFreshness, d.lastSvcFreshnessRun, gs.ServiceFreshnessCheckInterval) {
+		freshSvcs, d.lastSvcFreshnessRun = d.freshSvcs, fx.now
+	}
+	if freshHosts == nil && freshSvcs == nil {
 		return
 	}
 	candidates := evaluateFreshnessCandidates(&freshnessEvalInput{
-		now:                  now,
+		now:                  fx.now.Add(-max(gs.AdditionalFreshnessLatency, 0)),
 		activatedAt:          d.activatedAt,
 		startedAt:            d.startedAt,
-		freshHosts:           d.freshHosts,
-		freshSvcs:            d.freshSvcs,
+		freshHosts:           freshHosts,
+		freshSvcs:            freshSvcs,
 		hostCfg:              d.hostCfg,
 		hosts:                d.hosts,
 		svcCfg:               d.svcCfg,
@@ -733,25 +748,11 @@ func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 	if len(candidates) == 0 {
 		return
 	}
-	if d.lastFreshnessTrigger == nil {
-		d.lastFreshnessTrigger = make(map[checkKey]time.Time)
-	}
 	for _, c := range candidates {
-		d.lastFreshnessTrigger[c.key] = now
-		d.scheduleItemLocked(c.key.objectType, c.key.hostName, c.key.svcDesc, c.realm, now, true)
-		due := now
-		if c.key.objectType == domain.ObjectHost {
-			if st := d.hosts[c.key.hostName]; st != nil {
-				st.NextCheck = &due
-				st.UpdatedAt = now
-				*pending = append(*pending, d.prepareHostBrokLocked(st, now))
-			}
-		} else {
-			if st := d.svcs[domain.ServiceKey{HostName: c.key.hostName, Description: c.key.svcDesc}]; st != nil {
-				st.NextCheck = &due
-				st.UpdatedAt = now
-				*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
-			}
+		d.lastFreshnessTrigger[c.key] = fx.now
+		if cfg, ok := d.configLocked(c.key); ok {
+			d.scheduleLocked(c.key, cfg.route, fx.now, true)
+			d.publishStatusLocked(c.key, fx)
 		}
 	}
 	d.notifyCheckWaitersLocked()
@@ -795,21 +796,18 @@ func (d *Daemon) demoteLocked() {
 			configHash:      d.configHash,
 			intervalLength:  1,
 			lastBIModMinute: -1,
+			location:        time.UTC,
 			hostCfg:         make(map[string]domain.Host),
 			svcCfg:          make(map[domain.ServiceKey]domain.Service),
 		}
+		d.downtimeBook = newDowntimeBook()
+		d.ackBook = newAckBook()
+		d.operatorSettings = newOperatorSettings()
 		d.hosts = make(map[string]*domain.HostStatus)
 		d.svcs = make(map[domain.ServiceKey]*domain.ServiceStatus)
-		d.downtimes = make(map[string]domain.Downtime)
-		d.downtimesPeak = 0
-		d.contactDowntimes = make(map[string]domain.ContactDowntime)
-		d.contactDowntimesByContact = make(map[string]map[string]struct{})
-		d.acks = make(map[string]domain.Acknowledgement)
-		d.acksByObj = make(map[checkKey]map[string]struct{})
 		d.comments = make(map[string]domain.Comment)
-		d.activeHostDowntimes = make(map[string]int)
-		d.activeSvcDowntimes = make(map[domain.ServiceKey]int)
-		d.hasActiveDowntime = false
+		d.counts = newStateCounts()
+		d.blind = make(map[checkKey]bool)
 		d.dictSyncWarnAt = make(map[string]time.Time)
 		d.statHostCount.Store(0)
 		d.statServiceCount.Store(0)
@@ -822,16 +820,9 @@ func (d *Daemon) demoteLocked() {
 	d.syncQueueStatsLocked()
 }
 
-func (d *Daemon) noteDowntimesPeakLocked() {
-	if n := len(d.downtimes); n > d.downtimesPeak {
-		d.downtimesPeak = n
-	}
-}
-
 func (d *Daemon) shrinkHighChurnLocked() {
 	d.shrinkLocked()
 	d.alerts.shrink()
-	d.noteDowntimesPeakLocked()
 	if len(d.downtimes) == 0 && d.downtimesPeak > shrinkThreshold {
 		d.downtimes = make(map[string]domain.Downtime)
 		d.downtimesPeak = 0

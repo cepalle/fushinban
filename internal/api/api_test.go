@@ -659,19 +659,22 @@ func TestAPI_LivestatusSharedEngine(t *testing.T) {
 	}
 }
 
-type mockGlobalCmdBroker struct {
+// mockCommandRouter records the commands it is given.
+type mockCommandRouter struct {
 	mu   sync.Mutex
 	cmds []domain.ExternalCommand
 }
 
-func (m *mockGlobalCmdBroker) SendGlobalCommand(_ context.Context, cmd domain.ExternalCommand) error {
+func (m *mockCommandRouter) SubmitPassive(context.Context, rpc.PassiveCheckRequest) error { return nil }
+
+func (m *mockCommandRouter) SendCommand(_ context.Context, cmd domain.ExternalCommand) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cmds = append(m.cmds, cmd)
 	return nil
 }
 
-func (m *mockGlobalCmdBroker) snapshot() []domain.ExternalCommand {
+func (m *mockCommandRouter) snapshot() []domain.ExternalCommand {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]domain.ExternalCommand(nil), m.cmds...)
@@ -888,8 +891,8 @@ func TestAPI_ContactDowntimesAndRBAC(t *testing.T) {
 		LoginRateLimit: NewRateLimiter(100, time.Minute),
 		OIDC:           &OIDCConfig{},
 	})
-	mockGlobal := &mockGlobalCmdBroker{}
-	srv.globalCmds = mockGlobal
+	router := &mockCommandRouter{}
+	srv.commands = router
 	_, opTok, viewerTok := seedTestUsers(t, srv, st)
 	handler := srv.Handler()
 
@@ -961,7 +964,7 @@ func TestAPI_ContactDowntimesAndRBAC(t *testing.T) {
 		t.Fatalf("cancel contact downtime failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	cmds := mockGlobal.snapshot()
+	cmds := router.snapshot()
 	if len(cmds) != 2 {
 		t.Fatalf("expected 2 global commands dispatched, got %d", len(cmds))
 	}
@@ -1046,8 +1049,6 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 		LoginRateLimit: NewRateLimiter(100, time.Minute),
 		OIDC:           &OIDCConfig{},
 	})
-	mockGlobal := &mockGlobalCmdBroker{}
-	srv.globalCmds = mockGlobal
 	_, opTok, viewerTok := seedTestUsers(t, srv, st)
 	handler := srv.Handler()
 
@@ -1110,7 +1111,7 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 		t.Fatalf("unexpected raw contact downtime response: %+v", rawResp)
 	}
 
-	// Hostless cancel downtime -> routes to globalCommandBroker.
+	// A hostless cancel goes to every scheduler.
 	rec = doAPIReq(handler, http.MethodPost, "/api/v1/commands/raw", opTok, map[string]string{
 		"command": "DEL_HOST_DOWNTIME;dt-77",
 	})
@@ -1119,24 +1120,22 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 	}
 
 	mu.Lock()
-	gotSched := len(schedCmds)
+	gotSched := slices.Clone(schedCmds)
 	gotPassive := len(passiveReqs)
 	var firstPassive rpc.PassiveCheckRequest
 	if gotPassive > 0 {
 		firstPassive = passiveReqs[0]
 	}
 	mu.Unlock()
-	if gotSched != 1 || gotPassive != 1 {
-		t.Fatalf("expected 1 scheduler cmd & 1 passive check, got sched=%d passive=%d", gotSched, gotPassive)
+	if len(gotSched) != 3 || gotPassive != 1 {
+		t.Fatalf("expected 3 scheduler commands & 1 passive check, got sched=%+v passive=%d", gotSched, gotPassive)
+	}
+	if gotSched[1].Kind != domain.CmdScheduleContactDowntime || gotSched[2].Kind != domain.CmdCancelDowntime {
+		t.Fatalf("unexpected global commands: %+v", gotSched[1:])
 	}
 	if firstPassive.HostName != "web-01" || firstPassive.ServiceDesc != "HTTP" || firstPassive.ExitCode != 2 || firstPassive.PerfdataRaw != "latency=420ms" {
 		t.Fatalf("unexpected passive check payload: %+v", firstPassive)
 	}
-	globalCmds := mockGlobal.snapshot()
-	if len(globalCmds) != 2 || globalCmds[0].Kind != domain.CmdScheduleContactDowntime || globalCmds[1].Kind != domain.CmdCancelDowntime {
-		t.Fatalf("unexpected global commands: %+v", globalCmds)
-	}
-
 	audits, _ := st.ListAudit(ctx, store.HistoryFilter{Limit: 20})
 	rawAuditCount := 0
 	for _, a := range audits {

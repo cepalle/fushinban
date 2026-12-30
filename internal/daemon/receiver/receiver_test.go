@@ -1314,7 +1314,7 @@ func TestReceiver_HostgroupDowntimeAndHostlessBroadcast(t *testing.T) {
 			rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 		})))
 	}
-	schedA := makeSched(http.StatusBadRequest)
+	schedA := makeSched(http.StatusNotFound)
 	defer schedA.Close()
 	schedB := makeSched(http.StatusOK)
 	defer schedB.Close()

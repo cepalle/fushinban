@@ -80,17 +80,26 @@ type failoverTransition struct {
 }
 
 type pushJob struct {
-	name string
-	role domain.DaemonRole
-	url  string
-	req  rpc.PushConfigRequest
-	want pushedConfig
+	name        string
+	role        domain.DaemonRole
+	url         string
+	dataTimeout time.Duration
+	req         rpc.PushConfigRequest
+	want        pushedConfig
 }
 
 type pingTarget struct {
-	name      string
-	url       string
-	isArbiter bool
+	name        string
+	url         string
+	isArbiter   bool
+	dataTimeout time.Duration
+}
+
+func effectiveSatelliteTimeout(defaultTO, dataTO time.Duration) time.Duration {
+	if dataTO > 0 {
+		return dataTO
+	}
+	return defaultTO
 }
 
 type pingOutcome struct {
@@ -445,6 +454,7 @@ func evaluateFailover(sats map[string]satState, cfg *config.CompiledConfig, maxM
 		return groupKeys[i].realm < groupKeys[j].realm
 	})
 
+	uncovered := make(map[groupKey]int)
 	for _, k := range groupKeys {
 		members := groups[k]
 		sort.Slice(members, func(i, j int) bool { return members[i].cfg.Name < members[j].cfg.Name })
@@ -490,6 +500,9 @@ func evaluateFailover(sats map[string]satState, cfg *config.CompiledConfig, maxM
 		for i := 0; i < len(healthySpares) && i < neededSpares; i++ {
 			promoteSpares[healthySpares[i].cfg.Name] = true
 		}
+		if neededSpares > len(promoteSpares) {
+			uncovered[k] = neededSpares - len(promoteSpares)
+		}
 
 		for _, m := range members {
 			if m.cfg.Spare {
@@ -497,6 +510,40 @@ func evaluateFailover(sats map[string]satState, cfg *config.CompiledConfig, maxM
 			} else {
 				want[m.cfg.Name] = primaryWantActive[m.cfg.Name]
 			}
+		}
+	}
+
+	// Sub-realm spare inheritance: if a (role, realm) group still has uncovered unhealthy
+	// primaries, promote healthy idle spares with ManageSubRealms=true from ancestor realms.
+	for _, k := range groupKeys {
+		need := uncovered[k]
+		if need <= 0 {
+			continue
+		}
+		selfRealm := normalizedRealm(cfg, k.realm)
+		ancestors := realmAncestors(cfg, k.realm)
+		var candidates []satState
+		for _, sat := range sats {
+			if sat.cfg.Role != k.role || !sat.cfg.Spare || !sat.healthy || !sat.cfg.ManageSubRealms {
+				continue
+			}
+			if want[sat.cfg.Name] {
+				continue
+			}
+			satRealm := normalizedRealm(cfg, sat.cfg.Realm)
+			if satRealm == selfRealm || !ancestors[satRealm] {
+				continue
+			}
+			candidates = append(candidates, sat)
+		}
+		sort.Slice(candidates, func(i, j int) bool {
+			if candidates[i].active != candidates[j].active {
+				return candidates[i].active
+			}
+			return candidates[i].cfg.Name < candidates[j].cfg.Name
+		})
+		for i := 0; i < len(candidates) && i < need; i++ {
+			want[candidates[i].cfg.Name] = true
 		}
 	}
 
@@ -748,9 +795,10 @@ func buildPhase1DemoteJobs(
 			continue
 		}
 		demoteJobs = append(demoteJobs, pushJob{
-			name: sat.cfg.Name,
-			role: sat.cfg.Role,
-			url:  urls.baseURL(sat.cfg.Name, sat.cfg.Address, sat.cfg.Port),
+			name:        sat.cfg.Name,
+			role:        sat.cfg.Role,
+			url:         urls.baseURL(sat.cfg.Name, sat.cfg.Address, sat.cfg.Port),
+			dataTimeout: sat.cfg.DataTimeout,
 			req: rpc.PushConfigRequest{
 				ConfigHash:        cfgHash,
 				Active:            false,
@@ -1051,6 +1099,9 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 			SchedulerEpoch:    want.schedEpoch,
 			SoleScheduler:     want.sole,
 		}
+		if sat.cfg.Role == domain.RoleReceiver {
+			req.MaxCheckResultFileAge = in.cfg.GlobalSettings.MaxCheckResultFileAge
+		}
 		if sat.cfg.Role == domain.RoleScheduler && sat.active {
 			if slice, ok := slicesOf()[sat.cfg.Name]; ok {
 				sl := slice
@@ -1058,11 +1109,12 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 			}
 		}
 		job := pushJob{
-			name: sat.cfg.Name,
-			role: sat.cfg.Role,
-			url:  in.urls.baseURL(sat.cfg.Name, sat.cfg.Address, sat.cfg.Port),
-			req:  req,
-			want: want,
+			name:        sat.cfg.Name,
+			role:        sat.cfg.Role,
+			url:         in.urls.baseURL(sat.cfg.Name, sat.cfg.Address, sat.cfg.Port),
+			dataTimeout: sat.cfg.DataTimeout,
+			req:         req,
+			want:        want,
 		}
 		switch sat.cfg.Role {
 		case domain.RoleBroker:

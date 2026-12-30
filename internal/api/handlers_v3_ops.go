@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/extcmd"
@@ -24,16 +25,71 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
+var (
+	errBrokerNotConfigured = errors.New("broker is not configured")
+	errInvalidCommand      = errors.New("invalid command")
+)
+
 func (s *Server) configFileClient() ConfigFileBroker {
 	return s.configFiles
 }
 
-func (s *Server) sendGlobalCommand(ctx context.Context, cmd domain.ExternalCommand) error {
-	if s.globalCmds != nil {
-		return s.globalCmds.SendGlobalCommand(ctx, cmd)
+// sendCommand carries out a command on behalf of a user, provided it stays within reach.
+func (s *Server) sendCommand(ctx context.Context, scope *catalog.Scope, actor string, cmd domain.ExternalCommand) error {
+	if cmd.Kind == domain.CmdProcessFile {
+		return domain.ErrProcessFileSource
 	}
+	if err := s.authorize(ctx, scope, &cmd); err != nil {
+		return err
+	}
+	cmd.Author = actor // always the authenticated user, whatever the command says
+	if cmd.Timestamp.IsZero() {
+		cmd.Timestamp = time.Now().UTC()
+	}
+	return s.dispatchCommand(ctx, cmd)
+}
+
+// runRawCommand carries out a command written the Nagios way.
+func (s *Server) runRawCommand(ctx context.Context, scope *catalog.Scope, actor, line string) (domain.ExternalCommand, error) {
+	cmd, err := extcmd.ParseExternalCommand(line, actor)
+	if err != nil {
+		return cmd, fmt.Errorf("%w: %w", errInvalidCommand, err)
+	}
+	if err := s.sendCommand(ctx, scope, actor, cmd); err != nil {
+		return cmd, err
+	}
+	target := string(cmd.Kind)
+	switch {
+	case cmd.HostName != "":
+		target = targetLabel(cmd.ObjectType, cmd.HostName, cmd.ServiceDesc)
+	case cmd.ContactName != "":
+		target = cmd.ContactName
+	case cmd.TargetID != "":
+		target = cmd.TargetID
+	}
+	s.audit(ctx, actor, "RAW_EXTERNAL_COMMAND", target, mustJSON(map[string]any{
+		"parsed_kind": string(cmd.Kind),
+		"command":     redact.SecretOutputString(strings.TrimSpace(line)),
+	}))
+	return cmd, nil
+}
+
+// dispatchCommand hands a parsed command over to the Broker, which knows who must see it.
+func (s *Server) dispatchCommand(ctx context.Context, cmd domain.ExternalCommand) error {
 	if s.commands == nil {
-		return errors.New("broker is not configured")
+		return errBrokerNotConfigured
+	}
+	if cmd.Kind == domain.CmdPassiveCheckResult {
+		return s.commands.SubmitPassive(ctx, rpc.PassiveCheckRequest{
+			HostName:    cmd.HostName,
+			ServiceDesc: cmd.ServiceDesc,
+			ExitCode:    cmd.ExitCode,
+			Output:      cmd.Output,
+			LongOutput:  cmd.LongOutput,
+			PerfdataRaw: cmd.PerfdataRaw,
+			TimedOut:    cmd.TimedOut,
+			Author:      cmd.Author,
+		})
 	}
 	return s.commands.SendCommand(ctx, cmd)
 }
@@ -295,6 +351,7 @@ func (s *Server) handleListContactDowntimes(w http.ResponseWriter, r *http.Reque
 		s.writeInternalError(w, r, "list contact downtimes failed", err)
 		return
 	}
+	items = contactDowntimesInScope(scopeOf(r), items)
 	items = redactContactDowntimesForRole(items, currentRole(r))
 	writeJSON(w, http.StatusOK, nonNilSlice(items))
 }
@@ -315,7 +372,6 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "contact_name is required")
 		return
 	}
-
 	now := time.Now().UTC()
 	start := now
 	if req.StartTime != nil {
@@ -330,22 +386,15 @@ func (s *Server) handleScheduleContactDowntime(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	actor := currentActor(r)
 	cmd := domain.ExternalCommand{
 		Kind:        domain.CmdScheduleContactDowntime,
 		ContactName: req.ContactName,
-		Author:      actor,
 		Comment:     req.Comment,
 		StartTime:   &start,
 		EndTime:     &end,
 		Timestamp:   now,
 	}
-	if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-		s.writeCommandError(w, r, "schedule contact downtime failed", err)
-		return
-	}
-	s.audit(r.Context(), actor, string(domain.CmdScheduleContactDowntime), req.ContactName, mustJSON(req))
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	s.executeCommand(w, r, cmd, req.ContactName, req, "schedule contact downtime failed")
 }
 
 func (s *Server) handleCancelContactDowntime(w http.ResponseWriter, r *http.Request) {
@@ -354,19 +403,8 @@ func (s *Server) handleCancelContactDowntime(w http.ResponseWriter, r *http.Requ
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "downtime id is required")
 		return
 	}
-	actor := currentActor(r)
-	cmd := domain.ExternalCommand{
-		Kind:      domain.CmdCancelContactDowntime,
-		TargetID:  id,
-		Author:    actor,
-		Timestamp: time.Now().UTC(),
-	}
-	if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-		s.writeCommandError(w, r, "cancel contact downtime failed", err)
-		return
-	}
-	s.audit(r.Context(), actor, string(domain.CmdCancelContactDowntime), id, nil)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	cmd := domain.ExternalCommand{Kind: domain.CmdCancelContactDowntime, TargetID: id}
+	s.executeCommand(w, r, cmd, id, nil, "cancel contact downtime failed")
 }
 
 // --- Classic Nagios/Shinken Raw External Command ---
@@ -379,63 +417,11 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 		writeDecodeError(w, r, err)
 		return
 	}
-	actor := currentActor(r)
-	cmd, err := extcmd.ParseExternalCommand(req.Command, actor)
+	cmd, err := s.runRawCommand(r.Context(), scopeOf(r), currentActor(r), req.Command)
 	if err != nil {
-		writeProblemReq(w, r, http.StatusBadRequest, "invalid_command", err.Error())
+		s.writeCommandError(w, r, "raw command dispatch failed", err)
 		return
 	}
-	// Always bind Author unconditionally to the authenticated actor to prevent author spoofing.
-	cmd.Author = actor
-
-	switch {
-	case cmd.Kind == domain.CmdPassiveCheckResult:
-		if s.commands == nil {
-			writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
-			return
-		}
-		if err := s.commands.SubmitPassive(r.Context(), rpc.PassiveCheckRequest{
-			HostName:    cmd.HostName,
-			ServiceDesc: cmd.ServiceDesc,
-			ExitCode:    cmd.ExitCode,
-			Output:      cmd.Output,
-			LongOutput:  cmd.LongOutput,
-			PerfdataRaw: cmd.PerfdataRaw,
-			Author:      actor,
-		}); err != nil {
-			s.writeCommandError(w, r, "raw passive check submission failed", err)
-			return
-		}
-	case cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdCancelContactDowntime || cmd.HostName == "":
-		if err := s.sendGlobalCommand(r.Context(), cmd); err != nil {
-			s.writeCommandError(w, r, "raw global command failed", err)
-			return
-		}
-	default:
-		if s.commands == nil {
-			writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
-			return
-		}
-		if err := s.commands.SendCommand(r.Context(), cmd); err != nil {
-			s.writeCommandError(w, r, "raw command dispatch failed", err)
-			return
-		}
-	}
-
-	target := string(cmd.Kind)
-	switch {
-	case cmd.HostName != "":
-		target = targetLabel(cmd.ObjectType, cmd.HostName, cmd.ServiceDesc)
-	case cmd.ContactName != "":
-		target = cmd.ContactName
-	case cmd.TargetID != "":
-		target = cmd.TargetID
-	}
-
-	s.audit(r.Context(), actor, "RAW_EXTERNAL_COMMAND", target, mustJSON(map[string]any{
-		"parsed_kind": string(cmd.Kind),
-		"command":     redact.SecretOutputString(strings.TrimSpace(req.Command)),
-	}))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"parsed_kind": string(cmd.Kind),

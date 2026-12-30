@@ -27,9 +27,13 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	nscaCfg := addNSCAFlags(fs)
 	notifierCfg := addNotifierFlags(fs)
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
+	checkResultPath := fs.String("check-result-path", envStr("SHINKEN_CHECK_RESULT_PATH", ""), "optional Nagios check_result_path spool directory to watch")
+	querySocket := fs.String("query-socket", envStr("SHINKEN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path (nagios.qh)")
 	rpcBase := fs.Int("rpc-base-port", envInt("SHINKEN_RPC_BASE_PORT", 17770), "base loopback RPC port (0=ephemeral)")
 	retCfg := addRetentionFlags(fs)
 	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "poller worker count")
+	pollerTags := fs.String("poller-tags", envStr("SHINKEN_POLLER_TAGS", ""), "comma-separated poller_tag values for the embedded poller")
+	reactionnerTags := fs.String("reactionner-tags", envStr("SHINKEN_REACTIONNER_TAGS", ""), "comma-separated reactionner_tag values for the embedded reactionner")
 	plugCfg := addPluginExecutionFlags(fs)
 	pprofCfg := addPprofFlags(fs)
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
@@ -101,6 +105,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		TLS:                        *rpcSec.TLS,
 		AuthOptions:                authOpts,
 		LivestatusAddr:             lsCfg.Addr,
+		LivestatusSocket:           lsCfg.SocketPath,
 		LivestatusAllowedCIDRs:     lsAllowedCIDRs,
 		LivestatusTLSConfig:        lsTLS,
 		NSCAAddr:                   nscaCfg.Addr,
@@ -109,7 +114,9 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		NSCAAllowedCIDRs:           nscaAllowedCIDRs,
 		NSCATLSConfig:              nscaTLS,
 		NSCAAllowInsecure:          nscaCfg.AllowInsecureNSCA,
+		NSCALegacyStaticXORIV:      nscaCfg.LegacyStaticXORIV,
 		CommandFile:                *cmdFile,
+		CheckResultPath:            *checkResultPath,
 		ArbiterURLs:                splitCSV(*arbURLsRaw),
 		EnabledModules:             enabledModules,
 		ModuleConfigs:              moduleConfigs,
@@ -119,6 +126,8 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		Version:                    version,
 		RPCBasePort:                *rpcBase,
 		Workers:                    *workers,
+		PollerTags:                 splitCSV(*pollerTags),
+		ReactionnerTags:            splitCSV(*reactionnerTags),
 		AllowExternalPlugins:       plugCfg.AllowExternal,
 		AllowedPluginDir:           plugCfg.PluginDir,
 		CredentialsDir:             plugCfg.CredentialsDir,
@@ -171,11 +180,23 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		httpServers = append(httpServers, *pprofSrv)
 	}
 
+	var auxListeners []managedAuxListener
+	if qhAux := setupQueryHandlerAuxListener(*querySocket, aio.Broker, logger); qhAux != nil {
+		auxListeners = append(auxListeners, *qhAux)
+	}
+
 	return runOrderedLifecycle(
 		ctx,
 		httpServers,
-		nil,
-		aio.Run,
+		auxListeners,
+		func(runCtx context.Context) error {
+			stopSIGHUP := startSIGHUPReloader(runCtx, logger, func(rCtx context.Context) (string, error) {
+				resp, rErr := aio.Arbiter.Reload(rCtx)
+				return resp.Message, rErr
+			})
+			defer stopSIGHUP()
+			return aio.Run(runCtx)
+		},
 		nil,
 		defaultShutdownTimeout,
 	)

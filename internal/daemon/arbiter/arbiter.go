@@ -849,6 +849,8 @@ func (d *Daemon) ConfigObjects() map[string]any {
 		"hash":                        snap.cfg.Hash,
 		"source":                      snap.cfg.Source,
 		"loaded_at":                   snap.loadedAt,
+		"settings":                    snap.cfg.GlobalSettings,
+		"interval_length":             snap.cfg.IntervalLength,
 		"counts":                      counts,
 		"hosts":                       snap.hosts,
 		"services":                    snap.services,

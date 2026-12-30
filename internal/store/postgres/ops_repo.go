@@ -23,22 +23,53 @@ func (s *Store) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
 }
 
 func upsertDowntimeExec(ctx context.Context, execFn execFunc, d domain.Downtime) error {
-	if !d.EndTime.After(d.StartTime) {
-		return fmt.Errorf("%w: downtime end_time must be after start_time", store.ErrValidation)
+	d, err := store.PrepareDowntime(d, time.Now().UTC())
+	if err != nil {
+		return err
 	}
-	created := d.CreatedAt
-	if created.IsZero() {
-		created = time.Now().UTC()
+	var expiresAt *time.Time
+	if end := d.ExpiresAt(); !end.Equal(d.EndTime) {
+		expiresAt = &end
 	}
 	pg := textenc.SanitizeUTF8
-	_, err := execFn(ctx, `
-		INSERT INTO downtimes (id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+	_, err = execFn(ctx, `
+		INSERT INTO downtimes (
+			id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at,
+			fixed, duration_ns, trigger_id, triggered_by, started_at, propagated, expires_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
 		ON CONFLICT (id) DO UPDATE SET
 			active=EXCLUDED.active, cancelled=EXCLUDED.cancelled,
-			start_time=EXCLUDED.start_time, end_time=EXCLUDED.end_time, comment=EXCLUDED.comment
-	`, pg(d.ID), string(d.ObjectType), pg(d.HostName), pg(d.ServiceDesc), pg(d.Author), pg(d.Comment), d.StartTime, d.EndTime, d.Active, d.Cancelled, created)
+			start_time=EXCLUDED.start_time, end_time=EXCLUDED.end_time, comment=EXCLUDED.comment,
+			fixed=EXCLUDED.fixed, duration_ns=EXCLUDED.duration_ns, trigger_id=EXCLUDED.trigger_id,
+			triggered_by=EXCLUDED.triggered_by, started_at=EXCLUDED.started_at,
+			propagated=EXCLUDED.propagated, expires_at=EXCLUDED.expires_at
+	`, pg(d.ID), string(d.ObjectType), pg(d.HostName), pg(d.ServiceDesc), pg(d.Author), pg(d.Comment), d.StartTime, d.EndTime, d.Active, d.Cancelled, d.CreatedAt,
+		d.Fixed, int64(d.Duration), d.TriggerID, pg(d.TriggeredBy), d.StartedAt, d.Propagated, expiresAt)
 	return mapPGError(err)
+}
+
+const (
+	downtimeSelectSQL = `
+		SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at,
+			fixed, duration_ns, trigger_id, triggered_by, started_at, propagated
+		FROM downtimes`
+	// downtimePendingSQL keeps the downtimes that are running or still to come.
+	downtimePendingSQL = "cancelled = FALSE AND COALESCE(expires_at, end_time) > NOW()"
+)
+
+func scanDowntimes(rows pgx.Rows, out []domain.Downtime) ([]domain.Downtime, error) {
+	defer rows.Close()
+	for rows.Next() {
+		var d domain.Downtime
+		var obj string
+		if err := rows.Scan(&d.ID, &obj, &d.HostName, &d.ServiceDesc, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt,
+			&d.Fixed, &d.Duration, &d.TriggerID, &d.TriggeredBy, &d.StartedAt, &d.Propagated); err != nil {
+			return nil, err
+		}
+		d.ObjectType = domain.ObjectType(obj)
+		out = append(out, d)
+	}
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error) {
@@ -56,9 +87,9 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 		conds = append(conds, "service_desc = "+arg(pg(serviceDesc)))
 	}
 	if activeOnly {
-		conds = append(conds, "cancelled = FALSE AND end_time > NOW()")
+		conds = append(conds, downtimePendingSQL)
 	}
-	sql := "SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at FROM downtimes"
+	sql := downtimeSelectSQL
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
@@ -68,18 +99,7 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 	if err != nil {
 		return nil, mapPGError(err)
 	}
-	defer rows.Close()
-	var out []domain.Downtime
-	for rows.Next() {
-		var d domain.Downtime
-		var obj string
-		if err := rows.Scan(&d.ID, &obj, &d.HostName, &d.ServiceDesc, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt); err != nil {
-			return nil, err
-		}
-		d.ObjectType = domain.ObjectType(obj)
-		out = append(out, d)
-	}
-	return out, mapPGError(rows.Err())
+	return scanDowntimes(rows, nil)
 }
 
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
@@ -487,38 +507,16 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 	for _, chunk := range hostChunks {
 		var rows pgx.Rows
 		if len(chunk) > 0 {
-			rows, err = tx.Query(ctx, `
-				SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
-				FROM downtimes
-				WHERE cancelled = FALSE AND end_time > NOW() AND host_name = ANY($1)
-				ORDER BY start_time DESC, id ASC
-			`, chunk)
+			rows, err = tx.Query(ctx, downtimeSelectSQL+" WHERE "+downtimePendingSQL+" AND host_name = ANY($1) ORDER BY start_time DESC, id ASC", chunk)
 		} else {
-			rows, err = tx.Query(ctx, `
-				SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
-				FROM downtimes
-				WHERE cancelled = FALSE AND end_time > NOW()
-				ORDER BY start_time DESC, id ASC
-			`)
+			rows, err = tx.Query(ctx, downtimeSelectSQL+" WHERE "+downtimePendingSQL+" ORDER BY start_time DESC, id ASC")
 		}
 		if err != nil {
 			return snap, mapPGError(err)
 		}
-		for rows.Next() {
-			var d domain.Downtime
-			var obj string
-			if scanErr := rows.Scan(&d.ID, &obj, &d.HostName, &d.ServiceDesc, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt); scanErr != nil {
-				rows.Close()
-				return snap, scanErr
-			}
-			d.ObjectType = domain.ObjectType(obj)
-			snap.Downtimes = append(snap.Downtimes, d)
+		if snap.Downtimes, err = scanDowntimes(rows, snap.Downtimes); err != nil {
+			return snap, err
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return snap, mapPGError(err)
-		}
-		rows.Close()
 	}
 	if len(hostChunks) > 1 && len(snap.Downtimes) > 1 {
 		sort.Slice(snap.Downtimes, func(i, j int) bool {
@@ -641,7 +639,64 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 	}
 	rows.Close()
 
+	for _, chunk := range hostChunks {
+		sql, args := overrideSelectSQL+" WHERE NOT removed AND host_name <> ''", []any(nil)
+		if len(chunk) > 0 {
+			sql, args = sql+" AND host_name = ANY($1)", []any{chunk}
+		}
+		if snap.Overrides, err = queryOverrides(ctx, tx, snap.Overrides, sql, args...); err != nil {
+			return snap, err
+		}
+	}
+	// The overrides of contacts and of the whole installation belong to every Scheduler.
+	if snap.Overrides, err = queryOverrides(ctx, tx, snap.Overrides, overrideSelectSQL+" WHERE NOT removed AND host_name = ''"); err != nil {
+		return snap, err
+	}
 	return snap, nil
+}
+
+const overrideSelectSQL = `
+	SELECT scope, host_name, service_desc, contact_name, attribute, value, author, removed, updated_at
+	FROM runtime_overrides`
+
+func queryOverrides(ctx context.Context, q rowQuerier, out []domain.RuntimeOverride, sql string, args ...any) ([]domain.RuntimeOverride, error) {
+	rows, err := q.Query(ctx, sql+" ORDER BY scope, host_name, service_desc, contact_name, attribute", args...)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var o domain.RuntimeOverride
+		if err := rows.Scan(&o.Scope, &o.HostName, &o.ServiceDesc, &o.ContactName, &o.Attribute, &o.Value, &o.Author, &o.Removed, &o.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, mapPGError(rows.Err())
+}
+
+func (s *Store) ListProgramOverrides(ctx context.Context) ([]domain.RuntimeOverride, error) {
+	return queryOverrides(ctx, s.pool, nil, overrideSelectSQL+" WHERE NOT removed AND scope = $1", string(domain.ScopeProgram))
+}
+
+func (s *Store) UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error {
+	return upsertRuntimeOverrideExec(ctx, s.pool.Exec, o)
+}
+
+func upsertRuntimeOverrideExec(ctx context.Context, execFn execFunc, o domain.RuntimeOverride) error {
+	o, err := store.PrepareOverride(o, time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	pg := textenc.SanitizeUTF8
+	_, err = execFn(ctx, `
+		INSERT INTO runtime_overrides (scope, host_name, service_desc, contact_name, attribute, value, author, removed, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+		ON CONFLICT (scope, host_name, service_desc, contact_name, attribute) DO UPDATE SET
+			value=EXCLUDED.value, author=EXCLUDED.author, removed=EXCLUDED.removed, updated_at=EXCLUDED.updated_at
+		WHERE EXCLUDED.updated_at >= runtime_overrides.updated_at
+	`, string(o.Scope), pg(o.HostName), pg(o.ServiceDesc), pg(o.ContactName), pg(string(o.Attribute)), pg(o.Value), pg(o.Author), o.Removed, o.UpdatedAt)
+	return mapPGError(err)
 }
 
 func (s *Store) UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error {

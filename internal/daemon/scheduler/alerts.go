@@ -54,28 +54,50 @@ func alertKey(req *domain.NotificationRequest, number int, incident *time.Time) 
 	return key + "|" + req.ID
 }
 
-// raiseAlertLocked queues an alert. The caller passes raised to recordRaisedLocked before it
-// releases d.mu.
-func (d *Daemon) raiseAlertLocked(req domain.NotificationRequest, number int, incident *time.Time, now time.Time, raised *[]*queuedAlert) {
-	a := &queuedAlert{entry: domain.OutboxEntry{
-		ID:             req.ID,
-		IdempotencyKey: alertKey(&req, number, incident),
-		SchedulerName:  d.opts.Name,
-		Request:        req,
-		MaxAttempts:    d.opts.MaxNotificationAttempts,
-		NextAttemptAt:  now,
-		Status:         domain.OutboxPending,
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		HostTerm:       d.hostTermLocked(req.HostName),
-	}}
+// raiseAlertLocked queues an alert, which concludeAndUnlock then has recorded.
+func (d *Daemon) raiseAlertLocked(req domain.NotificationRequest, number int, incident *time.Time, fx *effects) {
+	now := fx.now
+	a := &queuedAlert{
+		entry: domain.OutboxEntry{
+			ID:             req.ID,
+			IdempotencyKey: alertKey(&req, number, incident),
+			SchedulerName:  d.opts.Name,
+			Request:        req,
+			MaxAttempts:    d.opts.MaxNotificationAttempts,
+			NextAttemptAt:  now,
+			Status:         domain.OutboxPending,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			HostTerm:       d.hostTermLocked(req.HostName),
+		},
+	}
 	if !d.pushAlertLocked(a) {
 		a.shed = true
 	}
-	*raised = append(*raised, a)
+	fx.raised = append(fx.raised, a)
+}
+
+// alertRouteLocked tells which Reactionners may send the alerts of an object.
+func (d *Daemon) alertRouteLocked(req *domain.NotificationRequest) workRoute {
+	if s, ok := d.svcCfg[domain.ServiceKey{HostName: req.HostName, Description: req.ServiceDesc}]; ok {
+		return newWorkRoute(s.Realm, s.ReactionnerTag)
+	}
+	if h, ok := d.hostCfg[req.HostName]; ok {
+		return newWorkRoute(h.Realm, h.ReactionnerTag)
+	}
+	return newWorkRoute(req.Realm, "")
+}
+
+// putBackAlertsLocked queues again alerts that did not leave.
+func (d *Daemon) putBackAlertsLocked(alerts ...*queuedAlert) {
+	for _, a := range alerts {
+		a.route = d.alertRouteLocked(&a.entry.Request)
+	}
+	d.forgetSupersededLocked(d.alerts.putBack(alerts...)...)
 }
 
 func (d *Daemon) pushAlertLocked(a *queuedAlert) bool {
+	a.route = d.alertRouteLocked(&a.entry.Request)
 	superseded, ok := d.alerts.push(a)
 	d.forgetSupersededLocked(superseded)
 	if !ok {
@@ -243,7 +265,12 @@ func (d *Daemon) LeaseActions(reactionnerName string, max int) []domain.Notifica
 
 // LeaseActionsForRealm hands up to max alerts matching realm to a Reactionner.
 func (d *Daemon) LeaseActionsForRealm(reactionnerName, realm string, max int) []domain.NotificationRequest {
-	return d.leaseActions(context.Background(), rpc.LeaseActionsRequest{ReactionnerName: reactionnerName, Realm: realm, Max: max})
+	return d.LeaseActionsForRealmAndTags(reactionnerName, realm, nil, max)
+}
+
+// LeaseActionsForRealmAndTags hands up to max alerts matching realm and worker tags to a Reactionner.
+func (d *Daemon) LeaseActionsForRealmAndTags(reactionnerName, realm string, tags []string, max int) []domain.NotificationRequest {
+	return d.leaseActions(context.Background(), rpc.LeaseActionsRequest{ReactionnerName: reactionnerName, Realm: realm, Tags: tags, Max: max})
 }
 
 func (d *Daemon) leaseActions(ctx context.Context, req rpc.LeaseActionsRequest) []domain.NotificationRequest {
@@ -266,7 +293,7 @@ func (d *Daemon) leaseActions(ctx context.Context, req rpc.LeaseActionsRequest) 
 		d.mu.Unlock()
 		return out
 	}
-	batch := d.alerts.pop(req.Realm, limit-len(out), now)
+	batch := d.alerts.popWithTags(req.Realm, req.Tags, limit-len(out), now)
 	for _, a := range batch {
 		a.entry.Attempts++
 	}
@@ -326,7 +353,7 @@ func (d *Daemon) leaseActions(ctx context.Context, req rpc.LeaseActionsRequest) 
 			}
 			back[i] = rq.alert
 		}
-		d.forgetSupersededLocked(d.alerts.putBack(back...)...)
+		d.putBackAlertsLocked(back...)
 	}
 	d.syncQueueStatsLocked()
 	d.mu.Unlock()
@@ -443,7 +470,7 @@ func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
 		rm.alert.notBefore = rm.notBefore
 		if rm.requeue {
 			rm.alert.entry.HostTerm = rm.hostTerm
-			d.forgetSupersededLocked(d.alerts.putBack(rm.alert)...)
+			d.putBackAlertsLocked(rm.alert)
 		}
 	}
 	if plan.stats.stale > 0 {

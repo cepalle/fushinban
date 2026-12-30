@@ -294,6 +294,9 @@ func (p *placement) groupHosts(c *CompiledConfig, poolOf func(string) *scheduler
 		}, sdCopy.DependentHostName, sdCopy.HostName)
 	}
 	for _, svc := range c.Services {
+		for _, parent := range svc.Parents {
+			link(func() string { return "service:" + svc.Key().String() }, svc.HostName, parent.HostName)
+		}
 		if strings.TrimSpace(svc.BPRule) == "" {
 			continue
 		}
@@ -466,6 +469,7 @@ func (c *CompiledConfig) BuildDispatchPlan(activeSchedulers []domain.SatelliteCo
 	baseMeta := domain.RealmConfigSlice{
 		ConfigHash:        c.Hash,
 		IntervalLength:    c.IntervalLength,
+		GlobalSettings:    c.GlobalSettings,
 		Commands:          sortedMapValues(c.Commands),
 		Contacts:          sortedMapValues(c.Contacts),
 		ContactGroups:     sortedMapValues(c.ContactGrp),

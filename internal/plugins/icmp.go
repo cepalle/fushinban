@@ -97,6 +97,24 @@ func parseICMPThreshold(raw string) (icmpThreshold, error) {
 	return icmpThreshold{rtaMs: rta, plPct: pl}, nil
 }
 
+func parseICMPInterval(raw string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, nil
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d < 0 {
+			return 0, fmt.Errorf("interval must be >= 0, got %q", raw)
+		}
+		return d, nil
+	}
+	ms, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(ms) || math.IsInf(ms, 0) || ms < 0 {
+		return 0, fmt.Errorf("invalid interval %q (expected Go duration or milliseconds)", raw)
+	}
+	return time.Duration(ms * float64(time.Millisecond)), nil
+}
+
 func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_icmp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -107,6 +125,12 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	warnRaw := fs.String("w", "200,20%", "warning threshold <rta_ms>,<pl%>")
 	critRaw := fs.String("c", "500,60%", "critical threshold <rta_ms>,<pl%>")
 	probeTimeoutSec := fs.Float64("t", 2.0, "per-probe timeout in seconds")
+	useV4 := fs.Bool("4", false, "force IPv4")
+	useV6 := fs.Bool("6", false, "force IPv6")
+	srcIPRaw := fs.String("I", "", "source IP address to bind for raw ICMP probes")
+	dataSize := fs.Int("s", 24, "ICMP echo payload size in bytes (min 24, max 1400)")
+	intervalRaw := fs.String("i", "", "interval between probes (Go duration or ms)")
+	minReplies := fs.Int("m", 0, "minimum number of replies required (0 = default)")
 	if err := fs.Parse(args); err != nil {
 		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid args: %v", err)
 	}
@@ -114,6 +138,9 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	target := strings.TrimSpace(*host)
 	if target == "" {
 		return 3, "ICMP UNKNOWN - check_icmp requires -H <host>"
+	}
+	if *useV4 && *useV6 {
+		return 3, "ICMP UNKNOWN - cannot combine -4 and -6"
 	}
 	if *count < 1 {
 		return 3, "ICMP UNKNOWN - probe count -n must be >= 1"
@@ -123,6 +150,30 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 	if *port < 0 || *port > 65535 {
 		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid port %d", *port)
+	}
+	if *minReplies < 0 {
+		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -m min replies %d (must be >= 0)", *minReplies)
+	}
+	if *dataSize < 1 || *dataSize > 1400 {
+		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -s payload size %d (must be 1..1400)", *dataSize)
+	}
+	payloadSize := max(*dataSize, 24)
+	var srcIP net.IP
+	if s := strings.TrimSpace(*srcIPRaw); s != "" {
+		srcIP = net.ParseIP(s)
+		if srcIP == nil {
+			return 3, fmt.Sprintf("ICMP UNKNOWN - invalid source IP -I %q", s)
+		}
+	}
+	interval, err := parseICMPInterval(*intervalRaw)
+	if err != nil {
+		return 3, fmt.Sprintf("ICMP UNKNOWN - invalid -i: %v", err)
+	}
+	ipFamily := 0
+	if *useV4 {
+		ipFamily = 4
+	} else if *useV6 {
+		ipFamily = 6
 	}
 
 	warnThr, err := parseICMPThreshold(*warnRaw)
@@ -150,7 +201,7 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 
 	if *port > 0 {
 		mode = fmt.Sprintf("tcp:%d", *port)
-		ip, resolveErr := resolveTargetIP(ctx, dialer, target)
+		ip, resolveErr := resolveTargetIPFamily(ctx, dialer, target, ipFamily)
 		if resolveErr != nil {
 			if errors.Is(resolveErr, netguard.ErrBlockedAddress) {
 				return 2, fmt.Sprintf("ICMP CRITICAL - %s blocked: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
@@ -159,9 +210,9 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			return 2, fmt.Sprintf("ICMP CRITICAL - %s resolve failed: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
 				target, resolveErr, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
 		}
-		received, totalMs = probeTCPConnect(ctx, dialer, clk, ip.String(), *port, *count, perProbe)
+		received, totalMs = probeTCPConnectInterval(ctx, dialer, clk, ip.String(), *port, *count, perProbe, interval)
 	} else {
-		ip, resolveErr := resolveTargetIP(ctx, dialer, target)
+		ip, resolveErr := resolveTargetIPFamily(ctx, dialer, target, ipFamily)
 		if resolveErr != nil {
 			if errors.Is(resolveErr, netguard.ErrBlockedAddress) {
 				return 2, fmt.Sprintf("ICMP CRITICAL - %s blocked: %v | rta=0.000ms;%g;%g;0 pl=100%%;%g;%g;0;100",
@@ -177,7 +228,7 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			}
 		}
 
-		icmpRecv, icmpTotalMs, icmpErr := probeRawICMP(ctx, clk, ip, *count, perProbe)
+		icmpRecv, icmpTotalMs, icmpErr := probeRawICMPOpts(ctx, clk, ip, srcIP, *count, perProbe, payloadSize, interval)
 		if icmpErr == nil {
 			mode = "icmp"
 			received = icmpRecv
@@ -189,7 +240,7 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 					target, *count, warnThr.rtaMs, critThr.rtaMs, warnThr.plPct, critThr.plPct)
 			}
 			mode = fmt.Sprintf("tcp-fallback:%d", fallbackPort)
-			received, totalMs = probeTCPConnect(ctx, dialer, clk, ip.String(), fallbackPort, *count, perProbe)
+			received, totalMs = probeTCPConnectInterval(ctx, dialer, clk, ip.String(), fallbackPort, *count, perProbe, interval)
 		} else {
 			return 3, fmt.Sprintf("ICMP UNKNOWN - raw ICMP unavailable (%v); pass -p <port> or enable --tcp-fallback", icmpErr)
 		}
@@ -203,7 +254,7 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	perf := fmt.Sprintf("rta=%.3fms;%g;%g;0 pl=%.0f%%;%g;%g;0;100",
 		rtaMs, warnThr.rtaMs, critThr.rtaMs, plPct, warnThr.plPct, critThr.plPct)
 
-	if received == 0 || plPct >= critThr.plPct || (critThr.rtaMs > 0 && rtaMs >= critThr.rtaMs) {
+	if (*minReplies > 0 && received < *minReplies) || received == 0 || plPct >= critThr.plPct || (critThr.rtaMs > 0 && rtaMs >= critThr.rtaMs) {
 		return 2, fmt.Sprintf("ICMP CRITICAL - %s (%s): rta %.3fms, lost %.0f%% (%d/%d) | %s",
 			target, mode, rtaMs, plPct, received, *count, perf)
 	}
@@ -216,7 +267,17 @@ func checkICMP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 }
 
 func resolveTargetIP(ctx context.Context, dialer *netguard.SafeDialer, host string) (net.IP, error) {
+	return resolveTargetIPFamily(ctx, dialer, host, 0)
+}
+
+func resolveTargetIPFamily(ctx context.Context, dialer *netguard.SafeDialer, host string, family int) (net.IP, error) {
 	if ip := net.ParseIP(host); ip != nil {
+		if family == 4 && ip.To4() == nil {
+			return nil, fmt.Errorf("address %s is not IPv4", host)
+		}
+		if family == 6 && ip.To4() != nil {
+			return nil, fmt.Errorf("address %s is not IPv6", host)
+		}
 		if dialer != nil {
 			if addr, ok := netip.AddrFromSlice(ip); ok {
 				if err := dialer.Policy.ValidateIP(addr.Unmap()); err != nil {
@@ -249,6 +310,22 @@ func resolveTargetIP(ctx context.Context, dialer *netguard.SafeDialer, host stri
 				}
 			}
 		}
+	}
+	if family == 4 {
+		for _, a := range addrs {
+			if v4 := a.IP.To4(); v4 != nil {
+				return v4, nil
+			}
+		}
+		return nil, fmt.Errorf("no IPv4 address for %s", host)
+	}
+	if family == 6 {
+		for _, a := range addrs {
+			if a.IP.To4() == nil {
+				return a.IP, nil
+			}
+		}
+		return nil, fmt.Errorf("no IPv6 address for %s", host)
 	}
 	for _, a := range addrs {
 		if v4 := a.IP.To4(); v4 != nil {
@@ -301,11 +378,18 @@ func selectFallbackTCPPort(ctx context.Context, dialer *netguard.SafeDialer, hos
 	}
 }
 
-func probeTCPConnect(ctx context.Context, dialer *netguard.SafeDialer, clk clock.Clock, host string, port, count int, perProbe time.Duration) (received int, totalMs float64) {
+func probeTCPConnectInterval(ctx context.Context, dialer *netguard.SafeDialer, clk clock.Clock, host string, port, count int, perProbe, interval time.Duration) (received int, totalMs float64) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	for i := 0; i < count; i++ {
 		if ctx.Err() != nil {
 			break
+		}
+		if i > 0 && interval > 0 {
+			select {
+			case <-ctx.Done():
+				return received, totalMs
+			case <-clk.After(interval):
+			}
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, perProbe)
 		start := clk.Now()
@@ -324,7 +408,7 @@ func probeTCPConnect(ctx context.Context, dialer *netguard.SafeDialer, clk clock
 	return received, totalMs
 }
 
-func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, perProbe time.Duration) (received int, totalMs float64, openErr error) {
+func probeRawICMPOpts(ctx context.Context, clk clock.Clock, ip, srcIP net.IP, count int, perProbe time.Duration, payloadSize int, interval time.Duration) (received int, totalMs float64, openErr error) {
 	isV4 := ip.To4() != nil
 	network := "ip4:icmp"
 	reqType := byte(icmpTypeEchoReqV4)
@@ -336,14 +420,20 @@ func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, pe
 	}
 
 	dialer := &net.Dialer{}
+	if srcIP != nil {
+		dialer.LocalAddr = &net.IPAddr{IP: srcIP}
+	}
 	conn, err := dialer.DialContext(ctx, network, ip.String())
 	if err != nil {
 		return 0, 0, err
 	}
 	defer func() { _ = conn.Close() }()
 
+	if payloadSize < 24 {
+		payloadSize = 24
+	}
 	id, baseSeq, token := nextICMPIdentity(count)
-	var payload [24]byte
+	payload := make([]byte, payloadSize)
 	copy(payload[0:16], "shinken-go-icmp:")
 	binary.BigEndian.PutUint64(payload[16:24], token)
 
@@ -353,8 +443,15 @@ func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, pe
 		if ctx.Err() != nil {
 			break
 		}
+		if i > 0 && interval > 0 {
+			select {
+			case <-ctx.Done():
+				return received, totalMs, nil
+			case <-clk.After(interval):
+			}
+		}
 		seq := baseSeq + uint16(i)
-		pkt := buildICMPEchoPacket(reqType, id, seq, payload[:])
+		pkt := buildICMPEchoPacket(reqType, id, seq, payload)
 		// Socket and context deadlines always compare against OS wall time, never an injected fake clock.
 		deadline := time.Now().Add(perProbe)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
@@ -398,7 +495,7 @@ func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, pe
 			gotSeq := binary.BigEndian.Uint16(msg[6:8])
 			if gotID == id && gotSeq == seq {
 				// If reply carries our full payload, also match the unique probe token.
-				if len(msg) >= 8+len(payload) && !bytes.Equal(msg[8:8+len(payload)], payload[:]) {
+				if len(msg) >= 8+len(payload) && !bytes.Equal(msg[8:8+len(payload)], payload) {
 					continue
 				}
 				elapsed := clk.Now().Sub(start)

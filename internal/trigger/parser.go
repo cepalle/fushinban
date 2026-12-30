@@ -155,7 +155,48 @@ func (p *condParser) parseComparison() (Condition, error) {
 
 	var field fieldKind
 	var metricLabel string
-	switch strings.ToLower(lhsTok.text) {
+	var strFn strTransform
+	var absNum bool
+	lhsLower := strings.ToLower(lhsTok.text)
+
+	switch lhsLower {
+	case "contains":
+		return p.parseContains(lhsTok.pos)
+	case "lower", "upper":
+		if lhsLower == "lower" {
+			strFn = strFnLower
+		} else {
+			strFn = strFnUpper
+		}
+		if p.peek().kind != tokLParen {
+			return nil, fmt.Errorf("expected '(' after %s at position %d", lhsLower, p.peek().pos)
+		}
+		p.next()
+		innerTok := p.next()
+		var ok bool
+		field, ok = parseStringFieldKind(innerTok.text)
+		if innerTok.kind != tokIdent || !ok {
+			return nil, fmt.Errorf("expected string field inside %s() at position %d, got %q", lhsLower, innerTok.pos, innerTok.text)
+		}
+		if p.peek().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after %s(%s) at position %d", lhsLower, innerTok.text, p.peek().pos)
+		}
+		p.next()
+	case "abs":
+		absNum = true
+		if p.peek().kind != tokLParen {
+			return nil, fmt.Errorf("expected '(' after abs at position %d", p.peek().pos)
+		}
+		p.next()
+		var err error
+		field, metricLabel, err = p.parseNumericField()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after abs() argument at position %d", p.peek().pos)
+		}
+		p.next()
 	case "state":
 		field = fieldState
 	case "exit_code":
@@ -170,22 +211,11 @@ func (p *condParser) parseComparison() (Condition, error) {
 		field = fieldBusinessImpact
 	case "metric":
 		field = fieldMetric
-		if p.peek().kind != tokLParen {
-			return nil, fmt.Errorf("expected '(' after metric at position %d", p.peek().pos)
+		var err error
+		metricLabel, err = p.parseMetricArg()
+		if err != nil {
+			return nil, err
 		}
-		p.next()
-		argTok := p.next()
-		if argTok.kind != tokString && argTok.kind != tokIdent {
-			return nil, fmt.Errorf("expected metric label string at position %d", argTok.pos)
-		}
-		if strings.TrimSpace(argTok.text) == "" {
-			return nil, fmt.Errorf("metric label cannot be empty at position %d", argTok.pos)
-		}
-		metricLabel = argTok.text
-		if p.peek().kind != tokRParen {
-			return nil, fmt.Errorf("expected ')' after metric label at position %d", p.peek().pos)
-		}
-		p.next()
 	default:
 		return nil, fmt.Errorf("unknown field %q at position %d", lhsTok.text, lhsTok.pos)
 	}
@@ -227,6 +257,8 @@ func (p *condParser) parseComparison() (Condition, error) {
 	node := &cmpNode{
 		field:       field,
 		metricLabel: metricLabel,
+		strFn:       strFn,
+		absNum:      absNum,
 		op:          op,
 	}
 
@@ -246,7 +278,7 @@ func (p *condParser) parseComparison() (Condition, error) {
 	}
 
 	node.strVal = rhsTok.text
-	if field == fieldState && (op == opEq || op == opNeq) {
+	if field == fieldState && strFn == strFnNone && (op == opEq || op == opNeq) {
 		node.strVal = strings.ToUpper(strings.TrimSpace(rhsTok.text))
 	}
 	if op == opRegex || op == opNotRegex {
@@ -260,4 +292,126 @@ func (p *condParser) parseComparison() (Condition, error) {
 		node.re = re
 	}
 	return node, nil
+}
+
+func parseStringFieldKind(ident string) (fieldKind, bool) {
+	switch strings.ToLower(ident) {
+	case "state":
+		return fieldState, true
+	case "output":
+		return fieldOutput, true
+	case "host":
+		return fieldHost, true
+	case "service":
+		return fieldService, true
+	default:
+		return 0, false
+	}
+}
+
+func (p *condParser) parseNumericField() (fieldKind, string, error) {
+	tok := p.next()
+	if tok.kind != tokIdent {
+		return 0, "", fmt.Errorf("expected numeric field at position %d, got %q", tok.pos, tok.text)
+	}
+	switch strings.ToLower(tok.text) {
+	case "exit_code":
+		return fieldExitCode, "", nil
+	case "business_impact":
+		return fieldBusinessImpact, "", nil
+	case "metric":
+		label, err := p.parseMetricArg()
+		if err != nil {
+			return 0, "", err
+		}
+		return fieldMetric, label, nil
+	default:
+		return 0, "", fmt.Errorf("expected numeric field at position %d, got %q", tok.pos, tok.text)
+	}
+}
+
+func (p *condParser) parseMetricArg() (string, error) {
+	if p.peek().kind != tokLParen {
+		return "", fmt.Errorf("expected '(' after metric at position %d", p.peek().pos)
+	}
+	p.next()
+	argTok := p.next()
+	if argTok.kind != tokString && argTok.kind != tokIdent {
+		return "", fmt.Errorf("expected metric label string at position %d", argTok.pos)
+	}
+	if strings.TrimSpace(argTok.text) == "" {
+		return "", fmt.Errorf("metric label cannot be empty at position %d", argTok.pos)
+	}
+	if p.peek().kind != tokRParen {
+		return "", fmt.Errorf("expected ')' after metric label at position %d", p.peek().pos)
+	}
+	p.next()
+	return argTok.text, nil
+}
+
+func (p *condParser) parseContains(pos int) (Condition, error) {
+	if err := p.enterDepth(); err != nil {
+		return nil, err
+	}
+	defer p.leaveDepth()
+	if p.peek().kind != tokLParen {
+		return nil, fmt.Errorf("expected '(' after contains at position %d", p.peek().pos)
+	}
+	p.next()
+	hay, err := p.parseStrExpr()
+	if err != nil {
+		return nil, err
+	}
+	if comma := p.peek(); comma.kind != tokComma {
+		return nil, fmt.Errorf("expected ',' in contains() at position %d", comma.pos)
+	}
+	p.next()
+	needle, err := p.parseStrExpr()
+	if err != nil {
+		return nil, err
+	}
+	if closeTok := p.peek(); closeTok.kind != tokRParen {
+		return nil, fmt.Errorf("expected ')' after contains() at position %d (started at %d)", closeTok.pos, pos)
+	}
+	p.next()
+	return &containsNode{haystack: hay, needle: needle}, nil
+}
+
+func (p *condParser) parseStrExpr() (*strExpr, error) {
+	tok := p.next()
+	if tok.kind == tokString {
+		return &strExpr{isLiteral: true, literal: tok.text}, nil
+	}
+	if tok.kind != tokIdent {
+		return nil, fmt.Errorf("expected string expression at position %d, got %q", tok.pos, tok.text)
+	}
+	lower := strings.ToLower(tok.text)
+	if lower == "lower" || lower == "upper" {
+		if err := p.enterDepth(); err != nil {
+			return nil, err
+		}
+		defer p.leaveDepth()
+		fn := strFnLower
+		if lower == "upper" {
+			fn = strFnUpper
+		}
+		if p.peek().kind != tokLParen {
+			return nil, fmt.Errorf("expected '(' after %s at position %d", lower, p.peek().pos)
+		}
+		p.next()
+		inner, err := p.parseStrExpr()
+		if err != nil {
+			return nil, err
+		}
+		if p.peek().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after %s() at position %d", lower, p.peek().pos)
+		}
+		p.next()
+		return &strExpr{fn: fn, inner: inner}, nil
+	}
+	field, ok := parseStringFieldKind(tok.text)
+	if !ok {
+		return nil, fmt.Errorf("expected string field or literal at position %d, got %q", tok.pos, tok.text)
+	}
+	return &strExpr{field: field}, nil
 }
