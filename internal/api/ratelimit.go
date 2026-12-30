@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -289,10 +290,7 @@ func (rl *RateLimiter) Middleware(next http.HandlerFunc) http.HandlerFunc {
 		ip := ClientIPWithTrustedProxies(r, rl.getTrustedProxies())
 		allowed, retryAfter := rl.Allow(ip)
 		if !allowed {
-			retrySecs := int(math.Ceil(retryAfter.Seconds()))
-			if retrySecs < 1 {
-				retrySecs = 1
-			}
+			retrySecs := max(int(math.Ceil(retryAfter.Seconds())), 1)
 			w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
 			writeProblemReq(w, r, http.StatusTooManyRequests, "rate_limit_exceeded", "rate limit exceeded; please retry later")
 			return
@@ -335,8 +333,8 @@ func ClientIPWithTrustedProxies(r *http.Request, trusted []netip.Prefix) string 
 		if xff != "" {
 			parts := strings.Split(xff, ",")
 			var leftmostValid netip.Addr
-			for i := len(parts) - 1; i >= 0; i-- {
-				addr, ok := parseAddrCandidate(parts[i])
+			for _, part := range slices.Backward(parts) {
+				addr, ok := parseAddrCandidate(part)
 				if !ok {
 					continue
 				}
@@ -459,14 +457,8 @@ func (lb *loginBackoff) RecordFailure(username, clientIP string) {
 		e.failures++
 		e.lastSeen = now
 		if e.failures >= loginBackoffThreshold {
-			shift := e.failures - loginBackoffThreshold
-			if shift > 10 {
-				shift = 10
-			}
-			delay := loginBackoffBase << shift
-			if delay > loginBackoffMax {
-				delay = loginBackoffMax
-			}
+			shift := min(e.failures-loginBackoffThreshold, 10)
+			delay := min(loginBackoffBase<<shift, loginBackoffMax)
 			e.lockedUntil = now.Add(delay)
 		}
 		lb.lru.MoveToFront(elem)

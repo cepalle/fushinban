@@ -220,9 +220,7 @@ func TestRateLimit_ConcurrentRaceSafety(t *testing.T) {
 
 	// Concurrent burst from one shared IP: exactly 10 must pass.
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range reqsPerWorker {
 				req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
 				req.RemoteAddr = "203.0.113.42:9999"
@@ -240,7 +238,7 @@ func TestRateLimit_ConcurrentRaceSafety(t *testing.T) {
 					t.Errorf("unexpected HTTP status: %d", rec.Code)
 				}
 			}
-		}()
+		})
 	}
 
 	// Concurrent traffic from distinct IPs at the same time.

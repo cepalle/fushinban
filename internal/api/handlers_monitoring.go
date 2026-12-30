@@ -434,10 +434,7 @@ func (s *Server) handleProblems(w http.ResponseWriter, r *http.Request) {
 	total := len(probs)
 	var page []store.ProblemSummary
 	if offset < total {
-		end := offset + limit
-		if end > total {
-			end = total
-		}
+		end := min(offset+limit, total)
 		page = redactProblemsForRole(probs[offset:end], currentRole(r))
 	}
 	writePrePaginatedJSON(w, r, page, total, limit, offset)

@@ -338,10 +338,7 @@ func resolveTargetIPFamily(ctx context.Context, dialer *netguard.SafeDialer, hos
 // selectFallbackTCPPort probes TCP 80 and 443 concurrently with a strict bounded
 // timeout so fallback port discovery never burns sequential multi-second delays.
 func selectFallbackTCPPort(ctx context.Context, dialer *netguard.SafeDialer, host string, perProbe time.Duration) (int, bool) {
-	probeBudget := perProbe
-	if probeBudget > icmpMaxFallbackTimeout {
-		probeBudget = icmpMaxFallbackTimeout
-	}
+	probeBudget := min(perProbe, icmpMaxFallbackTimeout)
 	if dl, ok := ctx.Deadline(); ok {
 		if rem := time.Until(dl) / 2; rem > 0 && rem < probeBudget {
 			probeBudget = rem
@@ -355,9 +352,7 @@ func selectFallbackTCPPort(ctx context.Context, dialer *netguard.SafeDialer, hos
 	var wg sync.WaitGroup
 	for _, p := range ports {
 		port := p
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			conn, err := dialer.DialContext(probeCtx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 			if err == nil {
 				_ = conn.Close()
@@ -367,7 +362,7 @@ func selectFallbackTCPPort(ctx context.Context, dialer *netguard.SafeDialer, hos
 				default:
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	select {
@@ -380,7 +375,7 @@ func selectFallbackTCPPort(ctx context.Context, dialer *netguard.SafeDialer, hos
 
 func probeTCPConnectInterval(ctx context.Context, dialer *netguard.SafeDialer, clk clock.Clock, host string, port, count int, perProbe, interval time.Duration) (received int, totalMs float64) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	for i := 0; i < count; i++ {
+	for i := range count {
 		if ctx.Err() != nil {
 			break
 		}
@@ -439,7 +434,7 @@ func probeRawICMPOpts(ctx context.Context, clk clock.Clock, ip, srcIP net.IP, co
 
 	readBuf := make([]byte, 1500)
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		if ctx.Err() != nil {
 			break
 		}
@@ -498,10 +493,7 @@ func probeRawICMPOpts(ctx context.Context, clk clock.Clock, ip, srcIP net.IP, co
 				if len(msg) >= 8+len(payload) && !bytes.Equal(msg[8:8+len(payload)], payload) {
 					continue
 				}
-				elapsed := clk.Now().Sub(start)
-				if elapsed < 0 {
-					elapsed = 0
-				}
+				elapsed := max(clk.Now().Sub(start), 0)
 				received++
 				totalMs += float64(elapsed.Microseconds()) / 1000.0
 				break

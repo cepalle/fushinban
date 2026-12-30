@@ -78,8 +78,7 @@ func mapPGError(err error) error {
 		return err
 	}
 
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pgErr.Code {
 		case "23514":
 			return fmt.Errorf("%w: %w", store.ErrValidation, err)
@@ -92,15 +91,13 @@ func mapPGError(err error) error {
 		return err
 	}
 
-	var connectErr *pgconn.ConnectError
-	if errors.As(err, &connectErr) {
+	if _, ok := errors.AsType[*pgconn.ConnectError](err); ok {
 		return fmt.Errorf("%w: %w", store.ErrTransient, err)
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return fmt.Errorf("%w: %w", store.ErrTransient, err)
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if _, ok := errors.AsType[net.Error](err); ok {
 		return fmt.Errorf("%w: %w", store.ErrTransient, err)
 	}
 	return err

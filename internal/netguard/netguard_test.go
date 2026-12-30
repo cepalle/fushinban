@@ -140,7 +140,7 @@ func TestPolicy_MandatoryDeniedCIDRsAndLoopbackUnmap(t *testing.T) {
 
 func TestSafeHTTPClient_RedirectDefaultsAndDisable(t *testing.T) {
 	mux := http.NewServeMux()
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		idx := i
 		mux.HandleFunc(fmt.Sprintf("/r%d", idx), func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, fmt.Sprintf("/r%d", idx+1), http.StatusFound)

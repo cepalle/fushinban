@@ -10,8 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/daemon/satellite"
@@ -131,7 +130,7 @@ func New(opts Options) (*Daemon, error) {
 		client:    client,
 		startedAt: opts.Clock.Now(),
 
-		instanceID: uuid.NewString(),
+		instanceID: uuid.New().String(),
 		ledger:     newLedger(opts.Clock),
 	}, nil
 }

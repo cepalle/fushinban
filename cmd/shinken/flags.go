@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
@@ -153,7 +154,7 @@ func (c *pprofFlags) validate(devMode bool, logger *slog.Logger) error {
 
 func splitCSV(raw string) []string {
 	var out []string
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		if s := strings.TrimSpace(part); s != "" {
 			out = append(out, s)
 		}
@@ -229,12 +230,10 @@ func (c *brokerModuleFlags) parse() (enabled []string, configs map[string]map[st
 				if configs[modName] == nil {
 					configs[modName] = make(map[string]any, len(kvs))
 				}
-				for k, v := range kvs {
-					configs[modName][k] = v
-				}
+				maps.Copy(configs[modName], kvs)
 			}
 		} else {
-			for _, part := range strings.Split(rawEnv, ",") {
+			for part := range strings.SplitSeq(rawEnv, ",") {
 				entry := strings.TrimSpace(part)
 				if entry == "" {
 					continue
@@ -771,7 +770,7 @@ func (c *dbFlags) openOptions(defaults dbRoleDefaults, disableOutputCodec bool) 
 		MaxConns:                 maxConns,
 		MinConns:                 minConns,
 		DisableOutputCodec:       disableOutputCodec,
-		ManagePartitions:         postgres.BoolPtr(defaults.ManagePartitions),
+		ManagePartitions:         new(defaults.ManagePartitions),
 		PgBouncerTransactionPool: c.PgBouncerTransactionPool,
 	}, nil
 }

@@ -429,9 +429,7 @@ func (d *Daemon) applyMacroModulationsLocked(base map[string]string, modNames []
 		}
 		if merged == nil {
 			merged = make(map[string]string, len(base)+len(mm.Macros))
-			for k, v := range base {
-				merged[k] = v
-			}
+			maps.Copy(merged, base)
 		}
 		for k, v := range mm.Macros {
 			target := strings.TrimPrefix(k, "_")

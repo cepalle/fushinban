@@ -4,6 +4,7 @@ package domain
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -98,9 +99,7 @@ func customVarSetting(p *map[string]string, name string) Setting {
 		get: func() string { return (*p)[key] },
 		set: func(v string) error {
 			vars := make(map[string]string, len(*p)+1)
-			for k, old := range *p {
-				vars[k] = old
-			}
+			maps.Copy(vars, *p)
 			vars[key] = v
 			*p = vars
 			return nil

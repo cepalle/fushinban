@@ -650,7 +650,7 @@ func TestReactionner_FairRotatingSlotDivision(t *testing.T) {
 	jobs <- actionJob{schedURL: "dummy"}
 	jobs <- actionJob{schedURL: "dummy"}
 
-	for tick := 0; tick < 3; tick++ {
+	for tick := range 3 {
 		mu.Lock()
 		tickSum = 0
 		mu.Unlock()

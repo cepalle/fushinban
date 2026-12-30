@@ -92,13 +92,11 @@ func shutdownServersConcurrently(parentCtx context.Context, timeout time.Duratio
 			continue
 		}
 		s := srv
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if err := s.Shutdown(ctx); err != nil {
 				_ = s.Close()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -180,14 +178,12 @@ func runOrderedLifecycle(
 		slog.Debug("systemd READY notify failed", "err", err)
 	}
 	if daemonRun != nil {
-		daemonWG.Add(1)
-		go func() {
-			defer daemonWG.Done()
+		daemonWG.Go(func() {
 			defer cancelRun()
 			if err := daemonRun(daemonCtx); err != nil {
 				recordErr(err)
 			}
-		}()
+		})
 	}
 
 	var srvWG sync.WaitGroup
@@ -201,16 +197,14 @@ func runOrderedLifecycle(
 		}
 		srvs = append(srvs, item.srv)
 		it := item
-		srvWG.Add(1)
-		go func() {
-			defer srvWG.Done()
+		srvWG.Go(func() {
 			if it.onListen != nil {
 				it.onListen()
 			}
 			if err := serveHTTPOnListener(it.srv, it.ln); err != nil {
 				recordErr(err)
 			}
-		}()
+		})
 	}
 
 	for _, aux := range auxListeners {
@@ -218,14 +212,12 @@ func runOrderedLifecycle(
 			continue
 		}
 		a := aux
-		srvWG.Add(1)
-		go func() {
-			defer srvWG.Done()
+		srvWG.Go(func() {
 			defer cancelRun()
 			if err := a.run(auxCtx); err != nil {
 				recordErr(err)
 			}
-		}()
+		})
 	}
 
 	<-runCtx.Done()
@@ -259,10 +251,7 @@ func runOrderedLifecycle(
 		daemonWG.Wait()
 		close(daemonDone)
 	}()
-	drainTimeout := daemonDrainTimeout
-	if shutdownTimeout > drainTimeout {
-		drainTimeout = shutdownTimeout
-	}
+	drainTimeout := max(shutdownTimeout, daemonDrainTimeout)
 	drainTimer := time.NewTimer(drainTimeout)
 	defer drainTimer.Stop()
 	select {

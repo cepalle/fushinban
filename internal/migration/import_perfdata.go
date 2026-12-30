@@ -66,7 +66,7 @@ func importPerfdataLog(ctx context.Context, st store.Store, path string, dryRun 
 			continue
 		}
 		clear(kv)
-		for _, tok := range strings.Split(line, "\t") {
+		for tok := range strings.SplitSeq(line, "\t") {
 			if sep := strings.Index(tok, "::"); sep > 0 {
 				kv[strings.ToUpper(strings.TrimSpace(tok[:sep]))] = strings.TrimSpace(tok[sep+2:])
 			}

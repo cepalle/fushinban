@@ -14,9 +14,9 @@ func TestSkippedChecksNumbersAndImportance(t *testing.T) {
 	slice := &domain.RealmConfigSlice{
 		Realm: "All",
 		GlobalSettings: domain.GlobalSettings{
-			HostDownDisableServiceChecks:   boolPtr(true),
-			ServiceSkipCheckHostDownStatus: intPtr(3), // UNKNOWN
-			ServiceCheckTimeoutState:       "w",       // WARNING on plugin timeout
+			HostDownDisableServiceChecks:   new(true),
+			ServiceSkipCheckHostDownStatus: new(3), // UNKNOWN
+			ServiceCheckTimeoutState:       "w",    // WARNING on plugin timeout
 			HostFreshnessCheckInterval:     30 * time.Second,
 			AdditionalFreshnessLatency:     10 * time.Second,
 		},

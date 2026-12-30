@@ -248,10 +248,7 @@ func parseQuery(raw string) (parsedQuery, error) {
 			if err != nil || ms < 0 {
 				return q, badQuery("invalid WaitTimeout %q (expected non-negative milliseconds)", val)
 			}
-			d := time.Duration(ms) * time.Millisecond
-			if d > maxWaitTimeout {
-				d = maxWaitTimeout
-			}
+			d := min(time.Duration(ms)*time.Millisecond, maxWaitTimeout)
 			q.waitTimeout = d
 			q.hasWaitTimeout = true
 			q.hasWait = true

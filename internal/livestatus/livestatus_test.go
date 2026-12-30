@@ -485,10 +485,8 @@ func TestTCPServer_KeepAliveConcurrentAndErrors(t *testing.T) {
 
 	// 3. Multiple concurrent clients.
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 8 {
+		wg.Go(func() {
 			c, dialErr := net.DialTimeout("tcp", addr, 2*time.Second)
 			if dialErr != nil {
 				t.Errorf("concurrent dial: %v", dialErr)
@@ -500,7 +498,7 @@ func TestTCPServer_KeepAliveConcurrentAndErrors(t *testing.T) {
 			if code != 200 || strings.TrimSpace(string(b)) != "[[3]]" {
 				t.Errorf("concurrent client got %d %q", code, string(b))
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

@@ -349,9 +349,7 @@ func TestDaemon_ConcurrentRoutingSnapshotReadsAndCOWMutations(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 200 {
 				_, _ = d.routeHost("host-a")
 				_, _ = d.routeHost("host-b")
@@ -359,7 +357,7 @@ func TestDaemon_ConcurrentRoutingSnapshotReadsAndCOWMutations(t *testing.T) {
 				_ = d.activeSchedulerURLs()
 				_ = d.schedEpochForURL("http://127.0.0.1:7771")
 			}
-		}()
+		})
 	}
 	wg.Add(3)
 	go func() {

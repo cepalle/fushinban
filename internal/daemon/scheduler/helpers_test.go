@@ -11,10 +11,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
-func boolPtr(b bool) *bool { return &b }
-
-func intPtr(v int) *int { return &v }
-
 func newLoadedScheduler(t *testing.T, now time.Time, slice *domain.RealmConfigSlice, optsMod func(*Options)) (*Daemon, *clock.FakeClock) {
 	t.Helper()
 	fc := clock.NewFake(now)

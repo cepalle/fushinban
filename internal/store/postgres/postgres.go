@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net/url"
 	"strings"
@@ -54,9 +55,6 @@ type OpenOptions struct {
 
 // Options is an alias for OpenOptions for ergonomics.
 type Options = OpenOptions
-
-// BoolPtr returns a pointer to v for optional boolean OpenOptions fields (e.g. ManagePartitions).
-func BoolPtr(v bool) *bool { return &v }
 
 // Store implements store.Store and all coordination, fencing, keyset pagination,
 // canonical config, security, and outbox interfaces backed by PostgreSQL 16 via pgxpool.
@@ -269,7 +267,7 @@ func dsnHasParam(dsn, key string) bool {
 		return false
 	}
 	lowerKey := strings.ToLower(key) + "="
-	for _, tok := range strings.Fields(trimmed) {
+	for tok := range strings.FieldsSeq(trimmed) {
 		if strings.HasPrefix(strings.ToLower(tok), lowerKey) {
 			return true
 		}
@@ -409,9 +407,7 @@ func sanitizeNonFiniteValue(v any) (any, bool) {
 			clean, changed := sanitizeNonFiniteValue(mv)
 			if changed && out == nil {
 				out = make(map[string]any, len(x))
-				for ok, ov := range x {
-					out[ok] = ov
-				}
+				maps.Copy(out, x)
 			}
 			if out != nil {
 				out[k] = clean

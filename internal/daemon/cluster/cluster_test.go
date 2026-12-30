@@ -20,6 +20,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime/pprof"
 	"strings"
 	"testing"
 	"time"
@@ -172,7 +173,7 @@ define service {
 		t.Fatal(err)
 	}
 
-	var st store.Store = memory.New()
+	var st store.Store = newMemoryStore(t)
 	if dsn := os.Getenv("SHINKEN_TEST_DATABASE_URL"); dsn != "" {
 		pg, cleanupPG := openIsolatedClusterPostgres(t, dsn)
 		defer cleanupPG()
@@ -289,6 +290,28 @@ define service {
 	case <-time.After(6 * time.Second):
 		t.Fatal("AllInOne shutdown timed out")
 	}
+	st.Close()
+	checkNoLeakedGoroutine(t)
+}
+
+func newMemoryStore(t *testing.T) *memory.Store {
+	t.Helper()
+	st := memory.New()
+	t.Cleanup(st.Close)
+	return st
+}
+
+// checkNoLeakedGoroutine fails when a goroutine is blocked for ever: nothing that still runs can
+// wake it up.
+func checkNoLeakedGoroutine(t *testing.T) {
+	t.Helper()
+	var report strings.Builder
+	if err := pprof.Lookup("goroutineleak").WriteTo(&report, 1); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(report.String(), "cepalle/shinken-go") {
+		t.Errorf("goroutines leaked after shutdown:\n%s", report.String())
+	}
 }
 
 func generateClusterTestTLS(t *testing.T) rpc.TLSConfig {
@@ -385,7 +408,7 @@ define host {
 		t.Fatal(err)
 	}
 
-	st := memory.New()
+	st := newMemoryStore(t)
 	aio, err := NewAllInOne(AllInOneOptions{
 		ConfigDir: tmp,
 		Token:     "mtls-tok",
@@ -458,7 +481,7 @@ define host {
 		t.Fatal(err)
 	}
 
-	st := memory.New()
+	st := newMemoryStore(t)
 	aio, err := NewAllInOne(AllInOneOptions{
 		ConfigDir: tmp,
 		Token:     "shut-tok",
@@ -535,7 +558,7 @@ define host {
 		t.Fatal(err)
 	}
 
-	st := memory.New()
+	st := newMemoryStore(t)
 	aio, err := NewAllInOne(AllInOneOptions{
 		ConfigDir: tmp,
 		AuthOptions: rpc.AuthOptions{
@@ -632,14 +655,14 @@ define host {
 	if _, err := NewAllInOne(AllInOneOptions{
 		ConfigDir: tmp,
 		NSCAAddr:  "0.0.0.0:15667",
-		Store:     memory.New(),
+		Store:     newMemoryStore(t),
 		Logger:    logger,
 	}); err == nil {
 		t.Fatal("expected NewAllInOne to reject non-loopback plaintext NSCA without NSCAAllowInsecure")
 	}
 
 	// 2. Shared non-memory store enforces allinone:singleton lease (prevents replicas: 2 split-brain).
-	shared := sharedStoreWrapper{Store: memory.New()}
+	shared := sharedStoreWrapper{Store: newMemoryStore(t)}
 	aio1, err := NewAllInOne(AllInOneOptions{
 		ConfigDir:              tmp,
 		Token:                  "tok",

@@ -44,8 +44,8 @@ func TestNextCheckAcrossRestarts(t *testing.T) {
 		kept  bool
 	}{
 		{"by default, checks start again", nil, soon, false},
-		{"use_retained_scheduling_info", boolPtr(true), soon, true},
-		{"too far away for the interval", boolPtr(true), late, false},
+		{"use_retained_scheduling_info", new(true), soon, true},
+		{"too far away for the interval", new(true), late, false},
 	} {
 		saved := tc.saved
 		snap := domain.RetentionSnapshot{Hosts: []domain.HostStatus{{Name: "h", State: domain.HostUp, StateType: domain.StateHard, ActiveChecksEnabled: true, NextCheck: &saved, UpdatedAt: testNow}}}

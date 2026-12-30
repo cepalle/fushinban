@@ -15,6 +15,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -85,7 +86,7 @@ func checkJSON(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	if err != nil {
 		return probeResultf(3, "", "UNKNOWN - check_json time threshold %v", err)
 	}
-	if !httpStatusInList(statusCode, expectedCodes) {
+	if !slices.Contains(expectedCodes, statusCode) {
 		return probeResultf(2, basePerf, "JSON CRITICAL - HTTP %d (expected %s) in %.1fms", statusCode, expectedLabel, elapsedMs)
 	}
 
@@ -149,7 +150,7 @@ func checkJSON(ctx context.Context, env PluginEnv, args []string) (int, string) 
 
 func lookupJSONPath(doc any, rawPath string) (any, bool) {
 	cur := doc
-	for _, seg := range strings.Split(strings.TrimSpace(rawPath), ".") {
+	for seg := range strings.SplitSeq(strings.TrimSpace(rawPath), ".") {
 		if seg == "" {
 			continue
 		}
@@ -412,10 +413,7 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		}
 	}
 	_, _ = fmt.Fprintf(conn, "QUIT\r\n") //nolint:errcheck // best-effort SMTP close
-	elapsed := clk.Now().Sub(start)
-	if elapsed < 0 {
-		elapsed = 0
-	}
+	elapsed := max(clk.Now().Sub(start), 0)
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, perfdata.FormatRangePerf(warnRange, 1000), perfdata.FormatRangePerf(critRange, 1000))
 
@@ -519,10 +517,7 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 
 	br := bufio.NewReaderSize(io.LimitReader(conn, 512), 512)
 	banner, err := br.ReadString('\n')
-	elapsed := clk.Now().Sub(start)
-	if elapsed < 0 {
-		elapsed = 0
-	}
+	elapsed := max(clk.Now().Sub(start), 0)
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if err != nil && banner == "" {
 		return probeResultf(2, "", "SSH CRITICAL - %s banner read failed: %v", addr, err)
@@ -679,10 +674,7 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 			return probeResultf(2, "", "REDIS CRITICAL - %s PING write failed: %v", addr, err)
 		}
 		k, v, err := readRESPReply(br)
-		elapsed := clk.Now().Sub(start)
-		if elapsed < 0 {
-			elapsed = 0
-		}
+		elapsed := max(clk.Now().Sub(start), 0)
 		elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 		if err != nil || k == '-' || !strings.EqualFold(v, "PONG") {
 			return probeResultf(2, "", "REDIS CRITICAL - %s PING unexpected reply %q", addr, truncateSnippet(v, 80))
@@ -708,10 +700,7 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 			return probeResultf(2, "", "REDIS CRITICAL - %s INFO write failed: %v", addr, err)
 		}
 		k, v, err := readRESPReply(br)
-		elapsed := clk.Now().Sub(start)
-		if elapsed < 0 {
-			elapsed = 0
-		}
+		elapsed := max(clk.Now().Sub(start), 0)
 		elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 		if err != nil || k != '$' {
 			return probeResultf(2, "", "REDIS CRITICAL - %s INFO failed: %v", addr, err)
@@ -719,7 +708,7 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 		wantKey := strings.TrimSpace(*metric)
 		var rawVal string
 		var found bool
-		for _, line := range strings.Split(v, "\n") {
+		for line := range strings.SplitSeq(v, "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
@@ -831,10 +820,7 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 		if err := conn.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
 			return probeResultf(2, "", "POSTGRES CRITICAL - SELECT 1 failed: %v", err)
 		}
-		elapsed := clk.Now().Sub(start)
-		if elapsed < 0 {
-			elapsed = 0
-		}
+		elapsed := max(clk.Now().Sub(start), 0)
 		elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 		code, wp, cp, wl, cl, rErr := evalNumericRanges(elapsedMs, *warnRaw, *critRaw)
 		if rErr != nil {

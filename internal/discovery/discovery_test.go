@@ -428,15 +428,13 @@ func TestScanner_ConcurrencySemaphoreAndTimeoutCaps(t *testing.T) {
 
 	// Start 2 concurrent scans that block inside HTTP metadata fetch.
 	for range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_, _ = sc.Scan(ctx, ScanRequest{
 				Targets: "127.0.0.1",
 				Ports:   []int{port},
 				Timeout: 3 * time.Second,
 			})
-		}()
+		})
 	}
 
 	// Wait until both scans are actively running inside the slow HTTP handler.

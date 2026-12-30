@@ -181,7 +181,7 @@ define service {
 	}
 
 	var (
-		st    store.Store = memory.New()
+		st    store.Store = newMemoryStore(t)
 		isPG  bool
 		memSt *memory.Store
 	)
@@ -484,7 +484,7 @@ func TestBrokerHealsOnLongOutputDesync(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	mem := memory.New()
+	mem := newMemoryStore(t)
 	defer mem.Close()
 
 	wantLong := buildDiagReport("heal-h1", "HOST", 1)
@@ -614,7 +614,7 @@ func TestBrokerJsonFileModuleReceivesPlainLongOutput(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	mem := memory.New()
+	mem := newMemoryStore(t)
 	defer mem.Close()
 
 	wantLong := buildDiagReport("mod-h1", "HOST", 1)

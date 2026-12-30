@@ -72,40 +72,38 @@ func sampleState(t *testing.T) *State {
 				{Name: "bob", HostNotificationsEnabled: true, ServiceNotificationsEnabled: true},
 			},
 		}),
-		RetentionSnapshot: domain.RetentionSnapshot{
-			Hosts: []domain.HostStatus{
-				{Name: "db", State: domain.HostPending},
-				{
-					Name: "web", Alias: "Web", Address: "192.0.2.1", State: domain.HostUnreachable, StateType: domain.StateHard,
-					LastCheck: &checked, Output: "gone\naway", LongOutput: "a\r\nb", EventID: 9, ProblemID: 4, ModifiedAttributes: 3,
-				},
+		Hosts: []domain.HostStatus{
+			{Name: "db", State: domain.HostPending},
+			{
+				Name: "web", Alias: "Web", Address: "192.0.2.1", State: domain.HostUnreachable, StateType: domain.StateHard,
+				LastCheck: &checked, Output: "gone\naway", LongOutput: "a\r\nb", EventID: 9, ProblemID: 4, ModifiedAttributes: 3,
 			},
-			Services: []domain.ServiceStatus{{
-				HostName: "web", Description: "HTTP", State: domain.ServiceCritical, Acknowledged: true, LatencyMs: 1500, Attempt: 2,
-			}},
-			Acknowledgements: []domain.Acknowledgement{{
-				ObjectType: domain.ObjectService, HostName: "web", ServiceDesc: "HTTP", Author: "alice", Comment: "on it", Sticky: true, Active: true,
-			}},
-			Comments: []domain.Comment{{ID: "c-1", ObjectType: domain.ObjectHost, HostName: "web", Author: "bob", Content: "see\nticket", Persistent: true, CreatedAt: now}},
-			Downtimes: []domain.Downtime{
-				{
-					ID: "flex", TriggerID: 7, ObjectType: domain.ObjectHost, HostName: "web", StartTime: now.Add(-time.Hour), EndTime: now.Add(-time.Minute),
-					Duration: 30 * time.Minute, StartedAt: &started, Active: true, CreatedAt: now.Add(-2 * time.Hour), Author: "alice", Comment: "patch",
-				},
-				{
-					ID: "later", TriggerID: 8, TriggeredBy: "flex", ObjectType: domain.ObjectService, HostName: "web", ServiceDesc: "HTTP",
-					StartTime: now.Add(time.Hour), EndTime: now.Add(3 * time.Hour), Fixed: true,
-				},
-				{ID: "over", ObjectType: domain.ObjectHost, HostName: "web", StartTime: now.Add(-time.Hour), EndTime: now.Add(-time.Minute), Fixed: true},
-				{ID: "cancelled", ObjectType: domain.ObjectHost, HostName: "web", StartTime: now, EndTime: now.Add(time.Hour), Fixed: true, Cancelled: true},
+		},
+		Services: []domain.ServiceStatus{{
+			HostName: "web", Description: "HTTP", State: domain.ServiceCritical, Acknowledged: true, LatencyMs: 1500, Attempt: 2,
+		}},
+		Acknowledgements: []domain.Acknowledgement{{
+			ObjectType: domain.ObjectService, HostName: "web", ServiceDesc: "HTTP", Author: "alice", Comment: "on it", Sticky: true, Active: true,
+		}},
+		Comments: []domain.Comment{{ID: "c-1", ObjectType: domain.ObjectHost, HostName: "web", Author: "bob", Content: "see\nticket", Persistent: true, CreatedAt: now}},
+		Downtimes: []domain.Downtime{
+			{
+				ID: "flex", TriggerID: 7, ObjectType: domain.ObjectHost, HostName: "web", StartTime: now.Add(-time.Hour), EndTime: now.Add(-time.Minute),
+				Duration: 30 * time.Minute, StartedAt: &started, Active: true, CreatedAt: now.Add(-2 * time.Hour), Author: "alice", Comment: "patch",
 			},
-			ContactDowntimes: []domain.ContactDowntime{{ID: "leave", ContactName: "bob", StartTime: now, EndTime: now.Add(time.Hour), Active: true}},
-			Overrides: []domain.RuntimeOverride{
-				{Scope: domain.ScopeProgram, Attribute: domain.AttrNotifications, Value: "0"},
-				{Scope: domain.ScopeProgram, Attribute: domain.AttrExecuteServiceChecks, Value: "0"},
-				{Scope: domain.ScopeProgram, Attribute: domain.AttrEventHandlers, Value: "0", Removed: true},
-				{Scope: domain.ScopeContact, ContactName: "alice", Attribute: domain.AttrServiceNotifications, Value: "0"},
+			{
+				ID: "later", TriggerID: 8, TriggeredBy: "flex", ObjectType: domain.ObjectService, HostName: "web", ServiceDesc: "HTTP",
+				StartTime: now.Add(time.Hour), EndTime: now.Add(3 * time.Hour), Fixed: true,
 			},
+			{ID: "over", ObjectType: domain.ObjectHost, HostName: "web", StartTime: now.Add(-time.Hour), EndTime: now.Add(-time.Minute), Fixed: true},
+			{ID: "cancelled", ObjectType: domain.ObjectHost, HostName: "web", StartTime: now, EndTime: now.Add(time.Hour), Fixed: true, Cancelled: true},
+		},
+		ContactDowntimes: []domain.ContactDowntime{{ID: "leave", ContactName: "bob", StartTime: now, EndTime: now.Add(time.Hour), Active: true}},
+		Overrides: []domain.RuntimeOverride{
+			{Scope: domain.ScopeProgram, Attribute: domain.AttrNotifications, Value: "0"},
+			{Scope: domain.ScopeProgram, Attribute: domain.AttrExecuteServiceChecks, Value: "0"},
+			{Scope: domain.ScopeProgram, Attribute: domain.AttrEventHandlers, Value: "0", Removed: true},
+			{Scope: domain.ScopeContact, ContactName: "alice", Attribute: domain.AttrServiceNotifications, Value: "0"},
 		},
 	}
 }

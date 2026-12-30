@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -360,13 +361,7 @@ func TestBroker_DrainForShutdownAndWaitParam(t *testing.T) {
 	mu.Lock()
 	waits := append([]string(nil), seenWait...)
 	mu.Unlock()
-	foundWait := false
-	for _, w := range waits {
-		if w == "120ms" {
-			foundWait = true
-			break
-		}
-	}
+	foundWait := slices.Contains(waits, "120ms")
 	if !foundWait {
 		cancel()
 		<-runDone

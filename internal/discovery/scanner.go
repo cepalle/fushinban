@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,8 +20,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -234,7 +234,7 @@ func ExpandTargets(raw string) ([]string, error) {
 				}
 			} else {
 				cur := prefix.Addr()
-				for i := 0; i < total; i++ {
+				for range total {
 					if err := addTarget(cur.String()); err != nil {
 						return nil, err
 					}
@@ -388,9 +388,7 @@ func (s *Scanner) Scan(ctx context.Context, req ScanRequest) (domain.DiscoveryRu
 
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for job := range jobs {
 				if scanCtx.Err() != nil {
 					return
@@ -408,7 +406,7 @@ func (s *Scanner) Scan(ctx context.Context, req ScanRequest) (domain.DiscoveryRu
 					return
 				}
 			}
-		}()
+		})
 	}
 
 enqueue:
@@ -489,7 +487,7 @@ enqueue:
 
 	completed := s.clk.Now().UTC()
 	return domain.DiscoveryRun{
-		ID:           uuid.NewString(),
+		ID:           uuid.New().String(),
 		Targets:      req.Targets,
 		Ports:        ports,
 		TriggeredBy:  req.TriggeredBy,
@@ -603,10 +601,7 @@ func fetchHTTPMetadata(ctx context.Context, client *http.Client, policy netguard
 	if err != nil {
 		return "", "", false
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
-		_ = resp.Body.Close()
-	}()
+	defer resp.Body.Close()
 
 	server = cleanDisplayText(textenc.SanitizeUTF8(resp.Header.Get("Server")), 120)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
@@ -682,12 +677,7 @@ func detectOSHeuristic(openPorts []int, banner string) string {
 		return "bsd"
 	}
 	has := func(p int) bool {
-		for _, op := range openPorts {
-			if op == p {
-				return true
-			}
-		}
-		return false
+		return slices.Contains(openPorts, p)
 	}
 	if has(3389) || has(445) || has(1433) {
 		return "windows"
@@ -873,7 +863,7 @@ func renderNagiosCfg(targets string, hosts []discoveredHost, omitDefaults bool) 
 		if tpl == "" {
 			tpl = "generic-host"
 		}
-		for _, part := range strings.Split(tpl, ",") {
+		for part := range strings.SplitSeq(tpl, ",") {
 			if pt := strings.TrimSpace(part); pt != "" {
 				hostTplSet[pt] = true
 			}

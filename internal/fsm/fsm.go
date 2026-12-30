@@ -367,10 +367,7 @@ func ApplyHostCheck(
 			newState = domain.HostUnreachable
 		}
 	}
-	maxAttempts := cfg.MaxCheckAttempts
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
+	maxAttempts := max(cfg.MaxCheckAttempts, 1)
 
 	prevOutput := status.Output
 	status.Output = res.Output
@@ -509,10 +506,7 @@ func ApplyServiceCheck(
 	status.ActiveModulations = activeMods
 
 	newState := domain.ServiceStateFromExitCode(res.ExitCode)
-	maxAttempts := cfg.MaxCheckAttempts
-	if maxAttempts < 1 {
-		maxAttempts = 1
-	}
+	maxAttempts := max(cfg.MaxCheckAttempts, 1)
 
 	prevOutput := status.Output
 	status.Output = res.Output

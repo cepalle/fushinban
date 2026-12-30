@@ -750,7 +750,7 @@ func TestWave4_HTTPMetricsAllowlistAndCardinalityCap(t *testing.T) {
 	}
 
 	// Fill up to maxHTTPMetricKeys and verify extra distinct keys land in _overflow.
-	for i := 0; i < maxHTTPMetricKeys+25; i++ {
+	for i := range maxHTTPMetricKeys + 25 {
 		m.record("GET", fmt.Sprintf("/p/%d", i), 200, time.Millisecond)
 	}
 	if len(m.counts) != maxHTTPMetricKeys+1 {

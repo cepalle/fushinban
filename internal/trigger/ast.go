@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -331,9 +332,9 @@ func (c *cmpNode) resolveNumber(in *EvalInput) (float64, bool) {
 	case fieldBusinessImpact:
 		return float64(in.BusinessImpact), true
 	case fieldMetric:
-		for i := len(in.Perfdata) - 1; i >= 0; i-- {
-			if in.Perfdata[i].Label == c.metricLabel {
-				return in.Perfdata[i].Value, true
+		for _, v := range slices.Backward(in.Perfdata) {
+			if v.Label == c.metricLabel {
+				return v.Value, true
 			}
 		}
 		return 0, false

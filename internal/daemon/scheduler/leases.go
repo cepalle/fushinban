@@ -15,10 +15,7 @@ func (d *Daemon) nextReqID(prefix string) string {
 }
 
 func computeLeaseDeadline(now time.Time, timeout time.Duration) time.Time {
-	ttl := timeout + 10*time.Second
-	if ttl < defaultLeaseTimeout {
-		ttl = defaultLeaseTimeout
-	}
+	ttl := max(timeout+10*time.Second, defaultLeaseTimeout)
 	return now.Add(ttl)
 }
 

@@ -39,8 +39,7 @@ func newUsageError(format string, args ...any) error {
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		var uErr usageError
-		if errors.As(err, &uErr) {
+		if _, ok := errors.AsType[usageError](err); ok {
 			os.Exit(2)
 		}
 		slog.Default().Error("fatal error", "err", err)

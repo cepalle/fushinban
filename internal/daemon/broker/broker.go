@@ -11,8 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/cepalle/shinken-go/internal/clock"
@@ -215,7 +215,7 @@ func New(opts Options) (*Daemon, error) {
 
 	d := &Daemon{
 		opts:             opts,
-		instanceID:       uuid.NewString(),
+		instanceID:       uuid.New().String(),
 		retentionPolicy:  retPolicy,
 		clk:              opts.Clock,
 		logger:           logger,
@@ -412,9 +412,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}()
 	}
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		topoTicker := time.NewTicker(2 * time.Second)
 		defer topoTicker.Stop()
 		for {
@@ -425,12 +423,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 				d.pollTopology(ctx)
 			}
 		}
-	}()
+	})
 
 	if d.store != nil && d.opts.RetentionInterval > 0 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			retTicker := time.NewTicker(d.opts.RetentionInterval)
 			defer retTicker.Stop()
 			for {
@@ -451,7 +447,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	workers := make(map[string]*schedPollerHandle)

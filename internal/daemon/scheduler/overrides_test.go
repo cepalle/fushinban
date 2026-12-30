@@ -105,7 +105,7 @@ func TestOverridesReachTheNextScheduler(t *testing.T) {
 	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { rpc.WriteJSON(w, http.StatusOK, snap) }))
 	defer broker.Close()
 	slice := oneOfEach(domain.GlobalSettings{})
-	slice.Services[0].RetainNonStatusInformation = boolPtr(false)
+	slice.Services[0].RetainNonStatusInformation = new(false)
 	next, _ := newLoadedScheduler(t, testNow, nil, nil)
 	if err := next.ApplyConfig(rpc.PushConfigRequest{
 		Active: true, ConfigHash: "h", LeaderEpoch: 1, SchedulerEpoch: 1, Slice: slice, Peers: rpc.PeerDirectory{BrokerURL: broker.URL},
@@ -123,7 +123,7 @@ func TestOverridesReachTheNextScheduler(t *testing.T) {
 func TestReloadAppliesGlobalDirectives(t *testing.T) {
 	d, _ := newLoadedScheduler(t, testNow, oneOfEach(domain.GlobalSettings{ServiceCheckTimeout: 10 * time.Second}), nil)
 	mustReload(t, d, "v2", oneOfEach(domain.GlobalSettings{
-		EnableNotifications: boolPtr(false), ExecuteHostChecks: boolPtr(false), ServiceCheckTimeout: 99 * time.Second, GlobalHostEventHandler: "c",
+		EnableNotifications: new(false), ExecuteHostChecks: new(false), ServiceCheckTimeout: 99 * time.Second, GlobalHostEventHandler: "c",
 	}))
 	if d.program.Notifications || d.program.ExecuteHostChecks || d.program.GlobalHostEventHandler != "c" {
 		t.Fatalf("program settings after the reload: %+v", d.program)

@@ -3,6 +3,7 @@
 package fsm
 
 import (
+	"slices"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -46,7 +47,7 @@ func applyModulations(
 						}
 						goto doneResultMods
 					}
-					if intInSlice(exitCode, m.ExitCodesMatch) {
+					if slices.Contains(m.ExitCodesMatch, exitCode) {
 						exitCode = m.ExitCodeModulation
 						if m.Name != "" {
 							activeMods = appendUniqueString(activeMods, m.Name)
@@ -83,20 +84,9 @@ doneBIMods:
 	return exitCode, bi, activeMods
 }
 
-func intInSlice(v int, list []int) bool {
-	for _, item := range list {
-		if item == v {
-			return true
-		}
-	}
-	return false
-}
-
 func appendUniqueString(list []string, s string) []string {
-	for _, item := range list {
-		if item == s {
-			return list
-		}
+	if slices.Contains(list, s) {
+		return list
 	}
 	return append(list, s)
 }

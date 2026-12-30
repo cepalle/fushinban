@@ -497,13 +497,13 @@ func readQueryBlock(r *bufio.Reader, maxSize int) (string, bool, error) {
 // still honor ResponseHeader and KeepAlive preferences (defaulting to fixed16 on error).
 func inspectRawHints(raw string) (fixed16 bool, keepAlive bool) {
 	fixed16 = true
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		sep := strings.IndexByte(line, ':')
-		if sep < 0 {
+	for line := range strings.SplitSeq(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		before, after, ok := strings.Cut(line, ":")
+		if !ok {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(line[:sep]))
-		val := strings.ToLower(strings.TrimSpace(line[sep+1:]))
+		key := strings.ToLower(strings.TrimSpace(before))
+		val := strings.ToLower(strings.TrimSpace(after))
 		switch key {
 		case "responseheader":
 			switch val {

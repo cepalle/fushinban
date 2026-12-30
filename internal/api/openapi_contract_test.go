@@ -438,8 +438,7 @@ func structJSONFields(rt reflect.Type) map[string]bool {
 		rt = rt.Elem()
 	}
 	out := make(map[string]bool)
-	for i := range rt.NumField() {
-		f := rt.Field(i)
+	for f := range rt.Fields() {
 		if !f.IsExported() {
 			continue
 		}

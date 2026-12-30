@@ -14,7 +14,7 @@ import (
 // The state given to a skipped check goes through the state machine: history, business rules and
 // notifications follow, as for any change of state.
 func TestSkippedCheckChangesTheStateLikeAResult(t *testing.T) {
-	slice := oneOfEach(domain.GlobalSettings{HostDownDisableServiceChecks: boolPtr(true), ServiceSkipCheckHostDownStatus: intPtr(2)})
+	slice := oneOfEach(domain.GlobalSettings{HostDownDisableServiceChecks: new(true), ServiceSkipCheckHostDownStatus: new(2)})
 	slice.Services = append(slice.Services, domain.Service{HostName: "h", Description: "bp", BPRule: "h,s", MaxCheckAttempts: 1})
 	d, fc := newLoadedScheduler(t, testNow, slice, func(o *Options) { o.SuppressImpactAlerts = false })
 	mustExecute(t, d, result(svcS, 0, "OK"), result(hostH, 1, "DOWN"))
@@ -91,7 +91,7 @@ func TestTimeoutStateNeedsATimeout(t *testing.T) {
 }
 
 func TestUserMacrosStayOutOfTheEnvironment(t *testing.T) {
-	slice := oneOfEach(domain.GlobalSettings{EnableEnvironmentMacros: boolPtr(true)})
+	slice := oneOfEach(domain.GlobalSettings{EnableEnvironmentMacros: new(true)})
 	slice.UserMacros = map[string]string{"$USER3$": "s3cr3t"}
 	slice.Commands[0].CommandLine = "/bin/check -H $HOSTNAME$"
 	d, fc := newLoadedScheduler(t, testNow, slice, nil)

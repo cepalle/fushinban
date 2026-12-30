@@ -174,10 +174,7 @@ func normalizePrefix(pfx netip.Prefix) netip.Prefix {
 	pfx = netip.PrefixFrom(pfx.Addr().WithZone(""), pfx.Bits()).Masked()
 	addr := pfx.Addr()
 	if addr.Is4In6() {
-		bits := pfx.Bits() - 96
-		if bits < 0 {
-			bits = 0
-		}
+		bits := max(pfx.Bits()-96, 0)
 		return netip.PrefixFrom(addr.Unmap(), bits).Masked()
 	}
 	return pfx

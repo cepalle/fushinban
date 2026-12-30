@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -782,7 +783,7 @@ func confineConfigPathWithBase(absBase, resolvedBase, rel string) (string, error
 	if strings.HasPrefix(norm, "/") {
 		return "", fmt.Errorf("%w: absolute paths are not allowed", errInvalidConfigPath)
 	}
-	for _, seg := range strings.Split(norm, "/") {
+	for seg := range strings.SplitSeq(norm, "/") {
 		if seg == ".." {
 			return "", fmt.Errorf("%w: path traversal is not allowed", errInvalidConfigPath)
 		}
@@ -861,8 +862,7 @@ func evalSymlinksWithMissingTail(target string, depth int) (string, error) {
 		}
 		p = parent
 	}
-	for i := len(prefixes) - 1; i >= 0; i-- {
-		p := prefixes[i]
+	for i, p := range slices.Backward(prefixes) {
 		parent := filepath.Dir(p)
 		base := filepath.Base(p)
 		if parent == p {
@@ -896,8 +896,8 @@ func evalSymlinksWithMissingTail(target string, depth int) (string, error) {
 		for j := i - 1; j >= 0; j-- {
 			next = filepath.Join(next, filepath.Base(prefixes[j]))
 		}
-		for j := len(tail) - 1; j >= 0; j-- {
-			next = filepath.Join(next, tail[j])
+		for _, t := range slices.Backward(tail) {
+			next = filepath.Join(next, t)
 		}
 		return evalSymlinksWithMissingTail(next, depth+1)
 	}
@@ -907,8 +907,8 @@ func evalSymlinksWithMissingTail(target string, depth int) (string, error) {
 		return "", err
 	}
 	res := resolved
-	for i := len(tail) - 1; i >= 0; i-- {
-		res = filepath.Join(res, tail[i])
+	for _, t := range slices.Backward(tail) {
+		res = filepath.Join(res, t)
 	}
 	return filepath.Clean(res), nil
 }
@@ -946,7 +946,7 @@ func isPathUnderDir(filePath, dirPath string) bool {
 }
 
 func hasStateDirSegment(rel string) bool {
-	for _, seg := range strings.Split(rel, "/") {
+	for seg := range strings.SplitSeq(rel, "/") {
 		if strings.EqualFold(seg, StateDirName) {
 			return true
 		}
@@ -973,8 +973,8 @@ func isUNCOrDevicePath(raw string) bool {
 func extractIncludeDirectives(content string) []virtualInclude {
 	var includes []virtualInclude
 	inBlock := false
-	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n"), "\n")
-	for _, raw := range lines {
+	lines := strings.SplitSeq(strings.ReplaceAll(strings.ReplaceAll(content, "\r\n", "\n"), "\r", "\n"), "\n")
+	for raw := range lines {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
 			continue

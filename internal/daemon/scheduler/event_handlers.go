@@ -6,8 +6,7 @@ import (
 	"cmp"
 	"strings"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/macro"
@@ -78,7 +77,7 @@ func (d *Daemon) runHandlerLocked(key checkKey, command string, fx *effects) {
 		return
 	}
 	d.raiseAlertLocked(domain.NotificationRequest{
-		ID:               uuid.NewString(),
+		ID:               uuid.New().String(),
 		Kind:             domain.NotificationKindEventHandler,
 		ObjectType:       key.objectType,
 		HostName:         key.hostName,

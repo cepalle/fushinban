@@ -717,16 +717,14 @@ func TestReloadableTLS_ConcurrentReloadAndDebounce(t *testing.T) {
 	curNow = curNow.Add(2 * time.Second)
 	clockMu.Unlock()
 	for range 16 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			if _, err := rel.getCert(); err != nil {
 				t.Errorf("getCert after advance failed: %v", err)
 			}
 			if rel.getCAPool() == nil {
 				t.Error("getCAPool after advance returned nil")
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

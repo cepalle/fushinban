@@ -419,11 +419,11 @@ func TestNSCA_ConcurrentSubmissions_Race(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, totalExpected)
-	for w := 0; w < workers; w++ {
+	for w := range workers {
 		wg.Add(1)
 		go func(workerID int) {
 			defer wg.Done()
-			for i := 0; i < perWorker; i++ {
+			for i := range perWorker {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				pkt := Packet{
 					HostName:     fmt.Sprintf("node-%02d", workerID),

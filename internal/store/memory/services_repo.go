@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -407,7 +408,7 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 		if f.Realm != "" && svc.Realm != f.Realm {
 			continue
 		}
-		if f.ServiceGroup != "" && !contains(svc.ServiceGroups, f.ServiceGroup) {
+		if f.ServiceGroup != "" && !slices.Contains(svc.ServiceGroups, f.ServiceGroup) {
 			continue
 		}
 		if f.BPOnly && svc.BPRule == "" {

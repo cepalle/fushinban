@@ -4,6 +4,7 @@ package config
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -565,9 +566,7 @@ func getCustomVars(b *RawBlock) map[string]string {
 
 func copyMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
+	maps.Copy(out, in)
 	return out
 }
 

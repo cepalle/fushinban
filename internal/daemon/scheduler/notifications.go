@@ -7,8 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
@@ -285,7 +284,7 @@ func (d *Daemon) sendNotificationsLocked(key checkKey, cfg *objectConfig, st *li
 				line, args = builtinNotifyLog, []string{builtinNotifyLog}
 			}
 			d.raiseAlertLocked(domain.NotificationRequest{
-				ID:               uuid.NewString(),
+				ID:               uuid.New().String(),
 				Kind:             domain.NotificationKindNotification,
 				ObjectType:       key.objectType,
 				HostName:         key.hostName,

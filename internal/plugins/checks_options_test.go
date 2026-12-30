@@ -582,3 +582,25 @@ func TestDynamicEnvMacros_StripsSecrets(t *testing.T) {
 		}
 	}
 }
+
+func TestNoBodyDoesNotWaitForAnEndlessPage(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_ = http.NewResponseController(w).Flush()
+		<-release
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r := loopbackRunner()
+	start := time.Now()
+	res := r.Execute(ctx, domain.CheckRequest{
+		CommandArgs: []string{"builtin://check_http", "-u", srv.URL, "-j", "GET", "--no-body"},
+	})
+	if took := time.Since(start); res.ExitCode != 0 || took > 2*time.Second {
+		t.Fatalf("after %s: %+v", took, res)
+	}
+}

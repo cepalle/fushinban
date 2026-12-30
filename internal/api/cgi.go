@@ -223,7 +223,7 @@ func (r *cgiRequest) selectors(options []string) nagjson.Object {
 // option is not given.
 func cgiChoices[T any](r *cgiRequest, option string, values map[string]T) ([]T, error) {
 	var out []T
-	for _, name := range strings.Fields(r.get(option)) {
+	for name := range strings.FieldsSeq(r.get(option)) {
 		v, known := values[name]
 		if !known {
 			return nil, cgiInvalidValue(option, name)

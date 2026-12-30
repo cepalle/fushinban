@@ -584,7 +584,7 @@ func TestOptionAllowed(t *testing.T) {
 	}
 }
 
-var reflectTimeType = reflect.TypeOf(time.Time{})
+var reflectTimeType = reflect.TypeFor[time.Time]()
 
 func populateReflectValue(v reflect.Value) {
 	if !v.CanSet() {

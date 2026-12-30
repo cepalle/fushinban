@@ -739,9 +739,9 @@ func TestHTTPErrorHelpersAndSendCommandRequest(t *testing.T) {
 	}
 
 	req := CommandRequest{
-		ExternalCommand: domain.ExternalCommand{Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "web-01"},
-		LeaderEpoch:     9,
-		SchedulerEpoch:  4,
+		Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "web-01",
+		LeaderEpoch:    9,
+		SchedulerEpoch: 4,
 	}
 	if err := cli.SendCommandRequest(context.Background(), srv.URL, req); err != nil {
 		t.Fatalf("SendCommandRequest failed: %v", err)

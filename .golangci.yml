@@ -1,4 +1,4 @@
-# golangci-lint v2 configuration (compatible with Go 1.26 and golangci-lint v2.x)
+# golangci-lint v2 configuration (compatible with Go 1.27 and golangci-lint v2.x)
 version: "2"
 
 run:

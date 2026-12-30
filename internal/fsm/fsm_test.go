@@ -85,7 +85,7 @@ func TestServiceFSM_FlappingAndImpactSuppression(t *testing.T) {
 	}
 
 	var sawFlapStart bool
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		code := 2
 		if i%2 == 0 {
 			code = 0

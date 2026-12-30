@@ -467,8 +467,8 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 		isBuiltin      bool
 		checkDirBypass bool
 	)
-	if strings.HasPrefix(lookup, "builtin://") {
-		lookup = strings.TrimPrefix(lookup, "builtin://")
+	if after, ok := strings.CutPrefix(lookup, "builtin://"); ok {
+		lookup = after
 		builtinFn, isBuiltin = r.builtins[lookup]
 	} else if strings.ContainsAny(cmdName, `/\`) || filepath.IsAbs(cmdName) {
 		base := strings.ToLower(filepath.Base(cmdName))
@@ -548,8 +548,7 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 
 	exitCode := execRes.ExitCode
 	if execRes.Err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(execRes.Err, &exitErr) {
+		if _, ok := errors.AsType[*exec.ExitError](execRes.Err); !ok {
 			res.ExitCode = 3
 			res.Output = fmt.Sprintf("UNKNOWN - %v", execRes.Err)
 			res.Error = execRes.Err.Error()

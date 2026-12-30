@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -144,9 +145,7 @@ func (m *mockOIDCIdP) handleToken(w http.ResponseWriter, r *http.Request) {
 	alg := m.signAlg
 	tamper := m.tamperSig
 	claims := make(map[string]any, len(m.nextClaims))
-	for k, v := range m.nextClaims {
-		claims[k] = v
-	}
+	maps.Copy(claims, m.nextClaims)
 	m.mu.Unlock()
 
 	if !ok {

@@ -7,8 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -528,7 +527,7 @@ type takeover struct {
 // takeOverAlerts makes this process the only one that may alert for the hosts of req, and
 // returns what the previous owners of the new ones sent or were about to send.
 func (d *Daemon) takeOverAlerts(ctx context.Context, req rpc.PushConfigRequest, allHosts, newHosts []string) (takeover, error) {
-	out := takeover{ownership: ownership{owner: d.alertOwner(req.LeaderEpoch, req.SchedulerEpoch)}}
+	out := takeover{owner: d.alertOwner(req.LeaderEpoch, req.SchedulerEpoch)}
 	if d.register == nil || req.Slice == nil {
 		return out, nil
 	}
@@ -728,7 +727,7 @@ func (d *Daemon) queueRecordedAlertsLocked(entries []domain.OutboxEntry, touched
 			req.ID = entry.ID
 		}
 		if entry.ID == "" {
-			entry.ID = uuid.NewString()
+			entry.ID = uuid.New().String()
 			req.ID = entry.ID
 		}
 		if req.Realm == "" {

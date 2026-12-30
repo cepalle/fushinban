@@ -19,10 +19,7 @@ func parseWatchdogInterval(raw string) (time.Duration, bool) {
 	if err != nil || usec <= 0 {
 		return 0, false
 	}
-	half := (time.Duration(usec) * time.Microsecond) / 2
-	if half < 10*time.Millisecond {
-		half = 10 * time.Millisecond
-	}
+	half := max((time.Duration(usec)*time.Microsecond)/2, 10*time.Millisecond)
 	return half, true
 }
 

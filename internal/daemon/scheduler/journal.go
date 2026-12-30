@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -292,8 +293,8 @@ func (j *alertJournal) compactLocked(extra []journalRecord) error {
 		)
 		if nonTermBytes <= j.maxBytes {
 			termStart := len(terminal)
-			for i := len(terminal) - 1; i >= 0; i-- {
-				sz := int64(len(terminal[i]))
+			for i, t := range slices.Backward(terminal) {
+				sz := int64(len(t))
 				if finalBytes+sz > j.maxBytes {
 					break
 				}

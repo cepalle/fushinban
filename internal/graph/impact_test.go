@@ -199,16 +199,14 @@ func TestAnalyzeAt_HonorsPeriodAndCriteria(t *testing.T) {
 	// Concurrent Analyze calls must be race-free.
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			hCopy := map[string]*domain.HostStatus{
 				"master":     {Name: "master", State: domain.HostDown},
 				"dep-period": {Name: "dep-period", State: domain.HostDown},
 				"dep-crit":   {Name: "dep-crit", State: domain.HostUp},
 			}
 			AnalyzeAt(g, hCopy, nil, periods, workTime)
-		}()
+		})
 	}
 	wg.Wait()
 }

@@ -508,20 +508,16 @@ func matchStringSlice(list []string, op, want string, re *regexp.Regexp) bool {
 		if re == nil {
 			return false
 		}
-		for _, item := range list {
-			if re.MatchString(item) {
-				return true
-			}
+		if slices.ContainsFunc(list, re.MatchString) {
+			return true
 		}
 		return re.MatchString(strings.Join(list, ","))
 	case "!~", "!~~":
 		if re == nil {
 			return false
 		}
-		for _, item := range list {
-			if re.MatchString(item) {
-				return false
-			}
+		if slices.ContainsFunc(list, re.MatchString) {
+			return false
 		}
 		return !re.MatchString(strings.Join(list, ","))
 	default:
@@ -620,11 +616,8 @@ func formatCSVCellWithCustomSeps(v any, datasetSep, fieldSep, listSep byte) stri
 func sanitizeSepText(s string, seps ...byte) string {
 	needsReplace := false
 	for i := 0; i < len(s); i++ {
-		for _, sep := range seps {
-			if s[i] == sep {
-				needsReplace = true
-				break
-			}
+		if slices.Contains(seps, s[i]) {
+			needsReplace = true
 		}
 		if needsReplace {
 			break
@@ -634,19 +627,13 @@ func sanitizeSepText(s string, seps ...byte) string {
 		return s
 	}
 	repl := byte(' ')
-	for _, sep := range seps {
-		if sep == ' ' {
-			repl = '_'
-			break
-		}
+	if slices.Contains(seps, ' ') {
+		repl = '_'
 	}
 	b := []byte(s)
 	for i := range b {
-		for _, sep := range seps {
-			if b[i] == sep {
-				b[i] = repl
-				break
-			}
+		if slices.Contains(seps, b[i]) {
+			b[i] = repl
 		}
 	}
 	return string(b)

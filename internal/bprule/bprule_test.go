@@ -134,7 +134,7 @@ func TestEvaluate_MatchesCompiledAndCapsExplanationParts(t *testing.T) {
 	hosts["node-20"] = domain.HostDown
 
 	// Deterministic Hosts() ordering via sorted fake lookup wrapper.
-	lookup := sortedFakeLookup{fakeLookup: fakeLookup{hosts: hosts}}
+	lookup := sortedFakeLookup{hosts: hosts}
 	ast, err := Parse("node-*")
 	if err != nil {
 		t.Fatalf("Parse: %v", err)
@@ -260,19 +260,17 @@ func (g groupFakeLookup) ServiceGroupMembers(name string) []NodeID {
 
 func TestThreshold_UnparenthesizedHostSvcAndGroupSelectors(t *testing.T) {
 	lookup := groupFakeLookup{
-		fakeLookup: fakeLookup{
-			hosts: map[string]domain.HostState{
-				"web-1": domain.HostUp,
-				"web-2": domain.HostUp,
-				"web-3": domain.HostDown,
-				"db-1":  domain.HostUp,
-			},
-			services: map[string]map[string]domain.ServiceState{
-				"web-1": {"HTTP": domain.ServiceOK, "TLS": domain.ServiceOK},
-				"web-2": {"HTTP": domain.ServiceOK, "TLS": domain.ServiceWarning},
-				"web-3": {"HTTP": domain.ServiceCritical},
-				"db-1":  {"PostgreSQL": domain.ServiceOK},
-			},
+		hosts: map[string]domain.HostState{
+			"web-1": domain.HostUp,
+			"web-2": domain.HostUp,
+			"web-3": domain.HostDown,
+			"db-1":  domain.HostUp,
+		},
+		services: map[string]map[string]domain.ServiceState{
+			"web-1": {"HTTP": domain.ServiceOK, "TLS": domain.ServiceOK},
+			"web-2": {"HTTP": domain.ServiceOK, "TLS": domain.ServiceWarning},
+			"web-3": {"HTTP": domain.ServiceCritical},
+			"db-1":  {"PostgreSQL": domain.ServiceOK},
 		},
 		hostGroups: map[string][]string{
 			"web-hosts": {"web-1", "web-2", "web-3"},
@@ -431,7 +429,7 @@ func TestTopologicalOrder_OrderAndCycleDetection(t *testing.T) {
 }
 
 func TestThreshold_WildcardExpansionAndUnknownVsCritical(t *testing.T) {
-	lookup := sortedFakeLookup{fakeLookup: fakeLookup{
+	lookup := sortedFakeLookup{
 		hosts: map[string]domain.HostState{
 			"web-01": domain.HostUp,
 			"web-02": domain.HostUp,
@@ -441,8 +439,7 @@ func TestThreshold_WildcardExpansionAndUnknownVsCritical(t *testing.T) {
 			"web-01": {"HTTP": domain.ServiceOK},
 			"web-02": {"HTTP": domain.ServiceOK},
 			"web-03": {"HTTP": domain.ServiceCritical},
-		},
-	}}
+		}}
 
 	ast, err := Parse("2 of: (web*,HTTP)")
 	if err != nil {
@@ -527,7 +524,7 @@ func TestEvaluate_ExplanationByteBudgetAndTopologicalHeapOrder(t *testing.T) {
 }
 
 func TestEvaluate_NestedExplanationPreservesOuterPrefix(t *testing.T) {
-	lookup := sortedFakeLookup{fakeLookup: fakeLookup{
+	lookup := sortedFakeLookup{
 		hosts: map[string]domain.HostState{
 			"h1":   domain.HostUp,
 			"web1": domain.HostUp,
@@ -535,8 +532,7 @@ func TestEvaluate_NestedExplanationPreservesOuterPrefix(t *testing.T) {
 			"web3": domain.HostDown,
 			"db1":  domain.HostUp,
 			"db2":  domain.HostUp,
-		},
-	}}
+		}}
 	cases := []struct {
 		expr       string
 		wantState  domain.ServiceState
@@ -562,7 +558,7 @@ func TestEvaluate_NestedExplanationPreservesOuterPrefix(t *testing.T) {
 }
 
 func TestThreshold_NegatedWildcardExpansion(t *testing.T) {
-	lookup := sortedFakeLookup{fakeLookup: fakeLookup{
+	lookup := sortedFakeLookup{
 		hosts: map[string]domain.HostState{
 			"web-01": domain.HostUp,
 			"web-02": domain.HostDown,
@@ -572,8 +568,7 @@ func TestThreshold_NegatedWildcardExpansion(t *testing.T) {
 			"web-01": {"HTTP": domain.ServiceOK},
 			"web-02": {"HTTP": domain.ServiceCritical},
 			"web-03": {"HTTP": domain.ServiceCritical},
-		},
-	}}
+		}}
 
 	// 1. Negated wildcard service inside ThresholdNode expands into 3 negated children.
 	// web-01/HTTP=OK -> NOT=CRITICAL; web-02/HTTP=CRITICAL -> NOT=OK; web-03/HTTP=CRITICAL -> NOT=OK -> 2 of 3 OK!
@@ -647,10 +642,9 @@ func TestCompile_WildcardOverMaxExplPartsCapsRefLabelsAndEvaluatesCorrectly(t *t
 	// Mark service #37 (past maxExplParts=16) as CRITICAL.
 	services["web-07"]["HTTP-02"] = domain.ServiceCritical
 
-	lookup := sortedServiceFakeLookup{sortedFakeLookup: sortedFakeLookup{fakeLookup: fakeLookup{
+	lookup := sortedServiceFakeLookup{
 		hosts:    hosts,
-		services: services,
-	}}}
+		services: services}
 
 	ast, err := Parse("web-*,HTTP-*")
 	if err != nil {
@@ -681,16 +675,14 @@ func TestCompile_WildcardOverMaxExplPartsCapsRefLabelsAndEvaluatesCorrectly(t *t
 	// Verify pooled explanation byte buffers are race-free and produce consistent output concurrently.
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 20 {
 				got := compiled.Evaluate(lookup)
 				if got.State != domain.ServiceCritical || got.Explanation != res.Explanation {
 					t.Errorf("concurrent Evaluate drift: state=%s expl=%q", got.State, got.Explanation)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 

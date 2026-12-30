@@ -270,7 +270,7 @@ func decodeUTF16(raw []byte, order binary.ByteOrder) string {
 		return ""
 	}
 	u16 := make([]uint16, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		u16[i] = order.Uint16(raw[i*2 : i*2+2])
 	}
 	runes := utf16.Decode(u16)
@@ -291,7 +291,7 @@ func detectBOMlessUTF16(raw []byte) (binary.ByteOrder, bool) {
 	}
 	pairs := len(raw) / 2
 	evenZeros, oddZeros := 0, 0
-	for i := 0; i < pairs; i++ {
+	for i := range pairs {
 		if raw[i*2] == 0 {
 			evenZeros++
 		}

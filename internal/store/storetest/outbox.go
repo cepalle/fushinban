@@ -322,9 +322,7 @@ func testAlertClaimRace(t *testing.T, st FullStore) {
 	for _, o := range owners {
 		term := o.SchedulerEpoch // here the second owner is also the second term
 		for range 3 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				if o == owners[1] {
 					if _, err := st.TakeOverAlerts(ctx, o, map[string]int64{"race": 0}); err != nil {
 						t.Errorf("takeover: %v", err)
@@ -341,7 +339,7 @@ func testAlertClaimRace(t *testing.T, st FullStore) {
 					}
 					mu.Unlock()
 				}
-			}()
+			})
 		}
 	}
 	wg.Wait()

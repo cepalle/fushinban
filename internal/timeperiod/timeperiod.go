@@ -4,6 +4,7 @@ package timeperiod
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -581,11 +582,9 @@ func (e *Evaluator) isActiveCompiled(cp *compiledPeriod, t time.Time, visited []
 		return true
 	}
 	periodName := cp.tp.Name
-	for _, v := range visited {
-		if v == periodName {
-			*hitCycle = true
-			return false
-		}
+	if slices.Contains(visited, periodName) {
+		*hitCycle = true
+		return false
 	}
 	if cp.missingExclude {
 		return false
@@ -737,10 +736,7 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 			if r.EndMin <= minOfDay {
 				continue
 			}
-			cand := r.StartMin
-			if cand < minOfDay {
-				cand = minOfDay
-			}
+			cand := max(r.StartMin, minOfDay)
 			if cand < bestStart {
 				bestStart = cand
 			}
@@ -908,12 +904,9 @@ func (e *Evaluator) activeBlockEndMemo(
 	subCycle := false
 	for _, subName := range tp.Exclude {
 		seen := false
-		for _, v := range visited {
-			if v == subName {
-				seen = true
-				subCycle = true
-				break
-			}
+		if slices.Contains(visited, subName) {
+			seen = true
+			subCycle = true
 		}
 		if seen {
 			continue

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -594,11 +595,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}()
 	var dictWG sync.WaitGroup
-	dictWG.Add(1)
-	go func() {
-		defer dictWG.Done()
+	dictWG.Go(func() {
 		d.runDictSyncLoop(ctx)
-	}()
+	})
 	defer dictWG.Wait()
 	d.mu.Lock()
 	d.baseCtx = ctx
@@ -887,10 +886,8 @@ func appendUniqueString(list []string, s string) []string {
 	if s == "" {
 		return list
 	}
-	for _, item := range list {
-		if item == s {
-			return list
-		}
+	if slices.Contains(list, s) {
+		return list
 	}
 	return append(list, s)
 }

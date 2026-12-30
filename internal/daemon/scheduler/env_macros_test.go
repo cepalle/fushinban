@@ -33,7 +33,7 @@ func TestWorkersGetTheirTagsAndEnvMacros(t *testing.T) {
 	slice := &domain.RealmConfigSlice{
 		Realm: "All",
 		GlobalSettings: domain.GlobalSettings{
-			EnableEnvironmentMacros: boolPtr(true),
+			EnableEnvironmentMacros: new(true),
 		},
 		TimePeriods: []domain.TimePeriod{{
 			Name: "always",

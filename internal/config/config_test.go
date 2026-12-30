@@ -1094,7 +1094,7 @@ define host {
 	// 3. BuildDispatchPlan uses consistent hashing (deterministic + low churn when adding a scheduler).
 	var hostsCfg strings.Builder
 	hostsCfg.WriteString("define command {\n  command_name chk\n  command_line builtin://check_dummy 0 OK\n}\n")
-	for i := 0; i < 60; i++ {
+	for i := range 60 {
 		fmt.Fprintf(&hostsCfg, "define host {\n  host_name host-%03d\n  address 10.0.0.%d\n  check_command chk\n}\n", i, i+1)
 	}
 	rawPlan, err := ParseText("plan.cfg", hostsCfg.String())

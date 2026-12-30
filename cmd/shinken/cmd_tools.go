@@ -417,7 +417,7 @@ func runDiscover(args []string, stdout, stderr io.Writer) error {
 
 	var ports []int
 	if strings.TrimSpace(*portsRaw) != "" {
-		for _, tok := range strings.Split(*portsRaw, ",") {
+		for tok := range strings.SplitSeq(*portsRaw, ",") {
 			tok = strings.TrimSpace(tok)
 			if tok == "" {
 				continue
