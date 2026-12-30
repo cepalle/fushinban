@@ -321,9 +321,6 @@ func (d *Daemon) Ready(ctx context.Context) error {
 	if d.store == nil {
 		return errors.New("broker store not configured")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	pingCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if err := d.store.Ping(pingCtx); err != nil {
@@ -363,9 +360,6 @@ func (d *Daemon) rpcReady() bool {
 // cycles via per-scheduler locks) up to timeout before HTTP/RPC shutdown.
 func (d *Daemon) DrainForShutdown(ctx context.Context, timeout time.Duration) error {
 	d.draining.Store(true)
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if timeout <= 0 {
 		timeout = defaultShutdownDrainTimeout
 	}
@@ -411,7 +405,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
 	defer d.closeAllSubscribers()
 	defer d.CloseModules()
-	defer d.releaseAllHeldLeases()
+	defer d.releaseAllHeldLeases(context.WithoutCancel(ctx))
 
 	var wg sync.WaitGroup
 	if d.store != nil {

@@ -1094,11 +1094,11 @@ func marshalBrokJSON(v any) (json.RawMessage, error) {
 
 // materializeBrokBatchForLegacyBroker converts sidecar/unchanged broks into inline Payload.long_output
 // for Brokers that do not advertise CapabilityOutputSidecar during rolling upgrades.
-func (d *Daemon) materializeBrokBatchForLegacyBroker(resp rpc.BrokBatchResponse) rpc.BrokBatchResponse {
+func (d *Daemon) materializeBrokBatchForLegacyBroker(ctx context.Context, resp rpc.BrokBatchResponse) rpc.BrokBatchResponse {
 	if len(resp.Broks) == 0 {
 		return resp
 	}
-	baseCtx := d.baseContext()
+	baseCtx := ctx
 	out := make([]domain.Brok, len(resp.Broks))
 	copy(out, resp.Broks)
 	for i := range out {
@@ -1202,6 +1202,7 @@ func (d *Daemon) lookupLongOutputBySHA(b *domain.Brok) (string, bool) {
 			}
 			return inline, true
 		}
+	default:
 	}
 	return "", false
 }
@@ -1226,6 +1227,7 @@ func patchPayloadLongOutput(typ domain.BrokType, raw json.RawMessage, longOut st
 		if out, err := json.Marshal(s); err == nil {
 			return out
 		}
+	default:
 	}
 	return raw
 }
@@ -1318,9 +1320,6 @@ func (d *Daemon) prefetchRetentionDicts(ctx context.Context, brokerURLs []string
 	if hydrated == nil || d.outputCodec == nil || d.client == nil || d.opts.DisableOutputMutualization || len(brokerURLs) == 0 {
 		return
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	var missing map[int32]struct{}
 	addMissing := func(sidecars []domain.LongOutputSidecar) {
 		for _, sc := range sidecars {
@@ -1385,9 +1384,6 @@ func (d *Daemon) syncOutputDictionaries(ctx context.Context) {
 	d.mu.Unlock()
 	if len(urls) == 0 {
 		return
-	}
-	if ctx == nil {
-		ctx = context.Background()
 	}
 	now := d.clk.Now()
 	for _, u := range urls {

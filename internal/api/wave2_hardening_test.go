@@ -637,7 +637,7 @@ func TestWave2_M11_MultiBrokerLastAdminOptimisticConcurrencyAndRateLimits(t *tes
 	close(start)
 	wg.Wait()
 
-	if !((code1 == http.StatusOK && code2 == http.StatusConflict) || (code1 == http.StatusConflict && code2 == http.StatusOK)) {
+	if (code1 != http.StatusOK || code2 != http.StatusConflict) && (code1 != http.StatusConflict || code2 != http.StatusOK) {
 		t.Fatalf("expected one 200 and one 409 on concurrent multi-Broker admin demotions, got code1=%d code2=%d", code1, code2)
 	}
 	users, _ := st.ListUsers(ctx)

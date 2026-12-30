@@ -144,7 +144,7 @@ func (d *Daemon) writeRegister() {
 		d.register.kick()
 		return
 	}
-	d.register.flush(context.Background())
+	d.register.flush(d.register.bgCtx)
 }
 
 func (d *Daemon) runRegisterWriter(ctx context.Context) {

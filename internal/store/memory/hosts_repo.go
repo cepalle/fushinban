@@ -220,7 +220,7 @@ type hostSortStub struct {
 	sev    int
 }
 
-func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCursor) (out []domain.HostStatus, total int, hasMore bool) {
+func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCursor bool, cur hostCursor) (out []domain.HostStatus, total int, hasMore bool) {
 	q := strings.ToLower(f.Query)
 	sortKey := normalizeHostSort(f.Sort)
 	var filterState domain.HostState
@@ -344,7 +344,7 @@ func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCurs
 
 	for i := range pendingLong {
 		if i < len(out) && pendingLong[i].isStored() {
-			out[i].LongOutput = s.decodeStoredLong(pendingLong[i])
+			out[i].LongOutput = s.decodeStoredLong(ctx, pendingLong[i])
 		}
 	}
 	return out, total, hasMore
@@ -354,7 +354,7 @@ func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.Hos
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
-	out, _, _ := s.selectHostsPage(f, false, hostCursor{})
+	out, _, _ := s.selectHostsPage(ctx, f, false, hostCursor{})
 	return out, nil
 }
 
@@ -363,7 +363,7 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 		return nil, 0, err
 	}
 	f.SkipCount = false
-	out, total, _ := s.selectHostsPage(f, false, hostCursor{})
+	out, total, _ := s.selectHostsPage(ctx, f, false, hostCursor{})
 	return out, total, nil
 }
 
@@ -384,7 +384,7 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 		}
 		hasCursor = true
 	}
-	out, total, hasMore := s.selectHostsPage(f, hasCursor, cur)
+	out, total, hasMore := s.selectHostsPage(ctx, f, hasCursor, cur)
 	var nextCursor string
 	if hasMore && len(out) > 0 {
 		nextCursor = encodeHostCursor(sortKey, out[len(out)-1])
@@ -407,7 +407,7 @@ func (s *Store) GetHost(ctx context.Context, name string) (*domain.HostStatus, e
 	sl := s.hostLongOutputs[name]
 	s.stateMu.RUnlock()
 	if sl.isStored() {
-		cp.LongOutput = s.decodeStoredLong(sl)
+		cp.LongOutput = s.decodeStoredLong(ctx, sl)
 	}
 	return &cp, nil
 }
@@ -458,7 +458,7 @@ func (s *Store) GetHostsByNames(ctx context.Context, names []string, omitLongOut
 
 	for i := range pendingLong {
 		if pendingLong[i].isStored() {
-			out[i].LongOutput = s.decodeStoredLong(pendingLong[i])
+			out[i].LongOutput = s.decodeStoredLong(ctx, pendingLong[i])
 		}
 	}
 	return out, nil
@@ -506,7 +506,7 @@ func (s *Store) listTopImpactSubgraphLocked(maxNodes int) []domain.HostStatus {
 	var flagged []domain.HostStatus
 	for _, h := range s.hosts {
 		if h.IsProblem || h.IsImpact {
-			flagged = append(flagged, s.materializeHostLocked(h, true))
+			flagged = append(flagged, s.materializeHostLocked(h))
 		}
 	}
 	sortSubgraphHosts(flagged)
@@ -523,7 +523,7 @@ func (s *Store) listTopImpactSubgraphLocked(maxNodes int) []domain.HostStatus {
 	}
 	all := make([]domain.HostStatus, 0, len(s.hosts))
 	for _, h := range s.hosts {
-		all = append(all, s.materializeHostLocked(h, true))
+		all = append(all, s.materializeHostLocked(h))
 	}
 	sortSubgraphHosts(all)
 	if len(all) > maxNodes {
@@ -539,7 +539,7 @@ func (s *Store) listTopImpactServicesLocked(remaining int) []domain.ServiceStatu
 	var flagged []domain.ServiceStatus
 	for _, svc := range s.services {
 		if svc.IsProblem || svc.IsImpact || svc.BPRule != "" {
-			flagged = append(flagged, s.materializeServiceLocked(svc, true))
+			flagged = append(flagged, s.materializeServiceLocked(svc))
 		}
 	}
 	sortSubgraphServices(flagged)
@@ -556,7 +556,7 @@ func (s *Store) listTopImpactServicesLocked(remaining int) []domain.ServiceStatu
 	}
 	all := make([]domain.ServiceStatus, 0, len(s.services))
 	for _, svc := range s.services {
-		all = append(all, s.materializeServiceLocked(svc, true))
+		all = append(all, s.materializeServiceLocked(svc))
 	}
 	sortSubgraphServices(all)
 	if len(all) > remaining {
@@ -642,7 +642,7 @@ func (s *Store) listRootedImpactSubgraphLocked(root string, maxNodes int) ([]dom
 				if !ok {
 					continue
 				}
-				hosts = append(hosts, s.materializeHostLocked(h, true))
+				hosts = append(hosts, s.materializeHostLocked(h))
 				loadedNames = append(loadedNames, name)
 				for _, imp := range h.Impacts {
 					enqueueRef(imp)
@@ -689,7 +689,7 @@ func (s *Store) listRootedImpactSubgraphLocked(root string, maxNodes int) ([]dom
 				if !ok {
 					continue
 				}
-				svcs = append(svcs, s.materializeServiceLocked(svc, true))
+				svcs = append(svcs, s.materializeServiceLocked(svc))
 				for _, imp := range svc.Impacts {
 					enqueueRef(imp)
 				}

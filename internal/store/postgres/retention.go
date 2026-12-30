@@ -124,7 +124,7 @@ func (s *Store) ensurePerfdataPartitionDays(ctx context.Context, days []time.Tim
 		return fmt.Errorf("acquire partition advisory lock: %w", mapPGError(err))
 	}
 	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, uerr := conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", partitionAdvisoryLockID); uerr != nil {
 			_ = conn.Conn().Close(unlockCtx)
@@ -307,7 +307,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		return s.GetRetentionStats(ctx)
 	}
 	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, uerr := lockConn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", retentionAdvisoryLockID); uerr != nil {
 			_ = lockConn.Conn().Close(unlockCtx)
@@ -320,11 +320,13 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		return domain.RetentionStats{}, fmt.Errorf("acquire partition advisory lock: %w", mapPGError(err))
 	}
 	partErr := s.ensurePerfdataPartitionsConn(ctx, lockConn, now, s.effectivePartitionDaysAhead())
-	unlockPartCtx, unlockPartCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	unlockPartCtx, unlockPartCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	_, unlockPartErr := lockConn.Exec(unlockPartCtx, "SELECT pg_advisory_unlock($1)", partitionAdvisoryLockID)
 	unlockPartCancel()
 	if unlockPartErr != nil {
-		_ = lockConn.Conn().Close(context.Background())
+		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		_ = lockConn.Conn().Close(closeCtx)
+		closeCancel()
 		return domain.RetentionStats{}, fmt.Errorf("release partition advisory lock: %w", mapPGError(unlockPartErr))
 	}
 	if partErr != nil {
@@ -708,7 +710,7 @@ func (s *Store) dropExpiredPerfdataPartitionsConn(ctx context.Context, conn *pgx
 		return 0, nil
 	}
 	defer func() {
-		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, rerr := conn.Exec(resetCtx, "RESET lock_timeout"); rerr != nil {
 			_ = conn.Conn().Close(resetCtx)

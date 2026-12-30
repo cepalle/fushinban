@@ -605,7 +605,7 @@ func populateReflectValue(v reflect.Value) {
 		v.SetFloat(3.5)
 	case reflect.String:
 		v.SetString("val")
-	case reflect.Ptr:
+	case reflect.Pointer:
 		elem := reflect.New(v.Type().Elem())
 		populateReflectValue(elem.Elem())
 		v.Set(elem)
@@ -637,7 +637,7 @@ func assertDeepCloneDistinct(t *testing.T, path string, orig, cloned reflect.Val
 		return
 	}
 	switch orig.Kind() {
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if orig.IsNil() || cloned.IsNil() {
 			if orig.IsNil() != cloned.IsNil() {
 				t.Errorf("%s: nil mismatch (orig=%v cloned=%v)", path, orig.IsNil(), cloned.IsNil())

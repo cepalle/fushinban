@@ -346,6 +346,7 @@ func evalCompiledState(n *compiledNode, lookup StateLookup) domain.ServiceState 
 				warnCount++
 			case domain.ServiceUnknown, domain.ServicePending:
 				unknownCount++
+			default:
 			}
 			remaining := total - (i + 1)
 			if okCount+warnCount+unknownCount+remaining < n.minOK {
@@ -663,6 +664,7 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 				warnCount++
 			case domain.ServiceUnknown, domain.ServicePending:
 				unknownCount++
+			default:
 			}
 		}
 		if len(n.children) > maxExplParts && !truncated {

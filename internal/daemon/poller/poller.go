@@ -214,9 +214,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Decouple in-flight check execution and result flushing from Run's ctx so
 	// SIGTERM lets already-running checks finish cleanly within DrainTimeout
 	// without generating synthetic CRITICAL/UNKNOWN storms.
-	execCtx, execCancel := context.WithCancel(context.Background())
+	execCtx, execCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer execCancel()
-	flushCtx, flushCancel := context.WithCancel(context.Background())
+	flushCtx, flushCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer flushCancel()
 
 	jobs := make(chan job, d.opts.Workers*2)

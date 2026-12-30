@@ -222,9 +222,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// Decouple in-flight notification dispatch and result flushing from Run's ctx
 	// so SIGTERM drains already-running actions cleanly without reporting synthetic
 	// failed notifications back to the Scheduler.
-	execCtx, execCancel := context.WithCancel(context.Background())
+	execCtx, execCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer execCancel()
-	flushCtx, flushCancel := context.WithCancel(context.Background())
+	flushCtx, flushCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer flushCancel()
 
 	jobs := make(chan actionJob, d.opts.Workers*2)

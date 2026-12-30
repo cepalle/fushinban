@@ -43,7 +43,7 @@ func unlockFile(f *os.File) {
 		return
 	}
 	var ov syscall.Overlapped
-	_, _, _ = procUnlockFileEx.Call(
+	_, _, _ = procUnlockFileEx.Call( //nolint:errcheck // best-effort unlock immediately prior to Close
 		f.Fd(),
 		0,
 		1,

@@ -29,7 +29,7 @@ func (d *Daemon) brokLongPollWait() time.Duration {
 func (d *Daemon) runSchedulerPoller(ctx context.Context, s rpc.PeerEndpoint, stopCh <-chan struct{}) {
 	defer func() {
 		lock := d.schedulerLock(s.Name)
-		d.releaseSchedulerLease(s.Name)
+		d.releaseSchedulerLease(context.WithoutCancel(ctx), s.Name)
 		d.pruneSchedulerLock(s.Name, lock)
 		d.ingest.forget(s.Name)
 	}()
@@ -133,7 +133,7 @@ func (d *Daemon) clearBrokFailure(schedName string) {
 	d.mu.Unlock()
 }
 
-func (d *Daemon) releaseSchedulerLease(schedName string) {
+func (d *Daemon) releaseSchedulerLease(ctx context.Context, schedName string) {
 	if d.store == nil {
 		return
 	}
@@ -149,14 +149,14 @@ func (d *Daemon) releaseSchedulerLease(schedName string) {
 	if !held || leaseKey == "" {
 		return
 	}
-	relCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
 	defer cancel()
 	if err := d.store.ReleaseLease(relCtx, leaseKey, d.ingestHolder()); err != nil {
 		d.logger.Warn("failed to release broker ingest lease", "scheduler", schedName, "key", leaseKey, "err", err)
 	}
 }
 
-func (d *Daemon) releaseAllHeldLeases() {
+func (d *Daemon) releaseAllHeldLeases(ctx context.Context) {
 	if d.store == nil {
 		return
 	}
@@ -178,7 +178,7 @@ func (d *Daemon) releaseAllHeldLeases() {
 	d.mu.Unlock()
 
 	holder := d.ingestHolder()
-	relCtx, cancel := context.WithTimeout(context.Background(), leaseReleaseTimeout)
+	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), leaseReleaseTimeout)
 	defer cancel()
 	for schedName, key := range keys {
 		if err := d.store.ReleaseLease(relCtx, key, holder); err != nil {

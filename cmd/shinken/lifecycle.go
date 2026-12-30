@@ -304,7 +304,7 @@ func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, role dbRoleDefau
 	}
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		logger.Warn("SHINKEN_DATABASE_URL is empty; running with ephemeral in-memory store")
-		return memory.NewWithOptions(memory.Options{DisableOutputCodec: disableOutputCodec}), nil
+		return memory.NewWithOptions(memory.Options{DisableOutputCodec: disableOutputCodec}), nil //nolint:contextcheck // in-memory store lifecycle is bound to Store.Close(), not open ctx
 	}
 	return openPostgresWithRetryOpts(ctx, cfg.DatabaseURL, pgOpts, logger)
 }

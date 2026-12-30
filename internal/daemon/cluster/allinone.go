@@ -256,7 +256,9 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		}
 		if singletonLeaseStore != nil && singletonLeaseHolder != "" {
 			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = singletonLeaseStore.ReleaseLease(rctx, allInOneSingletonLeaseKey, singletonLeaseHolder)
+			if relErr := singletonLeaseStore.ReleaseLease(rctx, allInOneSingletonLeaseKey, singletonLeaseHolder); relErr != nil {
+				opts.Logger.Warn("failed to release all-in-one singleton lease during cleanup", "err", relErr)
+			}
 			rcancel()
 		}
 	}
@@ -682,7 +684,7 @@ func (a *AllInOne) Run(ctx context.Context) error {
 
 	// Phase 3: Explicitly wait for Broker to drain buffered Scheduler broks (bounded),
 	// then stop Broker & close SSE streams.
-	a.waitForBrokerDrain(2 * time.Second)
+	a.waitForBrokerDrain(context.WithoutCancel(ctx), 2*time.Second)
 	cancelBroker()
 	brokerWG.Wait()
 
@@ -714,7 +716,7 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	return firstErr
 }
 
-func (a *AllInOne) waitForBrokerDrain(timeout time.Duration) {
+func (a *AllInOne) waitForBrokerDrain(ctx context.Context, timeout time.Duration) {
 	if a.Broker == nil || a.Scheduler == nil {
 		return
 	}
@@ -729,7 +731,7 @@ func (a *AllInOne) waitForBrokerDrain(timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	cursorStore := a.Broker.Store()
 	for time.Now().Before(deadline) {
-		drainCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		drainCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
 		cur, err := cursorStore.GetBrokCursor(drainCtx, a.Scheduler.Info().Name)
 		cancel()
 		if err == nil && cur != nil && uint64(cur.LastSeq) >= targetSeq {

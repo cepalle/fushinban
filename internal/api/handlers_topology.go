@@ -318,8 +318,9 @@ func (s *Server) handleImpactGraph(w http.ResponseWriter, r *http.Request) {
 
 	sfKey := impactGraphRoleBucket(currentRole(r)) + "\x00" + rootParam + "\x00" + strconv.Itoa(radius) + "\x00" + strconv.Itoa(maxNodes)
 	reqID := RequestIDFromContext(r.Context())
+	sfBaseCtx := context.WithoutCancel(r.Context())
 	ch := s.impactGraphSF.DoChan(sfKey, func() (any, error) {
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), singleflightQueryTimeout)
+		sfCtx, cancel := context.WithTimeout(sfBaseCtx, singleflightQueryTimeout)
 		defer cancel()
 		return s.computeImpactGraph(sfCtx, reqID, rootParam, radius, maxNodes)
 	})

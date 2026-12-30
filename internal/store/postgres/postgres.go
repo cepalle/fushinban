@@ -243,7 +243,7 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 		}
 	}
 	if st.outputCodec != nil {
-		trainCtx, trainCancel := context.WithCancel(context.Background())
+		trainCtx, trainCancel := context.WithCancel(context.WithoutCancel(ctx))
 		st.trainCh = make(chan outputTrainJob, outputTrainQueueCap)
 		st.trainCancel = trainCancel
 		st.trainWG.Add(2)

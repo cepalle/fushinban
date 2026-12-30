@@ -417,6 +417,7 @@ func (d *Daemon) materializeBroksForModules(broks []domain.Brok) []domain.Brok {
 						ok = true
 					}
 				}
+			default:
 			}
 		}
 		if ok {
@@ -447,6 +448,7 @@ func (d *Daemon) materializeBroksForModules(broks []domain.Brok) []domain.Brok {
 						cp.Payload = raw
 					}
 				}
+			default:
 			}
 		}
 		cp.LongOutputMode = ""

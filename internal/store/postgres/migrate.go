@@ -45,7 +45,7 @@ func disableStatementTimeout(ctx context.Context, conn *pgxpool.Conn) (func(), e
 		return nil, fmt.Errorf("disable statement_timeout: %w", err)
 	}
 	return func() {
-		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, err := conn.Exec(resetCtx, "RESET statement_timeout"); err != nil {
 			_ = conn.Conn().Close(resetCtx)
@@ -102,7 +102,7 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 		return fmt.Errorf("acquire advisory lock: %w", err)
 	}
 	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, err := conn.Exec(unlockCtx, "SELECT pg_advisory_unlock($1)", migrationAdvisoryLockID); err != nil {
 			_ = conn.Conn().Close(unlockCtx)
@@ -114,7 +114,7 @@ func migrateFromFS(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, dir stri
 	}
 	prepErr := func() error {
 		defer func() {
-			resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer cancel()
 			if _, err := conn.Exec(resetCtx, "RESET lock_timeout"); err != nil {
 				_ = conn.Conn().Close(resetCtx)
@@ -275,7 +275,7 @@ func execNoTxMigration(ctx context.Context, conn *pgxpool.Conn, version, checksu
 		return fmt.Errorf("set lock_timeout for migration %s: %w", version, err)
 	}
 	defer func() {
-		resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		resetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		if _, err := conn.Exec(resetCtx, "RESET lock_timeout"); err != nil {
 			_ = conn.Conn().Close(resetCtx)

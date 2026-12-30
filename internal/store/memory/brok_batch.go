@@ -269,6 +269,7 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 			case domain.BrokDowntime, domain.BrokAcknowledgement, domain.BrokComment,
 				domain.BrokCommentDelete, domain.BrokConfigSnapshot, domain.BrokContactDowntime:
 				needOps = true
+			default:
 			}
 			decoded[i] = d
 		}
@@ -374,6 +375,7 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 					checkPrep(d.hostPrep)
 				case domain.BrokServiceStatus:
 					checkPrep(d.svcPrep)
+				default:
 				}
 			}
 			if len(missing) > 0 {
@@ -457,6 +459,7 @@ func (s *Store) applyBroksBatchAtomic(ctx context.Context, schedulerName string,
 				} else if prev, hasPrev := seenSvcSHA[k]; !hasPrev || seq >= prev.seq {
 					seenSvcSHA[k] = shaMark{seq: seq, sha: d.svcPrep.longSHA256}
 				}
+			default:
 			}
 		}
 

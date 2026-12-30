@@ -335,7 +335,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 
 	for _, h := range s.hosts {
 		if matchHost(h.Name) {
-			snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h, true))
+			snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h))
 		}
 	}
 	sort.Slice(snap.Hosts, func(i, j int) bool { return snap.Hosts[i].Name < snap.Hosts[j].Name })
@@ -377,7 +377,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 
 	for _, svc := range s.services {
 		if matchHost(svc.HostName) {
-			snap.Services = append(snap.Services, s.materializeServiceLocked(svc, true))
+			snap.Services = append(snap.Services, s.materializeServiceLocked(svc))
 		}
 	}
 	sort.Slice(snap.Services, func(i, j int) bool {
@@ -480,12 +480,12 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 
 	for i := range pendingHostLong {
 		if pendingHostLong[i].isStored() {
-			snap.Hosts[i].LongOutput = s.decodeStoredLong(pendingHostLong[i])
+			snap.Hosts[i].LongOutput = s.decodeStoredLong(ctx, pendingHostLong[i])
 		}
 	}
 	for i := range pendingSvcLong {
 		if pendingSvcLong[i].isStored() {
-			snap.Services[i].LongOutput = s.decodeStoredLong(pendingSvcLong[i])
+			snap.Services[i].LongOutput = s.decodeStoredLong(ctx, pendingSvcLong[i])
 		}
 	}
 	return snap, nil

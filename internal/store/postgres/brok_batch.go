@@ -76,7 +76,10 @@ func (s *Store) applyInitialSyncWithRetry(ctx context.Context, p domain.InitialS
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			if isLongOutputDictFKViolation(err) {
-				missing, _ := s.evictMissingDicts(ctx, collectHotDictIDs(hostHot, svcHot))
+				missing, evictErr := s.evictMissingDicts(ctx, collectHotDictIDs(hostHot, svcHot))
+				if evictErr != nil {
+					return mapPGError(evictErr)
+				}
 				for _, id := range missing {
 					if _, fromSidecar := sidecarIDs[id]; fromSidecar {
 						return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, id)
@@ -806,7 +809,10 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 		if txErr != nil {
 			_ = tx.Rollback(ctx)
 			if isLongOutputDictFKViolation(txErr) {
-				missing, _ := s.evictMissingDicts(ctx, st.allUsedDictIDs())
+				missing, evictErr := s.evictMissingDicts(ctx, st.allUsedDictIDs())
+				if evictErr != nil {
+					return mapPGError(evictErr)
+				}
 				for _, id := range missing {
 					if _, fromSidecar := st.sidecarDictIDs[id]; fromSidecar {
 						return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, id)

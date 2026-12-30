@@ -351,6 +351,7 @@ func EvaluateServiceNotifications(
 		optCode = "c"
 	case domain.ServiceUnknown:
 		optCode = "u"
+	default:
 	}
 	if notif := evalNotification(notifEvalInput{
 		objectType:           domain.ObjectService,

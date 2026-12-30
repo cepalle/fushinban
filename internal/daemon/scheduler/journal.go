@@ -317,8 +317,11 @@ func (j *alertJournal) compactLocked(extra []journalRecord) error {
 		_ = os.Remove(tmpPath)
 		// Best-effort reopen original file.
 		if reopened, rerr := os.OpenFile(j.path, os.O_RDWR|os.O_CREATE, 0o600); rerr == nil { // #nosec G304
-			_, _ = reopened.Seek(0, io.SeekEnd)
-			j.f = reopened
+			if _, serr := reopened.Seek(0, io.SeekEnd); serr != nil {
+				_ = reopened.Close()
+			} else {
+				j.f = reopened
+			}
 		}
 		return fmt.Errorf("alert journal compact rename: %w", err)
 	}

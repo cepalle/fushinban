@@ -130,7 +130,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), defaultShutdownTimeout)
 		defer shutdownCancel()
 		aio.ReleaseSingletonLease(shutdownCtx)
-		aio.Close()
+		aio.Close() //nolint:contextcheck // singleton lease already released above with shutdownCtx; Close releases local resources
 	}()
 
 	apiSrv := apiCfg.buildServer(aio.Broker, st, trustedProxies, packReg, logger)

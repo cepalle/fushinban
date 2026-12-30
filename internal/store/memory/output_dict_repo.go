@@ -134,12 +134,12 @@ func (s *Store) prepareOutput(hostHint, familyKey, out, longOut string, unchange
 	return p
 }
 
-func (s *Store) decodeStoredLong(sl storedLongOutput) string {
+func (s *Store) decodeStoredLong(ctx context.Context, sl storedLongOutput) string {
 	if len(sl.blob) > 0 {
 		if s.outputCodec == nil {
 			return ""
 		}
-		decoded, err := s.outputCodec.Decode(context.Background(), sl.dictID, sl.blob)
+		decoded, err := s.outputCodec.Decode(ctx, sl.dictID, sl.blob)
 		if err != nil {
 			slog.Warn("memory store failed to decode stored long_output", "dict_id", sl.dictID, "err", err)
 			return ""
@@ -152,30 +152,22 @@ func (s *Store) decodeStoredLong(sl storedLongOutput) string {
 	return ""
 }
 
-func (s *Store) materializeHostLocked(h domain.HostStatus, omitLongOutput bool) domain.HostStatus {
+func (s *Store) materializeHostLocked(h domain.HostStatus) domain.HostStatus {
 	out := *h.Clone()
 	if c, ok := s.hostOutputs[out.Name]; ok {
 		out.Output = c.String()
 	}
-	if omitLongOutput {
-		out.LongOutput = ""
-	} else if sl, ok := s.hostLongOutputs[out.Name]; ok && sl.isStored() {
-		out.LongOutput = s.decodeStoredLong(sl)
-	}
+	out.LongOutput = ""
 	return out
 }
 
-func (s *Store) materializeServiceLocked(svc domain.ServiceStatus, omitLongOutput bool) domain.ServiceStatus {
+func (s *Store) materializeServiceLocked(svc domain.ServiceStatus) domain.ServiceStatus {
 	out := *svc.Clone()
 	k := out.Key()
 	if c, ok := s.svcOutputs[k]; ok {
 		out.Output = c.String()
 	}
-	if omitLongOutput {
-		out.LongOutput = ""
-	} else if sl, ok := s.svcLongOutputs[k]; ok && sl.isStored() {
-		out.LongOutput = s.decodeStoredLong(sl)
-	}
+	out.LongOutput = ""
 	return out
 }
 

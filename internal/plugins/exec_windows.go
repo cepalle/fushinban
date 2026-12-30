@@ -6,6 +6,7 @@ package plugins
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"sync"
@@ -87,7 +88,7 @@ type winThreadEntry32 struct {
 func createKillOnCloseJob() (syscall.Handle, error) {
 	r1, _, e1 := procCreateJobObjectW.Call(0, 0)
 	if r1 == 0 {
-		if e1 != nil && e1 != syscall.Errno(0) {
+		if e1 != nil && !errors.Is(e1, syscall.Errno(0)) {
 			return 0, e1
 		}
 		return 0, syscall.EINVAL
@@ -105,7 +106,7 @@ func createKillOnCloseJob() (syscall.Handle, error) {
 	)
 	if r2 == 0 {
 		_ = syscall.CloseHandle(job) //nolint:errcheck // best-effort handle cleanup on setup failure
-		if e2 != nil && e2 != syscall.Errno(0) {
+		if e2 != nil && !errors.Is(e2, syscall.Errno(0)) {
 			return 0, e2
 		}
 		return 0, syscall.EINVAL
@@ -122,7 +123,7 @@ func assignPIDToJob(job syscall.Handle, pid int) (syscall.Handle, error) {
 	r1, _, e1 := procAssignProcessToJobObj.Call(uintptr(job), uintptr(hProc))
 	if r1 == 0 {
 		_ = syscall.CloseHandle(hProc) //nolint:errcheck // best-effort handle cleanup on setup failure
-		if e1 != nil && e1 != syscall.Errno(0) {
+		if e1 != nil && !errors.Is(e1, syscall.Errno(0)) {
 			return 0, e1
 		}
 		return 0, syscall.EINVAL
@@ -141,7 +142,7 @@ func resumeProcessMainThread(pid int) error {
 	te.Size = uint32(unsafe.Sizeof(te))
 	r1, _, e1 := procThread32First.Call(uintptr(snap), uintptr(unsafe.Pointer(&te)))
 	if r1 == 0 {
-		if e1 != nil && e1 != syscall.Errno(0) {
+		if e1 != nil && !errors.Is(e1, syscall.Errno(0)) {
 			return fmt.Errorf("Thread32First: %w", e1)
 		}
 		return fmt.Errorf("Thread32First failed")
@@ -154,7 +155,7 @@ func resumeProcessMainThread(pid int) error {
 			threadID = te.ThreadID
 			break
 		}
-		r2, _, _ := procThread32Next.Call(uintptr(snap), uintptr(unsafe.Pointer(&te)))
+		r2, _, _ := procThread32Next.Call(uintptr(snap), uintptr(unsafe.Pointer(&te))) //nolint:errcheck // ERROR_NO_MORE_FILES ends iteration when r2 == 0
 		if r2 == 0 {
 			break
 		}
@@ -165,7 +166,7 @@ func resumeProcessMainThread(pid int) error {
 
 	hThread, _, eOpen := procOpenThread.Call(uintptr(threadSuspendResume), 0, uintptr(threadID))
 	if hThread == 0 {
-		if eOpen != nil && eOpen != syscall.Errno(0) {
+		if eOpen != nil && !errors.Is(eOpen, syscall.Errno(0)) {
 			return fmt.Errorf("OpenThread: %w", eOpen)
 		}
 		return fmt.Errorf("OpenThread failed for tid %d", threadID)
@@ -174,7 +175,7 @@ func resumeProcessMainThread(pid int) error {
 
 	rRes, _, eRes := procResumeThread.Call(hThread)
 	if uint32(rRes) == ^uint32(0) {
-		if eRes != nil && eRes != syscall.Errno(0) {
+		if eRes != nil && !errors.Is(eRes, syscall.Errno(0)) {
 			return fmt.Errorf("ResumeThread: %w", eRes)
 		}
 		return fmt.Errorf("ResumeThread failed for tid %d", threadID)
@@ -185,7 +186,7 @@ func resumeProcessMainThread(pid int) error {
 func terminateJobObject(job syscall.Handle, exitCode uint32) error {
 	r1, _, e1 := procTerminateJobObject.Call(uintptr(job), uintptr(exitCode))
 	if r1 == 0 {
-		if e1 != nil && e1 != syscall.Errno(0) {
+		if e1 != nil && !errors.Is(e1, syscall.Errno(0)) {
 			return e1
 		}
 		return syscall.EINVAL

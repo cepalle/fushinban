@@ -486,7 +486,7 @@ func New(opts Options) (*Daemon, error) {
 // Run executes the initial dispatch and periodic heartbeat/failover loop.
 func (d *Daemon) Run(ctx context.Context) error {
 	defer d.client.CloseIdleConnections()
-	defer d.releaseLeaderLease()
+	defer d.releaseLeaderLease(context.WithoutCancel(ctx))
 
 	// Immediate reconcile so satellites get config quickly on startup.
 	d.Reconcile(ctx)

@@ -196,6 +196,7 @@ func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) er
 		if strings.TrimSpace(cmd.HostName) == "" {
 			return d.broadcastCommand(ctx, cmd, false)
 		}
+	default:
 	}
 	targetURL, err := d.schedulerForHost(cmd.HostName)
 	if err != nil {
@@ -370,7 +371,7 @@ func cachedArbiterGet[T any](
 		return emptyVal, nil
 	}
 	if ctx == nil {
-		ctx = context.Background()
+		ctx = context.Background() //nolint:contextcheck // defensive fallback for nil caller context
 	}
 	d.mu.RLock()
 	curHash := d.configHash

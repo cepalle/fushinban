@@ -196,7 +196,7 @@ func (d *Daemon) startLeaseRenewer(ctx context.Context, expectedEpoch int64) (co
 	return recCtx, stop
 }
 
-func (d *Daemon) releaseLeaderLease() {
+func (d *Daemon) releaseLeaderLease(ctx context.Context) {
 	if d.leaseStore == nil || !d.heldLease.Swap(false) {
 		return
 	}
@@ -205,7 +205,7 @@ func (d *Daemon) releaseLeaderLease() {
 	d.clearPushedMarkersLocked()
 	d.mu.Unlock()
 
-	relCtx, cancel := context.WithTimeout(context.Background(), defaultLeaseReleaseTime)
+	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultLeaseReleaseTime)
 	defer cancel()
 	if err := d.leaseStore.ReleaseLease(relCtx, arbiterLeaderLeaseKey, d.opts.Name); err != nil {
 		d.logger.Warn("failed to release arbiter leader lease on shutdown", "err", err)

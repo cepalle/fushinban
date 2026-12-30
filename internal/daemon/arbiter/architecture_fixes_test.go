@@ -712,7 +712,7 @@ define host {
 	}
 
 	// Primary releases lease -> spare acquires lease and NOW pulls canonical config!
-	arb1.releaseLeaderLease()
+	arb1.releaseLeaderLease(ctx)
 	arb2.Reconcile(ctx)
 	if !arb2.Active() {
 		t.Fatal("expected spare to acquire leader lease")

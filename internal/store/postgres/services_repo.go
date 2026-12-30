@@ -446,7 +446,9 @@ func (s *Store) SyncSchedulerStateFenced(ctx context.Context, schedulerName stri
 		if err != nil {
 			_ = tx.Rollback(ctx)
 			if isLongOutputDictFKViolation(err) {
-				_, _ = s.evictMissingDicts(ctx, collectHotDictIDs(hostHot, svcHot))
+				if _, evictErr := s.evictMissingDicts(ctx, collectHotDictIDs(hostHot, svcHot)); evictErr != nil {
+					return mapPGError(evictErr)
+				}
 				if attempt == 0 {
 					continue
 				}

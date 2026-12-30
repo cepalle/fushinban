@@ -461,7 +461,7 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 		}
 		if ctx.Err() != nil || !d.isActive() {
 			d.spillFIFOCommand(line)
-			return readAny, nil
+			return readAny, nil //nolint:nilerr // line safely spilled to disk on shutdown or deactivation
 		}
 		cmd, err := extcmd.ParseExternalCommand(line, "cmdfile")
 		if err != nil {
@@ -934,6 +934,7 @@ func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand,
 		if strings.TrimSpace(cmd.HostName) == "" {
 			broadcast = true
 		}
+	default:
 	}
 	if broadcast {
 		urls := d.activeSchedulerURLs()
@@ -1278,10 +1279,10 @@ batchLoop:
 		}
 		item := req
 		wg.Add(1)
-		go func() {
+		go func(reqCtx context.Context) {
 			defer wg.Done()
 			defer func() { <-d.batchSem }()
-			if err := d.SubmitPassive(r.Context(), item); err != nil {
+			if err := d.SubmitPassive(reqCtx, item); err != nil {
 				if isInvalidStatusErr(err) {
 					invalid.Add(1)
 				}
@@ -1289,7 +1290,7 @@ batchLoop:
 				return
 			}
 			accepted.Add(1)
-		}()
+		}(r.Context())
 	}
 	wg.Wait()
 

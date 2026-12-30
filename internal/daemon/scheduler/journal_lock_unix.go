@@ -19,6 +19,6 @@ func lockFileExclusiveNonBlocking(f *os.File) error {
 
 func unlockFile(f *os.File) {
 	if f != nil {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) //nolint:errcheck // best-effort unlock immediately prior to Close
 	}
 }

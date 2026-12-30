@@ -331,7 +331,7 @@ func (d *Daemon) handleFetchBroks(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !strings.Contains(r.Header.Get(rpc.CapabilitiesHeader), rpc.CapabilityOutputSidecar) {
-		resp = d.materializeBrokBatchForLegacyBroker(resp)
+		resp = d.materializeBrokBatchForLegacyBroker(r.Context(), resp)
 	}
 	rpc.WriteJSONForRequest(w, r, http.StatusOK, resp)
 }

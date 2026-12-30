@@ -423,7 +423,10 @@ func checkMainConfigIncludesPack(cfgRoot *os.Root, cfgDir, packName, packsSubdir
 
 func mainConfigIncludesTarget(fsys fs.FS, cfgDir, mainFile, packsSubdir, targetRel string) (bool, error) {
 	const maxFollowedFiles = 256
-	absCfgDir, _ := filepath.Abs(cfgDir)
+	absCfgDir, err := filepath.Abs(cfgDir)
+	if err != nil {
+		absCfgDir = cfgDir
+	}
 	if evalDir, err := filepath.EvalSymlinks(absCfgDir); err == nil {
 		absCfgDir = evalDir
 	}

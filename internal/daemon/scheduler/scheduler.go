@@ -435,33 +435,11 @@ func (d *Daemon) notifyCheckWaitersLocked() {
 	d.checkWakeCh = make(chan struct{})
 }
 
-func (d *Daemon) checkWaitChan() <-chan struct{} {
-	d.mu.Lock()
-	ch := d.checkWakeCh
-	if ch == nil {
-		ch = make(chan struct{})
-		d.checkWakeCh = ch
-	}
-	d.mu.Unlock()
-	return ch
-}
-
 func (d *Daemon) notifyActionWaitersLocked() {
 	if d.actionWakeCh != nil {
 		close(d.actionWakeCh)
 	}
 	d.actionWakeCh = make(chan struct{})
-}
-
-func (d *Daemon) actionWaitChan() <-chan struct{} {
-	d.mu.Lock()
-	ch := d.actionWakeCh
-	if ch == nil {
-		ch = make(chan struct{})
-		d.actionWakeCh = ch
-	}
-	d.mu.Unlock()
-	return ch
 }
 
 // BootID returns the unique random process boot identifier of this Scheduler instance.
@@ -516,9 +494,6 @@ func (d *Daemon) effectiveHeartbeatLeaseTTL() time.Duration {
 // /rpc/broks and /rpc/actions/results remain open until buffered broks are polled by a Broker
 // and in-flight Reactionner action reports finish (or timeout / ctx expires).
 func (d *Daemon) DrainForShutdown(ctx context.Context, timeout time.Duration) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
@@ -687,7 +662,7 @@ func (d *Daemon) tick() {
 	d.register.record(ops)
 	d.writeRegister()
 	if !d.register.running.Load() {
-		d.maybeSweepOutbox(d.baseContext())
+		d.maybeSweepOutbox(d.register.bgCtx)
 	}
 }
 

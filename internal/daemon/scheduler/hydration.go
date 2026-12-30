@@ -62,9 +62,6 @@ func (d *Daemon) fetchRetentionFromBrokers(ctx context.Context, req rpc.PushConf
 	if req.Slice == nil || len(hostsToHydrate) == 0 || len(brokerURLs) == 0 {
 		return nil, nil
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 
 	totalTimeout := d.opts.HydrationTimeout
 	if totalTimeout <= 0 {

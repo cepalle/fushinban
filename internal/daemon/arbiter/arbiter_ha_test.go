@@ -2322,7 +2322,7 @@ func TestArbiter_LeaseStoreFailoverAndMonotonicEpochAdoption(t *testing.T) {
 	}
 
 	// Spare releases lease -> primary acquires strictly higher LeaderEpoch=2 and continues above SchedulerEpoch=10!
-	spare.releaseLeaderLease()
+	spare.releaseLeaderLease(ctx)
 	primary.Reconcile(ctx)
 	if !primary.Active() || primary.LeaderEpoch() != 2 || primary.SchedulerEpoch() != 11 {
 		t.Fatalf("expected primary to acquire lease with epochs 2/11, got active=%v %d/%d", primary.Active(), primary.LeaderEpoch(), primary.SchedulerEpoch())

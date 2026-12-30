@@ -986,20 +986,20 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 
 func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
+		defer func(req *http.Request) {
 			if rec := recover(); rec != nil {
 				s.logger.Error("http panic recovered",
-					"request_id", RequestIDFromContext(r.Context()),
-					"path", r.URL.Path,
+					"request_id", RequestIDFromContext(req.Context()),
+					"path", req.URL.Path,
 					"panic", rec,
 					"stack", string(debug.Stack()),
 				)
 				if cw, ok := w.(*statusCaptureWriter); ok && cw.wroteHeader {
 					return
 				}
-				writeProblemReq(w, r, http.StatusInternalServerError, "internal_error", "internal server error")
+				writeProblemReq(w, req, http.StatusInternalServerError, "internal_error", "internal server error")
 			}
-		}()
+		}(r)
 		next.ServeHTTP(w, r)
 	})
 }

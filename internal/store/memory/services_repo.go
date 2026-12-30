@@ -374,7 +374,7 @@ type serviceSortStub struct {
 	sev    int
 }
 
-func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur serviceCursor) (out []domain.ServiceStatus, total int, hasMore bool) {
+func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, hasCursor bool, cur serviceCursor) (out []domain.ServiceStatus, total int, hasMore bool) {
 	q := strings.ToLower(f.Query)
 	sortKey := normalizeServiceSort(f.Sort)
 	var filterState domain.ServiceState
@@ -507,7 +507,7 @@ func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur se
 
 	for i := range pendingLong {
 		if i < len(out) && pendingLong[i].isStored() {
-			out[i].LongOutput = s.decodeStoredLong(pendingLong[i])
+			out[i].LongOutput = s.decodeStoredLong(ctx, pendingLong[i])
 		}
 	}
 	return out, total, hasMore
@@ -517,7 +517,7 @@ func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]doma
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
-	out, _, _ := s.selectServicesPage(f, false, serviceCursor{})
+	out, _, _ := s.selectServicesPage(ctx, f, false, serviceCursor{})
 	return out, nil
 }
 
@@ -526,7 +526,7 @@ func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]
 		return nil, 0, err
 	}
 	f.SkipCount = false
-	out, total, _ := s.selectServicesPage(f, false, serviceCursor{})
+	out, total, _ := s.selectServicesPage(ctx, f, false, serviceCursor{})
 	return out, total, nil
 }
 
@@ -547,7 +547,7 @@ func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) (
 		}
 		hasCursor = true
 	}
-	out, total, hasMore := s.selectServicesPage(f, hasCursor, cur)
+	out, total, hasMore := s.selectServicesPage(ctx, f, hasCursor, cur)
 	var nextCursor string
 	if hasMore && len(out) > 0 {
 		nextCursor = encodeServiceCursor(sortKey, out[len(out)-1])
@@ -571,7 +571,7 @@ func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.
 	sl := s.svcLongOutputs[k]
 	s.stateMu.RUnlock()
 	if sl.isStored() {
-		cp.LongOutput = s.decodeStoredLong(sl)
+		cp.LongOutput = s.decodeStoredLong(ctx, sl)
 	}
 	return &cp, nil
 }
@@ -627,7 +627,7 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 
 	for i := range pendingLong {
 		if pendingLong[i].isStored() {
-			out[i].LongOutput = s.decodeStoredLong(pendingLong[i])
+			out[i].LongOutput = s.decodeStoredLong(ctx, pendingLong[i])
 		}
 	}
 	return out, nil

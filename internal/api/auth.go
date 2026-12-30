@@ -622,7 +622,7 @@ func (s *Server) verifyLocalCredentials(ctx context.Context, username, password 
 		return nil, false, nil
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)); err != nil {
-		return nil, false, nil
+		return nil, false, nil //nolint:nilerr // password mismatch is an authentication failure, not an internal error
 	}
 	return u, true, nil
 }

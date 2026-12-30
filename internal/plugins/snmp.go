@@ -248,7 +248,7 @@ func sendSNMPGetWithRetries(ctx context.Context, env PluginEnv, cfg snmpCheckCon
 
 		if attempt < totalAttempts-1 {
 			backoff := snmpBaseRetryBackoff << attempt
-			rem := overallDeadline.Sub(time.Now())
+			rem := time.Until(overallDeadline)
 			if rem <= 0 {
 				break
 			}

@@ -73,6 +73,7 @@ type alertRegister struct {
 	clk     clock.Clock
 	logger  *slog.Logger
 	journal *alertJournal
+	bgCtx   context.Context
 	maxOps  int
 
 	// journalMu makes "write to the journal and queue the same thing" and "empty the journal
@@ -100,6 +101,7 @@ func newAlertRegister(outbox store.NotificationOutboxStore, ownerID string, clk 
 		ownerID: ownerID,
 		clk:     clk,
 		logger:  logger,
+		bgCtx:   context.Background(),
 		maxOps:  maxQueuedRegisterOps,
 		wake:    make(chan struct{}, 1),
 	}

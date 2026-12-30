@@ -625,7 +625,7 @@ define host {
 	mu.Unlock()
 
 	// Primary releases leader lease -> spare immediately acquires lease (epoch 2) and dispatches!
-	primaryArb.releaseLeaderLease()
+	primaryArb.releaseLeaderLease(ctx)
 	if primaryArb.Active() {
 		t.Fatal("expected primary inactive after releasing lease")
 	}
@@ -646,7 +646,7 @@ define host {
 		t.Fatal("expected primary to remain standby while spare holds DB lease")
 	}
 	// Spare releases lease -> primary reacquires (epoch 3) and spare stands down on next reconcile.
-	spareArb.releaseLeaderLease()
+	spareArb.releaseLeaderLease(ctx)
 	primaryArb.Reconcile(ctx)
 	if !primaryArb.Active() || primaryArb.LeaderEpoch() != 3 {
 		t.Fatalf("expected primary to reacquire lease at epoch 3, got active=%v epoch=%d", primaryArb.Active(), primaryArb.LeaderEpoch())
