@@ -854,7 +854,7 @@ func (d *Daemon) noteDowntimesPeakLocked() {
 }
 
 func (d *Daemon) shrinkHighChurnLocked() {
-	d.checkQueue.shrinkLocked()
+	d.shrinkLocked()
 	d.alerts.shrink()
 	d.noteDowntimesPeakLocked()
 	if len(d.downtimes) == 0 && d.downtimesPeak > shrinkThreshold {

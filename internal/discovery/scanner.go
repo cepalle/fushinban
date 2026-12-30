@@ -749,19 +749,6 @@ func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, rules []
 	return realm
 }
 
-// bannerMatches compares the HTTP title and Server header with a rule, ignoring case. The pattern is
-// plain text or a regular expression, such as "nginx|storefront".
-func bannerMatches(banner, pattern string) bool {
-	if strings.Contains(strings.ToLower(banner), strings.ToLower(pattern)) {
-		return true
-	}
-	if len(pattern) > maxBannerPatternLen {
-		return false
-	}
-	re, err := regexp.Compile("(?i)" + pattern)
-	return err == nil && re.MatchString(banner)
-}
-
 func defaultServiceName(port int) string {
 	switch port {
 	case 22:

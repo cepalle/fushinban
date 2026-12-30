@@ -16,8 +16,7 @@ import (
 )
 
 type trackedGzipSource struct {
-	r   io.Reader
-	pad [64]byte
+	r io.Reader
 }
 
 func (t *trackedGzipSource) Read(p []byte) (int, error) {

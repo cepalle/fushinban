@@ -1230,8 +1230,12 @@ func TestCodecBoundedEncoderLRU(t *testing.T) {
 					return
 				}
 				dec, err := codec.Decode(ctx, id, blob)
-				if err != nil || dec != payloads[i] {
-					errCh <- fmt.Errorf("worker %d iter %d decode failed: err=%v eq=%v", worker, iter, err, dec == payloads[i])
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d decode failed: %w", worker, iter, err)
+					return
+				}
+				if dec != payloads[i] {
+					errCh <- fmt.Errorf("worker %d iter %d decode payload mismatch", worker, iter)
 					return
 				}
 			}

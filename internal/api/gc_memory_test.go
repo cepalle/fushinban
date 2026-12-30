@@ -171,7 +171,6 @@ func TestSSEHub_ByteBudgetEvictionAndRedactedAccounting(t *testing.T) {
 func TestConfigSnapshot_FreesRawObjsAndRedactsLazily(t *testing.T) {
 	type sentinel struct {
 		Tag string `json:"tag"`
-		pad [64]byte
 	}
 	collected := make(chan struct{})
 

@@ -152,7 +152,7 @@ func applyWith(
 	}
 
 	limitBytes := int64(float64(cgroupBytes) * ratio)
-	if limitBytes <= 0 || limitBytes >= math.MaxInt64 {
+	if limitBytes <= 0 || limitBytes == math.MaxInt64 {
 		active := setLimit(-1)
 		return Result{
 			Applied:          false,

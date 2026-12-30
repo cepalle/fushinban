@@ -106,15 +106,20 @@ func Compile(raw *RawConfig) (*CompiledConfig, ValidationResult, error) {
 }
 
 func compileRaw(raw *RawConfig, releaseRaw bool) (*CompiledConfig, ValidationResult, error) {
-	hostTemplates := extractHostTemplates(raw.Blocks)
-	resolvedBlocks, inhIssues := ResolveInheritance(raw.Blocks)
-	if releaseRaw {
-		raw.Blocks = nil
-	}
-	cfg, objIssues, objWarns := buildObjectsWithTemplates(raw, resolvedBlocks, hostTemplates)
-	resolvedBlocks = nil
-	if releaseRaw {
-		raw = nil
+	var (
+		cfg       *CompiledConfig
+		inhIssues []ValidationIssue
+		objIssues []ValidationIssue
+		objWarns  []ValidationIssue
+	)
+	{
+		hostTemplates := extractHostTemplates(raw.Blocks)
+		resolvedBlocks, issues := ResolveInheritance(raw.Blocks)
+		inhIssues = issues
+		if releaseRaw {
+			raw.Blocks = nil
+		}
+		cfg, objIssues, objWarns = buildObjectsWithTemplates(raw, resolvedBlocks, hostTemplates)
 	}
 	valErrs, valWarns := Validate(cfg)
 
@@ -332,35 +337,37 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		}
 	}
 
-	hNames := make([]string, 0, len(c.Hosts))
-	for k := range c.Hosts {
-		hNames = append(hNames, k)
-	}
-	sort.Strings(hNames)
-	if err := writeTag("H\n"); err != nil {
-		return "", err
-	}
-	for _, k := range hNames {
-		if err := encodeVal(c.Hosts[k]); err != nil {
+	{
+		hNames := make([]string, 0, len(c.Hosts))
+		for k := range c.Hosts {
+			hNames = append(hNames, k)
+		}
+		sort.Strings(hNames)
+		if err := writeTag("H\n"); err != nil {
 			return "", err
 		}
+		for _, k := range hNames {
+			if err := encodeVal(c.Hosts[k]); err != nil {
+				return "", err
+			}
+		}
 	}
-	hNames = nil
 
-	sKeys := make([]domain.ServiceKey, 0, len(c.Services))
-	for k := range c.Services {
-		sKeys = append(sKeys, k)
-	}
-	slices.SortFunc(sKeys, compareServiceKeys)
-	if err := writeTag("S\n"); err != nil {
-		return "", err
-	}
-	for _, k := range sKeys {
-		if err := encodeVal(c.Services[k]); err != nil {
+	{
+		sKeys := make([]domain.ServiceKey, 0, len(c.Services))
+		for k := range c.Services {
+			sKeys = append(sKeys, k)
+		}
+		slices.SortFunc(sKeys, compareServiceKeys)
+		if err := writeTag("S\n"); err != nil {
 			return "", err
 		}
+		for _, k := range sKeys {
+			if err := encodeVal(c.Services[k]); err != nil {
+				return "", err
+			}
+		}
 	}
-	sKeys = nil
 
 	if err := writeTag("R\n"); err != nil {
 		return "", err

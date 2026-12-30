@@ -600,12 +600,14 @@ func (s *Server) getConfigSnapshot(ctx context.Context) (*configSnapshot, error)
 			}
 		}
 
-		objs, err := s.config.GetConfigObjects(sfCtx)
-		if err != nil {
-			return nil, err
+		var snap *configSnapshot
+		{
+			objs, err := s.config.GetConfigObjects(sfCtx)
+			if err != nil {
+				return nil, err
+			}
+			snap = newConfigSnapshot(configHash, objs)
 		}
-		snap := newConfigSnapshot(configHash, objs)
-		objs = nil
 		if configHash != "" {
 			s.configSnapMu.Lock()
 			s.configSnap = snap

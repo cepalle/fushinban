@@ -61,10 +61,6 @@ func extractHostTemplates(blocks []*RawBlock) map[string]bool {
 	return templates
 }
 
-func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []ValidationIssue, []ValidationIssue) {
-	return buildObjectsWithTemplates(raw, blocks, nil)
-}
-
 func buildObjectsWithTemplates(raw *RawConfig, blocks []*RawBlock, hostTemplates map[string]bool) (*CompiledConfig, []ValidationIssue, []ValidationIssue) {
 	b := newObjectBuilder(raw, hostTemplates)
 	return b.build(blocks)

@@ -1095,7 +1095,7 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fu
 			}
 		}
 	}
-	d.checkQueue.shrinkLocked()
+	d.shrinkLocked()
 }
 
 func (d *Daemon) rebuildActiveDowntimeIndexLocked() {
