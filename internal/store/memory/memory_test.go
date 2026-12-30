@@ -183,11 +183,18 @@ func TestMemoryStore_ReviewHardening(t *testing.T) {
 		t.Fatalf("batch was not atomic; should-not-exist was persisted: err=%v", err)
 	}
 
-	// Verify idempotent perfdata zero-timestamp deduplication.
+	// Reject zero-timestamp perfdata points cleanly (no default partition), while accepting
+	// explicit Unix epoch timestamps and deduplicating them idempotently.
 	zeroPerf, _ := json.Marshal(domain.PerfdataBatchPayload{
 		Points: []domain.PerfdataPoint{{HostName: "z", Metric: "m", Value: 1}},
 	})
-	dupBatch := []domain.Brok{{Seq: 7, Type: domain.BrokPerfdata, Source: "s-zero", Payload: zeroPerf}}
+	if err := st.ApplyBroksBatch(ctx, []domain.Brok{{Seq: 7, Type: domain.BrokPerfdata, Source: "s-zero", Payload: zeroPerf}}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("expected ErrValidation for zero-timestamp BrokPerfdata, got %v", err)
+	}
+	epochPerf, _ := json.Marshal(domain.PerfdataBatchPayload{
+		Points: []domain.PerfdataPoint{{Time: time.Unix(0, 0).UTC(), HostName: "z", Metric: "m", Value: 1}},
+	})
+	dupBatch := []domain.Brok{{Seq: 7, Type: domain.BrokPerfdata, Source: "s-zero", Payload: epochPerf}}
 	if err := st.ApplyBroksBatch(ctx, dupBatch); err != nil {
 		t.Fatal(err)
 	}

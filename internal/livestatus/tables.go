@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/redact"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -415,6 +416,11 @@ func redactRecordSecrets(rec map[string]any) {
 	} {
 		if s, ok := rec[key].(string); ok && s != "" {
 			rec[key] = "[REDACTED]"
+		}
+	}
+	for _, key := range []string{"comment", "content"} {
+		if s, ok := rec[key].(string); ok && s != "" {
+			rec[key] = redact.SecretOutputString(s)
 		}
 	}
 	if m, ok := rec["custom_variables"].(map[string]string); ok && len(m) > 0 {

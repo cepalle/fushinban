@@ -611,3 +611,100 @@ func TestSNMPNetworkPack_IfOperUsesRange1to1(t *testing.T) {
 		t.Fatalf("expected pack_check_snmp_ifoper to use -c 1:1, got:\n%s", content)
 	}
 }
+
+func TestRegistry_InstallFullCfgDirCollisionAndShinkenCfgCheck(t *testing.T) {
+	// Build a minimal custom pack for deterministic collision & shinken.cfg checks.
+	customRoot := t.TempDir()
+	packDir := filepath.Join(customRoot, "my-pack")
+	if err := os.MkdirAll(packDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "pack.json"), []byte(`{"name":"my-pack","version":"1.0","description":"test","category":"app"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "commands.cfg"), []byte(`
+define command {
+	command_name pack_mypack_cmd
+	command_line builtin://check_dummy 0 OK
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reg := NewRegistry()
+	if err := reg.LoadDir(customRoot); err != nil {
+		t.Fatalf("LoadDir: %v", err)
+	}
+
+	// 1. Collision in <cfgDir>/commands.cfg (outside packs/) must be rejected with ErrConflict.
+	cfgDir1 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir1, "commands.cfg"), []byte(`
+define command {
+	command_name pack_mypack_cmd
+	command_line builtin://check_dummy 0 Existing
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Install("my-pack", filepath.Join(cfgDir1, "packs")); !errors.Is(err, domain.ErrConflict) {
+		t.Fatalf("expected ErrConflict against <cfgDir>/commands.cfg, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfgDir1, "packs", "pack-my-pack.cfg")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("pack file must not be written on collision: statErr=%v", statErr)
+	}
+
+	// 2. .shinken/ backup metadata directory must be ignored during collision check.
+	cfgDir2 := t.TempDir()
+	shinkenBackup := filepath.Join(cfgDir2, ".shinken", "backup")
+	if err := os.MkdirAll(shinkenBackup, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shinkenBackup, "commands.cfg"), []byte(`
+define command {
+	command_name pack_mypack_cmd
+	command_line builtin://check_dummy 0 Backup
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Install("my-pack", filepath.Join(cfgDir2, "packs")); err != nil {
+		t.Fatalf("expected .shinken/ dir ignored during collision check, got %v", err)
+	}
+
+	// 3. shinken.cfg present WITHOUT cfg_dir=packs must fail clearly with ErrInvalidConfig and write nothing.
+	cfgDir3 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir3, "shinken.cfg"), []byte("cfg_file=hosts.cfg\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Install("my-pack", filepath.Join(cfgDir3, "packs")); !errors.Is(err, domain.ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig when shinken.cfg omits cfg_dir=packs, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(cfgDir3, "packs", "pack-my-pack.cfg")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("pack file must not be written when shinken.cfg lacks cfg_dir=packs: statErr=%v", statErr)
+	}
+
+	// 4. shinken.cfg WITH cfg_dir=packs succeeds; also supports ./packs and nested cfg_file includes.
+	for name, shinkenCfg := range map[string]string{
+		"direct":   "cfg_file=hosts.cfg\ncfg_dir=packs\n",
+		"dot-path": "cfg_dir=./packs/ ; trailing comment\n",
+		"nested":   "cfg_file=includes.cfg\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "shinken.cfg"), []byte(shinkenCfg), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if name == "nested" {
+				if err := os.WriteFile(filepath.Join(dir, "includes.cfg"), []byte("cfg_dir=packs\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			written, err := reg.Install("my-pack", filepath.Join(dir, "packs"))
+			if err != nil {
+				t.Fatalf("expected Install to succeed for %s shinken.cfg, got %v", name, err)
+			}
+			if _, statErr := os.Stat(written); statErr != nil {
+				t.Fatalf("expected written pack file at %s: %v", written, statErr)
+			}
+		})
+	}
+}

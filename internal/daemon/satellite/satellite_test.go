@@ -296,3 +296,256 @@ func TestResultHub413BisectsBatch(t *testing.T) {
 		t.Fatalf("expected bisected retry attempts >= 5, got %d", attempts)
 	}
 }
+
+func TestActivePollTargets_HostedRealms(t *testing.T) {
+	scheds := []rpc.PeerEndpoint{
+		{
+			Name:         "sched-eu",
+			Realm:        "Europe",
+			HostedRealms: []string{"Europe", "France", "Paris"},
+			Address:      "10.0.0.1",
+			Port:         7768,
+			Active:       true,
+		},
+		{
+			Name:         "sched-us",
+			Realm:        "Americas",
+			HostedRealms: []string{"Americas", "US-East"},
+			Address:      "10.0.0.2",
+			Port:         7768,
+			Active:       true,
+		},
+		{
+			Name:         "sched-inactive",
+			Realm:        "Europe",
+			HostedRealms: []string{"Europe", "France"},
+			Address:      "10.0.0.3",
+			Port:         7768,
+			Active:       false,
+		},
+		{
+			Name:    "sched-legacy",
+			Realm:   "Asia",
+			Address: "10.0.0.4",
+			Port:    7768,
+			Active:  true,
+		},
+	}
+
+	// Sub-realm match via HostedRealms (case-insensitive).
+	got := ActivePollTargets(true, scheds, "france")
+	if len(got) != 1 || got[0] != "http://10.0.0.1:7768" {
+		t.Fatalf("expected sched-eu for france via HostedRealms, got %v", got)
+	}
+	got = ActivePollTargets(true, scheds, "PARIS")
+	if len(got) != 1 || got[0] != "http://10.0.0.1:7768" {
+		t.Fatalf("expected sched-eu for PARIS via HostedRealms, got %v", got)
+	}
+
+	// Legacy scheduler with empty HostedRealms matches primary Realm case-insensitively.
+	got = ActivePollTargets(true, scheds, "asia")
+	if len(got) != 1 || got[0] != "http://10.0.0.4:7768" {
+		t.Fatalf("expected sched-legacy for asia, got %v", got)
+	}
+
+	// Non-matching realm returns empty.
+	got = ActivePollTargets(true, scheds, "Germany")
+	if len(got) != 0 {
+		t.Fatalf("expected 0 targets for Germany, got %v", got)
+	}
+
+	// All matches every active scheduler (excluding inactive).
+	got = ActivePollTargets(true, scheds, "All")
+	if len(got) != 3 {
+		t.Fatalf("expected 3 active targets for All, got %v", got)
+	}
+
+	// Standby satellite returns nil.
+	if got := ActivePollTargets(false, scheds, "France"); got != nil {
+		t.Fatalf("expected nil when satellite inactive, got %v", got)
+	}
+}
+
+func TestJitterBackoffAndAdaptivePollBackoff(t *testing.T) {
+	if got := JitterBackoff(0); got != 0 {
+		t.Fatalf("expected 0 for 0 input, got %v", got)
+	}
+	if got := JitterBackoff(-time.Second); got != 0 {
+		t.Fatalf("expected 0 for negative input, got %v", got)
+	}
+	base := 100 * time.Millisecond
+	minWant := 75 * time.Millisecond
+	maxWant := 125 * time.Millisecond
+	for range 100 {
+		j := JitterBackoff(base)
+		if j < minWant || j > maxWant {
+			t.Fatalf("JitterBackoff(%v) = %v outside [%v, %v]", base, j, minWant, maxWant)
+		}
+	}
+
+	if w := LongPollWait(50 * time.Millisecond); w != 0 {
+		t.Fatalf("expected 0 LongPollWait for tiny test interval, got %v", w)
+	}
+	if w := LongPollWait(200 * time.Millisecond); w != 200*time.Millisecond {
+		t.Fatalf("expected 200ms LongPollWait, got %v", w)
+	}
+	if w := LongPollWait(2 * time.Second); w != 500*time.Millisecond {
+		t.Fatalf("expected 500ms capped LongPollWait, got %v", w)
+	}
+
+	b := NewAdaptivePollBackoff(200*time.Millisecond, 0)
+	if b.Current() != 200*time.Millisecond {
+		t.Fatalf("initial interval = %v, want 200ms", b.Current())
+	}
+	// First two idle ticks hold at base so short bursty gaps stay snappy.
+	if got := b.RecordIdle(); got != 200*time.Millisecond {
+		t.Fatalf("idle 1 = %v, want 200ms", got)
+	}
+	if got := b.RecordIdle(); got != 200*time.Millisecond {
+		t.Fatalf("idle 2 = %v, want 200ms", got)
+	}
+	// Third idle tick steps up to 400ms, fourth to 800ms (cap = min(4*200ms, 2s) = 800ms).
+	if got := b.RecordIdle(); got != 400*time.Millisecond {
+		t.Fatalf("idle 3 = %v, want 400ms", got)
+	}
+	if got := b.RecordIdle(); got != 800*time.Millisecond {
+		t.Fatalf("idle 4 = %v, want 800ms", got)
+	}
+	if got := b.RecordIdle(); got != 800*time.Millisecond {
+		t.Fatalf("idle 5 = %v, want cap 800ms", got)
+	}
+	// Work resets immediately back to base.
+	if got := b.Reset(); got != 200*time.Millisecond {
+		t.Fatalf("after Reset = %v, want 200ms", got)
+	}
+}
+
+func TestResultHub_JitteredRetryBackoffsAndOneShotRetries(t *testing.T) {
+	t.Run("submitOneShot retries transient failures on pruned scheduler", func(t *testing.T) {
+		var (
+			attempts  atomic.Int32
+			jittered  atomic.Int32
+			errCount  atomic.Int64
+			delivered = make(chan string, 1)
+		)
+		hub := NewResultHub(ResultHubConfig[string]{
+			RunCtx:         context.Background(),
+			FlushCtx:       context.Background(),
+			QueueCap:       8,
+			MinQueueCap:    8,
+			BatchMaxSize:   4,
+			BatchFlushTime: 20 * time.Millisecond,
+			RetryBackoffs:  []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond},
+			OneShotRetries: 3,
+			JitterFn: func(d time.Duration) time.Duration {
+				jittered.Add(1)
+				return d
+			},
+			Errors:     &errCount,
+			Configured: true,
+			ActiveURLs: map[string]bool{"http://other-sched": true},
+			Submit: func(_ context.Context, _ string, batch []string) error {
+				if attempts.Add(1) <= 2 {
+					return &rpc.HTTPError{StatusCode: http.StatusServiceUnavailable, Method: http.MethodPost, URL: "http://pruned-sched", Body: "draining"}
+				}
+				delivered <- batch[0]
+				return nil
+			},
+		})
+		defer hub.CloseAndWait()
+
+		if !hub.Enqueue("http://pruned-sched", "action-1") {
+			t.Fatal("expected one-shot enqueue accepted")
+		}
+		select {
+		case got := <-delivered:
+			if got != "action-1" {
+				t.Fatalf("unexpected delivered item: %q", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for retried one-shot delivery")
+		}
+		if attempts.Load() != 3 {
+			t.Fatalf("expected 3 attempts (1 initial + 2 retries), got %d", attempts.Load())
+		}
+		if jittered.Load() != 2 {
+			t.Fatalf("expected JitterFn called 2 times, got %d", jittered.Load())
+		}
+		if errCount.Load() != 0 {
+			t.Fatalf("expected 0 errors after retry success, got %d", errCount.Load())
+		}
+	})
+
+	t.Run("submitOneShot does not retry non-transient 400 error", func(t *testing.T) {
+		var (
+			attempts atomic.Int32
+			errCount atomic.Int64
+		)
+		hub := NewResultHub(ResultHubConfig[string]{
+			RunCtx:         context.Background(),
+			FlushCtx:       context.Background(),
+			QueueCap:       8,
+			MinQueueCap:    8,
+			BatchMaxSize:   4,
+			BatchFlushTime: 20 * time.Millisecond,
+			RetryBackoffs:  []time.Duration{5 * time.Millisecond, 10 * time.Millisecond},
+			OneShotRetries: 3,
+			Errors:         &errCount,
+			Configured:     true,
+			ActiveURLs:     map[string]bool{"http://other-sched": true},
+			Submit: func(_ context.Context, _ string, _ []string) error {
+				attempts.Add(1)
+				return &rpc.HTTPError{StatusCode: http.StatusBadRequest, Method: http.MethodPost, URL: "http://pruned-sched", Body: "bad request"}
+			},
+		})
+		if !hub.Enqueue("http://pruned-sched", "bad-item") {
+			t.Fatal("expected enqueue accepted")
+		}
+		hub.CloseAndWait()
+		if attempts.Load() != 1 {
+			t.Fatalf("expected 1 attempt for non-transient 400, got %d", attempts.Load())
+		}
+		if errCount.Load() != 1 {
+			t.Fatalf("expected 1 error recorded, got %d", errCount.Load())
+		}
+	})
+
+	t.Run("SubmitBatchWithRetry uses custom RetryBackoffs and JitterFn", func(t *testing.T) {
+		var (
+			attempts atomic.Int32
+			delays   []time.Duration
+			mu       sync.Mutex
+		)
+		hub := NewResultHub(ResultHubConfig[string]{
+			RunCtx:         context.Background(),
+			FlushCtx:       context.Background(),
+			QueueCap:       8,
+			MinQueueCap:    8,
+			BatchMaxSize:   4,
+			BatchFlushTime: 20 * time.Millisecond,
+			RetryBackoffs:  []time.Duration{2 * time.Millisecond, 4 * time.Millisecond, 6 * time.Millisecond, 8 * time.Millisecond},
+			JitterFn: func(d time.Duration) time.Duration {
+				mu.Lock()
+				delays = append(delays, d)
+				mu.Unlock()
+				return d
+			},
+			Submit: func(_ context.Context, _ string, _ []string) error {
+				if attempts.Add(1) <= 4 {
+					return &rpc.HTTPError{StatusCode: http.StatusServiceUnavailable, Method: http.MethodPost, URL: "http://sched-1", Body: "busy"}
+				}
+				return nil
+			},
+		})
+		hub.SubmitBatchWithRetry("http://sched-1", []string{"item-1"})
+		if attempts.Load() != 5 {
+			t.Fatalf("expected 5 attempts (1 initial + 4 custom retries), got %d", attempts.Load())
+		}
+		mu.Lock()
+		gotDelays := append([]time.Duration(nil), delays...)
+		mu.Unlock()
+		if len(gotDelays) != 4 || gotDelays[0] != 2*time.Millisecond || gotDelays[3] != 8*time.Millisecond {
+			t.Fatalf("unexpected custom backoff sequence: %v", gotDelays)
+		}
+	})
+}

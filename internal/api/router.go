@@ -118,16 +118,11 @@ type Server struct {
 	logger               *slog.Logger
 	mux                  *http.ServeMux
 	overviewSF           singleflight.Group
-	configCacheMu        sync.RWMutex
-	configCache          [2]configCacheEntry
-	adminOpMu            sync.Mutex
+	impactGraphSF        singleflight.Group
+	configSF             singleflight.Group
+	configSnapMu         sync.RWMutex
+	configSnap           *configSnapshot
 	httpMetrics          httpRequestMetrics
-}
-
-type configCacheEntry struct {
-	hash  string
-	body  []byte
-	valid bool
 }
 
 type httpMetricKey struct {
@@ -351,9 +346,7 @@ func NewServer(opts Options) *Server {
 		s.contactDTStore = st
 		s.configRevStore = st
 		s.maintStore = st
-		if ds, ok := any(st).(store.OutputDictionaryStore); ok {
-			s.dictStore = ds
-		}
+		s.dictStore = st
 	}
 
 	if !isNilInterface(opts.Broker) {
@@ -417,9 +410,9 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/auth/me", s.requireAuth(s.handleMe))
 	m.HandleFunc("GET /api/v1/users", s.requireRole([]string{"admin"}, s.handleListUsers))
 	m.HandleFunc("POST /api/v1/users", s.configLimiter.Middleware(s.requireRole([]string{"admin"}, s.handleCreateUser)))
-	m.HandleFunc("PUT /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleUpdateUser))
-	m.HandleFunc("PATCH /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleUpdateUser))
-	m.HandleFunc("DELETE /api/v1/users/{id}", s.requireRole([]string{"admin"}, s.handleDeleteUser))
+	m.HandleFunc("PUT /api/v1/users/{id}", s.configLimiter.Middleware(s.requireRole([]string{"admin"}, s.handleUpdateUser)))
+	m.HandleFunc("PATCH /api/v1/users/{id}", s.configLimiter.Middleware(s.requireRole([]string{"admin"}, s.handleUpdateUser)))
+	m.HandleFunc("DELETE /api/v1/users/{id}", s.configLimiter.Middleware(s.requireRole([]string{"admin"}, s.handleDeleteUser)))
 
 	// Monitoring reads (viewer+).
 	m.HandleFunc("GET /api/v1/overview", s.requireAuth(s.handleOverview))
@@ -440,25 +433,25 @@ func (s *Server) routes() {
 	m.HandleFunc("GET /api/v1/topology", s.requireAuth(s.handleTopology))
 	m.HandleFunc("GET /api/v1/impact-graph", s.impactLimiter.Middleware(s.requireAuth(s.handleImpactGraph)))
 	m.HandleFunc("GET /api/v1/config", s.configReadLimiter.Middleware(s.requireAuth(s.handleGetConfig)))
-	m.HandleFunc("GET /api/v1/config/contacts", s.requireAuth(s.handleListConfigContacts))
+	m.HandleFunc("GET /api/v1/config/contacts", s.configReadLimiter.Middleware(s.requireAuth(s.handleListConfigContacts)))
 	m.HandleFunc("POST /api/v1/config/validate", s.configLimiter.Middleware(s.requireAuth(s.handleValidateConfig)))
 	m.HandleFunc("POST /api/v1/config/migrate", s.configLimiter.Middleware(s.requireAuth(s.handleMigrateConfig)))
 	m.HandleFunc("POST /api/v1/config/reload", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleReloadConfig)))
-	m.HandleFunc("GET /api/v1/config/files", s.requireRole(adminOnly, s.handleListConfigFiles))
-	m.HandleFunc("GET /api/v1/config/file", s.requireRole(adminOnly, s.handleGetConfigFile))
-	m.HandleFunc("PUT /api/v1/config/file", s.requireRole(adminOnly, s.handleSaveConfigFile))
-	m.HandleFunc("DELETE /api/v1/config/file", s.requireRole(adminOnly, s.handleDeleteConfigFile))
-	m.HandleFunc("GET /api/v1/config/revisions", s.requireRole(adminOnly, s.handleListConfigRevisions))
-	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.requireRole(adminOnly, s.handleRollbackConfigRevision))
+	m.HandleFunc("GET /api/v1/config/files", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleListConfigFiles)))
+	m.HandleFunc("GET /api/v1/config/file", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleGetConfigFile)))
+	m.HandleFunc("PUT /api/v1/config/file", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleSaveConfigFile)))
+	m.HandleFunc("DELETE /api/v1/config/file", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleDeleteConfigFile)))
+	m.HandleFunc("GET /api/v1/config/revisions", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleListConfigRevisions)))
+	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleRollbackConfigRevision)))
 
 	// Monitoring packs.
 	m.HandleFunc("GET /api/v1/packs", s.requireAuth(s.handleListPacks))
-	m.HandleFunc("POST /api/v1/packs/{name}/install", s.requireRole(adminOnly, s.handleInstallPack))
+	m.HandleFunc("POST /api/v1/packs/{name}/install", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleInstallPack)))
 
 	// Storage retention & maintenance (admin-only).
 	m.HandleFunc("GET /api/v1/admin/maintenance/stats", s.requireRole(adminOnly, s.handleMaintenanceStats))
 	m.HandleFunc("POST /api/v1/admin/maintenance/prune", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleMaintenancePrune)))
-	m.HandleFunc("DELETE /api/v1/admin/output-dictionaries/{id}", s.requireRole(adminOnly, s.handleDeleteOutputDictionary))
+	m.HandleFunc("DELETE /api/v1/admin/output-dictionaries/{id}", s.configLimiter.Middleware(s.requireRole(adminOnly, s.handleDeleteOutputDictionary)))
 
 	// Operator commands (operator+, rate limited).
 	opRoles := []string{"operator", "admin"}
@@ -813,8 +806,8 @@ func (s *Server) writeProcessMetrics(b *strings.Builder) {
 
 // writeDaemonMetrics adds up what the daemons last reported.
 func (s *Server) writeDaemonMetrics(ctx context.Context, b *strings.Builder) {
-	if ds, ok := s.store.(store.DaemonStore); ok && ds != nil {
-		if daemons, dErr := ds.ListDaemons(ctx); dErr == nil && len(daemons) > 0 {
+	if s.store != nil {
+		if daemons, dErr := s.store.ListDaemons(ctx); dErr == nil && len(daemons) > 0 {
 			var checksScheduled, checksExecuted, passiveReceived, broksEmitted, broksProcessed, daemonErrors int64
 			for _, d := range daemons {
 				checksScheduled += d.Stats.ChecksScheduled

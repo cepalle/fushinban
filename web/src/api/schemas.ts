@@ -722,6 +722,7 @@ export const MigrateConfigResponseSchema = z.looseObject({
   ok: z.boolean(),
   applied: z.boolean(),
   path: z.string().optional(),
+  sha256: z.string().optional(),
   config_hash: z.string().optional(),
   message: z.string().optional(),
   report: MigrationReportSchema,
@@ -741,6 +742,7 @@ export const InstallPackResponseSchema = z.looseObject({
   ok: z.boolean(),
   pack: z.string(),
   path: z.string(),
+  sha256: z.string().optional(),
   config_hash: z.string().optional(),
   message: z.string().optional(),
 });

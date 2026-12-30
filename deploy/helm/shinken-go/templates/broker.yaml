@@ -2,6 +2,8 @@
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $secretName := include "shinken-go.secretName" . -}}
 {{- $secretChecksum := include "shinken-go.secretChecksum" . -}}
+{{- $migrateJobEnabled := include "shinken-go.migrateJobEnabled" . -}}
+{{- $needWaitMigrate := and .Values.postgresql.enabled $migrateJobEnabled -}}
 apiVersion: v1
 kind: Service
 metadata:
@@ -91,6 +93,10 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       {{- include "shinken-go.podAntiAffinity" (dict "root" . "matchKey" "app.kubernetes.io/component" "matchValue" "broker") | nindent 6 }}
+      {{- if $needWaitMigrate }}
+      initContainers:
+        {{- include "shinken-go.waitAndMigrateInitContainer" . | nindent 8 }}
+      {{- end }}
       containers:
         - name: broker
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -137,6 +143,10 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             {{- include "shinken-go.databaseEnv" . | nindent 12 }}
+            {{- if $migrateJobEnabled }}
+            - name: SHINKEN_AUTO_MIGRATE
+              value: "false"
+            {{- end }}
             - name: SHINKEN_JWT_SECRET
               valueFrom:
                 secretKeyRef:

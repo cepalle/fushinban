@@ -75,7 +75,7 @@ func checkJSON(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		hdrMap["Authorization"] = "Bearer " + tok
 	}
 
-	statusCode, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, httpMethod, target, hdrMap, nil)
+	statusCode, _, body, elapsedMs, err := doPluginHTTPRequest(ctx, env, *insecure, httpMethod, target, hdrMap, nil)
 	if err != nil {
 		return probeResultf(2, "", "JSON CRITICAL - %v", err)
 	}
@@ -679,7 +679,7 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 		return probeResultf(2, "", "POSTGRES CRITICAL - %s:%d connect failed: %v", *host, *port, err)
 	}
 	defer func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 		defer cancel()
 		_ = conn.Close(closeCtx) //nolint:errcheck // best-effort pgx connection close
 	}()

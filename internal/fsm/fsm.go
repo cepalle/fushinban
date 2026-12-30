@@ -84,47 +84,9 @@ type TransitionResult struct {
 
 // OptionAllowed reports whether code is permitted by Nagios/Shinken option tokens
 // (e.g. notification_options, escalation_options, or dependency failure criteria).
-// An empty options slice defaults to allowed; any "n"/"none" token anywhere in
-// opts denies all; otherwise "a"/"all" or a case-insensitive code match allows.
+// Delegates to domain.OptionAllowed.
 func OptionAllowed(opts []string, code string) bool {
-	if len(opts) == 0 {
-		return true
-	}
-	allowed := false
-	codeByte := byte(0)
-	if len(code) == 1 {
-		codeByte = code[0] | 0x20
-	}
-	for _, o := range opts {
-		if len(o) == 1 {
-			lb := o[0] | 0x20
-			if lb == 'n' {
-				return false
-			}
-			if lb == 'a' || (codeByte != 0 && lb == codeByte) {
-				allowed = true
-			}
-			continue
-		}
-		s := strings.TrimSpace(o)
-		if len(s) == 1 {
-			lb := s[0] | 0x20
-			if lb == 'n' {
-				return false
-			}
-			if lb == 'a' || (codeByte != 0 && lb == codeByte) {
-				allowed = true
-			}
-			continue
-		}
-		if strings.EqualFold(s, "none") {
-			return false
-		}
-		if strings.EqualFold(s, "all") || strings.EqualFold(s, code) {
-			allowed = true
-		}
-	}
-	return allowed
+	return domain.OptionAllowed(opts, code)
 }
 
 func hostStateOptionCode(s domain.HostState) string {

@@ -105,6 +105,63 @@ func (s *Server) handleGetConfigFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, entry)
 }
 
+type configWriteInput struct {
+	Path               string
+	Content            string
+	Author             string
+	Message            string
+	BodyExpectedSHA256 string
+	ActionVerb         string
+	RevisionLabel      string
+	SkipPrecondition   bool
+	ExplicitSHA256     string
+	FromHeader         bool
+}
+
+// commitConfigFileWrite enforces optimistic concurrency (expected_sha256 / If-Match),
+// saves the config file through the Arbiter, records a config revision, and sets ETag.
+func (s *Server) commitConfigFileWrite(w http.ResponseWriter, r *http.Request, cf ConfigFileBroker, in configWriteInput) (rpc.SaveConfigFileResponse, string, bool) {
+	expectedSHA := in.ExplicitSHA256
+	fromHeader := in.FromHeader
+	if !in.SkipPrecondition {
+		expectedSHA, fromHeader = extractExpectedSHA256(r, in.BodyExpectedSHA256)
+		if expectedSHA != "" && expectedSHA != "*" {
+			if _, _, ok := s.checkConfigPrecondition(w, r, cf, in.Path, expectedSHA, fromHeader, false, in.ActionVerb); !ok {
+				return rpc.SaveConfigFileResponse{}, "", false
+			}
+		}
+	}
+
+	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
+		Path:           in.Path,
+		Content:        in.Content,
+		Author:         in.Author,
+		Message:        in.Message,
+		ExpectedSHA256: expectedSHA,
+	})
+	if err != nil || !resp.OK {
+		s.writeConfigRPCError(w, r, in.Path, err, resp.Message, fromHeader)
+		return rpc.SaveConfigFileResponse{}, "", false
+	}
+
+	savedPath := resp.Path
+	if savedPath == "" {
+		savedPath = in.Path
+	}
+	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
+		Path:            savedPath,
+		Content:         in.Content,
+		PreviousContent: resp.PreviousContent,
+		Author:          in.Author,
+		Message:         in.Message,
+		SHA256:          resp.SHA256,
+	}, in.RevisionLabel)
+	if resp.SHA256 != "" {
+		w.Header().Set("ETag", `"`+resp.SHA256+`"`)
+	}
+	return resp, savedPath, true
+}
+
 func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 	cf := s.configFileClient()
 	if cf == nil {
@@ -127,51 +184,29 @@ func (s *Server) handleSaveConfigFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	expectedSHA, fromHeader := extractExpectedSHA256(r, req.ExpectedSHA256)
-	if expectedSHA != "" && expectedSHA != "*" {
-		if _, _, ok := s.checkConfigPrecondition(w, r, cf, req.Path, expectedSHA, fromHeader, false, "saving"); !ok {
-			return
-		}
-	}
-
 	actor := currentActor(r)
 	msg := strings.TrimSpace(req.Message)
 	if msg == "" {
 		msg = "Update " + req.Path
 	}
 
-	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
-		Path:           req.Path,
-		Content:        req.Content,
-		Author:         actor,
-		Message:        msg,
-		ExpectedSHA256: expectedSHA,
+	resp, savedPath, ok := s.commitConfigFileWrite(w, r, cf, configWriteInput{
+		Path:               req.Path,
+		Content:            req.Content,
+		Author:             actor,
+		Message:            msg,
+		BodyExpectedSHA256: req.ExpectedSHA256,
+		ActionVerb:         "saving",
+		RevisionLabel:      "config",
 	})
-	if err != nil || !resp.OK {
-		s.writeConfigRPCError(w, r, req.Path, err, resp.Message, fromHeader)
+	if !ok {
 		return
 	}
-
-	savedPath := resp.Path
-	if savedPath == "" {
-		savedPath = req.Path
-	}
-	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
-		Path:            savedPath,
-		Content:         req.Content,
-		PreviousContent: resp.PreviousContent,
-		Author:          actor,
-		Message:         msg,
-		SHA256:          resp.SHA256,
-	}, "config")
 	s.audit(r.Context(), actor, "SAVE_CONFIG_FILE", savedPath, mustJSON(map[string]any{
 		"sha256":      resp.SHA256,
 		"config_hash": resp.ConfigHash,
 		"message":     msg,
 	}))
-	if resp.SHA256 != "" {
-		w.Header().Set("ETag", `"`+resp.SHA256+`"`)
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"path":        savedPath,
@@ -309,30 +344,19 @@ func (s *Server) handleRollbackConfigRevision(w http.ResponseWriter, r *http.Req
 
 	actor := currentActor(r)
 	rollbackMsg := fmt.Sprintf("Rollback revision #%d", rev.ID)
-	resp, err := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
-		Path:           rev.Path,
-		Content:        targetContent,
-		Author:         actor,
-		Message:        rollbackMsg,
-		ExpectedSHA256: expectedSHA,
+	resp, savedPath, ok := s.commitConfigFileWrite(w, r, cf, configWriteInput{
+		Path:             rev.Path,
+		Content:          targetContent,
+		Author:           actor,
+		Message:          rollbackMsg,
+		RevisionLabel:    "rollback",
+		SkipPrecondition: true,
+		ExplicitSHA256:   expectedSHA,
+		FromHeader:       fromHeader,
 	})
-	if err != nil || !resp.OK {
-		s.writeConfigRPCError(w, r, rev.Path, err, resp.Message, fromHeader)
+	if !ok {
 		return
 	}
-
-	savedPath := resp.Path
-	if savedPath == "" {
-		savedPath = rev.Path
-	}
-	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
-		Path:            savedPath,
-		Content:         targetContent,
-		PreviousContent: resp.PreviousContent,
-		Author:          actor,
-		Message:         rollbackMsg,
-		SHA256:          resp.SHA256,
-	}, "rollback")
 	s.audit(r.Context(), actor, "ROLLBACK_CONFIG_FILE", savedPath, mustJSON(map[string]any{
 		"revision_id": rev.ID,
 		"sha256":      resp.SHA256,
@@ -358,6 +382,7 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		Apply          bool              `json:"apply"`
 		TargetPath     string            `json:"target_path"`
 		Message        string            `json:"message"`
+		ExpectedSHA256 string            `json:"expected_sha256"`
 	}
 	if err := decodeJSONWithWriter(w, r, &req); err != nil {
 		writeDecodeError(w, r, err)
@@ -438,41 +463,35 @@ func (s *Server) handleMigrateConfig(w http.ResponseWriter, r *http.Request) {
 		msg = fmt.Sprintf("Import migrated %s configuration", report.SourceFormat)
 	}
 
-	resp, saveErr := cf.SaveConfigFile(r.Context(), rpc.SaveConfigFileRequest{
-		Path:    targetPath,
-		Content: report.CombinedCfg,
-		Author:  actor,
-		Message: msg,
+	resp, savedPath, ok := s.commitConfigFileWrite(w, r, cf, configWriteInput{
+		Path:               targetPath,
+		Content:            report.CombinedCfg,
+		Author:             actor,
+		Message:            msg,
+		BodyExpectedSHA256: req.ExpectedSHA256,
+		ActionVerb:         "applying migrated config",
+		RevisionLabel:      "migration",
 	})
-	if saveErr != nil || !resp.OK {
-		s.writeConfigRPCError(w, r, targetPath, saveErr, resp.Message, false)
+	if !ok {
 		return
 	}
-
-	savedPath := resp.Path
-	if savedPath == "" {
-		savedPath = targetPath
-	}
-	s.saveConfigRevisionBestEffort(r, domain.ConfigRevision{
-		Path:            savedPath,
-		Content:         report.CombinedCfg,
-		PreviousContent: resp.PreviousContent,
-		Author:          actor,
-		Message:         msg,
-		SHA256:          resp.SHA256,
-	}, "migration")
 	s.audit(r.Context(), actor, "MIGRATE_LEGACY_CONFIG", savedPath, mustJSON(map[string]any{
 		"source_format": report.SourceFormat,
 		"conversions":   len(report.Conversions),
 		"warnings":      len(report.Warnings),
+		"sha256":        resp.SHA256,
 		"config_hash":   resp.ConfigHash,
 	}))
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"ok":          true,
 		"applied":     true,
 		"path":        savedPath,
 		"config_hash": resp.ConfigHash,
 		"message":     resp.Message,
 		"report":      report,
-	})
+	}
+	if resp.SHA256 != "" {
+		out["sha256"] = resp.SHA256
+	}
+	writeJSON(w, http.StatusOK, out)
 }

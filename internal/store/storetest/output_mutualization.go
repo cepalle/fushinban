@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -813,6 +814,130 @@ func TestOutputMutualizationContract(t *testing.T, newStore func() (store.Store,
 		}
 		if err := dictStore.DeleteOutputDictionary(ctx, usedDict.ID); !errors.Is(err, store.ErrConflict) {
 			t.Fatalf("expected ErrConflict deleting in-use dict %d, got %v", usedDict.ID, err)
+		}
+	})
+
+	t.Run("ConcurrentDictPruneVsWrite", func(t *testing.T) {
+		ctx := context.Background()
+		st := open(t)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		fam := outputcodec.FamilyKey(string(domain.ObjectHost), "check_race_dict", "")
+		samples := make([][]byte, 20)
+		for i := range samples {
+			samples[i] = []byte(buildRepeatingCheckOutput(fmt.Sprintf("race-dict-%02d", i), i, 55))
+		}
+		dict, err := outputcodec.TrainDictionary(fam, samples)
+		if err != nil {
+			t.Fatalf("TrainDictionary: %v", err)
+		}
+		if err := st.SaveOutputDictionary(ctx, dict); err != nil {
+			t.Fatalf("SaveOutputDictionary: %v", err)
+		}
+		if cp, ok := st.(store.OutputCodecProvider); ok && cp.OutputCodec() != nil {
+			if err := cp.OutputCodec().RegisterDictionary(dict); err != nil {
+				t.Fatalf("RegisterDictionary: %v", err)
+			}
+		}
+
+		// Race DeleteOutputDictionary against concurrent UpsertHostStatus writes that may
+		// encode with dict. Every committed host MUST decode losslessly with zero dangling FKs.
+		const workers = 6
+		const iters = 8
+		var wg sync.WaitGroup
+		errCh := make(chan error, workers*iters+4)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iters {
+				if derr := st.DeleteOutputDictionary(ctx, dict.ID); derr != nil &&
+					!errors.Is(derr, store.ErrConflict) && !errors.Is(derr, store.ErrNotFound) {
+					errCh <- fmt.Errorf("unexpected DeleteOutputDictionary error: %w", derr)
+				}
+			}
+		}()
+
+		for w := range workers {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				for i := range iters {
+					name := fmt.Sprintf("race-host-%d-%d", worker, i)
+					txt := buildRepeatingCheckOutput(name, worker*100+i, 55)
+					uerr := st.UpsertHostStatus(ctx, domain.HostStatus{
+						Name:          name,
+						Realm:         "All",
+						State:         domain.HostUp,
+						Output:        "OK",
+						LongOutput:    txt,
+						CheckCommand:  "check_race_dict",
+						SchedulerName: "sched-race",
+						UpdatedAt:     now,
+					})
+					if uerr != nil && !errors.Is(uerr, store.ErrLongOutputDesync) {
+						errCh <- fmt.Errorf("unexpected UpsertHostStatus(%s) error: %w", name, uerr)
+						continue
+					}
+					if uerr == nil {
+						got, gerr := st.GetHost(ctx, name)
+						if gerr != nil {
+							errCh <- fmt.Errorf("GetHost(%s) failed after commit: %w", name, gerr)
+							continue
+						}
+						if got.LongOutput != txt {
+							errCh <- fmt.Errorf("GetHost(%s) decoded length %d != %d", name, len(got.LongOutput), len(txt))
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			t.Fatal(e)
+		}
+	})
+
+	t.Run("IntraBatchDesyncNotMasked", func(t *testing.T) {
+		ctx := context.Background()
+		st := open(t)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		origLong := buildRepeatingCheckOutput("mask-host", 1, 50)
+		if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: "mask-host", Realm: "All", State: domain.HostUp, Output: "orig",
+			LongOutput: origLong, CheckCommand: "check_mask", SchedulerName: "sched-mask", UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("UpsertHostStatus orig: %v", err)
+		}
+
+		// Case 1: clear -> unchanged(origHash) in same batch must fail with ErrLongOutputDesync.
+		pClear, _ := json.Marshal(domain.HostStatus{Name: "mask-host", Realm: "All", State: domain.HostUp, Output: "cleared", LongOutput: "", CheckCommand: "check_mask", SchedulerName: "sched-mask", UpdatedAt: now.Add(time.Second)})
+		pUnch, _ := json.Marshal(domain.HostStatus{Name: "mask-host", Realm: "All", State: domain.HostUp, Output: "unch", CheckCommand: "check_mask", SchedulerName: "sched-mask", UpdatedAt: now.Add(2 * time.Second)})
+		err := st.ApplyBroksBatchWithCursor(ctx, "sched-mask", 1, []domain.Brok{
+			{Seq: 1, Type: domain.BrokHostStatus, Source: "sched-mask", Timestamp: now.Add(time.Second), Payload: pClear},
+			{Seq: 2, Type: domain.BrokHostStatus, Source: "sched-mask", Timestamp: now.Add(2 * time.Second), Payload: pUnch,
+				LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: outputcodec.SHA256Hex(origLong)},
+		}, 2)
+		if !errors.Is(err, store.ErrLongOutputDesync) {
+			t.Fatalf("clear->unchanged expected ErrLongOutputDesync, got %v", err)
+		}
+
+		// Case 2: unchanged(badHash) -> plaintext(newLong) in same batch must NOT mask the desync!
+		pBadUnch, _ := json.Marshal(domain.HostStatus{Name: "mask-host", Realm: "All", State: domain.HostUp, Output: "bad-unch", CheckCommand: "check_mask", SchedulerName: "sched-mask", UpdatedAt: now.Add(3 * time.Second)})
+		pOverwrite, _ := json.Marshal(domain.HostStatus{Name: "mask-host", Realm: "All", State: domain.HostUp, Output: "overwrite", LongOutput: "new-long-text", CheckCommand: "check_mask", SchedulerName: "sched-mask", UpdatedAt: now.Add(4 * time.Second)})
+		err = st.ApplyBroksBatchWithCursor(ctx, "sched-mask", 1, []domain.Brok{
+			{Seq: 3, Type: domain.BrokHostStatus, Source: "sched-mask", Timestamp: now.Add(3 * time.Second), Payload: pBadUnch,
+				LongOutputMode: domain.BrokLongOutputUnchanged, LongOutputSHA256: outputcodec.SHA256Hex("wrong-hash")},
+			{Seq: 4, Type: domain.BrokHostStatus, Source: "sched-mask", Timestamp: now.Add(4 * time.Second), Payload: pOverwrite},
+		}, 4)
+		if !errors.Is(err, store.ErrLongOutputDesync) {
+			t.Fatalf("unchanged(bad)->overwrite expected ErrLongOutputDesync, got %v", err)
+		}
+		got, gerr := st.GetHost(ctx, "mask-host")
+		if gerr != nil || got.LongOutput != origLong {
+			t.Fatalf("failed intra-batch desync must preserve original host state, err=%v len=%d/%d", gerr, len(got.LongOutput), len(origLong))
 		}
 	})
 }

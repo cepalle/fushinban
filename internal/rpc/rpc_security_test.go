@@ -1079,3 +1079,180 @@ func TestClient_MidWriteCancelPoolSafetyAndLongContextDeadline(t *testing.T) {
 		t.Fatalf("unexpected response body: %+v", ping)
 	}
 }
+
+func TestClient_NewRequestErrorNoPoolDoublePut(t *testing.T) {
+	cli := NewClient("tok", time.Second)
+
+	// Drain existing pool entries first so the next recycled buffer is visible.
+	for range 64 {
+		_ = rpcReqBufPool.Get()
+	}
+
+	// Control character in URL forces http.NewRequestWithContext to fail after encodeRequestBody.
+	err := cli.PostJSON(context.Background(), "http://127.0.0.1:1234/\x7f", map[string]string{"k": "v"}, nil)
+	if err == nil {
+		t.Fatal("expected error from invalid URL in PostJSON")
+	}
+
+	// Pop two buffers from the pool; if reqBuf was double-put, both pointers would alias!
+	b1 := rpcReqBufPool.Get().(*bytes.Buffer)
+	b2 := rpcReqBufPool.Get().(*bytes.Buffer)
+	if b1 == b2 {
+		t.Fatalf("sync.Pool double-put detected: got identical *bytes.Buffer %p twice", b1)
+	}
+
+	// Concurrent invalid-URL calls mixed with valid POSTs must stay race-free.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]string
+		if err := DecodeJSON(r, &m); err != nil {
+			WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		WriteJSON(w, http.StatusOK, m)
+	}))
+	defer srv.Close()
+
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 20 {
+				if (idx+j)%2 == 0 {
+					_ = cli.PostJSON(context.Background(), "http://127.0.0.1:1234/\x7f", map[string]string{"bad": "url"}, nil)
+				} else {
+					want := map[string]string{"idx": strings.Repeat("a", 64)}
+					var got map[string]string
+					if err := cli.PostJSON(context.Background(), srv.URL, want, &got); err != nil {
+						t.Errorf("valid PostJSON failed: %v", err)
+						return
+					}
+					if got["idx"] != want["idx"] {
+						t.Errorf("corrupted payload: got %q, want %q", got["idx"], want["idx"])
+						return
+					}
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestParseRoleTokensAndTokenForRole(t *testing.T) {
+	if got, err := ParseRoleTokens("   "); err != nil || got != nil {
+		t.Fatalf("ParseRoleTokens(empty) = (%v, %v), want (nil, nil)", got, err)
+	}
+	toks, err := ParseRoleTokens(" Arbiter=tok-arb , scheduler=tok-sched, poller=tok-poll, , reactionner=tok-react, broker=tok-brk, receiver=tok-recv ")
+	if err != nil {
+		t.Fatalf("ParseRoleTokens valid failed: %v", err)
+	}
+	if len(toks) != 6 || toks["arbiter"] != "tok-arb" || toks["receiver"] != "tok-recv" {
+		t.Fatalf("unexpected parsed role tokens: %+v", toks)
+	}
+	if got := TokenForRole(toks, "Arbiter", "fallback"); got != "tok-arb" {
+		t.Fatalf("TokenForRole(Arbiter) = %q, want tok-arb", got)
+	}
+	if got := TokenForRole(map[string]string{"Scheduler": "tok-s"}, "scheduler", "fallback"); got != "tok-s" {
+		t.Fatalf("TokenForRole(mixed-case map) = %q, want tok-s", got)
+	}
+	if got := TokenForRole(nil, "poller", "fallback"); got != "fallback" {
+		t.Fatalf("TokenForRole(nil) = %q, want fallback", got)
+	}
+	for _, bad := range []string{
+		"arbiter",
+		"=tok",
+		"arbiter=",
+		"unknown=tok",
+		"arbiter=tok1,arbiter=tok2",
+	} {
+		if got, err := ParseRoleTokens(bad); err == nil {
+			t.Fatalf("ParseRoleTokens(%q) = %v, want error", bad, got)
+		}
+	}
+}
+
+func TestRoleTokens_PreventSpoofingWithSharedFallbackAndBearer(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		WriteOK(w)
+	})
+
+	// Multi-role route allowing arbiter & poller, configured with both RoleTokens and a shared fallback token.
+	h := AuthMiddlewareWithOptions("shared-secret", AuthOptions{
+		RoleTokens: map[string]string{
+			"arbiter": "tok-arbiter",
+			"poller":  "tok-poller",
+		},
+		AllowedRoles: []string{"arbiter", "poller"},
+	}, okHandler)
+
+	// Shared token CANNOT spoof X-Shinken-Role: arbiter when arbiter has a RoleToken.
+	reqSpoofShared := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqSpoofShared.Header.Set(TokenHeader, "shared-secret")
+	reqSpoofShared.Header.Set(RoleHeader, "arbiter")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, reqSpoofShared)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when shared token tries to spoof protected role arbiter, got %d", rec.Code)
+	}
+
+	// Poller token CANNOT spoof X-Shinken-Role: arbiter even on an endpoint allowing both roles.
+	reqSpoofRole := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqSpoofRole.Header.Set(TokenHeader, "tok-poller")
+	reqSpoofRole.Header.Set(RoleHeader, "arbiter")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, reqSpoofRole)
+	if rec2.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when poller token spoofs X-Shinken-Role: arbiter, got %d", rec2.Code)
+	}
+
+	// Bearer token matching RoleTokens["arbiter"] with matching role succeeds.
+	reqBearer := httptest.NewRequest(http.MethodPost, "/rpc/config", nil)
+	reqBearer.Header.Set("Authorization", "Bearer tok-arbiter")
+	reqBearer.Header.Set(RoleHeader, "arbiter")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, reqBearer)
+	if rec3.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid Bearer arbiter role token, got %d", rec3.Code)
+	}
+}
+
+func TestHealthAndReadyHandlersAndWaitParam(t *testing.T) {
+	ready := true
+	mux := http.NewServeMux()
+	RegisterHealthEndpoints(mux, func() bool { return ready })
+
+	reqH := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	recH := httptest.NewRecorder()
+	mux.ServeHTTP(recH, reqH)
+	if recH.Code != http.StatusOK {
+		t.Fatalf("/healthz: got %d, want 200", recH.Code)
+	}
+
+	reqR := httptest.NewRequest(http.MethodGet, "/readyz", nil)
+	recR := httptest.NewRecorder()
+	mux.ServeHTTP(recR, reqR)
+	if recR.Code != http.StatusOK {
+		t.Fatalf("/readyz ready: got %d, want 200", recR.Code)
+	}
+
+	ready = false
+	recR2 := httptest.NewRecorder()
+	mux.ServeHTTP(recR2, reqR)
+	if recR2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz not ready: got %d, want 503", recR2.Code)
+	}
+
+	// ParseWaitParam clamps to maxWait and ignores invalid/negative values.
+	if got := ParseWaitParam(httptest.NewRequest(http.MethodGet, "/rpc/broks?wait=2s", nil), 5*time.Second); got != 2*time.Second {
+		t.Fatalf("ParseWaitParam(2s) = %v, want 2s", got)
+	}
+	if got := ParseWaitParam(httptest.NewRequest(http.MethodGet, "/rpc/broks?wait=30s", nil), 5*time.Second); got != 5*time.Second {
+		t.Fatalf("ParseWaitParam(30s) = %v, want 5s clamp", got)
+	}
+	if got := ParseWaitParam(httptest.NewRequest(http.MethodGet, "/rpc/broks?wait=-1s", nil), 5*time.Second); got != 0 {
+		t.Fatalf("ParseWaitParam(-1s) = %v, want 0", got)
+	}
+	if got := ParseWaitParam(httptest.NewRequest(http.MethodGet, "/rpc/broks?wait=bogus", nil), 5*time.Second); got != 0 {
+		t.Fatalf("ParseWaitParam(bogus) = %v, want 0", got)
+	}
+}

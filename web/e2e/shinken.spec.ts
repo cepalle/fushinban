@@ -239,17 +239,20 @@ test.describe('Configuration Editor, Validator & Legacy Importer', () => {
     await page.getByRole('link', { name: 'Config & Validator' }).click();
     await expect(page.getByRole('heading', { name: /Config & Validator/i })).toBeVisible();
 
-    // Compiled Object Browser: Notification Ways & Triggers tabs
+    // Compiled Object Browser (lazy-loaded on Compiled Objects section): Notification Ways & Triggers tabs
+    await page.getByRole('tab', { name: 'Compiled Objects' }).click();
     await page.getByRole('tab', { name: /Notification Ways/i }).click();
     await expect(page.getByText('pager-critical-24x7', { exact: true })).toBeVisible();
     await page.getByRole('tab', { name: /Triggers/i }).click();
     await expect(page.getByText('high-latency-annotate', { exact: true })).toBeVisible();
 
     // Validator Sandbox
+    await page.getByRole('tab', { name: 'Validator Sandbox' }).click();
     await page.getByRole('button', { name: 'Validate', exact: true }).click();
     await expect(page.getByText(/Valid configuration/i)).toBeVisible();
 
     // Config File Editor: edit, verify diff, rollback
+    await page.getByRole('tab', { name: 'File Editor' }).click();
     const editorSection = page.getByRole('region', { name: 'Config File Editor and Revisions' });
     const fileTextarea = editorSection.getByLabel('Config file content');
     await expect(fileTextarea).not.toBeDisabled({ timeout: 10_000 });
@@ -274,6 +277,7 @@ test.describe('Configuration Editor, Validator & Legacy Importer', () => {
     await expect(fileTextarea).not.toHaveValue(new RegExp(markerComment));
 
     // Legacy Importer
+    await page.getByRole('tab', { name: 'Legacy Importer' }).click();
     const importerSection = page.getByRole('region', {
       name: 'Legacy Config Importer and Auto-Converter',
     });

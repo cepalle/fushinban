@@ -475,7 +475,9 @@ func TestScheduler_FetchBroksAfterZeroAndPassive421AndFSMDepsAndArgs(t *testing.
 	if acts := s.LeaseActions("r-eu", 10); len(acts) != 0 {
 		t.Fatalf("expected master/API notification suppressed while host master is DOWN, got %+v", acts)
 	}
-	// Recover master to UP and reset API to OK so API CRITICAL fires with healthy host.
+	// Recover master to UP: H2 immediately promotes master/API from suppressed impact to
+	// root-cause problem and enqueues its deferred PROBLEM alert; then reset API to OK and
+	// drain/acknowledge all prior alerts before verifying CommandArgs escaping below.
 	_ = s.ExecuteCommand(domain.ExternalCommand{
 		Kind: domain.CmdPassiveCheckResult, ObjectType: domain.ObjectHost, HostName: "master",
 		ExitCode: 0, Output: "UP",
@@ -484,7 +486,21 @@ func TestScheduler_FetchBroksAfterZeroAndPassive421AndFSMDepsAndArgs(t *testing.
 		Kind: domain.CmdPassiveCheckResult, ObjectType: domain.ObjectService, HostName: "master", ServiceDesc: "API",
 		ExitCode: 0, Output: "OK",
 	})
-	_ = s.LeaseActions("r-eu", 10) // drain master recovery notification
+	for {
+		drained := s.LeaseActions("r-eu", 10)
+		if len(drained) == 0 {
+			break
+		}
+		res := make([]domain.NotificationResult, len(drained))
+		for i, a := range drained {
+			res[i] = domain.NotificationResult{
+				RequestID: a.ID, Attempt: a.Attempt, ObjectType: a.ObjectType,
+				HostName: a.HostName, ServiceDesc: a.ServiceDesc, ContactName: a.ContactName,
+				NotificationType: a.NotificationType, Success: true,
+			}
+		}
+		s.SubmitActionResults(res)
+	}
 
 	// Trigger master/API CRITICAL with malicious shell/quote output -> escalation resolves tier2 ContactGroup (c-esc)
 	// AND CommandArgs keeps untrusted output in ONE single argv element!

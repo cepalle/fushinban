@@ -1441,23 +1441,33 @@ func TestReceiver_CommandFileDeadLettersPermanentErrors(t *testing.T) {
 	procPath := cmdFile + ".processing"
 	rem, err := os.ReadFile(procPath)
 	if err != nil {
-		t.Fatalf("expected %s to retain 503 line, err=%v", procPath, err)
+		t.Fatalf("expected %s to retain 409/421/503 lines, err=%v", procPath, err)
 	}
-	if strings.TrimSpace(string(rem)) != "[1700000005] SCHEDULE_FORCED_HOST_CHECK;h-503" {
-		t.Fatalf("expected ONLY 503 line retained for retry, got %q", string(rem))
+	remText := string(rem)
+	for _, wantRetry := range []string{"h-409", "h-421", "h-503"} {
+		if !strings.Contains(remText, wantRetry) {
+			t.Fatalf("expected %s retained in %s for failover/transient retry, got %q", wantRetry, procPath, remText)
+		}
+	}
+	for _, notRetry := range []string{"h-400", "h-404"} {
+		if strings.Contains(remText, notRetry) {
+			t.Fatalf("did NOT expect permanent error %s retained for retry, got %q", notRetry, remText)
+		}
 	}
 	dl, err := os.ReadFile(procPath + ".deadletter")
 	if err != nil {
 		t.Fatalf("expected dead-letter file written, err=%v", err)
 	}
 	dlText := string(dl)
-	for _, want := range []string{"h-400", "h-404", "h-409", "h-421"} {
+	for _, want := range []string{"h-400", "h-404"} {
 		if !strings.Contains(dlText, want) {
 			t.Fatalf("expected %s in dead-letter file, got %q", want, dlText)
 		}
 	}
-	if strings.Contains(dlText, "h-503") {
-		t.Fatalf("did NOT expect transient 503 in dead-letter file, got %q", dlText)
+	for _, notDL := range []string{"h-409", "h-421", "h-503"} {
+		if strings.Contains(dlText, notDL) {
+			t.Fatalf("did NOT expect retryable %s in dead-letter file, got %q", notDL, dlText)
+		}
 	}
 }
 

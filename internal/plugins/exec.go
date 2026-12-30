@@ -179,7 +179,7 @@ func executeExternal(ctx context.Context, cfg externalExecConfig, cmdName string
 	}
 
 	cmd := buildExternalCommand(ctx, execPath, args, cfg.AllowPowerShellBypass)
-	if len(cfg.CachedEnv) > 0 {
+	if cfg.CachedEnv != nil {
 		cmd.Env = cfg.CachedEnv
 	} else {
 		cmd.Env = sanitizedEnv(cfg.ExtraEnv...)

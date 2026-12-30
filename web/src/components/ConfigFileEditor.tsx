@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
@@ -138,6 +138,34 @@ define command {
 }
 `;
 
+const LineNumberGutter = memo(function LineNumberGutter({
+  lineCount,
+  gutterRef,
+}: {
+  lineCount: number;
+  gutterRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  const gutterText = useMemo(() => {
+    const lines = new Array<string>(lineCount);
+    for (let i = 0; i < lineCount; i += 1) {
+      lines[i] = String(i + 1);
+    }
+    return lines.join('\n');
+  }, [lineCount]);
+
+  return (
+    <div
+      ref={gutterRef}
+      aria-hidden="true"
+      data-testid="cfg-editor-gutter"
+      className="shrink-0 select-none overflow-hidden border-r border-slate-800 bg-slate-900/70 px-2.5 py-3 text-right font-mono text-xs leading-5 text-slate-500 tabular-nums"
+      style={{ height: 'calc(14 * 1.25rem + 1.5rem)' }}
+    >
+      <pre className="m-0 font-mono text-xs leading-5">{gutterText}</pre>
+    </div>
+  );
+});
+
 export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
   const isAdmin = user.role === 'admin';
@@ -209,10 +237,24 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     }
     return lines;
   }, [editorContent]);
-  const lineNumbers = useMemo(
-    () => Array.from({ length: lineCount }, (_, idx) => idx + 1),
-    [lineCount],
-  );
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta || typeof ResizeObserver === 'undefined') return;
+    const syncGutterHeight = () => {
+      const gutter = gutterRef.current;
+      if (!gutter) return;
+      const rectHeight = ta.getBoundingClientRect().height;
+      if (rectHeight > 0) {
+        gutter.style.height = `${Math.round(rectHeight)}px`;
+      }
+      gutter.scrollTop = ta.scrollTop;
+    };
+    syncGutterHeight();
+    const ro = new ResizeObserver(syncGutterHeight);
+    ro.observe(ta);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     if (!isDirty) return;
@@ -653,17 +695,8 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
             )}
           </div>
 
-          <div className="flex overflow-hidden rounded-xl border border-slate-700 bg-slate-950 focus-within:border-sky-500">
-            <div
-              ref={gutterRef}
-              aria-hidden="true"
-              className="select-none overflow-hidden border-r border-slate-800 bg-slate-900/70 px-2.5 py-3 text-right font-mono text-xs leading-5 text-slate-500 tabular-nums"
-              style={{ maxHeight: 'calc(14 * 1.25rem + 1.5rem)' }}
-            >
-              {lineNumbers.map((num) => (
-                <div key={num}>{num}</div>
-              ))}
-            </div>
+          <div className="flex items-start overflow-hidden rounded-xl border border-slate-700 bg-slate-950 focus-within:border-sky-500">
+            <LineNumberGutter lineCount={lineCount} gutterRef={gutterRef} />
             <textarea
               ref={textareaRef}
               aria-label="Config file content"

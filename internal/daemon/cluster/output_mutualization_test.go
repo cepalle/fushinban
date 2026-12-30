@@ -586,7 +586,7 @@ func TestBrokerHealsOnLongOutputDesync(t *testing.T) {
 	cancel()
 	<-runDone
 
-	h, err := mem.GetHost(ctx, "heal-h1")
+	h, err := mem.GetHost(context.Background(), "heal-h1")
 	if err != nil || h.Output != "healed" || h.LongOutput != wantLong {
 		t.Fatalf("expected healed host with full LongOutput, got h=%+v err=%v (calls=%d afterZeros=%d)", h, err, calls.Load(), afterZeros.Load())
 	}

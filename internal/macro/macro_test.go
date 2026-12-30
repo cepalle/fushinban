@@ -431,3 +431,69 @@ func TestResolve_GroupNameSingularAndOnDemandSpacesUTF8(t *testing.T) {
 		t.Fatalf("expected empty singular group names, got %q", empty)
 	}
 }
+
+func TestCompileCommand_ScanOutputNeeds(t *testing.T) {
+	cases := []struct {
+		name string
+		cmd  string
+		want CommandOutputNeeds
+	}{
+		{
+			name: "builtin url and https port not on-demand",
+			cmd:  `builtin://check_http -H $HOSTADDRESS$ -u https://example.com:8443/healthz`,
+			want: CommandOutputNeeds{},
+		},
+		{
+			name: "adjacent host:port macros not on-demand",
+			cmd:  `builtin://check_http -u http://$HOSTADDRESS$:$ARG1$/status`,
+			want: CommandOutputNeeds{},
+		},
+		{
+			name: "escaped literal dollar with colon not on-demand",
+			cmd:  `builtin://check_dummy 0 "$$HOSTSTATE:db-01$"`,
+			want: CommandOutputNeeds{},
+		},
+		{
+			name: "empty on-demand target not on-demand",
+			cmd:  `builtin://check_dummy 0 "$HOSTSTATE:$"`,
+			want: CommandOutputNeeds{},
+		},
+		{
+			name: "real host on-demand macro",
+			cmd:  `builtin://notify_log --peer-state $HOSTSTATE:db-01.prod$`,
+			want: CommandOutputNeeds{HasOnDemand: true},
+		},
+		{
+			name: "real service on-demand macro with colon in desc",
+			cmd:  `builtin://notify_log --svc $SERVICESTATE:db-01.prod:HTTP:8080$`,
+			want: CommandOutputNeeds{HasOnDemand: true},
+		},
+		{
+			name: "on-demand custom var and hostoutput",
+			cmd:  `builtin://notify_log --role $_HOSTROLE:db-01$ --out "$HOSTOUTPUT:db-01$"`,
+			want: CommandOutputNeeds{HasOnDemand: true, HostOutput: true},
+		},
+		{
+			name: "long output distinct from short output",
+			cmd:  `builtin://notify_log --hl "$LONGHOSTOUTPUT$" --sl "$LONGSERVICEOUTPUT$"`,
+			want: CommandOutputNeeds{HostLongOutput: true, ServiceLongOutput: true},
+		},
+		{
+			name: "short output macros after currency token",
+			cmd:  `builtin://notify_log "$5$HOSTOUTPUT$" "$SERVICEOUTPUT$"`,
+			want: CommandOutputNeeds{HostOutput: true, ServiceOutput: true},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cc, err := CompileCommand(tc.cmd)
+			if err != nil {
+				t.Fatalf("CompileCommand(%q): %v", tc.cmd, err)
+			}
+			if got := cc.OutputNeeds(); got != tc.want {
+				t.Fatalf("OutputNeeds(%q) = %+v, want %+v", tc.cmd, got, tc.want)
+			}
+		})
+	}
+}

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -21,7 +22,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
 
 func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -35,7 +35,6 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "arbiter"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7770), "advertised port")
 	spare := fs.Bool("spare", envBool("SHINKEN_SPARE", false), "run as standby spare arbiter")
-	peerArb := fs.String("peer-arbiter", envStr("SHINKEN_PEER_ARBITER", ""), "primary peer arbiter RPC URL to monitor when running as spare")
 	readOnlyCfg := fs.Bool("read-only-config", envBool("SHINKEN_READ_ONLY_CONFIG", false), "reject runtime config writes (GitOps / read-only ConfigMap mode)")
 	dbCfg := addDBFlags(fs, false)
 	rpcSec := addRPCSecurityFlags(fs)
@@ -60,16 +59,20 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
+	pgOpts, err := dbCfg.openOptions(dbRoleArbiter, true)
+	if err != nil {
+		return err
+	}
+	if *spare && strings.TrimSpace(dbCfg.DatabaseURL) == "" {
+		return errors.New("spare arbiter HA requires --database-url (SHINKEN_DATABASE_URL): arbiters elect the active leader via a PostgreSQL lease")
+	}
 
 	ctx, cancel := signalContext()
 	defer cancel()
 
 	var arbStore store.Store
 	if strings.TrimSpace(dbCfg.DatabaseURL) != "" {
-		pgStore, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, postgres.OpenOptions{
-			AutoMigrate:        dbCfg.AutoMigrate,
-			DisableOutputCodec: true,
-		}, logger)
+		pgStore, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, pgOpts, logger)
 		if err != nil {
 			return err
 		}
@@ -85,7 +88,6 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 		Address:               *advAddr,
 		Port:                  *advPort,
 		Spare:                 *spare,
-		PeerArbiterURL:        *peerArb,
 		ReadOnlyConfig:        *readOnlyCfg,
 		Store:                 arbStore,
 		Token:                 rpcSec.Token,
@@ -101,7 +103,7 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	return serveDaemonWithContext(ctx, *listen, arb.Handler(), serverTLS, nil, arb.Run, logger, "arbiter", *name)
+	return serveDaemonWithContext(ctx, *listen, arb.Handler(), serverTLS, nil, arb.Run, nil, logger, "arbiter", *name)
 }
 
 func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -133,6 +135,10 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	if err != nil {
 		return err
 	}
+	pgOpts, err := dbCfg.openOptions(dbRoleScheduler, true)
+	if err != nil {
+		return err
+	}
 
 	if strings.TrimSpace(dbCfg.DatabaseURL) == "" {
 		return errors.New("scheduler needs --database-url: schedulers record there who sends each alert, so that none is sent twice")
@@ -141,10 +147,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	pgStore, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, postgres.OpenOptions{
-		AutoMigrate:        dbCfg.AutoMigrate,
-		DisableOutputCodec: true,
-	}, logger)
+	pgStore, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, pgOpts, logger)
 	if err != nil {
 		return err
 	}
@@ -168,7 +171,22 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	if err != nil {
 		return err
 	}
-	return serveDaemonWithContext(ctx, *listen, sched.Handler(), serverTLS, nil, sched.Run, logger, "scheduler", *name)
+	defer sched.Close()
+
+	return serveDaemonWithContext(
+		ctx,
+		*listen,
+		sched.Handler(),
+		serverTLS,
+		nil,
+		sched.Run,
+		func(drainCtx context.Context) {
+			sched.DrainForShutdown(drainCtx, 2*time.Second)
+		},
+		logger,
+		"scheduler",
+		*name,
+	)
 }
 
 func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -182,9 +200,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "worker count")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
-	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external plugin binaries")
-	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed plugin dir")
-	allowLoopbackProbes := fs.Bool("allow-loopback-probes", envBool("SHINKEN_ALLOW_LOOPBACK_PROBES", false), "allow built-in checks to probe loopback addresses (auto-enabled with --dev-mode)")
+	plugCfg := addPluginExecutionFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
@@ -202,13 +218,16 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	warnIfUnconfinedExternalPlugins(*allowExt, *pluginDir, logger, "poller")
+	warnIfUnconfinedExternalPlugins(plugCfg.AllowExternal, plugCfg.PluginDir, logger, "poller")
 
-	rOpts := []plugins.Option{plugins.WithAllowExternal(*allowExt)}
-	if *pluginDir != "" {
-		rOpts = append(rOpts, plugins.WithAllowedPluginDir(*pluginDir))
+	rOpts := []plugins.Option{plugins.WithAllowExternal(plugCfg.AllowExternal)}
+	if plugCfg.PluginDir != "" {
+		rOpts = append(rOpts, plugins.WithAllowedPluginDir(plugCfg.PluginDir))
 	}
-	if *allowLoopbackProbes || rpcSec.DevMode {
+	if strings.TrimSpace(plugCfg.CredentialsDir) != "" {
+		rOpts = append(rOpts, plugins.WithCredentialsDir(plugCfg.CredentialsDir))
+	}
+	if plugCfg.AllowLoopbackProbes || rpcSec.DevMode {
 		p := netguard.MonitoringPolicy()
 		p.AllowLoopback = true
 		rOpts = append(rOpts, plugins.WithNetPolicy(p))
@@ -235,7 +254,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, nil, poll.Run, logger, "poller", *name)
+	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, nil, poll.Run, nil, logger, "poller", *name)
 }
 
 func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -304,7 +323,7 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	return serveDaemonWithContext(ctx, *listen, react.Handler(), serverTLS, nil, react.Run, logger, "reactionner", *name)
+	return serveDaemonWithContext(ctx, *listen, react.Handler(), serverTLS, nil, react.Run, nil, logger, "reactionner", *name)
 }
 
 func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -363,7 +382,7 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 
 	ctx, cancel := signalContext()
 	defer cancel()
-	return serveDaemonWithContext(ctx, *listen, recv.Handler(), serverTLS, nil, recv.Run, logger, "receiver", *name)
+	return serveDaemonWithContext(ctx, *listen, recv.Handler(), serverTLS, nil, recv.Run, nil, logger, "receiver", *name)
 }
 
 func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -380,8 +399,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	ingestLeaseTTL := fs.Duration("ingest-lease-ttl", envDuration("SHINKEN_INGEST_LEASE_TTL", 0), "distributed broker ingestion lease TTL (0=daemon default)")
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization codec on PostgreSQL")
 	dbCfg := addDBFlags(fs, true)
-	rpcSec := addRPCTokenAndTLSFlags(fs)
-	apiCfg := addAPIFlags(fs)
+	rpcSec, apiCfg := addRPCAndAPIFlags(fs)
 	retCfg := addRetentionFlags(fs)
 	lsCfg := addLivestatusFlags(fs)
 
@@ -390,9 +408,6 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	} else if handled {
 		return nil
 	}
-	rpcSec.DevMode = apiCfg.DevMode
-	rpcSec.AllowInsecureRPC = apiCfg.AllowInsecureRPC
-	apiCfg.MetricsToken = rpcSec.MetricsToken
 
 	logger, err := buildLogger(logCfg.Format, logCfg.Level, stdout)
 	if err != nil {
@@ -417,6 +432,9 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
+	if _, err := dbCfg.openOptions(dbRoleBroker, !*outputMut); err != nil {
+		return err
+	}
 
 	arbURLs := splitCSV(*arbURLsRaw)
 	if *arbURL == "" {
@@ -434,7 +452,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithCodecOption(ctx, *dbCfg, !*outputMut, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, dbRoleBroker, !*outputMut, logger)
 	if err != nil {
 		return err
 	}
@@ -523,6 +541,11 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		},
 		auxListeners,
 		brk.Run,
+		func(drainCtx context.Context) {
+			if drainErr := brk.DrainForShutdown(drainCtx, 2*time.Second); drainErr != nil && !errors.Is(drainErr, context.Canceled) {
+				logger.Warn("broker shutdown drain did not complete cleanly", "err", drainErr)
+			}
+		},
 		defaultShutdownTimeout,
 	)
 }

@@ -22,44 +22,104 @@ import (
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
-// PluginEnv holds per-runner network, TLS, and clock dependencies injected into
-// built-in plugins (eliminating shared package-global network state).
+// PluginEnv holds per-runner network, TLS, clock, credentials, and cache
+// dependencies injected into built-in plugins (eliminating package-global state).
 type PluginEnv struct {
-	HTTPClient         *http.Client
-	InsecureHTTPClient *http.Client
-	Dialer             *netguard.SafeDialer
-	TLSSessionCache    tls.ClientSessionCache
-	Policy             netguard.Policy
-	Clock              clock.Clock
+	HTTPClient              *http.Client
+	InsecureHTTPClient      *http.Client
+	CloudHTTPClient         *http.Client
+	InsecureCloudHTTPClient *http.Client
+	Dialer                  *netguard.SafeDialer
+	TLSSessionCache         tls.ClientSessionCache
+	Policy                  netguard.Policy
+	Clock                   clock.Clock
+	CredentialsDir          string
+	cloudCache              *cloudPluginCache
 }
 
 func newPluginEnv(policy netguard.Policy, clk clock.Clock) PluginEnv {
+	return newPluginEnvWithState(policy, clk, "", nil)
+}
+
+func newPluginEnvWithState(policy netguard.Policy, clk clock.Clock, credsDir string, cloudCache *cloudPluginCache) PluginEnv {
 	if clk == nil {
 		clk = clock.RealClock{}
+	}
+	if cloudCache == nil {
+		cloudCache = newCloudPluginCache()
 	}
 	dialer := netguard.NewSafeDialer(policy)
 	cache := tls.NewLRUClientSessionCache(4096)
 	return PluginEnv{
-		HTTPClient:         buildPluginHTTPClient(policy, dialer, cache, false),
-		InsecureHTTPClient: buildPluginHTTPClient(policy, dialer, cache, true),
-		Dialer:             dialer,
-		TLSSessionCache:    cache,
-		Policy:             policy,
-		Clock:              clk,
+		HTTPClient:              buildPluginHTTPClient(policy, dialer, cache, false),
+		InsecureHTTPClient:      buildPluginHTTPClient(policy, dialer, cache, true),
+		CloudHTTPClient:         buildCloudHTTPClient(policy, dialer, cache, false),
+		InsecureCloudHTTPClient: buildCloudHTTPClient(policy, dialer, cache, true),
+		Dialer:                  dialer,
+		TLSSessionCache:         cache,
+		Policy:                  policy,
+		Clock:                   clk,
+		CredentialsDir:          strings.TrimSpace(credsDir),
+		cloudCache:              cloudCache,
 	}
 }
 
 func buildPluginHTTPClient(policy netguard.Policy, dialer *netguard.SafeDialer, cache tls.ClientSessionCache, insecureSkipVerify bool) *http.Client {
-	client := netguard.NewHTTPClient(policy, 0, insecureSkipVerify)
+	tr := netguard.NewTransport(policy, insecureSkipVerify)
+	tr.DialContext = dialer.DialContext
+	tr.ForceAttemptHTTP2 = true
+	if tr.TLSClientConfig != nil {
+		tr.TLSClientConfig.ClientSessionCache = cache
+	}
+	client := netguard.NewHTTPClientWithTransport(policy, tr, 0)
 	// Per-request context timeout governs check duration rather than a fixed client timeout.
 	client.Timeout = 0
-	if tr, ok := client.Transport.(*http.Transport); ok {
-		tr.DialContext = dialer.DialContext
-		tr.ForceAttemptHTTP2 = true
-		if tr.TLSClientConfig != nil {
-			tr.TLSClientConfig.ClientSessionCache = cache
-		}
+	return client
+}
+
+func buildCloudHTTPClient(policy netguard.Policy, dialer *netguard.SafeDialer, cache tls.ClientSessionCache, insecureSkipVerify bool) *http.Client {
+	httpsPolicy := policy
+	httpsPolicy.DisableRedirects = true
+	httpsPolicy.RequireHTTPS = true
+
+	httpsTr := netguard.NewTransport(httpsPolicy, insecureSkipVerify)
+	httpsTr.DialContext = dialer.DialContext
+	httpsTr.ForceAttemptHTTP2 = true
+	if httpsTr.TLSClientConfig != nil {
+		httpsTr.TLSClientConfig.ClientSessionCache = cache
 	}
+
+	if !policy.AllowLoopback {
+		client := netguard.NewHTTPClientWithTransport(httpsPolicy, httpsTr, 0)
+		client.Timeout = 0
+		return client
+	}
+
+	// When loopback is explicitly enabled (tests / local emulators), still require HTTPS
+	// for every non-loopback destination and isolate plain HTTP to a loopback-only dialer.
+	loopbackHTTPPolicy := netguard.Policy{
+		AllowLoopback:    true,
+		DisableRedirects: true,
+		DialTimeout:      policy.DialTimeout,
+		KeepAlive:        policy.KeepAlive,
+	}
+	loopbackHTTPTr := netguard.NewTransport(loopbackHTTPPolicy, insecureSkipVerify)
+	loopbackSD := netguard.NewSafeDialer(loopbackHTTPPolicy)
+	if dialer != nil && dialer.Resolver != nil {
+		loopbackSD.Resolver = dialer.Resolver
+	}
+	loopbackHTTPTr.DialContext = newLoopbackOnlyDialContext(loopbackSD)
+
+	rt := &cloudLoopbackSchemeTransport{
+		httpsPolicy:    httpsPolicy,
+		httpsTr:        httpsTr,
+		loopbackHTTPTr: loopbackHTTPTr,
+	}
+	clientPolicy := policy
+	clientPolicy.DisableRedirects = true
+	clientPolicy.RequireHTTPS = false
+	client := netguard.NewHTTPClientWithTransport(clientPolicy, rt, 0)
+	client.Timeout = 0
 	return client
 }
 
@@ -75,6 +135,13 @@ func (e PluginEnv) dialerOrDefault() *netguard.SafeDialer {
 		return e.Dialer
 	}
 	return netguard.NewSafeDialer(e.Policy)
+}
+
+func (e PluginEnv) cloudCacheOrInit() *cloudPluginCache {
+	if e.cloudCache != nil {
+		return e.cloudCache
+	}
+	return newCloudPluginCache()
 }
 
 // Runner executes check requests and produces Nagios/Shinken CheckResults.
@@ -93,6 +160,7 @@ type RunnerOptions struct {
 	AllowExternal           bool
 	AllowUnconfinedExternal bool
 	AllowedPluginDir        string
+	CredentialsDir          string
 	DefaultTimeout          time.Duration
 	NetPolicy               *netguard.Policy
 	Clock                   clock.Clock
@@ -136,6 +204,9 @@ func WithRunnerOptions(opts RunnerOptions) Option {
 				r.allowExternal = true
 			}
 		}
+		if opts.CredentialsDir != "" {
+			r.env.CredentialsDir = strings.TrimSpace(opts.CredentialsDir)
+		}
 		if opts.DefaultTimeout > 0 {
 			r.defaultTimeout = opts.DefaultTimeout
 		}
@@ -156,7 +227,7 @@ func WithRunnerOptions(opts RunnerOptions) Option {
 		}
 		if opts.NetPolicy != nil || opts.Clock != nil {
 			r.closeIdleLocked()
-			r.env = newPluginEnv(policy, clk)
+			r.env = newPluginEnvWithState(policy, clk, r.env.CredentialsDir, r.env.cloudCache)
 		}
 	}
 }
@@ -187,10 +258,19 @@ func WithAllowUnconfinedExternal(allow bool) Option {
 	}
 }
 
+// WithCredentialsDir confines file-based plugin credentials (e.g. GCP service account JSON)
+// to dir using kernel-enforced os.OpenRoot confinement.
+func WithCredentialsDir(dir string) Option {
+	return func(r *HybridRunner) {
+		r.env.CredentialsDir = strings.TrimSpace(dir)
+	}
+}
+
 // WithNetPolicy configures the netguard.Policy used by built-in network plugins.
 func WithNetPolicy(policy netguard.Policy) Option {
 	return func(r *HybridRunner) {
-		r.env = newPluginEnv(policy, r.env.Clock)
+		r.closeIdleLocked()
+		r.env = newPluginEnvWithState(policy, r.env.Clock, r.env.CredentialsDir, r.env.cloudCache)
 	}
 }
 
@@ -256,7 +336,15 @@ func (r *HybridRunner) SetNetPolicy(policy netguard.Policy) *HybridRunner {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.closeIdleLocked()
-	r.env = newPluginEnv(policy, r.env.Clock)
+	r.env = newPluginEnvWithState(policy, r.env.Clock, r.env.CredentialsDir, r.env.cloudCache)
+	return r
+}
+
+// SetCredentialsDir updates the runner's confined credentials root directory.
+func (r *HybridRunner) SetCredentialsDir(dir string) *HybridRunner {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.env.CredentialsDir = strings.TrimSpace(dir)
 	return r
 }
 
@@ -291,6 +379,12 @@ func (r *HybridRunner) closeIdleLocked() {
 	}
 	if r.env.InsecureHTTPClient != nil {
 		r.env.InsecureHTTPClient.CloseIdleConnections()
+	}
+	if r.env.CloudHTTPClient != nil {
+		r.env.CloudHTTPClient.CloseIdleConnections()
+	}
+	if r.env.InsecureCloudHTTPClient != nil {
+		r.env.InsecureCloudHTTPClient.CloseIdleConnections()
 	}
 }
 

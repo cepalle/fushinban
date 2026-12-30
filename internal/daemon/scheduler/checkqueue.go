@@ -248,6 +248,32 @@ func (q *checkQueue) popNextDueItemForRealmLocked(reqRK string, now time.Time) *
 	return item
 }
 
+// nextDueTimeLocked returns the earliest dueAt across heaps matching reqRK, if any.
+func (q *checkQueue) nextDueTimeLocked(reqRK string) (time.Time, bool) {
+	var best time.Time
+	found := false
+	consider := func(rk string) {
+		h := q.heaps[rk]
+		if h == nil || h.Len() == 0 {
+			return
+		}
+		t := (*h)[0].dueAt
+		if !found || t.Before(best) {
+			best = t
+			found = true
+		}
+	}
+	if reqRK == "all" {
+		for rk := range q.heaps {
+			consider(rk)
+		}
+	} else {
+		consider(reqRK)
+		consider("all")
+	}
+	return best, found
+}
+
 // requeueExpiredCheckLeasesLocked puts back the checks whose Poller did not answer in time.
 func (q *checkQueue) requeueExpiredCheckLeasesLocked(now time.Time) {
 	for q.inflightHeap.Len() > 0 && !q.inflightHeap[0].deadline.After(now) {

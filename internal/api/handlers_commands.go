@@ -352,6 +352,7 @@ func (s *Server) handlePassive(w http.ResponseWriter, r *http.Request) {
 		"service_desc": req.ServiceDesc,
 		"exit_code":    req.ExitCode,
 		"output":       redact.SecretOutputString(req.Output),
+		"long_output":  redact.SecretOutputString(req.LongOutput),
 		"perfdata_raw": redact.SecretOutputString(req.PerfdataRaw),
 		"author":       actor,
 	}))

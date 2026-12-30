@@ -66,7 +66,10 @@ func (s *Store) TakeOverAlerts(ctx context.Context, owner domain.AlertOwner, kno
 				term = alert_owners.term + CASE WHEN alert_owners.owner_id = EXCLUDED.owner_id THEN 0 ELSE 1 END,
 				updated_at = NOW()
 			WHERE (alert_owners.leader_epoch, alert_owners.scheduler_epoch)
-			   <= (EXCLUDED.leader_epoch, EXCLUDED.scheduler_epoch)
+			      < (EXCLUDED.leader_epoch, EXCLUDED.scheduler_epoch)
+			   OR (alert_owners.owner_id = EXCLUDED.owner_id
+			       AND (alert_owners.leader_epoch, alert_owners.scheduler_epoch)
+			           = (EXCLUDED.leader_epoch, EXCLUDED.scheduler_epoch))
 			RETURNING host_name, term
 		`, names, owner.ID, owner.LeaderEpoch, owner.SchedulerEpoch)
 		if err != nil {
@@ -96,19 +99,57 @@ func (s *Store) TakeOverAlerts(ctx context.Context, owner domain.AlertOwner, kno
 		if out.Pending, err = queryOutbox(ctx, tx, pendingOutboxSQL, changed, store.MaxTakeoverPending); err != nil {
 			return err
 		}
-		out.Latest, err = queryOutbox(ctx, tx, `
-			SELECT DISTINCT ON (request_json->>'host_name', COALESCE(request_json->>'service_desc', ''))
-				`+outboxColumns+`
-			FROM notification_outbox
-			WHERE (request_json->>'host_name') = ANY($1) AND object_state IS NOT NULL
-			ORDER BY request_json->>'host_name', COALESCE(request_json->>'service_desc', ''), created_at DESC, record_seq DESC
-		`, changed)
+		out.Latest, err = queryLatestAlertState(ctx, tx, changed)
 		return err
 	})
 	if err != nil {
-		return domain.AlertTakeover{}, err
+		return domain.AlertTakeover{}, mapPGError(err)
 	}
 	return out, nil
+}
+
+func queryLatestAlertState(ctx context.Context, q outboxQuerier, hostNames []string) ([]store.OutboxEntry, error) {
+	if len(hostNames) == 0 {
+		return nil, nil
+	}
+	rows, err := q.Query(ctx, `
+		SELECT host_name, service_desc, state_json, updated_at
+		FROM alert_latest_object_state
+		WHERE host_name = ANY($1)
+		ORDER BY host_name ASC, service_desc ASC
+	`, sortedUnique(hostNames))
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (store.OutboxEntry, error) {
+		var (
+			hostName  string
+			svcDesc   string
+			rawState  []byte
+			updatedAt time.Time
+		)
+		if err := row.Scan(&hostName, &svcDesc, &rawState, &updatedAt); err != nil {
+			return store.OutboxEntry{}, err
+		}
+		var st outboxObjectState
+		if err := json.Unmarshal(rawState, &st); err != nil {
+			return store.OutboxEntry{}, err
+		}
+		objType := domain.ObjectHost
+		if svcDesc != "" {
+			objType = domain.ObjectService
+		}
+		return store.OutboxEntry{
+			Request: domain.NotificationRequest{
+				ObjectType:  objType,
+				HostName:    hostName,
+				ServiceDesc: svcDesc,
+			},
+			HostStatus:    st.Host,
+			ServiceStatus: st.Service,
+			UpdatedAt:     updatedAt,
+		}, nil
+	})
 }
 
 // hostTerms returns the hosts of entries that must be owned, with the term expected for each.
@@ -167,11 +208,27 @@ func queueOutboxInsert(batch *pgx.Batch, e store.OutboxEntry) error {
 	}
 	pg := textenc.SanitizeUTF8
 	batch.Queue(`
-		INSERT INTO notification_outbox (
-			id, idempotency_key, scheduler_name, request_json, attempts, max_attempts,
-			next_attempt_at, status, last_error, created_at, updated_at, object_state
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-		ON CONFLICT DO NOTHING
+		WITH ins AS (
+			INSERT INTO notification_outbox (
+				id, idempotency_key, scheduler_name, request_json, attempts, max_attempts,
+				next_attempt_at, status, last_error, created_at, updated_at, object_state
+			) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			ON CONFLICT DO NOTHING
+			RETURNING request_json, object_state, created_at
+		)
+		INSERT INTO alert_latest_object_state (host_name, service_desc, state_json, updated_at)
+		SELECT
+			ins.request_json->>'host_name',
+			COALESCE(ins.request_json->>'service_desc', ''),
+			ins.object_state,
+			ins.created_at
+		FROM ins
+		WHERE ins.object_state IS NOT NULL
+		  AND (ins.request_json->>'host_name') IS NOT NULL
+		ON CONFLICT (host_name, service_desc) DO UPDATE SET
+			state_json = EXCLUDED.state_json,
+			updated_at = EXCLUDED.updated_at
+		WHERE EXCLUDED.updated_at >= alert_latest_object_state.updated_at
 	`, pg(e.ID), pg(e.IdempotencyKey), pg(e.SchedulerName), req, e.Attempts, e.MaxAttempts,
 		e.NextAttemptAt, e.Status, pg(e.LastError), e.CreatedAt, e.UpdatedAt, state)
 	return nil
@@ -185,7 +242,7 @@ func (s *Store) EnqueueOutbox(ctx context.Context, ownerID string, entry store.O
 	if err := queueOutboxInsert(batch, entry); err != nil {
 		return err
 	}
-	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	return mapPGError(pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		terms, err := lockHostTermsTx(ctx, tx, ownerID, []store.OutboxEntry{entry})
 		if err != nil {
 			return err
@@ -194,7 +251,7 @@ func (s *Store) EnqueueOutbox(ctx context.Context, ownerID string, entry store.O
 			return store.ErrNotOwner
 		}
 		return tx.SendBatch(ctx, batch).Close()
-	})
+	}))
 }
 
 func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries []store.OutboxEntry) (domain.OutboxClaims, error) {
@@ -252,7 +309,7 @@ func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries
 		return err
 	})
 	if err != nil {
-		return domain.OutboxClaims{}, err
+		return domain.OutboxClaims{}, mapPGError(err)
 	}
 	return claims, nil
 }
@@ -285,7 +342,7 @@ func (s *Store) MarkOutboxUnconfirmed(ctx context.Context, id, reason string) er
 func (s *Store) updateOutbox(ctx context.Context, sql string, args ...any) error {
 	tag, err := s.pool.Exec(ctx, sql, args...)
 	if err != nil {
-		return err
+		return mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return store.ErrNotFound
@@ -354,10 +411,13 @@ func queryOutbox(ctx context.Context, q outboxQuerier, sql string, hostNames []s
 
 func (s *Store) MaxFencingEpochs(ctx context.Context) (leaderEpoch, schedulerEpoch int64, err error) {
 	err = s.pool.QueryRow(ctx, `
-		SELECT COALESCE((SELECT MAX(leader_epoch) FROM alert_owners), 0),
+		SELECT GREATEST(
+		           COALESCE((SELECT MAX(leader_epoch) FROM alert_owners), 0),
+		           COALESCE((SELECT MAX(epoch) FROM ha_leases), 0),
+		           COALESCE((SELECT MAX(leader_epoch) FROM canonical_config_files), 0)),
 		       GREATEST(
 		           COALESCE((SELECT MAX(scheduler_epoch) FROM alert_owners), 0),
 		           COALESCE((SELECT MAX(scheduler_epoch) FROM brok_cursors), 0))
 	`).Scan(&leaderEpoch, &schedulerEpoch)
-	return leaderEpoch, schedulerEpoch, err
+	return leaderEpoch, schedulerEpoch, mapPGError(err)
 }

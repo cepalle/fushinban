@@ -12,7 +12,8 @@ import (
 )
 
 // WriteFileAtomic writes data to a temporary file in path's directory, sets perm
-// before fsync/close, and atomically renames it into place.
+// before fsync/close, atomically renames it into place, and best-effort fsyncs
+// the parent directory.
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, ".shinken-*.tmp")
@@ -47,6 +48,10 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) (retErr error) 
 		return err
 	}
 	cleanup = false
+	if dirFile, err := os.Open(dir); err == nil {
+		_ = dirFile.Sync() //nolint:errcheck // best-effort directory fsync (unsupported on Windows)
+		_ = dirFile.Close()
+	}
 	return nil
 }
 

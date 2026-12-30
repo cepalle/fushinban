@@ -397,14 +397,28 @@ describe('ConfigPage (Validator & Compiled Object Browser)', () => {
     ],
   };
 
-  it('browses all compiled object categories and filters live with search', async () => {
-    vi.spyOn(api, 'configObjects').mockResolvedValue(sampleConfig);
+  it('lazy-loads compiled objects only when Compiled Objects tab is active and filters live with search', async () => {
+    const cfgSpy = vi.spyOn(api, 'configObjects').mockResolvedValue(sampleConfig);
+    vi.spyOn(api, 'listConfigFiles').mockResolvedValue({ files: [] });
+    vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
     renderWithProviders(<ConfigPage user={adminUser} />);
 
+    // Opening ConfigPage on default File Editor tab (or Validator/Legacy Importer) must NOT fetch /api/v1/config.
+    expect(screen.getByRole('button', { name: /Hot Reload Arbiter/i })).toBeInTheDocument();
+    expect(cfgSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Validator Sandbox' }));
+    expect(cfgSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('tab', { name: 'Legacy Importer' }));
+    expect(cfgSpy).not.toHaveBeenCalled();
+
+    // Switching to Compiled Objects triggers lazy fetch and renders object browser.
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiled Objects' }));
     await waitFor(() => {
       expect(screen.getByText('web-01')).toBeInTheDocument();
     });
-    expect(screen.getByRole('button', { name: /Hot Reload Arbiter/i })).toBeInTheDocument();
+    expect(cfgSpy).toHaveBeenCalledTimes(1);
     expect(screen.getByText('db-01')).toBeInTheDocument();
 
     // Live debounced search filtering on Hosts
@@ -761,6 +775,121 @@ describe('HostDetailPage & ServiceDetailPage v2 upgrades', () => {
     expect(screen.queryByRole('button', { name: /Checks Enabled/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Remove Ack/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Delete Comment/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('long-output-panel')).not.toBeInTheDocument();
+  });
+
+  it('renders collapsible long_output <pre> panel on HostDetailPage and ServiceDetailPage when non-empty', async () => {
+    vi.spyOn(api, 'hostDetail').mockResolvedValue({
+      host: {
+        name: 'web-01',
+        alias: 'Web 01',
+        address: '10.0.1.10',
+        realm: 'EU',
+        state: 1,
+        state_type: 1,
+        attempt: 3,
+        max_attempts: 3,
+        output: 'CRITICAL - Disk full',
+        long_output: '/var/log: 99% used\n/tmp: 95% used\naction: rotate logs',
+        latency_ms: 0.5,
+        execution_time_ms: 4.1,
+        flapping: false,
+        percent_state_change: 0,
+        acknowledged: false,
+        in_downtime: false,
+        active_checks_enabled: true,
+        passive_checks_enabled: true,
+        notifications_enabled: true,
+        business_impact: 4,
+        effective_business_impact: 4,
+        is_problem: true,
+        is_impact: false,
+        updated_at: '2026-12-28T11:00:00Z',
+      },
+      services: [],
+      acknowledgements: [],
+      downtimes: [],
+      comments: [],
+      history: [],
+      metrics: [],
+    });
+
+    const hostView = renderWithProviders(
+      <Routes>
+        <Route path="/hosts/:name" element={<HostDetailPage user={viewerUser} />} />
+      </Routes>,
+      ['/hosts/web-01'],
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('long-output-panel')).toBeInTheDocument();
+    });
+    const hostToggle = screen.getByRole('button', { name: /Extended Output/i });
+    expect(hostToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('long-output-pre')).not.toBeInTheDocument();
+
+    fireEvent.click(hostToggle);
+    expect(hostToggle).toHaveAttribute('aria-expanded', 'true');
+    const hostPre = screen.getByTestId('long-output-pre');
+    expect(hostPre.tagName).toBe('PRE');
+    expect(hostPre).toHaveTextContent('/var/log: 99% used');
+    expect(hostPre).toHaveTextContent('action: rotate logs');
+
+    fireEvent.click(hostToggle);
+    expect(hostToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('long-output-pre')).not.toBeInTheDocument();
+    hostView.unmount();
+
+    vi.spyOn(api, 'serviceDetail').mockResolvedValue({
+      service: {
+        host_name: 'web-01',
+        description: 'HTTP',
+        display_name: 'HTTP',
+        realm: 'EU',
+        state: 2,
+        state_type: 1,
+        attempt: 3,
+        max_attempts: 3,
+        output: 'CRITICAL - 503',
+        long_output: 'Upstream timeout on backend-1\nUpstream timeout on backend-2',
+        latency_ms: 0.5,
+        execution_time_ms: 8.2,
+        flapping: false,
+        percent_state_change: 0,
+        acknowledged: false,
+        in_downtime: false,
+        active_checks_enabled: true,
+        passive_checks_enabled: true,
+        notifications_enabled: true,
+        business_impact: 4,
+        effective_business_impact: 4,
+        is_problem: true,
+        is_impact: false,
+        updated_at: '2026-12-28T11:00:00Z',
+      },
+      acknowledgements: [],
+      downtimes: [],
+      comments: [],
+      history: [],
+      metrics: [],
+    });
+
+    renderWithProviders(
+      <Routes>
+        <Route path="/services/:host/:service" element={<ServiceDetailPage user={viewerUser} />} />
+      </Routes>,
+      ['/services/web-01/HTTP'],
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('long-output-panel')).toBeInTheDocument();
+    });
+    const svcToggle = screen.getByRole('button', { name: /Extended Output/i });
+    fireEvent.click(svcToggle);
+    const svcPre = screen.getByTestId('long-output-pre');
+    expect(svcPre.tagName).toBe('PRE');
+    expect(svcPre).toHaveTextContent('Upstream timeout on backend-1');
+    expect(svcPre).toHaveTextContent('Upstream timeout on backend-2');
   });
 });
 

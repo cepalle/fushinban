@@ -56,7 +56,7 @@ func (s *Store) PublishEvent(ctx context.Context, payload []byte) error {
 		msg = compactOversizedEnvelope(payload)
 	}
 	_, err := s.pool.Exec(ctx, "SELECT pg_notify($1, $2)", EventChannel, msg)
-	return err
+	return mapPGError(err)
 }
 
 // SubscribeEvents opens a dedicated standalone PostgreSQL connection (never pinning

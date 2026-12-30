@@ -184,6 +184,13 @@ func (c ConfigSnapshot) Clone() ConfigSnapshot {
 	return cp
 }
 
+// Clone returns a deep copy of LongOutputSidecar.
+func (s LongOutputSidecar) Clone() LongOutputSidecar {
+	cp := s
+	cp.Blob = cloneSlice(s.Blob)
+	return cp
+}
+
 // Clone returns a deep copy of InitialSyncPayload (and its alias RetentionSnapshot).
 func (p InitialSyncPayload) Clone() InitialSyncPayload {
 	cp := p
@@ -193,6 +200,8 @@ func (p InitialSyncPayload) Clone() InitialSyncPayload {
 	cp.Services = cloneSliceFunc(p.Services, func(s ServiceStatus) ServiceStatus {
 		return *s.Clone()
 	})
+	cp.HostLongSidecars = cloneSliceFunc(p.HostLongSidecars, LongOutputSidecar.Clone)
+	cp.ServiceLongSidecars = cloneSliceFunc(p.ServiceLongSidecars, LongOutputSidecar.Clone)
 	cp.Downtimes = cloneSlice(p.Downtimes)
 	cp.Acknowledgements = cloneSliceFunc(p.Acknowledgements, Acknowledgement.Clone)
 	cp.Comments = cloneSlice(p.Comments)

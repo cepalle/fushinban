@@ -131,22 +131,65 @@ func (c *CompiledCommand) ResolveArgs(ctx *Context) []string {
 	return out
 }
 
+func isMacroStartByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
 func scanCommandOutputNeeds(cmdLine string) CommandOutputNeeds {
 	var needs CommandOutputNeeds
 	if strings.IndexByte(cmdLine, '$') < 0 {
 		return needs
 	}
-	upper := strings.ToUpper(cmdLine)
-	if strings.Contains(upper, ":") {
-		needs.HasOnDemand = true
+	n := len(cmdLine)
+	var upperBuf [64]byte
+	recordOutputMacro := func(name string) {
+		switch toUpperStack(name, &upperBuf) {
+		case "HOSTOUTPUT":
+			needs.HostOutput = true
+		case "LONGHOSTOUTPUT":
+			needs.HostLongOutput = true
+		case "SERVICEOUTPUT":
+			needs.ServiceOutput = true
+		case "LONGSERVICEOUTPUT":
+			needs.ServiceLongOutput = true
+		}
 	}
-	if !strings.Contains(upper, "OUTPUT") {
-		return needs
+
+	for i := 0; i < n; {
+		rel := strings.IndexByte(cmdLine[i:], '$')
+		if rel < 0 {
+			break
+		}
+		dollar := i + rel
+		// Escaped literal dollar ($$) is not a macro delimiter.
+		if dollar+1 < n && cmdLine[dollar+1] == '$' {
+			i = dollar + 2
+			continue
+		}
+		if dollar+1 >= n || !isMacroStartByte(cmdLine[dollar+1]) {
+			i = dollar + 1
+			continue
+		}
+		j := dollar + 1
+		for j < n && isMacroByte(cmdLine[j]) {
+			j++
+		}
+		if j < n && cmdLine[j] == ':' {
+			colon := j
+			end := scanOnDemandArg(cmdLine, colon+1)
+			if end > colon+1 && end < n && cmdLine[end] == '$' {
+				needs.HasOnDemand = true
+				recordOutputMacro(cmdLine[dollar+1 : colon])
+				i = end + 1
+				continue
+			}
+		} else if j < n && cmdLine[j] == '$' {
+			recordOutputMacro(cmdLine[dollar+1 : j])
+			i = j + 1
+			continue
+		}
+		i = dollar + 1
 	}
-	needs.HostLongOutput = strings.Contains(upper, "LONGHOSTOUTPUT")
-	needs.HostOutput = strings.Contains(upper, "HOSTOUTPUT")
-	needs.ServiceLongOutput = strings.Contains(upper, "LONGSERVICEOUTPUT")
-	needs.ServiceOutput = strings.Contains(upper, "SERVICEOUTPUT")
 	return needs
 }
 

@@ -238,7 +238,7 @@ func compileNode(node Node, lookup StateLookup, seen map[NodeID]struct{}, deps *
 	case ThresholdNode:
 		var ch []compiledNode
 		for _, it := range n.Items {
-			if ref, ok := it.(RefNode); ok && (strings.ContainsAny(ref.HostPattern, "*?") || strings.ContainsAny(ref.ServicePattern, "*?")) {
+			if ref, negations, ok := unwrapThresholdWildcardRef(it); ok {
 				ids := expandRef(ref, lookup)
 				for _, id := range ids {
 					if _, exists := seen[id]; !exists {
@@ -246,7 +246,11 @@ func compileNode(node Node, lookup StateLookup, seen map[NodeID]struct{}, deps *
 						*deps = append(*deps, id)
 					}
 					lbl := id.String()
-					ch = append(ch, compiledNode{kind: cKindRef, label: lbl, refs: []NodeID{id}, refLabels: []string{lbl}})
+					node := compiledNode{kind: cKindRef, label: lbl, refs: []NodeID{id}, refLabels: []string{lbl}}
+					for range negations {
+						node = compiledNode{kind: cKindNot, children: []compiledNode{node}}
+					}
+					ch = append(ch, node)
 				}
 				continue
 			}
@@ -977,32 +981,28 @@ func collectRuleServiceRefs(node Node, allKeys []domain.ServiceKey, rules map[do
 	}
 }
 
-func nodeContainsWildcard(node Node) bool {
-	switch n := node.(type) {
-	case RefNode:
-		return strings.ContainsAny(n.HostPattern, "*?") || strings.ContainsAny(n.ServicePattern, "*?")
-	case NotNode:
-		return nodeContainsWildcard(n.Inner)
-	case AndNode:
-		for _, it := range n.Items {
-			if nodeContainsWildcard(it) {
-				return true
-			}
+// unwrapThresholdWildcardRef checks whether a ThresholdNode item is a wildcard
+// RefNode (possibly wrapped in one or more NotNode layers, e.g. !(web-*,HTTP))
+// that expands into multiple sibling threshold items during Compile.
+func unwrapThresholdWildcardRef(node Node) (RefNode, int, bool) {
+	negations := 0
+	cur := node
+	for {
+		nn, ok := cur.(NotNode)
+		if !ok {
+			break
 		}
-	case OrNode:
-		for _, it := range n.Items {
-			if nodeContainsWildcard(it) {
-				return true
-			}
-		}
-	case ThresholdNode:
-		for _, it := range n.Items {
-			if nodeContainsWildcard(it) {
-				return true
-			}
-		}
+		negations++
+		cur = nn.Inner
 	}
-	return false
+	ref, ok := cur.(RefNode)
+	if !ok {
+		return RefNode{}, 0, false
+	}
+	if !strings.ContainsAny(ref.HostPattern, "*?") && !strings.ContainsAny(ref.ServicePattern, "*?") {
+		return RefNode{}, 0, false
+	}
+	return ref, negations, true
 }
 
 func expandRef(ref RefNode, lookup StateLookup) []NodeID {
@@ -1222,7 +1222,7 @@ func (p *parser) parseThresholdBody(minOK int) (Node, error) {
 	}
 	hasWildcard := false
 	for _, it := range items {
-		if nodeContainsWildcard(it) {
+		if _, _, ok := unwrapThresholdWildcardRef(it); ok {
 			hasWildcard = true
 			break
 		}

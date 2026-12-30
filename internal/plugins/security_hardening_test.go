@@ -1231,3 +1231,98 @@ func TestExternalExec_WindowsPipeHoldingGrandchildDoesNotStall(t *testing.T) {
 		t.Fatalf("expected early closeJob to avoid WaitDelay (%s), took %s", externalWaitDelay, elapsed)
 	}
 }
+
+func TestCheckSNMP_UsesWallClockDeadlineWithFakeClock(t *testing.T) {
+	// L14: A FakeClock in the distant past must NOT cause conn.SetDeadline to expire immediately.
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("udp listen: %v", err)
+	}
+	defer func() { _ = pc.Close() }()
+
+	go func() {
+		buf := make([]byte, 4096)
+		n, remote, errRead := pc.ReadFrom(buf)
+		if errRead != nil {
+			return
+		}
+		_, msgBody, _, err := decodeBERTLV(buf[:n])
+		if err != nil {
+			return
+		}
+		_, _, rest, _ := decodeBERTLV(msgBody)
+		_, _, rest, _ = decodeBERTLV(rest)
+		_, pduBody, _, _ := decodeBERTLV(rest)
+		_, reqIDB, pduRest, _ := decodeBERTLV(pduBody)
+		reqID, _ := decodeBERInt(reqIDB)
+		_, _, pduRest, _ = decodeBERTLV(pduRest)
+		_, _, pduRest, _ = decodeBERTLV(pduRest)
+		_, vbList, _, _ := decodeBERTLV(pduRest)
+		_, vbEntry, _, _ := decodeBERTLV(vbList)
+		_, oidB, _, _ := decodeBERTLV(vbEntry)
+		reqOID, _ := decodeBEROID(oidB)
+
+		oidTLV, _ := encodeBEROID(reqOID)
+		vbResp := encodeBERTLV(asn1Sequence, append(oidTLV, encodeBERInt(77)...))
+		vbRespList := encodeBERTLV(asn1Sequence, vbResp)
+		var respPDU []byte
+		respPDU = append(respPDU, encodeBERInt(reqID)...)
+		respPDU = append(respPDU, encodeBERInt(0)...)
+		respPDU = append(respPDU, encodeBERInt(0)...)
+		respPDU = append(respPDU, vbRespList...)
+		var respMsg []byte
+		respMsg = append(respMsg, encodeBERInt(snmpVersion2c)...)
+		respMsg = append(respMsg, encodeBERTLV(asn1OctetString, []byte("pub"))...)
+		respMsg = append(respMsg, encodeBERTLV(snmpPDUGetResponse, respPDU)...)
+		_, _ = pc.WriteTo(encodeBERTLV(asn1Sequence, respMsg), remote)
+	}()
+
+	host, port, _ := net.SplitHostPort(pc.LocalAddr().String())
+	pastClock := clock.NewFake(time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC))
+	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()), WithClock(pastClock))
+	res := runner.Execute(context.Background(), domain.CheckRequest{
+		CommandLine: fmt.Sprintf("builtin://check_snmp -H %s -p %s -C pub -o 1.3.6.1.4.1.9999.1.0 -r 0", host, port),
+		Timeout:     3 * time.Second,
+	})
+	if res.ExitCode != 0 || !strings.Contains(res.Output, "77") {
+		t.Fatalf("expected SNMP to succeed under past FakeClock using wall-clock socket deadline, got %+v", res)
+	}
+}
+
+func TestMultiNotifier_CachesSanitizedEnvAtConstruction(t *testing.T) {
+	// L15: MultiNotifier populates cachedEnv at construction so external alerts do not rescan os.Environ().
+	t.Setenv("NAGIOS_CACHED_TEST", "before_construct")
+	dir := t.TempDir()
+	var scriptPath string
+	if runtime.GOOS == "windows" {
+		scriptPath = filepath.Join(dir, "print_env.cmd")
+		if err := os.WriteFile(scriptPath, []byte("@echo off\r\necho %NAGIOS_CACHED_TEST%:%NAGIOS_LATE_MUTATION%\r\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		scriptPath = filepath.Join(dir, "print_env.sh")
+		if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\necho \"$NAGIOS_CACHED_TEST:$NAGIOS_LATE_MUTATION\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n := NewMultiNotifier(
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithNotifierAllowedPluginDir(dir),
+	)
+	if n.cachedEnv == nil {
+		t.Fatal("expected MultiNotifier.cachedEnv populated at construction")
+	}
+
+	// Mutate OS env AFTER construction: cachedEnv must not re-scan os.Environ().
+	t.Setenv("NAGIOS_LATE_MUTATION", "should_not_appear")
+	res := n.SendArgs(context.Background(), []string{filepath.Base(scriptPath)}, domain.NotificationRequest{
+		ID: "cached-env", HostName: "h1", Timeout: 5 * time.Second,
+	})
+	if !res.Success {
+		t.Fatalf("cachedEnv notifier failed: %+v", res)
+	}
+	if !strings.Contains(res.Output, "before_construct") || strings.Contains(res.Output, "should_not_appear") {
+		t.Fatalf("expected construction-time cachedEnv without per-alert os.Environ rescan, got %q", res.Output)
+	}
+}

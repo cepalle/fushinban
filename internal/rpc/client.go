@@ -288,8 +288,17 @@ func (c *Client) SubmitActionResults(ctx context.Context, baseURL string, req Su
 }
 
 func (c *Client) FetchBroks(ctx context.Context, baseURL string, after uint64, limit int) (BrokBatchResponse, error) {
+	return c.FetchBroksWithWait(ctx, baseURL, after, limit, 0)
+}
+
+// FetchBroksWithWait polls GET /rpc/broks with an optional long-poll ?wait=<duration>
+// hint when wait > 0 so idle Brokers reduce RPC chatter while keeping wakeup latency low.
+func (c *Client) FetchBroksWithWait(ctx context.Context, baseURL string, after uint64, limit int, wait time.Duration) (BrokBatchResponse, error) {
 	var out BrokBatchResponse
 	u := fmt.Sprintf("%s?after=%d&limit=%d", joinURL(baseURL, "/rpc/broks"), after, limit)
+	if wait > 0 {
+		u += "&wait=" + url.QueryEscape(wait.String())
+	}
 	var headers map[string]string
 	if !c.disableOutputSidecar {
 		headers = map[string]string{CapabilitiesHeader: CapabilityOutputSidecar}
@@ -524,9 +533,8 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
 	if err != nil {
-		if reqBuf != nil {
-			recycleReqBuf(reqBuf)
-		}
+		// reqBuf is recycled exactly once by the deferred recycleReqBuf(reqBuf)
+		// because safeToRecycle is still true here.
 		return "", false, err
 	}
 	if reqBuf != nil {

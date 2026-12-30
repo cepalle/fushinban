@@ -5,6 +5,7 @@ package memory
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sort"
 	"time"
 
@@ -12,9 +13,15 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-func (s *Store) UpsertDowntime(_ context.Context, d domain.Downtime) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if !d.EndTime.After(d.StartTime) {
+		return fmt.Errorf("%w: downtime end_time must be after start_time", store.ErrValidation)
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = time.Now().UTC()
 	}
@@ -22,9 +29,12 @@ func (s *Store) UpsertDowntime(_ context.Context, d domain.Downtime) error {
 	return nil
 }
 
-func (s *Store) ListDowntimes(_ context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	now := time.Now().UTC()
 	var out []domain.Downtime
 	for _, d := range s.downtimes {
@@ -45,12 +55,18 @@ func (s *Store) ListDowntimes(_ context.Context, hostName, serviceDesc string, a
 		}
 		return out[i].ID < out[j].ID
 	})
+	if len(out) > store.DefaultMaxOperationalListRows {
+		out = out[:store.DefaultMaxOperationalListRows]
+	}
 	return out, nil
 }
 
-func (s *Store) UpsertAcknowledgement(_ context.Context, a domain.Acknowledgement) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if a.CreatedAt.IsZero() {
 		a.CreatedAt = time.Now().UTC()
 	}
@@ -63,9 +79,12 @@ func (s *Store) UpsertAcknowledgement(_ context.Context, a domain.Acknowledgemen
 	return nil
 }
 
-func (s *Store) ListAcknowledgements(_ context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Acknowledgement, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Acknowledgement, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	now := time.Now().UTC()
 	var out []domain.Acknowledgement
 	for _, a := range s.acks {
@@ -91,12 +110,18 @@ func (s *Store) ListAcknowledgements(_ context.Context, hostName, serviceDesc st
 		}
 		return out[i].ID < out[j].ID
 	})
+	if len(out) > store.DefaultMaxOperationalListRows {
+		out = out[:store.DefaultMaxOperationalListRows]
+	}
 	return out, nil
 }
 
-func (s *Store) UpsertComment(_ context.Context, c domain.Comment) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) UpsertComment(ctx context.Context, c domain.Comment) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = time.Now().UTC()
 	}
@@ -104,16 +129,22 @@ func (s *Store) UpsertComment(_ context.Context, c domain.Comment) error {
 	return nil
 }
 
-func (s *Store) DeleteComment(_ context.Context, id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) DeleteComment(ctx context.Context, id string) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	delete(s.comments, id)
 	return nil
 }
 
-func (s *Store) ListComments(_ context.Context, hostName, serviceDesc string) ([]domain.Comment, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) ([]domain.Comment, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	var out []domain.Comment
 	for _, c := range s.comments {
 		if hostName != "" && c.HostName != hostName {
@@ -130,19 +161,28 @@ func (s *Store) ListComments(_ context.Context, hostName, serviceDesc string) ([
 		}
 		return out[i].ID < out[j].ID
 	})
+	if len(out) > store.DefaultMaxOperationalListRows {
+		out = out[:store.DefaultMaxOperationalListRows]
+	}
 	return out, nil
 }
 
-func (s *Store) UpsertDaemon(_ context.Context, d domain.DaemonInfo) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) UpsertDaemon(ctx context.Context, d domain.DaemonInfo) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	s.daemons[d.Name] = d
 	return nil
 }
 
-func (s *Store) ListDaemons(_ context.Context) ([]domain.DaemonInfo, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 	out := make([]domain.DaemonInfo, 0, len(s.daemons))
 	for _, d := range s.daemons {
 		out = append(out, d)
@@ -159,11 +199,13 @@ func (s *Store) ListDaemons(_ context.Context) ([]domain.DaemonInfo, error) {
 	return out, nil
 }
 
-func (s *Store) SaveConfigSnapshot(_ context.Context, snap domain.ConfigSnapshot) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextID++
-	snap.ID = s.nextID
+func (s *Store) SaveConfigSnapshot(ctx context.Context, snap domain.ConfigSnapshot) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	snap.ID = s.nextID.Add(1)
 	if snap.LoadedAt.IsZero() {
 		snap.LoadedAt = time.Now().UTC()
 	}
@@ -171,9 +213,12 @@ func (s *Store) SaveConfigSnapshot(_ context.Context, snap domain.ConfigSnapshot
 	return nil
 }
 
-func (s *Store) LatestConfigSnapshot(_ context.Context) (*domain.ConfigSnapshot, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) LatestConfigSnapshot(ctx context.Context) (*domain.ConfigSnapshot, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	if len(s.snapshots) == 0 {
 		return nil, store.ErrNotFound
 	}
@@ -208,9 +253,12 @@ func cloneDiscoveryRun(in domain.DiscoveryRun) domain.DiscoveryRun {
 	return out
 }
 
-func (s *Store) SaveDiscoveryRun(_ context.Context, run domain.DiscoveryRun) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if run.StartedAt.IsZero() {
 		run.StartedAt = time.Now().UTC()
 	}
@@ -228,9 +276,12 @@ func (s *Store) SaveDiscoveryRun(_ context.Context, run domain.DiscoveryRun) err
 	return nil
 }
 
-func (s *Store) ListDiscoveryRuns(_ context.Context, limit int) ([]domain.DiscoveryRun, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.DiscoveryRun, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	if limit <= 0 {
 		limit = 50
 	} else if limit > 500 {
@@ -252,18 +303,23 @@ func (s *Store) ListDiscoveryRuns(_ context.Context, limit int) ([]domain.Discov
 	return cp, nil
 }
 
-func (s *Store) LoadRetention(_ context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
-	return s.loadRetention(hostNames, false)
+func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	return s.loadRetention(ctx, hostNames, false)
 }
 
 // LoadRetentionSidecar returns dictionary-compressed long_output sidecars without decoding to plaintext.
-func (s *Store) LoadRetentionSidecar(_ context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
-	return s.loadRetention(hostNames, true)
+func (s *Store) LoadRetentionSidecar(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
+	return s.loadRetention(ctx, hostNames, true)
 }
 
-func (s *Store) loadRetention(hostNames []string, sidecar bool) (domain.RetentionSnapshot, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar bool) (domain.RetentionSnapshot, error) {
+	if err := checkCtx(ctx); err != nil {
+		return domain.RetentionSnapshot{}, err
+	}
+	// Canonical lock order: stateMu -> opsMu so the snapshot across state + ops is atomic.
+	s.stateMu.RLock()
+	s.opsMu.RLock()
+
 	var wanted map[string]bool
 	if len(hostNames) > 0 {
 		wanted = make(map[string]bool, len(hostNames))
@@ -279,45 +335,49 @@ func (s *Store) loadRetention(hostNames []string, sidecar bool) (domain.Retentio
 
 	for _, h := range s.hosts {
 		if matchHost(h.Name) {
-			if sidecar {
-				snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h, true))
-			} else {
-				snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h, false))
-			}
+			snap.Hosts = append(snap.Hosts, s.materializeHostLocked(h, true))
 		}
 	}
 	sort.Slice(snap.Hosts, func(i, j int) bool { return snap.Hosts[i].Name < snap.Hosts[j].Name })
-	if sidecar && len(snap.Hosts) > 0 {
-		var hSC []domain.LongOutputSidecar
-		for i, h := range snap.Hosts {
-			if sl, ok := s.hostLongOutputs[h.Name]; ok {
-				if len(sl.blob) > 0 {
-					if hSC == nil {
-						hSC = make([]domain.LongOutputSidecar, len(snap.Hosts))
+	var pendingHostLong []storedLongOutput
+	if len(snap.Hosts) > 0 {
+		if sidecar {
+			var hSC []domain.LongOutputSidecar
+			for i, h := range snap.Hosts {
+				if sl, ok := s.hostLongOutputs[h.Name]; ok {
+					if len(sl.blob) > 0 {
+						if hSC == nil {
+							hSC = make([]domain.LongOutputSidecar, len(snap.Hosts))
+						}
+						hSC[i] = domain.LongOutputSidecar{
+							Mode:   domain.BrokLongOutputZstd,
+							DictID: sl.dictID,
+							SHA256: sl.sha256,
+							Blob:   bytes.Clone(sl.blob),
+						}
+					} else if sl.compact.IsCompacted() {
+						snap.Hosts[i].LongOutput = sl.compact.String()
 					}
-					hSC[i] = domain.LongOutputSidecar{
-						Mode:   domain.BrokLongOutputZstd,
-						DictID: sl.dictID,
-						SHA256: sl.sha256,
-						Blob:   bytes.Clone(sl.blob),
-					}
-				} else if sl.compact.IsCompacted() {
-					snap.Hosts[i].LongOutput = sl.compact.String()
+				} else if orig, ok := s.hosts[h.Name]; ok && orig.LongOutput != "" {
+					snap.Hosts[i].LongOutput = orig.LongOutput
 				}
-			} else if orig, ok := s.hosts[h.Name]; ok && orig.LongOutput != "" {
-				snap.Hosts[i].LongOutput = orig.LongOutput
+			}
+			snap.HostLongSidecars = hSC
+		} else {
+			pendingHostLong = make([]storedLongOutput, len(snap.Hosts))
+			for i, h := range snap.Hosts {
+				if sl, ok := s.hostLongOutputs[h.Name]; ok && sl.isStored() {
+					pendingHostLong[i] = sl
+				} else if orig, ok := s.hosts[h.Name]; ok {
+					snap.Hosts[i].LongOutput = orig.LongOutput
+				}
 			}
 		}
-		snap.HostLongSidecars = hSC
 	}
 
 	for _, svc := range s.services {
 		if matchHost(svc.HostName) {
-			if sidecar {
-				snap.Services = append(snap.Services, s.materializeServiceLocked(svc, true))
-			} else {
-				snap.Services = append(snap.Services, s.materializeServiceLocked(svc, false))
-			}
+			snap.Services = append(snap.Services, s.materializeServiceLocked(svc, true))
 		}
 	}
 	sort.Slice(snap.Services, func(i, j int) bool {
@@ -326,28 +386,40 @@ func (s *Store) loadRetention(hostNames []string, sidecar bool) (domain.Retentio
 		}
 		return snap.Services[i].Description < snap.Services[j].Description
 	})
-	if sidecar && len(snap.Services) > 0 {
-		var sSC []domain.LongOutputSidecar
-		for i, svc := range snap.Services {
-			if sl, ok := s.svcLongOutputs[svc.Key()]; ok {
-				if len(sl.blob) > 0 {
-					if sSC == nil {
-						sSC = make([]domain.LongOutputSidecar, len(snap.Services))
+	var pendingSvcLong []storedLongOutput
+	if len(snap.Services) > 0 {
+		if sidecar {
+			var sSC []domain.LongOutputSidecar
+			for i, svc := range snap.Services {
+				if sl, ok := s.svcLongOutputs[svc.Key()]; ok {
+					if len(sl.blob) > 0 {
+						if sSC == nil {
+							sSC = make([]domain.LongOutputSidecar, len(snap.Services))
+						}
+						sSC[i] = domain.LongOutputSidecar{
+							Mode:   domain.BrokLongOutputZstd,
+							DictID: sl.dictID,
+							SHA256: sl.sha256,
+							Blob:   bytes.Clone(sl.blob),
+						}
+					} else if sl.compact.IsCompacted() {
+						snap.Services[i].LongOutput = sl.compact.String()
 					}
-					sSC[i] = domain.LongOutputSidecar{
-						Mode:   domain.BrokLongOutputZstd,
-						DictID: sl.dictID,
-						SHA256: sl.sha256,
-						Blob:   bytes.Clone(sl.blob),
-					}
-				} else if sl.compact.IsCompacted() {
-					snap.Services[i].LongOutput = sl.compact.String()
+				} else if orig, ok := s.services[svc.Key()]; ok && orig.LongOutput != "" {
+					snap.Services[i].LongOutput = orig.LongOutput
 				}
-			} else if orig, ok := s.services[svc.Key()]; ok && orig.LongOutput != "" {
-				snap.Services[i].LongOutput = orig.LongOutput
+			}
+			snap.ServiceLongSidecars = sSC
+		} else {
+			pendingSvcLong = make([]storedLongOutput, len(snap.Services))
+			for i, svc := range snap.Services {
+				if sl, ok := s.svcLongOutputs[svc.Key()]; ok && sl.isStored() {
+					pendingSvcLong[i] = sl
+				} else if orig, ok := s.services[svc.Key()]; ok {
+					snap.Services[i].LongOutput = orig.LongOutput
+				}
 			}
 		}
-		snap.ServiceLongSidecars = sSC
 	}
 
 	for _, d := range s.downtimes {
@@ -403,12 +475,31 @@ func (s *Store) loadRetention(hostNames []string, sidecar bool) (domain.Retentio
 		return snap.ContactDowntimes[i].ID < snap.ContactDowntimes[j].ID
 	})
 
+	s.opsMu.RUnlock()
+	s.stateMu.RUnlock()
+
+	for i := range pendingHostLong {
+		if pendingHostLong[i].isStored() {
+			snap.Hosts[i].LongOutput = s.decodeStoredLong(pendingHostLong[i])
+		}
+	}
+	for i := range pendingSvcLong {
+		if pendingSvcLong[i].isStored() {
+			snap.Services[i].LongOutput = s.decodeStoredLong(pendingSvcLong[i])
+		}
+	}
 	return snap, nil
 }
 
-func (s *Store) UpsertContactDowntime(_ context.Context, d domain.ContactDowntime) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if !d.EndTime.After(d.StartTime) {
+		return fmt.Errorf("%w: contact downtime end_time must be after start_time", store.ErrValidation)
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if d.CreatedAt.IsZero() {
 		d.CreatedAt = time.Now().UTC()
 	}
@@ -416,9 +507,12 @@ func (s *Store) UpsertContactDowntime(_ context.Context, d domain.ContactDowntim
 	return nil
 }
 
-func (s *Store) ListContactDowntimes(_ context.Context, contactName string, activeOnly bool) ([]domain.ContactDowntime, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListContactDowntimes(ctx context.Context, contactName string, activeOnly bool) ([]domain.ContactDowntime, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	now := time.Now().UTC()
 	var out []domain.ContactDowntime
 	for _, d := range s.contactDowntimes {
@@ -436,14 +530,19 @@ func (s *Store) ListContactDowntimes(_ context.Context, contactName string, acti
 		}
 		return out[i].ID < out[j].ID
 	})
+	if len(out) > store.DefaultMaxOperationalListRows {
+		out = out[:store.DefaultMaxOperationalListRows]
+	}
 	return out, nil
 }
 
-func (s *Store) SaveConfigRevision(_ context.Context, rev domain.ConfigRevision) (*domain.ConfigRevision, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.nextID++
-	rev.ID = s.nextID
+func (s *Store) SaveConfigRevision(ctx context.Context, rev domain.ConfigRevision) (*domain.ConfigRevision, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	rev.ID = s.nextID.Add(1)
 	if rev.CreatedAt.IsZero() {
 		rev.CreatedAt = time.Now().UTC()
 	}
@@ -452,9 +551,12 @@ func (s *Store) SaveConfigRevision(_ context.Context, rev domain.ConfigRevision)
 	return &cp, nil
 }
 
-func (s *Store) ListConfigRevisions(_ context.Context, path string, limit int) ([]domain.ConfigRevision, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int) ([]domain.ConfigRevision, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	if limit <= 0 {
 		limit = 50
 	} else if limit > 500 {
@@ -479,9 +581,12 @@ func (s *Store) ListConfigRevisions(_ context.Context, path string, limit int) (
 	return out, nil
 }
 
-func (s *Store) GetConfigRevision(_ context.Context, id int64) (*domain.ConfigRevision, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) GetConfigRevision(ctx context.Context, id int64) (*domain.ConfigRevision, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.opsMu.RLock()
+	defer s.opsMu.RUnlock()
 	for _, rev := range s.configRevisions {
 		if rev.ID == id {
 			cp := rev

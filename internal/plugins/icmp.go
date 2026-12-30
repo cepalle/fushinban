@@ -355,14 +355,15 @@ func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, pe
 		}
 		seq := baseSeq + uint16(i)
 		pkt := buildICMPEchoPacket(reqType, id, seq, payload[:])
-		deadline := clk.Now().Add(perProbe)
+		// Socket and context deadlines always compare against OS wall time, never an injected fake clock.
+		deadline := time.Now().Add(perProbe)
 		if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
 			deadline = ctxDeadline
 		}
 		_ = conn.SetDeadline(deadline)
 		probeCtx, cancelProbe := context.WithDeadline(ctx, deadline)
 		stopRead := context.AfterFunc(probeCtx, func() {
-			_ = conn.SetReadDeadline(clk.Now())
+			_ = conn.SetReadDeadline(time.Now())
 		})
 
 		start := clk.Now()

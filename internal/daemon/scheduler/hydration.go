@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -52,6 +53,10 @@ func collectBrokerURLs(peers rpc.PeerDirectory) []string {
 	return out
 }
 
+// fetchRetentionFromBrokers retrieves persisted state from configured Brokers using hedged
+// parallel probing: Broker-1 is queried immediately; if it fails or does not answer within
+// brokerHydrationHedgeDelay (250ms), remaining Brokers are probed concurrently and the first
+// successful snapshot cancels all losing in-flight requests.
 func (d *Daemon) fetchRetentionFromBrokers(ctx context.Context, req rpc.PushConfigRequest, fullHydrate bool, hostsToHydrate []string) (*domain.RetentionSnapshot, error) {
 	brokerURLs := collectBrokerURLs(req.Peers)
 	if req.Slice == nil || len(hostsToHydrate) == 0 || len(brokerURLs) == 0 {
@@ -61,49 +66,132 @@ func (d *Daemon) fetchRetentionFromBrokers(ctx context.Context, req rpc.PushConf
 		ctx = context.Background()
 	}
 
-	deadline := d.clk.Now().Add(d.opts.HydrationTimeout)
-	var lastErr error
-	for _, bURL := range brokerURLs {
-		if ctx.Err() != nil {
-			lastErr = ctx.Err()
-			break
-		}
-		remaining := deadline.Sub(d.clk.Now())
-		if remaining <= 0 {
-			if lastErr == nil {
-				lastErr = context.DeadlineExceeded
-			}
-			break
-		}
-		attemptTimeout := min(perBrokerHydrationTimeout, remaining)
-		fetchCtx, cancel := context.WithTimeout(ctx, attemptTimeout)
-		snap, err := d.client.FetchRetention(fetchCtx, bURL, rpc.RetentionRequest{
-			SchedulerName:  d.opts.Name,
-			HostNames:      hostsToHydrate,
-			LeaderEpoch:    req.LeaderEpoch,
-			SchedulerEpoch: req.SchedulerEpoch,
-		})
+	totalTimeout := d.opts.HydrationTimeout
+	if totalTimeout <= 0 {
+		totalTimeout = defaultHydrationTimeout
+	}
+	raceCtx, cancelRace := context.WithTimeout(ctx, totalTimeout)
+	defer cancelRace()
+
+	retReq := rpc.RetentionRequest{
+		SchedulerName:  d.opts.Name,
+		HostNames:      hostsToHydrate,
+		LeaderEpoch:    req.LeaderEpoch,
+		SchedulerEpoch: req.SchedulerEpoch,
+	}
+
+	// Fast single-broker path avoids extra goroutine/timer overhead.
+	if len(brokerURLs) == 1 {
+		attemptTimeout := min(perBrokerHydrationTimeout, totalTimeout)
+		fetchCtx, cancel := context.WithTimeout(raceCtx, attemptTimeout)
+		snap, err := d.client.FetchRetention(fetchCtx, brokerURLs[0], retReq)
 		cancel()
 		if err != nil {
-			lastErr = err
-			d.logger.Warn("retention hydration failed for broker", "broker_url", bURL, "hosts", len(hostsToHydrate), "err", err)
+			d.logger.Warn("retention hydration failed for broker", "broker_url", brokerURLs[0], "hosts", len(hostsToHydrate), "err", err)
+			d.statErrors.Add(1)
+			return nil, fmt.Errorf("%w: %w", ErrHydrationFailed, err)
+		}
+		d.logHydratedRetention(brokerURLs[0], fullHydrate, len(hostsToHydrate), &snap)
+		return &snap, nil
+	}
+
+	type brokerFetchResult struct {
+		url  string
+		snap domain.RetentionSnapshot
+		err  error
+	}
+
+	resCh := make(chan brokerFetchResult, len(brokerURLs))
+	launch := func(bURL string) {
+		go func(u string) {
+			attemptTimeout := min(perBrokerHydrationTimeout, totalTimeout)
+			fetchCtx, cancel := context.WithTimeout(raceCtx, attemptTimeout)
+			defer cancel()
+			snap, err := d.client.FetchRetention(fetchCtx, u, retReq)
+			resCh <- brokerFetchResult{url: u, snap: snap, err: err}
+		}(bURL)
+	}
+
+	// Launch primary broker immediately; hedge remaining brokers after 250ms or immediately on failure.
+	launch(brokerURLs[0])
+	hedged := false
+	pending := 1
+	hedgeTimer := time.NewTimer(brokerHydrationHedgeDelay)
+	defer hedgeTimer.Stop()
+
+	launchRemaining := func() {
+		if hedged {
+			return
+		}
+		hedged = true
+		for _, bURL := range brokerURLs[1:] {
+			launch(bURL)
+			pending++
+		}
+	}
+
+	var lastErr error
+	for pending > 0 {
+		if !hedged {
+			select {
+			case r := <-resCh:
+				pending--
+				if r.err == nil {
+					cancelRace()
+					d.logHydratedRetention(r.url, fullHydrate, len(hostsToHydrate), &r.snap)
+					return &r.snap, nil
+				}
+				lastErr = r.err
+				d.logger.Warn("retention hydration failed for broker", "broker_url", r.url, "hosts", len(hostsToHydrate), "err", r.err)
+				launchRemaining()
+			case <-hedgeTimer.C:
+				launchRemaining()
+			case <-raceCtx.Done():
+				lastErr = raceCtx.Err()
+				d.statErrors.Add(1)
+				return nil, fmt.Errorf("%w: %w", ErrHydrationFailed, lastErr)
+			}
 			continue
 		}
-		d.logger.Info("hydrated runtime state from broker retention",
-			"broker_url", bURL,
-			"full", fullHydrate,
-			"requested_hosts", len(hostsToHydrate),
-			"hosts", len(snap.Hosts),
-			"services", len(snap.Services),
-			"downtimes", len(snap.Downtimes),
-			"contact_downtimes", len(snap.ContactDowntimes),
-			"acks", len(snap.Acknowledgements),
-			"comments", len(snap.Comments),
-		)
-		return &snap, nil
+
+		select {
+		case r := <-resCh:
+			pending--
+			if r.err == nil {
+				cancelRace()
+				d.logHydratedRetention(r.url, fullHydrate, len(hostsToHydrate), &r.snap)
+				return &r.snap, nil
+			}
+			lastErr = r.err
+			d.logger.Warn("retention hydration failed for broker", "broker_url", r.url, "hosts", len(hostsToHydrate), "err", r.err)
+		case <-raceCtx.Done():
+			if lastErr == nil {
+				lastErr = raceCtx.Err()
+			}
+			d.statErrors.Add(1)
+			return nil, fmt.Errorf("%w: %w", ErrHydrationFailed, lastErr)
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = context.DeadlineExceeded
 	}
 	d.statErrors.Add(1)
 	return nil, fmt.Errorf("%w: %w", ErrHydrationFailed, lastErr)
+}
+
+func (d *Daemon) logHydratedRetention(brokerURL string, fullHydrate bool, requestedHosts int, snap *domain.RetentionSnapshot) {
+	d.logger.Info("hydrated runtime state from broker retention",
+		"broker_url", brokerURL,
+		"full", fullHydrate,
+		"requested_hosts", requestedHosts,
+		"hosts", len(snap.Hosts),
+		"services", len(snap.Services),
+		"downtimes", len(snap.Downtimes),
+		"contact_downtimes", len(snap.ContactDowntimes),
+		"acks", len(snap.Acknowledgements),
+		"comments", len(snap.Comments),
+	)
 }
 
 func applyRetainedHostFields(dst, src *domain.HostStatus) {

@@ -4,7 +4,7 @@
 {{- $labels := include "shinken-go.labels" . -}}
 {{- $hooks := "pre-install,pre-upgrade" -}}
 {{- if .Values.postgresql.enabled -}}
-  {{- $hooks = "post-install,pre-upgrade" -}}
+  {{- $hooks = "pre-upgrade" -}}
 {{- end }}
 apiVersion: batch/v1
 kind: Job

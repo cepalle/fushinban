@@ -7,12 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
@@ -34,19 +32,7 @@ func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
 		if err := json.Unmarshal(b.Payload, &p); err != nil {
 			return err
 		}
-		sortedHosts, hostHot, sortedSvcs, svcHot, err := preEncodeSyncState(ctx, s, p.SchedulerName, 0, int64(b.Seq), p.Hosts, p.HostLongSidecars, p.Services, p.ServiceLongSidecars)
-		if err != nil {
-			return err
-		}
-		tx, err := s.pool.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = tx.Rollback(ctx) }()
-		if err := applyInitialSyncPreparedTx(ctx, tx, p, 0, int64(b.Seq), sortedHosts, hostHot, sortedSvcs, svcHot); err != nil {
-			return err
-		}
-		return tx.Commit(ctx)
+		return s.applyInitialSyncWithRetry(ctx, p, 0, int64(b.Seq))
 	}
 	if (b.Source != "" && b.Seq > 0) || b.LongOutputMode != "" {
 		return s.ApplyBroksBatch(ctx, []domain.Brok{b})
@@ -57,19 +43,58 @@ func (s *Store) ApplyBrok(ctx context.Context, b domain.Brok) error {
 // ApplyInitialSync implements store.InitialSyncApplier so BrokInitialSync persists
 // hosts, services, downtimes, acknowledgements, comments, and contact downtimes in one tx.
 func (s *Store) ApplyInitialSync(ctx context.Context, p domain.InitialSyncPayload) error {
-	sortedHosts, hostHot, sortedSvcs, svcHot, err := preEncodeSyncState(ctx, s, p.SchedulerName, 0, 0, p.Hosts, p.HostLongSidecars, p.Services, p.ServiceLongSidecars)
-	if err != nil {
-		return err
+	return s.applyInitialSyncWithRetry(ctx, p, 0, 0)
+}
+
+func collectSidecarDictIDs(hostSC, svcSC []domain.LongOutputSidecar) map[int32]struct{} {
+	out := make(map[int32]struct{})
+	for _, sc := range hostSC {
+		if sc.Mode == domain.BrokLongOutputZstd && sc.DictID > 0 {
+			out[sc.DictID] = struct{}{}
+		}
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
+	for _, sc := range svcSC {
+		if sc.Mode == domain.BrokLongOutputZstd && sc.DictID > 0 {
+			out[sc.DictID] = struct{}{}
+		}
 	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	if err := applyInitialSyncPreparedTx(ctx, tx, p, 0, 0, sortedHosts, hostHot, sortedSvcs, svcHot); err != nil {
-		return err
+	return out
+}
+
+func (s *Store) applyInitialSyncWithRetry(ctx context.Context, p domain.InitialSyncPayload, epoch, brokSeq int64) error {
+	sidecarIDs := collectSidecarDictIDs(p.HostLongSidecars, p.ServiceLongSidecars)
+	for attempt := range 2 {
+		sortedHosts, hostHot, sortedSvcs, svcHot, err := preEncodeSyncState(ctx, s, p.SchedulerName, epoch, brokSeq, p.Hosts, p.HostLongSidecars, p.Services, p.ServiceLongSidecars)
+		if err != nil {
+			return err
+		}
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return mapPGError(err)
+		}
+		err = applyInitialSyncPreparedTx(ctx, tx, p, epoch, brokSeq, sortedHosts, hostHot, sortedSvcs, svcHot)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			if isLongOutputDictFKViolation(err) {
+				missing, _ := s.evictMissingDicts(ctx, collectHotDictIDs(hostHot, svcHot))
+				for _, id := range missing {
+					if _, fromSidecar := sidecarIDs[id]; fromSidecar {
+						return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, id)
+					}
+				}
+				if attempt == 0 {
+					continue
+				}
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, err)
+			}
+			return mapPGError(err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return mapPGError(err)
+		}
+		return nil
 	}
-	return tx.Commit(ctx)
+	return store.ErrLongOutputDesync
 }
 
 func applyInitialSyncPreparedTx(
@@ -191,49 +216,61 @@ func verifyLeaseForShareTx(ctx context.Context, tx pgx.Tx, leaseKey string, expe
 	return nil
 }
 
-type zeroPerfSample struct {
-	count  int
-	source string
-	epoch  int64
-	seq    int64
-	host   string
-	svc    string
-	metric string
-}
-
 type preparedBatchSegment struct {
-	hosts       []domain.HostStatus
-	hostHot     [][]any
-	svcs        []domain.ServiceStatus
-	svcHot      [][]any
-	perfRows    []idempPerfPoint
-	other       []domain.Brok
 	initSync    *domain.InitialSyncPayload
 	initSeq     int64
 	initHosts   []domain.HostStatus
 	initHostHot [][]any
 	initSvcs    []domain.ServiceStatus
 	initSvcHot  [][]any
+	hosts       []domain.HostStatus
+	hostHot     [][]any
+	svcs        []domain.ServiceStatus
+	svcHot      [][]any
+	perfRows    []idempPerfPoint
+	other       []domain.Brok
 }
 
 type brokBatchState struct {
-	store         *Store
-	schedulerName string
-	epoch         int64
-	hosts         map[string]fencedHost
-	svcs          map[domain.ServiceKey]fencedService
-	perfRows      []idempPerfPoint
-	other         []domain.Brok
-	segments      []preparedBatchSegment
-	zeroPerf      zeroPerfSample
-	fallbackNow   time.Time
+	store          *Store
+	schedulerName  string
+	epoch          int64
+	hosts          map[string]fencedHost
+	svcs           map[domain.ServiceKey]fencedService
+	perfRows       []idempPerfPoint
+	other          []domain.Brok
+	segments       []preparedBatchSegment
+	sidecarDictIDs map[int32]struct{}
 }
 
-func (st *brokBatchState) getFallbackNow() time.Time {
-	if st.fallbackNow.IsZero() {
-		st.fallbackNow = time.Now().UTC()
+func (st *brokBatchState) recordSidecarDictID(id int32) {
+	if id <= 0 {
+		return
 	}
-	return st.fallbackNow
+	if st.sidecarDictIDs == nil {
+		st.sidecarDictIDs = make(map[int32]struct{})
+	}
+	st.sidecarDictIDs[id] = struct{}{}
+}
+
+func (st *brokBatchState) allUsedDictIDs() []int32 {
+	var ids []int32
+	for i := range st.segments {
+		seg := &st.segments[i]
+		ids = append(ids, collectHotDictIDs(seg.hostHot, seg.svcHot)...)
+		ids = append(ids, collectHotDictIDs(seg.initHostHot, seg.initSvcHot)...)
+	}
+	return ids
+}
+
+func (st *brokBatchState) allPerfPoints() []domain.PerfdataPoint {
+	var pts []domain.PerfdataPoint
+	for i := range st.segments {
+		for _, r := range st.segments[i].perfRows {
+			pts = append(pts, r.point)
+		}
+	}
+	return pts
 }
 
 func (st *brokBatchState) sealSegment(ctx context.Context) error {
@@ -315,6 +352,16 @@ func (st *brokBatchState) processBrok(ctx context.Context, b domain.Brok) error 
 		if p.SchedulerName == "" {
 			p.SchedulerName = st.schedulerName
 		}
+		for _, sc := range p.HostLongSidecars {
+			if sc.Mode == domain.BrokLongOutputZstd {
+				st.recordSidecarDictID(sc.DictID)
+			}
+		}
+		for _, sc := range p.ServiceLongSidecars {
+			if sc.Mode == domain.BrokLongOutputZstd {
+				st.recordSidecarDictID(sc.DictID)
+			}
+		}
 		sh, hh, ss, shh, err := preEncodeSyncState(ctx, st.store, p.SchedulerName, st.epoch, seq, p.Hosts, p.HostLongSidecars, p.Services, p.ServiceLongSidecars)
 		if err != nil {
 			return err
@@ -329,9 +376,9 @@ func (st *brokBatchState) processBrok(ctx context.Context, b domain.Brok) error 
 		})
 		return nil
 	case domain.BrokHostStatus:
-		return st.recordHostBrok(b, seq)
+		return st.recordHostBrokCtx(ctx, b, seq)
 	case domain.BrokServiceStatus:
-		return st.recordServiceBrok(b, seq)
+		return st.recordServiceBrokCtx(ctx, b, seq)
 	case domain.BrokPerfdata:
 		return st.recordPerfdataBrok(b, src, seq)
 	default:
@@ -340,19 +387,53 @@ func (st *brokBatchState) processBrok(ctx context.Context, b domain.Brok) error 
 	}
 }
 
+func preSHAOf(longOut string, pre *preEncodedLongOutput) string {
+	if pre != nil {
+		return pre.sha256
+	}
+	if longOut != "" {
+		return outputcodec.SHA256Hex(longOut)
+	}
+	return ""
+}
+
 func (st *brokBatchState) recordHostBrok(b domain.Brok, seq int64) error {
+	return st.recordHostBrokCtx(context.Background(), b, seq)
+}
+
+func (st *brokBatchState) recordHostBrokCtx(ctx context.Context, b domain.Brok, seq int64) error {
 	var h domain.HostStatus
 	if err := json.Unmarshal(b.Payload, &h); err != nil {
 		return err
 	}
 	pre := brokPreEncoded(b)
+	if pre != nil && pre.mode == domain.BrokLongOutputZstd {
+		st.recordSidecarDictID(pre.dictID)
+	}
 	if prev, exists := st.hosts[h.Name]; !exists || seq >= prev.seq {
-		if exists && pre != nil && pre.mode == domain.BrokLongOutputUnchanged && pre.sha256 != "" {
-			if prev.pre == nil && prev.status.LongOutput != "" && outputcodec.SHA256Hex(prev.status.LongOutput) == pre.sha256 {
-				h.LongOutput = prev.status.LongOutput
-				pre = nil
-			} else if prev.pre != nil && prev.pre.mode == domain.BrokLongOutputZstd && len(prev.pre.blob) > 0 && prev.pre.sha256 == pre.sha256 {
-				pre = prev.pre
+		if exists {
+			if pre != nil && pre.mode == domain.BrokLongOutputUnchanged {
+				if pre.sha256 == "" {
+					return fmt.Errorf("%w: unchanged long_output missing sha256", store.ErrValidation)
+				}
+				prevSHA := preSHAOf(prev.status.LongOutput, prev.pre)
+				if prevSHA != pre.sha256 {
+					// Never mask an intra-batch hash mismatch (e.g. zstd(H1) -> unchanged(H2)
+					// or clear -> unchanged(H1)) by dropping the earlier update.
+					return fmt.Errorf("%w: host %s", store.ErrLongOutputDesync, h.Name)
+				}
+				if prev.pre == nil && prev.status.LongOutput != "" {
+					h.LongOutput = prev.status.LongOutput
+					pre = nil
+				} else if prev.pre != nil && prev.pre.mode == domain.BrokLongOutputZstd && len(prev.pre.blob) > 0 {
+					pre = prev.pre
+				}
+			} else if prev.pre != nil && prev.pre.mode == domain.BrokLongOutputUnchanged {
+				// Seal the current segment so the prior Unchanged hash assertion is verified
+				// against the database before this non-unchanged update overwrites it.
+				if err := st.sealSegment(ctx); err != nil {
+					return err
+				}
 			}
 		}
 		st.hosts[h.Name] = fencedHost{status: h, seq: seq, pre: pre}
@@ -361,19 +442,39 @@ func (st *brokBatchState) recordHostBrok(b domain.Brok, seq int64) error {
 }
 
 func (st *brokBatchState) recordServiceBrok(b domain.Brok, seq int64) error {
+	return st.recordServiceBrokCtx(context.Background(), b, seq)
+}
+
+func (st *brokBatchState) recordServiceBrokCtx(ctx context.Context, b domain.Brok, seq int64) error {
 	var svc domain.ServiceStatus
 	if err := json.Unmarshal(b.Payload, &svc); err != nil {
 		return err
 	}
 	pre := brokPreEncoded(b)
+	if pre != nil && pre.mode == domain.BrokLongOutputZstd {
+		st.recordSidecarDictID(pre.dictID)
+	}
 	k := svc.Key()
 	if prev, exists := st.svcs[k]; !exists || seq >= prev.seq {
-		if exists && pre != nil && pre.mode == domain.BrokLongOutputUnchanged && pre.sha256 != "" {
-			if prev.pre == nil && prev.status.LongOutput != "" && outputcodec.SHA256Hex(prev.status.LongOutput) == pre.sha256 {
-				svc.LongOutput = prev.status.LongOutput
-				pre = nil
-			} else if prev.pre != nil && prev.pre.mode == domain.BrokLongOutputZstd && len(prev.pre.blob) > 0 && prev.pre.sha256 == pre.sha256 {
-				pre = prev.pre
+		if exists {
+			if pre != nil && pre.mode == domain.BrokLongOutputUnchanged {
+				if pre.sha256 == "" {
+					return fmt.Errorf("%w: unchanged long_output missing sha256", store.ErrValidation)
+				}
+				prevSHA := preSHAOf(prev.status.LongOutput, prev.pre)
+				if prevSHA != pre.sha256 {
+					return fmt.Errorf("%w: service %s/%s", store.ErrLongOutputDesync, k.HostName, k.Description)
+				}
+				if prev.pre == nil && prev.status.LongOutput != "" {
+					svc.LongOutput = prev.status.LongOutput
+					pre = nil
+				} else if prev.pre != nil && prev.pre.mode == domain.BrokLongOutputZstd && len(prev.pre.blob) > 0 {
+					pre = prev.pre
+				}
+			} else if prev.pre != nil && prev.pre.mode == domain.BrokLongOutputUnchanged {
+				if err := st.sealSegment(ctx); err != nil {
+					return err
+				}
 			}
 		}
 		st.svcs[k] = fencedService{status: svc, seq: seq, pre: pre}
@@ -392,25 +493,11 @@ func (st *brokBatchState) recordPerfdataBrok(b domain.Brok, src string, seq int6
 		srcPtr = &v
 	}
 	for idx, pt := range p.Points {
-		if pt.Time.IsZero() {
-			if !b.Timestamp.IsZero() {
-				pt.Time = b.Timestamp
-			} else if srcPtr != nil {
-				// Use deterministic epoch timestamp so idx_perfdata_points_brok_idemp
-				// deduplicates replays even when both point and brok timestamps are zero.
-				pt.Time = time.Unix(0, 0).UTC()
-				if st.zeroPerf.count == 0 {
-					st.zeroPerf.source = src
-					st.zeroPerf.epoch = st.epoch
-					st.zeroPerf.seq = seq
-					st.zeroPerf.host = pt.HostName
-					st.zeroPerf.svc = pt.ServiceDesc
-					st.zeroPerf.metric = pt.Metric
-				}
-				st.zeroPerf.count++
-			} else {
-				pt.Time = st.getFallbackNow()
-			}
+		if pt.Time.IsZero() && !b.Timestamp.IsZero() {
+			pt.Time = b.Timestamp
+		}
+		if err := validatePerfdataPoint(pt); err != nil {
+			return err
 		}
 		st.perfRows = append(st.perfRows, idempPerfPoint{
 			point:   pt,
@@ -423,25 +510,21 @@ func (st *brokBatchState) recordPerfdataBrok(b domain.Brok, src string, seq int6
 	return nil
 }
 
-func checkBrokCursorTx(ctx context.Context, tx pgx.Tx, schedulerName string, epoch, lastSeq int64) error {
-	var (
-		existingEpoch   int64
-		existingLastSeq int64
-	)
-	err := tx.QueryRow(ctx, "SELECT scheduler_epoch, last_seq FROM brok_cursors WHERE scheduler_name = $1 FOR UPDATE", schedulerName).Scan(&existingEpoch, &existingLastSeq)
+func lockBrokCursorTx(ctx context.Context, tx pgx.Tx, schedulerName string, epoch, lastSeq int64) (hasCursor bool, existingEpoch, existingLastSeq int64, err error) {
+	err = tx.QueryRow(ctx, "SELECT scheduler_epoch, last_seq FROM brok_cursors WHERE scheduler_name = $1 FOR UPDATE", schedulerName).Scan(&existingEpoch, &existingLastSeq)
 	if err == nil {
 		if existingEpoch > epoch {
-			return store.ErrStaleEpoch
+			return true, existingEpoch, existingLastSeq, store.ErrStaleEpoch
 		}
 		if existingEpoch == epoch && lastSeq < existingLastSeq {
-			return store.ErrStaleEpoch
+			return true, existingEpoch, existingLastSeq, store.ErrStaleEpoch
 		}
-		return nil
+		return true, existingEpoch, existingLastSeq, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return err
+		return false, 0, 0, err
 	}
-	return nil
+	return false, 0, 0, nil
 }
 
 func advanceBrokCursorTx(ctx context.Context, tx pgx.Tx, schedulerName string, epoch, lastSeq int64) error {
@@ -595,9 +678,7 @@ func applyOtherBroksTx(ctx context.Context, tx pgx.Tx, codecStore *Store, schedu
 	return nil
 }
 
-func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64, updateCursor bool) error {
-	// Pre-decode, validate, sample, and Zstd-encode all broks BEFORE opening the PostgreSQL
-	// transaction so ha_leases FOR SHARE and brok_cursors FOR UPDATE are never held during CPU work.
+func (s *Store) buildBatchState(ctx context.Context, schedulerName string, epoch int64, broks []domain.Brok) (*brokBatchState, error) {
 	st := &brokBatchState{
 		store:         s,
 		schedulerName: schedulerName,
@@ -607,86 +688,234 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 	}
 	for _, b := range broks {
 		if err := st.processBrok(ctx, b); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := st.sealSegment(ctx); err != nil {
-		return err
+		return nil, err
 	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	if ingestLeaseKey != "" {
-		if err := verifyLeaseForShareTx(ctx, tx, ingestLeaseKey, ingestLeaseEpoch); err != nil {
-			return err
-		}
-	}
-	if updateCursor {
-		if err := checkBrokCursorTx(ctx, tx, schedulerName, epoch, lastSeq); err != nil {
-			return err
-		}
-	}
-
-	for i := range st.segments {
-		seg := &st.segments[i]
-		if seg.initSync != nil {
-			if err := applyInitialSyncPreparedTx(ctx, tx, *seg.initSync, epoch, seg.initSeq, seg.initHosts, seg.initHostHot, seg.initSvcs, seg.initSvcHot); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := flushBrokHostsPreparedTx(ctx, tx, seg.hosts, seg.hostHot); err != nil {
-			return err
-		}
-		if err := flushBrokServicesPreparedTx(ctx, tx, seg.svcs, seg.svcHot); err != nil {
-			return err
-		}
-		if len(seg.perfRows) > 0 {
-			if err := insertIdempPerfdataTx(ctx, tx, seg.perfRows, st.fallbackNow); err != nil {
-				return err
-			}
-		}
-		if err := applyOtherBroksTx(ctx, tx, s, schedulerName, epoch, seg.other); err != nil {
-			return err
-		}
-	}
-	if updateCursor {
-		if err := advanceBrokCursorTx(ctx, tx, schedulerName, epoch, lastSeq); err != nil {
-			return err
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return err
-	}
-	if st.zeroPerf.count > 0 {
-		slog.Warn("idempotent perfdata points missing timestamp; using Unix epoch for deterministic dedup",
-			"count", st.zeroPerf.count,
-			"sample_source", st.zeroPerf.source,
-			"sample_epoch", st.zeroPerf.epoch,
-			"sample_seq", st.zeroPerf.seq,
-			"sample_host", st.zeroPerf.host,
-			"sample_service", st.zeroPerf.svc,
-			"sample_metric", st.zeroPerf.metric)
-	}
-	return nil
+	return st, nil
 }
 
-func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint, fallbackNow time.Time) error {
+func hasBroksAtOrBelowSeq(broks []domain.Brok, schedulerName string, existingLastSeq int64) bool {
+	if existingLastSeq <= 0 {
+		return false
+	}
+	for _, b := range broks {
+		if b.Seq > 0 && int64(b.Seq) <= existingLastSeq && (b.Source == "" || b.Source == schedulerName) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterBroksAfterSeq(broks []domain.Brok, schedulerName string, existingLastSeq int64) []domain.Brok {
+	out := make([]domain.Brok, 0, len(broks))
+	for _, b := range broks {
+		if b.Seq > 0 && int64(b.Seq) <= existingLastSeq && (b.Source == "" || b.Source == schedulerName) {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64, updateCursor bool) error {
+	for attempt := range 2 {
+		// Pre-decode, validate, sample, and Zstd-encode all broks BEFORE opening the PostgreSQL
+		// transaction so ha_leases FOR SHARE and brok_cursors FOR UPDATE are never held during CPU work.
+		st, err := s.buildBatchState(ctx, schedulerName, epoch, broks)
+		if err != nil {
+			return err
+		}
+		allPerf := st.allPerfPoints()
+		if len(allPerf) > 0 {
+			if err := s.ensurePerfdataPartitionsForPoints(ctx, allPerf); err != nil {
+				return err
+			}
+		}
+
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return mapPGError(err)
+		}
+
+		txErr := func() error {
+			if ingestLeaseKey != "" {
+				if err := verifyLeaseForShareTx(ctx, tx, ingestLeaseKey, ingestLeaseEpoch); err != nil {
+					return err
+				}
+			}
+			activeState := st
+			if updateCursor {
+				hasCursor, existingEpoch, existingLastSeq, err := lockBrokCursorTx(ctx, tx, schedulerName, epoch, lastSeq)
+				if err != nil {
+					return err
+				}
+				// Under brok_cursors FOR UPDATE at the same epoch, skip any already-committed
+				// broks (b.Seq <= existingLastSeq) so perfdata can be bulk-loaded directly via tx.CopyFrom.
+				if hasCursor && existingEpoch == epoch && hasBroksAtOrBelowSeq(broks, schedulerName, existingLastSeq) {
+					remaining := filterBroksAfterSeq(broks, schedulerName, existingLastSeq)
+					if len(remaining) == 0 {
+						return advanceBrokCursorTx(ctx, tx, schedulerName, epoch, lastSeq)
+					}
+					activeState, err = s.buildBatchState(ctx, schedulerName, epoch, remaining)
+					if err != nil {
+						return err
+					}
+				}
+			}
+
+			for i := range activeState.segments {
+				seg := &activeState.segments[i]
+				if seg.initSync != nil {
+					if err := applyInitialSyncPreparedTx(ctx, tx, *seg.initSync, epoch, seg.initSeq, seg.initHosts, seg.initHostHot, seg.initSvcs, seg.initSvcHot); err != nil {
+						return err
+					}
+					continue
+				}
+				if err := flushBrokHostsPreparedTx(ctx, tx, seg.hosts, seg.hostHot); err != nil {
+					return err
+				}
+				if err := flushBrokServicesPreparedTx(ctx, tx, seg.svcs, seg.svcHot); err != nil {
+					return err
+				}
+				if len(seg.perfRows) > 0 {
+					if updateCursor {
+						if err := insertCursorFencedPerfdataTx(ctx, tx, seg.perfRows); err != nil {
+							return err
+						}
+					} else {
+						if err := insertIdempPerfdataNoCursorTx(ctx, tx, seg.perfRows); err != nil {
+							return err
+						}
+					}
+				}
+				if err := applyOtherBroksTx(ctx, tx, s, schedulerName, epoch, seg.other); err != nil {
+					return err
+				}
+			}
+			if updateCursor {
+				if err := advanceBrokCursorTx(ctx, tx, schedulerName, epoch, lastSeq); err != nil {
+					return err
+				}
+			}
+			return nil
+		}()
+
+		if txErr != nil {
+			_ = tx.Rollback(ctx)
+			if isLongOutputDictFKViolation(txErr) {
+				missing, _ := s.evictMissingDicts(ctx, st.allUsedDictIDs())
+				for _, id := range missing {
+					if _, fromSidecar := st.sidecarDictIDs[id]; fromSidecar {
+						return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, id)
+					}
+				}
+				if attempt == 0 {
+					continue
+				}
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, txErr)
+			}
+			if isPartitionMissingError(txErr) && attempt == 0 && len(allPerf) > 0 {
+				s.forgetPartitionDays(collectPerfdataUTCDays(allPerf))
+				continue
+			}
+			return mapPGError(txErr)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return mapPGError(err)
+		}
+		return nil
+	}
+	return store.ErrLongOutputDesync
+}
+
+type intraBatchPerfKey struct {
+	timeUnixNano int64
+	source       string
+	epoch        int64
+	seq          int64
+	itemIdx      int
+}
+
+// insertCursorFencedPerfdataTx deduplicates any repeated idempotency keys within the same
+// batch in Go and bulk-inserts all perfdata directly into perfdata_points via tx.CopyFrom
+// (enabled by brok_cursors FOR UPDATE filtering out replayed sequences).
+func insertCursorFencedPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	pg := textenc.SanitizeUTF8
-	getFallback := func() time.Time {
-		if fallbackNow.IsZero() {
-			fallbackNow = time.Now().UTC()
+	seen := make(map[intraBatchPerfKey]struct{}, len(rows))
+	pts := make([]domain.PerfdataPoint, 0, len(rows))
+	for _, r := range rows {
+		if r.source != nil {
+			k := intraBatchPerfKey{
+				timeUnixNano: r.point.Time.UTC().UnixNano(),
+				source:       *r.source,
+				epoch:        r.epoch,
+				seq:          r.seq,
+				itemIdx:      r.itemIdx,
+			}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
 		}
-		return fallbackNow
+		pts = append(pts, r.point)
 	}
+	if err := validatePerfdataPoints(pts); err != nil {
+		return err
+	}
+	return insertPerfdataCopyTx(ctx, tx, pts)
+}
 
+type idempPerfCopySource struct {
+	rows []idempPerfPoint
+	idx  int
+	buf  [14]any
+}
+
+func (c *idempPerfCopySource) Next() bool {
+	c.idx++
+	return c.idx < len(c.rows)
+}
+
+func (c *idempPerfCopySource) Values() ([]any, error) {
+	r := c.rows[c.idx]
+	pg := textenc.SanitizeUTF8
+	c.buf[0] = r.point.Time.UTC()
+	c.buf[1] = pg(r.point.HostName)
+	c.buf[2] = pg(r.point.ServiceDesc)
+	c.buf[3] = pg(r.point.Metric)
+	c.buf[4] = r.point.Value
+	c.buf[5] = pg(r.point.UOM)
+	c.buf[6] = r.point.Warn
+	c.buf[7] = r.point.Crit
+	c.buf[8] = r.point.Min
+	c.buf[9] = r.point.Max
+	if r.source != nil {
+		c.buf[10] = pg(*r.source)
+		c.buf[11] = r.epoch
+		c.buf[12] = r.seq
+		c.buf[13] = r.itemIdx
+	} else {
+		c.buf[10] = nil
+		c.buf[11] = nil
+		c.buf[12] = nil
+		c.buf[13] = nil
+	}
+	return c.buf[:], nil
+}
+
+func (c *idempPerfCopySource) Err() error { return nil }
+
+// insertIdempPerfdataNoCursorTx handles cursorless ApplyBroksBatch (e.g. import-legacy-data)
+// without requiring the dropped 5-column idx_perfdata_points_brok_idemp B-tree.
+func insertIdempPerfdataNoCursorTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint) error {
+	if len(rows) == 0 {
+		return nil
+	}
 	var hasIdemp bool
 	rawPts := make([]domain.PerfdataPoint, len(rows))
 	for i, r := range rows {
@@ -702,55 +931,43 @@ func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint
 		return insertPerfdataTx(ctx, tx, rawPts)
 	}
 
-	n := len(rows)
-	times := make([]time.Time, n)
-	hosts := make([]string, n)
-	svcs := make([]string, n)
-	metrics := make([]string, n)
-	vals := make([]float64, n)
-	uoms := make([]string, n)
-	warns := make([]pgtype.Float8, n)
-	crits := make([]pgtype.Float8, n)
-	mins := make([]pgtype.Float8, n)
-	maxs := make([]pgtype.Float8, n)
-	sources := make([]pgtype.Text, n)
-	epochs := make([]pgtype.Int8, n)
-	seqs := make([]pgtype.Int8, n)
-	itemIdxs := make([]pgtype.Int4, n)
-
-	for i, r := range rows {
-		ts := r.point.Time
-		if ts.IsZero() {
-			if r.source != nil {
-				ts = time.Unix(0, 0).UTC()
-			} else {
-				ts = getFallback()
-			}
-		}
-		times[i] = ts
-		hosts[i] = pg(r.point.HostName)
-		svcs[i] = pg(r.point.ServiceDesc)
-		metrics[i] = pg(r.point.Metric)
-		vals[i] = r.point.Value
-		uoms[i] = pg(r.point.UOM)
-		if r.point.Warn != nil {
-			warns[i] = pgtype.Float8{Float64: *r.point.Warn, Valid: true}
-		}
-		if r.point.Crit != nil {
-			crits[i] = pgtype.Float8{Float64: *r.point.Crit, Valid: true}
-		}
-		if r.point.Min != nil {
-			mins[i] = pgtype.Float8{Float64: *r.point.Min, Valid: true}
-		}
-		if r.point.Max != nil {
-			maxs[i] = pgtype.Float8{Float64: *r.point.Max, Valid: true}
-		}
+	// Deduplicate within the batch first.
+	seen := make(map[intraBatchPerfKey]struct{}, len(rows))
+	deduped := make([]idempPerfPoint, 0, len(rows))
+	for _, r := range rows {
 		if r.source != nil {
-			sources[i] = pgtype.Text{String: pg(*r.source), Valid: true}
-			epochs[i] = pgtype.Int8{Int64: r.epoch, Valid: true}
-			seqs[i] = pgtype.Int8{Int64: r.seq, Valid: true}
-			itemIdxs[i] = pgtype.Int4{Int32: int32(r.itemIdx), Valid: true}
+			k := intraBatchPerfKey{
+				timeUnixNano: r.point.Time.UTC().UnixNano(),
+				source:       *r.source,
+				epoch:        r.epoch,
+				seq:          r.seq,
+				itemIdx:      r.itemIdx,
+			}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			seen[k] = struct{}{}
 		}
+		deduped = append(deduped, r)
+	}
+
+	if _, err := tx.Exec(ctx, `CREATE TEMP TABLE IF NOT EXISTS tmp_perfdata_idemp (LIKE perfdata_points) ON COMMIT DROP`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `TRUNCATE tmp_perfdata_idemp`); err != nil {
+		return err
+	}
+	src := &idempPerfCopySource{rows: deduped, idx: -1}
+	if _, err := tx.CopyFrom(
+		ctx,
+		pgx.Identifier{"tmp_perfdata_idemp"},
+		[]string{
+			"time", "host_name", "service_desc", "metric", "value", "uom", "warn", "crit", "min_val", "max_val",
+			"brok_source", "scheduler_epoch", "brok_seq", "brok_item_idx",
+		},
+		src,
+	); err != nil {
+		return err
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -758,17 +975,27 @@ func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint
 			time, host_name, service_desc, metric, value, uom, warn, crit, min_val, max_val,
 			brok_source, scheduler_epoch, brok_seq, brok_item_idx
 		)
-		SELECT * FROM UNNEST(
-			$1::timestamptz[], $2::text[], $3::text[], $4::text[], $5::double precision[],
-			$6::text[], $7::double precision[], $8::double precision[], $9::double precision[], $10::double precision[],
-			$11::text[], $12::bigint[], $13::bigint[], $14::int[]
-		)
-		ON CONFLICT (time, brok_source, scheduler_epoch, brok_seq, brok_item_idx) WHERE brok_source IS NOT NULL DO NOTHING
-	`, times, hosts, svcs, metrics, vals, uoms, warns, crits, mins, maxs, sources, epochs, seqs, itemIdxs); err != nil {
+		SELECT
+			t.time, t.host_name, t.service_desc, t.metric, t.value, t.uom, t.warn, t.crit, t.min_val, t.max_val,
+			t.brok_source, t.scheduler_epoch, t.brok_seq, t.brok_item_idx
+		FROM tmp_perfdata_idemp t
+		WHERE t.brok_source IS NULL
+		   OR NOT EXISTS (
+		       SELECT 1 FROM perfdata_points p
+		       WHERE p.host_name = t.host_name
+		         AND p.service_desc = t.service_desc
+		         AND p.metric = t.metric
+		         AND p.time = t.time
+		         AND p.brok_source = t.brok_source
+		         AND p.scheduler_epoch = t.scheduler_epoch
+		         AND p.brok_seq = t.brok_seq
+		         AND p.brok_item_idx = t.brok_item_idx
+		   )
+	`); err != nil {
 		return err
 	}
 
-	return upsertMetricCatalogTx(ctx, tx, rawPts, getFallback())
+	return upsertMetricCatalogTx(ctx, tx, rawPts, time.Now().UTC())
 }
 
 // txBrokTarget implements store.BrokTarget and store.InitialSyncApplier scoped to an active pgx.Tx.
@@ -867,12 +1094,11 @@ func (t *txBrokTarget) InsertPerfdata(ctx context.Context, points []domain.Perfd
 	}
 	rows := make([]idempPerfPoint, len(points))
 	for i, pt := range points {
-		if pt.Time.IsZero() {
-			if !t.brokTime.IsZero() {
-				pt.Time = t.brokTime
-			} else {
-				pt.Time = time.Unix(0, 0).UTC()
-			}
+		if pt.Time.IsZero() && !t.brokTime.IsZero() {
+			pt.Time = t.brokTime
+		}
+		if err := validatePerfdataPoint(pt); err != nil {
+			return err
 		}
 		rows[i] = idempPerfPoint{
 			point:   pt,
@@ -882,7 +1108,7 @@ func (t *txBrokTarget) InsertPerfdata(ctx context.Context, points []domain.Perfd
 			itemIdx: i,
 		}
 	}
-	return insertIdempPerfdataTx(ctx, t.tx, rows, t.brokTime)
+	return insertIdempPerfdataNoCursorTx(ctx, t.tx, rows)
 }
 
 func (t *txBrokTarget) UpsertDowntime(ctx context.Context, d domain.Downtime) error {

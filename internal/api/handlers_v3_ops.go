@@ -399,6 +399,7 @@ func (s *Server) handleRawExternalCommand(w http.ResponseWriter, r *http.Request
 			ServiceDesc: cmd.ServiceDesc,
 			ExitCode:    cmd.ExitCode,
 			Output:      cmd.Output,
+			LongOutput:  cmd.LongOutput,
 			PerfdataRaw: cmd.PerfdataRaw,
 			Author:      actor,
 		}); err != nil {
@@ -467,6 +468,7 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 		HistoryDays      int `json:"history_days"`
 		NotificationDays int `json:"notification_days"`
 		AuditDays        int `json:"audit_days"`
+		CommentsDays     int `json:"comments_days"`
 	}
 	if r.Body != nil {
 		if err := decodeJSONWithWriter(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
@@ -486,6 +488,7 @@ func (s *Server) handleMaintenancePrune(w http.ResponseWriter, r *http.Request) 
 		{"history_days", req.HistoryDays, &policy.HistoryDays},
 		{"notification_days", req.NotificationDays, &policy.NotificationDays},
 		{"audit_days", req.AuditDays, &policy.AuditDays},
+		{"comments_days", req.CommentsDays, &policy.CommentsDays},
 	}
 	for _, ov := range overrides {
 		if ov.val < 0 {

@@ -143,6 +143,7 @@ func Compile(t domain.Trigger) (*CompiledTrigger, error) {
 			return nil, fmt.Errorf("invalid add_metric value %q: %w", t.Value, err)
 		}
 		ct.AddMetrics = metrics
+		ct.AddMetricsRaw = formatPerfMetrics(metrics)
 	case ActionSetBusinessImpact:
 		bi, err := strconv.Atoi(strings.TrimSpace(t.Value))
 		if err != nil || bi < int(domain.ImpactMinimal) || bi > int(domain.ImpactCritical) {
@@ -211,6 +212,7 @@ func EvaluateCompiled(triggers []*CompiledTrigger, input EvalInput) EvalOutput {
 		ExitCode:       cur.ExitCode,
 		Output:         cur.Output,
 		Perfdata:       input.Perfdata,
+		PerfdataRaw:    input.PerfdataRaw,
 		BusinessImpact: cur.BusinessImpact,
 	}
 	perfCloned := false
@@ -247,6 +249,15 @@ func EvaluateCompiled(triggers []*CompiledTrigger, input EvalInput) EvalOutput {
 				}
 				out.Perfdata = append(out.Perfdata, domain.ClonePerfMetrics(ct.AddMetrics)...)
 				cur.Perfdata = out.Perfdata
+				if ct.AddMetricsRaw != "" {
+					trimmed := strings.TrimSpace(out.PerfdataRaw)
+					if trimmed == "" {
+						out.PerfdataRaw = ct.AddMetricsRaw
+					} else {
+						out.PerfdataRaw = trimmed + " " + ct.AddMetricsRaw
+					}
+					cur.PerfdataRaw = out.PerfdataRaw
+				}
 			}
 		case ActionSetBusinessImpact:
 			if ct.BIValid {
@@ -336,4 +347,67 @@ func parseTriggerMetrics(target, value string) ([]domain.PerfMetric, error) {
 		return nil, fmt.Errorf("no perfdata metrics parsed from %q", raw)
 	}
 	return metrics, nil
+}
+
+// formatPerfMetrics formats metrics into canonical Nagios Plugin Development Guidelines
+// perfdata tokens so $HOSTPERFDATA$/$SERVICEPERFDATA$ stay aligned with Perfdata.
+func formatPerfMetrics(metrics []domain.PerfMetric) string {
+	if len(metrics) == 0 {
+		return ""
+	}
+	if len(metrics) == 1 {
+		return formatPerfMetric(metrics[0])
+	}
+	var sb strings.Builder
+	for i, m := range metrics {
+		if i > 0 {
+			sb.WriteByte(' ')
+		}
+		sb.WriteString(formatPerfMetric(m))
+	}
+	return sb.String()
+}
+
+func formatPerfMetric(m domain.PerfMetric) string {
+	var sb strings.Builder
+	if strings.ContainsAny(m.Label, " \t='\"") {
+		sb.WriteByte('\'')
+		sb.WriteString(strings.ReplaceAll(m.Label, "'", "''"))
+		sb.WriteByte('\'')
+	} else {
+		sb.WriteString(m.Label)
+	}
+	sb.WriteByte('=')
+	sb.WriteString(strconv.FormatFloat(m.Value, 'g', -1, 64))
+	sb.WriteString(m.UOM)
+
+	warnStr := m.WarnRaw
+	if warnStr == "" && m.Warn != nil {
+		warnStr = strconv.FormatFloat(*m.Warn, 'g', -1, 64)
+	}
+	critStr := m.CritRaw
+	if critStr == "" && m.Crit != nil {
+		critStr = strconv.FormatFloat(*m.Crit, 'g', -1, 64)
+	}
+	minStr := ""
+	if m.Min != nil {
+		minStr = strconv.FormatFloat(*m.Min, 'g', -1, 64)
+	}
+	maxStr := ""
+	if m.Max != nil {
+		maxStr = strconv.FormatFloat(*m.Max, 'g', -1, 64)
+	}
+
+	fields := [4]string{warnStr, critStr, minStr, maxStr}
+	last := -1
+	for i, f := range fields {
+		if f != "" {
+			last = i
+		}
+	}
+	for i := 0; i <= last; i++ {
+		sb.WriteByte(';')
+		sb.WriteString(fields[i])
+	}
+	return sb.String()
 }

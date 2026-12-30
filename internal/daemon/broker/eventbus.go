@@ -89,29 +89,50 @@ func (d *Daemon) fanoutLocal(ev StreamEvent) {
 		return
 	}
 	d.subMu.RLock()
-	defer d.subMu.RUnlock()
 	if d.subsClosed {
+		d.subMu.RUnlock()
 		return
 	}
+	var overflowed []chan StreamEvent
 	for ch := range d.subscribers {
 		select {
 		case ch <- ev:
 		default:
 			d.localSSEDropped.Add(1)
+			overflowed = append(overflowed, ch)
 		}
 	}
+	d.subMu.RUnlock()
+	if len(overflowed) == 0 {
+		return
+	}
+	// Evict and close overflowing slow subscriber channels cleanly so upstream SSE
+	// consumers (e.g. api.sseHub.onUpstreamClosed) mark a subscription gap and
+	// trigger a resync instead of silently losing state events.
+	d.subMu.Lock()
+	for _, ch := range overflowed {
+		if _, ok := d.subscribers[ch]; ok {
+			delete(d.subscribers, ch)
+			d.subCount.Add(-1)
+			close(ch)
+		}
+	}
+	d.subMu.Unlock()
 }
 
-// publish fans out ev immediately to local SSE subscribers (all brok types) and
-// asynchronously enqueues eligible events onto the bounded EventBus coalescing queue.
+// publish fans out ev immediately to local SSE subscribers and asynchronously
+// enqueues eligible events onto the bounded EventBus coalescing queue.
+// BrokPerfdata is consistently omitted from both local SSE and EventBus across
+// all Brokers so HA Brokers deliver identical streams and perfdata bursts never
+// evict state events or overflow subscriber channels.
 // BrokInitialSync emits a compact resync_object marker to peers instead of the full snapshot.
 // When the queue overflows, a resync_object marker is scheduled so peer Brokers can resync.
 func (d *Daemon) publish(ev StreamEvent) {
-	d.fanoutLocal(ev)
-	if d.store == nil {
+	if ev.Type == string(domain.BrokPerfdata) {
 		return
 	}
-	if ev.Type == string(domain.BrokPerfdata) {
+	d.fanoutLocal(ev)
+	if d.store == nil {
 		return
 	}
 	if ev.Type == string(domain.BrokInitialSync) {

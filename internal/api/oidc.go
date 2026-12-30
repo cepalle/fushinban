@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -273,6 +274,7 @@ type oidcAuthState struct {
 	codeVerifier  string
 	nonce         string
 	cookieBinding string
+	returnTo      string
 	expiresAt     time.Time
 }
 
@@ -430,10 +432,17 @@ func (p *OIDCProvider) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	rawReturnTo := r.URL.Query().Get("returnTo")
+	if strings.TrimSpace(rawReturnTo) == "" {
+		rawReturnTo = r.URL.Query().Get("return_to")
+	}
+	returnTo := sanitizeOIDCReturnTo(rawReturnTo)
+
 	if err := p.storeState(r.Context(), state, oidcAuthState{
 		codeVerifier:  codeVerifier,
 		nonce:         nonce,
 		cookieBinding: cookieBinding,
+		returnTo:      returnTo,
 		expiresAt:     p.nowFn().Add(p.stateTTL),
 	}); err != nil {
 		p.logger.Error("oidc persist state failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
@@ -529,7 +538,7 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 			writeProblemReq(w, r, http.StatusBadRequest, "invalid_form", "invalid OIDC callback form payload")
 			return
 		}
-		params = r.Form
+		params = r.PostForm
 	}
 
 	if errCode := sanitizeOIDCErrorCode(params.Get("error")); errCode != "" {
@@ -600,7 +609,8 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	if len(groups) == 0 && len(claims.Roles) > 0 {
 		groups = claims.Roles
 	}
-	if len(groups) == 0 && strings.TrimSpace(doc.UserInfoEndpoint) != "" && strings.TrimSpace(tokResp.AccessToken) != "" {
+	needsGroupLookup := len(p.cfg.AdminGroups) > 0 || len(p.cfg.OperatorGroups) > 0
+	if needsGroupLookup && len(groups) == 0 && strings.TrimSpace(doc.UserInfoEndpoint) != "" && strings.TrimSpace(tokResp.AccessToken) != "" {
 		if uiGroups, uiErr := p.fetchUserInfoGroups(r.Context(), doc.UserInfoEndpoint, tokResp.AccessToken, claims.Sub); uiErr != nil {
 			if errors.Is(uiErr, errOIDCSubjectMismatch) {
 				p.logger.Warn("oidc userinfo subject mismatch", "request_id", RequestIDFromContext(r.Context()), "err", uiErr)
@@ -677,15 +687,61 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	http.Redirect(w, r, "/", http.StatusFound)
+	http.Redirect(w, r, sanitizeOIDCReturnTo(stateEntry.returnTo), http.StatusFound)
+}
+
+func encodeOIDCCookieBinding(binding, returnTo string) string {
+	safe := sanitizeOIDCReturnTo(returnTo)
+	if safe == "/" {
+		return binding
+	}
+	return binding + "." + base64.RawURLEncoding.EncodeToString([]byte(safe))
+}
+
+func decodeOIDCCookieBinding(stored string) (binding, returnTo string) {
+	b, enc, hasReturnTo := strings.Cut(stored, ".")
+	if !hasReturnTo || enc == "" {
+		return b, "/"
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(enc)
+	if err != nil {
+		return b, "/"
+	}
+	return b, sanitizeOIDCReturnTo(string(raw))
+}
+
+func sanitizeOIDCReturnTo(raw string) string {
+	const maxReturnToLen = 512
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > maxReturnToLen {
+		return "/"
+	}
+	if !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, `/\`) || strings.ContainsRune(trimmed, '\\') {
+		return "/"
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] < 0x20 || trimmed[i] == 0x7f {
+			return "/"
+		}
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme != "" || u.Host != "" || u.User != nil {
+		return "/"
+	}
+	p := u.Path
+	if p == "/login" || strings.HasPrefix(p, "/login/") || p == "/api" || strings.HasPrefix(p, "/api/") {
+		return "/"
+	}
+	return trimmed
 }
 
 func (p *OIDCProvider) storeState(ctx context.Context, state string, entry oidcAuthState) error {
+	entry.returnTo = sanitizeOIDCReturnTo(entry.returnTo)
 	if p.stateStore != nil {
 		return p.stateStore.SaveOIDCState(ctx, state, OIDCAuthStateData{
 			CodeVerifier:  entry.codeVerifier,
 			Nonce:         entry.nonce,
-			CookieBinding: entry.cookieBinding,
+			CookieBinding: encodeOIDCCookieBinding(entry.cookieBinding, entry.returnTo),
 			ExpiresAt:     entry.expiresAt,
 		})
 	}
@@ -724,10 +780,12 @@ func (p *OIDCProvider) consumeState(ctx context.Context, state string) (oidcAuth
 		if !p.nowFn().Before(data.ExpiresAt) {
 			return oidcAuthState{}, false, nil
 		}
+		binding, returnTo := decodeOIDCCookieBinding(data.CookieBinding)
 		return oidcAuthState{
 			codeVerifier:  data.CodeVerifier,
 			nonce:         data.Nonce,
-			cookieBinding: data.CookieBinding,
+			cookieBinding: binding,
+			returnTo:      returnTo,
 			expiresAt:     data.ExpiresAt,
 		}, true, nil
 	}
@@ -1229,14 +1287,36 @@ func (p *OIDCProvider) mapGroupsToRole(groups []string) string {
 	return p.cfg.DefaultRole
 }
 
+func (p *OIDCProvider) syncExistingOIDCUser(ctx context.Context, existing *store.User, role, displayName string) (*store.User, error) {
+	if existing.Role == role && (displayName == "" || existing.DisplayName == displayName) {
+		return existing, nil
+	}
+	updated, err := p.store.UpdateUser(ctx, existing.ID, role, displayName, "")
+	if err == nil {
+		return updated, nil
+	}
+	if !errors.Is(err, store.ErrLastAdmin) {
+		return nil, err
+	}
+	p.logger.Warn("oidc role sync preserved admin role for sole remaining admin",
+		"request_id", RequestIDFromContext(ctx),
+		"user_id", existing.ID,
+		"username", existing.Username,
+		"requested_role", role,
+	)
+	if displayName != "" && existing.DisplayName != displayName {
+		if renamed, renErr := p.store.UpdateUser(ctx, existing.ID, existing.Role, displayName, ""); renErr == nil {
+			return renamed, nil
+		}
+	}
+	return existing, nil //nolint:nilerr // intentionally preserve sole admin role rather than failing OIDC login on ErrLastAdmin
+}
+
 func (p *OIDCProvider) provisionOrUpdateUser(ctx context.Context, issuer, subject, username, displayName, role string) (*store.User, error) {
 	if oidcStore, ok := p.store.(OIDCUserStore); ok && issuer != "" && subject != "" {
 		existing, err := oidcStore.GetUserByOIDC(ctx, issuer, subject)
 		if err == nil && existing != nil {
-			if existing.Role != role || (displayName != "" && existing.DisplayName != displayName) {
-				return p.store.UpdateUser(ctx, existing.ID, role, displayName, "")
-			}
-			return existing, nil
+			return p.syncExistingOIDCUser(ctx, existing, role, displayName)
 		}
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
@@ -1273,10 +1353,7 @@ func (p *OIDCProvider) provisionOrUpdateUser(ctx context.Context, issuer, subjec
 	if existing.PasswordHash != oidcPasswordPlaceholder {
 		return nil, errOIDCAccountConflict
 	}
-	if existing.Role != role || (displayName != "" && existing.DisplayName != displayName) {
-		return p.store.UpdateUser(ctx, existing.ID, role, displayName, "")
-	}
-	return existing, nil
+	return p.syncExistingOIDCUser(ctx, existing, role, displayName)
 }
 
 func matchJWKs(keys []oidcJWK, kty, alg, kid string) []oidcJWK {
@@ -1396,9 +1473,59 @@ func hasGroupMatch(userGroups, targetGroups []string) bool {
 	return false
 }
 
+// wantsJSONResponse parses RFC 9110 Accept media-type quality weights so browser
+// headers (e.g. "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8")
+// prefer HTML 302 redirects instead of dumping raw JSON + JWT into the browser.
 func wantsJSONResponse(r *http.Request) bool {
-	accept := strings.ToLower(r.Header.Get("Accept"))
-	return strings.Contains(accept, "application/json")
+	values := r.Header.Values("Accept")
+	if len(values) == 0 {
+		return false
+	}
+	jsonQ := -1.0
+	htmlQ := -1.0
+	for _, hdr := range values {
+		for _, part := range strings.Split(hdr, ",") {
+			segs := strings.Split(part, ";")
+			mediaType := strings.ToLower(strings.TrimSpace(segs[0]))
+			if mediaType == "" {
+				continue
+			}
+			q := 1.0
+			valid := true
+			for _, param := range segs[1:] {
+				k, v, ok := strings.Cut(param, "=")
+				if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+					continue
+				}
+				parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+				if err != nil || math.IsNaN(parsed) || parsed < 0 || parsed > 1 {
+					valid = false
+					break
+				}
+				q = parsed
+			}
+			if !valid {
+				continue
+			}
+			switch {
+			case mediaType == "application/json" || (strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")):
+				if q > jsonQ {
+					jsonQ = q
+				}
+			case mediaType == "text/html" || mediaType == "application/xhtml+xml":
+				if q > htmlQ {
+					htmlQ = q
+				}
+			}
+		}
+	}
+	if jsonQ <= 0 {
+		return false
+	}
+	if htmlQ > 0 && htmlQ >= jsonQ {
+		return false
+	}
+	return true
 }
 
 func randomURLToken(numBytes int) (string, error) {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -18,10 +19,13 @@ import (
 )
 
 func (s *Store) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
-	return upsertDowntimeExec(ctx, s.pool.Exec, d)
+	return mapPGError(upsertDowntimeExec(ctx, s.pool.Exec, d))
 }
 
 func upsertDowntimeExec(ctx context.Context, execFn execFunc, d domain.Downtime) error {
+	if !d.EndTime.After(d.StartTime) {
+		return fmt.Errorf("%w: downtime end_time must be after start_time", store.ErrValidation)
+	}
 	created := d.CreatedAt
 	if created.IsZero() {
 		created = time.Now().UTC()
@@ -34,7 +38,7 @@ func upsertDowntimeExec(ctx context.Context, execFn execFunc, d domain.Downtime)
 			active=EXCLUDED.active, cancelled=EXCLUDED.cancelled,
 			start_time=EXCLUDED.start_time, end_time=EXCLUDED.end_time, comment=EXCLUDED.comment
 	`, pg(d.ID), string(d.ObjectType), pg(d.HostName), pg(d.ServiceDesc), pg(d.Author), pg(d.Comment), d.StartTime, d.EndTime, d.Active, d.Cancelled, created)
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string, activeOnly bool) ([]domain.Downtime, error) {
@@ -58,11 +62,11 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
-	sql += " ORDER BY start_time DESC, id ASC"
+	sql += " ORDER BY start_time DESC, id ASC LIMIT " + arg(store.DefaultMaxOperationalListRows)
 
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 	var out []domain.Downtime
@@ -75,7 +79,7 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 		d.ObjectType = domain.ObjectType(obj)
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	return out, mapPGError(rows.Err())
 }
 
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
@@ -117,11 +121,11 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
-	sql += " ORDER BY created_at DESC, id ASC"
+	sql += " ORDER BY created_at DESC, id ASC LIMIT " + arg(store.DefaultMaxOperationalListRows)
 
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 	var out []domain.Acknowledgement
@@ -178,11 +182,11 @@ func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) 
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
-	sql += " ORDER BY created_at DESC, id ASC"
+	sql += " ORDER BY created_at DESC, id ASC LIMIT " + arg(store.DefaultMaxOperationalListRows)
 
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 	var out []domain.Comment
@@ -348,6 +352,11 @@ func (s *Store) LoadRetentionSidecar(ctx context.Context, hostNames []string) (d
 	return s.loadRetention(ctx, hostNames, true)
 }
 
+const (
+	retentionLoadStatementTimeout = "120s"
+	retentionHostChunkSize        = 2000
+)
+
 func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar bool) (domain.RetentionSnapshot, error) {
 	var snap domain.RetentionSnapshot
 
@@ -356,224 +365,259 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
-		return snap, err
+		return snap, mapPGError(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	cleanHosts := make([]string, len(hostNames))
-	for i, h := range hostNames {
-		cleanHosts[i] = textenc.SanitizeUTF8(h)
+	// Large failover hydrations may scan tens of thousands of hosts/services; grant a
+	// dedicated transaction-local timeout so normal 30s API limits do not abort recovery.
+	if _, err := tx.Exec(ctx, "SET LOCAL statement_timeout = '"+retentionLoadStatementTimeout+"'"); err != nil {
+		return snap, mapPGError(err)
 	}
-	var rows pgx.Rows
-	if len(cleanHosts) > 0 {
-		rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = ANY($1) ORDER BY hs.name ASC", cleanHosts)
+
+	var hostChunks [][]string
+	if len(hostNames) > 0 {
+		cleanHosts := sortedUnique(hostNames)
+		for start := 0; start < len(cleanHosts); start += retentionHostChunkSize {
+			end := min(start+retentionHostChunkSize, len(cleanHosts))
+			hostChunks = append(hostChunks, cleanHosts[start:end])
+		}
 	} else {
-		rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" ORDER BY hs.name ASC")
+		hostChunks = [][]string{nil}
 	}
-	if err != nil {
-		return snap, err
+
+	var rawHosts []rawHostRow
+	for _, chunk := range hostChunks {
+		var rows pgx.Rows
+		if len(chunk) > 0 {
+			rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" WHERE hs.name = ANY($1) ORDER BY hs.name ASC", chunk)
+		} else {
+			rows, err = tx.Query(ctx, "SELECT "+hostSelectCols+hostFromSQL+" ORDER BY hs.name ASC")
+		}
+		if err != nil {
+			return snap, mapPGError(err)
+		}
+		chunkRaw, scanErr := scanRawHostsFromQuery(rows)
+		if scanErr != nil {
+			return snap, mapPGError(scanErr)
+		}
+		rawHosts = append(rawHosts, chunkRaw...)
 	}
 	if sidecar {
-		var rawH []rawHostRow
-		for rows.Next() {
-			rh, scanErr := scanHostRaw(rows)
-			if scanErr != nil {
-				rows.Close()
-				return snap, scanErr
-			}
-			rawH = append(rawH, rh)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return snap, err
-		}
-		rows.Close()
-		if len(rawH) > 0 {
-			snap.Hosts = make([]domain.HostStatus, len(rawH))
+		if len(rawHosts) > 0 {
+			snap.Hosts = make([]domain.HostStatus, len(rawHosts))
 			var hostSC []domain.LongOutputSidecar
-			for i := range rawH {
-				snap.Hosts[i] = rawH[i].host
-				if len(rawH[i].blob) > 0 {
+			for i := range rawHosts {
+				snap.Hosts[i] = rawHosts[i].host
+				if len(rawHosts[i].blob) > 0 {
 					if hostSC == nil {
-						hostSC = make([]domain.LongOutputSidecar, len(rawH))
+						hostSC = make([]domain.LongOutputSidecar, len(rawHosts))
 					}
 					hostSC[i] = domain.LongOutputSidecar{
 						Mode:   domain.BrokLongOutputZstd,
-						DictID: rawH[i].dictID,
-						SHA256: rawH[i].sha,
-						Blob:   rawH[i].blob,
+						DictID: rawHosts[i].dictID,
+						SHA256: rawHosts[i].sha,
+						Blob:   rawHosts[i].blob,
 					}
 				}
 			}
 			snap.HostLongSidecars = hostSC
 		}
 	} else {
-		hosts, scanErr := scanHostsFromQuery(ctx, tx, s.outputCodec, rows)
-		if scanErr != nil {
-			return snap, scanErr
+		hosts, hydrateErr := hydrateHostsLongOutputs(ctx, tx, s.outputCodec, rawHosts)
+		if hydrateErr != nil {
+			return snap, mapPGError(hydrateErr)
 		}
 		snap.Hosts = hosts
 	}
 
-	if len(cleanHosts) > 0 {
-		rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = ANY($1) ORDER BY ss.host_name ASC, ss.description ASC", cleanHosts)
-	} else {
-		rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" ORDER BY ss.host_name ASC, ss.description ASC")
-	}
-	if err != nil {
-		return snap, err
+	var rawSvcs []rawServiceRow
+	for _, chunk := range hostChunks {
+		var rows pgx.Rows
+		if len(chunk) > 0 {
+			rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" WHERE ss.host_name = ANY($1) ORDER BY ss.host_name ASC, ss.description ASC", chunk)
+		} else {
+			rows, err = tx.Query(ctx, "SELECT "+serviceSelectCols+serviceFromSQL+" ORDER BY ss.host_name ASC, ss.description ASC")
+		}
+		if err != nil {
+			return snap, mapPGError(err)
+		}
+		chunkRaw, scanErr := scanRawServicesFromQuery(rows)
+		if scanErr != nil {
+			return snap, mapPGError(scanErr)
+		}
+		rawSvcs = append(rawSvcs, chunkRaw...)
 	}
 	if sidecar {
-		var rawS []rawServiceRow
-		for rows.Next() {
-			rs, scanErr := scanServiceRaw(rows)
-			if scanErr != nil {
-				rows.Close()
-				return snap, scanErr
-			}
-			rawS = append(rawS, rs)
-		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return snap, err
-		}
-		rows.Close()
-		if len(rawS) > 0 {
-			snap.Services = make([]domain.ServiceStatus, len(rawS))
+		if len(rawSvcs) > 0 {
+			snap.Services = make([]domain.ServiceStatus, len(rawSvcs))
 			var svcSC []domain.LongOutputSidecar
-			for i := range rawS {
-				snap.Services[i] = rawS[i].svc
-				if len(rawS[i].blob) > 0 {
+			for i := range rawSvcs {
+				snap.Services[i] = rawSvcs[i].svc
+				if len(rawSvcs[i].blob) > 0 {
 					if svcSC == nil {
-						svcSC = make([]domain.LongOutputSidecar, len(rawS))
+						svcSC = make([]domain.LongOutputSidecar, len(rawSvcs))
 					}
 					svcSC[i] = domain.LongOutputSidecar{
 						Mode:   domain.BrokLongOutputZstd,
-						DictID: rawS[i].dictID,
-						SHA256: rawS[i].sha,
-						Blob:   rawS[i].blob,
+						DictID: rawSvcs[i].dictID,
+						SHA256: rawSvcs[i].sha,
+						Blob:   rawSvcs[i].blob,
 					}
 				}
 			}
 			snap.ServiceLongSidecars = svcSC
 		}
 	} else {
-		svcs, scanErr := scanServicesFromQuery(ctx, tx, s.outputCodec, rows)
-		if scanErr != nil {
-			return snap, scanErr
+		svcs, hydrateErr := hydrateServicesLongOutputs(ctx, tx, s.outputCodec, rawSvcs)
+		if hydrateErr != nil {
+			return snap, mapPGError(hydrateErr)
 		}
 		snap.Services = svcs
 	}
 
-	if len(cleanHosts) > 0 {
-		rows, err = tx.Query(ctx, `
-			SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
-			FROM downtimes
-			WHERE cancelled = FALSE AND end_time > NOW() AND host_name = ANY($1)
-			ORDER BY start_time DESC, id ASC
-		`, cleanHosts)
-	} else {
-		rows, err = tx.Query(ctx, `
-			SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
-			FROM downtimes
-			WHERE cancelled = FALSE AND end_time > NOW()
-			ORDER BY start_time DESC, id ASC
-		`)
-	}
-	if err != nil {
-		return snap, err
-	}
-	for rows.Next() {
-		var d domain.Downtime
-		var obj string
-		if scanErr := rows.Scan(&d.ID, &obj, &d.HostName, &d.ServiceDesc, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt); scanErr != nil {
-			rows.Close()
-			return snap, scanErr
+	for _, chunk := range hostChunks {
+		var rows pgx.Rows
+		if len(chunk) > 0 {
+			rows, err = tx.Query(ctx, `
+				SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
+				FROM downtimes
+				WHERE cancelled = FALSE AND end_time > NOW() AND host_name = ANY($1)
+				ORDER BY start_time DESC, id ASC
+			`, chunk)
+		} else {
+			rows, err = tx.Query(ctx, `
+				SELECT id, object_type, host_name, service_desc, author, comment, start_time, end_time, active, cancelled, created_at
+				FROM downtimes
+				WHERE cancelled = FALSE AND end_time > NOW()
+				ORDER BY start_time DESC, id ASC
+			`)
 		}
-		d.ObjectType = domain.ObjectType(obj)
-		snap.Downtimes = append(snap.Downtimes, d)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return snap, err
-	}
-	rows.Close()
-
-	if len(cleanHosts) > 0 {
-		rows, err = tx.Query(ctx, `
-			SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
-			FROM acknowledgements
-			WHERE active = TRUE AND (expires_at IS NULL OR expires_at > NOW()) AND host_name = ANY($1)
-			ORDER BY created_at DESC, id ASC
-		`, cleanHosts)
-	} else {
-		rows, err = tx.Query(ctx, `
-			SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
-			FROM acknowledgements
-			WHERE active = TRUE AND (expires_at IS NULL OR expires_at > NOW())
-			ORDER BY created_at DESC, id ASC
-		`)
-	}
-	if err != nil {
-		return snap, err
-	}
-	for rows.Next() {
-		var a domain.Acknowledgement
-		var obj string
-		if scanErr := rows.Scan(&a.ID, &obj, &a.HostName, &a.ServiceDesc, &a.Author, &a.Comment, &a.Sticky, &a.Persistent, &a.Notify, &a.Active, &a.CreatedAt, &a.ExpiresAt); scanErr != nil {
-			rows.Close()
-			return snap, scanErr
+		if err != nil {
+			return snap, mapPGError(err)
 		}
-		a.ObjectType = domain.ObjectType(obj)
-		snap.Acknowledgements = append(snap.Acknowledgements, a)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return snap, err
-	}
-	rows.Close()
-
-	if len(cleanHosts) > 0 {
-		rows, err = tx.Query(ctx, `
-			SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
-			FROM comments
-			WHERE host_name = ANY($1)
-			ORDER BY created_at DESC, id ASC
-		`, cleanHosts)
-	} else {
-		rows, err = tx.Query(ctx, `
-			SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
-			FROM comments
-			ORDER BY created_at DESC, id ASC
-		`)
-	}
-	if err != nil {
-		return snap, err
-	}
-	for rows.Next() {
-		var c domain.Comment
-		var obj string
-		if scanErr := rows.Scan(&c.ID, &obj, &c.HostName, &c.ServiceDesc, &c.Author, &c.Content, &c.Persistent, &c.CreatedAt); scanErr != nil {
-			rows.Close()
-			return snap, scanErr
+		for rows.Next() {
+			var d domain.Downtime
+			var obj string
+			if scanErr := rows.Scan(&d.ID, &obj, &d.HostName, &d.ServiceDesc, &d.Author, &d.Comment, &d.StartTime, &d.EndTime, &d.Active, &d.Cancelled, &d.CreatedAt); scanErr != nil {
+				rows.Close()
+				return snap, scanErr
+			}
+			d.ObjectType = domain.ObjectType(obj)
+			snap.Downtimes = append(snap.Downtimes, d)
 		}
-		c.ObjectType = domain.ObjectType(obj)
-		snap.Comments = append(snap.Comments, c)
-	}
-	if err := rows.Err(); err != nil {
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return snap, mapPGError(err)
+		}
 		rows.Close()
-		return snap, err
 	}
-	rows.Close()
+	if len(hostChunks) > 1 && len(snap.Downtimes) > 1 {
+		sort.Slice(snap.Downtimes, func(i, j int) bool {
+			if !snap.Downtimes[i].StartTime.Equal(snap.Downtimes[j].StartTime) {
+				return snap.Downtimes[i].StartTime.After(snap.Downtimes[j].StartTime)
+			}
+			return snap.Downtimes[i].ID < snap.Downtimes[j].ID
+		})
+	}
 
-	rows, err = tx.Query(ctx, `
+	for _, chunk := range hostChunks {
+		var rows pgx.Rows
+		if len(chunk) > 0 {
+			rows, err = tx.Query(ctx, `
+				SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
+				FROM acknowledgements
+				WHERE active = TRUE AND (expires_at IS NULL OR expires_at > NOW()) AND host_name = ANY($1)
+				ORDER BY created_at DESC, id ASC
+			`, chunk)
+		} else {
+			rows, err = tx.Query(ctx, `
+				SELECT id, object_type, host_name, service_desc, author, comment, sticky, persistent, notify, active, created_at, expires_at
+				FROM acknowledgements
+				WHERE active = TRUE AND (expires_at IS NULL OR expires_at > NOW())
+				ORDER BY created_at DESC, id ASC
+			`)
+		}
+		if err != nil {
+			return snap, mapPGError(err)
+		}
+		for rows.Next() {
+			var a domain.Acknowledgement
+			var obj string
+			if scanErr := rows.Scan(&a.ID, &obj, &a.HostName, &a.ServiceDesc, &a.Author, &a.Comment, &a.Sticky, &a.Persistent, &a.Notify, &a.Active, &a.CreatedAt, &a.ExpiresAt); scanErr != nil {
+				rows.Close()
+				return snap, scanErr
+			}
+			a.ObjectType = domain.ObjectType(obj)
+			snap.Acknowledgements = append(snap.Acknowledgements, a)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return snap, mapPGError(err)
+		}
+		rows.Close()
+	}
+	if len(hostChunks) > 1 && len(snap.Acknowledgements) > 1 {
+		sort.Slice(snap.Acknowledgements, func(i, j int) bool {
+			if !snap.Acknowledgements[i].CreatedAt.Equal(snap.Acknowledgements[j].CreatedAt) {
+				return snap.Acknowledgements[i].CreatedAt.After(snap.Acknowledgements[j].CreatedAt)
+			}
+			return snap.Acknowledgements[i].ID < snap.Acknowledgements[j].ID
+		})
+	}
+
+	for _, chunk := range hostChunks {
+		var rows pgx.Rows
+		if len(chunk) > 0 {
+			rows, err = tx.Query(ctx, `
+				SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
+				FROM comments
+				WHERE host_name = ANY($1)
+				ORDER BY created_at DESC, id ASC
+			`, chunk)
+		} else {
+			rows, err = tx.Query(ctx, `
+				SELECT id, object_type, host_name, service_desc, author, content, persistent, created_at
+				FROM comments
+				ORDER BY created_at DESC, id ASC
+			`)
+		}
+		if err != nil {
+			return snap, mapPGError(err)
+		}
+		for rows.Next() {
+			var c domain.Comment
+			var obj string
+			if scanErr := rows.Scan(&c.ID, &obj, &c.HostName, &c.ServiceDesc, &c.Author, &c.Content, &c.Persistent, &c.CreatedAt); scanErr != nil {
+				rows.Close()
+				return snap, scanErr
+			}
+			c.ObjectType = domain.ObjectType(obj)
+			snap.Comments = append(snap.Comments, c)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return snap, mapPGError(err)
+		}
+		rows.Close()
+	}
+	if len(hostChunks) > 1 && len(snap.Comments) > 1 {
+		sort.Slice(snap.Comments, func(i, j int) bool {
+			if !snap.Comments[i].CreatedAt.Equal(snap.Comments[j].CreatedAt) {
+				return snap.Comments[i].CreatedAt.After(snap.Comments[j].CreatedAt)
+			}
+			return snap.Comments[i].ID < snap.Comments[j].ID
+		})
+	}
+
+	rows, err := tx.Query(ctx, `
 		SELECT id, contact_name, author, comment, start_time, end_time, active, cancelled, created_at
 		FROM contact_downtimes
 		WHERE cancelled = FALSE AND end_time > NOW()
 		ORDER BY start_time DESC, id ASC
 	`)
 	if err != nil {
-		return snap, err
+		return snap, mapPGError(err)
 	}
 	for rows.Next() {
 		var cd domain.ContactDowntime
@@ -585,7 +629,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return snap, err
+		return snap, mapPGError(err)
 	}
 	rows.Close()
 
@@ -593,10 +637,13 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 }
 
 func (s *Store) UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error {
-	return upsertContactDowntimeExec(ctx, s.pool.Exec, d)
+	return mapPGError(upsertContactDowntimeExec(ctx, s.pool.Exec, d))
 }
 
 func upsertContactDowntimeExec(ctx context.Context, execFn execFunc, d domain.ContactDowntime) error {
+	if !d.EndTime.After(d.StartTime) {
+		return fmt.Errorf("%w: contact downtime end_time must be after start_time", store.ErrValidation)
+	}
 	created := d.CreatedAt
 	if created.IsZero() {
 		created = time.Now().UTC()
@@ -614,7 +661,7 @@ func upsertContactDowntimeExec(ctx context.Context, execFn execFunc, d domain.Co
 			active=EXCLUDED.active,
 			cancelled=EXCLUDED.cancelled
 	`, pg(d.ID), pg(d.ContactName), pg(d.Author), pg(d.Comment), d.StartTime, d.EndTime, d.Active, d.Cancelled, created)
-	return err
+	return mapPGError(err)
 }
 
 func (s *Store) ListContactDowntimes(ctx context.Context, contactName string, activeOnly bool) ([]domain.ContactDowntime, error) {
@@ -634,11 +681,11 @@ func (s *Store) ListContactDowntimes(ctx context.Context, contactName string, ac
 	if len(conds) > 0 {
 		sql += " WHERE " + strings.Join(conds, " AND ")
 	}
-	sql += " ORDER BY start_time DESC, id ASC"
+	sql += " ORDER BY start_time DESC, id ASC LIMIT " + arg(store.DefaultMaxOperationalListRows)
 
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	defer rows.Close()
 

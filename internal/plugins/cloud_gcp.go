@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/netguard"
 )
 
 const (
@@ -56,13 +58,44 @@ var (
 	}
 )
 
-var gcpTokenCache = newOAuthTokenCache()
-
 type gcpServiceAccount struct {
 	ClientEmail string `json:"client_email"`
 	PrivateKey  string `json:"private_key"`
 	TokenURI    string `json:"token_uri"`
 	ProjectID   string `json:"project_id"`
+}
+
+func isTrustedGCPTokenHost(host string) bool {
+	switch strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), ".")) {
+	case "oauth2.googleapis.com", "www.googleapis.com", "accounts.google.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateGCPTokenURL(policy netguard.Policy, rawURL string, usedAmbientCreds bool) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Hostname() == "" || u.User != nil {
+		return "", &cloudTransportError{err: fmt.Errorf("%w: invalid GCP token URL %q", netguard.ErrBlockedAddress, sanitizeTargetURL(rawURL))}
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if isTrustedGCPTokenHost(host) {
+		if !strings.EqualFold(u.Scheme, "https") {
+			return "", &cloudTransportError{err: fmt.Errorf("%w: GCP token URL must use https", netguard.ErrBlockedAddress)}
+		}
+		if _, err := validateCloudURL(policy, u.String()); err != nil {
+			return "", &cloudTransportError{err: err}
+		}
+		return u.String(), nil
+	}
+	if policy.AllowLoopback && !usedAmbientCreds && isLoopbackHost(host) {
+		if _, err := validateCloudURL(policy, u.String()); err != nil {
+			return "", &cloudTransportError{err: err}
+		}
+		return u.String(), nil
+	}
+	return "", &cloudTransportError{err: fmt.Errorf("%w: untrusted GCP token host %q", netguard.ErrBlockedAddress, host)}
 }
 
 func parseRSAPrivateKeyPEM(pemStr string) (*rsa.PrivateKey, error) {
@@ -80,17 +113,16 @@ func parseRSAPrivateKeyPEM(pemStr string) (*rsa.PrivateKey, error) {
 	return x509.ParsePKCS1PrivateKey(block.Bytes)
 }
 
-func signGCPJWT(sa gcpServiceAccount, tokenURL, scope string, now time.Time) (string, error) {
-	priv, err := parseRSAPrivateKeyPEM(sa.PrivateKey)
-	if err != nil {
-		return "", err
+func signGCPJWT(parsed parsedGCPServiceAccount, tokenURL, scope string, now time.Time) (string, error) {
+	if parsed.privKey == nil {
+		return "", fmt.Errorf("missing parsed RSA private key")
 	}
 	hdrJSON, err := json.Marshal(map[string]string{"alg": "RS256", "typ": "JWT"})
 	if err != nil {
 		return "", fmt.Errorf("marshal JWT header: %w", err)
 	}
 	claimsJSON, err := json.Marshal(map[string]any{
-		"iss":   sa.ClientEmail,
+		"iss":   parsed.sa.ClientEmail,
 		"scope": scope,
 		"aud":   tokenURL,
 		"iat":   now.Unix(),
@@ -101,90 +133,229 @@ func signGCPJWT(sa gcpServiceAccount, tokenURL, scope string, now time.Time) (st
 	}
 	signingInput := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
 	sum := sha256.Sum256([]byte(signingInput))
-	sig, err := rsa.SignPKCS1v15(rand.Reader, priv, crypto.SHA256, sum[:])
+	sig, err := rsa.SignPKCS1v15(rand.Reader, parsed.privKey, crypto.SHA256, sum[:])
 	if err != nil {
 		return "", err
 	}
 	return signingInput + "." + base64.RawURLEncoding.EncodeToString(sig), nil
 }
 
-func loadGCPServiceAccount(credFile string) (gcpServiceAccount, error) {
-	f, err := os.Open(filepath.Clean(credFile)) // #nosec G304 -- user-configured GCP service account credentials path
+func resolveConfinedCredRelPath(credsDir, credFile string) (evalDir, rel string, err error) {
+	dir := strings.TrimSpace(credsDir)
+	if dir == "" {
+		return "", "", fmt.Errorf("credentials-file disabled: CredentialsDir is not configured")
+	}
+	cf := strings.TrimSpace(credFile)
+	if cf == "" || strings.ContainsRune(cf, 0) {
+		return "", "", fmt.Errorf("invalid credentials file path")
+	}
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		return gcpServiceAccount{}, fmt.Errorf("open credentials file: %w", err)
+		return "", "", fmt.Errorf("invalid CredentialsDir: %w", err)
+	}
+	evalDir, err = filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return "", "", fmt.Errorf("invalid CredentialsDir: %w", err)
+	}
+
+	if filepath.IsAbs(cf) {
+		cleanCF := filepath.Clean(cf)
+		if isWithinDir(evalDir, cleanCF) {
+			rel, err = filepath.Rel(evalDir, cleanCF)
+		} else if isWithinDir(absDir, cleanCF) {
+			rel, err = filepath.Rel(absDir, cleanCF)
+		} else {
+			return "", "", fmt.Errorf("credentials file path escapes CredentialsDir")
+		}
+		if err != nil {
+			return "", "", fmt.Errorf("credentials file path escapes CredentialsDir")
+		}
+	} else {
+		rel = filepath.Clean(cf)
+	}
+	if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("credentials file path escapes CredentialsDir")
+	}
+	return evalDir, rel, nil
+}
+
+func loadGCPServiceAccount(env PluginEnv, credFile string) (parsedGCPServiceAccount, error) {
+	evalDir, rel, err := resolveConfinedCredRelPath(env.CredentialsDir, credFile)
+	if err != nil {
+		return parsedGCPServiceAccount{}, err
+	}
+
+	root, err := os.OpenRoot(evalDir)
+	if err != nil {
+		return parsedGCPServiceAccount{}, fmt.Errorf("open credentials root: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	statInfo, err := root.Stat(rel)
+	if err != nil {
+		return parsedGCPServiceAccount{}, fmt.Errorf("stat credentials file: %w", err)
+	}
+	if !statInfo.Mode().IsRegular() {
+		return parsedGCPServiceAccount{}, fmt.Errorf("credentials path is not a regular file")
+	}
+	if statInfo.Size() > gcpMaxCredFileBytes {
+		return parsedGCPServiceAccount{}, fmt.Errorf("credentials file exceeds %d bytes", gcpMaxCredFileBytes)
+	}
+
+	cache := env.cloudCacheOrInit()
+	canonPath := filepath.Join(evalDir, rel)
+	statKey := gcpCredCacheKey{
+		path:        canonPath,
+		modTimeNano: statInfo.ModTime().UnixNano(),
+		size:        statInfo.Size(),
+	}
+	if cached, ok := cache.gcpCreds.get(statKey); ok {
+		return cached, nil
+	}
+
+	f, err := root.Open(rel)
+	if err != nil {
+		return parsedGCPServiceAccount{}, fmt.Errorf("open credentials file: %w", err)
 	}
 	defer func() { _ = f.Close() }()
+
+	openInfo, err := f.Stat()
+	if err != nil {
+		return parsedGCPServiceAccount{}, fmt.Errorf("stat open credentials file: %w", err)
+	}
+	if !openInfo.Mode().IsRegular() {
+		return parsedGCPServiceAccount{}, fmt.Errorf("credentials path is not a regular file")
+	}
+
 	data, err := io.ReadAll(io.LimitReader(f, gcpMaxCredFileBytes+1))
 	if err != nil {
-		return gcpServiceAccount{}, fmt.Errorf("read credentials file: %w", err)
+		return parsedGCPServiceAccount{}, fmt.Errorf("read credentials file: %w", err)
 	}
 	if len(data) > gcpMaxCredFileBytes {
-		return gcpServiceAccount{}, fmt.Errorf("credentials file exceeds %d bytes", gcpMaxCredFileBytes)
+		return parsedGCPServiceAccount{}, fmt.Errorf("credentials file exceeds %d bytes", gcpMaxCredFileBytes)
 	}
 	var sa gcpServiceAccount
 	if err := json.Unmarshal(data, &sa); err != nil {
-		return gcpServiceAccount{}, fmt.Errorf("parse credentials JSON: %w", err)
+		return parsedGCPServiceAccount{}, fmt.Errorf("parse credentials JSON: %w", err)
 	}
 	if sa.ClientEmail == "" || sa.PrivateKey == "" {
-		return gcpServiceAccount{}, fmt.Errorf("credentials missing client_email or private_key")
+		return parsedGCPServiceAccount{}, fmt.Errorf("credentials missing client_email or private_key")
 	}
-	return sa, nil
+	privKey, err := parseRSAPrivateKeyPEM(sa.PrivateKey)
+	if err != nil {
+		return parsedGCPServiceAccount{}, fmt.Errorf("parse credentials private key: %w", err)
+	}
+	parsed := parsedGCPServiceAccount{sa: sa, privKey: privKey}
+	actualKey := gcpCredCacheKey{
+		path:        canonPath,
+		modTimeNano: openInfo.ModTime().UnixNano(),
+		size:        openInfo.Size(),
+	}
+	cache.gcpCreds.put(actualKey, parsed)
+	return parsed, nil
 }
 
-func resolveGCPBearerToken(ctx context.Context, env PluginEnv, insecure bool, directTok, credFile, tokenURLOverride, scope string) (token string, projectFromSA string, err error) {
-	if tok := envFallback(directTok, "GOOGLE_OAUTH_ACCESS_TOKEN"); tok != "" {
+func resolveGCPBearerToken(
+	ctx context.Context,
+	env PluginEnv,
+	insecure bool,
+	directTok, credFile, tokenURLOverride, scope string,
+	customEndpoint bool,
+) (token string, projectFromSA string, err error) {
+	customTokenURL := strings.TrimSpace(tokenURLOverride) != ""
+
+	if tok := strings.TrimSpace(directTok); tok != "" {
 		return tok, "", nil
 	}
-	cf := envFallback(credFile, "GOOGLE_APPLICATION_CREDENTIALS")
+
+	var (
+		cf      string
+		fromEnv bool
+	)
+	if explicitCF := strings.TrimSpace(credFile); explicitCF != "" {
+		cf = explicitCF
+	} else if tok, tokFromEnv := envFallbackWithSource("", "GOOGLE_OAUTH_ACCESS_TOKEN"); tok != "" {
+		if tokFromEnv && (customEndpoint || customTokenURL) {
+			return "", "", fmt.Errorf("custom --endpoint/--token-url forbidden when using ambient environment credentials")
+		}
+		return tok, "", nil
+	} else if envCF, cfFromEnv := envFallbackWithSource("", "GOOGLE_APPLICATION_CREDENTIALS"); envCF != "" {
+		cf = envCF
+		fromEnv = cfFromEnv
+	}
+
 	if cf == "" {
 		return "", "", fmt.Errorf("requires --access-token or --credentials-file (or GOOGLE_APPLICATION_CREDENTIALS)")
 	}
-	sa, err := loadGCPServiceAccount(cf)
+	if fromEnv && (customEndpoint || customTokenURL) {
+		return "", "", fmt.Errorf("custom --endpoint/--token-url forbidden when using ambient environment credentials")
+	}
+
+	parsed, err := loadGCPServiceAccount(env, cf)
 	if err != nil {
 		return "", "", err
 	}
-	tokURL := strings.TrimSpace(tokenURLOverride)
-	if tokURL == "" {
-		tokURL = strings.TrimSpace(sa.TokenURI)
+
+	rawTokURL := strings.TrimSpace(tokenURLOverride)
+	if rawTokURL == "" {
+		rawTokURL = strings.TrimSpace(parsed.sa.TokenURI)
 	}
-	if tokURL == "" {
-		tokURL = "https://oauth2.googleapis.com/token"
+	if rawTokURL == "" {
+		rawTokURL = "https://oauth2.googleapis.com/token"
 	}
+	tokURL, err := validateGCPTokenURL(env.Policy, rawTokURL, fromEnv)
+	if err != nil {
+		return "", "", err
+	}
+
+	cache := env.cloudCacheOrInit()
 	now := env.clockOrReal().Now().UTC()
-	cacheKey := tokenCacheKey("gcp", tokURL, scope, sa.ClientEmail, sa.PrivateKey)
-	if cached, ok := gcpTokenCache.get(cacheKey, now); ok {
-		return cached, sa.ProjectID, nil
+	cacheKey := tokenCacheKey("gcp", tokURL, scope, parsed.sa.ClientEmail, parsed.sa.PrivateKey)
+	if cached, ok := cache.gcpTokens.get(cacheKey, now); ok {
+		return cached, parsed.sa.ProjectID, nil
 	}
-	assertion, err := signGCPJWT(sa, tokURL, scope, now)
+
+	sfKey := cacheKey + ":" + strconv.FormatBool(insecure)
+	tok, err := singleflightString(ctx, &cache.tokenSF, sfKey, func(sfCtx context.Context) (string, error) {
+		reqNow := env.clockOrReal().Now().UTC()
+		if cached, ok := cache.gcpTokens.get(cacheKey, reqNow); ok {
+			return cached, nil
+		}
+		assertion, signErr := signGCPJWT(parsed, tokURL, scope, reqNow)
+		if signErr != nil {
+			return "", fmt.Errorf("sign JWT: %w", signErr)
+		}
+		form := url.Values{
+			"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+			"assertion":  {assertion},
+		}.Encode()
+		code, _, body, _, reqErr := doCloudRequest(sfCtx, env, insecure, http.MethodPost, tokURL, map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Accept":       "application/json",
+		}, []byte(form))
+		if reqErr != nil {
+			return "", fmt.Errorf("token exchange: %w", reqErr)
+		}
+		if code != http.StatusOK {
+			return "", fmt.Errorf("token endpoint HTTP %d: %s", code, shortHTTPBodyMsg(body))
+		}
+		var tokResp struct {
+			AccessToken string `json:"access_token"`
+			ExpiresIn   int64  `json:"expires_in"`
+		}
+		if uErr := json.Unmarshal(body, &tokResp); uErr != nil || tokResp.AccessToken == "" {
+			return "", fmt.Errorf("token response missing access_token")
+		}
+		if tokResp.ExpiresIn <= 0 {
+			tokResp.ExpiresIn = 3600
+		}
+		cache.gcpTokens.set(cacheKey, tokResp.AccessToken, reqNow.Add(time.Duration(tokResp.ExpiresIn)*time.Second), reqNow)
+		return tokResp.AccessToken, nil
+	})
 	if err != nil {
-		return "", "", fmt.Errorf("sign JWT: %w", err)
+		return "", "", err
 	}
-	form := url.Values{
-		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
-		"assertion":  {assertion},
-	}.Encode()
-	code, _, body, _, err := doCloudRequest(ctx, env, insecure, http.MethodPost, tokURL, map[string]string{
-		"Content-Type": "application/x-www-form-urlencoded",
-		"Accept":       "application/json",
-	}, []byte(form))
-	if err != nil {
-		return "", "", fmt.Errorf("token exchange: %w", err)
-	}
-	if code != http.StatusOK {
-		return "", "", fmt.Errorf("token endpoint HTTP %d: %s", code, shortHTTPBodyMsg(body))
-	}
-	var tokResp struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int64  `json:"expires_in"`
-	}
-	if err := json.Unmarshal(body, &tokResp); err != nil || tokResp.AccessToken == "" {
-		return "", "", fmt.Errorf("token response missing access_token")
-	}
-	if tokResp.ExpiresIn <= 0 {
-		tokResp.ExpiresIn = 3600
-	}
-	gcpTokenCache.set(cacheKey, tokResp.AccessToken, now.Add(time.Duration(tokResp.ExpiresIn)*time.Second), now)
-	return tokResp.AccessToken, sa.ProjectID, nil
+	return tok, parsed.sa.ProjectID, nil
 }
 
 func checkGCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
@@ -226,7 +397,7 @@ func checkGCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		return probeResultf(3, "", "UNKNOWN - check_gcp unsupported mode %q (status|api|monitoring|gce|cloudsql|gcs)", *mode)
 	}
 
-	token, saProject, err := resolveGCPBearerToken(ctx, env, *insecure, *accessToken, *credFile, *tokenURL, scope)
+	token, saProject, err := resolveGCPBearerToken(ctx, env, *insecure, *accessToken, *credFile, *tokenURL, scope, custom != "")
 	if err != nil {
 		if isCloudTransportErr(err) {
 			return probeResultf(2, "", "GCP CRITICAL - auth %v", err)

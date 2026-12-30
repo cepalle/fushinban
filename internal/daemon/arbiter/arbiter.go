@@ -6,8 +6,10 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"slices"
 	"sort"
 	"strings"
@@ -38,7 +40,6 @@ type Options struct {
 	Address               string
 	Port                  int
 	Spare                 bool
-	PeerArbiterURL        string
 	Token                 string
 	TLS                   rpc.TLSConfig
 	AuthOptions           rpc.AuthOptions
@@ -306,8 +307,9 @@ func buildCompiledSnapshot(compiled *config.CompiledConfig, val config.Validatio
 //
 // Lock ordering hierarchy (always acquire in this order to prevent deadlocks):
 //  1. reconcileMu
-//  2. fileMu
-//  3. mu
+//  2. mutateMu  (serializes config/reload mutations across DB + disk without blocking file readers)
+//  3. fileMu    (protects local ConfigDir disk I/O & d.files; never held across DB network I/O)
+//  4. mu        (protects in-memory daemon state; never held across network/disk I/O or JSON hashing)
 type Daemon struct {
 	opts              Options
 	clk               clock.Clock
@@ -319,6 +321,7 @@ type Daemon struct {
 	excludedCanonical canonicalExclusions
 	peerSchemes       map[string]string
 	loadDirFn         func(string) (*config.CompiledConfig, config.ValidationResult, error)
+	writeFileFn       func(*os.Root, string, []byte) error
 
 	// Lock-free atomic state for high-frequency readers (/rpc/ping, ConfigObjects, etc.).
 	snapshot       atomic.Pointer[compiledSnapshot]
@@ -328,23 +331,19 @@ type Daemon struct {
 	heldLease      atomic.Bool
 
 	reconcileMu sync.Mutex
+	mutateMu    sync.Mutex
 	fileMu      sync.RWMutex
 	mu          sync.RWMutex
 
 	active               bool
 	canonicalSyncPending bool
-	peerMissed           int
-	peerHealthy          bool
-	peerHealthyStreak    int
-	peerInfo             *domain.DaemonInfo
-	peerLeaderEpoch      int64
-	peerSchedEpoch       int64
 	cfg                  *config.CompiledConfig
 	satellites           map[string]*satState
 	arbiters             map[string]*satState
 	hostRoutes           map[string]string
 	pushedHostOwners     map[string]string
 	placement            hostPlacement
+	peerCache            peerDirCache
 	files                *configSync
 }
 
@@ -374,7 +373,6 @@ func New(opts Options) (*Daemon, error) {
 	if opts.FailoverDrainDelay <= 0 {
 		opts.FailoverDrainDelay = defaultFailoverDrainDelay
 	}
-	opts.PeerArbiterURL = strings.TrimRight(strings.TrimSpace(opts.PeerArbiterURL), "/")
 	opts.SatellitesFile = strings.TrimSpace(opts.SatellitesFile)
 	excludedCanonical := buildCanonicalExclusions(opts.SatellitesFile, opts.ExcludeCanonicalFiles)
 	loadFn := func(dir string) (*config.CompiledConfig, config.ValidationResult, error) {
@@ -398,9 +396,12 @@ func New(opts Options) (*Daemon, error) {
 		leaseStore, _ = opts.Store.(store.LeaseStore)
 		canonicalStore, _ = opts.Store.(store.CanonicalConfigStore)
 	}
+	if opts.Spare && leaseStore == nil {
+		return nil, errors.New("spare arbiter HA requires --database-url (a LeaseStore-backed store); unfenced peer-ping failover is not supported")
+	}
 
 	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
-		Token:        opts.Token,
+		Token:        rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleArbiter), opts.Token),
 		Timeout:      defaultRPCTimeout,
 		TLS:          opts.TLS,
 		Role:         string(domain.RoleArbiter),
@@ -412,12 +413,13 @@ func New(opts Options) (*Daemon, error) {
 
 	// When a distributed LeaseStore is configured, start standby (active=false)
 	// until the leader lease is explicitly acquired in Reconcile.
-	initialActive := leaseStore == nil && (!opts.Spare || opts.PeerArbiterURL == "")
+	initialActive := leaseStore == nil
+	deferStartupPull := opts.Spare && leaseStore != nil
 	logger := opts.Logger.With("daemon", opts.Name, "role", "arbiter")
 
-	files := newConfigSync(opts.ConfigDir, excludedCanonical, loadFn, opts.Clock, logger)
+	files := newConfigSync(opts.ConfigDir, opts.SatellitesFile, excludedCanonical, loadFn, opts.Clock, logger)
 	var canonicalEmptyAtStartup bool
-	if canonicalStore != nil && !opts.ReadOnlyConfig {
+	if canonicalStore != nil && !opts.ReadOnlyConfig && !deferStartupPull {
 		syncCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		recorded, listErr := canonicalStore.ListCanonicalConfigFiles(syncCtx)
 		cancel()
@@ -472,7 +474,7 @@ func New(opts Options) (*Daemon, error) {
 
 	if canonicalEmptyAtStartup && initialActive {
 		seedCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		if seedErr := d.seedCanonicalConfigLocked(seedCtx); seedErr != nil {
+		if seedErr := d.seedCanonicalConfig(seedCtx); seedErr != nil {
 			logger.Warn("failed to seed canonical config store on startup", "err", seedErr)
 		}
 		cancel()
@@ -655,15 +657,9 @@ func (l staticBPLookup) ServiceState(string, string) (domain.ServiceState, bool)
 	return domain.ServicePending, true
 }
 
-// reloadLocked loads and validates ConfigDir while the caller holds fileMu (RLock or Lock),
-// builds the immutable snapshot outside d.mu.Lock(), and atomically swaps live state.
-func (d *Daemon) reloadLocked() (rpc.ReloadResponse, error) {
-	compiled, val, err := d.loadDir(d.opts.ConfigDir)
-	if err != nil {
-		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
-	}
-	// Build full pre-sorted snapshot and dependency edges outside d.mu.Lock()
-	// so live pings/topology/readers never stall during reload.
+// applyCompiledConfig builds the immutable pre-sorted snapshot outside d.mu.Lock()
+// and atomically swaps live state so readers never stall during reload or promotion.
+func (d *Daemon) applyCompiledConfig(compiled *config.CompiledConfig, val config.ValidationResult) rpc.ReloadResponse {
 	now := d.clk.Now()
 	snap := buildCompiledSnapshot(compiled, val, now)
 
@@ -678,36 +674,61 @@ func (d *Daemon) reloadLocked() (rpc.ReloadResponse, error) {
 		OK:         true,
 		ConfigHash: compiled.Hash,
 		Message:    fmt.Sprintf("reloaded %d hosts and %d services", len(compiled.Hosts), len(compiled.Services)),
-	}, nil
+	}
+}
+
+func (d *Daemon) reloadWithoutReconcile(ctx context.Context) (rpc.ReloadResponse, error) {
+	d.mutateMu.Lock()
+	defer d.mutateMu.Unlock()
+
+	d.fileMu.RLock()
+	compiled, val, err := d.loadDir(d.opts.ConfigDir)
+	needCanonicalSync := err == nil && !d.opts.ReadOnlyConfig && d.canonicalStore != nil && d.Active()
+	var (
+		entries []domain.ConfigFileEntry
+		listErr error
+	)
+	if needCanonicalSync {
+		entries, listErr = listConfigFilesLocked(d.opts.ConfigDir, true, d.excludedCanonical)
+	}
+	d.fileMu.RUnlock()
+
+	if err != nil {
+		return rpc.ReloadResponse{OK: false, Message: err.Error()}, err
+	}
+	if listErr != nil {
+		return rpc.ReloadResponse{OK: false, Message: listErr.Error()}, listErr
+	}
+
+	// Sync on-disk edits to canonical storage BEFORE swapping live d.cfg/snapshot so
+	// Arbiter in-memory state never diverges from the canonical DB or Schedulers on error.
+	if needCanonicalSync {
+		syncCtx, syncCancel := d.detachReconcileContext(ctx)
+		syncErr := d.syncEntriesToCanonical(syncCtx, entries)
+		syncCancel()
+		if syncErr != nil {
+			d.logger.Warn("failed to sync on-disk config edits to canonical store on reload; preserving live config", "err", syncErr)
+			return rpc.ReloadResponse{
+				OK:      false,
+				Message: fmt.Sprintf("failed to sync canonical config before reload: %v", syncErr),
+			}, syncErr
+		}
+	}
+
+	return d.applyCompiledConfig(compiled, val), nil
 }
 
 // Reload validates and atomically swaps the live configuration. Invalid configs are
 // rejected without disrupting the currently running cluster. When writable canonical
 // storage is attached on the active leader, external on-disk .cfg edits are synced
-// back into the canonical store before reconciling.
+// into the canonical store BEFORE swapping live state so memory never diverges from DB.
 func (d *Daemon) Reload(ctx context.Context) (rpc.ReloadResponse, error) {
-	d.fileMu.Lock()
-	resp, err := d.reloadLocked()
-	var syncErr error
-	if err == nil && !d.opts.ReadOnlyConfig && d.canonicalStore != nil && d.Active() {
-		syncCtx, syncCancel := detachReconcileContext(ctx)
-		syncErr = d.syncDiskConfigToCanonicalLocked(syncCtx)
-		syncCancel()
-		if syncErr != nil {
-			d.logger.Warn("failed to sync on-disk config edits to canonical store on reload", "err", syncErr)
-		}
-	}
-	d.fileMu.Unlock()
+	resp, err := d.reloadWithoutReconcile(ctx)
 	if err != nil {
 		return resp, err
 	}
-	if syncErr != nil {
-		resp.OK = false
-		resp.Message = fmt.Sprintf("reloaded locally but failed to sync canonical config: %v", syncErr)
-		return resp, syncErr
-	}
 
-	recCtx, cancel := detachReconcileContext(ctx)
+	recCtx, cancel := d.detachReconcileContext(ctx)
 	defer cancel()
 	d.Reconcile(recCtx)
 	return resp, nil
@@ -744,20 +765,9 @@ func (d *Daemon) Topology() rpc.TopologySnapshot {
 
 	d.mu.RLock()
 	daemons := make([]domain.DaemonInfo, 0, len(d.satellites)+len(d.arbiters)+1)
-	seenArb := map[string]bool{d.opts.Name: true}
 	daemons = append(daemons, d.Info())
 	for _, arb := range d.arbiters {
-		seenArb[arb.cfg.Name] = true
 		daemons = append(daemons, arb.info)
-	}
-	if d.peerInfo != nil && d.peerInfo.Name != "" && !seenArb[d.peerInfo.Name] {
-		info := *d.peerInfo
-		if !d.peerHealthy {
-			info.Healthy = false
-			info.Active = false
-			info.Stats.MissedHeartbeats = d.peerMissed
-		}
-		daemons = append(daemons, info)
 	}
 	for _, sat := range d.satellites {
 		daemons = append(daemons, sat.info)

@@ -437,3 +437,122 @@ define host {
 		t.Fatal("expected WriteMigratedDirectory to reject absolute path")
 	}
 }
+
+func TestWriteMigratedDirectory_StagesAndValidatesAtomically(t *testing.T) {
+	// 1. Invalid migration report fails validation in staging and leaves outDir completely untouched.
+	outDir := filepath.Join(t.TempDir(), "not-created-yet")
+	invalidRep := &MigrationReport{
+		Files: []MigratedFile{
+			{Path: "shinken.cfg", Content: "cfg_file=hosts.cfg\n"},
+			{Path: "hosts.cfg", Content: `
+define host {
+	host_name broken-host
+	address 10.0.0.1
+	check_command nonexistent_cmd
+}
+`},
+		},
+	}
+	val, err := WriteMigratedDirectory(outDir, invalidRep)
+	if err == nil || val.Valid {
+		t.Fatalf("expected invalid migration bundle to fail validation, got err=%v val=%+v", err, val)
+	}
+	if _, statErr := os.Stat(outDir); !os.IsNotExist(statErr) {
+		t.Fatalf("outDir must not be created or populated on validation failure: statErr=%v", statErr)
+	}
+
+	validRep := &MigrationReport{
+		Files: []MigratedFile{
+			{Path: "shinken.cfg", Content: "cfg_file=commands.cfg\ncfg_file=hosts.cfg\n"},
+			{Path: "commands.cfg", Content: "define command {\n    command_name ok\n    command_line builtin://check_dummy 0 OK\n}\n"},
+			{Path: "hosts.cfg", Content: "define host {\n    host_name h1\n    address 10.0.0.1\n    check_command ok\n}\n"},
+		},
+	}
+
+	// 2. Pre-flight check rejects a conflicting directory target before writing ANY sibling files.
+	t.Run("dir_collision_preflight", func(t *testing.T) {
+		dirOut := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dirOut, "hosts.cfg"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := WriteMigratedDirectory(dirOut, validRep); err == nil {
+			t.Fatal("expected valid report to reject directory destination hosts.cfg")
+		}
+		if _, statErr := os.Stat(filepath.Join(dirOut, "shinken.cfg")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no sibling files written when pre-flight check fails: statErr=%v", statErr)
+		}
+	})
+
+	// 3. Valid migration report rejects a symlink target in outDir before writing ANY sibling files.
+	t.Run("symlink_preflight", func(t *testing.T) {
+		symOut := t.TempDir()
+		outside := filepath.Join(t.TempDir(), "victim.cfg")
+		if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, filepath.Join(symOut, "hosts.cfg")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, err := WriteMigratedDirectory(symOut, validRep); err == nil {
+			t.Fatal("expected valid report to reject symlink destination hosts.cfg")
+		}
+		gotVictim, _ := os.ReadFile(outside)
+		if string(gotVictim) != "untouched" {
+			t.Fatalf("symlink victim was modified: %q", string(gotVictim))
+		}
+		if _, statErr := os.Stat(filepath.Join(symOut, "shinken.cfg")); !os.IsNotExist(statErr) {
+			t.Fatalf("expected no sibling files written when pre-flight symlink check fails: statErr=%v", statErr)
+		}
+	})
+}
+
+func TestPluginRewrite_StandaloneArgBundleOnPreservedExternalPlugins(t *testing.T) {
+	// 1. Custom external plugin with standalone $ARG1$ emits warning mentioning macro.ResolveArgs.
+	after, conv, warn := convertLegacyCommandLine("command:custom_bundle", `/opt/plugins/check_custom -H $HOSTADDRESS$ $ARG1$`)
+	if conv != nil || warn == nil || after != `/opt/plugins/check_custom -H $HOSTADDRESS$ $ARG1$` {
+		t.Fatalf("expected custom plugin preserved+warned: after=%q conv=%+v warn=%+v", after, conv, warn)
+	}
+	if !strings.Contains(warn.Message, "$ARG1$") || !strings.Contains(warn.Message, "macro.ResolveArgs") {
+		t.Fatalf("expected standalone $ARG1$ / macro.ResolveArgs warning, got %q", warn.Message)
+	}
+
+	// 2. Custom external plugin with $ARG1$ bound to a flag (-p $ARG1$) does NOT emit false-positive bundle warning.
+	_, _, warnClean := convertLegacyCommandLine("command:custom_clean", `/opt/plugins/check_custom -H $HOSTADDRESS$ -p $ARG1$`)
+	if warnClean == nil || strings.Contains(warnClean.Message, "flag bundle") {
+		t.Fatalf("unexpected standalone flag bundle warning for -p $ARG1$: %+v", warnClean)
+	}
+
+	// 3. Known plugin preserved due to unsupported flag (-a) with standalone $ARG2$ also warns.
+	_, convHTTP, warnHTTP := convertLegacyCommandLine("command:http_unsup", `/usr/lib/nagios/plugins/check_http -H $HOSTADDRESS$ -a user:pass $ARG2$`)
+	if convHTTP != nil || warnHTTP == nil || !strings.Contains(warnHTTP.Message, "$ARG2$") || !strings.Contains(warnHTTP.Message, "macro.ResolveArgs") {
+		t.Fatalf("expected standalone $ARG2$ warning on preserved check_http, got conv=%+v warn=%+v", convHTTP, warnHTTP)
+	}
+
+	// 4. ConvertPlugins=false still warns about standalone $ARGn$ on external plugins.
+	legacy := `
+define command {
+    command_name check_ext_raw
+    command_line /opt/plugins/check_custom --host=$HOSTADDRESS$ $ARG1$
+}
+define host {
+    host_name h1
+    address 10.0.0.1
+    check_command check_ext_raw!-w 80 -c 90
+}
+`
+	opts := DefaultMigrateOptions()
+	opts.ConvertPlugins = false
+	rep, err := MigrateLegacyText("ext.cfg", legacy, opts)
+	if err != nil {
+		t.Fatalf("MigrateLegacyText: %v", err)
+	}
+	found := false
+	for _, w := range rep.Warnings {
+		if strings.Contains(w.Object, "check_ext_raw") && strings.Contains(w.Message, "$ARG1$") && strings.Contains(w.Message, "macro.ResolveArgs") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected standalone $ARG1$ warning with ConvertPlugins=false, got warnings=%+v", rep.Warnings)
+	}
+}

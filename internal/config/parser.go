@@ -341,6 +341,9 @@ func collectConfinedDir(root *os.Root, rootCanonical, dirCanonical string, visit
 		return fmt.Errorf("read dir %s: %w", dirCanonical, err)
 	}
 	for _, entry := range entries {
+		if strings.EqualFold(entry.Name(), ".shinken") {
+			continue
+		}
 		entryCanonical, err := confineIncludePath(rootCanonical, dirCanonical, entry.Name())
 		if err != nil {
 			return err

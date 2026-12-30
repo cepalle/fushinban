@@ -8,8 +8,10 @@ linters:
   default: none
   enable:
     - bodyclose
+    - contextcheck
     - errcheck
     - errorlint
+    - exhaustive
     - gocritic
     - gosec
     - govet
@@ -24,6 +26,8 @@ linters:
     - unused
 
   settings:
+    exhaustive:
+      default-signifies-exhaustive: true
     errcheck:
       check-blank: true
       exclude-functions:
@@ -58,7 +62,7 @@ linters:
     paths:
       - web
     rules:
-      - path: (_test\.go|internal/store/storetest/)
+      - path: _test\.go
         linters:
           - errcheck
           - gosec
@@ -66,6 +70,16 @@ linters:
           - noctx
           - gocritic
           - nilerr
+          - contextcheck
+          - exhaustive
+      - path: internal/store/storetest/
+        linters:
+          - errcheck
+          - gosec
+          - noctx
+          - gocritic
+          - contextcheck
+          - exhaustive
 
 issues:
   max-issues-per-linter: 0

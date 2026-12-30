@@ -15,12 +15,15 @@ import (
 
 // --- LeaseStore ---
 
-func (s *Store) AcquireOrRenewLease(_ context.Context, key, holder string, ttl time.Duration) (store.Lease, bool, error) {
+func (s *Store) AcquireOrRenewLease(ctx context.Context, key, holder string, ttl time.Duration) (store.Lease, bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return store.Lease{}, false, err
+	}
 	if strings.TrimSpace(key) == "" || strings.TrimSpace(holder) == "" || ttl <= 0 {
 		return store.Lease{}, false, store.ErrValidation
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	now := time.Now().UTC()
 	existing, ok := s.leases[key]
 	if !ok {
@@ -45,12 +48,15 @@ func (s *Store) AcquireOrRenewLease(_ context.Context, key, holder string, ttl t
 	return existing, false, nil
 }
 
-func (s *Store) ReleaseLease(_ context.Context, key, holder string) error {
+func (s *Store) ReleaseLease(ctx context.Context, key, holder string) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	if strings.TrimSpace(key) == "" || strings.TrimSpace(holder) == "" {
 		return store.ErrValidation
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	now := time.Now().UTC()
 	existing, ok := s.leases[key]
 	if !ok || existing.Holder != holder || !existing.ExpiresAt.After(now) {
@@ -61,9 +67,12 @@ func (s *Store) ReleaseLease(_ context.Context, key, holder string) error {
 	return nil
 }
 
-func (s *Store) GetLease(_ context.Context, key string) (*store.Lease, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) GetLease(ctx context.Context, key string) (*store.Lease, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 	now := time.Now().UTC()
 	existing, ok := s.leases[key]
 	if !ok || !existing.ExpiresAt.After(now) {
@@ -75,9 +84,12 @@ func (s *Store) GetLease(_ context.Context, key string) (*store.Lease, error) {
 
 // --- BrokCursorStore ---
 
-func (s *Store) GetBrokCursor(_ context.Context, schedulerName string) (*store.BrokCursor, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) GetBrokCursor(ctx context.Context, schedulerName string) (*store.BrokCursor, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 	cur, ok := s.brokCursors[schedulerName]
 	if !ok {
 		return nil, store.ErrNotFound
@@ -105,17 +117,23 @@ func (s *Store) saveBrokCursorLocked(cursor store.BrokCursor) error {
 	return nil
 }
 
-func (s *Store) SaveBrokCursor(_ context.Context, cursor store.BrokCursor) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *Store) SaveBrokCursor(ctx context.Context, cursor store.BrokCursor) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	return s.saveBrokCursorLocked(cursor)
 }
 
 // --- CanonicalConfigStore ---
 
-func (s *Store) ListCanonicalConfigFiles(_ context.Context) ([]store.CanonicalConfigFile, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListCanonicalConfigFiles(ctx context.Context) ([]store.CanonicalConfigFile, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 	out := make([]store.CanonicalConfigFile, 0, len(s.canonicalConfigs))
 	for _, f := range s.canonicalConfigs {
 		out = append(out, f)
@@ -124,10 +142,13 @@ func (s *Store) ListCanonicalConfigFiles(_ context.Context) ([]store.CanonicalCo
 	return out, nil
 }
 
-func (s *Store) GetCanonicalConfigFile(_ context.Context, path string) (*store.CanonicalConfigFile, error) {
+func (s *Store) GetCanonicalConfigFile(ctx context.Context, path string) (*store.CanonicalConfigFile, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	p := strings.TrimSpace(path)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 	f, ok := s.canonicalConfigs[p]
 	if !ok {
 		return nil, store.ErrNotFound
@@ -140,7 +161,10 @@ func (s *Store) PutCanonicalConfigFile(ctx context.Context, file store.Canonical
 	return s.PutCanonicalConfigFileFenced(ctx, file, expectedSHA256, "", 0)
 }
 
-func (s *Store) PutCanonicalConfigFileFenced(_ context.Context, file store.CanonicalConfigFile, expectedSHA256, leaseKey string, leaderEpoch int64) (*store.CanonicalConfigFile, error) {
+func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.CanonicalConfigFile, expectedSHA256, leaseKey string, leaderEpoch int64) (*store.CanonicalConfigFile, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	path := strings.TrimSpace(file.Path)
 	if path == "" {
 		return nil, store.ErrValidation
@@ -156,8 +180,8 @@ func (s *Store) PutCanonicalConfigFileFenced(_ context.Context, file store.Canon
 		updatedAt = now
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	if leaseKey != "" {
 		if err := s.verifyLeaseLocked(leaseKey, leaderEpoch, now); err != nil {
 			return nil, err
@@ -194,10 +218,13 @@ func (s *Store) DeleteCanonicalConfigFile(ctx context.Context, path string) erro
 	return s.DeleteCanonicalConfigFileFenced(ctx, path, "", "", 0)
 }
 
-func (s *Store) DeleteCanonicalConfigFileFenced(_ context.Context, path, expectedSHA256, leaseKey string, leaderEpoch int64) error {
+func (s *Store) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expectedSHA256, leaseKey string, leaderEpoch int64) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	p := strings.TrimSpace(path)
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	now := time.Now().UTC()
 	if leaseKey != "" {
 		if err := s.verifyLeaseLocked(leaseKey, leaderEpoch, now); err != nil {
@@ -219,12 +246,15 @@ func (s *Store) DeleteCanonicalConfigFileFenced(_ context.Context, path, expecte
 	return nil
 }
 
-func (s *Store) SeedCanonicalConfigFiles(_ context.Context, files []store.CanonicalConfigFile) (bool, error) {
+func (s *Store) SeedCanonicalConfigFiles(ctx context.Context, files []store.CanonicalConfigFile) (bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return false, err
+	}
 	if len(files) == 0 {
 		return false, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
 	if len(s.canonicalConfigs) > 0 {
 		return false, nil
 	}

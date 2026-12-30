@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { api, clearSession, getSessionUser, setSession } from './api/client';
+import { ApiError, api, clearSession, getSessionUser, setSession } from './api/client';
 import { useLiveStream } from './api/sse';
 import type { AuthUser } from './api/types';
 import { Layout } from './components/Layout';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { sanitizeRedirectFrom } from './utils/safeRedirect';
+import {
+  clearOidcReturnTo,
+  consumeOidcReturnTo,
+  sanitizeRedirectFrom,
+  sanitizeReturnToPath,
+} from './utils/safeRedirect';
 
 const LoginPage = lazy(() => import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })));
 const TacticalOverviewPage = lazy(() =>
@@ -78,18 +83,58 @@ const LoginRoute: React.FC<{ user: AuthUser | null; onLogin: (user: AuthUser) =>
 }) => {
   const location = useLocation();
   if (user) {
-    return <Navigate to={sanitizeRedirectFrom(location.state)} replace />;
+    const stateTarget = sanitizeRedirectFrom(location.state);
+    const searchParams = new URLSearchParams(location.search);
+    const queryTarget = sanitizeReturnToPath(
+      searchParams.get('returnTo') ?? searchParams.get('return_to'),
+    );
+    const target = stateTarget !== '/' ? stateTarget : queryTarget;
+    return <Navigate to={target} replace />;
   }
   return <LoginPage onLogin={onLogin} />;
 };
 
 const RequireAuth: React.FC<{
   checkingSession: boolean;
+  sessionError: string | null;
   user: AuthUser | null;
   signedOut: boolean;
+  onRetrySession: () => void;
   onLogout: () => Promise<void>;
-}> = ({ checkingSession, user, signedOut, onLogout }) => {
+}> = ({ checkingSession, sessionError, user, signedOut, onRetrySession, onLogout }) => {
   const location = useLocation();
+  if (sessionError && !user) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
+        <div
+          role="alert"
+          data-testid="api-unavailable-banner"
+          className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/40 bg-slate-900/90 p-6 shadow-2xl"
+        >
+          <div className="space-y-1.5">
+            <h1 className="text-base font-semibold text-amber-300">
+              API temporarily unavailable
+            </h1>
+            <p className="text-xs text-slate-300">
+              Reconnecting to the Shinken-Go Broker. Your session will resume automatically as soon
+              as the API responds.
+            </p>
+            <p className="rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 font-mono text-[11px] text-amber-200/90">
+              {sessionError}
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={checkingSession}
+            onClick={onRetrySession}
+            className="inline-flex items-center justify-center rounded-lg bg-sky-600 px-4 py-2 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+          >
+            {checkingSession ? 'Reconnecting…' : 'Retry now'}
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (checkingSession) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-950 text-sm text-slate-400">
@@ -110,6 +155,23 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
   user,
   onLogout,
 }) => {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  // Restore deep link saved across same-origin OIDC callback when IdP redirects to `/`.
+  // When the backend already redirected straight to the deep link (via `?returnTo=...`),
+  // clear the fallback storage key so a later navigation to `/` does not bounce back.
+  useEffect(() => {
+    if (location.pathname !== '/') {
+      clearOidcReturnTo();
+      return;
+    }
+    const pendingReturnTo = consumeOidcReturnTo();
+    if (pendingReturnTo) {
+      void navigate(pendingReturnTo, { replace: true });
+    }
+  }, [location.pathname, navigate]);
+
   // Starts external SSE store without holding React state here (zero full-tree re-renders).
   useLiveStream(true);
 
@@ -234,10 +296,17 @@ const AppShell: React.FC<{ user: AuthUser; onLogout: () => Promise<void> }> = ({
   );
 };
 
-export const App: React.FC = () => {
+export const AppRoutes: React.FC = () => {
   const [user, setUser] = useState<AuthUser | null>(() => getSessionUser());
   const [checkingSession, setCheckingSession] = useState<boolean>(() => getSessionUser() === null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const [signedOut, setSignedOut] = useState(false);
+  const [sessionCheckNonce, setSessionCheckNonce] = useState(0);
+
+  const retrySessionCheck = useCallback(() => {
+    setCheckingSession(true);
+    setSessionCheckNonce((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -247,6 +316,7 @@ export const App: React.FC = () => {
       .session()
       .then((res) => {
         if (cancelled) return;
+        setSessionError(null);
         if (res.authenticated && res.user) {
           setSession(res.user);
           setUser(res.user);
@@ -255,10 +325,18 @@ export const App: React.FC = () => {
           setUser(null);
         }
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (cancelled) return;
-        clearSession();
-        setUser(null);
+        if (err instanceof ApiError && err.status === 401) {
+          setSessionError(null);
+          clearSession();
+          setUser(null);
+          return;
+        }
+        // Distinguish transient 502/503/network errors from genuine 401 unauthenticated state.
+        setSessionError(
+          err instanceof Error && err.message ? err.message : 'Unable to reach Shinken-Go API',
+        );
       })
       .finally(() => {
         if (!cancelled) {
@@ -266,21 +344,39 @@ export const App: React.FC = () => {
         }
       });
 
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionCheckNonce]);
+
+  useEffect(() => {
+    if (!sessionError || checkingSession || user !== null) return;
+    const timer = window.setTimeout(() => {
+      setCheckingSession(true);
+      setSessionCheckNonce((n) => n + 1);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [sessionError, checkingSession, user]);
+
+  useEffect(() => {
     const onUnauth = () => {
       clearSession();
+      clearOidcReturnTo();
       queryClient.clear();
+      setSessionError(null);
       setUser(null);
     };
     window.addEventListener('shinken:unauthorized', onUnauth);
     return () => {
-      cancelled = true;
       window.removeEventListener('shinken:unauthorized', onUnauth);
     };
   }, []);
 
   const handleLogin = useCallback((loggedInUser: AuthUser) => {
+    clearOidcReturnTo();
     setUser(loggedInUser);
     setSignedOut(false);
+    setSessionError(null);
     setCheckingSession(false);
   }, []);
 
@@ -291,33 +387,41 @@ export const App: React.FC = () => {
       // Clear local session state even if network request fails.
     }
     clearSession();
+    clearOidcReturnTo();
     queryClient.clear();
+    setSessionError(null);
     setSignedOut(true);
     setUser(null);
   }, []);
 
   return (
-    <ErrorBoundary title="Shinken-Go Console Error">
-      <QueryClientProvider client={queryClient}>
-        <BrowserRouter>
-          <Suspense fallback={<RouteLoadingFallback />}>
-            <Routes>
-              <Route path="/login" element={<LoginRoute user={user} onLogin={handleLogin} />} />
-              <Route
-                path="/*"
-                element={
-                  <RequireAuth
-                    checkingSession={checkingSession}
-                    user={user}
-                    signedOut={signedOut}
-                    onLogout={handleLogout}
-                  />
-                }
-              />
-            </Routes>
-          </Suspense>
-        </BrowserRouter>
-      </QueryClientProvider>
-    </ErrorBoundary>
+    <Suspense fallback={<RouteLoadingFallback />}>
+      <Routes>
+        <Route path="/login" element={<LoginRoute user={user} onLogin={handleLogin} />} />
+        <Route
+          path="/*"
+          element={
+            <RequireAuth
+              checkingSession={checkingSession}
+              sessionError={sessionError}
+              user={user}
+              signedOut={signedOut}
+              onRetrySession={retrySessionCheck}
+              onLogout={handleLogout}
+            />
+          }
+        />
+      </Routes>
+    </Suspense>
   );
 };
+
+export const App: React.FC = () => (
+  <ErrorBoundary title="Shinken-Go Console Error">
+    <QueryClientProvider client={queryClient}>
+      <BrowserRouter>
+        <AppRoutes />
+      </BrowserRouter>
+    </QueryClientProvider>
+  </ErrorBoundary>
+);

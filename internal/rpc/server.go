@@ -54,18 +54,145 @@ type rpcCtxKey string
 
 const (
 	rpcVerifiedRoleKey           rpcCtxKey = "shinken_rpc_verified_role"
+	rpcProtectedRolesKey         rpcCtxKey = "shinken_rpc_protected_roles"
 	rpcRequestIDKey              rpcCtxKey = "shinken_rpc_request_id"
 	rpcTraceparentKey            rpcCtxKey = "shinken_rpc_traceparent"
 	rpcProtocolVersionCheckedKey rpcCtxKey = "shinken_rpc_proto_checked"
 )
 
-var knownDaemonRoles = []string{
-	string(domain.RoleArbiter),
-	string(domain.RoleScheduler),
-	string(domain.RolePoller),
-	string(domain.RoleReactionner),
-	string(domain.RoleBroker),
-	string(domain.RoleReceiver),
+var (
+	knownDaemonRoles = []string{
+		string(domain.RoleArbiter),
+		string(domain.RoleScheduler),
+		string(domain.RolePoller),
+		string(domain.RoleReactionner),
+		string(domain.RoleBroker),
+		string(domain.RoleReceiver),
+	}
+	knownDaemonRoleSet = map[string]bool{
+		string(domain.RoleArbiter):     true,
+		string(domain.RoleScheduler):   true,
+		string(domain.RolePoller):      true,
+		string(domain.RoleReactionner): true,
+		string(domain.RoleBroker):      true,
+		string(domain.RoleReceiver):    true,
+	}
+	sharedTokenRoleWarnMu sync.Mutex
+	sharedTokenRoleWarned bool
+)
+
+// ParseRoleTokens parses comma-separated per-role RPC bearer tokens in the form
+// "arbiter=tok1,scheduler=tok2,..." for the 6 canonical Shinken daemon roles.
+// Empty/whitespace-only input returns (nil, nil).
+func ParseRoleTokens(raw string) (map[string]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	out := make(map[string]string)
+	for _, part := range strings.Split(raw, ",") {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		roleRaw, tok, ok := strings.Cut(entry, "=")
+		if !ok {
+			return nil, fmt.Errorf("invalid role token entry %q (expected role=token)", entry)
+		}
+		role := strings.ToLower(strings.TrimSpace(roleRaw))
+		tok = strings.TrimSpace(tok)
+		if role == "" {
+			return nil, fmt.Errorf("invalid role token entry %q: empty role", entry)
+		}
+		if !knownDaemonRoleSet[role] {
+			return nil, fmt.Errorf("invalid role token entry %q: unknown daemon role %q", entry, role)
+		}
+		if tok == "" {
+			return nil, fmt.Errorf("invalid role token entry %q: empty token for role %q", entry, role)
+		}
+		if _, dup := out[role]; dup {
+			return nil, fmt.Errorf("duplicate role token entry for role %q", role)
+		}
+		out[role] = tok
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// TokenForRole returns the configured per-role RPC token for role (case-insensitive),
+// falling back to fallback when roleTokens does not define a token for role.
+func TokenForRole(roleTokens map[string]string, role, fallback string) string {
+	norm := strings.ToLower(strings.TrimSpace(role))
+	if norm != "" && len(roleTokens) > 0 {
+		if tok := strings.TrimSpace(roleTokens[norm]); tok != "" {
+			return tok
+		}
+		for k, v := range roleTokens {
+			if strings.EqualFold(strings.TrimSpace(k), norm) {
+				if tok := strings.TrimSpace(v); tok != "" {
+					return tok
+				}
+			}
+		}
+	}
+	return fallback
+}
+
+func warnSharedTokenSelfAssertedOnce() {
+	sharedTokenRoleWarnMu.Lock()
+	if sharedTokenRoleWarned {
+		sharedTokenRoleWarnMu.Unlock()
+		return
+	}
+	sharedTokenRoleWarned = true
+	sharedTokenRoleWarnMu.Unlock()
+	slog.Warn("rpc auth uses a single shared token without mTLS or per-role tokens; X-Shinken-Role is self-asserted — configure SHINKEN_RPC_ROLE_TOKENS (--rpc-role-tokens) or mTLS for production")
+}
+
+// HealthHandler serves an unauthenticated HTTP liveness probe (GET /healthz).
+func HealthHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+}
+
+// ReadyHandler serves an unauthenticated HTTP readiness probe (GET /readyz).
+// When readyCheck is nil, the handler always reports ready (200 OK).
+func ReadyHandler(readyCheck func() bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if readyCheck != nil && !readyCheck() {
+			WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready"})
+			return
+		}
+		WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+}
+
+// RegisterHealthEndpoints mounts unauthenticated GET /healthz and GET /readyz on mux.
+func RegisterHealthEndpoints(mux *http.ServeMux, readyCheck func() bool) {
+	mux.Handle("GET /healthz", HealthHandler())
+	mux.Handle("GET /readyz", ReadyHandler(readyCheck))
+}
+
+// ParseWaitParam parses an optional ?wait=<duration> query parameter (e.g. "2s" or "500ms")
+// clamped to [0, maxWait]. Invalid or non-positive values return 0.
+func ParseWaitParam(r *http.Request, maxWait time.Duration) time.Duration {
+	if r == nil || maxWait <= 0 {
+		return 0
+	}
+	raw := strings.TrimSpace(r.URL.Query().Get("wait"))
+	if raw == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0
+	}
+	if d > maxWait {
+		return maxWait
+	}
+	return d
 }
 
 // WithRequestID returns a child context carrying the given request ID.
@@ -139,8 +266,9 @@ func generateRequestID() string {
 }
 
 type verifiedRole struct {
-	name      string
-	exactOnly bool
+	name          string
+	exactOnly     bool
+	fromRoleToken bool
 }
 
 type emptyFlateReader struct{}
@@ -437,11 +565,16 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 		token []byte
 	}
 	roleTokens := make([]roleTok, 0, len(opts.RoleTokens))
+	protectedRoles := make(map[string]bool, len(opts.RoleTokens))
 	for role, tok := range opts.RoleTokens {
 		normRole := strings.ToLower(strings.TrimSpace(role))
 		if normRole != "" && tok != "" {
 			roleTokens = append(roleTokens, roleTok{role: normRole, token: []byte(tok)})
+			protectedRoles[normRole] = true
 		}
+	}
+	if len(wantShared) > 0 && len(roleTokens) == 0 && !opts.RequireMTLS {
+		warnSharedTokenSelfAssertedOnce()
 	}
 	slices.SortFunc(roleTokens, func(a, b roleTok) int {
 		return strings.Compare(a.role, b.role)
@@ -487,7 +620,13 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 			return
 		}
 
-		got := []byte(r.Header.Get(TokenHeader))
+		gotStr := r.Header.Get(TokenHeader)
+		if gotStr == "" {
+			if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
+				gotStr = strings.TrimSpace(auth[7:])
+			}
+		}
+		got := []byte(gotStr)
 		if len(got) == 0 {
 			if opts.RequireMTLS && mtlsVerified {
 				if certRole != "" {
@@ -521,12 +660,16 @@ func AuthMiddlewareWithOptions(token string, opts AuthOptions, next http.Handler
 		}
 
 		// Verified mTLS cert role always takes precedence over per-role token role.
-		if certRole != "" {
-			r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, verifiedRole{name: certRole, exactOnly: certExact}))
-		} else if matchedRole != "" {
-			r = r.WithContext(context.WithValue(r.Context(), rpcVerifiedRoleKey, verifiedRole{name: matchedRole, exactOnly: true}))
+		ctx := r.Context()
+		if len(protectedRoles) > 0 {
+			ctx = context.WithValue(ctx, rpcProtectedRolesKey, protectedRoles)
 		}
-		handler.ServeHTTP(w, r)
+		if certRole != "" {
+			ctx = context.WithValue(ctx, rpcVerifiedRoleKey, verifiedRole{name: certRole, exactOnly: certExact})
+		} else if matchedRole != "" {
+			ctx = context.WithValue(ctx, rpcVerifiedRoleKey, verifiedRole{name: matchedRole, exactOnly: true, fromRoleToken: true})
+		}
+		handler.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -560,11 +703,19 @@ func RoleAuthMiddleware(allowedRoles ...string) func(http.Handler) http.Handler 
 }
 
 func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
+	hdrRole := strings.ToLower(strings.TrimSpace(r.Header.Get(RoleHeader)))
+
 	// 1. Verified role bound in context by AuthMiddlewareWithOptions (mTLS cert
 	// role takes precedence over per-role token role).
 	if vr, ok := r.Context().Value(rpcVerifiedRoleKey).(verifiedRole); ok && vr.name != "" {
+		normVR := strings.ToLower(strings.TrimSpace(vr.name))
+		// If authenticated via a per-role token and the caller explicitly claims a
+		// different role in X-Shinken-Role, reject the spoofing attempt.
+		if vr.fromRoleToken && hdrRole != "" && hdrRole != normVR {
+			return false
+		}
 		if vr.exactOnly {
-			return allowed[strings.ToLower(strings.TrimSpace(vr.name))]
+			return allowed[normVR]
 		}
 		return matchesAllowedRole(vr.name, allowed)
 	}
@@ -580,7 +731,12 @@ func isCallerRoleAllowed(r *http.Request, allowed map[string]bool) bool {
 	}
 
 	// 3. Explicit X-Shinken-Role header (role-less mTLS cert or shared-token without mTLS).
-	if hdrRole := strings.ToLower(strings.TrimSpace(r.Header.Get(RoleHeader))); hdrRole != "" {
+	// When per-role tokens are configured, refuse header-only role claims for any
+	// role governed by RoleTokens so a shared fallback token cannot spoof that role.
+	if hdrRole != "" {
+		if protected, ok := r.Context().Value(rpcProtectedRolesKey).(map[string]bool); ok && protected[hdrRole] {
+			return false
+		}
 		return allowed[hdrRole]
 	}
 

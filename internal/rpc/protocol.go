@@ -27,6 +27,7 @@ type PeerEndpoint struct {
 	Name           string            `json:"name"`
 	Role           domain.DaemonRole `json:"role"`
 	Realm          string            `json:"realm"`
+	HostedRealms   []string          `json:"hosted_realms,omitempty"`
 	Address        string            `json:"address"`
 	Port           int               `json:"port"`
 	Scheme         string            `json:"scheme,omitempty"` // "http" (default) or "https"
@@ -97,6 +98,7 @@ type LeaseChecksRequest struct {
 	PollerName     string `json:"poller_name"`
 	Realm          string `json:"realm"`
 	Max            int    `json:"max"`
+	WaitMs         int    `json:"wait_ms,omitempty"`
 	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
 }
@@ -121,6 +123,7 @@ type LeaseActionsRequest struct {
 	InstanceID     string `json:"instance_id,omitempty"`
 	Realm          string `json:"realm"`
 	Max            int    `json:"max"`
+	WaitMs         int    `json:"wait_ms,omitempty"`
 	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
 }
@@ -159,6 +162,7 @@ type PassiveCheckRequest struct {
 	ServiceDesc    string `json:"service_desc,omitempty"`
 	ExitCode       int    `json:"exit_code"`
 	Output         string `json:"output"`
+	LongOutput     string `json:"long_output,omitempty"`
 	PerfdataRaw    string `json:"perfdata_raw,omitempty"`
 	Author         string `json:"author,omitempty"`
 	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`

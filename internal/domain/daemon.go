@@ -68,6 +68,7 @@ type RealmConfigSlice struct {
 	Realm               string                     `json:"realm"`
 	SchedulerName       string                     `json:"scheduler_name"`
 	ConfigHash          string                     `json:"config_hash"`
+	IntervalLength      int                        `json:"interval_length,omitempty"`
 	Hosts               []Host                     `json:"hosts"`
 	Services            []Service                  `json:"services"`
 	Commands            []Command                  `json:"commands"`

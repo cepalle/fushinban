@@ -464,6 +464,10 @@ func TestDeepClone_RuntimeAndMetadataTypes(t *testing.T) {
 		SchedulerName:    "sched-1",
 		Hosts:            []HostStatus{{Name: "web-01", HostGroups: []string{"web"}, CustomVars: map[string]string{"_A": "1"}, LastCheck: &t0}},
 		Services:         []ServiceStatus{{HostName: "web-01", Description: "HTTP", ServiceGroups: []string{"http"}, CustomVars: map[string]string{"_B": "2"}}},
+		HostLongSidecars: []LongOutputSidecar{{Mode: BrokLongOutputZstd, DictID: 1, SHA256: "abc", Blob: []byte{1, 2, 3}}},
+		ServiceLongSidecars: []LongOutputSidecar{
+			{Mode: BrokLongOutputZstd, DictID: 2, SHA256: "def", Blob: []byte{4, 5, 6}},
+		},
 		Downtimes:        []Downtime{{ID: "d1"}},
 		Acknowledgements: []Acknowledgement{{ID: "a1", ExpiresAt: &t1}},
 		Comments:         []Comment{{ID: "c1"}},
@@ -475,26 +479,36 @@ func TestDeepClone_RuntimeAndMetadataTypes(t *testing.T) {
 	*snapCopy.Hosts[0].LastCheck = t1
 	snapCopy.Services[0].ServiceGroups[0] = "MUT"
 	snapCopy.Services[0].CustomVars["_B"] = "MUT"
+	snapCopy.HostLongSidecars[0].Mode = "MUT"
+	snapCopy.HostLongSidecars[0].Blob[0] = 99
+	snapCopy.ServiceLongSidecars[0].Mode = "MUT"
+	snapCopy.ServiceLongSidecars[0].Blob[0] = 88
 	snapCopy.Downtimes[0].ID = "MUT"
 	*snapCopy.Acknowledgements[0].ExpiresAt = t0
 	snapCopy.Comments[0].ID = "MUT"
 	snapCopy.ContactDowntimes[0].ID = "MUT"
 	if snap.Hosts[0].HostGroups[0] != "web" || snap.Hosts[0].CustomVars["_A"] != "1" || !snap.Hosts[0].LastCheck.Equal(t0) ||
 		snap.Services[0].ServiceGroups[0] != "http" || snap.Services[0].CustomVars["_B"] != "2" ||
+		snap.HostLongSidecars[0].Mode != BrokLongOutputZstd || snap.HostLongSidecars[0].Blob[0] != 1 ||
+		snap.ServiceLongSidecars[0].Mode != BrokLongOutputZstd || snap.ServiceLongSidecars[0].Blob[0] != 4 ||
 		snap.Downtimes[0].ID != "d1" || !snap.Acknowledgements[0].ExpiresAt.Equal(t1) ||
 		snap.Comments[0].ID != "c1" || snap.ContactDowntimes[0].ID != "cd1" {
 		t.Fatal("InitialSyncPayload/RetentionSnapshot.Clone() aliased original data")
 	}
 	emptySnap := (InitialSyncPayload{
-		Hosts:            []HostStatus{},
-		Services:         []ServiceStatus{},
-		Downtimes:        []Downtime{},
-		Acknowledgements: []Acknowledgement{},
-		Comments:         []Comment{},
-		ContactDowntimes: []ContactDowntime{},
+		Hosts:               []HostStatus{},
+		Services:            []ServiceStatus{},
+		HostLongSidecars:    []LongOutputSidecar{{Blob: []byte{}}},
+		ServiceLongSidecars: []LongOutputSidecar{},
+		Downtimes:           []Downtime{},
+		Acknowledgements:    []Acknowledgement{},
+		Comments:            []Comment{},
+		ContactDowntimes:    []ContactDowntime{},
 	}).Clone()
-	if emptySnap.Hosts == nil || emptySnap.Services == nil || emptySnap.Downtimes == nil ||
-		emptySnap.Acknowledgements == nil || emptySnap.Comments == nil || emptySnap.ContactDowntimes == nil {
+	if emptySnap.Hosts == nil || emptySnap.Services == nil || emptySnap.HostLongSidecars == nil ||
+		emptySnap.HostLongSidecars[0].Blob == nil || emptySnap.ServiceLongSidecars == nil ||
+		emptySnap.Downtimes == nil || emptySnap.Acknowledgements == nil ||
+		emptySnap.Comments == nil || emptySnap.ContactDowntimes == nil {
 		t.Fatal("InitialSyncPayload.Clone() collapsed empty non-nil slices to nil")
 	}
 
@@ -546,4 +560,192 @@ func TestDeepClone_RuntimeAndMetadataTypes(t *testing.T) {
 		emptySlice.TimePeriods[0].Exceptions == nil || emptySlice.UserMacros == nil {
 		t.Fatal("RealmConfigSlice.Clone() collapsed empty non-nil slices/maps to nil")
 	}
+}
+
+func TestOptionAllowed(t *testing.T) {
+	if !OptionAllowed(nil, "c") || !OptionAllowed([]string{}, "d") {
+		t.Fatal("empty opts should allow")
+	}
+	if OptionAllowed([]string{"n"}, "c") || OptionAllowed([]string{"none"}, "r") || OptionAllowed([]string{" NONE "}, "d") {
+		t.Fatal("n/none should deny")
+	}
+	if !OptionAllowed([]string{"a"}, "w") || !OptionAllowed([]string{"ALL"}, "u") || !OptionAllowed([]string{" all "}, "d") {
+		t.Fatal("a/all should allow")
+	}
+	if !OptionAllowed([]string{"w", "c"}, "C") || OptionAllowed([]string{"w", "c"}, "u") {
+		t.Fatal("explicit code matching failed")
+	}
+	if OptionAllowed([]string{"w", "n"}, "w") || OptionAllowed([]string{"a", "none"}, "c") {
+		t.Fatal("n/none anywhere in opts must deny all")
+	}
+	// Non-ASCII-letter single-byte characters must not collide via bitmask lowercasing.
+	if OptionAllowed([]string{"@"}, "`") {
+		t.Fatal("expected exact ASCII letter case folding without symbol collision")
+	}
+}
+
+var reflectTimeType = reflect.TypeOf(time.Time{})
+
+func populateReflectValue(v reflect.Value) {
+	if !v.CanSet() {
+		return
+	}
+	if v.Type() == reflectTimeType {
+		v.Set(reflect.ValueOf(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)))
+		return
+	}
+	switch v.Kind() {
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(7)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		v.SetUint(9)
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(3.5)
+	case reflect.String:
+		v.SetString("val")
+	case reflect.Ptr:
+		elem := reflect.New(v.Type().Elem())
+		populateReflectValue(elem.Elem())
+		v.Set(elem)
+	case reflect.Slice:
+		s := reflect.MakeSlice(v.Type(), 1, 1)
+		populateReflectValue(s.Index(0))
+		v.Set(s)
+	case reflect.Map:
+		m := reflect.MakeMapWithSize(v.Type(), 1)
+		k := reflect.New(v.Type().Key()).Elem()
+		populateReflectValue(k)
+		val := reflect.New(v.Type().Elem()).Elem()
+		populateReflectValue(val)
+		m.SetMapIndex(k, val)
+		v.Set(m)
+	case reflect.Struct:
+		t := v.Type()
+		for i := range v.NumField() {
+			if t.Field(i).IsExported() {
+				populateReflectValue(v.Field(i))
+			}
+		}
+	}
+}
+
+func assertDeepCloneDistinct(t *testing.T, path string, orig, cloned reflect.Value) {
+	t.Helper()
+	if orig.Type() == reflectTimeType {
+		return
+	}
+	switch orig.Kind() {
+	case reflect.Ptr:
+		if orig.IsNil() || cloned.IsNil() {
+			if orig.IsNil() != cloned.IsNil() {
+				t.Errorf("%s: nil mismatch (orig=%v cloned=%v)", path, orig.IsNil(), cloned.IsNil())
+			}
+			return
+		}
+		if orig.Pointer() == cloned.Pointer() {
+			t.Errorf("%s: pointer aliased after Clone() (%#x)", path, orig.Pointer())
+		}
+		assertDeepCloneDistinct(t, "*"+path, orig.Elem(), cloned.Elem())
+	case reflect.Slice:
+		if orig.IsNil() != cloned.IsNil() {
+			t.Errorf("%s: slice nil mismatch (orig=%v cloned=%v)", path, orig.IsNil(), cloned.IsNil())
+			return
+		}
+		if orig.Len() != cloned.Len() {
+			t.Errorf("%s: slice len mismatch (%d vs %d)", path, orig.Len(), cloned.Len())
+			return
+		}
+		if orig.Len() > 0 {
+			if orig.Pointer() == cloned.Pointer() {
+				t.Errorf("%s: slice backing array aliased after Clone() (%#x)", path, orig.Pointer())
+			}
+			for i := range orig.Len() {
+				assertDeepCloneDistinct(t, path+"[0]", orig.Index(i), cloned.Index(i))
+			}
+		}
+	case reflect.Map:
+		if orig.IsNil() != cloned.IsNil() {
+			t.Errorf("%s: map nil mismatch (orig=%v cloned=%v)", path, orig.IsNil(), cloned.IsNil())
+			return
+		}
+		if !orig.IsNil() {
+			if orig.Pointer() == cloned.Pointer() {
+				t.Errorf("%s: map header aliased after Clone() (%#x)", path, orig.Pointer())
+			}
+			iter := orig.MapRange()
+			for iter.Next() {
+				cv := cloned.MapIndex(iter.Key())
+				if !cv.IsValid() {
+					t.Errorf("%s: missing map key %v in clone", path, iter.Key())
+					continue
+				}
+				assertDeepCloneDistinct(t, path+"[k]", iter.Value(), cv)
+			}
+		}
+	case reflect.Struct:
+		typ := orig.Type()
+		for i := range orig.NumField() {
+			f := typ.Field(i)
+			if !f.IsExported() {
+				continue
+			}
+			assertDeepCloneDistinct(t, path+"."+f.Name, orig.Field(i), cloned.Field(i))
+		}
+	}
+}
+
+// TestClone_ReflectionCompleteness ensures every exported slice, map, and pointer
+// field on key domain DTOs is deep-cloned so future struct additions cannot drift.
+func TestClone_ReflectionCompleteness(t *testing.T) {
+	check := func(name string, orig, cloned any) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			if !reflect.DeepEqual(orig, cloned) {
+				t.Fatalf("Clone() value mismatch:\n orig:   %#v\n cloned: %#v", orig, cloned)
+			}
+			assertDeepCloneDistinct(t, name, reflect.ValueOf(orig), reflect.ValueOf(cloned))
+		})
+	}
+
+	var initSync InitialSyncPayload
+	populateReflectValue(reflect.ValueOf(&initSync).Elem())
+	check("InitialSyncPayload", initSync, initSync.Clone())
+
+	var hostSt HostStatus
+	populateReflectValue(reflect.ValueOf(&hostSt).Elem())
+	check("HostStatus", &hostSt, hostSt.Clone())
+
+	var svcSt ServiceStatus
+	populateReflectValue(reflect.ValueOf(&svcSt).Elem())
+	check("ServiceStatus", &svcSt, svcSt.Clone())
+
+	var sidecar LongOutputSidecar
+	populateReflectValue(reflect.ValueOf(&sidecar).Elem())
+	check("LongOutputSidecar", sidecar, sidecar.Clone())
+
+	var brok Brok
+	populateReflectValue(reflect.ValueOf(&brok).Elem())
+	check("Brok", brok, brok.Clone())
+
+	var extCmd ExternalCommand
+	populateReflectValue(reflect.ValueOf(&extCmd).Elem())
+	check("ExternalCommand", extCmd, extCmd.Clone())
+
+	var chkRes CheckResult
+	populateReflectValue(reflect.ValueOf(&chkRes).Elem())
+	check("CheckResult", chkRes, chkRes.Clone())
+
+	var slice RealmConfigSlice
+	populateReflectValue(reflect.ValueOf(&slice).Elem())
+	check("RealmConfigSlice", slice, slice.Clone())
+
+	var host Host
+	populateReflectValue(reflect.ValueOf(&host).Elem())
+	check("Host", host, host.Clone())
+
+	var svc Service
+	populateReflectValue(reflect.ValueOf(&svc).Elem())
+	check("Service", svc, svc.Clone())
 }

@@ -43,6 +43,7 @@ type Options struct {
 	AuthOptions  rpc.AuthOptions
 	Version      string
 	Workers      int
+	PollInterval time.Duration
 	DrainTimeout time.Duration
 	Notifier     plugins.Notifier
 	Clock        clock.Clock
@@ -76,8 +77,9 @@ type Daemon struct {
 	sent       atomic.Int64
 	errors     atomic.Int64
 
-	instanceID string
-	ledger     *ledger
+	instanceID    string
+	ledger        *ledger
+	retryBackoffs []time.Duration
 }
 
 func New(opts Options) (*Daemon, error) {
@@ -96,6 +98,9 @@ func New(opts Options) (*Daemon, error) {
 	if opts.Workers <= 0 {
 		opts.Workers = 16
 	}
+	if opts.PollInterval <= 0 {
+		opts.PollInterval = pollTickPeriod
+	}
 	if opts.DrainTimeout <= 0 {
 		opts.DrainTimeout = defaultDrainTimeout
 	}
@@ -105,11 +110,13 @@ func New(opts Options) (*Daemon, error) {
 	logger := opts.Logger.With("daemon", opts.Name, "role", "reactionner")
 
 	// Fail closed when TLS is configured but cannot be initialized.
+	clientToken := rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleReactionner), opts.Token)
 	client, err := rpc.NewClientWithOptions(rpc.ClientOptions{
-		Token:   opts.Token,
-		Timeout: 10 * time.Second,
-		TLS:     opts.TLS,
-		Role:    string(domain.RoleReactionner),
+		Token:        clientToken,
+		Timeout:      10 * time.Second,
+		TLS:          opts.TLS,
+		Role:         string(domain.RoleReactionner),
+		GzipRequests: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("reactionner rpc tls client: %w", err)
@@ -132,6 +139,7 @@ func (d *Daemon) Handler() http.Handler {
 	mux := http.NewServeMux()
 	arbiterOnly := []string{string(domain.RoleArbiter)}
 
+	rpc.RegisterHealthEndpoints(mux, nil)
 	mux.Handle("GET /rpc/ping", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions)(http.HandlerFunc(d.handlePing)))
 	mux.Handle("GET /metrics", rpc.MetricsHandler(d.opts.Token, d.opts.AuthOptions, d.Info))
 	mux.Handle("POST /rpc/config", rpc.DaemonAuthMiddleware(d.opts.Token, d.opts.AuthOptions, arbiterOnly...)(http.HandlerFunc(d.handlePushConfig)))
@@ -160,6 +168,11 @@ func newSchedulerActionHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 	}
 	d.mu.RUnlock()
 
+	backoffs := d.retryBackoffs
+	if len(backoffs) == 0 {
+		backoffs = satellite.ActionTransientSubmitBackoffs
+	}
+
 	hub := satellite.NewResultHub(satellite.ResultHubConfig[domain.NotificationResult]{
 		RunCtx:         runCtx,
 		FlushCtx:       flushCtx,
@@ -167,6 +180,8 @@ func newSchedulerActionHub(d *Daemon, runCtx, flushCtx context.Context, queueCap
 		MinQueueCap:    actionQueueCapacity,
 		BatchMaxSize:   actionBatchMaxSize,
 		BatchFlushTime: actionBatchFlushTime,
+		RetryBackoffs:  backoffs,
+		OneShotRetries: len(backoffs),
 		Logger:         d.logger,
 		Errors:         &d.errors,
 		Configured:     configured,
@@ -221,7 +236,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		ctx,
 		jobs,
 		d.opts.Workers,
-		pollTickPeriod,
+		d.opts.PollInterval,
 		d.opts.DrainTimeout,
 		d.dispatchPollTick,
 		func(_ context.Context, j actionJob) {
@@ -309,15 +324,17 @@ func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan actionJob, ps *
 
 func (d *Daemon) pollScheduler(ctx context.Context, jobs chan actionJob, schedURL string, maxLease int) {
 	le, se := d.epochsForSchedulerURL(schedURL)
+	waitDur := satellite.LongPollWait(d.opts.PollInterval)
 	// Alerts are ours as soon as the Scheduler answers: a shutdown must not cut the answer
 	// short, or nobody would know whether they were sent.
-	leaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	leaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second+waitDur)
 	defer cancel()
 	resp, err := d.client.LeaseActions(leaseCtx, schedURL, rpc.LeaseActionsRequest{
 		ReactionnerName: d.opts.Name,
 		InstanceID:      d.instanceID,
 		Realm:           d.opts.Realm,
 		Max:             maxLease,
+		WaitMs:          int(waitDur.Milliseconds()),
 		LeaderEpoch:     le,
 		SchedulerEpoch:  se,
 	})

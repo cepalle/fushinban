@@ -49,7 +49,7 @@ func (s *Store) AcquireOrRenewLease(ctx context.Context, key, holder string, ttl
 		return lease, true, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
-		return store.Lease{}, false, err
+		return store.Lease{}, false, mapPGError(err)
 	}
 
 	var current store.Lease
@@ -59,7 +59,7 @@ func (s *Store) AcquireOrRenewLease(ctx context.Context, key, holder string, ttl
 		if errors.Is(qErr, pgx.ErrNoRows) {
 			return store.Lease{}, false, nil
 		}
-		return store.Lease{}, false, qErr
+		return store.Lease{}, false, mapPGError(qErr)
 	}
 	return current, false, nil
 }
@@ -76,7 +76,7 @@ func (s *Store) ReleaseLease(ctx context.Context, key, holder string) error {
 		WHERE lease_key = $1 AND holder = $2 AND expires_at > NOW()
 	`, key, holder)
 	if err != nil {
-		return err
+		return mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return store.ErrLeaseNotHeld
@@ -96,7 +96,7 @@ func (s *Store) GetLease(ctx context.Context, key string) (*store.Lease, error) 
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &lease, nil
 }
@@ -114,7 +114,7 @@ func (s *Store) GetBrokCursor(ctx context.Context, schedulerName string) (*store
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &cur, nil
 }
@@ -140,7 +140,7 @@ func (s *Store) SaveBrokCursor(ctx context.Context, cursor store.BrokCursor) err
 		WHERE EXCLUDED.scheduler_epoch >= brok_cursors.scheduler_epoch
 	`, cursor.SchedulerName, cursor.SchedulerEpoch, cursor.LastSeq, updated)
 	if err != nil {
-		return err
+		return mapPGError(err)
 	}
 	if tag.RowsAffected() == 0 {
 		return store.ErrStaleEpoch
@@ -271,10 +271,10 @@ func (s *Store) PutCanonicalConfigFileFenced(ctx context.Context, file store.Can
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &out, nil
 }
@@ -337,7 +337,7 @@ func (s *Store) DeleteCanonicalConfigFileFenced(ctx context.Context, path, expec
 		}
 		return store.ErrNotFound
 	}
-	return tx.Commit(ctx)
+	return mapPGError(tx.Commit(ctx))
 }
 
 // SeedCanonicalConfigFiles atomically seeds canonical_config_files only when the table is

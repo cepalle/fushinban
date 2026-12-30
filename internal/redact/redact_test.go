@@ -92,6 +92,24 @@ func TestSecretOutputString(t *testing.T) {
 			keep:   []string{"[REDACTED]"},
 		},
 		{
+			name:   "single-dash long flags across all built-in plugins",
+			in:     `check_redis -password redisPw123; check_postgres -password=pgPw456 -U postgres; check_aws -access-key myAK111 -secret-key awsSec222 -session-token awsSess333 -period 300; check_ovh -app-secret ovhApp444 -consumer-key ovhCons555 -bearer-token ovhBr666 -page public-cloud; check_azure -client-secret azSec777 -access-token azTok888; check_gcp -credentials-file /etc/gcp/sa.json -access-token gcpTok999 -project prod-1; check_scaleway -secret-key scwSec111; check_cloudflare -api-token cfTok222 -pool-id pool-9; check_json -bearer jsonBr333 -path components.db; check_snmp -community snmpComm -authpassword snmpAuth -privpassword snmpPriv -c 90; notify_smtp -P smtpPw -u smtpUsr`,
+			forbid: []string{"redisPw123", "pgPw456", "myAK111", "awsSec222", "awsSess333", "ovhApp444", "ovhCons555", "ovhBr666", "azSec777", "azTok888", "/etc/gcp/sa.json", "gcpTok999", "scwSec111", "cfTok222", "jsonBr333", "snmpComm", "snmpAuth", "snmpPriv", "smtpPw", "smtpUsr"},
+			keep:   []string{"-password [REDACTED]", "-password=[REDACTED]", "-U postgres", "-period 300", "-page public-cloud", "-project prod-1", "-pool-id pool-9", "-path components.db", "-c 90", "-privpassword [REDACTED]"},
+		},
+		{
+			name:   "single-dash -password never mangled into -p[REDACTED] leaking value",
+			in:     `check_redis -H 10.0.0.1 -password SuperSecretValue`,
+			forbid: []string{"SuperSecretValue", "-p[REDACTED]"},
+			keep:   []string{"-password [REDACTED]"},
+		},
+		{
+			name:   "attached short flag with base64 equals",
+			in:     `check_mysql -pMyBase64== -H db.local`,
+			forbid: []string{"MyBase64", "=="},
+			keep:   []string{"-p[REDACTED]", "-H db.local"},
+		},
+		{
 			name: "preserves bang outputs without rewriting",
 			in:   "WARNING!DiskFull",
 			keep: []string{"WARNING!DiskFull"},
@@ -110,7 +128,47 @@ func TestSecretOutputString(t *testing.T) {
 					t.Errorf("SecretOutputString lost %q in %q", k, got)
 				}
 			}
+			// Redaction must be idempotent.
+			if again := SecretOutputString(got); again != got {
+				t.Errorf("SecretOutputString not idempotent:\nfirst:  %q\nsecond: %q", got, again)
+			}
 		})
+	}
+}
+
+func TestIsSecretFlagArg(t *testing.T) {
+	positives := []string{
+		"-p", "-P", "-u", "-a", "-A", "-X", "-C",
+		"--password", "-password", "--PASSWORD", "-Password",
+		"--passwd", "-passwd", "--pass", "-pass", "--passphrase", "-passphrase",
+		"--token", "-token", "--secret", "-secret",
+		"--secret-key", "-secret-key", "--app-secret", "-app-secret",
+		"--consumer-key", "-consumer-key", "--session-token", "-session-token",
+		"--api-token", "-api-token", "--bearer-token", "-bearer-token",
+		"--bearer", "-bearer", "--access-token", "-access-token",
+		"--access-key", "-access-key", "--client-secret", "-client-secret",
+		"--credentials-file", "-credentials-file", "--private-key", "-private-key",
+		"--api-key", "-api-key", "--apikey", "-apikey",
+		"--auth", "-auth", "--auth-token", "-auth-token",
+		"--auth-pass", "-auth-pass", "--authpasswd", "-authpasswd", "--authpassword", "-authpassword",
+		"--priv-pass", "-priv-pass", "--privpasswd", "-privpasswd", "--privpassword", "-privpassword",
+		"--community", "-community",
+	}
+	for _, f := range positives {
+		if !IsSecretFlagArg(f) {
+			t.Errorf("IsSecretFlagArg(%q) = false, want true", f)
+		}
+	}
+	negatives := []string{
+		"", " ", "password", "-", "--", "---password",
+		"-c", "-x", "-H", "-w", "-U", "-o", "-s", "-k", "-S", "-n",
+		"--mode", "-mode", "--endpoint", "-endpoint", "--port", "-port", "-path", "-period",
+		"--password=inline", "-password=inline", "-pAttached", "-Cpublic",
+	}
+	for _, f := range negatives {
+		if IsSecretFlagArg(f) {
+			t.Errorf("IsSecretFlagArg(%q) = true, want false", f)
+		}
 	}
 }
 

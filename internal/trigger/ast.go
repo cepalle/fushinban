@@ -23,6 +23,7 @@ type CompiledTrigger struct {
 	OutputTemplate string
 	HasOutputVar   bool
 	AddMetrics     []domain.PerfMetric
+	AddMetricsRaw  string
 	BusinessImpact domain.BusinessImpact
 	BIValid        bool
 }
@@ -36,6 +37,7 @@ type EvalInput struct {
 	ExitCode       int
 	Output         string
 	Perfdata       []domain.PerfMetric
+	PerfdataRaw    string
 	BusinessImpact domain.BusinessImpact
 }
 
@@ -44,6 +46,7 @@ type EvalOutput struct {
 	ExitCode        int
 	Output          string
 	Perfdata        []domain.PerfMetric
+	PerfdataRaw     string
 	BusinessImpact  domain.BusinessImpact
 	MatchedTriggers []string
 }

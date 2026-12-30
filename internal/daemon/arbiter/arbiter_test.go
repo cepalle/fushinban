@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -304,8 +303,8 @@ define host {
 	}
 
 	var (
-		mu         sync.Mutex
-		pushedDirs []rpc.PeerDirectory
+		mu           sync.Mutex
+		pushedByRole = make(map[domain.DaemonRole]rpc.PeerDirectory)
 	)
 	makeTLSSat := func(name string, role domain.DaemonRole) *httptest.Server {
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -318,7 +317,7 @@ define host {
 				var req rpc.PushConfigRequest
 				_ = rpc.DecodeJSON(r, &req)
 				mu.Lock()
-				pushedDirs = append(pushedDirs, req.Peers)
+				pushedByRole[role] = req.Peers
 				mu.Unlock()
 				rpc.WriteJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			default:
@@ -356,24 +355,28 @@ define host {
 	arb.Reconcile(context.Background())
 
 	mu.Lock()
-	if len(pushedDirs) != 2 {
-		t.Fatalf("expected 2 config pushes (scheduler + broker), got %d", len(pushedDirs))
+	if len(pushedByRole) != 2 {
+		t.Fatalf("expected 2 config pushes (scheduler + broker), got %d", len(pushedByRole))
 	}
-	dir := pushedDirs[0]
+	schedDir := pushedByRole[domain.RoleScheduler]
+	brokerDir := pushedByRole[domain.RoleBroker]
 	mu.Unlock()
 
-	if !strings.HasPrefix(dir.ArbiterURL, "https://") {
-		t.Fatalf("expected https ArbiterURL, got %q", dir.ArbiterURL)
+	if !strings.HasPrefix(brokerDir.ArbiterURL, "https://") {
+		t.Fatalf("expected https ArbiterURL, got %q", brokerDir.ArbiterURL)
 	}
 	wantBrokerURL := rpc.FormatBaseURLWithScheme("https", bh, bp)
-	if dir.BrokerURL != wantBrokerURL {
-		t.Fatalf("expected BrokerURL=%q, got %q", wantBrokerURL, dir.BrokerURL)
+	if brokerDir.BrokerURL != wantBrokerURL {
+		t.Fatalf("expected BrokerURL=%q, got %q", wantBrokerURL, brokerDir.BrokerURL)
 	}
-	if !strings.HasPrefix(dir.HostRoutes["h1"], "https://") {
-		t.Fatalf("expected https HostRoutes[h1], got %q", dir.HostRoutes["h1"])
+	if !strings.HasPrefix(brokerDir.HostRoutes["h1"], "https://") {
+		t.Fatalf("expected https HostRoutes[h1] on broker, got %q", brokerDir.HostRoutes["h1"])
 	}
-	if len(dir.Schedulers) != 1 || dir.Schedulers[0].Scheme != "https" {
-		t.Fatalf("expected PeerEndpoint.Scheme=https on scheduler, got %+v", dir.Schedulers)
+	if len(schedDir.HostRoutes) != 0 {
+		t.Fatalf("expected scheduler PeerDirectory to strip HostRoutes, got %+v", schedDir.HostRoutes)
+	}
+	if len(brokerDir.Schedulers) != 1 || brokerDir.Schedulers[0].Scheme != "https" {
+		t.Fatalf("expected PeerEndpoint.Scheme=https on scheduler, got %+v", brokerDir.Schedulers)
 	}
 
 	// Verify ConfigObjects includes sorted modulations & discovery rules.
@@ -500,19 +503,30 @@ define host {
 	defer satSrv.Close()
 	sh, sp := hostPort(t, satSrv)
 
-	var primaryDown atomic.Bool
+	st := newHAMemoryStore()
+	spareDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(spareDir, "ha.cfg"), []byte(cfgText), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	var primaryArb *Daemon
 	primarySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if primaryDown.Load() {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
-		}
 		primaryArb.Handler().ServeHTTP(w, r)
 	}))
 	defer primarySrv.Close()
 	ph, pp := hostPort(t, primarySrv)
 
 	discardLogger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// Spare Arbiter without LeaseStore MUST be rejected cleanly.
+	if _, err := New(Options{
+		Name:      "arbiter-spare-nodb",
+		ConfigDir: spareDir,
+		Spare:     true,
+		Logger:    discardLogger,
+	}); err == nil || !strings.Contains(err.Error(), "database-url") {
+		t.Fatalf("expected error requiring --database-url for spare arbiter without LeaseStore, got %v", err)
+	}
 
 	var err error
 	primaryArb, err = New(Options{
@@ -521,6 +535,8 @@ define host {
 		Address:   ph,
 		Port:      pp,
 		MaxMissed: 2,
+		LeaseTTL:  5 * time.Second,
+		Store:     st,
 		Logger:    discardLogger,
 		Satellites: []domain.SatelliteConfig{
 			{Name: "arbiter-1", Role: domain.RoleArbiter, Realm: "All", Address: ph, Port: pp, Spare: false},
@@ -533,14 +549,15 @@ define host {
 	}
 
 	spareArb, err := New(Options{
-		Name:           "arbiter-spare",
-		ConfigDir:      tmp,
-		Address:        "127.0.0.1",
-		Port:           17799,
-		Spare:          true,
-		PeerArbiterURL: primarySrv.URL,
-		MaxMissed:      2,
-		Logger:         discardLogger,
+		Name:      "arbiter-spare",
+		ConfigDir: spareDir,
+		Address:   "127.0.0.1",
+		Port:      17799,
+		Spare:     true,
+		MaxMissed: 2,
+		LeaseTTL:  5 * time.Second,
+		Store:     st,
+		Logger:    discardLogger,
 		Satellites: []domain.SatelliteConfig{
 			{Name: "arbiter-1", Role: domain.RoleArbiter, Realm: "All", Address: ph, Port: pp, Spare: false},
 			{Name: "arbiter-spare", Role: domain.RoleArbiter, Realm: "All", Address: "127.0.0.1", Port: 17799, Spare: true},
@@ -551,8 +568,9 @@ define host {
 		t.Fatalf("New spare arbiter: %v", err)
 	}
 
-	if !primaryArb.Active() || spareArb.Active() {
-		t.Fatalf("expected primary active=true and spare active=false initially, got primary=%v spare=%v", primaryArb.Active(), spareArb.Active())
+	// Both HA Arbiters start standby until the DB leader lease is acquired.
+	if primaryArb.Active() || spareArb.Active() {
+		t.Fatalf("expected both HA arbiters inactive before lease acquisition, got primary=%v spare=%v", primaryArb.Active(), spareArb.Active())
 	}
 
 	// Verify ConfigObjects exposes sorted notification_ways and triggers.
@@ -568,8 +586,11 @@ define host {
 
 	ctx := context.Background()
 
-	// Primary reconciles and pushes config advertising itself and both Arbiters.
+	// Primary reconciles, acquires LeaseStore leader lease (epoch 1), and dispatches config.
 	primaryArb.Reconcile(ctx)
+	if !primaryArb.Active() || primaryArb.LeaderEpoch() != 1 {
+		t.Fatalf("expected primary active with epoch 1, got active=%v epoch=%d", primaryArb.Active(), primaryArb.LeaderEpoch())
+	}
 	mu.Lock()
 	if len(pushedArbiters) != 1 || pushedArbiters[0] != primarySrv.URL {
 		t.Fatalf("expected primary to push config with ArbiterURL=%s, got %v", primarySrv.URL, pushedArbiters)
@@ -591,11 +612,11 @@ define host {
 		t.Fatalf("expected 2 arbiters in Topology(), got %d (%+v)", arbCount, topo.Daemons)
 	}
 
-	// While primary is healthy, spare must stay standby and NOT push to satellites.
+	// While primary holds the DB lease, spare stays standby and must NOT push to satellites.
 	spareArb.Reconcile(ctx)
 	spareArb.Reconcile(ctx)
 	if spareArb.Active() {
-		t.Fatal("expected spare arbiter to stay standby while primary is healthy")
+		t.Fatal("expected spare arbiter to stay standby while primary holds lease")
 	}
 	mu.Lock()
 	if len(pushedArbiters) != 1 {
@@ -603,15 +624,14 @@ define host {
 	}
 	mu.Unlock()
 
-	// Primary stops -> 1st failed ping keeps spare standby; 2nd (MaxMissed) promotes spare and immediately dispatches!
-	primaryDown.Store(true)
-	spareArb.Reconcile(ctx)
-	if spareArb.Active() {
-		t.Fatal("expected spare to remain standby after only 1 missed ping (MaxMissed=2)")
+	// Primary releases leader lease -> spare immediately acquires lease (epoch 2) and dispatches!
+	primaryArb.releaseLeaderLease()
+	if primaryArb.Active() {
+		t.Fatal("expected primary inactive after releasing lease")
 	}
 	spareArb.Reconcile(ctx)
-	if !spareArb.Active() {
-		t.Fatal("expected spare arbiter to promote active=true after MaxMissed consecutive failed pings")
+	if !spareArb.Active() || spareArb.LeaderEpoch() != 2 {
+		t.Fatalf("expected spare arbiter promoted with epoch 2, got active=%v epoch=%d", spareArb.Active(), spareArb.LeaderEpoch())
 	}
 	wantSpareURL := rpc.FormatBaseURL("127.0.0.1", 17799)
 	mu.Lock()
@@ -620,22 +640,21 @@ define host {
 	}
 	mu.Unlock()
 
-	// Primary recovers -> 1st healthy ping holds spare active (failback hysteresis);
-	// 2nd consecutive healthy ping stands spare down cleanly without pushing.
-	primaryDown.Store(false)
-	spareArb.Reconcile(ctx)
-	if !spareArb.Active() {
-		t.Fatal("expected spare arbiter to remain active after only 1 healthy ping (failback hysteresis)")
+	// While spare holds lease, primary stays standby and cannot split-brain push.
+	primaryArb.Reconcile(ctx)
+	if primaryArb.Active() {
+		t.Fatal("expected primary to remain standby while spare holds DB lease")
+	}
+	// Spare releases lease -> primary reacquires (epoch 3) and spare stands down on next reconcile.
+	spareArb.releaseLeaderLease()
+	primaryArb.Reconcile(ctx)
+	if !primaryArb.Active() || primaryArb.LeaderEpoch() != 3 {
+		t.Fatalf("expected primary to reacquire lease at epoch 3, got active=%v epoch=%d", primaryArb.Active(), primaryArb.LeaderEpoch())
 	}
 	spareArb.Reconcile(ctx)
 	if spareArb.Active() {
-		t.Fatal("expected spare arbiter to stand down active=false after 2 consecutive healthy pings")
+		t.Fatal("expected spare to remain standby after primary reacquired lease")
 	}
-	mu.Lock()
-	if len(pushedArbiters) != 2 {
-		t.Fatalf("expected no additional push on spare stand-down, got %v", pushedArbiters)
-	}
-	mu.Unlock()
 }
 
 func TestArbiter_ConfigFileCRUDAndValidation(t *testing.T) {

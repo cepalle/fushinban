@@ -58,6 +58,7 @@ func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []Valida
 func newObjectBuilder(raw *RawConfig) *objectBuilder {
 	cfg := &CompiledConfig{
 		Source:                 raw.Source,
+		IntervalLength:         1,
 		UserMacros:             copyMap(raw.UserMacros),
 		Commands:               make(map[string]domain.Command),
 		Contacts:               make(map[string]domain.Contact),
@@ -87,6 +88,7 @@ func newObjectBuilder(raw *RawConfig) *objectBuilder {
 	}
 
 	if raw.IntervalLength > 0 {
+		cfg.IntervalLength = raw.IntervalLength
 		b.intervalUnit = time.Duration(raw.IntervalLength) * time.Second
 	} else if rawIL := strings.TrimSpace(raw.GlobalSettings["interval_length"]); rawIL != "" {
 		b.issues = append(b.issues, ValidationIssue{

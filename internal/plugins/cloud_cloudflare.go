@@ -53,9 +53,12 @@ func checkCloudflare(ctx context.Context, env PluginEnv, args []string) (int, st
 		return api.reachable(ctx, base+"/ips", *warnRaw, *critRaw)
 	}
 
-	apiToken := envFallback(*tokenFlag, "CLOUDFLARE_API_TOKEN")
+	apiToken, fromEnv := envFallbackWithSource(*tokenFlag, "CLOUDFLARE_API_TOKEN")
 	if apiToken == "" {
 		return 3, "UNKNOWN - check_cloudflare requires --api-token or CLOUDFLARE_API_TOKEN"
+	}
+	if fromEnv && custom != "" && !strings.EqualFold(custom, cloudflareAPIURL) {
+		return 3, "UNKNOWN - check_cloudflare refuses custom --endpoint when using ambient environment credentials"
 	}
 	hdrs := map[string]string{"Authorization": "Bearer " + apiToken, "Accept": "application/json"}
 	api.headers = func(string) map[string]string { return hdrs }

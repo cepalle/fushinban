@@ -131,6 +131,7 @@ func WithNotifierOptions(opts NotifierOptions) NotifierOption {
 		}
 		if len(opts.ExtraEnv) > 0 {
 			n.extraEnv = append([]string(nil), opts.ExtraEnv...)
+			n.rebuildCachedEnvLocked()
 		}
 		if opts.Clock != nil {
 			n.env.Clock = opts.Clock
@@ -251,6 +252,7 @@ func WithNotifierAllowPowerShellBypass(allow bool) NotifierOption {
 func WithNotifierExtraEnv(env []string) NotifierOption {
 	return func(n *MultiNotifier) {
 		n.extraEnv = append([]string(nil), env...)
+		n.rebuildCachedEnvLocked()
 	}
 }
 
@@ -266,8 +268,13 @@ type MultiNotifier struct {
 	allowedDir              string
 	allowPowerShellBypass   bool
 	extraEnv                []string
+	cachedEnv               []string
 	defaultTimeout          time.Duration
 	webhookTimeout          time.Duration
+}
+
+func (n *MultiNotifier) rebuildCachedEnvLocked() {
+	n.cachedEnv = sanitizedEnv(n.extraEnv...)
 }
 
 // NewMultiNotifier creates a MultiNotifier with SSRF-protected webhooks (defaulting to
@@ -297,6 +304,9 @@ func NewMultiNotifier(logger *slog.Logger, opts ...NotifierOption) *MultiNotifie
 		if opt != nil {
 			opt(n)
 		}
+	}
+	if n.cachedEnv == nil {
+		n.rebuildCachedEnvLocked()
 	}
 	return n
 }
@@ -414,6 +424,7 @@ func (n *MultiNotifier) SendArgs(ctx context.Context, argv []string, req domain.
 		AllowedDir:              n.allowedDir,
 		AllowPowerShellBypass:   n.allowPowerShellBypass,
 		ExtraEnv:                append([]string(nil), n.extraEnv...),
+		CachedEnv:               n.cachedEnv,
 	}
 	defaultTimeout := n.defaultTimeout
 	var (

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -722,7 +723,7 @@ func TestHAChaos_StageB_ApplySingleBrokFallbackFenced(t *testing.T) {
 		onFencedBatch: func(ctx context.Context, sn string, se int64, ik string, ie int64, broks []domain.Brok, lastSeq int64) (bool, error) {
 			if len(broks) > 1 {
 				batchAttempted.Store(true)
-				return true, errors.New("simulated transient multi-brok batch failure")
+				return true, fmt.Errorf("simulated poison-pill multi-brok batch failure: %w", store.ErrValidation)
 			}
 			if len(broks) == 1 {
 				if ik == "" || ie <= 0 || se != 3 {

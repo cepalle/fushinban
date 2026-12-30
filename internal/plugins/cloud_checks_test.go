@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,7 +58,9 @@ func TestCloudChecks_BlockIMDSByDefault(t *testing.T) {
 	}
 
 	// Token-exchange SSRF/IMDS blocks on Azure and GCP must also return CRITICAL (2), not UNKNOWN (3).
-	credFile := filepath.Join(t.TempDir(), "sa.json")
+	credDir := t.TempDir()
+	credFile := filepath.Join(credDir, "sa.json")
+	r.SetCredentialsDir(credDir)
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -189,7 +192,8 @@ func TestCheckGCP_JWTExchangeCacheAndModes(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	credPath := filepath.Join(t.TempDir(), "sa.json")
+	credDir := t.TempDir()
+	credPath := filepath.Join(credDir, "sa.json")
 	credJSON, _ := json.Marshal(map[string]string{
 		"client_email": "mon@p1.iam.gserviceaccount.com",
 		"private_key":  pemKey,
@@ -201,6 +205,7 @@ func TestCheckGCP_JWTExchangeCacheAndModes(t *testing.T) {
 	}
 
 	r := loopbackRunner()
+	r.SetCredentialsDir(credDir)
 	ctx := context.Background()
 
 	// Status mode (zero creds) -> CRITICAL outage
@@ -418,5 +423,363 @@ func TestCheckScalewayAndCloudflare(t *testing.T) {
 	}
 	if res := r.Execute(ctx, domain.CheckRequest{CommandLine: "builtin://check_cloudflare --mode pool --account-id a1 --pool-id p1" + cfBase}); res.ExitCode != 1 {
 		t.Fatalf("expected Cloudflare pool partial WARNING, got %+v", res)
+	}
+}
+
+func TestCloudChecks_ForbidCustomEndpointWithAmbientEnvCredentials(t *testing.T) {
+	var hits atomic.Int32
+	var sawAmzSession atomic.Bool
+	spy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Amz-Security-Token") != "" {
+			sawAmzSession.Store(true)
+		}
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, `{}`)
+	}))
+	defer spy.Close()
+
+	credDir := t.TempDir()
+	saFile := filepath.Join(credDir, "sa.json")
+	saJSON, _ := json.Marshal(map[string]string{
+		"client_email": "ambient@p1.iam.gserviceaccount.com",
+		"private_key":  testRSAKeyPEM(t),
+		"token_uri":    spy.URL + "/token",
+		"project_id":   "p1",
+	})
+	if err := os.WriteFile(saFile, saJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Populate Poller ambient OS environment secrets for every provider.
+	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAAMBIENTKEY123456")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "ambient-aws-secret")
+	t.Setenv("AWS_SESSION_TOKEN", "ambient-aws-session")
+	t.Setenv("AZURE_ACCESS_TOKEN", "ambient-azure-token")
+	t.Setenv("AZURE_TENANT_ID", "ambient-tenant")
+	t.Setenv("AZURE_CLIENT_ID", "ambient-client")
+	t.Setenv("AZURE_CLIENT_SECRET", "ambient-secret")
+	t.Setenv("GOOGLE_OAUTH_ACCESS_TOKEN", "ambient-gcp-token")
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", saFile)
+	t.Setenv("OVH_BEARER_TOKEN", "ambient-ovh-bearer")
+	t.Setenv("OVH_APPLICATION_KEY", "ambient-ovh-ak")
+	t.Setenv("OVH_APPLICATION_SECRET", "ambient-ovh-as")
+	t.Setenv("OVH_CONSUMER_KEY", "ambient-ovh-ck")
+	t.Setenv("SCW_SECRET_KEY", "ambient-scw-secret")
+	t.Setenv("CLOUDFLARE_API_TOKEN", "ambient-cf-token")
+
+	r := loopbackRunner()
+	r.SetCredentialsDir(credDir)
+	ctx := context.Background()
+
+	cmds := []string{
+		"builtin://check_aws --mode sts --endpoint " + spy.URL,
+		"builtin://check_aws --mode sts --access-key explicit-ak --endpoint " + spy.URL,
+		"builtin://check_azure --mode resource-health --resource-id sub/1 --endpoint " + spy.URL,
+		"builtin://check_azure --mode resource-health --resource-id sub/1 --tenant-id t --client-id c --auth-endpoint " + spy.URL,
+		"builtin://check_gcp --mode gcs --bucket b --endpoint " + spy.URL,
+		"builtin://check_gcp --mode gcs --bucket b --token-url " + spy.URL + "/token",
+		"builtin://check_ovh --mode me --endpoint " + spy.URL,
+		"builtin://check_ovh --mode me --app-key explicit-ak --endpoint " + spy.URL,
+		"builtin://check_scaleway --mode instance --instance-id i1 --endpoint " + spy.URL,
+		"builtin://check_cloudflare --mode token --endpoint " + spy.URL,
+	}
+	for _, cmd := range cmds {
+		res := r.Execute(ctx, domain.CheckRequest{CommandLine: cmd})
+		if res.ExitCode != 3 || !strings.Contains(strings.ToLower(res.Output), "ambient") {
+			t.Fatalf("expected ambient credential exfiltration blocked (exit 3) for %q, got %+v", cmd, res)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("ambient credentials triggered %d HTTP requests to custom endpoint (want 0)", hits.Load())
+	}
+
+	// Explicit AWS keys with custom endpoint must NOT inherit ambient AWS_SESSION_TOKEN.
+	resExplicit := r.Execute(ctx, domain.CheckRequest{
+		CommandLine: "builtin://check_aws --mode s3 --bucket b --access-key AKEXPLICIT --secret-key SKEXPLICIT --endpoint " + spy.URL,
+	})
+	if resExplicit.ExitCode != 0 {
+		t.Fatalf("expected explicit AWS creds to custom loopback endpoint to succeed, got %+v", resExplicit)
+	}
+	if sawAmzSession.Load() {
+		t.Fatal("explicit AWS check leaked ambient AWS_SESSION_TOKEN to custom endpoint")
+	}
+
+	// Hostname injection via --region or S3 --bucket must also be rejected before any HTTP call.
+	for _, badCmd := range []string{
+		"builtin://check_aws --mode sts --region evil.example.com/",
+		"builtin://check_aws --mode sts --region us-east-1@evil.example.com",
+		"builtin://check_aws --mode s3 --bucket evil.example.com/",
+		"builtin://check_aws --mode s3 --bucket a..b",
+	} {
+		res := r.Execute(ctx, domain.CheckRequest{CommandLine: badCmd})
+		if res.ExitCode != 3 {
+			t.Fatalf("expected invalid AWS region/bucket rejected (exit 3) for %q, got %+v", badCmd, res)
+		}
+	}
+}
+
+func TestCheckGCP_CredentialsDirConfinementAndTokenURIValidation(t *testing.T) {
+	pemKey := testRSAKeyPEM(t)
+	credDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	writeSA := func(path, tokenURI string) {
+		t.Helper()
+		b, err := json.Marshal(map[string]string{
+			"client_email": "sa@p1.iam.gserviceaccount.com",
+			"private_key":  pemKey,
+			"token_uri":    tokenURI,
+			"project_id":   "p1",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	outsideFile := filepath.Join(outsideDir, "outside.json")
+	writeSA(outsideFile, "https://oauth2.googleapis.com/token")
+
+	goodFile := filepath.Join(credDir, "sa.json")
+	writeSA(goodFile, "https://oauth2.googleapis.com/token")
+
+	evilTokenURIFile := filepath.Join(credDir, "evil_uri.json")
+	writeSA(evilTokenURIFile, "https://evil.example.com/token")
+
+	httpGoogleURIFile := filepath.Join(credDir, "http_google.json")
+	writeSA(httpGoogleURIFile, "http://oauth2.googleapis.com/token")
+
+	imdsURIFile := filepath.Join(credDir, "imds_uri.json")
+	writeSA(imdsURIFile, "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token")
+
+	ctx := context.Background()
+
+	// 1. Fail closed when CredentialsDir is empty.
+	rNoDir := loopbackRunner()
+	resNoDir := rNoDir.Execute(ctx, domain.CheckRequest{
+		CommandLine: "builtin://check_gcp --mode gcs --bucket b --credentials-file " + filepath.ToSlash(goodFile),
+	})
+	if resNoDir.ExitCode != 3 || !strings.Contains(resNoDir.Output, "CredentialsDir") {
+		t.Fatalf("expected fail-closed CredentialsDir error, got %+v", resNoDir)
+	}
+
+	// 2. Reject path traversal and outside absolute paths when CredentialsDir is set.
+	r := loopbackRunner()
+	r.SetCredentialsDir(credDir)
+	for _, badPath := range []string{
+		"../outside.json",
+		filepath.ToSlash(outsideFile),
+		"../../etc/passwd",
+	} {
+		res := r.Execute(ctx, domain.CheckRequest{
+			CommandLine: "builtin://check_gcp --mode gcs --bucket b --credentials-file " + badPath,
+		})
+		if res.ExitCode != 3 || !strings.Contains(res.Output, "escapes CredentialsDir") {
+			t.Fatalf("expected path escape rejected for %q, got %+v", badPath, res)
+		}
+	}
+
+	// 3. Symlink inside CredentialsDir pointing outside MUST fail closed via os.OpenRoot.
+	escapeLink := filepath.Join(credDir, "escape_link.json")
+	if err := os.Symlink(outsideFile, escapeLink); err == nil {
+		resLink := r.Execute(ctx, domain.CheckRequest{
+			CommandLine: "builtin://check_gcp --mode gcs --bucket b --credentials-file escape_link.json",
+		})
+		if resLink.ExitCode != 3 {
+			t.Fatalf("expected symlink escape rejected by os.OpenRoot, got %+v", resLink)
+		}
+	}
+
+	// 4. Untrusted or non-HTTPS token_uri inside SA JSON MUST be blocked with exit 2 before any HTTP call.
+	for _, badSA := range []string{"evil_uri.json", "http_google.json", "imds_uri.json"} {
+		res := r.Execute(ctx, domain.CheckRequest{
+			CommandLine: "builtin://check_gcp --mode gcs --bucket b --credentials-file " + badSA,
+		})
+		if res.ExitCode != 2 || !strings.Contains(strings.ToLower(res.Output), "blocked") {
+			t.Fatalf("expected untrusted token_uri in %s blocked (exit 2), got %+v", badSA, res)
+		}
+	}
+
+	// 5. Valid relative path inside CredentialsDir works cleanly with loopback test server.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "rel-tok", "expires_in": 3600})
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"name":"my-b"}`)
+	}))
+	defer srv.Close()
+
+	resOK := r.Execute(ctx, domain.CheckRequest{
+		CommandLine: "builtin://check_gcp --mode gcs --bucket my-b --credentials-file sa.json --token-url " + srv.URL + "/token --endpoint " + srv.URL,
+	})
+	if resOK.ExitCode != 0 {
+		t.Fatalf("expected relative path sa.json inside CredentialsDir to succeed, got %+v", resOK)
+	}
+}
+
+func TestCloudChecks_DisableRedirectsAndRequireHTTPSOnNonLoopback(t *testing.T) {
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, `{"server":{"name":"app","state":"running"},"success":true,"result":{"status":"active"}}`)
+	}))
+	defer targetSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+r.URL.RequestURI(), http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	r := loopbackRunner()
+	ctx := context.Background()
+
+	// Cloud probes MUST NOT follow redirects (so credentials are never forwarded).
+	for _, cmd := range []string{
+		"builtin://check_aws --mode sts --access-key ak --secret-key sk --endpoint " + redirSrv.URL,
+		"builtin://check_azure --mode resource-health --resource-id sub/1 --access-token tok --endpoint " + redirSrv.URL,
+		"builtin://check_gcp --mode gcs --bucket b --access-token tok --endpoint " + redirSrv.URL,
+		"builtin://check_ovh --mode me --bearer-token tok --endpoint " + redirSrv.URL,
+		"builtin://check_scaleway --mode instance --instance-id i1 --secret-key sk --endpoint " + redirSrv.URL,
+		"builtin://check_cloudflare --mode token --api-token tok --endpoint " + redirSrv.URL,
+	} {
+		res := r.Execute(ctx, domain.CheckRequest{CommandLine: cmd})
+		if res.ExitCode == 0 {
+			t.Fatalf("expected redirect refused (non-0 exit) for %q, got %+v", cmd, res)
+		}
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("cloud probes followed redirect %d times (expected 0)", targetHits.Load())
+	}
+
+	// Non-loopback plain HTTP cloud endpoints MUST be rejected even when AllowLoopback=true.
+	for _, cmd := range []string{
+		"builtin://check_aws --mode sts --access-key ak --secret-key sk --endpoint http://10.0.0.1",
+		"builtin://check_scaleway --mode instance --instance-id i1 --secret-key sk --endpoint http://example.com",
+		"builtin://check_cloudflare --mode token --api-token tok --endpoint http://10.20.30.40",
+	} {
+		res := r.Execute(ctx, domain.CheckRequest{CommandLine: cmd})
+		if res.ExitCode != 2 || !strings.Contains(strings.ToLower(res.Output), "https required") {
+			t.Fatalf("expected non-loopback plain HTTP rejected for %q, got %+v", cmd, res)
+		}
+	}
+}
+
+func TestCloudCaches_PerEnvIsolationSingleflightAndLRU(t *testing.T) {
+	// 1. Separate HybridRunners do NOT share token caches or OVH clock offset caches.
+	var azureCalls atomic.Int32
+	gate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/oauth2/v2.0/token"):
+			if azureCalls.Add(1) == 1 {
+				<-gate
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "sf-tok", "expires_in": 3600})
+		case r.URL.Path == "/auth/time":
+			_, _ = fmt.Fprint(w, "1780315242")
+		default:
+			_, _ = fmt.Fprint(w, `{"properties":{"availabilityState":"Available","summary":"OK"}}`)
+		}
+	}))
+	defer srv.Close()
+
+	r1 := loopbackRunner()
+	r2 := loopbackRunner()
+	ctx := context.Background()
+	cmd := "builtin://check_azure --mode resource-health --resource-id sub/1 --tenant-id t1 --client-id c1 --client-secret s1 --endpoint " + srv.URL + " --auth-endpoint " + srv.URL
+
+	// Launch 6 concurrent requests on r1 -> singleflight collapses them into 1 token call.
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res := r1.Execute(ctx, domain.CheckRequest{CommandLine: cmd})
+			if res.ExitCode != 0 {
+				t.Errorf("concurrent azure check failed: %+v", res)
+			}
+		}()
+	}
+	time.Sleep(40 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	if got := azureCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to coalesce 6 concurrent token refreshes into 1 call, got %d", got)
+	}
+
+	// r2 has its own independent PluginEnv cache -> triggers a 2nd token call (no package global!).
+	if res := r2.Execute(ctx, domain.CheckRequest{CommandLine: cmd}); res.ExitCode != 0 {
+		t.Fatalf("r2 azure check failed: %+v", res)
+	}
+	if got := azureCalls.Load(); got != 2 {
+		t.Fatalf("expected isolated r2 cache to perform its own token call (total 2), got %d", got)
+	}
+
+	// 2. Zero-value PluginEnv{} works cleanly without panicking.
+	zeroEnv := PluginEnv{
+		Policy: netguard.Policy{AllowLoopback: true},
+	}
+	if code, out := checkAzure(ctx, zeroEnv, []string{
+		"--mode", "resource-health", "--resource-id", "sub/1",
+		"--access-token", "direct", "--endpoint", srv.URL,
+	}); code != 0 {
+		t.Fatalf("zero-value PluginEnv checkAzure failed: %d %q", code, out)
+	}
+
+	// 3. OVH clock offset cache enforces bounded LRU eviction.
+	ovhCache := newOVHClockCache(2)
+	t0 := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	ovhCache.set("https://a", 1, t0.Add(time.Hour))
+	ovhCache.set("https://b", 2, t0.Add(time.Hour))
+	// Touch "https://a" so "https://b" becomes LRU.
+	if d, ok := ovhCache.get("https://a", t0); !ok || d != 1 {
+		t.Fatalf("expected cache hit for a=1, got %d %v", d, ok)
+	}
+	ovhCache.set("https://c", 3, t0.Add(time.Hour))
+	if _, ok := ovhCache.get("https://b", t0); ok {
+		t.Fatal("expected LRU entry b to be evicted")
+	}
+	if d, ok := ovhCache.get("https://a", t0); !ok || d != 1 {
+		t.Fatalf("expected recently used entry a to remain cached, got %d %v", d, ok)
+	}
+	if d, ok := ovhCache.get("https://c", t0); !ok || d != 3 {
+		t.Fatalf("expected new entry c to be cached, got %d %v", d, ok)
+	}
+
+	// 4. Parsed GCP SA credential cache caches by (path, mtime, size) and reloads on file update.
+	credDir := t.TempDir()
+	saPath := filepath.Join(credDir, "cached_sa.json")
+	writeSAEmail := func(email string) {
+		b, _ := json.Marshal(map[string]string{
+			"client_email": email,
+			"private_key":  testRSAKeyPEM(t),
+			"project_id":   "proj-a",
+		})
+		if err := os.WriteFile(saPath, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSAEmail("first@p.iam.gserviceaccount.com")
+	pEnv := newPluginEnvWithState(netguard.MonitoringPolicy(), nil, credDir, nil)
+	first, err := loadGCPServiceAccount(pEnv, "cached_sa.json")
+	if err != nil || first.privKey == nil {
+		t.Fatalf("first loadGCPServiceAccount failed: %v", err)
+	}
+	second, err := loadGCPServiceAccount(pEnv, "cached_sa.json")
+	if err != nil || second.privKey != first.privKey {
+		t.Fatalf("expected cached *rsa.PrivateKey pointer reuse on unchanged file")
+	}
+	// Update file with different email/length and bumped mtime -> cache invalidates automatically.
+	writeSAEmail("second-rotated-email@p.iam.gserviceaccount.com")
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(saPath, future, future)
+	third, err := loadGCPServiceAccount(pEnv, "cached_sa.json")
+	if err != nil || third.sa.ClientEmail != "second-rotated-email@p.iam.gserviceaccount.com" || third.privKey == first.privKey {
+		t.Fatalf("expected cache reload after file mtime/size change, got email=%q err=%v", third.sa.ClientEmail, err)
 	}
 }

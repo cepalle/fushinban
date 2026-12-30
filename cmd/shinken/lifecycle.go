@@ -33,17 +33,17 @@ func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config) *http.
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
+		WriteTimeout:      0, // SSE streams and large RPC responses use per-request deadlines / context timeouts
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
 }
 
-func shutdownServersConcurrently(timeout time.Duration, srvs ...*http.Server) {
+func shutdownServersConcurrently(parentCtx context.Context, timeout time.Duration, srvs ...*http.Server) {
 	if timeout <= 0 {
 		timeout = defaultShutdownTimeout
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), timeout)
 	defer cancel()
 
 	var wg sync.WaitGroup
@@ -86,9 +86,12 @@ type managedAuxListener struct {
 	run func(ctx context.Context) error
 }
 
-// runOrderedLifecycle coordinates startup and deterministic 2-phase shutdown
-// (with caller-deferred DB/resource cleanup running strictly as Phase 3):
+// runOrderedLifecycle coordinates startup and deterministic phased shutdown
+// (with caller-deferred DB/resource cleanup running strictly as the final phase):
 //
+//	Pre-shutdown: Optional preShutdownDrain hook runs BEFORE closing HTTP/RPC
+//	              listeners so daemons (e.g. Scheduler/Broker) can stop leasing
+//	              new work while draining buffered broks and in-flight results.
 //	Phase 1: Stop all public HTTP/RPC listeners concurrently (with Close fallback)
 //	         and stop auxiliary TCP listeners (Livestatus, NSCA TLS).
 //	Phase 2: Cancel daemonCtx and wait for daemon loops, in-flight drains, and
@@ -98,6 +101,7 @@ func runOrderedLifecycle(
 	httpServers []managedHTTPServer,
 	auxListeners []managedAuxListener,
 	daemonRun func(context.Context) error,
+	preShutdownDrain func(context.Context),
 	shutdownTimeout time.Duration,
 ) error {
 	runCtx, cancelRun := context.WithCancel(sigCtx)
@@ -105,13 +109,13 @@ func runOrderedLifecycle(
 
 	// baseCtx is wired into http.Server.BaseContext and canceled at the start of Phase 1
 	// so long-lived SSE handlers exit immediately instead of stalling until shutdownTimeout.
-	baseCtx, cancelBase := context.WithCancel(context.Background())
+	baseCtx, cancelBase := context.WithCancel(context.WithoutCancel(sigCtx))
 	defer cancelBase()
 
-	auxCtx, cancelAux := context.WithCancel(context.Background())
+	auxCtx, cancelAux := context.WithCancel(context.WithoutCancel(sigCtx))
 	defer cancelAux()
 
-	daemonCtx, cancelDaemon := context.WithCancel(context.Background())
+	daemonCtx, cancelDaemon := context.WithCancel(context.WithoutCancel(sigCtx))
 	defer cancelDaemon()
 
 	var (
@@ -182,10 +186,22 @@ func runOrderedLifecycle(
 
 	<-runCtx.Done()
 
+	// Pre-shutdown drain: give the daemon a bounded window to stop leasing new work
+	// and flush buffered broks/results while HTTP/RPC endpoints remain reachable.
+	if preShutdownDrain != nil {
+		preBudget := shutdownTimeout
+		if preBudget <= 0 {
+			preBudget = defaultShutdownTimeout
+		}
+		preCtx, cancelPre := context.WithTimeout(context.WithoutCancel(sigCtx), preBudget)
+		preShutdownDrain(preCtx)
+		cancelPre()
+	}
+
 	// Phase 1: Cancel request base context & auxiliary listeners, then stop HTTP/RPC servers concurrently.
 	cancelBase()
 	cancelAux()
-	shutdownServersConcurrently(shutdownTimeout, srvs...)
+	shutdownServersConcurrently(sigCtx, shutdownTimeout, srvs...)
 	srvWG.Wait()
 
 	// Phase 2: Cancel daemon background loops and wait (bounded) for graceful drain & lease release.
@@ -254,6 +270,7 @@ func serveDaemonWithContext(
 	serverTLS *tls.Config,
 	auxListeners []managedAuxListener,
 	runFn func(context.Context) error,
+	preShutdownDrain func(context.Context),
 	logger *slog.Logger,
 	role, name string,
 ) error {
@@ -273,21 +290,23 @@ func serveDaemonWithContext(
 		}},
 		auxListeners,
 		runFn,
+		preShutdownDrain,
 		defaultShutdownTimeout,
 	)
 }
 
 // --- Store & Outbox Adapter Helpers ---
 
-func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, disableOutputCodec bool, logger *slog.Logger) (store.Store, error) {
+func openStoreWithCodecOption(ctx context.Context, cfg dbFlags, role dbRoleDefaults, disableOutputCodec bool, logger *slog.Logger) (store.Store, error) {
+	pgOpts, err := cfg.openOptions(role, disableOutputCodec)
+	if err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
 		logger.Warn("SHINKEN_DATABASE_URL is empty; running with ephemeral in-memory store")
 		return memory.NewWithOptions(memory.Options{DisableOutputCodec: disableOutputCodec}), nil
 	}
-	return openPostgresWithRetryOpts(ctx, cfg.DatabaseURL, postgres.OpenOptions{
-		AutoMigrate:        cfg.AutoMigrate,
-		DisableOutputCodec: disableOutputCodec,
-	}, logger)
+	return openPostgresWithRetryOpts(ctx, cfg.DatabaseURL, pgOpts, logger)
 }
 
 func openPostgresWithRetry(ctx context.Context, dbURL string, autoMigrate bool, logger *slog.Logger) (*postgres.Store, error) {
@@ -299,7 +318,14 @@ func openPostgresWithRetryOpts(ctx context.Context, dbURL string, opts postgres.
 	for attempt := range 15 {
 		st, err := postgres.OpenWithOptions(ctx, dbURL, opts)
 		if err == nil {
-			logger.Info("connected to PostgreSQL", "auto_migrate", opts.AutoMigrate)
+			manageParts := opts.ManagePartitions == nil || *opts.ManagePartitions
+			logger.Info("connected to PostgreSQL",
+				"auto_migrate", opts.AutoMigrate,
+				"max_conns", opts.MaxConns,
+				"min_conns", opts.MinConns,
+				"manage_partitions", manageParts,
+				"pgbouncer_tx_pool", opts.PgBouncerTransactionPool,
+			)
 			return st, nil
 		}
 		lastErr = err

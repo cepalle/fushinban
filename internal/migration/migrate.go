@@ -95,19 +95,77 @@ func MigrateLegacyFiles(files map[string]string, opts MigrateOptions) (*Migratio
 	return migrateRaw(raw, opts), nil
 }
 
-// WriteMigratedDirectory writes all generated canonical .cfg files from report into outDir
-// using os.OpenRoot, symlink rejection, and atomic temp-file + rename writes, then verifies
-// the written directory via config.LoadDirectory.
+// WriteMigratedDirectory stages all generated canonical .cfg files from report into a
+// temporary directory, validates the staged bundle via config.LoadDirectory, and only
+// commits files into outDir (using os.OpenRoot, symlink rejection, and atomic writes)
+// once validation succeeds so failed migrations never leave partial garbage in outDir.
 func WriteMigratedDirectory(outDir string, report *MigrationReport) (config.ValidationResult, error) {
 	if report == nil || len(report.Files) == 0 {
 		return config.ValidationResult{}, fmt.Errorf("migration report contains no output files")
 	}
-	if err := os.MkdirAll(outDir, 0o750); err != nil {
-		return config.ValidationResult{}, fmt.Errorf("create output directory %s: %w", outDir, err)
-	}
 	absOut, err := filepath.Abs(outDir)
 	if err != nil {
 		return config.ValidationResult{}, fmt.Errorf("resolve output directory %s: %w", outDir, err)
+	}
+
+	type stagedFile struct {
+		origPath string
+		relPath  string
+		content  []byte
+	}
+	staged := make([]stagedFile, 0, len(report.Files))
+	for _, f := range report.Files {
+		relPath, err := confinedRelativePath(absOut, f.Path)
+		if err != nil {
+			return config.ValidationResult{}, err
+		}
+		staged = append(staged, stagedFile{
+			origPath: f.Path,
+			relPath:  relPath,
+			content:  []byte(f.Content),
+		})
+	}
+
+	// Stage into a temporary directory and validate via config.LoadDirectory before
+	// creating or modifying anything inside outDir.
+	stageDir, err := os.MkdirTemp("", "shinken-migrate-stage-*")
+	if err != nil {
+		return config.ValidationResult{}, fmt.Errorf("create migration staging dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(stageDir) }()
+
+	if err := func() error {
+		stageRoot, openErr := os.OpenRoot(stageDir)
+		if openErr != nil {
+			return fmt.Errorf("open migration staging root: %w", openErr)
+		}
+		defer func() { _ = stageRoot.Close() }()
+
+		for _, sf := range staged {
+			if err := ensureRootDir(stageRoot, filepath.Dir(sf.relPath)); err != nil {
+				return fmt.Errorf("stage directory for %s: %w", sf.origPath, err)
+			}
+			if err := writeRootFileAtomic(stageRoot, sf.relPath, sf.content, 0o600); err != nil {
+				return fmt.Errorf("stage %s: %w", sf.origPath, err)
+			}
+		}
+		if err := ensureRootDir(stageRoot, "packs"); err != nil {
+			return fmt.Errorf("stage packs directory: %w", err)
+		}
+		return nil
+	}(); err != nil {
+		return config.ValidationResult{}, err
+	}
+
+	_, val, err := config.LoadDirectory(stageDir)
+	if err != nil {
+		return val, err
+	}
+
+	// Validation succeeded: pre-flight destination targets inside outDir (rejecting
+	// any symlink or directory collision before committing any file), then commit atomically.
+	if err := os.MkdirAll(outDir, 0o750); err != nil {
+		return val, fmt.Errorf("create output directory %s: %w", outDir, err)
 	}
 	if resolved, evalErr := filepath.EvalSymlinks(absOut); evalErr == nil {
 		absOut = resolved
@@ -116,37 +174,74 @@ func WriteMigratedDirectory(outDir string, report *MigrationReport) (config.Vali
 
 	root, err := os.OpenRoot(absOut)
 	if err != nil {
-		return config.ValidationResult{}, fmt.Errorf("open output root %s: %w", absOut, err)
+		return val, fmt.Errorf("open output root %s: %w", absOut, err)
 	}
 	defer func() { _ = root.Close() }()
 
-	for _, f := range report.Files {
-		relPath, err := confinedRelativePath(absOut, f.Path)
-		if err != nil {
-			return config.ValidationResult{}, err
+	for _, sf := range staged {
+		if err := checkRootDirNoSymlink(root, filepath.Dir(sf.relPath)); err != nil {
+			return val, fmt.Errorf("validate directory for %s: %w", sf.origPath, err)
 		}
-		if err := ensureRootDir(root, filepath.Dir(relPath)); err != nil {
-			return config.ValidationResult{}, fmt.Errorf("create directory for %s: %w", f.Path, err)
-		}
-		if info, lerr := root.Lstat(relPath); lerr == nil {
+		if info, lerr := root.Lstat(sf.relPath); lerr == nil {
 			if info.Mode()&os.ModeSymlink != 0 {
-				return config.ValidationResult{}, fmt.Errorf("migrated output path %q is a symlink", f.Path)
+				return val, fmt.Errorf("migrated output path %q is a symlink", sf.origPath)
 			}
 			if info.IsDir() {
-				return config.ValidationResult{}, fmt.Errorf("migrated output path %q is a directory", f.Path)
+				return val, fmt.Errorf("migrated output path %q is a directory", sf.origPath)
 			}
 		} else if !errors.Is(lerr, os.ErrNotExist) {
-			return config.ValidationResult{}, fmt.Errorf("stat %s: %w", f.Path, lerr)
+			return val, fmt.Errorf("stat %s: %w", sf.origPath, lerr)
 		}
-		if err := writeRootFileAtomic(root, relPath, []byte(f.Content), 0o600); err != nil {
-			return config.ValidationResult{}, fmt.Errorf("write %s: %w", f.Path, err)
+	}
+	if err := checkRootDirNoSymlink(root, "packs"); err != nil {
+		return val, fmt.Errorf("validate packs directory: %w", err)
+	}
+
+	for _, sf := range staged {
+		if err := ensureRootDir(root, filepath.Dir(sf.relPath)); err != nil {
+			return val, fmt.Errorf("create directory for %s: %w", sf.origPath, err)
+		}
+		if err := writeRootFileAtomic(root, sf.relPath, sf.content, 0o600); err != nil {
+			return val, fmt.Errorf("write %s: %w", sf.origPath, err)
 		}
 	}
 	if err := ensureRootDir(root, "packs"); err != nil {
-		return config.ValidationResult{}, fmt.Errorf("create packs directory: %w", err)
+		return val, fmt.Errorf("create packs directory: %w", err)
 	}
-	_, val, err := config.LoadDirectory(absOut)
-	return val, err
+	return val, nil
+}
+
+func checkRootDirNoSymlink(root *os.Root, relDir string) error {
+	clean := filepath.Clean(relDir)
+	if clean == "." || clean == "" {
+		return nil
+	}
+	parts := strings.Split(clean, string(os.PathSeparator))
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = filepath.Join(cur, p)
+		}
+		if info, err := root.Lstat(cur); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("directory %q is a symlink", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("path %q is not a directory", cur)
+			}
+			continue
+		} else if errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else {
+			return err
+		}
+	}
+	return nil
 }
 
 func confinedRelativePath(absOut, relPath string) (string, error) {

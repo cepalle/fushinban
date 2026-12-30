@@ -443,3 +443,24 @@ data:
   {{ $filename }}: |
     {{- $content | nindent 4 }}
   {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-web-nginx
+  labels:
+    {{- include "shinken-go.labels" . | nindent 4 }}
+    {{- include "shinken-go.selectorLabels" (dict "root" . "component" "web") | nindent 4 }}
+data:
+  00-brokers-upstream.conf: |
+    upstream shinken_brokers {
+      {{- $brokerReplicas := int .Values.broker.replicas }}
+      {{- if gt $brokerReplicas 0 }}
+      {{- range $i := until $brokerReplicas }}
+        server {{ $fullname }}-broker-{{ $i }}.{{ $fullname }}-broker-headless:{{ $.Values.broker.apiPort }} max_fails=2 fail_timeout=10s;
+      {{- end }}
+      {{- else }}
+        server {{ $fullname }}-broker:{{ .Values.broker.apiPort }} max_fails=2 fail_timeout=10s;
+      {{- end }}
+        keepalive 32;
+    }

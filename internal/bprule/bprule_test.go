@@ -377,3 +377,74 @@ func TestEvaluate_NestedExplanationPreservesOuterPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestThreshold_NegatedWildcardExpansion(t *testing.T) {
+	lookup := sortedFakeLookup{fakeLookup: fakeLookup{
+		hosts: map[string]domain.HostState{
+			"web-01": domain.HostUp,
+			"web-02": domain.HostDown,
+			"web-03": domain.HostDown,
+		},
+		services: map[string]map[string]domain.ServiceState{
+			"web-01": {"HTTP": domain.ServiceOK},
+			"web-02": {"HTTP": domain.ServiceCritical},
+			"web-03": {"HTTP": domain.ServiceCritical},
+		},
+	}}
+
+	// 1. Negated wildcard service inside ThresholdNode expands into 3 negated children.
+	// web-01/HTTP=OK -> NOT=CRITICAL; web-02/HTTP=CRITICAL -> NOT=OK; web-03/HTTP=CRITICAL -> NOT=OK -> 2 of 3 OK!
+	ast, err := Parse("2 of: !(web-*,HTTP)")
+	if err != nil {
+		t.Fatalf("Parse(2 of: !(web-*,HTTP)): %v", err)
+	}
+	res := Evaluate(ast, lookup)
+	if res.State != domain.ServiceOK || len(res.Dependencies) != 3 {
+		t.Fatalf("Evaluate(2 of: !(web-*,HTTP)) = %s deps=%v (%s), want OK with 3 deps", res.State, res.Dependencies, res.Explanation)
+	}
+	compiled := Compile(ast, lookup)
+	if got := compiled.EvalState(lookup); got != domain.ServiceOK {
+		t.Fatalf("CompiledRule.EvalState = %s, want OK", got)
+	}
+
+	// Requiring 3 of 3 negated services fails (only 2 are CRITICAL).
+	ast3, err := Parse("3 of: !(web-*,HTTP)")
+	if err != nil {
+		t.Fatalf("Parse(3 of: !(web-*,HTTP)): %v", err)
+	}
+	if got := Evaluate(ast3, lookup).State; got != domain.ServiceCritical {
+		t.Fatalf("Evaluate(3 of: !(web-*,HTTP)) = %s, want CRITICAL", got)
+	}
+
+	// 2. Unparenthesized negated wildcard host and double negation inside ThresholdNode.
+	astHost, err := Parse("2 of: !web-*")
+	if err != nil {
+		t.Fatalf("Parse(2 of: !web-*): %v", err)
+	}
+	if got := Evaluate(astHost, lookup).State; got != domain.ServiceOK {
+		t.Fatalf("Evaluate(2 of: !web-*) = %s, want OK", got)
+	}
+
+	astDbl, err := Parse("2 of: !!(web-*,HTTP)")
+	if err != nil {
+		t.Fatalf("Parse(2 of: !!(web-*,HTTP)): %v", err)
+	}
+	// Double negation restores original states: 1 OK, 2 CRITICAL -> need 2 -> CRITICAL.
+	if got := Evaluate(astDbl, lookup).State; got != domain.ServiceCritical {
+		t.Fatalf("Evaluate(2 of: !!(web-*,HTTP)) = %s, want CRITICAL", got)
+	}
+
+	// 3. Zero wildcard matches inside negated threshold returns UNKNOWN cleanly.
+	astNone, err := Parse("2 of: !(missing-*,HTTP)")
+	if err != nil {
+		t.Fatalf("Parse(2 of: !(missing-*,HTTP)): %v", err)
+	}
+	if got := Evaluate(astNone, lookup).State; got != domain.ServiceUnknown {
+		t.Fatalf("Evaluate(2 of: !(missing-*,HTTP)) = %s, want UNKNOWN", got)
+	}
+
+	// 4. Non-expanding compound item containing a wildcard (e.g. AndNode) cannot satisfy minOK > len(items).
+	if _, err := Parse("2 of: (web-* & db-01)"); err == nil {
+		t.Fatal("expected Parse error for 2 of: (web-* & db-01) because AndNode produces only 1 threshold item")
+	}
+}

@@ -147,16 +147,41 @@ func TestTCPServer_DefaultAddrMaxConnectionsCIDRAndTLS(t *testing.T) {
 			t.Fatalf("first client expected 200, got %d", code1)
 		}
 
-		// Second concurrent connection must be rejected with 503.
+		// Second concurrent connection must be closed immediately (no synchronous write on accept goroutine).
 		c2, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer c2.Close()
-		code2, body2 := readFixed16Response(t, bufio.NewReader(c2))
-		if code2 != 503 || !strings.Contains(string(body2), "connection limit") {
-			t.Fatalf("expected 503 connection limit reached, got %d %q", code2, string(body2))
+		_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 16)
+		if n, rErr := c2.Read(buf); n != 0 || rErr == nil {
+			t.Fatalf("expected immediate close on connection limit reached, got n=%d err=%v", n, rErr)
 		}
+
+		// Closing c1 frees the slot so a subsequent client succeeds cleanly.
+		_ = c1.Close()
+		var c3 net.Conn
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			conn, dErr := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+			if dErr != nil {
+				continue
+			}
+			_, _ = conn.Write([]byte("GET status\nColumns: total_hosts\nResponseHeader: fixed16\n\n"))
+			_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+			var hdr [16]byte
+			if _, rErr := conn.Read(hdr[:]); rErr == nil && strings.HasPrefix(string(hdr[:]), "200") {
+				c3 = conn
+				break
+			}
+			_ = conn.Close()
+			time.Sleep(10 * time.Millisecond)
+		}
+		if c3 == nil {
+			t.Fatal("expected subsequent client to succeed after slot freed")
+		}
+		_ = c3.Close()
 
 		cancel()
 		<-done
@@ -603,9 +628,10 @@ func TestTCPServer_DefaultViewerKeepAliveFramingPerIPCapAndTLSMinVersion(t *test
 			t.Fatal(err)
 		}
 		defer c3.Close()
-		code3, body3 := readFixed16Response(t, bufio.NewReader(c3))
-		if code3 != 503 || !strings.Contains(string(body3), "per-IP") {
-			t.Fatalf("expected 503 per-IP connection limit, got %d %q", code3, string(body3))
+		_ = c3.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 16)
+		if n, rErr := c3.Read(buf); n != 0 || rErr == nil {
+			t.Fatalf("expected immediate close on per-IP connection limit, got n=%d err=%v", n, rErr)
 		}
 
 		cancel()
@@ -664,4 +690,263 @@ func TestTCPServer_DefaultViewerKeepAliveFramingPerIPCapAndTLSMinVersion(t *test
 		cancel()
 		<-done
 	})
+}
+
+func TestTCPServer_TLSStalledClientsDoNotDeadlockAcceptLoop(t *testing.T) {
+	ctx := context.Background()
+	st := seedTestStore(t)
+
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	serverTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	}
+	clientTLS := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		RootCAs:    pool,
+		ServerName: "127.0.0.1",
+	}
+
+	// 1. 33 stalled raw TCP clients (sending 0 bytes) against MaxConnsPerIP=32 MUST NOT deadlock accept loop.
+	t.Run("max_conns_per_ip_tls_no_deadlock", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		srv := NewTCPServer(TCPServerOptions{
+			Store:          st,
+			ReadTimeout:    5 * time.Second,
+			WriteTimeout:   5 * time.Second,
+			MaxConnections: 64,
+			MaxConnsPerIP:  32,
+			TLSConfig:      serverTLS,
+		})
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(sCtx, ln) }()
+
+		stalled := make([]net.Conn, 0, 32)
+		defer func() {
+			for _, c := range stalled {
+				_ = c.Close()
+			}
+		}()
+		for range 32 {
+			c, dErr := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+			if dErr != nil {
+				t.Fatalf("dial stalled tcp client: %v", dErr)
+			}
+			stalled = append(stalled, c)
+		}
+		// Give the accept loop a moment to register all 32 slots, then open #33 (sending 0 bytes!).
+		time.Sleep(50 * time.Millisecond)
+		c33, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial stalled #33: %v", err)
+		}
+		defer c33.Close()
+		// #33 must be rejected and closed immediately without hanging in TLS handshake on accept goroutine.
+		_ = c33.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 8)
+		if n, rErr := c33.Read(buf); n != 0 || rErr == nil {
+			t.Fatalf("expected #33 closed immediately, got n=%d err=%v", n, rErr)
+		}
+
+		// Close one stalled connection to free a slot; client #34 must complete a real TLS query promptly.
+		_ = stalled[0].Close()
+		stalled = stalled[1:]
+
+		var gotBody string
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			tlsConn, dErr := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp", ln.Addr().String(), clientTLS)
+			if dErr != nil {
+				time.Sleep(15 * time.Millisecond)
+				continue
+			}
+			_ = tlsConn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = tlsConn.Write([]byte("GET status\nColumns: total_hosts\nResponseHeader: fixed16\n\n"))
+			code, body := readFixed16Response(t, bufio.NewReader(tlsConn))
+			_ = tlsConn.Close()
+			if code == 200 {
+				gotBody = strings.TrimSpace(string(body))
+				break
+			}
+		}
+		if gotBody != "[[3]]" {
+			t.Fatalf("expected TLS client #34 to succeed after slot freed, got %q", gotBody)
+		}
+
+		cancel()
+		<-done
+	})
+
+	// 2. Stalled raw TCP clients exceeding global MaxConnections also must not deadlock TLS accept loop.
+	t.Run("max_connections_tls_no_deadlock", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		srv := NewTCPServer(TCPServerOptions{
+			Store:          st,
+			ReadTimeout:    5 * time.Second,
+			WriteTimeout:   5 * time.Second,
+			MaxConnections: 2,
+			MaxConnsPerIP:  10,
+			TLSConfig:      serverTLS,
+		})
+		done := make(chan error, 1)
+		go func() { done <- srv.Serve(sCtx, ln) }()
+
+		c1, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c1.Close()
+		c2, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+		time.Sleep(50 * time.Millisecond)
+
+		c3, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c3.Close()
+		_ = c3.SetReadDeadline(time.Now().Add(time.Second))
+		buf := make([]byte, 8)
+		if n, rErr := c3.Read(buf); n != 0 || rErr == nil {
+			t.Fatalf("expected c3 closed immediately on global limit, got n=%d err=%v", n, rErr)
+		}
+
+		_ = c1.Close()
+		var ok bool
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			tlsConn, dErr := tls.DialWithDialer(&net.Dialer{Timeout: time.Second}, "tcp", ln.Addr().String(), clientTLS)
+			if dErr != nil {
+				time.Sleep(15 * time.Millisecond)
+				continue
+			}
+			_ = tlsConn.SetDeadline(time.Now().Add(2 * time.Second))
+			_, _ = tlsConn.Write([]byte("GET status\nColumns: total_hosts\nResponseHeader: fixed16\n\n"))
+			code, body := readFixed16Response(t, bufio.NewReader(tlsConn))
+			_ = tlsConn.Close()
+			if code == 200 && strings.TrimSpace(string(body)) == "[[3]]" {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			t.Fatal("expected TLS client #4 to succeed after global slot freed")
+		}
+
+		cancel()
+		<-done
+	})
+}
+
+func TestExecute_ViewerRedactsDowntimesAndCommentsAndBlocksFilterOracles(t *testing.T) {
+	ctx := context.Background()
+	st := seedTestStore(t)
+	now := time.Now().UTC()
+
+	if err := st.UpsertDowntime(ctx, domain.Downtime{
+		ID:         "dt-sec-1",
+		ObjectType: domain.ObjectHost,
+		HostName:   "web-01",
+		Author:     "ops",
+		Comment:    "Maintenance rotating password=dtSecret999 and https://hooks.slack.com/services/T1/B1/DtHookSecret",
+		Active:     true,
+		StartTime:  now.Add(-time.Minute),
+		EndTime:    now.Add(time.Hour),
+		CreatedAt:  now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertComment(ctx, domain.Comment{
+		ID:         "cm-sec-1",
+		ObjectType: domain.ObjectHost,
+		HostName:   "web-01",
+		Author:     "ops",
+		Content:    "Investigating token leak: Bearer cmBearer888888 -api-token cmApiTok777",
+		Persistent: true,
+		CreatedAt:  now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, role := range []string{"", "viewer"} {
+		dtRes, err := ExecuteWithOptions(ctx, st, "GET downtimes\nColumns: id comment\nFilter: id = dt-sec-1\n", ExecuteOptions{Role: role})
+		if err != nil || dtRes.Count != 1 {
+			t.Fatalf("role=%q downtimes query failed: res=%+v err=%v", role, dtRes, err)
+		}
+		dtComment, _ := dtRes.Rows[0][1].(string)
+		if strings.Contains(dtComment, "dtSecret999") || strings.Contains(dtComment, "DtHookSecret") || !strings.Contains(dtComment, "[REDACTED]") || !strings.Contains(dtComment, "Maintenance rotating") {
+			t.Fatalf("role=%q expected scrubbed downtime comment, got %q", role, dtComment)
+		}
+		// Filter oracle against raw secret must return 0 matches.
+		dtOracle, err := ExecuteWithOptions(ctx, st, "GET downtimes\nColumns: id\nFilter: comment ~~ dtSecret999\n", ExecuteOptions{Role: role})
+		if err != nil || dtOracle.Count != 0 {
+			t.Fatalf("role=%q expected downtime filter oracle blocked, got count=%d err=%v", role, dtOracle.Count, err)
+		}
+
+		cmRes, err := ExecuteWithOptions(ctx, st, "GET comments\nColumns: id content comment\nFilter: id = cm-sec-1\n", ExecuteOptions{Role: role})
+		if err != nil || cmRes.Count != 1 {
+			t.Fatalf("role=%q comments query failed: res=%+v err=%v", role, cmRes, err)
+		}
+		for idx := 1; idx <= 2; idx++ {
+			cmText, _ := cmRes.Rows[0][idx].(string)
+			if strings.Contains(cmText, "cmBearer888888") || strings.Contains(cmText, "cmApiTok777") || !strings.Contains(cmText, "[REDACTED]") || !strings.Contains(cmText, "Investigating token leak") {
+				t.Fatalf("role=%q col %d expected scrubbed comment content, got %q", role, idx, cmText)
+			}
+		}
+		cmOracle, err := ExecuteWithOptions(ctx, st, "GET comments\nColumns: id\nFilter: content ~~ cmBearer888888\n", ExecuteOptions{Role: role})
+		if err != nil || cmOracle.Count != 0 {
+			t.Fatalf("role=%q expected comment content filter oracle blocked, got count=%d err=%v", role, cmOracle.Count, err)
+		}
+		cmStatsOracle, err := ExecuteWithOptions(ctx, st, "GET comments\nStats: comment ~~ cmApiTok777\n", ExecuteOptions{Role: role})
+		if err != nil || cmStatsOracle.Count != 1 || cmStatsOracle.Rows[0][0] != 0 {
+			t.Fatalf("role=%q expected comment stats oracle blocked, got res=%+v err=%v", role, cmStatsOracle, err)
+		}
+	}
+
+	// Operator and admin continue to see unredacted operational notes.
+	for _, role := range []string{"operator", "admin"} {
+		dtRes, err := ExecuteWithOptions(ctx, st, "GET downtimes\nColumns: comment\nFilter: id = dt-sec-1\n", ExecuteOptions{Role: role})
+		if err != nil || dtRes.Count != 1 || !strings.Contains(dtRes.Rows[0][0].(string), "dtSecret999") {
+			t.Fatalf("role=%q expected raw downtime comment, got res=%+v err=%v", role, dtRes, err)
+		}
+		cmRes, err := ExecuteWithOptions(ctx, st, "GET comments\nColumns: content\nFilter: id = cm-sec-1\n", ExecuteOptions{Role: role})
+		if err != nil || cmRes.Count != 1 || !strings.Contains(cmRes.Rows[0][0].(string), "cmBearer888888") {
+			t.Fatalf("role=%q expected raw comment content, got res=%+v err=%v", role, cmRes, err)
+		}
+	}
 }

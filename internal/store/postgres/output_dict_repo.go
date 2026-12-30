@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
@@ -35,6 +36,66 @@ type preEncodedLongOutput struct {
 	dictID int32
 	sha256 string
 	blob   []byte
+}
+
+func nullableDictID(id int32) pgtype.Int4 {
+	return pgtype.Int4{Int32: id, Valid: id > 0}
+}
+
+// evictMissingDicts checks which of ids no longer exist in output_dictionaries,
+// evicts those IDs from s.outputCodec, and returns the missing IDs.
+func (s *Store) evictMissingDicts(ctx context.Context, ids []int32) ([]int32, error) {
+	seen := make(map[int32]struct{}, len(ids))
+	unique := make([]int32, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	existing := make(map[int32]struct{}, len(unique))
+	if s.pool != nil {
+		rows, err := s.pool.Query(ctx, "SELECT dict_id FROM output_dictionaries WHERE dict_id = ANY($1)", unique)
+		if err != nil {
+			// Fallback: evict all candidate IDs so the next attempt reloads cleanly.
+			if s.outputCodec != nil {
+				for _, id := range unique {
+					s.outputCodec.EvictDictionary(id)
+				}
+			}
+			return unique, mapPGError(err)
+		}
+		for rows.Next() {
+			var id int32
+			if scanErr := rows.Scan(&id); scanErr != nil {
+				rows.Close()
+				return nil, scanErr
+			}
+			existing[id] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, mapPGError(err)
+		}
+		rows.Close()
+	}
+	var missing []int32
+	for _, id := range unique {
+		if _, ok := existing[id]; !ok {
+			missing = append(missing, id)
+			if s.outputCodec != nil {
+				s.outputCodec.EvictDictionary(id)
+			}
+		}
+	}
+	return missing, nil
 }
 
 // OutputCodec exposes the Store's shared Zstd dictionary codec for long_output mutualization.
@@ -215,10 +276,13 @@ func (s *Store) DeleteOutputDictionary(ctx context.Context, dictID int32) error 
 		return fmt.Errorf("%w: output dictionary %d is still referenced by live status rows", store.ErrConflict, dictID)
 	}
 	if _, err := tx.Exec(ctx, "DELETE FROM output_dictionaries WHERE dict_id = $1", dictID); err != nil {
-		return err
+		if isForeignKeyViolation(err) {
+			return fmt.Errorf("%w: output dictionary %d is still referenced by live status rows", store.ErrConflict, dictID)
+		}
+		return mapPGError(err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return err
+		return mapPGError(err)
 	}
 	if s.outputCodec != nil {
 		s.outputCodec.EvictDictionary(dictID)

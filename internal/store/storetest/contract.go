@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,6 +85,24 @@ func RunContractSuite(t *testing.T, factory Factory) {
 	})
 	t.Run("LiteralBackslashU0000AndUnsanitizedFilters", func(t *testing.T) {
 		testJSONNullAndUnsanitizedFilters(t, factory(t))
+	})
+	t.Run("BatchedSubgraphFetch", func(t *testing.T) {
+		testBatchedSubgraphFetch(t, factory(t))
+	})
+	t.Run("KeysetSkipCountAndMixedDirectionTies", func(t *testing.T) {
+		testKeysetSkipCountAndTies(t, factory(t))
+	})
+	t.Run("CommentsRetentionAndPolicyDefaults", func(t *testing.T) {
+		testCommentsRetentionAndDefaults(t, factory(t))
+	})
+	t.Run("LastAdminGuardAndConcurrency", func(t *testing.T) {
+		testLastAdminGuardAndConcurrency(t, factory(t))
+	})
+	t.Run("PerfdataValidationHistoricalAndNoLive", func(t *testing.T) {
+		testPerfdataHistoricalAndNoLive(t, factory(t))
+	})
+	t.Run("ParitySearchValidationHotTicksAndConcurrentRetention", func(t *testing.T) {
+		testParityValidationAndConcurrentRetention(t, factory(t))
 	})
 }
 
@@ -1333,5 +1352,490 @@ func testJSONNullAndUnsanitizedFilters(t *testing.T, st FullStore) {
 	}
 	if _, _, err := st.ListImpactSubgraph(ctx, bad, 10); err != nil {
 		t.Fatalf("ListImpactSubgraph unsanitized root error: %v", err)
+	}
+}
+
+func testBatchedSubgraphFetch(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	if hs, err := st.GetHostsByNames(ctx, nil, false); err != nil || len(hs) != 0 {
+		t.Fatalf("GetHostsByNames(nil) expected empty, got len=%d err=%v", len(hs), err)
+	}
+	if ss, err := st.GetServicesByKeys(ctx, nil, false); err != nil || len(ss) != 0 {
+		t.Fatalf("GetServicesByKeys(nil) expected empty, got len=%d err=%v", len(ss), err)
+	}
+
+	for _, name := range []string{"batch-c", "batch-a", "batch-b"} {
+		if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+			Name: name, Realm: "All", State: domain.HostUp, Output: "out-" + name,
+			LongOutput: "long-" + name, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("UpsertHostStatus %s: %v", name, err)
+		}
+	}
+	for _, k := range []store.ServiceKey{
+		{HostName: "batch-b", Description: "SSH"},
+		{HostName: "batch-a", Description: "HTTP"},
+		{HostName: "batch-a", Description: "CPU"},
+	} {
+		if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+			HostName: k.HostName, Description: k.Description, Realm: "All", State: domain.ServiceOK,
+			Output: "out-" + k.Description, LongOutput: "long-" + k.Description, UpdatedAt: now,
+		}); err != nil {
+			t.Fatalf("UpsertServiceStatus %v: %v", k, err)
+		}
+	}
+
+	gotH, err := st.GetHostsByNames(ctx, []string{"batch-c", "missing", "batch-a", "batch-c"}, false)
+	if err != nil || len(gotH) != 2 || gotH[0].Name != "batch-a" || gotH[1].Name != "batch-c" {
+		t.Fatalf("GetHostsByNames(omit=false) mismatch: %+v err=%v", gotH, err)
+	}
+	if gotH[0].LongOutput != "long-batch-a" || gotH[1].LongOutput != "long-batch-c" {
+		t.Fatalf("GetHostsByNames(omit=false) missing long_output: %+v", gotH)
+	}
+	gotHOmit, err := st.GetHostsByNames(ctx, []string{"batch-c", "batch-a"}, true)
+	if err != nil || len(gotHOmit) != 2 || gotHOmit[0].LongOutput != "" || gotHOmit[1].LongOutput != "" {
+		t.Fatalf("GetHostsByNames(omit=true) expected empty long_output: %+v err=%v", gotHOmit, err)
+	}
+
+	gotS, err := st.GetServicesByKeys(ctx, []store.ServiceKey{
+		{HostName: "batch-b", Description: "SSH"},
+		{HostName: "batch-a", Description: "HTTP"},
+		{HostName: "batch-a", Description: "CPU"},
+		{HostName: "batch-a", Description: "CPU"},
+		{HostName: "missing", Description: "NONE"},
+	}, false)
+	if err != nil || len(gotS) != 3 {
+		t.Fatalf("GetServicesByKeys(omit=false) len=%d err=%v", len(gotS), err)
+	}
+	wantKeys := []store.ServiceKey{
+		{HostName: "batch-a", Description: "CPU"},
+		{HostName: "batch-a", Description: "HTTP"},
+		{HostName: "batch-b", Description: "SSH"},
+	}
+	for i, wk := range wantKeys {
+		if gotS[i].Key() != wk || gotS[i].LongOutput != "long-"+wk.Description {
+			t.Fatalf("GetServicesByKeys[%d] = %v/%q, want %v", i, gotS[i].Key(), gotS[i].LongOutput, wk)
+		}
+	}
+	gotSOmit, err := st.GetServicesByKeys(ctx, wantKeys, true)
+	if err != nil || len(gotSOmit) != 3 || gotSOmit[0].LongOutput != "" || gotSOmit[2].LongOutput != "" {
+		t.Fatalf("GetServicesByKeys(omit=true) expected empty long_output: %+v err=%v", gotSOmit, err)
+	}
+}
+
+func testKeysetSkipCountAndTies(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Build a multi-tie matrix covering every combination of impact & state so all 3 UNION ALL
+	// branches (equal leading cols, equal first col / lower second, strictly lower first) trigger.
+	hostMatrix := []domain.HostStatus{
+		{Name: "t-h01", Realm: "All", State: domain.HostDown, EffectiveBusinessImpact: domain.ImpactCritical, UpdatedAt: now},
+		{Name: "t-h02", Realm: "All", State: domain.HostDown, EffectiveBusinessImpact: domain.ImpactCritical, UpdatedAt: now},
+		{Name: "t-h03", Realm: "All", State: domain.HostUnreachable, EffectiveBusinessImpact: domain.ImpactCritical, UpdatedAt: now},
+		{Name: "t-h04", Realm: "All", State: domain.HostUp, EffectiveBusinessImpact: domain.ImpactCritical, UpdatedAt: now},
+		{Name: "t-h05", Realm: "All", State: domain.HostDown, EffectiveBusinessImpact: domain.ImpactHigh, UpdatedAt: now},
+		{Name: "t-h06", Realm: "All", State: domain.HostUnreachable, EffectiveBusinessImpact: domain.ImpactHigh, UpdatedAt: now},
+		{Name: "t-h07", Realm: "All", State: domain.HostPending, EffectiveBusinessImpact: domain.ImpactHigh, UpdatedAt: now},
+		{Name: "t-h08", Realm: "All", State: domain.HostDown, EffectiveBusinessImpact: domain.ImpactLow, UpdatedAt: now},
+		{Name: "t-h09", Realm: "All", State: domain.HostUp, EffectiveBusinessImpact: domain.ImpactLow, UpdatedAt: now},
+	}
+	for _, h := range hostMatrix {
+		if err := st.UpsertHostStatus(ctx, h); err != nil {
+			t.Fatalf("UpsertHostStatus %s: %v", h.Name, err)
+		}
+	}
+
+	svcMatrix := []domain.ServiceStatus{
+		{HostName: "t-h01", Description: "s01", Realm: "All", State: domain.ServiceCritical, EffectiveBusinessImpact: domain.ImpactCritical, UpdatedAt: now},
+		{HostName: "t-h01", Description: "s02", Realm: "All", State: domain.ServiceCritical, EffectiveBusinessImpact: domain.ImpactCritical, UpdatedAt: now},
+		{HostName: "t-h01", Description: "s03", Realm: "All", State: domain.ServiceWarning, EffectiveBusinessImpact: domain.ImpactCritical, UpdatedAt: now},
+		{HostName: "t-h01", Description: "s04", Realm: "All", State: domain.ServiceUnknown, EffectiveBusinessImpact: domain.ImpactCritical, UpdatedAt: now},
+		{HostName: "t-h02", Description: "s01", Realm: "All", State: domain.ServiceCritical, EffectiveBusinessImpact: domain.ImpactHigh, UpdatedAt: now},
+		{HostName: "t-h02", Description: "s02", Realm: "All", State: domain.ServiceOK, EffectiveBusinessImpact: domain.ImpactHigh, UpdatedAt: now},
+		{HostName: "t-h02", Description: "s03", Realm: "All", State: domain.ServicePending, EffectiveBusinessImpact: domain.ImpactHigh, UpdatedAt: now},
+		{HostName: "t-h03", Description: "s01", Realm: "All", State: domain.ServiceWarning, EffectiveBusinessImpact: domain.ImpactLow, UpdatedAt: now},
+		{HostName: "t-h03", Description: "s02", Realm: "All", State: domain.ServiceOK, EffectiveBusinessImpact: domain.ImpactLow, UpdatedAt: now},
+	}
+	for _, svc := range svcMatrix {
+		if err := st.UpsertServiceStatus(ctx, svc); err != nil {
+			t.Fatalf("UpsertServiceStatus %v: %v", svc.Key(), err)
+		}
+	}
+
+	for _, sortBy := range []string{"name", "impact", "state"} {
+		wantHosts, err := st.ListHosts(ctx, store.HostFilter{Sort: sortBy})
+		if err != nil {
+			t.Fatalf("ListHosts(%s): %v", sortBy, err)
+		}
+		var gotNames []string
+		cursor := ""
+		for page := 0; ; page++ {
+			skip := page > 0
+			items, nextCur, total, err := st.ListHostsKeyset(ctx, store.HostFilter{
+				Sort: sortBy, Limit: 2, Cursor: cursor, SkipCount: skip, OmitLongOutput: true,
+			})
+			if err != nil {
+				t.Fatalf("ListHostsKeyset(%s, page=%d): %v", sortBy, page, err)
+			}
+			if skip && total != -1 {
+				t.Fatalf("ListHostsKeyset(SkipCount=true) expected total=-1, got %d", total)
+			}
+			if !skip && total != len(wantHosts) {
+				t.Fatalf("ListHostsKeyset(SkipCount=false) total=%d, want %d", total, len(wantHosts))
+			}
+			for _, h := range items {
+				gotNames = append(gotNames, h.Name)
+			}
+			if nextCur == "" {
+				break
+			}
+			cursor = nextCur
+			if page > 20 {
+				t.Fatalf("ListHostsKeyset(%s) infinite pagination loop", sortBy)
+			}
+		}
+		wantNames := make([]string, len(wantHosts))
+		for i, h := range wantHosts {
+			wantNames[i] = h.Name
+		}
+		if !reflect.DeepEqual(gotNames, wantNames) {
+			t.Fatalf("ListHostsKeyset(%s) walk = %v, want %v", sortBy, gotNames, wantNames)
+		}
+
+		wantSvcs, err := st.ListServices(ctx, store.ServiceFilter{Sort: sortBy})
+		if err != nil {
+			t.Fatalf("ListServices(%s): %v", sortBy, err)
+		}
+		var gotKeys []store.ServiceKey
+		cursor = ""
+		for page := 0; ; page++ {
+			skip := page > 0
+			items, nextCur, total, err := st.ListServicesKeyset(ctx, store.ServiceFilter{
+				Sort: sortBy, Limit: 2, Cursor: cursor, SkipCount: skip, OmitLongOutput: true,
+			})
+			if err != nil {
+				t.Fatalf("ListServicesKeyset(%s, page=%d): %v", sortBy, page, err)
+			}
+			if skip && total != -1 {
+				t.Fatalf("ListServicesKeyset(SkipCount=true) expected total=-1, got %d", total)
+			}
+			if !skip && total != len(wantSvcs) {
+				t.Fatalf("ListServicesKeyset(SkipCount=false) total=%d, want %d", total, len(wantSvcs))
+			}
+			for _, svc := range items {
+				gotKeys = append(gotKeys, svc.Key())
+			}
+			if nextCur == "" {
+				break
+			}
+			cursor = nextCur
+			if page > 20 {
+				t.Fatalf("ListServicesKeyset(%s) infinite pagination loop", sortBy)
+			}
+		}
+		wantKeys := make([]store.ServiceKey, len(wantSvcs))
+		for i, svc := range wantSvcs {
+			wantKeys[i] = svc.Key()
+		}
+		if !reflect.DeepEqual(gotKeys, wantKeys) {
+			t.Fatalf("ListServicesKeyset(%s) walk = %v, want %v", sortBy, gotKeys, wantKeys)
+		}
+	}
+}
+
+func testCommentsRetentionAndDefaults(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// M12d: DefaultRetentionPolicy and NormalizeRetentionPolicy(zero) must match identically.
+	def := store.DefaultRetentionPolicy()
+	norm := store.NormalizeRetentionPolicy(store.RetentionPolicy{})
+	if def != norm || def.CommentsDays != 90 {
+		t.Fatalf("DefaultRetentionPolicy=%+v vs NormalizeRetentionPolicy(zero)=%+v (want equal with CommentsDays=90)", def, norm)
+	}
+
+	// H13: CommentsDays prunes aged non-persistent comments while preserving persistent & recent ones.
+	for _, c := range []domain.Comment{
+		{ID: "cmt-old-ephem", ObjectType: domain.ObjectHost, HostName: "cmt-h", Author: "ops", Content: "old ephem", Persistent: false, CreatedAt: now.Add(-40 * 24 * time.Hour)},
+		{ID: "cmt-old-persist", ObjectType: domain.ObjectHost, HostName: "cmt-h", Author: "ops", Content: "old persist", Persistent: true, CreatedAt: now.Add(-40 * 24 * time.Hour)},
+		{ID: "cmt-new-ephem", ObjectType: domain.ObjectHost, HostName: "cmt-h", Author: "ops", Content: "new ephem", Persistent: false, CreatedAt: now.Add(-5 * 24 * time.Hour)},
+	} {
+		if err := st.UpsertComment(ctx, c); err != nil {
+			t.Fatalf("UpsertComment %s: %v", c.ID, err)
+		}
+	}
+	pol := store.DefaultRetentionPolicy()
+	pol.CommentsDays = 30
+	if _, err := st.RunRetentionMaintenance(ctx, pol); err != nil {
+		t.Fatalf("RunRetentionMaintenance comments: %v", err)
+	}
+	got, err := st.ListComments(ctx, "cmt-h", "")
+	if err != nil {
+		t.Fatalf("ListComments: %v", err)
+	}
+	gotIDs := make(map[string]bool, len(got))
+	for _, c := range got {
+		gotIDs[c.ID] = true
+	}
+	if gotIDs["cmt-old-ephem"] || !gotIDs["cmt-old-persist"] || !gotIDs["cmt-new-ephem"] {
+		t.Fatalf("unexpected remaining comments after CommentsDays=30 prune: %+v", got)
+	}
+}
+
+func testLastAdminGuardAndConcurrency(t *testing.T, st FullStore) {
+	ctx := context.Background()
+
+	a1, err := st.CreateUser(ctx, store.User{Username: "adm-1", PasswordHash: "h1", Role: "admin"})
+	if err != nil {
+		t.Fatalf("CreateUser adm-1: %v", err)
+	}
+	// Sole admin cannot be deleted or demoted.
+	if err := st.DeleteUser(ctx, a1.ID); !errors.Is(err, store.ErrLastAdmin) {
+		t.Fatalf("DeleteUser sole admin expected ErrLastAdmin, got %v", err)
+	}
+	if _, err := st.UpdateUser(ctx, a1.ID, "operator", "Demoted", ""); !errors.Is(err, store.ErrLastAdmin) {
+		t.Fatalf("UpdateUser demote sole admin expected ErrLastAdmin, got %v", err)
+	}
+	// Same-role update on sole admin succeeds.
+	if _, err := st.UpdateUser(ctx, a1.ID, "admin", "Admin One", ""); err != nil {
+		t.Fatalf("UpdateUser keep-admin on sole admin failed: %v", err)
+	}
+
+	// Concurrent race: 2 admins both attempt delete/demote simultaneously -> at least 1 admin MUST survive!
+	a2, err := st.CreateUser(ctx, store.User{Username: "adm-2", PasswordHash: "h2", Role: "admin"})
+	if err != nil {
+		t.Fatalf("CreateUser adm-2: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	start := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		errs[0] = st.DeleteUser(ctx, a1.ID)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, errs[1] = st.UpdateUser(ctx, a2.ID, "viewer", "Demoted Two", "")
+	}()
+	close(start)
+	wg.Wait()
+
+	users, err := st.ListUsers(ctx)
+	if err != nil {
+		t.Fatalf("ListUsers: %v", err)
+	}
+	adminCount := 0
+	for _, u := range users {
+		if u.Role == "admin" {
+			adminCount++
+		}
+	}
+	if adminCount < 1 {
+		t.Fatalf("concurrent last-admin race left 0 admins! errs=%v users=%+v", errs, users)
+	}
+	if !errors.Is(errs[0], store.ErrLastAdmin) && !errors.Is(errs[1], store.ErrLastAdmin) {
+		t.Fatalf("expected at least one concurrent racer to receive ErrLastAdmin, got errs=%v", errs)
+	}
+}
+
+func testPerfdataHistoricalAndNoLive(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Reject zero and out-of-bounds timestamps cleanly (no default partition).
+	for _, badTS := range []time.Time{
+		{},
+		time.Date(1969, 12, 31, 23, 59, 59, 0, time.UTC),
+		time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+			{Time: badTS, HostName: "pf-val", Metric: "m", Value: 1},
+		}); !errors.Is(err, store.ErrValidation) {
+			t.Fatalf("InsertPerfdata(ts=%v) expected ErrValidation, got %v", badTS, err)
+		}
+	}
+
+	// Historical and far-future valid timestamps trigger on-demand partition creation.
+	histTS := now.Truncate(time.Hour).Add(-400 * 24 * time.Hour)
+	futureTS := time.Date(2099, 1, 1, 12, 0, 0, 0, time.UTC)
+	epochTS := time.Unix(0, 0).UTC()
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: histTS.Add(5 * time.Minute), HostName: "pf-hist", ServiceDesc: "DISK", Metric: "used", Value: 42.0, UOM: "%"},
+		{Time: futureTS, HostName: "pf-hist", ServiceDesc: "DISK", Metric: "used", Value: 99.0, UOM: "%"},
+		{Time: epochTS, HostName: "pf-hist", ServiceDesc: "DISK", Metric: "used", Value: 1.0, UOM: "%"},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata historical/future/epoch: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		ts   time.Time
+		want float64
+	}{
+		{"hist", histTS.Add(5 * time.Minute), 42.0},
+		{"future", futureTS, 99.0},
+		{"epoch", epochTS, 1.0},
+	} {
+		got, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+			HostName: "pf-hist", ServiceDesc: "DISK", Metric: "used",
+			From: tc.ts.Add(-time.Minute), To: tc.ts.Add(time.Minute),
+		})
+		if err != nil || len(got) != 1 || math.Abs(got[0].Value-tc.want) > 1e-6 {
+			t.Fatalf("QueryPerfdata(%s) mismatch: got=%+v err=%v", tc.name, got, err)
+		}
+	}
+
+	// M10: >24h historical query whose To is in the past (includeLive=false) must NOT include
+	// live current-hour raw points.
+	h1 := now.Truncate(time.Hour).Add(-72 * time.Hour)
+	h2 := now.Truncate(time.Hour).Add(-48 * time.Hour)
+	curOpen := now.Truncate(time.Hour).Add(time.Second)
+	if err := st.InsertPerfdata(ctx, []domain.PerfdataPoint{
+		{Time: h1.Add(10 * time.Minute), HostName: "pf-nolive", ServiceDesc: "CPU", Metric: "load", Value: 10, UOM: "%"},
+		{Time: h2.Add(10 * time.Minute), HostName: "pf-nolive", ServiceDesc: "CPU", Metric: "load", Value: 20, UOM: "%"},
+		{Time: curOpen, HostName: "pf-nolive", ServiceDesc: "CPU", Metric: "load", Value: 999, UOM: "%"},
+	}); err != nil {
+		t.Fatalf("InsertPerfdata pf-nolive: %v", err)
+	}
+	pol := store.DefaultRetentionPolicy()
+	pol.PerfdataDays = 30
+	pol.HourlyRollupDays = 90
+	pol.BackfillRollups = true
+	if _, err := st.RunRetentionMaintenance(ctx, pol); err != nil {
+		t.Fatalf("RunRetentionMaintenance pf-nolive: %v", err)
+	}
+	pastOnly, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "pf-nolive", ServiceDesc: "CPU", Metric: "load",
+		From: h1.Add(-time.Hour), To: h2.Add(2 * time.Hour),
+	})
+	if err != nil || len(pastOnly) != 2 {
+		t.Fatalf("QueryPerfdata historical(includeLive=false) expected 2 hourly pts, got %+v err=%v", pastOnly, err)
+	}
+	for _, pt := range pastOnly {
+		if pt.Value > 50 {
+			t.Fatalf("QueryPerfdata historical leaked current open-hour live point: %+v", pt)
+		}
+	}
+}
+
+func testParityValidationAndConcurrentRetention(t *testing.T, st FullStore) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Cross-field search parity: tokens spanning two separate columns must NOT match.
+	if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+		ObjectType: domain.ObjectHost, HostName: "alpha-host", ServiceDesc: "beta-svc",
+		State: "CRITICAL", StateType: domain.StateHard, Output: "gamma-out", OccurredAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := st.ListStateHistory(ctx, store.HistoryFilter{Query: "alpha-host beta-svc"}); err != nil || len(rows) != 0 {
+		t.Fatalf("ListStateHistory cross-field query should return 0 rows, got %d err=%v", len(rows), err)
+	}
+	if err := st.AppendNotification(ctx, store.NotificationLogEntry{
+		ObjectType: domain.ObjectHost, HostName: "alpha-host", ContactName: "beta-contact",
+		NotificationType: "PROBLEM", State: "DOWN", Output: "gamma-out", OccurredAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := st.ListNotifications(ctx, store.HistoryFilter{Query: "alpha-host beta-contact"}); err != nil || len(rows) != 0 {
+		t.Fatalf("ListNotifications cross-field query should return 0 rows, got %d err=%v", len(rows), err)
+	}
+	if err := st.AppendAudit(ctx, "alpha-actor", "BETA_ACT", "gamma-target", json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := st.ListAudit(ctx, store.HistoryFilter{Query: "alpha-actor BETA_ACT"}); err != nil || len(rows) != 0 {
+		t.Fatalf("ListAudit cross-field query should return 0 rows, got %d err=%v", len(rows), err)
+	}
+
+	// Downtime time-order validation parity (EndTime <= StartTime -> ErrValidation).
+	if err := st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "bad-dt", ObjectType: domain.ObjectHost, HostName: "alpha-host",
+		StartTime: now, EndTime: now, Active: true, CreatedAt: now,
+	}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("UpsertDowntime(end==start) expected ErrValidation, got %v", err)
+	}
+	if err := st.UpsertContactDowntime(ctx, domain.ContactDowntime{
+		ID: "bad-cd", ContactName: "ops",
+		StartTime: now, EndTime: now.Add(-time.Minute), Active: true, CreatedAt: now,
+	}); !errors.Is(err, store.ErrValidation) {
+		t.Fatalf("UpsertContactDowntime(end<start) expected ErrValidation, got %v", err)
+	}
+
+	// Hot-tick BrokHostStatus/BrokServiceStatus metadata preservation parity.
+	if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+		Name: "meta-keep-h", Alias: "Original Alias", Address: "10.9.9.9", Notes: "Original Notes",
+		Realm: "All", State: domain.HostUp, Output: "init", UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertServiceStatus(ctx, domain.ServiceStatus{
+		HostName: "meta-keep-h", Description: "HTTP", DisplayName: "Orig Display", BPRule: "a,b",
+		Notes: "Svc Notes", Realm: "All", State: domain.ServiceOK, Output: "init", UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hTick, _ := json.Marshal(domain.HostStatus{
+		Name: "meta-keep-h", Alias: "OverwriteAttempt", Address: "1.2.3.4", Notes: "Bad",
+		Realm: "All", State: domain.HostDown, Output: "hot-tick", UpdatedAt: now.Add(time.Second),
+	})
+	sTick, _ := json.Marshal(domain.ServiceStatus{
+		HostName: "meta-keep-h", Description: "HTTP", DisplayName: "BadDisplay", BPRule: "bad",
+		Notes: "Bad", Realm: "All", State: domain.ServiceCritical, Output: "svc-hot-tick", UpdatedAt: now.Add(time.Second),
+	})
+	if err := st.ApplyBroksBatchWithCursor(ctx, "sched-hot-parity", 1, []domain.Brok{
+		{Seq: 1, Type: domain.BrokHostStatus, Source: "sched-hot-parity", Timestamp: now.Add(time.Second), Payload: hTick},
+		{Seq: 2, Type: domain.BrokServiceStatus, Source: "sched-hot-parity", Timestamp: now.Add(time.Second), Payload: sTick},
+	}, 2); err != nil {
+		t.Fatalf("ApplyBroksBatchWithCursor hot tick: %v", err)
+	}
+	gotH, err := st.GetHost(ctx, "meta-keep-h")
+	if err != nil || gotH.State != domain.HostDown || gotH.Output != "hot-tick" ||
+		gotH.Alias != "Original Alias" || gotH.Address != "10.9.9.9" || gotH.Notes != "Original Notes" {
+		t.Fatalf("hot tick overwrote host cold metadata: %+v err=%v", gotH, err)
+	}
+	gotS, err := st.GetService(ctx, "meta-keep-h", "HTTP")
+	if err != nil || gotS.State != domain.ServiceCritical || gotS.Output != "svc-hot-tick" ||
+		gotS.DisplayName != "Orig Display" || gotS.BPRule != "a,b" || gotS.Notes != "Svc Notes" {
+		t.Fatalf("hot tick overwrote service cold metadata: %+v err=%v", gotS, err)
+	}
+
+	// Concurrent RunRetentionMaintenance vs live state reads/writes (lock sharding stress under -race).
+	var wg sync.WaitGroup
+	errCh := make(chan error, 64)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range 4 {
+			if _, err := st.RunRetentionMaintenance(ctx, store.DefaultRetentionPolicy()); err != nil {
+				errCh <- fmt.Errorf("RunRetentionMaintenance: %w", err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 20 {
+			name := fmt.Sprintf("conc-h-%02d", i)
+			if err := st.UpsertHostStatus(ctx, domain.HostStatus{
+				Name: name, Realm: "All", State: domain.HostUp, Output: "live", UpdatedAt: now,
+			}); err != nil {
+				errCh <- fmt.Errorf("UpsertHostStatus %s: %w", name, err)
+				continue
+			}
+			if _, err := st.GetHost(ctx, name); err != nil {
+				errCh <- fmt.Errorf("GetHost %s: %w", name, err)
+			}
+		}
+	}()
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
 	}
 }

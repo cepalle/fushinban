@@ -22,37 +22,39 @@ func secondsBetween(a, b time.Time) float64 {
 	return float64(b.Unix()-a.Unix()) + float64(b.Nanosecond()-a.Nanosecond())/1e9
 }
 
-func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource string, epoch, seq int64, fallbackNow time.Time) error {
+func validatePerfdataPoint(p domain.PerfdataPoint) error {
+	if err := store.ValidatePerfdataTimestamp(p.Time); err != nil {
+		return err
+	}
+	if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) {
+		return fmt.Errorf("%w: perfdata value must be finite (got %v)", store.ErrValidation, p.Value)
+	}
+	if err := validateFiniteFloatPtr("warn", p.Warn); err != nil {
+		return err
+	}
+	if err := validateFiniteFloatPtr("crit", p.Crit); err != nil {
+		return err
+	}
+	if err := validateFiniteFloatPtr("min", p.Min); err != nil {
+		return err
+	}
+	if err := validateFiniteFloatPtr("max", p.Max); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource string, epoch, seq int64) error {
 	for _, p := range points {
-		if math.IsNaN(p.Value) || math.IsInf(p.Value, 0) {
-			return fmt.Errorf("%w: perfdata value must be finite (got %v)", store.ErrValidation, p.Value)
-		}
-		if err := validateFiniteFloatPtr("warn", p.Warn); err != nil {
-			return err
-		}
-		if err := validateFiniteFloatPtr("crit", p.Crit); err != nil {
-			return err
-		}
-		if err := validateFiniteFloatPtr("min", p.Min); err != nil {
-			return err
-		}
-		if err := validateFiniteFloatPtr("max", p.Max); err != nil {
+		if err := validatePerfdataPoint(p); err != nil {
 			return err
 		}
 	}
 	for idx, p := range points {
-		if p.Time.IsZero() {
-			if brokSource != "" && seq > 0 && fallbackNow.IsZero() {
-				p.Time = time.Unix(0, 0).UTC()
-			} else if !fallbackNow.IsZero() {
-				p.Time = fallbackNow
-			} else {
-				p.Time = time.Now().UTC()
-			}
-		}
+		p.Time = p.Time.UTC()
 		if brokSource != "" && seq > 0 {
 			ik := perfIdempKey{
-				timeUnixNano: p.Time.UTC().UnixNano(),
+				timeUnixNano: p.Time.UnixNano(),
 				source:       brokSource,
 				epoch:        epoch,
 				seq:          seq,
@@ -79,13 +81,16 @@ func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource s
 	return nil
 }
 
-func (s *Store) InsertPerfdata(_ context.Context, points []domain.PerfdataPoint) error {
+func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoint) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
 	if len(points) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.insertPerfdataLocked(points, "", 0, 0, time.Now().UTC())
+	s.perfMu.Lock()
+	defer s.perfMu.Unlock()
+	return s.insertPerfdataLocked(points, "", 0, 0)
 }
 
 func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int) []domain.PerfdataPoint {
@@ -287,9 +292,12 @@ func downsampleHourlyBuckets(bucketsIn []hourlyBucket, from, to time.Time, maxPt
 	return out
 }
 
-func (s *Store) QueryPerfdata(_ context.Context, q store.PerfdataQuery) ([]domain.PerfdataPoint, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) QueryPerfdata(ctx context.Context, q store.PerfdataQuery) ([]domain.PerfdataPoint, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.perfMu.RLock()
+	defer s.perfMu.RUnlock()
 
 	maxPts := q.MaxPoints
 	if maxPts <= 0 {
@@ -324,56 +332,58 @@ func (s *Store) QueryPerfdata(_ context.Context, q store.PerfdataQuery) ([]domai
 		}
 
 		if hasClosed {
-			// Union live current open-hour rollup from raw perfdata so charts have no 60m tail gap.
-			liveStart := currentHour
-			if fromBucket.After(liveStart) {
-				liveStart = fromBucket
-			}
-			var liveAgg *hourlyBucket
-			liveSum := 0.0
-			series := s.perfSeries[domain.ServiceKey{HostName: q.HostName, Description: q.ServiceDesc}][q.Metric]
-			for _, p := range series {
-				if p.Time.Before(liveStart) || p.Time.After(to) {
-					continue
+			// Union live current open-hour rollup from raw perfdata ONLY when to >= currentHour.
+			if !to.Before(currentHour) {
+				liveStart := currentHour
+				if fromBucket.After(liveStart) {
+					liveStart = fromBucket
 				}
-				bktTime := p.Time.UTC().Truncate(time.Hour)
-				if liveAgg == nil {
-					liveAgg = &hourlyBucket{
-						bucket:      bktTime,
-						hostName:    p.HostName,
-						serviceDesc: p.ServiceDesc,
-						metric:      p.Metric,
-						minVal:      p.Value,
-						maxVal:      p.Value,
-						samples:     1,
-						uom:         p.UOM,
-						warn:        cloneFloatPtr(p.Warn),
-						crit:        cloneFloatPtr(p.Crit),
+				var liveAgg *hourlyBucket
+				liveSum := 0.0
+				series := s.perfSeries[domain.ServiceKey{HostName: q.HostName, Description: q.ServiceDesc}][q.Metric]
+				for _, p := range series {
+					if p.Time.Before(liveStart) || p.Time.After(to) {
+						continue
 					}
-					liveSum = p.Value
-					continue
+					bktTime := p.Time.UTC().Truncate(time.Hour)
+					if liveAgg == nil {
+						liveAgg = &hourlyBucket{
+							bucket:      bktTime,
+							hostName:    p.HostName,
+							serviceDesc: p.ServiceDesc,
+							metric:      p.Metric,
+							minVal:      p.Value,
+							maxVal:      p.Value,
+							samples:     1,
+							uom:         p.UOM,
+							warn:        cloneFloatPtr(p.Warn),
+							crit:        cloneFloatPtr(p.Crit),
+						}
+						liveSum = p.Value
+						continue
+					}
+					liveSum += p.Value
+					if p.Value < liveAgg.minVal {
+						liveAgg.minVal = p.Value
+					}
+					if p.Value > liveAgg.maxVal {
+						liveAgg.maxVal = p.Value
+					}
+					liveAgg.samples++
+					if p.UOM > liveAgg.uom {
+						liveAgg.uom = p.UOM
+					}
+					if p.Warn != nil && (liveAgg.warn == nil || *p.Warn > *liveAgg.warn) {
+						liveAgg.warn = cloneFloatPtr(p.Warn)
+					}
+					if p.Crit != nil && (liveAgg.crit == nil || *p.Crit > *liveAgg.crit) {
+						liveAgg.crit = cloneFloatPtr(p.Crit)
+					}
 				}
-				liveSum += p.Value
-				if p.Value < liveAgg.minVal {
-					liveAgg.minVal = p.Value
+				if liveAgg != nil {
+					liveAgg.avgVal = liveSum / float64(liveAgg.samples)
+					buckets = append(buckets, *liveAgg)
 				}
-				if p.Value > liveAgg.maxVal {
-					liveAgg.maxVal = p.Value
-				}
-				liveAgg.samples++
-				if p.UOM > liveAgg.uom {
-					liveAgg.uom = p.UOM
-				}
-				if p.Warn != nil && (liveAgg.warn == nil || *p.Warn > *liveAgg.warn) {
-					liveAgg.warn = cloneFloatPtr(p.Warn)
-				}
-				if p.Crit != nil && (liveAgg.crit == nil || *p.Crit > *liveAgg.crit) {
-					liveAgg.crit = cloneFloatPtr(p.Crit)
-				}
-			}
-			if liveAgg != nil {
-				liveAgg.avgVal = liveSum / float64(liveAgg.samples)
-				buckets = append(buckets, *liveAgg)
 			}
 
 			sort.Slice(buckets, func(i, j int) bool { return buckets[i].bucket.Before(buckets[j].bucket) })
@@ -416,29 +426,16 @@ func (s *Store) QueryPerfdata(_ context.Context, q store.PerfdataQuery) ([]domai
 	return out, nil
 }
 
-func (s *Store) ListPerfdataMetrics(_ context.Context, hostName, serviceDesc string) ([]string, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	seen := make(map[string]bool)
+func (s *Store) ListPerfdataMetrics(ctx context.Context, hostName, serviceDesc string) ([]string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.perfMu.RLock()
+	defer s.perfMu.RUnlock()
 	var out []string
 	for k := range s.metricCatalog {
-		if k.hostName == hostName && k.serviceDesc == serviceDesc && !seen[k.metric] {
-			seen[k.metric] = true
+		if k.hostName == hostName && k.serviceDesc == serviceDesc {
 			out = append(out, k.metric)
-		}
-	}
-	if len(out) == 0 {
-		for metric := range s.perfSeries[domain.ServiceKey{HostName: hostName, Description: serviceDesc}] {
-			if !seen[metric] {
-				seen[metric] = true
-				out = append(out, metric)
-			}
-		}
-		for _, b := range s.perfdataHourly {
-			if b.hostName == hostName && b.serviceDesc == serviceDesc && !seen[b.metric] {
-				seen[b.metric] = true
-				out = append(out, b.metric)
-			}
 		}
 	}
 	sort.Strings(out)
@@ -449,7 +446,10 @@ func normalizeRetentionPolicy(policy store.RetentionPolicy) store.RetentionPolic
 	return store.NormalizeRetentionPolicy(policy)
 }
 
-func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
+func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.RetentionPolicy) (domain.RetentionStats, error) {
+	if err := checkCtx(ctx); err != nil {
+		return domain.RetentionStats{}, err
+	}
 	policy = normalizeRetentionPolicy(policy)
 	now := time.Now().UTC()
 
@@ -458,13 +458,16 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 	historyCutoff := now.Add(-time.Duration(policy.HistoryDays) * 24 * time.Hour)
 	notifCutoff := now.Add(-time.Duration(policy.NotificationDays) * 24 * time.Hour)
 	auditCutoff := now.Add(-time.Duration(policy.AuditDays) * 24 * time.Hour)
+	commentsCutoff := now.Add(-time.Duration(policy.CommentsDays) * 24 * time.Hour)
 
 	currentHour := now.Truncate(time.Hour)
 	safeUpdateBoundary := perfdataCutoff.Truncate(time.Hour).Add(time.Hour)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	var rolledUp int64
+	var pruned int64
 
+	// 1. Perfdata rollup + pruning under perfMu ONLY (never blocks live stateMu reads/writes).
+	s.perfMu.Lock()
 	rollupFrom := hourlyCutoff.Truncate(time.Hour)
 	if policy.BackfillRollups {
 		safeUpdateBoundary = rollupFrom
@@ -532,7 +535,6 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 			}
 		}
 	}
-	var rolledUp int64
 	for k, g := range groups {
 		nextBucket := hourlyBucket{
 			bucket:      k.bucket,
@@ -561,9 +563,6 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 		s.perfdataHourly[k] = nextBucket
 		rolledUp++
 	}
-
-	var pruned int64
-	var n int64
 
 	var perfPruned int64
 	for sk, byMetric := range s.perfSeries {
@@ -607,7 +606,11 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 			pruned++
 		}
 	}
+	s.perfMu.Unlock()
 
+	// 2. Append-only history/notifications/audit pruning under histMu ONLY.
+	s.histMu.Lock()
+	var n int64
 	s.history, n = compactSlice(s.history, func(e domain.StateHistoryEntry) bool {
 		return !e.OccurredAt.Before(historyCutoff)
 	})
@@ -632,7 +635,21 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 		return !a.OccurredAt.Before(auditCutoff)
 	})
 	pruned += n
+	s.histMu.Unlock()
 
+	// 3. Outbox & latest alert state pruning under outboxMu ONLY.
+	s.outboxMu.Lock()
+	pruned += s.pruneOutboxLocked(notifCutoff)
+	s.outboxMu.Unlock()
+
+	// 4. Operational, auth ticket, comment, discovery, snapshot & config revision pruning under opsMu ONLY.
+	s.opsMu.Lock()
+	for id, c := range s.comments {
+		if !c.Persistent && c.CreatedAt.Before(commentsCutoff) {
+			delete(s.comments, id)
+			pruned++
+		}
+	}
 	for id, d := range s.downtimes {
 		if d.EndTime.Before(historyCutoff) && (d.Cancelled || !d.Active) {
 			delete(s.downtimes, id)
@@ -663,7 +680,6 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 			pruned++
 		}
 	}
-	pruned += s.pruneOutboxLocked(notifCutoff)
 
 	s.discoveryRuns, n = compactSlice(s.discoveryRuns, func(r domain.DiscoveryRun) bool {
 		return !r.StartedAt.Before(historyCutoff)
@@ -712,15 +728,17 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 		})
 		pruned += n
 	}
+	s.opsMu.Unlock()
 
-	// Prune stale unreferenced non-newest output dictionaries using policy.OutputDictDays.
-	// Lock order invariant: s.mu is already held; acquire s.dictMu inside it.
+	// 5. Prune stale unreferenced output dictionaries under brief stateMu.RLock -> dictMu.Lock.
 	dictCutoff := now.AddDate(0, 0, -policy.OutputDictDays)
 	maxAgeCutoff := now.AddDate(0, 0, -90)
 	s.dictMu.RLock()
 	hasDicts := len(s.outputDicts) > 0
 	s.dictMu.RUnlock()
 	if hasDicts {
+		var evictedIDs []int32
+		s.stateMu.RLock()
 		referenced := make(map[int32]struct{})
 		for _, sl := range s.hostLongOutputs {
 			if len(sl.blob) > 0 && sl.dictID > 0 {
@@ -732,7 +750,6 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 				referenced[sl.dictID] = struct{}{}
 			}
 		}
-		var evictedIDs []int32
 		s.dictMu.Lock()
 		newestByFamily := make(map[string]outputcodec.Dictionary)
 		for _, d := range s.outputDicts {
@@ -753,6 +770,7 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 			}
 		}
 		s.dictMu.Unlock()
+		s.stateMu.RUnlock()
 		if s.outputCodec != nil {
 			for _, id := range evictedIDs {
 				s.outputCodec.EvictDictionary(id)
@@ -761,6 +779,7 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 	}
 
 	runAt := time.Now().UTC()
+	s.perfMu.Lock()
 	s.lastRunAt = &runAt
 	if s.lastRollupHour == nil || currentHour.After(*s.lastRollupHour) {
 		h := currentHour
@@ -768,8 +787,9 @@ func (s *Store) RunRetentionMaintenance(_ context.Context, policy store.Retentio
 	}
 	s.prunedLastRun = pruned
 	s.rolledUpLastRun = rolledUp
+	s.perfMu.Unlock()
 
-	return s.retentionStatsLocked(), nil
+	return s.GetRetentionStats(ctx)
 }
 
 func compactSlice[T any](src []T, keep func(T) bool) ([]T, int64) {
@@ -795,29 +815,32 @@ func compactSlice[T any](src []T, keep func(T) bool) ([]T, int64) {
 	return kept, pruned
 }
 
-func (s *Store) GetRetentionStats(_ context.Context) (domain.RetentionStats, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.retentionStatsLocked(), nil
-}
-
-func (s *Store) retentionStatsLocked() domain.RetentionStats {
-	s.dictMu.RLock()
-	dictRows := int64(len(s.outputDicts))
-	s.dictMu.RUnlock()
-	stats := domain.RetentionStats{
-		PerfdataRows:         s.perfdataCount,
-		HourlyRollupRows:     int64(len(s.perfdataHourly)),
-		HistoryRows:          int64(len(s.history)),
-		NotificationRows:     int64(len(s.notifications)),
-		AuditRows:            int64(len(s.audit)),
-		OutputDictionaryRows: dictRows,
-		PrunedLastRun:        s.prunedLastRun,
-		RolledUpLastRun:      s.rolledUpLastRun,
+func (s *Store) GetRetentionStats(ctx context.Context) (domain.RetentionStats, error) {
+	if err := checkCtx(ctx); err != nil {
+		return domain.RetentionStats{}, err
 	}
+	var stats domain.RetentionStats
+
+	s.dictMu.RLock()
+	stats.OutputDictionaryRows = int64(len(s.outputDicts))
+	s.dictMu.RUnlock()
+
+	s.perfMu.RLock()
+	stats.PerfdataRows = s.perfdataCount
+	stats.HourlyRollupRows = int64(len(s.perfdataHourly))
+	stats.PrunedLastRun = s.prunedLastRun
+	stats.RolledUpLastRun = s.rolledUpLastRun
 	if s.lastRunAt != nil {
 		t := *s.lastRunAt
 		stats.LastRunAt = &t
 	}
-	return stats
+	s.perfMu.RUnlock()
+
+	s.histMu.RLock()
+	stats.HistoryRows = int64(len(s.history))
+	stats.NotificationRows = int64(len(s.notifications))
+	stats.AuditRows = int64(len(s.audit))
+	s.histMu.RUnlock()
+
+	return stats, nil
 }

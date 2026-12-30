@@ -918,8 +918,12 @@ func TestSecurity_DetailSubqueryErrorsAuditLogPaginationAndImpactSubgraph(t *tes
 	if err := json.Unmarshal(p2.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
-	if env.Total != 5 || len(env.Items) != 2 || env.NextCursor == "" {
-		t.Fatalf("unexpected page 2 envelope: %+v", env)
+	// Page 2 with keyset cursor skips COUNT(*) (SkipCount: true -> X-Total-Count omitted, envelope total=0).
+	if p2.Header().Get("X-Total-Count") != "" {
+		t.Fatalf("expected X-Total-Count omitted on keyset page 2, got %q", p2.Header().Get("X-Total-Count"))
+	}
+	if env.Total != 0 || len(env.Items) != 2 || env.NextCursor == "" {
+		t.Fatalf("unexpected page 2 envelope (expected total=0 with SkipCount): %+v", env)
 	}
 
 	// 4. Impact graph subgraph filtering (?root=host-01&radius=1 -> only host-01 and host-02).

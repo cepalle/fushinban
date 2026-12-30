@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
@@ -21,7 +22,7 @@ import (
 
 const hostLongOutputKeepCond = `$44::bool` +
 	` OR (EXCLUDED.long_output_sha256 <> '' AND EXCLUDED.long_output_sha256 = host_states.long_output_sha256 AND (` +
-	`(length(host_states.long_output_blob) > 0 AND (EXCLUDED.long_output_dict_id = host_states.long_output_dict_id OR (host_states.long_output_dict_id > 0 AND EXCLUDED.long_output_dict_id = 0)))` +
+	`(length(host_states.long_output_blob) > 0 AND (EXCLUDED.long_output_dict_id IS NOT DISTINCT FROM host_states.long_output_dict_id OR (host_states.long_output_dict_id IS NOT NULL AND EXCLUDED.long_output_dict_id IS NULL)))` +
 	` OR (length(EXCLUDED.long_output_blob) = 0 AND length(host_states.long_output_blob) = 0)))`
 
 // hostHotUpsertSQL writes only hot runtime columns on host_states for PostgreSQL HOT updates.
@@ -162,7 +163,7 @@ func hostHotArgs(ctx context.Context, codecStore *Store, h domain.HostStatus, ep
 	return []any{
 		pg(h.Name), pg(h.Realm),
 		int(h.State), int(h.StateType), h.Attempt, h.MaxAttempts,
-		pg(h.Output), plainLongOut, longOutDictID, nonNilBytes(longOutBlob), pg(longOutSHA), mustJSON(h.Perfdata, "[]"), pg(h.PerfdataRaw),
+		pg(h.Output), plainLongOut, nullableDictID(longOutDictID), nonNilBytes(longOutBlob), pg(longOutSHA), mustJSON(h.Perfdata, "[]"), pg(h.PerfdataRaw),
 		h.LatencyMs, h.ExecutionTimeMs,
 		h.LastCheck, h.NextCheck, h.LastStateChange, h.LastHardStateChange,
 		int(h.LastHardState), h.LastNotification, h.NotificationNumber, h.ProblemStartedAt,
@@ -195,7 +196,7 @@ const hostSelectCols = `
 	hs.name, COALESCE(hm.alias, ''), COALESCE(hm.address, ''), hs.realm,
 	COALESCE(hm.host_groups, '[]'::jsonb), COALESCE(hm.parents, '[]'::jsonb),
 	hs.state, hs.state_type, hs.attempt, hs.max_attempts,
-	hs.output, hs.long_output, hs.long_output_dict_id, hs.long_output_blob, hs.long_output_sha256, hs.perfdata, hs.perfdata_raw,
+	hs.output, hs.long_output, COALESCE(hs.long_output_dict_id, 0), hs.long_output_blob, hs.long_output_sha256, hs.perfdata, hs.perfdata_raw,
 	hs.latency_ms, hs.execution_time_ms,
 	hs.last_check, hs.next_check, hs.last_state_change, hs.last_hard_state_change,
 	hs.last_hard_state, hs.last_notification, hs.notification_number, hs.problem_started_at,
@@ -365,28 +366,45 @@ func scanHostsFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Co
 }
 
 // UpsertHostStatus writes both hot runtime state and cold metadata atomically.
+// If a cached output dictionary was pruned mid-flight (PG 23503 FK violation), it evicts
+// the stale codec cache entry and retries once cleanly.
 func (s *Store) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {
-	hotArgs, err := hostHotArgs(ctx, s, h, 0, 0, nil)
-	if err != nil {
-		return err
-	}
 	metaArgs := hostMetadataArgs(h)
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	tag, err := tx.Exec(ctx, hostHotUpsertSQL, hotArgs...)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() > 0 {
-		if _, err := tx.Exec(ctx, hostMetadataUpsertSQL, metaArgs...); err != nil {
+	for attempt := range 2 {
+		hotArgs, err := hostHotArgs(ctx, s, h, 0, 0, nil)
+		if err != nil {
 			return err
 		}
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return mapPGError(err)
+		}
+		tag, err := tx.Exec(ctx, hostHotUpsertSQL, hotArgs...)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			if isLongOutputDictFKViolation(err) {
+				if id, ok := hotArgs[8].(pgtype.Int4); ok && id.Valid && id.Int32 > 0 && s.outputCodec != nil {
+					s.outputCodec.EvictDictionary(id.Int32)
+				}
+				if attempt == 0 {
+					continue
+				}
+				return fmt.Errorf("%w: %w", store.ErrLongOutputDesync, err)
+			}
+			return mapPGError(err)
+		}
+		if tag.RowsAffected() > 0 {
+			if _, err := tx.Exec(ctx, hostMetadataUpsertSQL, metaArgs...); err != nil {
+				_ = tx.Rollback(ctx)
+				return mapPGError(err)
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return mapPGError(err)
+		}
+		return nil
 	}
-	return tx.Commit(ctx)
+	return store.ErrLongOutputDesync
 }
 
 func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
@@ -417,9 +435,13 @@ func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
 		conds = append(conds, "hs.is_problem = TRUE AND hs.state IN (1, 2) AND hs.acknowledged = FALSE AND hs.in_downtime = FALSE")
 	}
 	if f.Query != "" {
-		needsMeta = true
 		p := arg(escapeLikePattern(pg(f.Query)))
-		conds = append(conds, fmt.Sprintf(`(hm.name ILIKE %s ESCAPE '\' OR hm.alias ILIKE %s ESCAPE '\' OR hm.address ILIKE %s ESCAPE '\' OR hs.output ILIKE %s ESCAPE '\')`, p, p, p, p))
+		// Split metadata trigram search from hot output search via UNION so PostgreSQL uses
+		// Bitmap Index Scans on host_metadata GIN pg_trgm indexes instead of a full join scan.
+		conds = append(conds, fmt.Sprintf(
+			`hs.name IN (SELECT hm_q.name FROM host_metadata hm_q WHERE hm_q.name ILIKE %s ESCAPE '\' OR hm_q.alias ILIKE %s ESCAPE '\' OR hm_q.address ILIKE %s ESCAPE '\' UNION SELECT hs_q.name FROM host_states hs_q WHERE hs_q.output ILIKE %s ESCAPE '\')`,
+			p, p, p, p,
+		))
 	}
 	if len(conds) == 0 {
 		return "", args, needsMeta
@@ -511,9 +533,10 @@ func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.Hos
 	}
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
-	return scanHostsFromQuery(ctx, s.pool, s.outputCodec, rows)
+	out, err := scanHostsFromQuery(ctx, s.pool, s.outputCodec, rows)
+	return out, mapPGError(err)
 }
 
 // ListHostsPage executes SQL-side pagination and exact total counting inside a
@@ -526,7 +549,7 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -536,7 +559,7 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 	}
 	var total int
 	if err := tx.QueryRow(ctx, "SELECT COUNT(*)::INT"+countFrom+where, baseArgs...).Scan(&total); err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 
 	offset := max(f.Offset, 0)
@@ -557,22 +580,87 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 
 	rows, err := tx.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 	raw, err := scanRawHostsFromQuery(rows)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 	_ = tx.Rollback(ctx)
 	out, err := hydrateHostsLongOutputs(ctx, s.pool, s.outputCodec, raw)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, mapPGError(err)
 	}
 	return out, total, nil
 }
 
-// ListHostsKeyset performs O(limit) cursor-based pagination over host_states + host_metadata
-// inside a single RepeatableRead snapshot, returning an exact filtered total count.
+func appendWhereCond(baseWhere, extra string) string {
+	if baseWhere == "" {
+		return " WHERE " + extra
+	}
+	return baseWhere + " AND " + extra
+}
+
+func buildHostKeysetSQL(f store.HostFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur hostCursor) (string, []any) {
+	args := append([]any(nil), baseArgs...)
+	cols := hostCols(f.OmitLongOutput)
+
+	if !hasCursor || sortKey == "name" {
+		pageWhere := baseWhere
+		if hasCursor {
+			args = append(args, cur.Name)
+			pageWhere = appendWhereCond(pageWhere, fmt.Sprintf("hs.name > $%d", len(args)))
+		}
+		sql := "SELECT " + cols + hostFromSQL + pageWhere + hostOrderSQL(sortKey)
+		if f.Limit > 0 {
+			args = append(args, f.Limit+1)
+			sql += fmt.Sprintf(" LIMIT $%d", len(args))
+		}
+		return sql, args
+	}
+
+	// Mixed-direction keyset pagination (impact DESC / state DESC / name ASC):
+	// Split into 3 mutually exclusive equality-constrained branches wrapped in UNION ALL
+	// so PostgreSQL performs O(log N + limit) B-tree seeks on idx_host_states_sort_impact
+	// or idx_host_states_state_sort instead of scanning across a disjunction.
+	var b1, b2, b3, orderIn, orderOut string
+	if sortKey == "impact" {
+		biIdx := len(args) + 1
+		stIdx := len(args) + 2
+		nIdx := len(args) + 3
+		args = append(args, cur.Impact, cur.State, cur.Name)
+		b1 = fmt.Sprintf("hs.effective_business_impact = $%d AND hs.state = $%d AND hs.name > $%d", biIdx, stIdx, nIdx)
+		b2 = fmt.Sprintf("hs.effective_business_impact = $%d AND hs.state < $%d", biIdx, stIdx)
+		b3 = fmt.Sprintf("hs.effective_business_impact < $%d", biIdx)
+		orderIn = " ORDER BY hs.effective_business_impact DESC, hs.state DESC, hs.name ASC"
+		orderOut = " ORDER BY u.effective_business_impact DESC, u.state DESC, u.name ASC"
+	} else {
+		sevIdx := len(args) + 1
+		biIdx := len(args) + 2
+		nIdx := len(args) + 3
+		args = append(args, hostStateSeverity(domain.HostState(cur.State)), cur.Impact, cur.Name)
+		b1 = fmt.Sprintf("("+hostSeverityExpr+") = $%d AND hs.effective_business_impact = $%d AND hs.name > $%d", sevIdx, biIdx, nIdx)
+		b2 = fmt.Sprintf("("+hostSeverityExpr+") = $%d AND hs.effective_business_impact < $%d", sevIdx, biIdx)
+		b3 = fmt.Sprintf("("+hostSeverityExpr+") < $%d", sevIdx)
+		orderIn = " ORDER BY " + hostSeverityExpr + " DESC, hs.effective_business_impact DESC, hs.name ASC"
+		orderOut = " ORDER BY (CASE u.state WHEN 1 THEN 3 WHEN 2 THEN 2 WHEN 0 THEN 1 ELSE 0 END) DESC, u.effective_business_impact DESC, u.name ASC"
+	}
+
+	limitSQL := ""
+	if f.Limit > 0 {
+		args = append(args, f.Limit+1)
+		limitSQL = fmt.Sprintf(" LIMIT $%d", len(args))
+	}
+	branch := func(cond string) string {
+		return "(SELECT " + cols + hostFromSQL + appendWhereCond(baseWhere, cond) + orderIn + limitSQL + ")"
+	}
+	sql := "SELECT * FROM (" + branch(b1) + " UNION ALL " + branch(b2) + " UNION ALL " + branch(b3) + ") u" + orderOut + limitSQL
+	return sql, args
+}
+
+// ListHostsKeyset performs O(log N + limit) cursor-based pagination over host_states + host_metadata.
+// When f.SkipCount is false, executes inside a RepeatableRead snapshot with exact total count;
+// when f.SkipCount is true, skips SELECT COUNT(*) and returns total = -1.
 func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, string, int, error) {
 	where, baseArgs, needsMeta := buildHostFilterWhere(f)
 	sortKey := normalizeHostSort(f.Sort)
@@ -590,12 +678,39 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 		hasCursor = true
 	}
 
+	sql, args := buildHostKeysetSQL(f, sortKey, where, baseArgs, hasCursor, cur)
+
+	if f.SkipCount {
+		rows, err := s.pool.Query(ctx, sql, args...)
+		if err != nil {
+			return nil, "", -1, mapPGError(err)
+		}
+		raw, err := scanRawHostsFromQuery(rows)
+		if err != nil {
+			return nil, "", -1, mapPGError(err)
+		}
+		var codec *outputcodec.Codec
+		if !f.OmitLongOutput {
+			codec = s.outputCodec
+		}
+		out, err := hydrateHostsLongOutputs(ctx, s.pool, codec, raw)
+		if err != nil {
+			return nil, "", -1, mapPGError(err)
+		}
+		var nextCursor string
+		if f.Limit > 0 && len(out) > f.Limit {
+			out = out[:f.Limit]
+			nextCursor = encodeHostCursor(sortKey, out[len(out)-1])
+		}
+		return out, nextCursor, -1, nil
+	}
+
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
 		AccessMode: pgx.ReadOnly,
 	})
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -605,65 +720,28 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 	}
 	var total int
 	if err := tx.QueryRow(ctx, "SELECT COUNT(*)::INT"+countFrom+where, baseArgs...).Scan(&total); err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 	if total == 0 {
 		return nil, "", 0, nil
 	}
 
-	args := append([]any(nil), baseArgs...)
-	pageWhere := where
-	if hasCursor {
-		var curCond string
-		switch sortKey {
-		case "impact":
-			biIdx := len(args) + 1
-			stIdx := len(args) + 2
-			nIdx := len(args) + 3
-			args = append(args, cur.Impact, cur.State, cur.Name)
-			curCond = fmt.Sprintf(
-				"(hs.effective_business_impact <= $%d AND (hs.effective_business_impact < $%d OR (hs.effective_business_impact = $%d AND hs.state < $%d) OR (hs.effective_business_impact = $%d AND hs.state = $%d AND hs.name > $%d)))",
-				biIdx, biIdx, biIdx, stIdx, biIdx, stIdx, nIdx,
-			)
-		case "state":
-			sevIdx := len(args) + 1
-			biIdx := len(args) + 2
-			nIdx := len(args) + 3
-			args = append(args, hostStateSeverity(domain.HostState(cur.State)), cur.Impact, cur.Name)
-			curCond = fmt.Sprintf(
-				"(("+hostSeverityExpr+") <= $%d AND (("+hostSeverityExpr+") < $%d OR (("+hostSeverityExpr+") = $%d AND hs.effective_business_impact < $%d) OR (("+hostSeverityExpr+") = $%d AND hs.effective_business_impact = $%d AND hs.name > $%d)))",
-				sevIdx, sevIdx, sevIdx, biIdx, sevIdx, biIdx, nIdx,
-			)
-		default:
-			nIdx := len(args) + 1
-			args = append(args, cur.Name)
-			curCond = fmt.Sprintf("hs.name > $%d", nIdx)
-		}
-		if pageWhere == "" {
-			pageWhere = " WHERE " + curCond
-		} else {
-			pageWhere += " AND " + curCond
-		}
-	}
-
-	sql := "SELECT " + hostCols(f.OmitLongOutput) + hostFromSQL + pageWhere + hostOrderSQL(sortKey)
-	if f.Limit > 0 {
-		args = append(args, f.Limit+1)
-		sql += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
-
 	rows, err := tx.Query(ctx, sql, args...)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 	raw, err := scanRawHostsFromQuery(rows)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 	_ = tx.Rollback(ctx)
-	out, err := hydrateHostsLongOutputs(ctx, s.pool, s.outputCodec, raw)
+	var codec *outputcodec.Codec
+	if !f.OmitLongOutput {
+		codec = s.outputCodec
+	}
+	out, err := hydrateHostsLongOutputs(ctx, s.pool, codec, raw)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, mapPGError(err)
 	}
 
 	var nextCursor string
@@ -680,13 +758,35 @@ func (s *Store) GetHost(ctx context.Context, name string) (*domain.HostStatus, e
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, store.ErrNotFound
 		}
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	out, err := hydrateHostsLongOutputs(ctx, s.pool, s.outputCodec, []rawHostRow{rh})
 	if err != nil {
-		return nil, err
+		return nil, mapPGError(err)
 	}
 	return &out[0], nil
+}
+
+// GetHostsByNames fetches multiple hosts in a single SQL query using ANY($1::text[]),
+// deduplicating input names and returning matches ordered by host name ASC.
+func (s *Store) GetHostsByNames(ctx context.Context, names []string, omitLongOutput bool) ([]domain.HostStatus, error) {
+	if len(names) == 0 {
+		return nil, ctx.Err()
+	}
+	uniq := sortedUnique(names)
+	rows, err := s.pool.Query(ctx,
+		"SELECT "+hostCols(omitLongOutput)+hostFromSQL+" WHERE hs.name = ANY($1::text[]) ORDER BY hs.name ASC",
+		uniq,
+	)
+	if err != nil {
+		return nil, mapPGError(err)
+	}
+	var codec *outputcodec.Codec
+	if !omitLongOutput {
+		codec = s.outputCodec
+	}
+	out, err := scanHostsFromQuery(ctx, s.pool, codec, rows)
+	return out, mapPGError(err)
 }
 
 // ListImpactSubgraph returns a bounded host/service subgraph (<= maxNodes) scoped

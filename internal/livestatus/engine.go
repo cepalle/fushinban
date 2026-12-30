@@ -277,7 +277,7 @@ func queryServiceGroupsTable(ctx context.Context, st QueryStore, col *recordColl
 	return defaultCols, col.collectAll(buildServiceGroupRecords(svcs), false)
 }
 
-func queryDowntimesTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
+func queryDowntimesTable(ctx context.Context, st QueryStore, redactViewer bool, col *recordCollector) ([]string, error) {
 	defaultCols := []string{
 		"id", "host_name", "service_desc", "author", "comment",
 		"active", "cancelled", "start_time", "end_time",
@@ -305,10 +305,10 @@ func queryDowntimesTable(ctx context.Context, st QueryStore, col *recordCollecto
 			"created_at":          d.CreatedAt,
 		})
 	}
-	return defaultCols, col.collectAll(records, false)
+	return defaultCols, col.collectAll(records, redactViewer)
 }
 
-func queryCommentsTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
+func queryCommentsTable(ctx context.Context, st QueryStore, redactViewer bool, col *recordCollector) ([]string, error) {
 	defaultCols := []string{"id", "host_name", "service_desc", "author", "content", "persistent", "created_at"}
 	cs, err := st.ListComments(ctx, "", "")
 	if err != nil {
@@ -331,7 +331,7 @@ func queryCommentsTable(ctx context.Context, st QueryStore, col *recordCollector
 			"created_at":          c.CreatedAt,
 		})
 	}
-	return defaultCols, col.collectAll(records, false)
+	return defaultCols, col.collectAll(records, redactViewer)
 }
 
 func queryStatusTable(ctx context.Context, st QueryStore, col *recordCollector) ([]string, error) {
@@ -577,9 +577,9 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 	case "servicegroups":
 		defaultCols, err = queryServiceGroupsTable(ctx, st, col)
 	case "downtimes":
-		defaultCols, err = queryDowntimesTable(ctx, st, col)
+		defaultCols, err = queryDowntimesTable(ctx, st, redactViewer, col)
 	case "comments":
-		defaultCols, err = queryCommentsTable(ctx, st, col)
+		defaultCols, err = queryCommentsTable(ctx, st, redactViewer, col)
 	case "status":
 		defaultCols, err = queryStatusTable(ctx, st, col)
 	case "log":

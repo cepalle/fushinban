@@ -16,8 +16,16 @@ var (
 	redactedStreamEnvelope = []byte(`{"type":"redacted","source":"unknown","data":{"redacted":true}}`)
 )
 
+func isAdminRole(role string) bool {
+	return role == "admin"
+}
+
+func isOperatorRole(role string) bool {
+	return role == "operator"
+}
+
 func isViewerRole(role string) bool {
-	return role != "admin" && role != "operator"
+	return !isAdminRole(role) && !isOperatorRole(role)
 }
 
 func isSecretKey(k string) bool {
@@ -60,6 +68,18 @@ func redactStatusFields(f statusSecretFields) {
 	}
 }
 
+func redactOperatorStatusSecrets(checkCommand, eventHandler *string, customVars *map[string]string) {
+	if *checkCommand != "" {
+		*checkCommand = redactSecretString(*checkCommand)
+	}
+	if *eventHandler != "" {
+		*eventHandler = redactSecretString(*eventHandler)
+	}
+	if len(*customVars) > 0 {
+		*customVars = redactCustomVars(*customVars)
+	}
+}
+
 func redactSliceForRole[T any](items []T, role string, fn func(T, string) T) []T {
 	if !isViewerRole(role) || len(items) == 0 {
 		return items
@@ -71,8 +91,23 @@ func redactSliceForRole[T any](items []T, role string, fn func(T, string) T) []T
 	return out
 }
 
+func redactNonAdminSliceForRole[T any](items []T, role string, fn func(T, string) T) []T {
+	if isAdminRole(role) || len(items) == 0 {
+		return items
+	}
+	out := make([]T, len(items))
+	for i, item := range items {
+		out[i] = fn(item, role)
+	}
+	return out
+}
+
 func redactHostForRole(h domain.HostStatus, role string) domain.HostStatus {
-	if !isViewerRole(role) {
+	if isAdminRole(role) {
+		return h
+	}
+	if isOperatorRole(role) {
+		redactOperatorStatusSecrets(&h.CheckCommand, &h.EventHandler, &h.CustomVars)
 		return h
 	}
 	redactStatusFields(statusSecretFields{
@@ -89,11 +124,15 @@ func redactHostForRole(h domain.HostStatus, role string) domain.HostStatus {
 }
 
 func redactHostsForRole(hosts []domain.HostStatus, role string) []domain.HostStatus {
-	return redactSliceForRole(hosts, role, redactHostForRole)
+	return redactNonAdminSliceForRole(hosts, role, redactHostForRole)
 }
 
 func redactServiceForRole(svc domain.ServiceStatus, role string) domain.ServiceStatus {
-	if !isViewerRole(role) {
+	if isAdminRole(role) {
+		return svc
+	}
+	if isOperatorRole(role) {
+		redactOperatorStatusSecrets(&svc.CheckCommand, &svc.EventHandler, &svc.CustomVars)
 		return svc
 	}
 	redactStatusFields(statusSecretFields{
@@ -110,7 +149,7 @@ func redactServiceForRole(svc domain.ServiceStatus, role string) domain.ServiceS
 }
 
 func redactServicesForRole(svcs []domain.ServiceStatus, role string) []domain.ServiceStatus {
-	return redactSliceForRole(svcs, role, redactServiceForRole)
+	return redactNonAdminSliceForRole(svcs, role, redactServiceForRole)
 }
 
 func redactProblemsForRole(probs []store.ProblemSummary, role string) []store.ProblemSummary {
@@ -224,10 +263,62 @@ func redactStreamValue(key string, v any) any {
 	}
 }
 
-func redactStreamEventJSON(raw []byte) []byte {
+func redactStreamValueForOperator(key string, v any) any {
+	lk := strings.ToLower(strings.TrimSpace(key))
+	if lk == "check_command" || lk == "event_handler" {
+		if s, ok := v.(string); ok && s != "" {
+			return redactSecretString(s)
+		}
+	}
+	if lk == "user_macros" {
+		if m, ok := v.(map[string]any); ok {
+			cp := make(map[string]any, len(m))
+			for mk := range m {
+				cp[mk] = "[REDACTED]"
+			}
+			return cp
+		}
+	}
+	if lk == "custom_vars" {
+		if m, ok := v.(map[string]any); ok {
+			cp := make(map[string]any, len(m))
+			for mk, mv := range m {
+				if isSecretVarKey(mk) {
+					cp[mk] = "[REDACTED]"
+				} else if s, ok := mv.(string); ok {
+					cp[mk] = redactSecretString(s)
+				} else {
+					cp[mk] = redactStreamValueForOperator(mk, mv)
+				}
+			}
+			return cp
+		}
+	}
+	if isSecretVarKey(key) {
+		return "[REDACTED]"
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(val))
+		for k, item := range val {
+			cp[k] = redactStreamValueForOperator(k, item)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(val))
+		for i, item := range val {
+			cp[i] = redactStreamValueForOperator("", item)
+		}
+		return cp
+	default:
+		return v
+	}
+}
+
+func redactStreamEventJSONWith(raw []byte, fn func(string, any) any) []byte {
 	var ev domain.StreamEvent
 	if err := json.Unmarshal(raw, &ev); err != nil {
-		// Fail closed: never return unparsed raw bytes to viewer streams.
+		// Fail closed: never return unparsed raw bytes to non-admin streams.
 		return redactedStreamEnvelope
 	}
 	if len(ev.Data) == 0 {
@@ -237,7 +328,7 @@ func redactStreamEventJSON(raw []byte) []byte {
 	if err := json.Unmarshal(ev.Data, &payload); err != nil {
 		return redactedStreamEnvelope
 	}
-	ev.Data = mustJSON(redactStreamValue("", payload))
+	ev.Data = mustJSON(fn("", payload))
 	out, err := json.Marshal(ev)
 	if err != nil {
 		return redactedStreamEnvelope
@@ -245,25 +336,16 @@ func redactStreamEventJSON(raw []byte) []byte {
 	return out
 }
 
-func isSecretVarKey(k string) bool {
-	return isSecretKey(k) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(k)), "$USER")
+func redactStreamEventJSON(raw []byte) []byte {
+	return redactStreamEventJSONWith(raw, redactStreamValue)
 }
 
-func isSecretFlagArg(arg string) bool {
-	la := strings.ToLower(strings.TrimSpace(arg))
-	switch la {
-	case "-p", "-u", "-a", "-c", "-x",
-		"--password", "--passwd", "--pass", "--token", "--secret",
-		"--api-key", "--apikey", "--auth-token", "--auth-pass", "--authpasswd",
-		"--authpassword", "--priv-pass", "--privpasswd", "--privpassword",
-		"--client-secret", "--access-token", "--auth", "--bearer", "--community":
-		return arg != "-u" && arg != "-a" && arg != "-c" && arg != "-x"
-	}
-	switch strings.TrimSpace(arg) {
-	case "-P", "-p", "-A", "-C", "-X", "-u", "-a":
-		return true
-	}
-	return false
+func redactStreamEventJSONForOperator(raw []byte) []byte {
+	return redactStreamEventJSONWith(raw, redactStreamValueForOperator)
+}
+
+func isSecretVarKey(k string) bool {
+	return isSecretKey(k) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(k)), "$USER")
 }
 
 func redactStringArgs(items []string) []string {
@@ -276,7 +358,7 @@ func redactStringArgs(items []string) []string {
 			continue
 		}
 		cp[i] = redactSecretString(s)
-		if isSecretFlagArg(s) {
+		if redact.IsSecretFlagArg(s) {
 			redactNext = true
 		}
 	}
@@ -351,7 +433,7 @@ func redactConfigValue(key string, v any) any {
 					continue
 				}
 				cp[i] = redactSecretString(s)
-				if isSecretFlagArg(s) {
+				if redact.IsSecretFlagArg(s) {
 					redactNext = true
 				}
 			} else {

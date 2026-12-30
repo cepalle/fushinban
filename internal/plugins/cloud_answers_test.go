@@ -235,7 +235,8 @@ func TestCheckGCP_Scopes(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"access_token":"t","expires_in":3599,"token_type":"Bearer"}`)
 	}))
 	defer srv.Close()
-	credFile := filepath.Join(t.TempDir(), "sa.json")
+	credDir := t.TempDir()
+	credFile := filepath.Join(credDir, "sa.json")
 	sa, err := json.Marshal(map[string]string{"client_email": "scopes@p.iam.gserviceaccount.com", "private_key": testRSAKeyPEM(t), "project_id": "p"})
 	if err != nil {
 		t.Fatal(err)
@@ -244,6 +245,7 @@ func TestCheckGCP_Scopes(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := loopbackRunner()
+	r.SetCredentialsDir(credDir)
 	for mode, want := range map[string]string{
 		"monitoring --metric-type m":  "https://www.googleapis.com/auth/monitoring.read",
 		"gce --zone z --instance v":   "https://www.googleapis.com/auth/compute.readonly",

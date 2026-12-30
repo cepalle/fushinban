@@ -133,6 +133,9 @@ func renderNormalizedBlock(
 				v = newCmd
 			} else if !strings.HasPrefix(strings.ToLower(v), "builtin://") {
 				*needExternalNote = true
+				if warn := warnPreservedExternalArgBundle(objLabel, v); warn != nil {
+					report.Warnings = append(report.Warnings, *warn)
+				}
 			}
 			setEntry("command_line", v)
 			continue

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -15,7 +16,37 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch, seq int64, prep *preparedOutput) {
+func validateServiceStatus(svc domain.ServiceStatus) error {
+	if svc.State < 0 || svc.State > 4 {
+		return fmt.Errorf("%w: invalid service state %d", store.ErrValidation, svc.State)
+	}
+	if svc.StateType != domain.StateSoft && svc.StateType != domain.StateHard {
+		return fmt.Errorf("%w: invalid service state_type %d", store.ErrValidation, svc.StateType)
+	}
+	if svc.BusinessImpact < 0 || svc.BusinessImpact > 5 || svc.EffectiveBusinessImpact < 0 || svc.EffectiveBusinessImpact > 5 {
+		return fmt.Errorf("%w: invalid service business_impact (%d, %d)", store.ErrValidation, svc.BusinessImpact, svc.EffectiveBusinessImpact)
+	}
+	return nil
+}
+
+func preserveServiceColdMetadata(dst *domain.ServiceStatus, prev domain.ServiceStatus) {
+	cp := prev.Clone()
+	dst.DisplayName = cp.DisplayName
+	dst.ServiceGroups = cp.ServiceGroups
+	dst.BPRule = cp.BPRule
+	dst.CheckCommand = cp.CheckCommand
+	dst.EventHandler = cp.EventHandler
+	dst.EventHandlerEnabled = cp.EventHandlerEnabled
+	dst.Notes = cp.Notes
+	dst.NotesURL = cp.NotesURL
+	dst.ActionURL = cp.ActionURL
+	dst.IconImage = cp.IconImage
+	dst.IconImageAlt = cp.IconImageAlt
+	dst.Coords2D = cp.Coords2D
+	dst.CustomVars = cp.CustomVars
+}
+
+func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch, seq int64, prep *preparedOutput, hotTickOnly bool) {
 	k := svc.Key()
 	if prev, ok := s.serviceFences[k]; ok && !allowFencedUpdate(prev, epoch, seq) {
 		return
@@ -24,6 +55,11 @@ func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch,
 		svc.UpdatedAt = time.Now().UTC()
 	}
 	stored := *svc.Clone()
+	if hotTickOnly {
+		if existing, exists := s.services[k]; exists {
+			preserveServiceColdMetadata(&stored, existing)
+		}
+	}
 	var p preparedOutput
 	if prep != nil {
 		p = *prep
@@ -68,30 +104,110 @@ func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch,
 	s.serviceFences[k] = nextFenceMark(s.serviceFences[k], epoch, seq)
 }
 
-func (s *Store) UpsertServiceStatus(_ context.Context, svc domain.ServiceStatus) error {
-	prep := s.prepareServiceOutput(svc)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.upsertServiceWithPreparedLocked(svc, 0, 0, &prep)
-	return nil
+func (s *Store) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatus) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if err := validateServiceStatus(svc); err != nil {
+		return err
+	}
+	for attempt := range 2 {
+		prep := s.prepareServiceOutput(svc)
+		needDict := prep.hasLongStored && len(prep.longStored.blob) > 0 && prep.longStored.dictID > 0
+		s.stateMu.Lock()
+		if needDict {
+			s.dictMu.RLock()
+			if _, ok := s.outputDicts[prep.longStored.dictID]; !ok {
+				s.dictMu.RUnlock()
+				s.stateMu.Unlock()
+				if s.outputCodec != nil {
+					s.outputCodec.EvictDictionary(prep.longStored.dictID)
+				}
+				if attempt == 0 {
+					continue
+				}
+				return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, prep.longStored.dictID)
+			}
+		}
+		s.upsertServiceWithPreparedLocked(svc, 0, 0, &prep, false)
+		if needDict {
+			s.dictMu.RUnlock()
+		}
+		s.stateMu.Unlock()
+		return nil
+	}
+	return store.ErrLongOutputDesync
 }
 
 func (s *Store) SyncSchedulerState(ctx context.Context, schedulerName string, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
 	return s.SyncSchedulerStateFenced(ctx, schedulerName, 0, hosts, services)
 }
 
-func (s *Store) SyncSchedulerStateFenced(_ context.Context, schedulerName string, epoch int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
-	hostPreps := make([]preparedOutput, len(hosts))
-	for i, h := range hosts {
-		hostPreps[i] = s.prepareHostOutput(h)
+func (s *Store) findMissingPrepsDictIDsLocked(preps ...[]preparedOutput) []int32 {
+	var missing []int32
+	seen := make(map[int32]struct{})
+	for _, list := range preps {
+		for _, p := range list {
+			if p.hasLongStored && len(p.longStored.blob) > 0 && p.longStored.dictID > 0 {
+				id := p.longStored.dictID
+				if _, dup := seen[id]; dup {
+					continue
+				}
+				seen[id] = struct{}{}
+				if _, ok := s.outputDicts[id]; !ok {
+					missing = append(missing, id)
+				}
+			}
+		}
 	}
-	svcPreps := make([]preparedOutput, len(services))
-	for i, svc := range services {
-		svcPreps[i] = s.prepareServiceOutput(svc)
+	return missing
+}
+
+func (s *Store) SyncSchedulerStateFenced(ctx context.Context, schedulerName string, epoch int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.syncSchedulerStateWithPrepsLocked(schedulerName, epoch, 0, hosts, hostPreps, services, svcPreps)
+	for _, h := range hosts {
+		if err := validateHostStatus(h); err != nil {
+			return err
+		}
+	}
+	for _, svc := range services {
+		if err := validateServiceStatus(svc); err != nil {
+			return err
+		}
+	}
+	for attempt := range 2 {
+		hostPreps := make([]preparedOutput, len(hosts))
+		for i, h := range hosts {
+			hostPreps[i] = s.prepareHostOutput(h)
+		}
+		svcPreps := make([]preparedOutput, len(services))
+		for i, svc := range services {
+			svcPreps[i] = s.prepareServiceOutput(svc)
+		}
+		s.stateMu.Lock()
+		s.dictMu.RLock()
+		missing := s.findMissingPrepsDictIDsLocked(hostPreps, svcPreps)
+		if len(missing) > 0 {
+			s.dictMu.RUnlock()
+			s.stateMu.Unlock()
+			if s.outputCodec != nil {
+				for _, id := range missing {
+					s.outputCodec.EvictDictionary(id)
+				}
+			}
+			if attempt == 0 {
+				continue
+			}
+			return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, missing[0])
+		}
+		err := s.syncSchedulerStateWithPrepsLocked(schedulerName, epoch, 0, hosts, hostPreps, services, svcPreps)
+		s.dictMu.RUnlock()
+		s.stateMu.Unlock()
+		return err
+	}
+	return store.ErrLongOutputDesync
 }
 
 func (s *Store) syncSchedulerStateWithPrepsLocked(schedulerName string, epoch, brokSeq int64, hosts []domain.HostStatus, hostPreps []preparedOutput, services []domain.ServiceStatus, svcPreps []preparedOutput) error {
@@ -123,7 +239,7 @@ func (s *Store) syncSchedulerStateWithPrepsLocked(schedulerName string, epoch, b
 		if i < len(hostPreps) {
 			prep = &hostPreps[i]
 		}
-		s.upsertHostWithPreparedLocked(h, epoch, brokSeq, prep)
+		s.upsertHostWithPreparedLocked(h, epoch, brokSeq, prep, false)
 	}
 	keepS := make(map[domain.ServiceKey]bool, len(services))
 	for i, svc := range services {
@@ -133,7 +249,7 @@ func (s *Store) syncSchedulerStateWithPrepsLocked(schedulerName string, epoch, b
 		if i < len(svcPreps) {
 			prep = &svcPreps[i]
 		}
-		s.upsertServiceWithPreparedLocked(svc, epoch, brokSeq, prep)
+		s.upsertServiceWithPreparedLocked(svc, epoch, brokSeq, prep, false)
 	}
 	if schedulerName != "" {
 		for k, h := range s.hosts {
@@ -270,7 +386,7 @@ func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur se
 		}
 	}
 
-	s.mu.RLock()
+	s.stateMu.RLock()
 	stubs := make([]serviceSortStub, 0, min(len(s.services), 1024))
 	for k, svc := range s.services {
 		if hasStateFilter && svc.State != filterState {
@@ -303,7 +419,9 @@ func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur se
 				}
 			}
 		}
-		total++
+		if !f.SkipCount {
+			total++
+		}
 		if hasCursor {
 			stubSvc := domain.ServiceStatus{
 				HostName:                k.HostName,
@@ -322,8 +440,11 @@ func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur se
 			sev:    serviceStateSeverity(svc.State),
 		})
 	}
+	if f.SkipCount {
+		total = -1
+	}
 	if len(stubs) == 0 {
-		s.mu.RUnlock()
+		s.stateMu.RUnlock()
 		return nil, total, false
 	}
 	sort.Slice(stubs, func(i, j int) bool {
@@ -354,7 +475,7 @@ func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur se
 		start = 0
 	}
 	if start >= len(stubs) {
-		s.mu.RUnlock()
+		s.stateMu.RUnlock()
 		return nil, total, false
 	}
 	end := len(stubs)
@@ -382,7 +503,7 @@ func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur se
 		}
 		out = append(out, cp)
 	}
-	s.mu.RUnlock()
+	s.stateMu.RUnlock()
 
 	for i := range pendingLong {
 		if i < len(out) && pendingLong[i].isStored() {
@@ -392,17 +513,27 @@ func (s *Store) selectServicesPage(f store.ServiceFilter, hasCursor bool, cur se
 	return out, total, hasMore
 }
 
-func (s *Store) ListServices(_ context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
+func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	out, _, _ := s.selectServicesPage(f, false, serviceCursor{})
 	return out, nil
 }
 
-func (s *Store) ListServicesPage(_ context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, int, error) {
+func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, int, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, 0, err
+	}
+	f.SkipCount = false
 	out, total, _ := s.selectServicesPage(f, false, serviceCursor{})
 	return out, total, nil
 }
 
-func (s *Store) ListServicesKeyset(_ context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, string, int, error) {
+func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, string, int, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, "", 0, err
+	}
 	sortKey := normalizeServiceSort(f.Sort)
 	var (
 		hasCursor bool
@@ -424,15 +555,82 @@ func (s *Store) ListServicesKeyset(_ context.Context, f store.ServiceFilter) ([]
 	return out, nextCursor, total, nil
 }
 
-func (s *Store) GetService(_ context.Context, hostName, desc string) (*domain.ServiceStatus, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	svc, ok := s.services[domain.ServiceKey{HostName: hostName, Description: desc}]
+func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.ServiceStatus, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	k := domain.ServiceKey{HostName: hostName, Description: desc}
+	s.stateMu.RLock()
+	svc, ok := s.services[k]
 	if !ok {
+		s.stateMu.RUnlock()
 		return nil, store.ErrNotFound
 	}
-	cp := s.materializeServiceLocked(svc, false)
+	cp := *svc.Clone()
+	cp.Output = s.materializeServiceOutputLocked(k, svc.Output)
+	sl := s.svcLongOutputs[k]
+	s.stateMu.RUnlock()
+	if sl.isStored() {
+		cp.LongOutput = s.decodeStoredLong(sl)
+	}
 	return &cp, nil
+}
+
+func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey, omitLongOutput bool) ([]domain.ServiceStatus, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	uniq := make([]domain.ServiceKey, 0, len(keys))
+	seen := make(map[domain.ServiceKey]struct{}, len(keys))
+	for _, k := range keys {
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		uniq = append(uniq, k)
+	}
+	sort.Slice(uniq, func(i, j int) bool {
+		if uniq[i].HostName != uniq[j].HostName {
+			return uniq[i].HostName < uniq[j].HostName
+		}
+		return uniq[i].Description < uniq[j].Description
+	})
+
+	s.stateMu.RLock()
+	out := make([]domain.ServiceStatus, 0, len(uniq))
+	var pendingLong []storedLongOutput
+	if !omitLongOutput {
+		pendingLong = make([]storedLongOutput, 0, len(uniq))
+	}
+	for _, k := range uniq {
+		svc, ok := s.services[k]
+		if !ok {
+			continue
+		}
+		cp := *svc.Clone()
+		cp.Output = s.materializeServiceOutputLocked(k, svc.Output)
+		if omitLongOutput {
+			cp.LongOutput = ""
+		} else {
+			sl := s.svcLongOutputs[k]
+			if sl.isStored() {
+				cp.LongOutput = ""
+			}
+			pendingLong = append(pendingLong, sl)
+		}
+		out = append(out, cp)
+	}
+	s.stateMu.RUnlock()
+
+	for i := range pendingLong {
+		if pendingLong[i].isStored() {
+			out[i].LongOutput = s.decodeStoredLong(pendingLong[i])
+		}
+	}
+	return out, nil
 }
 
 func (s *Store) listRootProblemsLocked(limit int) []store.ProblemSummary {
@@ -487,21 +685,27 @@ func (s *Store) listRootProblemsLocked(limit int) []store.ProblemSummary {
 	return out
 }
 
-func (s *Store) ListRootProblems(_ context.Context) ([]store.ProblemSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 	return s.listRootProblemsLocked(1000), nil
 }
 
-func (s *Store) GetOverview(_ context.Context) (store.OverviewStats, error) {
+func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
+	if err := checkCtx(ctx); err != nil {
+		return store.OverviewStats{}, err
+	}
 	stats := store.OverviewStats{
 		HostsByState:    map[string]int{"UP": 0, "DOWN": 0, "UNREACHABLE": 0, "PENDING": 0},
 		ServicesByState: map[string]int{"OK": 0, "WARNING": 0, "CRITICAL": 0, "UNKNOWN": 0, "PENDING": 0},
 		StorageBackend:  "In-Memory",
 		TopImpacts:      []store.ProblemSummary{},
 	}
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 	var probs []store.ProblemSummary
 	stats.TotalHosts = len(s.hosts)
 	for _, h := range s.hosts {

@@ -5,7 +5,6 @@ package graph
 import (
 	"cmp"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -373,12 +372,13 @@ func AnalyzeAffected(
 						touchedHosts = make(map[string]hostImpactSnap, 8)
 					}
 					touchedHosts[id.HostName] = hostImpactSnap{
-						state:   h.State,
-						isProb:  h.IsProblem,
-						isImp:   h.IsImpact,
-						effBI:   h.EffectiveBusinessImpact,
-						sources: h.SourceProblems,
-						impacts: h.Impacts,
+						state:         h.State,
+						lastHardState: h.LastHardState,
+						isProb:        h.IsProblem,
+						isImp:         h.IsImpact,
+						effBI:         h.EffectiveBusinessImpact,
+						sources:       h.SourceProblems,
+						impacts:       h.Impacts,
 					}
 				}
 				if isProb {
@@ -548,23 +548,6 @@ func AnalyzeAt(
 	return g.analyze(hosts, services, periods, now, filterDeps)
 }
 
-func optionAllowed(opts []string, code string) bool {
-	if len(opts) == 0 {
-		return true
-	}
-	allowed := false
-	for _, o := range opts {
-		s := strings.TrimSpace(o)
-		if strings.EqualFold(s, "n") || strings.EqualFold(s, "none") {
-			return false
-		}
-		if strings.EqualFold(s, "a") || strings.EqualFold(s, "all") || strings.EqualFold(s, code) {
-			allowed = true
-		}
-	}
-	return allowed
-}
-
 func (g *DependencyGraph) nodeCriteriaCode(idx uint32, hosts map[string]*domain.HostStatus, services map[domain.ServiceKey]*domain.ServiceStatus) string {
 	id := g.nodeIDs[idx]
 	if id.ObjectType == domain.ObjectHost {
@@ -608,12 +591,22 @@ func (g *DependencyGraph) edgeActive(
 	now time.Time,
 	filterDeps bool,
 ) bool {
-	if !filterDeps || !g.hasDepMeta || metaIdx < 0 {
+	if !g.hasDepMeta || metaIdx < 0 {
 		return true
 	}
 	conds := g.depMeta[metaIdx]
 	if len(conds) == 0 {
-		return true
+		return false
+	}
+	if !filterDeps {
+		// Execution-only dependencies (empty NotificationFailureCriteria) never mark
+		// dependents as impacted even when period/state filtering is disabled.
+		for i := range conds {
+			if len(conds[i].failureCriteria) > 0 {
+				return true
+			}
+		}
+		return false
 	}
 	code := g.nodeCriteriaCode(srcIdx, hosts, services)
 	for i := range conds {
@@ -621,7 +614,11 @@ func (g *DependencyGraph) edgeActive(
 		if c.period != "" && periods != nil && !now.IsZero() && !periods.IsActive(c.period, now) {
 			continue
 		}
-		if optionAllowed(c.failureCriteria, code) {
+		// Empty notification_failure_criteria (e.g. execution-only dependency) never suppresses notifications.
+		if len(c.failureCriteria) == 0 {
+			continue
+		}
+		if domain.OptionAllowed(c.failureCriteria, code) {
 			return true
 		}
 	}
@@ -629,12 +626,13 @@ func (g *DependencyGraph) edgeActive(
 }
 
 type hostImpactSnap struct {
-	state   domain.HostState
-	isProb  bool
-	isImp   bool
-	effBI   domain.BusinessImpact
-	sources []string
-	impacts []string
+	state         domain.HostState
+	lastHardState domain.HostState
+	isProb        bool
+	isImp         bool
+	effBI         domain.BusinessImpact
+	sources       []string
+	impacts       []string
 }
 
 type svcImpactSnap struct {
@@ -675,7 +673,7 @@ func (g *DependencyGraph) analyzeTouchedLocked(
 	touchedSvcs map[domain.ServiceKey]svcImpactSnap,
 	hasAnyUnhealthySvc bool,
 ) AnalysisResult {
-	g.updateHostReachability(hosts, unhealthyHostNames)
+	g.updateHostReachability(hosts, unhealthyHostNames, now)
 	resetTouchedNodes(hosts, services, touchedHosts, touchedSvcs)
 
 	g.unhealthy = g.unhealthy[:0]
@@ -730,12 +728,13 @@ func collectDirtyAndUnhealthy(
 				touchedHosts = make(map[string]hostImpactSnap, 16)
 			}
 			touchedHosts[name] = hostImpactSnap{
-				state:   h.State,
-				isProb:  h.IsProblem,
-				isImp:   h.IsImpact,
-				effBI:   h.EffectiveBusinessImpact,
-				sources: h.SourceProblems,
-				impacts: h.Impacts,
+				state:         h.State,
+				lastHardState: h.LastHardState,
+				isProb:        h.IsProblem,
+				isImp:         h.IsImpact,
+				effBI:         h.EffectiveBusinessImpact,
+				sources:       h.SourceProblems,
+				impacts:       h.Impacts,
 			}
 		}
 		if isProb {
@@ -768,7 +767,10 @@ func collectDirtyAndUnhealthy(
 // updateHostReachability detects host UNREACHABLE state ONLY when ALL listed parents
 // are present in hosts and DOWN/UNREACHABLE (absent parents may live on another scheduler).
 // Uses a worklist BFS over parent->child edges so acyclic propagation runs in O(U + E_U).
-func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostStatus, unhealthyHostNames []string) {
+// Preserves Nagios/Shinken SOFT vs HARD invariants: on StateHard hosts, LastHardState (and
+// LastHardStateChange when now is non-zero) stay aligned with State; on StateSoft hosts,
+// StateType, LastHardState, and LastHardStateChange are preserved untouched.
+func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostStatus, unhealthyHostNames []string, now time.Time) {
 	if len(unhealthyHostNames) == 0 {
 		return
 	}
@@ -811,9 +813,22 @@ func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostSt
 			}
 		}
 		if h.State == desired {
+			if h.StateType == domain.StateHard && h.LastHardState != desired {
+				h.LastHardState = desired
+			}
 			continue
 		}
 		h.State = desired
+		if !now.IsZero() {
+			ts := now
+			h.LastStateChange = &ts
+			if h.StateType == domain.StateHard {
+				h.LastHardStateChange = &ts
+			}
+		}
+		if h.StateType == domain.StateHard {
+			h.LastHardState = desired
+		}
 		for _, cIdx := range g.childrenIdx[idx] {
 			if g.hostReachGen[cIdx] == stamp {
 				continue
@@ -1059,7 +1074,7 @@ func diffTouchedNodes(
 	var res AnalysisResult
 	for name, prev := range touchedHosts {
 		h := hosts[name]
-		if prev.state != h.State || prev.isProb != h.IsProblem || prev.isImp != h.IsImpact ||
+		if prev.state != h.State || prev.lastHardState != h.LastHardState || prev.isProb != h.IsProblem || prev.isImp != h.IsImpact ||
 			prev.effBI != h.EffectiveBusinessImpact || !slices.Equal(prev.sources, h.SourceProblems) ||
 			!slices.Equal(prev.impacts, h.Impacts) {
 			res.ChangedHosts = append(res.ChangedHosts, name)

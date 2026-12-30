@@ -268,62 +268,6 @@ func (s *haStore) SyncSchedulerStateFenced(ctx context.Context, schedulerName st
 	return s.SyncSchedulerState(ctx, schedulerName, hosts, services)
 }
 
-// cursorAndFencedOnlyStore embeds store.Store (interface) so it implements ONLY
-// BrokCursorStore + FencedStateStore WITHOUT BrokBatchStore or LeaseStore.
-type cursorAndFencedOnlyStore struct {
-	store.Store
-	mu          sync.Mutex
-	cursors     map[string]store.BrokCursor
-	schedEpochs map[string]int64
-	fencedCalls int
-	cursorSaves int
-}
-
-func newCursorAndFencedOnlyStore() *cursorAndFencedOnlyStore {
-	return &cursorAndFencedOnlyStore{
-		Store:       memory.New(),
-		cursors:     make(map[string]store.BrokCursor),
-		schedEpochs: make(map[string]int64),
-	}
-}
-
-func (s *cursorAndFencedOnlyStore) GetBrokCursor(_ context.Context, schedulerName string) (*store.BrokCursor, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur, ok := s.cursors[schedulerName]
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	cp := cur
-	return &cp, nil
-}
-
-func (s *cursorAndFencedOnlyStore) SaveBrokCursor(_ context.Context, cursor store.BrokCursor) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if cur, ok := s.cursors[cursor.SchedulerName]; ok && cur.SchedulerEpoch > 0 && cursor.SchedulerEpoch > 0 && cursor.SchedulerEpoch < cur.SchedulerEpoch {
-		return store.ErrStaleEpoch
-	}
-	s.cursorSaves++
-	s.cursors[cursor.SchedulerName] = cursor
-	if cursor.SchedulerEpoch > s.schedEpochs[cursor.SchedulerName] {
-		s.schedEpochs[cursor.SchedulerName] = cursor.SchedulerEpoch
-	}
-	return nil
-}
-
-func (s *cursorAndFencedOnlyStore) SyncSchedulerStateFenced(ctx context.Context, schedulerName string, epoch int64, hosts []domain.HostStatus, services []domain.ServiceStatus) error {
-	s.mu.Lock()
-	s.fencedCalls++
-	if cur := s.schedEpochs[schedulerName]; cur > 0 && epoch < cur {
-		s.mu.Unlock()
-		return store.ErrStaleEpoch
-	}
-	s.schedEpochs[schedulerName] = epoch
-	s.mu.Unlock()
-	return s.SyncSchedulerState(ctx, schedulerName, hosts, services)
-}
-
 func TestBroker_FailClosedTLSAndRoleHeader(t *testing.T) {
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -685,7 +629,7 @@ func TestBroker_CursorOnlyAndFencedInitialSync(t *testing.T) {
 	})))
 	defer schedSrv.Close()
 
-	st := newCursorAndFencedOnlyStore()
+	st := newHAStore()
 	brk := mustNew(t, Options{Name: "broker-fenced", Token: tok, Store: st, Logger: discard})
 	brkSrv := httptest.NewServer(brk.Handler())
 	defer brkSrv.Close()
@@ -702,7 +646,7 @@ func TestBroker_CursorOnlyAndFencedInitialSync(t *testing.T) {
 		t.Fatalf("PushConfig: %v", err)
 	}
 
-	// 1. Apply BrokInitialSync with SchedulerEpoch=5 -> must use SyncSchedulerStateFenced + SaveBrokCursor.
+	// 1. Apply BrokInitialSync with SchedulerEpoch=5 -> must persist atomically via BrokBatchStore.
 	mu.Lock()
 	resp = rpc.BrokBatchResponse{
 		Broks:          []domain.Brok{{Seq: 1, Type: domain.BrokInitialSync, Timestamp: now, Source: "sched-1", Payload: initV1}},
@@ -713,15 +657,14 @@ func TestBroker_CursorOnlyAndFencedInitialSync(t *testing.T) {
 	brk.pollBroks(context.Background())
 
 	st.mu.Lock()
-	fencedCalls := st.fencedCalls
-	cursorSaves := st.cursorSaves
+	batchCalls := st.batchCalls
 	cur := st.cursors["sched-1"]
 	st.mu.Unlock()
-	if fencedCalls != 1 || cursorSaves != 1 || cur.LastSeq != 1 || cur.SchedulerEpoch != 5 {
-		t.Fatalf("expected SyncSchedulerStateFenced + SaveBrokCursor, got fenced=%d saves=%d cur=%+v", fencedCalls, cursorSaves, cur)
+	if batchCalls != 1 || cur.LastSeq != 1 || cur.SchedulerEpoch != 5 {
+		t.Fatalf("expected fenced BrokBatchStore initial sync + cursor update, got batchCalls=%d cur=%+v", batchCalls, cur)
 	}
 
-	// 2. Stale epoch=3 initial sync (even if broker's in-memory epoch was cleared) -> rejected by SyncSchedulerStateFenced, NOT dead-lettered!
+	// 2. Stale epoch=3 initial sync (even if broker's in-memory epoch was cleared) -> rejected via ErrStaleEpoch, NOT dead-lettered!
 	brk.mu.Lock()
 	brk.schedulerEpoch["sched-1"] = 0
 	brk.mu.Unlock()
@@ -962,9 +905,10 @@ func TestBroker_EventBusAsyncCoalescingAndFiltering(t *testing.T) {
 		t.Fatalf("pollBroks was blocked by slow PublishEvent (took %v; expected async non-blocking)", elapsed)
 	}
 
-	// Local SSE subscriber MUST receive ALL 122 events (including initial_sync and perfdata).
+	// Local SSE subscriber MUST receive 1 initial_sync + 120 service_status = 121 events,
+	// consistently omitting high-volume BrokPerfdata just like peer Brokers!
 	var localInitial, localPerf, localSvc int
-	for range 122 {
+	for range 121 {
 		select {
 		case ev := <-localSub:
 			switch ev.Type {
@@ -979,8 +923,8 @@ func TestBroker_EventBusAsyncCoalescingAndFiltering(t *testing.T) {
 			t.Fatalf("timed out draining local SSE events: initial=%d perf=%d svc=%d", localInitial, localPerf, localSvc)
 		}
 	}
-	if localInitial != 1 || localPerf != 1 || localSvc != 120 {
-		t.Fatalf("unexpected local SSE counts: initial=%d perf=%d svc=%d", localInitial, localPerf, localSvc)
+	if localInitial != 1 || localPerf != 0 || localSvc != 120 {
+		t.Fatalf("unexpected local SSE counts (perfdata must be omitted consistently): initial=%d perf=%d svc=%d", localInitial, localPerf, localSvc)
 	}
 
 	// Peer Broker-2 MUST receive the 120 service_status events + 1 compact resync_object
@@ -1829,7 +1773,7 @@ func TestBroker_CursorSaveFailureDoesNotAdvanceLastSeq(t *testing.T) {
 	})))
 	defer schedSrv.Close()
 
-	st := &failingCursorOnlyStore{Store: memory.New(), saveErr: errors.New("cursor write failed")}
+	st := &failingCursorBatchStore{Store: memory.New(), saveErr: errors.New("cursor write failed")}
 
 	brk := mustNew(t, Options{Name: "broker-curfail", Token: tok, Store: st, Logger: discard})
 	brkSrv := httptest.NewServer(brk.Handler())
@@ -1849,24 +1793,23 @@ func TestBroker_CursorSaveFailureDoesNotAdvanceLastSeq(t *testing.T) {
 	gotSeq := brk.lastSeq["sched-1"]
 	brk.mu.RUnlock()
 	if gotSeq != 0 {
-		t.Fatalf("expected lastSeq to stay 0 when SaveBrokCursor fails, got %d", gotSeq)
+		t.Fatalf("expected lastSeq to stay 0 when fenced cursor persist fails, got %d", gotSeq)
 	}
 	if brk.Info().Stats.Errors == 0 {
 		t.Fatal("expected broker errors incremented on cursor save failure")
 	}
 }
 
-type failingCursorOnlyStore struct {
-	store.Store
+type failingCursorBatchStore struct {
+	*memory.Store
 	saveErr error
 }
 
-func (s *failingCursorOnlyStore) GetBrokCursor(_ context.Context, _ string) (*store.BrokCursor, error) {
-	return nil, store.ErrNotFound
-}
-
-func (s *failingCursorOnlyStore) SaveBrokCursor(_ context.Context, _ store.BrokCursor) error {
-	return s.saveErr
+func (s *failingCursorBatchStore) ApplyBroksBatchFenced(ctx context.Context, schedulerName string, schedEpoch int64, ingestLeaseKey string, ingestLeaseEpoch int64, broks []domain.Brok, lastSeq int64) error {
+	if len(broks) == 0 {
+		return s.saveErr
+	}
+	return s.Store.ApplyBroksBatchFenced(ctx, schedulerName, schedEpoch, ingestLeaseKey, ingestLeaseEpoch, broks, lastSeq)
 }
 
 func TestBroker_EventBusOversizedPublishErrorAndLocalReconnect(t *testing.T) {

@@ -17,18 +17,21 @@ import (
 )
 
 const (
-	sseRingCapacity             = 4096
-	sseRetryMs                  = 3000
-	defaultSSEHeartbeatInterval = 15 * time.Second
+	sseRingCapacity               = 4096
+	sseRetryMs                    = 3000
+	defaultSSEHeartbeatInterval   = 15 * time.Second
+	maxSSEHeartbeatVerifyFailures = 3
 )
 
 type sseRecord struct {
-	ID          uint64
-	Type        string
-	Raw         []byte
-	redactOnce  sync.Once
-	redactedRaw []byte
-	Perfdata    bool
+	ID            uint64
+	Type          string
+	Raw           []byte
+	redactOnce    sync.Once
+	redactedRaw   []byte
+	opRedactOnce  sync.Once
+	opRedactedRaw []byte
+	Perfdata      bool
 }
 
 func (r *sseRecord) RedactedRaw() []byte {
@@ -36,6 +39,13 @@ func (r *sseRecord) RedactedRaw() []byte {
 		r.redactedRaw = redactStreamEventJSON(r.Raw)
 	})
 	return r.redactedRaw
+}
+
+func (r *sseRecord) OperatorRedactedRaw() []byte {
+	r.opRedactOnce.Do(func() {
+		r.opRedactedRaw = redactStreamEventJSONForOperator(r.Raw)
+	})
+	return r.opRedactedRaw
 }
 
 type sseClient struct {
@@ -380,7 +390,8 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 			sessionExp = time.Unix(claims.Exp, 0).UTC()
 		}
 	}
-	redactForViewer := isViewerRole(role)
+	isAdmin := isAdminRole(role)
+	isOperator := isOperatorRole(role)
 
 	q := r.URL.Query()
 	incPerf := strings.ToLower(strings.TrimSpace(q.Get("include_perfdata")))
@@ -408,8 +419,13 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	writeRecordNoFlush := func(rec *sseRecord) bool {
-		payload := rec.Raw
-		if redactForViewer {
+		var payload []byte
+		switch {
+		case isAdmin:
+			payload = rec.Raw
+		case isOperator:
+			payload = rec.OperatorRedactedRaw()
+		default:
 			payload = rec.RedactedRaw()
 		}
 		if rec.Perfdata || rec.ID == 0 {
@@ -495,6 +511,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		return writeFrame("event: resync\ndata: {\"reason\":\"slow_consumer\",\"latest_id\":%d}\n\n", s.sseHub.LatestID())
 	}
 
+	consecutiveVerifyFailures := 0
 	for {
 		if cli.needsResync.Load() && !emitSlowConsumerResync() {
 			return
@@ -518,7 +535,18 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 						_ = writeFrame("event: session_expired\ndata: {\"reason\":\"token_revoked\"}\n\n")
 						return
 					}
-					s.logger.Warn("SSE heartbeat token version check failed", "request_id", RequestIDFromContext(r.Context()), "err", err)
+					consecutiveVerifyFailures++
+					s.logger.Warn("SSE heartbeat token version check failed",
+						"request_id", RequestIDFromContext(r.Context()),
+						"consecutive_failures", consecutiveVerifyFailures,
+						"err", err,
+					)
+					if consecutiveVerifyFailures >= maxSSEHeartbeatVerifyFailures {
+						_ = writeFrame("event: session_expired\ndata: {\"reason\":\"auth_verification_unavailable\"}\n\n")
+						return
+					}
+				} else {
+					consecutiveVerifyFailures = 0
 				}
 			}
 			if !writeFrame(": ping\n\n") {

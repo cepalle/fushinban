@@ -6,7 +6,14 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { GitBranch, KeyRound, Lock } from 'lucide-react';
 import { api, setSession } from '../api/client';
 import type { AuthUser, OIDCConfigResponse } from '../api/types';
-import { isSafeRedirectUrl, sanitizeRedirectFrom } from '../utils/safeRedirect';
+import {
+  buildOidcLoginUrl,
+  clearOidcReturnTo,
+  isSafeRedirectUrl,
+  sanitizeRedirectFrom,
+  sanitizeReturnToPath,
+  saveOidcReturnTo,
+} from '../utils/safeRedirect';
 
 function getOidcErrorFromSearch(search: string): string {
   const params = new URLSearchParams(search);
@@ -21,7 +28,12 @@ function getOidcErrorFromSearch(search: string): string {
 export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onLogin }) => {
   const navigate = useNavigate();
   const location = useLocation();
-  const returnTo = sanitizeRedirectFrom(location.state);
+  const stateReturnTo = sanitizeRedirectFrom(location.state);
+  const searchParams = new URLSearchParams(location.search);
+  const queryReturnTo = sanitizeReturnToPath(
+    searchParams.get('returnTo') ?? searchParams.get('return_to'),
+  );
+  const returnTo = stateReturnTo !== '/' ? stateReturnTo : queryReturnTo;
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState(() => getOidcErrorFromSearch(location.search));
@@ -60,6 +72,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
     try {
       const res = await api.login(username.trim(), password);
       // Session is held in HttpOnly cookie; keep only non-secret user profile + expires_at in memory.
+      clearOidcReturnTo();
       setSession(res.user, res.expires_at ?? undefined);
       onLogin(res.user);
       void navigate(returnTo, { replace: true });
@@ -73,6 +86,8 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
   const showOIDC = Boolean(
     oidcConfig?.enabled && oidcConfig.login_url && isSafeRedirectUrl(oidcConfig.login_url),
   );
+  const oidcLoginHref =
+    showOIDC && oidcConfig ? buildOidcLoginUrl(oidcConfig.login_url, returnTo) : '';
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-950 p-4 text-slate-100">
@@ -150,7 +165,8 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
               <div className="flex-grow border-t border-slate-800" />
             </div>
             <a
-              href={oidcConfig.login_url}
+              href={oidcLoginHref}
+              onClick={() => saveOidcReturnTo(returnTo)}
               className="flex w-full items-center justify-center gap-2 rounded-lg border border-indigo-500/40 bg-indigo-500/15 px-4 py-2.5 text-sm font-semibold text-indigo-200 transition-colors hover:bg-indigo-500/25"
             >
               <KeyRound className="h-4 w-4" aria-hidden="true" />

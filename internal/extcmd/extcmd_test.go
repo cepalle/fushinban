@@ -305,20 +305,20 @@ func TestParseExternalCommand_AllFamilies(t *testing.T) {
 		t.Fatalf("expected svc sticky=1 -> Sticky=false, got err=%v sticky=%v", err, ackSvcNormal.Sticky)
 	}
 
-	// Multiline longOutput is preserved alongside perfdata and populates LongOutput.
+	// Multiline longOutput is split into Output (first line) and LongOutput (remainder) without duplication.
 	mlHost, err := ParseExternalCommand("[1700000042] PROCESS_HOST_CHECK_RESULT;web-01;2;DOWN\nline2 detail|rta=99ms", "pipe")
 	if err != nil {
 		t.Fatalf("multiline host passive result error: %v", err)
 	}
-	if mlHost.Output != "DOWN\nline2 detail" || mlHost.LongOutput != "line2 detail" || mlHost.PerfdataRaw != "rta=99ms" {
-		t.Fatalf("expected longOutput preserved, got output=%q long=%q perf=%q", mlHost.Output, mlHost.LongOutput, mlHost.PerfdataRaw)
+	if mlHost.Output != "DOWN" || mlHost.LongOutput != "line2 detail" || mlHost.PerfdataRaw != "rta=99ms" {
+		t.Fatalf("expected Output/LongOutput split without duplication, got output=%q long=%q perf=%q", mlHost.Output, mlHost.LongOutput, mlHost.PerfdataRaw)
 	}
 	mlSvc, err := ParseExternalCommand("[1700000043] PROCESS_SERVICE_CHECK_RESULT;web-01;HTTP;3;UNKNOWN\nstack trace|lat=10ms", "pipe")
 	if err != nil {
 		t.Fatalf("multiline svc passive result error: %v", err)
 	}
-	if mlSvc.Output != "UNKNOWN\nstack trace" || mlSvc.LongOutput != "stack trace" || mlSvc.PerfdataRaw != "lat=10ms" {
-		t.Fatalf("expected svc longOutput preserved, got output=%q long=%q perf=%q", mlSvc.Output, mlSvc.LongOutput, mlSvc.PerfdataRaw)
+	if mlSvc.Output != "UNKNOWN" || mlSvc.LongOutput != "stack trace" || mlSvc.PerfdataRaw != "lat=10ms" {
+		t.Fatalf("expected svc Output/LongOutput split without duplication, got output=%q long=%q perf=%q", mlSvc.Output, mlSvc.LongOutput, mlSvc.PerfdataRaw)
 	}
 }
 
@@ -593,7 +593,7 @@ func TestParseExternalCommand_Nagios34Commands(t *testing.T) {
 			name: "CHANGE_NORMAL_HOST_CHECK_INTERVAL",
 			line: "[1700000000] CHANGE_NORMAL_HOST_CHECK_INTERVAL;web-01;5",
 			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdChangeCheckInterval || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || c.IntervalSec != 300 {
+				if c.Kind != domain.CmdChangeCheckInterval || c.ObjectType != domain.ObjectHost || c.HostName != "web-01" || c.IntervalUnits != 5 || c.IntervalSec != 0 {
 					t.Fatalf("unexpected: %+v", c)
 				}
 			},
@@ -602,7 +602,7 @@ func TestParseExternalCommand_Nagios34Commands(t *testing.T) {
 			name: "CHANGE_NORMAL_SVC_CHECK_INTERVAL",
 			line: "[1700000000] CHANGE_NORMAL_SVC_CHECK_INTERVAL;web-01;HTTP;0.5",
 			check: func(t *testing.T, c domain.ExternalCommand) {
-				if c.Kind != domain.CmdChangeCheckInterval || c.ObjectType != domain.ObjectService || c.HostName != "web-01" || c.ServiceDesc != "HTTP" || c.IntervalSec != 30 {
+				if c.Kind != domain.CmdChangeCheckInterval || c.ObjectType != domain.ObjectService || c.HostName != "web-01" || c.ServiceDesc != "HTTP" || c.IntervalUnits != 0.5 || c.IntervalSec != 0 {
 					t.Fatalf("unexpected: %+v", c)
 				}
 			},

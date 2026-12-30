@@ -266,10 +266,88 @@ describe('API runtime validation: valid payloads & forward-compatible extra fiel
     expect(rolled.ok).toBe(true);
 
     fetchMock.mockResolvedValueOnce(
-      jsonResponse({ ok: true, pack: 'http', path: 'packs/pack-http.cfg', config_hash: 'cfg-2' }),
+      jsonResponse({
+        ok: true,
+        pack: 'http',
+        path: 'packs/pack-http.cfg',
+        sha256: 'packsha-123',
+        config_hash: 'cfg-2',
+      }),
     );
-    const installed = await api.installPack('http');
+    const installed = await api.installPack(
+      'http',
+      { expected_sha256: 'prev-sha' },
+      { ifMatch: '"prev-sha"' },
+    );
     expect(installed.pack).toBe('http');
+    expect(installed.sha256).toBe('packsha-123');
+    const installInit = fetchMock.mock.calls.at(-1)?.[1];
+    expect(installInit?.body).toBe(JSON.stringify({ expected_sha256: 'prev-sha' }));
+    expect(new Headers(installInit?.headers).get('If-Match')).toBe('"prev-sha"');
+
+    // Migrate config supports expected_sha256, If-Match, and optional sha256 response field
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        ok: true,
+        applied: true,
+        path: 'packs/imported-legacy.cfg',
+        sha256: 'migsha-456',
+        config_hash: 'cfg-3',
+        report: {
+          source_format: 'shinken-2.x',
+          interval_length: 60,
+          files_read: 1,
+          blocks_read: 1,
+          conversions: [],
+          warnings: [],
+          files: [],
+          combined_cfg: '',
+          validation: { valid: true },
+          object_counts: {},
+        },
+      }),
+    );
+    const migrated = await api.migrateConfig(
+      { filename: 'legacy.cfg', content: '# ok', apply: true, expected_sha256: 'old-mig' },
+      { ifMatch: '"old-mig"' },
+    );
+    expect(migrated.sha256).toBe('migsha-456');
+    const migrateInit = fetchMock.mock.calls.at(-1)?.[1];
+    expect(migrateInit?.body).toContain('"expected_sha256":"old-mig"');
+    expect(new Headers(migrateInit?.headers).get('If-Match')).toBe('"old-mig"');
+
+    // Passive check supports long_output
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ok: true }));
+    const passive = await api.submitPassive({
+      host_name: 'web-01',
+      service_desc: 'HTTP',
+      exit_code: 0,
+      output: 'HTTP OK',
+      long_output: 'Details line 1\nDetails line 2',
+    });
+    expect(passive.ok).toBe(true);
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.body).toContain(
+      '"long_output":"Details line 1\\nDetails line 2"',
+    );
+
+    // Maintenance prune supports comments_days
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        perfdata_rows: 100,
+        hourly_rollup_rows: 24,
+        history_rows: 15,
+        notification_rows: 4,
+        audit_rows: 9,
+        output_dictionary_rows: 2,
+        pruned_last_run: 5,
+        rolled_up_last_run: 6,
+      }),
+    );
+    const pruned = await api.runMaintenancePrune({ perfdata_days: 7, comments_days: 30 });
+    expect(pruned.pruned_last_run).toBe(5);
+    expect(fetchMock.mock.calls.at(-1)?.[1]?.body).toBe(
+      JSON.stringify({ perfdata_days: 7, comments_days: 30 }),
+    );
 
     // Maintenance stats defaults output_dictionary_rows to 0 when omitted by older fixtures/servers
     fetchMock.mockResolvedValueOnce(
@@ -377,6 +455,12 @@ describe('API runtime validation: malformed 2xx payloads rejected cleanly', () =
     await expect(
       api.saveConfigFile({ path: 'hosts.cfg', content: '# x', message: 'm' }),
     ).rejects.toBeInstanceOf(ResponseValidationError);
+
+    // Malformed InstallPackResponse (non-string sha256) rejected
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ ok: true, pack: 'http', path: 'packs/pack-http.cfg', sha256: 12345 }),
+    );
+    await expect(api.installPack('http')).rejects.toBeInstanceOf(ResponseValidationError);
   });
 
   it('rejects non-JSON 200 responses with a structured ApiError', async () => {

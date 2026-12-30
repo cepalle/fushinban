@@ -303,7 +303,10 @@ func (r *Registry) RenderPackFile(name string) (filename, content string, ok boo
 
 // Install renders pack name and writes it atomically as pack-<name>.cfg inside destDir
 // using os.OpenRoot, rejecting symlinks and detecting object/command/template collisions
-// with existing .cfg files in destDir.
+// across the full config directory. When destDir is a "packs" subdirectory (e.g. <cfgDir>/packs),
+// Install checks collisions against all .cfg files in <cfgDir> (skipping .shinken/) and verifies
+// that shinken.cfg/nagios.cfg (if present in <cfgDir>) includes cfg_dir=packs so packs are never
+// silently installed into an unloaded directory.
 func (r *Registry) Install(name, destDir string) (string, error) {
 	if r == nil {
 		return "", fmt.Errorf("pack registry not initialized: %w", domain.ErrInvalidConfig)
@@ -318,37 +321,216 @@ func (r *Registry) Install(name, destDir string) (string, error) {
 	if strings.ContainsAny(filename, `/\`) || strings.Contains(filename, "..") {
 		return "", fmt.Errorf("unsafe pack filename %q: %w", filename, domain.ErrValidation)
 	}
-	if err := os.MkdirAll(destDir, 0o750); err != nil {
-		return "", fmt.Errorf("create pack destination %s: %w", destDir, err)
-	}
-	root, err := os.OpenRoot(destDir)
-	if err != nil {
-		return "", fmt.Errorf("open pack destination %s: %w", destDir, err)
-	}
-	defer func() { _ = root.Close() }()
 
-	if info, lerr := root.Lstat(filename); lerr == nil {
+	cleanDest := filepath.Clean(destDir)
+	base := filepath.Base(cleanDest)
+	inPacksSubdir := strings.EqualFold(base, "packs") && filepath.Dir(cleanDest) != cleanDest
+
+	cfgDir := cleanDest
+	packsSubdir := "."
+	relTarget := filename
+	if inPacksSubdir {
+		cfgDir = filepath.Dir(cleanDest)
+		packsSubdir = base
+		relTarget = path.Join(packsSubdir, filename)
+	}
+
+	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
+		return "", fmt.Errorf("create pack destination %s: %w", cfgDir, err)
+	}
+	cfgRoot, err := os.OpenRoot(cfgDir)
+	if err != nil {
+		return "", fmt.Errorf("open config root %s: %w", cfgDir, err)
+	}
+	defer func() { _ = cfgRoot.Close() }()
+
+	if inPacksSubdir {
+		if info, lerr := cfgRoot.Lstat(packsSubdir); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("pack directory %q is a symlink: %w", packsSubdir, domain.ErrValidation)
+			}
+			if !info.IsDir() {
+				return "", fmt.Errorf("pack directory %q is not a directory: %w", packsSubdir, domain.ErrValidation)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return "", fmt.Errorf("stat pack directory %s: %w", packsSubdir, lerr)
+		}
+	}
+
+	osRelTarget := filepath.FromSlash(relTarget)
+	if info, lerr := cfgRoot.Lstat(osRelTarget); lerr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("pack target %q is a symlink: %w", filename, domain.ErrValidation)
+			return "", fmt.Errorf("pack target %q is a symlink: %w", relTarget, domain.ErrValidation)
 		}
 		if info.IsDir() {
-			return "", fmt.Errorf("pack target %q is a directory: %w", filename, domain.ErrValidation)
+			return "", fmt.Errorf("pack target %q is a directory: %w", relTarget, domain.ErrValidation)
 		}
 	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return "", fmt.Errorf("stat pack target %s: %w", filename, lerr)
+		return "", fmt.Errorf("stat pack target %s: %w", relTarget, lerr)
 	}
 
-	if err := checkInstallCollisions(root.FS(), name, filename, content); err != nil {
+	if err := checkMainConfigIncludesPack(cfgRoot, cfgDir, name, packsSubdir, filename); err != nil {
 		return "", err
 	}
-	if err := writePackFileAtomic(root, filename, []byte(content), 0o600); err != nil {
+	if err := checkInstallCollisions(cfgRoot.FS(), name, relTarget, content); err != nil {
+		return "", err
+	}
+	if inPacksSubdir {
+		if err := cfgRoot.Mkdir(packsSubdir, 0o750); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("create packs directory %s: %w", destDir, err)
+		}
+	}
+	if err := writePackFileAtomic(cfgRoot, relTarget, []byte(content), 0o600); err != nil {
 		return "", fmt.Errorf("write pack file %s: %w", filepath.Join(destDir, filename), err)
 	}
 	return filepath.Join(destDir, filename), nil
 }
 
-func checkInstallCollisions(fsys fs.FS, packName, targetFilename, content string) error {
-	parsed, err := config.ParseText(targetFilename, content)
+// checkMainConfigIncludesPack checks whether shinken.cfg (or legacy nagios.cfg), when
+// present in cfgDir, actually loads packsSubdir/targetFilename via cfg_dir or cfg_file.
+// If neither main config file exists, config.LoadDirectory loads all *.cfg recursively,
+// so no error is returned.
+func checkMainConfigIncludesPack(cfgRoot *os.Root, cfgDir, packName, packsSubdir, targetFilename string) error {
+	mainFile := ""
+	for _, candidate := range []string{"shinken.cfg", "nagios.cfg"} {
+		if info, err := cfgRoot.Stat(candidate); err == nil && !info.IsDir() {
+			mainFile = candidate
+			break
+		}
+	}
+	if mainFile == "" {
+		return nil
+	}
+
+	targetRel := targetFilename
+	if packsSubdir != "." {
+		targetRel = path.Join(packsSubdir, targetFilename)
+	}
+	included, err := mainConfigIncludesTarget(cfgRoot.FS(), cfgDir, mainFile, packsSubdir, targetRel)
+	if err != nil {
+		return fmt.Errorf("inspect %s for pack include: %w", mainFile, err)
+	}
+	if included {
+		return nil
+	}
+	if packsSubdir != "." {
+		return fmt.Errorf("%s in %s does not include cfg_dir=%s; pack %q would not be loaded (add 'cfg_dir=%s' to %s): %w",
+			mainFile, cfgDir, packsSubdir, packName, packsSubdir, mainFile, domain.ErrInvalidConfig)
+	}
+	return fmt.Errorf("%s in %s does not include %s or cfg_dir=.; pack %q would not be loaded: %w",
+		mainFile, cfgDir, targetFilename, packName, domain.ErrInvalidConfig)
+}
+
+func mainConfigIncludesTarget(fsys fs.FS, cfgDir, mainFile, packsSubdir, targetRel string) (bool, error) {
+	const maxFollowedFiles = 256
+	absCfgDir, _ := filepath.Abs(cfgDir)
+	if evalDir, err := filepath.EvalSymlinks(absCfgDir); err == nil {
+		absCfgDir = evalDir
+	}
+	absCfgDir = filepath.Clean(absCfgDir)
+
+	visited := map[string]bool{mainFile: true}
+	queue := []string{mainFile}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		data, err := readLimitedFile(fsys, cur, maxPackFileBytes)
+		if err != nil {
+			if cur == mainFile {
+				return false, err
+			}
+			continue
+		}
+		baseDir := path.Dir(cur)
+		inBlock := false
+		for _, rawLine := range strings.Split(string(data), "\n") {
+			line := stripMainCfgComment(rawLine)
+			if line == "" {
+				continue
+			}
+			if !inBlock && strings.ContainsRune(line, '{') {
+				if !strings.ContainsRune(line, '}') {
+					inBlock = true
+				}
+				continue
+			}
+			if inBlock {
+				if strings.ContainsRune(line, '}') {
+					inBlock = false
+				}
+				continue
+			}
+			eq := strings.IndexByte(line, '=')
+			if eq <= 0 {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(line[:eq]))
+			if key != "cfg_dir" && key != "cfg_file" {
+				continue
+			}
+			rawVal := strings.TrimSpace(line[eq+1:])
+			if rawVal == "" {
+				continue
+			}
+			var resolved string
+			nativeVal := filepath.FromSlash(strings.ReplaceAll(rawVal, `\`, "/"))
+			if filepath.IsAbs(nativeVal) && absCfgDir != "" {
+				rel, relErr := filepath.Rel(absCfgDir, filepath.Clean(nativeVal))
+				if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+					continue
+				}
+				resolved = path.Clean(filepath.ToSlash(rel))
+			} else {
+				slashVal := strings.ReplaceAll(rawVal, `\`, "/")
+				if strings.HasPrefix(slashVal, "/") {
+					continue
+				}
+				if baseDir == "." {
+					resolved = path.Clean(slashVal)
+				} else {
+					resolved = path.Clean(path.Join(baseDir, slashVal))
+				}
+			}
+			if resolved == ".." || strings.HasPrefix(resolved, "../") {
+				continue
+			}
+			if key == "cfg_dir" {
+				if resolved == "." {
+					return true, nil
+				}
+				if packsSubdir != "." {
+					if strings.EqualFold(resolved, packsSubdir) ||
+						strings.HasPrefix(strings.ToLower(packsSubdir)+"/", strings.ToLower(resolved)+"/") {
+						return true, nil
+					}
+				}
+				continue
+			}
+			// key == "cfg_file"
+			if strings.EqualFold(resolved, targetRel) {
+				return true, nil
+			}
+			if !visited[resolved] && len(visited) < maxFollowedFiles {
+				visited[resolved] = true
+				queue = append(queue, resolved)
+			}
+		}
+	}
+	return false, nil
+}
+
+func stripMainCfgComment(line string) string {
+	line = strings.TrimRight(line, "\r")
+	if idx := strings.IndexAny(line, "#;"); idx >= 0 {
+		line = line[:idx]
+	}
+	return strings.TrimSpace(line)
+}
+
+func checkInstallCollisions(fsys fs.FS, packName, targetRelPath, content string) error {
+	parsed, err := config.ParseText(targetRelPath, content)
 	if err != nil {
 		return fmt.Errorf("parse pack %q: %w", packName, err)
 	}
@@ -366,10 +548,16 @@ func checkInstallCollisions(fsys fs.FS, packName, targetFilename, content string
 		if walkErr != nil {
 			return walkErr
 		}
-		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".cfg") {
+		if d.IsDir() {
+			if strings.EqualFold(d.Name(), ".shinken") {
+				return fs.SkipDir
+			}
 			return nil
 		}
-		if strings.EqualFold(curPath, targetFilename) {
+		if !strings.HasSuffix(strings.ToLower(d.Name()), ".cfg") {
+			return nil
+		}
+		if strings.EqualFold(curPath, targetRelPath) {
 			return nil
 		}
 		data, readErr := readLimitedFile(fsys, curPath, maxPackFileBytes)

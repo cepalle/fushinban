@@ -62,10 +62,10 @@ NOTE: Bundled PostgreSQL with security.existingSecret expands $(POSTGRES_PASSWOR
 {{- else }}
   - Receiver NSCA v3 TCP:  disabled (SHINKEN_NSCA_ADDR="")
 {{- end }}
-  - DB Migration Hook Job: {{ if include "shinken-go.migrateJobEnabled" . }}enabled ({{ if .Values.postgresql.enabled }}post-install,pre-upgrade{{ else }}pre-install,pre-upgrade{{ end }}){{ else }}disabled{{ end }}
+  - DB Migration Hook Job: {{ if include "shinken-go.migrateJobEnabled" . }}enabled ({{ if .Values.postgresql.enabled }}wait-and-migrate initContainer on fresh install, pre-upgrade hook Job on upgrades; Broker SHINKEN_AUTO_MIGRATE=false{{ else }}pre-install,pre-upgrade; Broker SHINKEN_AUTO_MIGRATE=false{{ end }}){{ else }}disabled{{ end }}
   - Poller StatefulSet:    {{ .Values.poller.replicas }} replica(s) via {{ include "shinken-go.fullname" . }}-poller-headless:{{ .Values.poller.port }}
   - Reactionner StatefulSet: {{ .Values.reactionner.replicas }} replica(s) via {{ include "shinken-go.fullname" . }}-reactionner-headless:{{ .Values.reactionner.port }}
-  - Arbiter Config Mode:   {{ if .Values.arbiter.readOnlyConfig }}read-only GitOps ConfigMap (SHINKEN_READ_ONLY_CONFIG=true){{ else if .Values.arbiter.persistence.enabled }}writable shared PVC{{ else }}writable ephemeral/DB-backed{{ end }}
+  - Arbiter Config Mode:   {{ if .Values.arbiter.readOnlyConfig }}read-only GitOps ConfigMap (SHINKEN_READ_ONLY_CONFIG=true){{ else if .Values.arbiter.persistence.enabled }}writable per-pod PVC (synced via PostgreSQL){{ else }}writable ephemeral/DB-backed{{ end }}
   - Inter-Daemon RPC TLS:  {{ if .Values.rpcTLS.enabled }}mTLS enabled (Secret "{{ .Values.rpcTLS.secretName }}"){{ else }}disabled (enable rpcTLS.enabled for production mTLS){{ end }}
   - NetworkPolicies:       {{ if .Values.networkPolicy.enabled }}enabled{{ else }}disabled (enable networkPolicy.enabled for production zero-trust isolation){{ end }}
 

@@ -1155,3 +1155,86 @@ func TestFSM_InitialStateHelpers(t *testing.T) {
 		t.Fatalf("ApplyInitialServiceState must not overwrite non-PENDING service state: %+v", sSt)
 	}
 }
+
+func TestFSM_FirstNotificationDelayMeasuredFromLastHardStateChange(t *testing.T) {
+	base := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	cfg := domain.Service{
+		HostName:             "web-01",
+		Description:          "HTTP",
+		MaxCheckAttempts:     3,
+		NotificationsEnabled: true,
+		NotificationInterval: 10 * time.Minute,
+		NotificationOptions:  []string{"w", "c", "r"},
+		FirstNotifDelay:      5 * time.Minute,
+	}
+	st := &domain.ServiceStatus{
+		HostName:             "web-01",
+		Description:          "HTTP",
+		State:                domain.ServiceOK,
+		StateType:            domain.StateHard,
+		LastHardState:        domain.ServiceOK,
+		MaxAttempts:          3,
+		NotificationsEnabled: true,
+	}
+
+	// t0: SOFT 1/3 (ProblemStartedAt = t0).
+	t0 := base
+	tr := EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 1, Output: "warn1", CheckTime: t0}, nil, EvalContext{Now: t0})
+	if len(tr.Notifications) != 0 || st.StateType != domain.StateSoft {
+		t.Fatalf("t0: expected SOFT 1/3 with no notif, got type=%s notifs=%+v", st.StateType, tr.Notifications)
+	}
+
+	// t0+2m: SOFT 2/3.
+	t1 := t0.Add(2 * time.Minute)
+	tr = EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 1, Output: "warn2", CheckTime: t1}, nil, EvalContext{Now: t1})
+	if len(tr.Notifications) != 0 || st.StateType != domain.StateSoft {
+		t.Fatalf("t1: expected SOFT 2/3 with no notif, got type=%s notifs=%+v", st.StateType, tr.Notifications)
+	}
+
+	// t0+4m: HARD 3/3 (LastHardStateChange = t0+4m). 0m elapsed since HARD -> suppressed.
+	tHard := t0.Add(4 * time.Minute)
+	tr = EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 1, Output: "warn3", CheckTime: tHard}, nil, EvalContext{Now: tHard})
+	if st.StateType != domain.StateHard || len(tr.Notifications) != 0 {
+		t.Fatalf("tHard: expected HARD 3/3 suppressed by first_notification_delay, got type=%s notifs=%+v", st.StateType, tr.Notifications)
+	}
+
+	// t0+6m (2m after HARD, 6m after SOFT): MUST STILL BE SUPPRESSED (measured from LastHardStateChange, not ProblemStartedAt!).
+	tAfterSoftDelay := t0.Add(6 * time.Minute)
+	tr = EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 1, Output: "warn4", CheckTime: tAfterSoftDelay}, nil, EvalContext{Now: tAfterSoftDelay})
+	if len(tr.Notifications) != 0 {
+		t.Fatalf("t+6m (only 2m after HARD): expected still suppressed, got %+v", tr.Notifications)
+	}
+
+	// tHard+5m (t0+9m): 5m elapsed since LastHardStateChange -> PROBLEM #1 fires!
+	tNotify := tHard.Add(5 * time.Minute)
+	tr = EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 1, Output: "warn5", CheckTime: tNotify}, nil, EvalContext{Now: tNotify})
+	if len(tr.Notifications) != 1 || tr.Notifications[0].Type != domain.NotificationProblem || st.NotificationNumber != 1 {
+		t.Fatalf("tHard+5m: expected PROBLEM #1, got num=%d notifs=%+v", st.NotificationNumber, tr.Notifications)
+	}
+
+	// tHard+6m: HARD WARNING -> HARD CRITICAL after notification #1 was already sent must NOT be blocked by FirstNotifDelay.
+	tEsc := tNotify.Add(time.Minute)
+	tr = EvaluateServiceCheck(st, cfg, domain.CheckResult{ExitCode: 2, Output: "crit", CheckTime: tEsc}, nil, EvalContext{Now: tEsc})
+	if len(tr.Notifications) != 1 || tr.Notifications[0].State != "CRITICAL" || st.NotificationNumber != 2 {
+		t.Fatalf("expected state change after first notification to notify immediately, got num=%d notifs=%+v", st.NotificationNumber, tr.Notifications)
+	}
+
+	// Fallback: when LastHardStateChange is nil, fall back to ProblemStartedAt cleanly.
+	fallbackSt := &domain.ServiceStatus{
+		HostName:             "web-01",
+		Description:          "HTTP",
+		State:                domain.ServiceCritical,
+		StateType:            domain.StateHard,
+		LastHardState:        domain.ServiceCritical,
+		ProblemStartedAt:     &t0,
+		NotificationsEnabled: true,
+	}
+	fbNotifs := EvaluateServiceNotifications(fallbackSt, cfg, CheckOutcome{Now: t0.Add(2 * time.Minute)}, nil, EvalContext{Now: t0.Add(2 * time.Minute)})
+	if len(fbNotifs) != 0 {
+		t.Fatalf("expected ProblemStartedAt fallback to suppress at +2m, got %+v", fbNotifs)
+	}
+	fbNotifs = EvaluateServiceNotifications(fallbackSt, cfg, CheckOutcome{Now: t0.Add(5 * time.Minute)}, nil, EvalContext{Now: t0.Add(5 * time.Minute)})
+	if len(fbNotifs) != 1 || fbNotifs[0].Type != domain.NotificationProblem {
+		t.Fatalf("expected ProblemStartedAt fallback to notify at +5m, got %+v", fbNotifs)
+	}
+}

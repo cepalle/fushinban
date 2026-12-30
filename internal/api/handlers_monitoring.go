@@ -45,7 +45,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
-	if s.stateStore == nil {
+	if s.store == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
@@ -65,9 +65,8 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 	rawCursor := strings.TrimSpace(q.Get("cursor"))
 	rawOffset := strings.TrimSpace(q.Get("offset"))
 
-	ks, hasKeyset := s.stateStore.(store.HostKeysetStore)
 	isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
-	useKeyset := hasKeyset && !isOffsetCursor && (rawCursor != "" || rawOffset == "")
+	useKeyset := !isOffsetCursor && (rawCursor != "" || rawOffset == "")
 
 	if useKeyset {
 		limit, err := parseLimitParam(r, defaultPageLimit)
@@ -77,7 +76,8 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.Limit = limit
 		filter.Cursor = rawCursor
-		items, nextCursor, total, err := ks.ListHostsKeyset(r.Context(), filter)
+		filter.SkipCount = rawCursor != ""
+		items, nextCursor, total, err := s.store.ListHostsKeyset(r.Context(), filter)
 		if err != nil {
 			if isInvalidCursorErr(err) {
 				writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
@@ -90,31 +90,22 @@ func (s *Server) handleListHosts(w http.ResponseWriter, r *http.Request) {
 		writeKeysetJSON(w, r, items, nextCursor, total, true, limit)
 		return
 	}
-	if ps, ok := s.stateStore.(store.PaginatedStateStore); ok {
-		limit, offset, err := parsePaginationParams(r, defaultPageLimit)
-		if err != nil {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
-			return
-		}
-		filter.Limit = limit
-		filter.Offset = offset
-		items, total, err := ps.ListHostsPage(r.Context(), filter)
-		if err != nil {
-			s.writeInternalError(w, r, "list hosts failed", err)
-			return
-		}
-		items = redactHostsForRole(items, role)
-		// Do not emit an incompatible o:<offset> cursor on keyset-capable stores.
-		writePrePaginatedJSONOpt(w, r, items, total, limit, offset, !hasKeyset)
+
+	limit, offset, err := parsePaginationParams(r, defaultPageLimit)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
 		return
 	}
-	hosts, err := s.stateStore.ListHosts(r.Context(), filter)
+	filter.Limit = limit
+	filter.Offset = offset
+	items, total, err := s.store.ListHostsPage(r.Context(), filter)
 	if err != nil {
 		s.writeInternalError(w, r, "list hosts failed", err)
 		return
 	}
-	hosts = redactHostsForRole(hosts, role)
-	writePaginatedJSON(w, r, hosts, defaultPageLimit)
+	items = redactHostsForRole(items, role)
+	// Do not emit an incompatible o:<offset> cursor on keyset-capable stores.
+	writePrePaginatedJSONOpt(w, r, items, total, limit, offset, false)
 }
 
 func parseLegacyOffsetCursor(raw string) bool {
@@ -207,7 +198,7 @@ func (s *Server) handleGetHost(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
-	if s.stateStore == nil {
+	if s.store == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
@@ -229,9 +220,8 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 	rawCursor := strings.TrimSpace(q.Get("cursor"))
 	rawOffset := strings.TrimSpace(q.Get("offset"))
 
-	ks, hasKeyset := s.stateStore.(store.ServiceKeysetStore)
 	isOffsetCursor := parseLegacyOffsetCursor(rawCursor)
-	useKeyset := hasKeyset && !isOffsetCursor && (rawCursor != "" || rawOffset == "")
+	useKeyset := !isOffsetCursor && (rawCursor != "" || rawOffset == "")
 
 	if useKeyset {
 		limit, err := parseLimitParam(r, defaultPageLimit)
@@ -241,7 +231,8 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		}
 		filter.Limit = limit
 		filter.Cursor = rawCursor
-		items, nextCursor, total, err := ks.ListServicesKeyset(r.Context(), filter)
+		filter.SkipCount = rawCursor != ""
+		items, nextCursor, total, err := s.store.ListServicesKeyset(r.Context(), filter)
 		if err != nil {
 			if isInvalidCursorErr(err) {
 				writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
@@ -254,30 +245,21 @@ func (s *Server) handleListServices(w http.ResponseWriter, r *http.Request) {
 		writeKeysetJSON(w, r, items, nextCursor, total, true, limit)
 		return
 	}
-	if ps, ok := s.stateStore.(store.PaginatedStateStore); ok {
-		limit, offset, err := parsePaginationParams(r, defaultPageLimit)
-		if err != nil {
-			writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
-			return
-		}
-		filter.Limit = limit
-		filter.Offset = offset
-		items, total, err := ps.ListServicesPage(r.Context(), filter)
-		if err != nil {
-			s.writeInternalError(w, r, "list services failed", err)
-			return
-		}
-		items = redactServicesForRole(items, role)
-		writePrePaginatedJSONOpt(w, r, items, total, limit, offset, !hasKeyset)
+
+	limit, offset, err := parsePaginationParams(r, defaultPageLimit)
+	if err != nil {
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", err.Error())
 		return
 	}
-	svcs, err := s.stateStore.ListServices(r.Context(), filter)
+	filter.Limit = limit
+	filter.Offset = offset
+	items, total, err := s.store.ListServicesPage(r.Context(), filter)
 	if err != nil {
 		s.writeInternalError(w, r, "list services failed", err)
 		return
 	}
-	svcs = redactServicesForRole(svcs, role)
-	writePaginatedJSON(w, r, svcs, defaultPageLimit)
+	items = redactServicesForRole(items, role)
+	writePrePaginatedJSONOpt(w, r, items, total, limit, offset, false)
 }
 
 func (s *Server) handleGetService(w http.ResponseWriter, r *http.Request) {
@@ -490,7 +472,7 @@ func (s *Server) handlePerfdata(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
-	if s.historyStore == nil {
+	if s.store == nil {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "service_unavailable", "store is not initialized")
 		return
 	}
@@ -535,10 +517,10 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 		Offset:      offset,
 	}
 
-	if ks, ok := s.historyStore.(store.HistoryKeysetStore); ok && (rawCursor != "" || rawOffset == "") {
+	if rawCursor != "" || rawOffset == "" {
 		switch histType {
 		case "notification", "notifications":
-			items, nextCursor, qErr := ks.ListNotificationsKeyset(r.Context(), filter)
+			items, nextCursor, qErr := s.store.ListNotificationsKeyset(r.Context(), filter)
 			if qErr != nil {
 				if isInvalidCursorErr(qErr) {
 					writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
@@ -550,7 +532,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 			items = redactNotificationsForRole(items, role)
 			writeKeysetJSON(w, r, items, nextCursor, 0, false, limit)
 		case "audit":
-			items, nextCursor, qErr := ks.ListAuditKeyset(r.Context(), filter)
+			items, nextCursor, qErr := s.store.ListAuditKeyset(r.Context(), filter)
 			if qErr != nil {
 				if isInvalidCursorErr(qErr) {
 					writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")
@@ -561,7 +543,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 			}
 			writeKeysetJSON(w, r, items, nextCursor, 0, false, limit)
 		default:
-			items, nextCursor, qErr := ks.ListStateHistoryKeyset(r.Context(), filter)
+			items, nextCursor, qErr := s.store.ListStateHistoryKeyset(r.Context(), filter)
 			if qErr != nil {
 				if isInvalidCursorErr(qErr) {
 					writeProblemReq(w, r, http.StatusBadRequest, "invalid_pagination", "invalid cursor parameter")

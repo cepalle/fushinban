@@ -171,7 +171,11 @@ func awsFailure(api cloudAPI, what string, status int, body []byte, elapsedMs fl
 	return fail.code, fail.output
 }
 
-var awsErrorRe = regexp.MustCompile(`(?s)<Code>([^<]+)</Code>\s*<Message>([^<]*)</Message>`)
+var (
+	awsErrorRe  = regexp.MustCompile(`(?s)<Code>([^<]+)</Code>\s*<Message>([^<]*)</Message>`)
+	awsRegionRe = regexp.MustCompile(`^[a-zA-Z0-9-]+$`)
+	awsBucketRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$`)
+)
 
 func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_aws", flag.ContinueOnError)
@@ -204,11 +208,24 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	if region == "" {
 		region = "us-east-1"
 	}
-	accessKey := envFallback(*accessKeyFlag, "AWS_ACCESS_KEY_ID")
-	secretKey := envFallback(*secretKeyFlag, "AWS_SECRET_ACCESS_KEY")
-	sessionToken := envFallback(*sessionTokFlag, "AWS_SESSION_TOKEN")
+	if !awsRegionRe.MatchString(region) {
+		return probeResultf(3, "", "UNKNOWN - check_aws invalid --region %q", region)
+	}
+	accessKey, akFromEnv := envFallbackWithSource(*accessKeyFlag, "AWS_ACCESS_KEY_ID")
+	secretKey, skFromEnv := envFallbackWithSource(*secretKeyFlag, "AWS_SECRET_ACCESS_KEY")
+	var sessionToken string
+	var stFromEnv bool
+	if explicitST := strings.TrimSpace(*sessionTokFlag); explicitST != "" {
+		sessionToken = explicitST
+	} else if akFromEnv || skFromEnv {
+		// Never combine ambient AWS_SESSION_TOKEN with explicit per-check keys.
+		sessionToken, stFromEnv = envFallbackWithSource("", "AWS_SESSION_TOKEN")
+	}
 	if accessKey == "" || secretKey == "" {
 		return 3, "UNKNOWN - check_aws requires AWS credentials (--access-key/--secret-key or AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY)"
+	}
+	if (akFromEnv || skFromEnv || stFromEnv) && strings.TrimSpace(*endpoint) != "" {
+		return 3, "UNKNOWN - check_aws refuses custom --endpoint when using ambient environment credentials"
 	}
 
 	now := env.clockOrReal().Now().UTC()
@@ -440,6 +457,9 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		if base != "" {
 			target = base + "/" + awsURIEncode(bName, true)
 		} else {
+			if !awsBucketRe.MatchString(bName) || strings.Contains(bName, "..") {
+				return probeResultf(3, "", "UNKNOWN - check_aws invalid S3 --bucket %q", bName)
+			}
 			target = fmt.Sprintf("https://%s.s3.%s.amazonaws.com/", bName, region)
 		}
 		objKey := strings.TrimPrefix(strings.TrimSpace(*key), "/")

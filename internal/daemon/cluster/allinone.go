@@ -10,10 +10,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
@@ -28,6 +31,12 @@ import (
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/memory"
+)
+
+const (
+	allInOneSingletonLeaseKey = "allinone:singleton"
+	defaultAllInOneLeaseTTL   = 15 * time.Second
 )
 
 // AllInOneOptions configures a local 6-daemon Shinken cluster running over real loopback RPC.
@@ -38,10 +47,14 @@ type AllInOneOptions struct {
 	TLS                        rpc.TLSConfig
 	AuthOptions                rpc.AuthOptions
 	LivestatusAddr             string
+	LivestatusAllowedCIDRs     []netip.Prefix
+	LivestatusTLSConfig        *tls.Config
 	NSCAAddr                   string
 	NSCAPassword               string
 	NSCAEncryption             int
+	NSCAAllowedCIDRs           []netip.Prefix
 	NSCATLSConfig              *tls.Config
+	NSCAAllowInsecure          bool
 	CommandFile                string
 	ArbiterURLs                []string
 	RetentionPolicy            store.RetentionPolicy
@@ -54,11 +67,13 @@ type AllInOneOptions struct {
 	Workers                    int
 	AllowExternalPlugins       bool
 	AllowedPluginDir           string
+	CredentialsDir             string
 	AllowLoopbackProbes        bool
 	ReadOnlyConfig             bool
 	NotifierNetPolicy          *netguard.Policy
 	SuppressImpactAlerts       bool
 	DisableOutputMutualization bool
+	SingletonLeaseTTL          time.Duration
 	Store                      store.Store
 	Logger                     *slog.Logger
 }
@@ -72,13 +87,17 @@ type AllInOne struct {
 	Receiver    *receiver.Daemon
 	Broker      *broker.Daemon
 
-	runner        *plugins.HybridRunner
-	notifier      *plugins.MultiNotifier
-	servers       []*http.Server
-	addrs         []net.Listener
-	livestatusSrv *livestatus.TCPServer
-	livestatusLn  net.Listener
-	logger        *slog.Logger
+	runner               *plugins.HybridRunner
+	notifier             *plugins.MultiNotifier
+	servers              []*http.Server
+	addrs                []net.Listener
+	livestatusSrv        *livestatus.TCPServer
+	livestatusLn         net.Listener
+	singletonLeaseStore  store.LeaseStore
+	singletonLeaseHolder string
+	singletonLeaseTTL    time.Duration
+	leaseReleaseOnce     sync.Once
+	logger               *slog.Logger
 }
 
 // LivestatusAddr returns the bound TCP address of the Livestatus server, or empty if disabled.
@@ -97,8 +116,74 @@ func (a *AllInOne) NSCAAddr() string {
 	return a.Receiver.NSCAAddr()
 }
 
+// Close releases all listeners, plugin runners, Scheduler journal handles, and the singleton DB lease.
+// Useful when NewAllInOne succeeds and the caller decides not to call Run.
+func (a *AllInOne) Close() {
+	if a == nil {
+		return
+	}
+	a.ReleaseSingletonLease(context.Background())
+	for _, ln := range a.addrs {
+		if ln != nil {
+			_ = ln.Close()
+		}
+	}
+	if a.livestatusLn != nil {
+		_ = a.livestatusLn.Close()
+	}
+	if a.Scheduler != nil {
+		a.Scheduler.Close()
+	}
+	if a.runner != nil {
+		a.runner.Close()
+	}
+	if a.notifier != nil {
+		a.notifier.Close()
+	}
+}
+
+// ReleaseSingletonLease releases the allinone:singleton DB lease if held.
+// Run calls this automatically during graceful shutdown; callers constructing
+// NewAllInOne without calling Run may call it explicitly.
+func (a *AllInOne) ReleaseSingletonLease(ctx context.Context) {
+	if a == nil || a.singletonLeaseStore == nil || a.singletonLeaseHolder == "" {
+		return
+	}
+	a.leaseReleaseOnce.Do(func() {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		rctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		if err := a.singletonLeaseStore.ReleaseLease(rctx, allInOneSingletonLeaseKey, a.singletonLeaseHolder); err != nil {
+			if a.logger != nil {
+				a.logger.Warn("failed to release all-in-one singleton lease on shutdown", "key", allInOneSingletonLeaseKey, "err", err)
+			}
+		}
+	})
+}
+
+func isLoopbackBindAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "*" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return ip.Unmap().IsLoopback()
+}
+
 // NewAllInOne allocates listeners and wires all six daemons together, failing closed on any
-// TLS or daemon initialization error.
+// TLS, security, singleton-lease, or daemon initialization error.
 func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -113,22 +198,46 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		opts.StateDir = filepath.Join(opts.ConfigDir, arbiter.StateDirName)
 	}
 
-	var serverTLS *tls.Config
-	scheme := "http"
-	if opts.TLS.Enabled() {
-		var err error
-		serverTLS, err = opts.TLS.ServerTLSConfig()
-		if err != nil {
-			return nil, fmt.Errorf("init cluster rpc tls: %w", err)
-		}
-		scheme = "https"
+	if strings.TrimSpace(opts.NSCAAddr) != "" && !isLoopbackBindAddr(opts.NSCAAddr) && opts.NSCATLSConfig == nil && !opts.NSCAAllowInsecure {
+		return nil, fmt.Errorf("refusing to bind NSCA on non-loopback address %q without TLS (set NSCATLSConfig or explicit NSCAAllowInsecure)", opts.NSCAAddr)
 	}
 
-	listeners := make([]net.Listener, 6)
-	ports := make([]int, 6)
-	var lsLn net.Listener
-	var runner *plugins.HybridRunner
-	var notifier *plugins.MultiNotifier
+	// H5: When running all-in-one against a shared non-memory store (e.g. PostgreSQL),
+	// acquire the allinone:singleton DB lease BEFORE granting SingleInstance / SoleScheduler: true
+	// so accidental multi-replica deployments (replicas: 2) fail fast instead of sending duplicate alerts.
+	var (
+		singletonLeaseStore  store.LeaseStore
+		singletonLeaseHolder string
+		singletonLeaseTTL    = opts.SingletonLeaseTTL
+	)
+	if singletonLeaseTTL <= 0 {
+		singletonLeaseTTL = defaultAllInOneLeaseTTL
+	}
+	_, isMemory := opts.Store.(*memory.Store)
+	if opts.Store != nil && !isMemory {
+		holder := "allinone-" + uuid.NewString()
+		leaseCtx, leaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		lease, acquired, err := opts.Store.AcquireOrRenewLease(leaseCtx, allInOneSingletonLeaseKey, holder, singletonLeaseTTL)
+		leaseCancel()
+		if err != nil {
+			return nil, fmt.Errorf("acquire all-in-one singleton lease %q: %w", allInOneSingletonLeaseKey, err)
+		}
+		if !acquired {
+			return nil, fmt.Errorf("another all-in-one instance (%s) already holds singleton lease %q on this database; use distributed cluster mode for multi-replica deployments", lease.Holder, allInOneSingletonLeaseKey)
+		}
+		singletonLeaseStore = opts.Store
+		singletonLeaseHolder = holder
+	}
+
+	var (
+		serverTLS *tls.Config
+		scheme    = "http"
+		listeners = make([]net.Listener, 6)
+		ports     = make([]int, 6)
+		lsLn      net.Listener
+		runner    *plugins.HybridRunner
+		notifier  *plugins.MultiNotifier
+	)
 
 	cleanup := func() {
 		for _, ln := range listeners {
@@ -145,6 +254,21 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		if notifier != nil {
 			notifier.Close()
 		}
+		if singletonLeaseStore != nil && singletonLeaseHolder != "" {
+			rctx, rcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = singletonLeaseStore.ReleaseLease(rctx, allInOneSingletonLeaseKey, singletonLeaseHolder)
+			rcancel()
+		}
+	}
+
+	if opts.TLS.Enabled() {
+		var err error
+		serverTLS, err = opts.TLS.ServerTLSConfig()
+		if err != nil {
+			cleanup()
+			return nil, fmt.Errorf("init cluster rpc tls: %w", err)
+		}
+		scheme = "https"
 	}
 
 	lc := &net.ListenConfig{}
@@ -170,11 +294,13 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 			return nil, fmt.Errorf("listen livestatus %s: %w", opts.LivestatusAddr, err)
 		}
 		lsLn = ln
-		lsSrv = &livestatus.TCPServer{
-			ListenAddr: opts.LivestatusAddr,
-			Store:      opts.Store,
-			Logger:     opts.Logger,
-		}
+		lsSrv = livestatus.NewTCPServer(livestatus.TCPServerOptions{
+			ListenAddr:   opts.LivestatusAddr,
+			Store:        opts.Store,
+			Logger:       opts.Logger,
+			AllowedCIDRs: opts.LivestatusAllowedCIDRs,
+			TLSConfig:    opts.LivestatusTLSConfig,
+		})
 	}
 
 	sats := []domain.SatelliteConfig{
@@ -185,22 +311,12 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		{Name: "receiver-1", Role: domain.RoleReceiver, Realm: "All", Address: "127.0.0.1", Port: ports[5]},
 	}
 
-	tokenForRole := func(role domain.DaemonRole) string {
-		want := strings.ToLower(string(role))
-		for k, tok := range opts.AuthOptions.RoleTokens {
-			if strings.ToLower(strings.TrimSpace(k)) == want && tok != "" {
-				return tok
-			}
-		}
-		return opts.Token
-	}
-
 	arb, err := arbiter.New(arbiter.Options{
 		Name:              "arbiter-1",
 		ConfigDir:         opts.ConfigDir,
 		Address:           "127.0.0.1",
 		Port:              ports[0],
-		Token:             tokenForRole(domain.RoleArbiter),
+		Token:             rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleArbiter), opts.Token),
 		TLS:               opts.TLS,
 		AuthOptions:       opts.AuthOptions,
 		Version:           opts.Version,
@@ -221,6 +337,9 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if opts.AllowedPluginDir != "" {
 		runnerOpts = append(runnerOpts, plugins.WithAllowedPluginDir(opts.AllowedPluginDir))
 	}
+	if opts.CredentialsDir != "" {
+		runnerOpts = append(runnerOpts, plugins.WithCredentialsDir(opts.CredentialsDir))
+	}
 	if opts.AllowLoopbackProbes {
 		p := netguard.MonitoringPolicy()
 		p.AllowLoopback = true
@@ -237,8 +356,8 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	notifier = plugins.NewMultiNotifier(opts.Logger, notifierOpts...)
 
 	outbox := opts.Outbox
-	if outbox == nil {
-		outbox, _ = opts.Store.(store.NotificationOutboxStore)
+	if outbox == nil && opts.Store != nil {
+		outbox = opts.Store
 	}
 	var sharedCodec *outputcodec.Codec
 	if provider, ok := opts.Store.(store.OutputCodecProvider); ok {
@@ -250,7 +369,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:                      "All",
 		Address:                    "127.0.0.1",
 		Port:                       ports[1],
-		Token:                      tokenForRole(domain.RoleScheduler),
+		Token:                      rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleScheduler), opts.Token),
 		TLS:                        opts.TLS,
 		AuthOptions:                opts.AuthOptions,
 		Version:                    opts.Version,
@@ -271,7 +390,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:       "All",
 		Address:     "127.0.0.1",
 		Port:        ports[2],
-		Token:       tokenForRole(domain.RolePoller),
+		Token:       rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RolePoller), opts.Token),
 		TLS:         opts.TLS,
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
@@ -289,7 +408,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:       "All",
 		Address:     "127.0.0.1",
 		Port:        ports[3],
-		Token:       tokenForRole(domain.RoleReactionner),
+		Token:       rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleReactionner), opts.Token),
 		TLS:         opts.TLS,
 		AuthOptions: opts.AuthOptions,
 		Version:     opts.Version,
@@ -307,7 +426,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		Realm:             "All",
 		Address:           "127.0.0.1",
 		Port:              ports[4],
-		Token:             tokenForRole(domain.RoleBroker),
+		Token:             rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleBroker), opts.Token),
 		TLS:               opts.TLS,
 		AuthOptions:       opts.AuthOptions,
 		Version:           opts.Version,
@@ -326,20 +445,21 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	recv, err := receiver.New(receiver.Options{
-		Name:           "receiver-1",
-		Realm:          "All",
-		Address:        "127.0.0.1",
-		Port:           ports[5],
-		Token:          tokenForRole(domain.RoleReceiver),
-		TLS:            opts.TLS,
-		AuthOptions:    opts.AuthOptions,
-		Version:        opts.Version,
-		NSCAAddr:       opts.NSCAAddr,
-		NSCAPassword:   opts.NSCAPassword,
-		NSCAEncryption: opts.NSCAEncryption,
-		NSCATLSConfig:  opts.NSCATLSConfig,
-		CommandFile:    opts.CommandFile,
-		Logger:         opts.Logger,
+		Name:             "receiver-1",
+		Realm:            "All",
+		Address:          "127.0.0.1",
+		Port:             ports[5],
+		Token:            rpc.TokenForRole(opts.AuthOptions.RoleTokens, string(domain.RoleReceiver), opts.Token),
+		TLS:              opts.TLS,
+		AuthOptions:      opts.AuthOptions,
+		Version:          opts.Version,
+		NSCAAddr:         opts.NSCAAddr,
+		NSCAPassword:     opts.NSCAPassword,
+		NSCAEncryption:   opts.NSCAEncryption,
+		NSCAAllowedCIDRs: opts.NSCAAllowedCIDRs,
+		NSCATLSConfig:    opts.NSCATLSConfig,
+		CommandFile:      opts.CommandFile,
+		Logger:           opts.Logger,
 	})
 	if err != nil {
 		cleanup()
@@ -370,31 +490,36 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 
 	return &AllInOne{
-		Arbiter:       arb,
-		Scheduler:     sched,
-		Poller:        poll,
-		Reactionner:   react,
-		Receiver:      recv,
-		Broker:        brk,
-		runner:        runner,
-		notifier:      notifier,
-		servers:       servers,
-		addrs:         listeners,
-		livestatusSrv: lsSrv,
-		livestatusLn:  lsLn,
-		logger:        opts.Logger,
+		Arbiter:              arb,
+		Scheduler:            sched,
+		Poller:               poll,
+		Reactionner:          react,
+		Receiver:             recv,
+		Broker:               brk,
+		runner:               runner,
+		notifier:             notifier,
+		servers:              servers,
+		addrs:                listeners,
+		livestatusSrv:        lsSrv,
+		livestatusLn:         lsLn,
+		singletonLeaseStore:  singletonLeaseStore,
+		singletonLeaseHolder: singletonLeaseHolder,
+		singletonLeaseTTL:    singletonLeaseTTL,
+		logger:               opts.Logger,
 	}, nil
 }
 
-// Run starts all six daemon HTTP servers, optional TCP Livestatus, and background loops.
-// On ctx cancellation (or fatal daemon error), it executes a phased ordered shutdown:
+// Run starts all six daemon HTTP servers, optional TCP Livestatus, singleton lease renewal,
+// and background loops. On ctx cancellation (or fatal daemon error), it executes a phased
+// ordered shutdown:
 //  1. Stop Receiver, Poller, and Reactionner (stop leasing/ingesting new work)
 //  2. Drain in-flight check/action flushes while Scheduler & Broker remain live
 //  3. Drain final Broker broks and close all SSE subscriber streams
-//  4. Stop Scheduler, Arbiter, and TCP Livestatus
-//  5. Shut down all 6 HTTP servers concurrently with srv.Close() fallback
+//  4. Stop Scheduler, Arbiter, TCP Livestatus, and singleton lease renewal
+//  5. Shut down all 6 HTTP servers concurrently with srv.Close() fallback, then release singleton lease
 func (a *AllInOne) Run(ctx context.Context) error {
 	defer func() {
+		a.ReleaseSingletonLease(context.WithoutCancel(ctx))
 		if a.runner != nil {
 			a.runner.Close()
 		}
@@ -406,9 +531,9 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	edgeCtx, cancelEdge := context.WithCancel(context.Background())
-	brokerCtx, cancelBroker := context.WithCancel(context.Background())
-	coreCtx, cancelCore := context.WithCancel(context.Background())
+	edgeCtx, cancelEdge := context.WithCancel(context.WithoutCancel(ctx))
+	brokerCtx, cancelBroker := context.WithCancel(context.WithoutCancel(ctx))
+	coreCtx, cancelCore := context.WithCancel(context.WithoutCancel(ctx))
 	defer func() {
 		cancelEdge()
 		cancelBroker()
@@ -429,6 +554,44 @@ func (a *AllInOne) Run(ctx context.Context) error {
 		}
 		errMu.Unlock()
 		cancelRun()
+	}
+
+	var leaseWG sync.WaitGroup
+	if a.singletonLeaseStore != nil && a.singletonLeaseHolder != "" {
+		leaseWG.Add(1)
+		go func() {
+			defer leaseWG.Done()
+			renewEvery := max(a.singletonLeaseTTL/3, 500*time.Millisecond)
+			ticker := time.NewTicker(renewEvery)
+			defer ticker.Stop()
+			warned := false
+			for {
+				select {
+				case <-coreCtx.Done():
+					return
+				case <-ticker.C:
+					rctx, rcancel := context.WithTimeout(coreCtx, min(5*time.Second, a.singletonLeaseTTL/2))
+					lease, ok, err := a.singletonLeaseStore.AcquireOrRenewLease(rctx, allInOneSingletonLeaseKey, a.singletonLeaseHolder, a.singletonLeaseTTL)
+					rcancel()
+					if err != nil {
+						if !warned && coreCtx.Err() == nil && a.logger != nil {
+							warned = true
+							a.logger.Warn("all-in-one singleton lease renewal failed during database outage; will retry",
+								"key", allInOneSingletonLeaseKey, "err", err)
+						}
+						continue
+					}
+					if warned && a.logger != nil {
+						warned = false
+						a.logger.Info("all-in-one singleton lease renewed after database recovery", "key", allInOneSingletonLeaseKey)
+					}
+					if !ok && a.logger != nil {
+						a.logger.Error("all-in-one singleton lease is now held by another instance; duplicate alerts possible",
+							"key", allInOneSingletonLeaseKey, "holder", lease.Holder)
+					}
+				}
+			}
+		}()
 	}
 
 	var srvWG sync.WaitGroup
@@ -523,13 +686,14 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	cancelBroker()
 	brokerWG.Wait()
 
-	// Phase 4: Stop Scheduler, Arbiter, and TCP Livestatus.
+	// Phase 4: Stop Scheduler, Arbiter, TCP Livestatus, and singleton lease renewal.
 	cancelCore()
 	coreWG.Wait()
 	lsWG.Wait()
+	leaseWG.Wait()
 
 	// Phase 5: Shut down all 6 HTTP servers concurrently with srv.Close() fallback.
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer shutdownCancel()
 	var stopSrvWG sync.WaitGroup
 	for _, srv := range a.servers {
@@ -563,29 +727,13 @@ func (a *AllInOne) waitForBrokerDrain(timeout time.Duration) {
 	}
 
 	deadline := time.Now().Add(timeout)
-	cursorStore, hasCursorStore := a.Broker.Store().(store.BrokCursorStore)
-	var lastProcessed int64 = -1
-	stableTicks := 0
-
+	cursorStore := a.Broker.Store()
 	for time.Now().Before(deadline) {
-		if hasCursorStore {
-			drainCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			cur, err := cursorStore.GetBrokCursor(drainCtx, a.Scheduler.Info().Name)
-			cancel()
-			if err == nil && cur != nil && uint64(cur.LastSeq) >= targetSeq {
-				return
-			}
-		} else {
-			curProcessed := a.Broker.Info().Stats.BroksProcessed
-			if curProcessed == lastProcessed && curProcessed > 0 {
-				stableTicks++
-				if stableTicks >= 2 {
-					return
-				}
-			} else {
-				lastProcessed = curProcessed
-				stableTicks = 0
-			}
+		drainCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		cur, err := cursorStore.GetBrokCursor(drainCtx, a.Scheduler.Info().Name)
+		cancel()
+		if err == nil && cur != nil && uint64(cur.LastSeq) >= targetSeq {
+			return
 		}
 		timer := time.NewTimer(25 * time.Millisecond)
 		<-timer.C

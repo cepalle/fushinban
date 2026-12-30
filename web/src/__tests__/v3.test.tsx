@@ -151,12 +151,52 @@ describe('LoginPage OIDC SSO', () => {
     expect(screen.getByRole('alert')).toHaveTextContent(
       'SSO sign-in failed (access_denied): User cancelled',
     );
+    await waitFor(() => {
+      const ssoLink = screen.getByRole('link', { name: /Sign in with Keycloak/i });
+      expect(ssoLink).toHaveAttribute(
+        'href',
+        '/api/v1/auth/oidc/login?returnTo=%2Fhosts%2Fweb-01%3Ftab%3Dmetrics',
+      );
+      ssoLink.addEventListener('click', (ev) => ev.preventDefault(), { once: true });
+      fireEvent.click(ssoLink);
+      expect(window.sessionStorage.getItem('shinken_oidc_return_to')).toBe(
+        '/hosts/web-01?tab=metrics',
+      );
+    });
     fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'admin' } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'password123' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 
     await waitFor(() => {
       expect(screen.getByText('Deep-linked host view')).toBeInTheDocument();
+    });
+    expect(window.sessionStorage.getItem('shinken_oidc_return_to')).toBeNull();
+  });
+
+  it('rejects plain http external OIDC login URLs while permitting https URLs', async () => {
+    vi.spyOn(api, 'oidcConfig').mockResolvedValueOnce({
+      enabled: true,
+      provider_name: 'InsecureSSO',
+      login_url: 'http://idp.example.com/auth',
+    });
+    const first = renderWithProviders(<LoginPage onLogin={vi.fn()} />, ['/login']);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Sign in' })).toBeInTheDocument();
+    });
+    expect(screen.queryByRole('link', { name: /Sign in with InsecureSSO/i })).not.toBeInTheDocument();
+    first.unmount();
+
+    vi.spyOn(api, 'oidcConfig').mockResolvedValueOnce({
+      enabled: true,
+      provider_name: 'SecureSSO',
+      login_url: 'https://idp.example.com/auth',
+    });
+    renderWithProviders(<LoginPage onLogin={vi.fn()} />, ['/login']);
+    await waitFor(() => {
+      expect(screen.getByRole('link', { name: /Sign in with SecureSSO/i })).toHaveAttribute(
+        'href',
+        'https://idp.example.com/auth',
+      );
     });
   });
 });
@@ -505,9 +545,15 @@ describe('ConfigPage v3 (File Editor, Revisions, Notification Ways & Triggers)',
       expect(within(editorRegion).getByText(/Rolled back hosts\.cfg to revision #42/i)).toBeInTheDocument();
     });
 
-    // Notification Ways & Triggers tabs in Compiled Object Browser
+    // Notification Ways & Triggers tabs in Compiled Object Browser (lazy-loaded on Compiled Objects section)
+    fireEvent.click(screen.getByRole('tab', { name: 'Compiled Objects' }));
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /Notification Ways/i })).toBeInTheDocument();
+    });
     fireEvent.click(screen.getByRole('tab', { name: /Notification Ways/i }));
-    expect(screen.getByText('pager-critical-24x7')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('pager-critical-24x7')).toBeInTheDocument();
+    });
     expect(screen.getByText('notify-pager')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('tab', { name: /Triggers/i }));
@@ -694,20 +740,7 @@ describe('Layout v3 navigation links', () => {
 
 describe('LegacyConfigImporter on ConfigPage', () => {
   it('analyzes legacy Shinken 2.x config, renders conversion report, and imports into Arbiter', async () => {
-    vi.spyOn(api, 'configObjects').mockResolvedValue({
-      hash: 'h1',
-      source: '/app/configs/demo',
-      loaded_at: '2026-12-28T12:00:00Z',
-      counts: {},
-      hosts: [],
-      services: [],
-      commands: [],
-      contacts: [],
-      notification_ways: [],
-      triggers: [],
-      time_periods: [],
-      realms: [],
-    });
+    const cfgSpy = vi.spyOn(api, 'configObjects');
     vi.spyOn(api, 'listConfigFiles').mockResolvedValue({ files: [] });
     vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
 
@@ -758,6 +791,8 @@ describe('LegacyConfigImporter on ConfigPage', () => {
       });
 
     renderWithProviders(<ConfigPage user={adminUser} />);
+    fireEvent.click(screen.getByRole('tab', { name: 'Legacy Importer' }));
+    expect(cfgSpy).not.toHaveBeenCalled();
 
     const importer = screen.getByRole('region', { name: 'Legacy Config Importer and Auto-Converter' });
     fireEvent.click(within(importer).getByRole('button', { name: 'Analyze & Convert' }));

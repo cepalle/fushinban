@@ -16,6 +16,7 @@ import { ObjectAnnotationsSection, RuntimeControlsStrip } from '../components/Ob
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { ToastBanner, type ToastNotice } from '../components/ToastBanner';
 import { ObjectCommandBar } from '../components/detail/ObjectCommandBar';
+import { LongOutputPanel } from '../components/detail/LongOutputPanel';
 import { PerfdataPanel, type PerfdataRange } from '../components/detail/PerfdataPanel';
 import { StateHistoryCard } from '../components/detail/StateHistoryCard';
 
@@ -127,6 +128,10 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                     <div className="rounded-lg bg-slate-100 dark:bg-slate-950 px-3 py-2 font-mono text-xs text-slate-800 dark:text-slate-200">
                       {s.output}
                     </div>
+                    <LongOutputPanel
+                      longOutput={s.long_output}
+                      resetKey={`${s.host_name}/${s.description}`}
+                    />
 
                     {s.bp_rule && (
                       <div className="rounded-xl border border-sky-500/30 bg-sky-500/10 p-3 text-xs space-y-1">

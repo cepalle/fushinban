@@ -111,13 +111,39 @@ func TestStageB_ViewerRedactionAndAuditLockdown(t *testing.T) {
 			t.Fatalf("expected [REDACTED] markers in viewer GET %s: %s", path, body)
 		}
 	}
-	// Operator retains full check_command & event_handler.
+	// Operator secret boundary matches /api/v1/config (!isAdmin): secrets in custom_vars, $USERn$,
+	// check_command, and event_handler are redacted, while command names and non-secret vars remain visible.
+	for _, path := range []string{
+		"/api/v1/hosts",
+		"/api/v1/hosts/db-01",
+		"/api/v1/services",
+		"/api/v1/services/db-01/PG",
+	} {
+		opRec := doAPIReq(h, http.MethodGet, path, opTok, nil)
+		if opRec.Code != http.StatusOK {
+			t.Fatalf("operator GET %s failed: %d %s", path, opRec.Code, opRec.Body.String())
+		}
+		opBody := opRec.Body.String()
+		for _, secret := range leaks {
+			if strings.Contains(opBody, secret) {
+				t.Fatalf("operator GET %s leaked secret %q in body: %s", path, secret, opBody)
+			}
+		}
+		if !strings.Contains(opBody, "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] markers in operator GET %s: %s", path, opBody)
+		}
+	}
 	opHost := doAPIReq(h, http.MethodGet, "/api/v1/hosts/db-01", opTok, nil)
-	if opHost.Code != http.StatusOK || !strings.Contains(opHost.Body.String(), "TopSecretPgPwd") {
-		t.Fatalf("expected operator to retain unredacted host check_command, got %d %s", opHost.Code, opHost.Body.String())
+	if !strings.Contains(opHost.Body.String(), `"check_command":"check_pg![REDACTED]![REDACTED]"`) || !strings.Contains(opHost.Body.String(), `"_ENV":"prod"`) {
+		t.Fatalf("expected operator to retain command name and non-secret _ENV, got %s", opHost.Body.String())
+	}
+	// Admin retains full unredacted host check_command, event_handler, and custom_vars.
+	adminHost := doAPIReq(h, http.MethodGet, "/api/v1/hosts/db-01", adminTok, nil)
+	if adminHost.Code != http.StatusOK || !strings.Contains(adminHost.Body.String(), "TopSecretPgPwd") || !strings.Contains(adminHost.Body.String(), "UltraSecret!") {
+		t.Fatalf("expected admin to retain unredacted host secrets, got %d %s", adminHost.Code, adminHost.Body.String())
 	}
 
-	// 3. Livestatus redacts check_command/event_handler for viewer (and blocks filter oracle).
+	// 3. Livestatus redacts secrets for viewer AND operator (and blocks filter oracle for both).
 	lsViewer := doAPIReq(h, http.MethodPost, "/api/v1/livestatus", viewerTok, map[string]string{
 		"query": "GET hosts\nColumns: name check_command event_handler\n",
 	})
@@ -130,12 +156,23 @@ func TestStageB_ViewerRedactionAndAuditLockdown(t *testing.T) {
 	if lsOracle.Code != http.StatusOK || !strings.Contains(lsOracle.Body.String(), `"count":0`) {
 		t.Fatalf("expected viewer livestatus blind oracle blocked (count=0), got %d %s", lsOracle.Code, lsOracle.Body.String())
 	}
-	// Operator matches REST API (viewer-only redaction: explicit admin and operator see operational fields).
+	// Operator Livestatus enforces the same non-admin secret boundary and blocks filter oracles.
 	lsOp := doAPIReq(h, http.MethodPost, "/api/v1/livestatus", opTok, map[string]string{
-		"query": "GET hosts\nColumns: name check_command\n",
+		"query": "GET hosts\nColumns: name check_command event_handler custom_variables\n",
 	})
-	if lsOp.Code != http.StatusOK || !strings.Contains(lsOp.Body.String(), "TopSecretPgPwd") {
-		t.Fatalf("expected operator livestatus unredacted matching REST API, got %d %s", lsOp.Code, lsOp.Body.String())
+	if lsOp.Code != http.StatusOK || !strings.Contains(lsOp.Body.String(), "check_pg![REDACTED]![REDACTED]") || !strings.Contains(lsOp.Body.String(), `"_ENV":"prod"`) {
+		t.Fatalf("expected operator livestatus to redact secrets while keeping command name & _ENV, got %d %s", lsOp.Code, lsOp.Body.String())
+	}
+	for _, secret := range []string{"TopSecretPgPwd", "AdminPass", "UltraSecret!", "macro-secret", "tok-123", "urlpw"} {
+		if strings.Contains(lsOp.Body.String(), secret) {
+			t.Fatalf("operator livestatus leaked secret %q: %s", secret, lsOp.Body.String())
+		}
+	}
+	lsOpOracle := doAPIReq(h, http.MethodPost, "/api/v1/livestatus", opTok, map[string]string{
+		"query": "GET hosts\nColumns: name\nFilter: check_command ~ TopSecretPgPwd\n",
+	})
+	if lsOpOracle.Code != http.StatusOK || !strings.Contains(lsOpOracle.Body.String(), `"count":0`) {
+		t.Fatalf("expected operator livestatus blind oracle blocked (count=0), got %d %s", lsOpOracle.Code, lsOpOracle.Body.String())
 	}
 	lsAdmin := doAPIReq(h, http.MethodPost, "/api/v1/livestatus", adminTok, map[string]string{
 		"query": "GET hosts\nColumns: name check_command\n",
@@ -144,7 +181,7 @@ func TestStageB_ViewerRedactionAndAuditLockdown(t *testing.T) {
 		t.Fatalf("expected admin livestatus unredacted, got %d %s", lsAdmin.Code, lsAdmin.Body.String())
 	}
 
-	// 4. SSE stream redacts viewer frames while leaving operator frames intact (same hub/event concurrently).
+	// 4. SSE stream redacts viewer & operator secrets while leaving admin frames intact (same hub/event concurrently).
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 	openSSE := func(tok string) (*bufio.Reader, func()) {
@@ -195,23 +232,34 @@ func TestStageB_ViewerRedactionAndAuditLockdown(t *testing.T) {
 	defer vClose()
 	opBR, opClose := openSSE(opTok)
 	defer opClose()
+	admBR, admClose := openSSE(adminTok)
+	defer admClose()
 	srv.sseHub.Record(domain.StreamEvent{
 		Type:   "host_status",
 		Source: "s1",
-		Data:   json.RawMessage(`{"name":"db-01","check_command":"check_pg!u!SseSecret","event_handler":"ev!EvSecret","custom_vars":{"_API_KEY":"sse-key","_ENV":"prod"}}`),
+		Data:   json.RawMessage(`{"name":"db-01","output":"OK latency=12ms","check_command":"check_pg!u!SseSecret","event_handler":"ev!EvSecret","custom_vars":{"_API_KEY":"sse-key","$USER2$":"sse-macro","_ENV":"prod"}}`),
 	})
 	vSSE := readSSEUpdate(vBR)
-	for _, secret := range []string{"SseSecret", "EvSecret", "sse-key"} {
+	for _, secret := range []string{"SseSecret", "EvSecret", "sse-key", "sse-macro"} {
 		if strings.Contains(vSSE, secret) {
 			t.Fatalf("viewer SSE leaked %q:\n%s", secret, vSSE)
 		}
 	}
-	if !strings.Contains(vSSE, `"_ENV":"prod"`) || !strings.Contains(vSSE, "[REDACTED]") {
-		t.Fatalf("expected non-secret env preserved and secrets redacted in viewer SSE:\n%s", vSSE)
+	if !strings.Contains(vSSE, `"_ENV":"prod"`) || !strings.Contains(vSSE, `"check_command":"[REDACTED]"`) {
+		t.Fatalf("expected non-secret env preserved and full check_command redacted in viewer SSE:\n%s", vSSE)
 	}
 	opSSE := readSSEUpdate(opBR)
-	if !strings.Contains(opSSE, "SseSecret") {
-		t.Fatalf("operator SSE should remain unredacted (ring buffer must not mutate):\n%s", opSSE)
+	for _, secret := range []string{"SseSecret", "EvSecret", "sse-key", "sse-macro"} {
+		if strings.Contains(opSSE, secret) {
+			t.Fatalf("operator SSE leaked %q:\n%s", secret, opSSE)
+		}
+	}
+	if !strings.Contains(opSSE, `"check_command":"check_pg![REDACTED]![REDACTED]"`) || !strings.Contains(opSSE, `"_ENV":"prod"`) || !strings.Contains(opSSE, `"output":"OK latency=12ms"`) {
+		t.Fatalf("expected operator SSE to redact secrets while keeping command name, _ENV, and output:\n%s", opSSE)
+	}
+	admSSE := readSSEUpdate(admBR)
+	if !strings.Contains(admSSE, "SseSecret") || !strings.Contains(admSSE, "sse-macro") {
+		t.Fatalf("admin SSE should remain unredacted (ring buffer must not mutate):\n%s", admSSE)
 	}
 }
 

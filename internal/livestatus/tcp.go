@@ -219,8 +219,9 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 		default:
 			logger.Warn("livestatus connection limit reached; rejecting client",
 				"remote", conn.RemoteAddr().String(), "max_connections", maxConns)
-			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_, _ = conn.Write(FormatError(http.StatusServiceUnavailable, "livestatus connection limit reached", true)) //nolint:errcheck // best-effort error response before closing rejected connection
+			// Immediately close without writing synchronously on the accept goroutine:
+			// writing to an unhandshaked *tls.Conn would trigger a blocking TLS handshake
+			// on the accept loop and deadlock the listener under stalled TCP clients.
 			_ = conn.Close()
 			continue
 		}
@@ -242,8 +243,6 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 			<-sem
 			logger.Warn("livestatus per-IP connection limit reached; rejecting client",
 				"remote", conn.RemoteAddr().String(), "max_conns_per_ip", maxConnsPerIP)
-			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
-			_, _ = conn.Write(FormatError(http.StatusServiceUnavailable, "livestatus per-IP connection limit reached", true)) //nolint:errcheck // best-effort error response before closing rejected connection
 			_ = conn.Close()
 			continue
 		}
@@ -291,6 +290,20 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.
 	role := strings.TrimSpace(s.Role)
 	if role == "" {
 		role = defaultTCPRole
+	}
+
+	// Explicitly bound TLS handshake under readTimeout in the per-connection goroutine
+	// so stalled/non-TLS clients release their slot promptly.
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		hsCtx, cancel := context.WithTimeout(ctx, readTimeout)
+		err := tlsConn.HandshakeContext(hsCtx)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
+				logger.Debug("livestatus TLS handshake failed", "remote", conn.RemoteAddr().String(), "err", err)
+			}
+			return
+		}
 	}
 
 	// Do not wrap conn in a shared io.LimitedReader under bufio.Reader: read-ahead

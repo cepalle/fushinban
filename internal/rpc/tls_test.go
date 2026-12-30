@@ -181,18 +181,20 @@ func TestTLS_MutualTLSAndAuth(t *testing.T) {
 	if srvTLS.MinVersion < tls.VersionTLS12 {
 		t.Fatalf("expected MinVersion >= TLS 1.2, got %#x", srvTLS.MinVersion)
 	}
-	if srvTLS.ClientAuth != tls.RequireAndVerifyClientCert {
-		t.Fatalf("expected ClientAuth RequireAndVerifyClientCert, got %v", srvTLS.ClientAuth)
+	if srvTLS.ClientAuth != tls.VerifyClientCertIfGiven {
+		t.Fatalf("expected ClientAuth VerifyClientCertIfGiven, got %v", srvTLS.ClientAuth)
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /rpc/ping", func(w http.ResponseWriter, r *http.Request) {
+	RegisterHealthEndpoints(mux, nil)
+	mtlsAuth := DaemonAuthMiddleware(rpcToken, AuthOptions{RequireMTLS: true})
+	mux.Handle("GET /rpc/ping", mtlsAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		WriteJSON(w, http.StatusOK, PingResponse{
 			Info:       domain.DaemonInfo{Name: "broker-1", Role: domain.RoleBroker, Healthy: true},
 			ConfigHash: "sha256:abc123",
 		})
-	})
-	mux.HandleFunc("POST /rpc/retention", func(w http.ResponseWriter, r *http.Request) {
+	})))
+	mux.Handle("POST /rpc/retention", mtlsAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req RetentionRequest
 		if err := DecodeJSON(r, &req); err != nil {
 			WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -204,9 +206,12 @@ func TestTLS_MutualTLSAndAuth(t *testing.T) {
 				{Name: "web-01", State: domain.HostUp},
 			},
 		})
-	})
+	})))
+	mux.Handle("GET /metrics", MetricsHandler(rpcToken, AuthOptions{RequireMTLS: true, MetricsToken: "scrape-secret"}, func() domain.DaemonInfo {
+		return domain.DaemonInfo{Name: "broker-1", Role: domain.RoleBroker, Healthy: true}
+	}))
 
-	srv := httptest.NewUnstartedServer(AuthMiddleware(rpcToken, mux))
+	srv := httptest.NewUnstartedServer(mux)
 	srv.TLS = srvTLS
 	srv.StartTLS()
 	defer srv.Close()
@@ -243,19 +248,71 @@ func TestTLS_MutualTLSAndAuth(t *testing.T) {
 		}
 	})
 
-	t.Run("client without client cert fails TLS handshake", func(t *testing.T) {
+	t.Run("client without client cert succeeds on healthz/readyz but gets 401 on rpc and metrics", func(t *testing.T) {
 		client, err := NewClientWithTLS(rpcToken, 5*time.Second, TLSConfig{
 			CAFile: pki.caFile,
 		})
 		if err != nil {
 			t.Fatalf("NewClientWithTLS failed: %v", err)
 		}
-		_, err = client.Ping(ctx, srv.URL)
-		if err == nil {
-			t.Fatal("expected TLS handshake failure when client presents no certificate")
+		// Kubelet-style HTTPS probes (no client cert, no token) succeed on /healthz and /readyz.
+		probeClient, err := NewClientWithTLS("", 5*time.Second, TLSConfig{CAFile: pki.caFile})
+		if err != nil {
+			t.Fatalf("probe client failed: %v", err)
 		}
-		if strings.Contains(err.Error(), "returned HTTP") {
-			t.Fatalf("expected transport/TLS handshake error, got HTTP error: %v", err)
+		var hBody map[string]string
+		if err := probeClient.GetJSON(ctx, srv.URL+"/healthz", &hBody); err != nil || hBody["status"] != "ok" {
+			t.Fatalf("HTTPS /healthz without client cert failed: body=%+v err=%v", hBody, err)
+		}
+		var rBody map[string]string
+		if err := probeClient.GetJSON(ctx, srv.URL+"/readyz", &rBody); err != nil || rBody["status"] != "ok" {
+			t.Fatalf("HTTPS /readyz without client cert failed: body=%+v err=%v", rBody, err)
+		}
+
+		// RPC route fails closed with HTTP 401 even when valid RPC token is provided.
+		_, err = client.Ping(ctx, srv.URL)
+		if !IsHTTPStatus(err, http.StatusUnauthorized) {
+			t.Fatalf("expected HTTP 401 when client presents no certificate on /rpc/ping, got: %v", err)
+		}
+
+		// /metrics also fails closed with HTTP 401 even with valid MetricsToken when RequireMTLS=true.
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/metrics", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer scrape-secret")
+		resp, err := probeClient.httpClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /metrics failed: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected HTTP 401 on /metrics without client cert when RequireMTLS=true, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("StrictServerTLSConfig rejects client without cert at TLS handshake", func(t *testing.T) {
+		strictTLS, err := serverTLSCfg.StrictServerTLSConfig()
+		if err != nil {
+			t.Fatalf("StrictServerTLSConfig failed: %v", err)
+		}
+		if strictTLS.ClientAuth != tls.RequireAndVerifyClientCert {
+			t.Fatalf("expected RequireAndVerifyClientCert, got %v", strictTLS.ClientAuth)
+		}
+		strictSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			WriteOK(w)
+		}))
+		strictSrv.TLS = strictTLS
+		strictSrv.StartTLS()
+		defer strictSrv.Close()
+
+		client, err := NewClientWithTLS(rpcToken, 5*time.Second, TLSConfig{CAFile: pki.caFile})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = client.Ping(ctx, strictSrv.URL)
+		if err == nil || strings.Contains(err.Error(), "returned HTTP") {
+			t.Fatalf("expected TLS handshake failure without client cert on StrictServerTLSConfig, got: %v", err)
 		}
 	})
 

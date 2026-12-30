@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -15,7 +16,38 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int64, prep *preparedOutput) {
+func validateHostStatus(h domain.HostStatus) error {
+	if h.State < 0 || h.State > 3 {
+		return fmt.Errorf("%w: invalid host state %d", store.ErrValidation, h.State)
+	}
+	if h.StateType != domain.StateSoft && h.StateType != domain.StateHard {
+		return fmt.Errorf("%w: invalid host state_type %d", store.ErrValidation, h.StateType)
+	}
+	if h.BusinessImpact < 0 || h.BusinessImpact > 5 || h.EffectiveBusinessImpact < 0 || h.EffectiveBusinessImpact > 5 {
+		return fmt.Errorf("%w: invalid host business_impact (%d, %d)", store.ErrValidation, h.BusinessImpact, h.EffectiveBusinessImpact)
+	}
+	return nil
+}
+
+func preserveHostColdMetadata(dst *domain.HostStatus, prev domain.HostStatus) {
+	cp := prev.Clone()
+	dst.Alias = cp.Alias
+	dst.Address = cp.Address
+	dst.HostGroups = cp.HostGroups
+	dst.Parents = cp.Parents
+	dst.CheckCommand = cp.CheckCommand
+	dst.EventHandler = cp.EventHandler
+	dst.EventHandlerEnabled = cp.EventHandlerEnabled
+	dst.Notes = cp.Notes
+	dst.NotesURL = cp.NotesURL
+	dst.ActionURL = cp.ActionURL
+	dst.IconImage = cp.IconImage
+	dst.IconImageAlt = cp.IconImageAlt
+	dst.Coords2D = cp.Coords2D
+	dst.CustomVars = cp.CustomVars
+}
+
+func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int64, prep *preparedOutput, hotTickOnly bool) {
 	if prev, ok := s.hostFences[h.Name]; ok && !allowFencedUpdate(prev, epoch, seq) {
 		return
 	}
@@ -23,6 +55,11 @@ func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int
 		h.UpdatedAt = time.Now().UTC()
 	}
 	stored := *h.Clone()
+	if hotTickOnly {
+		if existing, exists := s.hosts[stored.Name]; exists {
+			preserveHostColdMetadata(&stored, existing)
+		}
+	}
 	var p preparedOutput
 	if prep != nil {
 		p = *prep
@@ -68,12 +105,39 @@ func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int
 	s.hostFences[stored.Name] = nextFenceMark(s.hostFences[stored.Name], epoch, seq)
 }
 
-func (s *Store) UpsertHostStatus(_ context.Context, h domain.HostStatus) error {
-	prep := s.prepareHostOutput(h)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.upsertHostWithPreparedLocked(h, 0, 0, &prep)
-	return nil
+func (s *Store) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {
+	if err := checkCtx(ctx); err != nil {
+		return err
+	}
+	if err := validateHostStatus(h); err != nil {
+		return err
+	}
+	for attempt := range 2 {
+		prep := s.prepareHostOutput(h)
+		needDict := prep.hasLongStored && len(prep.longStored.blob) > 0 && prep.longStored.dictID > 0
+		s.stateMu.Lock()
+		if needDict {
+			s.dictMu.RLock()
+			if _, ok := s.outputDicts[prep.longStored.dictID]; !ok {
+				s.dictMu.RUnlock()
+				s.stateMu.Unlock()
+				if s.outputCodec != nil {
+					s.outputCodec.EvictDictionary(prep.longStored.dictID)
+				}
+				if attempt == 0 {
+					continue
+				}
+				return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, prep.longStored.dictID)
+			}
+		}
+		s.upsertHostWithPreparedLocked(h, 0, 0, &prep, false)
+		if needDict {
+			s.dictMu.RUnlock()
+		}
+		s.stateMu.Unlock()
+		return nil
+	}
+	return store.ErrLongOutputDesync
 }
 
 func normalizeHostSort(sortBy string) string {
@@ -168,7 +232,7 @@ func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCurs
 		}
 	}
 
-	s.mu.RLock()
+	s.stateMu.RLock()
 	stubs := make([]hostSortStub, 0, min(len(s.hosts), 1024))
 	for name, h := range s.hosts {
 		if hasStateFilter && h.State != filterState {
@@ -196,7 +260,9 @@ func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCurs
 				}
 			}
 		}
-		total++
+		if !f.SkipCount {
+			total++
+		}
 		if hasCursor {
 			stubHost := domain.HostStatus{
 				Name:                    name,
@@ -214,8 +280,11 @@ func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCurs
 			sev:    hostStateSeverity(h.State),
 		})
 	}
+	if f.SkipCount {
+		total = -1
+	}
 	if len(stubs) == 0 {
-		s.mu.RUnlock()
+		s.stateMu.RUnlock()
 		return nil, total, false
 	}
 	sort.Slice(stubs, func(i, j int) bool {
@@ -243,7 +312,7 @@ func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCurs
 		start = 0
 	}
 	if start >= len(stubs) {
-		s.mu.RUnlock()
+		s.stateMu.RUnlock()
 		return nil, total, false
 	}
 	end := len(stubs)
@@ -271,7 +340,7 @@ func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCurs
 		}
 		out = append(out, cp)
 	}
-	s.mu.RUnlock()
+	s.stateMu.RUnlock()
 
 	for i := range pendingLong {
 		if i < len(out) && pendingLong[i].isStored() {
@@ -281,17 +350,27 @@ func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCurs
 	return out, total, hasMore
 }
 
-func (s *Store) ListHosts(_ context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
+func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
 	out, _, _ := s.selectHostsPage(f, false, hostCursor{})
 	return out, nil
 }
 
-func (s *Store) ListHostsPage(_ context.Context, f store.HostFilter) ([]domain.HostStatus, int, error) {
+func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, int, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, 0, err
+	}
+	f.SkipCount = false
 	out, total, _ := s.selectHostsPage(f, false, hostCursor{})
 	return out, total, nil
 }
 
-func (s *Store) ListHostsKeyset(_ context.Context, f store.HostFilter) ([]domain.HostStatus, string, int, error) {
+func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, string, int, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, "", 0, err
+	}
 	sortKey := normalizeHostSort(f.Sort)
 	var (
 		hasCursor bool
@@ -313,15 +392,76 @@ func (s *Store) ListHostsKeyset(_ context.Context, f store.HostFilter) ([]domain
 	return out, nextCursor, total, nil
 }
 
-func (s *Store) GetHost(_ context.Context, name string) (*domain.HostStatus, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Store) GetHost(ctx context.Context, name string) (*domain.HostStatus, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	s.stateMu.RLock()
 	h, ok := s.hosts[name]
 	if !ok {
+		s.stateMu.RUnlock()
 		return nil, store.ErrNotFound
 	}
-	cp := s.materializeHostLocked(h, false)
+	cp := *h.Clone()
+	cp.Output = s.materializeHostOutputLocked(name, h.Output)
+	sl := s.hostLongOutputs[name]
+	s.stateMu.RUnlock()
+	if sl.isStored() {
+		cp.LongOutput = s.decodeStoredLong(sl)
+	}
 	return &cp, nil
+}
+
+func (s *Store) GetHostsByNames(ctx context.Context, names []string, omitLongOutput bool) ([]domain.HostStatus, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, err
+	}
+	if len(names) == 0 {
+		return nil, nil
+	}
+	uniq := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		if _, dup := seen[n]; dup {
+			continue
+		}
+		seen[n] = struct{}{}
+		uniq = append(uniq, n)
+	}
+	sort.Strings(uniq)
+
+	s.stateMu.RLock()
+	out := make([]domain.HostStatus, 0, len(uniq))
+	var pendingLong []storedLongOutput
+	if !omitLongOutput {
+		pendingLong = make([]storedLongOutput, 0, len(uniq))
+	}
+	for _, name := range uniq {
+		h, ok := s.hosts[name]
+		if !ok {
+			continue
+		}
+		cp := *h.Clone()
+		cp.Output = s.materializeHostOutputLocked(name, h.Output)
+		if omitLongOutput {
+			cp.LongOutput = ""
+		} else {
+			sl := s.hostLongOutputs[name]
+			if sl.isStored() {
+				cp.LongOutput = ""
+			}
+			pendingLong = append(pendingLong, sl)
+		}
+		out = append(out, cp)
+	}
+	s.stateMu.RUnlock()
+
+	for i := range pendingLong {
+		if pendingLong[i].isStored() {
+			out[i].LongOutput = s.decodeStoredLong(pendingLong[i])
+		}
+	}
+	return out, nil
 }
 
 func parseSubgraphRef(ref string) (hostName, svcDesc string, isSvc bool) {
@@ -342,15 +482,18 @@ func parseSubgraphRef(ref string) (hostName, svcDesc string, isSvc bool) {
 	return trimmed, "", false
 }
 
-func (s *Store) ListImpactSubgraph(_ context.Context, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
+func (s *Store) ListImpactSubgraph(ctx context.Context, root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, nil, err
+	}
 	if maxNodes <= 0 {
 		maxNodes = 200
 	} else if maxNodes > 1000 {
 		maxNodes = 1000
 	}
 
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
 
 	if strings.TrimSpace(root) == "" {
 		hosts := s.listTopImpactSubgraphLocked(maxNodes)
