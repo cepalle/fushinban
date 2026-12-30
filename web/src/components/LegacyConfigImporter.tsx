@@ -135,11 +135,9 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
   };
 
   const removeUploadedFile = (name: string) => {
-    setUploadedFiles((prev) => {
-      const copy = { ...prev };
-      delete copy[name];
-      return copy;
-    });
+    setUploadedFiles((prev) =>
+      Object.fromEntries(Object.entries(prev).filter(([k]) => k !== name)),
+    );
   };
 
   const runConvert = async (apply: boolean) => {
@@ -165,8 +163,9 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
       const res = await api.migrateConfig(payload);
       setReport(res.report);
       if (res.applied) {
+        const destPath = res.path || targetPath.trim() || 'packs/imported-legacy.cfg';
         setSuccessMsg(
-          `Imported converted configuration into ${res.path} & hot-reloaded Arbiter${res.config_hash ? ` (hash ${res.config_hash})` : ''}.`,
+          `Imported converted configuration into ${destPath} & hot-reloaded Arbiter${res.config_hash ? ` (hash ${res.config_hash})` : ''}.`,
         );
         void qc.invalidateQueries({ queryKey: ['config'] });
         void qc.invalidateQueries({ queryKey: ['config-files'] });
@@ -216,7 +215,9 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
             type="file"
             multiple
             accept=".cfg"
-            onChange={handleFileUpload}
+            onChange={(e) => {
+              void handleFileUpload(e);
+            }}
             className="hidden"
             aria-label="Upload legacy cfg files"
           />
@@ -297,7 +298,9 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
             <button
               type="button"
               disabled={busy || (uploadedNames.length === 0 && !content.trim())}
-              onClick={() => runConvert(false)}
+              onClick={() => {
+                void runConvert(false);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
             >
               <ArrowRightLeft className="h-3.5 w-3.5" /> Analyze &amp; Convert
@@ -353,7 +356,11 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                   }`}
                 >
                   {report.validation.valid ? <CheckCircle2 className="h-3.5 w-3.5" /> : <XCircle className="h-3.5 w-3.5" />}
-                  {report.validation.valid ? `Valid · ${report.validation.hash}` : `${report.validation.errors?.length ?? 0} error(s)`}
+                  {report.validation.valid
+                    ? report.validation.hash
+                      ? `Valid · ${report.validation.hash}`
+                      : 'Valid'
+                    : `${report.validation.errors?.length ?? 0} error(s)`}
                 </span>
                 <span className="rounded-md bg-slate-200 dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px]">
                   {report.conversions.length} conversions
@@ -418,7 +425,9 @@ export const LegacyConfigImporter: React.FC<{ user: AuthUser }> = ({ user }) => 
                   <button
                     type="button"
                     disabled={busy || !report.validation.valid}
-                    onClick={() => runConvert(true)}
+                    onClick={() => {
+                      void runConvert(true);
+                    }}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
                   >
                     <Upload className="h-3.5 w-3.5" /> Import into Live Arbiter

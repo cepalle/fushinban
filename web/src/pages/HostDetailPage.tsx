@@ -42,7 +42,7 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     refetchInterval,
   });
 
-  const metric = selectedMetric || data?.metrics?.[0] || '';
+  const metric = selectedMetric || data?.metrics[0] || '';
   const {
     data: perf,
     isError: perfIsError,
@@ -168,9 +168,9 @@ export const HostDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 hostName={h.name}
                 canOperate={canOperate}
                 acknowledged={h.acknowledged}
-                acknowledgements={data.acknowledgements ?? []}
-                downtimes={data.downtimes ?? []}
-                comments={data.comments ?? []}
+                acknowledgements={data.acknowledgements}
+                downtimes={data.downtimes}
+                comments={data.comments}
                 onRefresh={refresh}
               />
 

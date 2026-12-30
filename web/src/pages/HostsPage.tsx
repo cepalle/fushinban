@@ -69,7 +69,7 @@ export const HostsPage: React.FC = () => {
     pages,
     getKey: getHostKey,
     resetKey: JSON.stringify([debouncedQ, state, unhandled]),
-    hasNextPage: Boolean(hasNextPage),
+    hasNextPage,
     isFetchingNextPage,
     isFetchNextPageError,
     error,

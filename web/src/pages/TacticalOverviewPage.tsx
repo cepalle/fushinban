@@ -9,6 +9,12 @@ import { useFallbackRefetchInterval, useStreamEvents } from '../api/sse';
 import { BusinessImpactBar, StateBadge } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 
+function readStringField(data: unknown, key: string): string | undefined {
+  if (typeof data !== 'object' || data === null) return undefined;
+  const value: unknown = Reflect.get(data, key);
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 /**
  * Isolated subscriber to live SSE events so incoming brok frames only re-render
  * this panel instead of TacticalOverviewPage or the root AppShell.
@@ -28,27 +34,32 @@ const LiveBrokStreamPanel: React.FC = () => {
             Listening for Scheduler events…
           </div>
         ) : (
-          events.slice(0, 14).map((ev, i) => (
-            <div
-              key={`${ev.timestamp}-${i}`}
-              className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-xs"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
-                  {ev.type}
-                </span>
-                <span className="font-mono text-[10px] text-slate-500 tabular-nums">
-                  {new Date(ev.timestamp).toLocaleTimeString()}
-                </span>
+          events.slice(0, 14).map((ev, i) => {
+            const target =
+              readStringField(ev.data, 'name') ??
+              readStringField(ev.data, 'host_name') ??
+              ev.source;
+            const description = readStringField(ev.data, 'description');
+            return (
+              <div
+                key={`${ev.timestamp}-${i}`}
+                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 px-3 py-2 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
+                    {ev.type}
+                  </span>
+                  <span className="font-mono text-[10px] text-slate-500 tabular-nums">
+                    {new Date(ev.timestamp).toLocaleTimeString()}
+                  </span>
+                </div>
+                <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                  {target}
+                  {description ? ` / ${description}` : ''}
+                </div>
               </div>
-              <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                {(ev.data?.name as string | undefined) ||
-                  (ev.data?.host_name as string | undefined) ||
-                  ev.source}
-                {ev.data?.description ? ` / ${String(ev.data.description)}` : ''}
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
       </div>
     </div>
@@ -166,7 +177,7 @@ export const TacticalOverviewPage: React.FC = () => {
                   </Link>
                 </div>
 
-                {!ov.top_impacts || ov.top_impacts.length === 0 ? (
+                {ov.top_impacts.length === 0 ? (
                   <div className="py-10 text-center text-sm text-emerald-500 dark:text-emerald-400">
                     All systems healthy — zero active root problems.
                   </div>

@@ -42,7 +42,7 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     refetchInterval,
   });
 
-  const metric = selectedMetric || data?.metrics?.[0] || '';
+  const metric = selectedMetric || data?.metrics[0] || '';
   const {
     data: perf,
     isError: perfIsError,
@@ -196,9 +196,9 @@ export const ServiceDetailPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 serviceDesc={s.description}
                 canOperate={canOperate}
                 acknowledged={s.acknowledged}
-                acknowledgements={data.acknowledgements ?? []}
-                downtimes={data.downtimes ?? []}
-                comments={data.comments ?? []}
+                acknowledgements={data.acknowledgements}
+                downtimes={data.downtimes}
+                comments={data.comments}
                 onRefresh={refresh}
               />
 

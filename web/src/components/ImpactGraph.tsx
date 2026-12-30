@@ -651,7 +651,7 @@ export const ImpactGraph: React.FC<Props> = ({ data, filter, onFilterChange }) =
       } else {
         const hit = hitTest(ev.clientX, ev.clientY);
         if (hit) {
-          navigate(nodeLink(hit));
+          void navigate(nodeLink(hit));
         }
       }
     };

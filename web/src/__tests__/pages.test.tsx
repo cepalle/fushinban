@@ -90,8 +90,14 @@ describe('UsersPage (Users & RBAC)', () => {
     expect(listSpy).toHaveBeenCalled();
     expect(screen.getByText('On-Call Operator')).toBeInTheDocument();
 
+    const requireRow = (label: string): HTMLTableRowElement => {
+      const row = screen.getByText(label).closest('tr');
+      if (!row) throw new Error(`Expected table row for ${label}`);
+      return row;
+    };
+
     // Self delete button is disabled
-    const adminRow = screen.getByText('Cluster Admin').closest('tr')!;
+    const adminRow = requireRow('Cluster Admin');
     expect(within(adminRow).getByRole('button', { name: /Delete/i })).toBeDisabled();
 
     // Create new user modal enforces minLength=8 and maxLength=72 on password inputs
@@ -116,7 +122,7 @@ describe('UsersPage (Users & RBAC)', () => {
     });
 
     // Edit operator user without resetting password; reset input also enforces 8..72 bounds
-    const opsRow = screen.getByText('On-Call Operator').closest('tr')!;
+    const opsRow = requireRow('On-Call Operator');
     fireEvent.click(within(opsRow).getByRole('button', { name: /Edit/i }));
     const editDialog = screen.getByRole('dialog');
     const editPwd = within(editDialog).getByLabelText(/Reset Password/i);
@@ -134,7 +140,7 @@ describe('UsersPage (Users & RBAC)', () => {
     });
 
     // Delete viewer user via confirmation modal
-    const viewerRow = screen.getByText('Read Only').closest('tr')!;
+    const viewerRow = requireRow('Read Only');
     fireEvent.click(within(viewerRow).getByRole('button', { name: /Delete/i }));
     const deleteDialog = screen.getByRole('dialog');
     fireEvent.click(within(deleteDialog).getByRole('button', { name: 'Confirm Delete' }));

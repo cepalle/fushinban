@@ -337,7 +337,8 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
 
       expect(ticketSpy).toHaveBeenCalledTimes(2);
       expect(MockEventSource.instances).toHaveLength(1);
-      const activeES = MockEventSource.instances[0]!;
+      const activeES = MockEventSource.instances[0];
+      if (!activeES) throw new Error('Expected active EventSource instance');
       expect(activeES.url).toBe('/api/v1/stream?ticket=fresh-ticket');
 
       // Resolving the stale ticket from epoch 1 must NOT replace or close activeES
@@ -385,7 +386,8 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
 
       expect(ticketSpy).toHaveBeenCalledTimes(1);
       expect(MockEventSource.instances).toHaveLength(1);
-      const es = MockEventSource.instances[0]!;
+      const es = MockEventSource.instances[0];
+      if (!es) throw new Error('Expected EventSource instance');
       expect(es.url).toBe('/api/v1/stream?ticket=single-use-xyz');
       expect(es.url).not.toContain('token=');
       expect(es.withCredentials).toBe(true);
@@ -495,7 +497,8 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
 
       liveStreamStore.start(qc);
       await vi.advanceTimersByTimeAsync(0);
-      const es1 = MockEventSource.instances[0]!;
+      const es1 = MockEventSource.instances[0];
+      if (!es1) throw new Error('Expected first EventSource instance');
       es1.emit(
         'update',
         JSON.stringify({
@@ -519,7 +522,8 @@ describe('SSE store, cache patching, ticket auth, 401 stop, and backoff', () => 
       // Re-open and trigger session_expired (handleUnauthorized)
       liveStreamStore.start(qc);
       await vi.advanceTimersByTimeAsync(0);
-      const es2 = MockEventSource.instances[1]!;
+      const es2 = MockEventSource.instances[1];
+      if (!es2) throw new Error('Expected second EventSource instance');
       es2.emit(
         'update',
         JSON.stringify({
@@ -664,14 +668,23 @@ describe('HostsPage pagination, virtualization & 250ms debounced search', () => 
     const page1Hosts = Array.from({ length: 120 }, (_, i) => makeHost(i + 1));
     const page2Hosts = [makeHost(121), makeHost(122)];
 
-    const hostsSpy = vi.spyOn(api, 'hostsPage').mockImplementation(async (params) => {
+    const hostsSpy = vi.spyOn(api, 'hostsPage').mockImplementation((params) => {
       if (params?.cursor === 'cur-page-2') {
-        return { items: page2Hosts, total: 122, limit: 100 };
+        return Promise.resolve({ items: page2Hosts, total: 122, limit: 100 });
       }
       if (params?.q === 'web-edge') {
-        return { items: [makeHost(1, { name: 'web-edge-01' })], total: 1, limit: 100 };
+        return Promise.resolve({
+          items: [makeHost(1, { name: 'web-edge-01' })],
+          total: 1,
+          limit: 100,
+        });
       }
-      return { items: page1Hosts, total: 122, limit: 100, next_cursor: 'cur-page-2' };
+      return Promise.resolve({
+        items: page1Hosts,
+        total: 122,
+        limit: 100,
+        next_cursor: 'cur-page-2',
+      });
     });
 
     renderWithProviders(<HostsPage />);
@@ -890,8 +903,11 @@ describe('ConfigFileEditor RFC 7807 422 ProblemDetails & optimistic locking', ()
 
     const saveCall = fetchMock.mock.calls.find(([url, init]) => url === '/api/v1/config/file' && init?.method === 'PUT');
     expect(saveCall).toBeDefined();
-    const sentBody = JSON.parse(String(saveCall?.[1]?.body)) as { expected_sha256?: string };
-    expect(sentBody.expected_sha256).toBe('sha-orig-12345678');
+    const rawBody = saveCall?.[1]?.body;
+    expect(typeof rawBody).toBe('string');
+    if (typeof rawBody !== 'string') throw new Error('Expected JSON string request body');
+    const sentBody: unknown = JSON.parse(rawBody);
+    expect(sentBody).toEqual(expect.objectContaining({ expected_sha256: 'sha-orig-12345678' }));
   });
 
   it('renders admin-required message for non-admin users and sends expected_sha256 on delete', async () => {
@@ -1012,14 +1028,15 @@ describe('PerfdataChart useId + rollup bands, LoginPage, CommandModals a11y, Hos
 
     // Adaptive Y bounds: high-baseline 94..98 series should not clamp min tick down to 0
     const yTickTexts = Array.from(container.querySelectorAll('text[text-anchor="end"]'))
-      .map((el) => el.textContent?.trim() ?? '')
+      .map((el) => el.textContent.trim())
       .filter((t) => /^\d+(\.\d+)?$/.test(t))
       .map(Number);
     expect(yTickTexts.length).toBeGreaterThan(0);
     expect(Math.min(...yTickTexts)).toBeGreaterThan(90);
 
     // Hovering with null min/max must not crash
-    const svg = container.querySelector('svg')!;
+    const svg = container.querySelector('svg');
+    if (!svg) throw new Error('Expected chart SVG element');
     vi.spyOn(svg, 'getBoundingClientRect').mockReturnValue({
       left: 0,
       top: 0,
@@ -1115,7 +1132,7 @@ describe('PerfdataChart useId + rollup bands, LoginPage, CommandModals a11y, Hos
       expect(screen.getByRole('button', { name: r })).toBeInTheDocument();
     }
 
-    await act(async () => {
+    act(() => {
       fireEvent.click(screen.getByRole('button', { name: '30d' }));
     });
     await waitFor(() => {
@@ -1125,15 +1142,17 @@ describe('PerfdataChart useId + rollup bands, LoginPage, CommandModals a11y, Hos
 
   it('HostDetailPage resets selectedMetric when route param name changes', async () => {
     const { Link } = await import('react-router-dom');
-    vi.spyOn(api, 'hostDetail').mockImplementation(async (name) => ({
-      host: makeHost(1, { name }),
-      services: [],
-      acknowledgements: [],
-      downtimes: [],
-      comments: [],
-      history: [],
-      metrics: name === 'web-01' ? ['rta', 'cpu_pct'] : ['pg_conn'],
-    }));
+    vi.spyOn(api, 'hostDetail').mockImplementation((name) =>
+      Promise.resolve({
+        host: makeHost(1, { name }),
+        services: [],
+        acknowledgements: [],
+        downtimes: [],
+        comments: [],
+        history: [],
+        metrics: name === 'web-01' ? ['rta', 'cpu_pct'] : ['pg_conn'],
+      }),
+    );
     const perfSpy = vi.spyOn(api, 'perfdata').mockResolvedValue({
       metric: 'rta',
       metrics: ['rta'],

@@ -149,6 +149,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "413":
           $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
         "429":
           $ref: "#/components/responses/TooManyRequests"
         "500":
@@ -333,15 +335,7 @@ paths:
           content:
             application/json:
               schema:
-                type: object
-                required: [authenticated]
-                properties:
-                  authenticated:
-                    type: boolean
-                  user:
-                    oneOf:
-                      - $ref: "#/components/schemas/UserSummary"
-                      - type: "null"
+                $ref: "#/components/schemas/SessionResponse"
         "429":
           $ref: "#/components/responses/TooManyRequests"
 
@@ -629,6 +623,12 @@ paths:
           required: true
           schema:
             type: string
+        - name: include_long_output
+          in: query
+          description: Include full long_output field on nested services in host detail response (omitted by default)
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Host status and related operational records
@@ -864,6 +864,7 @@ paths:
             type: string
             enum:
               - state
+              - state_history
               - notification
               - notifications
               - audit
@@ -892,7 +893,7 @@ paths:
         - $ref: "#/components/parameters/EnvelopeParam"
       responses:
         "200":
-          description: History entries matching the selected type (bare array or PaginatedResponse when envelope=true)
+          description: History entries matching the selected type (bare array or PaginatedHistoryResponse when envelope=true)
           headers:
             X-Next-Cursor:
               $ref: "#/components/headers/XNextCursor"
@@ -909,7 +910,7 @@ paths:
                   - type: array
                     items:
                       $ref: "#/components/schemas/AuditEntry"
-                  - $ref: "#/components/schemas/PaginatedResponse"
+                  - $ref: "#/components/schemas/PaginatedHistoryResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -1672,7 +1673,9 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [ok, dict_id]
+                required:
+                  - ok
+                  - dict_id
                 properties:
                   ok:
                     type: boolean
@@ -2344,6 +2347,12 @@ components:
         application/problem+json:
           schema:
             $ref: "#/components/schemas/ProblemDetails"
+    UnsupportedMediaType:
+      description: Unsupported request Content-Type header
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
     ValidationError:
       description: Configuration validation or reload failed
       content:
@@ -2509,6 +2518,8 @@ components:
       allOf:
         - $ref: "#/components/schemas/PaginatedResponse"
         - type: object
+          required:
+            - items
           properties:
             items:
               type: array
@@ -2519,6 +2530,8 @@ components:
       allOf:
         - $ref: "#/components/schemas/PaginatedResponse"
         - type: object
+          required:
+            - items
           properties:
             items:
               type: array
@@ -2529,11 +2542,34 @@ components:
       allOf:
         - $ref: "#/components/schemas/PaginatedResponse"
         - type: object
+          required:
+            - items
           properties:
             items:
               type: array
               items:
                 $ref: "#/components/schemas/ProblemSummary"
+
+    PaginatedHistoryResponse:
+      type: object
+      description: Keyset paginated history response envelope returned when `?envelope=true` (omits `total`)
+      required:
+        - items
+        - limit
+      properties:
+        items:
+          type: array
+          items:
+            oneOf:
+              - $ref: "#/components/schemas/StateHistoryEntry"
+              - $ref: "#/components/schemas/NotificationLogEntry"
+              - $ref: "#/components/schemas/AuditEntry"
+        total:
+          type: integer
+        limit:
+          type: integer
+        next_cursor:
+          type: string
 
     HostState:
       type: integer
@@ -3574,6 +3610,19 @@ components:
         user:
           $ref: "#/components/schemas/UserSummary"
 
+    SessionResponse:
+      type: object
+      required:
+        - authenticated
+        - user
+      properties:
+        authenticated:
+          type: boolean
+        user:
+          oneOf:
+            - $ref: "#/components/schemas/UserSummary"
+            - type: "null"
+
     CreateUserRequest:
       type: object
       required:
@@ -3694,7 +3743,6 @@ components:
           type: integer
         output_dict_count:
           type: integer
-          format: int64
         output_encode_standalone_total:
           type: integer
           format: int64

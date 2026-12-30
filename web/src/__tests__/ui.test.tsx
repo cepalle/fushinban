@@ -149,7 +149,7 @@ describe('api client & error handling', () => {
     const firstCall = fetchMock.mock.calls[0];
     expect(firstCall?.[0]).toBe('/api/v1/hosts');
     expect(firstCall?.[1]?.credentials).toBe('include');
-    expect((firstCall?.[1]?.headers as Headers).get('Authorization')).toBe('Bearer tok-123');
+    expect(new Headers(firstCall?.[1]?.headers).get('Authorization')).toBe('Bearer tok-123');
     expect(getBearerToken()).toBeNull();
     expect(getSessionUser()).toBeNull();
     expect(unauthEvents).toHaveLength(1);

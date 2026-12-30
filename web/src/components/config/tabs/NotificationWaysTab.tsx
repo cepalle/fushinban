@@ -31,7 +31,7 @@ export const NotificationWaysTab: React.FC<{ items: NotificationWay[] }> = ({ it
           {nw.alias && <div className="truncate text-[11px] text-slate-500">{nw.alias}</div>}
         </td>
         <td className="px-4 py-2.5">
-          <BusinessImpactBar value={nw.min_business_impact ?? 0} />
+          <BusinessImpactBar value={nw.min_business_impact} />
         </td>
         <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">
           <div>H: {nw.host_notification_period || '—'}</div>

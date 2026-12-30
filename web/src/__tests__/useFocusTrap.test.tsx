@@ -38,7 +38,7 @@ describe('useFocusTrap', () => {
     const origOffsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetParent');
     Object.defineProperty(HTMLElement.prototype, 'offsetParent', {
       configurable: true,
-      get() {
+      get(this: HTMLElement) {
         return this.textContent === 'Hidden Offscreen' ? null : document.body;
       },
     });
@@ -76,7 +76,7 @@ describe('useFocusTrap', () => {
       if (origOffsetParent) {
         Object.defineProperty(HTMLElement.prototype, 'offsetParent', origOffsetParent);
       } else {
-        delete (HTMLElement.prototype as { offsetParent?: unknown }).offsetParent;
+        Reflect.deleteProperty(HTMLElement.prototype, 'offsetParent');
       }
     }
   });
@@ -85,7 +85,7 @@ describe('useFocusTrap', () => {
     const origOffsetParent = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetParent');
     Object.defineProperty(HTMLElement.prototype, 'offsetParent', {
       configurable: true,
-      get() {
+      get(this: HTMLElement) {
         return this.textContent === 'Hidden Offscreen' ? null : document.body;
       },
     });
@@ -115,7 +115,7 @@ describe('useFocusTrap', () => {
       if (origOffsetParent) {
         Object.defineProperty(HTMLElement.prototype, 'offsetParent', origOffsetParent);
       } else {
-        delete (HTMLElement.prototype as { offsetParent?: unknown }).offsetParent;
+        Reflect.deleteProperty(HTMLElement.prototype, 'offsetParent');
       }
     }
   });

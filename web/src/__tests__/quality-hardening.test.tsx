@@ -62,13 +62,15 @@ describe('ConfigFileEditor hardening', () => {
         { path: 'b.cfg', sha256: '22222222', size: 10, updated_at: '2026-01-01T00:00:00Z' },
       ],
     });
-    vi.spyOn(api, 'getConfigFile').mockImplementation(async (path: string) => ({
-      path,
-      content: `# ${path}`,
-      sha256: path === 'a.cfg' ? '11111111' : '22222222',
-      size: 10,
-      updated_at: '2026-01-01T00:00:00Z',
-    }));
+    vi.spyOn(api, 'getConfigFile').mockImplementation((path: string) =>
+      Promise.resolve({
+        path,
+        content: `# ${path}`,
+        sha256: path === 'a.cfg' ? '11111111' : '22222222',
+        size: 10,
+        updated_at: '2026-01-01T00:00:00Z',
+      }),
+    );
     vi.spyOn(api, 'listConfigRevisions').mockResolvedValue([]);
 
     renderWithProviders(<ConfigFileEditor user={adminUser} />);

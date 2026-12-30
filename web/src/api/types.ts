@@ -1,590 +1,174 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-export type ObjectType = 'host' | 'service';
-export type UserRole = 'admin' | 'operator' | 'viewer';
+import type { components, paths } from './openapi.generated';
 
-export interface AuthUser {
-  id: number;
-  username: string;
-  role: UserRole;
-  display_name: string;
-  auth_source?: string;
-  oidc_issuer?: string;
-  oidc_subject?: string;
-  created_at?: string;
-  updated_at?: string;
-}
+type Schemas = components['schemas'];
+type MakeOptional<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
 
-export interface LoginResponse {
-  token?: string;
-  expires_at?: string | null;
+export type ObjectType = Schemas['ObjectType'];
+export type UserRole = Schemas['User']['role'];
+export type HostState = Schemas['HostState'];
+export type ServiceState = Schemas['ServiceState'];
+export type StateType = Schemas['StateType'];
+export type DaemonRole = Schemas['DaemonRole'];
+export type DaemonStats = Schemas['DaemonStats'];
+export type ImpactGraphEdgeKind = Schemas['ImpactGraphEdge']['kind'];
+export type MigrationSeverity = Schemas['MigrationItem']['severity'];
+
+/**
+ * Console/API user returned by both session endpoints (`UserSummary`) and
+ * admin user-management endpoints (`User`).
+ */
+export type AuthUser = Schemas['UserSummary'] &
+  Partial<Omit<Schemas['User'], keyof Schemas['UserSummary']>>;
+
+export type LoginResponse = Omit<Schemas['LoginResponse'], 'user'> & {
   user: AuthUser;
-}
+};
 
-export interface StreamTicketResponse {
-  ticket: string;
-  expires_at?: string | null;
-}
+export type SessionResponse = Omit<Schemas['SessionResponse'], 'user'> & {
+  user: AuthUser | null;
+};
 
-export interface CommandOkResponse {
-  ok: boolean;
-}
+export type StreamTicketResponse = Schemas['StreamTicketResponse'];
 
-export interface PaginatedResponse<T> {
+export type CommandOkResponse = Schemas['OkResponse'];
+
+export type PaginatedResponse<T> = Omit<Schemas['PaginatedResponse'], 'items'> & {
   items: T[];
-  total: number;
-  limit: number;
-  next_cursor?: string;
-}
+};
 
-export interface ProblemDetails {
-  type?: string;
-  title?: string;
-  status: number;
-  detail: string;
-  code?: string;
-  request_id?: string;
+export type ValidationIssue = MakeOptional<Schemas['ValidationIssue'], 'severity' | 'object'>;
+
+export type ProblemDetails = Omit<
+  MakeOptional<Schemas['ProblemDetails'], 'type' | 'title'>,
+  'errors'
+> & {
   errors?: ValidationIssue[];
-}
+};
 
-export interface CreateUserRequest {
-  username: string;
-  password: string;
-  role: UserRole;
-  display_name: string;
-}
+export type CreateUserRequest = Schemas['CreateUserRequest'];
 
-export interface UpdateUserRequest {
-  role?: UserRole;
-  display_name?: string;
-  password?: string;
-}
+export type UpdateUserRequest = Schemas['UpdateUserRequest'];
 
-export interface DiscoveryHostResult {
-  address: string;
-  hostname: string;
-  open_ports: number[];
-  http_title?: string;
-  matched_rules?: string[];
-  host_template?: string;
-  suggested_groups?: string[];
-  suggested_services?: string[];
-}
+export type DiscoveryHostResult = Schemas['DiscoveryHostResult'];
 
-export interface DiscoveryRun {
-  id: string;
-  targets: string;
-  ports: number[];
-  triggered_by: string;
-  started_at: string;
-  completed_at: string;
-  hosts_found: number;
-  results: DiscoveryHostResult[];
-  generated_cfg: string;
-}
+export type DiscoveryRun = Schemas['DiscoveryRun'];
 
-export interface DiscoveryScanRequest {
-  targets: string;
-  ports?: number[];
-  timeout_ms?: number;
-}
+export type DiscoveryScanRequest = Schemas['DiscoveryScanRequest'];
 
-export interface PerfMetric {
-  label: string;
-  value: number;
-  uom?: string;
-  warn?: number | null;
-  crit?: number | null;
-  min?: number | null;
-  max?: number | null;
-  warn_raw?: string;
-  crit_raw?: string;
-}
+export type PerfMetric = Schemas['PerfMetric'];
 
-export interface HostStatus {
-  name: string;
-  alias: string;
-  address: string;
-  realm: string;
-  host_groups?: string[];
-  parents?: string[];
-  state: number; // 0=UP 1=DOWN 2=UNREACHABLE 3=PENDING
-  state_type: number; // 0=SOFT 1=HARD
-  attempt: number;
-  max_attempts: number;
-  output: string;
-  long_output?: string;
-  perfdata?: PerfMetric[];
-  perfdata_raw?: string;
-  latency_ms: number;
-  execution_time_ms: number;
-  last_check?: string | null;
-  next_check?: string | null;
-  last_state_change?: string | null;
-  last_hard_state_change?: string | null;
-  last_hard_state?: number;
-  last_notification?: string | null;
-  notification_number?: number;
-  problem_started_at?: string | null;
-  flapping: boolean;
-  percent_state_change: number;
-  state_history?: number[];
-  acknowledged: boolean;
-  in_downtime: boolean;
-  downtime_depth?: number;
-  active_checks_enabled: boolean;
-  passive_checks_enabled: boolean;
-  notifications_enabled: boolean;
-  business_impact: number;
-  effective_business_impact: number;
-  is_problem: boolean;
-  is_impact: boolean;
-  source_problems?: string[];
-  impacts?: string[];
-  check_command?: string;
-  event_handler?: string;
-  event_handler_enabled?: boolean;
-  active_modulations?: string[];
-  notes?: string;
-  notes_url?: string;
-  action_url?: string;
-  icon_image?: string;
-  icon_image_alt?: string;
-  coords_2d?: string;
-  scheduler_name?: string;
-  custom_vars?: Record<string, string>;
-  updated_at: string;
-}
+export type HostStatus = MakeOptional<
+  Schemas['HostStatus'],
+  'last_hard_state' | 'notification_number' | 'downtime_depth' | 'event_handler_enabled'
+>;
 
-export interface ServiceStatus {
-  host_name: string;
-  description: string;
-  display_name: string;
-  realm: string;
-  service_groups?: string[];
-  state: number; // 0=OK 1=WARNING 2=CRITICAL 3=UNKNOWN 4=PENDING
+export type ServiceStatus = MakeOptional<
+  Schemas['ServiceStatus'],
+  'last_hard_state' | 'notification_number' | 'downtime_depth' | 'event_handler_enabled'
+>;
+
+export type ProblemSummary = Schemas['ProblemSummary'];
+
+export type OverviewStats = Schemas['OverviewStats'];
+
+export type DaemonInfo = Schemas['DaemonInfo'];
+
+export type TopologySnapshot = Schemas['TopologySnapshot'];
+
+export type ImpactGraphNode = Schemas['ImpactGraphNode'];
+
+export type ImpactGraphEdge = Schemas['ImpactGraphEdge'];
+
+export type ImpactGraphData = Schemas['ImpactGraphResponse'];
+
+export type PerfdataPoint = Schemas['PerfdataPoint'];
+
+export type PerfdataResponse = Schemas['PerfdataResponse'];
+
+export type Downtime = Schemas['Downtime'];
+
+export type Acknowledgement = Schemas['Acknowledgement'];
+
+export type Comment = Schemas['Comment'];
+
+export type StateHistoryEntry = Omit<Schemas['StateHistoryEntry'], 'state_type'> & {
   state_type: number;
-  attempt: number;
-  max_attempts: number;
-  output: string;
-  long_output?: string;
-  perfdata?: PerfMetric[];
-  perfdata_raw?: string;
-  latency_ms: number;
-  execution_time_ms: number;
-  last_check?: string | null;
-  next_check?: string | null;
-  last_state_change?: string | null;
-  last_hard_state_change?: string | null;
-  last_hard_state?: number;
-  last_notification?: string | null;
-  notification_number?: number;
-  problem_started_at?: string | null;
-  flapping: boolean;
-  percent_state_change: number;
-  state_history?: number[];
-  acknowledged: boolean;
-  in_downtime: boolean;
-  downtime_depth?: number;
-  active_checks_enabled: boolean;
-  passive_checks_enabled: boolean;
-  notifications_enabled: boolean;
-  business_impact: number;
-  effective_business_impact: number;
-  is_problem: boolean;
-  is_impact: boolean;
-  source_problems?: string[];
-  impacts?: string[];
-  bp_rule?: string;
-  bp_explanation?: string;
-  check_command?: string;
-  event_handler?: string;
-  event_handler_enabled?: boolean;
-  active_modulations?: string[];
-  notes?: string;
-  notes_url?: string;
-  action_url?: string;
-  icon_image?: string;
-  icon_image_alt?: string;
-  coords_2d?: string;
-  scheduler_name?: string;
-  custom_vars?: Record<string, string>;
-  updated_at: string;
-}
+};
 
-export interface ProblemSummary {
-  object_type: ObjectType;
-  host_name: string;
-  service_desc?: string;
-  state: string;
-  state_type: number;
-  output: string;
-  business_impact: number;
-  effective_business_impact: number;
-  acknowledged: boolean;
-  in_downtime: boolean;
-  flapping: boolean;
-  impacts?: string[];
-  problem_started_at?: string | null;
-  last_check?: string | null;
-  realm: string;
-}
+export type NotificationLogEntry = Schemas['NotificationLogEntry'];
 
-export interface OverviewStats {
-  hosts_by_state: Record<string, number>;
-  services_by_state: Record<string, number>;
-  total_hosts: number;
-  total_services: number;
-  unhandled_problems: number;
-  root_problems: number;
-  impacted_nodes: number;
-  bp_rule_services: number;
-  daemons_total: number;
-  daemons_healthy: number;
-  storage_backend?: string;
-  top_impacts: ProblemSummary[];
-}
-
-export interface DaemonInfo {
-  name: string;
-  role: 'arbiter' | 'scheduler' | 'poller' | 'reactionner' | 'broker' | 'receiver';
-  realm: string;
-  address: string;
-  port: number;
-  spare: boolean;
-  active: boolean;
-  healthy: boolean;
-  config_hash: string;
-  version: string;
-  last_heartbeat: string;
-  started_at: string;
-  stats: {
-    checks_scheduled?: number;
-    checks_executed?: number;
-    checks_in_flight?: number;
-    actions_queued?: number;
-    actions_sent?: number;
-    alerts_held?: number;
-    alerts_unconfirmed?: number;
-    passive_received?: number;
-    broks_emitted?: number;
-    broks_processed?: number;
-    ingest_lag_seconds?: number;
-    host_count?: number;
-    service_count?: number;
-    avg_exec_ms?: number;
-    errors?: number;
-    missed_heartbeats?: number;
-    output_dict_count?: number;
-    output_encode_standalone_total?: number;
-    output_encode_dict_total?: number;
-    output_dict_train_total?: number;
-    output_bytes_in_total?: number;
-    output_bytes_out_total?: number;
-    output_dict_train_failures?: number;
-  };
-}
-
-export interface TopologySnapshot {
-  config_hash: string;
-  source: string;
-  realms: Array<{ name: string; default: boolean; realm_members?: string[] }>;
-  daemons: DaemonInfo[];
-  counts?: Record<string, number>;
-  leader_epoch?: number;
-}
-
-export interface ImpactGraphNode {
-  id: string;
-  object_type: ObjectType;
-  host_name: string;
-  service_desc?: string;
-  label: string;
-  state: string;
-  is_problem: boolean;
-  is_impact: boolean;
-  is_bp_rule: boolean;
-  business_impact: number;
-  effective_business_impact: number;
-  realm: string;
-}
-
-export interface ImpactGraphEdge {
-  from: string;
-  to: string;
-  kind: string;
-}
-
-export interface ImpactGraphData {
-  nodes: ImpactGraphNode[];
-  edges: ImpactGraphEdge[];
-  truncated?: boolean;
-  total_nodes?: number;
-}
-
-export interface PerfdataPoint {
-  time: string;
-  host_name: string;
-  service_desc?: string;
-  metric: string;
-  value: number;
-  uom?: string;
-  warn?: number | null;
-  crit?: number | null;
-  min?: number | null;
-  max?: number | null;
-}
-
-export interface Downtime {
-  id: string;
-  object_type: ObjectType;
-  host_name: string;
-  service_desc?: string;
-  author: string;
-  comment: string;
-  start_time: string;
-  end_time: string;
-  active: boolean;
-  cancelled: boolean;
-  created_at?: string;
-}
-
-export interface Acknowledgement {
-  id: string;
-  object_type?: ObjectType;
-  host_name?: string;
-  service_desc?: string;
-  author: string;
-  comment: string;
-  sticky: boolean;
-  persistent: boolean;
-  notify?: boolean;
-  active?: boolean;
-  created_at: string;
-  expires_at?: string | null;
-}
-
-export interface Comment {
-  id: string;
-  object_type?: ObjectType;
-  host_name?: string;
-  service_desc?: string;
-  author: string;
-  content: string;
-  persistent: boolean;
-  created_at: string;
-}
-
-export interface StateHistoryEntry {
-  id: number;
-  object_type: ObjectType;
-  host_name: string;
-  service_desc?: string;
-  state: string;
-  state_type: number;
-  attempt: number;
-  output: string;
-  occurred_at: string;
-}
-
-export interface NotificationLogEntry {
-  id: number;
-  object_type: ObjectType;
-  host_name: string;
-  service_desc?: string;
-  notification_type: string;
-  state: string;
-  contact_name: string;
-  command_name: string;
-  output: string;
-  success: boolean;
-  occurred_at: string;
-}
-
-export interface AuditEntry {
-  id: number;
-  actor: string;
-  action: string;
-  target: string;
+export type AuditEntry = Omit<Schemas['AuditEntry'], 'details'> & {
   details?: Record<string, unknown> | unknown[] | string | number | boolean | null;
-  occurred_at: string;
-}
+};
 
-export interface ValidationIssue {
-  severity?: string;
-  object?: string;
-  file?: string;
-  line?: number;
-  message: string;
-}
+export type HistoryEntry = StateHistoryEntry | NotificationLogEntry | AuditEntry;
 
-export interface ValidationResult {
-  valid: boolean;
+export type PaginatedHistoryResponse = Omit<Schemas['PaginatedHistoryResponse'], 'items'> & {
+  items: HistoryEntry[];
+};
+
+export type HostDetailResponse = Omit<Schemas['HostDetailResponse'], 'host' | 'services'> & {
+  host: HostStatus;
+  services: ServiceStatus[];
+};
+
+export type ServiceDetailResponse = Omit<Schemas['ServiceDetailResponse'], 'service'> & {
+  service: ServiceStatus;
+};
+
+export type ValidationResult = Omit<
+  MakeOptional<Schemas['ValidationResult'], 'errors' | 'warnings' | 'counts'>,
+  'errors' | 'warnings'
+> & {
   errors?: ValidationIssue[];
   warnings?: ValidationIssue[];
-  counts?: Record<string, number>;
-  hash?: string;
-}
+};
 
-export interface OIDCConfigResponse {
-  enabled: boolean;
-  provider_name: string;
-  login_url: string;
-}
+export type OIDCConfigResponse = Schemas['OIDCConfigResponse'];
 
-export interface ContactDowntime {
-  id: string;
-  contact_name: string;
-  author: string;
-  comment: string;
-  start_time: string;
-  end_time: string;
-  active: boolean;
-  cancelled: boolean;
-  created_at: string;
-}
+export type ContactDowntime = Schemas['ContactDowntime'];
 
-export interface ScheduleContactDowntimeRequest {
-  contact_name: string;
-  comment?: string;
-  start_time?: string | null;
-  end_time?: string | null;
-}
+export type ScheduleContactDowntimeRequest = Schemas['ScheduleContactDowntimeRequest'];
 
-export interface RawCommandResponse {
-  ok: boolean;
-  parsed_kind: string;
-}
+export type RawCommandResponse = Schemas['RawExternalCommandResponse'];
 
-export interface ConfigFileEntry {
-  path: string;
-  content?: string;
-  sha256: string;
-  size: number;
-  updated_at: string;
-}
+export type ReloadResponse = Schemas['ReloadResponse'];
 
-export interface ConfigFilesResponse {
-  files: ConfigFileEntry[];
-}
+export type ConfigFileEntry = Schemas['ConfigFileEntry'];
 
-export interface SaveConfigFileRequest {
-  path: string;
-  content: string;
-  message: string;
-  expected_sha256?: string;
-}
+export type ConfigFilesResponse = Schemas['ConfigFilesResponse'];
 
-export interface SaveConfigFileResponse {
-  ok: boolean;
-  path: string;
-  sha256: string;
-  config_hash?: string;
-  message?: string;
-}
+export type SaveConfigFileRequest = Schemas['SaveConfigFileRequest'];
 
-export interface ConfigRevision {
-  id: number;
-  path: string;
-  content: string;
-  previous_content: string;
-  author: string;
-  message: string;
-  sha256: string;
-  created_at: string;
-}
+export type SaveConfigFileResponse = Schemas['SaveConfigFileResponse'];
 
-export interface RollbackRevisionResponse {
-  ok: boolean;
-  path: string;
-  config_hash?: string;
-  message?: string;
-}
+export type ConfigRevision = Schemas['ConfigRevision'];
 
-export interface MigrationItem {
-  severity: 'converted' | 'mapped' | 'warning' | 'dropped' | string;
-  category: string;
-  object: string;
-  before?: string;
-  after?: string;
-  message: string;
-}
+export type RollbackRevisionResponse = Schemas['RollbackConfigResponse'];
 
-export interface MigratedFile {
-  path: string;
-  content: string;
-}
+export type MigrationItem = Schemas['MigrationItem'];
 
-export interface MigrationReport {
-  source_format: string;
-  interval_length: number;
-  files_read: number;
-  blocks_read: number;
-  conversions: MigrationItem[];
-  warnings: MigrationItem[];
-  files: MigratedFile[];
-  combined_cfg: string;
+export type MigratedFile = Schemas['MigratedFile'];
+
+export type MigrationReport = Omit<Schemas['MigrationReport'], 'validation'> & {
   validation: ValidationResult;
-  object_counts: Record<string, number>;
-}
+};
 
-export interface MigrateConfigRequest {
-  filename?: string;
-  content?: string;
-  files?: Record<string, string>;
-  convert_plugins?: boolean;
-  target_mode?: 'all-in-one' | 'cluster';
-  apply?: boolean;
-  target_path?: string;
-  message?: string;
-}
+export type MigrateConfigRequest = Partial<Schemas['MigrateConfigRequest']>;
 
-export interface MigrateConfigResponse {
-  ok: boolean;
-  applied: boolean;
-  path?: string;
-  config_hash?: string;
-  message?: string;
+export type MigrateConfigResponse = Omit<Schemas['MigrateConfigResponse'], 'report'> & {
   report: MigrationReport;
-}
+};
 
-export interface PackManifest {
-  name: string;
-  version: string;
-  description: string;
-  category: string;
-  tags?: string[];
-  files?: Record<string, string>;
-  installed: boolean;
-}
+export type PackManifest = Schemas['PackManifest'];
 
-export interface InstallPackResponse {
-  ok: boolean;
-  pack: string;
-  path: string;
-  config_hash?: string;
-  message?: string;
-}
+export type InstallPackResponse = Schemas['InstallPackResponse'];
 
-export interface RetentionStats {
-  perfdata_rows: number;
-  hourly_rollup_rows: number;
-  history_rows: number;
-  notification_rows: number;
-  audit_rows: number;
-  output_dictionary_rows: number;
-  pruned_last_run: number;
-  rolled_up_last_run: number;
-  last_run_at?: string | null;
-}
+export type RetentionStats = Schemas['RetentionStats'];
 
-export interface RetentionPruneRequest {
-  perfdata_days?: number;
-  hourly_rollup_days?: number;
-  history_days?: number;
-  notification_days?: number;
-  audit_days?: number;
-}
+export type RetentionPruneRequest = Schemas['MaintenancePruneRequest'];
 
 export type LivestatusCell =
   | string
@@ -593,21 +177,17 @@ export type LivestatusCell =
   | null
   | Array<string | number | boolean | null>;
 
-export interface LivestatusResult {
-  columns: string[];
+export type LivestatusResult = Omit<Schemas['LivestatusResult'], 'rows'> & {
   rows: LivestatusCell[][];
-  count: number;
-  duration_ms: number;
-}
+};
 
-export interface StreamEvent {
-  type: string;
-  source: string;
-  timestamp: string;
+export type StreamEvent = Omit<Schemas['StreamEvent'], 'data'> & {
   data: Record<string, unknown>;
-  long_output_sha256?: string;
-  long_output_changed?: boolean;
-}
+};
+
+// --- Compiled configuration object browser types (`GET /api/v1/config`) ---
+// Modeled after `internal/domain/objects.go` (`api/openapi.yaml` uses open object
+// schemas on `/api/v1/config` items to stay resilient to custom object extensions).
 
 export interface ConfigTimeRange {
   start_min: number;
@@ -621,6 +201,12 @@ export interface ConfigDateException {
   day?: number;
   weekday?: number;
   nth?: number;
+  end_year?: number;
+  end_month?: number;
+  end_day?: number;
+  end_weekday?: number;
+  end_nth?: number;
+  skip_interval?: number;
   ranges?: ConfigTimeRange[];
   raw?: string;
 }
@@ -642,6 +228,7 @@ export interface ConfigContact {
   name: string;
   alias?: string;
   email?: string;
+  pager?: string;
   host_notification_period?: string;
   service_notification_period?: string;
   host_notification_options?: string[];
@@ -678,6 +265,7 @@ export interface ConfigTrigger {
 
 export interface ConfigHost {
   name: string;
+  display_name?: string;
   alias?: string;
   address: string;
   parents?: string[];
@@ -691,6 +279,9 @@ export interface ConfigHost {
   max_check_attempts?: number;
   /** Go time.Duration serialized in nanoseconds. */
   check_timeout?: number;
+  check_freshness?: boolean;
+  /** Go time.Duration serialized in nanoseconds. */
+  freshness_threshold?: number;
   active_checks_enabled?: boolean;
   passive_checks_enabled?: boolean;
   notifications_enabled?: boolean;
@@ -703,6 +294,9 @@ export interface ConfigHost {
   contacts?: string[];
   contact_groups?: string[];
   flap_detection_enabled?: boolean;
+  flap_detection_options?: string[];
+  stalking_options?: string[];
+  initial_state?: string;
   low_flap_threshold?: number;
   high_flap_threshold?: number;
   business_impact?: number;
@@ -739,6 +333,9 @@ export interface ConfigService {
   max_check_attempts?: number;
   /** Go time.Duration serialized in nanoseconds. */
   check_timeout?: number;
+  check_freshness?: boolean;
+  /** Go time.Duration serialized in nanoseconds. */
+  freshness_threshold?: number;
   active_checks_enabled?: boolean;
   passive_checks_enabled?: boolean;
   is_volatile?: boolean;
@@ -752,6 +349,9 @@ export interface ConfigService {
   contacts?: string[];
   contact_groups?: string[];
   flap_detection_enabled?: boolean;
+  flap_detection_options?: string[];
+  stalking_options?: string[];
+  initial_state?: string;
   low_flap_threshold?: number;
   high_flap_threshold?: number;
   business_impact?: number;
@@ -773,11 +373,7 @@ export interface ConfigService {
   custom_vars?: Record<string, string>;
 }
 
-export interface ConfigRealm {
-  name: string;
-  default: boolean;
-  realm_members?: string[];
-}
+export type ConfigRealm = Schemas['Realm'];
 
 export interface ConfigHostDependency {
   host_name: string;
@@ -856,18 +452,21 @@ export interface ConfigContactGroup {
   name: string;
   alias?: string;
   members?: string[];
+  contactgroup_members?: string[];
 }
 
 export interface ConfigHostGroup {
   name: string;
   alias?: string;
   members?: string[];
+  hostgroup_members?: string[];
 }
 
 export interface ConfigServiceGroup {
   name: string;
   alias?: string;
   members?: ConfigServiceKey[];
+  servicegroup_members?: string[];
 }
 
 export interface ConfigHostEscalation {
@@ -910,6 +509,35 @@ export interface ConfigObjectsResponse {
   user_macros?: Record<string, string>;
 }
 
+// Compile-time OpenAPI <-> TypeScript compatibility checks (zero runtime cost).
+type _AssertAssignable<From, To> = From extends To ? true : never;
+type _OpenAPIConfig200 = paths['/api/v1/config']['get']['responses']['200']['content']['application/json'];
+type _OpenAPICompatibilityChecks = [
+  _AssertAssignable<Schemas['User'], AuthUser>,
+  _AssertAssignable<Schemas['UserSummary'], AuthUser>,
+  _AssertAssignable<Schemas['LoginResponse'], LoginResponse>,
+  _AssertAssignable<Schemas['SessionResponse'], SessionResponse>,
+  _AssertAssignable<Schemas['ProblemDetails'], ProblemDetails>,
+  _AssertAssignable<Schemas['ValidationIssue'], ValidationIssue>,
+  _AssertAssignable<Schemas['ValidationResult'], ValidationResult>,
+  _AssertAssignable<Schemas['HostStatus'], HostStatus>,
+  _AssertAssignable<Schemas['ServiceStatus'], ServiceStatus>,
+  _AssertAssignable<Schemas['HostDetailResponse'], HostDetailResponse>,
+  _AssertAssignable<Schemas['ServiceDetailResponse'], ServiceDetailResponse>,
+  _AssertAssignable<Schemas['PaginatedHostsResponse'], PaginatedResponse<HostStatus>>,
+  _AssertAssignable<Schemas['PaginatedServicesResponse'], PaginatedResponse<ServiceStatus>>,
+  _AssertAssignable<Schemas['PaginatedProblemsResponse'], PaginatedResponse<ProblemSummary>>,
+  _AssertAssignable<Schemas['StateHistoryEntry'], StateHistoryEntry>,
+  _AssertAssignable<Schemas['MigrationReport'], MigrationReport>,
+  _AssertAssignable<Schemas['MigrateConfigResponse'], MigrateConfigResponse>,
+  _AssertAssignable<AuditEntry, Schemas['AuditEntry']>,
+  _AssertAssignable<LivestatusResult, Schemas['LivestatusResult']>,
+  _AssertAssignable<StreamEvent, Schemas['StreamEvent']>,
+  _AssertAssignable<PaginatedResponse<unknown>, Schemas['PaginatedResponse']>,
+  _AssertAssignable<ConfigObjectsResponse, _OpenAPIConfig200>,
+];
+export type OpenAPITypeCompatibilityVerified = _OpenAPICompatibilityChecks;
+
 export function hostStateName(state: number): string {
   switch (state) {
     case 0:
@@ -941,7 +569,7 @@ export function serviceStateName(state: number): string {
 /**
  * Formats a Go time.Duration integer (nanoseconds) into a human-readable string (e.g. "1m", "30s", "500ms").
  */
-export function formatGoDuration(ns?: number): string {
+export function formatGoDuration(ns?: number | null): string {
   if (ns === undefined || ns === null || !Number.isFinite(ns) || ns <= 0) {
     return '—';
   }

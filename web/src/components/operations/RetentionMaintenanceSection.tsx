@@ -6,7 +6,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Database, ShieldAlert, Trash2 } from 'lucide-react';
 import { api } from '../../api/client';
 import { useFallbackRefetchInterval } from '../../api/sse';
-import type { AuthUser, RetentionPruneRequest, RetentionStats } from '../../api/types';
+import type { AuthUser, RetentionPruneRequest } from '../../api/types';
 
 export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user }) => {
   const qc = useQueryClient();
@@ -74,7 +74,7 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
 
     setPruning(true);
     try {
-      const updated: RetentionStats = await api.runMaintenancePrune(payload);
+      const updated = await api.runMaintenancePrune(payload);
       qc.setQueryData(['maintenance-stats'], updated);
       setPruneBanner(
         `Maintenance complete · rolled up ${updated.rolled_up_last_run} hourly bucket(s), pruned ${updated.pruned_last_run} expired row(s).`,
@@ -176,7 +176,7 @@ export const RetentionMaintenanceSection: React.FC<{ user: AuthUser }> = ({ user
         </div>
       )}
 
-      {loadingStats && !retentionStats ? (
+      {loadingStats ? (
         <div className="py-6 text-center text-xs text-slate-400">
           Loading SQL storage retention metrics…
         </div>

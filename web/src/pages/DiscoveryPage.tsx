@@ -106,7 +106,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     setCopyError('');
   };
 
-  const handleScan = async (e: React.FormEvent) => {
+  const handleScan = async (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!isAdmin) return;
     setScanError('');
@@ -150,7 +150,12 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     if (!activeRun?.generated_cfg) return;
     setCopyError('');
     try {
-      if (!navigator.clipboard?.writeText) {
+      const clipboard: unknown = Reflect.get(navigator, 'clipboard');
+      if (
+        typeof clipboard !== 'object' ||
+        clipboard === null ||
+        typeof Reflect.get(clipboard, 'writeText') !== 'function'
+      ) {
         throw new Error('Clipboard API unavailable');
       }
       await navigator.clipboard.writeText(activeRun.generated_cfg);
@@ -214,7 +219,9 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
 
       {/* Scan Launcher Form */}
       <form
-        onSubmit={handleScan}
+        onSubmit={(e) => {
+          void handleScan(e);
+        }}
         className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70 p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -304,7 +311,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       Scan Results · <span className="font-mono text-sky-600 dark:text-sky-400">{activeRun.targets}</span>
                     </h2>
                     <div className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      run={activeRun.id} · triggered by {activeRun.triggered_by} · ports=[{(activeRun.ports ?? []).join(', ')}] ·{' '}
+                      run={activeRun.id} · triggered by {activeRun.triggered_by} · ports=[{activeRun.ports.join(', ')}] ·{' '}
                       {new Date(activeRun.started_at).toLocaleString()}
                     </div>
                   </div>
@@ -326,14 +333,14 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-                      {(activeRun.results ?? []).length === 0 ? (
+                      {activeRun.results.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="px-4 py-8 text-center text-slate-500">
                             No responsive hosts discovered for this run.
                           </td>
                         </tr>
                       ) : (
-                        (activeRun.results ?? []).map((host) => (
+                        activeRun.results.map((host) => (
                           <tr key={`${host.address}-${host.hostname}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                             <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">
                               {host.hostname || host.address}
@@ -341,7 +348,7 @@ export const DiscoveryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                             <td className="px-4 py-3 font-mono text-slate-500 dark:text-slate-400">{host.address}</td>
                             <td className="px-4 py-3">
                               <div className="flex flex-wrap gap-1">
-                                {(host.open_ports ?? []).map((p) => (
+                                {host.open_ports.map((p) => (
                                   <span
                                     key={p}
                                     className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 tabular-nums"

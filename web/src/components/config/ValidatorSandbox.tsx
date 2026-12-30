@@ -99,7 +99,9 @@ export const ValidatorSandbox: React.FC = () => {
                 <XCircle className="h-5 w-5" aria-hidden="true" />
               )}
               {valResult.valid
-                ? `Valid configuration · SHA-256 ${valResult.hash}`
+                ? valResult.hash
+                  ? `Valid configuration · SHA-256 ${valResult.hash}`
+                  : 'Valid configuration'
                 : `${valResult.errors?.length ?? 0} error(s) found`}
             </div>
             {valResult.errors?.map((e, i) => (

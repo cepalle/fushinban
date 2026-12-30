@@ -17,7 +17,7 @@ export interface UseCursorPaginatedListOptions<T> {
   isFetchNextPageError: boolean;
   error: unknown;
   fallbackErrorMessage: string;
-  fetchNextPage: () => Promise<InfiniteQueryObserverResult<InfiniteData<PaginatedResponse<T>>, Error>>;
+  fetchNextPage: () => Promise<InfiniteQueryObserverResult<InfiniteData<PaginatedResponse<T>>>>;
 }
 
 export function useCursorPaginatedList<T>({
@@ -47,7 +47,7 @@ export function useCursorPaginatedList<T>({
       const seen = new Set<string>();
       const out: T[] = [];
       for (const page of pages) {
-        for (const item of page.items ?? []) {
+        for (const item of page.items) {
           const key = getKey(item);
           if (seen.has(key)) continue;
           seen.add(key);
@@ -61,8 +61,8 @@ export function useCursorPaginatedList<T>({
 
   const total = pages[0]?.total ?? 0;
   const hasNext = expandedView
-    ? Boolean(hasNextPage)
-    : pageIndex < pages.length - 1 || Boolean(hasNextPage);
+    ? hasNextPage
+    : pageIndex < pages.length - 1 || hasNextPage;
   const loadMoreError = isFetchNextPageError
     ? error instanceof Error
       ? error.message
@@ -102,7 +102,7 @@ export function useCursorPaginatedList<T>({
     expandedView,
     hasPrev: pageIndex > 0,
     hasNext,
-    canLoadMore: Boolean(hasNextPage) && (expandedView || pageIndex === 0),
+    canLoadMore: hasNextPage && (expandedView || pageIndex === 0),
     loadMoreError,
     handleNext,
     handlePrev,

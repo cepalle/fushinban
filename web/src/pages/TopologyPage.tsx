@@ -119,7 +119,7 @@ export const TopologyPage: React.FC = () => {
                   </strong>
                 </span>
                 <span>
-                  Realms: <strong>{topo.realms?.map((r) => r.name).join(', ') || 'All'}</strong>
+                  Realms: <strong>{topo.realms.map((r) => r.name).join(', ') || 'All'}</strong>
                 </span>
               </div>
 
@@ -178,7 +178,7 @@ export const TopologyPage: React.FC = () => {
                                 <span>
                                   {d.address}:{d.port}
                                 </span>
-                                <span>hash={d.config_hash?.slice(0, 8) || '—'}</span>
+                                <span>hash={d.config_hash.slice(0, 8) || '—'}</span>
                               </div>
                               <div className="flex flex-wrap gap-2 pt-1 font-mono text-[10px] text-slate-600 dark:text-slate-300 tabular-nums">
                                 {d.stats.checks_executed !== undefined &&

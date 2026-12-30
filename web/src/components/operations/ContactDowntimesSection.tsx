@@ -60,7 +60,7 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
   const [dtSuccess, setDtSuccess] = useState('');
   const [dtError, setDtError] = useState('');
 
-  const handleScheduleContactDowntime = async (e: React.FormEvent) => {
+  const handleScheduleContactDowntime = async (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canOperate) return;
     setDtError('');
@@ -138,7 +138,9 @@ export const ContactDowntimesSection: React.FC<{ user: AuthUser }> = ({ user }) 
       </div>
 
       <form
-        onSubmit={handleScheduleContactDowntime}
+        onSubmit={(e) => {
+          void handleScheduleContactDowntime(e);
+        }}
         className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-4"
       >
         <div className="grid gap-4 md:grid-cols-3">

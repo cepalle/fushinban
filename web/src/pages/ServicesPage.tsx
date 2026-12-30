@@ -69,7 +69,7 @@ export const ServicesPage: React.FC = () => {
     pages,
     getKey: getServiceKey,
     resetKey: JSON.stringify([debouncedQ, state, bpOnly]),
-    hasNextPage: Boolean(hasNextPage),
+    hasNextPage,
     isFetchingNextPage,
     isFetchNextPageError,
     error,

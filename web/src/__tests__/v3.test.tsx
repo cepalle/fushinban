@@ -36,7 +36,10 @@ const viewerUser: AuthUser = {
   display_name: 'Read Only',
 };
 
-function renderWithProviders(ui: React.ReactElement, initialEntries: string[] = ['/']) {
+function renderWithProviders(
+  ui: React.ReactElement,
+  initialEntries: React.ComponentProps<typeof MemoryRouter>['initialEntries'] = ['/'],
+) {
   const qc = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -141,7 +144,7 @@ describe('LoginPage OIDC SSO', () => {
           pathname: '/login',
           search: '?error=access_denied&error_description=User+cancelled',
           state: { from: '/hosts/web-01?tab=metrics' },
-        } as unknown as string,
+        },
       ],
     );
 
@@ -184,8 +187,8 @@ describe('PacksPage (Monitoring Packs)', () => {
   ];
 
   it('renders pack cards, previews .cfg files, and installs a pack with SHA-256 banner', async () => {
-    const httpPack = samplePacks[0]!;
-    const pgPack = samplePacks[1]!;
+    const [httpPack, pgPack] = samplePacks;
+    if (!httpPack || !pgPack) throw new Error('Expected sample packs');
     vi.spyOn(api, 'listPacks')
       .mockResolvedValueOnce(samplePacks)
       .mockResolvedValueOnce([
