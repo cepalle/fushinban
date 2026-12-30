@@ -5,7 +5,6 @@ package broker
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"sync"
 	"time"
 
@@ -22,23 +21,6 @@ const (
 
 // StreamEvent is pushed to SSE subscribers in real time.
 type StreamEvent = domain.StreamEvent
-
-type busEventEnvelope struct {
-	Origin string      `json:"origin"`
-	Event  StreamEvent `json:"event"`
-}
-
-type busBatchEnvelope struct {
-	Origin string        `json:"origin"`
-	Events []StreamEvent `json:"events"`
-}
-
-// busIncomingEnvelope decodes both legacy single-event envelopes and coalesced batch envelopes.
-type busIncomingEnvelope struct {
-	Origin string        `json:"origin"`
-	Event  *StreamEvent  `json:"event,omitempty"`
-	Events []StreamEvent `json:"events,omitempty"`
-}
 
 // Subscribe registers a live SSE event stream channel. Call the returned cancel func when done.
 // If the Broker has already shut down, Subscribe returns an already-closed channel and a no-op cancel.
@@ -130,34 +112,16 @@ func (d *Daemon) fanoutLocal(ev StreamEvent) {
 // Brokers instead of forwarding the full snapshot.
 // When the queue overflows, a resync_object marker is scheduled so peer Brokers can resync.
 func (d *Daemon) publish(ev StreamEvent) {
-	if ev.Type == string(domain.BrokPerfdata) {
+	localEv, busEv, ok := preparePublishEvent(ev, d.instanceID)
+	if !ok {
 		return
 	}
-	isInitialSync := ev.Type == string(domain.BrokInitialSync)
-	if isInitialSync {
-		resyncData, marshalErr := json.Marshal(map[string]any{
-			"origin": d.instanceID,
-			"reason": "initial_sync",
-		})
-		if marshalErr != nil {
-			resyncData = []byte(`{"reason":"initial_sync"}`)
-		}
-		ev.Data = resyncData
-	}
-	d.fanoutLocal(ev)
+	d.fanoutLocal(localEv)
 	if d.store == nil {
 		return
 	}
-	if isInitialSync {
-		ev = StreamEvent{
-			Type:      "resync_object",
-			Source:    ev.Source,
-			Timestamp: ev.Timestamp,
-			Data:      ev.Data,
-		}
-	}
 	select {
-	case d.busQueue <- ev:
+	case d.busQueue <- busEv:
 	default:
 		d.busDropped.Add(1)
 		d.busResyncNeeded.Store(true)
@@ -171,13 +135,9 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	header := []byte(fmt.Sprintf(`{"origin":%s,"events":[`, originJSON))
-	footer := []byte(`]}`)
-	baseSize := len(header) + len(footer)
+	batcher := newBusBatcher(originJSON, maxBusNotifyBytes, eventBusMaxBatchEvents)
 
 	var (
-		batch      [][]byte
-		batchSize  = baseSize
 		flushTimer *time.Timer
 		flushCh    <-chan time.Time
 	)
@@ -210,10 +170,27 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 		flushCh = flushTimer.C
 	}
 
+	publishPayload := func(payload []byte, warnOnErr bool) {
+		if len(payload) == 0 || ctx.Err() != nil {
+			return
+		}
+		pubCtx, cancel := context.WithTimeout(ctx, eventBusPublishTimeout)
+		pubErr := d.store.PublishEvent(pubCtx, payload)
+		cancel()
+		if pubErr != nil && ctx.Err() == nil {
+			d.busDropped.Add(1)
+			d.busResyncNeeded.Store(true)
+			if warnOnErr {
+				d.logger.Warn("event bus batch publish failed", "err", pubErr)
+			} else {
+				d.logger.Debug("event bus batch publish skipped", "bytes", len(payload), "err", pubErr)
+			}
+		}
+	}
+
 	flush := func() {
 		stopTimer()
-		resyncTriggered := d.busResyncNeeded.Swap(false)
-		if resyncTriggered {
+		if d.busResyncNeeded.Swap(false) {
 			resyncData, marshalErr := json.Marshal(map[string]any{
 				"origin":  d.instanceID,
 				"dropped": d.busDropped.Load(),
@@ -229,44 +206,22 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 				Timestamp: d.clk.Now(),
 				Data:      resyncData,
 			}
-			if raw, mErr := json.Marshal(resyncEv); mErr == nil && baseSize+len(raw) < maxBusNotifyBytes {
-				if len(batch) > 0 && batchSize+1+len(raw) >= maxBusNotifyBytes {
-					payload := assembleBusBatch(header, batch, footer, batchSize)
-					batch = batch[:0]
-					batchSize = baseSize
-					pubCtx, cancel := context.WithTimeout(ctx, eventBusPublishTimeout)
-					pubErr := d.store.PublishEvent(pubCtx, payload)
-					cancel()
-					if pubErr != nil && ctx.Err() == nil {
-						d.busDropped.Add(1)
-						d.busResyncNeeded.Store(true)
-						d.logger.Warn("event bus batch publish failed", "err", pubErr)
-					}
-				}
-				if len(batch) > 0 {
-					batchSize++
-				}
-				batch = append(batch, raw)
-				batchSize += len(raw)
-			} else {
+			raw, mErr := json.Marshal(resyncEv)
+			if mErr != nil {
+				d.busResyncNeeded.Store(true)
+				publishPayload(batcher.drain(), false)
+				return
+			}
+			payloads, resyncOversized := batcher.flushWithResync(raw)
+			if resyncOversized {
 				d.busResyncNeeded.Store(true)
 			}
-		}
-		if len(batch) == 0 || ctx.Err() != nil {
+			for i, p := range payloads {
+				publishPayload(p, len(payloads) > 1 && i == 0)
+			}
 			return
 		}
-		payload := assembleBusBatch(header, batch, footer, batchSize)
-		batch = batch[:0]
-		batchSize = baseSize
-
-		pubCtx, cancel := context.WithTimeout(ctx, eventBusPublishTimeout)
-		pubErr := d.store.PublishEvent(pubCtx, payload)
-		cancel()
-		if pubErr != nil && ctx.Err() == nil {
-			d.busDropped.Add(1)
-			d.busResyncNeeded.Store(true)
-			d.logger.Debug("event bus batch publish skipped", "bytes", len(payload), "err", pubErr)
-		}
+		publishPayload(batcher.drain(), false)
 	}
 
 	enqueue := func(ev StreamEvent) {
@@ -274,22 +229,20 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 		if marshalErr != nil {
 			return
 		}
-		if baseSize+len(evBytes) >= maxBusNotifyBytes {
+		flushed, oversized, full := batcher.addEncoded(evBytes)
+		if oversized {
 			d.busDropped.Add(1)
 			d.busResyncNeeded.Store(true)
 			d.logger.Debug("event bus skipping oversized event; scheduling resync", "type", ev.Type, "bytes", len(evBytes))
 			return
 		}
-		added := len(evBytes)
-		if len(batch) > 0 {
-			added++
+		if flushed != nil {
+			stopTimer()
+			publishPayload(flushed, false)
 		}
-		if len(batch) > 0 && (batchSize+added >= maxBusNotifyBytes || len(batch) >= eventBusMaxBatchEvents) {
+		if full {
 			flush()
-			added = len(evBytes)
 		}
-		batch = append(batch, evBytes)
-		batchSize += added
 	}
 
 	for {
@@ -299,7 +252,7 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 		case ev := <-d.busQueue:
 			enqueue(ev)
 		drain:
-			for len(batch) < eventBusMaxBatchEvents {
+			for batcher.len() < eventBusMaxBatchEvents {
 				if ctx.Err() != nil {
 					return
 				}
@@ -310,9 +263,9 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 					break drain
 				}
 			}
-			if len(batch) >= eventBusMaxBatchEvents {
+			if batcher.len() >= eventBusMaxBatchEvents {
 				flush()
-			} else if (len(batch) > 0 || d.busResyncNeeded.Load()) && flushCh == nil {
+			} else if (batcher.len() > 0 || d.busResyncNeeded.Load()) && flushCh == nil {
 				armTimer()
 			}
 		case <-flushCh:
@@ -321,33 +274,10 @@ func (d *Daemon) runEventBusPublisher(ctx context.Context) {
 	}
 }
 
-func assembleBusBatch(header []byte, items [][]byte, footer []byte, exactSize int) []byte {
-	buf := make([]byte, 0, exactSize)
-	buf = append(buf, header...)
-	for i, item := range items {
-		if i > 0 {
-			buf = append(buf, ',')
-		}
-		buf = append(buf, item...)
-	}
-	buf = append(buf, footer...)
-	return buf
-}
-
 func (d *Daemon) runEventBusSubscriber(ctx context.Context) {
 	for ctx.Err() == nil {
 		err := d.store.SubscribeEvents(ctx, func(payload []byte) {
-			var env busIncomingEnvelope
-			if unmarshalErr := json.Unmarshal(payload, &env); unmarshalErr != nil {
-				return
-			}
-			if env.Origin == "" || env.Origin == d.instanceID {
-				return
-			}
-			if env.Event != nil {
-				d.fanoutLocal(*env.Event)
-			}
-			for _, ev := range env.Events {
+			for _, ev := range decodeBusIncomingEvents(payload, d.instanceID) {
 				d.fanoutLocal(ev)
 			}
 		})

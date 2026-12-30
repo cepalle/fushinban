@@ -25,6 +25,7 @@ type queuedAlert struct {
 	realmKey  string
 	readyEl   *list.Element
 	delayedIx int // >= 0 when stored in realmAlertQueue.delayed, -1 otherwise
+	shed      bool
 }
 
 func (a *queuedAlert) id() string { return a.entry.ID }

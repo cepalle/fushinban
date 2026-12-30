@@ -427,7 +427,7 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	d.reconcileCheckScheduleLocked(slice, fullHydrate && !wasDegraded, now)
 
 	d.alerts.retainHosts(func(host string) bool { _, ok := compiled.hostCfg[host]; return ok })
-	d.queueRecordedAlertsLocked(taken.pending, nil)
+	shedLog := d.queueRecordedAlertsLocked(taken.pending, nil)
 
 	d.statHostCount.Store(int64(len(d.hosts)))
 	d.statServiceCount.Store(int64(len(d.svcs)))
@@ -435,9 +435,12 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	d.notifyCheckWaitersLocked()
 	d.notifyActionWaitersLocked()
 
-	var pending []pendingBrok
+	var (
+		pending         []pendingBrok
+		unconfirmedLogs []unconfirmedAlertLog
+	)
 	for i := range d.recovered {
-		d.reportUnconfirmedLocked(&d.recovered[i], store.OutboxOwnerLostReason, now, &pending)
+		unconfirmedLogs = append(unconfirmedLogs, d.recordUnconfirmedLocked(&d.recovered[i], store.OutboxOwnerLostReason, now, &pending))
 	}
 	d.recovered = nil
 	// Keep BrokInitialSync OUT of lastBrokDone and brokRing: when not degraded, advance the
@@ -445,6 +448,10 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	commit = d.beginBrokCommitWithResetLocked(pending, !degradedHydration)
 	d.mu.Unlock()
 
+	d.logUnconfirmedAlerts(unconfirmedLogs)
+	if shedLog != nil {
+		d.logShedAlerts([]alertShedLog{*shedLog})
+	}
 	d.finishBrokCommit(commit)
 	if len(brokerURLs) > 0 {
 		d.triggerDictSync()

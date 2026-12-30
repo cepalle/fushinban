@@ -632,10 +632,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 func (d *Daemon) tick() {
 	d.mu.Lock()
 	now := d.clk.Now()
-	var pending []pendingBrok
-	ops := d.expireHandedAlertsLocked(now, &pending)
+	var (
+		pending    []pendingBrok
+		arbiterLog arbiterSilenceLog
+	)
+	ops, unconfirmedLogs := d.expireHandedAlertsLocked(now, &pending)
 	if d.active {
-		d.noteArbiterSilenceLocked(now)
+		arbiterLog = d.noteArbiterSilenceLocked(now)
 		prevQueued := d.checkHeapCountLocked()
 		d.requeueExpiredCheckLeasesLocked(now)
 		if d.checkHeapCountLocked() > prevQueued {
@@ -657,6 +660,8 @@ func (d *Daemon) tick() {
 	commit := d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
+	d.logArbiterSilence(arbiterLog)
+	d.logUnconfirmedAlerts(unconfirmedLogs)
 	d.finishBrokCommit(commit)
 	if d.register == nil {
 		return
@@ -668,20 +673,43 @@ func (d *Daemon) tick() {
 	}
 }
 
-// noteArbiterSilenceLocked logs when the Arbiter stops or resumes contacting this Scheduler.
+type arbiterSilenceLog struct {
+	changed    bool
+	silent     bool
+	since      time.Time
+	alertsHeld bool
+}
+
+// noteArbiterSilenceLocked updates silence tracking when the Arbiter stops or resumes
+// contacting this Scheduler, returning an event to log outside d.mu.
 // Checks go on in the meantime: whether alerts may leave is decided by mayAlertLocked.
-func (d *Daemon) noteArbiterSilenceLocked(now time.Time) {
+func (d *Daemon) noteArbiterSilenceLocked(now time.Time) arbiterSilenceLog {
 	silent := d.arbiterLeaseExpiredLocked(now)
 	if silent == d.arbiterSilent {
-		return
+		return arbiterSilenceLog{}
 	}
 	d.arbiterSilent = silent
 	if !silent {
+		return arbiterSilenceLog{changed: true, silent: false}
+	}
+	return arbiterSilenceLog{
+		changed:    true,
+		silent:     true,
+		since:      time.Unix(0, d.lastArbiterContactNano.Load()).UTC(),
+		alertsHeld: !d.mayAlertLocked(now),
+	}
+}
+
+func (d *Daemon) logArbiterSilence(ev arbiterSilenceLog) {
+	if !ev.changed {
+		return
+	}
+	if !ev.silent {
 		d.logger.Info("arbiter is back")
 		return
 	}
 	d.logger.Warn("no news from the arbiter: checks go on with the last configuration",
-		"since", time.Unix(0, d.lastArbiterContactNano.Load()).UTC(), "alerts_held", !d.mayAlertLocked(now))
+		"since", ev.since, "alerts_held", ev.alertsHeld)
 }
 
 func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {

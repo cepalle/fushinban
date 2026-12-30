@@ -69,7 +69,9 @@ func (d *Daemon) raiseAlertLocked(req domain.NotificationRequest, number int, in
 		UpdatedAt:      now,
 		HostTerm:       d.hostTermLocked(req.HostName),
 	}}
-	d.pushAlertLocked(a)
+	if !d.pushAlertLocked(a) {
+		a.shed = true
+	}
 	*raised = append(*raised, a)
 }
 
@@ -79,17 +81,58 @@ func (d *Daemon) pushAlertLocked(a *queuedAlert) bool {
 	if !ok {
 		d.statDroppedActions.Add(1)
 		d.statErrors.Add(1)
-		d.logger.Warn("action queue at capacity; shedding notification",
-			"capacity", d.opts.MaxActionQueue,
-			"host", a.entry.Request.HostName,
-			"service", a.entry.Request.ServiceDesc,
-			"contact", a.entry.Request.ContactName,
-			"type", a.entry.Request.NotificationType,
-		)
 	} else {
 		d.notifyActionWaitersLocked()
 	}
 	return ok
+}
+
+func (d *Daemon) collectShedAlertLogsLocked(raised []*queuedAlert) []alertShedLog {
+	var logs []alertShedLog
+	for _, a := range raised {
+		if a.shed {
+			req := &a.entry.Request
+			logs = append(logs, alertShedLog{
+				capacity: d.opts.MaxActionQueue,
+				host:     req.HostName,
+				service:  req.ServiceDesc,
+				contact:  req.ContactName,
+				typ:      req.NotificationType,
+			})
+		}
+	}
+	return logs
+}
+
+func (d *Daemon) logShedAlerts(logs []alertShedLog) {
+	for i := range logs {
+		l := &logs[i]
+		d.logger.Warn("action queue at capacity; shedding notification",
+			"capacity", l.capacity,
+			"host", l.host,
+			"service", l.service,
+			"contact", l.contact,
+			"type", l.typ,
+		)
+	}
+}
+
+func (d *Daemon) logUnconfirmedAlerts(logs []unconfirmedAlertLog) {
+	for i := range logs {
+		l := &logs[i]
+		d.logger.Warn("alert outcome unknown, not sending it again",
+			"id", l.id, "host", l.host, "service", l.service,
+			"contact", l.contact, "type", l.notificationType, "reason", l.reason)
+	}
+}
+
+func (d *Daemon) logDeadLetterAlerts(logs []deadLetterAlertLog) {
+	for i := range logs {
+		l := &logs[i]
+		d.logger.Error("alert could not be sent, giving up",
+			"id", l.id, "host", l.host, "service", l.service,
+			"contact", l.contact, "attempts", l.attempts, "err", l.err)
+	}
 }
 
 func (d *Daemon) forgetSupersededLocked(alerts ...*queuedAlert) {
@@ -353,133 +396,81 @@ func (d *Daemon) offerAgainLocked(instance string, limit int, now time.Time) []d
 }
 
 // expireHandedAlertsLocked closes the alerts whose Reactionner will not report any more.
-func (d *Daemon) expireHandedAlertsLocked(now time.Time, pending *[]pendingBrok) (ops []registerOp) {
-	for id, f := range d.alerts.handed {
-		if now.Before(f.deadline) {
-			continue
-		}
-		alive := f.instance != "" && now.Sub(d.alerts.instances[f.instance]) < reactionnerSilence
-		if alive && now.Sub(f.handedAt) < maxAlertWait {
-			continue
-		}
+// Callers emit returned unconfirmed logs strictly outside d.mu via logUnconfirmedAlerts.
+func (d *Daemon) expireHandedAlertsLocked(now time.Time, pending *[]pendingBrok) ([]registerOp, []unconfirmedAlertLog) {
+	plan := planHandedAlertExpirations(d.alerts.handed, d.alerts.instances, now)
+	for _, id := range plan.expiredIDs {
 		delete(d.alerts.handed, id)
-		ops = append(ops, registerOp{kind: opUnconfirmed, id: id, attempt: f.entry.Attempts, reason: unconfirmedLostReason})
-		d.reportUnconfirmedLocked(&f.entry, unconfirmedLostReason, now, pending)
 	}
-	for instance, seen := range d.alerts.instances {
-		if now.Sub(seen) >= instanceMemory {
-			delete(d.alerts.instances, instance)
-		}
+	for _, instance := range plan.pruneInstances {
+		delete(d.alerts.instances, instance)
 	}
-	return ops
+	if n := int64(len(plan.expiredIDs)); n > 0 {
+		d.statUnconfirmedActions.Add(n)
+		d.statErrors.Add(n)
+		*pending = append(*pending, plan.broks...)
+	}
+	return plan.ops, plan.logs
 }
 
-// reportUnconfirmedLocked tells the operator about an alert that may not have been sent.
-func (d *Daemon) reportUnconfirmedLocked(e *domain.OutboxEntry, reason string, now time.Time, pending *[]pendingBrok) {
+// recordUnconfirmedLocked records stats and a brok for an alert that may not have been sent,
+// returning a structured log entry for the caller to emit outside d.mu.
+func (d *Daemon) recordUnconfirmedLocked(e *domain.OutboxEntry, reason string, now time.Time, pending *[]pendingBrok) unconfirmedAlertLog {
 	d.statUnconfirmedActions.Add(1)
 	d.statErrors.Add(1)
-	r := &e.Request
-	d.logger.Warn("alert outcome unknown, not sending it again",
-		"id", e.ID, "host", r.HostName, "service", r.ServiceDesc, "contact", r.ContactName, "type", r.NotificationType, "reason", reason)
-	*pending = append(*pending, pendingBrok{typ: domain.BrokNotification, ts: now, payload: domain.NotificationLogEntry{
-		ObjectType:       r.ObjectType,
-		HostName:         r.HostName,
-		ServiceDesc:      r.ServiceDesc,
-		NotificationType: r.NotificationType,
-		State:            r.State,
-		ContactName:      r.ContactName,
-		CommandName:      r.CommandName,
-		Output:           "unconfirmed: " + reason,
-		OccurredAt:       now,
-	}})
+	*pending = append(*pending, buildUnconfirmedBrok(&e.Request, reason, now))
+	return makeUnconfirmedAlertLog(e, reason)
 }
 
 // SubmitActionResults records what Reactionners report. It also works for a Scheduler that was
 // demoted in the meantime: only it knows what the report is about.
 func (d *Daemon) SubmitActionResults(results []domain.NotificationResult) {
-	var (
-		pending []pendingBrok
-		ops     []registerOp
-	)
 	d.mu.Lock()
 	now := d.clk.Now()
-	for i := range results {
-		r := &results[i]
-		f := d.alerts.handed[r.RequestID]
-		if f == nil || (r.Attempt > 0 && r.Attempt != f.entry.Attempts) {
-			d.statStaleResults.Add(1)
-			if f == nil && r.Success && r.RequestID != "" {
-				ops = append(ops, registerOp{kind: opDelivered, id: r.RequestID, attempt: r.Attempt})
-			}
-			continue
+	plan := planActionResults(&actionResultsInput{
+		results:     results,
+		handed:      d.alerts.handed,
+		now:         now,
+		active:      d.active,
+		hasRegister: d.register != nil,
+		ownedTerms:  d.owned.terms,
+	})
+	for _, id := range plan.removeHanded {
+		delete(d.alerts.handed, id)
+	}
+	for _, rm := range plan.retries {
+		rm.alert.failures = rm.failures
+		rm.alert.notBefore = rm.notBefore
+		if rm.requeue {
+			rm.alert.entry.HostTerm = rm.hostTerm
+			d.forgetSupersededLocked(d.alerts.putBack(rm.alert)...)
 		}
-		delete(d.alerts.handed, r.RequestID)
-		d.statActionsSent.Add(1)
-		entry := domain.NotificationLogEntry{
-			ObjectType:       r.ObjectType,
-			HostName:         r.HostName,
-			ServiceDesc:      r.ServiceDesc,
-			NotificationType: r.NotificationType,
-			State:            r.State,
-			ContactName:      r.ContactName,
-			CommandName:      r.CommandName,
-			Output:           r.Output,
-			Success:          r.Success,
-			OccurredAt:       r.SentAt,
-		}
-		if entry.OccurredAt.IsZero() {
-			entry.OccurredAt = now
-		}
-		reason := r.Error
-		if reason == "" {
-			reason = r.Output
-		}
-		switch {
-		case r.Success:
-			ops = append(ops, registerOp{kind: opDelivered, id: r.RequestID, attempt: f.entry.Attempts})
-		case r.NotSent:
-			ops = append(ops, d.retryAlertLocked(f.queuedAlert, reason, now))
-		default:
-			// It failed at a point where the message may already have left.
-			d.statUnconfirmedActions.Add(1)
-			d.statErrors.Add(1)
-			entry.Output = "unconfirmed: " + reason
-			ops = append(ops, registerOp{kind: opUnconfirmed, id: r.RequestID, attempt: f.entry.Attempts, reason: reason})
-		}
-		pending = append(pending, pendingBrok{typ: domain.BrokNotification, ts: now, payload: entry})
+	}
+	if plan.stats.stale > 0 {
+		d.statStaleResults.Add(plan.stats.stale)
+	}
+	if plan.stats.sent > 0 {
+		d.statActionsSent.Add(plan.stats.sent)
+	}
+	if plan.stats.unconfirmed > 0 {
+		d.statUnconfirmedActions.Add(plan.stats.unconfirmed)
+	}
+	if plan.stats.deadLetter > 0 {
+		d.statDeadLetterActions.Add(plan.stats.deadLetter)
+	}
+	if plan.stats.errors > 0 {
+		d.statErrors.Add(plan.stats.errors)
 	}
 	d.syncQueueStatsLocked()
-	commit := d.beginBrokCommitLocked(pending)
+	commit := d.beginBrokCommitLocked(plan.broks)
 	d.mu.Unlock()
 
+	d.logDeadLetterAlerts(plan.deadLetterLogs)
 	d.finishBrokCommit(commit)
 	if d.register != nil {
-		d.register.record(ops)
+		d.register.record(plan.ops)
 		d.writeRegister()
 	}
-}
-
-// retryAlertLocked puts back an alert that provably did not leave, or gives up on it.
-func (d *Daemon) retryAlertLocked(a *queuedAlert, reason string, now time.Time) registerOp {
-	a.failures++
-	op := registerOp{kind: opRetry, id: a.id(), attempt: a.entry.Attempts, reason: reason, nextAttempt: now}
-	if a.failures >= a.entry.MaxAttempts {
-		d.statDeadLetterActions.Add(1)
-		d.statErrors.Add(1)
-		op.deadLetter = true
-		d.logger.Error("alert could not be sent, giving up",
-			"id", a.id(), "host", a.entry.Request.HostName, "service", a.entry.Request.ServiceDesc,
-			"contact", a.entry.Request.ContactName, "attempts", a.failures, "err", reason)
-		return op
-	}
-	op.nextAttempt = now.Add(min(time.Duration(1<<min(a.failures, 6))*time.Second, time.Minute))
-	a.notBefore = op.nextAttempt
-	// Otherwise the owner of the host finds the alert in the register.
-	if term := d.hostTermLocked(a.entry.Request.HostName); d.active && (d.register == nil || term > 0) {
-		a.entry.HostTerm = term
-		d.forgetSupersededLocked(d.alerts.putBack(a)...)
-	}
-	return op
 }
 
 // alertOwner is this process as the register knows it. A restarted Scheduler is another owner.
@@ -665,27 +656,35 @@ func (d *Daemon) maybeSweepOutbox(ctx context.Context) {
 			d.register.markDown(err)
 		}
 	}
-	var pending []pendingBrok
+	var (
+		pending         []pendingBrok
+		unconfirmedLogs []unconfirmedAlertLog
+		shedLog         *alertShedLog
+	)
 	d.mu.Lock()
 	if d.active && d.activeGen.Load() == gen {
 		if err == nil {
 			d.lastOutboxSweep = now
 		}
 		for i := range lost {
-			d.reportUnconfirmedLocked(&lost[i], store.OutboxOwnerLostReason, now, &pending)
+			unconfirmedLogs = append(unconfirmedLogs, d.recordUnconfirmedLocked(&lost[i], store.OutboxOwnerLostReason, now, &pending))
 		}
-		d.queueRecordedAlertsLocked(entries, touched)
+		shedLog = d.queueRecordedAlertsLocked(entries, touched)
 		d.syncQueueStatsLocked()
 	}
 	commit := d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
+	d.logUnconfirmedAlerts(unconfirmedLogs)
+	if shedLog != nil {
+		d.logShedAlerts([]alertShedLog{*shedLog})
+	}
 	d.finishBrokCommit(commit)
 }
 
 // queueRecordedAlertsLocked queues the pending alerts read from the register, except those that
 // are already known or were updated after the reading began. A PROBLEM that comes back after its
 // RECOVERY was queued or sent is closed: it would announce an outage that is over.
-func (d *Daemon) queueRecordedAlertsLocked(entries []domain.OutboxEntry, touched map[string]bool) {
+func (d *Daemon) queueRecordedAlertsLocked(entries []domain.OutboxEntry, touched map[string]bool) *alertShedLog {
 	recovering := make(map[string]bool)
 	for i := range entries {
 		if a := (queuedAlert{entry: entries[i]}); a.isRecovery() && !touched[a.id()] && !d.alerts.knows(a.id()) {
@@ -722,9 +721,17 @@ func (d *Daemon) queueRecordedAlertsLocked(entries []domain.OutboxEntry, touched
 			continue
 		}
 		if !d.pushAlertLocked(a) {
-			return // the queue is full, the others stay in the register for the next sweep
+			// the queue is full, the others stay in the register for the next sweep
+			return &alertShedLog{
+				capacity: d.opts.MaxActionQueue,
+				host:     req.HostName,
+				service:  req.ServiceDesc,
+				contact:  req.ContactName,
+				typ:      req.NotificationType,
+			}
 		}
 	}
+	return nil
 }
 
 // incidentOverLocked reports whether the incident that was going on at raisedAt is over.
