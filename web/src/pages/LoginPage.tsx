@@ -53,7 +53,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
     };
   }, []);
 
-  const submit = async (e: React.FormEvent) => {
+  const submit = async (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setBusy(true);
     setError('');
@@ -62,7 +62,7 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
       // Session is held in HttpOnly cookie; keep only non-secret user profile + expires_at in memory.
       setSession(res.user, res.expires_at ?? undefined);
       onLogin(res.user);
-      navigate(returnTo, { replace: true });
+      void navigate(returnTo, { replace: true });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed');
     } finally {
@@ -87,7 +87,12 @@ export const LoginPage: React.FC<{ onLogin: (user: AuthUser) => void }> = ({ onL
           </div>
         </div>
 
-        <form onSubmit={submit} className="space-y-4">
+        <form
+          onSubmit={(e) => {
+            void submit(e);
+          }}
+          className="space-y-4"
+        >
           <div>
             <label htmlFor="login-username" className="mb-1 block text-xs font-medium text-slate-300">
               Username

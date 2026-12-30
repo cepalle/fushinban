@@ -19,10 +19,24 @@ import {
 import { ApiError, api } from '../api/client';
 import { invalidateAfterConfigChange, queryKeys } from '../api/queryKeys';
 import type { AuthUser, ConfigRevision, ValidationIssue } from '../api/types';
+import { assertNever } from '../utils/assertNever';
 
 interface DiffLine {
   kind: 'same' | 'add' | 'del';
   text: string;
+}
+
+function diffLinePresentation(kind: DiffLine['kind']): { className: string; prefix: string } {
+  switch (kind) {
+    case 'add':
+      return { className: 'bg-emerald-500/15 text-emerald-300', prefix: '+ ' };
+    case 'del':
+      return { className: 'bg-rose-500/15 text-rose-300', prefix: '- ' };
+    case 'same':
+      return { className: 'text-slate-400', prefix: '  ' };
+    default:
+      return assertNever(kind, 'ConfigFileEditor diff line kind');
+  }
 }
 
 function computeLineDiff(before: string, after: string): DiffLine[] {
@@ -204,7 +218,6 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     if (!isDirty) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
-      e.returnValue = '';
     };
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
@@ -344,7 +357,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     }
   };
 
-  const handleSave = async (e: React.FormEvent) => {
+  const handleSave = async (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!isAdmin) return;
     const targetPath = (creatingNew ? newFilePath : selectedPath).trim();
@@ -566,7 +579,12 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
         </aside>
 
         {/* File Editor Form */}
-        <form onSubmit={handleSave} className="p-5 space-y-4 min-w-0">
+        <form
+          onSubmit={(e) => {
+            void handleSave(e);
+          }}
+          className="p-5 space-y-4 min-w-0"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2">
             {creatingNew ? (
               <div className="flex-1 min-w-[220px]">
@@ -783,7 +801,7 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                       className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-1.5 font-mono text-[11px]"
                     >
                       {issue.object ? `[${issue.object}] ` : ''}
-                      {issue.file ? `${issue.file}` : ''}
+                      {issue.file ?? ''}
                       {issue.line ? `:${issue.line}` : ''}
                       {issue.file || issue.line ? ': ' : ''}
                       {issue.message}
@@ -932,21 +950,15 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
                       {diffLines.length === 0 ? (
                         <div className="px-3 py-2 text-slate-500">No line changes detected.</div>
                       ) : (
-                        diffLines.map((line, idx) => (
-                          <div
-                            key={idx}
-                            className={`whitespace-pre px-3 py-0.5 ${
-                              line.kind === 'add'
-                                ? 'bg-emerald-500/15 text-emerald-300'
-                                : line.kind === 'del'
-                                  ? 'bg-rose-500/15 text-rose-300'
-                                  : 'text-slate-400'
-                            }`}
-                          >
-                            {line.kind === 'add' ? '+ ' : line.kind === 'del' ? '- ' : '  '}
-                            {line.text}
-                          </div>
-                        ))
+                        diffLines.map((line, idx) => {
+                          const { className, prefix } = diffLinePresentation(line.kind);
+                          return (
+                            <div key={idx} className={`whitespace-pre px-3 py-0.5 ${className}`}>
+                              {prefix}
+                              {line.text}
+                            </div>
+                          );
+                        })
                       )}
                     </div>
                   )}

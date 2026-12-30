@@ -1,9 +1,50 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryClient } from '@tanstack/react-query';
-import { patchCacheFromStreamEvent } from './sse';
+import { ApiError, api, clearSession } from './client';
+import { liveStreamStore, patchCacheFromStreamEvent } from './sse';
 import type { HostStatus, ServiceStatus, StreamEvent } from './types';
+
+class MockEventSource {
+  static instances: MockEventSource[] = [];
+  url: string;
+  withCredentials: boolean;
+  closed = false;
+  onerror: ((ev: Event) => void) | null = null;
+  private listeners = new Map<string, Set<(ev: Event) => void>>();
+
+  constructor(url: string, init?: EventSourceInit) {
+    this.url = url;
+    this.withCredentials = Boolean(init?.withCredentials);
+    MockEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, cb: (ev: Event) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(cb);
+  }
+
+  emit(type: string, data: string, lastEventId = ''): void {
+    const ev = new MessageEvent(type, { data, lastEventId });
+    const set = this.listeners.get(type);
+    if (set) {
+      for (const cb of set) cb(ev);
+    }
+  }
+
+  triggerError(): void {
+    this.onerror?.(new Event('error'));
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
 
 describe('patchCacheFromStreamEvent long_output mutualization', () => {
   it('preserves cached host long_output and invalidates detail query when long_output_changed is true', () => {
@@ -108,5 +149,158 @@ describe('patchCacheFromStreamEvent long_output mutualization', () => {
     const detailData = qc.getQueryData<{ service: ServiceStatus }>(['service', 'web-01', 'HTTP']);
     expect(detailData?.service.output).toBe('OK - new');
     expect(detailData?.service.long_output).toBe('FULL CACHED SERVICE OUTPUT');
+  });
+});
+
+describe('LiveStreamStore effect interpreter', () => {
+  const origES = globalThis.EventSource;
+
+  beforeEach(() => {
+    MockEventSource.instances = [];
+    liveStreamStore.resetForTests();
+    Object.defineProperty(globalThis, 'EventSource', {
+      value: MockEventSource,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  afterEach(() => {
+    liveStreamStore.resetForTests();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    clearSession();
+    Object.defineProperty(globalThis, 'EventSource', {
+      value: origES,
+      configurable: true,
+      writable: true,
+    });
+  });
+
+  it('safely ignores malformed JSON and non-StreamEvent frames while staying live', async () => {
+    vi.useFakeTimers();
+    const qc = new QueryClient();
+    vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-frames' });
+
+    liveStreamStore.start(qc);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const es = MockEventSource.instances[0];
+    expect(es).toBeDefined();
+
+    es?.emit('update', '{not valid json', '11');
+    expect(liveStreamStore.getStatus()).toBe('live');
+    expect(liveStreamStore.getLastEventId()).toBe('11');
+    expect(liveStreamStore.getEvents()).toHaveLength(0);
+
+    es?.emit('update', JSON.stringify({ missingType: true }), '12');
+    expect(liveStreamStore.getLastEventId()).toBe('12');
+    expect(liveStreamStore.getEvents()).toHaveLength(0);
+
+    es?.emit(
+      'update',
+      JSON.stringify({
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2026-12-30T10:00:00Z',
+        data: { name: 'web-01', state: 0, output: 'OK' },
+      }),
+      '13',
+    );
+    expect(liveStreamStore.getLastEventId()).toBe('13');
+    expect(liveStreamStore.getEvents()).toHaveLength(1);
+  });
+
+  it('falls back to cookie auth on HTTP 404/405/501 and checks session on stream error', async () => {
+    vi.useFakeTimers();
+    const qc = new QueryClient();
+    vi.spyOn(api, 'createStreamTicket').mockRejectedValue(new ApiError(404, 'not found'));
+    const sessionSpy = vi.spyOn(api, 'session').mockResolvedValueOnce({
+      authenticated: false,
+      user: null,
+    });
+    const unauthHandler = vi.fn();
+    window.addEventListener('shinken:unauthorized', unauthHandler);
+
+    try {
+      liveStreamStore.start(qc);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(MockEventSource.instances).toHaveLength(1);
+      const es = MockEventSource.instances[0];
+      expect(es?.url).toBe('/api/v1/stream');
+      expect(es?.withCredentials).toBe(true);
+
+      es?.triggerError();
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(sessionSpy).toHaveBeenCalledTimes(1);
+      expect(liveStreamStore.getStatus()).toBe('unauthorized');
+      expect(unauthHandler).toHaveBeenCalledTimes(1);
+    } finally {
+      window.removeEventListener('shinken:unauthorized', unauthHandler);
+    }
+  });
+
+  it('refcounts multiple subscribers and coalesces burst updates over 150ms', async () => {
+    vi.useFakeTimers();
+    const qc = new QueryClient();
+    const ticketSpy = vi.spyOn(api, 'createStreamTicket').mockResolvedValue({ ticket: 'tkt-burst' });
+
+    liveStreamStore.start(qc);
+    liveStreamStore.start(qc);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ticketSpy).toHaveBeenCalledTimes(1);
+
+    const es = MockEventSource.instances[0];
+    expect(es).toBeDefined();
+
+    // First event applies immediately (leading edge)
+    es?.emit(
+      'update',
+      JSON.stringify({
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2026-12-30T10:00:01Z',
+        data: { name: 'web-01', state: 0, output: 'first' },
+      }),
+      '1',
+    );
+    expect(liveStreamStore.getEvents()).toHaveLength(1);
+
+    // Burst events within 150ms coalesce into a single entry on timer flush
+    es?.emit(
+      'update',
+      JSON.stringify({
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2026-12-30T10:00:02Z',
+        data: { name: 'web-01', state: 1, output: 'down', transitioned: true },
+      }),
+      '2',
+    );
+    es?.emit(
+      'update',
+      JSON.stringify({
+        type: 'host_status',
+        source: 'sched-1',
+        timestamp: '2026-12-30T10:00:03Z',
+        data: { name: 'web-01', state: 1, output: 'still down', transitioned: false },
+      }),
+      '3',
+    );
+    expect(liveStreamStore.getEvents()).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(150);
+    expect(liveStreamStore.getEvents()).toHaveLength(2);
+    expect(liveStreamStore.getEvents()[0]?.data.output).toBe('still down');
+    expect(liveStreamStore.getEvents()[0]?.data.transitioned).toBe(true);
+
+    // First stop keeps stream alive; second stop closes it
+    liveStreamStore.stop();
+    expect(es?.closed).toBe(false);
+    liveStreamStore.stop();
+    expect(es?.closed).toBe(true);
+    expect(liveStreamStore.getStatus()).toBe('disconnected');
   });
 });

@@ -1,11 +1,54 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import { z } from 'zod';
+import { assertNever } from '../utils/assertNever';
+import {
+  AuditEntrySchema,
+  AuthUserListSchema,
+  AuthUserSchema,
+  CommandOkResponseSchema,
+  ConfigFileEntrySchema,
+  ConfigFilesResponseSchema,
+  ConfigObjectsResponseSchema,
+  ConfigRevisionListSchema,
+  ContactDowntimeListSchema,
+  DiscoveryRunListSchema,
+  DiscoveryRunSchema,
+  HostDetailResponseSchema,
+  HostStatusListSchema,
+  ImpactGraphDataSchema,
+  InstallPackResponseSchema,
+  LivestatusResultSchema,
+  LoginResponseSchema,
+  MigrateConfigResponseSchema,
+  NotificationLogEntrySchema,
+  OIDCConfigResponseSchema,
+  OverviewStatsSchema,
+  PackManifestListSchema,
+  PaginatedHostsResponseSchema,
+  PaginatedProblemsResponseSchema,
+  PaginatedServicesResponseSchema,
+  PerfdataResponseSchema,
+  ProblemSummaryListSchema,
+  RawCommandResponseSchema,
+  ReloadResponseSchema,
+  RetentionStatsSchema,
+  RollbackRevisionResponseSchema,
+  SaveConfigFileResponseSchema,
+  ServiceDetailResponseSchema,
+  ServiceStatusListSchema,
+  SessionResponseSchema,
+  StateHistoryEntrySchema,
+  StreamTicketResponseSchema,
+  StringArraySchema,
+  TopologySnapshotSchema,
+  ValidationResultSchema,
+  createKeysetPaginatedResponseSchema,
+  parseProblemDetails,
+} from './schemas';
 import type {
-  Acknowledgement,
-  AuditEntry,
   AuthUser,
   CommandOkResponse,
-  Comment,
   ConfigFileEntry,
   ConfigFilesResponse,
   ConfigObjectsResponse,
@@ -14,7 +57,8 @@ import type {
   CreateUserRequest,
   DiscoveryRun,
   DiscoveryScanRequest,
-  Downtime,
+  HistoryEntry,
+  HostDetailResponse,
   HostStatus,
   ImpactGraphData,
   InstallPackResponse,
@@ -22,24 +66,25 @@ import type {
   LoginResponse,
   MigrateConfigRequest,
   MigrateConfigResponse,
-  NotificationLogEntry,
-  ObjectType,
   OIDCConfigResponse,
+  ObjectType,
   OverviewStats,
   PackManifest,
   PaginatedResponse,
-  PerfdataPoint,
+  PerfdataResponse,
   ProblemDetails,
   ProblemSummary,
   RawCommandResponse,
+  ReloadResponse,
   RetentionPruneRequest,
   RetentionStats,
   RollbackRevisionResponse,
   SaveConfigFileRequest,
   SaveConfigFileResponse,
   ScheduleContactDowntimeRequest,
+  ServiceDetailResponse,
   ServiceStatus,
-  StateHistoryEntry,
+  SessionResponse,
   StreamTicketResponse,
   TopologySnapshot,
   UpdateUserRequest,
@@ -83,6 +128,25 @@ export class ApiError extends Error {
     this.code = problem?.code;
     this.requestId = problem?.request_id;
     this.problem = problem;
+  }
+}
+
+export class ResponseValidationError extends ApiError {
+  readonly issues: readonly z.core.$ZodIssue[];
+
+  constructor(path: string, status: number, issues: readonly z.core.$ZodIssue[]) {
+    const summary = issues
+      .slice(0, 3)
+      .map((issue) => `${issue.path.length > 0 ? issue.path.join('.') : '<root>'}: ${issue.message}`)
+      .join('; ');
+    const detail = `Invalid API response from ${path}: ${summary || 'schema validation failed'}`;
+    super(status, detail, undefined, {
+      status,
+      detail,
+      code: 'invalid_response_payload',
+    });
+    this.name = 'ResponseValidationError';
+    this.issues = issues;
   }
 }
 
@@ -161,10 +225,7 @@ export interface ImpactGraphParams {
   max_nodes?: number;
 }
 
-async function apiRequestWithResponse<T>(
-  path: string,
-  init: RequestInit = {},
-): Promise<{ data: T; response: Response }> {
+async function performFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers);
   if (sessionState.bearerToken && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${sessionState.bearerToken}`);
@@ -191,41 +252,76 @@ async function apiRequestWithResponse<T>(
   }
 
   if (!resp.ok) {
-    let detail = resp.statusText || `HTTP ${resp.status}`;
+    const fallbackDetail = resp.statusText || `HTTP ${resp.status}`;
+    let detail = fallbackDetail;
     let errors: ValidationIssue[] | undefined;
     let problem: ProblemDetails | undefined;
     try {
-      const body = (await resp.json()) as Partial<ProblemDetails> & {
-        error?: string;
-        message?: string;
-      };
-      detail = body.detail || body.error || body.message || body.title || detail;
-      if (Array.isArray(body.errors)) {
-        errors = body.errors;
-      }
-      problem = {
-        type: body.type,
-        title: body.title,
-        status: typeof body.status === 'number' ? body.status : resp.status,
-        detail,
-        code: body.code,
-        request_id: body.request_id,
-        errors,
-      };
+      const rawError: unknown = await resp.json();
+      const parsed = parseProblemDetails(rawError, resp.status, fallbackDetail);
+      detail = parsed.detail;
+      errors = parsed.errors;
+      problem = parsed.problem;
     } catch {
       // ignore non-JSON error body
     }
     throw new ApiError(resp.status, detail, errors, problem);
   }
-  if (resp.status === 204) {
-    return { data: undefined as T, response: resp };
-  }
-  return { data: (await resp.json()) as T, response: resp };
+
+  return resp;
 }
 
-export async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const { data } = await apiRequestWithResponse<T>(path, init);
+async function parseJsonBody(resp: Response, path: string): Promise<unknown> {
+  try {
+    const raw: unknown = await resp.json();
+    return raw;
+  } catch {
+    const detail = `Invalid JSON response from ${path}`;
+    throw new ApiError(resp.status, detail, undefined, {
+      status: resp.status,
+      detail,
+      code: 'invalid_json_response',
+    });
+  }
+}
+
+async function requestValidatedWithResponse<T>(
+  path: string,
+  schema: z.ZodType<T>,
+  init: RequestInit = {},
+): Promise<{ data: T; response: Response }> {
+  const resp = await performFetch(path, init);
+  const raw: unknown = resp.status === 204 ? undefined : await parseJsonBody(resp, path);
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) {
+    throw new ResponseValidationError(path, resp.status, parsed.error.issues);
+  }
+  return { data: parsed.data, response: resp };
+}
+
+async function requestValidated<T>(
+  path: string,
+  schema: z.ZodType<T>,
+  init: RequestInit = {},
+): Promise<T> {
+  const { data } = await requestValidatedWithResponse(path, schema, init);
   return data;
+}
+
+export async function apiRequest<T = unknown>(
+  path: string,
+  init: RequestInit = {},
+  schema?: z.ZodType<T>,
+): Promise<T> {
+  if (schema !== undefined) {
+    return requestValidated(path, schema, init);
+  }
+  const resp = await performFetch(path, init);
+  if (resp.status === 204) {
+    return undefined as T;
+  }
+  const raw = await parseJsonBody(resp, path);
+  return raw as T;
 }
 
 function buildQuery(entries: Record<string, string | number | boolean | undefined>): string {
@@ -237,48 +333,65 @@ function buildQuery(entries: Record<string, string | number | boolean | undefine
   return qs.toString();
 }
 
+function historyEntrySchemaFor(type: 'state' | 'notification' | 'audit'): z.ZodType<HistoryEntry> {
+  switch (type) {
+    case 'state':
+      return StateHistoryEntrySchema;
+    case 'notification':
+      return NotificationLogEntrySchema;
+    case 'audit':
+      return AuditEntrySchema;
+    default:
+      return assertNever(type, 'history type');
+  }
+}
+
 export const api = {
-  login: (username: string, password: string) =>
-    apiRequest<LoginResponse>('/api/v1/auth/login', {
+  login: (username: string, password: string): Promise<LoginResponse> =>
+    requestValidated('/api/v1/auth/login', LoginResponseSchema, {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
-  logout: () =>
-    apiRequest<CommandOkResponse>('/api/v1/auth/logout', {
+  logout: (): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/auth/logout', CommandOkResponseSchema, {
       method: 'POST',
     }),
-  oidcConfig: () => apiRequest<OIDCConfigResponse>('/api/v1/auth/oidc/config'),
-  session: () =>
-    apiRequest<{ authenticated: boolean; user: AuthUser | null }>('/api/v1/auth/session'),
-  me: () => apiRequest<AuthUser>('/api/v1/auth/me'),
-  createStreamTicket: () =>
-    apiRequest<StreamTicketResponse>('/api/v1/stream/ticket', {
+  oidcConfig: (): Promise<OIDCConfigResponse> =>
+    requestValidated('/api/v1/auth/oidc/config', OIDCConfigResponseSchema),
+  session: (): Promise<SessionResponse> =>
+    requestValidated('/api/v1/auth/session', SessionResponseSchema),
+  me: (): Promise<AuthUser> => requestValidated('/api/v1/auth/me', AuthUserSchema),
+  createStreamTicket: (): Promise<StreamTicketResponse> =>
+    requestValidated('/api/v1/stream/ticket', StreamTicketResponseSchema, {
       method: 'POST',
     }),
-  listUsers: () => apiRequest<AuthUser[]>('/api/v1/users'),
-  createUser: (payload: CreateUserRequest) =>
-    apiRequest<AuthUser>('/api/v1/users', {
+  listUsers: (): Promise<AuthUser[]> => requestValidated('/api/v1/users', AuthUserListSchema),
+  createUser: (payload: CreateUserRequest): Promise<AuthUser> =>
+    requestValidated('/api/v1/users', AuthUserSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateUser: (id: number, payload: UpdateUserRequest) =>
-    apiRequest<AuthUser>(`/api/v1/users/${id}`, {
+  updateUser: (id: number, payload: UpdateUserRequest): Promise<AuthUser> =>
+    requestValidated(`/api/v1/users/${id}`, AuthUserSchema, {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  deleteUser: (id: number) =>
-    apiRequest<CommandOkResponse>(`/api/v1/users/${id}`, {
+  deleteUser: (id: number): Promise<CommandOkResponse> =>
+    requestValidated(`/api/v1/users/${id}`, CommandOkResponseSchema, {
       method: 'DELETE',
     }),
-  runDiscovery: (payload: DiscoveryScanRequest) =>
-    apiRequest<DiscoveryRun>('/api/v1/discovery/scan', {
+  runDiscovery: (payload: DiscoveryScanRequest): Promise<DiscoveryRun> =>
+    requestValidated('/api/v1/discovery/scan', DiscoveryRunSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  listDiscoveryRuns: () => apiRequest<DiscoveryRun[]>('/api/v1/discovery/runs'),
-  overview: () => apiRequest<OverviewStats>('/api/v1/overview'),
-  hosts: (params = '') => apiRequest<HostStatus[]>(`/api/v1/hosts${params ? `?${params}` : ''}`),
-  hostsPage: (params: HostQueryParams = {}) => {
+  listDiscoveryRuns: (): Promise<DiscoveryRun[]> =>
+    requestValidated('/api/v1/discovery/runs', DiscoveryRunListSchema),
+  overview: (): Promise<OverviewStats> =>
+    requestValidated('/api/v1/overview', OverviewStatsSchema),
+  hosts: (params = ''): Promise<HostStatus[]> =>
+    requestValidated(`/api/v1/hosts${params ? `?${params}` : ''}`, HostStatusListSchema),
+  hostsPage: (params: HostQueryParams = {}): Promise<PaginatedResponse<HostStatus>> => {
     const qs = buildQuery({
       q: params.q,
       state: params.state,
@@ -291,20 +404,13 @@ export const api = {
       cursor: params.cursor,
       envelope: 'true',
     });
-    return apiRequest<PaginatedResponse<HostStatus>>(`/api/v1/hosts?${qs}`);
+    return requestValidated(`/api/v1/hosts?${qs}`, PaginatedHostsResponseSchema);
   },
-  hostDetail: (name: string) =>
-    apiRequest<{
-      host: HostStatus;
-      services: ServiceStatus[];
-      downtimes: Downtime[];
-      acknowledgements: Acknowledgement[];
-      comments: Comment[];
-      history: StateHistoryEntry[];
-      metrics: string[];
-    }>(`/api/v1/hosts/${encodeURIComponent(name)}`),
-  services: (params = '') => apiRequest<ServiceStatus[]>(`/api/v1/services${params ? `?${params}` : ''}`),
-  servicesPage: (params: ServiceQueryParams = {}) => {
+  hostDetail: (name: string): Promise<HostDetailResponse> =>
+    requestValidated(`/api/v1/hosts/${encodeURIComponent(name)}`, HostDetailResponseSchema),
+  services: (params = ''): Promise<ServiceStatus[]> =>
+    requestValidated(`/api/v1/services${params ? `?${params}` : ''}`, ServiceStatusListSchema),
+  servicesPage: (params: ServiceQueryParams = {}): Promise<PaginatedResponse<ServiceStatus>> => {
     const qs = buildQuery({
       q: params.q,
       state: params.state,
@@ -319,39 +425,45 @@ export const api = {
       cursor: params.cursor,
       envelope: 'true',
     });
-    return apiRequest<PaginatedResponse<ServiceStatus>>(`/api/v1/services?${qs}`);
+    return requestValidated(`/api/v1/services?${qs}`, PaginatedServicesResponseSchema);
   },
-  serviceDetail: (host: string, desc: string) =>
-    apiRequest<{
-      service: ServiceStatus;
-      downtimes: Downtime[];
-      acknowledgements: Acknowledgement[];
-      comments: Comment[];
-      history: StateHistoryEntry[];
-      metrics: string[];
-    }>(`/api/v1/services/${encodeURIComponent(host)}/${encodeURIComponent(desc)}`),
-  problems: () => apiRequest<ProblemSummary[]>('/api/v1/problems'),
-  problemsPage: (params: PaginationParams = {}) => {
+  serviceDetail: (host: string, desc: string): Promise<ServiceDetailResponse> =>
+    requestValidated(
+      `/api/v1/services/${encodeURIComponent(host)}/${encodeURIComponent(desc)}`,
+      ServiceDetailResponseSchema,
+    ),
+  problems: (): Promise<ProblemSummary[]> =>
+    requestValidated('/api/v1/problems', ProblemSummaryListSchema),
+  problemsPage: (params: PaginationParams = {}): Promise<PaginatedResponse<ProblemSummary>> => {
     const qs = buildQuery({
       limit: params.limit ?? 100,
       cursor: params.cursor,
       envelope: 'true',
     });
-    return apiRequest<PaginatedResponse<ProblemSummary>>(`/api/v1/problems?${qs}`);
+    return requestValidated(`/api/v1/problems?${qs}`, PaginatedProblemsResponseSchema);
   },
-  perfdata: (host: string, service: string, metric: string, range: string) => {
+  perfdata: (
+    host: string,
+    service: string,
+    metric: string,
+    range: string,
+  ): Promise<PerfdataResponse> => {
     const qs = new URLSearchParams({ host, service, from: range, points: '180' });
     if (metric) qs.set('metric', metric);
-    return apiRequest<{ metric: string; metrics: string[]; points: PerfdataPoint[] }>(
-      `/api/v1/perfdata?${qs.toString()}`,
-    );
+    return requestValidated(`/api/v1/perfdata?${qs.toString()}`, PerfdataResponseSchema);
   },
-  history: (type: 'state' | 'notification' | 'audit', q = '', limit = 100, offset = 0) => {
+  history: (
+    type: 'state' | 'notification' | 'audit',
+    q = '',
+    limit = 100,
+    offset = 0,
+  ): Promise<HistoryEntry[]> => {
     const qs = new URLSearchParams({ type, limit: String(limit) });
     if (offset > 0) qs.set('offset', String(offset));
     if (q) qs.set('q', q);
-    return apiRequest<Array<StateHistoryEntry | NotificationLogEntry | AuditEntry>>(
+    return requestValidated(
       `/api/v1/history?${qs.toString()}`,
+      z.array(historyEntrySchemaFor(type)),
     );
   },
   historyPage: async (
@@ -360,58 +472,75 @@ export const api = {
     limit = 100,
     params: { cursor?: string; offset?: number } = {},
   ): Promise<{
-    items: Array<StateHistoryEntry | NotificationLogEntry | AuditEntry>;
+    items: HistoryEntry[];
     next_cursor?: string;
     total?: number;
   }> => {
     const qs = new URLSearchParams({ type, limit: String(limit), envelope: 'true' });
     if (params.cursor) {
       qs.set('cursor', params.cursor);
-    } else if (params.offset && params.offset > 0) {
+    } else if (params.offset !== undefined && params.offset > 0) {
       qs.set('offset', String(params.offset));
     }
     if (q) qs.set('q', q);
-    const { data, response } = await apiRequestWithResponse<
-      | Array<StateHistoryEntry | NotificationLogEntry | AuditEntry>
-      | PaginatedResponse<StateHistoryEntry | NotificationLogEntry | AuditEntry>
-    >(`/api/v1/history?${qs.toString()}`);
-    const headerCursor = response.headers.get('X-Next-Cursor') || undefined;
+
+    const itemSchema = historyEntrySchemaFor(type);
+    const responseSchema = z.union([
+      z.array(itemSchema),
+      createKeysetPaginatedResponseSchema(itemSchema),
+    ]);
+    const { data, response } = await requestValidatedWithResponse(
+      `/api/v1/history?${qs.toString()}`,
+      responseSchema,
+    );
+    const rawHeaderCursor = response.headers.get('X-Next-Cursor');
+    const headerCursor = rawHeaderCursor ? rawHeaderCursor : undefined;
     if (Array.isArray(data)) {
       return { items: data, next_cursor: headerCursor };
     }
     return {
-      items: data.items ?? [],
+      items: data.items,
       next_cursor: data.next_cursor || headerCursor,
       total: data.total,
     };
   },
-  topology: () => apiRequest<TopologySnapshot>('/api/v1/topology'),
-  impactGraph: (params: ImpactGraphParams = {}) => {
+  topology: (): Promise<TopologySnapshot> =>
+    requestValidated('/api/v1/topology', TopologySnapshotSchema),
+  impactGraph: (params: ImpactGraphParams = {}): Promise<ImpactGraphData> => {
     const qs = buildQuery({
       root: params.root,
       radius: params.radius,
       max_nodes: params.max_nodes,
     });
-    return apiRequest<ImpactGraphData>(`/api/v1/impact-graph${qs ? `?${qs}` : ''}`);
+    return requestValidated(
+      `/api/v1/impact-graph${qs ? `?${qs}` : ''}`,
+      ImpactGraphDataSchema,
+    );
   },
-  configObjects: () => apiRequest<ConfigObjectsResponse>('/api/v1/config'),
-  getConfigContacts: () => apiRequest<string[]>('/api/v1/config/contacts'),
-  validateConfig: (content: string, filename = 'sandbox.cfg') =>
-    apiRequest<ValidationResult>('/api/v1/config/validate', {
+  configObjects: (): Promise<ConfigObjectsResponse> =>
+    requestValidated('/api/v1/config', ConfigObjectsResponseSchema),
+  getConfigContacts: (): Promise<string[]> =>
+    requestValidated('/api/v1/config/contacts', StringArraySchema),
+  validateConfig: (content: string, filename = 'sandbox.cfg'): Promise<ValidationResult> =>
+    requestValidated('/api/v1/config/validate', ValidationResultSchema, {
       method: 'POST',
       body: JSON.stringify({ filename, content }),
     }),
-  reloadConfig: () =>
-    apiRequest<{ ok: boolean; config_hash?: string; message?: string }>('/api/v1/config/reload', {
+  reloadConfig: (): Promise<ReloadResponse> =>
+    requestValidated('/api/v1/config/reload', ReloadResponseSchema, {
       method: 'POST',
     }),
-  livestatus: (query: string) =>
-    apiRequest<LivestatusResult>('/api/v1/livestatus', {
+  livestatus: (query: string): Promise<LivestatusResult> =>
+    requestValidated('/api/v1/livestatus', LivestatusResultSchema, {
       method: 'POST',
       body: JSON.stringify({ query }),
     }),
-  forceCheck: (object_type: ObjectType, host_name: string, service_desc?: string) =>
-    apiRequest<CommandOkResponse>('/api/v1/commands/force-check', {
+  forceCheck: (
+    object_type: ObjectType,
+    host_name: string,
+    service_desc?: string,
+  ): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/commands/force-check', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify({ object_type, host_name, service_desc }),
     }),
@@ -423,13 +552,17 @@ export const api = {
     sticky: boolean;
     persistent: boolean;
     notify: boolean;
-  }) =>
-    apiRequest<CommandOkResponse>('/api/v1/commands/acknowledge', {
+  }): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/commands/acknowledge', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  removeAck: (object_type: ObjectType, host_name: string, service_desc?: string) =>
-    apiRequest<CommandOkResponse>('/api/v1/commands/remove-ack', {
+  removeAck: (
+    object_type: ObjectType,
+    host_name: string,
+    service_desc?: string,
+  ): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/commands/remove-ack', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify({ object_type, host_name, service_desc }),
     }),
@@ -440,14 +573,15 @@ export const api = {
     comment: string;
     start_time: string;
     end_time: string;
-  }) =>
-    apiRequest<CommandOkResponse>('/api/v1/commands/downtime', {
+  }): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/commands/downtime', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  cancelDowntime: (id: string, host: string) =>
-    apiRequest<CommandOkResponse>(
+  cancelDowntime: (id: string, host: string): Promise<CommandOkResponse> =>
+    requestValidated(
       `/api/v1/commands/downtime/${encodeURIComponent(id)}?host=${encodeURIComponent(host)}`,
+      CommandOkResponseSchema,
       {
         method: 'DELETE',
       },
@@ -458,14 +592,15 @@ export const api = {
     service_desc?: string;
     content: string;
     persistent: boolean;
-  }) =>
-    apiRequest<CommandOkResponse>('/api/v1/commands/comment', {
+  }): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/commands/comment', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  deleteComment: (id: string, host: string) =>
-    apiRequest<CommandOkResponse>(
+  deleteComment: (id: string, host: string): Promise<CommandOkResponse> =>
+    requestValidated(
       `/api/v1/commands/comment/${encodeURIComponent(id)}?host=${encodeURIComponent(host)}`,
+      CommandOkResponseSchema,
       {
         method: 'DELETE',
       },
@@ -476,8 +611,8 @@ export const api = {
     service_desc?: string;
     feature: 'checks' | 'notifications';
     enabled: boolean;
-  }) =>
-    apiRequest<CommandOkResponse>('/api/v1/commands/toggle', {
+  }): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/commands/toggle', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -487,67 +622,83 @@ export const api = {
     exit_code: number;
     output: string;
     perfdata_raw?: string;
-  }) =>
-    apiRequest<CommandOkResponse>('/api/v1/passive', {
+  }): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/passive', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   // v3: Contact Downtimes
-  listContactDowntimes: () => apiRequest<ContactDowntime[]>('/api/v1/contact-downtimes'),
-  scheduleContactDowntime: (payload: ScheduleContactDowntimeRequest) =>
-    apiRequest<CommandOkResponse>('/api/v1/commands/contact-downtime', {
+  listContactDowntimes: (): Promise<ContactDowntime[]> =>
+    requestValidated('/api/v1/contact-downtimes', ContactDowntimeListSchema),
+  scheduleContactDowntime: (payload: ScheduleContactDowntimeRequest): Promise<CommandOkResponse> =>
+    requestValidated('/api/v1/commands/contact-downtime', CommandOkResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  cancelContactDowntime: (id: string) =>
-    apiRequest<CommandOkResponse>(`/api/v1/commands/contact-downtime/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
+  cancelContactDowntime: (id: string): Promise<CommandOkResponse> =>
+    requestValidated(
+      `/api/v1/commands/contact-downtime/${encodeURIComponent(id)}`,
+      CommandOkResponseSchema,
+      {
+        method: 'DELETE',
+      },
+    ),
   // v3: Raw Nagios/Shinken External Command Pipe
-  sendRawCommand: (command: string) =>
-    apiRequest<RawCommandResponse>('/api/v1/commands/raw', {
+  sendRawCommand: (command: string): Promise<RawCommandResponse> =>
+    requestValidated('/api/v1/commands/raw', RawCommandResponseSchema, {
       method: 'POST',
       body: JSON.stringify({ command }),
     }),
   // v3: Config File Editor & Revision Rollback
-  listConfigFiles: () => apiRequest<ConfigFilesResponse>('/api/v1/config/files'),
-  getConfigFile: (path: string) =>
-    apiRequest<ConfigFileEntry>(`/api/v1/config/file?path=${encodeURIComponent(path)}`),
-  saveConfigFile: (payload: SaveConfigFileRequest) =>
-    apiRequest<SaveConfigFileResponse>('/api/v1/config/file', {
+  listConfigFiles: (): Promise<ConfigFilesResponse> =>
+    requestValidated('/api/v1/config/files', ConfigFilesResponseSchema),
+  getConfigFile: (path: string): Promise<ConfigFileEntry> =>
+    requestValidated(
+      `/api/v1/config/file?path=${encodeURIComponent(path)}`,
+      ConfigFileEntrySchema,
+    ),
+  saveConfigFile: (payload: SaveConfigFileRequest): Promise<SaveConfigFileResponse> =>
+    requestValidated('/api/v1/config/file', SaveConfigFileResponseSchema, {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  deleteConfigFile: (path: string, expectedSha256?: string) => {
+  deleteConfigFile: (path: string, expectedSha256?: string): Promise<CommandOkResponse> => {
     const qs = new URLSearchParams({ path });
     if (expectedSha256) qs.set('expected_sha256', expectedSha256);
-    return apiRequest<CommandOkResponse>(`/api/v1/config/file?${qs.toString()}`, {
+    return requestValidated(`/api/v1/config/file?${qs.toString()}`, CommandOkResponseSchema, {
       method: 'DELETE',
     });
   },
-  listConfigRevisions: (path?: string) =>
-    apiRequest<ConfigRevision[]>(
+  listConfigRevisions: (path?: string): Promise<ConfigRevision[]> =>
+    requestValidated(
       `/api/v1/config/revisions${path ? `?path=${encodeURIComponent(path)}` : ''}`,
+      ConfigRevisionListSchema,
     ),
-  rollbackConfigRevision: (id: number) =>
-    apiRequest<RollbackRevisionResponse>(`/api/v1/config/revisions/${id}/rollback`, {
+  rollbackConfigRevision: (id: number): Promise<RollbackRevisionResponse> =>
+    requestValidated(`/api/v1/config/revisions/${id}/rollback`, RollbackRevisionResponseSchema, {
       method: 'POST',
     }),
-  migrateConfig: (payload: MigrateConfigRequest) =>
-    apiRequest<MigrateConfigResponse>('/api/v1/config/migrate', {
+  migrateConfig: (payload: MigrateConfigRequest): Promise<MigrateConfigResponse> =>
+    requestValidated('/api/v1/config/migrate', MigrateConfigResponseSchema, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
   // v3: Monitoring Packs
-  listPacks: () => apiRequest<PackManifest[]>('/api/v1/packs'),
-  installPack: (name: string) =>
-    apiRequest<InstallPackResponse>(`/api/v1/packs/${encodeURIComponent(name)}/install`, {
-      method: 'POST',
-    }),
+  listPacks: (): Promise<PackManifest[]> =>
+    requestValidated('/api/v1/packs', PackManifestListSchema),
+  installPack: (name: string): Promise<InstallPackResponse> =>
+    requestValidated(
+      `/api/v1/packs/${encodeURIComponent(name)}/install`,
+      InstallPackResponseSchema,
+      {
+        method: 'POST',
+      },
+    ),
   // v3: PostgreSQL Retention & Maintenance
-  maintenanceStats: () => apiRequest<RetentionStats>('/api/v1/admin/maintenance/stats'),
-  runMaintenancePrune: (payload?: RetentionPruneRequest) =>
-    apiRequest<RetentionStats>('/api/v1/admin/maintenance/prune', {
+  maintenanceStats: (): Promise<RetentionStats> =>
+    requestValidated('/api/v1/admin/maintenance/stats', RetentionStatsSchema),
+  runMaintenancePrune: (payload?: RetentionPruneRequest): Promise<RetentionStats> =>
+    requestValidated('/api/v1/admin/maintenance/prune', RetentionStatsSchema, {
       method: 'POST',
       body: JSON.stringify(payload ?? {}),
     }),

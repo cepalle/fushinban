@@ -11,8 +11,37 @@ import { StateBadge, StateTypePill } from '../components/StateBadge';
 import { QueryStateGuard } from '../components/QueryStateGuard';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { useVirtualList } from '../hooks/useVirtualList';
+import { assertNever } from '../utils/assertNever';
 
 const PAGE_SIZE = 100;
+
+type HistoryTab = 'state' | 'notification' | 'audit';
+type HistoryRow = StateHistoryEntry | NotificationLogEntry | AuditEntry;
+
+function isStateHistoryEntry(row: HistoryRow | undefined): row is StateHistoryEntry {
+  return row !== undefined && 'attempt' in row && 'state_type' in row;
+}
+
+function isNotificationLogEntry(row: HistoryRow | undefined): row is NotificationLogEntry {
+  return row !== undefined && 'notification_type' in row && 'contact_name' in row;
+}
+
+function isAuditEntry(row: HistoryRow | undefined): row is AuditEntry {
+  return row !== undefined && 'actor' in row && 'action' in row;
+}
+
+function historyTabLabel(tab: HistoryTab): string {
+  switch (tab) {
+    case 'state':
+      return 'State Alerts';
+    case 'notification':
+      return 'Notifications';
+    case 'audit':
+      return 'Audit Log';
+    default:
+      return assertNever(tab, 'HistoryPage tab');
+  }
+}
 
 interface HistoryCursorEntry {
   cursor: string;
@@ -32,7 +61,7 @@ function formatAuditDetails(details: AuditEntry['details']): string {
 
 export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const isAdmin = user.role === 'admin';
-  const [tab, setTab] = useState<'state' | 'notification' | 'audit'>('state');
+  const [tab, setTab] = useState<HistoryTab>('state');
   const effectiveTab = !isAdmin && tab === 'audit' ? 'state' : tab;
   const visibleTabs = isAdmin
     ? (['state', 'notification', 'audit'] as const)
@@ -50,7 +79,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   const cursorStack = paging.q === debouncedQ ? paging.stack : INITIAL_STACK;
   const pageIndex = paging.q === debouncedQ ? paging.pageIndex : 0;
 
-  const handleTabChange = (nextTab: 'state' | 'notification' | 'audit') => {
+  const handleTabChange = (nextTab: HistoryTab) => {
     setPaging({ q: debouncedQ, stack: INITIAL_STACK, pageIndex: 0 });
     setTab(nextTab);
   };
@@ -121,7 +150,7 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                 effectiveTab === t ? 'bg-sky-600 text-white' : 'text-slate-500 dark:text-slate-400'
               }`}
             >
-              {t === 'state' ? 'State Alerts' : t === 'notification' ? 'Notifications' : 'Audit Log'}
+              {historyTabLabel(t)}
             </button>
           ))}
         </div>
@@ -179,161 +208,172 @@ export const HistoryPage: React.FC<{ user: AuthUser }> = ({ user }) => {
         >
           {rows.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500">No entries recorded yet.</div>
-          ) : effectiveTab === 'state' ? (
-            <table className="w-full table-fixed text-left text-xs">
-              <colgroup>
-                <col className="w-[18%]" />
-                <col className="w-[24%]" />
-                <col className="w-[18%]" />
-                <col className="w-[40%]" />
-              </colgroup>
-              <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="px-4 py-2.5">Time</th>
-                  <th className="px-4 py-2.5">Target</th>
-                  <th className="px-4 py-2.5">State</th>
-                  <th className="px-4 py-2.5">Output</th>
-                </tr>
-              </thead>
-              <tbody className="font-mono">
-                {paddingTop > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={4} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                  </tr>
-                )}
-                {virtualItems.map((vItem) => {
-                  const e = rows[vItem.index] as StateHistoryEntry | undefined;
-                  if (!e) return null;
-                  return (
-                    <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
-                        {new Date(e.occurred_at).toLocaleString()}
-                      </td>
-                      <td className="px-4 py-2 font-semibold text-sky-600 dark:text-sky-400 truncate">
-                        {e.host_name}
-                        {e.service_desc ? ` / ${e.service_desc}` : ''}
-                      </td>
-                      <td className="px-4 py-2">
-                        <div className="flex gap-1.5">
-                          <StateBadge state={e.state} />
-                          <StateTypePill stateType={e.state_type} />
-                        </div>
-                      </td>
-                      <td className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
-                    </tr>
-                  );
-                })}
-                {paddingBottom > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={4} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          ) : effectiveTab === 'notification' ? (
-            <table className="w-full table-fixed text-left text-xs">
-              <colgroup>
-                <col className="w-[18%]" />
-                <col className="w-[14%]" />
-                <col className="w-[24%]" />
-                <col className="w-[16%]" />
-                <col className="w-[28%]" />
-              </colgroup>
-              <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="px-4 py-2.5">Time</th>
-                  <th className="px-4 py-2.5">Type</th>
-                  <th className="px-4 py-2.5">Target</th>
-                  <th className="px-4 py-2.5">Contact</th>
-                  <th className="px-4 py-2.5">Result</th>
-                </tr>
-              </thead>
-              <tbody className="font-mono">
-                {paddingTop > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                  </tr>
-                )}
-                {virtualItems.map((vItem) => {
-                  const e = rows[vItem.index] as NotificationLogEntry | undefined;
-                  if (!e) return null;
-                  return (
-                    <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
-                        {new Date(e.occurred_at).toLocaleString()}
-                      </td>
-                      <td className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
-                      <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">
-                        {e.host_name}
-                        {e.service_desc ? ` / ${e.service_desc}` : ''}
-                      </td>
-                      <td className="px-4 py-2 truncate">{e.contact_name}</td>
-                      <td className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
-                    </tr>
-                  );
-                })}
-                {paddingBottom > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={5} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          ) : (
-            <table className="w-full table-fixed text-left text-xs">
-              <colgroup>
-                <col className="w-[17%]" />
-                <col className="w-[13%]" />
-                <col className="w-[18%]" />
-                <col className="w-[22%]" />
-                <col className="w-[30%]" />
-              </colgroup>
-              <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th className="px-4 py-2.5">Time</th>
-                  <th className="px-4 py-2.5">Actor</th>
-                  <th className="px-4 py-2.5">Action</th>
-                  <th className="px-4 py-2.5">Target</th>
-                  <th className="px-4 py-2.5">Details</th>
-                </tr>
-              </thead>
-              <tbody className="font-mono">
-                {paddingTop > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0 }} />
-                  </tr>
-                )}
-                {virtualItems.map((vItem) => {
-                  const e = rows[vItem.index] as AuditEntry | undefined;
-                  if (!e) return null;
-                  const detailsText = formatAuditDetails(e.details);
-                  return (
-                    <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
-                      <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
-                        {new Date(e.occurred_at).toLocaleString()}
-                      </td>
-                      <td className="px-4 py-2 font-semibold text-emerald-600 dark:text-emerald-400 truncate">
-                        {e.actor}
-                      </td>
-                      <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">{e.action}</td>
-                      <td className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
-                      <td
-                        title={detailsText !== '—' ? detailsText : undefined}
-                        className="px-4 py-2 text-slate-500 dark:text-slate-400 truncate"
-                      >
-                        {detailsText}
-                      </td>
-                    </tr>
-                  );
-                })}
-                {paddingBottom > 0 && (
-                  <tr aria-hidden="true">
-                    <td colSpan={5} style={{ height: `${paddingBottom}px`, padding: 0 }} />
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          )}
+          ) : (() => {
+            switch (effectiveTab) {
+              case 'state':
+                return (
+                  <table className="w-full table-fixed text-left text-xs">
+                    <colgroup>
+                      <col className="w-[18%]" />
+                      <col className="w-[24%]" />
+                      <col className="w-[18%]" />
+                      <col className="w-[40%]" />
+                    </colgroup>
+                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="px-4 py-2.5">Time</th>
+                        <th className="px-4 py-2.5">Target</th>
+                        <th className="px-4 py-2.5">State</th>
+                        <th className="px-4 py-2.5">Output</th>
+                      </tr>
+                    </thead>
+                    <tbody className="font-mono">
+                      {paddingTop > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={4} style={{ height: `${paddingTop}px`, padding: 0 }} />
+                        </tr>
+                      )}
+                      {virtualItems.map((vItem) => {
+                        const e = rows[vItem.index];
+                        if (!isStateHistoryEntry(e)) return null;
+                        return (
+                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                            <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
+                              {new Date(e.occurred_at).toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2 font-semibold text-sky-600 dark:text-sky-400 truncate">
+                              {e.host_name}
+                              {e.service_desc ? ` / ${e.service_desc}` : ''}
+                            </td>
+                            <td className="px-4 py-2">
+                              <div className="flex gap-1.5">
+                                <StateBadge state={e.state} />
+                                <StateTypePill stateType={e.state_type} />
+                              </div>
+                            </td>
+                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
+                          </tr>
+                        );
+                      })}
+                      {paddingBottom > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={4} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                );
+              case 'notification':
+                return (
+                  <table className="w-full table-fixed text-left text-xs">
+                    <colgroup>
+                      <col className="w-[18%]" />
+                      <col className="w-[14%]" />
+                      <col className="w-[24%]" />
+                      <col className="w-[16%]" />
+                      <col className="w-[28%]" />
+                    </colgroup>
+                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="px-4 py-2.5">Time</th>
+                        <th className="px-4 py-2.5">Type</th>
+                        <th className="px-4 py-2.5">Target</th>
+                        <th className="px-4 py-2.5">Contact</th>
+                        <th className="px-4 py-2.5">Result</th>
+                      </tr>
+                    </thead>
+                    <tbody className="font-mono">
+                      {paddingTop > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0 }} />
+                        </tr>
+                      )}
+                      {virtualItems.map((vItem) => {
+                        const e = rows[vItem.index];
+                        if (!isNotificationLogEntry(e)) return null;
+                        return (
+                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                            <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
+                              {new Date(e.occurred_at).toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2 font-semibold truncate">{e.notification_type}</td>
+                            <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">
+                              {e.host_name}
+                              {e.service_desc ? ` / ${e.service_desc}` : ''}
+                            </td>
+                            <td className="px-4 py-2 truncate">{e.contact_name}</td>
+                            <td className="px-4 py-2 text-slate-600 dark:text-slate-400 truncate">{e.output}</td>
+                          </tr>
+                        );
+                      })}
+                      {paddingBottom > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={5} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                );
+              case 'audit':
+                return (
+                  <table className="w-full table-fixed text-left text-xs">
+                    <colgroup>
+                      <col className="w-[17%]" />
+                      <col className="w-[13%]" />
+                      <col className="w-[18%]" />
+                      <col className="w-[22%]" />
+                      <col className="w-[30%]" />
+                    </colgroup>
+                    <thead className="sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="px-4 py-2.5">Time</th>
+                        <th className="px-4 py-2.5">Actor</th>
+                        <th className="px-4 py-2.5">Action</th>
+                        <th className="px-4 py-2.5">Target</th>
+                        <th className="px-4 py-2.5">Details</th>
+                      </tr>
+                    </thead>
+                    <tbody className="font-mono">
+                      {paddingTop > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={5} style={{ height: `${paddingTop}px`, padding: 0 }} />
+                        </tr>
+                      )}
+                      {virtualItems.map((vItem) => {
+                        const e = rows[vItem.index];
+                        if (!isAuditEntry(e)) return null;
+                        const detailsText = formatAuditDetails(e.details);
+                        return (
+                          <tr key={e.id} className="border-b border-slate-200 dark:border-slate-800/70">
+                            <td className="px-4 py-2 text-slate-500 tabular-nums truncate">
+                              {new Date(e.occurred_at).toLocaleString()}
+                            </td>
+                            <td className="px-4 py-2 font-semibold text-emerald-600 dark:text-emerald-400 truncate">
+                              {e.actor}
+                            </td>
+                            <td className="px-4 py-2 text-sky-600 dark:text-sky-400 truncate">{e.action}</td>
+                            <td className="px-4 py-2 text-slate-700 dark:text-slate-300 truncate">{e.target}</td>
+                            <td
+                              title={detailsText !== '—' ? detailsText : undefined}
+                              className="px-4 py-2 text-slate-500 dark:text-slate-400 truncate"
+                            >
+                              {detailsText}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {paddingBottom > 0 && (
+                        <tr aria-hidden="true">
+                          <td colSpan={5} style={{ height: `${paddingBottom}px`, padding: 0 }} />
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                );
+              default:
+                return assertNever(effectiveTab, 'HistoryPage table');
+            }
+          })()}
         </div>
       </QueryStateGuard>
     </div>

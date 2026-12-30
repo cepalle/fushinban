@@ -142,10 +142,18 @@ jobs:
         run: npm audit --omit=dev --audit-level=high
       - name: Check OpenAPI <-> TypeScript types parity
         working-directory: .
+        shell: bash
         run: |
+          set -euo pipefail
+          npm --prefix web run generate:api
+          if ! git diff --exit-code -- web/src/api/openapi.generated.ts; then
+            echo "ERROR: web/src/api/openapi.generated.ts is out of date with api/openapi.yaml. Run 'npm --prefix web run generate:api' and commit the result." >&2
+            exit 1
+          fi
           node - <<'EOF'
           const fs = require('node:fs');
           const spec = fs.readFileSync('api/openapi.yaml', 'utf8');
+          const generated = fs.readFileSync('web/src/api/openapi.generated.ts', 'utf8');
           const types = fs.readFileSync('web/src/api/types.ts', 'utf8');
           const fail = (msg) => { console.error('ERROR:', msg); process.exit(1); };
 
@@ -154,6 +162,9 @@ jobs:
             if (!new RegExp('^' + key, 'm').test(spec)) fail(`api/openapi.yaml missing top-level ${key}`);
           }
           if (spec.includes('\t')) fail('api/openapi.yaml contains tab characters');
+          if (!/from\s+['"]\.\/openapi\.generated['"]/.test(types)) {
+            fail('web/src/api/types.ts must derive API types from ./openapi.generated');
+          }
 
           const schemaBlock = (name) => {
             const re = new RegExp(`^    ${name}:\\r?\\n((?:(?:      .*)?\\r?\\n)+)`, 'm');
@@ -161,10 +172,10 @@ jobs:
             if (!m) fail(`Missing schema ${name} in api/openapi.yaml`);
             return m[1];
           };
-          const tsInterface = (name) => {
-            const re = new RegExp(`export interface ${name}\\s*\\{([\\s\\S]*?)\\n\\}`);
-            const m = types.match(re);
-            if (!m) fail(`Missing interface ${name} in web/src/api/types.ts`);
+          const generatedSchemaBlock = (name) => {
+            const re = new RegExp(`^        ${name}:\\s*\\{([\\s\\S]*?)\\r?\\n        \\};`, 'm');
+            const m = generated.match(re);
+            if (!m) fail(`Missing generated schema ${name} in web/src/api/openapi.generated.ts`);
             return m[1];
           };
 
@@ -176,22 +187,28 @@ jobs:
             if (!/password:[\s\S]*?maxLength:\s*72/.test(block)) {
               fail(`${schema}.password must specify maxLength: 72 in api/openapi.yaml`);
             }
-            const iface = tsInterface(schema);
-            if (!/password\??:\s*string;/.test(iface)) {
-              fail(`${schema}.password missing or unexpected type in web/src/api/types.ts`);
+            const genBlock = generatedSchemaBlock(schema);
+            if (!/password\??:\s*string;/.test(genBlock)) {
+              fail(`${schema}.password missing or unexpected type in web/src/api/openapi.generated.ts`);
+            }
+            if (!new RegExp(`export (?:type|interface) ${schema}\\b`).test(types)) {
+              fail(`Missing export ${schema} in web/src/api/types.ts`);
             }
           }
 
           const dtBlock = schemaBlock('ScheduleContactDowntimeRequest');
-          const dtIface = tsInterface('ScheduleContactDowntimeRequest');
+          const dtGen = generatedSchemaBlock('ScheduleContactDowntimeRequest');
           for (const field of ['start_time', 'end_time']) {
             const specNullable = new RegExp(`${field}:\\r?\\n\\s+type:\\r?\\n\\s+- string\\r?\\n\\s+- "null"`).test(dtBlock);
-            const tsNullable = new RegExp(`${field}\\??:\\s*string\\s*\\|\\s*null;`).test(dtIface);
+            const tsNullable = new RegExp(`${field}\\??:\\s*string\\s*\\|\\s*null;`).test(dtGen);
             if (!specNullable || !tsNullable) {
               fail(`Nullable parity mismatch for ScheduleContactDowntimeRequest.${field} (spec=${specNullable}, ts=${tsNullable})`);
             }
           }
-          console.log('OpenAPI <-> web/src/api/types.ts parity check passed.');
+          if (!/export (?:type|interface) ScheduleContactDowntimeRequest\b/.test(types)) {
+            fail('Missing export ScheduleContactDowntimeRequest in web/src/api/types.ts');
+          }
+          console.log('OpenAPI <-> web/src/api/openapi.generated.ts <-> web/src/api/types.ts parity check passed.');
           EOF
       - name: Build & verify GitHub Pages site
         working-directory: .

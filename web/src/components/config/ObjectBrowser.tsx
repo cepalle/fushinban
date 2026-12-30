@@ -5,6 +5,7 @@ import { useMemo, useState } from 'react';
 import { Search } from 'lucide-react';
 import type { ConfigObjectsResponse } from '../../api/types';
 import { useDebouncedValue } from '../../hooks/useDebouncedValue';
+import { assertNever } from '../../utils/assertNever';
 import { matchesSearch, summarizeTimePeriod, type BrowserTab, type ModulationRow } from './ConfigTabs';
 import { HostsTab } from './tabs/HostsTab';
 import { ServicesTab } from './tabs/ServicesTab';
@@ -207,7 +208,7 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
         kind: 'Result' as const,
         name: m.name,
         period: m.modulation_period || '—',
-        detail: `exit [${(m.exit_codes_match ?? []).join(', ')}] → ${m.exit_code_modulation}`,
+        detail: `exit [${m.exit_codes_match.join(', ')}] → ${m.exit_code_modulation}`,
       })),
       ...biMods.map((m) => ({
         id: `bi:${m.name}`,
@@ -221,7 +222,7 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
         kind: 'Macro' as const,
         name: m.name,
         period: m.modulation_period || '—',
-        detail: Object.entries(m.macros ?? {})
+        detail: Object.entries(m.macros)
           .map(([k, v]) => `${k}=${v}`)
           .join(', '),
       })),
@@ -367,33 +368,50 @@ export const ObjectBrowser: React.FC<Props> = ({ cfg }) => {
         id={`object-panel-${activeTab}`}
         aria-labelledby={`object-tab-${activeTab}`}
       >
-        {activeTab === 'hosts' && <HostsTab items={filteredHosts} />}
-        {activeTab === 'services' && <ServicesTab items={filteredServices} />}
-        {activeTab === 'commands' && <CommandsTab items={filteredCommands} />}
-        {activeTab === 'time_periods' && <TimePeriodsTab items={filteredTimePeriods} />}
-        {activeTab === 'contacts' && <ContactsTab items={filteredContacts} />}
-        {activeTab === 'notification_ways' && <NotificationWaysTab items={filteredNotificationWays} />}
-        {activeTab === 'triggers' && <TriggersTab items={filteredTriggers} />}
-        {activeTab === 'modulations' && (
-          <ModulationsTab
-            items={modulationRows}
-            counts={{
-              check: checkMods.length,
-              result: resultMods.length,
-              bi: biMods.length,
-              macro: macroMods.length,
-            }}
-          />
-        )}
-        {activeTab === 'discovery_rules' && <DiscoveryRulesTab items={filteredDiscoveryRules} />}
-        {activeTab === 'realms' && <RealmsTab items={filteredRealms} />}
-        {activeTab === 'deps_escalations' && (
-          <DepsEscalationsTab
-            hostDeps={filteredHostDeps}
-            serviceDeps={filteredServiceDeps}
-            serviceEscs={filteredServiceEscs}
-          />
-        )}
+        {(() => {
+          switch (activeTab) {
+            case 'hosts':
+              return <HostsTab items={filteredHosts} />;
+            case 'services':
+              return <ServicesTab items={filteredServices} />;
+            case 'commands':
+              return <CommandsTab items={filteredCommands} />;
+            case 'time_periods':
+              return <TimePeriodsTab items={filteredTimePeriods} />;
+            case 'contacts':
+              return <ContactsTab items={filteredContacts} />;
+            case 'notification_ways':
+              return <NotificationWaysTab items={filteredNotificationWays} />;
+            case 'triggers':
+              return <TriggersTab items={filteredTriggers} />;
+            case 'modulations':
+              return (
+                <ModulationsTab
+                  items={modulationRows}
+                  counts={{
+                    check: checkMods.length,
+                    result: resultMods.length,
+                    bi: biMods.length,
+                    macro: macroMods.length,
+                  }}
+                />
+              );
+            case 'discovery_rules':
+              return <DiscoveryRulesTab items={filteredDiscoveryRules} />;
+            case 'realms':
+              return <RealmsTab items={filteredRealms} />;
+            case 'deps_escalations':
+              return (
+                <DepsEscalationsTab
+                  hostDeps={filteredHostDeps}
+                  serviceDeps={filteredServiceDeps}
+                  serviceEscs={filteredServiceEscs}
+                />
+              );
+            default:
+              return assertNever(activeTab, 'ObjectBrowser activeTab');
+          }
+        })()}
       </div>
     </section>
   );

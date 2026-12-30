@@ -24,7 +24,7 @@ export function isSafeRedirectUrl(raw: string): boolean {
  */
 export function sanitizeRedirectFrom(state: unknown): string {
   if (typeof state !== 'object' || state === null || !('from' in state)) return '/';
-  const raw = (state as { from?: unknown }).from;
+  const raw = state.from;
   if (typeof raw !== 'string') return '/';
   if (!raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.includes('\\')) {
     return '/';

@@ -57,7 +57,7 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
   >([]);
   const [rawError, setRawError] = useState('');
 
-  const handleRunRawCommand = async (e: React.FormEvent) => {
+  const handleRunRawCommand = async (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canOperate) return;
     const cmd = rawCommand.trim();
@@ -107,7 +107,12 @@ export const RawCommandPipeSection: React.FC<{ user: AuthUser }> = ({ user }) =>
         ))}
       </div>
 
-      <form onSubmit={handleRunRawCommand} className="space-y-3">
+      <form
+        onSubmit={(e) => {
+          void handleRunRawCommand(e);
+        }}
+        className="space-y-3"
+      >
         <div>
           <label
             htmlFor="raw-command-input"

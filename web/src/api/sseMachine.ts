@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import { assertNever } from '../utils/assertNever';
+import type { StreamEvent } from './types';
+
+export type StreamStatus =
+  | 'connecting'
+  | 'live'
+  | 'reconnecting'
+  | 'disconnected'
+  | 'unauthorized';
+
+export type SseTimerKind = 'batch' | 'debounce' | 'max_wait' | 'resync' | 'reconnect';
+
+export const MAX_RECENT_EVENTS = 40;
+export const UPDATE_BATCH_MS = 150;
+export const COALESCE_DEBOUNCE_MS = 500;
+export const COALESCE_MAX_WAIT_MS = 2000;
+export const RESYNC_JITTER_MIN_MS = 100;
+export const RESYNC_JITTER_MAX_MS = 500;
+export const BASE_BACKOFF_MS = 1000;
+export const MAX_BACKOFF_MS = 30_000;
+
+export const RESYNC_QUERY_KEYS: readonly (readonly string[])[] = [
+  ['overview'],
+  ['problems'],
+  ['hosts'],
+  ['services'],
+  ['history'],
+  ['impact-graph'],
+];
+
+export interface SseModel {
+  readonly status: StreamStatus;
+  readonly closed: boolean;
+  readonly activeSubscribers: number;
+  readonly connectEpoch: number;
+  readonly attempt: number;
+  readonly lastEventId: string;
+  readonly usingCookieFallback: boolean;
+  readonly events: readonly StreamEvent[];
+  readonly pendingUpdates: readonly StreamEvent[];
+  readonly pendingInvalidationKeys: ReadonlyMap<string, readonly string[]>;
+  readonly batchTimerActive: boolean;
+  readonly debounceTimerActive: boolean;
+  readonly maxWaitTimerActive: boolean;
+  readonly resyncTimerActive: boolean;
+  readonly reconnectTimerActive: boolean;
+}
+
+export type SseMsg =
+  | { readonly type: 'start'; readonly eventSourceSupported?: boolean }
+  | { readonly type: 'stop' }
+  | { readonly type: 'reset' }
+  | { readonly type: 'ticket_succeeded'; readonly epoch: number; readonly ticket?: string }
+  | { readonly type: 'ticket_unauthorized'; readonly epoch: number }
+  | { readonly type: 'ticket_fallback_cookie'; readonly epoch: number }
+  | { readonly type: 'ticket_failed'; readonly epoch: number }
+  | { readonly type: 'source_connected'; readonly epoch: number }
+  | {
+      readonly type: 'source_update';
+      readonly epoch: number;
+      readonly event?: StreamEvent;
+      readonly lastEventId?: string;
+    }
+  | { readonly type: 'source_resync'; readonly epoch: number }
+  | { readonly type: 'source_session_expired'; readonly epoch: number }
+  | { readonly type: 'source_error'; readonly epoch: number }
+  | { readonly type: 'session_check_authenticated'; readonly epoch: number }
+  | { readonly type: 'session_check_unauthorized'; readonly epoch: number }
+  | { readonly type: 'session_check_failed'; readonly epoch: number }
+  | { readonly type: 'batch_timer_fired' }
+  | { readonly type: 'debounce_timer_fired' }
+  | { readonly type: 'max_wait_timer_fired' }
+  | { readonly type: 'resync_timer_fired' }
+  | { readonly type: 'reconnect_timer_fired'; readonly eventSourceSupported?: boolean }
+  | { readonly type: 'reconnect_requested' }
+  | { readonly type: 'invalidation_keys_queued'; readonly keys: readonly (readonly string[])[] };
+
+export type SseEffect =
+  | { readonly type: 'request_ticket'; readonly epoch: number }
+  | { readonly type: 'open_source'; readonly epoch: number; readonly url: string }
+  | { readonly type: 'close_source' }
+  | { readonly type: 'check_session'; readonly epoch: number }
+  | { readonly type: 'schedule_timer'; readonly timer: SseTimerKind; readonly delayMs: number }
+  | { readonly type: 'cancel_timer'; readonly timer: SseTimerKind }
+  | { readonly type: 'clear_all_timers' }
+  | { readonly type: 'apply_stream_batch'; readonly events: readonly StreamEvent[] }
+  | { readonly type: 'invalidate_queries'; readonly queryKeys: readonly (readonly string[])[] }
+  | { readonly type: 'handle_unauthorized' }
+  | { readonly type: 'notify_status' }
+  | { readonly type: 'notify_events' };
+
+export interface SseUpdateDeps {
+  readonly rng?: () => number;
+}
+
+export interface SseTransition {
+  readonly model: SseModel;
+  readonly effects: readonly SseEffect[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function extractDataRecord(value: unknown): Record<string, unknown> {
+  return isRecord(value) ? value : {};
+}
+
+/**
+ * Exponential backoff (1s -> 30s) with +/-25% jitter to avoid thundering-herd reconnects.
+ */
+export function computeBackoffMs(attempt: number, rng: () => number = Math.random): number {
+  const safeAttempt = Math.max(0, Math.min(attempt, 10));
+  const base = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** safeAttempt);
+  const jitterFactor = 0.75 + rng() * 0.5; // [0.75, 1.25]
+  return Math.max(BASE_BACKOFF_MS, Math.min(MAX_BACKOFF_MS, Math.round(base * jitterFactor)));
+}
+
+/**
+ * Bounded resync jitter delay [100ms, 500ms] to spread out simultaneous full-cache invalidations.
+ */
+export function computeResyncDelayMs(rng: () => number = Math.random): number {
+  const span = RESYNC_JITTER_MAX_MS - RESYNC_JITTER_MIN_MS + 1;
+  const raw = RESYNC_JITTER_MIN_MS + Math.floor(rng() * span);
+  return Math.max(RESYNC_JITTER_MIN_MS, Math.min(RESYNC_JITTER_MAX_MS, raw));
+}
+
+/**
+ * Builds the SSE endpoint path with optional last_event_id and single-use ticket query params.
+ */
+export function buildStreamUrlPath(lastEventId: string, ticket?: string): string {
+  const params: string[] = [];
+  if (lastEventId.length > 0) {
+    params.push(`last_event_id=${encodeURIComponent(lastEventId)}`);
+  }
+  if (ticket !== undefined && ticket.length > 0) {
+    params.push(`ticket=${encodeURIComponent(ticket)}`);
+  }
+  return params.length > 0 ? `/api/v1/stream?${params.join('&')}` : '/api/v1/stream';
+}
+
+/**
+ * Coalesces a burst of StreamEvents while preserving chronological first-seen order:
+ * - Deduplicates `host_status` by `data.name`
+ * - Deduplicates `service_status` by `data.host_name` + `data.description`
+ * - Merges `data` shallowly while preserving sticky `transitioned: true`,
+ *   `long_output_changed: true`, and latest non-empty `long_output_sha256`.
+ */
+export function coalesceStreamBatch(rawBatch: readonly StreamEvent[]): StreamEvent[] {
+  const indexByKey = new Map<string, number>();
+  const ordered: StreamEvent[] = [];
+
+  for (const ev of rawBatch) {
+    const data = extractDataRecord(ev.data);
+    let dedupKey = '';
+    if (ev.type === 'host_status' && typeof data.name === 'string' && data.name.length > 0) {
+      dedupKey = `h:${data.name}`;
+    } else if (
+      ev.type === 'service_status' &&
+      typeof data.host_name === 'string' &&
+      typeof data.description === 'string' &&
+      data.host_name.length > 0 &&
+      data.description.length > 0
+    ) {
+      dedupKey = `s:${data.host_name}\0${data.description}`;
+    }
+
+    if (dedupKey.length === 0) {
+      ordered.push(ev);
+      continue;
+    }
+
+    const existingIdx = indexByKey.get(dedupKey);
+    if (existingIdx === undefined) {
+      indexByKey.set(dedupKey, ordered.length);
+      ordered.push({ ...ev, data: { ...data } });
+      continue;
+    }
+
+    const prev = ordered[existingIdx];
+    if (prev === undefined) {
+      continue;
+    }
+    const prevData = extractDataRecord(prev.data);
+    const mergedTransitioned = prevData.transitioned === true || data.transitioned === true;
+    const mergedData: Record<string, unknown> = { ...prevData, ...data };
+    if (mergedTransitioned) {
+      mergedData.transitioned = true;
+    }
+
+    const merged: StreamEvent = {
+      ...prev,
+      timestamp: ev.timestamp,
+      source: ev.source,
+      data: mergedData,
+    };
+    if (prev.long_output_changed === true || ev.long_output_changed === true) {
+      merged.long_output_changed = true;
+    }
+    if (ev.long_output_sha256 !== undefined && ev.long_output_sha256.length > 0) {
+      merged.long_output_sha256 = ev.long_output_sha256;
+    }
+    ordered[existingIdx] = merged;
+  }
+
+  return ordered;
+}
+
+export function createInitialSseModel(): SseModel {
+  return {
+    status: 'disconnected',
+    closed: true,
+    activeSubscribers: 0,
+    connectEpoch: 0,
+    attempt: 0,
+    lastEventId: '',
+    usingCookieFallback: false,
+    events: [],
+    pendingUpdates: [],
+    pendingInvalidationKeys: new Map<string, readonly string[]>(),
+    batchTimerActive: false,
+    debounceTimerActive: false,
+    maxWaitTimerActive: false,
+    resyncTimerActive: false,
+    reconnectTimerActive: false,
+  };
+}
+
+function prependRecentEvents(
+  existing: readonly StreamEvent[],
+  orderedBatch: readonly StreamEvent[],
+): { readonly events: readonly StreamEvent[]; readonly changed: boolean } {
+  const recent: StreamEvent[] = [];
+  for (const ev of orderedBatch) {
+    if (ev.type !== 'perfdata') {
+      recent.push(ev);
+    }
+  }
+  if (recent.length === 0) {
+    return { events: existing, changed: false };
+  }
+  recent.reverse();
+  return {
+    events: [...recent, ...existing].slice(0, MAX_RECENT_EVENTS),
+    changed: true,
+  };
+}
+
+function applyUnauthorized(model: SseModel): SseTransition {
+  const effects: SseEffect[] = [
+    { type: 'clear_all_timers' },
+    { type: 'close_source' },
+    { type: 'notify_events' },
+  ];
+  if (model.status !== 'unauthorized') {
+    effects.push({ type: 'notify_status' });
+  }
+  effects.push({ type: 'handle_unauthorized' });
+
+  return {
+    model: {
+      ...model,
+      connectEpoch: model.connectEpoch + 1,
+      closed: true,
+      usingCookieFallback: false,
+      status: 'unauthorized',
+      events: [],
+      lastEventId: '',
+      pendingUpdates: [],
+      pendingInvalidationKeys: new Map<string, readonly string[]>(),
+      batchTimerActive: false,
+      debounceTimerActive: false,
+      maxWaitTimerActive: false,
+      resyncTimerActive: false,
+      reconnectTimerActive: false,
+    },
+    effects,
+  };
+}
+
+function applyScheduleReconnect(
+  model: SseModel,
+  rng: () => number,
+  leadingEffects: readonly SseEffect[] = [],
+): SseTransition {
+  if (model.closed) {
+    return { model, effects: leadingEffects };
+  }
+  const effects: SseEffect[] = [...leadingEffects];
+  if (model.reconnectTimerActive) {
+    effects.push({ type: 'cancel_timer', timer: 'reconnect' });
+  }
+  const delayMs = computeBackoffMs(model.attempt, rng);
+  effects.push({ type: 'schedule_timer', timer: 'reconnect', delayMs });
+  if (model.status !== 'reconnecting') {
+    effects.push({ type: 'notify_status' });
+  }
+
+  return {
+    model: {
+      ...model,
+      status: 'reconnecting',
+      attempt: model.attempt + 1,
+      reconnectTimerActive: true,
+    },
+    effects,
+  };
+}
+
+function flushCoalescedInvalidations(
+  model: SseModel,
+  trigger: 'debounce' | 'max_wait',
+): SseTransition {
+  if (model.closed) {
+    return { model, effects: [] };
+  }
+  const isActive =
+    trigger === 'debounce' ? model.debounceTimerActive : model.maxWaitTimerActive;
+  if (!isActive) {
+    return { model, effects: [] };
+  }
+
+  const effects: SseEffect[] = [];
+  if (trigger === 'debounce' && model.maxWaitTimerActive) {
+    effects.push({ type: 'cancel_timer', timer: 'max_wait' });
+  } else if (trigger === 'max_wait' && model.debounceTimerActive) {
+    effects.push({ type: 'cancel_timer', timer: 'debounce' });
+  }
+
+  const queryKeys = Array.from(model.pendingInvalidationKeys.values());
+  if (queryKeys.length > 0) {
+    effects.push({ type: 'invalidate_queries', queryKeys });
+  }
+
+  return {
+    model: {
+      ...model,
+      debounceTimerActive: false,
+      maxWaitTimerActive: false,
+      pendingInvalidationKeys: new Map<string, readonly string[]>(),
+    },
+    effects,
+  };
+}
+
+/**
+ * Pure Elm-style state machine transition function for the real-time SSE engine.
+ */
+export function updateSseModel(
+  model: SseModel,
+  msg: SseMsg,
+  deps?: SseUpdateDeps,
+): SseTransition {
+  const rng = deps?.rng ?? Math.random;
+
+  switch (msg.type) {
+    case 'start': {
+      const nextSubscribers = model.activeSubscribers + 1;
+      if (!model.closed) {
+        return {
+          model: { ...model, activeSubscribers: nextSubscribers },
+          effects: [],
+        };
+      }
+      if (msg.eventSourceSupported === false) {
+        const effects: SseEffect[] =
+          model.status !== 'disconnected' ? [{ type: 'notify_status' }] : [];
+        return {
+          model: {
+            ...model,
+            activeSubscribers: nextSubscribers,
+            closed: false,
+            attempt: 0,
+            usingCookieFallback: false,
+            status: 'disconnected',
+          },
+          effects,
+        };
+      }
+      const nextEpoch = model.connectEpoch + 1;
+      const effects: SseEffect[] = [];
+      if (model.status !== 'connecting') {
+        effects.push({ type: 'notify_status' });
+      }
+      effects.push({ type: 'request_ticket', epoch: nextEpoch });
+      return {
+        model: {
+          ...model,
+          activeSubscribers: nextSubscribers,
+          closed: false,
+          attempt: 0,
+          connectEpoch: nextEpoch,
+          usingCookieFallback: false,
+          status: 'connecting',
+        },
+        effects,
+      };
+    }
+
+    case 'stop': {
+      const nextSubscribers = Math.max(0, model.activeSubscribers - 1);
+      if (nextSubscribers > 0) {
+        return {
+          model: { ...model, activeSubscribers: nextSubscribers },
+          effects: [],
+        };
+      }
+      const effects: SseEffect[] = [
+        { type: 'clear_all_timers' },
+        { type: 'close_source' },
+        { type: 'notify_events' },
+      ];
+      if (model.status !== 'disconnected') {
+        effects.push({ type: 'notify_status' });
+      }
+      return {
+        model: {
+          ...model,
+          activeSubscribers: 0,
+          connectEpoch: model.connectEpoch + 1,
+          closed: true,
+          usingCookieFallback: false,
+          status: 'disconnected',
+          events: [],
+          lastEventId: '',
+          pendingUpdates: [],
+          pendingInvalidationKeys: new Map<string, readonly string[]>(),
+          batchTimerActive: false,
+          debounceTimerActive: false,
+          maxWaitTimerActive: false,
+          resyncTimerActive: false,
+          reconnectTimerActive: false,
+        },
+        effects,
+      };
+    }
+
+    case 'reset': {
+      return {
+        model: {
+          ...createInitialSseModel(),
+          connectEpoch: model.connectEpoch + 1,
+        },
+        effects: [{ type: 'clear_all_timers' }, { type: 'close_source' }],
+      };
+    }
+
+    case 'ticket_succeeded': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      const url = buildStreamUrlPath(model.lastEventId, msg.ticket);
+      return {
+        model: {
+          ...model,
+          usingCookieFallback: false,
+        },
+        effects: [
+          { type: 'close_source' },
+          { type: 'open_source', epoch: msg.epoch, url },
+        ],
+      };
+    }
+
+    case 'ticket_fallback_cookie': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      const url = buildStreamUrlPath(model.lastEventId);
+      return {
+        model: {
+          ...model,
+          usingCookieFallback: true,
+        },
+        effects: [
+          { type: 'close_source' },
+          { type: 'open_source', epoch: msg.epoch, url },
+        ],
+      };
+    }
+
+    case 'ticket_unauthorized': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      return applyUnauthorized(model);
+    }
+
+    case 'ticket_failed': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      return applyScheduleReconnect(model, rng);
+    }
+
+    case 'source_connected': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      const effects: SseEffect[] = model.status !== 'live' ? [{ type: 'notify_status' }] : [];
+      return {
+        model: {
+          ...model,
+          attempt: 0,
+          status: 'live',
+        },
+        effects,
+      };
+    }
+
+    case 'source_update': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      const statusChanged = model.status !== 'live';
+      const nextLastEventId =
+        msg.lastEventId !== undefined && msg.lastEventId.length > 0
+          ? msg.lastEventId
+          : model.lastEventId;
+
+      if (msg.event === undefined) {
+        return {
+          model: {
+            ...model,
+            attempt: 0,
+            status: 'live',
+            lastEventId: nextLastEventId,
+          },
+          effects: statusChanged ? [{ type: 'notify_status' }] : [],
+        };
+      }
+
+      if (msg.event.type === 'initial_sync') {
+        const effects: SseEffect[] = [];
+        if (model.batchTimerActive) {
+          effects.push({ type: 'cancel_timer', timer: 'batch' });
+        }
+        const ordered = coalesceStreamBatch([...model.pendingUpdates, msg.event]);
+        const nextRecent = prependRecentEvents(model.events, ordered);
+        effects.push({ type: 'apply_stream_batch', events: ordered });
+        if (statusChanged) {
+          effects.push({ type: 'notify_status' });
+        }
+        if (nextRecent.changed) {
+          effects.push({ type: 'notify_events' });
+        }
+        return {
+          model: {
+            ...model,
+            attempt: 0,
+            status: 'live',
+            lastEventId: nextLastEventId,
+            events: nextRecent.events,
+            pendingUpdates: [],
+            batchTimerActive: false,
+          },
+          effects,
+        };
+      }
+
+      if (!model.batchTimerActive) {
+        // Leading-edge apply keeps single events immediate while coalescing bursts over 150ms.
+        const ordered = coalesceStreamBatch([...model.pendingUpdates, msg.event]);
+        const nextRecent = prependRecentEvents(model.events, ordered);
+        const effects: SseEffect[] = [
+          { type: 'schedule_timer', timer: 'batch', delayMs: UPDATE_BATCH_MS },
+          { type: 'apply_stream_batch', events: ordered },
+        ];
+        if (statusChanged) {
+          effects.push({ type: 'notify_status' });
+        }
+        if (nextRecent.changed) {
+          effects.push({ type: 'notify_events' });
+        }
+        return {
+          model: {
+            ...model,
+            attempt: 0,
+            status: 'live',
+            lastEventId: nextLastEventId,
+            events: nextRecent.events,
+            pendingUpdates: [],
+            batchTimerActive: true,
+          },
+          effects,
+        };
+      }
+
+      return {
+        model: {
+          ...model,
+          attempt: 0,
+          status: 'live',
+          lastEventId: nextLastEventId,
+          pendingUpdates: [...model.pendingUpdates, msg.event],
+        },
+        effects: statusChanged ? [{ type: 'notify_status' }] : [],
+      };
+    }
+
+    case 'source_resync': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      const statusChanged = model.status !== 'live';
+      const effects: SseEffect[] = [];
+
+      if (model.batchTimerActive) {
+        effects.push({ type: 'cancel_timer', timer: 'batch' });
+      }
+
+      let nextEvents = model.events;
+      let eventsChanged = false;
+      if (model.pendingUpdates.length > 0) {
+        const ordered = coalesceStreamBatch(model.pendingUpdates);
+        const recent = prependRecentEvents(model.events, ordered);
+        nextEvents = recent.events;
+        eventsChanged = recent.changed;
+        effects.push({ type: 'apply_stream_batch', events: ordered });
+      }
+
+      let nextResyncTimerActive = model.resyncTimerActive;
+      if (!model.resyncTimerActive) {
+        nextResyncTimerActive = true;
+        effects.push({
+          type: 'schedule_timer',
+          timer: 'resync',
+          delayMs: computeResyncDelayMs(rng),
+        });
+      }
+
+      if (statusChanged) {
+        effects.push({ type: 'notify_status' });
+      }
+      if (eventsChanged) {
+        effects.push({ type: 'notify_events' });
+      }
+
+      return {
+        model: {
+          ...model,
+          attempt: 0,
+          lastEventId: '',
+          status: 'live',
+          events: nextEvents,
+          pendingUpdates: [],
+          batchTimerActive: false,
+          resyncTimerActive: nextResyncTimerActive,
+        },
+        effects,
+      };
+    }
+
+    case 'source_session_expired': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      return applyUnauthorized(model);
+    }
+
+    case 'source_error': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      if (model.usingCookieFallback) {
+        return {
+          model,
+          effects: [{ type: 'close_source' }, { type: 'check_session', epoch: msg.epoch }],
+        };
+      }
+      return applyScheduleReconnect(model, rng, [{ type: 'close_source' }]);
+    }
+
+    case 'session_check_authenticated':
+    case 'session_check_failed': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      return applyScheduleReconnect(model, rng);
+    }
+
+    case 'session_check_unauthorized': {
+      if (model.closed || msg.epoch !== model.connectEpoch) {
+        return { model, effects: [] };
+      }
+      return applyUnauthorized(model);
+    }
+
+    case 'batch_timer_fired': {
+      if (model.closed || !model.batchTimerActive) {
+        return { model, effects: [] };
+      }
+      if (model.pendingUpdates.length === 0) {
+        return {
+          model: { ...model, batchTimerActive: false },
+          effects: [],
+        };
+      }
+      const ordered = coalesceStreamBatch(model.pendingUpdates);
+      const nextRecent = prependRecentEvents(model.events, ordered);
+      const effects: SseEffect[] = [{ type: 'apply_stream_batch', events: ordered }];
+      if (nextRecent.changed) {
+        effects.push({ type: 'notify_events' });
+      }
+      return {
+        model: {
+          ...model,
+          events: nextRecent.events,
+          pendingUpdates: [],
+          batchTimerActive: false,
+        },
+        effects,
+      };
+    }
+
+    case 'invalidation_keys_queued': {
+      if (model.closed || msg.keys.length === 0) {
+        return { model, effects: [] };
+      }
+      const nextKeys = new Map<string, readonly string[]>(model.pendingInvalidationKeys);
+      for (const key of msg.keys) {
+        nextKeys.set(JSON.stringify(key), key);
+      }
+      const effects: SseEffect[] = [];
+      if (model.debounceTimerActive) {
+        effects.push({ type: 'cancel_timer', timer: 'debounce' });
+      }
+      effects.push({
+        type: 'schedule_timer',
+        timer: 'debounce',
+        delayMs: COALESCE_DEBOUNCE_MS,
+      });
+      if (!model.maxWaitTimerActive) {
+        effects.push({
+          type: 'schedule_timer',
+          timer: 'max_wait',
+          delayMs: COALESCE_MAX_WAIT_MS,
+        });
+      }
+      return {
+        model: {
+          ...model,
+          pendingInvalidationKeys: nextKeys,
+          debounceTimerActive: true,
+          maxWaitTimerActive: true,
+        },
+        effects,
+      };
+    }
+
+    case 'debounce_timer_fired':
+      return flushCoalescedInvalidations(model, 'debounce');
+
+    case 'max_wait_timer_fired':
+      return flushCoalescedInvalidations(model, 'max_wait');
+
+    case 'resync_timer_fired': {
+      if (model.closed || !model.resyncTimerActive) {
+        return { model, effects: [] };
+      }
+      return {
+        model: {
+          ...model,
+          resyncTimerActive: false,
+        },
+        effects: [{ type: 'invalidate_queries', queryKeys: RESYNC_QUERY_KEYS }],
+      };
+    }
+
+    case 'reconnect_timer_fired': {
+      if (model.closed || !model.reconnectTimerActive) {
+        return { model, effects: [] };
+      }
+      if (msg.eventSourceSupported === false) {
+        const effects: SseEffect[] =
+          model.status !== 'disconnected' ? [{ type: 'notify_status' }] : [];
+        return {
+          model: {
+            ...model,
+            reconnectTimerActive: false,
+            status: 'disconnected',
+          },
+          effects,
+        };
+      }
+      const nextEpoch = model.connectEpoch + 1;
+      return {
+        model: {
+          ...model,
+          reconnectTimerActive: false,
+          connectEpoch: nextEpoch,
+          usingCookieFallback: false,
+        },
+        effects: [{ type: 'request_ticket', epoch: nextEpoch }],
+      };
+    }
+
+    case 'reconnect_requested':
+      return applyScheduleReconnect(model, rng);
+
+    default:
+      return assertNever(msg, 'updateSseModel');
+  }
+}

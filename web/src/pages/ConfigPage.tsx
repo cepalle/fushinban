@@ -26,7 +26,9 @@ export const ConfigPage: React.FC<{ user: AuthUser }> = ({ user }) => {
     mutationFn: api.reloadConfig,
     onSuccess: (res) => {
       setReloadError('');
-      setReloadMsg(res.message || `Reloaded (${res.config_hash})`);
+      setReloadMsg(
+        res.message || (res.config_hash ? `Reloaded (${res.config_hash})` : 'Reloaded'),
+      );
       void invalidateAfterConfigChange(qc, { includePacks: true, includeRuntime: true });
     },
     onError: (err) => {

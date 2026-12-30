@@ -7,6 +7,7 @@ import { X } from 'lucide-react';
 import type { ObjectType } from '../api/types';
 import { api } from '../api/client';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { assertNever } from '../utils/assertNever';
 
 export type ModalKind = 'ack' | 'downtime' | 'comment' | 'passive' | null;
 
@@ -42,45 +43,51 @@ export const CommandModal: React.FC<Props> = ({
 
   const mutation = useMutation({
     mutationFn: async () => {
-      if (kind === 'ack') {
-        return api.acknowledge({
-          object_type: objectType,
-          host_name: hostName,
-          service_desc: serviceDesc,
-          comment: comment || 'Acknowledged via NOC console',
-          sticky,
-          persistent,
-          notify,
-        });
+      if (!kind) {
+        throw new Error('CommandModal submitted without an active kind');
       }
-      if (kind === 'downtime') {
-        const start = new Date();
-        const end = new Date(start.getTime() + hours * 3600 * 1000);
-        return api.scheduleDowntime({
-          object_type: objectType,
-          host_name: hostName,
-          service_desc: serviceDesc,
-          comment: comment || 'Scheduled maintenance',
-          start_time: start.toISOString(),
-          end_time: end.toISOString(),
-        });
+      switch (kind) {
+        case 'ack':
+          return api.acknowledge({
+            object_type: objectType,
+            host_name: hostName,
+            service_desc: serviceDesc,
+            comment: comment || 'Acknowledged via NOC console',
+            sticky,
+            persistent,
+            notify,
+          });
+        case 'downtime': {
+          const start = new Date();
+          const end = new Date(start.getTime() + hours * 3600 * 1000);
+          return api.scheduleDowntime({
+            object_type: objectType,
+            host_name: hostName,
+            service_desc: serviceDesc,
+            comment: comment || 'Scheduled maintenance',
+            start_time: start.toISOString(),
+            end_time: end.toISOString(),
+          });
+        }
+        case 'comment':
+          return api.addComment({
+            object_type: objectType,
+            host_name: hostName,
+            service_desc: serviceDesc,
+            content: comment,
+            persistent,
+          });
+        case 'passive':
+          return api.submitPassive({
+            host_name: hostName,
+            service_desc: serviceDesc,
+            exit_code: exitCode,
+            output,
+            perfdata_raw: perfRaw || undefined,
+          });
+        default:
+          return assertNever(kind, 'CommandModal kind');
       }
-      if (kind === 'comment') {
-        return api.addComment({
-          object_type: objectType,
-          host_name: hostName,
-          service_desc: serviceDesc,
-          content: comment,
-          persistent,
-        });
-      }
-      return api.submitPassive({
-        host_name: hostName,
-        service_desc: serviceDesc,
-        exit_code: exitCode,
-        output,
-        perfdata_raw: perfRaw || undefined,
-      });
     },
     onSuccess: () => {
       onSuccess();
@@ -92,7 +99,7 @@ export const CommandModal: React.FC<Props> = ({
 
   const target = serviceDesc ? `${hostName} / ${serviceDesc}` : hostName;
 
-  const submit = (e: React.FormEvent) => {
+  const submit = (e: React.SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     mutation.mutate();
   };
@@ -104,12 +111,7 @@ export const CommandModal: React.FC<Props> = ({
     passive: 'Submit Passive Check Result',
   };
 
-  const errMsg =
-    mutation.error instanceof Error
-      ? mutation.error.message
-      : mutation.error
-        ? 'Command failed'
-        : '';
+  const errMsg = mutation.error ? mutation.error.message || 'Command failed' : '';
 
   return (
     <div

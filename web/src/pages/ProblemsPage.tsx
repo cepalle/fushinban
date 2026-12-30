@@ -58,7 +58,7 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
   } = useCursorPaginatedList({
     pages,
     getKey: getProblemKey,
-    hasNextPage: Boolean(hasNextPage),
+    hasNextPage,
     isFetchingNextPage,
     isFetchNextPageError,
     error,
@@ -183,8 +183,8 @@ export const ProblemsPage: React.FC<{ user: AuthUser }> = ({ user }) => {
                         : `/services/${encodeURIComponent(p.host_name)}/${encodeURIComponent(p.service_desc || '')}`;
                     const isRechecking =
                       forceCheckMutation.isPending &&
-                      forceCheckMutation.variables?.host_name === p.host_name &&
-                      forceCheckMutation.variables?.service_desc === p.service_desc;
+                      forceCheckMutation.variables.host_name === p.host_name &&
+                      forceCheckMutation.variables.service_desc === p.service_desc;
 
                     return (
                       <div

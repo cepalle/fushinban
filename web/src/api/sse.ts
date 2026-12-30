@@ -2,64 +2,130 @@
 
 import { useEffect, useSyncExternalStore } from 'react';
 import { useQueryClient, type InfiniteData, type QueryClient } from '@tanstack/react-query';
+import { z } from 'zod';
+import { assertNever } from '../utils/assertNever';
 import { ApiError, api, clearSession } from './client';
-import { queryKeys } from './queryKeys';
+import { PerfMetricSchema } from './schemas';
+import {
+  computeBackoffMs,
+  createInitialSseModel,
+  updateSseModel,
+  type SseEffect,
+  type SseModel,
+  type SseMsg,
+  type SseTimerKind,
+  type StreamStatus,
+} from './sseMachine';
 import {
   hostStateName,
   serviceStateName,
   type HostStatus,
   type PaginatedResponse,
+  type PerfMetric,
   type ServiceStatus,
   type StreamEvent,
 } from './types';
 
-export type StreamStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected' | 'unauthorized';
+export { computeBackoffMs, type StreamStatus };
 
-const MAX_RECENT_EVENTS = 40;
-const UPDATE_BATCH_MS = 150;
-const COALESCE_DEBOUNCE_MS = 500;
-const COALESCE_MAX_WAIT_MS = 2000;
-const RESYNC_JITTER_MIN_MS = 100;
-const RESYNC_JITTER_MAX_MS = 500;
-const BASE_BACKOFF_MS = 1000;
-const MAX_BACKOFF_MS = 30_000;
-const RESYNC_QUERY_KEYS: ReadonlyArray<readonly string[]> = [
-  queryKeys.overview,
-  queryKeys.problems,
-  queryKeys.hosts,
-  queryKeys.services,
-  queryKeys.history,
-  ['impact-graph'],
-];
+const streamEventFrameSchema = z.object({
+  type: z.string().min(1),
+  source: z.string().optional().default(''),
+  timestamp: z.string().optional().default(''),
+  data: z.record(z.string(), z.unknown()).nullable().optional(),
+  long_output_sha256: z.string().optional(),
+  long_output_changed: z.boolean().optional(),
+});
 
-/**
- * Exponential backoff (1s -> 30s) with +/-25% jitter to avoid thundering-herd reconnects.
- */
-export function computeBackoffMs(attempt: number, rng: () => number = Math.random): number {
-  const safeAttempt = Math.max(0, Math.min(attempt, 10));
-  const base = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** safeAttempt);
-  const jitterFactor = 0.75 + rng() * 0.5; // [0.75, 1.25]
-  return Math.max(BASE_BACKOFF_MS, Math.min(MAX_BACKOFF_MS, Math.round(base * jitterFactor)));
+const perfMetricArraySchema = z.array(PerfMetricSchema);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isPaginatedWithItems<T>(value: unknown): value is PaginatedResponse<T> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'items' in value &&
-    Array.isArray((value as PaginatedResponse<T>).items)
-  );
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+function isNumberArray(value: unknown): value is number[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'number');
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  if (!isRecord(value)) return false;
+  return Object.values(value).every((v) => typeof v === 'string');
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return typeof value === 'string' || value === null;
+}
+
+function parseHostState(value: unknown): HostStatus['state'] | undefined {
+  if (value === 0 || value === 1 || value === 2 || value === 3) {
+    return value;
+  }
+  return undefined;
+}
+
+function parseServiceState(value: unknown): ServiceStatus['state'] | undefined {
+  if (value === 0 || value === 1 || value === 2 || value === 3 || value === 4) {
+    return value;
+  }
+  return undefined;
+}
+
+function parseStateType(value: unknown): HostStatus['state_type'] | undefined {
+  if (value === 0 || value === 1) {
+    return value;
+  }
+  return undefined;
+}
+
+function parsePerfdataArray(value: unknown): PerfMetric[] | undefined {
+  const parsed = perfMetricArraySchema.safeParse(value);
+  return parsed.success ? parsed.data : undefined;
+}
+
+function parseStreamEventFrame(raw: string): StreamEvent | undefined {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(raw);
+  } catch {
+    return undefined;
+  }
+  const parsed = streamEventFrameSchema.safeParse(decoded);
+  if (!parsed.success) {
+    return undefined;
+  }
+  const { type, source, timestamp, data, long_output_sha256, long_output_changed } = parsed.data;
+  const event: StreamEvent = {
+    type,
+    source,
+    timestamp,
+    data: data ?? {},
+  };
+  if (long_output_sha256 !== undefined) {
+    event.long_output_sha256 = long_output_sha256;
+  }
+  if (long_output_changed !== undefined) {
+    event.long_output_changed = long_output_changed;
+  }
+  return event;
+}
+
+function extractMessageFrame(ev: Event): { data: string; lastEventId: string } | undefined {
+  if (ev instanceof MessageEvent) {
+    const rawData: unknown = ev.data;
+    return {
+      data: typeof rawData === 'string' ? rawData : '',
+      lastEventId: ev.lastEventId,
+    };
+  }
+  return undefined;
 }
 
 function isInfinitePaginated<T>(value: unknown): value is InfiniteData<PaginatedResponse<T>> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    'pages' in value &&
-    Array.isArray((value as InfiniteData<PaginatedResponse<T>>).pages) &&
-    'pageParams' in value &&
-    Array.isArray((value as InfiniteData<PaginatedResponse<T>>).pageParams)
-  );
+  return isRecord(value) && Array.isArray(value.pages) && Array.isArray(value.pageParams);
 }
 
 interface TransitionFields {
@@ -70,6 +136,19 @@ interface TransitionFields {
   is_problem?: boolean;
   is_impact?: boolean;
   flapping?: boolean;
+}
+
+function readTransitionFields(value: unknown): TransitionFields | undefined {
+  if (!isRecord(value)) return undefined;
+  return {
+    state: typeof value.state === 'number' ? value.state : undefined,
+    state_type: typeof value.state_type === 'number' ? value.state_type : undefined,
+    acknowledged: typeof value.acknowledged === 'boolean' ? value.acknowledged : undefined,
+    in_downtime: typeof value.in_downtime === 'boolean' ? value.in_downtime : undefined,
+    is_problem: typeof value.is_problem === 'boolean' ? value.is_problem : undefined,
+    is_impact: typeof value.is_impact === 'boolean' ? value.is_impact : undefined,
+    flapping: typeof value.flapping === 'boolean' ? value.flapping : undefined,
+  };
 }
 
 function hasTransition(prev: TransitionFields, patch: TransitionFields): boolean {
@@ -84,50 +163,209 @@ function hasTransition(prev: TransitionFields, patch: TransitionFields): boolean
   );
 }
 
+type SharedStatusFields = Pick<
+  HostStatus,
+  | 'realm'
+  | 'state_type'
+  | 'attempt'
+  | 'max_attempts'
+  | 'output'
+  | 'long_output'
+  | 'perfdata'
+  | 'perfdata_raw'
+  | 'latency_ms'
+  | 'execution_time_ms'
+  | 'last_check'
+  | 'next_check'
+  | 'last_state_change'
+  | 'last_hard_state_change'
+  | 'last_notification'
+  | 'notification_number'
+  | 'problem_started_at'
+  | 'flapping'
+  | 'percent_state_change'
+  | 'state_history'
+  | 'acknowledged'
+  | 'in_downtime'
+  | 'downtime_depth'
+  | 'active_checks_enabled'
+  | 'passive_checks_enabled'
+  | 'notifications_enabled'
+  | 'business_impact'
+  | 'effective_business_impact'
+  | 'is_problem'
+  | 'is_impact'
+  | 'source_problems'
+  | 'impacts'
+  | 'check_command'
+  | 'event_handler'
+  | 'event_handler_enabled'
+  | 'active_modulations'
+  | 'notes'
+  | 'notes_url'
+  | 'action_url'
+  | 'icon_image'
+  | 'icon_image_alt'
+  | 'coords_2d'
+  | 'scheduler_name'
+  | 'custom_vars'
+  | 'updated_at'
+>;
+
+function assignSharedStatusFields(
+  target: Partial<SharedStatusFields>,
+  data: Record<string, unknown>,
+  omitEmptyLongOutput: boolean,
+): void {
+  if (typeof data.realm === 'string') target.realm = data.realm;
+  const stateType = parseStateType(data.state_type);
+  if (stateType !== undefined) target.state_type = stateType;
+  if (typeof data.attempt === 'number') target.attempt = data.attempt;
+  if (typeof data.max_attempts === 'number') target.max_attempts = data.max_attempts;
+  if (typeof data.output === 'string') target.output = data.output;
+  if (typeof data.long_output === 'string' && !(omitEmptyLongOutput && data.long_output === '')) {
+    target.long_output = data.long_output;
+  }
+  const perfdata = parsePerfdataArray(data.perfdata);
+  if (perfdata !== undefined) target.perfdata = perfdata;
+  if (typeof data.perfdata_raw === 'string') target.perfdata_raw = data.perfdata_raw;
+  if (typeof data.latency_ms === 'number') target.latency_ms = data.latency_ms;
+  if (typeof data.execution_time_ms === 'number') target.execution_time_ms = data.execution_time_ms;
+  if (isNullableString(data.last_check)) target.last_check = data.last_check;
+  if (isNullableString(data.next_check)) target.next_check = data.next_check;
+  if (isNullableString(data.last_state_change)) target.last_state_change = data.last_state_change;
+  if (isNullableString(data.last_hard_state_change)) {
+    target.last_hard_state_change = data.last_hard_state_change;
+  }
+  if (isNullableString(data.last_notification)) target.last_notification = data.last_notification;
+  if (typeof data.notification_number === 'number') {
+    target.notification_number = data.notification_number;
+  }
+  if (isNullableString(data.problem_started_at)) {
+    target.problem_started_at = data.problem_started_at;
+  }
+  if (typeof data.flapping === 'boolean') target.flapping = data.flapping;
+  if (typeof data.percent_state_change === 'number') {
+    target.percent_state_change = data.percent_state_change;
+  }
+  if (isNumberArray(data.state_history)) target.state_history = data.state_history;
+  if (typeof data.acknowledged === 'boolean') target.acknowledged = data.acknowledged;
+  if (typeof data.in_downtime === 'boolean') target.in_downtime = data.in_downtime;
+  if (typeof data.downtime_depth === 'number') target.downtime_depth = data.downtime_depth;
+  if (typeof data.active_checks_enabled === 'boolean') {
+    target.active_checks_enabled = data.active_checks_enabled;
+  }
+  if (typeof data.passive_checks_enabled === 'boolean') {
+    target.passive_checks_enabled = data.passive_checks_enabled;
+  }
+  if (typeof data.notifications_enabled === 'boolean') {
+    target.notifications_enabled = data.notifications_enabled;
+  }
+  if (typeof data.business_impact === 'number') target.business_impact = data.business_impact;
+  if (typeof data.effective_business_impact === 'number') {
+    target.effective_business_impact = data.effective_business_impact;
+  }
+  if (typeof data.is_problem === 'boolean') target.is_problem = data.is_problem;
+  if (typeof data.is_impact === 'boolean') target.is_impact = data.is_impact;
+  if (isStringArray(data.source_problems)) target.source_problems = data.source_problems;
+  if (isStringArray(data.impacts)) target.impacts = data.impacts;
+  if (typeof data.check_command === 'string') target.check_command = data.check_command;
+  if (typeof data.event_handler === 'string') target.event_handler = data.event_handler;
+  if (typeof data.event_handler_enabled === 'boolean') {
+    target.event_handler_enabled = data.event_handler_enabled;
+  }
+  if (isStringArray(data.active_modulations)) target.active_modulations = data.active_modulations;
+  if (typeof data.notes === 'string') target.notes = data.notes;
+  if (typeof data.notes_url === 'string') target.notes_url = data.notes_url;
+  if (typeof data.action_url === 'string') target.action_url = data.action_url;
+  if (typeof data.icon_image === 'string') target.icon_image = data.icon_image;
+  if (typeof data.icon_image_alt === 'string') target.icon_image_alt = data.icon_image_alt;
+  if (typeof data.coords_2d === 'string') target.coords_2d = data.coords_2d;
+  if (typeof data.scheduler_name === 'string') target.scheduler_name = data.scheduler_name;
+  if (isStringRecord(data.custom_vars)) target.custom_vars = data.custom_vars;
+  if (typeof data.updated_at === 'string') target.updated_at = data.updated_at;
+}
+
+function extractHostStatusPatch(
+  data: Record<string, unknown>,
+  omitEmptyLongOutput: boolean,
+): Partial<HostStatus> {
+  const patch: Partial<HostStatus> = {};
+  assignSharedStatusFields(patch, data, omitEmptyLongOutput);
+  if (typeof data.name === 'string') patch.name = data.name;
+  if (typeof data.alias === 'string') patch.alias = data.alias;
+  if (typeof data.address === 'string') patch.address = data.address;
+  if (isStringArray(data.host_groups)) patch.host_groups = data.host_groups;
+  if (isStringArray(data.parents)) patch.parents = data.parents;
+  const state = parseHostState(data.state);
+  if (state !== undefined) patch.state = state;
+  const lastHardState = parseHostState(data.last_hard_state);
+  if (lastHardState !== undefined) patch.last_hard_state = lastHardState;
+  return patch;
+}
+
+function extractServiceStatusPatch(
+  data: Record<string, unknown>,
+  omitEmptyLongOutput: boolean,
+): Partial<ServiceStatus> {
+  const patch: Partial<ServiceStatus> = {};
+  assignSharedStatusFields(patch, data, omitEmptyLongOutput);
+  if (typeof data.host_name === 'string') patch.host_name = data.host_name;
+  if (typeof data.description === 'string') patch.description = data.description;
+  if (typeof data.display_name === 'string') patch.display_name = data.display_name;
+  if (isStringArray(data.service_groups)) patch.service_groups = data.service_groups;
+  const state = parseServiceState(data.state);
+  if (state !== undefined) patch.state = state;
+  const lastHardState = parseServiceState(data.last_hard_state);
+  if (lastHardState !== undefined) patch.last_hard_state = lastHardState;
+  if (typeof data.bp_rule === 'string') patch.bp_rule = data.bp_rule;
+  if (typeof data.bp_explanation === 'string') patch.bp_explanation = data.bp_explanation;
+  return patch;
+}
+
 function extractItems<T>(
   val: PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[] | undefined,
-  isPaginated: (v: unknown) => v is PaginatedResponse<T>,
 ): T[] {
-  if (!val) return [];
+  if (val === undefined) return [];
   if (Array.isArray(val)) return val;
   if (isInfinitePaginated<T>(val)) {
-    return val.pages.flatMap((p) => (Array.isArray(p?.items) ? p.items : []));
+    return val.pages.flatMap((page) => (Array.isArray(page.items) ? page.items : []));
   }
-  return isPaginated(val) ? val.items : [];
+  return Array.isArray(val.items) ? val.items : [];
 }
 
 function patchCollectionCache<T>(
   old: PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[] | undefined,
-  isPaginated: (v: unknown) => v is PaginatedResponse<T>,
   matches: (item: T) => boolean,
   patch: Partial<T>,
 ): PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[] | undefined {
-  if (!old) return old;
+  if (old === undefined) return old;
   if (Array.isArray(old)) {
     if (old.findIndex(matches) === -1) return old;
     return old.map((item) => (matches(item) ? { ...item, ...patch } : item));
   }
   if (isInfinitePaginated<T>(old)) {
     let anyChanged = false;
-    const nextPages = old.pages.map((page) => {
-      if (!page || !Array.isArray(page.items)) return page;
-      if (page.items.findIndex(matches) === -1) return page;
+    const nextPages: PaginatedResponse<T>[] = [];
+    for (const page of old.pages) {
+      if (!Array.isArray(page.items) || page.items.findIndex(matches) === -1) {
+        nextPages.push(page);
+        continue;
+      }
       anyChanged = true;
-      return {
+      nextPages.push({
         ...page,
         items: page.items.map((item) => (matches(item) ? { ...item, ...patch } : item)),
-      };
-    });
+      });
+    }
     return anyChanged ? { ...old, pages: nextPages } : old;
   }
-  if (isPaginated(old)) {
-    if (old.items.findIndex(matches) === -1) return old;
-    return {
-      ...old,
-      items: old.items.map((item) => (matches(item) ? { ...item, ...patch } : item)),
-    };
-  }
-  return old;
+  if (!Array.isArray(old.items)) return old;
+  if (old.items.findIndex(matches) === -1) return old;
+  return {
+    ...old,
+    items: old.items.map((item) => (matches(item) ? { ...item, ...patch } : item)),
+  };
 }
 
 function queryMatchesStatusFilter<T extends TransitionFields>(
@@ -135,13 +373,19 @@ function queryMatchesStatusFilter<T extends TransitionFields>(
   patch: Partial<T>,
   stateNameFor: (code: number) => string,
 ): boolean {
-  if (typeof params !== 'object' || params === null) return false;
-  const f = params as { state?: string; problem?: boolean; unhandled?: boolean };
-  if (f.state && patch.state !== undefined) {
-    if (stateNameFor(patch.state).toUpperCase() === f.state.toUpperCase()) return true;
+  if (!isRecord(params)) return false;
+  if (typeof params.state === 'string' && params.state.length > 0 && patch.state !== undefined) {
+    if (stateNameFor(patch.state).toUpperCase() === params.state.toUpperCase()) return true;
   }
-  if (f.problem && patch.is_problem) return true;
-  if (f.unhandled && patch.is_problem && !patch.acknowledged && !patch.in_downtime) return true;
+  if (params.problem === true && patch.is_problem === true) return true;
+  if (
+    params.unhandled === true &&
+    patch.is_problem === true &&
+    patch.acknowledged !== true &&
+    patch.in_downtime !== true
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -163,9 +407,9 @@ function patchStatusCache<T extends TransitionFields>(
   for (const [key, val] of queryClient.getQueriesData<
     PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[]
   >({ queryKey: [opts.listKey] })) {
-    const items = extractItems(val, isPaginatedWithItems<T>);
+    const items = extractItems(val);
     const existing = items.find(opts.matches);
-    if (existing) {
+    if (existing !== undefined) {
       foundInAnyList = true;
       if (hasTransition(existing, opts.patch)) {
         transitioned = true;
@@ -175,9 +419,11 @@ function patchStatusCache<T extends TransitionFields>(
     }
   }
 
-  const detailCached = queryClient.getQueryData<Record<string, unknown>>(opts.detailKey);
-  const existingDetail = detailCached?.[opts.detailField] as TransitionFields | undefined;
-  if (existingDetail && hasTransition(existingDetail, opts.patch)) {
+  const detailCached = queryClient.getQueryData(opts.detailKey);
+  const existingDetail = isRecord(detailCached)
+    ? readTransitionFields(detailCached[opts.detailField])
+    : undefined;
+  if (existingDetail !== undefined && hasTransition(existingDetail, opts.patch)) {
     transitioned = true;
   }
   if (!foundInAnyList && matchesFilteredMissing) {
@@ -186,17 +432,21 @@ function patchStatusCache<T extends TransitionFields>(
 
   queryClient.setQueriesData<
     PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[]
-  >({ queryKey: [opts.listKey] }, (old) =>
-    patchCollectionCache(old, isPaginatedWithItems<T>, opts.matches, opts.patch),
-  );
+  >({ queryKey: [opts.listKey] }, (old) => patchCollectionCache(old, opts.matches, opts.patch));
+
   queryClient.setQueryData<Record<string, unknown>>(opts.detailKey, (old) => {
-    if (!old) return old;
+    if (!isRecord(old)) return old;
     const cur = old[opts.detailField];
-    if (typeof cur !== 'object' || cur === null) return old;
+    if (!isRecord(cur)) return old;
     return { ...old, [opts.detailField]: { ...cur, ...opts.patch } };
   });
 
   return transitioned;
+}
+
+function getEventData(event: StreamEvent): Record<string, unknown> {
+  const raw: unknown = event.data;
+  return isRecord(raw) ? raw : {};
 }
 
 /**
@@ -208,18 +458,18 @@ export function patchCacheFromStreamEvent(
   queryClient: QueryClient,
   event: StreamEvent,
 ): string[][] {
-  const data = event.data ?? {};
+  const data = getEventData(event);
   switch (event.type) {
     case 'host_status': {
       const hostName = typeof data.name === 'string' ? data.name : '';
-      const { transitioned: rawTransitioned, ...statusPatch } = data;
       const longChanged = event.long_output_changed === true;
-      if ((longChanged || event.long_output_sha256) && (statusPatch.long_output === '' || statusPatch.long_output === undefined)) {
-        delete statusPatch.long_output;
-      }
-      let transitioned = rawTransitioned === true;
-      if (hostName) {
-        const patch = statusPatch as Partial<HostStatus>;
+      const omitEmptyLongOutput =
+        longChanged ||
+        (event.long_output_sha256 !== undefined && event.long_output_sha256.length > 0);
+      let transitioned = data.transitioned === true;
+
+      if (hostName.length > 0) {
+        const patch = extractHostStatusPatch(data, omitEmptyLongOutput);
         if (
           patchStatusCache<HostStatus>(queryClient, {
             listKey: 'hosts',
@@ -236,7 +486,7 @@ export function patchCacheFromStreamEvent(
       const keys: string[][] = transitioned
         ? [['overview'], ['problems'], ['hosts'], ['history'], ['impact-graph']]
         : [];
-      if (longChanged && hostName) {
+      if (longChanged && hostName.length > 0) {
         keys.push(['host', hostName]);
       }
       return keys;
@@ -245,14 +495,14 @@ export function patchCacheFromStreamEvent(
     case 'service_status': {
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const desc = typeof data.description === 'string' ? data.description : '';
-      const { transitioned: rawTransitioned, ...statusPatch } = data;
       const longChanged = event.long_output_changed === true;
-      if ((longChanged || event.long_output_sha256) && (statusPatch.long_output === '' || statusPatch.long_output === undefined)) {
-        delete statusPatch.long_output;
-      }
-      let transitioned = rawTransitioned === true;
-      if (hostName && desc) {
-        const patch = statusPatch as Partial<ServiceStatus>;
+      const omitEmptyLongOutput =
+        longChanged ||
+        (event.long_output_sha256 !== undefined && event.long_output_sha256.length > 0);
+      let transitioned = data.transitioned === true;
+
+      if (hostName.length > 0 && desc.length > 0) {
+        const patch = extractServiceStatusPatch(data, omitEmptyLongOutput);
         if (
           patchStatusCache<ServiceStatus>(queryClient, {
             listKey: 'services',
@@ -269,17 +519,18 @@ export function patchCacheFromStreamEvent(
         const hostDetailCached = queryClient.getQueryData<
           { services?: ServiceStatus[] } & Record<string, unknown>
         >(['host', hostName]);
-        const existingHostSvc = Array.isArray(hostDetailCached?.services)
-          ? hostDetailCached.services.find((s) => s.description === desc)
-          : undefined;
-        if (existingHostSvc && hasTransition(existingHostSvc, patch)) {
+        const existingHostSvc =
+          hostDetailCached !== undefined && Array.isArray(hostDetailCached.services)
+            ? hostDetailCached.services.find((s) => s.description === desc)
+            : undefined;
+        if (existingHostSvc !== undefined && hasTransition(existingHostSvc, patch)) {
           transitioned = true;
         }
 
         queryClient.setQueryData<{ services?: ServiceStatus[] } & Record<string, unknown>>(
           ['host', hostName],
           (old) => {
-            if (!old || !Array.isArray(old.services)) return old;
+            if (old === undefined || !Array.isArray(old.services)) return old;
             if (old.services.findIndex((s) => s.description === desc) === -1) return old;
             return {
               ...old,
@@ -293,7 +544,7 @@ export function patchCacheFromStreamEvent(
       const keys: string[][] = transitioned
         ? [['overview'], ['problems'], ['services'], ['history'], ['impact-graph']]
         : [];
-      if (longChanged && hostName && desc) {
+      if (longChanged && hostName.length > 0 && desc.length > 0) {
         keys.push(['service', hostName, desc]);
       }
       return keys;
@@ -307,9 +558,9 @@ export function patchCacheFromStreamEvent(
       const keys: string[][] = [['overview'], ['problems'], ['hosts'], ['services'], ['history']];
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const svcDesc = typeof data.service_desc === 'string' ? data.service_desc : '';
-      if (hostName) {
+      if (hostName.length > 0) {
         keys.push(['host', hostName]);
-        if (svcDesc) {
+        if (svcDesc.length > 0) {
           keys.push(['service', hostName, svcDesc]);
         }
       } else {
@@ -323,9 +574,9 @@ export function patchCacheFromStreamEvent(
       const keys: string[][] = [['overview'], ['problems'], ['history']];
       const hostName = typeof data.host_name === 'string' ? data.host_name : '';
       const svcDesc = typeof data.service_desc === 'string' ? data.service_desc : '';
-      if (hostName) {
+      if (hostName.length > 0) {
         keys.push(['host', hostName]);
-        if (svcDesc) {
+        if (svcDesc.length > 0) {
           keys.push(['service', hostName, svcDesc]);
         }
       } else {
@@ -355,30 +606,24 @@ export function patchCacheFromStreamEvent(
 type Listener = () => void;
 
 class LiveStreamStore {
-  private status: StreamStatus = 'disconnected';
-  private events: StreamEvent[] = [];
+  private model: SseModel = createInitialSseModel();
+  private eventsSnapshot: StreamEvent[] = [];
   private statusListeners = new Set<Listener>();
   private eventListeners = new Set<Listener>();
 
   private source: EventSource | null = null;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private updateBatchTimer: ReturnType<typeof setTimeout> | null = null;
-  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
-  private resyncTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingKeys = new Map<string, string[]>();
-  private pendingUpdates: StreamEvent[] = [];
-  private lastEventId = '';
-  private attempt = 0;
-  private closed = true;
-  private connectEpoch = 0;
-  private usingCookieFallback = false;
+  private timers: Record<SseTimerKind, ReturnType<typeof setTimeout> | null> = {
+    batch: null,
+    debounce: null,
+    max_wait: null,
+    resync: null,
+    reconnect: null,
+  };
   private queryClient: QueryClient | null = null;
-  private activeSubscribers = 0;
 
-  getStatus = (): StreamStatus => this.status;
-  getEvents = (): StreamEvent[] => this.events;
-  getLastEventId = (): string => this.lastEventId;
+  getStatus = (): StreamStatus => this.model.status;
+  getEvents = (): StreamEvent[] => this.eventsSnapshot;
+  getLastEventId = (): string => this.model.lastEventId;
 
   subscribeStatus = (listener: Listener): (() => void) => {
     this.statusListeners.add(listener);
@@ -394,381 +639,252 @@ class LiveStreamStore {
     };
   };
 
-  private setStatus(next: StreamStatus): void {
-    if (this.status === next) return;
-    this.status = next;
-    for (const listener of this.statusListeners) {
-      listener();
+  private dispatch(msg: SseMsg): void {
+    const prevEvents = this.model.events;
+    const { model, effects } = updateSseModel(this.model, msg);
+    this.model = model;
+    if (model.events !== prevEvents) {
+      this.eventsSnapshot = [...model.events];
     }
+    this.executeEffects(effects);
   }
 
-  private flushPendingUpdates(): void {
-    if (this.updateBatchTimer !== null) {
-      clearTimeout(this.updateBatchTimer);
-      this.updateBatchTimer = null;
-    }
-    if (this.pendingUpdates.length === 0) return;
-    const rawBatch = this.pendingUpdates;
-    this.pendingUpdates = [];
-
-    const coalesced = new Map<string, StreamEvent>();
-    const ordered: StreamEvent[] = [];
-    for (const ev of rawBatch) {
-      const data = ev.data ?? {};
-      let dedupKey = '';
-      if (ev.type === 'host_status' && typeof data.name === 'string' && data.name) {
-        dedupKey = `h:${data.name}`;
-      } else if (
-        ev.type === 'service_status' &&
-        typeof data.host_name === 'string' &&
-        typeof data.description === 'string' &&
-        data.host_name &&
-        data.description
-      ) {
-        dedupKey = `s:${data.host_name}\0${data.description}`;
-      }
-      if (!dedupKey) {
-        ordered.push(ev);
-        continue;
-      }
-      const prev = coalesced.get(dedupKey);
-      if (!prev) {
-        const copy: StreamEvent = { ...ev, data: { ...data } };
-        coalesced.set(dedupKey, copy);
-        ordered.push(copy);
-      } else {
-        const prevData = prev.data ?? {};
-        const mergedTransitioned =
-          prevData.transitioned === true || data.transitioned === true;
-        prev.timestamp = ev.timestamp;
-        prev.source = ev.source;
-        prev.data = { ...prevData, ...data };
-        if (mergedTransitioned) {
-          prev.data.transitioned = true;
-        }
-        if (prev.long_output_changed === true || ev.long_output_changed === true) {
-          prev.long_output_changed = true;
-        }
-        if (ev.long_output_sha256) {
-          prev.long_output_sha256 = ev.long_output_sha256;
-        }
+  private executeEffects(effects: readonly SseEffect[]): void {
+    for (const effect of effects) {
+      switch (effect.type) {
+        case 'request_ticket':
+          this.runTicketRequest(effect.epoch);
+          break;
+        case 'open_source':
+          this.openEventSource(effect.epoch, effect.url);
+          break;
+        case 'close_source':
+          this.closeSource();
+          break;
+        case 'check_session':
+          this.runSessionCheck(effect.epoch);
+          break;
+        case 'schedule_timer':
+          this.scheduleTimer(effect.timer, effect.delayMs);
+          break;
+        case 'cancel_timer':
+          this.cancelTimer(effect.timer);
+          break;
+        case 'clear_all_timers':
+          this.clearAllTimers();
+          break;
+        case 'apply_stream_batch':
+          this.applyStreamBatch(effect.events);
+          break;
+        case 'invalidate_queries':
+          this.invalidateQueries(effect.queryKeys);
+          break;
+        case 'handle_unauthorized':
+          clearSession();
+          window.dispatchEvent(new Event('shinken:unauthorized'));
+          break;
+        case 'notify_status':
+          for (const listener of this.statusListeners) {
+            listener();
+          }
+          break;
+        case 'notify_events':
+          for (const listener of this.eventListeners) {
+            listener();
+          }
+          break;
+        default:
+          assertNever(effect, 'LiveStreamStore.executeEffects');
       }
     }
+  }
 
-    const recent: StreamEvent[] = [];
-    const keysToCoalesce: string[][] = [];
-    for (const ev of ordered) {
-      if (ev.type !== 'perfdata') {
-        recent.push(ev);
-      }
-      if (this.queryClient) {
-        const ks = patchCacheFromStreamEvent(this.queryClient, ev);
-        if (ks.length > 0) {
-          keysToCoalesce.push(...ks);
-        }
-      }
-    }
-    if (recent.length > 0) {
-      this.events = [...recent.reverse(), ...this.events].slice(0, MAX_RECENT_EVENTS);
-      for (const listener of this.eventListeners) {
-        listener();
-      }
-    }
-    if (keysToCoalesce.length > 0) {
-      this.scheduleCoalescedRefetch(keysToCoalesce);
+  private scheduleTimer(timer: SseTimerKind, delayMs: number): void {
+    this.cancelTimer(timer);
+    this.timers[timer] = setTimeout(() => {
+      this.timers[timer] = null;
+      this.dispatchTimerFired(timer);
+    }, delayMs);
+  }
+
+  private cancelTimer(timer: SseTimerKind): void {
+    const existing = this.timers[timer];
+    if (existing !== null) {
+      clearTimeout(existing);
+      this.timers[timer] = null;
     }
   }
 
-  private enqueueUpdate(ev: StreamEvent): void {
-    if (ev.type === 'initial_sync') {
-      this.pendingUpdates.push(ev);
-      this.flushPendingUpdates();
-      return;
-    }
-    if (this.updateBatchTimer === null) {
-      // Leading-edge apply keeps single events immediate while coalescing bursts over 150ms.
-      this.pendingUpdates.push(ev);
-      this.flushPendingUpdates();
-      this.updateBatchTimer = setTimeout(() => {
-        this.updateBatchTimer = null;
-        if (this.pendingUpdates.length > 0) {
-          this.flushPendingUpdates();
-        }
-      }, UPDATE_BATCH_MS);
-      return;
-    }
-    this.pendingUpdates.push(ev);
+  private clearAllTimers(): void {
+    this.cancelTimer('batch');
+    this.cancelTimer('debounce');
+    this.cancelTimer('max_wait');
+    this.cancelTimer('resync');
+    this.cancelTimer('reconnect');
   }
 
-  private flushCoalescedRefetch(): void {
-    if (this.debounceTimer !== null) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
+  private dispatchTimerFired(timer: SseTimerKind): void {
+    switch (timer) {
+      case 'batch':
+        this.dispatch({ type: 'batch_timer_fired' });
+        break;
+      case 'debounce':
+        this.dispatch({ type: 'debounce_timer_fired' });
+        break;
+      case 'max_wait':
+        this.dispatch({ type: 'max_wait_timer_fired' });
+        break;
+      case 'resync':
+        this.dispatch({ type: 'resync_timer_fired' });
+        break;
+      case 'reconnect':
+        this.dispatch({
+          type: 'reconnect_timer_fired',
+          eventSourceSupported: typeof EventSource !== 'undefined',
+        });
+        break;
+      default:
+        assertNever(timer, 'LiveStreamStore.dispatchTimerFired');
     }
-    if (this.maxWaitTimer !== null) {
-      clearTimeout(this.maxWaitTimer);
-      this.maxWaitTimer = null;
-    }
-    const qc = this.queryClient;
-    const toFlush = Array.from(this.pendingKeys.values());
-    this.pendingKeys.clear();
-    if (!qc) return;
-    for (const queryKey of toFlush) {
-      void qc.invalidateQueries({ queryKey, refetchType: 'active' });
-    }
-  }
-
-  private scheduleCoalescedRefetch(keys: string[][]): void {
-    if (keys.length === 0) return;
-    for (const key of keys) {
-      this.pendingKeys.set(JSON.stringify(key), key);
-    }
-    if (this.debounceTimer !== null) {
-      clearTimeout(this.debounceTimer);
-    }
-    // Debounce 500ms with a 2000ms maxWait ceiling so continuous streams never starve refreshes.
-    this.debounceTimer = setTimeout(() => {
-      this.flushCoalescedRefetch();
-    }, COALESCE_DEBOUNCE_MS);
-    if (this.maxWaitTimer === null) {
-      this.maxWaitTimer = setTimeout(() => {
-        this.flushCoalescedRefetch();
-      }, COALESCE_MAX_WAIT_MS);
-    }
-  }
-
-  private scheduleResync(): void {
-    if (this.resyncTimer !== null) return;
-    const delay =
-      RESYNC_JITTER_MIN_MS +
-      Math.floor(Math.random() * (RESYNC_JITTER_MAX_MS - RESYNC_JITTER_MIN_MS + 1));
-    this.resyncTimer = setTimeout(() => {
-      this.resyncTimer = null;
-      if (this.closed || !this.queryClient) return;
-      for (const queryKey of RESYNC_QUERY_KEYS) {
-        void this.queryClient.invalidateQueries({ queryKey, refetchType: 'active' });
-      }
-    }, delay);
-  }
-
-  private clearEvents(): void {
-    this.events = [];
-    this.lastEventId = '';
-    for (const listener of this.eventListeners) {
-      listener();
-    }
-  }
-
-  private handleUnauthorized(): void {
-    this.connectEpoch += 1;
-    this.closed = true;
-    this.clearTimers();
-    this.closeSource();
-    this.clearEvents();
-    this.setStatus('unauthorized');
-    clearSession();
-    window.dispatchEvent(new Event('shinken:unauthorized'));
-  }
-
-  private clearTimers(): void {
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.updateBatchTimer !== null) {
-      clearTimeout(this.updateBatchTimer);
-      this.updateBatchTimer = null;
-    }
-    this.pendingUpdates = [];
-    if (this.debounceTimer !== null) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-    if (this.maxWaitTimer !== null) {
-      clearTimeout(this.maxWaitTimer);
-      this.maxWaitTimer = null;
-    }
-    if (this.resyncTimer !== null) {
-      clearTimeout(this.resyncTimer);
-      this.resyncTimer = null;
-    }
-    this.pendingKeys.clear();
   }
 
   private closeSource(): void {
-    if (this.source) {
+    if (this.source !== null) {
       this.source.close();
       this.source = null;
     }
   }
 
-  private scheduleReconnect(): void {
-    if (this.closed) return;
-    if (this.reconnectTimer !== null) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    this.setStatus('reconnecting');
-    const delay = computeBackoffMs(this.attempt);
-    this.attempt += 1;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      void this.connect();
-    }, delay);
+  private runTicketRequest(epoch: number): void {
+    void api
+      .createStreamTicket()
+      .then((ticketRes) => {
+        this.dispatch({
+          type: 'ticket_succeeded',
+          epoch,
+          ticket: ticketRes.ticket,
+        });
+      })
+      .catch((err: unknown) => {
+        if (err instanceof ApiError && err.status === 401) {
+          this.dispatch({ type: 'ticket_unauthorized', epoch });
+          return;
+        }
+        if (
+          err instanceof ApiError &&
+          (err.status === 404 || err.status === 405 || err.status === 501)
+        ) {
+          this.dispatch({ type: 'ticket_fallback_cookie', epoch });
+          return;
+        }
+        this.dispatch({ type: 'ticket_failed', epoch });
+      });
   }
 
-  private async buildStreamUrl(epoch: number): Promise<string | null> {
-    this.usingCookieFallback = false;
-    const qs = new URLSearchParams();
-    if (this.lastEventId) {
-      qs.set('last_event_id', this.lastEventId);
-    }
-
-    // Request a single-use short-lived SSE ticket (NEVER put raw JWTs in ?token=).
-    // Also deterministically detects HTTP 401 before opening EventSource.
-    try {
-      const ticketRes = await api.createStreamTicket();
-      if (this.closed || epoch !== this.connectEpoch) return null;
-      if (ticketRes?.ticket) {
-        qs.set('ticket', ticketRes.ticket);
-      }
-    } catch (err) {
-      if (this.closed || epoch !== this.connectEpoch) return null;
-      if (err instanceof ApiError && err.status === 401) {
-        this.handleUnauthorized();
-        return null;
-      }
-      // If ticket endpoint is unavailable (404/405/501), fall back to HttpOnly cookie auth directly.
-      if (!(err instanceof ApiError && (err.status === 404 || err.status === 405 || err.status === 501))) {
-        throw err;
-      }
-      this.usingCookieFallback = true;
-    }
-
-    const queryStr = qs.toString();
-    return queryStr ? `/api/v1/stream?${queryStr}` : '/api/v1/stream';
+  private runSessionCheck(epoch: number): void {
+    void api
+      .session()
+      .then((res) => {
+        if (!res.authenticated) {
+          this.dispatch({ type: 'session_check_unauthorized', epoch });
+          return;
+        }
+        this.dispatch({ type: 'session_check_authenticated', epoch });
+      })
+      .catch((err: unknown) => {
+        if (err instanceof ApiError && err.status === 401) {
+          this.dispatch({ type: 'session_check_unauthorized', epoch });
+          return;
+        }
+        this.dispatch({ type: 'session_check_failed', epoch });
+      });
   }
 
-  private async connect(): Promise<void> {
-    if (this.closed) return;
-    if (typeof EventSource === 'undefined') {
-      this.setStatus('disconnected');
-      return;
-    }
-
-    const epoch = ++this.connectEpoch;
-    let url: string | null;
-    try {
-      url = await this.buildStreamUrl(epoch);
-    } catch {
-      if (this.closed || epoch !== this.connectEpoch) return;
-      this.scheduleReconnect();
-      return;
-    }
-    if (!url || this.closed || epoch !== this.connectEpoch) return;
-
+  private openEventSource(epoch: number, url: string): void {
     this.closeSource();
+    if (typeof EventSource === 'undefined') {
+      return;
+    }
+
     const source = new EventSource(url, { withCredentials: true });
     this.source = source;
 
     source.addEventListener('connected', () => {
-      if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
-      this.attempt = 0;
-      this.setStatus('live');
+      if (this.source !== source) return;
+      this.dispatch({ type: 'source_connected', epoch });
     });
 
     source.addEventListener('update', (rawEv) => {
-      if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
-      const ev = rawEv as MessageEvent<string>;
-      this.attempt = 0;
-      this.setStatus('live');
-      if (ev.lastEventId) {
-        this.lastEventId = ev.lastEventId;
-      }
-      try {
-        const parsed = JSON.parse(ev.data) as StreamEvent;
-        this.enqueueUpdate(parsed);
-      } catch {
-        // ignore malformed JSON frame
-      }
+      if (this.source !== source) return;
+      const frame = extractMessageFrame(rawEv);
+      const event = frame !== undefined ? parseStreamEventFrame(frame.data) : undefined;
+      this.dispatch({
+        type: 'source_update',
+        epoch,
+        event,
+        lastEventId: frame?.lastEventId,
+      });
     });
 
     source.addEventListener('resync', () => {
-      if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
-      this.attempt = 0;
-      this.lastEventId = '';
-      this.setStatus('live');
-      this.flushPendingUpdates();
-      this.scheduleResync();
+      if (this.source !== source) return;
+      this.dispatch({ type: 'source_resync', epoch });
     });
 
     source.addEventListener('session_expired', () => {
-      if (this.source !== source || epoch !== this.connectEpoch) return;
-      this.handleUnauthorized();
+      if (this.source !== source) return;
+      this.dispatch({ type: 'source_session_expired', epoch });
     });
 
     source.onerror = () => {
-      if (this.closed || this.source !== source || epoch !== this.connectEpoch) return;
-      this.closeSource();
-      if (this.usingCookieFallback) {
-        void api
-          .session()
-          .then((res) => {
-            if (this.closed || epoch !== this.connectEpoch) return;
-            if (!res?.authenticated) {
-              this.handleUnauthorized();
-              return;
-            }
-            this.scheduleReconnect();
-          })
-          .catch((err) => {
-            if (this.closed || epoch !== this.connectEpoch) return;
-            if (err instanceof ApiError && err.status === 401) {
-              this.handleUnauthorized();
-              return;
-            }
-            this.scheduleReconnect();
-          });
-        return;
-      }
-      this.scheduleReconnect();
+      if (this.source !== source) return;
+      this.dispatch({ type: 'source_error', epoch });
     };
+  }
+
+  private applyStreamBatch(events: readonly StreamEvent[]): void {
+    const qc = this.queryClient;
+    if (qc === null) return;
+    const keysToCoalesce: string[][] = [];
+    for (const ev of events) {
+      const ks = patchCacheFromStreamEvent(qc, ev);
+      if (ks.length > 0) {
+        keysToCoalesce.push(...ks);
+      }
+    }
+    if (keysToCoalesce.length > 0) {
+      this.dispatch({ type: 'invalidation_keys_queued', keys: keysToCoalesce });
+    }
+  }
+
+  private invalidateQueries(queryKeys: readonly (readonly string[])[]): void {
+    const qc = this.queryClient;
+    if (qc === null) return;
+    for (const queryKey of queryKeys) {
+      void qc.invalidateQueries({ queryKey, refetchType: 'active' });
+    }
+  }
+
+  /** @internal Schedules a coalesced reconnect via the SSE state machine. */
+  scheduleReconnect(): void {
+    this.dispatch({ type: 'reconnect_requested' });
   }
 
   start(queryClient: QueryClient): void {
     this.queryClient = queryClient;
-    this.activeSubscribers += 1;
-    if (!this.closed) return;
-    this.closed = false;
-    this.attempt = 0;
-    this.setStatus('connecting');
-    void this.connect();
+    this.dispatch({
+      type: 'start',
+      eventSourceSupported: typeof EventSource !== 'undefined',
+    });
   }
 
   stop(): void {
-    this.activeSubscribers = Math.max(0, this.activeSubscribers - 1);
-    if (this.activeSubscribers > 0) return;
-    this.connectEpoch += 1;
-    this.closed = true;
-    this.usingCookieFallback = false;
-    this.clearTimers();
-    this.closeSource();
-    this.clearEvents();
-    this.setStatus('disconnected');
+    this.dispatch({ type: 'stop' });
   }
 
   resetForTests(): void {
-    this.activeSubscribers = 0;
-    this.connectEpoch += 1;
-    this.closed = true;
-    this.usingCookieFallback = false;
-    this.clearTimers();
-    this.closeSource();
-    this.status = 'disconnected';
-    this.events = [];
-    this.lastEventId = '';
-    this.attempt = 0;
     this.queryClient = null;
+    this.dispatch({ type: 'reset' });
   }
 }
 

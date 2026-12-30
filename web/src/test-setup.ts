@@ -12,7 +12,7 @@ if (typeof globalThis.localStorage === 'undefined' || typeof globalThis.localSto
       store.clear();
     },
     getItem(key: string) {
-      return store.has(key) ? store.get(key)! : null;
+      return store.get(key) ?? null;
     },
     key(index: number) {
       return Array.from(store.keys())[index] ?? null;
@@ -21,7 +21,7 @@ if (typeof globalThis.localStorage === 'undefined' || typeof globalThis.localSto
       store.delete(key);
     },
     setItem(key: string, value: string) {
-      store.set(key, String(value));
+      store.set(key, value);
     },
   };
   Object.defineProperty(globalThis, 'localStorage', {

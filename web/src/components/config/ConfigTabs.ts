@@ -61,7 +61,7 @@ export function summarizeTimePeriod(tp: ConfigTimePeriod): string {
   const parts: string[] = [];
   if (tp.weekdays) {
     for (const [day, ranges] of Object.entries(tp.weekdays)) {
-      if (ranges && ranges.length > 0) {
+      if (ranges.length > 0) {
         const label = weekdayLabels[day.toLowerCase()] ?? day;
         parts.push(`${label} ${formatRanges(ranges)}`);
       }
@@ -77,14 +77,14 @@ export function matchesSearch(
   if (!query) return true;
   const q = query.toLowerCase();
   for (const field of fields) {
-    if (field === undefined || field === null) continue;
+    if (field === undefined) continue;
     if (typeof field === 'string' && field.toLowerCase().includes(q)) return true;
     if (typeof field === 'number' && String(field).includes(q)) return true;
     if (Array.isArray(field)) {
       if (field.some((item) => String(item).toLowerCase().includes(q))) return true;
     } else if (typeof field === 'object') {
       for (const [k, v] of Object.entries(field)) {
-        if (k.toLowerCase().includes(q) || String(v).toLowerCase().includes(q)) return true;
+        if (k.toLowerCase().includes(q) || v.toLowerCase().includes(q)) return true;
       }
     }
   }
