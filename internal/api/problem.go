@@ -254,10 +254,7 @@ func writeKeysetJSON[T any](w http.ResponseWriter, r *http.Request, items []T, n
 			"limit": limit,
 		}
 		if hasTotal {
-			envTotal := total
-			if envTotal < 0 {
-				envTotal = 0
-			}
+			envTotal := max(total, 0)
 			resp["total"] = envTotal
 		}
 		if nextCursor != "" {
@@ -304,15 +301,15 @@ func parseLimitParamMax(r *http.Request, defaultLim, maxLim int) (int, error) {
 // parseRelativeDuration parses standard Go durations plus day/week suffixes ("7d", "30d", "90d", "2w").
 func parseRelativeDuration(raw string) (time.Duration, error) {
 	s := strings.TrimSpace(strings.ToLower(raw))
-	if strings.HasSuffix(s, "d") {
-		n, err := strconv.Atoi(strings.TrimSuffix(s, "d"))
+	if before, ok := strings.CutSuffix(s, "d"); ok {
+		n, err := strconv.Atoi(before)
 		if err != nil || n <= 0 {
 			return 0, errors.New("invalid day duration")
 		}
 		return time.Duration(n) * 24 * time.Hour, nil
 	}
-	if strings.HasSuffix(s, "w") {
-		n, err := strconv.Atoi(strings.TrimSuffix(s, "w"))
+	if before, ok := strings.CutSuffix(s, "w"); ok {
+		n, err := strconv.Atoi(before)
 		if err != nil || n <= 0 {
 			return 0, errors.New("invalid week duration")
 		}

@@ -2233,7 +2233,7 @@ func TestPostgresStore_Migration0013HardeningUpgrade(t *testing.T) {
 	ctx := context.Background()
 	scopedDSN, schema := openIsolatedTestSchema(t, ctx, "shinken_m0013")
 
-	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: false, ManagePartitions: BoolPtr(false)})
+	st, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{AutoMigrate: false, ManagePartitions: new(false)})
 	if err != nil {
 		t.Fatalf("OpenWithOptions: %v", err)
 	}
@@ -2401,7 +2401,7 @@ func TestPostgresStore_OpenOptionsManagePartitionsAndPgBouncer(t *testing.T) {
 	// Opening with ManagePartitions=false and PerfdataPartitionDaysAhead=25 must NOT create day+25.
 	stNoPart, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{
 		AutoMigrate:                false,
-		ManagePartitions:           BoolPtr(false),
+		ManagePartitions:           new(false),
 		PerfdataPartitionDaysAhead: 25,
 	})
 	if err != nil {
@@ -2417,7 +2417,7 @@ func TestPostgresStore_OpenOptionsManagePartitionsAndPgBouncer(t *testing.T) {
 	// Opening with PgBouncerTransactionPool=true uses QueryExecModeSimpleProtocol and works end-to-end.
 	stPgb, err := OpenWithOptions(ctx, scopedDSN, OpenOptions{
 		AutoMigrate:              false,
-		ManagePartitions:         BoolPtr(false),
+		ManagePartitions:         new(false),
 		PgBouncerTransactionPool: true,
 	})
 	if err != nil {

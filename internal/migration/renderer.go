@@ -4,6 +4,7 @@ package migration
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strconv"
@@ -74,7 +75,7 @@ func renderNormalizedBlock(
 		seenItem := make(map[string]bool)
 		var combined []string
 		for _, rawList := range []string{cur, nv} {
-			for _, part := range strings.Split(rawList, ",") {
+			for part := range strings.SplitSeq(rawList, ",") {
 				item := strings.TrimSpace(part)
 				if item != "" && !seenItem[item] {
 					seenItem[item] = true
@@ -302,10 +303,7 @@ func renderNormalizedBlock(
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "define %s {\n", b.Type)
 	for _, e := range entries {
-		pad := maxKey - len(e.key) + 1
-		if pad < 1 {
-			pad = 1
-		}
+		pad := max(maxKey-len(e.key)+1, 1)
 		fmt.Fprintf(&sb, "    %s%s%s\n", e.key, strings.Repeat(" ", pad), e.val)
 	}
 	sb.WriteString("}\n")
@@ -384,8 +382,6 @@ func isTemplate(b *config.RawBlock) bool {
 
 func copyMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
+	maps.Copy(out, in)
 	return out
 }

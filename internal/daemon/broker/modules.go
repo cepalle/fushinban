@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -295,17 +296,13 @@ func (d *Daemon) moduleConfigLocked(name string) map[string]any {
 		return out
 	}
 	if cfg, ok := d.opts.ModuleConfigs[name]; ok {
-		for k, v := range cfg {
-			out[k] = v
-		}
+		maps.Copy(out, cfg)
 		return out
 	}
 	// Case-insensitive fallback lookup.
 	for k, cfg := range d.opts.ModuleConfigs {
 		if strings.EqualFold(strings.TrimSpace(k), name) {
-			for ck, cv := range cfg {
-				out[ck] = cv
-			}
+			maps.Copy(out, cfg)
 			return out
 		}
 	}

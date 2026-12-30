@@ -52,7 +52,7 @@ type User struct {
 	OIDCSubject  string    `json:"oidc_subject,omitempty"`
 	TokenVersion int64     `json:"-"`
 	CreatedAt    time.Time `json:"created_at"`
-	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
 }
 
 // HostFilter filters host listings.

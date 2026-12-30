@@ -445,15 +445,13 @@ func (s *Server) expandRootedSubgraphFromEdges(
 	for len(queue) > 0 && remaining > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		if strings.HasPrefix(cur.id, "host:") {
-			name := strings.TrimPrefix(cur.id, "host:")
+		if name, ok := strings.CutPrefix(cur.id, "host:"); ok {
 			if !haveHost[name] && !pendingHosts[name] {
 				pendingHosts[name] = true
 				missingHostNames = append(missingHostNames, name)
 				remaining--
 			}
-		} else if strings.HasPrefix(cur.id, "service:") {
-			rest := strings.TrimPrefix(cur.id, "service:")
+		} else if rest, ok := strings.CutPrefix(cur.id, "service:"); ok {
 			if host, desc, ok := strings.Cut(rest, "/"); ok && !haveSvc[rest] && !pendingSvcs[rest] {
 				pendingSvcs[rest] = true
 				missingSvcKeys = append(missingSvcKeys, domain.ServiceKey{HostName: host, Description: desc})

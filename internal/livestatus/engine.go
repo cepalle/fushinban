@@ -644,8 +644,7 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 			return Result{}, &QueryError{Code: http.StatusNotImplemented, Message: "COMMAND execution is not configured"}
 		}
 		if err := opts.CommandExecutor(ctx, q.commandLine, role); err != nil {
-			var refused *QueryError
-			if errors.As(err, &refused) {
+			if refused, ok := errors.AsType[*QueryError](err); ok {
 				return Result{}, refused
 			}
 			return Result{}, badQuery("COMMAND failed: %v", err)

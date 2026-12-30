@@ -261,10 +261,10 @@ func TestCommands_GlobalTogglesAdaptiveHooksAndNotificationTimer(t *testing.T) {
 	slice := &domain.RealmConfigSlice{
 		Realm: "All",
 		GlobalSettings: domain.GlobalSettings{
-			ObsessOverServices:        boolPtr(true),
+			ObsessOverServices:        new(true),
 			OCSPCommand:               "obsess_svc",
 			GlobalServiceEventHandler: "global_eh",
-			ProcessPerformanceData:    boolPtr(true),
+			ProcessPerformanceData:    new(true),
 			CachedHostCheckHorizon:    10 * time.Second,
 		},
 		HostGroups: []domain.HostGroup{{Name: "hg-web", Members: []string{"h1"}}},

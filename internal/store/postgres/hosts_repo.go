@@ -912,11 +912,11 @@ func listTopImpactSubgraphTx(ctx context.Context, tx pgx.Tx, codec *outputcodec.
 
 func parseSubgraphRef(ref string) (hostName, svcDesc string, isSvc bool) {
 	trimmed := strings.TrimSpace(ref)
-	if strings.HasPrefix(trimmed, "host:") {
-		return strings.TrimPrefix(trimmed, "host:"), "", false
+	if after, ok := strings.CutPrefix(trimmed, "host:"); ok {
+		return after, "", false
 	}
-	if strings.HasPrefix(trimmed, "service:") {
-		trimmed = strings.TrimPrefix(trimmed, "service:")
+	if after, ok := strings.CutPrefix(trimmed, "service:"); ok {
+		trimmed = after
 		if slash := strings.IndexByte(trimmed, '/'); slash >= 0 {
 			return trimmed[:slash], trimmed[slash+1:], true
 		}

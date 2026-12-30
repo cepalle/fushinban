@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -241,10 +242,7 @@ func (s *haStore) ApplyBroksBatchWithCursor(ctx context.Context, schedulerName s
 	}
 
 	s.mu.Lock()
-	nextEpoch := epoch
-	if nextEpoch < s.schedEpochs[schedulerName] {
-		nextEpoch = s.schedEpochs[schedulerName]
-	}
+	nextEpoch := max(epoch, s.schedEpochs[schedulerName])
 	s.schedEpochs[schedulerName] = nextEpoch
 	s.cursors[schedulerName] = store.BrokCursor{
 		SchedulerName:  schedulerName,
@@ -463,13 +461,7 @@ func TestBroker_SingleIngestorLeaseElectionAndTakeover(t *testing.T) {
 	st.mu.Lock()
 	released := append([]string(nil), st.releasedKeys...)
 	st.mu.Unlock()
-	foundRelease := false
-	for _, k := range released {
-		if k == "broker:ingest:sched-1" {
-			foundRelease = true
-			break
-		}
-	}
+	foundRelease := slices.Contains(released, "broker:ingest:sched-1")
 	if !foundRelease {
 		t.Fatalf("expected broker-1 shutdown to release broker:ingest:sched-1, released=%v", released)
 	}

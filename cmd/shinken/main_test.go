@@ -1301,7 +1301,7 @@ func TestHelmDefaultJWTSecretPassesValidation(t *testing.T) {
 	inSecurity := false
 	secret := ""
 	found := false
-	for _, line := range strings.Split(string(raw), "\n") {
+	for line := range strings.SplitSeq(string(raw), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue

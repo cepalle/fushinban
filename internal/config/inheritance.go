@@ -72,8 +72,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 
 		if useDir, ok := b.Directives["use"]; ok && strings.TrimSpace(useDir.Value) != "" {
 			names := splitList(useDir.Value)
-			for i := len(names) - 1; i >= 0; i-- {
-				tname := names[i]
+			for _, tname := range slices.Backward(names) {
 				tpl, exists := pool[tname]
 				if !exists {
 					err := fmt.Errorf("%s:%d: unknown %s template %q", useDir.File, useDir.Line, b.Type, tname)
@@ -204,10 +203,7 @@ func ResolveInheritance(blocks []*RawBlock) ([]*RawBlock, []ValidationIssue) {
 			if start >= len(concrete) {
 				break
 			}
-			end := start + chunk
-			if end > len(concrete) {
-				end = len(concrete)
-			}
+			end := min(start+chunk, len(concrete))
 			wg.Add(1)
 			go func(lo, hi int) {
 				defer wg.Done()
@@ -324,8 +320,7 @@ func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, t
 		// Apply from right to left so earlier templates win when overriding.
 		// Keep leading "+" until all templates and concrete directives are merged
 		// so multi-pack compositions (e.g. use pack-http-host,pack-linux-host) accumulate.
-		for i := len(names) - 1; i >= 0; i-- {
-			tname := names[i]
+		for _, tname := range slices.Backward(names) {
 			rawTpl, exists := rawPool[tname]
 			if !exists {
 				return nil, nil, fmt.Errorf("%s:%d: unknown %s template %q", useDir.File, useDir.Line, b.Type, tname)

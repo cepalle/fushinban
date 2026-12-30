@@ -854,7 +854,7 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		return res
 	}
 	var recipients []string
-	for _, r := range strings.Split(toRaw, ",") {
+	for r := range strings.SplitSeq(toRaw, ",") {
 		r = sanitizeHeader(strings.TrimSpace(r))
 		if r != "" {
 			recipients = append(recipients, r)

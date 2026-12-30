@@ -4,6 +4,7 @@ package domain
 
 import (
 	"encoding/json"
+	"maps"
 	"time"
 )
 
@@ -33,9 +34,7 @@ func CloneStringMap(in map[string]string) map[string]string {
 		return nil
 	}
 	out := make(map[string]string, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
+	maps.Copy(out, in)
 	return out
 }
 
@@ -61,8 +60,7 @@ func CloneTimePtr(t *time.Time) *time.Time {
 	if t == nil {
 		return nil
 	}
-	c := *t
-	return &c
+	return new(*t)
 }
 
 // CloneBoolPtr returns a deep copy of b, or nil if b is nil.
@@ -70,8 +68,7 @@ func CloneBoolPtr(b *bool) *bool {
 	if b == nil {
 		return nil
 	}
-	c := *b
-	return &c
+	return new(*b)
 }
 
 // CloneIntPtr returns a deep copy of v, or nil if v is nil.
@@ -79,8 +76,7 @@ func CloneIntPtr(v *int) *int {
 	if v == nil {
 		return nil
 	}
-	c := *v
-	return &c
+	return new(*v)
 }
 
 // CloneIntMap returns a deep copy of in, preserving nil vs empty non-nil maps.
@@ -89,9 +85,7 @@ func CloneIntMap(in map[int]int) map[int]int {
 		return nil
 	}
 	out := make(map[int]int, len(in))
-	for k, v := range in {
-		out[k] = v
-	}
+	maps.Copy(out, in)
 	return out
 }
 

@@ -5,9 +5,11 @@ package config
 import (
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -321,8 +323,8 @@ func resolveCanonicalPath(p string) (string, error) {
 		if eval, err := filepath.EvalSymlinks(cur); err == nil {
 			parts := make([]string, 0, 1+len(tail))
 			parts = append(parts, eval)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
+			for _, t := range slices.Backward(tail) {
+				parts = append(parts, t)
 			}
 			return filepath.Clean(filepath.Join(parts...)), nil
 		}
@@ -593,10 +595,7 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 		}
 	} else {
 		var g errgroup.Group
-		limit := runtime.GOMAXPROCS(0) * 2
-		if limit < 4 {
-			limit = 4
-		}
+		limit := max(runtime.GOMAXPROCS(0)*2, 4)
 		g.SetLimit(limit)
 
 		for i, j := range jobs {
@@ -631,12 +630,8 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 	for i, pf := range results {
 		rc.Files = append(rc.Files, jobs[i].path)
 		rc.Blocks = append(rc.Blocks, pf.sub.Blocks...)
-		for k, v := range pf.sub.UserMacros {
-			rc.UserMacros[k] = v
-		}
-		for k, v := range pf.sub.GlobalSettings {
-			rc.GlobalSettings[k] = v
-		}
+		maps.Copy(rc.UserMacros, pf.sub.UserMacros)
+		maps.Copy(rc.GlobalSettings, pf.sub.GlobalSettings)
 		if pf.sub.IntervalLength > 0 {
 			rc.IntervalLength = pf.sub.IntervalLength
 		}
@@ -748,8 +743,8 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 		if cur == nil {
 			if len(line) >= 7 && strings.EqualFold(line[:6], "define") && (line[6] == ' ' || line[6] == '\t') {
 				rest := strings.TrimSpace(line[len("define"):])
-				openIdx := strings.IndexByte(rest, '{')
-				if openIdx < 0 {
+				kind, body, ok := strings.Cut(rest, "{")
+				if !ok {
 					// Support "define host\n{" across two lines.
 					blockType := intern.intern(strings.ToLower(strings.TrimSpace(rest)))
 					if blockType == "" {
@@ -759,7 +754,7 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 					pendingDefineLine = lineNo
 					continue
 				}
-				blockType := intern.intern(strings.ToLower(strings.TrimSpace(rest[:openIdx])))
+				blockType := intern.intern(strings.ToLower(strings.TrimSpace(kind)))
 				if blockType == "" {
 					return fmt.Errorf("%s:%d: missing object type in define block", file, lineNo)
 				}
@@ -769,7 +764,7 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 					Line:       lineNo,
 					Directives: make(map[string]Directive),
 				}
-				after := strings.TrimSpace(rest[openIdx+1:])
+				after := strings.TrimSpace(body)
 				if after == "}" {
 					if err := appendRawBlock(rc, cur); err != nil {
 						return err
@@ -853,7 +848,7 @@ func splitClosingBrace(s string) (string, bool) {
 	escaped := false
 	depth := 0
 	lastIdx := len(trimmed) - 1
-	for i := 0; i < lastIdx; i++ {
+	for i := range lastIdx {
 		ch := trimmed[i]
 		if escaped {
 			escaped = false

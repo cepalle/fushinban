@@ -26,9 +26,9 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 	// Fast path for single-line plugin output (vast majority of checks: 0 intermediate slices).
 	trimmedEnd := strings.TrimRight(stdout, "\r\n")
 	if strings.IndexByte(trimmedEnd, '\n') < 0 {
-		if idx := strings.IndexByte(trimmedEnd, '|'); idx >= 0 {
-			output = strings.TrimSpace(trimmedEnd[:idx])
-			perfRaw = strings.TrimSpace(trimmedEnd[idx+1:])
+		if before, after, ok := strings.Cut(trimmedEnd, "|"); ok {
+			output = strings.TrimSpace(before)
+			perfRaw = strings.TrimSpace(after)
 			if len(stdout) > 1024 {
 				if output != "" && len(stdout) > len(output)+64 {
 					output = strings.Clone(output)
@@ -53,9 +53,9 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 
 	first, rest, _ := strings.Cut(trimmedEnd, "\n")
 	var perfParts []string
-	if idx := strings.IndexByte(first, '|'); idx >= 0 {
-		output = strings.TrimSpace(first[:idx])
-		if p := strings.TrimSpace(first[idx+1:]); p != "" {
+	if before, after, ok := strings.Cut(first, "|"); ok {
+		output = strings.TrimSpace(before)
+		if p := strings.TrimSpace(after); p != "" {
 			perfParts = append(perfParts, p)
 		}
 	} else {

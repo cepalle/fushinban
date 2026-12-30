@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -226,12 +227,7 @@ func newSSECollector(ch <-chan broker.StreamEvent) *sseCollector {
 func (c *sseCollector) hasEvent(pred func(broker.StreamEvent) bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, ev := range c.events {
-		if pred(ev) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(c.events, pred)
 }
 
 func (c *sseCollector) waitFor(timeout time.Duration, pred func(broker.StreamEvent) bool) bool {

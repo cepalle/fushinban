@@ -95,7 +95,7 @@ func TestFlexibleDowntime(t *testing.T) {
 	d, fc := newLoadedScheduler(t, testNow, oneOfEach(domain.GlobalSettings{}), nil)
 	cursor := d.LastBrokSeq()
 	mustExecute(t, d, result(hostH, 0, "UP"), downtime("flex", func(c *domain.ExternalCommand) {
-		c.Fixed, c.Duration = boolPtr(false), 30*time.Minute
+		c.Fixed, c.Duration = new(false), 30*time.Minute
 	}))
 	var published *domain.Downtime
 	for _, b := range d.FetchBroks(cursor, 50).Broks {
@@ -159,7 +159,7 @@ func TestDowntimeOfAHostTree(t *testing.T) {
 	}
 	d, _ := newLoadedScheduler(t, testNow, slice, nil)
 	flexible := func(c *domain.ExternalCommand) {
-		c.Scope, c.Triggered, c.Fixed, c.Duration = domain.ScopeHostTree, true, boolPtr(false), time.Hour
+		c.Scope, c.Triggered, c.Fixed, c.Duration = domain.ScopeHostTree, true, new(false), time.Hour
 	}
 	mustExecute(t, d, downtime("tree", flexible))
 	if len(d.downtimes) != 3 {

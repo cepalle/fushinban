@@ -253,15 +253,13 @@ func ServiceObjectID(hostName, serviceDesc string) string {
 
 // ParseObjectID parses a canonical ObjectID ("host:<name>" or "service:<host>/<desc>").
 func ParseObjectID(id string) (ObjectType, string, string, bool) {
-	if strings.HasPrefix(id, "host:") {
-		host := strings.TrimPrefix(id, "host:")
+	if host, ok := strings.CutPrefix(id, "host:"); ok {
 		if !isValidObjectIDPart(host) || strings.ContainsRune(host, '/') {
 			return "", "", "", false
 		}
 		return ObjectHost, host, "", true
 	}
-	if strings.HasPrefix(id, "service:") {
-		rest := strings.TrimPrefix(id, "service:")
+	if rest, ok := strings.CutPrefix(id, "service:"); ok {
 		host, desc, ok := strings.Cut(rest, "/")
 		if !ok || !isValidObjectIDPart(host) || !isValidObjectIDPart(desc) {
 			return "", "", "", false

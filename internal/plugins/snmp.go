@@ -150,7 +150,7 @@ func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
 
 	var oids []string
 	for _, raw := range oidFlags {
-		for _, part := range strings.Split(raw, ",") {
+		for part := range strings.SplitSeq(raw, ",") {
 			if s := strings.TrimSpace(part); s != "" {
 				oids = append(oids, s)
 			}
@@ -265,7 +265,7 @@ func parseSNMPCheckArgs(args []string) (snmpCheckConfig, error) {
 
 func readMatchingSNMPResponse(conn net.Conn, buf []byte, addr string, wantVersion int64, community string, reqID int32) (snmpResponse, bool, error) {
 	var lastErr error
-	for pktCount := 0; pktCount < snmpMaxReadPackets; pktCount++ {
+	for pktCount := range snmpMaxReadPackets {
 		n, readErr := conn.Read(buf)
 		if readErr != nil {
 			return snmpResponse{}, false, readErr
@@ -314,7 +314,7 @@ func sendSNMPGetWithRetries(ctx context.Context, env PluginEnv, cfg snmpCheckCon
 
 	totalAttempts := 1 + cfg.retries
 	var lastErr error
-	for attempt := 0; attempt < totalAttempts; attempt++ {
+	for attempt := range totalAttempts {
 		if ctx.Err() != nil {
 			lastErr = ctx.Err()
 			break
@@ -848,7 +848,7 @@ func decodeBEROID(b []byte) (string, error) {
 
 func readBase128(b []byte, pos int) (uint64, int, error) {
 	var val uint64
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		if pos >= len(b) {
 			return 0, pos, errors.New("truncated base-128 OID arc")
 		}

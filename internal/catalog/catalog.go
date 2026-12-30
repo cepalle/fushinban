@@ -318,10 +318,8 @@ func (c *Catalog) People(a Audience) []string {
 
 // concerns reports whether a contact, named exactly, is part of the audience.
 func (c *Catalog) concerns(contact string, a *Audience) bool {
-	for _, name := range a.Contacts {
-		if name == contact {
-			return true
-		}
+	if slices.Contains(a.Contacts, contact) {
+		return true
 	}
 	for _, g := range a.ContactGroups {
 		if c.memberOf[contact][g] {

@@ -101,8 +101,7 @@ func (d *Daemon) handlePutFile(w http.ResponseWriter, r *http.Request) {
 	resp, err := d.SaveConfigFile(r.Context(), req)
 	if err != nil {
 		status := configFileErrorStatus(err)
-		var valErr *ValidationError
-		if errors.As(err, &valErr) {
+		if valErr, ok := errors.AsType[*ValidationError](err); ok {
 			rpc.WriteJSON(w, status, rpc.ValidationErrorResponse{
 				Error:  valErr.Error(),
 				Code:   "validation_failed",
@@ -150,8 +149,7 @@ func (d *Daemon) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	resp, err := d.DeleteConfigFileWithRequest(r.Context(), req)
 	if err != nil {
 		status := configFileErrorStatus(err)
-		var valErr *ValidationError
-		if errors.As(err, &valErr) {
+		if valErr, ok := errors.AsType[*ValidationError](err); ok {
 			rpc.WriteJSON(w, status, rpc.ValidationErrorResponse{
 				Error:  valErr.Error(),
 				Code:   "validation_failed",

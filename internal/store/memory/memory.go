@@ -4,6 +4,7 @@ package memory
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -540,9 +541,7 @@ func shrinkMapIfSparse[K comparable, V any](m map[K]V, peak *int) map[K]V {
 		return m
 	}
 	shrunk := make(map[K]V, len(m))
-	for k, v := range m {
-		shrunk[k] = v
-	}
+	maps.Copy(shrunk, m)
 	*peak = len(shrunk)
 	return shrunk
 }
@@ -578,13 +577,4 @@ func trimOldestSlice[T any](src []T, maxRows int) []T {
 	copy(src, src[drop:])
 	clear(src[kept:])
 	return src[:kept]
-}
-
-func contains(list []string, target string) bool {
-	for _, s := range list {
-		if s == target {
-			return true
-		}
-	}
-	return false
 }

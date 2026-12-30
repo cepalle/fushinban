@@ -447,10 +447,7 @@ func doHTTPRequest(
 	clk := env.clockOrReal()
 	start := clk.Now()
 	resp, err := client.Do(req)
-	elapsed := clk.Now().Sub(start)
-	if elapsed < 0 {
-		elapsed = 0
-	}
+	elapsed := max(clk.Now().Sub(start), 0)
 	elapsedMs = float64(elapsed.Microseconds()) / 1000.0
 	if err != nil {
 		return 0, nil, nil, elapsedMs, &cloudTransportError{err: fmt.Errorf("%s: %s", safeTarget, sanitizeHTTPError(err))}

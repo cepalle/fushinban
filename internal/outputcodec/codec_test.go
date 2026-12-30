@@ -590,9 +590,7 @@ func TestCodecLazyLoaderSingleflightAndLRU(t *testing.T) {
 	var wg sync.WaitGroup
 	errs := make(chan error, callers)
 	for range callers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			got, err := reader.Decode(context.Background(), d1.ID, blob)
 			if err != nil {
 				errs <- err
@@ -601,7 +599,7 @@ func TestCodecLazyLoaderSingleflightAndLRU(t *testing.T) {
 			if got != payload {
 				errs <- errors.New("decoded payload mismatch")
 			}
-		}()
+		})
 	}
 	time.Sleep(25 * time.Millisecond)
 	close(gate)
@@ -772,9 +770,7 @@ func TestCodecConcurrentCloseAndEncodeDecode(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 20 {
 				id, blob, ok := codec.Encode("cmd:race", payload)
 				if !ok {
@@ -788,7 +784,7 @@ func TestCodecConcurrentCloseAndEncodeDecode(t *testing.T) {
 					t.Errorf("concurrent decode mismatch")
 				}
 			}
-		}()
+		})
 	}
 	time.Sleep(5 * time.Millisecond)
 	codec.Close()

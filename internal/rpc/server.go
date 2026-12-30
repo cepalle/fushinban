@@ -90,7 +90,7 @@ func ParseRoleTokens(raw string) (map[string]string, error) {
 		return nil, nil
 	}
 	out := make(map[string]string)
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		entry := strings.TrimSpace(part)
 		if entry == "" {
 			continue
@@ -808,8 +808,8 @@ func extractRoleFromName(candidate string) (string, bool) {
 	if c == "" {
 		return "", false
 	}
-	if strings.HasPrefix(c, "role:") {
-		return strings.TrimSpace(strings.TrimPrefix(c, "role:")), true
+	if after, ok := strings.CutPrefix(c, "role:"); ok {
+		return strings.TrimSpace(after), true
 	}
 	trimmed := strings.TrimPrefix(c, "shinken-")
 	for _, role := range knownDaemonRoles {
@@ -843,8 +843,8 @@ func matchesAllowedRole(candidate string, allowed map[string]bool) bool {
 		r := extractRoleFromURI(u)
 		return r != "" && allowed[r]
 	}
-	if strings.HasPrefix(c, "role:") {
-		r := strings.TrimSpace(strings.TrimPrefix(c, "role:"))
+	if after, ok := strings.CutPrefix(c, "role:"); ok {
+		r := strings.TrimSpace(after)
 		return r != "" && allowed[r]
 	}
 	if allowed[c] {
@@ -879,7 +879,7 @@ func acceptsGzip(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	for _, part := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
+	for part := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
 		enc, params, hasParams := strings.Cut(strings.TrimSpace(part), ";")
 		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
 			continue
@@ -888,7 +888,7 @@ func acceptsGzip(r *http.Request) bool {
 			return true
 		}
 		qZero := false
-		for _, p := range strings.Split(params, ";") {
+		for p := range strings.SplitSeq(params, ";") {
 			k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
 			if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
 				if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {

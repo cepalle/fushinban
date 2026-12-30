@@ -696,14 +696,12 @@ func TestCloudCaches_PerEnvIsolationSingleflightAndLRU(t *testing.T) {
 	// Launch 6 concurrent requests on r1 -> singleflight collapses them into 1 token call.
 	var wg sync.WaitGroup
 	for range 6 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			res := r1.Execute(ctx, domain.CheckRequest{CommandLine: cmd})
 			if res.ExitCode != 0 {
 				t.Errorf("concurrent azure check failed: %+v", res)
 			}
-		}()
+		})
 	}
 	time.Sleep(40 * time.Millisecond)
 	close(gate)

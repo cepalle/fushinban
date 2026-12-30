@@ -30,7 +30,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/store/memory"
 	"github.com/cepalle/shinken-go/internal/store/postgres"
 )
 
@@ -841,7 +840,7 @@ func TestHAChaos_StageB_SharedTokenMissingRoleRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reactionner.New: %v", err)
 	}
-	brk, err := broker.New(broker.Options{Name: "brk-1", Token: tok, Store: memory.New(), Logger: discard})
+	brk, err := broker.New(broker.Options{Name: "brk-1", Token: tok, Store: newMemoryStore(t), Logger: discard})
 	if err != nil {
 		t.Fatalf("broker.New: %v", err)
 	}
@@ -896,7 +895,7 @@ func TestHAChaos_StageB_LeaderEpochZeroRejectedAfterPromotion(t *testing.T) {
 	sched, _ := scheduler.New(scheduler.Options{Name: "sched-1", Token: tok, Logger: discard})
 	poll, _ := poller.New(poller.Options{Name: "poll-1", Token: tok, Logger: discard})
 	react, _ := reactionner.New(reactionner.Options{Name: "react-1", Token: tok, Logger: discard})
-	brk, _ := broker.New(broker.Options{Name: "brk-1", Token: tok, Store: memory.New(), Logger: discard})
+	brk, _ := broker.New(broker.Options{Name: "brk-1", Token: tok, Store: newMemoryStore(t), Logger: discard})
 	recv, _ := receiver.New(receiver.Options{Name: "recv-1", Token: tok, Logger: discard})
 
 	arbCli, err := rpc.NewClientWithOptions(rpc.ClientOptions{
@@ -943,7 +942,7 @@ func TestHAChaos_StageB_LeaderEpochZeroRejectedAfterPromotion(t *testing.T) {
 }
 
 func TestHAChaos_StageB_TwoSchedulerRebalancePreservesState(t *testing.T) {
-	st := memory.New()
+	st := newMemoryStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -1097,7 +1096,7 @@ func TestHAChaos_StageB_TwoSchedulerRebalancePreservesState(t *testing.T) {
 }
 
 func TestHAChaos_StageB_MultiSchedulerOutboxNoCollisionAndRetryOnRestart(t *testing.T) {
-	st := memory.New()
+	st := newMemoryStore(t)
 	ctx := context.Background()
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -1215,7 +1214,7 @@ func TestHAChaos_StageB_MultiSchedulerOutboxNoCollisionAndRetryOnRestart(t *test
 }
 
 func TestHAChaos_StageB_ArbiterTwoPhaseFailoverUnderLoad(t *testing.T) {
-	st := memory.New()
+	st := newMemoryStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -1329,7 +1328,7 @@ func TestHAChaos_StageB_ArbiterTwoPhaseFailoverUnderLoad(t *testing.T) {
 	}
 
 	// 2. Simulate load on healthy active sched-2 right before controlled failback to sched-1.
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		if err := sched2.ExecuteCommand(domain.ExternalCommand{
 			Kind: domain.CmdPassiveCheckResult, ObjectType: domain.ObjectHost,
 			HostName: "seed-host-1", ExitCode: i % 2, Output: "load-state-final",

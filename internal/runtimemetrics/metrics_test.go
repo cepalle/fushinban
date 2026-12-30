@@ -144,9 +144,7 @@ func TestWritePrometheus_ConcurrentLockFreeAndNilSafe(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 25 {
 				var b strings.Builder
 				WritePrometheus(&b)
@@ -154,16 +152,16 @@ func TestWritePrometheus_ConcurrentLockFreeAndNilSafe(t *testing.T) {
 					t.Errorf("missing go_goroutines in concurrent scrape")
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }
 
 func extractMetricValue(body, name string) (string, bool) {
 	prefix := name + " "
-	for _, line := range strings.Split(body, "\n") {
-		if strings.HasPrefix(line, prefix) {
-			return strings.TrimSpace(strings.TrimPrefix(line, prefix)), true
+	for line := range strings.SplitSeq(body, "\n") {
+		if after, ok := strings.CutPrefix(line, prefix); ok {
+			return strings.TrimSpace(after), true
 		}
 	}
 	return "", false

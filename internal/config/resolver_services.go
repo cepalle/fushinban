@@ -683,7 +683,7 @@ func parseDuplicateForeach(raw string) []duplicateEntry {
 			entry.Key = strings.TrimSpace(p[:lp])
 			inner := strings.TrimSpace(p[lp+1 : len(p)-1])
 			entry.Value = inner
-			for _, v := range strings.Split(inner, ",") {
+			for v := range strings.SplitSeq(inner, ",") {
 				entry.Values = append(entry.Values, strings.TrimSpace(v))
 			}
 		} else if eq := strings.IndexByte(p, '='); eq > 0 {

@@ -130,8 +130,7 @@ func IsTransientSubmitError(err error) bool {
 
 // WriteDecodeError maps request decoding errors to HTTP 413 (body too large) or 400.
 func WriteDecodeError(w http.ResponseWriter, err error) {
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		rpc.WriteJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body too large"})
 		return
 	}
@@ -163,7 +162,7 @@ func DistributeSlots(freeSlots, workers, n int, offset uint64) []int {
 	rem := freeSlots % n
 	start := int(offset % uint64(n))
 	quotas := make([]int, n)
-	for i := 0; i < n; i++ {
+	for i := range n {
 		idx := (start + i) % n
 		q := base
 		if i < rem {
@@ -275,9 +274,7 @@ func (ps *PollState) Dispatch(
 		schedURL := u
 		ps.inFlight[schedURL] = maxLease
 		ps.reserved += maxLease
-		ps.wg.Add(1)
-		go func() {
-			defer ps.wg.Done()
+		ps.wg.Go(func() {
 			defer func() {
 				ps.mu.Lock()
 				ps.reserved -= maxLease
@@ -285,7 +282,7 @@ func (ps *PollState) Dispatch(
 				ps.mu.Unlock()
 			}()
 			pollFn(ctx, schedURL, maxLease)
-		}()
+		})
 	}
 	ps.mu.Unlock()
 }
@@ -349,9 +346,7 @@ func RunWorkerPool[J any](
 	var jobsConsumed atomic.Uint64
 	var wg sync.WaitGroup
 	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for {
 				if ctx.Err() != nil {
 					return
@@ -379,7 +374,7 @@ func RunWorkerPool[J any](
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	ps := NewPollState()
@@ -460,13 +455,7 @@ drainJobs:
 		<-workersDone
 	}
 
-	flushGrace := drainTimeout
-	if flushGrace > maxFlushGrace {
-		flushGrace = maxFlushGrace
-	}
-	if flushGrace < minFlushGrace {
-		flushGrace = minFlushGrace
-	}
+	flushGrace := max(min(drainTimeout, maxFlushGrace), minFlushGrace)
 	flushTimer := time.AfterFunc(flushGrace, cancelFlush)
 	closeFlusher()
 	flushTimer.Stop()

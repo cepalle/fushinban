@@ -9,6 +9,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,13 +107,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 				d.arbiterVerifiedAt = time.Time{}
 			}
 		} else if len(d.arbiterURLs) > 0 {
-			found := false
-			for _, u := range d.arbiterURLs {
-				if u == d.arbiterURL {
-					found = true
-					break
-				}
-			}
+			found := slices.Contains(d.arbiterURLs, d.arbiterURL)
 			if !found {
 				d.arbiterURL = d.arbiterURLs[0]
 				d.arbiterVerifiedAt = time.Time{}
@@ -307,7 +302,7 @@ func matchIfNoneMatch(inm, etag string) bool {
 	if inm == "" {
 		return false
 	}
-	for _, candidate := range strings.Split(inm, ",") {
+	for candidate := range strings.SplitSeq(inm, ",") {
 		c := strings.TrimSpace(candidate)
 		if c == etag || c == "*" || strings.TrimPrefix(c, "W/") == etag {
 			return true

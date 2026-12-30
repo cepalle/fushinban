@@ -164,12 +164,10 @@ func isTransportError(err error) bool {
 	if err == nil {
 		return false
 	}
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if _, ok := errors.AsType[*url.Error](err); ok {
 		return true
 	}
-	var netErr net.Error
-	if errors.As(err, &netErr) {
+	if _, ok := errors.AsType[net.Error](err); ok {
 		return true
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
@@ -226,8 +224,7 @@ func (s *Server) writeConfigRPCError(w http.ResponseWriter, r *http.Request, obj
 		object = "config"
 	}
 	// 1. Optional typed StructuredConfigError interface implemented by daemon clients.
-	var sce StructuredConfigError
-	if errors.As(err, &sce) {
+	if sce, ok := errors.AsType[StructuredConfigError](err); ok {
 		status := sce.HTTPStatusCode()
 		if status < 400 || status >= 600 {
 			status = http.StatusUnprocessableEntity

@@ -37,8 +37,8 @@ func importRetentionDat(ctx context.Context, st store.Store, path string, dryRun
 			continue
 		}
 		if cur == nil {
-			if strings.HasSuffix(line, "{") {
-				kind := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(line, "{")))
+			if before, ok := strings.CutSuffix(line, "{"); ok {
+				kind := strings.ToLower(strings.TrimSpace(before))
 				cur = &datBlock{kind: kind, fields: make(map[string]string)}
 			}
 			continue

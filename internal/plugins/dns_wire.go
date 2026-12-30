@@ -74,7 +74,7 @@ func encodeDNSQuery(id uint16, name string, qtype uint16) ([]byte, error) {
 	binary.BigEndian.PutUint16(hdr[4:6], 1)      // QDCOUNT = 1
 	pkt = append(pkt, hdr...)
 
-	for _, label := range strings.Split(trimmed, ".") {
+	for label := range strings.SplitSeq(trimmed, ".") {
 		if label == "" || len(label) > 63 {
 			return nil, fmt.Errorf("invalid DNS label %q in %q", label, name)
 		}
@@ -93,7 +93,7 @@ func decodeDNSName(msg []byte, off int) (string, int, error) {
 	var labels []string
 	nextOff := -1
 	cur := off
-	for jumps := 0; jumps < 32; jumps++ {
+	for range 32 {
 		if cur >= len(msg) {
 			return "", 0, errors.New("truncated DNS name")
 		}

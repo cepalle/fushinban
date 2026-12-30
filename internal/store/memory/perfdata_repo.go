@@ -199,10 +199,7 @@ func downsampleStoredPoints(series []storedPerfPoint, hostName, serviceDesc, met
 		if pt.Before(from) || pt.After(to) {
 			continue
 		}
-		idx := int(math.Floor(secondsBetween(from, pt) / bucketSec))
-		if idx < 0 {
-			idx = 0
-		}
+		idx := max(int(math.Floor(secondsBetween(from, pt)/bucketSec)), 0)
 		if idx >= maxPts {
 			idx = maxPts - 1
 		}
@@ -311,10 +308,7 @@ func downsampleHourlyBuckets(bucketsIn []hourlyBucket, from, to time.Time, maxPt
 	}
 	groups := make([]agg, maxPts)
 	for _, b := range bucketsIn {
-		idx := int(math.Floor(secondsBetween(from, b.bucket) / bucketSec))
-		if idx < 0 {
-			idx = 0
-		}
+		idx := max(int(math.Floor(secondsBetween(from, b.bucket)/bucketSec)), 0)
 		if idx >= maxPts {
 			idx = maxPts - 1
 		}

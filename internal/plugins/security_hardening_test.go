@@ -493,7 +493,7 @@ func TestCheckHTTP_TLS12EnforcedAndKeepAliveReuse(t *testing.T) {
 	runner := NewHybridRunner(WithNetPolicy(loopbackMonitoringPolicy()))
 	defer runner.Close()
 
-	for i := 0; i < 3; i++ {
+	for i := range 3 {
 		res := runner.Execute(context.Background(), domain.CheckRequest{
 			CommandLine: "builtin://check_http -u " + srv.URL + " -w 5 -c 10",
 			Timeout:     5 * time.Second,
@@ -558,7 +558,7 @@ func TestCheckSNMP_RetriesOIDMismatchSpoofCapAndCounter64Precision(t *testing.T)
 	// 1. Crypto-random RequestID is non-sequential.
 	sequential := 0
 	var prev int32
-	for i := 0; i < 16; i++ {
+	for i := range 16 {
 		id, err := randomSNMPRequestID()
 		if err != nil || id <= 0 {
 			t.Fatalf("randomSNMPRequestID failed: id=%d err=%v", id, err)
@@ -630,7 +630,7 @@ func TestCheckSNMP_RetriesOIDMismatchSpoofCapAndCounter64Precision(t *testing.T)
 				_, _ = pc.WriteTo(buildResp(reqID, "1.3.6.1.4.1.9999.99.9", encodeBERInt(10)), remote)
 			case "1.3.6.1.4.1.9999.12.0":
 				// Flood 40 spoofed responses with wrong RequestID.
-				for i := 0; i < 40; i++ {
+				for range 40 {
 					_, _ = pc.WriteTo(buildResp(reqID^0x5555, reqOID, encodeBERInt(1)), remote)
 				}
 			case "1.3.6.1.4.1.9999.13.0":
@@ -701,11 +701,9 @@ func TestCheckICMP_UniqueConcurrentIdentitiesAndClockDI(t *testing.T) {
 		seen = make(map[key]struct{}, workers*4)
 		wg   sync.WaitGroup
 	)
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := 0; i < 4; i++ {
+	for range workers {
+		wg.Go(func() {
+			for range 4 {
 				id, seq, tok := nextICMPIdentity(3)
 				k := key{id: id, baseSeq: seq, token: tok}
 				mu.Lock()
@@ -717,7 +715,7 @@ func TestCheckICMP_UniqueConcurrentIdentitiesAndClockDI(t *testing.T) {
 				seen[k] = struct{}{}
 				mu.Unlock()
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -1120,7 +1118,7 @@ func TestCheckSNMP_CommunityRedactedSkipsBadPacketsAndCapsVarBinds(t *testing.T)
 	oidTLV, _ := encodeBEROID("1.3.6.1.2.1.1.1.0")
 	singleVB := encodeBERTLV(asn1Sequence, append(oidTLV, encodeBERInt(1)...))
 	var vbListBody []byte
-	for i := 0; i < snmpMaxVarBinds+1; i++ {
+	for range snmpMaxVarBinds + 1 {
 		vbListBody = append(vbListBody, singleVB...)
 	}
 	var pduBody []byte

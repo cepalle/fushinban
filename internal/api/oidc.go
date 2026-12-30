@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -159,7 +160,7 @@ func parseEnvBool(name string) bool {
 func OIDCConfigFromEnv() OIDCConfig {
 	splitCSV := func(raw string) []string {
 		var out []string
-		for _, part := range strings.Split(raw, ",") {
+		for part := range strings.SplitSeq(raw, ",") {
 			if s := strings.TrimSpace(part); s != "" {
 				out = append(out, s)
 			}
@@ -541,8 +542,7 @@ func (p *OIDCProvider) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		r.Body = http.MaxBytesReader(w, r.Body, maxOIDCCallbackBody)
 		if err := r.ParseForm(); err != nil {
-			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 				writeProblemReq(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "OIDC callback body too large")
 				return
 			}
@@ -1253,13 +1253,7 @@ func (p *OIDCProvider) validateClaims(claims *oidcIDTokenClaims, doc *oidcDiscov
 		return fmt.Errorf("unexpected issuer %q", claims.Iss)
 	}
 
-	audOK := false
-	for _, a := range claims.Aud {
-		if a == p.cfg.ClientID {
-			audOK = true
-			break
-		}
-	}
+	audOK := slices.Contains(claims.Aud, p.cfg.ClientID)
 	if !audOK {
 		return fmt.Errorf("token audience %v does not contain client_id %q", claims.Aud, p.cfg.ClientID)
 	}
@@ -1495,7 +1489,7 @@ func wantsJSONResponse(r *http.Request) bool {
 	jsonQ := -1.0
 	htmlQ := -1.0
 	for _, hdr := range values {
-		for _, part := range strings.Split(hdr, ",") {
+		for part := range strings.SplitSeq(hdr, ",") {
 			segs := strings.Split(part, ";")
 			mediaType := strings.ToLower(strings.TrimSpace(segs[0]))
 			if mediaType == "" {

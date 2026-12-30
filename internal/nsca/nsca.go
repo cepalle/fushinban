@@ -665,7 +665,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	maxPackets := uint64(s.maxPacketsPerConn())
 	handlerTimeout := s.handlerTimeout()
 
-	for pktIdx := uint64(0); pktIdx < maxPackets; pktIdx++ {
+	for pktIdx := range maxPackets {
 		if !setBoundedDeadline() {
 			return
 		}
@@ -931,7 +931,7 @@ func derivePacketIV(baseIV []byte, pktIdx uint64) [IVSize]byte {
 	copy(in, baseIV)
 	counterOff := len(baseIV)
 	binary.BigEndian.PutUint64(in[counterOff:counterOff+8], pktIdx)
-	for blk := uint32(0); blk < IVSize/sha256.Size; blk++ {
+	for blk := range uint32(IVSize / sha256.Size) {
 		binary.BigEndian.PutUint32(in[counterOff+8:counterOff+12], blk)
 		sum := sha256.Sum256(in)
 		off := int(blk) * sha256.Size

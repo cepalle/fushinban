@@ -1578,17 +1578,13 @@ define hostescalation {
 	// 3. Verify Reconcile serialization (reconcileMu prevents overlapping pings to same satellite).
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			arb.Reconcile(context.Background())
-		}()
+		})
 	}
 	// Concurrently exercise readers & reloads under -race.
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 5 {
 				_ = arb.ConfigObjects()
 				_ = arb.Edges()
@@ -1598,13 +1594,11 @@ define hostescalation {
 				_, _ = arb.GetConfigFile("rich.cfg")
 				_ = arb.Topology()
 			}
-		}()
+		})
 	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_, _ = arb.Reload(context.Background())
-	}()
+	})
 	wg.Wait()
 
 	if maxConcurrent.Load() > 1 {

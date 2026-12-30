@@ -4,13 +4,14 @@ package satellite
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
 	"sync"
+	"uuid"
 
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -81,9 +82,13 @@ func withDowntimeID(cmd domain.ExternalCommand) domain.ExternalCommand {
 	}
 	content, err := json.Marshal(cmd)
 	if err != nil {
-		cmd.TargetID = uuid.NewString()
+		cmd.TargetID = uuid.New().String()
 		return cmd
 	}
-	cmd.TargetID = uuid.NewSHA1(uuid.NameSpaceOID, content).String()
+	sum := sha256.Sum256(content)
+	id := uuid.UUID(sum[:16])
+	id[6] = id[6]&0x0f | 0x80 // version 8: the application defines the content
+	id[8] = id[8]&0x3f | 0x80 // variant of RFC 9562
+	cmd.TargetID = id.String()
 	return cmd
 }

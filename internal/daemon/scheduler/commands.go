@@ -9,8 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
@@ -319,7 +318,7 @@ func (d *Daemon) runContactCommandLocked(cmd *domain.ExternalCommand, fx *effect
 
 func (d *Daemon) addCommentLocked(key checkKey, author, content string, persistent bool, fx *effects) {
 	c := domain.Comment{
-		ID:          uuid.NewString(),
+		ID:          uuid.New().String(),
 		ObjectType:  key.objectType,
 		HostName:    key.hostName,
 		ServiceDesc: key.svcDesc,
@@ -403,5 +402,5 @@ func commandWindow(cmd *domain.ExternalCommand, now time.Time) (start, end time.
 
 // commandID returns the identifier chosen by whoever sent the command, or else a new one.
 func commandID(cmd *domain.ExternalCommand) string {
-	return cmp.Or(strings.TrimSpace(cmd.TargetID), uuid.NewString())
+	return cmp.Or(strings.TrimSpace(cmd.TargetID), uuid.New().String())
 }

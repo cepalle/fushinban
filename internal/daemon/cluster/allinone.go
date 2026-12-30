@@ -15,8 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/cepalle/shinken-go/internal/daemon/arbiter"
 	"github.com/cepalle/shinken-go/internal/daemon/broker"
@@ -222,7 +221,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	}
 	_, isMemory := opts.Store.(*memory.Store)
 	if opts.Store != nil && !isMemory {
-		holder := "allinone-" + uuid.NewString()
+		holder := "allinone-" + uuid.New().String()
 		leaseCtx, leaseCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		lease, acquired, err := opts.Store.AcquireOrRenewLease(leaseCtx, allInOneSingletonLeaseKey, holder, singletonLeaseTTL)
 		leaseCancel()
@@ -590,9 +589,7 @@ func (a *AllInOne) Run(ctx context.Context) error {
 
 	var leaseWG sync.WaitGroup
 	if a.singletonLeaseStore != nil && a.singletonLeaseHolder != "" {
-		leaseWG.Add(1)
-		go func() {
-			defer leaseWG.Done()
+		leaseWG.Go(func() {
 			renewEvery := max(a.singletonLeaseTTL/3, 500*time.Millisecond)
 			ticker := time.NewTicker(renewEvery)
 			defer ticker.Stop()
@@ -623,15 +620,13 @@ func (a *AllInOne) Run(ctx context.Context) error {
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	var srvWG sync.WaitGroup
 	for i := range len(a.servers) {
 		srv, ln := a.servers[i], a.addrs[i]
-		srvWG.Add(1)
-		go func() {
-			defer srvWG.Done()
+		srvWG.Go(func() {
 			var err error
 			if srv.TLSConfig != nil {
 				err = srv.ServeTLS(ln, "", "")
@@ -641,27 +636,23 @@ func (a *AllInOne) Run(ctx context.Context) error {
 			if err != nil && !errors.Is(err, http.ErrServerClosed) {
 				recordErr(err)
 			}
-		}()
+		})
 	}
 
 	var lsWG sync.WaitGroup
 	if a.livestatusSrv != nil && a.livestatusLn != nil {
-		lsWG.Add(1)
-		go func() {
-			defer lsWG.Done()
+		lsWG.Go(func() {
 			if err := a.livestatusSrv.Serve(coreCtx, a.livestatusLn); err != nil {
 				recordErr(err)
 			}
-		}()
+		})
 	}
 	if a.livestatusUnixSrv != nil && a.livestatusSocket != "" {
-		lsWG.Add(1)
-		go func() {
-			defer lsWG.Done()
+		lsWG.Go(func() {
 			if err := a.livestatusUnixSrv.ListenAndServeUnix(coreCtx, a.livestatusSocket); err != nil {
 				recordErr(err)
 			}
-		}()
+		})
 	}
 
 	var coreWG sync.WaitGroup
@@ -686,13 +677,11 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	}()
 
 	var brokerWG sync.WaitGroup
-	brokerWG.Add(1)
-	go func() {
-		defer brokerWG.Done()
+	brokerWG.Go(func() {
 		if err := a.Broker.Run(brokerCtx); err != nil {
 			recordErr(err)
 		}
-	}()
+	})
 
 	var edgeWG sync.WaitGroup
 	edgeWG.Add(3)
@@ -739,13 +728,11 @@ func (a *AllInOne) Run(ctx context.Context) error {
 	var stopSrvWG sync.WaitGroup
 	for _, srv := range a.servers {
 		s := srv
-		stopSrvWG.Add(1)
-		go func() {
-			defer stopSrvWG.Done()
+		stopSrvWG.Go(func() {
 			if err := s.Shutdown(shutdownCtx); err != nil {
 				_ = s.Close()
 			}
-		}()
+		})
 	}
 	stopSrvWG.Wait()
 	srvWG.Wait()

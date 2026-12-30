@@ -100,12 +100,12 @@ type Context struct {
 // SplitCommandCall splits "cmd_name!arg1!arg2" into command name and arguments
 // with zero allocations when no arguments are present.
 func SplitCommandCall(spec string) (name string, args []string) {
-	idx := strings.IndexByte(spec, '!')
-	if idx < 0 {
+	before, after, ok := strings.Cut(spec, "!")
+	if !ok {
 		return strings.TrimSpace(spec), nil
 	}
-	name = strings.TrimSpace(spec[:idx])
-	args = strings.Split(spec[idx+1:], "!")
+	name = strings.TrimSpace(before)
+	args = strings.Split(after, "!")
 	return name, args
 }
 
@@ -393,8 +393,8 @@ func toUpperStack(s string, buf *[64]byte) string {
 }
 
 func expandToken(token, key string, ctx *Context, allowArgs bool) (string, bool) {
-	if colon := strings.IndexByte(key, ':'); colon >= 0 {
-		return expandOnDemand(key[:colon], key[colon+1:], ctx)
+	if before, after, ok := strings.Cut(key, ":"); ok {
+		return expandOnDemand(before, after, ctx)
 	}
 
 	var upperBuf [64]byte
@@ -986,10 +986,7 @@ func lookupHostMacro(upper string, ctx *Context) (string, bool) {
 		}
 	case "HOSTDURATIONSEC":
 		if ctx.HostStatus != nil && ctx.HostStatus.LastStateChange != nil && !ctx.Now.IsZero() {
-			dur := ctx.Now.Sub(*ctx.HostStatus.LastStateChange)
-			if dur < 0 {
-				dur = 0
-			}
+			dur := max(ctx.Now.Sub(*ctx.HostStatus.LastStateChange), 0)
 			return strconv.FormatInt(int64(dur/time.Second), 10), true
 		}
 	case "HOSTLASTCHECK", "LASTHOSTCHECK":
@@ -1311,10 +1308,7 @@ func lookupServiceMacro(upper string, ctx *Context) (string, bool) {
 		}
 	case "SERVICEDURATIONSEC":
 		if ctx.ServiceStatus != nil && ctx.ServiceStatus.LastStateChange != nil && !ctx.Now.IsZero() {
-			dur := ctx.Now.Sub(*ctx.ServiceStatus.LastStateChange)
-			if dur < 0 {
-				dur = 0
-			}
+			dur := max(ctx.Now.Sub(*ctx.ServiceStatus.LastStateChange), 0)
 			return strconv.FormatInt(int64(dur/time.Second), 10), true
 		}
 	case "SERVICELASTCHECK", "LASTSERVICECHECK":

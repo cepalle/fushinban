@@ -29,7 +29,7 @@ func Objects(o *catalog.Objects, version string, now time.Time) []byte {
 	if unit < 1 {
 		unit = defaultIntervalLength
 	}
-	f := &objectsFile{blocks: blocks{layout: objectsLayout}, unit: time.Duration(unit) * time.Second}
+	f := &objectsFile{layout: objectsLayout, unit: time.Duration(unit) * time.Second}
 	fmt.Fprintf(&f.buf, "########################################\n"+
 		"#       NAGIOS OBJECT CACHE FILE       #\n"+
 		"#\n"+

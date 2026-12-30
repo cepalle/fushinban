@@ -13,13 +13,14 @@ import (
 	"net/http"
 	"net/netip"
 	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"uuid"
 
-	"github.com/google/uuid"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/cepalle/shinken-go/internal/discovery"
@@ -533,7 +534,7 @@ func acceptsGzip(header string) bool {
 	if header == "" {
 		return false
 	}
-	for _, part := range strings.Split(header, ",") {
+	for part := range strings.SplitSeq(header, ",") {
 		enc, params, _ := strings.Cut(part, ";")
 		if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
 			continue
@@ -905,12 +906,7 @@ func (s *Server) isExplicitCORSOrigin(origin string) bool {
 }
 
 func (s *Server) hasWildcardCORS() bool {
-	for _, allowed := range s.cors {
-		if allowed == "*" {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(s.cors, "*")
 }
 
 func (s *Server) isHTTPSRequest(r *http.Request) bool {
@@ -933,8 +929,8 @@ func lastCommaToken(values []string) string {
 	}
 	joined := strings.Join(values, ",")
 	parts := strings.Split(joined, ",")
-	for i := len(parts) - 1; i >= 0; i-- {
-		if s := strings.TrimSpace(parts[i]); s != "" {
+	for _, part := range slices.Backward(parts) {
+		if s := strings.TrimSpace(part); s != "" {
 			return s
 		}
 	}
@@ -959,7 +955,7 @@ func (s *Server) requestIDMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqID := sanitizeRequestID(r.Header.Get(rpc.RequestIDHeader))
 		if reqID == "" {
-			reqID = uuid.NewString()
+			reqID = uuid.New().String()
 		}
 		w.Header().Set(rpc.RequestIDHeader, reqID)
 		ctx := rpc.WithRequestID(r.Context(), reqID)
@@ -1054,8 +1050,7 @@ func writeDecodeError(w http.ResponseWriter, r *http.Request, err error) {
 }
 
 func writeDecodeErrorWithCode(w http.ResponseWriter, r *http.Request, err error, code, detail string) {
-	var maxErr *http.MaxBytesError
-	if errors.As(err, &maxErr) {
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		writeProblemReq(w, r, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
 		return
 	}

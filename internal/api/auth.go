@@ -303,10 +303,7 @@ func signWithSecret(secret []byte, input string) string {
 }
 
 func setSessionCookieForRequest(w http.ResponseWriter, token string, exp time.Time, allowInsecure, isHTTPS bool) {
-	maxAge := int(time.Until(exp).Seconds())
-	if maxAge < 0 {
-		maxAge = 0
-	}
+	maxAge := max(int(time.Until(exp).Seconds()), 0)
 	name := SessionCookieName
 	if !allowInsecure && isHTTPS {
 		name = HostSessionCookieName
@@ -676,10 +673,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	username := strings.TrimSpace(req.Username)
 	clientIP := ClientIPWithTrustedProxies(r, s.trustedProxies)
 	if blocked, retryAfter := s.loginBackoff.Check(username, clientIP); blocked {
-		retrySecs := int(math.Ceil(retryAfter.Seconds()))
-		if retrySecs < 1 {
-			retrySecs = 1
-		}
+		retrySecs := max(int(math.Ceil(retryAfter.Seconds())), 1)
 		w.Header().Set("Retry-After", strconv.Itoa(retrySecs))
 		writeProblemReq(w, r, http.StatusTooManyRequests, "account_backoff", "too many failed login attempts; please retry later")
 		return

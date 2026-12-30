@@ -263,8 +263,7 @@ func executeExternal(ctx context.Context, cfg externalExecConfig, cmdName string
 	}
 
 	if runErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(runErr, &exitErr) {
+		if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok {
 			res.ExitCode = exitErr.ExitCode()
 			res.Err = runErr
 			return res

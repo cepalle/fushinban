@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"runtime"
 	"runtime/metrics"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -435,17 +436,17 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	clk := env.clockOrReal()
 	start := clk.Now()
 	resp, err := client.Do(req)
-	elapsed := clk.Now().Sub(start)
-	if elapsed < 0 {
-		elapsed = 0
-	}
+	elapsed := max(clk.Now().Sub(start), 0)
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if err != nil {
 		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %s", safeTarget, sanitizeHTTPError(err))
 	}
 	defer func() {
-		// Drain small remainder (including final EOF) so keep-alive connections are reused cleanly.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainRemainBytes)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
+		// Close drains the rest in the background, too late for the next check to reuse the
+		// connection. With --no-body the rest may never come: do not wait for it.
+		if !*noBody {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainRemainBytes)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
+		}
 		_ = resp.Body.Close()
 	}()
 
@@ -493,7 +494,7 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			return 2, fmt.Sprintf("HTTP CRITICAL - %d redirect%s | %s", resp.StatusCode, verboseSuffix, perf)
 		}
 	}
-	if !skipStatusCheck && !httpStatusInList(resp.StatusCode, expectedCodes) {
+	if !skipStatusCheck && !slices.Contains(expectedCodes, resp.StatusCode) {
 		return 2, fmt.Sprintf("HTTP CRITICAL - %d (expected %s) in %.1fms%s | %s", resp.StatusCode, expectedLabel, elapsedMs, verboseSuffix, perf)
 	}
 	if maxAge > 0 {
@@ -565,15 +566,6 @@ func parseExpectedHTTPStatuses(raw string) ([]int, string, error) {
 	return codes, strings.Join(labels, ","), nil
 }
 
-func httpStatusInList(code int, expected []int) bool {
-	for _, c := range expected {
-		if c == code {
-			return true
-		}
-	}
-	return false
-}
-
 func sanitizeTargetURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
@@ -586,8 +578,7 @@ func sanitizeTargetURL(raw string) string {
 }
 
 func sanitizeHTTPError(err error) string {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
 		return fmt.Sprintf("%s %q: %v", urlErr.Op, sanitizeTargetURL(urlErr.URL), urlErr.Err)
 	}
 	return err.Error()
@@ -695,10 +686,7 @@ func checkTCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		_, _ = io.WriteString(conn, expandEscapes(*quitStr)) //nolint:errcheck // best-effort quit string
 	}
 
-	elapsed := clk.Now().Sub(start)
-	if elapsed < 0 {
-		elapsed = 0
-	}
+	elapsed := max(clk.Now().Sub(start), 0)
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, perfdata.FormatRangePerf(warnRange, 1), perfdata.FormatRangePerf(critRange, 1))
 	if *expectStr != "" && !strings.Contains(respText, *expectStr) {
@@ -830,10 +818,7 @@ func checkDNS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		}
 	}
 
-	elapsed := clk.Now().Sub(start)
-	if elapsed < 0 {
-		elapsed = 0
-	}
+	elapsed := max(clk.Now().Sub(start), 0)
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if lookupErr != nil {
 		return 2, fmt.Sprintf("DNS CRITICAL - %s (%s) lookup failed: %v", *host, qtypeName, lookupErr)
@@ -963,8 +948,8 @@ func checkSelf(_ context.Context, _ PluginEnv, _ []string) (int, string) {
 	var gcPauseMs float64
 	if samples[1].Value.Kind() == metrics.KindFloat64Histogram {
 		h := samples[1].Value.Float64Histogram()
-		for i := len(h.Counts) - 1; i >= 0; i-- {
-			if h.Counts[i] > 0 && i < len(h.Buckets) {
+		for i, v := range slices.Backward(h.Counts) {
+			if v > 0 && i < len(h.Buckets) {
 				b := h.Buckets[i]
 				if !math.IsInf(b, 0) && !math.IsNaN(b) {
 					gcPauseMs = b * 1000.0

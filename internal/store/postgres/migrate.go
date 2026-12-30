@@ -321,8 +321,8 @@ func execNoTxMigration(ctx context.Context, conn *pgxpool.Conn, version, checksu
 }
 
 func hasNoTransactionMarker(sqlText string) bool {
-	lines := strings.Split(sqlText, "\n")
-	for _, raw := range lines {
+	lines := strings.SplitSeq(sqlText, "\n")
+	for raw := range lines {
 		line := strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff"))
 		if line == "" {
 			continue

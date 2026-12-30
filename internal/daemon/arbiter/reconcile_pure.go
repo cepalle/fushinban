@@ -682,9 +682,7 @@ func buildPeerDirectory(in peerDirInput) rpc.PeerDirectory {
 	var routesCopy map[string]string
 	if len(in.hostRoutes) > 0 {
 		routesCopy = make(map[string]string, len(in.hostRoutes))
-		for k, v := range in.hostRoutes {
-			routesCopy[k] = v
-		}
+		maps.Copy(routesCopy, in.hostRoutes)
 	}
 	dir := rpc.PeerDirectory{
 		ArbiterURL: in.urls.baseURL(in.selfName, in.selfAddress, in.selfPort),

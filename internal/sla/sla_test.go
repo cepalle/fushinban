@@ -19,8 +19,6 @@ var (
 
 func hour(h float64) time.Time { return start.Add(time.Duration(h * float64(time.Hour))) }
 
-func ptr(t time.Time) *time.Time { return &t }
-
 func change(o Object, at float64, state string, stateType domain.StateType) domain.StateHistoryEntry {
 	return domain.StateHistoryEntry{
 		ObjectType: o.Type, HostName: o.HostName, ServiceDesc: o.ServiceDesc,
@@ -58,26 +56,26 @@ func TestAvailability(t *testing.T) {
 		},
 		{
 			name:    "nothing is assumed about the time before the history starts",
-			present: "OK", since: ptr(hour(6)),
+			present: "OK", since: new(hour(6)),
 			changes: []domain.StateHistoryEntry{hard(5, "WARNING"), hard(6, "OK")},
 			hours:   map[string]float64{"OK": 4, "WARNING": 1}, unknown: 5, available: 80, transitions: 1,
 		},
 		{
 			name:    "without history, the present state counts from the day it began",
-			present: "CRITICAL", since: ptr(hour(8)),
+			present: "CRITICAL", since: new(hour(8)),
 			hours: map[string]float64{"CRITICAL": 2}, unknown: 8, available: 0,
 		},
 		{
 			name:    "without history, the present state of an old check covers everything",
-			present: "OK", since: ptr(hour(-500)),
+			present: "OK", since: new(hour(-500)),
 			hours: map[string]float64{"OK": 10}, available: 100,
 		},
 		{
 			name:    "a state reached after the period says nothing about it",
-			present: "CRITICAL", since: ptr(hour(11)),
+			present: "CRITICAL", since: new(hour(11)),
 			unknown: 10,
 		},
-		{name: "never checked", present: "PENDING", since: ptr(hour(-1)), unknown: 10},
+		{name: "never checked", present: "PENDING", since: new(hour(-1)), unknown: 10},
 		{
 			name:    "changes after the period are ignored",
 			changes: []domain.StateHistoryEntry{hard(0, "OK"), hard(10, "CRITICAL"), hard(12, "OK")},
@@ -108,7 +106,7 @@ func TestAvailability(t *testing.T) {
 			name:    "a flexible downtime counts from the problem that started it",
 			changes: []domain.StateHistoryEntry{hard(0, "OK"), hard(2, "CRITICAL"), hard(8, "OK")},
 			downtimes: []domain.Downtime{
-				{Duration: time.Hour, StartTime: hour(0), EndTime: hour(10), StartedAt: ptr(hour(2))},
+				{Duration: time.Hour, StartTime: hour(0), EndTime: hour(10), StartedAt: new(hour(2))},
 				{Duration: 5 * time.Hour, StartTime: hour(0), EndTime: hour(10)}, // never started
 			},
 			hours: map[string]float64{"OK": 4, "CRITICAL": 5}, downtime: 1, available: 50, transitions: 2,
@@ -169,11 +167,11 @@ func TestAlerts(t *testing.T) {
 	want := []AlertCount{
 		{
 			ObjectType: domain.ObjectService, HostName: "web-1", ServiceDesc: "HTTP",
-			TotalAlerts: 2, HardAlerts: 1, SoftAlerts: 1, Counts: map[string]int{"CRITICAL": 2}, LastAlertAt: ptr(hour(2)),
+			TotalAlerts: 2, HardAlerts: 1, SoftAlerts: 1, Counts: map[string]int{"CRITICAL": 2}, LastAlertAt: new(hour(2)),
 		},
 		{
 			ObjectType: domain.ObjectHost, HostName: "db-1",
-			TotalAlerts: 1, HardAlerts: 1, Counts: map[string]int{"DOWN": 1}, LastAlertAt: ptr(hour(5)),
+			TotalAlerts: 1, HardAlerts: 1, Counts: map[string]int{"DOWN": 1}, LastAlertAt: new(hour(5)),
 		},
 	}
 	if got := a.Top(10); !reflect.DeepEqual(got, want) || a.Total() != 3 {

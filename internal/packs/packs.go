@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -213,9 +214,7 @@ func (r *Registry) loadFromFS(fsys fs.FS, root string) error {
 			return fmt.Errorf("pack name collision: %q is already registered: %w", k, domain.ErrConflict)
 		}
 	}
-	for k, v := range loaded {
-		r.packs[k] = v
-	}
+	maps.Copy(r.packs, loaded)
 	return nil
 }
 
@@ -448,7 +447,7 @@ func mainConfigIncludesTarget(fsys fs.FS, cfgDir, mainFile, packsSubdir, targetR
 		}
 		baseDir := path.Dir(cur)
 		inBlock := false
-		for _, rawLine := range strings.Split(string(data), "\n") {
+		for rawLine := range strings.SplitSeq(string(data), "\n") {
 			line := stripMainCfgComment(rawLine)
 			if line == "" {
 				continue
@@ -688,9 +687,7 @@ func cloneManifest(m domain.PackManifest) domain.PackManifest {
 	}
 	if len(m.Files) > 0 {
 		cp.Files = make(map[string]string, len(m.Files))
-		for k, v := range m.Files {
-			cp.Files[k] = v
-		}
+		maps.Copy(cp.Files, m.Files)
 	}
 	return cp
 }

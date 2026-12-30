@@ -847,16 +847,14 @@ func TestOutputMutualizationContract(t *testing.T, newStore func() (store.Store,
 		var wg sync.WaitGroup
 		errCh := make(chan error, workers*iters+4)
 
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range iters {
 				if derr := st.DeleteOutputDictionary(ctx, dict.ID); derr != nil &&
 					!errors.Is(derr, store.ErrConflict) && !errors.Is(derr, store.ErrNotFound) {
 					errCh <- fmt.Errorf("unexpected DeleteOutputDictionary error: %w", derr)
 				}
 			}
-		}()
+		})
 
 		for w := range workers {
 			wg.Add(1)

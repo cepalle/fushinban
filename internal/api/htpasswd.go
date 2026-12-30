@@ -219,7 +219,7 @@ func verifyHTPasswdHash(hash, password string, logger *slog.Logger, username str
 }
 
 func apr1To64(dst []byte, v uint32, n int) []byte {
-	for i := 0; i < n; i++ {
+	for range n {
 		dst = append(dst, apr1ITOA64[v&0x3f])
 		v >>= 6
 	}
@@ -269,7 +269,7 @@ func apr1Crypt(password, salt string) string {
 
 	final = ctx.Sum(nil)
 
-	for i := 0; i < 1000; i++ {
+	for i := range 1000 {
 		ctx1 := md5.New() // #nosec G401 -- Apache $apr1$ compatibility
 		if i&1 != 0 {
 			ctx1.Write(pw)

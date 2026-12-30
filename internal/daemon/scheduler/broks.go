@@ -484,10 +484,7 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 			SchedulerEpoch: schedEpoch,
 		}
 	}
-	avail := d.brokCount - startOffset
-	if avail > limit {
-		avail = limit
-	}
+	avail := min(d.brokCount-startOffset, limit)
 	out := make([]domain.Brok, avail)
 	for i := range avail {
 		out[i] = d.brokRing[(d.brokHead+startOffset+i)%ringCap]

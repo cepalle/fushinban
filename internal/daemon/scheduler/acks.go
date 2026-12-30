@@ -5,8 +5,7 @@ package scheduler
 import (
 	"slices"
 	"strings"
-
-	"github.com/google/uuid"
+	"uuid"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
@@ -74,7 +73,7 @@ func ackType(sticky bool) int {
 
 func (d *Daemon) acknowledgeLocked(cmd *domain.ExternalCommand, key checkKey, st liveStatus, fx *effects) {
 	ack := domain.Acknowledgement{
-		ID:          uuid.NewString(),
+		ID:          uuid.New().String(),
 		ObjectType:  key.objectType,
 		HostName:    key.hostName,
 		ServiceDesc: key.svcDesc,

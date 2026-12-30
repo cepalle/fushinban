@@ -24,7 +24,7 @@ type Format struct {
 // ParseFormat reads the formatoptions parameter.
 func ParseFormat(options string) (Format, error) {
 	var f Format
-	for _, option := range strings.Fields(options) {
+	for option := range strings.FieldsSeq(options) {
 		switch option {
 		case "enumerate":
 			f.Enumerate = true

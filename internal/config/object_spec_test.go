@@ -140,10 +140,9 @@ func TestObjectSpecs_CoversCompiledConfigFieldsAndCounts(t *testing.T) {
 		"HostInheritedTemplates": true,
 	}
 
-	ccType := reflect.TypeOf(CompiledConfig{})
+	ccType := reflect.TypeFor[CompiledConfig]()
 	ccFields := make(map[string]bool, ccType.NumField())
-	for i := range ccType.NumField() {
-		f := ccType.Field(i)
+	for f := range ccType.Fields() {
 		if f.IsExported() {
 			ccFields[f.Name] = true
 		}

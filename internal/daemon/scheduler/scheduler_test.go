@@ -1868,8 +1868,8 @@ func TestScheduler_OutputMutualizationAndMacros(t *testing.T) {
 
 	// 2. Macro resolution returns exact materialized Output and LongOutput.
 	s.mu.Lock()
-	hLine, _, hFound := s.resolveCommandLocked("notify_host", ptrHost(s.hostCfg["web-00"]), s.hosts["web-00"], nil, nil, "ops", "PROBLEM", "", "", clk.Now())
-	sLine, _, sFound := s.resolveCommandLocked("notify_svc", ptrHost(s.hostCfg["web-00"]), s.hosts["web-00"], ptrSvc(s.svcCfg[domain.ServiceKey{HostName: "web-00", Description: "APP"}]), s.svcs[domain.ServiceKey{HostName: "web-00", Description: "APP"}], "ops", "PROBLEM", "", "", clk.Now())
+	hLine, _, hFound := s.resolveCommandLocked("notify_host", new(s.hostCfg["web-00"]), s.hosts["web-00"], nil, nil, "ops", "PROBLEM", "", "", clk.Now())
+	sLine, _, sFound := s.resolveCommandLocked("notify_svc", new(s.hostCfg["web-00"]), s.hosts["web-00"], new(s.svcCfg[domain.ServiceKey{HostName: "web-00", Description: "APP"}]), s.svcs[domain.ServiceKey{HostName: "web-00", Description: "APP"}], "ops", "PROBLEM", "", "", clk.Now())
 	s.mu.Unlock()
 	if !hFound || hLine != "builtin://notify_log "+shortOut+"|"+hostLong0 {
 		t.Fatalf("host macro mismatch: found=%v gotLen=%d wantLen=%d", hFound, len(hLine), len("builtin://notify_log "+shortOut+"|"+hostLong0))
@@ -2034,9 +2034,6 @@ func TestScheduler_OutputMutualizationAndMacros(t *testing.T) {
 		t.Fatalf("expected synced active dict ID 55555, got %d", got)
 	}
 }
-
-func ptrHost(h domain.Host) *domain.Host       { return &h }
-func ptrSvc(sv domain.Service) *domain.Service { return &sv }
 
 func TestScheduler20PollerFullTiltConcurrency(t *testing.T) {
 	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
@@ -2358,9 +2355,9 @@ func TestScheduler_CommandUnknownDowntimeReturns404(t *testing.T) {
 	defer srv.Close()
 
 	body, err := json.Marshal(rpc.CommandRequest{
-		ExternalCommand: domain.ExternalCommand{Kind: domain.CmdCancelDowntime, TargetID: "missing-dt"},
-		LeaderEpoch:     1,
-		SchedulerEpoch:  1,
+		Kind: domain.CmdCancelDowntime, TargetID: "missing-dt",
+		LeaderEpoch:    1,
+		SchedulerEpoch: 1,
 	})
 	if err != nil {
 		t.Fatal(err)

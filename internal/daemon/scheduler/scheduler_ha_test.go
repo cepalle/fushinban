@@ -138,7 +138,7 @@ func TestScheduler_EpochFencingSelfFencingAndInactiveGuards(t *testing.T) {
 		{"lease-checks-zero-leader", "/rpc/checks/lease", rpc.LeaseChecksRequest{PollerName: "p1", Max: 1, LeaderEpoch: 0, SchedulerEpoch: 5}},
 		{"lease-checks-zero-sched", "/rpc/checks/lease", rpc.LeaseChecksRequest{PollerName: "p1", Max: 1, LeaderEpoch: 2, SchedulerEpoch: 0}},
 		{"submit-results-zero-leader", "/rpc/checks/results", rpc.SubmitResultsRequest{PollerName: "p1", LeaderEpoch: 0, SchedulerEpoch: 5}},
-		{"command-zero-leader", "/rpc/command", rpc.CommandRequest{ExternalCommand: domain.ExternalCommand{Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "h1"}, LeaderEpoch: 0, SchedulerEpoch: 5}},
+		{"command-zero-leader", "/rpc/command", rpc.CommandRequest{Kind: domain.CmdForceCheck, ObjectType: domain.ObjectHost, HostName: "h1", LeaderEpoch: 0, SchedulerEpoch: 5}},
 		{"passive-zero-sched", "/rpc/passive", rpc.PassiveCheckRequest{HostName: "h1", ExitCode: 0, Output: "OK", LeaderEpoch: 2, SchedulerEpoch: 0}},
 	} {
 		b, _ := json.Marshal(tc.body)
@@ -665,14 +665,12 @@ func TestScheduler_ConcurrentPingAndApplyConfigRaceFree(t *testing.T) {
 	var wg sync.WaitGroup
 	var stop atomic.Bool
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for !stop.Load() {
 				_ = s.Info()
 				_ = s.FetchBroks(0, 10)
 			}
-		}()
+		})
 	}
 	for i := int64(1); i <= 10; i++ {
 		if err := s.ApplyConfig(rpc.PushConfigRequest{

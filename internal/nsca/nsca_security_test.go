@@ -338,7 +338,7 @@ func TestNSCA_ReplayCache_RejectsDuplicateWithinWindowAndBoundsMemory(t *testing
 	// Verify bounded replayCache capacity evicts oldest entries cleanly without unbounded growth.
 	rc := newReplayCache(3)
 	now := baseTime
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		k := replayKey{timestamp: uint32(100 + i), payloadHash: [sha256.Size]byte{byte(i)}}
 		if rc.checkAndRecord(k, now, 30*time.Second) {
 			t.Fatalf("unexpected replay for fresh key %d", i)
@@ -582,9 +582,7 @@ func TestNSCA_TransientAcceptErrorRetries(t *testing.T) {
 	}()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		select {
 		case <-flaky.ready:
 		case <-time.After(3 * time.Second):
@@ -596,7 +594,7 @@ func TestNSCA_TransientAcceptErrorRetries(t *testing.T) {
 		if err := Send(sCtx, rawLn.Addr().String(), "", EncryptNone, Packet{HostName: "after-flake", ReturnCode: 0, PluginOutput: "ok"}); err != nil {
 			t.Errorf("Send after transient accept error failed: %v", err)
 		}
-	}()
+	})
 
 	select {
 	case got := <-received:

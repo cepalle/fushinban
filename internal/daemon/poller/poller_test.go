@@ -689,7 +689,7 @@ func TestPoller_FairRotatingSlotDivision(t *testing.T) {
 	jobs <- job{schedURL: "dummy"}
 	jobs <- job{schedURL: "dummy"}
 
-	for tick := 0; tick < 3; tick++ {
+	for tick := range 3 {
 		mu.Lock()
 		tickSum = 0
 		mu.Unlock()

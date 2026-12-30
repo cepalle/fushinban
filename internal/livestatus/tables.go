@@ -3,6 +3,8 @@
 package livestatus
 
 import (
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -502,9 +504,7 @@ func cloneCustomVars(src map[string]string) map[string]string {
 		return emptyCustomVars
 	}
 	dst := make(map[string]string, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
+	maps.Copy(dst, src)
 	return dst
 }
 
@@ -682,10 +682,8 @@ func pushdownServiceFilter(filters []filterNode) (f store.ServiceFilter, exact b
 }
 
 func queryReferencesColumn(q parsedQuery, match func(string) bool) bool {
-	for _, c := range q.columns {
-		if match(c) {
-			return true
-		}
+	if slices.ContainsFunc(q.columns, match) {
+		return true
 	}
 	for _, sp := range q.sorts {
 		if match(sp.column) {
@@ -698,27 +696,18 @@ func queryReferencesColumn(q parsedQuery, match func(string) bool) bool {
 		case leafFilter:
 			return match(v.field)
 		case compoundFilter:
-			for _, child := range v.nodes {
-				if checkNode(child) {
-					return true
-				}
+			if slices.ContainsFunc(v.nodes, checkNode) {
+				return true
 			}
 		case notFilter:
 			return checkNode(v.node)
 		}
 		return false
 	}
-	for _, f := range q.filters {
-		if checkNode(f) {
-			return true
-		}
+	if slices.ContainsFunc(q.filters, checkNode) {
+		return true
 	}
-	for _, st := range q.stats {
-		if checkNode(st) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(q.stats, checkNode)
 }
 
 func queryNeedsLongOutput(q parsedQuery) bool {
@@ -757,27 +746,18 @@ func hostgroupNeedsServices(q parsedQuery) bool {
 		case leafFilter:
 			return strings.Contains(v.field, "service")
 		case compoundFilter:
-			for _, child := range v.nodes {
-				if checkNode(child) {
-					return true
-				}
+			if slices.ContainsFunc(v.nodes, checkNode) {
+				return true
 			}
 		case notFilter:
 			return checkNode(v.node)
 		}
 		return false
 	}
-	for _, f := range q.filters {
-		if checkNode(f) {
-			return true
-		}
+	if slices.ContainsFunc(q.filters, checkNode) {
+		return true
 	}
-	for _, s := range q.stats {
-		if checkNode(s) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(q.stats, checkNode)
 }
 
 func timeUnix(t *time.Time) int64 {

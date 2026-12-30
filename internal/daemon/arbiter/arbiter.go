@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -806,9 +807,7 @@ func (d *Daemon) Topology() rpc.TopologySnapshot {
 	copy(realms, snap.realms)
 
 	counts := make(map[string]int, len(snap.counts))
-	for k, v := range snap.counts {
-		counts[k] = v
-	}
+	maps.Copy(counts, snap.counts)
 
 	return rpc.TopologySnapshot{
 		ConfigHash:  snap.cfg.Hash,
@@ -842,9 +841,7 @@ func (d *Daemon) Edges() []graph.Edge {
 func (d *Daemon) ConfigObjects() map[string]any {
 	snap := d.snapshot.Load()
 	counts := make(map[string]int, len(snap.counts))
-	for k, v := range snap.counts {
-		counts[k] = v
-	}
+	maps.Copy(counts, snap.counts)
 	return map[string]any{
 		"hash":                        snap.cfg.Hash,
 		"source":                      snap.cfg.Source,

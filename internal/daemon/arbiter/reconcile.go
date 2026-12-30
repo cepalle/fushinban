@@ -42,10 +42,7 @@ func (d *Daemon) heartbeatLeaseTTL() time.Duration {
 }
 
 func (d *Daemon) pushTimeout() time.Duration {
-	timeout := max(minPushTimeout, 2*d.opts.LeaseTTL)
-	if timeout > maxPushTimeout {
-		timeout = maxPushTimeout
-	}
+	timeout := min(max(minPushTimeout, 2*d.opts.LeaseTTL), maxPushTimeout)
 	return timeout
 }
 

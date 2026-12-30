@@ -771,9 +771,7 @@ func TestReceiver_PassiveBatchSemaphoreAndFailureStatuses(t *testing.T) {
 	var wg sync.WaitGroup
 	var errCh = make(chan string, 8)
 	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			items := make([]rpc.PassiveCheckRequest, 6)
 			for i := range items {
 				items[i] = rpc.PassiveCheckRequest{HostName: "host-a", ServiceDesc: "S", ExitCode: 0, Output: "OK"}
@@ -782,7 +780,7 @@ func TestReceiver_PassiveBatchSemaphoreAndFailureStatuses(t *testing.T) {
 			if code != http.StatusOK || body["accepted"] != float64(6) {
 				errCh <- "unexpected batch result"
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errCh)
@@ -1100,7 +1098,7 @@ func TestReceiver_AuthFailClosedAndLeaderEpochZeroRejected(t *testing.T) {
 	if err := noRoleCli.SubmitPassive(context.Background(), srv.URL, rpc.PassiveCheckRequest{HostName: "h", ExitCode: 0}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
 		t.Fatalf("expected 403 without X-Shinken-Role on /rpc/passive, got %v", err)
 	}
-	if err := noRoleCli.SendCommandRequest(context.Background(), srv.URL, rpc.CommandRequest{ExternalCommand: domain.ExternalCommand{Kind: domain.CmdForceCheck, HostName: "h"}}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
+	if err := noRoleCli.SendCommandRequest(context.Background(), srv.URL, rpc.CommandRequest{Kind: domain.CmdForceCheck, HostName: "h"}); !rpc.IsHTTPStatus(err, http.StatusForbidden) {
 		t.Fatalf("expected 403 without X-Shinken-Role on /rpc/command, got %v", err)
 	}
 
@@ -1565,7 +1563,7 @@ func TestReceiver_InputValidationLimitsAnd503_409Failover(t *testing.T) {
 
 	// 3. > 500 lines rejected on /command/raw.
 	var sb strings.Builder
-	for i := 0; i < 501; i++ {
+	for range 501 {
 		sb.WriteString("[1700000001] SCHEDULE_FORCED_HOST_CHECK;h-503\n")
 	}
 	if code := doPost("/command/raw", "text/plain", []byte(sb.String())); code != http.StatusBadRequest {
