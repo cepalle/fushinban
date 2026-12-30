@@ -13,13 +13,11 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/config"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
-	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
 // StateDirName is the directory, inside the configuration one, for what daemons must remember
@@ -59,11 +57,6 @@ func newConfigSync(dir, satellitesFile string, excluded canonicalExclusions, loa
 		s.agreed = nil
 	}
 	return s
-}
-
-// contentHash ignores the encoding and the line endings, which the database does not keep.
-func contentHash(content string) string {
-	return sha256Hex([]byte(textenc.DecodeBytes([]byte(content))))
 }
 
 func (s *configSync) agree(file, content string) {
@@ -109,35 +102,11 @@ func (s *configSync) pull(files []store.CanonicalConfigFile) (edits []string, ch
 		local[e.Path] = e.Content
 	}
 
-	var stale, conflicts []string
-	aloneKnown, alone := false, false
-	all := maps.Clone(canonical)
-	maps.Copy(all, local)
-	for _, file := range slices.Sorted(maps.Keys(all)) {
-		onDisk, isLocal := local[file]
-		inDB, isCanonical := canonical[file]
-		last, synced := s.agreed[file]
-		switch {
-		case isLocal && isCanonical && contentHash(onDisk) == contentHash(inDB):
-		case isLocal && synced && contentHash(onDisk) == last:
-			stale = append(stale, file)
-		case s.changedOnDiskOnly(file, inDB, isLocal, isCanonical):
-			edits = append(edits, file)
-		case !isLocal:
-			stale = append(stale, file)
-		case isCanonical || synced:
-			conflicts = append(conflicts, file)
-		default:
-			// Never synchronized, and unknown to the database: a leftover, unless the
-			// configuration of the database does not work without it.
-			if !aloneKnown {
-				aloneKnown, alone = true, s.loadsAlone(canonical)
-			}
-			if alone {
-				conflicts = append(conflicts, file)
-			}
-		}
+	plan := classifyConfigSyncPull(local, canonical, s.agreed)
+	if len(plan.unknownLocal) > 0 {
+		plan = resolveUnknownLocals(plan, s.loadsAlone(canonical))
 	}
+	stale, conflicts, edits := plan.stale, plan.conflicts, plan.edits
 
 	if len(conflicts) > 0 {
 		s.logger.Warn("configuration files differ from the database, the version of the database is used and yours is kept aside",
@@ -157,18 +126,9 @@ func (s *configSync) pull(files []store.CanonicalConfigFile) (edits []string, ch
 		}
 	}
 
-	before := maps.Clone(s.agreed)
-	for file := range s.agreed {
-		if _, ok := canonical[file]; !ok && !slices.Contains(edits, file) {
-			s.forget(file)
-		}
-	}
-	for file, content := range canonical {
-		if !slices.Contains(edits, file) {
-			s.agree(file, content)
-		}
-	}
-	if !maps.Equal(before, s.agreed) {
+	var agreedChanged bool
+	s.agreed, agreedChanged = nextAgreedMap(s.agreed, canonical, edits)
+	if agreedChanged {
 		s.save()
 	}
 	return edits, changed || len(stale)+len(conflicts)+len(edits) > 0, nil
@@ -194,19 +154,6 @@ func (s *configSync) canonicalContents(files []store.CanonicalConfigFile) (map[s
 		}
 	}
 	return out, nil
-}
-
-// changedOnDiskOnly reports whether the database still has the version both sides agreed on, or
-// still ignores the file, so that the difference comes from the disk.
-func (s *configSync) changedOnDiskOnly(file, inDB string, isLocal, isCanonical bool) bool {
-	if s.agreed == nil || (!isLocal && strings.EqualFold(file, "shinken.cfg")) {
-		return false
-	}
-	last, synced := s.agreed[file]
-	if !isCanonical {
-		return !synced
-	}
-	return synced && contentHash(inDB) == last
 }
 
 // overwrite replaces files on disk by their version in the database, or removes them.
@@ -256,11 +203,10 @@ func (s *configSync) pruneBackups(root *os.Root) {
 	}
 	names, err := dir.Readdirnames(-1)
 	_ = dir.Close()
-	if err != nil || len(names) <= keptBackups {
+	if err != nil {
 		return
 	}
-	slices.Sort(names)
-	for _, name := range names[:len(names)-keptBackups] {
+	for _, name := range selectOldBackupDirs(names, keptBackups) {
 		if err := root.RemoveAll(filepath.Join(filepath.FromSlash(backupDirName), name)); err != nil {
 			s.logger.Warn("cannot remove an old configuration backup", "backup", name, "err", err)
 		}

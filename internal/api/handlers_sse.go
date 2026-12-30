@@ -3,7 +3,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,21 +11,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
 const (
-	sseRingCapacity               = 4096
-	maxSSEEventBytes              = 128 << 10 // 128 KiB per-event cap for SSE ring and broadcast
-	maxSSERingBytes               = 16 << 20  // 16 MiB total byte budget across replay ring (Raw + cached redacted)
 	sseRetryMs                    = 3000
 	defaultSSEHeartbeatInterval   = 15 * time.Second
 	maxSSEHeartbeatVerifyFailures = 3
 )
-
-var compactInitialSyncData = json.RawMessage(`{"reason":"initial_sync"}`)
 
 type sseRecord struct {
 	ID             uint64
@@ -40,19 +33,6 @@ type sseRecord struct {
 	opRedactOnce   sync.Once
 	opRedactedRaw  []byte
 	Perfdata       bool
-}
-
-func extraRedactedBytes(raw, redacted []byte) int {
-	if len(redacted) == 0 {
-		return 0
-	}
-	if len(raw) > 0 && &redacted[0] == &raw[0] {
-		return 0
-	}
-	if len(redactedStreamEnvelope) > 0 && &redacted[0] == &redactedStreamEnvelope[0] {
-		return 0
-	}
-	return len(redacted)
 }
 
 func (r *sseRecord) RedactedRaw() []byte {
@@ -98,16 +78,8 @@ type sseHub struct {
 	maxPerUser int
 	maxGlobal  int
 
-	mu              sync.Mutex
-	ring            []*sseRecord
-	ringHead        int // next write index in ring
-	ringCount       int // number of valid elements in ring (<= sseRingCapacity)
-	ringBytes       int // total Raw + cached redacted bytes currently held in ring
-	maxRingBytes    int // byte budget across ring (defaults to maxSSERingBytes)
-	nextID          uint64
-	gapEpoch        uint64
-	gapSeq          uint64
-	hasGap          bool
+	mu sync.Mutex
+	sseRing
 	closed          bool
 	clients         map[*sseClient]struct{}
 	byUser          map[string]int
@@ -128,14 +100,13 @@ func newSSEHub(events EventSubscriber, maxPerUser, maxGlobal int) *sseHub {
 		instID = strconv.FormatInt(time.Now().UnixNano(), 36)
 	}
 	return &sseHub{
-		instanceID:   instID,
-		events:       events,
-		maxPerUser:   maxPerUser,
-		maxGlobal:    maxGlobal,
-		ring:         make([]*sseRecord, sseRingCapacity),
-		maxRingBytes: maxSSERingBytes,
-		clients:      make(map[*sseClient]struct{}),
-		byUser:       make(map[string]int),
+		instanceID: instID,
+		events:     events,
+		maxPerUser: maxPerUser,
+		maxGlobal:  maxGlobal,
+		sseRing:    newSSERing(sseRingCapacity, maxSSERingBytes),
+		clients:    make(map[*sseClient]struct{}),
+		byUser:     make(map[string]int),
 	}
 }
 
@@ -156,7 +127,7 @@ func (h *sseHub) DroppedClients() int64 {
 
 func (h *sseHub) LatestID() uint64 {
 	h.mu.Lock()
-	id := h.nextID
+	id := h.latestID()
 	h.mu.Unlock()
 	return id
 }
@@ -193,9 +164,7 @@ func (h *sseHub) onUpstreamClosed() {
 	h.mu.Lock()
 	h.upstreamCancel = nil
 	if len(h.clients) > 0 || !h.closed {
-		h.hasGap = true
-		h.gapEpoch++
-		h.gapSeq = h.nextID
+		h.markGap()
 	}
 	toClose := h.drainAndCloseClientsLocked()
 	h.mu.Unlock()
@@ -206,112 +175,7 @@ func (h *sseHub) onUpstreamClosed() {
 }
 
 func (h *sseHub) formatEventID(seq uint64) string {
-	return h.instanceID + ":" + strconv.FormatUint(seq, 10)
-}
-
-func parseSSEEventID(raw string) (instance string, seq uint64, ok bool) {
-	raw = strings.TrimSpace(raw)
-	inst, seqStr, found := strings.Cut(raw, ":")
-	if !found || inst == "" || seqStr == "" {
-		return "", 0, false
-	}
-	parsed, err := strconv.ParseUint(seqStr, 10, 64)
-	if err != nil {
-		return "", 0, false
-	}
-	return inst, parsed, true
-}
-
-func isPerfdataEvent(evType string) bool {
-	lt := strings.ToLower(strings.TrimSpace(evType))
-	return lt == "perfdata" || strings.HasPrefix(lt, "perfdata_") || strings.HasPrefix(lt, "perfdata.")
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
-}
-
-func compactOversizedSSEEvent(ev domain.StreamEvent) (domain.StreamEvent, []byte, error) {
-	origType := truncateUTF8Bytes(ev.Type, 64)
-	source := truncateUTF8Bytes(ev.Source, 128)
-	compactData, err := json.Marshal(struct {
-		OriginalType string `json:"original_type,omitempty"`
-		Reason       string `json:"reason"`
-		Truncated    bool   `json:"truncated"`
-	}{
-		OriginalType: origType,
-		Reason:       "oversized_event",
-		Truncated:    true,
-	})
-	if err != nil {
-		return domain.StreamEvent{}, nil, err
-	}
-	compactEv := domain.StreamEvent{
-		Type:      "resync_object",
-		Source:    source,
-		Timestamp: ev.Timestamp,
-		Data:      compactData,
-	}
-	raw, err := json.Marshal(compactEv)
-	return compactEv, raw, err
-}
-
-func marshalBoundedSSEEvent(ev domain.StreamEvent) (domain.StreamEvent, []byte, error) {
-	if ev.Type == string(domain.BrokInitialSync) {
-		compactEv := domain.StreamEvent{
-			Type:      string(domain.BrokInitialSync),
-			Source:    truncateUTF8Bytes(ev.Source, 128),
-			Timestamp: ev.Timestamp,
-			Data:      compactInitialSyncData,
-		}
-		raw, err := json.Marshal(compactEv)
-		return compactEv, raw, err
-	}
-	if len(ev.Data) > maxSSEEventBytes {
-		return compactOversizedSSEEvent(ev)
-	}
-	raw, err := json.Marshal(ev)
-	if err != nil {
-		return domain.StreamEvent{}, nil, err
-	}
-	if len(raw) > maxSSEEventBytes {
-		return compactOversizedSSEEvent(ev)
-	}
-	return ev, raw, nil
-}
-
-func (h *sseHub) evictOldestLocked() {
-	if h.ringCount <= 0 {
-		return
-	}
-	oldestIdx := (h.ringHead - h.ringCount + sseRingCapacity) % sseRingCapacity
-	if old := h.ring[oldestIdx]; old != nil {
-		h.ringBytes -= old.accountedBytes
-		old.inRing = false
-		old.accountedBytes = 0
-		h.ring[oldestIdx] = nil
-	}
-	h.ringCount--
-	if h.ringBytes < 0 || h.ringCount == 0 {
-		h.ringBytes = 0
-	}
-}
-
-func (h *sseHub) evictOverBudgetLocked() {
-	budget := h.maxRingBytes
-	if budget <= 0 {
-		budget = maxSSERingBytes
-	}
-	for h.ringCount > 0 && h.ringBytes > budget {
-		h.evictOldestLocked()
-	}
+	return formatSSEEventID(h.instanceID, seq)
 }
 
 func (h *sseHub) accountRedactedBytes(rec *sseRecord, delta int) {
@@ -319,11 +183,7 @@ func (h *sseHub) accountRedactedBytes(rec *sseRecord, delta int) {
 		return
 	}
 	h.mu.Lock()
-	if rec.inRing {
-		rec.accountedBytes += delta
-		h.ringBytes += delta
-		h.evictOverBudgetLocked()
-	}
+	h.accountExtraBytes(rec, delta)
 	h.mu.Unlock()
 }
 
@@ -352,23 +212,12 @@ func (h *sseHub) Record(ev domain.StreamEvent) uint64 {
 			Perfdata: true,
 		}
 	} else {
-		h.nextID++
 		rec = &sseRecord{
-			ID:             h.nextID,
-			Type:           ev.Type,
-			Raw:            raw,
-			hub:            h,
-			inRing:         true,
-			accountedBytes: len(raw),
+			Type: ev.Type,
+			Raw:  raw,
+			hub:  h,
 		}
-		if h.ringCount == sseRingCapacity {
-			h.evictOldestLocked()
-		}
-		h.ring[h.ringHead] = rec
-		h.ringHead = (h.ringHead + 1) % sseRingCapacity
-		h.ringCount++
-		h.ringBytes += rec.accountedBytes
-		h.evictOverBudgetLocked()
+		h.record(rec)
 	}
 	for cli := range h.clients {
 		if perf && !cli.includePerfdata {
@@ -402,44 +251,10 @@ func (h *sseHub) Replay(lastEventID string) (items []*sseRecord, needResync bool
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	latestID = h.nextID
 	if inst != h.instanceID {
-		return nil, true, "instance_mismatch", 0, latestID
+		return nil, true, "instance_mismatch", 0, h.latestID()
 	}
-	if h.ringCount == 0 {
-		if lastID > latestID {
-			return nil, true, "sequence_reset", 0, latestID
-		}
-		if h.hasGap && lastID <= h.gapSeq {
-			return nil, true, "subscription_gap", 0, latestID
-		}
-		if latestID > 0 && lastID < latestID {
-			return nil, true, "buffer_overflow", 0, latestID
-		}
-		return nil, false, "", 0, latestID
-	}
-
-	oldestIdx := (h.ringHead - h.ringCount + sseRingCapacity) % sseRingCapacity
-	oldestID = h.ring[oldestIdx].ID
-
-	if lastID > latestID {
-		return nil, true, "sequence_reset", oldestID, latestID
-	}
-	if oldestID > 0 && lastID < oldestID-1 {
-		return nil, true, "buffer_overflow", oldestID, latestID
-	}
-	if h.hasGap && lastID <= h.gapSeq {
-		return nil, true, "subscription_gap", oldestID, latestID
-	}
-
-	for i := 0; i < h.ringCount; i++ {
-		rec := h.ring[(oldestIdx+i)%sseRingCapacity]
-		if rec.ID <= lastID {
-			continue
-		}
-		items = append(items, rec)
-	}
-	return items, false, "", oldestID, latestID
+	return h.replayAfter(lastID)
 }
 
 func (h *sseHub) Subscribe(username string, includePerfdata bool) (*sseClient, func(), string) {
@@ -551,7 +366,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	writeFrame := func(format string, args ...any) bool {
 		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		if _, err := fmt.Fprintf(w, format, args...); err != nil { // #nosec G705 -- text/event-stream SSE frame (non-HTML) with constant/quoted fields
 			return false
 		}
 		flusher.Flush()
@@ -570,10 +385,10 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		if rec.Perfdata || rec.ID == 0 {
 			// Omit id: on unbuffered live perfdata so the browser's Last-Event-ID
 			// stays pinned to the latest replayable state event.
-			_, err := fmt.Fprintf(w, "event: update\ndata: %s\n\n", payload)
+			_, err := fmt.Fprintf(w, "event: update\ndata: %s\n\n", payload) // #nosec G705 -- text/event-stream SSE frame (non-HTML) with JSON-encoded payload
 			return err == nil
 		}
-		_, err := fmt.Fprintf(w, "id: %s\nevent: update\ndata: %s\n\n", s.sseHub.formatEventID(rec.ID), payload)
+		_, err := fmt.Fprintf(w, "id: %s\nevent: update\ndata: %s\n\n", s.sseHub.formatEventID(rec.ID), payload) // #nosec G705 -- text/event-stream SSE frame (non-HTML) with JSON-encoded payload
 		return err == nil
 	}
 	emitRecord := func(rec *sseRecord) bool {

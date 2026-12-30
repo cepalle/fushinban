@@ -62,6 +62,7 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	}
 
 	execErr := d.dispatchCommandLocked(cmd, pre, now, &pending, &raised, &outcomes)
+	shedLogs := d.collectShedAlertLogsLocked(raised)
 	d.syncQueueStatsLocked()
 	if execErr == nil {
 		d.recordRaisedLocked(raised)
@@ -69,6 +70,7 @@ func (d *Daemon) ExecuteCommand(cmd domain.ExternalCommand) error {
 	}
 	d.mu.Unlock()
 
+	d.logShedAlerts(shedLogs)
 	if execErr != nil {
 		return execErr
 	}

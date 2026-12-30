@@ -36,7 +36,7 @@ func TestBroker_RejectsZeroSchedulerEpochWhenCurrentPositive(t *testing.T) {
 		t.Fatalf("broker.New: %v", err)
 	}
 	d.mu.Lock()
-	d.schedulerEpoch["sched-1"] = 5
+	d.schedState["sched-1"] = schedIngestState{schedulerEpoch: 5}
 	d.mu.Unlock()
 	d.leaderEpoch.Store(3)
 
@@ -412,4 +412,93 @@ func TestBroker_DrainForShutdownAndWaitParam(t *testing.T) {
 
 	cancel()
 	<-runDone
+}
+
+func TestBroker_ReleaseLeaseSerializesWithInFlightDrainAndDoesNotResurrectHeldLease(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	hostPayload, _ := json.Marshal(domain.HostStatus{
+		Name: "in-flight-host", State: domain.HostUp, Output: "persisted", UpdatedAt: now,
+	})
+
+	inFetch := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var fetchOnce sync.Once
+	sched := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetchOnce.Do(func() {
+			close(inFetch)
+			<-releaseFetch
+		})
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+			Broks:          []domain.Brok{{Seq: 1, Type: domain.BrokHostStatus, Timestamp: now, Source: "sched-1", Payload: hostPayload}},
+			LastSeq:        1,
+			SchedulerEpoch: 1,
+		})
+	}))
+	defer sched.Close()
+
+	st := newHAStore()
+	d := mustNew(t, Options{
+		Name:   "broker-release-serialize",
+		Store:  st,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	sh, sp := hostPortOf(t, sched)
+	ep := rpc.PeerEndpoint{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}
+	schedLock := d.schedulerLock(ep.Name)
+
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		d.drainSchedulerBroks(context.Background(), ep)
+	}()
+
+	select {
+	case <-inFetch:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainSchedulerBroks never entered FetchBroks")
+	}
+
+	// Start concurrent releaseSchedulerLease while drainSchedulerBroks is mid-cycle holding schedLock.
+	relDone := make(chan struct{})
+	go func() {
+		defer close(relDone)
+		d.releaseSchedulerLease(context.Background(), ep.Name, schedLock)
+	}()
+
+	// Release must wait behind schedLock — lease must NOT be released out from under the in-flight flush.
+	select {
+	case <-relDone:
+		t.Fatal("releaseSchedulerLease returned while drainSchedulerBroks still held schedLock")
+	case <-time.After(50 * time.Millisecond):
+	}
+	if _, err := st.GetLease(context.Background(), "broker:ingest:sched-1"); err != nil {
+		t.Fatalf("expected lease to remain held during in-flight drain, got err=%v", err)
+	}
+
+	// Unblock FetchBroks: in-flight drain persists brok 1 with valid lease, then release clears state and releases DB lease.
+	close(releaseFetch)
+	select {
+	case <-drainDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainSchedulerBroks did not finish")
+	}
+	select {
+	case <-relDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("releaseSchedulerLease did not finish")
+	}
+
+	h, err := st.GetHost(context.Background(), "in-flight-host")
+	if err != nil || h.Output != "persisted" {
+		t.Fatalf("expected in-flight drain brok persisted under lease, got %+v err=%v", h, err)
+	}
+	if _, err := st.GetLease(context.Background(), "broker:ingest:sched-1"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected DB lease released after drain completed, got err=%v", err)
+	}
+	d.mu.RLock()
+	stAfter := d.schedState[ep.Name]
+	d.mu.RUnlock()
+	if stAfter.heldLease != "" {
+		t.Fatalf("expected heldLease cleared and not resurrected, got %+v", stAfter)
+	}
 }

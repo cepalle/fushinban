@@ -192,6 +192,10 @@ func (r *alertRegister) add(ops ...registerOp) {
 	}
 	limit := r.effectiveMaxOps()
 	journalSafe := r.journaledCnt.Load()
+	var (
+		hitHardCap bool
+		droppedCap int64
+	)
 	r.mu.Lock()
 	for _, op := range ops {
 		if r.touched != nil {
@@ -203,24 +207,41 @@ func (r *alertRegister) add(ops ...registerOp) {
 		}
 		r.ops = append(r.ops, op)
 		if len(r.ops) > limit {
-			r.compactOpsLocked(limit, journalSafe)
+			dropped, capped := r.compactOpsLocked(limit, journalSafe)
+			if capped {
+				hitHardCap = true
+				droppedCap += dropped
+			}
 		}
 	}
 	r.mu.Unlock()
+	if hitHardCap {
+		r.warnHardCap(limit, droppedCap, journalSafe)
+	}
 }
 
-// compactOpsLocked keeps len(r.ops) <= limit by:
+// compactRegisterOps compacts ops in place to at most limit entries using four passes:
 //  1. Coalescing redundant ops per alert ID (opEnqueue superseded by opDispatched/opReplaced,
 //     repeated opRetry collapsed to the latest attempt).
-//  2. Dropping opEnqueue ops (claiming records them anyway).
+//  2. Dropping oldest opEnqueue ops (claiming records them anyway).
 //  3. Dropping oldest terminal ops once safely persisted in the local disk journal.
 //  4. Trimming oldest ops as a last-resort hard memory ceiling.
-func (r *alertRegister) compactOpsLocked(limit int, journalSafe bool) {
+//
+// Dropped backing-array tail slots are cleared after every shrinking pass so dropped pointers
+// become immediately eligible for garbage collection.
+func compactRegisterOps(ops []registerOp, limit int, journalSafe bool) (compacted []registerOp, dropped int64, hitHardCap bool) {
+	if limit < 0 {
+		limit = 0
+	}
+	if len(ops) <= limit {
+		return ops, 0, false
+	}
+
 	// Pass 1: coalesce redundant per-ID ops.
 	hasLaterDispatchOrReplace := make(map[string]bool)
 	lastRetryIdx := make(map[string]int)
-	for i := range r.ops {
-		op := &r.ops[i]
+	for i := range ops {
+		op := &ops[i]
 		switch op.kind {
 		case opDispatched, opReplaced:
 			hasLaterDispatchOrReplace[op.id] = true
@@ -229,69 +250,85 @@ func (r *alertRegister) compactOpsLocked(limit int, journalSafe bool) {
 		default:
 		}
 	}
-	out := r.ops[:0]
-	for i, op := range r.ops {
+	out := ops[:0]
+	for i := range ops {
+		op := &ops[i]
 		if op.kind == opEnqueue && hasLaterDispatchOrReplace[op.id] {
 			continue
 		}
 		if op.kind == opRetry && lastRetryIdx[op.id] != i {
 			continue
 		}
-		out = append(out, op)
+		out = append(out, ops[i])
 	}
-	clear(r.ops[len(out):])
-	r.ops = out
-	if len(r.ops) <= limit {
-		return
+	clear(ops[len(out):])
+	ops = out
+	if len(ops) <= limit {
+		return ops, dropped, false
 	}
 
 	// Pass 2: drop opEnqueue entries first.
-	excess := len(r.ops) - limit
-	out = r.ops[:0]
-	for _, op := range r.ops {
-		if excess > 0 && op.kind == opEnqueue {
+	excess := len(ops) - limit
+	out = ops[:0]
+	for i := range ops {
+		if excess > 0 && ops[i].kind == opEnqueue {
 			excess--
-			r.opsDropped.Add(1)
+			dropped++
 			continue
 		}
-		out = append(out, op)
+		out = append(out, ops[i])
 	}
-	clear(r.ops[len(out):])
-	r.ops = out
-	if len(r.ops) <= limit {
-		return
+	clear(ops[len(out):])
+	ops = out
+	if len(ops) <= limit {
+		return ops, dropped, false
 	}
 
 	// Pass 3: drop oldest terminal ops once safely persisted to the local disk journal.
 	if journalSafe {
-		excess = len(r.ops) - limit
-		out = r.ops[:0]
-		for _, op := range r.ops {
-			if excess > 0 && op.kind.isTerminal(op.deadLetter) {
+		excess = len(ops) - limit
+		out = ops[:0]
+		for i := range ops {
+			if excess > 0 && ops[i].kind.isTerminal(ops[i].deadLetter) {
 				excess--
-				r.opsDropped.Add(1)
+				dropped++
 				continue
 			}
-			out = append(out, op)
+			out = append(out, ops[i])
 		}
-		clear(r.ops[len(out):])
-		r.ops = out
-		if len(r.ops) <= limit {
-			return
+		clear(ops[len(out):])
+		ops = out
+		if len(ops) <= limit {
+			return ops, dropped, false
 		}
 	}
 
 	// Pass 4: hard ceiling so in-memory ops never grow unbounded during extreme outages.
-	drop := len(r.ops) - limit
+	drop := len(ops) - limit
 	if drop > 0 {
-		copy(r.ops, r.ops[drop:])
-		clear(r.ops[len(r.ops)-drop:])
-		r.ops = r.ops[:limit]
-		r.opsDropped.Add(int64(drop))
-		if r.warnedCap.CompareAndSwap(false, true) {
-			r.logger.Warn("alert register queue reached hard capacity; trimmed oldest ops",
-				"limit", limit, "dropped", drop, "journaled", journalSafe)
-		}
+		copy(ops, ops[drop:])
+		clear(ops[len(ops)-drop:])
+		ops = ops[:limit]
+		dropped += int64(drop)
+		return ops, dropped, true
+	}
+	return ops, dropped, false
+}
+
+// compactOpsLocked runs compactRegisterOps under r.mu and records dropped counts.
+// Callers emit the hard-capacity warning via warnHardCap after releasing r.mu.
+func (r *alertRegister) compactOpsLocked(limit int, journalSafe bool) (dropped int64, hitHardCap bool) {
+	r.ops, dropped, hitHardCap = compactRegisterOps(r.ops, limit, journalSafe)
+	if dropped > 0 {
+		r.opsDropped.Add(dropped)
+	}
+	return dropped, hitHardCap
+}
+
+func (r *alertRegister) warnHardCap(limit int, dropped int64, journalSafe bool) {
+	if r.warnedCap.CompareAndSwap(false, true) {
+		r.logger.Warn("alert register queue reached hard capacity; trimmed oldest ops",
+			"limit", limit, "dropped", dropped, "journaled", journalSafe)
 	}
 }
 
@@ -407,13 +444,23 @@ func (r *alertRegister) flush(ctx context.Context) bool {
 			r.markDown(err)
 		}
 	}
+	var (
+		limit       = r.effectiveMaxOps()
+		journalSafe bool
+		hitHardCap  bool
+		droppedCap  int64
+	)
 	r.mu.Lock()
 	r.ops = append(kept, r.ops...)
-	if limit := r.effectiveMaxOps(); len(r.ops) > limit {
-		r.compactOpsLocked(limit, r.journaledCnt.Load())
+	if len(r.ops) > limit {
+		journalSafe = r.journaledCnt.Load()
+		droppedCap, hitHardCap = r.compactOpsLocked(limit, journalSafe)
 	}
 	empty := len(r.ops) == 0
 	r.mu.Unlock()
+	if hitHardCap {
+		r.warnHardCap(limit, droppedCap, journalSafe)
+	}
 	if empty {
 		r.warnedCap.Store(false)
 		r.clearJournal()

@@ -286,10 +286,12 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 		d.statChecksExecuted.Add(executed)
 	}
 	d.syncQueueStatsLocked()
+	shedLogs := d.collectShedAlertLogsLocked(raised)
 	d.recordRaisedLocked(raised)
 	commit = d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
+	d.logShedAlerts(shedLogs)
 	d.finishBrokCommit(commit)
 	d.writeRegister()
 }

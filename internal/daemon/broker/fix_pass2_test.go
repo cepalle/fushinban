@@ -108,9 +108,11 @@ func TestBroker_IngestorEpochZeroRejectedAndEmptyBatchUpdatesEpoch(t *testing.T)
 		t.Fatal(err)
 	}
 	d.mu.Lock()
-	d.schedulerEpoch["sched-1"] = 5
-	d.lastSeq["sched-1"] = 5
-	d.cursorLoaded["sched-1"] = true
+	d.schedState["sched-1"] = schedIngestState{
+		schedulerEpoch: 5,
+		lastSeq:        5,
+		cursorLoaded:   true,
+	}
 	d.mu.Unlock()
 
 	ep := rpc.PeerEndpoint{Name: "sched-1", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}
@@ -121,9 +123,10 @@ func TestBroker_IngestorEpochZeroRejectedAndEmptyBatchUpdatesEpoch(t *testing.T)
 
 	d.drainSchedulerBroks(context.Background(), ep)
 	d.mu.RLock()
-	gotEpoch := d.schedulerEpoch["sched-1"]
-	gotSeq := d.lastSeq["sched-1"]
+	st := d.schedState["sched-1"]
 	d.mu.RUnlock()
+	gotEpoch := st.schedulerEpoch
+	gotSeq := st.lastSeq
 	if gotEpoch != 7 || gotSeq != 0 {
 		t.Fatalf("expected empty batch epoch advance to update epoch=7 seq=0, got epoch=%d seq=%d", gotEpoch, gotSeq)
 	}

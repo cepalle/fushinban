@@ -149,7 +149,7 @@ func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
 	var curSchedEpoch int64
 	if req.SchedulerName != "" {
 		d.mu.RLock()
-		curSchedEpoch = d.schedulerEpoch[req.SchedulerName]
+		curSchedEpoch = d.schedState[req.SchedulerName].schedulerEpoch
 		d.mu.RUnlock()
 	}
 	if rejectStaleEpoch(w, d.leaderEpoch.Load(), req.LeaderEpoch, curSchedEpoch, req.SchedulerEpoch) {

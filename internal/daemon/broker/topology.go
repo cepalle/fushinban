@@ -122,7 +122,7 @@ func (d *Daemon) schedulerEpochForURL(targetURL string) int64 {
 	defer d.mu.RUnlock()
 	for _, s := range d.schedulers {
 		if s.BaseURL() == targetURL {
-			if ep := d.schedulerEpoch[s.Name]; ep > 0 {
+			if ep := d.schedState[s.Name].schedulerEpoch; ep > 0 {
 				return ep
 			}
 			return s.SchedulerEpoch

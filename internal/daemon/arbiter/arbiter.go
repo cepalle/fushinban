@@ -606,10 +606,23 @@ func (d *Daemon) rebuildSatellitesLocked(compiled *config.CompiledConfig) {
 	}
 	d.satellites = next
 	d.arbiters = nextArbs
-	for host, owner := range d.pushedHostOwners {
+	// Copy-on-write pruning so planPhase2Pushes can safely read a snapshotted
+	// pushedHostOwners reference outside d.mu without cloning on steady-state ticks.
+	needsPrune := false
+	for _, owner := range d.pushedHostOwners {
 		if _, ok := next[owner]; !ok {
-			delete(d.pushedHostOwners, host)
+			needsPrune = true
+			break
 		}
+	}
+	if needsPrune {
+		pruned := make(map[string]string, len(d.pushedHostOwners))
+		for host, owner := range d.pushedHostOwners {
+			if _, ok := next[owner]; ok {
+				pruned[host] = owner
+			}
+		}
+		d.pushedHostOwners = pruned
 	}
 }
 

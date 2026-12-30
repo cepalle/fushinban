@@ -595,9 +595,10 @@ func TestBroker_BatchStoreSingleBrokAndStaleEpoch(t *testing.T) {
 		t.Fatalf("expected stale epoch brok rejected without fallback apply, got %+v err=%v", h, err)
 	}
 	brk.mu.RLock()
-	gotSeq := brk.lastSeq["sched-1"]
-	gotEpoch := brk.schedulerEpoch["sched-1"]
+	schedSt := brk.schedState["sched-1"]
 	brk.mu.RUnlock()
+	gotSeq := schedSt.lastSeq
+	gotEpoch := schedSt.schedulerEpoch
 	if gotEpoch != 12 || gotSeq != 20 {
 		t.Fatalf("expected broker to preserve/refresh authoritative cursor (epoch=12, seq=20), got (epoch=%d, seq=%d)", gotEpoch, gotSeq)
 	}
@@ -666,7 +667,9 @@ func TestBroker_CursorOnlyAndFencedInitialSync(t *testing.T) {
 
 	// 2. Stale epoch=3 initial sync (even if broker's in-memory epoch was cleared) -> rejected via ErrStaleEpoch, NOT dead-lettered!
 	brk.mu.Lock()
-	brk.schedulerEpoch["sched-1"] = 0
+	schedSt := brk.schedState["sched-1"]
+	schedSt.schedulerEpoch = 0
+	brk.schedState["sched-1"] = schedSt
 	brk.mu.Unlock()
 	mu.Lock()
 	resp = rpc.BrokBatchResponse{
@@ -1742,7 +1745,7 @@ func TestBroker_TransientErrorDoesNotDeadLetter(t *testing.T) {
 		t.Fatalf("transient DB errors must NEVER dead-letter broks, got deadLettered=%d", brk.DeadLettered())
 	}
 	brk.mu.RLock()
-	seq := brk.lastSeq["sched-1"]
+	seq := brk.schedState["sched-1"].lastSeq
 	brk.mu.RUnlock()
 	if seq != 0 {
 		t.Fatalf("lastSeq must remain 0 during transient errors, got %d", seq)
@@ -1790,7 +1793,7 @@ func TestBroker_CursorSaveFailureDoesNotAdvanceLastSeq(t *testing.T) {
 	brk.pollBroks(context.Background())
 
 	brk.mu.RLock()
-	gotSeq := brk.lastSeq["sched-1"]
+	gotSeq := brk.schedState["sched-1"].lastSeq
 	brk.mu.RUnlock()
 	if gotSeq != 0 {
 		t.Fatalf("expected lastSeq to stay 0 when fenced cursor persist fails, got %d", gotSeq)
@@ -2039,7 +2042,7 @@ func TestBroker_StandbyEpochGuardsAndAuthFailClosed(t *testing.T) {
 
 	brk := mustNew(t, Options{Name: "broker-guard", Token: tok, ArbiterURL: arbSrv.URL, Store: memory.New(), Logger: discard})
 	brk.mu.Lock()
-	brk.schedulerEpoch["sched-1"] = 5
+	brk.schedState["sched-1"] = schedIngestState{schedulerEpoch: 5}
 	brk.mu.Unlock()
 	brkSrv := httptest.NewServer(brk.Handler())
 	defer brkSrv.Close()

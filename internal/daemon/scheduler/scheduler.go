@@ -632,10 +632,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 func (d *Daemon) tick() {
 	d.mu.Lock()
 	now := d.clk.Now()
-	var pending []pendingBrok
-	ops := d.expireHandedAlertsLocked(now, &pending)
+	var (
+		pending    []pendingBrok
+		arbiterLog arbiterSilenceLog
+	)
+	ops, unconfirmedLogs := d.expireHandedAlertsLocked(now, &pending)
 	if d.active {
-		d.noteArbiterSilenceLocked(now)
+		arbiterLog = d.noteArbiterSilenceLocked(now)
 		prevQueued := d.checkHeapCountLocked()
 		d.requeueExpiredCheckLeasesLocked(now)
 		if d.checkHeapCountLocked() > prevQueued {
@@ -657,6 +660,8 @@ func (d *Daemon) tick() {
 	commit := d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
 
+	d.logArbiterSilence(arbiterLog)
+	d.logUnconfirmedAlerts(unconfirmedLogs)
 	d.finishBrokCommit(commit)
 	if d.register == nil {
 		return
@@ -668,118 +673,88 @@ func (d *Daemon) tick() {
 	}
 }
 
-// noteArbiterSilenceLocked logs when the Arbiter stops or resumes contacting this Scheduler.
+type arbiterSilenceLog struct {
+	changed    bool
+	silent     bool
+	since      time.Time
+	alertsHeld bool
+}
+
+// noteArbiterSilenceLocked updates silence tracking when the Arbiter stops or resumes
+// contacting this Scheduler, returning an event to log outside d.mu.
 // Checks go on in the meantime: whether alerts may leave is decided by mayAlertLocked.
-func (d *Daemon) noteArbiterSilenceLocked(now time.Time) {
+func (d *Daemon) noteArbiterSilenceLocked(now time.Time) arbiterSilenceLog {
 	silent := d.arbiterLeaseExpiredLocked(now)
 	if silent == d.arbiterSilent {
-		return
+		return arbiterSilenceLog{}
 	}
 	d.arbiterSilent = silent
 	if !silent {
+		return arbiterSilenceLog{changed: true, silent: false}
+	}
+	return arbiterSilenceLog{
+		changed:    true,
+		silent:     true,
+		since:      time.Unix(0, d.lastArbiterContactNano.Load()).UTC(),
+		alertsHeld: !d.mayAlertLocked(now),
+	}
+}
+
+func (d *Daemon) logArbiterSilence(ev arbiterSilenceLog) {
+	if !ev.changed {
+		return
+	}
+	if !ev.silent {
 		d.logger.Info("arbiter is back")
 		return
 	}
 	d.logger.Warn("no news from the arbiter: checks go on with the last configuration",
-		"since", time.Unix(0, d.lastArbiterContactNano.Load()).UTC(), "alerts_held", !d.mayAlertLocked(now))
+		"since", ev.since, "alerts_held", ev.alertsHeld)
 }
 
 func (d *Daemon) checkFreshnessLocked(now time.Time, pending *[]pendingBrok) {
 	if len(d.freshHosts) == 0 && len(d.freshSvcs) == 0 {
 		return
 	}
-	baseRef := d.activatedAt
-	if baseRef.IsZero() {
-		baseRef = d.startedAt
+	candidates := evaluateFreshnessCandidates(&freshnessEvalInput{
+		now:                  now,
+		activatedAt:          d.activatedAt,
+		startedAt:            d.startedAt,
+		freshHosts:           d.freshHosts,
+		freshSvcs:            d.freshSvcs,
+		hostCfg:              d.hostCfg,
+		hosts:                d.hosts,
+		svcCfg:               d.svcCfg,
+		svcs:                 d.svcs,
+		lastFreshnessTrigger: d.lastFreshnessTrigger,
+		queuedKeys:           d.queuedKeys,
+		inflight:             d.inflight,
+	})
+	if len(candidates) == 0 {
+		return
 	}
-	var inflightBuilt bool
-	var inflightKeys map[checkKey]struct{}
-	isInFlight := func(key checkKey) bool {
-		if len(d.inflight) == 0 {
-			return false
-		}
-		if !inflightBuilt {
-			inflightBuilt = true
-			inflightKeys = make(map[checkKey]struct{}, len(d.inflight))
-			for _, lease := range d.inflight {
-				inflightKeys[makeCheckKey(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc)] = struct{}{}
-			}
-		}
-		_, ok := inflightKeys[key]
-		return ok
-	}
-
 	if d.lastFreshnessTrigger == nil {
 		d.lastFreshnessTrigger = make(map[checkKey]time.Time)
 	}
-	scheduledAny := false
-
-	for _, name := range d.freshHosts {
-		cfg, okC := d.hostCfg[name]
-		st, okS := d.hosts[name]
-		if !okC || !okS || !cfg.CheckFreshness || cfg.FreshnessThreshold <= 0 || cfg.CheckCommand == "" {
-			continue
-		}
-		ref := baseRef
-		if st.LastCheck != nil && !st.LastCheck.IsZero() {
-			ref = *st.LastCheck
-		}
-		if now.Sub(ref) <= cfg.FreshnessThreshold {
-			continue
-		}
-		key := makeCheckKey(domain.ObjectHost, name, "")
-		if last, ok := d.lastFreshnessTrigger[key]; ok && now.Sub(last) < cfg.FreshnessThreshold {
-			continue
-		}
-		if q, ok := d.queuedKeys[key]; ok && !q.dueAt.After(now) {
-			continue
-		}
-		if isInFlight(key) {
-			continue
-		}
-		d.lastFreshnessTrigger[key] = now
-		d.scheduleItemLocked(domain.ObjectHost, name, "", cfg.Realm, now, true)
-		scheduledAny = true
+	for _, c := range candidates {
+		d.lastFreshnessTrigger[c.key] = now
+		d.scheduleItemLocked(c.key.objectType, c.key.hostName, c.key.svcDesc, c.realm, now, true)
 		due := now
-		st.NextCheck = &due
-		st.UpdatedAt = now
-		*pending = append(*pending, d.prepareHostBrokLocked(st, now))
+		if c.key.objectType == domain.ObjectHost {
+			if st := d.hosts[c.key.hostName]; st != nil {
+				st.NextCheck = &due
+				st.UpdatedAt = now
+				*pending = append(*pending, d.prepareHostBrokLocked(st, now))
+			}
+		} else {
+			if st := d.svcs[domain.ServiceKey{HostName: c.key.hostName, Description: c.key.svcDesc}]; st != nil {
+				st.NextCheck = &due
+				st.UpdatedAt = now
+				*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
+			}
+		}
 	}
-
-	for _, sk := range d.freshSvcs {
-		cfg, okC := d.svcCfg[sk]
-		st, okS := d.svcs[sk]
-		if !okC || !okS || cfg.BPRule != "" || !cfg.CheckFreshness || cfg.FreshnessThreshold <= 0 || cfg.CheckCommand == "" {
-			continue
-		}
-		ref := baseRef
-		if st.LastCheck != nil && !st.LastCheck.IsZero() {
-			ref = *st.LastCheck
-		}
-		if now.Sub(ref) <= cfg.FreshnessThreshold {
-			continue
-		}
-		key := makeCheckKey(domain.ObjectService, sk.HostName, sk.Description)
-		if last, ok := d.lastFreshnessTrigger[key]; ok && now.Sub(last) < cfg.FreshnessThreshold {
-			continue
-		}
-		if q, ok := d.queuedKeys[key]; ok && !q.dueAt.After(now) {
-			continue
-		}
-		if isInFlight(key) {
-			continue
-		}
-		d.lastFreshnessTrigger[key] = now
-		d.scheduleItemLocked(domain.ObjectService, sk.HostName, sk.Description, cfg.Realm, now, true)
-		scheduledAny = true
-		due := now
-		st.NextCheck = &due
-		st.UpdatedAt = now
-		*pending = append(*pending, d.prepareServiceBrokLocked(st, now))
-	}
-	if scheduledAny {
-		d.notifyCheckWaitersLocked()
-	}
+	d.notifyCheckWaitersLocked()
 }
 
 func (d *Daemon) baseContext() context.Context {
