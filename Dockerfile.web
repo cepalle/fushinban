@@ -9,16 +9,14 @@ ARG VERSION=dev
 ENV VITE_APP_VERSION=${VERSION}
 RUN npm run build
 
-FROM nginx:1.30-alpine-slim AS runtime
-# The base image can be older than the security fixes of its packages. The entrypoint writes the
-# site configuration to conf.d, as the user of the container.
-RUN apk upgrade --no-cache && \
-    chown -R 101:0 /etc/nginx/conf.d /var/cache/nginx && \
-    chmod -R g+w /etc/nginx/conf.d /var/cache/nginx
+FROM nginxinc/nginx-unprivileged:1.30-alpine-slim AS runtime
+# The base image is rebuilt less often than fixes come out: take the latest nginx and Alpine packages.
+USER root
+RUN echo "@nginx https://nginx.org/packages/alpine/v$(cut -d. -f1,2 /etc/alpine-release)/main" >> /etc/apk/repositories && \
+    apk upgrade --no-cache && apk add --no-cache --upgrade nginx@nginx
 ENV API_UPSTREAM=shinken:8090
 ENV NGINX_ENVSUBST_FILTER=^API_UPSTREAM$
 COPY --from=builder --chown=101:101 /web/dist /usr/share/nginx/html
-COPY web/nginx-main.conf /etc/nginx/nginx.conf
 COPY --chown=101:101 web/nginx-security-headers.conf /etc/nginx/security-headers.conf
 COPY --chown=101:101 web/nginx.conf /etc/nginx/templates/default.conf.template
 USER 101
