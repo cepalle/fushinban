@@ -418,6 +418,7 @@ func (d *Daemon) cmdScheduleDowntimeLocked(cmd domain.ExternalCommand, now time.
 		CreatedAt:   now,
 	}
 	d.downtimes[dt.ID] = dt
+	d.noteDowntimesPeakLocked()
 	d.hasActiveDowntime = true
 	*pending = append(*pending, pendingBrok{typ: domain.BrokDowntime, ts: now, payload: dt})
 	d.refreshDowntimesLocked(now, pending)
@@ -491,6 +492,7 @@ func (d *Daemon) addHostAndSvcDowntimesLocked(baseID, hostName, author, comment 
 			CreatedAt:  now,
 		}
 		d.downtimes[hostDT.ID] = hostDT
+		d.noteDowntimesPeakLocked()
 		*pending = append(*pending, pendingBrok{typ: domain.BrokDowntime, ts: now, payload: hostDT})
 		created = true
 	}
@@ -509,6 +511,7 @@ func (d *Daemon) addHostAndSvcDowntimesLocked(baseID, hostName, author, comment 
 				CreatedAt:   now,
 			}
 			d.downtimes[svcDT.ID] = svcDT
+			d.noteDowntimesPeakLocked()
 			*pending = append(*pending, pendingBrok{typ: domain.BrokDowntime, ts: now, payload: svcDT})
 			created = true
 		}

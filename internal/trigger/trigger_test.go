@@ -469,3 +469,24 @@ func TestEvaluate_AddMetricUpdatesPerfdataRaw(t *testing.T) {
 		t.Fatalf("PerfdataRaw from empty = %q, want %q", outEmpty.PerfdataRaw, wantEmpty)
 	}
 }
+
+func TestTriggerCache_LazyInit(t *testing.T) {
+	c := newTriggerCache(maxTriggerCacheSize)
+	if c.items != nil || c.order != nil {
+		t.Fatalf("expected lazy nil items/order on unused triggerCache, got items=%v order=%v", c.items != nil, c.order != nil)
+	}
+	if c.len() != 0 {
+		t.Fatalf("expected len() == 0 on unused triggerCache, got %d", c.len())
+	}
+	tr := domain.Trigger{
+		Name:      "lazy-1",
+		Condition: `state == CRITICAL`,
+		Action:    ActionSetExitCode,
+		Value:     "1",
+		Enabled:   true,
+	}
+	ct := c.getOrCompile(tr)
+	if ct == nil || c.len() != 1 {
+		t.Fatalf("expected lazy init to compile and cache trigger, ct=%v len=%d", ct != nil, c.len())
+	}
+}

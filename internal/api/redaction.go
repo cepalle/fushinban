@@ -218,6 +218,7 @@ func redactCommentsForRole(items []domain.Comment, role string) []domain.Comment
 	})
 }
 
+// redactStreamValue mutates freshly json.Unmarshal'd stream event payloads in place.
 func redactStreamValue(key string, v any) any {
 	lk := strings.ToLower(strings.TrimSpace(key))
 	if lk == "check_command" || lk == "event_handler" {
@@ -227,17 +228,16 @@ func redactStreamValue(key string, v any) any {
 	}
 	if lk == "custom_vars" {
 		if m, ok := v.(map[string]any); ok {
-			cp := make(map[string]any, len(m))
 			for mk, mv := range m {
-				if isSecretKey(mk) || strings.HasPrefix(strings.ToUpper(strings.TrimSpace(mk)), "$USER") {
-					cp[mk] = "[REDACTED]"
+				if isSecretVarKey(mk) {
+					m[mk] = "[REDACTED]"
 				} else if s, ok := mv.(string); ok {
-					cp[mk] = redactSecretString(s)
+					m[mk] = redactSecretString(s)
 				} else {
-					cp[mk] = redactStreamValue(mk, mv)
+					m[mk] = redactStreamValue(mk, mv)
 				}
 			}
-			return cp
+			return m
 		}
 	}
 	if isSecretKey(key) {
@@ -245,17 +245,15 @@ func redactStreamValue(key string, v any) any {
 	}
 	switch val := v.(type) {
 	case map[string]any:
-		cp := make(map[string]any, len(val))
 		for k, item := range val {
-			cp[k] = redactStreamValue(k, item)
+			val[k] = redactStreamValue(k, item)
 		}
-		return cp
+		return val
 	case []any:
-		cp := make([]any, len(val))
 		for i, item := range val {
-			cp[i] = redactStreamValue("", item)
+			val[i] = redactStreamValue("", item)
 		}
-		return cp
+		return val
 	case string:
 		return redactSecretString(val)
 	default:
@@ -263,6 +261,7 @@ func redactStreamValue(key string, v any) any {
 	}
 }
 
+// redactStreamValueForOperator mutates freshly json.Unmarshal'd stream event payloads in place.
 func redactStreamValueForOperator(key string, v any) any {
 	lk := strings.ToLower(strings.TrimSpace(key))
 	if lk == "check_command" || lk == "event_handler" {
@@ -272,26 +271,24 @@ func redactStreamValueForOperator(key string, v any) any {
 	}
 	if lk == "user_macros" {
 		if m, ok := v.(map[string]any); ok {
-			cp := make(map[string]any, len(m))
 			for mk := range m {
-				cp[mk] = "[REDACTED]"
+				m[mk] = "[REDACTED]"
 			}
-			return cp
+			return m
 		}
 	}
 	if lk == "custom_vars" {
 		if m, ok := v.(map[string]any); ok {
-			cp := make(map[string]any, len(m))
 			for mk, mv := range m {
 				if isSecretVarKey(mk) {
-					cp[mk] = "[REDACTED]"
+					m[mk] = "[REDACTED]"
 				} else if s, ok := mv.(string); ok {
-					cp[mk] = redactSecretString(s)
+					m[mk] = redactSecretString(s)
 				} else {
-					cp[mk] = redactStreamValueForOperator(mk, mv)
+					m[mk] = redactStreamValueForOperator(mk, mv)
 				}
 			}
-			return cp
+			return m
 		}
 	}
 	if isSecretVarKey(key) {
@@ -299,17 +296,15 @@ func redactStreamValueForOperator(key string, v any) any {
 	}
 	switch val := v.(type) {
 	case map[string]any:
-		cp := make(map[string]any, len(val))
 		for k, item := range val {
-			cp[k] = redactStreamValueForOperator(k, item)
+			val[k] = redactStreamValueForOperator(k, item)
 		}
-		return cp
+		return val
 	case []any:
-		cp := make([]any, len(val))
 		for i, item := range val {
-			cp[i] = redactStreamValueForOperator("", item)
+			val[i] = redactStreamValueForOperator("", item)
 		}
-		return cp
+		return val
 	default:
 		return v
 	}
@@ -461,9 +456,70 @@ func redactConfigValue(key string, v any) any {
 			if err := json.Unmarshal(raw, &normalized); err != nil {
 				return "[REDACTED]"
 			}
-			return redactConfigValue("", normalized)
+			return redactConfigValueInPlace("", normalized)
 		default:
 			return val
 		}
+	}
+}
+
+// redactConfigValueInPlace mutates a freshly json.Unmarshal'd config object tree in place
+// without cloning every nested map and slice. Callers passing shared maps/slices must use
+// redactConfigValue instead.
+func redactConfigValueInPlace(key string, v any) any {
+	if strings.EqualFold(key, "user_macros") {
+		if m, ok := v.(map[string]any); ok {
+			for mk := range m {
+				m[mk] = "[REDACTED]"
+			}
+			return m
+		}
+	}
+	if strings.EqualFold(key, "custom_vars") {
+		if m, ok := v.(map[string]any); ok {
+			for mk, mv := range m {
+				if isSecretVarKey(mk) {
+					m[mk] = "[REDACTED]"
+				} else if s, ok := mv.(string); ok {
+					m[mk] = redactSecretString(s)
+				} else {
+					m[mk] = redactConfigValueInPlace(mk, mv)
+				}
+			}
+			return m
+		}
+	}
+	if isSecretKey(key) {
+		return "[REDACTED]"
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		for k, item := range val {
+			val[k] = redactConfigValueInPlace(k, item)
+		}
+		return val
+	case []any:
+		redactNext := false
+		for i, item := range val {
+			if s, ok := item.(string); ok {
+				if redactNext {
+					val[i] = "[REDACTED]"
+					redactNext = false
+					continue
+				}
+				val[i] = redactSecretString(s)
+				if redact.IsSecretFlagArg(s) {
+					redactNext = true
+				}
+			} else {
+				redactNext = false
+				val[i] = redactConfigValueInPlace("", item)
+			}
+		}
+		return val
+	case string:
+		return redactSecretString(val)
+	default:
+		return v
 	}
 }

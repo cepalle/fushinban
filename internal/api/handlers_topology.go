@@ -96,7 +96,7 @@ func parseImpactGraphParams(r *http.Request) (rootParam string, radius, maxNodes
 	return rootParam, radius, maxNodes, ""
 }
 
-func buildImpactGraphDTOs(hosts []domain.HostStatus, services []domain.ServiceStatus, edges []graph.Edge) ([]impactNodeDTO, map[string]int, []impactEdgeDTO) {
+func buildImpactNodeDTOs(hosts []domain.HostStatus, services []domain.ServiceStatus) ([]impactNodeDTO, map[string]int) {
 	nodes := make([]impactNodeDTO, 0, len(hosts)+len(services))
 	nodeIndex := make(map[string]int, len(hosts)+len(services))
 	for _, h := range hosts {
@@ -133,27 +133,55 @@ func buildImpactGraphDTOs(hosts []domain.HostStatus, services []domain.ServiceSt
 			Realm:                   svc.Realm,
 		})
 	}
-	edgeList := make([]impactEdgeDTO, 0, len(edges))
+	return nodes, nodeIndex
+}
+
+func buildImpactAdjacency(edges []graph.Edge) map[string][]string {
+	adj := make(map[string][]string, len(edges))
 	for _, e := range edges {
-		edgeList = append(edgeList, impactEdgeDTO{
+		from := impactEdgeNodeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc)
+		to := impactEdgeNodeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc)
+		adj[from] = append(adj[from], to)
+		adj[to] = append(adj[to], from)
+	}
+	return adj
+}
+
+func filterGraphEdgesByNodes(edges []graph.Edge, kept []impactNodeDTO) []impactEdgeDTO {
+	if len(edges) == 0 || len(kept) == 0 {
+		return []impactEdgeDTO{}
+	}
+	type svcKey struct {
+		host string
+		svc  string
+	}
+	keptHosts := make(map[string]struct{}, len(kept))
+	keptSvcs := make(map[svcKey]struct{})
+	for _, n := range kept {
+		if n.ObjectType == "service" {
+			keptSvcs[svcKey{host: n.HostName, svc: n.ServiceDesc}] = struct{}{}
+		} else {
+			keptHosts[n.HostName] = struct{}{}
+		}
+	}
+	hasNode := func(n graph.GraphNodeID) bool {
+		if string(n.ObjectType) == "service" {
+			_, ok := keptSvcs[svcKey{host: n.HostName, svc: n.ServiceDesc}]
+			return ok
+		}
+		_, ok := keptHosts[n.HostName]
+		return ok
+	}
+	filtered := make([]impactEdgeDTO, 0)
+	for _, e := range edges {
+		if !hasNode(e.From) || !hasNode(e.To) {
+			continue
+		}
+		filtered = append(filtered, impactEdgeDTO{
 			From: impactEdgeNodeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc),
 			To:   impactEdgeNodeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc),
 			Kind: e.Kind,
 		})
-	}
-	return nodes, nodeIndex, edgeList
-}
-
-func filterEdgesByNodes(edgeList []impactEdgeDTO, kept []impactNodeDTO) []impactEdgeDTO {
-	keptSet := make(map[string]bool, len(kept))
-	for _, n := range kept {
-		keptSet[n.ID] = true
-	}
-	filtered := make([]impactEdgeDTO, 0)
-	for _, e := range edgeList {
-		if keptSet[e.From] && keptSet[e.To] {
-			filtered = append(filtered, e)
-		}
 	}
 	return filtered
 }
@@ -176,16 +204,11 @@ func selectRootedImpactSubgraph(
 	radius, maxNodes int,
 	nodes []impactNodeDTO,
 	nodeIndex map[string]int,
-	edgeList []impactEdgeDTO,
-) ([]impactNodeDTO, []impactEdgeDTO, bool) {
+	adj map[string][]string,
+) ([]impactNodeDTO, bool) {
 	rootID, ok := resolveImpactRootID(rootParam, nodeIndex)
 	if !ok {
-		return []impactNodeDTO{}, []impactEdgeDTO{}, false
-	}
-	adj := make(map[string][]string, len(edgeList))
-	for _, e := range edgeList {
-		adj[e.From] = append(adj[e.From], e.To)
-		adj[e.To] = append(adj[e.To], e.From)
+		return []impactNodeDTO{}, false
 	}
 	type bfsItem struct {
 		id    string
@@ -220,10 +243,10 @@ func selectRootedImpactSubgraph(
 	if len(queue) > 0 && len(kept) >= maxNodes {
 		truncated = true
 	}
-	return kept, filterEdgesByNodes(edgeList, kept), truncated
+	return kept, truncated
 }
 
-func truncateUnrootedImpactGraph(maxNodes int, nodes []impactNodeDTO, edgeList []impactEdgeDTO) ([]impactNodeDTO, []impactEdgeDTO) {
+func truncateUnrootedImpactGraph(maxNodes int, nodes []impactNodeDTO) []impactNodeDTO {
 	// Prioritize active problems and impacted nodes when truncating large graphs.
 	kept := make([]impactNodeDTO, 0, maxNodes)
 	for _, n := range nodes {
@@ -238,7 +261,7 @@ func truncateUnrootedImpactGraph(maxNodes int, nodes []impactNodeDTO, edgeList [
 			}
 		}
 	}
-	return kept, filterEdgesByNodes(edgeList, kept)
+	return kept
 }
 
 type impactGraphPayload struct {
@@ -272,23 +295,28 @@ func (s *Server) computeImpactGraph(ctx context.Context, reqID, rootParam string
 	if err != nil {
 		return impactGraphPayload{}, err
 	}
-	if rootParam != "" && len(edges) > 0 && len(hosts)+len(services) < fetchLimit {
-		hosts, services, err = s.expandRootedSubgraphFromEdges(ctx, rootParam, radius, fetchLimit, edges, hosts, services)
-		if err != nil {
-			return impactGraphPayload{}, err
+	var adj map[string][]string
+	if rootParam != "" && len(edges) > 0 {
+		adj = buildImpactAdjacency(edges)
+		if len(hosts)+len(services) < fetchLimit {
+			hosts, services, err = s.expandRootedSubgraphFromEdges(ctx, rootParam, radius, fetchLimit, adj, hosts, services)
+			if err != nil {
+				return impactGraphPayload{}, err
+			}
 		}
 	}
 
-	nodes, nodeIndex, edgeList := buildImpactGraphDTOs(hosts, services, edges)
+	nodes, nodeIndex := buildImpactNodeDTOs(hosts, services)
 	totalNodes := len(nodes)
 
 	truncated := false
 	if rootParam != "" {
-		nodes, edgeList, truncated = selectRootedImpactSubgraph(rootParam, radius, maxNodes, nodes, nodeIndex, edgeList)
+		nodes, truncated = selectRootedImpactSubgraph(rootParam, radius, maxNodes, nodes, nodeIndex, adj)
 	} else if len(nodes) > maxNodes {
 		truncated = true
-		nodes, edgeList = truncateUnrootedImpactGraph(maxNodes, nodes, edgeList)
+		nodes = truncateUnrootedImpactGraph(maxNodes, nodes)
 	}
+	edgeList := filterGraphEdgesByNodes(edges, nodes)
 
 	resp := map[string]any{
 		"nodes": nodes,
@@ -348,7 +376,7 @@ func (s *Server) expandRootedSubgraphFromEdges(
 	ctx context.Context,
 	rootParam string,
 	radius, maxNodes int,
-	edges []graph.Edge,
+	adj map[string][]string,
 	hosts []domain.HostStatus,
 	services []domain.ServiceStatus,
 ) ([]domain.HostStatus, []domain.ServiceStatus, error) {
@@ -359,13 +387,6 @@ func (s *Server) expandRootedSubgraphFromEdges(
 	haveSvc := make(map[string]bool, len(services))
 	for _, svc := range services {
 		haveSvc[svc.HostName+"/"+svc.Description] = true
-	}
-	adj := make(map[string][]string, len(edges))
-	for _, e := range edges {
-		from := impactEdgeNodeID(string(e.From.ObjectType), e.From.HostName, e.From.ServiceDesc)
-		to := impactEdgeNodeID(string(e.To.ObjectType), e.To.HostName, e.To.ServiceDesc)
-		adj[from] = append(adj[from], to)
-		adj[to] = append(adj[to], from)
 	}
 	rootID := rootParam
 	if _, ok := adj[rootID]; !ok {
@@ -499,13 +520,14 @@ func extractContactNames(raw any) []string {
 	return names
 }
 
-// configSnapshot caches a compiled Arbiter config object map keyed by config hash,
-// lazily redacting and serializing admin, non-admin, and contacts projections at most once.
+// configSnapshot caches a compiled Arbiter config snapshot keyed by config hash.
+// Admin and contacts JSON bodies are serialized eagerly on creation so the large raw
+// objs map graph can be released immediately; redacted JSON is computed lazily from
+// adminBody by unmarshaling and redacting in place.
 type configSnapshot struct {
 	hash string
-	objs map[string]any
+	objs map[string]any // cleared to nil immediately after eager serialization in newConfigSnapshot
 
-	adminOnce sync.Once
 	adminBody []byte
 	adminErr  error
 
@@ -513,29 +535,39 @@ type configSnapshot struct {
 	redactedBody []byte
 	redactedErr  error
 
-	contactsOnce sync.Once
 	contactsBody []byte
 	contactsErr  error
 }
 
+func newConfigSnapshot(hash string, objs map[string]any) *configSnapshot {
+	snap := &configSnapshot{hash: hash}
+	snap.adminBody, snap.adminErr = json.Marshal(objs)
+	snap.contactsBody, snap.contactsErr = json.Marshal(extractContactNames(objs["contacts"]))
+	snap.objs = nil
+	return snap
+}
+
 func (c *configSnapshot) marshalAdmin() ([]byte, error) {
-	c.adminOnce.Do(func() {
-		c.adminBody, c.adminErr = json.Marshal(c.objs)
-	})
 	return c.adminBody, c.adminErr
 }
 
 func (c *configSnapshot) marshalRedacted() ([]byte, error) {
 	c.redactedOnce.Do(func() {
-		c.redactedBody, c.redactedErr = json.Marshal(redactConfigValue("", c.objs))
+		if c.adminErr != nil {
+			c.redactedErr = c.adminErr
+			return
+		}
+		var parsed any
+		if err := json.Unmarshal(c.adminBody, &parsed); err != nil {
+			c.redactedErr = err
+			return
+		}
+		c.redactedBody, c.redactedErr = json.Marshal(redactConfigValueInPlace("", parsed))
 	})
 	return c.redactedBody, c.redactedErr
 }
 
 func (c *configSnapshot) marshalContacts() ([]byte, error) {
-	c.contactsOnce.Do(func() {
-		c.contactsBody, c.contactsErr = json.Marshal(extractContactNames(c.objs["contacts"]))
-	})
 	return c.contactsBody, c.contactsErr
 }
 
@@ -572,7 +604,8 @@ func (s *Server) getConfigSnapshot(ctx context.Context) (*configSnapshot, error)
 		if err != nil {
 			return nil, err
 		}
-		snap := &configSnapshot{hash: configHash, objs: objs}
+		snap := newConfigSnapshot(configHash, objs)
+		objs = nil
 		if configHash != "" {
 			s.configSnapMu.Lock()
 			s.configSnap = snap

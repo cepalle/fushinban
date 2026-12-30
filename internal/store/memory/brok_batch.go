@@ -916,6 +916,7 @@ func (t *lockedBrokTarget) UpsertComment(_ context.Context, c domain.Comment) er
 }
 
 func (t *lockedBrokTarget) DeleteComment(_ context.Context, id string) error {
+	observeMapPeak(len(t.s.comments), &t.s.peakComments)
 	delete(t.s.comments, id)
 	return nil
 }
@@ -931,11 +932,7 @@ func (t *lockedBrokTarget) UpsertDaemon(_ context.Context, d domain.DaemonInfo) 
 }
 
 func (t *lockedBrokTarget) SaveConfigSnapshot(_ context.Context, snap domain.ConfigSnapshot) error {
-	snap.ID = t.s.nextID.Add(1)
-	if snap.LoadedAt.IsZero() {
-		snap.LoadedAt = t.now
-	}
-	t.s.snapshots = append(t.s.snapshots, snap)
+	t.s.saveConfigSnapshotLocked(snap, t.now)
 	return nil
 }
 

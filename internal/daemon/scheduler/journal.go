@@ -134,8 +134,15 @@ func readJournal(r io.Reader) (left []journalRecord, torn bool, err error) {
 			} else {
 				switch {
 				case rec.Dispatch != nil:
-					if byID[rec.Dispatch.ID] == nil {
+					if prev := byID[rec.Dispatch.ID]; prev == nil {
 						order = append(order, rec.Dispatch.ID)
+					} else if prev.Dispatch != nil {
+						if rec.Dispatch.HostStatus == nil {
+							rec.Dispatch.HostStatus = prev.Dispatch.HostStatus
+						}
+						if rec.Dispatch.ServiceStatus == nil {
+							rec.Dispatch.ServiceStatus = prev.Dispatch.ServiceStatus
+						}
 					}
 					byID[rec.Dispatch.ID] = &journalRecord{Dispatch: rec.Dispatch, Status: domain.OutboxDispatched, Attempt: rec.Dispatch.Attempts}
 				case byID[rec.ID] != nil:
@@ -168,26 +175,23 @@ func encodeJournalRecords(records []journalRecord) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func encodeFoldedJournalRecords(records []journalRecord) ([]byte, error) {
+func encodeFoldedJournalRecord(rec journalRecord) ([]byte, error) {
+	if rec.Dispatch == nil {
+		return nil, nil
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
-	for i := range records {
-		rec := records[i]
-		if rec.Dispatch == nil {
-			continue
-		}
-		if err := enc.Encode(journalRecord{Dispatch: rec.Dispatch}); err != nil {
+	if err := enc.Encode(journalRecord{Dispatch: rec.Dispatch}); err != nil {
+		return nil, err
+	}
+	if rec.Status != "" && rec.Status != domain.OutboxDispatched {
+		if err := enc.Encode(journalRecord{
+			ID:      rec.Dispatch.ID,
+			Status:  rec.Status,
+			Attempt: rec.Attempt,
+			Error:   rec.Error,
+		}); err != nil {
 			return nil, err
-		}
-		if rec.Status != "" && rec.Status != domain.OutboxDispatched {
-			if err := enc.Encode(journalRecord{
-				ID:      rec.Dispatch.ID,
-				Status:  rec.Status,
-				Attempt: rec.Attempt,
-				Error:   rec.Error,
-			}); err != nil {
-				return nil, err
-			}
 		}
 	}
 	return buf.Bytes(), nil
@@ -244,45 +248,78 @@ func (j *alertJournal) compactLocked(extra []journalRecord) error {
 		return err
 	}
 
-	compacted, err := encodeFoldedJournalRecords(folded)
-	if err != nil {
-		return err
+	encoded := make([][]byte, len(folded))
+	var totalBytes int64
+	for i, rec := range folded {
+		b, encErr := encodeFoldedJournalRecord(rec)
+		if encErr != nil {
+			return encErr
+		}
+		encoded[i] = b
+		totalBytes += int64(len(b))
 	}
-	if j.maxBytes > 0 && int64(len(compacted)) > j.maxBytes {
+
+	var compacted []byte
+	if j.maxBytes <= 0 || totalBytes <= j.maxBytes {
+		var buf bytes.Buffer
+		buf.Grow(int(totalBytes))
+		for _, b := range encoded {
+			buf.Write(b)
+		}
+		compacted = buf.Bytes()
+	} else {
 		// Drop oldest terminal records first while retaining active/unconfirmed dispatches.
-		nonTerminal := make([]journalRecord, 0, len(folded))
-		terminal := make([]journalRecord, 0, len(folded))
-		for _, rec := range folded {
+		nonTerminal := make([][]byte, 0, len(folded))
+		terminal := make([][]byte, 0, len(folded))
+		var nonTermBytes int64
+		for i, rec := range folded {
+			b := encoded[i]
+			if len(b) == 0 {
+				continue
+			}
 			if rec.Status == domain.OutboxDelivered || rec.Status == domain.OutboxDeadLetter {
-				terminal = append(terminal, rec)
+				terminal = append(terminal, b)
 			} else {
-				nonTerminal = append(nonTerminal, rec)
+				nonTerminal = append(nonTerminal, b)
+				nonTermBytes += int64(len(b))
 			}
 		}
-		kept := nonTerminal
-		for i := len(terminal) - 1; i >= 0; i-- {
-			candidate := append([]journalRecord{terminal[i]}, kept...)
-			enc, encErr := encodeFoldedJournalRecords(candidate)
-			if encErr != nil || int64(len(enc)) > j.maxBytes {
-				break
-			}
-			kept = candidate
-			compacted = enc
-		}
-		if len(kept) == len(nonTerminal) {
-			compacted, err = encodeFoldedJournalRecords(nonTerminal)
-			if err != nil {
-				return err
-			}
-			// Hard size bound: if even nonTerminal exceeds maxBytes, retain the newest tail.
-			for len(nonTerminal) > 1 && int64(len(compacted)) > j.maxBytes {
-				nonTerminal = nonTerminal[1:]
-				compacted, err = encodeFoldedJournalRecords(nonTerminal)
-				if err != nil {
-					return err
+
+		var (
+			selectedTerm [][]byte
+			selectedNon  = nonTerminal
+			finalBytes   = nonTermBytes
+		)
+		if nonTermBytes <= j.maxBytes {
+			termStart := len(terminal)
+			for i := len(terminal) - 1; i >= 0; i-- {
+				sz := int64(len(terminal[i]))
+				if finalBytes+sz > j.maxBytes {
+					break
 				}
+				finalBytes += sz
+				termStart = i
 			}
+			selectedTerm = terminal[termStart:]
+		} else {
+			// Hard size bound: if even nonTerminal exceeds maxBytes, retain the newest tail.
+			start := 0
+			for len(selectedNon)-start > 1 && finalBytes > j.maxBytes {
+				finalBytes -= int64(len(selectedNon[start]))
+				start++
+			}
+			selectedNon = selectedNon[start:]
 		}
+
+		var buf bytes.Buffer
+		buf.Grow(int(finalBytes))
+		for _, b := range selectedTerm {
+			buf.Write(b)
+		}
+		for _, b := range selectedNon {
+			buf.Write(b)
+		}
+		compacted = buf.Bytes()
 	}
 
 	tmpPath := j.path + ".compact.tmp"

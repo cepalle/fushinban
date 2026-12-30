@@ -239,6 +239,7 @@ func (r *alertRegister) compactOpsLocked(limit int, journalSafe bool) {
 		}
 		out = append(out, op)
 	}
+	clear(r.ops[len(out):])
 	r.ops = out
 	if len(r.ops) <= limit {
 		return
@@ -255,6 +256,7 @@ func (r *alertRegister) compactOpsLocked(limit int, journalSafe bool) {
 		}
 		out = append(out, op)
 	}
+	clear(r.ops[len(out):])
 	r.ops = out
 	if len(r.ops) <= limit {
 		return
@@ -272,6 +274,7 @@ func (r *alertRegister) compactOpsLocked(limit int, journalSafe bool) {
 			}
 			out = append(out, op)
 		}
+		clear(r.ops[len(out):])
 		r.ops = out
 		if len(r.ops) <= limit {
 			return

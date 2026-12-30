@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -1097,9 +1096,11 @@ func (d *Daemon) updateHostRoute(hostName, schedURL string) {
 }
 
 func (d *Daemon) rebuildRoutingSnapshotLocked() {
-	routesCopy := make(map[string]string, len(d.hostRoutes))
-	for k, v := range d.hostRoutes {
-		routesCopy[k] = v
+	routes := d.hostRoutes
+	if routes == nil {
+		if prev := d.routes.Load(); prev != nil {
+			routes = prev.hostRoutes
+		}
 	}
 	seen := make(map[string]struct{}, len(d.schedulers))
 	activeURLs := make([]string, 0, len(d.schedulers))
@@ -1120,7 +1121,7 @@ func (d *Daemon) rebuildRoutingSnapshotLocked() {
 		}
 	}
 	snap := &routingSnapshot{
-		hostRoutes:   routesCopy,
+		hostRoutes:   routes,
 		activeScheds: activeURLs,
 		schedEpochs:  schedEpochs,
 	}
@@ -1199,7 +1200,9 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	d.configHash = req.ConfigHash
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	if req.Peers.HostRoutes != nil {
-		d.hostRoutes = maps.Clone(req.Peers.HostRoutes)
+		d.hostRoutes = req.Peers.HostRoutes
+	} else if prev := d.routes.Load(); prev != nil && prev.hostRoutes != nil {
+		d.hostRoutes = prev.hostRoutes
 	}
 	d.rebuildRoutingSnapshotLocked()
 	d.mu.Unlock()

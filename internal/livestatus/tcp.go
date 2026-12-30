@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -19,59 +20,67 @@ import (
 )
 
 const (
-	defaultListenAddr     = "127.0.0.1:6557"
-	defaultReadTimeout    = 15 * time.Second
-	defaultWriteTimeout   = 15 * time.Second
-	defaultMaxQuerySize   = 64 * 1024
-	defaultMaxConnections = 512
-	defaultMaxConnsPerIP  = 32
-	defaultTCPRole        = "viewer"
+	defaultListenAddr        = "127.0.0.1:6557"
+	defaultReadTimeout       = 15 * time.Second
+	defaultWriteTimeout      = 15 * time.Second
+	defaultMaxQuerySize      = 64 * 1024
+	defaultMaxConnections    = 512
+	defaultMaxConnsPerIP     = 32
+	defaultMaxConnLifetime   = 5 * time.Minute
+	defaultMaxQueriesPerConn = 1000
+	defaultTCPRole           = "viewer"
 )
 
 // TCPServerOptions configures a TCPServer via NewTCPServer.
 type TCPServerOptions struct {
-	ListenAddr     string
-	Store          QueryStore
-	Logger         *slog.Logger
-	ReadTimeout    time.Duration
-	WriteTimeout   time.Duration
-	MaxQuerySize   int
-	MaxConnections int
-	MaxConnsPerIP  int
-	Role           string
-	TLSConfig      *tls.Config
-	AllowedCIDRs   []netip.Prefix
+	ListenAddr        string
+	Store             QueryStore
+	Logger            *slog.Logger
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	MaxQuerySize      int
+	MaxConnections    int
+	MaxConnsPerIP     int
+	MaxConnLifetime   time.Duration
+	MaxQueriesPerConn int
+	Role              string
+	TLSConfig         *tls.Config
+	AllowedCIDRs      []netip.Prefix
 }
 
 // TCPServer serves the native Nagios/MK-Livestatus TCP protocol over a TCP (or TLS) socket.
 type TCPServer struct {
-	ListenAddr     string
-	Store          QueryStore
-	Logger         *slog.Logger
-	ReadTimeout    time.Duration
-	WriteTimeout   time.Duration
-	MaxQuerySize   int
-	MaxConnections int
-	MaxConnsPerIP  int
-	Role           string
-	TLSConfig      *tls.Config
-	AllowedCIDRs   []netip.Prefix
+	ListenAddr        string
+	Store             QueryStore
+	Logger            *slog.Logger
+	ReadTimeout       time.Duration
+	WriteTimeout      time.Duration
+	MaxQuerySize      int
+	MaxConnections    int
+	MaxConnsPerIP     int
+	MaxConnLifetime   time.Duration
+	MaxQueriesPerConn int
+	Role              string
+	TLSConfig         *tls.Config
+	AllowedCIDRs      []netip.Prefix
 }
 
 // NewTCPServer constructs a TCPServer from TCPServerOptions.
 func NewTCPServer(opts TCPServerOptions) *TCPServer {
 	return &TCPServer{
-		ListenAddr:     opts.ListenAddr,
-		Store:          opts.Store,
-		Logger:         opts.Logger,
-		ReadTimeout:    opts.ReadTimeout,
-		WriteTimeout:   opts.WriteTimeout,
-		MaxQuerySize:   opts.MaxQuerySize,
-		MaxConnections: opts.MaxConnections,
-		MaxConnsPerIP:  opts.MaxConnsPerIP,
-		Role:           opts.Role,
-		TLSConfig:      opts.TLSConfig,
-		AllowedCIDRs:   append([]netip.Prefix(nil), opts.AllowedCIDRs...),
+		ListenAddr:        opts.ListenAddr,
+		Store:             opts.Store,
+		Logger:            opts.Logger,
+		ReadTimeout:       opts.ReadTimeout,
+		WriteTimeout:      opts.WriteTimeout,
+		MaxQuerySize:      opts.MaxQuerySize,
+		MaxConnections:    opts.MaxConnections,
+		MaxConnsPerIP:     opts.MaxConnsPerIP,
+		MaxConnLifetime:   opts.MaxConnLifetime,
+		MaxQueriesPerConn: opts.MaxQueriesPerConn,
+		Role:              opts.Role,
+		TLSConfig:         opts.TLSConfig,
+		AllowedCIDRs:      append([]netip.Prefix(nil), opts.AllowedCIDRs...),
 	}
 }
 
@@ -274,6 +283,17 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 	}
 }
 
+func writeLivestatusResponse(conn net.Conn, statusCode int, body []byte, fixed16 bool) error {
+	if !fixed16 {
+		_, err := conn.Write(body)
+		return err
+	}
+	header := []byte(fmt.Sprintf("%3d %11d\n", statusCode, len(body)))
+	bufs := net.Buffers{header, body}
+	_, err := bufs.WriteTo(conn)
+	return err
+}
+
 func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.Logger) {
 	readTimeout := s.ReadTimeout
 	if readTimeout <= 0 {
@@ -287,15 +307,40 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.
 	if maxQuerySize <= 0 {
 		maxQuerySize = defaultMaxQuerySize
 	}
+	maxConnLifetime := s.MaxConnLifetime
+	if maxConnLifetime <= 0 {
+		maxConnLifetime = defaultMaxConnLifetime
+	}
+	maxQueriesPerConn := s.MaxQueriesPerConn
+	if maxQueriesPerConn <= 0 {
+		maxQueriesPerConn = defaultMaxQueriesPerConn
+	}
 	role := strings.TrimSpace(s.Role)
 	if role == "" {
 		role = defaultTCPRole
 	}
 
+	lifetimeDeadline := time.Now().Add(maxConnLifetime)
+	boundedDeadline := func(timeout time.Duration) (time.Time, bool) {
+		now := time.Now()
+		if !now.Before(lifetimeDeadline) {
+			return time.Time{}, false
+		}
+		dl := now.Add(timeout)
+		if lifetimeDeadline.Before(dl) {
+			dl = lifetimeDeadline
+		}
+		return dl, true
+	}
+
 	// Explicitly bound TLS handshake under readTimeout in the per-connection goroutine
 	// so stalled/non-TLS clients release their slot promptly.
 	if tlsConn, ok := conn.(*tls.Conn); ok {
-		hsCtx, cancel := context.WithTimeout(ctx, readTimeout)
+		hsDL, okDL := boundedDeadline(readTimeout)
+		if !okDL {
+			return
+		}
+		hsCtx, cancel := context.WithDeadline(ctx, hsDL)
 		err := tlsConn.HandshakeContext(hsCtx)
 		cancel()
 		if err != nil {
@@ -310,17 +355,24 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.
 	// across KeepAlive boundaries corrupts the byte budget. readQueryBlock enforces
 	// maxQuerySize independently per request using bounded line-by-line reads.
 	reader := bufio.NewReaderSize(conn, 8192)
-	for {
+	for queryCount := 0; queryCount < maxQueriesPerConn; {
 		if ctx.Err() != nil {
 			return
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		readDL, okDL := boundedDeadline(readTimeout)
+		if !okDL {
+			return
+		}
+		_ = conn.SetReadDeadline(readDL)
 
 		rawQuery, hitEOF, err := readQueryBlock(reader, maxQuerySize)
 		if err != nil {
 			if errors.Is(err, errQueryTooLarge) {
-				_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-				_, _ = conn.Write(FormatError(http.StatusBadRequest, err.Error(), true)) //nolint:errcheck // best-effort error response before closing oversized request
+				if writeDL, okW := boundedDeadline(writeTimeout); okW {
+					_ = conn.SetWriteDeadline(writeDL)
+					code, body := formatErrorParts(http.StatusBadRequest, err.Error())
+					_ = writeLivestatusResponse(conn, code, body, true) //nolint:errcheck // best-effort error response before closing oversized request
+				}
 				return
 			}
 			// Idle timeout or client closed cleanly.
@@ -335,31 +387,40 @@ func (s *TCPServer) handleConn(ctx context.Context, conn net.Conn, logger *slog.
 			}
 			continue
 		}
+		queryCount++
 
 		reqCtx, cancel := context.WithTimeout(ctx, readTimeout)
 		res, execErr := ExecuteWithOptions(reqCtx, s.Store, rawQuery, ExecuteOptions{Role: role})
 		cancel()
 
 		var (
-			resp      []byte
-			keepAlive bool
+			statusCode int
+			body       []byte
+			fixed16    bool
+			keepAlive  bool
 		)
 		if execErr != nil {
 			code := StatusCode(execErr)
-			fixed16, hintKeepAlive := inspectRawHints(rawQuery)
-			resp = FormatError(code, execErr.Error(), fixed16)
+			var hintKeepAlive bool
+			fixed16, hintKeepAlive = inspectRawHints(rawQuery)
+			statusCode, body = formatErrorParts(code, execErr.Error())
 			keepAlive = hintKeepAlive && fixed16 && !hitEOF
 		} else {
-			resp = FormatResponse(res, res.OutputFormat, res.Fixed16)
+			fixed16 = res.Fixed16
+			statusCode, body = formatResponseParts(res, res.OutputFormat)
 			keepAlive = res.KeepAlive && !hitEOF
 		}
 
-		_ = conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-		if _, err := conn.Write(resp); err != nil {
+		writeDL, okW := boundedDeadline(writeTimeout)
+		if !okW {
+			return
+		}
+		_ = conn.SetWriteDeadline(writeDL)
+		if err := writeLivestatusResponse(conn, statusCode, body, fixed16); err != nil {
 			logger.Debug("livestatus write error", "remote", conn.RemoteAddr().String(), "err", err)
 			return
 		}
-		if !keepAlive {
+		if !keepAlive || queryCount >= maxQueriesPerConn {
 			return
 		}
 	}

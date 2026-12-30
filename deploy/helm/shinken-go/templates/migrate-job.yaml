@@ -44,6 +44,7 @@ spec:
             - migrate
           env:
             {{- include "shinken-go.databaseEnv" . | nindent 12 }}
+            {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp

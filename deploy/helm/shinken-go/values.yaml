@@ -113,6 +113,14 @@ lifecycle:
   preStopSleepSeconds: 5
   terminationGracePeriodSeconds: 30
 
+# Go runtime memory and GC guardrails (cgroup-aware GOMEMLIMIT auto-detection
+# plus optional explicit GOMEMLIMIT / GOGC overrides).
+runtime:
+  autoMemLimit: true
+  memLimitRatio: "0.85"
+  gomemlimit: ""
+  gogc: ""
+
 # Pod anti-affinity policy across HA pairs (Arbiter/Scheduler) and multi-replica StatefulSets/Deployments.
 # Supported values: "soft" (preferred), "hard" (required), or "none".
 affinity:
@@ -212,11 +220,13 @@ arbiter:
     size: "1Gi"
     accessModes:
       - ReadWriteOnce
+  extraEnv: []
   primary:
     replicas: 1
     port: 7770
     heartbeatInterval: "3s"
     maxMissed: 3
+    extraEnv: []
     resources:
       requests:
         cpu: 100m
@@ -228,6 +238,7 @@ arbiter:
     enabled: true
     replicas: 1
     port: 7770
+    extraEnv: []
     resources:
       requests:
         cpu: 50m
@@ -240,9 +251,11 @@ scheduler:
   realm: "All"
   # Schedulers always use the database: it is where they agree on who sends each alert, so that
   # none is sent twice.
+  extraEnv: []
   primary:
     replicas: 1
     port: 7768
+    extraEnv: []
     resources:
       requests:
         cpu: 150m
@@ -254,6 +267,7 @@ scheduler:
     enabled: true
     replicas: 1
     port: 7768
+    extraEnv: []
     resources:
       requests:
         cpu: 100m
@@ -330,6 +344,7 @@ receiver:
       caFile: ""
   service:
     type: ClusterIP
+  extraEnv: []
   resources:
     requests:
       cpu: 50m
@@ -354,6 +369,7 @@ broker:
     tlsCA: ""
   service:
     type: ClusterIP
+  extraEnv: []
   resources:
     requests:
       cpu: 150m

@@ -14,6 +14,8 @@ const (
 	ingestWarnEvery = 30 * time.Second
 	// notableIngestLag is the lag after which the end of a delay is worth a log.
 	notableIngestLag = 5 * time.Second
+	// maxTrackedUnknownBrokTypes caps the set of distinct unknown brok types remembered for warning deduplication.
+	maxTrackedUnknownBrokTypes = 64
 )
 
 // ingestWatch follows how old the data stored from each Scheduler is.
@@ -92,6 +94,9 @@ func (w *ingestWatch) firstUnknown(t domain.BrokType) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.unknown[t] {
+		return false
+	}
+	if len(w.unknown) >= maxTrackedUnknownBrokTypes {
 		return false
 	}
 	if w.unknown == nil {

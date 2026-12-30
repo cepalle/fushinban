@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -447,4 +448,85 @@ func TestThreshold_NegatedWildcardExpansion(t *testing.T) {
 	if _, err := Parse("2 of: (web-* & db-01)"); err == nil {
 		t.Fatal("expected Parse error for 2 of: (web-* & db-01) because AndNode produces only 1 threshold item")
 	}
+}
+
+func TestCompile_WildcardOverMaxExplPartsCapsRefLabelsAndEvaluatesCorrectly(t *testing.T) {
+	hosts := make(map[string]domain.HostState, 8)
+	services := make(map[string]map[string]domain.ServiceState, 8)
+	for h := range 8 {
+		hName := fmt.Sprintf("web-%02d", h)
+		hosts[hName] = domain.HostUp
+		svcs := make(map[string]domain.ServiceState, 5)
+		for s := range 5 {
+			svcs[fmt.Sprintf("HTTP-%02d", s)] = domain.ServiceOK
+		}
+		services[hName] = svcs
+	}
+	// Mark service #37 (past maxExplParts=16) as CRITICAL.
+	services["web-07"]["HTTP-02"] = domain.ServiceCritical
+
+	lookup := sortedServiceFakeLookup{sortedFakeLookup: sortedFakeLookup{fakeLookup: fakeLookup{
+		hosts:    hosts,
+		services: services,
+	}}}
+
+	ast, err := Parse("web-*,HTTP-*")
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	compiled := Compile(ast, lookup)
+	if len(compiled.Dependencies) != 40 {
+		t.Fatalf("Dependencies = %d, want 40", len(compiled.Dependencies))
+	}
+	if len(compiled.root.refs) != 40 {
+		t.Fatalf("root.refs = %d, want 40", len(compiled.root.refs))
+	}
+	if len(compiled.root.refLabels) != maxExplParts {
+		t.Fatalf("root.refLabels = %d, want capped at maxExplParts=%d", len(compiled.root.refLabels), maxExplParts)
+	}
+
+	res := compiled.Evaluate(lookup)
+	if res.State != domain.ServiceCritical {
+		t.Fatalf("Evaluate state = %s, want CRITICAL (expl=%q)", res.State, res.Explanation)
+	}
+	if !strings.Contains(res.Explanation, "+24 more") {
+		t.Fatalf("expected '+24 more' in explanation, got %q", res.Explanation)
+	}
+	if st := compiled.EvalState(lookup); st != domain.ServiceCritical {
+		t.Fatalf("EvalState = %s, want CRITICAL", st)
+	}
+
+	// Verify pooled explanation byte buffers are race-free and produce consistent output concurrently.
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				got := compiled.Evaluate(lookup)
+				if got.State != domain.ServiceCritical || got.Explanation != res.Explanation {
+					t.Errorf("concurrent Evaluate drift: state=%s expl=%q", got.State, got.Explanation)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Threshold wildcard over 40 services must also evaluate cleanly.
+	thAst, err := Parse("39 of: (web-*,HTTP-*)")
+	if err != nil {
+		t.Fatalf("Parse threshold wildcard: %v", err)
+	}
+	thRes := Compile(thAst, lookup).Evaluate(lookup)
+	if thRes.State != domain.ServiceOK || !strings.Contains(thRes.Explanation, "+24 more") {
+		t.Fatalf("threshold >16 wildcard unexpected: state=%s expl=%q", thRes.State, thRes.Explanation)
+	}
+}
+
+type sortedServiceFakeLookup struct{ sortedFakeLookup }
+
+func (s sortedServiceFakeLookup) Services(hostName string) []string {
+	svcs := s.sortedFakeLookup.Services(hostName)
+	sort.Strings(svcs)
+	return svcs
 }

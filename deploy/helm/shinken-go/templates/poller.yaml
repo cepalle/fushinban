@@ -88,6 +88,7 @@ spec:
               value: {{ .Values.poller.pluginDir | quote }}
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+            {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
             {{- with .Values.poller.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

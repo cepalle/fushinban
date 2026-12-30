@@ -316,16 +316,19 @@ func TestScheduler_MultiBrokerFailoverHydrationRebalanceAndDowntimeExpiry(t *tes
 		t.Fatalf("ApplyConfig multi-broker failover: %v", err)
 	}
 
-	// Verify PassiveChecksEnabled & EventHandlerEnabled retained AND no slice/map aliasing!
+	// Verify PassiveChecksEnabled & EventHandlerEnabled retained AND caller slice/map isolation!
 	h1 := s.hosts["h1"]
 	if h1.State != domain.HostUp || h1.PassiveChecksEnabled != false || h1.EventHandlerEnabled != true {
 		t.Fatalf("expected PassiveChecksEnabled=false and EventHandlerEnabled=true retained, got %+v", h1)
 	}
-	h1.HostGroups[0] = "mutated"
-	h1.CustomVars["_ENV"] = "mutated"
-	if s.hostCfg["h1"].HostGroups[0] != "web" || s.hostCfg["h1"].CustomVars["_ENV"] != "prod" {
-		t.Fatal("HostStatus aliased Host config slices/maps!")
+	h1Cfg.HostGroups[0] = "mutated"
+	h1Cfg.CustomVars["_ENV"] = "mutated"
+	if s.hostCfg["h1"].HostGroups[0] != "web" || s.hostCfg["h1"].CustomVars["_ENV"] != "prod" ||
+		h1.HostGroups[0] != "web" || h1.CustomVars["_ENV"] != "prod" {
+		t.Fatal("Scheduler aliased caller Host config slices/maps!")
 	}
+	h1Cfg.HostGroups[0] = "web"
+	h1Cfg.CustomVars["_ENV"] = "prod"
 
 	// Hydrated downtime expires on tick() because hasActiveDowntime + activeHostDowntimes were populated!
 	// Refresh Arbiter heartbeat after advancing 6m so self-fencing watchdog stays healthy.

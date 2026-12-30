@@ -81,9 +81,16 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	satellite.UpdateMaxEpoch(&d.leaderEpoch, req.LeaderEpoch)
+	prevHash := d.configHash
 	d.active = req.Active
 	d.configPushed = true
 	d.configHash = req.ConfigHash
+	if d.configHash != prevHash || !d.active {
+		d.cfgCache = nil
+		d.cfgCacheHash = ""
+		d.edgesCache = nil
+		d.edgesCacheHash = ""
+	}
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	d.receivers = append([]rpc.PeerEndpoint(nil), req.Peers.Receivers...)
 	if len(req.Peers.Arbiters) > 0 {

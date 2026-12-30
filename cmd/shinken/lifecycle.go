@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/pprof" //nolint:gosec // G108: pprof handlers are mounted only on a dedicated, opt-in, loopback-enforced ServeMux (DefaultServeMux is never served)
 	"net/netip"
 	"strings"
 	"sync"
@@ -37,6 +38,44 @@ func newHTTPServer(addr string, handler http.Handler, tlsCfg *tls.Config) *http.
 		IdleTimeout:       90 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
+}
+
+func newPprofServer(addr string) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      0, // CPU profile & trace endpoints stream for caller-selected durations
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
+func setupPprofServer(ctx context.Context, cfg *pprofFlags, logger *slog.Logger) (*managedHTTPServer, error) {
+	if cfg == nil || strings.TrimSpace(cfg.Addr) == "" {
+		return nil, nil
+	}
+	ln, err := listenTCP(ctx, cfg.Addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen pprof %s: %w", cfg.Addr, err)
+	}
+	addr := ln.Addr().String()
+	return &managedHTTPServer{
+		srv: newPprofServer(cfg.Addr),
+		ln:  ln,
+		onListen: func() {
+			if logger != nil {
+				logger.Info("pprof HTTP server listening", "addr", addr)
+			}
+		},
+	}, nil
 }
 
 func shutdownServersConcurrently(parentCtx context.Context, timeout time.Duration, srvs ...*http.Server) {
@@ -268,6 +307,7 @@ func serveDaemonWithContext(
 	addr string,
 	handler http.Handler,
 	serverTLS *tls.Config,
+	pprofCfg *pprofFlags,
 	auxListeners []managedAuxListener,
 	runFn func(context.Context) error,
 	preShutdownDrain func(context.Context),
@@ -278,16 +318,22 @@ func serveDaemonWithContext(
 	if err != nil {
 		return err
 	}
-	srv := newHTTPServer(addr, handler, serverTLS)
+	httpServers := []managedHTTPServer{{
+		srv: newHTTPServer(addr, handler, serverTLS),
+		ln:  ln,
+		onListen: func() {
+			logger.Info("daemon listening", "role", role, "name", name, "addr", addr, "tls", serverTLS != nil)
+		},
+	}}
+	if pprofSrv, err := setupPprofServer(ctx, pprofCfg, logger); err != nil {
+		_ = ln.Close()
+		return err
+	} else if pprofSrv != nil {
+		httpServers = append(httpServers, *pprofSrv)
+	}
 	return runOrderedLifecycle(
 		ctx,
-		[]managedHTTPServer{{
-			srv: srv,
-			ln:  ln,
-			onListen: func() {
-				logger.Info("daemon listening", "role", role, "name", name, "addr", addr, "tls", serverTLS != nil)
-			},
-		}},
+		httpServers,
 		auxListeners,
 		runFn,
 		preShutdownDrain,

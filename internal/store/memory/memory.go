@@ -13,7 +13,94 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
-const maxNotifyPayloadBytes = 7500
+const (
+	maxNotifyPayloadBytes = 7500
+	minShrinkMapPeak      = 128
+
+	// Default memory-mode row/series caps (used when Options field == 0; < 0 means unlimited).
+	DefaultMaxPerfdataPoints   = 500_000
+	DefaultMaxHourlyBuckets    = 250_000
+	DefaultMaxHistoryRows      = 50_000
+	DefaultMaxNotificationRows = 50_000
+	DefaultMaxAuditRows        = 50_000
+	DefaultMaxOutboxRows       = 20_000
+	DefaultMaxSnapshots        = 32
+	DefaultMaxConfigRevisions  = 200
+	DefaultMaxDiscoveryRuns    = 50
+)
+
+const (
+	perfHasWarn uint8 = 1 << iota
+	perfHasCrit
+	perfHasMin
+	perfHasMax
+)
+
+// storedPerfPoint is a pointer-free value representation of a perfdata sample stored in s.perfSeries,
+// avoiding 4 *float64 heap allocations and redundant key strings per point.
+type storedPerfPoint struct {
+	timeUnixNano int64
+	value        float64
+	warn         float64
+	crit         float64
+	minVal       float64
+	maxVal       float64
+	uom          string
+	flags        uint8
+}
+
+func toStoredPerfPoint(p domain.PerfdataPoint) storedPerfPoint {
+	sp := storedPerfPoint{
+		timeUnixNano: p.Time.UTC().UnixNano(),
+		value:        p.Value,
+		uom:          p.UOM,
+	}
+	if p.Warn != nil {
+		sp.warn = *p.Warn
+		sp.flags |= perfHasWarn
+	}
+	if p.Crit != nil {
+		sp.crit = *p.Crit
+		sp.flags |= perfHasCrit
+	}
+	if p.Min != nil {
+		sp.minVal = *p.Min
+		sp.flags |= perfHasMin
+	}
+	if p.Max != nil {
+		sp.maxVal = *p.Max
+		sp.flags |= perfHasMax
+	}
+	return sp
+}
+
+func (sp storedPerfPoint) toDomain(hostName, serviceDesc, metric string) domain.PerfdataPoint {
+	p := domain.PerfdataPoint{
+		Time:        time.Unix(0, sp.timeUnixNano).UTC(),
+		HostName:    hostName,
+		ServiceDesc: serviceDesc,
+		Metric:      metric,
+		Value:       sp.value,
+		UOM:         sp.uom,
+	}
+	if sp.flags&perfHasWarn != 0 {
+		v := sp.warn
+		p.Warn = &v
+	}
+	if sp.flags&perfHasCrit != 0 {
+		v := sp.crit
+		p.Crit = &v
+	}
+	if sp.flags&perfHasMin != 0 {
+		v := sp.minVal
+		p.Min = &v
+	}
+	if sp.flags&perfHasMax != 0 {
+		v := sp.maxVal
+		p.Max = &v
+	}
+	return p
+}
 
 type hourlyKey struct {
 	bucket      time.Time
@@ -32,8 +119,9 @@ type hourlyBucket struct {
 	maxVal      float64
 	samples     int
 	uom         string
-	warn        *float64
-	crit        *float64
+	warn        float64
+	crit        float64
+	flags       uint8
 }
 
 type metricCatalogKey struct {
@@ -82,6 +170,8 @@ type alertLatestRecord struct {
 //
 //	stateMu -> dictMu -> perfMu -> histMu -> outboxMu -> opsMu -> eventMu
 type Store struct {
+	opts Options
+
 	// stateMu protects live host/service status, daemons, leases, cursors, and canonical config.
 	stateMu          sync.RWMutex
 	hosts            map[string]domain.HostStatus
@@ -101,55 +191,72 @@ type Store struct {
 	canonicalEpochs  map[string]int64
 
 	// dictMu protects outputDicts (always acquired after stateMu when both are needed).
-	dictMu      sync.RWMutex
-	outputDicts map[int32]outputcodec.Dictionary
-	outputCodec *outputcodec.Codec
-	trainCh     chan outputTrainJob
-	trainCancel context.CancelFunc
-	trainWG     sync.WaitGroup
+	dictMu          sync.RWMutex
+	outputDicts     map[int32]outputcodec.Dictionary
+	peakOutputDicts int
+	outputCodec     *outputcodec.Codec
+	trainCh         chan outputTrainJob
+	trainCancel     context.CancelFunc
+	trainWG         sync.WaitGroup
 
 	// perfMu protects perfdata time series, hourly rollups, metric catalog, and retention run metadata.
-	perfMu          sync.RWMutex
-	perfSeries      map[domain.ServiceKey]map[string][]domain.PerfdataPoint
-	perfdataCount   int64
-	perfIdemp       map[perfIdempKey]struct{}
-	metricCatalog   map[metricCatalogKey]time.Time
-	perfdataHourly  map[hourlyKey]hourlyBucket
-	lastRunAt       *time.Time
-	lastRollupHour  *time.Time
-	prunedLastRun   int64
-	rolledUpLastRun int64
+	perfMu             sync.RWMutex
+	perfSeries         map[domain.ServiceKey]map[string][]storedPerfPoint
+	perfdataCount      int64
+	perfIdemp          map[perfIdempKey]struct{}
+	metricCatalog      map[metricCatalogKey]time.Time
+	perfdataHourly     map[hourlyKey]hourlyBucket
+	peakPerfSeries     int
+	peakPerfIdemp      int
+	peakMetricCatalog  int
+	peakPerfdataHourly int
+	lastRunAt          *time.Time
+	lastRollupHour     *time.Time
+	prunedLastRun      int64
+	rolledUpLastRun    int64
 
 	// histMu protects append-only state_history, notifications, and audit_log.
-	histMu        sync.RWMutex
-	history       []domain.StateHistoryEntry
-	historyIdemp  map[brokIdempKey]time.Time
-	notifications []store.NotificationLogEntry
-	notifIdemp    map[brokIdempKey]time.Time
-	audit         []domain.AuditEntry
+	histMu           sync.RWMutex
+	history          []domain.StateHistoryEntry
+	historyIdemp     map[brokIdempKey]time.Time
+	notifications    []store.NotificationLogEntry
+	notifIdemp       map[brokIdempKey]time.Time
+	audit            []domain.AuditEntry
+	peakHistoryIdemp int
+	peakNotifIdemp   int
 
 	// outboxMu protects notification_outbox, alert_owners, and alert_latest_object_state.
-	outboxMu         sync.RWMutex
-	outbox           map[string]store.OutboxEntry
-	outboxByIdemp    map[string]string
-	outboxOrder      []string
-	outboxDispatch   map[string]outboxDispatch
-	alertOwners      map[string]domain.AlertOwner
-	alertTerms       map[string]int64
-	alertLatestState map[domain.ServiceKey]alertLatestRecord
+	outboxMu             sync.RWMutex
+	outbox               map[string]store.OutboxEntry
+	outboxByIdemp        map[string]string
+	outboxOrder          []string
+	outboxDispatch       map[string]outboxDispatch
+	alertOwners          map[string]domain.AlertOwner
+	alertTerms           map[string]int64
+	alertLatestState     map[domain.ServiceKey]alertLatestRecord
+	peakOutbox           int
+	peakOutboxByIdemp    int
+	peakOutboxDispatch   int
+	peakAlertLatestState int
 
 	// opsMu protects operational tables (downtimes, acks, comments, discovery, revisions, snapshots) and auth/OIDC/SSE tickets.
-	opsMu            sync.RWMutex
-	downtimes        map[string]domain.Downtime
-	contactDowntimes map[string]domain.ContactDowntime
-	acks             map[string]domain.Acknowledgement
-	comments         map[string]domain.Comment
-	snapshots        []domain.ConfigSnapshot
-	configRevisions  []domain.ConfigRevision
-	users            map[string]store.User
-	discoveryRuns    []domain.DiscoveryRun
-	oidcStates       map[string]store.OIDCState
-	sseTickets       map[string]store.SSETicket
+	opsMu                sync.RWMutex
+	downtimes            map[string]domain.Downtime
+	contactDowntimes     map[string]domain.ContactDowntime
+	acks                 map[string]domain.Acknowledgement
+	comments             map[string]domain.Comment
+	snapshots            []domain.ConfigSnapshot
+	configRevisions      []domain.ConfigRevision
+	users                map[string]store.User
+	discoveryRuns        []domain.DiscoveryRun
+	oidcStates           map[string]store.OIDCState
+	sseTickets           map[string]store.SSETicket
+	peakDowntimes        int
+	peakContactDowntimes int
+	peakAcks             int
+	peakComments         int
+	peakOIDCStates       int
+	peakSSETickets       int
 
 	nextID atomic.Int64
 
@@ -190,8 +297,38 @@ func checkCtx(ctx context.Context) error {
 }
 
 // Options configures an in-memory Store.
+// Cap fields use generous defaults when == 0; values < 0 disable the cap (unlimited).
 type Options struct {
-	DisableOutputCodec bool
+	DisableOutputCodec  bool
+	MaxPerfdataPoints   int
+	MaxHourlyBuckets    int
+	MaxHistoryRows      int
+	MaxNotificationRows int
+	MaxAuditRows        int
+	MaxOutboxRows       int
+	MaxSnapshots        int
+	MaxConfigRevisions  int
+	MaxDiscoveryRuns    int
+}
+
+func resolveCap(v, def int) int {
+	if v == 0 {
+		return def
+	}
+	return v
+}
+
+func (o Options) withDefaults() Options {
+	o.MaxPerfdataPoints = resolveCap(o.MaxPerfdataPoints, DefaultMaxPerfdataPoints)
+	o.MaxHourlyBuckets = resolveCap(o.MaxHourlyBuckets, DefaultMaxHourlyBuckets)
+	o.MaxHistoryRows = resolveCap(o.MaxHistoryRows, DefaultMaxHistoryRows)
+	o.MaxNotificationRows = resolveCap(o.MaxNotificationRows, DefaultMaxNotificationRows)
+	o.MaxAuditRows = resolveCap(o.MaxAuditRows, DefaultMaxAuditRows)
+	o.MaxOutboxRows = resolveCap(o.MaxOutboxRows, DefaultMaxOutboxRows)
+	o.MaxSnapshots = resolveCap(o.MaxSnapshots, DefaultMaxSnapshots)
+	o.MaxConfigRevisions = resolveCap(o.MaxConfigRevisions, DefaultMaxConfigRevisions)
+	o.MaxDiscoveryRuns = resolveCap(o.MaxDiscoveryRuns, DefaultMaxDiscoveryRuns)
+	return o
 }
 
 func New() *Store {
@@ -199,6 +336,7 @@ func New() *Store {
 }
 
 func NewWithOptions(opts Options) *Store {
+	opts = opts.withDefaults()
 	var codec *outputcodec.Codec
 	var trainCtx context.Context
 	var trainCancel context.CancelFunc
@@ -213,6 +351,7 @@ func NewWithOptions(opts Options) *Store {
 		trainCh = make(chan outputTrainJob, outputTrainQueueCap)
 	}
 	s := &Store{
+		opts:             opts,
 		hosts:            make(map[string]domain.HostStatus),
 		hostFences:       make(map[string]fenceMark),
 		hostLongOutputs:  make(map[string]storedLongOutput),
@@ -228,7 +367,7 @@ func NewWithOptions(opts Options) *Store {
 		trainCh:          trainCh,
 		trainCancel:      trainCancel,
 		historyIdemp:     make(map[brokIdempKey]time.Time),
-		perfSeries:       make(map[domain.ServiceKey]map[string][]domain.PerfdataPoint),
+		perfSeries:       make(map[domain.ServiceKey]map[string][]storedPerfPoint),
 		perfIdemp:        make(map[perfIdempKey]struct{}),
 		metricCatalog:    make(map[metricCatalogKey]time.Time),
 		perfdataHourly:   make(map[hourlyKey]hourlyBucket),
@@ -382,20 +521,60 @@ func (s *Store) SubscribeEvents(ctx context.Context, handler func(payload []byte
 	}
 }
 
-func cloneFloatPtr(v *float64) *float64 {
-	if v == nil {
-		return nil
+func observeMapPeak(cur int, peak *int) {
+	if cur > *peak {
+		*peak = cur
 	}
-	cp := *v
-	return &cp
 }
 
-func clonePerfdataPoint(p domain.PerfdataPoint) domain.PerfdataPoint {
-	p.Warn = cloneFloatPtr(p.Warn)
-	p.Crit = cloneFloatPtr(p.Crit)
-	p.Min = cloneFloatPtr(p.Min)
-	p.Max = cloneFloatPtr(p.Max)
-	return p
+// shrinkMapIfSparse tracks the peak size of m in *peak and reallocates m when its
+// current size has dropped below 1/4 of a non-trivial peak, freeing Go map buckets.
+func shrinkMapIfSparse[K comparable, V any](m map[K]V, peak *int) map[K]V {
+	if n := len(m); n > *peak {
+		*peak = n
+	}
+	if *peak < minShrinkMapPeak || len(m)*4 >= *peak {
+		return m
+	}
+	shrunk := make(map[K]V, len(m))
+	for k, v := range m {
+		shrunk[k] = v
+	}
+	*peak = len(shrunk)
+	return shrunk
+}
+
+func copySlice[T any](src []T) []T {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]T, len(src))
+	copy(out, src)
+	return out
+}
+
+// trimOldestSlice enforces maxRows on an append-only slice, dropping oldest entries from
+// the front and shrinking oversized backing arrays. For large caps (>= 1000), drops a 5%
+// slack batch to keep appends O(1) amortized.
+func trimOldestSlice[T any](src []T, maxRows int) []T {
+	if maxRows <= 0 || len(src) <= maxRows {
+		return src
+	}
+	target := maxRows
+	if maxRows >= 1000 {
+		target = maxRows - maxRows/20
+	}
+	drop := len(src) - target
+	kept := len(src) - drop
+	if cap(src) > maxRows*2 {
+		shrunk := make([]T, kept, maxRows)
+		copy(shrunk, src[drop:])
+		clear(src)
+		return shrunk
+	}
+	copy(src, src[drop:])
+	clear(src[kept:])
+	return src[:kept]
 }
 
 func contains(list []string, target string) bool {

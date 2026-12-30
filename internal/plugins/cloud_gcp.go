@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"flag"
@@ -245,7 +246,12 @@ func loadGCPServiceAccount(env PluginEnv, credFile string) (parsedGCPServiceAcco
 	if err != nil {
 		return parsedGCPServiceAccount{}, fmt.Errorf("parse credentials private key: %w", err)
 	}
-	parsed := parsedGCPServiceAccount{sa: sa, privKey: privKey}
+	keySum := sha256.Sum256([]byte(sa.PrivateKey))
+	parsed := parsedGCPServiceAccount{
+		sa:             sa,
+		privKey:        privKey,
+		keyFingerprint: hex.EncodeToString(keySum[:]),
+	}
 	actualKey := gcpCredCacheKey{
 		path:        canonPath,
 		modTimeNano: openInfo.ModTime().UnixNano(),
@@ -310,7 +316,7 @@ func resolveGCPBearerToken(
 
 	cache := env.cloudCacheOrInit()
 	now := env.clockOrReal().Now().UTC()
-	cacheKey := tokenCacheKey("gcp", tokURL, scope, parsed.sa.ClientEmail, parsed.sa.PrivateKey)
+	cacheKey := tokenCacheKey("gcp", tokURL, scope, parsed.sa.ClientEmail, parsed.keyFingerprint)
 	if cached, ok := cache.gcpTokens.get(cacheKey, now); ok {
 		return cached, parsed.sa.ProjectID, nil
 	}

@@ -237,6 +237,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		lsLn      net.Listener
 		runner    *plugins.HybridRunner
 		notifier  *plugins.MultiNotifier
+		sched     *scheduler.Daemon
 	)
 
 	cleanup := func() {
@@ -247,6 +248,9 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		}
 		if lsLn != nil {
 			_ = lsLn.Close()
+		}
+		if sched != nil {
+			sched.Close()
 		}
 		if runner != nil {
 			runner.Close()
@@ -366,7 +370,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		sharedCodec = provider.OutputCodec()
 	}
 
-	sched, err := scheduler.New(scheduler.Options{
+	sched, err = scheduler.New(scheduler.Options{
 		Name:                       "scheduler-1",
 		Realm:                      "All",
 		Address:                    "127.0.0.1",

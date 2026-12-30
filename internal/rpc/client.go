@@ -96,9 +96,15 @@ func newPooledTransport(timeout time.Duration) *http.Transport {
 // pooledBodyReader returns reqBuf to rpcReqBufPool only after net/http invokes Close
 // (safe on both HTTP/1.1 and HTTP/2, including early responses and canceled requests).
 type pooledBodyReader struct {
-	r    *bytes.Reader
+	r    bytes.Reader
 	buf  *bytes.Buffer
 	once sync.Once
+}
+
+func newPooledBodyReader(buf *bytes.Buffer) *pooledBodyReader {
+	p := &pooledBodyReader{buf: buf}
+	p.r.Reset(buf.Bytes())
+	return p
 }
 
 func (p *pooledBodyReader) Read(b []byte) (int, error) { return p.r.Read(b) }
@@ -436,9 +442,9 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst a
 	return err
 }
 
-func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int) (reader io.Reader, reqBuf *bytes.Buffer, compressed bool, err error) {
+func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int) (reqBuf *bytes.Buffer, compressed bool, err error) {
 	if body == nil {
-		return nil, nil, false, nil
+		return nil, false, nil
 	}
 	buf := rpcReqBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
@@ -446,7 +452,7 @@ func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(body); err != nil {
 		recycleReqBuf(buf)
-		return nil, nil, false, err
+		return nil, false, err
 	}
 	if gzipRequests && buf.Len() >= gzipMinBytes {
 		gzBuf := rpcReqBufPool.Get().(*bytes.Buffer)
@@ -458,15 +464,15 @@ func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int
 		recycleReqBuf(buf)
 		if writeErr != nil {
 			recycleReqBuf(gzBuf)
-			return nil, nil, false, writeErr
+			return nil, false, writeErr
 		}
 		if closeErr != nil {
 			recycleReqBuf(gzBuf)
-			return nil, nil, false, closeErr
+			return nil, false, closeErr
 		}
-		return bytes.NewReader(gzBuf.Bytes()), gzBuf, true, nil
+		return gzBuf, true, nil
 	}
-	return bytes.NewReader(buf.Bytes()), buf, false, nil
+	return buf, false, nil
 }
 
 func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes int64) error {
@@ -519,7 +525,7 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 		}
 	}()
 
-	reader, buf, compressed, err := c.encodeRequestBody(body, gzipRequests, gzipMinBytes)
+	buf, compressed, err := c.encodeRequestBody(body, gzipRequests, gzipMinBytes)
 	if err != nil {
 		return "", false, err
 	}
@@ -527,9 +533,7 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 
 	var bodyReader io.Reader
 	if reqBuf != nil {
-		bodyReader = &pooledBodyReader{r: bytes.NewReader(reqBuf.Bytes()), buf: reqBuf}
-	} else {
-		bodyReader = reader
+		bodyReader = newPooledBodyReader(reqBuf)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
 	if err != nil {

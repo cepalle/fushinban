@@ -328,6 +328,7 @@ func hydrateServicesLongOutputs(ctx context.Context, q rowQuerier, codec *output
 				return nil, fmt.Errorf("decode service %s/%s long_output: output codec unavailable for dict %d", svc.HostName, svc.Description, raw[i].dictID)
 			}
 			decoded, err := codec.Decode(ctx, raw[i].dictID, raw[i].blob)
+			raw[i].blob = nil
 			if err != nil {
 				return nil, fmt.Errorf("decode service %s/%s long_output (dict %d): %w", svc.HostName, svc.Description, raw[i].dictID, err)
 			}

@@ -15,11 +15,10 @@ import (
 
 const maxPooledBuilderCap = 64 * 1024
 
-var macroBuilderPool = sync.Pool{
+var macroBufPool = sync.Pool{
 	New: func() any {
-		sb := &strings.Builder{}
-		sb.Grow(128)
-		return sb
+		b := make([]byte, 0, 128)
+		return &b
 	},
 }
 
@@ -259,27 +258,22 @@ func resolvePtr(template string, ctx *Context, allowArgs bool) string {
 		}
 	}
 
-	sb := macroBuilderPool.Get().(*strings.Builder)
-	sb.Reset()
-	defer func() {
-		if sb.Cap() <= maxPooledBuilderCap {
-			macroBuilderPool.Put(sb)
-		}
-	}()
+	bp := macroBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
 
 	i := 0
 	for i < n {
 		rel := strings.IndexByte(template[i:], '$')
 		if rel < 0 {
-			sb.WriteString(template[i:])
+			buf = append(buf, template[i:]...)
 			break
 		}
 		dollar := i + rel
-		sb.WriteString(template[i:dollar])
+		buf = append(buf, template[i:dollar]...)
 
 		// Nagios/Shinken literal dollar escape: $$ -> $ without expanding following macro tokens.
 		if dollar+1 < n && template[dollar+1] == '$' {
-			sb.WriteByte('$')
+			buf = append(buf, '$')
 			i = dollar + 2
 			continue
 		}
@@ -296,19 +290,24 @@ func resolvePtr(template string, ctx *Context, allowArgs bool) string {
 			token := template[dollar : j+1]
 			key := template[dollar+1 : j]
 			if repl, ok := expandToken(token, key, ctx, allowArgs); ok {
-				sb.WriteString(repl)
+				buf = append(buf, repl...)
 				i = j + 1
 			} else {
 				// Leave the closing '$' unconsumed so adjacent macros like $UNKNOWN$HOSTNAME$ still expand.
-				sb.WriteString(template[dollar:j])
+				buf = append(buf, template[dollar:j]...)
 				i = j
 			}
 			continue
 		}
-		sb.WriteByte('$')
+		buf = append(buf, '$')
 		i = dollar + 1
 	}
-	return sb.String()
+	out := string(buf)
+	if cap(buf) <= maxPooledBuilderCap {
+		*bp = buf[:0]
+		macroBufPool.Put(bp)
+	}
+	return out
 }
 
 func toUpperStack(s string, buf *[64]byte) string {

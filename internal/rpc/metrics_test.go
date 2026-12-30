@@ -48,6 +48,16 @@ func TestMetricsHandler(t *testing.T) {
 		if strings.Contains(rec.Body.String(), "shinken_ingest_lag_seconds") {
 			t.Error("a scheduler has no ingestion lag")
 		}
+		for _, rtMetric := range []string{
+			"# TYPE go_goroutines gauge\n",
+			"go_goroutines ",
+			"go_memstats_alloc_bytes ",
+			"go_gc_cycles_total ",
+		} {
+			if !strings.Contains(rec.Body.String(), rtMetric) {
+				t.Errorf("missing runtime metric %q in:\n%s", rtMetric, rec.Body.String())
+			}
+		}
 	}
 	for _, tc := range []struct{ header, value string }{{"", ""}, {"Authorization", "Bearer wrong"}, {"X-Metrics-Token", "rpc"}} {
 		if rec := get(h, tc.header, tc.value); rec.Code != http.StatusUnauthorized {

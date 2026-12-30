@@ -281,18 +281,19 @@ type oidcAuthState struct {
 // OIDCProvider implements an OpenID Connect Authorization Code + PKCE (S256) relying party
 // using only the Go standard library and netguard SSRF protection.
 type OIDCProvider struct {
-	cfg          OIDCConfig
-	store        store.AuthStore
-	audit        AuditAppender
-	auth         *AuthManager
-	logger       *slog.Logger
-	httpClient   *http.Client
-	stateStore   OIDCStateStore
-	discoveryTTL time.Duration
-	jwksTTL      time.Duration
-	stateTTL     time.Duration
-	nowFn        func() time.Time
-	isHTTPS      func(*http.Request) bool
+	cfg            OIDCConfig
+	store          store.AuthStore
+	audit          AuditAppender
+	auth           *AuthManager
+	logger         *slog.Logger
+	httpClient     *http.Client
+	ownsHTTPClient bool
+	stateStore     OIDCStateStore
+	discoveryTTL   time.Duration
+	jwksTTL        time.Duration
+	stateTTL       time.Duration
+	nowFn          func() time.Time
+	isHTTPS        func(*http.Request) bool
 
 	cacheMu       sync.RWMutex
 	discovery     *oidcDiscoveryDoc
@@ -319,11 +320,13 @@ func NewOIDCProvider(cfg OIDCConfig, st store.AuthStore, auth *AuthManager, logg
 	}
 	norm := cfg.normalized()
 	client := norm.HTTPClient
+	ownsClient := false
 	if client == nil {
 		policy := netguard.DefaultStrictPolicy()
 		policy.RequireHTTPS = !norm.AllowInsecureHTTP
 		policy.AllowedCIDRs = append([]netip.Prefix(nil), norm.AllowedCIDRs...)
 		client = netguard.NewHTTPClient(policy, 10*time.Second, false)
+		ownsClient = true
 	}
 	stateSt := norm.StateStore
 	if stateSt == nil && st != nil {
@@ -338,18 +341,26 @@ func NewOIDCProvider(cfg OIDCConfig, st store.AuthStore, auth *AuthManager, logg
 		}
 	}
 	return &OIDCProvider{
-		cfg:          norm,
-		store:        st,
-		audit:        auditSt,
-		auth:         auth,
-		logger:       logger,
-		httpClient:   client,
-		stateStore:   stateSt,
-		discoveryTTL: defaultOIDCDiscoveryTTL,
-		jwksTTL:      defaultOIDCJWKSTTL,
-		stateTTL:     defaultOIDCStateTTL,
-		nowFn:        func() time.Time { return time.Now().UTC() },
-		states:       make(map[string]oidcAuthState),
+		cfg:            norm,
+		store:          st,
+		audit:          auditSt,
+		auth:           auth,
+		logger:         logger,
+		httpClient:     client,
+		ownsHTTPClient: ownsClient,
+		stateStore:     stateSt,
+		discoveryTTL:   defaultOIDCDiscoveryTTL,
+		jwksTTL:        defaultOIDCJWKSTTL,
+		stateTTL:       defaultOIDCStateTTL,
+		nowFn:          func() time.Time { return time.Now().UTC() },
+		states:         make(map[string]oidcAuthState),
+	}
+}
+
+// Close releases idle HTTP connections when this provider created its own HTTP client.
+func (p *OIDCProvider) Close() {
+	if p != nil && p.ownsHTTPClient && p.httpClient != nil {
+		p.httpClient.CloseIdleConnections()
 	}
 }
 

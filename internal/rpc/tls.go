@@ -54,16 +54,18 @@ type ReloadableTLS struct {
 
 	reloadMu sync.Mutex // serializes disk reads/parses and prevents thundering-herd reloads
 
-	mu             sync.RWMutex
-	cert           *tls.Certificate
-	certStamp      fileStamp
-	keyStamp       fileStamp
-	lastCertCheck  time.Time
-	caPool         *x509.CertPool
-	caStamp        fileStamp
-	lastCACheck    time.Time
-	lastCertWarnAt time.Time
-	lastCAWarnAt   time.Time
+	mu              sync.RWMutex
+	cert            *tls.Certificate
+	certStamp       fileStamp
+	keyStamp        fileStamp
+	lastCertCheck   time.Time
+	caPool          *x509.CertPool
+	caStamp         fileStamp
+	lastCACheck     time.Time
+	lastCertWarnAt  time.Time
+	lastCAWarnAt    time.Time
+	serverCfg       *tls.Config
+	strictServerCfg *tls.Config
 }
 
 func (r *ReloadableTLS) now() time.Time {
@@ -147,17 +149,73 @@ func (r *ReloadableTLS) Reload() error {
 	if caChecked {
 		r.lastCACheck = checkedAt
 	}
+	updated := false
 	if newCert != nil {
 		r.cert = newCert
 		r.certStamp = newCertStamp
 		r.keyStamp = newKeyStamp
+		updated = true
 	}
 	if newCAPool != nil {
 		r.caPool = newCAPool
 		r.caStamp = newCAStamp
+		updated = true
+	}
+	if (updated || r.serverCfg == nil || r.strictServerCfg == nil) && r.cert != nil {
+		r.rebuildServerConfigsLocked()
 	}
 	r.mu.Unlock()
 	return errors.Join(certErr, caErr)
+}
+
+func (r *ReloadableTLS) rebuildServerConfigsLocked() {
+	build := func(mtlsAuth tls.ClientAuthType) *tls.Config {
+		clientAuth := tls.NoClientCert
+		if r.cfg.CAFile != "" {
+			clientAuth = mtlsAuth
+		}
+		return &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			NextProtos:   []string{"h2", "http/1.1"},
+			Certificates: []tls.Certificate{*r.cert},
+			ClientCAs:    r.caPool,
+			ClientAuth:   clientAuth,
+		}
+	}
+	r.serverCfg = build(tls.VerifyClientCertIfGiven)
+	r.strictServerCfg = build(tls.RequireAndVerifyClientCert)
+}
+
+func (r *ReloadableTLS) getServerConfig(mtlsAuth tls.ClientAuthType) (*tls.Config, error) {
+	if _, err := r.getCert(); err != nil {
+		return nil, err
+	}
+	if r.cfg.CAFile != "" {
+		_ = r.getCAPool()
+	}
+	r.mu.RLock()
+	var cfg *tls.Config
+	if mtlsAuth == tls.RequireAndVerifyClientCert {
+		cfg = r.strictServerCfg
+	} else {
+		cfg = r.serverCfg
+	}
+	r.mu.RUnlock()
+	if cfg != nil {
+		return cfg, nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cert == nil {
+		return nil, fmt.Errorf("rpc tls: certificate unavailable")
+	}
+	if r.serverCfg == nil || r.strictServerCfg == nil {
+		r.rebuildServerConfigsLocked()
+	}
+	if mtlsAuth == tls.RequireAndVerifyClientCert {
+		return r.strictServerCfg, nil
+	}
+	return r.serverCfg, nil
 }
 
 func (r *ReloadableTLS) getCert() (*tls.Certificate, error) {
@@ -304,16 +362,9 @@ func (r *ReloadableTLS) serverTLSConfig(mtlsAuth tls.ClientAuthType) (*tls.Confi
 		},
 		// Always serve via GetConfigForClient so hot-reloading works even for
 		// IP-literal handshakes (empty SNI) and test harnesses like httptest.StartTLS.
+		// The returned *tls.Config is cached and only rebuilt inside Reload().
 		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
-			return &tls.Config{
-				MinVersion: tls.VersionTLS12,
-				NextProtos: []string{"h2", "http/1.1"},
-				ClientCAs:  r.getCAPool(),
-				ClientAuth: clientAuth,
-				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-					return r.getCert()
-				},
-			}, nil
+			return r.getServerConfig(mtlsAuth)
 		},
 	}
 	return base, nil

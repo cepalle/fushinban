@@ -72,8 +72,12 @@ func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int
 		if !p.hasOutCompact {
 			c = outputcodec.CompactWithMin(stored.Output, stored.Name, outputcodec.MinCompactOutputBytes)
 		}
-		s.hostOutputs[stored.Name] = c
-		stored.Output = ""
+		if c.IsCompacted() {
+			s.hostOutputs[stored.Name] = c
+			stored.Output = ""
+		} else {
+			delete(s.hostOutputs, stored.Name)
+		}
 	} else {
 		delete(s.hostOutputs, stored.Name)
 	}
@@ -502,100 +506,156 @@ func (s *Store) ListImpactSubgraph(ctx context.Context, root string, maxNodes in
 	return s.listRootedImpactSubgraphLocked(strings.TrimSpace(root), maxNodes)
 }
 
+type subgraphHostStub struct {
+	name      string
+	isProblem bool
+	impact    domain.BusinessImpact
+	state     domain.HostState
+}
+
+func sortSubgraphHostStubs(list []subgraphHostStub) {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].isProblem != list[j].isProblem {
+			return list[i].isProblem
+		}
+		if list[i].impact != list[j].impact {
+			return list[i].impact > list[j].impact
+		}
+		if list[i].state != list[j].state {
+			return list[i].state > list[j].state
+		}
+		return list[i].name < list[j].name
+	})
+}
+
 func (s *Store) listTopImpactSubgraphLocked(maxNodes int) []domain.HostStatus {
-	var flagged []domain.HostStatus
+	var flagged []subgraphHostStub
 	for _, h := range s.hosts {
 		if h.IsProblem || h.IsImpact {
-			flagged = append(flagged, s.materializeHostLocked(h))
+			flagged = append(flagged, subgraphHostStub{
+				name:      h.Name,
+				isProblem: h.IsProblem,
+				impact:    h.EffectiveBusinessImpact,
+				state:     h.State,
+			})
 		}
 	}
-	sortSubgraphHosts(flagged)
-	if len(flagged) > maxNodes {
-		return flagged[:maxNodes]
-	}
 	if len(flagged) > 0 {
-		return flagged
+		sortSubgraphHostStubs(flagged)
+		if len(flagged) > maxNodes {
+			flagged = flagged[:maxNodes]
+		}
+		out := make([]domain.HostStatus, len(flagged))
+		for i, st := range flagged {
+			out[i] = s.materializeHostLocked(s.hosts[st.name])
+		}
+		return out
 	}
 	for _, svc := range s.services {
 		if svc.IsProblem || svc.IsImpact || svc.BPRule != "" {
 			return nil
 		}
 	}
-	all := make([]domain.HostStatus, 0, len(s.hosts))
+	if len(s.hosts) == 0 {
+		return nil
+	}
+	all := make([]subgraphHostStub, 0, len(s.hosts))
 	for _, h := range s.hosts {
-		all = append(all, s.materializeHostLocked(h))
+		all = append(all, subgraphHostStub{
+			name:      h.Name,
+			isProblem: h.IsProblem,
+			impact:    h.EffectiveBusinessImpact,
+			state:     h.State,
+		})
 	}
-	sortSubgraphHosts(all)
+	sortSubgraphHostStubs(all)
 	if len(all) > maxNodes {
-		return all[:maxNodes]
+		all = all[:maxNodes]
 	}
-	return all
+	out := make([]domain.HostStatus, len(all))
+	for i, st := range all {
+		out[i] = s.materializeHostLocked(s.hosts[st.name])
+	}
+	return out
+}
+
+type subgraphSvcStub struct {
+	key       domain.ServiceKey
+	isProblem bool
+	impact    domain.BusinessImpact
+	state     domain.ServiceState
+}
+
+func sortSubgraphSvcStubs(list []subgraphSvcStub) {
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].isProblem != list[j].isProblem {
+			return list[i].isProblem
+		}
+		if list[i].impact != list[j].impact {
+			return list[i].impact > list[j].impact
+		}
+		if list[i].state != list[j].state {
+			return list[i].state > list[j].state
+		}
+		if list[i].key.HostName != list[j].key.HostName {
+			return list[i].key.HostName < list[j].key.HostName
+		}
+		return list[i].key.Description < list[j].key.Description
+	})
 }
 
 func (s *Store) listTopImpactServicesLocked(remaining int) []domain.ServiceStatus {
 	if remaining <= 0 {
 		return nil
 	}
-	var flagged []domain.ServiceStatus
-	for _, svc := range s.services {
+	var flagged []subgraphSvcStub
+	for k, svc := range s.services {
 		if svc.IsProblem || svc.IsImpact || svc.BPRule != "" {
-			flagged = append(flagged, s.materializeServiceLocked(svc))
+			flagged = append(flagged, subgraphSvcStub{
+				key:       k,
+				isProblem: svc.IsProblem,
+				impact:    svc.EffectiveBusinessImpact,
+				state:     svc.State,
+			})
 		}
 	}
-	sortSubgraphServices(flagged)
-	if len(flagged) > remaining {
-		return flagged[:remaining]
-	}
 	if len(flagged) > 0 {
-		return flagged
+		sortSubgraphSvcStubs(flagged)
+		if len(flagged) > remaining {
+			flagged = flagged[:remaining]
+		}
+		out := make([]domain.ServiceStatus, len(flagged))
+		for i, st := range flagged {
+			out[i] = s.materializeServiceLocked(s.services[st.key])
+		}
+		return out
 	}
 	for _, h := range s.hosts {
 		if h.IsProblem || h.IsImpact {
 			return nil
 		}
 	}
-	all := make([]domain.ServiceStatus, 0, len(s.services))
-	for _, svc := range s.services {
-		all = append(all, s.materializeServiceLocked(svc))
+	if len(s.services) == 0 {
+		return nil
 	}
-	sortSubgraphServices(all)
+	all := make([]subgraphSvcStub, 0, len(s.services))
+	for k, svc := range s.services {
+		all = append(all, subgraphSvcStub{
+			key:       k,
+			isProblem: svc.IsProblem,
+			impact:    svc.EffectiveBusinessImpact,
+			state:     svc.State,
+		})
+	}
+	sortSubgraphSvcStubs(all)
 	if len(all) > remaining {
-		return all[:remaining]
+		all = all[:remaining]
 	}
-	return all
-}
-
-func sortSubgraphHosts(list []domain.HostStatus) {
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].IsProblem != list[j].IsProblem {
-			return list[i].IsProblem
-		}
-		if list[i].EffectiveBusinessImpact != list[j].EffectiveBusinessImpact {
-			return list[i].EffectiveBusinessImpact > list[j].EffectiveBusinessImpact
-		}
-		if list[i].State != list[j].State {
-			return list[i].State > list[j].State
-		}
-		return list[i].Name < list[j].Name
-	})
-}
-
-func sortSubgraphServices(list []domain.ServiceStatus) {
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].IsProblem != list[j].IsProblem {
-			return list[i].IsProblem
-		}
-		if list[i].EffectiveBusinessImpact != list[j].EffectiveBusinessImpact {
-			return list[i].EffectiveBusinessImpact > list[j].EffectiveBusinessImpact
-		}
-		if list[i].State != list[j].State {
-			return list[i].State > list[j].State
-		}
-		if list[i].HostName != list[j].HostName {
-			return list[i].HostName < list[j].HostName
-		}
-		return list[i].Description < list[j].Description
-	})
+	out := make([]domain.ServiceStatus, len(all))
+	for i, st := range all {
+		out[i] = s.materializeServiceLocked(s.services[st.key])
+	}
+	return out
 }
 
 func (s *Store) listRootedImpactSubgraphLocked(root string, maxNodes int) ([]domain.HostStatus, []domain.ServiceStatus, error) {

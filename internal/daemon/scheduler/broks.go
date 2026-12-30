@@ -14,7 +14,10 @@ import (
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
 
-const defaultMaxBrokBytes int64 = 64 << 20 // 64 MiB byte budget for incremental brokRing
+const (
+	defaultMaxBrokBytes int64 = 64 << 20 // 64 MiB byte budget for incremental brokRing
+	initialBrokRingCap        = 256
+)
 
 // brokLog is the bounded incremental ring buffer of events Brokers read.
 //
@@ -54,7 +57,11 @@ type brokLog struct {
 
 // newBrokLog numbers events from the current time in microseconds. A process would have to
 // emit more than a million events per second for its successor to start below it.
+// brokRing is allocated lazily on the first append and grows in powers of 2 up to capacity.
 func newBrokLog(capacity int, maxBytes int64, now time.Time) brokLog {
+	if capacity <= 0 {
+		capacity = defaultMaxBroks
+	}
 	if maxBytes <= 0 {
 		maxBytes = defaultMaxBrokBytes
 	}
@@ -62,7 +69,6 @@ func newBrokLog(capacity int, maxBytes int64, now time.Time) brokLog {
 	return brokLog{
 		brokCap:      capacity,
 		maxBrokBytes: maxBytes,
-		brokRing:     make([]domain.Brok, capacity),
 		brokSeq:      first,
 		brokBaseSeq:  first,
 		brokNotifyCh: make(chan struct{}),
@@ -158,18 +164,36 @@ func (b *brokLog) evictOldestLocked() {
 func (b *brokLog) appendBrokLocked(brok domain.Brok) {
 	b.brokSeq++
 	brok.Seq = b.brokSeq
-	if b.brokRing == nil {
-		b.brokRing = make([]domain.Brok, b.brokCap)
+	if b.brokCap <= 0 {
+		b.brokCap = defaultMaxBroks
 	}
-	ringCap := len(b.brokRing)
+	if b.brokRing == nil {
+		b.brokRing = make([]domain.Brok, min(initialBrokRingCap, b.brokCap))
+		b.brokHead = 0
+		b.brokCount = 0
+	}
 	sz := brokApproxBytes(brok)
 	if b.maxBrokBytes > 0 {
 		for b.brokCount > 0 && b.brokBytes+sz > b.maxBrokBytes {
 			b.evictOldestLocked()
 		}
 	}
+	ringCap := len(b.brokRing)
 	if b.brokCount >= ringCap {
-		b.evictOldestLocked()
+		if ringCap < b.brokCap {
+			nextCap := min(ringCap*2, b.brokCap)
+			next := make([]domain.Brok, nextCap)
+			firstPart := min(b.brokCount, ringCap-b.brokHead)
+			copy(next, b.brokRing[b.brokHead:b.brokHead+firstPart])
+			if secondPart := b.brokCount - firstPart; secondPart > 0 {
+				copy(next[firstPart:], b.brokRing[:secondPart])
+			}
+			b.brokRing = next
+			b.brokHead = 0
+			ringCap = nextCap
+		} else {
+			b.evictOldestLocked()
+		}
 	}
 	b.brokRing[(b.brokHead+b.brokCount)%ringCap] = brok
 	b.brokCount++

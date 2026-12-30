@@ -55,9 +55,26 @@ func (s *Store) appendStateHistoryLocked(entry domain.StateHistoryEntry, idemp *
 			return
 		}
 		s.historyIdemp[*idemp] = entry.OccurredAt.UTC()
+		observeMapPeak(len(s.historyIdemp), &s.peakHistoryIdemp)
 	}
 	entry.ID = s.nextID.Add(1)
 	s.history = append(s.history, entry)
+	if s.opts.MaxHistoryRows > 0 && len(s.history) > s.opts.MaxHistoryRows {
+		s.history = trimOldestSlice(s.history, s.opts.MaxHistoryRows)
+		if len(s.historyIdemp) > s.opts.MaxHistoryRows && len(s.history) > 0 {
+			minOcc := s.history[0].OccurredAt
+			for i := 1; i < len(s.history); i++ {
+				if s.history[i].OccurredAt.Before(minOcc) {
+					minOcc = s.history[i].OccurredAt
+				}
+			}
+			for ik, occ := range s.historyIdemp {
+				if occ.Before(minOcc) {
+					delete(s.historyIdemp, ik)
+				}
+			}
+		}
+	}
 }
 
 func (s *Store) AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error {
@@ -109,11 +126,8 @@ func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]
 	if offset >= len(matched) {
 		return nil, nil
 	}
-	out := matched[offset:]
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	end := min(offset+limit, len(matched))
+	return copySlice(matched[offset:end]), nil
 }
 
 func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, string, error) {
@@ -153,7 +167,7 @@ func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilte
 		last := out[len(out)-1]
 		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
 	}
-	return out, nextCursor, nil
+	return copySlice(out), nextCursor, nil
 }
 
 func (s *Store) appendNotificationLocked(entry store.NotificationLogEntry, idemp *brokIdempKey) {
@@ -165,9 +179,26 @@ func (s *Store) appendNotificationLocked(entry store.NotificationLogEntry, idemp
 			return
 		}
 		s.notifIdemp[*idemp] = entry.OccurredAt.UTC()
+		observeMapPeak(len(s.notifIdemp), &s.peakNotifIdemp)
 	}
 	entry.ID = s.nextID.Add(1)
 	s.notifications = append(s.notifications, entry)
+	if s.opts.MaxNotificationRows > 0 && len(s.notifications) > s.opts.MaxNotificationRows {
+		s.notifications = trimOldestSlice(s.notifications, s.opts.MaxNotificationRows)
+		if len(s.notifIdemp) > s.opts.MaxNotificationRows && len(s.notifications) > 0 {
+			minOcc := s.notifications[0].OccurredAt
+			for i := 1; i < len(s.notifications); i++ {
+				if s.notifications[i].OccurredAt.Before(minOcc) {
+					minOcc = s.notifications[i].OccurredAt
+				}
+			}
+			for ik, occ := range s.notifIdemp {
+				if occ.Before(minOcc) {
+					delete(s.notifIdemp, ik)
+				}
+			}
+		}
+	}
 }
 
 func (s *Store) AppendNotification(ctx context.Context, entry store.NotificationLogEntry) error {
@@ -219,11 +250,8 @@ func (s *Store) ListNotifications(ctx context.Context, f store.HistoryFilter) ([
 	if offset >= len(matched) {
 		return nil, nil
 	}
-	out := matched[offset:]
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	end := min(offset+limit, len(matched))
+	return copySlice(matched[offset:end]), nil
 }
 
 func (s *Store) ListNotificationsKeyset(ctx context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, string, error) {
@@ -263,7 +291,7 @@ func (s *Store) ListNotificationsKeyset(ctx context.Context, f store.HistoryFilt
 		last := out[len(out)-1]
 		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
 	}
-	return out, nextCursor, nil
+	return copySlice(out), nextCursor, nil
 }
 
 func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error {
@@ -278,6 +306,9 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 	s.audit = append(s.audit, domain.AuditEntry{
 		ID: s.nextID.Add(1), Actor: actor, Action: action, Target: target, Details: append(json.RawMessage(nil), details...), OccurredAt: time.Now().UTC(),
 	})
+	if s.opts.MaxAuditRows > 0 && len(s.audit) > s.opts.MaxAuditRows {
+		s.audit = trimOldestSlice(s.audit, s.opts.MaxAuditRows)
+	}
 	return nil
 }
 
@@ -291,7 +322,6 @@ func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
 			!strings.Contains(strings.ToLower(e.Target), q) {
 			continue
 		}
-		e.Details = append(json.RawMessage(nil), e.Details...)
 		matched = append(matched, e)
 	}
 	sort.Slice(matched, func(i, j int) bool {
@@ -301,6 +331,18 @@ func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
 		return matched[i].ID > matched[j].ID
 	})
 	return matched
+}
+
+func cloneAuditPage(page []domain.AuditEntry) []domain.AuditEntry {
+	if len(page) == 0 {
+		return nil
+	}
+	out := make([]domain.AuditEntry, len(page))
+	for i, e := range page {
+		e.Details = append(json.RawMessage(nil), e.Details...)
+		out[i] = e
+	}
+	return out
 }
 
 func (s *Store) ListAudit(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, error) {
@@ -315,11 +357,8 @@ func (s *Store) ListAudit(ctx context.Context, f store.HistoryFilter) ([]domain.
 	if offset >= len(matched) {
 		return nil, nil
 	}
-	out := matched[offset:]
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
+	end := min(offset+limit, len(matched))
+	return cloneAuditPage(matched[offset:end]), nil
 }
 
 func (s *Store) ListAuditKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, string, error) {
@@ -359,5 +398,5 @@ func (s *Store) ListAuditKeyset(ctx context.Context, f store.HistoryFilter) ([]d
 		last := out[len(out)-1]
 		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
 	}
-	return out, nextCursor, nil
+	return cloneAuditPage(out), nextCursor, nil
 }

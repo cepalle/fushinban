@@ -94,6 +94,7 @@ spec:
               value: {{ .Values.reactionner.allowPrivateNotifiers | quote }}
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+            {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
             {{- with .Values.reactionner.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -68,17 +69,95 @@ func (s *Store) insertPerfdataLocked(points []domain.PerfdataPoint, brokSource s
 		sk := domain.ServiceKey{HostName: p.HostName, Description: p.ServiceDesc}
 		byMetric := s.perfSeries[sk]
 		if byMetric == nil {
-			byMetric = make(map[string][]domain.PerfdataPoint)
+			byMetric = make(map[string][]storedPerfPoint)
 			s.perfSeries[sk] = byMetric
 		}
-		byMetric[p.Metric] = append(byMetric[p.Metric], clonePerfdataPoint(p))
+		byMetric[p.Metric] = append(byMetric[p.Metric], toStoredPerfPoint(p))
 		s.perfdataCount++
 		mk := metricCatalogKey{hostName: p.HostName, serviceDesc: p.ServiceDesc, metric: p.Metric}
 		if prev, ok := s.metricCatalog[mk]; !ok || p.Time.After(prev) {
 			s.metricCatalog[mk] = p.Time
 		}
 	}
+	observeMapPeak(len(s.perfSeries), &s.peakPerfSeries)
+	observeMapPeak(len(s.perfIdemp), &s.peakPerfIdemp)
+	observeMapPeak(len(s.metricCatalog), &s.peakMetricCatalog)
+
+	if s.opts.MaxPerfdataPoints > 0 && s.perfdataCount > int64(s.opts.MaxPerfdataPoints) {
+		s.evictExcessPerfdataLocked()
+	}
 	return nil
+}
+
+func (s *Store) evictExcessPerfdataLocked() {
+	maxPts := int64(s.opts.MaxPerfdataPoints)
+	if maxPts <= 0 || s.perfdataCount <= maxPts {
+		return
+	}
+	target := maxPts
+	if maxPts >= 1000 {
+		target = maxPts - maxPts/20
+	}
+	toDrop := s.perfdataCount - target
+	if toDrop <= 0 {
+		return
+	}
+
+	ts := make([]int64, 0, s.perfdataCount)
+	for _, byMetric := range s.perfSeries {
+		for _, series := range byMetric {
+			for _, sp := range series {
+				ts = append(ts, sp.timeUnixNano)
+			}
+		}
+	}
+	if int(toDrop) >= len(ts) {
+		clear(s.perfSeries)
+		clear(s.perfIdemp)
+		s.perfdataCount = 0
+		return
+	}
+	slices.Sort(ts)
+	cutoffNano := ts[toDrop]
+	strictOlder := 0
+	for strictOlder < int(toDrop) && ts[strictOlder] < cutoffNano {
+		strictOlder++
+	}
+	tieDrop := int(toDrop) - strictOlder
+
+	var dropped int64
+	for sk, byMetric := range s.perfSeries {
+		for metric, series := range byMetric {
+			kept, pn := compactSlice(series, func(sp storedPerfPoint) bool {
+				if sp.timeUnixNano < cutoffNano {
+					return false
+				}
+				if sp.timeUnixNano == cutoffNano && tieDrop > 0 {
+					tieDrop--
+					return false
+				}
+				return true
+			})
+			dropped += pn
+			if len(kept) == 0 {
+				delete(byMetric, metric)
+			} else {
+				byMetric[metric] = kept
+			}
+		}
+		if len(byMetric) == 0 {
+			delete(s.perfSeries, sk)
+		}
+	}
+	s.perfdataCount -= dropped
+	if s.perfdataCount < 0 {
+		s.perfdataCount = 0
+	}
+	for ik := range s.perfIdemp {
+		if ik.timeUnixNano < cutoffNano {
+			delete(s.perfIdemp, ik)
+		}
+	}
 }
 
 func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoint) error {
@@ -93,10 +172,7 @@ func (s *Store) InsertPerfdata(ctx context.Context, points []domain.PerfdataPoin
 	return s.insertPerfdataLocked(points, "", 0, 0)
 }
 
-func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int) []domain.PerfdataPoint {
-	if len(pts) <= maxPts || maxPts <= 0 {
-		return pts
-	}
+func downsampleStoredPoints(series []storedPerfPoint, hostName, serviceDesc, metric string, from, to time.Time, maxPts int) []domain.PerfdataPoint {
 	spanSec := secondsBetween(from, to)
 	if spanSec <= 0 {
 		spanSec = 1
@@ -113,64 +189,70 @@ func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int
 		maxVal  float64
 		count   int
 		uom     string
-		warn    *float64
-		crit    *float64
-		host    string
-		svc     string
-		metric  string
+		warn    float64
+		crit    float64
+		flags   uint8
 	}
 	buckets := make([]agg, maxPts)
-	for _, p := range pts {
-		idx := int(math.Floor(secondsBetween(from, p.Time) / bucketSec))
+	for _, sp := range series {
+		pt := time.Unix(0, sp.timeUnixNano).UTC()
+		if pt.Before(from) || pt.After(to) {
+			continue
+		}
+		idx := int(math.Floor(secondsBetween(from, pt) / bucketSec))
 		if idx < 0 {
 			idx = 0
 		}
 		if idx >= maxPts {
 			idx = maxPts - 1
 		}
-		// Use actual sample values (not Nagios metric range bounds *p.Min/*p.Max) to match PostgreSQL MIN/MAX(value).
-		pMin := p.Value
-		pMax := p.Value
+		// Use actual sample values (not Nagios metric range bounds) to match PostgreSQL MIN/MAX(value).
 		g := &buckets[idx]
 		if g.count == 0 {
 			*g = agg{
-				minTime: p.Time,
-				sum:     p.Value,
-				minVal:  pMin,
-				maxVal:  pMax,
+				minTime: pt,
+				sum:     sp.value,
+				minVal:  sp.value,
+				maxVal:  sp.value,
 				count:   1,
-				uom:     p.UOM,
-				warn:    cloneFloatPtr(p.Warn),
-				crit:    cloneFloatPtr(p.Crit),
-				host:    p.HostName,
-				svc:     p.ServiceDesc,
-				metric:  p.Metric,
+				uom:     sp.uom,
+				warn:    sp.warn,
+				crit:    sp.crit,
+				flags:   sp.flags & (perfHasWarn | perfHasCrit),
 			}
 			continue
 		}
-		if p.Time.Before(g.minTime) {
-			g.minTime = p.Time
+		if pt.Before(g.minTime) {
+			g.minTime = pt
 		}
-		g.sum += p.Value
-		if pMin < g.minVal {
-			g.minVal = pMin
+		g.sum += sp.value
+		if sp.value < g.minVal {
+			g.minVal = sp.value
 		}
-		if pMax > g.maxVal {
-			g.maxVal = pMax
+		if sp.value > g.maxVal {
+			g.maxVal = sp.value
 		}
 		g.count++
-		if p.UOM > g.uom {
-			g.uom = p.UOM
+		if sp.uom > g.uom {
+			g.uom = sp.uom
 		}
-		if p.Warn != nil && (g.warn == nil || *p.Warn > *g.warn) {
-			g.warn = cloneFloatPtr(p.Warn)
+		if sp.flags&perfHasWarn != 0 && (g.flags&perfHasWarn == 0 || sp.warn > g.warn) {
+			g.warn = sp.warn
+			g.flags |= perfHasWarn
 		}
-		if p.Crit != nil && (g.crit == nil || *p.Crit > *g.crit) {
-			g.crit = cloneFloatPtr(p.Crit)
+		if sp.flags&perfHasCrit != 0 && (g.flags&perfHasCrit == 0 || sp.crit > g.crit) {
+			g.crit = sp.crit
+			g.flags |= perfHasCrit
 		}
 	}
 
-	out := make([]domain.PerfdataPoint, 0, maxPts)
+	nonEmpty := 0
+	for i := range buckets {
+		if buckets[i].count > 0 {
+			nonEmpty++
+		}
+	}
+	out := make([]domain.PerfdataPoint, 0, nonEmpty)
 	for i := range buckets {
 		g := &buckets[i]
 		if g.count == 0 {
@@ -178,18 +260,25 @@ func downsamplePoints(pts []domain.PerfdataPoint, from, to time.Time, maxPts int
 		}
 		minV := g.minVal
 		maxV := g.maxVal
-		out = append(out, domain.PerfdataPoint{
+		pt := domain.PerfdataPoint{
 			Time:        g.minTime,
-			HostName:    g.host,
-			ServiceDesc: g.svc,
-			Metric:      g.metric,
+			HostName:    hostName,
+			ServiceDesc: serviceDesc,
+			Metric:      metric,
 			Value:       g.sum / float64(g.count),
 			UOM:         g.uom,
-			Warn:        g.warn,
-			Crit:        g.crit,
 			Min:         &minV,
 			Max:         &maxV,
-		})
+		}
+		if g.flags&perfHasWarn != 0 {
+			v := g.warn
+			pt.Warn = &v
+		}
+		if g.flags&perfHasCrit != 0 {
+			v := g.crit
+			pt.Crit = &v
+		}
+		out = append(out, pt)
 	}
 	return out
 }
@@ -213,8 +302,9 @@ func downsampleHourlyBuckets(bucketsIn []hourlyBucket, from, to time.Time, maxPt
 		minVal      float64
 		maxVal      float64
 		uom         string
-		warn        *float64
-		crit        *float64
+		warn        float64
+		crit        float64
+		flags       uint8
 		host        string
 		svc         string
 		metric      string
@@ -238,8 +328,9 @@ func downsampleHourlyBuckets(bucketsIn []hourlyBucket, from, to time.Time, maxPt
 				minVal:      b.minVal,
 				maxVal:      b.maxVal,
 				uom:         b.uom,
-				warn:        cloneFloatPtr(b.warn),
-				crit:        cloneFloatPtr(b.crit),
+				warn:        b.warn,
+				crit:        b.crit,
+				flags:       b.flags & (perfHasWarn | perfHasCrit),
 				host:        b.hostName,
 				svc:         b.serviceDesc,
 				metric:      b.metric,
@@ -260,15 +351,23 @@ func downsampleHourlyBuckets(bucketsIn []hourlyBucket, from, to time.Time, maxPt
 		if b.uom > g.uom {
 			g.uom = b.uom
 		}
-		if b.warn != nil && (g.warn == nil || *b.warn > *g.warn) {
-			g.warn = cloneFloatPtr(b.warn)
+		if b.flags&perfHasWarn != 0 && (g.flags&perfHasWarn == 0 || b.warn > g.warn) {
+			g.warn = b.warn
+			g.flags |= perfHasWarn
 		}
-		if b.crit != nil && (g.crit == nil || *b.crit > *g.crit) {
-			g.crit = cloneFloatPtr(b.crit)
+		if b.flags&perfHasCrit != 0 && (g.flags&perfHasCrit == 0 || b.crit > g.crit) {
+			g.crit = b.crit
+			g.flags |= perfHasCrit
 		}
 	}
 
-	out := make([]domain.PerfdataPoint, 0, maxPts)
+	nonEmpty := 0
+	for i := range groups {
+		if groups[i].weight > 0 {
+			nonEmpty++
+		}
+	}
+	out := make([]domain.PerfdataPoint, 0, nonEmpty)
 	for i := range groups {
 		g := &groups[i]
 		if g.weight == 0 {
@@ -276,18 +375,25 @@ func downsampleHourlyBuckets(bucketsIn []hourlyBucket, from, to time.Time, maxPt
 		}
 		minV := g.minVal
 		maxV := g.maxVal
-		out = append(out, domain.PerfdataPoint{
+		pt := domain.PerfdataPoint{
 			Time:        g.minTime,
 			HostName:    g.host,
 			ServiceDesc: g.svc,
 			Metric:      g.metric,
 			Value:       g.weightedSum / float64(g.weight),
 			UOM:         g.uom,
-			Warn:        g.warn,
-			Crit:        g.crit,
 			Min:         &minV,
 			Max:         &maxV,
-		})
+		}
+		if g.flags&perfHasWarn != 0 {
+			v := g.warn
+			pt.Warn = &v
+		}
+		if g.flags&perfHasCrit != 0 {
+			v := g.crit
+			pt.Crit = &v
+		}
+		out = append(out, pt)
 	}
 	return out
 }
@@ -341,43 +447,47 @@ func (s *Store) QueryPerfdata(ctx context.Context, q store.PerfdataQuery) ([]dom
 				var liveAgg *hourlyBucket
 				liveSum := 0.0
 				series := s.perfSeries[domain.ServiceKey{HostName: q.HostName, Description: q.ServiceDesc}][q.Metric]
-				for _, p := range series {
-					if p.Time.Before(liveStart) || p.Time.After(to) {
+				for _, sp := range series {
+					pt := time.Unix(0, sp.timeUnixNano).UTC()
+					if pt.Before(liveStart) || pt.After(to) {
 						continue
 					}
-					bktTime := p.Time.UTC().Truncate(time.Hour)
+					bktTime := pt.Truncate(time.Hour)
 					if liveAgg == nil {
 						liveAgg = &hourlyBucket{
 							bucket:      bktTime,
-							hostName:    p.HostName,
-							serviceDesc: p.ServiceDesc,
-							metric:      p.Metric,
-							minVal:      p.Value,
-							maxVal:      p.Value,
+							hostName:    q.HostName,
+							serviceDesc: q.ServiceDesc,
+							metric:      q.Metric,
+							minVal:      sp.value,
+							maxVal:      sp.value,
 							samples:     1,
-							uom:         p.UOM,
-							warn:        cloneFloatPtr(p.Warn),
-							crit:        cloneFloatPtr(p.Crit),
+							uom:         sp.uom,
+							warn:        sp.warn,
+							crit:        sp.crit,
+							flags:       sp.flags & (perfHasWarn | perfHasCrit),
 						}
-						liveSum = p.Value
+						liveSum = sp.value
 						continue
 					}
-					liveSum += p.Value
-					if p.Value < liveAgg.minVal {
-						liveAgg.minVal = p.Value
+					liveSum += sp.value
+					if sp.value < liveAgg.minVal {
+						liveAgg.minVal = sp.value
 					}
-					if p.Value > liveAgg.maxVal {
-						liveAgg.maxVal = p.Value
+					if sp.value > liveAgg.maxVal {
+						liveAgg.maxVal = sp.value
 					}
 					liveAgg.samples++
-					if p.UOM > liveAgg.uom {
-						liveAgg.uom = p.UOM
+					if sp.uom > liveAgg.uom {
+						liveAgg.uom = sp.uom
 					}
-					if p.Warn != nil && (liveAgg.warn == nil || *p.Warn > *liveAgg.warn) {
-						liveAgg.warn = cloneFloatPtr(p.Warn)
+					if sp.flags&perfHasWarn != 0 && (liveAgg.flags&perfHasWarn == 0 || sp.warn > liveAgg.warn) {
+						liveAgg.warn = sp.warn
+						liveAgg.flags |= perfHasWarn
 					}
-					if p.Crit != nil && (liveAgg.crit == nil || *p.Crit > *liveAgg.crit) {
-						liveAgg.crit = cloneFloatPtr(p.Crit)
+					if sp.flags&perfHasCrit != 0 && (liveAgg.flags&perfHasCrit == 0 || sp.crit > liveAgg.crit) {
+						liveAgg.crit = sp.crit
+						liveAgg.flags |= perfHasCrit
 					}
 				}
 				if liveAgg != nil {
@@ -394,35 +504,58 @@ func (s *Store) QueryPerfdata(ctx context.Context, q store.PerfdataQuery) ([]dom
 			for i, b := range buckets {
 				minV := b.minVal
 				maxV := b.maxVal
-				out[i] = domain.PerfdataPoint{
+				pt := domain.PerfdataPoint{
 					Time:        b.bucket,
 					HostName:    b.hostName,
 					ServiceDesc: b.serviceDesc,
 					Metric:      b.metric,
 					Value:       b.avgVal,
 					UOM:         b.uom,
-					Warn:        cloneFloatPtr(b.warn),
-					Crit:        cloneFloatPtr(b.crit),
 					Min:         &minV,
 					Max:         &maxV,
 				}
+				if b.flags&perfHasWarn != 0 {
+					v := b.warn
+					pt.Warn = &v
+				}
+				if b.flags&perfHasCrit != 0 {
+					v := b.crit
+					pt.Crit = &v
+				}
+				out[i] = pt
 			}
 			return out, nil
 		}
 	}
 
-	var out []domain.PerfdataPoint
 	series := s.perfSeries[domain.ServiceKey{HostName: q.HostName, Description: q.ServiceDesc}][q.Metric]
-	for _, p := range series {
-		if p.Time.Before(from) || p.Time.After(to) {
+	if len(series) == 0 {
+		return nil, nil
+	}
+	matching := 0
+	for _, sp := range series {
+		pt := time.Unix(0, sp.timeUnixNano).UTC()
+		if pt.Before(from) || pt.After(to) {
 			continue
 		}
-		out = append(out, clonePerfdataPoint(p))
+		matching++
+	}
+	if matching == 0 {
+		return nil, nil
+	}
+	// Avoid cloning/converting all raw points when downsampling is required.
+	if matching > maxPts {
+		return downsampleStoredPoints(series, q.HostName, q.ServiceDesc, q.Metric, from, to, maxPts), nil
+	}
+	out := make([]domain.PerfdataPoint, 0, matching)
+	for _, sp := range series {
+		pt := time.Unix(0, sp.timeUnixNano).UTC()
+		if pt.Before(from) || pt.After(to) {
+			continue
+		}
+		out = append(out, sp.toDomain(q.HostName, q.ServiceDesc, q.Metric))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
-	if len(out) > maxPts {
-		out = downsamplePoints(out, from, to, maxPts)
-	}
 	return out, nil
 }
 
@@ -468,6 +601,11 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 
 	// 1. Perfdata rollup + pruning under perfMu ONLY (never blocks live stateMu reads/writes).
 	s.perfMu.Lock()
+	observeMapPeak(len(s.perfSeries), &s.peakPerfSeries)
+	observeMapPeak(len(s.perfIdemp), &s.peakPerfIdemp)
+	observeMapPeak(len(s.metricCatalog), &s.peakMetricCatalog)
+	observeMapPeak(len(s.perfdataHourly), &s.peakPerfdataHourly)
+
 	rollupFrom := hourlyCutoff.Truncate(time.Hour)
 	if policy.BackfillRollups {
 		safeUpdateBoundary = rollupFrom
@@ -478,97 +616,110 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}
 
-	type agg struct {
-		sum     float64
-		minVal  float64
-		maxVal  float64
-		samples int
-		uom     string
-		warn    *float64
-		crit    *float64
-	}
-	groups := make(map[hourlyKey]*agg)
 	if rollupFrom.Before(currentHour) {
-		for _, byMetric := range s.perfSeries {
-			for _, series := range byMetric {
-				for _, p := range series {
-					if p.Time.Before(rollupFrom) || !p.Time.Before(currentHour) {
+		type hourlyAgg struct {
+			sum     float64
+			minVal  float64
+			maxVal  float64
+			samples int
+			uom     string
+			warn    float64
+			crit    float64
+			flags   uint8
+		}
+		// Aggregate per (sk, metric) series directly into s.perfdataHourly with a single reused
+		// per-series hour map instead of allocating one cluster-wide groups map.
+		seriesBuckets := make(map[time.Time]hourlyAgg)
+		for sk, byMetric := range s.perfSeries {
+			for metric, series := range byMetric {
+				clear(seriesBuckets)
+				for _, sp := range series {
+					pt := time.Unix(0, sp.timeUnixNano).UTC()
+					if pt.Before(rollupFrom) || !pt.Before(currentHour) {
 						continue
 					}
-					k := hourlyKey{
-						bucket:      p.Time.UTC().Truncate(time.Hour),
-						hostName:    p.HostName,
-						serviceDesc: p.ServiceDesc,
-						metric:      p.Metric,
-					}
-					g, ok := groups[k]
-					if !ok {
-						groups[k] = &agg{
-							sum:     p.Value,
-							minVal:  p.Value,
-							maxVal:  p.Value,
+					bkt := pt.Truncate(time.Hour)
+					g := seriesBuckets[bkt]
+					if g.samples == 0 {
+						g = hourlyAgg{
+							sum:     sp.value,
+							minVal:  sp.value,
+							maxVal:  sp.value,
 							samples: 1,
-							uom:     p.UOM,
-							warn:    cloneFloatPtr(p.Warn),
-							crit:    cloneFloatPtr(p.Crit),
+							uom:     sp.uom,
+							warn:    sp.warn,
+							crit:    sp.crit,
+							flags:   sp.flags & (perfHasWarn | perfHasCrit),
 						}
-						continue
+					} else {
+						g.sum += sp.value
+						if sp.value < g.minVal {
+							g.minVal = sp.value
+						}
+						if sp.value > g.maxVal {
+							g.maxVal = sp.value
+						}
+						g.samples++
+						if sp.uom > g.uom {
+							g.uom = sp.uom
+						}
+						if sp.flags&perfHasWarn != 0 && (g.flags&perfHasWarn == 0 || sp.warn > g.warn) {
+							g.warn = sp.warn
+							g.flags |= perfHasWarn
+						}
+						if sp.flags&perfHasCrit != 0 && (g.flags&perfHasCrit == 0 || sp.crit > g.crit) {
+							g.crit = sp.crit
+							g.flags |= perfHasCrit
+						}
 					}
-					g.sum += p.Value
-					if p.Value < g.minVal {
-						g.minVal = p.Value
+					seriesBuckets[bkt] = g
+				}
+				for bkt, g := range seriesBuckets {
+					k := hourlyKey{
+						bucket:      bkt,
+						hostName:    sk.HostName,
+						serviceDesc: sk.Description,
+						metric:      metric,
 					}
-					if p.Value > g.maxVal {
-						g.maxVal = p.Value
+					nextBucket := hourlyBucket{
+						bucket:      bkt,
+						hostName:    sk.HostName,
+						serviceDesc: sk.Description,
+						metric:      metric,
+						avgVal:      g.sum / float64(g.samples),
+						minVal:      g.minVal,
+						maxVal:      g.maxVal,
+						samples:     g.samples,
+						uom:         g.uom,
+						warn:        g.warn,
+						crit:        g.crit,
+						flags:       g.flags,
 					}
-					g.samples++
-					if p.UOM > g.uom {
-						g.uom = p.UOM
+					if prev, exists := s.perfdataHourly[k]; exists {
+						if k.bucket.Before(safeUpdateBoundary) {
+							continue
+						}
+						if nextBucket.samples < prev.samples {
+							continue
+						}
+						if prev.samples == nextBucket.samples && prev.avgVal == nextBucket.avgVal {
+							continue
+						}
 					}
-					if p.Warn != nil && (g.warn == nil || *p.Warn > *g.warn) {
-						g.warn = cloneFloatPtr(p.Warn)
-					}
-					if p.Crit != nil && (g.crit == nil || *p.Crit > *g.crit) {
-						g.crit = cloneFloatPtr(p.Crit)
-					}
+					s.perfdataHourly[k] = nextBucket
+					rolledUp++
 				}
 			}
 		}
 	}
-	for k, g := range groups {
-		nextBucket := hourlyBucket{
-			bucket:      k.bucket,
-			hostName:    k.hostName,
-			serviceDesc: k.serviceDesc,
-			metric:      k.metric,
-			avgVal:      g.sum / float64(g.samples),
-			minVal:      g.minVal,
-			maxVal:      g.maxVal,
-			samples:     g.samples,
-			uom:         g.uom,
-			warn:        g.warn,
-			crit:        g.crit,
-		}
-		if prev, exists := s.perfdataHourly[k]; exists {
-			if k.bucket.Before(safeUpdateBoundary) {
-				continue
-			}
-			if nextBucket.samples < prev.samples {
-				continue
-			}
-			if prev.samples == nextBucket.samples && prev.avgVal == nextBucket.avgVal {
-				continue
-			}
-		}
-		s.perfdataHourly[k] = nextBucket
-		rolledUp++
-	}
+	observeMapPeak(len(s.perfdataHourly), &s.peakPerfdataHourly)
 
+	perfCutoffNano := perfdataCutoff.UnixNano()
 	var perfPruned int64
 	for sk, byMetric := range s.perfSeries {
 		for metric, series := range byMetric {
-			kept, pn := compactSlice(series, func(p domain.PerfdataPoint) bool {
-				return !p.Time.Before(perfdataCutoff)
+			kept, pn := compactSlice(series, func(sp storedPerfPoint) bool {
+				return sp.timeUnixNano >= perfCutoffNano
 			})
 			perfPruned += pn
 			if len(kept) == 0 {
@@ -587,7 +738,6 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 	}
 	pruned += perfPruned
 
-	perfCutoffNano := perfdataCutoff.UnixNano()
 	for ik := range s.perfIdemp {
 		if ik.timeUnixNano < perfCutoffNano {
 			delete(s.perfIdemp, ik)
@@ -600,16 +750,57 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 			pruned++
 		}
 	}
+	if s.opts.MaxHourlyBuckets > 0 && len(s.perfdataHourly) > s.opts.MaxHourlyBuckets {
+		excess := len(s.perfdataHourly) - s.opts.MaxHourlyBuckets
+		keys := make([]hourlyKey, 0, len(s.perfdataHourly))
+		for k := range s.perfdataHourly {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, func(a, b hourlyKey) int {
+			if cmp := a.bucket.Compare(b.bucket); cmp != 0 {
+				return cmp
+			}
+			if a.hostName != b.hostName {
+				if a.hostName < b.hostName {
+					return -1
+				}
+				return 1
+			}
+			if a.serviceDesc != b.serviceDesc {
+				if a.serviceDesc < b.serviceDesc {
+					return -1
+				}
+				return 1
+			}
+			if a.metric < b.metric {
+				return -1
+			}
+			if a.metric > b.metric {
+				return 1
+			}
+			return 0
+		})
+		for i := range excess {
+			delete(s.perfdataHourly, keys[i])
+			pruned++
+		}
+	}
 	for k, lastSeen := range s.metricCatalog {
 		if lastSeen.Before(hourlyCutoff) {
 			delete(s.metricCatalog, k)
 			pruned++
 		}
 	}
+	s.perfIdemp = shrinkMapIfSparse(s.perfIdemp, &s.peakPerfIdemp)
+	s.perfdataHourly = shrinkMapIfSparse(s.perfdataHourly, &s.peakPerfdataHourly)
+	s.perfSeries = shrinkMapIfSparse(s.perfSeries, &s.peakPerfSeries)
+	s.metricCatalog = shrinkMapIfSparse(s.metricCatalog, &s.peakMetricCatalog)
 	s.perfMu.Unlock()
 
 	// 2. Append-only history/notifications/audit pruning under histMu ONLY.
 	s.histMu.Lock()
+	observeMapPeak(len(s.historyIdemp), &s.peakHistoryIdemp)
+	observeMapPeak(len(s.notifIdemp), &s.peakNotifIdemp)
 	var n int64
 	s.history, n = compactSlice(s.history, func(e domain.StateHistoryEntry) bool {
 		return !e.OccurredAt.Before(historyCutoff)
@@ -635,15 +826,31 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		return !a.OccurredAt.Before(auditCutoff)
 	})
 	pruned += n
+	s.historyIdemp = shrinkMapIfSparse(s.historyIdemp, &s.peakHistoryIdemp)
+	s.notifIdemp = shrinkMapIfSparse(s.notifIdemp, &s.peakNotifIdemp)
 	s.histMu.Unlock()
 
 	// 3. Outbox & latest alert state pruning under outboxMu ONLY.
 	s.outboxMu.Lock()
+	observeMapPeak(len(s.outbox), &s.peakOutbox)
+	observeMapPeak(len(s.outboxByIdemp), &s.peakOutboxByIdemp)
+	observeMapPeak(len(s.outboxDispatch), &s.peakOutboxDispatch)
+	observeMapPeak(len(s.alertLatestState), &s.peakAlertLatestState)
 	pruned += s.pruneOutboxLocked(notifCutoff)
+	s.outbox = shrinkMapIfSparse(s.outbox, &s.peakOutbox)
+	s.outboxByIdemp = shrinkMapIfSparse(s.outboxByIdemp, &s.peakOutboxByIdemp)
+	s.outboxDispatch = shrinkMapIfSparse(s.outboxDispatch, &s.peakOutboxDispatch)
+	s.alertLatestState = shrinkMapIfSparse(s.alertLatestState, &s.peakAlertLatestState)
 	s.outboxMu.Unlock()
 
 	// 4. Operational, auth ticket, comment, discovery, snapshot & config revision pruning under opsMu ONLY.
 	s.opsMu.Lock()
+	observeMapPeak(len(s.comments), &s.peakComments)
+	observeMapPeak(len(s.downtimes), &s.peakDowntimes)
+	observeMapPeak(len(s.contactDowntimes), &s.peakContactDowntimes)
+	observeMapPeak(len(s.acks), &s.peakAcks)
+	observeMapPeak(len(s.oidcStates), &s.peakOIDCStates)
+	observeMapPeak(len(s.sseTickets), &s.peakSSETickets)
 	for id, c := range s.comments {
 		if !c.Persistent && c.CreatedAt.Before(commentsCutoff) {
 			delete(s.comments, id)
@@ -651,19 +858,19 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		}
 	}
 	for id, d := range s.downtimes {
-		if d.EndTime.Before(historyCutoff) && (d.Cancelled || !d.Active) {
+		if d.EndTime.Before(historyCutoff) {
 			delete(s.downtimes, id)
 			pruned++
 		}
 	}
 	for id, cd := range s.contactDowntimes {
-		if cd.EndTime.Before(historyCutoff) && (cd.Cancelled || !cd.Active) {
+		if cd.EndTime.Before(historyCutoff) {
 			delete(s.contactDowntimes, id)
 			pruned++
 		}
 	}
 	for id, a := range s.acks {
-		if !a.Active && a.CreatedAt.Before(historyCutoff) {
+		if (!a.Active && a.CreatedAt.Before(historyCutoff)) || (a.ExpiresAt != nil && a.ExpiresAt.Before(historyCutoff)) {
 			delete(s.acks, id)
 			pruned++
 		}
@@ -728,13 +935,19 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 		})
 		pruned += n
 	}
+	s.comments = shrinkMapIfSparse(s.comments, &s.peakComments)
+	s.downtimes = shrinkMapIfSparse(s.downtimes, &s.peakDowntimes)
+	s.contactDowntimes = shrinkMapIfSparse(s.contactDowntimes, &s.peakContactDowntimes)
+	s.acks = shrinkMapIfSparse(s.acks, &s.peakAcks)
+	s.oidcStates = shrinkMapIfSparse(s.oidcStates, &s.peakOIDCStates)
+	s.sseTickets = shrinkMapIfSparse(s.sseTickets, &s.peakSSETickets)
 	s.opsMu.Unlock()
 
 	// 5. Prune stale unreferenced output dictionaries under brief stateMu.RLock -> dictMu.Lock.
 	dictCutoff := now.AddDate(0, 0, -policy.OutputDictDays)
 	maxAgeCutoff := now.AddDate(0, 0, -90)
 	s.dictMu.RLock()
-	hasDicts := len(s.outputDicts) > 0
+	hasDicts := len(s.outputDicts) > 0 || s.peakOutputDicts >= minShrinkMapPeak
 	s.dictMu.RUnlock()
 	if hasDicts {
 		var evictedIDs []int32
@@ -751,6 +964,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 			}
 		}
 		s.dictMu.Lock()
+		observeMapPeak(len(s.outputDicts), &s.peakOutputDicts)
 		newestByFamily := make(map[string]outputcodec.Dictionary)
 		for _, d := range s.outputDicts {
 			cur, ok := newestByFamily[d.FamilyKey]
@@ -769,6 +983,7 @@ func (s *Store) RunRetentionMaintenance(ctx context.Context, policy store.Retent
 				pruned++
 			}
 		}
+		s.outputDicts = shrinkMapIfSparse(s.outputDicts, &s.peakOutputDicts)
 		s.dictMu.Unlock()
 		s.stateMu.RUnlock()
 		if s.outputCodec != nil {

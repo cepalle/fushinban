@@ -332,3 +332,294 @@ func TestMemoryStore_CompactedOutputPrivateBytesAndPruning(t *testing.T) {
 		t.Fatalf("expected pruned private bytes to drop sharply: after=%d before=%d", afterPrune, privateBytes)
 	}
 }
+
+func TestMemoryStore_CapEnforcement(t *testing.T) {
+	ctx := context.Background()
+	st := memory.NewWithOptions(memory.Options{
+		DisableOutputCodec:  true,
+		MaxPerfdataPoints:   10,
+		MaxHistoryRows:      10,
+		MaxNotificationRows: 8,
+		MaxAuditRows:        6,
+		MaxOutboxRows:       5,
+		MaxSnapshots:        3,
+		MaxConfigRevisions:  4,
+		MaxDiscoveryRuns:    3,
+	})
+	defer st.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. MaxPerfdataPoints evicts oldest points across metrics.
+	pts := make([]domain.PerfdataPoint, 18)
+	for i := range pts {
+		metric := "m1"
+		if i%2 == 1 {
+			metric = "m2"
+		}
+		pts[i] = domain.PerfdataPoint{
+			Time:        now.Add(time.Duration(i) * time.Second),
+			HostName:    "cap-h",
+			ServiceDesc: "CPU",
+			Metric:      metric,
+			Value:       float64(i),
+		}
+	}
+	if err := st.InsertPerfdata(ctx, pts); err != nil {
+		t.Fatalf("InsertPerfdata: %v", err)
+	}
+	stats, err := st.GetRetentionStats(ctx)
+	if err != nil || stats.PerfdataRows != 10 {
+		t.Fatalf("expected PerfdataRows=10 after cap enforcement, got %+v err=%v", stats, err)
+	}
+	m1Pts, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "cap-h", ServiceDesc: "CPU", Metric: "m1",
+		From: now.Add(-time.Minute), To: now.Add(time.Minute),
+	})
+	if err != nil || len(m1Pts) != 5 || m1Pts[0].Value != 8 {
+		t.Fatalf("expected newest 5 m1 points starting at val=8, got %+v err=%v", m1Pts, err)
+	}
+
+	// 2. MaxHistoryRows, MaxNotificationRows, MaxAuditRows.
+	for i := range 16 {
+		if err := st.AppendStateHistory(ctx, domain.StateHistoryEntry{
+			ObjectType: domain.ObjectHost, HostName: "cap-h", State: "DOWN",
+			Output: fmt.Sprintf("hist-%02d", i), OccurredAt: now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("AppendStateHistory %d: %v", i, err)
+		}
+		if err := st.AppendNotification(ctx, store.NotificationLogEntry{
+			ObjectType: domain.ObjectHost, HostName: "cap-h", ContactName: "ops",
+			Output: fmt.Sprintf("notif-%02d", i), OccurredAt: now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatalf("AppendNotification %d: %v", i, err)
+		}
+		if err := st.AppendAudit(ctx, "admin", "ACT", fmt.Sprintf("t-%02d", i), json.RawMessage(`{"k":1}`)); err != nil {
+			t.Fatalf("AppendAudit %d: %v", i, err)
+		}
+	}
+	stats, err = st.GetRetentionStats(ctx)
+	if err != nil || stats.HistoryRows != 10 || stats.NotificationRows != 8 || stats.AuditRows != 6 {
+		t.Fatalf("row caps mismatch: %+v err=%v", stats, err)
+	}
+	histPage, err := st.ListStateHistory(ctx, store.HistoryFilter{Limit: 3})
+	if err != nil || len(histPage) != 3 || cap(histPage) != 3 || histPage[0].Output != "hist-15" {
+		t.Fatalf("ListStateHistory page/cap mismatch: len=%d cap=%d first=%+v err=%v", len(histPage), cap(histPage), histPage, err)
+	}
+
+	// 3. MaxSnapshots, MaxConfigRevisions, MaxDiscoveryRuns.
+	for i := range 6 {
+		if err := st.SaveConfigSnapshot(ctx, domain.ConfigSnapshot{
+			Hash: fmt.Sprintf("snap-%d", i), LoadedAt: now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.SaveConfigRevision(ctx, domain.ConfigRevision{
+			Path: "hosts/a.cfg", Content: fmt.Sprintf("v%d", i), CreatedAt: now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveDiscoveryRun(ctx, domain.DiscoveryRun{
+			ID: fmt.Sprintf("run-%d", i), StartedAt: now.Add(time.Duration(i) * time.Second),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if revs, err := st.ListConfigRevisions(ctx, "hosts/a.cfg", 50); err != nil || len(revs) != 4 || revs[0].Content != "v5" {
+		t.Fatalf("expected 4 newest config revisions, got len=%d err=%v", len(revs), err)
+	}
+	if runs, err := st.ListDiscoveryRuns(ctx, 50); err != nil || len(runs) != 3 || runs[0].ID != "run-5" {
+		t.Fatalf("expected 3 newest discovery runs, got %+v err=%v", runs, err)
+	}
+
+	// 4. MaxOutboxRows evicts oldest closed/terminal rows first, then oldest open rows if needed.
+	owner := domain.AlertOwner{ID: "sched/1", LeaderEpoch: 1, SchedulerEpoch: 1}
+	if _, err := st.TakeOverAlerts(ctx, owner, map[string]int64{"cap-h": 0}); err != nil {
+		t.Fatal(err)
+	}
+	mkAlert := func(id string, offsetSec int) store.OutboxEntry {
+		return store.OutboxEntry{
+			ID:             id,
+			IdempotencyKey: "ik-" + id,
+			SchedulerName:  "sched",
+			MaxAttempts:    3,
+			CreatedAt:      now.Add(time.Duration(offsetSec) * time.Second),
+			Request: domain.NotificationRequest{
+				ID: id, ObjectType: domain.ObjectHost, HostName: "cap-h",
+				NotificationType: domain.NotificationProblem, State: "DOWN", ContactName: "ops",
+			},
+		}
+	}
+	for i := range 5 {
+		if err := st.EnqueueOutbox(ctx, owner.ID, mkAlert(fmt.Sprintf("ob-%d", i), i)); err != nil {
+			t.Fatalf("EnqueueOutbox ob-%d: %v", i, err)
+		}
+	}
+	// Mark ob-0 and ob-1 as delivered (closed), leaving ob-2..ob-4 open.
+	if err := st.MarkOutboxDelivered(ctx, "ob-0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.MarkOutboxDelivered(ctx, "ob-1"); err != nil {
+		t.Fatal(err)
+	}
+	// Enqueue ob-5 and ob-6 -> closed ob-0 and ob-1 must be evicted first, keeping all 5 open entries!
+	for _, i := range []int{5, 6} {
+		if err := st.EnqueueOutbox(ctx, owner.ID, mkAlert(fmt.Sprintf("ob-%d", i), i)); err != nil {
+			t.Fatalf("EnqueueOutbox ob-%d: %v", i, err)
+		}
+	}
+	entries := st.OutboxEntries()
+	if len(entries) != 5 {
+		t.Fatalf("expected 5 outbox entries at cap, got %d", len(entries))
+	}
+	for idx, wantID := range []string{"ob-2", "ob-3", "ob-4", "ob-5", "ob-6"} {
+		if entries[idx].ID != wantID {
+			t.Fatalf("outbox[%d] = %s, want %s (closed rows must be evicted before open rows)", idx, entries[idx].ID, wantID)
+		}
+	}
+	// Enqueue ob-7 when all 5 are open -> oldest open (ob-2) evicted.
+	if err := st.EnqueueOutbox(ctx, owner.ID, mkAlert("ob-7", 7)); err != nil {
+		t.Fatal(err)
+	}
+	entries = st.OutboxEntries()
+	if len(entries) != 5 || entries[0].ID != "ob-3" || entries[4].ID != "ob-7" {
+		t.Fatalf("expected oldest open ob-2 evicted when all open exceed cap, got %+v", entries)
+	}
+}
+
+func TestMemoryStore_StoredPerfPointRoundTripFidelity(t *testing.T) {
+	ctx := context.Background()
+	st := memory.NewWithOptions(memory.Options{DisableOutputCodec: true})
+	defer st.Close()
+
+	now := time.Now().UTC().Truncate(time.Second)
+	zero := 0.0
+	neg := -5.5
+	pos := 100.0
+
+	in := []domain.PerfdataPoint{
+		{
+			Time: now.Add(-3 * time.Minute), HostName: "pf-fid", ServiceDesc: "SVC", Metric: "m",
+			Value: 1.5, UOM: "ms", Warn: nil, Crit: nil, Min: nil, Max: nil,
+		},
+		{
+			Time: now.Add(-2 * time.Minute), HostName: "pf-fid", ServiceDesc: "SVC", Metric: "m",
+			Value: 2.5, UOM: "ms", Warn: &zero, Crit: &zero, Min: &zero, Max: &zero,
+		},
+		{
+			Time: now.Add(-1 * time.Minute), HostName: "pf-fid", ServiceDesc: "SVC", Metric: "m",
+			Value: 3.5, UOM: "ms", Warn: &zero, Crit: nil, Min: &neg, Max: &pos,
+		},
+	}
+	if err := st.InsertPerfdata(ctx, in); err != nil {
+		t.Fatalf("InsertPerfdata: %v", err)
+	}
+
+	got, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "pf-fid", ServiceDesc: "SVC", Metric: "m",
+		From: now.Add(-5 * time.Minute), To: now,
+	})
+	if err != nil || len(got) != 3 {
+		t.Fatalf("QueryPerfdata len=%d err=%v", len(got), err)
+	}
+	// Point 0: all thresholds strictly nil.
+	if got[0].Warn != nil || got[0].Crit != nil || got[0].Min != nil || got[0].Max != nil {
+		t.Fatalf("point 0 expected all nil thresholds, got %+v", got[0])
+	}
+	// Point 1: all thresholds non-nil and equal to 0.0.
+	if got[1].Warn == nil || *got[1].Warn != 0.0 ||
+		got[1].Crit == nil || *got[1].Crit != 0.0 ||
+		got[1].Min == nil || *got[1].Min != 0.0 ||
+		got[1].Max == nil || *got[1].Max != 0.0 {
+		t.Fatalf("point 1 expected non-nil 0.0 thresholds, got %+v", got[1])
+	}
+	// Point 2: mixed nil vs 0.0 vs non-zero.
+	if got[2].Warn == nil || *got[2].Warn != 0.0 ||
+		got[2].Crit != nil ||
+		got[2].Min == nil || *got[2].Min != -5.5 ||
+		got[2].Max == nil || *got[2].Max != 100.0 {
+		t.Fatalf("point 2 mixed thresholds mismatch: %+v", got[2])
+	}
+
+	// Verify downsampling path also preserves non-nil 0.0 Warn/Crit without cloning all raw points.
+	ds, err := st.QueryPerfdata(ctx, store.PerfdataQuery{
+		HostName: "pf-fid", ServiceDesc: "SVC", Metric: "m",
+		From: now.Add(-4 * time.Minute), To: now, MaxPoints: 1,
+	})
+	if err != nil || len(ds) != 1 {
+		t.Fatalf("downsampled QueryPerfdata len=%d err=%v", len(ds), err)
+	}
+	if ds[0].Warn == nil || *ds[0].Warn != 0.0 || ds[0].Crit == nil || *ds[0].Crit != 0.0 {
+		t.Fatalf("downsampled point lost 0.0 warn/crit: %+v", ds[0])
+	}
+	if ds[0].Min == nil || *ds[0].Min != 1.5 || ds[0].Max == nil || *ds[0].Max != 3.5 {
+		t.Fatalf("downsampled actual min/max mismatch: %+v", ds[0])
+	}
+}
+
+func TestMemoryStore_PrunesExpiredActiveDowntimesAndExpiringAcks(t *testing.T) {
+	ctx := context.Background()
+	st := memory.NewWithOptions(memory.Options{DisableOutputCodec: true})
+	defer st.Close()
+
+	// Verify DefaultMemoryRetentionPolicy tight defaults.
+	memPol := store.DefaultMemoryRetentionPolicy()
+	if memPol.PerfdataDays != 1 || memPol.HourlyRollupDays != 7 || memPol.HistoryDays != 7 ||
+		memPol.NotificationDays != 7 || memPol.AuditDays != 30 || memPol.CommentsDays != 7 ||
+		memPol.OutputDictDays != store.MinOutputDictDays {
+		t.Fatalf("unexpected DefaultMemoryRetentionPolicy: %+v", memPol)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	oldStart := now.Add(-20 * 24 * time.Hour)
+	oldEnd := now.Add(-15 * 24 * time.Hour)
+	oldExp := now.Add(-10 * 24 * time.Hour)
+
+	// Stale Active=true expired downtime & contact downtime + expired Active=true ack.
+	if err := st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-stale-active", ObjectType: domain.ObjectHost, HostName: "h-exp", Author: "ops",
+		StartTime: oldStart, EndTime: oldEnd, Active: true, Cancelled: false, CreatedAt: oldStart,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-future", ObjectType: domain.ObjectHost, HostName: "h-exp", Author: "ops",
+		StartTime: now.Add(-time.Hour), EndTime: now.Add(time.Hour), Active: true, Cancelled: false, CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertContactDowntime(ctx, domain.ContactDowntime{
+		ID: "cd-stale-active", ContactName: "bob", Author: "ops",
+		StartTime: oldStart, EndTime: oldEnd, Active: true, Cancelled: false, CreatedAt: oldStart,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAcknowledgement(ctx, domain.Acknowledgement{
+		ID: "ack-expired-active", ObjectType: domain.ObjectHost, HostName: "h-exp", Author: "ops",
+		Active: true, CreatedAt: oldStart, ExpiresAt: &oldExp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAcknowledgement(ctx, domain.Acknowledgement{
+		ID: "ack-no-expiry", ObjectType: domain.ObjectHost, HostName: "h-exp", Author: "ops",
+		Active: true, CreatedAt: oldStart, ExpiresAt: nil,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RunRetentionMaintenance(ctx, memPol); err != nil {
+		t.Fatalf("RunRetentionMaintenance: %v", err)
+	}
+
+	dts, err := st.ListDowntimes(ctx, "h-exp", "", false)
+	if err != nil || len(dts) != 1 || dts[0].ID != "dt-future" {
+		t.Fatalf("expected stale active expired downtime pruned and future kept, got %+v err=%v", dts, err)
+	}
+	cds, err := st.ListContactDowntimes(ctx, "bob", false)
+	if err != nil || len(cds) != 0 {
+		t.Fatalf("expected stale active expired contact downtime pruned, got %+v err=%v", cds, err)
+	}
+	acks, err := st.ListAcknowledgements(ctx, "h-exp", "", false)
+	if err != nil || len(acks) != 1 || acks[0].ID != "ack-no-expiry" {
+		t.Fatalf("expected expired active ack pruned and non-expiring active ack kept, got %+v err=%v", acks, err)
+	}
+}

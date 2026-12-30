@@ -304,6 +304,7 @@ func (s *Store) SaveOutputDictionary(ctx context.Context, dict outputcodec.Dicti
 		return nil
 	}
 	s.outputDicts[cp.ID] = cp
+	observeMapPeak(len(s.outputDicts), &s.peakOutputDicts)
 	s.dictMu.Unlock()
 	return nil
 }
@@ -423,6 +424,7 @@ func (s *Store) DeleteOutputDictionary(ctx context.Context, dictID int32) error 
 			return fmt.Errorf("%w: output dictionary %d is still referenced by live service status", store.ErrConflict, dictID)
 		}
 	}
+	observeMapPeak(len(s.outputDicts), &s.peakOutputDicts)
 	delete(s.outputDicts, dictID)
 	s.dictMu.Unlock()
 	s.stateMu.RUnlock()

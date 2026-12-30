@@ -145,6 +145,7 @@ and idempotent across concurrent pod starts).
       done
   env:
     {{- include "shinken-go.databaseEnv" . | nindent 4 }}
+    {{- include "shinken-go.runtimeEnv" . | nindent 4 }}
   volumeMounts:
     - name: tmp
       mountPath: /tmp
@@ -222,6 +223,35 @@ postgresql.enabled=false with postgresql.externalSecretRef pointing to a pre-enc
 {{- else if .Values.postgresql.externalUrl }}
 - name: SHINKEN_DATABASE_URL
   value: {{ .Values.postgresql.externalUrl | quote }}
+{{- end }}
+{{- end }}
+
+{{/*
+Go runtime memory/GC tuning environment variables (cgroup-aware GOMEMLIMIT auto-detection
+plus optional explicit GOMEMLIMIT / GOGC overrides).
+*/}}
+{{- define "shinken-go.runtimeEnv" -}}
+{{- $rt := .Values.runtime | default dict -}}
+{{- $auto := true -}}
+{{- if and (hasKey $rt "autoMemLimit") (not (kindIs "invalid" $rt.autoMemLimit)) -}}
+  {{- $auto = $rt.autoMemLimit -}}
+{{- end -}}
+- name: SHINKEN_AUTO_MEMLIMIT
+  value: {{ $auto | quote }}
+{{- if and (hasKey $rt "memLimitRatio") (not (kindIs "invalid" $rt.memLimitRatio)) (ne (toString $rt.memLimitRatio) "") }}
+- name: SHINKEN_MEMLIMIT_RATIO
+  value: {{ $rt.memLimitRatio | quote }}
+{{- else }}
+- name: SHINKEN_MEMLIMIT_RATIO
+  value: "0.85"
+{{- end }}
+{{- if and (hasKey $rt "gomemlimit") (not (kindIs "invalid" $rt.gomemlimit)) (ne (toString $rt.gomemlimit) "") }}
+- name: GOMEMLIMIT
+  value: {{ $rt.gomemlimit | quote }}
+{{- end }}
+{{- if and (hasKey $rt "gogc") (not (kindIs "invalid" $rt.gogc)) (ne (toString $rt.gogc) "") }}
+- name: GOGC
+  value: {{ $rt.gogc | quote }}
 {{- end }}
 {{- end }}
 

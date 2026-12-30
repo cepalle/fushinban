@@ -495,6 +495,7 @@ func runMigrate(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if strings.TrimSpace(*dbURL) == "" {
 		return newUsageError("--database-url or SHINKEN_DATABASE_URL required")
 	}
+	applyRuntimeMemLimit(logger)
 	ctx, cancel := signalContext()
 	defer cancel()
 	st, err := openPostgresWithRetry(ctx, *dbURL, true, logger)

@@ -11,7 +11,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash"
 	"hash/crc32"
 	"io"
 	"log/slog"
@@ -331,11 +330,13 @@ func (s *Server) replayGuard() *replayCache {
 	return s.replay
 }
 
+var discardLogger = slog.New(slog.NewTextHandler(io.Discard, nil))
+
 func (s *Server) logger() *slog.Logger {
 	if s.Logger != nil {
 		return s.Logger
 	}
-	return slog.New(slog.NewTextHandler(io.Discard, nil))
+	return discardLogger
 }
 
 func (s *Server) connTimeout() time.Duration {
@@ -726,27 +727,26 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 }
 
 func computeReplayKey(pkt Packet, wireTS uint32) replayKey {
-	h := sha256.New()
-	var hdr [6]byte
-	binary.BigEndian.PutUint32(hdr[0:4], wireTS)
-	binary.BigEndian.PutUint16(hdr[4:6], uint16(int16(pkt.ReturnCode)))
-	h.Write(hdr[:])
-	writeLenPrefixed(h, pkt.HostName)
-	writeLenPrefixed(h, pkt.ServiceDesc)
-	writeLenPrefixed(h, pkt.PluginOutput)
-	var sum [sha256.Size]byte
-	h.Sum(sum[:0])
+	totalLen := 6 + 4 + len(pkt.HostName) + 4 + len(pkt.ServiceDesc) + 4 + len(pkt.PluginOutput)
+	var stackBuf [1024]byte
+	var buf []byte
+	if totalLen <= len(stackBuf) {
+		buf = stackBuf[:0]
+	} else {
+		buf = make([]byte, 0, totalLen)
+	}
+	buf = binary.BigEndian.AppendUint32(buf, wireTS)
+	buf = binary.BigEndian.AppendUint16(buf, uint16(int16(pkt.ReturnCode)))
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(pkt.HostName)))
+	buf = append(buf, pkt.HostName...)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(pkt.ServiceDesc)))
+	buf = append(buf, pkt.ServiceDesc...)
+	buf = binary.BigEndian.AppendUint32(buf, uint32(len(pkt.PluginOutput)))
+	buf = append(buf, pkt.PluginOutput...)
 	return replayKey{
 		timestamp:   wireTS,
-		payloadHash: sum,
+		payloadHash: sha256.Sum256(buf),
 	}
-}
-
-func writeLenPrefixed(w hash.Hash, s string) {
-	var lenBuf [4]byte
-	binary.BigEndian.PutUint32(lenBuf[:], uint32(len(s)))
-	w.Write(lenBuf[:])
-	w.Write([]byte(s))
 }
 
 // Send connects to an NSCA v3 server at addr, reads its 132-byte init packet,
@@ -860,16 +860,21 @@ func derivePacketIV(baseIV []byte, pktIdx uint64) [IVSize]byte {
 		copy(out[:], baseIV)
 		return out
 	}
-	var counter [12]byte
-	binary.BigEndian.PutUint64(counter[0:8], pktIdx)
+	var stackBuf [IVSize + 12]byte
+	var in []byte
+	if len(baseIV) <= IVSize {
+		in = stackBuf[:len(baseIV)+12]
+	} else {
+		in = make([]byte, len(baseIV)+12)
+	}
+	copy(in, baseIV)
+	counterOff := len(baseIV)
+	binary.BigEndian.PutUint64(in[counterOff:counterOff+8], pktIdx)
 	for blk := uint32(0); blk < IVSize/sha256.Size; blk++ {
-		binary.BigEndian.PutUint32(counter[8:12], blk)
-		h := sha256.New()
-		h.Write(baseIV)
-		h.Write(counter[:])
-		sum := h.Sum(nil)
+		binary.BigEndian.PutUint32(in[counterOff+8:counterOff+12], blk)
+		sum := sha256.Sum256(in)
 		off := int(blk) * sha256.Size
-		copy(out[off:off+sha256.Size], sum)
+		copy(out[off:off+sha256.Size], sum[:])
 	}
 	return out
 }

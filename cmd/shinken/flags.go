@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/api"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/packs"
@@ -100,6 +101,54 @@ func envDuration(key string, fallback time.Duration) time.Duration {
 		slog.Warn("invalid duration environment variable; using default", "key", key, "value", v, "default", fallback, "err", err)
 	}
 	return fallback
+}
+
+func envFloat(key string, fallback float64) float64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		f, err := strconv.ParseFloat(v, 64)
+		if err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return f
+		}
+		slog.Warn("invalid float environment variable; using default", "key", key, "value", v, "default", fallback, "err", err)
+	}
+	return fallback
+}
+
+func applyRuntimeMemLimit(logger *slog.Logger) memlimit.Result {
+	return memlimit.Apply(memlimit.Config{
+		Auto:   envBool("SHINKEN_AUTO_MEMLIMIT", true),
+		Ratio:  envFloat("SHINKEN_MEMLIMIT_RATIO", memlimit.DefaultRatio),
+		Logger: logger,
+	})
+}
+
+type pprofFlags struct {
+	Addr               string
+	AllowInsecurePprof bool
+}
+
+func addPprofFlags(fs *flag.FlagSet) *pprofFlags {
+	cfg := &pprofFlags{}
+	fs.StringVar(&cfg.Addr, "pprof-addr", envStr("SHINKEN_PPROF_ADDR", ""), "opt-in Go pprof HTTP listen address (empty disables; loopback-only unless --allow-insecure-pprof or --dev-mode)")
+	fs.BoolVar(&cfg.AllowInsecurePprof, "allow-insecure-pprof", envBool("SHINKEN_ALLOW_INSECURE_PPROF", false), "allow opt-in pprof HTTP server on non-loopback addresses (unsafe in production)")
+	return cfg
+}
+
+func (c *pprofFlags) validate(devMode bool, logger *slog.Logger) error {
+	if c == nil || strings.TrimSpace(c.Addr) == "" {
+		return nil
+	}
+	if isLoopbackListenAddr(c.Addr) {
+		return nil
+	}
+	if c.AllowInsecurePprof || devMode {
+		if logger != nil {
+			logger.Warn("starting opt-in pprof HTTP server on non-loopback address (explicitly permitted)",
+				"addr", c.Addr, "allow_insecure_pprof", c.AllowInsecurePprof, "dev_mode", devMode)
+		}
+		return nil
+	}
+	return fmt.Errorf("refusing to start pprof HTTP server on non-loopback address %q without --allow-insecure-pprof / SHINKEN_ALLOW_INSECURE_PPROF=true or --dev-mode", c.Addr)
 }
 
 func splitCSV(raw string) []string {
@@ -579,6 +628,7 @@ func (c *apiFlags) seedAdmin(ctx context.Context, srv *api.Server, st store.Auth
 }
 
 type retentionFlags struct {
+	fs               *flag.FlagSet
 	PerfdataDays     int
 	HourlyRollupDays int
 	HistoryDays      int
@@ -590,7 +640,7 @@ type retentionFlags struct {
 
 func addRetentionFlags(fs *flag.FlagSet) *retentionFlags {
 	def := store.DefaultRetentionPolicy()
-	r := &retentionFlags{}
+	r := &retentionFlags{fs: fs}
 	fs.IntVar(&r.PerfdataDays, "retention-perfdata-days", envInt("SHINKEN_RETENTION_PERFDATA_DAYS", def.PerfdataDays), "days to retain raw perfdata samples")
 	fs.IntVar(&r.HourlyRollupDays, "retention-rollup-days", envInt("SHINKEN_RETENTION_ROLLUP_DAYS", def.HourlyRollupDays), "days to retain hourly perfdata rollups")
 	fs.IntVar(&r.HistoryDays, "retention-history-days", envInt("SHINKEN_RETENTION_HISTORY_DAYS", def.HistoryDays), "days to retain state history")
@@ -614,6 +664,45 @@ func (r *retentionFlags) Policy() store.RetentionPolicy {
 		AuditDays:        r.AuditDays,
 		CommentsDays:     r.CommentsDays,
 	}
+}
+
+// PolicyForStore returns the configured retention policy, defaulting to shorter
+// memory-safe windows when running with the ephemeral in-memory store unless the
+// operator explicitly overrode a window via CLI flag or environment variable.
+func (r *retentionFlags) PolicyForStore(hasDatabase bool) store.RetentionPolicy {
+	if hasDatabase {
+		return r.Policy()
+	}
+	visited := make(map[string]bool)
+	if r.fs != nil {
+		r.fs.Visit(func(f *flag.Flag) {
+			visited[f.Name] = true
+		})
+	}
+	explicit := func(flagName, envKey string) bool {
+		return visited[flagName] || strings.TrimSpace(os.Getenv(envKey)) != ""
+	}
+	mem := store.DefaultMemoryRetentionPolicy()
+	if explicit("retention-perfdata-days", "SHINKEN_RETENTION_PERFDATA_DAYS") {
+		mem.PerfdataDays = r.PerfdataDays
+	}
+	if explicit("retention-rollup-days", "SHINKEN_RETENTION_ROLLUP_DAYS") {
+		mem.HourlyRollupDays = r.HourlyRollupDays
+	}
+	if explicit("retention-history-days", "SHINKEN_RETENTION_HISTORY_DAYS") {
+		mem.HistoryDays = r.HistoryDays
+		mem.NotificationDays = r.HistoryDays
+	}
+	if explicit("retention-notification-days", "SHINKEN_RETENTION_NOTIFICATION_DAYS") && r.NotificationDays >= 0 {
+		mem.NotificationDays = r.NotificationDays
+	}
+	if explicit("retention-audit-days", "SHINKEN_RETENTION_AUDIT_DAYS") {
+		mem.AuditDays = r.AuditDays
+	}
+	if explicit("retention-comments-days", "SHINKEN_RETENTION_COMMENTS_DAYS") {
+		mem.CommentsDays = r.CommentsDays
+	}
+	return mem
 }
 
 type dbRoleDefaults struct {

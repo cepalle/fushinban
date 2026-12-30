@@ -51,9 +51,7 @@ type triggerCache struct {
 
 func newTriggerCache(capacity int) *triggerCache {
 	return &triggerCache{
-		cap:   capacity,
-		order: list.New(),
-		items: make(map[triggerCacheKey]*list.Element, capacity),
+		cap: capacity,
 	}
 }
 
@@ -84,6 +82,10 @@ func (c *triggerCache) getOrCompile(t domain.Trigger) *CompiledTrigger {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.compileCalls++
+	if c.items == nil {
+		c.items = make(map[triggerCacheKey]*list.Element)
+		c.order = list.New()
+	}
 	if elem, ok := c.items[key]; ok {
 		c.order.MoveToFront(elem)
 		return elem.Value.(*triggerLRUEntry).val

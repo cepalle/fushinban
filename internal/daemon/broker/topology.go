@@ -3,6 +3,7 @@
 package broker
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -444,50 +445,45 @@ func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 	)
 }
 
-func cloneAnyValue(v any) any {
-	switch tv := v.(type) {
-	case map[string]any:
-		return cloneAnyMap(tv)
-	case []any:
-		if tv == nil {
-			return nil
-		}
-		cp := make([]any, len(tv))
-		for i, item := range tv {
-			cp[i] = cloneAnyValue(item)
-		}
-		return cp
-	default:
-		return v
-	}
-}
-
-func cloneAnyMap(src map[string]any) map[string]any {
-	if src == nil {
-		return nil
-	}
-	cp := make(map[string]any, len(src))
-	for k, v := range src {
-		cp[k] = cloneAnyValue(v)
-	}
-	return cp
-}
-
 // GetConfigObjects fetches compiled objects from Arbiter for the Config Browser UI.
+// Cached per configHash as compact raw JSON bytes (zero GC pointers) and unmarshaled
+// on demand so large object trees are never permanently pinned in Broker RAM.
 func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
-	return cachedArbiterGet(
+	if len(d.arbiterCandidates()) == 0 {
+		return map[string]any{}, nil
+	}
+	raw, err := cachedArbiterGet(
 		d, ctx, "cfg:", &d.cfgCacheHash, &d.cfgCache,
-		func(v map[string]any) bool { return v != nil },
-		cloneAnyMap,
-		map[string]any{},
-		func(sfCtx context.Context, arbURL string) (map[string]any, error) {
-			var body map[string]any
-			if err := d.client.GetJSON(sfCtx, arbURL+"/rpc/config-objects", &body); err != nil {
+		func(v []byte) bool { return len(v) > 0 },
+		func(v []byte) []byte { return v }, // immutable compact JSON bytes
+		nil,
+		func(sfCtx context.Context, arbURL string) ([]byte, error) {
+			var msg json.RawMessage
+			if err := d.client.GetJSON(sfCtx, arbURL+"/rpc/config-objects", &msg); err != nil {
 				return nil, err
 			}
-			return body, nil
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, msg); err != nil {
+				return nil, err
+			}
+			b := bytes.Clone(compact.Bytes())
+			if len(b) == 0 || (b[0] != '{' && !bytes.Equal(b, []byte("null"))) {
+				var check map[string]any
+				if err := json.Unmarshal(b, &check); err != nil {
+					return nil, err
+				}
+			}
+			return b, nil
 		},
 	)
+	if err != nil {
+		return nil, err
+	}
+	var out map[string]any
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // GetDiscoveryRules fetches compiled discovery rules from Arbiter.

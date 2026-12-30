@@ -285,10 +285,12 @@ func (s *Store) SaveOIDCState(ctx context.Context, state string, data store.OIDC
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()
 	if _, exists := s.oidcStates[state]; !exists {
+		observeMapPeak(len(s.oidcStates), &s.peakOIDCStates)
 		evictBoundedMap(s.oidcStates, maxOIDCStates, now, func(v store.OIDCState) time.Time { return v.ExpiresAt })
 	}
 	data.ExpiresAt = data.ExpiresAt.UTC()
 	s.oidcStates[state] = data
+	observeMapPeak(len(s.oidcStates), &s.peakOIDCStates)
 	return nil
 }
 
@@ -305,6 +307,7 @@ func (s *Store) ConsumeOIDCState(ctx context.Context, state string) (store.OIDCS
 	if !ok {
 		return store.OIDCState{}, false, nil
 	}
+	observeMapPeak(len(s.oidcStates), &s.peakOIDCStates)
 	delete(s.oidcStates, state)
 	if !data.ExpiresAt.After(time.Now().UTC()) {
 		return store.OIDCState{}, false, nil
@@ -323,6 +326,7 @@ func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SS
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()
 	if _, exists := s.sseTickets[ticketHash]; !exists {
+		observeMapPeak(len(s.sseTickets), &s.peakSSETickets)
 		evictBoundedMap(s.sseTickets, maxSSETickets, now, func(v store.SSETicket) time.Time { return v.ExpiresAt })
 	}
 	t.ExpiresAt = t.ExpiresAt.UTC()
@@ -330,6 +334,7 @@ func (s *Store) SaveSSETicket(ctx context.Context, ticketHash string, t store.SS
 		t.SessionExp = t.SessionExp.UTC()
 	}
 	s.sseTickets[ticketHash] = t
+	observeMapPeak(len(s.sseTickets), &s.peakSSETickets)
 	return nil
 }
 
@@ -346,6 +351,7 @@ func (s *Store) ConsumeSSETicket(ctx context.Context, ticketHash string) (store.
 	if !ok {
 		return store.SSETicket{}, false, nil
 	}
+	observeMapPeak(len(s.sseTickets), &s.peakSSETickets)
 	delete(s.sseTickets, ticketHash)
 	if !t.ExpiresAt.After(time.Now().UTC()) {
 		return store.SSETicket{}, false, nil

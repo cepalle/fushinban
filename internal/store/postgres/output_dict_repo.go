@@ -193,6 +193,39 @@ func (s *Store) latestOutputDictionaryForFamily(ctx context.Context, familyKey s
 	return &d, nil
 }
 
+// listRecentOutputDictionaries loads at most limit newest dictionaries ordered ascending
+// by (created_at, dict_id) so Codec.LoadDictionaries activates the newest dictionary per
+// family without fetching thousands of historical rows only to discard them.
+func (s *Store) listRecentOutputDictionaries(ctx context.Context, limit int) ([]outputcodec.Dictionary, error) {
+	if limit <= 0 {
+		limit = outputcodec.DefaultMaxCachedDicts
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT dict_id, family_key, kind, content_sha256, dict_bytes, sample_count, created_at, last_used_at
+		FROM (
+			SELECT dict_id, family_key, kind, content_sha256, dict_bytes, sample_count, created_at, last_used_at
+			FROM output_dictionaries
+			ORDER BY created_at DESC, dict_id DESC
+			LIMIT $1
+		) recent
+		ORDER BY created_at ASC, dict_id ASC
+	`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []outputcodec.Dictionary
+	for rows.Next() {
+		var d outputcodec.Dictionary
+		if err := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
 // ListOutputDictionaries returns all persisted output dictionaries ordered from oldest to newest
 // so Codec.LoadDictionaries activates the newest dictionary per family.
 func (s *Store) ListOutputDictionaries(ctx context.Context) ([]outputcodec.Dictionary, error) {
@@ -417,43 +450,45 @@ func (s *Store) refreshNewOutputDicts(ctx context.Context) {
 	defer cancel()
 
 	var (
-		rows pgx.Rows
-		err  error
+		loaded []outputcodec.Dictionary
+		err    error
 	)
 	if since.IsZero() {
-		rows, err = s.pool.Query(rctx, `
-			SELECT dict_id, family_key, kind, content_sha256, dict_bytes, sample_count, created_at, last_used_at
-			FROM output_dictionaries
-			ORDER BY created_at ASC, dict_id ASC
-		`)
+		loaded, err = s.listRecentOutputDictionaries(rctx, outputcodec.DefaultMaxCachedDicts)
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("initial output dictionary refresh failed", "error", err)
+			}
+			return
+		}
 	} else {
+		var rows pgx.Rows
 		rows, err = s.pool.Query(rctx, `
 			SELECT dict_id, family_key, kind, content_sha256, dict_bytes, sample_count, created_at, last_used_at
 			FROM output_dictionaries
 			WHERE created_at >= $1
 			ORDER BY created_at ASC, dict_id ASC
 		`, since.Add(-1*time.Second))
-	}
-	if err != nil {
-		if ctx.Err() == nil {
-			slog.Warn("incremental output dictionary refresh failed", "error", err)
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("incremental output dictionary refresh failed", "error", err)
+			}
+			return
 		}
-		return
-	}
-	var loaded []outputcodec.Dictionary
-	for rows.Next() {
-		var d outputcodec.Dictionary
-		if scanErr := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt); scanErr != nil {
+		for rows.Next() {
+			var d outputcodec.Dictionary
+			if scanErr := rows.Scan(&d.ID, &d.FamilyKey, &d.Kind, &d.ContentSHA256, &d.Bytes, &d.SampleCount, &d.CreatedAt, &d.LastUsedAt); scanErr != nil {
+				rows.Close()
+				return
+			}
+			loaded = append(loaded, d)
+		}
+		if err := rows.Err(); err != nil {
 			rows.Close()
 			return
 		}
-		loaded = append(loaded, d)
-	}
-	if err := rows.Err(); err != nil {
 		rows.Close()
-		return
 	}
-	rows.Close()
 
 	if len(loaded) == 0 {
 		return

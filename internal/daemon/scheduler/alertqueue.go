@@ -121,6 +121,13 @@ type alertQueue struct {
 	handed   map[string]*inflightAlert
 	// instances is the last time each Reactionner process asked for work.
 	instances map[string]time.Time
+
+	byIDPeak            int
+	problemsPeak        int
+	recoveryCountPeak   int
+	delayedByTargetPeak int
+	handedPeak          int
+	claimingPeak        int
 }
 
 func newAlertQueue(capacity int) alertQueue {
@@ -145,6 +152,69 @@ func (q *alertQueue) clearWaiting() {
 	q.recoveryCount = make(map[string]int)
 	q.delayedByTarget = make(map[string][]*queuedAlert)
 	q.rrIdx = 0
+	q.byIDPeak = 0
+	q.problemsPeak = 0
+	q.recoveryCountPeak = 0
+	q.delayedByTargetPeak = 0
+}
+
+func (q *alertQueue) notePeaks() {
+	if n := len(q.byID); n > q.byIDPeak {
+		q.byIDPeak = n
+	}
+	if n := len(q.problems); n > q.problemsPeak {
+		q.problemsPeak = n
+	}
+	if n := len(q.recoveryCount); n > q.recoveryCountPeak {
+		q.recoveryCountPeak = n
+	}
+	if n := len(q.delayedByTarget); n > q.delayedByTargetPeak {
+		q.delayedByTargetPeak = n
+	}
+	if n := len(q.handed); n > q.handedPeak {
+		q.handedPeak = n
+	}
+	if n := len(q.claiming); n > q.claimingPeak {
+		q.claimingPeak = n
+	}
+}
+
+// shrink recreates empty high-churn maps after peaking above shrinkThreshold and
+// shrinks oversized delayed heaps.
+func (q *alertQueue) shrink() {
+	q.notePeaks()
+	for _, rq := range q.waiting {
+		if rq != nil && cap(rq.delayed) > shrinkThreshold && len(rq.delayed) < cap(rq.delayed)/4 {
+			newCap := max(len(rq.delayed)*2, 256)
+			shrunk := make(delayedAlertHeap, len(rq.delayed), newCap)
+			copy(shrunk, rq.delayed)
+			rq.delayed = shrunk
+		}
+	}
+	if len(q.byID) == 0 && q.byIDPeak > shrinkThreshold {
+		q.byID = make(map[string]*queuedAlert)
+		q.byIDPeak = 0
+	}
+	if len(q.problems) == 0 && q.problemsPeak > shrinkThreshold {
+		q.problems = make(map[string]*queuedAlert)
+		q.problemsPeak = 0
+	}
+	if len(q.recoveryCount) == 0 && q.recoveryCountPeak > shrinkThreshold {
+		q.recoveryCount = make(map[string]int)
+		q.recoveryCountPeak = 0
+	}
+	if len(q.delayedByTarget) == 0 && q.delayedByTargetPeak > shrinkThreshold {
+		q.delayedByTarget = make(map[string][]*queuedAlert)
+		q.delayedByTargetPeak = 0
+	}
+	if len(q.handed) == 0 && q.handedPeak > shrinkThreshold {
+		q.handed = make(map[string]*inflightAlert)
+		q.handedPeak = 0
+	}
+	if len(q.claiming) == 0 && q.claimingPeak > shrinkThreshold {
+		q.claiming = make(map[string]*queuedAlert)
+		q.claimingPeak = 0
+	}
 }
 
 func (q *alertQueue) waitingCount() int { return len(q.byID) }
@@ -207,6 +277,9 @@ func (q *alertQueue) addDelayed(rq *realmAlertQueue, a *queuedAlert, target stri
 	a.readyEl = nil
 	heap.Push(&rq.delayed, a)
 	q.delayedByTarget[target] = append(q.delayedByTarget[target], a)
+	if n := len(q.delayedByTarget); n > q.delayedByTargetPeak {
+		q.delayedByTargetPeak = n
+	}
 }
 
 func (q *alertQueue) removeDelayedTarget(target string, a *queuedAlert) {
@@ -275,6 +348,7 @@ func (q *alertQueue) push(a *queuedAlert) (superseded *queuedAlert, ok bool) {
 		delete(q.problems, target)
 		q.recoveryCount[target]++
 	}
+	q.notePeaks()
 	return superseded, true
 }
 
@@ -308,6 +382,7 @@ func (q *alertQueue) putBack(alerts ...*queuedAlert) (superseded []*queuedAlert)
 		} else if a.isRecovery() {
 			q.recoveryCount[target]++
 		}
+		q.notePeaks()
 	}
 	return superseded
 }

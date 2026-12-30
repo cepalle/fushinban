@@ -93,7 +93,16 @@ var validTableColumns = map[string]map[string]bool{
 	},
 }
 
-func hostRecord(h domain.HostStatus) map[string]any {
+// emptyCustomVars is a shared read-only empty map returned when a record has no
+// custom variables or when the query does not reference custom_variables.
+// Callers must never mutate the returned map.
+var emptyCustomVars = map[string]string{}
+
+func hostRecord(h domain.HostStatus, includeCustomVars bool) map[string]any {
+	cv := emptyCustomVars
+	if includeCustomVars {
+		cv = cloneCustomVars(h.CustomVars)
+	}
 	return map[string]any{
 		"name":                      h.Name,
 		"host_name":                 h.Name,
@@ -141,11 +150,15 @@ func hostRecord(h domain.HostStatus) map[string]any {
 		"source_problems":           h.SourceProblems,
 		"impacts":                   h.Impacts,
 		"scheduler_name":            h.SchedulerName,
-		"custom_variables":          cloneCustomVars(h.CustomVars),
+		"custom_variables":          cv,
 	}
 }
 
-func serviceRecord(s domain.ServiceStatus) map[string]any {
+func serviceRecord(s domain.ServiceStatus, includeCustomVars bool) map[string]any {
+	cv := emptyCustomVars
+	if includeCustomVars {
+		cv = cloneCustomVars(s.CustomVars)
+	}
 	return map[string]any{
 		"host_name":                 s.HostName,
 		"description":               s.Description,
@@ -193,7 +206,7 @@ func serviceRecord(s domain.ServiceStatus) map[string]any {
 		"source_problems":           s.SourceProblems,
 		"impacts":                   s.Impacts,
 		"scheduler_name":            s.SchedulerName,
-		"custom_variables":          cloneCustomVars(s.CustomVars),
+		"custom_variables":          cv,
 	}
 }
 
@@ -395,6 +408,9 @@ func buildServiceGroupRecords(svcs []domain.ServiceStatus) []map[string]any {
 }
 
 func cloneCustomVars(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return emptyCustomVars
+	}
 	dst := make(map[string]string, len(src))
 	for k, v := range src {
 		dst[k] = v
@@ -575,18 +591,14 @@ func pushdownServiceFilter(filters []filterNode) (f store.ServiceFilter, exact b
 	return f, exact
 }
 
-func queryNeedsLongOutput(q parsedQuery) bool {
-	isLong := func(col string) bool {
-		lc := strings.ToLower(strings.TrimSpace(col))
-		return lc == "long_output" || lc == "long_plugin_output"
-	}
+func queryReferencesColumn(q parsedQuery, match func(string) bool) bool {
 	for _, c := range q.columns {
-		if isLong(c) {
+		if match(c) {
 			return true
 		}
 	}
 	for _, sp := range q.sorts {
-		if isLong(sp.column) {
+		if match(sp.column) {
 			return true
 		}
 	}
@@ -594,7 +606,7 @@ func queryNeedsLongOutput(q parsedQuery) bool {
 	checkNode = func(n filterNode) bool {
 		switch v := n.(type) {
 		case leafFilter:
-			return isLong(v.field)
+			return match(v.field)
 		case compoundFilter:
 			for _, child := range v.nodes {
 				if checkNode(child) {
@@ -617,6 +629,19 @@ func queryNeedsLongOutput(q parsedQuery) bool {
 		}
 	}
 	return false
+}
+
+func queryNeedsLongOutput(q parsedQuery) bool {
+	return queryReferencesColumn(q, func(col string) bool {
+		lc := strings.ToLower(strings.TrimSpace(col))
+		return lc == "long_output" || lc == "long_plugin_output"
+	})
+}
+
+func queryNeedsCustomVars(q parsedQuery) bool {
+	return queryReferencesColumn(q, func(col string) bool {
+		return strings.EqualFold(strings.TrimSpace(col), "custom_variables")
+	})
 }
 
 func hostgroupNeedsServices(q parsedQuery) bool {

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/runtimemetrics"
 )
 
 type daemonMetric struct {
@@ -86,6 +87,7 @@ func FormatMetrics(info domain.DaemonInfo) string {
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s %s\n%s{role=%q} %s\n", m.name, m.help, m.name, m.kind, m.name, info.Role,
 			strconv.FormatFloat(m.value(info), 'f', -1, 64))
 	}
+	runtimemetrics.WritePrometheus(&b)
 	return b.String()
 }
 

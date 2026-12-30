@@ -102,6 +102,13 @@ spec:
               readOnly: true
             - name: config
               mountPath: /etc/shinken/config
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
       containers:
         - name: arbiter
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -139,6 +146,13 @@ spec:
             {{- include "shinken-go.databaseEnv" . | nindent 12 }}
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+            {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
+            {{- with .Values.arbiter.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.arbiter.primary.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
             - name: config
@@ -269,6 +283,13 @@ spec:
               readOnly: true
             - name: config
               mountPath: /etc/shinken/config
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
       containers:
         - name: arbiter-spare
           image: {{ include "shinken-go.backendImage" . | quote }}
@@ -308,6 +329,13 @@ spec:
             {{- include "shinken-go.databaseEnv" . | nindent 12 }}
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+            {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
+            {{- with .Values.arbiter.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- with .Values.arbiter.spare.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
             - name: config

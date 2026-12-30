@@ -38,6 +38,7 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	readOnlyCfg := fs.Bool("read-only-config", envBool("SHINKEN_READ_ONLY_CONFIG", false), "reject runtime config writes (GitOps / read-only ConfigMap mode)")
 	dbCfg := addDBFlags(fs, false)
 	rpcSec := addRPCSecurityFlags(fs)
+	pprofCfg := addPprofFlags(fs)
 	hb := fs.Duration("heartbeat-interval", envDuration("SHINKEN_HEARTBEAT_INTERVAL", 3*time.Second), "heartbeat interval")
 	maxMissed := fs.Int("max-missed", envInt("SHINKEN_MAX_MISSED", 3), "missed heartbeats before failover")
 	leaseTTL := fs.Duration("lease-ttl", envDuration("SHINKEN_LEASE_TTL", 0), "distributed arbiter leader lease TTL (0=daemon default)")
@@ -59,6 +60,9 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
+	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
+		return err
+	}
 	pgOpts, err := dbCfg.openOptions(dbRoleArbiter, true)
 	if err != nil {
 		return err
@@ -66,6 +70,7 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if *spare && strings.TrimSpace(dbCfg.DatabaseURL) == "" {
 		return errors.New("spare arbiter HA requires --database-url (SHINKEN_DATABASE_URL): arbiters elect the active leader via a PostgreSQL lease")
 	}
+	applyRuntimeMemLimit(logger)
 
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -103,7 +108,7 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
-	return serveDaemonWithContext(ctx, *listen, arb.Handler(), serverTLS, nil, arb.Run, nil, logger, "arbiter", *name)
+	return serveDaemonWithContext(ctx, *listen, arb.Handler(), serverTLS, pprofCfg, nil, arb.Run, nil, logger, "arbiter", *name)
 }
 
 func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -118,6 +123,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
 	dbCfg := addDBFlags(fs, false)
 	rpcSec := addRPCSecurityFlags(fs)
+	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
@@ -135,6 +141,9 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	if err != nil {
 		return err
 	}
+	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
+		return err
+	}
 	pgOpts, err := dbCfg.openOptions(dbRoleScheduler, true)
 	if err != nil {
 		return err
@@ -143,6 +152,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	if strings.TrimSpace(dbCfg.DatabaseURL) == "" {
 		return errors.New("scheduler needs --database-url: schedulers record there who sends each alert, so that none is sent twice")
 	}
+	applyRuntimeMemLimit(logger)
 
 	ctx, cancel := signalContext()
 	defer cancel()
@@ -178,6 +188,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 		*listen,
 		sched.Handler(),
 		serverTLS,
+		pprofCfg,
 		nil,
 		sched.Run,
 		func(drainCtx context.Context) {
@@ -201,6 +212,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
 	plugCfg := addPluginExecutionFlags(fs)
+	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
@@ -218,6 +230,10 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
+	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
+		return err
+	}
+	applyRuntimeMemLimit(logger)
 	warnIfUnconfinedExternalPlugins(plugCfg.AllowExternal, plugCfg.PluginDir, logger, "poller")
 
 	rOpts := []plugins.Option{plugins.WithAllowExternal(plugCfg.AllowExternal)}
@@ -254,7 +270,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, nil, poll.Run, nil, logger, "poller", *name)
+	return serveDaemonWithContext(ctx, *listen, poll.Handler(), serverTLS, pprofCfg, nil, poll.Run, nil, logger, "poller", *name)
 }
 
 func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -271,6 +287,7 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	allowExt := fs.Bool("allow-external-plugins", envBool("SHINKEN_ALLOW_EXTERNAL_PLUGINS", false), "allow external notification/remediation binaries")
 	pluginDir := fs.String("plugin-dir", envStr("SHINKEN_PLUGIN_DIR", ""), "allowed external plugin directory")
 	notifierCfg := addNotifierFlags(fs)
+	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
@@ -292,6 +309,10 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	if err != nil {
 		return err
 	}
+	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
+		return err
+	}
+	applyRuntimeMemLimit(logger)
 	warnIfUnconfinedExternalPlugins(*allowExt, *pluginDir, logger, "reactionner")
 
 	nOpts := []plugins.NotifierOption{plugins.WithNotifierAllowExternal(*allowExt)}
@@ -323,7 +344,7 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	return serveDaemonWithContext(ctx, *listen, react.Handler(), serverTLS, nil, react.Run, nil, logger, "reactionner", *name)
+	return serveDaemonWithContext(ctx, *listen, react.Handler(), serverTLS, pprofCfg, nil, react.Run, nil, logger, "reactionner", *name)
 }
 
 func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -337,6 +358,7 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	nscaCfg := addNSCAFlags(fs)
 	cmdFile := fs.String("command-file", envStr("SHINKEN_COMMAND_FILE", ""), "optional Nagios external command file path to watch")
 	rpcSec := addRPCSecurityFlags(fs)
+	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
@@ -358,6 +380,10 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err != nil {
 		return err
 	}
+	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
+		return err
+	}
+	applyRuntimeMemLimit(logger)
 
 	recv, err := receiver.New(receiver.Options{
 		Name:             *name,
@@ -382,7 +408,7 @@ func runReceiver(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 
 	ctx, cancel := signalContext()
 	defer cancel()
-	return serveDaemonWithContext(ctx, *listen, recv.Handler(), serverTLS, nil, recv.Run, nil, logger, "receiver", *name)
+	return serveDaemonWithContext(ctx, *listen, recv.Handler(), serverTLS, pprofCfg, nil, recv.Run, nil, logger, "receiver", *name)
 }
 
 func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
@@ -402,6 +428,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	rpcSec, apiCfg := addRPCAndAPIFlags(fs)
 	retCfg := addRetentionFlags(fs)
 	lsCfg := addLivestatusFlags(fs)
+	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
@@ -435,6 +462,10 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	if _, err := dbCfg.openOptions(dbRoleBroker, !*outputMut); err != nil {
 		return err
 	}
+	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
+		return err
+	}
+	applyRuntimeMemLimit(logger)
 
 	arbURLs := splitCSV(*arbURLsRaw)
 	if *arbURL == "" {
@@ -468,7 +499,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		IngestLeaseTTL:    *ingestLeaseTTL,
 		EnabledModules:    enabledModules,
 		ModuleConfigs:     moduleConfigs,
-		RetentionPolicy:   retCfg.Policy(),
+		RetentionPolicy:   retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != ""),
 		RetentionInterval: retCfg.Interval,
 		Token:             rpcSec.Token,
 		TLS:               *rpcSec.TLS,
@@ -519,26 +550,33 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 
 	rpcSrv := newHTTPServer(*listen, brk.Handler(), serverTLS)
 	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS)
+	httpServers := []managedHTTPServer{
+		{
+			srv: rpcSrv,
+			ln:  rpcLn,
+			onListen: func() {
+				logger.Info("broker RPC listening", "addr", *listen, "tls", serverTLS != nil)
+			},
+		},
+		{
+			srv: httpSrv,
+			ln:  apiLn,
+			onListen: func() {
+				logger.Info("broker HTTP API listening", "addr", apiCfg.Addr, "tls", apiTLS != nil)
+			},
+		},
+	}
+	if pprofSrv, err := setupPprofServer(ctx, pprofCfg, logger); err != nil {
+		return err
+	} else if pprofSrv != nil {
+		cleanupListeners = append(cleanupListeners, pprofSrv.ln)
+		httpServers = append(httpServers, *pprofSrv)
+	}
 	cleanupOnErr = false
 
 	return runOrderedLifecycle(
 		ctx,
-		[]managedHTTPServer{
-			{
-				srv: rpcSrv,
-				ln:  rpcLn,
-				onListen: func() {
-					logger.Info("broker RPC listening", "addr", *listen, "tls", serverTLS != nil)
-				},
-			},
-			{
-				srv: httpSrv,
-				ln:  apiLn,
-				onListen: func() {
-					logger.Info("broker HTTP API listening", "addr", apiCfg.Addr, "tls", apiTLS != nil)
-				},
-			},
-		},
+		httpServers,
 		auxListeners,
 		brk.Run,
 		func(drainCtx context.Context) {
