@@ -89,6 +89,9 @@
             </div>
             <div class="toc-group">
               <a class="sidebar-link" href="#probes-packs">Probes, triggers and packs</a>
+              <a class="sidebar-sub" href="#cloud-checks">Cloud checks</a>
+              <a class="sidebar-sub" href="#database-checks">Database checks</a>
+              <a class="sidebar-sub" href="#thresholds">Units and thresholds</a>
             </div>
             <div class="toc-group">
               <a class="sidebar-link" href="#security-protocols">Security and protocols</a>
@@ -311,7 +314,7 @@ shinken import-legacy-data \
             <p>In the Web Console, the live Config Editor validates staged edits in an isolated <code>os.OpenRoot</code> sandbox, enforces optimistic concurrency via <code>expected_sha256</code> / <code>If-Match</code>, stores full diffs in <code>config_revisions</code>, and offers 1-click rollback. Need step-by-step automation? Download the <a href="./skills.html"><code>shinken-migrate-legacy</code> skill</a>.</p>
           </section>
 
-          <section class="doc-section" id="probes-packs" data-keywords="plugins probes builtin http tcp dns tls icmp snmp nrpe dummy self sim triggers modulations bp_rule packs discovery">
+          <section class="doc-section" id="probes-packs" data-keywords="plugins probes builtin http tcp dns tls icmp snmp nrpe json smtp ssh redis postgres statuspage dummy self sim triggers modulations bp_rule packs discovery cloud aws ec2 rds s3 cloudwatch gcp google ovh ovhcloud azure aks scaleway cloudflare credentials account secret key token rights permissions threshold units seconds milliseconds days default">
             <h2>Probes, triggers and packs</h2>
             <div class="docs-table-wrap">
               <table class="docs-table">
@@ -320,7 +323,7 @@ shinken import-legacy-data \
                 </thead>
                 <tbody>
                   <tr><td>Active checks</td><td><code>check_http</code>, <code>check_json</code>, <code>check_tcp</code>, <code>check_dns</code>, <code>check_tls</code>, <code>check_icmp</code>/<code>check_ping</code>, <code>check_snmp</code> (SNMPv2c UDP/BER), <code>check_nrpe</code> (NRPE v2 TCP/TLS), <code>check_smtp</code>, <code>check_ssh</code>, <code>check_redis</code>, <code>check_postgres</code>, <code>check_statuspage</code>, <code>check_dummy</code>, <code>check_self</code>, <code>check_sim</code></td></tr>
-                  <tr><td>Cloud provider checks</td><td><code>check_aws</code> (SigV4: STS, EC2, RDS, CloudWatch, S3), <code>check_gcp</code> (status + RS256 OAuth2: Monitoring, GCE, Cloud SQL, GCS), <code>check_ovh</code> (status + <code>$1$</code> SHA-1: Public Cloud, DBaaS, Kube, Dedicated, VPS, Domains), <code>check_azure</code> (Entra ID OAuth2: Resource Health, VM, Monitor, AKS), <code>check_scaleway</code> (status + Instance, RDB, Kapsule), <code>check_cloudflare</code> (status + Token, Zone, LB Pool)</td></tr>
+                  <tr><td>Cloud provider checks</td><td><code>check_aws</code> (account, EC2, RDS, CloudWatch, S3), <code>check_gcp</code> (incidents, Compute Engine, Cloud SQL, Cloud Storage, Cloud Monitoring), <code>check_ovh</code> (incidents, Public Cloud, managed databases and Kubernetes, dedicated servers, VPS, domains), <code>check_azure</code> (resource health, virtual machines, AKS, Azure Monitor), <code>check_scaleway</code> (incidents, Instances, databases, Kapsule), <code>check_cloudflare</code> (incidents, token, zones, Load Balancer pools). See <a href="#cloud-checks">Cloud checks</a>.</td></tr>
                   <tr><td>Notifications and handlers</td><td><code>builtin://notify_smtp</code>, <code>builtin://notify_webhook</code>, <code>builtin://notify_log</code>, <code>builtin://remediate_log</code>, <code>builtin://remediate_webhook</code>, plus path-confined external scripts</td></tr>
                   <tr><td>Modulations</td><td><code>checkmodulation</code>, <code>resultmodulation</code>, <code>businessimpactmodulation</code>, <code>macromodulation</code></td></tr>
                   <tr><td>Triggers</td><td><code>state</code>, <code>exit_code</code>, <code>output</code>, <code>host</code>, <code>service</code>, <code>business_impact</code>, <code>metric("name")</code> compared with <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&gt;</code>, <code>=~</code>, <code>!~</code> → <code>set_exit_code</code>, <code>set_output</code>, <code>add_metric</code>, <code>set_business_impact</code></td></tr>
@@ -333,6 +336,79 @@ shinken import-legacy-data \
               <pre><code>shinken packs list
 shinken packs install postgresql --config-dir ./configs/demo
 shinken discover --targets 10.0.0.0/24 --ports 22,80,443,5432 --config-dir ./configs/demo</code></pre>
+            </div>
+
+            <h3 id="cloud-checks">Cloud checks</h3>
+            <p>Two modes need no account: <code>--mode status</code> gives the incidents published by Google Cloud, OVHcloud, Scaleway or Cloudflare, and <code>--mode api</code> tells whether the API of these providers, or of Azure, answers. For AWS, <code>--mode sts</code> checks the API and the account together. The other modes read your resources and need credentials.</p>
+            <p>Set the credentials as environment variables of the <code>poller</code>, or of <code>all-in-one</code>. Give the account read-only rights: the checks never change anything.</p>
+            <div class="docs-table-wrap">
+              <table class="docs-table">
+                <thead>
+                  <tr><th>Provider</th><th>Variables</th><th>Rights to grant</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>AWS</td><td><code>AWS_ACCESS_KEY_ID</code>, <code>AWS_SECRET_ACCESS_KEY</code>, <code>AWS_REGION</code>, and <code>AWS_SESSION_TOKEN</code> for a temporary key</td><td><code>ec2:DescribeInstanceStatus</code>, <code>rds:DescribeDBInstances</code>, <code>cloudwatch:GetMetricStatistics</code>, <code>s3:ListBucket</code> (<code>s3:GetObject</code> for one object). Nothing for <code>sts</code>.</td></tr>
+                  <tr><td>Google Cloud</td><td><code>GOOGLE_APPLICATION_CREDENTIALS</code> (path of the JSON key of a service account), <code>GOOGLE_CLOUD_PROJECT</code>. Or <code>GOOGLE_OAUTH_ACCESS_TOKEN</code>.</td><td>Roles Compute Viewer, Cloud SQL Viewer, Monitoring Viewer, and Storage Legacy Bucket Reader on the bucket. Enable the Cloud SQL Admin API to watch databases.</td></tr>
+                  <tr><td>OVHcloud</td><td><code>OVH_APPLICATION_KEY</code>, <code>OVH_APPLICATION_SECRET</code>, <code>OVH_CONSUMER_KEY</code>. Or <code>OVH_BEARER_TOKEN</code>.</td><td><code>GET</code> on <code>/me</code>, <code>/cloud/project/*</code>, <code>/dedicated/server/*</code>, <code>/vps/*</code> and <code>/domain/*</code>, chosen when you create the key.</td></tr>
+                  <tr><td>Azure</td><td><code>AZURE_TENANT_ID</code>, <code>AZURE_CLIENT_ID</code>, <code>AZURE_CLIENT_SECRET</code>, <code>AZURE_SUBSCRIPTION_ID</code>. Or <code>AZURE_ACCESS_TOKEN</code>.</td><td>Role Reader on the subscription or the resource group.</td></tr>
+                  <tr><td>Scaleway</td><td><code>SCW_SECRET_KEY</code></td><td><code>InstancesReadOnly</code>, <code>RelationalDatabasesReadOnly</code>, <code>KubernetesReadOnly</code></td></tr>
+                  <tr><td>Cloudflare</td><td><code>CLOUDFLARE_API_TOKEN</code></td><td>Zone: Read, and Load Balancing: Monitors and Pools: Read</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <dl class="defs">
+              <div>
+                <dt>Docker Compose</dt>
+                <dd>Write the variables in a file named <code>.env.cloud</code> next to <code>docker-compose.yml</code>.</dd>
+              </div>
+              <div>
+                <dt>Kubernetes</dt>
+                <dd>Put them in a Secret and name it in <code>poller.extraEnvFrom</code>. Mount the Google Cloud key with <code>poller.extraVolumes</code> and <code>poller.extraVolumeMounts</code>.</dd>
+              </div>
+              <div>
+                <dt>Several accounts</dt>
+                <dd>Each variable has a matching option, such as <code>--access-key</code>. Fill it from a <code>$USERn$</code> macro in the command of each account.</dd>
+              </div>
+            </dl>
+            <div class="code-wrap">
+              <pre><code># Kubernetes
+kubectl create secret generic shinken-cloud --namespace monitoring --from-env-file=.env.cloud
+helm upgrade shinken deploy/helm/shinken-go --namespace monitoring --reuse-values \
+  --set 'poller.extraEnvFrom[0].secretRef.name=shinken-cloud'</code></pre>
+            </div>
+            <p>In a cloud pack, the host is UP when the API of the provider answers. A provider incident is a separate service, so it never hides the alerts of your resources. Create one host per account, and set its macros: <code>_OVH_STATUS_PAGE</code> and <code>_OVH_STATUS_COMPONENT</code> choose the products and the region to follow, for example.</p>
+            <p>A resource that is missing or stopped is CRITICAL. A refused key, a quota or an error of the provider is UNKNOWN, because it says nothing about the resource. Only the modes that check the account (<code>sts</code>, <code>me</code>, <code>token</code>) answer CRITICAL to a refused key.</p>
+
+            <h3 id="database-checks">Database checks</h3>
+            <p><code>check_postgres</code> and <code>check_redis</code> connect directly, without an agent on the server. Create a dedicated user and give it the <code>pg_monitor</code> role: without it, long transactions of other users are invisible and <code>--mode tx-age</code> answers UNKNOWN. In the packs, set the macros <code>_PG_USER</code>, <code>_PG_PASSWORD</code> or <code>_REDIS_PASSWORD</code> on the host.</p>
+            <div class="code-wrap">
+              <pre><code>CREATE ROLE shinken LOGIN PASSWORD '...';
+GRANT pg_monitor TO shinken;</code></pre>
+            </div>
+
+            <h3 id="thresholds">Units and default thresholds</h3>
+            <p><code>-w</code> and <code>-c</code> accept a number or a Nagios range (<code>10</code>, <code>10:</code>, <code>~:10</code>, <code>@10:20</code>). A number of days is a plain number.</p>
+            <div class="docs-table-wrap">
+              <table class="docs-table">
+                <thead>
+                  <tr><th>Check</th><th>Unit</th><th>Default warning</th><th>Default critical</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>check_http</code></td><td>seconds</td><td>1</td><td>5</td></tr>
+                  <tr><td><code>check_smtp</code>, <code>check_ssh</code></td><td>seconds</td><td>2</td><td>5</td></tr>
+                  <tr><td><code>check_dns</code>, <code>check_json --time-warn --time-crit</code>, <code>check_cloudflare</code></td><td>seconds</td><td>none</td><td>none</td></tr>
+                  <tr><td><code>check_tcp</code></td><td>milliseconds</td><td>200</td><td>1000</td></tr>
+                  <tr><td><code>check_icmp</code></td><td>milliseconds and packet loss</td><td>200,20%</td><td>500,60%</td></tr>
+                  <tr><td><code>check_redis --mode ping</code>, <code>check_postgres --mode ping</code></td><td>milliseconds</td><td>none</td><td>none</td></tr>
+                  <tr><td><code>check_tls</code>, <code>check_ovh --mode domain</code></td><td>days before expiry</td><td>30</td><td>7</td></tr>
+                  <tr><td><code>check_smtp --cert-warn --cert-crit</code></td><td>days before expiry</td><td>none</td><td>none</td></tr>
+                  <tr><td><code>check_postgres --mode connections</code></td><td>% of the maximum</td><td>80</td><td>95</td></tr>
+                  <tr><td><code>check_postgres --mode replication-lag</code></td><td>seconds</td><td>30</td><td>120</td></tr>
+                  <tr><td><code>check_postgres --mode tx-age</code></td><td>seconds</td><td>60</td><td>300</td></tr>
+                  <tr><td><code>check_postgres --mode database-size</code></td><td>bytes</td><td>none</td><td>none</td></tr>
+                  <tr><td><code>check_aws --mode cloudwatch</code>, <code>check_gcp --mode monitoring</code>, <code>check_azure --mode monitor</code></td><td>unit of the metric</td><td>none</td><td>none</td></tr>
+                </tbody>
+              </table>
             </div>
           </section>
 

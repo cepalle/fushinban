@@ -566,7 +566,7 @@ func (g *gzipResponseWriter) startPlain() {
 func (g *gzipResponseWriter) startGzip() {
 	g.decided = true
 	g.useGzip = true
-	h := g.ResponseWriter.Header()
+	h := g.Header()
 	h.Set("Content-Encoding", "gzip")
 	h.Add("Vary", "Accept-Encoding")
 	h.Del("Content-Length")

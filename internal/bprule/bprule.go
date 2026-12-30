@@ -399,22 +399,6 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-func consumeExplBudget(budget *int, s string) (string, bool) {
-	if *budget <= 0 {
-		return "...", true
-	}
-	if len(s) > *budget {
-		keep := *budget
-		*budget = 0
-		if keep <= 3 {
-			return "...", true
-		}
-		return truncateUTF8(s, keep-3) + "...", true
-	}
-	*budget -= len(s)
-	return s, false
-}
-
 var explBuilderPool = sync.Pool{
 	New: func() any {
 		sb := &strings.Builder{}

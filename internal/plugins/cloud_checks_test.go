@@ -25,6 +25,19 @@ import (
 	"github.com/cepalle/shinken-go/internal/netguard"
 )
 
+func testRSAKeyPEM(t *testing.T) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+}
+
 func TestCloudChecks_BlockIMDSByDefault(t *testing.T) {
 	r := NewHybridRunner()
 	ctx := context.Background()
@@ -145,15 +158,7 @@ func TestCheckAWS_SigV4AndAllModes(t *testing.T) {
 }
 
 func TestCheckGCP_JWTExchangeCacheAndModes(t *testing.T) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pemKey := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8}))
+	pemKey := testRSAKeyPEM(t)
 
 	var tokenCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -220,8 +225,12 @@ func TestCheckGCP_JWTExchangeCacheAndModes(t *testing.T) {
 	if res := r.Execute(ctx, domain.CheckRequest{CommandLine: "builtin://check_gcp --mode gcs --bucket my-gcs" + common}); res.ExitCode != 0 {
 		t.Fatalf("expected GCP GCS OK, got %+v", res)
 	}
-	if tokenCalls.Load() != 1 {
-		t.Fatalf("expected OAuth2 token cached (1 call), got %d", tokenCalls.Load())
+	// Each Google API needs its own scope, hence one token per API.
+	if tokenCalls.Load() != 4 {
+		t.Fatalf("expected one OAuth2 token per API (4 calls), got %d", tokenCalls.Load())
+	}
+	if res := r.Execute(ctx, domain.CheckRequest{CommandLine: "builtin://check_gcp --mode gcs --bucket my-gcs" + common}); res.ExitCode != 0 || tokenCalls.Load() != 4 {
+		t.Fatalf("expected the OAuth2 token to be cached, got %d calls and %+v", tokenCalls.Load(), res)
 	}
 }
 
@@ -257,7 +266,7 @@ func TestCheckOVH_SignClockSyncAndModes(t *testing.T) {
 		case "/cloud/project/proj1/kube/k1":
 			_, _ = fmt.Fprint(w, `{"name":"prod-k8s","status":"READY","region":"GRA9"}`)
 		case "/dedicated/server/ns1.ip-1-2-3.eu":
-			_, _ = fmt.Fprint(w, `{"name":"ns1.ip-1-2-3.eu","state":"ok"}`)
+			_, _ = fmt.Fprint(w, `{"name":"ns1.ip-1-2-3.eu","state":"ok","powerState":"poweron","monitoring":true,"os":"debian12_64","region":"eu-west-gra","professionalUse":false}`)
 		case "/vps/vps-123.ovh.net":
 			_, _ = fmt.Fprint(w, `{"name":"vps-123.ovh.net","state":"running"}`)
 		case "/domain/example.com/serviceInfos":

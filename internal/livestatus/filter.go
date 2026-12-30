@@ -444,29 +444,6 @@ func compareTimeFloat64(t time.Time, unixSec float64) int {
 	return compareInt64Float64(t.Unix(), unixSec)
 }
 
-func toFloat64Fast(v any) (float64, bool) {
-	switch x := v.(type) {
-	case int:
-		return float64(x), true
-	case int64:
-		return float64(x), true
-	case uint64:
-		return float64(x), true
-	case float64:
-		return x, true
-	case time.Time:
-		if x.IsZero() {
-			return 0, false
-		}
-		return float64(x.Unix()), true
-	case string:
-		f, err := strconv.ParseFloat(x, 64)
-		return f, err == nil
-	default:
-		return 0, false
-	}
-}
-
 func toStringFast(v any) string {
 	switch x := v.(type) {
 	case nil:

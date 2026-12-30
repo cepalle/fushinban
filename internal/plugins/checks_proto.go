@@ -36,7 +36,7 @@ func checkJSON(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	var headers multiStringFlag
 	fs.Var(&headers, "header", "extra HTTP header 'Key: Value' (repeatable)")
 	bearer := fs.String("bearer", "", "Bearer token")
-	pathFlag := fs.String("path", "", "dot-path to JSON field (e.g. components.db.status or items.0.value)")
+	pathFlag := fs.String("path", "", "dot-path to JSON field (e.g. components.db.status or items.0.value); empty for the whole document")
 	expect := fs.String("expect", "", "expected string representation at --path")
 	contains := fs.String("contains", "", "expected substring at --path")
 	warnRaw := fs.String("w", "", "warning numeric range for extracted value")
@@ -45,22 +45,22 @@ func checkJSON(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	timeWarnRaw := fs.String("time-warn", "", "warning HTTP latency range in seconds")
 	timeCritRaw := fs.String("time-crit", "", "critical HTTP latency range in seconds")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_json args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_json args: %v", err)
 	}
 
 	httpMethod := strings.ToUpper(strings.TrimSpace(*method))
 	switch httpMethod {
 	case http.MethodGet, http.MethodHead, http.MethodPost:
 	default:
-		return 3, fmt.Sprintf("UNKNOWN - check_json invalid method %q (expected GET, HEAD, or POST)", *method)
+		return probeResultf(3, "", "UNKNOWN - check_json invalid method %q (expected GET, HEAD, or POST)", *method)
 	}
 	expectedCodes, expectedLabel, err := parseExpectedHTTPStatuses(*expectedRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_json -e: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_json -e: %v", err)
 	}
 	target, err := resolveHTTPTarget(*host, *urlFlag, *port, *useTLS)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_json %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_json %v", err)
 	}
 
 	hdrMap := map[string]string{"Accept": "application/json"}
@@ -77,87 +77,72 @@ func checkJSON(ctx context.Context, env PluginEnv, args []string) (int, string) 
 
 	statusCode, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, httpMethod, target, hdrMap, nil)
 	if err != nil {
-		return 2, fmt.Sprintf("JSON CRITICAL - %v", err)
+		return probeResultf(2, "", "JSON CRITICAL - %v", err)
 	}
-	timeCode, timeWP, timeCP, timeWL, timeCL, err := evalNumericRanges(elapsedMs/1000.0, *timeWarnRaw, *timeCritRaw)
+	timeCode, basePerf, timeNote, err := evalLatency(elapsedMs, *timeWarnRaw, *timeCritRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_json time threshold %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_json time threshold %v", err)
 	}
-	basePerf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, timeWP, timeCP)
 	if !httpStatusInList(statusCode, expectedCodes) {
-		return 2, fmt.Sprintf("JSON CRITICAL - HTTP %d (expected %s) in %.1fms | %s", statusCode, expectedLabel, elapsedMs, basePerf)
+		return probeResultf(2, basePerf, "JSON CRITICAL - HTTP %d (expected %s) in %.1fms", statusCode, expectedLabel, elapsedMs)
 	}
 
+	path := strings.TrimSpace(*pathFlag)
+	hasThreshold := strings.TrimSpace(*warnRaw) != "" || strings.TrimSpace(*critRaw) != ""
+	testsValue := hasThreshold || *expect != "" || *contains != ""
 	if httpMethod == http.MethodHead {
-		if timeCode > 0 {
-			lbl := timeWL
-			if timeCode == 2 {
-				lbl = timeCL
-			}
-			return timeCode, fmt.Sprintf("JSON %s - HTTP %d in %.1fms (threshold %s) | %s", severityWord(timeCode), statusCode, elapsedMs, lbl, basePerf)
+		if testsValue || path != "" {
+			return 3, "UNKNOWN - check_json -m HEAD has no body: --path, --expect, --contains, -w and -c need GET or POST"
 		}
-		return 0, fmt.Sprintf("JSON OK - HTTP %d in %.1fms | %s", statusCode, elapsedMs, basePerf)
+		return probeResultf(timeCode, basePerf, "JSON %s - HTTP %d in %.1fms%s", severityWord(timeCode), statusCode, elapsedMs, timeNote)
 	}
 
 	var doc any
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	if err := dec.Decode(&doc); err != nil {
-		return 2, fmt.Sprintf("JSON CRITICAL - invalid JSON response (HTTP %d, %.1fms): %v | %s", statusCode, elapsedMs, err, basePerf)
+		return probeResultf(2, basePerf, "JSON CRITICAL - invalid JSON response (HTTP %d, %.1fms): %v", statusCode, elapsedMs, err)
+	}
+	if path == "" && !testsValue {
+		return probeResultf(timeCode, basePerf, "JSON %s - valid JSON HTTP %d (%d bytes in %.1fms)%s", severityWord(timeCode), statusCode, len(body), elapsedMs, timeNote)
 	}
 
-	if strings.TrimSpace(*pathFlag) == "" {
-		if timeCode > 0 {
-			lbl := timeWL
-			if timeCode == 2 {
-				lbl = timeCL
-			}
-			return timeCode, fmt.Sprintf("JSON %s - valid JSON HTTP %d in %.1fms (threshold %s) | %s", severityWord(timeCode), statusCode, elapsedMs, lbl, basePerf)
+	val, name := doc, "document"
+	if path != "" {
+		var found bool
+		if val, found = lookupJSONPath(doc, path); !found {
+			return probeResultf(2, basePerf, "JSON CRITICAL - path %q not found", path)
 		}
-		return 0, fmt.Sprintf("JSON OK - valid JSON HTTP %d (%d bytes in %.1fms) | %s", statusCode, len(body), elapsedMs, basePerf)
+		name = path
 	}
-
-	val, found := lookupJSONPath(doc, *pathFlag)
-	if !found {
-		return 2, fmt.Sprintf("JSON CRITICAL - path %q not found | %s", *pathFlag, basePerf)
+	switch val.(type) {
+	case map[string]any, []any:
+		if hasThreshold || *expect != "" {
+			return probeResultf(3, basePerf, "UNKNOWN - check_json %s is not a single value: --expect, -w and -c need a more precise --path", name)
+		}
 	}
 	valStr := formatJSONScalar(val)
 	if *expect != "" && valStr != *expect {
-		return 2, fmt.Sprintf("JSON CRITICAL - %s=%q (expected %q) | %s", *pathFlag, truncateSnippet(valStr, 80), *expect, basePerf)
+		return probeResultf(2, basePerf, "JSON CRITICAL - %s=%q (expected %q)", name, truncateSnippet(valStr, 80), *expect)
 	}
 	if *contains != "" && !strings.Contains(valStr, *contains) {
-		return 2, fmt.Sprintf("JSON CRITICAL - %s=%q does not contain %q | %s", *pathFlag, truncateSnippet(valStr, 80), *contains, basePerf)
+		return probeResultf(2, basePerf, "JSON CRITICAL - %s=%q does not contain %q", name, truncateSnippet(valStr, 80), *contains)
 	}
 
-	worst := timeCode
-	perf := basePerf
-	metricLabel := sanitizeMetricLabel(*label)
-	var thresholdNote string
+	worst, note, perf := timeCode, timeNote, basePerf
 	if num, ok := toJSONFloat(val); ok {
-		valCode, wp, cp, wl, cl, rErr := evalNumericRanges(num, *warnRaw, *critRaw)
-		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_json %v", rErr)
+		valCode, wp, cp, wl, cl, err := evalNumericRanges(num, *warnRaw, *critRaw)
+		if err != nil {
+			return probeResultf(3, "", "UNKNOWN - check_json %v", err)
 		}
-		perf = fmt.Sprintf("%s=%g;%s;%s %s", metricLabel, num, wp, cp, basePerf)
+		perf = fmt.Sprintf("%s=%s;%s;%s %s", sanitizeMetricLabel(*label), formatNumber(num), wp, cp, basePerf)
 		if valCode > worst {
-			worst = valCode
-			if valCode == 2 {
-				thresholdNote = fmt.Sprintf(" (threshold %s)", cl)
-			} else if valCode == 1 {
-				thresholdNote = fmt.Sprintf(" (threshold %s)", wl)
-			}
+			worst, note = valCode, thresholdNote(valCode, wl, cl)
 		}
-	} else if strings.TrimSpace(*warnRaw) != "" || strings.TrimSpace(*critRaw) != "" {
-		return 3, fmt.Sprintf("UNKNOWN - check_json path %q is non-numeric (%q) for -w/-c", *pathFlag, truncateSnippet(valStr, 40))
+	} else if hasThreshold {
+		return probeResultf(3, basePerf, "UNKNOWN - check_json %s is non-numeric (%q) for -w/-c", name, truncateSnippet(valStr, 40))
 	}
-	if thresholdNote == "" && timeCode > 0 {
-		if timeCode == 2 {
-			thresholdNote = fmt.Sprintf(" (time threshold %s)", timeCL)
-		} else {
-			thresholdNote = fmt.Sprintf(" (time threshold %s)", timeWL)
-		}
-	}
-	return worst, fmt.Sprintf("JSON %s - %s=%s%s (%.1fms) | %s", severityWord(worst), *pathFlag, truncateSnippet(valStr, 80), thresholdNote, elapsedMs, perf)
+	return probeResultf(worst, perf, "JSON %s - %s=%s in %.1fms%s", severityWord(worst), name, truncateSnippet(valStr, 80), elapsedMs, note)
 }
 
 func lookupJSONPath(doc any, rawPath string) (any, bool) {
@@ -238,7 +223,7 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	certWarn := fs.Float64("cert-warn", 0, "warning days before TLS cert expiry (0 disables)")
 	certCrit := fs.Float64("cert-crit", 0, "critical days before TLS cert expiry (0 disables)")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_smtp args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_smtp args: %v", err)
 	}
 	if strings.TrimSpace(*host) == "" {
 		return 3, "UNKNOWN - check_smtp requires -H"
@@ -259,11 +244,11 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	}
 	warnRange, err := perfdata.ParseRange(*warnRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_smtp -w: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_smtp -w: %v", err)
 	}
 	critRange, err := perfdata.ParseRange(*critRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_smtp -c: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_smtp -c: %v", err)
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(p))
@@ -271,23 +256,23 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	start := clk.Now()
 	conn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return 2, fmt.Sprintf("SMTP CRITICAL - %s connect failed: %v", addr, err)
+		return probeResultf(2, "", "SMTP CRITICAL - %s connect failed: %v", addr, err)
 	}
 	defer func() { _ = conn.Close() }()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 	}
 
+	// No TLS session cache here: a resumed session would report the certificate seen the first time.
 	var tlsState *tls.ConnectionState
 	if *implicitTLS {
 		tConn := tls.Client(conn, &tls.Config{
 			ServerName:         *host,
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in
-			ClientSessionCache: env.TLSSessionCache,
 		})
 		if err := tConn.HandshakeContext(ctx); err != nil {
-			return 2, fmt.Sprintf("SMTP CRITICAL - %s TLS handshake failed: %v", addr, err)
+			return probeResultf(2, "", "SMTP CRITICAL - %s TLS handshake failed: %v", addr, err)
 		}
 		st := tConn.ConnectionState()
 		tlsState = &st
@@ -297,35 +282,34 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	br := bufio.NewReaderSize(io.LimitReader(conn, 16<<10), 4096)
 	banner, err := readSMTPResponse(br)
 	if err != nil {
-		return 2, fmt.Sprintf("SMTP CRITICAL - %s greeting failed: %v", addr, err)
+		return probeResultf(2, "", "SMTP CRITICAL - %s greeting failed: %v", addr, err)
 	}
 	if *expect != "" && !strings.Contains(banner, *expect) {
-		return 2, fmt.Sprintf("SMTP CRITICAL - %s unexpected greeting %q", addr, truncateSnippet(banner, 100))
+		return probeResultf(2, "", "SMTP CRITICAL - %s unexpected greeting %q", addr, truncateSnippet(banner, 100))
 	}
 
 	if *startTLS {
 		if _, err := fmt.Fprintf(conn, "EHLO shinken.local\r\n"); err != nil {
-			return 2, fmt.Sprintf("SMTP CRITICAL - %s EHLO write failed: %v", addr, err)
+			return probeResultf(2, "", "SMTP CRITICAL - %s EHLO write failed: %v", addr, err)
 		}
 		ehloResp, err := readSMTPResponse(br)
 		if err != nil || !strings.HasPrefix(ehloResp, "250") {
-			return 2, fmt.Sprintf("SMTP CRITICAL - %s EHLO failed: %q", addr, truncateSnippet(ehloResp, 80))
+			return probeResultf(2, "", "SMTP CRITICAL - %s EHLO failed: %q", addr, truncateSnippet(ehloResp, 80))
 		}
 		if _, err := fmt.Fprintf(conn, "STARTTLS\r\n"); err != nil {
-			return 2, fmt.Sprintf("SMTP CRITICAL - %s STARTTLS write failed: %v", addr, err)
+			return probeResultf(2, "", "SMTP CRITICAL - %s STARTTLS write failed: %v", addr, err)
 		}
 		stResp, err := readSMTPResponse(br)
 		if err != nil || !strings.HasPrefix(stResp, "220") {
-			return 2, fmt.Sprintf("SMTP CRITICAL - %s STARTTLS rejected: %q", addr, truncateSnippet(stResp, 80))
+			return probeResultf(2, "", "SMTP CRITICAL - %s STARTTLS rejected: %q", addr, truncateSnippet(stResp, 80))
 		}
 		tConn := tls.Client(conn, &tls.Config{
 			ServerName:         *host,
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in
-			ClientSessionCache: env.TLSSessionCache,
 		})
 		if err := tConn.HandshakeContext(ctx); err != nil {
-			return 2, fmt.Sprintf("SMTP CRITICAL - %s STARTTLS handshake failed: %v", addr, err)
+			return probeResultf(2, "", "SMTP CRITICAL - %s STARTTLS handshake failed: %v", addr, err)
 		}
 		st := tConn.ConnectionState()
 		tlsState = &st
@@ -362,9 +346,9 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		note = fmt.Sprintf("latency %.1fms (threshold %s)", elapsedMs, warnRange.Raw)
 	}
 	if note != "" {
-		return worst, fmt.Sprintf("SMTP %s - %s (%s) | %s", severityWord(worst), addr, note, perf)
+		return probeResultf(worst, perf, "SMTP %s - %s (%s)", severityWord(worst), addr, note)
 	}
-	return 0, fmt.Sprintf("SMTP OK - %s %.1fms (%s) | %s", addr, elapsedMs, truncateSnippet(banner, 80), perf)
+	return probeResultf(0, perf, "SMTP OK - %s %.1fms (%s)", addr, elapsedMs, truncateSnippet(banner, 80))
 }
 
 func readSMTPResponse(br *bufio.Reader) (string, error) {
@@ -383,7 +367,7 @@ func readSMTPResponse(br *bufio.Reader) (string, error) {
 			break
 		}
 	}
-	return strings.Join(lines, " | "), nil
+	return strings.Join(lines, " / "), nil
 }
 
 func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
@@ -395,18 +379,18 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	warnRaw := fs.String("w", "2.0", "warning seconds (or Nagios range)")
 	critRaw := fs.String("c", "5.0", "critical seconds (or Nagios range)")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_ssh args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_ssh args: %v", err)
 	}
 	if strings.TrimSpace(*host) == "" || *port < 1 || *port > 65535 {
 		return 3, "UNKNOWN - check_ssh requires -H and -p (1..65535)"
 	}
 	warnRange, err := perfdata.ParseRange(*warnRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_ssh -w: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_ssh -w: %v", err)
 	}
 	critRange, err := perfdata.ParseRange(*critRaw)
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_ssh -c: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_ssh -c: %v", err)
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
@@ -414,7 +398,7 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	start := clk.Now()
 	conn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return 2, fmt.Sprintf("SSH CRITICAL - %s connect failed: %v", addr, err)
+		return probeResultf(2, "", "SSH CRITICAL - %s connect failed: %v", addr, err)
 	}
 	defer func() { _ = conn.Close() }()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -429,21 +413,21 @@ func checkSSH(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	}
 	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	if err != nil && banner == "" {
-		return 2, fmt.Sprintf("SSH CRITICAL - %s banner read failed: %v", addr, err)
+		return probeResultf(2, "", "SSH CRITICAL - %s banner read failed: %v", addr, err)
 	}
 	banner = truncateSnippet(banner, 120)
 	perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, perfdata.FormatRangePerf(warnRange, 1000), perfdata.FormatRangePerf(critRange, 1000))
 	if *expect != "" && !strings.HasPrefix(banner, *expect) {
-		return 2, fmt.Sprintf("SSH CRITICAL - %s unexpected banner %q (expected prefix %q) | %s", addr, banner, *expect, perf)
+		return probeResultf(2, perf, "SSH CRITICAL - %s unexpected banner %q (expected prefix %q)", addr, banner, *expect)
 	}
 	elapsedSec := elapsed.Seconds()
 	if critRange.AlertsScalarOrRange(elapsedSec, true) {
-		return 2, fmt.Sprintf("SSH CRITICAL - %s %.1fms (threshold %s) %s | %s", addr, elapsedMs, critRange.Raw, banner, perf)
+		return probeResultf(2, perf, "SSH CRITICAL - %s %.1fms (threshold %s) %s", addr, elapsedMs, critRange.Raw, banner)
 	}
 	if warnRange.AlertsScalarOrRange(elapsedSec, true) {
-		return 1, fmt.Sprintf("SSH WARNING - %s %.1fms (threshold %s) %s | %s", addr, elapsedMs, warnRange.Raw, banner, perf)
+		return probeResultf(1, perf, "SSH WARNING - %s %.1fms (threshold %s) %s", addr, elapsedMs, warnRange.Raw, banner)
 	}
-	return 0, fmt.Sprintf("SSH OK - %s %s (%.1fms) | %s", addr, banner, elapsedMs, perf)
+	return probeResultf(0, perf, "SSH OK - %s %s (%.1fms)", addr, banner, elapsedMs)
 }
 
 func writeRESPCommand(w io.Writer, parts ...string) error {
@@ -502,7 +486,7 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 	warnRaw := fs.String("w", "", "warning threshold (ms for ping, value for info)")
 	critRaw := fs.String("c", "", "critical threshold (ms for ping, value for info)")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_redis args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_redis args: %v", err)
 	}
 	if strings.TrimSpace(*host) == "" || *port < 1 || *port > 65535 {
 		return 3, "UNKNOWN - check_redis requires -H and -p (1..65535)"
@@ -513,7 +497,7 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 	start := clk.Now()
 	conn, err := env.dialerOrDefault().DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return 2, fmt.Sprintf("REDIS CRITICAL - %s connect failed: %v", addr, err)
+		return probeResultf(2, "", "REDIS CRITICAL - %s connect failed: %v", addr, err)
 	}
 	defer func() { _ = conn.Close() }()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -527,7 +511,7 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 			ClientSessionCache: env.TLSSessionCache,
 		})
 		if err := tConn.HandshakeContext(ctx); err != nil {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s TLS handshake failed: %v", addr, err)
+			return probeResultf(2, "", "REDIS CRITICAL - %s TLS handshake failed: %v", addr, err)
 		}
 		conn = tConn
 	}
@@ -540,18 +524,18 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 			authErr = writeRESPCommand(conn, "AUTH", *password)
 		}
 		if authErr != nil {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s AUTH write failed", addr)
+			return probeResultf(2, "", "REDIS CRITICAL - %s AUTH write failed", addr)
 		}
 		k, v, err := readRESPReply(br)
 		if err != nil || k == '-' {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s AUTH failed: %s", addr, truncateSnippet(v, 80))
+			return probeResultf(2, "", "REDIS CRITICAL - %s AUTH failed: %s", addr, truncateSnippet(v, 80))
 		}
 	}
 
 	switch strings.ToLower(strings.TrimSpace(*mode)) {
 	case "ping":
 		if err := writeRESPCommand(conn, "PING"); err != nil {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s PING write failed: %v", addr, err)
+			return probeResultf(2, "", "REDIS CRITICAL - %s PING write failed: %v", addr, err)
 		}
 		k, v, err := readRESPReply(br)
 		elapsed := clk.Now().Sub(start)
@@ -560,27 +544,27 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 		}
 		elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 		if err != nil || k == '-' || !strings.EqualFold(v, "PONG") {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s PING unexpected reply %q", addr, truncateSnippet(v, 80))
+			return probeResultf(2, "", "REDIS CRITICAL - %s PING unexpected reply %q", addr, truncateSnippet(v, 80))
 		}
 		code, wp, cp, wl, cl, rErr := evalNumericRanges(elapsedMs, *warnRaw, *critRaw)
 		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_redis %v", rErr)
+			return probeResultf(3, "", "UNKNOWN - check_redis %v", rErr)
 		}
 		perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, wp, cp)
 		if code == 2 {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s PONG in %.2fms (threshold %s) | %s", addr, elapsedMs, cl, perf)
+			return probeResultf(2, perf, "REDIS CRITICAL - %s PONG in %.2fms (threshold %s)", addr, elapsedMs, cl)
 		}
 		if code == 1 {
-			return 1, fmt.Sprintf("REDIS WARNING - %s PONG in %.2fms (threshold %s) | %s", addr, elapsedMs, wl, perf)
+			return probeResultf(1, perf, "REDIS WARNING - %s PONG in %.2fms (threshold %s)", addr, elapsedMs, wl)
 		}
-		return 0, fmt.Sprintf("REDIS OK - %s PONG in %.2fms | %s", addr, elapsedMs, perf)
+		return probeResultf(0, perf, "REDIS OK - %s PONG in %.2fms", addr, elapsedMs)
 
 	case "info":
 		if strings.TrimSpace(*metric) == "" {
 			return 3, "UNKNOWN - check_redis --mode info requires --metric"
 		}
 		if err := writeRESPCommand(conn, "INFO"); err != nil {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s INFO write failed: %v", addr, err)
+			return probeResultf(2, "", "REDIS CRITICAL - %s INFO write failed: %v", addr, err)
 		}
 		k, v, err := readRESPReply(br)
 		elapsed := clk.Now().Sub(start)
@@ -589,7 +573,7 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 		}
 		elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 		if err != nil || k != '$' {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s INFO failed: %v", addr, err)
+			return probeResultf(2, "", "REDIS CRITICAL - %s INFO failed: %v", addr, err)
 		}
 		wantKey := strings.TrimSpace(*metric)
 		var rawVal string
@@ -607,31 +591,32 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 			}
 		}
 		if !found {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s INFO metric %q not found", addr, wantKey)
+			return probeResultf(2, "", "REDIS CRITICAL - %s INFO metric %q not found", addr, wantKey)
 		}
 		if *expect != "" && rawVal != *expect {
-			return 2, fmt.Sprintf("REDIS CRITICAL - %s %s=%q (expected %q) | time=%.2fms", addr, wantKey, rawVal, *expect, elapsedMs)
+			return probeResultf(2, timePerf(elapsedMs), "REDIS CRITICAL - %s %s=%q (expected %q)", addr, wantKey, rawVal, *expect)
 		}
 		ml := sanitizeMetricLabel(wantKey)
 		if num, parseErr := strconv.ParseFloat(rawVal, 64); parseErr == nil {
 			code, wp, cp, wl, cl, rErr := evalNumericRanges(num, *warnRaw, *critRaw)
 			if rErr != nil {
-				return 3, fmt.Sprintf("UNKNOWN - check_redis %v", rErr)
+				return probeResultf(3, "", "UNKNOWN - check_redis %v", rErr)
 			}
-			perf := fmt.Sprintf("%s=%g;%s;%s time=%.2fms", ml, num, wp, cp, elapsedMs)
+			shown := formatNumber(num)
+			perf := fmt.Sprintf("%s=%s;%s;%s time=%.2fms", ml, shown, wp, cp, elapsedMs)
 			if code == 2 {
-				return 2, fmt.Sprintf("REDIS CRITICAL - %s %s=%g (threshold %s) | %s", addr, wantKey, num, cl, perf)
+				return probeResultf(2, perf, "REDIS CRITICAL - %s %s=%s (threshold %s)", addr, wantKey, shown, cl)
 			}
 			if code == 1 {
-				return 1, fmt.Sprintf("REDIS WARNING - %s %s=%g (threshold %s) | %s", addr, wantKey, num, wl, perf)
+				return probeResultf(1, perf, "REDIS WARNING - %s %s=%s (threshold %s)", addr, wantKey, shown, wl)
 			}
-			return 0, fmt.Sprintf("REDIS OK - %s %s=%g | %s", addr, wantKey, num, perf)
+			return probeResultf(0, perf, "REDIS OK - %s %s=%s", addr, wantKey, shown)
 		} else if strings.TrimSpace(*warnRaw) != "" || strings.TrimSpace(*critRaw) != "" {
-			return 3, fmt.Sprintf("UNKNOWN - check_redis INFO metric %q is non-numeric (%q)", wantKey, truncateSnippet(rawVal, 40))
+			return probeResultf(3, "", "UNKNOWN - check_redis INFO metric %q is non-numeric (%q)", wantKey, truncateSnippet(rawVal, 40))
 		}
-		return 0, fmt.Sprintf("REDIS OK - %s %s=%s | time=%.2fms", addr, wantKey, truncateSnippet(rawVal, 80), elapsedMs)
+		return probeResultf(0, timePerf(elapsedMs), "REDIS OK - %s %s=%s", addr, wantKey, truncateSnippet(rawVal, 80))
 	default:
-		return 3, fmt.Sprintf("UNKNOWN - check_redis unsupported mode %q (ping|info)", *mode)
+		return probeResultf(3, "", "UNKNOWN - check_redis unsupported mode %q (ping|info)", *mode)
 	}
 }
 
@@ -650,7 +635,7 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 	warnRaw := fs.String("w", "", "warning threshold (Nagios range)")
 	critRaw := fs.String("c", "", "critical threshold (Nagios range)")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_postgres args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_postgres args: %v", err)
 	}
 	if strings.TrimSpace(*host) == "" || *port < 1 || *port > 65535 {
 		return 3, "UNKNOWN - check_postgres requires -H and -p (1..65535)"
@@ -663,18 +648,19 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 		tlsCfg = nil
 	case "prefer":
 		tlsCfg = &tls.Config{ServerName: *host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: true} // #nosec G402 -- libpq prefer semantics
-		fallbacks = []*pgconn.FallbackConfig{{TLSConfig: nil}}
+		// pgx does not copy the target into a fallback: without it, the plain-text attempt goes nowhere.
+		fallbacks = []*pgconn.FallbackConfig{{Host: *host, Port: uint16(*port)}}
 	case "require":
 		tlsCfg = &tls.Config{ServerName: *host, MinVersion: tls.VersionTLS12, InsecureSkipVerify: true} // #nosec G402 -- libpq require semantics
 	case "verify-ca", "verify-full":
 		tlsCfg = &tls.Config{ServerName: *host, MinVersion: tls.VersionTLS12}
 	default:
-		return 3, fmt.Sprintf("UNKNOWN - check_postgres unsupported --sslmode %q", *sslMode)
+		return probeResultf(3, "", "UNKNOWN - check_postgres unsupported --sslmode %q", *sslMode)
 	}
 
 	cfg, err := pgx.ParseConfig("")
 	if err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_postgres init config: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_postgres init config: %v", err)
 	}
 	cfg.Host = *host
 	cfg.Port = uint16(*port)
@@ -690,7 +676,7 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 	start := clk.Now()
 	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
-		return 2, fmt.Sprintf("POSTGRES CRITICAL - %s:%d connect failed: %v", *host, *port, err)
+		return probeResultf(2, "", "POSTGRES CRITICAL - %s:%d connect failed: %v", *host, *port, err)
 	}
 	defer func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -702,7 +688,7 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 	case "ping":
 		var one int
 		if err := conn.QueryRow(ctx, "SELECT 1").Scan(&one); err != nil {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - SELECT 1 failed: %v", err)
+			return probeResultf(2, "", "POSTGRES CRITICAL - SELECT 1 failed: %v", err)
 		}
 		elapsed := clk.Now().Sub(start)
 		if elapsed < 0 {
@@ -711,16 +697,16 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 		elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 		code, wp, cp, wl, cl, rErr := evalNumericRanges(elapsedMs, *warnRaw, *critRaw)
 		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_postgres %v", rErr)
+			return probeResultf(3, "", "UNKNOWN - check_postgres %v", rErr)
 		}
 		perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, wp, cp)
 		if code == 2 {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - %s:%d ping %.2fms (threshold %s) | %s", *host, *port, elapsedMs, cl, perf)
+			return probeResultf(2, perf, "POSTGRES CRITICAL - %s:%d ping %.2fms (threshold %s)", *host, *port, elapsedMs, cl)
 		}
 		if code == 1 {
-			return 1, fmt.Sprintf("POSTGRES WARNING - %s:%d ping %.2fms (threshold %s) | %s", *host, *port, elapsedMs, wl, perf)
+			return probeResultf(1, perf, "POSTGRES WARNING - %s:%d ping %.2fms (threshold %s)", *host, *port, elapsedMs, wl)
 		}
-		return 0, fmt.Sprintf("POSTGRES OK - %s:%d/%s %.2fms | %s", *host, *port, *dbName, elapsedMs, perf)
+		return probeResultf(0, perf, "POSTGRES OK - %s:%d/%s %.2fms", *host, *port, *dbName, elapsedMs)
 
 	case "connections":
 		wRaw, cRaw := *warnRaw, *critRaw
@@ -736,7 +722,7 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 				(SELECT COALESCE(SUM(numbackends), 0)::INT FROM pg_stat_database),
 				current_setting('max_connections')::INT
 		`).Scan(&activeConns, &maxConns); err != nil {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - connections query failed: %v", err)
+			return probeResultf(2, "", "POSTGRES CRITICAL - connections query failed: %v", err)
 		}
 		if maxConns <= 0 {
 			return 3, "UNKNOWN - check_postgres max_connections <= 0"
@@ -744,16 +730,16 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 		pct := float64(activeConns) * 100.0 / float64(maxConns)
 		code, wp, cp, wl, cl, rErr := evalNumericRanges(pct, wRaw, cRaw)
 		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_postgres %v", rErr)
+			return probeResultf(3, "", "UNKNOWN - check_postgres %v", rErr)
 		}
 		perf := fmt.Sprintf("conn_pct=%.2f%%;%s;%s;0;100 connections=%d;;;0;%d", pct, wp, cp, activeConns, maxConns)
 		if code == 2 {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - %d/%d connections (%.1f%%, threshold %s) | %s", activeConns, maxConns, pct, cl, perf)
+			return probeResultf(2, perf, "POSTGRES CRITICAL - %d/%d connections (%.1f%%, threshold %s)", activeConns, maxConns, pct, cl)
 		}
 		if code == 1 {
-			return 1, fmt.Sprintf("POSTGRES WARNING - %d/%d connections (%.1f%%, threshold %s) | %s", activeConns, maxConns, pct, wl, perf)
+			return probeResultf(1, perf, "POSTGRES WARNING - %d/%d connections (%.1f%%, threshold %s)", activeConns, maxConns, pct, wl)
 		}
-		return 0, fmt.Sprintf("POSTGRES OK - %d/%d connections (%.1f%%) | %s", activeConns, maxConns, pct, perf)
+		return probeResultf(0, perf, "POSTGRES OK - %d/%d connections (%.1f%%)", activeConns, maxConns, pct)
 
 	case "replication-lag":
 		wRaw, cRaw := *warnRaw, *critRaw
@@ -763,48 +749,53 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 		if cRaw == "" {
 			cRaw = "120"
 		}
-		var lagSec float64
+		// When every received WAL record is replayed and the receiver still runs, the replica is up to
+		// date, however old the last transaction is. Otherwise the age of that transaction is the lag.
+		var standby, upToDate bool
+		var lagSec *float64
 		if err := conn.QueryRow(ctx, `
-			SELECT CASE
-				WHEN NOT pg_is_in_recovery() THEN 0::double precision
-				ELSE COALESCE(EXTRACT(EPOCH FROM (NOW() - pg_last_xact_replay_timestamp())), 0)::double precision
-			END
-		`).Scan(&lagSec); err != nil {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - replication-lag query failed: %v", err)
+			SELECT
+				pg_is_in_recovery(),
+				pg_is_in_recovery()
+					AND EXISTS (SELECT 1 FROM pg_stat_wal_receiver)
+					AND COALESCE(pg_last_wal_receive_lsn() <= pg_last_wal_replay_lsn(), false),
+				EXTRACT(EPOCH FROM (clock_timestamp() - pg_last_xact_replay_timestamp()))::double precision
+		`).Scan(&standby, &upToDate, &lagSec); err != nil {
+			return probeResultf(2, "", "POSTGRES CRITICAL - replication-lag query failed: %v", err)
 		}
-		if lagSec < 0 {
-			lagSec = 0
+		lag, text := 0.0, "replication lag"
+		switch {
+		case !standby:
+			text = "not a replica, replication lag"
+		case upToDate:
+		case lagSec == nil:
+			return 3, "UNKNOWN - check_postgres replication-lag: the replica is not streaming and has not replayed any transaction since its start"
+		default:
+			lag = max(*lagSec, 0)
 		}
-		code, wp, cp, wl, cl, rErr := evalNumericRanges(lagSec, wRaw, cRaw)
+		code, wp, cp, wl, cl, rErr := evalNumericRanges(lag, wRaw, cRaw)
 		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_postgres %v", rErr)
+			return probeResultf(3, "", "UNKNOWN - check_postgres %v", rErr)
 		}
-		perf := fmt.Sprintf("lag_s=%.2fs;%s;%s;0", lagSec, wp, cp)
-		if code == 2 {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - replication lag %.2fs (threshold %s) | %s", lagSec, cl, perf)
-		}
-		if code == 1 {
-			return 1, fmt.Sprintf("POSTGRES WARNING - replication lag %.2fs (threshold %s) | %s", lagSec, wl, perf)
-		}
-		return 0, fmt.Sprintf("POSTGRES OK - replication lag %.2fs | %s", lagSec, perf)
+		return probeResultf(code, fmt.Sprintf("lag_s=%.2fs;%s;%s;0", lag, wp, cp), "POSTGRES %s - %s %.2fs%s", severityWord(code), text, lag, thresholdNote(code, wl, cl))
 
 	case "database-size":
 		var sizeBytes int64
 		if err := conn.QueryRow(ctx, "SELECT pg_database_size(current_database())").Scan(&sizeBytes); err != nil {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - database-size query failed: %v", err)
+			return probeResultf(2, "", "POSTGRES CRITICAL - database-size query failed: %v", err)
 		}
 		code, wp, cp, wl, cl, rErr := evalNumericRanges(float64(sizeBytes), *warnRaw, *critRaw)
 		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_postgres %v", rErr)
+			return probeResultf(3, "", "UNKNOWN - check_postgres %v", rErr)
 		}
 		perf := fmt.Sprintf("db_size_bytes=%dB;%s;%s;0", sizeBytes, wp, cp)
 		if code == 2 {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - %s size %dB (threshold %s) | %s", *dbName, sizeBytes, cl, perf)
+			return probeResultf(2, perf, "POSTGRES CRITICAL - %s size %dB (threshold %s)", *dbName, sizeBytes, cl)
 		}
 		if code == 1 {
-			return 1, fmt.Sprintf("POSTGRES WARNING - %s size %dB (threshold %s) | %s", *dbName, sizeBytes, wl, perf)
+			return probeResultf(1, perf, "POSTGRES WARNING - %s size %dB (threshold %s)", *dbName, sizeBytes, wl)
 		}
-		return 0, fmt.Sprintf("POSTGRES OK - %s size %dB | %s", *dbName, sizeBytes, perf)
+		return probeResultf(0, perf, "POSTGRES OK - %s size %dB", *dbName, sizeBytes)
 
 	case "tx-age":
 		wRaw, cRaw := *warnRaw, *critRaw
@@ -814,32 +805,37 @@ func checkPostgres(ctx context.Context, env PluginEnv, args []string) (int, stri
 		if cRaw == "" {
 			cRaw = "300"
 		}
+		// Without pg_read_all_stats, PostgreSQL hides the transactions of the other users.
 		var maxAge float64
+		var seesAll bool
 		if err := conn.QueryRow(ctx, `
-			SELECT COALESCE(MAX(EXTRACT(EPOCH FROM (NOW() - xact_start))), 0)::double precision
+			SELECT
+				COALESCE(MAX(EXTRACT(EPOCH FROM (clock_timestamp() - xact_start))), 0)::double precision,
+				pg_has_role(current_user, 'pg_read_all_stats', 'USAGE')
 			FROM pg_stat_activity
-			WHERE xact_start IS NOT NULL AND pid <> pg_backend_pid() AND state <> 'idle'
-		`).Scan(&maxAge); err != nil {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - tx-age query failed: %v", err)
+			WHERE xact_start IS NOT NULL AND pid <> pg_backend_pid() AND backend_type = 'client backend'
+		`).Scan(&maxAge, &seesAll); err != nil {
+			return probeResultf(2, "", "POSTGRES CRITICAL - tx-age query failed: %v", err)
 		}
-		if maxAge < 0 {
-			maxAge = 0
+		if !seesAll {
+			return probeResultf(3, "", "UNKNOWN - check_postgres tx-age: %s cannot see the transactions of other users (GRANT pg_monitor TO %s)", *user, *user)
 		}
+		maxAge = max(maxAge, 0)
 		code, wp, cp, wl, cl, rErr := evalNumericRanges(maxAge, wRaw, cRaw)
 		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_postgres %v", rErr)
+			return probeResultf(3, "", "UNKNOWN - check_postgres %v", rErr)
 		}
 		perf := fmt.Sprintf("max_tx_age_s=%.2fs;%s;%s;0", maxAge, wp, cp)
 		if code == 2 {
-			return 2, fmt.Sprintf("POSTGRES CRITICAL - max active tx age %.2fs (threshold %s) | %s", maxAge, cl, perf)
+			return probeResultf(2, perf, "POSTGRES CRITICAL - max active tx age %.2fs (threshold %s)", maxAge, cl)
 		}
 		if code == 1 {
-			return 1, fmt.Sprintf("POSTGRES WARNING - max active tx age %.2fs (threshold %s) | %s", maxAge, wl, perf)
+			return probeResultf(1, perf, "POSTGRES WARNING - max active tx age %.2fs (threshold %s)", maxAge, wl)
 		}
-		return 0, fmt.Sprintf("POSTGRES OK - max active tx age %.2fs | %s", maxAge, perf)
+		return probeResultf(0, perf, "POSTGRES OK - max active tx age %.2fs", maxAge)
 
 	default:
-		return 3, fmt.Sprintf("UNKNOWN - check_postgres unsupported mode %q", *mode)
+		return probeResultf(3, "", "UNKNOWN - check_postgres unsupported mode %q", *mode)
 	}
 }
 
@@ -847,10 +843,10 @@ func checkStatuspage(ctx context.Context, env PluginEnv, args []string) (int, st
 	fs := flag.NewFlagSet("check_statuspage", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	urlFlag := fs.String("u", "", "Statuspage base URL or /api/v2/summary.json URL")
-	component := fs.String("component", "", "optional case-insensitive component filter")
+	component := fs.String("component", "", "optional case-insensitive filter, compared with 'group / component'")
 	insecure := fs.Bool("k", false, "skip TLS verification")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_statuspage args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_statuspage args: %v", err)
 	}
-	return evalStatuspageV2(ctx, env, *insecure, *urlFlag, *component, "STATUSPAGE")
+	return evalStatuspageV2(ctx, env, *insecure, *urlFlag, statuspageScope{component: *component}, "STATUSPAGE")
 }

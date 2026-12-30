@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -145,6 +146,33 @@ func signAWSv4(method string, u *url.URL, service, region, accessKey, secretKey,
 	return headers
 }
 
+// RDS states: https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/accessing-monitoring.html
+// A state missing from the table (failed, stopped, storage-full, incompatible-*...) is CRITICAL.
+var awsDatabaseStates = map[string]int{
+	"available": 0, "backing-up": 0, "storage-optimization": 0,
+	"configuring-enhanced-monitoring": 0, "configuring-iam-database-auth": 0, "configuring-log-exports": 0,
+	"creating": 1, "maintenance": 1, "modifying": 1, "upgrading": 1, "starting": 1, "rebooting": 1, "renaming": 1,
+	"moving-to-vpc": 1, "converting-to-vpc": 1, "resetting-master-credentials": 1, "delete-precheck": 1,
+	"storage-config-upgrade": 1, "storage-initialization": 1,
+}
+
+// awsFailure classifies an AWS error. AWS answers HTTP 400 both to a throttled call and to an
+// unknown resource: only the error code tells them apart.
+func awsFailure(api cloudAPI, what string, status int, body []byte, elapsedMs float64) (int, string) {
+	message := shortHTTPBodyMsg(body)
+	if m := awsErrorRe.FindSubmatch(body); m != nil {
+		code := string(m[1])
+		message = code + ": " + truncateSnippet(string(m[2]), 160)
+		if strings.Contains(code, "NotFound") {
+			status = http.StatusNotFound
+		}
+	}
+	fail := api.failure(what, status, message, elapsedMs)
+	return fail.code, fail.output
+}
+
+var awsErrorRe = regexp.MustCompile(`(?s)<Code>([^<]+)</Code>\s*<Message>([^<]*)</Message>`)
+
 func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_aws", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -169,7 +197,7 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	critRaw := fs.String("c", "", "critical threshold (Nagios range)")
 	insecure := fs.Bool("k", false, "skip TLS verification")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_aws args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_aws args: %v", err)
 	}
 
 	region := envFallback(*regionFlag, "AWS_REGION", "AWS_DEFAULT_REGION")
@@ -185,6 +213,7 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 
 	now := env.clockOrReal().Now().UTC()
 	m := strings.ToLower(strings.TrimSpace(*mode))
+	api := cloudAPI{env: env, label: "AWS", insecure: *insecure, identity: m == "sts"}
 
 	callQuery := func(service, defaultHost string, q url.Values) (int, []byte, float64, error) {
 		base := strings.TrimRight(strings.TrimSpace(*endpoint), "/")
@@ -209,19 +238,19 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		q := url.Values{"Action": {"GetCallerIdentity"}, "Version": {"2011-06-15"}}
 		code, body, elapsedMs, err := callQuery("sts", fmt.Sprintf("sts.%s.amazonaws.com", region), q)
 		if err != nil {
-			return 2, fmt.Sprintf("AWS CRITICAL - STS %v", err)
+			return probeResultf(2, "", "AWS CRITICAL - STS %v", err)
 		}
 		if code != http.StatusOK {
-			return 2, fmt.Sprintf("AWS CRITICAL - STS HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
+			return awsFailure(api, "STS", code, body, elapsedMs)
 		}
 		var out struct {
 			Account string `xml:"GetCallerIdentityResult>Account"`
 			Arn     string `xml:"GetCallerIdentityResult>Arn"`
 		}
 		if err := xml.Unmarshal(body, &out); err != nil {
-			return 2, fmt.Sprintf("AWS CRITICAL - STS parse error: %v | time=%.2fms", err, elapsedMs)
+			return probeResultf(2, timePerf(elapsedMs), "AWS CRITICAL - STS parse error: %v", err)
 		}
-		return 0, fmt.Sprintf("AWS OK - STS account=%s arn=%s (%.1fms) | time=%.2fms", out.Account, out.Arn, elapsedMs, elapsedMs)
+		return probeResultf(0, timePerf(elapsedMs), "AWS OK - STS account=%s arn=%s (%.1fms)", out.Account, out.Arn, elapsedMs)
 
 	case "ec2":
 		if strings.TrimSpace(*instanceID) == "" {
@@ -235,10 +264,10 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		}
 		code, body, elapsedMs, err := callQuery("ec2", fmt.Sprintf("ec2.%s.amazonaws.com", region), q)
 		if err != nil {
-			return 2, fmt.Sprintf("AWS CRITICAL - EC2 %v", err)
+			return probeResultf(2, "", "AWS CRITICAL - EC2 %v", err)
 		}
 		if code != http.StatusOK {
-			return 2, fmt.Sprintf("AWS CRITICAL - EC2 HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
+			return awsFailure(api, "EC2", code, body, elapsedMs)
 		}
 		var out struct {
 			Items []struct {
@@ -247,28 +276,40 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 				SystemStatus   string `xml:"systemStatus>status"`
 				InstanceStatus string `xml:"instanceStatus>status"`
 				Events         []struct {
-					Code string `xml:"code"`
+					Code        string `xml:"code"`
+					Description string `xml:"description"`
 				} `xml:"eventsSet>item"`
 			} `xml:"instanceStatusSet>item"`
 		}
 		if err := xml.Unmarshal(body, &out); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_aws EC2 invalid XML: %v", err)
+			return probeResultf(3, "", "UNKNOWN - check_aws EC2 invalid XML: %v", err)
 		}
 		if len(out.Items) == 0 {
-			return 2, fmt.Sprintf("AWS CRITICAL - EC2 instance %s not found | time=%.2fms", *instanceID, elapsedMs)
+			return probeResultf(2, timePerf(elapsedMs), "AWS CRITICAL - EC2 instance %s not found", *instanceID)
 		}
 		it := out.Items[0]
-		perf := fmt.Sprintf("time=%.2fms events=%d", elapsedMs, len(it.Events))
-		if !strings.EqualFold(it.StateName, "running") {
-			return 2, fmt.Sprintf("AWS CRITICAL - EC2 %s state=%s | %s", it.InstanceID, it.StateName, perf)
+		// AWS keeps listing a finished event for a week, with a [Completed] or [Canceled] prefix.
+		var events []string
+		for _, ev := range it.Events {
+			if desc := strings.TrimSpace(ev.Description); !strings.HasPrefix(desc, "[Completed]") && !strings.HasPrefix(desc, "[Canceled]") {
+				events = append(events, ev.Code)
+			}
+		}
+		perf := fmt.Sprintf("time=%.2fms events=%d", elapsedMs, len(events))
+		eventList := ""
+		if len(events) > 0 {
+			eventList = " (" + joinFirst(events, 3) + ")"
+		}
+		if !strings.EqualFold(it.StateName, "running") && !strings.EqualFold(it.StateName, "pending") {
+			return probeResultf(2, perf, "AWS CRITICAL - EC2 %s state=%s", it.InstanceID, it.StateName)
 		}
 		if strings.EqualFold(it.SystemStatus, "impaired") || strings.EqualFold(it.InstanceStatus, "impaired") {
-			return 2, fmt.Sprintf("AWS CRITICAL - EC2 %s system=%s instance=%s | %s", it.InstanceID, it.SystemStatus, it.InstanceStatus, perf)
+			return probeResultf(2, perf, "AWS CRITICAL - EC2 %s system=%s instance=%s", it.InstanceID, it.SystemStatus, it.InstanceStatus)
 		}
-		if !strings.EqualFold(it.SystemStatus, "ok") || !strings.EqualFold(it.InstanceStatus, "ok") || len(it.Events) > 0 {
-			return 1, fmt.Sprintf("AWS WARNING - EC2 %s state=%s system=%s instance=%s events=%d | %s", it.InstanceID, it.StateName, it.SystemStatus, it.InstanceStatus, len(it.Events), perf)
+		if !strings.EqualFold(it.SystemStatus, "ok") || !strings.EqualFold(it.InstanceStatus, "ok") || len(events) > 0 {
+			return probeResultf(1, perf, "AWS WARNING - EC2 %s state=%s system=%s instance=%s events=%d%s", it.InstanceID, it.StateName, it.SystemStatus, it.InstanceStatus, len(events), eventList)
 		}
-		return 0, fmt.Sprintf("AWS OK - EC2 %s running (system=ok, instance=ok, %.1fms) | %s", it.InstanceID, elapsedMs, perf)
+		return probeResultf(0, perf, "AWS OK - EC2 %s running (system=ok, instance=ok, %.1fms)", it.InstanceID, elapsedMs)
 
 	case "rds":
 		if strings.TrimSpace(*dbInstance) == "" {
@@ -281,10 +322,10 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		}
 		code, body, elapsedMs, err := callQuery("rds", fmt.Sprintf("rds.%s.amazonaws.com", region), q)
 		if err != nil {
-			return 2, fmt.Sprintf("AWS CRITICAL - RDS %v", err)
+			return probeResultf(2, "", "AWS CRITICAL - RDS %v", err)
 		}
 		if code != http.StatusOK {
-			return 2, fmt.Sprintf("AWS CRITICAL - RDS HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
+			return awsFailure(api, "RDS", code, body, elapsedMs)
 		}
 		var out struct {
 			Items []struct {
@@ -295,21 +336,15 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 			} `xml:"DescribeDBInstancesResult>DBInstances>DBInstance"`
 		}
 		if err := xml.Unmarshal(body, &out); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_aws RDS invalid XML: %v", err)
+			return probeResultf(3, "", "UNKNOWN - check_aws RDS invalid XML: %v", err)
 		}
 		if len(out.Items) == 0 {
-			return 2, fmt.Sprintf("AWS CRITICAL - RDS %s not found | time=%.2fms", *dbInstance, elapsedMs)
+			return probeResultf(2, timePerf(elapsedMs), "AWS CRITICAL - RDS %s not found", *dbInstance)
 		}
 		db := out.Items[0]
 		perf := fmt.Sprintf("allocated_gb=%dGB time=%.2fms", db.AllocatedStorage, elapsedMs)
-		switch strings.ToLower(db.Status) {
-		case "available":
-			return 0, fmt.Sprintf("AWS OK - RDS %s available (multi_az=%t, %dGB) | %s", db.ID, db.MultiAZ, db.AllocatedStorage, perf)
-		case "backing-up", "maintenance", "modifying", "upgrading", "starting", "rebooting", "storage-optimization":
-			return 1, fmt.Sprintf("AWS WARNING - RDS %s status=%s | %s", db.ID, db.Status, perf)
-		default:
-			return 2, fmt.Sprintf("AWS CRITICAL - RDS %s status=%s | %s", db.ID, db.Status, perf)
-		}
+		sev := stateSeverity(awsDatabaseStates, db.Status)
+		return probeResultf(sev, perf, "AWS %s - RDS %s status=%s (multi_az=%t, %dGB)", severityWord(sev), db.ID, db.Status, db.MultiAZ, db.AllocatedStorage)
 
 	case "cloudwatch":
 		if strings.TrimSpace(*metric) == "" {
@@ -338,10 +373,10 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		}
 		code, body, elapsedMs, err := callQuery("monitoring", fmt.Sprintf("monitoring.%s.amazonaws.com", region), q)
 		if err != nil {
-			return 2, fmt.Sprintf("AWS CRITICAL - CloudWatch %v", err)
+			return probeResultf(2, "", "AWS CRITICAL - CloudWatch %v", err)
 		}
 		if code != http.StatusOK {
-			return 2, fmt.Sprintf("AWS CRITICAL - CloudWatch HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
+			return awsFailure(api, "CloudWatch", code, body, elapsedMs)
 		}
 		var out struct {
 			Points []struct {
@@ -355,14 +390,14 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 			} `xml:"GetMetricStatisticsResult>Datapoints>member"`
 		}
 		if err := xml.Unmarshal(body, &out); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_aws CloudWatch invalid XML: %v", err)
+			return probeResultf(3, "", "UNKNOWN - check_aws CloudWatch invalid XML: %v", err)
 		}
 		if len(out.Points) == 0 {
-			return 3, fmt.Sprintf("UNKNOWN - AWS CloudWatch %s/%s returned no datapoints | time=%.2fms", *namespace, *metric, elapsedMs)
+			return probeResultf(3, timePerf(elapsedMs), "UNKNOWN - AWS CloudWatch %s/%s returned no datapoints", *namespace, *metric)
 		}
 		latest := out.Points[0]
-		latestTime, _ := time.Parse(time.RFC3339, latest.Timestamp)
-		for _, p := range out.Points[1:] {
+		var latestTime time.Time
+		for _, p := range out.Points {
 			if pt, err := time.Parse(time.RFC3339, p.Timestamp); err == nil && pt.After(latestTime) {
 				latest = p
 				latestTime = pt
@@ -383,17 +418,17 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		}
 		rc, wp, cp, wl, cl, rErr := evalNumericRanges(val, *warnRaw, *critRaw)
 		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_aws %v", rErr)
+			return probeResultf(3, "", "UNKNOWN - check_aws %v", rErr)
 		}
 		ml := sanitizeMetricLabel(*metric)
 		perf := fmt.Sprintf("%s=%.2f;%s;%s time=%.2fms", ml, val, wp, cp, elapsedMs)
 		if rc == 2 {
-			return 2, fmt.Sprintf("AWS CRITICAL - %s/%s %s=%.2f (threshold %s) | %s", *namespace, *metric, *stat, val, cl, perf)
+			return probeResultf(2, perf, "AWS CRITICAL - %s/%s %s=%.2f (threshold %s)", *namespace, *metric, *stat, val, cl)
 		}
 		if rc == 1 {
-			return 1, fmt.Sprintf("AWS WARNING - %s/%s %s=%.2f (threshold %s) | %s", *namespace, *metric, *stat, val, wl, perf)
+			return probeResultf(1, perf, "AWS WARNING - %s/%s %s=%.2f (threshold %s)", *namespace, *metric, *stat, val, wl)
 		}
-		return 0, fmt.Sprintf("AWS OK - %s/%s %s=%.2f %s | %s", *namespace, *metric, *stat, val, latest.Unit, perf)
+		return probeResultf(0, perf, "AWS OK - %s/%s %s=%.2f %s", *namespace, *metric, *stat, val, latest.Unit)
 
 	case "s3":
 		bName := strings.TrimSpace(*bucket)
@@ -413,19 +448,21 @@ func checkAWS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		}
 		u, err := url.Parse(target)
 		if err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_aws invalid S3 URL: %v", err)
+			return probeResultf(3, "", "UNKNOWN - check_aws invalid S3 URL: %v", err)
 		}
 		hdrs := signAWSv4(http.MethodHead, u, "s3", region, accessKey, secretKey, sessionToken, nil, now)
 		code, _, _, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodHead, u.String(), hdrs, nil)
 		if err != nil {
-			return 2, fmt.Sprintf("AWS CRITICAL - S3 %v", err)
+			return probeResultf(2, "", "AWS CRITICAL - S3 %v", err)
 		}
 		if code != http.StatusOK {
-			return 2, fmt.Sprintf("AWS CRITICAL - S3 %s HTTP %d (%.1fms) | time=%.2fms", bName, code, elapsedMs, elapsedMs)
+			// A HEAD answer has no body: the HTTP status is all there is to explain the refusal.
+			fail := api.failure("S3 "+bName, code, http.StatusText(code), elapsedMs)
+			return fail.code, fail.output
 		}
-		return 0, fmt.Sprintf("AWS OK - S3 %s reachable (HTTP %d, %.1fms) | time=%.2fms", bName, code, elapsedMs, elapsedMs)
+		return probeResultf(0, timePerf(elapsedMs), "AWS OK - S3 %s reachable (HTTP %d, %.1fms)", bName, code, elapsedMs)
 
 	default:
-		return 3, fmt.Sprintf("UNKNOWN - check_aws unsupported mode %q (sts|ec2|rds|cloudwatch|s3)", *mode)
+		return probeResultf(3, "", "UNKNOWN - check_aws unsupported mode %q (sts|ec2|rds|cloudwatch|s3)", *mode)
 	}
 }

@@ -3,6 +3,11 @@ x-backend-base: &backend-base
     context: .
     dockerfile: Dockerfile
 
+# Credentials of the cloud checks (see .env.example). Only the services that run checks receive them.
+x-cloud-credentials: &cloud-credentials
+  - path: .env.cloud
+    required: false
+
 x-cluster-db-env: &cluster-db-env
   SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
 
@@ -40,6 +45,7 @@ services:
   shinken:
     <<: *backend-base
     command: ["all-in-one", "--config-dir", "/app/configs/demo", "--api-addr", ":8090", "--livestatus-addr", ":6557", "--nsca-addr", ":5667"]
+    env_file: *cloud-credentials
     environment:
       SHINKEN_DEV_MODE: ${SHINKEN_DEV_MODE:-true}
       SHINKEN_ALLOW_INSECURE_RPC: ${SHINKEN_ALLOW_INSECURE_RPC:-true}
@@ -156,6 +162,7 @@ services:
     <<: *backend-base
     profiles: ["cluster"]
     command: ["poller", "--name", "poller-1", "--realm", "All", "--listen", ":7771", "--advertise", "poller-1", "--port", "7771"]
+    env_file: *cloud-credentials
     environment:
       <<: *cluster-rpc-env
     healthcheck:
@@ -168,6 +175,7 @@ services:
     <<: *backend-base
     profiles: ["cluster"]
     command: ["poller", "--name", "poller-2", "--realm", "All", "--listen", ":7771", "--advertise", "poller-2", "--port", "7771"]
+    env_file: *cloud-credentials
     environment:
       <<: *cluster-rpc-env
     healthcheck:

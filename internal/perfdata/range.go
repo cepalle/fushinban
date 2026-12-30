@@ -237,11 +237,33 @@ func (r Range) AlertsUint(u uint64) bool {
 	return outside
 }
 
-// FormatRangePerf renders r for plugin perfdata output, scaling plain numeric
-// thresholds while preserving explicit Nagios range expressions verbatim.
+// FormatRangePerf renders r for plugin perfdata output, converting its bounds to the unit of the
+// performance data (a scale of 1000 turns seconds into milliseconds).
 func FormatRangePerf(r Range, scale float64) string {
-	if r.IsSimple {
-		return strconv.FormatFloat(r.SimpleVal*scale, 'g', -1, 64)
+	format := func(v float64) string {
+		if scale != 1 {
+			v = math.Round(v*scale*1e6) / 1e6
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	}
-	return r.Raw
+	if r.IsSimple {
+		return format(r.SimpleVal)
+	}
+	if scale == 1 {
+		return r.Raw
+	}
+	var b strings.Builder
+	if r.Inside {
+		b.WriteByte('@')
+	}
+	if r.StartInf {
+		b.WriteByte('~')
+	} else {
+		b.WriteString(format(r.Start))
+	}
+	b.WriteByte(':')
+	if !r.EndInf {
+		b.WriteString(format(r.End))
+	}
+	return b.String()
 }

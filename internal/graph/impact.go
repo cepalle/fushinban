@@ -1237,12 +1237,3 @@ func (g *DependencyGraph) electCycleRoots(
 		}
 	}
 }
-
-func appendUnique(slice []string, item string) []string {
-	for _, s := range slice {
-		if s == item {
-			return slice
-		}
-	}
-	return append(slice, item)
-}

@@ -3,6 +3,7 @@
 package plugins
 
 import (
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -15,10 +16,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,8 +29,31 @@ import (
 
 const (
 	gcpMaxCredFileBytes = 256 << 10
-	gcpDefaultScope     = "https://www.googleapis.com/auth/cloud-platform.read-only"
 	gcpStatusURL        = "https://status.cloud.google.com/incidents.json"
+	gcpReachableURL     = "https://www.googleapis.com/oauth2/v3/certs"
+	gcpMaxPoints        = 1000
+)
+
+// The narrowest OAuth2 scope each API accepts. cloud-platform.read-only is not one of them, except
+// for Cloud Storage. Cloud SQL has no read-only scope: the IAM role of the account sets the limit.
+var gcpScopes = map[string]string{
+	"monitoring": "https://www.googleapis.com/auth/monitoring.read",
+	"gce":        "https://www.googleapis.com/auth/compute.readonly",
+	"cloudsql":   "https://www.googleapis.com/auth/sqlservice.admin",
+	"gcs":        "https://www.googleapis.com/auth/devstorage.read_only",
+}
+
+// States published by the Google Cloud API schemas. A state missing from a table is CRITICAL.
+var (
+	gcpInstanceStates = map[string]int{
+		"running": 0,
+		"pending": 1, "provisioning": 1, "staging": 1, "repairing": 1, "suspending": 1, "stopping": 1, "pending_stop": 1, "deprovisioning": 1,
+	}
+	gcpDatabaseStates = map[string]int{
+		"runnable":       0,
+		"pending_create": 1, "pending_delete": 1, "maintenance": 1, "online_maintenance": 1,
+		"sql_instance_state_unspecified": 3,
+	}
 )
 
 var gcpTokenCache = newOAuthTokenCache()
@@ -105,7 +131,7 @@ func loadGCPServiceAccount(credFile string) (gcpServiceAccount, error) {
 	return sa, nil
 }
 
-func resolveGCPBearerToken(ctx context.Context, env PluginEnv, insecure bool, directTok, credFile, tokenURLOverride string) (token string, projectFromSA string, err error) {
+func resolveGCPBearerToken(ctx context.Context, env PluginEnv, insecure bool, directTok, credFile, tokenURLOverride, scope string) (token string, projectFromSA string, err error) {
 	if tok := envFallback(directTok, "GOOGLE_OAUTH_ACCESS_TOKEN"); tok != "" {
 		return tok, "", nil
 	}
@@ -125,13 +151,13 @@ func resolveGCPBearerToken(ctx context.Context, env PluginEnv, insecure bool, di
 		tokURL = "https://oauth2.googleapis.com/token"
 	}
 	now := env.clockOrReal().Now().UTC()
-	cacheKey := tokenCacheKey("gcp", tokURL, sa.ClientEmail, sa.PrivateKey)
+	cacheKey := tokenCacheKey("gcp", tokURL, scope, sa.ClientEmail, sa.PrivateKey)
 	if cached, ok := gcpTokenCache.get(cacheKey, now); ok {
 		return cached, sa.ProjectID, nil
 	}
-	assertion, err := signGCPJWT(sa, tokURL, gcpDefaultScope, now)
+	assertion, err := signGCPJWT(sa, tokURL, scope, now)
 	if err != nil {
-		return "", "", fmt.Errorf("sign GCP JWT: %w", err)
+		return "", "", fmt.Errorf("sign JWT: %w", err)
 	}
 	form := url.Values{
 		"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
@@ -142,17 +168,17 @@ func resolveGCPBearerToken(ctx context.Context, env PluginEnv, insecure bool, di
 		"Accept":       "application/json",
 	}, []byte(form))
 	if err != nil {
-		return "", "", fmt.Errorf("GCP token exchange: %w", err)
+		return "", "", fmt.Errorf("token exchange: %w", err)
 	}
 	if code != http.StatusOK {
-		return "", "", fmt.Errorf("GCP token endpoint HTTP %d: %s", code, shortHTTPBodyMsg(body))
+		return "", "", fmt.Errorf("token endpoint HTTP %d: %s", code, shortHTTPBodyMsg(body))
 	}
 	var tokResp struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &tokResp); err != nil || tokResp.AccessToken == "" {
-		return "", "", fmt.Errorf("GCP token response missing access_token")
+		return "", "", fmt.Errorf("token response missing access_token")
 	}
 	if tokResp.ExpiresIn <= 0 {
 		tokResp.ExpiresIn = 3600
@@ -164,7 +190,7 @@ func resolveGCPBearerToken(ctx context.Context, env PluginEnv, insecure bool, di
 func checkGCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_gcp", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	mode := fs.String("mode", "status", "status|monitoring|gce|cloudsql|gcs")
+	mode := fs.String("mode", "status", "status|api|monitoring|gce|cloudsql|gcs")
 	projectFlag := fs.String("project", "", "GCP project ID (env GOOGLE_CLOUD_PROJECT)")
 	zone := fs.String("zone", "", "GCP zone")
 	region := fs.String("region", "", "GCP region filter (for status)")
@@ -183,261 +209,278 @@ func checkGCP(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	critRaw := fs.String("c", "", "critical threshold (Nagios range)")
 	insecure := fs.Bool("k", false, "skip TLS verification")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_gcp args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_gcp args: %v", err)
 	}
 
+	api := cloudAPI{env: env, label: "GCP", insecure: *insecure}
+	custom := strings.TrimRight(strings.TrimSpace(*endpoint), "/")
 	m := strings.ToLower(strings.TrimSpace(*mode))
-	if m == "status" {
-		target := strings.TrimSpace(*endpoint)
-		if target == "" {
-			target = gcpStatusURL
-		}
-		code, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, target, map[string]string{
-			"Accept": "application/json",
-		}, nil)
-		if err != nil {
-			return 2, fmt.Sprintf("GCP CRITICAL - status %v", err)
-		}
-		if code != http.StatusOK {
-			return 2, fmt.Sprintf("GCP CRITICAL - status HTTP %d (%.1fms)", code, elapsedMs)
-		}
-		var incidents []struct {
-			ExternalDesc string `json:"external_desc"`
-			End          string `json:"end"`
-			Severity     string `json:"severity"`
-			StatusImpact string `json:"status_impact"`
-			ServiceName  string `json:"service_name"`
-			Affected     []struct {
-				Title string `json:"title"`
-			} `json:"affected_products"`
-			CurrentlyAffected []struct {
-				ID string `json:"id"`
-			} `json:"currently_affected_locations"`
-		}
-		if err := json.Unmarshal(body, &incidents); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_gcp invalid incidents JSON: %v", err)
-		}
-		prodFilter := strings.ToLower(strings.TrimSpace(*product))
-		regFilter := strings.ToLower(strings.TrimSpace(*region))
-		active := 0
-		worst := 0
-		var summaries []string
-		for _, inc := range incidents {
-			if strings.TrimSpace(inc.End) != "" {
-				continue
-			}
-			if prodFilter != "" {
-				matched := strings.Contains(strings.ToLower(inc.ServiceName), prodFilter) || strings.Contains(strings.ToLower(inc.ExternalDesc), prodFilter)
-				for _, ap := range inc.Affected {
-					if strings.Contains(strings.ToLower(ap.Title), prodFilter) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-			}
-			if regFilter != "" {
-				matched := false
-				for _, loc := range inc.CurrentlyAffected {
-					if strings.Contains(strings.ToLower(loc.ID), regFilter) {
-						matched = true
-						break
-					}
-				}
-				if !matched {
-					continue
-				}
-			}
-			active++
-			sev := 1
-			if strings.EqualFold(inc.Severity, "high") || strings.EqualFold(inc.StatusImpact, "SERVICE_OUTAGE") {
-				sev = 2
-			}
-			if sev > worst {
-				worst = sev
-			}
-			if len(summaries) < 3 {
-				name := inc.ServiceName
-				if name == "" {
-					name = truncateSnippet(inc.ExternalDesc, 40)
-				}
-				summaries = append(summaries, name)
-			}
-		}
-		perf := fmt.Sprintf("incidents=%d time=%.2fms", active, elapsedMs)
-		if active > 0 {
-			return worst, fmt.Sprintf("GCP %s - %d active incident(s): %s | %s", severityWord(worst), active, strings.Join(summaries, ", "), perf)
-		}
-		return 0, fmt.Sprintf("GCP OK - no active incidents (%.1fms) | %s", elapsedMs, perf)
+	switch m {
+	case "status":
+		return gcpStatus(ctx, api, cmp.Or(custom, gcpStatusURL), *product, *region)
+	case "api":
+		return api.reachable(ctx, cmp.Or(custom, gcpReachableURL), "", "")
+	}
+	scope, ok := gcpScopes[m]
+	if !ok {
+		return probeResultf(3, "", "UNKNOWN - check_gcp unsupported mode %q (status|api|monitoring|gce|cloudsql|gcs)", *mode)
 	}
 
-	token, saProject, err := resolveGCPBearerToken(ctx, env, *insecure, *accessToken, *credFile, *tokenURL)
+	token, saProject, err := resolveGCPBearerToken(ctx, env, *insecure, *accessToken, *credFile, *tokenURL, scope)
 	if err != nil {
 		if isCloudTransportErr(err) {
-			return 2, fmt.Sprintf("GCP CRITICAL - auth %v", err)
+			return probeResultf(2, "", "GCP CRITICAL - auth %v", err)
 		}
-		return 3, fmt.Sprintf("UNKNOWN - check_gcp auth: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_gcp auth: %v", err)
 	}
-	project := envFallback(*projectFlag, "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT")
-	if project == "" {
-		project = saProject
-	}
-	hdrs := map[string]string{
-		"Authorization": "Bearer " + token,
-		"Accept":        "application/json",
-	}
-	baseFor := func(def string) string {
-		if b := strings.TrimRight(strings.TrimSpace(*endpoint), "/"); b != "" {
-			return b
-		}
-		return def
-	}
+	project := cmp.Or(envFallback(*projectFlag, "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT"), saProject)
+	hdrs := map[string]string{"Authorization": "Bearer " + token, "Accept": "application/json"}
+	api.headers = func(string) map[string]string { return hdrs }
 
 	switch m {
 	case "monitoring":
 		if project == "" || strings.TrimSpace(*metricType) == "" {
 			return 3, "UNKNOWN - check_gcp --mode monitoring requires --project and --metric-type"
 		}
-		now := env.clockOrReal().Now().UTC()
-		flt := fmt.Sprintf(`metric.type="%s"`, strings.TrimSpace(*metricType))
-		if extra := strings.TrimSpace(*filter); extra != "" {
-			flt += " AND " + extra
-		}
-		q := url.Values{
-			"filter":             {flt},
-			"interval.startTime": {now.Add(-time.Duration(max(*window, 60)) * time.Second).Format(time.RFC3339)},
-			"interval.endTime":   {now.Format(time.RFC3339)},
-			"pageSize":           {"5"},
-		}
-		u := fmt.Sprintf("%s/v3/projects/%s/timeSeries?%s", baseFor("https://monitoring.googleapis.com"), url.PathEscape(project), q.Encode())
-		code, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, u, hdrs, nil)
-		if err != nil {
-			return 2, fmt.Sprintf("GCP CRITICAL - monitoring %v", err)
-		}
-		if code != http.StatusOK {
-			return 2, fmt.Sprintf("GCP CRITICAL - monitoring HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
-		}
-		var resp struct {
-			TimeSeries []struct {
-				Points []struct {
-					Value struct {
-						DoubleValue *float64 `json:"doubleValue"`
-						Int64Value  string   `json:"int64Value"`
-					} `json:"value"`
-				} `json:"points"`
-			} `json:"timeSeries"`
-		}
-		if err := json.Unmarshal(body, &resp); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_gcp invalid monitoring JSON: %v", err)
-		}
-		if len(resp.TimeSeries) == 0 || len(resp.TimeSeries[0].Points) == 0 {
-			return 3, fmt.Sprintf("UNKNOWN - GCP monitoring %s returned no points | time=%.2fms", *metricType, elapsedMs)
-		}
-		pt := resp.TimeSeries[0].Points[0].Value
-		var val float64
-		if pt.DoubleValue != nil {
-			val = *pt.DoubleValue
-		} else if pt.Int64Value != "" {
-			parsed, pErr := strconv.ParseFloat(strings.TrimSpace(pt.Int64Value), 64)
-			if pErr != nil {
-				return 3, fmt.Sprintf("UNKNOWN - check_gcp non-numeric int64Value %q", pt.Int64Value)
-			}
-			val = parsed
-		}
-		rc, wp, cp, wl, cl, rErr := evalNumericRanges(val, *warnRaw, *critRaw)
-		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_gcp %v", rErr)
-		}
-		ml := sanitizeMetricLabel(*metricType)
-		perf := fmt.Sprintf("%s=%.2f;%s;%s time=%.2fms", ml, val, wp, cp, elapsedMs)
-		if rc == 2 {
-			return 2, fmt.Sprintf("GCP CRITICAL - %s=%.2f (threshold %s) | %s", *metricType, val, cl, perf)
-		}
-		if rc == 1 {
-			return 1, fmt.Sprintf("GCP WARNING - %s=%.2f (threshold %s) | %s", *metricType, val, wl, perf)
-		}
-		return 0, fmt.Sprintf("GCP OK - %s=%.2f (%.1fms) | %s", *metricType, val, elapsedMs, perf)
+		base := cmp.Or(custom, "https://monitoring.googleapis.com")
+		return gcpMonitoring(ctx, api, base, project, strings.TrimSpace(*metricType), *filter, *window, *warnRaw, *critRaw)
 
-	case "gce":
-		if project == "" || strings.TrimSpace(*zone) == "" || strings.TrimSpace(*instance) == "" {
-			return 3, "UNKNOWN - check_gcp --mode gce requires --project, --zone, and --instance"
+	case "gce", "cloudsql":
+		what, states := "GCE", gcpInstanceStates
+		var target string
+		if m == "gce" {
+			if project == "" || strings.TrimSpace(*zone) == "" || strings.TrimSpace(*instance) == "" {
+				return 3, "UNKNOWN - check_gcp --mode gce requires --project, --zone, and --instance"
+			}
+			target = fmt.Sprintf("%s/compute/v1/projects/%s/zones/%s/instances/%s", cmp.Or(custom, "https://compute.googleapis.com"),
+				url.PathEscape(project), url.PathEscape(*zone), url.PathEscape(*instance))
+		} else {
+			if project == "" || strings.TrimSpace(*instance) == "" {
+				return 3, "UNKNOWN - check_gcp --mode cloudsql requires --project and --instance"
+			}
+			what, states = "Cloud SQL", gcpDatabaseStates
+			target = fmt.Sprintf("%s/v1/projects/%s/instances/%s", cmp.Or(custom, "https://sqladmin.googleapis.com"),
+				url.PathEscape(project), url.PathEscape(*instance))
 		}
-		u := fmt.Sprintf("%s/compute/v1/projects/%s/zones/%s/instances/%s",
-			baseFor("https://compute.googleapis.com"), url.PathEscape(project), url.PathEscape(*zone), url.PathEscape(*instance))
-		code, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, u, hdrs, nil)
-		if err != nil {
-			return 2, fmt.Sprintf("GCP CRITICAL - GCE %v", err)
-		}
-		if code != http.StatusOK {
-			return 2, fmt.Sprintf("GCP CRITICAL - GCE HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
-		}
-		var inst struct {
+		var out struct {
 			Name   string `json:"name"`
 			Status string `json:"status"`
+			State  string `json:"state"`
 		}
-		if err := json.Unmarshal(body, &inst); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_gcp invalid GCE JSON: %v", err)
+		elapsedMs, fail := api.getJSON(ctx, what, target, &out)
+		if fail != nil {
+			return fail.code, fail.output
 		}
-		switch strings.ToUpper(inst.Status) {
-		case "RUNNING":
-			return 0, fmt.Sprintf("GCP OK - GCE %s RUNNING (%.1fms) | time=%.2fms", inst.Name, elapsedMs, elapsedMs)
-		case "PROVISIONING", "STAGING", "REPAIRING", "SUSPENDING", "STOPPING":
-			return 1, fmt.Sprintf("GCP WARNING - GCE %s status=%s | time=%.2fms", inst.Name, inst.Status, elapsedMs)
-		default:
-			return 2, fmt.Sprintf("GCP CRITICAL - GCE %s status=%s | time=%.2fms", inst.Name, inst.Status, elapsedMs)
-		}
+		state := cmp.Or(out.Status, out.State)
+		sev := stateSeverity(states, state)
+		return probeResultf(sev, timePerf(elapsedMs), "GCP %s - %s %s status=%s", severityWord(sev), what, out.Name, state)
 
-	case "cloudsql":
-		if project == "" || strings.TrimSpace(*instance) == "" {
-			return 3, "UNKNOWN - check_gcp --mode cloudsql requires --project and --instance"
-		}
-		u := fmt.Sprintf("%s/v1/projects/%s/instances/%s",
-			baseFor("https://sqladmin.googleapis.com"), url.PathEscape(project), url.PathEscape(*instance))
-		code, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, u, hdrs, nil)
-		if err != nil {
-			return 2, fmt.Sprintf("GCP CRITICAL - CloudSQL %v", err)
-		}
-		if code != http.StatusOK {
-			return 2, fmt.Sprintf("GCP CRITICAL - CloudSQL HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
-		}
-		var db struct {
-			Name  string `json:"name"`
-			State string `json:"state"`
-		}
-		if err := json.Unmarshal(body, &db); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_gcp invalid CloudSQL JSON: %v", err)
-		}
-		switch strings.ToUpper(db.State) {
-		case "RUNNABLE":
-			return 0, fmt.Sprintf("GCP OK - CloudSQL %s RUNNABLE (%.1fms) | time=%.2fms", db.Name, elapsedMs, elapsedMs)
-		case "PENDING_CREATE", "MAINTENANCE", "PENDING_DELETE":
-			return 1, fmt.Sprintf("GCP WARNING - CloudSQL %s state=%s | time=%.2fms", db.Name, db.State, elapsedMs)
-		default:
-			return 2, fmt.Sprintf("GCP CRITICAL - CloudSQL %s state=%s | time=%.2fms", db.Name, db.State, elapsedMs)
-		}
-
-	case "gcs":
+	default: // gcs
 		if strings.TrimSpace(*bucket) == "" {
 			return 3, "UNKNOWN - check_gcp --mode gcs requires --bucket"
 		}
-		var u string
+		name := *bucket
+		target := cmp.Or(custom, "https://storage.googleapis.com") + "/storage/v1/b/" + url.PathEscape(*bucket)
 		if obj := strings.TrimSpace(*object); obj != "" {
-			u = fmt.Sprintf("%s/storage/v1/b/%s/o/%s", baseFor("https://storage.googleapis.com"), url.PathEscape(*bucket), url.PathEscape(obj))
-		} else {
-			u = fmt.Sprintf("%s/storage/v1/b/%s", baseFor("https://storage.googleapis.com"), url.PathEscape(*bucket))
+			name += "/" + obj
+			target += "/o/" + url.PathEscape(obj)
 		}
-		code, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, u, hdrs, nil)
-		if err != nil {
-			return 2, fmt.Sprintf("GCP CRITICAL - GCS %v", err)
+		var out json.RawMessage
+		elapsedMs, fail := api.getJSON(ctx, "GCS "+name, target, &out)
+		if fail != nil {
+			return fail.code, fail.output
 		}
-		if code != http.StatusOK {
-			return 2, fmt.Sprintf("GCP CRITICAL - GCS %s HTTP %d: %s | time=%.2fms", *bucket, code, shortHTTPBodyMsg(body), elapsedMs)
-		}
-		return 0, fmt.Sprintf("GCP OK - GCS %s reachable (%.1fms) | time=%.2fms", *bucket, elapsedMs, elapsedMs)
-
-	default:
-		return 3, fmt.Sprintf("UNKNOWN - check_gcp unsupported mode %q (status|monitoring|gce|cloudsql|gcs)", *mode)
+		return probeResultf(0, timePerf(elapsedMs), "GCP OK - GCS %s reachable (%.1fms)", name, elapsedMs)
 	}
+}
+
+func gcpStatus(ctx context.Context, api cloudAPI, target, product, region string) (int, string) {
+	var incidents []struct {
+		ExternalDesc string `json:"external_desc"`
+		End          string `json:"end"`
+		Severity     string `json:"severity"`
+		StatusImpact string `json:"status_impact"`
+		ServiceName  string `json:"service_name"`
+		Affected     []struct {
+			Title string `json:"title"`
+		} `json:"affected_products"`
+		CurrentlyAffected []struct {
+			ID string `json:"id"`
+		} `json:"currently_affected_locations"`
+	}
+	status, _, body, elapsedMs, err := doCloudRequest(ctx, api.env, api.insecure, http.MethodGet, target, map[string]string{"Accept": "application/json"}, nil)
+	if err != nil {
+		return probeResultf(2, "", "GCP CRITICAL - status %v", err)
+	}
+	if status != http.StatusOK {
+		return probeResultf(3, timePerf(elapsedMs), "GCP UNKNOWN - status page HTTP %d", status)
+	}
+	if err := json.Unmarshal(body, &incidents); err != nil {
+		return probeResultf(3, timePerf(elapsedMs), "GCP UNKNOWN - invalid status page JSON: %v", err)
+	}
+
+	prodFilter := strings.ToLower(strings.TrimSpace(product))
+	regFilter := strings.ToLower(strings.TrimSpace(region))
+	contains := func(s, want string) bool { return strings.Contains(strings.ToLower(s), want) }
+	worst := 0
+	var summaries []string
+	for _, inc := range incidents {
+		if strings.TrimSpace(inc.End) != "" {
+			continue
+		}
+		if prodFilter != "" {
+			matched := contains(inc.ServiceName, prodFilter) || contains(inc.ExternalDesc, prodFilter)
+			for _, ap := range inc.Affected {
+				matched = matched || contains(ap.Title, prodFilter)
+			}
+			if !matched {
+				continue
+			}
+		}
+		if regFilter != "" {
+			matched := false
+			for _, loc := range inc.CurrentlyAffected {
+				// A global incident hits every region.
+				matched = matched || contains(loc.ID, regFilter) || contains(loc.ID, "global")
+			}
+			if !matched {
+				continue
+			}
+		}
+		switch {
+		case strings.EqualFold(inc.StatusImpact, "SERVICE_OUTAGE") || strings.EqualFold(inc.Severity, "high"):
+			worst = 2
+		case !strings.EqualFold(inc.StatusImpact, "SERVICE_INFORMATION"):
+			worst = max(worst, 1)
+		}
+		name := inc.ServiceName
+		if name == "" {
+			name = truncateSnippet(inc.ExternalDesc, 40)
+		}
+		summaries = append(summaries, name)
+	}
+	perf := fmt.Sprintf("incidents=%d %s", len(summaries), timePerf(elapsedMs))
+	if len(summaries) == 0 {
+		return probeResultf(0, perf, "GCP OK - no active incident")
+	}
+	return probeResultf(worst, perf, "GCP %s - %d active incident(s): %s", severityWord(worst), len(summaries), joinFirst(summaries, 3))
+}
+
+type gcpTimeSeries struct {
+	Metric struct {
+		Labels map[string]string `json:"labels"`
+	} `json:"metric"`
+	Resource struct {
+		Labels map[string]string `json:"labels"`
+	} `json:"resource"`
+	Points []struct {
+		Value struct {
+			DoubleValue       *float64 `json:"doubleValue"`
+			Int64Value        *string  `json:"int64Value"`
+			BoolValue         *bool    `json:"boolValue"`
+			DistributionValue *struct {
+				Count string  `json:"count"`
+				Mean  float64 `json:"mean"`
+			} `json:"distributionValue"`
+		} `json:"value"`
+	} `json:"points"`
+}
+
+// latest returns the most recent value: the API sorts the points from the newest to the oldest.
+// A distribution, such as a latency, gives its mean.
+func (ts gcpTimeSeries) latest() (value float64, ok bool, err error) {
+	for _, pt := range ts.Points {
+		v := pt.Value
+		switch {
+		case v.DoubleValue != nil:
+			return *v.DoubleValue, true, nil
+		case v.Int64Value != nil:
+			n, err := strconv.ParseFloat(strings.TrimSpace(*v.Int64Value), 64)
+			return n, err == nil, err
+		case v.BoolValue != nil:
+			if *v.BoolValue {
+				return 1, true, nil
+			}
+			return 0, true, nil
+		case v.DistributionValue != nil:
+			if n := strings.TrimSpace(v.DistributionValue.Count); n == "" || n == "0" {
+				continue // no sample in this period
+			}
+			return v.DistributionValue.Mean, true, nil
+		default:
+			return 0, false, fmt.Errorf("the metric has no numeric value")
+		}
+	}
+	return 0, false, nil
+}
+
+func (ts gcpTimeSeries) name() string {
+	var parts []string
+	for _, labels := range []map[string]string{ts.Resource.Labels, ts.Metric.Labels} {
+		for _, k := range slices.Sorted(maps.Keys(labels)) {
+			if k != "project_id" {
+				parts = append(parts, k+"="+labels[k])
+			}
+		}
+	}
+	return truncateSnippet(strings.Join(parts, " "), 120)
+}
+
+// gcpMonitoring compares the latest value of every time series that matches, and reports the worst.
+func gcpMonitoring(ctx context.Context, api cloudAPI, base, project, metricType, extraFilter string, window int, warnRaw, critRaw string) (int, string) {
+	now := api.env.clockOrReal().Now().UTC()
+	flt := fmt.Sprintf(`metric.type="%s"`, metricType)
+	if extra := strings.TrimSpace(extraFilter); extra != "" {
+		flt += " AND " + extra
+	}
+	q := url.Values{
+		"filter":             {flt},
+		"interval.startTime": {now.Add(-time.Duration(max(window, 60)) * time.Second).Format(time.RFC3339)},
+		"interval.endTime":   {now.Format(time.RFC3339)},
+		"pageSize":           {strconv.Itoa(gcpMaxPoints)}, // counts the points, not the series
+	}
+	var resp struct {
+		TimeSeries    []gcpTimeSeries `json:"timeSeries"`
+		NextPageToken string          `json:"nextPageToken"`
+	}
+	elapsedMs, fail := api.getJSON(ctx, "monitoring", fmt.Sprintf("%s/v3/projects/%s/timeSeries?%s", base, url.PathEscape(project), q.Encode()), &resp)
+	if fail != nil {
+		return fail.code, fail.output
+	}
+
+	worst, count := -1, 0
+	var val float64
+	var name, wp, cp, note string
+	for _, ts := range resp.TimeSeries {
+		v, ok, err := ts.latest()
+		if err != nil {
+			return probeResultf(3, timePerf(elapsedMs), "GCP UNKNOWN - %s: %v", metricType, err)
+		}
+		if !ok {
+			continue
+		}
+		code, warnPerf, critPerf, wl, cl, err := evalNumericRanges(v, warnRaw, critRaw)
+		if err != nil {
+			return probeResultf(3, "", "UNKNOWN - check_gcp %v", err)
+		}
+		count++
+		if code > worst {
+			worst, val, name, wp, cp, note = code, v, ts.name(), warnPerf, critPerf, thresholdNote(code, wl, cl)
+		}
+	}
+	if count == 0 {
+		return probeResultf(3, timePerf(elapsedMs), "GCP UNKNOWN - %s returned no point", metricType)
+	}
+	if resp.NextPageToken != "" && worst < 2 {
+		return probeResultf(3, timePerf(elapsedMs), "GCP UNKNOWN - %s matches too many time series: narrow --filter or shorten --window", metricType)
+	}
+	text := fmt.Sprintf("%s=%s%s", metricType, formatNumber(val), note)
+	if name != "" {
+		text += " [" + name + "]"
+	}
+	if count > 1 {
+		text += fmt.Sprintf(", worst of %d time series", count)
+	}
+	perf := fmt.Sprintf("%s=%s;%s;%s series=%d %s", sanitizeMetricLabel(metricType), formatNumber(val), wp, cp, count, timePerf(elapsedMs))
+	return probeResultf(worst, perf, "GCP %s - %s", severityWord(worst), text)
 }

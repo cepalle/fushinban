@@ -460,17 +460,17 @@ func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int
 	return bytes.NewReader(buf.Bytes()), buf, false, nil
 }
 
-func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes int64) (drainErr error, err error) {
+func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes int64) error {
 	if dst == nil {
 		// Drain body so net/http reuses the persistent keep-alive TCP socket.
-		_, drainErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return drainErr, nil
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) //nolint:errcheck // best-effort keep-alive drain
+		return nil
 	}
 	var respReader io.Reader = resp.Body
 	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
 		gz, gzErr := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes))
 		if gzErr != nil {
-			return nil, fmt.Errorf("decode gzip rpc response from %s: %w", url, gzErr)
+			return fmt.Errorf("decode gzip rpc response from %s: %w", url, gzErr)
 		}
 		defer releaseGzipReader(gz)
 		respReader = gz
@@ -478,12 +478,12 @@ func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes i
 	dec := json.NewDecoder(io.LimitReader(respReader, maxRespBytes))
 	if decErr := dec.Decode(dst); decErr != nil {
 		if errors.Is(decErr, io.EOF) {
-			return nil, fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
+			return fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
 		}
-		return nil, fmt.Errorf("decode rpc response from %s: %w", url, decErr)
+		return fmt.Errorf("decode rpc response from %s: %w", url, decErr)
 	}
-	_, drainErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return drainErr, nil
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)) //nolint:errcheck // best-effort keep-alive drain
+	return nil
 }
 
 func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body any, dst any, extraHeaders map[string]string, maxRespBytes int64, allowNotModified bool) (respETag string, notModified bool, err error) {
@@ -603,8 +603,7 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 			Body:       bodyStr,
 		}
 	}
-	_, decErr := decodeResponseBody(resp, url, dst, maxRespBytes)
-	if decErr != nil {
+	if decErr := decodeResponseBody(resp, url, dst, maxRespBytes); decErr != nil {
 		return "", false, decErr
 	}
 	return respETag, false, nil

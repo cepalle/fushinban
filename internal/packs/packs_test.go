@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -186,6 +187,16 @@ define service {
 	host_name           pack-test-redis
 	service_description Pack Redis Mem
 }
+define service {
+	use                 pack-redis-persistence-service
+	host_name           pack-test-redis
+	service_description Pack Redis Persistence
+}
+define service {
+	use                 pack-postgresql-lag-service
+	host_name           pack-test-pg
+	service_description Pack PG Lag
+}
 define host {
 	use       pack-kubernetes-host
 	host_name pack-test-k8s
@@ -215,6 +226,11 @@ define service {
 	use                 pack-cloud-aws-ec2-service
 	host_name           pack-test-aws
 	service_description Pack AWS EC2
+}
+define service {
+	use                 pack-cloud-aws-ec2-cpu-service
+	host_name           pack-test-aws
+	service_description Pack AWS EC2 CPU
 }
 define host {
 	use       pack-cloud-gcp-host
@@ -271,7 +287,7 @@ define service {
 
 		cfg, res, err := config.LoadDirectory(tmpDir)
 		if err != nil || !res.Valid {
-			t.Fatalf("LoadDirectory with all 6 packs + concrete objects failed: err=%v errors=%+v", err, res.Errors)
+			t.Fatalf("LoadDirectory with all packs + concrete objects failed: err=%v errors=%+v", err, res.Errors)
 		}
 		if len(cfg.Triggers) < 2 {
 			t.Fatalf("expected http pack triggers compiled, got %d", len(cfg.Triggers))
@@ -280,6 +296,30 @@ define service {
 			t.Fatalf("expected demo + 12 pack discovery rules, got %d", len(cfg.DiscoveryRules))
 		}
 	})
+}
+
+// Every host macro used by a pack must have a default value in the pack, otherwise its name is sent
+// to the check as is. A cloud host must not depend on the status page of the provider: an incident
+// would mark the host DOWN and hide the alerts of its services.
+func TestPackMacrosAndCloudHostChecks(t *testing.T) {
+	macroRe := regexp.MustCompile(`\$_HOST([A-Z0-9_]+)\$`)
+	for _, p := range List() {
+		_, content, ok := RenderPackFile(p.Name)
+		if !ok {
+			t.Fatalf("pack %s cannot be rendered", p.Name)
+		}
+		for _, m := range macroRe.FindAllStringSubmatch(content, -1) {
+			if !regexp.MustCompile(`(?m)^\s+_` + m[1] + `(\s|$)`).MatchString(content) {
+				t.Errorf("pack %s: macro %s has no default value", p.Name, m[0])
+			}
+		}
+		if strings.HasPrefix(p.Name, "cloud-") {
+			host := regexp.MustCompile(`(?s)define host \{.*?check_command\s+(\S+)`).FindStringSubmatch(content)
+			if host == nil || (!strings.HasSuffix(host[1], "_api") && !strings.HasSuffix(host[1], "_sts")) {
+				t.Errorf("pack %s: unexpected host check %v", p.Name, host)
+			}
+		}
+	}
 }
 
 func TestEmbeddedPacksMirrorConfigsPacksDirectory(t *testing.T) {

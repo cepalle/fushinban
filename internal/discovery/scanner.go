@@ -639,7 +639,6 @@ func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.D
 	for _, p := range res.OpenPorts {
 		openSet[p] = true
 	}
-	lowerBanner := strings.ToLower(banner)
 
 	seenRules := make(map[string]bool)
 	seenGroups := make(map[string]bool)
@@ -663,7 +662,7 @@ func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.D
 			}
 		}
 		if wantBanner := strings.TrimSpace(rule.MatchesBanner); wantBanner != "" {
-			if !strings.Contains(lowerBanner, strings.ToLower(wantBanner)) {
+			if !bannerMatches(banner, wantBanner) {
 				continue
 			}
 		}
@@ -707,6 +706,16 @@ func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.D
 		}
 	}
 	return realm
+}
+
+// bannerMatches compares the HTTP title and Server header with a rule, ignoring case. The pattern is
+// plain text or a regular expression, such as "nginx|storefront".
+func bannerMatches(banner, pattern string) bool {
+	if strings.Contains(strings.ToLower(banner), strings.ToLower(pattern)) {
+		return true
+	}
+	re, err := regexp.Compile("(?i)" + pattern)
+	return err == nil && re.MatchString(banner)
 }
 
 func defaultServiceName(port int) string {

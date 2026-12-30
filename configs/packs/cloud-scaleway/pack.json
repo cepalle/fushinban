@@ -1,7 +1,7 @@
 {
   "name": "cloud-scaleway",
   "version": "1.0.0",
-  "description": "Scaleway monitoring pack with zero-credential status page and API probes for Instances, Managed Databases (RDB), and Kapsule Kubernetes clusters.",
+  "description": "Scaleway: provider incidents, Instances, Managed Databases and Kapsule clusters.",
   "category": "cloud",
   "tags": ["scaleway", "cloud", "instance", "rdb", "kapsule", "kubernetes"]
 }

@@ -586,3 +586,28 @@ func TestDiscovery_FixPass2EdgeCases(t *testing.T) {
 		t.Fatalf("expected omitDefaults to skip base command check_host_alive:\n%s", cfg)
 	}
 }
+
+func TestApplyRules_Banner(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, banner string
+		want            bool
+	}{
+		{"nginx", "Welcome NGINX/1.27", true},
+		{"nginx|storefront", "Acme Storefront", true},
+		{"(?i)nginx|storefront", "acme storefront", true},
+		{"nginx|storefront", "Apache", false},
+		{"Apache (Debian)", "Apache (Debian)", true},
+		{"(broken", "nginx", false},
+		{"(broken", "a (broken title", true},
+	} {
+		res := domain.DiscoveryHostResult{OpenPorts: []int{443}}
+		applyRules(&res, tc.banner, []domain.DiscoveryRule{{Name: "r", MatchesPorts: []int{443}, MatchesBanner: tc.pattern, AddHostGroups: []string{"g"}}})
+		if got := len(res.MatchedRules) == 1; got != tc.want {
+			t.Errorf("pattern %q on %q: matched=%v, want %v", tc.pattern, tc.banner, got, tc.want)
+		}
+		// A rule that only adds a group keeps the default checks of the machine.
+		if res.HostTemplate != "generic-host" || len(res.SuggestedService) != 1 {
+			t.Errorf("pattern %q: got template %q and services %v", tc.pattern, res.HostTemplate, res.SuggestedService)
+		}
+	}
+}

@@ -811,10 +811,14 @@ func parseBlockLine(block *RawBlock, line, file string, lineNo int, _ *RawConfig
 	}
 	sep := strings.IndexAny(line, " \t")
 	if sep < 0 {
-		return fmt.Errorf("%s:%d: directive %q is missing a value", file, lineNo, line)
+		// Like Nagios, a custom variable may be left empty: its macro expands to nothing.
+		if len(line) < 2 || line[0] != '_' {
+			return fmt.Errorf("%s:%d: directive %q is missing a value", file, lineNo, line)
+		}
+		sep = len(line)
 	}
 	key := strings.TrimSpace(line[:sep])
-	val := strings.TrimSpace(line[sep+1:])
+	val := strings.TrimSpace(line[sep:])
 	key = strings.ToLower(key)
 	if strings.HasPrefix(key, "_") {
 		key = strings.ToUpper(key)

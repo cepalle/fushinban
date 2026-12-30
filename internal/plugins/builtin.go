@@ -396,11 +396,11 @@ func checkTLS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		return 2, fmt.Sprintf("TLS CRITICAL - %s handshake failed: %v", addr, err)
 	}
 
+	// No session cache here: a resumed session would report the certificate seen the first time.
 	tlsCfg := &tls.Config{
 		ServerName:         *host,
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in for expiry checks on self-signed certs
-		ClientSessionCache: env.TLSSessionCache,
 	}
 	tlsConn := tls.Client(rawConn, tlsCfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {

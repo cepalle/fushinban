@@ -3,6 +3,7 @@
 package plugins
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -13,56 +14,77 @@ import (
 	"strings"
 )
 
-const cloudflareStatusURL = "https://www.cloudflarestatus.com/api/v2/summary.json"
+const (
+	cloudflareStatusURL = "https://www.cloudflarestatus.com/api/v2/summary.json"
+	cloudflareAPIURL    = "https://api.cloudflare.com/client/v4"
+	// The other groups of the status page list more than 300 data centers. Some of them are always in
+	// maintenance or rerouted, without any effect on the service.
+	cloudflareServicesGroup = "Cloudflare Sites and Services"
+)
+
+var cloudflareZoneStates = map[string]int{"active": 0, "pending": 1, "initializing": 1, "moved": 1}
 
 func checkCloudflare(ctx context.Context, env PluginEnv, args []string) (int, string) {
 	fs := flag.NewFlagSet("check_cloudflare", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	mode := fs.String("mode", "status", "status|token|zone|pool")
+	mode := fs.String("mode", "status", "status|api|token|zone|pool")
 	tokenFlag := fs.String("api-token", "", "Cloudflare API token (env CLOUDFLARE_API_TOKEN)")
 	zoneID := fs.String("zone-id", "", "Cloudflare Zone ID")
-	accountID := fs.String("account-id", "", "Cloudflare Account ID")
+	accountID := fs.String("account-id", "", "Cloudflare Account ID (with --mode token: checks a token owned by the account)")
 	poolID := fs.String("pool-id", "", "Cloudflare Load Balancer Pool ID")
 	component := fs.String("component", "", "component filter for --mode status")
 	endpoint := fs.String("endpoint", "", "custom API/status base URL (for tests)")
-	warnRaw := fs.String("w", "", "warning latency threshold in seconds")
-	critRaw := fs.String("c", "", "critical latency threshold in seconds")
+	warnRaw := fs.String("w", "", "warning API latency in seconds (api, token, zone, pool)")
+	critRaw := fs.String("c", "", "critical API latency in seconds (api, token, zone, pool)")
 	insecure := fs.Bool("k", false, "skip TLS verification")
 	if err := fs.Parse(args); err != nil {
-		return 3, fmt.Sprintf("UNKNOWN - check_cloudflare args: %v", err)
+		return probeResultf(3, "", "UNKNOWN - check_cloudflare args: %v", err)
 	}
 
+	api := cloudAPI{env: env, label: "CLOUDFLARE", insecure: *insecure}
+	custom := strings.TrimRight(strings.TrimSpace(*endpoint), "/")
+	base := cmp.Or(custom, cloudflareAPIURL)
 	m := strings.ToLower(strings.TrimSpace(*mode))
-	if m == "status" {
-		target := cloudflareStatusURL
-		if ep := strings.TrimSpace(*endpoint); ep != "" {
-			target = ep
-		}
-		return evalStatuspageV2(ctx, env, *insecure, target, *component, "CLOUDFLARE")
+	switch m {
+	case "status":
+		scope := statuspageScope{component: *component, mainGroup: cloudflareServicesGroup}
+		return evalStatuspageV2(ctx, env, *insecure, cmp.Or(custom, cloudflareStatusURL), scope, "CLOUDFLARE")
+	case "api":
+		return api.reachable(ctx, base+"/ips", *warnRaw, *critRaw)
 	}
 
 	apiToken := envFallback(*tokenFlag, "CLOUDFLARE_API_TOKEN")
 	if apiToken == "" {
 		return 3, "UNKNOWN - check_cloudflare requires --api-token or CLOUDFLARE_API_TOKEN"
 	}
-	base := strings.TrimRight(strings.TrimSpace(*endpoint), "/")
-	if base == "" {
-		base = "https://api.cloudflare.com/client/v4"
-	}
-	hdrs := map[string]string{
-		"Authorization": "Bearer " + apiToken,
-		"Accept":        "application/json",
-	}
+	hdrs := map[string]string{"Authorization": "Bearer " + apiToken, "Accept": "application/json"}
+	api.headers = func(string) map[string]string { return hdrs }
 
-	checkLatency := func(elapsedMs float64) (int, string, string, string, string, error) {
-		return evalNumericRanges(elapsedMs/1000.0, *warnRaw, *critRaw)
+	// answer adds the latency thresholds to the state of the resource.
+	answer := func(sev int, elapsedMs float64, extraPerf, format string, a ...any) (int, string) {
+		rc, perf, note, err := evalLatency(elapsedMs, *warnRaw, *critRaw)
+		if err != nil {
+			return probeResultf(3, "", "UNKNOWN - check_cloudflare %v", err)
+		}
+		if rc <= sev {
+			rc, note = sev, ""
+		}
+		return probeResultf(rc, extraPerf+perf, "CLOUDFLARE %s - %s in %.1fms%s", severityWord(rc), fmt.Sprintf(format, a...), elapsedMs, note)
 	}
 
 	switch m {
 	case "token":
-		code, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, base+"/user/tokens/verify", hdrs, nil)
+		path := "/user/tokens/verify"
+		if acc := strings.TrimSpace(*accountID); acc != "" {
+			path = "/accounts/" + url.PathEscape(acc) + "/tokens/verify"
+		}
+		status, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, base+path, hdrs, nil)
 		if err != nil {
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - token %v", err)
+			return probeResultf(2, "", "CLOUDFLARE CRITICAL - token %v", err)
+		}
+		if status == http.StatusTooManyRequests || status >= http.StatusInternalServerError {
+			fail := api.failure("token", status, shortHTTPBodyMsg(body), elapsedMs)
+			return fail.code, fail.output
 		}
 		var out struct {
 			Success bool `json:"success"`
@@ -71,79 +93,44 @@ func checkCloudflare(ctx context.Context, env PluginEnv, args []string) (int, st
 			} `json:"result"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_cloudflare invalid token JSON: %v", err)
+			return probeResultf(3, timePerf(elapsedMs), "CLOUDFLARE UNKNOWN - token invalid JSON (HTTP %d): %v", status, err)
 		}
-		rc, wp, cp, _, _, rErr := checkLatency(elapsedMs)
-		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_cloudflare %v", rErr)
+		// An unknown token is an HTTP 400 answer.
+		if status != http.StatusOK || !out.Success || !strings.EqualFold(out.Result.Status, "active") {
+			return answer(2, elapsedMs, "", "token refused (HTTP %d, status=%s)", status, cmp.Or(out.Result.Status, "invalid"))
 		}
-		perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, wp, cp)
-		if code != http.StatusOK || !out.Success || !strings.EqualFold(out.Result.Status, "active") {
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - token invalid (HTTP %d, status=%s) | %s", code, out.Result.Status, perf)
-		}
-		return rc, fmt.Sprintf("CLOUDFLARE %s - token active (%.1fms) | %s", severityWord(rc), elapsedMs, perf)
+		return answer(0, elapsedMs, "", "token active")
 
 	case "zone":
 		if strings.TrimSpace(*zoneID) == "" {
 			return 3, "UNKNOWN - check_cloudflare --mode zone requires --zone-id"
 		}
-		u := fmt.Sprintf("%s/zones/%s", base, url.PathEscape(*zoneID))
-		code, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, u, hdrs, nil)
-		if err != nil {
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - zone %v", err)
-		}
-		if code != http.StatusOK {
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - zone HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
-		}
 		var out struct {
-			Success bool `json:"success"`
-			Result  struct {
+			Result struct {
 				Name   string `json:"name"`
 				Status string `json:"status"`
 			} `json:"result"`
 		}
-		if err := json.Unmarshal(body, &out); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_cloudflare invalid zone JSON: %v", err)
+		elapsedMs, fail := api.getJSON(ctx, "zone", base+"/zones/"+url.PathEscape(*zoneID), &out)
+		if fail != nil {
+			return fail.code, fail.output
 		}
-		rc, wp, cp, _, _, rErr := checkLatency(elapsedMs)
-		if rErr != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_cloudflare %v", rErr)
-		}
-		perf := fmt.Sprintf("time=%.2fms;%s;%s;0", elapsedMs, wp, cp)
-		if !out.Success {
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - zone %s API error | %s", *zoneID, perf)
-		}
-		switch strings.ToLower(out.Result.Status) {
-		case "active":
-			return rc, fmt.Sprintf("CLOUDFLARE %s - zone %s active | %s", severityWord(rc), out.Result.Name, perf)
-		case "pending", "initializing", "moved":
-			return max(rc, 1), fmt.Sprintf("CLOUDFLARE WARNING - zone %s status=%s | %s", out.Result.Name, out.Result.Status, perf)
-		default:
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - zone %s status=%s | %s", out.Result.Name, out.Result.Status, perf)
-		}
+		return answer(stateSeverity(cloudflareZoneStates, out.Result.Status), elapsedMs, "", "zone %s status=%s", out.Result.Name, out.Result.Status)
 
 	case "pool":
 		if strings.TrimSpace(*accountID) == "" || strings.TrimSpace(*poolID) == "" {
 			return 3, "UNKNOWN - check_cloudflare --mode pool requires --account-id and --pool-id"
 		}
-		u := fmt.Sprintf("%s/accounts/%s/load_balancers/pools/%s/health", base, url.PathEscape(*accountID), url.PathEscape(*poolID))
-		code, _, body, elapsedMs, err := doCloudRequest(ctx, env, *insecure, http.MethodGet, u, hdrs, nil)
-		if err != nil {
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - pool %v", err)
-		}
-		if code != http.StatusOK {
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - pool HTTP %d: %s | time=%.2fms", code, shortHTTPBodyMsg(body), elapsedMs)
-		}
 		var out struct {
-			Success bool `json:"success"`
-			Result  struct {
+			Result struct {
 				PopHealth map[string]struct {
 					Healthy bool `json:"healthy"`
 				} `json:"pop_health"`
 			} `json:"result"`
 		}
-		if err := json.Unmarshal(body, &out); err != nil {
-			return 3, fmt.Sprintf("UNKNOWN - check_cloudflare invalid pool JSON: %v", err)
+		elapsedMs, fail := api.getJSON(ctx, "pool", fmt.Sprintf("%s/accounts/%s/load_balancers/pools/%s/health", base, url.PathEscape(*accountID), url.PathEscape(*poolID)), &out)
+		if fail != nil {
+			return fail.code, fail.output
 		}
 		total := len(out.Result.PopHealth)
 		healthy := 0
@@ -152,16 +139,20 @@ func checkCloudflare(ctx context.Context, env PluginEnv, args []string) (int, st
 				healthy++
 			}
 		}
-		perf := fmt.Sprintf("healthy_pops=%d total_pops=%d time=%.2fms", healthy, total, elapsedMs)
-		if !out.Success || total == 0 || healthy == 0 {
-			return 2, fmt.Sprintf("CLOUDFLARE CRITICAL - pool %s %d/%d PoPs healthy | %s", *poolID, healthy, total, perf)
+		perf := fmt.Sprintf("healthy_pops=%d total_pops=%d ", healthy, total)
+		if total == 0 {
+			return answer(3, elapsedMs, perf, "pool %s has no health data (is a monitor attached to it?)", *poolID)
 		}
-		if healthy < total {
-			return 1, fmt.Sprintf("CLOUDFLARE WARNING - pool %s %d/%d PoPs healthy | %s", *poolID, healthy, total, perf)
+		sev := 0
+		switch {
+		case healthy == 0:
+			sev = 2
+		case healthy < total:
+			sev = 1
 		}
-		return 0, fmt.Sprintf("CLOUDFLARE OK - pool %s %d/%d PoPs healthy | %s", *poolID, healthy, total, perf)
+		return answer(sev, elapsedMs, perf, "pool %s healthy from %d of %d data centers", *poolID, healthy, total)
 
 	default:
-		return 3, fmt.Sprintf("UNKNOWN - check_cloudflare unsupported mode %q (status|token|zone|pool)", *mode)
+		return probeResultf(3, "", "UNKNOWN - check_cloudflare unsupported mode %q (status|api|token|zone|pool)", *mode)
 	}
 }

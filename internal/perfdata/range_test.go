@@ -85,8 +85,20 @@ func TestParseRange_Unified(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := FormatRangePerf(rBand, 1000); got != "@10:20" {
-		t.Fatalf("FormatRangePerf(@10:20, 1000) = %q, want @10:20", got)
+	if got := FormatRangePerf(rBand, 1); got != "@10:20" {
+		t.Fatalf("FormatRangePerf(@10:20, 1) = %q, want @10:20", got)
+	}
+	// A range follows the unit of the performance data, like a plain threshold.
+	for raw, want := range map[string]string{
+		"@10:20": "@10000:20000", "0.5:": "500:", "~:2.3": "~:2300", ":1.5": "0:1500", "2.3": "2300", "100000000": "100000000000",
+	} {
+		r, err := ParseRange(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := FormatRangePerf(r, 1000); got != want {
+			t.Fatalf("FormatRangePerf(%s, 1000) = %q, want %q", raw, got, want)
+		}
 	}
 
 	// Exact Counter64 comparisons above 2^53.

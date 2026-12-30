@@ -255,6 +255,15 @@ poller:
   workers: 16
   allowExternalPlugins: false
   pluginDir: ""
+  # Credentials of the cloud checks (AWS_ACCESS_KEY_ID, OVH_APPLICATION_KEY...), from a Secret of yours:
+  # extraEnvFrom: [{ secretRef: { name: shinken-cloud } }]
+  extraEnvFrom: []
+  extraEnv: []
+  # Files needed by the checks, such as the Google Cloud key named by GOOGLE_APPLICATION_CREDENTIALS:
+  # extraVolumes: [{ name: gcp-key, secret: { secretName: shinken-gcp-key } }]
+  # extraVolumeMounts: [{ name: gcp-key, mountPath: /etc/shinken/gcp, readOnly: true }]
+  extraVolumes: []
+  extraVolumeMounts: []
   resources:
     requests:
       cpu: 150m
