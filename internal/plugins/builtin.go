@@ -30,8 +30,9 @@ import (
 )
 
 const (
-	maxHTTPCheckBodyBytes = 1 << 20 // 1 MiB body capture cap
-	maxHTTPRegexLen       = 512
+	maxHTTPCheckBodyBytes   = 1 << 20 // 1 MiB body capture cap
+	maxHTTPDrainRemainBytes = 64 << 10
+	maxHTTPRegexLen         = 512
 )
 
 func registerBuiltins(r *HybridRunner) {
@@ -440,7 +441,14 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	if err != nil {
 		return 2, fmt.Sprintf("HTTP CRITICAL - %s: %s", safeTarget, sanitizeHTTPError(err))
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Close drains the rest in the background, too late for the next check to reuse the
+		// connection. With --no-body the rest may never come: do not wait for it.
+		if !*noBody {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainRemainBytes)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
+		}
+		_ = resp.Body.Close()
+	}()
 
 	var bodyLen int
 	var decodedBody string

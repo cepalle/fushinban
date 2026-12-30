@@ -452,7 +452,10 @@ func doHTTPRequest(
 	if err != nil {
 		return 0, nil, nil, elapsedMs, &cloudTransportError{err: fmt.Errorf("%s: %s", safeTarget, sanitizeHTTPError(err))}
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHTTPDrainRemainBytes)) //nolint:errcheck // best-effort keep-alive drain
+		_ = resp.Body.Close()
+	}()
 
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHTTPCheckBodyBytes))
 	if readErr != nil {

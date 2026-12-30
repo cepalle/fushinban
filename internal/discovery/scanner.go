@@ -601,7 +601,10 @@ func fetchHTTPMetadata(ctx context.Context, client *http.Client, policy netguard
 	if err != nil {
 		return "", "", false
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
+		_ = resp.Body.Close()
+	}()
 
 	server = cleanDisplayText(textenc.SanitizeUTF8(resp.Header.Get("Server")), 120)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))

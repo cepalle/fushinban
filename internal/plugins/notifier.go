@@ -782,6 +782,7 @@ func postWebhookWithOptions(ctx context.Context, client *http.Client, rawURL str
 	if err != nil {
 		return 0, !connected.Load(), err
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 16<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
 	_ = resp.Body.Close()
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		return resp.StatusCode, false, nil
