@@ -133,7 +133,7 @@ type Daemon struct {
 	edgesCacheHash    string
 	edgesCache        []graph.Edge
 	cfgCacheHash      string
-	cfgCache          map[string]any
+	cfgCache          []byte
 	sfGroup           singleflight.Group
 
 	schedCh chan struct{}

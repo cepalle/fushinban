@@ -316,6 +316,7 @@ func (d *Daemon) activePollTargets() []string {
 // dispatchPollTick launches bounded non-blocking lease RPCs per idle active
 // scheduler so a single blackholed Scheduler cannot stall healthy peers.
 func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan actionJob, ps *satellite.PollState) {
+	d.ledger.maybeSweep()
 	targets := d.activePollTargets()
 	ps.Dispatch(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, func(pCtx context.Context, schedURL string, maxLease int) {
 		d.pollScheduler(pCtx, jobs, schedURL, maxLease)

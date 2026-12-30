@@ -46,7 +46,14 @@ var (
 	basicAuthRe      = regexp.MustCompile(`(?i)(basic\s+)([A-Za-z0-9+/=]{4,})`)
 	nagiosBangArgsRe = regexp.MustCompile(`(?s)^([A-Za-z0-9_.:/-]+)(!.+)$`)
 	secretPassKeyRe  = regexp.MustCompile(`(?:(?i)(?:^|[^a-z])pass(?:[^a-z]|$)|pass(?:wd|word|phrase))|[a-z0-9]Pass(?:$|[A-Z_])`)
-	secretAuthKeyRe  = regexp.MustCompile(`(?i)auth`)
+
+	secretKeyMarkers = []string{
+		"community", "password", "passwd", "pwd", "secret", "token",
+		"webhook", "access_key", "accesskey", "private_key", "privatekey",
+		"secret_key", "secretkey", "consumer_key", "consumerkey",
+		"session_token", "sessiontoken", "app_secret", "appsecret",
+		"api_key", "apikey", "passphrase", "credential", "authorization",
+	}
 
 	// Additional patterns for check outputs persisted in shared dictionaries.
 	// Also matches truncated PEM blocks missing the trailing END marker.
@@ -100,25 +107,20 @@ func isKnownMultiCharFlag(flag string) bool {
 
 // IsSecretKey reports whether a custom variable or metadata key likely holds a secret.
 func IsSecretKey(k string) bool {
-	lk := strings.ToLower(strings.TrimSpace(k))
-	if lk == "" {
+	trimmed := strings.TrimSpace(k)
+	if trimmed == "" {
 		return false
 	}
-	for _, marker := range []string{
-		"community", "password", "passwd", "pwd", "secret", "token",
-		"webhook", "access_key", "accesskey", "private_key", "privatekey",
-		"secret_key", "secretkey", "consumer_key", "consumerkey",
-		"session_token", "sessiontoken", "app_secret", "appsecret",
-		"api_key", "apikey", "passphrase", "credential", "authorization",
-	} {
+	lk := strings.ToLower(trimmed)
+	for _, marker := range secretKeyMarkers {
 		if strings.Contains(lk, marker) {
 			return true
 		}
 	}
-	if secretPassKeyRe.MatchString(strings.TrimSpace(k)) {
+	if strings.Contains(lk, "pass") && secretPassKeyRe.MatchString(trimmed) {
 		return true
 	}
-	if secretAuthKeyRe.MatchString(lk) && lk != "author" && lk != "authority" {
+	if strings.Contains(lk, "auth") && lk != "author" && lk != "authority" {
 		return true
 	}
 	return false
@@ -129,17 +131,19 @@ func SecretString(s string) string {
 	if s == "" {
 		return s
 	}
-	if m := nagiosBangArgsRe.FindStringSubmatch(s); len(m) == 3 {
-		parts := strings.Split(m[2], "!")
-		var b strings.Builder
-		b.WriteString(m[1])
-		for _, part := range parts[1:] {
-			b.WriteByte('!')
-			if part != "" {
-				b.WriteString("[REDACTED]")
+	if strings.IndexByte(s, '!') >= 0 {
+		if m := nagiosBangArgsRe.FindStringSubmatch(s); len(m) == 3 {
+			parts := strings.Split(m[2], "!")
+			var b strings.Builder
+			b.WriteString(m[1])
+			for _, part := range parts[1:] {
+				b.WriteByte('!')
+				if part != "" {
+					b.WriteString("[REDACTED]")
+				}
 			}
+			return b.String()
 		}
-		return b.String()
 	}
 	return SecretOutputString(s)
 }
@@ -191,7 +195,7 @@ func SecretOutputString(s string) string {
 			return leading + tok[:2] + "[REDACTED]"
 		})
 	}
-	if strings.IndexByte(out, ':') >= 0 || strings.IndexByte(out, '=') >= 0 {
+	if (strings.IndexByte(out, ':') >= 0 || strings.IndexByte(out, '=') >= 0) && hasSecretKVStem(out) {
 		out = secretKVRe.ReplaceAllString(out, "${1}${2}${3}[REDACTED]")
 	}
 	if containsFoldASCII(out, "bearer") {
@@ -203,9 +207,23 @@ func SecretOutputString(s string) string {
 	return out
 }
 
+// hasSecretKVStem checks whether s contains any ASCII case-insensitive stem
+// present across every keyword branch of secretKVRe.
+func hasSecretKVStem(s string) bool {
+	return containsFoldASCII(s, "pass") ||
+		containsFoldASCII(s, "pwd") ||
+		containsFoldASCII(s, "secret") ||
+		containsFoldASCII(s, "token") ||
+		containsFoldASCII(s, "key") ||
+		containsFoldASCII(s, "auth") ||
+		containsFoldASCII(s, "community") ||
+		containsFoldASCII(s, "webhook") ||
+		containsFoldASCII(s, "bearer")
+}
+
 func hasFlagDash(s string) bool {
 	for i := 0; i < len(s)-1; i++ {
-		if s[i] == '-' {
+		if s[i] == '-' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t' || s[i-1] == '\n' || s[i-1] == '\r' || s[i-1] == '\f') {
 			n := s[i+1]
 			if n == '-' || (n >= 'a' && n <= 'z') || (n >= 'A' && n <= 'Z') {
 				return true

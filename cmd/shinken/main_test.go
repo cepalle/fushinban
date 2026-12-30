@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"flag"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -35,6 +36,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 )
 
@@ -1834,4 +1836,208 @@ func TestRunOrderedLifecycle_EarlyNilExitAndInstantSSEShutdownAndDrainBound(t *t
 			t.Fatalf("expected drain timeout ~80ms, took %v", elapsed)
 		}
 	})
+}
+
+func TestPprofFlags_LoopbackEnforcementAndEnvVars(t *testing.T) {
+	t.Setenv("SHINKEN_PPROF_ADDR", "")
+	t.Setenv("SHINKEN_ALLOW_INSECURE_PPROF", "false")
+	t.Setenv("SHINKEN_DEV_MODE", "false")
+	t.Setenv("SHINKEN_JWT_SECRET", strings.Repeat("p", 32))
+	t.Setenv("SHINKEN_ADMIN_PASSWORD", "StrongAdminPassword1")
+	t.Setenv("SHINKEN_RPC_TOKEN", "strong-rpc-token-for-pprof-test")
+
+	// Empty and loopback addresses are allowed.
+	for _, addr := range []string{"", "127.0.0.1:6060", "127.0.0.1:0", "[::1]:6060", "localhost:6060"} {
+		if err := (&pprofFlags{Addr: addr}).validate(false, nil); err != nil {
+			t.Fatalf("addr %q: unexpected error: %v", addr, err)
+		}
+	}
+
+	// Non-loopback addresses fail closed without --allow-insecure-pprof or --dev-mode.
+	for _, addr := range []string{":6060", "0.0.0.0:6060", "[::]:6060", "10.0.0.5:6060"} {
+		if err := (&pprofFlags{Addr: addr}).validate(false, nil); err == nil || !strings.Contains(err.Error(), "SHINKEN_ALLOW_INSECURE_PPROF") {
+			t.Fatalf("addr %q: expected fail-closed pprof error, got %v", addr, err)
+		}
+		if err := (&pprofFlags{Addr: addr, AllowInsecurePprof: true}).validate(false, nil); err != nil {
+			t.Fatalf("addr %q with AllowInsecurePprof: unexpected error: %v", addr, err)
+		}
+		if err := (&pprofFlags{Addr: addr}).validate(true, nil); err != nil {
+			t.Fatalf("addr %q with devMode: unexpected error: %v", addr, err)
+		}
+	}
+
+	// Env vars SHINKEN_PPROF_ADDR and SHINKEN_ALLOW_INSECURE_PPROF are wired into addPprofFlags.
+	t.Setenv("SHINKEN_PPROF_ADDR", "127.0.0.1:6060")
+	t.Setenv("SHINKEN_ALLOW_INSECURE_PPROF", "true")
+	fs := newFlagSet("test-pprof-env", &bytes.Buffer{})
+	cfg := addPprofFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Addr != "127.0.0.1:6060" || !cfg.AllowInsecurePprof {
+		t.Fatalf("unexpected pprofFlags from env: %+v", cfg)
+	}
+
+	// End-to-end CLI rejects non-loopback --pprof-addr across all-in-one and all 6 daemons.
+	t.Setenv("SHINKEN_PPROF_ADDR", "")
+	t.Setenv("SHINKEN_ALLOW_INSECURE_PPROF", "false")
+	daemonCases := [][]string{
+		{"all-in-one", "--pprof-addr", "0.0.0.0:6060"},
+		{"arbiter", "--listen", "127.0.0.1:0", "--pprof-addr", "0.0.0.0:6060"},
+		{"scheduler", "--listen", "127.0.0.1:0", "--pprof-addr", "0.0.0.0:6060"},
+		{"poller", "--listen", "127.0.0.1:0", "--pprof-addr", "0.0.0.0:6060"},
+		{"reactionner", "--listen", "127.0.0.1:0", "--pprof-addr", "0.0.0.0:6060"},
+		{"receiver", "--listen", "127.0.0.1:0", "--pprof-addr", "0.0.0.0:6060"},
+		{"broker", "--listen", "127.0.0.1:0", "--pprof-addr", "0.0.0.0:6060"},
+	}
+	for _, args := range daemonCases {
+		var stdout, stderr bytes.Buffer
+		err := run(args, &stdout, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "SHINKEN_ALLOW_INSECURE_PPROF") {
+			t.Fatalf("run(%v): expected fail-closed pprof error, got %v", args, err)
+		}
+	}
+}
+
+func TestPprofServer_ServesDebugPprofAndShutsDownCleanly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	pprofCfg := &pprofFlags{Addr: "127.0.0.1:0"}
+	if err := pprofCfg.validate(false, logger); err != nil {
+		t.Fatalf("validate loopback pprof: %v", err)
+	}
+	managed, err := setupPprofServer(ctx, pprofCfg, logger)
+	if err != nil {
+		t.Fatalf("setupPprofServer: %v", err)
+	}
+	if managed == nil || managed.srv == nil || managed.ln == nil {
+		t.Fatalf("expected non-nil managed pprof server, got %+v", managed)
+	}
+	if managed.srv.ReadHeaderTimeout != 5*time.Second || managed.srv.WriteTimeout != 0 {
+		t.Fatalf("unexpected pprof server timeouts: ReadHeaderTimeout=%v WriteTimeout=%v",
+			managed.srv.ReadHeaderTimeout, managed.srv.WriteTimeout)
+	}
+	addr := managed.ln.Addr().String()
+
+	listening := make(chan struct{})
+	origOnListen := managed.onListen
+	managed.onListen = func() {
+		if origOnListen != nil {
+			origOnListen()
+		}
+		close(listening)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runOrderedLifecycle(ctx, []managedHTTPServer{*managed}, nil, func(dCtx context.Context) error {
+			<-dCtx.Done()
+			return nil
+		}, nil, 2*time.Second)
+	}()
+
+	<-listening
+
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get("http://" + addr + "/debug/pprof/")
+	if err != nil {
+		t.Fatalf("GET /debug/pprof/: %v", err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read /debug/pprof/ body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "Types of profiles available") {
+		t.Fatalf("unexpected /debug/pprof/ response: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	cmdResp, err := client.Get("http://" + addr + "/debug/pprof/cmdline")
+	if err != nil {
+		t.Fatalf("GET /debug/pprof/cmdline: %v", err)
+	}
+	_ = cmdResp.Body.Close()
+	if cmdResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /debug/pprof/cmdline status=%d, want 200", cmdResp.StatusCode)
+	}
+
+	// Verify graceful shutdown closes listener promptly.
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runOrderedLifecycle returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for pprof server shutdown")
+	}
+
+	if _, err := client.Get("http://" + addr + "/debug/pprof/"); err == nil {
+		t.Fatal("expected pprof server to refuse connections after shutdown")
+	}
+}
+
+func TestEnvFloat_ValidAndInvalidFallback(t *testing.T) {
+	t.Setenv("SHINKEN_TEST_FLOAT", "0.75")
+	if got := envFloat("SHINKEN_TEST_FLOAT", 0.85); got != 0.75 {
+		t.Fatalf("envFloat valid = %v, want 0.75", got)
+	}
+	for _, bad := range []string{"not-a-float", "NaN", "Inf", "-Inf"} {
+		t.Setenv("SHINKEN_TEST_FLOAT", bad)
+		if got := envFloat("SHINKEN_TEST_FLOAT", 0.85); got != 0.85 {
+			t.Fatalf("envFloat(%q) = %v, want fallback 0.85", bad, got)
+		}
+	}
+}
+
+func TestRetentionFlags_PolicyForStore(t *testing.T) {
+	for _, env := range []string{
+		"SHINKEN_RETENTION_PERFDATA_DAYS",
+		"SHINKEN_RETENTION_ROLLUP_DAYS",
+		"SHINKEN_RETENTION_HISTORY_DAYS",
+		"SHINKEN_RETENTION_NOTIFICATION_DAYS",
+		"SHINKEN_RETENTION_AUDIT_DAYS",
+		"SHINKEN_RETENTION_COMMENTS_DAYS",
+	} {
+		t.Setenv(env, "")
+	}
+
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	rf := addRetentionFlags(fs)
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+
+	pgPol := rf.PolicyForStore(true)
+	defPG := store.DefaultRetentionPolicy()
+	if pgPol.PerfdataDays != defPG.PerfdataDays || pgPol.HistoryDays != defPG.HistoryDays || pgPol.AuditDays != defPG.AuditDays {
+		t.Fatalf("postgres policy = %+v, want %+v", pgPol, defPG)
+	}
+
+	memPol := rf.PolicyForStore(false)
+	defMem := store.DefaultMemoryRetentionPolicy()
+	if memPol.PerfdataDays != defMem.PerfdataDays || memPol.HistoryDays != defMem.HistoryDays || memPol.AuditDays != defMem.AuditDays || memPol.HourlyRollupDays != defMem.HourlyRollupDays {
+		t.Fatalf("memory policy = %+v, want %+v", memPol, defMem)
+	}
+
+	// Explicit CLI flag and env overrides apply even in memory mode.
+	t.Setenv("SHINKEN_RETENTION_AUDIT_DAYS", "14")
+	fs2 := flag.NewFlagSet("test2", flag.ContinueOnError)
+	rf2 := addRetentionFlags(fs2)
+	if err := fs2.Parse([]string{"--retention-perfdata-days", "3"}); err != nil {
+		t.Fatalf("Parse override: %v", err)
+	}
+	memOverride := rf2.PolicyForStore(false)
+	if memOverride.PerfdataDays != 3 {
+		t.Fatalf("explicit flag override PerfdataDays = %d, want 3", memOverride.PerfdataDays)
+	}
+	if memOverride.AuditDays != 14 {
+		t.Fatalf("explicit env override AuditDays = %d, want 14", memOverride.AuditDays)
+	}
+	if memOverride.HistoryDays != defMem.HistoryDays {
+		t.Fatalf("unmodified HistoryDays = %d, want memory default %d", memOverride.HistoryDays, defMem.HistoryDays)
+	}
 }

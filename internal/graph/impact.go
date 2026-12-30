@@ -4,6 +4,7 @@ package graph
 
 import (
 	"cmp"
+	"math/bits"
 	"slices"
 	"sync"
 	"time"
@@ -62,29 +63,64 @@ type tarjanFrame struct {
 	edgePos int
 }
 
+const (
+	edgeMaskParent uint8 = 1 << iota
+	edgeMaskHostService
+	edgeMaskHostDep
+	edgeMaskSvcDep
+	edgeMaskBPRule
+
+	edgeMaskUnconditional = edgeMaskParent | edgeMaskHostService | edgeMaskBPRule
+	edgeMaskConditional   = edgeMaskHostDep | edgeMaskSvcDep
+
+	scratchShrinkThreshold = 4096
+)
+
+func edgeKindToMask(kind domain.EdgeKind) uint8 {
+	switch kind {
+	case domain.EdgeKindParent:
+		return edgeMaskParent
+	case domain.EdgeKindHostService:
+		return edgeMaskHostService
+	case domain.EdgeKindHostDependency:
+		return edgeMaskHostDep
+	case domain.EdgeKindServiceDependency:
+		return edgeMaskSvcDep
+	case domain.EdgeKindBPRule:
+		return edgeMaskBPRule
+	default:
+		return 0
+	}
+}
+
+func edgePairKey(u, v uint32) uint64 {
+	return (uint64(u) << 32) | uint64(v)
+}
+
 // DependencyGraph stores dense integer-indexed upstream and downstream adjacency
 // lists compiled once at configuration load for O(U + E_U) impact analysis.
+// Hosts occupy contiguous indices [0..numHosts) before services so host-only
+// reachability structures scale with host count rather than total node count.
 // Reusable scratch buffers are guarded by mu for concurrent Analyze/AnalyzeAt calls.
 type DependencyGraph struct {
-	nodeIndex        map[GraphNodeID]uint32
-	nodeIDs          []GraphNodeID
-	nodeStrs         []string
-	nodeSvcKeys      []domain.ServiceKey // valid when nodeIDs[i].ObjectType == ObjectService
-	upIdx            [][]uint32          // dense upstream adjacency (node -> incoming nodes)
-	downIdx          [][]uint32          // dense downstream adjacency (node -> outgoing nodes)
-	upMeta           [][]int32           // parallel index into depMeta (-1 for non-dep edges); nil if !hasDepMeta
-	downMeta         [][]int32           // parallel index into depMeta (-1 for non-dep edges); nil if !hasDepMeta
-	depMeta          [][]depEdgeCond     // OR-list of dependency edge conditions per (from, to, kind)
-	hasDepMeta       bool
-	parents          map[string][]string // child host -> parent hosts
-	children         map[string][]string // parent host -> child hosts
-	parentsIdx       [][]uint32          // dense host node -> parent host node indices
-	childrenIdx      [][]uint32          // dense host node -> child host node indices
-	compID           []uint32            // undirected connected component ID per node
-	compNodes        [][]uint32          // node indices in each connected component
-	compHasDepPeriod []bool              // true if component contains any dependency edge with non-empty period
-	edges            []Edge
-	edgeSet          map[Edge]int32
+	nodeIndex         map[GraphNodeID]uint32
+	nodeIDs           []GraphNodeID
+	nodeStrs          []string
+	nodeSvcKeys       []domain.ServiceKey // valid when nodeIDs[i].ObjectType == ObjectService
+	numHosts          int                 // hosts occupy dense indices [0..numHosts)
+	upIdx             [][]uint32          // dense upstream adjacency (node -> incoming nodes)
+	downIdx           [][]uint32          // dense downstream adjacency (node -> outgoing nodes)
+	depEdgeMeta       map[uint64]int32    // sparse (u<<32|v) -> index into depMeta for conditional-only edges
+	depMeta           [][]depEdgeCond     // OR-list of dependency edge conditions per conditional (u, v)
+	hasDepMeta        bool
+	edgeKindOverrides map[uint64]uint8    // sparse (u<<32|v) -> edgeKindMask when actual kinds differ from default
+	edgeCount         int                 // total directed edges across all kinds (for Edges() preallocation)
+	parents           map[string][]string // child host -> parent hosts
+	parentsIdx        [][]uint32          // dense host [0..numHosts) -> parent host node indices
+	childrenIdx       [][]uint32          // dense host [0..numHosts) -> child host node indices
+	compID            []uint32            // undirected connected component ID per node
+	compNodes         [][]uint32          // node indices in each connected component
+	compHasDepPeriod  []bool              // true if component contains any dependency edge with non-empty period
 
 	// Reusable scratch state protected by mu.
 	mu               sync.Mutex
@@ -96,7 +132,7 @@ type DependencyGraph struct {
 	visitedGen       []uint32
 	gen              uint32
 	hostReachQueue   []uint32
-	hostReachGen     []uint32
+	hostReachGen     []uint32 // sized to numHosts
 	hostReachStamp   uint32
 	compSeenGen      []uint32
 	compSeenStamp    uint32
@@ -131,19 +167,47 @@ func New(
 		upIdx:       make([][]uint32, 0, estNodes),
 		downIdx:     make([][]uint32, 0, estNodes),
 		parents:     make(map[string][]string, len(hosts)),
-		children:    make(map[string][]string, len(hosts)),
-		edges:       make([]Edge, 0, estNodes),
-		edgeSet:     make(map[Edge]int32, estNodes),
 	}
+
+	// Phase 1: Intern all HostNodes contiguously into [0..numHosts) before any ServiceNode
+	// so parentsIdx, childrenIdx, and hostReachGen are sized to numHosts rather than nNodes.
+	for _, h := range hosts {
+		g.internNode(HostNode(h.Name))
+		for _, p := range h.Parents {
+			if p != h.Name {
+				g.internNode(HostNode(p))
+			}
+		}
+	}
+	for _, s := range services {
+		if s.BPRule == "" {
+			g.internNode(HostNode(s.HostName))
+		}
+	}
+	for _, hd := range hostDeps {
+		if hd.HostName != hd.DependentHostName {
+			g.internNode(HostNode(hd.HostName))
+			g.internNode(HostNode(hd.DependentHostName))
+		}
+	}
+	for _, refs := range bpDeps {
+		for _, ref := range refs {
+			if !ref.IsService() {
+				g.internNode(HostNode(ref.HostName))
+			}
+		}
+	}
+	g.numHosts = len(g.nodeIDs)
+
+	// Construction-only map tracking edge kinds per directed pair (u, v); freed on return.
+	pairMask := make(map[uint64]uint8, estNodes)
 
 	for _, h := range hosts {
 		id := HostNode(h.Name)
-		g.internNode(id)
 		if len(h.Parents) > 0 {
 			g.parents[h.Name] = append(g.parents[h.Name], h.Parents...)
 			for _, p := range h.Parents {
-				g.children[p] = append(g.children[p], h.Name)
-				g.addEdge(HostNode(p), id, domain.EdgeKindParent, nil)
+				g.addEdge(pairMask, HostNode(p), id, domain.EdgeKindParent, nil)
 			}
 		}
 	}
@@ -152,7 +216,7 @@ func New(
 		sid := ServiceNode(s.HostName, s.Description)
 		g.internNode(sid)
 		if s.BPRule == "" {
-			g.addEdge(HostNode(s.HostName), sid, domain.EdgeKindHostService, nil)
+			g.addEdge(pairMask, HostNode(s.HostName), sid, domain.EdgeKindHostService, nil)
 		}
 	}
 
@@ -161,7 +225,7 @@ func New(
 			period:          hd.DependencyPeriod,
 			failureCriteria: slices.Clone(hd.NotificationFailureCriteria),
 		}
-		g.addEdge(HostNode(hd.HostName), HostNode(hd.DependentHostName), domain.EdgeKindHostDependency, &cond)
+		g.addEdge(pairMask, HostNode(hd.HostName), HostNode(hd.DependentHostName), domain.EdgeKindHostDependency, &cond)
 	}
 
 	for _, sd := range svcDeps {
@@ -170,6 +234,7 @@ func New(
 			failureCriteria: slices.Clone(sd.NotificationFailureCriteria),
 		}
 		g.addEdge(
+			pairMask,
 			ServiceNode(sd.HostName, sd.ServiceDescription),
 			ServiceNode(sd.DependentHostName, sd.DependentServiceDescription),
 			domain.EdgeKindServiceDependency,
@@ -186,27 +251,47 @@ func New(
 			} else {
 				src = HostNode(ref.HostName)
 			}
-			g.addEdge(src, target, domain.EdgeKindBPRule, nil)
+			g.addEdge(pairMask, src, target, domain.EdgeKindBPRule, nil)
 		}
 	}
 
-	// Free edgeSet after construction; edges slice holds canonical edge list.
-	g.edgeSet = nil
+	g.hasDepMeta = len(g.depEdgeMeta) > 0
+	if !g.hasDepMeta {
+		g.depEdgeMeta = nil
+		g.depMeta = nil
+	}
+
+	// Compactly record only directed pairs whose edge kind bitmask differs from defaultEdgeMask
+	// so Edges() can reconstruct exact edges on demand without retaining a dense []Edge slice.
+	edgeCount := 0
+	for pk, mask := range pairMask {
+		edgeCount += bits.OnesCount8(mask)
+		u := uint32(pk >> 32)
+		v := uint32(pk)
+		if mask != g.defaultEdgeMask(u, v) {
+			if g.edgeKindOverrides == nil {
+				g.edgeKindOverrides = make(map[uint64]uint8)
+			}
+			g.edgeKindOverrides[pk] = mask
+		}
+	}
+	g.edgeCount = edgeCount
+
 	nNodes := len(g.nodeIDs)
 	g.isProbNode = make([]bool, nNodes)
 	g.isRoot = make([]bool, nNodes)
 	g.reachable = make([]bool, nNodes)
 	g.visitedGen = make([]uint32, nNodes)
-	g.hostReachGen = make([]uint32, nNodes)
-	g.parentsIdx = make([][]uint32, nNodes)
-	g.childrenIdx = make([][]uint32, nNodes)
+	g.hostReachGen = make([]uint32, g.numHosts)
+	g.parentsIdx = make([][]uint32, g.numHosts)
+	g.childrenIdx = make([][]uint32, g.numHosts)
 	for child, ps := range g.parents {
 		cIdx, ok := g.nodeIndex[HostNode(child)]
-		if !ok {
+		if !ok || int(cIdx) >= g.numHosts {
 			continue
 		}
 		for _, p := range ps {
-			if pIdx, okP := g.nodeIndex[HostNode(p)]; okP {
+			if pIdx, okP := g.nodeIndex[HostNode(p)]; okP && int(pIdx) < g.numHosts {
 				g.parentsIdx[cIdx] = append(g.parentsIdx[cIdx], pIdx)
 				g.childrenIdx[pIdx] = append(g.childrenIdx[pIdx], cIdx)
 			}
@@ -234,9 +319,9 @@ func (g *DependencyGraph) buildConnectedComponents() {
 		hasDepPeriod := false
 		for head := 0; head < len(q); head++ {
 			u := q[head]
-			if g.hasDepMeta {
-				for j, metaIdx := range g.downMeta[u] {
-					if metaIdx >= 0 && !hasDepPeriod {
+			for _, v := range g.downIdx[u] {
+				if g.hasDepMeta && !hasDepPeriod {
+					if metaIdx, ok := g.depEdgeMeta[edgePairKey(u, v)]; ok {
 						for k := range g.depMeta[metaIdx] {
 							if g.depMeta[metaIdx][k].period != "" {
 								hasDepPeriod = true
@@ -244,10 +329,7 @@ func (g *DependencyGraph) buildConnectedComponents() {
 							}
 						}
 					}
-					_ = j
 				}
-			}
-			for _, v := range g.downIdx[u] {
 				if g.compID[v] == unvisited {
 					g.compID[v] = cid
 					q = append(q, v)
@@ -432,72 +514,108 @@ func (g *DependencyGraph) internNode(id GraphNodeID) uint32 {
 	}
 	g.upIdx = append(g.upIdx, nil)
 	g.downIdx = append(g.downIdx, nil)
-	if g.hasDepMeta {
-		g.upMeta = append(g.upMeta, nil)
-		g.downMeta = append(g.downMeta, nil)
-	}
 	return idx
 }
 
-func (g *DependencyGraph) ensureDepMetaSlices() {
+func (g *DependencyGraph) defaultEdgeMask(u, v uint32) uint8 {
+	uHost := int(u) < g.numHosts
+	vHost := int(v) < g.numHosts
+	if uHost && vHost {
+		if g.hasDepMeta {
+			if _, ok := g.depEdgeMeta[edgePairKey(u, v)]; ok {
+				return edgeMaskHostDep
+			}
+		}
+		return edgeMaskParent
+	}
+	if uHost && !vHost {
+		if g.nodeIDs[u].HostName == g.nodeIDs[v].HostName {
+			return edgeMaskHostService
+		}
+		return edgeMaskBPRule
+	}
 	if g.hasDepMeta {
-		return
-	}
-	g.hasDepMeta = true
-	n := len(g.nodeIDs)
-	g.upMeta = make([][]int32, n)
-	g.downMeta = make([][]int32, n)
-	for i := 0; i < n; i++ {
-		if l := len(g.upIdx[i]); l > 0 {
-			m := make([]int32, l)
-			for j := range m {
-				m[j] = -1
-			}
-			g.upMeta[i] = m
-		}
-		if l := len(g.downIdx[i]); l > 0 {
-			m := make([]int32, l)
-			for j := range m {
-				m[j] = -1
-			}
-			g.downMeta[i] = m
+		if _, ok := g.depEdgeMeta[edgePairKey(u, v)]; ok {
+			return edgeMaskSvcDep
 		}
 	}
+	return edgeMaskBPRule
 }
 
-func (g *DependencyGraph) addEdge(from, to GraphNodeID, kind domain.EdgeKind, cond *depEdgeCond) {
+func (g *DependencyGraph) addEdge(pairMask map[uint64]uint8, from, to GraphNodeID, kind domain.EdgeKind, cond *depEdgeCond) {
 	if from == to {
 		return
 	}
-	e := Edge{From: from, To: to, Kind: kind}
-	if metaIdx, exists := g.edgeSet[e]; exists {
-		if cond != nil && metaIdx >= 0 {
-			g.depMeta[metaIdx] = append(g.depMeta[metaIdx], *cond)
+	u := g.internNode(from)
+	v := g.internNode(to)
+	pk := edgePairKey(u, v)
+	prevMask := pairMask[pk]
+	bit := edgeKindToMask(kind)
+	if prevMask == 0 {
+		g.downIdx[u] = append(g.downIdx[u], v)
+		g.upIdx[v] = append(g.upIdx[v], u)
+	}
+	pairMask[pk] = prevMask | bit
+
+	if bit&edgeMaskUnconditional != 0 {
+		// Unconditional edge (parent, host_service, bp_rule) always propagates impact,
+		// dominating any conditional host/service dependency on the same (u, v) pair.
+		if prevMask&edgeMaskConditional != 0 {
+			delete(g.depEdgeMeta, pk)
 		}
 		return
 	}
-	metaIdx := int32(-1)
-	if cond != nil {
-		g.ensureDepMetaSlices()
-		metaIdx = int32(len(g.depMeta))
-		g.depMeta = append(g.depMeta, []depEdgeCond{*cond})
+	if cond == nil {
+		return
 	}
-	g.edgeSet[e] = metaIdx
-	u := g.internNode(from)
-	v := g.internNode(to)
-	g.edges = append(g.edges, e)
-	g.downIdx[u] = append(g.downIdx[u], v)
-	g.upIdx[v] = append(g.upIdx[v], u)
-	if g.hasDepMeta {
-		g.downMeta[u] = append(g.downMeta[u], metaIdx)
-		g.upMeta[v] = append(g.upMeta[v], metaIdx)
+	// If an unconditional edge already exists for (u, v), impact propagation is already always active.
+	if prevMask&edgeMaskUnconditional != 0 {
+		return
 	}
+	if g.depEdgeMeta == nil {
+		g.depEdgeMeta = make(map[uint64]int32)
+	}
+	if metaIdx, exists := g.depEdgeMeta[pk]; exists {
+		g.depMeta[metaIdx] = append(g.depMeta[metaIdx], *cond)
+		return
+	}
+	metaIdx := int32(len(g.depMeta))
+	g.depMeta = append(g.depMeta, []depEdgeCond{*cond})
+	g.depEdgeMeta[pk] = metaIdx
 }
 
-// Edges returns a copy of all directed edges in the graph.
+// Edges reconstructs and returns a copy of all directed edges in the graph.
 func (g *DependencyGraph) Edges() []Edge {
-	out := make([]Edge, len(g.edges))
-	copy(out, g.edges)
+	out := make([]Edge, 0, g.edgeCount)
+	for u, downs := range g.downIdx {
+		if len(downs) == 0 {
+			continue
+		}
+		from := g.nodeIDs[u]
+		for _, v := range downs {
+			pk := edgePairKey(uint32(u), v)
+			mask, overridden := g.edgeKindOverrides[pk]
+			if !overridden {
+				mask = g.defaultEdgeMask(uint32(u), v)
+			}
+			to := g.nodeIDs[v]
+			if mask&edgeMaskParent != 0 {
+				out = append(out, Edge{From: from, To: to, Kind: domain.EdgeKindParent})
+			}
+			if mask&edgeMaskHostService != 0 {
+				out = append(out, Edge{From: from, To: to, Kind: domain.EdgeKindHostService})
+			}
+			if mask&edgeMaskHostDep != 0 {
+				out = append(out, Edge{From: from, To: to, Kind: domain.EdgeKindHostDependency})
+			}
+			if mask&edgeMaskSvcDep != 0 {
+				out = append(out, Edge{From: from, To: to, Kind: domain.EdgeKindServiceDependency})
+			}
+			if mask&edgeMaskBPRule != 0 {
+				out = append(out, Edge{From: from, To: to, Kind: domain.EdgeKindBPRule})
+			}
+		}
+	}
 	return out
 }
 
@@ -580,6 +698,24 @@ func (g *DependencyGraph) nodeCriteriaCode(idx uint32, hosts map[string]*domain.
 		}
 	}
 	return "p"
+}
+
+func (g *DependencyGraph) edgeActivePair(
+	u, v uint32,
+	hosts map[string]*domain.HostStatus,
+	services map[domain.ServiceKey]*domain.ServiceStatus,
+	periods *timeperiod.Evaluator,
+	now time.Time,
+	filterDeps bool,
+) bool {
+	if !g.hasDepMeta {
+		return true
+	}
+	metaIdx, ok := g.depEdgeMeta[edgePairKey(u, v)]
+	if !ok {
+		return true
+	}
+	return g.edgeActive(metaIdx, u, hosts, services, periods, now, filterDeps)
 }
 
 func (g *DependencyGraph) edgeActive(
@@ -673,21 +809,28 @@ func (g *DependencyGraph) analyzeTouchedLocked(
 	touchedSvcs map[domain.ServiceKey]svcImpactSnap,
 	hasAnyUnhealthySvc bool,
 ) AnalysisResult {
-	g.updateHostReachability(hosts, unhealthyHostNames, now)
-	resetTouchedNodes(hosts, services, touchedHosts, touchedSvcs)
-
+	var peakUnhealthy, peakRoots, peakQueue, peakImpacted, peakHostReach, peakCycleCand int
 	g.unhealthy = g.unhealthy[:0]
 	g.roots = g.roots[:0]
 	g.queue = g.queue[:0]
 	g.cycleCand = g.cycleCand[:0]
+	// Ensure scratch flags are cleared and oversized peak buffers are shrunk before returning.
+	defer func() {
+		g.clearScratchFlags()
+		g.shrinkScratchBuffers(peakUnhealthy, peakRoots, peakQueue, peakImpacted, peakHostReach, peakCycleCand)
+	}()
+
+	peakHostReach = g.updateHostReachability(hosts, unhealthyHostNames, now)
+	resetTouchedNodes(hosts, services, touchedHosts, touchedSvcs)
 
 	if len(unhealthyHostNames) > 0 || hasAnyUnhealthySvc {
 		g.collectUnhealthyIndices(services, unhealthyHostNames, touchedSvcs)
-		// Ensure scratch flags are always cleared before returning so subsequent
-		// calls never observe stale bits even if graph has 110k+ nodes.
-		defer g.clearScratchFlags()
+		peakUnhealthy = len(g.unhealthy)
 
 		g.findDirectRootsAndBFS(hosts, services, periods, now, filterDeps)
+		if len(g.queue) > peakQueue {
+			peakQueue = len(g.queue)
+		}
 
 		// Deterministic Tarjan SCC condensation for pure cycles (nodes unreachable
 		// from any direct root). Elect the lexicographically smallest node in each source SCC.
@@ -696,18 +839,55 @@ func (g *DependencyGraph) analyzeTouchedLocked(
 				g.cycleCand = append(g.cycleCand, u)
 			}
 		}
+		peakCycleCand = len(g.cycleCand)
 		if len(g.cycleCand) > 0 {
 			g.electCycleRoots(hosts, services, periods, now, filterDeps)
 		}
+		peakRoots = len(g.roots)
 
 		slices.SortFunc(g.roots, func(a, b uint32) int {
 			return cmp.Compare(g.nodeStrs[a], g.nodeStrs[b])
 		})
 
-		g.propagateRootImpacts(hosts, services, touchedHosts, touchedSvcs, periods, now, filterDeps)
+		qPeak, impPeak := g.propagateRootImpacts(hosts, services, touchedHosts, touchedSvcs, periods, now, filterDeps)
+		if qPeak > peakQueue {
+			peakQueue = qPeak
+		}
+		peakImpacted = impPeak
 	}
 
 	return diffTouchedNodes(hosts, services, touchedHosts, touchedSvcs)
+}
+
+func shrinkSlice[T any](s []T, used int) []T {
+	if cap(s) > scratchShrinkThreshold && used*4 < cap(s) {
+		if used == 0 {
+			return nil
+		}
+		newCap := max(used*2, 256)
+		if newCap < cap(s) {
+			return make([]T, 0, newCap)
+		}
+	}
+	return s[:0]
+}
+
+func (g *DependencyGraph) shrinkScratchBuffers(peakUnhealthy, peakRoots, peakQueue, peakImpacted, peakHostReach, peakCycleCand int) {
+	g.unhealthy = shrinkSlice(g.unhealthy, peakUnhealthy)
+	g.roots = shrinkSlice(g.roots, peakRoots)
+	g.queue = shrinkSlice(g.queue, peakQueue)
+	g.impactedBuf = shrinkSlice(g.impactedBuf, peakImpacted)
+	g.hostReachQueue = shrinkSlice(g.hostReachQueue, peakHostReach)
+	g.cycleCand = shrinkSlice(g.cycleCand, peakCycleCand)
+	g.sccStack = shrinkSlice(g.sccStack, peakCycleCand)
+	g.sccFrames = shrinkSlice(g.sccFrames, peakCycleCand)
+	if peakCycleCand == 0 && cap(g.inCycleCand) > scratchShrinkThreshold {
+		g.inCycleCand = nil
+		g.sccIndex = nil
+		g.sccLow = nil
+		g.sccOnStack = nil
+		g.sccID = nil
+	}
 }
 
 func collectDirtyAndUnhealthy(
@@ -770,9 +950,9 @@ func collectDirtyAndUnhealthy(
 // Preserves Nagios/Shinken SOFT vs HARD invariants: on StateHard hosts, LastHardState (and
 // LastHardStateChange when now is non-zero) stay aligned with State; on StateSoft hosts,
 // StateType, LastHardState, and LastHardStateChange are preserved untouched.
-func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostStatus, unhealthyHostNames []string, now time.Time) {
+func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostStatus, unhealthyHostNames []string, now time.Time) int {
 	if len(unhealthyHostNames) == 0 {
-		return
+		return 0
 	}
 	g.hostReachStamp++
 	if g.hostReachStamp == 0 {
@@ -783,7 +963,7 @@ func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostSt
 	g.hostReachQueue = g.hostReachQueue[:0]
 	for _, name := range unhealthyHostNames {
 		idx, ok := g.nodeIndex[HostNode(name)]
-		if !ok || g.hostReachGen[idx] == stamp {
+		if !ok || int(idx) >= g.numHosts || g.hostReachGen[idx] == stamp {
 			continue
 		}
 		g.hostReachGen[idx] = stamp
@@ -839,6 +1019,7 @@ func (g *DependencyGraph) updateHostReachability(hosts map[string]*domain.HostSt
 			}
 		}
 	}
+	return len(g.hostReachQueue)
 }
 
 func resetTouchedNodes(
@@ -908,20 +1089,11 @@ func (g *DependencyGraph) findDirectRootsAndBFS(
 ) {
 	for _, u := range g.unhealthy {
 		hasUpProb := false
-		ups := g.upIdx[u]
-		var upM []int32
-		if g.hasDepMeta {
-			upM = g.upMeta[u]
-		}
-		for i, up := range ups {
+		for _, up := range g.upIdx[u] {
 			if !g.isProbNode[up] {
 				continue
 			}
-			metaIdx := int32(-1)
-			if upM != nil {
-				metaIdx = upM[i]
-			}
-			if g.edgeActive(metaIdx, up, hosts, services, periods, now, filterDeps) {
+			if g.edgeActivePair(up, u, hosts, services, periods, now, filterDeps) {
 				hasUpProb = true
 				break
 			}
@@ -936,20 +1108,11 @@ func (g *DependencyGraph) findDirectRootsAndBFS(
 
 	for head := 0; head < len(g.queue); head++ {
 		cur := g.queue[head]
-		downs := g.downIdx[cur]
-		var downM []int32
-		if g.hasDepMeta {
-			downM = g.downMeta[cur]
-		}
-		for i, nxt := range downs {
+		for _, nxt := range g.downIdx[cur] {
 			if !g.isProbNode[nxt] || g.reachable[nxt] {
 				continue
 			}
-			metaIdx := int32(-1)
-			if downM != nil {
-				metaIdx = downM[i]
-			}
-			if !g.edgeActive(metaIdx, cur, hosts, services, periods, now, filterDeps) {
+			if !g.edgeActivePair(cur, nxt, hosts, services, periods, now, filterDeps) {
 				continue
 			}
 			g.reachable[nxt] = true
@@ -966,7 +1129,7 @@ func (g *DependencyGraph) propagateRootImpacts(
 	periods *timeperiod.Evaluator,
 	now time.Time,
 	filterDeps bool,
-) {
+) (peakQueue, peakImpacted int) {
 	baseBI := func(idx uint32) domain.BusinessImpact {
 		id := g.nodeIDs[idx]
 		if id.ObjectType == domain.ObjectHost {
@@ -993,20 +1156,11 @@ func (g *DependencyGraph) propagateRootImpacts(
 
 		for head := 0; head < len(g.queue); head++ {
 			cur := g.queue[head]
-			downs := g.downIdx[cur]
-			var downM []int32
-			if g.hasDepMeta {
-				downM = g.downMeta[cur]
-			}
-			for i, nxt := range downs {
+			for _, nxt := range g.downIdx[cur] {
 				if g.visitedGen[nxt] == gen || !g.isProbNode[nxt] {
 					continue
 				}
-				metaIdx := int32(-1)
-				if downM != nil {
-					metaIdx = downM[i]
-				}
-				if !g.edgeActive(metaIdx, cur, hosts, services, periods, now, filterDeps) {
+				if !g.edgeActivePair(cur, nxt, hosts, services, periods, now, filterDeps) {
 					continue
 				}
 				g.visitedGen[nxt] = gen
@@ -1016,6 +1170,12 @@ func (g *DependencyGraph) propagateRootImpacts(
 				g.impactedBuf = append(g.impactedBuf, nxt)
 				g.queue = append(g.queue, nxt)
 			}
+		}
+		if len(g.queue) > peakQueue {
+			peakQueue = len(g.queue)
+		}
+		if len(g.impactedBuf) > peakImpacted {
+			peakImpacted = len(g.impactedBuf)
 		}
 
 		rootStr := g.nodeStrs[root]
@@ -1063,6 +1223,7 @@ func (g *DependencyGraph) propagateRootImpacts(
 			s.EffectiveBusinessImpact = maxBI
 		}
 	}
+	return peakQueue, peakImpacted
 }
 
 func diffTouchedNodes(
@@ -1148,10 +1309,6 @@ func (g *DependencyGraph) electCycleRoots(
 			top := &g.sccFrames[len(g.sccFrames)-1]
 			u := top.node
 			downs := g.downIdx[u]
-			var downM []int32
-			if g.hasDepMeta {
-				downM = g.downMeta[u]
-			}
 			advanced := false
 			for top.edgePos < len(downs) {
 				ei := top.edgePos
@@ -1160,11 +1317,7 @@ func (g *DependencyGraph) electCycleRoots(
 				if !g.inCycleCand[v] {
 					continue
 				}
-				metaIdx := int32(-1)
-				if downM != nil {
-					metaIdx = downM[ei]
-				}
-				if !g.edgeActive(metaIdx, u, hosts, services, periods, now, filterDeps) {
+				if !g.edgeActivePair(u, v, hosts, services, periods, now, filterDeps) {
 					continue
 				}
 				if g.sccIndex[v] == -1 {
@@ -1218,12 +1371,7 @@ func (g *DependencyGraph) electCycleRoots(
 	hasIncoming := make([]bool, sccCount)
 	for _, u := range g.cycleCand {
 		su := g.sccID[u]
-		downs := g.downIdx[u]
-		var downM []int32
-		if g.hasDepMeta {
-			downM = g.downMeta[u]
-		}
-		for i, v := range downs {
+		for _, v := range g.downIdx[u] {
 			if !g.inCycleCand[v] {
 				continue
 			}
@@ -1231,11 +1379,7 @@ func (g *DependencyGraph) electCycleRoots(
 			if su == sv {
 				continue
 			}
-			metaIdx := int32(-1)
-			if downM != nil {
-				metaIdx = downM[i]
-			}
-			if g.edgeActive(metaIdx, u, hosts, services, periods, now, filterDeps) {
+			if g.edgeActivePair(u, v, hosts, services, periods, now, filterDeps) {
 				hasIncoming[sv] = true
 			}
 		}

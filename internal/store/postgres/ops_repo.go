@@ -386,7 +386,7 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		hostChunks = [][]string{nil}
 	}
 
-	var rawHosts []rawHostRow
+	var hasHostSidecars bool
 	for _, chunk := range hostChunks {
 		var rows pgx.Rows
 		if len(chunk) > 0 {
@@ -401,37 +401,41 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		if scanErr != nil {
 			return snap, mapPGError(scanErr)
 		}
-		rawHosts = append(rawHosts, chunkRaw...)
-	}
-	if sidecar {
-		if len(rawHosts) > 0 {
-			snap.Hosts = make([]domain.HostStatus, len(rawHosts))
-			var hostSC []domain.LongOutputSidecar
-			for i := range rawHosts {
-				snap.Hosts[i] = rawHosts[i].host
-				if len(rawHosts[i].blob) > 0 {
-					if hostSC == nil {
-						hostSC = make([]domain.LongOutputSidecar, len(rawHosts))
+		if len(chunkRaw) == 0 {
+			continue
+		}
+		if sidecar {
+			base := len(snap.Hosts)
+			snap.Hosts = append(snap.Hosts, make([]domain.HostStatus, len(chunkRaw))...)
+			if hasHostSidecars {
+				snap.HostLongSidecars = append(snap.HostLongSidecars, make([]domain.LongOutputSidecar, len(chunkRaw))...)
+			}
+			for i := range chunkRaw {
+				snap.Hosts[base+i] = chunkRaw[i].host
+				if len(chunkRaw[i].blob) > 0 {
+					if !hasHostSidecars {
+						hasHostSidecars = true
+						snap.HostLongSidecars = make([]domain.LongOutputSidecar, len(snap.Hosts))
 					}
-					hostSC[i] = domain.LongOutputSidecar{
+					snap.HostLongSidecars[base+i] = domain.LongOutputSidecar{
 						Mode:   domain.BrokLongOutputZstd,
-						DictID: rawHosts[i].dictID,
-						SHA256: rawHosts[i].sha,
-						Blob:   rawHosts[i].blob,
+						DictID: chunkRaw[i].dictID,
+						SHA256: chunkRaw[i].sha,
+						Blob:   chunkRaw[i].blob,
 					}
 				}
+				chunkRaw[i].blob = nil
 			}
-			snap.HostLongSidecars = hostSC
+		} else {
+			chunkHosts, hydrateErr := hydrateHostsLongOutputs(ctx, tx, s.outputCodec, chunkRaw)
+			if hydrateErr != nil {
+				return snap, mapPGError(hydrateErr)
+			}
+			snap.Hosts = append(snap.Hosts, chunkHosts...)
 		}
-	} else {
-		hosts, hydrateErr := hydrateHostsLongOutputs(ctx, tx, s.outputCodec, rawHosts)
-		if hydrateErr != nil {
-			return snap, mapPGError(hydrateErr)
-		}
-		snap.Hosts = hosts
 	}
 
-	var rawSvcs []rawServiceRow
+	var hasSvcSidecars bool
 	for _, chunk := range hostChunks {
 		var rows pgx.Rows
 		if len(chunk) > 0 {
@@ -446,34 +450,38 @@ func (s *Store) loadRetention(ctx context.Context, hostNames []string, sidecar b
 		if scanErr != nil {
 			return snap, mapPGError(scanErr)
 		}
-		rawSvcs = append(rawSvcs, chunkRaw...)
-	}
-	if sidecar {
-		if len(rawSvcs) > 0 {
-			snap.Services = make([]domain.ServiceStatus, len(rawSvcs))
-			var svcSC []domain.LongOutputSidecar
-			for i := range rawSvcs {
-				snap.Services[i] = rawSvcs[i].svc
-				if len(rawSvcs[i].blob) > 0 {
-					if svcSC == nil {
-						svcSC = make([]domain.LongOutputSidecar, len(rawSvcs))
+		if len(chunkRaw) == 0 {
+			continue
+		}
+		if sidecar {
+			base := len(snap.Services)
+			snap.Services = append(snap.Services, make([]domain.ServiceStatus, len(chunkRaw))...)
+			if hasSvcSidecars {
+				snap.ServiceLongSidecars = append(snap.ServiceLongSidecars, make([]domain.LongOutputSidecar, len(chunkRaw))...)
+			}
+			for i := range chunkRaw {
+				snap.Services[base+i] = chunkRaw[i].svc
+				if len(chunkRaw[i].blob) > 0 {
+					if !hasSvcSidecars {
+						hasSvcSidecars = true
+						snap.ServiceLongSidecars = make([]domain.LongOutputSidecar, len(snap.Services))
 					}
-					svcSC[i] = domain.LongOutputSidecar{
+					snap.ServiceLongSidecars[base+i] = domain.LongOutputSidecar{
 						Mode:   domain.BrokLongOutputZstd,
-						DictID: rawSvcs[i].dictID,
-						SHA256: rawSvcs[i].sha,
-						Blob:   rawSvcs[i].blob,
+						DictID: chunkRaw[i].dictID,
+						SHA256: chunkRaw[i].sha,
+						Blob:   chunkRaw[i].blob,
 					}
 				}
+				chunkRaw[i].blob = nil
 			}
-			snap.ServiceLongSidecars = svcSC
+		} else {
+			chunkSvcs, hydrateErr := hydrateServicesLongOutputs(ctx, tx, s.outputCodec, chunkRaw)
+			if hydrateErr != nil {
+				return snap, mapPGError(hydrateErr)
+			}
+			snap.Services = append(snap.Services, chunkSvcs...)
 		}
-	} else {
-		svcs, hydrateErr := hydrateServicesLongOutputs(ctx, tx, s.outputCodec, rawSvcs)
-		if hydrateErr != nil {
-			return snap, mapPGError(hydrateErr)
-		}
-		snap.Services = svcs
 	}
 
 	for _, chunk := range hostChunks {

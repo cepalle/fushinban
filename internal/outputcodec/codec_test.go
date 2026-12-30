@@ -1154,3 +1154,259 @@ func TestReconcileDictionariesPinnedKeptForDecode(t *testing.T) {
 		t.Fatal("expected unpinned dicts evicted after empty reconcile")
 	}
 }
+
+func TestCodecBoundedEncoderLRU(t *testing.T) {
+	codec, err := NewCodec(CodecOptions{
+		MaxCachedDicts:    16,
+		MaxCachedEncoders: 4,
+	})
+	if err != nil {
+		t.Fatalf("NewCodec: %v", err)
+	}
+	defer codec.Close()
+
+	const dictCount = 12
+	fks := make([]string, dictCount)
+	payloads := make([]string, dictCount)
+	dictIDs := make([]int32, dictCount)
+	for i := range dictCount {
+		fk := fmt.Sprintf("cmd:enclru_%02d", i)
+		payload := makeSyntheticCustomOutput(fmt.Sprintf("enclru-%02d", i), i)
+		raw := []byte(payload)
+		d := Dictionary{
+			ID:            DeterministicDictID(fk, raw),
+			FamilyKey:     fk,
+			Kind:          DictKindRaw,
+			ContentSHA256: SHA256Hex(payload),
+			Bytes:         raw,
+			SampleCount:   8,
+		}
+		if err := codec.RegisterDictionary(d); err != nil {
+			t.Fatalf("RegisterDictionary %d: %v", i, err)
+		}
+		fks[i] = fk
+		payloads[i] = payload
+		dictIDs[i] = d.ID
+	}
+
+	// Encoders are lazily allocated on first Encode.
+	if got := codec.activeEncoderCount(); got != 0 {
+		t.Fatalf("expected 0 active encoders before Encode, got %d", got)
+	}
+
+	ctx := context.Background()
+	for i := range dictCount {
+		id, blob, ok := codec.Encode(fks[i], payloads[i])
+		if !ok || id != dictIDs[i] {
+			t.Fatalf("Encode %d failed: ok=%v id=%d want=%d", i, ok, id, dictIDs[i])
+		}
+		if got := codec.activeEncoderCount(); got > 4 {
+			t.Fatalf("active encoders exceeded MaxCachedEncoders=4 at step %d: got %d", i, got)
+		}
+		dec, err := codec.Decode(ctx, id, blob)
+		if err != nil || dec != payloads[i] {
+			t.Fatalf("Decode %d failed: err=%v eq=%v", i, err, dec == payloads[i])
+		}
+	}
+	if got := codec.activeEncoderCount(); got != 4 {
+		t.Fatalf("expected exactly 4 active encoders after 12 encodes, got %d", got)
+	}
+	if stats := codec.Stats(); stats.DictCount != dictCount {
+		t.Fatalf("expected all %d dicts still cached for decode, got %d", dictCount, stats.DictCount)
+	}
+
+	// Concurrent encodes across all 12 dicts under -race must keep active encoders <= 4 and decode cleanly.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for g := range 8 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for iter := range 24 {
+				i := (worker + iter) % dictCount
+				id, blob, ok := codec.Encode(fks[i], payloads[i])
+				if !ok || id != dictIDs[i] {
+					errCh <- fmt.Errorf("worker %d iter %d encode failed: ok=%v id=%d", worker, iter, ok, id)
+					return
+				}
+				dec, err := codec.Decode(ctx, id, blob)
+				if err != nil {
+					errCh <- fmt.Errorf("worker %d iter %d decode failed: %w", worker, iter, err)
+					return
+				}
+				if dec != payloads[i] {
+					errCh <- fmt.Errorf("worker %d iter %d decode payload mismatch", worker, iter)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if got := codec.activeEncoderCount(); got > 4 {
+		t.Fatalf("active encoders exceeded cap after concurrent load: got %d", got)
+	}
+}
+
+func TestCodecSamplesEvictionAndNoStarvation(t *testing.T) {
+	t.Run("samples map bounded by MaxFamilies and lazy seen on failure", func(t *testing.T) {
+		codec, err := NewCodec(CodecOptions{
+			MaxCachedDicts:  4,
+			MaxFamilies:     10, // must clamp to MaxCachedDicts=4
+			TrainMinSamples: 3,
+			RetrainCooldown: 20 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewCodec: %v", err)
+		}
+		defer codec.Close()
+
+		if codec.opts.MaxFamilies != 4 {
+			t.Fatalf("expected MaxFamilies clamped to MaxCachedDicts=4, got %d", codec.opts.MaxFamilies)
+		}
+
+		for i := range 10 {
+			fk := fmt.Sprintf("cmd:cap_fam_%02d", i)
+			sample := strings.Repeat(fmt.Sprintf("X%02d", i), 500)
+			codec.RecordSample(fk, sample)
+			codec.mu.RLock()
+			n := len(codec.samples)
+			codec.mu.RUnlock()
+			if n > 4 {
+				t.Fatalf("len(samples)=%d exceeded MaxFamilies=4 at step %d", n, i)
+			}
+		}
+
+		// MarkTrainingDone(false) must not eagerly allocate st.seen.
+		codec.MarkTrainingDone("cmd:lazy_fail", false)
+		codec.mu.RLock()
+		st := codec.samples["cmd:lazy_fail"]
+		seenIsNil := st != nil && st.seen == nil
+		sampleCount := len(codec.samples)
+		codec.mu.RUnlock()
+		if !seenIsNil {
+			t.Fatalf("expected MarkTrainingDone(false) to leave st.seen nil, got %+v", st)
+		}
+		if sampleCount > 4 {
+			t.Fatalf("len(samples)=%d exceeded MaxFamilies=4 after MarkTrainingDone", sampleCount)
+		}
+	})
+
+	t.Run("stale partial reservoirs evicted without permanent starvation", func(t *testing.T) {
+		codec, err := NewCodec(CodecOptions{
+			TrainMinSamples:      3,
+			MaxSampleBufferBytes: 3600,
+			RetrainCooldown:      25 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("NewCodec: %v", err)
+		}
+		defer codec.Close()
+
+		// Fill the entire 3600-byte sample buffer with 3 partial reservoirs (1200 B each).
+		for i := range 3 {
+			fk := fmt.Sprintf("cmd:stale_%d", i)
+			s := strings.Repeat(string(rune('A'+i)), 1200)
+			if _, train := codec.RecordSample(fk, s); train {
+				t.Fatalf("unexpected train on 1st sample for %s", fk)
+			}
+		}
+		codec.mu.RLock()
+		bufBytes := codec.sampleBufferBytes
+		codec.mu.RUnlock()
+		if bufBytes != 3600 {
+			t.Fatalf("expected sampleBufferBytes=3600, got %d", bufBytes)
+		}
+
+		// Wait past stale threshold so partial reservoirs become evictable.
+		time.Sleep(40 * time.Millisecond)
+
+		if !codec.NeedsSample("cmd:fresh") {
+			t.Fatal("expected NeedsSample=true once partial reservoirs are stale (no permanent starvation)")
+		}
+		s1 := strings.Repeat("W", 1200)
+		s2 := strings.Repeat("X", 1200)
+		s3 := strings.Repeat("Y", 1200)
+		if _, train := codec.RecordSample("cmd:fresh", s1); train {
+			t.Fatal("unexpected train on 1st fresh sample")
+		}
+		if _, train := codec.RecordSample("cmd:fresh", s2); train {
+			t.Fatal("unexpected train on 2nd fresh sample")
+		}
+		got, train := codec.RecordSample("cmd:fresh", s3)
+		if !train || len(got) != 3 {
+			t.Fatalf("expected cmd:fresh to collect 3 samples and train after evicting stale reservoirs, got train=%v len=%d", train, len(got))
+		}
+		codec.MarkTrainingDone("cmd:fresh", true)
+	})
+}
+
+func TestCodecFamilyRetrainCleanupOnEviction(t *testing.T) {
+	codec, err := NewCodec(CodecOptions{
+		MaxCachedDicts:  3,
+		RetrainCooldown: 100 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewCodec: %v", err)
+	}
+	defer codec.Close()
+
+	makeDict := func(fk string, idx int) Dictionary {
+		raw := []byte(makeSyntheticCustomOutput(fmt.Sprintf("ret-%02d", idx), idx))
+		return Dictionary{
+			ID:            DeterministicDictID(fk, raw),
+			FamilyKey:     fk,
+			Kind:          DictKindRaw,
+			ContentSHA256: SHA256Hex(string(raw)),
+			Bytes:         raw,
+			SampleCount:   8,
+		}
+	}
+
+	d1 := makeDict("cmd:ret1", 1)
+	d2 := makeDict("cmd:ret2", 2)
+	d3 := makeDict("cmd:ret3", 3)
+	for _, d := range []Dictionary{d1, d2, d3} {
+		if err := codec.RegisterDictionary(d); err != nil {
+			t.Fatalf("RegisterDictionary %s: %v", d.FamilyKey, err)
+		}
+		codec.markFamilyRetrain(d.FamilyKey)
+	}
+
+	// 1. Explicit EvictDictionary cleans up familyRetrain.
+	codec.EvictDictionary(d1.ID)
+	codec.mu.RLock()
+	hasRet1 := codec.familyRetrain[d1.FamilyKey]
+	codec.mu.RUnlock()
+	if hasRet1 {
+		t.Fatal("expected EvictDictionary to delete familyRetrain entry")
+	}
+
+	// 2. ReconcileDictionaries cleans up familyRetrain for removed families.
+	codec.ReconcileDictionaries([]Dictionary{d3}, nil)
+	codec.mu.RLock()
+	hasRet2 := codec.familyRetrain[d2.FamilyKey]
+	codec.mu.RUnlock()
+	if hasRet2 {
+		t.Fatal("expected ReconcileDictionaries to delete familyRetrain entry")
+	}
+
+	// 3. LRU eviction in register cleans up familyRetrain and applies eviction cooldown.
+	for i := 4; i <= 6; i++ {
+		if err := codec.RegisterDictionary(makeDict(fmt.Sprintf("cmd:ret%d", i), i)); err != nil {
+			t.Fatalf("RegisterDictionary %d: %v", i, err)
+		}
+	}
+	codec.mu.RLock()
+	hasRet3 := codec.familyRetrain[d3.FamilyKey]
+	codec.mu.RUnlock()
+	if hasRet3 {
+		t.Fatal("expected LRU eviction to delete familyRetrain entry")
+	}
+	if codec.NeedsSample(d3.FamilyKey) {
+		t.Fatal("expected LRU-evicted active family to respect cooldown / family cap without immediate retrain thrash")
+	}
+}

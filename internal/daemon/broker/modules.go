@@ -20,6 +20,7 @@ import (
 
 const (
 	moduleQueueCap          = 256
+	moduleMaxQueuedBytes    = int64(32 << 20)
 	moduleShutdownWaitLimit = 2 * time.Second
 )
 
@@ -61,12 +62,34 @@ func normalizeModuleName(name string) string {
 	return strings.TrimSpace(name)
 }
 
+type queuedModuleBatch struct {
+	broks []domain.Brok
+	bytes int64
+}
+
+func moduleBatchApproxBytes(broks []domain.Brok) int64 {
+	var total int64
+	for i := range broks {
+		total += int64(len(broks[i].Payload)+len(broks[i].LongOutputBlob)+len(broks[i].LongOutputSHA256)+len(broks[i].Source)) + 128
+	}
+	return total
+}
+
 type moduleRunner struct {
-	name    string
-	mod     BrokerModule
-	queue   chan []domain.Brok
-	dropped atomic.Int64
-	done    chan struct{}
+	name           string
+	mod            BrokerModule
+	queue          chan queuedModuleBatch
+	queuedBytes    atomic.Int64
+	maxQueuedBytes int64
+	dropped        atomic.Int64
+	done           chan struct{}
+}
+
+func (r *moduleRunner) byteLimit() int64 {
+	if r.maxQueuedBytes > 0 {
+		return r.maxQueuedBytes
+	}
+	return moduleMaxQueuedBytes
 }
 
 func (r *moduleRunner) run(ctx context.Context, logger *slog.Logger, errCounter *atomic.Int64) {
@@ -81,11 +104,12 @@ func (r *moduleRunner) run(ctx context.Context, logger *slog.Logger, errCounter 
 		select {
 		case <-ctx.Done():
 			return
-		case batch := <-r.queue:
-			if len(batch) == 0 {
+		case item := <-r.queue:
+			r.queuedBytes.Add(-item.bytes)
+			if len(item.broks) == 0 {
 				continue
 			}
-			r.safeHandle(ctx, batch, logger, errCounter)
+			r.safeHandle(ctx, item.broks, logger, errCounter)
 		}
 	}
 }
@@ -187,10 +211,11 @@ func (d *Daemon) RegisterModule(mod BrokerModule) error {
 	}
 
 	runner := &moduleRunner{
-		name:  name,
-		mod:   mod,
-		queue: make(chan []domain.Brok, moduleQueueCap),
-		done:  make(chan struct{}),
+		name:           name,
+		mod:            mod,
+		queue:          make(chan queuedModuleBatch, moduleQueueCap),
+		maxQueuedBytes: moduleMaxQueuedBytes,
+		done:           make(chan struct{}),
 	}
 	d.modules[name] = runner
 	go runner.run(d.modCtx, d.logger, &d.errors)
@@ -309,6 +334,7 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 	d.modMu.RUnlock()
 
 	materialized := d.materializeBroksForModules(broks)
+	batchBytes := moduleBatchApproxBytes(materialized)
 
 	d.modMu.RLock()
 	closed := d.modClosed
@@ -317,6 +343,15 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 		return
 	}
 	for ri, r := range runners {
+		limit := r.byteLimit()
+		if newQueued := r.queuedBytes.Add(batchBytes); newQueued > limit {
+			r.queuedBytes.Add(-batchBytes)
+			r.dropped.Add(1)
+			d.dispatchDropped.Add(1)
+			d.logger.Warn("broker module byte budget exceeded, dropping brok batch",
+				"module", r.name, "count", len(materialized), "batch_bytes", batchBytes, "queued_bytes", newQueued-batchBytes)
+			continue
+		}
 		var batch []domain.Brok
 		if ri == len(runners)-1 && len(materialized) > 0 && &materialized[0] != &broks[0] {
 			// Last module can take ownership of the freshly materialized slice without re-cloning.
@@ -328,8 +363,9 @@ func (d *Daemon) dispatchModules(broks []domain.Brok) {
 			}
 		}
 		select {
-		case r.queue <- batch:
+		case r.queue <- queuedModuleBatch{broks: batch, bytes: batchBytes}:
 		default:
+			r.queuedBytes.Add(-batchBytes)
 			r.dropped.Add(1)
 			d.dispatchDropped.Add(1)
 			d.logger.Warn("broker module queue full, dropping brok batch", "module", r.name, "count", len(batch))

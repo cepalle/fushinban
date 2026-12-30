@@ -232,3 +232,45 @@ func BenchmarkSecretOutputString_WithSecrets(b *testing.B) {
 		_ = SecretOutputString(s)
 	}
 }
+
+func TestSecretKVStemCoverageAndFlagDashBoundary(t *testing.T) {
+	// Every keyword branch in secretKVRe must trigger hasSecretKVStem and redact cleanly.
+	kvKeywords := []string{
+		"password", "PASSWD", "Pwd", "secret", "secret_key", "secret-key",
+		"app_secret", "consumer_key", "session_token", "token", "api_token",
+		"bearer_token", "api_key", "access_key", "access_token", "private_key",
+		"client_secret", "auth_token", "auth_pass", "auth_passwd", "auth_password",
+		"priv_pass", "priv_passwd", "priv_password", "passphrase", "community",
+		"webhook", "webhook_url", "X-API-Key", "X-Auth-Token",
+	}
+	for _, kw := range kvKeywords {
+		in := kw + "=SuperSecretVal123"
+		if !hasSecretKVStem(in) {
+			t.Errorf("hasSecretKVStem(%q) = false, want true", in)
+		}
+		got := SecretOutputString(in)
+		if strings.Contains(got, "SuperSecretVal123") {
+			t.Errorf("SecretOutputString(%q) leaked value: %q", in, got)
+		}
+	}
+
+	// Hyphenated words (no whitespace before '-') should not trigger hasFlagDash,
+	// while start-of-string and whitespace-prefixed flags MUST trigger and redact.
+	if hasFlagDash("web-prod-01 check-http rta=12ms") {
+		t.Fatal("expected hyphenated host/check names not to trigger hasFlagDash")
+	}
+	for _, flagged := range []string{
+		"-pMySecret",
+		"cmd -p MySecret",
+		"cmd\t-pMySecret",
+		"line1\n--password=MySecret",
+		"line1\r-CMySecret",
+	} {
+		if !hasFlagDash(flagged) {
+			t.Errorf("hasFlagDash(%q) = false, want true", flagged)
+		}
+		if got := SecretOutputString(flagged); strings.Contains(got, "MySecret") {
+			t.Errorf("SecretOutputString(%q) leaked secret: %q", flagged, got)
+		}
+	}
+}

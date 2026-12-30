@@ -80,7 +80,7 @@ func LoadDirectory(dir string) (*CompiledConfig, ValidationResult, error) {
 	if err != nil {
 		return nil, ValidationResult{Valid: false, Errors: []ValidationIssue{{Severity: "error", Object: "config", Message: err.Error()}}}, err
 	}
-	return Compile(raw)
+	return compileRaw(raw, true)
 }
 
 // ValidateText parses and validates inline .cfg text (used by the API validator sandbox).
@@ -92,7 +92,7 @@ func ValidateText(filename, content string) ValidationResult {
 			Errors: []ValidationIssue{{Severity: "error", Object: "parser", File: filename, Message: err.Error()}},
 		}
 	}
-	_, res, err := Compile(raw)
+	_, res, err := compileRaw(raw, true)
 	if err != nil && len(res.Errors) == 0 {
 		res.Valid = false
 		res.Errors = append(res.Errors, ValidationIssue{Severity: "error", Object: "compiler", File: filename, Message: err.Error()})
@@ -102,8 +102,25 @@ func ValidateText(filename, content string) ValidationResult {
 
 // Compile compiles a RawConfig into an immutable CompiledConfig and ValidationResult.
 func Compile(raw *RawConfig) (*CompiledConfig, ValidationResult, error) {
-	resolvedBlocks, inhIssues := ResolveInheritance(raw.Blocks)
-	cfg, objIssues, objWarns := buildObjects(raw, resolvedBlocks)
+	return compileRaw(raw, false)
+}
+
+func compileRaw(raw *RawConfig, releaseRaw bool) (*CompiledConfig, ValidationResult, error) {
+	var (
+		cfg       *CompiledConfig
+		inhIssues []ValidationIssue
+		objIssues []ValidationIssue
+		objWarns  []ValidationIssue
+	)
+	{
+		hostTemplates := extractHostTemplates(raw.Blocks)
+		resolvedBlocks, issues := ResolveInheritance(raw.Blocks)
+		inhIssues = issues
+		if releaseRaw {
+			raw.Blocks = nil
+		}
+		cfg, objIssues, objWarns = buildObjectsWithTemplates(raw, resolvedBlocks, hostTemplates)
+	}
 	valErrs, valWarns := Validate(cfg)
 
 	errs := make([]ValidationIssue, 0, len(inhIssues)+len(objIssues)+len(valErrs))
@@ -172,13 +189,130 @@ func compareServiceKeys(a, b domain.ServiceKey) int {
 	return cmp.Compare(a.Description, b.Description)
 }
 
+// trimTrailingNewlineWriter forwards bytes to bw while discarding the single
+// trailing '\n' appended by json.Encoder.Encode with zero extra buffer allocation.
+type trimTrailingNewlineWriter struct {
+	bw        *bufio.Writer
+	pendingNL bool
+}
+
+func (t *trimTrailingNewlineWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
+	if t.pendingNL {
+		if err := t.bw.WriteByte('\n'); err != nil {
+			return 0, err
+		}
+		t.pendingNL = false
+	}
+	if p[n-1] == '\n' {
+		t.pendingNL = true
+		if n > 1 {
+			if _, err := t.bw.Write(p[:n-1]); err != nil {
+				return 0, err
+			}
+		}
+		return n, nil
+	}
+	if _, err := t.bw.Write(p); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+// encodeJSONElement writes a single JSON-encoded element directly into bw
+// (without json.Encoder's trailing newline) using O(1) extra memory.
+func encodeJSONElement(tw *trimTrailingNewlineWriter, elemEnc *json.Encoder, v any) error {
+	tw.pendingNL = false
+	return elemEnc.Encode(v)
+}
+
+// encodeSliceStream streams items as a JSON array "[e0,e1,...]\n" (or "null\n" if nil),
+// matching json.Encoder.Encode(items) byte-for-byte without buffering the entire slice.
+func encodeSliceStream[T any](bw *bufio.Writer, tw *trimTrailingNewlineWriter, elemEnc *json.Encoder, items []T) error {
+	if items == nil {
+		_, err := bw.WriteString("null\n")
+		return err
+	}
+	if len(items) == 0 {
+		_, err := bw.WriteString("[]\n")
+		return err
+	}
+	if err := bw.WriteByte('['); err != nil {
+		return err
+	}
+	for i := range items {
+		if i > 0 {
+			if err := bw.WriteByte(','); err != nil {
+				return err
+			}
+		}
+		if err := encodeJSONElement(tw, elemEnc, items[i]); err != nil {
+			return err
+		}
+	}
+	_, err := bw.WriteString("]\n")
+	return err
+}
+
+// encodeSortedMapStream streams map values sorted by key as a JSON array
+// (or "null\n" when empty), matching json.Encoder.Encode(sortedMapValues(m))
+// byte-for-byte without materializing a []T copy of the map values.
+func encodeSortedMapStream[T any](bw *bufio.Writer, tw *trimTrailingNewlineWriter, elemEnc *json.Encoder, m map[string]T, transform func(T) T) error {
+	if len(m) == 0 {
+		_, err := bw.WriteString("null\n")
+		return err
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if err := bw.WriteByte('['); err != nil {
+		return err
+	}
+	for i, k := range keys {
+		if i > 0 {
+			if err := bw.WriteByte(','); err != nil {
+				return err
+			}
+		}
+		v := m[k]
+		if transform != nil {
+			v = transform(v)
+		}
+		if err := encodeJSONElement(tw, elemEnc, v); err != nil {
+			return err
+		}
+	}
+	_, err := bw.WriteString("]\n")
+	return err
+}
+
+func encodeSortedSliceCopy[T any](bw *bufio.Writer, tw *trimTrailingNewlineWriter, elemEnc *json.Encoder, src []T, cmpFn func(a, b T) int) error {
+	if len(src) == 0 {
+		_, err := bw.WriteString("null\n")
+		return err
+	}
+	cp := append([]T(nil), src...)
+	slices.SortFunc(cp, cmpFn)
+	return encodeSliceStream(bw, tw, elemEnc, cp)
+}
+
 // computeConfigHash streams ALL canonical config collections directly into SHA-256
-// using a fixed 32 KiB buffer (O(1) memory) and propagates any encoding/flush error.
+// one section and one element at a time using a fixed 32 KiB write buffer, avoiding
+// simultaneous sorted copies and multi-megabyte JSON buffers.
 func computeConfigHash(c *CompiledConfig) (string, error) {
 	h := sha256.New()
 	bw := bufio.NewWriterSize(h, 32*1024)
 	enc := json.NewEncoder(bw)
 	enc.SetEscapeHTML(false)
+
+	tw := &trimTrailingNewlineWriter{bw: bw}
+	elemEnc := json.NewEncoder(tw)
+	elemEnc.SetEscapeHTML(false)
 
 	writeTag := func(tag string) error {
 		_, err := bw.WriteString(tag)
@@ -203,43 +337,106 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 		}
 	}
 
-	hNames := make([]string, 0, len(c.Hosts))
-	for k := range c.Hosts {
-		hNames = append(hNames, k)
-	}
-	sort.Strings(hNames)
-	if err := writeTag("H\n"); err != nil {
-		return "", err
-	}
-	for _, k := range hNames {
-		if err := encodeVal(c.Hosts[k]); err != nil {
+	{
+		hNames := make([]string, 0, len(c.Hosts))
+		for k := range c.Hosts {
+			hNames = append(hNames, k)
+		}
+		sort.Strings(hNames)
+		if err := writeTag("H\n"); err != nil {
 			return "", err
+		}
+		for _, k := range hNames {
+			if err := encodeVal(c.Hosts[k]); err != nil {
+				return "", err
+			}
 		}
 	}
 
-	sKeys := make([]domain.ServiceKey, 0, len(c.Services))
-	for k := range c.Services {
-		sKeys = append(sKeys, k)
-	}
-	slices.SortFunc(sKeys, compareServiceKeys)
-	if err := writeTag("S\n"); err != nil {
-		return "", err
-	}
-	for _, k := range sKeys {
-		if err := encodeVal(c.Services[k]); err != nil {
+	{
+		sKeys := make([]domain.ServiceKey, 0, len(c.Services))
+		for k := range c.Services {
+			sKeys = append(sKeys, k)
+		}
+		slices.SortFunc(sKeys, compareServiceKeys)
+		if err := writeTag("S\n"); err != nil {
 			return "", err
+		}
+		for _, k := range sKeys {
+			if err := encodeVal(c.Services[k]); err != nil {
+				return "", err
+			}
 		}
 	}
 
 	if err := writeTag("R\n"); err != nil {
 		return "", err
 	}
-	if err := encodeVal(sortedMapValues(c.Realms)); err != nil {
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.Realms, nil); err != nil {
 		return "", err
 	}
 
-	hostDeps := append([]domain.HostDependency(nil), c.HostDeps...)
-	slices.SortFunc(hostDeps, func(a, b domain.HostDependency) int {
+	if err := writeTag("M\n"); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.Commands, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.Contacts, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.NotificationWays, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.ContactGrp, func(g domain.ContactGroup) domain.ContactGroup {
+		if len(g.Members) > 1 {
+			members := append([]string(nil), g.Members...)
+			sort.Strings(members)
+			g.Members = members
+		}
+		if len(g.ContactGroupMembers) > 1 {
+			sub := append([]string(nil), g.ContactGroupMembers...)
+			sort.Strings(sub)
+			g.ContactGroupMembers = sub
+		}
+		return g
+	}); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.HostGrp, func(g domain.HostGroup) domain.HostGroup {
+		if len(g.Members) > 1 {
+			members := append([]string(nil), g.Members...)
+			sort.Strings(members)
+			g.Members = members
+		}
+		if len(g.HostGroupMembers) > 1 {
+			sub := append([]string(nil), g.HostGroupMembers...)
+			sort.Strings(sub)
+			g.HostGroupMembers = sub
+		}
+		return g
+	}); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.ServiceGrp, func(g domain.ServiceGroup) domain.ServiceGroup {
+		if len(g.Members) > 1 {
+			members := append([]domain.ServiceKey(nil), g.Members...)
+			slices.SortFunc(members, compareServiceKeys)
+			g.Members = members
+		}
+		if len(g.ServiceGroupMembers) > 1 {
+			sub := append([]string(nil), g.ServiceGroupMembers...)
+			sort.Strings(sub)
+			g.ServiceGroupMembers = sub
+		}
+		return g
+	}); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.TimePeriod, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.HostDeps, func(a, b domain.HostDependency) int {
 		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
 			return x
 		}
@@ -256,10 +453,10 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			return x
 		}
 		return slices.Compare(a.NotificationFailureCriteria, b.NotificationFailureCriteria)
-	})
-
-	svcDeps := append([]domain.ServiceDependency(nil), c.ServiceDeps...)
-	slices.SortFunc(svcDeps, func(a, b domain.ServiceDependency) int {
+	}); err != nil {
+		return "", err
+	}
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.ServiceDeps, func(a, b domain.ServiceDependency) int {
 		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
 			return x
 		}
@@ -282,10 +479,10 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			return x
 		}
 		return slices.Compare(a.NotificationFailureCriteria, b.NotificationFailureCriteria)
-	})
-
-	hostEscs := append([]domain.HostEscalation(nil), c.HostEscs...)
-	slices.SortFunc(hostEscs, func(a, b domain.HostEscalation) int {
+	}); err != nil {
+		return "", err
+	}
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.HostEscs, func(a, b domain.HostEscalation) int {
 		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
 			return x
 		}
@@ -308,10 +505,10 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			return x
 		}
 		return slices.Compare(a.ContactGroups, b.ContactGroups)
-	})
-
-	svcEscs := append([]domain.ServiceEscalation(nil), c.ServiceEscs...)
-	slices.SortFunc(svcEscs, func(a, b domain.ServiceEscalation) int {
+	}); err != nil {
+		return "", err
+	}
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.ServiceEscs, func(a, b domain.ServiceEscalation) int {
 		if x := cmp.Compare(a.HostName, b.HostName); x != 0 {
 			return x
 		}
@@ -337,10 +534,10 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			return x
 		}
 		return slices.Compare(a.ContactGroups, b.ContactGroups)
-	})
-
-	satellites := append([]domain.SatelliteConfig(nil), c.Satellites...)
-	slices.SortFunc(satellites, func(a, b domain.SatelliteConfig) int {
+	}); err != nil {
+		return "", err
+	}
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.Satellites, func(a, b domain.SatelliteConfig) int {
 		if x := cmp.Compare(string(a.Role), string(b.Role)); x != 0 {
 			return x
 		}
@@ -360,10 +557,25 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			return x
 		}
 		return slices.Compare(a.Modules, b.Modules)
-	})
-
-	discRules := append([]domain.DiscoveryRule(nil), c.DiscoveryRules...)
-	slices.SortFunc(discRules, func(a, b domain.DiscoveryRule) int {
+	}); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.CheckMods, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.ResultMods, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.BIMods, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.MacroMods, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedMapStream(bw, tw, elemEnc, c.Triggers, nil); err != nil {
+		return "", err
+	}
+	if err := encodeSortedSliceCopy(bw, tw, elemEnc, c.DiscoveryRules, func(a, b domain.DiscoveryRule) int {
 		if x := cmp.Compare(a.Name, b.Name); x != 0 {
 			return x
 		}
@@ -383,76 +595,11 @@ func computeConfigHash(c *CompiledConfig) (string, error) {
 			return x
 		}
 		return slices.Compare(a.AddServices, b.AddServices)
-	})
-
-	hostGroups := sortedMapValues(c.HostGrp)
-	for i := range hostGroups {
-		if len(hostGroups[i].Members) > 1 {
-			members := append([]string(nil), hostGroups[i].Members...)
-			sort.Strings(members)
-			hostGroups[i].Members = members
-		}
-		if len(hostGroups[i].HostGroupMembers) > 1 {
-			sub := append([]string(nil), hostGroups[i].HostGroupMembers...)
-			sort.Strings(sub)
-			hostGroups[i].HostGroupMembers = sub
-		}
-	}
-	svcGroups := sortedMapValues(c.ServiceGrp)
-	for i := range svcGroups {
-		if len(svcGroups[i].Members) > 1 {
-			members := append([]domain.ServiceKey(nil), svcGroups[i].Members...)
-			slices.SortFunc(members, compareServiceKeys)
-			svcGroups[i].Members = members
-		}
-		if len(svcGroups[i].ServiceGroupMembers) > 1 {
-			sub := append([]string(nil), svcGroups[i].ServiceGroupMembers...)
-			sort.Strings(sub)
-			svcGroups[i].ServiceGroupMembers = sub
-		}
-	}
-	contactGroups := sortedMapValues(c.ContactGrp)
-	for i := range contactGroups {
-		if len(contactGroups[i].Members) > 1 {
-			members := append([]string(nil), contactGroups[i].Members...)
-			sort.Strings(members)
-			contactGroups[i].Members = members
-		}
-		if len(contactGroups[i].ContactGroupMembers) > 1 {
-			sub := append([]string(nil), contactGroups[i].ContactGroupMembers...)
-			sort.Strings(sub)
-			contactGroups[i].ContactGroupMembers = sub
-		}
-	}
-
-	if err := writeTag("M\n"); err != nil {
+	}); err != nil {
 		return "", err
 	}
-	sections := []any{
-		sortedMapValues(c.Commands),
-		sortedMapValues(c.Contacts),
-		sortedMapValues(c.NotificationWays),
-		contactGroups,
-		hostGroups,
-		svcGroups,
-		sortedMapValues(c.TimePeriod),
-		hostDeps,
-		svcDeps,
-		hostEscs,
-		svcEscs,
-		satellites,
-		sortedMapValues(c.CheckMods),
-		sortedMapValues(c.ResultMods),
-		sortedMapValues(c.BIMods),
-		sortedMapValues(c.MacroMods),
-		sortedMapValues(c.Triggers),
-		discRules,
-		c.UserMacros,
-	}
-	for _, sec := range sections {
-		if err := encodeVal(sec); err != nil {
-			return "", err
-		}
+	if err := encodeVal(c.UserMacros); err != nil {
+		return "", err
 	}
 
 	if err := bw.Flush(); err != nil {

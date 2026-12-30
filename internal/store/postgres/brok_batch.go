@@ -743,13 +743,15 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 			return mapPGError(err)
 		}
 
+		activeState := st
+		st = nil
+
 		txErr := func() error {
 			if ingestLeaseKey != "" {
 				if err := verifyLeaseForShareTx(ctx, tx, ingestLeaseKey, ingestLeaseEpoch); err != nil {
 					return err
 				}
 			}
-			activeState := st
 			if updateCursor {
 				hasCursor, existingEpoch, existingLastSeq, err := lockBrokCursorTx(ctx, tx, schedulerName, epoch, lastSeq)
 				if err != nil {
@@ -760,12 +762,15 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 				if hasCursor && existingEpoch == epoch && hasBroksAtOrBelowSeq(broks, schedulerName, existingLastSeq) {
 					remaining := filterBroksAfterSeq(broks, schedulerName, existingLastSeq)
 					if len(remaining) == 0 {
+						activeState = nil
 						return advanceBrokCursorTx(ctx, tx, schedulerName, epoch, lastSeq)
 					}
-					activeState, err = s.buildBatchState(ctx, schedulerName, epoch, remaining)
+					activeState = nil
+					rebuilt, err := s.buildBatchState(ctx, schedulerName, epoch, remaining)
 					if err != nil {
 						return err
 					}
+					activeState = rebuilt
 				}
 			}
 
@@ -808,13 +813,13 @@ func (s *Store) applyBroksBatchTx(ctx context.Context, schedulerName string, epo
 
 		if txErr != nil {
 			_ = tx.Rollback(ctx)
-			if isLongOutputDictFKViolation(txErr) {
-				missing, evictErr := s.evictMissingDicts(ctx, st.allUsedDictIDs())
+			if isLongOutputDictFKViolation(txErr) && activeState != nil {
+				missing, evictErr := s.evictMissingDicts(ctx, activeState.allUsedDictIDs())
 				if evictErr != nil {
 					return mapPGError(evictErr)
 				}
 				for _, id := range missing {
-					if _, fromSidecar := st.sidecarDictIDs[id]; fromSidecar {
+					if _, fromSidecar := activeState.sidecarDictIDs[id]; fromSidecar {
 						return fmt.Errorf("%w: dictionary %d pruned", store.ErrLongOutputDesync, id)
 					}
 				}

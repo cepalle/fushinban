@@ -136,6 +136,7 @@ type checkEngine struct {
 	freshSvcs                 []domain.ServiceKey
 	lastFreshnessTrigger      map[checkKey]time.Time
 	downtimes                 map[string]domain.Downtime
+	downtimesPeak             int
 	contactDowntimes          map[string]domain.ContactDowntime
 	contactDowntimesByContact map[string]map[string]struct{}
 	acks                      map[string]domain.Acknowledgement
@@ -651,6 +652,7 @@ func (d *Daemon) tick() {
 			}
 		}
 	}
+	d.shrinkHighChurnLocked()
 	d.syncQueueStatsLocked()
 	commit := d.beginBrokCommitLocked(pending)
 	d.mu.Unlock()
@@ -814,12 +816,26 @@ func (d *Daemon) demoteLocked() {
 	d.notifyCheckWaitersLocked()
 	d.notifyActionWaitersLocked()
 	if !d.draining.Load() {
-		d.hostCfg = make(map[string]domain.Host)
-		d.svcCfg = make(map[domain.ServiceKey]domain.Service)
+		d.configCatalog = configCatalog{
+			configHash:      d.configHash,
+			intervalLength:  1,
+			lastBIModMinute: -1,
+			hostCfg:         make(map[string]domain.Host),
+			svcCfg:          make(map[domain.ServiceKey]domain.Service),
+		}
 		d.hosts = make(map[string]*domain.HostStatus)
 		d.svcs = make(map[domain.ServiceKey]*domain.ServiceStatus)
-		d.biModHosts = nil
-		d.biModSvcs = nil
+		d.downtimes = make(map[string]domain.Downtime)
+		d.downtimesPeak = 0
+		d.contactDowntimes = make(map[string]domain.ContactDowntime)
+		d.contactDowntimesByContact = make(map[string]map[string]struct{})
+		d.acks = make(map[string]domain.Acknowledgement)
+		d.acksByObj = make(map[checkKey]map[string]struct{})
+		d.comments = make(map[string]domain.Comment)
+		d.activeHostDowntimes = make(map[string]int)
+		d.activeSvcDowntimes = make(map[domain.ServiceKey]int)
+		d.hasActiveDowntime = false
+		d.dictSyncWarnAt = make(map[string]time.Time)
 		d.statHostCount.Store(0)
 		d.statServiceCount.Store(0)
 		d.clearCompactedOutputsLocked()
@@ -829,6 +845,22 @@ func (d *Daemon) demoteLocked() {
 	}
 
 	d.syncQueueStatsLocked()
+}
+
+func (d *Daemon) noteDowntimesPeakLocked() {
+	if n := len(d.downtimes); n > d.downtimesPeak {
+		d.downtimesPeak = n
+	}
+}
+
+func (d *Daemon) shrinkHighChurnLocked() {
+	d.shrinkLocked()
+	d.alerts.shrink()
+	d.noteDowntimesPeakLocked()
+	if len(d.downtimes) == 0 && d.downtimesPeak > shrinkThreshold {
+		d.downtimes = make(map[string]domain.Downtime)
+		d.downtimesPeak = 0
+	}
 }
 
 func (d *Daemon) syncQueueStatsLocked() {

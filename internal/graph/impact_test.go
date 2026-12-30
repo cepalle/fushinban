@@ -3,6 +3,7 @@
 package graph
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -483,5 +484,218 @@ func TestUpdateHostReachability_SoftVsHardInvariants(t *testing.T) {
 	}
 	if !foundHard {
 		t.Fatalf("expected child-hard in ChangedHosts after parent recovery, got %v", res2.ChangedHosts)
+	}
+}
+
+func TestDependencyGraph_HostServiceDepsEdgesAndHostIndexing(t *testing.T) {
+	periods := timeperiod.NewEvaluator([]domain.TimePeriod{
+		{
+			Name: "workhours",
+			Weekdays: map[time.Weekday][]domain.TimeRange{
+				time.Wednesday: {{StartMin: 9 * 60, EndMin: 17 * 60}},
+			},
+		},
+	})
+	workTime := time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC)
+	nightTime := time.Date(2026, 7, 1, 22, 0, 0, 0, time.UTC)
+
+	hostsCfg := []domain.Host{
+		{Name: "gw"},
+		{Name: "web-1", Parents: []string{"gw"}},
+		{Name: "web-2", Parents: []string{"gw"}},
+		{Name: "db-master"},
+	}
+	servicesCfg := []domain.Service{
+		{HostName: "web-1", Description: "HTTP"},
+		{HostName: "web-2", Description: "HTTP"},
+		// Host "orphan-host" is not in hostsCfg; must still be indexed in [0..numHosts).
+		{HostName: "orphan-host", Description: "Disk"},
+		// Same-host BP service referencing its own host via BPRule (not HostService).
+		{HostName: "web-1", Description: "SelfBP", BPRule: "web-1"},
+		{HostName: "biz", Description: "Flow", BPRule: "web-1,HTTP & bp-only-host"},
+	}
+	hostDeps := []domain.HostDependency{
+		// Overlaps unconditional EdgeKindParent (gw -> web-1) with execution-only criteria.
+		{HostName: "gw", DependentHostName: "web-1", ExecutionFailureCriteria: []string{"d"}},
+		// Pure host dependency to a host not listed in hostsCfg ("db-replica"), with two OR conditions.
+		{HostName: "db-master", DependentHostName: "db-replica", DependencyPeriod: "workhours", NotificationFailureCriteria: []string{"u"}},
+		{HostName: "db-master", DependentHostName: "db-replica", DependencyPeriod: "workhours", NotificationFailureCriteria: []string{"d"}},
+	}
+	svcDeps := []domain.ServiceDependency{
+		// Pure service dependency with period + criteria.
+		{
+			HostName:                    "web-1",
+			ServiceDescription:          "HTTP",
+			DependentHostName:           "web-2",
+			DependentServiceDescription: "HTTP",
+			DependencyPeriod:            "workhours",
+			NotificationFailureCriteria: []string{"c"},
+		},
+		// Overlaps unconditional EdgeKindBPRule (web-1/HTTP -> biz/Flow) with execution-only criteria.
+		{
+			HostName:                    "web-1",
+			ServiceDescription:          "HTTP",
+			DependentHostName:           "biz",
+			DependentServiceDescription: "Flow",
+			ExecutionFailureCriteria:    []string{"c"},
+		},
+	}
+	bpDeps := map[domain.ServiceKey][]bprule.NodeID{
+		{HostName: "web-1", Description: "SelfBP"}: {{HostName: "web-1"}},
+		{HostName: "biz", Description: "Flow"}: {
+			{HostName: "web-1", ServiceDesc: "HTTP"},
+			{HostName: "bp-only-host"},
+		},
+	}
+
+	g := New(hostsCfg, servicesCfg, hostDeps, svcDeps, bpDeps)
+
+	// 1. Verify contiguous host indexing [0..numHosts) and compact host-only tables.
+	if g.numHosts != 7 {
+		t.Fatalf("numHosts = %d, want 7 (gw, web-1, web-2, db-master, orphan-host, db-replica, bp-only-host)", g.numHosts)
+	}
+	if len(g.parentsIdx) != g.numHosts || len(g.childrenIdx) != g.numHosts || len(g.hostReachGen) != g.numHosts {
+		t.Fatalf("host-only tables not sized to numHosts=%d: parentsIdx=%d childrenIdx=%d hostReachGen=%d",
+			g.numHosts, len(g.parentsIdx), len(g.childrenIdx), len(g.hostReachGen))
+	}
+	for i, id := range g.nodeIDs {
+		if i < g.numHosts && id.ObjectType != domain.ObjectHost {
+			t.Fatalf("nodeIDs[%d] = %+v expected ObjectHost before numHosts=%d", i, id, g.numHosts)
+		}
+		if i >= g.numHosts && id.ObjectType != domain.ObjectService {
+			t.Fatalf("nodeIDs[%d] = %+v expected ObjectService at/after numHosts=%d", i, id, g.numHosts)
+		}
+	}
+
+	// 2. Verify reconstructed Edges() matches exact expected edge set (all 5 kinds + overlaps).
+	wantEdges := map[Edge]bool{
+		{From: HostNode("gw"), To: HostNode("web-1"), Kind: domain.EdgeKindParent}:                                     true,
+		{From: HostNode("gw"), To: HostNode("web-2"), Kind: domain.EdgeKindParent}:                                     true,
+		{From: HostNode("gw"), To: HostNode("web-1"), Kind: domain.EdgeKindHostDependency}:                             true,
+		{From: HostNode("db-master"), To: HostNode("db-replica"), Kind: domain.EdgeKindHostDependency}:                 true,
+		{From: HostNode("web-1"), To: ServiceNode("web-1", "HTTP"), Kind: domain.EdgeKindHostService}:                  true,
+		{From: HostNode("web-2"), To: ServiceNode("web-2", "HTTP"), Kind: domain.EdgeKindHostService}:                  true,
+		{From: HostNode("orphan-host"), To: ServiceNode("orphan-host", "Disk"), Kind: domain.EdgeKindHostService}:      true,
+		{From: HostNode("web-1"), To: ServiceNode("web-1", "SelfBP"), Kind: domain.EdgeKindBPRule}:                     true,
+		{From: HostNode("bp-only-host"), To: ServiceNode("biz", "Flow"), Kind: domain.EdgeKindBPRule}:                  true,
+		{From: ServiceNode("web-1", "HTTP"), To: ServiceNode("web-2", "HTTP"), Kind: domain.EdgeKindServiceDependency}: true,
+		{From: ServiceNode("web-1", "HTTP"), To: ServiceNode("biz", "Flow"), Kind: domain.EdgeKindServiceDependency}:   true,
+		{From: ServiceNode("web-1", "HTTP"), To: ServiceNode("biz", "Flow"), Kind: domain.EdgeKindBPRule}:              true,
+	}
+	gotEdges := g.Edges()
+	if len(gotEdges) != len(wantEdges) {
+		t.Fatalf("Edges() returned %d edges, want %d:\n got: %+v", len(gotEdges), len(wantEdges), gotEdges)
+	}
+	seenEdges := make(map[Edge]bool, len(gotEdges))
+	for _, e := range gotEdges {
+		if seenEdges[e] {
+			t.Fatalf("duplicate edge in Edges(): %+v", e)
+		}
+		seenEdges[e] = true
+		if !wantEdges[e] {
+			t.Fatalf("unexpected edge in Edges(): %+v", e)
+		}
+	}
+
+	// 3. Verify unconditional edges dominate overlapping inactive dependency edges,
+	//    while pure conditional host/service deps respect period + criteria.
+	hosts := map[string]*domain.HostStatus{
+		"gw":           {Name: "gw", State: domain.HostDown},
+		"web-1":        {Name: "web-1", State: domain.HostDown},
+		"web-2":        {Name: "web-2", State: domain.HostUp},
+		"db-master":    {Name: "db-master", State: domain.HostDown},
+		"db-replica":   {Name: "db-replica", State: domain.HostDown},
+		"orphan-host":  {Name: "orphan-host", State: domain.HostUp},
+		"bp-only-host": {Name: "bp-only-host", State: domain.HostUp},
+	}
+	svcs := map[domain.ServiceKey]*domain.ServiceStatus{
+		{HostName: "web-1", Description: "HTTP"}:   {HostName: "web-1", Description: "HTTP", State: domain.ServiceCritical},
+		{HostName: "web-2", Description: "HTTP"}:   {HostName: "web-2", Description: "HTTP", State: domain.ServiceCritical},
+		{HostName: "web-1", Description: "SelfBP"}: {HostName: "web-1", Description: "SelfBP", State: domain.ServiceCritical},
+		{HostName: "biz", Description: "Flow"}:     {HostName: "biz", Description: "Flow", State: domain.ServiceCritical},
+	}
+
+	AnalyzeAt(g, hosts, svcs, periods, workTime)
+	// gw -> web-1 has Parent + exec-only HostDep: web-1 must be UNREACHABLE + IsImpact of gw!
+	if hosts["web-1"].State != domain.HostUnreachable || !hosts["web-1"].IsImpact || hosts["web-1"].IsProblem {
+		t.Fatalf("parent edge overridden by exec-only hostdep: web-1=%+v", hosts["web-1"])
+	}
+	// db-master -> db-replica active during workhours via 2nd OR condition ("d").
+	if !hosts["db-replica"].IsImpact || hosts["db-replica"].IsProblem {
+		t.Fatalf("expected db-replica impacted during workhours, got %+v", hosts["db-replica"])
+	}
+	// web-1/HTTP -> web-2/HTTP active during workhours; web-1/HTTP -> biz/Flow active via BPRule despite exec-only SvcDep.
+	if !svcs[domain.ServiceKey{HostName: "web-2", Description: "HTTP"}].IsImpact {
+		t.Fatalf("expected web-2/HTTP impacted during workhours")
+	}
+	if !svcs[domain.ServiceKey{HostName: "biz", Description: "Flow"}].IsImpact {
+		t.Fatalf("BPRule edge overridden by exec-only servicedep: biz/Flow=%+v", svcs[domain.ServiceKey{HostName: "biz", Description: "Flow"}])
+	}
+
+	// Outside workhours: pure conditional deps deactivate, while Parent + BPRule remain active.
+	AnalyzeAt(g, hosts, svcs, periods, nightTime)
+	if !hosts["db-replica"].IsProblem || hosts["db-replica"].IsImpact {
+		t.Fatalf("expected db-replica independent root outside workhours, got %+v", hosts["db-replica"])
+	}
+	if !svcs[domain.ServiceKey{HostName: "web-2", Description: "HTTP"}].IsProblem || svcs[domain.ServiceKey{HostName: "web-2", Description: "HTTP"}].IsImpact {
+		t.Fatalf("expected web-2/HTTP independent root outside workhours")
+	}
+	if !hosts["web-1"].IsImpact || !svcs[domain.ServiceKey{HostName: "biz", Description: "Flow"}].IsImpact {
+		t.Fatalf("expected unconditional Parent and BPRule impacts to remain active outside workhours")
+	}
+}
+
+func TestDependencyGraph_ScratchBuffersShrinkAfterPeak(t *testing.T) {
+	// 5000 hosts in a chain + a 2-node cycle to exercise both worklists and Tarjan SCC slices.
+	const nChain = 5000
+	hostsCfg := make([]domain.Host, 0, nChain+2)
+	hostsSt := make(map[string]*domain.HostStatus, nChain+2)
+	for i := range nChain {
+		name := fmt.Sprintf("h-%05d", i)
+		var parents []string
+		if i > 0 {
+			parents = []string{fmt.Sprintf("h-%05d", i-1)}
+		}
+		hostsCfg = append(hostsCfg, domain.Host{Name: name, Parents: parents})
+		hostsSt[name] = &domain.HostStatus{Name: name, State: domain.HostDown}
+	}
+	hostsCfg = append(hostsCfg,
+		domain.Host{Name: "cyc-a", Parents: []string{"cyc-b"}},
+		domain.Host{Name: "cyc-b", Parents: []string{"cyc-a"}},
+	)
+	hostsSt["cyc-a"] = &domain.HostStatus{Name: "cyc-a", State: domain.HostDown}
+	hostsSt["cyc-b"] = &domain.HostStatus{Name: "cyc-b", State: domain.HostDown}
+
+	g := New(hostsCfg, nil, nil, nil, nil)
+	Analyze(g, hostsSt, nil)
+
+	if cap(g.unhealthy) <= scratchShrinkThreshold {
+		t.Fatalf("expected peak unhealthy cap > %d, got %d", scratchShrinkThreshold, cap(g.unhealthy))
+	}
+	if cap(g.inCycleCand) <= scratchShrinkThreshold {
+		t.Fatalf("expected Tarjan inCycleCand cap > %d during cycle, got %d", scratchShrinkThreshold, cap(g.inCycleCand))
+	}
+
+	// Recover everything: all oversized scratch buffers & Tarjan arrays must shrink.
+	for _, h := range hostsSt {
+		h.State = domain.HostUp
+	}
+	Analyze(g, hostsSt, nil)
+
+	if cap(g.unhealthy) > scratchShrinkThreshold || cap(g.queue) > scratchShrinkThreshold ||
+		cap(g.impactedBuf) > scratchShrinkThreshold || cap(g.hostReachQueue) > scratchShrinkThreshold {
+		t.Fatalf("scratch buffers did not shrink after recovery: unhealthy=%d queue=%d impacted=%d hostReach=%d",
+			cap(g.unhealthy), cap(g.queue), cap(g.impactedBuf), cap(g.hostReachQueue))
+	}
+	if g.inCycleCand != nil || g.sccIndex != nil || g.sccLow != nil || g.sccOnStack != nil || g.sccID != nil {
+		t.Fatalf("expected lazy Tarjan per-node slices to be released when no cycles remain")
+	}
+
+	// Subsequent small outage still computes accurately.
+	hostsSt["h-00000"].State = domain.HostDown
+	hostsSt["h-00001"].State = domain.HostDown
+	Analyze(g, hostsSt, nil)
+	if !hostsSt["h-00000"].IsProblem || !hostsSt["h-00001"].IsImpact || hostsSt["h-00001"].State != domain.HostUnreachable {
+		t.Fatalf("post-shrink analysis incorrect: h0=%+v h1=%+v", hostsSt["h-00000"], hostsSt["h-00001"])
 	}
 }

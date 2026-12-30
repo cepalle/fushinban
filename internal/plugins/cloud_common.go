@@ -66,8 +66,9 @@ type gcpCredCacheKey struct {
 }
 
 type parsedGCPServiceAccount struct {
-	sa      gcpServiceAccount
-	privKey *rsa.PrivateKey
+	sa             gcpServiceAccount
+	privKey        *rsa.PrivateKey
+	keyFingerprint string
 }
 
 type gcpCredCacheEntry struct {
@@ -317,26 +318,26 @@ func validateCloudURL(policy netguard.Policy, rawURL string) (*url.URL, error) {
 	return cloudPolicy.ValidateURL(rawURL)
 }
 
-func cloudHTTPClient(env PluginEnv, insecure bool) *http.Client {
+func cloudHTTPClient(env PluginEnv, insecure bool) (*http.Client, bool) {
 	client := env.CloudHTTPClient
 	if insecure {
 		client = env.InsecureCloudHTTPClient
 	}
 	if client == nil {
-		client = buildCloudHTTPClient(env.Policy, env.dialerOrDefault(), env.TLSSessionCache, insecure)
+		return buildCloudHTTPClient(env.Policy, env.dialerOrDefault(), env.TLSSessionCache, insecure), true
 	}
-	return client
+	return client, false
 }
 
-func pluginHTTPClient(env PluginEnv, insecure bool) *http.Client {
+func pluginHTTPClient(env PluginEnv, insecure bool) (*http.Client, bool) {
 	client := env.HTTPClient
 	if insecure {
 		client = env.InsecureHTTPClient
 	}
 	if client == nil {
-		client = buildPluginHTTPClient(env.Policy, env.dialerOrDefault(), env.TLSSessionCache, insecure)
+		return buildPluginHTTPClient(env.Policy, env.dialerOrDefault(), env.TLSSessionCache, insecure), true
 	}
-	return client
+	return client, false
 }
 
 func resolveHTTPTarget(host, urlFlag string, port int, useTLS bool) (string, error) {
@@ -415,16 +416,20 @@ func doHTTPRequest(
 ) (statusCode int, respHeaders http.Header, respBody []byte, elapsedMs float64, err error) {
 	safeTarget := sanitizeTargetURL(rawURL)
 	var client *http.Client
+	var ephemeralClient bool
 	if cloudStrict {
 		if _, err := validateCloudURL(env.Policy, rawURL); err != nil {
 			return 0, nil, nil, 0, &cloudTransportError{err: fmt.Errorf("%s: %s", safeTarget, sanitizeHTTPError(err))}
 		}
-		client = cloudHTTPClient(env, insecure)
+		client, ephemeralClient = cloudHTTPClient(env, insecure)
 	} else {
 		if _, err := env.Policy.ValidateURL(rawURL); err != nil {
 			return 0, nil, nil, 0, &cloudTransportError{err: fmt.Errorf("%s: %s", safeTarget, sanitizeHTTPError(err))}
 		}
-		client = pluginHTTPClient(env, insecure)
+		client, ephemeralClient = pluginHTTPClient(env, insecure)
+	}
+	if ephemeralClient {
+		defer client.CloseIdleConnections()
 	}
 
 	var reader io.Reader

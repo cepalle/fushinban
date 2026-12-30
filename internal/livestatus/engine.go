@@ -30,7 +30,11 @@ const (
 	maxScanRows = 100_000
 	// maxLogFetchRows matches store HistoryFilter maximum page size.
 	maxLogFetchRows = 500
+	// maxResponseBytes caps serialized Livestatus responses (32 MiB); overflow returns 413.
+	maxResponseBytes = 32 << 20
 )
+
+var errResponseTooLarge = errors.New("livestatus response exceeds maximum allowed size")
 
 var programStartUnix = time.Now().Unix()
 
@@ -97,11 +101,13 @@ func Execute(ctx context.Context, st QueryStore, raw string) (Result, error) {
 }
 
 type recordCollector struct {
-	ctx        context.Context
-	rootFilter compoundFilter
-	earlyLimit int
-	scanned    int
-	filtered   []map[string]any
+	ctx         context.Context
+	rootFilter  compoundFilter
+	earlyLimit  int
+	scanned     int
+	filtered    []map[string]any
+	stats       []filterNode
+	statsCounts []int
 }
 
 func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
@@ -115,12 +121,22 @@ func (c *recordCollector) append(rec map[string]any) (stop bool, err error) {
 	if !c.rootFilter.match(rec) {
 		return false, nil
 	}
+	if len(c.stats) > 0 {
+		for i, sf := range c.stats {
+			if sf.match(rec) {
+				c.statsCounts[i]++
+			}
+		}
+		return false, nil
+	}
 	c.filtered = append(c.filtered, rec)
 	return c.earlyLimit > 0 && len(c.filtered) >= c.earlyLimit, nil
 }
 
 func (c *recordCollector) collectAll(records []map[string]any, redact bool) error {
-	c.filtered = make([]map[string]any, 0, len(records))
+	if len(c.stats) == 0 {
+		c.filtered = make([]map[string]any, 0, len(records))
+	}
 	for _, rec := range records {
 		if redact {
 			redactRecordSecrets(rec)
@@ -167,18 +183,23 @@ func queryHostsTable(ctx context.Context, st QueryStore, q parsedQuery, redactVi
 	hf.OmitLongOutput = !queryNeedsLongOutput(q)
 	if col.earlyLimit > 0 && exactPushdown {
 		hf.Limit = col.earlyLimit
+	} else if hf.Limit == 0 {
+		hf.Limit = maxScanRows + 1
 	}
 	hosts, err := st.ListHosts(ctx, hf)
 	if err != nil {
 		return nil, err
 	}
-	capHint := len(hosts)
-	if col.earlyLimit > 0 && col.earlyLimit < capHint {
-		capHint = col.earlyLimit
+	includeCustomVars := queryNeedsCustomVars(q)
+	if len(col.stats) == 0 {
+		capHint := len(hosts)
+		if col.earlyLimit > 0 && col.earlyLimit < capHint {
+			capHint = col.earlyLimit
+		}
+		col.filtered = make([]map[string]any, 0, capHint)
 	}
-	col.filtered = make([]map[string]any, 0, capHint)
 	for _, h := range hosts {
-		rec := hostRecord(h)
+		rec := hostRecord(h, includeCustomVars)
 		if redactViewer {
 			redactRecordSecrets(rec)
 		}
@@ -203,18 +224,23 @@ func queryServicesTable(ctx context.Context, st QueryStore, q parsedQuery, redac
 	sf.OmitLongOutput = !queryNeedsLongOutput(q)
 	if col.earlyLimit > 0 && exactPushdown {
 		sf.Limit = col.earlyLimit
+	} else if sf.Limit == 0 {
+		sf.Limit = maxScanRows + 1
 	}
 	svcs, err := st.ListServices(ctx, sf)
 	if err != nil {
 		return nil, err
 	}
-	capHint := len(svcs)
-	if col.earlyLimit > 0 && col.earlyLimit < capHint {
-		capHint = col.earlyLimit
+	includeCustomVars := queryNeedsCustomVars(q)
+	if len(col.stats) == 0 {
+		capHint := len(svcs)
+		if col.earlyLimit > 0 && col.earlyLimit < capHint {
+			capHint = col.earlyLimit
+		}
+		col.filtered = make([]map[string]any, 0, capHint)
 	}
-	col.filtered = make([]map[string]any, 0, capHint)
 	for _, svc := range svcs {
-		rec := serviceRecord(svc)
+		rec := serviceRecord(svc, includeCustomVars)
 		if redactViewer {
 			redactRecordSecrets(rec)
 		}
@@ -235,7 +261,7 @@ func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col
 		"num_hosts_up", "num_hosts_down", "num_hosts_unreach", "num_hosts_pending",
 		"worst_host_state",
 	}
-	hosts, err := st.ListHosts(ctx, store.HostFilter{OmitLongOutput: true})
+	hosts, err := st.ListHosts(ctx, store.HostFilter{Limit: maxScanRows + 1, OmitLongOutput: true})
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +270,7 @@ func queryHostGroupsTable(ctx context.Context, st QueryStore, q parsedQuery, col
 	}
 	var svcs []domain.ServiceStatus
 	if hostgroupNeedsServices(q) {
-		svcs, err = st.ListServices(ctx, store.ServiceFilter{OmitLongOutput: true})
+		svcs, err = st.ListServices(ctx, store.ServiceFilter{Limit: maxScanRows + 1, OmitLongOutput: true})
 		if err != nil {
 			return nil, err
 		}
@@ -264,7 +290,7 @@ func queryServiceGroupsTable(ctx context.Context, st QueryStore, col *recordColl
 		"num_services_ok", "num_services_warn", "num_services_crit",
 		"num_services_unknown", "num_services_pending", "worst_service_state",
 	}
-	svcs, err := st.ListServices(ctx, store.ServiceFilter{OmitLongOutput: true})
+	svcs, err := st.ListServices(ctx, store.ServiceFilter{Limit: maxScanRows + 1, OmitLongOutput: true})
 	if err != nil {
 		return nil, err
 	}
@@ -467,31 +493,18 @@ func queryDaemonsTable(ctx context.Context, st QueryStore, col *recordCollector)
 	return defaultCols, col.collectAll(records, false)
 }
 
-func buildStatsResult(ctx context.Context, baseRes Result, stats []filterNode, filtered []map[string]any, start time.Time) (Result, error) {
+func buildStatsResult(baseRes Result, stats []filterNode, counts []int, start time.Time) Result {
 	cols := make([]string, len(stats))
-	counts := make([]int, len(stats))
+	row := make([]any, len(stats))
 	for i, sf := range stats {
 		cols[i] = fmt.Sprintf("stats(%s)", sf.label())
-	}
-	for _, rec := range filtered {
-		if err := ctx.Err(); err != nil {
-			return Result{}, err
-		}
-		for i, sf := range stats {
-			if sf.match(rec) {
-				counts[i]++
-			}
-		}
-	}
-	row := make([]any, len(stats))
-	for i, c := range counts {
-		row[i] = c
+		row[i] = counts[i]
 	}
 	baseRes.Columns = cols
 	baseRes.Rows = [][]any{row}
 	baseRes.Count = 1
 	baseRes.DurationMs = float64(time.Since(start).Microseconds()) / 1000.0
-	return baseRes, nil
+	return baseRes
 }
 
 func projectTableResult(ctx context.Context, baseRes Result, q parsedQuery, defaultCols []string, filtered []map[string]any, start time.Time) (Result, error) {
@@ -560,10 +573,16 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 	if len(q.stats) == 0 && len(q.sorts) == 0 && q.offset == 0 && q.limit > 0 {
 		earlyLimit = q.limit
 	}
+	var statsCounts []int
+	if len(q.stats) > 0 {
+		statsCounts = make([]int, len(q.stats))
+	}
 	col := &recordCollector{
-		ctx:        ctx,
-		rootFilter: compoundFilter{op: "and", nodes: q.filters},
-		earlyLimit: earlyLimit,
+		ctx:         ctx,
+		rootFilter:  compoundFilter{op: "and", nodes: q.filters},
+		earlyLimit:  earlyLimit,
+		stats:       q.stats,
+		statsCounts: statsCounts,
 	}
 
 	var defaultCols []string
@@ -602,14 +621,45 @@ func ExecuteWithOptions(ctx context.Context, st QueryStore, raw string, opts Exe
 		Separators:     q.separators,
 	}
 	if len(q.stats) > 0 {
-		return buildStatsResult(ctx, baseRes, q.stats, col.filtered, start)
+		return buildStatsResult(baseRes, q.stats, col.statsCounts, start), nil
 	}
 	return projectTableResult(ctx, baseRes, q, defaultCols, col.filtered, start)
 }
 
-// FormatResponse serializes a Result as JSON or CSV, optionally prepending the
-// exact 16-byte Nagios/MK-Livestatus fixed16 header: fmt.Sprintf("%3d %11d\n", statusCode, len(body)).
-func FormatResponse(res Result, format string, fixed16 bool) []byte {
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (lb *limitedBuffer) Write(p []byte) (int, error) {
+	if lb.buf.Len()+len(p) > lb.limit {
+		return 0, errResponseTooLarge
+	}
+	return lb.buf.Write(p)
+}
+
+func (lb *limitedBuffer) WriteByte(c byte) error {
+	if lb.buf.Len()+1 > lb.limit {
+		return errResponseTooLarge
+	}
+	return lb.buf.WriteByte(c)
+}
+
+func (lb *limitedBuffer) WriteString(s string) (int, error) {
+	if lb.buf.Len()+len(s) > lb.limit {
+		return 0, errResponseTooLarge
+	}
+	return lb.buf.WriteString(s)
+}
+
+func formatResponseParts(res Result, format string) (int, []byte) {
+	return formatResponsePartsWithLimit(res, format, maxResponseBytes)
+}
+
+func formatResponsePartsWithLimit(res Result, format string, limit int) (int, []byte) {
+	if limit <= 0 {
+		limit = maxResponseBytes
+	}
 	statusCode := res.StatusCode
 	if statusCode == 0 {
 		statusCode = http.StatusOK
@@ -622,48 +672,37 @@ func FormatResponse(res Result, format string, fixed16 bool) []byte {
 		fmtName = "json"
 	}
 
-	var body []byte
+	tooLarge := func() (int, []byte) {
+		return formatErrorParts(http.StatusRequestEntityTooLarge, fmt.Sprintf("livestatus response exceeds maximum allowed size of %d bytes", limit))
+	}
+
+	lb := limitedBuffer{limit: limit}
 	switch fmtName {
 	case "csv":
-		var buf bytes.Buffer
 		if res.HasSeparators {
 			datasetSep := res.Separators[0]
 			fieldSep := res.Separators[1]
 			listSep := res.Separators[2]
-			writeRow := func(cells []string) {
+			writeRow := func(cells []string) error {
 				for i, cell := range cells {
 					if i > 0 {
-						buf.WriteByte(fieldSep)
+						if err := lb.WriteByte(fieldSep); err != nil {
+							return err
+						}
 					}
-					buf.WriteString(cell)
+					if _, err := lb.WriteString(cell); err != nil {
+						return err
+					}
 				}
-				buf.WriteByte(datasetSep)
+				return lb.WriteByte(datasetSep)
 			}
 			if res.ColumnHeaders && len(res.Columns) > 0 {
 				hdr := make([]string, len(res.Columns))
 				for i, col := range res.Columns {
 					hdr[i] = sanitizeSepText(col, datasetSep, fieldSep)
 				}
-				writeRow(hdr)
-			}
-			for _, row := range res.Rows {
-				var rec []string
-				if cap(rec) < len(row) {
-					rec = make([]string, len(row))
-				} else {
-					rec = rec[:len(row)]
-				}
-				for i, cell := range row {
-					rec[i] = formatCSVCellWithCustomSeps(cell, datasetSep, fieldSep, listSep)
-				}
-				writeRow(rec)
-			}
-			body = buf.Bytes()
-		} else {
-			w := csv.NewWriter(&buf)
-			if res.ColumnHeaders && len(res.Columns) > 0 {
-				if err := w.Write(res.Columns); err != nil {
-					return FormatError(http.StatusInternalServerError, err.Error(), fixed16)
+				if err := writeRow(hdr); err != nil {
+					return tooLarge()
 				}
 			}
 			var rec []string
@@ -674,51 +713,114 @@ func FormatResponse(res Result, format string, fixed16 bool) []byte {
 					rec = rec[:len(row)]
 				}
 				for i, cell := range row {
-					rec[i] = formatCSVCell(cell)
+					rec[i] = formatCSVCellWithCustomSeps(cell, datasetSep, fieldSep, listSep)
 				}
-				if err := w.Write(rec); err != nil {
-					return FormatError(http.StatusInternalServerError, err.Error(), fixed16)
+				if err := writeRow(rec); err != nil {
+					return tooLarge()
 				}
 			}
-			w.Flush()
-			if err := w.Error(); err != nil {
-				return FormatError(http.StatusInternalServerError, err.Error(), fixed16)
-			}
-			body = buf.Bytes()
+			return statusCode, lb.buf.Bytes()
 		}
+		w := csv.NewWriter(&lb)
+		if res.ColumnHeaders && len(res.Columns) > 0 {
+			if err := w.Write(res.Columns); err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return tooLarge()
+				}
+				return formatErrorParts(http.StatusInternalServerError, err.Error())
+			}
+		}
+		var rec []string
+		for _, row := range res.Rows {
+			if cap(rec) < len(row) {
+				rec = make([]string, len(row))
+			} else {
+				rec = rec[:len(row)]
+			}
+			for i, cell := range row {
+				rec[i] = formatCSVCell(cell)
+			}
+			if err := w.Write(rec); err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return tooLarge()
+				}
+				return formatErrorParts(http.StatusInternalServerError, err.Error())
+			}
+		}
+		w.Flush()
+		if err := w.Error(); err != nil {
+			if errors.Is(err, errResponseTooLarge) {
+				return tooLarge()
+			}
+			return formatErrorParts(http.StatusInternalServerError, err.Error())
+		}
+		return statusCode, lb.buf.Bytes()
 
 	default:
-		var payload [][]any
+		if err := lb.WriteByte('['); err != nil {
+			return tooLarge()
+		}
+		first := true
+		writeJSONRow := func(row []any) error {
+			if !first {
+				if err := lb.WriteByte(','); err != nil {
+					return err
+				}
+			}
+			first = false
+			rb, err := json.Marshal(row)
+			if err != nil {
+				return err
+			}
+			_, err = lb.Write(rb)
+			return err
+		}
 		if res.ColumnHeaders && len(res.Columns) > 0 {
 			headerRow := make([]any, len(res.Columns))
 			for i, col := range res.Columns {
 				headerRow[i] = col
 			}
-			payload = make([][]any, 0, len(res.Rows)+1)
-			payload = append(payload, headerRow)
-			payload = append(payload, res.Rows...)
-		} else if res.Rows == nil {
-			payload = [][]any{}
-		} else {
-			payload = res.Rows
+			if err := writeJSONRow(headerRow); err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return tooLarge()
+				}
+				return formatErrorParts(http.StatusInternalServerError, err.Error())
+			}
 		}
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return FormatError(http.StatusInternalServerError, err.Error(), fixed16)
+		for _, row := range res.Rows {
+			if err := writeJSONRow(row); err != nil {
+				if errors.Is(err, errResponseTooLarge) {
+					return tooLarge()
+				}
+				return formatErrorParts(http.StatusInternalServerError, err.Error())
+			}
 		}
-		body = append(b, '\n')
+		if _, err := lb.WriteString("]\n"); err != nil {
+			return tooLarge()
+		}
+		return statusCode, lb.buf.Bytes()
 	}
+}
 
+// FormatResponse serializes a Result as JSON or CSV, optionally prepending the
+// exact 16-byte Nagios/MK-Livestatus fixed16 header: fmt.Sprintf("%3d %11d\n", statusCode, len(body)).
+// Responses exceeding maxResponseBytes (32 MiB) return Livestatus status 413.
+func FormatResponse(res Result, format string, fixed16 bool) []byte {
+	statusCode, body := formatResponseParts(res, format)
 	return wrapFixed16(statusCode, body, fixed16)
+}
+
+func formatErrorParts(statusCode int, msg string) (int, []byte) {
+	if statusCode == 0 {
+		statusCode = http.StatusInternalServerError
+	}
+	return statusCode, []byte(strings.TrimRight(msg, "\r\n") + "\n")
 }
 
 // FormatError formats an error message with an optional 16-byte fixed16 status header.
 func FormatError(statusCode int, msg string, fixed16 bool) []byte {
-	if statusCode == 0 {
-		statusCode = http.StatusInternalServerError
-	}
-	body := []byte(strings.TrimRight(msg, "\r\n") + "\n")
-	return wrapFixed16(statusCode, body, fixed16)
+	code, body := formatErrorParts(statusCode, msg)
+	return wrapFixed16(code, body, fixed16)
 }
 
 func wrapFixed16(statusCode int, body []byte, fixed16 bool) []byte {

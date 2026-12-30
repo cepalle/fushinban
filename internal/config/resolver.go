@@ -28,7 +28,6 @@ type ValidationResult struct {
 // CompiledConfig across standalone objects, hosts, services, extinfo overlays,
 // and relational definitions (dependencies and escalations).
 type objectBuilder struct {
-	raw          *RawConfig
 	cfg          *CompiledConfig
 	intervalUnit time.Duration
 	defaultTP    string
@@ -50,12 +49,27 @@ type objectBuilder struct {
 	targetIdx          *hostTargetIndex
 }
 
-func buildObjects(raw *RawConfig, blocks []*RawBlock) (*CompiledConfig, []ValidationIssue, []ValidationIssue) {
-	b := newObjectBuilder(raw)
+func extractHostTemplates(blocks []*RawBlock) map[string]bool {
+	templates := make(map[string]bool)
+	for _, blk := range blocks {
+		if blk.Type == "host" {
+			if tname := getStr(blk, "name"); tname != "" {
+				templates[tname] = true
+			}
+		}
+	}
+	return templates
+}
+
+func buildObjectsWithTemplates(raw *RawConfig, blocks []*RawBlock, hostTemplates map[string]bool) (*CompiledConfig, []ValidationIssue, []ValidationIssue) {
+	b := newObjectBuilder(raw, hostTemplates)
 	return b.build(blocks)
 }
 
-func newObjectBuilder(raw *RawConfig) *objectBuilder {
+func newObjectBuilder(raw *RawConfig, hostTemplates map[string]bool) *objectBuilder {
+	if hostTemplates == nil {
+		hostTemplates = extractHostTemplates(raw.Blocks)
+	}
 	cfg := &CompiledConfig{
 		Source:                 raw.Source,
 		IntervalLength:         1,
@@ -75,12 +89,11 @@ func newObjectBuilder(raw *RawConfig) *objectBuilder {
 		BIMods:                 make(map[string]domain.BusinessImpactModulation),
 		MacroMods:              make(map[string]domain.MacroModulation),
 		Triggers:               make(map[string]domain.Trigger),
-		HostTemplates:          make(map[string]bool),
+		HostTemplates:          hostTemplates,
 		HostInheritedTemplates: make(map[string]map[string]bool),
 	}
 
 	b := &objectBuilder{
-		raw:                raw,
 		cfg:                cfg,
 		intervalUnit:       time.Second,
 		seenDiscoveryRules: make(map[string]bool),
@@ -98,15 +111,6 @@ func newObjectBuilder(raw *RawConfig) *objectBuilder {
 		})
 	}
 
-	// Record all declared host template names from raw blocks before template stripping.
-	for _, blk := range raw.Blocks {
-		if blk.Type == "host" {
-			if tname := getStr(blk, "name"); tname != "" {
-				cfg.HostTemplates[tname] = true
-			}
-		}
-	}
-
 	return b
 }
 
@@ -117,18 +121,29 @@ func (b *objectBuilder) build(blocks []*RawBlock) (*CompiledConfig, []Validation
 
 	// Pass 2: Hosts, bidirectional group memberships, and parent-based host realm inheritance.
 	b.buildHosts()
+	b.hostBlocks = nil
 
-	// Pre-index hosts & inherited templates once for O(1)/O(|matched|) target expansion.
+	// Pre-index hosts & inherited templates once for O(1)/O(|matched|) target expansion,
+	// then immediately release HostInheritedTemplates so compiled configs don't retain per-host template maps.
 	b.targetIdx = newHostTargetIndex(b.cfg)
+	b.cfg.HostInheritedTemplates = nil
 
 	// Pass 3: Services (target expansion, duplicate_foreach, bp_rule, servicegroup linking).
 	b.buildServices()
+	b.svcBlocks = nil
 
 	// Pass 3.5: Non-destructive hostextinfo / serviceextinfo metadata overlays.
 	b.applyExtInfo()
+	b.hostExtBlocks = nil
+	b.svcExtBlocks = nil
 
 	// Pass 4: Dependencies and escalations.
 	b.buildRelations()
+	b.hdepBlocks = nil
+	b.sdepBlocks = nil
+	b.hescBlocks = nil
+	b.sescBlocks = nil
+	b.targetIdx = nil
 
 	return b.cfg, b.issues, b.warns
 }

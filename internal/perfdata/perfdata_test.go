@@ -5,7 +5,10 @@ package perfdata
 import (
 	"encoding/json"
 	"math"
+	"runtime"
+	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestSplitOutputAndParse(t *testing.T) {
@@ -206,5 +209,93 @@ func TestCheckRange(t *testing.T) {
 	}
 	if _, err := CheckRange("10:20", math.NaN()); err == nil {
 		t.Fatal("CheckRange with NaN value expected error, got nil")
+	}
+}
+
+func stringPinsStdout(s, stdout string) bool {
+	if len(s) == 0 || len(stdout) == 0 {
+		return false
+	}
+	sp := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+	bp := uintptr(unsafe.Pointer(unsafe.StringData(stdout)))
+	return sp >= bp && sp < bp+uintptr(len(stdout))
+}
+
+func TestSplitOutput_DetachesSubstringsFromLargeStdout(t *testing.T) {
+	cases := []struct {
+		name           string
+		stdout         string
+		wantOut        string
+		wantLongPrefix string
+		wantMetrics    int
+	}{
+		{
+			name:           "multiline huge longOutput with single perf part",
+			stdout:         "OK - HTTP 200 | 'resp time'=12.5ms;@50:100;500;0;1000\n" + strings.Repeat("diagnostic detail line\n", 4000),
+			wantOut:        "OK - HTTP 200",
+			wantLongPrefix: "diagnostic detail line",
+			wantMetrics:    1,
+		},
+		{
+			name:           "multiline single-line longOutput with huge perfdata",
+			stdout:         "OK - brief | a=1ms;5;10\nSingle detail line\n| " + strings.Repeat("b=2ms;5;10 ", 2000),
+			wantOut:        "OK - brief",
+			wantLongPrefix: "Single detail line",
+			wantMetrics:    2001,
+		},
+		{
+			name:           "multiline huge first line with tiny single-line longOutput and perfdata",
+			stdout:         "OK - " + strings.Repeat("X", 4096) + " | lat=42ms;50;100\nshort detail",
+			wantOut:        "OK - " + strings.Repeat("X", 4096),
+			wantLongPrefix: "short detail",
+			wantMetrics:    1,
+		},
+		{
+			name:        "single-line huge perfdata detaches short output",
+			stdout:      "OK - brief | " + strings.Repeat("m=1ms;5;10 ", 500),
+			wantOut:     "OK - brief",
+			wantMetrics: 500,
+		},
+		{
+			name:        "single-line huge output detaches short perfdata and metrics",
+			stdout:      "OK - " + strings.Repeat("Y", 4096) + " | lat=9.5ms;@10:20;50",
+			wantOut:     "OK - " + strings.Repeat("Y", 4096),
+			wantMetrics: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, longOut, perfRaw, metrics := SplitOutput(tc.stdout)
+			if out != tc.wantOut {
+				t.Fatalf("output mismatch: got len=%d want len=%d", len(out), len(tc.wantOut))
+			}
+			if tc.wantLongPrefix != "" && !strings.HasPrefix(longOut, tc.wantLongPrefix) {
+				t.Fatalf("longOutput = %q, want prefix %q", longOut, tc.wantLongPrefix)
+			}
+			if len(metrics) != tc.wantMetrics {
+				t.Fatalf("metrics count = %d, want %d", len(metrics), tc.wantMetrics)
+			}
+			isMultiline := strings.Contains(tc.stdout, "\n")
+			if len(tc.stdout) > len(out)+64 && stringPinsStdout(out, tc.stdout) {
+				t.Errorf("output pins large stdout buffer")
+			}
+			if longOut != "" && (len(tc.stdout) > len(out)+64 || len(tc.stdout) > len(longOut)+64) && stringPinsStdout(longOut, tc.stdout) {
+				t.Errorf("longOutput pins large stdout buffer")
+			}
+			expectPerfDetached := len(tc.stdout) > len(perfRaw)+64 || (isMultiline && len(tc.stdout) > len(out)+64)
+			if perfRaw != "" && expectPerfDetached && stringPinsStdout(perfRaw, tc.stdout) {
+				t.Errorf("perfRaw pins large stdout buffer")
+			}
+			if expectPerfDetached {
+				for i, m := range metrics {
+					if stringPinsStdout(m.Label, tc.stdout) || stringPinsStdout(m.UOM, tc.stdout) ||
+						stringPinsStdout(m.WarnRaw, tc.stdout) || stringPinsStdout(m.CritRaw, tc.stdout) {
+						t.Fatalf("metric[%d] (%+v) pins large stdout buffer", i, m)
+					}
+				}
+			}
+			runtime.KeepAlive(tc.stdout)
+		})
 	}
 }

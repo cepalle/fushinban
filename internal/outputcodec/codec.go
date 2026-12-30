@@ -40,8 +40,10 @@ const (
 	DefaultMaxRawDictBytes = 128 << 10
 	// DefaultMaxCachedDicts caps the number of LRU-cached encoder/decoder dictionary entries.
 	DefaultMaxCachedDicts = 256
+	// DefaultMaxCachedEncoders caps the number of live per-dictionary Zstd encoders retained in LRU.
+	DefaultMaxCachedEncoders = 32
 	// DefaultMaxFamilies caps the number of active/tracked dictionary families globally.
-	DefaultMaxFamilies = 512
+	DefaultMaxFamilies = DefaultMaxCachedDicts
 	// DefaultMaxSampleBufferBytes caps memory used across all per-family training reservoirs.
 	DefaultMaxSampleBufferBytes = 16 << 20
 	// DefaultDictMaxAge triggers background re-training rotation for aging dictionaries.
@@ -119,23 +121,13 @@ type CodecOptions struct {
 	TrainMinSamples      int
 	TrainMaxSamples      int
 	MaxCachedDicts       int
+	MaxCachedEncoders    int
 	MaxFamilies          int
 	MaxSampleBufferBytes int
 	RetrainCooldown      time.Duration
 	EncoderConcurrency   int
 	DecoderConcurrency   int
 	DictMaxAge           time.Duration
-}
-
-func defaultDictConcurrency() int {
-	n := runtime.GOMAXPROCS(0) / 2
-	if n < 2 {
-		return 2
-	}
-	if n > 8 {
-		return 8
-	}
-	return n
 }
 
 func (o CodecOptions) withDefaults() CodecOptions {
@@ -151,8 +143,17 @@ func (o CodecOptions) withDefaults() CodecOptions {
 	if o.MaxCachedDicts <= 0 {
 		o.MaxCachedDicts = DefaultMaxCachedDicts
 	}
+	if o.MaxCachedEncoders <= 0 {
+		o.MaxCachedEncoders = DefaultMaxCachedEncoders
+	}
+	if o.MaxCachedEncoders > o.MaxCachedDicts {
+		o.MaxCachedEncoders = o.MaxCachedDicts
+	}
 	if o.MaxFamilies <= 0 {
-		o.MaxFamilies = DefaultMaxFamilies
+		o.MaxFamilies = min(DefaultMaxFamilies, o.MaxCachedDicts)
+	}
+	if o.MaxFamilies > o.MaxCachedDicts {
+		o.MaxFamilies = o.MaxCachedDicts
 	}
 	if o.MaxSampleBufferBytes <= 0 {
 		o.MaxSampleBufferBytes = DefaultMaxSampleBufferBytes
@@ -161,10 +162,10 @@ func (o CodecOptions) withDefaults() CodecOptions {
 		o.RetrainCooldown = defaultRetrainCooldown
 	}
 	if o.EncoderConcurrency <= 0 {
-		o.EncoderConcurrency = defaultDictConcurrency()
+		o.EncoderConcurrency = 1
 	}
 	if o.DecoderConcurrency <= 0 {
-		o.DecoderConcurrency = defaultDictConcurrency()
+		o.DecoderConcurrency = 1
 	}
 	if o.DictMaxAge <= 0 {
 		o.DictMaxAge = DefaultDictMaxAge
@@ -172,10 +173,27 @@ func (o CodecOptions) withDefaults() CodecOptions {
 	return o
 }
 
+type activeEncoder struct {
+	enc       *zstd.Encoder
+	refs      atomic.Int64 // 1 owned by cachedDict.enc slot (when cached) + 1 per in-flight Encode
+	closeOnce sync.Once
+}
+
+func (a *activeEncoder) release() {
+	if a.refs.Add(-1) == 0 {
+		a.closeOnce.Do(func() {
+			if a.enc != nil {
+				a.enc.Close()
+			}
+		})
+	}
+}
+
 type cachedDict struct {
 	dict             Dictionary // immutable after creation; LastUsedAt read from lastUsedUnixNano
 	lastUsedUnixNano atomic.Int64
 	lastAccessSeq    atomic.Uint64
+	lastEncSeq       atomic.Uint64
 	encodeCount      atomic.Uint64
 	driftFails       atomic.Int32
 	touched          atomic.Bool
@@ -183,36 +201,21 @@ type cachedDict struct {
 	evicted          atomic.Bool
 	closeOnce        sync.Once
 
-	encMu sync.Mutex
-	enc   atomic.Pointer[zstd.Encoder] // lazily allocated on first Encode
+	encBuildMu sync.Mutex     // serializes cold encoder creation for this entry
+	encMu      sync.Mutex     // protects enc (lock order: encBuildMu -> encCacheMu -> encMu)
+	enc        *activeEncoder // lazily allocated on first Encode, LRU-bounded by MaxCachedEncoders
 
 	dec *zstd.Decoder
-}
-
-func (e *cachedDict) getOrCreateEncoder(encConc int) (*zstd.Encoder, error) {
-	if enc := e.enc.Load(); enc != nil {
-		return enc, nil
-	}
-	e.encMu.Lock()
-	defer e.encMu.Unlock()
-	if enc := e.enc.Load(); enc != nil {
-		return enc, nil
-	}
-	enc, err := newDictEncoder(e.dict, encConc)
-	if err != nil {
-		return nil, err
-	}
-	e.enc.Store(enc)
-	return enc, nil
 }
 
 func (e *cachedDict) closeResources() {
 	e.closeOnce.Do(func() {
 		e.encMu.Lock()
-		enc := e.enc.Swap(nil)
+		ae := e.enc
+		e.enc = nil
 		e.encMu.Unlock()
-		if enc != nil {
-			enc.Close()
+		if ae != nil {
+			ae.release()
 		}
 		if e.dec != nil {
 			e.dec.Close()
@@ -228,6 +231,8 @@ func (e *cachedDict) snapshot() Dictionary {
 	return cp
 }
 
+// Codec provides concurrency-safe Zstd compression and decompression using per-family
+// shared dictionaries, bounded LRU caching, lazy bounded encoder allocation, drift detection,
 // singleflight lazy loading, and bounded sample collection.
 type Codec struct {
 	opts CodecOptions
@@ -248,6 +253,10 @@ type Codec struct {
 	samples             map[string]*sampleState
 	sampleBufferBytes   int
 
+	encCacheMu   sync.Mutex
+	activeEncs   map[*cachedDict]struct{}
+	encAccessSeq atomic.Uint64
+
 	sf singleflight.Group
 
 	statEncodeDictHits   atomic.Int64
@@ -267,8 +276,8 @@ type Codec struct {
 // NewCodec creates a Codec configured with opts.
 func NewCodec(opts CodecOptions) (*Codec, error) {
 	opts = opts.withDefaults()
-	sEncConc := min(max(runtime.GOMAXPROCS(0), 2), 8)
-	enc, err := zstd.NewWriter(nil, newRuntimeEncoderOptions(zstd.WithEncoderConcurrency(sEncConc))...)
+	sConc := min(max(runtime.GOMAXPROCS(0), 2), 8)
+	enc, err := zstd.NewWriter(nil, newRuntimeEncoderOptions(zstd.WithEncoderConcurrency(sConc))...)
 	if err != nil {
 		return nil, fmt.Errorf("create standalone zstd encoder: %w", err)
 	}
@@ -276,7 +285,7 @@ func NewCodec(opts CodecOptions) (*Codec, error) {
 		zstd.WithDecoderMaxWindow(MaxDecompressedBytes),
 		zstd.WithDecoderMaxMemory(MaxDecompressedBytes),
 		zstd.WithDecoderLowmem(true),
-		zstd.WithDecoderConcurrency(opts.DecoderConcurrency),
+		zstd.WithDecoderConcurrency(sConc),
 	)
 	if err != nil {
 		enc.Close()
@@ -292,6 +301,7 @@ func NewCodec(opts CodecOptions) (*Codec, error) {
 		familyCreatedAt: make(map[string]time.Time),
 		familyRetrain:   make(map[string]bool),
 		samples:         make(map[string]*sampleState),
+		activeEncs:      make(map[*cachedDict]struct{}),
 	}, nil
 }
 
@@ -367,7 +377,7 @@ func (c *Codec) Close() {
 		c.closeStandaloneOnce()
 	}
 	for _, entry := range toClose {
-		entry.closeResources()
+		c.closeEntry(entry)
 	}
 }
 
@@ -453,6 +463,7 @@ func (c *Codec) register(d Dictionary, updateActive, forceActive, borrow bool) (
 		if c.familyActive[existing.dict.FamilyKey] == existing.dict.ID {
 			delete(c.familyActive, existing.dict.FamilyKey)
 			delete(c.familyCreatedAt, existing.dict.FamilyKey)
+			delete(c.familyRetrain, existing.dict.FamilyKey)
 		}
 		if existing.refs.Load() == 0 {
 			evicted = append(evicted, existing)
@@ -477,6 +488,9 @@ func (c *Codec) register(d Dictionary, updateActive, forceActive, borrow bool) (
 		var victim *cachedDict
 		var victimSeq uint64
 		for _, cand := range c.cache {
+			if cand == entry {
+				continue
+			}
 			seq := cand.lastAccessSeq.Load()
 			if victim == nil || seq < victimSeq || (seq == victimSeq && cand.dict.ID < victim.dict.ID) {
 				victim = cand
@@ -492,6 +506,9 @@ func (c *Codec) register(d Dictionary, updateActive, forceActive, borrow bool) (
 		if c.familyActive[victim.dict.FamilyKey] == victim.dict.ID {
 			delete(c.familyActive, victim.dict.FamilyKey)
 			delete(c.familyCreatedAt, victim.dict.FamilyKey)
+			delete(c.familyRetrain, victim.dict.FamilyKey)
+			// Apply cooldown to LRU-evicted active families to prevent immediate retrain thrash.
+			c.applyEvictionCooldownLocked(victim.dict.FamilyKey, now)
 		}
 		if victim.refs.Load() == 0 {
 			evicted = append(evicted, victim)
@@ -500,7 +517,7 @@ func (c *Codec) register(d Dictionary, updateActive, forceActive, borrow bool) (
 	c.mu.Unlock()
 
 	for _, old := range evicted {
-		old.closeResources()
+		c.closeEntry(old)
 	}
 	return entry, nil
 }
@@ -569,6 +586,7 @@ func (c *Codec) ReconcileDictionaries(dicts []Dictionary, pinnedIDs map[int32]st
 		if c.familyActive[entry.dict.FamilyKey] == id {
 			delete(c.familyActive, entry.dict.FamilyKey)
 			delete(c.familyCreatedAt, entry.dict.FamilyKey)
+			delete(c.familyRetrain, entry.dict.FamilyKey)
 		}
 		if _, pinned := pinnedIDs[id]; pinned {
 			continue
@@ -582,7 +600,7 @@ func (c *Codec) ReconcileDictionaries(dicts []Dictionary, pinnedIDs map[int32]st
 	}
 	c.mu.Unlock()
 	for _, old := range toEvict {
-		old.closeResources()
+		c.closeEntry(old)
 	}
 
 	for _, d := range ordered {
@@ -617,6 +635,7 @@ func (c *Codec) EvictDictionary(dictID int32) {
 		if c.familyActive[entry.dict.FamilyKey] == dictID {
 			delete(c.familyActive, entry.dict.FamilyKey)
 			delete(c.familyCreatedAt, entry.dict.FamilyKey)
+			delete(c.familyRetrain, entry.dict.FamilyKey)
 		}
 		if entry.refs.Load() == 0 {
 			old = entry
@@ -624,7 +643,7 @@ func (c *Codec) EvictDictionary(dictID int32) {
 	}
 	c.mu.Unlock()
 	if old != nil {
-		old.closeResources()
+		c.closeEntry(old)
 	}
 }
 
@@ -720,7 +739,10 @@ func (c *Codec) NeedsSample(familyKey string) bool {
 			return false
 		}
 	}
-	return c.sampleBufferBytes < c.opts.MaxSampleBufferBytes
+	if c.sampleBufferBytes < c.opts.MaxSampleBufferBytes {
+		return true
+	}
+	return c.hasEvictableStaleReservoirLocked(familyKey, now)
 }
 
 // ListDictionaries returns cloned snapshots of all currently cached dictionaries (most-recently-used first).
@@ -777,8 +799,134 @@ func (c *Codec) borrowDict(dictID int32) *cachedDict {
 
 func (c *Codec) releaseDict(entry *cachedDict) {
 	if entry.refs.Add(-1) == 0 && entry.evicted.Load() {
-		entry.closeResources()
+		c.closeEntry(entry)
 	}
+}
+
+func (c *Codec) closeEntry(entry *cachedDict) {
+	c.encCacheMu.Lock()
+	delete(c.activeEncs, entry)
+	entry.encMu.Lock()
+	ae := entry.enc
+	entry.enc = nil
+	entry.encMu.Unlock()
+	c.encCacheMu.Unlock()
+	if ae != nil {
+		ae.release()
+	}
+	entry.closeResources()
+}
+
+func (c *Codec) activeEncoderCount() int {
+	c.encCacheMu.Lock()
+	n := len(c.activeEncs)
+	c.encCacheMu.Unlock()
+	return n
+}
+
+func (c *Codec) acquireEncoder(entry *cachedDict) (*activeEncoder, error) {
+	// Fast path: encoder already cached on entry.
+	entry.encMu.Lock()
+	if ae := entry.enc; ae != nil {
+		ae.refs.Add(1)
+		entry.lastEncSeq.Store(c.encAccessSeq.Add(1))
+		entry.encMu.Unlock()
+		return ae, nil
+	}
+	entry.encMu.Unlock()
+
+	// Slow path: serialize per-entry encoder creation outside encCacheMu.
+	entry.encBuildMu.Lock()
+	defer entry.encBuildMu.Unlock()
+
+	entry.encMu.Lock()
+	if ae := entry.enc; ae != nil {
+		ae.refs.Add(1)
+		entry.lastEncSeq.Store(c.encAccessSeq.Add(1))
+		entry.encMu.Unlock()
+		return ae, nil
+	}
+	entry.encMu.Unlock()
+
+	enc, err := newDictEncoder(entry.dict, c.opts.EncoderConcurrency)
+	if err != nil {
+		return nil, err
+	}
+	ae := &activeEncoder{enc: enc}
+
+	var toRelease []*activeEncoder
+	c.encCacheMu.Lock()
+	if entry.evicted.Load() {
+		c.encCacheMu.Unlock()
+		ae.refs.Store(1) // uncached one-shot lease; closed when caller calls release()
+		return ae, nil
+	}
+	ae.refs.Store(2) // 1 owned by entry.enc + 1 leased to caller
+	entry.encMu.Lock()
+	entry.enc = ae
+	entry.lastEncSeq.Store(c.encAccessSeq.Add(1))
+	entry.encMu.Unlock()
+	c.activeEncs[entry] = struct{}{}
+
+	for len(c.activeEncs) > c.opts.MaxCachedEncoders {
+		var (
+			idleVictim *cachedDict
+			idleSeq    uint64
+			busyVictim *cachedDict
+			busySeq    uint64
+		)
+		for cand := range c.activeEncs {
+			if cand == entry {
+				continue
+			}
+			cand.encMu.Lock()
+			cae := cand.enc
+			if cae == nil {
+				cand.encMu.Unlock()
+				delete(c.activeEncs, cand)
+				continue
+			}
+			idle := cae.refs.Load() == 1
+			cand.encMu.Unlock()
+
+			seq := cand.lastEncSeq.Load()
+			if idle {
+				if idleVictim == nil || seq < idleSeq || (seq == idleSeq && cand.dict.ID < idleVictim.dict.ID) {
+					idleVictim = cand
+					idleSeq = seq
+				}
+			} else {
+				if busyVictim == nil || seq < busySeq || (seq == busySeq && cand.dict.ID < busyVictim.dict.ID) {
+					busyVictim = cand
+					busySeq = seq
+				}
+			}
+		}
+		if len(c.activeEncs) <= c.opts.MaxCachedEncoders {
+			break
+		}
+		victim := idleVictim
+		if victim == nil {
+			victim = busyVictim
+		}
+		if victim == nil {
+			break
+		}
+		delete(c.activeEncs, victim)
+		victim.encMu.Lock()
+		detached := victim.enc
+		victim.enc = nil
+		victim.encMu.Unlock()
+		if detached != nil {
+			toRelease = append(toRelease, detached)
+		}
+	}
+	c.encCacheMu.Unlock()
+
+	for _, detached := range toRelease {
+		detached.release()
+	}
+	return ae, nil
 }
 
 func (c *Codec) borrowStandalone() (*zstd.Encoder, *zstd.Decoder) {
@@ -840,12 +988,13 @@ func (c *Codec) Encode(familyKey, plaintext string) (dictID int32, compressed []
 	}
 
 	if entry != nil {
-		enc, err := entry.getOrCreateEncoder(c.opts.EncoderConcurrency)
+		ae, err := c.acquireEncoder(entry)
 		if err == nil {
 			scratchPtr := acquireScratch()
-			out := enc.EncodeAll(src, (*scratchPtr)[:0])
+			out := ae.enc.EncodeAll(src, (*scratchPtr)[:0])
 			*scratchPtr = out
 			outLen := len(out)
+			ae.release()
 
 			// Periodic drift probe: compare against standalone Zstd every driftProbeInterval encodes.
 			cnt := entry.encodeCount.Add(1)
@@ -921,7 +1070,7 @@ func (c *Codec) markFamilyRetrain(familyKey string) {
 		return
 	}
 	c.mu.Lock()
-	if !c.closed && !c.familyRetrain[familyKey] {
+	if !c.closed && c.familyActive[familyKey] != 0 && !c.familyRetrain[familyKey] {
 		c.familyRetrain[familyKey] = true
 		c.statDriftRetrains.Add(1)
 	}
@@ -1060,6 +1209,3 @@ func (c *Codec) loadDict(ctx context.Context, dictID int32) (*cachedDict, error)
 		return c.register(d, false, false, true)
 	}
 }
-
-// RecordSample redacts secrets and records plaintext in the bounded per-family training reservoir.
-// When enough distinct samples are collected, it returns cloned samples and shouldTrain=true,

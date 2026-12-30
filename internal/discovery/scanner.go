@@ -45,6 +45,8 @@ const (
 	maxConcurrency = 32
 	// maxHTTPBodyBytes bounds HTTP body reads when extracting <title>.
 	maxHTTPBodyBytes = 64 * 1024
+	// maxBannerPatternLen caps regex compilation length for rule MatchesBanner patterns.
+	maxBannerPatternLen = 256
 )
 
 // ErrScanConcurrencyLimit is returned when the bounded concurrent-scan semaphore is saturated.
@@ -105,9 +107,11 @@ var (
 		10250: true,
 		27017: true,
 	}
-	titleTagRe   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	whitespaceRe = regexp.MustCompile(`\s+`)
-	hostnameRe   = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+	titleTagRe       = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	whitespaceRe     = regexp.MustCompile(`\s+`)
+	hostnameRe       = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+	hostAddrReplacer = strings.NewReplacer(".", "-", ":", "-")
+	cfgTextReplacer  = strings.NewReplacer(";", "", "#", "", "{", "", "}", "", "\r", "", "\n", "", `\`, "")
 
 	defaultScanner = NewScanner(ScannerOptions{})
 )
@@ -431,6 +435,7 @@ enqueue:
 	}
 
 	// Post-process discovered hosts: HTTP title/Server banner probe + rule matching.
+	compiledRules := compileDiscoveryRules(req.Rules)
 	discovered := make([]discoveredHost, 0)
 	var discMu sync.Mutex
 	sem := make(chan struct{}, maxConcurrency)
@@ -457,7 +462,7 @@ enqueue:
 				OpenPorts: open,
 				HTTPTitle: title,
 			}
-			realm := applyRules(&res, banner, req.Rules)
+			realm := applyCompiledRules(&res, banner, compiledRules)
 
 			discMu.Lock()
 			discovered = append(discovered, discoveredHost{result: res, realm: realm, httpPort: httpPort})
@@ -630,14 +635,52 @@ func resolveHostname(ctx context.Context, target string) string {
 			return clean
 		}
 	}
-	replacer := strings.NewReplacer(".", "-", ":", "-")
-	return "host-" + replacer.Replace(target)
+	return "host-" + hostAddrReplacer.Replace(target)
+}
+
+type compiledDiscoveryRule struct {
+	rule        domain.DiscoveryRule
+	bannerLower string
+	bannerRe    *regexp.Regexp
+}
+
+func compileDiscoveryRules(rules []domain.DiscoveryRule) []compiledDiscoveryRule {
+	if len(rules) == 0 {
+		return nil
+	}
+	compiled := make([]compiledDiscoveryRule, 0, len(rules))
+	for _, rule := range rules {
+		wantBanner := strings.TrimSpace(rule.MatchesBanner)
+		if len(rule.MatchesPorts) == 0 && wantBanner == "" {
+			continue
+		}
+		cr := compiledDiscoveryRule{
+			rule:        rule,
+			bannerLower: strings.ToLower(wantBanner),
+		}
+		if wantBanner != "" && len(wantBanner) <= maxBannerPatternLen {
+			if re, err := regexp.Compile("(?i)" + wantBanner); err == nil {
+				cr.bannerRe = re
+			}
+		}
+		compiled = append(compiled, cr)
+	}
+	return compiled
 }
 
 func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.DiscoveryRule) string {
+	return applyCompiledRules(res, banner, compileDiscoveryRules(rules))
+}
+
+func applyCompiledRules(res *domain.DiscoveryHostResult, banner string, rules []compiledDiscoveryRule) string {
 	openSet := make(map[int]bool, len(res.OpenPorts))
 	for _, p := range res.OpenPorts {
 		openSet[p] = true
+	}
+
+	var bannerLower string
+	if banner != "" {
+		bannerLower = strings.ToLower(banner)
 	}
 
 	seenRules := make(map[string]bool)
@@ -645,10 +688,8 @@ func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.D
 	seenSvcs := make(map[string]bool)
 	var realm string
 
-	for _, rule := range rules {
-		if len(rule.MatchesPorts) == 0 && strings.TrimSpace(rule.MatchesBanner) == "" {
-			continue
-		}
+	for _, cr := range rules {
+		rule := cr.rule
 		if len(rule.MatchesPorts) > 0 {
 			portMatched := false
 			for _, p := range rule.MatchesPorts {
@@ -661,8 +702,8 @@ func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.D
 				continue
 			}
 		}
-		if wantBanner := strings.TrimSpace(rule.MatchesBanner); wantBanner != "" {
-			if !bannerMatches(banner, wantBanner) {
+		if cr.bannerLower != "" {
+			if !strings.Contains(bannerLower, cr.bannerLower) && (cr.bannerRe == nil || !cr.bannerRe.MatchString(banner)) {
 				continue
 			}
 		}
@@ -706,16 +747,6 @@ func applyRules(res *domain.DiscoveryHostResult, banner string, rules []domain.D
 		}
 	}
 	return realm
-}
-
-// bannerMatches compares the HTTP title and Server header with a rule, ignoring case. The pattern is
-// plain text or a regular expression, such as "nginx|storefront".
-func bannerMatches(banner, pattern string) bool {
-	if strings.Contains(strings.ToLower(banner), strings.ToLower(pattern)) {
-		return true
-	}
-	re, err := regexp.Compile("(?i)" + pattern)
-	return err == nil && re.MatchString(banner)
 }
 
 func defaultServiceName(port int) string {
@@ -778,7 +809,7 @@ func renderNagiosCfg(targets string, hosts []discoveredHost, omitDefaults bool) 
 		}
 		hostTplSet[tpl] = true
 
-		ipSuffix := strings.NewReplacer(".", "-", ":", "-").Replace(h.Address)
+		ipSuffix := hostAddrReplacer.Replace(h.Address)
 		hostName := sanitizeHostName(h.Hostname)
 		if hostName == "" {
 			hostName = "host-" + ipSuffix
@@ -1029,8 +1060,7 @@ func cleanDisplayText(s string, maxLen int) string {
 	s = whitespaceRe.ReplaceAllString(strings.TrimSpace(s), " ")
 	// Strip characters that carry syntactic meaning in Nagios .cfg files
 	// (comments, blocks, newlines, and backslash line continuations).
-	replacer := strings.NewReplacer(";", "", "#", "", "{", "", "}", "", "\r", "", "\n", "", `\`, "")
-	s = strings.TrimSpace(replacer.Replace(s))
+	s = strings.TrimSpace(cfgTextReplacer.Replace(s))
 	if maxLen > 0 && len(s) > maxLen {
 		cut := maxLen
 		for cut > 0 && !utf8.RuneStart(s[cut]) {

@@ -63,6 +63,9 @@ func (d *Daemon) LeaseChecksForRealm(pollerName, realm string, max int) []domain
 			heapIdx:    -1,
 		}
 		d.inflight[req.ID] = lease
+		if n := len(d.inflight); n > d.inflightPeak {
+			d.inflightPeak = n
+		}
 		heap.Push(&d.inflightHeap, lease)
 		out = append(out, req)
 	}

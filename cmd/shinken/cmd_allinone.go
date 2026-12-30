@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 
 	"github.com/cepalle/shinken-go/internal/daemon/cluster"
 	"github.com/cepalle/shinken-go/internal/netguard"
@@ -30,6 +31,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	retCfg := addRetentionFlags(fs)
 	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "poller worker count")
 	plugCfg := addPluginExecutionFlags(fs)
+	pprofCfg := addPprofFlags(fs)
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
@@ -72,6 +74,10 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if _, err := dbCfg.openOptions(dbRoleAllInOne, !*outputMut); err != nil {
 		return err
 	}
+	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
+		return err
+	}
+	applyRuntimeMemLimit(logger)
 	var notifierNetPolicy *netguard.Policy
 	if notifierConfigured {
 		notifierNetPolicy = &notifierPolicy
@@ -108,7 +114,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		EnabledModules:             enabledModules,
 		ModuleConfigs:              moduleConfigs,
 		ReadOnlyConfig:             *readOnlyCfg,
-		RetentionPolicy:            retCfg.Policy(),
+		RetentionPolicy:            retCfg.PolicyForStore(strings.TrimSpace(dbCfg.DatabaseURL) != ""),
 		RetentionInterval:          retCfg.Interval,
 		Version:                    version,
 		RPCBasePort:                *rpcBase,
@@ -144,23 +150,30 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		return fmt.Errorf("listen API %s: %w", apiCfg.Addr, err)
 	}
 	httpSrv := newHTTPServer(apiCfg.Addr, apiSrv.Handler(), apiTLS)
+	httpServers := []managedHTTPServer{{
+		srv: httpSrv,
+		ln:  apiLn,
+		onListen: func() {
+			logger.Info("Shinken all-in-one HTTP API listening",
+				"addr", apiCfg.Addr,
+				"tls", apiTLS != nil,
+				"config_dir", *cfgDir,
+				"livestatus_addr", aio.LivestatusAddr(),
+				"nsca_addr", nscaCfg.Addr,
+				"nsca_tls", nscaTLS != nil,
+			)
+		},
+	}}
+	if pprofSrv, err := setupPprofServer(ctx, pprofCfg, logger); err != nil {
+		_ = apiLn.Close()
+		return err
+	} else if pprofSrv != nil {
+		httpServers = append(httpServers, *pprofSrv)
+	}
 
 	return runOrderedLifecycle(
 		ctx,
-		[]managedHTTPServer{{
-			srv: httpSrv,
-			ln:  apiLn,
-			onListen: func() {
-				logger.Info("Shinken all-in-one HTTP API listening",
-					"addr", apiCfg.Addr,
-					"tls", apiTLS != nil,
-					"config_dir", *cfgDir,
-					"livestatus_addr", aio.LivestatusAddr(),
-					"nsca_addr", nscaCfg.Addr,
-					"nsca_tls", nscaTLS != nil,
-				)
-			},
-		}},
+		httpServers,
 		nil,
 		aio.Run,
 		nil,

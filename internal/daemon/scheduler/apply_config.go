@@ -336,6 +336,21 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	var commit brokCommit
 	d.mu.Lock()
 	d.brokerURLs = brokerURLs
+	if len(d.dictSyncWarnAt) > 0 {
+		if len(brokerURLs) == 0 {
+			clear(d.dictSyncWarnAt)
+		} else {
+			activeBrokers := make(map[string]struct{}, len(brokerURLs))
+			for _, u := range brokerURLs {
+				activeBrokers[u] = struct{}{}
+			}
+			for u := range d.dictSyncWarnAt {
+				if _, ok := activeBrokers[u]; !ok {
+					delete(d.dictSyncWarnAt, u)
+				}
+			}
+		}
+	}
 
 	if req.HeartbeatLeaseTTL > 0 {
 		d.heartbeatLeaseTTLNano.Store(int64(req.HeartbeatLeaseTTL))
@@ -536,12 +551,12 @@ func indexRetainedStatuses(hydrated *domain.RetentionSnapshot) (map[string]*doma
 	}
 	retainedHosts := make(map[string]*domain.HostStatus, len(hydrated.Hosts))
 	for i := range hydrated.Hosts {
-		h := hydrated.Hosts[i].Clone()
+		h := &hydrated.Hosts[i]
 		retainedHosts[h.Name] = h
 	}
 	retainedSvcs := make(map[domain.ServiceKey]*domain.ServiceStatus, len(hydrated.Services))
 	for i := range hydrated.Services {
-		s := hydrated.Services[i].Clone()
+		s := &hydrated.Services[i]
 		retainedSvcs[s.Key()] = s
 	}
 	return retainedHosts, retainedSvcs
@@ -581,8 +596,8 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.Alias = h.Alias
 			existing.Address = h.Address
 			existing.Realm = h.Realm
-			existing.HostGroups = domain.CloneStrings(h.HostGroups)
-			existing.Parents = domain.CloneStrings(h.Parents)
+			existing.HostGroups = h.HostGroups
+			existing.Parents = h.Parents
 			existing.MaxAttempts = h.MaxCheckAttempts
 			existing.BusinessImpact = h.BusinessImpact
 			existing.CheckCommand = h.CheckCommand
@@ -594,7 +609,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.IconImage = h.IconImage
 			existing.IconImageAlt = h.IconImageAlt
 			existing.Coords2D = h.Coords2D
-			existing.CustomVars = domain.CloneStringMap(h.CustomVars)
+			existing.CustomVars = h.CustomVars
 			existing.SchedulerName = d.opts.Name
 			restored := existing.UpdatedAt
 			existing.UpdatedAt = now
@@ -633,8 +648,8 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				Alias:                   h.Alias,
 				Address:                 h.Address,
 				Realm:                   h.Realm,
-				HostGroups:              domain.CloneStrings(h.HostGroups),
-				Parents:                 domain.CloneStrings(h.Parents),
+				HostGroups:              h.HostGroups,
+				Parents:                 h.Parents,
 				State:                   domain.HostPending,
 				StateType:               domain.StateSoft,
 				LastHardState:           domain.HostPending,
@@ -655,7 +670,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				IconImageAlt:            h.IconImageAlt,
 				Coords2D:                h.Coords2D,
 				SchedulerName:           d.opts.Name,
-				CustomVars:              domain.CloneStringMap(h.CustomVars),
+				CustomVars:              h.CustomVars,
 				UpdatedAt:               now,
 			}
 			fsm.ApplyInitialHostState(st, h)
@@ -687,7 +702,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 		if existing, ok := d.svcs[k]; ok {
 			existing.DisplayName = s.DisplayName
 			existing.Realm = s.Realm
-			existing.ServiceGroups = domain.CloneStrings(s.ServiceGroups)
+			existing.ServiceGroups = s.ServiceGroups
 			existing.MaxAttempts = s.MaxCheckAttempts
 			existing.BusinessImpact = s.BusinessImpact
 			existing.BPRule = s.BPRule
@@ -700,7 +715,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 			existing.IconImage = s.IconImage
 			existing.IconImageAlt = s.IconImageAlt
 			existing.Coords2D = s.Coords2D
-			existing.CustomVars = domain.CloneStringMap(s.CustomVars)
+			existing.CustomVars = s.CustomVars
 			existing.SchedulerName = d.opts.Name
 			restored := existing.UpdatedAt
 			existing.UpdatedAt = now
@@ -738,7 +753,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				Description:             s.Description,
 				DisplayName:             s.DisplayName,
 				Realm:                   s.Realm,
-				ServiceGroups:           domain.CloneStrings(s.ServiceGroups),
+				ServiceGroups:           s.ServiceGroups,
 				State:                   domain.ServicePending,
 				StateType:               domain.StateSoft,
 				LastHardState:           domain.ServicePending,
@@ -760,7 +775,7 @@ func (d *Daemon) applySliceHostsAndServicesLocked(
 				IconImageAlt:            s.IconImageAlt,
 				Coords2D:                s.Coords2D,
 				SchedulerName:           d.opts.Name,
-				CustomVars:              domain.CloneStringMap(s.CustomVars),
+				CustomVars:              s.CustomVars,
 				UpdatedAt:               now,
 			}
 			fsm.ApplyInitialServiceState(st, s)
@@ -862,6 +877,7 @@ func (d *Daemon) applyHydratedRetentionLocked(
 		// Compute active window strictly from now instead of trusting stale dt.Active.
 		dt.Active = !now.Before(dt.StartTime) && now.Before(dt.EndTime)
 		d.downtimes[dt.ID] = dt
+		d.noteDowntimesPeakLocked()
 		if dt.Active {
 			if dt.ObjectType == domain.ObjectHost {
 				hostDTDepth[dt.HostName]++
@@ -1079,6 +1095,7 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fu
 			}
 		}
 	}
+	d.shrinkLocked()
 }
 
 func (d *Daemon) rebuildActiveDowntimeIndexLocked() {

@@ -240,6 +240,9 @@ func (d *Daemon) leaseActions(ctx context.Context, req rpc.LeaseActionsRequest) 
 		entries[i] = a.entry
 		d.alerts.claiming[a.id()] = a
 	}
+	if n := len(d.alerts.claiming); n > d.alerts.claimingPeak {
+		d.alerts.claimingPeak = n
+	}
 	gen, alone := d.activeGen.Load(), d.alone
 	d.mu.Unlock()
 
@@ -305,11 +308,19 @@ func stringSet(in []string) map[string]bool {
 
 func (d *Daemon) handOverLocked(a *queuedAlert, instance string, now time.Time) domain.NotificationRequest {
 	a.entry.Request.Attempt = a.entry.Attempts
+	// Object state snapshots have already been persisted in the shared outbox (or local
+	// journal + opDispatched queue in sole-scheduler outage mode) before handover; release
+	// them immediately so in-flight alerts do not pin full HostStatus/ServiceStatus clones.
+	a.entry.HostStatus = nil
+	a.entry.ServiceStatus = nil
 	d.alerts.handed[a.id()] = &inflightAlert{
 		queuedAlert: a,
 		handedAt:    now,
 		deadline:    computeLeaseDeadline(now, a.entry.Request.Timeout),
 		instance:    instance,
+	}
+	if n := len(d.alerts.handed); n > d.alerts.handedPeak {
+		d.alerts.handedPeak = n
 	}
 	return a.entry.Request
 }

@@ -125,8 +125,69 @@ func (s *Store) insertOutboxLocked(entry store.OutboxEntry) {
 				},
 				updatedAt: cloned.CreatedAt,
 			}
+			observeMapPeak(len(s.alertLatestState), &s.peakAlertLatestState)
 		}
 	}
+	observeMapPeak(len(s.outbox), &s.peakOutbox)
+	observeMapPeak(len(s.outboxByIdemp), &s.peakOutboxByIdemp)
+	if s.opts.MaxOutboxRows > 0 && len(s.outbox) > s.opts.MaxOutboxRows {
+		s.evictExcessOutboxLocked(entry.ID)
+	}
+}
+
+// evictExcessOutboxLocked enforces MaxOutboxRows by dropping oldest closed/terminal rows first,
+// falling back to oldest overall open rows only if open rows alone exceed the cap.
+func (s *Store) evictExcessOutboxLocked(keepID string) {
+	maxRows := s.opts.MaxOutboxRows
+	if maxRows <= 0 || len(s.outbox) <= maxRows {
+		return
+	}
+	closedTarget := len(s.outbox) - maxRows
+	if maxRows >= 1000 {
+		closedTarget += maxRows / 20
+	}
+	droppedClosed := 0
+	for _, id := range s.outboxOrder {
+		if droppedClosed >= closedTarget {
+			break
+		}
+		if id == keepID {
+			continue
+		}
+		e, ok := s.outbox[id]
+		if !ok {
+			continue
+		}
+		open := e.Status == domain.OutboxPending || e.Status == domain.OutboxDispatched
+		if open {
+			continue
+		}
+		delete(s.outbox, id)
+		delete(s.outboxByIdemp, e.IdempotencyKey)
+		delete(s.outboxDispatch, id)
+		droppedClosed++
+	}
+	if len(s.outbox) > maxRows {
+		for _, id := range s.outboxOrder {
+			if len(s.outbox) <= maxRows {
+				break
+			}
+			if id == keepID {
+				continue
+			}
+			e, ok := s.outbox[id]
+			if !ok {
+				continue
+			}
+			delete(s.outbox, id)
+			delete(s.outboxByIdemp, e.IdempotencyKey)
+			delete(s.outboxDispatch, id)
+		}
+	}
+	s.outboxOrder, _ = compactSlice(s.outboxOrder, func(id string) bool {
+		_, ok := s.outbox[id]
+		return ok
+	})
 }
 
 func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries []store.OutboxEntry) (domain.OutboxClaims, error) {
@@ -176,6 +237,7 @@ func (s *Store) ClaimOutboxDispatch(ctx context.Context, ownerID string, entries
 		cur.UpdatedAt = now
 		s.outbox[p.entry.ID] = cur
 		s.outboxDispatch[p.entry.ID] = outboxDispatch{by: ownerID, at: now}
+		observeMapPeak(len(s.outboxDispatch), &s.peakOutboxDispatch)
 		claims.Granted = append(claims.Granted, p.entry.ID)
 	}
 	return claims, nil
@@ -344,16 +406,16 @@ func (s *Store) MaxFencingEpochs(ctx context.Context) (leaderEpoch, schedulerEpo
 // pruneOutboxLocked drops closed alerts and expired latest object state records last touched before cutoff.
 func (s *Store) pruneOutboxLocked(cutoff time.Time) int64 {
 	var pruned int64
-	s.outboxOrder = slices.DeleteFunc(s.outboxOrder, func(id string) bool {
+	s.outboxOrder, pruned = compactSlice(s.outboxOrder, func(id string) bool {
 		e := s.outbox[id]
 		open := e.Status == domain.OutboxPending || e.Status == domain.OutboxDispatched
 		if open || !e.UpdatedAt.Before(cutoff) {
-			return false
+			return true
 		}
 		delete(s.outbox, id)
 		delete(s.outboxByIdemp, e.IdempotencyKey)
-		pruned++
-		return true
+		delete(s.outboxDispatch, id)
+		return false
 	})
 	for k, rec := range s.alertLatestState {
 		if rec.updatedAt.Before(cutoff) {

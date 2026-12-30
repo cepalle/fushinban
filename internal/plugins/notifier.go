@@ -674,6 +674,7 @@ func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain
 	client := env.HTTPClient
 	if client == nil {
 		client = netguard.NewHTTPClient(env.Policy, defaultWebhookTimeout, false)
+		defer client.CloseIdleConnections()
 	}
 
 	for attempt := 1; ; attempt++ {

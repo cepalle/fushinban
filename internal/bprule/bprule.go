@@ -210,9 +210,13 @@ func compileNode(node Node, lookup StateLookup, seen map[NodeID]struct{}, deps *
 	switch n := node.(type) {
 	case RefNode:
 		ids := expandRef(n, lookup)
-		labels := make([]string, len(ids))
-		for i, id := range ids {
-			labels[i] = id.String()
+		nLabels := min(len(ids), maxExplParts)
+		var labels []string
+		if nLabels > 0 {
+			labels = make([]string, nLabels)
+			for i := range nLabels {
+				labels[i] = ids[i].String()
+			}
 		}
 		for _, id := range ids {
 			if _, ok := seen[id]; !ok {
@@ -404,32 +408,33 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-var explBuilderPool = sync.Pool{
+const maxPooledExplBufCap = 16 * 1024
+
+var explBufPool = sync.Pool{
 	New: func() any {
-		sb := &strings.Builder{}
-		sb.Grow(256)
-		return sb
+		b := make([]byte, 0, 256)
+		return &b
 	},
 }
 
-func writeExplBounded(sb *strings.Builder, budget *int, s string) bool {
+func writeExplBounded(buf *[]byte, budget *int, s string) bool {
 	if *budget <= 0 {
-		sb.WriteString("...")
+		*buf = append(*buf, "..."...)
 		return true
 	}
 	if len(s) > *budget {
 		keep := *budget
 		*budget = 0
 		if keep <= 3 {
-			sb.WriteString("...")
+			*buf = append(*buf, "..."...)
 			return true
 		}
-		sb.WriteString(truncateUTF8(s, keep-3))
-		sb.WriteString("...")
+		*buf = append(*buf, truncateUTF8(s, keep-3)...)
+		*buf = append(*buf, "..."...)
 		return true
 	}
 	*budget -= len(s)
-	sb.WriteString(s)
+	*buf = append(*buf, s...)
 	return false
 }
 
@@ -437,25 +442,26 @@ func evalCompiledWithExpl(n *compiledNode, lookup StateLookup, budget *int) (dom
 	if *budget <= 0 {
 		return evalCompiledState(n, lookup), "..."
 	}
-	sb := explBuilderPool.Get().(*strings.Builder)
-	sb.Reset()
-	st := evalCompiledInto(sb, n, lookup, budget)
-	out := sb.String()
-	if sb.Cap() <= 16384 {
-		explBuilderPool.Put(sb)
+	bp := explBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	st := evalCompiledInto(&buf, n, lookup, budget)
+	out := string(buf)
+	if cap(buf) <= maxPooledExplBufCap {
+		*bp = buf[:0]
+		explBufPool.Put(bp)
 	}
 	return st, out
 }
 
-func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, budget *int) domain.ServiceState {
+func evalCompiledInto(buf *[]byte, n *compiledNode, lookup StateLookup, budget *int) domain.ServiceState {
 	if *budget <= 0 {
-		sb.WriteString("...")
+		*buf = append(*buf, "..."...)
 		return evalCompiledState(n, lookup)
 	}
 	switch n.kind {
 	case cKindRef:
 		if len(n.refs) == 0 {
-			writeExplBounded(sb, budget, "no match for "+n.label)
+			writeExplBounded(buf, budget, "no match for "+n.label)
 			return domain.ServiceUnknown
 		}
 		if len(n.refs) == 1 {
@@ -464,18 +470,18 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 			lbl := n.refLabels[0]
 			if len(lbl)+1+len(stStr) <= *budget {
 				*budget -= len(lbl) + 1 + len(stStr)
-				sb.WriteString(lbl)
-				sb.WriteByte('=')
-				sb.WriteString(stStr)
+				*buf = append(*buf, lbl...)
+				*buf = append(*buf, '=')
+				*buf = append(*buf, stStr...)
 			} else {
-				writeExplBounded(sb, budget, lbl+"="+stStr)
+				writeExplBounded(buf, budget, lbl+"="+stStr)
 			}
 			return st
 		}
 		worst := domain.ServiceOK
 		truncated := false
-		var sub strings.Builder
-		sub.Grow(64)
+		var subArr [128]byte
+		sub := subArr[:0]
 		*budget -= len(n.label) + len(" -> CRITICAL ()")
 		if *budget < 0 {
 			*budget = 0
@@ -489,10 +495,10 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 				if i > 0 {
 					if *budget >= 2 {
 						*budget -= 2
-						sub.WriteString(", ")
+						sub = append(sub, ", "...)
 					} else {
 						truncated = true
-						sub.WriteString("...")
+						sub = append(sub, "..."...)
 						continue
 					}
 				}
@@ -500,9 +506,9 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 				stStr := st.String()
 				if len(lbl)+1+len(stStr) <= *budget {
 					*budget -= len(lbl) + 1 + len(stStr)
-					sub.WriteString(lbl)
-					sub.WriteByte('=')
-					sub.WriteString(stStr)
+					sub = append(sub, lbl...)
+					sub = append(sub, '=')
+					sub = append(sub, stStr...)
 				} else {
 					truncated = writeExplBounded(&sub, budget, lbl+"="+stStr)
 				}
@@ -513,7 +519,7 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 		if len(n.refs) > maxExplParts && !truncated {
 			if *budget >= 2 {
 				*budget -= 2
-				sub.WriteString(", ")
+				sub = append(sub, ", "...)
 			}
 			var tmp [32]byte
 			b := append(tmp[:0], '+')
@@ -521,21 +527,21 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 			b = append(b, " more"...)
 			writeExplBounded(&sub, budget, string(b))
 		}
-		sb.WriteString(n.label)
-		sb.WriteString(" -> ")
-		sb.WriteString(worst.String())
-		sb.WriteString(" (")
-		sb.WriteString(sub.String())
-		sb.WriteByte(')')
+		*buf = append(*buf, n.label...)
+		*buf = append(*buf, " -> "...)
+		*buf = append(*buf, worst.String()...)
+		*buf = append(*buf, " ("...)
+		*buf = append(*buf, sub...)
+		*buf = append(*buf, ')')
 		return worst
 	case cKindNot:
 		if len(n.children) == 0 {
-			writeExplBounded(sb, budget, "NOT()=UNKNOWN")
+			writeExplBounded(buf, budget, "NOT()=UNKNOWN")
 			return domain.ServiceUnknown
 		}
 		*budget -= len("NOT()=CRITICAL")
-		sb.WriteString("NOT(")
-		st := evalCompiledInto(sb, &n.children[0], lookup, budget)
+		*buf = append(*buf, "NOT("...)
+		st := evalCompiledInto(buf, &n.children[0], lookup, budget)
 		var inv domain.ServiceState
 		switch st {
 		case domain.ServiceOK:
@@ -545,22 +551,22 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 		default:
 			inv = domain.ServiceUnknown
 		}
-		sb.WriteString(")=")
-		sb.WriteString(inv.String())
+		*buf = append(*buf, ")="...)
+		*buf = append(*buf, inv.String()...)
 		return inv
 	case cKindAnd:
 		worst := domain.ServiceOK
 		*budget -= len("AND()=CRITICAL")
-		sb.WriteString("AND(")
+		*buf = append(*buf, "AND("...)
 		truncated := false
 		for i := range n.children {
 			var st domain.ServiceState
 			if i < maxExplParts && !truncated {
 				if i > 0 {
 					*budget -= len(" & ")
-					sb.WriteString(" & ")
+					*buf = append(*buf, " & "...)
 				}
-				st = evalCompiledInto(sb, &n.children[i], lookup, budget)
+				st = evalCompiledInto(buf, &n.children[i], lookup, budget)
 				if *budget <= 0 {
 					truncated = true
 				}
@@ -575,33 +581,33 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 			}
 		}
 		if len(n.children) > maxExplParts && !truncated {
-			sb.WriteString(" & ")
+			*buf = append(*buf, " & "...)
 			var tmp [32]byte
 			b := append(tmp[:0], '+')
 			b = strconv.AppendInt(b, int64(len(n.children)-maxExplParts), 10)
 			b = append(b, " more"...)
-			writeExplBounded(sb, budget, string(b))
+			writeExplBounded(buf, budget, string(b))
 		}
-		sb.WriteString(")=")
-		sb.WriteString(worst.String())
+		*buf = append(*buf, ")="...)
+		*buf = append(*buf, worst.String()...)
 		return worst
 	case cKindOr:
 		if len(n.children) == 0 {
-			writeExplBounded(sb, budget, "OR()=UNKNOWN")
+			writeExplBounded(buf, budget, "OR()=UNKNOWN")
 			return domain.ServiceUnknown
 		}
 		best := domain.ServiceCritical
 		*budget -= len("OR()=CRITICAL")
-		sb.WriteString("OR(")
+		*buf = append(*buf, "OR("...)
 		truncated := false
 		for i := range n.children {
 			var st domain.ServiceState
 			if i < maxExplParts && !truncated {
 				if i > 0 {
 					*budget -= len(" | ")
-					sb.WriteString(" | ")
+					*buf = append(*buf, " | "...)
 				}
-				st = evalCompiledInto(sb, &n.children[i], lookup, budget)
+				st = evalCompiledInto(buf, &n.children[i], lookup, budget)
 				if *budget <= 0 {
 					truncated = true
 				}
@@ -616,15 +622,15 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 			}
 		}
 		if len(n.children) > maxExplParts && !truncated {
-			sb.WriteString(" | ")
+			*buf = append(*buf, " | "...)
 			var tmp [32]byte
 			b := append(tmp[:0], '+')
 			b = strconv.AppendInt(b, int64(len(n.children)-maxExplParts), 10)
 			b = append(b, " more"...)
-			writeExplBounded(sb, budget, string(b))
+			writeExplBounded(buf, budget, string(b))
 		}
-		sb.WriteString(")=")
-		sb.WriteString(best.String())
+		*buf = append(*buf, ")="...)
+		*buf = append(*buf, best.String()...)
 		return best
 	case cKindThreshold:
 		if len(n.children) == 0 {
@@ -632,7 +638,7 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 			b := append(tmp[:0], "0 of 0 OK (need "...)
 			b = strconv.AppendInt(b, int64(n.minOK), 10)
 			b = append(b, "): []=UNKNOWN"...)
-			writeExplBounded(sb, budget, string(b))
+			writeExplBounded(buf, budget, string(b))
 			return domain.ServiceUnknown
 		}
 		okCount := 0
@@ -640,15 +646,15 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 		unknownCount := 0
 		hdrLen := 22 + len(strconv.Itoa(len(n.children)))*2 + len(strconv.Itoa(n.minOK))
 		*budget -= hdrLen
-		var sub strings.Builder
-		sub.Grow(64)
+		var subArr [128]byte
+		sub := subArr[:0]
 		truncated := false
 		for i := range n.children {
 			var st domain.ServiceState
 			if i < maxExplParts && !truncated {
 				if i > 0 {
 					*budget -= len(", ")
-					sub.WriteString(", ")
+					sub = append(sub, ", "...)
 				}
 				st = evalCompiledInto(&sub, &n.children[i], lookup, budget)
 				if *budget <= 0 {
@@ -668,7 +674,7 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 			}
 		}
 		if len(n.children) > maxExplParts && !truncated {
-			sub.WriteString(", ")
+			sub = append(sub, ", "...)
 			var tmp [32]byte
 			b := append(tmp[:0], '+')
 			b = strconv.AppendInt(b, int64(len(n.children)-maxExplParts), 10)
@@ -693,13 +699,13 @@ func evalCompiledInto(sb *strings.Builder, n *compiledNode, lookup StateLookup, 
 		b = append(b, " OK (need "...)
 		b = strconv.AppendInt(b, int64(n.minOK), 10)
 		b = append(b, "): ["...)
-		sb.Write(b)
-		sb.WriteString(sub.String())
-		sb.WriteString("]=")
-		sb.WriteString(result.String())
+		*buf = append(*buf, b...)
+		*buf = append(*buf, sub...)
+		*buf = append(*buf, "]="...)
+		*buf = append(*buf, result.String()...)
 		return result
 	default:
-		writeExplBounded(sb, budget, "unsupported bp_rule node")
+		writeExplBounded(buf, budget, "unsupported bp_rule node")
 		return domain.ServiceUnknown
 	}
 }

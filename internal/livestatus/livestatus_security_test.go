@@ -315,12 +315,13 @@ func TestExecute_LimitPushdownCtxCancelMaxScanAndViewerRedaction(t *testing.T) {
 	if spy.lastHostFilter.Limit != 2 || spy.lastHostFilter.State != "UP" {
 		t.Fatalf("expected pushed host Limit=2 State=UP, got %+v", spy.lastHostFilter)
 	}
-	// Non-exact query hint (host_name substring superset) MUST NOT push Limit.
+	// Non-exact query hint (host_name substring superset) MUST NOT push the user's Limit=1,
+	// and instead bounds the store scan at maxScanRows+1.
 	if _, err := Execute(ctx, spy, "GET services\nFilter: host_name = WEB-01\nLimit: 1\n"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.lastSvcFilter.Limit != 0 || spy.lastSvcFilter.Query != "WEB-01" {
-		t.Fatalf("expected Query=WEB-01 with Limit=0 (not pushed), got %+v", spy.lastSvcFilter)
+	if spy.lastSvcFilter.Limit != maxScanRows+1 || spy.lastSvcFilter.Query != "WEB-01" {
+		t.Fatalf("expected Query=WEB-01 with Limit=%d (bounded scan, not pushed Limit=1), got %+v", maxScanRows+1, spy.lastSvcFilter)
 	}
 
 	// 2. Cancelled context stops scan loop immediately.

@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -440,12 +441,31 @@ func writeRESPCommand(w io.Writer, parts ...string) error {
 	return err
 }
 
+const maxRESPLineBytes = 64 << 10 // 64 KiB cap on a single RESP status/header line
+
+func readRESPLine(br *bufio.Reader, maxLen int) (string, error) {
+	var line []byte
+	for {
+		frag, err := br.ReadSlice('\n')
+		if len(line)+len(frag) > maxLen {
+			return "", fmt.Errorf("RESP reply line exceeds %d bytes", maxLen)
+		}
+		line = append(line, frag...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimRight(string(line), "\r\n"), nil
+	}
+}
+
 func readRESPReply(br *bufio.Reader) (kind byte, val string, err error) {
-	line, err := br.ReadString('\n')
+	line, err := readRESPLine(br, maxRESPLineBytes)
 	if err != nil {
 		return 0, "", err
 	}
-	line = strings.TrimRight(line, "\r\n")
 	if len(line) == 0 {
 		return 0, "", fmt.Errorf("empty RESP reply")
 	}
@@ -515,7 +535,7 @@ func checkRedis(ctx context.Context, env PluginEnv, args []string) (int, string)
 		}
 		conn = tConn
 	}
-	br := bufio.NewReaderSize(conn, 8192)
+	br := bufio.NewReaderSize(io.LimitReader(conn, maxHTTPCheckBodyBytes+64<<10), 8192)
 	if *password != "" {
 		var authErr error
 		if *user != "" {

@@ -58,7 +58,7 @@ func (s *Store) ListDowntimes(ctx context.Context, hostName, serviceDesc string,
 	if len(out) > store.DefaultMaxOperationalListRows {
 		out = out[:store.DefaultMaxOperationalListRows]
 	}
-	return out, nil
+	return copySlice(out), nil
 }
 
 func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgement) error {
@@ -97,12 +97,7 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 		if activeOnly && (!a.Active || (a.ExpiresAt != nil && !a.ExpiresAt.After(now))) {
 			continue
 		}
-		cp := a
-		if a.ExpiresAt != nil {
-			t := *a.ExpiresAt
-			cp.ExpiresAt = &t
-		}
-		out = append(out, cp)
+		out = append(out, a)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -113,7 +108,18 @@ func (s *Store) ListAcknowledgements(ctx context.Context, hostName, serviceDesc 
 	if len(out) > store.DefaultMaxOperationalListRows {
 		out = out[:store.DefaultMaxOperationalListRows]
 	}
-	return out, nil
+	if len(out) == 0 {
+		return nil, nil
+	}
+	res := make([]domain.Acknowledgement, len(out))
+	for i, a := range out {
+		if a.ExpiresAt != nil {
+			t := *a.ExpiresAt
+			a.ExpiresAt = &t
+		}
+		res[i] = a
+	}
+	return res, nil
 }
 
 func (s *Store) UpsertComment(ctx context.Context, c domain.Comment) error {
@@ -135,6 +141,7 @@ func (s *Store) DeleteComment(ctx context.Context, id string) error {
 	}
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()
+	observeMapPeak(len(s.comments), &s.peakComments)
 	delete(s.comments, id)
 	return nil
 }
@@ -164,7 +171,7 @@ func (s *Store) ListComments(ctx context.Context, hostName, serviceDesc string) 
 	if len(out) > store.DefaultMaxOperationalListRows {
 		out = out[:store.DefaultMaxOperationalListRows]
 	}
-	return out, nil
+	return copySlice(out), nil
 }
 
 func (s *Store) UpsertDaemon(ctx context.Context, d domain.DaemonInfo) error {
@@ -199,17 +206,24 @@ func (s *Store) ListDaemons(ctx context.Context) ([]domain.DaemonInfo, error) {
 	return out, nil
 }
 
+func (s *Store) saveConfigSnapshotLocked(snap domain.ConfigSnapshot, now time.Time) {
+	snap.ID = s.nextID.Add(1)
+	if snap.LoadedAt.IsZero() {
+		snap.LoadedAt = now
+	}
+	s.snapshots = append(s.snapshots, snap)
+	if s.opts.MaxSnapshots > 0 && len(s.snapshots) > s.opts.MaxSnapshots {
+		s.snapshots = trimOldestSlice(s.snapshots, s.opts.MaxSnapshots)
+	}
+}
+
 func (s *Store) SaveConfigSnapshot(ctx context.Context, snap domain.ConfigSnapshot) error {
 	if err := checkCtx(ctx); err != nil {
 		return err
 	}
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()
-	snap.ID = s.nextID.Add(1)
-	if snap.LoadedAt.IsZero() {
-		snap.LoadedAt = time.Now().UTC()
-	}
-	s.snapshots = append(s.snapshots, snap)
+	s.saveConfigSnapshotLocked(snap, time.Now().UTC())
 	return nil
 }
 
@@ -273,6 +287,25 @@ func (s *Store) SaveDiscoveryRun(ctx context.Context, run domain.DiscoveryRun) e
 		}
 	}
 	s.discoveryRuns = append(s.discoveryRuns, cp)
+	if s.opts.MaxDiscoveryRuns > 0 && len(s.discoveryRuns) > s.opts.MaxDiscoveryRuns {
+		for len(s.discoveryRuns) > s.opts.MaxDiscoveryRuns {
+			oldestIdx := 0
+			for i := 1; i < len(s.discoveryRuns); i++ {
+				a, b := s.discoveryRuns[i], s.discoveryRuns[oldestIdx]
+				if a.StartedAt.Before(b.StartedAt) || (a.StartedAt.Equal(b.StartedAt) && a.ID < b.ID) {
+					oldestIdx = i
+				}
+			}
+			copy(s.discoveryRuns[oldestIdx:], s.discoveryRuns[oldestIdx+1:])
+			s.discoveryRuns[len(s.discoveryRuns)-1] = domain.DiscoveryRun{}
+			s.discoveryRuns = s.discoveryRuns[:len(s.discoveryRuns)-1]
+		}
+		if cap(s.discoveryRuns) > s.opts.MaxDiscoveryRuns*2 {
+			shrunk := make([]domain.DiscoveryRun, len(s.discoveryRuns), s.opts.MaxDiscoveryRuns)
+			copy(shrunk, s.discoveryRuns)
+			s.discoveryRuns = shrunk
+		}
+	}
 	return nil
 }
 
@@ -287,20 +320,28 @@ func (s *Store) ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.Disc
 	} else if limit > 500 {
 		limit = 500
 	}
-	cp := make([]domain.DiscoveryRun, len(s.discoveryRuns))
-	for i, run := range s.discoveryRuns {
-		cp[i] = cloneDiscoveryRun(run)
+	if len(s.discoveryRuns) == 0 {
+		return nil, nil
 	}
-	sort.Slice(cp, func(i, j int) bool {
-		if !cp[i].StartedAt.Equal(cp[j].StartedAt) {
-			return cp[i].StartedAt.After(cp[j].StartedAt)
+	idx := make([]int, len(s.discoveryRuns))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(i, j int) bool {
+		a, b := s.discoveryRuns[idx[i]], s.discoveryRuns[idx[j]]
+		if !a.StartedAt.Equal(b.StartedAt) {
+			return a.StartedAt.After(b.StartedAt)
 		}
-		return cp[i].ID > cp[j].ID
+		return a.ID > b.ID
 	})
-	if len(cp) > limit {
-		cp = cp[:limit]
+	if len(idx) > limit {
+		idx = idx[:limit]
 	}
-	return cp, nil
+	out := make([]domain.DiscoveryRun, len(idx))
+	for i, pos := range idx {
+		out[i] = cloneDiscoveryRun(s.discoveryRuns[pos])
+	}
+	return out, nil
 }
 
 func (s *Store) LoadRetention(ctx context.Context, hostNames []string) (domain.RetentionSnapshot, error) {
@@ -533,7 +574,7 @@ func (s *Store) ListContactDowntimes(ctx context.Context, contactName string, ac
 	if len(out) > store.DefaultMaxOperationalListRows {
 		out = out[:store.DefaultMaxOperationalListRows]
 	}
-	return out, nil
+	return copySlice(out), nil
 }
 
 func (s *Store) SaveConfigRevision(ctx context.Context, rev domain.ConfigRevision) (*domain.ConfigRevision, error) {
@@ -547,6 +588,9 @@ func (s *Store) SaveConfigRevision(ctx context.Context, rev domain.ConfigRevisio
 		rev.CreatedAt = time.Now().UTC()
 	}
 	s.configRevisions = append(s.configRevisions, rev)
+	if s.opts.MaxConfigRevisions > 0 && len(s.configRevisions) > s.opts.MaxConfigRevisions {
+		s.configRevisions = trimOldestSlice(s.configRevisions, s.opts.MaxConfigRevisions)
+	}
 	cp := rev
 	return &cp, nil
 }
@@ -578,7 +622,7 @@ func (s *Store) ListConfigRevisions(ctx context.Context, path string, limit int)
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return copySlice(out), nil
 }
 
 func (s *Store) GetConfigRevision(ctx context.Context, id int64) (*domain.ConfigRevision, error) {

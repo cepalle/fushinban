@@ -10,6 +10,8 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 )
 
+const shrinkThreshold = 4096
+
 type checkKey struct {
 	objectType domain.ObjectType
 	hostName   string
@@ -22,6 +24,7 @@ type checkQueue struct {
 	heaps        map[string]*checkHeap
 	queuedKeys   map[checkKey]*scheduledItem
 	inflight     map[string]*inflightLease
+	inflightPeak int
 	inflightHeap leaseHeap
 }
 
@@ -75,9 +78,19 @@ func (h *checkHeap) Pop() any {
 	old := *h
 	n := len(old)
 	it := old[n-1]
+	old[n-1] = nil
 	it.index = -1
 	*h = old[:n-1]
 	return it
+}
+
+func (h *checkHeap) shrink() {
+	if cap(*h) > shrinkThreshold && len(*h) < cap(*h)/4 {
+		newCap := max(len(*h)*2, 256)
+		shrunk := make(checkHeap, len(*h), newCap)
+		copy(shrunk, *h)
+		*h = shrunk
+	}
 }
 
 type inflightLease struct {
@@ -107,9 +120,35 @@ func (h *leaseHeap) Pop() any {
 	old := *h
 	n := len(old)
 	l := old[n-1]
+	old[n-1] = nil
 	l.heapIdx = -1
 	*h = old[:n-1]
 	return l
+}
+
+func (h *leaseHeap) shrink() {
+	if cap(*h) > shrinkThreshold && len(*h) < cap(*h)/4 {
+		newCap := max(len(*h)*2, 256)
+		shrunk := make(leaseHeap, len(*h), newCap)
+		copy(shrunk, *h)
+		*h = shrunk
+	}
+}
+
+func (q *checkQueue) shrinkLocked() {
+	q.inflightHeap.shrink()
+	for _, h := range q.heaps {
+		if h != nil {
+			h.shrink()
+		}
+	}
+	if n := len(q.inflight); n > q.inflightPeak {
+		q.inflightPeak = n
+	}
+	if len(q.inflight) == 0 && q.inflightPeak > shrinkThreshold {
+		q.inflight = make(map[string]*inflightLease)
+		q.inflightPeak = 0
+	}
 }
 
 func (q *checkQueue) checkHeapCountLocked() int {

@@ -112,44 +112,54 @@ func queryLatestAlertState(ctx context.Context, q outboxQuerier, hostNames []str
 	if len(hostNames) == 0 {
 		return nil, nil
 	}
-	rows, err := q.Query(ctx, `
-		SELECT host_name, service_desc, state_json, updated_at
-		FROM alert_latest_object_state
-		WHERE host_name = ANY($1)
-		ORDER BY host_name ASC, service_desc ASC
-	`, sortedUnique(hostNames))
-	if err != nil {
-		return nil, err
+	cleanHosts := sortedUnique(hostNames)
+	var out []store.OutboxEntry
+	for start := 0; start < len(cleanHosts); start += retentionHostChunkSize {
+		end := min(start+retentionHostChunkSize, len(cleanHosts))
+		rows, err := q.Query(ctx, `
+			SELECT host_name, service_desc, state_json, updated_at
+			FROM alert_latest_object_state
+			WHERE host_name = ANY($1)
+			ORDER BY host_name ASC, service_desc ASC
+		`, cleanHosts[start:end])
+		if err != nil {
+			return nil, err
+		}
+		chunk, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (store.OutboxEntry, error) {
+			var (
+				hostName  string
+				svcDesc   string
+				rawState  []byte
+				updatedAt time.Time
+			)
+			if err := row.Scan(&hostName, &svcDesc, &rawState, &updatedAt); err != nil {
+				return store.OutboxEntry{}, err
+			}
+			var st outboxObjectState
+			if err := json.Unmarshal(rawState, &st); err != nil {
+				return store.OutboxEntry{}, err
+			}
+			objType := domain.ObjectHost
+			if svcDesc != "" {
+				objType = domain.ObjectService
+			}
+			return store.OutboxEntry{
+				Request: domain.NotificationRequest{
+					ObjectType:  objType,
+					HostName:    hostName,
+					ServiceDesc: svcDesc,
+				},
+				HostStatus:    st.Host,
+				ServiceStatus: st.Service,
+				UpdatedAt:     updatedAt,
+			}, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, chunk...)
 	}
-	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (store.OutboxEntry, error) {
-		var (
-			hostName  string
-			svcDesc   string
-			rawState  []byte
-			updatedAt time.Time
-		)
-		if err := row.Scan(&hostName, &svcDesc, &rawState, &updatedAt); err != nil {
-			return store.OutboxEntry{}, err
-		}
-		var st outboxObjectState
-		if err := json.Unmarshal(rawState, &st); err != nil {
-			return store.OutboxEntry{}, err
-		}
-		objType := domain.ObjectHost
-		if svcDesc != "" {
-			objType = domain.ObjectService
-		}
-		return store.OutboxEntry{
-			Request: domain.NotificationRequest{
-				ObjectType:  objType,
-				HostName:    hostName,
-				ServiceDesc: svcDesc,
-			},
-			HostStatus:    st.Host,
-			ServiceStatus: st.Service,
-			UpdatedAt:     updatedAt,
-		}, nil
-	})
+	return out, nil
 }
 
 // hostTerms returns the hosts of entries that must be owned, with the term expected for each.

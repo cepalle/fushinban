@@ -613,6 +613,18 @@ func (d *Daemon) pruneCompactedOutputsLocked(newHostCfg map[string]domain.Host, 
 			delete(d.svcLongOutputs, key)
 		}
 	}
+	d.outputMetaMu.Lock()
+	for name := range d.hostOutMeta {
+		if _, ok := newHostCfg[name]; !ok {
+			delete(d.hostOutMeta, name)
+		}
+	}
+	for key := range d.svcOutMeta {
+		if _, ok := newSvcCfg[key]; !ok {
+			delete(d.svcOutMeta, key)
+		}
+	}
+	d.outputMetaMu.Unlock()
 	d.brokMetaMu.Lock()
 	for name := range d.hostLastBrokLong {
 		if _, ok := newHostCfg[name]; !ok {
@@ -869,7 +881,7 @@ func (d *Daemon) buildInitialSyncSnapshotLocked() *initialSyncJob {
 		},
 	}
 	for _, h := range d.hosts {
-		cp := *h.Clone()
+		cp := *hostBrokSnapshot(h)
 		job.payload.Hosts = append(job.payload.Hosts, cp)
 		if len(d.hostOutputs) > 0 {
 			if job.hostOuts == nil {
@@ -885,7 +897,7 @@ func (d *Daemon) buildInitialSyncSnapshotLocked() *initialSyncJob {
 		}
 	}
 	for _, s := range d.svcs {
-		cp := *s.Clone()
+		cp := *svcBrokSnapshot(s)
 		key := s.Key()
 		job.payload.Services = append(job.payload.Services, cp)
 		if len(d.svcOutputs) > 0 {
@@ -1395,6 +1407,9 @@ func (d *Daemon) syncOutputDictionaries(ctx context.Context) {
 		cancel()
 		if err != nil {
 			d.mu.Lock()
+			if d.dictSyncWarnAt == nil {
+				d.dictSyncWarnAt = make(map[string]time.Time)
+			}
 			lastWarn := d.dictSyncWarnAt[u]
 			shouldWarn := lastWarn.IsZero() || now.Sub(lastWarn) >= dictSyncWarnInterval
 			if shouldWarn {

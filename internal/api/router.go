@@ -26,6 +26,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/packs"
 	"github.com/cepalle/shinken-go/internal/rpc"
+	"github.com/cepalle/shinken-go/internal/runtimemetrics"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -385,10 +386,17 @@ func NewServer(opts Options) *Server {
 
 func (s *Server) Auth() *AuthManager { return s.auth }
 
-// Close shuts down background resources held by the Server (e.g., the shared SSE upstream subscription).
+// Close shuts down background resources held by the Server (e.g., the shared SSE upstream
+// subscription and internally-owned OIDC HTTP client pools).
 func (s *Server) Close() {
-	if s != nil && s.sseHub != nil {
+	if s == nil {
+		return
+	}
+	if s.sseHub != nil {
 		s.sseHub.Close()
+	}
+	if s.oidc != nil {
+		s.oidc.Close()
 	}
 }
 
@@ -802,6 +810,8 @@ func (s *Server) writeProcessMetrics(b *strings.Builder) {
 		b.WriteString("# HELP shinken_ingest_lag_seconds Age of the oldest data shown, because a scheduler or the database does not answer.\n# TYPE shinken_ingest_lag_seconds gauge\n")
 		fmt.Fprintf(b, "shinken_ingest_lag_seconds %.3f\n", dm.IngestLag().Seconds())
 	}
+
+	runtimemetrics.WritePrometheus(b)
 }
 
 // writeDaemonMetrics adds up what the daemons last reported.

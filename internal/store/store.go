@@ -244,6 +244,19 @@ func DefaultRetentionPolicy() RetentionPolicy {
 	}
 }
 
+// DefaultMemoryRetentionPolicy returns tighter retention defaults suited for in-memory mode.
+func DefaultMemoryRetentionPolicy() RetentionPolicy {
+	return RetentionPolicy{
+		PerfdataDays:     1,
+		HourlyRollupDays: 7,
+		HistoryDays:      7,
+		NotificationDays: 7,
+		AuditDays:        30,
+		CommentsDays:     7,
+		OutputDictDays:   MinOutputDictDays,
+	}
+}
+
 // ContactDowntimeStore persists contact-level maintenance/vacation windows.
 type ContactDowntimeStore interface {
 	UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error

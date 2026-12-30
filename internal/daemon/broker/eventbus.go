@@ -125,17 +125,16 @@ func (d *Daemon) fanoutLocal(ev StreamEvent) {
 // BrokPerfdata is consistently omitted from both local SSE and EventBus across
 // all Brokers so HA Brokers deliver identical streams and perfdata bursts never
 // evict state events or overflow subscriber channels.
-// BrokInitialSync emits a compact resync_object marker to peers instead of the full snapshot.
+// BrokInitialSync replaces ev.Data with a compact marker before local SSE fanout
+// (keeping Type=BrokInitialSync) and emits a compact resync_object marker to peer
+// Brokers instead of forwarding the full snapshot.
 // When the queue overflows, a resync_object marker is scheduled so peer Brokers can resync.
 func (d *Daemon) publish(ev StreamEvent) {
 	if ev.Type == string(domain.BrokPerfdata) {
 		return
 	}
-	d.fanoutLocal(ev)
-	if d.store == nil {
-		return
-	}
-	if ev.Type == string(domain.BrokInitialSync) {
+	isInitialSync := ev.Type == string(domain.BrokInitialSync)
+	if isInitialSync {
 		resyncData, marshalErr := json.Marshal(map[string]any{
 			"origin": d.instanceID,
 			"reason": "initial_sync",
@@ -143,11 +142,18 @@ func (d *Daemon) publish(ev StreamEvent) {
 		if marshalErr != nil {
 			resyncData = []byte(`{"reason":"initial_sync"}`)
 		}
+		ev.Data = resyncData
+	}
+	d.fanoutLocal(ev)
+	if d.store == nil {
+		return
+	}
+	if isInitialSync {
 		ev = StreamEvent{
 			Type:      "resync_object",
 			Source:    ev.Source,
 			Timestamp: ev.Timestamp,
-			Data:      resyncData,
+			Data:      ev.Data,
 		}
 	}
 	select {

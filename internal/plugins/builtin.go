@@ -125,6 +125,7 @@ func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	if client == nil {
 		client = netguard.NewHTTPClient(env.Policy, 0, *insecure)
 		client.Timeout = 0
+		defer client.CloseIdleConnections()
 	}
 	if !followRedirects {
 		// Copy client value so disabling redirects never mutates the shared pooled client.

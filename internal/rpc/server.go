@@ -3,6 +3,7 @@
 package rpc
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/rand"
@@ -271,12 +272,19 @@ type verifiedRole struct {
 	fromRoleToken bool
 }
 
-type emptyFlateReader struct{}
-
-func (emptyFlateReader) Read([]byte) (int, error) { return 0, io.EOF }
-func (emptyFlateReader) ReadByte() (byte, error)  { return 0, io.EOF }
-
 var (
+	// emptyGzipBytes is a valid 20-byte empty gzip stream (header + empty deflate
+	// block + trailer) used to reset pooled gzip.Readers so readHeader() succeeds
+	// and resets z.decompressor onto a tiny static reader, detaching all prior
+	// HTTP ResponseWriter / Request / resp.Body / bufio.Reader references.
+	emptyGzipBytes = func() []byte {
+		var buf bytes.Buffer
+		gw := gzip.NewWriter(&buf)
+		if err := gw.Close(); err != nil {
+			panic(err)
+		}
+		return buf.Bytes()
+	}()
 	gzipWriterPool = sync.Pool{
 		New: func() any {
 			gw, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
@@ -320,7 +328,9 @@ func releaseGzipReader(gr *gzip.Reader) {
 		return
 	}
 	_ = gr.Close()
-	_ = gr.Reset(emptyFlateReader{}) //nolint:errcheck // best-effort reader reset before pool return; emptyFlateReader returns EOF
+	if err := gr.Reset(bytes.NewReader(emptyGzipBytes)); err != nil {
+		return
+	}
 	gzipReaderPool.Put(gr)
 }
 
@@ -972,10 +982,18 @@ func (tw *gzipThresholdWriter) finish() {
 // WriteJSONForRequest streams v as JSON without HTML escaping, compressing responses larger than
 // 4 KiB on the fly with gzip when the client advertises Accept-Encoding: gzip.
 func WriteJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v any) {
+	if !acceptsGzip(r) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		enc := json.NewEncoder(w)
+		enc.SetEscapeHTML(false)
+		_ = enc.Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+		return
+	}
 	tw := &gzipThresholdWriter{
 		w:        w,
 		status:   status,
-		useGzip:  acceptsGzip(r),
+		useGzip:  true,
 		minBytes: gzipResponseMinBytes,
 		buf:      make([]byte, 0, min(512, gzipResponseMinBytes)),
 	}

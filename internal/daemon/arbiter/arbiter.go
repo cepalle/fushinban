@@ -527,6 +527,12 @@ func (d *Daemon) SchedulerEpoch() int64 {
 func (d *Daemon) setActiveLocked(active bool) {
 	d.active = active
 	d.activeAtomic.Store(active)
+	if !active {
+		d.placement = hostPlacement{}
+		d.peerCache = peerDirCache{hashComputations: d.peerCache.hashComputations}
+		d.hostRoutes = make(map[string]string)
+		d.pushedHostOwners = make(map[string]string)
+	}
 }
 
 func (d *Daemon) clearPushedMarkersLocked() {
@@ -665,6 +671,8 @@ func (d *Daemon) applyCompiledConfig(compiled *config.CompiledConfig, val config
 
 	d.mu.Lock()
 	d.cfg = compiled
+	d.placement = hostPlacement{}
+	d.peerCache = peerDirCache{hashComputations: d.peerCache.hashComputations}
 	d.rebuildSatellitesLocked(compiled)
 	d.clearPushedMarkersLocked()
 	d.snapshot.Store(snap)

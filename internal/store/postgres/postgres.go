@@ -212,7 +212,7 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 			}
 		}
 		if st.outputCodec != nil {
-			dicts, err := st.ListOutputDictionaries(ctx)
+			dicts, err := st.listRecentOutputDictionaries(ctx, outputcodec.DefaultMaxCachedDicts)
 			if err != nil {
 				st.outputCodec.Close()
 				pool.Close()
@@ -231,7 +231,7 @@ func OpenWithOptions(ctx context.Context, databaseURL string, opts OpenOptions) 
 			}
 		}
 		if st.outputCodec != nil {
-			dicts, err := st.ListOutputDictionaries(ctx)
+			dicts, err := st.listRecentOutputDictionaries(ctx, outputcodec.DefaultMaxCachedDicts)
 			if err != nil {
 				slog.Warn("best-effort startup output dictionary load failed", "error", err)
 			} else {

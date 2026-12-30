@@ -49,7 +49,41 @@ const (
 	maxConfigFileBytes = 16 << 20 // 16 MiB per config file
 	maxConfigFiles     = 4096     // max total files loaded per directory
 	maxConfigBlocks    = 200_000  // max total define blocks parsed per config
+
+	maxInternLen     = 128  // intern short repeated config tokens; clone longer values
+	maxInternEntries = 8192 // cap per-file interner table size
 )
+
+// stringInterner deduplicates short repeated tokens (directive keys, template names,
+// period names, common values) and detaches all returned strings from raw .cfg file
+// buffers so up-to-16 MiB file contents become immediately eligible for GC after parse.
+// Each parseContentDecoded call owns its own interner (zero lock contention in parallel loads).
+type stringInterner struct {
+	pool map[string]string
+}
+
+func newStringInterner() *stringInterner {
+	return &stringInterner{
+		pool: make(map[string]string, 64),
+	}
+}
+
+func (si *stringInterner) intern(s string) string {
+	if s == "" {
+		return ""
+	}
+	if len(s) > maxInternLen {
+		return strings.Clone(s)
+	}
+	if v, ok := si.pool[s]; ok {
+		return v
+	}
+	cloned := strings.Clone(s)
+	if len(si.pool) < maxInternEntries {
+		si.pool[cloned] = cloned
+	}
+	return cloned
+}
 
 // ParseBytes decodes arbitrary byte encodings (UTF-8, UTF-16 BOM, Windows-1252)
 // and parses Nagios/Shinken object configuration blocks.
@@ -586,6 +620,7 @@ func appendRawBlock(rc *RawConfig, cur *RawBlock) error {
 }
 
 func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v string)) error {
+	intern := newStringInterner()
 	var cur *RawBlock
 	var pendingDefineType string
 	var pendingDefineLine int
@@ -643,7 +678,7 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 					var closing bool
 					after, closing = splitClosingBrace(after)
 					if after != "" {
-						if err := parseBlockLine(cur, after, file, lineNo, rc); err != nil {
+						if err := parseBlockLine(cur, after, file, lineNo, intern); err != nil {
 							return err
 						}
 					}
@@ -665,7 +700,7 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 				openIdx := strings.IndexByte(rest, '{')
 				if openIdx < 0 {
 					// Support "define host\n{" across two lines.
-					blockType := strings.ToLower(strings.TrimSpace(rest))
+					blockType := intern.intern(strings.ToLower(strings.TrimSpace(rest)))
 					if blockType == "" {
 						return fmt.Errorf("%s:%d: missing object type in define block", file, lineNo)
 					}
@@ -673,7 +708,7 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 					pendingDefineLine = lineNo
 					continue
 				}
-				blockType := strings.ToLower(strings.TrimSpace(rest[:openIdx]))
+				blockType := intern.intern(strings.ToLower(strings.TrimSpace(rest[:openIdx])))
 				if blockType == "" {
 					return fmt.Errorf("%s:%d: missing object type in define block", file, lineNo)
 				}
@@ -693,7 +728,7 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 					var closing bool
 					after, closing = splitClosingBrace(after)
 					if after != "" {
-						if err := parseBlockLine(cur, after, file, lineNo, rc); err != nil {
+						if err := parseBlockLine(cur, after, file, lineNo, intern); err != nil {
 							return err
 						}
 					}
@@ -709,10 +744,10 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 
 			// Global key=value directive (e.g., cfg_file=..., $USER1$=..., interval_length=60).
 			if eq := strings.IndexByte(line, '='); eq > 0 {
-				k := strings.TrimSpace(line[:eq])
-				v := strings.TrimSpace(line[eq+1:])
+				k := intern.intern(strings.TrimSpace(line[:eq]))
+				v := intern.intern(strings.TrimSpace(line[eq+1:]))
 				if strings.HasPrefix(k, "$") && strings.HasSuffix(k, "$") {
-					rc.UserMacros[strings.ToUpper(k)] = v
+					rc.UserMacros[intern.intern(strings.ToUpper(k))] = v
 				} else if onGlobal != nil {
 					onGlobal(k, v)
 				} else {
@@ -734,7 +769,7 @@ func parseContentDecoded(file, content string, rc *RawConfig, onGlobal func(k, v
 
 		// Inside a multi-line define block, only close on a standalone "}" line so
 		// directive values ending with "}" (JSON, shell vars, quoted strings) stay intact.
-		if err := parseBlockLine(cur, line, file, lineNo, rc); err != nil {
+		if err := parseBlockLine(cur, line, file, lineNo, intern); err != nil {
 			return err
 		}
 	}
@@ -803,11 +838,12 @@ func splitClosingBrace(s string) (string, bool) {
 	return strings.TrimSpace(trimmed[:lastIdx]), true
 }
 
-func parseBlockLine(block *RawBlock, line, file string, lineNo int, _ *RawConfig) error {
+func parseBlockLine(block *RawBlock, line, file string, lineNo int, intern *stringInterner) error {
 	if block.Type == "timeperiod" {
 		if k, v, ok := splitTimePeriodDirective(line); ok {
-			lk := strings.ToLower(k)
-			d := Directive{Key: lk, Value: v, File: file, Line: lineNo}
+			lk := intern.intern(strings.ToLower(k))
+			val := intern.intern(v)
+			d := Directive{Key: lk, Value: val, File: file, Line: lineNo}
 			setTimePeriodDirective(block, d)
 			return nil
 		}
@@ -822,10 +858,13 @@ func parseBlockLine(block *RawBlock, line, file string, lineNo int, _ *RawConfig
 	}
 	key := strings.TrimSpace(line[:sep])
 	val := strings.TrimSpace(line[sep:])
-	key = strings.ToLower(key)
 	if strings.HasPrefix(key, "_") {
 		key = strings.ToUpper(key)
+	} else {
+		key = strings.ToLower(key)
 	}
+	key = intern.intern(key)
+	val = intern.intern(val)
 	d := Directive{Key: key, Value: val, File: file, Line: lineNo}
 	if block.Type == "timeperiod" {
 		setTimePeriodDirective(block, d)

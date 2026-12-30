@@ -329,6 +329,7 @@ func hydrateHostsLongOutputs(ctx context.Context, q rowQuerier, codec *outputcod
 				return nil, fmt.Errorf("decode host %s long_output: output codec unavailable for dict %d", h.Name, raw[i].dictID)
 			}
 			decoded, err := codec.Decode(ctx, raw[i].dictID, raw[i].blob)
+			raw[i].blob = nil
 			if err != nil {
 				return nil, fmt.Errorf("decode host %s long_output (dict %d): %w", h.Name, raw[i].dictID, err)
 			}

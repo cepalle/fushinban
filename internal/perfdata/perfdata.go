@@ -29,6 +29,14 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 		if idx := strings.IndexByte(trimmedEnd, '|'); idx >= 0 {
 			output = strings.TrimSpace(trimmedEnd[:idx])
 			perfRaw = strings.TrimSpace(trimmedEnd[idx+1:])
+			if len(stdout) > 1024 {
+				if output != "" && len(stdout) > len(output)+64 {
+					output = strings.Clone(output)
+				}
+				if perfRaw != "" && len(stdout) > len(perfRaw)+64 {
+					perfRaw = strings.Clone(perfRaw)
+				}
+			}
 			if perfRaw != "" {
 				if parsed, err := Parse(perfRaw); err == nil || len(parsed) > 0 {
 					metrics = parsed
@@ -36,7 +44,11 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 			}
 			return output, "", perfRaw, metrics
 		}
-		return strings.TrimSpace(trimmedEnd), "", "", nil
+		output = strings.TrimSpace(trimmedEnd)
+		if len(stdout) > 1024 && output != "" && len(stdout) > len(output)+64 {
+			output = strings.Clone(output)
+		}
+		return output, "", "", nil
 	}
 
 	first, rest, _ := strings.Cut(trimmedEnd, "\n")
@@ -74,13 +86,25 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 		longLines = append(longLines, line)
 	}
 
+	// Detach substrings from large multiline stdout buffers so short outputs,
+	// single-line longOutput, and parsed PerfMetric fields cannot pin up to 1 MiB.
+	detach := len(stdout) > len(output)+64
+	if detach && output != "" {
+		output = strings.Clone(output)
+	}
 	if len(longLines) == 1 {
 		longOutput = strings.TrimSpace(longLines[0])
+		if longOutput != "" && (detach || len(stdout) > len(longOutput)+64) {
+			longOutput = strings.Clone(longOutput)
+		}
 	} else if len(longLines) > 1 {
 		longOutput = strings.TrimSpace(strings.Join(longLines, "\n"))
 	}
 	if len(perfParts) == 1 {
 		perfRaw = perfParts[0]
+		if perfRaw != "" && (detach || len(stdout) > len(perfRaw)+64) {
+			perfRaw = strings.Clone(perfRaw)
+		}
 	} else if len(perfParts) > 1 {
 		perfRaw = strings.TrimSpace(strings.Join(perfParts, " "))
 	}

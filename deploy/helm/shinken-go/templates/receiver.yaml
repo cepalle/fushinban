@@ -140,6 +140,10 @@ spec:
               value: ""
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+            {{- include "shinken-go.runtimeEnv" . | nindent 12 }}
+            {{- with .Values.receiver.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
             - name: tmp

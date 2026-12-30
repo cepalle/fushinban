@@ -72,8 +72,12 @@ func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch,
 		if !p.hasOutCompact {
 			c = outputcodec.CompactWithMin(stored.Output, stored.HostName, outputcodec.MinCompactOutputBytes)
 		}
-		s.svcOutputs[k] = c
-		stored.Output = ""
+		if c.IsCompacted() {
+			s.svcOutputs[k] = c
+			stored.Output = ""
+		} else {
+			delete(s.svcOutputs, k)
+		}
 	} else {
 		delete(s.svcOutputs, k)
 	}
@@ -679,10 +683,15 @@ func (s *Store) listRootProblemsLocked(limit int) []store.ProblemSummary {
 		}
 		return out[i].ServiceDesc < out[j].ServiceDesc
 	})
+	if len(out) == 0 {
+		return []store.ProblemSummary{}
+	}
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	res := make([]store.ProblemSummary, len(out))
+	copy(res, out)
+	return res
 }
 
 func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
@@ -781,7 +790,9 @@ func (s *Store) GetOverview(ctx context.Context) (store.OverviewStats, error) {
 		if len(probs) > 10 {
 			probs = probs[:10]
 		}
-		stats.TopImpacts = probs
+		top := make([]store.ProblemSummary, len(probs))
+		copy(top, probs)
+		stats.TopImpacts = top
 	}
 	return stats, nil
 }
