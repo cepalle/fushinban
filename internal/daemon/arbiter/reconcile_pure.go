@@ -102,18 +102,6 @@ func effectiveSatelliteTimeout(defaultTO, dataTO time.Duration) time.Duration {
 	return defaultTO
 }
 
-// brokersManagingArbiters returns sorted names of configured Brokers declaring manage_arbiters=1.
-func brokersManagingArbiters(sats map[string]satState) []string {
-	var out []string
-	for _, sat := range sats {
-		if sat.cfg.Role == domain.RoleBroker && sat.cfg.ManageArbiters {
-			out = append(out, sat.cfg.Name)
-		}
-	}
-	sort.Strings(out)
-	return out
-}
-
 type pingOutcome struct {
 	name      string
 	isArbiter bool
@@ -1110,6 +1098,9 @@ func planPhase2Jobs(in phase2PlanInput) phase2Plan {
 			LeaderEpoch:       want.leaderEpoch,
 			SchedulerEpoch:    want.schedEpoch,
 			SoleScheduler:     want.sole,
+		}
+		if sat.cfg.Role == domain.RoleReceiver {
+			req.MaxCheckResultFileAge = in.cfg.GlobalSettings.MaxCheckResultFileAge
 		}
 		if sat.cfg.Role == domain.RoleScheduler && sat.active {
 			if slice, ok := slicesOf()[sat.cfg.Name]; ok {

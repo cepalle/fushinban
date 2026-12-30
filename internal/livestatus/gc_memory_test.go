@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 )
@@ -30,6 +31,7 @@ func TestExecute_OnlineStatsNoRowBuffering(t *testing.T) {
 		ctx:        ctx,
 		rootFilter: compoundFilter{op: "and", nodes: q.filters},
 		statsSpecs: q.statsSpecs,
+		scope:      catalog.Everything(),
 	}
 	if _, err := queryServicesTable(ctx, st, q, false, col); err != nil {
 		t.Fatalf("queryServicesTable: %v", err)

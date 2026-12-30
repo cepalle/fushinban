@@ -126,7 +126,6 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7768"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "scheduler-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7768), "advertised port")
-	spare := fs.Bool("spare", envBool("SHINKEN_SPARE", false), "run as standby spare scheduler (failover membership is driven by Arbiter config)")
 	heartbeatLeaseTTL := fs.Duration("heartbeat-lease-ttl", envDuration("SHINKEN_HEARTBEAT_LEASE_TTL", 0), "arbiter heartbeat lease TTL before passive step-down (0=daemon default)")
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization and Zstd sidecars")
 	dbCfg := addDBFlags(fs, false)
@@ -171,9 +170,6 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	}
 	defer pgStore.Close()
 
-	if *spare {
-		logger.Info("scheduler started with --spare hint (active/standby failover is controlled by Arbiter config)", "name", *name, "realm", *realm)
-	}
 	sched, err := scheduler.New(scheduler.Options{
 		Name:                       *name,
 		Realm:                      *realm,
@@ -448,7 +444,6 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	retCfg := addRetentionFlags(fs)
 	lsCfg := addLivestatusFlags(fs)
 	querySocket := fs.String("query-socket", envStr("SHINKEN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path (nagios.qh)")
-	useTimezone := fs.String("use-timezone", envStr("SHINKEN_USE_TIMEZONE", ""), "optional IANA timezone override (Nagios use_timezone)")
 	pprofCfg := addPprofFlags(fs)
 
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
@@ -462,9 +457,6 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		return err
 	}
 	slog.SetDefault(logger)
-	if err := applyTimezoneOverride(*useTimezone, logger); err != nil {
-		return err
-	}
 
 	enabledModules, moduleConfigs, err := modCfg.parse()
 	if err != nil {

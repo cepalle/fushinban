@@ -142,12 +142,9 @@ func TestNSCA_AES_Modes_RoundTripAndBadKey(t *testing.T) {
 				t.Fatal(err)
 			}
 			ts := time.Unix(int64(binary.BigEndian.Uint32(initPkt[IVSize:InitPacketSize])), 0).UTC()
-			v2Raw, err := MarshalPackedDataPacket(Packet{
+			_, v2Raw := version2(t, Packet{
 				HostName: "aes-v2-packed", ServiceDesc: "HTTP", ReturnCode: 0, PluginOutput: "OK v2", Timestamp: ts,
-			}, PacketVersion2)
-			if err != nil {
-				t.Fatal(err)
-			}
+			})
 			if err := encryptPacketBytes(tc.mode, v2Raw[:], initPkt[:IVSize], password); err != nil {
 				t.Fatal(err)
 			}

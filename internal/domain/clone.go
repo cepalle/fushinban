@@ -247,6 +247,7 @@ func (p InitialSyncPayload) Clone() InitialSyncPayload {
 	cp.Acknowledgements = cloneSliceFunc(p.Acknowledgements, Acknowledgement.Clone)
 	cp.Comments = cloneSlice(p.Comments)
 	cp.ContactDowntimes = cloneSlice(p.ContactDowntimes)
+	cp.Overrides = cloneSlice(p.Overrides)
 	return cp
 }
 
@@ -275,7 +276,7 @@ func (h Host) Clone() Host {
 // Clone returns a deep copy of Service with all slices and maps independently allocated.
 func (s Service) Clone() Service {
 	cp := s
-	cp.Parents = CloneStrings(s.Parents)
+	cp.Parents = cloneSlice(s.Parents)
 	cp.ServiceGroups = CloneStrings(s.ServiceGroups)
 	cp.NotificationOptions = CloneStrings(s.NotificationOptions)
 	cp.FlapDetectionOptions = CloneStrings(s.FlapDetectionOptions)

@@ -19,7 +19,7 @@ func TestWave5_SDNotifyUnixGram(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	if err := sdNotifyTo(sockPath, "READY=1"); err != nil {
+	if err := sdNotifyTo(t.Context(), sockPath, "READY=1"); err != nil {
 		t.Fatalf("sdNotifyTo: %v", err)
 	}
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))

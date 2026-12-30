@@ -104,6 +104,24 @@ func RunContractSuite(t *testing.T, factory Factory) {
 	t.Run("ParitySearchValidationHotTicksAndConcurrentRetention", func(t *testing.T) {
 		testParityValidationAndConcurrentRetention(t, factory(t))
 	})
+	t.Run("StatusRoundTrip", func(t *testing.T) {
+		testStatusRoundTrip(t, factory(t))
+	})
+	t.Run("FlexibleDowntimes", func(t *testing.T) {
+		testFlexibleDowntimes(t, factory(t))
+	})
+	t.Run("RuntimeOverrides", func(t *testing.T) {
+		testRuntimeOverrides(t, factory(t))
+	})
+	t.Run("RuntimeOverridePruning", func(t *testing.T) {
+		testRuntimeOverridePruning(t, factory(t))
+	})
+	t.Run("VisibilityFilters", func(t *testing.T) {
+		testVisibilityFilters(t, factory(t))
+	})
+	t.Run("HistoryFilters", func(t *testing.T) {
+		testHistoryFilters(t, factory(t))
+	})
 }
 
 func testAuthSecurity(t *testing.T, st FullStore) {

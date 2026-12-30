@@ -294,6 +294,7 @@ func (c *cmpNode) evalPtr(in *EvalInput) bool {
 		lhs = strings.ToLower(lhs)
 	case strFnUpper:
 		lhs = strings.ToUpper(lhs)
+	case strFnNone:
 	}
 	switch c.op {
 	case opEq:

@@ -91,6 +91,8 @@ type PushConfigRequest struct {
 	// SoleScheduler guarantees to a Scheduler that no other one can ever send alerts for its
 	// hosts, even when the database is unreachable.
 	SoleScheduler bool `json:"sole_scheduler,omitempty"`
+	// MaxCheckResultFileAge tells a Receiver when a check_result_path file is too old to be used.
+	MaxCheckResultFileAge *time.Duration `json:"max_check_result_file_age,omitempty"`
 }
 
 // LeaseChecksRequest requests up to Max due checks from a Scheduler.
@@ -167,6 +169,7 @@ type PassiveCheckRequest struct {
 	LongOutput     string `json:"long_output,omitempty"`
 	PerfdataRaw    string `json:"perfdata_raw,omitempty"`
 	Author         string `json:"author,omitempty"`
+	TimedOut       bool   `json:"timed_out,omitempty"`
 	LeaderEpoch    int64  `json:"leader_epoch,omitempty"`
 	SchedulerEpoch int64  `json:"scheduler_epoch,omitempty"`
 }

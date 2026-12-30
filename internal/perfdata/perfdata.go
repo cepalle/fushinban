@@ -15,25 +15,6 @@ import (
 
 var errUndetermined = errors.New("undetermined perfdata value")
 
-// UndefinedMetric records a Nagios perfdata entry whose value was explicitly
-// reported as undetermined ("U"), preserving its label and optional thresholds.
-type UndefinedMetric struct {
-	Label   string   `json:"label"`
-	Warn    *float64 `json:"warn,omitempty"`
-	Crit    *float64 `json:"crit,omitempty"`
-	Min     *float64 `json:"min,omitempty"`
-	Max     *float64 `json:"max,omitempty"`
-	WarnRaw string   `json:"warn_raw,omitempty"`
-	CritRaw string   `json:"crit_raw,omitempty"`
-}
-
-// ParseResult captures concrete parsed metrics alongside explicitly undetermined
-// ("U") perfdata entries without altering domain.PerfMetric.
-type ParseResult struct {
-	Metrics   []domain.PerfMetric `json:"metrics,omitempty"`
-	Undefined []UndefinedMetric   `json:"undefined,omitempty"`
-}
-
 // SplitOutput splits Nagios/Shinken plugin stdout into single-line output,
 // long multiline output, raw perfdata string, and parsed metrics.
 func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []domain.PerfMetric) {
@@ -137,25 +118,7 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 
 // Parse parses a Nagios Plugin Development Guidelines perfdata string.
 // Example: "'load 1m'=0.42;2.0;5.0;0; time=14.2ms;500;1000;0;"
-// Entries with undetermined value "U" are omitted from the returned slice; use
-// ParseAll when callers need to inspect them explicitly.
 func Parse(raw string) ([]domain.PerfMetric, error) {
-	metrics, err := parse(raw, nil)
-	return metrics, err
-}
-
-// ParseAll parses a Nagios Plugin Development Guidelines perfdata string while
-// preserving explicitly undetermined ("U") entries in ParseResult.Undefined.
-func ParseAll(raw string) (ParseResult, error) {
-	var undef []UndefinedMetric
-	metrics, err := parse(raw, &undef)
-	return ParseResult{
-		Metrics:   metrics,
-		Undefined: undef,
-	}, err
-}
-
-func parse(raw string, undefOut *[]UndefinedMetric) ([]domain.PerfMetric, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return nil, nil
@@ -250,13 +213,9 @@ func parse(raw string, undefOut *[]UndefinedMetric) ([]domain.PerfMetric, error)
 			i++
 		}
 		body := raw[startVal:i]
-		metric, undef, err := parseMetricBody(label, body, &floatArena, undefOut != nil)
+		metric, err := parseMetricBody(label, body, &floatArena)
 		if err != nil {
-			if errors.Is(err, errUndetermined) {
-				if undefOut != nil {
-					*undefOut = append(*undefOut, undef)
-				}
-			} else {
+			if !errors.Is(err, errUndetermined) {
 				recordErr(err)
 			}
 			continue
@@ -266,7 +225,7 @@ func parse(raw string, undefOut *[]UndefinedMetric) ([]domain.PerfMetric, error)
 	return out, firstErr
 }
 
-func parseMetricBody(label, body string, floatArena *[]float64, wantUndef bool) (domain.PerfMetric, UndefinedMetric, error) {
+func parseMetricBody(label, body string, floatArena *[]float64) (domain.PerfMetric, error) {
 	allocFloat := func(v float64) *float64 {
 		*floatArena = append(*floatArena, v)
 		return &(*floatArena)[len(*floatArena)-1]
@@ -276,17 +235,13 @@ func parseMetricBody(label, body string, floatArena *[]float64, wantUndef bool) 
 	valStr, uom := splitValueAndUOM(p0)
 	if valStr == "" {
 		if uom == "U" {
-			var um UndefinedMetric
-			if wantUndef {
-				um = parseUndefinedMetric(label, rem, has1, allocFloat)
-			}
-			return domain.PerfMetric{}, um, errUndetermined
+			return domain.PerfMetric{}, errUndetermined
 		}
-		return domain.PerfMetric{}, UndefinedMetric{}, fmt.Errorf("empty value for metric %q", label)
+		return domain.PerfMetric{}, fmt.Errorf("empty value for metric %q", label)
 	}
 	val, err := parseLocaleFloat(valStr)
 	if err != nil {
-		return domain.PerfMetric{}, UndefinedMetric{}, fmt.Errorf("invalid value %q for metric %q: %w", valStr, label, err)
+		return domain.PerfMetric{}, fmt.Errorf("invalid value %q for metric %q: %w", valStr, label, err)
 	}
 	m := domain.PerfMetric{
 		Label: label,
@@ -294,7 +249,7 @@ func parseMetricBody(label, body string, floatArena *[]float64, wantUndef bool) 
 		UOM:   uom,
 	}
 	if !has1 {
-		return m, UndefinedMetric{}, nil
+		return m, nil
 	}
 	p1, rem, has2 := strings.Cut(rem, ";")
 	if p1 != "" {
@@ -304,7 +259,7 @@ func parseMetricBody(label, body string, floatArena *[]float64, wantUndef bool) 
 		}
 	}
 	if !has2 {
-		return m, UndefinedMetric{}, nil
+		return m, nil
 	}
 	p2, rem, has3 := strings.Cut(rem, ";")
 	if p2 != "" {
@@ -314,7 +269,7 @@ func parseMetricBody(label, body string, floatArena *[]float64, wantUndef bool) 
 		}
 	}
 	if !has3 {
-		return m, UndefinedMetric{}, nil
+		return m, nil
 	}
 	p3, rem, has4 := strings.Cut(rem, ";")
 	if p3 != "" {
@@ -323,7 +278,7 @@ func parseMetricBody(label, body string, floatArena *[]float64, wantUndef bool) 
 		}
 	}
 	if !has4 {
-		return m, UndefinedMetric{}, nil
+		return m, nil
 	}
 	p4, _, _ := strings.Cut(rem, ";")
 	if p4 != "" {
@@ -331,50 +286,7 @@ func parseMetricBody(label, body string, floatArena *[]float64, wantUndef bool) 
 			m.Max = allocFloat(v)
 		}
 	}
-	return m, UndefinedMetric{}, nil
-}
-
-func parseUndefinedMetric(label, rem string, has1 bool, allocFloat func(float64) *float64) UndefinedMetric {
-	um := UndefinedMetric{Label: label}
-	if !has1 {
-		return um
-	}
-	p1, rem, has2 := strings.Cut(rem, ";")
-	if p1 != "" {
-		um.WarnRaw = p1
-		if v, ok := parseThresholdValue(p1); ok {
-			um.Warn = allocFloat(v)
-		}
-	}
-	if !has2 {
-		return um
-	}
-	p2, rem, has3 := strings.Cut(rem, ";")
-	if p2 != "" {
-		um.CritRaw = p2
-		if v, ok := parseThresholdValue(p2); ok {
-			um.Crit = allocFloat(v)
-		}
-	}
-	if !has3 {
-		return um
-	}
-	p3, rem, has4 := strings.Cut(rem, ";")
-	if p3 != "" {
-		if v, err := parseLocaleFloat(p3); err == nil {
-			um.Min = allocFloat(v)
-		}
-	}
-	if !has4 {
-		return um
-	}
-	p4, _, _ := strings.Cut(rem, ";")
-	if p4 != "" {
-		if v, err := parseLocaleFloat(p4); err == nil {
-			um.Max = allocFloat(v)
-		}
-	}
-	return um
+	return m, nil
 }
 
 func parseLocaleFloat(s string) (float64, error) {

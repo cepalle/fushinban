@@ -829,22 +829,6 @@ func SendBatch(ctx context.Context, addr, password string, encryption int, pkts 
 // using derived per-packet IVs so the XOR keystream is never reused across packets.
 // Batches larger than DefaultMaxPacketsPerConn are chunked across fresh connections.
 func SendBatchWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
-	return sendBatchWithOptions(ctx, addr, password, encryption, tlsCfg, pkts, false)
-}
-
-// SendBatchCompat transmits multiple NSCA v3 packets over a single TCP connection
-// reusing the connection's base IV for every packet (matching legacy send_nsca behavior).
-// Requires the server to run with LegacyStaticXORIV: true when encryption is EncryptXOR.
-func SendBatchCompat(ctx context.Context, addr, password string, encryption int, pkts []Packet) error {
-	return sendBatchWithOptions(ctx, addr, password, encryption, nil, pkts, true)
-}
-
-// SendBatchCompatWithTLS is like SendBatchCompat over an optional TLS connection.
-func SendBatchCompatWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
-	return sendBatchWithOptions(ctx, addr, password, encryption, tlsCfg, pkts, true)
-}
-
-func sendBatchWithOptions(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet, legacyStaticIV bool) error {
 	if err := validateEncryption(encryption); err != nil {
 		return err
 	}
@@ -862,14 +846,14 @@ func sendBatchWithOptions(ctx context.Context, addr, password string, encryption
 
 	for start := 0; start < len(pkts); start += DefaultMaxPacketsPerConn {
 		end := min(start+DefaultMaxPacketsPerConn, len(pkts))
-		if err := sendChunkWithTLS(ctx, addr, password, encryption, tlsCfg, pkts[start:end], legacyStaticIV); err != nil {
+		if err := sendChunkWithTLS(ctx, addr, password, encryption, tlsCfg, pkts[start:end]); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func sendChunkWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet, legacyStaticIV bool) error {
+func sendChunkWithTLS(ctx context.Context, addr, password string, encryption int, tlsCfg *tls.Config, pkts []Packet) error {
 	var (
 		conn net.Conn
 		err  error
@@ -913,13 +897,9 @@ func sendChunkWithTLS(ctx context.Context, addr, password string, encryption int
 			return err
 		}
 		if encryption != EncryptNone {
-			ivToUse := baseIV
-			if !legacyStaticIV {
-				d := derivePacketIV(baseIV, uint64(idx))
-				ivToUse = d[:]
-			}
-			if encErr := encryptPacketBytes(encryption, raw[:], ivToUse, password); encErr != nil {
-				return encErr
+			iv := derivePacketIV(baseIV, uint64(idx))
+			if err := encryptPacketBytes(encryption, raw[:], iv[:], password); err != nil {
+				return err
 			}
 		}
 		if _, err := conn.Write(raw[:]); err != nil {
@@ -963,16 +943,6 @@ func derivePacketIV(baseIV []byte, pktIdx uint64) [IVSize]byte {
 // MarshalDataPacket serializes a Packet into the 720-byte NSCA v3 wire format
 // with a valid IEEE CRC32 checksum.
 func MarshalDataPacket(pkt Packet) ([DataPacketSize]byte, error) {
-	return marshalDataPacketVersion(pkt, PacketVersion3)
-}
-
-// MarshalDataPacketV2 serializes a Packet into the 720-byte aligned NSCA v2 wire format
-// with a valid IEEE CRC32 checksum.
-func MarshalDataPacketV2(pkt Packet) ([DataPacketSize]byte, error) {
-	return marshalDataPacketVersion(pkt, PacketVersion2)
-}
-
-func marshalDataPacketVersion(pkt Packet, version uint16) ([DataPacketSize]byte, error) {
 	var raw [DataPacketSize]byte
 	if pkt.HostName == "" {
 		return raw, ErrEmptyHostName
@@ -981,7 +951,7 @@ func marshalDataPacketVersion(pkt Packet, version uint16) ([DataPacketSize]byte,
 		return raw, ErrInvalidReturnCode
 	}
 
-	binary.BigEndian.PutUint16(raw[0:2], version)
+	binary.BigEndian.PutUint16(raw[0:2], uint16(PacketVersion3))
 	// Bytes [2:4] are alignment padding (zero).
 	// Bytes [4:8] stay zero while computing CRC32.
 	ts := uint32(pkt.Timestamp.Unix())
@@ -995,35 +965,6 @@ func marshalDataPacketVersion(pkt Packet, version uint16) ([DataPacketSize]byte,
 
 	sum := crc32.ChecksumIEEE(raw[:])
 	binary.BigEndian.PutUint32(raw[4:8], sum)
-	return raw, nil
-}
-
-// MarshalPackedDataPacket serializes a Packet into the 716-byte packed NSCA wire format
-// (version 2 or 3, without C struct alignment padding).
-func MarshalPackedDataPacket(pkt Packet, version int) ([PackedDataPacketSize]byte, error) {
-	var raw [PackedDataPacketSize]byte
-	if version != PacketVersion2 && version != PacketVersion3 {
-		return raw, fmt.Errorf("%w: got %d, want %d or %d", ErrInvalidVersion, version, PacketVersion2, PacketVersion3)
-	}
-	if pkt.HostName == "" {
-		return raw, ErrEmptyHostName
-	}
-	if pkt.ReturnCode < 0 || pkt.ReturnCode > 3 {
-		return raw, ErrInvalidReturnCode
-	}
-
-	binary.BigEndian.PutUint16(raw[0:2], uint16(version))
-	// Bytes [2:6] stay zero while computing CRC32.
-	ts := uint32(pkt.Timestamp.Unix())
-	binary.BigEndian.PutUint32(raw[6:10], ts)
-	binary.BigEndian.PutUint16(raw[10:12], uint16(int16(pkt.ReturnCode)))
-
-	copyNullTerminated(raw[12:12+HostNameSize], pkt.HostName)
-	copyNullTerminated(raw[76:76+ServiceDescSize], pkt.ServiceDesc)
-	copyNullTerminated(raw[204:204+PluginOutputSize], pkt.PluginOutput)
-
-	sum := crc32.ChecksumIEEE(raw[:])
-	binary.BigEndian.PutUint32(raw[2:6], sum)
 	return raw, nil
 }
 

@@ -45,7 +45,7 @@ Use this runbook to operate the 6-daemon distributed architecture (`arbiter`, `s
 - **Contact Downtimes** (silence alerts for an on-call person without silencing hosts):
   - `POST /api/v1/commands/contact-downtime` (`{contact_name, comment, start_time, end_time}`)
   - `DELETE /api/v1/commands/contact-downtime/{id}`
-- **Classic Nagios/Shinken External Commands (160 supported)**:
+- **Classic Nagios/Shinken External Commands (165 supported)**:
   - API: `POST /api/v1/commands/raw` with `{"command": "[1700000000] ACKNOWLEDGE_HOST_PROBLEM;web-01;1;1;0;admin;Investigating"}`.
   - Receiver file pipe: start Receiver with `--command-file /var/run/shinken/nagios.cmd` (or `--check-result-path` for Nagios check-result spool files).
 - **Nagios 4 Query Handler (`nagios.qh`)**:

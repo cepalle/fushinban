@@ -652,33 +652,6 @@ func (s *Server) verifyLocalCredentials(ctx context.Context, username, password 
 	return u, true, true, nil
 }
 
-// resolveHTPasswdContact returns the canonical contact name matching username in
-// CompiledConfig (case-insensitive exact match), or "" when no contact matches.
-func (s *Server) resolveHTPasswdContact(ctx context.Context, username string) (string, error) {
-	target := strings.TrimSpace(username)
-	if target == "" || s.config == nil {
-		return "", nil
-	}
-	snap, err := s.getConfigSnapshot(ctx)
-	if err != nil {
-		return "", err
-	}
-	if snap == nil || snap.scopeIndex == nil {
-		return "", nil
-	}
-	for _, c := range snap.scopeIndex.contacts {
-		if strings.EqualFold(strings.TrimSpace(c.Name), target) {
-			return strings.TrimSpace(c.Name), nil
-		}
-	}
-	for member := range snap.scopeIndex.groupsByUser {
-		if strings.EqualFold(strings.TrimSpace(member), target) {
-			return strings.TrimSpace(member), nil
-		}
-	}
-	return "", nil
-}
-
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if s.authStore == nil && s.htpasswd == nil {
@@ -720,11 +693,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	// Fall back to htpasswd ONLY when the user does not exist in the local store,
 	// so local accounts (password changes, OIDC accounts, demotions) stay authoritative.
 	if !found && s.htpasswd != nil && s.htpasswd.Verify(username, req.Password) {
-		contactName, cErr := s.resolveHTPasswdContact(r.Context(), username)
-		if cErr != nil {
-			s.writeBadGatewayError(w, r, "failed to resolve htpasswd contact scope", cErr)
-			return
-		}
 		role := s.htpasswdDefaultRole
 		if !isValidRole(role) {
 			role = "viewer"
@@ -734,7 +702,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			Username:    username,
 			Role:        role,
 			DisplayName: username,
-			ContactName: contactName,
+			ContactName: username, // as in the Nagios CGIs: a user is the contact of the same name, or sees nothing
 			AuthSource:  htpasswdAuthSource,
 		}
 		ok = true
@@ -992,16 +960,6 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		s.writeUserStoreError(w, r, err, "", "create user failed")
 		return
 	}
-	if req.ContactName != "" && u.ContactName != req.ContactName {
-		if cs, ok := s.authStore.(store.UserContactScopeStore); ok {
-			if scoped, cErr := cs.SetUserContactName(r.Context(), u.ID, req.ContactName); cErr != nil {
-				s.writeUserStoreError(w, r, cErr, "", "set user contact scope failed")
-				return
-			} else if scoped != nil {
-				u = scoped
-			}
-		}
-	}
 	u.PasswordHash = ""
 	s.audit(r.Context(), currentClaims(r).Username, "CREATE_USER", u.Username, mustJSON(map[string]any{
 		"role":         u.Role,
@@ -1097,19 +1055,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 	contactChanged := false
 	if req.ContactName != nil {
-		desiredContact := strings.TrimSpace(*req.ContactName)
-		if cs, ok := s.authStore.(store.UserContactScopeStore); ok {
-			if scoped, cErr := cs.SetUserContactName(r.Context(), id, desiredContact); cErr != nil {
-				s.writeUserStoreError(w, r, cErr, "", "update user contact scope failed")
-				return
-			} else if scoped != nil {
-				contactChanged = target.ContactName != scoped.ContactName
-				updated = scoped
-			}
-		} else {
-			writeProblemReq(w, r, http.StatusNotImplemented, "not_implemented", "user contact scope store is not configured")
+		updated, err = s.authStore.SetUserContactName(r.Context(), id, *req.ContactName)
+		if err != nil {
+			s.writeUserStoreError(w, r, err, "", "update user contact scope failed")
 			return
 		}
+		contactChanged = target.ContactName != updated.ContactName
 	}
 	if contactChanged {
 		if bumper, ok := s.authStore.(TokenVersionBumper); ok {

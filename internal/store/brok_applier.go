@@ -25,6 +25,7 @@ type BrokTarget interface {
 	UpsertDaemon(ctx context.Context, d domain.DaemonInfo) error
 	SaveConfigSnapshot(ctx context.Context, snap domain.ConfigSnapshot) error
 	UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error
+	UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error
 }
 
 // InitialSyncApplier is an optional extension implemented by stores that apply a
@@ -68,6 +69,11 @@ func ApplyBrokTo(ctx context.Context, target BrokTarget, b domain.Brok) error {
 				return err
 			}
 		}
+		for _, o := range p.Overrides {
+			if err := target.UpsertRuntimeOverride(ctx, o); err != nil {
+				return err
+			}
+		}
 		return nil
 	case domain.BrokContactDowntime:
 		var cd domain.ContactDowntime
@@ -75,6 +81,12 @@ func ApplyBrokTo(ctx context.Context, target BrokTarget, b domain.Brok) error {
 			return err
 		}
 		return target.UpsertContactDowntime(ctx, cd)
+	case domain.BrokRuntimeOverride:
+		var o domain.RuntimeOverride
+		if err := json.Unmarshal(b.Payload, &o); err != nil {
+			return err
+		}
+		return target.UpsertRuntimeOverride(ctx, o)
 	case domain.BrokHostStatus:
 		var h domain.HostStatus
 		if err := json.Unmarshal(b.Payload, &h); err != nil {

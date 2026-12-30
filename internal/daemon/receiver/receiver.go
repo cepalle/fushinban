@@ -23,7 +23,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/cepalle/shinken-go/internal/clock"
@@ -46,6 +45,7 @@ const (
 	maxSpoolLineBytes                  = 1 << 20
 	defaultMaxDeadLetterBytes    int64 = 10 << 20
 	deadLetterFlushBatch               = 64
+	deadLetterSuffix                   = ".deadletter"
 )
 
 var errReceiverStandby = errors.New("receiver is in standby mode")
@@ -68,7 +68,6 @@ type Options struct {
 	LegacyStaticXORIV     bool
 	CommandFile           string
 	CheckResultPath       string
-	MaxCheckResultFileAge time.Duration
 	MaxConcurrentForwards int
 	Clock                 clock.Clock
 	Logger                *slog.Logger
@@ -94,6 +93,7 @@ type Daemon struct {
 	schedulerEpoch atomic.Int64
 	schedulers     []rpc.PeerEndpoint
 	hostRoutes     map[string]string
+	maxResultAge   time.Duration // zero keeps files whatever their age
 	nscaBoundAddr  string
 	routes         atomic.Pointer[routingSnapshot]
 	nscaSrv        atomic.Pointer[nsca.Server]
@@ -143,6 +143,7 @@ func New(opts Options) (*Daemon, error) {
 		batchSem:           make(chan struct{}, opts.MaxConcurrentForwards),
 		maxDeadLetterBytes: defaultMaxDeadLetterBytes,
 		hostRoutes:         make(map[string]string),
+		maxResultAge:       defaultMaxCheckResultFileAge,
 	}
 	d.active.Store(true) // default active at boot until explicitly placed on standby via PushConfig
 	return d, nil
@@ -442,7 +443,7 @@ func (d *Daemon) deadLetterLimit() int64 {
 
 func (d *Daemon) deadLetterPipeLine(line, reason string) {
 	if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
-		if dlErr := appendDeadLetterFileWithLimit(cmdFile+".deadletter", []string{line}, d.deadLetterLimit()); dlErr != nil {
+		if dlErr := appendDeadLetterFileWithLimit(cmdFile+deadLetterSuffix, []string{line}, d.deadLetterLimit()); dlErr != nil {
 			d.logger.Warn("failed to dead-letter "+reason+" command pipe line", "err", dlErr)
 		}
 	}
@@ -475,6 +476,14 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 			d.errors.Add(1)
 			d.logger.Warn("invalid command pipe line", "line", line, "err", err)
 			d.deadLetterPipeLine(line, "invalid")
+			continue
+		}
+		if cmd.Kind == domain.CmdProcessFile {
+			if err := d.includeCommandFile(cmd); err != nil {
+				d.errors.Add(1)
+				d.logger.Warn("command pipe entry refused", "err", err)
+				d.deadLetterPipeLine(line, "refused")
+			}
 			continue
 		}
 		fwdErr := d.ForwardCommand(ctx, cmd)
@@ -564,7 +573,7 @@ func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
 		failedCount++
 	}
 
-	dlPath := procPath + ".deadletter"
+	dlPath := procPath + deadLetterSuffix
 	dlLimit := d.deadLetterLimit()
 	flushDeadLetters := func() {
 		if len(deadLetterLines) == 0 {
@@ -601,6 +610,18 @@ func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
 		}
 		if ctx.Err() != nil {
 			writeFailedLine(line)
+			continue
+		}
+		if cmd.Kind == domain.CmdProcessFile {
+			includeErr := errNestedProcessFile
+			if bringsInOtherFiles(procPath) {
+				includeErr = d.includeCommandFile(cmd)
+			}
+			if includeErr != nil {
+				d.errors.Add(1)
+				d.logger.Warn("command file entry refused; dead-lettering", "path", procPath, "err", includeErr)
+				queueDeadLetter(line)
+			}
 			continue
 		}
 		fwdErr := d.ForwardCommand(ctx, cmd)
@@ -754,8 +775,11 @@ func (d *Daemon) nextProcessingPath(filePath string) string {
 	if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {
 		return base
 	}
-	seq := d.spoolSeq.Add(1)
-	return fmt.Sprintf("%s.%020d.%06d", base, d.clk.Now().UnixNano(), seq)
+	return d.queuedProcessingPath(filePath)
+}
+
+func (d *Daemon) queuedProcessingPath(filePath string) string {
+	return fmt.Sprintf("%s.processing.%020d.%06d", filePath, d.clk.Now().UnixNano(), d.spoolSeq.Add(1))
 }
 
 func findProcessingFiles(filePath string) []string {
@@ -773,7 +797,7 @@ func findProcessingFiles(filePath string) []string {
 			continue
 		}
 		name := e.Name()
-		if name == exact || strings.HasPrefix(name, prefix) {
+		if name == exact || (strings.HasPrefix(name, prefix) && !strings.Contains(name, deadLetterSuffix)) {
 			files = append(files, filepath.Join(dir, name))
 		}
 	}
@@ -858,7 +882,7 @@ func (d *Daemon) sendCommandWithEpochs(ctx context.Context, targetURL string, cm
 }
 
 // ForwardCommand routes an ExternalCommand to the Scheduler owning cmd.HostName,
-// or concurrently to all active Schedulers for global commands such as contact downtimes.
+// or to all active Schedulers when its targets are not tied to one host.
 // On HTTP 421, 503, or 409, alternate active Schedulers are probed (evicting the
 // stale host route on 421).
 func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand) error {
@@ -866,68 +890,18 @@ func (d *Daemon) ForwardCommand(ctx context.Context, cmd domain.ExternalCommand)
 }
 
 func (d *Daemon) forwardCommand(ctx context.Context, cmd domain.ExternalCommand, leaderEpoch, schedEpoch int64) error {
-	broadcast := false
-	anySuccess := false
-	switch cmd.Kind {
-	case domain.CmdScheduleContactDowntime, domain.CmdScheduleHostgroupDowntime:
-		broadcast = true
-		if strings.TrimSpace(cmd.TargetID) == "" {
-			cmd.TargetID = uuid.NewString()
-		}
-	case domain.CmdCancelContactDowntime:
-		broadcast = true
-	case domain.CmdCancelDowntime:
-		if strings.TrimSpace(cmd.HostName) == "" {
-			broadcast = true
-			anySuccess = true
-		}
-	case domain.CmdDeleteComment:
-		if strings.TrimSpace(cmd.HostName) == "" {
-			broadcast = true
-		}
-	default:
+	if cmd.Kind == domain.CmdProcessFile {
+		d.errors.Add(1)
+		return domain.ErrProcessFileSource
 	}
-	if broadcast {
-		urls := d.activeSchedulerURLs()
-		if len(urls) == 0 {
+	if cmd.Everywhere() {
+		err := satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, func(ctx context.Context, url string, cmd domain.ExternalCommand) error {
+			return d.sendCommandWithEpochs(ctx, url, cmd, leaderEpoch, schedEpoch)
+		})
+		if err != nil {
 			d.errors.Add(1)
-			return fmt.Errorf("no active scheduler available")
 		}
-		var (
-			mu        sync.Mutex
-			errs      []error
-			succeeded bool
-			g         errgroup.Group
-		)
-		g.SetLimit(16)
-		for _, u := range urls {
-			targetURL := u
-			g.Go(func() error {
-				if err := d.sendCommandWithEpochs(ctx, targetURL, cmd, leaderEpoch, schedEpoch); err != nil {
-					if !anySuccess {
-						d.errors.Add(1)
-					}
-					mu.Lock()
-					errs = append(errs, err)
-					mu.Unlock()
-				} else {
-					mu.Lock()
-					succeeded = true
-					mu.Unlock()
-				}
-				return nil
-			})
-		}
-		if waitErr := g.Wait(); waitErr != nil {
-			errs = append(errs, waitErr)
-		}
-		if anySuccess && succeeded {
-			return nil
-		}
-		if anySuccess && len(errs) > 0 {
-			d.errors.Add(int64(len(errs)))
-		}
-		return errors.Join(errs...)
+		return err
 	}
 
 	url, err := d.routeHost(cmd.HostName)
@@ -1096,6 +1070,11 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 	satellite.UpdateMaxEpoch(&d.schedulerEpoch, maxSchedEpoch)
 	d.active.Store(req.Active)
 	d.configHash = req.ConfigHash
+	if req.MaxCheckResultFileAge != nil {
+		d.maxResultAge = *req.MaxCheckResultFileAge
+	} else {
+		d.maxResultAge = defaultMaxCheckResultFileAge
+	}
 	d.schedulers = append([]rpc.PeerEndpoint(nil), req.Peers.Schedulers...)
 	if req.Peers.HostRoutes != nil {
 		d.hostRoutes = req.Peers.HostRoutes
@@ -1283,6 +1262,10 @@ func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
 		cmd, err := extcmd.ParseExternalCommand(line, "receiver")
 		if err != nil {
 			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		if cmd.Kind == domain.CmdProcessFile {
+			rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": domain.ErrProcessFileSource.Error()})
 			return
 		}
 		cmds = append(cmds, cmd)

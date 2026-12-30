@@ -3,26 +3,30 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/config"
-	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/discovery"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsutil"
 	"github.com/cepalle/shinken-go/internal/migration"
+	"github.com/cepalle/shinken-go/internal/nagfmt"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -142,65 +146,44 @@ func runObjectsCache(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	obj := compiledToObjectsMap(compiled)
-	data := broker.RenderObjectsCache(obj)
-	if err := broker.WriteObjectsCache(*outPath, data); err != nil {
-		return err
+	data := nagfmt.Objects(compiledObjects(compiled), "shinken-go-"+version, time.Now())
+	if err := fsutil.WriteFileAtomic(*outPath, data, 0o640); err != nil {
+		return fmt.Errorf("write objects.cache: %w", err)
 	}
 	fmt.Fprintf(stdout, "Wrote objects.cache (%d bytes) to %s (hosts=%d services=%d)\n",
 		len(data), *outPath, len(compiled.Hosts), len(compiled.Services))
 	return nil
 }
 
-func compiledToObjectsMap(c *config.CompiledConfig) map[string]any {
-	hosts := make([]domain.Host, 0, len(c.Hosts))
-	for _, h := range c.Hosts {
-		hosts = append(hosts, h)
+// compiledObjects lists the compiled objects by name.
+func compiledObjects(c *config.CompiledConfig) *catalog.Objects {
+	return &catalog.Objects{
+		Hash:           c.Hash,
+		Settings:       c.GlobalSettings,
+		IntervalLength: c.IntervalLength,
+		Hosts:          byName(c.Hosts, strings.Compare),
+		Services: byName(c.Services, func(a, b domain.ServiceKey) int {
+			return cmp.Or(strings.Compare(a.HostName, b.HostName), strings.Compare(a.Description, b.Description))
+		}),
+		Commands:            byName(c.Commands, strings.Compare),
+		Contacts:            byName(c.Contacts, strings.Compare),
+		ContactGroups:       byName(c.ContactGrp, strings.Compare),
+		HostGroups:          byName(c.HostGrp, strings.Compare),
+		ServiceGroups:       byName(c.ServiceGrp, strings.Compare),
+		TimePeriods:         byName(c.TimePeriod, strings.Compare),
+		HostDependencies:    c.HostDeps,
+		ServiceDependencies: c.ServiceDeps,
+		HostEscalations:     c.HostEscs,
+		ServiceEscalations:  c.ServiceEscs,
 	}
-	services := make([]domain.Service, 0, len(c.Services))
-	for _, s := range c.Services {
-		services = append(services, s)
+}
+
+func byName[K comparable, V any](objects map[K]V, compare func(a, b K) int) []V {
+	out := make([]V, 0, len(objects))
+	for _, name := range slices.SortedFunc(maps.Keys(objects), compare) {
+		out = append(out, objects[name])
 	}
-	commands := make([]domain.Command, 0, len(c.Commands))
-	for _, cmd := range c.Commands {
-		commands = append(commands, cmd)
-	}
-	contacts := make([]domain.Contact, 0, len(c.Contacts))
-	for _, ct := range c.Contacts {
-		contacts = append(contacts, ct)
-	}
-	contactGroups := make([]domain.ContactGroup, 0, len(c.ContactGrp))
-	for _, g := range c.ContactGrp {
-		contactGroups = append(contactGroups, g)
-	}
-	hostGroups := make([]domain.HostGroup, 0, len(c.HostGrp))
-	for _, g := range c.HostGrp {
-		hostGroups = append(hostGroups, g)
-	}
-	serviceGroups := make([]domain.ServiceGroup, 0, len(c.ServiceGrp))
-	for _, g := range c.ServiceGrp {
-		serviceGroups = append(serviceGroups, g)
-	}
-	periods := make([]domain.TimePeriod, 0, len(c.TimePeriod))
-	for _, p := range c.TimePeriod {
-		periods = append(periods, p)
-	}
-	return map[string]any{
-		"hash":                 c.Hash,
-		"source":               c.Source,
-		"hosts":                hosts,
-		"services":             services,
-		"commands":             commands,
-		"contacts":             contacts,
-		"contact_groups":       contactGroups,
-		"host_groups":          hostGroups,
-		"service_groups":       serviceGroups,
-		"time_periods":         periods,
-		"host_dependencies":    c.HostDeps,
-		"service_dependencies": c.ServiceDeps,
-		"host_escalations":     c.HostEscs,
-		"service_escalations":  c.ServiceEscs,
-	}
+	return out
 }
 
 func runStatusDat(args []string, stdout, stderr io.Writer) error {

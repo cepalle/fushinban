@@ -33,6 +33,12 @@ type BrokerModule interface {
 	Close() error
 }
 
+// brokerAwareModule is implemented by the built-in modules that need the state or the
+// configuration known to the Broker. setBroker is called before Init.
+type brokerAwareModule interface {
+	setBroker(d *Daemon)
+}
+
 var (
 	globalModuleFactoriesMu sync.RWMutex
 	globalModuleFactories   = make(map[string]func() BrokerModule)

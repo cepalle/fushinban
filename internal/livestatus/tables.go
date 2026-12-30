@@ -77,7 +77,10 @@ var validTableColumns = map[string]map[string]bool{
 		"bp_rule_services": true, "daemons_healthy": true, "daemons_total": true,
 		"enable_notifications": true, "accept_passive_host_checks": true, "accept_passive_service_checks": true,
 		"execute_host_checks": true, "execute_service_checks": true, "enable_event_handlers": true,
-		"enable_flap_detection": true, "interval_length": true, "storage_backend": true,
+		"enable_flap_detection": true, "process_performance_data": true,
+		"check_host_freshness": true, "check_service_freshness": true,
+		"obsess_over_hosts": true, "obsess_over_services": true,
+		"interval_length": true, "storage_backend": true,
 		"livestatus_version": true, "program_version": true,
 	},
 	"log": {
@@ -85,6 +88,7 @@ var validTableColumns = map[string]map[string]bool{
 		"host_name": true, "service_desc": true, "service_description": true,
 		"state": true, "state_type": true, "attempt": true,
 		"output": true, "plugin_output": true, "message": true,
+		"class": true, "contact_name": true, "command_name": true,
 	},
 	"daemons": {
 		"name": true, "role": true, "realm": true, "address": true, "port": true,
@@ -727,6 +731,13 @@ func queryNeedsLongOutput(q parsedQuery) bool {
 func queryNeedsCustomVars(q parsedQuery) bool {
 	return queryReferencesColumn(q, func(col string) bool {
 		return strings.EqualFold(strings.TrimSpace(col), "custom_variables")
+	})
+}
+
+func queryNeedsContacts(q parsedQuery) bool {
+	return queryReferencesColumn(q, func(col string) bool {
+		lc := strings.ToLower(strings.TrimSpace(col))
+		return lc == "contacts" || lc == "contact_groups"
 	})
 }
 

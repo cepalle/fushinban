@@ -13,12 +13,15 @@ import (
 	"time"
 )
 
-func sdNotifyTo(socketAddr, state string) error {
+// sdNotifyTo sends a state to systemd. A daemon that stops has a canceled context, and still has
+// to say so.
+func sdNotifyTo(ctx context.Context, socketAddr, state string) error {
 	addr := normalizeNotifySocketAddr(socketAddr)
 	if addr == "" || state == "" {
 		return nil
 	}
-	conn, err := net.DialTimeout("unixgram", addr, time.Second)
+	dialer := net.Dialer{Timeout: time.Second}
+	conn, err := dialer.DialContext(context.WithoutCancel(ctx), "unixgram", addr) // #nosec G704 -- local datagram socket given by systemd in NOTIFY_SOCKET
 	if err != nil {
 		return err
 	}
@@ -28,18 +31,18 @@ func sdNotifyTo(socketAddr, state string) error {
 	return err
 }
 
-func sdNotify(state string) error {
+func sdNotify(ctx context.Context, state string) error {
 	sock := strings.TrimSpace(os.Getenv("NOTIFY_SOCKET"))
 	if sock == "" {
 		return nil
 	}
-	return sdNotifyTo(sock, state)
+	return sdNotifyTo(ctx, sock, state)
 }
 
-func sdNotifyReady() error     { return sdNotify("READY=1") }
-func sdNotifyReloading() error { return sdNotify("RELOADING=1") }
-func sdNotifyStopping() error  { return sdNotify("STOPPING=1") }
-func sdNotifyWatchdog() error  { return sdNotify("WATCHDOG=1") }
+func sdNotifyReady(ctx context.Context) error     { return sdNotify(ctx, "READY=1") }
+func sdNotifyReloading(ctx context.Context) error { return sdNotify(ctx, "RELOADING=1") }
+func sdNotifyStopping(ctx context.Context) error  { return sdNotify(ctx, "STOPPING=1") }
+func sdNotifyWatchdog(ctx context.Context) error  { return sdNotify(ctx, "WATCHDOG=1") }
 
 // startSDWatchdog periodically sends WATCHDOG=1 when both NOTIFY_SOCKET and
 // WATCHDOG_USEC are configured by systemd.
@@ -61,7 +64,7 @@ func startSDWatchdog(ctx context.Context, logger *slog.Logger) func() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if err := sdNotifyWatchdog(); err != nil && logger != nil {
+				if err := sdNotifyWatchdog(ctx); err != nil && logger != nil {
 					logger.Debug("systemd watchdog notify failed", "err", err)
 				}
 			}

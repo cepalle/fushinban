@@ -117,6 +117,44 @@ func (el escalationList) at(i int) escalationSpec {
 	}
 }
 
+// escalationMatch is what the escalations in force for one notification ask for.
+type escalationMatch struct {
+	any      bool
+	mask     uint64 // which of the first 64 escalations match
+	rest     []int  // the others that match
+	interval time.Duration
+}
+
+// match finds the escalations that apply to notification number num.
+func (el escalationList) match(num int, optCode string, ctx EvalContext, now time.Time) escalationMatch {
+	var m escalationMatch
+	for i := range el.len() {
+		esc := el.at(i)
+		if !matchesEscalation(num, esc.firstNotification, esc.lastNotification, esc.escalationPeriod, esc.escalationOptions, optCode, ctx, now) {
+			continue
+		}
+		m.any = true
+		if i < 64 {
+			m.mask |= 1 << i
+		} else {
+			m.rest = append(m.rest, i)
+		}
+		if esc.notificationInterval > 0 && (m.interval == 0 || esc.notificationInterval < m.interval) {
+			m.interval = esc.notificationInterval
+		}
+	}
+	return m
+}
+
+// reminderInterval returns the time between two notifications of the same problem, 0 for no
+// reminder. Escalations without any interval notify once.
+func (m escalationMatch) reminderInterval(base time.Duration) time.Duration {
+	if m.any {
+		return m.interval
+	}
+	return base
+}
+
 func evalNotification(
 	in notifEvalInput,
 	escalations escalationList,
@@ -169,7 +207,7 @@ func evalNotification(
 	}
 
 	// Problem notification requires HARD state, not acked, not suppressed impact or dependency.
-	if in.stateType != domain.StateHard || in.acknowledged {
+	if in.stateType != domain.StateHard || in.acknowledged || now.Before(ctx.ProblemsHeldUntil) {
 		return nil
 	}
 	if ctx.SuppressImpactAlerts && in.isImpact && !in.isProblem {
@@ -187,11 +225,7 @@ func evalNotification(
 		return nil
 	}
 	if in.firstNotifDelay > 0 && *in.notificationNumber == 0 {
-		delayRef := in.lastHardStateChange
-		if delayRef == nil || delayRef.IsZero() {
-			delayRef = in.problemStartedAt
-		}
-		if delayRef != nil && !delayRef.IsZero() && now.Sub(*delayRef) < in.firstNotifDelay {
+		if since := in.problemSince(); since != nil && now.Sub(*since) < in.firstNotifDelay {
 			return nil
 		}
 	}
@@ -200,39 +234,8 @@ func evalNotification(
 	}
 
 	nextNum := *in.notificationNumber + 1
-	interval := in.notificationInterval
-	var useEsc bool
-	var escInterval time.Duration
-	var hasPositiveEscInterval bool
-	n := escalations.len()
-	var matchedMask uint64
-	var matchedIdx []int
-	for i := range n {
-		esc := escalations.at(i)
-		if !matchesEscalation(nextNum, esc.firstNotification, esc.lastNotification, esc.escalationPeriod, esc.escalationOptions, in.optCode, ctx, now) {
-			continue
-		}
-		useEsc = true
-		if i < 64 {
-			matchedMask |= 1 << i
-		} else {
-			matchedIdx = append(matchedIdx, i)
-		}
-		if esc.notificationInterval > 0 {
-			hasPositiveEscInterval = true
-			if escInterval == 0 || esc.notificationInterval < escInterval {
-				escInterval = esc.notificationInterval
-			}
-		}
-	}
-	if useEsc {
-		if hasPositiveEscInterval {
-			interval = escInterval
-		} else {
-			// Escalation notification_interval == 0 means notify once, stop re-notifying.
-			interval = 0
-		}
-	}
+	match := escalations.match(nextNum, in.optCode, ctx, now)
+	interval := match.reminderInterval(in.notificationInterval)
 
 	shouldSend := *in.notificationNumber == 0 || in.hardChange ||
 		(interval > 0 && *in.lastNotification != nil && now.Sub(**in.lastNotification) >= interval)
@@ -241,14 +244,14 @@ func evalNotification(
 	}
 
 	var escTargets []string
-	if useEsc {
-		for i := range min(n, 64) {
-			if (matchedMask & (1 << i)) != 0 {
+	if match.any {
+		for i := range min(escalations.len(), 64) {
+			if match.mask&(1<<i) != 0 {
 				esc := escalations.at(i)
 				escTargets = appendEscalationTargets(escTargets, &esc, ctx.ContactGroups)
 			}
 		}
-		for _, i := range matchedIdx {
+		for _, i := range match.rest {
 			esc := escalations.at(i)
 			escTargets = appendEscalationTargets(escTargets, &esc, ctx.ContactGroups)
 		}
@@ -261,9 +264,59 @@ func evalNotification(
 		Output:      in.output,
 		Number:      nextNum,
 		Targets:     escTargets,
-		UseEsc:      useEsc,
-		EscInterval: escInterval,
+		UseEsc:      match.any,
+		EscInterval: match.interval,
 	}
+}
+
+// HostReminderDue reports whether the problem notification of a host is due because of the time
+// that passed: a first_notification_delay that is over or the next reminder.
+func HostReminderDue(status *domain.HostStatus, cfg domain.Host, escalations []domain.HostEscalation, ctx EvalContext) bool {
+	return reminderDue(&notifEvalInput{
+		optCode:              hostStateOptionCode(status.State),
+		notificationInterval: cfg.NotificationInterval,
+		firstNotifDelay:      cfg.FirstNotifDelay,
+		lastHardStateChange:  status.LastHardStateChange,
+		problemStartedAt:     status.ProblemStartedAt,
+		lastNotification:     &status.LastNotification,
+		notificationNumber:   &status.NotificationNumber,
+	}, escalationList{host: escalations}, ctx)
+}
+
+// ServiceReminderDue is HostReminderDue for a service.
+func ServiceReminderDue(status *domain.ServiceStatus, cfg domain.Service, escalations []domain.ServiceEscalation, ctx EvalContext) bool {
+	return reminderDue(&notifEvalInput{
+		optCode:              serviceStateOptionCode(status.State),
+		notificationInterval: cfg.NotificationInterval,
+		firstNotifDelay:      cfg.FirstNotifDelay,
+		lastHardStateChange:  status.LastHardStateChange,
+		problemStartedAt:     status.ProblemStartedAt,
+		lastNotification:     &status.LastNotification,
+		notificationNumber:   &status.NotificationNumber,
+	}, escalationList{svc: escalations}, ctx)
+}
+
+func reminderDue(in *notifEvalInput, escalations escalationList, ctx EvalContext) bool {
+	if *in.notificationNumber == 0 {
+		since := in.problemSince()
+		return in.firstNotifDelay > 0 && since != nil && ctx.Now.Sub(*since) >= in.firstNotifDelay
+	}
+	last := *in.lastNotification
+	if last == nil || last.IsZero() {
+		return false
+	}
+	interval := escalations.match(*in.notificationNumber+1, in.optCode, ctx, ctx.Now).reminderInterval(in.notificationInterval)
+	return interval > 0 && ctx.Now.Sub(*last) >= interval
+}
+
+// problemSince returns when the problem became certain, or else when it began.
+func (in *notifEvalInput) problemSince() *time.Time {
+	for _, t := range []*time.Time{in.lastHardStateChange, in.problemStartedAt} {
+		if t != nil && !t.IsZero() {
+			return t
+		}
+	}
+	return nil
 }
 
 // EvaluateHostNotifications executes Phase 2 of host check evaluation (called after graph.Analyze).

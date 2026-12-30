@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -176,6 +177,12 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 		StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(time.Hour),
 		Active: true, CreatedAt: now.Add(-15 * time.Minute),
 	})
+	_ = st.UpsertDowntime(ctx, domain.Downtime{
+		ID: "dt-hyd-2", ObjectType: domain.ObjectService, HostName: "web-01", ServiceDesc: "HTTP",
+		Author: "alice", Comment: "maintenance window",
+		StartTime: now.Add(-10 * time.Minute), EndTime: now.Add(time.Hour),
+		Active: true, CreatedAt: now.Add(-15 * time.Minute),
+	})
 	_ = st.UpsertAcknowledgement(ctx, domain.Acknowledgement{
 		ID: "ack-hyd-1", ObjectType: domain.ObjectHost, HostName: "web-01",
 		Author: "alice", Comment: "tracking incident",
@@ -217,6 +224,7 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 				Name: "web-01", Alias: "Web 01", Address: "10.0.0.1", CheckCommand: "chk",
 				CheckInterval: time.Minute, MaxCheckAttempts: 3, ActiveChecksEnabled: true,
 				NotificationsEnabled: true, BusinessImpact: domain.ImpactHigh, Realm: "All",
+				FlapDetectionEnabled: true,
 			},
 		},
 		Services: []domain.Service{
@@ -283,7 +291,7 @@ func TestScheduler_ColdStartRetentionHydration(t *testing.T) {
 	if err := json.Unmarshal(batch.Broks[0].Payload, &syncPayload); err != nil {
 		t.Fatalf("unmarshal initial_sync: %v", err)
 	}
-	if len(syncPayload.Hosts) != 1 || syncPayload.Hosts[0].State != domain.HostDown || len(syncPayload.Downtimes) != 1 || len(syncPayload.Acknowledgements) != 1 || len(syncPayload.Comments) != 1 {
+	if len(syncPayload.Hosts) != 1 || syncPayload.Hosts[0].State != domain.HostDown || len(syncPayload.Downtimes) != 2 || len(syncPayload.Acknowledgements) != 1 || len(syncPayload.Comments) != 1 {
 		t.Fatalf("unexpected initial_sync payload after hydration: %+v", syncPayload)
 	}
 
@@ -1620,12 +1628,12 @@ func TestScheduler_NewNagiosExternalCommands(t *testing.T) {
 		t.Fatal("expected web-01 and all services in downtime after CmdScheduleHostSvcDowntime")
 	}
 
-	// Unknown hostgroup succeeds (broadcast-safe).
+	// A hostgroup without any host here: the caller asks the other Schedulers.
 	if err := s.ExecuteCommand(domain.ExternalCommand{
 		Kind: domain.CmdScheduleHostgroupDowntime, HostGroup: "nonexistent",
 		StartTime: &dtStart, EndTime: &dtEnd, TargetID: "hg-none",
-	}); err != nil {
-		t.Fatalf("expected nil for unowned/empty hostgroup, got %v", err)
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unowned/empty hostgroup, got %v", err)
 	}
 
 	// Hostgroup "web" with Host+Services creates deterministic IDs on web-01 only (not db-01).
@@ -1644,6 +1652,14 @@ func TestScheduler_NewNagiosExternalCommands(t *testing.T) {
 	}
 	if s.hosts["db-01"].InDowntime {
 		t.Fatal("expected db-01 NOT affected by hostgroup web downtime")
+	}
+
+	// Contacts are told that each downtime starts.
+	for _, a := range s.LeaseActions("react-1", 10) {
+		if a.NotificationType != domain.NotificationDowntimeStart {
+			t.Fatalf("expected only DOWNTIME_START notifications, got %+v", a)
+		}
+		s.SubmitActionResults([]domain.NotificationResult{{RequestID: a.ID, Attempt: a.Attempt, Success: true}})
 	}
 
 	// 9. CmdSendCustomNotification: non-forced suppressed in downtime; forced+broadcast sends to alice + esc-bob.

@@ -4,7 +4,6 @@ package scheduler
 
 import (
 	"container/heap"
-	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -12,53 +11,34 @@ import (
 
 const shrinkThreshold = 4096
 
-type checkKey struct {
-	objectType domain.ObjectType
-	hostName   string
-	svcDesc    string
-}
-
-// checkQueue holds the checks waiting for their due time, per realm, and those leased to
+// checkQueue holds the checks waiting for their due time, per route, and those leased to
 // Pollers. It is guarded by Daemon.mu.
 type checkQueue struct {
-	heaps        map[string]*checkHeap
-	queuedKeys   map[checkKey]*scheduledItem
-	inflight     map[string]*inflightLease
+	heaps      map[workRoute]*checkHeap
+	queuedKeys map[checkKey]*scheduledItem
+	inflight   map[string]*inflightLease
+	// leased counts the leases of each object, so that knowing whether a check is running does
+	// not take a walk through inflight.
+	leased       map[checkKey]int
 	inflightPeak int
 	inflightHeap leaseHeap
 }
 
 func newCheckQueue() checkQueue {
 	return checkQueue{
-		heaps:      make(map[string]*checkHeap),
+		heaps:      make(map[workRoute]*checkHeap),
 		queuedKeys: make(map[checkKey]*scheduledItem),
 		inflight:   make(map[string]*inflightLease),
+		leased:     make(map[checkKey]int),
 	}
 }
 
 type scheduledItem struct {
-	key        checkKey
-	objectType domain.ObjectType
-	hostName   string
-	svcDesc    string
-	realm      string
-	realmKey   string
-	tag        string
-	dueAt      time.Time
-	forced     bool
-	index      int
-}
-
-func normalizeRealmKey(realm string) string {
-	r := strings.ToLower(strings.TrimSpace(realm))
-	if r == "" {
-		return "all"
-	}
-	return r
-}
-
-func makeCheckKey(obj domain.ObjectType, hostName, svcDesc string) checkKey {
-	return checkKey{objectType: obj, hostName: hostName, svcDesc: svcDesc}
+	key    checkKey
+	route  workRoute
+	dueAt  time.Time
+	forced bool
+	index  int
 }
 
 type checkHeap []*scheduledItem
@@ -96,11 +76,16 @@ func (h *checkHeap) shrink() {
 
 type inflightLease struct {
 	req        domain.CheckRequest
+	route      workRoute
 	leasedAt   time.Time
 	deadline   time.Time
 	poller     string
 	activeMods []string
 	heapIdx    int
+}
+
+func (l *inflightLease) key() checkKey {
+	return makeCheckKey(l.req.ObjectType, l.req.HostName, l.req.ServiceDesc)
 }
 
 type leaseHeap []*inflightLease
@@ -139,108 +124,79 @@ func (h *leaseHeap) shrink() {
 func (q *checkQueue) shrinkLocked() {
 	q.inflightHeap.shrink()
 	for _, h := range q.heaps {
-		if h != nil {
-			h.shrink()
-		}
+		h.shrink()
 	}
 	if n := len(q.inflight); n > q.inflightPeak {
 		q.inflightPeak = n
 	}
 	if len(q.inflight) == 0 && q.inflightPeak > shrinkThreshold {
 		q.inflight = make(map[string]*inflightLease)
+		q.leased = make(map[checkKey]int)
 		q.inflightPeak = 0
 	}
 }
 
-func (q *checkQueue) checkHeapCountLocked() int {
-	total := 0
-	for _, h := range q.heaps {
-		if h != nil {
-			total += h.Len()
-		}
-	}
-	return total
-}
-
-func (q *checkQueue) updateItemRealmLocked(existing *scheduledItem, realm string) {
-	newRK := normalizeRealmKey(realm)
-	existing.realm = realm
-	if existing.realmKey == newRK {
-		return
-	}
-	q.detachLocked(existing)
-	existing.realmKey = newRK
-	q.attachLocked(existing)
-}
+func (q *checkQueue) checkHeapCountLocked() int { return len(q.queuedKeys) }
 
 func (q *checkQueue) attachLocked(it *scheduledItem) {
-	h := q.heaps[it.realmKey]
+	h := q.heaps[it.route]
 	if h == nil {
 		h = &checkHeap{}
-		q.heaps[it.realmKey] = h
+		q.heaps[it.route] = h
 	}
 	heap.Push(h, it)
 }
 
 func (q *checkQueue) detachLocked(it *scheduledItem) {
-	h := q.heaps[it.realmKey]
+	h := q.heaps[it.route]
 	if h == nil || it.index < 0 || it.index >= h.Len() {
 		return
 	}
 	heap.Remove(h, it.index)
 	if h.Len() == 0 {
-		delete(q.heaps, it.realmKey)
+		delete(q.heaps, it.route)
 	}
 }
 
-func (q *checkQueue) scheduleItemLocked(obj domain.ObjectType, hostName, svcDesc, realm string, due time.Time, forced bool) {
-	key := makeCheckKey(obj, hostName, svcDesc)
-	newRK := normalizeRealmKey(realm)
-	if existing, ok := q.queuedKeys[key]; ok {
-		changedDue := forced || due.Before(existing.dueAt)
-		if changedDue {
-			existing.dueAt = due
-			existing.forced = forced || existing.forced
-		}
-		if existing.realmKey != newRK {
-			q.updateItemRealmLocked(existing, realm)
-			return
-		}
-		existing.realm = realm
-		if changedDue {
-			heap.Fix(q.heaps[newRK], existing.index)
-		}
-		return
-	}
-	it := &scheduledItem{
-		key:        key,
-		objectType: obj,
-		hostName:   hostName,
-		svcDesc:    svcDesc,
-		realm:      realm,
-		realmKey:   newRK,
-		dueAt:      due,
-		forced:     forced,
-	}
-	q.queuedKeys[key] = it
-	q.attachLocked(it)
-}
-
-func (q *checkQueue) rescheduleCheckDueLocked(obj domain.ObjectType, hostName, svcDesc, realm string, due time.Time) {
-	key := makeCheckKey(obj, hostName, svcDesc)
-	existing, ok := q.queuedKeys[key]
+// scheduleItemLocked plans a check and returns when it is due. A check already planned earlier
+// is left as it is, unless forced.
+func (q *checkQueue) scheduleItemLocked(key checkKey, route workRoute, due time.Time, forced bool) time.Time {
+	it, ok := q.queuedKeys[key]
 	if !ok {
-		q.scheduleItemLocked(obj, hostName, svcDesc, realm, due, false)
+		it = &scheduledItem{key: key, route: route, dueAt: due, forced: forced}
+		q.queuedKeys[key] = it
+		q.attachLocked(it)
+		return due
+	}
+	if forced || due.Before(it.dueAt) {
+		it.forced = forced || it.forced
+		q.moveItemLocked(it, route, due)
+	} else {
+		q.moveItemLocked(it, route, it.dueAt)
+	}
+	return it.dueAt
+}
+
+// rescheduleItemLocked plans a check at due, even if it was planned earlier.
+func (q *checkQueue) rescheduleItemLocked(key checkKey, route workRoute, due time.Time) {
+	if it, ok := q.queuedKeys[key]; ok {
+		q.moveItemLocked(it, route, due)
 		return
 	}
-	existing.dueAt = due
-	newRK := normalizeRealmKey(realm)
-	if existing.realmKey != newRK {
-		q.updateItemRealmLocked(existing, realm)
+	q.scheduleItemLocked(key, route, due, false)
+}
+
+func (q *checkQueue) moveItemLocked(it *scheduledItem, route workRoute, due time.Time) {
+	if it.route != route {
+		q.detachLocked(it)
+		it.route, it.dueAt = route, due
+		q.attachLocked(it)
 		return
 	}
-	existing.realm = realm
-	heap.Fix(q.heaps[newRK], existing.index)
+	if !it.dueAt.Equal(due) {
+		it.dueAt = due
+		heap.Fix(q.heaps[route], it.index)
+	}
 }
 
 func (q *checkQueue) removeScheduledItemLocked(key checkKey) {
@@ -250,125 +206,67 @@ func (q *checkQueue) removeScheduledItemLocked(key checkKey) {
 	}
 }
 
-// popNextDueItemForRealmLocked removes the check due the longest that a Poller of realm key
-// reqRK may run: its own realm and "all", or every realm when reqRK is "all".
-func (q *checkQueue) popNextDueItemForRealmLocked(reqRK string, now time.Time) *scheduledItem {
-	var bestRK string
-	var bestH *checkHeap
-	consider := func(rk string) {
-		h := q.heaps[rk]
-		if h == nil || h.Len() == 0 {
-			return
+// nextItemLocked returns the check due first among those a Poller of realm key realm carrying
+// tags may run: in its own realm and "all", or in every realm when it serves "all".
+func (q *checkQueue) nextItemLocked(realm string, tags []string) *scheduledItem {
+	var next *scheduledItem
+	for route, h := range q.heaps {
+		if !route.servedBy(realm, tags) {
+			continue
 		}
 		top := (*h)[0]
-		if top.dueAt.After(now) {
-			return
-		}
-		if bestH == nil || top.dueAt.Before((*bestH)[0].dueAt) ||
-			(top.dueAt.Equal((*bestH)[0].dueAt) && rk < bestRK) {
-			bestRK = rk
-			bestH = h
+		if next == nil || top.dueAt.Before(next.dueAt) ||
+			(top.dueAt.Equal(next.dueAt) && (route.realm < next.route.realm || (route.realm == next.route.realm && route.tag < next.route.tag))) {
+			next = top
 		}
 	}
-	if reqRK == "all" {
-		for rk := range q.heaps {
-			consider(rk)
-		}
-	} else {
-		consider(reqRK)
-		consider("all")
-	}
-	if bestH == nil {
-		return nil
-	}
-	item := heap.Pop(bestH).(*scheduledItem)
-	if bestH.Len() == 0 {
-		delete(q.heaps, bestRK)
-	}
-	return item
+	return next
 }
 
-func (q *checkQueue) popNextDueItemForRealmAndTagsLocked(reqRK string, workerTags []string, tagOf func(item *scheduledItem) string, now time.Time) *scheduledItem {
-	if len(workerTags) == 0 {
-		return q.popNextDueItemForRealmLocked(reqRK, now)
-	}
-	var bestRK string
-	var bestH *checkHeap
-	bestIdx := -1
-	var bestDue time.Time
-	consider := func(rk string) {
-		h := q.heaps[rk]
-		if h == nil || h.Len() == 0 {
-			return
-		}
-		for i, it := range *h {
-			if it.dueAt.After(now) {
-				continue
-			}
-			tag := it.tag
-			if tagOf != nil {
-				tag = tagOf(it)
-			}
-			if !matchesTag(tag, workerTags) {
-				continue
-			}
-			if bestIdx < 0 || it.dueAt.Before(bestDue) || (it.dueAt.Equal(bestDue) && rk < bestRK) {
-				bestRK = rk
-				bestH = h
-				bestIdx = i
-				bestDue = it.dueAt
-			}
-		}
-	}
-	if reqRK == "all" {
-		for rk := range q.heaps {
-			consider(rk)
-		}
-	} else {
-		consider(reqRK)
-		consider("all")
-	}
-	if bestH == nil || bestIdx < 0 {
+// popDueItemLocked removes and returns the check due the longest that such a Poller may run.
+func (q *checkQueue) popDueItemLocked(realm string, tags []string, now time.Time) *scheduledItem {
+	it := q.nextItemLocked(realm, tags)
+	if it == nil || it.dueAt.After(now) {
 		return nil
 	}
-	item := heap.Remove(bestH, bestIdx).(*scheduledItem)
-	if bestH.Len() == 0 {
-		delete(q.heaps, bestRK)
-	}
-	return item
+	q.removeScheduledItemLocked(it.key)
+	return it
 }
 
-// nextDueTimeLocked returns the earliest dueAt across heaps matching reqRK, if any.
-func (q *checkQueue) nextDueTimeLocked(reqRK string) (time.Time, bool) {
-	var best time.Time
-	found := false
-	consider := func(rk string) {
-		h := q.heaps[rk]
-		if h == nil || h.Len() == 0 {
-			return
-		}
-		t := (*h)[0].dueAt
-		if !found || t.Before(best) {
-			best = t
-			found = true
-		}
+func (q *checkQueue) addLeaseLocked(lease *inflightLease) {
+	q.inflight[lease.req.ID] = lease
+	q.leased[lease.key()]++
+	if n := len(q.inflight); n > q.inflightPeak {
+		q.inflightPeak = n
 	}
-	if reqRK == "all" {
-		for rk := range q.heaps {
-			consider(rk)
-		}
-	} else {
-		consider(reqRK)
-		consider("all")
+	heap.Push(&q.inflightHeap, lease)
+}
+
+// endLeaseLocked closes a lease and returns it, nil if there is none with this id.
+func (q *checkQueue) endLeaseLocked(id string) *inflightLease {
+	lease, ok := q.inflight[id]
+	if !ok {
+		return nil
 	}
-	return best, found
+	delete(q.inflight, id)
+	if lease.heapIdx >= 0 {
+		heap.Remove(&q.inflightHeap, lease.heapIdx)
+	}
+	key := lease.key()
+	if q.leased[key]--; q.leased[key] <= 0 {
+		delete(q.leased, key)
+	}
+	return lease
 }
 
 // requeueExpiredCheckLeasesLocked puts back the checks whose Poller did not answer in time.
 func (q *checkQueue) requeueExpiredCheckLeasesLocked(now time.Time) {
 	for q.inflightHeap.Len() > 0 && !q.inflightHeap[0].deadline.After(now) {
-		lease := heap.Pop(&q.inflightHeap).(*inflightLease)
-		delete(q.inflight, lease.req.ID)
-		q.scheduleItemLocked(lease.req.ObjectType, lease.req.HostName, lease.req.ServiceDesc, lease.req.Realm, now, false)
+		lease := q.endLeaseLocked(q.inflightHeap[0].req.ID)
+		if lease == nil {
+			heap.Pop(&q.inflightHeap)
+			continue
+		}
+		q.scheduleItemLocked(lease.key(), lease.route, now, false)
 	}
 }

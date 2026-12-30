@@ -46,7 +46,9 @@ INSERT INTO host_states (
 	business_impact, effective_business_impact,
 	is_problem, is_impact, source_problems, impacts,
 	active_modulations, scheduler_name, updated_at,
-	scheduler_epoch, brok_seq
+	scheduler_epoch, brok_seq,
+	last_state, event_id, last_event_id, problem_id, last_problem_id,
+	check_type, ack_type, ack_author, ack_comment, modified_attributes
 ) VALUES (
 	$1,$2,
 	$3,$4,$5,$6,
@@ -60,7 +62,9 @@ INSERT INTO host_states (
 	$33,$34,
 	$35,$36,$37,$38,
 	$39,$40,$41,
-	$42,$43
+	$42,$43,
+	$45,$46,$47,$48,$49,
+	$50,$51,$52,$53,$54
 )
 ON CONFLICT (name) DO UPDATE SET
 	realm=EXCLUDED.realm,
@@ -87,6 +91,12 @@ ON CONFLICT (name) DO UPDATE SET
 	notifications_enabled=EXCLUDED.notifications_enabled,
 	business_impact=EXCLUDED.business_impact,
 	effective_business_impact=EXCLUDED.effective_business_impact,
+	last_state=EXCLUDED.last_state,
+	event_id=EXCLUDED.event_id, last_event_id=EXCLUDED.last_event_id,
+	problem_id=EXCLUDED.problem_id, last_problem_id=EXCLUDED.last_problem_id,
+	check_type=EXCLUDED.check_type, ack_type=EXCLUDED.ack_type,
+	ack_author=EXCLUDED.ack_author, ack_comment=EXCLUDED.ack_comment,
+	modified_attributes=EXCLUDED.modified_attributes,
 	is_problem=EXCLUDED.is_problem, is_impact=EXCLUDED.is_impact,
 	source_problems=CASE WHEN host_states.source_problems IS DISTINCT FROM EXCLUDED.source_problems THEN EXCLUDED.source_problems ELSE host_states.source_problems END,
 	impacts=CASE WHEN host_states.impacts IS DISTINCT FROM EXCLUDED.impacts THEN EXCLUDED.impacts ELSE host_states.impacts END,
@@ -109,14 +119,15 @@ INSERT INTO host_metadata (
 	name, alias, address, host_groups, parents,
 	check_command, event_handler, event_handler_enabled,
 	notes, notes_url, action_url, icon_image, icon_image_alt, coords_2d,
-	custom_vars, updated_at
+	custom_vars, updated_at, display_name
 ) VALUES (
 	$1,$2,$3,$4,$5,
 	$6,$7,$8,
 	$9,$10,$11,$12,$13,$14,
-	$15,$16
+	$15,$16,$17
 )
 ON CONFLICT (name) DO UPDATE SET
+	display_name=EXCLUDED.display_name,
 	alias=EXCLUDED.alias,
 	address=EXCLUDED.address,
 	host_groups=EXCLUDED.host_groups,
@@ -133,6 +144,7 @@ ON CONFLICT (name) DO UPDATE SET
 	custom_vars=EXCLUDED.custom_vars,
 	updated_at=EXCLUDED.updated_at
 WHERE host_metadata.alias IS DISTINCT FROM EXCLUDED.alias
+   OR host_metadata.display_name IS DISTINCT FROM EXCLUDED.display_name
    OR host_metadata.address IS DISTINCT FROM EXCLUDED.address
    OR host_metadata.host_groups IS DISTINCT FROM EXCLUDED.host_groups
    OR host_metadata.parents IS DISTINCT FROM EXCLUDED.parents
@@ -148,7 +160,7 @@ WHERE host_metadata.alias IS DISTINCT FROM EXCLUDED.alias
    OR host_metadata.custom_vars IS DISTINCT FROM EXCLUDED.custom_vars
 `
 
-// hostHotArgs builds the 44-column parameter slice for hostHotUpsertSQL (pre-encoding outside tx).
+// hostHotArgs builds the 54-column parameter slice for hostHotUpsertSQL (pre-encoding outside tx).
 func hostHotArgs(ctx context.Context, codecStore *Store, h domain.HostStatus, epoch, brokSeq int64, pre *preEncodedLongOutput) ([]any, error) {
 	updated := h.UpdatedAt
 	if updated.IsZero() {
@@ -174,10 +186,12 @@ func hostHotArgs(ctx context.Context, codecStore *Store, h domain.HostStatus, ep
 		h.IsProblem, h.IsImpact, mustJSON(h.SourceProblems, "[]"), mustJSON(h.Impacts, "[]"),
 		mustJSON(h.ActiveModulations, "[]"), pg(h.SchedulerName), updated,
 		epoch, brokSeq, isUnchanged,
+		int(h.LastState), int64(h.EventID), int64(h.LastEventID), int64(h.ProblemID), int64(h.LastProblemID),
+		h.CheckType, h.AckType, pg(h.AckAuthor), pg(h.AckComment), int64(h.ModifiedAttributes),
 	}, nil
 }
 
-// hostMetadataArgs builds the 16-column parameter slice for hostMetadataUpsertSQL.
+// hostMetadataArgs builds the 17-column parameter slice for hostMetadataUpsertSQL.
 func hostMetadataArgs(h domain.HostStatus) []any {
 	updated := h.UpdatedAt
 	if updated.IsZero() {
@@ -188,7 +202,7 @@ func hostMetadataArgs(h domain.HostStatus) []any {
 		pg(h.Name), pg(h.Alias), pg(h.Address), mustJSON(h.HostGroups, "[]"), mustJSON(h.Parents, "[]"),
 		pg(h.CheckCommand), pg(h.EventHandler), h.EventHandlerEnabled,
 		pg(h.Notes), pg(h.NotesURL), pg(h.ActionURL), pg(h.IconImage), pg(h.IconImageAlt), pg(h.Coords2D),
-		mustJSON(h.CustomVars, "{}"), updated,
+		mustJSON(h.CustomVars, "{}"), updated, pg(h.DisplayName),
 	}
 }
 
@@ -209,7 +223,10 @@ const hostSelectCols = `
 	COALESCE(hm.event_handler_enabled, FALSE), hs.active_modulations,
 	COALESCE(hm.notes, ''), COALESCE(hm.notes_url, ''), COALESCE(hm.action_url, ''),
 	COALESCE(hm.icon_image, ''), COALESCE(hm.icon_image_alt, ''), COALESCE(hm.coords_2d, ''),
-	hs.scheduler_name, COALESCE(hm.custom_vars, '{}'::jsonb), hs.updated_at
+	hs.scheduler_name, COALESCE(hm.custom_vars, '{}'::jsonb), hs.updated_at,
+	hs.last_state, hs.event_id, hs.last_event_id, hs.problem_id, hs.last_problem_id,
+	hs.check_type, hs.ack_type, hs.ack_author, hs.ack_comment, hs.modified_attributes,
+	COALESCE(hm.display_name, '')
 `
 
 const hostListSelectCols = `
@@ -229,7 +246,10 @@ const hostListSelectCols = `
 	COALESCE(hm.event_handler_enabled, FALSE), hs.active_modulations,
 	COALESCE(hm.notes, ''), COALESCE(hm.notes_url, ''), COALESCE(hm.action_url, ''),
 	COALESCE(hm.icon_image, ''), COALESCE(hm.icon_image_alt, ''), COALESCE(hm.coords_2d, ''),
-	hs.scheduler_name, COALESCE(hm.custom_vars, '{}'::jsonb), hs.updated_at
+	hs.scheduler_name, COALESCE(hm.custom_vars, '{}'::jsonb), hs.updated_at,
+	hs.last_state, hs.event_id, hs.last_event_id, hs.problem_id, hs.last_problem_id,
+	hs.check_type, hs.ack_type, hs.ack_author, hs.ack_comment, hs.modified_attributes,
+	COALESCE(hm.display_name, '')
 `
 
 func hostCols(omitLongOutput bool) string {
@@ -251,7 +271,7 @@ type rawHostRow struct {
 func scanHostRaw(row pgx.Row) (rawHostRow, error) {
 	var rh rawHostRow
 	var hgroups, parents, perf, hist, sources, impacts, activeMods, cv []byte
-	var state, stType, lastHard, bi, effBI int
+	var state, stType, lastHard, lastState, bi, effBI int
 	err := row.Scan(
 		&rh.host.Name, &rh.host.Alias, &rh.host.Address, &rh.host.Realm, &hgroups, &parents,
 		&state, &stType, &rh.host.Attempt, &rh.host.MaxAttempts,
@@ -267,6 +287,9 @@ func scanHostRaw(row pgx.Row) (rawHostRow, error) {
 		&rh.host.CheckCommand, &rh.host.EventHandler, &rh.host.EventHandlerEnabled, &activeMods,
 		&rh.host.Notes, &rh.host.NotesURL, &rh.host.ActionURL, &rh.host.IconImage, &rh.host.IconImageAlt, &rh.host.Coords2D,
 		&rh.host.SchedulerName, &cv, &rh.host.UpdatedAt,
+		&lastState, &rh.host.EventID, &rh.host.LastEventID, &rh.host.ProblemID, &rh.host.LastProblemID,
+		&rh.host.CheckType, &rh.host.AckType, &rh.host.AckAuthor, &rh.host.AckComment, &rh.host.ModifiedAttributes,
+		&rh.host.DisplayName,
 	)
 	if err != nil {
 		return rh, err
@@ -274,6 +297,7 @@ func scanHostRaw(row pgx.Row) (rawHostRow, error) {
 	rh.host.State = domain.HostState(state)
 	rh.host.StateType = domain.StateType(stType)
 	rh.host.LastHardState = domain.HostState(lastHard)
+	rh.host.LastState = domain.HostState(lastState)
 	rh.host.BusinessImpact = domain.BusinessImpact(bi)
 	rh.host.EffectiveBusinessImpact = domain.BusinessImpact(effBI)
 	if err := unmarshalJSONB(hgroups, &rh.host.HostGroups); err != nil {

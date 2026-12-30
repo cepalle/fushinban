@@ -21,7 +21,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/store"
 	"github.com/cepalle/shinken-go/internal/store/memory"
 	"github.com/cepalle/shinken-go/internal/store/postgres"
-	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
 
 // daemonDrainTimeout bounds Phase 2 shutdown waiting on daemon loops.
@@ -177,7 +176,7 @@ func runOrderedLifecycle(
 
 	var daemonWG sync.WaitGroup
 	stopWatchdog := startSDWatchdog(daemonCtx, slog.Default())
-	if err := sdNotifyReady(); err != nil {
+	if err := sdNotifyReady(sigCtx); err != nil {
 		slog.Debug("systemd READY notify failed", "err", err)
 	}
 	if daemonRun != nil {
@@ -230,7 +229,7 @@ func runOrderedLifecycle(
 	}
 
 	<-runCtx.Done()
-	if err := sdNotifyStopping(); err != nil {
+	if err := sdNotifyStopping(sigCtx); err != nil {
 		slog.Debug("systemd STOPPING notify failed", "err", err)
 	}
 	stopWatchdog()
@@ -354,22 +353,6 @@ func setupQueryHandlerAuxListener(sockPath string, brk *broker.Daemon, logger *s
 			return qh.ListenAndServeUnix(auxCtx, sockPath)
 		},
 	}
-}
-
-func applyTimezoneOverride(tz string, logger *slog.Logger) error {
-	tz = strings.TrimSpace(tz)
-	if tz == "" {
-		return nil
-	}
-	loc, err := timeperiod.ResolveTimezone(tz)
-	if err != nil {
-		return fmt.Errorf("invalid --use-timezone %q: %w", tz, err)
-	}
-	time.Local = loc
-	if logger != nil {
-		logger.Info("applied timezone override", "use_timezone", loc.String())
-	}
-	return nil
 }
 
 func serveDaemonWithContext(

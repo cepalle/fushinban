@@ -37,6 +37,7 @@ type EvalContext struct {
 	TranslatePassiveHostChecks bool                                      // when true, passive host DOWN translates to UNREACHABLE if all parents are down
 	SoftStateDependencies      *bool                                     // when explicitly false, evaluate dependencies on LastHardState only
 	ServiceParents             map[domain.ServiceKey][]domain.ServiceKey // Nagios 4.0 service parent links
+	ProblemsHeldUntil          time.Time                                 // no PROBLEM notification before that time (DELAY_*_NOTIFICATION)
 }
 
 // NotificationEvent describes a notification emitted by a state evaluation.
@@ -75,7 +76,10 @@ type CheckOutcome struct {
 	ClearNonStickyAck bool
 	FlapEvent         string
 	HistoryEntry      *domain.StateHistoryEntry
-	EventHandler      *EventHandlerEvent
+	// EventHandlerDue tells that this transition is one event handlers react to; EventHandler is
+	// the one of the object itself, if it has any.
+	EventHandlerDue bool
+	EventHandler    *EventHandlerEvent
 }
 
 // TransitionResult summarizes what changed during a check evaluation.
@@ -140,18 +144,7 @@ func InitialHostState(raw string) (domain.HostState, bool) {
 
 // InitialServiceState parses a Nagios/Shinken service initial_state token (o/w/c/u).
 func InitialServiceState(raw string) (domain.ServiceState, bool) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "o", "ok":
-		return domain.ServiceOK, true
-	case "w", "warning", "warn":
-		return domain.ServiceWarning, true
-	case "c", "critical", "crit":
-		return domain.ServiceCritical, true
-	case "u", "unknown":
-		return domain.ServiceUnknown, true
-	default:
-		return domain.ServicePending, false
-	}
+	return domain.ServiceStateFromOption(raw)
 }
 
 // ApplyInitialHostState applies cfg.InitialState if status is still PENDING.
@@ -451,7 +444,8 @@ func ApplyHostCheck(
 	}
 
 	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)
-	if shouldTriggerEventHandler(ehEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.HostPending), int(domain.HostUp)) {
+	outcome.EventHandlerDue = shouldTriggerEventHandler(ehEnabled, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.HostPending), int(domain.HostUp))
+	if outcome.EventHandlerDue && cfg.EventHandler != "" {
 		outcome.EventHandler = &EventHandlerEvent{
 			CommandSpec: cfg.EventHandler,
 			ObjectType:  domain.ObjectHost,
@@ -589,7 +583,8 @@ func ApplyServiceCheck(
 	}
 
 	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)
-	if shouldTriggerEventHandler(ehEnabled, cfg.EventHandler, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.ServicePending), int(domain.ServiceOK)) {
+	outcome.EventHandlerDue = shouldTriggerEventHandler(ehEnabled, status.State.IsProblem(), status.StateType, outcome.StateChanged, outcome.HardChange, outcome.PrevState, int(domain.ServicePending), int(domain.ServiceOK))
+	if outcome.EventHandlerDue && cfg.EventHandler != "" {
 		outcome.EventHandler = &EventHandlerEvent{
 			CommandSpec: cfg.EventHandler,
 			ObjectType:  domain.ObjectService,
@@ -678,8 +673,8 @@ func updateFlapState(history *[]int, stateVal int, flapping *bool, percent *floa
 	return ""
 }
 
-func shouldTriggerEventHandler(enabled bool, cmd string, isProblem bool, stateType domain.StateType, stateChanged, hardChange bool, prevState, pendingState, healthyState int) bool {
-	if !enabled || cmd == "" {
+func shouldTriggerEventHandler(enabled, isProblem bool, stateType domain.StateType, stateChanged, hardChange bool, prevState, pendingState, healthyState int) bool {
+	if !enabled {
 		return false
 	}
 	softProblem := isProblem && stateType == domain.StateSoft

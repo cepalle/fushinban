@@ -243,6 +243,7 @@ type Store struct {
 	opsMu                sync.RWMutex
 	downtimes            map[string]domain.Downtime
 	contactDowntimes     map[string]domain.ContactDowntime
+	overrides            map[domain.OverrideKey]domain.RuntimeOverride
 	acks                 map[string]domain.Acknowledgement
 	comments             map[string]domain.Comment
 	snapshots            []domain.ConfigSnapshot
@@ -253,6 +254,7 @@ type Store struct {
 	sseTickets           map[string]store.SSETicket
 	peakDowntimes        int
 	peakContactDowntimes int
+	peakOverrides        int
 	peakAcks             int
 	peakComments         int
 	peakOIDCStates       int
@@ -373,6 +375,7 @@ func NewWithOptions(opts Options) *Store {
 		perfdataHourly:   make(map[hourlyKey]hourlyBucket),
 		downtimes:        make(map[string]domain.Downtime),
 		contactDowntimes: make(map[string]domain.ContactDowntime),
+		overrides:        make(map[domain.OverrideKey]domain.RuntimeOverride),
 		acks:             make(map[string]domain.Acknowledgement),
 		comments:         make(map[string]domain.Comment),
 		notifIdemp:       make(map[brokIdempKey]time.Time),

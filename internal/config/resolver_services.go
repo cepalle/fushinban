@@ -93,6 +93,7 @@ func (b *objectBuilder) buildServices() {
 	for _, blk := range b.svcBlocks {
 		b.expandServiceBlock(blk, sgMemberSets)
 	}
+	b.linkServiceParents()
 	b.expandNestedServiceGroups()
 }
 
@@ -306,7 +307,6 @@ func (b *objectBuilder) materializeServiceInstance(
 		HostName:                   hostName,
 		Description:                desc,
 		DisplayName:                defaultStr(applyDuplicateVars(tpl.rawDisplayName, inst), desc),
-		Parents:                    cloneStringSlice(tpl.parents),
 		ServiceGroups:              cloneStringSlice(tpl.svcGroups),
 		CheckCommand:               checkCmd,
 		BPRule:                     bpRuleExpr,
@@ -359,6 +359,16 @@ func (b *objectBuilder) materializeServiceInstance(
 		CustomVars:                 customVars,
 	}
 	b.cfg.Services[key] = svc
+	if len(tpl.parents) > 0 {
+		if b.serviceParents == nil {
+			b.serviceParents = make(map[domain.ServiceKey][]string)
+		}
+		parents := make([]string, len(tpl.parents))
+		for i, p := range tpl.parents {
+			parents[i] = applyDuplicateVars(p, inst)
+		}
+		b.serviceParents[key] = parents
+	}
 
 	for _, sgName := range svc.ServiceGroups {
 		sg := b.cfg.ServiceGrp[sgName]

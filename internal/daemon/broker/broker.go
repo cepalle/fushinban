@@ -130,6 +130,7 @@ type Daemon struct {
 	edgesCache     []graph.Edge
 	cfgCacheHash   string
 	cfgCache       []byte
+	catalog        catalogCache
 	sfGroup        singleflight.Group
 
 	schedCh chan struct{}

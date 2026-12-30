@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata" // use_timezone means the same on every machine, whatever is installed there
 )
 
 // version is injected at build time via -ldflags "-X main.version=...".

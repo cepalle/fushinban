@@ -32,9 +32,9 @@ func startSIGHUPReloader(ctx context.Context, logger *slog.Logger, reloadFn func
 				if logger != nil {
 					logger.Info("received SIGHUP; triggering configuration hot reload")
 				}
-				_ = sdNotifyReloading()
+				_ = sdNotifyReloading(ctx) //nolint:errcheck // systemd being unreachable must not stop the reload
 				msg, err := reloadFn(ctx)
-				_ = sdNotifyReady()
+				_ = sdNotifyReady(ctx) //nolint:errcheck // same as above
 				if err != nil {
 					if logger != nil {
 						logger.Warn("SIGHUP configuration reload failed; keeping active config", "err", err)

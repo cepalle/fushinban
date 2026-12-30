@@ -107,7 +107,7 @@ const TEXT = {
       'Exceptions par date, intervalles et énièmes jours de semaine, macros standard, et macros qui lisent un autre hôte, comme `$HOSTSTATE:other$`.',
     compat_cmd_t: 'Plugins et protocoles',
     compat_cmd_p:
-      'Seuils par intervalle et données de performance Nagios, 160 commandes `nagios.cmd`, Livestatus (18 tables), CGIs JSON, NRPE v2/v3/v4 et NSCA v2/v3.',
+      'Seuils par intervalle et données de performance Nagios, 165 commandes `nagios.cmd`, Livestatus (18 tables), CGIs JSON, NRPE v2/v3/v4 et NSCA v2/v3.',
     compat_matrix_cta: 'Tableau de compatibilité complet',
     compat_migrate_cta: 'Convertir et importer l’historique',
 

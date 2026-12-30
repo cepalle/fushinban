@@ -484,7 +484,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Nagios Core 4 statusjson.cgi compatible endpoint */
+        /**
+         * The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
         get: operations["nagiosStatusJsonCgi"];
         put?: never;
         post?: never;
@@ -501,7 +506,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Nagios Core 4 objectjson.cgi compatible endpoint */
+        /**
+         * The configuration objects, as objectjson.cgi of Nagios Core 4
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
         get: operations["nagiosObjectJsonCgi"];
         put?: never;
         post?: never;
@@ -518,7 +528,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Nagios Core 4 archivejson.cgi compatible endpoint */
+        /**
+         * The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
         get: operations["nagiosArchiveJsonCgi"];
         put?: never;
         post?: never;
@@ -535,7 +550,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Nagios Core 4 statusjson.cgi alias */
+        /**
+         * The present state of hosts, services, comments, downtimes and program status, as statusjson.cgi of Nagios Core 4 (alias)
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
         get: operations["nagiosStatusJsonCgiAlias"];
         put?: never;
         post?: never;
@@ -552,7 +572,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Nagios Core 4 objectjson.cgi alias */
+        /**
+         * The configuration objects, as objectjson.cgi of Nagios Core 4 (alias)
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
         get: operations["nagiosObjectJsonCgiAlias"];
         put?: never;
         post?: never;
@@ -569,7 +594,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Nagios Core 4 archivejson.cgi alias */
+        /**
+         * The history of alerts, notifications, state changes and availability, as archivejson.cgi of Nagios Core 4 (alias)
+         * @description Beside the parameters below, each query takes selectors such as `hostname` or
+         *     `servicestatus`. `query=help` lists them. A selector that a query does not take is
+         *     refused rather than ignored.
+         */
         get: operations["nagiosArchiveJsonCgiAlias"];
         put?: never;
         post?: never;
@@ -2108,8 +2138,25 @@ export interface components {
         NagiosJSONResponse: {
             format_version: number;
             result: {
-                [key: string]: unknown;
+                /**
+                 * Format: int64
+                 * @description Milliseconds since the epoch, as every time in the answer
+                 */
+                query_time: number;
+                cgi: string;
+                user: string;
+                query: string;
+                query_status: string;
+                /** Format: int64 */
+                program_start: number;
+                /** Format: int64 */
+                last_data_update: number;
+                /** @description 0 on success */
+                type_code: number;
+                type_text: string;
+                message: string;
             };
+            /** @description The selectors applied and the answer, under the name of the query */
             data: {
                 [key: string]: unknown;
             };
@@ -2130,6 +2177,8 @@ export interface components {
             long_output?: string;
             perfdata_raw?: string;
             author?: string;
+            /** @description The check was stopped before it ended */
+            timed_out?: boolean;
             /** Format: int64 */
             leader_epoch?: number;
             /** Format: int64 */
@@ -2166,6 +2215,15 @@ export interface components {
         };
     };
     responses: {
+        /** @description The answer, or what is wrong with the query */
+        NagiosJSON: {
+            headers: {
+                [name: string]: unknown;
+            };
+            content: {
+                "application/json": components["schemas"]["NagiosJSONResponse"];
+            };
+        };
         /** @description Operation accepted and completed */
         OkAck: {
             headers: {
@@ -2304,6 +2362,14 @@ export interface components {
         };
     };
     parameters: {
+        NagiosQuery: string;
+        /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+        NagiosFormatOptions: string;
+        NagiosDetails: boolean;
+        /** @description The first item of a list, from 0 */
+        NagiosStart: number;
+        /** @description The most items to list */
+        NagiosCount: number;
         /** @description Maximum items per page (1..5000, default 1000) */
         LimitParam: number;
         /** @description Opaque base64url pagination cursor returned by `X-Next-Cursor` or `next_cursor` */
@@ -3231,7 +3297,14 @@ export interface operations {
     nagiosStatusJsonCgi: {
         parameters: {
             query: {
-                query: string;
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
             };
             header?: never;
             path?: never;
@@ -3239,23 +3312,25 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Nagios 4 JSON CGI response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NagiosJSONResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
         };
     };
     nagiosObjectJsonCgi: {
         parameters: {
             query: {
-                query: string;
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
             };
             header?: never;
             path?: never;
@@ -3263,23 +3338,25 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Nagios 4 JSON CGI response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NagiosJSONResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
         };
     };
     nagiosArchiveJsonCgi: {
         parameters: {
             query: {
-                query: string;
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
             };
             header?: never;
             path?: never;
@@ -3287,23 +3364,25 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Nagios 4 JSON CGI response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NagiosJSONResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
         };
     };
     nagiosStatusJsonCgiAlias: {
         parameters: {
             query: {
-                query: string;
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
             };
             header?: never;
             path?: never;
@@ -3311,23 +3390,25 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Nagios 4 JSON CGI response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NagiosJSONResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
         };
     };
     nagiosObjectJsonCgiAlias: {
         parameters: {
             query: {
-                query: string;
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
             };
             header?: never;
             path?: never;
@@ -3335,23 +3416,25 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Nagios 4 JSON CGI response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NagiosJSONResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
         };
     };
     nagiosArchiveJsonCgiAlias: {
         parameters: {
             query: {
-                query: string;
+                query: components["parameters"]["NagiosQuery"];
+                /** @description Any of `enumerate`, `bitmask` and `duration`, separated by spaces, to get names instead of numbers */
+                formatoptions?: components["parameters"]["NagiosFormatOptions"];
+                details?: components["parameters"]["NagiosDetails"];
+                /** @description The first item of a list, from 0 */
+                start?: components["parameters"]["NagiosStart"];
+                /** @description The most items to list */
+                count?: components["parameters"]["NagiosCount"];
             };
             header?: never;
             path?: never;
@@ -3359,17 +3442,12 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Nagios 4 JSON CGI response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["NagiosJSONResponse"];
-                };
-            };
-            400: components["responses"]["BadRequest"];
+            200: components["responses"]["NagiosJSON"];
+            400: components["responses"]["NagiosJSON"];
             401: components["responses"]["Unauthorized"];
+            403: components["responses"]["NagiosJSON"];
+            404: components["responses"]["NagiosJSON"];
+            503: components["responses"]["NagiosJSON"];
         };
     };
     listContactDowntimes: {

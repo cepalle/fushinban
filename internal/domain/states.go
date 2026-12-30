@@ -296,6 +296,9 @@ const (
 	DateExceptionDayOfMonth         DateExceptionKind = "day_of_month"
 	DateExceptionDayRange           DateExceptionKind = "day_range"
 	DateExceptionNthWeekdayAnyMonth DateExceptionKind = "nth_weekday_any_month"
+
+	DateExceptionNthWeekdayRange         DateExceptionKind = "nth_weekday_range"
+	DateExceptionNthWeekdayRangeAnyMonth DateExceptionKind = "nth_weekday_range_any_month"
 )
 
 // TriggerAction enumerates supported safe declarative trigger actions.
@@ -435,4 +438,21 @@ func StalkingOptionAllowed(opts []string, opt string) bool {
 		}
 	}
 	return allowed
+}
+
+// ServiceStateFromOption reads a state written the way configuration options do: o, w, c, u or
+// the full name.
+func ServiceStateFromOption(raw string) (ServiceState, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "o", "ok":
+		return ServiceOK, true
+	case "w", "warning", "warn":
+		return ServiceWarning, true
+	case "c", "critical", "crit":
+		return ServiceCritical, true
+	case "u", "unknown":
+		return ServiceUnknown, true
+	default:
+		return ServicePending, false
+	}
 }

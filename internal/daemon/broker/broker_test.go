@@ -695,7 +695,7 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 	arbSpare := makeArb("arbiter-spare", "hash-spare")
 	defer arbSpare.Close()
 
-	// Two active schedulers to test SendGlobalCommand fanout.
+	// Two active schedulers to test the broadcast of commands.
 	var (
 		mu      sync.Mutex
 		gotIDs  []string
@@ -720,7 +720,7 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		})))
 	}
-	sched1 := makeSched(http.StatusBadRequest)
+	sched1 := makeSched(http.StatusNotFound)
 	defer sched1.Close()
 	sched2 := makeSched(http.StatusOK)
 	defer sched2.Close()
@@ -785,17 +785,17 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 		t.Fatalf("expected GetConfigFile served by spare arbiter, got %+v err=%v", entry, err)
 	}
 
-	// 3. SendGlobalCommand broadcasts CmdScheduleContactDowntime to all active schedulers with shared ID.
+	// 3. SendCommand broadcasts CmdScheduleContactDowntime to all active schedulers with shared ID.
 	now := time.Now().UTC()
 	end := now.Add(time.Hour)
-	if err := brk.SendGlobalCommand(ctx, domain.ExternalCommand{
+	if err := brk.SendCommand(ctx, domain.ExternalCommand{
 		Kind:        domain.CmdScheduleContactDowntime,
 		ContactName: "oncall-sre",
 		Author:      "admin",
 		StartTime:   &now,
 		EndTime:     &end,
 	}); err != nil {
-		t.Fatalf("SendGlobalCommand: %v", err)
+		t.Fatalf("SendCommand contact downtime: %v", err)
 	}
 	mu.Lock()
 	if len(gotIDs) != 2 || gotIDs[0] == "" || gotIDs[0] != gotIDs[1] {
@@ -822,7 +822,7 @@ func TestBroker_ArbiterFailoverConfigProxyAndGlobalCommand(t *testing.T) {
 	gotCmds = nil
 	mu.Unlock()
 
-	// 5. Hostless CmdCancelDowntime succeeds when one scheduler owns it (200) and another returns 400.
+	// 5. Hostless CmdCancelDowntime succeeds when one scheduler owns it (200) and another does not know it (404).
 	if err := brk.SendCommand(ctx, domain.ExternalCommand{
 		Kind:     domain.CmdCancelDowntime,
 		TargetID: "dt-42",

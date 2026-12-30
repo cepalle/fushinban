@@ -231,8 +231,10 @@ type CheckResult struct {
 	ExecutionTimeMs float64      `json:"execution_time_ms"`
 	LatencyMs       float64      `json:"latency_ms"`
 	Passive         bool         `json:"passive,omitempty"`
-	PollerName      string       `json:"poller_name,omitempty"`
-	Error           string       `json:"error,omitempty"`
+	// TimedOut tells that the plugin was cut short: ExitCode is a default, not an answer.
+	TimedOut   bool   `json:"timed_out,omitempty"`
+	PollerName string `json:"poller_name,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 // NotificationRequest is leased by a Reactionner from a Scheduler.
@@ -328,23 +330,38 @@ type RetentionStats struct {
 
 // Downtime models scheduled maintenance silencing notifications.
 type Downtime struct {
-	ID          string        `json:"id"`
-	ObjectType  ObjectType    `json:"object_type"`
-	HostName    string        `json:"host_name"`
-	ServiceDesc string        `json:"service_desc,omitempty"`
-	Author      string        `json:"author"`
-	Comment     string        `json:"comment"`
-	StartTime   time.Time     `json:"start_time"`
-	EndTime     time.Time     `json:"end_time"`
-	Fixed       bool          `json:"fixed,omitempty"`
-	Duration    time.Duration `json:"duration,omitempty"`
-	TriggerID   int64         `json:"trigger_id,omitempty"`
-	TriggeredBy string        `json:"triggered_by,omitempty"`
-	StartedAt   *time.Time    `json:"started_at,omitempty"`
-	Propagated  bool          `json:"propagated,omitempty"`
-	Active      bool          `json:"active"`
-	Cancelled   bool          `json:"cancelled"`
-	CreatedAt   time.Time     `json:"created_at"`
+	ID          string     `json:"id"`
+	ObjectType  ObjectType `json:"object_type"`
+	HostName    string     `json:"host_name"`
+	ServiceDesc string     `json:"service_desc,omitempty"`
+	Author      string     `json:"author"`
+	Comment     string     `json:"comment"`
+	StartTime   time.Time  `json:"start_time"`
+	EndTime     time.Time  `json:"end_time"`
+	// Fixed is false for a flexible downtime: it lasts Duration from the first problem seen
+	// between StartTime and EndTime.
+	Fixed    bool          `json:"fixed"`
+	Duration time.Duration `json:"duration,omitempty"`
+	// TriggerID is the number other downtimes use to be started with this one, and TriggeredBy
+	// the ID of the downtime this one starts with.
+	TriggerID   int64      `json:"trigger_id,omitempty"`
+	TriggeredBy string     `json:"triggered_by,omitempty"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	Propagated  bool       `json:"propagated,omitempty"`
+	Active      bool       `json:"active"`
+	Cancelled   bool       `json:"cancelled"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+// Flexible reports whether the downtime waits for a problem to start.
+func (d *Downtime) Flexible() bool { return !d.Fixed && d.Duration > 0 }
+
+// ExpiresAt returns when the downtime ends for good, whether it started or not.
+func (d *Downtime) ExpiresAt() time.Time {
+	if d.Flexible() && d.StartedAt != nil {
+		return d.StartedAt.Add(d.Duration)
+	}
+	return d.EndTime
 }
 
 // Acknowledgement records operator acknowledgement of a problem state.
@@ -412,166 +429,6 @@ type AuditEntry struct {
 	OccurredAt time.Time       `json:"occurred_at"`
 }
 
-// ExternalCommandKind enumerates supported control commands.
-type ExternalCommandKind string
-
-const (
-	CmdForceCheck                           ExternalCommandKind = "FORCE_CHECK"
-	CmdAcknowledge                          ExternalCommandKind = "ACKNOWLEDGE"
-	CmdRemoveAck                            ExternalCommandKind = "REMOVE_ACK"
-	CmdScheduleDowntime                     ExternalCommandKind = "SCHEDULE_DOWNTIME"
-	CmdCancelDowntime                       ExternalCommandKind = "CANCEL_DOWNTIME"
-	CmdAddComment                           ExternalCommandKind = "ADD_COMMENT"
-	CmdDeleteComment                        ExternalCommandKind = "DELETE_COMMENT"
-	CmdEnableChecks                         ExternalCommandKind = "ENABLE_CHECKS"
-	CmdDisableChecks                        ExternalCommandKind = "DISABLE_CHECKS"
-	CmdEnableNotifications                  ExternalCommandKind = "ENABLE_NOTIFICATIONS"
-	CmdDisableNotifications                 ExternalCommandKind = "DISABLE_NOTIFICATIONS"
-	CmdPassiveCheckResult                   ExternalCommandKind = "PASSIVE_CHECK_RESULT"
-	CmdScheduleContactDowntime              ExternalCommandKind = "SCHEDULE_CONTACT_DOWNTIME"
-	CmdCancelContactDowntime                ExternalCommandKind = "CANCEL_CONTACT_DOWNTIME"
-	CmdScheduleCheck                        ExternalCommandKind = "SCHEDULE_CHECK"
-	CmdScheduleHostSvcChecks                ExternalCommandKind = "SCHEDULE_HOST_SVC_CHECKS"
-	CmdScheduleHostSvcDowntime              ExternalCommandKind = "SCHEDULE_HOST_SVC_DOWNTIME"
-	CmdScheduleHostgroupDowntime            ExternalCommandKind = "SCHEDULE_HOSTGROUP_DOWNTIME"
-	CmdEnablePassiveChecks                  ExternalCommandKind = "ENABLE_PASSIVE_CHECKS"
-	CmdDisablePassiveChecks                 ExternalCommandKind = "DISABLE_PASSIVE_CHECKS"
-	CmdEnableEventHandler                   ExternalCommandKind = "ENABLE_EVENT_HANDLER"
-	CmdDisableEventHandler                  ExternalCommandKind = "DISABLE_EVENT_HANDLER"
-	CmdEnableFlapDetection                  ExternalCommandKind = "ENABLE_FLAP_DETECTION"
-	CmdDisableFlapDetection                 ExternalCommandKind = "DISABLE_FLAP_DETECTION"
-	CmdSendCustomNotification               ExternalCommandKind = "SEND_CUSTOM_NOTIFICATION"
-	CmdDeleteAllComments                    ExternalCommandKind = "DELETE_ALL_COMMENTS"
-	CmdChangeCheckInterval                  ExternalCommandKind = "CHANGE_CHECK_INTERVAL"
-	CmdEnableGlobalNotifications            ExternalCommandKind = "ENABLE_GLOBAL_NOTIFICATIONS"
-	CmdDisableGlobalNotifications           ExternalCommandKind = "DISABLE_GLOBAL_NOTIFICATIONS"
-	CmdStartExecutingSvcChecks              ExternalCommandKind = "START_EXECUTING_SVC_CHECKS"
-	CmdStopExecutingSvcChecks               ExternalCommandKind = "STOP_EXECUTING_SVC_CHECKS"
-	CmdStartExecutingHostChecks             ExternalCommandKind = "START_EXECUTING_HOST_CHECKS"
-	CmdStopExecutingHostChecks              ExternalCommandKind = "STOP_EXECUTING_HOST_CHECKS"
-	CmdStartAcceptingPassiveSvcChecks       ExternalCommandKind = "START_ACCEPTING_PASSIVE_SVC_CHECKS"
-	CmdStopAcceptingPassiveSvcChecks        ExternalCommandKind = "STOP_ACCEPTING_PASSIVE_SVC_CHECKS"
-	CmdStartAcceptingPassiveHostChecks      ExternalCommandKind = "START_ACCEPTING_PASSIVE_HOST_CHECKS"
-	CmdStopAcceptingPassiveHostChecks       ExternalCommandKind = "STOP_ACCEPTING_PASSIVE_HOST_CHECKS"
-	CmdEnableGlobalEventHandlers            ExternalCommandKind = "ENABLE_GLOBAL_EVENT_HANDLERS"
-	CmdDisableGlobalEventHandlers           ExternalCommandKind = "DISABLE_GLOBAL_EVENT_HANDLERS"
-	CmdEnableGlobalFlapDetection            ExternalCommandKind = "ENABLE_GLOBAL_FLAP_DETECTION"
-	CmdDisableGlobalFlapDetection           ExternalCommandKind = "DISABLE_GLOBAL_FLAP_DETECTION"
-	CmdEnablePerformanceData                ExternalCommandKind = "ENABLE_PERFORMANCE_DATA"
-	CmdDisablePerformanceData               ExternalCommandKind = "DISABLE_PERFORMANCE_DATA"
-	CmdEnableHostFreshnessChecks            ExternalCommandKind = "ENABLE_HOST_FRESHNESS_CHECKS"
-	CmdDisableHostFreshnessChecks           ExternalCommandKind = "DISABLE_HOST_FRESHNESS_CHECKS"
-	CmdEnableServiceFreshnessChecks         ExternalCommandKind = "ENABLE_SERVICE_FRESHNESS_CHECKS"
-	CmdDisableServiceFreshnessChecks        ExternalCommandKind = "DISABLE_SERVICE_FRESHNESS_CHECKS"
-	CmdStartObsessingSvcChecks              ExternalCommandKind = "START_OBSESSING_SVC_CHECKS"
-	CmdStopObsessingSvcChecks               ExternalCommandKind = "STOP_OBSESSING_SVC_CHECKS"
-	CmdStartObsessingHostChecks             ExternalCommandKind = "START_OBSESSING_HOST_CHECKS"
-	CmdStopObsessingHostChecks              ExternalCommandKind = "STOP_OBSESSING_HOST_CHECKS"
-	CmdScheduleHostgroupChecks              ExternalCommandKind = "SCHEDULE_HOSTGROUP_CHECKS"
-	CmdEnableHostgroupChecks                ExternalCommandKind = "ENABLE_HOSTGROUP_CHECKS"
-	CmdDisableHostgroupChecks               ExternalCommandKind = "DISABLE_HOSTGROUP_CHECKS"
-	CmdEnableHostgroupNotifications         ExternalCommandKind = "ENABLE_HOSTGROUP_NOTIFICATIONS"
-	CmdDisableHostgroupNotifications        ExternalCommandKind = "DISABLE_HOSTGROUP_NOTIFICATIONS"
-	CmdScheduleServicegroupChecks           ExternalCommandKind = "SCHEDULE_SERVICEGROUP_CHECKS"
-	CmdScheduleServicegroupDowntime         ExternalCommandKind = "SCHEDULE_SERVICEGROUP_DOWNTIME"
-	CmdEnableServicegroupChecks             ExternalCommandKind = "ENABLE_SERVICEGROUP_CHECKS"
-	CmdDisableServicegroupChecks            ExternalCommandKind = "DISABLE_SERVICEGROUP_CHECKS"
-	CmdEnableServicegroupNotifications      ExternalCommandKind = "ENABLE_SERVICEGROUP_NOTIFICATIONS"
-	CmdDisableServicegroupNotifications     ExternalCommandKind = "DISABLE_SERVICEGROUP_NOTIFICATIONS"
-	CmdScheduleAndPropagateHostDowntime     ExternalCommandKind = "SCHEDULE_AND_PROPAGATE_HOST_DOWNTIME"
-	CmdChangeRetryCheckInterval             ExternalCommandKind = "CHANGE_RETRY_CHECK_INTERVAL"
-	CmdChangeMaxCheckAttempts               ExternalCommandKind = "CHANGE_MAX_CHECK_ATTEMPTS"
-	CmdChangeCustomVar                      ExternalCommandKind = "CHANGE_CUSTOM_VAR"
-	CmdChangeEventHandler                   ExternalCommandKind = "CHANGE_EVENT_HANDLER"
-	CmdChangeGlobalEventHandler             ExternalCommandKind = "CHANGE_GLOBAL_EVENT_HANDLER"
-	CmdDelayNotification                    ExternalCommandKind = "DELAY_NOTIFICATION"
-	CmdSetNotificationNumber                ExternalCommandKind = "SET_NOTIFICATION_NUMBER"
-	CmdDelDowntimeByHostName                ExternalCommandKind = "DEL_DOWNTIME_BY_HOST_NAME"
-	CmdDelDowntimeByHostgroupName           ExternalCommandKind = "DEL_DOWNTIME_BY_HOSTGROUP_NAME"
-	CmdDelDowntimeByStartTimeComment        ExternalCommandKind = "DEL_DOWNTIME_BY_START_TIME_COMMENT"
-	CmdRestartProgram                       ExternalCommandKind = "RESTART_PROGRAM"
-	CmdShutdownProgram                      ExternalCommandKind = "SHUTDOWN_PROGRAM"
-	CmdEnableContactHostNotifications       ExternalCommandKind = "ENABLE_CONTACT_HOST_NOTIFICATIONS"
-	CmdDisableContactHostNotifications      ExternalCommandKind = "DISABLE_CONTACT_HOST_NOTIFICATIONS"
-	CmdEnableContactSvcNotifications        ExternalCommandKind = "ENABLE_CONTACT_SVC_NOTIFICATIONS"
-	CmdDisableContactSvcNotifications       ExternalCommandKind = "DISABLE_CONTACT_SVC_NOTIFICATIONS"
-	CmdEnableContactGroupHostNotifications  ExternalCommandKind = "ENABLE_CONTACTGROUP_HOST_NOTIFICATIONS"
-	CmdDisableContactGroupHostNotifications ExternalCommandKind = "DISABLE_CONTACTGROUP_HOST_NOTIFICATIONS"
-	CmdEnableContactGroupSvcNotifications   ExternalCommandKind = "ENABLE_CONTACTGROUP_SVC_NOTIFICATIONS"
-	CmdDisableContactGroupSvcNotifications  ExternalCommandKind = "DISABLE_CONTACTGROUP_SVC_NOTIFICATIONS"
-	CmdEnableHostAndChildNotifications      ExternalCommandKind = "ENABLE_HOST_AND_CHILD_NOTIFICATIONS"
-	CmdDisableHostAndChildNotifications     ExternalCommandKind = "DISABLE_HOST_AND_CHILD_NOTIFICATIONS"
-	CmdEnableAllNotificationsBeyondHost     ExternalCommandKind = "ENABLE_ALL_NOTIFICATIONS_BEYOND_HOST"
-	CmdDisableAllNotificationsBeyondHost    ExternalCommandKind = "DISABLE_ALL_NOTIFICATIONS_BEYOND_HOST"
-	CmdEnableHostgroupPassiveChecks         ExternalCommandKind = "ENABLE_HOSTGROUP_PASSIVE_CHECKS"
-	CmdDisableHostgroupPassiveChecks        ExternalCommandKind = "DISABLE_HOSTGROUP_PASSIVE_CHECKS"
-	CmdEnableServicegroupPassiveChecks      ExternalCommandKind = "ENABLE_SERVICEGROUP_PASSIVE_CHECKS"
-	CmdDisableServicegroupPassiveChecks     ExternalCommandKind = "DISABLE_SERVICEGROUP_PASSIVE_CHECKS"
-	CmdEnableServicegroupHostChecks         ExternalCommandKind = "ENABLE_SERVICEGROUP_HOST_CHECKS"
-	CmdDisableServicegroupHostChecks        ExternalCommandKind = "DISABLE_SERVICEGROUP_HOST_CHECKS"
-	CmdEnableServicegroupHostNotifications  ExternalCommandKind = "ENABLE_SERVICEGROUP_HOST_NOTIFICATIONS"
-	CmdDisableServicegroupHostNotifications ExternalCommandKind = "DISABLE_SERVICEGROUP_HOST_NOTIFICATIONS"
-	CmdChangeCheckCommand                   ExternalCommandKind = "CHANGE_CHECK_COMMAND"
-	CmdChangeCheckTimeperiod                ExternalCommandKind = "CHANGE_CHECK_TIMEPERIOD"
-	CmdChangeNotificationTimeperiod         ExternalCommandKind = "CHANGE_NOTIFICATION_TIMEPERIOD"
-	CmdChangeContactNotificationTimeperiod  ExternalCommandKind = "CHANGE_CONTACT_NOTIFICATION_TIMEPERIOD"
-	CmdChangeCustomContactVar               ExternalCommandKind = "CHANGE_CUSTOM_CONTACT_VAR"
-	CmdChangeModAttr                        ExternalCommandKind = "CHANGE_MODATTR"
-	CmdChangeContactModAttr                 ExternalCommandKind = "CHANGE_CONTACT_MODATTR"
-	CmdChangeNotificationOptions            ExternalCommandKind = "CHANGE_NOTIFICATION_OPTIONS"
-	CmdProcessFile                          ExternalCommandKind = "PROCESS_FILE"
-	CmdSaveStateInformation                 ExternalCommandKind = "SAVE_STATE_INFORMATION"
-	CmdReadStateInformation                 ExternalCommandKind = "READ_STATE_INFORMATION"
-	CmdLogRotation                          ExternalCommandKind = "LOG_ROTATION"
-)
-
-// ExternalCommand carries an operator or receiver command to a Scheduler.
-type ExternalCommand struct {
-	Kind             ExternalCommandKind `json:"kind"`
-	ObjectType       ObjectType          `json:"object_type"`
-	HostName         string              `json:"host_name"`
-	ServiceDesc      string              `json:"service_desc,omitempty"`
-	HostGroup        string              `json:"host_group,omitempty"`
-	ServiceGroup     string              `json:"service_group,omitempty"`
-	ContactName      string              `json:"contact_name,omitempty"`
-	ContactGroup     string              `json:"contact_group,omitempty"`
-	TimePeriodName   string              `json:"time_period_name,omitempty"`
-	ModAttr          uint64              `json:"mod_attr,omitempty"`
-	ModAttrTarget    string              `json:"mod_attr_target,omitempty"`
-	Options          string              `json:"options,omitempty"`
-	FilePath         string              `json:"file_path,omitempty"`
-	VarName          string              `json:"var_name,omitempty"`
-	VarValue         string              `json:"var_value,omitempty"`
-	CommandName      string              `json:"command_name,omitempty"`
-	Author           string              `json:"author"`
-	Comment          string              `json:"comment,omitempty"`
-	Sticky           bool                `json:"sticky,omitempty"`
-	Persistent       bool                `json:"persistent,omitempty"`
-	Notify           bool                `json:"notify,omitempty"`
-	Forced           bool                `json:"forced,omitempty"`
-	Broadcast        bool                `json:"broadcast,omitempty"`
-	IncludeServices  bool                `json:"include_services,omitempty"`
-	Fixed            *bool               `json:"fixed,omitempty"`
-	Duration         time.Duration       `json:"duration,omitempty"`
-	TriggerID        string              `json:"trigger_id,omitempty"`
-	Propagate        bool                `json:"propagate,omitempty"`
-	NotifNumber      int                 `json:"notif_number,omitempty"`
-	DelayUntil       *time.Time          `json:"delay_until,omitempty"`
-	MaxAttempts      int                 `json:"max_attempts,omitempty"`
-	RetryIntervalSec float64             `json:"retry_interval_sec,omitempty"`
-	IntervalSec      float64             `json:"interval_sec,omitempty"`
-	IntervalUnits    float64             `json:"interval_units,omitempty"`
-	ExpiresAt        *time.Time          `json:"expires_at,omitempty"`
-	StartTime        *time.Time          `json:"start_time,omitempty"`
-	EndTime          *time.Time          `json:"end_time,omitempty"`
-	TargetID         string              `json:"target_id,omitempty"`
-	ExitCode         int                 `json:"exit_code,omitempty"`
-	Output           string              `json:"output,omitempty"`
-	LongOutput       string              `json:"long_output,omitempty"`
-	PerfdataRaw      string              `json:"perfdata_raw,omitempty"`
-	Timestamp        time.Time           `json:"timestamp"`
-}
-
 // BrokType classifies events emitted by Schedulers/Arbiter toward Brokers.
 type BrokType string
 
@@ -589,6 +446,8 @@ const (
 	BrokDaemonStatus    BrokType = "daemon_status"
 	BrokConfigSnapshot  BrokType = "config_snapshot"
 	BrokContactDowntime BrokType = "contact_downtime"
+	BrokRuntimeOverride BrokType = "runtime_override"
+	BrokExternalCommand BrokType = "external_command"
 )
 
 // Known reports whether this version knows what to do with the event.
@@ -596,7 +455,7 @@ func (t BrokType) Known() bool {
 	switch t {
 	case BrokInitialSync, BrokHostStatus, BrokServiceStatus, BrokStateHistory, BrokPerfdata, BrokDowntime,
 		BrokAcknowledgement, BrokComment, BrokCommentDelete, BrokNotification, BrokDaemonStatus,
-		BrokConfigSnapshot, BrokContactDowntime:
+		BrokConfigSnapshot, BrokContactDowntime, BrokRuntimeOverride, BrokExternalCommand:
 		return true
 	}
 	return false
@@ -641,6 +500,7 @@ type InitialSyncPayload struct {
 	Acknowledgements    []Acknowledgement   `json:"acknowledgements"`
 	Comments            []Comment           `json:"comments"`
 	ContactDowntimes    []ContactDowntime   `json:"contact_downtimes,omitempty"`
+	Overrides           []RuntimeOverride   `json:"overrides,omitempty"`
 }
 
 // PerfdataBatchPayload carries time-series samples from a check result.

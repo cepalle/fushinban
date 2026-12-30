@@ -356,11 +356,10 @@ func validateServices(cfg *CompiledConfig, workers int, errs, warns *[]Validatio
 		validateOptionLetters(s.FlapDetectionOptions, validServiceStateOpts, "flap_detection_options", getObj, pushErr)
 		validateStalkingOptionLetters(s.StalkingOptions, validServiceStateOpts, "stalking_options", getObj, pushErr)
 		for _, p := range s.Parents {
-			pKey := parseServiceParentKey(s.HostName, p)
-			if pKey == key {
+			if p == key {
 				pushErr(getObj(), "service cannot list itself as a parent")
-			} else if _, ok := cfg.Services[pKey]; !ok {
-				pushErr(getObj(), fmt.Sprintf("unknown parent service %q", p))
+			} else if _, ok := cfg.Services[p]; !ok {
+				pushErr(getObj(), fmt.Sprintf("unknown parent service %q", p.String()))
 			}
 		}
 		if s.InitialState != "" && !validSvcInitialState[strings.ToLower(strings.TrimSpace(s.InitialState))] {
@@ -745,13 +744,6 @@ func validateDependencies(cfg *CompiledConfig, addErr, addWarn func(obj, msg str
 	}
 }
 
-func parseServiceParentKey(defaultHost, raw string) domain.ServiceKey {
-	if h, d, ok := strings.Cut(raw, "/"); ok && strings.TrimSpace(h) != "" && strings.TrimSpace(d) != "" {
-		return domain.ServiceKey{HostName: strings.TrimSpace(h), Description: strings.TrimSpace(d)}
-	}
-	return domain.ServiceKey{HostName: defaultHost, Description: strings.TrimSpace(raw)}
-}
-
 func detectServiceParentCycle(services map[domain.ServiceKey]domain.Service) []string {
 	if len(services) == 0 {
 		return nil
@@ -763,9 +755,8 @@ func detectServiceParentCycle(services map[domain.ServiceKey]domain.Service) []s
 		}
 		from := k.String()
 		for _, p := range s.Parents {
-			pk := parseServiceParentKey(s.HostName, p)
-			if _, ok := services[pk]; ok {
-				adj[from] = append(adj[from], pk.String())
+			if _, ok := services[p]; ok {
+				adj[from] = append(adj[from], p.String())
 			}
 		}
 		sort.Strings(adj[from])

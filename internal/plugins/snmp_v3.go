@@ -163,9 +163,9 @@ func parseHexEngineID(raw string) ([]byte, error) {
 func snmpAuthHashSpec(proto string) (func() hash.Hash, int, error) {
 	switch strings.ToUpper(proto) {
 	case "MD5":
-		return func() hash.Hash { return md5.New() }, 12, nil // #nosec G401 -- RFC 3414 SNMPv3 HMAC-MD5-96
+		return md5.New, 12, nil // #nosec G401 -- RFC 3414 SNMPv3 HMAC-MD5-96
 	case "SHA", "SHA1":
-		return func() hash.Hash { return sha1.New() }, 12, nil // #nosec G401 -- RFC 3414 SNMPv3 HMAC-SHA-96
+		return sha1.New, 12, nil // #nosec G401 -- RFC 3414 SNMPv3 HMAC-SHA-96
 	case "SHA256":
 		return sha256.New, 16, nil
 	default:
@@ -245,13 +245,13 @@ func snmpEncryptScopedPDU(proto string, privKul []byte, engineBoots, engineTime 
 		binary.BigEndian.PutUint32(iv[4:8], uint32(engineTime))
 		copy(iv[8:16], salt[:])
 		out := make([]byte, len(plain))
-		cipher.NewCFBEncrypter(block, iv).XORKeyStream(out, plain)
+		cipher.NewCFBEncrypter(block, iv).XORKeyStream(out, plain) //nolint:staticcheck,gosec // RFC 3826 mandates AES-CFB128; the IV carries a fresh salt
 		return out, salt[:], nil
 	case "DES":
 		if len(privKul) < 16 {
 			return nil, nil, errors.New("localized privacy key too short for DES")
 		}
-		block, err := des.NewCipher(privKul[:8]) // #nosec G407 -- RFC 3414 SNMPv3 DES-CBC
+		block, err := des.NewCipher(privKul[:8]) // #nosec G405 G407 -- RFC 3414 mandates DES-CBC for SNMPv3 usmDESPrivProtocol
 		if err != nil {
 			return nil, nil, err
 		}
@@ -290,7 +290,7 @@ func snmpDecryptScopedPDU(proto string, privKul []byte, engineBoots, engineTime 
 		binary.BigEndian.PutUint32(iv[4:8], uint32(engineTime))
 		copy(iv[8:16], privParams)
 		out := make([]byte, len(cipherText))
-		cipher.NewCFBDecrypter(block, iv).XORKeyStream(out, cipherText)
+		cipher.NewCFBDecrypter(block, iv).XORKeyStream(out, cipherText) //nolint:staticcheck // RFC 3826 mandates AES-CFB128
 		return out, nil
 	case "DES":
 		if len(privKul) < 16 {
@@ -302,7 +302,7 @@ func snmpDecryptScopedPDU(proto string, privKul []byte, engineBoots, engineTime 
 		if len(cipherText) == 0 || len(cipherText)%des.BlockSize != 0 {
 			return nil, fmt.Errorf("invalid DES ciphertext length %d", len(cipherText))
 		}
-		block, err := des.NewCipher(privKul[:8]) // #nosec G407 -- RFC 3414 SNMPv3 DES-CBC
+		block, err := des.NewCipher(privKul[:8]) // #nosec G405 G407 -- RFC 3414 mandates DES-CBC for SNMPv3 usmDESPrivProtocol
 		if err != nil {
 			return nil, err
 		}

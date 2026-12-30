@@ -224,7 +224,7 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 	authPass := fs.String("P", "", "SMTP AUTH password")
 	customCmd := fs.String("C", "", "custom SMTP command to send after greeting/auth")
 	mailFrom := fs.String("f", "", "sender email address for MAIL FROM + RSET probe")
-	noCommand := fs.Bool("n", false, "do not send EHLO or extra commands unless required by TLS/auth/-f/-C")
+	fs.Bool("n", false, "accepted for compatibility: EHLO is only sent when TLS, auth, -f or -C need it")
 	expect := fs.String("e", "220", "expected greeting substring")
 	warnRaw := fs.String("w", "2.0", "warning seconds (or Nagios range)")
 	critRaw := fs.String("c", "5.0", "critical seconds (or Nagios range)")
@@ -357,10 +357,9 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		if err != nil || !strings.HasPrefix(ehloResp, "250") {
 			return probeResultf(2, "", "SMTP CRITICAL - %s EHLO failed: %q", addr, truncateSnippet(ehloResp, 80))
 		}
-	} else if !needEHLO && !*startTLS && !*noCommand {
-		// Default Nagios check_smtp sends EHLO only when needed or when -n is unset; keep greeting-only safe if server rejects nothing.
 	}
-	if authMech == "PLAIN" {
+	switch authMech {
+	case "PLAIN":
 		tok := base64.StdEncoding.EncodeToString([]byte("\x00" + *authUser + "\x00" + *authPass))
 		if _, err := fmt.Fprintf(conn, "AUTH PLAIN %s\r\n", tok); err != nil {
 			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH PLAIN write failed", addr)
@@ -369,7 +368,7 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 		if err != nil || !strings.HasPrefix(authResp, "235") {
 			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH PLAIN rejected: %q", addr, truncateSnippet(authResp, 80))
 		}
-	} else if authMech == "LOGIN" {
+	case "LOGIN":
 		if _, err := fmt.Fprintf(conn, "AUTH LOGIN\r\n"); err != nil {
 			return probeResultf(2, "", "SMTP CRITICAL - %s AUTH LOGIN write failed", addr)
 		}
@@ -401,7 +400,7 @@ func checkSMTP(ctx context.Context, env PluginEnv, args []string) (int, string) 
 			return probeResultf(2, "", "SMTP CRITICAL - %s MAIL FROM rejected: %q", addr, truncateSnippet(mfResp, 80))
 		}
 		_, _ = fmt.Fprintf(conn, "RSET\r\n") //nolint:errcheck // best-effort SMTP reset after MAIL FROM probe
-		_, _ = readSMTPResponse(br)
+		_, _ = readSMTPResponse(br)          //nolint:errcheck // the answer to RSET changes nothing
 	}
 	if cmd := strings.TrimSpace(*customCmd); cmd != "" {
 		if _, err := fmt.Fprintf(conn, "%s\r\n", cmd); err != nil {

@@ -3,10 +3,10 @@
 package scheduler
 
 import (
+	"cmp"
 	"container/heap"
 	"container/list"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -22,10 +22,9 @@ type queuedAlert struct {
 
 	// Queue metadata managed exclusively by alertQueue under Daemon.mu.
 	seq       uint64
-	realmKey  string
-	tag       string
+	route     workRoute
 	readyEl   *list.Element
-	delayedIx int // >= 0 when stored in realmAlertQueue.delayed, -1 otherwise
+	delayedIx int // >= 0 when stored in routeAlertQueue.delayed, -1 otherwise
 	shed      bool
 }
 
@@ -89,26 +88,26 @@ func (h *delayedAlertHeap) Pop() any {
 	return a
 }
 
-type realmAlertQueue struct {
+type routeAlertQueue struct {
 	ready   *list.List       // FIFO list of immediately due alerts (*queuedAlert)
 	delayed delayedAlertHeap // min-heap of alerts ordered by (notBefore, seq)
 }
 
-func (rq *realmAlertQueue) empty() bool {
+func (rq *routeAlertQueue) empty() bool {
 	return (rq.ready == nil || rq.ready.Len() == 0) && rq.delayed.Len() == 0
 }
 
-// alertQueue holds the alerts waiting for a Reactionner, per realm and oldest first, and those
+// alertQueue holds the alerts waiting for a Reactionner, per route and oldest first, and those
 // handed over. It is guarded by Daemon.mu.
 //
 // Performance invariants:
 //   - putBack checks recovery waiting in O(1) via recoveryCount[target] (no O(Q) list scans).
-//   - Alerts with a non-zero notBefore live in a per-realm min-heap ordered by notBefore so
-//     popRealm skips future-delayed alerts in O(1) instead of scanning up to 65,536 entries.
+//   - Alerts with a non-zero notBefore live in a per-route min-heap ordered by notBefore so
+//     popRoute skips future-delayed alerts in O(1) instead of scanning up to 65,536 entries.
 type alertQueue struct {
 	capacity int
 	nextSeq  uint64
-	waiting  map[string]*realmAlertQueue // realm key -> ready list + delayed min-heap
+	waiting  map[workRoute]*routeAlertQueue // ready list + delayed min-heap
 	byID     map[string]*queuedAlert
 	// problems points to the last waiting PROBLEM of each target.
 	problems map[string]*queuedAlert
@@ -117,7 +116,7 @@ type alertQueue struct {
 	// delayedByTarget lists delayed alerts per target (typically 0-2 entries) so a ready
 	// RECOVERY never overtakes an earlier delayed PROBLEM of the same target.
 	delayedByTarget map[string][]*queuedAlert
-	rrIdx           int
+	turn            int
 	// claiming holds the alerts being recorded as dispatched, outside the lock.
 	claiming map[string]*queuedAlert
 	handed   map[string]*inflightAlert
@@ -135,7 +134,7 @@ type alertQueue struct {
 func newAlertQueue(capacity int) alertQueue {
 	return alertQueue{
 		capacity:        capacity,
-		waiting:         make(map[string]*realmAlertQueue),
+		waiting:         make(map[workRoute]*routeAlertQueue),
 		byID:            make(map[string]*queuedAlert),
 		problems:        make(map[string]*queuedAlert),
 		recoveryCount:   make(map[string]int),
@@ -148,12 +147,12 @@ func newAlertQueue(capacity int) alertQueue {
 
 // clearWaiting forgets the alerts that were not handed over.
 func (q *alertQueue) clearWaiting() {
-	q.waiting = make(map[string]*realmAlertQueue)
+	q.waiting = make(map[workRoute]*routeAlertQueue)
 	q.byID = make(map[string]*queuedAlert)
 	q.problems = make(map[string]*queuedAlert)
 	q.recoveryCount = make(map[string]int)
 	q.delayedByTarget = make(map[string][]*queuedAlert)
-	q.rrIdx = 0
+	q.turn = 0
 	q.byIDPeak = 0
 	q.problemsPeak = 0
 	q.recoveryCountPeak = 0
@@ -232,16 +231,54 @@ func (q *alertQueue) knows(id string) bool {
 	return ok
 }
 
-func (q *alertQueue) ensureRealm(rk string) *realmAlertQueue {
-	rq := q.waiting[rk]
-	if rq == nil {
-		rq = &realmAlertQueue{ready: list.New()}
-		q.waiting[rk] = rq
+// attach files an alert under its route, by default that of its realm for untagged workers.
+// Every alert of one target must have the same route, for their order to be kept.
+func (q *alertQueue) attach(a *queuedAlert, frontHint bool) {
+	if a.route == (workRoute{}) {
+		a.route = newWorkRoute(a.entry.Request.Realm, "")
 	}
-	return rq
+	rq := q.waiting[a.route]
+	if rq == nil {
+		rq = &routeAlertQueue{ready: list.New()}
+		q.waiting[a.route] = rq
+	}
+	a.readyEl, a.delayedIx = nil, -1
+	if a.notBefore.IsZero() {
+		q.insertReadyOrdered(rq, a, frontHint)
+	} else {
+		q.addDelayed(rq, a, a.target())
+	}
 }
 
-func (q *alertQueue) insertReadyOrdered(rq *realmAlertQueue, a *queuedAlert, frontHint bool) {
+func (q *alertQueue) detach(a *queuedAlert) {
+	rq := q.waiting[a.route]
+	if rq == nil {
+		return
+	}
+	if a.readyEl != nil {
+		rq.ready.Remove(a.readyEl)
+		a.readyEl = nil
+	} else if a.delayedIx >= 0 && a.delayedIx < rq.delayed.Len() {
+		heap.Remove(&rq.delayed, a.delayedIx)
+		q.removeDelayedTarget(a.target(), a)
+	}
+	if rq.empty() {
+		delete(q.waiting, a.route)
+	}
+}
+
+// reroute files the waiting alerts again, after the realm or the tag of objects changed.
+func (q *alertQueue) reroute(routeOf func(*domain.NotificationRequest) workRoute) {
+	for _, a := range q.byID {
+		if route := routeOf(&a.entry.Request); route != a.route {
+			q.detach(a)
+			a.route = route
+			q.attach(a, true)
+		}
+	}
+}
+
+func (q *alertQueue) insertReadyOrdered(rq *routeAlertQueue, a *queuedAlert, frontHint bool) {
 	a.delayedIx = -1
 	if rq.ready == nil {
 		rq.ready = list.New()
@@ -275,7 +312,7 @@ func (q *alertQueue) insertReadyOrdered(rq *realmAlertQueue, a *queuedAlert, fro
 	a.readyEl = rq.ready.PushFront(a)
 }
 
-func (q *alertQueue) addDelayed(rq *realmAlertQueue, a *queuedAlert, target string) {
+func (q *alertQueue) addDelayed(rq *routeAlertQueue, a *queuedAlert, target string) {
 	a.readyEl = nil
 	heap.Push(&rq.delayed, a)
 	q.delayedByTarget[target] = append(q.delayedByTarget[target], a)
@@ -331,17 +368,7 @@ func (q *alertQueue) push(a *queuedAlert) (superseded *queuedAlert, ok bool) {
 	}
 	q.nextSeq++
 	a.seq = q.nextSeq
-	rk := normalizeRealmKey(a.entry.Request.Realm)
-	a.realmKey = rk
-	a.readyEl = nil
-	a.delayedIx = -1
-
-	rq := q.ensureRealm(rk)
-	if !a.notBefore.IsZero() {
-		q.addDelayed(rq, a, target)
-	} else {
-		q.insertReadyOrdered(rq, a, false)
-	}
+	q.attach(a, false)
 	q.byID[a.id()] = a
 	switch {
 	case a.isProblem():
@@ -358,7 +385,6 @@ func (q *alertQueue) push(a *queuedAlert) (superseded *queuedAlert, ok bool) {
 // the PROBLEM alerts that a more recent one replaced in the meantime.
 func (q *alertQueue) putBack(alerts ...*queuedAlert) (superseded []*queuedAlert) {
 	for _, a := range slices.Backward(alerts) {
-		rk := normalizeRealmKey(a.entry.Request.Realm)
 		target := a.target()
 		problem := a.isProblem() && q.recoveryCount[target] == 0
 		if problem && q.problems[target] != nil {
@@ -369,15 +395,7 @@ func (q *alertQueue) putBack(alerts ...*queuedAlert) (superseded []*queuedAlert)
 			q.nextSeq++
 			a.seq = q.nextSeq
 		}
-		a.realmKey = rk
-		a.readyEl = nil
-		a.delayedIx = -1
-		rq := q.ensureRealm(rk)
-		if !a.notBefore.IsZero() {
-			q.addDelayed(rq, a, target)
-		} else {
-			q.insertReadyOrdered(rq, a, true)
-		}
+		q.attach(a, true)
 		q.byID[a.id()] = a
 		if problem {
 			q.problems[target] = a
@@ -393,23 +411,8 @@ func (q *alertQueue) remove(a *queuedAlert) *queuedAlert {
 	if a == nil {
 		return nil
 	}
-	rk := a.realmKey
-	if rk == "" {
-		rk = normalizeRealmKey(a.entry.Request.Realm)
-	}
 	target := a.target()
-	if rq := q.waiting[rk]; rq != nil {
-		if a.readyEl != nil {
-			rq.ready.Remove(a.readyEl)
-			a.readyEl = nil
-		} else if a.delayedIx >= 0 && a.delayedIx < rq.delayed.Len() {
-			heap.Remove(&rq.delayed, a.delayedIx)
-			q.removeDelayedTarget(target, a)
-		}
-		if rq.empty() {
-			delete(q.waiting, rk)
-		}
-	}
+	q.detach(a)
 	delete(q.byID, a.id())
 	if q.problems[target] == a {
 		delete(q.problems, target)
@@ -426,15 +429,22 @@ func (q *alertQueue) remove(a *queuedAlert) *queuedAlert {
 
 // retainHosts drops the waiting alerts of the hosts that keep rejects.
 func (q *alertQueue) retainHosts(keep func(host string) bool) {
+	q.drop(func(a *queuedAlert) bool { return !keep(a.entry.Request.HostName) })
+}
+
+// drop removes the waiting alerts that match and returns them.
+func (q *alertQueue) drop(match func(*queuedAlert) bool) []*queuedAlert {
+	var dropped []*queuedAlert
 	for _, a := range q.byID {
-		if !keep(a.entry.Request.HostName) {
-			q.remove(a)
+		if match(a) {
+			dropped = append(dropped, q.remove(a))
 		}
 	}
+	return dropped
 }
 
 // promoteDueLocked moves alerts whose notBefore <= now from the delayed min-heap to ready.
-func (q *alertQueue) promoteDueLocked(rq *realmAlertQueue, now time.Time) {
+func (q *alertQueue) promoteDueLocked(rq *routeAlertQueue, now time.Time) {
 	for rq.delayed.Len() > 0 && !now.Before(rq.delayed[0].notBefore) {
 		a := heap.Pop(&rq.delayed).(*queuedAlert)
 		q.removeDelayedTarget(a.target(), a)
@@ -443,11 +453,11 @@ func (q *alertQueue) promoteDueLocked(rq *realmAlertQueue, now time.Time) {
 	}
 }
 
-// popRealm takes the due alerts of one realm, except those of the targets in blocked. An alert
+// popRoute takes the due alerts of one route, except those of the targets in blocked. An alert
 // blocks the later ones of its target, so a RECOVERY never overtakes its PROBLEM. Event handler
 // runs only wait for an earlier run that is not due yet.
-func (q *alertQueue) popRealm(rk string, limit int, now time.Time, blocked map[string]bool, out *[]*queuedAlert) {
-	rq := q.waiting[rk]
+func (q *alertQueue) popRoute(route workRoute, limit int, now time.Time, blocked map[string]bool, out *[]*queuedAlert) {
+	rq := q.waiting[route]
 	if rq == nil {
 		return
 	}
@@ -471,39 +481,15 @@ func (q *alertQueue) popRealm(rk string, limit int, now time.Time, blocked map[s
 	}
 }
 
-func (q *alertQueue) popRealmWithTags(rk string, workerTags []string, limit int, now time.Time, blocked map[string]bool, out *[]*queuedAlert) {
-	rq := q.waiting[rk]
-	if rq == nil {
-		return
-	}
-	q.promoteDueLocked(rq, now)
-	if rq.ready == nil || rq.ready.Len() == 0 {
-		return
-	}
-	for el := rq.ready.Front(); el != nil && len(*out) < limit; {
-		next := el.Next()
-		a := el.Value.(*queuedAlert)
-		target := a.target()
-		if !blocked[target] && (len(workerTags) == 0 || matchesTag(a.tag, workerTags)) {
-			if minDelSeq, hasDel := q.minDelayedSeq(target); hasDel && minDelSeq < a.seq {
-				blocked[target] = true
-			} else {
-				blocked[target] = a.isNotification()
-				*out = append(*out, q.remove(a))
-			}
-		}
-		el = next
-	}
-}
-
-// pop removes up to limit due alerts that a Reactionner of realm may send: its own realm then
-// "all", or every realm in turn when it serves "all". A contact is told about one object by one
-// alert at a time: the next one waits for the outcome of the previous one.
+// pop removes up to limit due alerts that a Reactionner of realm without tags may send.
 func (q *alertQueue) pop(realm string, limit int, now time.Time) []*queuedAlert {
 	return q.popWithTags(realm, nil, limit, now)
 }
 
-func (q *alertQueue) popWithTags(realm string, workerTags []string, limit int, now time.Time) []*queuedAlert {
+// popWithTags removes up to limit due alerts that a Reactionner of realm carrying tags may send.
+// A contact is told about one object by one alert at a time: the next one waits for the outcome
+// of the previous one.
+func (q *alertQueue) popWithTags(realm string, tags []string, limit int, now time.Time) []*queuedAlert {
 	if len(q.byID) == 0 || limit <= 0 {
 		return nil
 	}
@@ -515,45 +501,50 @@ func (q *alertQueue) popWithTags(realm string, workerTags []string, limit int, n
 	for _, f := range q.handed {
 		blocked[f.target()] = f.isNotification()
 	}
-	if rk := normalizeRealmKey(realm); rk != "all" {
-		q.popRealmWithTags(rk, workerTags, limit, now, blocked, &out)
-		q.popRealmWithTags("all", workerTags, limit, now, blocked, &out)
-		return out
-	}
-	keys := make([]string, 0, len(q.waiting))
-	for rk := range q.waiting {
-		keys = append(keys, rk)
-	}
-	sort.Strings(keys)
-	start := q.rrIdx % len(keys)
-	q.rrIdx = (q.rrIdx + 1) % len(keys)
-	for i := range keys {
-		q.popRealmWithTags(keys[(start+i)%len(keys)], workerTags, limit, now, blocked, &out)
+	for _, route := range q.servedRoutes(normalizeRealmKey(realm), tags) {
+		q.popRoute(route, limit, now, blocked, &out)
 	}
 	return out
 }
 
-// nextDelayedDue returns the earliest notBefore among delayed alerts matching realm, if any.
-func (q *alertQueue) nextDelayedDue(realm string) (time.Time, bool) {
-	var best time.Time
-	found := false
-	consider := func(rk string) {
-		rq := q.waiting[rk]
-		if rq == nil || rq.delayed.Len() == 0 {
-			return
-		}
-		t := rq.delayed[0].notBefore
-		if !found || t.Before(best) {
-			best = t
-			found = true
+// servedRoutes returns the routes with waiting alerts that a Reactionner of realm key realm
+// carrying tags may take: those of its realm, then those open to every realm. Each group starts
+// with another route every time, so that none starves.
+func (q *alertQueue) servedRoutes(realm string, tags []string) []workRoute {
+	var own, shared []workRoute
+	for route := range q.waiting {
+		switch {
+		case !route.servedBy(realm, tags):
+		case route.realm == realm && realm != "all":
+			own = append(own, route)
+		default:
+			shared = append(shared, route)
 		}
 	}
-	if rk := normalizeRealmKey(realm); rk != "all" {
-		consider(rk)
-		consider("all")
-	} else {
-		for rk := range q.waiting {
-			consider(rk)
+	turn := q.turn
+	q.turn++
+	var routes []workRoute
+	for _, group := range [][]workRoute{own, shared} {
+		slices.SortFunc(group, func(a, b workRoute) int {
+			return cmp.Or(cmp.Compare(a.realm, b.realm), cmp.Compare(a.tag, b.tag))
+		})
+		if n := len(group); n > 0 {
+			routes = append(append(routes, group[turn%n:]...), group[:turn%n]...)
+		}
+	}
+	return routes
+}
+
+// nextDelayedDue returns when the first delayed alert that such a Reactionner may take is due.
+func (q *alertQueue) nextDelayedDue(realm string, tags []string) (time.Time, bool) {
+	var best time.Time
+	found := false
+	for route, rq := range q.waiting {
+		if rq.delayed.Len() == 0 || !route.servedBy(realm, tags) {
+			continue
+		}
+		if t := rq.delayed[0].notBefore; !found || t.Before(best) {
+			best, found = t, true
 		}
 	}
 	return best, found

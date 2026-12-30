@@ -263,13 +263,14 @@ func TestHTPasswd_LoginFallbackContactScopeAndLocalPriority(t *testing.T) {
 		t.Fatalf("/logout failed for htpasswd user: %d %s", logoutRec.Code, logoutRec.Body.String())
 	}
 
-	// 2. htpasswd user not matching any contact gets ContactName="".
+	// 2. A user that is not a contact logs in but sees nothing, as in the CGIs of Nagios.
 	rec = doLogin("outsider", "ht-outsider-pass")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("outsider htpasswd login failed: %d %s", rec.Code, rec.Body.String())
 	}
 	var outResp struct {
-		User struct {
+		Token string `json:"token"`
+		User  struct {
 			Username    string `json:"username"`
 			Role        string `json:"role"`
 			ContactName string `json:"contact_name"`
@@ -278,8 +279,13 @@ func TestHTPasswd_LoginFallbackContactScopeAndLocalPriority(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &outResp); err != nil {
 		t.Fatal(err)
 	}
-	if outResp.User.ContactName != "" || outResp.User.Role != "viewer" {
+	if outResp.User.ContactName != "outsider" || outResp.User.Role != "viewer" {
 		t.Fatalf("unexpected outsider user: %+v", outResp.User)
+	}
+	for _, path := range []string{"/api/v1/hosts", "/api/v1/services", "/api/v1/problems"} {
+		if r := doAuthedJSON(t, srv, http.MethodGet, path, outResp.Token, nil); r.Code != http.StatusOK || strings.Contains(r.Body.String(), "host-") {
+			t.Errorf("%s shows an outsider %d %s", path, r.Code, r.Body)
+		}
 	}
 
 	// 3. Local store takes strict priority over htpasswd (wrong local password must NOT fall back).

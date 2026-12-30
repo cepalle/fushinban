@@ -3,7 +3,6 @@
 package broker
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,9 +15,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
-	"golang.org/x/sync/errgroup"
-
+	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -183,21 +180,16 @@ func (d *Daemon) postCommandToScheduler(ctx context.Context, targetURL string, c
 
 // SendCommand routes an operator command to the owning Scheduler, evicting stale
 // host routes and retrying alternate active Schedulers on HTTP 421, 503, or 409.
-// Global commands (contact/hostgroup downtimes) and hostless cancel/delete commands
-// are broadcast across all active Schedulers.
+// Commands whose targets are not tied to one host go to all active Schedulers.
 func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) error {
-	switch cmd.Kind {
-	case domain.CmdScheduleContactDowntime, domain.CmdCancelContactDowntime, domain.CmdScheduleHostgroupDowntime:
-		return d.SendGlobalCommand(ctx, cmd)
-	case domain.CmdCancelDowntime:
-		if strings.TrimSpace(cmd.HostName) == "" {
-			return d.broadcastCommand(ctx, cmd, true)
-		}
-	case domain.CmdDeleteComment:
-		if strings.TrimSpace(cmd.HostName) == "" {
-			return d.broadcastCommand(ctx, cmd, false)
-		}
-	default:
+	if cmd.Kind == domain.CmdProcessFile {
+		return domain.ErrProcessFileSource
+	}
+	if cmd.Timestamp.IsZero() {
+		cmd.Timestamp = d.clk.Now() // the same for every Scheduler
+	}
+	if cmd.Everywhere() {
+		return satellite.BroadcastCommand(ctx, d.activeSchedulerURLs(), cmd, d.postCommandToScheduler)
 	}
 	targetURL, err := d.schedulerForHost(cmd.HostName)
 	if err != nil {
@@ -222,52 +214,6 @@ func (d *Daemon) SendCommand(ctx context.Context, cmd domain.ExternalCommand) er
 		}
 	}
 	return lastErr
-}
-
-// SendGlobalCommand broadcasts a cluster-wide command (such as contact downtimes
-// or hostgroup downtimes) to every active Scheduler so all realms enforce the change consistently.
-func (d *Daemon) SendGlobalCommand(ctx context.Context, cmd domain.ExternalCommand) error {
-	if (cmd.Kind == domain.CmdScheduleContactDowntime || cmd.Kind == domain.CmdScheduleHostgroupDowntime) &&
-		strings.TrimSpace(cmd.TargetID) == "" {
-		cmd.TargetID = uuid.NewString()
-	}
-	return d.broadcastCommand(ctx, cmd, false)
-}
-
-func (d *Daemon) broadcastCommand(ctx context.Context, cmd domain.ExternalCommand, anySuccess bool) error {
-	urls := d.activeSchedulerURLs()
-	if len(urls) == 0 {
-		return fmt.Errorf("no active scheduler available")
-	}
-	var (
-		mu        sync.Mutex
-		errs      []error
-		succeeded bool
-		g         errgroup.Group
-	)
-	g.SetLimit(16)
-	for _, u := range urls {
-		targetURL := u
-		g.Go(func() error {
-			if err := d.postCommandToScheduler(ctx, targetURL, cmd); err != nil {
-				mu.Lock()
-				errs = append(errs, err)
-				mu.Unlock()
-			} else {
-				mu.Lock()
-				succeeded = true
-				mu.Unlock()
-			}
-			return nil
-		})
-	}
-	if waitErr := g.Wait(); waitErr != nil {
-		errs = append(errs, waitErr)
-	}
-	if anySuccess && succeeded {
-		return nil
-	}
-	return errors.Join(errs...)
 }
 
 // SubmitPassive routes a passive check via a Receiver if available, else directly to
@@ -357,6 +303,12 @@ func (d *Daemon) GetTopology(ctx context.Context) (rpc.TopologySnapshot, error) 
 	return out, nil
 }
 
+func (d *Daemon) currentConfigHash() string {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.configHash
+}
+
 func cachedArbiterGet[T any](
 	d *Daemon,
 	ctx context.Context,
@@ -443,47 +395,6 @@ func (d *Daemon) GetEdges(ctx context.Context) ([]graph.Edge, error) {
 			return body.Edges, nil
 		},
 	)
-}
-
-// GetConfigObjects fetches compiled objects from Arbiter for the Config Browser UI.
-// Cached per configHash as compact raw JSON bytes (zero GC pointers) and unmarshaled
-// on demand so large object trees are never permanently pinned in Broker RAM.
-func (d *Daemon) GetConfigObjects(ctx context.Context) (map[string]any, error) {
-	if len(d.arbiterCandidates()) == 0 {
-		return map[string]any{}, nil
-	}
-	raw, err := cachedArbiterGet(
-		d, ctx, "cfg:", &d.cfgCacheHash, &d.cfgCache,
-		func(v []byte) bool { return len(v) > 0 },
-		func(v []byte) []byte { return v }, // immutable compact JSON bytes
-		nil,
-		func(sfCtx context.Context, arbURL string) ([]byte, error) {
-			var msg json.RawMessage
-			if err := d.client.GetJSON(sfCtx, arbURL+"/rpc/config-objects", &msg); err != nil {
-				return nil, err
-			}
-			var compact bytes.Buffer
-			if err := json.Compact(&compact, msg); err != nil {
-				return nil, err
-			}
-			b := bytes.Clone(compact.Bytes())
-			if len(b) == 0 || (b[0] != '{' && !bytes.Equal(b, []byte("null"))) {
-				var check map[string]any
-				if err := json.Unmarshal(b, &check); err != nil {
-					return nil, err
-				}
-			}
-			return b, nil
-		},
-	)
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]any
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // GetDiscoveryRules fetches compiled discovery rules from Arbiter.

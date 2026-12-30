@@ -259,10 +259,6 @@ func reverseAddrPTR(raw string) string {
 	return sb.String()
 }
 
-func queryDNSWire(ctx context.Context, dialer *netguard.SafeDialer, serverAddr, name string, qtype uint16) (dnsWireResult, error) {
-	return queryDNSWireNet(ctx, dialer, "udp", "tcp", serverAddr, name, qtype)
-}
-
 func queryDNSWireNet(ctx context.Context, dialer *netguard.SafeDialer, udpNet, tcpNet, serverAddr, name string, qtype uint16) (dnsWireResult, error) {
 	if qtype == dnsTypePTR {
 		name = reverseAddrPTR(name)

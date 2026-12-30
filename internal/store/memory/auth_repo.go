@@ -45,6 +45,7 @@ func (s *Store) CreateUser(ctx context.Context, u store.User) (*store.User, erro
 			}
 		}
 	}
+	u.ContactName = strings.TrimSpace(u.ContactName)
 	now := time.Now().UTC()
 	u.ID = s.nextID.Add(1)
 	u.TokenVersion = 1
@@ -247,6 +248,7 @@ func (s *Store) CreateOIDCUser(ctx context.Context, u store.User, issuer, subjec
 			return nil, store.ErrConflict
 		}
 	}
+	u.ContactName = strings.TrimSpace(u.ContactName)
 	now := time.Now().UTC()
 	u.ID = s.nextID.Add(1)
 	u.AuthSource = "oidc"

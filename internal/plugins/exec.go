@@ -157,7 +157,7 @@ func isSafeDynamicEnvKey(upperKey string) bool {
 
 // mergeDynamicEnv returns a child environment based on base with safe per-call
 // NAGIOS_* / SHINKEN_MACRO_* overrides appended without mutating base.
-func mergeDynamicEnv(base, dynamic []string) []string {
+func mergeDynamicEnv(base []string, dynamic map[string]string) []string {
 	if len(dynamic) == 0 {
 		return base
 	}
@@ -169,15 +169,12 @@ func mergeDynamicEnv(base, dynamic []string) []string {
 			seen[strings.ToUpper(k)] = i
 		}
 	}
-	for _, kv := range dynamic {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || k == "" {
-			continue
-		}
+	for k, v := range dynamic {
 		upper := strings.ToUpper(k)
-		if !isSafeDynamicEnvKey(upper) {
+		if !isSafeDynamicEnvKey(upper) || strings.ContainsRune(v, 0) {
 			continue
 		}
+		kv := k + "=" + v
 		if idx, exists := seen[upper]; exists {
 			out[idx] = kv
 			continue
@@ -195,7 +192,7 @@ type externalExecConfig struct {
 	AllowedDir              string
 	AllowPowerShellBypass   bool
 	ExtraEnv                []string
-	DynamicEnv              []string
+	DynamicEnv              map[string]string // macros of this very execution
 	CachedEnv               []string
 }
 

@@ -98,14 +98,18 @@ type ServiceFilter struct {
 type HistoryFilter struct {
 	HostName    string
 	ServiceDesc string
-	State       string     // optional case-insensitive state filter (state_history, notifications)
-	StateType   string     // optional case-insensitive "soft" | "hard" filter (state_history)
-	From        *time.Time // optional inclusive lower bound on occurred_at
-	To          *time.Time // optional inclusive upper bound on occurred_at
-	Query       string
-	Cursor      string
-	Limit       int
-	Offset      int
+	// AllowedHosts and AllowedServices restrict state_history and notifications as they do in
+	// ServiceFilter: to what concerns those hosts, their services, and those services.
+	AllowedHosts    []string
+	AllowedServices []domain.ServiceKey
+	State           string     // optional case-insensitive state filter (state_history, notifications)
+	StateType       string     // optional case-insensitive "soft" | "hard" filter (state_history)
+	From            *time.Time // optional inclusive lower bound on occurred_at
+	To              *time.Time // optional inclusive upper bound on occurred_at
+	Query           string
+	Cursor          string
+	Limit           int
+	Offset          int
 }
 
 // ParseStateTypeFilter parses a HistoryFilter.StateType value ("soft" or "hard",
@@ -188,6 +192,13 @@ type StateStore interface {
 type HistoryStore interface {
 	AppendStateHistory(ctx context.Context, entry domain.StateHistoryEntry) error
 	ListStateHistory(ctx context.Context, f HistoryFilter) ([]domain.StateHistoryEntry, error)
+	// EachStateChange calls fn with every state change that matches f, oldest first. Unlike the
+	// lists it has no size limit, and ignores the pagination of f. It stops at the first error
+	// of fn, and returns it.
+	EachStateChange(ctx context.Context, f HistoryFilter, fn func(*domain.StateHistoryEntry) error) error
+	// LastStateChanges returns the last state change before a time of each host and service
+	// known at present, among those that match f.
+	LastStateChanges(ctx context.Context, f HistoryFilter, before time.Time) ([]domain.StateHistoryEntry, error)
 	AppendNotification(ctx context.Context, entry NotificationLogEntry) error
 	ListNotifications(ctx context.Context, f HistoryFilter) ([]NotificationLogEntry, error)
 	AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error
@@ -233,11 +244,7 @@ type AuthStore interface {
 	UpdateUser(ctx context.Context, id int64, role, displayName, passwordHash string) (*User, error)
 	DeleteUser(ctx context.Context, id int64) error
 	ListUsers(ctx context.Context) ([]User, error)
-}
-
-// UserContactScopeStore optionally updates a user's bound Nagios/Shinken contact_name
-// for multi-tenant RBAC visibility filtering.
-type UserContactScopeStore interface {
+	// SetUserContactName binds a user to the contact whose hosts and services they may see.
 	SetUserContactName(ctx context.Context, id int64, contactName string) (*User, error)
 }
 
@@ -289,6 +296,14 @@ func DefaultMemoryRetentionPolicy() RetentionPolicy {
 type ContactDowntimeStore interface {
 	UpsertContactDowntime(ctx context.Context, d domain.ContactDowntime) error
 	ListContactDowntimes(ctx context.Context, contactName string, activeOnly bool) ([]domain.ContactDowntime, error)
+}
+
+// RuntimeOverrideStore persists the settings operators changed at runtime. An older copy of an
+// override never replaces a newer one.
+type RuntimeOverrideStore interface {
+	UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error
+	// ListProgramOverrides returns the overrides in force for the whole installation.
+	ListProgramOverrides(ctx context.Context) ([]domain.RuntimeOverride, error)
 }
 
 // ConfigRevisionStore tracks historical .cfg edits for diff and rollback.
@@ -546,6 +561,7 @@ type BrokerStore interface {
 	RetentionStore
 	CompactRetentionStore
 	ContactDowntimeStore
+	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore
 	EventBus
@@ -576,6 +592,7 @@ type APIStore interface {
 	AuthSecurityStore
 	DiscoveryStore
 	ContactDowntimeStore
+	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore
 	OutputDictionaryStore
@@ -597,6 +614,7 @@ type Store interface {
 	RetentionStore
 	CompactRetentionStore
 	ContactDowntimeStore
+	RuntimeOverrideStore
 	ConfigRevisionStore
 	MaintenanceStore
 	EventBus

@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"math/bits"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
@@ -221,8 +220,7 @@ func New(
 			g.addEdge(pairMask, HostNode(s.HostName), sid, domain.EdgeKindHostService, nil)
 		}
 		for _, p := range s.Parents {
-			pk := parseServiceParentKey(s.HostName, p)
-			pid := ServiceNode(pk.HostName, pk.Description)
+			pid := ServiceNode(p.HostName, p.Description)
 			if pid != sid {
 				g.addEdge(pairMask, pid, sid, domain.EdgeKindParent, nil)
 			}
@@ -643,13 +641,6 @@ func (g *DependencyGraph) ParentsOf(hostName string) []string {
 type AnalysisResult struct {
 	ChangedHosts    []string
 	ChangedServices []domain.ServiceKey
-}
-
-func parseServiceParentKey(defaultHost, raw string) domain.ServiceKey {
-	if h, d, ok := strings.Cut(raw, "/"); ok && strings.TrimSpace(h) != "" && strings.TrimSpace(d) != "" {
-		return domain.ServiceKey{HostName: strings.TrimSpace(h), Description: strings.TrimSpace(d)}
-	}
-	return domain.ServiceKey{HostName: defaultHost, Description: strings.TrimSpace(raw)}
 }
 
 // Analyze updates IsProblem, IsImpact, SourceProblems, Impacts, EffectiveBusinessImpact,

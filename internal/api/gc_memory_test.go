@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cepalle/shinken-go/internal/catalog"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -201,13 +202,14 @@ func TestConfigSnapshot_FreesRawObjsAndRedactsLazily(t *testing.T) {
 				},
 			},
 		}
-		return newConfigSnapshot("hash-v1", objs)
+		snap, err := newConfigSnapshot("hash-v1", objs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap
 	}
 
 	snap := makeSnap()
-	if snap.objs != nil {
-		t.Fatal("expected configSnapshot.objs to be cleared to nil immediately upon creation")
-	}
 
 	// Verify objects inside the original objs graph are reclaimed by GC while snap remains live.
 	deadline := time.Now().Add(3 * time.Second)
@@ -227,21 +229,17 @@ func TestConfigSnapshot_FreesRawObjsAndRedactsLazily(t *testing.T) {
 gcDone:
 
 	// Admin projection preserves raw secrets.
-	adminBody, err := snap.marshalAdmin()
+	adminBody, err := snap.visibleTo("admin", catalog.Everything())
 	if err != nil {
-		t.Fatalf("marshalAdmin: %v", err)
+		t.Fatal(err)
 	}
 	if !strings.Contains(string(adminBody), "super-secret-macro") || !strings.Contains(string(adminBody), "secret-api-key") {
 		t.Fatalf("expected adminBody to retain raw secrets, got: %s", string(adminBody))
 	}
 
 	// Contacts projection was serialized eagerly before clearing objs.
-	contactsBody, err := snap.marshalContacts()
-	if err != nil {
-		t.Fatalf("marshalContacts: %v", err)
-	}
-	if string(contactsBody) != `["alice","bob"]` {
-		t.Fatalf("unexpected contactsBody: %s", string(contactsBody))
+	if string(snap.contactsBody) != `["alice","bob"]` {
+		t.Fatalf("unexpected contactsBody: %s", snap.contactsBody)
 	}
 
 	// Redacted projection is computed lazily from adminBody and strips all secrets.
@@ -293,7 +291,7 @@ func TestComputeImpactGraph_OnlyConvertsKeptEdgesAndServerCloseOIDC(t *testing.T
 	defer srv.Close()
 
 	// 1. Unrooted graph must filter out edges referencing non-present nodes (ghost-a -> ghost-b).
-	payload, err := srv.computeImpactGraph(ctx, "req-1", "", 2, 10)
+	payload, err := srv.computeImpactGraph(ctx, "req-1", "", 2, 10, catalog.Everything())
 	if err != nil {
 		t.Fatalf("computeImpactGraph unrooted: %v", err)
 	}
@@ -309,7 +307,7 @@ func TestComputeImpactGraph_OnlyConvertsKeptEdgesAndServerCloseOIDC(t *testing.T
 	}
 
 	// 2. Rooted graph (root=h1, radius=1) builds adjacency once and keeps only h1->h2.
-	rootedPayload, err := srv.computeImpactGraph(ctx, "req-2", "h1", 1, 10)
+	rootedPayload, err := srv.computeImpactGraph(ctx, "req-2", "h1", 1, 10, catalog.Everything())
 	if err != nil {
 		t.Fatalf("computeImpactGraph rooted: %v", err)
 	}

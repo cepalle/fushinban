@@ -722,7 +722,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload ?? {}),
     }),
-  // Wave 7: Global Downtimes / Comments / Acknowledgements & Nagios 4 Reports
+  // Downtimes, comments, acknowledgements, and reports
   listDowntimes: (params: { host?: string; service?: string; active?: boolean } = {}): Promise<Downtime[]> => {
     const qs = buildQuery({ host: params.host, service: params.service, active: params.active });
     return apiRequest<Downtime[]>(`/api/v1/downtimes${qs ? `?${qs}` : ''}`);

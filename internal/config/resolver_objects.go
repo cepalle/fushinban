@@ -296,7 +296,25 @@ func (b *objectBuilder) buildSatellite(blk *RawBlock) {
 	}
 	b.seenSatellites[satKey] = true
 	b.cfg.Satellites = append(b.cfg.Satellites, sat)
+	for _, d := range satelliteDirectivesWithoutEffect {
+		if v := getStr(blk, d.key); v != "" && v != "0" {
+			b.addWarn(blk.Type+":"+sat.Name, blk, fmt.Sprintf("%s has no effect: %s", d.key, d.why))
+		}
+	}
 }
+
+// satelliteDirectivesWithoutEffect are the directives of Shinken that daemons built differently
+// have no use for. Existing configurations hold them: they are accepted, but not in silence.
+var satelliteDirectivesWithoutEffect = []struct{ key, why string }{
+	{"min_workers", workersOption},
+	{"max_workers", workersOption},
+	{"processes_by_worker", workersOption},
+	{"passive", "Pollers and Reactionners always fetch their work from the Schedulers"},
+	{"manage_arbiters", "the Arbiter writes to the database itself"},
+	{"max_check_age", "a Scheduler hands over again the checks whose result does not come"},
+}
+
+const workersOption = "the --workers option of the daemon says how many checks or actions it runs at once"
 
 func (b *objectBuilder) buildCheckModulation(blk *RawBlock) {
 	name := getStr(blk, "checkmodulation_name")
@@ -984,22 +1002,16 @@ func parseSatelliteBlock(b *RawBlock, onErr func(msg string)) (domain.SatelliteC
 		port = n
 	}
 	return domain.SatelliteConfig{
-		Name:              name,
-		Role:              domain.DaemonRole(b.Type),
-		Address:           defaultStr(getStr(b, "address"), "127.0.0.1"),
-		Port:              port,
-		Realm:             defaultStr(getStr(b, "realm"), "All"),
-		Spare:             getBool(b, "spare", false, onErr),
-		Modules:           getList(b, "modules"),
-		ManageSubRealms:   getBool(b, "manage_sub_realms", false, onErr),
-		ManageArbiters:    getBool(b, "manage_arbiters", false, onErr),
-		Passive:           getBool(b, "passive", false, onErr),
-		DataTimeout:       parseDurationSecDir(b, "data_timeout", 0, onErr),
-		MaxCheckAge:       parseDurationSecDir(b, "max_check_age", 0, onErr),
-		MinWorkers:        parseIntDir(b, "min_workers", 0, onErr),
-		MaxWorkers:        parseIntDir(b, "max_workers", 0, onErr),
-		ProcessesByWorker: parseIntDir(b, "processes_by_worker", 0, onErr),
-		PollerTags:        mergeUniqueLists(getList(b, "poller_tags"), getList(b, "poller_tag")),
-		ReactionnerTags:   mergeUniqueLists(getList(b, "reactionner_tags"), getList(b, "reactionner_tag")),
+		Name:            name,
+		Role:            domain.DaemonRole(b.Type),
+		Address:         defaultStr(getStr(b, "address"), "127.0.0.1"),
+		Port:            port,
+		Realm:           defaultStr(getStr(b, "realm"), "All"),
+		Spare:           getBool(b, "spare", false, onErr),
+		Modules:         getList(b, "modules"),
+		ManageSubRealms: getBool(b, "manage_sub_realms", false, onErr),
+		DataTimeout:     parseDurationSecDir(b, "data_timeout", 0, onErr),
+		PollerTags:      mergeUniqueLists(getList(b, "poller_tags"), getList(b, "poller_tag")),
+		ReactionnerTags: mergeUniqueLists(getList(b, "reactionner_tags"), getList(b, "reactionner_tag")),
 	}, nil
 }

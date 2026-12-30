@@ -330,7 +330,7 @@ func TestScheduler_MultiBrokerFailoverHydrationRebalanceAndDowntimeExpiry(t *tes
 	h1Cfg.HostGroups[0] = "web"
 	h1Cfg.CustomVars["_ENV"] = "prod"
 
-	// Hydrated downtime expires on tick() because hasActiveDowntime + activeHostDowntimes were populated!
+	// Hydrated downtime expires on tick() because its object is known to be in downtime.
 	// Refresh Arbiter heartbeat after advancing 6m so self-fencing watchdog stays healthy.
 	clk.Advance(6 * time.Minute)
 	s.touchArbiterContact()
@@ -925,7 +925,7 @@ func TestScheduler_ReloadPreservesNextCheck_MultiRealmNonStarvation_RemoveAck_An
 	s.mu.Lock()
 	s.hosts["us-0000"].NextCheck = &futureDue
 	s.removeScheduledItemLocked(makeCheckKey(domain.ObjectHost, "us-0000", ""))
-	s.scheduleItemLocked(domain.ObjectHost, "us-0000", "", "US", futureDue, false)
+	s.scheduleItemLocked(hostCheckKey("us-0000"), newWorkRoute("US", ""), futureDue, false)
 	s.mu.Unlock()
 
 	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "c2", Active: true, Slice: slice}); err != nil {

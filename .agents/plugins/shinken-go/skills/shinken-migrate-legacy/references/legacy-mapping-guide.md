@@ -41,7 +41,7 @@
 | `webui` / `webui2` / `thruk` | Built-in NOC Web Console (`web` container `:8085`) |
 | `pickle-retention-file` / `sqlitedb` / `mongodb` | Built-in persistent state + Scheduler retention hydration (`POST /rpc/retention`) |
 | `nsca` / `nsca_server` | Built-in Receiver binary NSCA v2/v3 server (`--nsca-addr :5667`, `SHINKEN_NSCA_PASSWORD`, modes `0`/`1` + opt-in Rijndael/AES-CFB `14`/`15`/`16`, optional `--nsca-legacy-static-xor-iv`, TLS >= 1.2 recommended) |
-| `named-pipe` / `commandfile` | Built-in Receiver `--command-file` watcher + `POST /api/v1/commands/raw` (160 classic commands) + `--check-result-path` spool + `SHINKEN_QUERY_SOCKET` (`nagios.qh`) |
+| `named-pipe` / `commandfile` | Built-in Receiver `--command-file` watcher + `POST /api/v1/commands/raw` (165 external commands) + `--check-result-path` spool + `SHINKEN_QUERY_SOCKET` (`nagios.qh`) |
 | `ws-arbiter` | Built-in Receiver `POST /push_check_result` & `POST /push_host_status` |
 | `graphite` / `influxdb` / `npcdmod` / `pnp` | Built-in `perfdata_points` + `perfdata_hourly` rollups + Prometheus `/metrics` + `perfdata-file` / `service-perfdata` / `host-perfdata` Broker modules |
 | `status-dat` / `objects-cache` / `retention-dat` / `nagios-log` / `simple-log` / `syslog` | Built-in Broker modules via `SHINKEN_BROKER_MODULES` (11 built-ins: `status-dat`, `objects-cache`, `retention-dat`, `nagios-log`/`simple-log`, `perfdata-file`/`service-perfdata`/`host-perfdata`, `syslog`, `audit-log`, `json-file`) |

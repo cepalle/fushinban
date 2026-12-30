@@ -878,6 +878,7 @@ func (d *Daemon) buildInitialSyncSnapshotLocked() *initialSyncJob {
 			Acknowledgements: make([]domain.Acknowledgement, 0, len(d.acks)),
 			Comments:         make([]domain.Comment, 0, len(d.comments)),
 			ContactDowntimes: make([]domain.ContactDowntime, 0, len(d.contactDowntimes)),
+			Overrides:        d.overrideListLocked(),
 		},
 	}
 	for _, h := range d.hosts {

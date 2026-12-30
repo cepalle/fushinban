@@ -41,12 +41,13 @@ func BenchmarkScheduler_SubmitResultsSteadyState_5kServices(b *testing.B) {
 		}
 		for s := range svcsPerHost {
 			svcs = append(svcs, domain.Service{
-				HostName:            hName,
-				Description:         fmt.Sprintf("svc-%02d", s),
-				CheckCommand:        "check_dummy!0!OK",
-				CheckInterval:       60 * time.Second,
-				MaxCheckAttempts:    3,
-				ActiveChecksEnabled: true,
+				HostName:             hName,
+				Description:          fmt.Sprintf("svc-%02d", s),
+				CheckCommand:         "check_dummy!0!OK",
+				CheckInterval:        60 * time.Second,
+				MaxCheckAttempts:     3,
+				ActiveChecksEnabled:  true,
+				PassiveChecksEnabled: true,
 			})
 		}
 	}

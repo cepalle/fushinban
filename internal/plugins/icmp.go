@@ -378,10 +378,6 @@ func selectFallbackTCPPort(ctx context.Context, dialer *netguard.SafeDialer, hos
 	}
 }
 
-func probeTCPConnect(ctx context.Context, dialer *netguard.SafeDialer, clk clock.Clock, host string, port, count int, perProbe time.Duration) (received int, totalMs float64) {
-	return probeTCPConnectInterval(ctx, dialer, clk, host, port, count, perProbe, 0)
-}
-
 func probeTCPConnectInterval(ctx context.Context, dialer *netguard.SafeDialer, clk clock.Clock, host string, port, count int, perProbe, interval time.Duration) (received int, totalMs float64) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	for i := 0; i < count; i++ {
@@ -410,10 +406,6 @@ func probeTCPConnectInterval(ctx context.Context, dialer *netguard.SafeDialer, c
 		}
 	}
 	return received, totalMs
-}
-
-func probeRawICMP(ctx context.Context, clk clock.Clock, ip net.IP, count int, perProbe time.Duration) (received int, totalMs float64, openErr error) {
-	return probeRawICMPOpts(ctx, clk, ip, nil, count, perProbe, 24, 0)
 }
 
 func probeRawICMPOpts(ctx context.Context, clk clock.Clock, ip, srcIP net.IP, count int, perProbe time.Duration, payloadSize int, interval time.Duration) (received int, totalMs float64, openErr error) {
@@ -503,7 +495,7 @@ func probeRawICMPOpts(ctx context.Context, clk clock.Clock, ip, srcIP net.IP, co
 			gotSeq := binary.BigEndian.Uint16(msg[6:8])
 			if gotID == id && gotSeq == seq {
 				// If reply carries our full payload, also match the unique probe token.
-				if len(msg) >= 8+len(payload) && !bytes.Equal(msg[8:8+len(payload)], payload[:]) {
+				if len(msg) >= 8+len(payload) && !bytes.Equal(msg[8:8+len(payload)], payload) {
 					continue
 				}
 				elapsed := clk.Now().Sub(start)

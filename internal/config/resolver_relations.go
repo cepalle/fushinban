@@ -150,6 +150,12 @@ func (b *objectBuilder) buildRelations() {
 	b.buildServiceEscalations()
 }
 
+// failureCriteria reads when a dependency holds back the "execution" of checks or the
+// "notification" of problems. Nagios accepts two names for the directive.
+func failureCriteria(blk *RawBlock, what string) []string {
+	return mergeUniqueLists(getList(blk, what+"_failure_criteria"), getList(blk, what+"_failure_options"))
+}
+
 func (b *objectBuilder) buildHostDependencies() {
 	for _, blk := range b.hdepBlocks {
 		masters := b.targetIdx.expand(getList(blk, "host_name"), mergeUniqueLists(getList(blk, "hostgroup_name"), getList(blk, "hostgroups")))
@@ -162,8 +168,8 @@ func (b *objectBuilder) buildHostDependencies() {
 			b.addErr("hostdependency", blk, fmt.Sprintf("hostdependency expansion exceeds limit of %d edges", maxRelationExpansion))
 			continue
 		}
-		execCrit := getList(blk, "execution_failure_criteria")
-		notifCrit := getList(blk, "notification_failure_criteria")
+		execCrit := failureCriteria(blk, "execution")
+		notifCrit := failureCriteria(blk, "notification")
 		depPeriod := getStr(blk, "dependency_period")
 		inheritsParent := getBool(blk, "inherits_parent", false, func(msg string) { b.addErr("hostdependency", blk, msg) })
 		for _, m := range masters {
@@ -204,8 +210,8 @@ func (b *objectBuilder) buildServiceDependencies() {
 	}
 
 	for _, blk := range b.sdepBlocks {
-		execCrit := getList(blk, "execution_failure_criteria")
-		notifCrit := getList(blk, "notification_failure_criteria")
+		execCrit := failureCriteria(blk, "execution")
+		notifCrit := failureCriteria(blk, "notification")
 		depPeriod := getStr(blk, "dependency_period")
 		inheritsParent := getBool(blk, "inherits_parent", false, func(msg string) { b.addErr("servicedependency", blk, msg) })
 

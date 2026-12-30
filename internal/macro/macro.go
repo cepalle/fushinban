@@ -759,6 +759,7 @@ func worstHostState(members []*domain.HostStatus) domain.HostState {
 			if worst == domain.HostUp {
 				worst = domain.HostPending
 			}
+		case domain.HostUp:
 		}
 	}
 	return worst
@@ -2011,8 +2012,9 @@ var envStandardMacros = []string{
 	"TOTALSERVICESOK", "TOTALSERVICESWARNING", "TOTALSERVICESCRITICAL", "TOTALSERVICESUNKNOWN", "TOTALSERVICEPROBLEMS",
 }
 
-// BuildEnvMacros materializes standard, custom, and user macros as environment
-// variables prefixed with prefix (defaults to "NAGIOS_" when empty; e.g. "SHINKEN_").
+// BuildEnvMacros materializes standard and custom macros as environment variables prefixed with
+// prefix (defaults to "NAGIOS_" when empty; e.g. "SHINKEN_"). As in Nagios, $USERn$ macros are
+// left out: they hold passwords, and commands get those they use on their command line.
 func BuildEnvMacros(ctx Context, prefix string) map[string]string {
 	if prefix == "" {
 		prefix = "NAGIOS_"
@@ -2047,12 +2049,6 @@ func BuildEnvMacros(ctx Context, prefix string) map[string]string {
 			if clean != "" {
 				env[prefix+"_CONTACT"+clean] = v
 			}
-		}
-	}
-	for k, v := range ctx.UserMacros {
-		clean := strings.ToUpper(strings.Trim(k, "$"))
-		if clean != "" {
-			env[prefix+clean] = v
 		}
 	}
 	return env

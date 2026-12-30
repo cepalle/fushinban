@@ -403,14 +403,8 @@ func (n *MultiNotifier) WithAllowedPluginDir(dir string) *MultiNotifier {
 // Send dispatches req.CommandArgs directly when provided, otherwise tokenizes
 // req.CommandLine and dispatches the notification or event handler.
 func (n *MultiNotifier) Send(ctx context.Context, req domain.NotificationRequest) domain.NotificationResult {
-	return n.SendWithEnv(ctx, req, nil)
-}
-
-// SendWithEnv dispatches req like Send while injecting safe per-call
-// NAGIOS_* / SHINKEN_MACRO_* environment variables for external commands.
-func (n *MultiNotifier) SendWithEnv(ctx context.Context, req domain.NotificationRequest, dynamicEnv []string) domain.NotificationResult {
 	if len(req.CommandArgs) > 0 {
-		return n.SendArgsWithEnv(ctx, req.CommandArgs, req, dynamicEnv)
+		return n.SendArgs(ctx, req.CommandArgs, req)
 	}
 	tokens, err := macro.SplitCommandLine(req.CommandLine)
 	if err != nil {
@@ -421,18 +415,12 @@ func (n *MultiNotifier) SendWithEnv(ctx context.Context, req domain.Notification
 		res.Output = res.Error
 		return res
 	}
-	return n.SendArgsWithEnv(ctx, tokens, req, dynamicEnv)
+	return n.SendArgs(ctx, tokens, req)
 }
 
 // SendArgs dispatches a pre-tokenized notification or event-handler argv directly
-// without re-splitting req.CommandLine.
+// without re-splitting req.CommandLine. External commands also get the safe entries of req.Env.
 func (n *MultiNotifier) SendArgs(ctx context.Context, argv []string, req domain.NotificationRequest) domain.NotificationResult {
-	return n.SendArgsWithEnv(ctx, argv, req, nil)
-}
-
-// SendArgsWithEnv dispatches a pre-tokenized notification argv with safe per-call
-// NAGIOS_* / SHINKEN_MACRO_* environment variables injected into external commands.
-func (n *MultiNotifier) SendArgsWithEnv(ctx context.Context, argv []string, req domain.NotificationRequest, dynamicEnv []string) domain.NotificationResult {
 	n.mu.RLock()
 	env := n.env
 	execCfg := externalExecConfig{
@@ -441,7 +429,7 @@ func (n *MultiNotifier) SendArgsWithEnv(ctx context.Context, argv []string, req 
 		AllowedDir:              n.allowedDir,
 		AllowPowerShellBypass:   n.allowPowerShellBypass,
 		ExtraEnv:                append([]string(nil), n.extraEnv...),
-		DynamicEnv:              dynamicEnv,
+		DynamicEnv:              req.Env,
 		CachedEnv:               n.cachedEnv,
 	}
 	defaultTimeout := n.defaultTimeout
@@ -638,7 +626,7 @@ func parseWebhookChannelArgs(name string, args []string) (rawURL string, opts we
 		parseArgs = args[1:]
 	}
 	if err := fs.Parse(parseArgs); err != nil {
-		return "", opts, fmt.Errorf("%s args: %v", name, err)
+		return "", opts, fmt.Errorf("%s args: %w", name, err)
 	}
 	if rawURL == "" {
 		rawURL = strings.TrimSpace(*urlFlag)
@@ -709,10 +697,6 @@ type webhookPayload struct {
 
 const webhookAttempts = 3
 
-func sendWebhook(ctx context.Context, env NotifierEnv, rawURL string, req domain.NotificationRequest) domain.NotificationResult {
-	return sendWebhookWithOptions(ctx, env, rawURL, req, webhookOptions{})
-}
-
 func sendWebhookWithOptions(ctx context.Context, env NotifierEnv, rawURL string, req domain.NotificationRequest, opts webhookOptions) domain.NotificationResult {
 	res := domain.NotificationResult{NotSent: true}
 	if _, err := env.Policy.ValidateURL(rawURL); err != nil {
@@ -773,13 +757,9 @@ func sendWebhookWithOptions(ctx context.Context, env NotifierEnv, rawURL string,
 	}
 }
 
-// postWebhook sends body once. On failure, notSent tells whether the receiver is known not to
-// have processed the request: no connection was made, or it answered that it refused it.
+// postWebhookWithOptions sends body once. On failure, notSent tells whether the receiver is known
+// not to have processed the request: no connection was made, or it answered that it refused it.
 // Other 5xx answers and broken connections are ambiguous, the message may have gone through.
-func postWebhook(ctx context.Context, client *http.Client, rawURL string, body []byte) (status int, notSent bool, err error) {
-	return postWebhookWithOptions(ctx, client, rawURL, body, webhookOptions{})
-}
-
 func postWebhookWithOptions(ctx context.Context, client *http.Client, rawURL string, body []byte, opts webhookOptions) (status int, notSent bool, err error) {
 	var connected atomic.Bool
 	trace := &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { connected.Store(true) }}
@@ -809,6 +789,15 @@ func postWebhookWithOptions(ctx context.Context, client *http.Client, rawURL str
 	}
 	refused := resp.StatusCode < 500 || resp.StatusCode == http.StatusServiceUnavailable
 	return resp.StatusCode, refused, fmt.Errorf("webhook returned HTTP %d", resp.StatusCode)
+}
+
+func writeMIMEPart(mw *multipart.Writer, contentType string, body []byte) error {
+	part, err := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {contentType}})
+	if err != nil {
+		return err
+	}
+	_, err = part.Write(body)
+	return err
 }
 
 func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain.NotificationRequest) domain.NotificationResult {
@@ -926,15 +915,17 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 		mw := multipart.NewWriter(&altBuf)
 		fmt.Fprintf(&msg, "Content-Type: multipart/alternative; boundary=%q\r\n", mw.Boundary())
 		fmt.Fprintf(&msg, "\r\n")
-		if pPart, pErr := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"text/plain; charset=UTF-8"}}); pErr == nil {
-			_, _ = pPart.Write(plainBuf.Bytes())
+		if err := writeMIMEPart(mw, "text/plain; charset=UTF-8", plainBuf.Bytes()); err != nil {
+			res.Error = fmt.Sprintf("build email: %v", err)
+			res.Output = res.Error
+			return res
 		}
 		htmlBody := extraBody
 		if !strings.Contains(strings.ToLower(extraBody), "<html") {
 			var hb strings.Builder
 			hb.WriteString("<!DOCTYPE html><html><body>")
 			fmt.Fprintf(&hb, "<h3>%s</h3><ul>", html.EscapeString(subject))
-			fmt.Fprintf(&hb, "<li><strong>Type:</strong> %s</li>", html.EscapeString(string(req.NotificationType)))
+			fmt.Fprintf(&hb, "<li><strong>Type:</strong> %s</li>", html.EscapeString(req.NotificationType))
 			fmt.Fprintf(&hb, "<li><strong>Host:</strong> %s</li>", html.EscapeString(req.HostName))
 			if req.ServiceDesc != "" {
 				fmt.Fprintf(&hb, "<li><strong>Service:</strong> %s</li>", html.EscapeString(req.ServiceDesc))
@@ -954,10 +945,16 @@ func channelSMTP(ctx context.Context, env NotifierEnv, args []string, req domain
 			hb.WriteString("</body></html>")
 			htmlBody = hb.String()
 		}
-		if hPart, hErr := mw.CreatePart(textproto.MIMEHeader{"Content-Type": {"text/html; charset=UTF-8"}}); hErr == nil {
-			_, _ = io.WriteString(hPart, htmlBody)
+		if err := writeMIMEPart(mw, "text/html; charset=UTF-8", []byte(htmlBody)); err != nil {
+			res.Error = fmt.Sprintf("build email: %v", err)
+			res.Output = res.Error
+			return res
 		}
-		_ = mw.Close()
+		if err := mw.Close(); err != nil {
+			res.Error = fmt.Sprintf("build email: %v", err)
+			res.Output = res.Error
+			return res
+		}
 		msg.Write(altBuf.Bytes())
 	}
 

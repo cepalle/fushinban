@@ -253,19 +253,7 @@ func TestBroker_LocalSSEOverflowClosesSlowSubscriberAndOmitsPerfdata(t *testing.
 	default:
 	}
 
-	// Drain fastSub concurrently while letting slowSub overflow its 1024-event channel.
-	var fastCount atomic.Int64
-	fastDone := make(chan struct{})
-	go func() {
-		defer close(fastDone)
-		for range 1030 {
-			if _, ok := <-fastSub; !ok {
-				return
-			}
-			fastCount.Add(1)
-		}
-	}()
-
+	// Read fastSub after each event while letting slowSub overflow its 1024-event channel.
 	for i := range 1030 {
 		d.publish(StreamEvent{
 			Type:      string(domain.BrokHostStatus),
@@ -273,15 +261,14 @@ func TestBroker_LocalSSEOverflowClosesSlowSubscriberAndOmitsPerfdata(t *testing.
 			Timestamp: now,
 			Data:      json.RawMessage(fmt.Sprintf(`{"seq":%d}`, i)),
 		})
-	}
-
-	select {
-	case <-fastDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("fast subscriber timed out draining events")
-	}
-	if fastCount.Load() != 1030 {
-		t.Fatalf("expected fast subscriber to receive all 1030 events, got %d", fastCount.Load())
+		select {
+		case _, ok := <-fastSub:
+			if !ok {
+				t.Fatalf("the fast subscriber was closed at event %d", i)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("the fast subscriber did not receive event %d", i)
+		}
 	}
 	if d.DroppedLocalSSE() == 0 {
 		t.Fatal("expected DroppedLocalSSE > 0 after slow subscriber overflow")

@@ -26,7 +26,7 @@ type TimeRange struct {
 
 // DateException models specific calendar dates, ranges, month-days, day-of-month, or nth weekdays.
 type DateException struct {
-	Kind         DateExceptionKind `json:"kind"` // exact_date, month_day, nth_weekday, date_range, month_day_range, day_of_month, day_range, nth_weekday_any_month
+	Kind         DateExceptionKind `json:"kind"`
 	Year         int               `json:"year,omitempty"`
 	Month        time.Month        `json:"month,omitempty"`
 	Day          int               `json:"day,omitempty"`
@@ -185,7 +185,7 @@ type Service struct {
 	HostName                   string            `json:"host_name"`
 	Description                string            `json:"description"`
 	DisplayName                string            `json:"display_name"`
-	Parents                    []string          `json:"parents,omitempty"`
+	Parents                    []ServiceKey      `json:"parents,omitempty"`
 	ServiceGroups              []string          `json:"service_groups,omitempty"`
 	CheckCommand               string            `json:"check_command"`
 	BPRule                     string            `json:"bp_rule,omitempty"`
@@ -298,23 +298,17 @@ type Realm struct {
 
 // SatelliteConfig describes a configured Shinken daemon instance.
 type SatelliteConfig struct {
-	Name              string        `json:"name"`
-	Role              DaemonRole    `json:"role"`
-	Address           string        `json:"address"`
-	Port              int           `json:"port"`
-	Realm             string        `json:"realm"`
-	Spare             bool          `json:"spare"`
-	Modules           []string      `json:"modules,omitempty"`
-	ManageSubRealms   bool          `json:"manage_sub_realms,omitempty"`
-	ManageArbiters    bool          `json:"manage_arbiters,omitempty"`
-	Passive           bool          `json:"passive,omitempty"`
-	DataTimeout       time.Duration `json:"data_timeout,omitempty"`
-	MaxCheckAge       time.Duration `json:"max_check_age,omitempty"`
-	MinWorkers        int           `json:"min_workers,omitempty"`
-	MaxWorkers        int           `json:"max_workers,omitempty"`
-	ProcessesByWorker int           `json:"processes_by_worker,omitempty"`
-	PollerTags        []string      `json:"poller_tags,omitempty"`
-	ReactionnerTags   []string      `json:"reactionner_tags,omitempty"`
+	Name            string        `json:"name"`
+	Role            DaemonRole    `json:"role"`
+	Address         string        `json:"address"`
+	Port            int           `json:"port"`
+	Realm           string        `json:"realm"`
+	Spare           bool          `json:"spare"`
+	Modules         []string      `json:"modules,omitempty"`
+	ManageSubRealms bool          `json:"manage_sub_realms,omitempty"`
+	DataTimeout     time.Duration `json:"data_timeout,omitempty"`
+	PollerTags      []string      `json:"poller_tags,omitempty"`
+	ReactionnerTags []string      `json:"reactionner_tags,omitempty"`
 }
 
 // CheckModulation overrides a check_command (and optional scheduling parameters) during a specific timeperiod.

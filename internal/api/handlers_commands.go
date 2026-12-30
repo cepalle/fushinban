@@ -94,6 +94,17 @@ func collectCommandErrorLeaves(err error, out *[]error) {
 }
 
 func (s *Server) writeCommandError(w http.ResponseWriter, r *http.Request, msg string, err error) {
+	switch {
+	case errors.Is(err, errOutOfScope):
+		writeProblemReq(w, r, http.StatusForbidden, "forbidden", err.Error())
+		return
+	case errors.Is(err, errBrokerNotConfigured):
+		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", err.Error())
+		return
+	case errors.Is(err, errInvalidCommand), errors.Is(err, domain.ErrProcessFileSource):
+		writeProblemReq(w, r, http.StatusBadRequest, "invalid_command", err.Error())
+		return
+	}
 	var leaves []error
 	collectCommandErrorLeaves(err, &leaves)
 	if len(leaves) > 0 {
@@ -135,32 +146,12 @@ func (s *Server) writeCommandError(w http.ResponseWriter, r *http.Request, msg s
 }
 
 func (s *Server) executeCommand(w http.ResponseWriter, r *http.Request, cmd domain.ExternalCommand, auditTarget string, auditPayload any, errMsg string) {
-	scope, ok := s.requireContactScope(w, r)
-	if !ok {
-		return
-	}
-	if scope != nil {
-		if cmd.HostName == "" {
-			if cmd.Kind != domain.CmdScheduleContactDowntime || !strings.EqualFold(cmd.ContactName, scope.ContactName) {
-				writeProblemReq(w, r, http.StatusForbidden, "forbidden", "contact-scoped users cannot run global or group commands")
-				return
-			}
-		} else if !scope.allowsTarget(cmd.ObjectType, cmd.HostName, cmd.ServiceDesc) {
-			writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
-			return
-		}
-	}
-	if cmd.Author == "" {
-		cmd.Author = currentClaims(r).Username
-	}
-	if cmd.Timestamp.IsZero() {
-		cmd.Timestamp = time.Now().UTC()
-	}
-	if err := s.commands.SendCommand(r.Context(), cmd); err != nil {
+	actor := currentActor(r)
+	if err := s.sendCommand(r.Context(), scopeOf(r), actor, cmd); err != nil {
 		s.writeCommandError(w, r, errMsg, err)
 		return
 	}
-	s.audit(r.Context(), cmd.Author, string(cmd.Kind), auditTarget, mustJSON(auditPayload))
+	s.audit(r.Context(), actor, string(cmd.Kind), auditTarget, mustJSON(auditPayload))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -259,8 +250,6 @@ func (s *Server) handleScheduleDowntime(w http.ResponseWriter, r *http.Request) 
 		HostName: req.HostName, ServiceDesc: req.ServiceDesc,
 		Comment: req.Comment, StartTime: &start, EndTime: &end, Timestamp: now,
 		Fixed: req.Fixed, TriggerID: strings.TrimSpace(req.TriggerID),
-		IncludeServices: req.HostAndServices,
-		Propagate:       req.HostAndServices,
 	}
 	if req.DurationSec > 0 {
 		cmd.Duration = time.Duration(req.DurationSec) * time.Second
@@ -395,11 +384,7 @@ func (s *Server) handlePassive(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusBadRequest, "invalid_input", "output is required")
 		return
 	}
-	scope, ok := s.requireContactScope(w, r)
-	if !ok {
-		return
-	}
-	if scope != nil && !scope.allowsTarget(domain.ObjectHost, req.HostName, req.ServiceDesc) {
+	if !scopeOf(r).Allows(domain.ObjectHost, req.HostName, req.ServiceDesc) {
 		writeProblemReq(w, r, http.StatusForbidden, "forbidden", "target is outside your contact scope")
 		return
 	}

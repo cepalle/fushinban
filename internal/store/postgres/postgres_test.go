@@ -105,15 +105,15 @@ func TestPostgresStore_SQLSchemaConsistency(t *testing.T) {
 		}
 	}
 
-	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 55, 44, 16,
-		[]string{"alias", "address", "host_groups", "parents", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 56, 47, 16,
+	checkSplit("host", hostHotUpsertSQL, hostMetadataUpsertSQL, hostSelectCols, 66, 54, 17,
+		[]string{"display_name", "alias", "address", "host_groups", "parents", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
+	checkSplit("service", serviceHotUpsertSQL, serviceMetadataUpsertSQL, serviceSelectCols, 66, 57, 16,
 		[]string{"display_name", "service_groups", "bp_rule", "check_command", "event_handler", "event_handler_enabled", "notes", "notes_url", "action_url", "icon_image", "icon_image_alt", "coords_2d", "custom_vars"})
-	if got := len(splitTopLevelCols(hostListSelectCols)); got != 55 {
-		t.Fatalf("hostListSelectCols has %d columns, want 55", got)
+	if got := len(splitTopLevelCols(hostListSelectCols)); got != 66 {
+		t.Fatalf("hostListSelectCols has %d columns, want 66", got)
 	}
-	if got := len(splitTopLevelCols(serviceListSelectCols)); got != 56 {
-		t.Fatalf("serviceListSelectCols has %d columns, want 56", got)
+	if got := len(splitTopLevelCols(serviceListSelectCols)); got != 66 {
+		t.Fatalf("serviceListSelectCols has %d columns, want 66", got)
 	}
 	for _, col := range []string{"long_output_dict_id", "long_output_blob", "long_output_sha256"} {
 		colRe := regexp.MustCompile(`\b` + regexp.QuoteMeta(col) + `\b`)
@@ -1513,7 +1513,7 @@ func TestPostgresStore_ContractSuite(t *testing.T) {
 		tables := []string{
 			"service_states", "host_states", "output_dictionaries", "perfdata_points", "perfdata_hourly",
 			"perfdata_metric_catalog", "state_history", "notifications", "audit_log",
-			"downtimes", "contact_downtimes", "acknowledgements", "comments",
+			"downtimes", "contact_downtimes", "runtime_overrides", "acknowledgements", "comments",
 			"discovery_runs", "config_revisions", "config_snapshots", "daemons",
 			"ha_leases", "brok_cursors", "canonical_config_files", "oidc_states",
 			"sse_tickets", "notification_outbox", "alert_owners", "alert_latest_object_state",
