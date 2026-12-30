@@ -29,27 +29,28 @@ func (d *Daemon) hostOwnersLocked(active []domain.SatelliteConfig) map[string]st
 	return owners
 }
 
-// hostPlacementLocked returns both the host-to-scheduler ownership map and the sorted,
-// deduplicated hosted realms per scheduler, computed again only when the configuration
-// or the active Schedulers change. The caller must not modify the returned maps or slices.
-func (d *Daemon) hostPlacementLocked(active []domain.SatelliteConfig) (owners map[string]string, hostedRealms map[string][]string) {
+// computeHostPlacement computes (or reuses) the host-to-scheduler placement for (cfg, active).
+// It is pure and side-effect-free; callers log any returned warnings outside locks.
+func computeHostPlacement(cfg *config.CompiledConfig, prev hostPlacement, active []domain.SatelliteConfig) (placement hostPlacement, warnings []config.ValidationIssue, hit bool) {
 	schedulers := make([]string, 0, len(active))
 	for _, s := range active {
 		schedulers = append(schedulers, s.Name+"\x00"+s.Realm)
 	}
 	slices.Sort(schedulers)
-	if p := d.placement; p.owners != nil && p.cfg == d.cfg && slices.Equal(p.schedulers, schedulers) {
-		return p.owners, p.hostedRealms
+	if prev.owners != nil && prev.cfg == cfg && slices.Equal(prev.schedulers, schedulers) {
+		return prev, nil, true
 	}
-	owners = d.cfg.HostOwners(active)
-	hostedRealms = computeHostedRealms(d.cfg, owners)
-	d.placement = hostPlacement{
-		cfg:          d.cfg,
+	owners := cfg.HostOwners(active)
+	hostedRealms := computeHostedRealms(cfg, owners)
+	return hostPlacement{
+		cfg:          cfg,
 		schedulers:   schedulers,
 		owners:       owners,
 		hostedRealms: hostedRealms,
-	}
-	warnings := d.cfg.DispatchWarnings(active)
+	}, cfg.DispatchWarnings(active), false
+}
+
+func (d *Daemon) logDispatchWarnings(warnings []config.ValidationIssue) {
 	for i, w := range warnings {
 		if i == maxLoggedDispatchWarnings {
 			d.logger.Warn("more hosts cannot be shared well between schedulers; validate the configuration to see them all", "count", len(warnings)-i)
@@ -57,7 +58,18 @@ func (d *Daemon) hostPlacementLocked(active []domain.SatelliteConfig) (owners ma
 		}
 		d.logger.Warn("hosts cannot be shared well between schedulers", "object", w.Object, "problem", w.Message)
 	}
-	return owners, hostedRealms
+}
+
+// hostPlacementLocked returns both the host-to-scheduler ownership map and the sorted,
+// deduplicated hosted realms per scheduler, computed again only when the configuration
+// or the active Schedulers change. The caller must not modify the returned maps or slices.
+func (d *Daemon) hostPlacementLocked(active []domain.SatelliteConfig) (owners map[string]string, hostedRealms map[string][]string) {
+	placement, warnings, hit := computeHostPlacement(d.cfg, d.placement, active)
+	if !hit {
+		d.placement = placement
+		d.logDispatchWarnings(warnings)
+	}
+	return placement.owners, placement.hostedRealms
 }
 
 func computeHostedRealms(cfg *config.CompiledConfig, owners map[string]string) map[string][]string {

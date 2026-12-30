@@ -249,56 +249,63 @@ func (d *Daemon) leaseActions(ctx context.Context, req rpc.LeaseActionsRequest) 
 	claims, err := d.register.claim(ctx, entries, alone)
 
 	d.mu.Lock()
-	defer d.writeRegister()
-	defer d.mu.Unlock()
 	for _, a := range batch {
 		delete(d.alerts.claiming, a.id())
 	}
-	defer d.syncQueueStatsLocked()
 	steppedDown := !d.active || d.activeGen.Load() != gen
-	if err != nil {
-		// The register may have granted the claim without managing to tell. It does not matter:
-		// nothing was handed over, and the next claim is for the next attempt.
-		if !errors.Is(err, errRegisterUnavailable) {
-			d.statErrors.Add(1)
-			d.logger.Error("cannot claim alerts, they are kept", "alerts", len(batch), "err", err)
-		}
-		if !steppedDown {
-			d.forgetSupersededLocked(d.alerts.putBack(batch...)...)
-		}
-		return out
+	plan := planClaimOutcomes(&claimReconcileInput{
+		batch:       batch,
+		claims:      claims,
+		claimErr:    err,
+		steppedDown: steppedDown,
+		ctxCanceled: ctx.Err() != nil,
+		now:         now,
+		ownedTerms:  d.owned.terms,
+	})
+	if plan.recordClaimErr {
+		d.statErrors.Add(1)
 	}
+	if len(plan.registerOps) > 0 {
+		d.register.add(plan.registerOps...)
+	}
+	for _, a := range plan.handOver {
+		out = append(out, d.handOverLocked(a, req.InstanceID, now))
+	}
+	if plan.markDisowned {
+		d.disowned = true
+	}
+	disowned := d.disowned
+	if len(plan.requeue) > 0 {
+		back := make([]*queuedAlert, len(plan.requeue))
+		for i, rq := range plan.requeue {
+			if rq.hasNotBefore {
+				rq.alert.notBefore = rq.notBefore
+			}
+			back[i] = rq.alert
+		}
+		d.forgetSupersededLocked(d.alerts.putBack(back...)...)
+	}
+	d.syncQueueStatsLocked()
+	d.mu.Unlock()
 
-	granted, notOwned := stringSet(claims.Granted), stringSet(claims.NotOwned)
-	var back []*queuedAlert
-	for _, a := range batch {
-		switch {
-		case granted[a.id()] && steppedDown:
-			// Whoever owns the host now finds it pending again.
-			d.register.add(registerOp{kind: opRetry, id: a.id(), attempt: a.entry.Attempts, reason: "scheduler stepped down", nextAttempt: now})
-		case granted[a.id()] && ctx.Err() != nil:
-			back = append(back, a) // the Reactionner hung up before getting the answer
-		case granted[a.id()]:
-			out = append(out, d.handOverLocked(a, req.InstanceID, now))
-		case notOwned[a.id()] && !steppedDown && a.entry.HostTerm == d.hostTermLocked(a.entry.Request.HostName):
-			// Either this Scheduler is being replaced, and it is about to be told so, or it
-			// gets the host back with a new term.
-			d.disowned = true
-			a.notBefore = now.Add(notOwnedRetryDelay)
-			back = append(back, a)
-		default:
-			d.logger.Info("alert already handled, not sending it again",
-				"id", a.id(), "host", a.entry.Request.HostName, "service", a.entry.Request.ServiceDesc)
-		}
+	if plan.recordClaimErr {
+		d.logger.Error("cannot claim alerts, they are kept", "alerts", len(batch), "err", err)
 	}
-	if d.disowned {
-		d.logger.Warn("another scheduler owns the alerts of some hosts, holding them", "alerts", len(back))
+	for _, a := range plan.alreadyHandled {
+		d.logger.Info("alert already handled, not sending it again",
+			"id", a.id(), "host", a.entry.Request.HostName, "service", a.entry.Request.ServiceDesc)
 	}
-	d.forgetSupersededLocked(d.alerts.putBack(back...)...)
+	if err == nil && disowned {
+		d.logger.Warn("another scheduler owns the alerts of some hosts, holding them", "alerts", len(plan.requeue))
+	}
+	d.writeRegister()
 	return out
 }
 
 func stringSet(in []string) map[string]bool {
+	if len(in) == 0 {
+		return nil
+	}
 	set := make(map[string]bool, len(in))
 	for _, s := range in {
 		set[s] = true
@@ -581,10 +588,7 @@ func (d *Daemon) takeOverAlerts(ctx context.Context, req rpc.PushConfigRequest, 
 // hostTermLocked is the term during which alerts for host are being decided. When it is not
 // known, it returns one that the register never grants.
 func (d *Daemon) hostTermLocked(host string) int64 {
-	if term := d.owned.terms[host]; term > 0 {
-		return term
-	}
-	return -1
+	return hostTermFromMap(d.owned.terms, host)
 }
 
 // needsConfigLocked reports whether the Arbiter should push the configuration again, with

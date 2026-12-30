@@ -1,0 +1,1114 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package arbiter
+
+import (
+	"encoding/json"
+	"maps"
+	"net/url"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cepalle/shinken-go/internal/config"
+	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/rpc"
+)
+
+const primaryFailbackHysteresis = 2
+
+type peerDirCache struct {
+	valid              bool
+	cfg                *config.CompiledConfig
+	cfgHash            string
+	leaderEpoch        int64
+	schedEpoch         int64
+	arbiterActive      bool
+	activeScheds       []string
+	hostRoutes         map[string]string
+	fullPeers          rpc.PeerDirectory
+	satellitePeers     rpc.PeerDirectory
+	fullPeersHash      string
+	satellitePeersHash string
+	schedulerPeersHash string
+	hashComputations   int64
+}
+
+type satState struct {
+	cfg           domain.SatelliteConfig
+	info          domain.DaemonInfo
+	active        bool
+	healthy       bool
+	everHealthy   bool
+	healthyStreak int
+	missed        int
+	bootID        string
+	configHash    string
+	leaderEpoch   int64
+	schedEpoch    int64
+	needsConfig   bool
+	// epoch numbers the last time this Scheduler was given its hosts, or lost them. It is 0
+	// until the current leader decides. The other Schedulers keep theirs, so one failover does
+	// not make every daemon load its configuration again.
+	epoch int64
+	// pushed is what the satellite last accepted, nil when that is not known.
+	pushed *pushedConfig
+}
+
+// pushedConfig sums up a configuration push: a satellite is pushed to again when it changes.
+type pushedConfig struct {
+	hash        string
+	peersHash   string
+	active      bool
+	sole        bool
+	leaderEpoch int64
+	schedEpoch  int64
+}
+
+func (s *satState) clearPushed() { s.pushed = nil }
+
+func (s *satState) needsPush(want pushedConfig) bool {
+	return s.healthy && (s.pushed == nil || *s.pushed != want || s.configHash != want.hash)
+}
+
+type failoverTransition struct {
+	demotedScheds          []string
+	promotedScheds         []string
+	reachableDemotedScheds []string
+}
+
+type pushJob struct {
+	name string
+	role domain.DaemonRole
+	url  string
+	req  rpc.PushConfigRequest
+	want pushedConfig
+}
+
+type pingTarget struct {
+	name      string
+	url       string
+	isArbiter bool
+}
+
+type pingOutcome struct {
+	name      string
+	isArbiter bool
+	resp      rpc.PingResponse
+	err       error
+}
+
+type phase2Plan struct {
+	hostRoutes   map[string]string
+	lostTo       map[string]map[string]bool
+	phase2a      []pushJob
+	phase2b      []pushJob
+	brokerPushes []pushJob
+}
+
+// peerURLConfig holds immutable scheme resolution configuration for formatting peer URLs.
+type peerURLConfig struct {
+	tlsEnabled  bool
+	peerSchemes map[string]string
+}
+
+func (c peerURLConfig) defaultScheme() string {
+	if c.tlsEnabled {
+		return "https"
+	}
+	return "http"
+}
+
+func (c peerURLConfig) schemeFor(name, address string) string {
+	explicitScheme, _, _ := splitPeerAddress(address, 0)
+	if explicitScheme != "" {
+		return explicitScheme
+	}
+	if c.peerSchemes != nil {
+		if s, ok := c.peerSchemes[name]; ok && (s == "http" || s == "https") {
+			return s
+		}
+	}
+	return c.defaultScheme()
+}
+
+func (c peerURLConfig) endpointSchemeFor(name, address string) string {
+	explicitScheme, _, _ := splitPeerAddress(address, 0)
+	if explicitScheme != "" {
+		return explicitScheme
+	}
+	if c.peerSchemes != nil {
+		if s, ok := c.peerSchemes[name]; ok && (s == "http" || s == "https") {
+			return s
+		}
+	}
+	if c.tlsEnabled {
+		return "https"
+	}
+	return ""
+}
+
+func (c peerURLConfig) baseURL(name, address string, port int) string {
+	explicitScheme, host, resolvedPort := splitPeerAddress(address, port)
+	scheme := explicitScheme
+	if scheme == "" {
+		scheme = c.schemeFor(name, address)
+	}
+	return rpc.FormatBaseURLWithScheme(scheme, host, resolvedPort)
+}
+
+func splitPeerAddress(address string, port int) (explicitScheme, host string, resolvedPort int) {
+	addr := strings.TrimSpace(address)
+	resolvedPort = port
+	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
+		if u, err := url.Parse(addr); err == nil && u.Hostname() != "" {
+			explicitScheme = strings.ToLower(u.Scheme)
+			host = u.Hostname()
+			if ps := u.Port(); ps != "" {
+				if p, convErr := strconv.Atoi(ps); convErr == nil && p > 0 {
+					resolvedPort = p
+				}
+			}
+			return explicitScheme, host, resolvedPort
+		}
+		if strings.HasPrefix(addr, "https://") {
+			return "https", addr, resolvedPort
+		}
+		return "http", addr, resolvedPort
+	}
+	return "", addr, resolvedPort
+}
+
+func cloneModuleNames(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
+func snapshotSatStates(m map[string]*satState) map[string]satState {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]satState, len(m))
+	for k, v := range m {
+		if v != nil {
+			out[k] = *v
+		}
+	}
+	return out
+}
+
+// arbiterPingResult is the pure state transition produced by applying a ping outcome to a peer Arbiter.
+type arbiterPingResult struct {
+	state           satState
+	seenLeaderEpoch int64
+	seenSchedEpoch  int64
+}
+
+func applyArbiterPingOutcome(prev satState, oc pingOutcome, maxMissed int, now time.Time) arbiterPingResult {
+	next := prev
+	if oc.err != nil {
+		next.healthyStreak = 0
+		next.missed++
+		if next.missed >= maxMissed {
+			next.healthy = false
+			next.active = false
+			next.info.Healthy = false
+			next.info.Active = false
+			next.info.Stats.MissedHeartbeats = next.missed
+		}
+		return arbiterPingResult{state: next}
+	}
+
+	next.missed = 0
+	next.healthy = true
+	next.everHealthy = true
+	next.healthyStreak++
+	next.active = oc.resp.Info.Active
+	next.configHash = oc.resp.ConfigHash
+	next.leaderEpoch = oc.resp.LeaderEpoch
+	next.schedEpoch = oc.resp.SchedulerEpoch
+	info := oc.resp.Info
+	info.Name = next.cfg.Name
+	info.Role = domain.RoleArbiter
+	info.Realm = next.cfg.Realm
+	info.Address = next.cfg.Address
+	info.Port = next.cfg.Port
+	info.Spare = next.cfg.Spare
+	info.Healthy = true
+	info.LastHeartbeat = now
+	info.Stats = oc.resp.Stats
+	info.Stats.MissedHeartbeats = 0
+	next.info = info
+
+	return arbiterPingResult{
+		state:           next,
+		seenLeaderEpoch: oc.resp.LeaderEpoch,
+		seenSchedEpoch:  oc.resp.SchedulerEpoch,
+	}
+}
+
+type satPingEventKind int
+
+const (
+	satPingEventNone satPingEventKind = iota
+	satPingEventUnreachable
+	satPingEventRestarted
+)
+
+type satPingEvent struct {
+	kind      satPingEventKind
+	satellite string
+	role      domain.DaemonRole
+	missed    int
+	bootID    string
+}
+
+// satPingResult is the pure state transition produced by applying a ping outcome to a satellite.
+type satPingResult struct {
+	state           satState
+	event           satPingEvent
+	seenLeaderEpoch int64
+	seenSchedEpoch  int64
+}
+
+func applySatellitePingOutcome(prev satState, oc pingOutcome, maxMissed int, now time.Time) satPingResult {
+	next := prev
+	if oc.err != nil {
+		next.healthyStreak = 0
+		next.missed++
+		var ev satPingEvent
+		if next.missed >= maxMissed {
+			if prev.healthy {
+				ev = satPingEvent{
+					kind:      satPingEventUnreachable,
+					satellite: prev.cfg.Name,
+					role:      prev.cfg.Role,
+					missed:    next.missed,
+				}
+			}
+			next.healthy = false
+			next.info.Healthy = false
+			next.info.Stats.MissedHeartbeats = next.missed
+		}
+		return satPingResult{state: next, event: ev}
+	}
+
+	wasUnhealthy := !prev.healthy
+	restarted := (prev.bootID != "" && oc.resp.BootID != "" && prev.bootID != oc.resp.BootID) ||
+		(prev.pushed != nil && prev.pushed.hash != "" && oc.resp.ConfigHash == "")
+	if oc.resp.BootID != "" {
+		next.bootID = oc.resp.BootID
+	}
+	next.missed = 0
+	next.healthy = true
+	next.everHealthy = true
+	next.healthyStreak++
+	next.configHash = oc.resp.ConfigHash
+	next.leaderEpoch = oc.resp.LeaderEpoch
+	next.schedEpoch = oc.resp.SchedulerEpoch
+	next.needsConfig = oc.resp.NeedsConfig
+	info := oc.resp.Info
+	info.Name = next.cfg.Name
+	info.Role = next.cfg.Role
+	info.Realm = next.cfg.Realm
+	info.Address = next.cfg.Address
+	info.Port = next.cfg.Port
+	info.Spare = next.cfg.Spare
+	info.Healthy = true
+	info.LastHeartbeat = now
+	info.Stats = oc.resp.Stats
+	info.Stats.MissedHeartbeats = 0
+	next.info = info
+
+	var ev satPingEvent
+	if wasUnhealthy || restarted {
+		if restarted {
+			ev = satPingEvent{
+				kind:      satPingEventRestarted,
+				satellite: prev.cfg.Name,
+				role:      prev.cfg.Role,
+				bootID:    oc.resp.BootID,
+			}
+			next.epoch = 0
+		}
+		next.clearPushed()
+	}
+
+	return satPingResult{
+		state:           next,
+		event:           ev,
+		seenLeaderEpoch: oc.resp.LeaderEpoch,
+		seenSchedEpoch:  oc.resp.SchedulerEpoch,
+	}
+}
+
+func normalizedRealm(cfg *config.CompiledConfig, realm string) string {
+	if realm != "" {
+		return realm
+	}
+	if cfg != nil && cfg.DefaultRealm != "" {
+		return cfg.DefaultRealm
+	}
+	return "All"
+}
+
+// realmAncestors returns realm itself plus all ancestor realms reachable via
+// realm_members (and the built-in catch-all "All" realm, matching config.CompiledConfig dispatch).
+func realmAncestors(cfg *config.CompiledConfig, realm string) map[string]bool {
+	defaultRealm := "All"
+	if cfg != nil && cfg.DefaultRealm != "" {
+		defaultRealm = cfg.DefaultRealm
+	}
+	target := normalizedRealm(cfg, realm)
+	ancestors := map[string]bool{target: true}
+	if cfg == nil {
+		ancestors["All"] = true
+		return ancestors
+	}
+	parents := make(map[string][]string, len(cfg.Realms))
+	for parent, r := range cfg.Realms {
+		for _, child := range r.RealmMembers {
+			parents[child] = append(parents[child], parent)
+		}
+	}
+	for queue := []string{target}; len(queue) > 0; queue = queue[1:] {
+		cur := queue[0]
+		for _, p := range parents[cur] {
+			if !ancestors[p] {
+				ancestors[p] = true
+				queue = append(queue, p)
+			}
+		}
+	}
+	if strings.EqualFold(defaultRealm, "All") {
+		ancestors[defaultRealm] = true
+	}
+	ancestors["All"] = true
+	return ancestors
+}
+
+func hasServingScheduler(sats map[string]satState, cfg *config.CompiledConfig, realm string, eligible func(satState) bool) bool {
+	ancestors := realmAncestors(cfg, realm)
+	for _, sat := range sats {
+		if sat.cfg.Role != domain.RoleScheduler || !eligible(sat) {
+			continue
+		}
+		if ancestors[normalizedRealm(cfg, sat.cfg.Realm)] {
+			return true
+		}
+	}
+	return false
+}
+
+type roleChangeEvent struct {
+	name   string
+	role   domain.DaemonRole
+	realm  string
+	spare  bool
+	active bool
+}
+
+// evaluateFailover promotes 1 healthy spare per unhealthy primary in each (role, realm)
+// and demotes excess spares when primaries recover. Schedulers that nobody can replace keep
+// their role even when they do not answer: they may well be working, and taking their hosts
+// away would only stop them.
+func evaluateFailover(sats map[string]satState, cfg *config.CompiledConfig, maxMissed int) (next map[string]satState, res failoverTransition, events []roleChangeEvent) {
+	next = maps.Clone(sats)
+	if len(sats) == 0 {
+		return next, res, nil
+	}
+
+	want := make(map[string]bool, len(sats))
+	type groupKey struct {
+		role  domain.DaemonRole
+		realm string
+	}
+	groups := make(map[groupKey][]satState)
+	for _, sat := range sats {
+		k := groupKey{role: sat.cfg.Role, realm: sat.cfg.Realm}
+		groups[k] = append(groups[k], sat)
+	}
+	groupKeys := make([]groupKey, 0, len(groups))
+	for k := range groups {
+		groupKeys = append(groupKeys, k)
+	}
+	sort.Slice(groupKeys, func(i, j int) bool {
+		if groupKeys[i].role != groupKeys[j].role {
+			return groupKeys[i].role < groupKeys[j].role
+		}
+		return groupKeys[i].realm < groupKeys[j].realm
+	})
+
+	for _, k := range groupKeys {
+		members := groups[k]
+		sort.Slice(members, func(i, j int) bool { return members[i].cfg.Name < members[j].cfg.Name })
+		groups[k] = members
+
+		var primaries []satState
+		var healthySpares []satState
+		unhealthyPrimaries := 0
+		primaryWantActive := make(map[string]bool)
+		for _, m := range members {
+			if !m.cfg.Spare {
+				primaries = append(primaries, m)
+				primaryDown := !m.healthy && (m.everHealthy || m.missed >= maxMissed)
+				// Failback hysteresis: a primary that is currently inactive (failed over)
+				// must stay healthy for primaryFailbackHysteresis consecutive pings before
+				// failing back and demoting the covering spare.
+				recovering := m.healthy && !m.active && m.healthyStreak < primaryFailbackHysteresis
+				if primaryDown || recovering {
+					unhealthyPrimaries++
+					primaryWantActive[m.cfg.Name] = false
+				} else {
+					primaryWantActive[m.cfg.Name] = true
+				}
+			} else if m.healthy {
+				healthySpares = append(healthySpares, m)
+			}
+		}
+
+		neededSpares := unhealthyPrimaries
+		if len(primaries) == 0 && len(healthySpares) > 0 {
+			neededSpares = 1
+		}
+
+		// Prefer keeping already-active healthy spares active (hysteresis) to avoid
+		// unnecessary churn when scaling down excess spares.
+		sort.Slice(healthySpares, func(i, j int) bool {
+			if healthySpares[i].active != healthySpares[j].active {
+				return healthySpares[i].active
+			}
+			return healthySpares[i].cfg.Name < healthySpares[j].cfg.Name
+		})
+		promoteSpares := make(map[string]bool, neededSpares)
+		for i := 0; i < len(healthySpares) && i < neededSpares; i++ {
+			promoteSpares[healthySpares[i].cfg.Name] = true
+		}
+
+		for _, m := range members {
+			if m.cfg.Spare {
+				want[m.cfg.Name] = promoteSpares[m.cfg.Name]
+			} else {
+				want[m.cfg.Name] = primaryWantActive[m.cfg.Name]
+			}
+		}
+	}
+
+	for _, k := range groupKeys {
+		// Compute schedulerLeft per realm-pool: never demote a realm's sole Scheduler
+		// just because a disjoint sibling realm's Scheduler is alive. Only demote when
+		// another healthy Scheduler exists in the same realm or an ancestor realm.
+		if k.role == domain.RoleScheduler && !hasServingScheduler(sats, cfg, k.realm, func(sat satState) bool {
+			return sat.healthy && want[sat.cfg.Name]
+		}) {
+			continue
+		}
+		for _, m := range groups[k] {
+			wantActive := want[m.cfg.Name]
+			if m.active != wantActive {
+				events = append(events, roleChangeEvent{
+					name:   m.cfg.Name,
+					role:   m.cfg.Role,
+					realm:  m.cfg.Realm,
+					spare:  m.cfg.Spare,
+					active: wantActive,
+				})
+				if m.cfg.Role == domain.RoleScheduler {
+					if m.active && !wantActive {
+						res.demotedScheds = append(res.demotedScheds, m.cfg.Name)
+						if m.healthy {
+							res.reachableDemotedScheds = append(res.reachableDemotedScheds, m.cfg.Name)
+						}
+					} else if !m.active && wantActive {
+						res.promotedScheds = append(res.promotedScheds, m.cfg.Name)
+					}
+				}
+				updated := next[m.cfg.Name]
+				updated.active = wantActive
+				updated.info.Active = wantActive
+				updated.clearPushed()
+				next[m.cfg.Name] = updated
+			}
+		}
+	}
+	return next, res, events
+}
+
+type epochAssignment struct {
+	satellites     map[string]satState
+	schedulerEpoch int64
+	updated        map[string]int64
+}
+
+// assignSchedulerEpochs gives a new epoch to the Schedulers whose hosts change hands, and to
+// those that report being out of step: just started, or refused by the database because it
+// knows a more recent owner.
+func assignSchedulerEpochs(sats map[string]satState, currentEpoch int64, failover failoverTransition) epochAssignment {
+	changed := make(map[string]bool, len(failover.demotedScheds)+len(failover.promotedScheds))
+	for _, name := range failover.demotedScheds {
+		changed[name] = true
+	}
+	for _, name := range failover.promotedScheds {
+		changed[name] = true
+	}
+
+	next := currentEpoch + 1
+	outSats := maps.Clone(sats)
+	var updated map[string]int64
+	newEpoch := currentEpoch
+
+	for name, sat := range outSats {
+		if sat.cfg.Role != domain.RoleScheduler {
+			continue
+		}
+		outOfStep := sat.healthy && (sat.epoch == 0 || sat.needsConfig || sat.schedEpoch > sat.epoch)
+		if changed[name] || outOfStep {
+			sat.epoch = next
+			sat.needsConfig = false
+			outSats[name] = sat
+			newEpoch = next
+			if updated == nil {
+				updated = make(map[string]int64)
+			}
+			updated[name] = next
+		}
+	}
+
+	return epochAssignment{
+		satellites:     outSats,
+		schedulerEpoch: newEpoch,
+		updated:        updated,
+	}
+}
+
+func activeSatellitesByRole(sats map[string]satState, cfg *config.CompiledConfig, role domain.DaemonRole) []domain.SatelliteConfig {
+	var out []domain.SatelliteConfig
+	for _, sat := range sats {
+		if sat.cfg.Role == role && sat.active && sat.healthy {
+			out = append(out, sat.cfg)
+		}
+	}
+	if role == domain.RoleScheduler {
+		// Retain any active-but-unreachable Scheduler whose realm has no healthy active
+		// serving Scheduler in its own realm or an ancestor realm, so its hosts remain
+		// routed to it instead of going unassigned during an Arbiter-only partition.
+		for _, sat := range sats {
+			if sat.cfg.Role == role && sat.active && !sat.healthy &&
+				!hasServingScheduler(sats, cfg, sat.cfg.Realm, func(s satState) bool { return s.active && s.healthy }) {
+				out = append(out, sat.cfg)
+			}
+		}
+	} else if len(out) == 0 {
+		// Before the first answers, or when none answers and nobody can replace them.
+		for _, sat := range sats {
+			if sat.cfg.Role == role && sat.active {
+				out = append(out, sat.cfg)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+type peerDirInput struct {
+	selfName       string
+	selfAddress    string
+	selfPort       int
+	selfSpare      bool
+	selfActive     bool
+	urls           peerURLConfig
+	arbiters       map[string]satState
+	satellites     map[string]satState
+	hostRoutes     map[string]string
+	hostedRealms   map[string][]string
+	leaderEpoch    int64
+	schedulerEpoch int64
+}
+
+func buildPeerDirectory(in peerDirInput) rpc.PeerDirectory {
+	var routesCopy map[string]string
+	if len(in.hostRoutes) > 0 {
+		routesCopy = make(map[string]string, len(in.hostRoutes))
+		for k, v := range in.hostRoutes {
+			routesCopy[k] = v
+		}
+	}
+	dir := rpc.PeerDirectory{
+		ArbiterURL: in.urls.baseURL(in.selfName, in.selfAddress, in.selfPort),
+		HostRoutes: routesCopy,
+	}
+
+	_, selfHost, selfPort := splitPeerAddress(in.selfAddress, in.selfPort)
+	dir.Arbiters = append(dir.Arbiters, rpc.PeerEndpoint{
+		Name:           in.selfName,
+		Role:           domain.RoleArbiter,
+		Realm:          "All",
+		Address:        selfHost,
+		Port:           selfPort,
+		Scheme:         in.urls.endpointSchemeFor(in.selfName, in.selfAddress),
+		Spare:          in.selfSpare,
+		Active:         in.selfActive,
+		LeaderEpoch:    in.leaderEpoch,
+		SchedulerEpoch: in.schedulerEpoch,
+	})
+	for _, arb := range in.arbiters {
+		_, arbHost, arbPort := splitPeerAddress(arb.cfg.Address, arb.cfg.Port)
+		dir.Arbiters = append(dir.Arbiters, rpc.PeerEndpoint{
+			Name:           arb.cfg.Name,
+			Role:           domain.RoleArbiter,
+			Realm:          arb.cfg.Realm,
+			Address:        arbHost,
+			Port:           arbPort,
+			Scheme:         in.urls.endpointSchemeFor(arb.cfg.Name, arb.cfg.Address),
+			Spare:          arb.cfg.Spare,
+			Active:         arb.active && arb.healthy,
+			LeaderEpoch:    arb.leaderEpoch,
+			SchedulerEpoch: arb.schedEpoch,
+		})
+	}
+	sortPeerEndpoints(dir.Arbiters)
+
+	var activeBrokers []satState
+	for _, sat := range in.satellites {
+		_, satHost, satPort := splitPeerAddress(sat.cfg.Address, sat.cfg.Port)
+		ep := rpc.PeerEndpoint{
+			Name:           sat.cfg.Name,
+			Role:           sat.cfg.Role,
+			Realm:          sat.cfg.Realm,
+			Address:        satHost,
+			Port:           satPort,
+			Scheme:         in.urls.endpointSchemeFor(sat.cfg.Name, sat.cfg.Address),
+			Spare:          sat.cfg.Spare,
+			Active:         sat.active && sat.healthy,
+			Modules:        cloneModuleNames(sat.cfg.Modules),
+			LeaderEpoch:    in.leaderEpoch,
+			SchedulerEpoch: in.schedulerEpoch,
+		}
+		switch sat.cfg.Role {
+		case domain.RoleScheduler:
+			// One that nobody replaces stays the one to ask, even if the Arbiter cannot reach it.
+			ep.Active = sat.active && (sat.healthy || sat.everHealthy)
+			ep.SchedulerEpoch = sat.epoch
+			if hr := in.hostedRealms[sat.cfg.Name]; len(hr) > 0 {
+				ep.HostedRealms = slices.Clone(hr)
+			}
+			dir.Schedulers = append(dir.Schedulers, ep)
+		case domain.RolePoller:
+			dir.Pollers = append(dir.Pollers, ep)
+		case domain.RoleReactionner:
+			dir.Reactionners = append(dir.Reactionners, ep)
+		case domain.RoleBroker:
+			dir.Brokers = append(dir.Brokers, ep)
+			if sat.active && sat.healthy {
+				activeBrokers = append(activeBrokers, sat)
+			}
+		case domain.RoleReceiver:
+			dir.Receivers = append(dir.Receivers, ep)
+		case domain.RoleArbiter:
+			// Peer arbiters are tracked in in.arbiters and populated above.
+		default:
+			// Ignore unknown roles.
+		}
+	}
+	sortPeerEndpoints(dir.Schedulers)
+	sortPeerEndpoints(dir.Pollers)
+	sortPeerEndpoints(dir.Reactionners)
+	sortPeerEndpoints(dir.Brokers)
+	sortPeerEndpoints(dir.Receivers)
+
+	if len(activeBrokers) > 0 {
+		sort.Slice(activeBrokers, func(i, j int) bool { return activeBrokers[i].cfg.Name < activeBrokers[j].cfg.Name })
+		dir.BrokerURL = in.urls.baseURL(activeBrokers[0].cfg.Name, activeBrokers[0].cfg.Address, activeBrokers[0].cfg.Port)
+	}
+	return dir
+}
+
+func buildPhase1DemoteJobs(
+	reachableDemotedScheds []string,
+	sats map[string]satState,
+	cfgHash string,
+	demotePeers rpc.PeerDirectory,
+	hbLeaseTTL time.Duration,
+	leaderEpoch int64,
+	urls peerURLConfig,
+) []pushJob {
+	if len(reachableDemotedScheds) == 0 {
+		return nil
+	}
+	demoteJobs := make([]pushJob, 0, len(reachableDemotedScheds))
+	for _, name := range reachableDemotedScheds {
+		sat, ok := sats[name]
+		if !ok || !sat.healthy {
+			continue
+		}
+		demoteJobs = append(demoteJobs, pushJob{
+			name: sat.cfg.Name,
+			role: sat.cfg.Role,
+			url:  urls.baseURL(sat.cfg.Name, sat.cfg.Address, sat.cfg.Port),
+			req: rpc.PushConfigRequest{
+				ConfigHash:        cfgHash,
+				Active:            false,
+				Drain:             true,
+				Modules:           cloneModuleNames(sat.cfg.Modules),
+				Peers:             demotePeers,
+				HeartbeatLeaseTTL: hbLeaseTTL,
+				LeaderEpoch:       leaderEpoch,
+				SchedulerEpoch:    max(sat.epoch, sat.schedEpoch, 1),
+			},
+		})
+	}
+	return demoteJobs
+}
+
+func peerDirectoriesEqual(a, b rpc.PeerDirectory) bool {
+	return a.ArbiterURL == b.ArbiterURL &&
+		a.BrokerURL == b.BrokerURL &&
+		peerEndpointSlicesEqual(a.Arbiters, b.Arbiters) &&
+		peerEndpointSlicesEqual(a.Schedulers, b.Schedulers) &&
+		peerEndpointSlicesEqual(a.Pollers, b.Pollers) &&
+		peerEndpointSlicesEqual(a.Reactionners, b.Reactionners) &&
+		peerEndpointSlicesEqual(a.Brokers, b.Brokers) &&
+		peerEndpointSlicesEqual(a.Receivers, b.Receivers)
+}
+
+func peerEndpointSlicesEqual(a, b []rpc.PeerEndpoint) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !peerEndpointsEqual(a[i], b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func peerEndpointsEqual(a, b rpc.PeerEndpoint) bool {
+	return a.Name == b.Name &&
+		a.Role == b.Role &&
+		a.Realm == b.Realm &&
+		a.Address == b.Address &&
+		a.Port == b.Port &&
+		a.Scheme == b.Scheme &&
+		a.Spare == b.Spare &&
+		a.Active == b.Active &&
+		a.LeaderEpoch == b.LeaderEpoch &&
+		a.SchedulerEpoch == b.SchedulerEpoch &&
+		slices.Equal(a.HostedRealms, b.HostedRealms) &&
+		slices.Equal(a.Modules, b.Modules)
+}
+
+func sortPeerEndpoints(eps []rpc.PeerEndpoint) {
+	if len(eps) < 2 {
+		return
+	}
+	sort.Slice(eps, func(i, j int) bool { return eps[i].Name < eps[j].Name })
+}
+
+func hashPeerDirectory(dir rpc.PeerDirectory) string {
+	raw, err := json.Marshal(dir)
+	if err != nil {
+		return ""
+	}
+	return sha256Hex(raw)
+}
+
+// schedulerPeers is the part of the directory a Scheduler uses: where to read saved state.
+func schedulerPeers(all rpc.PeerDirectory) rpc.PeerDirectory {
+	out := rpc.PeerDirectory{BrokerURL: all.BrokerURL, Brokers: slices.Clone(all.Brokers)}
+	for i := range out.Brokers {
+		out.Brokers[i].LeaderEpoch, out.Brokers[i].SchedulerEpoch = 0, 0
+	}
+	return out
+}
+
+func peerDirCacheMatches(
+	cache peerDirCache,
+	cfg *config.CompiledConfig,
+	leaderEpoch int64,
+	schedEpoch int64,
+	arbiterActive bool,
+	placementScheds []string,
+	satellitePeers rpc.PeerDirectory,
+) bool {
+	return cache.valid &&
+		cache.cfg == cfg &&
+		cache.cfgHash == cfg.Hash &&
+		cache.leaderEpoch == leaderEpoch &&
+		cache.schedEpoch == schedEpoch &&
+		cache.arbiterActive == arbiterActive &&
+		slices.Equal(cache.activeScheds, placementScheds) &&
+		peerDirectoriesEqual(cache.satellitePeers, satellitePeers)
+}
+
+type peerDirBundle struct {
+	hostRoutes         map[string]string
+	fullPeers          rpc.PeerDirectory
+	satellitePeers     rpc.PeerDirectory
+	fullPeersHash      string
+	satellitePeersHash string
+	schedulerPeersHash string
+}
+
+func peerDirBundleFromCache(c peerDirCache) peerDirBundle {
+	return peerDirBundle{
+		hostRoutes:         c.hostRoutes,
+		fullPeers:          c.fullPeers,
+		satellitePeers:     c.satellitePeers,
+		fullPeersHash:      c.fullPeersHash,
+		satellitePeersHash: c.satellitePeersHash,
+		schedulerPeersHash: c.schedulerPeersHash,
+	}
+}
+
+func buildHostRoutes(newHostOwners map[string]string, activeScheds []domain.SatelliteConfig, urls peerURLConfig) map[string]string {
+	schedURLs := make(map[string]string, len(activeScheds))
+	for _, sc := range activeScheds {
+		schedURLs[sc.Name] = urls.baseURL(sc.Name, sc.Address, sc.Port)
+	}
+	hostRoutes := make(map[string]string, len(newHostOwners))
+	for host, owner := range newHostOwners {
+		hostRoutes[host] = schedURLs[owner]
+	}
+	return hostRoutes
+}
+
+func computePeerDirBundle(
+	satellitePeers rpc.PeerDirectory,
+	newHostOwners map[string]string,
+	activeScheds []domain.SatelliteConfig,
+	urls peerURLConfig,
+) peerDirBundle {
+	hostRoutes := buildHostRoutes(newHostOwners, activeScheds, urls)
+	fullPeers := satellitePeers
+	fullPeers.HostRoutes = hostRoutes
+	return peerDirBundle{
+		hostRoutes:         hostRoutes,
+		fullPeers:          fullPeers,
+		satellitePeers:     satellitePeers,
+		fullPeersHash:      hashPeerDirectory(fullPeers),
+		satellitePeersHash: hashPeerDirectory(satellitePeers),
+		schedulerPeersHash: hashPeerDirectory(schedulerPeers(satellitePeers)),
+	}
+}
+
+type hostOwnershipDiff struct {
+	gainedScheds map[string]bool
+	lostScheds   map[string]bool
+	lostTo       map[string]map[string]bool
+}
+
+func computeHostOwnershipDiff(prevHostOwners, newHostOwners map[string]string) hostOwnershipDiff {
+	var (
+		gainedScheds map[string]bool
+		lostScheds   map[string]bool
+		lostTo       map[string]map[string]bool
+	)
+	for host, newOwner := range newHostOwners {
+		prevOwner, existed := prevHostOwners[host]
+		if !existed || prevOwner != newOwner {
+			if gainedScheds == nil {
+				gainedScheds = make(map[string]bool)
+			}
+			gainedScheds[newOwner] = true
+			if existed && prevOwner != "" && prevOwner != newOwner {
+				if lostScheds == nil {
+					lostScheds = make(map[string]bool)
+				}
+				lostScheds[prevOwner] = true
+				if lostTo == nil {
+					lostTo = make(map[string]map[string]bool)
+				}
+				if lostTo[prevOwner] == nil {
+					lostTo[prevOwner] = make(map[string]bool)
+				}
+				lostTo[prevOwner][newOwner] = true
+			}
+		}
+	}
+	for host, prevOwner := range prevHostOwners {
+		if newOwner, exists := newHostOwners[host]; !exists || newOwner != prevOwner {
+			if prevOwner != "" {
+				if lostScheds == nil {
+					lostScheds = make(map[string]bool)
+				}
+				lostScheds[prevOwner] = true
+			}
+		}
+	}
+	return hostOwnershipDiff{
+		gainedScheds: gainedScheds,
+		lostScheds:   lostScheds,
+		lostTo:       lostTo,
+	}
+}
+
+func countSchedulers(sats map[string]satState) int {
+	n := 0
+	for _, sat := range sats {
+		if sat.cfg.Role == domain.RoleScheduler {
+			n++
+		}
+	}
+	return n
+}
+
+type phase2PlanInput struct {
+	cfg            *config.CompiledConfig
+	satellites     map[string]satState
+	activeScheds   []domain.SatelliteConfig
+	prevHostOwners map[string]string
+	newHostOwners  map[string]string
+	peers          peerDirBundle
+	hbLeaseTTL     time.Duration
+	leaderEpoch    int64
+	schedEpoch     int64
+	singleInstance bool
+	urls           peerURLConfig
+	buildSlices    func() map[string]domain.RealmConfigSlice
+}
+
+func planPhase2Jobs(in phase2PlanInput) phase2Plan {
+	sole := in.singleInstance && countSchedulers(in.satellites) == 1
+	slicesFn := in.buildSlices
+	if slicesFn == nil {
+		slicesFn = func() map[string]domain.RealmConfigSlice {
+			return in.cfg.BuildDispatchPlan(in.activeScheds)
+		}
+	}
+	var (
+		slicesBuilt bool
+		slicesMap   map[string]domain.RealmConfigSlice
+	)
+	slicesOf := func() map[string]domain.RealmConfigSlice {
+		if !slicesBuilt {
+			slicesMap = slicesFn()
+			slicesBuilt = true
+		}
+		return slicesMap
+	}
+
+	diff := computeHostOwnershipDiff(in.prevHostOwners, in.newHostOwners)
+
+	// Demoted Schedulers were only placed into Drain=true in Phase 1, so Phase 2b
+	// pushes Active=false, Drain=false with the incremented SchedulerEpoch.
+	satNames := make([]string, 0, len(in.satellites))
+	for name := range in.satellites {
+		satNames = append(satNames, name)
+	}
+	sort.Strings(satNames)
+
+	out := phase2Plan{
+		hostRoutes: in.peers.hostRoutes,
+		lostTo:     diff.lostTo,
+	}
+	for _, name := range satNames {
+		sat := in.satellites[name]
+		var (
+			rolePeers     rpc.PeerDirectory
+			rolePeersHash string
+		)
+		switch sat.cfg.Role {
+		case domain.RoleBroker, domain.RoleReceiver:
+			rolePeers = in.peers.fullPeers
+			rolePeersHash = in.peers.fullPeersHash
+		case domain.RoleScheduler:
+			rolePeers = in.peers.satellitePeers
+			rolePeersHash = in.peers.schedulerPeersHash
+		default:
+			rolePeers = in.peers.satellitePeers
+			rolePeersHash = in.peers.satellitePeersHash
+		}
+		want := pushedConfig{
+			hash:        in.cfg.Hash,
+			peersHash:   rolePeersHash,
+			active:      sat.active,
+			leaderEpoch: in.leaderEpoch,
+			schedEpoch:  in.schedEpoch,
+		}
+		rebalanced := false
+		if sat.cfg.Role == domain.RoleScheduler {
+			want.schedEpoch, want.sole = sat.epoch, sole
+			rebalanced = sat.healthy && (diff.gainedScheds[name] || diff.lostScheds[name])
+		}
+		if !rebalanced && !sat.needsPush(want) {
+			continue
+		}
+		req := rpc.PushConfigRequest{
+			ConfigHash:        in.cfg.Hash,
+			Active:            sat.active,
+			Drain:             false,
+			Modules:           cloneModuleNames(sat.cfg.Modules),
+			Peers:             rolePeers,
+			HeartbeatLeaseTTL: in.hbLeaseTTL,
+			LeaderEpoch:       want.leaderEpoch,
+			SchedulerEpoch:    want.schedEpoch,
+			SoleScheduler:     want.sole,
+		}
+		if sat.cfg.Role == domain.RoleScheduler && sat.active {
+			if slice, ok := slicesOf()[sat.cfg.Name]; ok {
+				sl := slice
+				req.Slice = &sl
+			}
+		}
+		job := pushJob{
+			name: sat.cfg.Name,
+			role: sat.cfg.Role,
+			url:  in.urls.baseURL(sat.cfg.Name, sat.cfg.Address, sat.cfg.Port),
+			req:  req,
+			want: want,
+		}
+		switch sat.cfg.Role {
+		case domain.RoleBroker:
+			out.brokerPushes = append(out.brokerPushes, job)
+		case domain.RoleScheduler:
+			if sat.active && diff.gainedScheds[sat.cfg.Name] && !diff.lostScheds[sat.cfg.Name] {
+				out.phase2a = append(out.phase2a, job)
+			} else {
+				out.phase2b = append(out.phase2b, job)
+			}
+		default:
+			out.phase2b = append(out.phase2b, job)
+		}
+	}
+	return out
+}
+
+type deferredPush struct {
+	scheduler string
+	gainer    string
+}
+
+func filterRunnablePhase2b(jobs []pushJob, lostTo map[string]map[string]bool, failedGainers map[string]bool) (runnable []pushJob, deferred []deferredPush) {
+	for _, job := range jobs {
+		if job.role == domain.RoleScheduler && len(failedGainers) > 0 {
+			var blockedBy string
+			for gainer := range lostTo[job.name] {
+				if failedGainers[gainer] && (blockedBy == "" || gainer < blockedBy) {
+					blockedBy = gainer
+				}
+			}
+			if blockedBy != "" {
+				deferred = append(deferred, deferredPush{scheduler: job.name, gainer: blockedBy})
+				continue
+			}
+		}
+		runnable = append(runnable, job)
+	}
+	return runnable, deferred
+}
+
+func allSucceeded(flags []bool) bool {
+	for _, ok := range flags {
+		if !ok {
+			return false
+		}
+	}
+	return true
+}

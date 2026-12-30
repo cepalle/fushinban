@@ -58,11 +58,6 @@ type Options struct {
 	Logger            *slog.Logger
 }
 
-type brokFailureState struct {
-	seq   uint64
-	count int
-}
-
 type schedPollerHandle struct {
 	endpoint  rpc.PeerEndpoint
 	stopCh    chan struct{}
@@ -122,19 +117,19 @@ type Daemon struct {
 	schedulers        []rpc.PeerEndpoint
 	receivers         []rpc.PeerEndpoint
 	hostRoutes        map[string]string
-	lastSeq           map[string]uint64
-	schedulerEpoch    map[string]int64
-	cursorLoaded      map[string]bool
-	coldStart         map[string]bool
-	heldLeases        map[string]string
-	brokFailures      map[string]brokFailureState
-	schedLocks        map[string]*sync.Mutex
-	savedConfig       string
-	edgesCacheHash    string
-	edgesCache        []graph.Edge
-	cfgCacheHash      string
-	cfgCache          []byte
-	sfGroup           singleflight.Group
+	// schedState stores cohesive per-scheduler ingestion state (cursor, epoch,
+	// held lease key, cold-start flag, and poison-pill retry count), protected by
+	// d.mu. Ingestion cycles for a given scheduler are serialized by schedLocks[name]
+	// (lock order: schedLocks[name] -> d.mu) and sync back into schedState only at
+	// lease/cursor/batch transaction boundaries.
+	schedState     map[string]schedIngestState
+	schedLocks     map[string]*sync.Mutex
+	savedConfig    string
+	edgesCacheHash string
+	edgesCache     []graph.Edge
+	cfgCacheHash   string
+	cfgCache       []byte
+	sfGroup        singleflight.Group
 
 	schedCh chan struct{}
 
@@ -229,12 +224,7 @@ func New(opts Options) (*Daemon, error) {
 		arbiterURLs:      arbURLs,
 		arbiterVerifyTTL: defaultArbiterVerify,
 		hostRoutes:       make(map[string]string),
-		lastSeq:          make(map[string]uint64),
-		schedulerEpoch:   make(map[string]int64),
-		cursorLoaded:     make(map[string]bool),
-		coldStart:        make(map[string]bool),
-		heldLeases:       make(map[string]string),
-		brokFailures:     make(map[string]brokFailureState),
+		schedState:       make(map[string]schedIngestState),
 		schedLocks:       make(map[string]*sync.Mutex),
 		schedCh:          make(chan struct{}, 1),
 		subscribers:      make(map[chan StreamEvent]struct{}),
@@ -291,9 +281,9 @@ func (d *Daemon) pruneSchedulerLock(name string, lock *sync.Mutex) {
 
 func (d *Daemon) maxSchedulerEpochLocked() int64 {
 	var maxEpoch int64
-	for _, ep := range d.schedulerEpoch {
-		if ep > maxEpoch {
-			maxEpoch = ep
+	for _, st := range d.schedState {
+		if st.schedulerEpoch > maxEpoch {
+			maxEpoch = st.schedulerEpoch
 		}
 	}
 	return maxEpoch
@@ -478,49 +468,38 @@ func (d *Daemon) Run(ctx context.Context) error {
 		scheds := append([]rpc.PeerEndpoint(nil), d.schedulers...)
 		d.mu.RUnlock()
 
-		desired := make(map[string]rpc.PeerEndpoint, len(scheds))
-		if !standby {
-			for _, s := range scheds {
-				if !s.Active || s.Name == "" || s.BaseURL() == "" {
-					continue
-				}
-				desired[s.Name] = s
-			}
+		current := make(map[string]rpc.PeerEndpoint, len(workers))
+		for name, h := range workers {
+			current[name] = h.endpoint
+		}
+		diff := diffSchedulerWorkers(current, standby, scheds)
+
+		for _, name := range diff.Stop {
+			handle := workers[name]
+			handle.stopWithFinalDrain()
+			drainingDone[name] = handle.done
+			delete(workers, name)
 		}
 
 		var replacedDone map[string]chan struct{}
-		for name, handle := range workers {
-			ep, stillActive := desired[name]
-			if !stillActive {
-				handle.stopWithFinalDrain()
-				drainingDone[name] = handle.done
-				delete(workers, name)
-				continue
+		for _, ep := range diff.Restart {
+			handle := workers[ep.Name]
+			handle.cancel()
+			if replacedDone == nil {
+				replacedDone = make(map[string]chan struct{})
 			}
-			if handle.endpoint.Address != ep.Address ||
-				handle.endpoint.Port != ep.Port ||
-				handle.endpoint.Scheme != ep.Scheme ||
-				handle.endpoint.Realm != ep.Realm {
-				handle.cancel()
-				if replacedDone == nil {
-					replacedDone = make(map[string]chan struct{})
-				}
-				replacedDone[name] = handle.done
-				delete(workers, name)
-			}
+			replacedDone[ep.Name] = handle.done
+			delete(workers, ep.Name)
 		}
 
-		for name, ep := range desired {
-			if _, exists := workers[name]; exists {
-				continue
-			}
+		startPoller := func(ep rpc.PeerEndpoint) {
 			wCtx, wCancel := context.WithCancel(ctx)
 			done := make(chan struct{})
 			stopCh := make(chan struct{})
-			prevDone := replacedDone[name]
+			prevDone := replacedDone[ep.Name]
 			if prevDone == nil {
-				prevDone = drainingDone[name]
-				delete(drainingDone, name)
+				prevDone = drainingDone[ep.Name]
+				delete(drainingDone, ep.Name)
 			}
 			h := &schedPollerHandle{
 				endpoint: ep,
@@ -528,7 +507,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 				cancel:   wCancel,
 				done:     done,
 			}
-			workers[name] = h
+			workers[ep.Name] = h
 			wg.Add(1)
 			go func(target rpc.PeerEndpoint, handle *schedPollerHandle, wCtx context.Context, done, waitPrev chan struct{}) {
 				defer close(done)
@@ -549,6 +528,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 				}
 				d.runSchedulerPoller(wCtx, target, handle.stopCh)
 			}(ep, h, wCtx, done, prevDone)
+		}
+
+		for _, ep := range diff.Restart {
+			startPoller(ep)
+		}
+		for _, ep := range diff.Start {
+			startPoller(ep)
 		}
 	}
 

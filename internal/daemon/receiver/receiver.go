@@ -71,14 +71,6 @@ type Options struct {
 	Logger                *slog.Logger
 }
 
-type routingSnapshot struct {
-	hostRoutes    map[string]string
-	overrides     sync.Map // host -> string ("" means evicted)
-	activeScheds  []string
-	schedEpochs   map[string]int64
-	fallbackSched string
-}
-
 // Daemon implements the Shinken Receiver role: accepts passive check results
 // and external commands (HTTP, NSCA v3 binary TCP, and Nagios command pipe/file)
 // and routes them to the owning Scheduler using a lock-free routing table.
@@ -436,6 +428,14 @@ func (d *Daemon) deadLetterLimit() int64 {
 	return defaultMaxDeadLetterBytes
 }
 
+func (d *Daemon) deadLetterPipeLine(line, reason string) {
+	if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
+		if dlErr := appendDeadLetterFileWithLimit(cmdFile+".deadletter", []string{line}, d.deadLetterLimit()); dlErr != nil {
+			d.logger.Warn("failed to dead-letter "+reason+" command pipe line", "err", dlErr)
+		}
+	}
+}
+
 func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 64*1024), maxSpoolLineBytes)
@@ -449,13 +449,9 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 			break
 		}
 		readAny = true
-		line := textenc.DecodeBytes(scanner.Bytes())
-		if firstLine {
-			line = strings.TrimPrefix(line, "\uFEFF")
-			firstLine = false
-		}
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		line, ok := normalizeCommandLine(scanner.Bytes(), firstLine)
+		firstLine = false
+		if !ok {
 			continue
 		}
 		if ctx.Err() != nil || !d.isActive() {
@@ -466,25 +462,18 @@ func (d *Daemon) consumeCommandStream(ctx context.Context, r io.Reader) (bool, e
 		if err != nil {
 			d.errors.Add(1)
 			d.logger.Warn("invalid command pipe line", "line", line, "err", err)
-			if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
-				if dlErr := appendDeadLetterFileWithLimit(cmdFile+".deadletter", []string{line}, d.deadLetterLimit()); dlErr != nil {
-					d.logger.Warn("failed to dead-letter invalid command pipe line", "err", dlErr)
-				}
-			}
+			d.deadLetterPipeLine(line, "invalid")
 			continue
 		}
-		if err := d.ForwardCommand(ctx, cmd); err != nil {
-			if isPermanentClientErr(err) {
-				d.logger.Warn("permanent 4xx forwarding command pipe entry; dead-lettering", "kind", cmd.Kind, "err", err)
-				if cmdFile := strings.TrimSpace(d.opts.CommandFile); cmdFile != "" {
-					if dlErr := appendDeadLetterFileWithLimit(cmdFile+".deadletter", []string{line}, d.deadLetterLimit()); dlErr != nil {
-						d.logger.Warn("failed to dead-letter rejected command pipe line", "err", dlErr)
-					}
-				}
-				continue
-			}
+		fwdErr := d.ForwardCommand(ctx, cmd)
+		switch classifyCommandError(fwdErr) {
+		case dispositionOK:
+		case dispositionDeadLetter:
+			d.logger.Warn("permanent 4xx forwarding command pipe entry; dead-lettering", "kind", cmd.Kind, "err", fwdErr)
+			d.deadLetterPipeLine(line, "rejected")
+		case dispositionRetry:
 			if ctx.Err() == nil {
-				d.logger.Warn("forward command pipe entry failed; spilling to processing spool", "kind", cmd.Kind, "err", err)
+				d.logger.Warn("forward command pipe entry failed; spilling to processing spool", "kind", cmd.Kind, "err", fwdErr)
 			}
 			d.spillFIFOCommand(line)
 		}
@@ -579,40 +568,37 @@ func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
 		deadLetterLines = deadLetterLines[:0]
 	}
 
-	for scanner.Scan() {
-		line := textenc.DecodeBytes(scanner.Bytes())
-		if firstLine {
-			line = strings.TrimPrefix(line, "\uFEFF")
-			firstLine = false
+	queueDeadLetter := func(line string) {
+		deadLetterLines = append(deadLetterLines, line)
+		if len(deadLetterLines) >= deadLetterFlushBatch {
+			flushDeadLetters()
 		}
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	}
+
+	for scanner.Scan() {
+		line, cmd, skip, parseErr := parseCommandLine(scanner.Bytes(), firstLine, "cmdfile")
+		firstLine = false
+		if skip {
 			continue
 		}
-		cmd, parseErr := extcmd.ParseExternalCommand(line, "cmdfile")
 		if parseErr != nil {
 			d.errors.Add(1)
 			d.logger.Warn("invalid command file line; dead-lettering", "path", procPath, "line", line, "err", parseErr)
-			deadLetterLines = append(deadLetterLines, line)
-			if len(deadLetterLines) >= deadLetterFlushBatch {
-				flushDeadLetters()
-			}
+			queueDeadLetter(line)
 			continue
 		}
 		if ctx.Err() != nil {
 			writeFailedLine(line)
 			continue
 		}
-		if fwdErr := d.ForwardCommand(ctx, cmd); fwdErr != nil {
-			if isPermanentClientErr(fwdErr) {
-				d.logger.Warn("permanent 4xx forwarding command file entry; dead-lettering",
-					"path", procPath, "kind", cmd.Kind, "err", fwdErr)
-				deadLetterLines = append(deadLetterLines, line)
-				if len(deadLetterLines) >= deadLetterFlushBatch {
-					flushDeadLetters()
-				}
-				continue
-			}
+		fwdErr := d.ForwardCommand(ctx, cmd)
+		switch classifyCommandError(fwdErr) {
+		case dispositionOK:
+		case dispositionDeadLetter:
+			d.logger.Warn("permanent 4xx forwarding command file entry; dead-lettering",
+				"path", procPath, "kind", cmd.Kind, "err", fwdErr)
+			queueDeadLetter(line)
+		case dispositionRetry:
 			d.logger.Warn("forward command file entry failed, retaining for retry",
 				"path", procPath, "kind", cmd.Kind, "err", fwdErr)
 			writeFailedLine(line)
@@ -678,18 +664,6 @@ func (d *Daemon) processSpoolFile(ctx context.Context, procPath string) {
 		return
 	}
 	retryPath = ""
-}
-
-func isPermanentClientErr(err error) bool {
-	switch rpc.HTTPStatusCode(err) {
-	case http.StatusBadRequest,
-		http.StatusForbidden,
-		http.StatusNotFound,
-		http.StatusUnprocessableEntity:
-		return true
-	default:
-		return false
-	}
 }
 
 func writeDecodeError(w http.ResponseWriter, err error) {
@@ -797,40 +771,6 @@ func findProcessingFiles(filePath string) []string {
 
 func atomicWriteFile(target string, data []byte, perm os.FileMode) error {
 	return fsutil.WriteFileAtomic(target, data, perm)
-}
-
-func isMisdirectedErr(err error) bool {
-	return rpc.IsHTTPStatus(err, http.StatusMisdirectedRequest)
-}
-
-func isRetryableRouteErr(err error) bool {
-	return rpc.IsHTTPStatus(err, http.StatusMisdirectedRequest) ||
-		rpc.IsHTTPStatus(err, http.StatusServiceUnavailable) ||
-		rpc.IsHTTPStatus(err, http.StatusConflict)
-}
-
-func isTransientRouteErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	code := rpc.HTTPStatusCode(err)
-	return code == 0 || code >= http.StatusInternalServerError ||
-		code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
-}
-
-func isInvalidStatusErr(err error) bool {
-	return rpc.IsHTTPStatus(err, http.StatusBadRequest) ||
-		rpc.IsHTTPStatus(err, http.StatusUnprocessableEntity)
-}
-
-func validatePassiveCheck(req rpc.PassiveCheckRequest) error {
-	if strings.TrimSpace(req.HostName) == "" {
-		return errors.New("host_name is required")
-	}
-	if req.ExitCode < 0 || req.ExitCode > 3 {
-		return fmt.Errorf("exit_code %d out of range [0..3]", req.ExitCode)
-	}
-	return nil
 }
 
 // SubmitPassive routes a passive check to the Scheduler owning req.HostName.
@@ -1042,57 +982,29 @@ func (d *Daemon) activeSchedulerURLs() []string {
 }
 
 func (d *Daemon) routeHost(hostName string) (string, error) {
-	if snap := d.routes.Load(); snap != nil {
-		if ov, ok := snap.overrides.Load(hostName); ok {
-			if u, _ := ov.(string); u != "" {
-				return u, nil
-			}
-			if snap.fallbackSched != "" {
-				return snap.fallbackSched, nil
-			}
-			return "", fmt.Errorf("no active scheduler available for host %q", hostName)
-		}
-		if url, ok := snap.hostRoutes[hostName]; ok && url != "" {
-			return url, nil
-		}
-		if snap.fallbackSched != "" {
-			return snap.fallbackSched, nil
-		}
-	}
-	return "", fmt.Errorf("no active scheduler available for host %q", hostName)
+	return resolveHostRoute(d.routes.Load(), hostName)
 }
 
 func (d *Daemon) evictHostRoute(hostName, staleURL string) {
 	if hostName == "" {
 		return
 	}
-	if snap := d.routes.Load(); snap != nil {
-		var cur string
-		if ov, ok := snap.overrides.Load(hostName); ok {
-			cur, _ = ov.(string)
-		} else {
-			cur = snap.hostRoutes[hostName]
-		}
-		if cur != "" && (staleURL == "" || cur == staleURL) {
-			snap.overrides.Store(hostName, "")
-		}
+	d.mu.Lock()
+	if next, changed := withoutRouteOverride(d.routes.Load(), hostName, staleURL); changed {
+		d.routes.Store(next)
 	}
+	d.mu.Unlock()
 }
 
 func (d *Daemon) updateHostRoute(hostName, schedURL string) {
 	if hostName == "" || schedURL == "" {
 		return
 	}
-	if snap := d.routes.Load(); snap != nil {
-		if ov, ok := snap.overrides.Load(hostName); ok {
-			if cur, _ := ov.(string); cur == schedURL {
-				return
-			}
-		} else if snap.hostRoutes[hostName] == schedURL {
-			return
-		}
-		snap.overrides.Store(hostName, schedURL)
+	d.mu.Lock()
+	if next, changed := withRouteOverride(d.routes.Load(), hostName, schedURL); changed {
+		d.routes.Store(next)
 	}
+	d.mu.Unlock()
 }
 
 func (d *Daemon) rebuildRoutingSnapshotLocked() {
@@ -1102,33 +1014,7 @@ func (d *Daemon) rebuildRoutingSnapshotLocked() {
 			routes = prev.hostRoutes
 		}
 	}
-	seen := make(map[string]struct{}, len(d.schedulers))
-	activeURLs := make([]string, 0, len(d.schedulers))
-	schedEpochs := make(map[string]int64, len(d.schedulers))
-	for _, s := range d.schedulers {
-		if !s.Active {
-			continue
-		}
-		u := s.BaseURL()
-		if u != "" {
-			if s.SchedulerEpoch > schedEpochs[u] {
-				schedEpochs[u] = s.SchedulerEpoch
-			}
-			if _, ok := seen[u]; !ok {
-				seen[u] = struct{}{}
-				activeURLs = append(activeURLs, u)
-			}
-		}
-	}
-	snap := &routingSnapshot{
-		hostRoutes:   routes,
-		activeScheds: activeURLs,
-		schedEpochs:  schedEpochs,
-	}
-	if len(activeURLs) > 0 {
-		snap.fallbackSched = activeURLs[0]
-	}
-	d.routes.Store(snap)
+	d.routes.Store(buildRoutingSnapshot(d.schedulers, routes))
 }
 
 func (d *Daemon) Info() domain.DaemonInfo {
@@ -1372,8 +1258,8 @@ func (d *Daemon) handleRawCommand(w http.ResponseWriter, r *http.Request) {
 
 	var cmds []domain.ExternalCommand
 	for _, rawLine := range lines {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
+		line, ok := trimCommandLine(rawLine, false)
+		if !ok {
 			continue
 		}
 		if len(cmds) >= maxRawCommandLines {
