@@ -35,7 +35,7 @@ Replace legacy Python `.trig` scripts with AST-evaluated triggers evaluated befo
   3. Run `shinken packs list --packs-dir <dir>` or `go test -race -count=1 ./internal/packs/...` to prove standalone + combined compilation.
 
 ### 3. Configure Built-In vs External Poller Plugins
-- Prefer built-in pure-Go plugins (`builtin://check_http`, `check_tcp`, `check_dns`, `check_tls`, `check_icmp`, `check_snmp`, `check_nrpe`, `check_dummy`, `check_self`).
+- Prefer built-in pure-Go plugins (`builtin://check_http`, `check_json`, `check_tcp`, `check_dns`, `check_tls`, `check_icmp`, `check_snmp`, `check_nrpe`, `check_smtp`, `check_ssh`, `check_redis`, `check_postgres`, `check_statuspage`, `check_aws`, `check_gcp`, `check_ovh`, `check_azure`, `check_scaleway`, `check_cloudflare`, `check_dummy`, `check_self`).
 - When a client requires custom Nagios scripts/binaries:
   1. Place scripts inside a dedicated read-only directory (e.g. `/opt/shinken/plugins`).
   2. Start `poller` / `all-in-one` with `--allow-external-plugins --plugin-dir /opt/shinken/plugins` (path traversal outside `--plugin-dir` is rejected at runtime).

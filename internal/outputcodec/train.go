@@ -359,15 +359,21 @@ func newDictEncoder(d Dictionary, encConc int) (*zstd.Encoder, error) {
 }
 
 func decodeWith(dec *zstd.Decoder, compressed []byte) (string, error) {
-	out, err := dec.DecodeAll(compressed, nil)
+	scratchPtr := encodeScratchPool.Get().(*[]byte)
+	out, err := dec.DecodeAll(compressed, (*scratchPtr)[:0])
+	*scratchPtr = out
 	if err != nil {
+		releaseScratch(scratchPtr)
 		if errors.Is(err, zstd.ErrDecoderSizeExceeded) {
 			return "", fmt.Errorf("%w: limit %d bytes", zstd.ErrDecoderSizeExceeded, MaxDecompressedBytes)
 		}
 		return "", err
 	}
 	if len(out) > MaxDecompressedBytes {
+		releaseScratch(scratchPtr)
 		return "", fmt.Errorf("%w: %d > %d", zstd.ErrDecoderSizeExceeded, len(out), MaxDecompressedBytes)
 	}
-	return string(out), nil
+	res := string(out)
+	releaseScratch(scratchPtr)
+	return res, nil
 }

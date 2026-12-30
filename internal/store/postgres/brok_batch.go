@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
@@ -708,14 +709,14 @@ func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint
 	metrics := make([]string, n)
 	vals := make([]float64, n)
 	uoms := make([]string, n)
-	warns := make([]*float64, n)
-	crits := make([]*float64, n)
-	mins := make([]*float64, n)
-	maxs := make([]*float64, n)
-	sources := make([]*string, n)
-	epochs := make([]*int64, n)
-	seqs := make([]*int64, n)
-	itemIdxs := make([]*int32, n)
+	warns := make([]pgtype.Float8, n)
+	crits := make([]pgtype.Float8, n)
+	mins := make([]pgtype.Float8, n)
+	maxs := make([]pgtype.Float8, n)
+	sources := make([]pgtype.Text, n)
+	epochs := make([]pgtype.Int8, n)
+	seqs := make([]pgtype.Int8, n)
+	itemIdxs := make([]pgtype.Int4, n)
 
 	for i, r := range rows {
 		ts := r.point.Time
@@ -732,19 +733,23 @@ func insertIdempPerfdataTx(ctx context.Context, tx pgx.Tx, rows []idempPerfPoint
 		metrics[i] = pg(r.point.Metric)
 		vals[i] = r.point.Value
 		uoms[i] = pg(r.point.UOM)
-		warns[i] = r.point.Warn
-		crits[i] = r.point.Crit
-		mins[i] = r.point.Min
-		maxs[i] = r.point.Max
+		if r.point.Warn != nil {
+			warns[i] = pgtype.Float8{Float64: *r.point.Warn, Valid: true}
+		}
+		if r.point.Crit != nil {
+			crits[i] = pgtype.Float8{Float64: *r.point.Crit, Valid: true}
+		}
+		if r.point.Min != nil {
+			mins[i] = pgtype.Float8{Float64: *r.point.Min, Valid: true}
+		}
+		if r.point.Max != nil {
+			maxs[i] = pgtype.Float8{Float64: *r.point.Max, Valid: true}
+		}
 		if r.source != nil {
-			s := pg(*r.source)
-			e := r.epoch
-			q := r.seq
-			idx := int32(r.itemIdx)
-			sources[i] = &s
-			epochs[i] = &e
-			seqs[i] = &q
-			itemIdxs[i] = &idx
+			sources[i] = pgtype.Text{String: pg(*r.source), Valid: true}
+			epochs[i] = pgtype.Int8{Int64: r.epoch, Valid: true}
+			seqs[i] = pgtype.Int8{Int64: r.seq, Valid: true}
+			itemIdxs[i] = pgtype.Int4{Int32: int32(r.itemIdx), Valid: true}
 		}
 	}
 

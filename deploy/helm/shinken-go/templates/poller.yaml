@@ -88,11 +88,21 @@ spec:
               value: {{ .Values.poller.pluginDir | quote }}
             {{- end }}
             {{- include "shinken-go.rpcEnv" . | nindent 12 }}
+            {{- with .Values.poller.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.poller.extraEnvFrom }}
+          envFrom:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- include "shinken-go.preStopLifecycle" . | nindent 10 }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
             {{- include "shinken-go.rpcTLSVolumeMount" . | nindent 12 }}
+            {{- with .Values.poller.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           livenessProbe:
             tcpSocket:
               port: rpc
@@ -109,3 +119,6 @@ spec:
         - name: tmp
           emptyDir: {}
         {{- include "shinken-go.rpcTLSVolume" . | nindent 8 }}
+        {{- with .Values.poller.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}

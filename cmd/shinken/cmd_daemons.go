@@ -376,7 +376,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7772), "advertised port")
 	arbURL := fs.String("arbiter-url", envStr("SHINKEN_ARBITER_URL", ""), "primary arbiter RPC URL")
 	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
-	modulesRaw := fs.String("modules", envStr("SHINKEN_BROKER_MODULES", ""), "comma-separated BrokerModule names to enable")
+	modCfg := addBrokerModuleFlags(fs)
 	ingestLeaseTTL := fs.Duration("ingest-lease-ttl", envDuration("SHINKEN_INGEST_LEASE_TTL", 0), "distributed broker ingestion lease TTL (0=daemon default)")
 	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization codec on PostgreSQL")
 	dbCfg := addDBFlags(fs, true)
@@ -399,6 +399,11 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		return err
 	}
 	slog.SetDefault(logger)
+
+	enabledModules, moduleConfigs, err := modCfg.parse()
+	if err != nil {
+		return err
+	}
 
 	authOpts, serverTLS, err := rpcSec.prepare(*listen, logger)
 	if err != nil {
@@ -443,7 +448,8 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		ArbiterURL:        *arbURL,
 		ArbiterURLs:       arbURLs,
 		IngestLeaseTTL:    *ingestLeaseTTL,
-		EnabledModules:    splitCSV(*modulesRaw),
+		EnabledModules:    enabledModules,
+		ModuleConfigs:     moduleConfigs,
 		RetentionPolicy:   retCfg.Policy(),
 		RetentionInterval: retCfg.Interval,
 		Token:             rpcSec.Token,

@@ -25,7 +25,7 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 
 	// Fast path for single-line plugin output (vast majority of checks: 0 intermediate slices).
 	trimmedEnd := strings.TrimRight(stdout, "\r\n")
-	if !strings.ContainsAny(trimmedEnd, "\r\n") {
+	if strings.IndexByte(trimmedEnd, '\n') < 0 {
 		if idx := strings.IndexByte(trimmedEnd, '|'); idx >= 0 {
 			output = strings.TrimSpace(trimmedEnd[:idx])
 			perfRaw = strings.TrimSpace(trimmedEnd[idx+1:])
@@ -37,11 +37,6 @@ func SplitOutput(stdout string) (output, longOutput, perfRaw string, metrics []d
 			return output, "", perfRaw, metrics
 		}
 		return strings.TrimSpace(trimmedEnd), "", "", nil
-	}
-
-	if strings.ContainsRune(trimmedEnd, '\r') {
-		trimmedEnd = strings.ReplaceAll(trimmedEnd, "\r\n", "\n")
-		trimmedEnd = strings.ReplaceAll(trimmedEnd, "\r", "\n")
 	}
 
 	first, rest, _ := strings.Cut(trimmedEnd, "\n")
@@ -110,11 +105,10 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 		estMetrics = 1
 	}
 	out := make([]domain.PerfMetric, 0, estMetrics)
-	// Single contiguous float64 arena avoids up to 4 individual heap escapes per metric.
-	floatArena := make([]float64, 0, estMetrics*4)
-	allocFloat := func(v float64) *float64 {
-		floatArena = append(floatArena, v)
-		return &floatArena[len(floatArena)-1]
+	// Lazily allocate contiguous float64 arena only when thresholds/bounds are present.
+	var floatArena []float64
+	if strings.IndexByte(raw, ';') >= 0 {
+		floatArena = make([]float64, 0, estMetrics*4)
 	}
 
 	i := 0
@@ -195,7 +189,7 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 			i++
 		}
 		body := raw[startVal:i]
-		metric, err := parseMetricBody(label, body, allocFloat)
+		metric, err := parseMetricBody(label, body, &floatArena)
 		if err != nil {
 			if !errors.Is(err, errUndetermined) {
 				recordErr(err)
@@ -207,7 +201,11 @@ func Parse(raw string) ([]domain.PerfMetric, error) {
 	return out, firstErr
 }
 
-func parseMetricBody(label, body string, allocFloat func(float64) *float64) (domain.PerfMetric, error) {
+func parseMetricBody(label, body string, floatArena *[]float64) (domain.PerfMetric, error) {
+	allocFloat := func(v float64) *float64 {
+		*floatArena = append(*floatArena, v)
+		return &(*floatArena)[len(*floatArena)-1]
+	}
 	// Cut the 5 fixed semicolon-delimited Nagios perfdata fields without allocating a []string.
 	p0, rem, has1 := strings.Cut(body, ";")
 	valStr, uom := splitValueAndUOM(p0)

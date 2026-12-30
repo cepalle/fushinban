@@ -465,18 +465,53 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 		writeProblemReq(w, r, http.StatusServiceUnavailable, "broker_unavailable", "broker is not configured")
 		return
 	}
+	claims := currentClaims(r)
+	isAdmin := claims != nil && claims.Role == "admin"
+	slot := 0
+	if isAdmin {
+		slot = 1
+	}
+
+	var configHash string
+	if s.topology != nil {
+		if topo, err := s.topology.GetTopology(r.Context()); err == nil {
+			configHash = topo.ConfigHash
+		}
+	}
+	if configHash != "" {
+		s.configCacheMu.RLock()
+		entry := s.configCache[slot]
+		s.configCacheMu.RUnlock()
+		if entry.valid && entry.hash == configHash {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(entry.body) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+			return
+		}
+	}
+
 	objs, err := s.config.GetConfigObjects(r.Context())
 	if err != nil {
 		s.writeBadGatewayError(w, r, "get config objects failed", err)
 		return
 	}
-	claims := currentClaims(r)
-	if claims == nil || claims.Role != "admin" {
-		redacted := redactConfigValue("", objs)
-		writeJSON(w, http.StatusOK, redacted)
+	var payload any = objs
+	if !isAdmin {
+		payload = redactConfigValue("", objs)
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		s.writeInternalError(w, r, "marshal config objects failed", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, objs)
+	if configHash != "" {
+		s.configCacheMu.Lock()
+		s.configCache[slot] = configCacheEntry{hash: configHash, body: body, valid: true}
+		s.configCacheMu.Unlock()
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(body) //nolint:errcheck // best-effort HTTP JSON response write after status sent
 }
 
 func (s *Server) handleValidateConfig(w http.ResponseWriter, r *http.Request) {

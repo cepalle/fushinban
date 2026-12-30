@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -17,7 +18,10 @@ import (
 
 func TestListAndGet(t *testing.T) {
 	list := List()
-	wantNames := []string{"http", "kubernetes", "linux", "postgresql", "redis", "snmp-network"}
+	wantNames := []string{
+		"cloud-aws", "cloud-azure", "cloud-cloudflare", "cloud-gcp", "cloud-ovh", "cloud-scaleway",
+		"http", "kubernetes", "linux", "postgresql", "redis", "snmp-network",
+	}
 	if len(list) != len(wantNames) {
 		t.Fatalf("expected %d packs, got %d", len(wantNames), len(list))
 	}
@@ -123,7 +127,7 @@ func TestEveryPack_InstallIntoDemoConfigCompilesCleanly(t *testing.T) {
 		})
 	}
 
-	// Test installing ALL 6 packs simultaneously into configs/demo + instantiating hosts/services from every pack template!
+	// Test installing ALL 12 packs simultaneously into configs/demo + instantiating hosts/services from every pack template!
 	t.Run("all_packs_together_with_concrete_objects", func(t *testing.T) {
 		tmpDir := t.TempDir()
 		copyDemoConfig(t, demoDir, tmpDir)
@@ -183,6 +187,16 @@ define service {
 	host_name           pack-test-redis
 	service_description Pack Redis Mem
 }
+define service {
+	use                 pack-redis-persistence-service
+	host_name           pack-test-redis
+	service_description Pack Redis Persistence
+}
+define service {
+	use                 pack-postgresql-lag-service
+	host_name           pack-test-pg
+	service_description Pack PG Lag
+}
 define host {
 	use       pack-kubernetes-host
 	host_name pack-test-k8s
@@ -203,20 +217,109 @@ define service {
 	host_name           pack-test-router
 	service_description Pack SNMP IfOper
 }
+define host {
+	use       pack-cloud-aws-host
+	host_name pack-test-aws
+	address   sts.us-east-1.amazonaws.com
+}
+define service {
+	use                 pack-cloud-aws-ec2-service
+	host_name           pack-test-aws
+	service_description Pack AWS EC2
+}
+define service {
+	use                 pack-cloud-aws-ec2-cpu-service
+	host_name           pack-test-aws
+	service_description Pack AWS EC2 CPU
+}
+define host {
+	use       pack-cloud-gcp-host
+	host_name pack-test-gcp
+	address   status.cloud.google.com
+}
+define service {
+	use                 pack-cloud-gcp-gce-service
+	host_name           pack-test-gcp
+	service_description Pack GCP GCE
+}
+define host {
+	use       pack-cloud-ovh-host
+	host_name pack-test-ovh
+	address   eu.api.ovh.com
+}
+define service {
+	use                 pack-cloud-ovh-instance-service
+	host_name           pack-test-ovh
+	service_description Pack OVH Instance
+}
+define host {
+	use       pack-cloud-azure-host
+	host_name pack-test-azure
+	address   management.azure.com
+}
+define service {
+	use                 pack-cloud-azure-vm-service
+	host_name           pack-test-azure
+	service_description Pack Azure VM
+}
+define host {
+	use       pack-cloud-scaleway-host
+	host_name pack-test-scw
+	address   api.scaleway.com
+}
+define service {
+	use                 pack-cloud-scaleway-instance-service
+	host_name           pack-test-scw
+	service_description Pack SCW Instance
+}
+define host {
+	use       pack-cloud-cloudflare-host
+	host_name pack-test-cf
+	address   api.cloudflare.com
+}
+define service {
+	use                 pack-cloud-cloudflare-zone-service
+	host_name           pack-test-cf
+	service_description Pack CF Zone
+}
 `
 		installPackIntoDir(t, tmpDir, "pack-test-usage.cfg", usageCfg)
 
 		cfg, res, err := config.LoadDirectory(tmpDir)
 		if err != nil || !res.Valid {
-			t.Fatalf("LoadDirectory with all 6 packs + concrete objects failed: err=%v errors=%+v", err, res.Errors)
+			t.Fatalf("LoadDirectory with all packs + concrete objects failed: err=%v errors=%+v", err, res.Errors)
 		}
 		if len(cfg.Triggers) < 2 {
 			t.Fatalf("expected http pack triggers compiled, got %d", len(cfg.Triggers))
 		}
-		if len(cfg.DiscoveryRules) < 9 {
-			t.Fatalf("expected demo + 6 pack discovery rules, got %d", len(cfg.DiscoveryRules))
+		if len(cfg.DiscoveryRules) < 15 {
+			t.Fatalf("expected demo + 12 pack discovery rules, got %d", len(cfg.DiscoveryRules))
 		}
 	})
+}
+
+// Every host macro used by a pack must have a default value in the pack, otherwise its name is sent
+// to the check as is. A cloud host must not depend on the status page of the provider: an incident
+// would mark the host DOWN and hide the alerts of its services.
+func TestPackMacrosAndCloudHostChecks(t *testing.T) {
+	macroRe := regexp.MustCompile(`\$_HOST([A-Z0-9_]+)\$`)
+	for _, p := range List() {
+		_, content, ok := RenderPackFile(p.Name)
+		if !ok {
+			t.Fatalf("pack %s cannot be rendered", p.Name)
+		}
+		for _, m := range macroRe.FindAllStringSubmatch(content, -1) {
+			if !regexp.MustCompile(`(?m)^\s+_` + m[1] + `(\s|$)`).MatchString(content) {
+				t.Errorf("pack %s: macro %s has no default value", p.Name, m[0])
+			}
+		}
+		if strings.HasPrefix(p.Name, "cloud-") {
+			host := regexp.MustCompile(`(?s)define host \{.*?check_command\s+(\S+)`).FindStringSubmatch(content)
+			if host == nil || (!strings.HasSuffix(host[1], "_api") && !strings.HasSuffix(host[1], "_sts")) {
+				t.Errorf("pack %s: unexpected host check %v", p.Name, host)
+			}
+		}
+	}
 }
 
 func TestEmbeddedPacksMirrorConfigsPacksDirectory(t *testing.T) {
@@ -307,8 +410,8 @@ func TestRegistry_ComposableLoadDirAndInstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEmbeddedRegistry: %v", err)
 	}
-	if len(reg.List()) != 6 {
-		t.Fatalf("expected 6 embedded packs, got %d", len(reg.List()))
+	if len(reg.List()) != 12 {
+		t.Fatalf("expected 12 embedded packs, got %d", len(reg.List()))
 	}
 
 	// Load custom pack directory on top of embedded registry.
@@ -338,8 +441,8 @@ define command {
 	if err := reg.LoadDir(customRoot); err != nil {
 		t.Fatalf("LoadDir: %v", err)
 	}
-	if len(reg.List()) != 7 {
-		t.Fatalf("expected 7 packs after LoadDir, got %d", len(reg.List()))
+	if len(reg.List()) != 13 {
+		t.Fatalf("expected 13 packs after LoadDir, got %d", len(reg.List()))
 	}
 	got, ok := reg.Get("custom-app")
 	if !ok || got.Version != "1.2.3" {

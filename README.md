@@ -87,7 +87,7 @@ You can also install from the bundled chart directory (`deploy/helm/shinken-go`)
 - **Flexible Alerting & Maintenance Windows** — Route notifications through multiple `notificationway` channels per contact (email, webhook, log) filtered by timeperiod and minimum business impact, and silence alerts for an individual on-call contact with Contact Downtimes.
 - **Auto-Remediation Event Handlers** — Trigger built-in webhook/log actions or approved external scripts automatically on state transitions and recoveries.
 - **Live Config Editor & 1-Click Rollback** — Edit `.cfg` files directly in the Web Console. Every save is validated before replacing active files, conflict-protected when multiple admins work together, diffed line by line, and reversible in one click.
-- **Built-In Probes & Standard Protocols** — Native checks for HTTP/HTTPS, TCP, DNS, TLS certificate expiry, ICMP/Ping, SNMPv2c, NRPE v2, and dummy/self checks, plus passive HTTP checks, encrypted binary NSCA v3 (`:5667`), 57 classic `nagios.cmd` external commands, dual Livestatus (HTTP + TCP `:6557`), and automated network discovery.
+- **Built-In Checks & Standard Protocols** — Ready to use without any plugin to install: web pages, JSON APIs, ports, DNS, certificates, ping, SNMP, NRPE, mail and SSH servers, Redis, databases and status pages, plus your resources at AWS, Google Cloud, OVHcloud, Azure, Scaleway, and Cloudflare. Also receives passive results over HTTP and encrypted NSCA (`:5667`), accepts 57 classic `nagios.cmd` commands, answers Livestatus queries (HTTP and TCP `:6557`), and discovers the machines of a network.
 - **Automatic Metrics Rollups & Retention** — Keeps fine-grained recent metrics alongside automatic hourly rollups for fast multi-week/multi-month charts, with configurable retention periods for metrics, alert history, notifications, and audit logs.
 - **SSO, Access Control & Encryption** — Local login with per-IP rate limiting, OIDC/OAuth2 Single Sign-On with group-to-role mapping, `admin` / `operator` / `viewer` roles, optional HTTPS and inter-node mTLS, and safe network restrictions for probes, webhooks, discovery, Livestatus, and NSCA.
 
@@ -95,21 +95,29 @@ You can also install from the bundled chart directory (`deploy/helm/shinken-go`)
 
 ## Built-In Monitoring Packs
 
-Six ready-to-use packs are included and can be extended with custom packs via `--packs-dir`:
+Twelve ready-to-use packs are included and can be extended with custom packs via `--packs-dir`:
 
 | Pack | Category | What It Monitors |
 | --- | --- | --- |
 | `linux` | OS | ICMP reachability, SSH TCP probe, NRPE CPU/memory/disk checks, port 22 discovery |
 | `http` | Web | HTTP/HTTPS status & latency probes, TLS certificate expiry, high-latency trigger, port 80/443 discovery |
-| `postgresql` | Database | TCP port 5432 check, connection pool & replication lag checks, port 5432 discovery |
-| `redis` | Cache | TCP latency check, memory & client utilization checks, port 6379 discovery |
+| `postgresql` | Database | Availability, connections, replication lag, long transactions (directly or through NRPE), port 5432 discovery |
+| `redis` | Cache | Latency, connections, memory, persistence (directly or through NRPE), port 6379 discovery |
 | `kubernetes` | Cloud | `/healthz`, `/readyz`, `/livez` HTTPS probes, API server TLS cert expiry, port 6443 discovery |
 | `snmp-network` | Network | SNMPv2c uptime, interface & CPU checks, ICMP reachability, port 161 discovery |
+| `cloud-aws` | Cloud | Account access, EC2 instances, RDS databases, CloudWatch metrics, and S3 buckets |
+| `cloud-gcp` | Cloud | Google Cloud incidents, Compute Engine, Cloud SQL, Cloud Storage, and Cloud Monitoring metrics |
+| `cloud-ovh` | Cloud | OVHcloud incidents, Public Cloud instances, managed databases and Kubernetes, dedicated servers, VPS, and domain expiry |
+| `cloud-azure` | Cloud | Resource health, virtual machines, AKS clusters, and Azure Monitor metrics |
+| `cloud-scaleway` | Cloud | Scaleway incidents, Instances, Managed Databases, and Kapsule clusters |
+| `cloud-cloudflare` | Cloud | Cloudflare incidents, API token, zones, and Load Balancer pools |
 
 ```bash
 shinken packs list
 shinken packs install redis --config-dir ./configs/demo
 ```
+
+The cloud packs read their credentials from environment variables: see [Cloud checks](https://cepalle.github.io/shinken-go/docs.html#cloud-checks).
 
 ---
 
@@ -231,7 +239,7 @@ Most settings can be passed as CLI flags or environment variables:
 | Area | Common Variables |
 | --- | --- |
 | **Core & Auth** | `SHINKEN_DATABASE_URL`, `SHINKEN_CONFIG_DIR`, `SHINKEN_STATE_DIR`, `SHINKEN_PACKS_DIR`, `SHINKEN_ADMIN_USER`, `SHINKEN_ADMIN_PASSWORD`, `SHINKEN_JWT_SECRET`, `SHINKEN_RPC_TOKEN`, `SHINKEN_LOG_LEVEL` |
-| **High Availability** | `SHINKEN_SPARE`, `SHINKEN_PEER_ARBITER`, `SHINKEN_ARBITER_URLS`, `SHINKEN_REALM`, `SHINKEN_POLLER_WORKERS`, `SHINKEN_REACTIONNER_WORKERS`, `SHINKEN_READ_ONLY_CONFIG` |
+| **High Availability** | `SHINKEN_SPARE`, `SHINKEN_PEER_ARBITER`, `SHINKEN_ARBITER_URLS`, `SHINKEN_REALM`, `SHINKEN_POLLER_WORKERS`, `SHINKEN_REACTIONNER_WORKERS`, `SHINKEN_READ_ONLY_CONFIG`, `SHINKEN_BROKER_MODULES`, `SHINKEN_BROKER_JSON_FILE_PATH` |
 | **Security & TLS** | `SHINKEN_TRUSTED_PROXIES`, `SHINKEN_CORS_ORIGINS`, `SHINKEN_PROTECT_METRICS`, `SHINKEN_METRICS_TOKEN`, `SHINKEN_API_TLS_CERT`/`_KEY`, `SHINKEN_RPC_TLS_CERT`/`_KEY`/`_CA`, `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, `SHINKEN_DISCOVERY_ALLOWED_CIDRS` |
 | **OIDC / OAuth2 SSO** | `SHINKEN_OIDC_ISSUER_URL`, `SHINKEN_OIDC_CLIENT_ID`, `SHINKEN_OIDC_CLIENT_SECRET`, `SHINKEN_OIDC_REDIRECT_URL`, `SHINKEN_OIDC_ADMIN_GROUPS`, `SHINKEN_OIDC_OPERATOR_GROUPS`, `SHINKEN_OIDC_DEFAULT_ROLE`, `SHINKEN_OIDC_DISPLAY_NAME` |
 | **NSCA & Commands** | `SHINKEN_NSCA_ADDR`, `SHINKEN_NSCA_PASSWORD`, `SHINKEN_NSCA_ENCRYPTION`, `SHINKEN_NSCA_ALLOWED_CIDRS`, `SHINKEN_NSCA_TLS_CERT`/`_KEY`/`_CA`, `SHINKEN_COMMAND_FILE`, `SHINKEN_LIVESTATUS_ADDR` |

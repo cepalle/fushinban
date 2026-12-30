@@ -2245,3 +2245,78 @@ func TestBroker_ModulesClonePayloadAndFinalDrain(t *testing.T) {
 	cancel()
 	<-runDone
 }
+
+func TestBroker_ColdStartFetchesEarlyNotificationsOnlyWithoutCursor(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var sawColdStart []string
+	var mu sync.Mutex
+
+	initRaw, _ := json.Marshal(domain.InitialSyncPayload{
+		SchedulerName: "sched-cs",
+		Hosts:         []domain.HostStatus{{Name: "h-cs", State: domain.HostUp, Output: "OK", UpdatedAt: now}},
+	})
+	notifRaw, _ := json.Marshal(domain.NotificationLogEntry{
+		ObjectType: domain.ObjectHost, HostName: "h-cs", NotificationType: "PROBLEM", State: "DOWN", ContactName: "ops", Output: "cold alert", OccurredAt: now,
+	})
+	schedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cs := r.URL.Query().Get("cold_start")
+		after := r.URL.Query().Get("after")
+		mu.Lock()
+		sawColdStart = append(sawColdStart, after+":"+cs)
+		mu.Unlock()
+		if after == "0" && cs == "1" {
+			rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+				LastSeq:        2,
+				Reset:          true,
+				SchedulerEpoch: 1,
+				Broks: []domain.Brok{
+					{Seq: 1, Type: domain.BrokNotification, Source: "sched-cs", Timestamp: now, Payload: notifRaw},
+					{Seq: 2, Type: domain.BrokInitialSync, Source: "sched-cs", Timestamp: now, Payload: initRaw},
+				},
+			})
+			return
+		}
+		rpc.WriteJSON(w, http.StatusOK, rpc.BrokBatchResponse{
+			LastSeq:        2,
+			SchedulerEpoch: 1,
+		})
+	}))
+	defer schedSrv.Close()
+	sh, sp := testHostPort(t, schedSrv)
+	ep := rpc.PeerEndpoint{Name: "sched-cs", Role: domain.RoleScheduler, Address: sh, Port: sp, Active: true}
+
+	// 1. Fresh store (empty brok_cursors): sends cold_start=1 and persists early notification.
+	st1 := memory.New()
+	brk1 := mustNew(t, Options{Name: "brk-cs-1", Store: st1, RetentionInterval: -1, Logger: discard})
+	brk1.drainSchedulerBroks(context.Background(), ep)
+	notifs1, err := st1.ListNotifications(context.Background(), store.HistoryFilter{Limit: 10})
+	if err != nil || len(notifs1) != 1 || notifs1[0].Output != "cold alert" {
+		t.Fatalf("expected 1 persisted cold-start notification, got %+v err=%v", notifs1, err)
+	}
+	mu.Lock()
+	firstQuery := sawColdStart[0]
+	sawColdStart = nil
+	mu.Unlock()
+	if firstQuery != "0:1" {
+		t.Fatalf("expected cold-start query 0:1, got %q", firstQuery)
+	}
+
+	// 2. Restarted Broker with existing brok cursor: does NOT send cold_start=1 and does not duplicate.
+	st2 := memory.New()
+	if err := st2.SaveBrokCursor(context.Background(), store.BrokCursor{SchedulerName: "sched-cs", SchedulerEpoch: 1, LastSeq: 2, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	brk2 := mustNew(t, Options{Name: "brk-cs-2", Store: st2, RetentionInterval: -1, Logger: discard})
+	brk2.drainSchedulerBroks(context.Background(), ep)
+	mu.Lock()
+	secondQuery := sawColdStart[0]
+	mu.Unlock()
+	if secondQuery != "2:" {
+		t.Fatalf("expected resumed broker query 2:, got %q", secondQuery)
+	}
+	notifs2, err := st2.ListNotifications(context.Background(), store.HistoryFilter{Limit: 10})
+	if err != nil || len(notifs2) != 0 {
+		t.Fatalf("expected 0 notifications replayed for resumed broker, got %+v err=%v", notifs2, err)
+	}
+}

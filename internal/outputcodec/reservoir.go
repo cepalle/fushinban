@@ -5,6 +5,7 @@ package outputcodec
 import (
 	"crypto/sha256"
 	"time"
+	"unsafe"
 
 	"github.com/cepalle/shinken-go/internal/redact"
 )
@@ -26,6 +27,10 @@ func (c *Codec) RecordSample(familyKey, plaintext string) (samples [][]byte, sho
 	if familyKey == "" || len(plaintext) < MinCompressBytes {
 		return nil, false
 	}
+	// Fast pre-check before running regex redaction and SHA-256 on steady-state families.
+	if !c.NeedsSample(familyKey) {
+		return nil, false
+	}
 	redacted := redact.SecretOutputString(plaintext)
 	if len(redacted) < MinCompressBytes {
 		return nil, false
@@ -34,7 +39,7 @@ func (c *Codec) RecordSample(familyKey, plaintext string) (samples [][]byte, sho
 		redacted = redacted[:DefaultMaxRawDictBytes]
 	}
 
-	sum := sha256.Sum256([]byte(redacted))
+	sum := sha256.Sum256(unsafe.Slice(unsafe.StringData(redacted), len(redacted)))
 	now := time.Now()
 
 	c.mu.Lock()

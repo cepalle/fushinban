@@ -169,8 +169,13 @@ func (p *placement) resolvePools(c *CompiledConfig) func(realm string) *schedule
 			parents[child] = append(parents[child], parent)
 		}
 	}
+	servingCache := make(map[string]string, len(c.Realms)+1)
 	serving := func(realm string) string {
+		if cached, ok := servingCache[realm]; ok {
+			return cached
+		}
 		visited := map[string]bool{}
+		ans := c.DefaultRealm
 		for queue := []string{realm}; len(queue) > 0; queue = queue[1:] {
 			r := queue[0]
 			if visited[r] {
@@ -178,11 +183,13 @@ func (p *placement) resolvePools(c *CompiledConfig) func(realm string) *schedule
 			}
 			visited[r] = true
 			if len(byRealm[r]) > 0 {
-				return r
+				ans = r
+				break
 			}
 			queue = append(queue, parents[r]...)
 		}
-		return c.DefaultRealm
+		servingCache[realm] = ans
+		return ans
 	}
 	pools := make(map[string]*schedulerPool) // by realm of the Schedulers
 	return func(realm string) *schedulerPool {
@@ -203,44 +210,57 @@ func (p *placement) resolvePools(c *CompiledConfig) func(realm string) *schedule
 // groupHosts links the hosts that depend on each other through parents, dependencies or
 // business rules, and returns the function that gives the root of the group of a host.
 func (p *placement) groupHosts(c *CompiledConfig, poolOf func(string) *schedulerPool) func(string) string {
-	pools := make(map[string]*schedulerPool, len(p.hostNames))
-	up := make(map[string]string, len(p.hostNames))
-	for _, name := range p.hostNames {
-		pools[name] = poolOf(c.Hosts[name].Realm)
-		up[name] = name
+	n := len(p.hostNames)
+	hostIdx := make(map[string]int, n)
+	pools := make([]*schedulerPool, n)
+	up := make([]int, n)
+	for i, name := range p.hostNames {
+		hostIdx[name] = i
+		pools[i] = poolOf(c.Hosts[name].Realm)
+		up[i] = i
 	}
-	root := func(x string) string {
+	rootIdx := func(x int) int {
 		for up[x] != x {
 			up[x] = up[up[x]]
 			x = up[x]
 		}
 		return x
 	}
-	link := func(object, host, needed string) {
-		if host == needed || pools[host] == nil || pools[needed] == nil {
+	link := func(objectFn func() string, host, needed string) {
+		if host == needed {
 			return
 		}
-		if pools[host] != pools[needed] {
+		hi, okH := hostIdx[host]
+		ni, okN := hostIdx[needed]
+		if !okH || !okN || pools[hi] == nil || pools[ni] == nil {
+			return
+		}
+		if pools[hi] != pools[ni] {
+			object := objectFn()
 			if known, ok := p.split[object]; !ok || needed < known {
 				p.split[object] = needed
 			}
 			return
 		}
-		a, b := root(host), root(needed)
+		a, b := rootIdx(hi), rootIdx(ni)
 		up[max(a, b)] = min(a, b)
 	}
 
 	for _, name := range p.hostNames {
+		hName := name
 		for _, parent := range c.Hosts[name].Parents {
-			link("host:"+name, name, parent)
+			link(func() string { return "host:" + hName }, hName, parent)
 		}
 	}
 	for _, hd := range c.HostDeps {
-		link(fmt.Sprintf("hostdependency:%s->%s", hd.HostName, hd.DependentHostName), hd.DependentHostName, hd.HostName)
+		hdCopy := hd
+		link(func() string { return fmt.Sprintf("hostdependency:%s->%s", hdCopy.HostName, hdCopy.DependentHostName) }, hdCopy.DependentHostName, hdCopy.HostName)
 	}
 	for _, sd := range c.ServiceDeps {
-		link(fmt.Sprintf("servicedependency:%s/%s->%s/%s", sd.HostName, sd.ServiceDescription, sd.DependentHostName, sd.DependentServiceDescription),
-			sd.DependentHostName, sd.HostName)
+		sdCopy := sd
+		link(func() string {
+			return fmt.Sprintf("servicedependency:%s/%s->%s/%s", sdCopy.HostName, sdCopy.ServiceDescription, sdCopy.DependentHostName, sdCopy.DependentServiceDescription)
+		}, sdCopy.DependentHostName, sdCopy.HostName)
 	}
 	for _, svc := range c.Services {
 		if strings.TrimSpace(svc.BPRule) == "" {
@@ -250,19 +270,26 @@ func (p *placement) groupHosts(c *CompiledConfig, poolOf func(string) *scheduler
 		if err != nil {
 			continue
 		}
+		svcKey := svc.Key()
+		svcObj := func() string { return "service:" + svcKey.String() }
 		for pattern := range ruleHosts(rule) {
 			if !strings.ContainsAny(pattern, "*?") {
-				link("service:"+svc.Key().String(), svc.HostName, pattern)
+				link(svcObj, svc.HostName, pattern)
 				continue
 			}
 			for _, name := range p.hostNames {
 				if bprule.MatchGlob(pattern, name) {
-					link("service:"+svc.Key().String(), svc.HostName, name)
+					link(svcObj, svc.HostName, name)
 				}
 			}
 		}
 	}
-	return root
+	return func(x string) string {
+		if idx, ok := hostIdx[x]; ok {
+			return p.hostNames[rootIdx(idx)]
+		}
+		return x
+	}
 }
 
 // ruleHosts yields the host names and patterns a business rule refers to.

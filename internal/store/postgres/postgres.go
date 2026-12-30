@@ -396,6 +396,26 @@ func sanitizeNonFiniteValue(v any) (any, bool) {
 type execFunc func(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 
 func mustJSON(v any, empty string) string {
+	switch x := v.(type) {
+	case nil:
+		return empty
+	case []string:
+		if len(x) == 0 {
+			return empty
+		}
+	case []int:
+		if len(x) == 0 {
+			return empty
+		}
+	case []domain.PerfMetric:
+		if len(x) == 0 {
+			return empty
+		}
+	case map[string]string:
+		if len(x) == 0 {
+			return empty
+		}
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		if sanitized, changed := sanitizeNonFiniteValue(v); changed {

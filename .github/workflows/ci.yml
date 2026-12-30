@@ -244,6 +244,11 @@ jobs:
             --set networkPolicy.enabled=true \
             --set receiver.nsca.enabled=true \
             --set receiver.nsca.password=prod-nsca-pass-strong-123456 \
+            --set 'poller.extraEnvFrom[0].secretRef.name=shinken-cloud' \
+            --set 'poller.extraVolumes[0].name=gcp-key' \
+            --set 'poller.extraVolumes[0].secret.secretName=shinken-gcp-key' \
+            --set 'poller.extraVolumeMounts[0].name=gcp-key' \
+            --set 'poller.extraVolumeMounts[0].mountPath=/etc/shinken/gcp' \
             > /tmp/rendered-strict-prod.yaml
           test -s /tmp/rendered-strict-prod.yaml
 

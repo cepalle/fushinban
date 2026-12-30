@@ -1,0 +1,7 @@
+{
+  "name": "cloud-gcp",
+  "version": "1.0.0",
+  "description": "Google Cloud: provider incidents, Compute Engine, Cloud SQL, Cloud Storage and Cloud Monitoring metrics.",
+  "category": "cloud",
+  "tags": ["gcp", "google", "cloud", "gce", "cloudsql", "gcs", "monitoring"]
+}

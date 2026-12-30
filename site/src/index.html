@@ -306,7 +306,7 @@ go run ./cmd/shinken all-in-one --config-dir ./configs/demo --api-addr :8090 --l
       <section class="section" id="packs">
         <div class="container">
           <div class="section-header">
-            <h2 data-i18n="packs_title">Six monitoring packs included</h2>
+            <h2 data-i18n="packs_title">Twelve monitoring packs included</h2>
             <p data-i18n="packs_sub">Install one from the Web Console or with <code>shinken packs install</code>, and add your own with <code>--packs-dir</code>.</p>
           </div>
           <div class="docs-table-wrap">
@@ -315,10 +315,16 @@ go run ./cmd/shinken all-in-one --config-dir ./configs/demo --api-addr :8090 --l
               <tbody>
                 <tr><td><code>linux</code></td><td data-i18n="pack_linux">Reachability, SSH, CPU, memory and disks through NRPE</td></tr>
                 <tr><td><code>http</code></td><td data-i18n="pack_http">HTTP and HTTPS status and latency, certificate expiry, slow-response trigger</td></tr>
-                <tr><td><code>postgresql</code></td><td data-i18n="pack_postgresql">Port, connection pool and replication lag</td></tr>
-                <tr><td><code>redis</code></td><td data-i18n="pack_redis">Latency, memory and clients</td></tr>
+                <tr><td><code>postgresql</code></td><td data-i18n="pack_postgresql">Availability, connections, replication lag and long transactions</td></tr>
+                <tr><td><code>redis</code></td><td data-i18n="pack_redis">Latency, connections, memory and persistence</td></tr>
                 <tr><td><code>kubernetes</code></td><td data-i18n="pack_kubernetes">API server health and certificate expiry</td></tr>
                 <tr><td><code>snmp-network</code></td><td data-i18n="pack_snmp_network">Uptime, interfaces and CPU of network devices, over SNMP</td></tr>
+                <tr><td><code>cloud-aws</code></td><td data-i18n="pack_cloud_aws">Account access, EC2, RDS, S3 and CloudWatch metrics</td></tr>
+                <tr><td><code>cloud-gcp</code></td><td data-i18n="pack_cloud_gcp">Provider incidents, Compute Engine, Cloud SQL, Cloud Storage and metrics</td></tr>
+                <tr><td><code>cloud-ovh</code></td><td data-i18n="pack_cloud_ovh">Provider incidents, Public Cloud, dedicated servers, VPS and domain expiry</td></tr>
+                <tr><td><code>cloud-azure</code></td><td data-i18n="pack_cloud_azure">Resource health, virtual machines, AKS and metrics</td></tr>
+                <tr><td><code>cloud-scaleway</code></td><td data-i18n="pack_cloud_scaleway">Provider incidents, Instances, databases and Kapsule</td></tr>
+                <tr><td><code>cloud-cloudflare</code></td><td data-i18n="pack_cloud_cloudflare">Provider incidents, API token, zones and Load Balancer pools</td></tr>
               </tbody>
             </table>
           </div>

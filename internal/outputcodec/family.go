@@ -35,27 +35,55 @@ func FamilyKeyForRealm(realm, objectType, checkCommand, serviceDesc string) stri
 	if sp := strings.IndexAny(cmd, " \t"); sp >= 0 {
 		cmd = cmd[:sp]
 	}
-	cmd = strings.ToLower(strings.TrimSpace(baseName(cmd)))
-	normDesc := strings.ToLower(strings.TrimSpace(serviceDesc))
-	normObj := strings.ToLower(strings.TrimSpace(objectType))
+	cmd = strings.ToLower(baseName(cmd))
 
-	var key string
-	if isGenericWrapper(cmd) {
-		if normObj == "host" {
-			key = "host:" + cmd
-		} else {
-			key = "svc:" + cmd + ":" + normDesc
+	var buf [maxFamilyKeyBytes]byte
+	n := 0
+	appendTrunc := func(s string) {
+		rem := len(buf) - n
+		if rem <= 0 {
+			return
 		}
-	} else {
-		key = "cmd:" + cmd
+		if len(s) > rem {
+			s = s[:rem]
+		}
+		n += copy(buf[n:], s)
 	}
+
 	normRealm := strings.ToLower(strings.TrimSpace(realm))
 	if normRealm != "" && normRealm != "all" {
 		normRealm = truncateUTF8Bytes(normRealm, maxRealmKeyBytes)
-		key = "r:" + normRealm + ":" + key
+		appendTrunc("r:")
+		appendTrunc(normRealm)
+		appendTrunc(":")
 	}
-	key = strings.ToValidUTF8(key, "")
-	return truncateUTF8Bytes(key, maxFamilyKeyBytes)
+
+	if isGenericWrapper(cmd) {
+		normObj := strings.ToLower(strings.TrimSpace(objectType))
+		if normObj == "host" {
+			appendTrunc("host:")
+			appendTrunc(cmd)
+		} else {
+			normDesc := strings.ToLower(strings.TrimSpace(serviceDesc))
+			appendTrunc("svc:")
+			appendTrunc(cmd)
+			appendTrunc(":")
+			appendTrunc(normDesc)
+		}
+	} else {
+		appendTrunc("cmd:")
+		appendTrunc(cmd)
+	}
+
+	raw := buf[:n]
+	if !utf8.Valid(raw) {
+		key := strings.ToValidUTF8(string(raw), "")
+		return truncateUTF8Bytes(key, maxFamilyKeyBytes)
+	}
+	if n == maxFamilyKeyBytes {
+		return truncateUTF8Bytes(string(raw), maxFamilyKeyBytes)
+	}
+	return string(raw)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

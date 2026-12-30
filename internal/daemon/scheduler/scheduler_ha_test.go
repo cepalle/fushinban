@@ -903,7 +903,7 @@ func TestScheduler_ReloadPreservesNextCheck_MultiRealmNonStarvation_RemoveAck_An
 	futureDue := clk.Now().Add(4 * time.Minute)
 	s.mu.Lock()
 	s.hosts["us-0000"].NextCheck = &futureDue
-	s.removeScheduledItemLocked(checkItemKey(domain.ObjectHost, "us-0000", ""))
+	s.removeScheduledItemLocked(makeCheckKey(domain.ObjectHost, "us-0000", ""))
 	s.scheduleItemLocked(domain.ObjectHost, "us-0000", "", "US", futureDue, false)
 	s.mu.Unlock()
 
@@ -1034,5 +1034,65 @@ func TestScheduler_AckStickyAndInitialSyncLinearizableOffLockMarshal(t *testing.
 	}
 	if !syncBatch.Reset || len(syncBatch.Broks) != 1 || syncBatch.LastSeq != syncBatch.Broks[0].Seq {
 		t.Fatalf("unexpected sync batch: %+v", syncBatch)
+	}
+}
+
+func TestScheduler_FetchBroksColdStartIncludesEarlyAppendOnly(t *testing.T) {
+	base := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFake(base)
+	s, err := New(Options{
+		Name:     "sched-cold",
+		Clock:    clk,
+		MaxBroks: 64,
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := s.ApplyConfig(rpc.PushConfigRequest{
+		ConfigHash:     "cfg-cold",
+		Active:         true,
+		LeaderEpoch:    1,
+		SchedulerEpoch: 1,
+		Slice: &domain.RealmConfigSlice{
+			Realm: "All",
+			Hosts: []domain.Host{{Name: "h1", Address: "10.0.0.1", MaxCheckAttempts: 1, ActiveChecksEnabled: true, NotificationsEnabled: true, Realm: "All"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	commit := s.beginBrokCommitLocked([]pendingBrok{
+		{typ: domain.BrokNotification, ts: base, payload: domain.NotificationLogEntry{
+			ObjectType: domain.ObjectHost, HostName: "h1", NotificationType: "PROBLEM", State: "DOWN", ContactName: "ops", Output: "early alert", OccurredAt: base,
+		}},
+		{typ: domain.BrokStateHistory, ts: base, payload: domain.StateHistoryEntry{
+			ObjectType: domain.ObjectHost, HostName: "h1", State: "DOWN", StateType: domain.StateHard, Attempt: 1, Output: "down", OccurredAt: base,
+		}},
+	})
+	s.mu.Unlock()
+	s.finishBrokCommit(commit)
+
+	// Standard FetchBroks(0) must keep returning ONLY 1 clean BrokInitialSync.
+	regular := s.FetchBroks(0, 100)
+	if !regular.Reset || len(regular.Broks) != 1 || regular.Broks[0].Type != domain.BrokInitialSync {
+		t.Fatalf("expected FetchBroks(0) to return 1 BrokInitialSync, got %+v", regular)
+	}
+
+	// Cold-start fetch includes early append-only broks first, then BrokInitialSync at LastSeq.
+	cold := s.FetchBroksColdStart(100)
+	if !cold.Reset || len(cold.Broks) != 3 {
+		t.Fatalf("expected 3 broks (notif, state, initial_sync), got %d", len(cold.Broks))
+	}
+	if cold.Broks[0].Type != domain.BrokNotification || cold.Broks[1].Type != domain.BrokStateHistory || cold.Broks[2].Type != domain.BrokInitialSync {
+		t.Fatalf("unexpected cold start brok order: %s, %s, %s", cold.Broks[0].Type, cold.Broks[1].Type, cold.Broks[2].Type)
+	}
+	if cold.Broks[2].Seq != cold.LastSeq || cold.Broks[0].Seq > cold.LastSeq || cold.Broks[1].Seq > cold.LastSeq {
+		t.Fatalf("unexpected cold start seqs: b0=%d b1=%d b2=%d last=%d", cold.Broks[0].Seq, cold.Broks[1].Seq, cold.Broks[2].Seq, cold.LastSeq)
+	}
+	// Limit=2 preserves newest early brok + BrokInitialSync.
+	limited := s.FetchBroksColdStart(2)
+	if len(limited.Broks) != 2 || limited.Broks[0].Type != domain.BrokStateHistory || limited.Broks[1].Type != domain.BrokInitialSync {
+		t.Fatalf("expected limit=2 to retain newest early brok + initial_sync, got %+v", limited.Broks)
 	}
 }

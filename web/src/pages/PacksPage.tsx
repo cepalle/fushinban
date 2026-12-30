@@ -31,6 +31,7 @@ const categoryStyles: Record<string, string> = {
   container: 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300',
   kubernetes: 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300',
   orchestration: 'border-cyan-500/35 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300',
+  cloud: 'border-teal-500/35 bg-teal-500/10 text-teal-700 dark:text-teal-300',
 };
 
 function categoryClass(category: string): string {

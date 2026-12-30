@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type React from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -93,13 +93,43 @@ const StreamStatusPill: React.FC<{ override?: StreamStatus }> = ({ override }) =
   );
 };
 
+const StorageBackendLabel: React.FC = memo(() => {
+  const fallbackInterval = useFallbackRefetchInterval(15_000);
+  const { data: overview, isError: overviewError } = useQuery({
+    queryKey: queryKeys.overview,
+    queryFn: api.overview,
+    refetchInterval: fallbackInterval,
+    staleTime: 10_000,
+  });
+  const storageBackend = overviewError
+    ? 'API unreachable'
+    : overview?.storage_backend || 'Storage Connected';
+
+  return (
+    <div
+      className={`flex items-center gap-2 px-2 py-1 ${
+        overviewError ? 'text-amber-600 dark:text-amber-400' : ''
+      }`}
+      data-testid="storage-backend-label"
+      role={overviewError ? 'status' : undefined}
+    >
+      <Database
+        className={`h-3.5 w-3.5 shrink-0 ${
+          overviewError ? 'text-amber-500' : 'text-emerald-500'
+        }`}
+        aria-hidden="true"
+      />
+      <span className="truncate font-mono">{storageBackend}</span>
+    </div>
+  );
+});
+
 export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
   const location = useLocation();
   const [dark, setDark] = useState<boolean>(resolveInitialDarkTheme);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
-  const fallbackInterval = useFallbackRefetchInterval(15_000);
   const prevPathRef = useRef(location.pathname);
   const mobileDrawerRef = useRef<HTMLDivElement | null>(null);
   const aboutModalRef = useRef<HTMLDivElement | null>(null);
@@ -109,13 +139,6 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
 
   useFocusTrap(mobileDrawerRef, mobileNavOpen, closeMobileNav);
   useFocusTrap(aboutModalRef, aboutOpen, closeAbout);
-
-  const { data: overview, isError: overviewError } = useQuery({
-    queryKey: queryKeys.overview,
-    queryFn: api.overview,
-    refetchInterval: fallbackInterval,
-    staleTime: 10_000,
-  });
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
@@ -148,10 +171,6 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       ? [{ to: '/users', label: 'Users & RBAC', icon: Users, end: false }]
       : []),
   ];
-
-  const storageBackend = overviewError
-    ? 'API unreachable'
-    : overview?.storage_backend || 'Storage Connected';
 
   const renderSidebarBody = (onNavigate?: () => void) => (
     <>
@@ -201,21 +220,7 @@ export const Layout: React.FC<Props> = ({ user, onLogout, streamStatus }) => {
       </nav>
 
       <div className="border-t border-slate-200 dark:border-slate-800 p-3 text-xs text-slate-500 dark:text-slate-400">
-        <div
-          className={`flex items-center gap-2 px-2 py-1 ${
-            overviewError ? 'text-amber-600 dark:text-amber-400' : ''
-          }`}
-          data-testid="storage-backend-label"
-          role={overviewError ? 'status' : undefined}
-        >
-          <Database
-            className={`h-3.5 w-3.5 shrink-0 ${
-              overviewError ? 'text-amber-500' : 'text-emerald-500'
-            }`}
-            aria-hidden="true"
-          />
-          <span className="truncate font-mono">{storageBackend}</span>
-        </div>
+        <StorageBackendLabel />
       </div>
     </>
   );

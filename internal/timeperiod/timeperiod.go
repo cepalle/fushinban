@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -344,60 +345,207 @@ func parseGenericDay(tok string) (int, error) {
 	return day, nil
 }
 
+type civilDate struct {
+	year  int
+	month time.Month
+	day   int
+}
+
+type excBucket struct {
+	kind domain.DateExceptionKind
+	excs []domain.DateException
+}
+
+type activeMinuteCache struct {
+	unixMin int64
+	loc     *time.Location
+	active  bool
+}
+
+type nextValidCache struct {
+	unixMin int64
+	loc     *time.Location
+	next    time.Time
+	ok      bool
+}
+
+type compiledPeriod struct {
+	tp             domain.TimePeriod
+	weekdays       [7][]domain.TimeRange
+	alwaysActive   bool
+	missingExclude bool
+	exactDateMap   map[civilDate][]domain.TimeRange
+	excBuckets     []excBucket
+	hasOtherExc    bool
+	exclude        []*compiledPeriod
+	lastActive     atomic.Pointer[activeMinuteCache]
+	lastNext       atomic.Pointer[nextValidCache]
+}
+
+func floorDiv60(sec int64) int64 {
+	if sec >= 0 {
+		return sec / 60
+	}
+	return (sec - 59) / 60
+}
+
+func coversFullDay(ranges []domain.TimeRange) bool {
+	if len(ranges) == 0 {
+		return false
+	}
+	covered := 0
+	for {
+		progressed := false
+		for _, r := range ranges {
+			if r.StartMin <= covered && r.EndMin > covered {
+				covered = r.EndMin
+				progressed = true
+				if covered >= 24*60 {
+					return true
+				}
+			}
+		}
+		if !progressed {
+			return false
+		}
+	}
+}
+
 // Evaluator evaluates compiled timeperiods with exclusion cycle protection.
 type Evaluator struct {
-	periods map[string]domain.TimePeriod
+	periods  map[string]domain.TimePeriod
+	compiled map[string]*compiledPeriod
 }
 
 // NewEvaluator builds an Evaluator from a slice of TimePeriods.
 func NewEvaluator(periods []domain.TimePeriod) *Evaluator {
 	m := make(map[string]domain.TimePeriod, len(periods))
+	cm := make(map[string]*compiledPeriod, len(periods))
 	for _, tp := range periods {
 		m[tp.Name] = tp
+		cp := &compiledPeriod{
+			tp: tp,
+		}
+		allFull := len(tp.Exclude) == 0 && len(tp.Exceptions) == 0
+		for wd := range 7 {
+			ranges := tp.Weekdays[time.Weekday(wd)]
+			cp.weekdays[wd] = ranges
+			if allFull && !coversFullDay(ranges) {
+				allFull = false
+			}
+		}
+		cp.alwaysActive = allFull
+		if len(tp.Exceptions) > 0 {
+			for _, kind := range exceptionSpecificity {
+				var bucket []domain.DateException
+				for _, exc := range tp.Exceptions {
+					if exc.Kind != kind {
+						continue
+					}
+					if kind == domain.DateExceptionExactDate && exc.SkipInterval == 0 {
+						if cp.exactDateMap == nil {
+							cp.exactDateMap = make(map[civilDate][]domain.TimeRange)
+						}
+						key := civilDate{year: exc.Year, month: exc.Month, day: exc.Day}
+						cp.exactDateMap[key] = append(cp.exactDateMap[key], exc.Ranges...)
+						continue
+					}
+					bucket = append(bucket, exc)
+				}
+				if len(bucket) > 0 {
+					cp.excBuckets = append(cp.excBuckets, excBucket{kind: kind, excs: bucket})
+					cp.hasOtherExc = true
+				}
+			}
+		}
+		cm[tp.Name] = cp
 	}
-	return &Evaluator{periods: m}
+	for _, cp := range cm {
+		if len(cp.tp.Exclude) > 0 {
+			cp.exclude = make([]*compiledPeriod, 0, len(cp.tp.Exclude))
+			for _, ex := range cp.tp.Exclude {
+				sub, ok := cm[ex]
+				if !ok {
+					cp.missingExclude = true
+					break
+				}
+				cp.exclude = append(cp.exclude, sub)
+			}
+		}
+	}
+	return &Evaluator{periods: m, compiled: cm}
 }
 
-// IsActive reports whether periodName covers timestamp t using a zero-alloc
-// stack cycle guard for shallow lookups and lazy per-call memoization for
+// IsActive reports whether periodName covers timestamp t using a lock-free minute cache,
+// zero-alloc stack cycle guard for shallow lookups, and lazy per-call memoization for
 // nested/diamond exclusion DAGs.
 func (e *Evaluator) IsActive(periodName string, t time.Time) bool {
 	if periodName == "" || e == nil {
 		return true
 	}
+	cp, ok := e.compiled[periodName]
+	if !ok {
+		return true
+	}
+	if cp.alwaysActive {
+		return true
+	}
+	if cp.missingExclude {
+		return false
+	}
+	unixMin := floorDiv60(t.Unix())
+	loc := t.Location()
+	if c := cp.lastActive.Load(); c != nil && c.unixMin == unixMin && c.loc == loc {
+		return c.active
+	}
 	var stackBuf [8]string
 	var memo map[string]bool
 	var hitCycle bool
-	return e.isActive(periodName, t, stackBuf[:0], &memo, &hitCycle)
+	res := e.isActiveCompiled(cp, t, stackBuf[:0], &memo, &hitCycle)
+	if !hitCycle {
+		cp.lastActive.Store(&activeMinuteCache{unixMin: unixMin, loc: loc, active: res})
+	}
+	return res
 }
 
 func (e *Evaluator) isActive(periodName string, t time.Time, visited []string, memo *map[string]bool, hitCycle *bool) bool {
+	cp, ok := e.compiled[periodName]
+	if !ok {
+		return true
+	}
+	return e.isActiveCompiled(cp, t, visited, memo, hitCycle)
+}
+
+func (e *Evaluator) isActiveCompiled(cp *compiledPeriod, t time.Time, visited []string, memo *map[string]bool, hitCycle *bool) bool {
+	if cp.alwaysActive {
+		return true
+	}
+	periodName := cp.tp.Name
 	for _, v := range visited {
 		if v == periodName {
 			*hitCycle = true
 			return false
 		}
 	}
+	if cp.missingExclude {
+		return false
+	}
 	if memo != nil && *memo != nil {
 		if res, ok := (*memo)[periodName]; ok {
 			return res
 		}
 	}
-	tp, ok := e.periods[periodName]
-	if !ok {
-		return true
-	}
 	visited = append(visited, periodName)
 
 	// Lazily allocate memo map only for nested exclusions to keep flat checks zero-alloc.
-	if memo != nil && *memo == nil && len(tp.Exclude) > 0 && len(visited) >= 2 {
-		*memo = make(map[string]bool, len(e.periods))
+	if memo != nil && *memo == nil && len(cp.exclude) > 0 && len(visited) >= 2 {
+		*memo = make(map[string]bool, len(e.compiled))
 	}
 
 	subCycle := false
 	// Excluded timeperiods take precedence.
-	for _, ex := range tp.Exclude {
-		if e.isActive(ex, t, visited, memo, &subCycle) {
+	for _, ex := range cp.exclude {
+		if e.isActiveCompiled(ex, t, visited, memo, &subCycle) {
 			if !subCycle && memo != nil && *memo != nil {
 				(*memo)[periodName] = false
 			}
@@ -408,8 +556,9 @@ func (e *Evaluator) isActive(periodName string, t time.Time, visited []string, m
 		}
 	}
 
-	minOfDay := t.Hour()*60 + t.Minute()
-	ranges := dayRangesFor(tp, t)
+	h, m, _ := t.Clock()
+	minOfDay := h*60 + m
+	ranges := dayRangesForCompiled(cp, t)
 	res := inRanges(minOfDay, ranges)
 	if !subCycle && memo != nil && *memo != nil {
 		(*memo)[periodName] = res
@@ -431,10 +580,35 @@ var exceptionSpecificity = [8]domain.DateExceptionKind{
 	domain.DateExceptionDayRange,
 }
 
+func dayRangesForCompiled(cp *compiledPeriod, t time.Time) []domain.TimeRange {
+	if cp.exactDateMap != nil {
+		y, mon, d := t.Date()
+		if ranges, ok := cp.exactDateMap[civilDate{year: y, month: mon, day: d}]; ok {
+			return ranges
+		}
+	}
+	if cp.hasOtherExc {
+		for i := range cp.excBuckets {
+			b := &cp.excBuckets[i]
+			var matched []domain.TimeRange
+			found := false
+			for _, exc := range b.excs {
+				if !matchesException(exc, t) {
+					continue
+				}
+				found = true
+				matched = append(matched, exc.Ranges...)
+			}
+			if found {
+				return matched
+			}
+		}
+	}
+	return cp.weekdays[t.Weekday()]
+}
+
 func dayRangesFor(tp domain.TimePeriod, t time.Time) []domain.TimeRange {
 	if len(tp.Exceptions) > 0 {
-		// Date exceptions override weekday definitions when matching the calendar date.
-		// Nagios specificity: exact date/range > month-day/range > nth-weekday > generic day.
 		for _, kind := range exceptionSpecificity {
 			var matched []domain.TimeRange
 			found := false
@@ -461,24 +635,35 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 	if t.Before(after) {
 		t = t.Add(time.Minute)
 	}
-	if e.IsActive(periodName, t) {
+	if periodName == "" || e == nil {
 		return t, true
 	}
-	tp, ok := e.periods[periodName]
+	cp, ok := e.compiled[periodName]
 	if !ok {
 		return t, true
 	}
-	// A missing excluded period evaluates as active (fail-closed) and permanently blocks tp.
-	for _, ex := range tp.Exclude {
-		if _, exists := e.periods[ex]; !exists {
-			return time.Time{}, false
-		}
+	if cp.alwaysActive {
+		return t, true
 	}
+	if cp.missingExclude {
+		return time.Time{}, false
+	}
+	unixMin := floorDiv60(t.Unix())
+	loc := t.Location()
+	if c := cp.lastNext.Load(); c != nil && c.unixMin == unixMin && c.loc == loc {
+		return c.next, c.ok
+	}
+	if e.IsActive(periodName, t) {
+		cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, next: t, ok: true})
+		return t, true
+	}
+	tp := cp.tp
 	limit := t.Add(366 * 24 * time.Hour)
 	cur := t.Add(time.Minute)
 	for cur.Before(limit) {
-		ranges := dayRangesFor(tp, cur)
-		minOfDay := cur.Hour()*60 + cur.Minute()
+		ranges := dayRangesForCompiled(cp, cur)
+		h, m, _ := cur.Clock()
+		minOfDay := h*60 + m
 
 		// Find the earliest minute >= minOfDay covered by today's ranges.
 		bestStart := 24 * 60
@@ -514,6 +699,7 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 		}
 
 		if e.IsActive(periodName, cur) {
+			cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, next: cur, ok: true})
 			return cur, true
 		}
 
@@ -524,6 +710,7 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 		var hitCycle bool
 		next, permanent := e.nextAfterExclusion(tp, cur, stackBuf[:0], &activeMemo, &endMemo, &hitCycle)
 		if permanent {
+			cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, ok: false})
 			return time.Time{}, false
 		}
 		if !next.After(cur) {
@@ -531,6 +718,7 @@ func (e *Evaluator) NextValidTime(periodName string, after time.Time) (time.Time
 		}
 		cur = next
 	}
+	cp.lastNext.Store(&nextValidCache{unixMin: unixMin, loc: loc, ok: false})
 	return time.Time{}, false
 }
 

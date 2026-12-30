@@ -1,0 +1,7 @@
+{
+  "name": "cloud-cloudflare",
+  "version": "1.0.0",
+  "description": "Cloudflare: provider incidents, API token, zones and Load Balancer pools.",
+  "category": "cloud",
+  "tags": ["cloudflare", "cloud", "cdn", "dns", "waf", "loadbalancer"]
+}

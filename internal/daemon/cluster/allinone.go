@@ -55,6 +55,7 @@ type AllInOneOptions struct {
 	AllowExternalPlugins       bool
 	AllowedPluginDir           string
 	AllowLoopbackProbes        bool
+	ReadOnlyConfig             bool
 	NotifierNetPolicy          *netguard.Policy
 	SuppressImpactAlerts       bool
 	DisableOutputMutualization bool
@@ -206,6 +207,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		HeartbeatInterval: 2 * time.Second,
 		MaxMissed:         3,
 		Satellites:        sats,
+		ReadOnlyConfig:    opts.ReadOnlyConfig,
 		SingleInstance:    true,
 		Store:             opts.Store,
 		Logger:            opts.Logger,

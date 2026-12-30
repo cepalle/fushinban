@@ -74,6 +74,7 @@ var rpcReqBufPool = sync.Pool{
 }
 
 func newPooledTransport(timeout time.Duration) *http.Transport {
+	_ = timeout // Per-call deadlines are enforced by ctx in doJSONWithOptions.
 	return &http.Transport{
 		DialContext: (&net.Dialer{
 			Timeout:   3 * time.Second,
@@ -82,12 +83,31 @@ func newPooledTransport(timeout time.Duration) *http.Transport {
 		MaxIdleConns:          1024,
 		MaxIdleConnsPerHost:   256,
 		MaxConnsPerHost:       512,
-		IdleConnTimeout:       90 * time.Second,
+		IdleConnTimeout:       45 * time.Second,
 		TLSHandshakeTimeout:   5 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-		ResponseHeaderTimeout: timeout,
+		ReadBufferSize:        32 << 10,
+		WriteBufferSize:       32 << 10,
+		DisableCompression:    true,
 		ForceAttemptHTTP2:     true,
 	}
+}
+
+// pooledBodyReader returns reqBuf to rpcReqBufPool only after net/http invokes Close
+// (safe on both HTTP/1.1 and HTTP/2, including early responses and canceled requests).
+type pooledBodyReader struct {
+	r    *bytes.Reader
+	buf  *bytes.Buffer
+	once sync.Once
+}
+
+func (p *pooledBodyReader) Read(b []byte) (int, error) { return p.r.Read(b) }
+func (p *pooledBodyReader) Close() error {
+	p.once.Do(func() {
+		recycleReqBuf(p.buf)
+		p.buf = nil
+	})
+	return nil
 }
 
 // ClientOptions configures an RPC Client including optional TLS, role header, and gzip compression.
@@ -278,6 +298,19 @@ func (c *Client) FetchBroks(ctx context.Context, baseURL string, after uint64, l
 	return out, err
 }
 
+// FetchBroksColdStart requests an initial sync accompanied by early append-only broks
+// still present in the Scheduler's ring buffer (used only when no durable brok cursor exists).
+func (c *Client) FetchBroksColdStart(ctx context.Context, baseURL string, limit int) (BrokBatchResponse, error) {
+	var out BrokBatchResponse
+	u := fmt.Sprintf("%s?after=0&limit=%d&cold_start=1", joinURL(baseURL, "/rpc/broks"), limit)
+	var headers map[string]string
+	if !c.disableOutputSidecar {
+		headers = map[string]string{CapabilitiesHeader: CapabilityOutputSidecar}
+	}
+	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, largeRPCResponseBytes, false)
+	return out, err
+}
+
 func (c *Client) SendCommand(ctx context.Context, baseURL string, cmd domain.ExternalCommand) error {
 	return c.doJSON(ctx, http.MethodPost, joinURL(baseURL, "/rpc/command"), cmd, nil)
 }
@@ -427,17 +460,17 @@ func (c *Client) encodeRequestBody(body any, gzipRequests bool, gzipMinBytes int
 	return bytes.NewReader(buf.Bytes()), buf, false, nil
 }
 
-func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes int64) (drainErr error, err error) {
+func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes int64) error {
 	if dst == nil {
 		// Drain body so net/http reuses the persistent keep-alive TCP socket.
-		_, drainErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return drainErr, nil
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) //nolint:errcheck // best-effort keep-alive drain
+		return nil
 	}
 	var respReader io.Reader = resp.Body
 	if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
 		gz, gzErr := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes))
 		if gzErr != nil {
-			return nil, fmt.Errorf("decode gzip rpc response from %s: %w", url, gzErr)
+			return fmt.Errorf("decode gzip rpc response from %s: %w", url, gzErr)
 		}
 		defer releaseGzipReader(gz)
 		respReader = gz
@@ -445,12 +478,12 @@ func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes i
 	dec := json.NewDecoder(io.LimitReader(respReader, maxRespBytes))
 	if decErr := dec.Decode(dst); decErr != nil {
 		if errors.Is(decErr, io.EOF) {
-			return nil, fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
+			return fmt.Errorf("decode rpc response from %s: %w", url, io.ErrUnexpectedEOF)
 		}
-		return nil, fmt.Errorf("decode rpc response from %s: %w", url, decErr)
+		return fmt.Errorf("decode rpc response from %s: %w", url, decErr)
 	}
-	_, drainErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-	return drainErr, nil
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)) //nolint:errcheck // best-effort keep-alive drain
+	return nil
 }
 
 func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body any, dst any, extraHeaders map[string]string, maxRespBytes int64, allowNotModified bool) (respETag string, notModified bool, err error) {
@@ -483,16 +516,31 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 	}
 	reqBuf = buf
 
-	req, err := http.NewRequestWithContext(ctx, method, url, reader)
+	var bodyReader io.Reader
+	if reqBuf != nil {
+		bodyReader = &pooledBodyReader{r: bytes.NewReader(reqBuf.Bytes()), buf: reqBuf}
+	} else {
+		bodyReader = reader
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
 	if err != nil {
+		if reqBuf != nil {
+			recycleReqBuf(reqBuf)
+		}
 		return "", false, err
 	}
 	if reqBuf != nil {
+		req.ContentLength = int64(reqBuf.Len())
 		// Prevent http.Transport/Client from retaining or replaying the pooled
 		// buffer via GetBody on redirects or transport retries.
 		req.GetBody = nil
+		// Ownership transferred to pooledBodyReader.Close invoked by http.Transport.
+		safeToRecycle = false
 	}
 	req.Header.Set(ProtocolVersionHeader, ProtocolVersion)
+	if dst != nil {
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 		if compressed {
@@ -534,14 +582,15 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 		return respETag, true, nil
 	}
 
-	canRecycleAfterDrain := reqBuf != nil &&
-		resp.StatusCode >= 200 && resp.StatusCode < 300 &&
-		ctx.Err() == nil &&
-		resp.ProtoMajor == 1 &&
-		(resp.Request == nil || resp.Request.Response == nil)
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		errReader := io.Reader(resp.Body)
+		if strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip") {
+			if gz, gzErr := acquireGzipReader(io.LimitReader(resp.Body, maxRespBytes)); gzErr == nil {
+				defer releaseGzipReader(gz)
+				errReader = gz
+			}
+		}
+		errBody, readErr := io.ReadAll(io.LimitReader(errReader, 4096))
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10)) //nolint:errcheck // best-effort HTTP response drain for keep-alive reuse
 		bodyStr := strings.TrimSpace(string(errBody))
 		if readErr != nil && len(errBody) == 0 {
@@ -554,12 +603,8 @@ func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body
 			Body:       bodyStr,
 		}
 	}
-	drainErr, decErr := decodeResponseBody(resp, url, dst, maxRespBytes)
-	if decErr != nil {
+	if decErr := decodeResponseBody(resp, url, dst, maxRespBytes); decErr != nil {
 		return "", false, decErr
-	}
-	if canRecycleAfterDrain && drainErr == nil && ctx.Err() == nil {
-		safeToRecycle = true
 	}
 	return respETag, false, nil
 }

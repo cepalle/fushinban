@@ -16,6 +16,7 @@ import {
 export type StreamStatus = 'connecting' | 'live' | 'reconnecting' | 'disconnected' | 'unauthorized';
 
 const MAX_RECENT_EVENTS = 40;
+const UPDATE_BATCH_MS = 150;
 const COALESCE_DEBOUNCE_MS = 500;
 const COALESCE_MAX_WAIT_MS = 2000;
 const RESYNC_JITTER_MIN_MS = 100;
@@ -103,38 +104,28 @@ function patchCollectionCache<T>(
 ): PaginatedResponse<T> | InfiniteData<PaginatedResponse<T>> | T[] | undefined {
   if (!old) return old;
   if (Array.isArray(old)) {
-    let changed = false;
-    const next = old.map((item) => {
-      if (!matches(item)) return item;
-      changed = true;
-      return { ...item, ...patch };
-    });
-    return changed ? next : old;
+    if (old.findIndex(matches) === -1) return old;
+    return old.map((item) => (matches(item) ? { ...item, ...patch } : item));
   }
   if (isInfinitePaginated<T>(old)) {
     let anyChanged = false;
     const nextPages = old.pages.map((page) => {
       if (!page || !Array.isArray(page.items)) return page;
-      let pageChanged = false;
-      const nextItems = page.items.map((item) => {
-        if (!matches(item)) return item;
-        pageChanged = true;
-        return { ...item, ...patch };
-      });
-      if (!pageChanged) return page;
+      if (page.items.findIndex(matches) === -1) return page;
       anyChanged = true;
-      return { ...page, items: nextItems };
+      return {
+        ...page,
+        items: page.items.map((item) => (matches(item) ? { ...item, ...patch } : item)),
+      };
     });
     return anyChanged ? { ...old, pages: nextPages } : old;
   }
   if (isPaginated(old)) {
-    let changed = false;
-    const nextItems = old.items.map((item) => {
-      if (!matches(item)) return item;
-      changed = true;
-      return { ...item, ...patch };
-    });
-    return changed ? { ...old, items: nextItems } : old;
+    if (old.items.findIndex(matches) === -1) return old;
+    return {
+      ...old,
+      items: old.items.map((item) => (matches(item) ? { ...item, ...patch } : item)),
+    };
   }
   return old;
 }
@@ -289,13 +280,13 @@ export function patchCacheFromStreamEvent(
           ['host', hostName],
           (old) => {
             if (!old || !Array.isArray(old.services)) return old;
-            let changed = false;
-            const nextServices = old.services.map((s) => {
-              if (s.description !== desc) return s;
-              changed = true;
-              return { ...s, ...patch };
-            });
-            return changed ? { ...old, services: nextServices } : old;
+            if (old.services.findIndex((s) => s.description === desc) === -1) return old;
+            return {
+              ...old,
+              services: old.services.map((s) =>
+                s.description === desc ? { ...s, ...patch } : s,
+              ),
+            };
           },
         );
       }
@@ -371,10 +362,12 @@ class LiveStreamStore {
 
   private source: EventSource | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private updateBatchTimer: ReturnType<typeof setTimeout> | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
   private maxWaitTimer: ReturnType<typeof setTimeout> | null = null;
   private resyncTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingKeys = new Map<string, string[]>();
+  private pendingUpdates: StreamEvent[] = [];
   private lastEventId = '';
   private attempt = 0;
   private closed = true;
@@ -409,11 +402,102 @@ class LiveStreamStore {
     }
   }
 
-  private pushEvent(ev: StreamEvent): void {
-    this.events = [ev, ...this.events].slice(0, MAX_RECENT_EVENTS);
-    for (const listener of this.eventListeners) {
-      listener();
+  private flushPendingUpdates(): void {
+    if (this.updateBatchTimer !== null) {
+      clearTimeout(this.updateBatchTimer);
+      this.updateBatchTimer = null;
     }
+    if (this.pendingUpdates.length === 0) return;
+    const rawBatch = this.pendingUpdates;
+    this.pendingUpdates = [];
+
+    const coalesced = new Map<string, StreamEvent>();
+    const ordered: StreamEvent[] = [];
+    for (const ev of rawBatch) {
+      const data = ev.data ?? {};
+      let dedupKey = '';
+      if (ev.type === 'host_status' && typeof data.name === 'string' && data.name) {
+        dedupKey = `h:${data.name}`;
+      } else if (
+        ev.type === 'service_status' &&
+        typeof data.host_name === 'string' &&
+        typeof data.description === 'string' &&
+        data.host_name &&
+        data.description
+      ) {
+        dedupKey = `s:${data.host_name}\0${data.description}`;
+      }
+      if (!dedupKey) {
+        ordered.push(ev);
+        continue;
+      }
+      const prev = coalesced.get(dedupKey);
+      if (!prev) {
+        const copy: StreamEvent = { ...ev, data: { ...data } };
+        coalesced.set(dedupKey, copy);
+        ordered.push(copy);
+      } else {
+        const prevData = prev.data ?? {};
+        const mergedTransitioned =
+          prevData.transitioned === true || data.transitioned === true;
+        prev.timestamp = ev.timestamp;
+        prev.source = ev.source;
+        prev.data = { ...prevData, ...data };
+        if (mergedTransitioned) {
+          prev.data.transitioned = true;
+        }
+        if (prev.long_output_changed === true || ev.long_output_changed === true) {
+          prev.long_output_changed = true;
+        }
+        if (ev.long_output_sha256) {
+          prev.long_output_sha256 = ev.long_output_sha256;
+        }
+      }
+    }
+
+    const recent: StreamEvent[] = [];
+    const keysToCoalesce: string[][] = [];
+    for (const ev of ordered) {
+      if (ev.type !== 'perfdata') {
+        recent.push(ev);
+      }
+      if (this.queryClient) {
+        const ks = patchCacheFromStreamEvent(this.queryClient, ev);
+        if (ks.length > 0) {
+          keysToCoalesce.push(...ks);
+        }
+      }
+    }
+    if (recent.length > 0) {
+      this.events = [...recent.reverse(), ...this.events].slice(0, MAX_RECENT_EVENTS);
+      for (const listener of this.eventListeners) {
+        listener();
+      }
+    }
+    if (keysToCoalesce.length > 0) {
+      this.scheduleCoalescedRefetch(keysToCoalesce);
+    }
+  }
+
+  private enqueueUpdate(ev: StreamEvent): void {
+    if (ev.type === 'initial_sync') {
+      this.pendingUpdates.push(ev);
+      this.flushPendingUpdates();
+      return;
+    }
+    if (this.updateBatchTimer === null) {
+      // Leading-edge apply keeps single events immediate while coalescing bursts over 150ms.
+      this.pendingUpdates.push(ev);
+      this.flushPendingUpdates();
+      this.updateBatchTimer = setTimeout(() => {
+        this.updateBatchTimer = null;
+        if (this.pendingUpdates.length > 0) {
+          this.flushPendingUpdates();
+        }
+      }, UPDATE_BATCH_MS);
+      return;
+    }
+    this.pendingUpdates.push(ev);
   }
 
   private flushCoalescedRefetch(): void {
@@ -491,6 +575,11 @@ class LiveStreamStore {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.updateBatchTimer !== null) {
+      clearTimeout(this.updateBatchTimer);
+      this.updateBatchTimer = null;
+    }
+    this.pendingUpdates = [];
     if (this.debounceTimer !== null) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -598,13 +687,7 @@ class LiveStreamStore {
       }
       try {
         const parsed = JSON.parse(ev.data) as StreamEvent;
-        if (parsed.type !== 'perfdata') {
-          this.pushEvent(parsed);
-        }
-        if (this.queryClient) {
-          const keysToCoalesce = patchCacheFromStreamEvent(this.queryClient, parsed);
-          this.scheduleCoalescedRefetch(keysToCoalesce);
-        }
+        this.enqueueUpdate(parsed);
       } catch {
         // ignore malformed JSON frame
       }
@@ -615,6 +698,7 @@ class LiveStreamStore {
       this.attempt = 0;
       this.lastEventId = '';
       this.setStatus('live');
+      this.flushPendingUpdates();
       this.scheduleResync();
     });
 

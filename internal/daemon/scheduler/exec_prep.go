@@ -20,23 +20,56 @@ import (
 )
 
 type pendingOutcome struct {
-	objectType  domain.ObjectType
-	hostName    string
-	serviceDesc string
-	outcome     fsm.CheckOutcome
+	objectType   domain.ObjectType
+	hostName     string
+	serviceDesc  string
+	outcome      fsm.CheckOutcome
+	stateChanged bool
 }
 
 func (d *Daemon) hasStickyAckLocked(obj domain.ObjectType, hostName, svcDesc string) bool {
-	for _, a := range d.acks {
-		if a.Active && a.Sticky && a.ObjectType == obj && a.HostName == hostName && a.ServiceDesc == svcDesc {
+	for id := range d.acksByObj[makeCheckKey(obj, hostName, svcDesc)] {
+		if a, ok := d.acks[id]; ok && a.Active && a.Sticky {
 			return true
 		}
 	}
 	return false
 }
 
+func (d *Daemon) updateDirtyGraphHostLocked(name string, h *domain.HostStatus) {
+	if h == nil {
+		delete(d.dirtyGraphHosts, name)
+		return
+	}
+	if h.State.IsProblem() || h.IsProblem || h.IsImpact || len(h.SourceProblems) > 0 ||
+		len(h.Impacts) > 0 || h.EffectiveBusinessImpact != h.BusinessImpact {
+		if d.dirtyGraphHosts == nil {
+			d.dirtyGraphHosts = make(map[string]struct{}, 8)
+		}
+		d.dirtyGraphHosts[name] = struct{}{}
+	} else {
+		delete(d.dirtyGraphHosts, name)
+	}
+}
+
+func (d *Daemon) updateDirtyGraphSvcLocked(key domain.ServiceKey, s *domain.ServiceStatus) {
+	if s == nil {
+		delete(d.dirtyGraphSvcs, key)
+		return
+	}
+	if s.State.IsProblem() || s.IsProblem || s.IsImpact || len(s.SourceProblems) > 0 ||
+		len(s.Impacts) > 0 || s.EffectiveBusinessImpact != s.BusinessImpact {
+		if d.dirtyGraphSvcs == nil {
+			d.dirtyGraphSvcs = make(map[domain.ServiceKey]struct{}, 16)
+		}
+		d.dirtyGraphSvcs[key] = struct{}{}
+	} else {
+		delete(d.dirtyGraphSvcs, key)
+	}
+}
+
 // finalizeCheckPipelineLocked executes Steps 2 and 3 of the 3-step pipeline:
-//   - Step 2: graph.AnalyzeAt (honoring DependencyPeriod and NotificationFailureCriteria)
+//   - Step 2: graph.AnalyzeAffected (falling back to graph.AnalyzeAt if needed)
 //   - Step 3: fsm.EvaluateHostNotifications / fsm.EvaluateServiceNotifications
 //
 // and emits the final post-graph/post-notification BrokHostStatus / BrokServiceStatus snapshots.
@@ -49,15 +82,36 @@ func (d *Daemon) finalizeCheckPipelineLocked(
 ) {
 	var graphRes graph.AnalysisResult
 	if anyStateChanged && d.depGraph != nil {
-		graphRes = graph.AnalyzeAt(d.depGraph, d.hosts, d.svcs, d.periods, now)
+		var changedHosts []string
+		var changedSvcs []domain.ServiceKey
+		for _, po := range outcomes {
+			if !po.stateChanged {
+				continue
+			}
+			if po.objectType == domain.ObjectHost {
+				changedHosts = append(changedHosts, po.hostName)
+				d.updateDirtyGraphHostLocked(po.hostName, d.hosts[po.hostName])
+			} else {
+				k := domain.ServiceKey{HostName: po.hostName, Description: po.serviceDesc}
+				changedSvcs = append(changedSvcs, k)
+				d.updateDirtyGraphSvcLocked(k, d.svcs[k])
+			}
+		}
+		if len(changedHosts) > 0 || len(changedSvcs) > 0 {
+			graphRes = graph.AnalyzeAffected(d.depGraph, d.hosts, d.svcs, d.periods, now, changedHosts, changedSvcs, d.dirtyGraphHosts, d.dirtyGraphSvcs)
+		} else {
+			graphRes = graph.AnalyzeAt(d.depGraph, d.hosts, d.svcs, d.periods, now)
+		}
 		for _, hName := range graphRes.ChangedHosts {
 			if h, ok := d.hosts[hName]; ok {
 				h.UpdatedAt = now
+				d.updateDirtyGraphHostLocked(hName, h)
 			}
 		}
 		for _, key := range graphRes.ChangedServices {
 			if s, ok := d.svcs[key]; ok {
 				s.UpdatedAt = now
+				d.updateDirtyGraphSvcLocked(key, s)
 			}
 		}
 	}
@@ -245,10 +299,12 @@ func (d *Daemon) applyCheckResultLocked(
 		if outcome.EventHandler != nil {
 			d.enqueueHostEventHandlerLocked(cfg, st, outcome.EventHandler, now, raised)
 		}
+		sc := prevState != st.State || outcome.StateChanged
 		*outcomes = append(*outcomes, pendingOutcome{
-			objectType: domain.ObjectHost,
-			hostName:   cfg.Name,
-			outcome:    outcome,
+			objectType:   domain.ObjectHost,
+			hostName:     cfg.Name,
+			outcome:      outcome,
+			stateChanged: sc,
 		})
 		if len(res.Perfdata) > 0 {
 			appendPerfdataPending(pending, cfg.Name, "", res.Perfdata, res.CheckTime)
@@ -262,7 +318,7 @@ func (d *Daemon) applyCheckResultLocked(
 			st.NextCheck = &due
 			d.scheduleItemLocked(domain.ObjectHost, cfg.Name, "", cfg.Realm, due, false)
 		}
-		return true, prevState != st.State || outcome.StateChanged
+		return true, sc
 	}
 
 	key := domain.ServiceKey{HostName: res.HostName, Description: res.ServiceDesc}
@@ -320,11 +376,13 @@ func (d *Daemon) applyCheckResultLocked(
 	if outcome.EventHandler != nil {
 		d.enqueueServiceEventHandlerLocked(cfg, st, outcome.EventHandler, now, raised)
 	}
+	sc := prevState != st.State || outcome.StateChanged
 	*outcomes = append(*outcomes, pendingOutcome{
-		objectType:  domain.ObjectService,
-		hostName:    cfg.HostName,
-		serviceDesc: cfg.Description,
-		outcome:     outcome,
+		objectType:   domain.ObjectService,
+		hostName:     cfg.HostName,
+		serviceDesc:  cfg.Description,
+		outcome:      outcome,
+		stateChanged: sc,
 	})
 	if len(res.Perfdata) > 0 {
 		appendPerfdataPending(pending, cfg.HostName, cfg.Description, res.Perfdata, res.CheckTime)
@@ -338,7 +396,7 @@ func (d *Daemon) applyCheckResultLocked(
 		st.NextCheck = &due
 		d.scheduleItemLocked(domain.ObjectService, cfg.HostName, cfg.Description, cfg.Realm, due, false)
 	}
-	return true, prevState != st.State || outcome.StateChanged
+	return true, sc
 }
 
 func (d *Daemon) markDirtyBPsLocked(dirtyBPs *map[domain.ServiceKey]struct{}, objType domain.ObjectType, hostName, svcDesc string) {
@@ -439,10 +497,11 @@ func (d *Daemon) evalSingleBPRuleLocked(
 		d.enqueueServiceEventHandlerLocked(cfg, st, outcome.EventHandler, now, raised)
 	}
 	*outcomes = append(*outcomes, pendingOutcome{
-		objectType:  domain.ObjectService,
-		hostName:    cfg.HostName,
-		serviceDesc: cfg.Description,
-		outcome:     outcome,
+		objectType:   domain.ObjectService,
+		hostName:     cfg.HostName,
+		serviceDesc:  cfg.Description,
+		outcome:      outcome,
+		stateChanged: stateChanged,
 	})
 	return stateChanged, true, d.bpByDep[bprule.NodeID{HostName: key.HostName, ServiceDesc: key.Description}]
 }
@@ -744,7 +803,14 @@ func (d *Daemon) resolveCommandStrictLocked(
 			contact = &c
 		}
 	}
-	needHOut, needHLong, needSOut, needSLong := commandOutputNeeds(cmd.CommandLine)
+	cc := d.compiledCmds[cmdName]
+	var needHOut, needHLong, needSOut, needSLong bool
+	if cc != nil {
+		needs := cc.OutputNeeds()
+		needHOut, needHLong, needSOut, needSLong = needs.HostOutput, needs.HostLongOutput, needs.ServiceOutput, needs.ServiceLongOutput
+	} else {
+		needHOut, needHLong, needSOut, needSLong = commandOutputNeeds(cmd.CommandLine)
+	}
 	mctx := macro.Context{
 		Host:                host,
 		HostStatus:          d.materializedHostCopyLocked(hostSt, needHOut, needHLong),
@@ -759,11 +825,16 @@ func (d *Daemon) resolveCommandStrictLocked(
 		UserMacros:          d.userMacros,
 		Now:                 now,
 	}
-	cmdArgs, err := macro.ResolveArgs(cmd.CommandLine, mctx)
-	if err != nil {
-		d.statErrors.Add(1)
-		d.logger.Error("failed to tokenize command args; failing closed and skipping execution", "command", cmdName, "err", err)
-		return "", nil, true, err
+	if cc != nil {
+		cmdArgs = cc.ResolveArgs(&mctx)
+	} else {
+		var err error
+		cmdArgs, err = macro.ResolveArgs(cmd.CommandLine, mctx)
+		if err != nil {
+			d.statErrors.Add(1)
+			d.logger.Error("failed to tokenize command args; failing closed and skipping execution", "command", cmdName, "err", err)
+			return "", nil, true, err
+		}
 	}
 	cmdLine = macro.Resolve(cmd.CommandLine, mctx)
 	return cmdLine, cmdArgs, true, nil

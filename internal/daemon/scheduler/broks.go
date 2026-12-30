@@ -344,6 +344,52 @@ func (d *Daemon) FetchBroks(after uint64, limit int) rpc.BrokBatchResponse {
 	}
 }
 
+// FetchBroksColdStart returns early append-only broks (notifications, state history, perfdata)
+// still retained in the ring buffer with Seq <= LastSeq, followed by the clean BrokInitialSync
+// snapshot at LastSeq. Used only on a Broker's first sync against an empty brok cursor so early
+// cold-start events emitted before the first poll are not silently skipped.
+func (d *Daemon) FetchBroksColdStart(limit int) rpc.BrokBatchResponse {
+	if limit <= 0 {
+		limit = 200
+	} else if limit > 2000 {
+		limit = 2000
+	}
+	initResp := d.buildInitialSyncBatch()
+	if len(initResp.Broks) != 1 || initResp.Broks[0].Type != domain.BrokInitialSync {
+		return initResp
+	}
+	maxEarly := limit - 1
+	if maxEarly <= 0 {
+		return initResp
+	}
+	d.brokMu.Lock()
+	var early []domain.Brok
+	if d.brokCount > 0 && len(d.brokRing) > 0 {
+		ringCap := len(d.brokRing)
+		for i := range d.brokCount {
+			b := d.brokRing[(d.brokHead+i)%ringCap]
+			if b.Seq > initResp.LastSeq {
+				break
+			}
+			switch b.Type {
+			case domain.BrokNotification, domain.BrokStateHistory, domain.BrokPerfdata:
+				early = append(early, b)
+			}
+		}
+	}
+	d.brokMu.Unlock()
+	if len(early) > maxEarly {
+		early = early[len(early)-maxEarly:]
+	}
+	if len(early) > 0 {
+		combined := make([]domain.Brok, 0, len(early)+1)
+		combined = append(combined, early...)
+		combined = append(combined, initResp.Broks[0])
+		initResp.Broks = combined
+	}
+	return initResp
+}
+
 // buildInitialSyncBatch snapshots live state under d.mu, marshals completely outside all locks
 // WITHOUT inserting a blocking barrier into lastBrokDone, and reads the exact linearizable
 // brokSeq emitted by the last commit included in the snapshot.

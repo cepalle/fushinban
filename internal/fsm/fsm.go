@@ -91,12 +91,36 @@ func OptionAllowed(opts []string, code string) bool {
 		return true
 	}
 	allowed := false
+	codeByte := byte(0)
+	if len(code) == 1 {
+		codeByte = code[0] | 0x20
+	}
 	for _, o := range opts {
+		if len(o) == 1 {
+			lb := o[0] | 0x20
+			if lb == 'n' {
+				return false
+			}
+			if lb == 'a' || (codeByte != 0 && lb == codeByte) {
+				allowed = true
+			}
+			continue
+		}
 		s := strings.TrimSpace(o)
-		if strings.EqualFold(s, "n") || strings.EqualFold(s, "none") {
+		if len(s) == 1 {
+			lb := s[0] | 0x20
+			if lb == 'n' {
+				return false
+			}
+			if lb == 'a' || (codeByte != 0 && lb == codeByte) {
+				allowed = true
+			}
+			continue
+		}
+		if strings.EqualFold(s, "none") {
 			return false
 		}
-		if strings.EqualFold(s, "a") || strings.EqualFold(s, "all") || strings.EqualFold(s, code) {
+		if strings.EqualFold(s, "all") || strings.EqualFold(s, code) {
 			allowed = true
 		}
 	}

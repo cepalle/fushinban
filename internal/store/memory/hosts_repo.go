@@ -149,15 +149,30 @@ func hostAfterCursor(h domain.HostStatus, cur hostCursor, sortKey string) bool {
 	}
 }
 
-func (s *Store) filterHostsLocked(f store.HostFilter) []domain.HostStatus {
+type hostSortStub struct {
+	name   string
+	impact domain.BusinessImpact
+	state  domain.HostState
+	sev    int
+}
+
+func (s *Store) selectHostsPage(f store.HostFilter, hasCursor bool, cur hostCursor) (out []domain.HostStatus, total int, hasMore bool) {
 	q := strings.ToLower(f.Query)
 	sortKey := normalizeHostSort(f.Sort)
-	var out []domain.HostStatus
-	for _, h := range s.hosts {
-		if f.State != "" {
-			if st, ok := domain.ParseHostState(f.State); ok && h.State != st {
-				continue
-			}
+	var filterState domain.HostState
+	hasStateFilter := false
+	if f.State != "" {
+		if st, ok := domain.ParseHostState(f.State); ok {
+			filterState = st
+			hasStateFilter = true
+		}
+	}
+
+	s.mu.RLock()
+	stubs := make([]hostSortStub, 0, min(len(s.hosts), 1024))
+	for name, h := range s.hosts {
+		if hasStateFilter && h.State != filterState {
+			continue
 		}
 		if f.Realm != "" && h.Realm != f.Realm {
 			continue
@@ -171,73 +186,109 @@ func (s *Store) filterHostsLocked(f store.HostFilter) []domain.HostStatus {
 		if f.Unhandled && (!h.IsProblem || !h.State.IsProblem() || h.Acknowledged || h.InDowntime) {
 			continue
 		}
-		output := s.materializeHostOutputLocked(h.Name, h.Output)
-		if q != "" && !strings.Contains(strings.ToLower(h.Name+" "+h.Alias+" "+h.Address+" "+output), q) {
+		if q != "" {
+			if !strings.Contains(strings.ToLower(h.Name), q) &&
+				!strings.Contains(strings.ToLower(h.Alias), q) &&
+				!strings.Contains(strings.ToLower(h.Address), q) {
+				output := s.materializeHostOutputLocked(name, h.Output)
+				if !strings.Contains(strings.ToLower(output), q) {
+					continue
+				}
+			}
+		}
+		total++
+		if hasCursor {
+			stubHost := domain.HostStatus{
+				Name:                    name,
+				EffectiveBusinessImpact: h.EffectiveBusinessImpact,
+				State:                   h.State,
+			}
+			if !hostAfterCursor(stubHost, cur, sortKey) {
+				continue
+			}
+		}
+		stubs = append(stubs, hostSortStub{
+			name:   name,
+			impact: h.EffectiveBusinessImpact,
+			state:  h.State,
+			sev:    hostStateSeverity(h.State),
+		})
+	}
+	if len(stubs) == 0 {
+		s.mu.RUnlock()
+		return nil, total, false
+	}
+	sort.Slice(stubs, func(i, j int) bool {
+		switch sortKey {
+		case "impact":
+			if stubs[i].impact != stubs[j].impact {
+				return stubs[i].impact > stubs[j].impact
+			}
+			if stubs[i].state != stubs[j].state {
+				return stubs[i].state > stubs[j].state
+			}
+		case "state":
+			if stubs[i].sev != stubs[j].sev {
+				return stubs[i].sev > stubs[j].sev
+			}
+			if stubs[i].impact != stubs[j].impact {
+				return stubs[i].impact > stubs[j].impact
+			}
+		}
+		return stubs[i].name < stubs[j].name
+	})
+
+	start := max(f.Offset, 0)
+	if hasCursor {
+		start = 0
+	}
+	if start >= len(stubs) {
+		s.mu.RUnlock()
+		return nil, total, false
+	}
+	end := len(stubs)
+	if f.Limit > 0 && start+f.Limit < end {
+		end = start + f.Limit
+		hasMore = true
+	}
+	selected := stubs[start:end]
+	out = make([]domain.HostStatus, 0, len(selected))
+	var pendingLong []storedLongOutput
+	if !f.OmitLongOutput {
+		pendingLong = make([]storedLongOutput, len(selected))
+	}
+	for _, st := range selected {
+		h, ok := s.hosts[st.name]
+		if !ok {
 			continue
 		}
 		cp := *h.Clone()
-		cp.Output = output
+		cp.Output = s.materializeHostOutputLocked(st.name, h.Output)
 		if f.OmitLongOutput {
 			cp.LongOutput = ""
-		} else if sl, ok := s.hostLongOutputs[h.Name]; ok && sl.isStored() {
-			cp.LongOutput = s.decodeStoredLong(sl)
+		} else if sl, ok := s.hostLongOutputs[st.name]; ok && sl.isStored() {
+			pendingLong[len(out)] = sl
 		}
 		out = append(out, cp)
 	}
-	sort.Slice(out, func(i, j int) bool {
-		switch sortKey {
-		case "impact":
-			if out[i].EffectiveBusinessImpact != out[j].EffectiveBusinessImpact {
-				return out[i].EffectiveBusinessImpact > out[j].EffectiveBusinessImpact
-			}
-			if out[i].State != out[j].State {
-				return out[i].State > out[j].State
-			}
-		case "state":
-			si := hostStateSeverity(out[i].State)
-			sj := hostStateSeverity(out[j].State)
-			if si != sj {
-				return si > sj
-			}
-			if out[i].EffectiveBusinessImpact != out[j].EffectiveBusinessImpact {
-				return out[i].EffectiveBusinessImpact > out[j].EffectiveBusinessImpact
-			}
+	s.mu.RUnlock()
+
+	for i := range pendingLong {
+		if i < len(out) && pendingLong[i].isStored() {
+			out[i].LongOutput = s.decodeStoredLong(pendingLong[i])
 		}
-		return out[i].Name < out[j].Name
-	})
-	return out
+	}
+	return out, total, hasMore
 }
 
 func (s *Store) ListHosts(_ context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := s.filterHostsLocked(f)
-	if f.Offset > 0 {
-		if f.Offset >= len(out) {
-			return nil, nil
-		}
-		out = out[f.Offset:]
-	}
-	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[:f.Limit]
-	}
+	out, _, _ := s.selectHostsPage(f, false, hostCursor{})
 	return out, nil
 }
 
 func (s *Store) ListHostsPage(_ context.Context, f store.HostFilter) ([]domain.HostStatus, int, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	all := s.filterHostsLocked(f)
-	total := len(all)
-	offset := max(f.Offset, 0)
-	if total == 0 || offset >= total {
-		return nil, total, nil
-	}
-	page := all[offset:]
-	if f.Limit > 0 && len(page) > f.Limit {
-		page = page[:f.Limit]
-	}
-	return page, total, nil
+	out, total, _ := s.selectHostsPage(f, false, hostCursor{})
+	return out, total, nil
 }
 
 func (s *Store) ListHostsKeyset(_ context.Context, f store.HostFilter) ([]domain.HostStatus, string, int, error) {
@@ -254,30 +305,12 @@ func (s *Store) ListHostsKeyset(_ context.Context, f store.HostFilter) ([]domain
 		}
 		hasCursor = true
 	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	all := s.filterHostsLocked(f)
-	total := len(all)
-	if total == 0 {
-		return nil, "", 0, nil
-	}
-	var filtered []domain.HostStatus
-	if hasCursor {
-		for _, h := range all {
-			if hostAfterCursor(h, cur, sortKey) {
-				filtered = append(filtered, h)
-			}
-		}
-	} else {
-		filtered = all
-	}
+	out, total, hasMore := s.selectHostsPage(f, hasCursor, cur)
 	var nextCursor string
-	if f.Limit > 0 && len(filtered) > f.Limit {
-		filtered = filtered[:f.Limit]
-		nextCursor = encodeHostCursor(sortKey, filtered[len(filtered)-1])
+	if hasMore && len(out) > 0 {
+		nextCursor = encodeHostCursor(sortKey, out[len(out)-1])
 	}
-	return filtered, nextCursor, total, nil
+	return out, nextCursor, total, nil
 }
 
 func (s *Store) GetHost(_ context.Context, name string) (*domain.HostStatus, error) {

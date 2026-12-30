@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"math/big"
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/api"
+	"github.com/cepalle/shinken-go/internal/daemon/broker"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/rpc"
 	"github.com/cepalle/shinken-go/internal/store/memory"
@@ -866,8 +868,8 @@ func TestDaemonNewTuningFlagsParseWithoutConflict(t *testing.T) {
 		{"poller", "--listen", "127.0.0.1:0", "--drain-timeout", "3s", "--allow-loopback-probes", "--rpc-role-tokens", "scheduler=tok-s", "--log-format", "invalid"},
 		{"reactionner", "--listen", "127.0.0.1:0", "--drain-timeout", "4s", "--rpc-role-tokens", "scheduler=tok-s", "--log-format", "invalid"},
 		{"receiver", "--listen", "127.0.0.1:0", "--rpc-role-tokens", "arbiter=tok-a", "--log-format", "invalid"},
-		{"broker", "--listen", "127.0.0.1:0", "--modules", "audit-log,json-file", "--ingest-lease-ttl", "8s", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
-		{"all-in-one", "--modules", "audit-log", "--allow-loopback-probes", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
+		{"broker", "--listen", "127.0.0.1:0", "--modules", "audit-log,json-file", "--json-file-path", filepath.Join(t.TempDir(), "broks.jsonl"), "--module-config", "audit-log.mode=compact", "--ingest-lease-ttl", "8s", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
+		{"all-in-one", "--modules", "audit-log,json-file", "--json-file-path", filepath.Join(t.TempDir(), "aio.jsonl"), "--read-only-config", "--allow-loopback-probes", "--max-sse-per-user", "4", "--max-sse-global", "100", "--max-concurrent-scans", "2", "--oidc-allowed-cidrs", "10.0.0.0/8", "--rpc-role-tokens", "arbiter=tok-a", "--dev-mode", "--log-format", "invalid"},
 	}
 	for _, args := range cases {
 		var stdout, stderr bytes.Buffer
@@ -878,17 +880,83 @@ func TestDaemonNewTuningFlagsParseWithoutConflict(t *testing.T) {
 	}
 }
 
+func TestBrokerModuleFlagsParseAndInitJSONFile(t *testing.T) {
+	// 1. Env CSV + CLI override + --json-file-path shortcut.
+	outPath := filepath.Join(t.TempDir(), "events.jsonl")
+	cfg := &brokerModuleFlags{
+		ModulesRaw:   "audit-log, json-file",
+		ConfigsEnv:   "json-file.path=/old.jsonl,custom.flag=envval",
+		ConfigsCLI:   multiStringFlag{"custom.flag=clival"},
+		JSONFilePath: outPath,
+	}
+	enabled, configs, err := cfg.parse()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	if len(enabled) != 2 || enabled[0] != "audit-log" || enabled[1] != "json-file" {
+		t.Fatalf("unexpected enabled modules: %v", enabled)
+	}
+	if configs["json-file"]["path"] != outPath || configs["custom"]["flag"] != "clival" {
+		t.Fatalf("unexpected parsed configs: %+v", configs)
+	}
+
+	// 2. Env JSON object.
+	cfgJSON := &brokerModuleFlags{
+		ModulesRaw: "json-file",
+		ConfigsEnv: `{"json-file":{"path":"` + strings.ReplaceAll(outPath, `\`, `\\`) + `"}}`,
+	}
+	_, configsJSON, err := cfgJSON.parse()
+	if err != nil {
+		t.Fatalf("parse JSON: %v", err)
+	}
+	if configsJSON["json-file"]["path"] != outPath {
+		t.Fatalf("unexpected JSON config: %+v", configsJSON)
+	}
+
+	// 3. Invalid entries rejected.
+	for _, bad := range []brokerModuleFlags{
+		{ConfigsEnv: "missingequals"},
+		{ConfigsEnv: "missingdot=val"},
+		{ConfigsEnv: ".empty=val"},
+		{ConfigsEnv: "mod.=val"},
+		{ConfigsEnv: "{not-json"},
+		{ConfigsCLI: multiStringFlag{"bad"}},
+	} {
+		if _, _, err := bad.parse(); err == nil {
+			t.Fatalf("expected parse error for %+v", bad)
+		}
+	}
+
+	// 4. End-to-end Broker init with parsed config cleanly activates json-file module.
+	brk, err := broker.New(broker.Options{
+		Name:              "brk-mod-test",
+		Store:             memory.New(),
+		RetentionInterval: -1,
+		EnabledModules:    enabled,
+		ModuleConfigs:     configs,
+		Logger:            slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
+	defer brk.CloseModules()
+	gotMods := brk.Modules()
+	if len(gotMods) != 2 || gotMods[0] != "audit-log" || gotMods[1] != "json-file" {
+		t.Fatalf("expected [audit-log json-file] initialized, got %v", gotMods)
+	}
+}
+
 func TestNewHTTPServer_Timeouts(t *testing.T) {
 	h := http.NewServeMux()
 	sseSrv := newHTTPServer(":8090", h, nil)
 	if sseSrv.ReadHeaderTimeout != 5*time.Second || sseSrv.ReadTimeout != 30*time.Second ||
-		sseSrv.IdleTimeout != 60*time.Second || sseSrv.MaxHeaderBytes != 1<<20 || sseSrv.WriteTimeout != 60*time.Second {
+		sseSrv.IdleTimeout != 90*time.Second || sseSrv.MaxHeaderBytes != 1<<20 || sseSrv.WriteTimeout != 60*time.Second {
 		t.Fatalf("unexpected SSE server timeouts: %+v", sseSrv)
 	}
 
 	rpcSrv := newHTTPServer(":7770", h, nil)
 	if rpcSrv.ReadHeaderTimeout != 5*time.Second || rpcSrv.ReadTimeout != 30*time.Second ||
-		rpcSrv.IdleTimeout != 60*time.Second || rpcSrv.MaxHeaderBytes != 1<<20 || rpcSrv.WriteTimeout != 60*time.Second {
+		rpcSrv.IdleTimeout != 90*time.Second || rpcSrv.MaxHeaderBytes != 1<<20 || rpcSrv.WriteTimeout != 60*time.Second {
 		t.Fatalf("unexpected RPC server timeouts: %+v", rpcSrv)
 	}
 }

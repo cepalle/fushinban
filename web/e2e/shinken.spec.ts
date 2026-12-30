@@ -3,7 +3,20 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test, type Page } from '@playwright/test';
 
-const PACK_NAMES = ['http', 'kubernetes', 'linux', 'postgresql', 'redis', 'snmp-network'] as const;
+const PACK_NAMES = [
+  'cloud-aws',
+  'cloud-azure',
+  'cloud-cloudflare',
+  'cloud-gcp',
+  'cloud-ovh',
+  'cloud-scaleway',
+  'http',
+  'kubernetes',
+  'linux',
+  'postgresql',
+  'redis',
+  'snmp-network',
+] as const;
 
 async function loginAs(page: Page, username: string, password: string): Promise<void> {
   await page.goto('/login');
@@ -325,7 +338,11 @@ test.describe('Operations, Packs, Discovery, Livestatus, Users & Audit', () => {
     // Discovery
     await page.getByRole('link', { name: 'Discovery' }).click();
     await page.getByLabel(/Targets/i).fill('127.0.0.1');
-    await page.getByLabel(/TCP Ports/i).fill('8090');
+    const pagePort = new URL(page.url()).port;
+    const discoveryPorts =
+      process.env.SHINKEN_E2E_DISCOVERY_PORT ||
+      (pagePort && pagePort !== '8090' ? `8090,${pagePort}` : '8090');
+    await page.getByLabel(/TCP Ports/i).fill(discoveryPorts);
     await page.getByRole('button', { name: 'Run Scan' }).click();
     await expect(page.getByText(/1 host found/i)).toBeVisible({ timeout: 15_000 });
     await page.getByRole('button', { name: 'Validate in Sandbox' }).click();

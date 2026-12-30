@@ -5,6 +5,7 @@ package config
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -272,7 +273,17 @@ func isTemplate(b *RawBlock) bool {
 }
 
 func flattenConcreteBlock(b *RawBlock, memoPool, rawPool map[string]*RawBlock, tplErr map[*RawBlock]error) (*RawBlock, *RawBlock, error) {
-	out := make(map[string]Directive, len(b.Directives)+6)
+	outCap := len(b.Directives) + 6
+	if useDir, ok := b.Directives["use"]; ok && strings.TrimSpace(useDir.Value) != "" {
+		first := strings.TrimSpace(useDir.Value)
+		if comma := strings.IndexByte(first, ','); comma >= 0 {
+			first = strings.TrimSpace(first[:comma])
+		}
+		if ft := memoPool[first]; ft != nil {
+			outCap = len(b.Directives) + len(ft.Directives)
+		}
+	}
+	out := make(map[string]Directive, outCap)
 	var inherited map[string]bool
 	if b.Type == "host" {
 		inherited = make(map[string]bool, 4)
@@ -489,8 +500,23 @@ func splitList(raw string) []string {
 }
 
 func mergeUniqueLists(a, b []string) []string {
-	seen := make(map[string]bool, len(a)+len(b))
-	out := make([]string, 0, len(a)+len(b))
+	total := len(a) + len(b)
+	if total <= 8 {
+		out := make([]string, 0, total)
+		for _, item := range a {
+			if !slices.Contains(out, item) {
+				out = append(out, item)
+			}
+		}
+		for _, item := range b {
+			if !slices.Contains(out, item) {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+	seen := make(map[string]bool, total)
+	out := make([]string, 0, total)
 	for _, item := range a {
 		if !seen[item] {
 			seen[item] = true

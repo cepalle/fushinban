@@ -12,6 +12,8 @@ func TestIsSecretKey(t *testing.T) {
 		"password", "PASSWORD", "db_passwd", "pwd", "client_secret", "api_key",
 		"apikey", "access_key", "private_key", "token", "webhook_url", "community",
 		"passphrase", "credential", "authorization", "dbPass", "auth_header", "x_pass",
+		"secret_key", "secretkey", "consumer_key", "consumerkey",
+		"session_token", "sessiontoken", "app_secret", "appsecret",
 	}
 	for _, k := range positives {
 		if !IsSecretKey(k) {
@@ -84,6 +86,12 @@ func TestSecretOutputString(t *testing.T) {
 			keep:   []string{"[REDACTED]"},
 		},
 		{
+			name:   "cloud probe credential flags and KV",
+			in:     `check_aws --secret-key=awsSec123 --session-token sessTok456; check_ovh --app-secret ovhApp789 --consumer-key ovhCons012; check_cloudflare --api-token cfTok345 --bearer-token brTok678 --credentials-file /etc/gcp/sa.json; {"secret_key":"kvSec1","consumer_key":"kvCons2"}`,
+			forbid: []string{"awsSec123", "sessTok456", "ovhApp789", "ovhCons012", "cfTok345", "brTok678", "/etc/gcp/sa.json", "kvSec1", "kvCons2"},
+			keep:   []string{"[REDACTED]"},
+		},
+		{
 			name: "preserves bang outputs without rewriting",
 			in:   "WARNING!DiskFull",
 			keep: []string{"WARNING!DiskFull"},
@@ -149,4 +157,20 @@ func FuzzRedact(f *testing.F) {
 		_ = SecretString(s)
 		_ = SecretOutputString(s)
 	})
+}
+
+func BenchmarkSecretOutputString_Clean(b *testing.B) {
+	s := "HTTP OK - 200 OK - 14.2ms response time on /healthz | rta=14.2ms;100;500;0"
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = SecretOutputString(s)
+	}
+}
+
+func BenchmarkSecretOutputString_WithSecrets(b *testing.B) {
+	s := `ERROR auth failed: Authorization: Bearer abcdef123456 {"password":"secret","api_key":"tok-123"} redis://:pw@10.0.0.1:6379`
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = SecretOutputString(s)
+	}
 }

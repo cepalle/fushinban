@@ -46,18 +46,20 @@ func (d *Daemon) Subscribe() (<-chan StreamEvent, func()) {
 	d.subMu.Lock()
 	defer d.subMu.Unlock()
 
-	ch := make(chan StreamEvent, 256)
+	ch := make(chan StreamEvent, 1024)
 	if d.subsClosed {
 		close(ch)
 		return ch, func() {}
 	}
 	d.subscribers[ch] = struct{}{}
+	d.subCount.Add(1)
 	var once sync.Once
 	return ch, func() {
 		once.Do(func() {
 			d.subMu.Lock()
 			if _, ok := d.subscribers[ch]; ok {
 				delete(d.subscribers, ch)
+				d.subCount.Add(-1)
 				close(ch)
 			}
 			d.subMu.Unlock()
@@ -73,6 +75,7 @@ func (d *Daemon) closeAllSubscribers() {
 		delete(d.subscribers, ch)
 		close(ch)
 	}
+	d.subCount.Store(0)
 }
 
 func (d *Daemon) isStopped() bool {
@@ -82,6 +85,9 @@ func (d *Daemon) isStopped() bool {
 }
 
 func (d *Daemon) fanoutLocal(ev StreamEvent) {
+	if d.subCount.Load() == 0 {
+		return
+	}
 	d.subMu.RLock()
 	defer d.subMu.RUnlock()
 	if d.subsClosed {

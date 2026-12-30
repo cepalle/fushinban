@@ -1149,6 +1149,86 @@ func TestAPI_RawExternalCommand(t *testing.T) {
 	}
 }
 
+type errCommandBroker struct {
+	err error
+}
+
+func (b errCommandBroker) SendCommand(_ context.Context, _ domain.ExternalCommand) error {
+	return b.err
+}
+
+func (b errCommandBroker) SubmitPassive(_ context.Context, _ rpc.PassiveCheckRequest) error {
+	return b.err
+}
+
+func TestAPI_CommandErrorStatusMapping(t *testing.T) {
+	ctx := context.Background()
+	st := memory.New()
+	opUser, err := st.CreateUser(ctx, store.User{Username: "op1", Role: "operator", PasswordHash: "x", DisplayName: "Operator 1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		err      error
+		wantCode int
+		wantSlug string
+	}{
+		{
+			name:     "404 unknown downtime",
+			err:      &rpc.HTTPError{Method: http.MethodPost, URL: "http://sched/rpc/command", StatusCode: http.StatusNotFound, Body: `{"error":"not found: unknown downtime \"missing\""}`},
+			wantCode: http.StatusNotFound,
+			wantSlug: "not_found",
+		},
+		{
+			name:     "400 invalid command",
+			err:      &rpc.HTTPError{Method: http.MethodPost, URL: "http://sched/rpc/command", StatusCode: http.StatusBadRequest, Body: `{"error":"bad target"}`},
+			wantCode: http.StatusBadRequest,
+			wantSlug: "invalid_input",
+		},
+		{
+			name:     "joined 404 from all schedulers",
+			err:      errors.Join(&rpc.HTTPError{StatusCode: http.StatusNotFound, Body: `{"error":"unknown downtime"}`}, &rpc.HTTPError{StatusCode: http.StatusNotFound, Body: `{"error":"unknown downtime"}`}),
+			wantCode: http.StatusNotFound,
+			wantSlug: "not_found",
+		},
+		{
+			name:     "mixed 404 and 503 stays 502",
+			err:      errors.Join(&rpc.HTTPError{StatusCode: http.StatusNotFound, Body: `{"error":"unknown downtime"}`}, &rpc.HTTPError{StatusCode: http.StatusServiceUnavailable, Body: `{"error":"inactive"}`}),
+			wantCode: http.StatusBadGateway,
+			wantSlug: "upstream_unavailable",
+		},
+		{
+			name:     "transport error stays 502",
+			err:      errors.New("dial tcp 127.0.0.1:7768: connection refused"),
+			wantCode: http.StatusBadGateway,
+			wantSlug: "upstream_unavailable",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := NewServer(Options{
+				Store:     st,
+				JWTSecret: "test-jwt-secret-cmd-err-mapping-0123456789",
+			})
+			srv.commands = errCommandBroker{err: tc.err}
+			tok, _, err := srv.Auth().IssueTokenWithVersion(opUser, opUser.TokenVersion)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := doAPIReq(srv.Handler(), http.MethodDelete, "/api/v1/commands/downtime/missing", tok, nil)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("status=%d want=%d body=%s", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), `"code":"`+tc.wantSlug+`"`) {
+				t.Fatalf("expected problem code %q in %s", tc.wantSlug, rec.Body.String())
+			}
+		})
+	}
+}
+
 func TestAPI_ConfigFileEditorRevisionsAndRollback(t *testing.T) {
 	ctx := context.Background()
 	st := memory.New()
@@ -1329,7 +1409,7 @@ func TestAPI_MonitoringPacksListAndInstall(t *testing.T) {
 	adminTok, opTok, viewerTok := seedTestUsers(t, srv, st)
 	handler := srv.Handler()
 
-	// GET /api/v1/packs returns all 6 built-in monitoring packs initially uninstalled.
+	// GET /api/v1/packs returns all 12 built-in monitoring packs initially uninstalled.
 	rec := doAPIReq(handler, http.MethodGet, "/api/v1/packs", viewerTok, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/packs failed: %d %s", rec.Code, rec.Body.String())
@@ -1338,8 +1418,8 @@ func TestAPI_MonitoringPacksListAndInstall(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &packList); err != nil {
 		t.Fatalf("decode packs: %v", err)
 	}
-	if len(packList) != 6 {
-		t.Fatalf("expected 6 built-in packs, got %d", len(packList))
+	if len(packList) != 12 {
+		t.Fatalf("expected 12 built-in packs, got %d", len(packList))
 	}
 	for _, p := range packList {
 		if p.Installed {

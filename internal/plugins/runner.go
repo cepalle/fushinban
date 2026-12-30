@@ -112,7 +112,12 @@ type HybridRunner struct {
 	allowUnconfinedExternal bool
 	allowPowerShellBypass   bool
 	extraEnv                []string
+	cachedEnv               []string
 	defaultTimeout          time.Duration
+}
+
+func (r *HybridRunner) rebuildCachedEnvLocked() {
+	r.cachedEnv = sanitizedEnv(r.extraEnv...)
 }
 
 // Option configures a HybridRunner.
@@ -139,6 +144,7 @@ func WithRunnerOptions(opts RunnerOptions) Option {
 		}
 		if len(opts.ExtraEnv) > 0 {
 			r.extraEnv = append([]string(nil), opts.ExtraEnv...)
+			r.rebuildCachedEnvLocked()
 		}
 		policy := r.env.Policy
 		if opts.NetPolicy != nil {
@@ -219,6 +225,7 @@ func WithAllowPowerShellBypass(allow bool) Option {
 func WithExtraEnv(env []string) Option {
 	return func(r *HybridRunner) {
 		r.extraEnv = append([]string(nil), env...)
+		r.rebuildCachedEnvLocked()
 	}
 }
 
@@ -237,6 +244,9 @@ func NewHybridRunner(opts ...Option) *HybridRunner {
 		if opt != nil {
 			opt(r)
 		}
+	}
+	if r.cachedEnv == nil {
+		r.rebuildCachedEnvLocked()
 	}
 	return r
 }
@@ -349,13 +359,11 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 	r.mu.RLock()
 	env := r.env
 	defaultTimeout := r.defaultTimeout
-	execCfg := externalExecConfig{
-		AllowExternal:           r.allowExternal,
-		AllowUnconfinedExternal: r.allowUnconfinedExternal,
-		AllowedDir:              r.allowedDir,
-		AllowPowerShellBypass:   r.allowPowerShellBypass,
-		ExtraEnv:                append([]string(nil), r.extraEnv...),
-	}
+	allowExternal := r.allowExternal
+	allowUnconfined := r.allowUnconfinedExternal
+	allowedDir := r.allowedDir
+	allowPSBypass := r.allowPowerShellBypass
+	cachedEnv := r.cachedEnv
 	cmdName := tokens[0]
 	args := tokens[1:]
 	lookup := strings.ToLower(cmdName)
@@ -371,7 +379,7 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 		base := strings.ToLower(filepath.Base(cmdName))
 		if fn, ok := r.builtins[base]; ok {
 			builtinFn, isBuiltin = fn, true
-			checkDirBypass = execCfg.AllowExternal && execCfg.AllowedDir != ""
+			checkDirBypass = allowExternal && allowedDir != ""
 		}
 	} else {
 		builtinFn, isBuiltin = r.builtins[lookup]
@@ -379,7 +387,7 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 	r.mu.RUnlock()
 
 	if checkDirBypass {
-		if _, err := confineToDir(execCfg.AllowedDir, cmdName); err == nil {
+		if _, err := confineToDir(allowedDir, cmdName); err == nil {
 			// Explicit path inside AllowedDir overrides a built-in sharing the same basename.
 			builtinFn, isBuiltin = nil, false
 		}
@@ -407,7 +415,7 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 	if isBuiltin {
 		code, stdout := builtinFn(checkCtx, env, args)
 		res.ExitCode = code
-		out, longOut, perfRaw, metrics := perfdata.SplitOutput(textenc.SanitizeUTF8(stdout))
+		out, longOut, perfRaw, metrics := perfdata.SplitOutput(stdout)
 		res.Output = out
 		res.LongOutput = longOut
 		res.PerfdataRaw = perfRaw
@@ -416,13 +424,20 @@ func (r *HybridRunner) executeTokens(ctx context.Context, req domain.CheckReques
 		return res
 	}
 
-	if !execCfg.AllowExternal {
+	if !allowExternal {
 		res.ExitCode = 3
 		res.Output = fmt.Sprintf("UNKNOWN - external plugin %q disabled (no built-in match)", cmdName)
 		res.Error = res.Output
 		return res
 	}
 
+	execCfg := externalExecConfig{
+		AllowExternal:           allowExternal,
+		AllowUnconfinedExternal: allowUnconfined,
+		AllowedDir:              allowedDir,
+		AllowPowerShellBypass:   allowPSBypass,
+		CachedEnv:               cachedEnv,
+	}
 	execRes := executeExternal(checkCtx, execCfg, cmdName, args)
 	res.ExecutionTimeMs = elapsedMs()
 

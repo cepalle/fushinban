@@ -41,6 +41,18 @@ func registerBuiltins(r *HybridRunner) {
 	r.RegisterWithEnv("check_dummy", checkDummy)
 	r.RegisterWithEnv("check_self", checkSelf)
 	r.RegisterWithEnv("check_sim", checkSim)
+	r.RegisterWithEnv("check_json", checkJSON)
+	r.RegisterWithEnv("check_smtp", checkSMTP)
+	r.RegisterWithEnv("check_ssh", checkSSH)
+	r.RegisterWithEnv("check_redis", checkRedis)
+	r.RegisterWithEnv("check_postgres", checkPostgres)
+	r.RegisterWithEnv("check_statuspage", checkStatuspage)
+	r.RegisterWithEnv("check_aws", checkAWS)
+	r.RegisterWithEnv("check_gcp", checkGCP)
+	r.RegisterWithEnv("check_ovh", checkOVH)
+	r.RegisterWithEnv("check_azure", checkAzure)
+	r.RegisterWithEnv("check_scaleway", checkScaleway)
+	r.RegisterWithEnv("check_cloudflare", checkCloudflare)
 }
 
 func checkHTTP(ctx context.Context, env PluginEnv, args []string) (int, string) {
@@ -384,11 +396,11 @@ func checkTLS(ctx context.Context, env PluginEnv, args []string) (int, string) {
 		return 2, fmt.Sprintf("TLS CRITICAL - %s handshake failed: %v", addr, err)
 	}
 
+	// No session cache here: a resumed session would report the certificate seen the first time.
 	tlsCfg := &tls.Config{
 		ServerName:         *host,
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: *insecure, // #nosec G402 -- explicit -k opt-in for expiry checks on self-signed certs
-		ClientSessionCache: env.TLSSessionCache,
 	}
 	tlsConn := tls.Client(rawConn, tlsCfg)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {

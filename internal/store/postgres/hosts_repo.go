@@ -338,7 +338,7 @@ func hydrateHostsLongOutputs(ctx context.Context, q rowQuerier, codec *outputcod
 	return out, nil
 }
 
-func scanHostsFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.HostStatus, error) {
+func scanRawHostsFromQuery(rows pgx.Rows) ([]rawHostRow, error) {
 	var raw []rawHostRow
 	for rows.Next() {
 		rh, err := scanHostRaw(rows)
@@ -353,6 +353,14 @@ func scanHostsFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Co
 		return nil, err
 	}
 	rows.Close()
+	return raw, nil
+}
+
+func scanHostsFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.HostStatus, error) {
+	raw, err := scanRawHostsFromQuery(rows)
+	if err != nil {
+		return nil, err
+	}
 	return hydrateHostsLongOutputs(ctx, q, codec, raw)
 }
 
@@ -551,7 +559,12 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 	if err != nil {
 		return nil, 0, err
 	}
-	out, err := scanHostsFromQuery(ctx, tx, s.outputCodec, rows)
+	raw, err := scanRawHostsFromQuery(rows)
+	if err != nil {
+		return nil, 0, err
+	}
+	_ = tx.Rollback(ctx)
+	out, err := hydrateHostsLongOutputs(ctx, s.pool, s.outputCodec, raw)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -643,7 +656,12 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 	if err != nil {
 		return nil, "", 0, err
 	}
-	out, err := scanHostsFromQuery(ctx, tx, s.outputCodec, rows)
+	raw, err := scanRawHostsFromQuery(rows)
+	if err != nil {
+		return nil, "", 0, err
+	}
+	_ = tx.Rollback(ctx)
+	out, err := hydrateHostsLongOutputs(ctx, s.pool, s.outputCodec, raw)
 	if err != nil {
 		return nil, "", 0, err
 	}

@@ -187,10 +187,14 @@ export const ConfigFileEditor: React.FC<{ user: AuthUser }> = ({ user }) => {
     saveErrorCode === 'sha256_mismatch' ||
     saveErrorCode === 'precondition_failed';
 
-  const lineCount = useMemo(
-    () => Math.max(1, editorContent ? editorContent.replace(/\r\n/g, '\n').split('\n').length : 1),
-    [editorContent],
-  );
+  const lineCount = useMemo(() => {
+    if (!editorContent) return 1;
+    let lines = 1;
+    for (let i = 0; i < editorContent.length; i += 1) {
+      if (editorContent.charCodeAt(i) === 10) lines += 1;
+    }
+    return lines;
+  }, [editorContent]);
   const lineNumbers = useMemo(
     () => Array.from({ length: lineCount }, (_, idx) => idx + 1),
     [lineCount],

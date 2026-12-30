@@ -14,16 +14,47 @@ import (
 // of the form [@][start:][end], where "~" denotes negative infinity and an
 // omitted end after ":" denotes positive infinity.
 type Range struct {
-	Raw       string
-	Start     float64
-	End       float64
-	StartStr  string
-	EndStr    string
-	StartInf  bool // true for "~:" (negative infinity)
-	EndInf    bool // true for "10:" (positive infinity)
-	Inside    bool // true when prefixed with "@"
-	IsSimple  bool // true when plain numeric scalar (no "@", no ":", no "~")
-	SimpleVal float64
+	Raw          string
+	Start        float64
+	End          float64
+	StartStr     string
+	EndStr       string
+	StartInf     bool // true for "~:" (negative infinity)
+	EndInf       bool // true for "10:" (positive infinity)
+	Inside       bool // true when prefixed with "@"
+	IsSimple     bool // true when plain numeric scalar (no "@", no ":", no "~")
+	SimpleVal    float64
+	startRat     *big.Rat
+	endRat       *big.Rat
+	startUint    uint64
+	endUint      uint64
+	startNeg     bool
+	endNeg       bool
+	hasStartUint bool
+	hasEndUint   bool
+}
+
+func (r *Range) precomputeBounds() {
+	if !r.StartInf && r.StartStr != "" {
+		if u, err := strconv.ParseUint(r.StartStr, 10, 64); err == nil {
+			r.startUint = u
+			r.hasStartUint = true
+		} else if strings.HasPrefix(r.StartStr, "-") {
+			r.startNeg = true
+		} else if rat, ok := new(big.Rat).SetString(r.StartStr); ok {
+			r.startRat = rat
+		}
+	}
+	if !r.EndInf && r.EndStr != "" {
+		if u, err := strconv.ParseUint(r.EndStr, 10, 64); err == nil {
+			r.endUint = u
+			r.hasEndUint = true
+		} else if strings.HasPrefix(r.EndStr, "-") {
+			r.endNeg = true
+		} else if rat, ok := new(big.Rat).SetString(r.EndStr); ok {
+			r.endRat = rat
+		}
+	}
 }
 
 // ParseRange parses a strict Nagios threshold specification (rejecting decimal
@@ -71,6 +102,7 @@ func parseRange(raw string, allowComma bool) (Range, error) {
 		r.StartStr = "0"
 		r.End = v
 		r.EndStr = s
+		r.precomputeBounds()
 		return r, nil
 	}
 
@@ -116,6 +148,7 @@ func parseRange(raw string, allowComma bool) (Range, error) {
 	if !r.StartInf && !r.EndInf && r.Start > r.End {
 		return Range{}, fmt.Errorf("invalid threshold range %q: start (%g) > end (%g)", orig, r.Start, r.End)
 	}
+	r.precomputeBounds()
 	return r, nil
 }
 
@@ -161,11 +194,18 @@ func (r Range) AlertsScalarOrRange(v float64, zeroDisabled bool) bool {
 // AlertsUint reports whether an unsigned 64-bit integer violates the Nagios range
 // without IEEE 754 float64 precision loss for values above 2^53.
 func (r Range) AlertsUint(u uint64) bool {
-	valRat := new(big.Rat).SetInt(new(big.Int).SetUint64(u))
 	outside := false
+	var valRat *big.Rat
 	if !r.StartInf {
-		if startRat, ok := new(big.Rat).SetString(r.StartStr); ok {
-			if valRat.Cmp(startRat) < 0 {
+		if r.hasStartUint {
+			if u < r.startUint {
+				outside = true
+			}
+		} else if r.startNeg {
+			// u >= 0 > negative start
+		} else if r.startRat != nil {
+			valRat = new(big.Rat).SetInt(new(big.Int).SetUint64(u))
+			if valRat.Cmp(r.startRat) < 0 {
 				outside = true
 			}
 		} else if float64(u) < r.Start {
@@ -173,8 +213,18 @@ func (r Range) AlertsUint(u uint64) bool {
 		}
 	}
 	if !outside && !r.EndInf {
-		if endRat, ok := new(big.Rat).SetString(r.EndStr); ok {
-			if valRat.Cmp(endRat) > 0 {
+		if r.hasEndUint {
+			if u > r.endUint {
+				outside = true
+			}
+		} else if r.endNeg {
+			// u >= 0 > negative end
+			outside = true
+		} else if r.endRat != nil {
+			if valRat == nil {
+				valRat = new(big.Rat).SetInt(new(big.Int).SetUint64(u))
+			}
+			if valRat.Cmp(r.endRat) > 0 {
 				outside = true
 			}
 		} else if float64(u) > r.End {
@@ -187,11 +237,33 @@ func (r Range) AlertsUint(u uint64) bool {
 	return outside
 }
 
-// FormatRangePerf renders r for plugin perfdata output, scaling plain numeric
-// thresholds while preserving explicit Nagios range expressions verbatim.
+// FormatRangePerf renders r for plugin perfdata output, converting its bounds to the unit of the
+// performance data (a scale of 1000 turns seconds into milliseconds).
 func FormatRangePerf(r Range, scale float64) string {
-	if r.IsSimple {
-		return strconv.FormatFloat(r.SimpleVal*scale, 'g', -1, 64)
+	format := func(v float64) string {
+		if scale != 1 {
+			v = math.Round(v*scale*1e6) / 1e6
+		}
+		return strconv.FormatFloat(v, 'f', -1, 64)
 	}
-	return r.Raw
+	if r.IsSimple {
+		return format(r.SimpleVal)
+	}
+	if scale == 1 {
+		return r.Raw
+	}
+	var b strings.Builder
+	if r.Inside {
+		b.WriteByte('@')
+	}
+	if r.StartInf {
+		b.WriteByte('~')
+	} else {
+		b.WriteString(format(r.Start))
+	}
+	b.WriteByte(':')
+	if !r.EndInf {
+		b.WriteString(format(r.End))
+	}
+	return b.String()
 }

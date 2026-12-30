@@ -3,11 +3,16 @@ x-backend-base: &backend-base
     context: .
     dockerfile: Dockerfile
 
+# Credentials of the cloud checks (see .env.example). Only the services that run checks receive them.
+x-cloud-credentials: &cloud-credentials
+  - path: .env.cloud
+    required: false
+
 x-cluster-db-env: &cluster-db-env
   SHINKEN_DATABASE_URL: postgres://${POSTGRES_USER:-shinken}:${POSTGRES_PASSWORD:-shinken}@postgres:5432/${POSTGRES_DB:-shinken}?sslmode=disable
 
 x-cluster-rpc-env: &cluster-rpc-env
-  SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:?set SHINKEN_CLUSTER_RPC_TOKEN in .env}
+  SHINKEN_RPC_TOKEN: ${SHINKEN_CLUSTER_RPC_TOKEN:-}
 
 x-cluster-broker-env: &cluster-broker-env
   <<: [*cluster-db-env, *cluster-rpc-env]
@@ -15,9 +20,9 @@ x-cluster-broker-env: &cluster-broker-env
   SHINKEN_ALLOW_INSECURE_COOKIES: ${SHINKEN_CLUSTER_ALLOW_INSECURE_COOKIES:-false}
   SHINKEN_TRUSTED_PROXIES: ${SHINKEN_CLUSTER_TRUSTED_PROXIES:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
   SHINKEN_LIVESTATUS_ALLOWED_CIDRS: ${SHINKEN_LIVESTATUS_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
-  SHINKEN_JWT_SECRET: ${SHINKEN_CLUSTER_JWT_SECRET:?set SHINKEN_CLUSTER_JWT_SECRET in .env}
+  SHINKEN_JWT_SECRET: ${SHINKEN_CLUSTER_JWT_SECRET:-}
   SHINKEN_ADMIN_USER: ${SHINKEN_CLUSTER_ADMIN_USER:-admin}
-  SHINKEN_ADMIN_PASSWORD: ${SHINKEN_CLUSTER_ADMIN_PASSWORD:?set SHINKEN_CLUSTER_ADMIN_PASSWORD in .env}
+  SHINKEN_ADMIN_PASSWORD: ${SHINKEN_CLUSTER_ADMIN_PASSWORD:-}
 
 services:
   postgres:
@@ -40,6 +45,7 @@ services:
   shinken:
     <<: *backend-base
     command: ["all-in-one", "--config-dir", "/app/configs/demo", "--api-addr", ":8090", "--livestatus-addr", ":6557", "--nsca-addr", ":5667"]
+    env_file: *cloud-credentials
     environment:
       SHINKEN_DEV_MODE: ${SHINKEN_DEV_MODE:-true}
       SHINKEN_ALLOW_INSECURE_RPC: ${SHINKEN_ALLOW_INSECURE_RPC:-true}
@@ -156,6 +162,7 @@ services:
     <<: *backend-base
     profiles: ["cluster"]
     command: ["poller", "--name", "poller-1", "--realm", "All", "--listen", ":7771", "--advertise", "poller-1", "--port", "7771"]
+    env_file: *cloud-credentials
     environment:
       <<: *cluster-rpc-env
     healthcheck:
@@ -168,6 +175,7 @@ services:
     <<: *backend-base
     profiles: ["cluster"]
     command: ["poller", "--name", "poller-2", "--realm", "All", "--listen", ":7771", "--advertise", "poller-2", "--port", "7771"]
+    env_file: *cloud-credentials
     environment:
       <<: *cluster-rpc-env
     healthcheck:
@@ -196,7 +204,8 @@ services:
       - "127.0.0.1:5668:5667"
     environment:
       <<: *cluster-rpc-env
-      SHINKEN_NSCA_PASSWORD: ${SHINKEN_CLUSTER_NSCA_PASSWORD:?set SHINKEN_CLUSTER_NSCA_PASSWORD in .env}
+      SHINKEN_NSCA_PASSWORD: ${SHINKEN_CLUSTER_NSCA_PASSWORD:-}
+      SHINKEN_NSCA_ENCRYPTION: ${SHINKEN_CLUSTER_NSCA_ENCRYPTION:-1}
       SHINKEN_NSCA_ALLOWED_CIDRS: ${SHINKEN_NSCA_ALLOWED_CIDRS:-127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 7773"]

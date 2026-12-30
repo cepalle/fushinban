@@ -76,9 +76,46 @@ func appendEscalationTargets(targets []string, esc *escalationSpec, cgs map[stri
 	return targets
 }
 
+type escalationList struct {
+	host []domain.HostEscalation
+	svc  []domain.ServiceEscalation
+}
+
+func (el escalationList) len() int {
+	if len(el.host) > 0 {
+		return len(el.host)
+	}
+	return len(el.svc)
+}
+
+func (el escalationList) at(i int) escalationSpec {
+	if len(el.host) > 0 {
+		esc := &el.host[i]
+		return escalationSpec{
+			firstNotification:    esc.FirstNotification,
+			lastNotification:     esc.LastNotification,
+			notificationInterval: esc.NotificationInterval,
+			escalationPeriod:     esc.EscalationPeriod,
+			escalationOptions:    esc.EscalationOptions,
+			contacts:             esc.Contacts,
+			contactGroups:        esc.ContactGroups,
+		}
+	}
+	esc := &el.svc[i]
+	return escalationSpec{
+		firstNotification:    esc.FirstNotification,
+		lastNotification:     esc.LastNotification,
+		notificationInterval: esc.NotificationInterval,
+		escalationPeriod:     esc.EscalationPeriod,
+		escalationOptions:    esc.EscalationOptions,
+		contacts:             esc.Contacts,
+		contactGroups:        esc.ContactGroups,
+	}
+}
+
 func evalNotification(
 	in notifEvalInput,
-	escalations []escalationSpec,
+	escalations escalationList,
 	ctx EvalContext,
 	now time.Time,
 ) *NotificationEvent {
@@ -108,13 +145,14 @@ func evalNotification(
 
 		var escTargets []string
 		var useEsc bool
-		for i := range escalations {
-			esc := &escalations[i]
+		n := escalations.len()
+		for i := range n {
+			esc := escalations.at(i)
 			if !matchesEscalation(in.prevNotifNumber, esc.firstNotification, esc.lastNotification, esc.escalationPeriod, esc.escalationOptions, "r", ctx, now) {
 				continue
 			}
 			useEsc = true
-			escTargets = appendEscalationTargets(escTargets, esc, ctx.ContactGroups)
+			escTargets = appendEscalationTargets(escTargets, &esc, ctx.ContactGroups)
 		}
 		return &NotificationEvent{
 			Type:    domain.NotificationRecovery,
@@ -153,23 +191,29 @@ func evalNotification(
 
 	nextNum := *in.notificationNumber + 1
 	interval := in.notificationInterval
-	var escTargets []string
 	var useEsc bool
 	var escInterval time.Duration
 	var hasPositiveEscInterval bool
-	for i := range escalations {
-		esc := &escalations[i]
+	n := escalations.len()
+	var matchedMask uint64
+	var matchedIdx []int
+	for i := range n {
+		esc := escalations.at(i)
 		if !matchesEscalation(nextNum, esc.firstNotification, esc.lastNotification, esc.escalationPeriod, esc.escalationOptions, in.optCode, ctx, now) {
 			continue
 		}
 		useEsc = true
+		if i < 64 {
+			matchedMask |= 1 << i
+		} else {
+			matchedIdx = append(matchedIdx, i)
+		}
 		if esc.notificationInterval > 0 {
 			hasPositiveEscInterval = true
 			if escInterval == 0 || esc.notificationInterval < escInterval {
 				escInterval = esc.notificationInterval
 			}
 		}
-		escTargets = appendEscalationTargets(escTargets, esc, ctx.ContactGroups)
 	}
 	if useEsc {
 		if hasPositiveEscInterval {
@@ -180,33 +224,36 @@ func evalNotification(
 		}
 	}
 
-	if *in.notificationNumber == 0 || in.hardChange {
-		*in.notificationNumber = nextNum
-		*in.lastNotification = &now
-		return &NotificationEvent{
-			Type:        domain.NotificationProblem,
-			State:       in.stateStr,
-			Output:      in.output,
-			Number:      nextNum,
-			Targets:     escTargets,
-			UseEsc:      useEsc,
-			EscInterval: escInterval,
+	shouldSend := *in.notificationNumber == 0 || in.hardChange ||
+		(interval > 0 && *in.lastNotification != nil && now.Sub(**in.lastNotification) >= interval)
+	if !shouldSend {
+		return nil
+	}
+
+	var escTargets []string
+	if useEsc {
+		for i := range min(n, 64) {
+			if (matchedMask & (1 << i)) != 0 {
+				esc := escalations.at(i)
+				escTargets = appendEscalationTargets(escTargets, &esc, ctx.ContactGroups)
+			}
+		}
+		for _, i := range matchedIdx {
+			esc := escalations.at(i)
+			escTargets = appendEscalationTargets(escTargets, &esc, ctx.ContactGroups)
 		}
 	}
-	if interval > 0 && *in.lastNotification != nil && now.Sub(**in.lastNotification) >= interval {
-		*in.notificationNumber = nextNum
-		*in.lastNotification = &now
-		return &NotificationEvent{
-			Type:        domain.NotificationProblem,
-			State:       in.stateStr,
-			Output:      in.output,
-			Number:      nextNum,
-			Targets:     escTargets,
-			UseEsc:      useEsc,
-			EscInterval: escInterval,
-		}
+	*in.notificationNumber = nextNum
+	*in.lastNotification = &now
+	return &NotificationEvent{
+		Type:        domain.NotificationProblem,
+		State:       in.stateStr,
+		Output:      in.output,
+		Number:      nextNum,
+		Targets:     escTargets,
+		UseEsc:      useEsc,
+		EscInterval: escInterval,
 	}
-	return nil
 }
 
 // EvaluateHostNotifications executes Phase 2 of host check evaluation (called after graph.Analyze).
@@ -236,21 +283,6 @@ func EvaluateHostNotifications(
 	if status.State == domain.HostUnreachable {
 		optCode = "u"
 	}
-	var specs []escalationSpec
-	if len(escalations) > 0 {
-		specs = make([]escalationSpec, len(escalations))
-		for i, esc := range escalations {
-			specs[i] = escalationSpec{
-				firstNotification:    esc.FirstNotification,
-				lastNotification:     esc.LastNotification,
-				notificationInterval: esc.NotificationInterval,
-				escalationPeriod:     esc.EscalationPeriod,
-				escalationOptions:    esc.EscalationOptions,
-				contacts:             esc.Contacts,
-				contactGroups:        esc.ContactGroups,
-			}
-		}
-	}
 	if notif := evalNotification(notifEvalInput{
 		objectType:           domain.ObjectHost,
 		hostName:             cfg.Name,
@@ -276,7 +308,7 @@ func EvaluateHostNotifications(
 		problemStartedAt:     status.ProblemStartedAt,
 		lastNotification:     &status.LastNotification,
 		notificationNumber:   &status.NotificationNumber,
-	}, specs, ctx, now); notif != nil {
+	}, escalationList{host: escalations}, ctx, now); notif != nil {
 		notifs = append(notifs, *notif)
 	}
 	return notifs
@@ -312,21 +344,6 @@ func EvaluateServiceNotifications(
 	case domain.ServiceUnknown:
 		optCode = "u"
 	}
-	var specs []escalationSpec
-	if len(escalations) > 0 {
-		specs = make([]escalationSpec, len(escalations))
-		for i, esc := range escalations {
-			specs[i] = escalationSpec{
-				firstNotification:    esc.FirstNotification,
-				lastNotification:     esc.LastNotification,
-				notificationInterval: esc.NotificationInterval,
-				escalationPeriod:     esc.EscalationPeriod,
-				escalationOptions:    esc.EscalationOptions,
-				contacts:             esc.Contacts,
-				contactGroups:        esc.ContactGroups,
-			}
-		}
-	}
 	if notif := evalNotification(notifEvalInput{
 		objectType:           domain.ObjectService,
 		hostName:             cfg.HostName,
@@ -353,7 +370,7 @@ func EvaluateServiceNotifications(
 		problemStartedAt:     status.ProblemStartedAt,
 		lastNotification:     &status.LastNotification,
 		notificationNumber:   &status.NotificationNumber,
-	}, specs, ctx, now); notif != nil {
+	}, escalationList{svc: escalations}, ctx, now); notif != nil {
 		notifs = append(notifs, *notif)
 	}
 	return notifs

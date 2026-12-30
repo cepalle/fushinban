@@ -1,0 +1,7 @@
+{
+  "name": "cloud-azure",
+  "version": "1.0.0",
+  "description": "Microsoft Azure: health of a resource, virtual machines, AKS clusters and Azure Monitor metrics.",
+  "category": "cloud",
+  "tags": ["azure", "microsoft", "cloud", "vm", "aks", "monitor"]
+}
