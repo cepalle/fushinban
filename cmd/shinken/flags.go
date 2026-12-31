@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -116,12 +117,30 @@ func envFloat(key string, fallback float64) float64 {
 	return fallback
 }
 
-func applyRuntimeMemLimit(logger *slog.Logger) memlimit.Result {
-	return memlimit.Apply(memlimit.Config{
+func applyRuntimeMemLimit(logger *slog.Logger) {
+	memlimit.Apply(memlimit.Config{
 		Auto:   envBool("SHINKEN_AUTO_MEMLIMIT", true),
-		Ratio:  envFloat("SHINKEN_MEMLIMIT_RATIO", memlimit.DefaultRatio),
+		Ratio:  envFloat("SHINKEN_MEMLIMIT_RATIO", 0),
 		Logger: logger,
 	})
+	logger.Info("default limits follow this machine", "memory_mib", memlimit.Budget()>>20, "processors", runtime.GOMAXPROCS(0))
+}
+
+const pollerWorkersUsage = "how many checks run at the same time (0=from the processors and the memory)"
+
+type lateEventsFlag struct{ mib int }
+
+func addLateEventsFlag(fs *flag.FlagSet) *lateEventsFlag {
+	f := &lateEventsFlag{}
+	fs.IntVar(&f.mib, "late-events-memory", envInt("SHINKEN_LATE_EVENTS_MEMORY", 0), "memory for the results that wait for a late broker or database, in MiB (0=a quarter of what the process may use)")
+	return f
+}
+
+func (f *lateEventsFlag) bytes() (int64, error) {
+	if f.mib < 0 {
+		return 0, fmt.Errorf("invalid --late-events-memory %d: must be >= 0", f.mib)
+	}
+	return int64(f.mib) << 20, nil
 }
 
 type pprofFlags struct {
@@ -733,7 +752,7 @@ type memoryStoreFlags struct {
 
 func addMemoryStoreFlags(fs *flag.FlagSet) *memoryStoreFlags {
 	cfg := &memoryStoreFlags{}
-	fs.BoolVar(&cfg.AutoScale, "memory-auto-scale", envBool("SHINKEN_MEMORY_AUTO_SCALE", true), "scale unset in-memory store caps proportionally when GOMEMLIMIT is below 1 GiB")
+	fs.BoolVar(&cfg.AutoScale, "memory-auto-scale", envBool("SHINKEN_MEMORY_AUTO_SCALE", true), "scale unset in-memory store caps with the memory the process may use; the defaults are for 1 GiB")
 	fs.IntVar(&cfg.MaxPerfdataPoints, "memory-max-perfdata-points", envInt("SHINKEN_MEMORY_MAX_PERFDATA_POINTS", 0), fmt.Sprintf("max raw perfdata points in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxPerfdataPoints))
 	fs.IntVar(&cfg.MaxHourlyBuckets, "memory-max-hourly-buckets", envInt("SHINKEN_MEMORY_MAX_HOURLY_BUCKETS", 0), fmt.Sprintf("max hourly perfdata rollup buckets in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxHourlyBuckets))
 	fs.IntVar(&cfg.MaxHistoryRows, "memory-max-history-rows", envInt("SHINKEN_MEMORY_MAX_HISTORY_ROWS", 0), fmt.Sprintf("max state history rows in memory store (0=default %d, -1=unlimited)", memory.DefaultMaxHistoryRows))

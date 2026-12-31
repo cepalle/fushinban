@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
@@ -113,7 +114,7 @@ func importSingleWhisperFile(
 		if arch.points == 0 {
 			continue
 		}
-		if arch.points > maxWhisperPoints {
+		if int(arch.points) > memlimit.Scale(maxWhisperPoints) {
 			return fmt.Errorf("whisper archive %d in %s exceeds max points (%d)", idx, path, arch.points)
 		}
 		archStart := int64(arch.offset)
@@ -202,12 +203,13 @@ func importSingleRRDXMLFile(
 	}
 	defer func() { _ = f.Close() }()
 
-	data, err := io.ReadAll(io.LimitReader(f, maxRRDXMLFileBytes+1))
+	limit := memlimit.Scale[int64](maxRRDXMLFileBytes)
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return fmt.Errorf("read rrd xml file %s: %w", path, err)
 	}
-	if int64(len(data)) > maxRRDXMLFileBytes {
-		return fmt.Errorf("rrd xml file %s exceeds maximum size of %d bytes", path, maxRRDXMLFileBytes)
+	if int64(len(data)) > limit {
+		return fmt.Errorf("rrd xml file %s exceeds maximum size of %d bytes", path, limit)
 	}
 
 	var doc rrdDumpDoc

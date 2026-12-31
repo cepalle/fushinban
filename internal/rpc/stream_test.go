@@ -83,7 +83,7 @@ func TestPushConfigStaysReadableByOlderDaemons(t *testing.T) {
 	req := configPush(3)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var got PushConfigRequest
-		if err := DecodeJSONWithLimit(w, r, &got, LargeMaxRPCBodyBytes); err != nil || !reflect.DeepEqual(got, req) {
+		if err := DecodeJSONWithLimit(w, r, &got, LargeBodyLimit()); err != nil || !reflect.DeepEqual(got, req) {
 			http.Error(w, fmt.Sprint(err), http.StatusBadRequest)
 		}
 	}))

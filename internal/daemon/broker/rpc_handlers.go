@@ -137,7 +137,7 @@ func (d *Daemon) handlePushConfig(w http.ResponseWriter, r *http.Request) {
 
 func (d *Daemon) handleRetention(w http.ResponseWriter, r *http.Request) {
 	var req rpc.RetentionRequest
-	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeMaxRPCBodyBytes); err != nil {
+	if err := rpc.DecodeJSONWithLimit(w, r, &req, rpc.LargeBodyLimit()); err != nil {
 		rpc.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

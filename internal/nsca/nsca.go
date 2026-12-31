@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/clock"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
@@ -71,10 +72,10 @@ const (
 	// DefaultConnTimeout is the default per-connection I/O deadline.
 	DefaultConnTimeout = 15 * time.Second
 
-	// DefaultMaxConnections bounds concurrent NSCA TCP client handlers.
+	// DefaultMaxConnections bounds concurrent NSCA TCP client handlers, for a process of 1 GiB.
 	DefaultMaxConnections = 2048
 
-	// DefaultMaxConnsPerIP bounds concurrent NSCA connections from a single client IP.
+	// DefaultMaxConnsPerIP bounds concurrent NSCA connections from a single client IP, for a process of 1 GiB.
 	DefaultMaxConnsPerIP = 64
 
 	// DefaultMaxConnLifetime bounds total wall-clock lifetime of a single NSCA TCP connection.
@@ -369,7 +370,7 @@ func (s *Server) maxPacketAge() time.Duration {
 
 func (s *Server) maxConnsPerIP() int {
 	if s.MaxConnsPerIP <= 0 {
-		return DefaultMaxConnsPerIP
+		return memlimit.Scale(DefaultMaxConnsPerIP)
 	}
 	return s.MaxConnsPerIP
 }
@@ -483,7 +484,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 
 	maxConns := s.MaxConnections
 	if maxConns <= 0 {
-		maxConns = DefaultMaxConnections
+		maxConns = memlimit.Scale(DefaultMaxConnections)
 	}
 	maxPerIP := s.maxConnsPerIP()
 	sem := make(chan struct{}, maxConns)

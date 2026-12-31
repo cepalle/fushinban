@@ -13,9 +13,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
@@ -49,13 +51,20 @@ type RawConfig struct {
 	assumed assumedInterval
 }
 
-const (
-	// Sites with 250,000 services often have one definition for each, or one file for each host,
-	// written by another tool.
-	maxConfigFileBytes = 256 << 20 // per config file
-	maxConfigFiles     = 200_000   // max total files loaded per directory
-	maxConfigBlocks    = 2_000_000 // max total define blocks parsed per config
+// Sites with 250,000 services often have one definition for each, or one file for each host, written
+// by another tool. These limits follow the memory of the machine: the figures are for 1 GiB.
+var (
+	maxConfigFileBytes = scaledOnce(256 << 20) // per config file
+	maxConfigFiles     = scaledOnce(200_000)   // per directory
+	maxConfigBlocks    = scaledOnce(2_000_000) // "define" blocks per config
+	maxRelationEdges   = scaledOnce(200_000)   // dependencies or escalations per config
+)
 
+func scaledOnce(limit int) func() int {
+	return sync.OnceValue(func() int { return memlimit.Scale(limit) })
+}
+
+const (
 	maxInternLen     = 128  // intern short repeated config tokens; clone longer values
 	maxInternEntries = 8192 // cap per-file interner table size
 )
@@ -94,16 +103,16 @@ func (si *stringInterner) intern(s string) string {
 // ParseBytes decodes arbitrary byte encodings (UTF-8, UTF-16 BOM, Windows-1252)
 // and parses Nagios/Shinken object configuration blocks.
 func ParseBytes(filename string, data []byte) (*RawConfig, error) {
-	if len(data) > maxConfigFileBytes {
-		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", filename, maxConfigFileBytes)
+	if len(data) > maxConfigFileBytes() {
+		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", filename, maxConfigFileBytes())
 	}
 	return ParseText(filename, textenc.DecodeBytes(data))
 }
 
 // ParseText parses Nagios/Shinken object configuration text (used by the API validator sandbox).
 func ParseText(filename, content string) (*RawConfig, error) {
-	if len(content) > maxConfigFileBytes {
-		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", filename, maxConfigFileBytes)
+	if len(content) > maxConfigFileBytes() {
+		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", filename, maxConfigFileBytes())
 	}
 	rc := &RawConfig{
 		UserMacros:     make(map[string]string),
@@ -368,12 +377,12 @@ func readRootFile(root *os.Root, rootCanonical, fullPath string) ([]byte, error)
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	data, err := io.ReadAll(io.LimitReader(f, maxConfigFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxConfigFileBytes())+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxConfigFileBytes {
-		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", fullPath, maxConfigFileBytes)
+	if len(data) > maxConfigFileBytes() {
+		return nil, fmt.Errorf("config file %s exceeds maximum size of %d bytes", fullPath, maxConfigFileBytes())
 	}
 	return data, nil
 }
@@ -459,8 +468,8 @@ func collectConfinedDir(root *os.Root, rootCanonical, dirCanonical string, visit
 			if visitedFiles[entryCanonical] {
 				continue
 			}
-			if len(visitedFiles) >= maxConfigFiles {
-				return fmt.Errorf("config exceeds maximum file count of %d", maxConfigFiles)
+			if len(visitedFiles) >= maxConfigFiles() {
+				return fmt.Errorf("config exceeds maximum file count of %d", maxConfigFiles())
 			}
 			visitedFiles[entryCanonical] = true
 			*jobs = append(*jobs, includeJob{path: entryCanonical, isResource: false})
@@ -475,8 +484,8 @@ func expandIncludeDirectives(root *os.Root, rootCanonical string, includes []inc
 		if visitedFiles[target] {
 			return nil
 		}
-		if len(visitedFiles) >= maxConfigFiles {
-			return fmt.Errorf("config exceeds maximum file count of %d", maxConfigFiles)
+		if len(visitedFiles) >= maxConfigFiles() {
+			return fmt.Errorf("config exceeds maximum file count of %d", maxConfigFiles())
 		}
 		visitedFiles[target] = true
 		jobs = append(jobs, includeJob{path: target, isResource: isResource})
@@ -623,8 +632,8 @@ func loadFilesParallel(root *os.Root, rootCanonical string, jobs []includeJob, r
 
 	totalBlocks := len(rc.Blocks)
 	for _, pf := range results {
-		if len(pf.sub.Blocks) > maxConfigBlocks-totalBlocks {
-			return fmt.Errorf("config exceeds maximum block count of %d", maxConfigBlocks)
+		if len(pf.sub.Blocks) > maxConfigBlocks()-totalBlocks {
+			return fmt.Errorf("config exceeds maximum block count of %d", maxConfigBlocks())
 		}
 		totalBlocks += len(pf.sub.Blocks)
 	}
@@ -664,8 +673,8 @@ func parseContent(file, content string, rc *RawConfig, onGlobal func(k, v string
 }
 
 func appendRawBlock(rc *RawConfig, cur *RawBlock) error {
-	if len(rc.Blocks) >= maxConfigBlocks {
-		return fmt.Errorf("%s:%d: config exceeds maximum block count of %d", cur.File, cur.Line, maxConfigBlocks)
+	if len(rc.Blocks) >= maxConfigBlocks() {
+		return fmt.Errorf("%s:%d: config exceeds maximum block count of %d", cur.File, cur.Line, maxConfigBlocks())
 	}
 	rc.Blocks = append(rc.Blocks, cur)
 	return nil

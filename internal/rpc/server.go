@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 )
 
 const (
@@ -43,13 +44,11 @@ const (
 
 	// SmallMaxRPCBodyBytes caps standard RPC JSON request bodies (4 MiB).
 	SmallMaxRPCBodyBytes int64 = 4 << 20
-	// LargeMaxRPCBodyBytes caps large RPC JSON request bodies (128 MiB). DecodeConfig accepts
-	// more once decompressed.
-	LargeMaxRPCBodyBytes int64 = 128 << 20
-	// DefaultMaxRPCBodyBytes aliases LargeMaxRPCBodyBytes for backward compatibility
-	// with DecodeJSONWithLimit callers passing maxBytes <= 0.
-	DefaultMaxRPCBodyBytes int64 = LargeMaxRPCBodyBytes
 )
+
+// LargeBodyLimit caps large RPC JSON request bodies: 128 MiB for a process of 1 GiB, more with more
+// memory. DecodeConfig accepts more once decompressed.
+func LargeBodyLimit() int64 { return memlimit.Scale[int64](128 << 20) }
 
 type rpcCtxKey string
 
@@ -1015,7 +1014,7 @@ func WriteJSONForRequest(w http.ResponseWriter, r *http.Request, status int, v a
 
 // DecodeJSON decodes a bounded JSON request body (supporting optional gzip compression)
 // up to SmallMaxRPCBodyBytes (4 MiB). Callers accepting large payloads should use
-// DecodeJSONWithLimit with LargeMaxRPCBodyBytes, or DecodeConfig for a PushConfigRequest.
+// DecodeJSONWithLimit with LargeBodyLimit, or DecodeConfig for a PushConfigRequest.
 func DecodeJSON(r *http.Request, dst any) error {
 	return DecodeJSONWithLimit(nil, r, dst, SmallMaxRPCBodyBytes)
 }
@@ -1029,7 +1028,7 @@ func DecodeJSONWithLimit(w http.ResponseWriter, r *http.Request, dst any, maxByt
 	defer r.Body.Close()
 
 	if maxBytes <= 0 {
-		maxBytes = DefaultMaxRPCBodyBytes
+		maxBytes = LargeBodyLimit()
 	}
 
 	var reader io.Reader = http.MaxBytesReader(w, r.Body, maxBytes)

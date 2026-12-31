@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/cepalle/shinken-go/internal/daemon/cluster"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/netguard"
 )
 
@@ -32,7 +33,8 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	querySocket := fs.String("query-socket", envStr("SHINKEN_QUERY_SOCKET", ""), "optional Nagios 4 Query Handler Unix socket path (nagios.qh)")
 	rpcBase := fs.Int("rpc-base-port", envInt("SHINKEN_RPC_BASE_PORT", 17770), "base loopback RPC port (0=ephemeral)")
 	retCfg := addRetentionFlags(fs)
-	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 16), "poller worker count")
+	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 0), pollerWorkersUsage)
+	lateEvents := addLateEventsFlag(fs)
 	pollerTags := fs.String("poller-tags", envStr("SHINKEN_POLLER_TAGS", ""), "comma-separated poller_tag values for the embedded poller")
 	reactionnerTags := fs.String("reactionner-tags", envStr("SHINKEN_REACTIONNER_TAGS", ""), "comma-separated reactionner_tag values for the embedded reactionner")
 	plugCfg := addPluginExecutionFlags(fs)
@@ -85,8 +87,12 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
-	memLimitRes := applyRuntimeMemLimit(logger)
-	memOpts, memAutoScaled, err := memCfg.options(!*outputMut, memLimitRes.MemoryLimitBytes)
+	lateEventsBytes, err := lateEvents.bytes()
+	if err != nil {
+		return err
+	}
+	applyRuntimeMemLimit(logger)
+	memOpts, memAutoScaled, err := memCfg.options(!*outputMut, memlimit.Budget())
 	if err != nil {
 		return err
 	}
@@ -136,6 +142,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 		Version:                    version,
 		RPCBasePort:                *rpcBase,
 		Workers:                    *workers,
+		LateEventsBytes:            lateEventsBytes,
 		PollerTags:                 splitCSV(*pollerTags),
 		ReactionnerTags:            splitCSV(*reactionnerTags),
 		AllowExternalPlugins:       plugCfg.AllowExternal,

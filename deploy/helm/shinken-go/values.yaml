@@ -117,7 +117,7 @@ lifecycle:
 # plus optional explicit GOMEMLIMIT / GOGC overrides).
 runtime:
   autoMemLimit: true
-  memLimitRatio: "0.85"
+  memLimitRatio: "" # part of the memory limit that may be used, 0.85 by default
   gomemlimit: ""
   gogc: ""
 
@@ -282,7 +282,7 @@ poller:
   replicas: 2
   realm: "All"
   port: 7771
-  workers: 16
+  workers: 0 # checks run at the same time; 0 follows the CPU and memory limits below
   allowExternalPlugins: false
   pluginDir: ""
   # Credentials of the cloud checks (AWS_ACCESS_KEY_ID, OVH_APPLICATION_KEY...), from a Secret of yours:

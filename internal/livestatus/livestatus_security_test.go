@@ -317,12 +317,12 @@ func TestExecute_LimitPushdownCtxCancelMaxScanAndViewerRedaction(t *testing.T) {
 		t.Fatalf("expected pushed host Limit=2 State=UP, got %+v", spy.lastHostFilter)
 	}
 	// Non-exact query hint (host_name substring superset) MUST NOT push the user's Limit=1,
-	// and instead bounds the store scan at maxScanRows+1.
+	// and instead bounds the store scan at maxScanRows()+1.
 	if _, err := Execute(ctx, spy, "GET services\nFilter: host_name = WEB-01\nLimit: 1\n"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.lastSvcFilter.Limit != maxScanRows+1 || spy.lastSvcFilter.Query != "WEB-01" {
-		t.Fatalf("expected Query=WEB-01 with Limit=%d (bounded scan, not pushed Limit=1), got %+v", maxScanRows+1, spy.lastSvcFilter)
+	if spy.lastSvcFilter.Limit != maxScanRows()+1 || spy.lastSvcFilter.Query != "WEB-01" {
+		t.Fatalf("expected Query=WEB-01 with Limit=%d (bounded scan, not pushed Limit=1), got %+v", maxScanRows()+1, spy.lastSvcFilter)
 	}
 
 	// 2. Cancelled context stops scan loop immediately.
@@ -333,7 +333,8 @@ func TestExecute_LimitPushdownCtxCancelMaxScanAndViewerRedaction(t *testing.T) {
 	}
 
 	// 3. Scan cap (> maxScanRows) rejects query instead of unbounded scan.
-	many := make([]domain.HostStatus, maxScanRows+1)
+	limitMemory(t, 1<<30)
+	many := make([]domain.HostStatus, maxScanRows()+1)
 	for i := range many {
 		many[i] = domain.HostStatus{Name: "h", State: domain.HostUp}
 	}

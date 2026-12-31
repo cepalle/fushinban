@@ -92,7 +92,7 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | `SHINKEN_ARBITER_URLS` | Adresses des Arbiters, pour le Broker | |
 | `SHINKEN_ARBITER_URL` | La même chose avec un seul Arbiter | |
 | `SHINKEN_BROKER_REALM_FILTER` | Le Broker n'enregistre que son propre royaume | `false` |
-| `SHINKEN_POLLER_WORKERS` | [Contrôles exécutés en même temps](./scaling.md#les-workers-des-pollers) | `16` |
+| `SHINKEN_POLLER_WORKERS` | [Contrôles exécutés en même temps](./scaling.md#les-workers-des-pollers) | Selon les processeurs et la mémoire |
 | `SHINKEN_REACTIONNER_WORKERS` | Alertes envoyées en même temps | `16` |
 | `SHINKEN_TAGS` | `poller_tag` ou `reactionner_tag` servi par le démon | |
 | `SHINKEN_POLLER_TAGS`, `SHINKEN_REACTIONNER_TAGS` | La même chose, pour `all-in-one` | |
@@ -198,13 +198,14 @@ Ces limites ne s'appliquent que si `SHINKEN_DATABASE_URL` est vide. `-1` retire 
 | `SHINKEN_MEMORY_MAX_SNAPSHOTS` | `32` |
 | `SHINKEN_MEMORY_MAX_CONFIG_REVISIONS` | `200` |
 | `SHINKEN_MEMORY_MAX_DISCOVERY_RUNS` | `50` |
-| `SHINKEN_MEMORY_AUTO_SCALE` | `true` : des limites plus basses avec moins de 1 Gio disponible |
+| `SHINKEN_MEMORY_AUTO_SCALE` | `true` : ces limites valent pour 1 Gio, et suivent la mémoire disponible |
 
 ### Mémoire et diagnostic
 
 | Variable | Usage | Par défaut |
 | --- | --- | --- |
-| `SHINKEN_AUTO_MEMLIMIT` | Suivre la limite de mémoire du conteneur | `true` |
-| `SHINKEN_MEMLIMIT_RATIO` | Part de cette limite qui peut être utilisée | `0.85` |
+| `SHINKEN_LATE_EVENTS_MEMORY` | Mémoire d'un Scheduler pour les résultats [que la base n'a pas reçus](./scaling.md#quand-la-base-sarrête), en Mio | Un quart de ce qu'il peut utiliser |
+| `SHINKEN_AUTO_MEMLIMIT` | Régler la limite de mémoire de Go d'après celle du conteneur, ou d'après `SHINKEN_MEMLIMIT_RATIO` | `true` |
+| `SHINKEN_MEMLIMIT_RATIO` | Part de la mémoire du conteneur, ou de la machine, qu'un démon [peut utiliser](./scaling.md#les-limites-qui-suivent-la-machine) | `0.85` dans un conteneur, `0.25` sur une machine |
 | `SHINKEN_PPROF_ADDR` | Adresse du profileur Go | |
 | `SHINKEN_ALLOW_INSECURE_PPROF` | Laisser d'autres machines l'utiliser | `false` |

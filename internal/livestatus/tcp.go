@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/cepalle/shinken-go/internal/memlimit"
 )
 
 const (
@@ -156,11 +158,11 @@ func (s *TCPServer) Serve(ctx context.Context, ln net.Listener) error {
 
 	maxConns := s.MaxConnections
 	if maxConns <= 0 {
-		maxConns = defaultMaxConnections
+		maxConns = memlimit.Scale(defaultMaxConnections)
 	}
 	maxConnsPerIP := s.MaxConnsPerIP
 	if maxConnsPerIP <= 0 {
-		maxConnsPerIP = defaultMaxConnsPerIP
+		maxConnsPerIP = memlimit.Scale(defaultMaxConnsPerIP)
 	}
 	sem := make(chan struct{}, maxConns)
 

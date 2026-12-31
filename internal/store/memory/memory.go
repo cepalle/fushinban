@@ -30,9 +30,7 @@ const (
 	DefaultMaxConfigRevisions  = 200
 	DefaultMaxDiscoveryRuns    = 50
 
-	// memoryLimitBaselineBytes is the Go soft memory limit (1 GiB) at or above which
-	// default in-memory caps remain unscaled. Below this baseline, unset caps scale
-	// down proportionally with GOMEMLIMIT so tight containers do not OOM.
+	// memoryLimitBaselineBytes is the memory the default caps are for.
 	memoryLimitBaselineBytes int64 = 1 << 30
 
 	minScaledPerfdataPoints   = 5_000
@@ -337,17 +335,6 @@ func resolveCap(v, def int) int {
 	return v
 }
 
-func resolveScaledCap(v, def, floor int, scale float64) (int, bool) {
-	if v != 0 {
-		return v, false
-	}
-	scaled := max(int(math.Round(float64(def)*scale)), floor)
-	if scaled >= def {
-		return def, false
-	}
-	return scaled, true
-}
-
 func (o Options) withDefaults() Options {
 	o.MaxPerfdataPoints = resolveCap(o.MaxPerfdataPoints, DefaultMaxPerfdataPoints)
 	o.MaxHourlyBuckets = resolveCap(o.MaxHourlyBuckets, DefaultMaxHourlyBuckets)
@@ -361,34 +348,39 @@ func (o Options) withDefaults() Options {
 	return o
 }
 
-// WithDefaultsForMemoryLimit resolves unset (== 0) cap fields, scaling them down
-// proportionally when limitBytes is an active soft memory limit below 1 GiB
-// (while preserving every explicitly set positive or negative/unlimited cap).
-// Returns the resolved Options and whether any default cap was scaled down.
+// WithDefaultsForMemoryLimit resolves unset (== 0) cap fields in proportion to the memory the process
+// may use, the defaults being for 1 GiB. How many old configurations and scans are kept does not grow
+// above. Caps set to a value, or to unlimited, are kept. It also tells whether any cap was scaled.
 func (o Options) WithDefaultsForMemoryLimit(limitBytes int64) (Options, bool) {
-	if limitBytes <= 0 || limitBytes >= memoryLimitBaselineBytes {
+	if limitBytes <= 0 || limitBytes == math.MaxInt64 {
 		return o.withDefaults(), false
 	}
 	scale := float64(limitBytes) / float64(memoryLimitBaselineBytes)
-	var anyScaled, s bool
-	o.MaxPerfdataPoints, s = resolveScaledCap(o.MaxPerfdataPoints, DefaultMaxPerfdataPoints, minScaledPerfdataPoints, scale)
-	anyScaled = anyScaled || s
-	o.MaxHourlyBuckets, s = resolveScaledCap(o.MaxHourlyBuckets, DefaultMaxHourlyBuckets, minScaledHourlyBuckets, scale)
-	anyScaled = anyScaled || s
-	o.MaxHistoryRows, s = resolveScaledCap(o.MaxHistoryRows, DefaultMaxHistoryRows, minScaledHistoryRows, scale)
-	anyScaled = anyScaled || s
-	o.MaxNotificationRows, s = resolveScaledCap(o.MaxNotificationRows, DefaultMaxNotificationRows, minScaledNotificationRows, scale)
-	anyScaled = anyScaled || s
-	o.MaxAuditRows, s = resolveScaledCap(o.MaxAuditRows, DefaultMaxAuditRows, minScaledAuditRows, scale)
-	anyScaled = anyScaled || s
-	o.MaxOutboxRows, s = resolveScaledCap(o.MaxOutboxRows, DefaultMaxOutboxRows, minScaledOutboxRows, scale)
-	anyScaled = anyScaled || s
-	o.MaxSnapshots, s = resolveScaledCap(o.MaxSnapshots, DefaultMaxSnapshots, minScaledSnapshots, scale)
-	anyScaled = anyScaled || s
-	o.MaxConfigRevisions, s = resolveScaledCap(o.MaxConfigRevisions, DefaultMaxConfigRevisions, minScaledConfigRevisions, scale)
-	anyScaled = anyScaled || s
-	o.MaxDiscoveryRuns, s = resolveScaledCap(o.MaxDiscoveryRuns, DefaultMaxDiscoveryRuns, minScaledDiscoveryRuns, scale)
-	anyScaled = anyScaled || s
+	anyScaled := false
+	for _, c := range []struct {
+		field      *int
+		def, floor int
+		grows      bool
+	}{
+		{&o.MaxPerfdataPoints, DefaultMaxPerfdataPoints, minScaledPerfdataPoints, true},
+		{&o.MaxHourlyBuckets, DefaultMaxHourlyBuckets, minScaledHourlyBuckets, true},
+		{&o.MaxHistoryRows, DefaultMaxHistoryRows, minScaledHistoryRows, true},
+		{&o.MaxNotificationRows, DefaultMaxNotificationRows, minScaledNotificationRows, true},
+		{&o.MaxAuditRows, DefaultMaxAuditRows, minScaledAuditRows, true},
+		{&o.MaxOutboxRows, DefaultMaxOutboxRows, minScaledOutboxRows, true},
+		{&o.MaxSnapshots, DefaultMaxSnapshots, minScaledSnapshots, false},
+		{&o.MaxConfigRevisions, DefaultMaxConfigRevisions, minScaledConfigRevisions, false},
+		{&o.MaxDiscoveryRuns, DefaultMaxDiscoveryRuns, minScaledDiscoveryRuns, false},
+	} {
+		if *c.field != 0 {
+			continue
+		}
+		*c.field = max(int(math.Round(float64(c.def)*scale)), c.floor)
+		if !c.grows {
+			*c.field = min(*c.field, c.def)
+		}
+		anyScaled = anyScaled || *c.field != c.def
+	}
 	return o, anyScaled
 }
 

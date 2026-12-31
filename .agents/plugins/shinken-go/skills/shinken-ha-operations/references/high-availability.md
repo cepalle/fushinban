@@ -25,6 +25,8 @@ PostgreSQL is yours to make reliable, with a replica or a managed service.
 | A Scheduler | Its hosts go to the spare, or to the other Schedulers | The new owner sends those that had not left | Works |
 | A Poller, a Reactionner or a Broker | The others take over | The others take over | Works, on another Broker |
 
+While the database is stopped, the Schedulers keep the results in memory. How long depends on their server: see [when the database stops](./scaling.md#when-the-database-stops).
+
 Automated tests stop each part, with a real database, and verify that no alert is sent twice.
 
 ### Unconfirmed alerts

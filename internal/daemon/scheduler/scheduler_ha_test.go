@@ -973,24 +973,24 @@ func TestScheduler_ReloadPreservesNextCheck_MultiRealmNonStarvation_RemoveAck_An
 		t.Fatalf("expected CmdRemoveAck to delete ack from map, remaining=%+v", s.acks)
 	}
 
-	// Phase 1 drain keeps brokRing; Phase 2 demotion clears brokRing.
+	// Phase 1 drain keeps the buffer; Phase 2 demotion clears the buffer.
 	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "c2", Active: false, Drain: true}); err != nil {
 		t.Fatalf("ApplyConfig Phase 1 drain: %v", err)
 	}
 	s.brokMu.Lock()
-	phase1Len, phase1Seq := s.brokCount, s.brokSeq
+	phase1Len, phase1Seq := s.broks.n, s.brokSeq
 	s.brokMu.Unlock()
 	if phase1Len == 0 {
-		t.Fatal("expected Phase 1 drain to preserve brokRing")
+		t.Fatal("expected Phase 1 drain to preserve the buffer")
 	}
 	if err := s.ApplyConfig(rpc.PushConfigRequest{ConfigHash: "c2", Active: false, Drain: false}); err != nil {
 		t.Fatalf("ApplyConfig Phase 2 demote: %v", err)
 	}
 	s.brokMu.Lock()
-	phase2Len, phase2Seq := s.brokCount, s.brokSeq
+	phase2Len, phase2Seq := s.broks.n, s.brokSeq
 	s.brokMu.Unlock()
 	if phase2Len != 0 || phase2Seq != phase1Seq {
-		t.Fatalf("expected Phase 2 demotion to clear brokRing and keep the numbering, got len=%d seq=%d (was %d)", phase2Len, phase2Seq, phase1Seq)
+		t.Fatalf("expected Phase 2 demotion to clear the buffer and keep the numbering, got len=%d seq=%d (was %d)", phase2Len, phase2Seq, phase1Seq)
 	}
 }
 

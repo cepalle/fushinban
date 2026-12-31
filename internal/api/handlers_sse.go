@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 )
 
 const (
@@ -93,7 +94,7 @@ func newSSEHub(events EventSubscriber, maxPerUser, maxGlobal int) *sseHub {
 		maxPerUser = defaultMaxSSEPerUser
 	}
 	if maxGlobal <= 0 {
-		maxGlobal = defaultMaxSSEGlobal
+		maxGlobal = memlimit.Scale(defaultMaxSSEGlobal)
 	}
 	instID, err := randomURLToken(8)
 	if err != nil {

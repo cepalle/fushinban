@@ -14,6 +14,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/daemon/satellite"
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/plugins"
 	"github.com/cepalle/shinken-go/internal/rpc"
 )
@@ -94,7 +95,7 @@ func New(opts Options) (*Daemon, error) {
 		opts.Version = "1.0.0"
 	}
 	if opts.Workers <= 0 {
-		opts.Workers = 32
+		opts.Workers = memlimit.Workers()
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = pollTickPeriod

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
@@ -32,6 +33,7 @@ func TestExecute_OnlineStatsNoRowBuffering(t *testing.T) {
 		rootFilter: compoundFilter{op: "and", nodes: q.filters},
 		statsSpecs: q.statsSpecs,
 		scope:      catalog.Everything(),
+		maxRows:    100,
 	}
 	if _, err := queryServicesTable(ctx, st, q, false, col); err != nil {
 		t.Fatalf("queryServicesTable: %v", err)
@@ -87,7 +89,8 @@ func TestFormatResponse_MaxResponseBytes413Guard(t *testing.T) {
 		})
 	}
 
-	// 2. Real maxResponseBytes (32 MiB) enforcement via FormatResponse with fixed16 header.
+	// 2. Real maxResponseBytes (32 MiB for a process of 1 GiB) enforcement via FormatResponse with fixed16 header.
+	limitMemory(t, 1<<30)
 	chunk := strings.Repeat("x", 128<<10)
 	rows := make([][]any, 265) // ~33.9 MiB > 32 MiB
 	for i := range rows {
@@ -102,6 +105,24 @@ func TestFormatResponse_MaxResponseBytes413Guard(t *testing.T) {
 	}
 }
 
+// limitMemory makes the limits those of a process that may use this much memory.
+func limitMemory(t *testing.T, limit int64) {
+	t.Helper()
+	old := debug.SetMemoryLimit(limit)
+	t.Cleanup(func() { debug.SetMemoryLimit(old) })
+}
+
+func TestLimitsFollowTheMemory(t *testing.T) {
+	limitMemory(t, 1<<30)
+	if rows := maxScanRows(); rows != 100_000 {
+		t.Errorf("%d rows for 1 GiB", rows)
+	}
+	limitMemory(t, 3<<30)
+	if rows := maxScanRows(); rows != 300_000 {
+		t.Errorf("%d rows for 3 GiB", rows)
+	}
+}
+
 func TestExecute_LimitAndOmitLongOutputAndCustomVarsPushdown(t *testing.T) {
 	ctx := context.Background()
 	st := seedTestStore(t)
@@ -111,12 +132,12 @@ func TestExecute_LimitAndOmitLongOutputAndCustomVarsPushdown(t *testing.T) {
 	})
 	spy := &spyLimitStore{QueryStore: st}
 
-	// 1. Default hosts query pushes Limit=maxScanRows+1 and OmitLongOutput=true.
+	// 1. Default hosts query pushes Limit=maxScanRows()+1 and OmitLongOutput=true.
 	if _, err := Execute(ctx, spy, "GET hosts\nColumns: name state\n"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.lastHostFilter.Limit != maxScanRows+1 || !spy.lastHostFilter.OmitLongOutput {
-		t.Fatalf("expected Limit=%d OmitLongOutput=true on hosts, got %+v", maxScanRows+1, spy.lastHostFilter)
+	if spy.lastHostFilter.Limit != maxScanRows()+1 || !spy.lastHostFilter.OmitLongOutput {
+		t.Fatalf("expected Limit=%d OmitLongOutput=true on hosts, got %+v", maxScanRows()+1, spy.lastHostFilter)
 	}
 
 	// 2. Referencing long_plugin_output in Columns, Filter, or Stats disables OmitLongOutput.
@@ -133,33 +154,33 @@ func TestExecute_LimitAndOmitLongOutputAndCustomVarsPushdown(t *testing.T) {
 		}
 	}
 
-	// 3. Default services query pushes Limit=maxScanRows+1 and OmitLongOutput=true.
+	// 3. Default services query pushes Limit=maxScanRows()+1 and OmitLongOutput=true.
 	if _, err := Execute(ctx, spy, "GET services\nColumns: host_name description\n"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.lastSvcFilter.Limit != maxScanRows+1 || !spy.lastSvcFilter.OmitLongOutput {
-		t.Fatalf("expected Limit=%d OmitLongOutput=true on services, got %+v", maxScanRows+1, spy.lastSvcFilter)
+	if spy.lastSvcFilter.Limit != maxScanRows()+1 || !spy.lastSvcFilter.OmitLongOutput {
+		t.Fatalf("expected Limit=%d OmitLongOutput=true on services, got %+v", maxScanRows()+1, spy.lastSvcFilter)
 	}
 
-	// 4. hostgroups (with service counts) and servicegroups push Limit=maxScanRows+1 and OmitLongOutput=true.
+	// 4. hostgroups (with service counts) and servicegroups push Limit=maxScanRows()+1 and OmitLongOutput=true.
 	spy.lastHostFilter = store.HostFilter{}
 	spy.lastSvcFilter = store.ServiceFilter{}
 	if _, err := Execute(ctx, spy, "GET hostgroups\nColumns: name num_hosts num_services\n"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.lastHostFilter.Limit != maxScanRows+1 || !spy.lastHostFilter.OmitLongOutput {
-		t.Fatalf("expected hostgroups ListHosts Limit=%d OmitLongOutput=true, got %+v", maxScanRows+1, spy.lastHostFilter)
+	if spy.lastHostFilter.Limit != maxScanRows()+1 || !spy.lastHostFilter.OmitLongOutput {
+		t.Fatalf("expected hostgroups ListHosts Limit=%d OmitLongOutput=true, got %+v", maxScanRows()+1, spy.lastHostFilter)
 	}
-	if spy.lastSvcFilter.Limit != maxScanRows+1 || !spy.lastSvcFilter.OmitLongOutput {
-		t.Fatalf("expected hostgroups ListServices Limit=%d OmitLongOutput=true, got %+v", maxScanRows+1, spy.lastSvcFilter)
+	if spy.lastSvcFilter.Limit != maxScanRows()+1 || !spy.lastSvcFilter.OmitLongOutput {
+		t.Fatalf("expected hostgroups ListServices Limit=%d OmitLongOutput=true, got %+v", maxScanRows()+1, spy.lastSvcFilter)
 	}
 
 	spy.lastSvcFilter = store.ServiceFilter{}
 	if _, err := Execute(ctx, spy, "GET servicegroups\nColumns: name num_services\n"); err != nil {
 		t.Fatal(err)
 	}
-	if spy.lastSvcFilter.Limit != maxScanRows+1 || !spy.lastSvcFilter.OmitLongOutput {
-		t.Fatalf("expected servicegroups ListServices Limit=%d OmitLongOutput=true, got %+v", maxScanRows+1, spy.lastSvcFilter)
+	if spy.lastSvcFilter.Limit != maxScanRows()+1 || !spy.lastSvcFilter.OmitLongOutput {
+		t.Fatalf("expected servicegroups ListServices Limit=%d OmitLongOutput=true, got %+v", maxScanRows()+1, spy.lastSvcFilter)
 	}
 
 	// 5. Empty custom_variables shares emptyCustomVars and non-CV records skip cloning.

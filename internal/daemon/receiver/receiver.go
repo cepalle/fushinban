@@ -30,6 +30,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/extcmd"
 	"github.com/cepalle/shinken-go/internal/fsutil"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/nsca"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 	"github.com/cepalle/shinken-go/internal/rpc"
@@ -117,7 +118,7 @@ func New(opts Options) (*Daemon, error) {
 		opts.Version = "1.0.0"
 	}
 	if opts.MaxConcurrentForwards <= 0 {
-		opts.MaxConcurrentForwards = defaultMaxConcurrentForwards
+		opts.MaxConcurrentForwards = max(defaultMaxConcurrentForwards, memlimit.Workers())
 	}
 	logger := opts.Logger.With("daemon", opts.Name, "role", "receiver")
 

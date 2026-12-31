@@ -67,7 +67,8 @@ type AllInOneOptions struct {
 	Outbox                     store.NotificationOutboxStore
 	Version                    string
 	RPCBasePort                int // 0 selects ephemeral free ports automatically
-	Workers                    int
+	Workers                    int // of the Poller and the Reactionner, 0 for their defaults
+	LateEventsBytes            int64
 	PollerTags                 []string
 	ReactionnerTags            []string
 	AllowExternalPlugins       bool
@@ -194,9 +195,6 @@ func isLoopbackBindAddr(addr string) bool {
 func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
-	}
-	if opts.Workers <= 0 {
-		opts.Workers = 16
 	}
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
@@ -381,6 +379,7 @@ func NewAllInOne(opts AllInOneOptions) (*AllInOne, error) {
 		SuppressImpactAlerts:       opts.SuppressImpactAlerts,
 		Outbox:                     outbox,
 		StateDir:                   opts.StateDir,
+		MaxBrokBytes:               opts.LateEventsBytes,
 		OutputCodec:                sharedCodec,
 		DisableOutputMutualization: opts.DisableOutputMutualization,
 		Logger:                     opts.Logger,

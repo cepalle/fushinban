@@ -374,17 +374,14 @@ func TestDecodeJSON_SmallVsLargeBodyCaps(t *testing.T) {
 	if SmallMaxRPCBodyBytes != 4<<20 {
 		t.Fatalf("expected SmallMaxRPCBodyBytes=4 MiB, got %d", SmallMaxRPCBodyBytes)
 	}
-	if LargeMaxRPCBodyBytes != 128<<20 {
-		t.Fatalf("expected LargeMaxRPCBodyBytes=128 MiB, got %d", LargeMaxRPCBodyBytes)
-	}
-	if DefaultMaxRPCBodyBytes != LargeMaxRPCBodyBytes {
-		t.Fatalf("expected DefaultMaxRPCBodyBytes=%d, got %d", LargeMaxRPCBodyBytes, DefaultMaxRPCBodyBytes)
+	if got := LargeBodyLimit(); got < 128<<20 {
+		t.Fatalf("expected at least 128 MiB, got %d", got)
 	}
 
 	type payload struct {
 		Data string `json:"data"`
 	}
-	// ~5 MiB payload: rejected by DecodeJSON (4 MiB cap), accepted by DecodeJSONWithLimit(..., LargeMaxRPCBodyBytes).
+	// ~5 MiB payload: rejected by DecodeJSON (4 MiB cap), accepted by DecodeJSONWithLimit(..., LargeBodyLimit()).
 	fiveMiB := `{"data":"` + strings.Repeat("x", (5<<20)) + `"}`
 
 	reqSmall := httptest.NewRequest(http.MethodPost, "/rpc/passive", strings.NewReader(fiveMiB))
@@ -396,8 +393,8 @@ func TestDecodeJSON_SmallVsLargeBodyCaps(t *testing.T) {
 	reqLarge := httptest.NewRequest(http.MethodPost, "/rpc/config", strings.NewReader(fiveMiB))
 	recLarge := httptest.NewRecorder()
 	var outLarge payload
-	if err := DecodeJSONWithLimit(recLarge, reqLarge, &outLarge, LargeMaxRPCBodyBytes); err != nil {
-		t.Fatalf("expected DecodeJSONWithLimit with LargeMaxRPCBodyBytes to accept 5 MiB payload, got: %v", err)
+	if err := DecodeJSONWithLimit(recLarge, reqLarge, &outLarge, LargeBodyLimit()); err != nil {
+		t.Fatalf("expected DecodeJSONWithLimit with LargeBodyLimit to accept 5 MiB payload, got: %v", err)
 	}
 	if len(outLarge.Data) != 5<<20 {
 		t.Fatalf("unexpected decoded data length: %d", len(outLarge.Data))

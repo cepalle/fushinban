@@ -30,7 +30,7 @@ OutputFormat: json
 - To listen on another address than the loopback, list the allowed networks in `SHINKEN_LIVESTATUS_ALLOWED_CIDRS`, or require client certificates with `SHINKEN_LIVESTATUS_TLS_CA`.
 - `AuthUser` limits the answer to what a contact looks after.
 - `WaitTrigger`, `WaitCondition`, `StatsGroupBy` and the formats `json`, `python`, `python3`, `csv` and `wrapped_json` are supported.
-- A query that would read more than 100,000 rows is refused. Above that number of services, add a filter, on a group for example. See [limits](./scaling.md#known-limits).
+- A query that would read too many rows is refused: 100,000 for a Broker that may use 1 GiB, and more in proportion. If it happens, give the Broker more memory, or add a filter, on a group for example. See [limits](./scaling.md#known-limits).
 
 ## Passive results
 

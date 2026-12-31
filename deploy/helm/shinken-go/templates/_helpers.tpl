@@ -241,9 +241,6 @@ plus optional explicit GOMEMLIMIT / GOGC overrides).
 {{- if and (hasKey $rt "memLimitRatio") (not (kindIs "invalid" $rt.memLimitRatio)) (ne (toString $rt.memLimitRatio) "") }}
 - name: SHINKEN_MEMLIMIT_RATIO
   value: {{ $rt.memLimitRatio | quote }}
-{{- else }}
-- name: SHINKEN_MEMLIMIT_RATIO
-  value: "0.85"
 {{- end }}
 {{- if and (hasKey $rt "gomemlimit") (not (kindIs "invalid" $rt.gomemlimit)) (ne (toString $rt.gomemlimit) "") }}
 - name: GOMEMLIMIT

@@ -473,7 +473,7 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		unconfirmedLogs = append(unconfirmedLogs, d.recordUnconfirmedLocked(&d.recovered[i], store.OutboxOwnerLostReason, fx.now, &fx.pending))
 	}
 	d.recovered = nil
-	// Keep BrokInitialSync OUT of lastBrokDone and brokRing: when not degraded, advance the
+	// Keep BrokInitialSync OUT of lastBrokDone and the buffer: when not degraded, advance the
 	// lightweight syncResetSeq watermark so Brokers build a fresh point-in-time snapshot directly.
 	fx.fullSync = !degradedHydration
 	d.concludeAndUnlock(fx)

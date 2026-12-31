@@ -16,10 +16,12 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/store"
 )
 
 const (
+	// What waits for a slow module, for a Broker of 1 GiB.
 	moduleQueueCap          = 256
 	moduleMaxQueuedBytes    = int64(32 << 20)
 	moduleShutdownWaitLimit = 2 * time.Second
@@ -96,7 +98,7 @@ func (r *moduleRunner) byteLimit() int64 {
 	if r.maxQueuedBytes > 0 {
 		return r.maxQueuedBytes
 	}
-	return moduleMaxQueuedBytes
+	return memlimit.Scale(moduleMaxQueuedBytes)
 }
 
 func (r *moduleRunner) run(ctx context.Context, logger *slog.Logger, errCounter *atomic.Int64) {
@@ -223,8 +225,8 @@ func (d *Daemon) RegisterModule(mod BrokerModule) error {
 	runner := &moduleRunner{
 		name:           name,
 		mod:            mod,
-		queue:          make(chan queuedModuleBatch, moduleQueueCap),
-		maxQueuedBytes: moduleMaxQueuedBytes,
+		queue:          make(chan queuedModuleBatch, memlimit.Scale(moduleQueueCap)),
+		maxQueuedBytes: memlimit.Scale(moduleMaxQueuedBytes),
 		done:           make(chan struct{}),
 	}
 	d.modules[name] = runner

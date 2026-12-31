@@ -21,6 +21,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/memlimit"
 	"github.com/cepalle/shinken-go/internal/outputcodec"
 )
 
@@ -55,10 +56,12 @@ func IsHTTPStatus(err error, code int) bool {
 }
 
 const (
-	maxRPCResponseBytes   = 128 << 20 // 128 MiB cap prevents silent truncation on standard RPC payloads
-	largeRPCResponseBytes = 512 << 20 // 512 MiB cap for InitialSync / RetentionSnapshot on huge clusters
-	maxPooledReqBufSize   = 256 << 10 // Don't retain giant buffers in sync.Pool
-	defaultGzipMinBytes   = 1024      // Avoid compressing tiny RPC payloads when GzipRequests is enabled with 0
+	// For a process of 1 GiB.
+	maxRPCResponseBytes   int64 = 128 << 20 // prevents silent truncation on standard RPC payloads
+	largeRPCResponseBytes int64 = 512 << 20 // for InitialSync / RetentionSnapshot on huge clusters
+
+	maxPooledReqBufSize = 256 << 10 // Don't retain giant buffers in sync.Pool
+	defaultGzipMinBytes = 1024      // Avoid compressing tiny RPC payloads when GzipRequests is enabled with 0
 )
 
 func joinURL(baseURL, path string) string {
@@ -309,7 +312,7 @@ func (c *Client) FetchBroksWithWait(ctx context.Context, baseURL string, after u
 	if !c.disableOutputSidecar {
 		headers = map[string]string{CapabilitiesHeader: CapabilityOutputSidecar}
 	}
-	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, largeRPCResponseBytes, false)
+	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, memlimit.Scale(largeRPCResponseBytes), false)
 	return out, err
 }
 
@@ -322,7 +325,7 @@ func (c *Client) FetchBroksColdStart(ctx context.Context, baseURL string, limit 
 	if !c.disableOutputSidecar {
 		headers = map[string]string{CapabilitiesHeader: CapabilityOutputSidecar}
 	}
-	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, largeRPCResponseBytes, false)
+	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, memlimit.Scale(largeRPCResponseBytes), false)
 	return out, err
 }
 
@@ -357,7 +360,7 @@ func (c *Client) FetchRetention(ctx context.Context, brokerURL string, req Reten
 	if !c.disableOutputSidecar {
 		headers = map[string]string{CapabilitiesHeader: CapabilityOutputSidecar}
 	}
-	_, _, err := c.doJSONWithOptions(ctx, http.MethodPost, joinURL(brokerURL, "/rpc/retention"), req, &out, headers, largeRPCResponseBytes, false)
+	_, _, err := c.doJSONWithOptions(ctx, http.MethodPost, joinURL(brokerURL, "/rpc/retention"), req, &out, headers, memlimit.Scale(largeRPCResponseBytes), false)
 	return out, err
 }
 
@@ -368,7 +371,7 @@ func (c *Client) FetchOutputDictionaryByID(ctx context.Context, baseURL, realm s
 	if r := strings.TrimSpace(realm); r != "" && !strings.EqualFold(r, "all") {
 		u += "&realm=" + url.QueryEscape(r)
 	}
-	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, nil, maxRPCResponseBytes, false)
+	_, _, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, nil, memlimit.Scale(maxRPCResponseBytes), false)
 	if err != nil {
 		if IsHTTPStatus(err, http.StatusNotFound) {
 			return outputcodec.Dictionary{}, fmt.Errorf("%w: %d", zstd.ErrUnknownDictionary, dictID)
@@ -406,7 +409,7 @@ func (c *Client) FetchOutputDictionariesWithOptions(ctx context.Context, baseURL
 	if strings.TrimSpace(etag) != "" {
 		headers = map[string]string{"If-None-Match": strings.TrimSpace(etag)}
 	}
-	respETag, notMod, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, maxRPCResponseBytes, true)
+	respETag, notMod, err := c.doJSONWithOptions(ctx, http.MethodGet, u, nil, &out, headers, memlimit.Scale(maxRPCResponseBytes), true)
 	return out, respETag, notMod, err
 }
 
@@ -438,7 +441,7 @@ func recycleReqBuf(b *bytes.Buffer) {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, url string, body any, dst any) error {
-	_, _, err := c.doJSONWithOptions(ctx, method, url, body, dst, nil, maxRPCResponseBytes, false)
+	_, _, err := c.doJSONWithOptions(ctx, method, url, body, dst, nil, memlimit.Scale(maxRPCResponseBytes), false)
 	return err
 }
 
@@ -516,7 +519,7 @@ func decodeResponseBody(resp *http.Response, url string, dst any, maxRespBytes i
 
 func (c *Client) doJSONWithOptions(ctx context.Context, method, url string, body any, dst any, extraHeaders map[string]string, maxRespBytes int64, allowNotModified bool) (respETag string, notModified bool, err error) {
 	if maxRespBytes <= 0 {
-		maxRespBytes = maxRPCResponseBytes
+		maxRespBytes = memlimit.Scale(maxRPCResponseBytes)
 	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline && c.timeout > 0 {
 		var cancel context.CancelFunc
