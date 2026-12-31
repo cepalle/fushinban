@@ -519,6 +519,19 @@ func (s *Server) routes() {
 	m.HandleFunc("DELETE /api/v1/config/file", s.configLimiter.Middleware(s.requireConfigEditor(s.handleDeleteConfigFile)))
 	m.HandleFunc("GET /api/v1/config/revisions", s.configReadLimiter.Middleware(s.requireRole(adminOnly, s.handleListConfigRevisions)))
 	m.HandleFunc("POST /api/v1/config/revisions/{id}/rollback", s.configLimiter.Middleware(s.requireConfigEditor(s.handleRollbackConfigRevision)))
+	// Structured form config editor, inheritance provenance & change drafts (Lot 4).
+	m.HandleFunc("GET /api/v1/config/object-schema", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleConfigObjectSchema)))
+	m.HandleFunc("GET /api/v1/config/provenance", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleConfigProvenance)))
+	m.HandleFunc("POST /api/v1/config/render-block", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleRenderConfigBlock)))
+	m.HandleFunc("GET /api/v1/config/drafts", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleListConfigDrafts)))
+	m.HandleFunc("POST /api/v1/config/drafts", s.configLimiter.Middleware(s.requireConfigEditor(s.handleCreateConfigDraft)))
+	m.HandleFunc("POST /api/v1/config/drafts/bulk", s.configLimiter.Middleware(s.requireConfigEditor(s.handleBulkConfigDraft)))
+	m.HandleFunc("GET /api/v1/config/drafts/{id}", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleGetConfigDraft)))
+	m.HandleFunc("PUT /api/v1/config/drafts/{id}", s.configLimiter.Middleware(s.requireConfigEditor(s.handleUpdateConfigDraft)))
+	m.HandleFunc("DELETE /api/v1/config/drafts/{id}", s.configLimiter.Middleware(s.requireConfigEditor(s.handleDeleteConfigDraft)))
+	m.HandleFunc("POST /api/v1/config/drafts/{id}/validate", s.configReadLimiter.Middleware(s.requireConfigEditor(s.handleValidateConfigDraft)))
+	m.HandleFunc("POST /api/v1/config/drafts/{id}/submit", s.configLimiter.Middleware(s.requireConfigEditor(s.handleSubmitConfigDraft)))
+	m.HandleFunc("POST /api/v1/config/drafts/{id}/apply", s.configLimiter.Middleware(s.requireConfigEditor(s.handleApplyConfigDraft)))
 
 	// Monitoring packs.
 	m.HandleFunc("GET /api/v1/packs", s.unscoped(s.handleListPacks))

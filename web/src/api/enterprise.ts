@@ -222,6 +222,86 @@ export interface InventoryAsset {
   services?: string[];
 }
 
+export interface FormFieldSchema {
+  key: string;
+  label: string;
+  kind: 'text' | 'number' | 'select' | 'csv' | 'template';
+  required?: boolean;
+  placeholder?: string;
+  help?: string;
+  options?: string[];
+}
+
+export interface ConfigObjectSchemaResponse {
+  schemas: Record<string, FormFieldSchema[]>;
+  templates: Record<string, string[]>;
+  time_periods: string[];
+  contacts: string[];
+  contact_groups: string[];
+  realms: string[];
+}
+
+export interface FieldProvenance {
+  key: string;
+  value: string;
+  source_type: 'local' | 'template';
+  source_name: string;
+  file?: string;
+  line?: number;
+}
+
+export interface ObjectProvenance {
+  type: string;
+  name: string;
+  host_name?: string;
+  file: string;
+  line: number;
+  templates: string[];
+  fields: FieldProvenance[];
+}
+
+export interface RenderBlockResponse {
+  path: string;
+  matched: boolean;
+  previous_content: string;
+  content: string;
+  expected_sha256: string;
+  diff: string;
+}
+
+export interface ConfigDraftChange {
+  path: string;
+  action: 'upsert' | 'delete';
+  content?: string;
+  previous_content?: string;
+  expected_sha256?: string;
+  summary?: string;
+}
+
+export interface ConfigDraft {
+  id: string;
+  title: string;
+  description?: string;
+  author: string;
+  delegated_contact?: string;
+  status: 'draft' | 'pending_review' | 'applied' | 'discarded';
+  changes: ConfigDraftChange[];
+  reviewer?: string;
+  review_note?: string;
+  created_at: string;
+  updated_at: string;
+  applied_at?: string;
+}
+
+export interface DraftValidationResponse {
+  draft_id: string;
+  valid: boolean;
+  errors: Array<{ severity: string; object?: string; file?: string; line?: number; message: string }>;
+  warnings: Array<{ severity: string; object?: string; file?: string; line?: number; message: string }>;
+  counts: Record<string, number>;
+  diffs: Array<{ path: string; action: string; diff: string }>;
+}
+
 export const enterpriseApi = {
   slaCompliance: (params: {
     from?: string;
@@ -353,4 +433,78 @@ export const enterpriseApi = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+  configObjectSchema: (): Promise<ConfigObjectSchemaResponse> =>
+    apiFetch<ConfigObjectSchemaResponse>('/api/v1/config/object-schema'),
+  configProvenance: (params: {
+    type: string;
+    name?: string;
+    host?: string;
+    service?: string;
+  }): Promise<ObjectProvenance> => {
+    const qs = new URLSearchParams({ type: params.type });
+    if (params.name) qs.set('name', params.name);
+    if (params.host) qs.set('host', params.host);
+    if (params.service) qs.set('service', params.service);
+    return apiFetch<ObjectProvenance>(`/api/v1/config/provenance?${qs.toString()}`);
+  },
+  renderConfigBlock: (payload: {
+    path: string;
+    action?: 'upsert' | 'delete';
+    object_type: string;
+    name?: string;
+    host_name?: string;
+    service_description?: string;
+    directives?: Record<string, string>;
+    remove_keys?: string[];
+  }): Promise<RenderBlockResponse> =>
+    apiFetch<RenderBlockResponse>('/api/v1/config/render-block', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  listConfigDrafts: (status?: string): Promise<ConfigDraft[]> =>
+    apiFetch<ConfigDraft[]>(
+      `/api/v1/config/drafts${status ? `?status=${encodeURIComponent(status)}` : ''}`,
+    ),
+  createConfigDraft: (payload: {
+    title: string;
+    description?: string;
+    changes: ConfigDraftChange[];
+  }): Promise<ConfigDraft> =>
+    apiFetch<ConfigDraft>('/api/v1/config/drafts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  createBulkConfigDraft: (payload: {
+    title?: string;
+    object_type: string;
+    targets: Array<{ name?: string; host_name?: string; service_desc?: string }>;
+    set_directives?: Record<string, string>;
+    remove_keys?: string[];
+    fallback_path?: string;
+  }): Promise<ConfigDraft> =>
+    apiFetch<ConfigDraft>('/api/v1/config/drafts/bulk', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteConfigDraft: (id: string): Promise<undefined> =>
+    apiFetch<undefined>(`/api/v1/config/drafts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  validateConfigDraft: (id: string): Promise<DraftValidationResponse> =>
+    apiFetch<DraftValidationResponse>(`/api/v1/config/drafts/${encodeURIComponent(id)}/validate`, {
+      method: 'POST',
+    }),
+  submitConfigDraft: (id: string): Promise<ConfigDraft> =>
+    apiFetch<ConfigDraft>(`/api/v1/config/drafts/${encodeURIComponent(id)}/submit`, {
+      method: 'POST',
+    }),
+  applyConfigDraft: (
+    id: string,
+    reviewNote?: string,
+  ): Promise<{ ok: boolean; draft: ConfigDraft; applied_paths: string[] }> =>
+    apiFetch<{ ok: boolean; draft: ConfigDraft; applied_paths: string[] }>(
+      `/api/v1/config/drafts/${encodeURIComponent(id)}/apply`,
+      {
+        method: 'POST',
+        body: JSON.stringify(reviewNote ? { review_note: reviewNote } : {}),
+      },
+    ),
 };

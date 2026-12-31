@@ -2113,6 +2113,244 @@ paths:
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
+  /api/v1/config/object-schema:
+    get:
+      tags:
+        - Config
+      summary: Return structured form field schemas and available templates/contacts for form-based configuration
+      operationId: getConfigObjectSchema
+      responses:
+        "200":
+          description: Form field schemas and template lists
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/provenance:
+    get:
+      tags:
+        - Config
+      summary: Inspect directive-by-directive inheritance provenance for a host, service, or object
+      operationId: getConfigProvenance
+      parameters:
+        - name: type
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: name
+          in: query
+          schema:
+            type: string
+        - name: host
+          in: query
+          schema:
+            type: string
+        - name: service
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Effective directives with template inheritance provenance
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/render-block:
+    post:
+      tags:
+        - Config
+      summary: Surgically render an object upsert or delete inside a .cfg file without saving
+      operationId: renderConfigBlock
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Rendered .cfg content and unified diff preview
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts:
+    get:
+      tags:
+        - Config
+      summary: List staged configuration drafts
+      operationId: listConfigDrafts
+      responses:
+        "200":
+          description: List of staged configuration drafts
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+    post:
+      tags:
+        - Config
+      summary: Create a staged configuration draft
+      operationId: createConfigDraft
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "201":
+          description: Created configuration draft
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts/bulk:
+    post:
+      tags:
+        - Config
+      summary: Stage a bulk attribute edit across multiple hosts or services into a draft
+      operationId: createBulkConfigDraft
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "201":
+          description: Created bulk configuration draft
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts/{id}:
+    get:
+      tags:
+        - Config
+      summary: Get a configuration draft by ID
+      operationId: getConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Configuration draft
+          content:
+            application/json:
+              schema:
+                type: object
+    put:
+      tags:
+        - Config
+      summary: Update a configuration draft
+      operationId: updateConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "200":
+          description: Updated configuration draft
+          content:
+            application/json:
+              schema:
+                type: object
+    delete:
+      tags:
+        - Config
+      summary: Delete a configuration draft
+      operationId: deleteConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Draft deleted
+
+  /api/v1/config/drafts/{id}/validate:
+    post:
+      tags:
+        - Config
+      summary: Validate all staged changes of a draft against the live configuration bundle in memory
+      operationId: validateConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Validation issues and per-file unified diffs
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts/{id}/submit:
+    post:
+      tags:
+        - Config
+      summary: Submit a configuration draft for administrator review and approval
+      operationId: submitConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Updated draft in pending_review status
+          content:
+            application/json:
+              schema:
+                type: object
+
+  /api/v1/config/drafts/{id}/apply:
+    post:
+      tags:
+        - Config
+      summary: Validate and apply all staged changes of a configuration draft to disk and reload Arbiter
+      operationId: applyConfigDraft
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Applied draft and written file paths
+          content:
+            application/json:
+              schema:
+                type: object
+
   /api/v1/packs:
     get:
       tags:

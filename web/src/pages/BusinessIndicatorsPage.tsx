@@ -3,7 +3,8 @@
 import type React from 'react';
 import { useState } from 'react';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { Check, Copy, Layers, Play } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Check, Copy, FilePlus2, Layers, Play } from 'lucide-react';
 import { api } from '../api/client';
 import { enterpriseApi, type BPRulePreviewResponse } from '../api/enterprise';
 import { serviceStateName } from '../api/types';
@@ -18,6 +19,48 @@ export const BusinessIndicatorsPage: React.FC = () => {
   const [preview, setPreview] = useState<BPRulePreviewResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [copied, setCopied] = useState(false);
+  const [draftMsg, setDraftMsg] = useState('');
+
+  const stageDraftMutation = useMutation({
+    mutationFn: async () => {
+      if (!preview) throw new Error('Run preview first');
+      const rendered = await enterpriseApi.renderConfigBlock({
+        path: 'business-indicators.cfg',
+        action: 'upsert',
+        object_type: 'service',
+        host_name: hostName.trim(),
+        service_description: serviceDesc.trim(),
+        directives: {
+          host_name: hostName.trim(),
+          service_description: serviceDesc.trim(),
+          bp_rule: preview.normalized,
+          business_impact: String(impact),
+          check_interval: `${interval}s`,
+        },
+      });
+      return enterpriseApi.createConfigDraft({
+        title: `Add Business Indicator ${hostName.trim()} / ${serviceDesc.trim()}`,
+        changes: [
+          {
+            path: rendered.path,
+            action: 'upsert',
+            content: rendered.content,
+            previous_content: rendered.previous_content,
+            expected_sha256: rendered.expected_sha256,
+            summary: `BP rule ${serviceDesc.trim()}`,
+          },
+        ],
+      });
+    },
+    onSuccess: (d) => {
+      setErrorMsg('');
+      setDraftMsg(`Staged into draft ${d.id}.`);
+    },
+    onError: (err) => {
+      setDraftMsg('');
+      setErrorMsg(err instanceof Error ? err.message : 'Staging draft failed');
+    },
+  });
 
   const bpServicesQuery = useQuery({
     queryKey: ['services', { bp_only: true }],
@@ -176,15 +219,34 @@ export const BusinessIndicatorsPage: React.FC = () => {
               <div>
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="text-[10px] uppercase text-slate-500">Generated .cfg block</span>
-                  <button
-                    type="button"
-                    onClick={() => void copyCfg()}
-                    className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px]"
-                  >
-                    {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                    {copied ? 'Copied' : 'Copy'}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={stageDraftMutation.isPending}
+                      onClick={() => stageDraftMutation.mutate()}
+                      className="inline-flex items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300"
+                    >
+                      <FilePlus2 className="h-3 w-3" aria-hidden="true" />
+                      Stage to Draft
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void copyCfg()}
+                      className="inline-flex items-center gap-1 rounded border border-slate-300 dark:border-slate-700 px-2 py-0.5 text-[11px]"
+                    >
+                      {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+                      {copied ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
                 </div>
+                {draftMsg && (
+                  <div className="mb-2 rounded border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+                    {draftMsg}{' '}
+                    <Link to="/config?section=drafts" className="underline font-semibold">
+                      Open Change Drafts
+                    </Link>
+                  </div>
+                )}
                 <pre className="overflow-x-auto rounded-lg bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
                   {preview.generated_cfg}
                 </pre>
