@@ -198,7 +198,7 @@ define service {
 	aio, err := NewAllInOne(AllInOneOptions{
 		ConfigDir:            tmp,
 		Token:                "om-secret",
-		Workers:              8,
+		MaxPlugins:           8,
 		AllowExternalPlugins: true,
 		AllowedPluginDir:     pluginDir,
 		Store:                st,

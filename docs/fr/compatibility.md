@@ -64,7 +64,7 @@ Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de c
 
 Ces directives sont acceptées pour que vos fichiers se chargent, mais n'ont aucun effet :
 
-- `min_workers`, `max_workers`, `processes_by_worker` et `max_concurrent_checks` : utilisez [`--workers`](./scaling.md#les-workers-des-pollers) ;
+- `min_workers`, `max_workers`, `processes_by_worker` et `max_concurrent_checks` : un Poller [n'a pas de workers](./scaling.md#les-contrôles-exécutés-en-même-temps) ;
 - `passive`, `manage_arbiters` et `max_check_age` des démons ;
 - `auto_reschedule_checks`, `enable_predictive_host_dependency_checks` et `enable_predictive_service_dependency_checks` ;
 - `log_long_plugin_output` et `escape_html_tags=0`.

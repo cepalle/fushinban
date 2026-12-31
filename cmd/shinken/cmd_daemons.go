@@ -222,7 +222,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7771"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "poller-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7771), "advertised port")
-	workers := fs.Int("workers", envInt("SHINKEN_POLLER_WORKERS", 0), pollerWorkersUsage)
+	maxPlugins := addMaxPluginsFlag(fs)
 	tags := fs.String("tags", envStr("SHINKEN_TAGS", ""), "comma-separated poller_tag values (empty=untagged checks, Any=all)")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
@@ -275,7 +275,7 @@ func runPoller(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 		TLS:          *rpcSec.TLS,
 		AuthOptions:  authOpts,
 		Version:      version,
-		Workers:      *workers,
+		MaxPlugins:   *maxPlugins,
 		Tags:         splitCSV(*tags),
 		DrainTimeout: *drainTimeout,
 		Runner:       runner,
@@ -297,7 +297,8 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 	listen := fs.String("listen", envStr("SHINKEN_LISTEN", ":7769"), "RPC listen address")
 	advAddr := fs.String("advertise", envStr("SHINKEN_ADVERTISE_ADDR", "reactionner-1"), "advertised address")
 	advPort := fs.Int("port", envInt("SHINKEN_PORT", 7769), "advertised port")
-	workers := fs.Int("workers", envInt("SHINKEN_REACTIONNER_WORKERS", 16), "worker count")
+	maxAlerts := addMaxAlertsFlag(fs)
+	fs.IntVar(maxAlerts, "workers", *maxAlerts, "former name of --max-alerts")
 	tags := fs.String("tags", envStr("SHINKEN_TAGS", ""), "comma-separated reactionner_tag values (empty=untagged actions, Any=all)")
 	drainTimeout := fs.Duration("drain-timeout", envDuration("SHINKEN_DRAIN_TIMEOUT", 0), "graceful shutdown drain timeout (0=daemon default)")
 	rpcSec := addRPCSecurityFlags(fs)
@@ -351,7 +352,7 @@ func runReactionner(args []string, logDefaults logFlags, stdout, stderr io.Write
 		TLS:          *rpcSec.TLS,
 		AuthOptions:  authOpts,
 		Version:      version,
-		Workers:      *workers,
+		MaxAlerts:    *maxAlerts,
 		Tags:         splitCSV(*tags),
 		DrainTimeout: *drainTimeout,
 		Notifier:     notifier,

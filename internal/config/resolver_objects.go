@@ -314,7 +314,7 @@ var satelliteDirectivesWithoutEffect = []struct{ key, why string }{
 	{"max_check_age", "a Scheduler hands over again the checks whose result does not come"},
 }
 
-const workersOption = "the --workers option of the daemon says how many checks or actions it runs at once"
+const workersOption = "there are no workers, and --max-plugins limits the external plugins that a Poller runs at once"
 
 func (b *objectBuilder) buildCheckModulation(blk *RawBlock) {
 	name := getStr(blk, "checkmodulation_name")

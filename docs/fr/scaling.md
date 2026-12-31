@@ -23,7 +23,7 @@ Le tout premier tour est plus lent, parce que la base crée chaque service. Avec
 Ces contrôles étaient simulés : ils répondent aussitôt et n'utilisent pas le réseau. On mesure ainsi le moteur, pas vos contrôles. En réalité, ajoutez :
 
 - **le temps de processeur de vos contrôles**. Les connexions chiffrées, et surtout les plugins externes, coûtent bien plus que le moteur. Un plugin démarre un programme à chaque fois ;
-- **le temps d'attente de vos contrôles**, qui fixe le [nombre de workers](#les-workers-des-pollers) ;
+- **le temps d'attente de vos contrôles**, qui fixe combien [tournent en même temps](#les-contrôles-exécutés-en-même-temps) ;
 - **votre historique** : les essais ont duré quelques minutes, sur une base presque vide.
 
 Faites un essai avec votre propre configuration avant de compter sur un chiffre. `builtin://check_sim` remplace vos contrôles pour un premier essai.
@@ -32,20 +32,22 @@ Faites un essai avec votre propre configuration avant de compter sur un chiffre.
 
 `shinken check-config -s` donne le nombre de contrôles par minute de votre configuration.
 
-### Les workers des Pollers
+### Les contrôles exécutés en même temps
 
-Un worker exécute un contrôle à la fois, et en commence 50 par seconde au plus.
+Il n'y a pas de workers à compter. Un Poller lance chaque contrôle dès son heure, et ne limite que deux choses :
 
-> workers = contrôles par seconde × durée d'un contrôle en secondes, et au moins contrôles par seconde ÷ 50. Ajoutez 20 %.
-
-| Contrôles par minute | Contrôles de 0,1 s ou moins | Contrôles de 1 s |
+| Contrôles | Limite d'un Poller | Pourquoi |
 | --- | --- | --- |
-| 5 000 | 16 | 100 |
-| 20 000 | 40 | 400 |
-| 60 000 | 120 | 1 200 |
-| 100 000 | 200 | 2 000 |
+| [Intégrés](./checks.md) | 512 par processeur, et 1 Mio de mémoire pour chacun | Ils ne coûtent presque rien pendant qu'ils attendent une réponse |
+| Plugins externes | 16 par processeur, et 64 Mio de mémoire pour chacun, mais jamais moins de 16 | Chacun démarre un programme |
 
-Par défaut, un Poller a 16 workers par processeur, tant qu'il peut utiliser 64 Mio de mémoire pour chacun, et jamais moins de 16. Pour choisir, réglez `--workers`, `SHINKEN_POLLER_WORKERS`, ou `poller.workers` avec Helm, et divisez le total entre les Pollers.
+Avec les contrôles intégrés, il n'y a rien à régler. Un Poller écrit ses limites dans son journal quand il démarre : `checks run at the same time`.
+
+Si vous avez beaucoup de plugins externes, comptez combien doivent tourner en même temps :
+
+> plugins = plugins externes par seconde × durée d'un plugin en secondes. Ajoutez 20 %.
+
+Par exemple, 20 000 plugins de 1 seconde par minute en demandent 400. Si c'est plus que la limite, ajoutez des Pollers. Si vos plugins utilisent bien moins de 64 Mio, augmentez plutôt la limite : `--max-plugins`, `SHINKEN_MAX_PLUGINS`, ou `poller.maxPlugins` avec Helm.
 
 ### Plusieurs Schedulers
 
@@ -107,13 +109,13 @@ Les chiffres valent pour un démon qui peut utiliser 1 Gio. Ceux marqués d'une 
 | 2 000 000 définitions, 200 000 fichiers, 256 Mio par fichier * | La configuration est refusée | Utilisez des modèles et des groupes plutôt que des définitions générées |
 | 256 adresses par découverte | L'analyse est refusée | Analysez plusieurs réseaux plus petits |
 
-Deux valeurs par défaut ne suivent pas la machine, parce qu'elles protègent les autres : les connexions à la base (`SHINKEN_DB_MAX_CONNS`) et les alertes envoyées en même temps à votre serveur de courrier (`SHINKEN_REACTIONNER_WORKERS`).
+Deux valeurs par défaut ne suivent pas la machine, parce qu'elles protègent les autres : les connexions à la base (`SHINKEN_DB_MAX_CONNS`) et les alertes envoyées en même temps à votre serveur de courrier (`SHINKEN_MAX_ALERTS`).
 
 ## Des contrôles en retard
 
 Un contrôle est en retard quand le dernier date de plus que son intervalle. Dans ce cas :
 
-1. comparez `shinken_checks_running` au nombre de workers. S'ils sont égaux, ajoutez des workers ou des Pollers ;
+1. comparez `shinken_checks_running` aux [limites des Pollers](#les-contrôles-exécutés-en-même-temps). S'il en atteint une, ajoutez des Pollers, ou augmentez `--max-plugins` ;
 2. remplacez les plugins externes par des [contrôles intégrés](./checks.md) ;
 3. regardez le processeur des Pollers, et ajoutez-en un s'il est plein ;
 4. regardez `shinken_ingest_lag_seconds`. S'il augmente, la base est trop lente : le plus souvent à cause de son disque.

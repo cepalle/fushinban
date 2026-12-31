@@ -194,7 +194,7 @@ shinken check-config --config-dir /etc/shinken
 shinken check-config -s --config-dir /etc/shinken
 ```
 
-It only reads the files. It ends with `Configuration OK — zero errors.` and the exit code `0`, or lists the errors. Read its warnings too: they name the directives without effect, and the groups too big for one Scheduler. `-s` adds the number of checks per minute, which gives the [number of workers](https://cepalle.github.io/shinken-go/docs/scaling/#workers-of-the-pollers).
+It only reads the files. It ends with `Configuration OK — zero errors.` and the exit code `0`, or lists the errors. Read its warnings too: they name the directives without effect, and the groups too big for one Scheduler. `-s` adds the number of checks per minute, which helps to [size your installation](https://cepalle.github.io/shinken-go/docs/scaling/#size-your-installation).
 
 ## Change a running system
 

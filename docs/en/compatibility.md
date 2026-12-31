@@ -64,7 +64,7 @@ What Shinken-Go understands from Nagios 3/4 and Shinken 2.x. Both kinds of confi
 
 These directives are accepted so that your files load, but have no effect:
 
-- `min_workers`, `max_workers`, `processes_by_worker` and `max_concurrent_checks`: use [`--workers`](./scaling.md#workers-of-the-pollers);
+- `min_workers`, `max_workers`, `processes_by_worker` and `max_concurrent_checks`: a Poller [has no workers](./scaling.md#checks-run-at-the-same-time);
 - `passive`, `manage_arbiters` and `max_check_age` of the daemons;
 - `auto_reschedule_checks`, `enable_predictive_host_dependency_checks` and `enable_predictive_service_dependency_checks`;
 - `log_long_plugin_output` and `escape_html_tags=0`.

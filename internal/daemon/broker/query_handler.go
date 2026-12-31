@@ -104,7 +104,7 @@ func (qh *QueryHandler) handleCore(ctx context.Context, cmd string) string {
 			qh.broker.IngestLag().Seconds()*1000.0,
 		)
 	case "loadctl":
-		return "mode=distributed;load_control=poller-workers"
+		return "mode=distributed;load_control=pollers"
 	default:
 		return fmt.Sprintf("400: unknown @core command %q", cmd)
 	}

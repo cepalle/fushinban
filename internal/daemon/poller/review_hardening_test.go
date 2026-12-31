@@ -93,8 +93,7 @@ func TestPoller_OutboundRoleTokenAndWaitMsHint(t *testing.T) {
 	d.schedulers = []rpc.PeerEndpoint{ep}
 	d.mu.Unlock()
 
-	jobs := make(chan job, 8)
-	d.pollOnce(context.Background(), jobs)
+	d.leaseFrom(context.Background(), sched.URL, 8)
 
 	// Tiny PollInterval (25ms < 100ms) keeps WaitMs == 0 so fast unit tests stay instant.
 	dFast, err := New(Options{
@@ -115,7 +114,7 @@ func TestPoller_OutboundRoleTokenAndWaitMsHint(t *testing.T) {
 	dFast.active = true
 	dFast.schedulers = []rpc.PeerEndpoint{ep}
 	dFast.mu.Unlock()
-	dFast.pollOnce(context.Background(), jobs)
+	dFast.leaseFrom(context.Background(), sched.URL, 8)
 
 	if gotLeaseReq.Load() != 2 {
 		t.Fatalf("expected 2 lease requests, got %d", gotLeaseReq.Load())

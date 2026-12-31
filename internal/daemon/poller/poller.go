@@ -31,6 +31,11 @@ type argsRunner interface {
 	ExecuteArgs(ctx context.Context, argv []string, timeout time.Duration) domain.CheckResult
 }
 
+// externalRunner tells which checks start a program, and so cost far more than the others.
+type externalRunner interface {
+	IsExternal(req domain.CheckRequest) bool
+}
+
 // Options configures a Poller daemon.
 type Options struct {
 	Name         string
@@ -42,7 +47,7 @@ type Options struct {
 	TLS          rpc.TLSConfig
 	AuthOptions  rpc.AuthOptions
 	Version      string
-	Workers      int
+	MaxPlugins   int // external plugins run at the same time, 0 for what suits the machine
 	PollInterval time.Duration
 	DrainTimeout time.Duration
 	Runner       plugins.Runner
@@ -51,8 +56,8 @@ type Options struct {
 }
 
 // Daemon implements the Shinken Poller role: leases due checks from active
-// Schedulers concurrently with strict capacity accounting, executes them across
-// a bounded goroutine pool, and returns results via per-scheduler independent
+// Schedulers concurrently with strict capacity accounting, runs each one in its
+// own goroutine, and returns results via per-scheduler independent
 // micro-batching flush queues.
 type Daemon struct {
 	opts      Options
@@ -74,11 +79,10 @@ type Daemon struct {
 	pruneMu        sync.Mutex
 	prunedGen      uint64
 
-	pollCursor atomic.Uint64
-	executed   atomic.Int64
-	inFlight   atomic.Int64
-	errors     atomic.Int64
-	totalNs    atomic.Int64
+	executed atomic.Int64
+	inFlight atomic.Int64
+	errors   atomic.Int64
+	totalNs  atomic.Int64
 }
 
 func New(opts Options) (*Daemon, error) {
@@ -94,8 +98,8 @@ func New(opts Options) (*Daemon, error) {
 	if opts.Version == "" {
 		opts.Version = "1.0.0"
 	}
-	if opts.Workers <= 0 {
-		opts.Workers = memlimit.Workers()
+	if opts.MaxPlugins <= 0 {
+		opts.MaxPlugins = memlimit.Plugins()
 	}
 	if opts.PollInterval <= 0 {
 		opts.PollInterval = pollTickPeriod
@@ -221,27 +225,32 @@ func (d *Daemon) Run(ctx context.Context) error {
 	flushCtx, flushCancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer flushCancel()
 
-	jobs := make(chan job, d.opts.Workers*2)
-	flusher := newSchedulerResultHub(d, ctx, flushCtx, max(resultQueueCapacity, d.opts.Workers*4))
+	checks := memlimit.Checks()
+	d.logger.Info("checks run at the same time", "built_in", checks, "external_plugins", d.opts.MaxPlugins)
+	flusher := newSchedulerResultHub(d, ctx, flushCtx, max(resultQueueCapacity, checks+satellite.JobsPerSlot*d.opts.MaxPlugins))
 	d.flusher.Store(flusher)
 	defer d.flusher.Store(nil)
 
-	satellite.RunWorkerPool(
-		ctx,
-		jobs,
-		d.opts.Workers,
-		d.opts.PollInterval,
-		d.opts.DrainTimeout,
-		d.dispatchPollTick,
-		func(_ context.Context, j job) {
-			d.executeJob(execCtx, j, flusher)
-		},
-		func(job) {}, // the Scheduler reschedules a check it gets no result for
-		flusher.closeAndWait,
-		flushCancel,
-		execCancel,
-	)
+	satellite.NewPool(satellite.PoolConfig[job]{
+		Slots:        d.opts.MaxPlugins,
+		Others:       checks,
+		TakesSlot:    d.isExternal,
+		PollPeriod:   d.opts.PollInterval,
+		DrainTimeout: d.opts.DrainTimeout,
+		Targets:      d.activePollTargets,
+		Lease:        d.leaseFrom,
+		Run:          func(j job) { d.executeJob(execCtx, j, flusher) },
+		Discard:      func(job) {}, // the Scheduler reschedules a check it gets no result for
+		CancelRun:    execCancel,
+		CloseFlusher: flusher.closeAndWait,
+		CancelFlush:  flushCancel,
+	}).Run(ctx)
 	return nil
+}
+
+func (d *Daemon) isExternal(j job) bool {
+	r, ok := d.runner.(externalRunner)
+	return !ok || r.IsExternal(j.req)
 }
 
 func (d *Daemon) executeJob(execCtx context.Context, j job, flusher *schedulerResultHub) {
@@ -285,10 +294,6 @@ func (d *Daemon) runCheck(execCtx context.Context, req domain.CheckRequest) doma
 	return d.runner.Execute(execCtx, req)
 }
 
-func distributeSlots(freeSlots, workers, n int, offset uint64) []int {
-	return satellite.DistributeSlots(freeSlots, workers, n, offset)
-}
-
 func (d *Daemon) activePollTargets() []string {
 	d.mu.RLock()
 	active := d.active
@@ -297,16 +302,7 @@ func (d *Daemon) activePollTargets() []string {
 	return satellite.ActivePollTargets(active, scheds, d.opts.Realm)
 }
 
-// dispatchPollTick launches bounded non-blocking lease RPCs per idle active
-// scheduler so a single blackholed Scheduler cannot stall healthy peers.
-func (d *Daemon) dispatchPollTick(ctx context.Context, jobs chan job, ps *satellite.PollState) {
-	targets := d.activePollTargets()
-	ps.Dispatch(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, func(pCtx context.Context, schedURL string, maxLease int) {
-		d.pollScheduler(pCtx, jobs, schedURL, maxLease)
-	})
-}
-
-func (d *Daemon) pollScheduler(ctx context.Context, jobs chan job, schedURL string, maxLease int) {
+func (d *Daemon) leaseFrom(ctx context.Context, schedURL string, most int) []job {
 	le, se := d.epochsForSchedulerURL(schedURL)
 	waitDur := satellite.LongPollWait(d.opts.PollInterval)
 	leaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second+waitDur)
@@ -315,7 +311,7 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan job, schedURL stri
 		PollerName:     d.opts.Name,
 		Realm:          d.opts.Realm,
 		Tags:           d.opts.Tags,
-		Max:            maxLease,
+		Max:            most,
 		WaitMs:         int(waitDur.Milliseconds()),
 		LeaderEpoch:    le,
 		SchedulerEpoch: se,
@@ -325,25 +321,13 @@ func (d *Daemon) pollScheduler(ctx context.Context, jobs chan job, schedURL stri
 			d.errors.Add(1)
 			d.logger.Debug("lease checks failed", "scheduler", schedURL, "err", err)
 		}
-		return
+		return nil
 	}
-	for _, chk := range resp.Checks {
-		if ctx.Err() != nil {
-			return
-		}
-		select {
-		case jobs <- job{schedURL: schedURL, req: chk}:
-		case <-ctx.Done():
-			return
-		}
+	jobs := make([]job, len(resp.Checks))
+	for i, chk := range resp.Checks {
+		jobs[i] = job{schedURL: schedURL, req: chk}
 	}
-}
-
-func (d *Daemon) pollOnce(ctx context.Context, jobs chan job) {
-	targets := d.activePollTargets()
-	satellite.PollOnce(ctx, cap(jobs)-len(jobs), d.opts.Workers, targets, &d.pollCursor, d.logger, "lease checks wait error", func(pCtx context.Context, schedURL string, maxLease int) {
-		d.pollScheduler(pCtx, jobs, schedURL, maxLease)
-	})
+	return jobs
 }
 
 func (d *Daemon) Info() domain.DaemonInfo {

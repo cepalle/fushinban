@@ -40,20 +40,24 @@ func TestScale(t *testing.T) {
 	}
 }
 
-func TestWorkers(t *testing.T) {
+func TestPluginsAndChecks(t *testing.T) {
 	for _, tc := range []struct {
-		cpus   int
-		budget int64
-		want   int
+		cpus            int
+		budget          int64
+		plugins, checks int
 	}{
-		{1, gib / 2, 16},
-		{2, gib, 16},
-		{20, 8 * gib, 128},
-		{8, 128 * gib, 128},
-		{128, 128 * gib, 2048},
+		{1, gib / 32, 16, 64},
+		{1, gib / 2, 16, 512},
+		{2, gib, 16, 1024},
+		{20, 8 * gib, 128, 8192},
+		{8, 128 * gib, 128, 4096},
+		{128, 128 * gib, 2048, 65536},
 	} {
-		if got := workers(tc.cpus, tc.budget); got != tc.want {
-			t.Errorf("%d processors and %d bytes: got %d, want %d", tc.cpus, tc.budget, got, tc.want)
+		if got := plugins(tc.cpus, tc.budget); got != tc.plugins {
+			t.Errorf("%d processors and %d bytes: %d plugins, want %d", tc.cpus, tc.budget, got, tc.plugins)
+		}
+		if got := checks(tc.cpus, tc.budget); got != tc.checks {
+			t.Errorf("%d processors and %d bytes: %d checks, want %d", tc.cpus, tc.budget, got, tc.checks)
 		}
 	}
 }
