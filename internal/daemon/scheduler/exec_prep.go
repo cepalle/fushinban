@@ -197,7 +197,7 @@ func (d *Daemon) evaluateResultLocked(key checkKey, cfg *objectConfig, res *doma
 	if outcome.HistoryEntry != nil {
 		fx.publish(domain.BrokStateHistory, *outcome.HistoryEntry)
 	}
-	if outcome.EventHandlerDue && !(*st.inDowntime && isOn(d.globalSettings.NoEventHandlersDuringDowntimes)) {
+	if outcome.EventHandlerDue && (!*st.inDowntime || !isOn(d.globalSettings.NoEventHandlersDuringDowntimes)) {
 		d.runEventHandlersLocked(key, cfg.handlerCommand, fx)
 	}
 	d.snapshotLocked(key, cfg, &st, fx)

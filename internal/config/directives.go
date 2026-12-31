@@ -274,7 +274,7 @@ const (
 )
 
 // inertGlobals are the directives of the main file that ask for something not done here, and why.
-var inertGlobals = map[string]string{
+var inertGlobals = map[string]string{ //nolint:gosec // names of settings, not credentials
 	"conflict_policy":                            "two definitions of the same object are an error",
 	"broker_module":                              "modules of Nagios and Shinken cannot run here",
 	"host_perfdata_command":                      metricsOut,

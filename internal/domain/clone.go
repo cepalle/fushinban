@@ -265,12 +265,12 @@ func (h Host) Clone() Host {
 	cp.RetainNonStatusInformation = CloneBoolPtr(h.RetainNonStatusInformation)
 	cp.CustomVars = CloneStringMap(h.CustomVars)
 	cp.Labels = CloneStrings(h.Labels)
-	cp.ObjectOptions = h.ObjectOptions.clone()
+	cp.ObjectOptions = h.cloneOptions()
 	cp.Templates = CloneStrings(h.Templates)
 	return cp
 }
 
-func (o ObjectOptions) clone() ObjectOptions {
+func (o ObjectOptions) cloneOptions() ObjectOptions {
 	if o.BusinessRuleOptions != nil {
 		rule := *o.BusinessRuleOptions
 		o.BusinessRuleOptions = &rule
@@ -303,7 +303,7 @@ func (s Service) Clone() Service {
 	cp.RetainNonStatusInformation = CloneBoolPtr(s.RetainNonStatusInformation)
 	cp.CustomVars = CloneStringMap(s.CustomVars)
 	cp.Labels = CloneStrings(s.Labels)
-	cp.ObjectOptions = s.ObjectOptions.clone()
+	cp.ObjectOptions = s.cloneOptions()
 	return cp
 }
 
