@@ -1077,6 +1077,30 @@ func TestPlanPhase2Jobs(t *testing.T) {
 		}
 	})
 
+	t.Run("a new leader serves the schedulers that have no host yet first", func(t *testing.T) {
+		scheduler := func(name string, working bool) satState {
+			return satState{
+				cfg:    domain.SatelliteConfig{Name: name, Role: domain.RoleScheduler, Address: "10.0.0.1", Port: 7768},
+				info:   domain.DaemonInfo{Active: true},
+				active: true, healthy: true, epoch: 1, working: working,
+			}
+		}
+		plan := planPhase2Jobs(phase2PlanInput{
+			cfg:           cfg,
+			satellites:    map[string]satState{"sched-old": scheduler("sched-old", true), "sched-new": scheduler("sched-new", false)},
+			newHostOwners: map[string]string{"h1": "sched-old", "h2": "sched-new"},
+			peers:         bundle,
+			urls:          urls,
+			buildSlices:   func() map[string]domain.RealmConfigSlice { return nil },
+		})
+		if len(plan.phase2a) != 1 || plan.phase2a[0].name != "sched-new" || len(plan.phase2b) != 1 || plan.phase2b[0].name != "sched-old" {
+			t.Fatalf("expected sched-new, then sched-old, got %+v then %+v", plan.phase2a, plan.phase2b)
+		}
+		if runnable, deferred := filterRunnablePhase2b(plan.phase2b, plan.lostTo, map[string]bool{"sched-new": true}); len(runnable) != 0 || len(deferred) != 1 {
+			t.Fatalf("sched-old must keep its hosts while sched-new cannot take them, got %+v", runnable)
+		}
+	})
+
 	t.Run("sole scheduler flag set when singleInstance and exactly one scheduler", func(t *testing.T) {
 		sats := map[string]satState{
 			"sched-only": {
