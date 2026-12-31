@@ -3,7 +3,6 @@
 package trigger
 
 import (
-	"container/list"
 	"fmt"
 	"strconv"
 	"strings"
@@ -11,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/lru"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 )
 
@@ -36,23 +36,14 @@ const (
 	maxOutputLen        = 8192
 )
 
-type triggerLRUEntry struct {
-	key triggerCacheKey
-	val *CompiledTrigger // nil indicates a negatively cached compile failure
-}
-
 type triggerCache struct {
 	mu           sync.RWMutex
-	cap          int
-	order        *list.List
-	items        map[triggerCacheKey]*list.Element
+	compiled     *lru.Cache[triggerCacheKey, *CompiledTrigger] // nil: the trigger does not compile
 	compileCalls int64
 }
 
 func newTriggerCache(capacity int) *triggerCache {
-	return &triggerCache{
-		cap: capacity,
-	}
+	return &triggerCache{compiled: lru.New[triggerCacheKey, *CompiledTrigger](capacity)}
 }
 
 func (c *triggerCache) getOrCompile(t domain.Trigger) *CompiledTrigger {
@@ -66,12 +57,11 @@ func (c *triggerCache) getOrCompile(t domain.Trigger) *CompiledTrigger {
 	}
 
 	c.mu.RLock()
-	if elem, ok := c.items[key]; ok {
-		ct := elem.Value.(*triggerLRUEntry).val
-		c.mu.RUnlock()
+	ct, ok := c.compiled.Peek(key)
+	c.mu.RUnlock()
+	if ok {
 		return ct
 	}
-	c.mu.RUnlock()
 
 	ct, err := Compile(t)
 	if err != nil {
@@ -82,30 +72,17 @@ func (c *triggerCache) getOrCompile(t domain.Trigger) *CompiledTrigger {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.compileCalls++
-	if c.items == nil {
-		c.items = make(map[triggerCacheKey]*list.Element)
-		c.order = list.New()
+	if first, ok := c.compiled.Get(key); ok {
+		return first // another goroutine compiled it in the meantime
 	}
-	if elem, ok := c.items[key]; ok {
-		c.order.MoveToFront(elem)
-		return elem.Value.(*triggerLRUEntry).val
-	}
-	elem := c.order.PushFront(&triggerLRUEntry{key: key, val: ct})
-	c.items[key] = elem
-	if c.order.Len() > c.cap {
-		oldest := c.order.Back()
-		if oldest != nil {
-			c.order.Remove(oldest)
-			delete(c.items, oldest.Value.(*triggerLRUEntry).key)
-		}
-	}
+	c.compiled.Put(key, ct)
 	return ct
 }
 
 func (c *triggerCache) len() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return len(c.items)
+	return c.compiled.Len()
 }
 
 var defaultTriggerCache = newTriggerCache(maxTriggerCacheSize)

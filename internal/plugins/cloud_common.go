@@ -4,7 +4,6 @@ package plugins
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -26,6 +25,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/cepalle/shinken-go/internal/lru"
 	"github.com/cepalle/shinken-go/internal/netguard"
 	"github.com/cepalle/shinken-go/internal/perfdata"
 )
@@ -54,7 +54,7 @@ func newCloudPluginCache() *cloudPluginCache {
 	return &cloudPluginCache{
 		gcpTokens:   newOAuthTokenCache(),
 		azureTokens: newOAuthTokenCache(),
-		gcpCreds:    newGCPCredCache(maxGCPCredCacheEntries),
+		gcpCreds:    &gcpCredCache{entries: lru.New[gcpCredCacheKey, parsedGCPServiceAccount](maxGCPCredCacheEntries)},
 		ovhClocks:   newOVHClockCache(maxOVHClockCacheEntries),
 	}
 }
@@ -71,113 +71,52 @@ type parsedGCPServiceAccount struct {
 	keyFingerprint string
 }
 
-type gcpCredCacheEntry struct {
-	key   gcpCredCacheKey
-	value parsedGCPServiceAccount
-}
-
 type gcpCredCache struct {
 	mu      sync.Mutex
-	maxSize int
-	order   *list.List
-	entries map[gcpCredCacheKey]*list.Element
-}
-
-func newGCPCredCache(maxSize int) *gcpCredCache {
-	if maxSize <= 0 {
-		maxSize = maxGCPCredCacheEntries
-	}
-	return &gcpCredCache{
-		maxSize: maxSize,
-		order:   list.New(),
-		entries: make(map[gcpCredCacheKey]*list.Element),
-	}
+	entries *lru.Cache[gcpCredCacheKey, parsedGCPServiceAccount]
 }
 
 func (c *gcpCredCache) get(key gcpCredCacheKey) (parsedGCPServiceAccount, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	elem, ok := c.entries[key]
-	if !ok {
-		return parsedGCPServiceAccount{}, false
-	}
-	c.order.MoveToFront(elem)
-	return elem.Value.(gcpCredCacheEntry).value, true
+	return c.entries.Get(key)
 }
 
 func (c *gcpCredCache) put(key gcpCredCacheKey, val parsedGCPServiceAccount) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if elem, ok := c.entries[key]; ok {
-		elem.Value = gcpCredCacheEntry{key: key, value: val}
-		c.order.MoveToFront(elem)
-		return
-	}
-	for len(c.entries) >= c.maxSize && c.order.Len() > 0 {
-		back := c.order.Back()
-		c.order.Remove(back)
-		delete(c.entries, back.Value.(gcpCredCacheEntry).key)
-	}
-	elem := c.order.PushFront(gcpCredCacheEntry{key: key, value: val})
-	c.entries[key] = elem
+	c.entries.Put(key, val)
 }
 
-type ovhClockCacheEntry struct {
-	baseURL   string
+type ovhClock struct {
 	delta     int64
 	expiresAt time.Time
 }
 
 type ovhClockCache struct {
-	mu      sync.Mutex
-	maxSize int
-	order   *list.List
-	entries map[string]*list.Element
+	mu     sync.Mutex
+	clocks *lru.Cache[string, ovhClock]
 }
 
-func newOVHClockCache(maxSize int) *ovhClockCache {
-	if maxSize <= 0 {
-		maxSize = maxOVHClockCacheEntries
-	}
-	return &ovhClockCache{
-		maxSize: maxSize,
-		order:   list.New(),
-		entries: make(map[string]*list.Element),
-	}
+func newOVHClockCache(size int) *ovhClockCache {
+	return &ovhClockCache{clocks: lru.New[string, ovhClock](size)}
 }
 
 func (c *ovhClockCache) get(baseURL string, now time.Time) (int64, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	elem, ok := c.entries[baseURL]
-	if !ok {
+	clock, ok := c.clocks.Get(baseURL)
+	if ok && !now.Before(clock.expiresAt) {
+		c.clocks.Remove(baseURL)
 		return 0, false
 	}
-	ent := elem.Value.(ovhClockCacheEntry)
-	if !now.Before(ent.expiresAt) {
-		c.order.Remove(elem)
-		delete(c.entries, baseURL)
-		return 0, false
-	}
-	c.order.MoveToFront(elem)
-	return ent.delta, true
+	return clock.delta, ok
 }
 
 func (c *ovhClockCache) set(baseURL string, delta int64, expiresAt time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if elem, ok := c.entries[baseURL]; ok {
-		elem.Value = ovhClockCacheEntry{baseURL: baseURL, delta: delta, expiresAt: expiresAt}
-		c.order.MoveToFront(elem)
-		return
-	}
-	for len(c.entries) >= c.maxSize && c.order.Len() > 0 {
-		back := c.order.Back()
-		c.order.Remove(back)
-		delete(c.entries, back.Value.(ovhClockCacheEntry).baseURL)
-	}
-	elem := c.order.PushFront(ovhClockCacheEntry{baseURL: baseURL, delta: delta, expiresAt: expiresAt})
-	c.entries[baseURL] = elem
+	c.clocks.Put(baseURL, ovhClock{delta, expiresAt})
 }
 
 func singleflightString(ctx context.Context, sf *singleflight.Group, key string, fn func(context.Context) (string, error)) (string, error) {

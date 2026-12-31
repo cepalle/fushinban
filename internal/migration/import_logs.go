@@ -16,7 +16,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/textenc"
 )
 
-func importNagiosLog(ctx context.Context, st store.Store, path string, dryRun bool, seenHist, seenNotif *boundedLRU, report *LegacyDataImportReport) error {
+func importNagiosLog(ctx context.Context, st store.Store, path string, dryRun bool, seenHist, seenNotif *recentHashes, report *LegacyDataImportReport) error {
 	sc, closer, err := openStreamingScanner(path)
 	if err != nil {
 		return fmt.Errorf("open log file %s: %w", path, err)

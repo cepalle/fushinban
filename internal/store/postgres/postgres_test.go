@@ -2553,14 +2553,14 @@ func TestPostgresStore_QueryPlansTrgmAndKeysetUnion(t *testing.T) {
 
 	// Verify mixed-direction keyset pagination emits 3-branch UNION ALL (H12).
 	for _, sortKey := range []string{"impact", "state"} {
-		sqlH, kArgsH := buildHostKeysetSQL(store.HostFilter{Sort: sortKey, Limit: 10, OmitLongOutput: true}, sortKey, "", nil, true, hostCursor{Sort: sortKey, Impact: 3, State: 1, Name: "h1"})
+		sqlH, kArgsH := buildHostKeysetSQL(store.HostFilter{Sort: sortKey, Limit: 10, OmitLongOutput: true}, sortKey, "", nil, true, store.HostCursor{Sort: sortKey, Impact: 3, State: 1, Name: "h1"})
 		if strings.Count(sqlH, "UNION ALL") != 2 {
 			t.Fatalf("host keyset(%s) expected 3-branch UNION ALL, got: %s", sortKey, sqlH)
 		}
 		if err := st.pool.QueryRow(ctx, "EXPLAIN "+sqlH, kArgsH...).Scan(&planLine); err != nil {
 			t.Fatalf("EXPLAIN host keyset(%s) failed: %v", sortKey, err)
 		}
-		sqlS, kArgsS := buildServiceKeysetSQL(store.ServiceFilter{Sort: sortKey, Limit: 10, OmitLongOutput: true}, sortKey, "", nil, true, serviceCursor{Sort: sortKey, Impact: 3, State: 2, HostName: "h1", Description: "HTTP"})
+		sqlS, kArgsS := buildServiceKeysetSQL(store.ServiceFilter{Sort: sortKey, Limit: 10, OmitLongOutput: true}, sortKey, "", nil, true, store.ServiceCursor{Sort: sortKey, Impact: 3, State: 2, HostName: "h1", Description: "HTTP"})
 		if strings.Count(sqlS, "UNION ALL") != 2 {
 			t.Fatalf("service keyset(%s) expected 3-branch UNION ALL, got: %s", sortKey, sqlS)
 		}

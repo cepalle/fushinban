@@ -4,8 +4,6 @@ package memory
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -145,50 +143,6 @@ func (s *Store) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error
 	return store.ErrLongOutputDesync
 }
 
-func normalizeHostSort(sortBy string) string {
-	switch sortBy {
-	case "impact", "state":
-		return sortBy
-	default:
-		return "name"
-	}
-}
-
-type hostCursor struct {
-	Sort   string `json:"s"`
-	Impact int    `json:"i"`
-	State  int    `json:"t"`
-	Name   string `json:"n"`
-}
-
-func encodeHostCursor(sortBy string, h domain.HostStatus) string {
-	b, err := json.Marshal(hostCursor{
-		Sort:   normalizeHostSort(sortBy),
-		Impact: int(h.EffectiveBusinessImpact),
-		State:  int(h.State),
-		Name:   h.Name,
-	})
-	if err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func decodeHostCursor(raw, sortBy string) (hostCursor, error) {
-	b, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return hostCursor{}, store.ErrValidation
-	}
-	var c hostCursor
-	if err := json.Unmarshal(b, &c); err != nil {
-		return hostCursor{}, store.ErrValidation
-	}
-	if normalizeHostSort(c.Sort) != normalizeHostSort(sortBy) {
-		return hostCursor{}, store.ErrValidation
-	}
-	return c, nil
-}
-
 func hostStateSeverity(st domain.HostState) int {
 	switch st {
 	case domain.HostDown:
@@ -202,7 +156,7 @@ func hostStateSeverity(st domain.HostState) int {
 	}
 }
 
-func hostAfterCursor(h domain.HostStatus, cur hostCursor, sortKey string) bool {
+func hostAfterCursor(h domain.HostStatus, cur store.HostCursor, sortKey string) bool {
 	switch sortKey {
 	case "impact":
 		bi := int(h.EffectiveBusinessImpact)
@@ -225,9 +179,9 @@ type hostSortStub struct {
 	sev    int
 }
 
-func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCursor bool, cur hostCursor) (out []domain.HostStatus, total int, hasMore bool) {
+func (s *Store) selectHostsPage(ctx context.Context, f store.HostFilter, hasCursor bool, cur store.HostCursor) (out []domain.HostStatus, total int, hasMore bool) {
 	q := strings.ToLower(f.Query)
-	sortKey := normalizeHostSort(f.Sort)
+	sortKey := store.NormalizeSort(f.Sort)
 	var filterState domain.HostState
 	hasStateFilter := false
 	if f.State != "" {
@@ -372,7 +326,7 @@ func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.Hos
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
-	out, _, _ := s.selectHostsPage(ctx, f, false, hostCursor{})
+	out, _, _ := s.selectHostsPage(ctx, f, false, store.HostCursor{})
 	return out, nil
 }
 
@@ -381,7 +335,7 @@ func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain
 		return nil, 0, err
 	}
 	f.SkipCount = false
-	out, total, _ := s.selectHostsPage(ctx, f, false, hostCursor{})
+	out, total, _ := s.selectHostsPage(ctx, f, false, store.HostCursor{})
 	return out, total, nil
 }
 
@@ -389,23 +343,18 @@ func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]doma
 	if err := checkCtx(ctx); err != nil {
 		return nil, "", 0, err
 	}
-	sortKey := normalizeHostSort(f.Sort)
-	var (
-		hasCursor bool
-		cur       hostCursor
-		err       error
-	)
+	sortKey := store.NormalizeSort(f.Sort)
+	var cur store.HostCursor
 	if f.Cursor != "" {
-		cur, err = decodeHostCursor(f.Cursor, sortKey)
-		if err != nil {
+		var err error
+		if cur, err = store.DecodeHostCursor(f.Cursor, sortKey); err != nil {
 			return nil, "", 0, err
 		}
-		hasCursor = true
 	}
-	out, total, hasMore := s.selectHostsPage(ctx, f, hasCursor, cur)
+	out, total, hasMore := s.selectHostsPage(ctx, f, f.Cursor != "", cur)
 	var nextCursor string
 	if hasMore && len(out) > 0 {
-		nextCursor = encodeHostCursor(sortKey, out[len(out)-1])
+		nextCursor = store.EncodeHostCursor(sortKey, &out[len(out)-1])
 	}
 	return out, nextCursor, total, nil
 }

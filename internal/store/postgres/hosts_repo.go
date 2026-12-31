@@ -4,8 +4,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -364,26 +362,8 @@ func hydrateHostsLongOutputs(ctx context.Context, q rowQuerier, codec *outputcod
 	return out, nil
 }
 
-func scanRawHostsFromQuery(rows pgx.Rows) ([]rawHostRow, error) {
-	var raw []rawHostRow
-	for rows.Next() {
-		rh, err := scanHostRaw(rows)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		raw = append(raw, rh)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	return raw, nil
-}
-
 func scanHostsFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.HostStatus, error) {
-	raw, err := scanRawHostsFromQuery(rows)
+	raw, err := scanRows(rows, scanHostRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -485,15 +465,6 @@ func buildHostFilterWhere(f store.HostFilter) (string, []any, bool) {
 	return " WHERE " + strings.Join(conds, " AND "), args, needsMeta
 }
 
-func normalizeHostSort(sortBy string) string {
-	switch sortBy {
-	case "impact", "state":
-		return sortBy
-	default:
-		return "name"
-	}
-}
-
 const hostSeverityExpr = "CASE hs.state WHEN 1 THEN 3 WHEN 2 THEN 2 WHEN 0 THEN 1 ELSE 0 END"
 
 func hostStateSeverity(st domain.HostState) int {
@@ -510,7 +481,7 @@ func hostStateSeverity(st domain.HostState) int {
 }
 
 func hostOrderSQL(sortBy string) string {
-	switch normalizeHostSort(sortBy) {
+	switch store.NormalizeSort(sortBy) {
 	case "impact":
 		return " ORDER BY hs.effective_business_impact DESC, hs.state DESC, hs.name ASC"
 	case "state":
@@ -520,114 +491,26 @@ func hostOrderSQL(sortBy string) string {
 	}
 }
 
-type hostCursor struct {
-	Sort   string `json:"s"`
-	Impact int    `json:"i"`
-	State  int    `json:"t"`
-	Name   string `json:"n"`
-}
-
-func encodeHostCursor(sortBy string, h domain.HostStatus) string {
-	b, err := json.Marshal(hostCursor{
-		Sort:   normalizeHostSort(sortBy),
-		Impact: int(h.EffectiveBusinessImpact),
-		State:  int(h.State),
-		Name:   h.Name,
-	})
-	if err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func decodeHostCursor(raw, sortBy string) (hostCursor, error) {
-	b, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return hostCursor{}, store.ErrValidation
-	}
-	var c hostCursor
-	if err := json.Unmarshal(b, &c); err != nil {
-		return hostCursor{}, store.ErrValidation
-	}
-	if normalizeHostSort(c.Sort) != normalizeHostSort(sortBy) {
-		return hostCursor{}, store.ErrValidation
-	}
-	c.Name = textenc.SanitizeUTF8(c.Name)
-	return c, nil
-}
-
 func (s *Store) ListHosts(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, error) {
 	where, args, _ := buildHostFilterWhere(f)
-	sql := "SELECT " + hostCols(f.OmitLongOutput) + hostFromSQL + where + hostOrderSQL(f.Sort)
-	if f.Limit > 0 {
-		args = append(args, f.Limit)
-		sql += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
-	if f.Offset > 0 {
-		args = append(args, f.Offset)
-		sql += fmt.Sprintf(" OFFSET $%d", len(args))
-	}
-	rows, err := s.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, mapPGError(err)
-	}
-	out, err := scanHostsFromQuery(ctx, s.pool, s.outputCodec, rows)
-	return out, mapPGError(err)
+	sql, args := appendLimit("SELECT "+hostCols(f.OmitLongOutput)+hostFromSQL+where+hostOrderSQL(f.Sort), args, f.Limit, f.Offset)
+	out, _, err := readPage(ctx, s, pageQuery{sql: sql, args: args, codec: s.outputCodec}, scanHostRaw, hydrateHostsLongOutputs)
+	return out, err
 }
 
-// ListHostsPage executes SQL-side pagination and exact total counting inside a
-// single read-only RepeatableRead snapshot so items and total are always consistent.
-func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, int, error) {
-	where, baseArgs, needsMeta := buildHostFilterWhere(f)
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return nil, 0, mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	countFrom := " FROM host_states hs"
+func hostCountSQL(where string, needsMeta bool) string {
 	if needsMeta {
-		countFrom = hostFromSQL
+		return "SELECT COUNT(*)::INT" + hostFromSQL + where
 	}
-	var total int
-	if err := tx.QueryRow(ctx, "SELECT COUNT(*)::INT"+countFrom+where, baseArgs...).Scan(&total); err != nil {
-		return nil, 0, mapPGError(err)
-	}
+	return "SELECT COUNT(*)::INT FROM host_states hs" + where
+}
 
-	offset := max(f.Offset, 0)
-	if total == 0 || offset >= total {
-		return nil, total, nil
-	}
-
-	args := append([]any(nil), baseArgs...)
-	sql := "SELECT " + hostCols(f.OmitLongOutput) + hostFromSQL + where + hostOrderSQL(f.Sort)
-	if f.Limit > 0 {
-		args = append(args, f.Limit)
-		sql += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
-	if offset > 0 {
-		args = append(args, offset)
-		sql += fmt.Sprintf(" OFFSET $%d", len(args))
-	}
-
-	rows, err := tx.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, 0, mapPGError(err)
-	}
-	raw, err := scanRawHostsFromQuery(rows)
-	if err != nil {
-		return nil, 0, mapPGError(err)
-	}
-	_ = tx.Rollback(ctx)
-	out, err := hydrateHostsLongOutputs(ctx, s.pool, s.outputCodec, raw)
-	if err != nil {
-		return nil, 0, mapPGError(err)
-	}
-	return out, total, nil
+// ListHostsPage reads a page and the exact total in the same snapshot.
+func (s *Store) ListHostsPage(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, int, error) {
+	where, whereArgs, needsMeta := buildHostFilterWhere(f)
+	q := pageQuery{countSQL: hostCountSQL(where, needsMeta), countArgs: whereArgs, offset: max(f.Offset, 0), codec: s.outputCodec}
+	q.sql, q.args = appendLimit("SELECT "+hostCols(f.OmitLongOutput)+hostFromSQL+where+hostOrderSQL(f.Sort), whereArgs, f.Limit, f.Offset)
+	return readPage(ctx, s, q, scanHostRaw, hydrateHostsLongOutputs)
 }
 
 func appendWhereCond(baseWhere, extra string) string {
@@ -637,7 +520,7 @@ func appendWhereCond(baseWhere, extra string) string {
 	return baseWhere + " AND " + extra
 }
 
-func buildHostKeysetSQL(f store.HostFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur hostCursor) (string, []any) {
+func buildHostKeysetSQL(f store.HostFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur store.HostCursor) (string, []any) {
 	args := append([]any(nil), baseArgs...)
 	cols := hostCols(f.OmitLongOutput)
 
@@ -649,8 +532,7 @@ func buildHostKeysetSQL(f store.HostFilter, sortKey, baseWhere string, baseArgs 
 		}
 		sql := "SELECT " + cols + hostFromSQL + pageWhere + hostOrderSQL(sortKey)
 		if f.Limit > 0 {
-			args = append(args, f.Limit+1)
-			sql += fmt.Sprintf(" LIMIT $%d", len(args))
+			return appendLimit(sql, args, f.Limit+1, 0)
 		}
 		return sql, args
 	}
@@ -695,97 +577,32 @@ func buildHostKeysetSQL(f store.HostFilter, sortKey, baseWhere string, baseArgs 
 }
 
 // ListHostsKeyset performs O(log N + limit) cursor-based pagination over host_states + host_metadata.
-// When f.SkipCount is false, executes inside a RepeatableRead snapshot with exact total count;
-// when f.SkipCount is true, skips SELECT COUNT(*) and returns total = -1.
+// The total is exact and comes from the same snapshot as the page, or is -1 when f.SkipCount is set.
 func (s *Store) ListHostsKeyset(ctx context.Context, f store.HostFilter) ([]domain.HostStatus, string, int, error) {
-	where, baseArgs, needsMeta := buildHostFilterWhere(f)
-	sortKey := normalizeHostSort(f.Sort)
-
-	var (
-		hasCursor bool
-		cur       hostCursor
-		err       error
-	)
+	where, whereArgs, needsMeta := buildHostFilterWhere(f)
+	sortKey := store.NormalizeSort(f.Sort)
+	var cur store.HostCursor
 	if f.Cursor != "" {
-		cur, err = decodeHostCursor(f.Cursor, sortKey)
-		if err != nil {
+		var err error
+		if cur, err = store.DecodeHostCursor(f.Cursor, sortKey); err != nil {
 			return nil, "", 0, err
 		}
-		hasCursor = true
+		cur.Name = textenc.SanitizeUTF8(cur.Name)
 	}
-
-	sql, args := buildHostKeysetSQL(f, sortKey, where, baseArgs, hasCursor, cur)
-
-	if f.SkipCount {
-		rows, err := s.pool.Query(ctx, sql, args...)
-		if err != nil {
-			return nil, "", -1, mapPGError(err)
-		}
-		raw, err := scanRawHostsFromQuery(rows)
-		if err != nil {
-			return nil, "", -1, mapPGError(err)
-		}
-		var codec *outputcodec.Codec
-		if !f.OmitLongOutput {
-			codec = s.outputCodec
-		}
-		out, err := hydrateHostsLongOutputs(ctx, s.pool, codec, raw)
-		if err != nil {
-			return nil, "", -1, mapPGError(err)
-		}
-		var nextCursor string
-		if f.Limit > 0 && len(out) > f.Limit {
-			out = out[:f.Limit]
-			nextCursor = encodeHostCursor(sortKey, out[len(out)-1])
-		}
-		return out, nextCursor, -1, nil
+	var q pageQuery
+	q.sql, q.args = buildHostKeysetSQL(f, sortKey, where, whereArgs, f.Cursor != "", cur)
+	if !f.SkipCount {
+		q.countSQL, q.countArgs = hostCountSQL(where, needsMeta), whereArgs
 	}
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return nil, "", 0, mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	countFrom := " FROM host_states hs"
-	if needsMeta {
-		countFrom = hostFromSQL
-	}
-	var total int
-	if err := tx.QueryRow(ctx, "SELECT COUNT(*)::INT"+countFrom+where, baseArgs...).Scan(&total); err != nil {
-		return nil, "", 0, mapPGError(err)
-	}
-	if total == 0 {
-		return nil, "", 0, nil
-	}
-
-	rows, err := tx.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, "", 0, mapPGError(err)
-	}
-	raw, err := scanRawHostsFromQuery(rows)
-	if err != nil {
-		return nil, "", 0, mapPGError(err)
-	}
-	_ = tx.Rollback(ctx)
-	var codec *outputcodec.Codec
 	if !f.OmitLongOutput {
-		codec = s.outputCodec
+		q.codec = s.outputCodec
 	}
-	out, err := hydrateHostsLongOutputs(ctx, s.pool, codec, raw)
+	out, total, err := readPage(ctx, s, q, scanHostRaw, hydrateHostsLongOutputs)
 	if err != nil {
-		return nil, "", 0, mapPGError(err)
+		return nil, "", 0, err
 	}
-
-	var nextCursor string
-	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[:f.Limit]
-		nextCursor = encodeHostCursor(sortKey, out[len(out)-1])
-	}
-	return out, nextCursor, total, nil
+	out, next := store.CutPage(out, f.Limit, func(h *domain.HostStatus) string { return store.EncodeHostCursor(sortKey, h) })
+	return out, next, total, nil
 }
 
 func (s *Store) GetHost(ctx context.Context, name string) (*domain.HostStatus, error) {

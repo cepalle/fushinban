@@ -42,11 +42,11 @@ func ImportWhisperFiles(
 	st store.Store,
 	paths []string,
 	dryRun bool,
-	seen *boundedLRU,
+	seen *recentHashes,
 	report *LegacyDataImportReport,
 ) error {
 	if seen == nil {
-		seen = newBoundedLRU(legacyImportLRUCap)
+		seen = newRecentHashes()
 	}
 	if report == nil {
 		report = &LegacyDataImportReport{DryRun: dryRun}
@@ -62,7 +62,7 @@ func ImportWhisperFiles(
 
 func importSingleWhisperFile(
 	path string,
-	seen *boundedLRU,
+	seen *recentHashes,
 	batch *perfdataImporter,
 	report *LegacyDataImportReport,
 ) error {
@@ -152,11 +152,11 @@ func ImportRRDXMLFiles(
 	st store.Store,
 	paths []string,
 	dryRun bool,
-	seen *boundedLRU,
+	seen *recentHashes,
 	report *LegacyDataImportReport,
 ) error {
 	if seen == nil {
-		seen = newBoundedLRU(legacyImportLRUCap)
+		seen = newRecentHashes()
 	}
 	if report == nil {
 		report = &LegacyDataImportReport{DryRun: dryRun}
@@ -192,7 +192,7 @@ type rrdDumpRow struct {
 
 func importSingleRRDXMLFile(
 	path string,
-	seen *boundedLRU,
+	seen *recentHashes,
 	batch *perfdataImporter,
 	report *LegacyDataImportReport,
 ) error {
@@ -347,7 +347,7 @@ func newPerfdataImporter(ctx context.Context, st store.Store, dryRun bool, repor
 	}
 }
 
-func (p *perfdataImporter) emit(seen *boundedLRU, ts time.Time, tsKey, host, svc, metric string, val float64) error {
+func (p *perfdataImporter) emit(seen *recentHashes, ts time.Time, tsKey, host, svc, metric string, val float64) error {
 	seq := deterministicBrokSeq("perf", tsKey, host, svc, metric)
 	if seen.seenOrAdd(seq) {
 		return nil

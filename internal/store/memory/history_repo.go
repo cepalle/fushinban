@@ -4,7 +4,6 @@ package memory
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"slices"
 	"sort"
@@ -14,38 +13,6 @@ import (
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/store"
 )
-
-type timeIDCursor struct {
-	OccurredAt time.Time `json:"t"`
-	ID         int64     `json:"i"`
-}
-
-func encodeTimeIDCursor(ts time.Time, id int64) string {
-	b, err := json.Marshal(timeIDCursor{OccurredAt: ts.UTC(), ID: id})
-	if err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func decodeTimeIDCursor(raw string) (timeIDCursor, error) {
-	b, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return timeIDCursor{}, store.ErrValidation
-	}
-	var c timeIDCursor
-	if err := json.Unmarshal(b, &c); err != nil || c.OccurredAt.IsZero() {
-		return timeIDCursor{}, store.ErrValidation
-	}
-	return c, nil
-}
-
-func beforeTimeID(ts time.Time, id int64, cur timeIDCursor) bool {
-	if ts.Before(cur.OccurredAt) {
-		return true
-	}
-	return ts.Equal(cur.OccurredAt) && id < cur.ID
-}
 
 func (s *Store) appendStateHistoryLocked(entry domain.StateHistoryEntry, idemp *brokIdempKey) {
 	if entry.OccurredAt.IsZero() {
@@ -138,29 +105,57 @@ func (s *Store) filterHistoryLocked(f store.HistoryFilter) []domain.StateHistory
 		}
 		matched = append(matched, e)
 	}
-	sort.Slice(matched, func(i, j int) bool {
-		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
-			return matched[i].OccurredAt.After(matched[j].OccurredAt)
-		}
-		return matched[i].ID > matched[j].ID
-	})
-	return matched
+	return latestFirst(matched, store.StateChangePosition)
 }
 
-func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
+func latestFirst[T any](entries []T, position func(*T) store.HistoryCursor) []T {
+	sort.Slice(entries, func(i, j int) bool { return position(&entries[j]).OlderThan(position(&entries[i])) })
+	return entries
+}
+
+// historyLog reads one of the histories of the store.
+type historyLog[T any] struct {
+	filter   func(*Store, store.HistoryFilter) []T // latest entry first, with histMu held
+	position func(*T) store.HistoryCursor
+	clone    func([]T) []T
+}
+
+func (h historyLog[T]) list(ctx context.Context, s *Store, f store.HistoryFilter) ([]T, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
 	s.histMu.RLock()
 	defer s.histMu.RUnlock()
-	limit := clampHistoryLimit(f.Limit)
-	offset := max(f.Offset, 0)
-	matched := s.filterHistoryLocked(f)
-	if offset >= len(matched) {
-		return nil, nil
+	matched := h.filter(s, f)
+	matched = matched[min(max(f.Offset, 0), len(matched)):]
+	return h.clone(matched[:min(clampHistoryLimit(f.Limit), len(matched))]), nil
+}
+
+func (h historyLog[T]) keyset(ctx context.Context, s *Store, f store.HistoryFilter) ([]T, string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, "", err
 	}
-	end := min(offset+limit, len(matched))
-	return copySlice(matched[offset:end]), nil
+	var cur store.HistoryCursor
+	if f.Cursor != "" {
+		var err error
+		if cur, err = store.DecodeHistoryCursor(f.Cursor); err != nil {
+			return nil, "", err
+		}
+	}
+	s.histMu.RLock()
+	defer s.histMu.RUnlock()
+	matched := h.filter(s, f)
+	if f.Cursor != "" {
+		matched = matched[sort.Search(len(matched), func(i int) bool { return h.position(&matched[i]).OlderThan(cur) }):]
+	}
+	page, next := store.CutPage(matched, clampHistoryLimit(f.Limit), func(e *T) string { return store.EncodeHistoryCursor(h.position(e)) })
+	return h.clone(page), next, nil
+}
+
+var stateHistoryLog = historyLog[domain.StateHistoryEntry]{(*Store).filterHistoryLocked, store.StateChangePosition, copySlice}
+
+func (s *Store) ListStateHistory(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, error) {
+	return stateHistoryLog.list(ctx, s, f)
 }
 
 // EachStateChange implements store.HistoryStore. fn runs without any lock held.
@@ -216,43 +211,7 @@ func (s *Store) LastStateChanges(ctx context.Context, f store.HistoryFilter, bef
 }
 
 func (s *Store) ListStateHistoryKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.StateHistoryEntry, string, error) {
-	if err := checkCtx(ctx); err != nil {
-		return nil, "", err
-	}
-	var (
-		hasCursor bool
-		cur       timeIDCursor
-		err       error
-	)
-	if f.Cursor != "" {
-		cur, err = decodeTimeIDCursor(f.Cursor)
-		if err != nil {
-			return nil, "", err
-		}
-		hasCursor = true
-	}
-	limit := clampHistoryLimit(f.Limit)
-
-	s.histMu.RLock()
-	defer s.histMu.RUnlock()
-	matched := s.filterHistoryLocked(f)
-	var out []domain.StateHistoryEntry
-	for _, e := range matched {
-		if hasCursor && !beforeTimeID(e.OccurredAt, e.ID, cur) {
-			continue
-		}
-		out = append(out, e)
-		if len(out) > limit {
-			break
-		}
-	}
-	var nextCursor string
-	if len(out) > limit {
-		out = out[:limit]
-		last := out[len(out)-1]
-		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
-	}
-	return copySlice(out), nextCursor, nil
+	return stateHistoryLog.keyset(ctx, s, f)
 }
 
 func (s *Store) appendNotificationLocked(entry store.NotificationLogEntry, idemp *brokIdempKey) {
@@ -330,69 +289,17 @@ func (s *Store) filterNotificationsLocked(f store.HistoryFilter) []store.Notific
 		}
 		matched = append(matched, e)
 	}
-	sort.Slice(matched, func(i, j int) bool {
-		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
-			return matched[i].OccurredAt.After(matched[j].OccurredAt)
-		}
-		return matched[i].ID > matched[j].ID
-	})
-	return matched
+	return latestFirst(matched, store.NotificationPosition)
 }
 
+var notificationLog = historyLog[store.NotificationLogEntry]{(*Store).filterNotificationsLocked, store.NotificationPosition, copySlice}
+
 func (s *Store) ListNotifications(ctx context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, error) {
-	if err := checkCtx(ctx); err != nil {
-		return nil, err
-	}
-	s.histMu.RLock()
-	defer s.histMu.RUnlock()
-	limit := clampHistoryLimit(f.Limit)
-	offset := max(f.Offset, 0)
-	matched := s.filterNotificationsLocked(f)
-	if offset >= len(matched) {
-		return nil, nil
-	}
-	end := min(offset+limit, len(matched))
-	return copySlice(matched[offset:end]), nil
+	return notificationLog.list(ctx, s, f)
 }
 
 func (s *Store) ListNotificationsKeyset(ctx context.Context, f store.HistoryFilter) ([]store.NotificationLogEntry, string, error) {
-	if err := checkCtx(ctx); err != nil {
-		return nil, "", err
-	}
-	var (
-		hasCursor bool
-		cur       timeIDCursor
-		err       error
-	)
-	if f.Cursor != "" {
-		cur, err = decodeTimeIDCursor(f.Cursor)
-		if err != nil {
-			return nil, "", err
-		}
-		hasCursor = true
-	}
-	limit := clampHistoryLimit(f.Limit)
-
-	s.histMu.RLock()
-	defer s.histMu.RUnlock()
-	matched := s.filterNotificationsLocked(f)
-	var out []store.NotificationLogEntry
-	for _, e := range matched {
-		if hasCursor && !beforeTimeID(e.OccurredAt, e.ID, cur) {
-			continue
-		}
-		out = append(out, e)
-		if len(out) > limit {
-			break
-		}
-	}
-	var nextCursor string
-	if len(out) > limit {
-		out = out[:limit]
-		last := out[len(out)-1]
-		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
-	}
-	return copySlice(out), nextCursor, nil
+	return notificationLog.keyset(ctx, s, f)
 }
 
 func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, details json.RawMessage) error {
@@ -433,13 +340,7 @@ func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
 		}
 		matched = append(matched, e)
 	}
-	sort.Slice(matched, func(i, j int) bool {
-		if !matched[i].OccurredAt.Equal(matched[j].OccurredAt) {
-			return matched[i].OccurredAt.After(matched[j].OccurredAt)
-		}
-		return matched[i].ID > matched[j].ID
-	})
-	return matched
+	return latestFirst(matched, store.AuditPosition)
 }
 
 func cloneAuditPage(page []domain.AuditEntry) []domain.AuditEntry {
@@ -454,58 +355,12 @@ func cloneAuditPage(page []domain.AuditEntry) []domain.AuditEntry {
 	return out
 }
 
+var auditLog = historyLog[domain.AuditEntry]{(*Store).filterAuditLocked, store.AuditPosition, cloneAuditPage}
+
 func (s *Store) ListAudit(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, error) {
-	if err := checkCtx(ctx); err != nil {
-		return nil, err
-	}
-	s.histMu.RLock()
-	defer s.histMu.RUnlock()
-	limit := clampHistoryLimit(f.Limit)
-	offset := max(f.Offset, 0)
-	matched := s.filterAuditLocked(f)
-	if offset >= len(matched) {
-		return nil, nil
-	}
-	end := min(offset+limit, len(matched))
-	return cloneAuditPage(matched[offset:end]), nil
+	return auditLog.list(ctx, s, f)
 }
 
 func (s *Store) ListAuditKeyset(ctx context.Context, f store.HistoryFilter) ([]domain.AuditEntry, string, error) {
-	if err := checkCtx(ctx); err != nil {
-		return nil, "", err
-	}
-	var (
-		hasCursor bool
-		cur       timeIDCursor
-		err       error
-	)
-	if f.Cursor != "" {
-		cur, err = decodeTimeIDCursor(f.Cursor)
-		if err != nil {
-			return nil, "", err
-		}
-		hasCursor = true
-	}
-	limit := clampHistoryLimit(f.Limit)
-
-	s.histMu.RLock()
-	defer s.histMu.RUnlock()
-	matched := s.filterAuditLocked(f)
-	var out []domain.AuditEntry
-	for _, e := range matched {
-		if hasCursor && !beforeTimeID(e.OccurredAt, e.ID, cur) {
-			continue
-		}
-		out = append(out, e)
-		if len(out) > limit {
-			break
-		}
-	}
-	var nextCursor string
-	if len(out) > limit {
-		out = out[:limit]
-		last := out[len(out)-1]
-		nextCursor = encodeTimeIDCursor(last.OccurredAt, last.ID)
-	}
-	return cloneAuditPage(out), nextCursor, nil
+	return auditLog.keyset(ctx, s, f)
 }

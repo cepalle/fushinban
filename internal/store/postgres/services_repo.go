@@ -4,8 +4,6 @@ package postgres
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -358,26 +356,8 @@ func hydrateServicesLongOutputs(ctx context.Context, q rowQuerier, codec *output
 	return out, nil
 }
 
-func scanRawServicesFromQuery(rows pgx.Rows) ([]rawServiceRow, error) {
-	var raw []rawServiceRow
-	for rows.Next() {
-		rs, err := scanServiceRaw(rows)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		raw = append(raw, rs)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-	return raw, nil
-}
-
 func scanServicesFromQuery(ctx context.Context, q rowQuerier, codec *outputcodec.Codec, rows pgx.Rows) ([]domain.ServiceStatus, error) {
-	raw, err := scanRawServicesFromQuery(rows)
+	raw, err := scanRows(rows, scanServiceRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -819,15 +799,6 @@ func buildServiceFilterWhere(f store.ServiceFilter) (string, []any, bool) {
 	return " WHERE " + strings.Join(conds, " AND "), args, needsMeta
 }
 
-func normalizeServiceSort(sortBy string) string {
-	switch sortBy {
-	case "impact", "state":
-		return sortBy
-	default:
-		return "name"
-	}
-}
-
 const serviceSeverityExpr = "CASE ss.state WHEN 2 THEN 4 WHEN 1 THEN 3 WHEN 3 THEN 2 WHEN 0 THEN 1 ELSE 0 END"
 
 func serviceStateSeverity(st domain.ServiceState) int {
@@ -846,7 +817,7 @@ func serviceStateSeverity(st domain.ServiceState) int {
 }
 
 func serviceOrderSQL(sortBy string) string {
-	switch normalizeServiceSort(sortBy) {
+	switch store.NormalizeSort(sortBy) {
 	case "impact":
 		return " ORDER BY ss.effective_business_impact DESC, ss.state DESC, ss.host_name ASC, ss.description ASC"
 	case "state":
@@ -856,120 +827,29 @@ func serviceOrderSQL(sortBy string) string {
 	}
 }
 
-type serviceCursor struct {
-	Sort        string `json:"s"`
-	Impact      int    `json:"i"`
-	State       int    `json:"t"`
-	HostName    string `json:"h"`
-	Description string `json:"d"`
-}
-
-func encodeServiceCursor(sortBy string, svc domain.ServiceStatus) string {
-	b, err := json.Marshal(serviceCursor{
-		Sort:        normalizeServiceSort(sortBy),
-		Impact:      int(svc.EffectiveBusinessImpact),
-		State:       int(svc.State),
-		HostName:    svc.HostName,
-		Description: svc.Description,
-	})
-	if err != nil {
-		return ""
-	}
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-func decodeServiceCursor(raw, sortBy string) (serviceCursor, error) {
-	b, err := base64.RawURLEncoding.DecodeString(raw)
-	if err != nil {
-		return serviceCursor{}, store.ErrValidation
-	}
-	var c serviceCursor
-	if err := json.Unmarshal(b, &c); err != nil {
-		return serviceCursor{}, store.ErrValidation
-	}
-	if normalizeServiceSort(c.Sort) != normalizeServiceSort(sortBy) {
-		return serviceCursor{}, store.ErrValidation
-	}
-	c.HostName = textenc.SanitizeUTF8(c.HostName)
-	c.Description = textenc.SanitizeUTF8(c.Description)
-	return c, nil
-}
-
 func (s *Store) ListServices(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, error) {
 	where, args, _ := buildServiceFilterWhere(f)
-	sql := "SELECT " + serviceCols(f.OmitLongOutput) + serviceFromSQL + where + serviceOrderSQL(f.Sort)
-	if f.Limit > 0 {
-		args = append(args, f.Limit)
-		sql += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
-	if f.Offset > 0 {
-		args = append(args, f.Offset)
-		sql += fmt.Sprintf(" OFFSET $%d", len(args))
-	}
-	rows, err := s.pool.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, mapPGError(err)
-	}
-	out, err := scanServicesFromQuery(ctx, s.pool, s.outputCodec, rows)
-	return out, mapPGError(err)
+	sql, args := appendLimit("SELECT "+serviceCols(f.OmitLongOutput)+serviceFromSQL+where+serviceOrderSQL(f.Sort), args, f.Limit, f.Offset)
+	out, _, err := readPage(ctx, s, pageQuery{sql: sql, args: args, codec: s.outputCodec}, scanServiceRaw, hydrateServicesLongOutputs)
+	return out, err
 }
 
-// ListServicesPage executes SQL-side pagination and exact total counting inside a
-// single read-only RepeatableRead snapshot so items and total are always consistent.
-func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, int, error) {
-	where, baseArgs, needsMeta := buildServiceFilterWhere(f)
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return nil, 0, mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	countFrom := " FROM service_states ss"
+func serviceCountSQL(where string, needsMeta bool) string {
 	if needsMeta {
-		countFrom = serviceFromSQL
+		return "SELECT COUNT(*)::INT" + serviceFromSQL + where
 	}
-	var total int
-	if err := tx.QueryRow(ctx, "SELECT COUNT(*)::INT"+countFrom+where, baseArgs...).Scan(&total); err != nil {
-		return nil, 0, mapPGError(err)
-	}
-
-	offset := max(f.Offset, 0)
-	if total == 0 || offset >= total {
-		return nil, total, nil
-	}
-
-	args := append([]any(nil), baseArgs...)
-	sql := "SELECT " + serviceCols(f.OmitLongOutput) + serviceFromSQL + where + serviceOrderSQL(f.Sort)
-	if f.Limit > 0 {
-		args = append(args, f.Limit)
-		sql += fmt.Sprintf(" LIMIT $%d", len(args))
-	}
-	if offset > 0 {
-		args = append(args, offset)
-		sql += fmt.Sprintf(" OFFSET $%d", len(args))
-	}
-
-	rows, err := tx.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, 0, mapPGError(err)
-	}
-	raw, err := scanRawServicesFromQuery(rows)
-	if err != nil {
-		return nil, 0, mapPGError(err)
-	}
-	_ = tx.Rollback(ctx)
-	out, err := hydrateServicesLongOutputs(ctx, s.pool, s.outputCodec, raw)
-	if err != nil {
-		return nil, 0, mapPGError(err)
-	}
-	return out, total, nil
+	return "SELECT COUNT(*)::INT FROM service_states ss" + where
 }
 
-func buildServiceKeysetSQL(f store.ServiceFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur serviceCursor) (string, []any) {
+// ListServicesPage reads a page and the exact total in the same snapshot.
+func (s *Store) ListServicesPage(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, int, error) {
+	where, whereArgs, needsMeta := buildServiceFilterWhere(f)
+	q := pageQuery{countSQL: serviceCountSQL(where, needsMeta), countArgs: whereArgs, offset: max(f.Offset, 0), codec: s.outputCodec}
+	q.sql, q.args = appendLimit("SELECT "+serviceCols(f.OmitLongOutput)+serviceFromSQL+where+serviceOrderSQL(f.Sort), whereArgs, f.Limit, f.Offset)
+	return readPage(ctx, s, q, scanServiceRaw, hydrateServicesLongOutputs)
+}
+
+func buildServiceKeysetSQL(f store.ServiceFilter, sortKey, baseWhere string, baseArgs []any, hasCursor bool, cur store.ServiceCursor) (string, []any) {
 	args := append([]any(nil), baseArgs...)
 	cols := serviceCols(f.OmitLongOutput)
 
@@ -983,8 +863,7 @@ func buildServiceKeysetSQL(f store.ServiceFilter, sortKey, baseWhere string, bas
 		}
 		sql := "SELECT " + cols + serviceFromSQL + pageWhere + serviceOrderSQL(sortKey)
 		if f.Limit > 0 {
-			args = append(args, f.Limit+1)
-			sql += fmt.Sprintf(" LIMIT $%d", len(args))
+			return appendLimit(sql, args, f.Limit+1, 0)
 		}
 		return sql, args
 	}
@@ -1029,97 +908,33 @@ func buildServiceKeysetSQL(f store.ServiceFilter, sortKey, baseWhere string, bas
 }
 
 // ListServicesKeyset performs O(log N + limit) cursor-based pagination over service_states + service_metadata.
-// When f.SkipCount is false, executes inside a RepeatableRead snapshot with exact total count;
-// when f.SkipCount is true, skips SELECT COUNT(*) and returns total = -1.
+// The total is exact and comes from the same snapshot as the page, or is -1 when f.SkipCount is set.
 func (s *Store) ListServicesKeyset(ctx context.Context, f store.ServiceFilter) ([]domain.ServiceStatus, string, int, error) {
-	where, baseArgs, needsMeta := buildServiceFilterWhere(f)
-	sortKey := normalizeServiceSort(f.Sort)
-
-	var (
-		hasCursor bool
-		cur       serviceCursor
-		err       error
-	)
+	where, whereArgs, needsMeta := buildServiceFilterWhere(f)
+	sortKey := store.NormalizeSort(f.Sort)
+	var cur store.ServiceCursor
 	if f.Cursor != "" {
-		cur, err = decodeServiceCursor(f.Cursor, sortKey)
-		if err != nil {
+		var err error
+		if cur, err = store.DecodeServiceCursor(f.Cursor, sortKey); err != nil {
 			return nil, "", 0, err
 		}
-		hasCursor = true
+		cur.HostName = textenc.SanitizeUTF8(cur.HostName)
+		cur.Description = textenc.SanitizeUTF8(cur.Description)
 	}
-
-	sql, args := buildServiceKeysetSQL(f, sortKey, where, baseArgs, hasCursor, cur)
-
-	if f.SkipCount {
-		rows, err := s.pool.Query(ctx, sql, args...)
-		if err != nil {
-			return nil, "", -1, mapPGError(err)
-		}
-		raw, err := scanRawServicesFromQuery(rows)
-		if err != nil {
-			return nil, "", -1, mapPGError(err)
-		}
-		var codec *outputcodec.Codec
-		if !f.OmitLongOutput {
-			codec = s.outputCodec
-		}
-		out, err := hydrateServicesLongOutputs(ctx, s.pool, codec, raw)
-		if err != nil {
-			return nil, "", -1, mapPGError(err)
-		}
-		var nextCursor string
-		if f.Limit > 0 && len(out) > f.Limit {
-			out = out[:f.Limit]
-			nextCursor = encodeServiceCursor(sortKey, out[len(out)-1])
-		}
-		return out, nextCursor, -1, nil
+	var q pageQuery
+	q.sql, q.args = buildServiceKeysetSQL(f, sortKey, where, whereArgs, f.Cursor != "", cur)
+	if !f.SkipCount {
+		q.countSQL, q.countArgs = serviceCountSQL(where, needsMeta), whereArgs
 	}
-
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
-		IsoLevel:   pgx.RepeatableRead,
-		AccessMode: pgx.ReadOnly,
-	})
-	if err != nil {
-		return nil, "", 0, mapPGError(err)
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	countFrom := " FROM service_states ss"
-	if needsMeta {
-		countFrom = serviceFromSQL
-	}
-	var total int
-	if err := tx.QueryRow(ctx, "SELECT COUNT(*)::INT"+countFrom+where, baseArgs...).Scan(&total); err != nil {
-		return nil, "", 0, mapPGError(err)
-	}
-	if total == 0 {
-		return nil, "", 0, nil
-	}
-
-	rows, err := tx.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, "", 0, mapPGError(err)
-	}
-	raw, err := scanRawServicesFromQuery(rows)
-	if err != nil {
-		return nil, "", 0, mapPGError(err)
-	}
-	_ = tx.Rollback(ctx)
-	var codec *outputcodec.Codec
 	if !f.OmitLongOutput {
-		codec = s.outputCodec
+		q.codec = s.outputCodec
 	}
-	out, err := hydrateServicesLongOutputs(ctx, s.pool, codec, raw)
+	out, total, err := readPage(ctx, s, q, scanServiceRaw, hydrateServicesLongOutputs)
 	if err != nil {
-		return nil, "", 0, mapPGError(err)
+		return nil, "", 0, err
 	}
-
-	var nextCursor string
-	if f.Limit > 0 && len(out) > f.Limit {
-		out = out[:f.Limit]
-		nextCursor = encodeServiceCursor(sortKey, out[len(out)-1])
-	}
-	return out, nextCursor, total, nil
+	out, next := store.CutPage(out, f.Limit, func(svc *domain.ServiceStatus) string { return store.EncodeServiceCursor(sortKey, svc) })
+	return out, next, total, nil
 }
 
 func (s *Store) GetService(ctx context.Context, hostName, desc string) (*domain.ServiceStatus, error) {
@@ -1172,10 +987,6 @@ func (s *Store) GetServicesByKeys(ctx context.Context, keys []domain.ServiceKey,
 	}
 	out, err := scanServicesFromQuery(ctx, s.pool, codec, rows)
 	return out, mapPGError(err)
-}
-
-type rowQuerier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 }
 
 func (s *Store) ListRootProblems(ctx context.Context) ([]store.ProblemSummary, error) {
