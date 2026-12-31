@@ -137,3 +137,14 @@ Avec Helm, mettez `serviceMonitor.enabled=true` et `serviceMonitor.daemons.enabl
 ## Mettre une personne en silence, pas un hôte
 
 Une maintenance de contact arrête les alertes d'une seule personne, en congé par exemple, sans faire taire les hôtes pour les autres. Planifiez-la dans la Console web, ou avec `POST /api/v1/commands/contact-downtime`.
+
+## Sites distants et DMZ (satellites passifs)
+
+Pour superviser un réseau isolé ou une DMZ sans ouvrir de port entrant depuis le centre, ajoutez `passive 1` sur le Poller ou le Reactionner et démarrez le satellite avec `--passive`, `--arbiter-url` et (pour un Poller) `--spool-dir` :
+
+```bash
+shinken poller --name poller-dmz --realm DMZ --passive --listen none \
+  --arbiter-url https://arbiter-1.internal:7770 --spool-dir /var/lib/shinken/spool
+```
+
+Le satellite n'ouvre que des connexions sortantes HTTPS/mTLS pour récupérer sa configuration et son travail. En cas de coupure réseau, le Poller enregistre localement les résultats avec leur horodatage d'origine et les rejoue dans l'ordre au retour du lien ; `shinken_rpc_bytes_sent_total`, `shinken_rpc_bytes_received_total` et `shinken_spool_pending_results` exposent le trafic et la file locale sur `/metrics`.

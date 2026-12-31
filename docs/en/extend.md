@@ -114,11 +114,32 @@ define discoveryrule {
     discoveryrule_name web-servers
     matches_ports      80,443
     matches_banner     nginx|apache
+    matches_labels     env=prod
+    matches_folder     Production/Web
+    host_pattern       web-*
     host_template      pack-http-host
     add_host_groups    web-servers
     realm              All
 }
 ```
+
+### Scheduled sources and Host Analyzer
+
+Declare scheduled inventory collectors with `define source` (`vmware`, `aws`, `azure`, `gcp`, `ovh`, `scaleway`, `kubernetes`, `csv`, `http_json`, `network`, or `ldap` for inventory only):
+
+```cfg
+define source {
+    source_name     vcenter-prod
+    source_type     vmware
+    address         https://vcenter.internal
+    credentials_env VCENTER_CREDS
+    interval        15m
+    output_file     sources/vcenter-prod.cfg
+    realm           All
+}
+```
+
+Collectors match assets by stable identity, apply discovery rules, stage additions or updates as Change Drafts in the Web Console, and flag missing hosts without ever auto-deleting them. Use the *Host Analyzer* (`POST /api/v1/discovery/host-analyze`) to inspect a single server via SNMPv2c or WinRM and propose disks, services, and monitoring packs.
 
 A rule applies when one of the ports is open and the text matches the page title or the `Server` header.
 

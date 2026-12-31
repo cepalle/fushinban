@@ -4975,6 +4975,18 @@ components:
         passive_received:
           type: integer
           format: int64
+        bytes_sent:
+          type: integer
+          format: int64
+        bytes_received:
+          type: integer
+          format: int64
+        raw_bytes_sent:
+          type: integer
+          format: int64
+        spool_pending:
+          type: integer
+          format: int64
         broks_emitted:
           type: integer
           format: int64
