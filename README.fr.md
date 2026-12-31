@@ -16,7 +16,7 @@
 ## Ce que vous obtenez
 
 - **Compatibilité** : modèles, groupes, plages horaires, macros, plugins Nagios, 165 commandes externes, Livestatus, NSCA et NRPE. Voir [ce qui est pris en charge et ce qui ne l'est pas](https://cepalle.github.io/shinken-go/fr/docs/compatibility/).
-- **Un seul binaire** pour Linux, Windows et macOS, avec une base PostgreSQL. Il fait tout tourner sur un serveur, ou un rôle par serveur.
+- **Un seul binaire** pour Linux, Windows et macOS, avec PostgreSQL, MySQL, MariaDB, MongoDB, Oracle ou SQLite. Il fait tout tourner sur un serveur, ou un rôle par serveur.
 - **Haute disponibilité** : les contrôles continuent quand un Arbiter, un Scheduler ou la base s'arrête, et une alerte n'est jamais envoyée deux fois.
 - **Une Console web** avec causes, impacts, courbes, rapports, et un éditeur de configuration qui valide et sait revenir en arrière.
 - **Des contrôles intégrés**, 15 packs de surveillance, découverte du réseau, connexion unique, HTTPS et TLS mutuel.

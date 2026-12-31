@@ -1,6 +1,6 @@
 # Documentation
 
-Shinken-Go monitors your servers, network and services. It loads Nagios 3/4 and Shinken 2.x configuration files as they are, and runs from a single binary with a PostgreSQL database.
+Shinken-Go monitors your servers, network and services. It loads Nagios 3/4 and Shinken 2.x configuration files as they are, and runs from a single binary with the [database](./storage.md#choose-the-database) of your choice.
 
 ## Where to start
 

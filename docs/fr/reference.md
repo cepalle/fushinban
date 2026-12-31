@@ -51,7 +51,7 @@ Sauf `SHINKEN_SMTP_*`, `SHINKEN_AUTO_MEMLIMIT` et `SHINKEN_MEMLIMIT_RATIO`, chaq
 | Variable | Usage | Par défaut |
 | --- | --- | --- |
 | `SHINKEN_CONFIG_DIR` | Dossier de configuration | `./configs/demo` |
-| `SHINKEN_DATABASE_URL` | Adresse de PostgreSQL. Vide : tout reste en mémoire | |
+| `SHINKEN_DATABASE_URL` | Adresse de la [base de données](./storage.md#choisir-la-base). Vide : tout reste en mémoire | |
 | `SHINKEN_STATE_DIR` | Alertes envoyées pendant une panne de la base, pour `all-in-one` | `.shinken` dans le dossier de configuration |
 | `SHINKEN_PACKS_DIR` | Dossier de vos propres packs | |
 | `SHINKEN_API_ADDR` | Adresse de l'API | `:8090` |

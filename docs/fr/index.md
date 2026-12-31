@@ -1,6 +1,6 @@
 # Documentation
 
-Shinken-Go surveille vos serveurs, votre réseau et vos services. Il charge les fichiers de configuration de Nagios 3/4 et de Shinken 2.x tels quels. Un seul binaire et une base PostgreSQL suffisent.
+Shinken-Go surveille vos serveurs, votre réseau et vos services. Il charge les fichiers de configuration de Nagios 3/4 et de Shinken 2.x tels quels. Un seul binaire et la [base de données](./storage.md#choisir-la-base) de votre choix suffisent.
 
 ## Par où commencer
 

@@ -11,7 +11,7 @@ Checks go on when a server stops, and an alert is never sent twice. This page sa
 
 Run **one `all-in-one` per database**. Two of them would both send the alerts. To share the load or survive the loss of a server, use the separate roles.
 
-PostgreSQL is yours to make reliable, with a replica or a managed service.
+The [database](./storage.md#choose-the-database) is yours to make reliable, with a synchronous replica or a managed service. SQLite only suits `all-in-one`.
 
 ## When something stops
 
@@ -37,7 +37,7 @@ Sometimes nobody can tell whether an alert left, for example when a server stops
 
 ## Set up a cluster
 
-1. Prepare a PostgreSQL database that every Arbiter, Scheduler and Broker can reach. A Scheduler refuses to start without `SHINKEN_DATABASE_URL`.
+1. Prepare a [database](./storage.md#choose-the-database) that every Arbiter, Scheduler and Broker can reach. A Scheduler refuses to start without `SHINKEN_DATABASE_URL`.
 2. Give all daemons the same `SHINKEN_RPC_TOKEN`, and [mutual TLS](./security.md#between-the-daemons) if the network is not yours alone.
 3. Describe the daemons in the configuration:
 

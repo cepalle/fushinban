@@ -118,7 +118,8 @@ To go back, stop Shinken-Go and start the old service: nothing was changed there
 | --- | --- |
 | `livestatus` | [Livestatus](./integrations.md#livestatus), built in |
 | `webui`, `webui2` | The Web Console |
-| `pickle-retention-file`, `mongodb`, `sqlitedb` | The database |
+| `pickle-retention-file`, `mongodb`, `sqlitedb`, `ndodb-mysql`, `ndodb-oracle`, `merlindb` | The [database](./storage.md#choose-the-database): PostgreSQL, MySQL, MariaDB, MongoDB, Oracle or SQLite. Its tables are new: `shinken migrate` creates them |
+| `redis-retention`, `memcache-retention`, `couchdb` | One of these databases: [why](./storage.md#choose-the-database) |
 | `nsca`, `named-pipe`, `ws-arbiter` | [Passive results](./integrations.md#passive-results) |
 | `graphite`, `influxdb` | [Broker modules](./integrations.md#graphite-and-influxdb) of the same name |
 | `npcdmod`, `pnp` | Built-in charts, `/metrics`, and [performance data files](./integrations.md#files-for-other-tools) |
