@@ -51,7 +51,7 @@ const (
 		notification_failure_options dependency_period `
 	escalating = ` first_notification last_notification first_notification_time last_notification_time
 		notification_interval escalation_period escalation_options contacts contact_groups contactgroups `
-	satellite = ` address port realm spare modules manage_sub_realms data_timeout poller_tag poller_tags
+	satellite = ` address port realm spare passive modules manage_sub_realms data_timeout poller_tag poller_tags
 		reactionner_tag reactionner_tags `
 )
 

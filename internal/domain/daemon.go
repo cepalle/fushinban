@@ -39,6 +39,10 @@ type DaemonStats struct {
 	ServiceCount                int     `json:"service_count,omitempty"`
 	AvgExecMs                   float64 `json:"avg_exec_ms,omitempty"`
 	Errors                      int64   `json:"errors,omitempty"`
+	BytesSent                   int64   `json:"bytes_sent,omitempty"`
+	BytesReceived               int64   `json:"bytes_received,omitempty"`
+	RawBytesSent                int64   `json:"raw_bytes_sent,omitempty"`
+	SpoolPending                int64   `json:"spool_pending,omitempty"`
 	MissedHeartbeats            int     `json:"missed_heartbeats,omitempty"`
 	OutputDictCount             int     `json:"output_dict_count,omitempty"`
 	OutputEncodeDictTotal       int64   `json:"output_encode_dict_total,omitempty"`

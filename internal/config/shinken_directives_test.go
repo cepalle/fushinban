@@ -577,7 +577,7 @@ define broker {
 	}
 	for object, directives := range map[string][]string{
 		"global":    {"max_concurrent_checks", "escape_html_tags"},
-		"poller:p1": {"min_workers", "max_workers", "processes_by_worker", "passive"},
+		"poller:p1": {"min_workers", "max_workers", "processes_by_worker"},
 		"broker:b1": {"manage_arbiters", "max_check_age"},
 	} {
 		for _, d := range directives {

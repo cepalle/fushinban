@@ -375,6 +375,9 @@ func (d *Daemon) pingPeers(ctx context.Context) []pingOutcome {
 	d.mu.RLock()
 	targets := make([]pingTarget, 0, len(d.satellites)+len(d.arbiters))
 	for _, s := range d.satellites {
+		if s.cfg.Passive {
+			continue // passive DMZ satellites check in outbound via POST /rpc/satellite/checkin
+		}
 		targets = append(targets, pingTarget{
 			name:        s.cfg.Name,
 			url:         d.peerBaseURL(s.cfg.Name, s.cfg.Address, s.cfg.Port),
@@ -479,6 +482,23 @@ func (d *Daemon) applyPingOutcomes(outcomes []pingOutcome) (leaderEpoch int64, f
 		d.leaderEpoch.Store(seenLeaderEpoch)
 	}
 	leaderEpoch = d.leaderEpoch.Load()
+
+	// Expire passive DMZ satellites whose outbound check-in heartbeat has gone stale.
+	passiveExpiry := max(time.Duration(d.opts.MaxMissed)*d.opts.HeartbeatInterval, 15*time.Second)
+	for _, sat := range d.satellites {
+		if !sat.cfg.Passive {
+			continue
+		}
+		limit := passiveExpiry
+		if sat.cfg.DataTimeout > limit {
+			limit = sat.cfg.DataTimeout
+		}
+		if sat.healthy && !sat.info.LastHeartbeat.IsZero() && now.Sub(sat.info.LastHeartbeat) > limit {
+			sat.healthy = false
+			sat.healthyStreak = 0
+			sat.missed = d.opts.MaxMissed
+		}
+	}
 
 	satsSnap := snapshotSatStates(d.satellites)
 	nextSats, failover, failoverEvents := evaluateFailover(satsSnap, d.cfg, d.opts.MaxMissed)

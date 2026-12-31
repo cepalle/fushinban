@@ -77,6 +77,20 @@ type PingResponse struct {
 	NeedsConfig bool `json:"needs_config,omitempty"`
 }
 
+// SatelliteCheckinRequest is sent outbound by a passive DMZ Poller or Reactionner
+// to an Arbiter so the center never needs inbound network access to remote sites.
+type SatelliteCheckinRequest struct {
+	Info       domain.DaemonInfo `json:"info"`
+	ConfigHash string            `json:"config_hash,omitempty"`
+}
+
+// SatelliteCheckinResponse returns the passive satellite's active role and peer
+// directory (Schedulers to pull checks/actions from) over the outbound connection.
+type SatelliteCheckinResponse struct {
+	Active bool               `json:"active"`
+	Config *PushConfigRequest `json:"config,omitempty"`
+}
+
 // PushConfigRequest delivers a config slice (for Schedulers) and peer directory (for all satellites).
 type PushConfigRequest struct {
 	ConfigHash        string                   `json:"config_hash"`

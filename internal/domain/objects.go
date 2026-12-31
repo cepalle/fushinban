@@ -395,6 +395,7 @@ type SatelliteConfig struct {
 	Port            int           `json:"port"`
 	Realm           string        `json:"realm"`
 	Spare           bool          `json:"spare"`
+	Passive         bool          `json:"passive,omitempty"`
 	Modules         []string      `json:"modules,omitempty"`
 	ManageSubRealms bool          `json:"manage_sub_realms,omitempty"`
 	DataTimeout     time.Duration `json:"data_timeout,omitempty"`

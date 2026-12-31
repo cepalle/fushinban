@@ -523,6 +523,12 @@ define host {
 	discoveryrule_name extra_rule
 	matches_ports 80
 }`,
+		"source": `define source {
+	source_name extra_source
+	source_type csv
+	address     https://cmdb.internal/hosts.csv
+	interval    15m
+}`,
 		"arbiter": `define arbiter {
 	arbiter_name arb-1
 	port 7770

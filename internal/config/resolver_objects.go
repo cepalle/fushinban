@@ -352,7 +352,6 @@ var satelliteDirectivesWithoutEffect = []directiveWithoutEffect{
 	{"min_workers", workersOption},
 	{"max_workers", workersOption},
 	{"processes_by_worker", workersOption},
-	{"passive", "Pollers and Reactionners always fetch their work from the Schedulers"},
 	{"manage_arbiters", "the Arbiter writes to the database itself"},
 	{"max_check_age", "a Scheduler hands over again the checks whose result does not come"},
 }
@@ -1192,6 +1191,7 @@ func parseSatelliteBlock(b *RawBlock, onErr func(msg string)) (domain.SatelliteC
 		Port:            port,
 		Realm:           defaultStr(getStr(b, "realm"), "All"),
 		Spare:           getBool(b, "spare", false, onErr),
+		Passive:         getBool(b, "passive", false, onErr),
 		Modules:         getList(b, "modules"),
 		ManageSubRealms: getBool(b, "manage_sub_realms", false, onErr),
 		DataTimeout:     parseDurationSecDir(b, "data_timeout", 0, onErr),
