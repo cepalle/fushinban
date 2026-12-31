@@ -170,24 +170,7 @@ func (s *Site) parts(timePeriod string, p sla.Period) []sla.Period {
 	if !e.Has(timePeriod) {
 		return []sla.Period{p}
 	}
-	var out []sla.Period
-	for at := p.From; at.Before(p.To); {
-		if !e.IsActive(timePeriod, at) {
-			next, found := e.NextValidTime(timePeriod, at)
-			if !found || !next.After(at) {
-				break
-			}
-			at = next
-			continue
-		}
-		end := e.ActiveUntil(timePeriod, at, p.To.Sub(at))
-		if !end.After(at) {
-			break
-		}
-		out = append(out, sla.Period{From: at, To: end})
-		at = end
-	}
-	return out
+	return sla.Parts(e, timePeriod, p)
 }
 
 // assumedStates are the values of initialassumedhoststate and initialassumedservicestate.

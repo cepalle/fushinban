@@ -304,6 +304,8 @@ type RuntimeOverrideStore interface {
 	UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverride) error
 	// ListProgramOverrides returns the overrides in force for the whole installation.
 	ListProgramOverrides(ctx context.Context) ([]domain.RuntimeOverride, error)
+	// ListObjectOverrides returns the overrides in force on hosts and on their services.
+	ListObjectOverrides(ctx context.Context, hostNames []string) ([]domain.RuntimeOverride, error)
 }
 
 // ConfigRevisionStore tracks historical .cfg edits for diff and rollback.

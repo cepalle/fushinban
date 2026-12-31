@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
+	"github.com/cepalle/shinken-go/internal/timeperiod"
 )
 
 // Period is the time a report covers.
@@ -88,7 +89,29 @@ func (m *Meter) Within(parts []Period) {
 			m.within = append(m.within, iv)
 		}
 	}
-	m.within = mergeIntervals(m.within)
+	m.within = append([]interval{}, mergeIntervals(m.within)...) // never nil, which stands for everything
+}
+
+// Parts returns the parts of a period that a time period covers.
+func Parts(e *timeperiod.Evaluator, timePeriod string, p Period) []Period {
+	var out []Period
+	for at := p.From; at.Before(p.To); {
+		if !e.IsActive(timePeriod, at) {
+			next, found := e.NextValidTime(timePeriod, at)
+			if !found || !next.After(at) {
+				break
+			}
+			at = next
+			continue
+		}
+		end := e.ActiveUntil(timePeriod, at, p.To.Sub(at))
+		if !end.After(at) {
+			break
+		}
+		out = append(out, Period{From: at, To: end})
+		at = end
+	}
+	return out
 }
 
 // NewMeter returns a Meter for a period. Without soft states, an object remains in its last hard

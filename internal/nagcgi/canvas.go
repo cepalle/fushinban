@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"image"
 	"image/color"
-	"image/draw"
 	"image/png"
 
 	"golang.org/x/image/font"
@@ -98,13 +97,6 @@ func (c canvas) text(x, y int, text string, ink uint8) {
 func (c canvas) centered(x, y int, text string, ink uint8) { c.text(x-textWidth(text)/2, y, text, ink) }
 
 func (c canvas) right(x, y int, text string, ink uint8) { c.text(x-textWidth(text), y, text, ink) }
-
-// paste draws an image centered on a point.
-func (c canvas) paste(x, y int, img image.Image) {
-	size := img.Bounds().Size()
-	at := image.Pt(x-size.X/2, y-size.Y/2)
-	draw.Draw(c.Paletted, image.Rectangle{Min: at, Max: at.Add(size)}, img, img.Bounds().Min, draw.Over)
-}
 
 func (c canvas) page() (*Page, error) {
 	var out bytes.Buffer

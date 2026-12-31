@@ -345,6 +345,7 @@ func (s *State) contacts(b *blocks, kind string) {
 // Comment is what the files and the CGIs of Nagios take for a comment: one a user left, or the
 // one that goes with an acknowledgement.
 type Comment struct {
+	ID          string
 	Number      int64
 	Entry       CommentEntry
 	ObjectType  domain.ObjectType
@@ -380,7 +381,7 @@ func CommentsOf(snapshot *domain.RetentionSnapshot) []Comment {
 	for i := range snapshot.Acknowledgements {
 		if a := &snapshot.Acknowledgements[i]; a.Active {
 			out = append(out, Comment{
-				Number: domain.NumericRef(a.ID), Entry: CommentAcknowledgement,
+				ID: a.ID, Number: domain.NumericRef(a.ID), Entry: CommentAcknowledgement,
 				ObjectType: a.ObjectType, HostName: a.HostName, ServiceDesc: a.ServiceDesc,
 				Author: a.Author, Text: a.Comment, Persistent: a.Persistent, At: a.CreatedAt, ExpiresAt: a.ExpiresAt,
 			})
@@ -389,7 +390,7 @@ func CommentsOf(snapshot *domain.RetentionSnapshot) []Comment {
 	for i := range snapshot.Comments {
 		c := &snapshot.Comments[i]
 		out = append(out, Comment{
-			Number: c.Number(), Entry: CommentByUser,
+			ID: c.ID, Number: c.Number(), Entry: CommentByUser,
 			ObjectType: c.ObjectType, HostName: c.HostName, ServiceDesc: c.ServiceDesc,
 			Author: c.Author, Text: c.Content, Persistent: c.Persistent, At: c.CreatedAt,
 		})

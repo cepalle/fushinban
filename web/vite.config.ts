@@ -13,6 +13,8 @@ export default defineConfig({
         target: 'http://127.0.0.1:8090',
         changeOrigin: true,
       },
+      '/nagios': 'http://127.0.0.1:8090',
+      '/cgi-bin': 'http://127.0.0.1:8090',
       '/healthz': 'http://127.0.0.1:8090',
       '/readyz': 'http://127.0.0.1:8090',
       '/metrics': 'http://127.0.0.1:8090',

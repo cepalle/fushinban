@@ -23,6 +23,10 @@ type Details struct {
 	Importance                                          int
 	FlapDetection, PerfData, Obsess                     bool
 	CustomVars                                          map[string]string
+	CheckCommand, EventHandler                          string
+	Groups                                              []string            // of hosts, or of services
+	Parents                                             []string            // of a host
+	ServiceParents                                      []domain.ServiceKey // of a service
 	// What maps draw, for a host.
 	MapImage, VRMLImage, Coords3D string
 }
@@ -37,6 +41,7 @@ func SettingsOf(o *catalog.Objects) Settings {
 			CheckInterval: h.CheckInterval, RetryInterval: h.RetryInterval, NotificationInterval: h.NotificationInterval,
 			Importance: h.Importance, FlapDetection: h.FlapDetectionEnabled, Obsess: h.ObsessOver,
 			PerfData: h.ProcessPerformanceData == nil || *h.ProcessPerformanceData, CustomVars: h.CustomVars,
+			CheckCommand: h.CheckCommand, EventHandler: h.EventHandler, Groups: h.HostGroups, Parents: h.Parents,
 			MapImage: h.StatusMapImage, VRMLImage: h.VRMLImage, Coords3D: h.Coords3D,
 		}
 	}
@@ -47,6 +52,7 @@ func SettingsOf(o *catalog.Objects) Settings {
 			CheckInterval: s.CheckInterval, RetryInterval: s.RetryInterval, NotificationInterval: s.NotificationInterval,
 			Importance: s.Importance, FlapDetection: s.FlapDetectionEnabled, Obsess: s.ObsessOver,
 			PerfData: s.ProcessPerformanceData == nil || *s.ProcessPerformanceData, CustomVars: s.CustomVars,
+			CheckCommand: s.CheckCommand, EventHandler: s.EventHandler, Groups: s.ServiceGroups, ServiceParents: s.Parents,
 		}
 	}
 	return out

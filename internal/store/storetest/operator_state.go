@@ -254,6 +254,14 @@ func testRuntimeOverrides(t *testing.T, st FullStore) {
 	}
 	sameFields(t, list[0], program)
 
+	if list, err = st.ListObjectOverrides(ctx, []string{"h2", "h3"}); err != nil || len(list) != 1 {
+		t.Fatalf("ListObjectOverrides: %+v, %v", list, err)
+	}
+	sameFields(t, list[0], service)
+	if list, err = st.ListObjectOverrides(ctx, nil); err != nil || len(list) != 0 {
+		t.Fatalf("ListObjectOverrides of no host: %+v, %v", list, err)
+	}
+
 	// A late copy never wins over a newer one, and an override taken back stays so.
 	older := program
 	older.Value, older.UpdatedAt = "1", now.Add(-time.Minute)

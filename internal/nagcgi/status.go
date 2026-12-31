@@ -119,7 +119,6 @@ type statusQuery struct {
 	hostTypes, svcTypes     int
 	hostProps, svcProps     int
 	serviceFilter           *regexp.Regexp
-	pattern                 *regexp.Regexp // of host names, when a search found several
 	descriptions            map[string]bool
 	found                   map[string]bool
 }

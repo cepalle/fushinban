@@ -328,6 +328,11 @@ func (s *Store) UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverr
 	return s.apply(ctx, func(m *memory.Store) error { return m.UpsertRuntimeOverride(ctx, o) })
 }
 
+// ListObjectOverrides implements store.RuntimeOverrideStore.
+func (s *Store) ListObjectOverrides(ctx context.Context, hostNames []string) ([]domain.RuntimeOverride, error) {
+	return query(ctx, s, func(m *memory.Store) ([]domain.RuntimeOverride, error) { return m.ListObjectOverrides(ctx, hostNames) })
+}
+
 // ListProgramOverrides implements store.RuntimeOverrideStore.
 func (s *Store) ListProgramOverrides(ctx context.Context) ([]domain.RuntimeOverride, error) {
 	return query(ctx, s, func(m *memory.Store) ([]domain.RuntimeOverride, error) { return m.ListProgramOverrides(ctx) })

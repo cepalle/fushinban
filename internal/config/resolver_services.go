@@ -108,6 +108,7 @@ func (b *objectBuilder) buildServices() {
 	b.serviceOrigins = nil
 	b.linkServiceParents()
 	b.expandNestedServiceGroups()
+	b.linkServiceGroupMembers()
 	b.applyServiceGroupContacts()
 }
 

@@ -954,6 +954,19 @@ func (b *objectBuilder) expandNestedServiceGroups() {
 	}
 }
 
+// linkServiceGroupMembers tells services the groups that name them, as linkHostGroupMembers does
+// for hosts.
+func (b *objectBuilder) linkServiceGroupMembers() {
+	for _, name := range slices.Sorted(maps.Keys(b.cfg.ServiceGrp)) {
+		for _, key := range b.cfg.ServiceGrp[name].Members {
+			if svc, ok := b.cfg.Services[key]; ok && !slices.Contains(svc.ServiceGroups, name) {
+				svc.ServiceGroups = append(svc.ServiceGroups, name)
+				b.cfg.Services[key] = svc
+			}
+		}
+	}
+}
+
 // resolveHostRealms propagates explicit host realms down the parent graph in O(H + E)
 // using a deterministic multi-source BFS.
 func resolveHostRealms(cfg *CompiledConfig) {

@@ -61,14 +61,14 @@ func TestEscalationsAndContacts(t *testing.T) {
 	})
 	const escalation = `[{"contact_groups":[],"contacts":["alice"],"description":"SQL","escalation_options":["down","unreachable","warning","critical"],` +
 		`"escalation_period":"","first_notification":2,"host_name":"db","last_notification":0,"notification_interval":1.5}]`
-	if got := rendered(t, c.ServiceEscalations().List(Page{}, false)); got != escalation {
+	if got := rendered(t, c.ServiceEscalations(func(*domain.ServiceEscalation) bool { return true }).List(Page{}, false)); got != escalation {
 		t.Errorf("got  %s\nwant %s", got, escalation)
 	}
-	alice, ok := c.Contacts().Find("", "alice")
+	alice, ok := c.Contacts(func(*domain.Contact) bool { return true }).Find("", "alice")
 	if !ok || alice["minimum_value"] != 3 || rendered(t, alice["host_notification_options"]) != `["up","down","ok","warning","recovery"]` {
 		t.Errorf("alice: %v %v", ok, alice)
 	}
-	if _, ok := c.Contacts().Find("", "bob"); ok {
+	if _, ok := c.Contacts(func(*domain.Contact) bool { return true }).Find("", "bob"); ok {
 		t.Error("bob was found")
 	}
 }

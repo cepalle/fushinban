@@ -1054,10 +1054,14 @@ func (s *Server) recoverMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
+func writeJSON(w http.ResponseWriter, status int, v any) { writeIndentedJSON(w, status, v, "") }
+
+func writeIndentedJSON(w http.ResponseWriter, status int, v any, indent string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
+	e := json.NewEncoder(w)
+	e.SetIndent("", indent)
+	_ = e.Encode(v) //nolint:errcheck // best-effort HTTP JSON response write after status sent
 }
 
 func decodeJSONWithWriter(w http.ResponseWriter, r *http.Request, dst any) error {
