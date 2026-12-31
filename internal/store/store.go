@@ -254,7 +254,7 @@ type DiscoveryStore interface {
 	ListDiscoveryRuns(ctx context.Context, limit int) ([]domain.DiscoveryRun, error)
 }
 
-// RetentionPolicy configures PostgreSQL rollup and TTL pruning windows.
+// RetentionPolicy configures rollup and TTL pruning windows.
 type RetentionPolicy struct {
 	PerfdataDays     int
 	HourlyRollupDays int
@@ -319,7 +319,7 @@ type MaintenanceStore interface {
 	GetRetentionStats(ctx context.Context) (domain.RetentionStats, error)
 }
 
-// EventBus enables multi-Broker active-active SSE synchronization via PostgreSQL LISTEN/NOTIFY.
+// EventBus enables multi-Broker active-active SSE synchronization.
 type EventBus interface {
 	PublishEvent(ctx context.Context, payload []byte) error
 	SubscribeEvents(ctx context.Context, handler func(payload []byte)) error
@@ -600,8 +600,8 @@ type APIStore interface {
 }
 
 // Store aggregates all mandatory persistence, HA coordination, fencing, query,
-// security, outbox, and output-dictionary capabilities implemented by both
-// postgres.Store and memory.Store.
+// security, outbox, and output-dictionary capabilities implemented by
+// postgres.Store, memory.Store and docstore.Store.
 type Store interface {
 	StateStore
 	HistoryStore

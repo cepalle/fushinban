@@ -10,7 +10,7 @@ Shinken-Go vise **250 000 services dans un cluster, vérifiés toutes les 5 minu
 | 100 050 services et 10 000 hôtes, chaque minute | Tous vérifiés à temps, toutes les mesures enregistrées une fois le démarrage passé | Environ 1 cœur | Environ 3 Go |
 | 250 125 services et 25 000 hôtes, chaque minute | Tous vérifiés à temps, toutes les mesures enregistrées | Environ 3 cœurs | Environ 5 Go |
 
-Le processeur et la mémoire sont le total de tous les démons et de PostgreSQL.
+Le processeur et la mémoire sont le total de tous les démons et de PostgreSQL. Les [autres bases](./storage.md#choisir-la-base) n'ont pas été mesurées sur un cluster complet de cette taille : essayez d'abord la vôtre avec votre propre charge.
 
 Le tout premier tour est plus lent, parce que la base crée chaque service. Avec 250 000 services, la Console web a eu jusqu'à 6 minutes de retard, puis l'a rattrapé sans rien perdre.
 

@@ -120,7 +120,8 @@ To go back, stop Shinken-Go and start the old service: nothing was changed there
 | --- | --- |
 | `livestatus` | [Livestatus](https://cepalle.github.io/shinken-go/docs/integrations/#livestatus), built in |
 | `webui`, `webui2` | The Web Console |
-| `pickle-retention-file`, `mongodb`, `sqlitedb` | The database |
+| `pickle-retention-file`, `mongodb`, `sqlitedb`, `ndodb-mysql`, `ndodb-oracle`, `merlindb` | The [database](https://cepalle.github.io/shinken-go/docs/storage/#choose-the-database): PostgreSQL, MySQL, MariaDB, MongoDB, Oracle or SQLite. Its tables are new: `shinken migrate` creates them |
+| `redis-retention`, `memcache-retention`, `couchdb` | One of these databases: [why](https://cepalle.github.io/shinken-go/docs/storage/#choose-the-database) |
 | `nsca`, `named-pipe`, `ws-arbiter` | [Passive results](https://cepalle.github.io/shinken-go/docs/integrations/#passive-results) |
 | `graphite`, `influxdb` | [Broker modules](https://cepalle.github.io/shinken-go/docs/integrations/#graphite-and-influxdb) of the same name |
 | `npcdmod`, `pnp` | Built-in charts, `/metrics`, and [performance data files](https://cepalle.github.io/shinken-go/docs/integrations/#files-for-other-tools) |

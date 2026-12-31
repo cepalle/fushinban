@@ -2145,7 +2145,7 @@ func TestMemoryStoreFlags(t *testing.T) {
 	}
 
 	// openStoreWithCodecOption wires resolved options into the opened memory.Store.
-	st, err := openStoreWithCodecOption(context.Background(), dbFlags{}, optsOv, false, dbRoleAllInOne, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	st, err := openStoreWithCodecOption(context.Background(), dbFlags{}, optsOv, false, dbRoleAllInOne, false, true, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("openStoreWithCodecOption: %v", err)
 	}

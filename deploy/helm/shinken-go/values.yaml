@@ -426,7 +426,8 @@ web:
 
 postgresql:
   enabled: true
-  # Used only when postgresql.enabled is false.
+  # Used only when postgresql.enabled is false. The URL may name any database that Shinken-Go
+  # supports, such as mysql:// or mongodb://. Set port below to its port, for the network policy.
   # Prefer externalSecretRef in production so credentials never appear in plaintext manifests.
   externalSecretRef:
     name: ""

@@ -272,6 +272,7 @@ func (s *Store) SaveOutputDictionary(ctx context.Context, dict outputcodec.Dicti
 			}
 			cur.LastUsedAt = now
 			s.outputDicts[cp.ID] = cur
+			s.changed(KindDictionary, DictionaryKey(cp.ID))
 		}
 		s.dictMu.Unlock()
 		return nil
@@ -300,10 +301,12 @@ func (s *Store) SaveOutputDictionary(ctx context.Context, dict outputcodec.Dicti
 		}
 		existing.LastUsedAt = now
 		s.outputDicts[cp.ID] = existing
+		s.changed(KindDictionary, DictionaryKey(cp.ID))
 		s.dictMu.Unlock()
 		return nil
 	}
 	s.outputDicts[cp.ID] = cp
+	s.changed(KindDictionary, DictionaryKey(cp.ID))
 	observeMapPeak(len(s.outputDicts), &s.peakOutputDicts)
 	s.dictMu.Unlock()
 	return nil
@@ -388,6 +391,7 @@ func (s *Store) TouchOutputDictionary(ctx context.Context, dictID int32) error {
 	if d, ok := s.outputDicts[dictID]; ok {
 		d.LastUsedAt = time.Now().UTC()
 		s.outputDicts[dictID] = d
+		s.changed(KindDictionary, DictionaryKey(dictID))
 	}
 	s.dictMu.Unlock()
 	return nil
@@ -426,6 +430,7 @@ func (s *Store) DeleteOutputDictionary(ctx context.Context, dictID int32) error 
 	}
 	observeMapPeak(len(s.outputDicts), &s.peakOutputDicts)
 	delete(s.outputDicts, dictID)
+	s.changed(KindDictionary, DictionaryKey(dictID))
 	s.dictMu.Unlock()
 	s.stateMu.RUnlock()
 	if s.outputCodec != nil {
@@ -477,7 +482,11 @@ func (s *Store) trainAndSaveOutputDict(ctx context.Context, job outputTrainJob) 
 		if err != nil {
 			return
 		}
-		err = s.SaveOutputDictionary(ctx, dict)
+		if s.opts.Sink != nil {
+			err = s.opts.Sink.SaveDictionary(ctx, dict)
+		} else {
+			err = s.SaveOutputDictionary(ctx, dict)
+		}
 		if errors.Is(err, store.ErrConflict) {
 			continue
 		}

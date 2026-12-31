@@ -105,6 +105,7 @@ func (s *Store) upsertServiceWithPreparedLocked(svc domain.ServiceStatus, epoch,
 
 	s.services[k] = stored
 	s.serviceFences[k] = nextFenceMark(s.serviceFences[k], epoch, seq)
+	s.changed(KindService, serviceRecordKey(k))
 }
 
 func (s *Store) UpsertServiceStatus(ctx context.Context, svc domain.ServiceStatus) error {
@@ -262,6 +263,7 @@ func (s *Store) syncSchedulerStateWithPrepsLocked(schedulerName string, epoch, b
 				delete(s.hostLongOutputs, k)
 				delete(s.hostLongHashes, k)
 				delete(s.hostOutputs, k)
+				s.changed(KindHost, k)
 			}
 		}
 		for k, svc := range s.services {
@@ -271,6 +273,7 @@ func (s *Store) syncSchedulerStateWithPrepsLocked(schedulerName string, epoch, b
 				delete(s.svcLongOutputs, k)
 				delete(s.svcLongHashes, k)
 				delete(s.svcOutputs, k)
+				s.changed(KindService, serviceRecordKey(k))
 			}
 		}
 		if epoch > 0 {
@@ -343,12 +346,12 @@ func (s *Store) selectServicesPage(ctx context.Context, f store.ServiceFilter, h
 		}
 	}
 
-	visible := visibilityOf(f.AllowedHosts, f.AllowedServices)
+	visible := store.VisibilityOf(f.AllowedHosts, f.AllowedServices)
 
 	s.stateMu.RLock()
 	stubs := make([]serviceSortStub, 0, min(len(s.services), 1024))
 	for k, svc := range s.services {
-		if !visible.allows(k.HostName, k.Description) {
+		if !visible.Allows(k.HostName, k.Description) {
 			continue
 		}
 		if hasStateFilter && svc.State != filterState {

@@ -11,7 +11,7 @@ Les contrôles continuent quand un serveur s'arrête, et une alerte n'est jamais
 
 Lancez **un seul `all-in-one` par base de données**. Deux enverraient chacun les alertes. Pour partager la charge ou survivre à la perte d'un serveur, utilisez les rôles séparés.
 
-La fiabilité de PostgreSQL dépend de vous, avec un réplica ou un service géré.
+La fiabilité de la [base de données](./storage.md#choisir-la-base) dépend de vous, avec un réplica synchrone ou un service géré. SQLite ne convient qu'à `all-in-one`.
 
 ## Quand un élément s'arrête
 
@@ -37,7 +37,7 @@ Parfois, personne ne peut dire si une alerte est partie, par exemple quand un se
 
 ## Monter un cluster
 
-1. Préparez une base PostgreSQL que chaque Arbiter, Scheduler et Broker peut joindre. Un Scheduler refuse de démarrer sans `SHINKEN_DATABASE_URL`.
+1. Préparez une [base de données](./storage.md#choisir-la-base) que chaque Arbiter, Scheduler et Broker peut joindre. Un Scheduler refuse de démarrer sans `SHINKEN_DATABASE_URL`.
 2. Donnez à tous les démons le même `SHINKEN_RPC_TOKEN`, et activez le [TLS mutuel](./security.md#entre-les-démons) si le réseau n'est pas à vous seul.
 3. Décrivez les démons dans la configuration :
 

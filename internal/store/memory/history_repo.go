@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/cepalle/shinken-go/internal/domain"
@@ -17,6 +16,10 @@ import (
 func (s *Store) appendStateHistoryLocked(entry domain.StateHistoryEntry, idemp *brokIdempKey) {
 	if entry.OccurredAt.IsZero() {
 		entry.OccurredAt = time.Now().UTC()
+	}
+	if s.opts.Sink != nil {
+		s.opts.Sink.StateChange(entry, idemp.origin())
+		return
 	}
 	if idemp != nil {
 		if _, exists := s.historyIdemp[*idemp]; exists {
@@ -56,56 +59,20 @@ func (s *Store) AppendStateHistory(ctx context.Context, entry domain.StateHistor
 }
 
 func (s *Store) filterHistoryLocked(f store.HistoryFilter) []domain.StateHistoryEntry {
-	q := strings.ToLower(f.Query)
-	stateFilter := strings.TrimSpace(f.State)
-	stateTypeRaw := strings.TrimSpace(f.StateType)
-	var (
-		hasStateType bool
-		wantType     domain.StateType
-	)
-	if stateTypeRaw != "" {
-		var ok bool
-		wantType, ok = store.ParseStateTypeFilter(stateTypeRaw)
-		if !ok {
-			return nil
-		}
-		hasStateType = true
+	return latestFirst(matching(s.history, store.MatchStateChange(f)), store.StateChangePosition)
+}
+
+func matching[T any](entries []T, match func(*T) bool) []T {
+	if match == nil {
+		return nil
 	}
-	hasFrom := f.From != nil && !f.From.IsZero()
-	hasTo := f.To != nil && !f.To.IsZero()
-	visible := visibilityOf(f.AllowedHosts, f.AllowedServices)
-	var matched []domain.StateHistoryEntry
-	for _, e := range s.history {
-		if f.HostName != "" && e.HostName != f.HostName {
-			continue
+	var out []T
+	for i := range entries {
+		if match(&entries[i]) {
+			out = append(out, entries[i])
 		}
-		if f.ServiceDesc != "" && e.ServiceDesc != f.ServiceDesc {
-			continue
-		}
-		if !visible.allows(e.HostName, e.ServiceDesc) {
-			continue
-		}
-		if stateFilter != "" && !strings.EqualFold(e.State, stateFilter) {
-			continue
-		}
-		if hasStateType && e.StateType != wantType {
-			continue
-		}
-		if hasFrom && e.OccurredAt.Before(*f.From) {
-			continue
-		}
-		if hasTo && e.OccurredAt.After(*f.To) {
-			continue
-		}
-		if q != "" &&
-			!strings.Contains(strings.ToLower(e.HostName), q) &&
-			!strings.Contains(strings.ToLower(e.ServiceDesc), q) &&
-			!strings.Contains(strings.ToLower(e.Output), q) {
-			continue
-		}
-		matched = append(matched, e)
 	}
-	return latestFirst(matched, store.StateChangePosition)
+	return out
 }
 
 func latestFirst[T any](entries []T, position func(*T) store.HistoryCursor) []T {
@@ -128,7 +95,7 @@ func (h historyLog[T]) list(ctx context.Context, s *Store, f store.HistoryFilter
 	defer s.histMu.RUnlock()
 	matched := h.filter(s, f)
 	matched = matched[min(max(f.Offset, 0), len(matched)):]
-	return h.clone(matched[:min(clampHistoryLimit(f.Limit), len(matched))]), nil
+	return h.clone(matched[:min(store.ClampHistoryLimit(f.Limit), len(matched))]), nil
 }
 
 func (h historyLog[T]) keyset(ctx context.Context, s *Store, f store.HistoryFilter) ([]T, string, error) {
@@ -148,7 +115,7 @@ func (h historyLog[T]) keyset(ctx context.Context, s *Store, f store.HistoryFilt
 	if f.Cursor != "" {
 		matched = matched[sort.Search(len(matched), func(i int) bool { return h.position(&matched[i]).OlderThan(cur) }):]
 	}
-	page, next := store.CutPage(matched, clampHistoryLimit(f.Limit), func(e *T) string { return store.EncodeHistoryCursor(h.position(e)) })
+	page, next := store.CutPage(matched, store.ClampHistoryLimit(f.Limit), func(e *T) string { return store.EncodeHistoryCursor(h.position(e)) })
 	return h.clone(page), next, nil
 }
 
@@ -218,6 +185,10 @@ func (s *Store) appendNotificationLocked(entry store.NotificationLogEntry, idemp
 	if entry.OccurredAt.IsZero() {
 		entry.OccurredAt = time.Now().UTC()
 	}
+	if s.opts.Sink != nil {
+		s.opts.Sink.Notification(entry, idemp.origin())
+		return
+	}
 	if idemp != nil {
 		if _, exists := s.notifIdemp[*idemp]; exists {
 			return
@@ -256,40 +227,7 @@ func (s *Store) AppendNotification(ctx context.Context, entry store.Notification
 }
 
 func (s *Store) filterNotificationsLocked(f store.HistoryFilter) []store.NotificationLogEntry {
-	q := strings.ToLower(f.Query)
-	stateFilter := strings.TrimSpace(f.State)
-	hasFrom := f.From != nil && !f.From.IsZero()
-	hasTo := f.To != nil && !f.To.IsZero()
-	visible := visibilityOf(f.AllowedHosts, f.AllowedServices)
-	var matched []store.NotificationLogEntry
-	for _, e := range s.notifications {
-		if f.HostName != "" && e.HostName != f.HostName {
-			continue
-		}
-		if f.ServiceDesc != "" && e.ServiceDesc != f.ServiceDesc {
-			continue
-		}
-		if !visible.allows(e.HostName, e.ServiceDesc) {
-			continue
-		}
-		if stateFilter != "" && !strings.EqualFold(e.State, stateFilter) {
-			continue
-		}
-		if hasFrom && e.OccurredAt.Before(*f.From) {
-			continue
-		}
-		if hasTo && e.OccurredAt.After(*f.To) {
-			continue
-		}
-		if q != "" &&
-			!strings.Contains(strings.ToLower(e.HostName), q) &&
-			!strings.Contains(strings.ToLower(e.ContactName), q) &&
-			!strings.Contains(strings.ToLower(e.Output), q) {
-			continue
-		}
-		matched = append(matched, e)
-	}
-	return latestFirst(matched, store.NotificationPosition)
+	return latestFirst(matching(s.notifications, store.MatchNotification(f)), store.NotificationPosition)
 }
 
 var notificationLog = historyLog[store.NotificationLogEntry]{(*Store).filterNotificationsLocked, store.NotificationPosition, copySlice}
@@ -321,26 +259,7 @@ func (s *Store) AppendAudit(ctx context.Context, actor, action, target string, d
 }
 
 func (s *Store) filterAuditLocked(f store.HistoryFilter) []domain.AuditEntry {
-	q := strings.ToLower(f.Query)
-	hasFrom := f.From != nil && !f.From.IsZero()
-	hasTo := f.To != nil && !f.To.IsZero()
-	var matched []domain.AuditEntry
-	for _, e := range s.audit {
-		if hasFrom && e.OccurredAt.Before(*f.From) {
-			continue
-		}
-		if hasTo && e.OccurredAt.After(*f.To) {
-			continue
-		}
-		if q != "" &&
-			!strings.Contains(strings.ToLower(e.Actor), q) &&
-			!strings.Contains(strings.ToLower(e.Action), q) &&
-			!strings.Contains(strings.ToLower(e.Target), q) {
-			continue
-		}
-		matched = append(matched, e)
-	}
-	return latestFirst(matched, store.AuditPosition)
+	return latestFirst(matching(s.audit, store.MatchAudit(f)), store.AuditPosition)
 }
 
 func cloneAuditPage(page []domain.AuditEntry) []domain.AuditEntry {

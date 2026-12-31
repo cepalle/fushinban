@@ -111,6 +111,6 @@ type RealmConfigSlice struct {
 	UserMacros          map[string]string          `json:"user_macros,omitempty"`
 }
 
-// RetentionSnapshot is hydrated by a Scheduler from Broker/PostgreSQL on cold start or failover.
+// RetentionSnapshot is hydrated by a Scheduler from the Broker or the database on cold start or failover.
 // Aliased to InitialSyncPayload so both share one canonical snapshot schema.
 type RetentionSnapshot = InitialSyncPayload

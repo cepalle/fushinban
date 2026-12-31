@@ -52,7 +52,7 @@ shinken check-config --config-dir ./configs/demo
 shinken all-in-one --config-dir ./configs/demo --dev-mode
 ```
 
-Sans `SHINKEN_DATABASE_URL`, tout reste en mémoire et disparaît à l'arrêt du processus. C'est suffisant pour un essai, pas pour la production.
+Sans `SHINKEN_DATABASE_URL`, tout reste en mémoire et disparaît à l'arrêt du processus. C'est suffisant pour un essai, pas pour la production. Pour tout garder sans installer de base, nommez un fichier : `SHINKEN_DATABASE_URL=sqlite:/var/lib/shinken/shinken.db`. Pour un serveur, [choisissez une base](./storage.md#choisir-la-base).
 
 `--dev-mode` accepte le mot de passe par défaut et le HTTP non chiffré. Ne l'utilisez jamais sur un serveur que d'autres peuvent joindre.
 
@@ -92,7 +92,7 @@ Le chart se trouve aussi dans `deploy/helm/shinken-go`.
 | Sujet | Ce que fait le chart | Valeur |
 | --- | --- | --- |
 | Secrets | Refuse les secrets d'exemple, et un secret JWT de moins de 32 octets | `security.strictSecrets=true` |
-| Base de données | Démarre PostgreSQL, ou utilise la vôtre depuis un Secret | `postgresql.enabled=false`, `postgresql.externalSecretRef.name` |
+| Base de données | Démarre PostgreSQL, ou utilise [la vôtre](./storage.md#choisir-la-base), quelle qu'elle soit, depuis un Secret | `postgresql.enabled=false`, `postgresql.externalSecretRef.name` |
 | Bascule | Une réserve pour l'Arbiter, et une commune aux Schedulers | `arbiter.spare.enabled`, `scheduler.spare.enabled` |
 | Mises à jour | Le nouvel Arbiter ou Scheduler est prêt avant l'arrêt de l'ancien | `RollingUpdate`, `maxUnavailable: 0` |
 | Satellites | Autant de Pollers, Reactionners, Receivers et Brokers que demandé | `poller.replicas`, `broker.replicas` |

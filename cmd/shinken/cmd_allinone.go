@@ -107,7 +107,7 @@ func runAllInOne(args []string, logDefaults logFlags, stdout, stderr io.Writer) 
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithCodecOption(ctx, *dbCfg, memOpts, memAutoScaled, dbRoleAllInOne, !*outputMut, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, memOpts, memAutoScaled, dbRoleAllInOne, false, !*outputMut, logger)
 	if err != nil {
 		return err
 	}

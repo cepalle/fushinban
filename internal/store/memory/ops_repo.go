@@ -26,6 +26,7 @@ func (s *Store) UpsertDowntime(ctx context.Context, d domain.Downtime) error {
 	s.opsMu.Lock()
 	defer s.opsMu.Unlock()
 	s.downtimes[d.ID] = d
+	s.changed(KindDowntime, d.ID)
 	return nil
 }
 
@@ -46,6 +47,7 @@ func (s *Store) UpsertRuntimeOverride(ctx context.Context, o domain.RuntimeOverr
 func (s *Store) upsertOverrideLocked(o domain.RuntimeOverride) {
 	if held, ok := s.overrides[o.Key()]; !ok || o.Supersedes(&held) {
 		s.overrides[o.Key()] = o
+		s.changed(KindOverride, overrideRecordKey(o.Key()))
 	}
 }
 
@@ -122,6 +124,7 @@ func (s *Store) UpsertAcknowledgement(ctx context.Context, a domain.Acknowledgem
 		cp.ExpiresAt = &t
 	}
 	s.acks[a.ID] = cp
+	s.changed(KindAcknowledgement, a.ID)
 	return nil
 }
 
@@ -178,6 +181,7 @@ func (s *Store) UpsertComment(ctx context.Context, c domain.Comment) error {
 		c.CreatedAt = time.Now().UTC()
 	}
 	s.comments[c.ID] = c
+	s.changed(KindComment, c.ID)
 	return nil
 }
 
@@ -189,6 +193,7 @@ func (s *Store) DeleteComment(ctx context.Context, id string) error {
 	defer s.opsMu.Unlock()
 	observeMapPeak(len(s.comments), &s.peakComments)
 	delete(s.comments, id)
+	s.changed(KindComment, id)
 	return nil
 }
 
@@ -595,6 +600,7 @@ func (s *Store) UpsertContactDowntime(ctx context.Context, d domain.ContactDownt
 		d.CreatedAt = time.Now().UTC()
 	}
 	s.contactDowntimes[d.ID] = d
+	s.changed(KindContactDowntime, d.ID)
 	return nil
 }
 

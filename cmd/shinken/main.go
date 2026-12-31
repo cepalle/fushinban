@@ -145,10 +145,10 @@ Subcommands:
   objects-cache      Compile configuration and write Nagios 4 objects.cache file
   status-dat         Print instructions for enabling the Broker status-dat module
   migrate-config     Auto-convert legacy Shinken 2.x / Nagios 3/4 .cfg directory into canonical Shinken-Go config
-  import-legacy-data Import legacy retention.dat/status.dat, nagios.log archives, and perfdata logs into PostgreSQL
+  import-legacy-data Import legacy retention.dat/status.dat, nagios.log archives, and perfdata logs into the database
   discover           Scan network targets for open services and generate Nagios/Shinken .cfg
   packs              List or install built-in monitoring packs into a config directory
-  migrate            Apply embedded PostgreSQL schema migrations
+  migrate            Create or update the tables of the database
   version            Print version
 
 Nagios 4 CLI aliases:

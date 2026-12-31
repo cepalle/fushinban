@@ -569,3 +569,22 @@ define host {
 		t.Fatalf("expected standalone $ARG1$ warning with ConvertPlugins=false, got warnings=%+v", rep.Warnings)
 	}
 }
+
+func TestHandleLegacyModule_Databases(t *testing.T) {
+	for module, want := range map[string]string{
+		"mongodb_retention":     "mongodb://",
+		"ndodb_mysql":           "mysql://",
+		"ndodb_oracle":          "oracle://",
+		"merlindb":              "mariadb://",
+		"logstore_sqlite":       "sqlite:",
+		"pickle_retention_file": "PostgreSQL",
+		"redis_retention":       "PostgreSQL",
+		"couchdb":               "PostgreSQL",
+	} {
+		var report MigrationReport
+		handleLegacyModule(&config.RawBlock{Type: "module", Directives: map[string]config.Directive{"module_name": {Value: "m"}, "module_type": {Value: module}}}, &report)
+		if len(report.Conversions) != 1 || !strings.Contains(report.Conversions[0].After, want) {
+			t.Errorf("%s: %+v, want %q", module, report.Conversions, want)
+		}
+	}
+}

@@ -52,6 +52,7 @@ func (s *Store) CreateUser(ctx context.Context, u store.User) (*store.User, erro
 	u.CreatedAt = now
 	u.UpdatedAt = now
 	s.users[u.Username] = u
+	s.changed(KindUser, u.Username)
 	cp := u
 	return &cp, nil
 }
@@ -124,6 +125,7 @@ func (s *Store) UpdateUser(ctx context.Context, id int64, role, displayName, pas
 			}
 			u.UpdatedAt = time.Now().UTC()
 			s.users[uname] = u
+			s.changed(KindUser, uname)
 			cp := u
 			return &cp, nil
 		}
@@ -142,6 +144,7 @@ func (s *Store) SetUserContactName(ctx context.Context, id int64, contactName st
 			u.ContactName = strings.TrimSpace(contactName)
 			u.UpdatedAt = time.Now().UTC()
 			s.users[uname] = u
+			s.changed(KindUser, uname)
 			cp := u
 			return &cp, nil
 		}
@@ -161,6 +164,7 @@ func (s *Store) DeleteUser(ctx context.Context, id int64) error {
 				return store.ErrLastAdmin
 			}
 			delete(s.users, uname)
+			s.changed(KindUser, uname)
 			return nil
 		}
 	}
@@ -207,6 +211,7 @@ func (s *Store) BumpUserTokenVersion(ctx context.Context, userID int64) error {
 			u.TokenVersion++
 			u.UpdatedAt = time.Now().UTC()
 			s.users[uname] = u
+			s.changed(KindUser, uname)
 			return nil
 		}
 	}
@@ -258,6 +263,7 @@ func (s *Store) CreateOIDCUser(ctx context.Context, u store.User, issuer, subjec
 	u.CreatedAt = now
 	u.UpdatedAt = now
 	s.users[u.Username] = u
+	s.changed(KindUser, u.Username)
 	cp := u
 	return &cp, nil
 }

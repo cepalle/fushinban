@@ -64,12 +64,12 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
-	pgOpts, err := dbCfg.openOptions(dbRoleArbiter, true)
+	dbOpts, err := dbCfg.openOptions(dbRoleArbiter, true)
 	if err != nil {
 		return err
 	}
 	if *spare && strings.TrimSpace(dbCfg.DatabaseURL) == "" {
-		return errors.New("spare arbiter HA requires --database-url (SHINKEN_DATABASE_URL): arbiters elect the active leader via a PostgreSQL lease")
+		return errors.New("spare arbiter HA requires --database-url (SHINKEN_DATABASE_URL): arbiters elect the active leader in the database that they share")
 	}
 	applyRuntimeMemLimit(logger)
 
@@ -78,12 +78,12 @@ func runArbiter(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 
 	var arbStore store.Store
 	if strings.TrimSpace(dbCfg.DatabaseURL) != "" {
-		pgStore, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, pgOpts, logger)
+		st, err := openDatabase(ctx, dbCfg.DatabaseURL, dbOpts, true, logger)
 		if err != nil {
 			return err
 		}
-		defer pgStore.Close()
-		arbStore = pgStore
+		defer st.Close()
+		arbStore = st
 	}
 
 	arb, err := arbiter.New(arbiter.Options{
@@ -157,7 +157,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	if err := pprofCfg.validate(rpcSec.DevMode, logger); err != nil {
 		return err
 	}
-	pgOpts, err := dbCfg.openOptions(dbRoleScheduler, true)
+	dbOpts, err := dbCfg.openOptions(dbRoleScheduler, true)
 	if err != nil {
 		return err
 	}
@@ -170,11 +170,11 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	pgStore, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, pgOpts, logger)
+	st, err := openDatabase(ctx, dbCfg.DatabaseURL, dbOpts, true, logger)
 	if err != nil {
 		return err
 	}
-	defer pgStore.Close()
+	defer st.Close()
 
 	sched, err := scheduler.New(scheduler.Options{
 		Name:                       *name,
@@ -186,7 +186,7 @@ func runScheduler(args []string, logDefaults logFlags, stdout, stderr io.Writer)
 		AuthOptions:                authOpts,
 		Version:                    version,
 		HeartbeatLeaseTTL:          *heartbeatLeaseTTL,
-		Outbox:                     pgStore,
+		Outbox:                     st,
 		SuppressImpactAlerts:       true,
 		MaxBrokBytes:               lateEventsBytes,
 		DisableOutputMutualization: !*outputMut,
@@ -452,7 +452,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	arbURLsRaw := fs.String("arbiter-urls", envStr("SHINKEN_ARBITER_URLS", ""), "comma-separated primary+spare arbiter RPC URLs")
 	modCfg := addBrokerModuleFlags(fs)
 	ingestLeaseTTL := fs.Duration("ingest-lease-ttl", envDuration("SHINKEN_INGEST_LEASE_TTL", 0), "distributed broker ingestion lease TTL (0=daemon default)")
-	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization codec on PostgreSQL")
+	outputMut := fs.Bool("output-mutualization", envBool("SHINKEN_OUTPUT_MUTUALIZATION", true), "enable cross-check output mutualization codec in the database")
 	dbCfg := addDBFlags(fs, true)
 	memCfg := addMemoryStoreFlags(fs)
 	rpcSec, apiCfg := addRPCAndAPIFlags(fs)
@@ -521,7 +521,7 @@ func runBroker(args []string, logDefaults logFlags, stdout, stderr io.Writer) er
 	ctx, cancel := signalContext()
 	defer cancel()
 
-	st, err := openStoreWithCodecOption(ctx, *dbCfg, memOpts, memAutoScaled, dbRoleBroker, !*outputMut, logger)
+	st, err := openStoreWithCodecOption(ctx, *dbCfg, memOpts, memAutoScaled, dbRoleBroker, true, !*outputMut, logger)
 	if err != nil {
 		return err
 	}

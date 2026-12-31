@@ -106,6 +106,7 @@ func (s *Store) upsertHostWithPreparedLocked(h domain.HostStatus, epoch, seq int
 
 	s.hosts[stored.Name] = stored
 	s.hostFences[stored.Name] = nextFenceMark(s.hostFences[stored.Name], epoch, seq)
+	s.changed(KindHost, stored.Name)
 }
 
 func (s *Store) UpsertHostStatus(ctx context.Context, h domain.HostStatus) error {

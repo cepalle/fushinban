@@ -28,6 +28,7 @@ import (
 	"github.com/cepalle/shinken-go/internal/migration"
 	"github.com/cepalle/shinken-go/internal/nagfmt"
 	"github.com/cepalle/shinken-go/internal/store"
+	"github.com/cepalle/shinken-go/internal/store/database"
 )
 
 func runVersion(args []string, stdout, stderr io.Writer) error {
@@ -298,7 +299,7 @@ func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.
 	perfFiles := fs.String("perfdata-files", "", "comma-separated Nagios/Shinken perfdata spool files or directories")
 	whisperFiles := fs.String("whisper-files", "", "comma-separated Graphite Whisper (.wsp) files or directories")
 	rrdXMLFiles := fs.String("rrd-xml-files", "", "comma-separated rrdtool dump (.xml) files or directories")
-	dryRun := fs.Bool("dry-run", false, "parse inputs and print zero-loss counts without modifying PostgreSQL")
+	dryRun := fs.Bool("dry-run", false, "parse inputs and print zero-loss counts without modifying the database")
 	rollups := fs.Bool("run-rollups", true, "trigger hourly perfdata rollups after importing metrics")
 	jsonOut := fs.Bool("json", false, "output structured JSON import report")
 
@@ -330,11 +331,11 @@ func runImportLegacyData(args []string, logDefaults logFlags, stdout, stderr io.
 		if strings.TrimSpace(dbCfg.DatabaseURL) == "" {
 			return newUsageError("--database-url or SHINKEN_DATABASE_URL is required unless --dry-run is set")
 		}
-		pgOpts, err := dbCfg.openOptions(dbRoleAllInOne, false)
+		dbOpts, err := dbCfg.openOptions(dbRoleAllInOne, false)
 		if err != nil {
 			return err
 		}
-		opened, err := openPostgresWithRetryOpts(ctx, dbCfg.DatabaseURL, pgOpts, logger)
+		opened, err := openDatabase(ctx, dbCfg.DatabaseURL, dbOpts, false, logger)
 		if err != nil {
 			return err
 		}
@@ -767,7 +768,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 func runMigrate(args []string, logDefaults logFlags, stdout, stderr io.Writer) error {
 	fs := newFlagSet("migrate", stderr)
 	logCfg := addLogFlags(fs, logDefaults.Format, logDefaults.Level)
-	dbURL := fs.String("database-url", envStr("SHINKEN_DATABASE_URL", ""), "PostgreSQL connection string")
+	dbURL := fs.String("database-url", envStr("SHINKEN_DATABASE_URL", ""), databaseURLUsage)
 	if handled, err := parseFlagsNoPositional(fs, args, stderr); err != nil {
 		return err
 	} else if handled {
@@ -786,11 +787,11 @@ func runMigrate(args []string, logDefaults logFlags, stdout, stderr io.Writer) e
 	applyRuntimeMemLimit(logger)
 	ctx, cancel := signalContext()
 	defer cancel()
-	st, err := openPostgresWithRetry(ctx, *dbURL, true, logger)
+	st, err := openDatabase(ctx, *dbURL, database.Options{AutoMigrate: true}, false, logger)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	logger.Info("PostgreSQL migrations applied successfully")
+	logger.Info("the database is up to date")
 	return nil
 }
