@@ -15,9 +15,7 @@
 
 ## Target scale
 
-**250,000 services in one cluster, checked every 5 minutes, or 100,000 checked every minute.** Beyond that, add Schedulers. The documentation of Shinken in Python advises 60,000 services at most.
-
-Both loads were measured on a laptop with simulated checks: the engine and its database use about one processor core, and your own checks come on top. See [the method, the limits and how to size an installation](https://cepalle.github.io/shinken-go/docs/scaling/).
+**250,000 services in one cluster, checked every 5 minutes, or 100,000 checked every minute.** Beyond that, add Schedulers. See [the method, the limits and how to size an installation](https://cepalle.github.io/shinken-go/docs/scaling/).
 
 ## What you get
 
