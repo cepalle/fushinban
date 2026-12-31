@@ -24,6 +24,22 @@ function isSafeHttpUrl(raw?: string): boolean {
   }
 }
 
+interface ActionLink {
+  url: string;
+  label: string;
+}
+
+/** Shinken puts several links in one action_url: "URL,ICON,TEXT|URL,ICON,TEXT". */
+export function parseActionLinks(raw?: string): ActionLink[] {
+  const text = (raw ?? '').trim();
+  const links = text
+    .split('|')
+    .map((part) => part.split(','))
+    .filter((fields) => fields.length === 3)
+    .map(([url, , label]) => ({ url: url.trim(), label: label.trim() || 'Action URL' }));
+  return (links.length > 0 ? links : [{ url: text, label: 'Action URL' }]).filter((l) => isSafeHttpUrl(l.url));
+}
+
 export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
   const hasNotes = Boolean(info.notes?.trim());
   const hasNotesUrl = Boolean(info.notes_url?.trim());
@@ -36,7 +52,7 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
   }
 
   const safeNotesUrl = isSafeHttpUrl(info.notes_url) ? (info.notes_url ?? '').trim() : null;
-  const safeActionUrl = isSafeHttpUrl(info.action_url) ? (info.action_url ?? '').trim() : null;
+  const actionLinks = parseActionLinks(info.action_url);
 
   return (
     <div
@@ -74,7 +90,7 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
         </div>
       )}
 
-      {(safeNotesUrl || safeActionUrl) && (
+      {(safeNotesUrl || actionLinks.length > 0) && (
         <div className="flex flex-wrap items-center gap-2 pt-0.5">
           {safeNotesUrl && (
             <a
@@ -87,18 +103,19 @@ export const ExtInfoCard: React.FC<{ info: ExtInfoMetadata }> = ({ info }) => {
               Notes / Runbook
             </a>
           )}
-          {safeActionUrl && (
+          {actionLinks.map((link) => (
             <a
-              href={safeActionUrl}
+              key={`${link.url} ${link.label}`}
+              href={link.url}
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-500/35 bg-indigo-500/10 px-2.5 py-1 font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20"
             >
               <Wrench className="h-3 w-3" />
-              Action URL
+              {link.label}
               <ExternalLink className="h-3 w-3" />
             </a>
-          )}
+          ))}
         </div>
       )}
     </div>

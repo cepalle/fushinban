@@ -3,14 +3,11 @@
 package scheduler
 
 import (
-	"cmp"
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/fsm"
 	"github.com/cepalle/shinken-go/internal/graph"
@@ -169,6 +166,9 @@ func (d *Daemon) evaluateResultLocked(key checkKey, cfg *objectConfig, res *doma
 	}
 	ctx := d.buildFSMEvalContextLocked(fx.now, d.resolveResultModsLocked(cfg.resultModulations), d.resolveBIModsLocked(cfg.biModulations))
 	ctx.AckSticky = *st.acknowledged && d.hasStickyAckLocked(key)
+	if cfg.businessRule {
+		ctx.PassiveHostChecksAreSoft, ctx.TranslatePassiveHostChecks = false, false
+	}
 	var outcome fsm.CheckOutcome
 	if key.isHost() {
 		h := d.hostCfg[key.hostName]
@@ -197,12 +197,13 @@ func (d *Daemon) evaluateResultLocked(key checkKey, cfg *objectConfig, res *doma
 	if outcome.HistoryEntry != nil {
 		fx.publish(domain.BrokStateHistory, *outcome.HistoryEntry)
 	}
-	if outcome.EventHandlerDue {
+	if outcome.EventHandlerDue && !(*st.inDowntime && isOn(d.globalSettings.NoEventHandlersDuringDowntimes)) {
 		d.runEventHandlersLocked(key, cfg.handlerCommand, fx)
 	}
+	d.snapshotLocked(key, cfg, &st, fx)
 	changed := st.code != before || outcome.StateChanged
 	fx.outcomes = append(fx.outcomes, pendingOutcome{key: key, outcome: outcome, stateChanged: changed})
-	if changed {
+	if changed || outcome.HardChange {
 		d.markDirtyBPsLocked(key, fx)
 	}
 }
@@ -234,8 +235,11 @@ func (d *Daemon) applyCheckResultLocked(res domain.CheckResult, pre *precomputed
 	if !okC || !okS {
 		return false
 	}
-	if res.TimedOut && !key.isHost() {
-		if state, ok := domain.ServiceStateFromOption(d.globalSettings.ServiceCheckTimeoutState); ok {
+	if res.TimedOut {
+		if code := d.globalSettings.TimeoutExitStatus; code != nil {
+			res.ExitCode = *code
+		}
+		if state, ok := domain.ServiceStateFromOption(d.globalSettings.ServiceCheckTimeoutState); ok && !key.isHost() {
 			res.ExitCode = int(state)
 		}
 	}
@@ -290,120 +294,6 @@ func (d *Daemon) runTriggersLocked(key checkKey, cfg *objectConfig, res *domain.
 	}
 	res.ExitCode, res.Output, res.Perfdata, res.PerfdataRaw = out.ExitCode, out.Output, out.Perfdata, out.PerfdataRaw
 	cfg.businessImpact = out.BusinessImpact.Clamp()
-}
-
-// markDirtyBPsLocked has the business rules that depend on an object evaluated again.
-func (d *Daemon) markDirtyBPsLocked(key checkKey, fx *effects) {
-	for _, k := range d.bpByDep[bprule.NodeID{HostName: key.hostName, ServiceDesc: key.svcDesc}] {
-		fx.markBP(k)
-	}
-}
-
-func (d *Daemon) markAllBPsLocked(fx *effects) {
-	for k := range d.bpCompiled {
-		fx.markBP(k)
-	}
-}
-
-// evaluateBPRuleLocked gives a service the state of its business rule.
-func (d *Daemon) evaluateBPRuleLocked(k domain.ServiceKey, lookup bprule.StateLookup, fx *effects) {
-	compiled := d.bpCompiled[k]
-	st := d.svcs[k]
-	if compiled == nil || st == nil {
-		return
-	}
-	if st.State == domain.ServicePending && d.hasPendingDepLocked(compiled.Dependencies) {
-		return
-	}
-	eval := compiled.Evaluate(lookup)
-	if st.State == eval.State && st.BPExplanation == eval.Explanation && st.StateType == domain.StateHard {
-		return
-	}
-	raw, metrics := d.buildBPPerfdataLocked(compiled.Dependencies)
-	key := serviceCheckKey(k)
-	cfg, _ := d.configLocked(key)
-	st.BPExplanation = eval.Explanation
-	d.evaluateResultLocked(key, &cfg, &domain.CheckResult{
-		ObjectType:  domain.ObjectService,
-		HostName:    k.HostName,
-		ServiceDesc: k.Description,
-		ExitCode:    int(eval.State),
-		Output:      fmt.Sprintf("BP %s - %s", eval.State.String(), eval.Explanation),
-		Perfdata:    metrics,
-		PerfdataRaw: raw,
-		CheckTime:   fx.now,
-		Passive:     true,
-	}, nil, fx)
-}
-
-// evaluateDirtyBPRulesLocked evaluates the marked business rules, then those that depend on the
-// ones whose state changed.
-func (d *Daemon) evaluateDirtyBPRulesLocked(fx *effects) {
-	if len(fx.dirtyBPs) == 0 {
-		return
-	}
-	defer func() { fx.dirtyBPs = nil }()
-	lookup := d.stateLookupLocked()
-	if !d.bpCyclic {
-		// Each rule comes after those it depends on.
-		for _, k := range d.bpOrder {
-			if _, ok := fx.dirtyBPs[k]; ok {
-				d.evaluateBPRuleLocked(k, lookup, fx)
-			}
-		}
-		return
-	}
-	for range 3 {
-		round := slices.SortedFunc(maps.Keys(fx.dirtyBPs), func(a, b domain.ServiceKey) int {
-			return cmp.Or(cmp.Compare(a.HostName, b.HostName), cmp.Compare(a.Description, b.Description))
-		})
-		fx.dirtyBPs = nil
-		for _, k := range round {
-			d.evaluateBPRuleLocked(k, lookup, fx)
-		}
-	}
-}
-
-func (d *Daemon) hasPendingDepLocked(deps []bprule.NodeID) bool {
-	for _, dep := range deps {
-		if dep.IsService() {
-			if s, ok := d.svcs[domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDesc}]; ok && s.State == domain.ServicePending {
-				return true
-			}
-		} else {
-			if h, ok := d.hosts[dep.HostName]; ok && h.State == domain.HostPending {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// buildBPPerfdataLocked counts the objects of a business rule by state.
-func (d *Daemon) buildBPPerfdataLocked(deps []bprule.NodeID) (string, []domain.PerfMetric) {
-	if len(deps) == 0 {
-		return "", nil
-	}
-	metrics := []domain.PerfMetric{{Label: "ok"}, {Label: "warn"}, {Label: "crit"}, {Label: "unk"}}
-	for _, dep := range deps {
-		state := domain.ServiceUnknown
-		if dep.IsService() {
-			if s := d.svcs[domain.ServiceKey{HostName: dep.HostName, Description: dep.ServiceDesc}]; s != nil && s.State != domain.ServicePending {
-				state = s.State
-			}
-		} else if h := d.hosts[dep.HostName]; h != nil && h.State != domain.HostPending {
-			state = domain.ServiceOK
-			if h.State.IsProblem() {
-				state = domain.ServiceCritical
-			}
-		}
-		metrics[int(state)].Value++
-	}
-	raw := make([]string, len(metrics))
-	for i, m := range metrics {
-		raw[i] = fmt.Sprintf("%s=%d", m.Label, int(m.Value))
-	}
-	return strings.Join(raw, " "), metrics
 }
 
 // activeCheckModulationLocked returns the first check modulation in force.

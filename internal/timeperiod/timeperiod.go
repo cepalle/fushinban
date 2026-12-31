@@ -848,6 +848,26 @@ func (e *Evaluator) nextAfterExclusion(
 	return jump, false
 }
 
+// ActiveUntil returns when a period that is active at t ends, t+limit if it is not before.
+func (e *Evaluator) ActiveUntil(periodName string, t time.Time, limit time.Duration) time.Time {
+	last := t.Add(limit)
+	if !e.Has(periodName) {
+		return last
+	}
+	cur := t
+	if e.loc != nil {
+		cur = cur.In(e.loc)
+	}
+	cur = cur.Truncate(time.Minute)
+	for cur.Before(last) && e.IsActive(periodName, cur) {
+		cur = e.activeBlockEnd(e.periods[periodName], cur, nil)
+	}
+	if cur.After(last) {
+		return last
+	}
+	return cur.In(t.Location())
+}
+
 // activeBlockEnd returns the earliest time > cur where tp (known active at cur)
 // might become inactive due to its own range ending or a sub-exclusion starting.
 func (e *Evaluator) activeBlockEnd(tp domain.TimePeriod, cur time.Time, visited []string) time.Time {

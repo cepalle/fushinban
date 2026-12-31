@@ -52,7 +52,7 @@ func evaluateFreshnessCandidates(in *freshnessEvalInput) []freshnessCandidate {
 	for _, name := range in.freshHosts {
 		cfg, okC := in.hostCfg[name]
 		st, okS := in.hosts[name]
-		if !okC || !okS || st == nil || !cfg.CheckFreshness || cfg.FreshnessThreshold <= 0 || cfg.CheckCommand == "" {
+		if !okC || !okS || st == nil || cfg.BPRule != "" || !cfg.CheckFreshness || cfg.FreshnessThreshold <= 0 || cfg.CheckCommand == "" {
 			continue
 		}
 		key := makeCheckKey(domain.ObjectHost, name, "")

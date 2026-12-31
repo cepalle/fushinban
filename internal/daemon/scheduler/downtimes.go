@@ -20,6 +20,9 @@ type downtimeBook struct {
 	downtimeDepth map[checkKey]int
 	// waitingFlexible are the objects whose next problem may start a downtime.
 	waitingFlexible map[checkKey]bool
+	// maintenance is the downtime that the maintenance_period of an object last made.
+	maintenance           map[checkKey]maintenanceRun
+	lastMaintenanceMinute int64
 
 	contactDowntimes          map[string]domain.ContactDowntime
 	contactDowntimesByContact map[string]map[string]struct{}
@@ -28,6 +31,7 @@ type downtimeBook struct {
 func newDowntimeBook() downtimeBook {
 	return downtimeBook{
 		downtimes:                 make(map[string]domain.Downtime),
+		maintenance:               make(map[checkKey]maintenanceRun),
 		downtimeDepth:             make(map[checkKey]int),
 		contactDowntimes:          make(map[string]domain.ContactDowntime),
 		contactDowntimesByContact: make(map[string]map[string]struct{}),

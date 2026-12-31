@@ -51,27 +51,15 @@ func (c *CompiledConfig) compileBusinessRules() map[domain.ServiceKey]BusinessRu
 func (c *CompiledConfig) eachRule(do func(key domain.ServiceKey, text string)) {
 	for name, h := range c.Hosts {
 		if h.BPRule != "" {
-			do(domain.ServiceKey{HostName: name}, ResolveRule(&h, nil, c.UserMacros))
+			do(domain.ServiceKey{HostName: name}, macro.ResolveBusinessRule(&h, nil, c.UserMacros))
 		}
 	}
 	for key, s := range c.Services {
 		if s.BPRule != "" {
 			h := c.Hosts[key.HostName]
-			do(key, ResolveRule(&h, &s, c.UserMacros))
+			do(key, macro.ResolveBusinessRule(&h, &s, c.UserMacros))
 		}
 	}
-}
-
-// ResolveRule replaces the macros of the rule of a host, or of a service when it is not nil.
-func ResolveRule(host *domain.Host, service *domain.Service, userMacros map[string]string) string {
-	raw := host.BPRule
-	if service != nil {
-		raw = service.BPRule
-	}
-	if !strings.ContainsRune(raw, '$') {
-		return raw
-	}
-	return macro.Resolve(raw, macro.Context{Host: host, Service: service, UserMacros: userMacros})
 }
 
 // ruleNotificationOptions are the notification options that a business rule gives to its objects.

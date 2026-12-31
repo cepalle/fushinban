@@ -38,6 +38,7 @@ type EvalContext struct {
 	SoftStateDependencies      *bool                                     // when explicitly false, evaluate dependencies on LastHardState only
 	ServiceParents             map[domain.ServiceKey][]domain.ServiceKey // Nagios 4.0 service parent links
 	ProblemsHeldUntil          time.Time                                 // no PROBLEM notification before that time (DELAY_*_NOTIFICATION)
+	HoldProblems               bool                                      // no PROBLEM notification at all for now
 }
 
 // NotificationEvent describes a notification emitted by a state evaluation.
@@ -70,6 +71,7 @@ type CheckOutcome struct {
 	PrevState         int
 	PrevHardProblem   bool
 	PrevNotifNumber   int
+	PrevProblemSince  *time.Time // when the problem that ends, if any, began
 	StateChanged      bool
 	HardChange        bool
 	ClearAck          bool
@@ -342,10 +344,11 @@ func ApplyHostCheck(
 	}
 
 	outcome := CheckOutcome{
-		Now:             now,
-		PrevState:       int(status.State),
-		PrevHardProblem: status.LastHardState.IsProblem(),
-		PrevNotifNumber: status.NotificationNumber,
+		Now:              now,
+		PrevState:        int(status.State),
+		PrevHardProblem:  status.LastHardState.IsProblem(),
+		PrevNotifNumber:  status.NotificationNumber,
+		PrevProblemSince: problemSince(status.LastHardStateChange, status.ProblemStartedAt),
 	}
 
 	exitCode, bi, activeMods := applyModulations(res.ExitCode, cfg.BusinessImpact, cfg.ResultModulations, cfg.BIModulations, ctx, now)
@@ -494,10 +497,11 @@ func ApplyServiceCheck(
 	}
 
 	outcome := CheckOutcome{
-		Now:             now,
-		PrevState:       int(status.State),
-		PrevHardProblem: status.LastHardState.IsProblem(),
-		PrevNotifNumber: status.NotificationNumber,
+		Now:              now,
+		PrevState:        int(status.State),
+		PrevHardProblem:  status.LastHardState.IsProblem(),
+		PrevNotifNumber:  status.NotificationNumber,
+		PrevProblemSince: problemSince(status.LastHardStateChange, status.ProblemStartedAt),
 	}
 
 	exitCode, bi, activeMods := applyModulations(res.ExitCode, cfg.BusinessImpact, cfg.ResultModulations, cfg.BIModulations, ctx, now)

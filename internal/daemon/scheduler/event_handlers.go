@@ -95,3 +95,35 @@ func (d *Daemon) runHandlerLocked(key checkKey, command string, fx *effects) {
 		Scheduler:        d.opts.Name,
 	}, st.attempt, nil, fx)
 }
+
+// snapshotLocked runs the snapshot_command of an object in trouble, not more often than its
+// snapshot_interval.
+func (d *Daemon) snapshotLocked(key checkKey, cfg *objectConfig, st *liveStatus, fx *effects) {
+	snap := cfg.snapshot
+	if snap == nil || st.pending || !domain.OptionAllowed(snap.Criteria, stateOption(st)) || !d.periods.IsActive(snap.Period, fx.now) {
+		return
+	}
+	if last, ok := d.lastSnapshots[key]; ok && fx.now.Sub(last) < snap.Interval {
+		return
+	}
+	if d.lastSnapshots == nil {
+		d.lastSnapshots = make(map[checkKey]time.Time)
+	}
+	d.lastSnapshots[key] = fx.now
+	d.runHandlerLocked(key, snap.Command, fx)
+}
+
+// stateOption returns the letter that options such as snapshot_criteria have for the state of an
+// object.
+func stateOption(st *liveStatus) string {
+	switch {
+	case !st.problem:
+		return "o"
+	case st.host != nil && st.host.State == domain.HostDown:
+		return "d"
+	case st.host != nil:
+		return "u"
+	default:
+		return strings.ToLower(st.state[:1])
+	}
+}

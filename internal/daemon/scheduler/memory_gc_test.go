@@ -125,7 +125,7 @@ func TestScheduler_DemoteFullStandbyClearsCatalogAnnotationsAndWarnings(t *testi
 	if s.depGraph != nil || s.periods != nil ||
 		len(s.dirtyGraphHosts) != 0 || len(s.dirtyGraphSvcs) != 0 ||
 		len(s.sortedHosts) != 0 || len(s.hostServices) != 0 ||
-		len(s.bpASTs) != 0 || len(s.bpCompiled) != 0 || len(s.bpByDep) != 0 || len(s.bpOrder) != 0 ||
+		len(s.bpCompiled) != 0 || len(s.bpByDep) != 0 || len(s.bpOrder) != 0 ||
 		len(s.hostDeps) != 0 || len(s.hostDepsByDep) != 0 || len(s.svcDeps) != 0 || len(s.svcDepsByDep) != 0 ||
 		len(s.hostEscs) != 0 || len(s.svcEscs) != 0 ||
 		len(s.commands) != 0 || len(s.compiledCmds) != 0 ||

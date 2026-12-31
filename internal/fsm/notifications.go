@@ -22,6 +22,7 @@ func canSendBaseNotification(enabled, inDowntime bool, period string, ctx EvalCo
 }
 
 type escalationSpec struct {
+	domain.EscalationTime
 	firstNotification    int
 	lastNotification     int
 	notificationInterval time.Duration
@@ -40,6 +41,7 @@ type notifEvalInput struct {
 	stateChanged         bool
 	prevHardProblem      bool
 	prevNotifNumber      int
+	prevProblemSince     *time.Time
 	hardChange           bool
 	stateType            domain.StateType
 	optCode              string
@@ -49,6 +51,7 @@ type notifEvalInput struct {
 	flapping             bool
 	acknowledged         bool
 	isImpact             bool
+	ignoresHost          bool
 	isProblem            bool
 	notificationOptions  []string
 	notificationPeriod   string
@@ -96,6 +99,7 @@ func (el escalationList) at(i int) escalationSpec {
 	if len(el.host) > 0 {
 		esc := &el.host[i]
 		return escalationSpec{
+			EscalationTime:       esc.EscalationTime,
 			firstNotification:    esc.FirstNotification,
 			lastNotification:     esc.LastNotification,
 			notificationInterval: esc.NotificationInterval,
@@ -107,6 +111,7 @@ func (el escalationList) at(i int) escalationSpec {
 	}
 	esc := &el.svc[i]
 	return escalationSpec{
+		EscalationTime:       esc.EscalationTime,
 		firstNotification:    esc.FirstNotification,
 		lastNotification:     esc.LastNotification,
 		notificationInterval: esc.NotificationInterval,
@@ -125,12 +130,13 @@ type escalationMatch struct {
 	interval time.Duration
 }
 
-// match finds the escalations that apply to notification number num.
-func (el escalationList) match(num int, optCode string, ctx EvalContext, now time.Time) escalationMatch {
+// match finds the escalations that apply to notification number num of a problem that has lasted
+// for elapsed. base is the time between two notifications of the object itself.
+func (el escalationList) match(num int, elapsed, base time.Duration, optCode string, ctx EvalContext, now time.Time) escalationMatch {
 	var m escalationMatch
 	for i := range el.len() {
 		esc := el.at(i)
-		if !matchesEscalation(num, esc.firstNotification, esc.lastNotification, esc.escalationPeriod, esc.escalationOptions, optCode, ctx, now) {
+		if !esc.matches(num, elapsed, optCode, ctx, now) {
 			continue
 		}
 		m.any = true
@@ -139,11 +145,30 @@ func (el escalationList) match(num int, optCode string, ctx EvalContext, now tim
 		} else {
 			m.rest = append(m.rest, i)
 		}
-		if esc.notificationInterval > 0 && (m.interval == 0 || esc.notificationInterval < m.interval) {
-			m.interval = esc.notificationInterval
+		interval := esc.notificationInterval
+		if esc.KeepsInterval {
+			interval = base
+		}
+		if interval > 0 && (m.interval == 0 || interval < m.interval) {
+			m.interval = interval
 		}
 	}
 	return m
+}
+
+// beginsSince reports whether an escalation that depends on time began after the notification sent
+// at last: it does not wait for the next reminder.
+func (el escalationList) beginsSince(last, since time.Time, optCode string, ctx EvalContext, now time.Time) bool {
+	for i := range el.len() {
+		esc := el.at(i)
+		if !esc.TimeBased() || !last.Before(since.Add(esc.FirstNotificationTime)) {
+			continue
+		}
+		if esc.matches(0, now.Sub(since), optCode, ctx, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // reminderInterval returns the time between two notifications of the same problem, 0 for no
@@ -153,6 +178,26 @@ func (m escalationMatch) reminderInterval(base time.Duration) time.Duration {
 		return m.interval
 	}
 	return base
+}
+
+// reminderIsDue reports whether contacts have to hear again of a problem they were told about.
+func (in *notifEvalInput) reminderIsDue(escalations escalationList, interval time.Duration, ctx EvalContext, now time.Time) bool {
+	last, since := *in.lastNotification, in.problemSince()
+	if last == nil || last.IsZero() {
+		return false
+	}
+	if interval > 0 && now.Sub(*last) >= interval {
+		return true
+	}
+	return since != nil && escalations.beginsSince(*last, *since, in.optCode, ctx, now)
+}
+
+// elapsed returns how long the problem has lasted.
+func (in *notifEvalInput) elapsed(now time.Time) time.Duration {
+	if since := in.problemSince(); since != nil {
+		return now.Sub(*since)
+	}
+	return 0
 }
 
 func evalNotification(
@@ -183,6 +228,11 @@ func evalNotification(
 		if !canSendBaseNotification(in.notificationsEnabled, in.inDowntime, in.notificationPeriod, ctx, now) {
 			return nil
 		}
+		// Those who heard of the problem hear of its end.
+		var elapsed time.Duration
+		if last := *in.lastNotification; last != nil && in.prevProblemSince != nil {
+			elapsed = last.Sub(*in.prevProblemSince)
+		}
 		*in.lastNotification = &now
 
 		var escTargets []string
@@ -190,7 +240,7 @@ func evalNotification(
 		n := escalations.len()
 		for i := range n {
 			esc := escalations.at(i)
-			if !matchesEscalation(in.prevNotifNumber, esc.firstNotification, esc.lastNotification, esc.escalationPeriod, esc.escalationOptions, "r", ctx, now) {
+			if !esc.matches(in.prevNotifNumber, elapsed, "r", ctx, now) {
 				continue
 			}
 			useEsc = true
@@ -207,13 +257,13 @@ func evalNotification(
 	}
 
 	// Problem notification requires HARD state, not acked, not suppressed impact or dependency.
-	if in.stateType != domain.StateHard || in.acknowledged || now.Before(ctx.ProblemsHeldUntil) {
+	if in.stateType != domain.StateHard || in.acknowledged || ctx.HoldProblems || now.Before(ctx.ProblemsHeldUntil) {
 		return nil
 	}
 	if ctx.SuppressImpactAlerts && in.isImpact && !in.isProblem {
 		return nil
 	}
-	if in.objectType == domain.ObjectService && ctx.HostStates != nil {
+	if in.objectType == domain.ObjectService && !in.ignoresHost && ctx.HostStates != nil {
 		if hs := ctx.HostStates[in.hostName]; hs != nil && hs.State.IsProblem() {
 			return nil
 		}
@@ -234,12 +284,10 @@ func evalNotification(
 	}
 
 	nextNum := *in.notificationNumber + 1
-	match := escalations.match(nextNum, in.optCode, ctx, now)
+	match := escalations.match(nextNum, in.elapsed(now), in.notificationInterval, in.optCode, ctx, now)
 	interval := match.reminderInterval(in.notificationInterval)
 
-	shouldSend := *in.notificationNumber == 0 || in.hardChange ||
-		(interval > 0 && *in.lastNotification != nil && now.Sub(**in.lastNotification) >= interval)
-	if !shouldSend {
+	if *in.notificationNumber > 0 && !in.hardChange && !in.reminderIsDue(escalations, interval, ctx, now) {
 		return nil
 	}
 
@@ -301,17 +349,17 @@ func reminderDue(in *notifEvalInput, escalations escalationList, ctx EvalContext
 		since := in.problemSince()
 		return in.firstNotifDelay > 0 && since != nil && ctx.Now.Sub(*since) >= in.firstNotifDelay
 	}
-	last := *in.lastNotification
-	if last == nil || last.IsZero() {
-		return false
-	}
-	interval := escalations.match(*in.notificationNumber+1, in.optCode, ctx, ctx.Now).reminderInterval(in.notificationInterval)
-	return interval > 0 && ctx.Now.Sub(*last) >= interval
+	match := escalations.match(*in.notificationNumber+1, in.elapsed(ctx.Now), in.notificationInterval, in.optCode, ctx, ctx.Now)
+	return in.reminderIsDue(escalations, match.reminderInterval(in.notificationInterval), ctx, ctx.Now)
 }
 
-// problemSince returns when the problem became certain, or else when it began.
 func (in *notifEvalInput) problemSince() *time.Time {
-	for _, t := range []*time.Time{in.lastHardStateChange, in.problemStartedAt} {
+	return problemSince(in.lastHardStateChange, in.problemStartedAt)
+}
+
+// problemSince returns when a problem became certain, or else when it began.
+func problemSince(lastHardStateChange, problemStartedAt *time.Time) *time.Time {
+	for _, t := range []*time.Time{lastHardStateChange, problemStartedAt} {
 		if t != nil && !t.IsZero() {
 			return t
 		}
@@ -354,6 +402,7 @@ func EvaluateHostNotifications(
 		stateChanged:         outcome.StateChanged,
 		prevHardProblem:      outcome.PrevHardProblem,
 		prevNotifNumber:      outcome.PrevNotifNumber,
+		prevProblemSince:     outcome.PrevProblemSince,
 		hardChange:           outcome.HardChange,
 		stateType:            status.StateType,
 		optCode:              optCode,
@@ -362,7 +411,7 @@ func EvaluateHostNotifications(
 		inDowntime:           status.InDowntime,
 		flapping:             status.Flapping,
 		acknowledged:         status.Acknowledged,
-		isImpact:             status.IsImpact,
+		isImpact:             status.IsImpact && cfg.BPRule == "",
 		isProblem:            status.IsProblem,
 		notificationOptions:  cfg.NotificationOptions,
 		notificationPeriod:   cfg.NotificationPeriod,
@@ -391,9 +440,13 @@ func EvaluateServiceNotifications(
 		now = ctx.Now
 	}
 
+	// The downtime of a host is also that of its services.
+	hs := ctx.HostStates[cfg.HostName]
+	inDowntime := status.InDowntime || (hs != nil && hs.InDowntime)
+
 	var notifs []NotificationEvent
 	if outcome.FlapEvent != "" && OptionAllowed(cfg.NotificationOptions, "f") &&
-		canSendBaseNotification(status.NotificationsEnabled, status.InDowntime, cfg.NotificationPeriod, ctx, now) {
+		canSendBaseNotification(status.NotificationsEnabled, inDowntime, cfg.NotificationPeriod, ctx, now) {
 		notifs = append(notifs, NotificationEvent{
 			Type:   outcome.FlapEvent,
 			State:  status.State.String(),
@@ -418,15 +471,17 @@ func EvaluateServiceNotifications(
 		stateChanged:         outcome.StateChanged,
 		prevHardProblem:      outcome.PrevHardProblem,
 		prevNotifNumber:      outcome.PrevNotifNumber,
+		prevProblemSince:     outcome.PrevProblemSince,
 		hardChange:           outcome.HardChange,
 		stateType:            status.StateType,
 		optCode:              optCode,
 		output:               status.Output,
 		notificationsEnabled: status.NotificationsEnabled,
-		inDowntime:           status.InDowntime,
+		inDowntime:           inDowntime,
+		ignoresHost:          cfg.IgnoresHost,
 		flapping:             status.Flapping,
 		acknowledged:         status.Acknowledged,
-		isImpact:             status.IsImpact,
+		isImpact:             status.IsImpact && cfg.BPRule == "",
 		isProblem:            status.IsProblem,
 		notificationOptions:  cfg.NotificationOptions,
 		notificationPeriod:   cfg.NotificationPeriod,
@@ -442,15 +497,16 @@ func EvaluateServiceNotifications(
 	return notifs
 }
 
-func matchesEscalation(notifNum, first, last int, period string, options []string, code string, ctx EvalContext, now time.Time) bool {
-	if first > 0 && notifNum < first {
+func (esc *escalationSpec) matches(num int, elapsed time.Duration, code string, ctx EvalContext, now time.Time) bool {
+	if esc.TimeBased() {
+		if elapsed < esc.FirstNotificationTime || (esc.LastNotificationTime > 0 && elapsed > esc.LastNotificationTime) {
+			return false
+		}
+	} else if (esc.firstNotification > 0 && num < esc.firstNotification) || (esc.lastNotification > 0 && num > esc.lastNotification) {
 		return false
 	}
-	if last > 0 && notifNum > last {
+	if ctx.Periods != nil && !ctx.Periods.IsActive(esc.escalationPeriod, now) {
 		return false
 	}
-	if ctx.Periods != nil && !ctx.Periods.IsActive(period, now) {
-		return false
-	}
-	return OptionAllowed(options, code)
+	return OptionAllowed(esc.escalationOptions, code)
 }

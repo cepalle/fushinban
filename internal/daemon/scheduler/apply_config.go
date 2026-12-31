@@ -55,26 +55,9 @@ type precompiledSlice struct {
 	hostServices     map[string][]string
 	biModHosts       []string
 	biModSvcs        []domain.ServiceKey
-	bpASTs           map[domain.ServiceKey]bprule.Node
-	bpCompiled       map[domain.ServiceKey]*bprule.CompiledRule
-	bpByDep          map[bprule.NodeID][]domain.ServiceKey
-	bpOrder          []domain.ServiceKey
-	bpCyclic         bool
+	rules            ruleBook
+	maintenance      map[string][]checkKey
 	depGraph         *graph.DependencyGraph
-}
-
-type sliceTopologyLookup struct {
-	sortedHosts  []string
-	hostServices map[string][]string
-}
-
-func (l sliceTopologyLookup) Hosts() []string                   { return l.sortedHosts }
-func (l sliceTopologyLookup) Services(hostName string) []string { return l.hostServices[hostName] }
-func (l sliceTopologyLookup) HostState(string) (domain.HostState, bool) {
-	return domain.HostPending, false
-}
-func (l sliceTopologyLookup) ServiceState(string, string) (domain.ServiceState, bool) {
-	return domain.ServicePending, false
 }
 
 // precompileSlice clones config objects and compiles commands, triggers, timeperiods, BP rules,
@@ -122,7 +105,6 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 		svcCfg:           make(map[domain.ServiceKey]domain.Service, len(slice.Services)),
 		sortedHosts:      make([]string, 0, len(slice.Hosts)),
 		hostServices:     make(map[string][]string, len(slice.Hosts)),
-		bpASTs:           make(map[domain.ServiceKey]bprule.Node),
 	}
 
 	for _, c := range slice.Commands {
@@ -214,11 +196,6 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 			out.hostServices[s.HostName] = append(out.hostServices[s.HostName], s.Description)
 		}
 		out.svcCfg[k] = s
-		if s.BPRule != "" {
-			if ast, err := bprule.Parse(s.BPRule); err == nil {
-				out.bpASTs[k] = ast
-			}
-		}
 	}
 	for h := range out.hostServices {
 		sort.Strings(out.hostServices[h])
@@ -243,26 +220,11 @@ func (d *Daemon) precompileSlice(slice *domain.RealmConfigSlice) *precompiledSli
 		}
 	}
 
-	lookup := sliceTopologyLookup{sortedHosts: out.sortedHosts, hostServices: out.hostServices}
-	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(out.bpASTs))
-	out.bpCompiled = make(map[domain.ServiceKey]*bprule.CompiledRule, len(out.bpASTs))
-	out.bpByDep = make(map[bprule.NodeID][]domain.ServiceKey, len(out.bpASTs)*2)
-	for k, ast := range out.bpASTs {
-		compiled := bprule.Compile(ast, lookup)
-		out.bpCompiled[k] = compiled
-		bpDeps[k] = compiled.Dependencies
-		for _, dep := range compiled.Dependencies {
-			out.bpByDep[dep] = append(out.bpByDep[dep], k)
-		}
-	}
-	order, err := bprule.TopologicalOrderCompiled(out.bpCompiled)
-	if err != nil {
-		out.bpOrder = nil
-		out.bpCyclic = true
-		d.logger.Warn("bp_rule dependency cycle detected; falling back to bounded iterative evaluation", "err", err)
-	} else {
-		out.bpOrder = order
-		out.bpCyclic = false
+	out.maintenance = maintenanceObjects(out)
+	out.rules = d.compileRules(out)
+	bpDeps := make(map[domain.ServiceKey][]bprule.NodeID, len(out.rules.bpCompiled))
+	for k, rule := range out.rules.bpCompiled {
+		bpDeps[k] = rule.Dependencies
 	}
 	out.serviceParents = buildServiceParentsIndex(out.svcCfg)
 	out.hostChildren = buildHostChildren(out.sortedHosts, out.hostCfg)
@@ -439,6 +401,7 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 		d.adoptOverridesLocked(hydrated.Overrides, func(host string) bool { return fullHydrate || newlyAcquiredHosts[host] }, fx)
 	}
 	ignoredOverrides := d.reapplyOverridesLocked(fx.now)
+	d.refreshRuleMacrosLocked(fx)
 
 	d.loadStatusesLocked(req.Slice, ld, fx.now)
 	d.pruneCompactedOutputsLocked(compiled.hostCfg, compiled.svcCfg)
@@ -456,6 +419,8 @@ func (d *Daemon) applyConfig(ctx context.Context, req rpc.PushConfigRequest) err
 	}
 	d.recountStatesLocked()
 	d.replayLocked(ld.replays, fx)
+	d.markChangedRulesLocked(ld, fx)
+	d.adoptMaintenanceLocked()
 
 	d.reconcileCheckScheduleLocked(req.Slice, fullHydrate && !wasDegraded, fx.now)
 
@@ -523,11 +488,8 @@ func (d *Daemon) swapCompiledCatalogLocked(c *precompiledSlice) {
 	d.hostServices = c.hostServices
 	d.biModHosts = c.biModHosts
 	d.biModSvcs = c.biModSvcs
-	d.bpASTs = c.bpASTs
-	d.bpCompiled = c.bpCompiled
-	d.bpByDep = c.bpByDep
-	d.bpOrder = c.bpOrder
-	d.bpCyclic = c.bpCyclic
+	d.ruleBook = c.rules
+	d.maintenanceObjects = c.maintenance
 	d.depGraph = c.depGraph
 }
 
@@ -593,7 +555,7 @@ func (d *Daemon) rebuildFreshnessIndexLocked(newHostCfg map[string]domain.Host, 
 	var freshSvcs []domain.ServiceKey
 	activeFreshKeys := make(map[checkKey]struct{})
 	for name, h := range newHostCfg {
-		if h.CheckFreshness && h.FreshnessThreshold > 0 && h.CheckCommand != "" {
+		if h.CheckFreshness && h.FreshnessThreshold > 0 && h.CheckCommand != "" && h.BPRule == "" {
 			freshHosts = append(freshHosts, name)
 			activeFreshKeys[makeCheckKey(domain.ObjectHost, name, "")] = struct{}{}
 		}
@@ -620,65 +582,7 @@ func (d *Daemon) rebuildFreshnessIndexLocked(newHostCfg map[string]domain.Host, 
 	}
 }
 
-type schedLookup struct {
-	hosts        map[string]*domain.HostStatus
-	svcs         map[domain.ServiceKey]*domain.ServiceStatus
-	hostGroups   map[string]domain.HostGroup
-	svcGroups    map[string]domain.ServiceGroup
-	sortedHosts  []string
-	hostServices map[string][]string
-}
-
-func (l schedLookup) Hosts() []string                   { return l.sortedHosts }
-func (l schedLookup) Services(hostName string) []string { return l.hostServices[hostName] }
-
-func (l schedLookup) HostState(hostName string) (domain.HostState, bool) {
-	h, ok := l.hosts[hostName]
-	if !ok {
-		return domain.HostPending, false
-	}
-	return h.State, true
-}
-
-func (l schedLookup) ServiceState(hostName, serviceDesc string) (domain.ServiceState, bool) {
-	s, ok := l.svcs[domain.ServiceKey{HostName: hostName, Description: serviceDesc}]
-	if !ok {
-		return domain.ServicePending, false
-	}
-	return s.State, true
-}
-
-func (l schedLookup) HostGroupMembers(groupName string) []string {
-	if hg, ok := l.hostGroups[groupName]; ok {
-		return hg.Members
-	}
-	return nil
-}
-
-func (l schedLookup) ServiceGroupMembers(groupName string) []bprule.NodeID {
-	if sg, ok := l.svcGroups[groupName]; ok {
-		out := make([]bprule.NodeID, 0, len(sg.Members))
-		for _, m := range sg.Members {
-			out = append(out, bprule.NodeID{HostName: m.HostName, ServiceDesc: m.Description})
-		}
-		return out
-	}
-	return nil
-}
-
-func (d *Daemon) stateLookupLocked() bprule.StateLookup {
-	return schedLookup{
-		hosts:        d.hosts,
-		svcs:         d.svcs,
-		hostGroups:   d.hostGroups,
-		svcGroups:    d.svcGroups,
-		sortedHosts:  d.sortedHosts,
-		hostServices: d.hostServices,
-	}
-}
-
 func (d *Daemon) buildFSMEvalContextLocked(now time.Time, resultMods []domain.ResultModulation, biMods []domain.BusinessImpactModulation) fsm.EvalContext {
-	enabled := func(p *bool) bool { return p != nil && *p }
 	return fsm.EvalContext{
 		Now:                        now,
 		Periods:                    d.periods,
@@ -695,9 +599,12 @@ func (d *Daemon) buildFSMEvalContextLocked(now time.Time, resultMods []domain.Re
 		EnableFlapDetection:        &d.program.FlapDetection,
 		EnableEventHandlers:        &d.program.EventHandlers,
 		EnableNotifications:        &d.program.Notifications,
-		PassiveHostChecksAreSoft:   enabled(d.globalSettings.PassiveHostChecksAreSoft),
-		TranslatePassiveHostChecks: enabled(d.globalSettings.TranslatePassiveHostChecks),
+		PassiveHostChecksAreSoft:   isOn(d.globalSettings.PassiveHostChecksAreSoft),
+		TranslatePassiveHostChecks: isOn(d.globalSettings.TranslatePassiveHostChecks),
 		SoftStateDependencies:      d.globalSettings.SoftStateDependencies,
 		ServiceParents:             d.serviceParents,
 	}
 }
+
+// isOn is for the settings that are off unless said otherwise.
+func isOn(p *bool) bool { return p != nil && *p }

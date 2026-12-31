@@ -151,7 +151,11 @@ type DependencyGraph struct {
 	sccFrames  []tarjanFrame
 }
 
-// New builds a DependencyGraph from compiled config objects and parsed bp_rule dependencies.
+// hostImpacts reports whether a service suffers from the problems of its host.
+func hostImpacts(s *domain.Service) bool { return s.BPRule == "" && !s.IgnoresHost }
+
+// New builds a DependencyGraph from compiled config objects and parsed bp_rule dependencies. The
+// key of the rule of a host has no description.
 func New(
 	hosts []domain.Host,
 	services []domain.Service,
@@ -181,7 +185,7 @@ func New(
 		}
 	}
 	for _, s := range services {
-		if s.BPRule == "" {
+		if hostImpacts(&s) {
 			g.internNode(HostNode(s.HostName))
 		}
 	}
@@ -191,7 +195,10 @@ func New(
 			g.internNode(HostNode(hd.DependentHostName))
 		}
 	}
-	for _, refs := range bpDeps {
+	for key, refs := range bpDeps {
+		if key.Description == "" {
+			g.internNode(HostNode(key.HostName))
+		}
 		for _, ref := range refs {
 			if !ref.IsService() {
 				g.internNode(HostNode(ref.HostName))
@@ -216,7 +223,7 @@ func New(
 	for _, s := range services {
 		sid := ServiceNode(s.HostName, s.Description)
 		g.internNode(sid)
-		if s.BPRule == "" {
+		if hostImpacts(&s) {
 			g.addEdge(pairMask, HostNode(s.HostName), sid, domain.EdgeKindHostService, nil)
 		}
 		for _, p := range s.Parents {
@@ -250,7 +257,10 @@ func New(
 	}
 
 	for key, refs := range bpDeps {
-		target := ServiceNode(key.HostName, key.Description)
+		target := HostNode(key.HostName)
+		if key.Description != "" {
+			target = ServiceNode(key.HostName, key.Description)
+		}
 		for _, ref := range refs {
 			var src GraphNodeID
 			if ref.IsService() {

@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/cepalle/shinken-go/internal/bprule"
 	"github.com/cepalle/shinken-go/internal/clock"
 	"github.com/cepalle/shinken-go/internal/domain"
 	"github.com/cepalle/shinken-go/internal/graph"
@@ -123,14 +122,12 @@ type configCatalog struct {
 	svcCfg          map[domain.ServiceKey]domain.Service
 	sortedHosts     []string
 	hostServices    map[string][]string
-	bpASTs          map[domain.ServiceKey]bprule.Node
-	bpCompiled      map[domain.ServiceKey]*bprule.CompiledRule
-	bpByDep         map[bprule.NodeID][]domain.ServiceKey
-	bpOrder         []domain.ServiceKey
-	bpCyclic        bool
 	depGraph        *graph.DependencyGraph
 	dirtyGraphHosts map[string]struct{}
 	dirtyGraphSvcs  map[domain.ServiceKey]struct{}
+	// maintenanceObjects are the objects that each maintenance_period is for.
+	maintenanceObjects map[string][]checkKey
+	ruleBook
 }
 
 // checkEngine owns live monitoring state, scheduling queues, freshness tracking, and operational
@@ -138,6 +135,7 @@ type configCatalog struct {
 type checkEngine struct {
 	checkQueue
 	downtimeBook
+	lastSnapshots map[checkKey]time.Time
 	ackBook
 	operatorSettings
 
@@ -359,9 +357,6 @@ func New(opts Options) (*Daemon, error) {
 			hostCfg:          make(map[string]domain.Host),
 			svcCfg:           make(map[domain.ServiceKey]domain.Service),
 			hostServices:     make(map[string][]string),
-			bpASTs:           make(map[domain.ServiceKey]bprule.Node),
-			bpCompiled:       make(map[domain.ServiceKey]*bprule.CompiledRule),
-			bpByDep:          make(map[bprule.NodeID][]domain.ServiceKey),
 			dirtyGraphHosts:  make(map[string]struct{}),
 			dirtyGraphSvcs:   make(map[domain.ServiceKey]struct{}),
 		},
@@ -651,11 +646,13 @@ func (d *Daemon) tick() {
 		if d.checkHeapCountLocked() > prevQueued {
 			d.notifyCheckWaitersLocked()
 		}
+		d.scheduleMaintenanceLocked(fx)
 		d.refreshDowntimesLocked(fx, true)
 		d.expireAcksLocked(fx)
 		d.checkFreshnessLocked(fx)
 		d.checkNotificationTimersLocked(fx)
 		d.refreshBIModulationsLocked(fx)
+		d.refreshRuleMacrosLocked(fx)
 		unserved = d.findUnservedTagsLocked(fx.now)
 	}
 	d.shrinkHighChurnLocked()
