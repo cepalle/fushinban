@@ -122,13 +122,7 @@ func TestNSCA_AES_Modes_RoundTripAndBadKey(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("wrong-key Send write error: %v", err)
 			}
-			deadline := time.Now().Add(2 * time.Second)
-			for srv.Stats().BadCRC < 1 && time.Now().Before(deadline) {
-				time.Sleep(10 * time.Millisecond)
-			}
-			if st := srv.Stats(); st.BadCRC < 1 || st.Accepted != 2 {
-				t.Fatalf("%s expected wrong key rejected (bad_crc>=1, accepted=2), got %+v", tc.name, st)
-			}
+			waitStats(t, srv, func(st Stats) bool { return st.BadCRC >= 1 && st.Accepted == 2 })
 
 			// 3. Packed NSCA v2 packet encrypted with AES mode also succeeds.
 			conn, err := net.DialTimeout("tcp", addr, 3*time.Second)

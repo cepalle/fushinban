@@ -47,6 +47,19 @@ func startTestServer(t *testing.T, srv *Server) (addr string, shutdown func()) {
 	return ln.Addr().String(), stop
 }
 
+// waitStats waits until the counters of srv satisfy want. The server updates them after OnCheck
+// returns, so a test that has just received a packet can still read the old values.
+func waitStats(t *testing.T, srv *Server, want func(Stats) bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for st := srv.Stats(); !want(st); st = srv.Stats() {
+		if time.Now().After(deadline) {
+			t.Fatalf("unexpected stats: %+v", st)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestNSCA_EncryptionNone_HostAndService(t *testing.T) {
 	received := make(chan Packet, 4)
 	srv := &Server{
