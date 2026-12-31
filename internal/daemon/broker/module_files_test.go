@@ -81,7 +81,7 @@ func newModuleBroker(t *testing.T, objects map[string]any) (*Daemon, *memory.Sto
 	brk := mustNew(t, Options{Name: "broker-1", Realm: "All", Store: st, ArbiterURL: arb.URL})
 	t.Cleanup(brk.CloseModules)
 	arb.publish(brk, "v1", objects)
-	if err := st.UpsertHostStatus(t.Context(), domain.HostStatus{Name: "web", State: domain.HostUp, StateType: domain.StateHard, Attempt: 1, Output: "alive"}); err != nil {
+	if err := st.UpsertHostStatus(t.Context(), domain.HostStatus{Name: "web", State: domain.HostUp, StateType: domain.StateHard, Attempt: 1, Output: "alive", LastCheck: new(time.Now())}); err != nil {
 		t.Fatal(err)
 	}
 	return brk, st, arb

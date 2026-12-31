@@ -199,3 +199,24 @@ func TestScopeListsAreNeverNil(t *testing.T) {
 		t.Errorf("Everything is restricted to %v and %v", s.Hosts(), s.Services())
 	}
 }
+
+func TestAContactThatMayNotSendCommands(t *testing.T) {
+	no := false
+	raw, err := json.Marshal(map[string]any{
+		"contacts": []domain.Contact{{Name: "alice"}, {Name: "bob", CanSubmitCommands: &no}},
+		"hosts":    []domain.Host{{Name: "web", Contacts: []string{"alice", "bob"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for contact, want := range map[string]bool{"alice": true, "bob": false} {
+		s := c.ScopeFor(contact)
+		if !s.AllowsHost("web") || s.AllowsCommand(domain.ExternalCommand{Kind: domain.CmdForceCheck, HostName: "web"}) != want {
+			t.Errorf("%s: sees the host %v, may send commands %v", contact, s.AllowsHost("web"), !want)
+		}
+	}
+}

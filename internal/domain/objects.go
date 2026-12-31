@@ -65,6 +65,7 @@ type Contact struct {
 	Pager                       string            `json:"pager,omitempty"`
 	Addresses                   []string          `json:"addresses,omitempty"`
 	MinimumImportance           int               `json:"minimum_importance,omitempty"`
+	CanSubmitCommands           *bool             `json:"can_submit_commands,omitempty"` // nil is yes
 	RetainStatusInformation     *bool             `json:"retain_status_information,omitempty"`
 	RetainNonStatusInformation  *bool             `json:"retain_nonstatus_information,omitempty"`
 	HostNotificationPeriod      string            `json:"host_notification_period"`

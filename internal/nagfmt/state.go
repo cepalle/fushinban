@@ -16,6 +16,8 @@ type State struct {
 	StartedAt time.Time
 	PID       int
 	Catalog   *catalog.Catalog
+	Settings  Settings  // for status.dat only
+	Activity  *Activity // for status.dat only
 	domain.RetentionSnapshot
 }
 
@@ -25,6 +27,10 @@ func Status(s *State) []byte {
 	b.open("info")
 	num(b, "created", s.Now.Unix())
 	b.text("version", s.Version)
+	b.raw("last_update_check", "0")
+	b.flag("update_available", false)
+	b.raw("last_version", "")
+	b.raw("new_version", "")
 	b.close()
 
 	b.open("programstatus")
@@ -35,14 +41,19 @@ func Status(s *State) []byte {
 	b.at("last_alive", &s.Now)
 	b.flag("is_currently_running", true)
 	s.programSettings(b)
+	if s.Activity != nil {
+		s.Activity.write(b, s.Now)
+	}
 	b.close()
 
 	acks := s.activeAcks()
+	changes := s.objectChanges()
 	for i := range s.Hosts {
 		h := &s.Hosts[i]
 		b.open("hoststatus")
 		b.text("host_name", h.Name)
-		s.liveStatus(b, h.AsService(), acks[domain.ServiceKey{HostName: h.Name}])
+		key := domain.ServiceKey{HostName: h.Name}
+		s.liveStatus(b, h.AsService(), key, acks[key], changes[key], hostStateNames[:])
 		b.close()
 	}
 	for i := range s.Services {
@@ -51,7 +62,7 @@ func Status(s *State) []byte {
 		b.text("host_name", svc.HostName)
 		b.text("service_description", svc.Description)
 		b.text("display_name", svc.DisplayName)
-		s.liveStatus(b, svc, acks[svc.Key()])
+		s.liveStatus(b, svc, svc.Key(), acks[svc.Key()], changes[svc.Key()], serviceStateNames[:])
 		b.close()
 	}
 	s.contacts(b, "contactstatus")
@@ -220,10 +231,58 @@ func checkState(b *blocks, st *domain.ServiceStatus, ack *domain.Acknowledgement
 	b.decimal("percent_state_change", st.PercentStateChange, 2)
 }
 
-func (s *State) liveStatus(b *blocks, st *domain.ServiceStatus, ack *domain.Acknowledgement) {
+// The states of hosts and services, in the order of their codes.
+var (
+	hostStateNames    = [...]string{"up", "down", "unreachable"}
+	serviceStateNames = [...]string{"ok", "warning", "critical", "unknown"}
+)
+
+func (s *State) liveStatus(b *blocks, st *domain.ServiceStatus, key domain.ServiceKey, ack *domain.Acknowledgement, changes []*domain.RuntimeOverride, states []string) {
 	checkState(b, st, ack)
 	b.at("last_update", &s.Now)
 	num(b, "scheduled_downtime_depth", st.DowntimeDepth)
+	b.flag("should_be_scheduled", st.ActiveChecksEnabled && st.CheckCommand != "")
+	num(b, "check_options", 0)
+	for code, state := range states {
+		num(b, "last_time_"+state, st.StateTimes[code])
+	}
+	num(b, "current_notification_id", st.NotificationID)
+
+	settings, known := s.Settings[key]
+	if !known {
+		return
+	}
+	settings, changedVars := settings.with(changes)
+	b.text("check_period", settings.checkPeriod)
+	b.text("notification_period", settings.notificationPeriod)
+	b.text("event_handler_period", settings.handlerPeriod)
+	num(b, "importance", settings.importance)
+	unit := time.Duration(max(s.Catalog.IntervalLength(), 1)) * time.Second
+	b.decimal("check_interval", float64(settings.checkInterval)/float64(unit), 6)
+	b.decimal("retry_interval", float64(settings.retryInterval)/float64(unit), 6)
+	var next *time.Time
+	told := st.NotificationNumber > 0 && st.LastNotification != nil
+	if told && settings.notificationInterval > 0 {
+		next = new(st.LastNotification.Add(settings.notificationInterval))
+	}
+	b.at("next_notification", next)
+	b.flag("no_more_notifications", told && settings.notificationInterval <= 0)
+	b.flag("flap_detection_enabled", settings.flapDetection)
+	b.flag("process_performance_data", settings.perfdata)
+	b.flag("obsess", settings.obsess)
+	b.customVars(settings.customVars, changedVars)
+}
+
+// objectChanges returns what operators changed on each host and service.
+func (s *State) objectChanges() map[domain.ServiceKey][]*domain.RuntimeOverride {
+	out := make(map[domain.ServiceKey][]*domain.RuntimeOverride)
+	for i := range s.Overrides {
+		if o := &s.Overrides[i]; o.Scope == domain.ScopeObject && !o.Removed {
+			key := domain.ServiceKey{HostName: o.HostName, Description: o.ServiceDesc}
+			out[key] = append(out[key], o)
+		}
+	}
+	return out
 }
 
 func retained(b *blocks, st *domain.ServiceStatus, ack *domain.Acknowledgement) {
@@ -249,10 +308,12 @@ func (s *State) contacts(b *blocks, kind string) {
 	}
 	for _, c := range s.Catalog.Contacts() { // a copy: the overrides are applied to it
 		var bits uint64
+		changedVars := make(map[string]bool)
 		for _, o := range changed[c.Name] {
 			if setting, ok := c.Setting(o.Attribute); ok && setting.Set(o.Value) == nil {
-				if _, isVar := o.Attribute.CustomVar(); isVar {
+				if name, isVar := o.Attribute.CustomVar(); isVar {
 					bits |= o.Attribute.ModifiedBit()
+					changedVars[varName(name)] = true
 				}
 			}
 		}
@@ -271,14 +332,36 @@ func (s *State) contacts(b *blocks, kind string) {
 		}
 		b.text("host_notification_period", c.HostNotificationPeriod)
 		b.text("service_notification_period", c.ServiceNotificationPeriod)
+		if s.Activity != nil {
+			told := s.Activity.contacts[c.Name]
+			b.at("last_host_notification", &told.host)
+			b.at("last_service_notification", &told.service)
+		}
 		b.flag("host_notifications_enabled", c.HostNotificationsEnabled)
 		b.flag("service_notifications_enabled", c.ServiceNotificationsEnabled)
+		b.customVars(c.CustomVars, changedVars)
 		b.close()
 	}
 }
 
 func (s *State) comments(b *blocks) {
 	const fromUser, external = 1, 1
+	const fromAck, internal = 4, 0
+	for i := range s.Acknowledgements {
+		if a := &s.Acknowledgements[i]; a.Active {
+			openAbout(b, a.ObjectType, a.HostName, a.ServiceDesc, "comment")
+			num(b, "entry_type", fromAck)
+			num(b, "comment_id", domain.NumericRef(a.ID))
+			num(b, "source", internal)
+			b.flag("persistent", a.Persistent)
+			b.at("entry_time", &a.CreatedAt)
+			b.flag("expires", a.ExpiresAt != nil)
+			b.at("expire_time", a.ExpiresAt)
+			b.text("author", a.Author)
+			b.text("comment_data", a.Comment)
+			b.close()
+		}
+	}
 	for i := range s.Comments {
 		c := &s.Comments[i]
 		openAbout(b, c.ObjectType, c.HostName, c.ServiceDesc, "comment")

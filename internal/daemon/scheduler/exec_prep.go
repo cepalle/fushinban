@@ -198,7 +198,15 @@ func (d *Daemon) evaluateResultLocked(key checkKey, cfg *objectConfig, res *doma
 		fx.publish(domain.BrokStateHistory, *outcome.HistoryEntry)
 	}
 	if outcome.EventHandlerDue && (!*st.inDowntime || !isOn(d.globalSettings.NoEventHandlersDuringDowntimes)) {
-		d.runEventHandlersLocked(key, cfg, fx)
+		if n := outcome.SoftRecovery; n > 0 {
+			stateType, attempt := st.stateAttempt()
+			was, wasAttempt := *stateType, *attempt
+			*stateType, *attempt = domain.StateSoft, n
+			d.runEventHandlersLocked(key, cfg, fx)
+			*stateType, *attempt = was, wasAttempt
+		} else {
+			d.runEventHandlersLocked(key, cfg, fx)
+		}
 	}
 	d.snapshotLocked(key, cfg, &st, fx)
 	changed := st.code != before || outcome.StateChanged

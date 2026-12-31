@@ -165,6 +165,7 @@ func (b *objectBuilder) buildContact(blk *RawBlock) {
 		Pager:                       getStr(blk, "pager"),
 		Addresses:                   addrs,
 		MinimumImportance:           parseIntDirAny(blk, []string{"minimum_importance", "minimum_value"}, 0, contactErr),
+		CanSubmitCommands:           getBoolPtr(blk, "can_submit_commands", contactErr),
 		RetainStatusInformation:     getBoolPtr(blk, "retain_status_information", contactErr),
 		RetainNonStatusInformation:  getBoolPtr(blk, "retain_nonstatus_information", contactErr),
 		HostNotificationPeriod:      getStr(blk, "host_notification_period"),

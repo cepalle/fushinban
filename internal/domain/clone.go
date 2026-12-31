@@ -317,6 +317,7 @@ func (c Contact) Clone() Contact {
 	cp.Addresses = CloneStrings(c.Addresses)
 	cp.RetainStatusInformation = CloneBoolPtr(c.RetainStatusInformation)
 	cp.RetainNonStatusInformation = CloneBoolPtr(c.RetainNonStatusInformation)
+	cp.CanSubmitCommands = CloneBoolPtr(c.CanSubmitCommands)
 	cp.HostNotificationOptions = CloneStrings(c.HostNotificationOptions)
 	cp.ServiceNotificationOptions = CloneStrings(c.ServiceNotificationOptions)
 	cp.HostNotificationCommands = CloneStrings(c.HostNotificationCommands)

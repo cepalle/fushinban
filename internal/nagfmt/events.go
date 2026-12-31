@@ -110,8 +110,12 @@ func HostState(when string, h *domain.HostStatus) string {
 	if h.State == domain.HostPending {
 		return when + " " + line(domain.ObjectHost, "", "STATE", h.Name, domain.HostUp.String(), "HARD", "1", "")
 	}
+	output := h.Output
+	if h.LastCheck == nil {
+		output = "" // the state is the initial_state
+	}
 	return when + " " + line(domain.ObjectHost, "", "STATE",
-		h.Name, h.State.String(), h.StateType.String(), fmt.Sprint(h.Attempt), h.Output)
+		h.Name, h.State.String(), h.StateType.String(), fmt.Sprint(h.Attempt), output)
 }
 
 // ServiceState is HostState for a service.
@@ -120,6 +124,10 @@ func ServiceState(when string, s *domain.ServiceStatus) string {
 		return when + " " + line(domain.ObjectService, s.Description, "STATE",
 			s.HostName, s.Description, domain.ServiceOK.String(), "HARD", "1", "")
 	}
+	output := s.Output
+	if s.LastCheck == nil {
+		output = ""
+	}
 	return when + " " + line(domain.ObjectService, s.Description, "STATE",
-		s.HostName, s.Description, s.State.String(), s.StateType.String(), fmt.Sprint(s.Attempt), s.Output)
+		s.HostName, s.Description, s.State.String(), s.StateType.String(), fmt.Sprint(s.Attempt), output)
 }

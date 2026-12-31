@@ -94,7 +94,6 @@ func (d *Daemon) remindLocked(key checkKey, fx *effects) {
 type announcement struct {
 	typ             domain.NotificationType
 	option          string // the notification option that contacts and objects filter it with
-	output          string
 	author, comment string
 }
 
@@ -106,18 +105,18 @@ func (d *Daemon) announceLocked(key checkKey, a announcement, fx *effects) {
 		!d.periods.IsActive(cfg.notificationPeriod, fx.now) {
 		return
 	}
-	d.notifyLocked(key, fsm.NotificationEvent{Type: a.typ, State: st.state, Output: a.output}, a.author, a.comment, fx)
+	d.notifyLocked(key, fsm.NotificationEvent{Type: a.typ, State: st.state, Output: d.outputLocked(key), Logged: true}, a.author, a.comment, fx)
 }
 
 // stopFlappingLocked declares an object stable. It reports whether it was flapping.
-func (d *Daemon) stopFlappingLocked(key checkKey, typ domain.NotificationType, output string, fx *effects) bool {
+func (d *Daemon) stopFlappingLocked(key checkKey, typ domain.NotificationType, reason string, fx *effects) bool {
 	st, ok := d.statusLocked(key)
 	if !ok || !*st.flapping {
 		return false
 	}
 	*st.flapping = false
 	if !*st.inDowntime {
-		d.announceLocked(key, announcement{typ: typ, option: "f", output: output}, fx)
+		d.announceLocked(key, announcement{typ: typ, option: "f", comment: reason}, fx)
 	}
 	return true
 }
@@ -179,7 +178,7 @@ func (d *Daemon) enqueueCustomNotificationLocked(key checkKey, cmd *domain.Exter
 		sort.Strings(names)
 	}
 	to := d.recipientsLocked(key, &cfg, &st, names, "", cmd.Forced, fx.now)
-	ev := fsm.NotificationEvent{Type: domain.NotificationCustom, State: st.state, Output: d.outputLocked(key)}
+	ev := fsm.NotificationEvent{Type: domain.NotificationCustom, State: st.state, Output: d.outputLocked(key), Logged: true}
 	d.sendNotificationsLocked(key, &cfg, &st, to, ev, message{typ: ev.Type, author: cmd.Author, comment: cmd.Comment}, fx)
 }
 

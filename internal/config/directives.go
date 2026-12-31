@@ -123,7 +123,6 @@ var inertDirectives = map[string]string{
 	"initial_output":                       "an object has no output before its first check",
 	"priority":                             "checks run at their time, without any order",
 	"explode_hostgroup":                    "each host of the group depends on the services of the same host",
-	"can_submit_commands":                  consoleUsers,
 	"is_admin":                             consoleUsers,
 	"expert":                               consoleUsers,
 	"password":                             consoleUsers,

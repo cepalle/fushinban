@@ -319,6 +319,13 @@ func (st *liveStatus) stateType() domain.StateType {
 	return domain.StateHard
 }
 
+func (st *liveStatus) stateAttempt() (*domain.StateType, *int) {
+	if st.host != nil {
+		return &st.host.StateType, &st.host.Attempt
+	}
+	return &st.svc.StateType, &st.svc.Attempt
+}
+
 func (st *liveStatus) perfdata() string {
 	if st.host != nil {
 		return st.host.PerfdataRaw

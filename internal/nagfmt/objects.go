@@ -3,10 +3,10 @@
 package nagfmt
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -53,7 +53,6 @@ func Objects(o *catalog.Objects, version string, now time.Time) []byte {
 		f.text("contactgroup_name", g.Name)
 		f.text("alias", g.Alias)
 		f.list("members", g.Members)
-		f.list("contactgroup_members", g.ContactGroupMembers)
 		f.close()
 	}
 	for i := range o.HostGroups {
@@ -62,7 +61,7 @@ func Objects(o *catalog.Objects, version string, now time.Time) []byte {
 		f.text("hostgroup_name", g.Name)
 		f.text("alias", g.Alias)
 		f.list("members", g.Members)
-		f.list("hostgroup_members", g.HostGroupMembers)
+		f.people(g.Contacts, g.ContactGroups)
 		f.notes(g.Notes, g.NotesURL, g.ActionURL)
 		f.close()
 	}
@@ -72,7 +71,7 @@ func Objects(o *catalog.Objects, version string, now time.Time) []byte {
 		f.text("servicegroup_name", g.Name)
 		f.text("alias", g.Alias)
 		f.list("members", serviceList(g.Members))
-		f.list("servicegroup_members", g.ServiceGroupMembers)
+		f.people(g.Contacts, g.ContactGroups)
 		f.notes(g.Notes, g.NotesURL, g.ActionURL)
 		f.close()
 	}
@@ -99,7 +98,7 @@ func Objects(o *catalog.Objects, version string, now time.Time) []byte {
 		f.open("define serviceescalation")
 		f.text("host_name", e.HostName)
 		f.text("service_description", e.ServiceDescription)
-		f.escalation(&domain.HostEscalation{
+		f.escalation("r,w,u,c", &domain.HostEscalation{
 			FirstNotification: e.FirstNotification, LastNotification: e.LastNotification,
 			NotificationInterval: e.NotificationInterval, EscalationPeriod: e.EscalationPeriod,
 			EscalationOptions: e.EscalationOptions, Contacts: e.Contacts, ContactGroups: e.ContactGroups,
@@ -115,7 +114,7 @@ func Objects(o *catalog.Objects, version string, now time.Time) []byte {
 	for i := range o.HostEscalations {
 		f.open("define hostescalation")
 		f.text("host_name", o.HostEscalations[i].HostName)
-		f.escalation(&o.HostEscalations[i])
+		f.escalation("r,d,u", &o.HostEscalations[i])
 	}
 	return f.buf.Bytes()
 }
@@ -124,19 +123,35 @@ func (f *objectsFile) list(key string, items []string) { f.text(key, strings.Joi
 
 // interval writes a duration in time units, with the fraction it may have.
 func (f *objectsFile) interval(key string, d time.Duration) {
-	f.raw(key, strconv.FormatFloat(float64(d)/float64(f.unit), 'f', -1, 64))
+	f.decimal(key, float64(d)/float64(f.unit), 6)
 }
 
-func (f *objectsFile) flagIfSet(key string, v *bool) {
-	if v != nil {
-		f.flag(key, *v)
+// flagUnless writes a flag that is on unless it was set.
+func (f *objectsFile) flagUnless(key string, v *bool) { f.flag(key, v == nil || *v) }
+
+// options writes the states that a directive is about, in the order of all, which is "r,d,u,f,s"
+// or the like. Naming none in the configuration stands for all of them.
+func (f *objectsFile) options(key, all string, letters []string) {
+	if slices.Contains(letters, "n") {
+		f.raw(key, "n")
+		return
 	}
+	if len(letters) == 0 || slices.Contains(letters, "a") {
+		f.raw(key, all)
+		return
+	}
+	var out []string
+	for letter := range strings.SplitSeq(all, ",") {
+		if slices.ContainsFunc(letters, func(l string) bool { return strings.EqualFold(l, letter) }) {
+			out = append(out, letter)
+		}
+	}
+	f.list(key, out)
 }
 
-func (f *objectsFile) numIfSet(key string, v int) {
-	if v > 0 {
-		num(&f.blocks, key, v)
-	}
+func (f *objectsFile) people(contacts, groups []string) {
+	f.list("contacts", contacts)
+	f.list("contact_groups", groups)
 }
 
 func (f *objectsFile) notes(notes, notesURL, actionURL string) {
@@ -167,12 +182,24 @@ func timeRanges(ranges []domain.TimeRange) string {
 	return strings.Join(parts, ",")
 }
 
+// splitException separates the days of an exception, "july 4", from their time ranges.
+func splitException(raw string) (days, ranges string) {
+	raw = strings.TrimSpace(raw)
+	if i := strings.IndexByte(raw, ':'); i > 0 {
+		if at := strings.LastIndexByte(raw[:i], ' '); at > 0 {
+			return strings.TrimSpace(raw[:at]), raw[at+1:]
+		}
+	}
+	return raw, "00:00-24:00"
+}
+
 func (f *objectsFile) timePeriod(p *domain.TimePeriod) {
 	f.open("define timeperiod")
 	f.text("timeperiod_name", p.Name)
 	f.text("alias", p.Alias)
 	for i := range p.Exceptions {
-		f.buf.WriteString(f.indent + oneLine(p.Exceptions[i].Raw) + "\n") // written with its ranges
+		day, ranges := splitException(oneLine(p.Exceptions[i].Raw))
+		f.raw(day, ranges)
 	}
 	for day := time.Sunday; day <= time.Saturday; day++ {
 		f.text(strings.ToLower(day.String()), timeRanges(p.Weekdays[day]))
@@ -187,8 +214,8 @@ func (f *objectsFile) contact(c *domain.Contact) {
 	f.text("alias", c.Alias)
 	f.text("host_notification_period", c.HostNotificationPeriod)
 	f.text("service_notification_period", c.ServiceNotificationPeriod)
-	f.list("host_notification_options", c.HostNotificationOptions)
-	f.list("service_notification_options", c.ServiceNotificationOptions)
+	f.options("host_notification_options", hostNotificationOptions, c.HostNotificationOptions)
+	f.options("service_notification_options", serviceNotificationOptions, c.ServiceNotificationOptions)
 	f.list("host_notification_commands", c.HostNotificationCommands)
 	f.list("service_notification_commands", c.ServiceNotificationCommands)
 	f.text("email", c.Email)
@@ -196,11 +223,12 @@ func (f *objectsFile) contact(c *domain.Contact) {
 	for i, addr := range c.Addresses {
 		f.text(fmt.Sprintf("address%d", i+1), addr)
 	}
-	f.numIfSet("minimum_importance", c.MinimumImportance)
+	num(&f.blocks, "minimum_importance", c.MinimumImportance)
 	f.flag("host_notifications_enabled", c.HostNotificationsEnabled)
 	f.flag("service_notifications_enabled", c.ServiceNotificationsEnabled)
-	f.flagIfSet("retain_status_information", c.RetainStatusInformation)
-	f.flagIfSet("retain_nonstatus_information", c.RetainNonStatusInformation)
+	f.flagUnless("can_submit_commands", c.CanSubmitCommands)
+	f.flagUnless("retain_status_information", c.RetainStatusInformation)
+	f.flagUnless("retain_nonstatus_information", c.RetainNonStatusInformation)
 	f.customVars(c.CustomVars)
 	f.close()
 }
@@ -208,12 +236,11 @@ func (f *objectsFile) contact(c *domain.Contact) {
 func (f *objectsFile) host(h *domain.Host) {
 	f.open("define host")
 	f.text("host_name", h.Name)
-	f.text("display_name", h.DisplayName)
+	f.displayName(h.DisplayName, h.Name)
 	f.text("alias", h.Alias)
 	f.text("address", h.Address)
 	f.list("parents", h.Parents)
-	f.list("hostgroups", h.HostGroups)
-	f.monitored(&domain.Service{
+	f.monitored("d,u", hostNotificationOptions, &domain.Service{
 		CheckCommand: h.CheckCommand, CheckPeriod: h.CheckPeriod,
 		CheckInterval: h.CheckInterval, RetryInterval: h.RetryInterval, MaxCheckAttempts: h.MaxCheckAttempts,
 		CheckFreshness: h.CheckFreshness, FreshnessThreshold: h.FreshnessThreshold,
@@ -224,7 +251,7 @@ func (f *objectsFile) host(h *domain.Host) {
 		FlapDetectionEnabled: h.FlapDetectionEnabled, FlapDetectionOptions: h.FlapDetectionOptions,
 		LowFlapThreshold: h.LowFlapThreshold, HighFlapThreshold: h.HighFlapThreshold,
 		StalkingOptions: h.StalkingOptions, Importance: h.Importance, InitialState: h.InitialState,
-		EventHandler: h.EventHandler, EventHandlerEnabled: h.EventHandlerEnabled,
+		EventHandler: h.EventHandler, EventHandlerPeriod: h.EventHandlerPeriod, EventHandlerEnabled: h.EventHandlerEnabled,
 		ObsessOver: h.ObsessOver, ProcessPerformanceData: h.ProcessPerformanceData,
 		Notes: h.Notes, NotesURL: h.NotesURL, ActionURL: h.ActionURL,
 		IconImage: h.IconImage, IconImageAlt: h.IconImageAlt,
@@ -240,25 +267,37 @@ func (f *objectsFile) service(s *domain.Service) {
 	f.open("define service")
 	f.text("host_name", s.HostName)
 	f.text("service_description", s.Description)
-	f.text("display_name", s.DisplayName)
+	f.displayName(s.DisplayName, s.Description)
 	f.list("parents", serviceList(s.Parents))
-	f.list("servicegroups", s.ServiceGroups)
 	f.flag("is_volatile", s.IsVolatile)
-	f.monitored(s)
+	f.flag("parallelize_check", true)
+	f.monitored("w,u,c", serviceNotificationOptions, s)
 	f.customVars(s.CustomVars)
 	f.close()
 }
 
-// monitored writes the directives that hosts and services share.
-func (f *objectsFile) monitored(s *domain.Service) {
+const (
+	hostNotificationOptions    = "r,d,u,f,s"
+	serviceNotificationOptions = "r,w,u,c,f,s"
+)
+
+func (f *objectsFile) displayName(shown, name string) {
+	if shown != name {
+		f.text("display_name", shown)
+	}
+}
+
+// monitored writes the directives that hosts and services share. problems and notified are the
+// states that they may be in, and those they may tell about.
+func (f *objectsFile) monitored(problems, notified string, s *domain.Service) {
 	f.text("check_period", s.CheckPeriod)
 	f.text("check_command", s.CheckCommand)
-	f.list("contacts", s.Contacts)
-	f.list("contact_groups", s.ContactGroups)
+	f.people(s.Contacts, s.ContactGroups)
 	f.text("notification_period", s.NotificationPeriod)
 	f.text("event_handler", s.EventHandler)
-	f.text("initial_state", s.InitialState)
-	f.numIfSet("importance", s.Importance)
+	f.text("event_handler_period", s.EventHandlerPeriod)
+	f.text("initial_state", cmp.Or(s.InitialState, "o"))
+	num(&f.blocks, "importance", s.Importance)
 	f.interval("check_interval", s.CheckInterval)
 	f.interval("retry_interval", s.RetryInterval)
 	num(&f.blocks, "max_check_attempts", s.MaxCheckAttempts)
@@ -266,23 +305,27 @@ func (f *objectsFile) monitored(s *domain.Service) {
 	f.flag("passive_checks_enabled", s.PassiveChecksEnabled)
 	f.flag("obsess", s.ObsessOver)
 	f.flag("event_handler_enabled", s.EventHandlerEnabled)
-	f.decimal("low_flap_threshold", s.LowFlapThreshold, -1)
-	f.decimal("high_flap_threshold", s.HighFlapThreshold, -1)
+	f.decimal("low_flap_threshold", s.LowFlapThreshold, 6)
+	f.decimal("high_flap_threshold", s.HighFlapThreshold, 6)
 	f.flag("flap_detection_enabled", s.FlapDetectionEnabled)
-	f.list("flap_detection_options", s.FlapDetectionOptions)
+	if len(s.FlapDetectionOptions) == 0 {
+		f.raw("flap_detection_options", "a")
+	} else {
+		f.options("flap_detection_options", "o,"+problems, s.FlapDetectionOptions)
+	}
 	f.flag("check_freshness", s.CheckFreshness)
 	num(&f.blocks, "freshness_threshold", int64(s.FreshnessThreshold/time.Second))
 	f.flag("notifications_enabled", s.NotificationsEnabled)
-	f.list("notification_options", s.NotificationOptions)
+	f.options("notification_options", notified, s.NotificationOptions)
 	f.interval("notification_interval", s.NotificationInterval)
 	f.interval("first_notification_delay", s.FirstNotifDelay)
-	f.list("stalking_options", s.StalkingOptions)
-	f.flagIfSet("process_perf_data", s.ProcessPerformanceData)
+	f.text("stalking_options", cmp.Or(strings.Join(s.StalkingOptions, ","), "n"))
+	f.flagUnless("process_perf_data", s.ProcessPerformanceData)
 	f.notes(s.Notes, s.NotesURL, s.ActionURL)
 	f.text("icon_image", s.IconImage)
 	f.text("icon_image_alt", s.IconImageAlt)
-	f.flagIfSet("retain_status_information", s.RetainStatusInformation)
-	f.flagIfSet("retain_nonstatus_information", s.RetainNonStatusInformation)
+	f.flagUnless("retain_status_information", s.RetainStatusInformation)
+	f.flagUnless("retain_nonstatus_information", s.RetainNonStatusInformation)
 }
 
 func (f *objectsFile) dependency(period string, inherits bool, onNotification, onExecution []string) {
@@ -293,13 +336,16 @@ func (f *objectsFile) dependency(period string, inherits bool, onNotification, o
 	f.close()
 }
 
-func (f *objectsFile) escalation(e *domain.HostEscalation) {
+func (f *objectsFile) escalation(states string, e *domain.HostEscalation) {
 	num(&f.blocks, "first_notification", e.FirstNotification)
 	num(&f.blocks, "last_notification", e.LastNotification)
 	f.interval("notification_interval", e.NotificationInterval)
 	f.text("escalation_period", e.EscalationPeriod)
-	f.list("escalation_options", e.EscalationOptions)
-	f.list("contacts", e.Contacts)
-	f.list("contact_groups", e.ContactGroups)
+	if len(e.EscalationOptions) == 0 {
+		f.raw("escalation_options", "a")
+	} else {
+		f.options("escalation_options", states, e.EscalationOptions)
+	}
+	f.people(e.Contacts, e.ContactGroups)
 	f.close()
 }

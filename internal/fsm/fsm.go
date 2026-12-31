@@ -84,6 +84,17 @@ type CheckOutcome struct {
 	// the one of the object itself, if it has any.
 	EventHandlerDue bool
 	EventHandler    *EventHandlerEvent
+	// SoftRecovery is the attempt that found an object healthy again before its problem was
+	// certain, 0 without one. The log and the event handlers are told of a SOFT state.
+	SoftRecovery int
+}
+
+// softRecovery returns SoftRecovery for an object that was at an attempt of a problem.
+func softRecovery(wasProblem bool, wasType domain.StateType, attempt int, isProblem bool) int {
+	if !wasProblem || isProblem || wasType != domain.StateSoft {
+		return 0
+	}
+	return attempt + 1
 }
 
 // TransitionResult summarizes what changed during a check evaluation.
@@ -405,6 +416,7 @@ func ApplyHostCheck(
 	status.UpdatedAt = now
 	status.StateTimes[stateTimeIndex(int(status.State), int(domain.HostPending))] = now.Unix()
 
+	wasProblem, wasType, wasAttempt := status.State.IsProblem(), status.StateType, status.Attempt
 	stateInt := int(status.State)
 	lastHardInt := int(status.LastHardState)
 	outcome.StateChanged, outcome.HardChange, outcome.ClearAck, outcome.ClearNonStickyAck = applyStateTransition(
@@ -430,6 +442,7 @@ func ApplyHostCheck(
 	)
 	status.State = domain.HostState(stateInt)
 	status.LastHardState = domain.HostState(lastHardInt)
+	outcome.SoftRecovery = softRecovery(wasProblem, wasType, wasAttempt, status.State.IsProblem())
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
 	flapEnabled := cfg.FlapDetectionEnabled && (ctx.EnableFlapDetection == nil || *ctx.EnableFlapDetection)
@@ -460,6 +473,10 @@ func ApplyHostCheck(
 			Output:     status.Output,
 			OccurredAt: now,
 		}
+	}
+
+	if outcome.SoftRecovery > 0 && outcome.HistoryEntry != nil {
+		outcome.HistoryEntry.StateType, outcome.HistoryEntry.Attempt = domain.StateSoft, outcome.SoftRecovery
 	}
 
 	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)
@@ -542,6 +559,7 @@ func ApplyServiceCheck(
 	status.UpdatedAt = now
 	status.StateTimes[stateTimeIndex(int(status.State), int(domain.ServicePending))] = now.Unix()
 
+	wasProblem, wasType, wasAttempt := status.State.IsProblem(), status.StateType, status.Attempt
 	stateInt := int(status.State)
 	lastHardInt := int(status.LastHardState)
 	outcome.StateChanged, outcome.HardChange, outcome.ClearAck, outcome.ClearNonStickyAck = applyStateTransition(
@@ -567,6 +585,7 @@ func ApplyServiceCheck(
 	)
 	status.State = domain.ServiceState(stateInt)
 	status.LastHardState = domain.ServiceState(lastHardInt)
+	outcome.SoftRecovery = softRecovery(wasProblem, wasType, wasAttempt, status.State.IsProblem())
 
 	// Exclude non-recovery SOFT checks from flap history and honor FlapDetectionOptions.
 	flapEnabled := cfg.FlapDetectionEnabled && (ctx.EnableFlapDetection == nil || *ctx.EnableFlapDetection)
@@ -599,6 +618,10 @@ func ApplyServiceCheck(
 			Output:      status.Output,
 			OccurredAt:  now,
 		}
+	}
+
+	if outcome.SoftRecovery > 0 && outcome.HistoryEntry != nil {
+		outcome.HistoryEntry.StateType, outcome.HistoryEntry.Attempt = domain.StateSoft, outcome.SoftRecovery
 	}
 
 	ehEnabled := status.EventHandlerEnabled && (ctx.EnableEventHandlers == nil || *ctx.EnableEventHandlers)

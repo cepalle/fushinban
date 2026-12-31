@@ -251,7 +251,7 @@ func (d *Daemon) announceDowntimeChangesLocked(changed []domain.Downtime, depthB
 }
 
 func (d *Daemon) announceDowntimeLocked(dt *domain.Downtime, typ domain.NotificationType, fx *effects) {
-	d.announceLocked(downtimeKey(dt), announcement{typ: typ, option: "s", output: dt.Comment, author: dt.Author, comment: dt.Comment}, fx)
+	d.announceLocked(downtimeKey(dt), announcement{typ: typ, option: "s", author: dt.Author, comment: dt.Comment}, fx)
 }
 
 // startsWaitingDowntimeLocked reports whether one of the outcomes is a problem that a flexible

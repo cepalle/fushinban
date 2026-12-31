@@ -137,6 +137,7 @@ define discoveryrule {
 		"manage_sub_realms",
 		"manage_arbiters",
 		"data_timeout",
+		"can_submit_commands",
 		"max_check_age",
 		"min_workers",
 		"max_workers",
@@ -154,13 +155,13 @@ define discoveryrule {
 	}
 	warnedAuth := map[string]bool{}
 	for _, w := range rep.Warnings {
-		for _, key := range []string{"can_submit_commands", "is_admin", "password"} {
+		for _, key := range []string{"is_admin", "password"} {
 			if strings.Contains(w.Before, key) && strings.Contains(w.Message, "RBAC") {
 				warnedAuth[key] = true
 			}
 		}
 	}
-	for _, key := range []string{"can_submit_commands", "is_admin", "password"} {
+	for _, key := range []string{"is_admin", "password"} {
 		if !warnedAuth[key] {
 			t.Errorf("expected RBAC warning for %s, got warnings=%+v", key, rep.Warnings)
 		}

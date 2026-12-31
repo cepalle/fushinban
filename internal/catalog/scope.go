@@ -19,6 +19,7 @@ import (
 type Scope struct {
 	everything bool
 	contact    string
+	readOnly   bool // the contact has can_submit_commands 0
 	hosts      map[string]bool
 	services   map[domain.ServiceKey]bool // those on hosts out of reach
 	hostList   []string
@@ -42,6 +43,7 @@ func (c *Catalog) ScopeFor(name string) *Scope {
 	s := c.scopes[ct.Name]
 	if s == nil {
 		s = c.computeScope(ct.Name)
+		s.readOnly = ct.CanSubmitCommands != nil && !*ct.CanSubmitCommands
 		c.scopes[ct.Name] = s
 	}
 	return s
@@ -146,6 +148,9 @@ func (s *Scope) Allows(objType domain.ObjectType, host, description string) bool
 func (s *Scope) AllowsCommand(cmd domain.ExternalCommand) bool {
 	if s == nil || s.everything {
 		return s != nil
+	}
+	if s.readOnly {
+		return false
 	}
 	cmd = cmd.Normalize()
 	switch cmd.Kind {
