@@ -225,6 +225,27 @@ define host {
 
 The services of a host in maintenance send no alert. If you cancel a maintenance window, it does not come back before the next period.
 
+A command can also decide, for example by asking your deployment tool whether a release is running:
+
+```cfg
+define service {
+    host_name                  web-01
+    service_description        Front
+    check_command              check_http
+    maintenance_checks_enabled 1
+    maintenance_check_command  check_release
+    maintenance_check_interval 1
+}
+```
+
+| Exit code | Meaning |
+| --- | --- |
+| `2` | In maintenance: the window opens, or is prolonged by three times `maintenance_check_interval` |
+| `0` | In production: the window ends |
+| Other | In production, with a warning in the log: a broken command never silences your alerts |
+
+`maintenance_retry_interval` changes the pace during a maintenance, and `maintenance_check_period` limits when the command runs.
+
 ## Snapshots
 
 `snapshot_command` runs a command when an object is in trouble, for example to record what was running:

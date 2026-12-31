@@ -43,6 +43,7 @@ func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []str
 	d.requeueExpiredCheckLeasesLocked(fx.now)
 	realmKey := normalizeRealmKey(realm)
 	out := make([]domain.CheckRequest, 0, max)
+	out = append(out, d.leaseMaintenanceChecksLocked(pollerName, realmKey, tags, max, fx)...)
 	for len(out) < max {
 		item := d.popDueItemLocked(realmKey, tags, fx.now)
 		if item == nil {
@@ -70,6 +71,19 @@ func (d *Daemon) LeaseChecksForRealmAndTags(pollerName, realm string, tags []str
 	}
 	d.concludeAndUnlock(fx)
 	return out
+}
+
+// nextCheckDueLocked returns when a Poller of realm key realm carrying tags next has a check to run.
+func (d *Daemon) nextCheckDueLocked(realm string, tags []string) (time.Time, bool) {
+	next, own := d.nextItemLocked(realm, tags), d.maintenanceChecks.nextItemLocked(realm, tags)
+	switch {
+	case next == nil && own == nil:
+		return time.Time{}, false
+	case next == nil, own != nil && own.dueAt.Before(next.dueAt):
+		return own.dueAt, true
+	default:
+		return next.dueAt, true
+	}
 }
 
 // buildCheckRequestLocked prepares the check of an object that is due. When the check cannot run
@@ -231,6 +245,11 @@ func (d *Daemon) SubmitResults(results []domain.CheckResult) {
 			}
 		} else {
 			lease := d.endLeaseLocked(res.RequestID)
+			if lease == nil && d.maintenanceChecks.endLeaseLocked(res.RequestID) != nil {
+				d.applyMaintenanceCheckLocked(&res, fx)
+				executed++
+				continue
+			}
 			if lease == nil {
 				refused++
 				continue

@@ -49,6 +49,8 @@ type objectConfig struct {
 	businessRule        bool
 	ruleOptions         *domain.BusinessRuleOptions
 	snapshot            *domain.Snapshot
+	maintenanceCheck    *domain.MaintenanceCheck
+	maintenancePeriod   string
 	interval            time.Duration
 	retryInterval       time.Duration
 	checkTimeout        time.Duration
@@ -85,6 +87,8 @@ func (d *Daemon) configLocked(key checkKey) (objectConfig, bool) {
 			businessRule:        h.BPRule != "",
 			ruleOptions:         h.BusinessRuleOptions,
 			snapshot:            h.Snapshot,
+			maintenanceCheck:    h.MaintenanceCheck,
+			maintenancePeriod:   h.MaintenancePeriod,
 			interval:            h.CheckInterval,
 			retryInterval:       h.RetryInterval,
 			checkTimeout:        h.CheckTimeout,
@@ -123,6 +127,8 @@ func (d *Daemon) configLocked(key checkKey) (objectConfig, bool) {
 		businessRule:        s.BPRule != "",
 		ruleOptions:         s.BusinessRuleOptions,
 		snapshot:            s.Snapshot,
+		maintenanceCheck:    s.MaintenanceCheck,
+		maintenancePeriod:   s.MaintenancePeriod,
 		interval:            s.CheckInterval,
 		retryInterval:       s.RetryInterval,
 		checkTimeout:        s.CheckTimeout,

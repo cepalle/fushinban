@@ -225,6 +225,27 @@ define host {
 
 Les services d'un hôte en maintenance n'envoient aucune alerte. Si vous annulez une maintenance, elle ne revient pas avant la plage suivante.
 
+Une commande peut aussi décider, par exemple en demandant à votre outil de déploiement si une livraison est en cours :
+
+```cfg
+define service {
+    host_name                  web-01
+    service_description        Front
+    check_command              check_http
+    maintenance_checks_enabled 1
+    maintenance_check_command  check_release
+    maintenance_check_interval 1
+}
+```
+
+| Code de sortie | Sens |
+| --- | --- |
+| `2` | En maintenance : la maintenance s'ouvre, ou est prolongée de trois fois `maintenance_check_interval` |
+| `0` | En production : la maintenance se termine |
+| Autre | En production, avec un avertissement dans le journal : une commande en panne ne coupe jamais vos alertes |
+
+`maintenance_retry_interval` change le rythme pendant une maintenance, et `maintenance_check_period` limite les heures où la commande tourne.
+
 ## Captures
 
 `snapshot_command` lance une commande quand un objet a un problème, par exemple pour noter ce qui tournait :

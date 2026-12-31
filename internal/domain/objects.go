@@ -255,8 +255,19 @@ type Service struct {
 type ObjectOptions struct {
 	// MaintenancePeriod is when the object is in downtime.
 	MaintenancePeriod   string               `json:"maintenance_period,omitempty"`
+	MaintenanceCheck    *MaintenanceCheck    `json:"maintenance_check,omitempty"`
 	BusinessRuleOptions *BusinessRuleOptions `json:"business_rule_options,omitempty"`
 	Snapshot            *Snapshot            `json:"snapshot,omitempty"`
+}
+
+// MaintenanceCheck is the command that tells whether an object is in maintenance: it exits with 2 when
+// it is, and with 0 when it is in production.
+type MaintenanceCheck struct {
+	Command  string        `json:"command"`
+	Period   string        `json:"period,omitempty"`
+	Interval time.Duration `json:"interval"`
+	// RetryInterval replaces Interval while the object is in maintenance, unless it is 0.
+	RetryInterval time.Duration `json:"retry_interval,omitempty"`
 }
 
 // BusinessRuleOptions complete the rule of an object.

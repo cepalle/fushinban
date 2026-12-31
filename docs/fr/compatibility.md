@@ -39,7 +39,7 @@ Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de c
 | Shinken | `bp_rule`, `business_impact`, royaumes et `manage_sub_realms`, `poller_tag` et `reactionner_tag`, les quatre modulations |
 | Services de Shinken | Services des modèles d'hôte, `service_excludes`, `service_includes`, `service_overrides`, `duplicate_foreach`, `definition_order`, expressions de groupes |
 | Règles métier | Sur les hôtes et les services, tous les sélecteurs, `business_rule_smart_notifications`, `business_rule_downtime_as_ack`, `business_rule_output_template` |
-| Temps | Objets `escalation` fondés sur la durée, `maintenance_period`, captures (`snapshot_command`) |
+| Temps | Objets `escalation` fondés sur la durée, `maintenance_period`, `maintenance_check_command`, captures (`snapshot_command`) |
 
 ## Plugins et protocoles
 
@@ -62,7 +62,6 @@ Ce que Shinken-Go comprend de Nagios 3/4 et de Shinken 2.x. Les deux sortes de c
 | Modules Python de Shinken | Utilisez le [remplacement intégré](./migration.md#ce-qui-remplace-les-modules-de-shinken) |
 | LDAP et Active Directory | Utilisez la [connexion unique](./security.md#connexion-unique), ou un fichier `htpasswd` |
 | `satellitelinks` à plusieurs sauts, satellites `passive` | L'Arbiter doit joindre directement chaque démon |
-| Contrôles qui ouvrent une maintenance (`maintenance_check_command`) | Utilisez `maintenance_period`, ou l'[API](./integrations.md) |
 | Fichiers RRD binaires | Exportez-les avec `rrdtool dump` |
 | NRPE sans certificat (ADH) | Utilisez un certificat, ou `-n` sans chiffrement |
 

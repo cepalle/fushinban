@@ -164,6 +164,9 @@ func TestShinkenOptionsOfObjects(t *testing.T) {
 	if s.Snapshot == nil || s.Snapshot.Interval != 10*time.Minute || !slices.Equal(s.Snapshot.Criteria, []string{"c"}) {
 		t.Errorf("snapshot: %+v", s.Snapshot)
 	}
+	if want := (domain.MaintenanceCheck{Command: "check!release", Period: "night", Interval: 2 * time.Minute}); s.MaintenanceCheck == nil || *s.MaintenanceCheck != want {
+		t.Errorf("maintenance check: %+v", s.MaintenanceCheck)
+	}
 	for _, name := range []string{"_internal_host_up", "_echo"} {
 		if cc.Commands[name].CommandLine == "" {
 			t.Errorf("the command %s is missing", name)

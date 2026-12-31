@@ -508,7 +508,7 @@ func startupDelay(i, count int, interval time.Duration) time.Duration {
 // planned or running stay as they are, unless fresh, which starts from an empty queue.
 func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fresh bool, now time.Time) {
 	if fresh {
-		d.checkQueue = newCheckQueue()
+		d.checkQueue, d.maintenanceChecks = newCheckQueue(), newCheckQueue()
 	}
 	keys := make([]checkKey, 0, len(slice.Hosts)+len(slice.Services))
 	for i := range slice.Hosts {
@@ -561,4 +561,5 @@ func (d *Daemon) reconcileCheckScheduleLocked(slice *domain.RealmConfigSlice, fr
 		}
 	}
 	d.shrinkLocked()
+	d.reconcileMaintenanceChecksLocked(now)
 }

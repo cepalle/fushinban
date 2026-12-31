@@ -39,7 +39,8 @@ const (
 		business_impact_modulations criticity_modulations
 		business_rule_output_template business_rule_smart_notifications business_rule_downtime_as_ack
 		business_rule_host_notification_options business_rule_service_notification_options
-		maintenance_period snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval `
+		maintenance_period maintenance_checks_enabled maintenance_check_command maintenance_check_period
+		maintenance_check_interval maintenance_retry_interval snapshot_enabled snapshot_command snapshot_period snapshot_criteria snapshot_interval `
 	display    = " notes notes_url action_url icon_image icon_image_alt statusmap_image 2d_coords "
 	groupTexts = " alias notes notes_url action_url members "
 	notifying  = ` host_notifications_enabled service_notifications_enabled host_notification_period
@@ -98,7 +99,6 @@ const (
 	ownMap         = "the web console draws its own maps"
 	readForDisplay = "nothing here uses it"
 	resultLost     = "a check whose result does not come is run again by itself"
-	maintenanceRun = "a check cannot open a downtime: set maintenance_period, or call the API"
 	daemonLinks    = "the services of Shinken-Go connect to each other by themselves"
 )
 
@@ -121,11 +121,6 @@ var inertDirectives = map[string]string{
 	"initial_output":                       "an object has no output before its first check",
 	"priority":                             "checks run at their time, without any order",
 	"explode_hostgroup":                    "each host of the group depends on the services of the same host",
-	"maintenance_check_command":            maintenanceRun,
-	"maintenance_checks_enabled":           maintenanceRun,
-	"maintenance_check_period":             maintenanceRun,
-	"maintenance_check_interval":           maintenanceRun,
-	"maintenance_retry_interval":           maintenanceRun,
 	"can_submit_commands":                  consoleUsers,
 	"is_admin":                             consoleUsers,
 	"expert":                               consoleUsers,

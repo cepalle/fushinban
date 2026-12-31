@@ -221,7 +221,7 @@ func renderNormalizedBlock(
 			mergeListEntry("stalking_options", v)
 			continue
 		case "check_interval", "retry_interval", "notification_interval", "first_notification_delay",
-			"snapshot_interval", "first_notification_time", "last_notification_time":
+			"snapshot_interval", "maintenance_check_interval", "maintenance_retry_interval", "first_notification_time", "last_notification_time":
 			nv := scaleIntervalValue(v, intervalScale)
 			setEntry(lk, nv)
 			continue

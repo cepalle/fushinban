@@ -13,7 +13,7 @@ import (
 const (
 	maintenancePrefix  = "maintenance:"
 	maintenanceAuthor  = "system"
-	maintenanceComment = "this downtime was automatically scheduled through a maintenance_period"
+	maintenanceComment = "this downtime was automatically scheduled through a maintenance_period or a maintenance_check_command"
 	// maintenanceHorizon bounds the downtime of a period that does not end: it is prolonged later.
 	maintenanceHorizon = 8 * 24 * time.Hour
 )
@@ -75,7 +75,7 @@ func (d *Daemon) maintainLocked(key checkKey, end time.Time, fx *effects) {
 	d.putDowntimeLocked(dt)
 }
 
-// adoptMaintenanceLocked recognizes the downtimes made by maintenance periods among those that
+// adoptMaintenanceLocked recognizes the downtimes made by maintenance periods and checks among those that
 // were just loaded.
 func (d *Daemon) adoptMaintenanceLocked() {
 	d.lastMaintenanceMinute = 0
