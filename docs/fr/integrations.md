@@ -102,6 +102,34 @@ Pour écrire `objects.cache` une seule fois, sans Broker :
 shinken objects-cache --config-dir /etc/shinken --output /tmp/objects.cache
 ```
 
+## Graphite et InfluxDB
+
+Deux modules du Broker envoient chaque mesure à une base de séries temporelles, en plus des graphiques intégrés :
+
+```bash
+shinken broker \
+  --modules graphite,influxdb \
+  --module-config graphite.addr=graphite.example.com:2003 \
+  --module-config influxdb.url=https://influxdb.example.com:8086 \
+  --module-config influxdb.org=ops \
+  --module-config influxdb.bucket=shinken \
+  --module-config influxdb.token_file=/run/secrets/influxdb-token
+```
+
+| Réglage | Sens |
+| --- | --- |
+| `graphite.addr` | Adresse de Carbon. Le port est `2003` si vous n'en donnez pas |
+| `graphite.network` | `tcp` (par défaut) ou `udp` |
+| `graphite.prefix` | Texte placé devant chaque chemin. Les chemins sont `prefix.host.service.metric`, avec `__HOST__` comme service pour les contrôles d'hôtes |
+| `graphite.thresholds` | `true` envoie aussi les seuils : `metric_warn`, `metric_crit`, `metric_min` et `metric_max` |
+| `influxdb.url` | Adresse d'InfluxDB, `http://127.0.0.1:8086` par défaut |
+| `influxdb.bucket`, `influxdb.org`, `influxdb.token` | Pour InfluxDB 2 et 3 |
+| `influxdb.database`, `influxdb.username`, `influxdb.password`, `influxdb.retention_policy` | Pour InfluxDB 1, VictoriaMetrics et d'autres |
+| `influxdb.measurement` | Nom de la mesure, `perfdata` par défaut |
+| `graphite.timeout`, `influxdb.timeout` | Attente maximale d'une réponse, `5s` par défaut |
+
+`token_file` et `password_file` lisent le secret dans un fichier. Quand le serveur ne répond pas, les mesures attendent en mémoire et partent dès son retour ; les plus anciennes sont abandonnées si cela dure trop. Les contrôles et les alertes ne l'attendent jamais.
+
 ## Prometheus
 
 L'API sert `/metrics` : états des hôtes et des services, santé du cluster, et activité. Les [métriques à surveiller](./high-availability.md#surveiller-shinken-go) sont listées avec la haute disponibilité.

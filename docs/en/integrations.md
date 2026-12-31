@@ -102,6 +102,34 @@ To write `objects.cache` once, without a Broker:
 shinken objects-cache --config-dir /etc/shinken --output /tmp/objects.cache
 ```
 
+## Graphite and InfluxDB
+
+Two modules of the Broker send every measurement to a time-series database, in addition to the built-in charts:
+
+```bash
+shinken broker \
+  --modules graphite,influxdb \
+  --module-config graphite.addr=graphite.example.com:2003 \
+  --module-config influxdb.url=https://influxdb.example.com:8086 \
+  --module-config influxdb.org=ops \
+  --module-config influxdb.bucket=shinken \
+  --module-config influxdb.token_file=/run/secrets/influxdb-token
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `graphite.addr` | Address of Carbon. The port is `2003` unless you give one |
+| `graphite.network` | `tcp` (default) or `udp` |
+| `graphite.prefix` | Text before every path. The paths are `prefix.host.service.metric`, with `__HOST__` as the service of host checks |
+| `graphite.thresholds` | `true` also sends the thresholds, as `metric_warn`, `metric_crit`, `metric_min` and `metric_max` |
+| `influxdb.url` | Address of InfluxDB, `http://127.0.0.1:8086` by default |
+| `influxdb.bucket`, `influxdb.org`, `influxdb.token` | For InfluxDB 2 and 3 |
+| `influxdb.database`, `influxdb.username`, `influxdb.password`, `influxdb.retention_policy` | For InfluxDB 1, VictoriaMetrics and others |
+| `influxdb.measurement` | Name of the measurement, `perfdata` by default |
+| `graphite.timeout`, `influxdb.timeout` | Longest wait for an answer, `5s` by default |
+
+`token_file` and `password_file` read the secret from a file. When the server does not answer, the measurements wait in memory and leave as soon as it is back; the oldest are dropped if it takes too long. The checks and the alerts never wait for it.
+
 ## Prometheus
 
 The API serves `/metrics`: states of the hosts and services, health of the cluster, and activity. The [metrics to watch](./high-availability.md#watch-shinken-go) are listed with high availability.

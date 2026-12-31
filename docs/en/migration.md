@@ -120,7 +120,8 @@ To go back, stop Shinken-Go and start the old service: nothing was changed there
 | `webui`, `webui2` | The Web Console |
 | `pickle-retention-file`, `mongodb`, `sqlitedb` | The database |
 | `nsca`, `named-pipe`, `ws-arbiter` | [Passive results](./integrations.md#passive-results) |
-| `graphite`, `influxdb`, `npcdmod`, `pnp` | Built-in charts, `/metrics`, and [performance data files](./integrations.md#files-for-other-tools) |
+| `graphite`, `influxdb` | [Broker modules](./integrations.md#graphite-and-influxdb) of the same name |
+| `npcdmod`, `pnp` | Built-in charts, `/metrics`, and [performance data files](./integrations.md#files-for-other-tools) |
 | `status-dat`, `objects-cache`, `retention-dat`, `nagios-log`, `simple-log`, `syslog` | [Broker modules](./integrations.md#files-for-other-tools) of the same name |
 | `auth-htpasswd` | `--htpasswd-file` |
 | `ldap`, `active-directory-ui`, `auth-cfg-password` | Local accounts, or [single sign-on](./security.md#single-sign-on) |
